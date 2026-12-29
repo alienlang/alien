@@ -1169,29 +1169,38 @@
       (let ((pk (fx+ base i)))
         (del-cid-from-delta (if (has delta pk) (del delta pk) delta) base (fx+ i 1)))))
 
-  ;; Split a unified row map into disjoint (sparse-delta . (dense-chunks . chb)) for migration/recovery rebuilds (0 _rmv).
-  (def- split-groups-loop ((cids (list i64)) (grp (map i64 (list i64))) (rmap (map i64 dbt/DbRow))
-                           (sp (map i64 dbt/DbRow)) (cm (map i64 (vec (? dbt/DbRow)))) (chb i64))
-      -> (pair (map i64 dbt/DbRow) (pair (map i64 (vec (? dbt/DbRow))) i64))
-    (if (null cids)
-      (cons sp (cons cm chb))
-      (let* ((cid (car cids)) (slots (get grp cid)))
-        (if (not (slots-at-least-p slots (CHUNK-PACK-MIN-ROWS)))
-          (split-groups-loop (cdr cids) grp rmap sp cm chb)
-          (let* ((base (fxshl cid 6))
-                 (cv (fill-chunk-from-delta rmap base 0 (vec-make 64 nil)))
-                 (sp1 (del-cid-from-delta sp base 0))
-                 (nchb (add-u60 chb (CHUNK-VEC-BYTES))))
-            (split-groups-loop (cdr cids) grp rmap sp1 (put cm cid cv) nchb))))))
+  ;; Find the end and cardinality of one chunk's run in the sorted primary keys.
+  (def- chunk-run ((pks (list i64)) (cid i64) (n i64)) -> (values (list i64) i64)
+    (if (or (null pks) (not (fx= (fxshr (car pks) 6) cid)))
+      (values pks n)
+      (chunk-run (cdr pks) cid (fx+ n 1))))
+
+  ;; Move the known live keys of one dense chunk into its slot vector.
+  (def- move-chunk-rows ((pks (list i64)) (n i64) (sp (map i64 dbt/DbRow))
+                         (cv (!vec (? dbt/DbRow))))
+      -> (values (map i64 dbt/DbRow) (vec (? dbt/DbRow)))
+    (if (fx= n 0)
+      (values sp cv)
+      (let* ((pk (car pks)) (row (get sp pk)))
+        (move-chunk-rows (cdr pks) (fx- n 1) (del sp pk) (vec-set cv (fxand pk 63) row)))))
+
+  ;; Walk sorted keys by chunk id and leave negative keys and small runs in the sparse map.
+  (def- split-chunk-runs ((pks (list i64)) (sp (map i64 dbt/DbRow))
+                          (cm (!map i64 (vec (? dbt/DbRow)))) (chb i64))
+      -> (values (map i64 dbt/DbRow) (map i64 (vec (? dbt/DbRow))) i64)
+    (if (null pks)
+      (values sp cm chb)
+      (let ((cid (fxshr (car pks) 6)))
+        (bind (rest n) (chunk-run pks cid 0)
+          (if (or (fx< cid 0) (fx< n (CHUNK-PACK-MIN-ROWS)))
+            (split-chunk-runs rest sp cm chb)
+            (bind (sp1 cv) (move-chunk-rows pks n sp (vec-make 64 nil))
+              (split-chunk-runs rest sp1 (put cm cid cv) (add-u60 chb (CHUNK-VEC-BYTES)))))))))
 
   ;; Partition a row map into disjoint sparse delta-rows, dense 64-slot delta-chunks, and exact chunk-heap-bytes.
   (def split-map-to-chunks-charged ((rmap (map i64 dbt/DbRow)))
       -> (values (map i64 dbt/DbRow) (map i64 (vec (? dbt/DbRow))) i64)
-    (if (fx= (map-len rmap) 0)
-      (values rmap (map) 0)
-      (let* ((grp (group-pks-by-cid (map-keys rmap) (map)))
-             (pr (split-groups-loop (map-keys grp) grp rmap rmap (map) 0)))
-        (values (car pr) (car (cdr pr)) (cdr (cdr pr))))))
+    (split-chunk-runs (map-keys rmap) rmap (map) 0))
 
   ;; Count live rows in [base..base+63] of sparse delta map (100% tail-recursive).
   (def- count-sparse-chunk ((delta (map i64 dbt/DbRow)) (base i64) (i i64) (cnt i64)) -> i64
