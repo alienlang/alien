@@ -23,6 +23,32 @@
 (def- nf-bin ((env str) (rel str)) -> str (!fs-ro !exec)
   (let ((v (sh/getenv env))) (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
 
+;; Strict mode: a missing required tool fails instead of skipping.
+(def- nf-strict? () -> bool (!io !exec)
+  (let ((env (sh/getenv "ALIEN_NO_SKIP")) (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
+        (equal ci "1"))))
+
+;; Counted skip: fail closed under strict mode, else one [SKIP] line + 1.
+(def- nf-skip ((label str) (tool str)) -> i64 (!io !exec)
+  (if (nf-strict?)
+    (error (cat "required test dependency missing: " tool " (" label ")"))
+    (progn (print (cat "[SKIP] " label ": " tool " not found")) 1)))
+
+;; Optional Clang argv: $CLANG when set (loudly invalid when unresolvable),
+;; else clang on PATH, else nil (AArch64 live parity skips, counted).
+(def- nf-find-clang () -> (list str) (!fs-ro !exec !try)
+  (ch/compiler-command "CLANG" (list "clang")))
+
+;; True when `cc` answers --version as Clang (never by path substring), so a
+;; CC=clang.par toolchain can cover the AArch64 harness compiles.
+(def- nf-cc-is-clang ((cc (list str))) -> bool (!fs-ro !exec)
+  (if (null cc)
+    nil
+    (let ((r (sys-exec (list (car cc) "--version") "")))
+      (and (fx= (at r 0) 0) (s/contains (cat (at r 1) (at r 2)) "clang")))))
+
 ;; Run command expecting exit code 0, returning combined output.
 (def- nf-ok ((label str) (argv (list str))) -> str (!io !exec)
   (let ((r (sys-exec argv "")))
@@ -794,8 +820,8 @@
   (let* ((alien (nf-bin "ALIEN_CLI_BIN" "./build/alien"))
          (comp (nf-bin "ALIEN_COMPILER_BIN" "./build/alien-compiler"))
          (irv (nf-bin "ALIEN_IR_VERIFY_BIN" "./build/alien-ir-verify"))
-         (clang (sh/which "clang"))
-         (cc (ch/compiler-command "CC" (list "clang" "gcc" "cc")))
+         (clang (nf-find-clang))
+         (cc (ch/cc-command))
          (objdump (nf-find-objdump))
          (qemu (nf-find-qemu))
          (lld (nf-find-lld)))
@@ -810,6 +836,8 @@
               (ca (cat wd "/a64_test.c")) (oa-h (cat wd "/a64_h.o")) (oa-d (cat wd "/a64_d.o"))
               (ea1 (cat wd "/a64_o1")) (ea2 (cat wd "/a64_o2")) (eas (cat wd "/a64_os")))
           (write-file src (native-f32-src))
+          ;; Both legs link this TU, so it exists even when the x86 C leg skips.
+          (write-file cd (c-dirty-s2-tu))
           (nf-ok "x86-64-none -O1 --allow-fp-simd --verify-ir"
             (list alien "--target" "x86-64-none" "-O1" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" ox1))
           (nf-ok "x86-64-none -O2 --allow-fp-simd --verify-ir"
@@ -824,39 +852,46 @@
             (list alien "--target" "aarch64-none" "-Os" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" oas))
           (nf-ok "aarch64-apple-none -O2 --allow-fp-simd --verify-ir"
             (list alien "--target" "aarch64-apple-none" "-O2" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" om2))
-          (nf-check "objdump/llvm-objdump present" (stringp objdump))
-          (verify-x64-disasm (if (stringp objdump) objdump "objdump") ox2)
-          (verify-a64-disasm oa2)
-          (verify-a64-hosted-vec alien wd)
-          (nf-check "host C compiler present" (pairp cc))
-          (progn
-            (write-file cx (c-x64-harness))
-            (write-file cd (c-dirty-s2-tu))
-            (nf-ok "x86-64 C compile dirty-s2 TU" (append cc (list "-O2" "-Wall" "-Wextra" "-Werror" "-c" cd "-o" ox-d)))
-            (nf-ok "x86-64 -O1 C link" (append cc (list "-O2" "-ffp-contract=off" "-fno-math-errno" "-Wall" "-Wextra" "-Werror" cx ox-d ox1 "-lm" "-o" ex1)))
-            (nf-ok "x86-64 -O2 C link" (append cc (list "-O2" "-ffp-contract=off" "-fno-math-errno" "-Wall" "-Wextra" "-Werror" cx ox-d ox2 "-lm" "-o" ex2)))
-            (nf-ok "x86-64 -Os C link" (append cc (list "-O2" "-ffp-contract=off" "-fno-math-errno" "-Wall" "-Wextra" "-Werror" cx ox-d oxs "-lm" "-o" exs)))
-            (nf-ok "x86-64 -O1 live IEEE-754 + sNaN + DSP parity vs C -O2" (list ex1))
-            (nf-ok "x86-64 -O2 live IEEE-754 + sNaN + DSP parity vs C -O2" (list ex2))
-            (nf-ok "x86-64 -Os live IEEE-754 + sNaN + DSP parity vs C -O2" (list exs))
-            (cond
-              ((null clang) (print "[SKIP] AArch64 live parity: clang not found"))
-              ((null qemu) (print "[SKIP] AArch64 live parity: qemu-aarch64 not found"))
-              ((null lld) (print "[SKIP] AArch64 live parity: ld.lld not found"))
-              (t
-                (write-file ca (c-a64-harness))
-                (nf-ok "AArch64 clang compile parity harness"
-                  (list (str clang) "--target=aarch64-linux-gnu" "-O2" "-ffp-contract=off" "-fno-math-errno" "-ffreestanding"
-                        "-Wall" "-Wextra" "-Werror" "-c" ca "-o" oa-h))
-                (nf-ok "AArch64 clang compile dirty-s2 TU"
-                  (list (str clang) "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-Wall" "-Wextra" "-Werror" "-c" cd "-o" oa-d))
-                (nf-ok "AArch64 -O1 ld.lld static link" (list lld "-static" "-e" "_start" oa-h oa-d oa1 "-o" ea1))
-                (nf-ok "AArch64 -O2 ld.lld static link" (list lld "-static" "-e" "_start" oa-h oa-d oa2 "-o" ea2))
-                (nf-ok "AArch64 -Os ld.lld static link" (list lld "-static" "-e" "_start" oa-h oa-d oas "-o" eas))
-                (nf-ok "AArch64 -O1 live qemu-aarch64 IEEE-754 + sNaN + DSP parity vs C clang -O2" (list qemu ea1))
-                (nf-ok "AArch64 -O2 live qemu-aarch64 IEEE-754 + sNaN + DSP parity vs C clang -O2" (list qemu ea2))
-                (nf-ok "AArch64 -Os live qemu-aarch64 IEEE-754 + sNaN + DSP parity vs C clang -O2" (list qemu eas)))))
-          (run-compiler-mir-unit-checks comp)
-          (run-irv-neg-checks irv wd)
-          (print "[OK] alien_s_native_f32_test: ALL AVAILABLE CHECKS PASSED")
-          0)))))
+          (let ((s-dis (if (null objdump)
+                         (nf-skip "x86-64 objdump disassembly" "objdump")
+                         (progn (verify-x64-disasm objdump ox2) 0))))
+            (verify-a64-disasm oa2)
+            (verify-a64-hosted-vec alien wd)
+            (let ((s-cc (if (null cc)
+                          (nf-skip "x86-64 live IEEE-754 + sNaN + DSP parity" "CC")
+                          (progn
+                            (write-file cx (c-x64-harness))
+                            (nf-ok "x86-64 C compile dirty-s2 TU" (append cc (list "-O2" "-Wall" "-Wextra" "-Werror" "-c" cd "-o" ox-d)))
+                            (nf-ok "x86-64 -O1 C link" (append cc (list "-O2" "-ffp-contract=off" "-fno-math-errno" "-Wall" "-Wextra" "-Werror" cx ox-d ox1 "-lm" "-o" ex1)))
+                            (nf-ok "x86-64 -O2 C link" (append cc (list "-O2" "-ffp-contract=off" "-fno-math-errno" "-Wall" "-Wextra" "-Werror" cx ox-d ox2 "-lm" "-o" ex2)))
+                            (nf-ok "x86-64 -Os C link" (append cc (list "-O2" "-ffp-contract=off" "-fno-math-errno" "-Wall" "-Wextra" "-Werror" cx ox-d oxs "-lm" "-o" exs)))
+                            (nf-ok "x86-64 -O1 live IEEE-754 + sNaN + DSP parity vs C -O2" (list ex1))
+                            (nf-ok "x86-64 -O2 live IEEE-754 + sNaN + DSP parity vs C -O2" (list ex2))
+                            (nf-ok "x86-64 -Os live IEEE-754 + sNaN + DSP parity vs C -O2" (list exs))
+                            0))))
+              (let ((s-a64 (let ((cl (if (null clang) (if (nf-cc-is-clang cc) cc nil) clang)))
+                             (cond
+                               ((null cl) (nf-skip "AArch64 live parity" "clang"))
+                               ((null qemu) (nf-skip "AArch64 live parity" "qemu-aarch64"))
+                               ((null lld) (nf-skip "AArch64 live parity" "ld.lld"))
+                               (t
+                                (write-file ca (c-a64-harness))
+                                (nf-ok "AArch64 clang compile parity harness"
+                                  (append cl (list "--target=aarch64-linux-gnu" "-O2" "-ffp-contract=off" "-fno-math-errno" "-ffreestanding"
+                                                   "-Wall" "-Wextra" "-Werror" "-c" ca "-o" oa-h)))
+                                (nf-ok "AArch64 clang compile dirty-s2 TU"
+                                  (append cl (list "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-Wall" "-Wextra" "-Werror" "-c" cd "-o" oa-d)))
+                                (nf-ok "AArch64 -O1 ld.lld static link" (list lld "-static" "-e" "_start" oa-h oa-d oa1 "-o" ea1))
+                                (nf-ok "AArch64 -O2 ld.lld static link" (list lld "-static" "-e" "_start" oa-h oa-d oa2 "-o" ea2))
+                                (nf-ok "AArch64 -Os ld.lld static link" (list lld "-static" "-e" "_start" oa-h oa-d oas "-o" eas))
+                                (nf-ok "AArch64 -O1 live qemu-aarch64 IEEE-754 + sNaN + DSP parity vs C clang -O2" (list qemu ea1))
+                                (nf-ok "AArch64 -O2 live qemu-aarch64 IEEE-754 + sNaN + DSP parity vs C clang -O2" (list qemu ea2))
+                                (nf-ok "AArch64 -Os live qemu-aarch64 IEEE-754 + sNaN + DSP parity vs C clang -O2" (list qemu eas))
+                                0)))))
+              (run-compiler-mir-unit-checks comp)
+              (run-irv-neg-checks irv wd)
+              (let ((sk (fx+ s-dis (fx+ s-cc s-a64))))
+                (print (if (fx= sk 0)
+                         "[OK] alien_s_native_f32_test: ALL AVAILABLE CHECKS PASSED (0 skips)"
+                         (cat "[OK] alien_s_native_f32_test: ALL AVAILABLE CHECKS PASSED (" (str sk) " skips)")))
+                0)))))))))

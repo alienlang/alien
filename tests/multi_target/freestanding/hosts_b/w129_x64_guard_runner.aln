@@ -1,0 +1,198 @@
+;;; tests/multi_target/freestanding/hosts_b/w129_x64_guard_runner.aln
+;;; Wave-129 x86-64 callee-saved canary guard: builds a static Linux x86-64 ELF
+;;; that calls the real w129_guard_lib.aln bytes through an INDEPENDENT
+;;; hand-encoded guard (never compiler output), then runs it live.
+;;;
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   --lib-dir tests/multi_target/freestanding/hosts_b
+;;;   tests/multi_target/freestanding/hosts_b/w129_x64_guard_runner.aln
+;;;   --bin <guard.bin> --symmap <guard.json> --out <guard.elf>
+;;;   --mode <positive|clobber-rbx|clobber-rsp>
+;;;
+;;; Guard sequence (hand-encoded x86-64, single-pass layout below):
+;;;   save rsp -> canary rbx/rbp/r12-r15 -> rdi=60 -> call guard_target ->
+;;;   cmp each canary (exit 11..16) -> cmp rsp (exit 20) -> cmp rax,15077
+;;;   over all 64 bits (exit 30) -> exit 0. Hand-encoded mutants take the
+;;;   identical guard path: `mov rbx,0; ret` traps with exit 11, and a
+;;;   callee that jumps back with rsp moved by 16 bytes traps with exit 20.
+
+(import sh :as sh)
+(import str :as s)
+(import json :as json)
+(import mt_test_helpers :only (enc-u16 words-to-bytes zero-bytes))
+
+;; Print PASS or abort with a diagnostic.
+(def- g-check ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Read argv value following `key`, or "" when absent.
+(def- g-arg ((key str)) -> str !io
+  (g-arg-loop (sys-argv) key))
+
+(def- g-arg-loop ((a list) (key str)) -> str !io
+  (cond
+    ((null a) "")
+    ((null (cdr a)) "")
+    ((equal (car a) key) (car (cdr a)))
+    (t (g-arg-loop (cdr a) key))))
+
+;; Offset of leaf `name` in the --emit-symmap manifest `sm`.
+(def- g-sym-off ((sm (map str any)) (name str)) -> i64
+  (let ((ls (get sm "leaves")))
+    (g-sym-loop ls 0 (vec-len ls) name)))
+
+(def- g-sym-loop ((ls (vec any)) (i i64) (n i64) (name str)) -> i64
+  (if (fx>= i n)
+    (error (cat "leaf missing in symmap: " name))
+    (let ((e (at ls i)))
+      (if (equal (get e "name") name)
+        (get e "offset")
+        (g-sym-loop ls (fx+ i 1) n name)))))
+
+;; Little-endian byte strings.
+(def- g-u32 ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand v 255))
+                      (bytes-byte (fxand (fxshr v 8) 255))
+                      (bytes-byte (fxand (fxshr v 16) 255))
+                      (bytes-byte (fxand (fxshr v 24) 255)))))
+
+(def- g-u64 ((v i64)) -> str
+  (bytes-concat (list (g-u32 (fxand v 4294967295)) (g-u32 (fxand (fxshr v 32) 4294967295)))))
+
+;; `mov r64, imm64` (10 bytes). Reg codes: rcx=1 rbx=3 rbp=5 r12-r15=12-15.
+(def- g-mov-imm64 ((reg i64) (val i64)) -> str
+  (bytes-concat (list (bytes-byte (if (fx>= reg 8) 73 72))
+                      (bytes-byte (fx+ 184 (fxand reg 7)))
+                      (g-u64 val))))
+
+;; `cmp r64, rcx` (3 bytes): ModRM = 0xC8 | (reg & 7).
+(def- g-cmp-rcx ((reg i64)) -> str
+  (bytes-concat (list (bytes-byte (if (fx>= reg 8) 73 72))
+                      (bytes-byte 57)
+                      (bytes-byte (fx+ 200 (fxand reg 7))))))
+
+;; `jne rel32` (6 bytes).
+(def- g-jne ((rel i64)) -> str
+  (bytes-concat (list (bytes-byte 15) (bytes-byte 133) (g-u32 rel))))
+
+;; One `mov edi, N; mov eax, 60; syscall` exit block (12 bytes).
+(def- g-die ((code i64)) -> str
+  (bytes-concat (list (bytes-byte 191) (g-u32 code)
+                      (bytes-byte 184) (g-u32 60)
+                      (bytes-byte 15) (bytes-byte 5))))
+
+;; Canary values 0x0101..0x0606 (distinct, inside the 61-bit i64 range).
+(def- g-canaries () -> (list i64)
+  (list 72340172838076673 144680345676153346 217020518514230019
+        289360691352306692 361700864190383365 434041037028460038))
+
+;; Callee-saved reg codes checked in die-code order 11..16.
+(def- g-regs () -> (list i64) (list 3 5 12 13 14 15))
+
+;; Emit one canary check (19 bytes); die-va is that reg's die block address.
+(def- g-one-check ((reg i64) (can i64) (next-va i64) (die-va i64)) -> str
+  (bytes-concat (list (g-mov-imm64 1 can) (g-cmp-rcx reg) (g-jne (fx- die-va next-va)))))
+
+;; Emit all 6 canary checks (114 bytes) starting at code offset `off`.
+(def- g-all-checks ((code-va i64) (off i64) (cans (list i64)) (regs (list i64)) (i i64)) -> str
+  (if (null regs)
+    ""
+    (let ((die-va (fx+ code-va (fx+ 241 (fx* i 12)))))
+      (bytes-concat (list (g-one-check (car regs) (car cans) (fx+ code-va (fx+ off 19)) die-va)
+                          (g-all-checks code-va (fx+ off 19) (cdr cans) (cdr regs) (fx+ i 1)))))))
+
+;; Assemble the full guard code (241 bytes) + jmp + 8 die blocks + exit0.
+;; Layout: prolog(87) checks(114) rsp(16) retval(19) jmp(5) dies(96) exit0(12).
+;; The rsp check reloads rax, so the return value is stashed to [slot+8]
+;; right after the call and reloaded before the retval check.
+(def- g-code ((slot-va i64) (code-va i64) (target-va i64)) -> str !io
+  (let* ((cans (g-canaries))
+         (prolog (bytes-concat (list
+                   (bytes-byte 72) (bytes-byte 137) (bytes-byte 224)
+                   (bytes-byte 72) (bytes-byte 137) (bytes-byte 5)
+                   (g-u32 (fx- slot-va (fx+ code-va 10)))
+                   (g-mov-imm64 3 (nth 0 cans))
+                   (g-mov-imm64 5 (nth 1 cans))
+                   (g-mov-imm64 12 (nth 2 cans))
+                   (g-mov-imm64 13 (nth 3 cans))
+                   (g-mov-imm64 14 (nth 4 cans))
+                   (g-mov-imm64 15 (nth 5 cans))
+                   (bytes-byte 191) (g-u32 60)
+                   (bytes-byte 232) (g-u32 (fx- target-va (fx+ code-va 80)))
+                   (bytes-byte 72) (bytes-byte 137) (bytes-byte 5)
+                   (g-u32 (fx- (fx+ slot-va 8) (fx+ code-va 87))))))
+         (_ (g-check "guard prolog is 87 bytes" (fx= (len prolog) 87)))
+         (checks (g-all-checks code-va 87 cans (g-regs) 0))
+         (_ (g-check "guard canary checks are 114 bytes" (fx= (len checks) 114)))
+         (rsp (bytes-concat (list
+                 (bytes-byte 72) (bytes-byte 139) (bytes-byte 5)
+                 (g-u32 (fx- slot-va (fx+ code-va 208)))
+                 (bytes-byte 72) (bytes-byte 57) (bytes-byte 224)
+                 (g-jne (fx- (fx+ code-va 313) (fx+ code-va 217))))))
+         (ret (bytes-concat (list
+                 (bytes-byte 72) (bytes-byte 139) (bytes-byte 5)
+                 (g-u32 (fx- (fx+ slot-va 8) (fx+ code-va 224)))
+                 (bytes-byte 72) (bytes-byte 61) (g-u32 15077)
+                 (g-jne (fx- (fx+ code-va 325) (fx+ code-va 236)))
+                 (bytes-byte 233) (g-u32 96))))
+         (dies (bytes-concat (list (g-die 11) (g-die 12) (g-die 13) (g-die 14)
+                                   (g-die 15) (g-die 16) (g-die 20) (g-die 30))))
+         (exit0 (bytes-concat (list (bytes-byte 191) (g-u32 0)
+                                    (bytes-byte 184) (g-u32 60)
+                                    (bytes-byte 15) (bytes-byte 5)))))
+    (bytes-concat (list prolog checks rsp ret dies exit0))))
+
+;; Assemble the static ELF: R+X code+payload segment + RW rsp-slot segment.
+(def- g-elf ((code str) (payload str)) -> str
+  (let* ((base 4194304)
+         (code-off 256)
+         (code-va (fx+ base code-off))
+         (file1 (fx+ code-off (+ (len code) (len payload))))
+         (pad1 (fx- 65536 file1))
+         (slot-va (fx+ base 65536))
+         (hdr (bytes-concat (list
+                (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 0)
+                (bytes-u64 0) (enc-u16 2) (enc-u16 62) (bytes-u32 1)
+                (bytes-u64 code-va) (bytes-u64 64) (bytes-u64 0) (bytes-u32 0)
+                (enc-u16 64) (enc-u16 56) (enc-u16 2) (enc-u16 0) (enc-u16 0) (enc-u16 0)
+                (bytes-u32 1) (bytes-u32 5) (bytes-u64 0) (bytes-u64 base) (bytes-u64 base)
+                (bytes-u64 file1) (bytes-u64 file1) (bytes-u64 4096)
+                (bytes-u32 1) (bytes-u32 6) (bytes-u64 65536) (bytes-u64 slot-va) (bytes-u64 slot-va)
+                (bytes-u64 8) (bytes-u64 8) (bytes-u64 4096)))))
+    (bytes-concat (list hdr (zero-bytes (fx- code-off (len hdr)))
+                        code payload (zero-bytes pad1) (zero-bytes 8)))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((bin-p (g-arg "--bin")) (sm-p (g-arg "--symmap"))
+        (out-p (g-arg "--out")) (mode (g-arg "--mode")))
+    (if (or (fx= (len bin-p) 0) (fx= (len sm-p) 0) (fx= (len out-p) 0))
+      (error "usage: w129_x64_guard_runner.aln --bin <guard.bin> --symmap <guard.json> --out <elf> --mode <positive|clobber-rbx|clobber-rsp>"))
+    (g-check "runner argv parsed" (or (equal mode "positive") (equal mode "clobber-rbx") (equal mode "clobber-rsp")))
+    (let* ((bin (read-file bin-p))
+           (jp (json/parse (read-file sm-p)))
+           (sm (cdr jp))
+           (clobber (or (equal mode "clobber-rbx") (equal mode "clobber-rsp")))
+           (payload (cond
+                      ((equal mode "clobber-rbx")
+                       (bytes-concat (list (bytes-byte 72) (bytes-byte 199) (bytes-byte 195)
+                                           (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                           (bytes-byte 195))))
+                      ((equal mode "clobber-rsp")
+                       (bytes-concat (list (bytes-byte 89) (bytes-byte 72) (bytes-byte 131) (bytes-byte 236)
+                                           (bytes-byte 16) (bytes-byte 255) (bytes-byte 225))))
+                      (t bin)))
+           (code-va (fx+ 4194304 256))
+           (target-off (if clobber 0 (g-sym-off sm "guard_target"))))
+      (g-check "guard_target present in symmap" (fx>= target-off 0))
+      (let* ((code-len 349)
+             (target-va (fx+ code-va (+ code-len target-off)))
+             (code (g-code (fx+ 4194304 65536) code-va target-va)))
+        (g-check "guard code is 349 bytes" (fx= (len code) code-len))
+        (write-file out-p (g-elf code payload))
+        (sys-exec (list "/bin/chmod" "+x" out-p) "")
+        (let* ((r (sys-exec (list out-p) ""))
+               (rc (at r 0))
+               (want (cond ((equal mode "clobber-rbx") 11) ((equal mode "clobber-rsp") 20) (t 0))))
+          (g-check (cat "x86-64 guard runner (" mode "): exit " (str rc) " == " (str want))
+            (fx= rc want))
+          0)))))

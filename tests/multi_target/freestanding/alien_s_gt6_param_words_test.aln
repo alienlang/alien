@@ -26,6 +26,46 @@
 (import json :as json)
 (import mt_test_helpers :only (a64-emit a64-movk a64-movz enc-u16 env-file-or find-qemu-usr-local rd-u32 words-to-bytes
                                zero-bytes))
+(import ml.cabi_harness :as ch)
+
+;; Strict mode: a missing required tool fails instead of skipping.
+;; Mirrors the --no-skip / ALIEN_NO_SKIP / CI=1 / CI=true contract.
+(def- gt6-strict? () -> bool (!io !exec)
+  (let ((env (sh/getenv "ALIEN_NO_SKIP")) (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
+        (equal ci "1") (equal ci "true"))))
+
+;; Counted skip: fail closed under strict mode, else one [SKIP] line + 1.
+(def- gt6-skip ((label str) (tool str)) -> i64 (!io !exec)
+  (if (gt6-strict?)
+    (error (cat "required test dependency missing: " tool " (" label ")"))
+    (progn (print (cat "[SKIP] " label ": " tool " not found")) 1)))
+
+;; Honest host C toolchain: the resolved cc-command argv (multi-word CC
+;; honored, e.g. CC="gcc -pipe"); nil when CC is unset and no compiler sits
+;; on PATH, in which case C-dependent checks skip (counted) instead of
+;; executing `-O2` as argv[0]. CC=/bin/false resolves and then fails loudly
+;; at the first real compile step.
+(def- gt6-cc () -> (list str) (!fs-ro !exec !try) (ch/cc-command))
+
+;; Optional Clang argv: $CLANG when set (loudly invalid when unresolvable),
+;; else clang on PATH, else nil (the clang link step skips, counted).
+(def- gt6-find-clang () -> (list str) (!fs-ro !exec !try)
+  (ch/compiler-command "CLANG" (list "clang")))
+
+;; Optional C++ argv: $CXX when set (loudly invalid when unresolvable),
+;; else c++ on PATH, else nil (the C++20 syntax step skips, counted).
+(def- gt6-find-cxx () -> (list str) (!fs-ro !exec !try)
+  (ch/compiler-command "CXX" (list "clang++" "g++" "c++")))
+
+;; True when `cc` answers --version as Clang (never by path substring), so a
+;; CC=clang.par toolchain can cover the second-compiler link step.
+(def- gt6-cc-is-clang ((cc (list str))) -> bool (!fs-ro !exec)
+  (if (null cc)
+    nil
+    (let ((r (sys-exec (list (car cc) "--version") "")))
+      (and (fx= (at r 0) 0) (s/contains (cat (at r 1) (at r 2)) "clang")))))
 
 ;; Print PASS or abort immediately with a diagnostic message.
 (def- gt6-check ((label str) (ok bool)) -> bool (!io)
@@ -445,49 +485,74 @@
         (a64-scan-words-clean-p b (fx+ i 4) n)))))
 
 ;; Test 1: Live x86-64 C-ABI execution (`x86-64-none` & hosted `--alien-s --target x86-64-linux`) at -O1/-O2/-Os.
-(def- test-x64-live ((alien str) (irv str) (dir str) (mod-f str) (c-f str)) -> bool (!io !fs !exec)
-  (let ((cc (or (sh/which "cc") "/usr/bin/cc")) (clang (sh/which "clang")) (cxx (sh/which "c++")))
-    (test-x64-opt alien irv cc clang cxx dir mod-f c-f "-O1")
-    (test-x64-opt alien irv cc clang cxx dir mod-f c-f "-O2")
-    (test-x64-opt alien irv cc clang cxx dir mod-f c-f "-Os")
-    (let* ((ho (cat dir "/hosted_x64.o")) (hbin (cat dir "/hosted_x64_run")))
-      (gt6-ok "hosted --alien-s x86-64-linux -O2 compile + verify"
-        (list alien "--alien-s" "--target" "x86-64-linux" "-O2" "--file" mod-f "--out-obj" ho "--verify-ir"))
-      (gt6-ok "hosted --alien-s x86-64-linux C99 link (-Wall -Werror)"
-        (list cc "-std=c99" "-Wall" "-Werror" (cat "-I" dir) c-f ho "-o" hbin))
-      (gt6-ok "hosted --alien-s x86-64-linux live execution" (list hbin)))
-    t))
+(def- test-x64-live ((alien str) (irv str) (dir str) (mod-f str) (c-f str)) -> i64 (!io !fs !exec !try)
+  (let ((cc (gt6-cc)) (clang (gt6-find-clang)) (cxx (gt6-find-cxx)))
+    (fx+ (test-x64-opt alien irv cc clang cxx dir mod-f c-f "-O1")
+         (fx+ (test-x64-opt alien irv cc clang cxx dir mod-f c-f "-O2")
+              (fx+ (test-x64-opt alien irv cc clang cxx dir mod-f c-f "-Os")
+                   (test-x64-hosted alien cc dir mod-f c-f))))))
 
-(def- test-x64-opt ((alien str) (irv str) (cc str) (clang (? str)) (cxx (? str))
-                    (dir str) (mod-f str) (c-f str) (opt str)) -> bool (!io !fs !exec)
-  (let ((o (cat dir "/x64_" opt ".o")) (h (cat dir "/gt6.h")) (mir (cat dir "/x64_" opt ".mir"))
-        (bin (cat dir "/x64_" opt)) (cbin (cat dir "/x64_clang_" opt)))
+;; Hosted --alien-s x86-64-linux compile always runs; the C99 link + run
+;; need the host C toolchain (counted skip when cc resolves nil).
+(def- test-x64-hosted ((alien str) (cc (list str)) (dir str) (mod-f str) (c-f str)) -> i64 (!io !fs !exec !try)
+  (let* ((ho (cat dir "/hosted_x64.o")) (hbin (cat dir "/hosted_x64_run")))
+    (gt6-ok "hosted --alien-s x86-64-linux -O2 compile + verify"
+      (list alien "--alien-s" "--target" "x86-64-linux" "-O2" "--file" mod-f "--out-obj" ho "--verify-ir"))
+    (if (null cc)
+      (gt6-skip "hosted --alien-s x86-64-linux C99 link" "CC")
+      (progn
+        (gt6-ok "hosted --alien-s x86-64-linux C99 link (-Wall -Werror)"
+          (append cc (list "-std=c99" "-Wall" "-Werror" (cat "-I" dir) c-f ho "-o" hbin)))
+        (gt6-ok "hosted --alien-s x86-64-linux live execution" (list hbin))
+        0))))
+
+(def- test-x64-opt ((alien str) (irv str) (cc (list str)) (clang (list str)) (cxx (list str))
+                    (dir str) (mod-f str) (c-f str) (opt str)) -> i64 (!io !fs !exec !try)
+  (let ((o (cat dir "/x64_" opt ".o"))
+        (h (cat dir "/gt6.h"))
+        (mir (cat dir "/x64_" opt ".mir"))
+        (bin (cat dir "/x64_" opt))
+        (cbin (cat dir "/x64_clang_" opt)))
     (gt6-ok (cat "x86-64-none " opt " compile + header + MIR")
       (list alien "--target" "x86-64-none" opt "--file" mod-f "--out-obj" o "--emit-header" h "--emit-mir" mir "--verify-ir"))
     (gt6-ok (cat "x86-64-none " opt " alien-ir-verify --strict-unpriv")
       (list irv "--air-file" mir "--strict-unpriv" "--arch" "x86-64"))
     (check-mir-16b-align (cat "x86-64-none " opt) mir)
-    (gt6-ok (cat "x86-64-none " opt " C99 cc link (-Wall -Werror)")
-      (list cc "-std=c99" "-O2" "-Wall" "-Werror" (cat "-I" dir) c-f o "-o" bin))
-    (gt6-ok (cat "x86-64-none " opt " live cc C-caller execution (all 7..16w + ISR + SW + deep)") (list bin))
-    (if (and (stringp clang) (sh/exec-p clang))
-      (progn
-        (gt6-ok (cat "x86-64-none " opt " C99 clang -O2 link")
-          (list clang "-std=c99" "-O2" "-Wall" "-Werror" (cat "-I" dir) c-f o "-o" cbin))
-        (gt6-ok (cat "x86-64-none " opt " live clang C-caller execution") (list cbin)))
-      t)
-    (if (and (equal opt "-O2") (stringp cxx) (sh/exec-p cxx))
-      (gt6-ok "generated .h C++20 syntax (-Wall -Werror)"
-        (list cxx "-std=c++20" "-Wall" "-Werror" "-fsyntax-only" (cat "-I" dir) "-x" "c++" c-f))
-      t)
-    t))
+    (let* ((s-cc (if (null cc)
+                   (gt6-skip (cat "x86-64-none " opt " C99 cc link") "CC")
+                   (progn
+                     (gt6-ok (cat "x86-64-none " opt " C99 cc link (-Wall -Werror)")
+                       (append cc (list "-std=c99" "-O2" "-Wall" "-Werror" (cat "-I" dir) c-f o "-o" bin)))
+                     (gt6-ok (cat "x86-64-none " opt " live cc C-caller execution (all 7..16w + ISR + SW + deep)") (list bin))
+                     0)))
+           (s-clang (let ((cl (if (null clang) (if (gt6-cc-is-clang cc) cc nil) clang)))
+                      (if (null cl)
+                        (gt6-skip (cat "x86-64-none " opt " C99 clang link") "clang")
+                        (progn
+                          (gt6-ok (cat "x86-64-none " opt " C99 clang -O2 link")
+                            (append cl (list "-std=c99" "-O2" "-Wall" "-Werror" (cat "-I" dir) c-f o "-o" cbin)))
+                          (gt6-ok (cat "x86-64-none " opt " live clang C-caller execution") (list cbin))
+                          0))))
+           (s-cxx
+             (cond
+               ((not (equal opt "-O2")) 0)
+               ((null cxx) (gt6-skip "generated .h C++20 syntax" "CXX"))
+               (t
+                (progn
+                  (gt6-ok "generated .h C++20 syntax (-Wall -Werror)"
+                    (append cxx (list "-std=c++20" "-Wall" "-Werror" "-fsyntax-only" (cat "-I" dir) "-x" "c++" c-f)))
+                  0)))))
+      (fx+ s-cc (fx+ s-clang s-cxx)))))
 
 ;; Test 2: Live AArch64 execution (`aarch64-none` -O1/-O2/-Os under qemu-aarch64) + hosted `aarch64-linux` + Mach-O64 audit.
-(def- test-a64-live ((alien str) (irv str) (dir str) (mod-f str)) -> bool (!io !fs !exec)
+(def- test-a64-live ((alien str) (irv str) (dir str) (mod-f str)) -> i64 (!io !fs !exec !try)
   (let ((qemu (find-qemu-usr-local)))
     (test-a64-opt alien irv qemu dir mod-f "-O1")
     (test-a64-opt alien irv qemu dir mod-f "-O2")
     (test-a64-opt alien irv qemu dir mod-f "-Os")
+    (let ((s-qemu (if (null qemu)
+                     (gt6-skip "aarch64-none live qemu-aarch64 execution (all 7..16w + ISR->ISR + SW + deep + SP16)" "qemu-aarch64")
+                     0)))
     (gt6-ok "hosted --alien-s aarch64-linux -O2 compile + verify"
       (list alien "--alien-s" "--target" "aarch64-linux" "-O2" "--file" mod-f
             "--out-obj" (cat dir "/hosted_a64.o") "--verify-ir"))
@@ -495,9 +560,9 @@
     (test-macho-opt alien irv dir mod-f "aarch64-apple-none" "-O2" nil)
     (test-macho-opt alien irv dir mod-f "aarch64-apple-none" "-Os" nil)
     (test-macho-opt alien irv dir mod-f "aarch64-apple-ios" "-O2" "15.0")
-    t))
+      s-qemu)))
 
-(def- test-a64-opt ((alien str) (irv str) (qemu (? str)) (dir str) (mod-f str) (opt str)) -> bool (!io !fs !exec)
+(def- test-a64-opt ((alien str) (irv str) (qemu (? str)) (dir str) (mod-f str) (opt str)) -> i64 (!io !fs !exec !try)
   (let ((o (cat dir "/a64_" opt ".o")) (b (cat dir "/a64_" opt ".bin"))
         (sm-p (cat dir "/a64_" opt ".json")) (mir (cat dir "/a64_" opt ".mir")) (elf (cat dir "/a64_" opt ".elf")))
     (gt6-ok (cat "aarch64-none " opt " compile + bin + symmap + MIR")
@@ -509,12 +574,12 @@
     (let ((bb (read-file b)))
       (gt6-check (cat "aarch64-none " opt " 0 x18 / 0 x28 machine words") (a64-scan-words-clean-p bb 0 (len bb))))
     (if (null qemu)
-      (error "qemu-aarch64 not found")
+      0
       (let* ((jp (json/parse (read-file sm-p))) (sm (cdr jp)))
         (write-a64-elf elf (build-a64-gt6-runner sm) (read-file b))
         (sys-exec (list "/bin/chmod" "+x" elf) "")
         (gt6-ok (cat "aarch64-none " opt " live qemu-aarch64 execution (all 7..16w + ISR->ISR + SW + deep + SP16)") (list qemu elf))
-        t))))
+        0))))
 
 (def- test-macho-opt ((alien str) (irv str) (dir str) (mod-f str) (tgt str) (opt str) (minos (? str))) -> bool (!io !fs !exec)
   (let* ((o (cat dir "/macho_" tgt "_" opt ".o"))
@@ -537,9 +602,9 @@
 
 ;; Test 3: Ordinary Alien `--lib` multi-param regression (non-Typed-Alien-S; `--alien-s` fails closed on Wasm32),
 ;; including live x86-64 C execution and live Node.js Wasm32 instantiation & invocation returning 471.
-(def- test-ordinary-lib-regression ((alien str) (dir str)) -> bool (!io !fs !exec)
-  (let* ((cc (or (sh/which "cc") "/usr/bin/cc"))
-         (node (sh/which "node"))
+(def- test-ordinary-lib-regression ((alien str) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((cc (gt6-cc))
+         (node (let ((w (sh/which "node"))) (if (and (stringp w) (sh/exec-p w)) w nil)))
          (lf (cat dir "/mixed_lib.aln"))
          (cf (cat dir "/mixed_lib_drv.c"))
          (wf (cat dir "/mix.wasm"))
@@ -568,19 +633,25 @@
     (write-file js jssrc)
     (gt6-ok "ordinary --lib --freestanding x86-64 10-param mixed regression"
       (list alien "--target" "x86-64-linux" "--lib" "--lib-prefix" "mix_" "--freestanding" "-O2" "--file" lf "--out-obj" (cat dir "/mix_x64.o")))
-    (gt6-ok "ordinary --lib --freestanding x86-64 C link"
-      (list cc "-std=c99" "-Wall" "-Werror" cf (cat dir "/mix_x64.o") "-o" (cat dir "/mix_x64_run")))
-    (gt6-ok "ordinary --lib --freestanding x86-64 live execution (471)" (list (cat dir "/mix_x64_run")))
-    (gt6-ok "ordinary --lib --freestanding aarch64 10-param mixed regression"
-      (list alien "--target" "aarch64-linux" "--lib" "--freestanding" "-O2" "--file" lf "--out-obj" (cat dir "/mix_a64.o")))
-    (gt6-ok "ordinary --lib wasm32 10-param mixed regression"
-      (list alien "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--file" lf "--out-obj" wf))
-    (let ((wb (read-file wf)))
-      (gt6-check "ordinary --lib wasm32 valid \\0asm header" (and (fx>= (len wb) 8) (fx= (rd-u32 wb 0) 1836278016))))
-    (if (and (stringp node) (sh/exec-p node))
-      (gt6-ok "ordinary --lib wasm32 live Node.js call mix10_fn() == 471" (list node js wf))
-      (error "node not found for live Wasm32 regression check"))
-    t))
+    (let ((s-cc (if (null cc)
+                  (gt6-skip "ordinary --lib x86-64 C link" "CC")
+                  (progn
+                    (gt6-ok "ordinary --lib --freestanding x86-64 C link"
+                      (append cc (list "-std=c99" "-Wall" "-Werror" cf (cat dir "/mix_x64.o") "-o" (cat dir "/mix_x64_run"))))
+                    (gt6-ok "ordinary --lib --freestanding x86-64 live execution (471)" (list (cat dir "/mix_x64_run")))
+                    0))))
+      (gt6-ok "ordinary --lib --freestanding aarch64 10-param mixed regression"
+        (list alien "--target" "aarch64-linux" "--lib" "--freestanding" "-O2" "--file" lf "--out-obj" (cat dir "/mix_a64.o")))
+      (gt6-ok "ordinary --lib wasm32 10-param mixed regression"
+        (list alien "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--file" lf "--out-obj" wf))
+      (let ((wb (read-file wf)))
+        (gt6-check "ordinary --lib wasm32 valid \\0asm header" (and (fx>= (len wb) 8) (fx= (rd-u32 wb 0) 1836278016))))
+      (let ((s-node (if (null node)
+                      (gt6-skip "ordinary --lib wasm32 live Node.js call" "node")
+                      (progn
+                        (gt6-ok "ordinary --lib wasm32 live Node.js call mix10_fn() == 471" (list node js wf))
+                        0))))
+        (fx+ s-cc s-node)))))
 
 ;; Helper to write a forged MIR dump and assert `alien-ir-verify --strict-unpriv` rejects it with `need`.
 (def- gt6-irv-neg ((irv str) (dir str) (tag str) (arch str) (need str) (content str)) -> bool (!io !fs !exec)
@@ -650,17 +721,23 @@
     (reverse (car st))))
 
 ;; Test 2b: Large >4095 B (`sub-i12`, ~4480 B) shrink-wrapped AArch64 + x86-64 frame pin across -O1/-O2/-Os + live run.
-(def- test-large-sub-i12-frame ((alien str) (irv str) (dir str)) -> bool (!io !fs !exec)
+(def- test-large-sub-i12-frame ((alien str) (irv str) (dir str)) -> i64 (!io !fs !exec !try)
   (let* ((bf-f (cat dir "/big_frame16.aln"))
          (exp (big-frame-ref 3 540))
          (qemu (find-qemu-usr-local))
-         (cc (or (sh/which "cc") "/usr/bin/cc")))
+         (cc (gt6-cc)))
     (write-file bf-f (big-frame-src 540))
     (test-bigframe-a64-opt alien irv qemu dir bf-f "-O1" exp)
     (test-bigframe-a64-opt alien irv qemu dir bf-f "-O2" exp)
     (test-bigframe-a64-opt alien irv qemu dir bf-f "-Os" exp)
-    (let* ((xo (cat dir "/bf_x64.o")) (xh (cat dir "/bf_x64.h")) (xmir (cat dir "/bf_x64.mir"))
-           (xc (cat dir "/bf_x64_drv.c")) (xbin (cat dir "/bf_x64_run")))
+    (let* ((s-qemu (if (null qemu)
+                     (gt6-skip "big_frame16 live qemu-aarch64 execution" "qemu-aarch64")
+                     0))
+           (xo (cat dir "/bf_x64.o"))
+           (xh (cat dir "/bf_x64.h"))
+           (xmir (cat dir "/bf_x64.mir"))
+           (xc (cat dir "/bf_x64_drv.c"))
+           (xbin (cat dir "/bf_x64_run")))
       (write-file xc
         (cat "#include <stdint.h>\n#include \"bf_x64.h\"\nint main(void){"
              "if(big_frame16(0)!=77)return 1;if(big_frame16(3)!=" (str exp) "LL)return 2;return 0;}\n"))
@@ -668,11 +745,15 @@
         (list alien "--target" "x86-64-none" "-O2" "--file" bf-f "--out-obj" xo "--emit-header" xh "--emit-mir" xmir "--verify-ir"))
       (gt6-ok "big_frame16 (>4095 B) x86-64-none -O2 alien-ir-verify --strict-unpriv"
         (list irv "--air-file" xmir "--strict-unpriv" "--arch" "x86-64"))
-      (gt6-ok "big_frame16 (>4095 B) x86-64 C99 link" (list cc "-std=c99" "-Wall" "-Werror" (cat "-I" dir) xc xo "-o" xbin))
-      (gt6-ok "big_frame16 (>4095 B) x86-64 live execution" (list xbin)))
-    t))
+      (let ((s-cc (if (null cc)
+                    (gt6-skip "big_frame16 (>4095 B) x86-64 C99 link" "CC")
+                    (progn
+                      (gt6-ok "big_frame16 (>4095 B) x86-64 C99 link" (append cc (list "-std=c99" "-Wall" "-Werror" (cat "-I" dir) xc xo "-o" xbin)))
+                      (gt6-ok "big_frame16 (>4095 B) x86-64 live execution" (list xbin))
+                      0))))
+        (fx+ s-qemu s-cc)))))
 
-(def- test-bigframe-a64-opt ((alien str) (irv str) (qemu (? str)) (dir str) (bf-f str) (opt str) (exp i64)) -> bool (!io !fs !exec)
+(def- test-bigframe-a64-opt ((alien str) (irv str) (qemu (? str)) (dir str) (bf-f str) (opt str) (exp i64)) -> i64 (!io !fs !exec !try)
   (let ((o (cat dir "/bf_a64_" opt ".o")) (b (cat dir "/bf_a64_" opt ".bin"))
         (sm-p (cat dir "/bf_a64_" opt ".json")) (mir (cat dir "/bf_a64_" opt ".mir")) (elf (cat dir "/bf_a64_" opt ".elf")))
     (gt6-ok (cat "big_frame16 (>4095 B) aarch64-none " opt " compile + verify")
@@ -684,12 +765,12 @@
     (gt6-check (cat "big_frame16 aarch64-none " opt " MIR emits sub-i12 (>4095 B frame)")
       (s/contains (read-file mir) "(sub-i12 31 31 "))
     (if (null qemu)
-      (error "qemu-aarch64 not found")
+      0
       (let* ((jp (json/parse (read-file sm-p))) (sm (cdr jp)))
         (write-a64-elf elf (build-a64-bigframe-runner sm exp) (read-file b))
         (sys-exec (list "/bin/chmod" "+x" elf) "")
         (gt6-ok (cat "big_frame16 (>4095 B sub-i12) aarch64-none " opt " live qemu-aarch64 execution") (list qemu elf))
-        t))))
+        0))))
 
 ;; Shared valid 7w/8w/9w/10w MIR callee stubs for forged-dump negative tests.
 (def- neg-x64-cal7 () -> str
@@ -1021,27 +1102,204 @@
            "(ev 1 (air-fn \"isr_bad\") (tier2-v1 " sig0-x " 0 0 (entry-copy 0 0) (calls))))))\n"))
     t))
 
-;; Entrypoint: runs all x86-64, AArch64, >4095B sub-i12, Mach-O64, ordinary --lib/Wasm32, and fail-closed IRV tests.
+;; Test 5: Callee-saved canary guard over a real Alien caller+callee link.
+;; The library keeps sixteen call results live across later calls, so the
+;; suite first asserts from the emitted MIR that the compiler genuinely
+;; saves and restores callee-saved registers (x64 rbx/rbp/r12-r15; A64
+;; x19-x25 and d8-d15, with x26-x28 reserved). It then drives the
+;; independent-assembly guard runners live, including binaries whose one
+;; restore was removed from the compiled bytes, which must turn red.
+
+;; Slice of `txt` from `start` up to `stop`, or "" when `start` is absent.
+(def- gt6-section ((txt str) (start str) (stop str)) -> str
+  (let ((i (s/index-of txt start)))
+    (if (fx< i 0) ""
+      (let* ((rest (sub txt i (len txt)))
+             (j (if (equal stop "") -1 (s/index-of (sub rest 1 (len rest)) stop))))
+        (if (fx< j 0) rest (sub rest 0 (fx+ j 1)))))))
+
+;; True when a line starts with `pfx` and names register `r` as a token.
+(def- gt6-reg-line? ((ls (list str)) (pfx str) (r i64)) -> bool
+  (cond
+    ((null ls) nil)
+    ((and (s/starts-with (car ls) pfx) (s/contains (car ls) (cat " " (str r) " "))) t)
+    (t (gt6-reg-line? (cdr ls) pfx r))))
+
+;; True when every register in `rs` appears in a `pfx` instruction.
+(def- gt6-regs-in? ((ls (list str)) (pfx str) (rs (list i64))) -> bool
+  (or (null rs) (and (gt6-reg-line? ls pfx (car rs)) (gt6-regs-in? ls pfx (cdr rs)))))
+
+;; True when every register is restored by a pair load or a single load.
+(def- gt6-regs-restored? ((ls (list str)) (rs (list i64))) -> bool
+  (or (null rs)
+      (and (or (gt6-reg-line? ls "(ldp-off " (car rs)) (gt6-reg-line? ls "(ldr-x " (car rs)))
+           (gt6-regs-restored? ls (cdr rs)))))
+
+;; True when an x64 line stores register `r` into the frame.
+(def- gt6-x64-save? ((ls (list str)) (r i64)) -> bool
+  (cond
+    ((null ls) nil)
+    ((and (s/starts-with (car ls) "(3 5 -") (s/ends-with (car ls) (cat " " (str r) ")"))) t)
+    (t (gt6-x64-save? (cdr ls) r))))
+
+;; True when every x64 register is stored to and reloaded from the frame.
+(def- gt6-x64-regs-ok? ((ls (list str)) (rs (list i64))) -> bool
+  (or (null rs)
+      (and (gt6-x64-save? ls (car rs))
+           (gt6-reg-line? ls (cat "(2 " (str (car rs)) " 5 -") (car rs))
+           (gt6-x64-regs-ok? ls (cdr rs)))))
+
+;; Assert the guard library's MIR really saves and restores registers.
+(def- gt6-check-guard-mir ((tag str) (xmir str) (amir str)) -> bool (!io !fs-ro)
+  (let* ((x (gt6-section (read-file xmir) "(\"xfn:guard_target\"" "(\"xfn:guard_fmix\""))
+         (a (read-file amir))
+         (at (gt6-section a "(\"guard_target\"" "(\"guard_fmix\""))
+         (af (gt6-section a "(\"guard_fsum\"" ""))
+         (xls (s/split-str x "\n")) (als (s/split-str at "\n")) (fls (s/split-str af "\n")))
+    (gt6-check (cat "guard " tag " x64 guard_target saves+restores rbx/r12-r15 and pushes+pops rbp")
+      (and (gt6-x64-regs-ok? xls (list 3 12 13 14 15))
+           (s/contains x "\n(18 5)\n") (s/contains x "\n(19 5)\n")))
+    (gt6-check (cat "guard " tag " a64 guard_target saves+restores x19-x25")
+      (and (gt6-regs-in? als "(stp-off " (list 19 20 21 22 23 24 25))
+           (gt6-regs-restored? als (list 19 20 21 22 23 24 25))))
+    (gt6-check (cat "guard " tag " a64 guard_fsum saves+restores d8-d15")
+      (and (gt6-regs-in? fls "(stp-d-off " (list 8 9 10 11 12 13 14 15))
+           (gt6-regs-in? fls "(ldp-d-off " (list 8 9 10 11 12 13 14 15))))))
+
+;; Replace the four bytes at `i` with `bytes`.
+(def- gt6-patch4 ((bin str) (i i64) (bytes str)) -> str
+  (cat (sub bin 0 i) bytes (sub bin (fx+ i 4) (len bin))))
+
+;; Binaries with the rbx restore (`mov rbx,[rbp+d]`) turned into NOPs.
+;; The restore has to be unique, so the mutant can't silently patch decoys.
+(def- gt6-drop-x64-restore ((bin str)) -> str
+  (let* ((pat (bytes-concat (list (bytes-byte 72) (bytes-byte 139) (bytes-byte 93))))
+         (i (s/index-of bin pat)))
+    (if (or (fx< i 0) (fx>= (s/index-of (sub bin (fx+ i 1) (len bin)) pat) 0))
+      (error "guard x64 rbx restore is missing or not unique")
+      (gt6-patch4 bin i (bytes-concat (list (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)))))))
+
+;; Offset of the unique `ldp x20, x19, [x29, #imm]` word, or -1.
+(def- gt6-find-a64-restore ((bin str) (i i64) (found i64)) -> i64
+  (if (fx> (fx+ i 4) (len bin)) found
+    (let ((hit (fx= (fxand (rd-u32 bin i) 4290805759) 2839564212)))
+      (gt6-find-a64-restore bin (fx+ i 4)
+        (cond ((and hit (fx>= found 0)) -2) (hit i) (t found))))))
+
+;; Binaries with the x19/x20 restore turned into an AArch64 NOP.
+(def- gt6-drop-a64-restore ((bin str)) -> str
+  (let ((i (gt6-find-a64-restore bin 0 -1)))
+    (if (fx< i 0)
+      (error "guard a64 x19/x20 restore is missing or not unique")
+      (gt6-patch4 bin i (bytes-concat (list (bytes-byte 31) (bytes-byte 32) (bytes-byte 3) (bytes-byte 213)))))))
+
+(def- test-guarded-lib-call ((alien str) (alrun str) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((lib "tests/multi_target/freestanding/hosts_b/w129_guard_lib.aln")
+         (xbin (cat dir "/w129_guard_x64.bin")) (xsm (cat dir "/w129_guard_x64.json"))
+         (abin (cat dir "/w129_guard_a64.bin")) (asm (cat dir "/w129_guard_a64.json"))
+         (hr (sys-exec (list "uname" "-m") ""))
+         (host (if (fx= (at hr 0) 0) (s/trim (at hr 1)) ""))
+         (qemu (find-qemu-usr-local)))
+    (gt6-ok "guard lib x86-64-none -O2 compile + --verify-ir"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-fp-simd" "--file" lib
+            "--out-obj" (cat dir "/w129_guard_x64.o") "--out-bin" xbin "--emit-symmap" xsm
+            "--emit-mir" (cat dir "/w129_guard_x64.mir") "--verify-ir"))
+    (gt6-ok "guard lib aarch64-none -O2 compile + --verify-ir"
+      (list alien "--target" "aarch64-none" "-O2" "--allow-fp-simd" "--file" lib
+            "--out-obj" (cat dir "/w129_guard_a64.o") "--out-bin" abin "--emit-symmap" asm
+            "--emit-mir" (cat dir "/w129_guard_a64.mir") "--verify-ir"))
+    (gt6-ok "guard lib x86-64-none -Os compile + --verify-ir"
+      (list alien "--target" "x86-64-none" "-Os" "--allow-fp-simd" "--file" lib
+            "--out-obj" (cat dir "/w129_guard_x64_os.o")
+            "--emit-mir" (cat dir "/w129_guard_x64_os.mir") "--verify-ir"))
+    (gt6-ok "guard lib aarch64-none -Os compile + --verify-ir"
+      (list alien "--target" "aarch64-none" "-Os" "--allow-fp-simd" "--file" lib
+            "--out-obj" (cat dir "/w129_guard_a64_os.o")
+            "--emit-mir" (cat dir "/w129_guard_a64_os.mir") "--verify-ir"))
+    (gt6-check-guard-mir "-O2" (cat dir "/w129_guard_x64.mir") (cat dir "/w129_guard_a64.mir"))
+    (gt6-check-guard-mir "-Os" (cat dir "/w129_guard_x64_os.mir") (cat dir "/w129_guard_a64_os.mir"))
+    (let* ((s-x64 (if (equal host "x86_64")
+                    (test-guard-x64 alrun dir xbin xsm)
+                    (gt6-skip "guard x86-64 canary runner (positive + clobbers)" "x86-64 host")))
+           (s-a64 (if (null qemu)
+                    (gt6-skip "guard AArch64 canary runner (positive + clobbers)" "qemu-aarch64")
+                    (test-guard-a64 alrun dir abin asm qemu))))
+      (fx+ s-x64 s-a64))))
+
+;; Drive the x86-64 guard live: real bytes pass, both hand-encoded mutants
+;; trap, and removing the compiled rbx restore turns the guard red.
+(def- test-guard-x64 ((alrun str) (dir str) (bin str) (sm str)) -> i64 (!io !fs !exec !try)
+  (let ((libs (list "--lib-dir" "lib" "--lib-dir" "tests/multi_target"
+                     "--lib-dir" "tests/multi_target/freestanding/hosts_b"))
+        (drv "tests/multi_target/freestanding/hosts_b/w129_x64_guard_runner.aln")
+        (mut (cat dir "/w129_guard_x64_norestore.bin")))
+    (write-file mut (gt6-drop-x64-restore (read-file bin)))
+    (gt6-ok "guard x86-64 canary runner (positive: exit 0)"
+      (append (list alrun) (append libs (list drv "--bin" bin "--symmap" sm
+        "--out" (cat dir "/w129_guard_x64.elf") "--mode" "positive"))))
+    (gt6-ok "guard x86-64 canary runner (clobber-rbx traps exit 11)"
+      (append (list alrun) (append libs (list drv "--bin" bin "--symmap" sm
+        "--out" (cat dir "/w129_guard_x64c.elf") "--mode" "clobber-rbx"))))
+    (gt6-ok "guard x86-64 canary runner (clobber-rsp traps exit 20)"
+      (append (list alrun) (append libs (list drv "--bin" bin "--symmap" sm
+        "--out" (cat dir "/w129_guard_x64sp.elf") "--mode" "clobber-rsp"))))
+    (gt6-fail "guard x86-64 removed rbx restore turns red (exit 11)" "exit 11 == 0"
+      (append (list alrun) (append libs (list drv "--bin" mut "--symmap" sm
+        "--out" (cat dir "/w129_guard_x64mut.elf") "--mode" "positive"))))
+    0))
+
+;; Drive the AArch64 guard under qemu-aarch64 across every mode, including
+;; the removed x19/x20 restore, which has to trap on the x19 canary.
+(def- test-guard-a64 ((alrun str) (dir str) (bin str) (sm str) (qemu str)) -> i64 (!io !fs !exec !try)
+  (let ((libs (list "--lib-dir" "lib" "--lib-dir" "tests/multi_target"
+                     "--lib-dir" "tests/multi_target/freestanding/hosts_b"))
+        (drv "tests/multi_target/freestanding/hosts_b/w129_a64_guard_runner.aln")
+        (mut (cat dir "/w129_guard_a64_norestore.bin")))
+    (write-file mut (gt6-drop-a64-restore (read-file bin)))
+    (gt6-ok "guard AArch64 canary runner (positive: exit 0)"
+      (append (list alrun) (append libs (list drv "--bin" bin "--symmap" sm
+        "--out" (cat dir "/w129_guard_a64.elf") "--mode" "positive" "--qemu" qemu))))
+    (gt6-ok "guard AArch64 canary runner (clobber-x19 traps exit 11)"
+      (append (list alrun) (append libs (list drv "--bin" bin "--symmap" sm
+        "--out" (cat dir "/w129_guard_a64c19.elf") "--mode" "clobber-x19" "--qemu" qemu))))
+    (gt6-ok "guard AArch64 canary runner (clobber-d8 traps exit 22)"
+      (append (list alrun) (append libs (list drv "--bin" bin "--symmap" sm
+        "--out" (cat dir "/w129_guard_a64cd8.elf") "--mode" "clobber-d8" "--qemu" qemu))))
+    (gt6-ok "guard AArch64 canary runner (clobber-sp traps exit 40)"
+      (append (list alrun) (append libs (list drv "--bin" bin "--symmap" sm
+        "--out" (cat dir "/w129_guard_a64sp.elf") "--mode" "clobber-sp" "--qemu" qemu))))
+    (gt6-fail "guard AArch64 removed x19/x20 restore turns red (exit 11)" "exit 11 == 0"
+      (append (list alrun) (append libs (list drv "--bin" mut "--symmap" sm
+        "--out" (cat dir "/w129_guard_a64mut.elf") "--mode" "positive" "--qemu" qemu))))
+    0))
+
+;; Entrypoint: runs all x86-64, AArch64, >4095B sub-i12, Mach-O64, ordinary --lib/Wasm32, guard, and fail-closed IRV tests.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien (env-file-or "ALIEN_BIN" "build/alien"))
          (irv (env-file-or "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
+         (alrun (env-file-or "ALIEN_RUN_BIN" "build/alien-run"))
          (dir (sh/mktemp-dir "alien-s-gt6"))
          (mod-f (cat dir "/gt6.aln"))
          (c-f (cat dir "/drv.c")))
     (write-file mod-f (gt6-alien-s-src))
     (write-file c-f (gt6-c-driver-src))
     (let ((res (xa-try (lambda ()
-                         (test-x64-live alien irv dir mod-f c-f)
-                         (test-a64-live alien irv dir mod-f)
-                         (test-large-sub-i12-frame alien irv dir)
-                         (test-ordinary-lib-regression alien dir)
                          (test-neg-front alien dir mod-f)
                          (test-neg-irv-in irv dir)
                          (test-neg-irv-out irv dir)
                          (test-neg-irv-h1-m1 irv dir)
                          (test-neg-irv-m2-isr irv dir)
-                         t))))
+                         (let* ((s1 (test-x64-live alien irv dir mod-f c-f))
+                                (s2 (test-a64-live alien irv dir mod-f))
+                                (s3 (test-large-sub-i12-frame alien irv dir))
+                                (s4 (test-ordinary-lib-regression alien dir))
+                                (s5 (test-guarded-lib-call alien alrun dir)))
+                           (fx+ s1 (fx+ s2 (fx+ s3 (fx+ s4 s5)))))))))
       (sh/rm-rf dir)
       (if (and (vecp res) (eq (at res 0) 'ok))
-        (progn (print "[PASS] alien_s_gt6_param_words_test: all multi-target 7..16-word checks passed") 0)
+        (let ((sk (at res 1)))
+          (print (if (fx= sk 0)
+                   "[PASS] alien_s_gt6_param_words_test: all multi-target 7..16-word checks passed (0 skips)"
+                   (cat "[PASS] alien_s_gt6_param_words_test: all multi-target 7..16-word checks passed (" (str sk) " skips)")))
+          0)
         (error (str (if (vecp res) (at res 1) res)))))))

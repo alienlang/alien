@@ -3,6 +3,26 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
+
+;; Strict mode: a missing required tool fails instead of skipping.
+(def- nab-strict? () -> bool (!io !exec)
+  (let ((env (sh/getenv "ALIEN_NO_SKIP")) (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
+        (equal ci "1"))))
+
+;; Counted skip: fail closed under strict mode, else one [SKIP] line + 1.
+(def- nab-skip ((name str)) -> i64 (!io !exec)
+  (if (nab-strict?)
+    (error (cat "required test dependency missing: " name))
+    (progn (print (cat "[SKIP] " name " not found")) 1)))
+
+;; Honest host C toolchain: the resolved cc-command argv (multi-word CC
+;; honored); nil when CC is unset and no compiler sits on PATH, in which
+;; case C-dependent checks skip (counted). CC=/bin/false resolves and then
+;; fails loudly at the first real compile step.
+(def- nab-cc () -> (list str) (!fs-ro !exec !try) (ch/cc-command))
 
 ;; Run a build or caller and keep its diagnostics with the failing command.
 (def- run-ok ((args (list str))) -> str !exec
@@ -15,10 +35,8 @@
   (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
 
 ;; Keep missing tool behavior explicit for local and strict runs.
-(def- skip ((name str)) -> bool (!io !exec)
-  (if (or (member "--no-skip" (sys-argv)) (equal (sh/getenv "ALIEN_NO_SKIP") "1"))
-    (error (cat "required test dependency missing: " name))
-    (progn (print (cat "[SKIP] " name " not found")) nil)))
+;; (Superseded by nab-skip, which also honors CI=1 and counts skips.)
+(def- skip ((name str)) -> i64 (!io !exec) (nab-skip name))
 
 ;; Define a vtable with forward references, including private code, and a separate immutable table.
 (def- statics-src () -> str
@@ -132,24 +150,25 @@ __attribute__((noreturn)) void _start(void) {
       (run-traps bin (cdr cases)))))
 
 ;; Link and execute both Linux C ABI variants, including SysV PIE/RELRO and AAPCS64 without a C library.
-(def- link-and-run ((target str) (cc str) (qemu str) (source str) (obj str) (bin str)) -> bool (!exec !io)
+(def- link-and-run ((target str) (cc (list str)) (qemu str) (source str) (obj str) (bin str)) -> bool (!exec !io)
   (let* ((native (equal target "x86-64-linux"))
          (opts (if native '("-fPIE" "-pie" "-Wl,-z,relro,-z,now")
                  '("-static" "-nostdlib" "-ffreestanding" "-DKERNEL_START")))
-         (args (append (list cc "-std=c99" "-O0" "-Wall" "-Wextra" "-Werror" "-fno-stack-protector") opts)))
+         (args (append cc (append (list "-std=c99" "-O0" "-Wall" "-Wextra" "-Werror" "-fno-stack-protector") opts))))
     (run-ok (append args (list source obj "-o" bin)))
     (run-ok (if native (list bin) (list qemu bin)))
     (and (check t (cat target " C99 vtable, 8 MiB BSS, slice address and byte-exact 24/32/48-byte results"))
          (or (not native) (run-traps bin '("n" "s" "w" "a" "b"))))))
 
 ;; Structural ELF checks stand independently of the compiler and its verifier when readelf is available.
-(def- inspect-elf ((readelf (? str)) (obj str) (target str)) -> bool (!io !exec)
-  (if (not (stringp readelf)) (skip "readelf")
+(def- inspect-elf ((readelf (? str)) (obj str) (target str)) -> i64 (!io !exec)
+  (if (not (stringp readelf)) (nab-skip "readelf")
     (let ((out (run-ok (list readelf "-SWr" obj))))
       (check (and (s/contains out "NOBITS") (s/contains out "800000")
                   (s/contains out ".rodata.static") (s/contains out ".rela.data.rel.ro.static")
                   (s/contains out (if (equal target "x86-64-linux") "R_X86_64_64" "R_AARCH64_ABS64")))
-        (cat target " ELF section flags and absolute relocations")))))
+        (cat target " ELF section flags and absolute relocations"))
+      0)))
 
 ;; Reject altered relocation targets and an AArch64 leaf which omits its indirect result convention.
 (def- reject-evidence ((verifier str) (mir str) (obj str) (target str) (old str) (new str) (need str))
@@ -378,13 +397,18 @@ __attribute__((noreturn)) void _start(void) {
   (run-ok (compile-args alien "x86-64-windows" src obj '("-Os")))
   (check t "COFF .rdata with IMAGE_REL_AMD64_ADDR64"))
 
+;; Cross AArch64 toolchain: $AARCH64_CC when set (loudly invalid when
+;; unresolvable), else aarch64-linux-gnu-gcc on PATH, else nil (counted skip).
+(def- nab-cross () -> (list str) (!fs-ro !exec !try)
+  (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc")))
+
 ;; Run the positive cases before replacing the source with focused invalid forms.
-(def- test-in-dir ((alien str) (dir str)) -> i64 (!io !fs !exec)
+(def- test-in-dir ((alien str) (dir str)) -> i64 (!io !fs !exec !try)
   (let* ((src (cat dir "/leaves.als")) (cc-src (cat dir "/caller.c"))
          (hdr (cat dir "/generated.h")) (obj (cat dir "/leaves.o")) (bin (cat dir "/caller"))
          (mir (cat dir "/leaves.mir"))
          (verifier (sh/getenv-or "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
-         (cc (sh/which "gcc")) (cross (sh/which "aarch64-linux-gnu-gcc")) (qemu (sh/which "qemu-aarch64"))
+         (cc (nab-cc)) (cross (nab-cross)) (qemu (sh/which "qemu-aarch64"))
          (readelf (sh/which "readelf"))
          (host (s/trim (run-ok '("uname" "-m")))))
     (write-file src (cat (statics-src) (buffer-src) (slice-src) (results-src)))
@@ -397,12 +421,16 @@ __attribute__((noreturn)) void _start(void) {
     (reject-evidence verifier mir obj "x86-64-linux" "(reloc 0 \"plus8\")"
       "(reloc 0 \"constants\")" "ELF static address relocation differs from the verified slots")
     (check (< (len (read-file obj)) 8192) "8 MiB BSS keeps the x86-64 object below 8 KiB")
-    (let* ((xobj (inspect-elf readelf obj "x86-64-linux"))
-           (xrun (if (and (stringp cc) (equal host "x86_64")) (link-and-run "x86-64-linux" cc "" cc-src obj bin) (skip "native x86-64 GCC")))
+    (let* ((xelf (inspect-elf readelf obj "x86-64-linux"))
+           (xrun (if (and (not (null cc)) (equal host "x86_64"))
+                    (progn (link-and-run "x86-64-linux" cc "" cc-src obj bin) 0)
+                    (nab-skip "native x86-64 CC")))
            (_a (run-ok (compile-args alien "aarch64-linux" src obj (list "-O1" "--allow-static-mut" "--allow-fp-simd" "--emit-header" hdr "--emit-mir" mir))))
            (_x8 (reject-evidence verifier mir obj "aarch64-linux" "(a64-sret)" "legacy" "call-clobbered dead register"))
-           (aobj (inspect-elf readelf obj "aarch64-linux"))
-           (arun (if (and (stringp cross) (stringp qemu)) (link-and-run "aarch64-linux" cross qemu cc-src obj bin) (skip "AArch64 cross-GCC or QEMU"))))
+           (aelf (inspect-elf readelf obj "aarch64-linux"))
+           (arun (if (and (not (null cross)) (stringp qemu))
+                    (progn (link-and-run "aarch64-linux" cross qemu cc-src obj bin) 0)
+                    (nab-skip "AArch64 cross-CC or QEMU"))))
       (verify-portable-statics alien src obj)
       (verify-damage alien verifier dir "x86-64-linux" elf-damage)
       (verify-damage alien verifier dir "aarch64-linux" elf-damage)
@@ -429,8 +457,11 @@ __attribute__((noreturn)) void _start(void) {
       (reject alien src obj "(def f ((x f64)) -> i64 (let ((s (slice u8) (slice-from-addr x 0))) (return 0)))" "expected")
       (reject alien src obj "(def f () -> (c-struct Out (a i64) (b i64)) (return 1 2))" "larger than 16 bytes")
       (reject alien src obj "(def f () -> (c-struct Out (a i64) (b i64) (c i64)) (return 1 2))" "one expression per field")
-      (print (if (and xobj xrun aobj arun) "native-abi: ALL PASSED" "native-abi: PASSED-WITH-SKIPS"))
-      0)))
+      (let ((sk (fx+ xelf (fx+ xrun (fx+ aelf arun)))))
+        (print (if (fx= sk 0)
+                 "native-abi: ALL PASSED (0 skips)"
+                 (cat "native-abi: PASSED-WITH-SKIPS (" (str sk) " skips)")))
+        0))))
 
 ;; Run in an isolated directory, honoring a CLI override for compiler A/B runs.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
