@@ -855,6 +855,32 @@
       (probe-wire-burst port pub path (fx- n 1)
         (if (and (not (null r)) (fx= (at r 1) 0) (fx= (at r 2) 1)) (fx+ ok 1) ok)))))
 
+;; What one probe of probe-idle-burst saw: 0 nonce reuse and wire EOF.
+(data IdleAns (IdleAns (good bool)))
+
+;; Start n probes of path, each in an actor that answers to.
+(def- start-idle-probes ((port i64) (pub str) (path str) (n i64) (to (pid IdleAns))) -> bool (!io !fs-ro !actors)
+  (if (fx<= n 0)
+    t
+    (progn
+      (spawn (lambda () (send to (IdleAns (fx= (probe-wire-burst port pub path 1 0) 1)))) nil)
+      (start-idle-probes port pub path (fx- n 1) to))))
+
+;; Wait for n answers and return ok plus how many of them are good.
+(def- count-idle-probes ((n i64) (ok i64)) -> i64 !actors
+  (if (fx<= n 0)
+    ok
+    (recv-match
+      ((IdleAns good) (count-idle-probes (fx- n 1) (if good (fx+ ok 1) ok)))
+      ((:after 15000) ok))))
+
+;; Like probe-wire-burst, for a path that leaves the keep-alive connection open, so that the server ends it only when its
+;; read timeout of 4 s has passed. All n probes wait for that at the same time.
+(def- probe-idle-burst ((port i64) (pub str) (path str) (n i64)) -> i64 (!io !fs-ro !actors)
+  (let (((me (pid IdleAns)) (self)))
+    (start-idle-probes port pub path n me)
+    (count-idle-probes n 0)))
+
 ;; Probe path over the wire and check label: 0 nonce reuses, prompt EOF, and at least lo and (unless hi is
 ;; negative) at most hi server records.
 (def- check-wire ((port i64) (pub str) (path str) (conn-hdr str) (lo i64) (hi i64) (label str)) -> bool (!io !fs-ro)
@@ -950,7 +976,7 @@
 
 ;; A producer actor that did not start an HTTPS stream must complete acr-http-stream-end promptly on both
 ;; a live writer and an already-exited writer, with 0 AEAD nonce reuse, 0 FD leak, and 0 stale down notices.
-(def- test-cross-actor-stream-end ((port i64) (pub str)) -> bool (!io !fs-ro)
+(def- test-cross-actor-stream-end ((port i64) (pub str)) -> bool (!io !fs-ro !actors)
   (check-wire port pub "/child-end" "close" 3 -1 "CROSS-END wire probe saw 0 nonce reuses and prompt EOF")
   (let* ((s0 (pinned-session port pub "CROSS-END pinned session"))
          (s1 (ka-step s0 "CROSS-END 5x live-writer producer stream-end" "/child-end" "c1c2" 5))
@@ -958,7 +984,7 @@
     (check-stale-zero s2 "CROSS-END keep-alive /stale follow-up served"
       "CROSS-END 0 stale down notices left in connection actor"))
   (let* ((fd0 (len (sys-readdir "/proc/self/fd")))
-         (ok-c (probe-wire-burst port pub "/child-end" 10 0))
+         (ok-c (probe-idle-burst port pub "/child-end" 10))
          (fd1 (len (sys-readdir "/proc/self/fd"))))
     (check (cat "CROSS-END 10x burst saw 0 nonce reuse and EOF (" (str ok-c) "/10)") (fx= ok-c 10))
     (check (cat "CROSS-END server open FDs bounded (before=" (str fd0) " after=" (str fd1) ")")
