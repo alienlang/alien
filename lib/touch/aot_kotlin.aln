@@ -125,9 +125,9 @@
                (sp1 (make-ktstrpool (cons (cons s idx) (ktstrpool-items sp)) (map-put imap s idx) (fx+ idx 1))))
           (cons (ktst-with-str-pool st sp1) idx))
         (cons st hit))))
-  ;; Look up lexical variable name in scoped assoc env.
-  (def- env-get ((env (list (pair str str))) (nm str)) -> str
-    (cond ((null env) "") ((equal (car (car env)) nm) (cdr (car env))) (t (env-get (cdr env) nm))))
+  ;; Lexical env is a (map str str) from variable name to Kotlin slot name;
+  ;; map-put overwrite gives the same most-recent-wins result as the old list
+  ;; scan, with O(1) lookup instead of a linear equal scan per MEVar.
   ;; ---------------------------------------------------------------------------
   ;; MIR-Mob expression lowering to ANF Kotlin statements with slot reuse
   ;; ---------------------------------------------------------------------------
@@ -162,22 +162,22 @@
            (st2 (emit-line st1 (cat sn " = " rhs))))
       (KtOk st2 sn sl nil)))
   ;; Lower an ordered argument list left-to-right, returning ArgsEnded on METrap.
-  (def- lower-args ((es (list fe/MirExpr)) (env (list (pair str str))) (st KtSt)
+  (def- lower-args ((es (list fe/MirExpr)) (env (map str str)) (st KtSt)
                     (exs (list str)) (sls (list i64))) -> ArgsRes
     (if (null es) (ArgsOk st (reverse exs) (reverse sls))
       (match (lower-expr (car es) env st nil) ((KtErr c m) (ArgsErr c m))
         ((KtOk st1 ex sl ended)
          (if ended (ArgsEnded (free-slots st1 sls)) (lower-args (cdr es) env st1 (cons ex exs) (cons sl sls)))))))
   ;; Lower one MirExpr node into Kotlin ANF statements.
-  (def- lower-expr ((e fe/MirExpr) (env (list (pair str str))) (st KtSt) (in-tail bool)) -> KtRes
+  (def- lower-expr ((e fe/MirExpr) (env (map str str)) (st KtSt) (in-tail bool)) -> KtRes
     (let ((rt (ktst-rt st)))
       (match e ((fe/MENil) (KtOk st (cat rt ".AlienVal.NilVal") -1 nil))
         ((fe/MEBool v) (KtOk st (cat rt ".AlienVal.BoolVal." (if v "TRUE" "FALSE")) -1 nil))
         ((fe/MEInt v) (KtOk st (cat rt ".AlienVal.IntVal(" (str v) "L)") -1 nil))
         ((fe/MEStr s) (let ((ir (intern-str st s))) (KtOk (car ir) (cat "ctx.constStr(" (str (cdr ir)) ")") -1 nil)))
         ((fe/MEVar nm)
-         (let ((vn (env-get env nm)))
-           (if (equal vn "") (KtErr (p/AM-ERR-VERIFY) (cat "unbound var: " nm)) (KtOk st vn -1 nil))))
+         (let ((vn (map-get env nm)))
+           (if (null vn) (KtErr (p/AM-ERR-VERIFY) (cat "unbound var: " nm)) (KtOk st vn -1 nil))))
         ((fe/MELet bs body) (lower-let bs body env st in-tail))
         ((fe/MEIf c t-e f-e) (lower-if c t-e f-e env st in-tail))
         ((fe/MECase sc arms dflt) (lower-case sc arms dflt env st in-tail))
@@ -212,7 +212,7 @@
         ((fe/MECall nm fidx args is-tail is-self) (lower-call nm fidx args is-tail is-self env st in-tail))
         ((fe/METrap code) (KtOk (emit-line st (cat "throw " rt ".AlienTrap(" (str code) ")")) "" -1 t)))))
   ;; Lower sequential MELet bindings reusing slots cleanly across scope exit.
-  (def- lower-let ((bs (list fe/MirBind)) (body fe/MirExpr) (env (list (pair str str)))
+  (def- lower-let ((bs (list fe/MirBind)) (body fe/MirExpr) (env (map str str))
                    (st KtSt) (in-tail bool)) -> KtRes
     (if (null bs) (lower-expr body env st in-tail)
       (let* ((b (car bs)) (bn (fe/mirbind-name b)))
@@ -221,14 +221,14 @@
             (cond (ended (KtOk st1 "" -1 t)) ((equal bn "_") (lower-let (cdr bs) body env (free-slot st1 vsl) in-tail))
               (t
                (let* ((al (alloc-slot (free-slot st1 vsl))) (st2 (car al)) (bsl (cdr al)) (bsn (slot-name st2 bsl))
-                      (st3 (emit-line st2 (cat bsn " = " vex))) (env1 (cons (cons bn bsn) env)))
+                      (st3 (emit-line st2 (cat bsn " = " vex))) (env1 (map-put env bn bsn)))
                  (match (lower-let (cdr bs) body env1 st3 in-tail) ((KtErr c m) (KtErr c m))
                    ((KtOk st4 rex rsl rend)
                     (if (and (not rend) (fx= rsl -1) (equal rex bsn)) (KtOk st4 rex bsl nil)
                       (KtOk (free-slot st4 bsl) rex rsl rend))))))))))))
   ;; Lower MEIf into an if/else storing both non-ended branch results in one shared slot.
   (def- lower-if ((c fe/MirExpr) (t-e fe/MirExpr) (f-e fe/MirExpr)
-                  (env (list (pair str str))) (st KtSt) (in-tail bool)) -> KtRes
+                  (env (map str str)) (st KtSt) (in-tail bool)) -> KtRes
     (match (lower-expr c env st nil) ((KtErr code m) (KtErr code m))
       ((KtOk st1 cex csl cend)
        (if cend (KtOk st1 "" -1 t)
@@ -255,7 +255,7 @@
       (emit-case-tests (cdr arms) sn hk (fx+ idx 1) (emit-case-keys (fe/mircasearm-keys (car arms)) sn hk idx st))))
   ;; Emit MECase if/else-if/else chain over hit index hk.
   (def- lower-case-arms ((arms (list fe/MirCaseArm)) (dflt fe/MirExpr) (hk str) (idx i64)
-                         (rsn str) (env (list (pair str str))) (st KtSt) (in-tail bool)
+                         (rsn str) (env (map str str)) (st KtSt) (in-tail bool)
                          (has-prev bool) (all-ended bool)) -> (res/Result (pair KtSt bool) (pair i64 str))
     (if (null arms)
       (let ((st1 (if has-prev (open-arm st t "" 0) st)))
@@ -272,7 +272,7 @@
              (lower-case-arms (cdr arms) dflt hk (fx+ idx 1) rsn env st4 in-tail t (and all-ended bend))))))))
   ;; Lower MECase: evaluate scrutinee once, run metered key tests, branch on hk.
   (def- lower-case ((sc fe/MirExpr) (arms (list fe/MirCaseArm)) (dflt fe/MirExpr)
-                    (env (list (pair str str))) (st KtSt) (in-tail bool)) -> KtRes
+                    (env (map str str)) (st KtSt) (in-tail bool)) -> KtRes
     (match (lower-expr sc env st nil) ((KtErr c m) (KtErr c m))
       ((KtOk st1 scex scsl scend)
        (if scend (KtOk st1 "" -1 t)
@@ -289,18 +289,18 @@
              (line (cat "if (" hk " < 0) { ctx.chargeWork(1L); if (" tagn " == " (str tag) "L) " hk " = " (str idx) " }")))
         (emit-match-tests (cdr arms) tagn hk (fx+ idx 1) (emit-line st line)))))
   ;; Bind non-wildcard pattern fields from scrutinee slot sn into reusable slots.
-  (def- bind-match-fields ((bvs (list str)) (sn str) (fidx i64) (env (list (pair str str)))
+  (def- bind-match-fields ((bvs (list str)) (sn str) (fidx i64) (env (map str str))
                            (st KtSt) (bound (list i64)))
-        -> (pair KtSt (pair (list (pair str str)) (list i64)))
+        -> (pair KtSt (pair (map str str) (list i64)))
     (if (null bvs) (cons st (cons env bound))
       (let ((v (car bvs)))
         (if (equal v "_") (bind-match-fields (cdr bvs) sn (fx+ fidx 1) env st bound)
           (let* ((al (alloc-slot st)) (st1 (car al)) (bsl (cdr al)) (bsn (slot-name st1 bsl))
                  (rt (ktst-rt st1)) (st2 (emit-line st1 (cat bsn " = " rt ".structGet(" sn ", " (str fidx) ")"))))
-            (bind-match-fields (cdr bvs) sn (fx+ fidx 1) (cons (cons v bsn) env) st2 (cons bsl bound)))))))
+            (bind-match-fields (cdr bvs) sn (fx+ fidx 1) (map-put env v bsn) st2 (cons bsl bound)))))))
   ;; Emit MEMatch arm if/else chain over hit index hk, trapping ERR_INVALID if unmatched.
   (def- lower-match-arms ((arms (list fe/MirMatchArm)) (sn str) (hk str) (idx i64) (rsn str)
-                          (env (list (pair str str))) (st KtSt) (in-tail bool)
+                          (env (map str str)) (st KtSt) (in-tail bool)
                           (has-prev bool) (all-ended bool)) -> (res/Result (pair KtSt bool) (pair i64 str))
     (if (null arms)
       (let* ((rt (ktst-rt st)) (st1 (if has-prev (open-arm st t "" 0) st))
@@ -313,7 +313,7 @@
                  (st1 (if has-prev (open-arm st t "" 0) st)) (al (if wild (cons st1 -1) (alloc-slot st1)))
                  (st2 (car al)) (bsl (cdr al))
                  (bsn (if wild "" (slot-name st2 bsl))) (st3 (if wild st2 (emit-line st2 (cat bsn " = " sn))))
-                 (env1 (if wild env (cons (cons (car bvs) bsn) env))))
+                 (env1 (if wild env (map-put env (car bvs) bsn))))
             (match (lower-expr (fe/mirmatcharm-body arm) env1 st3 in-tail) ((KtErr c m) (res/Err (cons c m)))
               ((KtOk st4 bex bsl2 bend)
                (let* ((st5 (store-result st4 bend bsl2 rsn bex)) (st6 (free-slot st5 bsl))
@@ -329,7 +329,7 @@
                  (lower-match-arms (cdr arms) sn hk (fx+ idx 1) rsn env st6 in-tail t (and all-ended bend))))))))))
   ;; Lower MEMatch: extract struct tag first (trapping non-struct), run metered tests, branch.
   (def- lower-match ((sc fe/MirExpr) (arms (list fe/MirMatchArm))
-                     (env (list (pair str str))) (st KtSt) (in-tail bool)) -> KtRes
+                     (env (map str str)) (st KtSt) (in-tail bool)) -> KtRes
     (match (lower-expr sc env st nil) ((KtErr c m) (KtErr c m))
       ((KtOk st1 scex scsl scend)
        (if scend (KtOk st1 "" -1 t)
@@ -343,7 +343,7 @@
               (let ((st8 (free-slot (car pr) ssl)))
                 (if (cdr pr) (KtOk (free-slot st8 rsl) "" -1 t) (KtOk st8 rsn rsl nil))))))))))
   ;; Lower a short-circuit MEAnd (neg "") or MEOr (neg "!") chain keeping the deciding AlienVal uncoerced.
-  (def- lower-sc-loop ((es (list fe/MirExpr)) (env (list (pair str str))) (st KtSt) (rsn str) (neg str)) -> KtRes
+  (def- lower-sc-loop ((es (list fe/MirExpr)) (env (map str str)) (st KtSt) (rsn str) (neg str)) -> KtRes
     (let ((rt (ktst-rt st)))
       (match (lower-expr (car es) env st nil) ((KtErr c m) (KtErr c m))
         ((KtOk st1 ex sl ended)
@@ -354,7 +354,7 @@
                  (match (lower-sc-loop (cdr es) env st3 rsn neg) ((KtErr c m) (KtErr c m))
                    ((KtOk st4 _ _ _) (KtOk (emit-line (indent-1 st4) "}") rsn -1 nil)))))))))))
   ;; Lower MEAnd/MEOr; empty is the zero-operand runtime value suffix.
-  (def- lower-sc ((es (list fe/MirExpr)) (env (list (pair str str))) (st KtSt) (neg str) (empty str)) -> KtRes
+  (def- lower-sc ((es (list fe/MirExpr)) (env (map str str)) (st KtSt) (neg str) (empty str)) -> KtRes
     (cond ((null es) (KtOk st (cat (ktst-rt st) empty) -1 nil))
       ((null (cdr es)) (lower-expr (car es) env st nil))
       (t
@@ -362,7 +362,7 @@
          (match (lower-sc-loop es env st1 rsn neg) ((KtErr c m) (KtErr c m))
            ((KtOk st2 _ _ ended) (if ended (KtOk (free-slot st2 rsl) "" -1 t) (KtOk st2 rsn rsl nil))))))))
   ;; Lower MEProgn sequence where only the final expression inherits in-tail.
-  (def- lower-progn ((es (list fe/MirExpr)) (env (list (pair str str))) (st KtSt) (in-tail bool)) -> KtRes
+  (def- lower-progn ((es (list fe/MirExpr)) (env (map str str)) (st KtSt) (in-tail bool)) -> KtRes
     (cond ((null es) (KtOk st (cat (ktst-rt st) ".AlienVal.NilVal") -1 nil))
       ((null (cdr es)) (lower-expr (car es) env st in-tail))
       (t
@@ -375,14 +375,14 @@
                    (eu/rt-binop-call op "" rt a b))))
       (if (fx= (len call) 0) (KtErr (p/AM-ERR-VERIFY) (cat "unknown binop: " op)) (emit-to-slot st1 call))))
   ;; Lower MEStrOp evaluating operands left-to-right.
-  (def- lower-strop ((op str) (args (list fe/MirExpr)) (env (list (pair str str))) (st KtSt)) -> KtRes
+  (def- lower-strop ((op str) (args (list fe/MirExpr)) (env (map str str)) (st KtSt)) -> KtRes
     (match (lower-args args env st nil nil) ((ArgsErr c m) (KtErr c m)) ((ArgsEnded st1) (KtOk st1 "" -1 t))
       ((ArgsOk st1 exs sls)
        (let* ((rt (ktst-rt st1)) (st2 (free-slots st1 sls)) (call (eu/rt-strop-call op "" rt exs)))
          (if (fx= (len call) 0) (KtErr (p/AM-ERR-VERIFY) (cat "unknown strop: " op)) (emit-to-slot st2 call))))))
   ;; Lower a large element list (> 63 items) incrementally into a Kotlin Array<AlienVal> with O(1) slots.
   (def- fill-arr-incr ((es (list fe/MirExpr)) (an str) (i i64)
-                       (env (list (pair str str))) (st KtSt)) -> (res/Result (pair KtSt bool) (pair i64 str))
+                       (env (map str str)) (st KtSt)) -> (res/Result (pair KtSt bool) (pair i64 str))
     (if (null es) (res/Ok (cons st nil))
       (match (lower-expr (car es) env st nil) ((KtErr c m) (res/Err (cons c m)))
         ((KtOk st1 ex sl ended)
@@ -394,7 +394,7 @@
     (cond ((equal op "nilp") "NilVal") ((equal op "pairp") "PairVal") ((equal op "vecp") "VecVal")
       ((equal op "strp") "StrVal") ((equal op "intp") "IntVal") ((equal op "structp") "StructVal") (t "")))
   ;; Lower MEPrim operations including O(1)-slot incremental large vec literals.
-  (def- lower-prim ((op str) (args (list fe/MirExpr)) (env (list (pair str str))) (st KtSt)) -> KtRes
+  (def- lower-prim ((op str) (args (list fe/MirExpr)) (env (map str str)) (st KtSt)) -> KtRes
     (let* ((rt (ktst-rt st)) (na (if (equal op "vec") (len args) 0)))
       (if (fx> na 63)
         (let* ((ap (decl-arr st "va" na)) (st1 (car ap)) (an (cdr ap)))
@@ -413,7 +413,7 @@
              (if (fx= (len call) 0) (KtErr (p/AM-ERR-VERIFY) (cat "unknown prim: " op)) (emit-to-slot st2 call))))))))
   ;; Lower MEMkStruct with O(1)-slot incremental builder when > 63 fields.
   (def- lower-mk-struct ((tidx i64) (cid i64) (args (list fe/MirExpr))
-                         (env (list (pair str str))) (st KtSt)) -> KtRes
+                         (env (map str str)) (st KtSt)) -> KtRes
     (let* ((rt (ktst-rt st)) (tag (eu/native-struct-tag tidx cid)) (na (len args)))
       (if (fx> na 63)
         (let* ((ap (decl-arr st "sa" na)) (st1 (car ap)) (an (cdr ap)))
@@ -428,7 +428,7 @@
   ;; Lower MEMkVNode evaluating all 6 dynamic fields in exact MIR order.
   (def- lower-mk-vnode ((kind i64) (key fe/MirExpr) (props fe/MirExpr) (binds fe/MirExpr)
                         (ch fe/MirExpr) (style fe/MirExpr) (ex fe/MirExpr)
-                        (env (list (pair str str))) (st KtSt)) -> KtRes
+                        (env (map str str)) (st KtSt)) -> KtRes
     (match (lower-args (list key props binds ch style ex) env st nil nil) ((ArgsErr c m) (KtErr c m))
       ((ArgsEnded st1) (KtOk st1 "" -1 t))
       ((ArgsOk st1 exs sls)
@@ -454,7 +454,7 @@
         (rebind-tail-params (cdr exs) (cdr targets) st1))))
   ;; Lower MECall: self-tail calls emit metered loop backedges; other calls target Kernel_<shard>.
   (def- lower-call ((nm str) (fidx i64) (args (list fe/MirExpr)) (is-tail bool) (is-self bool)
-                    (env (list (pair str str))) (st KtSt) (in-tail bool)) -> KtRes
+                    (env (map str str)) (st KtSt) (in-tail bool)) -> KtRes
     (let ((_ (cons nm is-tail)))
       (match (lower-args args env st nil nil) ((ArgsErr c m) (KtErr c m)) ((ArgsEnded st1) (KtOk st1 "" -1 t))
         ((ArgsOk st1 exs sls)
@@ -473,11 +473,11 @@
   ;; ---------------------------------------------------------------------------
   ;; Build ordered param names p0..p{n-1} (or f[0]..f[n-1] in frame mode) and initial lexical env.
   (def- init-fn-env ((ps (list fe/MirParam)) (i i64) (use-frame bool)
-                     (env (list (pair str str))) (pns (list str)))
-        -> (pair (list (pair str str)) (list str))
+                     (env (map str str)) (pns (list str)))
+        -> (pair (map str str) (list str))
     (if (null ps) (cons env (reverse pns))
       (let ((pn (if use-frame (cat "f[" (str i) "]") (cat "p" (str i)))))
-        (init-fn-env (cdr ps) (fx+ i 1) use-frame (cons (cons (fe/mirparam-name (car ps)) pn) env) (cons pn pns)))))
+        (init-fn-env (cdr ps) (fx+ i 1) use-frame (map-put env (fe/mirparam-name (car ps)) pn) (cons pn pns)))))
   ;; Build Kotlin parameter declarations for a MirFn signature.
   (def- fn-sig-params ((pns (list str)) (rt str) (has-loop bool) (acc (list str))) -> str
     (if (null pns) (sx/join-strs (reverse acc) ", " nil)
@@ -645,7 +645,7 @@
   (def- emit-kt-fn-chunked ((f fe/MirFn) (app-name str) (pkg str) (pool KtStrPool))
         -> (res/Result FnEmit (pair i64 str))
     (let* ((rt (cat app-name "Runtime")) (fidx (fe/mirfn-fn-idx f)) (ps (fe/mirfn-params f)) (pcnt (len ps))
-           (ep (init-fn-env ps 0 t nil nil)) (env (car ep))
+           (ep (init-fn-env ps 0 t (map) nil)) (env (car ep))
            (pns (cdr ep)) (has-loop (expr-has-self-tail? (fe/mirfn-body f)))
            (st0 (make-ktst app-name rt fidx pns pcnt t nil "    " 0 nil 0 pool)))
       (match (lower-expr (fe/mirfn-body f) env st0 t) ((KtErr c m) (res/Err (cons c (cat (fe/mirfn-name f) ": " m))))
@@ -673,7 +673,7 @@
   ;; Lower one MirFn into a Kotlin method inside <AppName>Kernel_<shard> (chunking automatically if oversized).
   (def- emit-kt-fn ((f fe/MirFn) (app-name str) (pkg str) (pool KtStrPool))
         -> (res/Result FnEmit (pair i64 str))
-    (let* ((rt (cat app-name "Runtime")) (ps (fe/mirfn-params f)) (ep (init-fn-env ps 0 nil nil nil)) (env (car ep))
+    (let* ((rt (cat app-name "Runtime")) (ps (fe/mirfn-params f)) (ep (init-fn-env ps 0 nil (map) nil)) (env (car ep))
            (pns (cdr ep)) (has-loop (expr-has-self-tail? (fe/mirfn-body f))) (base-ind (if has-loop "        " "      "))
            (st0 (make-ktst app-name rt (fe/mirfn-fn-idx f) pns (len ps) nil nil base-ind 0 nil 0 pool)))
       (match (lower-expr (fe/mirfn-body f) env st0 t) ((KtErr c m) (res/Err (cons c (cat (fe/mirfn-name f) ": " m))))
