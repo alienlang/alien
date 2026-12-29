@@ -1127,7 +1127,7 @@
                  (r5-save-st! o0 ocap p1 (fxshr b1 eob-l) (fx- c1 eob-l) ol1 1))
                 ((and (fx= (fxshr e0 24) 2) (fx<= (fxand e0 15) c1) (fx<= (fx+ ol1 2) expected))
                  (let* ((l (fxand e0 15)) (s0 (fxand (fxshr e0 8) 255)) (s1 (fxand (fxshr e0 16) 255))
-                        ((o1 !u8-vec) (u8-vec-set (u8-vec-set o0 ol1 s0) (fx+ ol1 1) s1)))
+                        ((o1 !u8-vec) (u8-vec-set-u16 o0 ol1 (fxor s0 (fxshl s1 8)))))
                    (r5-huff-run src end p1 (fxshr b1 l) (fx- c1 l) o1 (fx+ ol1 2) expected lv nlen ndist lt dt tab)))
                 ((and (fx= (fxshr e0 24) 1) (fx<= (fxand e0 15) c1) (fx< ol1 expected))
                  (let ((l (fxand e0 15)) (s0 (fxand (fxshr e0 8) 255)))

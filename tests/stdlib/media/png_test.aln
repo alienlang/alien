@@ -11,6 +11,7 @@
 (import png.zlib_streaming :only (test-chunked-inflate-stack-safe test-empty-and-dup-trns
           test-png-decode-u8-over-64m test-png-pal8-and-dyn-prealloc-bombs test-png-tiny-idat-bomb
           test-r5-zlib-stack-and-bounds test-streaming-pal8-and-16bit))
+(import png.chunked_unfilter :only (test-chunked-unfilter-matrix test-chunked-unfilter-wide))
 (import png.subbyte_direct16 :only (test-direct16-all-filters-matrix test-subbyte-gray-fast-matrix
           test-subbyte-pal-fast-matrix))
 (import png.palette_malformed :only (check-pal8-thresholds test-m3b-pal8-and-enc-regressions
@@ -24,6 +25,8 @@
   (cond
     ((not (test-encode-roundtrips)) "FAIL: test-encode-roundtrips")
     ((not (test-adaptive-raw-parity)) "FAIL: test-adaptive-raw-parity")
+    ((not (test-chunked-unfilter-matrix)) "FAIL: test-chunked-unfilter-matrix")
+    ((not (test-chunked-unfilter-wide)) "FAIL: test-chunked-unfilter-wide")
     ((not (test-png-checked-interop)) "FAIL: test-png-checked-interop")
     ((not (test-subbyte-trns-meta)) "FAIL: test-subbyte-trns-meta")
     ((not (test-adam7)) "FAIL: test-adam7")

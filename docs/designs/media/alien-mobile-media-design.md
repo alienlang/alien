@@ -145,7 +145,7 @@ Linux x86-64/AArch64: `taskset` pinned, load `< 0.10 * cpus`, CV `<= 3%`. Apple 
 
 ### 10.2 Waves
 
-1. **W1:** `bench/media/`, tests, proof spike, Wasm32 check (`ec623cec1`), [`png-decode-pixels-str`](../../../lib/image_mods/png_filter.aln#L543) phase timing.
+1. **W1:** `bench/media/`, tests, proof spike, Wasm32 check (`ec623cec1`), [`png-decode-pixels-str`](../../../lib/image_mods/png_filter.aln#L561) phase timing.
 2. **W2:** PNG decode P1 + `png_geom` (`P1..P3`), `>= 1.20x` speedup gate, G1 on UI PNGs.
 3. **W3:** Adopt R1/R2/R3 as landed.
 4. **W4:** Inflate split into Wave 4A ([`alien-mobile-media-w4-addendum.md`](alien-mobile-media-w4-addendum.md)) and Phase P2 streaming.

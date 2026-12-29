@@ -1,0 +1,117 @@
+;;; Chunked-row SIMD unfilter matrix: forward-filtered synthetic rows through the 32 KiB chunked
+;;; reconstruction path must reproduce the original pixel bytes for every filter type (0..4),
+;;; every R5 bpp (1, 2, 3, 4, 6, 8), chunk-boundary-crossing row lengths, and the first-row
+;;; (no previous row) and later-row (with previous row) filter variants.
+
+(module png.chunked_unfilter
+  (export test-chunked-unfilter-matrix test-chunked-unfilter-wide)
+
+  (import result :as res)
+  (import png_filter :as pf)
+  (import png_geom :as pg)
+
+  ;; Result unwrapper for already-checked png-decode-pixels results.
+  (def- warm-resp ((r (res/Result (tuple u8-vec (vec u8-vec) i64) str))) -> (tuple u8-vec (vec u8-vec) i64)
+    (match r ((res/Ok v) v) ((res/Err _) (error "chunked-unfilter: unexpected decode error"))))
+
+  ;; Deterministic pixel byte for row y, byte i.
+  (def- pix-byte ((i i64) (y i64)) -> i64
+    (fxand (fx+ (fx* (fx+ i 1) 37) (fx* (fx+ y 1) 91)) 255))
+
+  ;; Paeth predictor (PNG spec).
+  (def- paeth ((a i64) (b i64) (c i64)) -> i64 (pg/paeth a b c))
+
+  ;; Byte at (i, y) of the unfiltered pixel rows.
+  (def- raw-at ((i i64) (y i64)) -> i64 (pix-byte i y))
+
+  ;; Forward PNG filter residual of pixel (i, y) under filter ft and byte-per-pixel bpp.
+  (def- filt-at ((i i64) (y i64) (bpp i64) (ft i64)) -> i64
+    (let* ((cur (raw-at i y))
+           (left (if (fx>= i bpp) (raw-at (fx- i bpp) y) 0))
+           (up (if (fx> y 0) (raw-at i (fx- y 1)) 0))
+           (ul (if (and (fx> y 0) (fx>= i bpp)) (raw-at (fx- i bpp) (fx- y 1)) 0))
+           (pred (cond ((fx= ft 0) 0) ((fx= ft 1) left) ((fx= ft 2) up)
+                       ((fx= ft 3) (fxshr (fx+ left up) 1)) (t (paeth left up ul)))))
+      (fxand (fx- cur pred) 255)))
+
+  ;; Forward-filtered row (filter byte + residuals) for row y of length rb+1.
+  (def- filt-row ((y i64) (rb i64) (bpp i64) (ft i64) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i rb)
+      (strbuf-to-str sb)
+      (filt-row y rb bpp ft (fx+ i 1) (strbuf-push-byte! sb (filt-at i y bpp ft)))))
+
+  ;; Full forward-filtered scanline payload for h rows of rb pixel bytes; cyc cycles the filter per row.
+  (def- filt-rows ((h i64) (rb i64) (bpp i64) (ft i64) (cyc bool) (y i64) (sb !strbuf)) -> str
+    (if (fx>= y h)
+      (strbuf-to-str sb)
+      (let ((fy (if cyc (fxmod y 5) ft)))
+        (filt-rows h rb bpp ft cyc (fx+ y 1)
+                   (strbuf-push-str! (strbuf-push-byte! sb fy) (filt-row y rb bpp fy 0 (strbuf-new rb)))))))
+
+  ;; Original pixel byte string for h rows of rb bytes.
+  (def- pix-rows ((h i64) (rb i64) (y i64) (i i64) (sb !strbuf)) -> str
+    (cond ((fx>= y h) (strbuf-to-str sb)) ((fx>= i rb) (pix-rows h rb (fx+ y 1) 0 sb))
+          (t (pix-rows h rb y (fx+ i 1) (strbuf-push-byte! sb (raw-at i y))))))
+
+  ;; Wraps a raw scanline string into 32 KiB chunk vecs exactly as chunked inflate emits them.
+  (def- to-chunks ((raw str) (pos i64) (acc (list u8-vec))) -> (vec u8-vec)
+    (if (fx>= pos (len raw))
+      (let ((lst (reverse acc)))
+        (if (null lst) (vec) (apply vec lst)))
+      (let* ((k (if (fx< (fx- (len raw) pos) 32768) (fx- (len raw) pos) 32768))
+             ((pg !u8-vec) (u8-vec-copy-str (u8-vec-make k 0) 0 (sub raw pos (fx+ pos k)))))
+        (to-chunks raw (fx+ pos k) (cons pg acc)))))
+
+  ;; Concatenates strip u8-vec storage back into one flat string for byte comparison.
+  (def- strips-to-str ((strips (vec u8-vec)) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (vec-len strips))
+      (strbuf-to-str sb)
+      (let ((s (vec-ref strips i)))
+        (strips-to-str strips (fx+ i 1) (strbuf-push-str! sb (bytes-from-tvec s 0 (u8-vec-len s)))))))
+
+  ;; Decodes (sp, chunks) through both the flat and the chunked-strip routes and byte-compares to want.
+  (def- check-both ((sp pf/PngSpec) (chunks (vec u8-vec)) (tot i64) (want str)) -> bool
+    (let* ((flat (pf/png-decode-pixels-with sp chunks tot 128))
+           (strip (pf/png-decode-pixels-with sp chunks (fx- tot 1) 128)))
+      (and (not (res/err-p flat)) (not (res/err-p strip))
+           (let* ((fb (vec-ref (warm-resp flat) 0))
+                 (fs (bytes-from-tvec fb 0 (u8-vec-len fb)))
+                 (ss (strips-to-str (vec-ref (warm-resp strip) 1) 0 (strbuf-new tot))))
+             (and (equal fs want) (equal ss want))))))
+
+  ;; Builds one case: (w, h, ct, bd) with constant filter ft (ft5 = 5 cycles the filter per row),
+  ;; decodes it via png-decode-pixels-with and checks the storage bytes equal the original pixel rows.
+  (def- check-case ((w i64) (h i64) (ct i64) (bd i64) (ft5 i64)) -> bool
+    (let* ((ch (cond ((fx= ct 0) 1) ((= ct 4) 2) ((= ct 6) 4) (t 3)))
+           (rb (if (fx= bd 16) (fx* (fx* w ch) 2) (fx* w ch)))
+           (empty (u8-vec-make 0 0))
+           (sp (pf/make-pngspec w h bd ct 0 ch (if (fx= bd 16) 16 8)
+                                (cond ((fx= ct 0) 'gray) ((= ct 4) 'gray-alpha) ((= ct 6) 'rgba) (t 'rgb))
+                                empty 0 nil empty 0 0 0))
+           (bpp (if (fx= bd 16) (fx* ch 2) ch))
+           (raw (filt-rows h rb bpp ft5 (fx= ft5 5) 0 (strbuf-new (fx* (fx+ rb 1) h))))
+           (want (pix-rows h rb 0 0 (strbuf-new (fx* rb h))))
+           (chunks (to-chunks raw 0 nil))
+           (tot (fx* rb h)))
+      (check-both sp chunks tot want)))
+
+  ;; Runs filter types 0..4 (and 5 = cycle per row) for one (w, h, ct, bd).
+  (def- check-spec ((w i64) (h i64) (ct i64) (bd i64) (ft i64)) -> bool
+    (cond
+      ((fx> ft 5) t)
+      ((check-case w h ct bd ft) (check-spec w h ct bd (fx+ ft 1)))
+      (t nil)))
+
+  ;; Tests every R5 bpp (1..8 via ct/bd) with constant and cycled filters on narrow widths.
+  (def test-chunked-unfilter-matrix () -> bool
+    (and (check-spec 1 1 0 8 0) (check-spec 2 1 0 8 0) (check-spec 3 1 0 8 0)
+         (check-spec 1 2 2 8 0) (check-spec 3 2 2 8 0) (check-spec 5 2 2 8 0)
+         (check-spec 9 2 6 8 0) (check-spec 7 2 4 8 0)
+         (check-spec 1 1 0 16 0) (check-spec 3 1 2 16 0) (check-spec 2 1 6 16 0)
+         (check-spec 11 1 0 8 0) (check-spec 13 1 2 8 0) (check-spec 17 1 6 8 0)))
+
+  ;; Tests chunk-boundary-crossing scanlines (rb near 32768) with first-row and later-row filters.
+  (def test-chunked-unfilter-wide () -> bool
+    (and (check-spec 10922 2 2 8 0) (check-spec 8192 2 6 8 0) (check-spec 16384 1 2 8 0)
+         (check-spec 16383 1 0 8 0) (check-spec 32767 1 0 8 0)))
+)
