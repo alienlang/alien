@@ -30,12 +30,7 @@ extern "C" {
 #else
 #  define AM_OUT_LINK static inline
 #endif
-#if defined(AM_NATIVE_OUTLINE_HELPERS) && !defined(__wasm__)
-#  define AM_COLD_OUTLINE 1
-#  define AM_COLD_LINK
-#else
-#  define AM_COLD_LINK static inline
-#endif
+/* No cold helper is left, so AM_NATIVE_OUTLINE_HELPERS now only turns AM_SHARED off below. */
 /* Size builds share cold helpers as hidden weak symbols, so no unit gains a dependency. The private
  * link name keeps an app from replacing one. ELF needs --gc-sections to drop spare copies. */
 #if defined(__OPTIMIZE_SIZE__) && (defined(__APPLE__) || defined(__linux__)) && \
@@ -275,18 +270,6 @@ static inline size_t am_utf8_codepoints(const uint8_t *s, size_t len) {
     return count;
 }
 
-/* Returns largest valid UTF-8 prefix length <= max_bytes (input must be valid UTF-8). */
-static inline size_t am_utf8_truncate_len(const uint8_t *s, size_t len, size_t max_bytes) {
-    if (len <= max_bytes) {
-        return len;
-    }
-    size_t n = max_bytes;
-    while (n > 0 && (s[n] & 0xC0U) == 0x80U) {
-        n -= 1;
-    }
-    return n;
-}
-
 /* ========================================================================= */
 /* Normative I_MOB (signed 59-bit) checked arithmetic (zero C11 UB)          */
 /* ========================================================================= */
@@ -384,60 +367,10 @@ static inline int am_mob_shr_log(int64_t a, int64_t s, int64_t *out) {
     return 0;
 }
 
-/*
- * Exact portable 64x64 -> 128-bit floor((a * b) / d) for non-negative inputs
- * (d > 0), implemented with portable 32-bit limbs (zero __int128 dependency,
- * zero overflow UB). Caller ensures quotient fits in uint64_t.
- */
-#if defined(AM_COLD_OUTLINE)
-uint64_t am_muldiv_floor_u64(uint64_t a, uint64_t b, uint64_t d);
-#endif
-#if !defined(AM_COLD_OUTLINE) || defined(AM_NATIVE_OUTLINE_IMPL)
-AM_COLD_LINK uint64_t am_muldiv_floor_u64(uint64_t a, uint64_t b, uint64_t d) {
-    uint64_t a_lo = a & 0xFFFFFFFFULL, a_hi = a >> 32;
-    uint64_t b_lo = b & 0xFFFFFFFFULL, b_hi = b >> 32;
-    uint64_t p0 = a_lo * b_lo, p1 = a_lo * b_hi, p2 = a_hi * b_lo, p3 = a_hi * b_hi;
-    uint64_t mid = (p0 >> 32) + (p1 & 0xFFFFFFFFULL) + (p2 & 0xFFFFFFFFULL);
-    uint64_t lo = (p0 & 0xFFFFFFFFULL) | (mid << 32);
-    uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
-    if (hi == 0) return lo / d;
-    uint64_t q = 0, rem = hi % d;
-    for (int i = 63; i >= 0; --i) {
-        uint64_t bit = (lo >> (unsigned)i) & 1ULL;
-        bool carry = (rem >> 63) != 0;
-        rem = (rem << 1) | bit;
-        if (carry || rem >= d) { rem -= d; q |= (1ULL << (unsigned)i); }
-    }
-    return q;
-}
-#endif
-
 static inline int64_t am_clamp_i64(int64_t x, int64_t lo, int64_t hi) {
     if (x < lo) return lo;
     if (x > hi) return hi;
     return x;
-}
-
-static inline int32_t am_clamp_i32(int32_t x, int32_t lo, int32_t hi) {
-    if (x < lo) return lo;
-    if (x > hi) return hi;
-    return x;
-}
-
-/* Saturating int64 add/sub: identical to plain arithmetic whenever the exact
- * result is representable, and pinned to INT64_MIN/INT64_MAX instead of
- * signed-overflow UB otherwise. Used by geometry helpers that may see
- * unvalidated wire values (R15 H-2). */
-static inline int64_t am_sat_add_i64(int64_t a, int64_t b) {
-    if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
-    if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
-    return a + b;
-}
-
-static inline int64_t am_sat_sub_i64(int64_t a, int64_t b) {
-    if (b < 0 && a > INT64_MAX + b) return INT64_MAX;
-    if (b > 0 && a < INT64_MIN + b) return INT64_MIN;
-    return a - b;
 }
 
 /* ========================================================================= */

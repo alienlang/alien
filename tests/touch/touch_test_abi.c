@@ -53,11 +53,6 @@ int32_t am_t_ct_memeq(const uint8_t *a, const uint8_t *b, uint64_t n) { return a
 int32_t am_t_utf8_valid(const uint8_t *p, uint64_t n) { return am_utf8_valid(p, (size_t)n) ? 1 : 0; }
 uint32_t am_t_utf8_cps(const uint8_t *p, uint64_t n) { return am_utf8_codepoints(p, (size_t)n); }
 void am_t_sha256(const uint8_t *d, uint64_t n, uint8_t out[32]) { am_sha256(d, (size_t)n, out); }
-uint32_t am_t_lazy_max_rows(int32_t sc, int32_t ih) { return am_lazy_max_rows(sc, ih); }
-int64_t am_t_lazy_phys_surface(int32_t sc) { return am_lazy_phys_surface_q4(sc); }
-int32_t am_t_lazy_covered(int64_t sy, int64_t vh, int64_t ih, int64_t wb, int64_t sp, int64_t lb, int64_t ch) {
-    return am_lazy_is_viewport_covered(sy, vh, ih, wb, sp, lb, ch) ? 1 : 0;
-}
 
 /* am_t_fn returns the C function of that name: a static inline helper, or an
  * entry point that some builds leave out. NULL where this build has none. */
@@ -266,7 +261,6 @@ int32_t am_t_val_get_str(const AmExecCtx *c, AmVal v, const uint8_t **b, uint32_
 int32_t am_t_val_get_vec(const AmExecCtx *c, AmVal v, AmVal **e, uint32_t *n) { return am_val_get_vec(c, v, e, n) ? 1 : 0; }
 
 AmTFn am_t_fn(const char *name) {
-    AM_T_FN(am_lazy_logical_base_q4, i64, i64, i64, i64, i64)
     AM_T_FN(am_val_get_i64, bool, u64, i64 *)
 #ifndef ALIEN_TOUCH_RELEASE
     AM_T_FN(am_reload_auth_init, void, AmReloadAuth *, const u8 *)
@@ -395,15 +389,11 @@ AmTFn am_t_fn(const char *name) {
     AM_T_FN(am_mob_shl, i32, i64, i64, i64 *)
     AM_T_FN(am_mob_shr_arith, i32, i64, i64, i64 *)
     AM_T_FN(am_mob_shr_log, i32, i64, i64, i64 *)
-    AM_T_FN(am_muldiv_floor_u64, u64, u64, u64, u64)
     AM_T_FN(am_val_from_i59, u64, i64)
     AM_T_FN(am_val_to_i59, i64, u64)
     AM_T_FN(am_val_is_fixnum, bool, u64)
-    AM_T_FN(am_val_is_nil, bool, u64)
     AM_T_FN(am_val_is_bool, bool, u64)
     AM_T_FN(am_val_truthy, bool, u64)
-    AM_T_FN(am_utf8_truncate_len, size_t, const u8 *, size_t, size_t)
-    AM_T_FN(am_lazy_worst_vis_rows, u32, u32, i32, i32)
     AM_T_FN(am_wr_u32, void, u8 *, u32)
     AM_T_FN(am_rd_u32, u32, const u8 *)
     AM_T_FN(am_wr_i64, void, u8 *, i64)

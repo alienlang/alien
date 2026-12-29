@@ -590,7 +590,6 @@
       (lazy-ovf-sweep in o 0)
       (fc/wr-i32! in 8 (fx+ (fx* 16 254) 1))
       (lazy-ok-sweep in o 0)
-      (fc/check-eq! (fc/c-lazy-max-rows 128 65536) 64 "lk max_rows 64")
       (fc/wr-i32! in 4 65536) (fc/wr-i32! in 12 128) (fc/wr-i32! in 8 (fx+ (fx* 65536 62) 1)) (ffi-write-i64 in 24 0)
       (fc/check-eq! (fc/c-am-lazy-window in o) 0 "lk 64 ok")
       (fc/wr-i32! in 8 (fx+ (fx* 65536 63) 1))

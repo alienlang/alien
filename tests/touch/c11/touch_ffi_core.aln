@@ -15,7 +15,7 @@
     c-app-get c-app-u64 c-app-ptr c-app-set c-app-set-u64 c-app-stage-scroll c-app-sizeof
     c-app-set-code-strs c-app-copy-ctx c-build-fn
     c-arena-init c-arena-reset c-arena-used c-arena-set-used c-arena-set-cap c-arena-contains
-    c-ptr-valid c-ct-memeq c-lazy-max-rows c-vnode-info
+    c-ptr-valid c-ct-memeq c-vnode-info
     c-ctx-init c-ctx-set-arena c-ctx-set-trap c-ctx-get-trap c-ctx-get-depth c-ctx-set-depth c-ctx-set-budgets
     c-val-obj c-val-get-i64 c-val-get-str c-val-get-vec
     c-am-layout-run c-am-vm-load-slot c-am-viewport-admit
@@ -91,7 +91,6 @@
   (extern-c r-arena-contains "am_t_arena_contains" ((ar c-ptr) (p c-ptr) (n u64)) -> i32)
   (extern-c r-ptr-valid "am_t_ptr_valid" ((s c-ptr) (p c-ptr) (tag u32)) -> i32)
   (extern-c r-ct-memeq "am_t_ct_memeq" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
-  (extern-c r-lazy-max-rows "am_t_lazy_max_rows" ((sc i32) (ih i32)) -> u32)
   (extern-c r-am-layout-run "am_layout_run" ((a c-ptr)) -> i32)
   (extern-c r-am-vm-load-slot "am_vm_load_slot" ((a c-ptr) (sl c-ptr) (b c-ptr) (n u64)) -> i32)
   (extern-c r-am-viewport-admit "am_viewport_admit" ((a c-ptr) (r c-ptr)) -> i32)
@@ -358,7 +357,6 @@
   (def c-arena-contains ((ar int) (p int) (n int)) -> i64 !ffi (r-arena-contains ar p n))
   (def c-ptr-valid ((s int) (p int) (tag i64)) -> i64 !ffi (r-ptr-valid s p tag))
   (def c-ct-memeq ((a int) (b int) (n int)) -> i64 !ffi (r-ct-memeq a b n))
-  (def c-lazy-max-rows ((sc i64) (ih i64)) -> i64 !ffi (r-lazy-max-rows sc ih))
 
   ;; Size of AmVNodeObj, the end of its lazy_max_overscan, the offset of scroll_target_y_q4, the end of its style and the offset
   ;; of props, then the size of AmBindEntry, AmExecCtx and, for any other id, AmArena.

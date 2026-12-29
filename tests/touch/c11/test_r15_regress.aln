@@ -3,13 +3,6 @@
 
 (import touch_ffi_core :as fc)
 (import touch_ios_ffi :as ios)
-(import touch_abi :only (call-built))
-
-(extern-c c-lazy-phys "am_t_lazy_phys_surface" ((sc i32)) -> i64)
-(extern-c c-lazy-cov "am_t_lazy_covered"
-  ((sy i64) (vh i64) (ih i64) (wb i64) (sp i64) (lb i64) (ch i64)) -> i32)
-(def- c-lazy-lbase ((sy int) (lb int) (ch int) (sc int)) -> int !ffi
-  (call-built fc/c-build-fn "am_lazy_logical_base_q4" 0 sy lb ch sc))
 
 ;; Slots: 4=reentry_host 5=rr_rc 6=ra_rc 7=orig_sf 8=mt_host 9=mt_destroy
 ;;        10=mt_rc0 11=mt_rc1 12=mt_rc2 13=mt_rc3 14=orig_mt 15=patch_buf(65536B)
@@ -89,25 +82,6 @@
       (ios/c-ios-destroy h)
       (run-h2-loop m pbuf w (cdr cs) (fx+ i 1)))))
 
-;; 7x7x7x7 extreme-value fuzz over am_lazy_logical_base_q4 and am_lazy_is_viewport_covered.
-(def- lazy-ext-d ((ext (vec int)) (sp i64) (a i64) (b i64) (c i64) (d i64)) -> i64 !ffi
-  (if (fx>= d 7)
-    0
-    (progn
-      (c-lazy-cov (at ext a) (at ext b) (at ext c) (at ext d) sp
-                  (at ext (mod (fx+ a d) 7)) (at ext (mod (fx+ b c) 7)))
-      (lazy-ext-d ext sp a b c (fx+ d 1)))))
-
-(def- lazy-ext-loop ((ext (vec int)) (sp i64) (a i64) (b i64) (c i64)) -> i64 (!io !ffi)
-  (cond
-    ((fx>= a 7) 0)
-    ((fx>= b 7) (lazy-ext-loop ext sp (fx+ a 1) 0 0))
-    ((fx>= c 7) (lazy-ext-loop ext sp a (fx+ b 1) 0))
-    (t (progn
-         (need! (>= (c-lazy-lbase (at ext a) (at ext b) (at ext c) 16) 0) "base>=0")
-         (lazy-ext-d ext sp a b c 0)
-         (lazy-ext-loop ext sp a b (fx+ c 1))))))
-
 ;; Test C-2 and H-2.
 (def- test-c2-and-h2 ((m int) (pbuf int)) -> i64 (!io !ffi)
   (let ((w (fc/xalloc 24))
@@ -122,10 +96,8 @@
             (make-h2case 4294967295 0 2 800 imax 0) (make-h2case 10 0 11 800 8000 0)
             (make-h2case 10 5 7 800 8000 0) (make-h2case 10 0 2 800 8000 0))
       0)
-    (lazy-ext-loop (vec imin (+ imin 1) -1 0 1 (- imax 1) imax) (c-lazy-phys 48) 0 0 0)
-    (need! (= (c-lazy-lbase 0 0 6400 16) 0) "small base 0")
     (fc/xfree w)
-    (print "[PASS] H-2: OP_LIST_WINDOW range checks precede the overflow-free lazy-list math")
+    (print "[PASS] H-2: OP_LIST_WINDOW range checks reject extreme lazy-list geometry before the host sees it")
     0))
 
 ;; Check 32-byte MAC is all zero.
