@@ -293,7 +293,7 @@
 
 ;; Check the full driver projection against Typed Alien-S and live compiler facts in this mode.
 (def- babi-cc-oracle-ok? ((cc str) (mode str)) -> bool (!io !exec)
-  (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/touch/c11/touch_abi_check.aln" mode cc) "")))
+  (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/c11/touch_abi_check.aln" mode cc) "")))
     (if (fx= (at r 0) 0)
       t
       (progn (print-err (cat "[FAIL] Touch bench ABI oracle: " (at r 1) (at r 2))) nil))))

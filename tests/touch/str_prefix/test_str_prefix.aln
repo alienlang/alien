@@ -197,7 +197,7 @@
                      "-Wall" "-Wextra" "-Werror" "-ffunction-sections" "-fdata-sections" "-DAM_NO_HOST_ALLOC" "-DALIEN_TOUCH_AOT_ONLY"
                      "-Iext/touch/core" "-c" src "-o" (cat d "/" (s/replace-all (s/replace-all src "/" "_") dir "") ".o"))))
          (srcs (list "ext/touch/core/am_runtime.c"))
-         (kernel (list (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
+         (kernel (list (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/c11" "--lib-dir" "tests/touch"
                              "tests/touch/c11/touch_abi_check.aln" clang)
                        (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
                              "tests/touch/a64_parity_entry.aln" (cat d "/entry.o"))

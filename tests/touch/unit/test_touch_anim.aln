@@ -321,7 +321,7 @@
 
 ;; Compare live animation declarations and layouts without linking the floating-point helpers.
 (def- verify-animation-abi ((cc str)) -> i64 !exec
-  (must (list "build/alien-run" "--lib-dir" "lib" "tests/touch/c11/touch_abi_check.aln" "--animation" cc)
+  (must (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/c11/touch_abi_check.aln" "--animation" cc)
     "animation header ABI")
   0)
 

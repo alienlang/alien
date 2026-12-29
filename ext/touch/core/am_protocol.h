@@ -363,7 +363,7 @@ typedef enum {
 #define AM_EV_FLAG_QUARANTINE_ASYNC 0x0002U
 
 /* ========================================================================= */
-/* Presentation Kinds, AMBP Opcodes, Flexbox Enums & AMST Tags               */
+/* Presentation Kinds, AMBP Opcodes & Flexbox Enums                         */
 /* ========================================================================= */
 
 typedef enum {
