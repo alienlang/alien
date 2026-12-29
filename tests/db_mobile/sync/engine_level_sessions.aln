@@ -1,0 +1,212 @@
+;;; tests/db_mobile/sync/engine_level_sessions.aln -- Engine-level sessions on the files of a device: the refusals that
+;;; keep sync state (group 1) and migrations (group 4).
+(module engine_level_sessions
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.store :as st)
+  (import db_mobile.engine :as en)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_persist :as sp)
+  (import db_mobile.sim :as sm)
+  (import db_mobile.sql_migrate :as mig)
+  (import db_mobile.step_codec :as sc)
+  (import sync_fixtures :as f)
+  (import engine_level_device :only (Dev dev-fs dev-cs dev-n Reply reply-cs DB FREE num with-cs after bump salt
+                                     log-name file put-file all-files ok r-int r-str eng rep man ckpt open commit row
+                                     put-row del-row join index hits tables new-dev core-dev synced indexed tables-text
+                                     state-of))
+  (export ready eput refused-p rot-code stage-code ecode sizes scan-end scan direct ckpt-refused refused-on sync-cases
+          new-col keys migrate-empty migrate-cases)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine-level sessions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Open the files of a closed device for writing in an engine-level session, still in its open phase.
+  (def- eopen ((d Dev)) -> (res/Result sm/SimDb sm/SimFail)
+    (sm/sim-db-reopen (dev-fs d) (DB) (FREE) (dev-n d) (salt (dev-n d)) 1048576 nil t))
+  ;; The same, ready for writes.
+  (def ready ((d Dev)) -> sm/SimDb (f/must "engine finish" (sm/sim-db-finish-open (f/must "engine open" (eopen d)))))
+  ;; Write one row of table tid in an engine-level session.
+  (def eput ((db sm/SimDb) (tid i64) (pk i64) (txt str)) -> (res/Result sm/SimDb sm/SimFail)
+    (sm/sim-db-commit db (list (cd/OpPut tid (row (en/engine-pub-snap (sm/simdb-engine db)) tid pk txt))) t t -1))
+  ;; True when r failed because the database needs its profile, and all files after a failed call ("" after success).
+  (def refused-p ((r (res/Result sm/SimDb sm/SimFail))) -> bool
+    (match r ((res/Err f) (match (sm/simfail-err f) ((sm/SimEngErr (en/EngProfileRequired)) t) (_ nil))) (_ nil)))
+  (def- files-after ((r (res/Result sm/SimDb sm/SimFail))) -> str
+    (match r ((res/Err f) (all-files (sm/simfail-fs f))) ((res/Ok _) "")))
+  ;; Code of a rotating checkpoint, and of staging these writes, in an engine.
+  (def rot-code ((e en/Engine) (n i64) (log i64)) -> i64
+    (ecode (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e n (FREE) 1 log "ROTSALT1"))))
+  (def stage-code ((e en/Engine) (ops (list cd/WriteOp))) -> i64 (ecode (en/eng-stage-write e ops (FREE))))
+  ;; Error code of an engine call, 0 when it succeeded.
+  (def (ecode a) ((r (res/Result a en/EngErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (en/eng-err-code e))))
+
+  ;; Sizes of the listed logs, their files, and the listed row segment ("" when there is none).
+  (def- log-files ((d Dev) (xs (list sg/LogEntry)) (acc (map str str))) -> (map str str)
+    (if (null xs) acc (let ((nm (sg/logentry-name (car xs)))) (log-files d (cdr xs) (put acc nm (file d nm))))))
+  (def sizes ((d Dev) (xs (list sg/LogEntry)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null xs) acc (sizes d (cdr xs) (put acc (sg/logentry-seq (car xs)) (len (file d (sg/logentry-name (car xs))))))))
+  (def- row-file ((d Dev) (xs (list sg/SegEntry))) -> str
+    (cond ((null xs) "") ((fx= (sg/segentry-kind (car xs)) (sg/SEG-KIND-ROWS)) (file d (sg/segentry-name (car xs))))
+          (t (row-file d (cdr xs)))))
+  ;; A scan of the first log of a new database that found frames up to LSN end.
+  (def scan-end ((end i64)) -> rc/ReplayResult
+    (rc/make-replayresult nil end (list (rc/make-closedlog (sg/make-logentry 1 "log-1.adml" (salt 1) 1 0) end)) nil))
+  ;; The complete scan of the logs of a closed device.
+  (def scan ((d Dev)) -> rc/ReplayResult
+    (let ((m (man (dev-fs d)))) (f/must "scan" (rc/replay-log-chain m (log-files d (sg/manifest-logs m) (map)) 1000))))
+
+  ;; Code that opens the files itself: how 0 = writable, 1 = read-only, 2 = read-only with the second opener and logs still
+  ;; to be streamed (no scan). The checkpoint's rows are loaded; nothing is replayed.
+  (def direct ((d Dev) (how i64) (rep (? rc/ReplayResult))) -> (res/Result en/Engine en/EngErr)
+    (let* ((m (man (dev-fs d))) (gen (file d "genesis.adms")) (lsz (sizes d (sg/manifest-logs m) (map)))
+           (rows (row-file d (sg/manifest-segs m)))
+           (r (if (fx= how 2)
+                (en/eng-open-for-recovery-v2 m gen 0 0 (dev-n d) (sg/manifest-active-log-seq m) 2 (vv/vv-cache-new 0))
+                (en/eng-open-for-recovery m rep gen 0 lsz 0 (dev-n d) (sg/manifest-active-log-seq m) (fx= how 1)))))
+      (match r ((res/Err e) (res/Err e)) ((res/Ok e) (if (equal rows "") (res/Ok e) (en/eng-load-row-segment e rows))))))
+
+  ;; Every way to write a checkpoint in the session db is refused and changes no file. `rot` tells whether a log rotation,
+  ;; whose manifest would list no structures, is refused as well.
+  (def ckpt-refused ((name str) (db sm/SimDb) (n i64) (rot bool)) -> bool
+    (let* ((e (sm/simdb-engine db)) (r (sm/sim-db-checkpoint db n nil nil)))
+      (and (f/chk (cat name ": checkpoint refused") (refused-p r))
+           (f/want (cat name ": checkpoint") 15 (ecode (en/eng-ckpt-start e n (FREE))))
+           (f/want (cat name ": checkpoint of format 2") 15 (ecode (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache e n (FREE) 2))))
+           (f/want (cat name ": rotating checkpoint") 15 (rot-code e n (fx+ n 1)))
+           (f/chk (cat name ": refusal changes no file") (equal (all-files (sm/simdb-fs db)) (files-after r)))
+           (f/want (cat name ": rotation") (if rot 15 0) (ecode (en/eng-rotate-start e (fx+ n 1) "ROTSALT1"))))))
+  ;; The same for a session on the closed device d, one number behind its last.
+  (def refused-on ((name str) (d Dev) (rot bool)) -> bool (ckpt-refused name (ready d) (fx+ (dev-n d) 1) rot))
+
+  ;; Synced state in d (a closed device): an engine-level session refuses the checkpoint and synced writes, then still
+  ;; writes local rows and reads. After that, or after a crash right behind the refusal with or without power loss, the
+  ;; profile opens the database with its complete state and makes the checkpoint.
+  (def- keeps-sync ((name str) (d Dev) (tid i64) (rot bool)) -> bool
+    (let* ((n (dev-n d)) (want (state-of (open d))) (db (ready d)) (e (sm/simdb-engine db)) (w (eput db tid 1 "lost"))
+           (l (f/must "local write" (eput db 5 7 "after")))
+           (d1 (after d (sm/simdb-fs l) 2)) (o (open d1)) (so (state-of o))
+           (crash (lambda ((power bool)) -> str (state-of (open (after d (st/sim-crash (sm/simdb-fs db) power) 1))))))
+      (and (ckpt-refused name db (fx+ n 1) rot) (f/chk (cat name ": synced write refused") (refused-p w))
+           (f/want (cat name ": synced write refused after a local one") 15
+                   (stage-code e (list (cd/OpPut 5 (row (en/engine-pub-snap e) 5 2 "y")) (cd/OpDel tid 1))))
+           (f/chk (cat name ": refused write changes no file") (equal (all-files (sm/simdb-fs db)) (files-after w)))
+           (ckpt-refused (cat name ", after a local write") l (fx+ n 1) rot)
+           (f/want (cat name ": session stays usable") 2 (f/must "count" (en/eng-table-row-count (sm/simdb-engine l) 5)))
+           (f/chk (cat name ": crash after the refusal") (and (equal want (crash nil)) (equal want (crash t))))
+           (f/chk (cat name ": the profile keeps everything")
+                  (and (equal (state-of (open (bump d1))) so) (equal (state-of (open (ckpt o))) so)
+                       (not (equal so want)) (equal (state-of (del-row o 5 7)) want))))))
+  ;; Code of an engine-level checkpoint after the replay of one frame on a new database.
+  (def- replayed ((op i64) (pay str)) -> i64
+    (let ((e (f/must "recovery" (direct (core-dev) 0 (scan-end 1)))))
+      (ecode (en/eng-ckpt-start (f/must "replay" (en/eng-apply-replay-frame e op 1 pay)) 9 (FREE)))))
+  ;; Group 1: state in the log only, in a checkpoint, in both, and with a search index.
+  (def sync-cases () -> bool
+    (and (keeps-sync "log only, cells" (synced 1) 1 nil) (keeps-sync "log only, rows" (synced 2) 2 nil)
+         (keeps-sync "checkpoint, cells" (ckpt (synced 1)) 1 nil) (keeps-sync "checkpoint, rows" (ckpt (synced 2)) 2 nil)
+         (keeps-sync "checkpoint and log" (put-row (ckpt (synced 1)) 1 4 "new") 1 nil)
+         (keeps-sync "with a search index" (ckpt (indexed)) 1 t)
+         (refused-on "group without rows" (join (open (core-dev))) nil)
+         (refused-on "versions without a group" (put-row (open (core-dev)) 1 1 "a") nil)
+         (f/want "a sync frame that changes no row counts" 15
+                 (replayed (lg/ADML-OP-SYNC-MERGE) (f/must "frame" (sp/adsm-encode 0 "" nil (f/copies 48 32)))))
+         (f/want "a checkpoint marker does not" 0 (replayed (lg/ADML-OP-CHECKPOINT-MARKER) "mark"))
+         (let* ((d (ckpt (synced 1))) (n (dev-n d)) (r (f/must "rotate" (sm/sim-db-rotate (ready d) (fx+ n 1) "ROTSALT2" nil)))
+                (e (f/must "segment format" (en/eng-set-seg-format (sm/simdb-engine r) 2 (FREE)))))
+           (and (ckpt-refused "after a rotation" r (fx+ n 2) nil)
+                (f/want "after a change of the segment format" 15 (ecode (en/eng-ckpt-start e (fx+ n 2) (FREE))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Group 4: migrations
+  ;; ---------------------------------------------------------------------------
+
+  ;; One step that adds two nullable text columns to table tid.
+  (def new-col ((nm str)) -> dbt/ColDef (dbt/make-coldef nm 'str t ""))
+  (def- plan ((tid i64)) -> (list mig/MigrationStep)
+    (list (mig/make-migrationstep 3 "two columns"
+            (list (mig/MigAddNullableCol tid (new-col "c4") 4 (val/col-limit-bytes 64))
+                  (mig/MigAddNullableCol tid (new-col "c5") 5 (val/col-limit-bytes 64))))))
+  ;; Append frames to a log.
+  (def- append-frames ((d Dev) (nm str) (fs (list str))) -> Dev
+    (if (null fs) d (append-frames (put-file d nm (cat (file d nm) (car fs))) nm (cdr fs))))
+
+  ;; Whether the plan on table tid needs a checkpoint to continue, and the closed device with its new log frames.
+  (def- run-plan ((name str) (d Dev) (tid i64)) -> (pair bool Dev)
+    (let* ((db (f/must "engine open" (eopen d))) (e (sm/simdb-engine db))
+           (add (lambda ((fs (list str))) -> Dev
+                  (append-frames (after d (sm/simdb-fs db) 1) (log-name (en/engine-active-log-seq e)) fs))))
+      (match (f/must name (mig/migrate-apply-plan-resumable e (plan tid) (FREE)))
+        ((mig/MigPlanComplete r) (cons nil (add (mig/migplanresult-frames r))))
+        ((mig/MigPlanCheckpointNeeded _ _ _ fs) (cons t (add fs))))))
+
+  ;; Run the plan on table tid: an engine-level session per part, and an ADMQ session for the checkpoint after each. A
+  ;; second engine-level open in place of the ADMQ session must be refused and change no file.
+  ;; Returns the number of parts and the open device.
+  (def- migrate ((name str) (d Dev) (tid i64) (parts i64)) -> (pair i64 Dev)
+    (let* ((r (run-plan (cat name ": plan") d tid)) (d1 (cdr r)) (again (eopen d1)))
+      (f/chk (cat name ": the fence checkpoint of an engine-level session is refused at open")
+             (and (refused-p again) (equal (all-files (dev-fs d1)) (files-after again))))
+      (let ((o (open d1))) (if (car r) (migrate name o tid (fx+ parts 1)) (cons (fx+ parts 1) o)))))
+
+  ;; Answer of d to a step of role 0 (request) or 1 (answer) from a peer, and one complete sync pass from a to b: both devices
+  ;; when it finished.
+  (def- sync-step ((d Dev) (role i64) (from str) (wire str)) -> Reply
+    (ok (dev-cs d) (pr/OP-SYNC-STEP) (vec (pr/MvInt role) (pr/MvStr from) (pr/MvBytes wire) (pr/MvInt 9000) (pr/MvInt 100)
+                                          (pr/MvInt (FREE)))))
+  (def- pass ((a Dev) (b Dev) (r Reply) (n i64)) -> (pair Dev Dev)
+    (let ((a1 (staged a r)))
+      (cond ((fx= (r-int r 0) 2) (cons a1 b))
+            ((fx<= n 0) (error "sync does not finish"))
+            (t (let ((q (sync-step b 0 "a" (r-str r 1)))) (pass a1 (staged b q) (sync-step a1 1 "b" (r-str q 0)) (fx- n 1)))))))
+  ;; Commit the frame a sync step staged, if any.
+  (def- staged ((d Dev) (r Reply)) -> Dev
+    (if (fx<= (r-int r 3) 0) (with-cs d (reply-cs r)) (commit d r (r-int r 3) (r-str r 4))))
+  (def- sync ((a Dev) (b Dev)) -> (pair Dev Dev)
+    (pass a b (ok (dev-cs a) (pr/OP-SYNC-PASS) (vec (pr/MvStr "b") (pr/MvInt 77) (pr/MvInt 50))) 60))
+
+  ;; Rows of table tid.
+  (def- table-rows ((d Dev) (tid i64)) -> str
+    (tables-text (list tid) (en/dbsnap-tables (en/engine-pub-snap (eng d))) ""))
+  ;; Number of register rows of table tid, delete markers included.
+  (def keys ((d Dev) (tid i64)) -> i64
+    (let ((s (get (sy/syncreplica-tables (rep d)) tid)))
+      (fx+ (map-len (sy/synctable-cell-rows s)) (map-len (sy/synctable-row-rows s)))))
+
+  ;; Migrate a filled device a and an empty peer that joined the group, fill a new column and sync: the peer must get every
+  ;; row, the new values and the delete marker, and give its own row back.
+  (def- migrates ((name str) (a0 Dev) (tid i64) (idx bool)) -> bool
+    (let* ((ma (migrate name a0 tid 0)) (a1 (if idx (index (cdr ma)) (cdr ma))) (a2 (put-row a1 tid 4 "alpha four"))
+           (b0 (put-row (open (migrate-empty (join (open (new-dev (sc/PROFILE-CORE) 12 (tables)))) tid)) tid 9 "peer"))
+           (s (sync a2 b0)) (a3 (open (ckpt (car s)))))
+      (and (f/chk (cat name ": one checkpoint per added column") (fx= (car ma) 2))
+           (f/chk (cat name ": both devices have the same rows and delete marker")
+                  (and (equal (table-rows (car s) tid) (table-rows (cdr s) tid)) (fx= (keys (car s) tid) 5)
+                       (fx= (keys (cdr s) tid) 5)
+                       (equal (table-rows (cdr s) tid)
+                              (cat "|" (num tid) ";,I:1,T:alpha one,N:,N:;,I:2,T:alpha two,N:,N:"
+                                   ";,I:4,T:alpha four,T:alpha four,T:alpha four;,I:9,T:peer,T:peer,T:peer"))))
+           (f/chk (cat name ": state survives a checkpoint and a reopen") (equal (state-of (car s)) (state-of a3)))
+           (or (not idx)
+               (f/chk (cat name ": index listed through all sessions and built again")
+                      (and (fx= (hits a2 "alpha") 3) (fx= (len (sg/manifest-structs (man (dev-fs a3)))) 1)
+                           (fx= (hits (index a3) "alpha") 3)))))))
+
+  ;; Migrate a database without rows, which needs no checkpoint between the parts.
+  (def migrate-empty ((d Dev) (tid i64)) -> Dev
+    (let ((r (run-plan "empty plan" d tid))) (f/chk "no checkpoint between the parts of an empty table" (not (car r))) (cdr r)))
+
+  ;; Cells, whole rows, a checkpoint before the migration, and a search index (listed from its first checkpoint on).
+  (def migrate-cases () -> bool
+    (and (migrates "cells" (synced 1) 1 nil) (migrates "rows" (synced 2) 2 nil)
+         (migrates "cells after a checkpoint" (ckpt (synced 1)) 1 nil)
+         (migrates "search index" (ckpt (indexed)) 1 t)
+         (migrates "search index and later writes" (put-row (ckpt (indexed)) 1 1 "alpha one") 1 t))))

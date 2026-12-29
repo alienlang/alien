@@ -1,0 +1,233 @@
+;;; tests/db_mobile/sync/engine_level_device.aln -- A device on the simulated store and its ADMQ session: open, write,
+;;; checkpoint, search, and the text of its complete state.
+(module engine_level_device
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.store :as st)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_persist :as sp)
+  (import db_mobile.sim :as sm)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_core :as core)
+  (import db_mobile.step_search :as srch)
+  (import sync_fixtures :as f)
+  (export Dev make-dev dev-fs dev-cs dev-prof dev-n Reply reply-cs DB ED FREE num with-fs with-cs after bump salt
+          log-name file put-file drop-files all-files ok r-int r-str cst eng rep newest man ckpt open commit row
+          put-row del-row join index hits local tables new-dev core-dev local-dev synced indexed local-indexed
+          tables-text state-of zeros)
+
+  ;; ---------------------------------------------------------------------------
+  ;; A device: files on the simulated store, plus the last ADMQ session
+  ;; ---------------------------------------------------------------------------
+
+  ;; `prof` is the profile that opens the database and `n` the next unused log sequence and checkpoint id.
+  (struct Dev (fs st/SimFs) (cs srch/SearchState) (prof i64) (n i64))
+  ;; Reply of one ADMQ operation with the state after it.
+  (struct Reply (cs srch/SearchState) (code i64) (xs (vec pr/Mv)))
+
+  ;; Database name, edition id and free space.
+  (def DB () -> str "db")
+  (def ED () -> str "0000000000000001")
+  (def FREE () -> i64 67108864)
+
+  ;; Decimal text of a number that is not negative.
+  (def num ((n i64)) -> str (cd/u60-to-dec n))
+
+  ;; Device with another store, session, or number, and the next n numbers skipped after another store.
+  (def with-fs ((d Dev) (fs st/SimFs)) -> Dev (make-dev fs (dev-cs d) (dev-prof d) (dev-n d)))
+  (def with-cs ((d Dev) (cs srch/SearchState)) -> Dev (make-dev (dev-fs d) cs (dev-prof d) (dev-n d)))
+  (def after ((d Dev) (fs st/SimFs) (n i64)) -> Dev (make-dev fs (dev-cs d) (dev-prof d) (fx+ (dev-n d) n)))
+  (def bump ((d Dev)) -> Dev (make-dev (dev-fs d) (dev-cs d) (dev-prof d) (fx+ (dev-n d) 1)))
+
+  ;; Eight-byte log salt and log file name of a sequence number.
+  (def salt ((n i64)) -> str (let ((s (cat "S0000000" (num n)))) (cat "S" (sub s (fx- (len s) 7) (len s)))))
+  (def log-name ((n i64)) -> str (cat "log-" (num n) ".adml"))
+
+  ;; File bytes ("" when absent), and a durable write of a file.
+  (def file ((d Dev) (nm str)) -> str (st/sim-get-pending (dev-fs d) (DB) (ED) nm))
+  (def put-file ((d Dev) (nm str) (bs str)) -> Dev
+    (with-fs d (f/must "flush" (st/sim-flush-data (f/must "write" (st/sim-write (dev-fs d) (DB) (ED) nm bs))
+                                                (DB) (ED) (sg/DUR-MODE-FULL)))))
+  ;; Delete files.
+  (def drop-files ((d Dev) (xs (list str))) -> Dev
+    (if (null xs) d (drop-files (with-fs d (f/must "unlink" (st/sim-unlink-step (dev-fs d) (DB) (ED) (car xs)))) (cdr xs))))
+  ;; Names of all files, and the names and bytes of the files xs as one text.
+  (def- names ((fs st/SimFs)) -> (list str)
+    (match (st/sim-list fs (DB) (ED)) ((st/ListOk xs) xs) (_ (error "list"))))
+  (def- dump ((fs st/SimFs) (xs (list str)) (acc str)) -> str
+    (if (null xs) acc
+      (let ((b (st/sim-get-pending fs (DB) (ED) (car xs)))) (dump fs (cdr xs) (cat acc (car xs) ":" (num (len b)) ":" b)))))
+  (def all-files ((fs st/SimFs)) -> str (dump fs (names fs) ""))
+
+  ;; ---------------------------------------------------------------------------
+  ;; ADMQ session: calls, open, write, checkpoint
+  ;; ---------------------------------------------------------------------------
+
+  ;; Run one ADMQ operation through the binary protocol.
+  (def- call ((cs srch/SearchState) (op i64) (args (vec pr/Mv))) -> Reply
+    (let* ((o (srch/search-step-raw cs (f/must "encode" (pr/admq-encode op (pr/MvList args)))))
+           (m (f/must "decode" (pr/admr-decode (srch/searchstepout-resp o) (pr/ADMP-MAX-HEAP-BYTES))))
+           (xs (sc/mv-as-list (pr/msg-body m))))
+      (make-reply (srch/searchstepout-state o) (pr/msg-code m) (if (null xs) (vec) xs))))
+  ;; The same for an operation that must succeed.
+  (def ok ((cs srch/SearchState) (op i64) (args (vec pr/Mv))) -> Reply
+    (let ((r (call cs op args)))
+      (if (fx= (reply-code r) (sc/STATUS-OK)) r (error (cat "FAIL: op " (num op) " status " (num (reply-code r)))))))
+
+  ;; Integer, text or bytes, and text list field i of a reply.
+  (def r-int ((r Reply) (i i64)) -> i64 (match (vec-ref (reply-xs r) i) ((pr/MvInt n) n) (_ (error "r-int"))))
+  (def r-str ((r Reply) (i i64)) -> str
+    (match (vec-ref (reply-xs r) i) ((pr/MvBytes b) b) ((pr/MvStr s) s) ((pr/MvNull) "") (_ (error "r-str"))))
+  (def- r-strs ((r Reply) (i i64)) -> (list str) (f/must "r-strs" (sc/mv-to-str-list (vec-ref (reply-xs r) i))))
+
+  ;; Core state, engine and register store of an open device.
+  (def cst ((d Dev)) -> core/CoreState (srch/searchstate-core (dev-cs d)))
+  (def eng ((d Dev)) -> en/Engine (let ((e (core/corestate-eng (cst d)))) (if (null e) (error "no engine") e)))
+  (def rep ((d Dev)) -> sy/SyncReplica (let ((r (core/corestate-sync-rep (cst d)))) (if (null r) (error "no registers") r)))
+
+  ;; Fields of the search definition of table tid on its title column.
+  (def- sdef ((tid i64)) -> (vec pr/Mv)
+    (vec (pr/MvInt tid) (pr/MvInt 1) (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvReal 1.0))))) (pr/MvBool nil)
+         (pr/MvInt 0) (pr/MvBool nil)))
+
+  ;; Load one file of kind 0 (segment) or 1 (log), or end the loading; load the listed segments, then the logs.
+  (def- load1 ((cs srch/SearchState) (kind i64) (nm str) (bs str) (end bool)) -> srch/SearchState
+    (reply-cs (ok cs (pr/OP-LOAD) (vec (pr/MvInt kind) (pr/MvStr nm) (pr/MvBytes bs) (pr/MvBool end)))))
+  (def- load-segs ((d Dev) (cs srch/SearchState) (xs (list sg/SegEntry))) -> srch/SearchState
+    (if (null xs) cs
+      (let ((nm (sg/segentry-name (car xs)))) (load-segs d (load1 cs 0 nm (file d nm) nil) (cdr xs)))))
+  (def- load-logs ((d Dev) (cs srch/SearchState) (xs (list sg/LogEntry))) -> srch/SearchState
+    (if (null xs) (load1 cs 1 "" "" t)
+      (let ((nm (sg/logentry-name (car xs)))) (load-logs d (load1 cs 1 nm (file d nm) nil) (cdr xs)))))
+
+  ;; Show each unlisted higher log to the inspection until it asks for none.
+  (def- inspect-rest ((d Dev) (r Reply)) -> srch/SearchState
+    (if (null (r-strs r 4)) (reply-cs r)
+      (let* ((nm (car (r-strs r 4))) (one (pr/MvList (vec (pr/MvInt (rc/parse-log-seq nm)) (pr/MvBytes (file d nm))))))
+        (inspect-rest d (ok (reply-cs r) (pr/OP-INSPECT) (vec (pr/MvNull) (pr/MvList (vec one)) (pr/MvInt 64)))))))
+
+  ;; Newest manifest in the files, with its slot.
+  (def newest ((fs st/SimFs)) -> sg/SlotPick
+    (f/must "select" (rc/open-select (st/sim-get-pending fs (DB) (ED) "manifest.0")
+                                     (st/sim-get-pending fs (DB) (ED) "manifest.1"))))
+  (def man ((fs st/SimFs)) -> sg/Manifest (sg/slotpick-manifest (newest fs)))
+
+  ;; Write a checkpoint, publish it and delete what it replaces.
+  (def ckpt ((d Dev)) -> Dev
+    (let* ((c (ok (dev-cs d) (pr/OP-MAINTAIN) (vec (pr/MvInt 1) (pr/MvInt (dev-n d)) (pr/MvInt (FREE)))))
+           (d1 (put-file (bump d) (r-str c 0) (r-str c 1)))
+           (d2 (if (equal (r-str c 5) "") d1 (put-file d1 (r-str c 5) (r-str c 6))))
+           (w (ok (reply-cs c) (pr/OP-WRITTEN) (vec)))
+           (d3 (put-file d2 (cat "manifest." (num (r-int c 2))) (r-str c 4)))
+           (p (ok (reply-cs w) (pr/OP-MANIFEST-PUBLISHED) (vec (pr/MvInt (r-int c 3))))))
+      (drop-files (with-cs d3 (reply-cs p)) (r-strs p 0))))
+
+  ;; Open for writing as a host does, with the fence checkpoint that a migration requires.
+  (def open ((d Dev)) -> Dev
+    (let* ((m (man (dev-fs d))) (n (dev-n d))
+           (s (ok (srch/search-state-new (dev-prof d) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-OPEN-SELECT)
+                  (vec (pr/MvBytes (file d "manifest.0")) (pr/MvBytes (file d "manifest.1")))))
+           (b (ok (reply-cs s) (pr/OP-OPEN-BEGIN)
+                  (vec (pr/MvInt 99) (pr/MvBool t) (pr/MvBool t) (pr/MvInt (sg/DUR-CLASS-TERM)) (pr/MvInt (FREE))
+                       (pr/MvInt 1048576) (pr/MvInt 7))))
+           (i (inspect-rest d (ok (reply-cs b) (pr/OP-INSPECT)
+                                  (vec (sc/str-list-to-mv (names (dev-fs d))) (sc/mv-list-0) (pr/MvInt 64)))))
+           (f (if (null (sg/manifest-structs m)) i (reply-cs (ok i (pr/OP-OPEN-DEFS) (vec (pr/MvList (sdef 1)))))))
+           (e (ok (load-logs d (load-segs d f (sg/manifest-segs m)) (sg/manifest-logs m)) (pr/OP-OPEN-END)
+                  (vec (pr/MvInt n) (pr/MvBytes (salt n)))))
+           (d1 (put-file (with-cs (bump d) (reply-cs e)) (r-str e 4) (r-str e 5)))
+           (d2 (put-file d1 (cat "manifest." (num (r-int e 2))) (r-str e 3)))
+           (p (ok (reply-cs e) (pr/OP-MANIFEST-PUBLISHED) (vec (pr/MvInt (en/engine-manifest-gen (eng d2))))))
+           (d3 (drop-files (with-cs d2 (reply-cs p)) (r-strs p 0))))
+      (if (match (vec-ref (reply-xs e) 7) ((pr/MvBool b7) b7) (_ nil)) (ckpt d3) d3)))
+
+  ;; Append a staged frame to the active log and report it persisted and flushed.
+  (def commit ((d Dev) (r Reply) (lsn i64) (frame str)) -> Dev
+    (let* ((nm (log-name (en/engine-active-log-seq (eng d)))) (d1 (put-file d nm (cat (file d nm) frame)))
+           (p (ok (reply-cs r) (pr/OP-PERSISTED) (vec (pr/MvInt lsn)))))
+      (with-cs d1 (reply-cs (ok (reply-cs p) (pr/OP-FLUSHED) (vec (pr/MvInt lsn)))))))
+
+  ;; Number of columns of table tid in a snapshot.
+  (def- ncols ((s en/DbSnap) (tid i64)) -> i64
+    (vec-len (val/mobiletable-col-ids (en/tablesnap-table (get (en/dbsnap-tables s) tid)))))
+  ;; Key and title in the first two of the values, txt in every column a migration added.
+  (def- fill ((i i64) (n i64) (txt str) (v (!vec dbt/DbVal))) -> (vec dbt/DbVal)
+    (if (fx>= i n) v (fill (fx+ i 1) n txt (vec-set v i (dbt/DbText txt)))))
+  (def row ((s en/DbSnap) (tid i64) (pk i64) (txt str)) -> dbt/DbRow
+    (let ((n (ncols s tid)))
+      (dbt/make-dbrow pk (fill 2 n txt (vec-set (vec-make n (dbt/DbInt pk)) 1 (dbt/DbText txt))))))
+  ;; ADMQ values of a row.
+  (def- mvs ((vs (vec dbt/DbVal)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (fx>= i (vec-len vs)) out (mvs vs (fx+ i 1) (vec-set out i (sc/dbval-to-mv (vec-ref vs i))))))
+
+  ;; Run one ADMQ write item and commit it.
+  (def- item ((d Dev) (it (vec pr/Mv))) -> Dev
+    (let ((w (ok (dev-cs d) (pr/OP-WRITE)
+                 (vec (pr/MvList (vec (pr/MvList it))) (pr/MvInt (FREE)) (pr/MvInt (fx+ 1000 (dev-n d)))))))
+      (commit d w (r-int w 0) (r-str w 1))))
+  ;; Upsert a row, and delete one.
+  (def put-row ((d Dev) (tid i64) (pk i64) (txt str)) -> Dev
+    (let ((vs (dbt/dbrow-vals (row (en/engine-pub-snap (eng d)) tid pk txt))))
+      (item d (vec (pr/MvInt 2) (pr/MvInt tid)
+                   (pr/MvList (vec (pr/MvInt pk) (pr/MvList (mvs vs 0 (vec-make (vec-len vs) (pr/MvNull))))))))))
+  (def del-row ((d Dev) (tid i64) (pk i64)) -> Dev (item d (vec (pr/MvInt 4) (pr/MvInt tid) (pr/MvInt pk))))
+  ;; Join sync group 5.
+  (def join ((d Dev)) -> Dev
+    (let ((g (ok (dev-cs d) (pr/OP-SYNC-JOIN) (vec (pr/MvInt 5) (pr/MvInt (FREE)))))) (commit d g (r-int g 1) (r-str g 2))))
+  ;; Build the search index of table 1, and the number of its hits for a query (-1 when the index is unavailable).
+  (def index ((d Dev)) -> Dev
+    (let ((s (sdef 1)))
+      (with-cs d (reply-cs (ok (dev-cs d) (pr/OP-MAINTAIN)
+                               (vec (pr/MvInt 10) (vec-ref s 0) (vec-ref s 1) (vec-ref s 2) (vec-ref s 3) (vec-ref s 4)
+                                    (vec-ref s 5)))))))
+  (def hits ((d Dev) (q str)) -> i64
+    (let ((r (call (dev-cs d) (pr/OP-SEARCH) (vec (pr/MvInt 1) (pr/MvStr q) (pr/MvInt 9) (pr/MvBool nil) (pr/MvBool nil)))))
+      (if (fx= (reply-code r) (sc/STATUS-INDEX-UNAVAILABLE)) -1
+        (match (vec-ref (reply-xs r) 2) ((pr/MvList v) (vec-len v)) (_ (error "hits"))))))
+
+  ;; Table with columns id and one text; synced tables 1 (cells) and 2 (whole rows), and local table 5.
+  (def- table ((tid i64) (gran val/SyncGran)) -> val/MobileTable (f/not-null-table tid gran (list 'str) 256))
+  (def local ((tid i64)) -> val/MobileTable (table tid (val/SyncLocal)))
+  (def tables () -> (list val/MobileTable) (list (table 1 (val/SyncCell)) (table 2 (val/SyncRow)) (local 5)))
+
+  ;; A closed new database with replica id rid; one of the core profile with all tables, and one with local table 5 only.
+  (def new-dev ((prof i64) (rid i64) (ts (list val/MobileTable))) -> Dev
+    (make-dev (sm/simdb-fs (f/must "create" (sm/sim-db-create (st/sim-fs-new 2 2 nil t "boot-1") (DB) (ED) ts 1
+                                              (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 16777216 1048576 rid (salt 1) (FREE))))
+              (srch/search-state-new prof (pr/ADMP-MAX-HEAP-BYTES)) prof 2))
+  (def core-dev () -> Dev (new-dev (sc/PROFILE-CORE) 11 (tables)))
+  (def local-dev () -> Dev (new-dev (sc/PROFILE-CORE) 11 (list (local 5))))
+  ;; Two live rows and a delete marker in a synced table, one row in the local table, group joined.
+  (def- fill-db ((d Dev) (tid i64)) -> Dev
+    (del-row (put-row (put-row (put-row (put-row (join (open d)) tid 1 "alpha one") tid 2 "alpha two") tid 3 "beta") 5 1 "x") tid
+             3))
+  (def synced ((tid i64)) -> Dev (fill-db (core-dev) tid))
+  ;; The same with a search index of table 1.
+  (def indexed () -> Dev (index (fill-db (new-dev (sc/PROFILE-SEARCH) 11 (tables)) 1)))
+  ;; Local rows only, with a search index: nothing in the files belongs to sync.
+  (def local-indexed () -> Dev
+    (index (put-row (put-row (open (new-dev (sc/PROFILE-SEARCH) 11 (list (local 1)))) 1 1 "alpha") 1 2 "beta")))
+
+  ;; Text of a row set.
+  (def- rows-text ((ks (list i64)) (m (map i64 dbt/DbRow)) (acc str)) -> str
+    (if (null ks) acc
+      (rows-text (cdr ks) m (cat acc ";" (vals-text (dbt/dbrow-vals (get m (car ks))) 0 "")))))
+  (def- vals-text ((vs (vec dbt/DbVal)) (i i64) (acc str)) -> str
+    (if (fx>= i (vec-len vs)) acc (vals-text vs (fx+ i 1) (cat acc "," (dbt/dbval-key-str (vec-ref vs i))))))
+  (def tables-text ((tids (list i64)) (tbls (map i64 en/TableSnap)) (acc str)) -> str
+    (if (null tids) acc
+      (let ((m (f/must "rows" (en/tablesnap-rows-checked (get tbls (car tids))))))
+        (tables-text (cdr tids) tbls (rows-text (map-keys m) m (cat acc "|" (num (car tids))))))))
+  ;; Rows, structures and complete register checkpoint (group, clock, versions, delete markers) of an open device.
+  (def state-of ((d Dev)) -> str
+    (let ((tbls (en/dbsnap-tables (en/engine-pub-snap (eng d)))))
+      (cat (tables-text (map-keys tbls) tbls "") "#" (num (len (sg/manifest-structs (man (dev-fs d))))) "#"
+           (f/must "registers" (sp/adrg-encode (rep d))))))
+
+  ;; n zero bytes.
+  (def zeros ((n i64)) -> str (strbuf-to-str (sg/push-zeros! (strbuf-new n) n))))

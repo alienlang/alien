@@ -1,0 +1,249 @@
+;;; tests/db_mobile/sync/sync_page_replicas.aln -- Two core-profile replicas with their logs: create, write, reopen,
+;;; and drive one pass between them with the size checks of every step.
+(module sync_page_replicas
+  (import result :as res)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.log :as lg)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_codec :as syc)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_core :as core)
+  (import sync_fixtures :as f)
+  (export Peer peer-st peer-log Run make-run run-a run-b run-msgs run-bytes run-done run-err run-largest run-digest
+          HEAP done table-mv text-table many-cols append-staged create peer-with-heap new-peer reopen replica
+          same-registers-p commit put-op dels strs left body put-range take-step resp-size larger answer-status
+          with-state step-op start sync converged)
+
+  ;; One replica: engine state, genesis file, current manifest, the pieces of each log closed by an earlier open (oldest log
+  ;; and piece first), and the pieces of the active ADML log (newest first).
+  (struct Peer (st core/CoreState) (gen str) (man str) (closed (list (list str))) (log (list str)))
+  ;; Result of driving one pass: both peers, messages and message bytes used, whether it finished, the status that ended it
+  ;; otherwise (0 when the round trips ran out), the size of its largest step response, and a digest of all message bytes.
+  (struct Run (a Peer) (b Peer) (msgs i64) (bytes i64) (done bool) (err i64) (largest i64) (digest str))
+  ;; Heap budget of each replica.
+  (def HEAP () -> i64 134217728)
+  ;; Free storage bytes reported by the shell.
+  (def- FREE () -> i64 1073741824)
+  ;; Run one ADMQ op and return (state . response), and the same for an op that has to succeed.
+  (def- call ((st core/CoreState) (op i64) (body pr/Mv)) -> (pair core/CoreState pr/Msg)
+    (let ((o (core/core-step-raw st (f/must "request encodes" (pr/admq-encode op body)))))
+      (cons (core/stepout-state o) (f/must "response decodes" (pr/admr-decode (core/stepout-resp o) (pr/ADMP-MAX-HEAP-BYTES))))))
+  (def done ((name str) (r (pair core/CoreState pr/Msg))) -> (pair core/CoreState pr/Msg) (progn (f/chk name (f/ok-p (cdr r))) r))
+  ;; Vector of the list xs.
+  (def- to-vec ((xs (list pr/Mv))) -> (vec pr/Mv) (fill-vec xs 0 (vec-make (len xs) (pr/MvNull))))
+  ;; Store xs from index i on.
+  (def- fill-vec ((xs (list pr/Mv)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (null xs) out (fill-vec (cdr xs) (fx+ i 1) (vec-set out i (car xs)))))
+  ;; Table descriptor with key column 1; gran is 1 (cell) or 2 (row).
+  (def table-mv ((tid i64) (gran i64) (cols (list pr/Mv))) -> pr/Mv
+    (f/mvl (vec (pr/MvInt tid) (pr/MvStr (if (fx= tid 1) "t_one" "t_two")) (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt gran)
+              (pr/MvInt 0) (f/mvl (to-vec (cons (f/col-mv 1 "id" 0 nil 0) cols))))))
+  ;; Two nullable text columns of at most mb bytes each, and table 1 with them.
+  (def- two-texts ((mb i64)) -> (list pr/Mv) (list (f/col-mv 2 "left" 3 t mb) (f/col-mv 3 "right" 3 t mb)))
+  (def text-table ((gran i64) (mb i64)) -> (list pr/Mv) (list (table-mv 1 gran (two-texts mb))))
+  ;; Columns 2..n+1 of one type.
+  (def many-cols ((n i64) (tag i64) (mb i64)) -> (list pr/Mv)
+    (f/tabulate 1 n (lambda ((i i64)) -> pr/Mv
+                      (f/col-mv (fx+ i 1) (cat "c" (bytes-byte (fx+ 97 (fx/ i 26))) (bytes-byte (fx+ 97 (fxmod i 26)))) tag t mb))))
+
+  ;; Append staged frame fb (LSN lsn > 0) to the peer's log, then report it written and flushed.
+  (def- append-frame ((p Peer) (st core/CoreState) (lsn i64) (fb str)) -> Peer
+    (if (fx<= lsn 0)
+      (with-state p st)
+      (let* ((_ (f/chk "frame within the log limit" (fx<= (len fb) (lg/ADML-MAX-FRAME-BYTES))))
+             (r1 (done "persisted" (call st (pr/OP-PERSISTED) (f/mvl (vec (pr/MvInt lsn))))))
+             (r2 (done "flushed" (call (car r1) (pr/OP-FLUSHED) (f/mvl (vec (pr/MvInt lsn)))))))
+        (make-peer (car r2) (peer-gen p) (peer-man p) (peer-closed p) (cons fb (peer-log p))))))
+  ;; Append the frame that a step response staged, if any.
+  (def append-staged ((p Peer) (r (pair core/CoreState pr/Msg))) -> Peer
+    (append-frame p (car r) (f/item-int (cdr r) 3) (f/item-bytes (cdr r) 4)))
+
+  ;; Response to creating replica rid with these tables.
+  (def create ((rid i64) (tables (list pr/Mv)) (heap i64)) -> (pair core/CoreState pr/Msg)
+    (call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-CREATE)
+          (f/mvl (vec (f/mvl (to-vec tables)) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-TERM))
+                      (pr/MvInt heap) (pr/MvInt 1048576) (pr/MvInt rid) (pr/MvBytes (if (fx= rid 1) "saltP001" "saltP002"))
+                      (pr/MvInt rid)))))
+
+  ;; Create a replica with these tables and bind it to group 77 (rid 1 creates the group, any other joins it).
+  (def peer-with-heap ((rid i64) (tables (list pr/Mv)) (heap i64)) -> Peer
+    (let* ((c (done "create" (create rid tables heap)))
+           (p (make-peer (car c) (f/item-bytes (cdr c) 0) (f/item-bytes (cdr c) 2) nil (list (f/item-bytes (cdr c) 1))))
+           (g (done "group" (call (car c) (if (fx= rid 1) (pr/OP-SYNC-CREATE-GROUP) (pr/OP-SYNC-JOIN))
+                                  (f/mvl (vec (pr/MvInt 77) (pr/MvInt (FREE))))))))
+      (append-frame p (car g) (f/item-int (cdr g) 1) (f/item-bytes (cdr g) 2))))
+  ;; Create a peer with the usual test heap budget.
+  (def new-peer ((rid i64) (tables (list pr/Mv))) -> Peer (peer-with-heap rid tables (HEAP)))
+  ;; Name of log n.
+  (def- log-name ((n i64)) -> str (cat "log-" (str n) ".adml"))
+
+  ;; Reopen a replica from its manifest, genesis and logs; the registers must equal those of the closed replica. Opening
+  ;; starts a new log and manifest.
+  (def reopen ((p Peer)) -> Peer
+    (let* ((logs (append (peer-closed p) (list (reverse (peer-log p))))) (n (len logs)) (next (pr/MvInt (fx+ n 1)))
+           (go (lambda ((st core/CoreState) (op i64) (args (vec pr/Mv))) -> core/CoreState (car (call st op (f/mvl args)))))
+           (files (cons (pr/MvStr "manifest.0")
+                        (cons (pr/MvStr "genesis.adms") (f/tabulate 1 n (lambda ((i i64)) -> pr/Mv (pr/MvStr (log-name i)))))))
+           (n1 (go (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-OPEN-SELECT)
+                   (vec (pr/MvBytes (peer-man p)) (pr/MvBytes ""))))
+           (n2 (go n1 (pr/OP-OPEN-BEGIN) (vec (pr/MvInt 1) (pr/MvBool t) (pr/MvBool t) (pr/MvInt (sg/DUR-CLASS-TERM))
+                                              (pr/MvInt (FREE)) (pr/MvInt 1048576) (pr/MvInt 9))))
+           (n3 (go n2 (pr/OP-INSPECT) (vec (f/mvl (to-vec files)) (f/mvl (vec)) (pr/MvInt 64))))
+           (n4 (go n3 (pr/OP-LOAD) (vec (pr/MvInt 0) (pr/MvStr "genesis.adms") (pr/MvBytes (peer-gen p)) (pr/MvBool nil))))
+           (r5 (done "logs loaded" (call (load-logs n4 logs 1) (pr/OP-LOAD)
+                                         (f/mvl (vec (pr/MvInt 1) (pr/MvStr "") (pr/MvBytes "") (pr/MvBool t))))))
+           (r6 (done "open" (call (car r5) (pr/OP-OPEN-END) (f/mvl (vec next (pr/MvBytes (cat "saltR00" (str n))))))))
+           (r7 (done "manifest published" (call (car r6) (pr/OP-MANIFEST-PUBLISHED) (f/mvl (vec next))))))
+      (f/chk "log replays to the same registers" (same-registers-p (peer-st p) (car r7)))
+      (make-peer (car r7) (peer-gen p) (f/item-bytes (cdr r6) 3) logs (list (f/item-bytes (cdr r6) 5)))))
+  ;; Load the logs, numbered from i, in order.
+  (def- load-logs ((st core/CoreState) (logs (list (list str))) (i i64)) -> core/CoreState
+    (if (null logs) st (load-logs (load-log st (log-name i) (car logs) 0 0 (total-len (car logs) 0)) (cdr logs) (fx+ i 1))))
+  (def- total-len ((xs (list str)) (acc i64)) -> i64 (if (null xs) acc (total-len (cdr xs) (fx+ acc (len (car xs))))))
+
+  ;; Load one log of `total` bytes in chunks of at most 1 MiB, as the platform shells do; `at-piece` bytes of the first
+  ;; piece and `off` bytes of the log are loaded.
+  (def- load-log ((st core/CoreState) (name str) (pieces (list str)) (at-piece i64) (off i64) (total i64)) -> core/CoreState
+    (cond
+      ((null pieces) st)
+      ((fx>= at-piece (len (car pieces))) (load-log st name (cdr pieces) 0 off total))
+      (t (let* ((p (car pieces)) (n (len p))
+                (end (if (fx> (fx+ at-piece 1048576) n) n (fx+ at-piece 1048576)))
+                (r (call st (pr/OP-LOAD-CHUNK)
+                         (f/mvl (vec (pr/MvStr name) (pr/MvInt off) (pr/MvInt total) (pr/MvBytes (sub p at-piece end))
+                                   (pr/MvBool nil))))))
+           (f/chk "load" (f/ok-p (cdr r)))
+           (load-log (car r) name pieces end (fx+ off (fx- end at-piece)) total)))))
+  ;; The sync replica of a ready state.
+  (def replica ((st core/CoreState)) -> sy/SyncReplica
+    (let ((r (core/corestate-sync-rep st))) (if (null r) (error "no sync replica") r)))
+
+  ;; True iff both states hold the same table IDs and equal register maps, tombstones included, for every table.
+  (def- same-tables-p ((tids (list i64)) (ta (map i64 sy/SyncTable)) (tb (map i64 sy/SyncTable))) -> bool
+    (if (null tids)
+      t
+      (let ((tid (car tids)))
+        (and (equal (sy/synctable-cell-rows (get ta tid)) (sy/synctable-cell-rows (get tb tid)))
+             (equal (sy/synctable-row-rows (get ta tid)) (sy/synctable-row-rows (get tb tid)))
+             (same-tables-p (cdr tids) ta tb)))))
+  (def same-registers-p ((a core/CoreState) (b core/CoreState)) -> bool
+    (let* ((ta (sy/syncreplica-tables (replica a))) (tb (sy/syncreplica-tables (replica b)))
+           (ka (map-keys ta)))
+      (and (equal ka (map-keys tb)) (same-tables-p ka ta tb))))
+
+  ;; True iff OP-GET returns the same visible row (or none) on both states for keys lo..hi of table tid.
+  (def- same-visible-p ((a core/CoreState) (b core/CoreState) (tid i64) (lo i64) (hi i64)) -> bool
+    (if (fx> lo hi)
+      t
+      (let ((q (f/mvl (vec (pr/MvInt tid) (pr/MvInt lo)))))
+        (and (equal (pr/msg-body (cdr (call a (pr/OP-GET) q))) (pr/msg-body (cdr (call b (pr/OP-GET) q))))
+             (same-visible-p a b tid (fx+ lo 1) hi)))))
+  ;; Commit one write batch at wall clock pt.
+  (def commit ((p Peer) (ops (list pr/Mv)) (pt i64)) -> Peer
+    (let ((w (done "write" (call (peer-st p) (pr/OP-WRITE) (f/mvl (vec (f/mvl (to-vec ops)) (pr/MvInt (FREE)) (pr/MvInt pt)))))))
+      (append-frame p (car w) (f/item-int (cdr w) 0) (f/item-bytes (cdr w) 1))))
+  ;; Upsert of row pk with these non-key values, and deletes of rows lo..hi in table 1.
+  (def put-op ((tid i64) (pk i64) (vals (list pr/Mv))) -> pr/Mv
+    (f/mvl (vec (pr/MvInt 2) (pr/MvInt tid) (f/mvl (vec (pr/MvInt pk) (f/mvl (to-vec (cons (pr/MvInt pk) vals))))))))
+  (def dels ((lo i64) (hi i64)) -> (list pr/Mv)
+    (f/tabulate lo hi (lambda ((pk i64)) -> pr/Mv (f/mvl (vec (pr/MvInt 4) (pr/MvInt 1) (pr/MvInt pk))))))
+  ;; Values of two text columns; and for each key, a text of n bytes beside a short one, or alone.
+  (def strs ((l str) (r str)) -> (list pr/Mv) (list (pr/MvStr l) (pr/MvStr r)))
+  (def left ((n i64) (short str)) -> (fn (i64) (list pr/Mv)) (lambda ((pk i64)) -> (list pr/Mv) (strs (f/text-of n pk) short)))
+  (def body ((n i64)) -> (fn (i64) (list pr/Mv)) (lambda ((pk i64)) -> (list pr/Mv) (list (pr/MvStr (f/text-of n pk)))))
+
+  ;; Commit rows lo..hi, `batch` rows per transaction; row pk gets the values (row-of pk).
+  (def put-range ((p Peer) (tid i64) (lo i64) (hi i64) (batch i64) (pt i64) (row-of (fn (i64) (list pr/Mv)))) -> Peer
+    (if (fx> lo hi)
+      p
+      (let* ((last (fx+ lo (fx- batch 1))) (end (if (fx> last hi) hi last))
+             (ops (f/tabulate lo end (lambda ((pk i64)) -> pr/Mv (put-op tid pk (row-of pk))))))
+        (put-range (commit p ops pt) tid (fx+ end 1) hi batch (fx+ pt 1) row-of))))
+
+  ;; Append the frame of step response m (state st) to p, checking the exact size functions of lib/db_mobile/sync.aln against
+  ;; the real frame and message bytes.
+  (def take-step ((p Peer) (st core/CoreState) (m pr/Msg) (msg str) (msg-size i64)) -> Peer
+    (let* ((fb (f/item-bytes m 4)) (p1 (append-staged p (cons st m))))
+      (f/chk "exact frame size"
+             (or (equal fb "")
+                 (fx= (len fb) (sy/sync-merge-frame-bytes (replica (peer-st p)) (sy/syncreplica-tables (replica (peer-st p1)))))))
+      (f/chk "exact message size" (or (equal msg "") (fx= (len msg) msg-size)))
+      p1))
+  ;; Exact size that lib/db_mobile/sync.aln computes for response bytes.
+  (def resp-size ((wire str)) -> i64
+    (match (syc/admc-decode-resp wire) ((res/Ok r) (sy/sync-resp-wire-bytes (sy/syncresp-items r) 70)) ((res/Err _) -1)))
+  ;; Exact size that lib/db_mobile/sync.aln computes for request bytes.
+  (def- req-size ((wire str)) -> i64
+    (match (syc/admc-decode-req wire) ((res/Ok r) (sy/sync-req-wire-bytes (sy/syncreq-items r) 70)) ((res/Err _) -1)))
+  ;; Size of the encoded step response m, or `best` if that is larger.
+  (def larger ((m pr/Msg) (best i64)) -> i64
+    (let ((n (fx+ (pr/mv-encoded-size (pr/msg-body m)) 20))) (if (fx> n best) n best)))
+
+  ;; Status in an answer, 1000 added, or 0 for success.
+  (def answer-status ((wire str)) -> i64
+    (match (syc/admc-decode-resp wire)
+      ((res/Ok r) (let ((c (sy/sync-resp-status-code (sy/syncresp-status r)))) (if (fx= c 0) 0 (fx+ 1000 c))))
+      ((res/Err _) -1)))
+  ;; Result of one side's OP-SYNC-STEP inside drive so the prior CoreState and Msg drop before the other side runs.
+  (struct StepRes (ok bool) (p Peer) (kind i64) (wire str) (best i64) (err i64))
+
+  ;; Answer request `wire` on b, validate and append its staged frame, and release rb before a runs.
+  (def- step-b ((b Peer) (wire str) (pt i64) (rows i64) (best i64)) -> StepRes
+    (let ((rb (step-op (peer-st b) 0 wire pt rows)))
+      (if (not (f/ok-p (cdr rb)))
+        (make-stepres nil b 0 "" best (pr/msg-code (cdr rb)))
+        (let* ((answer (f/item-bytes (cdr rb) 0))
+               (b1 (take-step b (car rb) (cdr rb) answer (resp-size answer))))
+          (make-stepres t b1 0 answer (larger (cdr rb) best) 0)))))
+
+  ;; Apply `answer` on a, validate and append its staged frame, and return the next request.
+  (def- step-a ((a Peer) (answer str) (pt i64) (rows i64) (best i64)) -> StepRes
+    (let ((ra (step-op (peer-st a) 1 answer pt rows)))
+      (if (not (f/ok-p (cdr ra)))
+        (let ((st (answer-status answer)))
+          (make-stepres nil (with-state a (car ra)) 0 "" best (if (fx> st 0) st (pr/msg-code (cdr ra)))))
+        (let ((next (f/item-bytes (cdr ra) 1)))
+          (make-stepres t (take-step a (car ra) (cdr ra) next (req-size next)) (f/item-int (cdr ra) 0) next
+                        (larger (cdr ra) best) 0)))))
+
+  ;; Deliver request `wire` to b, then its answer to a, until a's pass is done or `limit` round trips are used. The pass is
+  ;; not done when a step fails, so a page that a receiver cannot store ends the run here.
+  (def- drive ((a Peer) (b Peer) (kind i64) (wire str) (pt i64) (rows i64) (limit i64) (msgs i64) (bytes i64) (best i64)
+                (dig str)) -> Run
+    (if (or (not (fx= kind 1)) (fx<= limit 0))
+      (make-run a b msgs bytes (fx= kind 2) 0 best dig)
+      (let ((sb (step-b b wire pt rows best)))
+        (if (not (stepres-ok sb))
+          (make-run a b msgs bytes nil (stepres-err sb) best dig)
+          (let ((sa (step-a a (stepres-wire sb) pt rows (stepres-best sb))))
+            (if (not (stepres-ok sa))
+              (make-run (stepres-p sa) (stepres-p sb) (fx+ msgs 1) bytes nil (stepres-err sa) best dig)
+              (drive (stepres-p sa) (stepres-p sb) (stepres-kind sa) (stepres-wire sa) pt rows (fx- limit 1)
+                     (fx+ msgs 2) (fx+ bytes (fx+ (len wire) (len (stepres-wire sb)))) (stepres-best sa)
+                     (sha256 (cat dig wire (stepres-wire sb))))))))))
+  ;; Replace the engine state of a peer.
+  (def with-state ((p Peer) (st core/CoreState)) -> Peer (make-peer st (peer-gen p) (peer-man p) (peer-closed p) (peer-log p)))
+  ;; OP-SYNC-STEP with role 0 (answer a request) or 1 (take an answer).
+  (def step-op ((st core/CoreState) (role i64) (wire str) (pt i64) (rows i64)) -> (pair core/CoreState pr/Msg)
+    (call st (pr/OP-SYNC-STEP)
+          (f/mvl (vec (pr/MvInt role) (pr/MvStr "peer") (pr/MvBytes wire) (pr/MvInt pt) (pr/MvInt rows) (pr/MvInt (FREE))))))
+  ;; Start (or resume) a's pass with b.
+  (def start ((a Peer) (pass i64)) -> (pair core/CoreState pr/Msg)
+    (call (peer-st a) (pr/OP-SYNC-PASS) (f/mvl (vec (pr/MvStr "peer") (pr/MvInt pass) (pr/MvInt 100000)))))
+
+  ;; Run one complete pass from a to b with at most `limit` round trips.
+  (def sync ((a Peer) (b Peer) (pass i64) (pt i64) (rows i64) (limit i64)) -> Run
+    (let ((s (start a pass)))
+      (f/chk "pass starts" (f/ok-p (cdr s)))
+      (drive (with-state a (car s)) b (f/item-int (cdr s) 0) (f/item-bytes (cdr s) 1) pt rows limit 0 0 0 "")))
+
+  ;; Check a finished run: converged by content with at most max-msgs messages, both replicas reopen from their logs to the
+  ;; same registers, and another pass between the reopened replicas needs one round trip and changes nothing.
+  (def converged ((name str) (r Run) (max-msgs i64) (tid i64) (lo i64) (hi i64)) -> bool
+    (f/chk (cat name ": pass finishes") (run-done r))
+    (f/chk (cat name ": " (str (run-msgs r)) " messages") (fx<= (run-msgs r) max-msgs))
+    (f/chk (cat name ": registers equal") (same-registers-p (peer-st (run-a r)) (peer-st (run-b r))))
+    (let* ((a (reopen (run-a r))) (b (reopen (run-b r))) (again (sync a b 900 9000000 10000 2)))
+      (f/chk (cat name ": idle pass after reopen") (and (run-done again) (fx= (run-msgs again) 2)))
+      (f/chk (cat name ": visible rows equal") (same-visible-p (peer-st (run-a again)) (peer-st (run-b again)) tid lo hi)))))
