@@ -38,6 +38,10 @@
              (fx= (vc/vec-sidecar-est-bytes (vc/vec-rebuild-shards at25)) (vc/vec-sidecar-est-bytes at25))
              (vc/vec-sidecar-shard-needs-rebuild-p over25) (not (vc/vec-sidecar-shard-needs-rebuild-p rebuilt))
              (fx= (vc/vec-sidecar-live-count rebuilt) 59) (exact-parity-p over25 rebuilt q)
+             (equal (vc/vec-shard-pks (car (vc/vec-sidecar-shards rebuilt)))
+               (vec 1 2 3 4 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40
+                    41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60
+                    61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80))
              ;; Replace shard-resident PK 40, then add and merge the adjacent second shard.
              (with-ok ((rep (vc/vec-put rebuilt 40 (vec 0.0 0.0 0.0 1.0) (vc/make-vectoken 40 9)))
                        (loaded (insert-range 81 95 rep range-vec)))
@@ -136,7 +140,13 @@
                (vc/vec-sidecar-shard-needs-rebuild-p exact)
                (fx= (vc/vec-sidecar-shard-count merged) 1)
                (fx= (vc/vec-sidecar-live-count merged) 63)
-               (null (get-vec-ok merged 1)) (not (null (get-vec-ok merged 64))))))))
+               (null (get-vec-ok merged 1)) (not (null (get-vec-ok merged 64)))
+               ;; The newer shard comes first, with live ordinals preserved in both shards.
+               (equal (vc/vec-shard-pks (car (vc/vec-sidecar-shards merged)))
+                 (vec 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48
+                      49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64
+                      2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17
+                      18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)))))))
 
   ;; Group 5: Exact rescore, graph filters, allocated-slot promotion boundary and bounded rebuild.
   (def g-rescore-regimes-and-mutants () -> bool
