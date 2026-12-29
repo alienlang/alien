@@ -912,6 +912,9 @@
                       (cons (up/name-problem (list u) known (make-map)) "")
                       (cons (up/name-problem (list u "qos/anything") known (make-map)) "unknown unit: qos/anything")
                       (cons (up/name-problem (list u u) known (make-map)) (cat "unit named twice: " u))
+                      (cons (run-parts (list "qos/t46_acr_rt_qos" u "strict/t38_acr_quic_h3") 2)
+                            (cons (list "strict/t38_acr_quic_h3" u) (list "qos/t46_acr_rt_qos")))
+                      (cons (run-parts (list "qos/t46_acr_rt_qos" u) 1) (cons (list "qos/t46_acr_rt_qos" u) nil))
                       (cons (up/quota-cpus "250000" "100000") 2)
                       (cons (up/quota-cpus "50000" "100000") 1)
                       (cons (up/quota-cpus "0" "100000") 1)
@@ -920,8 +923,8 @@
                       (cons (up/quota-cpus "-1" "100000") 0)
                       (cons (up/cgroup-path (list "3:cpu,cpuacct:/a/b" "0::/c") "cpu") "/a/b")
                       (cons (up/cgroup-path (list "3:cpu,cpuacct:/a/b" "0::/c") "") "/c")))))
-    (if (equal bad "") (record-pass tly "unit children: crashes, time limits, forged counts, unit names and CPU quotas")
-      (record-fail tly "unit children: crashes, time limits, forged counts, unit names and CPU quotas" bad))))
+    (if (equal bad "") (record-pass tly "unit children: crashes, time limits, forged counts, unit names, units alone and CPU quotas")
+      (record-fail tly "unit children: crashes, time limits, forged counts, unit names, units alone and CPU quotas" bad))))
 
 ;; How many of the processes pids, names in the folder /proc, have exactly that entry in their environment.
 (def- processes-with ((pids StrList) (entry str)) -> i64 (!fs-ro !try)
@@ -972,6 +975,25 @@
 ;; Exit status of this program, started with env and args for one short unit.
 (def- status-with ((env (list (pair str str))) (args StrList)) -> i64 (!io !fs-ro !exec)
   (at (sh/exec-timeout 120 env (cons (car (sys-argv)) (append args (list "--unit" "step/cli"))) "") 0))
+
+;; Start this program for a unit of alone-units and one that is not, two at a time. Both must run, the first one last, and each
+;; in a folder of its own: a second part that numbered its folders from 0 again would write over those of the first. Both units
+;; are short, and --skip-scale leaves out the scale benchmark with its memory limit, which would say nothing about the pool.
+(def- test-unit-parts ((tly Tally) (work-dir str)) -> Tally (!io !fs-ro !exec !try)
+  (let* ((dir (sh/path-join work-dir "parts"))
+         (r (sh/exec-timeout 240 nil
+              (list (car (sys-argv)) "--jobs" "2" "--skip-scale" "--work-dir" dir "--unit" "core/t07_multicore_mn_scale"
+                "--unit" "step/cli") ""))
+         (out (at r 1))
+         (a (string-find out "[PASS] alien CLI --help" 0))
+         (b (string-find out "[PASS] t07_multicore_mn_scale" 0))
+         (left (lambda ((i str) (unit str)) -> bool
+                 (not (null (up/read-counts unit (sh/read-file-or (sh/path-join dir (cat "unit" i ".counts")) ""))))))
+         (label "unit children: units that run alone follow the others, in folders of their own, and none is lost"))
+    (if (and (fx= (at r 0) 0) (s/contains out ", then 1 alone") (fx>= a 0) (fx> b a) (left "0" "step/cli")
+             (left "1" "core/t07_multicore_mn_scale"))
+      (record-pass tly label)
+      (record-fail tly label (cat "rc=" (str (at r 0)) " " (short-diag out (at r 2)))))))
 
 ;; Start this program with a newline in TMPDIR, whose first line names a folder, and with a number of units that is too large.
 ;; It must refuse both, and the folder must stay.
@@ -1085,7 +1107,7 @@
       ((equal step "pool-coord") (run-module-copy-case tly "t106_acr_pool_coord" runner cli comp))
       ((equal step "bench-cleanup") (test-bench-cleanup tly runner comp cli))
       ((equal step "unit-pool")
-       (test-unit-stop (test-unit-spared (test-unit-refusals (test-unit-leftover (test-unit-pool tly) work-dir) work-dir)) work-dir))
+       (test-unit-stop (test-unit-spared (test-unit-parts (test-unit-refusals (test-unit-leftover (test-unit-pool tly) work-dir) work-dir) work-dir)) work-dir))
       (t (record-fail tly (cat "unknown step: " step) "")))))
 
 ;; Run one unit in this process.
@@ -1118,6 +1140,29 @@
         "strict/t64_acr_quic_pq_hw_aead" "strict/t_hunt2b_tls_empty_ca" "strict/t47_acr_grpc_h2_tls"
         "strict/t63_acr_quic_rfc9001" "lib/t31_acr_slab_sim" "qos/t46_acr_rt_qos" "strict/t45_acr_hot_reload"
         "strict/t_hunt4c_x509_usage" "strict/t_w11e_raft_wal_membership"))
+
+;; The units that run alone after all others when more than one runs at a time: they measure time, open very many threads,
+;; ports or mappings, look for a free port and open it later, or use io_uring, so that a neighbour could make them fail. A name here that is no unit ends the run at once.
+(def- alone-units () -> StrList
+  (list "core/t02_cpu_hog_fairness" "core/t07_multicore_mn_scale" "core/t_w12a_dio_flock_mir"
+        "lib/t19_acr_fd_read_dirtyio" "lib/t19_acr_fd_read_kill" "lib/t20_acr_hardening_regress"
+        "lib/t26_acr_dist_hook_audit" "lib/t49_acr_reactor_inline_timers"
+        "lib/t52_acr_timers_mbox_scale" "lib/t54_acr_dio_hol_isolation" "lib/t56_acr_io_uring_reactor"
+        "lib/t58_acr_http_crown" "lib/t60_acr_uring_pbuf" "lib/t65_acr_oldgen_pool_inline_poll" "lib/t66_acr_uring_p2"
+        "lib/t67_acr_msg_mag_uring_send" "lib/t70_acr_tcp_pin_close_stress" "lib/t71_acr_fanout_glane_stress"
+        "lib/t72_acr_chaselev_steal_stress" "lib/t73_acr_scale_500k_256w" "lib/t74_acr_uring_rtt_slab_hyst"
+        "lib/t75_acr_mbox_lifecycle_signals" "lib/t79_acr_glane_page_oom" "lib/t81_acr_kill_cleanup"
+        "lib/t82_acr_kill_cleanup_bound" "lib/t_r12_acr_kill_handoff" "lib/t_r15_acr_http_churn_rss"
+        "lib/t_r105_dw_lakehouse_cas_http" "lib/t_r107_dw_lakehouse_nonce_http" "lib/t_r16_iouring_shutwr_udp_rebind"
+        "lib/t_r28_acr_idle_reclaim" "lib/t_r47_acr_uring_close_release" "lib/t_w11c_uring_p3_udp_sendzc"
+        "lib/t_w13d_linux_scale" "strict/t32_acr_sharded_epoll" "strict/t43_acr_uring_sendfile"
+        "strict/t44_acr_linear_send" "strict/t48_acr_http_fastpath" "strict/t53_acr_tls_crypto_perf"
+        "strict/t56_acr_https_security" "strict/t62_acr_hw_aead_tls_psk" "strict/t63_acr_quic_rfc9001"
+        "strict/t77_acr_kill_blocking_waits" "strict/t_w11e_raft_wal_membership" "strict/t_r15_acr_h2_tls_https_sec"
+        "strict/t_r15_acr_readfile_pipe_fifo" "strict/t_r16_acr_remset_detach_and_w4g" "strict/t_r79_quic_reasm_dos"
+        "strict/t_r82_quic_ack_dos" "strict/t_w11e_grpc_bidi_health" "strict/t_w14b_quic_tx_chunked"
+        "strict/t_w8f_ws_hardening" "strict/t_w9e_tls_perf" "qos/t46_acr_rt_qos" "step/cached-cleanup" "step/node-wire"
+        "step/unit-pool"))
 
 ;; The members of xs that are (want t) or are not (want nil) in ys, in the order of xs.
 (def- pick ((xs StrList) (ys StrList) (want bool) (acc StrList)) -> StrList
@@ -1170,26 +1215,44 @@
       (record-fail t1 (cat "unit " (at c 0))
         (cat why " (status " (str rc) " after " (str ms) " ms)" (if (equal note "") "" (cat ": " (s/rstrip-nl note))))))))
 
-;; Run units in child processes, up to want at a time, slow units first. More than 16 at a time, the most that sh/run-parallel
-;; takes too, would only add load.
+;; add-child for a tally with the number of children that have ended.
+(def- count-child ((acc (pair Tally i64)) (c up/Child) (rc i64) (ms i64) (note str)) -> (pair Tally i64) (!io !fs !fs-ro !try)
+  (cons (add-child (car acc) c rc ms note) (fx+ (cdr acc) 1)))
+
+;; The units in the two parts of a run with jobs at a time: those that share the machine, slow ones first, and those that then
+;; run alone. With one at a time, all are in the first part.
+(def- run-parts ((units StrList) (jobs i64)) -> (pair StrList StrList)
+  (let* ((order (append (pick (slow-units) units t nil) (pick units (slow-units) nil nil))))
+    (if (fx<= jobs 1) (cons order nil)
+      (cons (pick order (alone-units) nil nil) (pick order (alone-units) t nil)))))
+
+;; Run units in child processes, up to want at a time, then alone-units one by one. More than 16 at a time, the most that
+;; sh/run-parallel takes too, would only add load.
 (def- run-children ((tly Tally) (units StrList) (opts (map str any)) (work-dir str) (mark str) (want i64)) -> Tally
   (!io !fs !fs-ro !exec !actors !try)
-  (let* ((order (append (pick (slow-units) units t nil) (pick units (slow-units) nil nil)))
-         (n (len order))
+  (let* ((n (len units))
          (most (if (fx< n 16) n 16))
          (jobs (cond ((fx< want 1) 1) ((fx> want most) most) (t want)))
+         (parts (run-parts units jobs))
+         (n1 (len (car parts)))
          (again (options-again opts (list "acr-compiler" "acr-cli" "stock-compiler" "stock-cli" "alien-run" "scale-n"
                                           "scale-100k" "skip-model" "skip-parity" "skip-scale" "verbose"))))
-    (print (cat "[INFO] Running " (str n) " units in child processes, " (str jobs) " at a time"))
-    (up/run-pool jobs (unit-children order again work-dir 0) mark (unit-limit-s) add-child tly)))
+    (print (cat "[INFO] Running "
+                (if (and (fx= n1 0) (pairp (cdr parts))) "" (cat (str n1) " units in child processes, " (str jobs) " at a time"))
+                (if (or (fx= n1 0) (null (cdr parts))) "" ", then ") (if (null (cdr parts)) "" (cat (str (fx- n n1)) " alone"))))
+    (let* ((r1 (up/run-pool jobs (unit-children (car parts) again work-dir 0) mark (unit-limit-s) count-child (cons tly 0)))
+           (r2 (up/run-pool 1 (unit-children (cdr parts) again work-dir n1) mark (unit-limit-s) count-child r1)))
+      (if (fx= (cdr r2) n) (car r2)
+        (record-fail (car r2) "units" (cat "only " (str (cdr r2)) " of " (str n) " units came to an end"))))))
 
-;; What is wrong with the names of units: one in the suite or in slow-units that is there twice, or one in slow-units or among
-;; the chosen that is no unit. "" when nothing is.
+;; What is wrong with the names of units: one in the suite, in slow-units or in alone-units that is there twice, or one in
+;; those two or among the chosen that is no unit. "" when nothing is.
 (def- unit-names-problem ((all StrList) (chosen StrList)) -> str
   (let* ((known (up/name-set all (make-map)))
          (a (up/name-problem all known (make-map)))
-         (b (if (equal a "") (up/name-problem (slow-units) known (make-map)) a)))
-    (if (equal b "") (up/name-problem chosen known (make-map)) b)))
+         (b (if (equal a "") (up/name-problem (slow-units) known (make-map)) a))
+         (c (if (equal b "") (up/name-problem (alone-units) known (make-map)) b)))
+    (if (equal c "") (up/name-problem chosen known (make-map)) c)))
 
 ;; As a child process, run its unit in this process, leave the counts in their file and return 1 when a check failed, else 0.
 (def- run-as-child ((t0 Tally) (su Suite) (unit str) (counts-file str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
