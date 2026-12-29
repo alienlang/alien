@@ -8,8 +8,9 @@
 ;;; Every document type or entity declaration is refused, so there is no external entity to
 ;;; fetch and no internal entity to expand. References never grow the output.
 ;;; Work is O(bytes * log max-attrs) for every input: each element's attribute names are sorted
-;;; in place to find duplicates, with no hash to attack. No call allocates except xml-work-new
-;;; and xml-validate-doc.
+;;; in place to find duplicates, a few bytes at a time and with no hash to attack. A prefix that all
+;;; names of a tag share is read once per name. No call allocates except xml-work-new and
+;;; xml-validate-doc.
 ;;; Limits: max-depth 1..256, max-attrs 0..256, max-nodes 1..500000, max-name-len 1..65536 bytes.
 ;;; An element, attribute, text run, comment, CDATA section or processing instruction is one node.
 ;;; Error codes (-1..-19):
@@ -75,6 +76,21 @@
                 (if (< i 0) acc
                   (self self (- i 1) (cons `(= (peek ,buf (+ ,p ,i) ,end) ,(byte s i)) acc))))))
       `(and ,@(go go (- (len s) 1) nil))))
+
+  ;; Compare the bytes at p with the low bytes of w, up to its last nonzero byte.
+  (def- bytes-at? ((buf &u8-vec) (p i64) (end i64) (w i64)) -> bool
+    (requires (>= w 0))
+    (decreases w)
+    (or (<= w 0) (and (= (peek buf p end) (fxand w 255)) (bytes-at? buf (+ p 1) end (fxshr w 8)))))
+
+  ;; Same test as lit? in less code, for literals that occur at most a few times in a document.
+  (defmacro lit-small? (buf p end s)
+    (let ((go (lambda (self i j w)
+                (if (< i j) w (self self (- i 1) j (+ (* w 256) (byte s i))))))
+          (n (len s)))
+      (if (<= n 7)
+        `(bytes-at? ,buf ,p ,end ,(go go (- n 1) 0 0))
+        `(and (bytes-at? ,buf ,p ,end ,(go go 6 0 0)) (bytes-at? ,buf (+ ,p 7) ,end ,(go go (- n 1) 7 0))))))
 
   ;; Compare the bytes at p with a lowercase ASCII literal, ignoring input case.
   (defmacro lit-ci? (buf p end s)
@@ -175,16 +191,18 @@
   (def- name-end-loop ((buf &u8-vec) (p i64) (end i64) (lim i64) (rem i64)) -> i64
     (requires (>= rem 0))
     (decreases rem)
-    (cond
-      ((or (> p lim) (<= rem 0)) -18)
-      ((>= p end) p)
-      (t
-       (let ((w (char-size buf p end)))
-         (cond
-           ;; A control byte ends the name; the caller reports it as malformed markup.
-           ((<= w 0) (if (< (peek buf p end) 128) p -2))
-           ((xml-name-char? (scalar-at buf p end w)) (name-end-loop buf (+ p w) end lim (- rem 1)))
-           (t p))))))
+    (let ((b (peek buf p end)))
+      (cond
+        ((or (> p lim) (<= rem 0)) -18)
+        ((>= p end) p)
+        ;; A control byte ends the name; the caller reports it as malformed markup.
+        ((< b 128) (if (or (and (>= b 97) (<= b 122)) (xml-name-char? b)) (name-end-loop buf (+ p 1) end lim (- rem 1)) p))
+        (t
+         (let ((w (char-size buf p end)))
+           (cond
+             ((<= w 0) -2)
+             ((xml-name-char? (scalar-at buf p end w)) (name-end-loop buf (+ p w) end lim (- rem 1)))
+             (t p)))))))
 
   ;; End of the Name at p, or -2, -5, -9 or -18. The limit counts bytes, not characters.
   (def- name-end ((buf &u8-vec) (p i64) (end i64) (max-name i64)) -> i64
@@ -330,7 +348,7 @@
     (cond
       ((lit? buf p end "<!--") (if full? -17 (raw-end buf (+ p 4) end 45)))
       ((lit? buf p end "<![CDATA[") (cond ((<= depth 0) -14) (full? -17) (t (raw-end buf (+ p 9) end 93))))
-      ((or (lit? buf p end "<!DOCTYPE") (lit? buf p end "<!ENTITY")) -4)
+      ((or (lit-small? buf p end "<!DOCTYPE") (lit-small? buf p end "<!ENTITY")) -4)
       (t -5)))
 
   ;; 3. Optional Byte Order Mark & XML Declaration
@@ -350,10 +368,10 @@
 
   ;; Fifth Edition processors read every `1.` minor version as 1.0.
   (def- version-end ((buf &u8-vec) (p i64) (end i64)) -> i64
-    (if (not (lit? buf p end "version"))
+    (if (not (lit-small? buf p end "version"))
       -3
       (let* ((s (eq-quote-end buf (+ p 7) end)) (d (+ s 2)) (rem (- end d)))
-        (if (or (< s 0) (<= rem 0) (not (lit? buf s end "1.")))
+        (if (or (< s 0) (<= rem 0) (not (lit-small? buf s end "1.")))
           -3
           (let ((e (digits-end-loop buf d end rem)))
             (if (<= e d) -3 (decl-close buf s e end)))))))
@@ -368,8 +386,8 @@
     (let ((s (eq-quote-end buf (+ p 10) end)))
       (cond
         ((< s 0) -3)
-        ((lit? buf s end "yes") (decl-close buf s (+ s 3) end))
-        ((lit? buf s end "no") (decl-close buf s (+ s 2) end))
+        ((lit-small? buf s end "yes") (decl-close buf s (+ s 3) end))
+        ((lit-small? buf s end "no") (decl-close buf s (+ s 2) end))
         (t -3))))
 
   ;; Validate the declaration at p: version, then optional encoding, then optional standalone.
@@ -378,15 +396,15 @@
       (if (< v 0)
         -3
         (let* ((q (skip-ws buf v end))
-               (e (if (and (> q v) (lit? buf q end "encoding")) (encoding-end buf q end) v)))
+               (e (if (and (> q v) (lit-small? buf q end "encoding")) (encoding-end buf q end) v)))
           (if (< e 0)
             -3
             (let* ((r (skip-ws buf e end))
-                   (s (if (and (> r e) (lit? buf r end "standalone")) (standalone-end buf r end) e)))
+                   (s (if (and (> r e) (lit-small? buf r end "standalone")) (standalone-end buf r end) e)))
               (if (< s 0)
                 -3
                 (let ((z (skip-ws buf s end)))
-                  (if (lit? buf z end "?>") (+ z 2) -3)))))))))
+                  (if (lit-small? buf z end "?>") (+ z 2) -3)))))))))
 
   ;; Skip a UTF-8 byte order mark, legal only as the first three bytes.
   (def- bom-end ((buf &u8-vec) (pos i64) (end i64)) -> i64
@@ -396,7 +414,7 @@
 
   ;; Offset of the prolog after an optional declaration. `<?xml-stylesheet` is an ordinary instruction.
   (def- prolog-start ((buf &u8-vec) (p i64) (end i64)) -> i64
-    (if (and (lit? buf p end "<?xml") (ws? (peek buf (+ p 5) end))) (decl-end buf p end) p))
+    (if (and (lit-small? buf p end "<?xml") (ws? (peek buf (+ p 5) end))) (decl-end buf p end) p))
 
   ;; 4. Reusable Work Vector & Tag Names
 
@@ -434,72 +452,107 @@
       (let ((d (- (peek buf a end) (peek buf b end))))
         (if (= d 0) (span-diff buf (+ a 1) (+ b 1) end (- rem 1)) d))))
 
-  ;; Difference of the names in attribute records i and j, by length and then by bytes; 0 if equal.
-  (def- name-diff ((buf &u8-vec) (work &i64-vec) (end i64) (base i64) (i i64) (j i64)) -> i64
-    (let* ((a (get-i64 work (+ base (* i 2)))) (b (get-i64 work (+ base (* j 2))))
-           (n (- (get-i64 work (+ (+ base (* i 2)) 1)) a)) (d (- n (- (get-i64 work (+ (+ base (* j 2)) 1)) b))))
-      (if (or (not (= d 0)) (< n 0)) d (span-diff buf a b end n))))
+  ;; Key at offset d of the name whose record is at slot i: its next 7 bytes, or its next 4 or fewer if
+  ;; 7 are not left. The first key (d = -1) is the length and the first 4 bytes, which tell most names
+  ;; apart. At least `=""` follows a name, so four bytes are always readable.
+  (def- sort-key ((buf &u8-vec) (work &i64-vec) (i i64) (d i64)) -> i64
+    (let* ((s (get-i64 work i)) (p (if (< d 0) s (+ s d))) (r (- (get-i64 work (+ i 1)) p)) (wide? (and (>= d 0) (>= r 7))))
+      (cond
+        ((or (< p 0) (> (+ p (if wide? 7 4)) (u8-vec-len buf))) -1)
+        (wide? (u8-vec-u56-at buf p))
+        (t
+         (+ (if (< d 0) (* r 4294967296) 0)
+            (fxand (u8-vec-u32-at buf p) (- (fxshl 1 (if (>= r 4) 32 (* r 8))) 1)))))))
 
-  ;; Order records by name and equal names by position, so sorting leaves each repeat after its original.
-  (def- attr-before? ((buf &u8-vec) (work &i64-vec) (end i64) (base i64) (i i64) (j i64)) -> bool
-    (let ((d (name-diff buf work end base i j)))
-      (or (< d 0) (and (= d 0) (< (get-i64 work (+ base (* i 2))) (get-i64 work (+ base (* j 2))))))))
-
-  ;; Overwrite the records at slots a and b with the given spans.
-  (def- put-spans ((work !i64-vec) (a i64) (as i64) (ae i64) (b i64) (bs i64) (be i64)) -> !i64-vec
-    (put-i64 (put-i64 (put-i64 (put-i64 work a as) (+ a 1) ae) b bs) (+ b 1) be))
-
-  ;; Exchange attribute records i and j.
-  (def- swap-attrs ((work !i64-vec) (base i64) (i i64) (j i64)) -> !i64-vec
-    (let* ((a (+ base (* i 2))) (b (+ base (* j 2)))
-           (as (get-i64 work a)) (ae (get-i64 work (+ a 1))) (bs (get-i64 work b)) (be (get-i64 work (+ b 1))))
-      (put-spans work a bs be b as ae)))
-
-  ;; Move record i down the max-heap of n records until neither child sorts after it.
-  (def- sift-down ((buf &u8-vec) (end i64) (base i64) (i i64) (n i64) (work !i64-vec) (rem i64)) -> !i64-vec
+  ;; True iff each of the rem records from slot i on has key k at offset d.
+  (def- same-keys? ((buf &u8-vec) (work &i64-vec) (i i64) (d i64) (k i64) (rem i64)) -> bool
     (requires (>= rem 0))
     (decreases rem)
-    (let ((l (+ (* i 2) 1)))
-      (if (or (<= rem 0) (>= l n))
-        work
-        (let ((c (if (and (< (+ l 1) n) (attr-before? buf work end base l (+ l 1))) (+ l 1) l)))
-          (if (attr-before? buf work end base i c)
-            (sift-down buf end base c n (swap-attrs work base i c) (- rem 1))
-            work)))))
+    (or (<= rem 0) (and (= (sort-key buf work i d) k) (same-keys? buf work (+ i 2) d k (- rem 1)))))
 
-  ;; Build the heap from the last parent back to the root.
-  (def- heapify-loop ((buf &u8-vec) (end i64) (base i64) (n i64) (work !i64-vec) (rem i64)) -> !i64-vec
-    (requires (>= rem 0))
-    (decreases rem)
-    (if (or (<= rem 0) (< n 0))
-      work
-      (heapify-loop buf end base n (sift-down buf end base (- rem 1) n work n) (- rem 1))))
-
-  ;; Move the largest of the first rem records behind the shrinking heap until one is left.
-  (def- heapsort-loop ((buf &u8-vec) (end i64) (base i64) (work !i64-vec) (rem i64)) -> !i64-vec
-    (requires (>= rem 0))
-    (decreases rem)
-    (if (<= rem 1)
-      work
-      (heapsort-loop buf end base (sift-down buf end base 0 (- rem 1) (swap-attrs work base 0 (- rem 1)) rem) (- rem 1))))
-
-  ;; Smallest offset at which a sorted record repeats the name before it, or -1.
-  (def- first-dup-loop ((buf &u8-vec) (work &i64-vec) (end i64) (base i64) (best i64) (rem i64)) -> i64
+  ;; Replace the end in each of the rem records from slot i on by the key at offset d.
+  (def- load-keys ((buf &u8-vec) (i i64) (d i64) (work !i64-vec) (rem i64)) -> !i64-vec
     (requires (>= rem 0))
     (decreases rem)
     (if (<= rem 0)
-      best
-      (let ((s (get-i64 work (+ base (* rem 2)))))
-        (first-dup-loop buf work end base
-                        (if (and (or (< best 0) (< s best)) (= (name-diff buf work end base (- rem 1) rem) 0)) s best)
-                        (- rem 1)))))
+      work
+      (let ((k (sort-key buf work i d))) (load-keys buf (+ i 2) d (put-i64 work (+ i 1) k) (- rem 1)))))
+
+  ;; Order the records at slots a and b by key and equal keys by position, so that sorting leaves each
+  ;; repeat after its original.
+  (def- attr-before? ((work &i64-vec) (a i64) (b i64)) -> bool
+    (let ((d (- (get-i64 work (+ a 1)) (get-i64 work (+ b 1)))))
+      (or (< d 0) (and (= d 0) (< (get-i64 work a) (get-i64 work b))))))
+
+  ;; Exchange the records at slots a and b.
+  (def- swap-attrs ((work !i64-vec) (a i64) (b i64)) -> !i64-vec
+    (let ((as (get-i64 work a)) (ak (get-i64 work (+ a 1))) (bs (get-i64 work b)) (bk (get-i64 work (+ b 1))))
+      (put-i64 (put-i64 (put-i64 (put-i64 work a bs) (+ a 1) bk) b as) (+ b 1) ak)))
+
+  ;; Move record i down the max-heap of n records until neither child sorts after it.
+  (def- sift-down ((base i64) (i i64) (n i64) (work !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (let* ((l (+ (* i 2) 1)) (a (+ base (* l 2))) (at (+ base (* i 2))))
+      (if (or (<= rem 0) (>= l n))
+        work
+        (let* ((c (if (and (< (+ l 1) n) (attr-before? work a (+ a 2))) (+ l 1) l)) (b (+ base (* c 2))))
+          (if (attr-before? work at b)
+            (sift-down base c n (swap-attrs work at b) (- rem 1))
+            work)))))
+
+  ;; Heapsort n records: sift down the i parents, then move the largest record behind the heap until one is left.
+  (def- heapsort-loop ((base i64) (i i64) (n i64) (work !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= rem 0) (<= n 1)) work)
+      ((> i 0) (heapsort-loop base (- i 1) n (sift-down base (- i 1) n work n) (- rem 1)))
+      (t (heapsort-loop base 0 (- n 1) (sift-down base 0 (- n 1) (swap-attrs work base (+ base (* (- n 1) 2))) n) (- rem 1)))))
+
+  ;; Close the runs of equal keys k in sorted records: restore their ends and refine every run but the
+  ;; longest, which goes to slot 2 as slot * 512 + count (at most 256) for the caller's loop. The open
+  ;; run starts at slot lo, the cursor is p with rem records left, and the longest so far has mn records
+  ;; from slot m.
+  (def- split-runs ((buf &u8-vec) (d i64) (len i64) (lo i64) (k i64) (p i64) (m i64) (mn i64) (work !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((n (fxshr (- p lo) 1)) (s (get-i64 work p)) (key (get-i64 work (+ p 1))))
+      (cond
+        ((and (> rem 0) (= key k))
+         (split-runs buf d len lo k (+ p 2) m mn (put-i64 work (+ p 1) (+ s (if (< len 0) (fxshr k 32) len))) (- rem 1)))
+        (t
+         (let* ((more? (> n mn)) ((w1 !i64-vec) (refine buf (if more? m lo) (if more? mn n) d work 65537)) (m2 (if more? lo m)) (n2 (if more? n mn)))
+           (if (<= rem 0)
+             (put-i64 w1 2 (+ (* m2 512) n2))
+             (split-runs buf d len p key p m2 n2 w1 rem)))))))
+
+  ;; Look for repeats in n records from slot p on, whose names agree before offset d and are in input
+  ;; order. Slot 1 keeps the smallest offset of a repeat, or -1. Each step reads on in every name or
+  ;; splits the group, so a shared prefix is read once. Only shorter runs recurse: at most 8 levels.
+  (def- refine ((buf &u8-vec) (p i64) (n i64) (d i64) (work !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= n 1) (<= rem 0))
+      work
+      (let* ((s (get-i64 work p)) (len (- (get-i64 work (+ p 1)) s)) (next (cond ((< d 0) 4) ((>= (- len d) 7) (+ d 7)) (t (+ d 4)))))
+        (cond
+          ((>= d len)
+           (let ((again (get-i64 work (+ p 2))) (best (get-i64 work 1)))
+             (if (or (< best 0) (< again best)) (put-i64 work 1 again) work)))
+          ((same-keys? buf work (+ p 2) d (sort-key buf work p d) (- n 1)) (refine buf p n next work (- rem 1)))
+          ((= n 2) work)
+          (t
+           (let* (((w1 !i64-vec) (heapsort-loop p (fxshr n 1) n (load-keys buf p d work n) (* n 2))) (k (get-i64 w1 (+ p 1)))
+                  ((w2 !i64-vec) (split-runs buf next (if (< d 0) -1 len) p k p p 0 w1 n))
+                  (m (get-i64 w2 2)))
+             (refine buf (fxshr m 9) (fxand m 511) next w2 (- rem 1))))))))
 
   ;; Finish the attributes of a tag whose '>' or '/' is at j: reject a repeated name, else store the counts.
-  (def- attrs-done ((buf &u8-vec) (j i64) (end i64) (base i64) (cnt i64) (nodes i64) (work !i64-vec)) -> !i64-vec
+  (def- attrs-done ((buf &u8-vec) (j i64) (base i64) (cnt i64) (nodes i64) (work !i64-vec)) -> !i64-vec
     (if (<= cnt 1)
       (put-i64 (put-i64 work 1 j) 2 nodes)
-      (let* (((w1 !i64-vec) (heapsort-loop buf end base (heapify-loop buf end base cnt work (/ cnt 2)) cnt))
-             (d (first-dup-loop buf w1 end base -1 (- cnt 1))))
+      (let* (((w1 !i64-vec) (refine buf base cnt -1 (put-i64 work 1 -1) 65537)) (d (get-i64 w1 1)))
         (if (>= d 0) (fail w1 -7 d) (put-i64 (put-i64 w1 1 j) 2 nodes)))))
 
   ;; Validate attribute number cnt at j. Slot 1 returns the offset after its value.
@@ -518,7 +571,7 @@
     (let* ((j (skip-ws buf p end)) (b (peek buf j end)))
       (cond
         ((or (<= rem 0) (>= j end)) (fail work -9 j))
-        ((or (= b 62) (= b 47)) (attrs-done buf j end base cnt nodes work))
+        ((or (= b 62) (= b 47)) (attrs-done buf j base cnt nodes work))
         ((= j p) (fail work -5 j))
         ((>= cnt max-attrs) (fail work -16 j))
         ((>= nodes max-nodes) (fail work -17 j))
