@@ -108,8 +108,11 @@
         (_ orig))))
 
   ;; Propagate pure, zero-work immediate let-bindings (int/bool/nil) while respecting shadowing.
+  ;; A field that a match arm does not bind is called "_" and hides nothing: "_" is an ordinary name in let and in parameters.
   (def- map-drop-names ((cenv (map str fe/MirExpr)) (names (list str))) -> (map str fe/MirExpr)
-    (if (null names) cenv (map-drop-names (del cenv (car names)) (cdr names))))
+    (cond ((null names) cenv)
+          ((equal (car names) "_") (map-drop-names cenv (cdr names)))
+          (t (map-drop-names (del cenv (car names)) (cdr names)))))
 
   ;; Only propagate pure immediates that encode as compactly as local.get (avoid bloating 32-bit RGBA locals).
   (def- prop-imm? ((e fe/MirExpr)) -> bool
@@ -707,24 +710,6 @@
               (sr (scan-fn-cg (list (CgExpr (car fbodies) t env)) (fx+ 5 idx) nf p-off lim edges vc)))
          (scan-all-cg (cdr fns) (cdr fbodies) (fx+ idx 1) live nf p-off lim (car sr) (cdr sr))))))
 
-  (def- apply-const-edges! ((edges (list (pair i64 i64))) (vals !i64-vec)) -> !i64-vec
-    (if (null edges)
-      vals
-      (let* ((ed (car edges))
-             (s (car ed))
-             (d (cdr ed)))
-        (cond
-          ((= s 0) (apply-const-edges! (cdr edges) (i64-vec-set vals d 0)))
-          ((<= s 3)
-           (let ((old (i64-vec-ref vals d))
-                 (m
-                   (cond
-                     ((= s 1) 1)
-                     ((= s 2) 3)
-                     (t 5))))
-             (apply-const-edges! (cdr edges) (i64-vec-set vals d (fxand old m)))))
-          (t (apply-const-edges! (cdr edges) vals))))))
-
   (def- fill-adj! ((edges (list (pair i64 i64))) (adj (!vec (list i64)))) -> (vec (list i64))
     (if (null edges)
       adj
@@ -741,6 +726,9 @@
   (def- push-dsts-wl ((src i64) (dsts (list i64)) (wl (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (null dsts) wl (push-dsts-wl src (cdr dsts) (cons (cons src (car dsts)) wl))))
 
+  ;; Meet src into dst for every listed edge, and list the edges that leave dst again whenever it falls. `vals` starts at
+  ;; TOP for each function's return and parameters and holds the five constants at 0..4. Every value can only fall
+  ;; (7, then 3 or 5, 1, 0), so this ends, and it ends with vals[dst] <= vals[src] for each edge that was ever listed.
   (def- propagate-wl ((wl (list (pair i64 i64))) (adj (vec (list i64))) (vals !i64-vec)) -> i64-vec
     (if (null wl)
       vals
@@ -754,22 +742,13 @@
           (propagate-wl (cdr wl) adj vals)
           (propagate-wl (push-dsts-wl d (at adj d) (cdr wl)) adj (i64-vec-set vals d nv))))))
 
-  (def- init-wl ((i i64) (lim i64) (vals i64-vec) (adj (vec (list i64)))
-                 (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (cond
-      ((fx>= i lim) acc)
-      ((fx< (i64-vec-ref vals i) 7) (init-wl (fx+ i 1) lim vals adj (push-dsts-wl i (at adj i) acc)))
-      (t (init-wl (fx+ i 1) lim vals adj acc))))
-
-  (def- slice-iv ((src i64-vec) (base i64) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+  ;; Copy n final tags. TOP is left where no value ever arrives (no live caller, or no return); it becomes ANY here and
+  ;; not before: a TOP that is lost during propagation stops every value that has to pass through its node.
+  (def- final-tags ((src i64-vec) (base i64) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
     (if (fx>= i n)
       dst
-      (let* ((v (i64-vec-ref src (fx+ base i)))
-             (vn (if (= v 7) 0 v)))
-        (slice-iv src base (fx+ i 1) n (i64-vec-set dst i vn)))))
-
-  (def- slice-iv-ro ((src i64-vec) (base i64) (n i64)) -> i64-vec
-    (slice-iv src base 0 n (i64-vec-make n 0)))
+      (let ((v (i64-vec-ref src (fx+ base i))))
+        (final-tags src base (fx+ i 1) n (i64-vec-set dst i (if (= v 7) 0 v))))))
 
   (def- build-param-offsets ((fns (list fe/MirFn)) (i i64) (cur i64) (po !i64-vec)) -> (pair i64 i64-vec)
     (if (null fns)
@@ -846,6 +825,18 @@
                (roots1 (if (= rrow 65535) roots (cons rrow roots))))
           (live-mir-dfs roots1 fvec (u8-vec-make n 0))))))
 
+  ;; Why a tag that leaves out a check is proven. A node stands for the values that one function returns, or that arrive in
+  ;; one of its parameters, in any run. Take the first value of a run that breaks its node's tag; one of these gave it:
+  ;; - The engine. It passes any state and event to update and view, and any state to render-row, so those are ANY. The
+  ;;   wrapper of render-row shifts both numbers into fixnums. init has no parameters, and migrate no wrapper.
+  ;; - An edge. scan-fn-cg meets every call of a live body, in any operand, binding, branch or arm, and every expression in
+  ;;   tail position. A self tail call is an edge to the same parameters. All edges hold after propagate-wl.
+  ;; - A constant node. Only literals and operators whose helper gives one tag have one. Fields, elements, match, case,
+  ;;   progn in a value and unknown calls are ANY; and/or are booleans only if each operand is; if is the meet of its arms.
+  ;; - A name. The innermost binding counts: let binds after its value, and a match arm hides its binders with ANY.
+  ;; - A refinement. note-fx-vars takes only variables that a helper has checked by the time the expression has a value: not
+  ;;   those of a branch, or of a later operand of and/or. A failed check leaves the function, so what follows never runs.
+  ;; Each case needs an earlier broken value, so there is none. The emitter reads the same names, refinements and operators.
   (def infer-mod-tags ((m fe/MirMod) (fbodies (list fe/MirExpr)) (live u8-vec)) -> ModTags
     (let* ((fns (fe/mirmod-fns m))
            (nf (len fns))
@@ -866,13 +857,9 @@
            ((v1 !i64-vec) (set-node! (set-node! v0 u-nd 0 lim) (fx+ u-nd 1) 0 lim))
            ((v2 !i64-vec) (set-node! (set-node! v1 v-nd 0 lim) r-nd 0 lim))
            ((v3 !i64-vec) (if (fx>= r-nd 5) (set-node! (set-node! v2 (fx+ r-nd 1) 3 lim) (fx+ r-nd 2) 3 lim) v2))
-           (v-seeded (apply-const-edges! edges v3))
-           (adj (fill-adj! edges (vec-make lim nil)))
-           (wl0 (init-wl 5 lim v-seeded adj nil))
-           ((v-mut !i64-vec) (slice-iv v-seeded 0 0 lim (i64-vec-make lim 0)))
-           (solved (propagate-wl wl0 adj v-mut))
-           (fr (slice-iv-ro solved 5 nf))
-           (pt (slice-iv-ro solved pbase0 np-tot)))
+           (solved (propagate-wl edges (fill-adj! edges (vec-make lim nil)) v3))
+           (fr (final-tags solved 5 0 nf (i64-vec-make nf 0)))
+           (pt (final-tags solved pbase0 0 np-tot (i64-vec-make np-tot 0))))
       (make-modtags fr po pt (pack-vget-mask (cdr sr)))))
 
   ;; True iff e is a pure zero-work, non-trapping scalar/variable safe for eager Wasm `select`.
