@@ -186,7 +186,7 @@ given without a file name refer to the `.c` file of the pair:
       allocated via `_aligned_malloc` / `_aligned_free`.
     - COM `GUID`/`IID` activation (`CoCreateInstance` / `IMMDevice::Activate`) is separate host setup outside
       `adsp_wasapi.{c,h}` (which receives already-activated client pointers).
-- **Cross-cutting x86-64 FP control pattern ([`ext/audio_rt/adsp_oracle_x64.h`](../../../ext/audio_rt/adsp_oracle_x64.h)):**
+- **Cross-cutting x86-64 FP control pattern ([`oracle_x64_fp.aln`](../../../tests/audio_rt/bridges/oracle_x64_fp.aln)):**
   - Saves/sets/restores `MXCSR` (`0x1F80`, DAZ=0, FTZ=0, RN-even, all exceptions masked) around external DSP kernel
     calls using `stmxcsr`/`ldmxcsr` (covered by `S3-8d` `fp-env-enter!`/`fp-env-leave!`).
 - **LLP64 data-model check:**

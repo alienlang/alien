@@ -8,7 +8,8 @@
   (import audio_rt.ir :as ir)
   (import audio_rt.sched :as sc)
   (import audio_rt.kernels_w5 :as kw5)
-  (import audio_rt_pool_helpers :only (job pool-results))
+  (import bridges.oracle_x64_fp :only (cpu-lists? x64-fp-object))
+  (import audio_rt_pool_helpers :only (pool-results))
   (import compiler.oracle_helpers :as oh)
   (import c11_oracle_test_mods.oracle_support :only (first-error))
   (import c11_oracle_test_mods.emit_build :only (compute-expected emit-to-dir layout-values sub-vals))
@@ -94,17 +95,11 @@
       (let ((e (emit-to-dir (car ps) dir)))
         (cat e (emit-kernels (cdr ps) dir)))))
 
-  ;; Compile the plain MXCSR wrapper and the Alien driver together; "" on pass, else the first serial diagnostic.
-  (def- build-wrapper-driver ((clang str) (root str) (dir str) (tag str)) -> str (!io !fs-ro !exec !actors !try)
-    (let* ((wobj (sh/path-join dir (cat "oracle_x64_fp_" tag ".o")))
-           (dobj (sh/path-join dir "oracle_x64_driver.o"))
-           (rs (pool-results (list (job "wrapper" (oh/x64-wrapper-argv clang root wobj nil) nil)
-                                   (job "driver" (oh/x64-driver-argv root dir dobj) nil)))))
-      (cond
-        ((null rs) (cat "compile adsp_oracle_x64.h (" tag ") failed: build pool failed"))
-        ((not (fx= (at (car rs) 1) 0)) (cat "compile adsp_oracle_x64.h (" tag ") failed: " (at (car rs) 3)))
-        ((not (fx= (at (nth 1 rs) 1) 0)) (cat "compile oracle_x64_driver.aln failed: " (at (nth 1 rs) 2) (at (nth 1 rs) 3)))
-        (t ""))))
+  ;; Emit the MXCSR wrapper and compile the Alien driver; "" on pass, else the diagnostic.
+  (def- build-wrapper-driver ((root str) (dir str)) -> str (!fs !exec)
+    (write-file (sh/path-join dir "oracle_x64_fp.o") (x64-fp-object))
+    (let ((r (sh/exec-cmd (oh/x64-driver-argv root dir (sh/path-join dir "oracle_x64_driver.o")) "")))
+      (if (fx= (at r 0) 0) "" (cat "compile oracle_x64_driver.aln failed: " (at r 1) (at r 2)))))
 
   ;; Preserve the audited objects for the release runs and build separate sanitizer fixtures.
   (def run-oracles ((clang str) (root str) (dir str) (ps (list sc/Program))) -> str (!io !fs !fs-ro !exec !actors !try)
@@ -119,13 +114,14 @@
         (if (equal emit-error "") "" (cat "emit failed: " emit-error))
         (run-audit-suite clang dir)
         (check-all-headers clang root dir)
-        (build-wrapper-driver clang root dir "plain")
+        (build-wrapper-driver root dir)
         (let ((sw (run-x64-audited clang dir "swfma" "x64_sw" expected)))
           (first-error
             (car sw)
             (if (s/contains (cdr sw) "FMA_PROBE 1")
               (car (run-x64-audited clang dir "hwfma" "x64_hw" expected))
-              (progn (print "[SKIP] x86-64 hardware -mfma oracle: host lacks usable FMA") ""))
+              (if (cpu-lists? (list "avx" "fma" "xsave")) "adsp_x64_has_usable_fma denies the AVX+FMA+XSAVE that /proc/cpuinfo lists"
+                (progn (print "[SKIP] x86-64 hardware -mfma oracle: host lacks usable FMA") "")))
             (run-x64-sanitized clang root dir "ubtrap" (list "-fsanitize=undefined" "-fsanitize-trap=all") expected)
             (run-asan clang root dir expected)
             (run-valgrind-check dir)

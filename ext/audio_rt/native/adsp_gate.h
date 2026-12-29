@@ -10,9 +10,6 @@
 #endif
 
 #include "../adsp_abi.h"
-#ifdef ADSP_USE_RT_INTERPOSE
-#include "../linux/adsp_rt_interpose.h"
-#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -122,8 +119,11 @@ static inline int64_t adsp_pack_u32(uint32_t lo, uint32_t hi) {
 }
 #endif
 
-/* The optional RT interposer is included outside the linkage block. */
+/* Callback depth of the preloaded linux/adsp_rt_interpose_s.als, which aborts on RT-unsafe calls above 0. */
 #ifdef ADSP_USE_RT_INTERPOSE
+void adsp_rt_enter_callback(void);
+void adsp_rt_leave_callback(void);
+int adsp_rt_in_callback(void);
 #define ADSP_RT_SCOPE_ENTER() adsp_rt_enter_callback()
 #define ADSP_RT_SCOPE_LEAVE() adsp_rt_leave_callback()
 #else

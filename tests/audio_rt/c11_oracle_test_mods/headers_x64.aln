@@ -50,36 +50,30 @@
     (if (null ks) nil
       (append (list "-include" (sh/path-join dir (cat (car ks) ".h"))) (header-include-args dir (cdr ks)))))
 
-  ;; One pooled spec for the header check on `triple` (exact serial argv), id is `triple`. The wrapper header goes
-  ;; in after adsp_abi.h, whose static assertions Clang evaluates here too.
-  (def- header-spec ((clang str) (root str) (dir str) (triple str) (wrapper str) (extra (list str))) -> SubJob !exec
+  ;; One pooled spec for the header check on `triple` (exact serial argv), id is `triple`. The headers of `shared` go in
+  ;; first, and Clang evaluates the static assertions of adsp_abi.h here too.
+  (def- header-spec ((clang str) (root str) (dir str) (triple str) (shared (list str))) -> SubJob !exec
     (vec triple
          (append (list clang (cat "--target=" triple) "-std=c11" "-ffreestanding" "-Wall" "-Wextra"
                        "-Werror" "-fsyntax-only" "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter" "-Xclang" "adsp_"
                        (cat "-I" (sh/path-join root "ext/audio_rt")))
-                 (append (list "-include" "adsp_abi.h" "-include" wrapper)
+                 (append shared
                          (append (header-include-args dir (oracle-kernels)) (list "-x" "c" "/dev/null"))))
          nil nil nil))
 
-  ;; Audit the headers on both targets that run them, since each wrapper only exists on its own.
+  ;; Audit the headers on both targets that run them. Only AArch64 has a wrapper header.
   (def check-all-headers ((clang str) (root str) (dir str)) -> str (!io !fs-ro !exec !actors !try)
-    (let* ((x86-extra (list " adsp_x64_has_usable_fma 'int (void)'"
-                            " adsp_x64_has_usable_avx2_fma 'int (void)'"
-                            " adsp_x64_get_mxcsr 'uint32_t (void)'"
-                            " adsp_x64_set_mxcsr 'void (uint32_t)'"
-                            " adsp_x64_fp_enter 'uint32_t (void)'"
-                            " adsp_x64_fp_leave 'void (uint32_t)'"))
-           (a64-extra (list " adsp_a64_read_fpcr 'uint64_t (void)'"
+    (let* ((a64-extra (list " adsp_a64_read_fpcr 'uint64_t (void)'"
                             " adsp_a64_write_fpcr 'void (uint64_t)'"
                             " adsp_a64_read_fpsr 'uint64_t (void)'"
                             " adsp_a64_write_fpsr 'void (uint64_t)'"
                             " adsp_a64_fp_enter 'struct adsp_a64_fp_state (void)'"
                             " adsp_a64_fp_leave 'void (struct adsp_a64_fp_state)'"))
-           (rs (pool-results (list (header-spec clang root dir "x86_64-linux-gnu" "adsp_oracle_x64.h" x86-extra)
-                               (header-spec clang root dir "aarch64-linux-gnu" "adsp_fp_a64.h" a64-extra)))))
+           (rs (pool-results (list (header-spec clang root dir "x86_64-linux-gnu" (list "-include" "adsp_abi.h"))
+                               (header-spec clang root dir "aarch64-linux-gnu" (list "-include" "adsp_abi.h" "-include" "adsp_fp_a64.h"))))))
       (cond
         ((null rs) "clang pool failed for headers")
-        (t (let ((e1 (eval-headers "x86_64-linux-gnu" x86-extra (car rs))))
+        (t (let ((e1 (eval-headers "x86_64-linux-gnu" nil (car rs))))
              (if (not (equal e1 "")) e1 (eval-headers "aarch64-linux-gnu" a64-extra (nth 1 rs))))))))
 
   ;; Emit the relocatable object that holds the 9 by 18 kernel pointer table and `ox_vt_ptr`.
@@ -94,13 +88,13 @@
     (oh/list-map (lambda ((k str)) -> str (sh/path-join dir (cat k suffix))) (oracle-kernels)))
 
   ;; Link the driver, table, wrapper and selected kernel artifacts, then run with a timeout.
-  (def link-run-x64 ((clang str) (dir str) (tag str) (driver str) (wrapper str)
+  (def link-run-x64 ((clang str) (dir str) (tag str) (driver str)
                      (suffix str) (extra (list str))) -> (tuple i64 str str) (!fs-ro !exec)
     (let* ((bin (sh/path-join dir (cat "oracle_x64_" tag)))
            (br (sh/exec-cmd
                  (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math")
                          (append extra (list driver (sh/path-join dir "oracle_x64_vt.o")
-                                             (sh/path-join dir (cat "oracle_x64_fp_" wrapper ".o")))
+                                             (sh/path-join dir "oracle_x64_fp.o"))
                                  (kernel-files dir suffix) (list "-lpthread" "-lm" "-o" bin))) "")))
       (if (fx= (at br 0) 0) (sh/exec-timeout 60 nil (list bin) "")
         (vec -1 "" (cat "x64 oracle link failed: " (at br 2))))))
@@ -108,7 +102,7 @@
   ;; Link and run x86-64 oracle against the EXACT audited release objects (`dir/<name>_<obj-tag>.o`).
   (def run-x64-audited ((clang str) (dir str) (tag str) (obj-tag str) (expected (list str)))
       -> (pair str str) (!fs-ro !exec)
-    (let ((rr (link-run-x64 clang dir tag (sh/path-join dir "oracle_x64_driver.o") "plain"
+    (let ((rr (link-run-x64 clang dir tag (sh/path-join dir "oracle_x64_driver.o")
                             (cat "_" obj-tag ".o") nil)))
       (if (not (fx= (at rr 0) 0))
         (cons (cat "x64 audited oracle (" tag ") exited " (str (at rr 0)) ": " (at rr 2)) (at rr 1))

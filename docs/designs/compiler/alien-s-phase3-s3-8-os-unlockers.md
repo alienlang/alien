@@ -76,8 +76,7 @@ Each blocker below comes from a file in the repository, and most are stated in t
 - **AArch64 exception entry:** [`entry_a64.S`](../../../examples/alien_os/unified_a64/entry_a64.S) needs a full EL0
   frame, `ERET`, a high-half jump with no data access, and a user copy that survives a fault.
 - **Array fields:** [`adsp_auv3.h`](../../../ext/audio_rt/apple/adsp_auv3.h),
-  [`adsp_clap_adapter.c`](../../../ext/audio_rt/clap/adsp_clap_adapter.c),
-  [`adsp_os_media_gate.h`](../../../ext/audio_rt/native/adsp_os_media_gate.h), and the capstone kernel structs in
+  [`adsp_clap_adapter.c`](../../../ext/audio_rt/clap/adsp_clap_adapter.c), and the capstone kernel structs in
   [`kabi_kernel.aln`](../../../examples/alien_os/unified_x64/kabi_kernel.aln).
 - **Field alignment:** [`adsp_fifo.h`](../../../ext/audio_rt/native/adsp_fifo.h) puts two indices on separate 128-byte
   lines.
@@ -732,9 +731,10 @@ leaves on its context-switch path.
 
 ### 6.3 Control Words Alone
 
-Two hosted audio headers, [`adsp_fp_a64.h`](../../../ext/audio_rt/adsp_fp_a64.h) and
-[`adsp_oracle_x64.h`](../../../ext/audio_rt/adsp_oracle_x64.h), wrap a call to separately compiled kernels in a clean
-FP environment. `with-fp-ctrl` cannot do that, because it bans calls.
+A hosted audio header, [`adsp_fp_a64.h`](../../../ext/audio_rt/adsp_fp_a64.h), and the encoded x86-64 test wrapper
+[`oracle_x64_fp.aln`](../../../tests/audio_rt/bridges/oracle_x64_fp.aln), which replaced the C header
+`adsp_oracle_x64.h`, wrap a call to separately compiled kernels in a clean FP environment. `with-fp-ctrl` cannot do
+that, because it bans calls.
 
 - **Admission (`--allow-fp-simd`, hosted and freestanding):** `fp-env-enter!` and `fp-env-leave!` are gated under
   `--allow-fp-simd` on hosted and freestanding `x86-64-*` and `aarch64-*` targets (and rejected on `wasm32-none`).
@@ -753,8 +753,8 @@ FP environment. `with-fp-ctrl` cannot do that, because it bans calls.
     15, 19, 22..26`) while preserving every other `FPCR` bit, skips `MSR FPCR` when unchanged, and records the
     `fpcr_changed` flag in `save`. `fp-env-leave!` traps on reserved `FPCR` bits, writes `FPCR` only when
     `fpcr_changed` is nonzero, and unconditionally restores `FPSR` (matching `adsp_fp_a64.h`).
-- **CPUID/XCR0 probes in `adsp_oracle_x64.h`:** `adsp_x64_has_usable_fma()` and `adsp_x64_has_usable_avx2_fma()` do
-  not need a new S3-8d primitive; they migrate directly to S3-3's cached `isa-dispatch` (whose cold probe already checks
+- **CPUID/XCR0 probes of the x86-64 oracles:** `adsp_x64_has_usable_fma()` and `adsp_x64_has_usable_avx2_fma()` did
+  not need a new S3-8d primitive, and `oracle_x64_fp.aln` encodes them. Leaves use S3-3's cached `isa-dispatch` (whose cold probe already checks
   `CPUID` leaf 1 `ECX` `AVX|FMA|OSXSAVE`, `XGETBV(0) & 6 == 6`, and leaf 7 `EBX[5]` `AVX2`).
 - **What exists today does not cover either header.** The AArch64 system-register allowlist in
   [`xa_fs_s3_priv.aln`](../../../src/comp/xa_fs_s3_priv.aln) has no `FPCR` or `FPSR`, so `(a64-mrs FPCR)` fails even on
@@ -1109,22 +1109,23 @@ One file here needs nothing from S3-8, and it stays C on purpose.
 
 ### 12.3 Audio
 
-**Deletable after S3-8a with S3-1, 14 files and `2,791` lines:**
+**Deletable after S3-8a with S3-1, 12 files and `1,888` lines:**
 
-- `android/`: `adsp_aaudio.h` (210), `adsp_aaudio_core.c` (352), `adsp_aaudio_duplex.c` (290), and
-  `adsp_aaudio_duplex.h` (166). The host adapter's C file is gone, since a Typed Alien-S module can call the NDK
+- `android/`: `adsp_aaudio.h` (210), `adsp_aaudio_core.c` (248), `adsp_aaudio_duplex.c` (162), and
+  `adsp_aaudio_duplex.h` (167). The host adapter's C file is gone, since a Typed Alien-S module can call the NDK
   and pass it callbacks.
-- `apple/`: `adsp_auv3.h` (316), `adsp_auv3_render_c.c` (318), `adsp_coreaudio.h` (173), `adsp_coreaudio_core.c`
-  (265), `adsp_coreaudio_duplex.c` (196), and `adsp_coreaudio_duplex.h` (99). The host adapter's
+- `apple/`: `adsp_auv3.h` (262), `adsp_auv3_render_c.c` (159), `adsp_coreaudio.h` (173), `adsp_coreaudio_core.c`
+  (140), `adsp_coreaudio_duplex.c` (95), and `adsp_coreaudio_duplex.h` (99). The host adapter's
   C file is gone, since a Typed Alien-S module can call AudioToolbox and pass it the render callback.
 - `linux/`: nothing. The periodic harness was here, but it is a development tool rather than a stream host, so it
   moved to hosted Alien ([`adsp_linux_periodic.aln`](../../../ext/audio_rt/linux/adsp_linux_periodic.aln)), which
   already has C function-pointer calls and threads.
-- `native/`: `adsp_os_media_gate.h` (165). The C file beside it is gone, since typed C callbacks let the Typed
-  Alien-S leaves run the embedder's hooks and kernel themselves. The leaf headers that used to sit
-  here are gone already, because each build generates them with `--emit-header` beside the object it links.
-- Shared headers: `adsp_abi.h` (109), plus `adsp_fp_a64.h` (64) and `adsp_oracle_x64.h` (68), which also need S3-8d
-  (and S3-3 `isa-dispatch` for the x86-64 FMA/AVX2 probes).
+- `native/`: nothing. The media gate's C file is gone, since typed C callbacks let the Typed
+  Alien-S leaves run the embedder's hooks and kernel themselves, and `--emit-struct-defs` writes its header. The leaf
+  headers that used to sit here are gone already, because each build generates them with `--emit-header` beside the
+  object it links.
+- Shared headers: `adsp_abi.h` (109), plus `adsp_fp_a64.h` (64), which also needs S3-8d. `adsp_oracle_x64.h` is gone,
+  since the x86-64 oracles link an encoded object instead.
 
 Conditions:
 
@@ -1164,9 +1165,9 @@ Each shim header holds C copies of the Alien-S leaves its C file calls on `_WIN3
 S3-8a covers everything else these files need, so POSIX builds can switch first. The C must stay until Windows objects
 exist.
 
-**Stays C, 2 files and `179` lines:**
+**Stays C, 1 file and `156` lines:**
 
-- `linux/adsp_rt_interpose.c` (156) and `linux/adsp_rt_interpose.h` (23). `linux/adsp_rt_interpose_s.als` is the
+- `linux/adsp_rt_interpose.c` (156). `linux/adsp_rt_interpose_s.als` is the
   interposer now. Alien-S leaves have no unwind tables, so the C file must define every function that can be a
   cancellation point, or a canceled thread would skip its destructors. It must also define variadic functions such as
   `printf` and glibc's names with a leading underscore, and it holds a constructor and initial-exec thread-local storage

@@ -9,7 +9,7 @@
   (import bridges.leaf_suite_helpers :only (all-p count-p first-p map-l plant!))
   (import linux.rt_interpose_leaf_s_core :only (assert-true check-run))
 
-  ;; The callback hooks of adsp_rt_interpose.h.
+  ;; The callback hooks that adsp_gate.h declares.
   (def- hooks () -> (list str) (list "adsp_rt_enter_callback" "adsp_rt_leave_callback" "adsp_rt_in_callback"))
 
   ;; The forms of `src` that start with `head`, in order.

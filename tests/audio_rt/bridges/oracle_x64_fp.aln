@@ -1,0 +1,82 @@
+;;; tests/audio_rt/bridges/oracle_x64_fp.aln -- the MXCSR wrapper and the FMA probes that the x86-64 oracles link, encoded
+;;; with audio_rt.x64_enc. The C ABI of each function, none of which touches a callee-saved register it doesn't restore:
+;;;   uint32_t adsp_x64_get_mxcsr(void);   void adsp_x64_set_mxcsr(uint32_t);
+;;;   uint32_t adsp_x64_fp_enter(void);    void adsp_x64_fp_leave(uint32_t saved);
+;;;   int adsp_x64_has_usable_fma(void);   int adsp_x64_has_usable_avx2_fma(void);
+;;; fp_enter returns the caller's MXCSR and selects round to nearest without FTZ or DAZ and with every trap masked,
+;;; unless the control bits say so already. fp_leave puts the saved word back, sticky flags included.
+
+(module bridges.oracle_x64_fp
+  (export x64-fp-object cpu-lists?)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.x64_enc :as enc)
+  (import audio_rt.x64_obj_elf :as oe)
+
+  ;; Store MXCSR in the red zone and load it into eax.
+  (def- get-code () -> enc/X64Buf
+    (enc/x-mov-rm (enc/x-sse-stmxcsr-m (enc/buf-new) (enc/RSP) -4) 0 (enc/RAX) (enc/RSP) -4))
+
+  ;; Load MXCSR from a register by way of the red zone.
+  (def- load-mxcsr ((b enc/X64Buf) (reg i64)) -> enc/X64Buf
+    (enc/x-sse-ldmxcsr-m (enc/x-mov-mr b 0 (enc/RSP) -4 reg) (enc/RSP) -4))
+
+  ;; Return the current MXCSR, and load 0x1f80 if any control bit (0xffc0) differs from it.
+  (def- enter-code () -> enc/X64Buf
+    (let* ((p (enc/buf-new-lbl (get-code))) (done (car p))
+           (b0 (enc/x-alu-ri (enc/x-mov-rr (cdr p) 0 (enc/RCX) (enc/RAX)) 4 0 (enc/RCX) 65472))
+           (b1 (enc/x-jcc (enc/x-alu-ri b0 7 0 (enc/RCX) 8064) (enc/CC-E) done)))
+      (enc/buf-def-lbl (load-mxcsr (enc/x-mov-ri32 b1 0 (enc/RCX) 8064) (enc/RCX)) done)))
+
+  ;; CPUID of a leaf, subleaf 0.
+  (def- cpuid ((b enc/X64Buf) (leaf i64)) -> enc/X64Buf
+    (enc/x-cpuid (enc/x-alu-rr (enc/x-mov-ri32 b 0 (enc/RAX) leaf) 6 0 (enc/RCX) (enc/RCX))))
+
+  ;; Jump to `no` unless `reg` has every bit of `mask`.
+  (def- require-bits ((b enc/X64Buf) (reg i64) (mask i64) (no i64)) -> enc/X64Buf
+    (enc/x-jcc (enc/x-alu-ri (enc/x-alu-ri b 4 0 reg mask) 7 0 reg mask) (enc/CC-NE) no))
+
+  ;; Return 1 when CPUID has FMA, OSXSAVE and AVX in leaf 1 and XCR0 enables XMM and YMM state, else 0. With `avx2`, leaf
+  ;; 7 has to exist and carry the AVX2 bit too. XCR0 is read only after OSXSAVE, since xgetbv faults without it.
+  (def- probe-code ((avx2 bool)) -> enc/X64Buf
+    (let* ((p (enc/buf-new-lbl (enc/x-push (enc/buf-new) (enc/RBX)))) (no (car p))
+           (q (enc/buf-new-lbl (cdr p))) (done (car q))
+           (b0 (enc/x-jcc (enc/x-alu-ri (cpuid (cdr q) 0) 7 0 (enc/RAX) (if avx2 7 1)) (enc/CC-B) no))
+           (b1 (require-bits (cpuid b0 1) (enc/RCX) 402657280 no))
+           (b2 (require-bits (enc/x-xgetbv (enc/x-alu-rr b1 6 0 (enc/RCX) (enc/RCX))) (enc/RAX) 6 no))
+           (b3 (if avx2 (require-bits (cpuid b2 7) (enc/RBX) 32 no) b2))
+           (b4 (enc/buf-def-lbl (enc/x-jmp (enc/x-mov-ri32 b3 0 (enc/RAX) 1) done) no)))
+      (enc/x-pop (enc/buf-def-lbl (enc/x-alu-rr b4 6 0 (enc/RAX) (enc/RAX)) done) (enc/RBX))))
+
+  ;; Every function's name and code, without its return.
+  (def- functions () -> (list (pair str enc/X64Buf))
+    (let ((set-code (load-mxcsr (enc/buf-new) (enc/RDI))))
+      (list (cons "adsp_x64_get_mxcsr" (get-code)) (cons "adsp_x64_set_mxcsr" set-code)
+            (cons "adsp_x64_fp_enter" (enter-code)) (cons "adsp_x64_fp_leave" set-code)
+            (cons "adsp_x64_has_usable_fma" (probe-code nil)) (cons "adsp_x64_has_usable_avx2_fma" (probe-code t)))))
+
+  ;; Lay the functions out back to back and write the object.
+  (def- link-functions ((fs (list (pair str enc/X64Buf))) (text str) (syms (list oe/ObjSym))) -> str
+    (if (null fs)
+      (match (oe/emit-x64-elf64-reloc text "" 16 (reverse syms) nil)
+        ((res/Ok obj) obj)
+        ((res/Err m) (error (cat "oracle_x64_fp: " m))))
+      (let ((code (car (enc/buf-finish (enc/x-ret (cdr (car fs))) 0))))
+        (link-functions (cdr fs) (cat text code)
+                        (cons (oe/make-objsym (car (car fs)) (oe/SEC-TEXT) (len text) (len code) t) syms)))))
+
+  ;; The relocatable ELF object that defines all six functions.
+  (def x64-fp-object () -> str (link-functions (functions) "" nil))
+
+  ;; True when Linux /proc/cpuinfo exists and lists every CPU feature of `names` as whole tokens (matches
+  ;; tools/scripts/verify_hw_leaves.aln). Returns nil when /proc/cpuinfo is absent so non-Linux/restricted hosts skip.
+  (def cpu-lists? ((names (list str))) -> bool !fs-ro
+    (if (not (sh/file-p "/proc/cpuinfo"))
+      nil
+      (let ((cpu (read-file "/proc/cpuinfo")))
+        (all-listed? names cpu))))
+
+  ;; True when each of `names` is a whole word of `cpu`.
+  (def- all-listed? ((names (list str)) (cpu str)) -> bool
+    (or (null names) (and (s/contains cpu (cat " " (car names) " ")) (all-listed? (cdr names) cpu)))))

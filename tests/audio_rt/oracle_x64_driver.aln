@@ -6,8 +6,8 @@
 ;;; two-thread dispatcher race whose first entry waits for the go flag, the RNN parity
 ;;; blocks, and the timing record.
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked
-;;; with the pointer table the runner emits as an ELF object, plus the real adsp_oracle_x64.h
-;;; wrapper compiled out of line from the header itself. Every kernel call goes through
+;;; with the pointer table and the MXCSR wrapper that the runner emits as ELF objects
+;;; (bridges/oracle_elf_table.aln and bridges/oracle_x64_fp.aln). Every kernel call goes through
 ;;; `call-c-fn` here, and this module decides whether the wrapper under test restored the
 ;;; control and sticky MXCSR bits. The runner writes the certified layout offsets as
 ;;; `oracle_x64_offsets` beside the build, so no generated C header sits between the layouts

@@ -117,11 +117,9 @@
         (print "[OK] linux_rt_test: 13 arena leaf faults rejected, one per leaf")
         0)))
 
-  ;; Check that `cc` links the interposer only with all three Alien-S objects. Force-including the public header first must
-  ;; work too, also when fortified: that header can't pull libc in before the C file undefines _FORTIFY_SOURCE.
+  ;; Check that `cc` links the interposer only with all three Alien-S objects. A fortified build must work too.
   (def- check-interpose-needs-leaves ((root str) (cc str) (tdir str) (arena str)) -> i64 (!io !fs-ro !exec !actors !try)
     (let* ((src (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c"))
-           (pre (list "-include" (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.h")))
            (dispatch (sh/path-join tdir "adsp_rt_interpose_leaf_s.o"))
            (main (sh/path-join tdir "adsp_rt_interpose_s.o"))
            (build (lambda ((id str) (flags (list str)) (objs (list str))) -> SubJob
@@ -130,8 +128,8 @@
            (rs (pool-run (list (build "no_interposer" nil (list arena dispatch))
                                (build "no_arena" nil (list main dispatch))
                                (build "no_dispatch" nil (list main arena))
-                               (build "plain" pre (list main arena dispatch))
-                               (build "fortified" (cons "-D_FORTIFY_SOURCE=2" pre) (list main arena dispatch)))))
+                               (build "plain" nil (list main arena dispatch))
+                               (build "fortified" (list "-D_FORTIFY_SOURCE=2") (list main arena dispatch)))))
            (needs (lambda ((k i64) (name str) (sym str)) -> i64
                     (let ((r (out-of (nth k rs))))
                       (assert-true (and (not (fx= (at r 0) 0))
@@ -142,8 +140,8 @@
       (needs 0 "adsp_rt_interpose_s.o" "adsp_ip_start")
       (needs 1 "adsp_interpose_s.o" "adsp_s_ip_boot_in_range")
       (needs 2 "adsp_rt_interpose_leaf_s.o" "adsp_rt_ip_alloc_route")
-      (assert-true (fx= (at plain 0) 0) (cat cc ": interposer with its header force-included failed:\n" (at plain 2)))
-      (assert-true (fx= (at fortified 0) 0) (cat cc ": fortified interposer with its header force-included failed:\n" (at fortified 2)))
+      (assert-true (fx= (at plain 0) 0) (cat cc ": interposer failed:\n" (at plain 2)))
+      (assert-true (fx= (at fortified 0) 0) (cat cc ": fortified interposer failed:\n" (at fortified 2)))
       (print (cat "[OK] linux_rt_test: interposer needs all three Alien-S objects under " (sh/basename cc)))
       0))
 

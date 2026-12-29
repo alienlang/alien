@@ -1,5 +1,5 @@
 ;;; tests/audio_rt/linux/fp_env_parity_driver.aln -- compares Typed Alien-S `fp-env-enter!` and `fp-env-leave!` with
-;;; the MXCSR functions of ext/audio_rt/adsp_oracle_x64.h under seven hostile host states. linux/fp_env_parity_s.aln
+;;; the encoded MXCSR functions of bridges/oracle_x64_fp.aln under seven hostile host states. linux/fp_env_parity_s.aln
 ;;; runs each state, and this driver judges the results. A wrong subnormal product exits with 10 plus the state, a
 ;;; wrong MXCSR with 20 plus the state, and a wrong rounding with 40 plus the state. With `--reserved` the process
 ;;; has to die in `fp-env-leave!`, which must not load a reserved bit, so exit code 30 means that nothing trapped.
@@ -25,7 +25,7 @@
 (def- put-words ((p int) (i i64) (words (list i64))) -> i64 !ffi
   (if (null words) 0 (progn (ffi-write-i32 p (fx* i 4) (car words)) (put-words p (fx+ i 1) (cdr words)))))
 
-;; True when both the C product `i` and the leaf's equal `want`.
+;; True when both the encoded pair's product `i` and the leaf's equal `want`.
 (def- product? ((out int) (i i64) (want i64)) -> bool !ffi
   (and (fx= (ffi-read-u32 out (fx* i 4)) want) (fx= (ffi-read-u32 out (fx* (fx+ i 3) 4)) want)))
 
@@ -63,5 +63,5 @@
       (let ((rc (if (equal (cdr (sys-argv)) (list "--reserved")) (run-reserved m)
                   (progn (put-words m 0 (factors)) (run-states m (states) 0)))))
         (c-free m)
-        (if (fx= rc 0) (print "[OK] fp_env_parity: 7/7 hostile MXCSR states bit-exact with adsp_oracle_x64.h, including inexact rounding"))
+        (if (fx= rc 0) (print "[OK] fp_env_parity: 7/7 hostile MXCSR states bit-exact with the encoded MXCSR wrapper, including inexact rounding"))
         rc))))
