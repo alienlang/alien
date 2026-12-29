@@ -27,7 +27,22 @@
         (cons "pure-mods" (list "bench/ml_mobile/bench_jcs.aln" "bench/ml_mobile/bench_quality.aln"
                                 "bench/ml_mobile/bench_pins.aln" "bench/ml_mobile/bench_screens.aln"
                                 "bench/ml_mobile/bench_replay.aln" "bench/ml_mobile/bench_cohorts.aln"
-                                "bench/ml_mobile/bench_svg.aln"))))
+                                "bench/ml_mobile/bench_svg.aln"))
+        (cons "suite" (list "tests/ml_mobile/test_bench_protocol.aln"
+                            "tests/ml_mobile/mlm_test_common.aln"
+                            "tests/ml_mobile/common/mlm_harness.aln"
+                            "tests/ml_mobile/common/mlm_native_builds.aln"
+                            "tests/ml_mobile/common/mlm_object_audit.aln"
+                            "tests/ml_mobile/common/mlm_toolchain.aln"
+                            "tests/ml_mobile/common/mlm_wasm.aln"
+                            "tests/ml_mobile/bench_protocol/fixtures.aln"
+                            "tests/ml_mobile/bench_protocol/git_history.aln"
+                            "tests/ml_mobile/bench_protocol/on_disk.aln"
+                            "tests/ml_mobile/bench_fx/mlm_bench_fx_base.aln"
+                            "tests/ml_mobile/bench_fx/mlm_bench_fx_cohorts.aln"
+                            "tests/ml_mobile/bench_fx/mlm_bench_fx_pairing.aln"
+                            "tests/ml_mobile/bench_fx/mlm_bench_fx_quality.aln"
+                            "tests/ml_mobile/bench_fx/mlm_bench_fx_screens.aln"))))
 
 ;; Lookup single input file by group name.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -235,10 +250,15 @@
                  (tot (fxs/checks!
                         (:expr f-pure)
                         (:expr f-mod)
-                        (:ok "gen-charts-repo-check" repo-r)
-                        (:expr (run-workers jobs scratch gen-bin)))))
+                        (:true "gen-charts-repo-check"
+                               (hist/history-reported? repo-r) (cat (at repo-r 1) (at repo-r 2)))
+                        (:expr (run-workers jobs scratch gen-bin))
+                        (:expr (if from-gc 0 (hist/check-full-check-on-archive gen-bin (inputs-of "suite")))))))
             (if (fx= tot 0)
-              (progn (print "[PASS] bench_protocol: ampk-bench-v13 protocol, 7 pure modules, on-disk e2e + BP-30/33/36/37 + 14 attacks, 21 git-history tests, & 195 Section 4 fixtures") 0)
+              (progn
+                (print (cat "[PASS] bench_protocol: ampk-bench-v13 protocol, 7 pure modules, on-disk e2e + "
+                            "BP-30/33/36/37 + 14 attacks, 63 git-history tests, & 195 Section 4 fixtures"))
+                0)
               (progn (print-err (cat "[FAIL] bench_protocol: " (str tot) " fixture failure(s)")) 1))))))))
 
 ;; Refuse invalid limits before touching caller scratch, including later duplicate --jobs flags.
