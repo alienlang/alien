@@ -1606,6 +1606,12 @@
 
 ;; ---- strictness of the mock ----
 
+;; Writable check runs before alignment check when one tuple is both read-only and misaligned.
+(def- t-writable-before-alignment () -> i64
+  (total (list
+    (refuses "writable before alignment" (changed (changed (gpu) 10 'ro t) 10 'addr 131073) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 10 11 12 13") "ERR_INVALID_ARG" "ADAMW_MULTI_STEP validation failed (code=-5 tuple=0)")
+    (plan-refuses "writable before alignment plan" (changed (changed (gpu) 10 'ro t) 10 'addr 131073) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 10 11 12 13") "ERR_INVALID_ARG" "ADAMW_MULTI_STEP validation failed (code=-5 tuple=0)"))))
+
 ;; Runs f, which must stop with an error that contains text.
 (def- stops ((text str) (f (fn () any))) -> i64 (!try !dyn)
   (let ((r (xa-try f)))
@@ -1648,5 +1654,5 @@
          (n (fx+ r4 (total (append (signatures (kernels))
                     (append (append (emb-refusals (emb-rows)) (kv-refusals (kv-rows)))
                       (list (t-table) (t-forms) (t-poison) (t-capture) (t-numbers) (t-adamw) (t-adamw-refusals) (t-norm) (t-muon)
-                            (t-muon-refusals) (t-rwad) (t-emb) (t-geometry) (t-atomic) (t-capacity) (t-kv) (t-linear) (t-paged) (t-strict))))))))
+                            (t-muon-refusals) (t-rwad) (t-emb) (t-geometry) (t-atomic) (t-capacity) (t-kv) (t-linear) (t-paged) (t-strict) (t-writable-before-alignment))))))))
     (progn (print (cat "PASS cuda_multi_step_test: " (str n) " checks")) t)))

@@ -2266,9 +2266,24 @@
       "sh_graft 1,1,1 256,1,1 0 7 X H+4096 H+4352 X+1280 3:u {3f666666 3f7d70a4 3dccccd0 3c23d700 3dccccd0 3c23d700 3dcccccd 3a83126f 3a83126f 3f800000 00000000 00000000}"
       "sh_tile 1,1,1 256,1,1 0 7 z0+32 X+1024 3:u 1:u 9:u 1:u -0.199800208:f -0.00100000005:f")))
 
+;; Dtype check runs before numel check when one member fails both.
+(def- test-dtype-before-numel ((st c/Rt)) -> bool !ffi
+  (let* ((adam (okv st "OPTIM_LIST_NEW" (list "ADAM" "2")))
+         (w (t! st 0 8 t)) (g (t! st 0 8 t)) (m (t! st 0 8 t)) (v (t! st 0 8 t))
+         (w2 (t! st 0 8 t)) (g2 (t! st 8 16 t)) (m2 (t! st 0 8 t)) (v2 (t! st 0 8 t)))
+    (okv st "OPTIM_LIST_ADD" (list adam (h w) (h g) (h m) (h v)))
+    (okv st "OPTIM_LIST_ADD" (list adam (h w2) (h g2) (h m2) (h v2)))
+    (let ((r (d st "OPTIM_PACK_LIST" (list adam))))
+      (chk st "dtype before numel" (and (c/err-p r) (equal (c/rterr-code (c/value r)) "ERR_INVALID_ARG") (fx>= (string-find (c/rterr-msg (c/value r)) "optim list tensor 1 member 1" 0) 0) (fx>= (string-find (c/rterr-msg (c/value r)) "has the wrong dtype" 0) 0)))
+      (d st "OPTIM_LIST_FREE" (list adam))
+      (c/rt-tensor-free! st w) (c/rt-tensor-free! st g) (c/rt-tensor-free! st m) (c/rt-tensor-free! st v)
+      (c/rt-tensor-free! st w2) (c/rt-tensor-free! st g2) (c/rt-tensor-free! st m2) (c/rt-tensor-free! st v2)
+      t)))
+
 ;; Runs every suite over one CUDA and one CPU session.
 (def- run-suites ((st c/Rt) (cpu c/Rt)) -> bool (!io !ffi !fs !fs-ro !exec !try)
   (let ((r (test-optim st)))
+    (test-dtype-before-numel st)
     (test-train st)
     (test-guard cpu st)
     (test-pt st (car r) (cadr r))
