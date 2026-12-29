@@ -1248,6 +1248,8 @@
       (13 (let ((s1 (xav-sd-name st i1 (cat nid ":" (str i1))))) (cons (xav-sd-cc s1 (if (integerp i2) (vec i1 'tst i2) nil)) "")))
       (18 (xav-sd-push st (xav-sd-get st i1) ctx))
       (20 (xav-sd-push st (if (integerp i1) (xav-sd-k i1) nil) ctx))
+      ;; `pushfq` stores RFLAGS, an untracked integer. The stack pointer stays exact, so the pop after it reads no other frame word.
+      (425 (xav-sd-push st nil ctx))
       (19 (xav-sd-pop st i1 ctx))
       ((54 55 243 244) (xav-sd-x64-string st ctx))
       ;; `syscall` reads `rax` and its six argument registers, and overwrites `rax`, `rcx`, and `r11`.

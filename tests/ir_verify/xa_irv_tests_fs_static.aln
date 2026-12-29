@@ -1176,6 +1176,37 @@
       (list "sd-mxcsr-beside-spill-pos" (xav-sd-x1 "(12 4 24) (15 1 'xsd_c') (3 4 0 1) (3 4 8 2) (477 4 8) (477 4 12) (163 1 1) (11 4 24) (21)" c) ok "")
       (list "sd-mxcsr-in-static-pos" (xav-sd-x1 "(15 0 'xsd_b') (477 0 4) (476 0 8) (163 0 0) (21)" (xav-sd-rb)) ok ""))))
 
+;; `pushfq` (425) stores RFLAGS, an untracked integer, in the word below the stack pointer. A pop of that word in a callee never reads
+;; a static address that a caller spilled, but the words around it keep theirs, and with an unknown stack pointer any of them may be read.
+(def- xav-sd-cases-pushfq () -> list
+  (let* ((ok (xav-sd-ok)) (c (xav-sd-rc)) (bad "static-derived value with unknown row or offset passed to a call") (r0 "caller-saved register 0")
+         (one (lambda ((nm str) (body str) (want str)) -> list (list (cat "sd-pushfq-" nm) (xav-sd-x1 body c) ok want)))
+         (al (lambda ((nm str) (body str) (want str)) -> list
+               (funcall one nm (cat "(18 5) (1 5 4) (20 0) (12 4 104) (31 4 -32) (15 1 'xsd_c') (3 4 0 1) (163 1 1) " body " (1 4 5) (19 5) (21)") want)))
+         ;; `q` calls `w` with a static address in `rbx`, `w` spills it and passes the result of the flag reader `k` on to `s`.
+         (chain (lambda ((nm str) (k str) (sp str) (want str)) -> list
+                  (list (cat "sd-pushfq-" nm)
+                        (xav-sd-xm (list (list "k" "t" (cat k " (21)")) (list "s" "t" "(1 0 1) (163 1 1) (21)")
+                                         (list "w" "t" (cat "(12 4 24) (3 4 0 3) (142 4 8 8) (142 4 16 5) " sp " (9 'xfn:k') (1 1 0) (9 'xfn:s') (11 4 24) (21)"))
+                                         (list "q" "t" "(18 3) (15 3 'xsd_c') (9 'xfn:w') (163 0 0) (19 3) (21)")) c) ok want))))
+    (list
+      (funcall chain "callee-pos" "(425) (19 0) (31 0 263168)" "" "")
+      (funcall chain "callee-reads-int-pos" "(425) (19 0) (2 0 4 24)" "" "")
+      (funcall chain "callee-reads-residue" "(425) (19 0) (2 0 4 8)" "(142 4 4 4096)" bad)
+      (funcall chain "callee-reads-residue-before-pop" "(425) (2 0 4 16) (19 1)" "(142 4 4 4096)" bad)
+      (list "sd-pushfq-passes-residue" (xav-sd-xm (list (list "s" "t" "(1 0 1) (163 1 1) (21)")
+                                                        (list "f" "t" "(12 4 24) (15 1 'xsd_c') (3 4 0 1) (142 4 4 4096) (425) (19 0) (2 1 4 0) (9 'xfn:s') (11 4 24) (21)")) c) ok bad)
+      (funcall chain "callee-unknown-sp" "(1 8 4) (23 4 2) (425) (19 0) (1 4 8) (163 8 8)" "" bad)
+      (funcall one "same-frame-pos" "(12 4 24) (15 1 'xsd_c') (3 4 0 1) (163 1 1) (425) (19 0) (11 4 24) (21)" "")
+      (funcall one "overwrites-old-word-pos" "(15 1 'xsd_c') (3 4 -8 1) (163 1 1) (425) (19 0) (21)" "")
+      (funcall one "top-pos" "(15 1 'xsd_c') (18 1) (163 1 1) (425) (2 0 4 0) (11 4 16) (21)" "")
+      (funcall one "word-above" "(15 1 'xsd_c') (18 1) (163 1 1) (425) (2 0 4 8) (11 4 16) (21)" r0)
+      (funcall one "word-below" "(15 1 'xsd_c') (3 4 -16 1) (163 1 1) (425) (2 0 4 -8) (11 4 8) (21)" r0)
+      (funcall one "second-pop" "(15 1 'xsd_c') (18 1) (163 1 1) (425) (19 2) (19 0) (21)" r0)
+      (funcall one "unknown-sp" "(1 8 4) (15 1 'xsd_c') (18 1) (163 1 1) (23 4 2) (425) (19 0) (1 4 8) (163 8 8) (21)" r0)
+      (funcall al "aligned-pos" "(425) (19 0)" "")
+      (funcall al "aligned-word-above" "(425) (2 0 4 8) (11 4 8)" r0))))
+
 ;; Allowlist for the external-leaf cases: `e0`, `e1`, `e2`, `e7`, and `e9` take that many integers, `ed` returns an FP number, `eb`
 ;; takes a `:borrowed` slice, `ep` a `:borrowed` struct pointer and a number, `en` returns `void`, and `eu` and `ev` (`:borrowed`
 ;; slice) declare no argument count.
@@ -1404,7 +1435,7 @@
   (append (xav-sd-cases-stack-words) (xav-sd-cases-frame-reach) (xav-sd-cases-rows) (xav-sd-w2b-rows) (xav-sd-cases-ro) (xav-sd-cases-basic) (xav-sd-cases-cmp) (xav-sd-cases-call) (xav-sd-cases-stack)
           (xav-sd-cases-frame) (xav-sd-cases-fp) (xav-sd-cases-rel) (xav-sd-cases-atomic) (xav-sd-cases-isr)
           (xav-sd-cases-r3) (xav-sd-cases-r4) (xav-sd-cases-r5) (xav-sd-cases-r6) (xav-sd-cases-r7)
-          (xav-sd-cases-modres) (xav-sd-cases-setcc) (xav-sd-cases-hooks) (xav-sd-cases-mv-scrub) (xav-sd-cases-desc) (xav-sd-cases-mxcsr) (xav-sd-cases-rmw) (xav-sd-cases-sp31) (xav-sd-cases-carry) (xav-sd-cases-cas) (xav-sd-cases-ext-x64) (xav-sd-cases-ext-a64) (xav-sd-cases-realign) (xav-sd-cases-extc-mask) (xav-sd-cases-extc-ret)))
+          (xav-sd-cases-modres) (xav-sd-cases-setcc) (xav-sd-cases-hooks) (xav-sd-cases-mv-scrub) (xav-sd-cases-desc) (xav-sd-cases-mxcsr) (xav-sd-cases-pushfq) (xav-sd-cases-rmw) (xav-sd-cases-sp31) (xav-sd-cases-carry) (xav-sd-cases-cas) (xav-sd-cases-ext-x64) (xav-sd-cases-ext-a64) (xav-sd-cases-realign) (xav-sd-cases-extc-mask) (xav-sd-cases-extc-ret)))
 
 ;; Run every self-test case.
 (def- xav-sd-self-loop ((cs list) (n i64)) -> (pair bool str)
