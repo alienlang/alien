@@ -19,7 +19,7 @@
 (extern-c c-unsetenv "unsetenv" ((key c-str)) -> i32)
 (extern-c c-strlen "strlen" ((p c-ptr)) -> u64)
 (extern-c c-sysconf "sysconf" ((key i32)) -> i64)
-(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> i64)
+(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
 (extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
 (extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
 (extern-c c-clear-fp "feclearexcept" ((flags i32)) -> i32)
@@ -81,7 +81,7 @@
   (if (null sizes) (funcall f ps)
     (let* ((bytes (fx* (car sizes) 4)) (end (fx* pg (fx/ (fx+ bytes (fx- pg 1)) pg)))
            (total (fx+ end pg)) (base (c-mmap 0 total 3 34 -1 0))) ; Linux RW, PRIVATE | ANONYMOUS
-      (must! (not (= base -1)) "mmap")
+      (must! (and (not (u64= base 18446744073709551615)) (not (= base 0))) "mmap failed")
       (unwind-protect
         (progn
           (must! (= (c-mprotect (ffi-ptr-add base end) pg 0) 0) "mprotect(PROT_NONE)")

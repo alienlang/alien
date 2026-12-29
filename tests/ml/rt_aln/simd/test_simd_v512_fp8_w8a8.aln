@@ -148,7 +148,7 @@
     (let* ((page (c-sysconf 30)) (body (fx* (fx/ (fx+ size (fx- page 1)) page) page)) (span (fx+ body (fx* 2 page)))
            (base (c-mmap 0 span 3 34 -1 0)))
       ;; MAP_FAILED is (void *)-1, which a c-ptr shows as 2^64 - 1.
-      (must! (and (fx> page 0) (not (= base 0)) (not (= base 18446744073709551615))) "mmap failed")
+      (must! (and (fx> page 0) (not (= base 0)) (not (u64= base 18446744073709551615))) "mmap failed")
       (must! (and (fx= (c-mprotect base page 0) 0) (fx= (c-mprotect (ffi-ptr-add base (fx+ page body)) page 0) 0))
              "mprotect failed")
       (make-mem (ffi-ptr-add base (if (fx= mode 1) (fx- (fx+ page body) size) page)) size base span))))
@@ -157,7 +157,7 @@
 (def- release! ((ms (list Mem))) -> i64 !ffi
   (if (null ms) 0
     (let ((m (car ms)))
-      (if (fx= (mem-span m) 0) (progn (c-free (mem-base m)) 0) (c-munmap (mem-base m) (mem-span m)))
+      (if (fx= (mem-span m) 0) (progn (c-free (mem-base m)) 0) (must! (fx= (c-munmap (mem-base m) (mem-span m)) 0) "munmap failed"))
       (release! (cdr ms)))))
 
 ;; Reads f32 element i.

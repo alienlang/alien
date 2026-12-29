@@ -238,7 +238,7 @@
     (must! (fx>= pg (fx* d 8)) "sysconf(_SC_PAGESIZE)")
     ;; Linux MAP_PRIVATE | MAP_ANONYMOUS; both guard pages use PROT_NONE.
     (let ((p (c-mmap 0 bytes 3 34 -1 0)))
-      (must! (not (or (= p -1) (= p 0))) "mmap guard pages")
+      (must! (not (or (u64= p 18446744073709551615) (= p 0))) "mmap failed for guard pages")
       (let* ((hi (ffi-ptr-add p pg)) (end (ffi-ptr-add hi (fx* pg 2)))
              (x (ffi-ptr-add p (fx- pg (fx* d 8)))) (o (ffi-ptr-add p (fx- (fx* pg 3) (fx* d 4)))))
         (must! (fx= (c-mprotect hi pg 0) 0) "protect source end")

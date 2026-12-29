@@ -1146,7 +1146,7 @@
 ;; retiring and died.
 (def- read-only-block ((p int) (pg int)) -> int !ffi
   (let ((map (c-mmap 0 pg 3 34 -1 0)))
-    (if (u64= map (map-failed))
+    (if (or (u64= map (map-failed)) (= map 0))
       (error "p1_dlpack_own_test: mmap failed")
       (progn (copy-bytes map p 0 512)
              (if (= (c-mprotect map pg 1) 0)
@@ -1168,7 +1168,7 @@
     (chk c "the read-only deleter ran exactly once" (= (calls p) 1))
     (chk c "the read-only descriptor kept its deleter"
          (not (= (ffi-read-ptr m (if versioned 16 56)) 0)))
-    (c-munmap m pg)
+    (if (fx= (c-munmap m pg) 0) 0 (error "p1_dlpack_own_test: munmap failed"))
     (c-free p)
     0))
 
@@ -1485,7 +1485,7 @@
   (let* ((ledger (ledger-new 1))
          (pg (c-getpagesize))
          (map (c-mmap 0 (* pg 2) 3 34 -1 0)))
-    (if (u64= map (map-failed)) (error "p1_dlpack_own_test: mmap failed"))
+    (if (or (u64= map (map-failed)) (= map 0)) (error "p1_dlpack_own_test: mmap failed"))
     (if (not (= (c-mprotect (+ map pg) pg 0) 0)) (error "p1_dlpack_own_test: mprotect failed"))
     (let ((desc (- (+ map pg) 4)))
       (ffi-write-i32 desc 0 2)
@@ -1494,7 +1494,7 @@
     (chk c "the guard page refused without adopting"
          (and (eq (o/dlownershipentry-state (entry ledger 0)) 'empty)
               (= (o/dlownershipstats-total-registered (stats ledger)) 0)))
-    (c-munmap map (* pg 2))
+    (if (fx= (c-munmap map (* pg 2)) 0) 0 (error "p1_dlpack_own_test: munmap failed"))
     (must-ok "free guard ledger" (o/dl-own-ledger-free! ledger))
     0))
 

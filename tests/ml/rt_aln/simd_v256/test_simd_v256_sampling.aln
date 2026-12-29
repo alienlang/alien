@@ -1189,7 +1189,8 @@
 ;; Allocates two pages with the second protected, and returns their base.
 (def- guard-open () -> i64 !ffi
   (let* ((page (c-sysconf 30)) (m (c-mmap 0 (fx* 2 page) 3 34 -1 0)))
-    (must! (and (fx> page 0) (fx= (c-mprotect (ffi-ptr-add m page) page 0) 0) (fx> m 4096)) "guard setup failed")
+    (must! (and (fx> page 0) (not (u64= m 18446744073709551615)) (not (= m 0))) "mmap failed: guard setup")
+    (must! (fx= (c-mprotect (ffi-ptr-add m page) page 0) 0) "guard setup failed")
     m))
 
 ;; Runs every kernel with the end of its buffers at the guard page for one vocab size, and also with
@@ -1208,9 +1209,10 @@
     (must! (fx= (minp! api y x n 0.5) 0) "guard Min-P")
     (must! (fx= (pen! api y x cc n 0.25 0.5) 0) "guard penalty")
         (must! (fx= (soft! api y cc x n) 0) "guard softmax")
-        (c-munmap m (fx* 2 page))
+        (must! (fx= (c-munmap m (fx* 2 page)) 0) "munmap failed")
         (let* ((m2 (c-mmap 0 (fx* 2 page) 3 34 -1 0)))
-          (must! (and (fx> m2 4096) (fx= (c-mprotect m2 page 0) 0)) "front guard setup failed")
+          (must! (and (not (u64= m2 18446744073709551615)) (not (= m2 0))) "mmap failed: front guard setup")
+          (must! (fx= (c-mprotect m2 page 0) 0) "front guard setup failed")
           (let* ((x2 (ffi-ptr-add m2 page)) (y2 (ffi-ptr-add m2 page)) (c2 (ffi-ptr-add m2 page)))
             (must! (fx= (fxand m2 (fx- page 1)) 0) "guard base misaligned")
             (fill! x2 0 n 997 -8.0 16.0)
@@ -1218,7 +1220,7 @@
             (must! (fx= (minp! api y2 x2 n 0.5) 0) "front guard Min-P")
             (must! (fx= (pen! api y2 x2 c2 n 0.25 0.5) 0) "front guard penalty")
             (must! (fx= (soft! api y2 c2 x2 n) 0) "front guard softmax")
-            (c-munmap m2 (fx* 2 page))
+            (must! (fx= (c-munmap m2 (fx* 2 page)) 0) "munmap failed")
             0))))))
 
 ;; Clears INVALID, OVERFLOW and DIVBYZERO; runs one call on finite inputs; returns the flags.

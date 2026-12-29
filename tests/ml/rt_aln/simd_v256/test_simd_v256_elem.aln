@@ -376,7 +376,7 @@
 ;; Allocates five data/guard page pairs using the host page size, not a hardcoded 4096.
 (def- guards! ((a Api)) -> i64 !ffi
   (let* ((page (c-sysconf 30)) (len (fx* page 10)) (p (c-mmap 0 len 3 34 -1 0)))
-    (must! (and (fx> page 0) (not (= p -1)) (not (= p 0))) "sysconf/mmap")
+    (must! (and (fx> page 0) (not (u64= p 18446744073709551615)) (not (= p 0))) "sysconf/mmap failed")
     (protect! p page 0)
     (guard-sweep! a p page (list 0 1 2 3 7 8 9 10 15 16 17 18 19 31 32 33 63 64 65))
     (must! (= (c-munmap p len) 0) "munmap") 0))

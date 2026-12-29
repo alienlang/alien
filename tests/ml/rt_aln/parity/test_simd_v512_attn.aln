@@ -89,11 +89,18 @@
 ;; Maps n bytes between two inaccessible pages. The buffer touches the page after it, or the one before it if low is
 ;; set.
 (def- buf ((n i64) (low bool)) -> Buf (!ffi !dyn)
-  (let* ((page (c-sysconf 30)) (body (fx* page (fx/ (fx+ (fx+ n page) -1) page))) (body (if (fx= body 0) page body))
-         (size (fx+ body (fx* 2 page))) (base (c-mmap 0 size 3 34 -1 0)))
-    (must! (and (fx> page 0) (fx> base 0) (fx= (c-mprotect base page 0) 0)
-                (fx= (c-mprotect (fx+ (fx+ base page) body) page 0) 0))
-           "cannot map a guarded buffer")
+  (let* ((page (c-sysconf 30))
+         (body (fx* page (fx/ (fx+ (fx+ n page) -1) page)))
+         (body (if (fx= body 0) page body))
+         (size (fx+ body (fx* 2 page)))
+         (base (c-mmap 0 size 3 34 -1 0)))
+    (must!
+      (and (fx> page 0)
+        (not (u64= base 18446744073709551615))
+        (not (= base 0))
+        (fx= (c-mprotect base page 0) 0)
+        (fx= (c-mprotect (fx+ (fx+ base page) body) page 0) 0))
+      "mmap failed: cannot map a guarded buffer")
     (make-buf (if low (fx+ base page) (fx- (fx+ (fx+ base page) body) n)) n base size)))
 
 ;; Unmaps every buffer in bs.

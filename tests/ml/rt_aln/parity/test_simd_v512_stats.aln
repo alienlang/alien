@@ -285,16 +285,19 @@
     (free-all (list p ref)))
   ;; No physical multi-GiB allocation: these synthetic, overlapping spans must be
   ;; rejected before touching memory. If validation fails, x faults on its first load.
-  (let* ((x (c-mmap 0 pg 0 34 -1 0)) (far (ffi-ptr-add x 12884901888)))
-    (must! (and (not (= x -1)) (not (= x 0))) "mmap failed for large overlap")
-    (must! (= (col api x (ffi-ptr-add x 4294967300) far 2 536870913 0) -1) "column input span above 2^32 bytes")
-    (must! (= (col api x far (ffi-ptr-add far 4294967292) 2 1073741824 0) -1) "column output span exactly 2^32 bytes")
+  ;; MAP_FAILED arrives as the boxed unsigned word 2^64 - 1, never as -1, so reject
+  ;; it (and null) before any pointer arithmetic can overflow on the failure word.
+  (let ((x (c-mmap 0 pg 0 34 -1 0)))
+    (must! (and (not (u64= x 18446744073709551615)) (not (= x 0))) "mmap failed for large overlap")
+    (let ((far (ffi-ptr-add x 12884901888)))
+      (must! (= (col api x (ffi-ptr-add x 4294967300) far 2 536870913 0) -1) "column input span above 2^32 bytes")
+      (must! (= (col api x far (ffi-ptr-add far 4294967292) 2 1073741824 0) -1) "column output span exactly 2^32 bytes"))
     (must! (= (c-munmap x pg) 0) "munmap failed for large overlap")))
 
 ;; Places the f32 span immediately before the last (inaccessible) page.
 (def- guarded ((pg i64) (n i64)) -> (pair i64 i64) !ffi
   (let* ((data (fx* pg 2)) (base (c-mmap 0 (fx+ data pg) 3 34 -1 0)))
-    (must! (and (not (= base -1)) (not (= base 0)) (<= (fx* n 4) data)) "guard mapping failed")
+    (must! (and (not (u64= base 18446744073709551615)) (not (= base 0)) (<= (fx* n 4) data)) "mmap failed for guard mapping")
     (must! (= (c-mprotect (ffi-ptr-add base data) pg 0) 0) "mprotect failed")
     (cons base (ffi-ptr-add base (fx- data (fx* n 4))))))
 

@@ -147,7 +147,7 @@
 (struct Own (g i64) (h i64) (buf i64) (in i64) (out i64) (pin i64) (stamp fg/ForkStamp) (image any))
 (def- image ((g i64) (buf i64)) -> any !ffi (list (ffi-read-bytes g 5632) (ffi-read-bytes buf 4096)))
 (def- own! ((fns fg/GuardFns) (vulkan bool)) -> Own (!io !ffi)
-  (let* ((g (fg/guard-open-with fns)) (buf (x-mmap 0 4096 3 33 -1 0)) (_f (ffi-memset buf 165 4096)) (_p (x-pipe (fx+ (pv) 48)))
+  (let* ((g (fg/guard-open-with fns)) (buf (x-mmap 0 4096 3 33 -1 0)) (_m (if (or (u64= buf 18446744073709551615) (= buf 0)) (error "fork_guard: mmap failed") 0)) (_f (ffi-memset buf 165 4096)) (_p (x-pipe (fx+ (pv) 48)))
          (in (ffi-read-i32 (pv) 48)) (out (ffi-read-i32 (pv) 52)) (h (fg/session-create! g buf vulkan))
          (pin (fg/pin-new! g buf (release-fn))))
     (ok! "parent's guard, session and pin" (and (fx> g 0) (fx> h 0) (fx> pin 0)))
@@ -182,7 +182,7 @@
     (wr! (pv) 0 0)
     (x-close (own-in o))
     (x-close (own-out o))
-    (x-munmap (own-buf o) 4096)
+    (if (fx= (x-munmap (own-buf o) 4096) 0) 0 (error "fork_guard: munmap failed"))
     0))
 
 ;;; ---- What a child sees ----
@@ -573,7 +573,7 @@
     (wr! (pv) 0 0)
     (x-close (own-in o))
     (x-close (own-out o))
-    (x-munmap (own-buf o) 4096)
+    (if (fx= (x-munmap (own-buf o) 4096) 0) 0 (error "fork_guard: munmap failed"))
     0))
 
 ;; M2: finish/abort verify owning thread and monotonic reservation/teardown generation without touching locks or table.
@@ -624,7 +624,7 @@
     (wr! (pv) 0 0)
     (x-close (own-in o))
     (x-close (own-out o))
-    (x-munmap (own-buf o) 4096)
+    (if (fx= (x-munmap (own-buf o) 4096) 0) 0 (error "fork_guard: munmap failed"))
     0))
 
 ;; Thread id of the calling thread, or 0. The guard keeps 2 * id, plus 1 while the thread has a fallback error.
@@ -810,7 +810,7 @@
     (wr! (pv) 0 0)
     (x-close (own-in o))
     (x-close (own-out o))
-    (x-munmap (own-buf o) 4096)
+    (if (fx= (x-munmap (own-buf o) 4096) 0) 0 (error "fork_guard: munmap failed"))
     0))
 
 ;; M3: session-id and op-seq counters refuse cleanly at their explicit upper bounds without wrapping negative or reusing.

@@ -596,7 +596,7 @@
 ;; Allocate an exact page-end region followed by an inaccessible page.
 (def- guarded ((n i64) (page i64)) -> (pair i64 i64) !ffi
   (let ((p (c-mmap 0 (fx* page 2) 3 34 -1 0)))
-    (must! (and (not (= p -1)) (not (= p 0))) "mmap guard")
+    (must! (and (not (u64= p 18446744073709551615)) (not (= p 0))) "mmap failed for guard")
     (must! (fx= (c-mprotect (ffi-ptr-add p page) page 0) 0) "mprotect guard")
     (cons p (ffi-ptr-add p (fx- page n)))))
 ;; Check masked load/store and compact byte reads at inaccessible page boundaries.

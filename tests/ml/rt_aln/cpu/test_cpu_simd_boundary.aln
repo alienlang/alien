@@ -28,7 +28,7 @@
   (let* ((body (fx* (fx+ (fx/ (fx+ n 4095) 4096) 1) 4096))
          (p (c-mmap 0 (fx+ body 4096) 3 34 -1 0)))
     (cond
-      ((fx<= p 0) (error "mmap failed"))
+      ((or (u64= p 18446744073709551615) (= p 0)) (error "mmap failed"))
       ((fx= (c-mprotect (fx+ p body) 4096 0) 0) (fx- (fx+ p body) n))
       (t (error "mprotect failed")))))
 
@@ -272,7 +272,7 @@
 (def- gemm-empty-sentinel () -> i64 (!io !ffi !dyn)
   (let* ((n 16) (body (fx* (fx+ (fx/ (fx+ (fx* n 4) 4095) 4096) 1) 4096))
          (base (c-mmap 0 (fx+ body 4096) 3 34 -1 0)))
-    (if (fx<= base 0) (error "mmap failed") 0)
+    (if (or (u64= base 18446744073709551615) (= base 0)) (error "mmap failed") 0)
     (let* ((c (fx- (fx+ base body) (fx* n 4))) (dummy (fill-sentinel! c 0 n)))
       (if (fx= (c-mprotect (fx+ base body) 4096 0) 0) 0 (error "mprotect failed"))
       (let ((r (fx+ (chk "sentinel fill" (fx= dummy 0))

@@ -997,7 +997,7 @@
                                (if (s/starts-with (ch/host-target) "aarch64") "aarch64-none" "x86-64-none") "-O2" "--allow-fp-simd"
                                "--out-bin" bin "--emit-symmap" sym) ""))
          (_built (check (fx= (at r 0) 0) (cat "compile the leaves: " (at r 1) (at r 2)))) (size (sh/file-size bin)) (fd (c-open bin 0))
-         (code (c-mmap 0 size 5 2 fd 0)) (m (read-file sym)) (_mapped (check (fx> code 0) "map the leaves"))
+         (code (c-mmap 0 size 5 2 fd 0)) (m (read-file sym)) (_mapped (check (and (not (u64= code 18446744073709551615)) (not (= code 0))) "mmap failed: map the leaves"))
          (leaves (fast/make-ggmlleaves (symbol! code m "qsimd_q4_0_gemm") (symbol! code m "qsimd_q8_0_gemm") (symbol! code m "qsimd_q4_0_gemv")
                                        (symbol! code m "qsimd_q8_0_gemv"))) (pool (tp/cpu-pool-create 1)))
     (c-close fd)

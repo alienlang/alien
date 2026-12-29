@@ -503,7 +503,7 @@
 ;; Allocates eleven data/guard page pairs using the host page size, not a hardcoded 4096.
 (def- guards! ((a Api)) -> i64 !ffi
   (let* ((page (c-sysconf 30)) (len (fx* page 44)) (p (c-mmap 0 len 3 34 -1 0)))
-    (must! (and (fx> page 0) (not (= p -1)) (not (= p 0))) "sysconf/mmap")
+    (must! (and (fx> page 0) (not (u64= p 18446744073709551615)) (not (= p 0))) "sysconf/mmap failed")
     (protect! p page 0)
     (guard-sweep! a p page (list 0 1 15 16 17 31 32 33))
     (must! (= (c-munmap p len) 0) "munmap") 0))
@@ -1437,15 +1437,6 @@
   (cond ((fx> cur 0) (bench-count-bits p i n (fxand cur (fx- cur 1)) (fx+ acc 1)))
         ((fx>= i n) acc)
         (t (bench-count-bits p (fx+ i 1) n (ffi-read-u8 p i) acc))))
-
-;; CPUs in this process affinity mask, or 0 when unknown.
-(def- bench-affinity-count () -> i64 !ffi
-  (let ((f (c-dlsym 0 "sched_getaffinity")) (mask (c-calloc 1 128)))
-    (if (or (= f 0) (= mask 0))
-      (progn (c-free mask) 0)
-      (let* ((rc (call-c-fn (c-fn (i32 u64 c-ptr) -> i32) f 0 128 mask))
-             (n (if (fx= rc 0) (bench-count-bits mask 0 128 0 0) 0)))
-        (c-free mask) n))))
 
 ;; Tries to pin the process to CPUs 0..7 and verifies by read-back. Never errors.
 (def- bench-try-pin8 () -> bool !ffi

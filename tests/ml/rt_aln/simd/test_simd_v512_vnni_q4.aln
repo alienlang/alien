@@ -47,11 +47,12 @@
 ;; Maps a zeroed region with an inaccessible page on both sides.
 (def- region () -> i64 !ffi
   (let* ((page (page-bytes)) (p (c-mmap 0 (fx+ (REGION-BYTES) (fx* page 2)) 3 34 -1 0)))
-    (check (and (fx> p 0) (fx= (c-mprotect p page 0) 0)
-                (fx= (c-mprotect (fx+ p (fx+ (REGION-BYTES) page)) page 0) 0)) "mmap")
+    (check (and (not (u64= p 18446744073709551615)) (not (= p 0))) "mmap failed")
+    (check (and (fx= (c-mprotect p page 0) 0)
+                (fx= (c-mprotect (fx+ p (fx+ (REGION-BYTES) page)) page 0) 0)) "mprotect")
     (fx+ p page)))
 ;; Unmaps a region.
-(def- unmap! ((r i64)) -> i64 !ffi (c-munmap (fx- r (page-bytes)) (fx+ (REGION-BYTES) (fx* (page-bytes) 2))))
+(def- unmap! ((r i64)) -> i64 !ffi (check (fx= (c-munmap (fx- r (page-bytes)) (fx+ (REGION-BYTES) (fx* (page-bytes) 2))) 0) "munmap failed"))
 ;; Address of an n-byte buffer in region r that ends at the upper guard page, or starts at the lower one.
 (def- place ((r i64) (n i64) (low bool)) -> i64 (if low r (fx- (fx+ r (REGION-BYTES)) n)))
 

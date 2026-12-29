@@ -348,7 +348,7 @@
 (def- test-mmap ((c i64)) -> nil (!io !ffi)
   (let* ((tbl (e/rt-val (tt/tensor-table-new 31)))
          (m (mock-new 1))
-         (page (x-mmap 0 4096 3 34 -1 0))
+         (page (x-mmap 0 4096 3 34 -1 0)) (_m (if (or (u64= page 18446744073709551615) (= page 0)) (error "p1_core_tensor: mmap failed") 0))
          (bs (pattern 4096 5 nil))
          (_0 (ffi-write-bytes page 4096 bs))
          (_1 (x-mprotect page 4096 1))

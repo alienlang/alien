@@ -198,7 +198,7 @@
   (let* ((page (fx* 8 (c-sysconf 30))) (total (fx* page 2)))
     (check (fx>= page 4096) "sysconf(_SC_PAGESIZE)")
     (let ((p (c-mmap 0 total 3 34 -1 0)))
-      (check (and (not (= p -1)) (not (= p 0))) "mmap")
+      (check (and (not (u64= p 18446744073709551615)) (not (= p 0))) "mmap failed")
       (let ((end (ffi-ptr-add p page)))
         (check (fx= (c-mprotect end page 0) 0) "mprotect")
         (make-guard p page end)))))

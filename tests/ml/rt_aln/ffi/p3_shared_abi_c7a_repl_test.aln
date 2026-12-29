@@ -218,14 +218,14 @@
   (if (and (= align 64) (= n 256)) 12
     (let ((p (c-mmap 0 4096 3 34 -1 0))
           (off (+ 13 (mod -13 align))))
-      (if (or (= p -1) (= p 18446744073709551615)) 12
+      (if (or (= p 0) (u64= p 18446744073709551615)) 12
         (progn (ffi-write-ptr out 0 (+ p off)) 0)))))
 
 ;; Recover the mapping base from an interior fixture pointer.
 (def- arena-page ((p int)) -> int (- p (mod p 4096)))
 
 ;; Every fixture buffer and metadata request fits in its page after the prefix.
-(def- arena-unmap ((p int)) -> i64 !ffi (c-munmap (arena-page p) 4096))
+(def- arena-unmap ((p int)) -> i64 !ffi (if (fx= (c-munmap (arena-page p) 4096) 0) 0 (error "arena munmap failed")))
 
 ;; Check that a real page has disappeared, not just a decrement in the arena's statistics.
 (def- unmapped? ((p int) (out int)) -> bool !ffi
