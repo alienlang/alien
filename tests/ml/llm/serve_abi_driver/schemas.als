@@ -1,12 +1,12 @@
 ;;; tests/ml/llm/serve_abi_driver/schemas.als -- JSON schemas compiled to token automata, against tokens and exact number
 ;;; text.
 
-;; Schemas that must be refused, then the token walks of const, object, enum, free-form and type-list schemas. Returns
-;; two compiled schemas and the bytes in use before them.
-(def- fsm_schemas ((h i64) (eng c-ptr) (out_sid_t c-ptr) (out_sid_f c-ptr) (out_gpu_before c-ptr)) -> i64
-  (let ((m0 i64 (call-leaf mark)) (bad_utf8 c-ptr (call-leaf raw 3)) (sid_t i64 0) (bt i64 0) (nt i64 0)
-        (sid_f i64 0) (bf i64 0) (nf i64 0) (st_t i64 0) (st_f i64 0) (sid_o i64 0) (sid_p i64 0)
-        (sid_e i64 0) (sid_g i64 0) (sid_s i64 0))
+;; The checks of one topic are spread over several leaves on purpose. The AArch64 IR checker refuses a leaf that passes a
+;; literal it had to reload from more than 256 bytes below the frame pointer, which starts at about 33 `(bytes ...)` literals.
+
+;; Schemas that must be refused.
+(def- fsm_schemas_rejects ((h i64)) -> i64
+  (let ((m0 i64 (call-leaf mark)) (bad_utf8 c-ptr (call-leaf raw 3)))
     (call-leaf put8 bad_utf8 0 255)
     (call-leaf put8 bad_utf8 1 254)
     (call-leaf put8 bad_utf8 2 0)
@@ -30,6 +30,55 @@
         (if (< (call-leaf compile_lit (bytes "{\"const\":[1]}") h) 0) 1 0))
     (call-leaf chk (bytes "non-scalar enum rejected")
         (if (< (call-leaf compile_lit (bytes "{\"enum\":[{\"a\":1}]}") h) 0) 1 0))
+    (call-leaf release m0)
+    (return 0)))
+
+;; Token walks of object schemas. Writes the two schema ids to sids[0] and sids[1]; the caller releases them.
+(def- fsm_schemas_objects ((h i64) (sids c-ptr)) -> i64
+  (let ((sid_o i64 (call-leaf compile_lit
+                     (bytes "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}},\"required\":[\"x\"]}") h))
+        (sid_p i64 0))
+    (call-leaf chk (bytes "compile object/properties/required") (if (>= sid_o 0) 1 0))
+    (call-leaf chk (bytes "{\"x\":1} accepted") (call-leaf takes (bytes "202 120 204 49 125") h sid_o))
+    (call-leaf chk (bytes "wrong property name dead") (call-leaf dies_on (bytes "202 121") h sid_o))
+    (let ((s i64 (call-leaf walk (bytes "202 120 204") h sid_o)))
+      (call-leaf chk (bytes "missing required value rejected")
+          (if (and (>= s 0) (= (call-leaf as_ffi_fsm_advance_host h sid_o s 125) -1)) 1 0)))
+    (set! sid_p (call-leaf compile_lit
+                  (bytes "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"boolean\"},\"b\":{\"type\":\"null\"}},\"required\":[\"b\"]}")
+                  h))
+    (call-leaf chk (bytes "compile optional + required properties") (if (>= sid_p 0) 1 0))
+    (call-leaf chk (bytes "optional property skipped") (call-leaf takes (bytes "202 98 204 203 125") h sid_p))
+    (call-leaf chk (bytes "optional + required both emitted")
+        (call-leaf takes (bytes "202 97 204 200 44 34 98 204 203 125") h sid_p))
+    (call-leaf chk (bytes "b prefix ok") (if (>= (call-leaf walk (bytes "202 98") h sid_p) 0) 1 0))
+    (call-leaf put64 sids 0 sid_o)
+    (call-leaf put64 sids 1 sid_p)
+    (return 0)))
+
+;; Token walks of enum, free-form and type-list schemas. Writes the three schema ids to sids[2] to sids[4]; the caller
+;; releases them.
+(def- fsm_schemas_enum_misc ((h i64) (sids c-ptr)) -> i64
+  (let ((sid_e i64 (call-leaf compile_lit (bytes "{\"enum\":[\"a\",\"b\"]}") h)) (sid_g i64 0) (sid_s i64 0))
+    (call-leaf chk (bytes "compile enum") (if (>= sid_e 0) 1 0))
+    (call-leaf chk (bytes "enum member a accepted") (call-leaf takes (bytes "34 97 34") h sid_e))
+    (call-leaf chk (bytes "non-member rejected") (call-leaf dies_on (bytes "34 99") h sid_e))
+    (set! sid_g (call-leaf compile_lit (bytes "{\"type\":\"object\"}") h))
+    (call-leaf chk (bytes "compile free-form object") (if (>= sid_g 0) 1 0))
+    (call-leaf chk (bytes "free-form {} accepted") (call-leaf takes (bytes "123 125") h sid_g))
+    (set! sid_s (call-leaf compile_lit (bytes "{\"type\":[\"string\",\"null\"]}") h))
+    (call-leaf chk (bytes "compile type list") (if (>= sid_s 0) 1 0))
+    (call-leaf chk (bytes "string accepted") (call-leaf takes (bytes "34 104 105 34") h sid_s))
+    (call-leaf put64 sids 2 sid_e)
+    (call-leaf put64 sids 3 sid_g)
+    (call-leaf put64 sids 4 sid_s)
+    (return 0)))
+
+;; All of the above, and const schemas. Returns two compiled schemas and the bytes in use before them.
+(def- fsm_schemas ((h i64) (eng c-ptr) (out_sid_t c-ptr) (out_sid_f c-ptr) (out_gpu_before c-ptr)) -> i64
+  (let ((m0 i64 (call-leaf mark)) (sids c-ptr (call-leaf raw 40)) (sid_t i64 0) (bt i64 0) (nt i64 0)
+        (sid_f i64 0) (bf i64 0) (nf i64 0) (st_t i64 0) (st_f i64 0))
+    (call-leaf fsm_schemas_rejects h)
     (call-leaf put64 out_gpu_before 0 (call-leaf as_ffi_gpu_mem_used h))
     (set! sid_t (call-leaf ctx.compile_lit (bytes "{\"const\":true}") h))
     (set! bt (call-leaf as_mock_htod_hash 2))
@@ -63,37 +112,15 @@
             1 0))
     (call-leaf chk (bytes "gpu_mem_used consistent")
         (if (= (call-leaf as_engine_gpu_mem_used eng) (call-leaf as_ffi_gpu_mem_used h)) 1 0))
-    (set! sid_o (call-leaf compile_lit (bytes "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}},\"required\":[\"x\"]}")
-                    h))
-    (call-leaf chk (bytes "compile object/properties/required") (if (>= sid_o 0) 1 0))
-    (call-leaf chk (bytes "{\"x\":1} accepted") (call-leaf takes (bytes "202 120 204 49 125") h sid_o))
-    (call-leaf chk (bytes "wrong property name dead") (call-leaf dies_on (bytes "202 121") h sid_o))
-    (let ((s i64 (call-leaf walk (bytes "202 120 204") h sid_o)))
-      (call-leaf chk (bytes "missing required value rejected")
-          (if (and (>= s 0) (= (call-leaf as_ffi_fsm_advance_host h sid_o s 125) -1)) 1 0)))
-    (set! sid_p (call-leaf compile_lit (bytes "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"boolean\"},\"b\":{\"type\":\"null\"}},\"required\":[\"b\"]}")
-                    h))
-    (call-leaf chk (bytes "compile optional + required properties") (if (>= sid_p 0) 1 0))
-    (call-leaf chk (bytes "optional property skipped") (call-leaf takes (bytes "202 98 204 203 125") h sid_p))
-    (call-leaf chk (bytes "optional + required both emitted")
-        (call-leaf takes (bytes "202 97 204 200 44 34 98 204 203 125") h sid_p))
-    (call-leaf chk (bytes "b prefix ok") (if (>= (call-leaf walk (bytes "202 98") h sid_p) 0) 1 0))
-    (set! sid_e (call-leaf compile_lit (bytes "{\"enum\":[\"a\",\"b\"]}") h))
-    (call-leaf chk (bytes "compile enum") (if (>= sid_e 0) 1 0))
-    (call-leaf chk (bytes "enum member a accepted") (call-leaf takes (bytes "34 97 34") h sid_e))
-    (call-leaf chk (bytes "non-member rejected") (call-leaf dies_on (bytes "34 99") h sid_e))
-    (set! sid_g (call-leaf compile_lit (bytes "{\"type\":\"object\"}") h))
-    (call-leaf chk (bytes "compile free-form object") (if (>= sid_g 0) 1 0))
-    (call-leaf chk (bytes "free-form {} accepted") (call-leaf takes (bytes "123 125") h sid_g))
-    (set! sid_s (call-leaf compile_lit (bytes "{\"type\":[\"string\",\"null\"]}") h))
-    (call-leaf chk (bytes "compile type list") (if (>= sid_s 0) 1 0))
-    (call-leaf chk (bytes "string accepted") (call-leaf takes (bytes "34 104 105 34") h sid_s))
-    (call-leaf as_ffi_fsm_release h sid_o)
-    (call-leaf as_ffi_fsm_release h sid_p)
-    (call-leaf as_ffi_fsm_release h sid_e)
-    (call-leaf as_ffi_fsm_release h sid_g)
-    (call-leaf as_ffi_fsm_release h sid_s)
-    (call-leaf chk (bytes "unbound schema released") (if (= (call-leaf as_ffi_fsm_start_state h sid_o) -1) 1 0))
+    (call-leaf fsm_schemas_objects h sids)
+    (call-leaf fsm_schemas_enum_misc h sids)
+    (call-leaf as_ffi_fsm_release h (call-leaf i64_at sids 0))
+    (call-leaf as_ffi_fsm_release h (call-leaf i64_at sids 1))
+    (call-leaf as_ffi_fsm_release h (call-leaf i64_at sids 2))
+    (call-leaf as_ffi_fsm_release h (call-leaf i64_at sids 3))
+    (call-leaf as_ffi_fsm_release h (call-leaf i64_at sids 4))
+    (call-leaf chk (bytes "unbound schema released")
+        (if (= (call-leaf as_ffi_fsm_start_state h (call-leaf i64_at sids 0)) -1) 1 0))
     (call-leaf put64 out_sid_t 0 sid_t)
     (call-leaf put64 out_sid_f 0 sid_f)
     (call-leaf release m0)
@@ -127,18 +154,9 @@
     (call-leaf c_free js)
     (return best)))
 
-;; Number exponents, UTF-8 ranges in strings, and schemas whose keywords contradict each other.
-(def- fsm_grammar ((h i64)) -> i64
-  (let ((sn i64 (call-leaf compile_lit (bytes "{\"type\":\"number\"}") h)) (ss i64 0) (sa i64 0))
-    (call-leaf chk (bytes "compile number") (if (>= sn 0) 1 0))
-    (call-leaf chk (bytes "1e5 accepted") (call-leaf takes (bytes "49 101 53") h sn))
-    (call-leaf chk (bytes "1e+5 accepted") (call-leaf takes (bytes "49 101 43 53") h sn))
-    (call-leaf chk (bytes "1E-5 accepted") (call-leaf takes (bytes "49 69 45 53") h sn))
-    (call-leaf chk (bytes "1e,5 REJECTED (comma is not an exponent sign)")
-        (call-leaf dies_on (bytes "49 101 44") h sn))
-    (call-leaf chk (bytes "1E,5 REJECTED") (call-leaf dies_on (bytes "49 69 44") h sn))
-    (call-leaf as_ffi_fsm_release h sn)
-    (set! ss (call-leaf compile_lit (bytes "{\"type\":\"string\"}") h))
+;; UTF-8 ranges in strings.
+(def- fsm_grammar_utf8 ((h i64)) -> i64
+  (let ((ss i64 (call-leaf compile_lit (bytes "{\"type\":\"string\"}") h)))
     (call-leaf chk (bytes "compile string") (if (>= ss 0) 1 0))
     (call-leaf chk (bytes "U+00E9 (C3 A9) accepted") (call-leaf takes (bytes "34 134 135 34") h ss))
     (call-leaf chk (bytes "U+D7FF (ED 9F BF) accepted") (call-leaf takes (bytes "34 137 131 133 34") h ss))
@@ -154,37 +172,56 @@
     (call-leaf chk (bytes "above U+10FFFF (F4 90 80 80) REJECTED")
         (call-leaf dies_on (bytes "34 139 130 128 128") h ss))
     (call-leaf as_ffi_fsm_release h ss)
-    (call-leaf chk (bytes "const contradicting string rejected")
-        (if (< (call-leaf compile_lit (bytes "{\"type\":\"string\",\"const\":true}") h) 0) 1 0))
-    (call-leaf chk (bytes "const contradicting integer rejected")
-        (if (< (call-leaf compile_lit (bytes "{\"type\":\"integer\",\"const\":\"hi\"}") h) 0) 1 0))
-    (call-leaf chk (bytes "enum contradicting string rejected")
-        (if (< (call-leaf compile_lit (bytes "{\"type\":\"string\",\"enum\":[1,2]}") h) 0) 1 0))
-    (call-leaf chk (bytes "enum contradicting type list rejected")
-        (if (< (call-leaf compile_lit (bytes "{\"type\":[\"integer\",\"null\"],\"enum\":[\"a\"]}") h) 0) 1 0))
-    (call-leaf chk (bytes "const next to enum rejected")
-        (if (< (call-leaf compile_lit (bytes "{\"const\":\"a\",\"enum\":[\"a\"]}") h) 0) 1 0))
-    (call-leaf chk (bytes "const next to properties rejected")
-        (if (< (call-leaf compile_lit (bytes "{\"const\":1,\"properties\":{\"a\":{\"type\":\"integer\"}}}") h)
-               0)
-            1 0))
-    (call-leaf chk (bytes "const next to items rejected")
-        (if (< (call-leaf compile_lit (bytes "{\"const\":1,\"items\":{\"type\":\"integer\"}}") h) 0) 1 0))
-    (call-leaf chk (bytes "items on string rejected")
-        (if (< (call-leaf compile_lit (bytes "{\"type\":\"string\",\"items\":{\"type\":\"integer\"}}") h) 0)
-            1 0))
-    (call-leaf chk (bytes "properties on array rejected")
-        (if (< (call-leaf compile_lit (bytes "{\"type\":\"array\",\"properties\":{\"a\":{\"type\":\"integer\"}}}")
-                   h)
-               0)
-            1 0))
-    (call-leaf chk (bytes "required on integer rejected")
-        (if (< (call-leaf compile_lit (bytes "{\"type\":\"integer\",\"required\":[]}") h) 0) 1 0))
-    (call-leaf chk (bytes "duplicate required entries rejected")
-        (if (< (call-leaf compile_lit (bytes "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\",\"a\"]}")
-                   h)
-               0)
-            1 0))
+    (return 0)))
+
+;; Schemas whose keywords contradict each other are refused.
+(def- fsm_grammar_contradictions ((h i64)) -> i64
+  (call-leaf chk (bytes "const contradicting string rejected")
+      (if (< (call-leaf compile_lit (bytes "{\"type\":\"string\",\"const\":true}") h) 0) 1 0))
+  (call-leaf chk (bytes "const contradicting integer rejected")
+      (if (< (call-leaf compile_lit (bytes "{\"type\":\"integer\",\"const\":\"hi\"}") h) 0) 1 0))
+  (call-leaf chk (bytes "enum contradicting string rejected")
+      (if (< (call-leaf compile_lit (bytes "{\"type\":\"string\",\"enum\":[1,2]}") h) 0) 1 0))
+  (call-leaf chk (bytes "enum contradicting type list rejected")
+      (if (< (call-leaf compile_lit (bytes "{\"type\":[\"integer\",\"null\"],\"enum\":[\"a\"]}") h) 0) 1 0))
+  (call-leaf chk (bytes "const next to enum rejected")
+      (if (< (call-leaf compile_lit (bytes "{\"const\":\"a\",\"enum\":[\"a\"]}") h) 0) 1 0))
+  (call-leaf chk (bytes "const next to properties rejected")
+      (if (< (call-leaf compile_lit (bytes "{\"const\":1,\"properties\":{\"a\":{\"type\":\"integer\"}}}") h)
+             0)
+          1 0))
+  (call-leaf chk (bytes "const next to items rejected")
+      (if (< (call-leaf compile_lit (bytes "{\"const\":1,\"items\":{\"type\":\"integer\"}}") h) 0) 1 0))
+  (call-leaf chk (bytes "items on string rejected")
+      (if (< (call-leaf compile_lit (bytes "{\"type\":\"string\",\"items\":{\"type\":\"integer\"}}") h) 0)
+          1 0))
+  (call-leaf chk (bytes "properties on array rejected")
+      (if (< (call-leaf compile_lit (bytes "{\"type\":\"array\",\"properties\":{\"a\":{\"type\":\"integer\"}}}")
+                 h)
+             0)
+          1 0))
+  (call-leaf chk (bytes "required on integer rejected")
+      (if (< (call-leaf compile_lit (bytes "{\"type\":\"integer\",\"required\":[]}") h) 0) 1 0))
+  (call-leaf chk (bytes "duplicate required entries rejected")
+      (if (< (call-leaf compile_lit (bytes "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\",\"a\"]}")
+                 h)
+             0)
+          1 0))
+  (return 0))
+
+;; Number exponents, then the two leaves above, then consistent keywords.
+(def- fsm_grammar ((h i64)) -> i64
+  (let ((sn i64 (call-leaf compile_lit (bytes "{\"type\":\"number\"}") h)) (sa i64 0))
+    (call-leaf chk (bytes "compile number") (if (>= sn 0) 1 0))
+    (call-leaf chk (bytes "1e5 accepted") (call-leaf takes (bytes "49 101 53") h sn))
+    (call-leaf chk (bytes "1e+5 accepted") (call-leaf takes (bytes "49 101 43 53") h sn))
+    (call-leaf chk (bytes "1E-5 accepted") (call-leaf takes (bytes "49 69 45 53") h sn))
+    (call-leaf chk (bytes "1e,5 REJECTED (comma is not an exponent sign)")
+        (call-leaf dies_on (bytes "49 101 44") h sn))
+    (call-leaf chk (bytes "1E,5 REJECTED") (call-leaf dies_on (bytes "49 69 44") h sn))
+    (call-leaf as_ffi_fsm_release h sn)
+    (call-leaf fsm_grammar_utf8 h)
+    (call-leaf fsm_grammar_contradictions h)
     (let ((a i64 (call-leaf compile_lit (bytes "{\"type\":\"integer\",\"const\":7}") h))
           (b i64 (call-leaf compile_lit (bytes "{\"type\":[\"string\",\"null\"],\"enum\":[\"a\",null]}") h)))
       (call-leaf chk (bytes "consistent const/enum+type still compile") (if (and (>= a 0) (>= b 0)) 1 0))
@@ -288,8 +325,8 @@
       (set! r (+ r 1)))
     (return best)))
 
-;; Numeric const and enum members take only their exact text, and malformed or contradictory schemas are refused.
-(def- fsm_numbers ((h i64)) -> i64
+;; A decimal above 2^53, a decimal of 21 digits and an integer above 2^53 take only their exact text.
+(def- fsm_numbers_exact ((h i64)) -> i64
   (let ((sx i64 (call-leaf compile_lit (bytes "{\"const\":9007199254740993.0}") h)))
     (call-leaf chk (bytes "compile const 2^53+1 as decimal") (if (>= sx 0) 1 0))
     (call-leaf chk (bytes "const 9007199254740993.0 accepts only its exact lexeme")
@@ -317,6 +354,10 @@
                  (= (call-leaf acc_lit (bytes "9007199254740993.0") h sx) 0))
             1 0))
     (call-leaf as_ffi_fsm_release h sx))
+  (return 0))
+
+;; Members written as 1.0, and small numbers in an enum, take only their exact text.
+(def- fsm_numbers_exact_b ((h i64)) -> i64
   (let ((sx i64 (call-leaf compile_lit (bytes "{\"const\":1.0}") h)))
     (call-leaf chk (bytes "compile const 1.0") (if (>= sx 0) 1 0))
     (call-leaf chk (bytes "const 1.0 accepts only 1.0")
@@ -344,6 +385,10 @@
                  (= (call-leaf acc_lit (bytes "-0") h sx) 0))
             1 0))
     (call-leaf as_ffi_fsm_release h sx))
+  (return 0))
+
+;; Refused: values that are not integers, malformed numbers, duplicate keys and stray text.
+(def- fsm_numbers_reject_a ((h i64)) -> i64
   (call-leaf chk (bytes "1.5 is not an integer")
       (if (< (call-leaf compile_rel (bytes "{\"type\":\"integer\",\"const\":1.5}") h) 0) 1 0))
   (call-leaf chk (bytes "2.5 in integer enum rejected")
@@ -363,6 +408,10 @@
       (if (< (call-leaf compile_rel (bytes "{\"const\":1,}") h) 0) 1 0))
   (call-leaf chk (bytes "trailing content rejected")
       (if (< (call-leaf compile_rel (bytes "{\"const\":1} x") h) 0) 1 0))
+  (return 0))
+
+;; Refused: malformed strings, truncated documents and wrong type lists.
+(def- fsm_numbers_reject_b ((h i64)) -> i64
   (call-leaf chk (bytes "unterminated string rejected")
       (if (< (call-leaf compile_rel (bytes "{\"const\":\"a}") h) 0) 1 0))
   (call-leaf chk (bytes "bad escape rejected")
@@ -380,6 +429,14 @@
       (if (< (call-leaf compile_rel (bytes "{\"type\":[\"string\",\"bogus\"],\"const\":\"a\"}") h) 0) 1 0))
   (call-leaf chk (bytes "empty type list rejected")
       (if (< (call-leaf compile_rel (bytes "{\"type\":[],\"const\":\"a\"}") h) 0) 1 0))
+  (return 0))
+
+;; Numeric const and enum members take only their exact text, and malformed or contradictory schemas are refused.
+(def- fsm_numbers ((h i64)) -> i64
+  (call-leaf fsm_numbers_exact h)
+  (call-leaf fsm_numbers_exact_b h)
+  (call-leaf fsm_numbers_reject_a h)
+  (call-leaf fsm_numbers_reject_b h)
   (call-leaf chk (bytes "int64 extremes and >int64 number compile")
       (if (and (>= (call-leaf compile_rel (bytes "{\"type\":\"integer\",\"const\":9223372036854775807}") h) 0)
                (>= (call-leaf compile_rel (bytes "{\"type\":\"integer\",\"const\":-9223372036854775808}") h) 0)

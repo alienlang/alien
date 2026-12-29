@@ -54,7 +54,12 @@
     (let* ((known (by-size (known-leaks) (map))) (want (heap-lines (map-keys known) known nil)) (got (live-lines (s/split-lines out))))
       (cat (extra-lines got want "new:     ") (extra-lines want got "missing: "))))
 
+  ;; The other Linux target than this one.
+  (def- other-target ((target str)) -> str (if (equal target "x86-64-linux") "aarch64-linux" "x86-64-linux"))
+
   ;; Compile the driver and link it as `out` against the production library and the mock driver library in dir td.
+  ;; The objects of the other CPU are only compiled: its IR checks refuse a leaf with too many literals (see schemas.als), which
+  ;; no run on this host would notice.
   (def build-abi-driver! ((alien str) (cc str) (td str) (libs (list str)) (out str)) -> str (!fs !fs-ro !exec)
     (let* ((host (db/host-target))
            (target (if (and (stringp host) (db/driver-target? host)) host (error (cat "the ABI driver needs x86-64 or AArch64 Linux, not " (str host)))))
@@ -64,6 +69,7 @@
                            "retention" "records" "main")))
            (objs (db/compile! alien target text td "serve_abi"))
            (sup (db/support! cc target objs td "serve_abi")))
+      (db/compile! alien (other-target target) text td "serve_abi_other")
       (db/step! "ABI driver link"
                 (append (cons cc (append objs (list sup "-o" out)))
                         (append libs (list (cat "-Wl,-rpath," td) "-lpthread" "-ldl" "-lm"))))

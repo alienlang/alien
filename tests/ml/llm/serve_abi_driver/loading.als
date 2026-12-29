@@ -66,35 +66,9 @@
     (call-leaf release m0)
     (return 0)))
 
-;; Data types, scales, shapes, tied heads, rope_scaling forms, shards and hostile file names.
-(def- checkpoint_variants ((td c-ptr)) -> i64
+;; Forms of rope_scaling, and the inverse frequencies that follow from two of them.
+(def- checkpoint_variants_rope ((td c-ptr)) -> i64
   (let ((m0 i64 (call-leaf mark)))
-    (call-leaf as_mock_set_sm 8 0)
-    (call-leaf as_mock_watch 0x3c00)
-    (call-leaf chk (bytes "F16 checkpoint loads")
-        (if (= (call-leaf expect_ckpt (call-leaf join (bytes "/c_f16a") td) 1 0 256 (call-leaf ck_f16) 1) 0)
-            1 0))
-    (call-leaf chk (bytes "F16 1.0 (0x3C00) is NEVER bit-copied as BF16")
-        (if (= (call-leaf as_mock_watch_hits) 0) 1 0))
-    (call-leaf as_mock_watch 0x3f80)
-    (call-leaf chk (bytes "F16 checkpoint reloads")
-        (if (= (call-leaf expect_ckpt (call-leaf join (bytes "/c_f16b") td) 1 0 256 (call-leaf ck_f16) 1) 0)
-            1 0))
-    (call-leaf chk (bytes "F16 1.0 uploads as BF16 1.0 (0x3C00 -> 0x3F80) for every element")
-        (if (u>= (call-leaf as_mock_watch_hits) 0x8000) 1 0))
-    (call-leaf expect_ckpt (call-leaf join (bytes "/c_awq16") td) 1 1 1024 (call-leaf ck_awq_f16s) 1)
-    (call-leaf expect_ckpt (call-leaf join (bytes "/c_awqbf") td) 1 1 1024 (call-leaf ck_awq_bf16s) 1)
-    (call-leaf expect_ckpt (call-leaf join (bytes "/c_awq32") td) 1 1 1024 0 0)
-    (call-leaf expect_ckpt (call-leaf join (bytes "/c_badsc") td) 1 1 1024
-        (bit-or (call-leaf ck_awq_f16s) (call-leaf ck_bad_scale)) 0)
-    (call-leaf expect_ckpt (call-leaf join (bytes "/c_shape") td) 1 0 256 (call-leaf ck_bad_shape) 0)
-    (call-leaf expect_ckpt (call-leaf join (bytes "/c_over") td) 1 0 256 (call-leaf ck_oversize) 0)
-    (call-leaf expect_ckpt (call-leaf join (bytes "/c_dtype") td) 1 0 256 (call-leaf ck_bad_dtype) 0)
-    (call-leaf expect_ckpt (call-leaf join (bytes "/c_nolm") td) 1 0 256 (call-leaf ck_no_lm) 0)
-    (call-leaf expect_ckpt (call-leaf join (bytes "/c_nolmf") td) 1 0 256
-        (bit-or (call-leaf ck_no_lm) (call-leaf ck_tie_false)) 0)
-    (call-leaf expect_ckpt (call-leaf join (bytes "/c_tied") td) 1 0 256
-        (bit-or (call-leaf ck_no_lm) (call-leaf ck_tie)) 1)
     (call-leaf expect_ckpt (call-leaf join (bytes "/c_ropebad") td) 1 0 256 (call-leaf ck_rope_bad) 0)
     (call-leaf expect_ckpt (call-leaf join (bytes "/c_ropenull") td) 1 0 256 (call-leaf ck_rope_null) 1)
     (call-leaf expect_ckpt (call-leaf join (bytes "/c_ropepart") td) 1 0 256 (call-leaf ck_rope_part) 0)
@@ -105,6 +79,12 @@
     (call-leaf expect_ckpt (call-leaf join (bytes "/c_ropesame") td) 1 0 256 (call-leaf ck_rope_same_type) 1)
     (call-leaf check_inv_freq (call-leaf join (bytes "/c_l3") td) (call-leaf ck_rope_l3) 1)
     (call-leaf check_inv_freq (call-leaf join (bytes "/c_l0") td) 0 0)
+    (call-leaf release m0)
+    (return 0)))
+
+;; Sharded repositories and hostile file names.
+(def- checkpoint_variants_shards ((td c-ptr)) -> i64
+  (let ((m0 i64 (call-leaf mark)))
     (call-leaf chk (bytes "sharded repo loads")
         (if (= (call-leaf expect_ckpt (call-leaf join (bytes "/c_shard") td) 3 0 256 (call-leaf ck_shard) 1) 0)
             1 0))
@@ -136,6 +116,40 @@
     (call-leaf expect_ckpt (call-leaf join (bytes "/c_nul0") td) 1 0 256 (call-leaf ck_nulname) 0)
     (call-leaf chk (bytes "decoded \\u0000 inside a shard name is rejected BEFORE any fopen (no NUL-truncated open)")
         (if (= (call-leaf as_mock_nulprobe) 0) 1 0))
+    (call-leaf release m0)
+    (return 0)))
+
+;; Data types, scales, shapes and tied heads, then the two leaves above.
+(def- checkpoint_variants ((td c-ptr)) -> i64
+  (let ((m0 i64 (call-leaf mark)))
+    (call-leaf as_mock_set_sm 8 0)
+    (call-leaf as_mock_watch 0x3c00)
+    (call-leaf chk (bytes "F16 checkpoint loads")
+        (if (= (call-leaf expect_ckpt (call-leaf join (bytes "/c_f16a") td) 1 0 256 (call-leaf ck_f16) 1) 0)
+            1 0))
+    (call-leaf chk (bytes "F16 1.0 (0x3C00) is NEVER bit-copied as BF16")
+        (if (= (call-leaf as_mock_watch_hits) 0) 1 0))
+    (call-leaf as_mock_watch 0x3f80)
+    (call-leaf chk (bytes "F16 checkpoint reloads")
+        (if (= (call-leaf expect_ckpt (call-leaf join (bytes "/c_f16b") td) 1 0 256 (call-leaf ck_f16) 1) 0)
+            1 0))
+    (call-leaf chk (bytes "F16 1.0 uploads as BF16 1.0 (0x3C00 -> 0x3F80) for every element")
+        (if (u>= (call-leaf as_mock_watch_hits) 0x8000) 1 0))
+    (call-leaf expect_ckpt (call-leaf join (bytes "/c_awq16") td) 1 1 1024 (call-leaf ck_awq_f16s) 1)
+    (call-leaf expect_ckpt (call-leaf join (bytes "/c_awqbf") td) 1 1 1024 (call-leaf ck_awq_bf16s) 1)
+    (call-leaf expect_ckpt (call-leaf join (bytes "/c_awq32") td) 1 1 1024 0 0)
+    (call-leaf expect_ckpt (call-leaf join (bytes "/c_badsc") td) 1 1 1024
+        (bit-or (call-leaf ck_awq_f16s) (call-leaf ck_bad_scale)) 0)
+    (call-leaf expect_ckpt (call-leaf join (bytes "/c_shape") td) 1 0 256 (call-leaf ck_bad_shape) 0)
+    (call-leaf expect_ckpt (call-leaf join (bytes "/c_over") td) 1 0 256 (call-leaf ck_oversize) 0)
+    (call-leaf expect_ckpt (call-leaf join (bytes "/c_dtype") td) 1 0 256 (call-leaf ck_bad_dtype) 0)
+    (call-leaf expect_ckpt (call-leaf join (bytes "/c_nolm") td) 1 0 256 (call-leaf ck_no_lm) 0)
+    (call-leaf expect_ckpt (call-leaf join (bytes "/c_nolmf") td) 1 0 256
+        (bit-or (call-leaf ck_no_lm) (call-leaf ck_tie_false)) 0)
+    (call-leaf expect_ckpt (call-leaf join (bytes "/c_tied") td) 1 0 256
+        (bit-or (call-leaf ck_no_lm) (call-leaf ck_tie)) 1)
+    (call-leaf checkpoint_variants_rope td)
+    (call-leaf checkpoint_variants_shards td)
     (call-leaf release m0)
     (return 0)))
 
