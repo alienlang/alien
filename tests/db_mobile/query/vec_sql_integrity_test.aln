@@ -1,0 +1,75 @@
+;;; Vec and SQL integrity: tokens travel with rows across rebuild and merge, and empty SQL aggregates stay pinned.
+;;; Pure (--caps none --strict-types).
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.engine :as en)
+(import db_mobile.query :as qr)
+(import db_mobile.validate :as val)
+(import db_mobile.vector :as vc)
+(import vector_test_fixtures :only (with-ok range-sidecar range-vec has-token-p insert-range del-vec-range))
+
+;; Build a fixture schema with the supplied column IDs and limits.
+(def- fixture-table ((id i64) (name str) (kind sym) (mode val/SyncGran) (pk-type sym) (ids (vec i64)) (cols (list dbt/ColDef)) (limits (vec val/ColLimit))) -> val/MobileTable
+  (val/make-mobiletable (dbt/make-tableschema id name 1 "id" (cons (dbt/make-coldef "id" pk-type nil "") cols) nil kind)
+                        ids limits mode nil 0))
+
+;; Five-column synced items table with 16 B and 1 KiB text limits.
+(def- mk-tbl5 () -> val/MobileTable
+  (let ((none (val/col-limit-none)))
+    (fixture-table 1 "items" 'cell (val/SyncCell) 'i64 (vec 1 2 3 4 5)
+                   (list (dbt/make-coldef "cat" 'str t "") (dbt/make-coldef "score" 'i64 t "")
+                         (dbt/make-coldef "weight" 'f64 t "") (dbt/make-coldef "wide" 'str t ""))
+                   (vec none (val/col-limit-bytes 16) none none (val/col-limit-bytes 1024)))))
+
+;; Build the empty single-table snapshot used for the empty-table aggregate check.
+(def- items-snap () -> (? en/DbSnap)
+  (with-ok ((cr (en/eng-create (list (mk-tbl5)) 1 2 2 8388608 0 7 "SALT0001")))
+    (en/engine-pub-snap (en/createresult-engine cr))))
+
+;; Common ample budget used by the empty-table aggregate fixture.
+(def- generous () -> qr/QryBudget (qr/make-qrybudget 10000000 10000000 1000))
+
+;; Run an ungrouped aggregate over a table scan.
+(def- scan-agg ((snap en/DbSnap) (sid qr/SnapId) (tid i64) (pred qr/QPred) (ops (list qr/AggOp))
+                (budget qr/QryBudget)) -> (res/Result qr/AggResult qr/QryErr)
+  (qr/qry-exec-agg snap sid tid (qr/AccScan) pred ops budget))
+
+;; Deleting 22 of 80 rows clears the 25% rebuild bar so the rebuild path must run with tokens intact.
+(def- rebuild-tokens-p () -> bool
+  (with-ok ((delta (range-sidecar (vc/MetricCosine) 80)))
+    (let* ((sh (vc/vec-promote-delta delta))
+           (old-id (vc/vec-shard-id (car (vc/vec-sidecar-shards sh))))
+           (over (del-vec-range 8 29 sh))
+           (reb (vc/vec-rebuild-shards over))
+           (new-id (vc/vec-shard-id (car (vc/vec-sidecar-shards reb)))))
+      (and (vc/vec-sidecar-shard-needs-rebuild-p over)
+           (not (vc/vec-sidecar-shard-needs-rebuild-p reb))
+           (not (fx= old-id new-id))
+           (fx= (vc/vec-sidecar-live-count reb) 58)
+           (has-token-p reb 1 1 1) (has-token-p reb 2 2 1) (has-token-p reb 7 7 1)
+           (has-token-p reb 30 30 1) (has-token-p reb 50 50 1) (has-token-p reb 80 80 1)))))
+
+;; Merging two adjacent small shards keeps every token from both sides in one shard.
+(def- merge-tokens-p () -> bool
+  (with-ok ((delta (range-sidecar (vc/MetricCosine) 80)))
+    (let* ((sh (vc/vec-promote-delta delta)))
+      (with-ok ((loaded (insert-range 81 95 sh range-vec)))
+        (let* ((two (vc/vec-promote-delta loaded))
+               (merged (vc/vec-rebuild-shards two)))
+          (and (fx= (vc/vec-sidecar-shard-count merged) 1)
+               (has-token-p merged 5 5 1) (has-token-p merged 40 40 1) (has-token-p merged 81 81 1)
+               (has-token-p merged 88 88 1) (has-token-p merged 95 95 1)))))))
+
+;; Empty-table aggregates pin COUNT to zero and SUM/MIN/MAX to NULL.
+(def- sql-empty-p () -> bool
+  (let ((sid (qr/make-snapid 99 1)) (big (generous))
+        (ops (list (qr/AggCountStar) (qr/AggCountCol 2) (qr/AggSumInt 2) (qr/AggMin 2) (qr/AggMax 2)))
+        (empty (items-snap)))
+    (and (not (null empty))
+         (with-ok ((r (scan-agg empty sid 1 (qr/QPredTrue) ops big)))
+           (equal (qr/aggresult-values r)
+                  (list (dbt/DbInt 0) (dbt/DbInt 0) (dbt/DbNull) (dbt/DbNull) (dbt/DbNull)))))))
+
+(def main () -> i64
+  (cond ((not (rebuild-tokens-p)) 1) ((not (merge-tokens-p)) 2)
+        ((not (sql-empty-p)) 3) (t 0)))
