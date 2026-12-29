@@ -1,0 +1,47 @@
+;;; tests/audio_rt/a64_test_mods/a64_minos.aln -- Mach-O minimum OS encoding, override, and floor checks for a64_test.aln.
+
+(module a64_test_mods.a64_minos
+  (export t-minos-config)
+  (import result :as res)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.obj_macho :as om)
+  (import audio_rt.emit_a64 :as ea)
+  (import audio_rt.manifest :as man)
+  (import audio_rt_test_helpers :only (u32-at))
+  (import compiler.check_helpers :only (bool-cases fields= must-ok))
+  (import a64_test_mods.a64_fixtures :only (macho-plat-p))
+
+  ;; 5. Configurable Mach-O `--minos`: encoding, parser controls, per-platform overrides, and floor rejection.
+  (def t-minos-config () -> bool
+    (let* ((p (kw1/w1-biquad8 t))
+           (mdl "namespace AdspCertificates\ntheorem stub_ok : True := by\n  trivial\nend AdspCertificates\n")
+           (m14 (om/encode-minos 14 0 0)) (m15 (om/encode-minos 15 0 0))
+           (m16 (om/encode-minos 16 0 0)) (m1542 (om/encode-minos 15 4 2))
+           (enc-ok (fields= ((om/MINOS-MACOS-11) 720896) ((om/MINOS-IOS-12) 786432) ((om/MINOS-IOS-14) 917504)
+                            (m15 983040) (m1542 984066)))
+           (pos-ok (bool-cases (lambda ((txt str) (want i64)) -> bool
+                                 (must-ok (om/parse-minos txt) (lambda ((v i64)) -> bool (fx= v want))))
+                     ("11.0" (om/MINOS-MACOS-11)) ("12.0" (om/MINOS-IOS-12)) ("14.0" (om/MINOS-IOS-14))
+                     ("15.0" m15) ("15.4.2" m1542) ("65535.255.255" (om/encode-minos 65535 255 255))))
+           ;; Empty, missing parts, extra parts, overflowed fields, junk, negatives, and leading space all fail.
+           (neg-ok (bool-cases (lambda ((txt str)) -> bool (res/err-p (om/parse-minos txt)))
+                     ("") ("15") ("15.") (".0") ("15.0.") ("15.0.0.1") ("15.256")
+                     ("15.0.256") ("65536.0") ("abc") ("15.-1") (" 15.0")))
+           (ovr-ok (and (bool-cases (lambda ((plat i64) (m i64)) -> bool
+                                      (macho-plat-p (ea/emit-a64-macho-minos p plat m) plat m))
+                          ((om/PLAT-MACOS) m15) ((om/PLAT-IOS) m15) ((om/PLAT-IOSSIM) m1542))
+                        ;; L8: both emitters reject a below-floor minos for every platform.
+                        (bool-cases (lambda ((plat i64) (m i64)) -> bool (res/err-p (ea/emit-a64-macho-minos p plat m)))
+                          ((om/PLAT-MACOS) 0) ((om/PLAT-MACOS) (om/encode-minos 10 15 0))
+                          ((om/PLAT-IOS) (om/encode-minos 1 0 0)) ((om/PLAT-IOS) (om/encode-minos 11 0 0))
+                          ((om/PLAT-IOSSIM) (om/MINOS-IOS-12)))
+                        (bool-cases (lambda ((plat i64) (m i64)) -> bool
+                                      (res/err-p (om/emit-macho64-reloc-minos plat m "" "" 16 nil nil)))
+                          ((om/PLAT-IOS) (om/encode-minos 1 0 0)) ((om/PLAT-IOSSIM) (om/MINOS-IOS-12)))))
+           ;; M8: per-platform bundle overrides, plus the same floor check on the bundle path.
+           (bnd-ok (and (must-ok (man/build-a64-bundle-minos p mdl m14 m16 m15)
+                          (lambda ((b man/A64Bundle)) -> bool
+                            (fields= ((u32-at (man/abundle-macos b) 276) m14) ((u32-at (man/abundle-ios b) 276) m16)
+                                     ((u32-at (man/abundle-iossim b) 276) m15))))
+                        (res/err-p (man/build-a64-bundle-minos p mdl nil nil (om/MINOS-IOS-12))))))
+      (and enc-ok pos-ok neg-ok ovr-ok bnd-ok))))

@@ -1,0 +1,107 @@
+;;; tests/audio_rt/a64_test_mods/a64_frames.aln -- stack frame limits and register allocation regressions for a64_test.aln.
+
+(module a64_test_mods.a64_frames
+  (export t-reject-unfused t-regalloc-regressions)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.obj_macho :as om)
+  (import audio_rt.emit_a64 :as ea)
+  (import compiler.check_helpers :only (bool-cases))
+  (import a64_test_mods.a64_fixtures :only (fstep prog1 st-reg fadd elf-ok))
+
+  ;; Build a chain of `n` right-nested `FAdd`s ending in `leaf`.
+  (def- deep-add ((n i64) (leaf ir/Expr)) -> ir/Expr
+    (if (fx<= n 0) leaf (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (deep-add (fx- n 1) leaf))))
+
+  ;; 2. Negative & boundary controls: unfused profile rejected, exact 4096-byte fused-guard frame accepted,
+  ;;    and >4096-byte stack frame rejected fail-closed!
+  (def t-reject-unfused () -> bool
+    (let* ((pu (kw1/w2-svf16 nil))
+           (fused-leaf (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) (ir/XIn 0) (ir/XF32 0))))
+           ;; 240 FAdds plus the fused leaf take 240 eval slots, or 3840B + 256B = 4096B exactly.
+           (p-fit (prog1 "adsp_fitstk" 16 nil (fstep "n0" 1 (list (ir/SOut 0 (deep-add 240 fused-leaf))))))
+           ;; 266 live locals need at least 241 spill slots, so the frame exceeds 4096B and must fail closed.
+           (p-big (prog1 "adsp_bigstk" 16 nil
+                    (fstep "n0" 1 (append (mk-live-lets 266 nil) (list (ir/SOut 0 (sum-live-lets 266 fused-leaf))))))))
+      (and (res/err-p (ea/emit-a64-elf pu)) (res/err-p (ea/emit-a64-macho pu (om/PLAT-MACOS)))
+           (elf-ok p-fit) (res/err-p (ea/emit-a64-elf p-big)))))
+
+  ;; Build an n-deep right-nested fused scalar select chain to exercise evaluation depth.
+  (def- mk-deep-select ((n i64)) -> ir/Expr
+    (if (fx<= n 0)
+      (ir/XF32 0)
+      (ir/XSelect (ir/TF32) (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XIn 0) (ir/XF32 0)) (ir/XF32 1065353216)
+                  (mk-deep-select (fx- n 1)))))
+
+  ;; Build an n-deep IAdd chain to exercise constant peeling.
+  (def- mk-deep-iadd ((n i64)) -> ir/IExpr
+    (if (fx<= n 0) (ir/IVar "i") (ir/IAdd (mk-deep-iadd (fx- n 1)) (ir/IConst 1))))
+
+  ;; Build `n`-deep right-nested `XFma(XIn 0, 0.5, ...)` Horner chain (regression for XFma depth vs eval order).
+  (def- mk-horner-fma ((n i64) (leaf ir/Expr)) -> ir/Expr
+    (if (fx<= n 0) leaf (ir/XFma (ir/TF32) (ir/XIn 0) (ir/XF32 1056964608) (mk-horner-fma (fx- n 1) leaf))))
+
+  ;; Build `n` live `SLet` locals to force spilled locals at `loc-base`.
+  (def- mk-live-lets ((n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (fx<= n 0) (reverse acc)
+      (mk-live-lets (fx- n 1)
+        (cons (ir/SLet (cat "v" (str n)) (ir/TF32) (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (ir/XF32 1065353216))) acc))))
+
+  ;; Sum `n` live `SLet` locals into `e`.
+  (def- sum-live-lets ((n i64) (e ir/Expr)) -> ir/Expr
+    (if (fx<= n 0) e (sum-live-lets (fx- n 1) (ir/XFBin (ir/FAdd) (ir/TF32) e (ir/XVar (cat "v" (str n)))))))
+
+  ;; Build `n`-deep `IAdd (IMulc -1 ...) (IAdd j 1)` chain (regression for neg-a IExpr depth vs eval order).
+  (def- mk-deep-nega ((n i64)) -> ir/IExpr
+    (if (fx<= n 0) (ir/IVar "i")
+      (ir/IAdd (ir/IMulc -1 (mk-deep-nega (fx- n 1))) (ir/IAdd (ir/IVar "j") (ir/IConst 1)))))
+
+  ;; Regression test: 32-deep select, 30-deep IAdd, 6-deep Horner XFma, 22-local+4-deep XFma, 10-deep neg-a IAdd, and neg IConst.
+  (def t-regalloc-regressions () -> bool
+    (let* ((p-sel (prog1 "adsp_sel32_reg" 64 nil (fstep "sel32" 1 (list (ir/SOut 0 (mk-deep-select 32))))))
+           (arr (lambda ((n i64) (owner str)) -> (list ir/Region) (list (st-reg "arr" (ir/EF32) n owner))))
+           (st-i (fstep "j30" 1
+                   (list (ir/SLet "acc" (ir/TF32) (ir/XF32 0))
+                         (ir/SFor "i" 2
+                           (list (ir/SSet "acc" (fadd (ir/XVar "acc") (ir/XLoad (ir/TF32) "arr" (mk-deep-iadd 30))))))
+                         (ir/SOut 0 (ir/XVar "acc")))))
+           (p-i (prog1 "adsp_j30_reg" 64 (arr 32 "j30") st-i))
+           ;; Pinned SFor region bases and pinned TF32x4 vector constants must emit and audit cleanly.
+           (st-sh (fstep "sh_ap" 1
+                    (list (ir/SLet "acc" (ir/TF32) (ir/XF32 0))
+                          (ir/SFor "i" 2
+                            (list (ir/SSet "acc" (fadd (ir/XVar "acc")
+                                                   (fadd (ir/XLoad (ir/TF32) "arr" (ir/IVar "i"))
+                                                         (ir/XLoad (ir/TF32) "arr" (ir/IAdd (ir/IVar "i") (ir/IConst 2))))))
+                                  (ir/SIf (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XIdx (ir/IVar "i")) (ir/XInt (ir/TI32) 1))
+                                    (list (ir/SLet "j" (ir/TI32) (ir/XInt (ir/TI32) 0))
+                                          (ir/SSet "acc" (fadd (ir/XVar "acc")
+                                                               (ir/XLoad (ir/TF32) "arr" (ir/IClamp 0 31 (ir/IVar "j"))))))
+                                    nil)))
+                          (ir/SOut 0 (ir/XVar "acc")))))
+           (p-sh (prog1 "adsp_sh_ap" 64 (arr 32 "sh_ap") st-sh))
+           (p-fma (prog1 "adsp_fma6_reg" 16 nil (fstep "fma6" 1 (list (ir/SOut 0 (mk-horner-fma 6 (ir/XIn 0)))))))
+           (st-fsp (fstep "f4sp" 1
+                     (append (mk-live-lets 22 nil) (list (ir/SOut 0 (sum-live-lets 22 (mk-horner-fma 4 (ir/XIn 0))))))))
+           (p-fsp (prog1 "adsp_f4sp_reg" 16 nil st-fsp))
+           (st-na (fstep "nega10" 1
+                    (list (ir/SLet "acc" (ir/TI32) (ir/XInt (ir/TI32) 0))
+                          (ir/SFor "i" 2
+                            (list (ir/SFor "j" 2
+                                    (list (ir/SSet "acc" (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "acc")
+                                                                   (ir/XIdx (mk-deep-nega 10))))))))
+                          (ir/SOut 0 (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar "acc"))))))
+           (p-na (prog1 "adsp_nega10_reg" 16 nil st-na))
+           (st-nc (fstep "negc" 1
+                    (list (ir/SLet "acc" (ir/TF32) (ir/XF32 0))
+                          (ir/SFor "i" 4
+                            (list (ir/SSet "acc" (fadd (ir/XVar "acc")
+                                                   (ir/XLoad (ir/TF32) "arr"
+                                                             (ir/IAdd (ir/IAdd (ir/IVar "i") (ir/IConst -1)) (ir/IConst 5)))))))
+                          (ir/SOut 0 (ir/XVar "acc")))))
+           (p-nc (prog1 "adsp_negc_reg" 16 (arr 16 "negc") st-nc)))
+      ;; The Mach-O leg stays between the same ELF legs, so check order doesn't move.
+      (and (bool-cases elf-ok (p-sel) (p-i) (p-sh) (p-fma))
+           (res/ok-p (ea/emit-a64-macho p-fma (om/PLAT-MACOS)))
+           (bool-cases elf-ok (p-fsp) (p-na) (p-nc))))))

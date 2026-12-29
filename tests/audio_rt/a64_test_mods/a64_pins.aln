@@ -1,0 +1,47 @@
+;;; tests/audio_rt/a64_test_mods/a64_pins.aln -- decoder boundary and encoder constant pins for a64_test.aln.
+
+(module a64_test_mods.a64_pins
+  (export test-decoder-boundaries t-a64-enc-pins)
+  (import audio_rt.obj_elf :as oe)
+  (import audio_rt.obj_macho :as om)
+  (import audio_rt.a64_dec :as dec)
+  (import audio_rt.a64_enc :as enc)
+  (import compiler.check_helpers :only (check-cases fields=))
+
+  ;; Pin forbidden register and condition boundaries using literal ARM instruction words.
+  ;; Each rejected word has a neighboring legal control with independently specified decoded fields.
+  (def test-decoder-boundaries () -> i64
+    (if (and
+          (check-cases equal dec/decode-a64-word
+            (3596550720 (dec/AIUnknown 3596550720 "ret forbids x18/x31"))
+            (1409286158 (dec/AIUnknown 1409286158 "b.al/b.nv forbidden"))
+            (1388314627 (dec/AIUnknown 1388314627 "32-bit movz/movk/movn hw > 1"))
+            (184713248 (dec/AIUnknown 184713248 "add/sub reg shift out of range"))
+            (444788768 (dec/AIUnknown 444788768 "csel NV forbidden"))
+            (446687200 (dec/AIUnknown 446687200 "cset AL/NV forbidden"))
+            (505806898 (dec/AIUnknown 505806898 "fp-to-gpr forbids x18")))
+          (check-cases equal dec/decode-a64-word
+            (3596551104 (dec/AIRet 30))
+            (1409286157 (dec/AIBCond 13 0))
+            (1386217475 (dec/AIMovImm 0 0 3 0 1))
+            (184712224 (dec/AIAddSubReg 0 0 0 0 1 2 31))
+            (444784672 (dec/AICsel 0 0 1 2 14))
+            (446683104 (dec/AICset 0 0 12))
+            (505806880 (dec/AIFpToGpr 0 0 1))))
+      0 (error "mutation pin: AArch64 decoder boundaries")))
+
+  ;; Pin encoder constants, forbidden scanner, and header bytes the base suite never checked.
+  (def t-a64-enc-pins () -> bool
+    (and (fields= ((enc/CC-EQ) 0) ((enc/CC-NE) 1) ((enc/CC-CS) 2) ((enc/CC-CC) 3) ((enc/CC-MI) 4)
+                 ((enc/CC-PL) 5) ((enc/CC-VS) 6) ((enc/CC-VC) 7) ((enc/CC-HI) 8) ((enc/CC-LS) 9)
+                 ((enc/CC-GE) 10) ((enc/CC-LT) 11) ((enc/CC-GT) 12) ((enc/CC-LE) 13) ((enc/CC-AL) 14)
+                 ((enc/REG-FP) 29) ((enc/REG-LR) 30) ((enc/REG-ZR) 31) ((enc/REG-SP) 32)
+                 ((oe/SEC-TEXT) 1) ((oe/SEC-RODATA) 2)
+                 ((oe/R-AARCH64-ADR-PREL-PG-HI21) 275) ((oe/R-AARCH64-ADD-ABS-LO12-NC) 277)
+                 ((om/PLAT-MACOS) 1) ((om/PLAT-IOS) 2) ((om/PLAT-IOSSIM) 7)
+                 ((om/MINOS-MACOS-14) (om/encode-minos 14 0 0)) ((om/MINOS-IOS-17) (om/encode-minos 17 0 0)))
+         (null (enc/a64-insn-forbidden-err 3573751839))
+         (not (null (enc/a64-insn-forbidden-err 3556769793)))
+         (not (null (enc/a64-insn-forbidden-err 0)))
+         (not (null (enc/a64-insn-forbidden-err 505432064)))
+         (null (enc/a64-text-forbidden-err (strbuf-to-str (enc/emit-insns! (strbuf-new 4) (list 3573751839))))))))
