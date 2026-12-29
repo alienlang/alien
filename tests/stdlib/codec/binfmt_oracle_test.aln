@@ -24,6 +24,7 @@
 (import pe :as pe)
 (import binfmt :as bf)
 (import sh :as sh)
+(import ml.cabi_harness :only (compiler-command))
 (import str :as s)
 
 ;; ---------------------------------------------------------------------------
@@ -587,22 +588,18 @@
               ((r/None) 0))
             0)))))))
 
-;; Probe whether gcc + assembler + linker accept `-gz=<alg>` on a minimal 1-line C program.
-(def- gcc-supports-gz? ((gcc str) (alg str) (td str)) -> bool (!fs !exec)
-  (let ((psrc (sh/path-join td (cat "probe_" alg ".c")))
-        (pout (sh/path-join td (cat "probe_" alg))))
-    (progn
-      (write-file psrc "int main(void){return 0;}\n")
-      (car (exec-out (list gcc "-g" "-O0" (cat "-gz=" alg) psrc "-o" pout))))))
+;; Do the C compiler, assembler and linker accept `-gz=<alg>`? Probed on the small C program csrc, which they built without it.
+(def- gcc-supports-gz? ((gcc (list str)) (alg str) (csrc str) (td str)) -> bool !exec
+  (car (exec-out (append gcc (list "-g" "-O0" (cat "-gz=" alg) csrc "-o" (sh/path-join td (cat "probe_" alg)))))))
 
 ;; Verify a `gcc -g -gz=<alg>` executable end to end, first requiring .debug_line to really use ELFCOMPRESS_* type ctype.
-;; Only zstd may be skipped, and ONLY when the minimal 1-line C probe fails; once supported, any fixture build failure fails hard.
-(def- verify-compressed-debug ((tools (list str)) (td str) (alg str) (ctype i64) (src str) (out str) (fails (list str))) -> (list str) (!io !fs !exec)
+;; Only zstd may be skipped, and ONLY when the small program csrc fails to build with it; once supported, any fixture build failure fails hard.
+(def- verify-compressed-debug ((gcc (list str)) (tools (list str)) (td str) (csrc str) (alg str) (ctype i64) (src str) (out str) (fails (list str))) -> (list str) (!io !fs !exec)
   (let ((label (cat "gcc-gz-" alg)))
     (cond
-      ((and (fx= ctype 2) (not (gcc-supports-gz? (nth 3 tools) alg td)))
+      ((and (fx= ctype 2) (not (gcc-supports-gz? gcc alg csrc td)))
        (progn (print (cat "[SKIP] " label " check: gcc -gz=" alg " not supported")) fails))
-      ((not (car (exec-out (list (nth 3 tools) "-g" "-O0" (cat "-gz=" alg) src "-o" out))))
+      ((not (car (exec-out (append gcc (list "-g" "-O0" (cat "-gz=" alg) src "-o" out)))))
        (cons (cat label ": gcc -gz=" alg " failed") fails))
       (t
        (verify-sym-addr2line (nth 1 tools) label out "main"
@@ -650,13 +647,14 @@
         (parse-objdump-secs (cdr lines) (cons (list (nth 1 toks) (nth 2 toks) (nth 3 toks) (nth 5 toks)) acc))
         (parse-objdump-secs (cdr lines) acc)))))
 
-;; Try running tool on path, falling back to /usr/local/bin/<name> when /usr/bin/<name> lacks Mach-O BFD support.
-(def- exec-macho-tool ((primary str) (alt str) (args (list str))) -> (pair bool str) (!fs-ro !exec)
-  (let ((r1 (exec-out (cons primary args))))
-    (cond
-      ((car r1) r1)
-      ((and (sh/file-p alt) (sh/exec-p alt)) (exec-out (cons alt args)))
-      (t r1))))
+;; Does this GNU tool read arm64 Mach-O? The option lists its targets. Its failure on an object of ours would not tell, because
+;; the object may be bad.
+(def- macho-tool? ((tool str) (option str)) -> bool (!fs-ro !exec)
+  (and (sh/exec-p tool) (s/contains (cdr (exec-out (list tool option))) "mach-o-arm64")))
+
+;; The first of primary and alt that reads arm64 Mach-O, or nil.
+(def- macho-tool ((primary str) (alt str) (option str)) -> (? str) (!fs-ro !exec)
+  (cond ((macho-tool? primary option) primary) ((macho-tool? alt option) alt) (t nil)))
 
 ;; Verify Mach-O `__TEXT,__const` section header invariants: non-empty, 16-byte aligned, S_REGULAR, and 0 relocs.
 (def- macho-const-sec-ok-p ((mf macho/MachoFile)) -> bool
@@ -707,12 +705,14 @@
                          (cat label ": invalid Mach-O n_sect ordinals or missing __const/__data symbols"))
                        (chk (r/some-p (macho/machofile-build-version mf)) (cat label ": missing LC_BUILD_VERSION"))
                        (chk (fx> (len syms) 10) (cat label ": too few macho syms"))))
-                 (od (exec-macho-tool objdump "/usr/local/bin/objdump" (list "-h" path)))
-                 (nmr (exec-macho-tool nm-bin "/usr/local/bin/nm" (list path))))
-            (if (and (car od) (car nmr))
-              (let* ((od-rows (parse-objdump-secs (s/split-lines (cdr od)) nil))
-                     (f1 (chk (fx= (len secs) (length od-rows))
-                           (cat label ": macho section count " (str (len secs)) " vs " (str (length od-rows))) f0))
+                 (od-tool (macho-tool objdump "/usr/local/bin/objdump" "-i"))
+                 (nm-tool (macho-tool nm-bin "/usr/local/bin/nm" "--help")))
+            (if (and (stringp od-tool) (stringp nm-tool))
+              (let* ((od (exec-out (list od-tool "-h" path)))
+                     (nmr (exec-out (list nm-tool path)))
+                     (od-rows (parse-objdump-secs (s/split-lines (cdr od)) nil))
+                     (f1 (chk (and (car od) (car nmr) (fx= (len secs) (length od-rows)))
+                           (cat label ": objdump or nm failed, or macho section count " (str (len secs)) " vs " (str (length od-rows))) f0))
                      (f2 (if (fx= (len secs) (length od-rows)) (check-macho-secs label secs od-rows 0 f1) f1)))
                 (check-nm-present label (bf/binfmt-symbols doc) (s/split-lines (cdr nmr)) 0 f2))
               (progn
@@ -883,24 +883,29 @@
 (def- sample-aln-src () -> str
   "(def sum-to ((n i64)) -> i64\n  (if (fx<= n 1) 1 (fx+ n (sum-to (fx- n 1)))))\n(def main () -> i64\n  (sum-to 12))\n")
 
-;; Sample C source compiled with gcc -gdwarf-4 and gcc -g (DWARF 5).
+;; The only C of this suite, and none of it is test logic: what the host's C compiler makes of it is under test. gcc -gdwarf-4 and
+;; gcc -g (DWARF 5) write line tables that no other compiler here writes, with the file and directory entries of a system header.
 (def- sample-c-src () -> str
-  "#include <stdio.h>\nint fib(int n) {\n  if (n <= 1) return n;\n  return fib(n - 1) + fib(n - 2);\n}\nint main(void) {\n  printf(\"%d\\n\", fib(8));\n  return 0;\n}\n")
+  (cat "#include <stdio.h>\n" (fib-c-src) (main-c-src)))
+(def- fib-c-src () -> str
+  "int fib(int n) {\n  if (n <= 1) return n;\n  return fib(n - 1) + fib(n - 2);\n}\n")
+(def- main-c-src () -> str
+  "int main(void) {\n  printf(\"%d\\n\", fib(8));\n  return 0;\n}\n")
 
-;; C source with n functions, large enough that every -gz algorithm shrinks (and so really compresses) .debug_line.
+;; The sample with n - 1 renamed copies of fib (f2, f3, ...) in front of it, large enough that every -gz algorithm shrinks, and so really
+;; compresses, .debug_line. 0 to 3 blank lines between them vary the line steps.
 (def- large-c-src ((n i64) (acc (list str))) -> str
-  (if (fx= n 0)
-    (string-join (reverse (cons "int main(void) { return f1(1) & 1; }\n" acc)) "")
-    (large-c-src (fx- n 1)
-      (cons (cat "int f" (str n) "(int x) {\n  int y = x * " (str n) ";\n  if (y > 7)\n    y -= 3;\n\n  return y;\n}\n") acc))))
+  (if (fx= n 1)
+    (string-join (cons "#include <stdio.h>\n" (reverse (cons (cat (fib-c-src) (main-c-src)) acc))) "")
+    (large-c-src (fx- n 1) (cons (cat (s/replace-all (fib-c-src) "fib" (cat "f" (str n))) (sub "\n\n\n" 0 (fxmod n 4))) acc))))
 
 ;; Run the full differential oracle across all real binaries.
-(def main () -> str (!io !fs !exec)
+(def main () -> str (!io !fs !fs-ro !exec !try)
   (let ((readelf (sh/which "readelf"))
         (nm-bin (sh/which "nm"))
         (addr2line (sh/which "addr2line"))
         (objdump (sh/which "objdump"))
-        (gcc (sh/which "gcc"))
+        (gcc (compiler-command "CC" (list "gcc" "cc" "clang")))
         (alien "build/alien"))
     (cond
       ((or (null readelf) (null nm-bin) (null addr2line) (null objdump))
@@ -934,11 +939,12 @@
                   (b3 (exec-out (list alien "-g" "--target" "aarch64-linux" "--file" aln-p "--bin" a64-elf)))
                   (b4 (exec-out (list alien "--target" "aarch64-apple-darwin" "--file" aln-p "--out-obj" dar-obj)))
                   (b5 (exec-out (list alien "--target" "x86-64-pc-windows-msvc" "--file" aln-p "--out-obj" win-obj)))
-                  (gcc-ok (if (not (null gcc)) (car (exec-out (list gcc "-O0" c-p "-o" c-probe))) nil))
-                  (bg4 (if (and gcc-ok (not (null gcc))) (exec-out (list gcc "-gdwarf-4" "-O0" c-p "-o" c-g4)) (cons nil "")))
-                  (bg5 (if (and gcc-ok (not (null gcc))) (exec-out (list gcc "-g" "-O0" c-p "-o" c-g5)) (cons nil "")))
+                  (gcc-ok (and (not (null gcc)) (car (exec-out (append gcc (list "-O0" c-p "-o" c-probe))))))
+                  (bg4 (if gcc-ok (exec-out (append gcc (list "-gdwarf-4" "-O0" c-p "-o" c-g4))) (cons nil "")))
+                  (bg5 (if gcc-ok (exec-out (append gcc (list "-g" "-O0" c-p "-o" c-g5))) (cons nil "")))
                   (f0 (chk (and (car b1) (car b2) (car b3) (car b4) (car b5)) "build sample binaries failed"
-                        (check-format-fixtures nil)))
+                        (chk (or gcc-ok (null (sh/getenv "CC"))) "the compiler that CC names can't build a C program"
+                          (check-format-fixtures nil))))
                   (f1 (verify-elf-binary readelf "alien-compiler" "build/alien-compiler" f0))
                   (f2 (verify-elf-binary readelf "alien" "build/alien" f1))
                   (f3 (verify-elf-binary readelf "alien-g-elf" g-elf f2))
@@ -953,21 +959,23 @@
                   (f10 (if (sh/file-p "/bin/sh")
                          (verify-elf-binary readelf "/bin/sh" "/bin/sh" f9) f9))
                   (f11 (cond
-                         ((not gcc-ok) (progn (print "[SKIP] gcc -gdwarf-4 check: gcc not available") f10))
+                         ((and (not gcc-ok) (null (sh/getenv "CC"))) (progn (print "[SKIP] gcc -gdwarf-4 check: gcc not available") f10))
+                          ((not gcc-ok) f10)
                          ((not (car bg4)) (chk nil "gcc-dwarf4: build failed" f10))
                          (t (verify-debug-binary addr2line nm-bin "gcc-dwarf4" c-g4
                               (verify-elf-binary readelf "gcc-dwarf4" c-g4 f10)))))
                   (f12 (cond
-                         ((not gcc-ok) (progn (print "[SKIP] gcc -g (DWARF5) check: gcc not available") f11))
+                         ((and (not gcc-ok) (null (sh/getenv "CC"))) (progn (print "[SKIP] gcc -g (DWARF5) check: gcc not available") f11))
+                          ((not gcc-ok) f11)
                          ((not (car bg5)) (chk nil "gcc-dwarf5: build failed" f11))
                          (t (verify-debug-binary addr2line nm-bin "gcc-dwarf5" c-g5
                               (verify-elf-binary readelf "gcc-dwarf5" c-g5 f11)))))
-                  (f13 (if (or (null gcc) (not gcc-ok))
+                  (f13 (if (not gcc-ok)
                          f12
-                         (let ((tools (list readelf addr2line nm-bin gcc)))
+                         (let ((tools (list readelf addr2line nm-bin)))
                            (->> f12
-                             (verify-compressed-debug tools td "zlib" 1 big-p (sh/path-join td "big_zlib"))
-                             (verify-compressed-debug tools td "zstd" 2 big-p (sh/path-join td "big_zstd"))))))
+                             (verify-compressed-debug gcc tools td c-p "zlib" 1 big-p (sh/path-join td "big_zlib"))
+                             (verify-compressed-debug gcc tools td c-p "zstd" 2 big-p (sh/path-join td "big_zstd"))))))
                   ;; Distro Go builds keep compressed DWARF; upstream Go releases ship gofmt with no .debug_line at all.
                   (f14 (cond
                          ((not (sh/file-p "/usr/bin/gofmt")) f13)
