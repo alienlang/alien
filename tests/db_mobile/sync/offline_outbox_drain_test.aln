@@ -84,19 +84,34 @@
            "offline-outbox: corrupt frame: inconsistent checkpoint")
          (corrupt-is (cat fw (f/ok (adml/adml-frame-encode "ADML0001" 5 1 blh)))
            "offline-outbox: corrupt frame: invalid checkpoint clock"))))
-;; Seen validation: an empty id pairs with a valid seen control.
+;; Encode checkpoint records with a valid frame header and CRC.
+(def- checkpoint-wal ((body str)) -> str
+  (let ((op (adml/ADML-OP-CHECKPOINT-MARKER)))
+    (cat (f/wal (f/fresh)) (f/ok (adml/adml-frame-encode "ADML0001" op 1 body)))))
+;; Seal watermarks and merge counts must reject negatives below the missing-field default.
+(def- seal-frontiers () -> bool
+  (let ((seal (lambda ((q i64) (m i64)) -> str
+                (cat "{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":" (str q) ",\"m\":" (str m)
+                     ",\"a\":0,\"p\":0,\"l\":0,\"c\":0}")))
+        (want "offline-outbox: corrupt frame: inconsistent checkpoint"))
+    (and (f/ok? (mo/mo-recover-from-wal "d" 1 "ADML0001" (checkpoint-wal (seal 0 0))))
+         (corrupt-is (checkpoint-wal (seal -2 0)) want)
+         (corrupt-is (checkpoint-wal (seal 0 -2)) want))))
+;; Seen IDs must be nonempty and distinct.
 (def- seen () -> bool
-  (let* ((fw (f/wal (f/fresh)))
-         (good (cat "{\"t\":\"seen\",\"id\":\"one\"}\n"
-               "{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":0,\"m\":0,"
-               "\"a\":1,\"p\":0,\"l\":0,\"c\":0}"))
-         (bad (cat "{\"t\":\"seen\",\"id\":\"\"}\n"
-              "{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":0,\"m\":0,"
-              "\"a\":1,\"p\":0,\"l\":0,\"c\":0}")))
+  (let ((one "{\"t\":\"seen\",\"id\":\"one\"}\n")
+        (two "{\"t\":\"seen\",\"id\":\"two\"}\n")
+        (empty "{\"t\":\"seen\",\"id\":\"\"}\n")
+        (seal "{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":0,\"m\":0,\"a\":")
+        (counts ",\"p\":0,\"l\":0,\"c\":0}")
+        (want "offline-outbox: corrupt frame: invalid retry history"))
     (and (f/ok? (mo/mo-recover-from-wal "d" 1 "ADML0001"
-             (cat fw (f/ok (adml/adml-frame-encode "ADML0001" 5 1 good)))))
-         (corrupt-is (cat fw (f/ok (adml/adml-frame-encode "ADML0001" 5 1 bad)))
-           "offline-outbox: corrupt frame: invalid retry history"))))
+                   (checkpoint-wal (cat one seal "1" counts))))
+         (corrupt-is (checkpoint-wal (cat empty seal "1" counts)) want)
+         (f/ok? (mo/mo-recover-from-wal "d" 1 "ADML0001"
+                   (checkpoint-wal (cat one two seal "2" counts))))
+         ;; The seal counts distinct IDs so it cannot mask a missing duplicate check.
+         (corrupt-is (checkpoint-wal (cat one one seal "1" counts)) want))))
 ;; Init replica: negative pairs with valid 1 and 2.
 (def- replica () -> bool
   (and (f/ok? (mo/mo-init "d" 1 "ADML0001"))
@@ -109,12 +124,16 @@
     (and (f/ok? (mo/mo-merge-remote-lww st "k" (ver 1 1) "v" 1 1))
          (merge-is "offline-outbox: bad arg: invalid remote register"
                    (mo/mo-merge-remote-lww st "k" (ver 1 -1) "v" 1 1)))))
-;; Recovery frontier: negative pairs with 1 control.
+;; Recovery rejects out-of-range needed LSNs and nonpositive client sequence floors.
 (def- frontier () -> bool
-  (let ((fw (f/wal (f/fresh))))
-    (and (f/ok? (mo/mo-recover-from-wal-at "d" 1 "ADML0001" fw 0 1))
-         (recover-is "offline-outbox: bad arg: invalid recovery frontier"
-                     (mo/mo-recover-from-wal-at "d" 1 "ADML0001" fw 0 -1)))))
+  (let* ((fw (f/wal (f/fresh)))
+         (recover (lambda ((needed i64) (floor i64)) -> (res/Result f/St mo/MoErr)
+                    (mo/mo-recover-from-wal-at "d" 1 "ADML0001" fw needed floor)))
+         (want "offline-outbox: bad arg: invalid recovery frontier"))
+    (and (f/ok? (recover 0 1))
+         (recover-is want (recover 0 -1))
+         (recover-is want (recover -2 1))
+         (recover-is want (recover 65538 1)))))
 ;; Replayed ack: a pending id must leave the queue under replay.
 (def- replay () -> bool
   (let* ((st (f/push (f/fresh) "one"))
@@ -138,5 +157,5 @@
          (fx= (mo/mo-get-max (f/again rem) "k" 0) 5))))
 ;; The runner checks the printed result, not just the process exit code.
 (def main () -> i64
-  (if (and (reserve) (card) (seen) (replica) (remote) (frontier)
+  (if (and (reserve) (card) (seal-frontiers) (seen) (replica) (remote) (frontier)
            (replay) (max-tag)) 0 1))
