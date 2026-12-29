@@ -69,7 +69,7 @@
 (def- apic-p ((root str)) -> bool (s/starts-with root "alienpic_"))
 
 ;; Compile the same typed entries as the shipping targets. Extra leaves are only for the projection.
-(def- native ((label str) (target str) (out str) (dir str) (shared str) (entry str) (extra (list str))) -> Job !exec
+(def- native ((label str) (target str) (out str) (dir str) (shared str) (entry str) (extra (list str))) -> Job
   (job label 180 (append (list "env" (cat "IOS_APP_SHARED=" shared) "build/alien-run" "--lib-dir" "lib" (cat (sdk-dir) "/build_app.aln")
                                "build/alien" target out dir entry) extra)))
 
@@ -113,7 +113,7 @@
         (t (cat sdk "/" root ".als"))))
 
 ;; Compiles each app entry, and the hosted objects beside it. The benchmark's entry is hosted.
-(def- compile-jobs ((as (list App))) -> (list Job) !exec
+(def- compile-jobs ((as (list App))) -> (list Job)
   (if (null as) nil
     (let* ((a (car as)) (root (App-root a)) (dir (App-dir a)) (target "x86-64-linux") (label (cat (App-label a) " compile"))
            (has-projection (equal root "sim_projection")) (probe (equal root "sdk_probe")) (out (cat (App-exe a) ".o")))
@@ -792,7 +792,7 @@
     (if (s/contains source named) (s/replace-all source named "(return 0)") (error "sdk_symbols.als does not name the UIKit host"))))
 
 ;; Compiles of the SDK and AlienPic app roots, the AlienPic module, the C symbols and a stand-in for AMUIKitHost.m.
-(def- ios-jobs ((p Ios)) -> (list Job) !exec
+(def- ios-jobs ((p Ios)) -> (list Job)
   (let* ((target (Ios-target p)) (flags (ios-flags target)) (o (lambda ((n str)) -> str (cat (Ios-dir p) "/" n)))
          (leaf (lambda ((n str) (more (list str)) (file str)) -> Job
                  (alien (cat target " " file) (append (list "--alien-s" "--allow-extern-c" "-O2") (append more (append flags (list "--file" file "--out-obj" (o n))))))))

@@ -11,7 +11,7 @@
 - **State:** complete. `AMUIKitHost.m` is a shell of 64 lines. On Linux the host passes with a fault at every message and allocation, and whole
   pages and five apps give the same text as the Objective-C host. In real UIKit, iPhone 17 Pro simulator, iOS 26.2, the view trees of the five apps
   are the same too, also after taps. No physical device yet.
-- **It needs the Alien-S C ABI of `9d8c34e153` (S3-1a)**, for typed function pointers and `extern-c`.
+- **It needs the Alien-S C ABI of `9d8c34e153` (S3-1a)**, for typed function pointers and `extern-c`. The host also needs C functions that return a struct of more than 16 bytes (for example `CGRect` and `CGAffineTransform` results), which the code reads through `NSInvocation` rather than a return register.
 - **Safety is the price.** Hosted code logs a mistake and goes on. A trap in `.als` ends the user's app. Hence the rules below.
 
 ## Files
