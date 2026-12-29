@@ -1,0 +1,62 @@
+;;; cuBLAS entry points with 18 to 23 parameters, for the plan trace driver. An Alien callback takes at most 16, so these
+;;; receive the tail as pairs of stack words: once the integer registers are taken, the System V x86-64 and the AAPCS64 Linux
+;;; conventions both put a 16-byte integer struct in the next two stack words, where the scalars of the real prototype are.
+;;; Apple packs small stack arguments, so the test skips Darwin.
+;;;
+;;; The cuBLAS handle is the driver's state block. Word 0 counts driver calls, word 1 names the one to fail and word 2 counts
+;;; the records from word 3 on. A record is the entry point's number and its parameters without the handle, 24 words in all.
+;;; The driver moves the records to the trace in order.
+
+;; Address of a new record for entry point kind. The driver refuses a trace with more records than there is room for.
+(def- new-record! ((h int) (kind i64)) -> int !ffi
+  (let* ((k (ffi-read-u32 h 16)) (r (ffi-ptr-add h (fx+ 24 (fx* (fxand k 63) 192)))))
+    (ffi-write-i32 h 16 (fx+ k 1))
+    (ffi-write-i64 r 0 kind)
+    r))
+
+;; Counts a driver call. The status is 700 for the one to fail and else 0.
+(def- step! ((h int)) -> i64 !ffi
+  (let ((n (fx+ (ffi-read-u32 h 0) 1)))
+    (ffi-write-i32 h 0 n)
+    (if (fx= n (ffi-read-u32 h 8)) 700 0)))
+
+;; Copies the pair of stack words at p to words i and i + 1 of record r.
+(def- pair! ((r int) (i i64) (p int)) -> i64 !ffi
+  (progn (ffi-write-ptr r (fx* i 8) (ffi-read-ptr p 0)) (ffi-write-ptr r (fx+ (fx* i 8) 8) (ffi-read-ptr p 8)) 0))
+
+;; Stores the seven parameters after the handle and the next five pairs.
+(def- head! ((r int) (a int) (b int) (c int) (d int) (e int) (f int) (g int) (p int) (q int) (s int) (u int) (v int)) -> i64 !ffi
+  (progn (ffi-write-ptr r 8 a) (ffi-write-ptr r 16 b) (ffi-write-ptr r 24 c) (ffi-write-ptr r 32 d) (ffi-write-ptr r 40 e)
+         (ffi-write-ptr r 48 f) (ffi-write-ptr r 56 g)
+         (pair! r 8 p) (pair! r 10 q) (pair! r 12 s) (pair! r 14 u) (pair! r 16 v)))
+
+;; cublasSgemmStridedBatched: 18 parameters.
+(def- sgemm-batched ((h int) (a int) (b int) (c int) (d int) (e int) (f int) (g int) (p int) (q int) (s int) (u int) (v int))
+    -> i64 !ffi
+  (progn (head! (new-record! h 0) a b c d e f g p q s u v) (step! h)))
+
+;; cublasGemmEx: 19.
+(def- gemm-ex ((h int) (a int) (b int) (c int) (d int) (e int) (f int) (g int) (p int) (q int) (s int) (u int) (v int) (z int))
+    -> i64 !ffi
+  (let ((r (new-record! h 1))) (head! r a b c d e f g p q s u v) (ffi-write-ptr r 144 z) (step! h)))
+
+;; cublasGemmStridedBatchedEx: 23. The factor alpha at f may be gone once the call returns, so the record has its bits.
+(def- batched-ex
+  ((h int) (a int) (b int) (c int) (d int) (e int) (f int) (g int) (p int) (q int) (s int) (u int) (v int) (w int) (x int)
+                  (z int)) -> i64 !ffi
+  (let ((r (new-record! h 2)))
+    (head! r a b c d e (ffi-read-u32 f 0) g p q s u v) (pair! r 18 w) (pair! r 20 x) (ffi-write-ptr r 176 z) (step! h)))
+
+;; Parameters of type ty named by names, before rest.
+(def- typed ((names (list any)) (ty any) (rest (list any))) -> (list any)
+  (if (null names) rest (cons (list (car names) ty) (typed (cdr names) ty rest))))
+
+;; Exports fn as sym with the handle, seven words, the pairs named and the last words named.
+(defmacro export-wide (sym fn pairs last)
+  (list 'export-c sym fn
+        (cons '(h c-ptr) (typed '(a b c d e f g) 'u64 (typed pairs '(c-struct (lo u64) (hi u64)) (typed last 'u64 nil))))
+        '-> 'i32))
+
+(export-wide "wide_sgemm_batched" sgemm-batched (p q s u v) ())
+(export-wide "wide_gemm_ex" gemm-ex (p q s u v) (z))
+(export-wide "wide_batched_ex" batched-ex (p q s u v w x) (z))

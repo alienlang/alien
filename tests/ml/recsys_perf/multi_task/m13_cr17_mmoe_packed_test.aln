@@ -6,6 +6,8 @@
 ;;;   * Fail-closed config / dtype / arch / missing-ref / compile! checks for packed APIs.
 ;;;   * ptxas -v: all 39 packed PTX kernels (14 families) have 0 stack, 0 spill, 0 warnings across
 ;;;     sm_80/86/90/100 using native sm_80 and sm_90 PTX emitters.
+;;;   * The 41 single-kernel probes of Gate 2 on a stand-in libcuda, call for call against the C probes that they replaced, with
+;;;     planted faults and Valgrind Memcheck (w49_pure_drivers/).
 ;;; Gate 2 (live CUDA; [SKIP] when CUDA_VISIBLE_DEVICES="" unless ALIEN_ML_REQUIRE_CUDA=1):
 ;;;   * Parity of packed infer, serve, and train plans vs baseline fused plans across MMoE (E_t=0)
 ;;;     & PLE (E_s>=1, E_t>=1), BCE & MSE, f32/bf16/f16, odd/aligned/small/limit/multi-CTA shapes,
@@ -30,6 +32,7 @@
 (import ml_common_helpers :as mh)
 (import ml_recsys_perf_math_pure_helpers :only (rel-l2-f32))
 (import ml_recsys_perf_pure_helpers :only (abs64 nan-p))
+(import multi_task.w49_pure_drivers.mmoe_probes :as probes)
 
 ;; Aborts the test with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -587,532 +590,6 @@
     (test-nan-in-x-cfg! sess (cat "nan-in-x-mmoe-" (str dt)) (ple/make-mmoeplecfg dt 'bce 8 16 vd 8 2 3 0))
     t))
 
-;; C source for standalone CUDA driver probe testing unmodified packed PTX:
-;;   * +esz (+2B 16-bit / +4B f32) misaligned pointer scalar fallback == 128-bit vector path (memcmp 0)
-;;   * +1B misaligned pointer (f32 & bf16) and +2B misaligned pointer (f32) -> 719 trap.
-(def- packed-align-probe-c-src () -> str
-  (string-join
-    '("#include <dlfcn.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "typedef int CUresult; typedef int CUdevice; typedef void* CUcontext;"
-      "typedef void* CUmodule; typedef void* CUfunction; typedef uint64_t CUdeviceptr;"
-      "static char* read_all(const char* p){FILE* f=fopen(p,\"rb\");if(!f)return 0;"
-      "  fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);"
-      "  char* b=(char*)malloc((size_t)n+1);if(!b){fclose(f);return 0;}"
-      "  if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return 0;}"
-      "  b[n]=0;fclose(f);return b;}"
-      "static void fill_buf(uint8_t* h,size_t n,int esz,int s){"
-      "  for(size_t i=0;i<n;i++){if(esz==4){float v=0.1f*(float)((i+s)%11)-0.4f;memcpy(h+i*4,&v,4);}"
-      "  else{uint16_t v=(uint16_t)(0x3C00+((i+s)%7));memcpy(h+i*2,&v,2);}}}"
-      "int main(int argc,char** argv){"
-      "  if(argc<5)return 2;"
-      "  void* lib=dlopen(\"libcuda.so.1\",RTLD_LAZY);if(!lib)return 3;"
-      "  CUresult(*cuInit)(unsigned)=dlsym(lib,\"cuInit\");"
-      "  CUresult(*cuDeviceGet)(CUdevice*,int)=dlsym(lib,\"cuDeviceGet\");"
-      "  CUresult(*cuCtxCreate)(CUcontext*,unsigned,CUdevice)=dlsym(lib,\"cuCtxCreate_v2\");"
-      "  CUresult(*cuCtxDestroy)(CUcontext)=dlsym(lib,\"cuCtxDestroy_v2\");"
-      "  CUresult(*cuModuleLoadData)(CUmodule*,const void*)=dlsym(lib,\"cuModuleLoadData\");"
-      "  CUresult(*cuModuleGetFunction)(CUfunction*,CUmodule,const char*)=dlsym(lib,\"cuModuleGetFunction\");"
-      "  CUresult(*cuMemAlloc)(CUdeviceptr*,size_t)=dlsym(lib,\"cuMemAlloc_v2\");"
-      "  CUresult(*cuMemcpyHtoD)(CUdeviceptr,const void*,size_t)=dlsym(lib,\"cuMemcpyHtoD_v2\");"
-      "  CUresult(*cuMemcpyDtoH)(void*,CUdeviceptr,size_t)=dlsym(lib,\"cuMemcpyDtoH_v2\");"
-      "  CUresult(*cuLaunchKernel)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)=dlsym(lib,\"cuLaunchKernel\");"
-      "  CUresult(*cuCtxSync)(void)=dlsym(lib,\"cuCtxSynchronize\");"
-      "  if(cuInit(0))return 4; CUdevice dev=0; if(cuDeviceGet(&dev,0))return 5;"
-      "  char* ptx=read_all(argv[1]); if(!ptx)return 6;"
-      "  const char* fn_nm=argv[2]; int esz=atoi(argv[3]); int bad_off=atoi(argv[4]);"
-      "  uint64_t off=(argc>5)?(uint64_t)atoi(argv[5]):(uint64_t)esz;"
-      "  int mmoe4=(argc>6)?atoi(argv[6]):0;"
-      "  uint32_t B=8,D=16,T=2,Es=(mmoe4?5u:2u),Et=(mmoe4?0u:1u),Ek=Es+Et,Etot=Es+T*Et;"
-      "  uint64_t lgl=(uint64_t)B*T*Ek, leo=(uint64_t)B*Etot*D, ly=(uint64_t)T*B*D;"
-      "  CUcontext ctx=0; if(cuCtxCreate(&ctx,0,dev))return 7;"
-      "  CUmodule mod=0; CUfunction fn=0;"
-      "  if(cuModuleLoadData(&mod,ptx)||cuModuleGetFunction(&fn,mod,fn_nm))return 8;"
-      "  CUdeviceptr dgl=0,deo=0,dy1=0,dy2=0,dpr=0;"
-      "  if(cuMemAlloc(&dgl,lgl*esz+64)||cuMemAlloc(&deo,leo*esz+64)||cuMemAlloc(&dy1,ly*esz+64)||cuMemAlloc(&dy2,ly*esz+64)||cuMemAlloc(&dpr,lgl*4+64))return 9;"
-      "  uint8_t* hgl=(uint8_t*)calloc(lgl*esz+64,1); uint8_t* heo=(uint8_t*)calloc(leo*esz+64,1);"
-      "  fill_buf(hgl,lgl,esz,1); fill_buf(heo,leo,esz,3);"
-      "  cuMemcpyHtoD(dgl,hgl,lgl*esz); cuMemcpyHtoD(deo,heo,leo*esz);"
-      "  uint64_t pgl=dgl, peo=deo, py=dy1, ppr=dpr;"
-      "  void* args1[13]={&pgl,&lgl,&peo,&leo,&py,&ly,&ppr,&lgl,&B,&D,&T,&Es,&Et};"
-      "  if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,args1,0)||cuCtxSync())return 10;"
-      "  uint8_t* o1=(uint8_t*)calloc(ly*esz,1); cuMemcpyDtoH(o1,dy1,ly*esz);"
-      "  cuMemcpyHtoD(dgl+off,hgl,lgl*esz); cuMemcpyHtoD(deo+off,heo,leo*esz);"
-      "  pgl=dgl+off; peo=deo+off; py=dy2+off; ppr=dpr;"
-      "  void* args2[13]={&pgl,&lgl,&peo,&leo,&py,&ly,&ppr,&lgl,&B,&D,&T,&Es,&Et};"
-      "  if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,args2,0)||cuCtxSync())return 11;"
-      "  uint8_t* o2=(uint8_t*)calloc(ly*esz,1); cuMemcpyDtoH(o2,dy2+off,ly*esz);"
-      "  if(memcmp(o1,o2,ly*esz)!=0)return 12;"
-      "  pgl=dgl; peo=deo+(uint64_t)bad_off; py=dy1; ppr=dpr;"
-      "  void* args3[13]={&pgl,&lgl,&peo,&leo,&py,&ly,&ppr,&lgl,&B,&D,&T,&Es,&Et};"
-      "  unsigned bdim=(bad_off==0)?128u:256u;"
-      "  CUresult r1=cuLaunchKernel(fn,1,1,1,bdim,1,1,0,0,args3,0);"
-      "  CUresult r2=r1?r1:cuCtxSync(); cuCtxDestroy(ctx);"
-      "  if(r2!=719){fprintf(stderr,\"expected 719, got %d\\n\",r2);return 13;}"
-      "  return 0;}" "")
-    "\n"))
-
-;; C source for standalone CUDA driver probe testing unmodified mmoe-gate-combine-bwd-fused PTX:
-;;   * +esz (+2B 16-bit / +4B f32) misaligned pointer scalar fallback == 128-bit vector path
-;;     (exact memcmp on d_expert_out; ULP-level tolerance on d_gate_logits reduction)
-;;   * +1B misaligned pointer (f32 & bf16) and +2B misaligned pointer (f32) -> 719 trap.
-(def- bwd-fused-align-probe-c-src () -> str
-  (string-join
-    '("#include <dlfcn.h>"
-      "#include <math.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "typedef int CUresult; typedef int CUdevice; typedef void* CUcontext;"
-      "typedef void* CUmodule; typedef void* CUfunction; typedef uint64_t CUdeviceptr;"
-      "static char* read_all(const char* p){FILE* f=fopen(p,\"rb\");if(!f)return 0;"
-      "  fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);"
-      "  char* b=(char*)malloc((size_t)n+1);if(!b){fclose(f);return 0;}"
-      "  if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return 0;}"
-      "  b[n]=0;fclose(f);return b;}"
-      "static float bf16_to_f32(uint16_t h){uint32_t u=((uint32_t)h)<<16;float v;memcpy(&v,&u,4);return v;}"
-      "static uint16_t f32_to_bf16(float f){uint32_t u;memcpy(&u,&f,4);return (uint16_t)(u>>16);}"
-      "static void fill_buf(uint8_t* h,size_t n,int esz,int s){"
-      "  for(size_t i=0;i<n;i++){float v=0.1f*(float)((i+s)%11)-0.4f;"
-      "  if(esz==4){memcpy(h+i*4,&v,4);}else{uint16_t b=f32_to_bf16(v);memcpy(h+i*2,&b,2);}}}"
-      "static float read_elem(const uint8_t* h,size_t i,int esz){"
-      "  if(esz==4){float v;memcpy(&v,h+i*4,4);return v;}"
-      "  uint16_t b;memcpy(&b,h+i*2,2);return bf16_to_f32(b);}"
-      "int main(int argc,char** argv){"
-      "  if(argc<5)return 2;"
-      "  void* lib=dlopen(\"libcuda.so.1\",RTLD_LAZY);if(!lib)return 3;"
-      "  CUresult(*cuInit)(unsigned)=dlsym(lib,\"cuInit\");"
-      "  CUresult(*cuDeviceGet)(CUdevice*,int)=dlsym(lib,\"cuDeviceGet\");"
-      "  CUresult(*cuCtxCreate)(CUcontext*,unsigned,CUdevice)=dlsym(lib,\"cuCtxCreate_v2\");"
-      "  CUresult(*cuCtxDestroy)(CUcontext)=dlsym(lib,\"cuCtxDestroy_v2\");"
-      "  CUresult(*cuModuleLoadData)(CUmodule*,const void*)=dlsym(lib,\"cuModuleLoadData\");"
-      "  CUresult(*cuModuleGetFunction)(CUfunction*,CUmodule,const char*)=dlsym(lib,\"cuModuleGetFunction\");"
-      "  CUresult(*cuMemAlloc)(CUdeviceptr*,size_t)=dlsym(lib,\"cuMemAlloc_v2\");"
-      "  CUresult(*cuMemcpyHtoD)(CUdeviceptr,const void*,size_t)=dlsym(lib,\"cuMemcpyHtoD_v2\");"
-      "  CUresult(*cuMemcpyDtoH)(void*,CUdeviceptr,size_t)=dlsym(lib,\"cuMemcpyDtoH_v2\");"
-      "  CUresult(*cuLaunchKernel)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)=dlsym(lib,\"cuLaunchKernel\");"
-      "  CUresult(*cuCtxSync)(void)=dlsym(lib,\"cuCtxSynchronize\");"
-      "  if(cuInit(0))return 4; CUdevice dev=0; if(cuDeviceGet(&dev,0))return 5;"
-      "  char* ptx=read_all(argv[1]); if(!ptx)return 6;"
-      "  const char* fn_nm=argv[2]; int esz=atoi(argv[3]); int bad_off=atoi(argv[4]);"
-      "  uint32_t B=8,D=(esz==4?128u:256u),T=2,Es=3;"
-      "  uint64_t ldy=(uint64_t)T*B*D, lex=(uint64_t)B*Es*D, lpr=(uint64_t)B*T*Es;"
-      "  CUcontext ctx=0; if(cuCtxCreate(&ctx,0,dev))return 7;"
-      "  CUmodule mod=0; CUfunction fn=0;"
-      "  if(cuModuleLoadData(&mod,ptx)||cuModuleGetFunction(&fn,mod,fn_nm))return 8;"
-      "  CUdeviceptr ddy=0,dex=0,dpr=0,dde1=0,dde2=0,ddg1=0,ddg2=0;"
-      "  if(cuMemAlloc(&ddy,ldy*esz+64)||cuMemAlloc(&dex,lex*esz+64)||cuMemAlloc(&dpr,lpr*4+64)||"
-      "     cuMemAlloc(&dde1,lex*esz+64)||cuMemAlloc(&dde2,lex*esz+64)||"
-      "     cuMemAlloc(&ddg1,lpr*esz+64)||cuMemAlloc(&ddg2,lpr*esz+64))return 9;"
-      "  uint8_t* hdy=(uint8_t*)calloc(ldy*esz+64,1); uint8_t* hex=(uint8_t*)calloc(lex*esz+64,1);"
-      "  float* hpr=(float*)calloc(lpr,4);"
-      "  fill_buf(hdy,ldy,esz,1); fill_buf(hex,lex,esz,5);"
-      "  for(size_t i=0;i<lpr;i++) hpr[i]=1.0f/(float)Es;"
-      "  cuMemcpyHtoD(ddy,hdy,ldy*esz); cuMemcpyHtoD(dex,hex,lex*esz); cuMemcpyHtoD(dpr,hpr,lpr*4);"
-      "  uint64_t pdy=ddy, pex=dex, ppr=dpr, pde=dde1, pdg=ddg1;"
-      "  void* args1[14]={&pdy,&ldy,&pex,&lex,&ppr,&lpr,&pde,&lex,&pdg,&lpr,&B,&D,&T,&Es};"
-      "  if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,args1,0)||cuCtxSync())return 10;"
-      "  uint8_t* de1=(uint8_t*)calloc(lex*esz,1); uint8_t* dg1=(uint8_t*)calloc(lpr*esz,1);"
-      "  cuMemcpyDtoH(de1,dde1,lex*esz); cuMemcpyDtoH(dg1,ddg1,lpr*esz);"
-      "  uint64_t off=(uint64_t)esz;"
-      "  cuMemcpyHtoD(ddy+off,hdy,ldy*esz); cuMemcpyHtoD(dex+off,hex,lex*esz);"
-      "  pdy=ddy+off; pex=dex+off; ppr=dpr; pde=dde2+off; pdg=ddg2+off;"
-      "  void* args2[14]={&pdy,&ldy,&pex,&lex,&ppr,&lpr,&pde,&lex,&pdg,&lpr,&B,&D,&T,&Es};"
-      "  if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,args2,0)||cuCtxSync())return 11;"
-      "  uint8_t* de2=(uint8_t*)calloc(lex*esz,1); uint8_t* dg2=(uint8_t*)calloc(lpr*esz,1);"
-      "  cuMemcpyDtoH(de2,dde2+off,lex*esz); cuMemcpyDtoH(dg2,ddg2+off,lpr*esz);"
-      "  if(memcmp(de1,de2,lex*esz)!=0)return 12;"
-      "  float tol=(esz==4)?1e-4f:2e-2f;"
-      "  for(size_t i=0;i<lpr;i++){float a=read_elem(dg1,i,esz),b=read_elem(dg2,i,esz);"
-      "    if(isnan(a)||isnan(b)||fabsf(a-b)>tol*(1.0f+fabsf(a)))return 14;}"
-      "  pdy=ddy; pex=dex+(uint64_t)bad_off; ppr=dpr; pde=dde1; pdg=ddg1;"
-      "  void* args3[14]={&pdy,&ldy,&pex,&lex,&ppr,&lpr,&pde,&lex,&pdg,&lpr,&B,&D,&T,&Es};"
-      "  CUresult r1=cuLaunchKernel(fn,1,1,1,256,1,1,0,0,args3,0);"
-      "  CUresult r2=r1?r1:cuCtxSync(); cuCtxDestroy(ctx);"
-      "  if(r2!=719){fprintf(stderr,\"bwd-fused expected 719, got %d\\n\",r2);return 13;}"
-      "  return 0;}" "")
-    "\n"))
-
-;; Runs standalone CUDA driver probes for +2B/+4B forced-scalar parity, +1B/+2B align 719, and blockDim=128 719.
-(def- test-packed-align-probe! ((dir str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((cc (sh/which "cc")))
-    (if (null cc)
-      (print "[SKIP] packed align driver probe: cc not found")
-      (let* ((cfile (sh/path-join dir "packed_align_probe.c"))
-             (bin (sh/path-join dir "packed_align_probe"))
-             (p32 (sh/path-join dir "gcp_f32.ptx"))
-             (p16 (sh/path-join dir "gcp_bf16.ptx"))
-             (m32 (sh/path-join dir "gm4_f32.ptx"))
-             (m16 (sh/path-join dir "gm4_bf16.ptx"))
-             (mf16 (sh/path-join dir "gm4_f16.ptx"))
-             (bf-c (sh/path-join dir "bwd_fused_align_probe.c"))
-             (bf-bin (sh/path-join dir "bwd_fused_align_probe"))
-             (bf32 (sh/path-join dir "bf_f32.ptx"))
-             (bf16 (sh/path-join dir "bf_bf16.ptx"))
-             (_wc (write-file cfile (packed-align-probe-c-src)))
-             (_w32 (write-file p32 (pk/mmoe-gate-combine-packed-ptx 'f32)))
-             (_w16 (write-file p16 (pk/mmoe-gate-combine-packed-ptx 'bf16)))
-             (_wm32 (write-file m32 (pk/mmoe-gate-combine-mmoe4-ptx 'f32)))
-             (_wm16 (write-file m16 (pk/mmoe-gate-combine-mmoe4-ptx 'bf16)))
-             (_wmf16 (write-file mf16 (pk/mmoe-gate-combine-mmoe4-ptx 'f16)))
-             (_wbc (write-file bf-c (bwd-fused-align-probe-c-src)))
-             (_wb32 (write-file bf32 (pk/mmoe-gate-combine-bwd-fused-ptx 'f32)))
-             (_wb16 (write-file bf16 (pk/mmoe-gate-combine-bwd-fused-ptx 'bf16)))
-             (rc (sh/exec-in-dir "." nil (list cc "-O2" cfile "-ldl" "-o" bin) ""))
-             (rc2 (sh/exec-in-dir "." nil (list cc "-O2" bf-c "-ldl" "-lm" "-o" bf-bin) "")))
-        (check (cat "compile packed_align_probe: " (at rc 2)) (fx= (at rc 0) 0))
-        (check (cat "compile bwd_fused_align_probe: " (at rc2 2)) (fx= (at rc2 0) 0))
-        (let ((r32-1 (sh/exec-in-dir "." nil (list bin p32 (pk/mmoe-gate-combine-packed-name 'f32) "4" "1") ""))
-              (r32-2 (sh/exec-in-dir "." nil (list bin p32 (pk/mmoe-gate-combine-packed-name 'f32) "4" "2") ""))
-              (r32-bd (sh/exec-in-dir "." nil (list bin p32 (pk/mmoe-gate-combine-packed-name 'f32) "4" "0") ""))
-              (r16-1 (sh/exec-in-dir "." nil (list bin p16 (pk/mmoe-gate-combine-packed-name 'bf16) "2" "1") ""))
-              (m32-1 (sh/exec-in-dir "." nil (list bin m32 (pk/mmoe-gate-combine-mmoe4-name 'f32) "4" "1" "4" "1") ""))
-              (m32-2 (sh/exec-in-dir "." nil (list bin m32 (pk/mmoe-gate-combine-mmoe4-name 'f32) "4" "2" "4" "1") ""))
-              (m32-bd (sh/exec-in-dir "." nil (list bin m32 (pk/mmoe-gate-combine-mmoe4-name 'f32) "4" "0" "4" "1") ""))
-              (m16-2 (sh/exec-in-dir "." nil (list bin m16 (pk/mmoe-gate-combine-mmoe4-name 'bf16) "2" "1" "2" "1") ""))
-              (m16-4 (sh/exec-in-dir "." nil (list bin m16 (pk/mmoe-gate-combine-mmoe4-name 'bf16) "2" "1" "4" "1") ""))
-              (mf16-4 (sh/exec-in-dir "." nil (list bin mf16 (pk/mmoe-gate-combine-mmoe4-name 'f16) "2" "1" "4" "1") ""))
-              (b32-1 (sh/exec-in-dir "." nil (list bf-bin bf32 (pk/mmoe-gate-combine-bwd-fused-name 'f32) "4" "1") ""))
-              (b32-2 (sh/exec-in-dir "." nil (list bf-bin bf32 (pk/mmoe-gate-combine-bwd-fused-name 'f32) "4" "2") ""))
-              (b16-1 (sh/exec-in-dir "." nil (list bf-bin bf16 (pk/mmoe-gate-combine-bwd-fused-name 'bf16) "2" "1") "")))
-          (check (cat "align_probe f32 (+4B fallback + +1B 719): " (at r32-1 2)) (fx= (at r32-1 0) 0))
-          (check (cat "align_probe f32 (+4B fallback + +2B 719): " (at r32-2 2)) (fx= (at r32-2 0) 0))
-          (check (cat "align_probe f32 (blockDim=128 719): " (at r32-bd 2)) (fx= (at r32-bd 0) 0))
-          (check (cat "align_probe bf16 (+2B fallback + +1B 719): " (at r16-1 2)) (fx= (at r16-1 0) 0))
-          (check (cat "mmoe4 align_probe f32 (+4B fallback + +1B 719): " (at m32-1 2)) (fx= (at m32-1 0) 0))
-          (check (cat "mmoe4 align_probe f32 (+4B fallback + +2B 719): " (at m32-2 2)) (fx= (at m32-2 0) 0))
-          (check (cat "mmoe4 align_probe f32 (blockDim=128 719): " (at m32-bd 2)) (fx= (at m32-bd 0) 0))
-          (check (cat "mmoe4 align_probe bf16 (+2B fallback + +1B 719): " (at m16-2 2)) (fx= (at m16-2 0) 0))
-          (check (cat "mmoe4 align_probe bf16 (+4B vmask=7 fallback + +1B 719): " (at m16-4 2)) (fx= (at m16-4 0) 0))
-          (check (cat "mmoe4 align_probe f16 (+4B vmask=7 fallback + +1B 719): " (at mf16-4 2)) (fx= (at mf16-4 0) 0))
-          (check (cat "bwd_fused align_probe f32 (+4B fallback + +1B 719): " (at b32-1 2)) (fx= (at b32-1 0) 0))
-          (check (cat "bwd_fused align_probe f32 (+4B fallback + +2B 719): " (at b32-2 2)) (fx= (at b32-2 0) 0))
-          (check (cat "bwd_fused align_probe bf16 (+2B fallback + +1B 719): " (at b16-1 2)) (fx= (at b16-1 0) 0))))))
-  t)
-
-;; C source for standalone CUDA driver probe testing unmodified mmoe_tower01_tc_fwd and
-;; mmoe_dxgate_add_dx PTX: +2B/+4B forced-scalar fallback parity, in-place d_x==d_x_exp parity,
-;; +1B/+2B align 719 traps, and live 719 alias traps (d_x==d_gl, d_x==w_gate, partial d_x/d_x_exp).
-(def- tower-fused-align-probe-c-src () -> str
-  (string-join
-    '("#include <dlfcn.h>"
-      "#include <math.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "typedef int CUresult; typedef int CUdevice; typedef void* CUcontext;"
-      "typedef void* CUmodule; typedef void* CUfunction; typedef uint64_t CUdeviceptr;"
-      "static char* read_all(const char* p){FILE* f=fopen(p,\"rb\");if(!f)return 0;"
-      "  fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);"
-      "  char* b=(char*)malloc((size_t)n+1);if(!b){fclose(f);return 0;}"
-      "  if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return 0;}"
-      "  b[n]=0;fclose(f);return b;}"
-      "static float rd_e(const uint8_t* h,size_t i,int dt){"
-      "  if(dt==0){float v;memcpy(&v,h+i*4,4);return v;}"
-      "  uint16_t b;memcpy(&b,h+i*2,2);"
-      "  if(dt==1){uint32_t u=((uint32_t)b)<<16;float v;memcpy(&v,&u,4);return v;}"
-      "  int s=(b>>15)&1,e=(b>>10)&31,m=b&1023;"
-      "  if(e==0)return (s?-1.f:1.f)*ldexpf((float)m,-24);"
-      "  uint32_t u=((uint32_t)s<<31)|((uint32_t)(e+112)<<23)|((uint32_t)m<<13);"
-      "  float v;memcpy(&v,&u,4);return v;}"
-      "static void fill_e(uint8_t* h,size_t n,int dt,int s){"
-      "  for(size_t i=0;i<n;i++){float v=0.125f*(float)((int)((i+s)%9)-4);"
-      "    if(dt==0){memcpy(h+i*4,&v,4);}else if(dt==1){uint32_t u;memcpy(&u,&v,4);"
-      "      uint16_t b=(uint16_t)(u>>16);memcpy(h+i*2,&b,2);}"
-      "    else{uint16_t b=0;if(v!=0.f){uint32_t u;memcpy(&u,&v,4);"
-      "      b=(uint16_t)(((u>>16)&0x8000u)|((((u>>23)&0xffu)-112u)<<10)|((u>>13)&0x3ffu));}"
-      "      memcpy(h+i*2,&b,2);}}}"
-      "int main(int argc,char** argv){"
-      "  if(argc<6)return 2;"
-      "  void* lib=dlopen(\"libcuda.so.1\",RTLD_LAZY);if(!lib)return 3;"
-      "  CUresult(*cuInit)(unsigned)=dlsym(lib,\"cuInit\");"
-      "  CUresult(*cuDeviceGet)(CUdevice*,int)=dlsym(lib,\"cuDeviceGet\");"
-      "  CUresult(*cuCtxCreate)(CUcontext*,unsigned,CUdevice)=dlsym(lib,\"cuCtxCreate_v2\");"
-      "  CUresult(*cuCtxDestroy)(CUcontext)=dlsym(lib,\"cuCtxDestroy_v2\");"
-      "  CUresult(*cuModuleLoadData)(CUmodule*,const void*)=dlsym(lib,\"cuModuleLoadData\");"
-      "  CUresult(*cuModuleGetFunction)(CUfunction*,CUmodule,const char*)=dlsym(lib,\"cuModuleGetFunction\");"
-      "  CUresult(*cuMemAlloc)(CUdeviceptr*,size_t)=dlsym(lib,\"cuMemAlloc_v2\");"
-      "  CUresult(*cuMemcpyHtoD)(CUdeviceptr,const void*,size_t)=dlsym(lib,\"cuMemcpyHtoD_v2\");"
-      "  CUresult(*cuMemcpyDtoH)(void*,CUdeviceptr,size_t)=dlsym(lib,\"cuMemcpyDtoH_v2\");"
-      "  CUresult(*cuLaunchKernel)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)=dlsym(lib,\"cuLaunchKernel\");"
-      "  CUresult(*cuCtxSync)(void)=dlsym(lib,\"cuCtxSynchronize\");"
-      "  if(cuInit(0))return 4; CUdevice dev=0; if(cuDeviceGet(&dev,0))return 5;"
-      "  char* ptx=read_all(argv[1]); if(!ptx)return 6;"
-      "  const char* fn_nm=argv[2]; int kind=atoi(argv[3]); int dt=atoi(argv[4]); int mode=atoi(argv[5]);"
-      "  int esz=(dt==0)?4:2; float tol=(dt==0)?1e-4f:2e-2f;"
-      "  CUcontext ctx=0; if(cuCtxCreate(&ctx,0,dev))return 7;"
-      "  CUmodule mod=0; CUfunction fn=0;"
-      "  if(cuModuleLoadData(&mod,ptx)||cuModuleGetFunction(&fn,mod,fn_nm))return 8;"
-      "  if(kind==0){"
-      "    uint32_t T=2,B=64,D=32,TW=256;"
-      "    uint64_t ly=(uint64_t)T*B*D,lw0=(uint64_t)T*TW*D,lw1=(uint64_t)T*TW,lo=(uint64_t)T*B;"
-      "    CUdeviceptr dy=0,dw0=0,dw1=0,do1=0,do2=0;"
-      "    if(cuMemAlloc(&dy,ly*2+64)||cuMemAlloc(&dw0,lw0*2+64)||cuMemAlloc(&dw1,lw1*2+64)||"
-      "       cuMemAlloc(&do1,lo*2+64)||cuMemAlloc(&do2,lo*2+64))return 9;"
-      "    uint8_t* hy=calloc(ly*2,1),*hw0=calloc(lw0*2,1),*hw1=calloc(lw1*2,1);"
-      "    fill_e(hy,ly,dt,1); fill_e(hw0,lw0,dt,3); fill_e(hw1,lw1,dt,5);"
-      "    cuMemcpyHtoD(dy,hy,ly*2); cuMemcpyHtoD(dw0,hw0,lw0*2); cuMemcpyHtoD(dw1,hw1,lw1*2);"
-      "    uint64_t py=dy,pw0=dw0,pw1=dw1,po=do1;"
-      "    void* a1[12]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&T,&B,&D,&TW};"
-      "    if(cuLaunchKernel(fn,1,T,1,256,1,1,0,0,a1,0)||cuCtxSync())return 10;"
-      "    uint8_t* o1=calloc(lo*2,1),*o2=calloc(lo*2,1); cuMemcpyDtoH(o1,do1,lo*2);"
-      "    cuMemcpyHtoD(dy+2,hy,ly*2); cuMemcpyHtoD(dw0+2,hw0,lw0*2); cuMemcpyHtoD(dw1+2,hw1,lw1*2);"
-      "    py=dy+2; pw0=dw0+2; pw1=dw1+2; po=do2+2;"
-      "    void* a2[12]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&T,&B,&D,&TW};"
-      "    if(cuLaunchKernel(fn,1,T,1,256,1,1,0,0,a2,0)||cuCtxSync())return 11;"
-      "    cuMemcpyDtoH(o2,do2+2,lo*2);"
-      "    for(size_t i=0;i<lo;i++){float a=rd_e(o1,i,dt),b=rd_e(o2,i,dt);"
-      "      if(isnan(a)||isnan(b)||fabsf(a-b)>tol*(1.f+fabsf(a)))return 12;}"
-      "    py=dy+1; pw0=dw0; pw1=dw1; po=do1;"
-      "    void* a3[12]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&T,&B,&D,&TW};"
-      "    CUresult r1=cuLaunchKernel(fn,1,T,1,256,1,1,0,0,a3,0);"
-      "    CUresult r2=r1?r1:cuCtxSync(); cuCtxDestroy(ctx);"
-      "    return (r2==719)?0:13;}"
-      "  uint32_t B=64,ID=64,NN=32; unsigned gy=(dt==0)?2u:1u;"
-      "  uint64_t ldx=(uint64_t)B*ID,ldgl=(uint64_t)B*NN,lwg=(uint64_t)NN*ID;"
-      "  CUdeviceptr ddxe=0,ddgl=0,dwg=0,ddx1=0,ddx2=0;"
-      "  if(cuMemAlloc(&ddxe,ldx*esz+64)||cuMemAlloc(&ddgl,ldgl*esz+64)||"
-      "     cuMemAlloc(&dwg,lwg*esz+64)||cuMemAlloc(&ddx1,ldx*esz+64)||cuMemAlloc(&ddx2,ldx*esz+64))return 9;"
-      "  uint8_t* hdxe=calloc(ldx*esz,1),*hdgl=calloc(ldgl*esz,1),*hwg=calloc(lwg*esz,1);"
-      "  fill_e(hdxe,ldx,dt,1); fill_e(hdgl,ldgl,dt,3); fill_e(hwg,lwg,dt,5);"
-      "  cuMemcpyHtoD(ddxe,hdxe,ldx*esz); cuMemcpyHtoD(ddgl,hdgl,ldgl*esz); cuMemcpyHtoD(dwg,hwg,lwg*esz);"
-      "  uint64_t pdxe=ddxe,pdgl=ddgl,pwg=dwg,pdx=ddx1;"
-      "  void* a1[11]={&pdxe,&ldx,&pdgl,&ldgl,&pwg,&lwg,&pdx,&ldx,&B,&ID,&NN};"
-      "  if(cuLaunchKernel(fn,1,gy,1,256,1,1,0,0,a1,0)||cuCtxSync())return 10;"
-      "  uint8_t* o1=calloc(ldx*esz,1),*o2=calloc(ldx*esz,1),*o3=calloc(ldx*esz,1);"
-      "  cuMemcpyDtoH(o1,ddx1,ldx*esz);"
-      "  if(mode==1){"
-      "    cuMemcpyHtoD(ddx2,hdxe,ldx*esz); pdxe=ddx2; pdgl=ddgl; pwg=dwg; pdx=ddx2;"
-      "    void* aip[11]={&pdxe,&ldx,&pdgl,&ldgl,&pwg,&lwg,&pdx,&ldx,&B,&ID,&NN};"
-      "    if(cuLaunchKernel(fn,1,gy,1,256,1,1,0,0,aip,0)||cuCtxSync())return 14;"
-      "    cuMemcpyDtoH(o3,ddx2,ldx*esz); if(memcmp(o1,o3,ldx*esz)!=0)return 15;"
-      "    uint64_t off=(uint64_t)esz;"
-      "    cuMemcpyHtoD(ddxe+off,hdxe,ldx*esz); cuMemcpyHtoD(ddgl+off,hdgl,ldgl*esz); cuMemcpyHtoD(dwg+off,hwg,lwg*esz);"
-      "    pdxe=ddxe+off; pdgl=ddgl+off; pwg=dwg+off; pdx=ddx2+off;"
-      "    void* a2[11]={&pdxe,&ldx,&pdgl,&ldgl,&pwg,&lwg,&pdx,&ldx,&B,&ID,&NN};"
-      "    if(cuLaunchKernel(fn,1,gy,1,256,1,1,0,0,a2,0)||cuCtxSync())return 11;"
-      "    cuMemcpyDtoH(o2,ddx2+off,ldx*esz);"
-      "    for(size_t i=0;i<ldx;i++){float a=rd_e(o1,i,dt),b=rd_e(o2,i,dt);"
-      "      if(isnan(a)||isnan(b)||fabsf(a-b)>tol*(1.f+fabsf(a)))return 12;}}"
-      "  pdxe=ddxe; pdgl=ddgl; pwg=dwg; pdx=ddx1;"
-      "  if(mode==1)pdxe=ddxe+1; else if(mode==2)pdxe=ddxe+2;"
-      "  else if(mode==3)pdx=ddgl; else if(mode==4)pdx=dwg; else pdx=ddxe+(uint64_t)esz;"
-      "  void* a3[11]={&pdxe,&ldx,&pdgl,&ldgl,&pwg,&lwg,&pdx,&ldx,&B,&ID,&NN};"
-      "  CUresult r1=cuLaunchKernel(fn,1,gy,1,256,1,1,0,0,a3,0);"
-      "  CUresult r2=r1?r1:cuCtxSync(); cuCtxDestroy(ctx);"
-      "  return (r2==719)?0:13;}" "")
-    "\n"))
-
-;; Runs one tower-fused driver probe invocation and checks exit code 0.
-(def- run-tf-probe! ((bin str) (lbl str) (args (list str))) -> bool !exec
-  (let ((r (sh/exec-in-dir "." nil (cons bin args) "")))
-    (check (cat lbl " rc=" (str (at r 0)) " " (at r 2)) (fx= (at r 0) 0))))
-
-;; Runs standalone CUDA driver probes for mmoe_tower01_tc_fwd and mmoe_dxgate_add_dx (+2B/+4B fallback,
-;; in-place d_x==d_x_exp, +1B/+2B align 719, and live 719 alias traps).
-(def- test-tower-fused-align-probe! ((dir str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((cc (sh/which "cc")))
-    (if (null cc)
-      (print "[SKIP] tower-fused align/alias probe: cc not found")
-      (let* ((cf (sh/path-join dir "tf_align_probe.c"))
-             (bin (sh/path-join dir "tf_align_probe"))
-             (t-bf (sh/path-join dir "t01_bf16.ptx")) (t-f16 (sh/path-join dir "t01_f16.ptx"))
-             (d-f32 (sh/path-join dir "dx_f32.ptx")) (d-bf (sh/path-join dir "dx_bf16.ptx"))
-             (d-f16 (sh/path-join dir "dx_f16.ptx"))
-             (_wc (write-file cf (tower-fused-align-probe-c-src)))
-             (_w1 (write-file t-bf (tf/mmoe-tower01-tc-fwd-ptx 'bf16)))
-             (_w2 (write-file t-f16 (tf/mmoe-tower01-tc-fwd-ptx 'f16)))
-             (_w3 (write-file d-f32 (tf/mmoe-dxgate-add-dx-ptx 'f32)))
-             (_w4 (write-file d-bf (tf/mmoe-dxgate-add-dx-ptx 'bf16)))
-             (_w5 (write-file d-f16 (tf/mmoe-dxgate-add-dx-ptx 'f16)))
-             (rc (sh/exec-in-dir "." nil (list cc "-O2" cf "-ldl" "-lm" "-o" bin) ""))
-             (_ck (check (cat "compile tf_align_probe: " (at rc 2)) (fx= (at rc 0) 0))))
-        (run-tf-probe! bin "t01 bf16 (+2B fallback + +1B 719)" (list t-bf (tf/mmoe-tower01-tc-fwd-name 'bf16) "0" "1" "1"))
-        (run-tf-probe! bin "t01 f16 (+2B fallback + +1B 719)" (list t-f16 (tf/mmoe-tower01-tc-fwd-name 'f16) "0" "2" "1"))
-        (run-tf-probe! bin "dx f32 (+4B fallback + in-place + +1B 719)" (list d-f32 (tf/mmoe-dxgate-add-dx-name 'f32) "1" "0" "1"))
-        (run-tf-probe! bin "dx f32 (+2B 719)" (list d-f32 (tf/mmoe-dxgate-add-dx-name 'f32) "1" "0" "2"))
-        (run-tf-probe! bin "dx f32 (alias d_x==d_gl 719)" (list d-f32 (tf/mmoe-dxgate-add-dx-name 'f32) "1" "0" "3"))
-        (run-tf-probe! bin "dx f32 (alias d_x==w_gate 719)" (list d-f32 (tf/mmoe-dxgate-add-dx-name 'f32) "1" "0" "4"))
-        (run-tf-probe! bin "dx f32 (partial alias d_x/d_x_exp 719)" (list d-f32 (tf/mmoe-dxgate-add-dx-name 'f32) "1" "0" "5"))
-        (run-tf-probe! bin "dx bf16 (+2B fallback + in-place + +1B 719)" (list d-bf (tf/mmoe-dxgate-add-dx-name 'bf16) "1" "1" "1"))
-        (run-tf-probe! bin "dx bf16 (alias d_x==d_gl 719)" (list d-bf (tf/mmoe-dxgate-add-dx-name 'bf16) "1" "1" "3"))
-        (run-tf-probe! bin "dx bf16 (alias d_x==w_gate 719)" (list d-bf (tf/mmoe-dxgate-add-dx-name 'bf16) "1" "1" "4"))
-        (run-tf-probe! bin "dx bf16 (partial alias d_x/d_x_exp 719)" (list d-bf (tf/mmoe-dxgate-add-dx-name 'bf16) "1" "1" "5"))
-        (run-tf-probe! bin "dx f16 (+2B fallback + in-place + +1B 719)" (list d-f16 (tf/mmoe-dxgate-add-dx-name 'f16) "1" "2" "1")))))
-  t)
-
-;; C source for standalone CUDA driver probe testing unmodified mmoe_tower01_tc_fwd_train and
-;; mmoe_dymix_bmm_tc PTX: +2B misaligned scalar fallback parity (zero 719 trap, exact parity)
-;; and live 719 trap probes (+1B odd misalign, wrong blockDim, NULL, output overlap, u32 overflow).
-(def- new-tc-align-trap-probe-c-src () -> str
-  (string-join
-    '("#include <dlfcn.h>"
-      "#include <math.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "typedef int CUresult; typedef int CUdevice; typedef void* CUcontext;"
-      "typedef void* CUmodule; typedef void* CUfunction; typedef uint64_t CUdeviceptr;"
-      "static char* read_all(const char* p){FILE* f=fopen(p,\"rb\");if(!f)return 0;"
-      "  fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);"
-      "  char* b=(char*)malloc((size_t)n+1);if(!b){fclose(f);return 0;}"
-      "  if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return 0;}"
-      "  b[n]=0;fclose(f);return b;}"
-      "static float rd_e(const uint8_t* h,size_t i,int dt){"
-      "  uint16_t b;memcpy(&b,h+i*2,2);"
-      "  if(dt==1){uint32_t u=((uint32_t)b)<<16;float v;memcpy(&v,&u,4);return v;}"
-      "  int s=(b>>15)&1,e=(b>>10)&31,m=b&1023;"
-      "  if(e==0)return (s?-1.f:1.f)*ldexpf((float)m,-24);"
-      "  uint32_t u=((uint32_t)s<<31)|((uint32_t)(e+112)<<23)|((uint32_t)m<<13);"
-      "  float v;memcpy(&v,&u,4);return v;}"
-      "static void fill_e(uint8_t* h,size_t n,int dt,int s){"
-      "  for(size_t i=0;i<n;i++){float v=0.125f*(float)((int)((i+s)%9)-4);"
-      "    if(dt==1){uint32_t u;memcpy(&u,&v,4);uint16_t b=(uint16_t)(u>>16);memcpy(h+i*2,&b,2);}"
-      "    else{uint16_t b=0;if(v!=0.f){uint32_t u;memcpy(&u,&v,4);"
-      "      b=(uint16_t)(((u>>16)&0x8000u)|((((u>>23)&0xffu)-112u)<<10)|((u>>13)&0x3ffu));}"
-      "      memcpy(h+i*2,&b,2);}}}"
-      "int main(int argc,char** argv){"
-      "  if(argc<6)return 2;"
-      "  void* lib=dlopen(\"libcuda.so.1\",RTLD_LAZY);if(!lib)return 3;"
-      "  CUresult(*cuInit)(unsigned)=dlsym(lib,\"cuInit\");"
-      "  CUresult(*cuDeviceGet)(CUdevice*,int)=dlsym(lib,\"cuDeviceGet\");"
-      "  CUresult(*cuCtxCreate)(CUcontext*,unsigned,CUdevice)=dlsym(lib,\"cuCtxCreate_v2\");"
-      "  CUresult(*cuCtxDestroy)(CUcontext)=dlsym(lib,\"cuCtxDestroy_v2\");"
-      "  CUresult(*cuModuleLoadData)(CUmodule*,const void*)=dlsym(lib,\"cuModuleLoadData\");"
-      "  CUresult(*cuModuleGetFunction)(CUfunction*,CUmodule,const char*)=dlsym(lib,\"cuModuleGetFunction\");"
-      "  CUresult(*cuMemAlloc)(CUdeviceptr*,size_t)=dlsym(lib,\"cuMemAlloc_v2\");"
-      "  CUresult(*cuMemcpyHtoD)(CUdeviceptr,const void*,size_t)=dlsym(lib,\"cuMemcpyHtoD_v2\");"
-      "  CUresult(*cuMemcpyDtoH)(void*,CUdeviceptr,size_t)=dlsym(lib,\"cuMemcpyDtoH_v2\");"
-      "  CUresult(*cuLaunchKernel)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)=dlsym(lib,\"cuLaunchKernel\");"
-      "  CUresult(*cuCtxSync)(void)=dlsym(lib,\"cuCtxSynchronize\");"
-      "  if(cuInit(0))return 4; CUdevice dev=0; if(cuDeviceGet(&dev,0))return 5;"
-      "  char* ptx=read_all(argv[1]); if(!ptx)return 6;"
-      "  const char* fn_nm=argv[2]; int kind=atoi(argv[3]); int dt=atoi(argv[4]); int mode=atoi(argv[5]);"
-      "  float tol=2e-2f; CUcontext ctx=0; if(cuCtxCreate(&ctx,0,dev))return 7;"
-      "  CUmodule mod=0; CUfunction fn=0;"
-      "  if(cuModuleLoadData(&mod,ptx)||cuModuleGetFunction(&fn,mod,fn_nm))return 8;"
-      "  if(kind==0){"
-      "    uint32_t T=2,B=64,D=32,TW=256;"
-      "    uint64_t ly=(uint64_t)T*B*D,lw0=(uint64_t)T*TW*D,lw1=(uint64_t)T*TW,lo=(uint64_t)T*B,ltp=(uint64_t)T*B*TW;"
-      "    CUdeviceptr dy=0,dw0=0,dw1=0,do1=0,do2=0,dtp1=0,dtp2=0;"
-      "    if(cuMemAlloc(&dy,ly*2+64)||cuMemAlloc(&dw0,lw0*2+64)||cuMemAlloc(&dw1,lw1*2+64)||"
-      "       cuMemAlloc(&do1,lo*2+64)||cuMemAlloc(&do2,lo*2+64)||cuMemAlloc(&dtp1,ltp*2+64)||cuMemAlloc(&dtp2,ltp*2+64))return 9;"
-      "    if(mode==0){"
-      "      uint8_t* hy=calloc(ly*2,1),*hw0=calloc(lw0*2,1),*hw1=calloc(lw1*2,1);"
-      "      fill_e(hy,ly,dt,1); fill_e(hw0,lw0,dt,3); fill_e(hw1,lw1,dt,5);"
-      "      cuMemcpyHtoD(dy,hy,ly*2); cuMemcpyHtoD(dw0,hw0,lw0*2); cuMemcpyHtoD(dw1,hw1,lw1*2);"
-      "      uint64_t py=dy,pw0=dw0,pw1=dw1,po=do1,ptp=dtp1;"
-      "      void* a1[14]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&ptp,&ltp,&T,&B,&D,&TW};"
-      "      if(cuLaunchKernel(fn,1,T,1,256,1,1,0,0,a1,0)||cuCtxSync())return 10;"
-      "      uint8_t* o1=calloc(lo*2,1),*o2=calloc(lo*2,1),*t1=calloc(ltp*2,1),*t2=calloc(ltp*2,1);"
-      "      cuMemcpyDtoH(o1,do1,lo*2); cuMemcpyDtoH(t1,dtp1,ltp*2);"
-      "      cuMemcpyHtoD(dy+2,hy,ly*2); cuMemcpyHtoD(dw0+2,hw0,lw0*2); cuMemcpyHtoD(dw1+2,hw1,lw1*2);"
-      "      py=dy+2; pw0=dw0+2; pw1=dw1+2; po=do2+2; ptp=dtp2+2;"
-      "      void* a2[14]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&ptp,&ltp,&T,&B,&D,&TW};"
-      "      if(cuLaunchKernel(fn,1,T,1,256,1,1,0,0,a2,0)||cuCtxSync())return 11;"
-      "      cuMemcpyDtoH(o2,do2+2,lo*2); cuMemcpyDtoH(t2,dtp2+2,ltp*2);"
-      "      for(size_t i=0;i<lo;i++){float a=rd_e(o1,i,dt),b=rd_e(o2,i,dt);"
-      "        if(isnan(a)||isnan(b)||fabsf(a-b)>tol*(1.f+fabsf(a)))return 12;}"
-      "      for(size_t i=0;i<ltp;i++){float a=rd_e(t1,i,dt),b=rd_e(t2,i,dt);"
-      "        if(isnan(a)||isnan(b)||fabsf(a-b)>tol*(1.f+fabsf(a)))return 14;}"
-      "      cuCtxDestroy(ctx); return 0;}"
-      "    if(mode==7){"
-      "      T=1; ly=(uint64_t)T*B*D; lw0=(uint64_t)T*TW*D; lw1=(uint64_t)T*TW; lo=(uint64_t)T*B; ltp=(uint64_t)T*B*TW;"
-      "      uint16_t* hy=calloc(ly,2),*hw0=calloc(lw0,2),*hw1=calloc(lw1,2);"
-      "      hy[0]=0x0400u; hw0[0]=0x1000u; hw1[0]=0x7800u;"
-      "      hy[1*D+1]=0x5c00u; hw0[1*D+1]=0x5c00u; hw1[1]=0x3800u;"
-      "      cuMemcpyHtoD(dy,hy,ly*2); cuMemcpyHtoD(dw0,hw0,lw0*2); cuMemcpyHtoD(dw1,hw1,lw1*2);"
-      "      uint64_t py=dy,pw0=dw0,pw1=dw1,po=do1,ptp=dtp1;"
-      "      void* a1[14]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&ptp,&ltp,&T,&B,&D,&TW};"
-      "      if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,a1,0)||cuCtxSync())return 10;"
-      "      uint16_t* o1=calloc(lo,2),*o2=calloc(lo,2),*t1=calloc(ltp,2),*t2=calloc(ltp,2);"
-      "      cuMemcpyDtoH(o1,do1,lo*2); cuMemcpyDtoH(t1,dtp1,ltp*2);"
-      "      cuMemcpyHtoD(dy+2,hy,ly*2); cuMemcpyHtoD(dw0+2,hw0,lw0*2); cuMemcpyHtoD(dw1+2,hw1,lw1*2);"
-      "      py=dy+2; pw0=dw0+2; pw1=dw1+2; po=do2+2; ptp=dtp2+2;"
-      "      void* a2[14]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&ptp,&ltp,&T,&B,&D,&TW};"
-      "      if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,a2,0)||cuCtxSync())return 11;"
-      "      cuMemcpyDtoH(o2,do2+2,lo*2); cuMemcpyDtoH(t2,dtp2+2,ltp*2);"
-      "      if(t1[0]!=0x0000u||t2[0]!=0x0000u||o1[0]!=0x0000u||o2[0]!=0x0000u)return 15;"
-      "      if(t1[1*TW+1]!=0x7c00u||t2[1*TW+1]!=0x7c00u||o1[1]!=0x7c00u||o2[1]!=0x7c00u)return 16;"
-      "      cuCtxDestroy(ctx); return 0;}"
-      "    uint64_t py=dy,pw0=dw0,pw1=dw1,po=do1,ptp=dtp1; unsigned bx=256;"
-      "    if(mode==1)pw0=dw0+1; else if(mode==2)bx=128; else if(mode==3)py=0;"
-      "    else if(mode==4)ptp=dy; else if(mode==5)po=dtp1;"
-      "    void* a3[14]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&ptp,&ltp,&T,&B,&D,&TW};"
-      "    CUresult r1=cuLaunchKernel(fn,1,T,1,bx,1,1,0,0,a3,0);"
-      "    CUresult r2=r1?r1:cuCtxSync(); cuCtxDestroy(ctx);"
-      "    return (r2==719)?0:13;}"
-      "  uint32_t T=2,B=64,N=128,K=96;"
-      "  uint64_t la=(uint64_t)T*B*K,lb=(uint64_t)T*K*N,lc=(uint64_t)T*B*N;"
-      "  CUdeviceptr da=0,db=0,dc1=0,dc2=0;"
-      "  if(cuMemAlloc(&da,la*2+64)||cuMemAlloc(&db,lb*2+64)||cuMemAlloc(&dc1,lc*2+64)||cuMemAlloc(&dc2,lc*2+64))return 9;"
-      "  if(mode==0){"
-      "    uint8_t* ha=calloc(la*2,1),*hb=calloc(lb*2,1);"
-      "    fill_e(ha,la,dt,1); fill_e(hb,lb,dt,3);"
-      "    cuMemcpyHtoD(da,ha,la*2); cuMemcpyHtoD(db,hb,lb*2);"
-      "    uint64_t pa=da,pb=db,pc=dc1;"
-      "    void* a1[10]={&pa,&la,&pb,&lb,&pc,&lc,&T,&B,&N,&K};"
-      "    if(cuLaunchKernel(fn,1,T,1,128,1,1,0,0,a1,0)||cuCtxSync())return 10;"
-      "    uint8_t* o1=calloc(lc*2,1),*o2=calloc(lc*2,1); cuMemcpyDtoH(o1,dc1,lc*2);"
-      "    cuMemcpyHtoD(da+2,ha,la*2); cuMemcpyHtoD(db+2,hb,lb*2);"
-      "    pa=da+2; pb=db+2; pc=dc2+2;"
-      "    void* a2[10]={&pa,&la,&pb,&lb,&pc,&lc,&T,&B,&N,&K};"
-      "    if(cuLaunchKernel(fn,1,T,1,128,1,1,0,0,a2,0)||cuCtxSync())return 11;"
-      "    cuMemcpyDtoH(o2,dc2+2,lc*2);"
-      "    for(size_t i=0;i<lc;i++){float a=rd_e(o1,i,dt),b=rd_e(o2,i,dt);"
-      "      if(isnan(a)||isnan(b)||fabsf(a-b)>tol*(1.f+fabsf(a)))return 12;}"
-      "    cuCtxDestroy(ctx); return 0;}"
-      "  uint64_t pa=da,pb=db,pc=dc1; unsigned gx=1,gy=T,bx=128;"
-      "  if(mode==1)pa=da+1; else if(mode==2)bx=64; else if(mode==3)pa=0;"
-      "  else if(mode==4)pc=da; else if(mode==5)pc=db;"
-      "  else if(mode==6){T=1;B=8388608u;N=128u;K=1024u;la=1ULL<<34;lb=1ULL<<34;lc=1ULL<<34;gx=B>>6;gy=1;}"
-      "  void* a3[10]={&pa,&la,&pb,&lb,&pc,&lc,&T,&B,&N,&K};"
-      "  CUresult r1=cuLaunchKernel(fn,gx,gy,1,bx,1,1,0,0,a3,0);"
-      "  CUresult r2=r1?r1:cuCtxSync(); cuCtxDestroy(ctx);"
-      "  return (r2==719)?0:13;}" "")
-    "\n"))
-
-;; Runs standalone CUDA driver probes for mmoe_tower01_tc_fwd_train and mmoe_dymix_bmm_tc
-;; (+2B misaligned scalar fallback parity + +1B/blockDim/NULL/overlap/u32-overflow 719 traps).
-(def- test-new-tc-align-trap-probe! ((dir str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((cc (sh/which "cc")))
-    (if (null cc)
-      (print "[SKIP] new-tc align/trap probe: cc not found")
-      (let* ((cf (sh/path-join dir "new_tc_probe.c"))
-             (bin (sh/path-join dir "new_tc_probe"))
-             (tt-bf (sh/path-join dir "t01t_bf16.ptx")) (tt-f16 (sh/path-join dir "t01t_f16.ptx"))
-             (bm-bf (sh/path-join dir "bmm_bf16.ptx")) (bm-f16 (sh/path-join dir "bmm_f16.ptx"))
-             (_wc (write-file cf (new-tc-align-trap-probe-c-src)))
-             (_w1 (write-file tt-bf (tf/mmoe-tower01-tc-fwd-train-ptx 'bf16)))
-             (_w2 (write-file tt-f16 (tf/mmoe-tower01-tc-fwd-train-ptx 'f16)))
-             (_w3 (write-file bm-bf (bmt/mmoe-dymix-bmm-tc-ptx 'bf16)))
-             (_w4 (write-file bm-f16 (bmt/mmoe-dymix-bmm-tc-ptx 'f16)))
-             (rc (sh/exec-in-dir "." nil (list cc "-O2" cf "-ldl" "-lm" "-o" bin) ""))
-             (_ck (check (cat "compile new_tc_probe: " (at rc 2)) (fx= (at rc 0) 0))))
-        (run-tf-probe! bin "t01t bf16 +2B parity" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "0"))
-        (run-tf-probe! bin "t01t f16 +2B parity" (list tt-f16 (tf/mmoe-tower01-tc-fwd-train-name 'f16) "0" "2" "0"))
-        (run-tf-probe! bin "t01t f16 roundtrip underflow+overflow (aligned & +2B)" (list tt-f16 (tf/mmoe-tower01-tc-fwd-train-name 'f16) "0" "2" "7"))
-        (run-tf-probe! bin "t01t bf16 +1B 719" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "1"))
-        (run-tf-probe! bin "t01t bf16 bdim 719" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "2"))
-        (run-tf-probe! bin "t01t bf16 NULL 719" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "3"))
-        (run-tf-probe! bin "t01t bf16 overlap t0p==ym 719" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "4"))
-        (run-tf-probe! bin "t01t bf16 overlap lo==t0p 719" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "5"))
-        (run-tf-probe! bin "bmm bf16 +2B parity" (list bm-bf (bmt/mmoe-dymix-bmm-tc-name 'bf16) "1" "1" "0"))
-        (run-tf-probe! bin "bmm f16 +2B parity" (list bm-f16 (bmt/mmoe-dymix-bmm-tc-name 'f16) "1" "2" "0"))
-        (run-tf-probe! bin "bmm bf16 +1B 719" (list bm-bf (bmt/mmoe-dymix-bmm-tc-name 'bf16) "1" "1" "1"))
-        (run-tf-probe! bin "bmm bf16 bdim 719" (list bm-bf (bmt/mmoe-dymix-bmm-tc-name 'bf16) "1" "1" "2"))
-        (run-tf-probe! bin "bmm bf16 NULL 719" (list bm-bf (bmt/mmoe-dymix-bmm-tc-name 'bf16) "1" "1" "3"))
-        (run-tf-probe! bin "bmm bf16 overlap C==A 719" (list bm-bf (bmt/mmoe-dymix-bmm-tc-name 'bf16) "1" "1" "4"))
-        (run-tf-probe! bin "bmm bf16 overlap C==B 719" (list bm-bf (bmt/mmoe-dymix-bmm-tc-name 'bf16) "1" "1" "5"))
-        (run-tf-probe! bin "bmm bf16 u32 ovf 719" (list bm-bf (bmt/mmoe-dymix-bmm-tc-name 'bf16) "1" "1" "6")))))
-  t)
-
 ;; Exercises vectorized E_t=0 MMoE cells (D=128 f32, D=256 bf16/f16) across E_s in {1,3,5,7,32}, T in {1..4}.
 (def- gate2a-bwd-fused-vec! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (test-packed-cell! sess "mmoe-f32-v128-t1-e1" (ple/make-mmoeplecfg 'f32 'bce 16 16 128 8 1 1 0) 121)
@@ -1223,8 +700,23 @@
     (check (cat "splitk-f16-cancellation packed d_w_t0[0]==256 got=" (str p0)) (f64= p0 256.0))
     t))
 
+;; Runs the probes that launch single kernels through the CUDA driver API: scalar fallbacks for offset slices, in-place parity,
+;; f16 round trips and 719 traps.
+(def- test-kernel-probes! ((dir str) (probe str)) -> bool (!io !exec)
+  (if (equal probe "")
+    (print "[SKIP] kernel probes: not built")
+    (progn (probes/run-group! probe dir 'packed) (probes/run-group! probe dir 'tower) (probes/run-group! probe dir 'train)))
+  t)
+
+;; Gate 1d: builds the kernel probes and checks them on a stand-in driver. Returns the program, or "" without a C compiler.
+(def- gate1d-probes! ((dir str)) -> str (!io !fs !fs-ro !exec)
+  (let ((cc (sh/which "cc")))
+    (if (or (null cc) (equal (probes/target) ""))
+      (progn (print (cat "[SKIP] Gate 1d: " (if (null cc) "cc not found" "no compiler target for this host"))) "")
+      (let ((probe (probes/build-probe! dir (str cc)))) (probes/check-standin! probe dir (str cc)) probe))))
+
 ;; Runs Gate 2a parity suite across MMoE/PLE, f32/bf16/f16, BCE/MSE, odd/aligned/limit/multi-CTA, NaN, scalar fallback.
-(def- gate2a-parity! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+(def- gate2a-parity! ((sess rt/RtSession) (dir str) (probe str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (test-packed-cell! sess "mmoe-f32-odd" (ple/make-mmoeplecfg 'f32 'bce 17 13 11 7 3 4 0) 101)
   (test-packed-cell! sess "ple-f32-odd" (ple/make-mmoeplecfg 'f32 'mse 17 13 11 7 3 2 2) 102)
   (test-packed-cell! sess "mmoe-f32-aln" (ple/make-mmoeplecfg 'f32 'bce 32 64 64 32 4 8 0) 107)
@@ -1266,9 +758,7 @@
   (test-nan-in-x-dt! sess 'f32)
   (test-nan-in-x-dt! sess 'bf16)
   (test-nan-in-x-dt! sess 'f16)
-  (test-packed-align-probe! dir)
-  (test-tower-fused-align-probe! dir)
-  (test-new-tc-align-trap-probe! dir)
+  (test-kernel-probes! dir probe)
   (print "[PASS] Gate 2a: packed infer/serve/train parity (vectorized bwd-fused, multi-tile BMM dr2/dr3/dr4, 16-bit Split-K, +2B/+4B fallback, 0 leaks)")
   t)
 
@@ -1744,6 +1234,7 @@
                  (gate1a-caps!)
                  (gate1b-fail-closed!)
                  (gate1c-ptxas! dir)
+                 (let ((probe (gate1d-probes! dir)))
                  (if (and (mh/cuda-masked-p)
                           (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
                    (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
@@ -1759,7 +1250,7 @@
                               (g2r (xa-try
                                     (lambda ()
                                       (ok "no-tf32" (rt/rt-set-tf32 sess nil))
-                                      (gate2a-parity! sess dir)
+                                      (gate2a-parity! sess dir probe)
                                       (gate2b-aba! sess)
                                       (gate2d-bench-dt! sess 'bf16)
                                       (gate2d-bench-dt! sess 'f16)
@@ -1768,7 +1259,7 @@
                          (rt/rt-stop sess)
                          (if (not (eq (at g2r 0) 'ok)) (error (str (at g2r 1))) t)
                          (gate2c-traps! launcher)
-                         (gate3! dir bin)))))
+                         (gate3! dir bin))))))
                  (print "M13_CR17_MMOE_PACKED_PASS")
                  0))))
     (sh/rm-rf dir)

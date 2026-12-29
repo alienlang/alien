@@ -1,0 +1,690 @@
+;;; Traces the CUDA plan verbs, PLAN_CREATE and PLAN_RUN of the unmodified runtime over a recording driver.
+;;;
+;;;   plan-traces CASES N [CASE | --tagged]
+;;;
+;;; CASES has one case per line. Each prints one digest of its N runs, or a quarter of them for a plan, and one of errno and
+;;; the floating-point flags. The last line has one digest of all traces. With CASE only that case runs and its trace is
+;;; printed. With --tagged all device addresses have the top byte 0xb4, as on AArch64 with tagged pointers.
+
+(import cuda_leaves.w49_pure_drivers.trace_kit)
+(import cuda_leaves.w49_pure_drivers.recording_driver)
+(import str :as s)
+
+(extern-c c-strtod "strtod" ((s c-str) (end c-ptr)) -> f64)
+(extern-c c-socketpair "socketpair" ((domain i32) (type i32) (protocol i32) (fds c-ptr)) -> i32)
+(extern-c c-setsockopt "setsockopt" ((fd i32) (level i32) (name i32) (p c-ptr) (n u32)) -> i32)
+(extern-c c-recv "recv" ((fd i32) (p c-ptr) (n u64) (flags i32)) -> i64)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c heap-start "heap_start" ((bad i64)) -> i64)
+(extern-c heap-count "heap_count" () -> i64)
+(extern-c rt-malloc "t_malloc" ((n i64)) -> c-ptr)
+(extern-c rt-calloc "t_calloc" ((n i64) (size i64)) -> c-ptr)
+
+(extern-c rt-unbind-tbe "ml_rt_tbe_fast_unbind" ((st c-ptr)) -> void)
+(extern-c rt-unbind-hstu "ml_rt_hstu_fast_unbind" ((st c-ptr)) -> void)
+(extern-c rt-unbind-topk "ml_rt_topk_fast_unbind" ((st c-ptr)) -> void)
+(extern-c rt-load-ops "ml_rt_cuda_ensure_plan_ops_mod" ((st c-ptr) (code c-ptr) (msg c-ptr) (n u64)) -> bool)
+(extern-c rt-load-recsys "ml_rt_cuda_ensure_plan_recsys_mod" ((st c-ptr) (code c-ptr) (msg c-ptr) (n u64)) -> bool)
+(extern-c rt-free-plan "ml_rt_plan_free_with_cg" ((st c-ptr) (pl c-ptr)) -> bool)
+(extern-c rt-free-slot "ml_rt_free_slot_idx" ((st c-ptr) (i i32)) -> void)
+(extern-c rt-new-slot "ml_rt_alloc_slot_ex" ((st c-ptr) (dt i32) (n i64) (zero bool) (h c-ptr) (msg c-ptr) (len u64)) -> i32)
+(extern-c rt-bf16 "ml_rt_f32_to_bf16" ((x f32)) -> u32)
+(extern-c rt-f16 "ml_rt_f32_to_f16" ((x f32)) -> u32)
+(extern-c rt-request "ml_handle_line" ((st c-ptr) (fd i32) (line c-ptr)) -> bool)
+(extern-c rt-create "ml_rt_plan_create_buf"
+          ((st c-ptr) (text c-ptr) (n u64) (id c-ptr) (bad c-ptr) (code c-ptr) (msg c-ptr) (len u64)) -> bool)
+(extern-c rt-clash "ml_rt_plan_cgp_scalar_clash" ((pl c-ptr) (d c-ptr) (n i32)) -> void)
+(extern-c rt-release-patch "ml_rt_plan_cgp_release" ((st c-ptr) (pl c-ptr)) -> void)
+(extern-c rt-start-pool "ml_rt_pool_init" ((p c-ptr)) -> void)
+(extern-c rt-stop-pool "ml_rt_pool_destroy" ((p c-ptr)) -> void)
+(extern-c rt-free-scratch "ml_rt_session_scratch_free" ((st c-ptr)) -> void)
+(extern-c rt-drain "ml_rt_host_pool_drain" ((st c-ptr)) -> void)
+
+;; Stops the driver when ok is false.
+(def- need ((what str) (ok bool)) -> bool (if ok t (error (cat "plan-traces: " what))))
+
+;; ---- Verb calls ----
+
+;; State of the runtime.
+(def- runtime () -> int !ffi (st))
+
+;; Operand i of the current verb: a slot address, an integer or a float.
+(def- slot ((i i64)) -> int !ffi (ffi-read-ptr (arr i) 0))
+(def- slot! ((i i64) (p int)) -> i64 !ffi (progn (ffi-write-ptr (arr i) 0 p) 0))
+(def- int-at ((i i64)) -> int !ffi (ffi-read-i64 (arr (fx+ 8 i)) 0))
+(def- c-int-at ((i i64)) -> i64 !ffi (signed32 (int-at i)))
+(def- word-at ((i i64)) -> int !ffi (unsigned64 (int-at i)))
+(def- float-at ((i i64)) -> f64 !ffi (ffi-read-f64 (arr (fx+ 18 i)) 0))
+
+;; Type and value of one parameter word: s0 slot 0, i0 integer 0, m0 that integer as a C int, u0 as uint64_t, z0 whether it
+;; is not 0, b0 its lowest bit, f0 float 0, and h, x and y the pointers that the caller gives.
+(def- word-type ((w str)) -> sym
+  (cdr (assoc (sub w 0 1)
+              '(("s" . c-ptr) ("i" . i64) ("m" . i32) ("u" . u64) ("z" . bool) ("b" . bool) ("f" . f64) ("h" . c-ptr)
+                ("x" . c-ptr) ("y" . c-ptr)))))
+(def- word-value ((w str)) -> any
+  (let ((k (sub w 0 1)) (i (if (fx= (len w) 1) 0 (fx- (byte w 1) 48))))
+    (cond ((equal k "s") `(slot ,i)) ((equal k "i") `(int-at ,i)) ((equal k "m") `(c-int-at ,i)) ((equal k "u") `(word-at ,i))
+          ((equal k "z") `(not (= (int-at ,i) 0))) ((equal k "b") `(= (mod (int-at ,i) 2) 1)) ((equal k "f") `(float-at ,i))
+          (t (string-to-symbol k)))))
+(def- word-params ((ws (list str)) (i i64)) -> (list any)
+  (if (null ws) '((code c-ptr) (msg c-ptr) (n u64))
+    (cons (list (string-to-symbol (cat "p" (str i))) (word-type (car ws))) (word-params (cdr ws) (fx+ i 1)))))
+(def- word-values ((ws (list str))) -> (list any)
+  (if (null ws) '(code msg n) (cons (word-value (car ws)) (word-values (cdr ws)))))
+
+;; (defverb name "symbol" "words"): a function that calls the verb with the state, the operands words and the error buffers.
+(defmacro defverb (name symbol words)
+  (let ((c (string-to-symbol (cat "c-" (str name)))) (ws (s/split-ws words)))
+    `(progn (extern-c ,c ,symbol ,(cons '(st c-ptr) (word-params ws 0)) -> bool)
+            (def- ,name ((h int) (x int) (y int) (code int) (msg int) (n i64)) -> bool !ffi
+              ,(cons c (cons '(runtime) (word-values ws)))))))
+
+(defverb emb "ml_rt_cuda_op_embedding_bag" "s0 s1 s2 s3 i0 i1 i2 m3 h")
+(defverb embb "ml_rt_cuda_op_embedding_bag_bwd" "s0 s1 s2 s3 i0 i1 i2 m3 h")
+(defverb rws "ml_rt_cuda_op_rowwise_adagrad_state" "s0 s1 s2 i0 i1 f0 h")
+(defverb rwp "ml_rt_cuda_op_rowwise_adagrad_param" "s0 s1 s2 i0 i1 f0 f1 f2 h")
+(defverb j2p "ml_rt_cuda_op_jagged_to_padded" "s0 s1 i0 i1 i2 x h")
+(defverb p2j "ml_rt_cuda_op_padded_to_jagged" "s0 s1 i0 i1 i2 i3 h")
+(defverb buck "ml_rt_cuda_op_bucketize" "s0 s1 z0 h")
+(defverb args "ml_rt_cuda_op_argsort" "s0 i0 i1 i2 z3 h")
+(defverb tbef "ml_rt_cuda_op_tbe_fwd" "s0 s1 s2 s3 s4 i0 i1 i2 m3 h")
+(defverb tbeq "ml_rt_cuda_op_tbe_quant_fwd" "s0 s1 s2 s3 s4 s5 i0 i1 i2 m3 m4 h")
+(defverb intf "ml_rt_cuda_op_interact_fwd" "s0 s1 i0 i1 i2 h")
+(defverb intb "ml_rt_cuda_op_interact_bwd" "s0 s1 s2 i0 i1 i2 h")
+(defverb bwd "ml_rt_cuda_op_tbe_bwd_adagrad" "s0 s1 s2 s3 s4 s5 s6 i0 i1 i2 f0 f1 f2 m3 m4 u5 u6 x h y")
+(defverb hf "ml_rt_cuda_op_hstu_fwd" "s0 s1 s2 s3 s4 i0 i1 i2 i3 i4 i5 f0 i6 i7 h")
+(defverb hb "ml_rt_cuda_op_hstu_bwd" "s0 s1 s2 s3 s4 s5 i0 i1 i2 i3 i4 i5 f0 i6 i7 h")
+(defverb topk "ml_rt_cuda_topk_f32" "s0 i0 i1 i2 s1 h")
+(defverb direct "ml_rt_cuda_tbe_bwd_direct" "s0 s1 s2 s3 s4 s5 s6 i0 i1 i2 f0 f1 f2 m3 b5 m4 u5 u6 h y")
+
+;; Name of each verb, then how many slots, integers and floats a case gives it.
+(def- verbs () -> (list any)
+  '(("EMB" 4 4 0) ("EMBB" 4 4 0) ("RWS" 3 2 1) ("RWP" 3 2 3) ("J2P" 2 4 1) ("P2J" 2 4 0) ("BUCK" 2 1 0) ("ARGS" 1 4 0)
+    ("TBEF" 5 4 0) ("TBEQ" 6 5 0)
+    ("INTF" 2 3 0) ("INTB" 3 3 0) ("BWD" 7 7 3) ("BWDC" 7 7 3) ("HF" 5 8 1) ("HB" 6 8 1) ("TOPK" 2 3 0) ("DIRECT" 7 7 3)))
+
+;; The padding value of J2P: a float or a double, by the case's own dtype.
+(def- padding () -> int !ffi
+  (let ((p (zeroed (size-of "AlienArg"))) (dt (c-int-at 3)))
+    (s! p "AlienArg.dtype" dt)
+    (if (fx= dt (size-of "DT_F32")) (ffi-write-f32 p (off "AlienArg.val") (float-at 0))
+        (ffi-write-f64 p (off "AlienArg.val") (float-at 0)))
+    p))
+
+;; Calls verb nm. h gets its result, x is the padding value of J2P or the scratch buffer of BWD, and y tells of a changed
+;; table or gets the second result of DIRECT.
+(def- call-verb ((nm str) (h int) (x int) (y int) (code int) (msg int) (n i64)) -> bool !ffi
+  (cond ((equal nm "EMB") (emb h x y code msg n))
+        ((equal nm "EMBB") (embb h x y code msg n))
+        ((equal nm "RWS") (rws h x y code msg n))
+        ((equal nm "RWP") (rwp h x y code msg n))
+        ((equal nm "J2P") (j2p h x y code msg n))
+        ((equal nm "P2J") (p2j h x y code msg n))
+        ((equal nm "BUCK") (buck h x y code msg n))
+        ((equal nm "ARGS") (args h x y code msg n))
+        ((equal nm "TBEF") (tbef h x y code msg n))
+        ((equal nm "TBEQ") (tbeq h x y code msg n))
+        ((equal nm "INTF") (intf h x y code msg n))
+        ((equal nm "INTB") (intb h x y code msg n))
+        ((equal nm "BWD") (bwd h x y code msg n))
+        ((equal nm "BWDC") (bwd 0 0 y code msg n))
+        ((equal nm "HF") (hf h x y code msg n))
+        ((equal nm "HB") (hb h x y code msg n)) ((equal nm "TOPK") (topk h x y code msg n)) (t (direct h x y code msg n))))
+
+;; ---- State between cases ----
+
+;; Gives the runtime an empty CUDA session over the recording driver.
+(def- fresh! () -> i64 !ffi
+  (let ((st (st)) (cg (elt (st) "RtState.cgraphs" 1)) (last (fx- (count-of "RtState.slots") 4)))
+    (fill (elt st "RtState.slots" 0) 0 (fx* 64 (size-of "RtSlot")))
+    (fill (elt st "RtState.slots" last) 0 (fx* 4 (size-of "RtSlot")))
+    (rt-unbind-tbe st) (rt-unbind-hstu st) (rt-unbind-topk st)
+    (fill (cu) 0 (size-of "CudaApi"))
+    (fill (fld st "RtState.fn_plan_muon") 0 (fx* 8 (count-of "RtState.fn_plan_muon")))
+    (fill (var scratch) 0 (size-of "RtCudaScratch"))
+    (var! allocs 0)
+    (s! st "RtState.is_cuda" 1 "RtState.poisoned" 0 "RtState.cuda_launches" 0 "RtState.cuda_allocs" 0 "RtState.cu_pool_len" 0
+        "RtState.cu_pool_bytes" 0 "RtState.free_slot_head" 0 "RtState.last_new_slot" 0 "RtState.active_handles" 0
+        "RtState.active_bytes" 0 "RtState.peak_bytes" 0 "RtState.handle_seed" 5 "RtState.comp_epoch" 7
+        "RtState.plan_warmup_dry" 0 "RtState.plan_own_capture" 0)
+    (install-driver!)
+    (release (g cg "RtCudaGraph.owned"))
+    (fill cg 0 (size-of "RtCudaGraph"))
+    0))
+
+;; Element type of the letter after the dollar sign, and bytes of an element.
+(def- dtype ((c str)) -> i64
+  (cond ((equal c "f") (size-of "DT_F32"))
+        ((equal c "b") (size-of "DT_BF16"))
+        ((equal c "h") (size-of "DT_F16"))
+        ((equal c "i") (size-of "DT_I32"))
+        ((equal c "l") (size-of "DT_I64")) ((equal c "d") (size-of "DT_F64")) (t (size-of "DT_U8"))))
+(def- letter-bytes ((c str)) -> i64
+  (cond ((member c '("l" "d")) 8) ((member c '("f" "i")) 4) ((member c '("b" "h")) 2) (t 1)))
+
+;; Address of session slot i.
+(def- session-slot ((i i64)) -> int !ffi (elt (st) "RtState.slots" i))
+
+;; Makes the slots of the case words ts for operands i to n - 1. A word without a dollar sign is no slot.
+(def- build-slots! ((ts (list str)) (i i64) (n i64)) -> (list str) !ffi
+  (cond ((fx>= i n) ts)
+        ((not (s/starts-with (car ts) "$")) (slot! i 0) (build-slots! (cdr ts) (fx+ i 1) n))
+        (t (let* ((k (fx+ (num slots) 1))
+                  (p (session-slot k))
+                  (c (sub (car ts) 1 2))
+                  (m (s/parse-int-strict (sub (car ts) 2 (len (car ts)))))
+                  (bytes (* m (letter-bytes c))))
+             (fill p 0 (size-of "RtSlot"))
+             (s! p "RtSlot.in_use" 1 "RtSlot.is_cuda" 1 "RtSlot.gen" 1 "RtSlot.numel" m "RtSlot.dtype" (dtype c)
+                 "RtSlot.nbytes" bytes "RtSlot.alloc_bytes" bytes "RtSlot.dev_ptr" (device-base (* 1099511627776 k)))
+             (var! slots k) (slot! i p)
+             (build-slots! (cdr ts) (fx+ i 1) n)))))
+
+;; Stores the numbers ts as integers 0 to ni - 1 and then as floats.
+(def- build-numbers! ((ts (list str)) (i i64) (ni i64) (nf i64)) -> bool !ffi
+  (cond ((null ts) (need "a case has too few operands" (fx= i (fx+ ni nf))))
+        ((fx< i ni) (ffi-write-i64 (arr (fx+ 8 i)) 0 (s/parse-int-strict (car ts))) (build-numbers! (cdr ts) (fx+ i 1) ni nf))
+        (t (need "a case has too many operands" (fx< i (fx+ ni nf)))
+           (ffi-write-f64 (arr (fx+ 18 (fx- i ni))) 0 (c-strtod (car ts) 0))
+           (build-numbers! (cdr ts) (fx+ i 1) ni nf))))
+
+;; ---- Mutations of a verb case ----
+
+(def- int-edges () -> (list int)
+  '(-1 0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 63 64 65 127 128 129 255 256 257 511 512 513 1023 1024 1025 65535 65536 2147483647
+    2147483648 4294967296
+    1099511627776 9223372036854775807 -9223372036854775808 2305843009213693951))
+;; Zeros of both signs, ones, values that float cannot hold, NaN, infinities and a factor just above 3.
+(def- float-edges () -> (list f64)
+  (list 0.0 (bits->f64 9223372036854775808) 1.0 -1.0 0.1 1e-46 1e39 1e300 -1e39 (bits->f64 9221120237041090560)
+        (bits->f64 9218868437227405312)
+        (bits->f64 18442240474082181120) 3.0000001))
+
+;; Changes one thing about slot p: dtype, size, address or a flag.
+(def- mutate-slot! ((p int)) -> i64 !ffi
+  (let ((k (rnd 12)) (n (g p "RtSlot.numel")) (bytes (g p "RtSlot.nbytes")) (d (g p "RtSlot.dev_ptr")))
+    (cond ((fx< k 2) (s! p "RtSlot.dtype" (dtype (nth (rnd 7) '("f" "b" "i" "l" "u" "h" "d")))))
+          ((fx= k 2) (s! p "RtSlot.numel" (+ n (if (fx= (rnd 2) 0) -1 1))))
+          ((fx= k 3) (s! p "RtSlot.numel" (if (< n 0) (- 0 (/ (- 0 n) 2)) (/ n 2))))
+          ((fx= k 4) (s! p "RtSlot.numel" (* n 2) "RtSlot.nbytes" (* bytes 2)))
+          ((fx= k 5) (s! p "RtSlot.numel" 0 "RtSlot.nbytes" 0))
+          ((fx= k 6) (s! p "RtSlot.dev_ptr" (+ d (fxshl 1 (rnd 9)))))
+          ((fx= k 7) (let* ((o (g (session-slot (fx+ 1 (rnd (num slots)))) "RtSlot.dev_ptr")) (by (fx* 4 (rnd 3))))
+                       (s! p "RtSlot.dev_ptr" (+ o by))))
+          ((fx= k 8) (s! p "RtSlot.is_cuda" 0 "RtSlot.host_ptr" 39312))
+          ((fx= k 9) (s! p "RtSlot.is_readonly" 1))
+          ((fx= k 10) (s! p "RtSlot.is_kv_pool" 1))
+          (t (s! p "RtSlot.numel" (nth (rnd 40) (int-edges)))))
+    0))
+
+;; Changes one operand of a verb with ns slots, ni integers and nf floats.
+(def- mutate! ((ns i64) (ni i64) (nf i64)) -> i64 !ffi
+  (let ((k (rnd 12)))
+    (cond ((fx< k 4) (let* ((x (nth (rnd 40) (int-edges))) (i (rnd ni))) (ffi-write-i64 (arr (fx+ 8 i)) 0 x) 0))
+          ((and (fx< k 5) (fx> nf 0))
+           (let* ((x (nth (rnd 13) (float-edges))) (i (rnd nf))) (ffi-write-f64 (arr (fx+ 18 i)) 0 x) 0))
+          ((fx< k 6) (slot! (rnd ns) 0))
+          ((fx< k 7) (let* ((a (rnd ns)) (b (rnd ns))) (slot! a (slot b))))
+          (t (let ((p (slot (rnd ns)))) (if (= p 0) 0 (mutate-slot! p)))))))
+
+;; Runs f n times.
+(def- repeat! ((n i64) (f (fn () any !ffi))) -> i64 !ffi (if (fx<= n 0) 0 (progn (f) (repeat! (fx- n 1) f))))
+;; Whether a run after the first few has the event that n draws give once. Without a draw before run from.
+(def- chance ((run i64) (from i64) (n i64)) -> bool !ffi (and (fx> run from) (fx= (rnd n) 0)))
+
+;; ---- One run of a verb case ----
+
+;; Loads both plan modules without a trace, so the verb finds its kernels.
+(def- warm-up! () -> i64 !ffi
+  (let ((code (zeroed 64)) (msg (zeroed 256)))
+    (var! quiet 1)
+    (rt-load-ops (st) code msg 256) (rt-load-recsys (st) code msg 256)
+    (var! quiet 0)
+    (release code) (release msg)))
+
+;; "1" for each of the n function pointers from p on that is set and "0" for the others.
+(def- set-marks ((p int) (i i64) (n i64)) -> str !ffi
+  (if (fx>= i n) "" (cat (if (= (ffi-read-ptr p (fx* i 8)) 0) "0" "1") (set-marks p (fx+ i 1) n))))
+;; Epochs of slots i to n.
+(def- epochs ((i i64) (n i64)) -> str !ffi
+  (if (fx> i n) "" (cat " " (str (signed32 (g (session-slot i) "RtSlot.last_use_epoch"))) (epochs (fx+ i 1) n))))
+(def- numbers ((i i64) (n i64)) -> str !ffi (if (fx>= i n) "" (cat " " (str (int-at i)) (numbers (fx+ i 1) n))))
+
+;; State of the session and of the scratch buffer after a verb.
+(def- verb-state () -> str !ffi
+  (let ((st (st)) (sc (var scratch)))
+    (cat " act=" (str (g st "RtState.active_handles")) "/" (str (g st "RtState.active_bytes")) " free="
+         (str (g st "RtState.free_slot_head"))
+         " last=" (str (g st "RtState.last_new_slot")) " pool=" (str (g st "RtState.cu_pool_len"))
+         " F" (str (g (elt st "RtState.cgraphs" 1) "RtCudaGraph.failed_capture")) " sc=" (hex (g sc "RtCudaScratch.ptr")) ","
+         (str (g sc "RtCudaScratch.bytes")) "," (str (g sc "RtCudaScratch.dirty")) "," (str (g sc "RtCudaScratch.zoff")) ","
+         (str (g sc "RtCudaScratch.zbytes")) " " (epochs 1 (num slots)) (set-marks (fld (cu) "CudaApi.fn_plan_emb_bag") 0 13)
+         (set-marks (fld (cu) "CudaApi.fn_pr_tbe_fwd") 0 17) " m" (if (= (g (cu) "CudaApi.plan_ops_mod") 0) "0" "1")
+         (if (= (g (cu) "CudaApi.plan_recsys_mod") 0) "0" "1") "\n")))
+
+;; A dirty scratch buffer of a random size, as an earlier verb could have left it.
+(def- used-scratch! () -> i64 !ffi
+  (let* ((bytes (fxshl 1 (fx+ 12 (rnd 20)))) (dirty (rnd 2)) (at (fx* 512 (rnd 2))))
+    (s! (var scratch) "RtCudaScratch.ptr" (device-base 123145302310912) "RtCudaScratch.bytes" bytes "RtCudaScratch.dirty" dirty
+        "RtCudaScratch.zoff" at "RtCudaScratch.zbytes" 64)
+    0))
+
+;; Marks the session as recording graph 1, or not.
+(def- capturing! ((on bool)) -> i64 !ffi
+  (let ((b (if on 1 0)))
+    (s! (cu) "CudaApi.is_capturing" b "CudaApi.capturing_gid" 1)
+    (s! (elt (st) "RtState.cgraphs" 1) "RtCudaGraph.in_use" b)
+    (s! (st) "RtState.plan_own_capture" (if (and on (not (fx= (rnd 2) 0))) 1 0))
+    0))
+
+;; Calls the verb and traces its result, texts and what it left behind.
+(def- trace-verb! ((nm str) (run i64) (no-pad bool) (msg-size i64)) -> i64 !ffi
+  (let* ((h (zeroed 8)) (y (zeroed 8)) (code (zeroed 64)) (msg (zeroed 256)) (direct? (equal nm "DIRECT"))
+         (pad (if (and (equal nm "J2P") (not no-pad)) (padding) 0)) (x (if (equal nm "BWD") (var scratch) pad)))
+    (ffi-write-u64 h 0 77)
+    (ffi-write-bytes msg 256 "KEEP")
+    (var! plain (if (fx< run 2) 1 0))
+    (env-start!)
+    (let ((ok (guarded (call-verb nm h x y code msg msg-size))))
+      (var! plain 0)
+      (if direct? (lg (cat " h2=" (str (ffi-read-u64 y 0)))) nil)
+      (fold-env!)
+      (lg (cat " => " (if ok "1" "0") " " (text-at code 64) "|" (text-at msg 256) " h=" (hex (ffi-read-u64 h 0)) " n="
+               (str (g (st) "RtState.cuda_launches")) " p" (str (g (st) "RtState.poisoned")) " mut"
+               (if direct? "0" (str (ffi-read-u8 y 0))) (verb-state))))
+    (release h) (release y) (release code) (release msg) (release pad)))
+
+;; Run i of verb case cs. Runs 0 and 1 are as written, with a real and a mock driver. Later ones start with loaded modules or
+;; not, have changed operands and record a graph, and from the fourth run on a driver call can fail.
+(def- run-verb! ((cs str) (i i64)) -> i64 !ffi
+  (fresh!) (var! calls 0) (var! fail 0) (var! slots 0)
+  (s! (cu) "CudaApi.is_mock" (fxand i 1))
+  (let* ((ts (s/split-ws cs)) (nm (car ts)) (spec (cdr (assoc nm (verbs)))) (ns (nth 0 spec)) (ni (nth 1 spec)) (nf (nth 2 spec))
+         (warm (and (fx> i 1) (not (fx= (rnd 4) 0)))) (cap (chance i 3 6)))
+    (if warm (warm-up!) nil)
+    (build-numbers! (build-slots! (cdr ts) 0 ns) 0 ni nf)
+    (s! (st) "RtState.last_new_slot" (num slots))
+    (if (fx> i 1) (repeat! (rnd 3) (lambda () -> any (mutate! ns ni nf))) nil)
+    (let ((no-pad (chance i 1 20)))
+      (if (chance i 1 8) (s! (st) "RtState.plan_warmup_dry" 1) nil)
+      (if (chance i 3 30) (s! (st) "RtState.last_new_slot" (fx- (fx- (count-of "RtState.slots") 1) (rnd 2))) nil)
+      (if (chance i 3 4) (used-scratch!) nil)
+      (capturing! cap)
+      (var! calls 0)
+      (var! fail (if (chance i 3 4) (fx+ 1 (rnd (if (fx= (rnd 3) 0) 45 12))) 0))
+      (let ((msg-size (if (chance i 3 16) (rnd 40) 256)))
+        (lg (cat nm (numbers 0 ni) " [w" (if warm "1" "0") " c" (if cap "1" "0") " m" (str (fxand i 1)) " f" (str (num fail))
+                 "] ->"))
+        (trace-verb! nm i no-pad msg-size)))
+    (s! (cu) "CudaApi.is_capturing" 0)
+    0))
+
+;; ---- Requests and plans ----
+
+;; Everything that the runtime has written to its socket. errno is left at 0.
+(def- take! () -> str !ffi
+  (let ((n (receive! (var reply) 0)))
+    (ffi-write-u8 (var reply) n 0)
+    (var! errno 0)
+    (text-at (var reply) 200000)))
+(def- receive! ((p int) (n i64)) -> i64 !ffi
+  (let ((k (if (fx< n 199999) (c-recv (num read-fd) (+ p n) (fx- 199999 n) 64) 0))) (if (fx> k 0) (receive! p (fx+ n k)) n)))
+
+;; The reply s in brackets, in pieces of at most 700 bytes.
+(def- pieces ((s str)) -> str (if (fx> (len s) 700) (cat "<" (sub s 0 700) ">" (pieces (sub s 700 (len s)))) (cat "<" s ">")))
+
+;; Traces and returns the reply. errno stays what the request left. An empty reply has a space before its name.
+(def- reply! ((what str)) -> str !ffi
+  (let* ((e (num errno)) (s (take!)))
+    (var! errno e)
+    (lg-long! (cat (if (equal s "") " " "") what (pieces s)))
+    s))
+;; Adds a text of any length to the trace.
+(def- lg-long! ((s str)) -> i64 !ffi (if (fx> (len s) 1000) (progn (lg (sub s 0 1000)) (lg-long! (sub s 1000 (len s)))) (lg s)))
+
+;; FNV-1a of the bytes that slot p holds on the host.
+(def- content ((p int)) -> int !ffi
+  (let ((h (g p "RtSlot.host_ptr"))) (if (= h 0) 1469598103934665603 (fnv1a 1469598103934665603 h (g p "RtSlot.nbytes")))))
+;; Slots i to n that are in use, with dtype, size and the device address or the content.
+(def- slot-texts ((i i64) (n i64) (acc (list str))) -> str !ffi
+  (if (fx> i n) (string-join (reverse acc) "")
+    (let ((p (session-slot i)))
+      (slot-texts (fx+ i 1) n
+        (if (= (g p "RtSlot.in_use") 0) acc
+          (cons (cat " " (str i) ":" (str (g p "RtSlot.dtype")) ":" (str (g p "RtSlot.numel")) ":"
+                     (hex (if (= (g p "RtSlot.is_cuda") 0) (content p) (g p "RtSlot.dev_ptr")))) acc))))))
+(def- trace-state! () -> i64 !ffi
+  (let* ((st (st)) (last (g st "RtState.last_new_slot")))
+    (lg (cat " [p" (str (g st "RtState.poisoned")) " act=" (str (g st "RtState.active_handles")) "/"
+             (str (g st "RtState.active_bytes")) "/"
+             (str (g st "RtState.peak_bytes")) " last=" (str last) " free=" (str (g st "RtState.free_slot_head"))
+             " l=" (str (g st "RtState.cuda_launches")) " a=" (str (g st "RtState.cuda_allocs")) " ep="
+             (str (g st "RtState.comp_epoch"))
+             " pool=" (str (g st "RtState.cu_pool_len")) " ha=" (str (g st "RtState.host_allocs")) " cr="
+             (str (g st "RtState.cg_patch_hits")) "/"
+             (str (g st "RtState.cg_patch_fallbacks")) "/" (str (g st "RtState.cg_d2d_bytes_saved")) "/"
+             (str (g st "RtState.cg_patch_rejects")) "]"))
+    (lg-long! (slot-texts 1 (if (fx< last 39) last 39) nil))))
+
+;; Sends request t, then traces the reply under the name what and the state. Returns the reply.
+(def- request! ((what str) (t str)) -> str !ffi
+  (let ((line (text! (cat "V1 9 " t))))
+    (guarded (rt-request (st) (num send-fd) line))
+    (release line)
+    (let ((r (reply! what))) (trace-state!) r)))
+
+;; Frees the plans from i on.
+(def- free-plans! ((i i64)) -> i64 !ffi
+  (if (fx>= i (count-of "RtState.plans")) 0
+    (let* ((at (elt (st) "RtState.plans" i)) (pl (ffi-read-ptr at 0)))
+      (if (= pl 0) nil
+        (progn (ffi-write-ptr at 0 0) (s! (st) "RtState.poisoned" 0) (s! (cu) "CudaApi.is_capturing" 0 "CudaApi.capture_stuck" 0)
+               (rt-free-plan (st) pl)))
+      (free-plans! (fx+ i 1)))))
+;; Frees the host tensors in slots i to n.
+(def- free-host-slots! ((i i64) (n i64)) -> i64 !ffi
+  (if (fx> i n) 0
+    (let ((p (session-slot i)))
+      (if (and (= (g p "RtSlot.in_use") 1) (= (g p "RtSlot.is_cuda") 0))
+          (progn (s! (st) "RtState.poisoned" 0) (rt-free-slot (st) i)) nil)
+      (free-host-slots! (fx+ i 1) n))))
+
+;; Drops what the last plan left and starts a CUDA or a CPU session.
+(def- fresh-plans! ((cuda bool)) -> i64 !ffi
+  (let ((st (st)) (c (if cuda 1 0)))
+    (heap-start 0)
+    (var! quiet 1)
+    (free-plans! 1)
+    (free-host-slots! 1 (g st "RtState.last_new_slot"))
+    (release (g (cu) "CudaApi.optim_ctx")) (s! (cu) "CudaApi.optim_ctx" 0)
+    (var! quiet 0)
+    (fresh!)
+    (s! st "RtState.is_cuda" c) (s! (cu) "CudaApi.loaded" c "CudaApi.is_mock" 1)
+    (var! graphs 0)
+    (s! st "RtState.plan_async_maybe" 0 "RtState.plan_async_lost" 0 "RtState.comp_any_slot_epoch" 0
+        "RtState.comp_completed_epoch" 0 "RtState.live_plan_cgraph_count" 0 "RtState.plan_seq" 0)
+    (install-graph-driver! c)
+    (install-kernel! c)))
+
+;; ---- Operands of a plan case ----
+
+;; Bytes of element i of a tensor of n elements of type c in slot s: a wave of 23 floats, or index-like integers.
+(def- put-element! ((p int) (c str) (s i64) (n i64) (i i64)) -> i64 !ffi
+  (let ((x (f64* (f64 (fx- (fxmod (fx+ (fx* i 7) (fx* s 3)) 23) 9)) 0.25))
+        (k (cond ((fx= n 3) (fx* i 5)) ((fx= n 5) (fx* i 10)) (t (fx/ i 3)))))
+    (cond ((equal c "f") (ffi-write-f32 p (fx* i 4) x)) ((equal c "b") (ffi-write-u16 p (fx* i 2) (fxand (rt-bf16 x) 65535)))
+          ((equal c "h") (ffi-write-u16 p (fx* i 2) (fxand (rt-f16 x) 65535)))
+          ((equal c "u") (ffi-write-u8 p i (fxand (fx+ (fx* i 37) 11) 255)))
+          ((equal c "l") (ffi-write-i64 p (fx* i 8) k)) ((equal c "i") (ffi-write-i32 p (fx* i 4) k)) (t nil))
+    0))
+(def- put-elements! ((p int) (c str) (s i64) (n i64) (i i64) (to i64)) -> i64 !ffi
+  (if (fx>= i to) 0 (progn (put-element! p c s n i) (put-elements! p c s n (fx+ i 1) to))))
+;; Repeats the first done of size bytes at p.
+(def- repeat-bytes! ((p int) (done i64) (size i64)) -> i64 !ffi
+  (if (fx>= done size) 0
+      (let ((k (if (fx< done (fx- size done)) done (fx- size done)))) (copy (+ p done) p k) (repeat-bytes! p (fx+ done k) size))))
+;; Fills a host tensor. The float wave repeats, and only small tensors have another type.
+(def- fill-tensor! ((p int) (c str) (s i64) (n i64)) -> i64 !ffi
+  (if (and (member c '("f" "b" "h")) (fx> n 23))
+    (progn (put-elements! p c s n 0 23) (repeat-bytes! p (fx* 23 (letter-bytes c)) (fx* n (letter-bytes c))))
+    (put-elements! p c s n 0 n)))
+
+;; Makes the tensor of the word w, which starts with its dollar sign, and returns its handle.
+(def- new-tensor! ((w str) (cuda bool)) -> str !ffi
+  (let ((c (sub w 1 2)) (n (s/parse-int-strict (sub w 2 (len w)))) (h (zeroed 8)) (msg (zeroed 128)))
+    (var! quiet 1)
+    (let ((s (rt-new-slot (st) (dtype c) n t h msg 128)))
+      (var! quiet 0)
+      (need "tensor allocated" (fx> s 0))
+      (if cuda nil (fill-tensor! (g (session-slot s) "RtSlot.host_ptr") c s n))
+      (let ((r (str (ffi-read-u64 h 0)))) (release h) (release msg) r))))
+
+;; Makes an optimizer state and returns its handle. The first run traces the reply.
+(def- new-optimizer! ((run i64)) -> str !ffi
+  (let ((line (text! "V1 9 OPTIM_STATE_NEW 1024 2.0 0.5 2000")))
+    (var! quiet 1)
+    (rt-request (st) (num send-fd) line)
+    (release line)
+    (let ((m (take!)))
+      (var! quiet 0)
+      (if (fx= run 0) (lg (cat "{" m "}")) nil)
+      (let ((k (string-find m "OK 9 " 0))) (if (fx< k 0) "0" (car (s/split-ws (sub m (fx+ k 5) (len m)))))))))
+
+;; Position of the first byte of s from i on that is no digit.
+(def- digits-end ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-end s (fx+ i 1)) i))
+;; The case text with every operand made and replaced by its handle: $S a new optimizer state, $T the last one, and else a
+;; type letter and a number of elements.
+(def- expand! ((cs str) (run i64) (cuda bool) (last str) (acc (list str))) -> str !ffi
+  (let ((d (string-find cs "$" 0)))
+    (if (fx< d 0) (string-join (reverse (cons cs acc)) "")
+      (let* ((c (sub cs (fx+ d 1) (fx+ d 2))) (end (if (member c '("S" "T")) (fx+ d 2) (digits-end cs (fx+ d 2))))
+             (h (cond ((equal c "T") last) ((equal c "S") (new-optimizer! run)) (t (new-tensor! (sub cs d end) cuda)))))
+        (expand! (sub cs end (len cs)) run cuda (if (equal c "S") h last) (cons h (cons (sub cs 0 d) acc)))))))
+
+;; ---- Mutations of a plan text ----
+
+;; Words that replace one of the text. The last two are only for CUDA.
+(def- tokens () -> (list str)
+  '("0" "1" "-1" "2" "7" "64" "none" "p:0" "p:1" "p:2" "r:0" "r:1" "h:1" "x" "f32" "bf16" "f16" "1e999" "nan" "0.5" "relu" "bias"
+    "65537" "ZERO_ONCE" "UNINIT"
+    "s:f32:2.5" "w:f32:p:0" "r:f32:r:0" "9223372036854775807" "4294967296"))
+;; Positions after a space, last first.
+(def- word-starts ((s str) (i i64) (acc (list i64))) -> (list i64)
+  (let ((k (string-find s " " i))) (if (fx< k 0) (reverse acc) (word-starts s (fx+ k 1) (cons (fx+ k 1) acc)))))
+;; End of the word at i.
+(def- word-end ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (member (sub s i (fx+ i 1)) '(" " ";" "|"))) i (word-end s (fx+ i 1))))
+;; Drops, doubles or replaces a word of s.
+(def- mutate-text ((s str) (cuda bool)) -> str !ffi
+  (let ((starts (word-starts s 0 nil)))
+    (if (null starts) s
+      (let* ((a (nth (rnd (len starts)) starts))
+             (tail (sub s (word-end s a) (len s)))
+             (w (nth (rnd (if cuda 30 28)) (tokens)))
+             (k (rnd 8)))
+        (cat (sub s 0 a)
+             (cond ((fx= k 0) (if (equal tail "") "" (sub tail 1 (len tail))))
+                   ((fx= k 1) (cat w " " w tail))
+                   (t (cat w tail))))))))
+(def- mutate-times ((n i64) (s str) (cuda bool)) -> str !ffi (if (fx= n 0) s (mutate-times (fx- n 1) (mutate-text s cuda) cuda)))
+
+;; ---- One run of a plan case ----
+
+;; Runs plan id four times on the operands in, asks for its description and frees it. Returns the last reply.
+(def- use-plan! ((id i64) (in str) (run i64)) -> str !ffi
+  (var! plain (if (fx= run 0) 1 0))
+  (repeat! 4 (lambda () -> any
+               (request! "run" (cat "PLAN_RUN " (str id) " " in))
+               (if (= (g (cu) "CudaApi.is_capturing") 0) nil (lg "!cap"))))
+  (request! "info" (cat "PLAN_INFO " (str id)))
+  (request! "free" (cat "PLAN_FREE " (str id))))
+
+;; Creates the plan in the text o, whose lines end with a semicolon and whose operands follow a bar, and uses it.
+(def- create-and-use! ((o str) (run i64)) -> str !ffi
+  (let* ((bar (string-find o "|" 0))
+         (plan (s/replace-all (if (fx< bar 0) o (sub o 0 bar)) ";" "\n"))
+         (in (if (fx< bar 0) "0 0" (sub o (fx+ bar 1) (len o))))
+         (p (text! plan)) (id (zeroed 4)) (bad (zeroed 4)) (code (zeroed 64)) (msg (zeroed 256)))
+    (ffi-write-i32 bad 0 -7)
+    (ffi-write-bytes code 64 "ECODE")
+    (ffi-write-bytes msg 256 "EBUF")
+    (let ((ok (guarded (rt-create (st) p (len plan) id bad code msg 256))) (n 0))
+      (lg (cat " create=" (if ok "1" "0") " " (str (ffi-read-i32 bad 0)) " " (text-at code 64) "|" (text-at msg 256)))
+      (trace-state!)
+      (let ((r (if ok (use-plan! (ffi-read-i32 id 0) in run) "")))
+        (release p) (release id) (release bad) (release code) (release msg)
+        r))))
+
+;; Run i of a plan or request case: ~ for the CPU, ^ for CUDA with graph capture, else eager CUDA. Later runs change words of
+;; the text, the driver and the session, and let a driver call fail. oom names a host allocation to fail. Returns the last reply.
+(def- run-plan! ((case str) (i i64) (oom i64)) -> str !ffi
+  (let* ((graph (s/starts-with case "^"))
+         (cuda (not (s/starts-with case "~")))
+         (cs (if (and cuda (not graph)) case (sub case 1 (len case)))))
+    (var! fail 0) (var! calls 0)
+    (fresh-plans! cuda)
+    (s! (st) "RtState.plan_cgraph_mode" (if graph 1 0))
+    (let* ((text (expand! cs i cuda "0" nil))
+           (o (if (and (fx> i 0) (not (fx= (rnd 3) 0))) (mutate-times (fx+ 1 (rnd 2)) text cuda) text)))
+      (if (chance i 2 5) (s! (cu) "CudaApi.is_mock" 0) nil)
+      (if (chance i 2 6) (c-setenv "ALIEN_ML_PLAN_CG_PATCH" "1" 1) (c-unsetenv "ALIEN_ML_PLAN_CG_PATCH"))
+      (if (chance i 2 9)
+          (s! (st) "RtState.free_slot_head" 0 "RtState.last_new_slot" (fx- (fx- (count-of "RtState.slots") 1) (rnd 4))) nil)
+      (lg (cat (str i) " " o " ->"))
+      (let ((bad (if (and (fx> i 1) cuda (not (fx= (rnd 2) 0))) (fx+ 1 (rnd (if (fx= (rnd 2) 0) 90 12))) 0)))
+        (var! calls 0) (var! fail bad))
+      (heap-start oom)
+      (env-start!)
+      (let ((r (if (s/starts-with o "V:") (progn (var! plain (if (fx= i 0) 1 0)) (request! "R" (sub o 2 (len o))))
+                   (create-and-use! o i))))
+        (var! plain 0)
+        (fold-env!)
+        (lg "\n")
+        (var! fail 0)
+        r))))
+
+;; ---- Checks beside the traces ----
+
+;; Fails each host allocation of a multi-tensor AdamW request in turn. The validation area and the descriptor report their own
+;; failure, in that order, and nothing is launched.
+(def- check-oom! ((verb str) (case str) (n i64) (seen i64)) -> i64 !ffi
+  (var! quiet 1)
+  (let ((r (run-plan! case 0 n)))
+    (var! quiet 0)
+    (if (fx< (heap-count) n)
+      (progn (need (cat verb ": both allocations seen, then one launch: " r)
+                   (and (fx= seen 2) (s/contains r "OK 9") (= (g (st) "RtState.cuda_launches") 1))) 0)
+      (let ((area (s/contains r (cat "ERR_OOM " verb " alloc failed")))
+            (descriptor (s/contains r (cat "ERR_OOM " verb " descriptor alloc failed"))))
+        (need (cat verb ", allocation " (str n) ": " r) (if area (fx= seen 0) (and descriptor (fx= seen 1))))
+        (need (cat verb ": nothing launched") (and (= (g (st) "RtState.cuda_launches") 0) (= (g (st) "RtState.poisoned") 0)))
+        (check-oom! verb case (fx+ n 1) (if (fx= seen (if descriptor 1 0)) (fx+ seen 1) seen))))))
+
+;; An allocation of no bytes can be the one that fails, too.
+(def- check-empty-oom! () -> i64 !ffi
+  (heap-start 1)
+  (need "malloc of 0 bytes fails" (= (rt-malloc 0) 0))
+  (heap-start 1)
+  (need "calloc of 0 bytes fails" (= (rt-calloc 8 0) 0))
+  (heap-start 1)
+  (need "calloc of the most elements of 0 bytes fails" (= (rt-calloc 9223372036854775792 0) 0))
+  (heap-start 0))
+
+;; Address of the first plan from i on.
+(def- first-plan ((i i64)) -> int !ffi
+  (let ((p (ffi-read-ptr (elt (st) "RtState.plans" i) 0))) (if (= p 0) (first-plan (fx+ i 1)) p)))
+
+;; A buffer whose address range holds a 64-bit scalar of the plan must not be patched, and none may be if the plan cannot be
+;; read: case 0 is a clash, 1 a shorter buffer, 2 one that starts later and 3 an unreadable plan. The first tally of a patched
+;; plan replaces its share of the session counters.
+(def- check-patch-rules! () -> i64 !ffi
+  (var! quiet 1)
+  (fresh-plans! t)
+  (let* ((text "INPUTS 2\nOUTPUTS 1 0\nNOPS 1\nKERNEL_LAUNCH 1 1 1 1 64 1 1 0 3 r:f32:p:0 w:f32:p:1 s:i64:1099511627876")
+         (p (text! text))
+         (out (zeroed 8)) (code (zeroed 64)) (msg (zeroed 256)) (st (st)))
+    (let ((ok (rt-create st p (len text) out (+ out 4) code msg 256)))
+      (need (cat "patch plan created: " (text-at code 64) " " (text-at msg 256)) ok))
+    (release p) (release out) (release code) (release msg)
+    (let* ((pl (first-plan 1)) (kl (g (g pl "RtCompiledPlan.ops") "RtPlanOp.klaunch")))
+      (need "launch with three arguments" (= (g kl "RtPlanKernelLaunch.nargs") 3))
+      (check-clash! pl kl 0)
+      (let ((patch (zeroed (size-of "RtCgPatch"))))
+        (need "no patch yet" (= (g pl "RtCompiledPlan.cg_patch") 0))
+        (s! pl "RtCompiledPlan.cg_patch" patch "RtCompiledPlan.cg_patch_hits" 5)
+        (s! st "RtState.cg_patch_hits" 105)
+        (rt-release-patch st pl)
+        (need "session counters" (= (g st "RtState.cg_patch_hits") (+ 100 (g pl "RtCompiledPlan.cg_patch_hits"))))
+        (s! pl "RtCompiledPlan.cg_patch" 0)
+        (release patch)))
+    (var! quiet 0)
+    0))
+(def- check-clash! ((pl int) (kl int) (c i64)) -> i64 !ffi
+  (if (fx= c 4) 0
+    (let* ((size (size-of "RtCgpBufDesc")) (d (zeroed (fx* 2 size))) (d2 (+ d size)))
+      (s! d "RtCgpBufDesc.base" (if (fx= c 2) 1099511627877 1099511627776) "RtCgpBufDesc.span" (if (fx= c 1) 100 4096)
+          "RtCgpBufDesc.limit" 4096
+            "RtCgpBufDesc.cand" 1)
+      (s! d2 "RtCgpBufDesc.base" 2199023255552 "RtCgpBufDesc.span" 4096 "RtCgpBufDesc.limit" 4096 "RtCgpBufDesc.cand" 1)
+      (if (fx= c 3) (s! kl "RtPlanKernelLaunch.nargs" -1) nil)
+      (rt-clash pl d 2)
+      (s! kl "RtPlanKernelLaunch.nargs" 3)
+      (need (cat "patch candidates, case " (str c))
+        (and (= (g d "RtCgpBufDesc.cand") (if (or (fx= c 1) (fx= c 2)) 1 0)) (= (g d2 "RtCgpBufDesc.cand") (if (fx= c 3) 0 1))))
+      (release d)
+      (check-clash! pl kl (fx+ c 1)))))
+
+;; Whether an unmodified case launched kernel nm, looking from table entry i on.
+(def- launched? ((nm str) (i i64)) -> bool !ffi
+  (cond ((>= i (num kernels)) nil)
+        ((and (= (ffi-read-u64 (fn-at i) 264) 1) (equal (text-at (fn-at i) 64) nm)) t)
+        (t (launched? nm (fx+ i 1)))))
+;; Every kernel of both plan modules was launched by an unmodified case, but for one that no verb launches.
+(def- check-launched! ((i i64)) -> i64 !ffi
+  (if (fx>= i (size-of "RT_PO_NFN")) 0
+    (let ((nm (text-at (ffi-read-ptr (c-dlsym 0 "ml_k_po_fn") (fx* i 8)) 64)))
+      (need (cat "never launched: " nm) (or (equal nm "alien_plan_padded_to_jagged_f32") (launched? nm 0)))
+      (check-launched! (fx+ i 1)))))
+
+;; ---- Main ----
+
+;; Runs i to n - 1 of a case.
+(def- run-case! ((cs str) (plan bool) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (if plan (run-plan! cs i 0) (run-verb! cs i)) (run-case! cs plan (fx+ i 1) n))))
+(def- hex16 ((h int)) -> str (let ((s (hex h))) (cat (sub "0000000000000000" 0 (fx- 16 (len s))) s)))
+;; Adds a trace digest to the one of all cases.
+(def- add-digest! ((h str)) -> i64 !ffi (let ((p (text! h))) (var! all (fnv1a (var all) p 16)) (release p)))
+;; Runs every case, or case only, and prints the digests.
+(def- run-cases! ((cases (list str)) (c i64) (n i64) (only i64)) -> i64 (!io !ffi)
+  (if (null cases) c
+    (let* ((cs (car cases)) (plan (or (s/contains cs "INPUTS") (s/contains cs "V:"))))
+      (if (or (fx< only 0) (fx= only c))
+        (progn (var! hash 14695981039346656037) (var! env-hash 14695981039346656037)
+               (var! rng (fxand (fx+ 2654435769 (fx* c 7919)) 4294967295))
+               (run-case! cs plan 0 (if plan (fx/ (fx+ n 3) 4) n))
+               (print (cat (hex16 (var hash)) " " (hex16 (var env-hash))))
+               (add-digest! (hex16 (var hash))))
+        nil)
+      (run-cases! (cdr cases) (fx+ c 1) n only))))
+
+;; Opens the socket pair that replies go through, with a send buffer of 4 MiB.
+(def- open-socket! () -> i64 !ffi
+  (let ((fds (zeroed 8)) (size (zeroed 4)))
+    (need "socketpair" (fx= (c-socketpair 1 1 0 fds) 0))
+    (var! send-fd (ffi-read-i32 fds 0)) (var! read-fd (ffi-read-i32 fds 4))
+    (ffi-write-i32 size 0 4194304)
+    (c-setsockopt (num send-fd) 1 7 size 4)
+    (release fds) (release size)))
+
+;; Command line entry point.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (cases (s/split-lines (s/trim (read-file (nth 1 av))))) (n (s/parse-int-strict (nth 2 av)))
+         (extra (if (fx> (len av) 3) (nth 3 av) "")) (tagged (equal extra "--tagged"))
+         (only (if (or tagged (equal extra "")) -1 (s/parse-int-strict extra))))
+    (new-block!)
+    (var! rt (zeroed (size-of "RtState"))) (var! scratch (zeroed (size-of "RtCudaScratch"))) (var! reply (zeroed 200000))
+    (var! tag (if tagged 12970366926827028480 0))
+    (var! print (if (fx>= only 0) 1 0))
+    (open-socket!)
+    (rt-start-pool (fld (st) "RtState.pool"))
+    (var! all 14695981039346656037)
+    (run-cases! cases 0 n only)
+    (print (cat "all " (hex16 (var all))))
+    (if (fx>= only 0) nil
+      (progn (check-launched! 0)
+             (check-empty-oom!)
+             (check-oom! "ADAMW_MULTI_STEP" "V:ADAMW_MULTI_STEP $S 0.01 0.9 0.999 1e-8 0.01 4 1 $f64 $f64 $f64 $f64" 1 0)
+             (check-oom! "ADAMW_AMP_MULTI_STEP" "V:ADAMW_AMP_MULTI_STEP $S 0.01 0.9 0.999 1e-8 0.01 4 1 $f64 $b64 $f64 $f64 $b64"
+                         1 0)
+             (check-patch-rules!)))
+    (fresh-plans! nil)
+    (rt-free-scratch (st)) (rt-drain (st)) (rt-stop-pool (fld (st) "RtState.pool"))
+    (c-close (num send-fd)) (c-close (num read-fd))
+    (release (var rt)) (release (var scratch)) (release (var reply))
+    (free-block!)
+    0))

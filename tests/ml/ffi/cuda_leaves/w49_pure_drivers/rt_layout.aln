@@ -1,0 +1,143 @@
+;;; Offsets, sizes and constants of the runtime's C types, read from the DWARF of its object file with readelf.
+;;;
+;;; layout-module gives the text of an Alien module with one row for every direct member of the structs asked for and one for
+;;; each enumerator asked for. The driver's macros look the rows up at compile time, so nothing is copied by hand, and a
+;;; renamed member, struct or constant stops the build.
+
+(module cuda_leaves.w49_pure_drivers.rt_layout
+  (import sh :as sh)
+  (import str :as s)
+  (export layout-module layout-text)
+
+  ;; One DWARF entry: offset, tag, attributes by name, and child entries. Only entries at the top level have children here.
+  (struct Die (off str) (tag str) (attrs (map str str)) (kids (list any)))
+
+  ;; Value of an attribute line, without the "(indirect string, ...): " that may come first.
+  (def- value-of ((line str)) -> str
+    (let* ((c (fx+ (string-find line ": " 0) 2)) (p (string-find line "): " c)))
+      (s/trim (sub line (if (fx< p 0) c (fx+ p 3)) (len line)))))
+
+  ;; Name of the attribute on a line.
+  (def- attr-of ((line str)) -> str
+    (let ((k (string-find line "DW_AT_" 0))) (s/trim (sub line (fx+ k 6) (string-find line ":" k)))))
+
+  ;; Text between the character pair open and close, the n-th from the start of s on.
+  (def- between ((s str) (open str) (close str) (from i64)) -> str
+    (let ((a (string-find s open from))) (sub s (fx+ a 1) (string-find s close a))))
+
+  ;; Adds the finished child kid, if any, to the top-level entry top.
+  (def- with-kid ((top any) (kid any)) -> any
+    (if (or (null top) (null kid)) top (make-die (die-off top) (die-tag top) (die-attrs top) (cons kid (die-kids top)))))
+  ;; Files the finished entry d under its offset if it is a type.
+  (def- filed ((acc (map str any)) (d any)) -> (map str any)
+    (if (or (null d) (not (or (s/ends-with (die-tag d) "_type") (s/ends-with (die-tag d) "_typedef")))) acc (put acc (die-off d) d)))
+  ;; Entry d with the attribute on a line.
+  (def- with-attr ((d any) (line str)) -> any
+    (if (null d) nil (make-die (die-off d) (die-tag d) (put (die-attrs d) (attr-of line) (value-of line)) (die-kids d))))
+
+  ;; Types in the readelf lines by their offset. top is the open top-level entry and kid its open child, which is also filed,
+  ;; because Clang puts an unnamed union inside the struct that has it.
+  (def- parse ((lines (list str)) (top any) (kid any) (acc (map str any))) -> (map str any)
+    (cond
+      ((null lines) (filed (filed acc kid) (with-kid top kid)))
+      ((s/starts-with (car lines) " <")
+       (let* ((h (car lines)) (depth (between h "<" ">" 0)) (at-off (between h "<" ">" 3)))
+         (cond ((fx< (string-find h "DW_TAG_" 0) 0) (parse (cdr lines) (with-kid top kid) nil (filed acc kid)))
+               ((equal depth "2")
+                (parse (cdr lines) (with-kid top kid) (make-die at-off (between h "(" ")" 0) (map) nil) (filed acc kid)))
+               (t (parse (cdr lines) (make-die at-off (between h "(" ")" 0) (map) nil) nil
+                         (filed (filed acc kid) (with-kid top kid)))))))
+      ((fx< (string-find (car lines) "DW_AT_" 0) 0) (parse (cdr lines) top kid acc))
+      ((null kid) (parse (cdr lines) (with-attr top (car lines)) nil acc))
+      (t (parse (cdr lines) top (with-attr kid (car lines)) acc))))
+
+  ;; Entries of dies at the offsets ks, last first.
+  (def- entries ((dies (map str any)) (ks (list str)) (acc (list any))) -> (list any)
+    (if (null ks) acc (entries dies (cdr ks) (cons (get dies (car ks)) acc))))
+
+  ;; Attribute a of entry d, or "" without one.
+  (def- attr ((d any) (a str)) -> str (map-get-or (die-attrs d) a ""))
+
+  ;; Number written in decimal or after 0x.
+  (def- number ((t str)) -> i64
+    (let ((n (if (s/starts-with t "0x") (hex-value t 2 0) (s/parse-int-strict t))))
+      (if (null n) (error (cat "layout: bad number " t)) n)))
+
+  ;; Value of the hexadecimal digits of t from i on.
+  (def- hex-value ((t str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len t)) acc (hex-value t (fx+ i 1) (fx+ (fx* acc 16) (string-find "0123456789abcdef" (sub t i (fx+ i 1)) 0)))))
+
+  ;; Entry that attribute type of d names.
+  (def- type-of ((dies (map str any)) (d any)) -> any
+    (let ((r (attr d "type"))) (if (equal r "") (error "layout: entry without a type") (get dies (sub r 3 (fx- (len r) 1))))))
+
+  ;; Elements of an array dimension: gcc gives the last index and Clang the count.
+  (def- elements ((d any)) -> i64
+    (if (equal (attr d "count") "") (fx+ 1 (number (attr d "upper_bound"))) (number (attr d "count"))))
+
+  ;; Size of the type entry d, whether it is a signed integer, and its element count if it is an array, else 0.
+  (def- shape ((dies (map str any)) (d any)) -> (list any)
+    (let ((tag (die-tag d)))
+      (cond
+        ((member tag '("DW_TAG_typedef" "DW_TAG_const_type" "DW_TAG_volatile_type" "DW_TAG_atomic_type"))
+         (shape dies (type-of dies d)))
+        ((equal tag "DW_TAG_pointer_type") (list 8 nil 0))
+        ((equal tag "DW_TAG_array_type")
+         (list (car (shape dies (type-of dies d))) nil (elements (car (reverse (die-kids d))))))
+        (t (list (number (attr d "byte_size")) (s/starts-with (attr d "encoding") "5") 0)))))
+
+  ;; Entry of the struct that a typedef calls name.
+  (def- struct-named ((dies (map str any)) (ds (list any)) (name str)) -> any
+    (cond ((null ds) (error (cat "layout: no struct " name)))
+          ((and (equal (attr (car ds) "name") name) (equal (die-tag (car ds)) "DW_TAG_typedef")) (type-of dies (car ds)))
+          (t (struct-named dies (cdr ds) name))))
+
+  ;; Whether the member m is a bit-field. In DWARF 4 gcc also gives it a byte offset, that of its storage unit.
+  (def- bit-field? ((m any)) -> bool
+    (not (equal (cat (attr m "bit_size") (attr m "bit_offset") (attr m "data_bit_offset")) "")))
+
+  ;; Rows ("Type.member" offset size signed count) of the members ms. A row cannot describe a bit-field, so a direct member
+  ;; that is a named one is an error. Unnamed ones have no entry, and those inside a nested struct or union are not looked for.
+  ;; An entry without an offset is a nested type.
+  (def- member-rows ((dies (map str any)) (name str) (ms (list any)) (acc (list str))) -> (list str)
+    (cond ((null ms) acc)
+          ((bit-field? (car ms)) (error (cat "layout: " name "." (attr (car ms) "name") " is a bit-field, which has no row")))
+          ((equal (attr (car ms) "data_member_location") "") (member-rows dies name (cdr ms) acc))
+          (t (let* ((m (car ms))
+                    (row (cons (cat name "." (attr m "name"))
+                               (cons (number (attr m "data_member_location")) (shape dies (type-of dies m))))))
+               (member-rows dies name (cdr ms) (cons (format-sexp row) acc))))))
+
+  ;; Rows of all structs named, each after a row ("Type" size).
+  (def- struct-rows ((dies (map str any)) (names (list str))) -> (list str)
+    (if (null names) nil
+      (let ((d (struct-named dies (entries dies (map-keys dies) nil) (car names))))
+        (cons (format-sexp (list (car names) (number (attr d "byte_size"))))
+              (append (member-rows dies (car names) (die-kids d) nil) (struct-rows dies (cdr names)))))))
+
+  ;; Rows ("NAME" value) of the enumerators among ks that are named.
+  (def- enum-rows ((ks (list any)) (names (list str))) -> (list str)
+    (cond ((null ks) nil)
+          ((and (equal (die-tag (car ks)) "DW_TAG_enumerator") (member (attr (car ks) "name") names))
+           (cons (format-sexp (list (attr (car ks) "name") (number (attr (car ks) "const_value")))) (enum-rows (cdr ks) names)))
+          (t (enum-rows (cdr ks) names))))
+
+  ;; Enumerator rows of all entries.
+  (def- all-enum-rows ((ds (list any)) (names (list str))) -> (list str)
+    (cond ((null ds) nil)
+          ((equal (die-tag (car ds)) "DW_TAG_enumeration_type")
+           (append (enum-rows (die-kids (car ds)) names) (all-enum-rows (cdr ds) names)))
+          (t (all-enum-rows (cdr ds) names))))
+
+  ;; Source of module plan_layout for the object file obj. extra is one more row.
+  (def layout-module ((readelf str) (obj str) (structs (list str)) (enums (list str)) (extra str)) -> str !exec
+    (let ((r (sh/exec-cmd (list readelf "--debug-dump=info" "--dwarf-depth=3" obj) "")))
+      (if (fx= (at r 0) 0) nil (error (cat "layout: readelf failed: " (at r 2))))
+      (layout-text (at r 1) structs enums extra)))
+  ;; The same for the text dump that readelf printed.
+  (def layout-text ((dump str) (structs (list str)) (enums (list str)) (extra str)) -> str
+    (let* ((dies (parse (s/split-lines dump) nil nil (map)))
+           (consts (all-enum-rows (entries dies (map-keys dies) nil) enums)))
+      (if (fx= (len consts) (len enums)) nil (error (cat "layout: constants found: " (string-join consts " "))))
+      (cat "(module plan_layout\n  (export rows)\n  (def rows () -> (list any) '(\n"
+           (string-join (cons extra (append consts (struct-rows dies structs))) "\n") ")))\n"))))
