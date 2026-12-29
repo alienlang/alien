@@ -1,0 +1,628 @@
+;;; Native Linux ABI suite, auto-discovered by run_ml_tests.aln rt_aln.
+;;; Build with --lib-dir lib --link-lib dl --link-lib m. No C source is built.
+;;; ALIEN_NO_SIMD=1 selects the scalar token. ALIEN_V128_TOPK_BENCH=1 opts in
+;;; to unpinned comparisons. For Memcheck, supply a verified native DSO via
+;;; ALIEN_V128_TOPK_LIBRARY and set ALIEN_V128_TOPK_MEMCHECK=1 to omit only the
+;;; deliberate child signals (including floating-point traps Memcheck masks).
+
+(import sh :as sh)
+(import str :as s)
+
+(extern-c malloc "malloc" ((size u64)) -> c-ptr)
+(extern-c free "free" ((p c-ptr)) -> void)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c sysconf "sysconf" ((name i32)) -> i64)
+(extern-c mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c fork "fork" () -> i32)
+(extern-c waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c child-exit "_exit" ((status i32)) -> void)
+(extern-c setrlimit "setrlimit" ((resource i32) (limits c-ptr)) -> i32)
+(extern-c prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c clear-fp "feclearexcept" ((mask i32)) -> i32)
+(extern-c enable-fp "feenableexcept" ((mask i32)) -> i32)
+(extern-c enabled-fp "fegetexcept" () -> i32)
+
+;; Borrowed symbols and a caller-owned dispatch token.
+(struct Api (l2 i64) (ip i64) (cos i64) (top i64) (hi i64) (lo i64) (range i64) (token i64))
+;; The left and right endpoints both border a PROT_NONE page.
+(struct Guard (base i64) (bytes i64) (p i64) (lo i64) (hi i64))
+
+;; Fail with a stable diagnostic so mutations cannot count unrelated errors.
+(def- must! ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "v128 topk check: " label))))
+
+;; Read only the environment variables this suite owns.
+(def- env ((name str)) -> (? str) !ffi (ffi-read-cstr (c-getenv name) 4096))
+
+;; Visit every index in order, without constructing a range list.
+(def- (upto !e) ((i i64) (n i64) (f (fn (i64) i64 !e))) -> i64 !e
+  (if (fx>= i n) 0 (progn (f i) (upto (fx+ i 1) n f))))
+
+;; Resolve a live entry point before any indirect call.
+(def- entry ((h i64) (name str)) -> i64 !ffi
+  (let ((p (dlsym h name))) (must! (not (= p 0)) (cat "missing " name)) p))
+
+;; Check stateless dispatch, including invalid tokens and nonzero overrides.
+(def- api ((h i64) (off bool)) -> Api !ffi
+  (let* ((init (entry h "v128_topk_init")) (has (entry h "v128_topk_has_simd"))
+         (tok (call-c-fn (c-fn (i64) -> i64) init (if off 1 0))))
+    (must! (= tok (if off 0 1)) "dispatch token")
+    (must! (= (call-c-fn (c-fn (i64) -> i64) init -17) 0) "nonzero disable token")
+    (must! (= (call-c-fn (c-fn (i64) -> i64) has tok) tok) "has SIMD for token")
+    (must! (= (call-c-fn (c-fn (i64) -> i64) has 2) 0) "invalid token is scalar")
+    (make-api (entry h "v128_batch_l2_sq_f32") (entry h "v128_batch_ip_f32") (entry h "v128_batch_cosine_f32")
+              (entry h "v128_topk_rows_f32") (entry h "v128_argmax_f32") (entry h "v128_argmin_f32")
+              (entry h "v128_topk_check_overlap") tok)))
+
+;; Present signed lengths as raw 64-bit words at the FFI; the ordinary
+;; Alien i64 guard would reject large test inputs before they reach the leaf.
+(def- word ((n int)) -> int (if (< n 0) (+ 18446744073709551616 n) n))
+
+;; Invoke a scan with fully explicit declared lengths and dispatch.
+(def- scan ((a Api) (m i64) (o int) (ol int) (q int) (ql int) (b int) (bl int) (n i64) (d i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr u64 i64 i64 i64) -> i64)
+             (cond ((fx= m 0) (api-l2 a)) ((fx= m 1) (api-ip a)) (t (api-cos a)))
+             o (word ol) q (word ql) b (word bl) n d (api-token a)))
+
+;; Invoke either extremum with an exact f32 output slot.
+(def- arg ((a Api) (largest i64) (x int) (xl int) (n i64) (best int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 i64 c-ptr i64) -> i64) (if (fx= largest 1) (api-hi a) (api-lo a))
+             x (word xl) n best (api-token a)))
+
+;; Invoke row Top-K with explicit input and output capacity.
+(def- top ((a Api) (x int) (xl int) (rows i64) (n i64) (k i64) (largest i64)
+           (v int) (vl int) (ix int) (il int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 i64 i64 i64 i64 c-ptr u64 c-ptr u64 i64) -> i64)
+             (api-top a) x (word xl) rows n k largest v (word vl) ix (word il) (api-token a)))
+
+;; Exercise the raw unsigned checker including addresses above INT64_MAX.
+(def- overlap ((a Api) (p int) (pn int) (q int) (qn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (api-range a) p pn q qn))
+
+;; Allocate zeroed scratch, including one byte for an empty malloc buffer.
+(def- buf ((bytes i64)) -> i64 !ffi
+  (let* ((n (if (fx= bytes 0) 1 bytes)) (p (malloc n)))
+    (must! (not (= p 0)) "malloc") (ffi-memset p 0 n) p))
+
+;; Map inaccessible ends first and grant access only to the rounded body.
+;; Each span is tested flush to both ends, including zero-byte spans.
+(def- guard ((bytes i64) (front bool)) -> Guard !ffi
+  (let* ((pg (sysconf 30)) (_pg (must! (fx> pg 0) "sysconf(_SC_PAGESIZE)"))
+         (body (fx* pg (fx+ 1 (fx/ (if (fx= bytes 0) 0 (fx- bytes 1)) pg))))
+         (total (fx+ body (fx* 2 pg))) (base (mmap 0 total 0 34 -1 0)))
+    (must! (not (= base 18446744073709551615)) "mmap MAP_FAILED")
+    (let* ((lo (fx+ base pg)) (hi (fx+ lo body)) (p (if front lo (fx- hi bytes))))
+      (must! (= (mprotect lo body 3) 0) "mprotect body")
+      (if (fx> bytes 0) (ffi-memset p 0 bytes) 0)
+      (make-guard base total p lo hi))))
+
+;; Release the complete mapping, not just the accessible body.
+(def- unguard ((g Guard)) -> i64 !ffi (must! (= (munmap (guard-base g) (guard-bytes g)) 0) "munmap"))
+
+;; Raw stores avoid any host FP conversion, especially quieting sNaNs.
+(def- wb ((p i64) (i i64) (b i64)) -> i64 !ffi
+  (ffi-write-i32 p (fx* 4 i) (if (fx> b 2147483647) (fx- b 4294967296) b)) 0)
+
+;; Read the original IEEE encoding, not its promoted f64 representation.
+(def- rb ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* 4 i)))
+
+;; Numeric reference inputs are promoted after loading their stored f32 bits.
+(def- rf ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* 4 i)))
+
+;; Round a reference input to the actual f32 buffer representation.
+(def- wf ((p i64) (i i64) (v f64)) -> i64 !ffi (ffi-write-f32 p (fx* 4 i) v) 0)
+
+;; Pseudorandom small integers give reproducible, varied rows and tail values.
+(def- fill ((p i64) (n i64) (seed i64)) -> i64 !ffi
+  (upto 0 n (lambda ((i i64)) -> i64
+    (let ((v (fxmod (fxshr (fx+ (fx* (fx+ i seed) 1664525) 1013904223) 11) 127)))
+      (wf p i (f64/ (f64 (fx- v 61)) 32.0))))))
+
+;; Normwise score, independent of cancellation in signed inner products.
+(def- abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Classify comparisons that must match NaN rather than pass a tolerance.
+(def- nan? ((v f64)) -> bool (not (f64= v v)))
+
+;; Identify sNaNs and qNaNs without evaluating either as a float.
+(def- nan-bits? ((v i64)) -> bool (fx> (fxand v 2147483647) 2139095040))
+
+;; Independent f64 row oracle, including term magnitudes for the error scale.
+(def- oracle ((q i64) (b i64) (off i64) (i i64) (d i64) (m i64)
+              (sum f64) (mag f64) (qn f64) (bn f64)) -> (vec f64) !ffi
+  (if (fx>= i d)
+    (if (fx= m 2)
+      (vec (cond ((or (nan? sum) (nan? qn) (nan? bn)) (f64/ 0.0 0.0))
+                 ((or (f64= qn 0.0) (f64= bn 0.0)) 0.0)
+                 (t (f64/ sum (f64sqrt (f64* qn bn))))) 1.0)
+      (vec sum mag))
+    (let* ((x (rf q i)) (y (rf b (fx+ off i))) (delta (f64- x y))
+           (term (if (fx= m 0) (f64* delta delta) (f64* x y))))
+      (oracle q b off (fx+ i 1) d m (f64+ sum term) (f64+ mag (abs term))
+              (f64+ qn (f64* x x)) (f64+ bn (f64* y y))))))
+
+;; Compare against the rounded f32 reference; infinities must match exactly.
+(def- close? ((got f64) (result f64) (scale f64)) -> bool
+  (let ((want (f32-bits->f64 (f64->f32-bits result))) (inf (f64/ 1.0 0.0)))
+    (cond ((nan? want) (nan? got)) ((f64= want got) t)
+          ((or (nan? got) (f64= (abs want) inf) (f64= (abs got) inf)) nil)
+          (t (f64< (abs (f64- got want)) (f64* 1e-5 (f64+ 1.0 scale)))))))
+
+;; Exercise every scan export, poison outputs and check every row.
+(def- scan-check ((a Api) (q i64) (b i64) (o i64) (n i64) (d i64) (label str)) -> i64 !ffi
+  (upto 0 3 (lambda ((m i64)) -> i64
+    (if (fx> n 0) (ffi-memset o 165 (fx* n 4)) 0)
+    (must! (= (scan a m o n q d b (fx* n d) n d) 0) "valid scan status")
+    (upto 0 n (lambda ((r i64)) -> i64
+      (let ((ref (oracle q b (fx* r d) 0 d m 0.0 0.0 0.0 0.0)))
+        (must! (close? (rf o r) (at ref 0) (at ref 1)) label)
+        (if (fx= d 0) (must! (= (rb o r) 0) "empty dimension writes positive zero") 0)))))))
+
+;; Test one rectangle with every span flush to the chosen guard.
+(def- scan-shape ((a Api) (n i64) (d i64) (front bool)) -> i64 !ffi
+  (let* ((qg (guard (fx* d 4) front)) (bg (guard (fx* (fx* n d) 4) front)) (og (guard (fx* n 4) front))
+         (q (guard-p qg)) (b (guard-p bg)) (o (guard-p og)))
+    (fill q d 19) (fill b (fx* n d) 37)
+    (scan-check a q b o n d "scan numerics")
+    (unguard og) (unguard bg) (unguard qg)))
+
+;; Independent numerical ordering: classify NaN by bits, compare numbers in f64.
+(def- better? ((x i64) (off i64) (i i64) (j i64) (largest i64)) -> bool !ffi
+  (let ((ab (rb x (fx+ off i))) (bb (rb x (fx+ off j))))
+    (cond ((nan-bits? ab) (and (nan-bits? bb) (fx< i j))) ((nan-bits? bb) t)
+          (t (let ((a (f32-bits->f64 ab)) (b (f32-bits->f64 bb)))
+               (cond ((f64= a b) (fx< i j)) ((fx= largest 1) (f64> a b)) (t (f64< a b))))))))
+
+;; Insert one index into a small reference list, without using the kernel heap.
+(def- insert ((x i64) (off i64) (i i64) (xs (list i64)) (largest i64)) -> (list i64) !ffi
+  (if (or (null xs) (better? x off i (car xs) largest)) (cons i xs)
+    (cons (car xs) (insert x off i (cdr xs) largest))))
+
+;; Sort complete short rows so every K can use the same independent order.
+(def- order ((x i64) (off i64) (i i64) (n i64) (largest i64) (xs (list i64))) -> (list i64) !ffi
+  (if (fx>= i n) xs (order x off (fx+ i 1) n largest (insert x off i xs largest))))
+
+;; Check each returned index and every raw value bit, including the quiet bit.
+(def- check-top ((x i64) (n i64) (k i64) (v i64) (ix i64) (r i64) (j i64) (xs (list i64)) (label str)) -> i64 !ffi
+  (if (fx>= j k) 0
+    (let ((o (fx+ (fx* r k) j)) (want (car xs)))
+      (must! (and (= (ffi-read-u64 ix (fx* o 8)) want) (= (rb v o) (rb x (fx+ (fx* r n) want)))) label)
+      (check-top x n k v ix r (fx+ j 1) (cdr xs) label))))
+
+;; Argmin and argmax agree with the first reference entry and keep its bits.
+(def- check-arg ((a Api) (x i64) (n i64) (best i64) (dir i64) (xs (list i64)) (label str)) -> i64 !ffi
+  (wb best 0 2779096485)
+  (let ((i (arg a dir x n n best)))
+    (if (fx= n 0)
+      (must! (and (= i -1) (= (rb best 0) 2779096485)) "empty arg leaves output intact")
+      (must! (and (= i (car xs)) (= (rb best 0) (rb x (car xs)))) label))))
+
+;; Diverse exact f32 patterns: signed zeros, both infinities, positive and
+;; negative subnormals, sNaN, negative qNaN, and repeated finite values.
+(def- patterns () -> (list i64) '(0 2147483648 2139095040 4286578688 1 2147483649 2139095041 4290772995 1065353216 1065353216))
+
+;; All K, both directions and two independent rows for every width 0..33.
+(def- select-shape ((a Api) (n i64) (front bool)) -> i64 !ffi
+  (let* ((xg (guard (fx* n 8) front)) (ag (guard 4 front)) (x (guard-p xg)) (best (guard-p ag)))
+    (upto 0 (fx* n 2) (lambda ((i i64)) -> i64
+      (wb x i (nth (fxmod (fx+ (fx* i 7) n) 10) (patterns)))))
+    (upto 0 2 (lambda ((dir i64)) -> i64
+      (let ((left (order x 0 0 n dir nil)) (right (order x n 0 n dir nil)))
+        (check-arg a x n best dir left "arg numerical order")
+        (check-arg a (fx+ x (fx* n 4)) n best dir right "arg numerical order")
+        (upto 0 (fx+ n 1) (lambda ((k i64)) -> i64
+          (let* ((vg (guard (fx* k 8) front)) (ig (guard (fx* k 16) front)) (v (guard-p vg)) (ix (guard-p ig)))
+            (if (fx> k 0) (progn (ffi-memset v 165 (fx* k 8)) (ffi-memset ix 165 (fx* k 16))) 0)
+            (must! (= (top a x (fx* n 2) 2 n k dir v (fx* k 2) ix (fx* k 2)) 0) "valid Top-K status")
+            (check-top x n k v ix 0 0 left "Top-K index/value order")
+            (check-top x n k v ix 1 0 right "Top-K index/value order")
+            (unguard ig) (unguard vg)))))))
+    (unguard ag) (unguard xg)))
+
+;; Move exceptional bits through every lane and the tail. Force the only
+;; winning numeric into each lane, then duplicate it in a later vector.
+(def- select-lanes ((a Api)) -> i64 !ffi
+  (let ((x (buf 68)) (out (buf 68)) (ix (buf 136)))
+    (upto 0 5 (lambda ((lane i64)) -> i64
+      (upto 0 10 (lambda ((kind i64)) -> i64
+        (upto 0 17 (lambda ((i i64)) -> i64 (wb x i (if (fx= (fxmod i 2) 0) 2139095041 4290772995))))
+        (wb x (if (fx= lane 4) 16 lane) (nth kind (patterns)))
+        (if (fx< lane 4) (wb x (fx+ lane 4) (if (fx< kind 2) (nth (fx- 1 kind) (patterns)) (nth kind (patterns)))) 0)
+        (upto 0 2 (lambda ((dir i64)) -> i64
+          (let ((xs (order x 0 0 17 dir nil)))
+            (check-arg a x 17 out dir xs "arg lane or tie")
+            (must! (= (top a x 17 1 17 1 dir out 1 ix 1) 0) "Top-1 lane status")
+            (check-top x 17 1 out ix 0 0 xs "Top-1 lane or tie"))))))))
+    (free ix) (free out) (free x) 0))
+
+;; Scan nonfinite/zero/subnormal values in either operand, including a tail.
+(def- scan-lanes ((a Api)) -> i64 !ffi
+  (let ((q (buf 68)) (b (buf 204)) (o (buf 12)))
+    (upto 0 5 (lambda ((lane i64)) -> i64
+      (upto 0 10 (lambda ((kind i64)) -> i64
+        (let ((pos (if (fx= lane 4) 16 lane)))
+          (fill q 17 13) (fill b 51 49) (wb q pos (nth kind (patterns)))
+          (scan-check a q b o 3 17 "scan query special")
+          (fill q 17 13) (wb b (fx+ 17 pos) (nth kind (patterns)))
+          (scan-check a q b o 3 17 "scan database special")
+          (ffi-memset q 0 68)
+          (scan-check a q b o 3 17 "zero query propagates NaN")
+          (ffi-memset b 0 204) (wb q pos (nth kind (patterns)))
+          (scan-check a q b o 3 17 "zero database propagates NaN"))))))
+    ;; Tiny subnormal norms would be zero without wide recomputation.
+    (upto 0 17 (lambda ((i i64)) -> i64 (wb q i 1) (wb b i 2)))
+    (must! (= (scan a 2 o 1 q 17 b 17 1 17) 0) "subnormal cosine status")
+    (must! (= (rb o 0) 1065353216) "subnormal cosine is one")
+    ;; One operand of parallel vectors tiny or near sqrt(FLT_MAX), on either side: the f32 norms would be 0 or Inf.
+    (upto 0 4 (lambda ((k i64)) -> i64
+      (let ((extreme (if (fx< k 2) 1 1595932672)) (left (= (fxmod k 2) 0))
+            (operand (nth k '("tiny query" "tiny database" "huge query" "huge database"))))
+        (upto 0 17 (lambda ((i i64)) -> i64 (wb q i (if left extreme 1065353216)) (wb b i (if left 1065353216 extreme))))
+        (must! (= (scan a 2 o 1 q 17 b 17 1 17) 0) "asymmetric extreme cosine status")
+        (must! (= (rb o 0) 1065353216) (cat "scan of " operand ": cosine is one")))))
+    (free o) (free b) (free q) 0))
+
+;; Detect early f32 overflow despite a finite sum, and drift if blocks stop
+;; widening (large numbers of non-binary-exact products).
+(def- scan-extremes ((a Api)) -> i64 !ffi
+  (let ((q (buf 262148)) (b (buf 262148)) (o (buf 4)))
+    (upto 0 32 (lambda ((i i64)) -> i64 (wf q i 1e20) (wf b i -1e17)))
+    (wf b 0 4e18)
+    (must! (= (scan a 1 o 1 q 32 b 32 1 32) 0) "overflow recomputation status")
+    (let ((ref (oracle q b 0 0 32 1 0.0 0.0 0.0 0.0)))
+      (must! (close? (rf o 0) (at ref 0) (at ref 1)) "overflow recomputation numerics"))
+    (upto 0 65537 (lambda ((i i64)) -> i64 (wf q i 0.1) (wf b i 0.3)))
+    (scan-check a q b o 1 65537 "long scan numerics")
+    (free o) (free b) (free q) 0))
+
+;; Unsigned byte endpoints include high addresses, adjacency and empty spans.
+(def- ranges ((a Api)) -> i64 !ffi
+  (must! (= (overlap a 100 8 108 8) 0) "adjacent ranges")
+  (must! (= (overlap a 108 8 100 8) 0) "reversed adjacent ranges")
+  (must! (= (overlap a 107 1 100 8) 1) "last byte overlaps")
+  (must! (= (overlap a 105 0 100 8) 0) "empty within nonempty")
+  (must! (= (overlap a 9223372036854775804 8 9223372036854775808 8) 1) "sign bit is not ordering")
+  (must! (= (overlap a 18446744073709551615 0 10 8) 0) "max address empty")
+  (must! (= (overlap a 18446744073709551614 1 10 8) 0) "max representable end")
+  (must! (= (overlap a 18446744073709551614 2 10 0) -1) "first wrap before empty")
+  (must! (= (overlap a 10 0 18446744073709551614 2) -1) "second wrap before empty"))
+
+;; Independent declared-span violations cannot be hidden by no-work shortcuts.
+(def- scan-bad ((a Api) (p i64)) -> i64 !ffi
+  (let ((q (fx+ p 64)) (b (fx+ p 128)) (high 18446744073709551608) (mul4 4611686018427387904))
+    (upto 0 3 (lambda ((m i64)) -> i64
+      (must! (= (scan a m 0 0 q 0 b 0 0 0) -1) "null output before empty")
+      (must! (= (scan a m p 0 0 0 b 0 0 0) -1) "null query before empty")
+      (must! (= (scan a m p 0 q 0 0 0 0 0) -1) "null database before empty")
+      (must! (= (scan a m p -1 q 0 b 0 0 0) -1) "negative output length")
+      (must! (= (scan a m p 0 q -1 b 0 0 0) -1) "negative query length")
+      (must! (= (scan a m p 0 q 0 b -1 0 0) -1) "negative database length")
+      (must! (= (scan a m p 1 q 0 b 0 -1 0) -1) "negative N")
+      (must! (= (scan a m p 0 q 1 b 0 0 -1) -1) "negative D")
+      (must! (= (scan a m p 0 q 0 b 0 0 1073741825) -1) "D cap")
+      (must! (= (scan a m p 0 q 0 b 0 1073741825 0) -1) "N cap")
+      (must! (= (scan a m p 1 q 5 b 10 2 5) -1) "short scan output")
+      (must! (= (scan a m p 2 q 4 b 10 2 5) -1) "short query")
+      (must! (= (scan a m p 2 q 5 b 9 2 5) -1) "short database")
+      (must! (= (scan a m p 0 q 0 b mul4 0 0) -1) "database byte product overflow")
+      (must! (= (scan a m p 0 q mul4 b 0 0 0) -1) "query byte product overflow")
+      (must! (= (scan a m p mul4 q 0 b 0 0 0) -1) "output byte product overflow")
+      (must! (= (scan a m high 2 q 0 b 0 0 0) -1) "output end wrap")
+      (must! (= (scan a m p 0 high 2 b 0 0 0) -1) "query end wrap")
+      (must! (= (scan a m p 0 q 0 high 2 0 0) -1) "database end wrap")
+      (must! (= (scan a m p 17 q 1 b 0 0 0) -1) "output/query capacity overlap")
+      (must! (= (scan a m b 1 q 0 p 33 0 0) -1) "output/database reverse capacity overlap")
+      (must! (= (scan a m p 17 q 4 b 8 2 4) -1) "active scan with output/query capacity overlap")
+      (must! (= (scan a m p 1 (fx+ p 4) 1 (fx+ p 4) 1 0 0) 0) "scan adjacency and input alias")
+      (must! (= (scan a m p 0 high 1 b 0 0 0) 0) "scan high nonwrapping declaration")
+      (must! (= (scan a m p 0 4 4611686018427387902 b 0 0 0) 0) "large scan span with no write")))))
+
+;; Both extrema and Top-K reject hostile capacities, including zero work.
+(def- select-bad ((a Api) (p i64)) -> i64 !ffi
+  (let ((v (fx+ p 64)) (ix (fx+ p 128)) (high 18446744073709551608)
+        (mul4 4611686018427387904) (mul8 2305843009213693952))
+    (upto 0 2 (lambda ((dir i64)) -> i64
+      (must! (= (arg a dir 0 0 0 v) -1) "arg null input")
+      (must! (= (arg a dir p 0 0 0) -1) "arg null best")
+      (must! (= (arg a dir p -1 0 v) -1) "arg negative length")
+      (must! (= (arg a dir p 1 -1 v) -1) "arg negative N")
+      (must! (= (arg a dir p 1 2 v) -1) "arg short input")
+      (must! (= (arg a dir p 1 1 18446744073709551612) -1) "arg best end wrap")
+      (must! (= (arg a dir p mul4 1 v) -1) "arg input byte product overflow")
+      (must! (= (arg a dir high 2 1 v) -1) "arg input end wrap")
+      (must! (= (arg a dir p 17 1 v) -1) "arg capacity overlap")
+      (must! (= (top a 0 0 0 0 0 dir v 0 ix 0) -1) "Top-K null input")
+      (must! (= (top a p 0 0 0 0 dir 0 0 ix 0) -1) "Top-K null values")
+      (must! (= (top a p 0 0 0 0 dir v 0 0 0) -1) "Top-K null indices")
+      (must! (= (top a p -1 0 0 0 dir v 0 ix 0) -1) "Top-K negative input length")
+      (must! (= (top a p 0 0 0 0 dir v -1 ix 0) -1) "Top-K negative value length")
+      (must! (= (top a p 0 0 0 0 dir v 0 ix -1) -1) "Top-K negative index length")
+      (must! (= (top a p 0 -1 0 0 dir v 0 ix 0) -1) "Top-K negative rows")
+      (must! (= (top a p 0 0 -1 0 dir v 0 ix 0) -1) "Top-K negative N")
+      (must! (= (top a p 0 0 0 -1 dir v 0 ix 0) -1) "Top-K negative K")
+      (must! (= (top a p 0 0 0 1 dir v 0 ix 0) -1) "Top-K K>N")
+      (must! (= (top a p 1 1 2 1 dir v 1 ix 1) -1) "Top-K short input")
+      (must! (= (top a p 2 1 2 1 dir v 0 ix 1) -1) "Top-K short values")
+      (must! (= (top a p 2 1 2 1 dir v 1 ix 0) -1) "Top-K short indices")
+      (must! (= (top a p 4 2 2 1 dir v 1 ix 2) -1) "Top-K values short for the second row")
+      (must! (= (top a p 4 2 2 1 dir v 2 ix 1) -1) "Top-K indices short for the second row")
+      (must! (= (top a p mul4 0 0 0 dir v 0 ix 0) -1) "Top-K input byte product overflow")
+      (must! (= (top a p 0 0 0 0 dir v mul4 ix 0) -1) "Top-K value byte product overflow")
+      (must! (= (top a p 0 0 0 0 dir v 0 ix mul8) -1) "Top-K index byte product overflow")
+      (must! (= (top a high 2 0 0 0 dir v 0 ix 0) -1) "Top-K input end wrap")
+      (must! (= (top a p 0 0 0 0 dir high 2 ix 0) -1) "Top-K value end wrap")
+      (must! (= (top a p 0 0 0 0 dir v 0 high 1) -1) "Top-K index end wrap")
+      (must! (= (top a p 17 0 0 0 dir v 1 ix 0) -1) "Top-K input/value capacity overlap")
+      (must! (= (top a ix 1 0 0 0 dir v 0 (fx- ix 8) 2) -1) "Top-K input/index capacity overlap")
+      (must! (= (top a p 0 0 0 0 dir (fx+ ix 4) 1 ix 1) -1) "Top-K value/index capacity overlap")
+      (must! (= (top a p 16 1 16 2 dir v 17 ix 2) -1) "active Top-K with value/index capacity overlap")
+      (must! (= (top a p 16 1 16 0 dir v 16 ix 16) 0) "Top-K capacity adjacency")
+      (must! (= (top a p 0 0 0 0 dir v 0 8 2305843009213693950) 0) "large index span with no write")))
+    (must! (= (top a p 0 0 0 0 2 v 0 ix 0) -1) "Top-K invalid direction")
+    (must! (= (top a p 0 1073741825 0 0 1 v 0 ix 0) -1) "Top-K rows cap")
+    (must! (= (top a p 0 0 1073741825 0 1 v 0 ix 0) -1) "Top-K N cap")))
+
+;; Every byte must survive all rejection and no-op tests.
+(def- bad-args ((a Api)) -> i64 !ffi
+  (let ((p (buf 256)))
+    (ffi-memset p 165 256)
+    (scan-bad a p) (select-bad a p)
+    (upto 0 256 (lambda ((i i64)) -> i64 (must! (= (ffi-read-u8 p i) 165) "rejected call wrote memory")))
+    (free p) 0))
+
+;; Suppress real subprocess core files with both Linux mechanisms.
+(def- no-core () -> i64 !ffi
+  (let ((lim (buf 16)))
+    (must! (= (setrlimit 4 lim) 0) "RLIMIT_CORE=0")
+    (free lim)
+    (must! (= (prctl 4 0 0 0 0) 0) "PR_SET_DUMPABLE=0")))
+
+;; Check the actual FPU mask, and use distinct child errors for setup failure.
+(def- arm ((mask i64)) -> i64 !ffi
+  (if (and (= (clear-fp mask) 0) (not (= (enable-fp mask) -1)) (= (fxand (enabled-fp) mask) mask))
+    0 (progn (child-exit 71) 0)))
+
+;; Fail closed on fork/wait failure, or if a control child exits normally.
+(def- (child-status !e) ((f (fn () i64 !e)) (want i64) (label str)) -> i64 (!ffi !e)
+  (let ((p (buf 4)) (pid (fork)))
+    (must! (not (= pid -1)) "fork")
+    (if (= pid 0) (progn (child-exit (f)) 0)
+      (progn (must! (= (waitpid pid p 0) pid) "waitpid")
+             (let ((got (ffi-read-u32 p 0)))
+               (free p) (must! (= got want) (cat label " wait status=" (str got))))))))
+
+;; Prove that both guard pages are really inaccessible, not merely canaries.
+(def- guard-controls () -> i64 !ffi
+  (let ((g (guard 16 t)))
+    (child-status (lambda () -> i64 (ffi-read-u8 (fx- (guard-lo g) 1) 0) 72) 11 "leading guard must SIGSEGV")
+    (child-status (lambda () -> i64 (ffi-read-u8 (guard-hi g) 0) 72) 11 "trailing guard must SIGSEGV")
+    (unguard g)))
+
+;; With FE_INVALID and FE_OVERFLOW armed, select and copy raw sNaNs without
+;; trapping. Separate scan controls must really SIGFPE, not just set a flag.
+(def- trap-controls ((a Api) (overflow i64)) -> i64 !ffi
+  (let ((q (buf 68)) (b (buf 68)) (v (buf 68)) (ix (buf 136)))
+    (upto 0 17 (lambda ((i i64)) -> i64 (wb q i (fx+ 2139095041 i)) (wf b i 2.0)))
+    (child-status (lambda () -> i64
+      (arm (fx+ 1 overflow))
+      (if (and (= (arg a 1 q 17 17 v) 0) (= (rb v 0) 2139095041)
+               (= (arg a 0 q 17 17 v) 0) (= (rb v 0) 2139095041)
+               (= (top a q 17 1 17 1 1 v 1 ix 1) 0) (= (rb v 0) 2139095041) (= (ffi-read-u64 ix 0) 0)
+               (= (top a q 17 1 17 17 0 v 17 ix 17) 0) (= (rb v 16) 2139095057) (= (ffi-read-u64 ix 128) 16))
+        0 72)) 0 "bitwise selection must not trap on sNaN")
+    (child-status (lambda () -> i64 (arm 1) (scan a 1 v 1 q 17 b 17 1 17) 73) 8 "sNaN scan must SIGFPE")
+    (wf q 0 1e30) (wf b 0 1e30)
+    (upto 1 17 (lambda ((i i64)) -> i64 (wf q i 1.0)))
+    (child-status (lambda () -> i64 (arm overflow) (scan a 1 v 1 q 17 b 17 1 17) 74) 8 "overflow scan must SIGFPE")
+    (free ix) (free v) (free b) (free q) 0))
+
+;; The same numeric assertions run for pristine, scalar, and mutated objects.
+(def- checks ((a Api)) -> i64 (!ffi !io)
+  (ranges a) (bad-args a)
+  (scan-extremes a) (scan-lanes a) (select-lanes a)
+  (upto 0 2 (lambda ((side i64)) -> i64
+    (let ((front (= side 0)))
+      (upto 0 34 (lambda ((d i64)) -> i64
+        (scan-shape a 0 d front) (scan-shape a 1 d front) (scan-shape a 3 d front)
+        (scan-shape a 5 d front) (scan-shape a 33 d front)
+        (select-shape a d front)))
+      (scan-shape a 5 129 front) (scan-shape a 5 1025 front))))
+  (print (cat "[PASS] v128 topk numeric, range, and dual-end guard checks; SIMD token=" (str (api-token a)))) 0)
+
+;; Keep both timed arms on the same inputs and repeat count.
+(struct Work (q i64) (b i64) (n i64) (d i64) (reps i64))
+;; Both arms use the same buffers and allocation-free kernel ABI.
+;; Mode 3 is per-row Top-1 (shares the argmax leaf).
+(def- bench-call ((a Api) (w Work) (m i64) (v i64) (ix i64)) -> i64 !ffi
+  (let* ((n (work-n w)) (d (work-d w)) (b (work-b w)) (bl (fx* n d)))
+    (if (= m 3) (top a b bl n d 1 1 v n ix n)
+      (scan a m v n (work-q w) d b bl n d))))
+
+;; Independent slow Top-1 reference for the benchmark, linear in row length.
+(def- best-index ((x i64) (off i64) (d i64) (i i64) (best i64)) -> i64 !ffi
+  (if (fx>= i d) best
+    (best-index x off d (fx+ i 1) (if (better? x off i best 1) i best))))
+
+;; Check all outputs against independent references outside the timed region.
+(def- bench-check ((w Work) (m i64) (v i64) (ix i64)) -> i64 !ffi
+  (let ((q (work-q w)) (b (work-b w)) (d (work-d w)))
+    (upto 0 (work-n w) (lambda ((r i64)) -> i64
+      (let ((off (fx* r d)))
+        (if (= m 3)
+          (let ((j (best-index b off d 1 0)))
+            (must! (and (= (ffi-read-u64 ix (fx* r 8)) j) (= (rb v r) (rb b (fx+ off j)))) "benchmark Top-1 output"))
+          (let ((ref (oracle q b off 0 d m 0.0 0.0 0.0 0.0)))
+            (must! (close? (rf v r) (at ref 0) (at ref 1)) "benchmark scan output"))))))))
+
+;; Clear stale outputs to NaN values and invalid indices before each arm.
+(def- timed ((a Api) (w Work) (m i64) (v i64) (ix i64)) -> i64 (!ffi !io)
+  (ffi-memset v 255 (fx* (work-n w) 4)) (ffi-memset ix 255 (fx* (work-n w) 8))
+  (let ((start (sys-time-ns)))
+    (upto 0 (work-reps w) (lambda ((i i64)) -> i64
+      (must! (= (bench-call a w m v ix) 0) "benchmark status")))
+    (let ((ns (fx- (sys-time-ns) start)))
+      (must! (fx> ns 0) "positive benchmark duration")
+      (bench-check w m v ix) ns)))
+
+;; Alternate ordering to reduce first-arm bias; pair zero is discarded warmup.
+(def- paired ((a Api) (b Api) (w Work) (m i64) (v i64) (ix i64) (i i64)
+              (wide (list i64)) (base (list i64))) -> (vec i64) (!ffi !io)
+  (if (fx= i 8) (vec (nth 3 (s/sort-i64s wide)) (nth 3 (s/sort-i64s base)))
+    (let* ((even (= (fxmod i 2) 0)) (first (timed (if even a b) w m v ix)) (second (timed (if even b a) w m v ix)))
+      (paired a b w m v ix (fx+ i 1)
+        (if (= i 0) wide (cons (if even first second) wide))
+        (if (= i 0) base (cons (if even second first) base))))))
+
+;; Single-threaded unpinned medians include identical FFI and validation work.
+(def- bench ((a Api) (b Api) (n i64) (d i64) (reps i64)) -> i64 (!ffi !io)
+  (let* ((q (buf (fx* d 4))) (db (buf (fx* (fx* n d) 4))) (v (buf (fx* n 4))) (ix (buf (fx* n 8)))
+         (w (make-work q db n d reps)))
+    (fill q d 81) (fill db (fx* n d) 29)
+    (upto 0 4 (lambda ((m i64)) -> i64
+      (let* ((ts (paired a b w m v ix 0 nil nil)) (sv (at ts 0)) (sc (at ts 1)))
+        (print (cat "[BENCH] " (nth m '("L2" "IP" "cosine" "Top-1")) " N=" (str n) " D=" (str d)
+                    " reps=" (str reps) " scalar/SIMD=" (str (f64/ (f64 sc) (f64 sv)))
+                    " median ns (SIMD scalar)=" (str (list sv sc)))) 0)))
+    (free ix) (free v) (free db) (free q) 0))
+
+;; The source is relative to the repository, as required by the ML runner.
+(def- source () -> str "ext/ml/rt_aln/cpu/simd/simd_v128_topk.als")
+
+;; Resolve the Linux ABI and its FE_OVERFLOW constant without guessing the CPU.
+(def- host () -> (pair str i64) !exec
+  (let ((r (sys-exec '("uname" "-sm") "")))
+    (must! (= (car r) 0) "uname -sm")
+    (cond ((equal (cadr r) "Linux x86_64\n") (cons "x86-64-linux" 8))
+          ((equal (cadr r) "Linux aarch64\n") (cons "aarch64-linux" 4))
+          (t (cons "" 0)))))
+
+;; Ensure a hung compiler or fault child cannot count as a numerical failure.
+(def- exec-limited ((args (list str))) -> (list any) !exec
+  (sys-exec (append '("timeout" "-k" "2" "45") args) ""))
+
+;; Report the exact command and its diagnostics on infrastructure failure.
+(def- step! ((args (list str))) -> str !exec
+  (let ((r (exec-limited args)))
+    (must! (= (car r) 0) (cat (str args) "\n" (at r 1) (at r 2))) (at r 1)))
+
+;; Independently verify MIR and reject any link-time/runtime helper dependency.
+(def- build ((dir str) (target str) (src str)) -> str (!fs !exec)
+  (let ((f (cat dir "/kernel.als")) (o (cat dir "/kernel.o")) (mir (cat dir "/kernel.mir")) (so (cat dir "/kernel.so")))
+    (write-file f src)
+    (step! (list "build/alien" "--file" f "--target" target "-Os" "--allow-fp-simd" "--verify-ir"
+                 "--ir-verify-bin" "build/alien-ir-verify" "--out-obj" o "--emit-mir" mir))
+    (step! (list "build/alien-ir-verify" "--target" target "--strict-unpriv" "--allow-fp-simd" "--air-file" mir))
+    (must! (equal (step! (list "nm" "-u" o)) "") "unexpected undefined symbol")
+    (step! (list "ld" "-shared" "-z" "defs" "-o" so o)) so))
+
+;; One semantic property per mutant. Targets are unique inside their named
+;; functions. Entry zero is a no-op; a fifth field pins the expected assertion.
+(def- faults () -> (list (list str))
+  '(("noop" "vt-scan" "(if (= mode 2) 16 12)" "(if (!= mode 2) 12 16)")
+    ("L2 uses squared difference" "vt-vector" "(v128-f32x4-mul v v)" "(v128-f32x4-add v v)")
+    ("include all four scan lanes" "vt-vector" "(v128-reduce-add-f32 s)" "(v128-extract-f32 s 0)")
+    ("include scan tail" "vt-vector" "(while (< j d)" "(while (< (+ j 3) d)")
+    ("bound each f32 accumulation" "vt-vector" "(if (< (+ j 128) full) (+ j 128) full)" "full")
+    ("recompute infinite scratch sums" "vt-vector" "(u>= (bit-and (f64->bits sum) 0x7fffffffffffffff) (f64->bits 3.4028e38))" "(= (call-leaf vt-is-nan sum) 1)")
+    ("cosine uses both norms" "vt-cos-result" "(f64-sqrt dn)" "(f64-sqrt qn)")
+    ("cosine preserves tiny norms" "vt-vector" "(f64-ge qn 1e-25)" "(f64-ge qn 0.0)")
+    ("NaNs lose in each vector lane" "vt-lanes" "(v128-u8x16-and nan (v128-u8x16-xor numeric bottom))" "(v128-u8x16-and zero (v128-u8x16-xor numeric bottom))")
+    ("vector signed zeros tie" "vt-lanes" "(v128-u8x16-and v (v128-u8x16-xor z ones))" "v")
+    ("vector ties keep first lane occurrence" "vt-lanes" "(v128-i32x4-gt key score)" "(v128-u8x16-xor (v128-i8x16-add (v128-i32x4-lt key score) zero) ones)")
+    ("scalar tail ties keep first index" "vt-first" "(u> key winner)" "(u>= (shr key 32) (shr winner 32))")
+    ("heap replaces worst, not best" "vt-top-row" "(u> v (load-u64 idx off))" "(u< v (load-u64 idx off))")
+    ("cosine preserves tiny database norm" "vt-vector" "(f64-ge dn 1e-25)" "(f64-ge dn 0.0)" "scan of tiny database: cosine is one")
+    ("cosine recomputes huge query norm" "vt-vector" "(f64-le qn 1e35)" "(f64-ge qn 0.0)" "scan of huge query: cosine is one")
+    ("cosine recomputes huge database norm" "vt-vector" "(f64-le dn 1e35)" "(f64-ge dn 0.0)" "scan of huge database: cosine is one")
+    ("Top-K requires value capacity for all rows" "v128_topk_rows_f32" "(< vlen (* rows k))" "(< vlen k)" "Top-K values short for the second row")
+    ("Top-K requires index capacity for all rows" "v128_topk_rows_f32" "(< ilen (* rows k))" "(< ilen k)" "Top-K indices short for the second row")))
+
+;; Carve out one top-level function, then require exactly one match in it.
+(def- mutate ((src str) (spec (list str))) -> str
+  (let* ((name (at spec 1)) (old (at spec 2)) (new (at spec 3))
+         (private (string-find src (cat "\n(def- " name " ") 0))
+         (p (if (fx>= private 0) private (string-find src (cat "\n(def " name " ") 0)))
+         (_p (must! (fx>= p 0) (cat "mutation function missing: " name)))
+         (end (string-find src "\n(def" (fx+ p 1))) (stop (if (fx< end 0) (len src) end))
+         (body (sub src p stop)) (at-old (string-find body old 0)))
+    (must! (and (not (equal new old)) (fx>= at-old 0) (fx< (string-find body old (fx+ at-old 1)) 0))
+           (cat "mutation match not unique: " (car spec)))
+    (cat (sub src 0 (fx+ p at-old)) new (sub src (fx+ (fx+ p at-old) (len old)) (len src)))))
+
+;; Require a targeted test assertion, never a build error, crash or timeout.
+(def- fault-failure? ((spec (list str)) (text str)) -> bool
+  (if (= (len spec) 5)
+    (s/contains text (cat "v128 topk check: " (at spec 4)))
+    (or (s/contains text "v128 topk check: scan ") (s/contains text "v128 topk check: long scan numerics")
+        (s/contains text "v128 topk check: overflow recomputation numerics")
+        (s/contains text "v128 topk check: subnormal cosine is one")
+        (s/contains text "v128 topk check: zero query propagates NaN")
+        (s/contains text "v128 topk check: zero database propagates NaN")
+        (s/contains text "v128 topk check: arg numerical order") (s/contains text "v128 topk check: arg lane or tie")
+        (s/contains text "v128 topk check: Top-K index/value order") (s/contains text "v128 topk check: Top-1 lane or tie"))))
+
+;; Compare the object bytes (not hashes) with every earlier object. Only the
+;; no-op may compile identically. Run each mutated DSO in a fresh process.
+(def- replay ((dir str) (target str) (src str) (fs (list (list str))) (seen (list str)) (killed i64)) -> i64
+    (!io !fs !fs-ro !exec)
+  (if (null fs) killed
+    (let* ((spec (car fs)) (name (car spec)) (noop (equal name "noop")) (mut (mutate src spec))
+           (so (build dir target mut)) (obj (read-file (cat dir "/kernel.o"))))
+      (must! (not (equal mut src)) "unchanged mutant source")
+      (if noop 0 (must! (not (member obj seen)) (cat "byte-identical mutant: " name)))
+      (let* ((r (exec-limited (list (car (sys-argv)) "--fault-child" so))) (text (cat (at r 1) (at r 2))))
+        (if noop
+          (progn (must! (and (= (car r) 0) (s/contains text "[PASS] v128 topk numeric")) (cat name ": " text))
+                 (print "[PASS] noop survived"))
+          (progn (must! (and (= (car r) 1) (fault-failure? spec text)) (cat name " rc=" (str (car r)) ": " text))
+                 (print (cat "[CAUGHT] " name ": " (car (s/split-lines text))))))
+        (replay dir target src (cdr fs) (cons obj seen) (if noop killed (fx+ killed 1)))))))
+
+;; Resolve only the verified kernel ABI, then release the DSO after testing.
+(def- loaded ((so str) (off bool) (overflow i64) (fault-child bool)) -> i64 (!ffi !io)
+  (let ((h (dlopen so 2)))
+    (must! (not (= h 0)) "dlopen")
+    (let ((a (api h off)))
+      (checks a)
+      (if fault-child 0
+        (progn
+          (if (equal (env "ALIEN_V128_TOPK_MEMCHECK") "1")
+            (print "[SKIP] deliberate child signals under Memcheck")
+            (progn (guard-controls) (trap-controls a overflow) (print "[PASS] live guard and FP trap controls")))
+          (if (equal (env "ALIEN_V128_TOPK_BENCH") "1")
+            (let ((wide (api h nil)) (scalar (api h t)))
+              (print "[BENCH] unpinned; one warmup and seven alternating samples")
+              (bench wide scalar 7 33 8192)
+              (bench wide scalar 4096 12 256)
+              (bench wide scalar 4096 16 256)
+              (bench wide scalar 4096 17 256)
+              (bench wide scalar 4096 257 24)) 0))))
+    (must! (= (dlclose h) 0) "dlclose")))
+
+;; Retain no build artifacts in the checkout or across separate suite runs.
+(def- suite ((dir str) (target str) (overflow i64) (off bool)) -> i64 (!io !ffi !exec !fs !fs-ro)
+  (let* ((src (read-file (source))) (so (build dir target src)))
+    (loaded so off overflow nil)
+    (if (or off (equal (env "ALIEN_V128_TOPK_FAULTS") "0"))
+      (progn (print "[SKIP] SIMD mutation replay disabled") 0)
+      (let* ((fs (faults)) (n (replay dir target src fs (list (read-file (cat dir "/kernel.o"))) 0)))
+        (must! (= n (fx- (len fs) 1)) "all planted faults caught")
+        (print (cat "[PASS] planted faults caught " (str n) "/" (str n))) 0))))
+
+;; The standalone runner and child mode share the same oracle assertions.
+(def main () -> i64 (!io !ffi !exec !fs !fs-ro !try)
+  (let* ((h (host)) (target (car h)) (overflow (cdr h)) (argv (cdr (sys-argv)))
+         (off (equal (env "ALIEN_NO_SIMD") "1")) (so (env "ALIEN_V128_TOPK_LIBRARY")))
+    (cond
+      ((equal target "") (print "[SKIP-SUITE] requires x86-64 or AArch64 Linux") 0)
+      ((equal (car argv) "--fault-child") (no-core) (loaded (cadr argv) nil overflow t))
+      (t (no-core)
+         (cond (so (loaded so off overflow nil))
+               ((not (and (sh/which "ld") (sh/which "nm") (sh/which "timeout")))
+                (print "[SKIP-SUITE] requires ld, nm and timeout") 0)
+               (t (sh/with-temp-dir "ann-v128" (lambda ((dir str)) -> i64 (suite dir target overflow off)))))))))
