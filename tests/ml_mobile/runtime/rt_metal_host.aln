@@ -1,4 +1,4 @@
-;;; Native FFI test entry point for the twelve Metal host suites.
+;;; Native FFI test entry point for the Metal host suites.
 ;;; Usage: rt_metal_host <q_pkg> <f16mat_pkg> <f32log_pkg> <vad_pkg>
 
 (import rt_ffi_common :as fc)
@@ -9,7 +9,7 @@
 (import rt_metal_host_boundaries :as bd)
 (import rt_metal_host_edges :as edge)
 
-;; Run all 12 Metal host suites sequentially, short-circuiting on first failure.
+;; Run all Metal host suites sequentially, short-circuiting on first failure.
 (def- run-all-suites ((qp str) (f16p str) (f32p str) (vadp str) (sp (vec int)) (cbox int)) -> i64 (!io !fs !ffi)
   (let* ((f1 (mt/test-prefix-qualification qp sp cbox))
          (f2 (if (fx= f1 0) (mt/test-budget-and-step4 qp sp cbox) f1))
@@ -22,8 +22,9 @@
          (f9 (if (fx= f8 0) (sc/test-speech-metal-options vadp sp cbox) f8))
          (f10 (if (fx= f9 0) (wb/test-direct-plan-mut qp cbox) f9))
          (f11 (if (fx= f10 0) (wb/test-direct-init-and-span-maxbuf qp sp cbox) f10))
-         (f12 (if (fx= f11 0) (bd/test-leaf-boundaries-and-regressions qp sp cbox) f11)))
-    f12))
+         (f12 (if (fx= f11 0) (bd/test-leaf-boundaries-and-regressions qp sp cbox) f11))
+         (f13 (if (fx= f12 0) (mt/test-leaf-boundary-net-new) f12)))
+    f13))
 
 ;; CLI entry point: rt_metal_host <q_pkg> <f16mat_pkg> <f32log_pkg> <vad_pkg>.
 (def xa-cli-main () -> i64 (!io !fs !ffi)
@@ -41,7 +42,7 @@
         (ma/free-str-pool sp)
         (if (fx= rc 0)
           (progn
-            (print (cat "[PASS] rt_metal_host: all 12 Step 4/9/10 qualification, profile policy, "
+            (print (cat "[PASS] rt_metal_host: all Step 4/9/10 qualification, profile policy, "
                         "cross-profile, device-binding, speech-non-text, 9-term envelope, "
                         "maxBufferLength, footprint, cmd-err, white-box plan/init & "
                         "freestanding leaf boundary suites and exact-end/tile/unsigned edge checks passed"))

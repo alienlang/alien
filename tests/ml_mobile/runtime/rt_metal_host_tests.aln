@@ -7,7 +7,7 @@
   (import rt_metal_host_abi :as ma)
 
   (export test-prefix-qualification test-budget-and-step4 test-envelope-9-terms
-          test-plan-dtype-files test-post-create-maxbuf-and-fp)
+          test-plan-dtype-files test-post-create-maxbuf-and-fp test-leaf-boundary-net-new)
 
   ;; Assert an expected-failure ampk_open_path returned want-rc, left *out-m == NULL,
   ;; kept the global ledger at (0, 0), and recorded want-creates Metal object creations
@@ -497,4 +497,80 @@
           (ma/reset-all-hooks cbox)
           (fc/xfree st) (fc/xfree err) (fc/xfree out-m) (fc/xfree mbi)
           (fc/xfree cbi) (fc/xfree opts) (fc/xfree oe)
-          f3)))))
+          f3))))
+
+  ;; M01: the 48-bit allowance cap rejects allow 2^48 and accepts allow 2^48 - 1.
+  (def- check-e3-cap () -> i64 (!io !ffi)
+    (let ((rej (ma/e3-fp-over 281474976710656 0 0 0))
+          (acc (ma/e3-fp-over 281474976710655 0 0 0)))
+      (if (and (fx= rej 1) (fx= acc 0))
+        0
+        (ma/fail-msg (cat "M01 e3 cap: allow 2^48 must reject, 2^48-1 must accept, got "
+                          (cat (str rej) (cat " and " (str acc))))))))
+
+  ;; Write the strict-profile FTZ five-tuple witness into qe (profile word at 48) and ou (48 bytes).
+  (def- write-ftz-net-new ((qe int) (ou int)) -> i64 !ffi
+    (ffi-write-i32 qe 48 1)
+    (ffi-write-i32 ou 0 8388608) (ffi-write-i32 ou 4 8388608)
+    (ffi-write-i32 ou 8 8388608)
+    (ffi-write-i32 ou 12 2151677952) (ffi-write-i32 ou 16 2147483649)
+    (ffi-write-i32 ou 28 1065353216) (ffi-write-i32 ou 32 8388609)
+    (ffi-write-i32 ou 40 1) (ffi-write-i32 ou 44 1)
+    0)
+
+  ;; Whether the first n bytes of a and b agree.
+  (def- same-net-new ((a int) (b int) (i i64) (n i64)) -> bool (!ffi)
+    (cond ((fx>= i n) t)
+          ((fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (same-net-new a b (fx+ i 1) n))
+          (t nil)))
+
+  ;; Whether all n bytes at p equal 255.
+  (def- sentinel-p ((p int) (i i64) (n i64)) -> bool (!ffi)
+    (cond ((fx>= i n) t)
+          ((fx= (ffi-read-u8 p i) 255) (sentinel-p p (fx+ i 1) n))
+          (t nil)))
+
+  ;; M03: a 119-byte qual entry must reject with ou untouched; a 120-byte entry must accept the witness.
+  (def- check-ftz-truncated () -> i64 (!io !ffi)
+    (let ((qe (fc/xalloc 120)) (ou (fc/xalloc 48)) (snap (fc/xalloc 48)))
+      (if (or (= qe 0) (= ou 0) (= snap 0))
+        (progn (fc/xfree snap) (fc/xfree ou) (fc/xfree qe)
+               (ma/fail-msg "M03 ftz alloc"))
+        (progn
+          (write-ftz-net-new qe ou)
+          (fc/mem-copy snap ou 48)
+          (let* ((rej (ma/e3-ftz-probe qe 119 ou 48))
+                 (kept (same-net-new ou snap 0 48))
+                 (acc (ma/e3-ftz-probe qe 120 ou 48)))
+            (fc/xfree snap) (fc/xfree ou) (fc/xfree qe)
+            (if (and (fx= rej 0) kept (fx= acc 1))
+              0
+              (ma/fail-msg (cat "M03 ftz length: 119-byte entry must reject, 120 must accept, got "
+                                (cat (str rej) (cat " and " (str acc)))))))))))
+
+  ;; M04: class 3 must reject with lg and o untouched (nonzero sentinel); classes 0 and 2 must accept.
+  (def- check-argmax-class-bound () -> i64 (!io !ffi)
+    (let ((lg (fc/xalloc 256)) (o (fc/xalloc 16)))
+      (if (or (= lg 0) (= o 0))
+        (progn (fc/xfree o) (fc/xfree lg) (ma/fail-msg "M04 argmax alloc"))
+        (progn
+          (ffi-memset lg 255 256) (ffi-memset o 255 16)
+          (let* ((rej (ma/e3-prep-am lg 256 o 16 3 0))
+                 (kept (and (sentinel-p lg 0 256) (sentinel-p o 0 16)))
+                 (_ (ffi-memset lg 255 256)) (_ (ffi-memset o 255 16))
+                 (acc0 (ma/e3-prep-am lg 256 o 16 0 0))
+                 (w0 (ffi-read-u32 o 8))
+                 (_ (ffi-memset lg 255 256)) (_ (ffi-memset o 255 16))
+                 (acc2 (ma/e3-prep-am lg 256 o 16 2 0))
+                 (w2 (ffi-read-u32 o 8)))
+            (fc/xfree o) (fc/xfree lg)
+            (if (and (fx= rej 0) kept (fx= acc0 1) (fx= w0 1) (fx= acc2 1) (fx= w2 0))
+              0
+              (ma/fail-msg "M04 argmax class: class 3 must reject untouched, classes 0/2 must accept")))))))
+
+  ;; Net-new M01/M03/M04 boundary checks over the compiled Metal leaves.
+  (def test-leaf-boundary-net-new () -> i64 (!io !ffi)
+    (let ((bad (fx+ (check-e3-cap)
+                   (fx+ (check-ftz-truncated) (check-argmax-class-bound)))))
+      (if (fx= bad 0) 0 bad)))
+)
