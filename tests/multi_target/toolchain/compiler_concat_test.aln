@@ -164,8 +164,14 @@
                                  (make-run-job root out-bin "call_ext_stack_align" "cesa-run-all" "CALL_EXT_STACK_ALIGN_OK" "0")
                                  (make-run-job root out-bin "obj_bundle_r16" "xa-obj-bundle-r16-test"
                                                "obj-bundle-r16 PASS" "\"obj-bundle-r16 PASS\"")
-                                 (make-run-job root out-bin "win64_acr_coff" "xa-win64-acr-coff-test"
-                                               "WIN64_ACR_COFF_OK" "0")))
+                                 (make-run-job root out-bin "win64_acr_coff_a" "xa-win64-acr-coff-shard-a"
+                                               "WIN64_ACR_COFF_A_OK" "0")
+                                 (make-run-job root out-bin "win64_acr_coff_b" "xa-win64-acr-coff-shard-b"
+                                               "WIN64_ACR_COFF_B_OK" "0")
+                                 (make-run-job root out-bin "win64_acr_coff_c" "xa-win64-acr-coff-shard-c"
+                                               "WIN64_ACR_COFF_C_OK" "0")
+                                 (make-run-job root out-bin "win64_acr_coff_d" "xa-win64-acr-coff-shard-d"
+                                               "WIN64_ACR_COFF_D_OK" "0")))
                          (results (sh/run-parallel (len jobs) jobs))
                          (fails (report-concat results 0))
                          (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
