@@ -1,0 +1,416 @@
+;;; Print the metadata, canonical bytes, iterator steps, resolutions and byte classes of the Range header codec.
+(import range_header_checked :as rh)
+(import observe :as o)
+
+;; Bytes after the source that would continue the open unit, number, member or blank.
+(def- tails () -> (list str) (list "0" "9-" "-7" ",1-2" " " "\t," "=0-" "x"))
+
+;; Largest fixnum, as a limit that does not bind.
+(def- top () -> i64 1152921504606846975)
+
+;; Emit into dots with two spare bytes on each side, or show that a refused emit leaves the dots.
+(def- emitted ((b &u8-vec) (e i64) (f i64) (ml i64) (mr i64) (cap i64) (size i64)) -> str
+  (let* ((n (if (fx< size 0) 3 size))
+         ((out !u8-vec) (rh/range-emit-canonical-into b 3 e f ml mr cap (u8-vec-make (fx+ n 4) 46) 2 n)))
+    (o/text out 0 (u8-vec-len out))))
+
+;; Show twelve metadata slots, two foreign slots, the other three verdicts, the size and the emitted bytes.
+(def- field-text ((src str) (f i64) (ml i64) (mr i64) (cap i64) (tail str)) -> str
+  (let* ((b (o/place src tail)) (e (fx+ 3 (len src)))
+         ((m !i64-vec) (rh/range-validate-into b 3 e f ml mr cap (i64-vec-make 14 77)))
+         (size (rh/range-canonical-size b 3 e f ml mr cap)))
+    (cat (o/ints m) " check=" (str (rh/range-validate-check b 3 e f ml mr cap)) " rc=" (str (rh/range-validate b 3 e f ml mr cap))
+         " ok=" (o/flag (rh/range-valid? b 3 e f ml mr cap)) " size=" (str size) " out=" (emitted b e f ml mr cap size))))
+
+;; Print one field with explicit limits.
+(def- limited ((name str) (src str) (f i64) (ml i64) (mr i64) (cap i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (field-text src f ml mr cap tail)) (tails))))
+
+;; Print one field with limits that do not bind.
+(def- field ((name str) (src str) (f i64)) -> nil !io (limited name src f (top) (top) (top)))
+
+;; Accepted fields: spelling, whitespace, forms and relaxations.
+(def- accepted-rows () -> nil !io
+  (field "field-closed" "bytes=0-4" 0)
+  (field "field-open" "bytes=5-" 0)
+  (field "field-suffix" "bytes=-5" 0)
+  (field "field-suffix-one" "bytes=-1" 0)
+  (field "field-one-byte" "bytes=7-7" 0)
+  (field "field-zero-zero" "bytes=0-0" 0)
+  (field "field-upper" "BYTES=10-20" 0)
+  (field "field-mixed-case" "bYtEs=10-" 0)
+  (field "field-three-forms" "bytes=1-2,30-,-4" 0)
+  (field "field-comma-blanks" "bytes=1-2 \t, 30-\t ,\t-4" 0)
+  (field "field-unordered" "bytes=50-60,1-2,8-" 0)
+  (field "field-outer-blanks" " \tbytes=1-2\t " 1)
+  (field "field-outer-blanks-open" " bytes=1- " 1)
+  (field "field-outer-blanks-suffix" "\tbytes=-1\t" 1)
+  (field "field-unit-token" "Items=a;b" 2)
+  (field "field-unit-cells" "x-1=~!, \"a-b" 2)
+  (field "field-unit-three-cells" "x=a=b,{c}\t,-0" 2)
+  (field "field-unit-short" "byte=0-1" 2)
+  (field "field-unit-long" "bytess=0-1" 2)
+  (field "field-unit-last-letter" "bytez=5-1" 2)
+  (field "field-bytes-with-flag-2" "bytes=5-6" 2)
+  (field "field-empty-cells" "bytes=,1-2, ,,\t3-4," 4)
+  (field "field-empty-cells-blank-end" "bytes=1-2, " 5)
+  (field "field-unit-empty-cells" "u=,a,,b," 6)
+  (field "field-leading-zeros" "bytes=007-0010,-0009" 8)
+  (field "field-zeros" "bytes=000-00,00-" 8)
+  (field "field-zero-suffix" "bytes=-0" 32)
+  (field "field-zero-suffix-twice" "bytes=-0,-0" 96)
+  (field "field-zeros-suffix" "bytes=-000,1-2" 40)
+  (field "field-flags-127" " BYTES=,01-2, 3-04,-0 " 127))
+
+;; Refusals of the grammar, each with its code and offset.
+(def- refused-rows () -> nil !io
+  (field "no-unit" "" 0)
+  (field "no-unit-equals" "=0-4" 0)
+  (field "no-unit-blank" " bytes=0-4" 0)
+  (field "no-unit-only-blanks" " \t" 1)
+  (field "no-equals" "bytes" 0)
+  (field "no-equals-blank" "bytes =0-4" 1)
+  (field "no-equals-colon" "bytes:0-4" 0)
+  (field "unit-refused" "items=0-4" 0)
+  (field "unit-refused-short" "byte=0-4" 0)
+  (field "unit-refused-long" "bytesx=0-4" 0)
+  (field "unit-refused-blanks" "  items=0-4" 1)
+  (field "no-set" "bytes=" 0)
+  (field "no-set-flag-4" "bytes=" 4)
+  (field "no-set-commas" "bytes=,,\t," 4)
+  (field "no-cell-first" "bytes=,0-4" 0)
+  (field "no-cell-middle" "bytes=0-4, ,6-7" 0)
+  (field "no-cell-last" "bytes=0-4," 0)
+  (field "no-cell-unit" "u=a,,b" 2)
+  (field "blank-after-equals" "bytes= 0-4" 5)
+  (field "blank-end-after-comma" "bytes=0-4, " 4)
+  (field "blank-end" "bytes=0-4 " 0)
+  (field "blank-end-open" "bytes=0-\t" 0)
+  (field "blank-inside" "bytes=0 -4" 0)
+  (field "blank-after-dash" "bytes=0- 4" 0)
+  (field "blank-between" "bytes=0-4 6-7" 0)
+  (field "no-first-number" "bytes=x-4" 0)
+  (field "no-suffix-number" "bytes=-" 0)
+  (field "no-suffix-number-comma" "bytes=-,0-4" 0)
+  (field "bad-last-number" "bytes=0-x" 0)
+  (field "bad-separator" "bytes=0-4x" 0)
+  (field "bad-unit-cell" "u=a b" 2)
+  (field "bad-unit-first" "u= a" 2)
+  (field "no-dash" "bytes=4" 0)
+  (field "no-dash-comma" "bytes=4,5-6" 0)
+  (field "zero-first" "bytes=04-5" 0)
+  (field "zero-last" "bytes=0-05" 0)
+  (field "zero-suffix-digits" "bytes=-05" 0)
+  (field "zero-second-member" "bytes=0-1,00-" 0)
+  (field "zero-suffix" "bytes=-0" 0)
+  (field "zero-suffix-long" "bytes=1-2,-00" 8)
+  (field "reversed-by-one" "bytes=5-4" 0)
+  (field "reversed-before-separator" "bytes=4-3x" 0)
+  (field "reversed-second" "bytes=1-2,20-19" 0))
+
+;; Order and overlap policies around the edges where two ranges meet.
+(def- order-rows () -> nil !io
+  (field "order-next" "bytes=0-4,5-9" 16)
+  (field "order-same" "bytes=0-4,4-9" 16)
+  (field "order-behind" "bytes=5-9,0-4" 16)
+  (field "order-same-allowed" "bytes=0-4,4-9" 47)
+  (field "order-after-open" "bytes=0-,5-9" 16)
+  (field "order-open-last" "bytes=0-4,5-" 16)
+  (field "order-suffixes" "bytes=0-4,-1,-2" 16)
+  (field "overlap-next" "bytes=0-4,5-9" 64)
+  (field "overlap-same" "bytes=0-4,4-9" 64)
+  (field "overlap-one-suffix" "bytes=0-4,-1" 64)
+  (field "overlap-two-suffixes" "bytes=-1, -2" 64)
+  (field "overlap-zero-and-one-suffix" "bytes=-0,-1,-0" 96)
+  (field "order-units" "u=b,a" 82)
+  (limited "order-after-open-cap" "bytes=3-,7-" 16 99 9 7)
+  (limited "order-at-cap" "bytes=3-6,7-" 16 99 9 7))
+
+;; Limits at the count of the field and one past it, and at zero.
+(def- limit-rows () -> nil !io
+  (limited "length-equal" "bytes=0-4" 0 9 9 99)
+  (limited "length-over" "bytes=0-4" 0 8 9 99)
+  (limited "length-zero" "" 0 0 9 99)
+  (limited "length-zero-over" "b" 0 0 9 99)
+  (limited "length-minus-1" "" 0 -1 9 99)
+  (limited "ranges-equal" "bytes=1-2,3-,-4" 0 99 3 99)
+  (limited "ranges-over" "bytes=1-2,3-, -4" 0 99 2 99)
+  (limited "ranges-one" "bytes=1-2" 0 99 1 99)
+  (limited "ranges-one-over" "bytes=1-2,x" 0 99 1 99)
+  (limited "ranges-zero" "bytes=1-2" 0 99 0 99)
+  (limited "ranges-minus-1" "bytes=1-2" 0 99 -1 99)
+  (limited "ranges-empty-cells" "bytes=,1-2,,3-," 4 99 2 99)
+  (limited "ranges-unit-over" "u=a,b,c" 2 99 2 99)
+  (limited "cap-minus-1" "u=a" 2 99 9 -1)
+  (limited "cap-zero" "bytes=0-0" 0 99 9 0)
+  (limited "cap-zero-open" "bytes=0-" 0 99 9 0)
+  (limited "cap-zero-over" "bytes=0-1" 0 99 9 0)
+  (limited "cap-digit-equal" "bytes=7-7" 0 99 9 7)
+  (limited "cap-digit-over" "bytes=8-" 0 99 9 7)
+  (limited "cap-last-equal" "bytes=0-120" 0 99 9 120)
+  (limited "cap-last-over" "bytes=0-121" 0 99 9 120)
+  (limited "cap-suffix-over" "bytes=-121" 0 99 9 120)
+  (limited "cap-extra-digit" "bytes=1200-" 0 99 9 120)
+  (limited "cap-unit" "u=9999" 2 99 9 7)
+  (field "cap-top" "bytes=0-1152921504606846975" 0)
+  (field "cap-top-over" "bytes=0-1152921504606846976" 0)
+  (field "cap-top-next-ten" "bytes=0-1152921504606846980" 0)
+  (field "cap-top-long" "bytes=0-99999999999999999999" 0)
+  (o/row "flags-from-minus-2-to-129"
+    (o/sweep (lambda ((f i64)) -> str (str (rh/range-validate (o/place "bytes=0-4" "") 3 12 f 99 9 99))) -2 129))
+  (limited "flags-minus-1" "bytes=0-4" -1 99 9 99)
+  (limited "flags-128" "bytes=0-4" 128 99 9 99))
+
+;; Show the status of one field for each flag word.
+(def- relaxed ((name str) (src str)) -> nil !io
+  (o/row name (o/sweep (lambda ((f i64)) -> str (str (rh/range-validate (o/place src "") 3 (fx+ 3 (len src)) f 99 9 99))) 0 127)))
+
+;; Give each relaxation and policy a field that only its own flags decide.
+(def- flag-rows () -> nil !io
+  (relaxed "flags-blank-first" " bytes=1-2")
+  (relaxed "flags-blank-last" "bytes=1-2 ")
+  (relaxed "flags-unit" "u=a")
+  (relaxed "flags-empty-cell" "bytes=,1-2")
+  (relaxed "flags-blank-after-comma" "bytes=1-2, ")
+  (relaxed "flags-leading-zero" "bytes=1-02")
+  (relaxed "flags-order" "bytes=3-4,1-2")
+  (relaxed "flags-zero-suffix" "bytes=-0")
+  (relaxed "flags-two-suffixes" "bytes=-1,-2"))
+
+;; Show the refusal code, offset, unit length, unit class and count for each value of one source byte.
+(def- bytes ((name str) (src str) (i i64) (f i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((c i64)) -> str
+        (let ((m (rh/range-validate-into (o/place-byte src i c) 3 (fx+ 3 (len src)) f (top) (top) (top) (rh/range-meta-new))))
+          (cat (str (rh/range-meta-rc m)) "@" (str (rh/range-meta-err-off m)) "/" (str (rh/range-meta-unit-len m))
+               "/" (str (rh/range-meta-is-bytes m)) "/" (str (rh/range-meta-range-count m)))))
+      0 255)))
+
+;; Give one position of each syntax element each byte value.
+(def- byte-rows () -> nil !io
+  (bytes "bytes-first" "?b=x" 0 2)
+  (bytes "bytes-first-blanks" "?bytes=1-2" 0 1)
+  (bytes "bytes-unit" "a?b=x" 1 2)
+  (bytes "bytes-letter-1" "?ytes=0-" 0 2)
+  (bytes "bytes-letter-2" "b?tes=0-" 1 2)
+  (bytes "bytes-letter-3" "by?es=0-" 2 2)
+  (bytes "bytes-letter-4" "byt?s=0-" 3 2)
+  (bytes "bytes-letter-5" "byte?=0-" 4 2)
+  (bytes "bytes-cell" "u=a?b" 3 2)
+  (bytes "bytes-cell-first" "u=?b" 2 2)
+  (bytes "bytes-number-first" "bytes=?-9" 6 0)
+  (bytes "bytes-number-second" "bytes=1?-99" 7 0)
+  (bytes "bytes-suffix" "bytes=-?" 7 0)
+  (bytes "bytes-last" "bytes=0-?" 8 0)
+  (bytes "bytes-last-second" "bytes=0-1?" 9 0)
+  (bytes "bytes-between" "bytes=1-2 ?3-4" 10 0)
+  (bytes "bytes-after-zero" "bytes=0?" 7 0))
+
+;; Append the steps from s, ending with the first step that returns no member.
+(def- steps ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64) (bytes? bool) (first? bool) (n i64) (acc str)) -> str
+  (mv-let (kind a c next rc) (rh/range-next-spec-into b s e f cap bytes? first?)
+    (let ((now (cat acc " " (str kind) "," (str a) "," (str c) "," (str next) "," (str rc))))
+      (if (or (fx= n 0) (fx= kind 0)) now (steps b next e f cap bytes? nil (fx- n 1) now)))))
+
+;; Print the steps over the part of a source from byte i.
+(def- walk ((name str) (src str) (i i64) (f i64) (cap i64) (bytes? bool)) -> nil !io
+  (o/row name
+    (o/agree (lambda ((tail str)) -> str (steps (o/place src tail) (fx+ 3 i) (fx+ 3 (len src)) f cap bytes? t 9 "")) (tails))))
+
+;; Print one step from a raw position over seven bytes.
+(def- step ((name str) (s i64) (e i64) (f i64) (cap i64) (bytes? bool) (first? bool)) -> nil !io
+  (o/row name (steps (o/place "1-2," "") s e f cap bytes? first? 0 "")))
+
+;; Walk members to the end and to refusals, and step from positions around the span.
+(def- step-rows () -> nil !io
+  (walk "walk-three" "bytes=1-2 ,30-,\t-4" 6 0 99 t)
+  (walk "walk-empty-cells" "bytes=,1-2, ,3-4," 6 4 99 t)
+  (walk "walk-unit" "u=a-b, 0,c" 2 2 99 nil)
+  (walk "walk-unit-refused" "u=a-b" 2 0 99 nil)
+  (walk "walk-unit-refused-flag-1" "u=a-b" 2 1 99 nil)
+  (walk "walk-end-comma" "bytes=1-2," 6 0 99 t)
+  (walk "walk-end-blank" "bytes=1-2 " 6 0 99 t)
+  (walk "walk-end-blank-flag-1" "bytes=1-2 " 6 1 99 t)
+  (walk "walk-second-refused" "bytes=1-2,4-3" 6 0 99 t)
+  (walk "walk-over-cap" "bytes=1-2,9-" 6 0 8 t)
+  (walk "walk-zero-suffix" "bytes=-0,-7" 6 32 99 t)
+  (step "step-inside" 3 6 0 99 t t)
+  (step "step-later" 3 6 0 99 t nil)
+  (step "step-to-end" 3 7 0 99 t t)
+  (step "step-past-end" 3 8 0 99 t t)
+  (step "step-at-end" 7 7 0 99 t t)
+  (step "step-reversed" 7 6 0 99 t t)
+  (step "step-at-zero" 0 6 0 99 t t)
+  (step "step-minus-1-first" -1 6 0 99 t t)
+  (step "step-minus-1-later" -1 6 0 99 t nil)
+  (step "step-minus-1-end-zero" -1 0 0 99 t nil)
+  (step "step-minus-2-later" -2 6 0 99 t nil)
+  (step "step-flags-128" 3 6 128 99 t t)
+  (step "step-cap-minus-1" 3 6 0 -1 t t))
+
+;; Validate and size the span from s to e over 14 bytes.
+(def- span ((name str) (s i64) (e i64)) -> nil !io
+  (let ((b (o/place "bytes=1-234" "")))
+    (o/row name (cat (o/ints (rh/range-validate-into b s e 0 (top) (top) (top) (rh/range-meta-new))) " "
+                     (str (rh/range-canonical-size b s e 0 (top) (top) (top)))))))
+
+;; Move the span across the vector and turn it around.
+(def- span-rows () -> nil !io
+  (o/row "span-from-zero" (str (rh/range-validate (o/place "=a" "") 0 5 2 99 9 99)))
+  (span "span-inside" 3 13)
+  (span "span-to-end" 3 14)
+  (span "span-past-end" 3 15)
+  (span "span-start-minus-1" -1 14)
+  (span "span-end-minus-1" 3 -1)
+  (span "span-reversed" 4 3)
+  (span "span-at-end" 14 14))
+
+;; Resolve a field for each length from -2 through 21 and show status, offset and count.
+(def- set-row ((name str) (src str) (f i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((n i64)) -> str
+        (mv-let (rc off found) (rh/range-resolve-set-into (o/place src "") 3 (fx+ 3 (len src)) f 99 9 (top) n)
+          (cat (str rc) "@" (str off) "/" (str found))))
+      -2 21)))
+
+;; Classify whole fields around the lengths where a member starts to be satisfiable.
+(def- set-rows () -> nil !io
+  (set-row "set-closed" "bytes=5-9" 0)
+  (set-row "set-open" "bytes=5-" 0)
+  (set-row "set-suffix" "bytes=-5" 0)
+  (set-row "set-zero-suffix" "bytes=-0" 32)
+  (set-row "set-mixed" "bytes=3-4,-2,10-,-0" 32)
+  (set-row "set-first-byte" "bytes=0-0" 0)
+  (set-row "set-unit" "u=a" 2)
+  (set-row "set-refused" "bytes=9-8" 0)
+  (set-row "set-overlap-suffix-last" "bytes=5-9,-5" 64)
+  (set-row "set-overlap-suffix-first" "bytes=-5,5-9" 64)
+  (set-row "set-overlap-suffix-whole" "bytes=-5,1-2" 64)
+  (set-row "set-overlap-open" "bytes=5-,-3" 64)
+  (set-row "set-overlap-two-suffixes" "bytes=-1,-2" 64)
+  (set-row "set-overlap-zero-suffix" "bytes=0-3,-0" 96)
+  (set-row "set-ascending-suffix" "bytes=5-9,-5" 16))
+
+;; Resolve one member for each length around its numbers.
+(def- member ((name str) (kind i64) (a i64) (b i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((n i64)) -> str
+        (mv-let (s e ok) (rh/range-resolve-spec-into kind a b n) (cat (str s) "-" (str e) "/" (str ok))))
+      -2 13)))
+
+;; Resolve each form and refuse bad kinds and numbers.
+(def- member-rows () -> nil !io
+  (member "member-closed" 1 5 9)
+  (member "member-one-byte" 1 5 5)
+  (member "member-reversed" 1 5 4)
+  (member "member-negative" 1 -1 4)
+  (member "member-open" 2 5 0)
+  (member "member-open-with-end" 2 5 1)
+  (member "member-suffix" 3 5 0)
+  (member "member-suffix-one" 3 1 0)
+  (member "member-suffix-zero" 3 0 0)
+  (member "member-suffix-negative" 3 -1 0)
+  (member "member-kind-0" 0 5 0)
+  (member "member-kind-4" 4 5 0))
+
+;; Show the size, the check and the bytes of one member written at position w in n dots.
+(def- write ((name str) (kind i64) (a i64) (b i64) (n i64) (w i64)) -> nil !io
+  (let (((out !u8-vec) (rh/range-emit-spec-into (u8-vec-make n 46) w kind a b)))
+    (o/row name (cat (str (rh/range-spec-size kind a b)) " " (str (rh/range-emit-spec-check w n kind a b)) " " (o/text out 0 n)))))
+
+;; Write the smallest and the largest number of each width up to 18 digits.
+(def- width-rows ((power i64) (width i64)) -> nil !io
+  (if (fx> width 18) nil
+    (progn
+      (write (cat "width-" (str width) "-first") 2 power 0 22 1)
+      (write (cat "width-" (str width) "-last") 1 (fx- (fx* power 10) 1) (fx- (fx* power 10) 1) 40 1)
+      (width-rows (fx* power 10) (fx+ width 1)))))
+
+;; Write each form, the digits, the widest numbers and the edges of the room.
+(def- write-rows () -> nil !io
+  (write "write-closed" 1 0 10 6 1)
+  (write "write-open" 2 10 0 5 1)
+  (write "write-suffix" 3 10 0 5 1)
+  (write "write-suffix-zero" 3 0 0 4 1)
+  (write "write-digits-up" 1 123456789012345678 1023456789012345678 40 1)
+  (write "write-digits-down" 1 98765432109876543 987654321098765432 40 1)
+  (write "write-width-19" 2 1000000000000000000 0 22 1)
+  (write "write-top" 3 (top) 0 22 1)
+  (write "write-exact" 2 10 0 3 0)
+  (write "write-one-short" 2 10 0 2 0)
+  (write "write-exact-at-2" 2 10 0 5 2)
+  (write "write-one-short-at-3" 2 10 0 5 3)
+  (write "write-at-end" 2 10 0 5 5)
+  (write "write-past-end" 2 10 0 5 6)
+  (write "write-minus-1" 2 10 0 5 -1)
+  (write "write-reversed" 1 10 9 9 1)
+  (write "write-kind-4" 4 10 0 9 1)
+  (write "write-open-with-end" 2 10 1 9 1)
+  (width-rows 1 1))
+
+;; Show the check and the bytes for a claimed size, a destination of n bytes and a position.
+(def- room ((name str) (src str) (f i64) (size i64) (n i64) (w i64)) -> nil !io
+  (let* ((b (o/place src "")) (e (fx+ 3 (len src)))
+         ((out !u8-vec) (rh/range-emit-canonical-into b 3 e f 99 9 99 (u8-vec-make n 46) w size)))
+    (o/row name (cat (str (rh/range-emit-canonical-check b 3 e f 99 9 99 w n size)) " " (o/text out 0 n)))))
+
+;; Move the size and the room around the thirteen canonical bytes of one field.
+(def- room-rows () -> nil !io
+  (room "room-exact" "BYTES=1-2 , 30-" 0 13 13 0)
+  (room "room-exact-at-3" "BYTES=1-2 , 30-" 0 13 16 3)
+  (room "room-one-short" "BYTES=1-2 , 30-" 0 13 12 0)
+  (room "room-one-short-at-3" "BYTES=1-2 , 30-" 0 13 15 3)
+  (room "room-spare" "BYTES=1-2 , 30-" 0 13 17 1)
+  (room "size-one-less" "BYTES=1-2 , 30-" 0 12 17 1)
+  (room "size-one-more" "BYTES=1-2 , 30-" 0 14 17 1)
+  (room "size-minus-1" "BYTES=1-2 , 30-" 0 -1 17 1)
+  (room "position-minus-1" "BYTES=1-2 , 30-" 0 13 17 -1)
+  (room "position-past-end" "BYTES=1-2 , 30-" 0 13 17 18)
+  (room "room-refused-field" "BYTES=1-2 , 30" 0 13 17 1)
+  (room "room-unit" "Uv=B , c" 2 6 9 1))
+
+;; Read the twelve named slots.
+(def- slots ((m &i64-vec)) -> str
+  (cat (str (rh/range-meta-rc m)) "," (str (rh/range-meta-err-off m)) "," (str (rh/range-meta-unit-off m)) ","
+       (str (rh/range-meta-unit-len m)) "," (str (rh/range-meta-is-bytes m)) "," (str (rh/range-meta-range-count m)) ","
+       (str (rh/range-meta-closed-count m)) "," (str (rh/range-meta-open-count m)) "," (str (rh/range-meta-suffix-count m)) ","
+       (str (rh/range-meta-first-range-off m)) "," (str (rh/range-meta-min-start m)) "," (str (rh/range-meta-max-end m))))
+
+;; Give each slot its own value.
+(def- numbered ((m !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i (i64-vec-len m)) m (numbered (i64-vec-set m i (fx+ 20 i)) (fx+ i 1))))
+
+;; Read named slots, the constants and vectors that are too short.
+(def- slot-rows () -> nil !io
+  (let ((b (o/place "bytes=1-2" "")))
+    (o/row "slots-12" (slots (numbered (i64-vec-make 12 0) 0)))
+    (o/row "slots-11" (slots (numbered (i64-vec-make 11 0) 0)))
+    (o/row "slots-large" (slots (i64-vec-make 12 (top))))
+    (o/row "slots-small" (slots (i64-vec-make 12 (fx- -1 (top)))))
+    (o/row "short-field" (o/ints (rh/range-validate-into b 3 12 0 99 9 99 (i64-vec-make 11 77))))
+    (o/row "exact-field" (o/ints (rh/range-validate-into b 3 12 0 99 9 99 (i64-vec-make 12 77))))
+    (o/row "meta-new" (cat (o/ints (rh/range-meta-new)) " " (str (rh/range-meta-len))))
+    (o/row "flags" (cat (str (rh/FLAG-NONE)) "," (str (rh/FLAG-ALLOW-OWS)) "," (str (rh/FLAG-ALLOW-OTHER-UNIT)) ","
+                        (str (rh/FLAG-ALLOW-EMPTY-ELEMENTS)) "," (str (rh/FLAG-ALLOW-LEADING-ZEROS)) ","
+                        (str (rh/FLAG-REQUIRE-ASCENDING)) "," (str (rh/FLAG-ALLOW-ZERO-SUFFIX)) "," (str (rh/FLAG-REJECT-OVERLAP))))))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io
+  (accepted-rows)
+  (refused-rows)
+  (order-rows)
+  (limit-rows)
+  (flag-rows)
+  (byte-rows)
+  (step-rows)
+  (span-rows)
+  (set-rows)
+  (member-rows)
+  (write-rows)
+  (room-rows)
+  (slot-rows)
+  (print "complete")
+  0)

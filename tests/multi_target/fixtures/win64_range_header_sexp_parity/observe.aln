@@ -1,0 +1,66 @@
+(module observe
+  (export row flag place place-byte pack ints text agree sweep)
+
+  ;; Print one named result.
+  (def row ((name str) (text str)) -> nil !io (print (cat name "=" text)))
+
+  ;; Serialize a flag as one digit.
+  (def flag ((b bool)) -> str (if b "1" "0"))
+
+  ;; Copy the bytes of s into out from position at.
+  (def- copy ((s str) (i i64) (at i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i (len s)) out (copy s (fx+ i 1) at (u8-vec-set out (fx+ at i) (byte s i)))))
+
+  ;; Put a source between three foreign bytes and a tail that a correct scan never reads.
+  (def place ((src str) (tail str)) -> !u8-vec
+    (let ((all (cat "XYZ" src tail))) (copy all 0 0 (u8-vec-make (len all) 0))))
+
+  ;; Place a source and give its byte i the value c.
+  (def place-byte ((src str) (i i64) (c i64)) -> !u8-vec (u8-vec-set (place src "") (fx+ i 3) c))
+
+  ;; Put a list of byte values after three foreign bytes.
+  (def pack ((bytes (list i64))) -> !u8-vec
+    (let ((n (fx+ 3 (length bytes)))) (pack-from bytes 3 (copy "XYZ" 0 0 (u8-vec-make n 0)))))
+
+  ;; Store the byte values from position i.
+  (def- pack-from ((bytes (list i64)) (i i64) (out !u8-vec)) -> !u8-vec
+    (if (null bytes) out (pack-from (cdr bytes) (fx+ i 1) (u8-vec-set out i (car bytes)))))
+
+  ;; Show each number of a vector.
+  (def ints ((v &i64-vec)) -> str (ints-from v 0 (strbuf-new 64)))
+
+  ;; Append the numbers from index i.
+  (def- ints-from ((v &i64-vec) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (i64-vec-len v)) (strbuf-to-str out)
+      (ints-from v (fx+ i 1) (strbuf-push-str! out (cat (if (fx= i 0) "" ",") (str (i64-vec-ref v i)))))))
+
+  ;; Show the bytes from s to e, with each byte outside printable ASCII as a question mark.
+  (def text ((b &u8-vec) (s i64) (e i64)) -> str (text-from b s e (strbuf-new 64)))
+
+  ;; Append the bytes from s.
+  (def- text-from ((b &u8-vec) (s i64) (e i64) (out !strbuf)) -> str
+    (if (fx>= s e) (strbuf-to-str out)
+      (let ((c (u8-vec-ref b s)))
+        (text-from b (fx+ s 1) e (strbuf-push-byte! out (if (and (fx>= c 32) (fx<= c 126)) c 63))))))
+
+  ;; Show a result once, and tell whether the same source gives it before each tail.
+  (def agree ((f (fn (str) str)) (tails (list str))) -> str
+    (let ((first (funcall f ""))) (cat first (if (same? f first tails) " tails=same" " tails=differ"))))
+
+  ;; True when f gives want for each tail.
+  (def- same? ((f (fn (str) str)) (want str) (tails (list str))) -> bool
+    (if (null tails) t (and (equal (funcall f (car tails)) want) (same? f want (cdr tails)))))
+
+  ;; Show the result of f for lo through hi, with equal neighbors joined to one range.
+  (def sweep ((f (fn (i64) str)) (lo i64) (hi i64)) -> str
+    (sweep-from f (fx+ lo 1) hi lo (funcall f lo) (strbuf-new 64)))
+
+  ;; Extend the open range from start, or write it and open the next one.
+  (def- sweep-from ((f (fn (i64) str)) (i i64) (hi i64) (start i64) (now str) (out !strbuf)) -> str
+    (if (fx> i hi) (strbuf-to-str (strbuf-push-str! out (range start hi now)))
+      (let ((next (funcall f i)))
+        (if (equal next now) (sweep-from f (fx+ i 1) hi start now out)
+          (sweep-from f (fx+ i 1) hi i next (strbuf-push-str! out (cat (range start (fx- i 1) now) " ")))))))
+
+  ;; Write one range with its result.
+  (def- range ((lo i64) (hi i64) (text str)) -> str (cat (str lo) ".." (str hi) ":" text)))
