@@ -409,6 +409,11 @@
 ;; Fails with both values unless got equals want.
 (def- same ((name str) (got any) (want any)) -> any
   (if (equal got want) t (error (cat "cuda_quant_test: " name ": got " (format-sexp got) " want " (format-sexp want)))))
+(def- count-true ((xs any)) -> any
+  (cond
+    ((null xs) 0)
+    ((car xs) (+ (count-true (cdr xs)) 1))
+    (t (count-true (cdr xs)))))
 ;; Name of a row in a failure.
 (def- row-name ((row any) (what any)) -> str (cat (car row) " " (format-sexp (nth 3 row)) " " (format-sexp what)))
 
@@ -1666,6 +1671,7 @@
     ("fp8" 8 0 2 2 5 (1008205824 3297509376 3210870784 3188588544 1073283072 3199467520 1014431744 3179872256 1052835840 1036255232) (128 236 55 188 151 18 221 46 106 174)
             (1003569648 999170577) () () (1143711690 1123844906 3159997430 1040438120))
     ("w8a8" 9 8 1 2 1 (215) (74 28) (1112954418 1151971153) (1006046669) (1039715246 1136822549) (50329 50738))
+    ("w8a8_dyn" 0 0 2 1 2 (1123942400 1123863757 1123942400 3271347405) (0 1) (1065353216) () () (1123811328 3271294976))
     ("w8a8_dyn" 0 8 2 2 9 (3146722401 1154629165 3118782312 3263592801 3257736726 1093933568 3244099074 3227801996 3289496435 974446952 3246403368 1097405847 3235232082
             1048445387 1106216900 1080113822 3276904972 3220576507) (162 92 247 99 18 212 238 179 194 36 104 121 191 0 179 207 142 209) (1074481700 1016977302) () () (18627
             17784 18134 17364))
@@ -2429,8 +2435,12 @@
     (same "overlap without bytes" (list (c/overlap? (slot 1 0 8 4096 0) (slot 2 0 8 4112 0)) (c/overlap? (slot 1 0 8 4096 0) (slot 2 0 8 4128 0))) '(t nil))
     (same "aligned" (list (c/aligned? 18446744073709551600 16) (c/aligned? 18446744073709551604 16) (c/aligned? 18446744073709551604 4)
                           (c/aligned? 1152921504606846978 4)) '(t nil t nil))
-    (same "fatal" (list (c/fatal-status? 700) (c/fatal-status? 719) (c/fatal-status? 999) (c/fatal-status? 0) (c/fatal-status? 1) (c/fatal-status? 2)
-                        (c/fatal-status? 201) (c/fatal-status? 701) (c/fatal-status? 900) (c/fatal-status? nil)) '(t t t nil nil nil nil nil nil nil))))
+    (same "fatal count 16" (count-true (list (c/fatal-status? 4) (c/fatal-status? 214) (c/fatal-status? 220) (c/fatal-status? 226) (c/fatal-status? 700) (c/fatal-status? 702) (c/fatal-status? 709) (c/fatal-status? 710) (c/fatal-status? 714) (c/fatal-status? 715) (c/fatal-status? 716) (c/fatal-status? 717) (c/fatal-status? 718) (c/fatal-status? 719) (c/fatal-status? 721) (c/fatal-status? 999))) 16)
+    (same "fatal" (list (c/fatal-status? 700) (c/fatal-status? 719) (c/fatal-status? 999) (c/fatal-status? 0) (c/fatal-status? 1) (c/fatal-status? 2) (c/fatal-status? 721)
+                        (c/fatal-status? 201) (c/fatal-status? 701) (c/fatal-status? 900) (c/fatal-status? nil) (c/fatal-status? 214)) '(t t t nil nil nil t nil nil nil nil t)))
+  (same "sm-num upper" (list (c/sm-num "sm_2147483647") (c/sm-num "sm_2147483648")) '(2147483647 -1))
+  (same "sm-num" (list (c/sm-num "sm_80") (c/sm-num "sm_79") (c/sm-num "sm_8") (c/sm-num "sm_") (c/sm-num "xx_80")) '(80 79 8 -1 -1))
+  (same "u64-bound" (list (c/u64? 18446744073709551615) (c/u64? 18446744073709551616) (c/u64? -1)) '(t nil nil)))
 
 ;; s repeated n times.
 (def- repeat ((s str) (n i64)) -> str

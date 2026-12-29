@@ -437,6 +437,7 @@
             (cons "duplicate metadata" (cat (hdr 3 0 2) (kv "x" 0 (bytes-byte 0)) (kv "x" 0 (bytes-byte 1))))
             (cons "wrong alignment type" (cat meta (kv "general.alignment" 5 (bytes-u32 32))))
             (cons "invalid alignment" (cat meta (kv "general.alignment" 4 (bytes-u32 7))))
+            (cons "alignment 4 invalid" (cat meta (kv "general.alignment" 4 (bytes-u32 4))))
             (cons "truncated tensor table" (cat one (sub e0 0 (fx- (len e0) 1))))
             (cons "duplicate tensor name" (file-data (cat two e0 (entry "x" 1 (bytes-u64 1) 0 32)) data))
             (cons "overlap" (file-data (cat two (entry "a" 1 (bytes-u64 16) 0 0) (entry "b" 1 (bytes-u64 1) 0 32)) data))
@@ -451,6 +452,20 @@
 
 ;; Size limits need exact diagnostics: hostile counts are refused either way,
 ;; so the message (not just the ERR_GGUF_FORMAT code) pins the intended guard.
+;; Alignment 8 moves the data section and the offsets: read the second tensor back from its own bytes.
+(def- expect-alignment-8 ((st rt/RtState) (path str)) -> i64 (!ffi !try !fs !fs-rw)
+  (let* ((dir (cat (hdr 3 2 1) (kv "general.alignment" 4 (bytes-u32 8)) (entry "x" 1 (bytes-u64 1) 0 0)
+                   (entry "second-one" 1 (bytes-u64 1) 0 8)))
+         (pad (fxmod (fx- 8 (fxmod (len dir) 8)) 8)))
+    (check (not (fx= (fxmod (fx+ (len dir) pad) 32) 0)) "fixture tells alignment 8 from 32")
+    (bytes-write-file (cat dir (bytes-concat (repeat-word (bytes-byte 0) pad nil)) (bytes-u32 1065353216) (bytes-u32 0)
+                           (bytes-u32 1077936128)) path 384)
+    (let ((id (str (need (gg/open-verb st (list path)) "alignment 8 accepted"))))
+      (slot-bytes st (need (gg/load-verb st (list id "second-one")) "alignment 8 load") (rt/DT-F32) (list 1) (bytes-u32 1077936128)
+        "alignment 8 payload")
+      (need (gg/close-verb st (list id)) "close alignment 8"))
+    0))
+
 (def- expect-count-limit ((st rt/RtState) (nbytes str) (path str) (label str)) -> i64 (!ffi !try !fs-rw)
   (bytes-write-file nbytes path 384)
   (let ((r (gg/open-verb st (list path))))
@@ -460,6 +475,7 @@
 
 (def- test-size-limits ((st rt/RtState) (path str)) -> i64 (!ffi !fs)
   (let ((z (bytes-u64 0)))
+    (expect-alignment-8 st path)
     (expect-count-limit st (cat "GGUF" (bytes-u32 3) (bytes-u64 1048577) z) path "tensor count above 1048576")
     (expect-count-limit st (cat "GGUF" (bytes-u32 3) z (bytes-u64 1048577)) path "metadata count above 1048576")
     (let ((longname (bytes-concat (repeat-word (bytes-byte 97) 65536 nil))))
@@ -551,5 +567,5 @@
 (def main () -> i64 (!ffi !fs !fs-ro !exec !try !io)
   (sh/with-temp-dir-in "/tmp" "alien_ml_gguf" run-gguf-tests)
   (print "PASS: Q4_1/Q5_0/Q5_1/Q8_1/Q8_K and Q2_K/Q3_K/Q4_K/Q5_K/Q6_K packed and F32 loads; I8/I16/I32/I64 loads; all lanes in v3 LE and BE")
-  (print "PASS: GGUF v3 round-trip, v2/v3 endian fixtures, 25 malformed files, strict numeric text and long-name streaming")
+  (print "PASS: GGUF v3 round-trip, v2/v3 endian fixtures, malformed files, strict numeric text and long-name streaming")
   0)

@@ -305,7 +305,7 @@
   (list (cons "test_cpu_rt_iface" "[PASS] test_cpu_rt_iface:")
         (cons "test_io_safetensors" "[PASS] test_io_safetensors: all checks passed")
         (cons "test_io_safetensors_w4" "[PASS] test_io_safetensors_w4: all checks passed")
-        (cons "test_io_gguf" "PASS: GGUF v3 round-trip, v2/v3 endian fixtures, 25 malformed files, strict numeric text and long-name streaming")
+        (cons "test_io_gguf" "PASS: GGUF v3 round-trip, v2/v3 endian fixtures, malformed files, strict numeric text and long-name streaming")
         (cons "test_io_npy" "NPY/NPZ PASS: 10 NPY round trips, 14 malformed NPY cases, stored NPZ, 5 ZIP64 local variants and full ZIP64 directory")
         (cons "test_io_ckpt_tok" "[PASS] test_io_ckpt_tok: bulk I/O, checkpoints and tokenizers")
         (cons "test_io_dlpack_shm" "PASS cleanup: no test /dev/shm object remains")
