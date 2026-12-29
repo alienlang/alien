@@ -1,0 +1,69 @@
+;;; H1 engine test helpers: credit shares.
+
+(module h1_engine_mods.credit_shares
+  (import web.h1 :as h1)
+  (import h1_engine_mods.steps :only (r16 room-step))
+  (import h1_engine_mods.fields :only (cr@ sr@))
+  (import h1_engine_mods.common :only (chk cr-2m cr-mk fixed-handler mk-conn mk-opts status-p test-opts))
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (import h1_engine_mods.tables :only (chk-all chk-one map-macro))
+  (export test-credit-shares)
+
+
+  ;; Helper for test-credit-shares: step a fresh POST with Content-Length `cl` on 10.0.1.99 and check H1-PHASE-BODY.
+  (def- share-body-p ((slot i64) (cr h1/H1Credit) (cl i64)) -> bool !try
+    (let ((o (test-opts)))
+      (fx= (sr@ :phase (room-step (mk-conn slot slot "10.0.1.99" o) cr o
+                         (h1-req :post "/p" "h" (:cl cl) (:body "x")) 16384 (fixed-handler "ok")))
+           (h1/H1-PHASE-BODY))))
+
+  ;; The shares are exact, never negative and never overlap, up to the largest option values a fixnum can hold.
+  (def test-credit-shares () -> bool !try
+    (let* ((mx 1152921504606846975) (b 2097152) (to (test-opts)) (okh (fixed-handler "ok"))
+           (o (lambda ((mr i64) (mb i64)) -> h1/H1Opts (mk-opts mb mr t)))
+           (ok (lambda ((p h1/H1Opts)) -> bool
+                 (let ((u (h1/h1-resp-reserve p b)) (l (h1/h1-body-line p b)) (sl (h1/h1-slot-line p b))
+                       (sf (h1/h1-safe-line p b)) (hl (h1/h1-head-line p b)) (cl (h1/h1-cache-line p b)))
+                   (and (fx= hl (fx- sl 196608)) (fx>= cl 262144) (fx<= cl sf) (fx<= u 1048576) (fx>= u 128)
+                        (fx= (fx+ l u) 1900544) (fx>= l 262144) (fx>= sl 458752) (fx<= sl (fx- b u))
+                        (fx>= sf 262144) (fx<= sf l)))))
+           (big-p (lambda ((cl str)) -> bool
+                    (let* ((mo (o mx mx))
+                           (s (room-step (mk-conn 1 1 "10.0.1.99" mo) (h1/default-h1-credit) mo
+                                (h1-req :post "/p" "h" (:cl cl) (:body "x")) 16384 okh)))
+                      (and (sr@ :closed s) (status-p s "HTTP/1.1 413 ")))))
+           (slot-at (lambda ((used i64)) -> bool
+                      (sr@ :admitted (r16 (mk-conn 3 3 "10.0.1.99" to) (cr-2m used 0) to (h1-req :get "/" "h") okh))))
+           (s-solo (r16 (mk-conn 4 4 "10.0.1.99" to) (cr-mk b 700000 0 600000 -999) to
+                     (h1-req :post "/p" "h" (:cl 1000) (:body "x")) okh))
+           (solo-head (lambda ((used i64)) -> i64
+                        (sr@ :n (r16 (mk-conn 6 6 "10.0.1.99" to) (cr-mk b used 0 700000 0) to "GET /" okh))))
+           (s-res (r16 (mk-conn 2 2 "10.0.1.99" to) (cr-mk b 1600000 900000 1000 0) to
+                    (h1-req :post "/p" "h" (:cl 131072) (:body "x")) okh)))
+      (chk-all
+        ("default shares"
+          (fx= (h1/h1-resp-reserve to b) 262272) (fx= (h1/h1-body-line to b) 1638272)
+          (fx= (h1/h1-slot-line to b) 1290112) (fx= (h1/h1-head-line to b) 1093504)
+          (fx= (h1/h1-safe-line to b) 1093504) (fx= (h1/h1-cache-line to b) 821120))
+        ("largest option values do not overflow"
+          (ok (o mx 262144)) (ok (o 262144 mx)) (ok (o mx mx)) (ok (o (fx- mx 127) (fx- mx 1))))
+        ("zero and negative options are clamped" (ok (o 0 0)) (ok (o -5 -5)) (ok (o (fx- -1 mx) (fx- -1 mx))))
+        (:= "safe line keeps b/8 when the other shares take the rest" (h1/h1-safe-line (o mx mx) b) 262144)
+        ("impossible bodies are refused with a 413" (big-p "1048577") (big-p "100000000000000000"))
+        ("slots leave room for an upload" (slot-at (fx- 1290112 1024)) (not (slot-at (fx- 1290112 1023))))
+        ("normal body ends a solo body mark"
+          (fx> (cr@ :body (sr@ :cr s-solo)) 600000) (fx= (cr@ :solo (sr@ :cr s-solo)) 0))
+        ("nobody takes over a held solo mark"
+          (share-body-p 5 (cr-mk b 1200000 0 0 0) 262144) (not (share-body-p 5 (cr-mk b 1200000 0 0 999) 262144))
+          (share-body-p 5 (cr-mk b 1290000 90000 0 0) 262144) (not (share-body-p 5 (cr-mk b 1300000 100000 0 0) 262144)))
+        ("small bodies use half of the slot share"
+          (share-body-p 9 (cr-mk b 1560000 0 500000 0) 65536) (not (share-body-p 9 (cr-mk b 1610000 0 500000 0) 65536))
+          (not (share-body-p 9 (cr-mk b 1400000 0 500000 0) 131072)) (share-body-p 9 (cr-mk b 1330000 0 500000 0) 131072))
+        ("solo head leaves the unsafe share free" (fx= (solo-head (fx- 1833856 100)) 5) (fx= (solo-head 1833856) 0))
+        ("small budget: one upload uses the unsafe share, only without queued responses"
+          (share-body-p 7 (cr-mk 65536 3000 0 0 0) 20000) (not (share-body-p 7 (cr-mk 65536 3000 1000 0 0) 20000)))
+        (:st "small budget: new connection served beside a solo upload"
+          (room-step (mk-conn 8 8 "10.0.1.99" to) (cr-mk 65536 52000 0 49000 -999) to (h1-req :get "/" "h") 16384 okh)
+          "HTTP/1.1 200 ")
+        ("body reservation leaves the unsafe share free" (sr@ :wcr s-res) (fx= (sr@ :n s-res) 0)))))
+)

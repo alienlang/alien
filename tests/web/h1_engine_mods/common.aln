@@ -1,0 +1,56 @@
+;;; H1 engine test helpers: common.
+
+(module h1_engine_mods.common
+  (import web.types :as wt)
+  (import web.h1 :as h1)
+  (import web_unit_helpers :only (repeat-into))
+  (import h1_engine_mods.fields :only (c@ cr@ sr@))
+  (export Handler Writer fold-i fold-xs pvec-tab chk u-path rep hdr-pad full-writer capped-writer room-writer boom-handler fixed-handler ovl-handler test-opts mk-opts resp-opts cr-mk cr-2m mk-conn status-p ok200-p slot-base-cache-p closed-status-p)
+
+
+  (type Handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))
+  (type Writer (fn (str i64 i64) i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Core combinators, test fixtures, writers, credit/opts & stepping helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Effect-polymorphic O(N) tail-recursive range/list folds and pvec tabulator.
+  (def (fold-i a !e) ((i i64) (n i64) (acc a) (f (fn (i64 a) a !e))) -> a !e
+    (if (fx>= i n) acc (fold-i (fx+ i 1) n (funcall f i acc) f)))
+  (def (fold-xs x a !e) ((xs (list x)) (acc a) (f (fn (x a) a !e))) -> a !e
+    (if (null xs) acc (fold-xs (cdr xs) (funcall f (car xs) acc) f)))
+  (def (pvec-tab a) ((i i64) (n i64) (acc (pvec a)) (f (fn (i64) a))) -> (pvec a)
+    (if (fx>= i n) acc (pvec-tab (fx+ i 1) n (pvec-push acc (funcall f i)) f)))
+
+  ;; Assertion, split `/u`+`sers/` path helper (hygiene), O(N) repeat, and n-byte header pad.
+  (def chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL h1_engine_test: " label))))
+  (def u-path ((rest str)) -> str (cat "/u" (cat "sers/" rest)))
+  (def rep ((s str) (n i64)) -> str (repeat-into s n (strbuf-new (fx* (len s) n))))
+  (def hdr-pad ((n i64)) -> str (cat "X-P: " (rep "p" n) "\r\n"))
+
+  ;; Pure write callbacks, synthetic handlers, opts/credit/conn builders, and stepping wrappers.
+  (def full-writer () -> Writer (lambda ((_d str) (_o i64) (n i64)) -> i64 n))
+  (def capped-writer ((mx i64)) -> Writer (lambda ((_d str) (_o i64) (n i64)) -> i64 (if (fx> n mx) mx n)))
+  (def room-writer ((room i64)) -> Writer
+    (lambda ((_s str) (_o i64) (n i64)) -> i64 (let ((r (if (fx< room 0) 0 room))) (if (or (fx= n 0) (fx> n r)) r n))))
+  (def boom-handler ((msg str)) -> Handler (lambda ((_rq wt/WebReq) (_ev wt/ReqEnv)) -> wt/WebResp (error msg)))
+  (def fixed-handler ((body str)) -> Handler
+    (let ((hs '(("content-type" . "text/plain; charset=utf-8"))))
+      (lambda ((_rq wt/WebReq) (_ev wt/ReqEnv)) -> wt/WebResp (wt/make-webresp 200 hs nil (wt/RespBytes body) nil))))
+  (def ovl-handler ((fill str)) -> Handler
+    (lambda ((rq wt/WebReq) (_ev wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 (cat (wt/webreq-path rq) ":" fill))))
+  (def test-opts () -> h1/H1Opts (h1/h1-opts-with-capture (h1/default-h1-opts) t))
+  (def mk-opts ((mb i64) (mr i64) (cap bool)) -> h1/H1Opts (h1/make-h1opts 1000 5000 30000 30000 65536 mb mr cap t))
+  (def resp-opts ((mr i64)) -> h1/H1Opts (h1/make-h1opts 100000 5000 30000 30000 65536 262144 mr t t))
+  (def cr-mk ((b i64) (u i64) (tx i64) (bd i64) (so i64)) -> h1/H1Credit (h1/make-h1credit b u 65536 0 tx bd so))
+  (def cr-2m ((u i64) (tx i64)) -> h1/H1Credit (cr-mk 2097152 u tx 0 0))
+  (def mk-conn ((slot i64) (id i64) (ip str) (o h1/H1Opts)) -> h1/H1Conn (h1/web-h1-conn-new 0 slot id ip 1000000 o))
+  (def status-p ((sr h1/H1StepRes) (pfx str)) -> bool (string-eq-at (sr@ :out sr) 0 pfx))
+  (def ok200-p ((sr h1/H1StepRes)) -> bool (status-p sr "HTTP/1.1 200 "))
+  (def slot-base-cache-p ((c h1/H1Conn) (cr h1/H1Credit)) -> bool
+    (and (fx= (cr@ :used cr) (c@ :held c)) (fx= (c@ :held c) (fx+ (h1/H1-SLOT-OVERHEAD-BYTES) (c@ :cache c)))))
+
+  (def closed-status-p ((sr h1/H1StepRes) (prefix str)) -> bool
+    (and (status-p sr prefix) (sr@ :closed sr) (fx= (sr@ :used sr) 0)))
+)

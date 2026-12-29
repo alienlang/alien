@@ -1,0 +1,56 @@
+;;; H1 engine test helpers: abort.
+
+(module h1_engine_mods.abort
+  (import web.h1 :as h1)
+  (import h1_engine_mods.fields :only (c@ sr@))
+  (import h1_engine_mods.steps :only (oracle-wire room-sr room-step step-w timeout-sr))
+  (import h1_engine_mods.common :only (Handler chk cr-2m mk-conn ovl-handler rep room-writer status-p test-opts))
+  (import h1_engine_mods.overload :only (ovl-req))
+  (import h1_engine_mods.tables :only (chk-all chk-one map-macro))
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (export test-cut-responses-abort)
+
+
+  ;; Closed step: `aborted` must be reported exactly when part of a response was sent.
+  (def- closed-aborted-p ((sr h1/H1StepRes) (aborted bool)) -> bool
+    (and (sr@ :closed sr) (eq (c@ :aborted (sr@ :conn sr)) aborted) (fx= (sr@ :held sr) 0)))
+
+  ;; Every close that cuts a response reports H1-PHASE-ABORTED (the shell resets); closes between responses do not.
+  (def test-cut-responses-abort () -> bool !try
+    (let* ((opts (test-opts)) (h (ovl-handler (rep "0123456789" 299)))
+           (s0 (room-step (mk-conn 81 81 "10.0.1.81" opts) (h1/default-h1-credit) opts (ovl-req 81 0) 4096 h))
+           (c0 (sr@ :conn s0)) (cr0 (sr@ :cr s0)) (sat (cr-2m 2097152 0))
+           (dead (lambda ((_s str) (_o i64) (_n i64)) -> i64 -1))
+           (to0 (lambda ((sr h1/H1StepRes)) -> h1/H1StepRes (timeout-sr sr opts 40000000000 (room-writer 0))))
+           (errw (lambda ((sr h1/H1StepRes) (fn Handler)) -> h1/H1StepRes
+                   (step-w (sr@ :conn sr) (sr@ :cr sr) opts "" 3000001 fn dead)))
+           (closing (h1-req :get "/c81/r1" "h" :close)) (r1 (ovl-req 81 1))
+           (u1 (room-step c0 cr0 opts closing 4096 h))
+           (u3 (room-sr (room-step c0 cr0 opts closing 900 h) opts "" 4096 h))
+           ;; Queued without a single byte accepted: clean close. One byte later it is an abort, even after empty drain.
+           (z1 (room-step c0 cr0 opts r1 0 h)) (z2 (room-sr z1 opts "" 1 h)) (z3 (room-sr z2 opts "" 0 h))
+           ;; Head chunk written whole and popped, body (> 4 KiB, its own chunk) not started: still a cut response.
+           (hb (ovl-handler (rep "0123456789" 600)))
+           (p1 (step-w c0 cr0 opts r1 3000000 hb (lambda ((_s str) (_o i64) (n i64)) -> i64 (if (fx> n 4096) 0 n))))
+           ;; A transport that accepts less than its room probe promised: the cut response must abort.
+           (l1 (step-w c0 sat opts r1 3000000 h
+                 (lambda ((_s str) (_o i64) (n i64)) -> i64 (cond ((fx= n 0) 1000000) ((fx> n 900) 900) (t n)))))
+           (q1 (room-step c0 cr0 opts r1 900 h))
+           (q4 (room-step c0 (h1/make-h1credit 2097152 (c@ :held c0) 65536 65536 0 0 0) opts "BAD\r\n\r\n" 20 h))
+           (q5 (h1/web-h1-conn-check-timeouts c0 cr0 opts 40000000000 (room-writer 4096))))
+      (chk-all
+        ("fully delivered Connection: close response closes cleanly"
+          (closed-aborted-p u1 nil) (equal (sr@ :out u1) (oracle-wire closing t h)))
+        ("queued Connection: close response drains, then closes cleanly" (closed-aborted-p u3 nil))
+        ("unstarted queued response closes cleanly at its deadline" (sr@ :wtx z1) (closed-aborted-p (to0 z1) nil))
+        ("unstarted queued response closes cleanly on a write error" (closed-aborted-p (errw z1 h) nil))
+        ("one accepted byte makes the deadline an abort" (closed-aborted-p (to0 z2) t))
+        ("started survives an empty drain" (closed-aborted-p (errw z3 h) t))
+        ("popped head chunk counts as started" (fx> (len (sr@ :out p1)) 0) (closed-aborted-p (to0 p1) t))
+        ("write error after a popped head chunk aborts" (closed-aborted-p (errw p1 hb) t))
+        ("lying transport aborts" (closed-aborted-p l1 t) (fx= (len (sr@ :out l1)) 900))
+        ("stalled partial response aborts at its deadline" (closed-aborted-p (to0 q1) t))
+        ("write error on a partial response aborts" (closed-aborted-p (errw q1 h) t))
+        ("cut control reply aborts" (closed-aborted-p q4 t))
+        ("idle timeout closes cleanly" (closed-aborted-p q5 nil)))))
+)

@@ -1,0 +1,82 @@
+;;; H1 engine test helpers: steps.
+
+(module h1_engine_mods.steps
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.h1 :as h1)
+  (import h1_engine_mods.common :only (Handler Writer chk full-writer mk-conn room-writer))
+  (import h1_engine_mods.fields :only (c@ sr@))
+  (export step-w step-f step-fsr step-seq room-step r16 room-sr timeout-sr release-sr warm-hm0 oracle-wire feed-trickle-loop drain-tx-loop drain-sr)
+
+  (def step-w ((c h1/H1Conn) (cr h1/H1Credit) (o h1/H1Opts) (w str) (now i64) (h Handler) (wf Writer))
+    -> h1/H1StepRes !try
+    (h1/web-h1-conn-step c cr o w 0 (len w) nil now 0 h wf))
+  (def step-f ((c h1/H1Conn) (cr h1/H1Credit) (o h1/H1Opts) (w str) (now i64) (h Handler)) -> h1/H1StepRes !try
+    (step-w c cr o w now h (full-writer)))
+  (def step-fsr ((sr h1/H1StepRes) (o h1/H1Opts) (w str) (now i64) (h Handler)) -> h1/H1StepRes !try
+    (step-f (sr@ :conn sr) (sr@ :cr sr) o w now h))
+  (def step-seq ((c h1/H1Conn) (cr h1/H1Credit) (o h1/H1Opts) (qs (list str)) (now i64) (dt i64) (h Handler))
+    -> h1/H1StepRes !try
+    (let ((sr (step-f c cr o (car qs) now h)))
+      (if (null (cdr qs)) sr (step-seq (sr@ :conn sr) (sr@ :cr sr) o (cdr qs) (fx+ now dt) dt h))))
+  (def room-step ((c h1/H1Conn) (cr h1/H1Credit) (o h1/H1Opts) (rq str) (rm i64) (h Handler)) -> h1/H1StepRes !try
+    (step-w c cr o rq 3000000 h (room-writer rm)))
+  (def r16 ((c h1/H1Conn) (cr h1/H1Credit) (o h1/H1Opts) (rq str) (h Handler)) -> h1/H1StepRes !try
+    (room-step c cr o rq 16384 h))
+  (def room-sr ((sr h1/H1StepRes) (o h1/H1Opts) (rq str) (rm i64) (h Handler)) -> h1/H1StepRes !try
+    (room-step (sr@ :conn sr) (sr@ :cr sr) o rq rm h))
+  (def timeout-sr ((sr h1/H1StepRes) (o h1/H1Opts) (now i64) (wf Writer)) -> h1/H1StepRes !try
+    (h1/web-h1-conn-check-timeouts (sr@ :conn sr) (sr@ :cr sr) o now wf))
+  (def release-sr ((sr h1/H1StepRes)) -> h1/H1Credit (cdr (h1/web-h1-conn-release-credit (sr@ :conn sr) (sr@ :cr sr))))
+  (def warm-hm0 ((slot i64) (id i64) (ip str) (o h1/H1Opts) (rw str) (h Handler)) -> h1/H1StepRes !try
+    (step-seq (mk-conn slot id ip o) (h1/default-h1-credit) o (list rw rw) 1000000 100 h))
+
+  ;; Reference oracle: parse wire via web-parse-h1-request, call handler, serialize via web-serialize-h1-response.
+  (def oracle-wire ((wire str) (ka bool) (handler Handler)) -> str
+    (let ((hend (string-find wire "\r\n\r\n" 0)))
+      (match (h1/web-parse-h1-request wire hend)
+        ((res/Err st)
+         (let ((r (if (fx= st 405)
+                    (wt/resp-with-header (wt/resp-text 405 (wt/http-status-reason st)) "allow" "GET, HEAD, OPTIONS")
+                    (wt/resp-text st (wt/http-status-reason st)))))
+           (match (h1/web-serialize-h1-response r nil nil) ((res/Ok s) s) ((res/Err e) (error e)))))
+        ((res/Ok hd)
+         (let* ((cl (h1/h1head-content-len hd)) (bs (h1/h1head-body-start hd))
+                (body (if (fx> cl 0) (wt/ReqBytes (sub wire bs (fx+ bs cl))) (wt/ReqEmpty)))
+                (req (wt/make-webreq (wt/ProtoH1) (h1/h1head-method hd) (h1/h1head-path hd)
+                       (h1/h1head-raw-query hd) (h1/h1head-authority hd) (h1/h1head-headers hd)
+                       #() body "10.0.1.1" "" 0 ""))
+                (resp (funcall handler req (wt/make-reqenv 0 1 "" nil "" "")))
+                (eh (if (equal (h1/h1head-version hd) "HTTP/1.1") (h1/web-serialize-h1-early-hints resp) "")))
+           (match (h1/web-serialize-h1-response resp (equal (h1/h1head-method hd) "HEAD")
+                    (and ka (h1/h1head-keep-alive hd)))
+             ((res/Ok s) (cat eh s)) ((res/Err e) (error e))))))))
+
+  ;; Feed wire into conn one byte at a time, returning #(conn credit captured-output total-handler-calls).
+  (def feed-trickle-loop ((conn h1/H1Conn) (cr h1/H1Credit) (opts h1/H1Opts) (wire str) (i i64) (n i64)
+                           (now-ns i64) (acc (list str)) (hcalls i64) (h Handler)
+                           (wf Writer)) -> (tuple h1/H1Conn h1/H1Credit str i64) !try
+    (if (fx>= i n) (vec conn cr (if (null acc) "" (bytes-concat (reverse acc))) hcalls)
+      (let* ((sr (h1/web-h1-conn-step conn cr opts wire i 1 nil (fx+ now-ns (fx* i 1000)) 0 h wf))
+             (out (sr@ :out sr)))
+        (chk (cat "trickle consumed 1 at " (str i)) (fx= (sr@ :n sr) 1))
+        (feed-trickle-loop (sr@ :conn sr) (sr@ :cr sr) opts wire (fx+ i 1) n now-ns
+          (if (fx> (len out) 0) (cons out acc) acc) (fx+ hcalls (sr@ :calls sr)) h wf))))
+
+  ;; Pump empty RX steps until want-tx becomes nil, returning #(steps conn credit out hcalls).
+  (def drain-tx-loop ((conn h1/H1Conn) (cr h1/H1Credit) (opts h1/H1Opts) (now-ns i64) (steps i64)
+                       (acc (list str)) (hcalls i64) (h Handler)
+                       (wf Writer)) -> (tuple i64 h1/H1Conn h1/H1Credit str i64) !try
+    (cond
+      ((or (c@ :closed conn) (fx= (c@ :pend conn) 0))
+       (vec steps conn cr (if (null acc) "" (bytes-concat (reverse acc))) hcalls))
+      ((fx> steps 5000) (error "FAIL h1_engine_test: drain-tx-loop exceeded 5000 steps"))
+      (t (let* ((sr (step-w conn cr opts "" now-ns h wf)) (out (sr@ :out sr)))
+           (chk "drain step consumed 0" (fx= (sr@ :n sr) 0))
+           (drain-tx-loop (sr@ :conn sr) (sr@ :cr sr) opts now-ns (fx+ steps 1)
+             (if (fx> (len out) 0) (cons out acc) acc) (fx+ hcalls (sr@ :calls sr)) h wf)))))
+
+  (def drain-sr ((sr h1/H1StepRes) (o h1/H1Opts) (now i64) (h Handler)
+                  (wf Writer)) -> (tuple i64 h1/H1Conn h1/H1Credit str i64) !try
+    (drain-tx-loop (sr@ :conn sr) (sr@ :cr sr) o now 0 (list (sr@ :out sr)) 0 h wf))
+)

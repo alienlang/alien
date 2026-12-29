@@ -1,0 +1,83 @@
+;;; H1 engine test helpers: router.
+
+(module h1_engine_mods.router
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.router :as wr)
+  (import web.html :as wh)
+  (import h1_engine_mods.common :only (Handler rep u-path))
+  (export make-test-router build-kv-loop w4-doc make-test-handler)
+
+
+  ;; Build the matched W1/W4/W8a router plus /echo, /crash, /html-crash, /big, /headlen, /hints test routes.
+  (def make-test-router () -> wr/Router
+    (match (wr/router-build
+             (list (wr/make-routespec "GET" (u-path ":id<i64>/posts/:slug<str>") 1)
+                   (wr/make-routespec "GET" "/table/:page<i64>" 2) (wr/make-routespec "GET" "/kv/:id<i64>" 3)
+                   (wr/make-routespec "POST" "/echo" 4) (wr/make-routespec "GET" "/crash" 5)
+                   (wr/make-routespec "GET" "/html-crash" 6) (wr/make-routespec "GET" "/big" 7)
+                   (wr/make-routespec "HEAD" "/headlen" 8) (wr/make-routespec "GET" "/hints" 9)))
+      ((res/Ok r) r)
+      ((res/Err _) (error "bad test router"))))
+
+  ;; Build n 32-byte-stride flat KV entries matching bench_web_handlers, and look up id.
+  (def build-kv-loop ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb
+      (let* ((v (cat "val-" (str i) "-tier" (str (fxand i 7))))
+             ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb (len v)) v)))
+        (build-kv-loop (fx+ i 1) n (strbuf-push-str! sb1 (rep (bytes-byte 0) (fx- 31 (len v))))))))
+  (def- kv-get ((kv str) (id i64)) -> str
+    (if (and (fx>= id 0) (fx< id (fxshr (len kv) 5)))
+      (let ((off (fxshl id 5))) (sub kv (fx+ off 1) (fx+ (fx+ off 1) (byte kv off))))
+      "missing"))
+
+  ;; Build W4 100-row deferred SafeHtml table page identical to bench_web_handlers, and a row-17 crashing page.
+  (def w4-doc ((pg i64)) -> wh/SafeHtml
+    (let ((base (fx* pg 100)))
+      (wh/html-render-table-page-safe (cat "Page " (str pg)) base 100
+        (lambda ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
+        (lambda ((uid i64)) -> str
+          (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
+        "profile")))
+  (def- crashing-doc () -> wh/SafeHtml
+    (wh/html-render-table-page-safe "Crash" 0 50
+      (lambda ((uid i64)) -> str (if (fx= uid 17) (error "deferred html boom") (str uid)))
+      (lambda ((uid i64)) -> str (cat "https://example.com/u/" (str uid))) "link"))
+
+  ;; Build the shared pure test handler with static header lists.
+  (def make-test-handler ((r wr/Router) (kv str) (big-body str)) -> Handler
+    (let ((w1h '(("content-type" . "application/json; charset=utf-8")
+                 ("x-content-type-options" . "nosniff") ("x-frame-options" . "DENY")))
+          (jh '(("content-type" . "application/json; charset=utf-8")))
+          (hh '(("content-type" . "text/html; charset=utf-8"))))
+      (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+        (match (wr/router-match-with-head r (wt/webreq-method req) (wt/webreq-path req))
+          ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))
+          ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
+          ((wr/RouteHit m)
+           (let ((rid (wr/routematch-id m)) (ps (wr/routematch-params m)))
+             (cond
+               ((fx= rid 1)
+                (let* ((f0 (wt/req-query-get req "fmt")) (fmt (if (null f0) "full" f0)))
+                  (wt/make-webresp 200 w1h nil
+                    (wt/RespBytes (cat "{\"id\":" (cdr (at ps 0)) ",\"slug\":\"" (cdr (at ps 1))
+                                       "\",\"fmt\":\"" fmt "\",\"ok\":true}")) nil)))
+               ((fx= rid 2)
+                (let* ((p0 (wt/parse-nonneg-i64-strict (cdr (at ps 0)))) (pg (if (null p0) 0 p0)))
+                  (wt/make-webresp 200 hh nil (wt/RespHtml (w4-doc pg)) nil)))
+               ((fx= rid 3)
+                (let* ((is (cdr (at ps 0))) (i0 (wt/parse-nonneg-i64-strict is)) (id (if (null i0) 0 i0)))
+                  (wt/make-webresp 200 jh nil (wt/RespBytes (cat "{\"k\":" is ",\"v\":\"" (kv-get kv id) "\"}")) nil)))
+               ((fx= rid 4)
+                (let ((b (match (wt/webreq-body req) ((wt/ReqBytes s) s) ((wt/ReqEmpty) ""))))
+                  (wt/resp-text 200 (cat "echo:" b))))
+               ((fx= rid 5) (error "handler boom"))
+               ((fx= rid 6) (wt/make-webresp 200 hh nil (wt/RespHtml (crashing-doc)) nil))
+               ((fx= rid 7) (wt/resp-text 200 big-body))
+               ((fx= rid 8) (wt/make-webresp 200 jh nil (wt/RespHeadLen 12345) nil))
+               ((fx= rid 9)
+                (wt/resp-with-early-hints (wt/resp-text 200 "hinted")
+                  (match (wt/early-hint-link "</app.css>; rel=preload; as=style")
+                    ((res/Ok eh) (list eh)) ((res/Err _) nil))))
+               (t (wt/resp-text 500 "Internal Server Error")))))))))
+)

@@ -1,0 +1,106 @@
+;;; H1 engine test helpers: idle peers.
+
+(module h1_engine_mods.idle_peers
+  (import web.h1 :as h1)
+  (import h1_engine_mods.common :only (Handler boom-handler chk cr-mk fixed-handler fold-i hdr-pad mk-conn mk-opts ok200-p rep status-p test-opts))
+  (import h1_engine_mods.steps :only (r16 room-sr room-step))
+  (import h1_engine_mods.fields :only (c@ cr@ sr@))
+  (import h1_engine_mods.tables :only (chk-all chk-one do-rows fold-n map-macro))
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (import h1_engine_mods.admission :only (pin-split))
+  (export test-stalled-peer-blocks-nobody test-impossible-body-413 test-idle-caches-leave-tx-room)
+
+
+  ;; Browser-header request, idle keep-alive saturation, and immediate-upload predicate.
+  (def- browser-req ((v str)) -> str
+    (let ((l (lambda ((k str)) -> str (cat "Sec-Hdr-" k ": " v "aaaaaaaaaaaaaaaaaa\r\n"))))
+      (cat "GET /table/1 HTTP/1.1\r\nHost: b\r\n"
+           (l "0") (l "1") (l "2") (l "3") (l "4") (l "5") (l "6")
+           (l "7") (l "8") (l "9") (l "a") (l "b") (l "c") "\r\n")))
+  (def- idle-loop ((n i64) (cr0 h1/H1Credit) (opts h1/H1Opts) (r1 str) (r2 str) (h Handler)) -> h1/H1Credit !try
+    (fold-n i n (cr h1/H1Credit cr0)
+      (sr@ :cr (room-sr (r16 (mk-conn (fx+ 100 i) (fx+ i 1) "10.0.1.97" opts) cr opts r1 h) opts r2 16384 h))))
+  (def- upload-starts-p ((cr h1/H1Credit) (opts h1/H1Opts) (size i64) (h Handler)) -> bool !try
+    (let ((s (r16 (mk-conn 850 850 "10.0.1.98" opts) cr opts (h1-req :post "/up" "h" (:cl size) (:body "x")) h)))
+      (and (not (sr@ :wcr s)) (fx= (sr@ :phase s) (h1/H1-PHASE-BODY)))))
+
+  ;; Beside n idle browser connections and one peer stalled mid-request `part`, every kind of request runs at once.
+  (def- check-stalled-peer ((b i64) (n i64) (part str)) -> bool !try
+    (let* ((opts (test-opts)) (w4 (fixed-handler (rep "0123456789abcdef" 875))) (w28 (fixed-handler (rep "x" 28000)))
+           (idle (idle-loop n (cr-mk b 0 0 0 0) opts (browser-req "p") (browser-req "q") w4))
+           (st (r16 (mk-conn 860 860 "10.0.1.98" opts) idle opts part w4)) (cr (sr@ :cr st))
+           (nc (mk-conn 861 861 "10.0.1.98" opts))
+           (ok (lambda ((s h1/H1StepRes)) -> bool (and (ok200-p s) (not (sr@ :wcr s)))))
+           (l (cat (str n) " idle connections and a stalled peer at " (str b) " B"))
+           (np (pin-split 4 cr opts w28))
+           (g (h1-req :get "/c" "h" (:raw (hdr-pad 6000)))) (h1 (r16 nc cr opts (sub g 0 1448) w4)))
+      (chk-all
+        ((cat "peer stalls beside " l) (fx= (sr@ :n st) (len part)) (fx> (cr@ :used cr) (cr@ :used idle)))
+        ((cat "64 KiB upload starts beside " l) (upload-starts-p cr opts 65536 w4))
+        ((cat "28 KB GET starts beside " l) (ok (r16 nc cr opts (h1-req :get "/b" "h") w28)))
+        ((cat "2 B POST runs beside " l) (ok (r16 nc cr opts (h1-req :post "/p" "h" (:cl 2) (:body "hi")) w4)))
+        ((cat "28 KB GET starts beside 4 non-reading peers and " l)
+          (fx> (cr@ :tx np) 100000) (ok (r16 nc np opts (h1-req :get "/b" "h") w28)))
+        ((cat "GET with a split 6 KB cookie is served beside " l)
+          (fx= (sr@ :n h1) 1448) (ok (room-sr h1 opts (sub g 1448 (len g)) 16384 w4))))))
+
+  ;; One stalled 256 KiB upload or half-sent head must not hold up anyone else.
+  (def test-stalled-peer-blocks-nobody () -> bool !try
+    (let ((up (h1-req :post "/up" "h" (:cl 262144) (:body "x")))
+          (hd (cat "GET /c HTTP/1.1\r\nHost: h\r\n" (sub (hdr-pad 6000) 0 3000))))
+      (do-rows check-stalled-peer 3
+        (2097152 190 up) (2097152 210 up) (2097152 240 up) (2097152 245 up)
+        (2097152 190 hd) (2097152 240 hd) (2097152 245 hd)
+        (1697024 190 up) (1697024 245 up) (1697024 245 hd))))
+
+  ;; A request with a `cl`-byte body that can never be buffered gets exact 413 and leaves no credit, whole or split.
+  (def- refused-both-p ((c h1/H1Conn) (cr h1/H1Credit) (opts h1/H1Opts) (cl i64)) -> bool !try
+    (let* ((w413 (cat "HTTP/1.1 413 Content Too Large\r\ncontent-type: text/plain; charset=utf-8\r\n"
+                      "x-content-type-options: nosniff\r\ncontent-length: 17\r\n"
+                      "connection: close\r\n\r\nContent Too Large"))
+           (chk1 (lambda ((whole bool)) -> bool
+                   (let ((s (r16 c cr opts (h1-req :post "/p" "h" (:cl cl) (:body (if whole (rep "x" cl) "")))
+                              (boom-handler "handler must not run for a refused body"))))
+                     (and (equal (sr@ :out s) w413) (sr@ :closed s)
+                          (fx= (sr@ :used s) (fx- (cr@ :used cr) (c@ :held c))))))))
+      (and (chk1 t) (chk1 nil))))
+
+  ;; On an idle server a body of cl..hi bytes is either refused at once (whole or split) or starts; it never waits.
+  (def- refuse-or-start ((c h1/H1Conn) (cr h1/H1Credit) (o h1/H1Opts) (cl i64) (hi i64) (step i64) (st i64)) -> i64 !try
+    (if (fx> cl hi) st
+      (let* ((s (r16 c cr o (h1-req :post "/p" "h" (:cl cl)) (fixed-handler "ok")))
+             (in (fx= (sr@ :phase s) (h1/H1-PHASE-BODY))))
+        (chk (cat "body of " (str cl) " B starts or is refused, whole or split")
+          (if in (not (sr@ :wcr s)) (refused-both-p c cr o cl)))
+        (refuse-or-start c cr o (fx+ cl step) hi step (if in (fx+ st 1) st)))))
+
+  ;; The 413 of a body that can never fit counts its whole reservation and does not depend on how the request is split.
+  (def test-impossible-body-413 () -> bool !try
+    (let* ((opts (test-opts)) (cr (cr-mk 65536 0 0 0 0)) (nc (mk-conn 870 870 "10.0.1.99" opts))
+           (n (refuse-or-start nc cr opts 26000 29000 1 0))
+           (w (room-step nc cr opts (browser-req "p") 16384 (fixed-handler "ok")))
+           (n2 (refuse-or-start (sr@ :conn w) (sr@ :cr w) opts 22000 29000 7 0)))
+      (chk-all
+        ("28,000, 32,768 and 32,769 B at 64 KiB are refused, whole or split"
+          (refused-both-p nc cr opts 28000) (refused-both-p nc cr opts 32768) (refused-both-p nc cr opts 32769))
+        ("1,030,000 B at 2 MiB is refused" (refused-both-p nc (h1/default-h1-credit) (mk-opts 2097152 262144 t) 1030000))
+        ("the limit lies between" (fx> n 0) (fx< n 2000))
+        ("the same with a header cache" (fx> (sr@ :cache w) 0) (fx> n2 0) (fx< n2 1000)))))
+
+  ;; Header caches of idle connections cannot squeeze out queued responses or uploads; 275 small-header caches fit.
+  (def test-idle-caches-leave-tx-room () -> bool !try
+    (let* ((opts (test-opts)) (w4 (fixed-handler (rep "0123456789abcdef" 875))) (w28 (fixed-handler (rep "x" 28000)))
+           (r1 (browser-req "p")) (idle (idle-loop 240 (h1/default-h1-credit) opts r1 (browser-req "q") w4))
+           (cr (pin-split 4 idle opts w28))
+           (s (room-step (mk-conn 800 800 "10.0.1.98" opts) cr opts r1 16384 w28))
+           (sm (h1-req :get "/s" "bench.local:18080"))
+           (c260 (idle-loop 274 (h1/default-h1-credit) opts sm sm (fixed-handler "ok")))
+           (l (room-step (mk-conn 801 801 "10.0.1.98" opts) c260 opts sm 16384 (fixed-handler "ok"))))
+      (chk-all
+        ((cat "caches filled to their limit (used " (str (cr@ :used idle)) ")")
+          (fx> (cr@ :used idle) 800000) (fx<= (cr@ :used idle) (fx+ 821120 (fx* 240 1024))))
+        ("28 KB response starts beside idle connections" (fx>= (len (sr@ :out s)) 16384) (not (sr@ :wcr s)))
+        ((cat "four peers queue over 100 KB (" (str (cr@ :tx cr)) ")") (fx> (cr@ :tx cr) 100000))
+        ("256 KiB upload starts beside them" (upload-starts-p cr opts 262144 w4))
+        ("275th connection still caches its headers" (fx> (sr@ :cache l) 0)))))
+)

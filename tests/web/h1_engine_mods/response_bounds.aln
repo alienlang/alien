@@ -1,0 +1,67 @@
+;;; H1 engine test helpers: response bounds.
+
+(module h1_engine_mods.response_bounds
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.html :as wh)
+  (import web.h1 :as h1)
+  (import h1_engine_mods.steps :only (drain-sr oracle-wire room-step))
+  (import h1_engine_mods.common :only (Handler boom-handler chk cr-2m cr-mk fixed-handler fold-i mk-conn mk-opts ovl-handler rep room-writer status-p test-opts))
+  (import h1_engine_mods.fields :only (sr@))
+  (import h1_engine_mods.tables :only (chk-all chk-one fold-n map-macro))
+  (import h1_engine_mods.parking :only (parked-step-p))
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (import h1_engine_mods.overload :only (ovl-req))
+  (export test-exact-park-sizes test-chunked-html-bound)
+
+
+  ;; Exact parking check: one byte short stays parked without running the handler; exact credit resumes it.
+  (def- check-exact-park ((label str) (h Handler) (back i64) (queued i64)) -> bool !try
+    (let* ((opts (test-opts)) (used (fx- (h1/h1-safe-line opts 2097152) back)) (tx 600000) (rq (h1-req :get "/e" "h"))
+           (c0 (sr@ :conn (room-step (mk-conn 91 91 "10.0.1.91" opts) (h1/default-h1-credit) opts rq 65536 h)))
+           (short (cr-2m (fx+ used 1) (fx+ tx 1))) (exact (cr-2m used tx))
+           (p1 (room-step c0 short opts rq 40 h))
+           (p2 (room-step (sr@ :conn p1) short (mk-opts 262144 262144 nil) rq 40
+                 (boom-handler "handler must not run while parked")))
+           (p3 (room-step (sr@ :conn p2) exact opts rq 40 h)))
+      (chk-all
+        ((cat label " parks one byte short") (parked-step-p p1 short))
+        ((cat label " re-check does not run the handler") (parked-step-p p2 short))
+        ((cat label " resumes at the exact credit")
+          (fx= (sr@ :n p3) (len rq)) (sr@ :wtx p3) (fx= (sr@ :used p3) (fx+ used queued))))))
+
+  ;; Exact parking for one small chunk and three chunks, plus freed flag when a step drains and then parks.
+  (def test-exact-park-sizes () -> bool !try
+    (let* ((opts (test-opts)) (wire-of (lambda ((h Handler)) -> i64 (len (oracle-wire (h1-req :get "/e" "h") t h))))
+           (small (fixed-handler (rep "x" 784))) (sw (wire-of small))
+           (body (rep "0123456789" 500))
+           (eh (match (wt/early-hint-link "</app.css>; rel=preload; as=style") ((res/Ok e) (list e)) ((res/Err _) nil)))
+           (hint (lambda ((_rq wt/WebReq) (_ev wt/ReqEnv)) -> wt/WebResp
+                   (wt/resp-with-early-hints (wt/resp-text 200 body) eh)))
+           (hw (wire-of hint)) (h (ovl-handler (rep "0123456789" 299)))
+           (s1 (room-step (mk-conn 92 92 "10.0.1.92" opts) (h1/default-h1-credit) opts (ovl-req 92 0) 900 h))
+           (s2 (room-step (sr@ :conn s1) (cr-2m 2097152 1576000) opts (ovl-req 92 1) 2500 h)))
+      (check-exact-park "one-chunk response" small (fx+ sw 64) (fx+ sw 64))
+      ;; Three chunks reserve two queue nodes; after 40 bytes sent the remainder is joined into one chunk with one node.
+      (check-exact-park "three-chunk response" hint (fx+ hw 128) (fx+ (fx- hw 40) 64))
+      (chk "freed credit is reported by a step that then parks"
+        (and (sr@ :freed s2) (sr@ :parked s2) (fx= (sr@ :n s2) 0)))))
+
+  ;; A response of 128 small SafeHtml chunks costs its wire size plus two queue nodes, not one node per chunk.
+  (def test-chunked-html-bound () -> bool !try
+    (let* ((opts (test-opts)) (leaf (wh/html-render-safe (wh/h-text (rep "x" 1024))))
+           (doc (fold-n _k 7 (d wh/SafeHtml leaf)
+                  (wh/html-dx-render-flat (cat "m" (wh/html-prog-char 0) "m" (wh/html-prog-char 1))
+                    nil nil (list d d) 256)))
+           (hs '(("content-type" . "text/html; charset=utf-8"))) (body (wh/safehtml-bytes doc))
+           (h (lambda ((_rq wt/WebReq) (_ev wt/ReqEnv)) -> wt/WebResp (wt/make-webresp 200 hs nil (wt/RespHtml doc) nil)))
+           (s1 (room-step (mk-conn 94 94 "10.0.1.94" opts) (cr-mk 2097152 (fx- 1834880 1024) 0 600000 0)
+                 opts (h1-req :post "/p" "h" (:cl 0)) 500 h))
+           (n1 (len (sr@ :out s1))) (tot (fx+ n1 (sr@ :pend s1)))
+           (w (at (drain-sr s1 opts 4000000 h (room-writer 1500)) 3)))
+      (chk-all
+        (:= "document has 128 chunks" (length (wh/safehtml-chunks-list doc)) 128)
+        ("chunked response starts" (status-p s1 "HTTP/1.1 200 ") (sr@ :wtx s1))
+        (:= (cat "queued chunks are joined (queued " (str (sr@ :tx s1)) ")") (sr@ :tx s1) (fx+ (fx- tot n1) 64))
+        ("chunked response drains byte-exact" (fx= (len w) tot) (equal (sub w (fx- tot (len body)) tot) body)))))
+)

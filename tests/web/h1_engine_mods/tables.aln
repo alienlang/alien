@@ -1,0 +1,52 @@
+;;; H1 engine test helpers: tables.
+
+(module h1_engine_mods.tables
+  (import h1_engine_mods.common :only (chk fold-i status-p))
+  (export chk-one map-macro chk-all do-rows do-rows-tail-go do-rows-tail fold-n dotimes-i)
+
+
+  ;; Fail-closed assertion rows: (:= lbl a b), (:eq lbl a b), (:st lbl sr pfx), or (lbl p1 p2 ...).
+  (defmacro chk-one (r)
+    (if (or (not (pairp r)) (fx< (length r) 2))
+      (error "chk-all: malformed row")
+      (let ((h (car r)) (n (length r)))
+        (cond
+          ((eq h ':=) (if (fx= n 4) `(chk ,(nth 1 r) (fx= ,(nth 2 r) ,(nth 3 r))) (error "chk-all: := arity")))
+          ((eq h ':eq) (if (fx= n 4) `(chk ,(nth 1 r) (equal ,(nth 2 r) ,(nth 3 r))) (error "chk-all: :eq arity")))
+          ((eq h ':st) (if (fx= n 4) `(chk ,(nth 1 r) (status-p ,(nth 2 r) ,(nth 3 r))) (error "chk-all: :st arity")))
+          ((and (not (stringp h)) (not (pairp h))) (error "chk-all: unknown tag or invalid label"))
+          ((fx= n 2) `(chk ,h ,(nth 1 r)))
+          (t `(chk ,h (and ,@(cdr r))))))))
+
+  ;; Expand `(m row)` sequentially for each row in `rows`.
+  (defmacro map-macro (m &rest rows)
+    (if (null rows) t
+      (if (null (cdr rows)) `(,m ,(car rows)) `(progn (,m ,(car rows)) (map-macro ,m ,@(cdr rows))))))
+
+  (defmacro chk-all (&rest rows) `(map-macro chk-one ,@rows))
+
+  ;; Generic fail-closed table row runners (`do-rows` and single-eval context `do-rows-tail`).
+  (defmacro do-rows (fn arity &rest rows)
+    (if (null rows) t
+      (let ((r (car rows)))
+        (if (or (not (pairp r)) (not (fx= (length r) arity))) (error "do-rows: wrong row arity")
+          (if (null (cdr rows)) `(,fn ,@r) `(progn (,fn ,@r) (do-rows ,fn ,arity ,@(cdr rows))))))))
+
+  (defmacro do-rows-tail-go (fn arity ctx &rest rows)
+    (if (null rows) t
+      (let ((r (car rows)))
+        (if (or (not (pairp r)) (not (fx= (length r) arity))) (error "do-rows-tail: wrong row arity")
+          (if (null (cdr rows)) `(,fn ,@r ,ctx)
+            `(progn (,fn ,@r ,ctx) (do-rows-tail-go ,fn ,arity ,ctx ,@(cdr rows))))))))
+
+  (defmacro do-rows-tail (fn arity ctx &rest rows)
+    `(let ((ctx# ,ctx)) (do-rows-tail-go ,fn ,arity ctx# ,@rows)))
+
+  ;; Hygienic O(N) range-fold and indexed-iteration macros backed by tail-recursive `fold-i`.
+  (defmacro fold-n (iv n bnd body)
+    (if (or (not (pairp bnd)) (not (fx= (length bnd) 3))) (error "fold-n: binding must be (var type init)")
+      `(fold-i 0 ,n ,(nth 2 bnd) (lambda ((,iv i64) (,(nth 0 bnd) ,(nth 1 bnd))) -> ,(nth 1 bnd) ,body))))
+
+  (defmacro dotimes-i (iv n body)
+    `(fold-i 0 ,n t (lambda ((,iv i64) (_# bool)) -> bool (progn ,body t))))
+)

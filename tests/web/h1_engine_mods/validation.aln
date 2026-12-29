@@ -1,0 +1,91 @@
+;;; H1 engine test helpers: validation.
+
+(module h1_engine_mods.validation
+  (import result :as res)
+  (import http1_checked :as h1c)
+  (import web.types :as wt)
+  (import web.h1 :as h1)
+  (import h1_engine_mods.common :only (Handler chk fold-i rep status-p test-opts))
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (import h1_engine_mods.tables :only (chk-all chk-one do-rows do-rows-tail do-rows-tail-go dotimes-i map-macro))
+  (import h1_engine_mods.steps :only (step-fsr warm-hm0))
+  (import h1_engine_mods.fields :only (sr@))
+  (export h1-req-ok-p test-target-hash-and-checked-diff test-length-and-value-rules)
+
+
+  ;; Standalone http1_checked & web-parse-h1-request predicates and differential request-target checker.
+  (def- checked-req-ok-p ((wire str)) -> bool
+    (let* (((ub !u8-vec) (u8-vec-copy-str (u8-vec-make (len wire) 0) 0 wire))
+           (flags (fxor (h1c/http1-flag-allow-http10) (h1c/http1-flag-allow-obs-text))))
+      (fx>= (h1c/http1-validate-request ub 0 (len wire) flags 8192 100 65536 1048576) 0)))
+  (def h1-req-ok-p ((wire str)) -> bool
+    (let ((hend (string-find wire "\r\n\r\n" 0)))
+      (if (fx< hend 0) nil (match (h1/web-parse-h1-request wire hend) ((res/Ok _) t) ((res/Err _) nil)))))
+  (def- check-target-diff-one ((label str) (tstr str) (b i64)) -> bool
+    (let* ((wire (h1-req :get tstr "ex.com")) (c-ok (checked-req-ok-p wire))
+           (p-ok (h1-req-ok-p wire)) (s-ok (fx>= (h1/valid-target-split tstr 0 0 (len tstr)) -1)))
+      (chk (cat label " parse==split b=" (str b)) (eq p-ok s-ok))
+      (chk (cat label " never looser than http1_checked b=" (str b)) (or c-ok (not p-ok)))
+      (if (not (fx= b 37)) (chk (cat label " exact parity with http1_checked b=" (str b)) (eq p-ok c-ok)) t)))
+
+  ;; Check invalid byte b at every lane 0..6 of the second 7-byte SWAR word (indices 7..13).
+  (def- check-swar-lanes ((b i64)) -> bool
+    (dotimes-i lane 7
+      (check-target-diff-one (cat "swar-lane-" (str lane))
+        (cat "/123456" (sub "abcdef" 0 lane) (bytes-byte b) (sub "ghijkl" 0 (fx- 6 lane))) b)))
+
+  ;; Verify '#' rejection on every SWAR lane/boundary and preservation in headers, cookies, Location, and %23 targets.
+  (def test-target-hash-and-checked-diff ((handler Handler)) -> bool !try
+    (let* ((opts (test-opts)) (kh "\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+           (s2 (warm-hm0 60 600 "10.0.1.60" opts (cat "GET /kv/1 HTTP/1.1" kh) handler))
+           (s3 (step-fsr s2 opts (cat "GET /kv/1?q=a%23b HTTP/1.1" kh) 1000200 handler))
+           (s4 (step-fsr s3 opts (cat "GET /kv/1234567#frag HTTP/1.1" kh) 1000300 handler))
+           (r-hdr (h1-req :get "/kv/1?tag=%23top" "ex.com" (:hdr "Cookie: sid=1#2; theme=dark#v3")
+                    (:hdr "X-#-Color: #ff00aa1234567890") (:hdr "Referer: https://ex.com/page#sec")))
+           (hr-ok (h1/web-parse-h1-request r-hdr (string-find r-hdr "\r\n\r\n" 0)))
+           (resp-h (wt/resp-with-header (wt/resp-with-header (wt/resp-text 302 "moved") "location" "/next?a=1#sec")
+                     "set-cookie" "pref=a#b; Path=/"))
+           (ser-h (h1/web-serialize-h1-response resp-h nil t)))
+      ;; Sweep all 256 byte values across scalar, 7B SWAR lanes, tail, query, and post-percent positions.
+      (dotimes-i b 256
+        (let ((ch (bytes-byte b)))
+          (do-rows-tail check-target-diff-one 2 b
+            ("scalar" (cat "/a" ch "b")) ("swar-l0" (cat "/" ch "23456")) ("swar-l6" (cat "/12345" ch))
+            ("swar-tail" (cat "/123456" ch)) ("query" (cat "/123456?k=" ch "v"))
+            ("after-pct" (cat "/a%20bcdef" ch "x")))))
+      (do-rows check-swar-lanes 1 (35) (127) (161) (164) (32))
+      (chk-all
+        ("swar malformed pct rejected"
+          (not (h1-req-ok-p (h1-req :get "/123456%ghijkl" "ex.com")))
+          (fx= (h1/valid-target-split "/123456%ghijkl" 0 0 14) -2))
+        ("warmed hm0 accepts %23 in query" (fx= (sr@ :calls s3) 1) (status-p s3 "HTTP/1.1 200 OK\r\n"))
+        ("warmed hm0 rejects '#' in request-target with 400"
+          (fx= (sr@ :calls s4) 0) (sr@ :closed s4) (status-p s4 "HTTP/1.1 400 "))
+        ("'#' preserved in request headers, cookies, Referer, and %23 query"
+          (match hr-ok
+            ((res/Ok hd) (and (equal (h1/h1head-path hd) "/kv/1") (equal (h1/h1head-raw-query hd) "tag=%23top")))
+            ((res/Err _) nil)))
+        ("'#' preserved in Location and Set-Cookie response headers"
+          (match ser-h ((res/Ok w) (and (fx>= (string-find w "location: /next?a=1#sec\r\n" 0) 0)
+                                        (fx>= (string-find w "set-cookie: pref=a#b; Path=/\r\n" 0) 0)))
+            ((res/Err _) nil))))))
+
+  ;; Byte b at each place of a header value of n letters is refused.
+  (def- value-refused ((b i64) (n i64) (i i64)) -> bool
+    (or (fx= i n)
+        (let ((s (rep "a" n)))
+          (and (not (h1-req-ok-p (cat "GET / HTTP/1.1\r\nHost: ex.com\r\nX-A: " (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) n) "z\r\n\r\n")))
+               (value-refused b n (fx+ i 1))))))
+
+  ;; One plain length and no coding beside it, and no control byte in a value, whichever way the scan of the value goes.
+  (def test-length-and-value-rules () -> bool
+    (let ((ok (lambda ((hs str)) -> bool (h1-req-ok-p (cat "POST / HTTP/1.1\r\nHost: ex.com\r\n" hs "\r\n")))))
+      (chk "one plain length"
+        (and (ok "Content-Length: 5\r\n") (ok "Transfer-Encoding: chunked\r\n") (not (ok "Content-Length: 5\r\nContent-Length: 5\r\n"))
+             (not (ok "Content-Length: 5\r\ncontent-length: 6\r\n")) (not (ok "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n"))
+             (not (ok "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n")) (not (ok "Content-Length: 5, 5\r\n"))
+             (not (ok "Content-Length: +5\r\n")) (not (ok "Content-Length: 0x5\r\n"))))
+      (chk "no control byte in a value"
+        (and (ok "X-A: abcdefghijkl\r\n") (value-refused 1 12 0) (value-refused 31 12 0) (value-refused 127 12 0)
+             (value-refused 1 3 0) (value-refused 127 3 0)))))
+)

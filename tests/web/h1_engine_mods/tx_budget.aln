@@ -1,0 +1,78 @@
+;;; H1 engine test helpers: tx budget.
+
+(module h1_engine_mods.tx_budget
+  (import web.h1 :as h1)
+  (import h1_engine_mods.common :only (Handler capped-writer chk cr-mk fixed-handler fold-i fold-xs full-writer mk-conn rep status-p test-opts u-path))
+  (import h1_engine_mods.steps :only (release-sr step-f step-fsr step-w))
+  (import h1_engine_mods.tables :only (chk-all chk-one fold-n map-macro))
+  (import h1_engine_mods.fields :only (c@ cr@ sr@))
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (export test-tx-budget-and-trickle-cap)
+
+
+  ;; 6. Slow-reader TX budget cap, keep-alive cache credit oracle, O(1) partial-TX accounting,
+  ;;    non-safe POST over-budget handling, and arbitrary-fragment RX coalescing depth bound.
+  (def test-tx-budget-and-trickle-cap ((handler Handler)) -> bool !try
+    (let* ((opts (test-opts)) (req (h1-req :get "/table/1" "h"))
+           (zw (lambda ((_s str) (_o i64) (_c i64)) -> i64 0))
+           (res (fold-n i 256 (st (tuple h1/H1Credit i64 i64 (list h1/H1Conn))
+                                  (vec (h1/default-h1-credit) 0 0 nil))
+                  (let* ((sr (step-w (mk-conn i (fx+ i 1) "10.0.1.50" opts) (at st 0) opts req 1000000 handler zw))
+                         (cr1 (sr@ :cr sr)) (c1 (sr@ :conn sr)))
+                    (chk "slow-reader TX never exceeds 2 MiB budget" (fx<= (cr@ :used cr1) (cr@ :budget cr1)))
+                    (vec cr1 (if (fx> (c@ :held c1) (h1/H1-SLOT-OVERHEAD-BYTES)) (fx+ (at st 1) 1) (at st 1))
+                         (if (or (sr@ :closed sr) (fx> (c@ :ctrl c1) 0)) (fx+ (at st 2) 1) (at st 2))
+                         (cons c1 (at st 3))))))
+           (cr2 (fold-xs (at res 3) (at res 0)
+                  (lambda ((c h1/H1Conn) (cr h1/H1Credit)) -> h1/H1Credit (cdr (h1/web-h1-conn-release-credit c cr)))))
+           ;; Keep-alive cache growth oracle: retained hm0/req-memo/prefix/ka-head charge above 1024 B and release to 0.
+           (kreq (h1-req :get (u-path "7/posts/cache?fmt=short") "bench.local"))
+           (ks1 (step-f (mk-conn 5 55 "10.0.1.50" opts) cr2 opts kreq 1000000 handler))
+           (cr3 (release-sr ks1))
+           ;; Partial-first-chunk TX wire-bytes vs backing-credit contract.
+           (ps1 (step-w (mk-conn 6 66 "10.0.1.50" opts) cr3 opts req 1000000 handler (capped-writer 50)))
+           (w1 (sr@ :pend ps1)) (u1 (sr@ :used ps1))
+           (ps2 (step-w (sr@ :conn ps1) (sr@ :cr ps1) opts "" 1000010 handler zw))
+           (ps3 (step-fsr ps2 opts "" 1000020 handler)) (cr4 (release-sr ps3))
+           ;; Non-safe POST response larger than budget becomes explicit 500, never retryable 503 or silence.
+           (ns1 (step-f (mk-conn 7 77 "10.0.1.50" opts) (cr-mk 2048 0 0 0 0) opts
+                  (h1-req :post "/echo" "h" (:cl 4) (:body "ping")) 1000000 (fixed-handler (rep "x" 4096))))
+           ;; 1-byte trickle of 4096-byte POST body: bounded depth <= 130 and O(N) copies <= 2*N.
+           (sr0 (step-f (mk-conn 9 99 "10.0.1.50" opts) cr4 opts (h1-req :post "/echo" "h" (:cl 4096)) 1000000 handler))
+           (tr (fold-n i 4096 (st (pair h1/H1Conn h1/H1Credit) (cons (sr@ :conn sr0) (sr@ :cr sr0)))
+                 (let* ((sr (step-f (car st) (cdr st) opts "a" (fx+ 2000000 i) handler))
+                        (bb (h1/h1rxstate-body-buf (c@ :rx (sr@ :conn sr)))))
+                   (chk-all
+                     ("trickle body chunk depth <= 130" (fx<= (h1/h1rxbuf-nodes bb) 130))
+                     ("trickle body copies <= 2*N" (fx<= (h1/h1rxbuf-copies bb) (fx* 2 (fx+ i 1)))))
+                   (cons (sr@ :conn sr) (sr@ :cr sr)))))
+           (cr5 (cdr (h1/web-h1-conn-release-credit (car tr) (cdr tr))))
+           ;; Descending fragment sizes (750 down to 256, total 248,985 B): bounded depth <= 80 and copies <= 2*N.
+           (fill750 (rep "z" 750))
+           (ds0 (step-f (mk-conn 10 100 "10.0.1.50" opts) cr5 opts
+                  (h1-req :post "/echo" "h" (:cl 248985)) 1000000 handler))
+           (dtr (fold-n k 495 (st (tuple h1/H1Conn h1/H1Credit i64) (vec (sr@ :conn ds0) (sr@ :cr ds0) 0))
+                  (let* ((sz (fx- 750 k)) (got1 (fx+ (at st 2) sz))
+                         (sr (h1/web-h1-conn-step (at st 0) (at st 1) opts fill750 0 sz nil
+                               (fx+ 3000000 sz) 0 handler (full-writer)))
+                         (bb (h1/h1rxstate-body-buf (c@ :rx (sr@ :conn sr)))))
+                    (chk-all
+                      ("descending fragment depth <= 80" (fx<= (h1/h1rxbuf-nodes bb) 80))
+                      ("descending fragment copies <= 2*N" (fx<= (h1/h1rxbuf-copies bb) (fx* 2 got1))))
+                    (vec (sr@ :conn sr) (sr@ :cr sr) got1))))
+           (drel (h1/web-h1-conn-release-credit (at dtr 0) (at dtr 1))))
+      (chk-all
+        ("slow-reader capped queued responses inside 2 MiB" (fx> (at res 1) 50) (fx< (at res 1) 200))
+        ("excess slow-readers rejected/closed" (fx> (fx+ (at res 2) (fx- 256 (at res 1))) 50))
+        ("slow-reader teardown credit 0" (fx= (cr@ :used cr2) 0) (fx= (cr@ :ctrl cr2) 0))
+        ("keep-alive cache charged above base 1024 B" (fx> (sr@ :used ks1) (h1/H1-SLOT-OVERHEAD-BYTES)))
+        (:= "keep-alive held equals global used" (sr@ :held ks1) (sr@ :used ks1))
+        (:= "keep-alive cache teardown credit 0" (cr@ :used cr3) 0)
+        ("partial TX wire bytes > 0 and < backing credit" (fx> w1 0) (fx< w1 u1))
+        ("zero write preserves exact wire bytes and credit in O(1)" (fx= (sr@ :pend ps2) w1) (fx= (sr@ :used ps2) u1))
+        (:= "full drain drops TX pending to 0" (sr@ :pend ps3) 0)
+        (:= "partial TX teardown credit 0" (cr@ :used cr4) 0)
+        ("non-safe POST over-budget answers 500" (sr@ :closed ns1) (status-p ns1 "HTTP/1.1 500 "))
+        (:= "non-safe POST over-budget releases credit to 0" (sr@ :used ns1) 0)
+        (:= "trickle + descending teardown credit 0" (cr@ :used (cdr drel)) 0))))
+)

@@ -1,0 +1,62 @@
+;;; H1 engine test helpers: head control.
+
+(module h1_engine_mods.head_control
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.h1 :as h1)
+  (import h1_engine_mods.steps :only (drain-sr feed-trickle-loop oracle-wire room-sr room-step timeout-sr))
+  (import h1_engine_mods.common :only (Handler chk cr-2m full-writer mk-conn resp-opts status-p test-opts))
+  (import h1_engine_mods.fields :only (cr@ sr@))
+  (import h1_engine_mods.tables :only (chk-all chk-one map-macro))
+  (import h1_engine_mods.parking :only (parked-step-p))
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (export test-head-control test-head-split-control)
+
+
+  ;; Control replies to HEAD have the GET representation length but stop at the empty line, even across a short write.
+  (def- head-error ((st i64) (msg str)) -> str
+    (match (h1/web-serialize-h1-response (wt/resp-text st msg) t nil) ((res/Ok s) s) ((res/Err e) (error e))))
+
+  ;; Exercise HEAD suppression beyond the normal serializer: split method, 413, cap failure, park and timeout.
+  (def test-head-control ((h Handler)) -> bool !try
+    (let* ((opts (test-opts)) (c (mk-conn 88 88 "127.0.0.1" opts)) (cr (h1/default-h1-credit))
+           (hd (h1-req :head "/table/7" "h")) (err (head-error 500 "Internal Server Error"))
+           (dr (drain-sr (room-step c cr opts (h1-req :head "/crash" "h") 7 h) opts 4000000 h (full-writer)))
+           (too-big (h1-req :head "/echo" "h" (:cl 300000)))
+           (tr (feed-trickle-loop c cr opts too-big 0 (len too-big) 2000000 nil 0 h (full-writer)))
+           (sat (cr-2m 2097152 1572864))
+           (park (room-step (sr@ :conn (room-step c cr opts hd 4096 h)) sat opts hd 0 h))
+           (expired (h1/web-h1-conn-check-timeouts (sr@ :conn park) sat opts 40000000000 (full-writer)))
+           (pipe (room-step c cr opts (cat hd (h1-req :get "/crash" "h")) 4096 h)))
+      (chk-all
+        ("HEAD 500 partial drain is head only" (equal (at dr 3) err) (fx= (cr@ :ctrl (at dr 2)) 0))
+        (:eq "HEAD response cap 500" (sr@ :out (room-step c cr (resp-opts 16) hd 4096 h)) err)
+        ("split HEAD 413" (equal (at tr 2) (head-error 413 "Content Too Large")) (fx= (at tr 3) 0))
+        ("parked HEAD 503" (parked-step-p park sat) (equal (sr@ :out expired) (head-error 503 "Service Unavailable")))
+        (:eq "HEAD suppression never leaks to next GET"
+          (sr@ :out pipe) (cat (oracle-wire hd t h) (h1/build-err-wire 500 "Internal Server Error"))))))
+
+  ;; HEAD must survive every rebuild of the receive state: started body, continued body, and pre-admission refusal.
+  (def test-head-split-control ((h Handler)) -> bool !try
+    (let* ((opts (test-opts)) (cr (h1/default-h1-credit)) (c (mk-conn 89 89 "127.0.0.1" opts))
+           (late (lambda ((s h1/H1StepRes)) -> str (sr@ :out (timeout-sr s opts 40000000000 (full-writer)))))
+           (eof (lambda ((s h1/H1StepRes) (rq str)) -> str
+                  (sr@ :out (h1/web-h1-conn-step (sr@ :conn s) (sr@ :cr s) opts
+                              rq 0 (len rq) t 4000000 0 h (full-writer)))))
+           (e408 (head-error 408 "Request Timeout")) (e400 (head-error 400 "Bad Request"))
+           (hd (h1-req :head "/table/7" "h" (:cl 10))) (get (h1-req :get "/crash" "h"))
+           (s1 (room-step c cr opts (cat hd "ab") 4096 h)) (s2 (room-sr s1 opts "cd" 4096 h))
+           (done (room-sr s2 opts (cat "efghij" get) 4096 h)) (full (cr-2m 2097152 0))
+           (no-head (room-step c full opts hd 4096 h)) (no-get (room-step c full opts get 4096 h)))
+      (chk-all
+        ("HEAD body stays open" (fx= (sr@ :phase s1) (h1/H1-PHASE-BODY)) (fx= (sr@ :phase s2) (h1/H1-PHASE-BODY)))
+        ("HEAD with a started body: 408 and 400 are head only" (equal (late s1) e408) (equal (eof s1 "") e400))
+        ("HEAD with a continued body: 408 and 400 are head only"
+          (equal (late s2) e408) (equal (eof s2 "") e400) (equal (eof s1 "cd") e400))
+        (:eq "split HEAD does not mute the next GET"
+          (sr@ :out done) (cat (oracle-wire (cat hd "abcdefghij") t h) (h1/build-err-wire 500 "Internal Server Error")))
+        ("HEAD and GET refused before admission"
+          (not (sr@ :admitted no-head)) (fx= (sr@ :n no-head) 0) (sr@ :wcr no-head) (not (sr@ :admitted no-get)))
+        (:eq "refused HEAD 503 is head only" (late no-head) (head-error 503 "Service Unavailable"))
+        (:eq "refused GET 503 keeps its body" (late no-get) (h1/build-err-wire 503 "Service Unavailable")))))
+)

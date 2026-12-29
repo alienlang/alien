@@ -1,0 +1,70 @@
+;;; H1 engine test helpers: uploads.
+
+(module h1_engine_mods.uploads
+  (import web.h1 :as h1)
+  (import h1_engine_mods.common :only (Handler chk cr-mk fixed-handler hdr-pad mk-conn ok200-p pvec-tab rep resp-opts room-writer status-p test-opts))
+  (import h1_engine_mods.tables :only (chk-all chk-one map-macro))
+  (import h1_engine_mods.fields :only (cr@ sr@))
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (export test-concurrent-uploads-never-deadlock)
+
+
+  (defmacro check-upload-row (row)
+    (if (not (pairp row)) (error "check-uploads-table: row must be a list")
+      (let ((tag (car row)) (n (length row)))
+        (cond
+          ((and (eq tag ':std) (fx= n 5))
+           `(check-uploads-with ,(nth 1 row) ,(nth 2 row) ,(nth 3 row) "" ,(nth 4 row) (test-opts) 262272))
+          ((and (eq tag ':with) (fx= n 8))
+           `(check-uploads-with ,(nth 1 row) ,(nth 2 row) ,(nth 3 row)
+              ,(nth 4 row) ,(nth 5 row) ,(nth 6 row) ,(nth 7 row)))
+          (t (error "check-uploads-table: unknown tag or wrong arity"))))))
+
+  (defmacro check-uploads-table (&rest rows) `(map-macro check-upload-row ,@rows))
+
+  ;; Simulated upload: engine state, request bytes consumed so far, and whether answered with a 200.
+  (struct UpConn (conn h1/H1Conn) (off i64) (done bool))
+
+  ;; Round-robin over all uploads one 1,728-byte TCP window at a time; at least `share` credit bytes must stay free.
+  (def- up-rounds ((us (pvec UpConn)) (c i64) (steps i64) (idle i64) (left i64) (rq str) (share i64)
+                   (cr h1/H1Credit) (opts h1/H1Opts) (h Handler)) -> h1/H1Credit !try
+    (cond
+      ((fx= left 0) cr)
+      ((fx>= idle (pvec-len us)) (error (cat "FAIL h1_engine_test: uploads deadlocked with " (str left) " unanswered")))
+      ((fx>= c (pvec-len us)) (up-rounds us 0 steps idle left rq share cr opts h))
+      ((upconn-done (pvec-ref us c)) (up-rounds us (fx+ c 1) steps (fx+ idle 1) left rq share cr opts h))
+      (t (let* ((u0 (pvec-ref us c)) (off (upconn-off u0)) (rem (fx- (len rq) off))
+                (sr (h1/web-h1-conn-step (upconn-conn u0) cr opts rq off (if (fx> rem 1728) 1728 rem) nil
+                      (fx+ 2000000 steps) 0 h (room-writer 16384)))
+                (out (sr@ :out sr)) (cr1 (sr@ :cr sr))
+                (u1 (make-upconn (sr@ :conn sr) (fx+ off (sr@ :n sr)) (fx> (len out) 0)))
+                (moved (or (upconn-done u1) (fx> (upconn-off u1) off))))
+           (chk-all
+             ("upload never closed or answered with an error" (not (sr@ :closed sr)) (or (fx= (len out) 0) (ok200-p sr)))
+             ("uploads leave the response share free" (fx<= (cr@ :used cr1) (fx- (cr@ :budget cr1) share))))
+           (up-rounds (pvec-set us c u1) (fx+ c 1) (fx+ steps 1) (if moved 0 (fx+ idle 1))
+             (if (upconn-done u1) (fx- left 1) left) rq share cr1 opts h)))))
+
+  (def- check-uploads-with ((n i64) (size i64) (m str) (hx str) (budget i64) (opts h1/H1Opts) (share i64)) -> bool !try
+    (let* ((rq (h1-req (:dyn m) "/up" "h" (:raw hx) (:cl size) (:body (rep "x" size))))
+           (us (pvec-tab 0 n (pvec-empty)
+                 (lambda ((c i64)) -> UpConn (make-upconn (mk-conn c (fx+ c 1) "10.0.1.93" opts) 0 nil))))
+           (cr (up-rounds us 0 0 0 n rq share (cr-mk budget 0 0 0 0) opts (fixed-handler "ok"))))
+      (chk-all
+        ("uploads return their request credit" (fx<= (cr@ :used cr) (fx* n 2048)))
+        ("no body bytes or solo mark left" (fx= (cr@ :body cr) 0) (fx= (cr@ :solo cr) 0)))))
+
+  ;; Concurrent uploads never deadlock at any count, size, method or budget (1,697,024 B = 7v1q I/O vCPU share).
+  (def test-concurrent-uploads-never-deadlock () -> bool !try
+    (let ((o (test-opts)) (o13 (resp-opts 1310720)) (p6k (hdr-pad 6000)))
+      (check-uploads-table
+        (:std 14 65536 "POST" 2097152) (:std 20 65536 "POST" 2097152) (:std 130 4096 "POST" 2097152)
+        (:std 500 4096 "PUT" 2097152) (:std 12 262144 "POST" 2097152) (:std 20 65536 "GET" 2097152)
+        (:std 20 65536 "POST" 1697024) (:std 250 4096 "POST" 1697024) (:std 8 262144 "POST" 1697024)
+        ;; Buffered heads and waiting/finished slots must leave room for one whole upload.
+        (:with 100 262144 "POST" p6k 2097152 o 0) (:with 70 262144 "POST" p6k 1697024 o 0)
+        (:with 160 262144 "POST" p6k 2097152 o 0) (:with 250 2 "POST" p6k 2097152 o 0)
+        (:with 64 262144 "POST" "" 2097152 o13 0) (:with 24 8192 "POST" "" 65536 o 0) (:with 2 11000 "POST" "" 65536 o 0)
+        ;; Under 1,310,720 B limit half the budget is kept for responses; 32 KB headers + 256 KiB bodies run solo.
+        (:with 6 262144 "POST" (rep (hdr-pad 8000) 4) 2097152 o13 0))))
+)
