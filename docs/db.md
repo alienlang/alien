@@ -324,6 +324,24 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
       (stor/disk-db-close ddb-fenced)))))
 ```
 
+### Known problem: older handles aren't refused (`db.storage`)
+
+Every commit, group commit, checkpoint and [`db.pitr`](#known-problem-archiving-after-a-restore-dbpitr) vacuum that
+succeeds returns a new handle. **Don't use an older one again for anything, not even to close it.** Nothing stops you yet, and what happens
+then is not defined: the call can be refused, the database may not open any more, or commits that were acknowledged can
+be removed without an error.
+- **Pass each returned handle on to the next call,** and let one owner write. With actors, one actor owns the handle and
+  the others send it their work, as [`MvcRepo`](mvc.md#3-pure-schemas-models--delta-replicated-mvcrepo) does.
+  Give readers a snapshot, not a handle, and no handle to a background job that commits or takes checkpoints.
+- **After `disk-db-exec-batch-uring`,** close the returned handle and open the database again before you do anything else
+  with it: write, checkpoint, take a snapshot or a backup.
+- **After an error that comes without a new handle** on a database on disk: when the error is about I/O, use the handle no
+  more, not even to close it; end the process and open the database in a new one. A refused transaction (a constraint, a
+  range, a table that exists) changes nothing, and the handle stays the newest. Use the checked calls: they return a
+  handle with the error.
+- **If it has happened:** stop all writers and keep the whole directory. Look at backups, archives and the files of other
+  epochs in it before you give anything up.
+
 ### On-Disk Format & Offline Salvage
 
 - **Epoch pairing**: `MANIFEST` (`64B` `ADBM v1`, atomically renamed after `fdatasync` + `fd-fsync-dir`) points to immutable `ckpt.<E>.adbc` + `wal.<E>.adbw`.
