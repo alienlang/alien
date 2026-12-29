@@ -2274,7 +2274,66 @@
     (print "[PASS] 19. sandboxed macro definitions reach --fail-on-opt-fallback on ELF & object routes, clean ones still build")
     t))
 
-;; Run all 19 H3 --opt-notes test suites in an isolated temp workspace.
+;; Helpers `ro<i>`..`ro<n-1>`, each a loop that calls the next one. Every helper calls itself, so none is inlined.
+(def- on-gen-ro-chain ((i i64) (n i64) (defs (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse defs))
+    (let ((nm (cat "ro" (str i))))
+      (on-gen-ro-chain (fx+ i 1) n
+        (cons (cat "(def- " nm " ((x i64) (k i64)) -> i64\n"
+                   "  (if (fx<= k 0) x (" nm " (fx+ 1 (ro" (str (fx+ i 1)) " x k)) (fx- k 1))))\n")
+              defs)))))
+
+;; Program whose hot loop calls the first of `n` chained read-only helpers between two writes. The last helper of the
+;; chain is read-only too, or allocates a string when `alloc-p`.
+(def- on-ro-chain-src ((n i64) (alloc-p bool)) -> str
+  (let ((last (cat "ro" (str n))))
+    (cat (on-gen-ro-chain 0 n nil)
+         "(def- " last " ((x i64) (k i64)) -> i64\n"
+         "  (if (fx<= k 0) " (if alloc-p "(len (str x))" "x") " (" last " (fx+ x 1) (fx- k 1))))\n"
+         ";; @opt-hot\n"
+         "(def hot-chain ((v !i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+         "  (if (fx>= i n) v\n"
+         "    (let* (((v1 !i64-vec) (i64-vec-set v i 1))\n"
+         "           (r (ro0 i 1)))\n"
+         "      (hot-chain (i64-vec-set v1 i r) (fx+ i 1) n))))\n"
+         "(def main () -> i64 (i64-vec-ref (hot-chain (i64-vec-make 8 0) 0 8) 7))\n")))
+
+;; Assert that on `target` the chain `p` of `n` read-only helpers has no `pwf` fallback, and that `p-neg`, whose last
+;; helper allocates, still reports `proof_killed`.
+(def- on-ro-chain-gate ((p str) (p-neg str) (n i64) (target str)) -> bool (!io !exec)
+  (let* ((gate (list "./build/alien" "-O2" "--target" target "--check-only" "--opt-notes" "--json" "--fail-on-opt-fallback"
+                     "--opt-notes-pass" "pwf" "--file"))
+         (ok (on-exec (append gate (list p))))
+         (neg (on-exec (append gate (list p-neg)))))
+    (on-assert (and (fx= (nth 0 ok) 0) (on-contains (nth 1 ok) "\"bailout_count\":0"))
+      (cat target ": " (str n) " read-only helpers must keep the proof: rc=" (str (nth 0 ok)) " out=" (nth 1 ok)))
+    (on-assert (and (fx= (nth 0 neg) 2) (on-contains (nth 1 neg) "\"reason_code\":\"proof_killed\""))
+      (cat target ": an allocating helper must kill the proof: rc=" (str (nth 0 neg)) " out=" (nth 1 neg)))))
+
+;; Assert that `main` of `p`, built with `flags`, prints `want`.
+(def- on-ro-chain-value ((p str) (want str) (flags (list str))) -> bool (!io !exec)
+  (let* ((bin (cat p ".bin"))
+         (b (on-exec (append (list "./build/alien" "--no-cache" "--file" p "--bin" bin) flags)))
+         (r (on-exec (list bin "--call" "main"))))
+    (on-assert (and (fx= (nth 0 b) 0) (fx= (nth 0 r) 0) (equal (nth 1 r) want))
+      (cat "ro chain value with " (str flags) ": rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 b) (nth 2 r)))))
+
+;; 20. A hot loop keeps its ownership proof across any number of read-only helpers. The search for them once stopped at
+;; 256 per module, so ten new helpers in `css_selector` cost `html5/fp-loop` its in-place writes.
+(def- test-ro-callee-closure ((td str)) -> bool (!io !fs !exec)
+  (let* ((n 320) (p (cat td "/ro_chain.aln")) (p-neg (cat td "/ro_chain_alloc.aln")) (want (cat (str (fx+ 8 n)) "\n")))
+    (write-file p (on-ro-chain-src n nil))
+    (write-file p-neg (on-ro-chain-src n t))
+    (on-ro-chain-gate p p-neg n "x86-64-linux")
+    (on-ro-chain-gate p p-neg n "aarch64-linux")
+    (on-ro-chain-value p want (list "-O1"))
+    (on-ro-chain-value p want (list "-O2"))
+    (on-ro-chain-value p want (list "-O2" "--gc-size" "65536"))
+    (print "[PASS] 20. 320 chained read-only helpers -> 0 pwf fallbacks on x86-64 & AArch64, an allocating one -> exit 2")
+    t))
+
+;; Run all 20 H3 --opt-notes test suites in an isolated temp workspace.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((td (on-mktemp))
          (tr (xa-try (lambda ()
@@ -2298,8 +2357,9 @@
                          (test-budgeted-priv-inline td)
                          (test-licm-unboxed-return-slot td)
                          (test-sandboxed-macro-gate td)
+                         (test-ro-callee-closure td)
                          0)))))
     (on-rmrf td)
     (if (eq (at tr 0) 'ok)
-      (progn (print "[OK] opt_notes_test: ALL 19 suites PASSED") 0)
+      (progn (print "[OK] opt_notes_test: ALL 20 suites PASSED") 0)
       (progn (print (cat "[FAIL] opt_notes_test exception: " (str (at tr 1)))) 1))))

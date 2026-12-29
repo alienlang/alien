@@ -70,6 +70,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   audit takes its blocks back.
 - `--verify-ir` accepts a leaf that reads the CPU flags (`x64-rdflags`) and passes them on while a caller keeps a static address in its
   frame. It took the flags for that address and refused the K4 density guest. A static address that is read back is still refused.
+- **Hot loops keep their in-place writes in large programs:** At `-O2`, the compiler looks for read-only helpers that a loop
+  can call without losing its proof that it owns a vector. That search stopped at 256 helpers per program, so new
+  code in one module could slow down a loop in another: ten new helpers in the CSS selector cost the HTML5 parser its
+  fast path. The search now covers every helper. The CI gate for the HTML5 hot loops passes again.
 - The AlienDB guide says that `db.storage` can't take a checkpoint of more than 64 MiB, which can be 15 MiB of text in
   small rows, and that such a database doesn't open again after a crash in the middle of a WAL write. It shows how to
   read the complete transactions from it. The database design points to the known problems of change streams and
