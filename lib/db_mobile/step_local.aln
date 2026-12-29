@@ -35,28 +35,34 @@
   (import db_mobile.step_state :as ss)
   (import db_mobile.step_open :as sopen)
 
-  ;; Forward the error payload (the success type can change across a step), evaluate expr once
-  ;; and keep body in tail position.
-  (defmacro with-ok (name expr body)
-    `(match ,expr
-       ((res/Err e#) (res/Err e#))
-       ((res/Ok ,name) ,body)))
+  ;; Fail on st with the engine error that r carries.
+  (def- (engine-fail r m a) ((st (ss/CoreState r m)) (r (res/Result a en/EngErr)))
+      -> (ss/StepOut (ss/CoreState r m))
+    (match r ((res/Err e) (ss/core-eng-fail st e)) (_ (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))))
 
-  ;; Preserve the current state and the engine's diagnostic when a local operation fails.
+  ;; Fail on st with the status that r carries.
+  (def- (status-fail r m a) ((st (ss/CoreState r m)) (r (res/Result a i64)))
+      -> (ss/StepOut (ss/CoreState r m))
+    (match r ((res/Err e) (ss/core-fail-code st e)) (_ (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))))
+
+  ;; Fail on st with the subscription error that r carries.
+  (def- (live-fail r m a) ((st (ss/CoreState r m)) (r (res/Result a lv/LiveErr)))
+      -> (ss/StepOut (ss/CoreState r m))
+    (match r ((res/Err e) (ss/core-fail-code st (sc/status-from-live e)))
+             (_ (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))))
+
+  ;; Bind the success value of expr as name, or fail on state. These macros test one constructor and leave
+  ;; the error to one shared function per error type, which keeps each site small.
   (defmacro with-engine (name state expr body)
-    `(match ,expr ((res/Err e#) (ss/core-eng-fail ,state e#)) ((res/Ok ,name) ,body)))
+    `(let ((r# ,expr)) (match r# ((res/Ok ,name) ,body) (_ (engine-fail ,state r#)))))
 
-  ;; Return a decoded status against the state that owns the request.
+  ;; As with-engine, for results that carry a status.
   (defmacro with-status (name state expr body)
-    `(match ,expr ((res/Err e#) (ss/core-fail-code ,state e#)) ((res/Ok ,name) ,body)))
+    `(let ((r# ,expr)) (match r# ((res/Ok ,name) ,body) (_ (status-fail ,state r#)))))
 
-  ;; Translate subscription errors without dropping any preceding cache updates.
+  ;; As with-engine, for subscription results.
   (defmacro with-live (name state expr body)
-    `(match ,expr ((res/Err e#) (ss/core-fail-code ,state (sc/status-from-live e#))) ((res/Ok ,name) ,body)))
-
-  ;; Input decoding precedes verified reads, so a failure carries the original clean cache.
-  (defmacro with-input (name vc expr body)
-    `(match ,expr ((res/Err e#) (sl-vblk-err ,vc nil nil e#)) ((res/Ok ,name) ,body)))
+    `(let ((r# ,expr)) (match r# ((res/Ok ,name) ,body) (_ (live-fail ,state r#)))))
 
   ;; Local-only handle state (zero sync replica / sync manager payloads).
   (type LocalState (ss/CoreState i64 i64))
@@ -78,28 +84,32 @@
   ;; Shared Sync-Free Diagnostics & Point Reads (Polymorphic over r, m)
   ;; ---------------------------------------------------------------------------
 
+  ;; Engine of a READY handle, or nil.
+  (def- (ready-eng r m) ((st (ss/CoreState r m))) -> (? en/Engine)
+    (if (fx= (ss/corestate-phase st) (ss/PHASE-READY)) (ss/corestate-eng st) nil))
+
+  ;; Engine of a handle that serves reads, or nil.
+  (def- (readable-eng r m) ((st (ss/CoreState r m))) -> (? en/Engine)
+    (if (ss/phase-readable-p (ss/corestate-phase st)) (ss/corestate-eng st) nil))
+
   ;; OP-STATS body: null or empty list. Returns handle and engine counters (normalizes PHASE-READY-DEFERRED).
   (def (handle-stats r m) ((st (ss/CoreState r m))) -> (ss/StepOut (ss/CoreState r m))
-    (let* ((eng (ss/corestate-eng st))
-           (ph0 (ss/corestate-phase st))
-           (def? (fx= ph0 (ss/PHASE-READY-DEFERRED)))
-           (ph (if def? (ss/PHASE-READY) ph0)) (m0 (ss/corestate-sel-manifest st))
-           (dur (let ((d (if (null eng) 0 (en/engine-durable-frontier eng))) (f (if (null m0) 0 (sg/manifest-durable-frontier m0))))
-                  (if (and (not (null eng)) (en/engine-read-only eng) (fx> f d)) f d))))
-      (if (null eng)
-        (ss/core-ok-out st (pr/MvList (vec (pr/MvInt ph) (pr/MvInt (ss/corestate-profile st))
-                                           (pr/MvInt 0) (pr/MvInt 0) (pr/MvBool nil)
-                                           (pr/MvBool (fx= ph0 (ss/PHASE-POISONED))))))
-        (let ((s1 (pr/MvList (vec (pr/MvInt ph) (pr/MvInt (ss/corestate-profile st))
-                                  (pr/MvInt (en/engine-dur-mode eng)) (pr/MvInt (en/engine-dur-class eng))
-                                  (pr/MvBool (and (not def?) (en/engine-read-only eng)))
-                                  (pr/MvBool (en/engine-poisoned eng))
-                                  (pr/MvInt (en/engine-published-lsn eng)) (pr/MvInt dur))))
-              (s2 (pr/MvList (vec (pr/MvInt (en/engine-cut-lsn eng)) (pr/MvInt (en/engine-next-lsn eng))
-                                  (pr/MvInt (en/engine-manifest-gen eng)) (pr/MvInt (en/engine-active-log-seq eng))
-                                  (pr/MvInt (en/dbsnap-total-live-bytes (en/engine-pub-snap eng)))
-                                  (pr/MvInt (len (lv/live-dirty-ids (ss/corestate-live st))))))))
-          (ss/core-ok-out st (pr/MvList (vec s1 s2)))))))
+    (let* ((eng (ss/corestate-eng st)) (ph0 (ss/corestate-phase st)) (def? (fx= ph0 (ss/PHASE-READY-DEFERRED)))
+           (ph (pr/MvInt (if def? (ss/PHASE-READY) ph0))) (prof (pr/MvInt (ss/corestate-profile st))))
+      (ss/core-ok-out st
+        (pr/MvList
+          (if (null eng)
+            (vec ph prof (pr/MvInt 0) (pr/MvInt 0) (pr/MvBool nil) (pr/MvBool (fx= ph0 (ss/PHASE-POISONED))))
+            (let* ((m0 (ss/corestate-sel-manifest st)) (d (en/engine-durable-frontier eng))
+                   (f (if (or (null m0) (not (en/engine-read-only eng))) 0 (sg/manifest-durable-frontier m0))))
+              (vec (pr/MvList (vec ph prof (pr/MvInt (en/engine-dur-mode eng)) (pr/MvInt (en/engine-dur-class eng))
+                                   (pr/MvBool (and (not def?) (en/engine-read-only eng)))
+                                   (pr/MvBool (en/engine-poisoned eng)) (pr/MvInt (en/engine-published-lsn eng))
+                                   (pr/MvInt (if (fx> f d) f d))))
+                   (pr/MvList (vec (pr/MvInt (en/engine-cut-lsn eng)) (pr/MvInt (en/engine-next-lsn eng))
+                                   (pr/MvInt (en/engine-manifest-gen eng)) (pr/MvInt (en/engine-active-log-seq eng))
+                                   (pr/MvInt (en/dbsnap-total-live-bytes (en/engine-pub-snap eng)))
+                                   (pr/MvInt (len (lv/live-dirty-ids (ss/corestate-live st)))))))))))))
 
   ;; OP-POLL body: null or empty list. Returns dirty live-query IDs and handle status flags.
   (def (handle-poll r m) ((st (ss/CoreState r m))) -> (ss/StepOut (ss/CoreState r m))
@@ -142,8 +152,8 @@
               (vr# (en/eng-get-row-vcache ,eng ,tid ,pk vc#))
               (st# (,commit ,st vr#)))
          (match (vv/vblkresult-val vr#)
-           ((res/Err e#) (ss/core-eng-fail st# e#))
-           ((res/Ok r#) (ss/make-stepout st# (sc/encode-get-ok-resp r#) nil))))))
+           ((res/Ok r#) (ss/make-stepout st# (sc/encode-get-ok-resp r#) nil))
+           (_ (engine-fail st# (vv/vblkresult-val vr#)))))))
 
   ;; OP-GET body: [tid, pk]. Returns [found-bool, row-or-null] threading VerifiedCache and latching quarantine.
   (def (handle-get r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
@@ -153,33 +163,33 @@
         (let ((xs (sc/mv-as-list body)))
           (if (or (null xs) (not (fx= (vec-len xs) 2)))
             (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (let ((tid (sc/mv-as-int (vec-ref xs 0))) (pk (sc/mv-as-int (vec-ref xs 1))))
+            (let ((tid (sc/mv-int-at xs 0)) (pk (sc/mv-int-at xs 1)))
               (if (or (null tid) (null pk))
                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                 (get-row-out st eng tid pk ss/core-commit-vr))))))))
 
   ;; Encode rows for direct R1 range scan, failing closed with ADM-ABI-ERR-TOO-LARGE when exceeding ADMP/ADMR limits.
-  (def- finish-fast-range ((rs (list dbt/DbRow))) -> (res/Result str i64)
-    (let ((enc (sc/encode-range-body-checked rs)))
-      (if (null enc) (res/Err (sl/ADM-ABI-ERR-TOO-LARGE)) (res/Ok enc))))
+  (defmacro finish-fast-range (rs)
+    `(let ((enc# (sc/encode-range-body-checked ,rs)))
+       (if (null enc#) (res/Err (sl/ADM-ABI-ERR-TOO-LARGE)) (res/Ok enc#))))
 
   ;; Map a typed QryErr into a disjoint negative ABI error code for direct R1 reads (QryBadPayload -> -14).
-  (def- abi-err-from-qry ((qe qr/QryErr)) -> i64
-    (match qe
-      ((qr/QryNotFound) (sl/ADM-ABI-ERR-NOT-FOUND))
-      ((qr/QryBadArg) (sl/ADM-ABI-ERR-RANGE))
-      ((qr/QryWorkLimit) (sl/ADM-ABI-ERR-WORK-LIMIT))
-      ((qr/QryBadPayload) (sl/ADM-ABI-ERR-CORRUPT))
-      (_ (sl/ADM-ABI-ERR-NO-RESP))))
+  (defmacro abi-err-from-qry (qe)
+    `(match ,qe
+       ((qr/QryNotFound) (sl/ADM-ABI-ERR-NOT-FOUND))
+       ((qr/QryBadArg) (sl/ADM-ABI-ERR-RANGE))
+       ((qr/QryWorkLimit) (sl/ADM-ABI-ERR-WORK-LIMIT))
+       ((qr/QryBadPayload) (sl/ADM-ABI-ERR-CORRUPT))
+       (_ (sl/ADM-ABI-ERR-NO-RESP))))
 
   ;; Map EngErr to negative direct-read ABI error code (EngBadPayload -> ADM-ABI-ERR-CORRUPT = -14).
-  (def- abi-err-from-eng ((ee en/EngErr)) -> i64
-    (match ee
-      ((en/EngNotFound) (sl/ADM-ABI-ERR-NOT-FOUND))
-      ((en/EngPoisoned) (sl/ADM-ABI-ERR-POISONED))
-      ((en/EngInvalidState) (sl/ADM-ABI-ERR-NOT-OPEN))
-      ((en/EngBadPayload) (sl/ADM-ABI-ERR-CORRUPT))
-      (_ (sl/ADM-ABI-ERR-NO-RESP))))
+  (defmacro abi-err-from-eng (ee)
+    `(match ,ee
+       ((en/EngNotFound) (sl/ADM-ABI-ERR-NOT-FOUND))
+       ((en/EngPoisoned) (sl/ADM-ABI-ERR-POISONED))
+       ((en/EngInvalidState) (sl/ADM-ABI-ERR-NOT-OPEN))
+       ((en/EngBadPayload) (sl/ADM-ABI-ERR-CORRUPT))
+       (_ (sl/ADM-ABI-ERR-NO-RESP))))
 
   ;; Stateful direct point PK lookup returning `(updated-state-or-nil . Result)` (nil on warm hit for zero slot swap).
   (def (fast-get-body-vcache r m) ((st (ss/CoreState r m)) (tid i64) (pk i64))
@@ -292,26 +302,6 @@
             (let ((sv (en/tablesnap-seg-view ts)))
               (or (null sv) (not (rsv/rowsegview-is-lazy-p sv)))))))))
 
-  ;; Push one DbVal into sb using named linear bindings for fast in-place strbuf appends.
-  (def- push-mv-val-fast! ((sb !strbuf) (v dbt/DbVal)) -> !strbuf
-    (match v
-      ((dbt/DbNull) (strbuf-push-byte! sb 0))
-      ((dbt/DbBool b) (strbuf-push-byte! sb (if b 2 1)))
-      ((dbt/DbInt n)
-       (let (((s1 !strbuf) (strbuf-push-byte! sb 3))) (strbuf-push-u64! s1 n)))
-      ((dbt/DbReal f)
-       (let (((s1 !strbuf) (strbuf-push-byte! sb 4))) (strbuf-push-f64! s1 (val/canonicalize-f64 f))))
-      ((dbt/DbText s)
-       (let* (((s1 !strbuf) (strbuf-push-byte! sb 5)) ((s2 !strbuf) (strbuf-push-u32! s1 (len s))))
-         (strbuf-push-str! s2 s)))
-      ((dbt/DbBytes bs)
-       (let* (((s1 !strbuf) (strbuf-push-byte! sb 6)) ((s2 !strbuf) (strbuf-push-u32! s1 (len bs))))
-         (strbuf-push-str! s2 bs)))))
-
-  ;; Push DbVals[i..n) into sb (100% tail-recursive).
-  (def- push-mv-vals-fast! ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n) sb (push-mv-vals-fast! (push-mv-val-fast! sb (vec-ref vs i)) vs (fx+ i 1) n)))
-
   ;; True iff schema cols is non-null 3-col (int, int, str) so chunk scan can inline all pushes without match-on-sb.
   (def- cols-iit-nonnull-p ((cols (list dbt/ColDef))) -> bool
     (if (or (null cols) (null (cdr cols)) (null (cdr (cdr cols))) (not (null (cdr (cdr (cdr cols))))))
@@ -322,22 +312,11 @@
              (or (eq (dbt/coldef-type c1) 'i64) (eq (dbt/coldef-type c1) 'int))
              (or (eq (dbt/coldef-type c2) 'str) (eq (dbt/coldef-type c2) 'text))))))
 
-  ;; Push one DbRow into sb using generic value encoding.
-  (def- push-row-gen! ((sb !strbuf) (r dbt/DbRow)) -> !strbuf
-    (let* ((vs (dbt/dbrow-vals r))
-           (n (vec-len vs))
-           ((s1 !strbuf) (strbuf-push-u32! sb 519))
-           ((s2 !strbuf) (strbuf-push-u16! s1 768))
-           ((s3 !strbuf) (strbuf-push-u64! s2 (dbt/dbrow-pk r)))
-           ((s4 !strbuf) (strbuf-push-byte! s3 7))
-           ((s5 !strbuf) (strbuf-push-u32! s4 n)))
-      (push-mv-vals-fast! s5 vs 0 n)))
-
-  ;; Push one DbRow specialized for non-null (int, int, str) tables; falls back cleanly to push-row-gen! on mismatch.
+  ;; Push one DbRow specialized for non-null (int, int, str) tables; falls back cleanly to push-dbrow-mv! on mismatch.
   (def- push-row-iit! ((sb !strbuf) (r dbt/DbRow)) -> !strbuf
     (let ((vs (dbt/dbrow-vals r)))
       (if (not (fx= (vec-len vs) 3))
-        (push-row-gen! sb r)
+        (sc/push-dbrow-mv! sb r)
         (match (vec-ref vs 0)
           ((dbt/DbInt v0)
            (match (vec-ref vs 1)
@@ -354,15 +333,9 @@
                         ((s8 !strbuf) (strbuf-push-u56! s7 (fxor (fxor (fxand (fxshr v1 48) 65535) 327680)
                                                                  (fxshl (len v2) 24)))))
                    (strbuf-push-str! s8 v2)))
-                (_ (push-row-gen! sb r))))
-             (_ (push-row-gen! sb r))))
-          (_ (push-row-gen! sb r))))))
-
-  ;; Finalize chunk-encoded range body, patching the MvList count header only when cnt < eff-lim.
-  (def- finish-chunk-range ((s str) (cnt i64) (eff-lim i64)) -> str
-    (if (fx= cnt eff-lim)
-      s
-      (bytes-patch-u32 s 1 cnt)))
+                (_ (sc/push-dbrow-mv! sb r))))
+             (_ (sc/push-dbrow-mv! sb r))))
+          (_ (sc/push-dbrow-mv! sb r))))))
 
   ;; Find smallest index j in [off..end] with cnts[j] - cnts[off] == need (used when lim truncates mid-chunk).
   (def- find-cnt-cutoff ((cnts u8-vec) (base-cnt i64) (j i64) (end i64) (need i64)) -> i64
@@ -377,7 +350,8 @@
                             (lim i64) (cnt i64) (rem-bytes i64) (sb !strbuf)) -> (? str)
     (cond
       ((or (fx>= cnt lim) (fx<= rem 0))
-       (finish-chunk-range (strbuf-to-str sb) cnt lim))
+       ;; The count header holds lim already.
+       (if (fx= cnt lim) (strbuf-to-str sb) (bytes-patch-u32 (strbuf-to-str sb) 1 cnt)))
       ((fx< off end)
        (let ((r (if (null cv) (get-or dm cur nil) (vec-ref cv off))))
          (if (null r)
@@ -385,7 +359,7 @@
            (let ((rsz (cd/row-mv-wire-size r)))
              (if (fx> rsz rem-bytes)
                nil
-               (let (((sb1 !strbuf) (if iit (push-row-iit! sb r) (push-row-gen! sb r))))
+               (let (((sb1 !strbuf) (if iit (push-row-iit! sb r) (sc/push-dbrow-mv! sb r))))
                  (push-unified-range ts iit dm cv (fx+ off 1) end (fx+ cur 1) (fx- rem 1) lim (fx+ cnt 1)
                                      (fx- rem-bytes rsz) sb1)))))))
       (t
@@ -421,7 +395,8 @@
                (push-unified-range ts iit dm dcv coff cend cur rem lim cnt rem-bytes sb)
                (push-unified-range ts iit dm nil 0 step cur rem lim cnt rem-bytes sb))))))))
 
-  ;; Encode non-negative narrow delta-only PK range [lo..hi] in one bounded pass (returns nil if > ADMR-MAX-BYTES).
+  ;; Encode narrow delta-only PK range [lo..hi] in one bounded pass (returns nil if > ADMR-MAX-BYTES). Chunks hold no
+  ;; negative key, so those rows come from the sparse map.
   (def- encode-chunk-range-body ((ts en/TableSnap) (lo i64) (span i64) (lim i64)) -> (? str)
     (let* ((safe-span (if (fx< span 1) 1 span))
            (eff-lim (cond ((fx<= lim 0) safe-span) ((fx> lim safe-span) safe-span) (t lim)))
@@ -453,12 +428,8 @@
                    (cap-lim (fx+ (pr/ADMP-MAX-LIST-ITEMS) 1))
                    (vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
                (cond
-                 ((and (null sv) (fx>= span 1) (fx>= lo 0))
-                  (let ((enc (encode-chunk-range-body ts lo span lim)))
-                    (cons nil (if (null enc) (res/Err (sl/ADM-ABI-ERR-TOO-LARGE)) (res/Ok enc)))))
                  ((and (null sv) (fx>= span 1))
-                  (let ((enc (sc/encode-delta-range-body (en/tablesnap-delta-rows ts) (en/tablesnap-delta-chunks ts)
-                                                         lo hi span lim)))
+                  (let ((enc (encode-chunk-range-body ts lo span lim)))
                     (cons nil (if (null enc) (res/Err (sl/ADM-ABI-ERR-TOO-LARGE)) (res/Ok enc)))))
                  ((fx> lim 0)
                   (let* ((eff-lim (if (fx> lim cap-lim) cap-lim lim))
@@ -518,11 +489,13 @@
         ((pr/MvList pr0)
          (if (not (fx= (vec-len pr0) 2))
            (res/Err (sc/STATUS-BAD-REQUEST))
-           (let ((ci (sc/mv-as-int (vec-ref pr0 0))))
+           (let ((ci (sc/mv-int-at pr0 0)))
              (if (or (null ci) (fx< ci 0) (fx>= ci ncols))
                (res/Err (sc/STATUS-BAD-REQUEST))
-               (with-ok dv (sc/mv-to-dbval (vec-ref pr0 1))
-                 (patch-row-vals-mut (vec-set vs ci dv) ncols patches (fx+ i 1) n))))))
+               (let ((dv (sc/mv-to-dbval (vec-ref pr0 1))))
+                 (if (null dv)
+                   (res/Err (sc/STATUS-BAD-REQUEST))
+                   (patch-row-vals-mut (vec-set vs ci dv) ncols patches (fx+ i 1) n)))))))
         (_ (res/Err (sc/STATUS-BAD-REQUEST))))))
 
   ;; Apply column patches [[col-idx, mv-val], ...] to an existing DbRow values vector in O(C + P).
@@ -586,89 +559,100 @@
         (encode-groups-loop (cdr gs) (fx+ i 1)
                             (vec-set out i (pr/MvList (vec (sc/dbval-to-mv (qr/grouprow-key g)) mvs)))))))
 
-  ;; Shared VblkResult error builder for step_local (constant tag eliminates fp root reloads at 30+ error sites).
-  (def- (sl-vblk-err a) ((vc vv/VerifiedCache) (d bool) (cid (? vv/VerifiedSegId)) (code i64))
-      -> (vv/VblkResult (res/Result a i64))
-    (vv/vv-vblk-err vc d cid code ""))
+  ;; Error of a verified read or decode with status code.
+  (defmacro sl-vblk-err (vc d cid code) `(vv/vv-vblk-err ,vc ,d ,cid ,code ""))
+
+  ;; Forward the failed query read vr with its status.
+  (def- (query-fail a b) ((vr (vv/VblkResult (res/Result a qr/QryErr)))) -> (vv/VblkResult (res/Result b i64))
+    (en/vblk-fwd-err vr (match (vv/vblkresult-val vr)
+                          ((res/Err e) (sc/status-from-qry e))
+                          (_ (sc/STATUS-BAD-REQUEST)))))
 
   ;; Translate query failures using the verified metadata from the same completed read.
   (defmacro with-query (name result body)
-    `(match (vv/vblkresult-val ,result)
-       ((res/Err e#) (en/vblk-fwd-err ,result (sc/status-from-qry e#)))
-       ((res/Ok ,name) ,body)))
+    `(match (vv/vblkresult-val ,result) ((res/Ok ,name) ,body) (_ (query-fail ,result))))
 
-  ;; Decode the remaining row-query fields before invoking the verified read.
-  (defmacro with-row-query (xs failure sorts page proj body)
-    `(match (sc/mv-to-sort-keys (vec-ref ,xs 3))
-       ((res/Ok ,sorts)
-        (match (sc/mv-to-page-spec (vec-ref ,xs 4))
-          ((res/Ok ,page)
-           (match (match (vec-ref ,xs 5) ((pr/MvNull) (res/Ok nil)) (v# (sc/mv-to-i64-list v#)))
-             ((res/Ok ,proj) ,body)
-             (_ ,failure)))
-          (_ ,failure)))
-       (_ ,failure)))
+  ;; Bind the fields shared by all query specs, or evaluate bad when one does not decode.
+  (defmacro with-query-head (xs bad tid acc pred bud body)
+    `(let ((,tid (sc/mv-int-at ,xs 0)) (,acc (sc/mv-to-access-path (vec-ref ,xs 1)))
+           (,pred (sc/mv-to-pred (vec-ref ,xs 2) 1)) (,bud (sc/mv-to-qry-budget (vec-ref ,xs 6))))
+       (if (or (null ,tid) (null ,acc) (null ,pred) (null ,bud)) ,bad ,body)))
 
-  ;; Bind the shared query fields in wire order, returning a bad request at the first invalid field.
-  (defmacro with-query-prefix (xs failure tid acc pred bud body)
-    `(if (null ,tid)
-       ,failure
-         (match (sc/mv-to-access-path (vec-ref ,xs 1))
-           ((res/Ok ,acc)
-            (match (sc/mv-to-pred (vec-ref ,xs 2))
-              ((res/Ok ,pred)
-               (match (sc/mv-to-qry-budget (vec-ref ,xs 6))
-                 ((res/Ok ,bud) ,body)
-                 (_ ,failure)))
-              (_ ,failure)))
-           (_ ,failure))))
+  ;; Bind vr to the verified read of the row query xs, or evaluate bad when a field does not decode.
+  (defmacro with-row-query (vr snap sid xs vc bad body)
+    `(with-query-head ,xs ,bad tid# acc# pred# bud#
+       (let ((page# (sc/mv-to-page-spec (vec-ref ,xs 4))))
+         (match (sc/mv-to-sort-keys (vec-ref ,xs 3))
+           ((res/Ok sorts#)
+            (match (if (sc/mv-null-p (vec-ref ,xs 5)) (res/Ok nil) (sc/mv-to-i64-list (vec-ref ,xs 5)))
+              ((res/Ok proj#)
+               (if (null page#) ,bad
+                 (let ((,vr (qr/qry-exec-vcache ,snap ,sid tid# acc# pred# sorts# proj# page# bud# ,vc))) ,body)))
+              (_ ,bad)))
+           (_ ,bad)))))
 
-  ;; Execute one decoded query spec against published snapshot snap and SnapId sid threading VerifiedCache.
+  ;; Successful query: the body [handle, lsn, items, work, heap] with the cache and dirty flag of the verified read vr.
+  (def- (items-out a) ((vr (vv/VblkResult a)) (sid qr/SnapId) (items pr/Mv) (work i64) (heap i64))
+      -> (vv/VblkResult (res/Result pr/Mv i64))
+    (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil
+      (res/Ok (pr/MvList (vec (pr/MvInt (qr/snapid-handle-id sid)) (pr/MvInt (qr/snapid-lsn sid)) items
+                              (pr/MvInt work) (pr/MvInt heap))))))
+
+  ;; Execute one query spec xs against published snapshot snap and SnapId sid threading VerifiedCache. A spec that does
+  ;; not decode is a bad request and reads nothing.
   (def- exec-query-spec-vc ((snap en/DbSnap) (sid qr/SnapId) (xs (vec pr/Mv)) (vc vv/VerifiedCache))
       -> (vv/VblkResult (res/Result pr/Mv i64))
-    (cond
-      ((fx< (len (en/dbsnap-schema-fp snap)) 0) (exec-query-spec-vc snap sid xs vc))
-      ((or (fx< (vec-len xs) 8) (fx> (vec-len xs) 10)) (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST)))
-      (t
-       (let ((amode (sc/mv-as-int (vec-ref xs 7))) (tid (sc/mv-as-int (vec-ref xs 0))))
-         (if (or (null amode) (fx< amode 0) (fx> amode 2))
-           (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST))
-           (with-query-prefix xs (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST)) tid acc pred bud
-             (cond
-               ((fx= amode 0)
-                (with-row-query xs (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST)) sorts page proj
-                  (let ((vr (qr/qry-exec-vcache snap sid tid acc pred sorts proj page bud vc)))
-                    (with-query r0 vr
-                     (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil
-                       (res/Ok (pr/MvList (vec (pr/MvInt (qr/snapid-handle-id sid)) (pr/MvInt (qr/snapid-lsn sid))
-                                               (sc/dbrows-to-mv (qr/qryresult-rows r0)) (pr/MvBool (qr/qryresult-has-more r0))
-                                               (pr/MvInt (qr/qryresult-next-pk r0)) (pr/MvInt (qr/qryresult-work-charged r0))
-                                               (pr/MvInt (qr/qryresult-heap-charged r0))))))))))
-               ((and (fx= amode 1) (fx>= (vec-len xs) 9))
-                (with-input ops vc (sc/mv-to-agg-ops (vec-ref xs 8))
-                  (let ((vr (qr/qry-exec-agg-vcache snap sid tid acc pred ops bud vc)))
-                    (with-query r0 vr
-                      (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil
-                        (res/Ok (pr/MvList (vec (pr/MvInt (qr/snapid-handle-id sid)) (pr/MvInt (qr/snapid-lsn sid))
-                                                (dbval-list-row0-mv (qr/aggresult-values r0))
-                                                (pr/MvInt (qr/aggresult-work-charged r0))
-                                                (pr/MvInt (qr/aggresult-heap-charged r0))))))))))
-               ((and (fx= amode 2) (fx= (vec-len xs) 10))
-                (let ((gcol (sc/mv-as-int (vec-ref xs 9))))
-                  (if (null gcol)
-                    (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST))
-                    (with-input ops vc (sc/mv-to-agg-ops (vec-ref xs 8))
-                      (let ((vr (qr/qry-exec-group-vcache snap sid tid acc pred gcol ops bud vc)))
-                        (with-query r0 vr
-                          (let* ((gs (qr/groupresult-groups r0)) (gn (len gs))
-                                 (gmv (if (fx= gn 0) (sc/mv-list-0)
-                                        (pr/MvList (encode-groups-loop gs 0 (vec-make gn (pr/MvNull)))))))
-                            (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil
-                              (res/Ok (pr/MvList (vec (pr/MvInt (qr/snapid-handle-id sid))
-                                                      (pr/MvInt (qr/snapid-lsn sid)) gmv
-                                                      (pr/MvInt (qr/groupresult-work-charged r0))
-                                                      (pr/MvInt (qr/groupresult-heap-charged r0)))))))))))))
-               (t (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST))))))))))
+    (let* ((n (vec-len xs)) (mode (if (or (fx< n 8) (fx> n 10)) nil (sc/mv-int-at xs 7))))
+      (cond
+        ;; The never-taken self call keeps one copy of this function, so the field decoders return unboxed.
+        ((fx< (len (en/dbsnap-schema-fp snap)) 0) (exec-query-spec-vc snap sid xs vc))
+        ((and (not (null mode)) (fx= mode 0))
+         (with-row-query vr snap sid xs vc (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST))
+           (with-query r0 vr
+             (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil
+               (res/Ok (pr/MvList (vec (pr/MvInt (qr/snapid-handle-id sid)) (pr/MvInt (qr/snapid-lsn sid))
+                                       (sc/dbrows-to-mv (qr/qryresult-rows r0)) (pr/MvBool (qr/qryresult-has-more r0))
+                                       (pr/MvInt (qr/qryresult-next-pk r0)) (pr/MvInt (qr/qryresult-work-charged r0))
+                                       (pr/MvInt (qr/qryresult-heap-charged r0)))))))))
+        ((and (not (null mode)) (or (and (fx= mode 1) (fx>= n 9)) (and (fx= mode 2) (fx= n 10))))
+         (with-query-head xs (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST)) tid acc pred bud
+           (let ((gcol (if (fx= mode 2) (sc/mv-int-at xs 9) 0)))
+             (match (sc/mv-to-agg-ops (vec-ref xs 8))
+               ((res/Ok ops)
+                (cond
+                  ((null gcol) (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST)))
+                  ((fx= mode 1)
+                   (let ((vr (qr/qry-exec-agg-vcache snap sid tid acc pred ops bud vc)))
+                     (with-query r0 vr
+                       (items-out vr sid (dbval-list-row0-mv (qr/aggresult-values r0))
+                                  (qr/aggresult-work-charged r0) (qr/aggresult-heap-charged r0)))))
+                  (t
+                   (let ((vr (qr/qry-exec-group-vcache snap sid tid acc pred gcol ops bud vc)))
+                     (with-query r0 vr
+                       (let* ((gs (qr/groupresult-groups r0)) (gn (len gs))
+                              (gmv (if (fx= gn 0) (sc/mv-list-0)
+                                     (pr/MvList (encode-groups-loop gs 0 (vec-make gn (pr/MvNull)))))))
+                         (items-out vr sid gmv (qr/groupresult-work-charged r0)
+                                    (qr/groupresult-heap-charged r0))))))))
+               (_ (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST)))))))
+        (t (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST))))))
+
+  ;; Bind xs to the list of the query spec mv, or fail on st when it is no list or its table is quarantined.
+  (defmacro with-spec (xs st mv body)
+    `(let ((,xs (sc/mv-as-list ,mv)))
+       (if (null ,xs)
+         (ss/core-fail-code ,st (sc/STATUS-BAD-REQUEST))
+         (let ((tid# (if (fx>= (vec-len ,xs) 1) (sc/mv-int-at ,xs 0) nil)))
+           (if (and (not (null tid#)) (ss/core-state-table-quarantined-p ,st tid#))
+             (ss/core-fail-code ,st (sc/STATUS-CORRUPT))
+             ,body)))))
+
+  ;; Run the query spec q of a subscription on the published snapshot of st.
+  (def- (run-live-spec r m) ((st (ss/CoreState r m)) (eng en/Engine) (q (vec pr/Mv)))
+      -> (vv/VblkResult (res/Result pr/Mv i64))
+    (exec-query-spec-vc (en/engine-pub-snap eng)
+                        (qr/make-snapid (ss/corestate-handle-id st) (en/engine-published-lsn eng)) q
+                        (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
 
   ;; Encode only what the app can see, for change detection: a row page (rows, has-more, next key), or values or groups.
   ;; The handle, LSN, work and heap of the envelope can differ between two checks of the same result. A row envelope has
@@ -686,107 +670,81 @@
 
   ;; OP-QUERY body: query spec list. Threads VerifiedCache and enforces degraded quarantine on target table.
   (def (handle-query r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
-    (let ((eng (ss/corestate-eng st)))
-      (if (or (not (ss/phase-readable-p (ss/corestate-phase st))) (null eng))
+    (let ((eng (readable-eng st)))
+      (if (null eng)
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
-        (let ((xs (sc/mv-as-list body)))
-          (if (null xs)
-            (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (let ((qtid (if (fx>= (vec-len xs) 1) (sc/mv-as-int (vec-ref xs 0)) nil)))
-              (if (and (not (null qtid)) (ss/core-state-table-quarantined-p st qtid))
-                (ss/core-fail-code st (sc/STATUS-CORRUPT))
-                (let ((sid (qr/make-snapid (ss/corestate-handle-id st) (en/engine-published-lsn eng)))
-                      (vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
-                  (if (and (fx>= (vec-len xs) 8) (fx<= (vec-len xs) 10)
-                           (let ((am (sc/mv-as-int (vec-ref xs 7)))) (and (not (null am)) (fx= am 0))))
-                    (with-query-prefix xs (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)) qtid acc pred bud
-                      (with-row-query xs (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)) sorts page proj
-                        (let* ((vr (qr/qry-exec-vcache (en/engine-pub-snap eng) sid qtid acc pred sorts proj page bud vc))
-                               (st1 (ss/core-commit-vr st vr)))
-                          (match (vv/vblkresult-val vr)
-                            ((res/Err e) (ss/core-fail-code st1 (sc/status-from-qry e)))
-                            ((res/Ok rows) (ss/core-make-out st1 (sc/encode-query-rows-ok-resp sid rows) nil))))))
-                    (let* ((vr (exec-query-spec-vc (en/engine-pub-snap eng) sid xs vc))
-                           (st1 (ss/core-commit-vr st vr)))
-                      (with-status mv st1 (vv/vblkresult-val vr)
-                        (ss/core-ok-out st1 mv))))))))))))
+        (with-spec q st body
+          (let ((sid (qr/make-snapid (ss/corestate-handle-id st) (en/engine-published-lsn eng)))
+                (snap (en/engine-pub-snap eng)) (vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
+            (if (and (fx>= (vec-len q) 8) (fx<= (vec-len q) 10)
+                     (let ((mode (sc/mv-int-at q 7))) (and (not (null mode)) (fx= mode 0))))
+              (with-row-query vr snap sid q vc (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+                (let ((st1 (ss/core-commit-vr st vr)))
+                  (match (vv/vblkresult-val vr)
+                    ((res/Ok rows) (ss/core-make-out st1 (sc/encode-query-rows-ok-resp sid rows) nil))
+                    ((res/Err e) (ss/core-fail-code st1 (sc/status-from-qry e))))))
+              (let* ((vr (exec-query-spec-vc snap sid q vc)) (st1 (ss/core-commit-vr st vr)))
+                (with-status mv st1 (vv/vblkresult-val vr) (ss/core-ok-out st1 mv)))))))))
 
   ;; OP-SUBSCRIBE body: [target-tids, target-structs, query-spec] (enforces quarantine on target segment).
   (def (handle-subscribe r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
-    (let ((eng (ss/corestate-eng st)))
-      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
-        (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
-        (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (not (fx= (vec-len xs) 3)))
-            (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (let ((qspec (sc/mv-as-list (vec-ref xs 2))))
-              (if (null qspec)
-                (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-                (let ((qtid (if (fx>= (vec-len qspec) 1) (sc/mv-as-int (vec-ref qspec 0)) nil)))
-                  (if (and (not (null qtid)) (ss/core-state-table-quarantined-p st qtid))
-                    (ss/core-fail-code st (sc/STATUS-CORRUPT))
-                    (with-status tids st (sc/mv-to-i64-list (vec-ref xs 0))
-                      (with-status structs st (sc/mv-to-i64-list (vec-ref xs 1))
-                        (let* ((lsn (en/engine-published-lsn eng))
-                               (sid (qr/make-snapid (ss/corestate-handle-id st) lsn))
-                               (vr (exec-query-spec-vc (en/engine-pub-snap eng) sid qspec
-                                                       (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
-                               (st0 (ss/core-commit-vr st vr)))
-                          (with-status init-mv st0 (vv/vblkresult-val vr)
-                            (let ((enc (live-visible-bytes init-mv)))
-                              (with-live sr st0 (lv/live-subscribe (ss/corestate-live st0) tids structs lsn enc)
-                                (let* ((sub-id (lv/subresult-id sr))
-                                       (st1 (ss/core-state-with-live st0 (lv/subresult-registry sr)
-                                                                     (put (ss/corestate-sub-specs st0) sub-id
-                                                                          (vec-ref xs 2)))))
-                                  (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt sub-id) (pr/MvInt lsn)
-                                                                      init-mv)))))))))))))))))))
+    (let ((eng (ready-eng st)) (xs (sc/mv-as-list body)))
+      (cond
+        ((null eng) (ss/core-fail-code st (sc/STATUS-NOT-OPEN)))
+        ((or (null xs) (not (fx= (vec-len xs) 3))) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
+        (t
+         (with-spec q st (vec-ref xs 2)
+           (with-status tids st (sc/mv-to-i64-list (vec-ref xs 0))
+             (with-status structs st (sc/mv-to-i64-list (vec-ref xs 1))
+               (let* ((lsn (en/engine-published-lsn eng)) (vr (run-live-spec st eng q)) (st0 (ss/core-commit-vr st vr)))
+                 (with-status mv st0 (vv/vblkresult-val vr)
+                   (with-live sr st0 (lv/live-subscribe (ss/corestate-live st0) tids structs lsn (live-visible-bytes mv))
+                     (let ((sub-id (lv/subresult-id sr)))
+                       (ss/core-ok-out (ss/core-state-with-live st0 (lv/subresult-registry sr)
+                                                                (put (ss/corestate-sub-specs st0) sub-id (vec-ref xs 2)))
+                                       (pr/MvList (vec (pr/MvInt sub-id) (pr/MvInt lsn) mv))))))))))))))
+
+  ;; Reply [true] on st.
+  (def- (true-out r m) ((st (ss/CoreState r m))) -> (ss/StepOut (ss/CoreState r m))
+    (ss/core-ok-out st (pr/MvList (vec (pr/MvBool t)))))
+
+  ;; Adopt the engine that r carries and reply [true], or fail with its error.
+  (defmacro engine-true (st r) `(with-engine eng1# ,st ,r (true-out (ss/core-state-with-eng ,st eng1#))))
 
   ;; OP-UNSUBSCRIBE body: [sub-id].
   (def (handle-unsubscribe r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
-    (let ((xs (sc/mv-as-list body)))
-      (if (or (null xs) (not (fx= (vec-len xs) 1)))
+    (let ((sub-id (sc/mv-only-int body)))
+      (if (null sub-id)
         (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-        (let ((sub-id (sc/mv-as-int (vec-ref xs 0))))
-          (if (null sub-id)
-            (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (with-live reg1 st (lv/live-unsubscribe (ss/corestate-live st) sub-id)
-              (ss/core-ok-out (ss/core-state-with-live st reg1 (del (ss/corestate-sub-specs st) sub-id))
-                              (pr/MvList (vec (pr/MvBool t))))))))))
+        (with-live reg1 st (lv/live-unsubscribe (ss/corestate-live st) sub-id)
+          (true-out (ss/core-state-with-live st reg1 (del (ss/corestate-sub-specs st) sub-id)))))))
 
   ;; OP-SUBSCRIPTION-RESULT body: [sub-id].
   (def (handle-sub-result r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
-    (let ((eng (ss/corestate-eng st)))
-      (if (or (not (ss/phase-readable-p (ss/corestate-phase st))) (null eng))
-        (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
-        (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (not (fx= (vec-len xs) 1)))
-            (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (let ((sub-id (sc/mv-as-int (vec-ref xs 0))))
-              (if (or (null sub-id) (not (has (ss/corestate-sub-specs st) sub-id)))
-                (ss/core-fail-code st (sc/status-from-live (lv/LiveNotFound)))
-                (let* ((lsn (en/engine-published-lsn eng))
-                       (sid (qr/make-snapid (ss/corestate-handle-id st) lsn))
-                       (qspec (sc/mv-as-list (get (ss/corestate-sub-specs st) sub-id))))
-                  (if (null qspec)
-                    (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-                    (let ((qtid (if (fx>= (vec-len qspec) 1) (sc/mv-as-int (vec-ref qspec 0)) nil)))
-                      (if (and (not (null qtid)) (ss/core-state-table-quarantined-p st qtid))
-                        (ss/core-fail-code st (sc/STATUS-CORRUPT))
-                        (let* ((vr (exec-query-spec-vc (en/engine-pub-snap eng) sid qspec
-                                                       (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
-                               (st0 (ss/core-commit-vr st vr)))
-                          (with-status res-mv st0 (vv/vblkresult-val vr)
-                            (let ((enc (live-visible-bytes res-mv)))
-                              (with-live rr st0 (lv/live-reeval-check (ss/corestate-live st0) sub-id lsn enc)
-                                (let ((st1 (ss/core-state-with-live st0 (lv/reevalresult-registry rr)
-                                                                    (ss/corestate-sub-specs st0))))
-                                  (if (lv/reevalresult-changed rr)
-                                    (with-live reg2 st1 (lv/live-deliver (ss/corestate-live st1) sub-id lsn enc)
-                                      (ss/core-ok-out (ss/core-state-with-live st1 reg2 (ss/corestate-sub-specs st1))
-                                                      (pr/MvList (vec (pr/MvBool t) (pr/MvInt lsn) res-mv))))
-                                    (ss/core-ok-out st1
-                                      (pr/MvList (vec (pr/MvBool nil) (pr/MvInt lsn) res-mv))))))))))))))))))))
+    (let ((eng (readable-eng st)) (sub-id (sc/mv-only-int body)))
+      (cond
+        ((null eng) (ss/core-fail-code st (sc/STATUS-NOT-OPEN)))
+        ;; A body that is not a list of one field is malformed; one whose field is not a number names no subscription.
+        ((null sub-id)
+         (let ((xs (sc/mv-as-list body)))
+           (ss/core-fail-code st (if (or (null xs) (not (fx= (vec-len xs) 1))) (sc/STATUS-BAD-REQUEST)
+                                   (sc/status-from-live (lv/LiveNotFound))))))
+        ((not (has (ss/corestate-sub-specs st) sub-id))
+         (ss/core-fail-code st (sc/status-from-live (lv/LiveNotFound))))
+        (t
+         (with-spec q st (get (ss/corestate-sub-specs st) sub-id)
+           (let* ((lsn (en/engine-published-lsn eng)) (vr (run-live-spec st eng q)) (st0 (ss/core-commit-vr st vr)))
+             (with-status mv st0 (vv/vblkresult-val vr)
+               (let* ((enc (live-visible-bytes mv)) (specs (ss/corestate-sub-specs st0)))
+                 (match (lv/live-reeval-check (ss/corestate-live st0) sub-id lsn enc)
+                   ((res/Err e) (ss/core-fail-code st0 (sc/status-from-live e)))
+                   ((res/Ok rr)
+                    (let* ((reg1 (lv/reevalresult-registry rr)) (st1 (ss/core-state-with-live st0 reg1 specs)))
+                      (if (not (lv/reevalresult-changed rr))
+                        (ss/core-ok-out st1 (pr/MvList (vec (pr/MvBool nil) (pr/MvInt lsn) mv)))
+                        (with-live reg2 st1 (lv/live-deliver reg1 sub-id lsn enc)
+                          (ss/core-ok-out (ss/core-state-with-live st1 reg2 specs)
+                                          (pr/MvList (vec (pr/MvBool t) (pr/MvInt lsn) mv))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Shared Persistence & Maintenance Handlers (OP-PERSIST-FAILED, OP-WRITTEN, OP-MANIFEST-*, MAINTAIN 2..7)
@@ -804,11 +762,10 @@
 
   ;; OP-WRITTEN body: null or empty list. Marks active checkpoint segment chunks written.
   (def (handle-written r m) ((st (ss/CoreState r m))) -> (ss/StepOut (ss/CoreState r m))
-    (let ((eng (ss/corestate-eng st)))
-      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+    (let ((eng (ready-eng st)))
+      (if (null eng)
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
-        (with-engine eng1 st (en/eng-ckpt-seg-written eng)
-          (ss/core-ok-out (ss/core-state-with-eng st eng1) (pr/MvList (vec (pr/MvBool t))))))))
+        (engine-true st (en/eng-ckpt-seg-written eng)))))
 
   ;; OP-MANIFEST-PUBLISHED / OP-MANIFEST-FAILED body: [gen].
   ;; Also completes PHASE-OPEN-FINISHING -> PHASE-READY when open-end manifest publishes (section 6.8).
@@ -818,10 +775,7 @@
           (ph (ss/corestate-phase st)))
       (if (or (null eng) (and (not (fx= ph (ss/PHASE-READY))) (not (fx= ph (ss/PHASE-OPEN-FINISHING)))))
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
-        (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (not (fx= (vec-len xs) 1)))
-            (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (let ((gen (sc/mv-as-int (vec-ref xs 0))))
+            (let ((gen (sc/mv-only-int body)))
               (cond
                 ((null gen) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
                 ((fx= ph (ss/PHASE-OPEN-FINISHING))
@@ -864,7 +818,7 @@
                    (ss/core-make-out (ss/core-state-poison st (en/manifestfailresult-engine mr))
                                      (sc/mv-ok-resp (pr/MvList (vec (sc/str-list-to-mv
                                                                       (en/manifestfailresult-obsolete-files mr)))))
-                                     t))))))))))
+                                     t))))))))
 
   ;; OP-CHECKPOINT-READ-CHUNK body: [seg-name, off, max-len] -> [chunk-bytes, total-len, done-bool].
   ;; Streams <= 1 MiB chunks of an active checkpoint output segment without hitting the 4 MiB ADMR cap.
@@ -875,8 +829,8 @@
         (let ((xs (sc/mv-as-list body)))
           (if (or (null xs) (not (fx= (vec-len xs) 3)))
             (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (let ((nm (sc/mv-as-str (vec-ref xs 0))) (off (sc/mv-as-int (vec-ref xs 1)))
-                  (mlen (sc/mv-as-int (vec-ref xs 2)))
+            (let ((nm (sc/mv-as-str (vec-ref xs 0))) (off (sc/mv-int-at xs 1))
+                  (mlen (sc/mv-int-at xs 2))
                   (outs (ss/r2extstate-ckpt-out-segs r2)))
               (cond
                 ((or (null nm) (null off) (null mlen) (fx< off 0) (fx< mlen 1) (fx> mlen 1048576) (not (has outs nm)))
@@ -925,7 +879,7 @@
       ((and (fx= act 2) (fx= (vec-len xs) 3))
        (if (ss/core-state-quarantined-p st)
          (ss/core-fail-code st (sc/STATUS-CORRUPT))
-         (let ((nseq (sc/mv-as-int (vec-ref xs 1))) (nsalt (sc/mv-as-bytes (vec-ref xs 2))))
+         (let ((nseq (sc/mv-int-at xs 1)) (nsalt (sc/mv-as-bytes (vec-ref xs 2))))
            (if (or (null nseq) (null nsalt))
              (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
              (with-engine rr st (en/eng-rotate-start eng nseq nsalt)
@@ -951,17 +905,15 @@
                                             r2-clr)))
            (ss/core-ok-out st1 (pr/MvList (vec (sc/str-list-to-mv obs1)))))))
       ((and (fx= act 4) (fx= (vec-len xs) 2))
-       (let ((sb (sc/mv-as-int (vec-ref xs 1))))
+       (let ((sb (sc/mv-int-at xs 1)))
          (if (null sb)
            (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-           (with-engine eng1 st (en/eng-on-abandoned-step-done eng sb)
-             (ss/core-ok-out (ss/core-state-with-eng st eng1) (pr/MvList (vec (pr/MvBool t))))))))
+           (engine-true st (en/eng-on-abandoned-step-done eng sb)))))
       ((and (fx= act 5) (fx= (vec-len xs) 3))
-       (let ((db (sc/mv-as-int (vec-ref xs 1))) (more (sc/mv-as-bool-tag (vec-ref xs 2))))
+       (let ((db (sc/mv-int-at xs 1)) (more (sc/mv-as-bool-tag (vec-ref xs 2))))
          (if (or (null db) (fx< more 0))
            (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-           (with-engine eng1 st (en/eng-on-obsolete-deleted eng db (fx= more 1))
-             (ss/core-ok-out (ss/core-state-with-eng st eng1) (pr/MvList (vec (pr/MvBool t))))))))
+           (engine-true st (en/eng-on-obsolete-deleted eng db (fx= more 1))))))
       ((fx= act 6)
        (with-live reg1 st (lv/live-begin-close (ss/corestate-live st))
          (ss/core-ok-out (ss/core-state-with-live st reg1 (ss/corestate-sub-specs st))
@@ -983,7 +935,7 @@
          ((ss/r2extstate-ckpt-active (ss/corestate-r2 st))
           (ss/core-fail-code st (sc/STATUS-BUSY)))
          (t
-          (let ((fmt (sc/mv-as-int (vec-ref xs 1))) (fb (sc/mv-as-int (vec-ref xs 2))))
+          (let ((fmt (sc/mv-int-at xs 1)) (fb (sc/mv-int-at xs 2)))
             (if (or (null fmt) (null fb))
               (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
               (match (en/eng-set-seg-format eng fmt fb)
@@ -1022,69 +974,51 @@
       -> (vv/VblkResult (res/Result (pair (pair (list cd/WriteOp) (list i64)) (list i64)) i64))
     (if (fx>= i n)
       (vv/make-vblkresult vc dirty nil (res/Ok (cons (cons (reverse acc) (reverse tids)) (reverse pidxs))))
-      (let ((opv (sc/mv-as-list (vec-ref xs i))))
-        (if (or (null opv) (fx< (vec-len opv) 3))
+      (let* ((opv (sc/mv-as-list (vec-ref xs i))) (m (if (null opv) 0 (vec-len opv))))
+        (if (or (null opv) (fx< m 3))
           (sl-vblk-err vc dirty nil (sc/STATUS-BAD-REQUEST))
-          (let ((kind (sc/mv-as-int (vec-ref opv 0))) (tid (sc/mv-as-int (vec-ref opv 1))))
-            (if (or (null kind) (null tid))
-              (sl-vblk-err vc dirty nil (sc/STATUS-BAD-REQUEST))
-              (let ((step
-                 (cond
-                   ((and (or (fx= kind 1) (fx= kind 2)) (fx= (vec-len opv) 3))
-                    (match (sc/mv-to-dbrow (vec-ref opv 2))
-                      ((res/Err e) (sl-vblk-err vc dirty nil e))
-                      ((res/Ok row)
-                       (let ((pk (dbt/dbrow-pk row)))
-                         (if (fx= kind 1)
-                           (let* ((lr (lookup-staged-row-vcache eng ov tid pk vc))
-                                  (vc1 (vv/vblkresult-vcache lr)) (d1 (or dirty (vv/vblkresult-dirty lr))))
-                             (match (vv/vblkresult-val lr)
-                               ((res/Err e) (sl-vblk-err vc1 d1 (vv/vblkresult-corrupt-id lr) e))
-                               ((res/Ok cur)
-                                (if (not (null cur))
-                                  (sl-vblk-err vc1 d1 nil (sc/STATUS-DUPLICATE-KEY))
-                                  (vv/make-vblkresult vc1 d1 nil (res/Ok (cons (put-overlay ov tid pk row) (cons (cd/OpPut tid row) pidxs))))))))
-                           (let ((ov1 (put-overlay-checked eng ov tid pk row)))
-                             (if (null ov1)
-                               (sl-vblk-err vc dirty nil (sc/status-from-eng (en/EngNotFound)))
-                               (vv/make-vblkresult vc dirty nil (res/Ok (cons ov1 (cons (cd/OpPut tid row) pidxs)))))))))))
-                   ((and (fx= kind 3) (fx= (vec-len opv) 4))
-                    (let ((pk (sc/mv-as-int (vec-ref opv 2))) (ps (sc/mv-as-list (vec-ref opv 3))))
-                      (if (or (null pk) (null ps))
-                        (sl-vblk-err vc dirty nil (sc/STATUS-BAD-REQUEST))
-                        (let* ((lr (lookup-staged-row-vcache eng ov tid pk vc))
-                               (vc1 (vv/vblkresult-vcache lr)) (d1 (or dirty (vv/vblkresult-dirty lr))))
-                          (match (vv/vblkresult-val lr)
-                            ((res/Err e) (sl-vblk-err vc1 d1 (vv/vblkresult-corrupt-id lr) e))
-                            ((res/Ok cur)
-                             (if (null cur)
-                               (sl-vblk-err vc1 d1 nil (sc/STATUS-NOT-FOUND))
-                               (match (patch-row-vals (dbt/dbrow-vals cur) ps 0 (vec-len ps))
-                                 ((res/Err e) (sl-vblk-err vc1 d1 nil e))
-                                 ((res/Ok nvs)
-                                  (let ((nrow (dbt/make-dbrow pk nvs)))
-                                    (vv/make-vblkresult vc1 d1 nil
-                                      (res/Ok (cons (put-overlay ov tid pk nrow) (cons (cd/OpPut tid nrow) (cons i pidxs)))))))))))))))
-                   ((and (fx= kind 4) (fx= (vec-len opv) 3))
-                    (let ((pk (sc/mv-as-int (vec-ref opv 2))))
-                      (if (null pk)
-                        (sl-vblk-err vc dirty nil (sc/STATUS-BAD-REQUEST))
-                        (let* ((lr (lookup-staged-row-vcache eng ov tid pk vc))
-                               (vc1 (vv/vblkresult-vcache lr)) (d1 (or dirty (vv/vblkresult-dirty lr))))
-                          (match (vv/vblkresult-val lr)
-                            ((res/Err e) (sl-vblk-err vc1 d1 (vv/vblkresult-corrupt-id lr) e))
-                            ((res/Ok cur)
-                             (if (null cur)
-                               (sl-vblk-err vc1 d1 nil (sc/STATUS-NOT-FOUND))
-                               (vv/make-vblkresult vc1 d1 nil
-                                 (res/Ok (cons (put-overlay ov tid pk nil) (cons (cd/OpDel tid pk) pidxs)))))))))))
-                   (t (sl-vblk-err vc dirty nil (sc/STATUS-BAD-REQUEST))))))
-            (match (vv/vblkresult-val step)
-              ((res/Err e) (sl-vblk-err (vv/vblkresult-vcache step) (vv/vblkresult-dirty step) (vv/vblkresult-corrupt-id step) e))
-              ((res/Ok pr)
-               (decode-local-ops eng (car pr) xs (fx+ i 1) n (cons (car (cdr pr)) acc)
-                                 (cons-local-tid-dedup tid tids) (cdr (cdr pr))
-                                 (vv/vblkresult-vcache step) (vv/vblkresult-dirty step)))))))))))
+          (let* ((kind (sc/mv-int-at opv 0)) (tid (sc/mv-int-at opv 1)) (k (if (null kind) 0 kind))
+                 (row (if (and (fx>= k 1) (fx<= k 2) (fx= m 3))
+                        (match (sc/mv-to-dbrow (vec-ref opv 2)) ((res/Ok r) r) (_ nil))
+                        nil))
+                 (pk (cond ((not (null row)) (dbt/dbrow-pk row))
+                           ((or (and (fx= k 3) (fx= m 4)) (and (fx= k 4) (fx= m 3))) (sc/mv-int-at opv 2))
+                           (t nil)))
+                 (ps (if (and (fx= k 3) (fx= m 4)) (sc/mv-as-list (vec-ref opv 3)) nil)))
+            (cond
+              ((or (null tid) (null pk) (and (fx= k 3) (null ps)))
+               (sl-vblk-err vc dirty nil (sc/STATUS-BAD-REQUEST)))
+              ((fx= k 2)
+               (let ((ov1 (put-overlay-checked eng ov tid pk row)))
+                 (if (or (null ov1) (null row))
+                   (sl-vblk-err vc dirty nil (sc/status-from-eng (en/EngNotFound)))
+                   (decode-local-ops eng ov1 xs (fx+ i 1) n (cons (cd/OpPut tid row) acc)
+                                     (cons-local-tid-dedup tid tids) pidxs vc dirty))))
+              (t
+               ;; The other kinds depend on whether the row exists now.
+               (let* ((lr (lookup-staged-row-vcache eng ov tid pk vc)) (vc1 (vv/vblkresult-vcache lr))
+                      (d1 (or dirty (vv/vblkresult-dirty lr))))
+                 (match (vv/vblkresult-val lr)
+                   ((res/Err e) (sl-vblk-err vc1 d1 (vv/vblkresult-corrupt-id lr) e))
+                   ((res/Ok cur)
+                    (cond
+                      ((not (null row))
+                       (if (not (null cur))
+                         (sl-vblk-err vc1 d1 nil (sc/STATUS-DUPLICATE-KEY))
+                         (decode-local-ops eng (put-overlay ov tid pk row) xs (fx+ i 1) n (cons (cd/OpPut tid row) acc)
+                                           (cons-local-tid-dedup tid tids) pidxs vc1 d1)))
+                      ((null cur) (sl-vblk-err vc1 d1 nil (sc/STATUS-NOT-FOUND)))
+                      ((null ps)
+                       (decode-local-ops eng (put-overlay ov tid pk nil) xs (fx+ i 1) n (cons (cd/OpDel tid pk) acc)
+                                         (cons-local-tid-dedup tid tids) pidxs vc1 d1))
+                      (t
+                       (match (patch-row-vals (dbt/dbrow-vals cur) ps 0 (vec-len ps))
+                         ((res/Err e) (sl-vblk-err vc1 d1 nil e))
+                         ((res/Ok nvs)
+                          (let ((nrow (dbt/make-dbrow pk nvs)))
+                            (decode-local-ops eng (put-overlay ov tid pk nrow) xs (fx+ i 1) n
+                                              (cons (cd/OpPut tid nrow) acc) (cons-local-tid-dedup tid tids)
+                                              (cons i pidxs) vc1 d1))))))))))))))))
 
   ;; Give eng the cache that the verified read vr recorded, reusing eng when it already holds that cache.
   (def- (engine-at-cache a) ((eng en/Engine) (vr (vv/VblkResult a))) -> en/Engine
@@ -1111,8 +1045,8 @@
          (let ((xs (sc/mv-as-list body)))
            (if (or (null xs) (fx< (vec-len xs) 2) (fx> (vec-len xs) 3))
              (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-             (let ((ops-v (sc/mv-as-list (vec-ref xs 0))) (free-b (sc/mv-as-int (vec-ref xs 1)))
-                   (pt (if (fx= (vec-len xs) 3) (sc/mv-as-int (vec-ref xs 2)) 0)))
+             (let ((ops-v (sc/mv-as-list (vec-ref xs 0))) (free-b (sc/mv-int-at xs 1))
+                   (pt (if (fx= (vec-len xs) 3) (sc/mv-int-at xs 2) 0)))
                (if (or (null ops-v) (null free-b) (null pt) (fx< pt 0)
                        (fx= (vec-len ops-v) 0) (fx> (vec-len ops-v) (val/MAX-WRITE-BATCH-ROWS)))
                  (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
@@ -1171,30 +1105,27 @@
                                     (fin-fn (fn ((ss/CoreState r m) en/Engine i64) (ss/StepOut (ss/CoreState r m))))
                                     (core? bool))
       -> (ss/StepOut (ss/CoreState r m))
-    (let ((eng (ss/corestate-eng st)))
-      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+    (let ((eng (ready-eng st)))
+      (if (null eng)
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
-        (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (not (fx= (vec-len xs) 1))) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (let ((lsn (sc/mv-as-int (vec-ref xs 0))))
-              (if (null lsn) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-                (with-engine eng1 st (en/eng-on-append-ok eng lsn)
-                  (let ((pfl (ss/corestate-pending-flush-lsn st)))
-                    (if (and (fx> pfl 0) (if core? (fx>= lsn pfl) (fx<= pfl (en/engine-published-lsn eng1))))
-                      (with-engine eng2 st (en/eng-on-flush-ok eng1 pfl)
-                        (funcall fin-fn st eng2 0))
-                      (funcall fin-fn st eng1 pfl)))))))))))
+        (let ((lsn (sc/mv-only-int body)))
+          (if (null lsn)
+            (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+            (with-engine eng1 st (en/eng-on-append-ok eng lsn)
+              (let ((pfl (ss/corestate-pending-flush-lsn st)))
+                (if (and (fx> pfl 0) (if core? (fx>= lsn pfl) (fx<= pfl (en/engine-published-lsn eng1))))
+                  (with-engine eng2 st (en/eng-on-flush-ok eng1 pfl)
+                    (funcall fin-fn st eng2 0))
+                  (funcall fin-fn st eng1 pfl)))))))))
 
   ;; Shared polymorphic OP-FLUSHED handler holding early flushes before OP-PERSISTED and delegating to fin-fn.
   (def (handle-flushed-with r m) ((st (ss/CoreState r m)) (body pr/Mv)
                                   (fin-fn (fn ((ss/CoreState r m) en/Engine i64) (ss/StepOut (ss/CoreState r m)))))
       -> (ss/StepOut (ss/CoreState r m))
-    (let ((eng (ss/corestate-eng st)))
-      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+    (let ((eng (ready-eng st)))
+      (if (null eng)
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
-        (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (not (fx= (vec-len xs) 1))) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (let ((lsn (sc/mv-as-int (vec-ref xs 0))))
+            (let ((lsn (sc/mv-only-int body)))
               (if (or (null lsn) (fx< lsn 1) (fx>= lsn (en/engine-next-lsn eng)))
                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                 (match (en/eng-on-flush-ok eng lsn)
@@ -1209,7 +1140,7 @@
                        (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt (en/engine-published-lsn eng))
                                                            (pr/MvInt (en/engine-durable-frontier eng))
                                                            (sc/i64-list-to-mv (lv/live-dirty-ids (ss/corestate-live st)))))))
-                     (ss/core-eng-fail st ee)))))))))))
+                     (ss/core-eng-fail st ee)))))))))
 
   ;; Shared ADMR encoder for OP-MAINTAIN action 1 (checkpoint start, 7- or 9-elem body with inline-fit check).
   (def (finish-ckpt-start-resp r m) ((st-c (ss/CoreState r m)) (st1 (ss/CoreState r m)) (cr en/CkptStartResult)
@@ -1218,17 +1149,14 @@
            (nln (en/ckptstartresult-new-log-name cr)) (nlh (en/ckptstartresult-new-log-header cr))
            (fits (and (fx<= (len sb) 3145728) (fx<= (len rbs) 3145728)
                       (fx<= (fx+ (fx+ (len sb) (len rbs)) (fx+ (len mb) 4096)) (pr/ADMR-MAX-BYTES))))
-           (ib (if fits sb "")) (ir (if fits rbs ""))
-           (ts (en/ckptstartresult-target-slot cr)) (mg (en/ckptstartresult-manifest-gen cr))
-           (resp-body (if (equal nln "")
-                        (pr/MvList (vec (pr/MvStr sn) (pr/MvBytes ib) (pr/MvInt ts) (pr/MvInt mg)
-                                        (pr/MvBytes mb) (pr/MvStr rnm) (pr/MvBytes ir)))
-                        (pr/MvList (vec (pr/MvStr sn) (pr/MvBytes ib) (pr/MvInt ts) (pr/MvInt mg)
-                                        (pr/MvBytes mb) (pr/MvStr rnm) (pr/MvBytes ir)
-                                        (pr/MvStr nln) (pr/MvBytes nlh))))))
+           (a (pr/MvStr sn)) (b (pr/MvBytes (if fits sb ""))) (c (pr/MvInt (en/ckptstartresult-target-slot cr)))
+           (d (pr/MvInt (en/ckptstartresult-manifest-gen cr))) (e (pr/MvBytes mb)) (f (pr/MvStr rnm))
+           (g (pr/MvBytes (if fits rbs "")))
+           (resp-body (pr/MvList (if (equal nln "") (vec a b c d e f g)
+                                   (vec a b c d e f g (pr/MvStr nln) (pr/MvBytes nlh))))))
       (match (pr/admr-encode (sc/STATUS-OK) resp-body)
-        ((res/Err _) (ss/core-eng-fail st-c (en/EngAdmitCapacityExceeded)))
-        ((res/Ok enc) (ss/core-make-out st1 enc (fx= (ss/corestate-phase st1) (ss/PHASE-POISONED)))))))
+        ((res/Ok enc) (ss/core-make-out st1 enc (fx= (ss/corestate-phase st1) (ss/PHASE-POISONED))))
+        (_ (ss/core-eng-fail st-c (en/EngAdmitCapacityExceeded))))))
 
   ;; Local OP-PERSISTED handler.
   (def- handle-local-persisted ((st LocalState) (body pr/Mv)) -> LocalStepOut
@@ -1244,15 +1172,15 @@
       (if (or (not (ss/phase-readable-p (ss/corestate-phase st))) (null eng))
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
         (let* ((xs (sc/mv-as-list body))
-               (act (if (and (not (null xs)) (fx>= (vec-len xs) 1)) (sc/mv-as-int (vec-ref xs 0)) nil)))
+               (act (if (and (not (null xs)) (fx>= (vec-len xs) 1)) (sc/mv-int-at xs 0) nil)))
           (cond
             ((or (null xs) (null act)) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
             ((and (fx= act 1) (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))))
              (ss/core-fail-code st (sc/STATUS-NOT-OPEN)))
             ((and (fx= act 1) (or (fx= (vec-len xs) 3) (fx= (vec-len xs) 4) (fx= (vec-len xs) 6)))
-             (let ((cid (sc/mv-as-int (vec-ref xs 1))) (fb (sc/mv-as-int (vec-ref xs 2)))
-                   (fmt-ov (if (fx>= (vec-len xs) 4) (sc/mv-as-int (vec-ref xs 3)) 0))
-                   (rseq (if (fx= (vec-len xs) 6) (sc/mv-as-int (vec-ref xs 4)) 0))
+             (let ((cid (sc/mv-int-at xs 1)) (fb (sc/mv-int-at xs 2))
+                   (fmt-ov (if (fx>= (vec-len xs) 4) (sc/mv-int-at xs 3) 0))
+                   (rseq (if (fx= (vec-len xs) 6) (sc/mv-int-at xs 4) 0))
                    (rsalt (if (fx= (vec-len xs) 6) (sc/mv-as-bytes (vec-ref xs 5)) "")))
                (cond
                  ((ss/core-state-quarantined-p st) (ss/core-fail-code st (sc/STATUS-CORRUPT)))
@@ -1266,9 +1194,7 @@
                  (t
                   (let* ((cvr (en/eng-ckpt-start-v2-vcache-rot eng cid fb fmt-ov rseq rsalt))
                          (st-c (ss/core-commit-vr st cvr)))
-                    (match (vv/vblkresult-val cvr)
-                      ((res/Err ee) (ss/core-eng-fail st-c ee))
-                      ((res/Ok cr)
+                    (with-engine cr st-c (vv/vblkresult-val cvr)
                        (with-status mb
                            st-c (ss/patch-manifest-ckpt (en/ckptstartresult-manifest-bytes cr)
                                                    (ss/corestate-active-structs st-c) nil)
@@ -1278,7 +1204,7 @@
                                                             (en/ckptstartresult-seg-bytes cr))
                                                        (en/engine-vcache eng1)))
                                 (st1 (ss/core-state-with-r2 (ss/core-state-with-eng st-c eng1) r2b)))
-                           (finish-ckpt-start-resp st-c st1 cr mb "" ""))))))))))
+                           (finish-ckpt-start-resp st-c st1 cr mb "" "")))))))))
             (t (handle-maintain-common st eng act xs)))))))
 
   ;; No-op create hook for PROFILE-LOCAL.
@@ -1357,13 +1283,15 @@
                        (svr (en/eng-stage-write-nofb-vcache eng-vc wops free-b))
                        (st-s (ss/core-commit-vr st svr)))
                   ;; Recording the write replaces the metadata of the last step, so only a failure has to clear it.
-                  (with-engine pr (ss/core-state-clear-step-meta st-s) (vv/vblkresult-val svr)
-                    (let* ((sr (car pr)) (plen (cdr pr))
-                           (lsn (en/stageresult-lsn sr))
-                           (st1 (record-local-stage st-s sr tids nil drops))
-                           (resp (sc/encode-write-ok-resp-direct (en/engine-active-log-salt eng-vc) lsn wops plen
-                                                                 (en/stageresult-flush-before-publish sr) tids)))
-                      (ss/make-stepout st1 resp nil))))))))))))
+                  (match (vv/vblkresult-val svr)
+                    ((res/Err e) (ss/core-eng-fail (ss/core-state-clear-step-meta st-s) e))
+                    ((res/Ok pr)
+                     (let* ((sr (car pr)) (plen (cdr pr))
+                            (lsn (en/stageresult-lsn sr))
+                            (st1 (record-local-stage st-s sr tids nil drops))
+                            (resp (sc/encode-write-ok-resp-direct (en/engine-active-log-salt eng-vc) lsn wops plen
+                                                                  (en/stageresult-flush-before-publish sr) tids)))
+                       (ss/make-stepout st1 resp nil)))))))))))))
 
   ;; Zero-GC-response OP-WRITE staging fast path for native R1 LocalState: encodes ADML+ADMR inside with-arena.
   (def local-fast-stage-write ((st0 LocalState) (raw str)) -> (values (? LocalState) i64 i64 (? sc/WriteEmitSpec))
