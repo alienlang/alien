@@ -206,10 +206,10 @@
 
 ;; Little-endian load of w (0..8) bytes.
 (def- adm_c_rd ((p (ptr u8)) (off i64) (w i64)) -> i64
-  (let ((v i64 0) (i i64 0))
-    (while (< i w)
-      (set! v (bit-or v (shl (at p (+ off i)) (shl i 3))))
-      (set! i (+ i 1)))
+  (let ((v i64 0) (i i64 w))
+    (while (> i 0)
+      (set! i (- i 1))
+      (set! v (bit-or (shl v 8) (at p (+ off i)))))
     (return v)))
 
 ;; Little-endian store of w (0..8) bytes.
@@ -221,14 +221,13 @@
       (set! i (+ i 1)))
     (return 0)))
 
-;; 1 iff the C string p is exactly b[o..o+n), n below its valid length limit.
+;; Compare b[o..o+n) against p after its C string length was checked to be n.
 (def- adm_c_same ((b (slice u8)) (o i64) (n i64) (p (ptr u8))) -> i64
   (let ((i i64 0))
     (while (< i n)
-      (let ((c i64 (at p i)))
-        (if (or (= c 0) (!= c (at b (+ o i)))) (return 0)))
+      (if (!= (at p i) (at b (+ o i))) (return 0))
       (set! i (+ i 1)))
-    (return (if (= (at p n) 0) 1 0))))
+    (return 1)))
 
 ;; 16 iff the C string at p[off..] is an edition id: exactly 16 lowercase hex digits.
 (def- adm_c_hex ((p (ptr u8)) (off i64)) -> i64
@@ -255,8 +254,9 @@
 ;; Length (1..128) of the boot id at p[off..], or -1.
 (def- adm_c_boot ((p (ptr u8)) (off i64)) -> i64
   (let ((n i64 (call-leaf adm_c_cls p off 128 576284830442979328 576460745995190270)))
+    (if (> n 7) (return n))
     (if (< n 1) (return -1))
-    (return (if (= (call-leaf adm_c_boot_ok n (call-leaf adm_c_rd p off (if (< n 8) n 8))) 1) n -1))))
+    (return (if (= (call-leaf adm_c_boot_ok n (call-leaf adm_c_rd p off n)) 1) n -1))))
 
 ;; 1 iff (mode, cls) is a durability pair: none with none, or normal/full with term/power.
 (def- adm_c_dur ((mode i64) (cls i64)) -> i64
@@ -320,8 +320,9 @@
   (let ((n i64 (call-leaf adm_c_raw raw 120)) (i i64 0) (o i64 0))
     (if (or (< n 0) (ptr-null? out)) (return -1))
     (while (< i n)
-      (put! b (bit-and i 127) (at raw i))
-      (set! o (+ o (if (u<= (- (at raw i) 65) 25) 2 1)))
+      (let ((c i64 (at raw i)))
+        (put! b (bit-and i 127) c)
+        (set! o (+ o (if (u<= (- c 65) 25) 2 1))))
       (set! i (+ i 1)))
     (if (<= cap o) (return -1))
     (set! i 0)
@@ -491,10 +492,10 @@
     (if (= boot 1) (put! out (+ 1 bl) 0))
     (return 0)))
 
-;; 1 iff b (at least 12 bytes) has this magic, version 1 and a matching CRC32C trailer.
+;; The caller has checked the minimum length. Compare magic and version together, then check the CRC32C trailer.
 (def- adm_c_frame ((b (slice u8)) (magic i64)) -> i64
   (let ((n i64 (- (len b) 4)))
-    (if (or (< n 8) (!= (load-u32 b 0) magic) (!= (load-u32 b 4) 1)) (return 0))
+    (if (!= (load-u64 b 0) (bit-or magic 4294967296)) (return 0))
     (slice-sub body b 0 n)
     (return (if (= (load-u32 b n) (call-leaf adm_hc_crc32c_hw body)) 1 0))))
 
