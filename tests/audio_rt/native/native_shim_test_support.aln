@@ -1,0 +1,44 @@
+(module native.native_shim_test_support
+  (export c11-cmd check fail find-readelf link-run output-of pass run-out skip total)
+  (import audio_rt_host_helpers :only (find-tool))
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_pool_helpers :only (Done result-of))
+
+  ;; Report one outcome of this suite: 1 after a `[FAIL]` line, and 0 after an `[OK]` or `[SKIP]` line.
+  (def fail ((msg str)) -> i64 !io (progn (print-err (cat "[FAIL] " msg)) 1))
+  (def pass ((msg str)) -> i64 !io (progn (print (cat "[OK] native_shim_test (" msg ")")) 0))
+  (def skip ((msg str)) -> i64 !io (progn (print (cat "[SKIP] native_shim_test " msg)) 0))
+
+  ;; 0 when `ok`, else 1 after reporting `msg`.
+  (def check ((ok bool) (msg str)) -> i64 !io (if ok 0 (fail msg)))
+
+  ;; Standard output of `cmd`, or nil after reporting that `what` failed with everything it printed.
+  (def run-out ((cmd (list str)) (what str)) -> (? str) (!io !exec)
+    (let ((r (sh/exec-cmd cmd "")))
+      (output what r)))
+
+  ;; Standard output of the finished command `what`, or nil after reporting that it failed with everything it printed.
+  (def- output ((what str) (r (tuple i64 str str))) -> (? str) !io
+    (if (fx= (at r 0) 0) (at r 1)
+      (progn (fail (cat what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) nil)))
+
+  ;; Standard output of the pool's command `what`, or nil after reporting its failure.
+  (def output-of ((done Done) (what str)) -> (? str) !io (output what (result-of done what)))
+
+  ;; Link `bin` with `cmd`, run it, and return its trimmed output, or nil after reporting either failure.
+  (def link-run ((cmd (list str)) (bin str) (what str)) -> (? str) (!io !exec)
+    (if-some (_out (run-out (append cmd (list "-o" bin)) (cat "link " what)))
+      (if-some (out (run-out (list bin) (cat "run " what))) (s/trim out) nil)
+      nil))
+
+  ;; Sum of the failure counts in `counts`.
+  (def total ((counts (list i64))) -> i64 (if (null counts) 0 (fx+ (car counts) (total (cdr counts)))))
+
+  ;; Strict C11 compile command for the shims, with the generated headers of `tmp`.
+  (def c11-cmd ((cc str) (root str) (tmp str)) -> (list str)
+    (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)))
+
+  ;; The host's ELF reader under either of its names.
+  (def find-readelf () -> (? str) !exec (or (find-tool "readelf") (find-tool "llvm-readelf")))
+)

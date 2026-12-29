@@ -1,0 +1,66 @@
+(module native.native_shim_test_units
+  (export audit-cb-s-obj check-leaf-bins leaf-bins)
+  (import audio_rt_host_helpers :only (find-tool))
+  (import bridges.leaf_abi_build :as probe)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_pool_helpers :only (Done))
+  (import native.native_shim_test_support :only (c11-cmd fail find-readelf pass run-out skip total))
+  (import native.native_shim_test_build :only (Bin bin inlines-obj ran))
+
+  ;; Audit the compiled `audio_test_cb_s.aln`: 0 UND symbols, 0 `.rodata` constant-pool sections, and 0 `__atomic_*`
+  ;; references. The Clang header audit pins the prototypes in its generated header.
+  (def audit-cb-s-obj ((obj str)) -> bool (!io !fs-ro !exec)
+    (let ((nm (find-tool "nm"))
+          (re (find-readelf)))
+      (if (or (null nm) (null re)) (progn (skip "(audio_test_cb_s.o audit): nm/readelf not found") t)
+        (let ((ru (run-out (list nm "-u" obj) "nm -u audio_test_cb_s.o"))
+              (ra (run-out (list nm obj) "nm audio_test_cb_s.o"))
+              (rs (run-out (list re "-SW" obj) "readelf -SW audio_test_cb_s.o")))
+          (if (and ru ra rs (equal (s/trim ru) "") (not (s/contains ra "__atomic"))
+                   (s/contains rs ".text") (not (s/contains rs ".rodata")))
+            (progn (pass "audio_test_cb_s.o --allow-fp-simd: 0 UND, 0 .rodata, 0 __atomic_*") t)
+            (progn (fail (cat "audio_test_cb_s.o audit:\n" (or ru "") (or ra "") (or rs ""))) nil))))))
+
+  ;; The leaf drivers. `ca_absent_cap_reg` is a regression test: CoreAudio `ci == 1, has_val == 1` (`audio_in == 0`) with
+  ;; `in_opt == NULL` or `buffers == NULL` must output `[0,0,0,0]` validity and record the gap. Its 32-channel case checks
+  ;; mask bit 31 and a high-bit sample rate under trapping UBSan. `fp_leaf_parity` links the timestamp oracle to the leaf
+  ;; both CoreAudio shims use. `host_policy_unit` puts the negative duplex count in the far slot, because unchecked packing
+  ;; there wouldn't also produce -1. It exits with the number of the case group that failed.
+  (def leaf-bins ((clang str) (root str) (tmp str)) -> (list Bin) (!io !exec)
+    (let* ((obj (lambda ((name str)) -> str (sh/path-join tmp name)))
+           (src (lambda ((rel str)) -> str (sh/path-join root (cat "ext/audio_rt/" rel))))
+           (shim (obj "adsp_shim_leaf_s.o"))
+           (ca-probe (probe/build-probe root tmp clang "coreaudio_absent_capture"
+                       (list "adsp_ca_ctx_create" "adsp_ca_ctx_destroy" "adsp_gate_publish_ready"
+                             "adsp_gate_open" "adsp_ca_render_callback")))
+           (ts-probe (probe/build-probe root tmp clang "native_timestamp" (list "adsp_s_sh_ca_ts_step"))))
+      (list
+        (bin "ca_absent_cap_reg"
+             (append (c11-cmd clang root tmp) (list "-fsanitize=undefined" "-fsanitize-trap=undefined")
+                     (list (obj "ca_absent_cap_reg.o") (inlines-obj tmp "capture") (obj "adsp_native_leaf_s.o") shim
+                           (obj "adsp_coreaudio_core_leaf_s.o") (obj "adsp_native_core_leaf_s.o")
+                           (src "native/adsp_gate.c") (src "apple/adsp_coreaudio_core.c") "-lm" "-pthread")
+                     ca-probe)
+             nil)
+        (bin "fp_leaf_parity" (append (list clang (obj "fp_leaf_parity.o") shim) ts-probe) nil)
+        (bin "host_policy_unit" (list clang (obj "host_policy_unit.o") (obj "adsp_aaudio_host_leaf_s.o") (obj "adsp_coreaudio_host_leaf_s.o")
+                                      (obj "adsp_aaudio_duplex_leaf_s.o") shim) nil)
+        (bin "mobile_leaf_unit" (list clang (obj "mobile_leaf_driver.o") shim) nil))))
+
+  ;; Check the leaf drivers' runs, and that both ABI probes trap on a clobber.
+  (def check-leaf-bins ((linked Done) (done Done) (tmp str)) -> i64 (!io !fs-ro !exec)
+    (let* ((r-ca (if (ran linked done "ca_absent_cap_reg")
+                   (progn (pass "CoreAudio absent capture and 32-channel mask, trapping UBSan")
+                          (probe/check-trap (sh/path-join tmp "ca_absent_cap_reg") "coreaudio_absent_capture"))
+                   1))
+           (r-ts (if-some (out (ran linked done "fp_leaf_parity"))
+                   (progn (pass out) (probe/check-trap (sh/path-join tmp "fp_leaf_parity") "native_timestamp"))
+                   1))
+           (r-host (if (ran linked done "host_policy_unit") (pass "AAudio and CoreAudio host policy boundaries") 1))
+           (r-mobile
+             (if-some (out (ran linked done "mobile_leaf_unit"))
+               (progn (print out) 0)
+               1)))
+      (total (list r-ca r-ts r-host r-mobile))))
+)

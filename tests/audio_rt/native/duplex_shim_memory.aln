@@ -1,0 +1,56 @@
+(module native.duplex_shim_memory
+  (export b-new b-sizeof b-slab-alloc b-slab-free chk fill-f32 fill-sin suite-status zalloc128)
+  (import native.duplex_shim_ffi)
+
+  ;; Report a suite's `[PASS]` line when it had no failures, and return its status.
+  (def suite-status ((fails i64) (name str)) -> i64 !io
+    (if (fx= fails 0) (progn (print (cat "[PASS] " name)) 0) 1))
+
+  ;; Pure-Alien slab alloc/free for spy_slab (16400 B, align 128) and W9 AEC kernel.
+  (def b-slab-alloc ((is-w9 i64) (sr i64) (ml-out int)) -> int !ffi
+    (let* ((sb (if (fx= is-w9 0) 16400 (c-w9-sbytes)))
+           (sa (if (fx= is-w9 0) 128 (c-w9-salign)))
+           (s (c-slab-alloc sb sa ml-out)))
+      (cond
+        ((= s 0) 0)
+        ((fx= is-w9 0) (progn (ffi-memset s 0 16400) s))
+        ((fx= (c-w9-init s sr) 0) s)
+        (t (progn (c-slab-free s sb (ffi-read-i32 ml-out 0)) 0)))))
+  (def b-slab-free ((is-w9 i64) (s int) (ml i64)) -> i64 !ffi
+    (progn (c-slab-free s (if (fx= is-w9 0) 16400 (c-w9-sbytes)) ml) 0))
+
+  ;; Pure-Alien ABI-locked struct sizes (checked against Clang record layouts by the runner).
+  (def b-sizeof ((w i64)) -> i64
+    (cond ((fx= w 0) 384) ((fx= w 1) 96) ((fx= w 2) 48) ((fx= w 3) 320)
+          ((fx= w 4) 112) ((fx= w 5) 400) ((fx= w 6) 336) (t 0)))
+
+  ;; Zeroed 128-byte-aligned struct of kind `w`.
+  (def b-new ((w i64)) -> int !ffi (zalloc128 (b-sizeof w)))
+
+  ;; Allocate zeroed 128-byte-aligned native memory (satisfies _Alignas(128) on adsp_spsc_fifo / adsp_gate).
+  (def zalloc128 ((sz int)) -> int !ffi
+    (let ((slot (c-calloc 1 8)))
+      (if (= slot 0)
+        0
+        (let* ((asize (if (< sz 128) 128 sz))
+               (rc (c-posix-memalign slot 128 asize))
+               (p (if (fx= rc 0) (ffi-read-ptr slot 0) 0)))
+          (c-free slot)
+          (if (= p 0) 0 (progn (ffi-memset p 0 asize) p))))))
+
+  ;; Fail-fast assertion helper returning 0 on pass or printing error and returning 1.
+  (def chk ((ok bool) (msg str)) -> i64 !io
+    (if ok 0 (progn (print-err (cat "[FAIL] duplex_shim_driver: " msg)) 1)))
+
+  ;; Fill n floats at ptr with constant val.
+  (def fill-f32 ((p int) (i i64) (n i64) (v f64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-f32 p (fx* i 4) v) (fill-f32 p (fx+ i 1) n v))))
+
+  ;; Fill n floats at ptr with 0.2 * sin(0.1 * (base + i)).
+  (def fill-sin ((p int) (base i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (ffi-write-f32 p (fx* i 4) (f64* 0.2 (c-sin (f64* 0.1 (f64 (fx+ base i))))))
+        (fill-sin p base (fx+ i 1) n))))
+)

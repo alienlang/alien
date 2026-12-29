@@ -1,0 +1,161 @@
+(module native.native_shim_test_headers
+  (export audit-headers)
+  (import audio_rt_host_helpers :only (check-clang-layouts check-clang-prototypes shim-common-layout-pins clang-header-type))
+  (import sh :as sh)
+  (import str :as s)
+  (import native.native_shim_test_support :only (run-out))
+
+  ;; Supply headers directly to Clang so compiler-reported layout and prototype
+  ;; data can be checked against the offsets and signatures used by Alien FFI.
+  (def- header-flags ((root str) (tmp str)) -> (list str)
+    (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-D_POSIX_C_SOURCE=200809L"
+          (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)
+          "-include" "pthread.h" "-include" "apple/adsp_coreaudio_duplex.h"
+          "-include" "android/adsp_aaudio_duplex.h" "-include" "native/adsp_fifo.h"
+          "-include" "native/adsp_swap_rack.h" "-include" "audio_test_cb_s.h"))
+
+  ;; All ABI pins used by the driver and bridge, plus the standalone CoreAudio
+  ;; regression's capture fields and the Oboe drivers' gate and stats.
+  (def- layout-pins () -> (list (list any))
+    '(
+      ("adsp_shim_stats" ("sizeof" "96") ("callbacks_rejected_unready" "8") ("chunk_errors" "48")
+        ("ts_discontinuities" "56") ("frames_rendered" "72") ("restarts" "80") ("min_callback_frames" "88")
+        ("max_callback_frames" "92") ("callbacks_admitted" "0") ("callbacks_rejected_closed" "16")
+        ("callbacks_rejected_held" "24") ("callbacks_oversized" "32") ("callbacks_bad_buffers" "40")
+        ("gap_frames_marked" "64"))
+      ("adsp_aa_duplex_ctx" ("sizeof" "400") ("gate" "0"))
+      ("adsp_aa_duplex_account" ("sizeof" "112") ("discarded_resync_frames" "56"))
+      ("adsp_ca_duplex_ctx" ("sizeof" "320") ("ts_baseline_valid" "292") ("last_frame0_valid" "296")
+        ("gate" "0"))
+      ("adsp_ca_duplex_stats" ("sizeof" "48") ("ts_discontinuities" "24"))
+      ("adsp_swap_rack" ("sizeof" "496") ("active_idx" "416") ("swaps_completed" "456") ("swap_errors" "464")
+        ("xfade_samples_rendered" "472") ("process_errors" "488"))
+      ("adsp_event" ("sizeof" "24") ("kind" "0") ("when" "8") ("value" "16"))
+      ("adsp_aa_input_ops" ("sizeof" "32") ("get_xrun_count" "16") ("user" "0") ("read_nonblocking" "8"))
+      ("adsp_ca_buffer" ("sizeof" "16") ("data" "8") ("num_channels" "0") ("data_byte_size" "4"))
+      ("adsp_ca_buffer_list" ("sizeof" "16") ("buffers" "8") ("num_buffers" "0"))
+      ("adsp_ca_manager" ("sizeof" "208") ("active_ctx" "136") ("retired_ctx" "152") ("slab" "160")
+        ("failed" "200") ("prod_gate" "32") ("stats" "40") ("slab_bytes" "168") ("slab_mlocked" "176")
+        ("stats.restarts" "120"))
+      ("adsp_aa_manager" ("sizeof" "288") ("active_ctx" "208") ("retired_ctx" "224") ("slab" "232")
+        ("failed" "280") ("prod_gate" "64") ("slab_bytes" "240") ("slab_mlocked" "248"))
+      ("adsp_ca_platform_ops" ("sizeof" "32") ("user" "0") ("create_and_start" "8") ("stop_unit" "16")
+        ("dispose_unit" "24"))
+      ("adsp_aa_platform_ops" ("sizeof" "64") ("user" "0") ("open_stream" "8") ("start_stream" "16")
+        ("get_state" "24") ("request_stop" "32") ("wait_for_state_change" "40") ("close_stream" "48")
+        ("get_xrun_count" "56"))
+      ("adsp_aa_stream_info" ("sizeof" "36") ("format" "0") ("sample_rate" "4") ("channel_count" "8")
+        ("buffer_capacity" "24"))
+      ("adsp_ca_ctx" ("extra_out_buf" "216") ("last_frame0_gap" "248") ("extra_out_chans" "224") ("gate" "0")
+        ("test_hook" "264") ("test_hook_user" "272") ("input_chans" "20") ("has_validity_bus" "28")
+        ("sample_rate" "32"))
+      ("adsp_aa_ctx" ("teardown_req" "12") ("max_frames" "192") ("last_frame0_gap" "232")
+        ("sample_rate" "196") ("gate" "0") ("test_hook" "248") ("test_hook_user" "256"))
+      ("adsp_gate" ("sizeof" "12"))
+    ))
+
+  ;; Check all native callback declarations, including pointer const and FP types. Each row is a type and its functions.
+  (def- callback-prototypes () -> (list (list str))
+    (prototype-rows '(
+      ("int64_t (void)" "atcb_u32_0" "atcb_u32_1" "atcb_u32_2" "atcb_u32_3" "atcb_u32_8" "atcb_u32_16" "atcb_u32_17"
+       "atcb_u32_32" "atcb_u32_64" "atcb_u32_128" "atcb_u32_huge" "atcb_hash_dup")
+      ("int64_t (const uint32_t *, int64_t)" "atcb_dmi_xrun" "atcb_aa_gstate")
+      ("int64_t (uint32_t *, int64_t)" "atcb_aa_start" "atcb_aa_rstop" "atcb_aa_close")
+      ("int64_t (int64_t, int64_t, int64_t, int64_t)" "atcb_ok4" "atcb_bs" "atcb_err_pos4" "atcb_err_unst4")
+      ("int64_t (int64_t)" "atcb_ok1")
+      ("int64_t (int64_t, int64_t, double)" "atcb_ok3")
+      ("int64_t (int64_t, int64_t, int64_t)" "atcb_rp")
+      ("int64_t (int64_t, int64_t)" "atcb_err_unst2")
+      ("int64_t (int64_t, uint32_t *)" "atcb_pos_zero")
+      ("int64_t (uint64_t *, int64_t)" "atcb_zero_8")
+      ("int64_t (int64_t, int64_t, float *, int64_t)" "atcb_zero_ilv2")
+      ("int64_t (uint32_t *, int64_t, float *, int64_t)" "atcb_dmi_read")
+      ("int64_t (uint64_t *, int64_t, int64_t, uint32_t *, int64_t)" "atcb_aa_wait")
+      ("int64_t (float *, float *, int64_t, float, float)" "atcb_fill2")
+      ("int64_t (const float *, const float *, float *, float *, int64_t, int64_t)" "atcb_swap_ip")
+      ("int64_t (uint32_t *, const float *, float *, float *, int64_t)" "atcb_ds_proc")
+      ("int64_t (float *, float *, int64_t)" "atcb_add_q2")
+      ("int64_t (float *, int64_t)" "atcb_add_qn")
+      ("int64_t (float *, uint32_t *, const float *, const float *, float *, float *, int64_t)" "atcb_val_spy")
+      ("int64_t (float *, int64_t, float)" "atcb_fill1"))))
+
+  ;; One `(name type)` pin per function of each `(type name ...)` row.
+  (def- prototype-rows ((rows (list (list str)))) -> (list (list str))
+    (cond ((null rows) nil)
+          ((null (cdr (car rows))) (prototype-rows (cdr rows)))
+          (t (let ((ty (car (car rows))) (names (cdr (car rows))))
+               (cons (list (car names) ty) (prototype-rows (cons (cons ty (cdr names)) (cdr rows))))))))
+
+  ;; Parse the literal and left-shift forms used by the public integer macros.
+  (def- macro-int ((value str)) -> (? i64)
+    (let* ((clean (s/trim (s/replace-all (s/replace-all (s/replace-all value "(" "") ")" "") "u" "")))
+           (parts (s/split-str clean "<<"))
+           (n (s/parse-int-strict (s/trim (car parts)))))
+      (if (or (null n) (null (cdr parts))) n
+        (let ((shift (s/parse-uint (s/trim (nth 1 parts)))))
+          (if (and (null (cddr parts)) (not (null shift)) (fx< shift 61))
+            (fxshl n shift)
+            nil)))))
+
+  ;; Index only the macro names and values emitted by the C preprocessor.
+  (def- read-macros ((lines (list str)) (out (map str str))) -> (map str str)
+    (if (null lines) out
+      (let* ((line (car lines))
+             (end (if (s/starts-with line "#define ") (string-find line " " 8) -1)))
+        (read-macros (cdr lines)
+          (if (fx< end 0) out
+            (put out (sub line 8 end) (sub line (fx+ end 1) (len line))))))))
+
+  ;; ABI values used as literals in the FFI tests.
+  (def- constant-pins () -> (list (list any))
+    '(("ADSP_OK" 0) ("ADSP_ERR_ARG" -2) ("ADSP_ABI_VERSION_V1" 1) ("ADSP_EV_PARAM" 1) ("ADSP_EV_FLAG_SINGLE" 0)
+      ("ADSP_CA_OK" 0) ("ADSP_CA_ACTION_OUTPUT_IS_SILENCE" 16) ("ADSP_CA_TS_SAMPLE_TIME_VALID" 1)
+      ("ADSP_CA_HOOK_AFTER_ADMIT" 1) ("ADSP_AA_HOOK_AFTER_ADMIT" 1) ("ADSP_AA_CONTINUE" 0) ("ADSP_AA_FORMAT_PCM_FLOAT" 2)
+      ("ADSP_AA_STATE_OPEN" 2) ("ADSP_AA_STATE_STARTED" 4) ("ADSP_AA_STATE_STOPPED" 10) ("ADSP_AA_STATE_CLOSED" 12)
+      ("ADSP_AA_STATE_DISCONNECTED" 13)))
+
+  ;; Fail closed if a required macro is absent, unevaluable, or has drifted.
+  (def- check-constants ((macros (map str str)) (pins (list (list any)))) -> bool !io
+    (if (null pins) t
+      (let* ((name (car (car pins)))
+             (value (get-or macros name "missing"))
+             (want (nth 1 (car pins))))
+        (if (equal (macro-int value) want)
+          (check-constants macros (cdr pins))
+          (progn (print-err (cat "[FAIL] native shim constant " name " expected " (str want) ", got " value)) nil)))))
+
+  ;; Check pthread_t's storage width from the typedef and Clang's target widths.
+  (def- check-thread-width ((ast (list str)) (macros (map str str))) -> bool !io
+    (let* ((ty (clang-header-type ast "TypedefDecl " "pthread_t"))
+           (size (cond ((s/ends-with ty "*") "__SIZEOF_POINTER__")
+                       ((s/contains ty "long long") "__SIZEOF_LONG_LONG__")
+                       ((s/contains ty "long") "__SIZEOF_LONG__")
+                       ((s/contains ty "int") "__SIZEOF_INT__")
+                       (t ""))))
+      (if (equal (get-or macros size "") "8") t
+        (progn (print-err (cat "[FAIL] expected 8-byte pthread_t, got " ty)) nil))))
+
+  ;; The timestamp baseline compares native binary64 words on little-endian targets.
+  (def- check-byte-order ((macros (map str str))) -> bool !io
+    (let ((order (get-or macros "__BYTE_ORDER__" "missing"))
+          (little (get-or macros "__ORDER_LITTLE_ENDIAN__" "")))
+      (if (or (equal order "__ORDER_LITTLE_ENDIAN__") (equal order little))
+        t
+        (progn (print-err "[FAIL] fp_leaf_parity requires a little-endian target") nil))))
+
+  ;; Audit all C header pins before linking the native suite.
+  (def audit-headers ((clang str) (root str) (tmp str)) -> bool (!io !exec)
+    (let* ((base (cons clang (header-flags root tmp)))
+           (dump (run-out (append base (list "-Xclang" "-fdump-record-layouts-complete" "-Xclang" "-ast-dump" "-fsyntax-only" "-x" "c" "/dev/null"))
+                          "native shim header audit"))
+           (defs (run-out (append base (list "-E" "-dM" "-x" "c" "/dev/null")) "native shim header macros")))
+      (if (and dump defs)
+        (let ((lines (s/split-lines dump))
+              (macros (read-macros (s/split-lines defs) (map))))
+          (and (check-clang-layouts lines (append (layout-pins) (shim-common-layout-pins)))
+               (check-clang-prototypes lines (callback-prototypes))
+               (check-constants macros (constant-pins))
+               (check-thread-width lines macros)
+               (check-byte-order macros)))
+        nil)))
+)

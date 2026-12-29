@@ -1,0 +1,221 @@
+(module native.duplex_shim_aaudio_lifecycle
+  (export test-aaudio-sample-path test-aaudio-accounting test-aaudio-teardown-gate test-channel-packing)
+  (import native.duplex_shim_ffi)
+  (import native.duplex_shim_memory :only (b-new b-sizeof chk fill-f32 suite-status zalloc128))
+  (import native.duplex_shim_callbacks :only (b-aa-acct b-aa-cb-rt b-aa-init b-aa-mock-get b-aa-mock-new b-aa-mock-set b-aa-stop-pair clean-stop-p close-order-p stop-i stop-u))
+
+  ;; Destroy and free an owned context that a paired teardown returning `rc` left active or never reached.
+  (def- drop-active-ctx ((ctx int) (rc i64) (obs int)) -> i64 !ffi
+    (if (or (= (stop-u obs 3) ctx) (fx= rc -1)) (progn (c-aa-destroy ctx) (c-free ctx) 0) 0))
+
+  ;; Teardown half of test 3 on the owned context `ctx`.
+  (def- aa-stop-pair-checks ((ctx int) (bad-aa int) (slab int) (mi int) (cf int) (ff int) (sf int) (stats int) (obs int))
+      -> i64 (!io !ffi)
+    (let* ((e1 (chk (rejected? (b-aa-init bad-aa slab 16000 512 4294967295 3 mi 0 0 cf ff sf stats 0 0)) "aa H1 wrap"))
+           (sp-bad (b-aa-stop-pair ctx 0 0 0 obs))
+           ;; A missing close operation fails before the producer pauses, and the retry stays fatal.
+           (e2 (chk (and (fx= sp-bad -4) (= (stop-u obs 0) 0) (= (stop-u obs 3) ctx)
+                         (= (stop-u obs 4) 0) (= (stop-u obs 5) 8738) (= (stop-u obs 6) 0)
+                         (fx= (stop-i obs 0) -3) (fx= (stop-i obs 1) 1) (fx= (stop-i obs 2) 1))
+                    "aa H2 null close fail closed"))
+           ;; Paired manager teardown with owned=1 frees ctx on success; clean up if it stayed active.
+           (sp-ok (b-aa-stop-pair ctx 1 1 0 obs))
+           (e3 (chk (clean-stop-p sp-ok obs) "aa stop_pair closes output then input")))
+      (drop-active-ctx ctx sp-ok obs)
+      (total e1 e2 e3)))
+
+  ;; Test 3 on an open context: calls 0..6, the conservation identity over the account they leave, and the teardown.
+  (def- aa-accounting-checks ((ctx int) (bad-aa int) (slab int) (mi int) (cf int) (ff int) (sf int) (stats int) (acct int)
+                                (prime int) (spk int) (a13 int) (obs int)) -> i64 (!io !ffi)
+    (b-aa-mock-set mi 1 400)
+    (fill-f32 prime 0 150 0.05)
+    (let* ((e1 (chk (fx= (c-fifo-push cf prime 150) 150) "aa prime push"))
+           (fifo-start (c-fifo-avail-r cf))
+           (r-start (b-aa-mock-get mi 0))
+           ;; Calls 0..1: high-water drop
+           (e2 (chk (zeros? (b-aa-cb-rt ctx spk 128) (b-aa-cb-rt ctx spk 128)) "aa calls 0..1"))
+           ;; Call 2: xrun=1 + mid-drain rise to 2; avail=500 > 256
+           (_ (total (b-aa-mock-set mi 1 500) (b-aa-mock-set mi 3 1) (b-aa-mock-set mi 5 2)))
+           (e3 (chk (fx= (b-aa-cb-rt ctx spk 128) 0) "aa call 2 xrun"))
+           ;; Call 3: xrun=2 drain
+           (_ (b-aa-mock-set mi 1 60))
+           (e4 (chk (fx= (b-aa-cb-rt ctx spk 128) 0) "aa call 3 xrun2"))
+           ;; Call 4: short read 40; Call 5: steady 128; Call 6: disconnect -> STOP (1)
+           (_ (b-aa-mock-set mi 1 40))
+           (c4 (b-aa-cb-rt ctx spk 128))
+           (_ (b-aa-mock-set mi 1 128))
+           (c5 (b-aa-cb-rt ctx spk 128))
+           (_ (b-aa-mock-set mi 6 1))
+           (c6 (b-aa-cb-rt ctx spk 128))
+           (e5 (chk (and (zeros? c4 c5) (fx= c6 1) (fx= (b-aa-td-req ctx) 1)) "aa calls 4..6 + teardown"))
+           (_ (b-aa-acct acct a13))
+           (handoff (ffi-read-i64 a13 0))
+           (zero-f (ffi-read-i64 a13 32)) (rep-f (ffi-read-i64 a13 40))
+           (drop-f (ffi-read-i64 a13 48)) (disc-f (ffi-read-i64 a13 56))
+           (resync-ev (ffi-read-i64 a13 64)) (xrun-sum (ffi-read-i64 a13 72))
+           (r-delta (fx- (b-aa-mock-get mi 0) r-start))
+           (rhs (fx- (fx- (fx- (fx+ (fx+ r-delta zero-f) rep-f) drop-f) disc-f) (fx- (c-fifo-avail-r cf) fifo-start)))
+           (e6 (chk (and (fx= drop-f 2) (fx= resync-ev 2) (fx= xrun-sum 2) (fx= handoff rhs))
+                    "aa accounting conservation identity"))
+           (fails (total e1 e2 e3 e4 e5 e6 (aa-stop-pair-checks ctx bad-aa slab mi cf ff sf stats obs))))
+      (if (fx= fails 0)
+        (print (cat "[PASS] test_aaudio_duplex_accounting_and_recovery (handoff=" (str handoff)
+                    " == R=" (str r-delta) "+z-d-resync-dFifo, resync=" (str resync-ev) ")"))
+        nil)
+      fails))
+
+  ;; Test 3: Android AAudio Full-Duplex accounting conservation equation, xrun drain, disconnect, stop_pair.
+  (def test-aaudio-accounting () -> i64 (!io !ffi)
+    (with-duplex slab cf ff sf ready
+      (with-mem ((mi (b-aa-mock-new 0)) (stats (b-new 1)) (acct (b-new 4)) (bad-aa (b-new 5))
+                 (prime 150 4) (spk 256 4) (a13 13 8) (obs 1 72))
+        (let* ((ctx (b-new 5))
+               ;; Every buffer is checked before the context opens, so a failed allocation stops here with nothing to undo.
+               (ok (and ready (live? mi bad-aa ctx stats acct prime spk a13 obs)
+                        (zeros? (b-aa-init ctx slab 16000 512 1 1 mi 64 200 cf ff sf stats acct 1)))))
+          (if ok (if (fx= (aa-accounting-checks ctx bad-aa slab mi cf ff sf stats acct prime spk a13 obs) 0) 0 1)
+            (progn (c-free ctx) (chk nil "aa init")))))))
+
+  ;; Open a fresh 128-frame AAudio duplex context over reset FIFOs, or return null.
+  (def- aa-teardown-ctx ((slab int) (mi int) (cf int) (ff int) (sf int) (stats int) (acct int)) -> int !ffi
+    (c-fifo-reset cf) (c-fifo-reset ff) (c-fifo-reset sf)
+    (let ((ctx (zalloc128 (b-sizeof 5))))
+      (if (and (live? ctx) (zeros? (b-aa-init ctx slab 16000 128 1 1 mi 0 0 cf ff sf stats acct 1)))
+        ctx
+        (progn (c-free ctx) 0))))
+
+  ;; Restore the interposer state after recording it, so a missing leave reports
+  ;; as a failed check instead of trapping on the next allocation.
+  (def- rt-restore ((inside i64)) -> i64 !ffi
+    (progn (if (fx= inside 1) (b-rt-scope 0)) 0))
+
+  ;; The shim counters: admitted callbacks, held rejections, rendered frames and the smallest callback.
+  (def- aa-counts-p ((stats int) (admitted i64) (held i64) (rendered i64) (min-cb i64)) -> bool !ffi
+    (and (= (ffi-read-u64 stats 0) admitted) (= (ffi-read-u64 stats 24) held)
+         (= (ffi-read-u64 stats 72) rendered) (fx= (ffi-read-u32 stats 88) min-cb)))
+
+  ;; Empty callbacks must leave the gate and the RT scope exactly as they found
+  ;; them. Gate bits are B=1, C=2 and GAP=4, and the fixture starts untouched.
+  (def- aa-empty-gate-checks ((ctx int) (mi int) (stats int) (acct int) (a13 int) (spk int)) -> i64 (!io !ffi)
+    (let* ((rt0 (b-rt-inside))
+           (word0 (b-gate-word ctx))
+           (_ (fill-f32 spk 0 128 0.75))
+           ;; A fresh gate carries GAP. The empty call takes it, so it has to mark it again on the way out.
+           (rc-empty1 (b-aa-cb-rt ctx spk 0))
+           (rt1 (b-rt-inside))
+           (_ (rt-restore rt1))
+           (_ (b-aa-acct acct a13))
+           (e1 (chk (and (fx= word0 4) (fx= rc-empty1 0) (fx= (b-gate-word ctx) 4) (fx= rt1 rt0)
+                         (= (ffi-read-f32 spk 0) 0.75) (= (ffi-read-f32 spk 508) 0.75) (aa-counts-p stats 0 0 0 4294967295)
+                         (fx= (b-aa-mock-get mi 1) 0) (fx= (ffi-read-i64 a13 0) 0))
+                    "aa empty callback restores GAP and renders nothing"))
+           (rc1 (b-aa-cb-rt ctx spk 128))
+           (word1 (b-gate-word ctx))
+           ;; Without a pending GAP the empty call must not invent one, even with no audio buffer at all.
+           (rc-empty2 (b-aa-cb-rt ctx 0 0))
+           (rt2 (b-rt-inside))
+           (_ (rt-restore rt2))
+           (_ (b-aa-acct acct a13))
+           (e2 (chk (and (zeros? rc1 word1 rc-empty2 (b-gate-word ctx)) (fx= rt2 rt0) (aa-counts-p stats 1 0 128 128)
+                         (fx= (b-aa-mock-get mi 1) 1) (fx= (ffi-read-i64 a13 0) 128))
+                    "aa empty null callback leaves a clean gate clean"))
+           ;; The real proof that both empty calls left: the next block is admitted, not held.
+           (e3 (chk (and (zeros? (b-aa-cb-rt ctx spk 128) (b-gate-word ctx)) (aa-counts-p stats 2 0 256 128)
+                         (fx= (b-aa-mock-get mi 1) 2))
+                    "aa callback after empty calls is admitted")))
+      (total e1 e2 e3)))
+
+  ;; One failed close still attempts both streams in order, keeps the failed
+  ;; stream and the owned context, and turns every retry into a fatal -3.
+  (def- aa-failed-close ((fail int) (want-in int) (want-out int) (slab int) (mi int) (cf int) (ff int)
+                          (sf int) (stats int) (acct int) (obs int)) -> bool !ffi
+    (let ((ctx (aa-teardown-ctx slab mi cf ff sf stats acct)))
+      (if (= ctx 0)
+        nil
+        (let* ((rc (b-aa-stop-pair ctx 1 1 fail obs))
+               ;; The gate reads GAP|C and h_max survives, so nobody destroyed or freed the context.
+               (ok (and (fx= rc -2) (close-order-p obs) (= (stop-u obs 3) ctx)
+                        (= (stop-u obs 4) want-in) (= (stop-u obs 5) want-out)
+                        (fx= (stop-i obs 0) -3) (fx= (stop-i obs 1) 1)
+                        (fx= (stop-i obs 2) 0) (fx= (stop-i obs 3) 1)
+                        (fx= (b-gate-word ctx) 6) (fx= (ffi-read-u32 ctx 16) 128)))
+               (_ (drop-active-ctx ctx rc obs)))
+          ok))))
+
+  ;; Test 7: empty callbacks leave the AAudio gate, and paired teardown closes
+  ;; output before input on success and on either stream's failure.
+  (def test-aaudio-teardown-gate () -> i64 (!io !ffi)
+    (with-duplex slab cf ff sf ready
+      (with-mem ((mi (b-aa-mock-new 2)) (stats (b-new 1)) (acct (b-new 4)) (a13 13 8) (obs 1 72) (spk 128 4))
+        (let* ((setup-ok (and ready (live? mi stats acct a13 obs spk)))
+               (_ (if setup-ok (progn (c-shim-stats-init stats) (b-aa-mock-set mi 7 -1)) 0))
+               (ctx (if setup-ok (aa-teardown-ctx slab mi cf ff sf stats acct) 0)))
+          (suite-status
+            (if (= ctx 0)
+              (chk nil "aa teardown gate setup")
+              (let* ((e0 (aa-empty-gate-checks ctx mi stats acct a13 spk))
+                     (sp (b-aa-stop-pair ctx 1 1 0 obs))
+                     (e1 (chk (clean-stop-p sp obs) "aa teardown closes output then input")))
+                (drop-active-ctx ctx sp obs)
+                ;; A failed output close must not stop the input close, and vice versa.
+                (total e0 e1
+                  (chk (aa-failed-close 8738 0 8738 slab mi cf ff sf stats acct obs) "aa failed output close keeps output and context")
+                  (chk (aa-failed-close 4369 4369 0 slab mi cf ff sf stats acct obs) "aa failed input close keeps input and context"))))
+            "test_aaudio_teardown_gate (empty callbacks leave gate and RT scope, close order, failed closes)")))))
+
+  ;; Exercise both real constructors for one pair, destroying each successful context.
+  (def- check-pack-case ((k i64) (vt int) (slab int) (aa int) (ca int) (ops int)
+                         (cf int) (ff int) (sf int)) -> i64 (!io !ffi)
+    (b-pack-vt vt k)
+    (let* ((nilp (ffi-null-ptr))
+           (valid (fx= k 3))
+           (a (c-aa-dup-init aa vt slab 48000 64 1 1 1 1 nilp ops 64 0 0 cf ff sf nilp nilp))
+           (c (c-ca-dup-init ca vt slab 48000 64 1 1 1 1 (b-pack-fn 1) nilp ff sf nilp nilp)))
+      (if (fx= a 0) (c-aa-destroy aa))
+      (if (fx= c 0) (c-ca-destroy ca))
+      (fx+ (chk (equal (fx= a 0) valid) (cat "AAudio channel-count packing case " (str k)))
+           (chk (equal (fx= c 0) valid) (cat "CoreAudio channel-count packing case " (str k))))))
+
+  ;; Reject pairs (65539, 2), (3, 65538), (131075, 0) and accept control (3, 2).
+  (def test-channel-packing () -> i64 (!io !ffi)
+    (with-mem ((vt 1 144) (slab (zalloc128 128)) (aa (b-new 5)) (ca (b-new 3)) (ops 1 32) ((cf ff sf) (b-new 0)) ((cb fb sb) 64 4))
+      (suite-status
+        (if (and (live? vt slab aa ca ops)
+                 (zeros? (c-fifo-init cf cb 64 1) (c-fifo-init ff fb 64 1) (c-fifo-init sf sb 64 1)))
+          (progn
+            (ffi-write-ptr ops 8 (b-pack-fn 0))
+            (total (check-pack-case 0 vt slab aa ca ops cf ff sf) (check-pack-case 1 vt slab aa ca ops cf ff sf)
+                   (check-pack-case 2 vt slab aa ca ops cf ff sf) (check-pack-case 3 vt slab aa ca ops cf ff sf)))
+          (chk nil "channel-count packing setup"))
+        "test_duplex_channel_packing (three bad pairs and positive control on both constructors)")))
+
+  ;; Compare n samples with `gain` times the mock input's source from frame `pos` on.
+  (def- source-run-p ((p int) (mi int) (pos i64) (gain f64) (i i64) (n i64)) -> bool !ffi
+    (or (fx>= i n)
+        (and (= (ffi-read-f32 p (fx* i 4)) (f64* gain (ffi-read-f32 mi (fx+ 40 (fx* (fx+ pos i) 4)))))
+             (source-run-p p mi pos gain (fx+ i 1) n))))
+
+  ;; Send 100-frame blocks of the source through both inputs. The spy kernel returns far end on the speaker and half
+  ;; of the capture on the send bus, so both outputs show every sample that crossed the shim.
+  (def- aa-sample-loop ((ctx int) (mi int) (ff int) (sf int) (spk int) (out int) (k i64)) -> bool !ffi
+    (or (fx>= k 24)
+        (let ((pos (fx* k 100)))
+          (b-aa-mock-set mi 1 100)
+          (and (fx= (c-fifo-push ff (+ mi 40 (* pos 4)) 100) 100) (zeros? (b-aa-cb-rt ctx spk 100))
+               (fx= (c-fifo-pop sf out 100) 100) (source-run-p spk mi pos 1.0 0 100) (source-run-p out mi pos 0.5 0 100)
+               (aa-sample-loop ctx mi ff sf spk out (fx+ k 1))))))
+
+  ;; Test 8: every capture and far-end sample arrives in order. 100 doesn't divide the 1024-frame rings, so reads and
+  ;; writes are split at the end of each ring twice.
+  (def test-aaudio-sample-path () -> i64 (!io !ffi)
+    (with-duplex slab cf ff sf ready
+      (with-mem ((mi (b-aa-mock-new 0)) (ctx (b-new 5)) (acct (b-new 4)) ((spk out) 128 4))
+        (suite-status
+          (if (not (and ready (live? mi ctx acct spk out)
+                        (zeros? (b-aa-init ctx slab 16000 128 1 1 mi 0 0 cf ff sf 0 acct 1))))
+            (chk nil "aa sample path setup")
+            (let ((ok (aa-sample-loop ctx mi ff sf spk out 0)))
+              (c-aa-destroy ctx)
+              (chk ok "aa samples cross the capture ring intact")))
+          "test_aaudio_sample_path (2400 capture and far-end samples across two ring wraps)"))))
+)

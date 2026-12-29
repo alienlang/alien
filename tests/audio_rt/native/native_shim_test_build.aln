@@ -1,0 +1,131 @@
+(module native.native_shim_test_build
+  (export Bin Modes bin check-shim check-shims check-swap-rack-cxx17 inline-jobs inline-rows inlines-obj link-jobs linked? promote-inlines ran run-jobs sanitized-modes shim-bins timed-modes)
+  (import audio_rt_host_helpers :only (probe-sanitizer))
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_pool_helpers :only (Done Job result-of))
+  (import native.native_shim_test_support :only (c11-cmd fail output-of pass run-out skip))
+
+  ;; A binary of the suite: its name, the command that links it (without its output), and its run's environment.
+  (type Bin (tuple str (list str) (list str)))
+  (def bin ((name str) (link (list str)) (env (list str))) -> Bin (vec name link env))
+
+  ;; The link command of each binary.
+  (def link-jobs ((tmp str) (bins (list Bin))) -> (list Job)
+    (if (null bins) nil
+      (let ((b (car bins)))
+        (cons (cons (cat "link " (at b 0)) (append (at b 1) (list "-o" (sh/path-join tmp (at b 0))))) (link-jobs tmp (cdr bins))))))
+
+  ;; True when the binary `name` linked. The link stage already reported one that didn't.
+  (def linked? ((linked Done) (name str)) -> bool (fx= (at (result-of linked (cat "link " name)) 0) 0))
+
+  ;; The run of each binary that linked.
+  (def run-jobs ((tmp str) (linked Done) (bins (list Bin))) -> (list Job)
+    (if (null bins) nil
+      (let* ((b (car bins)) (rest (run-jobs tmp linked (cdr bins))))
+        (if (not (linked? linked (at b 0))) rest
+          (cons (cons (cat "run " (at b 0)) (append (at b 2) (list (sh/path-join tmp (at b 0))))) rest)))))
+
+  ;; Trimmed output of a binary's run, or nil after reporting its failure. One that didn't link has no run to report.
+  (def ran ((linked Done) (done Done) (name str)) -> (? str) !io
+    (if (not (linked? linked name)) nil
+      (if-some (out (output-of done (cat "run " name))) (s/trim out) nil)))
+
+  ;; Emit the real header inlines for each `(tag flags)` row.
+  ;; Keeping the original bodies in each Clang mode also instruments their atomics.
+  (def inlines-obj ((tmp str) (tag str)) -> str (sh/path-join tmp (cat "shim_inlines_" tag ".o")))
+  (def inline-jobs ((clang str) (root str) (tmp str) (rows Modes)) -> (list Job)
+    (if (null rows) nil
+      (let ((tag (car (car rows))))
+        (cons (cons (cat "native shim header inlines (" tag ")")
+                    (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                  "-ffunction-sections" "-Dinline=inline __attribute__((used))"
+                                  (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                  "-include" (if (or (equal tag "capture") (equal tag "oboe")) "native/adsp_gate.h" "native/adsp_swap_rack.h")
+                                  "-x" "c" "-c" "/dev/null" "-o" (inlines-obj tmp tag))
+                            (cdr (car rows))))
+              (inline-jobs clang root tmp (cdr rows))))))
+
+  ;; Promote just the functions Alien calls in every compiled inline object.
+  (def promote-inlines ((objcopy str) (tmp str) (rows Modes)) -> bool (!io !exec)
+    (or (null rows)
+        (let ((tag (car (car rows)))
+              (promoted (list "gate_init" "gate_publish_ready" "gate_open" "gate_try_enter" "gate_mark_gap"
+                              "swap_rack_active_latency" "swap_rack_active_idx" "swap_rack_state")))
+          (and (run-out (append (cons objcopy (globalize-flags promoted)) (list (inlines-obj tmp tag))) (cat "native shim header inlines (" tag ")"))
+               (promote-inlines objcopy tmp (cdr rows))))))
+
+  ;; The objcopy flags that make `adsp_<name>` external for each of `names`.
+  (def- globalize-flags ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "--globalize-symbol=adsp_" (car names)) (globalize-flags (cdr names)))))
+
+  ;; Build modes of the suite with their flags. The timed ones bound the commit latency, and the interposer mode also links
+  ;; and preloads `so`.
+  (type Modes (list (pair str (list str))))
+  (def timed-modes ((tmp str) (so str)) -> Modes
+    (list (cons "ubsan_trap" (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+          (cons "rt_interpose" (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" so (cat "-Wl,-rpath," tmp)))))
+
+  ;; Compiler flags of the two sanitizers that need a runtime library.
+  (def- sanitizer-flags ((tag str)) -> (list str)
+    (list "-g" (if (equal tag "tsan") "-fsanitize=thread" "-fsanitize=address,undefined") "-fno-omit-frame-pointer"))
+
+  ;; The modes among `tags` whose sanitizer runtime this host has. Report a skip for each of the others.
+  (def sanitized-modes ((clang str) (tmp str) (tags (list str))) -> Modes (!io !exec)
+    (cond ((null tags) nil)
+          ((probe-sanitizer clang tmp (car tags) (sanitizer-flags (car tags)) (sh/path-join tmp "san_probe.o"))
+           (cons (cons (car tags) (sanitizer-flags (car tags))) (sanitized-modes clang tmp (cdr tags))))
+          (t (skip (cat "(" (car tags) "): sanitizer runtime unavailable")) (sanitized-modes clang tmp (cdr tags)))))
+
+  ;; The inline objects' flags: the modes' own, except that the interposer's only matter to its link. `cxx` adds the
+  ;; Oboe comparator's object.
+  (def inline-rows ((rows Modes) (cxx bool)) -> Modes
+    (if (null rows)
+      (cons (cons "capture" (list "-fsanitize=undefined" "-fsanitize-trap=undefined")) (if cxx (list (cons "oboe" nil)) nil))
+      (cons (if (equal (car (car rows)) "rt_interpose") (cons "rt_interpose" nil) (car rows)) (inline-rows (cdr rows) cxx))))
+
+  ;; The Alien driver, Typed Alien-S leaves and native adapters linked in every mode. TSan links the TSan builds of the
+  ;; synchronizing leaves. Only the sanitized modes and Valgrind may skip the 1 us commit bound.
+  (def shim-bins ((clang str) (root str) (tmp str) (ksrc str) (so str) (rows Modes)) -> (list Bin)
+    (if (null rows) nil
+      (let* ((tag (car (car rows))) (sanitized (or (equal tag "tsan") (equal tag "asan_ubsan")))
+             (tsan (if (equal tag "tsan") "_tsan.o" ".o"))
+             (obj (lambda ((name str)) -> str (sh/path-join tmp name)))
+             (src (lambda ((rel str)) -> str (sh/path-join root (cat "ext/audio_rt/" rel)))))
+        (cons (bin (cat "shim_" tag)
+                   (append (c11-cmd clang root tmp) (cdr (car rows))
+                           (list (obj "native_shim_driver.o") (obj "adsp_native_leaf_s.o") (obj "adsp_shim_leaf_s.o")
+                                 (obj "adsp_coreaudio_core_leaf_s.o") (obj "adsp_aaudio_core_leaf_s.o") (obj "audio_test_cb_s.o")
+                                 (obj "adsp_aaudio_duplex_leaf_s.o") (obj (cat "adsp_native_core_leaf_s" tsan))
+                                 (obj "nsb_bridge.o") (obj (cat "audio_bridge_atomic" tsan)) (obj (cat "adsp_coreaudio_duplex_leaf_s" tsan))
+                                 (src "native/adsp_gate.c") (src "native/adsp_fifo.c") (src "native/adsp_swap_rack.c")
+                                 (src "apple/adsp_coreaudio_core.c") (src "apple/adsp_coreaudio_duplex.c")
+                                 (src "android/adsp_aaudio_core.c") (src "android/adsp_aaudio_duplex.c")
+                                 (inlines-obj tmp tag) ksrc "-pthread" "-lm"))
+                   (append (list "env" "-u" "ADSP_SHIM_UNTIMED" (if sanitized "ADSP_SHIM_SANITIZED=1" "ADSP_SHIM_SANITIZED=0"))
+                           (if (equal tag "rt_interpose") (list (cat "LD_PRELOAD=" so)) nil)))
+              (shim-bins clang root tmp ksrc so (cdr rows))))))
+
+  ;; Report one mode's run.
+  (def check-shim ((linked Done) (done Done) (tag str)) -> i64 !io
+    (if-some (out (ran linked done (cat "shim_" tag)))
+      (progn (if (equal tag "rt_interpose") (print out) nil)
+             (pass tag))
+      1))
+
+  ;; Report every mode's run and return how many failed.
+  (def check-shims ((linked Done) (done Done) (modes Modes)) -> i64 !io
+    (if (null modes) 0
+      (let ((r (check-shim linked done (car (car modes))))) (fx+ r (check-shims linked done (cdr modes))))))
+
+  ;; Compile the public header as strict C++17 and check both getter declarations.
+  (def check-swap-rack-cxx17 ((clangxx str) (root str)) -> i64 (!io !exec)
+    (if-some (ast (run-out (list clangxx "-std=c++17" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                                 (cat "-I" (sh/path-join root "ext/audio_rt")) "-include" "native/adsp_swap_rack.h" "-x" "c++" "/dev/null"
+                                 "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=adsp_swap_rack_") "adsp_swap_rack.h C++17"))
+      (let ((type " 'uint32_t (const struct adsp_swap_rack *)'"))
+        (if (and (s/contains ast (cat "adsp_swap_rack_state" type)) (s/contains ast (cat "adsp_swap_rack_active_idx" type)))
+          (progn (print "[OK] adsp_swap_rack.h (strict C++17)") 0)
+          (fail "adsp_swap_rack.h C++17 getter signatures")))
+      1))
+)

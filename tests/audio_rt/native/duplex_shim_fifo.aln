@@ -1,0 +1,47 @@
+(module native.duplex_shim_fifo
+  (export test-spsc-fifo-stress)
+  (import native.duplex_shim_ffi)
+  (import native.duplex_shim_memory :only (b-new chk suite-status))
+
+  ;; Consumer loop for SPSC FIFO stress test: pop in chunks of 13 and verify exact float sequence.
+  (def- fifo-verify-chunk ((out int) (got i64) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((= (ffi-read-f32 out (fx* i 4)) (f64 (fx+ got i)))
+       (fifo-verify-chunk out got (fx+ i 1) n))
+      (t nil)))
+
+  (def- fifo-consume-loop ((fifo int) (out int) (got i64) (total i64) (spins i64)) -> bool !ffi
+    (if (fx>= got total)
+      t
+      (let ((n (c-fifo-pop fifo out 13)))
+        (cond
+          ((fx= n 0)
+           (if (fx>= spins 5000000)
+             nil
+             (progn (c-yield) (fifo-consume-loop fifo out got total (fx+ spins 1)))))
+          ((fifo-verify-chunk out got 0 n)
+           (fifo-consume-loop fifo out (fx+ got n) total 0))
+          (t nil)))))
+
+  ;; All four data calls treat `f` as an empty FIFO.
+  (def- fifo-inert-p ((f int) (buf int)) -> bool !ffi
+    (zeros? (c-fifo-avail-r f) (c-fifo-avail-w f) (c-fifo-push f buf 4) (c-fifo-pop f buf 4)))
+
+  ;; Test 1: SPSC FIFO multi-threaded TSan stress + null/uninit/bad-arg guards.
+  (def test-spsc-fifo-stress () -> i64 (!io !ffi)
+    (with-mem ((backing 256 4) (out 32 4) ((fifo zf) (b-new 0)))
+      (let* ((r0 (chk (fx= (c-fifo-init fifo backing 256 1) 0) "fifo_init"))
+             (th (if (fx= r0 0) (b-fifo-start-prod fifo 10000) 0))
+             (r1 (chk (not (= th 0)) "fifo_start_prod"))
+             (ok-c (if (and (fx= r0 0) (fx= r1 0)) (fifo-consume-loop fifo out 0 10000 0) nil)))
+        (b-fifo-join-prod th (if ok-c 0 1))
+        (suite-status
+          (total r0 r1 (chk ok-c "fifo_consume sequence")
+            (chk (fx= (c-fifo-avail-r fifo) 0) "fifo empty after stress")
+            (chk (fifo-inert-p 0 out) "fifo NULL guards")
+            (chk (fifo-inert-p zf out) "fifo zeroed guards")
+            (chk (rejected? (c-fifo-init zf backing 0 1) (c-fifo-init zf backing 3 1)
+                            (c-fifo-init zf backing 256 0) (c-fifo-init zf backing 256 33)) "fifo bad init"))
+          "test_spsc_fifo_stress (10,000 frames + null/uninit guards)"))))
+)

@@ -1,0 +1,76 @@
+(module native.duplex_shim_coreaudio
+  (export test-coreaudio-duplex)
+  (import native.duplex_shim_ffi)
+  (import native.duplex_shim_memory :only (b-new b-sizeof chk fill-f32 fill-sin suite-status))
+  (import native.duplex_shim_callbacks :only (b-ca-init b-ca-render-rt b-make-bad-fifo b-spy-val-check b-spy-val-len ca-block))
+
+  ;; Loop 8 blocks of 128 frames through real W9 PFDAF AEC via CoreAudio duplex.
+  (def- ca-w9-loop ((ctx int) (far-f int) (send-f int) (far-in int) (send-out int) (spk int) (b i64)) -> i64 !ffi
+    (if (fx>= b 8)
+      0
+      (progn
+        (fill-sin far-in (fx* b 128) 0 128)
+        (let* ((p-ok (fx= (c-fifo-push far-f far-in 128) 128))
+               (r-ok (fx= (b-ca-render-rt ctx (f64 (fx* b 128)) 1 128 spk 512) 0))
+               (g-ok (fx= (c-fifo-pop send-f send-out 128) 128)))
+          (if (and p-ok r-ok g-ok) (ca-w9-loop ctx far-f send-f far-in send-out spk (fx+ b 1)) 1)))))
+
+  ;; Check `spy_slab.last_val` over the half-open ranges from 0 to each end in `ends`, which alternate between 0.0f and 1.0f.
+  (def- spy-val-runs-p ((s int) (lo i64) (bits i64) (ends (list i64))) -> bool !ffi
+    (or (null ends)
+        (and (fx= (b-spy-val-check s lo (car ends) bits) 1)
+             (spy-val-runs-p s (car ends) (if (fx= bits 0) 1065353216 0) (cdr ends)))))
+
+  ;; Spy half of test 2: validity mask, one TS jump, a failed pull, bad inits, and invalid timestamps or buffers.
+  (def- ca-spy-checks ((ctx int) (slab int) (cap int) (far-f int) (send-f int) (stats int) (dstats int)
+                       (spk int) (far-in int) (send-out int)) -> i64 (!io !ffi)
+    (with-mem (((bad-ca) (b-new 3)) (uninit-f (b-new 0)))
+      (fill-f32 far-in 0 256 0.4)
+      (b-make-bad-fifo uninit-f 0 far-in)
+      (total
+        (chk (live? bad-ca uninit-f) "ca bad-init blocks")
+        (chk (fx= (c-fifo-push far-f far-in 256) 256) "ca far push")
+        (chk (zeros? (ca-block ctx 0.0 1 spk) (ca-block ctx 128.0 1 spk) (ca-block ctx 300.0 1 spk)) "ca calls 0..2")
+        (progn (ffi-write-i32 cap 0 1) ;; fail_next = 1
+               (chk (zeros? (ca-block ctx 428.0 1 spk) (ca-block ctx 556.0 1 spk)) "ca calls 3..4"))
+        ;; Frame 512 starts a second invalid run right after [384, 512), so the two are one run of zeros.
+        (chk (and (fx= (b-spy-val-len slab) 640) (spy-val-runs-p slab 0 0 (list 1 256 257 384 513 640)))
+             "ca validity mask 640 frames")
+        (chk (and (= (ffi-read-u64 dstats 24) 1) (= (ffi-read-u64 dstats 0) 1) (= (ffi-read-u64 dstats 8) 384)
+                  (fx= (c-fifo-pop send-f send-out 256) 256)) "ca dstats + send pop")
+        (chk (rejected? (b-ca-init bad-ca 0 slab 16000 4294967295 3 cap far-f send-f stats dstats)
+                        (b-ca-init bad-ca 0 slab 0 1 1 cap far-f send-f stats dstats)
+                        (b-ca-init bad-ca 0 slab 16000 1 1 cap far-f far-f stats dstats)
+                        (b-ca-init bad-ca 0 slab 16000 1 1 cap uninit-f send-f stats dstats)) "ca bad inits")
+        (chk (and (zeros? (ca-block ctx 0.0 0 spk) (ca-block ctx 900.0 1 spk) (ca-block ctx (f64/ 0.0 0.0) 1 spk)
+                          (ca-block ctx 1200.0 1 spk) (ca-block ctx (f64/ 1.0 0.0) 1 spk) (ca-block ctx 1500.0 1 spk))
+                  (fx= (b-ca-render-rt ctx 1628.0 1 128 spk 16) -50) (zeros? (ca-block ctx 1756.0 1 spk)))
+             "ca NaN/Inf/bad-buf TS")
+        (chk (= (ffi-read-u64 dstats 24) 1) "ca ts_discontinuities stays 1"))))
+
+  ;; W9 half of test 2: the real compiled PFDAF echo canceller end to end through CoreAudio duplex.
+  (def- ca-w9-checks ((ctx int) (cap int) (far-f int) (send-f int) (stats int) (dstats int)
+                      (spk int) (far-in int) (send-out int)) -> i64 (!io !ffi)
+    (with-slab w9-slab 1
+      (c-fifo-reset far-f) (c-fifo-reset send-f)
+      (ffi-memset cap 0 8) (ffi-memset stats 0 (b-sizeof 1)) (ffi-memset dstats 0 (b-sizeof 2))
+      (if (not (and (live? w9-slab) (zeros? (b-ca-init ctx 1 w9-slab 16000 1 1 cap far-f send-f stats dstats))))
+        (chk nil "ca w9 init")
+        (let ((fails (total (chk (fx= (ca-w9-loop ctx far-f send-f far-in send-out spk 0) 0) "ca w9 8 blocks")
+                            (chk (and (= (ffi-read-u64 dstats 32) 1023) (= (ffi-read-u64 dstats 40) 1)) "ca w9 valid=1023 invalid=1"))))
+          (c-ca-destroy ctx)
+          fails))))
+
+  ;; Test 2: CoreAudio Full-Duplex (spy validity, TS jump, failed pull, NaN/Inf TS, bad-buf TS, live W9 AEC).
+  (def test-coreaudio-duplex () -> i64 (!io !ffi)
+    (with-duplex slab _cf far-f send-f ready
+      (with-mem ((cap 2 4) (stats (b-new 1)) (dstats (b-new 2)) (ctx (b-new 3)) ((spk far-in send-out) 256 4))
+        (suite-status
+          (if (not (and ready (live? ctx cap stats dstats spk far-in send-out)
+                        (zeros? (b-ca-init ctx 0 slab 16000 1 1 cap far-f send-f stats dstats))))
+            (chk nil "ca init")
+            (let ((spy-fails (ca-spy-checks ctx slab cap far-f send-f stats dstats spk far-in send-out)))
+              (c-ca-destroy ctx)
+              (fx+ spy-fails (ca-w9-checks ctx cap far-f send-f stats dstats spk far-in send-out))))
+          "test_coreaudio_duplex (validity, TS jump, failed pull, live W9 AEC)"))))
+)

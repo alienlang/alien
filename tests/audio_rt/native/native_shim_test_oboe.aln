@@ -1,0 +1,152 @@
+(module native.native_shim_test_oboe
+  (export check-oboe glibc-host? libaudio-job oboe-jobs probe-host-sdks valgrind-job)
+  (import audio_rt_host_helpers :only (find-tool host-alien-target))
+  (import sh :as sh)
+  (import valgrind_support :as vgs)
+  (import str :as s)
+  (import audio_rt_pool_helpers :only (Job))
+  (import native.native_shim_test_support :only (c11-cmd link-run pass run-out skip total))
+  (import native.native_shim_test_build :only (inlines-obj))
+
+  ;; The shim objects the Oboe binaries link.
+  (def- oboe-shims ((tmp str)) -> (list str)
+    (list (sh/path-join tmp "adsp_native_leaf_s.o") (sh/path-join tmp "adsp_shim_leaf_s.o")
+          (sh/path-join tmp "adsp_aaudio_core_leaf_s.o") (sh/path-join tmp "adsp_native_core_leaf_s.o")))
+
+  ;; True when glibc's dynamic linker runs this host's programs. The lazy-binding trace needs it.
+  (def glibc-host? () -> bool (!fs-ro !exec)
+    (let ((ver (if-some (p (find-tool "ldd"))
+                 (let ((r (sh/exec-cmd (list p "--version") ""))) (cat (at r 1) (at r 2))) "")))
+      (and (s/contains (host-alien-target) "-linux")
+           (or (s/contains ver "GNU libc") (s/contains ver "glibc") (s/contains ver "GLIBC")))))
+
+  ;; Link libaudio.so for the lazy-binding runs.
+  (def libaudio-job ((clang str) (root str) (tmp str)) -> Job
+    (cons "lazy ELF compile"
+          (append (c11-cmd clang root tmp)
+                  (list "-shared" "-fPIC" "-Wl,-z,defs" (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                        (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c"))
+                  (oboe-shims tmp) (list "-pthread" "-lm" "-o" (sh/path-join tmp "libaudio.so")))))
+
+  ;; Compile the C++ comparator, the kernel and both native shims.
+  (def oboe-jobs ((clangxx str) (clang str) (root str) (tmp str) (ksrc str)) -> (list Job)
+    (let ((src (lambda ((rel str)) -> str (sh/path-join root (cat "ext/audio_rt/" rel))))
+          (obj (lambda ((name str)) -> str (sh/path-join tmp name)))
+          (inc (cat "-I" (sh/path-join root "ext/audio_rt"))))
+      (list
+        (cons "compile Oboe comparator kernel" (list clang "-std=c11" "-O2" inc "-c" ksrc "-o" (obj "oboe_kernel.o")))
+        (cons "oboe_test compile adsp_aaudio_core.c"
+              (append (c11-cmd clang root tmp) (list "-c" (src "android/adsp_aaudio_core.c") "-o" (obj "oboe_aa.o"))))
+        (cons "compile Oboe comparator"
+              (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" inc (cat "-I" tmp)
+                    "-c" (sh/path-join root "tests/audio_rt/native_oboe_test.cc") "-o" (obj "oboe_cxx.o")))
+        (cons "oboe_test compile adsp_gate.c"
+              (append (c11-cmd clang root tmp) (list "-c" (src "native/adsp_gate.c") "-o" (obj "oboe_gate.o")))))))
+
+  ;; Link the Alien parity driver to the C++ comparator, both native shims and the kernel. The driver exits with the
+  ;; number of the case that failed.
+  (def- run-oboe ((clangxx str) (tmp str) (objs (list str))) -> i64 (!io !exec)
+    (if (link-run (append (list clangxx (sh/path-join tmp "oboe_driver.o")) objs (oboe-shims tmp)
+                          (list (sh/path-join tmp "oboe_gate.o") (sh/path-join tmp "oboe_aa.o") "-pthread" "-lm"))
+                  (sh/path-join tmp "oboe_test") "oboe_test case")
+      (progn (print "[OK] native_oboe_test (C++17 parity, teardown, GAP, counters and zero-fill)") 0)
+      1))
+
+  ;; Position of `needle` in `text` at or after `pos`, or -1 when there is none or `pos` is already missing.
+  (def- lazy-find ((text str) (needle str) (pos i64)) -> i64
+    (if (fx< pos 0) -1 (string-find text needle pos)))
+
+  ;; True when `pos` sits strictly between the two markers.
+  (def- lazy-between-p ((pos i64) (lo i64) (hi i64)) -> bool
+    (and (fx> pos lo) (fx< pos hi)))
+
+  ;; Run one lazy-binding mode and read the dynamic linker's own account of it: the validator, the zero-fill, and the
+  ;; frame-range recorder must all bind between the constructor markers, and no binding at all may fall between the
+  ;; dispatch markers. A build the linker resolved up front binds nothing in the constructor either, so it fails here
+  ;; instead of passing quietly.
+  (def- check-lazy-mode ((bin str) (mode str) (label str)) -> i64 (!io !exec)
+    (let* ((r (sh/exec-cmd (list "env" "-u" "LD_BIND_NOW" "-u" "LD_DEBUG_OUTPUT" "-u" "LD_PRELOAD" "-u" "GLIBC_TUNABLES"
+                                 "LD_DEBUG=bindings" (cat "ADSP_SHIM_LAZY_MODE=" mode) bin)
+                           ""))
+           (err (at r 2))
+           (c0 (lazy-find err "ADSP_LAZY_CTOR_BEGIN" 0))
+           (c1 (lazy-find err "ADSP_LAZY_CTOR_END" c0))
+           (d0 (lazy-find err "ADSP_LAZY_DISPATCH_BEGIN" c1))
+           (d1 (lazy-find err "ADSP_LAZY_DISPATCH_END" d0))
+           (val (lazy-find err "adsp_aa_validate_cb" c0))
+           (zero (lazy-find err "adsp_aa_zero_u32" c0))
+           (rec (lazy-find err "adsp_shim_stats_record_frames" c0))
+           (late (lazy-find err "binding file" d0)))
+      (if (and (fx= (at r 0) 0) (fx>= c0 0) (lazy-between-p c1 c0 (len err)) (fx> d0 c1) (fx> d1 d0)
+               (lazy-between-p val c0 c1) (lazy-between-p zero c0 c1) (lazy-between-p rec c0 c1)
+               (not (lazy-between-p late d0 d1)))
+        (pass (cat "lazy ELF " label ": constructor binds the callback calls, dispatch binds none"))
+        (progn (print-err (cat "[FAIL] lazy ELF " label " rc=" (str (at r 0)) " ctor=" (str c0) ".." (str c1)
+                               " dispatch=" (str d0) ".." (str d1) " validate=" (str val) " zero=" (str zero)
+                               " record_frames=" (str rec) " first-binding-after-dispatch=" (str late)))
+               1))))
+
+  ;; Audit three fresh processes linked against libaudio.so with glibc's lazy-binding trace.
+  (def- check-lazy-elf-prebind ((clangxx str) (tmp str) (glibc bool) (objs (list str))) -> i64 (!io !fs-ro !exec)
+    (if (not glibc)
+      (skip "(lazy ELF prebind): needs Linux with the glibc dynamic linker")
+      (let ((bin (sh/path-join tmp "lazy_consumer")))
+        (if (null (run-out (append (list clangxx (sh/path-join tmp "oboe-lazy.o")) objs
+                                   (list (cat "-L" tmp) "-laudio" (cat "-Wl,-rpath," tmp) "-Wl,-z,lazy" "-lm" "-o" bin)) "lazy ELF link"))
+          1
+          (total (list (check-lazy-mode bin "0" "zero-frame closed gate")
+                       (check-lazy-mode bin "c" "closed-gate zero-fill")
+                       (check-lazy-mode bin "e" "render-error zero-fill")))))))
+
+  ;; Link the comparator ABI against the two test entry points.
+  (def check-oboe ((clangxx str) (tmp str) (glibc bool)) -> i64 (!io !fs-ro !exec)
+    (let ((objs (list (sh/path-join tmp "oboe_cxx.o") (sh/path-join tmp "oboe_kernel.o") (inlines-obj tmp "oboe")
+                      (sh/path-join tmp "adsp_oboe_host_leaf_s.o"))))
+      (fx+ (run-oboe clangxx tmp objs) (check-lazy-elf-prebind clangxx tmp glibc objs))))
+
+  ;; Run `bin` under `valgrind --error-exitcode=42 --leak-check=full`. Emulated time is not
+  ;; native latency, so `ADSP_SHIM_UNTIMED=1` skips the 1 us bound here only; every other run unsets it.
+  (def valgrind-job ((vg str) (bin str)) -> Job (!fs-ro !exec)
+    (cons "valgrind"
+          (append (list "env" "ADSP_SHIM_UNTIMED=1" "ADSP_SHIM_SANITIZED=0")
+                  (vgs/valgrind-argv vg (sh/dirname bin)
+                    (list "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
+                          "--errors-for-leak-kinds=definite,indirect,possible" bin)))))
+
+  ;; Pass `label` when the leaf build and then the compile that uses it succeed.
+  (def- leaf-then-compile ((leaf (list str)) (cc (list str)) (label str)) -> i64 (!io !exec)
+    (if (and (run-out leaf (cat label " host leaf")) (run-out cc (cat "compile " label))) (pass label) 1))
+
+  ;; Probe optional Android NDK, Apple SDK, and Oboe SDK headers for host adapter compile checks (M7).
+  (def probe-host-sdks ((root str) (tmp str)) -> i64 (!io !fs-ro !exec)
+    (let* ((oboe-inc (or (sh/getenv "OBOE_INCLUDE_DIR") ""))
+           (inc (sh/path-join root "ext/audio_rt"))
+           (alien (list (sh/path-join root "build/alien") "--alien-s" "--verify-ir" "--hidden" "-O2" "--target"))
+           (r-ndk (if-some (cc (find-tool "aarch64-linux-android29-clang"))
+                    (leaf-then-compile
+                      (append alien (list "aarch64-linux-android" "--android-api" "29"
+                                          "--file" (sh/path-join inc "android/adsp_aaudio_host_leaf_s.aln")
+                                          "--out-obj" (sh/path-join tmp "aa_host_leaf.o")
+                                          "--emit-header" (sh/path-join tmp "adsp_aaudio_host_leaf_s.h")))
+                      (append (c11-cmd cc root tmp) (list "-c" (sh/path-join inc "android/adsp_aaudio_host.c") "-o" (sh/path-join tmp "aa_host.o")))
+                      "NDK API-29 adsp_aaudio_host.c")
+                    (skip "(adsp_aaudio_host.c): aarch64-linux-android29-clang not found")))
+           (r-apl (if-some (xc (find-tool "xcrun"))
+                    (leaf-then-compile
+                      (append alien (list "aarch64-apple-darwin" "--minos" "14.0" "--allow-fp-simd"
+                                          "--file" (sh/path-join inc "apple/adsp_coreaudio_host_leaf_s.aln")
+                                          "--emit-header" (sh/path-join tmp "adsp_coreaudio_host_leaf_s.h")
+                                          "--out-obj" (sh/path-join tmp "adsp_coreaudio_host_leaf_s.o")))
+                      (list xc "clang" "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" (cat "-I" inc) (cat "-I" tmp)
+                            (sh/path-join inc "apple/adsp_coreaudio_host.c"))
+                      "Apple SDK adsp_coreaudio_host.c")
+                    (skip "(adsp_coreaudio_host.c): Apple xcrun/SDK not found")))
+           (r-ob (if (equal oboe-inc "") (skip "(ADSP_HAS_OBOE): OBOE_INCLUDE_DIR not set")
+                   (if-some (cxx (find-tool "clang++"))
+                     (if-some (_out (run-out (list cxx "-std=c++17" "-fsyntax-only" "-DADSP_HAS_OBOE" (cat "-I" inc) (cat "-I" tmp)
+                                                   "-isystem" oboe-inc (sh/path-join root "tests/audio_rt/native_oboe_test.cc")) "ADSP_HAS_OBOE syntax"))
+                       (pass "ADSP_HAS_OBOE syntax")
+                       1)
+                     0))))
+      (total (list r-ndk r-apl r-ob))))
+)

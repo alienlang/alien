@@ -1,0 +1,92 @@
+(module native.native_leaf_posix_callbacks
+  (export clap-vtable! invalid-vtable! rack-vtable! reg-ev-get reg-ev-sz wide-vtable!)
+  (import native.native_leaf_cases :only (repeat))
+  (import native.native_leaf_layout :only (offset))
+  (import driver_common :only (kernel-vtable!))
+  (import native.native_leaf_posix_ffi)
+
+  ;; Count every callback except the invalid ABI query and the original channel probes.
+  (def- bump () -> i64 !ffi
+    (let ((p (callback-state))) (ffi-write-i32 p 0 (+ (ffi-read-i32 p 0) 1)) 0))
+
+  ;; The ABI query returns an unsupported version before any other callback is permitted.
+  (def- bad-abi-v () -> i64 99)
+  ;; The corresponding valid kernel identifies its ABI and records the query.
+  (def- ok-abi-v () -> i64 !ffi (bump) 1)
+  ;; Layout hash and metadata for the minimal rack fixture.
+  (def- bad-hash () -> int !ffi (bump) 1)
+  ;; Use the same fixed metadata for the default sample fixture.
+  (def- bad-u32 () -> i64 !ffi (bump) 128)
+  ;; Read the changing channel count without incrementing the ABI spy.
+  (def- test-ci-fn () -> i64 !ffi (ffi-read-u32 (callback-state) 4))
+  ;; Read the changing output channel count without incrementing the ABI spy.
+  (def- test-co-fn () -> i64 !ffi (ffi-read-u32 (callback-state) 8))
+  ;; The max-frame probe participates in ABI-order checks.
+  (def- test-mf-fn () -> i64 !ffi (bump) (ffi-read-u32 (callback-state) 12))
+
+  ;; CLAP kernel callbacks for the reset and clamped-event regressions.
+  (def- reg-ci0 () -> i64 0)
+  (def- reg-co2 () -> i64 2)
+  (def- reg-sb () -> i64 256)
+  (def- reg-sa () -> i64 128)
+  (def- reg-ok-i ((slab int) (rate i64)) -> i64 0)
+  (def- reg-ps ((slab int) (id i64) (value f64)) -> i64 !ffi
+    (if (< id 8) (ffi-write-f64 (callback-state) (+ 16 (* id 8)) value)) 0)
+  (def- reg-pf ((slab int)) -> i64 0)
+  (def- reg-pos ((slab int) (out int)) -> i64 !ffi (ffi-write-i32 out 0 0) 0)
+  (def- reg-rp ((slab int) (events int) (n i64)) -> i64 !ffi
+    (if (> n 0) (ffi-write-f64 (callback-state) 80 (ffi-read-f64 events (offset adsp-event value)))) 0)
+  (def- reg-pr ((slab int) (ins int) (outs int) (n i64)) -> i64 !ffi
+    ;; Distinct nonzero samples cannot come from an untouched or silence-filled scratch buffer.
+    (let ((left (ffi-read-ptr outs 0)) (right (ffi-read-ptr outs 8)))
+      (repeat (i n)
+        (ffi-write-f32 left (* i 4) 0.25)
+        (ffi-write-f32 right (* i 4) -0.5)))
+    0)
+  (def reg-ev-sz ((events int)) -> i64 1)
+  (def reg-ev-get ((events int) (i i64)) -> int !ffi
+    (if (= i 0) (ffi-read-ptr (ffi-read-ptr events (offset clap-input-events ctx)) 0) 0))
+
+  ;; Count the init method if the fixture reaches it.
+  (def- bad-init ((unused0 int) (unused1 i64)) -> i64 !ffi (bump))
+
+  ;; Count the ps method if the fixture reaches it.
+  (def- bad-ps ((unused0 int) (unused1 i64) (unused2 f64)) -> i64 !ffi (bump))
+
+  ;; Count the ts method if the fixture reaches it.
+  (def- bad-ts ((unused0 int) (unused1 i64) (unused2 int) (unused3 i64)) -> i64 !ffi (bump))
+
+  ;; Count the bs method if the fixture reaches it.
+  (def- bad-bs ((unused0 int) (unused1 i64) (unused2 int) (unused3 i64)) -> i64 !ffi (bump))
+
+  ;; Count the pf method if the fixture reaches it.
+  (def- bad-pf ((unused0 int)) -> i64 !ffi (bump))
+
+  ;; Count the pos method if the fixture reaches it.
+  (def- bad-pos ((unused0 int) (unused1 int)) -> i64 !ffi (bump))
+
+  ;; Count the rp method if the fixture reaches it.
+  (def- bad-rp ((unused0 int) (unused1 int) (unused2 i64)) -> i64 !ffi (bump))
+
+  ;; Count the pr method if the fixture reaches it.
+  (def- bad-pr ((unused0 int) (unused1 int) (unused2 int) (unused3 i64)) -> i64 !ffi (bump))
+
+  ;; Count the pi method if the fixture reaches it.
+  (def- bad-pi ((unused0 int) (unused1 int) (unused2 int) (unused3 i64)) -> i64 !ffi (bump))
+
+  ;; Build the invalid callback table from its real C signatures.
+  (def invalid-vtable! ((p int)) -> i64 !ffi
+    (kernel-vtable! p (bad-abi-v bad-hash bad-u32 bad-u32 bad-u32 bad-u32 bad-u32 bad-u32 bad-u32) (bad-init bad-ps bad-ts bad-bs bad-pf bad-pos bad-rp bad-pr bad-pi)))
+
+  ;; Build the wide callback table from its real C signatures.
+  (def wide-vtable! ((p int)) -> i64 !ffi
+    (kernel-vtable! p (ok-abi-v bad-hash bad-u32 bad-u32 bad-u32 test-ci-fn test-co-fn bad-u32 bad-u32) (bad-init bad-ps bad-ts bad-bs bad-pf bad-pos bad-rp bad-pr bad-pi)))
+
+  ;; Build the rack callback table from its real C signatures.
+  (def rack-vtable! ((p int)) -> i64 !ffi
+    (kernel-vtable! p (ok-abi-v bad-hash bad-u32 bad-u32 test-mf-fn test-ci-fn test-co-fn bad-u32 bad-u32) (bad-init bad-ps bad-ts bad-bs bad-pf bad-pos bad-rp bad-pr bad-pi)))
+
+  ;; Build the clap callback table from its real C signatures.
+  (def clap-vtable! ((p int)) -> i64 !ffi
+    (kernel-vtable! p (ok-abi-v bad-hash reg-sb reg-sa bad-u32 reg-ci0 reg-co2 reg-ci0 bad-u32) (reg-ok-i reg-ps bad-ts bad-bs reg-pf reg-pos reg-rp reg-pr bad-pi)))
+)
