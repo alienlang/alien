@@ -1710,6 +1710,15 @@
            (null (ask ctx "test-get" (list "violations"))))
     (check main "smaller block breaks reqntid" (= (c/launch-rc ctx f 1 1 1 32 0 s nil) 400))
     (check main "larger block breaks maxntid" (= (c/launch-rc ctx f 1 1 1 512 0 s nil) 400))
+    (check main "block 1025 never reaches the driver" (= (c/launch-rc ctx f 1 1 1 1025 0 s nil) 400))
+    (check main "grid y 65535 runs" (= (c/launch-rc ctx f 1 65535 1 64 0 s nil) 0))
+    (check main "grid y 65536 breaks" (= (c/launch-rc ctx f 1 65536 1 64 0 s nil) 400))
+    (check main "grid z 65535 runs" (= (c/launch-rc ctx f 1 1 65535 64 0 s nil) 0))
+    (check main "grid z 65536 breaks" (= (c/launch-rc ctx f 1 1 65536 64 0 s nil) 400))
+    (check main "grid x limit runs" (= (c/launch-rc ctx f 2147483647 1 1 64 0 s nil) 0))
+    (check main "grid x past the limit breaks" (= (c/launch-rc ctx f 2147483648 1 1 64 0 s nil) 400))
+    (check main "pow2 reaches 2^30" (= (c/pow2-ceil 1073741823) 1073741824))
+    (check main "pow2 stops at 2^30" (= (c/pow2-ceil 1073741825) 1073741824))
     (check main "shared memory needs the attribute"
            (= (c/launch-rc ctx f 1 1 1 64 49153 s nil) 400))
     (check main "mock recorded each refusal"
