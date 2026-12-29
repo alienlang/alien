@@ -416,14 +416,14 @@
                       (must! (fx= (mxdq! api dst q sy (car ns)) -1) "MX dq bad dim")
                       (must! (fx= (mxdot! api out x q sy (car ns)) -1) "MX dot bad dim")
                       (must! (fx= (mxq! api q sy x (car ns)) -1) "MX quant bad dim")
-                      (self self (cdr ns))))))) (mxbad mxbad (list -1 -32 1073741825 1073741856 1 15 16 17 31 33 48 80)))
+                      (self self (cdr ns))))))) (mxbad mxbad (list -1 -32 1073741825 1073741856 1 2 4 8 15 16 17 31 33 48 80)))
     (ffi-write-u8 sy 0 60)
     (let ((nvbad (lambda (self ns)
                   (if (null ns) 0
                     (progn
                       (must! (fx= (nvdq! api dst q sy macro (car ns)) -1) "NV dq bad dim")
                       (must! (fx= (nvdot! api out x q sy macro (car ns)) -1) "NV dot bad dim")
-                      (self self (cdr ns))))))) (nvbad nvbad (list -1 -16 1073741825 1073741840 1 8 15 17 24 31 33 40)))
+                      (self self (cdr ns))))))) (nvbad nvbad (list -1 -16 1073741825 1073741840 1 2 4 8 15 17 24 31 33 40)))
     (let ((nulls (lambda (self ns)
                    (if (null ns) 0
                      (let ((n (car ns)))
