@@ -1,0 +1,63 @@
+;;; tests/ml/w31_pure_drivers/m19_names.aln
+;;; The C names that the m19 whitebox suite looks up through its bridge table (bridge_table.aln). A name that the image does not
+;;; define fails the build of the table, so a renamed field or function is reported before the suite runs.
+
+(module m19_names
+  (export m19-keys m19-fields)
+
+  ;; Constants, globals, types and functions, as bridge_table.aln spells them.
+  (def m19-keys () -> (list str)
+    (list
+      "CUDA_ERROR_UNKNOWN" "DT_BF16" "DT_F32" "DT_U8" "FE_DOWNWARD" "FE_TONEAREST" "FE_TOWARDZERO" "FE_UPWARD"
+      "POP_FILL" "REF_HANDLE" "RT_CGN_KERNEL" "RT_CGN_MEMCPY" "RT_CGN_MEMSET" "RT_CG_MEM_DEVICE"
+      "RT_CG_PTR_ATTR_DEVICE_ORDINAL" "RT_CG_PTR_ATTR_MEMORY_TYPE" "RT_CG_PTR_ATTR_RANGE_SIZE"
+      "RT_CG_PTR_ATTR_RANGE_START" "RT_CPU_HAS_AVX512_BF16" "RT_DLPACK_ARG_STATIC" "RT_DLPACK_RUN_NO_CGRAPH"
+      "RT_FLASH_K" "RT_FLASH_LSE" "RT_FLASH_NORM" "RT_FLASH_NSLOTS" "RT_FLASH_O" "RT_FLASH_Q" "RT_FLASH_V"
+      "RT_PLAN_BIND_STREAK" "RT_POOL_MAX_THREADS" "__AVX512BW__" "__AVX512F__" "__AVX512VNNI__"
+      "&g_rt_bf16_ws_fail_above" "&g_rt_scratch_oom11_skip" "&g_rt_scratch_oom_mask" "&g_w32b_attr_calls"
+      "&g_w32b_copy_reads" "&g_w32b_copy_writes" "&g_w32b_dtod_calls" "&g_w32b_dtod_dsts" "&g_w32b_dtod_orig"
+      "&g_w32b_kernel_writes" "&g_w32b_launch_rc" "&g_w32b_launches" "&g_w32b_lk_calls" "&g_w32b_lk_orig"
+      "&g_w32b_lk_seen" "&g_w32b_lk_watch" "&g_w32b_memset_reads" "&g_w32b_memset_writes" "&g_w32b_node_count"
+      "&g_w32b_nodes" "&g_w32b_params" "&g_w32b_range_base" "&g_w32b_range_size" "&g_w32b_type_reads"
+      "&g_w32b_written_node" "&g_w32b_written_word" "sizeof(RtCgAllocIdx)" "sizeof(RtCgAllocLog)"
+      "sizeof(RtCgKernelParams)" "sizeof(RtCgMemcpy3D)" "sizeof(RtCgMemsetParams)" "sizeof(RtCgPatch)"
+      "sizeof(RtCgPatchApi)" "sizeof(RtCgpBufDesc)" "sizeof(RtCgpInterval)" "sizeof(RtCgpNode)" "sizeof(RtCgpSite)"
+      "sizeof(RtCompiledPlan)" "sizeof(RtCudaGraph)" "sizeof(RtDlPlanStats)" "sizeof(RtDlpInterval)"
+      "sizeof(RtDlpackScratch)" "sizeof(RtFlashShape)" "sizeof(RtPlanOp)" "sizeof(RtSlot)" "sizeof(RtSm90WgmmaState)"
+      "sizeof(RtState)" "fn:rt_cuda_flash_fwd" "fn:rt_cuda_flash_train_fwd" "fn:w32b_capture_query_fails"
+      "fn:w32b_copy_get" "fn:w32b_copy_set" "fn:w32b_dtod_spy" "fn:w32b_get_nodes" "fn:w32b_kernel_get"
+      "fn:w32b_kernel_set" "fn:w32b_launch" "fn:w32b_lk_spy" "fn:w32b_memset_get" "fn:w32b_memset_set"
+      "fn:w32b_node_type" "fn:w32b_param_info" "fn:w32b_ptr_attr" "fn:w32b_tmap_encode"))
+  ;; Fields, as a root type or variable and the paths inside it.
+  (def m19-fields () -> (list (list str))
+    (list
+      (list "FfiCtxSlot" "st")
+      (list "RtCgAllocIdx" "has_overflow" "valid")
+      (list "RtCgAllocLog" "active" "bytes" "cap" "n" "ptrs")
+      (list "RtCgKernelParams" "func" "kernel_params")
+      (list "RtCgMemcpy3D" "depth" "dst_dev" "dst_type" "height" "src_dev" "src_type" "width_bytes")
+      (list "RtCgMemsetParams" "dst" "element_size" "height" "width")
+      (list "RtCgPatch" "all_poisoned" "api.ptr_attr" "buf_leaf" "count" "desc" "first" "n_nodes" "n_sites" "nbuf"
+            "node_sets" "nodes" "ok" "sites" "tree" "tree.seg_has_alive")
+      (list "RtCgPatchApi" "fn_pinfo" "get_nodes" "kn_get" "kn_set" "mc_get" "mc_set" "ms_get" "ms_set" "node_type")
+      (list "RtCgpBufDesc" "base" "cand" "limit" "span")
+      (list "RtCgpInterval" "idx" "last" "lo")
+      (list "RtCgpNode" "node" "type")
+      (list "RtCgpSite" "buf" "delta" "node" "where")
+      (list "RtCompiledPlan" "cg_bind_enable" "cg_bind_never" "cg_bind_want" "cg_last_ptr" "cg_n_in" "cg_n_out"
+            "cg_patch" "cg_ptr_streak" "n_ops" "ops")
+      (list "RtCudaGraph" "failed_capture")
+      (list "RtDlPlanStats" "cg_captures")
+      (list "RtDlPtrArg" "dev_ptr" "dtype" "flags" "numel")
+      (list "RtDlpInterval" "last" "lo" "out_idx")
+      (list "RtDlpackScratch" "ov_intervals")
+      (list "RtFlashShape" "b" "bshd" "causal" "d" "hkv" "hq" "scale" "sk" "sq")
+      (list "RtPlanOp" "kind" "klaunch" "refs[0]" "refs[0].handle" "refs[0].kind" "scalar.val.u64")
+      (list "RtSlot" "dev_ptr" "dlp_ref_seen" "dtype" "flash_delta_ready" "gen" "in_use" "is_cuda" "is_external"
+            "is_readonly" "nbytes" "numel" "reuse_seen")
+      (list "RtSm90WgmmaState" "fn_attn_90a[0][1]" "fn_attn_90a[1][1]" "fn_tmap_encode" "has_sm90a" "initialized"
+            "num_sms")
+      (list "RtState" "bf16_ws" "bf16_ws_busy" "bf16_ws_cap" "cg_patch_node_sets" "cgraphs" "cu.capturing_gid"
+            "cu.cuLaunchKernel" "cu.cuMemcpyDtoDAsync_v2" "cu.cuStreamIsCapturing" "cu.is_capturing" "cu.loaded"
+            "cu.sm90a_wgmma" "cu.stream" "dlp_ref_gen" "dlp_scratch" "flash_b128_teardown" "handle_seed" "is_cuda"
+            "poisoned" "pool" "reuse_gen" "slots" "sm_arch"))))

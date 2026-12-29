@@ -8,9 +8,13 @@
 ;;;   5. st_w32b_dlpack_overlap_bigo
 ;;;   6. st_w32b_dlpack_eager_cuda_public (against mock_libcuda.so)
 ;;;   7. st_w32b_cg_patch_bigo
+;;; The suite calls the runtime's private functions directly, under the wb_ names that ml_rt_whitebox.aln gives them. Fixtures over
+;;; its private structs are in m19_fixtures.aln and the fake driver calls in m19_hooks.als, both of which only set up and observe.
 
 (import str :as s)
 (import ml_ffi_pure_helpers :only (push-repeat! umax))
+(import whitebox_kit :only (open-table! k wrong-fact))
+(import m19_fixtures)
 
 ;; ===========================================================================
 ;; Hygienic, fail-closed macro layer (extern tables, loops, RAII, scopes)
@@ -19,14 +23,14 @@
 ;; Maps compact C-ABI type shorthand to Alien extern-c or wrapper types (fail-closed).
 (def- m-ext-type (t0)
   (cond
-    ((eq t0 'p) 'c-ptr) ((eq t0 's) 'c-str) ((eq t0 'v) 'void)
+    ((eq t0 'p) 'c-ptr) ((eq t0 's) 'c-str) ((eq t0 'v) 'void) ((eq t0 'b) 'bool) ((eq t0 'f) 'f32)
     ((or (eq t0 'i32) (eq t0 'i64) (eq t0 'u32) (eq t0 'u64)) t0)
     (t (error (cat "def-externs!: unknown C type " (str t0))))))
 
 (def- m-aln-type (t0)
   (cond
     ((or (eq t0 'p) (eq t0 'u64) (eq t0 'u32)) 'int)
-    ((or (eq t0 'i32) (eq t0 'i64)) 'i64)
+    ((or (eq t0 'i32) (eq t0 'i64) (eq t0 'b)) 'i64)
     ((eq t0 's) 'str)
     (t (error (cat "def-externs!: unsupported checked param type " (str t0))))))
 
@@ -46,7 +50,8 @@
     (let ((nm (sym (cat "a" (str i)))))
       (m-params (cdr ts) (fx+ i 1) mode
                 (cons (cond ((eq mode 'c) (list nm (m-ext-type (car ts))))
-                            ((eq mode 'aln) (list nm (m-aln-type (car ts)))) (t nm))
+                            ((eq mode 'aln) (list nm (m-aln-type (car ts))))
+                            ((and (eq mode 'flag) (eq (car ts) 'b)) (list 'not (list 'fx= nm 0))) (t nm))
                       acc)))))
 
 (def- m-sig-items (pfx pts ret items acc)
@@ -75,6 +80,13 @@
                   (ext (list 'extern-c raw cs (m-params pts 0 'c nil) '-> 'c-ptr))
                   (wrp (list 'def- nm (m-params pts 0 'aln nil) '-> 'int '(!io !ffi)
                          (list 'check-ptr! (cons raw (m-params pts 0 'arg nil)) (nth 4 r)))))
+             (m-ext-rows pfx (cdr rows) (cons wrp (cons ext acc))))))
+        ;; A function with C bools (type b), which its wrapper takes and returns as 0 / 1.
+        ((eq (car r) ':flags)
+         (if (not (fx= (length r) 5)) (error "def-externs!: :flags requires (name csym pts ret)")
+           (let* ((nm (nth 1 r)) (raw (sym (cat (str nm) "-raw"))) (pts (nth 3 r)) (ret (nth 4 r)) (call (cons raw (m-params pts 0 'flag nil)))
+                  (ext (list 'extern-c raw (cat pfx (nth 2 r)) (m-params pts 0 'c nil) '-> (m-ext-type ret)))
+                  (wrp (list 'def- nm (m-params pts 0 'aln nil) '-> (if (eq ret 'v) 'any 'i64) '!ffi (if (eq ret 'b) (list 'if call 1 0) call))))
              (m-ext-rows pfx (cdr rows) (cons wrp (cons ext acc))))))
         ((and (fx= (length r) 3) (symbolp (nth 0 r)))
          (m-ext-rows pfx (cdr rows)
@@ -106,7 +118,7 @@
         ((and (eq tag ':alloc) (fx= n 5))
          (cons (list v (list 'alloc! (nth 2 spec) (nth 3 spec) (nth 4 spec))) (list 'c-free v)))
         ((and (eq tag ':align) (fx= n 5))
-         (cons (list v (list 'check-ptr! (list 'wb-memalign (nth 2 spec) (nth 3 spec)) (nth 4 spec))) (list 'c-free v)))
+         (cons (list v (list 'memalign! (nth 2 spec) (nth 3 spec) (nth 4 spec))) (list 'c-free v)))
         ((and (eq tag ':free) (fx= n 3)) (cons (list v (nth 2 spec)) (list 'c-free v)))
         ((and (eq tag ':free-with) (fx= n 4)) (cons (list v (nth 3 spec)) (list (nth 2 spec) v)))
         ((and (eq tag ':let) (fx= n 3)) (cons (list v (nth 2 spec)) nil))
@@ -274,7 +286,7 @@
       `(fold-list! ,(nth 1 spec) ,(nth 3 spec) (lambda (,(nth 0 spec) ,ab) -> ,(nth 1 ab) ,@body)))))
 
 ;; ===========================================================================
-;; C-ABI extern declarations (libc, public libalien_ml_rt, w32b whitebox)
+;; C-ABI extern declarations (libc, public and private functions of the runtime)
 ;; ===========================================================================
 
 (def- check! ((ok bool) (msg str)) -> bool !io
@@ -285,10 +297,15 @@
 
 (def-externs! ""
   (c-calloc "calloc" (u64 u64) p) (c-malloc "malloc" (u64) p) (c-free "free" (p) v)
-  (c-getenv "getenv" (s) p) (c-dlsym "dlsym" (p s) p))
+  (c-getenv "getenv" (s) p) (c-dlsym "dlsym" (p s) p)
+  (wb-memset "memset" (p i32 u64) p) (wb-memcmp "memcmp" (p p u64) i32) (wb-memcpy "memcpy" (p p u64) p)
+  (wb-fegetround "fegetround" () i32) (wb-fesetround "fesetround" (i32) i32))
 
 (def- alloc! ((n int) (sz int) (what str)) -> int (!io !ffi)
   (let ((p (c-calloc n sz))) (check! (not (= p 0)) (cat "calloc " what)) p))
+
+;; n bytes at a multiple of al that hold no defined value yet.
+(def- memalign! ((al i64) (n int) (what str)) -> int (!io !ffi) (check-ptr! (wb-memalign al n) what))
 
 ;; DLPack interval and overlap planner leaves of ext/ml/kernels/rt_wave_mods/rt_w7_dlpack_leaves.aln; slices are (address, bytes) pairs.
 (def-externs! "w7dl_"
@@ -304,99 +321,51 @@
   (dlp-plan-stats "dlpack_plan_stats" (p i64 p) i32)
   (dlp-load-ptx "dlpack_load_ptx" (p s u32 u32 u32 u32 p u64 p) i32))
 
-(def-externs! "w32b_"
-  ;; Checked fixture allocators (each emits -raw extern-c + checked wrapper).
-  (:checked wb-hsoc-new "hsoc_new" () "W32bHsocCtx")
-  (:checked wb-dlp-scr-new "dlp_scratch_new" () "RtDlpackScratch")
+;; Private functions of the runtime. The five that need AVX-512 BF16 or VNNI are null where it was built without them.
+(def-externs! "wb_"
+  (:sig () v (wb-ffi-lock "ffi_lock") (wb-ffi-unlock "ffi_unlock"))
+  (:sig (u32 p u64) u32
+    (wb-ieee-crc "rt_ieee_crc32_update") (wb-ann-crc32c-sw "rt_ann_crc32c_sw_update") (wb-ann-crc-hw "rt_ann_crc_update"))
+  (wb-make-handle "rt_make_handle" (i32 u64) u64)
+  (wb-f32-to-bf16-raw "rt_f32_to_bf16" (f) u32)
+  (:flags wb-bf16-prepacked "rt_cpu_bf16_gemm_prepacked" (p p p p i64 i64 i64 b b b i32) i32)
+  (:flags wb-bf16-range "rt_cpu_bf16_gemm_tile" (p p p i64 i64 i64 b b i64 i64 i64 i64 p) v)
+  (:flags wb-gemm-run "rt_gemm_run" (p i32 p p p i64 i64 i64 b b) b)
+  (:flags wb-gemv-range "rt_gemv_f32_nrange" (p p p i64 i64 b i64 i64) v)
+  (wb-lv-gemv-rows "rt_lv_gemv_rows_f32" (p p p i64 i64 i64 i64 i64) v)
+  (:flags wb-q4-quant-a "rt_ls_q4g32_quant_a_vnni" (p i64 p p p p) b)
+  (wb-q4-vnni "rt_ls_q4g32_vnni" (p p p p p p p i64 i64 i64) v)
   (:checked wb-dlp-ensure-scr "dlp_ensure_scratch" (p) "dlp_ensure_scratch")
-  (:checked wb-plan-new "plan_new" () "RtCompiledPlan")
-  (:checked wb-slots-alloc "slots_alloc" (u64) "RtSlot[]")
-  (:checked wb-rt-st-new "rt_state_new" () "RtState")
-  (:checked wb-plan-ops-alloc "plan_ops_alloc" (i32) "RtPlanOp[]")
-  (:checked wb-cgp-pa-new "cgp_mock_pa_new" (i32 p) "RtCgPatch")
-  (:checked wb-cgp-seg-new "cgp_segtree_new" (i32 p p p p p p) "RtCgPatch segtree")
-  ;; Shared-signature forwarders.
-  (:sig (p) v
-    wb-hsoc-free wb-hsoc-reset-seed wb-hsoc-arm-cap-fail
-    (wb-plan-bind-clear "plan_clear_cg_bind") (wb-rt-st-free "rt_state_free")
-    (wb-dtod-install "dtod_spy_install") (wb-dtod-restore "dtod_spy_restore")
-    (wb-lk-install "lk_spy_install") (wb-lk-restore "lk_spy_restore")
-    wb-lk-watch-arm (wb-aidx-free "alloc_idx_free") wb-cgp-free)
-  (:sig () i32
-    wb-timing-enabled (wb-has-bf16 "has_avx512_bf16") (wb-has-vnni "has_avx512_vnni")
-    wb-fegetround wb-hsoc-launch-n wb-dt-bf16 wb-dt-u8 wb-plan-bind-streak-const)
-  (:sig () v
-    wb-ffi-lock wb-ffi-unlock (wb-pa-reset "ptr_attr_reset")
-    wb-dtod-reset wb-lk-watch-disarm (wb-comp-reset "comp_stats_reset"))
-  (:sig () u64
-    wb-mono-ns (wb-pa-calls "ptr_attr_calls") wb-dtod-calls wb-lk-calls
-    (wb-aidx-sizeof "alloc_idx_sizeof"))
-  (:sig (p) i32
-    wb-bf16-ws-busy-get wb-hsoc-is-poisoned (wb-aidx-valid "alloc_idx_valid")
-    (wb-aidx-has-ovf "alloc_idx_has_ovf") (wb-cgp-all-p "cgp_all_poisoned"))
-  (:sig (p i32 u64) v
-    wb-memset (wb-hsoc-slot-set-dp "hsoc_slot_set_devptr") (wb-slot-set-nb "slot_set_nbytes")
-    (wb-plan-op-fill "plan_op_set_fill_u64") wb-cgp-retarget)
-  (:sig (p) u64 wb-bf16-tile-bytes wb-bf16-ws-ptr wb-bf16-ws-cap (wb-rt-st-nsets "rt_state_cgp_node_sets"))
-  (:sig (p i32) v
-    wb-bf16-ws-busy-set (wb-plan-bind-en "plan_set_cg_bind_enable")
-    (wb-rt-st-set-cuda "rt_state_set_cuda") wb-plan-ops-zero)
-  (:sig (u32 p u64) u32 wb-flx-crc wb-vd-crc wb-ann-crc32c-sw wb-ann-crc-hw)
-  (:sig (p) u32
-    (wb-rt-st-get-rgen "rt_state_get_reuse_gen") (wb-rt-st-next-dgen "rt_state_next_dlp_ref_gen")
-    (wb-cgp-sha1 "cgp_seg_has_alive1"))
-  (:sig (p i32) i32
-    (wb-hsoc-cap-failed "hsoc_capture_failed") (wb-plan-bind-want-get "plan_get_cg_bind_want")
-    (wb-plan-ptr-streak "plan_get_cg_ptr_streak"))
-  (:sig (p i32) p wb-slot-ptr-at (wb-rt-st-slot-ptr "rt_state_slot_ptr") wb-plan-lookup)
-  (:sig (p i32 i32) v
-    (wb-hsoc-slot-ro "hsoc_slot_set_ro") (wb-plan-bind-never "plan_set_cg_bind_never")
-    (wb-plan-bind-want-set "plan_set_cg_bind_want"))
-  (:sig () u32 wb-oom11-skip-get (wb-lk-seen-bits "lk_watch_seen_bits"))
-  (:sig (i32) i32 wb-fesetround wb-fe-mode)
-  (:sig (p) p wb-raw-state (wb-dlp-scr-ov "dlp_scratch_ov_ptr"))
-  (:sig (p i32) u32 (wb-hsoc-slot-dr "hsoc_slot_delta_ready") (wb-rt-st-slot-dseen "rt_state_slot_dlp_ref_seen"))
-  (:sig (p i32) u64 (wb-hsoc-slot-get-dp "hsoc_slot_get_devptr") (wb-plan-last-ptr "plan_get_cg_last_ptr"))
-  (:sig (p p i32 i32) v wb-plan-bind-cgp wb-plan-restore-cgp)
-  (:sig (p p u64) i32 wb-memcmp wb-cgp-commit)
-  (:sig (p u32 u32) v (wb-rt-st-set-rgen "rt_state_set_reuse_gen") (wb-rt-st-set-dgen "rt_state_set_dlp_ref_gen"))
-  (:sig (u32) v wb-oom-mask-set wb-oom11-skip-set)
-  ;; Unique-signature forwarders.
-  (wb-mallinfo2-bytes () i64) (wb-memalign "posix_memalign" (u64 u64) p)
-  (wb-memcpy (p p u64) v) (wb-make-handle (i32 u32) u64)
-  (wb-f32-to-bf16 (u32) u32) (wb-bf16-scr-alloc "bf16_scratch_alloc" () p)
-  (wb-bf16-tile "bf16_gemm_tile" (p p p i64 i64 i64 i32 i32 p) v)
-  (wb-bf16-prepacked "bf16_gemm_prepacked" (p p p p i64 i64 i64 i32 i32 i32 i32) i32)
-  (wb-gemm-run-bf16 (p p p p i64 i64 i64 i32 i32) i32)
-  (wb-bf16-ws-fail-set "bf16_ws_fail_above_set" (u64) v)
-  (wb-gemv-nrange "gemv_f32_nrange" (p p p i64 i64 i64 i64) v)
-  (wb-lv-gemv-rows "lv_gemv_rows_f32" (p p p i64 i64 i64 i64 i64) v)
-  (wb-q4-quant-a "q4g32_quant_a_vnni" (p i64 p p p p) i32)
-  (wb-q4-vnni "q4g32_vnni" (p p p p p p p i64 i64 i64) v)
-  (wb-hsoc-init-slot (p i32 i32 i64 u64 u64) v)
-  (wb-hsoc-set-cap "hsoc_set_capture" (p i32 i32 i32) v)
-  (wb-hsoc-set-launch (i32 i32) v) (wb-hsoc-call-flash (p i32 i32 i32 i32 p p u64) i32)
-  (wb-hsoc-init-fp8-slot (p i32 i32 i64 u64 u32) v)
-  (wb-hsoc-call-fp8 "hsoc_call_fp8_verb" (p p p p p p p p u64) i32)
-  (wb-slot-set-cuda-ext (p i32 u64 u64) v)
-  (wb-dlp-prearm "dlp_prearm_static" (p p i32 p p i32 p p) v)
-  (wb-rt-st-set-slot "rt_state_set_slot_cuda" (p i32 u32 u64 u64) v)
-  (wb-plan-set-ops (p p i32) v) (wb-plan-op-ref "plan_op_set_ref_handle" (p i32 i32 u64) v)
-  (wb-pa-cfg "ptr_attr_cfg" (u64 u64) v) (wb-cgp-set-nbok "cgp_set_nbuf_ok" (p i32 p) v)
+  (wb-dlp-prearm "dlp_prearm_static_inputs" (p p i32 p p i32 p p) v)
   (wb-dlp-cg-patch "dlp_cg_patch_dsts" (p p i32 p i32 p p) p)
-  (wb-plan-reuse-dsts "plan_cg_reuse_dsts" (p p p i32 p p p) v)
-  (wb-plan-val-reuse "plan_validate_reuse_outs" (p i32 p p) i32)
-  (wb-dtod-dst-at (u64) u64) (wb-slot-dev-range (p u64 p p) i32)
-  (wb-dlp-collect-ex "dlp_collect_refs_ex" (p p p u64 p p) i32)
-  (wb-dlp-collect "dlp_collect_refs" (p p p p p) i32)
-  (wb-dlp-any-ref-ov "dlp_any_ref_overlaps" (p p u64 u64) i32)
-  (wb-plan-save-cgp (p p p p) v) (wb-closed-range "closed_range_u64" (u64 u64 p) i32)
-  (wb-aidx-build "alloc_idx_build" (p p p i32) v) (wb-uniq-idx "unique_indexed" (p u64 u64) i32)
-  (wb-scalar-clash (p p i32 p p p) v) (wb-cgp-match (p u64) i32)
-  (wb-cgp-poison "cgp_poison_range" (p u64 u64 i32) v)
-  (wb-cgp-scan "cgp_scan_addr" (p i32 u64 u64 u64 i32 p) i32)
-  (wb-cgp-inspect (p i32 i32) u64) (wb-cgp-create-k (u64 u64 p i32) p)
-  (wb-comp-stat (i32) u64) (wb-cgp-create-specs (p u64 i32 u64 p i32 p) p))
+  (wb-plan-reuse-dsts "dlp_cg_patch_reuse_slots" (p p p i32 p p p) v)
+  (wb-plan-val-reuse "ffi_plan_validate_reuse_outs" (p i32 p p) i32)
+  (wb-plan-lookup "rt_plan_lookup" (p i32) p)
+  (wb-rt-st-next-dgen "rt_state_next_dlp_ref_gen" (p) u32)
+  (:flags wb-dlp-collect-ex "dlp_collect_merged_ref_ranges_ex" (p p p u64 p p) b)
+  (:flags wb-dlp-collect "dlp_collect_merged_ref_ranges" (p p p p p) b)
+  (:flags wb-dlp-any-ref-ov "dlp_any_ref_overlaps_range" (p p u64 u64) b)
+  (:flags wb-closed-range "rt_closed_range_u64" (u64 u64 p) b)
+  (wb-aidx-free "rt_cg_alloc_idx_free" (p) v)
+  (:flags wb-uniq-idx "rt_plan_cgp_unique_indexed" (p u64 u64) b)
+  (wb-scalar-clash "rt_plan_cgp_scalar_clash" (p p i32) v)
+  (wb-cgp-match "rt_cgp_match" (p u64) i32)
+  (wb-cgp-poison "rt_cgp_poison_range" (p u64 u64 i32) v)
+  (:flags wb-cgp-scan "rt_cgp_scan_addr" (p i32 i32 u64 u64 b p) b)
+  (:flags wb-cgp-retarget "rt_cgp_retarget" (p i32 u64) b)
+  (:flags wb-cgp-commit "rt_cgp_commit" (p p u64) b))
+
+;; BF16 bits of x rounded to f32. The function returns a uint16_t, whose upper register bits are undefined.
+(def- wb-f32-to-bf16 ((x f64)) -> i64 !ffi (fxand (wb-f32-to-bf16-raw x) 65535))
+;; Whole m x n x k BF16 GEMM through the tile kernel, and through the runtime's own choice of kernel.
+(def- wb-bf16-tile ((a int) (b int) (c int) (m i64) (n i64) (kk i64) (ta i64) (tb i64) (scr int)) -> any !ffi
+  (wb-bf16-range a b c m n kk ta tb 0 m 0 n scr))
+(def- wb-gemm-run-bf16 ((st int) (a int) (b int) (c int) (m i64) (n i64) (kk i64) (ta i64) (tb i64)) -> i64 (!io !ffi)
+  (wb-gemm-run st (k "DT_BF16") a b c m n kk ta tb))
+;; Columns [n0, n1) of one row times the transposed n x k matrix b.
+(def- wb-gemv-nrange ((a int) (b int) (c int) (n i64) (kk i64) (n0 i64) (n1 i64)) -> any !ffi (wb-gemv-range a b c n kk 1 n0 n1))
+;; Monotonic clock in nanoseconds.
+(def- wb-mono-ns () -> i64 !io (sys-time-ns))
 
 ;; ===========================================================================
 ;; Shared FFI accessors, struct writers, PRNG, timing, memory, and RPC helpers
@@ -416,10 +385,10 @@
 (def- desc-cand! ((p int) (i i64) (v i64)) -> any !ffi (ffi-write-u8 p (fx+ (fx* i 32) 24) v))
 
 ;; Sets CUDA ext slot i on rs and writes its slot pointer into rp[i].
-(def- set-slot-ref! ((rs int) (rp int) (i i64) (addr int) (nb int)) -> any !ffi
+(def- set-slot-ref! ((rs int) (rp int) (i i64) (addr int) (nb int)) -> any (!io !ffi)
   (wb-slot-set-cuda-ext rs i addr nb) (ptr! rp i (wb-slot-ptr-at rs i)))
 
-;; Writes one 32-byte W32bCgNodeSpec entry at index idx.
+;; Writes one 32-byte graph node row of m19_hooks.als at index idx.
 (def- set-cg-spec! ((sp int) (idx i64) (kind i64) (flags i64) (a0 int) (a1 int) (a2 int)) -> any !ffi
   (let ((o (fx* idx 32)))
     (ffi-write-i32 sp o kind) (ffi-write-i32 sp (fx+ o 4) flags)
@@ -443,7 +412,7 @@
     (ffi-write-u64 arr (+ o 16) lim) (ffi-write-u8 arr (+ o 24) (if cand 1 0))))
 
 ;; Returns 1 if the DtoD spy observed destination address ptr (up to 64 recorded destinations), else 0.
-(def- wb-dtod-saw ((ptr int)) -> i64 !ffi
+(def- wb-dtod-saw ((ptr int)) -> i64 (!io !ffi)
   (let* ((n (wb-dtod-calls)) (lim (if (< n 64) n 64)))
     (if (any-range? (i (if (fixnump lim) lim 64)) (= (wb-dtod-dst-at i) ptr)) 1 0)))
 
@@ -477,8 +446,8 @@
     (with-res! ((cb :u8 (if (fx> n 0) n 1) "rpc_cmd"))
       (if (fx> n 0) (ffi-write-bytes cb n line) nil)
       (u64! olen 0 0)
-      (let* ((rc (ffi-rpc st cb n ob ocap olen)) (rn (ffi-read-i64-fx olen 0))
-             (cap (cond ((fx<= rn 0) 0) ((fx< rn ocap) rn) (t ocap))))
+      (let* ((rc (ffi-rpc st cb n ob ocap olen)) (rn (ffi-read-u64 olen 0))
+             (cap (if (and (fixnump rn) (fx< rn ocap)) rn ocap)))
         (cons rc (if (fx> cap 0) (ffi-read-str ob cap) ""))))))
 
 ;; Runs an RPC expecting "OK <reqid> <u64>" with exact reqid echo and returns the positive i64 (or 0 on failure).
@@ -501,8 +470,8 @@
     (wb-plan-save-cgp pl sv (+ sv 8) (+ sv 12)) (ptr! sv 2 cg)
     (wb-plan-bind-cgp pl cg 0 nc) (wb-pa-cfg 0 (umax)) sv))
 
-(def- temp-cgp-end! ((pl int) (sv int)) -> any !ffi
-  (wb-plan-restore-cgp pl (ptr@ sv 0) (ffi-read-i32 sv 8) (ffi-read-i32 sv 12))
+(def- temp-cgp-end! ((pl int) (sv int)) -> any (!io !ffi)
+  (wb-plan-bind-cgp pl (ptr@ sv 0) (ffi-read-i32 sv 8) (ffi-read-i32 sv 12))
   (c-free (ptr@ sv 2)) (c-free sv))
 
 ;; ===========================================================================
@@ -522,7 +491,7 @@
     (let ((c32c-sw (u64-and (u64-not (wb-ann-crc32c-sw 4294967295 tv 9)) 4294967295))
           (c32c-hw (u64-and (u64-not (wb-ann-crc-hw 4294967295 tv 9)) 4294967295)))
       (check-all!
-        ((and (= (wb-flx-crc 0 tv 9) 3421780262) (= (wb-vd-crc 0 tv 9) 3421780262))
+        ((and (= (wb-ieee-crc 0 tv 9) 3421780262) (= (wb-ieee-crc 0 tv 9) 3421780262))
          "w32b crc32: IEEE CRC32 check vector '123456789' == 0xcbf43926")
         ((and (= c32c-sw 3808858755) (= c32c-hw 3808858755))
          "w32b crc32: Castagnoli CRC32C check vector '123456789' == 0xe3069283 (SW == HW)")))
@@ -530,9 +499,9 @@
       (let ((ns (lcg32 s))) (ffi-write-u8 buf i (u64-shr ns 24)) ns))
     (let ((ref-ieee (u64-and (u64-not (crc-bitref! 4294967295 buf 4099 3988292384)) 4294967295))
           (ref-c32c (crc-bitref! 4294967295 buf 4099 2197175160))
-          (got-inc (wb-flx-crc (wb-flx-crc 0 buf 1237) (+ buf 1237) (- 4099 1237))))
+          (got-inc (wb-ieee-crc (wb-ieee-crc 0 buf 1237) (+ buf 1237) (- 4099 1237))))
       (check-all!
-        ((and (= (wb-flx-crc 0 buf 4099) ref-ieee) (= (wb-vd-crc 0 buf 4099) ref-ieee) (= got-inc ref-ieee))
+        ((and (= (wb-ieee-crc 0 buf 4099) ref-ieee) (= (wb-ieee-crc 0 buf 4099) ref-ieee) (= got-inc ref-ieee))
          "w32b crc32: 4,099-byte pseudo-random IEEE CRC32 + streaming update bit-exact vs reference")
         ((and (= (wb-ann-crc32c-sw 4294967295 buf 4099) ref-c32c) (= (wb-ann-crc-hw 4294967295 buf 4099) ref-c32c))
          "w32b crc32: 4,099-byte pseudo-random Castagnoli CRC32C SW == HW == reference")))
@@ -547,7 +516,7 @@
   (fold-range! (i n s seed)
     (let* ((ns (lcg32 s))
            (fv (f64/ (f64- (f64 (u64-and (u64-shr ns 9) 4095)) 2048.0) div)))
-      (ffi-write-u16 dst (fx* i 2) (wb-f32-to-bf16 (f64->f32-bits fv)))
+      (ffi-write-u16 dst (fx* i 2) (wb-f32-to-bf16 fv))
       ns)))
 
 ;; Runs BF16 prepack parity + busy-workspace check for one (m, n, k) shape.
@@ -584,8 +553,8 @@
               (c2 :alloc 16 2 "bf16_c2") (r2 :alloc 16 2 "bf16_r2")
               (scr :free (check-ptr! (wb-bf16-scr-alloc) "bf16 small reuse scratch")))
     (dotimes! (i 32)
-      (ffi-write-u16 a2 (fx* i 2) (wb-f32-to-bf16 (f64->f32-bits (f64- (f64 (fxmod i 5)) 2.0))))
-      (ffi-write-u16 b2 (fx* i 2) (wb-f32-to-bf16 (f64->f32-bits (f64 (fxmod i 3))))))
+      (ffi-write-u16 a2 (fx* i 2) (wb-f32-to-bf16 (f64- (f64 (fxmod i 5)) 2.0)))
+      (ffi-write-u16 b2 (fx* i 2) (wb-f32-to-bf16 (f64 (fxmod i 3)))))
     (wb-bf16-tile a2 b2 r2 4 4 8 0 0 scr)
     (check! (and (fx= (wb-gemm-run-bf16 rst a2 b2 c2 4 4 8 0 0) 1)
                  (fx= (wb-memcmp c2 r2 32) 0)
@@ -756,7 +725,7 @@
               (ec :u8 64 "hsoc_ec") (eb :u8 256 "hsoc_eb")
               (h1 :u8 32 "hsoc_h1") (h2 :u8 32 "hsoc_h2") (h3 :u8 32 "hsoc_h3")
               (h4 :u8 32 "hsoc_h4") (h5 :u8 32 "hsoc_h5"))
-    (let ((dt-bf16 (wb-dt-bf16)) (dt-u8 (wb-dt-u8)) (hbufs (vec h1 h2 h3 h4 h5)))
+    (let ((dt-bf16 (k "DT_BF16")) (dt-u8 (k "DT_U8")) (hbufs (vec h1 h2 h3 h4 h5)) (hs (list h1 h2 h3 h4 h5)))
       (dotimes! (i 6)
         (let ((ne (fx* 256 128)))
           (wb-hsoc-init-slot ctx i (if (fx< i 4) dt-bf16 0) ne (fx* ne 2) (+ 16777216 (* i 1048576)))))
@@ -768,7 +737,7 @@
                   (vec 1 "sm90a training forward"
                        "hsoc wb: rt_cuda_flash_train_fwd fails closed and marks capture failed on sm90a launch error")))
         (wb-hsoc-set-cap ctx 1 1 0) (wb-hsoc-set-launch 700 1)
-        (ffi-write-u8 ec 0 0) (ffi-write-u8 eb 0 0)
+        (wb-memset ec 90 64) (wb-memset eb 90 256)
         (check! (and (fx= (wb-hsoc-call-flash ctx (at row 0) 128 128 0 ec eb 256) 0)
                      (fx= (wb-hsoc-cap-failed ctx 1) 1)
                      (equal (or (ffi-read-cstr ec 64) "") "ERR_CUDA")
@@ -789,25 +758,25 @@
       (dolist! ((row (vec any))
                 (list (vec 4 "hsoc wb: FLASH_ATTN_FP8_FWD(bshd) rejects readonly O")
                       (vec 5 "hsoc wb: FLASH_ATTN_FP8_FWD(bshd) rejects readonly LSE")))
-        (wb-hsoc-slot-ro ctx (at row 0) 1) (ffi-write-u8 ec 0 0)
-        (check! (and (fx= (wb-hsoc-call-fp8 ctx h1 h2 h3 h4 h5 ec eb 256) -1)
+        (wb-hsoc-slot-ro ctx (at row 0) 1) (wb-memset ec 90 64)
+        (check! (and (fx= (wb-hsoc-call-fp8 ctx hs ec eb 256) -1)
                      (equal (or (ffi-read-cstr ec 64) "") "ERR_INVALID_ARG"))
                 (at row 1))
         (wb-hsoc-slot-ro ctx (at row 0) 0))
       (dotimes! (i 1 6)
         (let ((saved (wb-hsoc-slot-get-dp ctx i)))
-          (wb-hsoc-slot-set-dp ctx i 0) (ffi-write-u8 ec 0 0)
-          (check! (and (fx= (wb-hsoc-call-fp8 ctx h1 h2 h3 h4 h5 ec eb 256) -1)
+          (wb-hsoc-slot-set-dp ctx i 0) (wb-memset ec 90 64)
+          (check! (and (fx= (wb-hsoc-call-fp8 ctx hs ec eb 256) -1)
                        (equal (or (ffi-read-cstr ec 64) "") "ERR_INVALID_ARG"))
                   "hsoc wb: FLASH_ATTN_FP8_FWD(bshd) rejects NULL dev_ptr")
           (wb-hsoc-slot-set-dp ctx i saved)))
       (wb-hsoc-set-launch 0 1)
-      (check! (and (fx= (wb-hsoc-call-fp8 ctx h1 h2 h3 h4 h5 ec eb 256) 1)
+      (check! (and (fx= (wb-hsoc-call-fp8 ctx hs ec eb 256) 1)
                    (fx= (wb-hsoc-launch-n) 1)
                    (fx= (wb-hsoc-slot-dr ctx 4) 0) (fx= (wb-hsoc-slot-dr ctx 5) 0))
               "hsoc wb: FLASH_ATTN_FP8_FWD(bshd) clears flash_delta_ready on O and LSE")
-      (wb-hsoc-arm-cap-fail ctx) (ffi-write-u8 ec 0 0)
-      (check! (and (fx= (wb-hsoc-call-fp8 ctx h1 h2 h3 h4 h5 ec eb 256) -1)
+      (wb-hsoc-arm-cap-fail ctx) (wb-memset ec 90 64)
+      (check! (and (fx= (wb-hsoc-call-fp8 ctx hs ec eb 256) -1)
                    (fx= (wb-hsoc-is-poisoned ctx) 1)
                    (equal (or (ffi-read-cstr ec 64) "") "ERR_SESSION_POISONED"))
               "hsoc wb: FLASH_ATTN_FP8_FWD(bshd) poisons session on capture-query fault"))
@@ -926,8 +895,8 @@
 
 ;; Tests dlp_prearm_static_inputs at 4096+4096 and sparse 1+4096.
 (def- dlp-test-prearm-static! () -> bool (!io !ffi)
-  (let ((n 4096) (streak (wb-plan-bind-streak-const)))
-    (with-res! ((ds :free (wb-dlp-scr-new)) (pl :free (wb-plan-new))
+  (let ((n 4096) (streak (k "RT_PLAN_BIND_STREAK")))
+    (with-res! ((ds :free (new-object "RtDlpackScratch")) (pl :free (new-object "RtCompiledPlan"))
                 (pin :iv 4096 "pa_in") (psl :free (wb-slots-alloc 4096))
                 (pout :iv 4096 "pa_out") (pnb :u64 4096 "pa_nb"))
       (wb-plan-bind-en pl 1)
@@ -1042,12 +1011,12 @@
       (wb-rt-st-set-cuda pst 1)
       (dotimes! (j n)
         (wb-rt-st-set-slot pst (fx+ j 1) 1 0 0)
-        (ffi-write-i64 rhs (fx* j 8) (wb-make-handle (fx+ j 1) 1)))
+        (ffi-write-u64 rhs (fx* j 8) (wb-make-handle (fx+ j 1) 1)))
       (wb-rt-st-set-rgen pst 4294967295 1)
       (check! (and (fx= (wb-plan-val-reuse pst n rhs rout) 0) (= (wb-rt-st-get-rgen pst) 1)
                    (= (ptr@ rout 0) (wb-rt-st-slot-ptr pst 1)))
               "w32b dlpack bigo: validate_reuse_outs 4096 + reuse_gen wraparound")
-      (ffi-write-i64 rhs (fx* (fx- n 1) 8) (ffi-read-i64 rhs 0))
+      (ffi-write-u64 rhs (fx* (fx- n 1) 8) (ffi-read-u64 rhs 0))
       (check! (fx= (wb-plan-val-reuse pst n rhs rout) -1)
               "w32b dlpack bigo: validate_reuse_outs rejects duplicate at index 4095")
       (wb-rt-st-set-dgen pst 4294967295 1)
@@ -1149,9 +1118,9 @@
                        (u64-eqs? rpa8 (0 0) (1 (+ base 2048))) (u64-eqs? rco8 (0 last-ref) (1 (+ base 2048))))
                   "w32b dlpack bigo: L3 8193-ref heap-growth blocks alias and patches disjoint")))
       (wb-rt-st-set-cuda pst 1)
-      (ffi-write-i64 h2 0 (wb-make-handle 1 1)) (ffi-write-i64 h2 8 (wb-make-handle 1 1))
+      (ffi-write-u64 h2 0 (wb-make-handle 1 1)) (ffi-write-u64 h2 8 (wb-make-handle 1 1))
       (check! (fx= (wb-plan-val-reuse pst 2 h2 o2) -1) "w32b dlpack bigo: L4 dup2 rejected")
-      (ffi-write-i64 h2 8 (wb-make-handle 2 1))
+      (ffi-write-u64 h2 8 (wb-make-handle 2 1))
       (check! (and (fx= (wb-plan-val-reuse pst 2 h2 o2) 0)
                    (= (ptr@ o2 0) (wb-rt-st-slot-ptr pst 1)) (= (ptr@ o2 1) (wb-rt-st-slot-ptr pst 2)))
               "w32b dlpack bigo: L4 distinct 2 accepted")
@@ -1161,7 +1130,7 @@
 (def- test-dlpack-overlap-bigo! () -> bool (!io !ffi)
   (let ((r1 (dlp-test-256-overlap! 11400714819323198485)) (base 68719476736))
     (dlp-test-4096-scale!) (dlp-test-merge-bsearch! r1) (dlp-test-prearm-static!)
-    (with-res! ((pst :free-with wb-rt-st-free (wb-rt-st-new)) (ppl :free (wb-plan-new))
+    (with-res! ((pst :free-with wb-rt-st-free (new-object "RtState")) (ppl :free (new-object "RtCompiledPlan"))
                 (pcg :free (wb-cgp-pa-new 0 0)) (in-s :free (wb-slots-alloc 1)) (in-p :u64 1 "wb_inp"))
       (set-slot-ref! in-s in-p 0 base 256)
       (dlp-test-cg-patch-basic! pst ppl pcg in-p base)
@@ -1487,9 +1456,9 @@
   (with-plan! (pid cst (build-unary-ref-plan-cmd req-id hs nref nops) ob olen (cat "rd " tag " plan"))
     (set-rows! set-ptr-arg! out-a (0 hit 4 0 0) (1 disj 4 0 0))
     (check! (fx= (dlp-plan-run-ptrs cst pid cs 0 0 2 out-a 2) 0) (cat "rd " tag " warm"))
-    (let ((mi0 (wb-mallinfo2-bytes)))
+    (let ((mi0 (wb-heap-bytes)))
       (wb-dtod-reset)
-      (let* ((r1 (with-oom! 2048 (dlp-plan-run-ptrs cst pid cs 0 0 2 out-a 2))) (mi1 (wb-mallinfo2-bytes)))
+      (let* ((r1 (with-oom! 2048 (dlp-plan-run-ptrs cst pid cs 0 0 2 out-a 2))) (mi1 (wb-heap-bytes)))
         (check! (and (fx= r1 0) (= (wb-dtod-calls) 1) (fx= (wb-dtod-saw hit) 1)
                      (fx= (wb-dtod-saw disj) 0) (or (fx< mi0 0) (fx= mi0 mi1)))
                 (cat "w32b eager cuda: " tag " warm 0-alloc"))))
@@ -1544,10 +1513,10 @@
         (with-plan! (pid-m2 cst (build-8k-bin-plan-cmd 43 bh t) ob olen "w32b eager cuda: 8a plan")
           (set-rows! set-ptr-arg! out-a (0 addr-last 4 0 0) (1 (+ out-b 1024) 4 0 0))
           (check! (fx= (dlp-plan-run-ptrs cst pid-m2 cs 0 0 2 out-a 2) 0) "8a warm")
-          (let ((mi0 (wb-mallinfo2-bytes)))
+          (let ((mi0 (wb-heap-bytes)))
             (wb-dtod-reset)
             (let* ((rw1 (with-oom! 2048 (dlp-plan-run-ptrs cst pid-m2 cs 0 0 2 out-a 2)))
-                   (mi1 (wb-mallinfo2-bytes))
+                   (mi1 (wb-heap-bytes))
                    (wd (cond ((fx< mi0 0) 0) ((fx>= mi1 mi0) (fx- mi1 mi0)) (t (fx- mi0 mi1)))))
               (print (cat "[INFO] w32b dlpack ref dedup 4097+4096: warm_alloc_delta=" (str wd) " B"))
               (check! (and (fx= rw1 0) (fx= wd 0) (= (wb-dtod-calls) 1)
@@ -1652,17 +1621,17 @@
         (check! (and (fx= (wb-aidx-has-ovf ib) 1) (fx= (wb-aidx-valid ib) 0) (fx= (wb-uniq-idx ib 4294967296 64) 0))
                 "w32b cg-patch u64max: overflowing alloc-log entry fails closed")))
     ;; 0b. rt_plan_cgp_scalar_clash.
-    (with-res! ((epl :free (wb-plan-new)) (eops :free (wb-plan-ops-alloc 2))
-                (ed :desc 5 "cg0_ed") (eiv :iv 8 "cg0_eiv") (esm :u64 16 "cg0_esm") (esa :u8 16 "cg0_esa"))
+    (with-res! ((epl :free (new-object "RtCompiledPlan")) (eops :free (wb-plan-ops-alloc 2))
+                (ed :desc 5 "cg0_ed"))
       (wb-plan-set-ops epl eops 1) (wb-plan-op-fill eops 0 um)
       (set-rows! set-cgp-desc! ed (0 um1 2 2 t) (1 um 1 1 t) (2 um3 2 2 t) (3 um1 3 3 t) (4 8589934592 0 0 t))
-      (wb-scalar-clash epl ed 5 eiv esm esa)
+      (wb-scalar-clash epl ed 5)
       (check! (and (fx= (desc-cand@ ed 0) 0) (fx= (desc-cand@ ed 1) 0) (fx= (desc-cand@ ed 2) 1)
                    (fx= (desc-cand@ ed 3) 0) (fx= (desc-cand@ ed 4) 0))
               "w32b cg-patch u64max: scalar_clash hits UINT64_MAX and rejects overflow/empty")
       (wb-plan-op-fill eops 0 um1)
       (set-rows! set-cgp-desc! ed (0 um1 2 2 t) (1 um 1 1 t))
-      (wb-scalar-clash epl ed 2 eiv esm esa)
+      (wb-scalar-clash epl ed 2)
       (check! (and (fx= (desc-cand@ ed 0) 0) (fx= (desc-cand@ ed 1) 1))
               "w32b cg-patch u64max: scalar_clash distinguishes UINT64_MAX-1 vs UINT64_MAX"))
     ;; 0c. rt_cgp_match & rt_cgp_poison_range.
@@ -1760,9 +1729,8 @@
 ;; Sub-test 2: 256 randomized rt_plan_cgp_scalar_clash cases vs exact oracle.
 (def- cgp-test-rand-scalar-clash! ((rng0 int)) -> int (!io !ffi)
   (let ((um (umax)) (um1 (u64- (umax) 1)))
-    (with-res! ((pl :free (wb-plan-new)) (ops :free (wb-plan-ops-alloc 64))
-                (dg :desc 64 "cg2_dg") (dr :desc 64 "cg2_dr") (iv :iv 64 "cg2_iv")
-                (sm :u64 128 "cg2_sm") (sa :u8 128 "cg2_sa") (scv :u64 64 "cg2_scv"))
+    (with-res! ((pl :free (new-object "RtCompiledPlan")) (ops :free (wb-plan-ops-alloc 64))
+                (dg :desc 64 "cg2_dg") (dr :desc 64 "cg2_dr") (scv :u64 64 "cg2_scv"))
       (fold-range! (tc 256 rng rng0)
         (let* ((r1 (xs64 rng)) (nb (u64-rem-i64 r1 65)) (r2 (xs64 r1)) (nops (u64-rem-i64 r2 64))
                (m5 (fxmod tc 5)) (m4 (fxmod tc 4))
@@ -1780,7 +1748,7 @@
                             (v (cond ((and (fx= i 0) (fx= m4 0)) um) ((and (fx= i 1) (fx= m4 1)) um1)
                                      ((= (u64-rem r 5) 0) (u64-rem r 256)) (t (+ 8589934592 (u64-rem r 540))))))
                        (wb-plan-op-fill ops i v) (u64! scv i v) r))))
-          (wb-plan-set-ops pl ops nops) (wb-scalar-clash pl dg nb iv sm sa)
+          (wb-plan-set-ops pl ops nops) (wb-scalar-clash pl dg nb)
           (dotimes! (b nb)
             (let* ((base (desc-base@ dr b)) (span (desc-span@ dr b))
                    (valid (and (fx= (desc-cand@ dr b) 1) (>= base 4294967296) (u64-closed-ok? base span)))
@@ -1874,10 +1842,10 @@
 (def- cgp4e-repeat-dead! ((p4 int) (enc-b int) (enc-s int) (i i64) (n i64)) -> any !ffi
   (if (fx>= i n) nil (progn (wb-cgp-poison p4 enc-b enc-s -1) (cgp4e-repeat-dead! p4 enc-b enc-s (fx+ i 1) n))))
 
-(def- cgp4f-sc-rounds! ((sc-pl int) (sc-d int) (sc-iv int) (sc-sam int) (sc-sha int) (r i64)) -> bool !ffi
+(def- cgp4f-sc-rounds! ((sc-pl int) (sc-d int) (r i64)) -> bool !ffi
   (if (fx>= r 128) t
-    (progn (desc-cand! sc-d 0 1) (wb-scalar-clash sc-pl sc-d 1 sc-iv sc-sam sc-sha)
-           (if (fx= (desc-cand@ sc-d 0) 0) (cgp4f-sc-rounds! sc-pl sc-d sc-iv sc-sam sc-sha (fx+ r 1)) nil))))
+    (progn (desc-cand! sc-d 0 1) (wb-scalar-clash sc-pl sc-d 1)
+           (if (fx= (desc-cand@ sc-d 0) 0) (cgp4f-sc-rounds! sc-pl sc-d (fx+ r 1)) nil))))
 
 ;; Sub-tests 4a & 4b: disjoint 4096 and adversarial nested enclosing 4096 scaling tests.
 (def- cgp-test-scale-disj-and-nested! ((bp int) (bb int) (bd int) (biv int) (bsm int) (bsam int) (bsha int)
@@ -1910,7 +1878,7 @@
       (dotimes! (i n)
         (desc-cand! bd i 1)
         (wb-plan-op-fill sops i (if (fx= (fxand i 1) 1) (+ (desc-base@ bd i) 16) (+ (+ enc-b (* i 4096)) 2560))))
-      (let* ((t2 (wb-mono-ns)) (_sc (wb-scalar-clash spl bd n biv bsam bsha)) (nsc-ms (elapsed-ms t2 (wb-mono-ns)))
+      (let* ((t2 (wb-mono-ns)) (_sc (wb-scalar-clash spl bd n)) (nsc-ms (elapsed-ms t2 (wb-mono-ns)))
              (nsc-ok (and (fx= (desc-cand@ bd 0) 0)
                           (all-range? (i 1 n) (fx= (desc-cand@ bd i) (if (fx= (fxand i 1) 0) 1 0))))))
         (print (cat "[INFO] w32b cg-patch bigo (nested 4096): uniq=" (str nu-ms)
@@ -1953,6 +1921,7 @@
                        (fx= (u8@ bok 0) 0) (fx= (u8@ bok (fx- n 1)) 0))
                   "w32b cg-patch bigo: repeated overflow + first-call keep=0 kills all 4096"))
         (reset-disj!)
+        (u8! any-p 0 0) ; the runtime only ever sets it
         (with-seg! (p3 n bd bok biv bsm bsam bsha)
           (let ((rc (wb-cgp-scan p3 0 0 um1 3 1 any-p)))
             (check! (and (fx= rc 1) (fx= (u8@ any-p 0) 0) (fx= (wb-cgp-all-p p3) 1)
@@ -2016,13 +1985,12 @@
              (r2 (run-ee 2 b20 2048 0 28931 sole 1)) (r3 (run-ee 3 b20 2048 (+ b20 1024) 28932 sole 1))
              (r4 (run-ee 4 enc-b enc-s 0 28933 bd n))
              (pk-ok (run-part 2 5 28934 nil)) (pmc-ok (run-part 1 6 28935 t))
-             (r-sc (with-res! ((sc-pl :free (wb-plan-new)) (sc-ops :free (wb-plan-ops-alloc 16384))
-                               (sc-d :desc 1 "cg4f_sd") (sc-iv :iv 2 "cg4f_siv")
-                               (sc-sam :u64 4 "cg4f_ssam") (sc-sha :u8 4 "cg4f_ssha"))
+             (r-sc (with-res! ((sc-pl :free (new-object "RtCompiledPlan")) (sc-ops :free (wb-plan-ops-alloc 16384))
+                               (sc-d :desc 1 "cg4f_sd"))
                      (wb-plan-set-ops sc-pl sc-ops 16384) (wb-plan-op-fill sc-ops 0 12884902016)
                      (dotimes! (i 1 16384) (wb-plan-op-fill sc-ops i (+ 17179869184 i)))
                      (set-cgp-desc! sc-d 0 12884901888 4096 4096 t)
-                     (let* ((t5 (wb-mono-ns)) (ok (cgp4f-sc-rounds! sc-pl sc-d sc-iv sc-sam sc-sha 0)))
+                     (let* ((t5 (wb-mono-ns)) (ok (cgp4f-sc-rounds! sc-pl sc-d 0)))
                        (cons (elapsed-ms t5 (wb-mono-ns)) ok)))))
         (print (cat "[INFO] w32b cg-patch early-exit: opaque_k0=" (str (car r0)) " ms, logsize_ms=" (str (car r1))
                     " ms, logsize_mc=" (str (car r2)) " ms, logsize_k=" (str (car r3))
@@ -2069,12 +2037,13 @@
       ;; Late rejection (4096 nodes) compaction + replay setter verification.
       (wb-comp-reset)
       (with-res! ((cl :free-with wb-cgp-free (wb-cgp-create-specs sp n 0 33025 part 2 0))
-                  (dst :free-with wb-rt-st-free (wb-rt-st-new)))
+                  (dst :free-with wb-rt-st-free (new-object "RtState")))
         (cgp-check-compact-b1! cl "w32b cg-patch compact: 4096-node late rejection base invariants")
         (check! (cgp-eqs? cl (4 1 0) (7 0 16) (9 0 0) (10 0 (+ 32768 (fx- n 1))))
                 "w32b cg-patch compact: 4096-node late rejection site delta/node")
         (let ((new-b 21474836480))
-          (wb-cgp-retarget cl 0 25769803776) (wb-cgp-retarget cl 1 new-b)
+          (check! (and (fx= (wb-cgp-retarget cl 0 25769803776) 0) (fx= (wb-cgp-retarget cl 1 new-b) 1))
+                  "w32b cg-patch compact: retargeting takes the live buffer and refuses the rejected one")
           (check! (and (fx= (wb-cgp-commit dst cl 37121) 1)
                        (= (wb-comp-stat 0) 1) (= (wb-comp-stat 1) 0) (= (wb-comp-stat 2) 0)
                        (= (wb-comp-stat 3) (+ 32768 (fx- n 1))) (= (wb-comp-stat 4) (+ new-b 16))
@@ -2100,7 +2069,7 @@
     (with-res! ((bp :u64 4096 "cg4_bp") (bb :u64 4096 "cg4_bb") (bd :desc 4096 "cg4_bd")
                 (biv :iv 4096 "cg4_biv") (bsm :u64 8192 "cg4_bsm") (bsam :u64 8192 "cg4_bsam")
                 (bsha :u8 8192 "cg4_bsha") (bok :u8 4096 "cg4_bok")
-                (spl :free (wb-plan-new)) (sops :free (wb-plan-ops-alloc 4096))
+                (spl :free (new-object "RtCompiledPlan")) (sops :free (wb-plan-ops-alloc 4096))
                 (ib :alloc 1 (wb-aidx-sizeof) "cg4_ib"))
       (cgp-test-scale-disj-and-nested! bp bb bd biv bsm bsam bsha bok spl sops ib)
       (cgp-test-scale-ovf-and-deadtree! bd biv bsm bsam bsha bok)
@@ -2112,26 +2081,45 @@
 (def- under-valgrind? () -> bool !ffi
   (let ((p (c-getenv "ALIEN_ML_VALGRIND"))) (and (not (= p 0)) (fx= (ffi-read-u8 p 0) 49) (fx= (ffi-read-u8 p 1) 0))))
 
-;; Why the C heap counter, which now reads before, cannot work in this process, or "". A shim that reads -1 although the C
-;; library has mallinfo2 is broken, not unsupported.
+;; Why the C heap counter, which now reads before, cannot work in this process, or "". A counter that reads -1 although
+;; the C library has malloc_info is broken, not unsupported.
 (def- heap-counter-gap ((before i64)) -> str !ffi
   (cond ((under-valgrind?) "Valgrind owns malloc")
         ((fx= before -2) "a sanitizer owns malloc")
-        ((and (fx= before -1) (= (c-dlsym 0 "mallinfo2") 0)) "mallinfo2 not found")
+        ((and (fx= before -1) (= (c-dlsym 0 "malloc_info") 0)) "malloc_info not found")
         (t "")))
 
 ;; Probes the C heap counter behind the three warm-call zero-allocation checks with one 64 KiB block: it must move, unless it
 ;; cannot work here, in which case those checks are reported as skipped.
 (def- report-heap-counter! () -> any (!io !ffi)
-  (with-res! ((before :let (wb-mallinfo2-bytes)) (_p :alloc 65536 1 "heap probe"))
-    (let ((grown (fx- (wb-mallinfo2-bytes) before)) (gap (heap-counter-gap before)))
+  (with-res! ((before :let (wb-heap-bytes)) (_p :alloc 65536 1 "heap probe"))
+    (let ((grown (fx- (wb-heap-bytes) before)) (gap (heap-counter-gap before)))
       (if (equal gap "")
         (check! (and (fx>= before 0) (fx>= grown 65536))
                 (cat "w32b heap counter does not see a 64 KiB allocation (read " (str before) ", grew " (str grown) " B)"))
         (print (cat "[SKIP] m19_w32b_bigo: 3 warm-call zero-allocation checks: " gap))))))
 
+;; C constants and layouts that this suite and m19_hooks.als write as numbers.
+(def- runtime-abi () -> (list (pair str int))
+  (list (cons "sizeof(RtDlpInterval)" 24) (cons "RtDlpInterval.lo" 0) (cons "RtDlpInterval.last" 8) (cons "RtDlpInterval.out_idx" 16)
+        (cons "RtDlPtrArg.dev_ptr" 0) (cons "RtDlPtrArg.numel" 8) (cons "RtDlPtrArg.dtype" 16) (cons "RtDlPtrArg.flags" 20)
+        (cons "sizeof(RtDlPlanStats)" 56) (cons "RtDlPlanStats.cg_captures" 16)
+        (cons "sizeof(RtCgpBufDesc)" 32) (cons "RtCgpBufDesc.base" 0) (cons "RtCgpBufDesc.span" 8) (cons "RtCgpBufDesc.limit" 16)
+        (cons "RtCgpBufDesc.cand" 24) (cons "sizeof(RtCgpInterval)" 24) (cons "RtCgpInterval.lo" 0) (cons "RtCgpInterval.last" 8)
+        (cons "RtCgpInterval.idx" 16) (cons "RtCgKernelParams.func" 0) (cons "RtCgKernelParams.kernel_params" 40)
+        (cons "sizeof(RtCgKernelParams)" 72) (cons "RtCgMemcpy3D.src_type" 32) (cons "RtCgMemcpy3D.src_dev" 48)
+        (cons "RtCgMemcpy3D.dst_type" 120) (cons "RtCgMemcpy3D.dst_dev" 136) (cons "RtCgMemcpy3D.width_bytes" 176)
+        (cons "RtCgMemcpy3D.height" 184) (cons "RtCgMemcpy3D.depth" 192) (cons "sizeof(RtCgMemcpy3D)" 200)
+        (cons "RtCgMemsetParams.dst" 0) (cons "RtCgMemsetParams.element_size" 20) (cons "RtCgMemsetParams.width" 24)
+        (cons "RtCgMemsetParams.height" 32) (cons "sizeof(RtCgMemsetParams)" 40)
+        (cons "DT_F32" 0) (cons "RT_DLPACK_ARG_STATIC" 1) (cons "RT_DLPACK_RUN_NO_CGRAPH" 2) (cons "RT_CGN_KERNEL" 0) (cons "RT_CGN_MEMCPY" 1)
+        (cons "RT_CGN_MEMSET" 2) (cons "RT_CG_MEM_DEVICE" 2) (cons "RT_CG_PTR_ATTR_MEMORY_TYPE" 2) (cons "RT_CG_PTR_ATTR_DEVICE_ORDINAL" 9)
+        (cons "RT_CG_PTR_ATTR_RANGE_START" 11) (cons "RT_CG_PTR_ATTR_RANGE_SIZE" 12) (cons "CUDA_ERROR_UNKNOWN" 999)))
+
 ;; Entrypoint: runs all 7 retired W32B/parity/Hopper-SoC selftest families in Pure Alien.
-(def main () -> i64 (!io !ffi)
+(def main () -> i64 (!io !ffi !fs-ro)
+  (open-table!)
+  (let ((wrong (wrong-fact (runtime-abi)))) (check! (equal wrong "") (cat "C ABI: " wrong)))
   (report-heap-counter!)
   (test-crc32-parity!)
   (test-bf16-prepack-parity!)

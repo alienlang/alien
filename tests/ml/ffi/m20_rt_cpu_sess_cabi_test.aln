@@ -6,17 +6,19 @@
 ;;;   3. st_shm_verbs_direct_bypass       7. st_w32b_bcopy_tail_zeroed
 ;;;   4. st_plan_scratch_multi_session_concurrent
 ;;;   8. st_multi_session_ext_ownership_cpu (fork-safety pins, ext-state ownership, interleaved CKPT_ASYNC, writer waits)
-;;; Test logic, loops, oracles, and verdicts live here. The C whitebox shim keeps only what a .aln object cannot do:
-;;; fork-child bodies and pthread trampolines that report raw return codes / reply text / observed bytes through shared
-;;; memory, a thread-safe export ring, and driver hook callbacks that record raw observations.
+;;; Test logic, loops, oracles, and verdicts live here. The suite calls the runtime's private functions directly, under the wb_
+;;; names that ml_rt_whitebox.aln gives them, and reaches private state by name (whitebox_kit.aln). The bodies of plain pthreads
+;;; and the driver calls that record raw observations are leaves of m20_hooks.als. Fork children report through shared memory,
+;;; and no C heap block that only Alien points to stays live across a fork(), because Memcheck counts it as lost in the child.
 ;;; Fork-based checks (small-stack probes, fork-safety pins) run first, before the first Alien `!actors` OS thread exists.
 ;;; Concurrent callers then run as Alien `!actors` OS threads calling the public C ABI directly. Alien's runtime does not
 ;;; join its actor threads, so the runner scopes a TSan `thread:` suppression and a Valgrind actor-TLS suppression to that
 ;;; spawn site only; thread leaks and "possibly lost" blocks anywhere else in the C runtime still fail the run.
 
 (import str :as s)
-(import ml_ffi_effect_helpers :only (cs rd))
+(import ml_ffi_effect_helpers :only (cs))
 (import ml_ffi_pure_helpers :only (to-i32 toks-bytes umax))
+(import whitebox_kit :only (open-table! k szof gaddr cfn fget fgets fset! faddr errno))
 
 ;; Suite tag used in fail-closed assertion messages.
 (def- suite-tag () -> str "m20_rt_cpu_sess")
@@ -26,10 +28,6 @@
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
 (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
-
-;; Whitebox bridge: sorted name -> value table (struct offsets, field sizes, sizeofs, constants,
-;; global addresses, hook function pointers); UINT64_MAX means "name not registered".
-(extern-c wb-k "c6a_k" ((nm c-str)) -> u64)
 
 ;; Fail-closed assertion helper.
 (def- check! ((ok bool) (msg str)) -> bool !io
@@ -41,42 +39,8 @@
     (check! (not (= p 0)) (cat "calloc " what))
     p))
 
-;; Looks up one bridge table entry, failing closed when the name is not registered.
-(def- k ((nm str)) -> i64 (!io !ffi)
-  (let ((v (wb-k nm)))
-    (if (and (not (u64= v (umax))) (fixnump v))
-      v
-      (progn (check! nil (cat "bridge table entry missing or oversized: " nm)) 0))))
-
-;; Returns sizeof(ty) for a registered C type or expression.
-(def- szof ((ty str)) -> i64 (!io !ffi) (k (cat "sizeof(" ty ")")))
-
-;; Returns the address of a registered C global.
-(def- gaddr ((nm str)) -> i64 (!io !ffi) (k (cat "&" nm)))
-
-;; Returns the address of a registered C hook function.
-(def- hook ((nm str)) -> i64 (!io !ffi) (k (cat "fn:c6a_" nm)))
-
-;; Writes a w-byte integer at p + off; negative values wrap two's complement.
-(def- wr! ((p int) (off i64) (w i64) (v int)) -> any !ffi
-  (cond ((= w 1) (ffi-write-u8 p off (if (< v 0) (+ v 256) v)))
-        ((= w 2) (ffi-write-u16 p off (if (< v 0) (+ v 65536) v)))
-        ((= w 4) (ffi-write-i32 p off (to-i32 (if (< v 0) (+ v 4294967296) v))))
-        (t (ffi-write-u64 p off (if (< v 0) (+ v 18446744073709551616) v)))))
-
-;; Reads one scalar C field (width taken from the bridge table) as an unsigned integer.
-(def- fget ((p int) (fld str)) -> int (!io !ffi) (rd p (k fld) (k (cat fld "#"))))
-
-;; Sign-extends the w-byte unsigned value v to a signed integer.
-(def- sext ((v int) (w i64)) -> int
-  (let ((bits (* 8 w)))
-    (if (>= v (u64-shl 1 (- bits 1))) (- v (u64-shl 1 bits)) v)))
-
-;; Reads one signed scalar C field (width taken from the bridge table).
-(def- fgets ((p int) (fld str)) -> int (!io !ffi) (sext (fget p fld) (k (cat fld "#"))))
-
-;; Writes one scalar C field (width taken from the bridge table).
-(def- fset! ((p int) (fld str) (v int)) -> any (!io !ffi) (wr! p (k fld) (k (cat fld "#")) v))
+;; Returns the address of a fake driver call or a thread body.
+(def- hook ((nm str)) -> int (!io !ffi) (cfn (cat "c6a_" nm)))
 
 ;; Narrows a value read from C memory to a fixnum, failing closed when it does not fit.
 (def- narrow ((v int) (what str)) -> i64 (!io !ffi)
@@ -84,9 +48,6 @@
 
 ;; Reads a scalar C field known to fit a fixnum (counters, flags, small enums, pointers below 2^60).
 (def- fgeti ((p int) (fld str)) -> i64 (!io !ffi) (narrow (fget p fld) fld))
-
-;; Returns the address of field fld inside the object at p.
-(def- faddr ((p int) (fld str)) -> int (!io !ffi) (+ p (k fld)))
 
 ;; Writes a NUL-terminated ASCII string into a C buffer.
 (def- write-cstr! ((dst int) (sv str)) -> any !ffi
@@ -116,11 +77,30 @@
 (extern-c c-unsetenv "unsetenv" ((nm c-str)) -> i32)
 (extern-c c-chdir "chdir" ((dir c-str)) -> i32)
 (extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-alarm "alarm" ((secs u32)) -> u32)
+(extern-c c-exit "exit" ((code i32)) -> void)
+(extern-c c-exit-now "_exit" ((code i32)) -> void)
+(extern-c c-sysconf "sysconf" ((nm i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (fl i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
 (extern-c c-fflush "fflush" ((stream c-ptr)) -> i32)
 (extern-c c-dlopen "dlopen" ((p c-ptr) (fl i32)) -> c-ptr)
 (extern-c c-malloc "malloc" ((sz u64)) -> c-ptr)
 (extern-c c-mutex-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
 (extern-c c-mutex-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+(extern-c c-mutex-init "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
+(extern-c c-mutex-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+(extern-c c-cond-init "pthread_cond_init" ((c c-ptr) (attr c-ptr)) -> i32)
+(extern-c c-cond-destroy "pthread_cond_destroy" ((c c-ptr)) -> i32)
+(extern-c c-cond-wait "pthread_cond_wait" ((c c-ptr) (m c-ptr)) -> i32)
+(extern-c c-cond-broadcast "pthread_cond_broadcast" ((c c-ptr)) -> i32)
+(extern-c c-attr-init "pthread_attr_init" ((a c-ptr)) -> i32)
+(extern-c c-attr-destroy "pthread_attr_destroy" ((a c-ptr)) -> i32)
+(extern-c c-attr-setstacksize "pthread_attr_setstacksize" ((a c-ptr) (n u64)) -> i32)
+(extern-c c-thread-create "pthread_create" ((th c-ptr) (attr c-ptr) (body c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-thread-join "pthread_join" ((th c-ptr) (ret c-ptr)) -> i32)
 
 ;; Public libalien_ml_rt C-ABI entrypoints (ext/ml/rt_ffi_api.h).
 (extern-c ffi-abi-ver "alien_ml_ffi_abi_version" () -> u32)
@@ -147,38 +127,56 @@
 (extern-c ffi-dlpack-export "alien_ml_ffi_dlpack_export" ((st c-ptr) (h u64) (nd i32) (shape c-ptr) (out c-ptr)) -> i32)
 (extern-c ffi-dlpack-stats "alien_ml_ffi_dlpack_stats" ((live c-ptr) (det c-ptr) (detb c-ptr)) -> i32)
 
-;; Whitebox bridge forwarders over static ext/ml internals and fork / pthread trampolines.
-(extern-c wb-ffi-lock "c6a_ffi_lock" () -> void)
-(extern-c wb-ffi-unlock "c6a_ffi_unlock" () -> void)
-(extern-c wb-raw-state "c6a_raw_state" ((h c-ptr)) -> c-ptr)
-(extern-c wb-find-rt "c6a_find_rt" ((h c-ptr)) -> c-ptr)
-(extern-c wb-oom-mask-set "c6a_oom_mask_set" ((m u32)) -> void)
-(extern-c wb-handle-line-direct "c6a_handle_line_direct" ((h c-ptr) (line c-str) (buf c-ptr) (cap u32) (ovf c-ptr)) -> u64)
-(extern-c wb-plan-ensure-capture-scratch "c6a_plan_ensure_capture_scratch" ((st c-ptr)) -> c-ptr)
-(extern-c wb-bulk-fused-plan "c6a_bulk_fused_plan" ((st c-ptr) (id u64) (toks c-ptr) (n i32) (code c-ptr)) -> i32)
-(extern-c wb-bulk-ensure-scratch "c6a_bulk_ensure_scratch" ((st c-ptr)) -> c-ptr)
-(extern-c wb-cgp-scan-graph "c6a_cgp_scan_graph_mock" ((cg c-ptr) (graph u64)) -> i32)
-(extern-c wb-cuda-copy-many "c6a_cuda_copy_many" ((st c-ptr) (copies c-ptr) (n i32) (allow i32) (batches c-ptr) (dirty i32)) -> i32)
-(extern-c wb-shared-new "c6a_shared_new" ((bytes u64)) -> c-ptr)
-(extern-c wb-shared-free "c6a_shared_free" ((p c-ptr) (bytes u64)) -> void)
-(extern-c wb-small-stack-probe "c6a_small_stack_probe" ((stack u64) (c0 c-str) (c1 c-str) (c2 c-str) (shared c-ptr)) -> i32)
-(extern-c wb-fork-child "c6a_fork_child" ((mode i32) (rep c-ptr)) -> void)
-(extern-c wb-wait-child "c6a_wait_child" ((pid i32)) -> i32)
-(extern-c wb-hold-mutex-start "c6a_hold_mutex_start" ((mu c-ptr)) -> i32)
-(extern-c wb-hold-mutex-finish "c6a_hold_mutex_finish" () -> void)
-(extern-c wb-idle-release-start "c6a_idle_release_start" ((ack c-ptr)) -> i32)
-(extern-c wb-idle-release-cleared "c6a_idle_release_cleared" () -> i32)
-(extern-c wb-idle-release-join "c6a_idle_release_join" () -> void)
-(extern-c wb-ackpt-alloc-pinned "c6a_ackpt_alloc_pinned" ((st c-ptr) (a c-ptr) (bytes u64) (ec c-ptr) (eb c-ptr) (ecap u64)) -> i32)
-(extern-c wb-mig-state "c6a_mig_state" ((st c-ptr)) -> c-ptr)
-(extern-c wb-cuda-shutdown "c6a_cuda_shutdown" ((st c-ptr)) -> void)
-(extern-c wb-ext-states-free-host "c6a_session_ext_states_free_host" ((st c-ptr)) -> void)
-(extern-c wb-dlq-reset "c6a_dlq_reset" ((cap i32)) -> i32)
-(extern-c wb-dlq-push "c6a_dlq_push" ((mt c-ptr)) -> void)
-(extern-c wb-dlq-pop "c6a_dlq_pop" () -> c-ptr)
-(extern-c wb-dlq-finish "c6a_dlq_finish" () -> void)
-(extern-c wb-dlq-delete "c6a_dlq_delete" ((mt c-ptr)) -> void)
-(extern-c wb-san-active "c6a_san_active" () -> i32)
+;; Private functions of the runtime, and entry points of m20_hooks.als.
+(extern-c wb-ffi-lock "wb_ffi_lock" () -> void)
+(extern-c wb-ffi-unlock "wb_ffi_unlock" () -> void)
+(extern-c wb-find-slot "wb_ffi_find_slot" ((h c-ptr)) -> c-ptr)
+(extern-c wb-enter "wb_ffi_enter" ((h c-ptr) (closed bool) (st c-ptr)) -> i32)
+(extern-c wb-leave "wb_ffi_leave" ((rc i32)) -> i32)
+(extern-c wb-capture-begin "wb_ffi_capture_begin" ((st c-ptr) (buf c-ptr) (cap u64)) -> void)
+(extern-c wb-capture-end "wb_ffi_capture_end" ((st c-ptr)) -> void)
+(extern-c wb-handle-line "wb_handle_line" ((st c-ptr) (fd i32) (line c-ptr)) -> bool)
+(extern-c wb-plan-ensure-capture-scratch "wb_rt_plan_ensure_capture_scratch" ((st c-ptr)) -> c-ptr)
+(extern-c wb-bulk-fused-plan "wb_rt_bulk_fused_plan" ((st c-ptr) (id u64) (toks c-ptr) (n i32) (at0 c-ptr)) -> c-ptr)
+(extern-c wb-bulk-ensure-scratch "wb_rt_bulk_ensure_scratch" ((st c-ptr)) -> c-ptr)
+(extern-c wb-cgp-scan-graph "wb_rt_cgp_scan_graph" ((cg c-ptr) (graph c-ptr)) -> bool)
+(extern-c wb-cuda-copy-many "wb_rt_cuda_copy_many" ((st c-ptr) (copies c-ptr) (n i32) (allow bool) (batches c-ptr)) -> bool)
+(extern-c wb-ackpt-alloc-pinned "wb_rt_ackpt_alloc_pinned" ((st c-ptr) (a c-ptr) (bytes u64) (ec c-ptr) (eb c-ptr) (ecap u64)) -> bool)
+(extern-c wb-mig-state "wb_rt_mig_state" ((st c-ptr) (create bool)) -> c-ptr)
+(extern-c wb-cuda-shutdown "wb_rt_cuda_shutdown" ((st c-ptr)) -> void)
+(extern-c wb-ext-states-free-host "wb_rt_session_ext_states_free_host" ((st c-ptr)) -> void)
+(extern-c hook-dirty-stack "c6a_dirty_stack" ((fill i64)) -> i64)
+(extern-c hook-hold-set "c6a_hold_set" ((v i64)) -> i64)
+(extern-c hook-hold-await "c6a_hold_await" ((v i64)) -> i64)
+
+;; RtState of the live session h, or 0; the caller holds the FFI lock.
+(def- wb-find-rt ((h int)) -> int (!io !ffi) (let ((slot (wb-find-slot h))) (if (= slot 0) 0 (fget slot "FfiCtxSlot.st"))))
+;; RtState of the live session h, or 0.
+(def- wb-raw-state ((h int)) -> int (!io !ffi) (wb-ffi-lock) (let ((st (wb-find-rt h))) (wb-ffi-unlock) st))
+
+;; Makes the scratch allocations whose bits are set in m fail.
+(def- wb-oom-mask-set ((m i64)) -> any (!io !ffi) (ffi-write-i32 (gaddr "g_rt_scratch_oom_mask") 0 m))
+
+;; Starts a pthread on body with argument arg and the attributes at attr (0: default). Returns its id, or 0.
+(def- thread-start! ((body int) (arg int) (attr int)) -> int (!io !ffi)
+  (let* ((c (alloc! 1 8 "pthread_t")) (th (if (= (c-thread-create c attr body arg) 0) (ffi-read-ptr c 0) 0)))
+    (c-free c)
+    th))
+
+;; Maps n zeroed bytes that a fork() child shares with its parent.
+(def- shared-new ((n i64) (what str)) -> int (!io !ffi)
+  (let ((p (c-mmap 0 n (+ (k "PROT_READ") (k "PROT_WRITE")) (+ (k "MAP_SHARED") (k "MAP_ANONYMOUS")) -1 0)))
+    (check! (not (u64= p (umax))) (cat what ": shared mmap"))
+    p))
+
+;; Waits for child pid: its exit status, 256 + the signal that killed it, -1 when the wait failed, or -2 for any other state.
+(def- wait-child ((pid i64)) -> i64 (!io !ffi)
+  (let* ((c (alloc! 1 4 "wait status")) (ok (wait-loop pid c)) (st (ffi-read-i32 c 0)) (sig (fxand st 127)))
+    (c-free c)
+    (cond ((not ok) -1) ((= sig 0) (fxand (fxshr st 8) 255)) ((= sig 127) -2) (t (+ 256 sig)))))
+;; Repeats waitpid while a signal interrupts it.
+(def- wait-loop ((pid i64) (c int)) -> bool (!io !ffi)
+  (cond ((>= (c-waitpid pid c 0) 0) t) ((= (errno) (k "EINTR")) (wait-loop pid c)) (t nil)))
 
 ;; Reads a process-global C int counter.
 (def- gi ((nm str)) -> i64 (!io !ffi) (ffi-read-i32 (gaddr nm) 0))
@@ -205,8 +203,8 @@
     (if (fx> n 0) (ffi-write-bytes cb n line) nil)
     (ffi-write-u64 rb 512 0)
     (let* ((rc (ffi-rpc st cb n rb 511 (+ rb 512)))
-           (rn (ffi-read-i64-fx rb 512))
-           (cap (cond ((fx<= rn 0) 0) ((fx< rn 511) rn) (t 511))))
+           (rn (ffi-read-u64 rb 512))
+           (cap (if (< rn 511) (narrow rn "reply length") 511)))
       (c-free cb)
       (cons rc (if (fx> cap 0) (ffi-read-str rb cap) "")))))
 
@@ -386,42 +384,90 @@
     t))
 
 ;; One export-race iteration: upload, dlpack_export, hand the export to the deleter ring (counting it in cells[3]), then FREE here.
-(def- dl-iter! ((st int) (x int) (shp int) (cells int)) -> int (!io !ffi)
+(def- dl-iter! ((st int) (ring int) (x int) (shp int) (cells int)) -> int (!io !ffi)
   (if (not (= (ffi-upload-f32 st x 64 cells) 0))
     1
     (let ((h (ffi-read-u64 cells 0)))
       (if (not (= (ffi-dlpack-export st h 1 shp (+ cells 8)) 0))
         1
         (progn
-          (wb-dlq-push (ffi-read-u64 cells 8))
+          (ring-push! ring (ffi-read-ptr cells 8))
           (ffi-write-u64 cells 24 (+ (ffi-read-u64 cells 24) 1))
           (if (= (ffi-free st h) 0) 0 1))))))
 
 ;; Runs iterations [i, n) of the export race, accumulating errors.
-(def- dl-loop! ((st int) (x int) (shp int) (cells int) (i i64) (n i64) (errs int)) -> int (!io !ffi)
-  (if (>= i n) errs (dl-loop! st x shp cells (+ i 1) n (+ errs (dl-iter! st x shp cells)))))
+(def- dl-loop! ((st int) (ring int) (x int) (shp int) (cells int) (i i64) (n i64) (errs int)) -> int (!io !ffi)
+  (if (>= i n) errs (dl-loop! st ring x shp cells (+ i 1) n (+ errs (dl-iter! st ring x shp cells)))))
 
-;; Actor body: drains the export ring on another thread (reading each tensor, then invoking its deleter) and reports the count.
-(def- dl-deleter ((parent any)) -> any (!io !ffi !actors)
-  (send parent (dl-drain! 0)))
+;; Actor body: drains the export ring on another thread (reading each tensor, then invoking its deleter) and reports the count of
+;; those that still held the values at x.
+(def- dl-deleter ((parent any) (ring int) (x int)) -> any (!io !ffi !actors)
+  (let* ((seen (alloc! 64 4 "exported lanes")) (n (dl-drain! ring x seen 0)))
+    (c-free seen)
+    (send parent n)))
 
-;; Pops and deletes exports until the ring is finished and empty; returns how many were deleted.
-(def- dl-drain! ((n int)) -> int (!io !ffi)
-  (let ((mt (wb-dlq-pop)))
-    (if (= mt 0) n (progn (wb-dlq-delete mt) (dl-drain! (+ n 1))))))
+;; Pops and deletes exports until the ring is finished and empty. memcpy reads the lanes, so that the sanitizers and Memcheck,
+;; which intercept it, see a tensor that FREE on the other thread released too early.
+(def- dl-drain! ((ring int) (x int) (seen int) (n int)) -> int (!io !ffi)
+  (let ((mt (ring-pop! ring)))
+    (if (= mt 0) n
+      (progn
+        (c-memcpy seen (fget mt "RtDLManagedTensor.dl_tensor.data") 256)
+        (call-c-fn (c-fn (c-ptr) -> void) (fget mt "RtDLManagedTensor.deleter") mt)
+        (dl-drain! ring x seen (if (= (c-memcmp seen x 256) 0) (+ n 1) n))))))
+
+;; Export ring: a mutex at 0, a condition variable at 128, the counts of pushed and popped entries at 256 and 264, a done flag
+;; at 272, and 64 entries from 280. The producer blocks once 64 exports are queued.
+(def- ring-new! () -> int (!io !ffi)
+  (let ((r (alloc! 1 (+ 280 (* 64 8)) "export ring")))
+    (check! (and (= (c-mutex-init r 0) 0) (= (c-cond-init (+ r 128) 0) 0)) "H1 race: export ring")
+    r))
+;; Frees a ring that no thread uses any more. Taking the mutex orders this after the consumer's last use of it, which TSan, unlike
+;; an actor's result message, can see.
+(def- ring-free! ((r int)) -> any (!io !ffi)
+  (c-mutex-lock r)
+  (c-mutex-unlock r)
+  (check! (and (= (c-cond-destroy (+ r 128)) 0) (= (c-mutex-destroy r) 0)) "H1 race: export ring still in use")
+  (c-free r))
+(def- ring-queued ((r int)) -> i64 !ffi (fx- (ffi-read-i64-fx r 256) (ffi-read-i64-fx r 264)))
+;; Waits, with the mutex held, until an entry is free, or until one is queued or the producer is done.
+(def- ring-await-room! ((r int)) -> any !ffi (if (< (ring-queued r) 64) nil (progn (c-cond-wait (+ r 128) r) (ring-await-room! r))))
+(def- ring-await-entry! ((r int)) -> any !ffi
+  (if (or (> (ring-queued r) 0) (= (ffi-read-i64-fx r 272) 1)) nil (progn (c-cond-wait (+ r 128) r) (ring-await-entry! r))))
+;; Appends the export mt.
+(def- ring-push! ((r int) (mt int)) -> any !ffi
+  (c-mutex-lock r)
+  (ring-await-room! r)
+  (let ((n (ffi-read-i64-fx r 256))) (ffi-write-ptr r (fx+ 280 (fx* (fxand n 63) 8)) mt) (ffi-write-i64 r 256 (fx+ n 1)))
+  (c-cond-broadcast (+ r 128))
+  (c-mutex-unlock r))
+;; Removes the oldest export; 0 once the ring is finished and empty.
+(def- ring-pop! ((r int)) -> int !ffi
+  (c-mutex-lock r)
+  (ring-await-entry! r)
+  (let* ((n (ffi-read-i64-fx r 264)) (mt (if (> (ring-queued r) 0) (ffi-read-ptr r (fx+ 280 (fx* (fxand n 63) 8))) 0)))
+    (if (= mt 0) nil (ffi-write-i64 r 264 (fx+ n 1)))
+    (c-cond-broadcast (+ r 128))
+    (c-mutex-unlock r)
+    mt))
+;; Tells the consumer that no export follows.
+(def- ring-finish! ((r int)) -> any !ffi
+  (c-mutex-lock r)
+  (ffi-write-i64 r 272 1)
+  (c-cond-broadcast (+ r 128))
+  (c-mutex-unlock r))
 
 ;; Exact port of st_dlpack_race: deleters on another thread race FREE on this one; nothing stays live or detached.
 (def- test-dlpack-race! () -> bool (!io !ffi !actors)
   (let ((st (ffi-create "cpu" 2)))
     (check! (not (= st 0)) "H1 race: create")
     (let ((x (f32-buf-new! 64 0.0 1.0 "dl x")) (shp (cell-new! 64)) (cells (alloc! 4 8 "dl cells"))
-          (iters (if (= (wb-san-active) 1) 2000 20000)))
-      ;; Ring capacity 64: the producer blocks on the condvar once 64 exports are queued.
-      (check! (= (wb-dlq-reset 64) 1) "H1 race: export ring capacity")
-      (spawn dl-deleter (list (self)))
-      (let ((errors (dl-loop! st x shp cells 0 iters 0)))
-        (wb-dlq-finish)
+          (ring (ring-new!)) (iters (if (= (k "C6B_SANITIZED") 1) 2000 20000)))
+      (spawn dl-deleter (list (self) ring x))
+      (let ((errors (dl-loop! st ring x shp cells 0 iters 0)))
+        (ring-finish! ring)
         (let ((deleted (recv)))
+          (ring-free! ring)
           (cells-sentinel! cells 2)
           (check! (= (ffi-dlpack-stats cells (+ cells 8) (+ cells 16)) 0) "H1 race: dlpack stats")
           (check! (and (= errors 0) (= deleted (ffi-read-u64 cells 24)) (= (ffi-read-i64-fx cells 0) 0)
@@ -494,9 +540,9 @@
     (ffi-write-u64 cl 0 0)
     (ffi-write-i32 cl 8 0)
     (if (or (not (= (ffi-plan-run-handles st (msctx-pid cx) (+ cl 136) 1 cl 1 (+ cl 8) 0) 0))
-            (not (= (ffi-read-i32 cl 8) 1)) (<= (ffi-read-i64-fx cl 0) 0))
+            (not (= (ffi-read-i32 cl 8) 1)) (= (ffi-read-u64 cl 0) 0))
       nil
-      (let ((out-h (ffi-read-i64-fx cl 0)))
+      (let ((out-h (ffi-read-u64 cl 0)))
         (c-memset (msctx-g0 cx) 0 64)
         (let ((ok (and (dl-f32-n? st out-h (msctx-g0 cx) 16 (+ cl 16))
                        (lanes-equal? (msctx-g0 cx) (msctx-ex cx)))))
@@ -732,10 +778,11 @@
           "w32b oom: rt_plan_ensure_capture_scratch allocates cleanly after OOM cleared")
   (drop-scratch! rst "bulk_scratch")
   (wb-oom-mask-set 32)
-  (let ((toks (toks-new (list "1"))) (code (alloc! 1 64 "bulk code")))
-    (check! (and (= (wb-bulk-fused-plan rst 77 toks 1 code) 0) (equal (cs code 64) "ERR_OOM") (= (stf rst "bulk_scratch") 0))
+  (let* ((toks (toks-new (list "1"))) (at0 (alloc! 1 4 "bulk error position")) (_at (ffi-write-i32 at0 0 -1))
+         (err (wb-bulk-fused-plan rst 77 toks 1 at0)))
+    (check! (and (not (= err 0)) (equal (car (s/split-str (cs err 256) " ")) "ERR_OOM") (= (stf rst "bulk_scratch") 0))
             "w32b oom: rt_bulk_fused_plan returns ERR_OOM on bulk_scratch bit-5 OOM")
-    (c-free code)
+    (c-free at0)
     (c-free toks))
   (wb-oom-mask-set 0)
   (check! (and (not (= (wb-bulk-ensure-scratch rst) 0)) (not (= (stf rst "bulk_scratch") 0)))
@@ -748,13 +795,13 @@
     (fset! cg "RtCgPatch.api.get_nodes" (hook "cgp_get_nodes"))
     (fset! cg "RtCgPatch.api.node_type" (hook "cgp_node_type"))
     (wb-oom-mask-set 128)
-    (check! (= (wb-cgp-scan-graph cg 8192) 0)
+    (check! (not (wb-cgp-scan-graph cg 8192))
             "w32b oom: rt_cgp_scan_graph returns false and frees param_scratch on bit-7 nodes OOM")
     (wb-oom-mask-set 256)
-    (check! (= (wb-cgp-scan-graph cg 8192) 0)
+    (check! (not (wb-cgp-scan-graph cg 8192))
             "w32b oom: rt_cgp_scan_graph returns false and frees nodes on bit-8 param_scratch OOM")
     (wb-oom-mask-set 0)
-    (check! (= (wb-cgp-scan-graph cg 8192) 1)
+    (check! (wb-cgp-scan-graph cg 8192)
             "w32b oom: rt_cgp_scan_graph succeeds once bits 7 & 8 OOM are cleared")
     (c-free cg)
     t))
@@ -835,24 +882,35 @@
 ;; Test 3: st_shm_verbs_direct_bypass
 ;; ===========================================================================
 
+;; Runs line through handle_line in session h with the reply captured in the cap bytes at buf. Returns (reply length . truncated).
+(def- handle-line-direct! ((h int) (line str) (buf int) (cap i64)) -> (pair i64 bool) (!io !ffi)
+  (let ((cell (alloc! 1 8 "session state")) (ln (alloc! 1 (fx+ (len line) 1) "command line")))
+    (write-cstr! ln line)
+    (check! (= (wb-enter h nil cell) 0) "M1 bypass enter")
+    (let ((st (ffi-read-ptr cell 0)))
+      (wb-capture-begin st buf cap)
+      (wb-handle-line st -1 ln)
+      (let ((cut (= (fget st "RtState.shm_resp_overflow") 1)) (n (narrow (fget st "RtState.shm_resp_pos") "reply length")))
+        (wb-capture-end st)
+        (check! (= (wb-leave 0) 0) "M1 bypass leave")
+        (c-free ln)
+        (c-free cell)
+        (cons n cut)))))
+
 ;; White-box M1 bypass check: handle_line itself refuses SHM_* in-process even when alien_ml_ffi_rpc's pre-check is bypassed.
 (def- test-shm-verbs-direct-bypass! () -> bool (!io !ffi)
   (let ((st (ffi-create "cpu" 2)))
     (check! (not (= st 0)) "M1 bypass create")
-    (let ((buf40 (c-malloc 40)) (ovf (alloc! 1 8 "overflow flag")) (big (alloc! 1 512 "reply buffer")))
+    (let ((buf40 (c-malloc 40)) (big (alloc! 1 512 "reply buffer")))
       (check! (not (= buf40 0)) "M1 bypass malloc(40)")
-      (ffi-write-u8 ovf 0 0)
-      (let ((dn (wb-handle-line-direct st "V1 00000000000000000000000000000007 SHM_ENTER" buf40 40 ovf)))
-        (check! (and (<= dn 40) (= (ffi-read-u8 ovf 0) 1))
+      (let ((r (handle-line-direct! st "V1 00000000000000000000000000000007 SHM_ENTER" buf40 40)))
+        (check! (and (<= (car r) 40) (cdr r))
                 "M1 handle_line refuses SHM_ENTER of an in-process session without touching out+48"))
       (c-free buf40)
-      (ffi-write-u8 ovf 0 1)
-      (let ((dn2 (wb-handle-line-direct st "V1 3 SHM_INIT 65536" big 512 ovf)))
-        (check! (and (= (ffi-read-u8 ovf 0) 0) (> dn2 0) (<= dn2 512)
-                     (s/starts-with (ffi-read-str big dn2) "ERR 3 0 ERR_UNSUPPORTED "))
+      (let* ((r (handle-line-direct! st "V1 3 SHM_INIT 65536" big 512)) (n (car r)))
+        (check! (and (not (cdr r)) (> n 0) (<= n 512) (s/starts-with (ffi-read-str big n) "ERR 3 0 ERR_UNSUPPORTED "))
                 "M1 handle_line refuses SHM_INIT of an in-process session"))
-      (c-free big)
-      (c-free ovf))
+      (c-free big))
     (check! (= (ffi-destroy st) 0) "M1 bypass destroy")
     t))
 
@@ -873,18 +931,27 @@
 ;; Bytes of the by-value RtCudaCopy[RT_CUDA_BCOPY_MAX] parameter struct the hook records per launch.
 (def- bc-bytes () -> i64 (!io !ffi) (* (k "RT_CUDA_BCOPY_MAX") (szof "RtCudaCopy")))
 
-;; Resets the batch-copy hook observations (launch count, bad-param count, seen m[0..3], recorded parameter structs).
-(def- bcopy-reset! () -> any (!io !ffi)
+;; Bytes of one record of the launch hook: the entry count and the parameter struct.
+(def- bc-rec-bytes () -> i64 (!io !ffi) (+ 8 (bc-bytes)))
+
+;; Resets the launch hook's counters and fills its four records at recs with 0x5a, so an unset byte is not zero by luck.
+(def- bcopy-reset! ((recs int)) -> any (!io !ffi)
   (gi! "g_c6a_bcopy_launches" 0)
   (gi! "g_c6a_bcopy_bad_params" 0)
-  (c-memset (gaddr "g_c6a_bcopy_seen_m") 0 16)
-  (c-memset (gaddr "g_c6a_bcopy_rec") 0 (* 4 (bc-bytes))))
+  (c-memset recs 90 (* 4 (bc-rec-bytes)))
+  (ffi-write-u64 (gaddr "g_c6a_bcopy_rec") 0 recs)
+  (ffi-write-u64 (gaddr "g_c6a_bcopy_bytes") 0 (bc-bytes)))
 
-;; Reads the m recorded for launch idx by the batch-copy hook.
-(def- bcopy-seen ((idx i64)) -> i64 (!io !ffi) (narrow (ffi-read-u32 (gaddr "g_c6a_bcopy_seen_m") (* idx 4)) "bcopy m"))
+;; Reads the m recorded for launch idx.
+(def- bcopy-seen ((recs int) (idx i64)) -> i64 (!io !ffi) (narrow (ffi-read-u64 recs (* idx (bc-rec-bytes))) "bcopy m"))
 
 ;; Address of the parameter struct recorded for launch idx.
-(def- bcopy-rec ((idx i64)) -> int (!io !ffi) (+ (gaddr "g_c6a_bcopy_rec") (* idx (bc-bytes))))
+(def- bcopy-rec ((recs int) (idx i64)) -> int (!io !ffi) (+ recs (* idx (bc-rec-bytes)) 8))
+
+;; rt_cuda_copy_many right after a pattern overwrote the C stack that its parameter struct will use.
+(def- copy-many-dirty ((st int) (copies int) (n i64) (batches int)) -> bool !ffi
+  (hook-dirty-stack 165)
+  (wb-cuda-copy-many st copies n t batches))
 
 ;; Sums bytes p[i..n); the final test on the sum touches every byte, so Valgrind flags any uninitialized one.
 (def- bc-sum ((p int) (i i64) (n i64) (acc int)) -> int !ffi
@@ -897,17 +964,18 @@
         (t (bc-zero? p (fx+ i 1) n))))
 
 ;; Oracle for one recorded launch: m <= RT_CUDA_BCOPY_MAX, the live entries carry data, and every tail byte past m * sizeof(RtCudaCopy) is zero.
-(def- bcopy-launch-ok? ((idx i64)) -> bool (!io !ffi)
-  (let* ((m (bcopy-seen idx)) (n (bc-bytes)) (live (* m (szof "RtCudaCopy"))))
+(def- bcopy-launch-ok? ((recs int) (idx i64)) -> bool (!io !ffi)
+  (let* ((m (bcopy-seen recs idx)) (n (bc-bytes)) (live (* m (szof "RtCudaCopy"))))
     (and (<= m (k "RT_CUDA_BCOPY_MAX"))
-         (> (bc-sum (bcopy-rec idx) 0 live 0) 0)
-         (bc-zero? (+ (bcopy-rec idx) live) 0 (- n live)))))
+         (> (bc-sum (bcopy-rec recs idx) 0 live 0) 0)
+         (bc-zero? (+ (bcopy-rec recs idx) live) 0 (- n live)))))
 
 ;; Exact port of st_w32b_bcopy_tail_zeroed: partial batches pass 0 stale bytes in the by-value param struct; probe cache is per-session.
 (def- test-bcopy-tail-zeroed! () -> bool (!io !ffi)
   (let* ((max (k "RT_CUDA_BCOPY_MAX"))
          (mst (alloc! 1 (szof "RtState") "bcopy RtState")) (mst2 (alloc! 1 (szof "RtState") "bcopy RtState 2"))
-         (copies (alloc! (+ max 2) (szof "RtCudaCopy") "bcopy copies")) (batches (alloc! 1 8 "batches cell")))
+         (copies (alloc! (+ max 2) (szof "RtCudaCopy") "bcopy copies")) (batches (alloc! 1 8 "batches cell"))
+         (recs (alloc! 4 (bc-rec-bytes) "bcopy records")))
     (sts! mst "cu.plan_recsys_mod" 4660)
     (sts! mst "cu.cuLaunchKernel" (hook "bcopy_launch"))
     (sts! mst "cu.fn_pr_bcopy" 22136)
@@ -916,21 +984,22 @@
     (sts! mst2 "cu.fn_pr_bcopy" 57072)
     (sts! mst2 "cu.bcopy_probe_state" -1)
     (bcopy-fill! copies 0 (+ max 2))
-    (bcopy-reset!)
+    (bcopy-reset! recs)
     (ffi-write-u64 batches 0 0)
-    (let ((ok-a (wb-cuda-copy-many mst copies 2 1 batches 165)))
-      (check! (and (= ok-a 1) (= (ffi-read-u64 batches 0) 1) (= (gi "g_c6a_bcopy_launches") 1) (= (gi "g_c6a_bcopy_bad_params") 0)
-                   (= (bcopy-seen 0) 2) (bcopy-launch-ok? 0))
+    (let ((ok-a (copy-many-dirty mst copies 2 batches)))
+      (check! (and ok-a (= (ffi-read-u64 batches 0) 1) (= (gi "g_c6a_bcopy_launches") 1) (= (gi "g_c6a_bcopy_bad_params") 0)
+                   (= (bcopy-seen recs 0) 2) (bcopy-launch-ok? recs 0))
               "w32b bcopy: standalone 2-entry partial batch zeroes all 3,024 tail bytes (0 uninit under Valgrind)"))
-    (bcopy-reset!)
+    (bcopy-reset! recs)
     (ffi-write-u64 batches 0 0)
-    (let ((ok-b (wb-cuda-copy-many mst copies (+ max 2) 1 batches 0)))
-      (check! (and (= ok-b 1) (= (ffi-read-u64 batches 0) 2) (= (gi "g_c6a_bcopy_launches") 2)
-                   (= (gi "g_c6a_bcopy_bad_params") 0) (= (bcopy-seen 0) max) (= (bcopy-seen 1) 2)
-                   (bcopy-launch-ok? 0) (bcopy-launch-ok? 1)
+    (let ((ok-b (wb-cuda-copy-many mst copies (+ max 2) t batches)))
+      (check! (and ok-b (= (ffi-read-u64 batches 0) 2) (= (gi "g_c6a_bcopy_launches") 2)
+                   (= (gi "g_c6a_bcopy_bad_params") 0) (= (bcopy-seen recs 0) max) (= (bcopy-seen recs 1) 2)
+                   (bcopy-launch-ok? recs 0) (bcopy-launch-ok? recs 1)
                    (= (fgets mst "RtState.cu.bcopy_probe_state") 1) (= (fgets mst2 "RtState.cu.bcopy_probe_state") -1))
               "w32b bcopy: full 128-entry batch + 2-entry tail zeroes all 3,024 tail bytes and isolates per-session probe cache"))
-    (c-free batches) (c-free copies) (c-free mst2) (c-free mst)
+    (ffi-write-u64 (gaddr "g_c6a_bcopy_rec") 0 0)
+    (c-free recs) (c-free batches) (c-free copies) (c-free mst2) (c-free mst)
     t))
 
 ;; ===========================================================================
@@ -943,28 +1012,59 @@
 
 ;; ASan / TSan inflate compiler frames, so those runs keep >= 128 KiB (baseline parity); plain and trapping-UBSan builds keep the exact size.
 (def- ss-stack-bytes ((req i64)) -> i64 (!io !ffi)
-  (if (and (= (wb-san-active) 1) (< req 131072)) 131072 req))
+  (if (and (= (k "C6B_SANITIZED") 1) (< req 131072)) 131072 req))
 
-;; Reads reply i (rn bytes, at most 511) of the small-stack probe's shared output block.
-(def- ss-reply ((out int) (i i64)) -> str (!io !ffi)
-  (let ((n (narrow (ffi-read-u32 out (+ (k "C6aSsOut.rn") (* i 4))) "ss reply length")))
-    (if (and (fx> n 0) (fx< n 512)) (ffi-read-str (+ out (k "C6aSsOut.resp") (* i 512)) n) "")))
+;; Block that a small-stack probe shares with its child: the session, three rows (command, length, result, reply length, reply
+;; address) of c6a_ss_worker, then replies of 512 bytes, the thread attributes, the thread id, and commands of 128 bytes.
+(def- ss-row ((b int) (i i64)) -> int (+ b 8 (* i 40)))
+(def- ss-reply-at ((b int) (i i64)) -> int (+ b 128 (* i 512)))
+(def- ss-attr ((b int)) -> int (+ b 1664))
+(def- ss-thread ((b int)) -> int (+ b 1792))
+(def- ss-cmd-at ((b int) (i i64)) -> int (+ b 2048 (* i 128)))
 
-;; True iff replies i..2 all returned RT_FFI_OK with ERR_INVALID_ARG text.
-(def- ss-replies-ok? ((out int) (i i64)) -> bool (!io !ffi)
-  (cond ((fx>= i 3) t)
-        ((not (= (ffi-read-i32 out (+ (k "C6aSsOut.rc") (* i 4))) 0)) nil)
-        ((not (s/contains (ss-reply out i) "ERR_INVALID_ARG")) nil)
-        (t (ss-replies-ok? out (fx+ i 1)))))
+;; Fills the rows from i on with commands cmds, a result that no call returns, and replies without a terminator.
+(def- ss-fill! ((b int) (i i64) (cmds (list str))) -> any !ffi
+  (if (null cmds) nil
+    (let ((row (ss-row b i)))
+      (write-cstr! (ss-cmd-at b i) (car cmds))
+      (ffi-write-ptr row 0 (ss-cmd-at b i))
+      (ffi-write-u64 row 8 (len (car cmds)))
+      (ffi-write-i64 row 16 -2147483648)
+      (ffi-write-ptr row 32 (ss-reply-at b i))
+      (c-memset (ss-reply-at b i) 90 512)
+      (ss-fill! b (fx+ i 1) (cdr cmds)))))
 
-;; Runs the 3 commands on a forked child's pthread of req bytes; true iff the child exited 0 and every reply is ERR_INVALID_ARG.
+;; Child of a small-stack probe: runs the rows on a pthread of stack bytes, and exits 0 when the thread ran and the session closed.
+(def- ss-child! ((b int) (stack i64)) -> any (!io !ffi)
+  (let ((st (ffi-gpu-create "cpu" -1 1)))
+    (if (= st 0) (c-exit-now 2) nil)
+    (ffi-write-ptr b 0 st)
+    (if (= (c-attr-init (ss-attr b)) 0) nil (c-exit-now 3))
+    (if (= (c-attr-setstacksize (ss-attr b) stack) 0) nil (c-exit-now 4))
+    (let ((made (= (c-thread-create (ss-thread b) (ss-attr b) (hook "ss_worker") b) 0)))
+      (c-attr-destroy (ss-attr b))
+      (if made (c-thread-join (ffi-read-ptr (ss-thread b) 0) 0) nil)
+      (c-exit-now (if (and made (= (ffi-destroy st) 0)) 0 1)))))
+
+;; True iff rows i..2 all returned RT_FFI_OK with a terminated ERR_INVALID_ARG reply of the reported length.
+(def- ss-replies-ok? ((b int) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i 3) t
+    (let* ((row (ss-row b i)) (len (ffi-read-u64 row 24)) (n (if (< len 512) (narrow len "reply length") 0)))
+      (and (= (ffi-read-i64-fx row 16) 0) (fx> n 0) (s/contains (ffi-read-str (ss-reply-at b i) n) "ERR_INVALID_ARG")
+           (ss-replies-ok? b (fx+ i 1))))))
+
+;; Runs the 3 commands on a forked child's pthread of req bytes, or of the host's minimum when that is larger; true iff the child
+;; exited 0 and every reply is ERR_INVALID_ARG.
 (def- ss-probe! ((req i64)) -> bool (!io !ffi)
-  (let ((cmds (ss-cmds)) (out (wb-shared-new (szof "C6aSsOut"))))
-    (check! (not (= out 0)) "w32b small-stack: shared reply block")
-    (let* ((status (wb-small-stack-probe (ss-stack-bytes req) (nth 0 cmds) (nth 1 cmds) (nth 2 cmds) out))
-           (ok (and (= status 0) (ss-replies-ok? out 0))))
-      (wb-shared-free out (szof "C6aSsOut"))
-      ok)))
+  (let* ((b (shared-new 4096 "w32b small-stack")) (least (c-sysconf (k "_SC_THREAD_STACK_MIN"))) (want (ss-stack-bytes req))
+         (stack (if (> least want) least want)))
+    (ss-fill! b 0 (ss-cmds))
+    (c-fflush 0)
+    (let ((pid (c-fork)))
+      (if (= pid 0) (ss-child! b stack) nil)
+      (let ((ok (and (> pid 0) (= (wait-child pid) 0) (ss-replies-ok? b 0))))
+        (c-munmap b 4096)
+        ok))))
 
 ;; Exact port of st_w32b_small_stack_dist_dispatch: 36/40 KiB pthread stacks return ERR_INVALID_ARG cleanly; bit-4 OOM returns ERR_OOM.
 (def- test-small-stack-dist-dispatch! () -> bool (!io !ffi)
@@ -994,24 +1094,36 @@
 ;; Returns RtState.ackpt_state (RtAsyncCkptState*) of rf.
 (def- ackpt-of ((rf int)) -> int (!io !ffi) (stf rf "ackpt_state"))
 
-;; Maps the shared block a fork child reports its raw create / destroy results into (C6aForkRep); fails closed on mmap failure.
+;; Report of a fork child in shared memory: whether create returned a session (4 bytes), what destroy returned (4), and
+;; last_error (512). The first two start as values that no child writes.
 (def- fork-rep-new () -> int (!io !ffi)
-  (let ((r (wb-shared-new (szof "C6aForkRep"))))
-    (check! (not (= r 0)) "fork report: shared mmap")
+  (let ((r (shared-new 520 "fork report")))
+    (ffi-write-i32 r 0 -1)
+    (ffi-write-i32 r 4 -2147483648)
     r))
 
 ;; Unmaps a fork report block.
-(def- fork-rep-free! ((r int)) -> any (!io !ffi) (wb-shared-free r (szof "C6aForkRep")))
+(def- fork-rep-free! ((r int)) -> any !ffi (c-munmap r 520))
+
+;; Body of a fork child: creates a session within 10 s and reports. An idle child also destroys it and leaves through exit(),
+;; which runs LeakSanitizer; one that must be refused leaves at once.
+(def- fork-child! ((idle bool) (rep int)) -> any (!io !ffi)
+  (c-alarm 10)
+  (let ((st (ffi-gpu-create "cpu" 0 1)))
+    (write-cstr! (+ rep 8) (cs (ffi-last-err) 511))
+    (ffi-write-i32 rep 0 (if (= st 0) 0 1))
+    (if idle nil (c-exit-now 0))
+    (if (= st 0) nil (ffi-write-i32 rep 4 (ffi-destroy st)))
+    (c-exit 0)))
 
 ;; Verdict for a fork child that must refuse create: exit status 0, create returned NULL, and last_error says "forked".
-(def- fork-refused? ((rep int) (status i64)) -> bool (!io !ffi)
-  (and (= status 0) (= (fget rep "C6aForkRep.created") 0)
-       (s/contains (cs (faddr rep "C6aForkRep.err") 512) "forked")))
+(def- fork-refused? ((rep int) (status i64)) -> bool !ffi
+  (and (= status 0) (= (ffi-read-i32 rep 0) 0) (s/contains (cs (+ rep 8) 512) "forked")))
 
 ;; Verdict for a fork child that must create and destroy cleanly: exit status 0 (LSan runs in the child's exit(0)), create
 ;; succeeded, and destroy returned RT_FFI_OK.
-(def- fork-clean? ((rep int) (status i64)) -> bool (!io !ffi)
-  (and (= status 0) (= (fget rep "C6aForkRep.created") 1) (= (fgets rep "C6aForkRep.destroy_rc") 0)))
+(def- fork-clean? ((rep int) (status i64)) -> bool !ffi
+  (and (= status 0) (= (ffi-read-i32 rep 0) 1) (= (ffi-read-i32 rep 4) 0)))
 
 ;; 0a: a fork child created while the writer is busy must mark FFI_FORK_UNUSABLE and refuse create.
 (def- own-fork-busy! ((af int)) -> bool (!io !ffi)
@@ -1021,8 +1133,8 @@
   (c-fflush 0)
   (let* ((rep (fork-rep-new))
          (pid (c-fork))
-         (_c (if (= pid 0) (wb-fork-child 0 rep) nil))
-         (ok (and (> pid 0) (fork-refused? rep (wb-wait-child pid)))))
+         (_c (if (= pid 0) (fork-child! nil rep) nil))
+         (ok (and (> pid 0) (fork-refused? rep (wait-child pid)))))
     (wb-ffi-lock)
     (fset! af "RtAsyncCkptState.writer_busy" 0)
     (wb-ffi-unlock)
@@ -1038,13 +1150,13 @@
   (c-fflush 0)
   (let* ((rep (fork-rep-new))
          (pid (c-fork))
-         (_c (if (= pid 0) (wb-fork-child 1 rep) nil)))
+         (_c (if (= pid 0) (fork-child! t rep) nil)))
     (wb-ffi-lock)
     (c-free (stf rf "cu.sm90a_wgmma"))
     (sts! rf "cu.sm90a_wgmma" 0)
     (sts! rf "cu.hsoc_rms_state" 0)
     (wb-ffi-unlock)
-    (let ((ok (and (> pid 0) (fork-clean? rep (wb-wait-child pid)))))
+    (let ((ok (and (> pid 0) (fork-clean? rep (wait-child pid)))))
       (fork-rep-free! rep)
       ok)))
 
@@ -1072,17 +1184,20 @@
 
 ;; 0c: another thread holds A->mu across fork(); the child must reset A->mu and mark FFI_FORK_UNUSABLE.
 (def- own-fork-locked! ((af int)) -> bool (!io !ffi)
-  (if (not (= (wb-hold-mutex-start (faddr af "RtAsyncCkptState.mu")) 1))
-    nil
-    (progn
-      (c-fflush 0)
-      (let* ((rep (fork-rep-new))
-             (pid (c-fork))
-             (_c (if (= pid 0) (wb-fork-child 0 rep) nil)))
-        (wb-hold-mutex-finish)
-        (let ((ok (and (> pid 0) (fork-refused? rep (wb-wait-child pid)))))
-          (fork-rep-free! rep)
-          ok)))))
+  (hook-hold-set 0)
+  (let ((th (thread-start! (hook "hold_worker") (faddr af "RtAsyncCkptState.mu") 0)))
+    (if (= th 0) nil
+      (progn
+        (hook-hold-await 1)
+        (c-fflush 0)
+        (let* ((rep (fork-rep-new))
+               (pid (c-fork))
+               (_c (if (= pid 0) (fork-child! nil rep) nil)))
+          (hook-hold-set 2)
+          (c-thread-join th 0)
+          (let ((ok (and (> pid 0) (fork-refused? rep (wait-child pid)))))
+            (fork-rep-free! rep)
+            ok))))))
 
 ;; Initializes async checkpointing on sf with a scoped reply buffer (no heap block stays live across the fork() children).
 (def- own-prep-sf! ((sf int)) -> bool (!io !ffi)
@@ -1099,7 +1214,7 @@
       (wb-ffi-lock)
       (let* ((rf (wb-find-rt sf))
              (af (if (= rf 0) 0 (ackpt-of rf)))
-             (mg (if (= rf 0) 0 (wb-mig-state rf)))
+             (mg (if (= rf 0) 0 (wb-mig-state rf t)))
              (ready (and prep (not (= rf 0)) (not (= af 0)) (= (fget af "RtAsyncCkptState.mu_init") 1) (not (= mg 0)))))
         (wb-ffi-unlock)
         (check! (and ready (own-fork-busy! af)) "ext-own cpu fork: writer_busy triggers FFI_FORK_UNUSABLE")
@@ -1192,18 +1307,23 @@
 
 ;; Section 2: rt_ackpt_alloc_pinned must block until the active writer goes idle (released by another thread after 15 ms).
 (def- own-alloc-wait-body! ((rw int) (aw int) (ec int) (eb int)) -> bool (!io !ffi)
-  (let ((mu (faddr aw "RtAsyncCkptState.mu")))
+  (let* ((mu (faddr aw "RtAsyncCkptState.mu")) (job (alloc! 4 8 "idle worker words")))
     (c-mutex-lock mu)
     (fset! aw "RtAsyncCkptState.writer_busy" 1)
     (c-mutex-unlock mu)
-    (if (not (= (wb-idle-release-start aw) 1))
-      (progn (c-mutex-lock mu) (fset! aw "RtAsyncCkptState.writer_busy" 0) (c-mutex-unlock mu) nil)
-      (let ((alloc-ok (wb-ackpt-alloc-pinned rw aw 8192 ec eb 256)))
-        (c-mutex-lock mu)
-        (let ((busy (fget aw "RtAsyncCkptState.writer_busy")) (cleared (wb-idle-release-cleared)))
-          (c-mutex-unlock mu)
-          (wb-idle-release-join)
-          (and (= alloc-ok 1) (= busy 0) (= cleared 1) (= (fget aw "RtAsyncCkptState.pinned_cap") 8192)))))))
+    (ffi-write-ptr job 0 mu)
+    (ffi-write-ptr job 8 (faddr aw "RtAsyncCkptState.writer_busy"))
+    (ffi-write-ptr job 16 (faddr aw "RtAsyncCkptState.cv_done"))
+    (let ((th (thread-start! (hook "idle_worker") job 0)))
+      (if (= th 0)
+        (progn (c-mutex-lock mu) (fset! aw "RtAsyncCkptState.writer_busy" 0) (c-mutex-unlock mu) (c-free job) nil)
+        (let ((alloc-ok (wb-ackpt-alloc-pinned rw aw 8192 ec eb 256)))
+          (c-mutex-lock mu)
+          (let ((busy (fget aw "RtAsyncCkptState.writer_busy")) (cleared (ffi-read-u64 job 24)))
+            (c-mutex-unlock mu)
+            (c-thread-join th 0)
+            (c-free job)
+            (and alloc-ok (= busy 0) (= cleared 1) (= (fget aw "RtAsyncCkptState.pinned_cap") 8192))))))))
 
 ;; Section 2 driver: creates sw, initializes async checkpointing, and runs the wait-for-idle-writer check under the FFI lock.
 (def- own-alloc-wait! ((rb int)) -> bool (!io !ffi)
@@ -1279,7 +1399,8 @@
   (not (or (s/contains sv " ") (s/contains sv "\t") (s/contains sv "\n") (s/contains sv "\r"))))
 
 ;; Entrypoint: argv[1] is a private whitespace-free fixture dir used as CWD (checkpoint files land there).
-(def xa-cli-main () -> i64 (!io !ffi !actors)
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro !actors)
+  (open-table!)
   (let* ((av (sys-argv))
          (_has (check! (and (pairp av) (pairp (cdr av))) "private fixture dir argv required"))
          (fix-dir (car (cdr av))))

@@ -1,0 +1,111 @@
+;;; tests/ml/w31_pure_drivers/m20_names.aln
+;;; The C names that each m20 whitebox suite looks up through its bridge table (bridge_table.aln). A name that the image does not
+;;; define fails the build of the table, so a renamed field or function is reported before any suite runs.
+
+(module m20_names
+  (export m20-keys m20-fields)
+
+  ;; Constants, globals, types, functions and thread-locals of the DMA suite.
+  (def- dma-keys () -> (list str)
+    (list
+      "CUDA_ERROR_UNKNOWN" "DT_F32" "DT_I32" "MAP_SHARED" "O_CREAT" "O_EXCL" "O_RDWR" "PROT_READ" "PROT_WRITE"
+      "RT_CGN_EMPTY" "RT_CUDA_ERROR_OUT_OF_MEMORY" "RT_DMA_CTL_BYTES" "RT_DMA_FAILED" "RT_DMA_MAX_W" "RT_DMA_READY"
+      "RT_FFI_F32" "RT_HR_CTL" "RT_HR_DEPTH" "RT_HR_MAX_CHUNK" "&g_c6a_cp_hi" "&g_c6a_cp_lo" "&g_c6a_cp_reg_fail"
+      "&g_c6a_rank_offset" "&g_dist_close_gen" "&g_dist_groups" "&g_dma" "&g_hrp" "&g_nccl" "&g_osg"
+      "sizeof(RtDmaPool)" "sizeof(RtHrChan)" "sizeof(RtRlCtx)" "sizeof(RtSlot)" "sizeof(RtState)"
+      "sizeof(g_dist_groups[0])" "sizeof(g_dma[0])" "sizeof(g_nccl)" "sizeof(g_osg)" "fn:c6a_cp_allgather"
+      "fn:c6a_cp_d2h" "fn:c6a_cp_h2d" "fn:c6a_cp_reg" "fn:c6a_ok" "tls:g_rt_reg_owner"))
+  ;; Fields of the same suite, as a root type or variable and the paths inside it.
+  (def- dma-fields () -> (list (list str))
+    (list
+      (list "RtDistGroup" "aborted" "active" "is_nccl" "nccl_comm" "owner" "pg_id" "rank" "timeout_ms" "world_size")
+      (list "RtDlPtrArg" "dev_ptr" "dtype" "flags" "numel")
+      (list "RtDmaChan" "W" "bytes" "cp_dkv_job_gen" "cp_fault" "cp_kv_gen" "cp_state" "dev" "gen" "map" "node" "rank"
+            "scratch" "st" "stage" "state")
+      (list "RtDmaCtl" "ag_dn" "ag_up" "cp_dkv_dn" "cp_dkv_dn[0]" "cp_dkv_rdy" "rs_go_dn" "rs_go_up")
+      (list "RtDmaRec" "rank")
+      (list "RtHrChan" "W" "map")
+      (list "RtRlCtx" "mod")
+      (list "RtSlot" "dev_ptr" "dtype" "gen" "in_use" "is_cuda" "nbytes" "numel")
+      (list "RtState" "cu.cuLaunchKernel" "cu.cuMemcpyDtoHAsync_v2" "cu.cuMemcpyHtoDAsync_v2" "cu.cuStreamSynchronize"
+            "cu.is_capturing" "cu.is_mock" "cu.loaded" "cu.rl_ctx" "is_cuda" "slots" "sm_arch" "streams_state")
+      (list "g_hrp" "n" "started")
+      (list "g_nccl" "loaded" "ncclAllGather")
+      (list "g_osg" "cuMemHostRegister" "cuMemHostUnregister")))
+
+  ;; Constants, globals, types and functions of the cuBLASLt workspace suite.
+  (def- ws-keys () -> (list str)
+    (list
+      "CUBLAS_COMPUTE_32F_FAST_TF32" "DT_F32" "RT_CU_CARVEOUT_MIN_SMEM_BYTES" "RT_LT_ACC_F32_SWEEP_BUDGET_NS"
+      "RT_LT_BGRADB" "RT_LT_GRAPH_RESERVES" "RT_LT_MAX_GRAPH_STREAMS" "RT_LT_NONE" "RT_LT_SELECT_BUDGET_NS"
+      "RT_LT_WORKSPACE_BYTES" "RT_MAX_PLANS" "&g_c6a_lt_ev_query_calls" "&g_c6a_lt_ev_rec_calls"
+      "&g_c6a_lt_ev_sync_calls" "&g_c6a_lt_ev_sync_rc" "&g_c6a_lt_matmul_calls" "&g_c6a_lt_quarantine_allocs"
+      "&g_c6a_lt_quarantine_frees" "&g_c6a_lt_stream_sync_calls" "&g_c6a_lt_stream_sync_rc" "&g_c6a_ws_allocs"
+      "&g_c6a_ws_fail_alloc" "&g_c6a_ws_frees" "&g_c6a_ws_live" "&g_c6a_ws_next_ptr" "&g_c6a_xf_gemm_ex_calls"
+      "&g_c6a_xf_observed_compute" "&g_c6a_xf_observed_tf32" "&g_c6a_xf_sgemm_calls" "&g_c6a_xf_tf32_at"
+      "&g_c6a_zo_allocs" "&g_c6a_zo_frees" "&g_c6a_zo_memsets" "&g_c6a_zo_next_ptr" "&g_rt_bf16_ws_fail_above"
+      "&g_st_ws_graph_scans" "sizeof(RtCompiledPlan)" "sizeof(RtCublasLt)" "sizeof(RtCudaGraph)"
+      "sizeof(RtCudaStreamsState)" "sizeof(RtLtEntry)" "sizeof(RtLtGraphWsSlot)" "sizeof(RtLtHeuristic)"
+      "sizeof(RtLtKey)" "sizeof(RtLtScratch)" "sizeof(RtLtStreamBufs)" "sizeof(RtSlot)" "sizeof(RtState)"
+      "sizeof(XfArg)" "fn:c6a_cg_end" "fn:c6a_cg_inst" "fn:c6a_lt_ev_elapsed" "fn:c6a_lt_ev_query_ready"
+      "fn:c6a_lt_ev_query_slow" "fn:c6a_lt_ev_record" "fn:c6a_lt_ev_sync" "fn:c6a_lt_ev_sync_slow"
+      "fn:c6a_lt_matmul_fast" "fn:c6a_lt_matmul_slow" "fn:c6a_lt_quarantine_alloc" "fn:c6a_lt_quarantine_free"
+      "fn:c6a_lt_stream_sync" "fn:c6a_ok" "fn:c6a_ws_alloc" "fn:c6a_ws_free" "fn:c6a_xf_sgemm" "fn:c6a_zo_mem_alloc"
+      "fn:c6a_zo_mem_free" "fn:c6a_zo_memset_d8" "fn:cublasGemmEx" "fn:wb_rt_cublaslt_exec_ex"))
+  ;; Fields of the same suite, as a root type or variable and the paths inside it.
+  (def- ws-fields () -> (list (list str))
+    (list
+      (list "RtCompiledPlan" "cg_exec" "has_zero_once" "id" "ops" "zero_once_dirty")
+      (list "RtCublasLt" "bufs" "entries" "event_query" "handle" "lease.graph_ws" "lease.live_graph_ws_total"
+            "lease.max_transpose_bytes" "lease.n_graph_ws" "lease.n_reclaimable_gids" "lease.reclaimable_graph_ws"
+            "lease.reclaimable_queued" "lease.spare_graph_ws" "lease.total_graph_slots" "matmul" "n_bufs"
+            "n_spare_graph_ws" "op_set" "reap_pending" "spare_transpose" "tbkt.reclaimable_graph_scratch"
+            "tbkt.tbkt_mask" "transform" "transpose" "tune_start" "tune_stop")
+      (list "RtCudaGraph" "id" "in_use")
+      (list "RtCudaScratch" "dirty" "ptr")
+      (list "RtCudaStreamsState" "comm_stream" "default_stream" "has_comm_stream" "stream_used" "streams")
+      (list "RtLtEntry" "has_no_workspace_algo" "key" "tune_done" "used" "workspace_size")
+      (list "RtLtGraphWsSlot" "scratch" "stream" "ws")
+      (list "RtLtKey" "acc" "dtype" "ep" "k" "lda" "ldb" "ldc" "m" "n" "ta" "tb")
+      (list "RtLtScratch" "bytes" "previous" "ptr")
+      (list "RtLtStreamBufs" "scratch")
+      (list "RtPlanOp" "dscratch")
+      (list "RtSlot" "dev_ptr" "dtype" "in_use" "is_cuda" "is_external" "numel")
+      (list "RtState" "active_handles" "bf16_ws" "bf16_ws_busy" "bf16_ws_cap" "cgraphs" "cu" "cu.aux_stream"
+            "cu.capturing_gid" "cu.cuEventElapsedTime" "cu.cuEventRecord" "cu.cuEventSynchronize" "cu.cuGraphDestroy"
+            "cu.cuGraphExecDestroy" "cu.cuGraphInstantiateWithFlags" "cu.cuGraphLaunch" "cu.cuMemAlloc_v2"
+            "cu.cuMemFree_v2" "cu.cuMemsetD8Async" "cu.cuStreamBeginCapture_v2" "cu.cuStreamEndCapture"
+            "cu.cuStreamSynchronize" "cu.cuThreadExchangeStreamCaptureMode" "cu.half_mod" "cu.has_batch_events"
+            "cu.is_capturing" "cu.is_mock" "cu.loaded" "cu.stream" "cublas.cublasGemmEx" "cublas.cublasSetMathMode"
+            "cublas.cublasSetWorkspace_v2" "cublas.cublasSgemm_v2" "cublas.handle" "cublas.loaded" "cublaslt"
+            "handle_seed" "has_user_streams" "is_cuda" "live_cgraph_count" "live_plan_cgraph_count" "plan_own_capture"
+            "plan_warmup_dry" "plans" "poisoned" "slots" "streams_state" "tf32")
+      (list "XfArg" "avail" "dt" "ptr")))
+
+  ;; Constants, globals, types and functions of the session suite.
+  (def- sess-keys () -> (list str)
+    (list
+      "DT_F32" "EINTR" "MAP_ANONYMOUS" "MAP_SHARED" "PROT_READ" "PROT_WRITE" "RTLD_LAZY" "RT_CUDA_BCOPY_MAX"
+      "RT_FFI_PLAN_REUSE_OUTS" "_SC_THREAD_STACK_MIN" "&g_ackpt_tmp_seq" "&g_c6a_ab_wgmma_freed"
+      "&g_c6a_bcopy_bad_params" "&g_c6a_bcopy_bytes" "&g_c6a_bcopy_launches" "&g_c6a_bcopy_rec"
+      "&g_rt_scratch_oom_mask" "sizeof(RtCgPatch)" "sizeof(RtCudaCopy)" "sizeof(RtSm90WgmmaState)" "sizeof(RtState)"
+      "fn:c6a_ab_wgmma_free_cb" "fn:c6a_bcopy_launch" "fn:c6a_cgp_get_nodes" "fn:c6a_cgp_node_type"
+      "fn:c6a_hold_worker" "fn:c6a_idle_worker" "fn:c6a_ss_worker"))
+  ;; Fields of the same suite, as a root type or variable and the paths inside it.
+  (def- sess-fields () -> (list (list str))
+    (list
+      (list "FfiCtxSlot" "st")
+      (list "RtAsyncCkptState" "cv_done" "mu" "mu_init" "pinned_cap" "writer_busy")
+      (list "RtCgPatch" "api.get_nodes" "api.node_type")
+      (list "RtCudaCopy" "dst" "nbytes" "src")
+      (list "RtDLManagedTensor" "deleter" "dl_tensor.data")
+      (list "RtState" "ackpt_state" "batch_scratch" "bulk_scratch" "cu.bcopy_probe_state" "cu.cuLaunchKernel"
+            "cu.dl_handle" "cu.fn_pr_bcopy" "cu.hsoc_rms_d8192" "cu.hsoc_rms_gen" "cu.hsoc_rms_mod"
+            "cu.hsoc_rms_state" "cu.loaded" "cu.plan_recsys_mod" "cu.sm90a_tried" "cu.sm90a_wgmma"
+            "cu.sm90a_wgmma_free" "disp_scratch" "dlp_scratch" "ds_state" "ffi_scratch" "is_cuda" "km_state"
+            "l4_state" "mig_state" "mw_state" "mx_state" "omni_state" "ot_state" "plan_capture_scratch" "plan_scratch"
+            "q3ep_state" "q3vl_state" "scale8_state" "shm_resp_overflow" "shm_resp_pos" "tts_state" "wh_state")))
+
+  ;; Names of the suite labelled nm, as bridge_table.aln spells them, and its fields.
+  (def m20-keys ((nm str)) -> (list str) (cond ((equal nm "dma") (dma-keys)) ((equal nm "ws") (ws-keys)) (t (sess-keys))))
+  (def m20-fields ((nm str)) -> (list (list str)) (cond ((equal nm "dma") (dma-fields)) ((equal nm "ws") (ws-fields)) (t (sess-fields)))))

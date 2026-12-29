@@ -1,0 +1,172 @@
+;;; tests/ml/w31_pure_drivers/ml_rt_whitebox.aln
+;;; Builds the C runtime (ext/ml/alien_ml_rt_lib.c with its test hooks) so that Pure-Alien suites reach its private functions and
+;;; state without any C of their own. A suite or leaf that imports wb_<name> gets the runtime's function <name>, private or not,
+;;; and a missing one fails the build. Everything else (struct offsets, constants, globals) comes by name from the bridge table that
+;;; bridge_table.aln, beside this file, reads from the linked suite.
+
+(module w31_pure_drivers.ml_rt_whitebox
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+  (export strict-target compile-suite! compile-leaves! runtime-inputs! write-bridge! sanitizers runtime-defines? missing-tool)
+
+  ;; Directory of the bridge tools, driver hooks and suite kits.
+  (def- drivers () -> str "tests/ml/w31_pure_drivers")
+
+  ;; The --target of this host. A host that the suites do not support is an error, never a guess.
+  (def strict-target () -> str !exec
+    (let ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+      (cond ((equal host "Linux x86_64") "x86-64-linux") ((equal host "Linux aarch64") "aarch64-linux")
+            ((equal host "Darwin arm64") "aarch64-apple-darwin") (t (error (cat "no Alien target for host '" host "'"))))))
+  ;; True on macOS, whose C symbols start with "_" and whose linker leaves DWARF in the objects.
+  (def- darwin? () -> bool !exec (equal (strict-target) "aarch64-apple-darwin"))
+
+  ;; Name of a binary tool that runtime-inputs! needs and this host lacks, or "".
+  (def missing-tool () -> str (!fs-ro !exec) (cond ((null (objcopy)) "objcopy") ((null (sh/which "nm")) "nm") (t "")))
+  ;; GNU or LLVM objcopy.
+  (def- objcopy () -> (? str) (!fs-ro !exec) (or (sh/which "objcopy") (sh/which "llvm-objcopy")))
+
+  ;; Compiles suite src to obj.
+  (def compile-suite! ((alien str) (src str) (obj str)) -> bool (!io !exec !try)
+    (ch/run-step! (cat "compile " src)
+                  (list alien "--target" (strict-target) "-O2" "--lib-dir" "lib" "--lib-dir" (drivers) "--lib-dir" "tests/ml/ffi" "--file" src
+                        "--out-obj" obj)))
+
+  ;; Compiles the bridge and the driver hooks <hooks>.als, which may import the leaves imports, into tmp. Returns their link inputs,
+  ;; or nil on failure.
+  (def compile-leaves! ((alien str) (hooks str) (imports str) (tmp str)) -> (list str) (!io !exec !try)
+    (let* ((obj (lambda ((nm str)) -> str (sh/path-join tmp (cat nm ".o"))))
+           (als (lambda ((nm str) (opts (list str))) -> bool
+                  (ch/run-step! (cat "compile " nm ".als")
+                                (append (list alien "--alien-s" "--target" (strict-target) "-O2" "--allow-static-mut" "--verify-ir")
+                                        (append opts (list "--file" (sh/path-join (drivers) (cat nm ".als")) "--out-obj" (obj nm))))))))
+      (if (and (als "c_bridge" nil) (als hooks (list "--allow-extern-leaf" imports)))
+        (append (list (obj "c_bridge") (obj hooks)) (companion-flags (undefined (obj hooks)) (darwin?)))
+        nil)))
+
+  ;; Link flags for the signature companions that Alien-S emits for each imported C function, which no C object defines.
+  (def- companion-flags ((nms (list str)) (mac bool)) -> (list str)
+    (cond ((null nms) nil)
+          ((s/starts-with (car nms) "xa_leafsig_") (cons (absent-flag (car nms) mac) (companion-flags (cdr nms) mac)))
+          (t (companion-flags (cdr nms) mac))))
+  ;; Link flag that gives symbol nm, which nothing defines, a null address.
+  (def- absent-flag ((nm str) (mac bool)) -> str (if mac (cat "-Wl,-U,_" nm) (cat "-Wl,--defsym=" nm "=0")))
+  ;; Link flag that makes nm another name of the global symbol old.
+  (def- alias-flag ((nm str) (old str) (mac bool)) -> str
+    (if mac (cat "-Wl,-alias,_" old ",_" nm) (cat "-Wl,--defsym=" nm "=" old)))
+
+  ;; Lines that `nm <opt> obj` prints.
+  (def- nm-lines ((opt (list str)) (obj str)) -> (list str) !exec
+    (let ((r (sh/exec-cmd (cons "nm" (append opt (list obj))) "")))
+      (if (fx= (at r 0) 0) (s/split-lines (at r 1)) (error (cat "nm " obj ": " (at r 2))))))
+  ;; C name of symbol nm.
+  (def- c-name ((nm str) (mac bool)) -> str (if (and mac (s/starts-with nm "_")) (sub nm 1 (len nm)) nm))
+
+  ;; C names of the symbols that obj imports.
+  (def- undefined ((obj str)) -> (list str) !exec (last-names (nm-lines (list "-u") obj) (darwin?) nil))
+  ;; Adds the C name in the last field of each of ls to acc.
+  (def- last-names ((ls (list str)) (mac bool) (acc (list str))) -> (list str)
+    (if (null ls) (reverse acc)
+      (let ((fs (s/split-ws (car ls)))) (last-names (cdr ls) mac (if (null fs) acc (cons (c-name (nth (fx- (length fs) 1) fs) mac) acc))))))
+
+  ;; Names <name> of the imports wb_<name> of objs, each once.
+  (def- wanted ((objs (list str)) (acc (map str bool))) -> (list str) !exec
+    (if (null objs) (map-keys acc) (wanted (cdr objs) (add-wanted (undefined (car objs)) acc))))
+  (def- add-wanted ((nms (list str)) (acc (map str bool))) -> (map str bool)
+    (cond ((null nms) acc) ((s/starts-with (car nms) "wb_") (add-wanted (cdr nms) (put acc (sub (car nms) 3 (len (car nms))) t)))
+          (t (add-wanted (cdr nms) acc))))
+
+  ;; Adds the code symbols in the nm lines ls to acc by C name: true for one that other objects see.
+  (def- code-symbols ((ls (list str)) (mac bool) (acc (map str bool))) -> (map str bool)
+    (if (null ls) acc
+      (let* ((fs (s/split-ws (car ls))) (kind (if (fx= (length fs) 3) (nth 1 fs) "")))
+        (code-symbols (cdr ls) mac (if (or (equal kind "T") (equal kind "t")) (put acc (c-name (nth 2 fs) mac) (equal kind "T")) acc)))))
+
+  ;; How each wanted function is offered: names to rename and make global, and link flags for the others.
+  (struct Offer (private (list str)) (flags (list str)))
+  ;; Sorts nms by their entry in syms. A name that is a macro for a private function stands for it. One that is missing must be in
+  ;; optional: a build without the CPU feature it needs.
+  (def- offer ((nms (list str)) (syms (map str bool)) (macros str) (optional (list str)) (mac bool)) -> Offer
+    (if (null nms) (make-offer nil nil)
+      (let* ((nm (car nms)) (new (cat "wb_" nm)) (rest (offer (cdr nms) syms macros optional mac)) (private (offer-private rest))
+             (target (if (has syms nm) nm (macro-value macros nm)))
+             (names (if (or (not (has syms target)) (get syms target) (member target private)) private (cons target private)))
+             (flag (lambda ((f str)) -> Offer (make-offer names (cons f (offer-flags rest))))))
+        (cond ((not (has syms target)) (if (member nm optional) (flag (absent-flag new mac)) (error (cat "the runtime has no function " nm))))
+              ((get syms target) (flag (alias-flag new target mac)))
+              ((equal target nm) (make-offer names (offer-flags rest)))
+              (t (flag (alias-flag new (cat "wb_" target) mac)))))))
+  ;; Text that object-like macro nm stands for in the listing macros, or "".
+  (def- macro-value ((macros str) (nm str)) -> str
+    (let* ((key (cat "\n#define " nm " ")) (i (string-find macros key 0)) (from (fx+ i (len key))) (z (if (fx< i 0) -1 (string-find macros "\n" from))))
+      (if (fx< z 0) "" (s/trim (sub macros from z)))))
+
+  ;; objcopy arguments that rename xs to their wb_ names, and those that make the new names global.
+  (def- rename-args ((us str) (xs (list str))) -> (list str)
+    (if (null xs) nil (cons "--redefine-sym" (cons (cat us (car xs) "=" us "wb_" (car xs)) (rename-args us (cdr xs))))))
+  (def- globalize-args ((us str) (xs (list str))) -> (list str)
+    (if (null xs) nil (cons (cat "--globalize-symbol=" us "wb_" (car xs)) (globalize-args us (cdr xs)))))
+
+  ;; Preprocessor view of the runtime: the flags shared by its compile and by the macro dump that the bridge evaluates.
+  (def- rt-flags ((leaf-cf (list str))) -> (list str) !exec
+    (append (if (darwin?) nil (list "-D_POSIX_C_SOURCE=200809L")) (append (list "-DALIEN_ML_RT_FFI_SELFTEST=1" "-std=c11") (append leaf-cf (list "-Iext/ml")))))
+
+  ;; Flags that keep every private function callable from outside its translation unit, as if its address had been taken, and that
+  ;; keep a variable only the suites write from being folded to its initial value. GCC does both at any optimization level. Clang
+  ;; only keeps unused functions, so there the runtime is built at -O0, where it changes neither; an unknown compiler gets -O0 alone.
+  ;; Clang also keeps the unused intrinsics of <immintrin.h>: cabi_harness probes for the flags they need, and the ones of its
+  ;; AMX-AVX512 header, which Clang 21 compiles for no CPU, are left out through that header's include guard. extra holds the other
+  ;; flags of the compile, and macros the listing of the runtime's macros.
+  (def- whitebox-flags ((cc-cmd (list str)) (extra (list str)) (macros str)) -> (list str) !exec
+    (cond ((s/contains macros "#define __clang__ ")
+           (cons "-D__AMX_AVX512INTRIN_H" (ch/clang-emit-all-decls-flags cc-cmd (cons "-D__AMX_AVX512INTRIN_H" extra))))
+          ((s/contains macros "#define __INTEL_COMPILER ") (list "-O0"))
+          ((s/contains macros "#define __GNUC__ ")
+           (list "-fno-toplevel-reorder" "-fkeep-static-functions" "-fkeep-inline-functions" "-fno-var-tracking" "-Wno-maybe-uninitialized"))
+          (t (list "-O0"))))
+
+  ;; Paths of the runtime's object as the suites link it, and of the macros of its translation unit.
+  (def- rt-object ((tmp str)) -> str (sh/path-join tmp "wb_runtime.o"))
+  (def- rt-macros ((tmp str)) -> str (sh/path-join tmp "wb_macros.txt"))
+
+  ;; Compiles the runtime with cc-cmd, C flags cf and leaf flags leaf-cf, and offers the functions that objs import as wb_<name>;
+  ;; those in optional may be missing. Returns the link inputs, or nil on failure.
+  (def runtime-inputs! ((cc-cmd (list str)) (cf (list str)) (leaf-cf (list str)) (objs (list str)) (optional (list str)) (tmp str))
+      -> (list str) (!io !fs !exec !fs-ro !try)
+    (let* ((pp (append cf (rt-flags leaf-cf))) (raw (sh/path-join tmp "wb_runtime_raw.o")) (mid (sh/path-join tmp "wb_runtime_mid.o"))
+           (src "ext/ml/alien_ml_rt_lib.c") (dump (sh/exec-cmd (append cc-cmd (append pp (list "-E" "-dM" src))) ""))
+           (tool (objcopy)) (us (if (darwin?) "_" "")))
+      (cond
+        ((null tool) (print-err "[FAIL] whitebox runtime: objcopy not found") nil)
+        ((not (fx= (at dump 0) 0)) (print-err (cat "[FAIL] list the runtime's macros:\n" (at dump 2))) nil)
+        ((not (ch/run-step! "compile alien_ml_rt_lib.c with its test hooks"
+                            (append cc-cmd
+                                    (append pp
+                                            (append (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                                                          "-Wno-unused-variable" "-gdwarf-4" "-fno-eliminate-unused-debug-types")
+                                                    (append (whitebox-flags cc-cmd (append pp (list "-Wall" "-Wextra" "-Werror")) (at dump 1))
+                                                            (list "-c" src "-o" raw)))))))
+         nil)
+        (t
+         (write-file (rt-macros tmp) (at dump 1))
+         (let ((o (offer (wanted objs (map)) (code-symbols (nm-lines nil raw) (darwin?) (map)) (at dump 1) optional (darwin?))))
+           ;; In one run GNU objcopy matches --globalize-symbol against the new name of a symbol and llvm-objcopy against its old name.
+           (if (and (ch/run-step! "rename the runtime's private functions" (cons tool (append (rename-args us (offer-private o)) (list raw mid))))
+                    (ch/run-step! "make them global" (cons tool (append (globalize-args us (offer-private o)) (list mid (rt-object tmp))))))
+             (cons (rt-object tmp) (offer-flags o))
+             nil))))))
+
+  ;; Writes bridge table nm of the linked suite exe beside it, as <exe>.bridge.
+  (def write-bridge! ((alien-run str) (nm str) (exe str) (tmp str)) -> bool (!io !exec !try)
+    (ch/run-step! (cat "bridge table of " (sh/basename exe))
+                  (list alien-run "--lib-dir" "lib" "--lib-dir" (drivers) (sh/path-join (drivers) "bridge_table.aln") nm exe
+                        (if (darwin?) (rt-object tmp) exe) (rt-macros tmp) (cat exe ".bridge"))))
+
+  ;; True when a macro definition of the runtime that runtime-inputs! compiled in tmp starts with text.
+  (def runtime-defines? ((tmp str) (text str)) -> bool !fs-ro (s/contains (cat "\n" (read-file (rt-macros tmp))) (cat "\n#define " text)))
+
+  ;; Names that the -fsanitize= flags of cf turn on.
+  (def sanitizers ((cf (list str))) -> (list str)
+    (cond ((null cf) nil)
+          ((s/starts-with (car cf) "-fsanitize=") (append (s/split-str (sub (car cf) 11 (len (car cf))) ",") (sanitizers (cdr cf))))
+          (t (sanitizers (cdr cf))))))
