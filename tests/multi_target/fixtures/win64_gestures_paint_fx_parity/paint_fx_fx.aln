@@ -1,0 +1,483 @@
+;;; Parity fixture for browser.paint_fx (lib/browser/paint_mods/paint_fx.aln).
+;;; Prints strict LABEL=VALUE rows with entire buffer hex dumps (including 0x5a guards) and exact digests.
+
+(import browser.paint_fx :as fx)
+(import raster_scan :as r)
+(import browser.layout :as lay)
+
+;; Hex digits for byte values 0..15 (lowercase).
+(def- hex-dig ((n i64)) -> i64 (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+;; Hex of raw string bytes (two digits per byte).
+(def- hex-str-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((b (byte s i)) ((sb1 !strbuf) (strbuf-push-byte! sb (hex-dig (fxshr b 4)))))
+      (hex-str-loop s (fx+ i 1) n (strbuf-push-byte! sb1 (hex-dig (fxand b 15)))))))
+
+(def- hex-str ((s str)) -> str
+  (hex-str-loop s 0 (len s) (strbuf-new (fx+ 1 (fx* 2 (len s))))))
+
+;; Convert u8-vec to string for hex.
+(def- u8-to-str-go ((b !strbuf) (v u8-vec) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str b) (u8-to-str-go (strbuf-push-byte! b (u8-vec-ref v i)) v (fx+ i 1) n)))
+
+(def- u8-hex ((v u8-vec)) -> str
+  (hex-str (u8-to-str-go (strbuf-new (u8-vec-len v)) v 0 (u8-vec-len v))))
+
+;; Fill u8-vec [i,n) with v (tail recursion).
+(def- fill-go ((v !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec
+  (if (fx>= i n) v (fill-go (u8-vec-set v i b) (fx+ i 1) n b)))
+
+;; Allocate n+16 bytes: payload [0,n) filled with fill, guards [n,n+16) with 0x5a (90).
+(def- mkbuf ((n i64) (fill i64)) -> !u8-vec
+  (let (((v !u8-vec) (u8-vec-make (fx+ n 16) fill)))
+    (fill-go v n (fx+ n 16) 90)))
+
+;; Allocate exactly n bytes filled with fill (for undersized refusals with no guard space).
+(def- mkbuf-tight ((n i64) (fill i64)) -> !u8-vec
+  (u8-vec-make n fill))
+
+;; Dump entire allocation as hex.
+(def- dump ((v u8-vec)) -> str (u8-hex v))
+
+;; Print one LABEL=VALUE row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (progn (print (cat label "=" val)) 0))
+
+;; Small frame geometry (unequal dimensions so transposed w/h is caught).
+(def- TW () -> i64 6)
+(def- TH () -> i64 4)
+(def- TNEED () -> i64 96)
+
+;; Full-clip for small frame.
+(def- fullclip () -> r/ClipRect (r/clip-full (TW) (TH)))
+
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit "p.q4c" (cat (str (fx/q4c -600000000)) "," (str (fx/q4c -536870912)) "," (str (fx/q4c 0)) "," (str (fx/q4c 536870911)) "," (str (fx/q4c 600000000)) "," (str (fx/q4c -536870913)) "," (str (fx/q4c 536870912))))
+    (emit "p.q4end" (cat (str (fx/q4-end 100 50)) "," (str (fx/q4-end -100 -50)) "," (str (fx/q4-end 600000000 600000000)) "," (str (fx/q4-end -600000000 -600000000)) "," (str (fx/q4-end 100 -50)) "," (str (fx/q4-end -100 50)) "," (str (fx/q4-end 536870911 1)) "," (str (fx/q4-end -536870912 -1))))
+    (emit "p.isqrt" (cat (str (fx/isqrt 0)) "," (str (fx/isqrt 1)) "," (str (fx/isqrt 2)) "," (str (fx/isqrt 3)) "," (str (fx/isqrt 4)) "," (str (fx/isqrt 10)) "," (str (fx/isqrt 15)) "," (str (fx/isqrt 16)) "," (str (fx/isqrt 100)) "," (str (fx/isqrt -5)) "," (str (fx/isqrt 1099511627776))))
+    (emit "p.fnv" (cat (str (fx/fnv-byte 2166136261 65)) "," (str (fx/fnv-u32 2166136261 305419896)) "," (str (fx/fnv-str 2166136261 "hello" 0 5)) "," (str (fx/fnv-str 2166136261 "hello" 1 4)) "," (str (fx/fnv-str 2166136261 "hello" 0 10)) "," (str (fx/fnv-str 2166136261 "hello" 5 5)) "," (str (fx/fnv-str 2166136261 "hello" -1 3)) "," (str (fx/clamp-tile -1 10)) "," (str (fx/clamp-tile 5 10)) "," (str (fx/clamp-tile 10 10)) "," (str (fx/clamp-tile 3 0))))
+    (emit "p.rrect-inset" (cat (str (fx/rrect-inset 4 0)) "," (str (fx/rrect-inset 4 1)) "," (str (fx/rrect-inset 4 2)) "," (str (fx/rrect-inset 4 3)) "," (str (fx/rrect-inset 6 0)) "," (str (fx/rrect-inset 6 5)) "," (str (fx/rrect-inset 8 0)) "," (str (fx/rrect-inset 8 7)) "," (str (fx/rrect-inset 10 0)) "," (str (fx/rrect-inset 10 5)) "," (str (fx/rrect-inset 10 10)) "," (str (fx/rrect-inset 4 -1)) "," (str (fx/rrect-inset 0 0)) "," (str (fx/rrect-inset 5 2))))
+    (emit "p.lerp" (cat (str (fx/lerp-u8 0 255 0 10 0)) "," (str (fx/lerp-u8 0 255 10 10 0)) "," (str (fx/lerp-u8 255 0 5 10 0)) "," (str (fx/lerp-u8 10 20 5 10 0)) "," (str (fx/lerp-u8 0 100 5 10 0)) "," (str (fx/lerp-u8 0 255 5 10 109951162778)) "," (str (fx/lerp-u8 255 0 0 10 0)) "," (str (fx/lerp-u8 255 0 10 10 0)) "," (str (fx/lerp-u8 255 0 9 10 0))))
+    (emit "p.clip" (let* ((a (r/clip-rect 0 0 10 10)) (b (r/clip-rect 5 5 20 20)) (c (r/clip-rect 20 20 30 30)) (d (r/clip-rect 10 0 20 10)) (e (r/clip-rect 2 2 8 8)) (ci (fx/cliprect-intersect a b)) (cj (fx/cliprect-intersect a c)) (ck (fx/cliprect-intersect a d)) (cl (fx/cliprect-intersect a e)))
+      (cat (str (r/cliprect-x0 ci)) "," (str (r/cliprect-y0 ci)) "," (str (r/cliprect-x1 ci)) "," (str (r/cliprect-y1 ci)) "|" (str (r/cliprect-x0 cj)) "," (str (r/cliprect-y0 cj)) "," (str (r/cliprect-x1 cj)) "," (str (r/cliprect-y1 cj)) "|" (str (r/cliprect-x0 ck)) "," (str (r/cliprect-y0 ck)) "," (str (r/cliprect-x1 ck)) "," (str (r/cliprect-y1 ck)) "|" (str (r/cliprect-x0 cl)) "," (str (r/cliprect-y0 cl)) "," (str (r/cliprect-x1 cl)) "," (str (r/cliprect-y1 cl)))))
+    (emit "p.span" (cat (str (len (fx/make-rgba-span 3 255 0 0 255))) "," (hex-str (fx/make-rgba-span 3 255 0 0 255)) "|" (str (len (fx/make-rgba-span 0 1 2 3 4))) "," (hex-str (fx/make-rgba-span 0 1 2 3 4)) "|" (str (len (fx/make-rgba-span 65537 1 2 3 4))) "," (hex-str (fx/make-rgba-span 65537 1 2 3 4)) "|" (str (len (fx/make-rgba-span 1 10 20 30 40))) "," (hex-str (fx/make-rgba-span 1 10 20 30 40)) "|" (str (len (fx/make-rgba-span 65536 1 2 3 4)))))
+    (emit "p.spans" (span-row))
+    (emit "p.preg-empty" (preg-empty-row))
+    (emit "p.preg-lookup" (preg-lookup-row))
+    (emit "p.preg-wide" (preg-wide-row))
+    (emit "p.preg-setclear" (preg-setclear-row))
+    (emit "p.prep-rrect" (prep-rrect-row))
+    (emit "p.prep-stroke" (prep-stroke-row))
+    (emit "p.prep-pat8" (prep-pat8-row))
+    (emit "p.prep-text" (prep-text-row))
+    (emit "p.bulk-copy" (bulk-copy-row))
+    (emit "p.fillfull" (fillfull-row))
+    (emit "p.rectcopy" (rectcopy-row))
+    (emit "p.rowpx" (rowpx-row))
+    (emit "p.rectrows" (rectrows-row))
+    (emit "p.clear" (clear-row))
+    (emit "p.rectspan" (rectspan-row))
+    (emit "p.rectbuf" (rectbuf-row))
+    (emit "p.vline" (vline-row))
+    (emit "p.stroke" (stroke-row))
+    (emit "p.stroke-bw" (stroke-bw-row))
+    (emit "p.capsfast" (capsfast-row))
+    (emit "p.rrectbuf" (rrectbuf-row))
+    (emit "p.blit" (blit-row))
+    (emit "p.blend" (blend-row))
+    (emit "p.clip-edges" (clip-edges-row))
+    (emit "p.hashtile" (hashtile-row))
+    (emit "p.hashrect" (hashrect-row))
+    (emit "p.hashall" (hashall-row))
+    (emit "p.i64vec" (i64vec-row))
+    (emit "p.alpha" (alpha-row))
+    (emit "p.grad-v" (gradv-row))
+    (emit "p.hgrad" (hgrad-row))
+    (emit "p.grad-lin" (gradlin-row))
+    (emit "p.shadow" (shadow-row))
+    (emit "p.rrectaa" (rrectaa-row))
+    (print "complete")
+    0))
+
+(def- span-row () -> str
+  (let* ((v (fx/build-rrect-spans 8 4 4278190335))
+         (body (at v 0))
+         (v0 (fx/build-rrect-spans 4 0 4278190335))
+         (v300 (fx/build-rrect-spans 4 300 4278190335)))
+    (cat (str (len v)) "," (str (len body)) "," (hex-str body) ","
+      (str (len (at v 1))) "," (hex-str (at v 1)) ","
+      (str (len (at v 4))) "," (hex-str (at v 4)) "|"
+      (str (len v0)) "," (hex-str (at v0 0)) "|"
+      (str (len v300)))))
+
+(def- preg-empty-row () -> str
+  (let ((pr (fx/paintreg-empty)))
+    (cat (str (fx/paintreg-sk pr)) "," (str (len (fx/paintreg-ssp pr))) "," (str (fx/paintreg-rrk pr)) "," (str (len (fx/paintreg-rrv pr))) "," (str (fx/paintreg-tk pr)) "," (str (fx/paintreg-p8fg pr)) "," (str (fx/paintreg-p8bg pr)) "," (str (fx/paintreg-bx0 pr)) "," (str (fx/paintreg-brgba pr)) "," (str (fx/paintreg-by0 pr)))))
+
+(def- preg-lookup-row () -> str
+  (let* ((pr (fx/paintreg-empty))
+         (p1 (fx/lookup-span-reg pr 4278190335 3))
+         (sp (car p1)) (pr1 (cdr p1))
+         (p2 (fx/lookup-span-reg pr1 4278190335 3))
+         (sp2 (car p2)) (pr2 (cdr p2))
+         (p3 (fx/lookup-span-reg pr2 4278255359 2)))
+    (cat (hex-str sp) "," (str (fx/paintreg-sk pr1)) "|" (hex-str sp2) "," (str (fx/paintreg-sk pr2)) "|" (hex-str (car p3)) "," (str (fx/paintreg-sk (cdr p3))))))
+
+(def- preg-setclear-row () -> str
+  (let* ((pr (fx/paintreg-empty))
+         (pr1 (fx/paintreg-set-bg pr 1 2 5 6 4278190335))
+         (pr2 (fx/paintreg-clear-bg pr1)))
+    (cat (str (fx/paintreg-bx0 pr1)) "," (str (fx/paintreg-by0 pr1)) "," (str (fx/paintreg-bx1 pr1)) "," (str (fx/paintreg-by1 pr1)) "," (str (fx/paintreg-brgba pr1)) "|" (str (fx/paintreg-bx0 pr2)) "," (str (fx/paintreg-by0 pr2)) "," (str (fx/paintreg-brgba pr2)) "|" (str (fx/paintreg-brgba (fx/paintreg-clear-bg pr))))))
+
+(def- preg-wide-row () -> str
+  (let* ((pr (fx/paintreg-empty))
+         (p1 (fx/lookup-span-reg pr 4278190335 16384))
+         (p2 (fx/lookup-span-reg pr 4278190335 16385))
+         (p3 (fx/prep-rrect-reg pr 0 0 16384 4 0 0 16384 4 2 4278190335)))
+    (cat (str (len (car p1))) "," (str (fx/paintreg-sk (cdr p1))) "|" (str (len (car p2))) "," (str (fx/paintreg-sk (cdr p2))) "|" (str (len (car p3))) "," (str (len (at (car p3) 0))) "," (str (fx/paintreg-rrk (cdr p3))))))
+
+(def- prep-rrect-row () -> str
+  (let* ((pr (fx/paintreg-empty))
+         (p1 (fx/prep-rrect-reg pr 1 1 5 5 0 0 6 4 2 4278190335))
+         (rv (car p1)) (pr1 (cdr p1))
+         (p0 (fx/prep-rrect-reg pr 1 1 5 5 0 0 6 4 0 4278190335))
+         (p16 (fx/prep-rrect-reg pr 1 1 5 5 0 0 6 4 16 4278190335)))
+    (cat (str (len rv)) "," (str (len (at rv 0))) "," (hex-str (at rv 0)) "," (str (fx/paintreg-rrk pr1)) "," (str (fx/paintreg-bx0 pr1)) "," (str (fx/paintreg-by0 pr1)) "," (str (fx/paintreg-bx1 pr1)) "," (str (fx/paintreg-by1 pr1)) "," (str (fx/paintreg-brgba pr1)) "|" (str (len (car p0))) "," (str (fx/paintreg-bx0 (cdr p0))) "," (str (fx/paintreg-by0 (cdr p0))) "," (str (fx/paintreg-bx1 (cdr p0))) "," (str (fx/paintreg-by1 (cdr p0))) "," (str (fx/paintreg-brgba (cdr p0))) "|" (str (len (car p16))) "," (str (fx/paintreg-brgba (cdr p16))))))
+
+(def- prep-stroke-row () -> str
+  (let* ((pr (fx/paintreg-empty))
+         (p1 (fx/prep-stroke-reg pr 1 1 5 5 0 6 1 4278190335))
+         (p2 (fx/prep-stroke-reg pr 1 1 5 5 0 6 2 4278190335))
+         (bg (fx/paintreg-set-bg pr 2 2 4 4 4278255359))
+         (p3 (fx/prep-stroke-reg bg 1 1 5 5 0 6 1 4278190335))
+         (p4 (fx/prep-stroke-reg bg 1 1 5 3 0 6 1 4278190335)))
+    (cat (hex-str (car p1)) "," (str (len (car p1))) "," (str (fx/paintreg-brgba (cdr p1))) "|" (hex-str (car p2)) "," (str (len (car p2))) "|" (hex-str (car p3)) "," (str (fx/paintreg-brgba (cdr p3))) "|" (hex-str (car p4)) "," (str (fx/paintreg-brgba (cdr p4))))))
+
+(def- prep-pat8-row () -> str
+  (let* ((pr (fx/paintreg-empty))
+         (pr1 (fx/prep-pat8-reg pr 4278190335 255 7))
+         (pr2 (fx/prep-pat8-reg pr1 4278190335 255 9))
+         (pat (fx/paintreg-pat8 pr2))
+         (hit (fx/prep-pat8-reg pr2 4278190335 255 5)))
+    (cat (str (fx/paintreg-p8fg pr1)) "," (str (fx/paintreg-p8bg pr1)) "," (str (fx/paintreg-by0 pr1)) "," (str (fx/paintreg-brgba pr1)) "," (str (len pat)) "," (str (len (at pat 0))) "," (hex-str (at pat 0)) "," (hex-str (at pat 1)) "," (str (fx/paintreg-by0 pr2)) "|" (hex-str (at pat 7)) "|" (str (fx/paintreg-by0 hit)) "," (hex-str (at (fx/paintreg-pat8 hit) 0)))))
+
+(def- prep-text-row () -> str
+  (let* ((pr (fx/paintreg-empty))
+         (pr1 (fx/prep-text-spans-reg pr 3 4278190335 5))
+         (pr2 (fx/prep-text-spans-reg pr1 3 4278190335 4))
+         (pr3 (fx/prep-text-spans-reg pr 3 4278190536 5)))
+    (cat (str (fx/paintreg-tk pr1)) "," (str (fx/paintreg-by0 pr1)) "," (str (len (fx/paintreg-tsp1 pr1))) "," (hex-str (fx/paintreg-tsp1 pr1)) "," (hex-str (fx/paintreg-tsp2 pr1)) "," (hex-str (fx/paintreg-tsp3 pr1)) "," (str (fx/paintreg-tk pr2)) "," (str (fx/paintreg-by0 pr2)) "," (hex-str (fx/paintreg-tsp3 pr2)) "|" (str (fx/paintreg-tk pr3)) "," (str (len (fx/paintreg-tsp1 pr3))) "," (str (len (fx/paintreg-tsp3 pr3))))))
+
+(def- bulk-copy-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/bulk-copy-chunks! b1 0 12 (fx/make-rgba-span 3 255 0 0 255) 12))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/bulk-copy-chunks! b3 0 12 (fx/make-rgba-span 3 255 0 0 255) 13))
+         ((b5 !u8-vec) (mkbuf (TNEED) 0))
+         ((b6 !u8-vec) (fx/bulk-copy-chunks! b5 0 0 (fx/make-rgba-span 3 255 0 0 255) 12))
+         ((b9 !u8-vec) (mkbuf (TNEED) 0))
+         ((b10 !u8-vec) (fx/bulk-copy-chunks! b9 -4 12 (fx/make-rgba-span 3 255 0 0 255) 12))
+         ((b11 !u8-vec) (mkbuf (TNEED) 0))
+         ((b12 !u8-vec) (fx/bulk-copy-chunks! b11 200 12 (fx/make-rgba-span 3 255 0 0 255) 12))
+         ((b13 !u8-vec) (mkbuf (TNEED) 0))
+         ((b14 !u8-vec) (fx/bulk-copy-chunks! b13 0 12 (fx/make-rgba-span 3 255 0 0 255) 99)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b10) "|" (dump b12) "|" (dump b14))))
+
+(def- fillfull-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/fill-full-buf-opaque! b1 (TW) (TH) 4278190335))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/fill-full-buf-opaque! b3 0 (TH) 4278190335))
+         ((b5 !u8-vec) (mkbuf-tight 95 0))
+         ((b6 !u8-vec) (fx/fill-full-buf-opaque! b5 (TW) (TH) 4278190335))
+         ((b7 !u8-vec) (mkbuf (TNEED) 0))
+         ((b8 !u8-vec) (fx/fill-full-buf-opaque! b7 (TW) 0 4278190335))
+         ((b9 !u8-vec) (mkbuf (TNEED) 0))
+         ((b10 !u8-vec) (fx/fill-full-buf-opaque! b9 16385 (TH) 4278190335)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10))))
+
+(def- rectcopy-row () -> str
+  (let* ((sp (fx/make-rgba-span 3 10 20 30 255))
+         ((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/fill-rect-rows-copy! b1 (TW) 0 2 1 sp))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/fill-rect-rows-copy! b3 (TW) 2 0 1 sp))
+         ((b5 !u8-vec) (mkbuf (TNEED) 0))
+         ((b6 !u8-vec) (fx/fill-rect-rows-copy! b5 (TW) 0 2 -1 sp))
+         ((b7 !u8-vec) (mkbuf (TNEED) 0))
+         ((b8 !u8-vec) (fx/fill-rect-rows-copy! b7 (TW) -1 2 1 sp))
+         ((b9 !u8-vec) (mkbuf (TNEED) 0))
+         ((b10 !u8-vec) (fx/fill-rect-rows-copy! b9 (TW) 0 2 5 sp)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10))))
+
+(def- rowpx-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/fill-row-px! b1 0 6 255 0 0 255))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/fill-row-px! b3 0 6 255 0 0 128))
+         ((b5 !u8-vec) (mkbuf (TNEED) 0))
+         ((b6 !u8-vec) (fx/fill-row-px! b5 0 0 255 0 0 255))
+         ((b7 !u8-vec) (mkbuf (TNEED) 200))
+         ((b8 !u8-vec) (fx/fill-row-px! b7 0 6 255 0 0 128))
+         ((b9 !u8-vec) (mkbuf (TNEED) 0))
+         ((b10 !u8-vec) (fx/fill-row-px! b9 0 30 255 0 0 255))
+         ((b11 !u8-vec) (mkbuf (TNEED) 0))
+         ((b12 !u8-vec) (fx/fill-row-px! b11 -4 6 255 0 0 255))
+         ((b13 !u8-vec) (mkbuf (TNEED) 0))
+         ((b14 !u8-vec) (fx/fill-row-px! b13 112 1 255 0 0 255)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10) "|" (dump b12) "|" (dump b14))))
+
+(def- rectrows-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/fill-rect-rows! b1 (TW) 0 2 1 3 0 0 255 255))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/fill-rect-rows! b3 0 0 2 1 3 0 0 255 255))
+         ((b5 !u8-vec) (mkbuf (TNEED) 0))
+         ((b6 !u8-vec) (fx/fill-rect-rows! b5 (TW) -1 2 1 3 0 0 255 255))
+         ((b7 !u8-vec) (mkbuf (TNEED) 0))
+         ((b8 !u8-vec) (fx/fill-rect-rows! b7 (TW) 0 9 1 3 0 0 255 255))
+         ((b9 !u8-vec) (mkbuf (TNEED) 0))
+         ((b10 !u8-vec) (fx/fill-rect-rows! b9 (TW) 0 2 7 3 0 0 255 255))
+         ((b11 !u8-vec) (mkbuf (TNEED) 200))
+         ((b12 !u8-vec) (fx/fill-rect-rows! b11 (TW) 0 1 1 4 255 0 0 128)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10) "|" (dump b12))))
+
+(def- clear-row () -> str
+  (let* (((b0 !u8-vec) (mkbuf (TNEED) 9))
+         ((b1 !u8-vec) (fx/fill-full-buf-opaque! b0 (TW) (TH) 4278255359))
+         ((b2 !u8-vec) (fx/clear-rect-buf! b1 (TW) (TH) (fullclip) 1 1 4 3 255))
+         ((b3 !u8-vec) (mkbuf (TNEED) 9))
+         ((b4 !u8-vec) (fx/clear-rect-buf! b3 0 (TH) (fullclip) 1 1 4 3 255))
+         ((b5 !u8-vec) (mkbuf (TNEED) 9))
+         ((b6 !u8-vec) (fx/clear-rect-buf! b5 (TW) (TH) (r/clip-rect 2 1 5 4) 0 0 6 4 255)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6))))
+
+(def- rectspan-row () -> str
+  (let* ((sp (fx/make-rgba-span 3 10 20 30 255))
+         (sp2 (fx/make-rgba-span 2 10 20 30 255))
+         ((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/fill-rect-buf-span! b1 (TW) (TH) (fullclip) sp 1 1 4 3 1677931530))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/fill-rect-buf-span! b3 (TW) (TH) (fullclip) sp 1 1 4 3 0))
+         ((b5 !u8-vec) (mkbuf (TNEED) 0))
+         ((b6 !u8-vec) (fx/fill-rect-buf-span! b5 (TW) (TH) (fullclip) sp2 1 1 4 3 4278190208))
+         ((b7 !u8-vec) (mkbuf (TNEED) 0))
+         ((b8 !u8-vec) (fx/fill-rect-buf-span! b7 (TW) (TH) (r/clip-rect -2 -1 3 5) sp 0 0 6 4 1677931530)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8))))
+
+(def- rectbuf-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/fill-rect-buf! b1 (TW) (TH) (fullclip) 1 1 4 3 4278190335))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/fill-rect-buf! b3 0 (TH) (fullclip) 1 1 4 3 4278190335))
+         ((b5 !u8-vec) (mkbuf (TNEED) 0))
+         ((b6 !u8-vec) (fx/fill-rect-buf! b5 (TW) (TH) (fullclip) 4 0 9 1 4278190335))
+         ((b7 !u8-vec) (mkbuf (TNEED) 200))
+         ((b8 !u8-vec) (fx/fill-rect-buf! b7 (TW) (TH) (fullclip) 1 1 5 3 4278190208)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8))))
+
+(def- vline-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/fill-vline-opaque! b1 4 24 3 0 0 255))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/fill-vline-opaque! b3 4 24 0 0 0 255))
+         ((b5 !u8-vec) (mkbuf (TNEED) 0))
+         ((b6 !u8-vec) (fx/fill-vline-opaque! b5 16 8 7 0 0 255))
+         ((b7 !u8-vec) (mkbuf (TNEED) 0))
+         ((b8 !u8-vec) (fx/fill-vline-opaque! b7 16 8 8 0 0 255))
+         ((b9 !u8-vec) (mkbuf (TNEED) 0))
+         ((b10 !u8-vec) (fx/fill-vline-opaque! b9 88 -8 3 0 0 255))
+         ((b11 !u8-vec) (mkbuf (TNEED) 0))
+         ((b12 !u8-vec) (fx/fill-vline-opaque! b11 4 1000 3 0 0 255)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10) "|" (dump b12))))
+
+(def- stroke-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/stroke-rect-buf! b1 (TW) (TH) (fullclip) "" 1 1 5 3 1 4278190335))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/stroke-rect-buf! b3 (TW) (TH) (fullclip) "" 1 1 5 3 1 0)))
+    (cat (dump b2) "|" (dump b4))))
+
+(def- stroke-bw-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/stroke-rect-buf! b1 (TW) (TH) (fullclip) "" 0 0 6 4 1 4278190335))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/stroke-rect-buf! b3 (TW) (TH) (fullclip) "" 0 0 6 4 2 4278190335))
+         ((b5 !u8-vec) (mkbuf (TNEED) 200))
+         ((b6 !u8-vec) (fx/stroke-rect-buf! b5 (TW) (TH) (fullclip) "" 0 0 6 4 1 4278190208))
+         ((b7 !u8-vec) (mkbuf (TNEED) 0))
+         ((b8 !u8-vec) (fx/stroke-rect-buf! b7 (TW) (TH) (r/clip-rect 0 0 6 3) "" 0 0 6 4 1 4278190335)) ((b9 !u8-vec) (mkbuf (TNEED) 0)) ((b10 !u8-vec) (fx/stroke-rect-buf! b9 (TW) (TH) (fullclip) (fx/make-rgba-span 6 255 0 0 255) 0 0 6 4 1 4278190335)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10))))
+
+(def- capsfast-row () -> str
+  (let* ((rv (fx/build-rrect-spans 4 2 4278190335))
+         (rv3 (fx/build-rrect-spans 4 3 4278190335))
+         ((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/fill-rrect-caps-fast! b1 (TW) 0 4 rv 1 0 4 2 0))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/fill-rrect-caps-fast! b3 (TW) 0 4 rv 1 0 4 0 0))
+         ((b5 !u8-vec) (mkbuf (TNEED) 0))
+         ((b6 !u8-vec) (fx/fill-rrect-caps-fast! b5 (TW) 0 4 rv 1 0 4 257 0))
+         ((b7 !u8-vec) (mkbuf (TNEED) 0))
+         ((b8 !u8-vec) (fx/fill-rrect-caps-fast! b7 (TW) 0 4 rv 1 0 4 2 2))
+         ((b9 !u8-vec) (mkbuf (TNEED) 0))
+         ((b10 !u8-vec) (fx/fill-rrect-caps-fast! b9 (TW) 0 4 rv3 1 0 7 3 0))
+         ((b11 !u8-vec) (mkbuf (TNEED) 0))
+         ((b12 !u8-vec) (fx/fill-rrect-caps-fast! b11 (TW) 1 3 rv 1 0 4 2 0)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10) "|" (dump b12))))
+
+(def- rrectbuf-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/fill-rrect-buf! b1 (TW) (TH) (fullclip) (vec) 1 0 5 4 1 4278190335))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/fill-rrect-buf! b3 (TW) (TH) (fullclip) (vec) 1 0 5 4 0 4278190335))
+         ((b5 !u8-vec) (mkbuf (TNEED) 0))
+         ((b6 !u8-vec) (fx/fill-rrect-buf! b5 (TW) (TH) (fullclip) (vec) 0 0 6 4 2 4278190335))
+         ((b7 !u8-vec) (mkbuf (TNEED) 200))
+         ((b8 !u8-vec) (fx/fill-rrect-buf! b7 (TW) (TH) (fullclip) (vec) 0 0 6 4 2 4278190208))
+         ((b9 !u8-vec) (mkbuf (TNEED) 0))
+         ((b10 !u8-vec) (fx/fill-rrect-buf! b9 (TW) (TH) (r/clip-rect 0 1 6 3) (vec) 0 0 6 4 2 4278190335)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10))))
+
+(def- blit-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/blit-bitmap-raw! b1 (TW) (TH) (fullclip) (lay/make-rectq4 0 0 32 16) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 8 0) 0 4278190335) 4 4278255359) 2 1))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/blit-bitmap-raw! b3 (TW) (TH) (fullclip) (lay/make-rectq4 0 0 32 16) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 8 0) 0 4278190335) 4 4278255359) 0 1))
+         ((b5 !u8-vec) (mkbuf (TNEED) 0))
+         ((b6 !u8-vec) (fx/blit-bitmap-raw! b5 (TW) (TH) (fullclip) (lay/make-rectq4 0 0 64 32) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 8 0) 0 4278190335) 4 4278255359) 2 1))
+         ((b7 !u8-vec) (mkbuf (TNEED) 0))
+         ((b8 !u8-vec) (fx/blit-bitmap-raw! b7 (TW) (TH) (fullclip) (lay/make-rectq4 16 16 32 16) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 8 0) 0 4278190335) 4 4278255359) 2 1))
+         ((b9 !u8-vec) (mkbuf (TNEED) 200))
+         ((b10 !u8-vec) (fx/blit-bitmap-raw! b9 (TW) (TH) (fullclip) (lay/make-rectq4 0 0 32 16) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 8 0) 0 2147483903) 4 4278255359) 2 1))
+         ((b11 !u8-vec) (mkbuf (TNEED) 0))
+         ((b12 !u8-vec) (fx/blit-bitmap-raw! b11 (TW) (TH) (fullclip) (lay/make-rectq4 0 0 32 16) (u8-vec-make 8 0) 2 2)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10) "|" (dump b12))))
+
+(def- blend-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 200))
+         ((b2 !u8-vec) (fx/fill-row-px! b1 0 6 255 0 0 128))
+         ((b3 !u8-vec) (mkbuf (TNEED) 200))
+         ((b4 !u8-vec) (fx/fill-row-px! b3 0 6 0 255 0 128))
+         ((b5 !u8-vec) (mkbuf (TNEED) 200))
+         ((b6 !u8-vec) (fx/fill-row-px! b5 0 6 0 0 255 128))
+         ((b7 !u8-vec) (mkbuf (TNEED) 200))
+         ((b8 !u8-vec) (fx/fill-rect-rows! b7 (TW) 0 1 0 6 255 0 0 128))
+         ((b9 !u8-vec) (mkbuf (TNEED) 200))
+         ((b10 !u8-vec) (fx/paint-alpha-rect! b9 (TW) (TH) (fullclip) 0 0 2 1 4278190208 255)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10))))
+
+(def- clip-edges-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/fill-rect-buf! b1 (TW) (TH) (r/clip-rect -2 -1 3 5) 0 0 6 4 4278190335))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/fill-rect-buf! b3 (TW) (TH) (r/clip-rect 3 -1 9 5) 0 0 6 4 4278190335))
+         ((b5 !u8-vec) (mkbuf (TNEED) 0))
+         ((b6 !u8-vec) (fx/fill-rect-buf! b5 (TW) (TH) (r/clip-rect -1 -2 7 2) 0 0 6 4 4278190335))
+         ((b7 !u8-vec) (mkbuf (TNEED) 0))
+         ((b8 !u8-vec) (fx/fill-rect-buf! b7 (TW) (TH) (r/clip-rect -1 2 7 6) 0 0 6 4 4278190335))
+         ((b9 !u8-vec) (mkbuf (TNEED) 0))
+         ((b10 !u8-vec) (fx/fill-rect-buf! b9 (TW) (TH) (fullclip) 4 0 9 1 4278190335)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10))))
+
+(def- hashtile-row () -> str
+  (let* (((hs1 !i64-vec) (fx/hash-tile-span! (i64-vec-make 6 2166136261) 3 0 1 0 0 2 305419896))
+         ((hs2 !i64-vec) (fx/hash-tile-span! (i64-vec-make 6 2166136261) 3 0 1 0 0 3 305419896))
+         ((hs3 !i64-vec) (fx/hash-tile-span! (i64-vec-make 6 2166136261) 3 1 1 1 1 2 305419896))
+         ((hs4 !i64-vec) (fx/hash-tile-span! (i64-vec-make 6 2166136261) 0 0 1 0 0 2 305419896)))
+    (cat (str (i64-vec-ref hs1 0)) "," (str (i64-vec-ref hs1 1)) "," (str (i64-vec-ref hs1 2)) "," (str (i64-vec-ref hs1 5)) "|" (str (i64-vec-ref hs2 0)) "|" (str (i64-vec-ref hs3 4)) "," (str (i64-vec-ref hs3 5)) "|" (str (i64-vec-ref hs4 0)))))
+
+(def- hashrect-row () -> str
+  (let* (((hs1 !i64-vec) (fx/hash-rect-tiles! (i64-vec-make 6 2166136261) 3 2 (lay/make-rectq4 0 0 8192 8192) 305419896))
+         ((hs2 !i64-vec) (fx/hash-rect-tiles! (i64-vec-make 6 2166136261) 3 2 (lay/make-rectq4 100 100 0 100) 305419896))
+         ((hs3 !i64-vec) (fx/hash-rect-tiles! (i64-vec-make 6 2166136261) 3 2 (lay/make-rectq4 100 100 100 0) 305419896))
+         ((hs4 !i64-vec) (fx/hash-rect-tiles! (i64-vec-make 6 2166136261) 3 2 (lay/make-rectq4 -100 100 100 100) 305419896))
+         ((hs5 !i64-vec) (fx/hash-rect-tiles! (i64-vec-make 6 2166136261) 3 2 (lay/make-rectq4 100 -200 100 100) 305419896)))
+    (cat (str (i64-vec-ref hs1 0)) "," (str (i64-vec-ref hs1 1)) "," (str (i64-vec-ref hs1 2)) "," (str (i64-vec-ref hs1 3)) "|" (str (i64-vec-ref hs2 0)) "|" (str (i64-vec-ref hs3 0)) "|" (str (i64-vec-ref hs4 0)) "|" (str (i64-vec-ref hs5 0)))))
+
+(def- hashall-row () -> str
+  (let* (((hs1 !i64-vec) (fx/hash-all-tiles! (i64-vec-make 6 2166136261) 0 6 305419896))
+         ((hs2 !i64-vec) (fx/hash-all-tiles! (i64-vec-make 6 2166136261) 6 6 305419896))
+         ((hs3 !i64-vec) (fx/hash-all-tiles! (i64-vec-make 6 2166136261) -1 6 305419896))
+         ((hs4 !i64-vec) (fx/hash-all-tiles! (i64-vec-make 6 2166136261) 0 7 305419896)))
+    (cat (str (i64-vec-ref hs1 0)) "," (str (i64-vec-ref hs1 5)) "|" (str (i64-vec-ref hs2 0)) "|" (str (i64-vec-ref hs3 0)) "|" (str (i64-vec-ref hs4 0)))))
+
+(def- i64vec-row () -> str
+  (let* ((a (fx/i64vec-to-vec (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 11) 1 22) 0 4 nil))
+         (b (fx/i64vec-to-vec (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 11) 1 22) 0 10 nil))
+         (c (fx/i64vec-to-vec (i64-vec-make 4 7) 0 0 nil)))
+    (cat (str (len a)) "," (str (at a 0)) "," (str (at a 1)) "," (str (at a 2)) "," (str (at a 3)) "|" (str (len b)) "|" (str (len c)))))
+
+(def- alpha-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/fill-full-buf-opaque! b1 (TW) (TH) 255))
+         ((b3 !u8-vec) (fx/paint-alpha-rect! b2 (TW) (TH) (fullclip) 1 1 4 3 4278190335 128))
+         ((b4 !u8-vec) (mkbuf (TNEED) 0))
+         ((b5 !u8-vec) (fx/fill-full-buf-opaque! b4 (TW) (TH) 255))
+         ((b6 !u8-vec) (fx/paint-alpha-rect! b5 (TW) (TH) (fullclip) 1 1 4 3 4278190335 0))
+         ((b7 !u8-vec) (mkbuf (TNEED) 0))
+         ((b8 !u8-vec) (fx/paint-alpha-rect! b7 (TW) (TH) (fullclip) 1 1 4 3 4278190335 300))
+         ((b9 !u8-vec) (mkbuf (TNEED) 0))
+         ((b10 !u8-vec) (fx/paint-alpha-rect! b9 (TW) (TH) (fullclip) 1 1 4 3 4278190335 -5))
+         ((b11 !u8-vec) (mkbuf (TNEED) 0))
+         ((b12 !u8-vec) (fx/paint-alpha-rect! b11 (TW) (TH) (fullclip) 1 1 4 3 4278190080 128))
+         ((b13 !u8-vec) (mkbuf (TNEED) 200))
+         ((b14 !u8-vec) (fx/paint-alpha-rect! b13 (TW) (TH) (fullclip) 1 1 4 3 4278190208 255)))
+    (cat (dump b3) "|" (dump b6) "|" (dump b8) "|" (dump b10) "|" (dump b12) "|" (dump b14))))
+
+(def- gradv-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/paint-linear-gradient! b1 (TW) (TH) (fullclip) 0 0 6 4 4278190335 4278255359 t))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/paint-linear-gradient! b3 0 (TH) (fullclip) 0 0 6 4 4278190335 4278255359 t))
+         ((b5 !u8-vec) (mkbuf (TNEED) 0))
+         ((b6 !u8-vec) (fx/paint-linear-gradient! b5 (TW) (TH) (fullclip) 1 1 5 3 4278190335 4278255359 t))
+         ((b7 !u8-vec) (mkbuf (TNEED) 0))
+         ((b8 !u8-vec) (fx/paint-linear-gradient! b7 (TW) (TH) (fullclip) 0 0 6 4 16711935 65535 t))
+         ((b9 !u8-vec) (mkbuf (TNEED) 200))
+         ((b10 !u8-vec) (fx/paint-linear-gradient! b9 (TW) (TH) (fullclip) 0 0 6 4 4278190208 4278255327 t)) ((b11 !u8-vec) (mkbuf (TNEED) 0)) ((b12 !u8-vec) (fx/paint-linear-gradient! b11 (TW) (TH) (fullclip) 0 0 6 1 4278190335 4278255359 t)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10) "|" (dump b12))))
+
+(def- hgrad-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/paint-hgrad! b1 (TW) (TH) (fullclip) 0 0 6 4 4278190335 4278255359 128))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/paint-hgrad! b3 0 (TH) (fullclip) 0 0 6 4 4278190335 4278255359 128))
+         ((b5 !u8-vec) (mkbuf (TNEED) 200))
+         ((b6 !u8-vec) (fx/paint-hgrad! b5 (TW) (TH) (fullclip) 1 1 5 3 4278190335 4278255359 128))
+         ((b7 !u8-vec) (mkbuf (TNEED) 200))
+         ((b8 !u8-vec) (fx/paint-hgrad! b7 (TW) (TH) (fullclip) 0 0 6 4 4278190208 4278255327 128)) ((b9 !u8-vec) (mkbuf (TNEED) 200)) ((b10 !u8-vec) (fx/paint-hgrad! b9 (TW) (TH) (fullclip) 0 0 6 4 0 4278190335 128)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10))))
+
+(def- gradlin-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/paint-linear-gradient! b1 (TW) (TH) (fullclip) 1 0 5 2 4278190335 4278255359 nil))
+         ((b3 !u8-vec) (mkbuf (TNEED) 200))
+         ((b4 !u8-vec) (fx/paint-linear-gradient! b3 (TW) (TH) (fullclip) 0 0 6 4 4278190208 4278255327 nil)))
+    (cat (dump b2) "|" (dump b4))))
+
+(def- shadow-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/paint-box-shadow! b1 (TW) (TH) (fullclip) 1 1 4 3 0 0 0 0 0 4278190335))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/paint-box-shadow! b3 (TW) (TH) (fullclip) 1 1 4 3 0 0 0 0 0 0))
+         ((b5 !u8-vec) (mkbuf (TNEED) 0))
+         ((b6 !u8-vec) (fx/paint-box-shadow! b5 (TW) (TH) (fullclip) 1 1 4 3 1 1 1 0 0 4278190335))
+         ((b7 !u8-vec) (mkbuf (TNEED) 0))
+         ((b8 !u8-vec) (fx/paint-box-shadow! b7 (TW) (TH) (fullclip) 1 1 4 3 0 0 0 4 0 4278190335))
+         ((b9 !u8-vec) (mkbuf (TNEED) 0))
+         ((b10 !u8-vec) (fx/paint-box-shadow! b9 (TW) (TH) (fullclip) 1 1 4 3 0 0 0 13 2 4278190335)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10))))
+
+(def- rrectaa-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/paint-rounded-rect-aa! b1 (TW) (TH) (fullclip) 0 0 6 4 0 4278190335 0))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/paint-rounded-rect-aa! b3 (TW) (TH) (fullclip) 0 0 6 4 2 4278190335 0))
+         ((b5 !u8-vec) (mkbuf (TNEED) 0))
+         ((b6 !u8-vec) (fx/paint-rounded-rect-aa! b5 (TW) (TH) (fullclip) 0 0 6 4 1 4278190335 16711935))
+         ((b7 !u8-vec) (mkbuf (TNEED) 200))
+         ((b8 !u8-vec) (fx/paint-rounded-rect-aa! b7 (TW) (TH) (fullclip) 0 0 6 4 2 4278190208 16711808)) ((b9 !u8-vec) (mkbuf (TNEED) 0)) ((b10 !u8-vec) (fx/paint-rounded-rect-aa! b9 (TW) (TH) (fullclip) 0 0 6 4 2 4278190080 16711935)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10))))
