@@ -26,6 +26,7 @@
 (import wire.shm_ring :as ring)
 (import wire.transport :as tr)
 (import core.error :as e)
+(import str :as s)
 
 (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -1316,8 +1317,21 @@
                      "parent-lock.shm" "final-reply.shm" "dead.shm" "bounds.shm" "big.blob" "huge.shm" "failed.shm"
                      "a.blob" "empty.blob" "plain.shm" "t.sock")))
 
+;; Mutant-proven surgical gaps: a blob name longer than 255 bytes stays refused, and a
+;; directory path with an embedded NUL is refused before it can truncate at the C boundary.
+(def- test-surgical ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi !try)
+  (let* ((st1 (chk st0 (and (tr/valid-blob-name? (s/repeat "a" 255))
+                        (not (tr/valid-blob-name? (s/repeat "a" 256))))
+               "blob names stop at 255 bytes, not 256"))
+         (nul-path (cat dir (bytes-byte 0) "evil"))
+         (r (xa-try (lambda () (tr/dir-open-safe nul-path))))
+         (fd (if (eq (at r 0) (quote ok)) (at r 1) -2))
+         (st2 (chk st1 (fx= fd -1) "a directory path with an embedded NUL never opens")))
+    (if (fx>= fd 0) (c-close fd) nil)
+    st2))
+
 ;; Runs every ring in a fresh directory, then proves the directory leaves empty.
-(def- run ((dir str)) -> i64 (!io !ffi !net)
+(def- run ((dir str)) -> i64 (!io !ffi !net !try)
   (let* ((dir-fd (tr/dir-open-safe dir))
          (st0 (chk 0 (fx>= dir-fd 0) "the test directory opens")))
     (if (fx< dir-fd 0)
@@ -1340,14 +1354,15 @@
              (st15 (test-mapping-failure st14 dir dir-fd))
              (st16 (test-transport-files st15 dir dir-fd))
              (st17 (test-transport-sockets st16 dir dir-fd))
+             (st18 (test-surgical st17 dir dir-fd))
              (empty (fx= (c-rmdir dir) 0)))
         (if (not empty)
           (progn (sweep-dir dir-fd) (c-rmdir dir)))
         (tr/fd-close dir-fd)
-        (chk st17 empty "the directory leaves empty, because every ring cleaned up")))))
+        (chk st18 empty "the directory leaves empty, because every ring cleaned up")))))
 
 ;; Makes a private directory and returns 0 only when every check passed.
-(def main () -> i64 (!io !ffi !net)
+(def main () -> i64 (!io !ffi !net !try)
   (let* ((tmpl (cstr "/tmp/alien-p1-shm-stop-XXXXXX"))
          (made (c-mkdtemp tmpl))
          (raw (if (fx= made 0) nil (ffi-read-cstr tmpl 256)))
