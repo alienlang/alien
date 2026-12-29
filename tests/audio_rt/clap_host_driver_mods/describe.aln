@@ -1,0 +1,59 @@
+;;; tests/audio_rt/clap_host_driver_mods/describe.aln -- Plugin description and lifecycle for the CLAP host driver.
+
+(module clap_host_driver_mods.describe
+  (export describe clear! shape! create make)
+  (import clap_host_driver_mods.ffi)
+  (import clap_host_driver_mods.kernel :only (k-in k-out k-max k-ring k-pos k-no-groups k-error k-refuse k-sets k-pushes k-calls k-chunks k-init-error k-overlaps put32 chk))
+
+  ;; ---- What the plugin describes ----
+  ;; A NUL-terminated copy of a name, kept for the life of the process.
+  (def- text ((s str)) -> int !ffi
+    (let ((p (c-calloc 1 (fx+ (len s) 1)))) (if (fx> (len s) 0) (ffi-write-bytes p (len s) s)) p))
+
+  ;; One 40-byte parameter description.
+  (def- param-desc ((p int) (id i64) (name str) (lo f64) (hi f64) (dflt f64)) -> i64 !ffi
+    (put32 p 0 id) (ffi-write-ptr p 8 (text name))
+    (ffi-write-f64 p 16 lo) (ffi-write-f64 p 24 hi) (ffi-write-f64 p 32 dflt)
+    0)
+
+  ;; Store consecutive 32-bit words.
+  (def- words ((p int) (i i64) (vs (list i64))) -> i64 !ffi
+    (if (null vs) 0 (progn (put32 p i (car vs)) (words p (fx+ i 1) (cdr vs)))))
+
+  ;; Three parameters, eight voices from id 1000 in steps of 10 with normalized pitch, and state version 5.
+  ;; The adapter's description is at 952 and the CLAP one at 33792.
+  (def describe ((h int)) -> i64 !ffi
+    (let ((ps (+ h 800)) (nm (+ h 920)) (d (+ h 952)) (cd (+ h 33792)) (id (text "org.example.host")) (name (text "Host")))
+      (param-desc ps 100 "gain" 0.0 1.0 0.25)
+      (param-desc (+ ps 40) 200 "pan" -2.0 2.0 -0.5)
+      (param-desc (+ ps 80) 300 "tone" 0.0 10.0 3.0)
+      (words nm 0 (list 8 1000 10 2 0 1 1))
+      (put32 d 0 1) (ffi-write-ptr d 8 id) (ffi-write-ptr d 16 name) (put32 d 6 3)
+      (ffi-write-ptr d 32 ps) (ffi-write-ptr d 40 nm) (put32 d 12 5)
+      (words cd 0 (list 1 2 0))
+      (ffi-write-ptr cd 16 id) (ffi-write-ptr cd 24 name) (ffi-write-ptr cd 32 (text "E"))
+      (ffi-write-ptr cd 40 (text "")) (ffi-write-ptr cd 48 (text "")) (ffi-write-ptr cd 56 (text ""))
+      (ffi-write-ptr cd 64 (text "1")) (ffi-write-ptr cd 72 (text "t"))
+      0))
+
+  ;; Forget what the kernel recorded, but not its shape.
+  (def clear! ((h int)) -> i64 !ffi
+    (progn (put32 h (k-sets) 0) (put32 h (k-pushes) 0) (put32 h (k-calls) 0) (put32 h (k-chunks) 0)
+           (put32 h (k-overlaps) 0)))
+
+  ;; The kernel's channels and block size.
+  (def shape! ((h int) (ins i64) (outs i64) (frames i64)) -> i64 !ffi
+    (progn (put32 h (k-in) ins) (put32 h (k-out) outs) (put32 h (k-max) frames)))
+
+  ;; Create a plugin from one description, or 0 when the adapter refuses it.
+  (def create ((h int) (desc int)) -> int !ffi (plugin-create (+ h 640) desc (+ h 33792) 0 0))
+
+  ;; A fresh plugin over a kernel that is mono in, stereo out and accepts everything.
+  (def make ((h int)) -> int !ffi
+    (shape! h 1 2 64)
+    (put32 h (k-ring) 256) (put32 h (k-pos) 0) (put32 h (k-no-groups) 0) (put32 h (k-error) 0) (put32 h (k-init-error) 0)
+    (put32 h (k-refuse) 4294967295) (clear! h)
+    (let ((p (create h (+ h 952))))
+      (chk (not (= p 0)) "plugin create")
+      p))
+)

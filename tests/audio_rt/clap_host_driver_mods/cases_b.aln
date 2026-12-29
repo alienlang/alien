@@ -1,0 +1,111 @@
+;;; tests/audio_rt/clap_host_driver_mods/cases_b.aln -- Chunked events, note batches, and drain cases for the CLAP driver.
+
+(module clap_host_driver_mods.cases_b
+  (export chunked-events notes drain-and-reset)
+  (import clap_host_driver_mods.ffi)
+  (import clap_host_driver_mods.kernel :only (k-pos k-error k-pushes k-calls k-no-groups k-refuse k-ring k-inits k-chunks put32 get32 chk))
+  (import clap_host_driver_mods.describe :only (clear! make))
+  (import clap_host_driver_mods.host_calls :only (destroy activate reset extension value? push-p push? push-at? events list-of gets param-ev note-ev note-on all-off volume-ev missing run-io run?))
+  (import clap_host_driver_mods.cases_a :only (split-events))
+
+  ;; An input that advertises no channels is refused even though its pointers are valid. A refused push then
+  ;; restores both the slot attempted and the untouched dirty slot.
+  (def chunked-events ((h int)) -> i64 !ffi
+    (let ((p (make h)))
+      (chk (activate p 48000.0) "activate for events")
+      (split-events h p)
+      (clear! h)
+      (chk (and (fx= (run-io h p 64 0 0) 0) (fx= (get32 h (k-chunks)) 0)) "undersized input")
+      (chk (and (fx= (set-param p 100 0.125) 1) (fx= (set-param p 300 6.5) 1)) "dirty two slots")
+      (clear! h) (put32 h (k-error) 3)
+      (chk (and (run? h p 64 0) (fx= (get32 h (k-calls)) 1)) "refused parameter push")
+      (put32 h (k-error) 0) (clear! h)
+      (let ((next (get32 h (k-pos))))
+        (chk (run? h p 64 0) "process restored slots")
+        (chk (and (fx= (get32 h (k-pushes)) 2) (push-at? h 0 100 next 0.125) (push-at? h 1 300 next 6.5)) "restored slots"))
+      ;; Values the setter had to clamp reach the ring clamped, and NaN becomes the default.
+      (chk (and (fx= (set-param p 100 -9.0) 1) (fx= (set-param p 200 (f64/ 0.0 0.0)) 1) (fx= (set-param p 300 99.0) 1)) "set past range")
+      (let ((pm (extension p "clap.params")))
+        (chk (and (value? pm p 100 0.0) (value? pm p 200 -0.5) (value? pm p 300 10.0)) "stored values are clamped"))
+      (clear! h)
+      (chk (and (run? h p 64 0) (fx= (get32 h (k-pushes)) 3)) "process clamped values")
+      (chk (and (push? h 0 100 0.0) (push? h 1 200 -0.5) (push? h 2 300 10.0)) "clamped values")
+      (destroy p)))
+  ;; Freq, velocity and gate travel as one batch per note, with pitch normalized by the rate. Expression volume
+  ;; then reaches the kernel with its own value.
+  (def- note-batches ((h int) (p int)) -> i64 !ffi
+    (clear! h) (put32 h (k-pos) 0)
+    (chk (run? h p 64 (list-of (events (list (note-on 0) (note-on 1) (note-on 2) (note-on 3))))) "process note-ons")
+    (chk (and (fx= (get32 h (k-pushes)) 12) (fx= (get32 h (k-calls)) 4) (fx= (get32 (push-p h 0) 2) 3)) "note batches")
+    (chk (and (push? h 0 1000 (f64/ 440.0 48000.0)) (push? h 1 1001 0.5) (push? h 2 1002 1.0)) "note batch values")
+    (chk (= (active p) 15) "four active voices")
+    (clear! h)
+    (chk (run? h p 64 (list-of (events (list (volume-ev 11 0.25))))) "process volume")
+    (chk (and (fx= (get32 h (k-pushes)) 1) (push? h 0 1011 0.25) (= (active p) 15)) "volume value"))
+  ;; Entry i of the trace is a single gate-off for `target`.
+  (def- off-alone? ((h int) (i i64) (target i64)) -> bool !ffi
+    (let ((q (push-p h i))) (and (fx= (get32 q 0) target) (fx= (get32 q 2) 1) (f64= (ffi-read-f64 q 16) 0.0))))
+  ;; The kernel refuses groups, so a four-voice note-off retries as singles, each with its own batch entry in
+  ;; order. The one voice still refused stays pending until a later block lands it.
+  (def- refused-batch ((h int) (p int)) -> i64 !ffi
+    (clear! h) (put32 h (k-no-groups) 1) (put32 h (k-refuse) 1012)
+    (chk (run? h p 64 (list-of (events (list (all-off))))) "process note-off for every voice")
+    (put32 h (k-no-groups) 0)
+    (chk (and (fx= (get32 h (k-calls)) 5) (fx= (get32 h (k-pushes)) 3)) "batch then singles")
+    (chk (and (off-alone? h 0 1002) (off-alone? h 1 1022) (off-alone? h 2 1032)) "single entries")
+    (chk (and (= (active p) 2) (= (pending p) 2)) "refused voice pending")
+    (clear! h)
+    (chk (and (run? h p 64 0) (fx= (get32 h (k-calls)) 1) (fx= (get32 h (k-pushes)) 0)) "drain refused again")
+    (chk (and (= (active p) 2) (= (pending p) 2)) "refused voice still pending")
+    (clear! h) (put32 h (k-refuse) 4294967295)
+    (chk (and (run? h p 64 0) (fx= (get32 h (k-pushes)) 1) (push? h 0 1012 0.0)) "drain lands")
+    (chk (and (= (active p) 0) (= (pending p) 0)) "no voice left"))
+  ;; n events that set no known parameter, in front of `rest`.
+  (def- fillers ((n i64) (rest (list int))) -> (list int) !ffi
+    (if (fx= n 0) rest (fillers (fx- n 1) (cons (param-ev 0 999 0.0) rest))))
+  ;; The last event of the 256-event prefix still runs, and a choke right after it arms the pending mask.
+  (def- suffix-choke ((h int) (p int)) -> i64 !ffi
+    (chk (and (run? h p 64 (list-of (events (list (note-on 0))))) (= (active p) 1)) "one active voice")
+    (let ((e (events (fillers 255 (list (param-ev 0 100 0.75) (note-ev 2 10 0 69 0.0))))))
+      (clear! h)
+      (chk (run? h p 64 (list-of e)) "process 257 events")
+      (chk (and (fx= (gets e 255) 1) (fx= (get32 h (k-pushes)) 1) (push? h 0 100 0.75)) "last prefix event")
+      (chk (= (pending p) 1) "choke pending"))
+    (clear! h)
+    (chk (run? h p 64 0) "drain the choke")
+    (chk (and (fx= (get32 h (k-pushes)) 1) (off-alone? h 0 1002)) "choke gate")
+    (chk (and (= (pending p) 0) (= (active p) 0)) "choke settled"))
+  ;; 2048 events fit the scan. One more could be a note-off nobody reads, so every voice is armed.
+  (def- suffix-limit ((h int) (p int)) -> i64 !ffi
+    (chk (and (run? h p 64 (list-of (events (list (note-on 0) (note-on 1) (note-on 2) (note-on 3))))) (= (active p) 15)) "four voices again")
+    (chk (and (run? h p 64 (missing 2048)) (= (pending p) 0)) "2048 events")
+    (chk (and (run? h p 64 (missing 2049)) (= (pending p) 15)) "2049 events"))
+  ;; Every note case on one plugin.
+  (def notes ((h int)) -> i64 !ffi
+    (let ((p (make h)))
+      (chk (activate p 48000.0) "activate for notes")
+      (note-batches h p)
+      (refused-batch h p)
+      (suffix-choke h p)
+      (suffix-limit h p)
+      (destroy p)))
+  ;; Drain with a ring smaller than the number of pending voices, then reset active state.
+  (def drain-and-reset ((h int)) -> i64 !ffi
+    (let ((p (make h)))
+      (put32 h (k-ring) 1)
+      (chk (activate p 48000.0) "activate with a ring of one")
+      (chk (and (run? h p 64 (list-of (events (list (note-on 0) (note-on 1) (note-on 2))))) (= (active p) 7)) "three active voices")
+      (put32 h (k-error) 3)
+      (chk (and (run? h p 64 (list-of (events (list (all-off))))) (= (pending p) 7)) "three pending voices")
+      (clear! h) (put32 h (k-error) 0)
+      (chk (run? h p 64 0) "drain one voice")
+      (chk (and (fx= (get32 h (k-calls)) 1) (fx= (get32 h (k-pushes)) 1) (push? h 0 1002 0.0)) "one gate per block")
+      (chk (and (= (active p) 6) (= (pending p) 6)) "two voices left")
+      (let ((before (get32 h (k-inits))))
+        (reset p)
+        (chk (fx= (get32 h (k-inits)) (fx+ before 1)) "reset starts the kernel"))
+      (chk (and (= (active p) 0) (= (pending p) 0)) "reset clears voices")
+      (clear! h)
+      (chk (and (run? h p 64 0) (fx= (get32 h (k-calls)) 0)) "nothing drains after reset")
+      (destroy p)))
+)

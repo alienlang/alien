@@ -1,0 +1,149 @@
+;;; tests/audio_rt/wasm_oracle_mods/ops_programs.aln -- Integer torture, regions, and unfused ops kernel for wasm_oracle_test.aln.
+
+(module wasm_oracle_mods.ops_programs
+  (export  regions bank-regions ops-unfused-program)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.sched :as sc)
+  (import wasm_oracle_mods.ops_fp :only (fadd fmul iadd load-at store-at i32c isplat f32-0 f64-0 ops-fp-stmts))
+  (import wasm_oracle_mods.signals :only (floats ints))
+
+  ;; Scalar integer, SIMD i32x4/i16x8 (incl. wrapping sub & negative saturating sub!), EI16 scalar load/store,
+  ;; IMask/IClamp/IAdd/IMulc indexing, and control-flow statements of `adsp_ops_u`.
+  (def- ops-int-vec-stmts () -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (f64 (ir/TF64)) (i32 (ir/TI32)) (i64 (ir/TI64)) (m8 (ir/TMask8))
+          (i32x4 (ir/TI32x4)) (i16x8 (ir/TI16x8)))
+      (list
+        ;; Scalar i32: CvtFI32, total div/rem, shifts, sat add/sub, clz, not, mulhi, mul64, ILeU, IEqI.
+        (ir/SLet "k0" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "fm")))
+        (ir/SLet "d0" i32 (ir/XIBin (ir/IDivS) i32 (i32c -2147483648) (i32c -1)))
+        (ir/SLet "d1" i32 (ir/XIBin (ir/IDivS) i32 (i32c -17) (i32c 5)))
+        (ir/SLet "r0" i32 (ir/XIBin (ir/IRemS) i32 (ir/XVar "k0") (i32c 0)))
+        (ir/SLet "r1" i32 (ir/XIBin (ir/IRemS) i32 (i32c -17) (i32c 5)))
+        (ir/SLet "sh" i32 (ir/XIBin (ir/IShrU) i32 (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IShl) i32 (ir/XVar "k0") (i32c 35)) (i32c 33)) (i32c 1)))
+        (ir/SLet "sat32" i32 (ir/XIBin (ir/ISubSatS) i32 (ir/XIBin (ir/IAddSatS) i32 (i32c 2147483640) (i32c 100)) (i32c -50)))
+        (ir/SLet "mh" i32 (ir/XIBin (ir/IMulhiS) i32 (i32c 1000000) (i32c -1000000)))
+        (ir/SLet "mhu" i32 (ir/XIBin (ir/IMulhiU) i32 (i32c -1) (i32c 4)))
+        (ir/SLet "cz" i32 (iadd i32 (ir/XIUn (ir/IClz) i32 (ir/XVar "r0")) (iadd i32 (ir/XVar "d1") (ir/XVar "r1"))))
+        (ir/SLet "in32" i32 (ir/XIUn (ir/INot) i32 (ir/XVar "sat32")))
+        (ir/SLet "m64" i64
+          (iadd i64
+            (ir/XIUn (ir/INot) i64
+              (ir/XIBin (ir/IShrU) i64
+                (ir/XIBin (ir/IShl) i64 (ir/XIBin (ir/IMul64S) i32 (i32c -70000) (i32c 70000)) (ir/XInt i64 66))
+                (ir/XInt i64 65)))
+            (ir/XIBin (ir/IShrS) i64 (ir/XIBin (ir/IMul64U) i32 (i32c -1) (i32c 3)) (ir/XInt i64 1))))
+        (ir/SLet "big_f" f32 (ir/XCvt (ir/CvtS) i64 f32 (ir/XInt i64 4611686293305294849)))
+        (ir/SLet "big_b" i32 (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "big_f"))))
+        (store-at i64 "st_i64" 0 (ir/XIBin (ir/IXor) i64 (ir/XVar "m64") (ir/XIUn (ir/IClz) i64 (ir/XInt i64 1))))
+        (store-at i64 "st_i64" 1 (ir/XCvt (ir/BitsFI) f64 i64 (ir/XFUn (ir/FCanon) f64 (f64-0 (load-at f64 "st_f64" 0)))))
+        ;; i32x4 full op sweep: add/sub/mul/and/or/xor/not/add_sat_s/sub_sat_s + extract + hadd.
+        (ir/SLet "vi4a" i32x4 (load-at i32x4 "ct_i32" 0))
+        (ir/SLet "vi4b" i32x4 (iadd i32x4 (ir/XIBin (ir/ISubW) i32x4 (ir/XVar "vi4a") (isplat i32x4 7))
+                                          (ir/XIBin (ir/IMulW) i32x4 (ir/XVar "vi4a") (isplat i32x4 3))))
+        (ir/SLet "vi4c" i32x4
+          (ir/XIBin (ir/IXor) i32x4
+            (ir/XIBin (ir/IOr) i32x4 (ir/XIBin (ir/IAnd) i32x4 (ir/XVar "vi4b") (isplat i32x4 65535)) (ir/XIUn (ir/INot) i32x4 (ir/XVar "vi4a")))
+            (ir/XIBin (ir/ISubSatS) i32x4 (ir/XIBin (ir/IAddSatS) i32x4 (ir/XVar "vi4a") (ir/XSplat i32x4 (ir/XVar "sh"))) (isplat i32x4 500))))
+        (store-at i32 "st_i32" 0 (iadd i32 (ir/XVar "d0") (iadd i32 (ir/XVar "mh") (ir/XVar "in32"))))
+        (store-at i32 "st_i32" 1 (ir/XIBin (ir/IOr) i32 (ir/XVar "mhu") (ir/XVar "cz")))
+        (store-at i32 "st_i32" 2 (ir/XIBin (ir/IXor) i32 (ir/XVar "big_b") (ir/XExtract i32x4 2 (ir/XVar "vi4c"))))
+        (store-at i32 "st_i32" 3 (ir/XHadd i32x4 (ir/XVar "vi4c")))
+        ;; i16x8 CRITICAL regression sweep: wrapping ISubW (-32768 - 1 == 32767) + signed ISubSatS (0 - 1 == -1, -32768 - 100 == -32768),
+        ;; plus IAddW, IMulW, IAddSatS, IAnd, IOr, IXor, INot, TMask8 extract/insert/select, and scalar EI16 load/store!
+        (ir/SLet "v16_0" i16x8 (load-at i16x8 "ct_i16" 0))
+        (ir/SLet "v16_wsub" i16x8 (ir/XIBin (ir/ISubW) i16x8 (ir/XVar "v16_0") (isplat i16x8 1)))
+        (ir/SLet "v16_ssub" i16x8 (ir/XIBin (ir/ISubSatS) i16x8 (isplat i16x8 0) (isplat i16x8 1)))
+        (ir/SLet "v16_ssub2" i16x8 (ir/XIBin (ir/ISubSatS) i16x8 (ir/XVar "v16_0") (isplat i16x8 100)))
+        (ir/SLet "v16_bit" i16x8
+          (ir/XIBin (ir/IXor) i16x8
+            (ir/XIBin (ir/IOr) i16x8 (ir/XIBin (ir/IAnd) i16x8 (ir/XVar "v16_wsub") (ir/XVar "v16_ssub")) (ir/XIUn (ir/INot) i16x8 (ir/XVar "v16_ssub2")))
+            (iadd i16x8 (ir/XIBin (ir/IMulW) i16x8 (ir/XVar "v16_0") (ir/XVar "v16_0"))
+                        (ir/XIBin (ir/IAddSatS) i16x8 (ir/XVar "v16_0") (ir/XSplat i16x8 (ir/XIUn (ir/ISat16) i32 (i32c 40000)))))))
+        (ir/SLet "m8a" m8 (ir/XInsert m8 3 (ir/XSplat m8 (ir/XICmp (ir/ILeU) i32 (i32c 1) (ir/XVar "cz")))
+                            (ir/XICmp (ir/IEqI) i32 (ir/XVar "d1") (i32c -3))))
+        (ir/SLet "v16" i16x8 (ir/XSelect i16x8 (ir/XVar "m8a") (ir/XVar "v16_bit") (ir/XVar "v16_wsub")))
+        (store-at i16x8 "st_i16" 0 (ir/XVar "v16"))
+        ;; Scalar TI32 load/store on EI16 region (i32.load16_s + i32.store16) with IMask + IClamp + IAdd + IMulc index!
+        (ir/SLet "e16_val" i32 (ir/XLoad i32 "st_i16" (ir/IMask 3 (ir/IAdd (ir/IMulc 2 (ir/IConst 1)) (ir/IConst 1)))))
+        (ir/SStore i32 "st_i16_s" (ir/IClamp 0 3 (ir/IConst 99))
+                   (ir/XIUn (ir/ISat16) i32 (iadd i32 (ir/XVar "e16_val") (ir/XExtract i16x8 1 (ir/XVar "v16_wsub")))))
+        (ir/SLet "h16" i32 (ir/XHadd i16x8 (ir/XVar "v16")))
+        ;; Early-exit loop + SIf with empty else + SIf with else.
+        (ir/SLet "acc" f32 (load-at f32 "st_f32" 0))
+        (ir/SLoopExit "lp" 4 (ir/XICmp (ir/ILeS) i32 (i32c 2) (ir/XIdx (ir/IVar "lp")))
+          (list (ir/SSet "acc" (fadd f32 (ir/XVar "acc") (ir/XLoad f32 "ct_f32" (ir/IVar "lp"))))))
+        (ir/SIf (ir/XExtract m8 3 (ir/XVar "m8a")) (list (ir/SSet "acc" (fadd f32 (ir/XVar "acc") (ir/XVar "fdiv_r")))) nil)
+        (ir/SIf (ir/XICmp (ir/ILtU) i32 (i32c 10) (ir/XVar "h16"))
+          (list (ir/SLet "t1" f32 (fadd f32 (ir/XVar "acc") (ir/XVar "tm"))) (ir/SSet "acc" (ir/XVar "t1")))
+          (list (ir/SSet "acc" (ir/XFUn (ir/FNeg) f32 (ir/XVar "acc")))))
+        (store-at f32 "st_f32" 0 (f32-0 (ir/XVar "acc")))
+        (store-at f32 "st_f32" 1
+          (f32-0 (fadd f32 (fadd f32 (ir/XVar "vh") (ir/XVar "bif32"))
+                           (fadd f32 (ir/XVar "fl32_lo") (fadd f32 (ir/XVar "fl32_hi") (ir/XVar "fl32_neg"))))))
+        (store-at f32 "st_f32" 2
+          (f32-0 (fadd f32 (ir/XVar "f64_to_32")
+                           (fadd f32 (fmul f32 (ir/XVar "u2f") (ir/XF32 805306368)) (fmul f32 (ir/XVar "s2f") (ir/XF32 805306368))))))
+        (store-at f32 "st_f32" 3 (f32-0 (fadd f32 (ir/XVar "pm_nan") (ir/XVar "px_nan"))))
+        (ir/SOut 0 (ir/XVar "fm"))
+        (ir/SOut 1 (fadd f32 (ir/XVar "acc") (ir/XVar "f64_to_32"))))))
+
+  ;; 16-byte-aligned regions `names` of `n` elements each, owned by step `owner` ("" for none).
+  (def regions ((kind ir/RKind) (owner str) (elem ir/Elem) (n i64) (names (list str))) -> (list ir/Region)
+    (if (null names) nil
+      (cons (ir/make-region (car names) elem n 16 kind owner) (regions kind owner elem n (cdr names)))))
+
+  ;; The active, target, pending and staging regions of a bank of `n` coefficients.
+  (def bank-regions ((n i64)) -> (list ir/Region)
+    (append (regions (ir/KBank) "" (ir/EF32) n (list "ba" "bt" "bp")) (regions (ir/KStage) "" (ir/EF32) n (list "bs"))))
+  ;; Build the unfused IR opcode torture kernel `adsp_ops_u`.
+  (def ops-unfused-program () -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (regs (append
+                   (regions (ir/KParam) "" (ir/EF32) 2 (list "pr"))
+                   (regions (ir/KParam) "" (ir/EF64) 1 (list "pr64"))
+                   (regions (ir/KTable) "" (ir/EF32) 6 (list "tb"))
+                   (bank-regions 5)
+                   (regions (ir/KConst) "" (ir/EF32) 4 (list "ct_f32" "ct_fl32"))
+                   (regions (ir/KConst) "" (ir/EF64) 2 (list "ct_f64" "ct_fl64"))
+                   (regions (ir/KConst) "" (ir/EI32) 4 (list "ct_i32"))
+                   (regions (ir/KConst) "" (ir/EI16) 8 (list "ct_i16"))
+                   (regions (ir/KState) "n0" (ir/EF32) 4 (list "dl" "st_f32" "st_fl32"))
+                   (regions (ir/KState) "n0" (ir/EF64) 2 (list "st_f64" "st_fl64" "st_f64_s"))
+                   (regions (ir/KState) "n0" (ir/EI32) 4 (list "st_i32"))
+                   (regions (ir/KState) "n0" (ir/EI64) 2 (list "st_i64"))
+                   (regions (ir/KState) "n0" (ir/EI16) 8 (list "st_i16"))
+                   (regions (ir/KState) "n0" (ir/EI16) 4 (list "st_i16_s"))
+                   (regions (ir/KScratch) "n0" (ir/EF32) 4 (list "sc_f32"))
+                   (regions (ir/KState) "nb" (ir/EF32) 1 (list "blk_sum"))
+                   (regions (ir/KState) "nc" (ir/EI32) 1 (list "ctl_cnt"))))
+           (s0 (ir/make-step "n0" (ir/SKFrame) 2 2 (append (ops-fp-stmts) (ops-int-vec-stmts))))
+           (s1 (ir/make-step "nb" (ir/SKBlock 4) 1 0
+                 (list (ir/SLet "s" f32 (load-at f32 "blk_sum" 0))
+                       (ir/SFor "j" 4 (list (ir/SSet "s" (f32-0 (fadd f32 (ir/XVar "s") (ir/XBlockIn 0 (ir/IVar "j")))))))
+                       (store-at f32 "blk_sum" 0 (ir/XVar "s")))))
+           (s2 (ir/make-step "nc" (ir/SKControl 3) 0 0
+                 (list (store-at i32 "ctl_cnt" 0 (iadd i32 (load-at i32 "ctl_cnt" 0) (i32c 1))))))
+           (k (ir/make-kernel "adsp_ops_u" 64 2 2 (list 48000) 5 16 8 nil 262144 regs (list s0 s1 s2)))
+           (params (list (sc/make-paramspec 0 "g0" "pr" 0 -4.0 4.0 1.5 t 0.0)
+                         (sc/make-paramspec 1 "pole" "pr" 1 -0.95 0.95 0.25 t 1.0)
+                         (sc/make-paramspec 2 "d64p" "pr64" 0 -2.0 2.0 0.125 nil 0.0)))
+           (tables (list (sc/make-tablespec 0 "tb0" "tb" 4 2 (list 0.25 0.5 0.75 1.0))))
+           (banks (list (sc/make-bankspec 0 "eq0" "ba" "bt" "bp" "bs" 5 5 t 100.0 0.001 t
+                                          (list 4 3 2 1 0) (list 1.0 0.0 0.0 0.0 0.0) (list "st_f32") 0 0)))
+           (delays (list (sc/make-delayspec "dl" "n0")))
+           (sws (list (list (sc/WireIn 0) (sc/WireIn 1)) (list (sc/WireOut 0 1)) nil))
+           (ows (list (sc/WireOut 0 0) (sc/WireOut 0 1)))
+           (resets (list (sc/make-resetinit "st_f32" (floats (list 0.125 0.25 0.5 1.0)))))
+           (consts (list
+                     (sc/make-constinit "ct_f32" (floats (list 16777216.0 0.0 1.0 1.0)))
+                     (sc/make-constinit "ct_fl32"
+                       (floats (list (fe/f32-of-bits 226492415) (fe/f32-of-bits 226492416)
+                                     (fe/f32-of-bits 2373976063) (fe/f32-of-bits 2373976064))))
+                     (sc/make-constinit "ct_f64" (floats (list 1.5 -0.75)))
+                     (sc/make-constinit "ct_fl64"
+                       (floats (list (fe/f64-of-bits-u 4156822456062967807) (fe/f64-of-bits-u 4156822456062967808))))
+                     (sc/make-constinit "ct_i32" (ints (list 2147483640 -2147483640 1073741824 1073741824)))
+                     (sc/make-constinit "ct_i16" (ints (list -1 -32768 0 400 -500 600 -700 32767))))))
+      (sc/program-build k 0 params tables banks delays sws ows resets consts nil)))
+)

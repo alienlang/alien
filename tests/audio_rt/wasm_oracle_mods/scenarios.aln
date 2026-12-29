@@ -1,0 +1,143 @@
+;;; tests/audio_rt/wasm_oracle_mods/scenarios.aln -- Oracle scenarios for gain, biquad, ops, and partial banks for wasm_oracle_test.aln.
+
+(module wasm_oracle_mods.scenarios
+  (export gain-mix-scenarios biquad8-scenarios ops-u-scenarios partial-multi-scenarios two-blocks)
+  (import audio_rt_ref_helpers :only (section-events))
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.sched :as sc)
+  (import wasm_oracle_check :only (Ses ses-raw ses-with-state ses-reinit ses-init ses-param ses-table ses-bank ses-push ses-proc ses-check ses-split step-param step-table step-bank step-push step-inject scenario))
+  (import wasm_oracle_mods.signals :only (ev-param bank-group adv-signal clean-signal))
+
+  ;; Scenario 1 (`gain_mix`): events, groups, param NaN/Inf/-0, negative args, wraparound near 2^32, re-init, split vs unsplit.
+  (def gain-mix-scenarios ((p sc/Program)) -> (list str)
+    (let* ((chans (lambda ((n i64)) -> (list (list f64))
+                    (list (adv-signal n 0) (adv-signal n 3) (adv-signal n 7) (adv-signal n 11))))
+           (ins (funcall chans 16))
+           (ev1 (list (ev-param 0 4 0.5)
+                      (sc/make-event (sc/EV-PARAM-GROUP) (sc/EV-FLAG-HEAD) 0 10 3 0.0)
+                      (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-MEMBER) 0 10 0 1.25)
+                      (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-MEMBER) 1 10 0 -0.75)))
+           (ran (->> (ses-init p)
+                     (ses-raw (step-param 99 1.0 -2))
+                     (ses-param p 0 (fe/nan-c))
+                     (ses-param p 1 (fe/f64-of-bits-u 9218868437227405312))
+                     (ses-param p 0 (fe/f64-of-bits-u 18442240474082181120))
+                     (ses-param p 1 -0.0)
+                     (ses-raw (step-push 0 nil -2))
+                     (ses-raw (step-push -1 nil -2))
+                     (ses-raw (step-push 1 (list (ev-param 99 0 1.0)) -4))
+                     (ses-push p ev1)
+                     (ses-proc p ins 16)
+                     (ses-raw "{\"op\":\"process\",\"frames\":0,\"inputs_hex\":[],\"want_rc\":0}")))
+           ;; Oversized frames & negative frames (-1 as u32) both return -2 and bump STAT_REJECTED_CALLS!
+           (st3 (sc/schedout-state (sc/sched-process p (car ran) ins 9999)))
+           (st4 (sc/schedout-state (sc/sched-process p st3 ins 9999)))
+           ;; 2^32 wraparound + bit-31-set position() check + late event + malformed raw ring slot!
+           (w0 (ses-init p))
+           (w1 (sc/schedstate-with-pos (sc/schedstate-with-cons (sc/schedstate-with-prod (car w0) 4294967293) 4294967293) 4294967293))
+           (slot (fxand 4294967293 63))
+           (malf-ev (sc/make-event 99 (sc/EV-FLAG-SINGLE) 0 4294967294 0 0.0))
+           (w2 (sc/schedstate-with-prod
+                 (sc/schedstate-with-ring w1 (vec-set (sc/schedstate-ring w1) slot malf-ev))
+                 4294967294)))
+      (list
+        ;; Re-init after process must reset slab cleanly while keeping constant metadata intact.
+        (scenario "unsplit_events_negatives_and_reinit"
+          (->> ran
+               (ses-raw "{\"op\":\"process\",\"frames\":9999,\"inputs_hex\":[],\"want_rc\":-2}")
+               (ses-raw "{\"op\":\"process\",\"frames\":-1,\"inputs_hex\":[],\"want_rc\":-2}")
+               (ses-with-state st4)
+               (ses-check p) (ses-reinit p) (ses-proc p (funcall chans 4) 4) (ses-check p)))
+        ;; Split (1 + 5 + 7 + 3 = 16) verifying header, position(), and regions after EVERY chunk!
+        (scenario "split_1_5_7_3" (->> (ses-init p) (ses-push p ev1) (ses-split p ins (list 1 5 7 3) 0)))
+        (scenario "wrap_2p32_late_and_malf"
+          (->> w0
+               (ses-raw "{\"op\":\"seed_hdr\",\"prod\":4294967293,\"cons\":4294967293,\"pos\":4294967293}")
+               (ses-raw "{\"op\":\"check_pos\",\"want_pos\":4294967293}")
+               (ses-raw (step-inject slot 4294967294 malf-ev))
+               (ses-with-state w2)
+               (ses-push p (list (ev-param 0 4294967290 0.25) (ev-param 1 2 1.5)))
+               (ses-proc p (funcall chans 8) 8) (ses-check p)))
+        (scenario "ring_full_rejection"
+          (ses-raw (step-push 1 (fill-ring-evs 1 0 nil) -3) (fill-ring p 8 (fill-ring-evs 8 0 nil) (ses-init p)))))))
+  ;; Build 40-coeff biquad bank values by repeating one 5-coeff section 8 times.
+  (def- rep5x8 ((sec (list f64)) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (rep5x8 sec (fx- n 1) (append acc sec))))
+  ;; Scenario 2 (`biquad8` W1, G=8): bank_commit (valid + unstable + NaN), partial section group,
+  ;; rejected unstable group, malformed split-section (-4), oversized batch > G (-2), and split.
+  (def biquad8-scenarios ((p sc/Program)) -> (list str)
+    (let* ((ins (list (clean-signal 16 0) (clean-signal 16 4)))
+           (good-bank (rep5x8 (list 0.5 0.25 0.125 -0.4 0.2) 8 nil))
+           (bad-bank (rep5x8 (list 1.0 0.0 0.0 -1.5 0.9999) 8 nil))
+           (bg-good (section-events 0 0 4 (list 0.75 0.1 0.05 -0.25 0.1)))
+           (bg-unstab (section-events 0 1 9 (list 1.0 0.0 0.0 0.0 1.5)))
+           (st1 (ses-bank p good-bank (ses-init p)))
+           ;; Full 140-frame crossfade warm-up + 2-group pending coalescing + BOTH retirements + exact-boundary split
+           ;; `[68, 60, 12]` + group stamped AT exact retirement frame 68 + mid-fade `bank_commit` cancellation!
+           (ins128 (list (clean-signal 128 0) (clean-signal 128 3)))
+           (ins12 (list (clean-signal 12 2) (clean-signal 12 7)))
+           (bg-pnd1 (section-events 0 1 12 (list 0.4 0.0 0.0 -0.3 0.1)))
+           ;; Push bg-good (f4 -> retires at 68), then f12 & f20 (coalesce -> fade #2 68..131, retires at 132!).
+           (st-xf0 (->> st1 (ses-push p bg-good) (ses-push p bg-pnd1)
+                        (ses-push p (section-events 0 2 20 (list 0.6 0.0 0.0 -0.2 0.05))))))
+      (list
+        (scenario "bank_commit_groups_and_negatives"
+          (->> (ses-init p)
+               (ses-raw (step-bank 39 good-bank -2))
+               (ses-raw (step-bank 40 bad-bank -5))
+               (ses-raw (step-bank 40 (cons (fe/nan-c) (cdr good-bank)) -5))
+               (ses-bank p good-bank)
+               (ses-raw (step-push 9 nil -2))
+               (ses-raw (step-push 4 (section-events 0 0 2 (list 1.0 0.0 0.0)) -4))
+               (ses-push p bg-good) (ses-push p bg-unstab) (ses-proc p ins 16) (ses-check p)))
+        (scenario "split_3_5_8"
+          (->> st1 (ses-push p bg-good) (ses-push p bg-unstab) (ses-split p ins (list 3 5 8) 0)))
+        ;; Run 12 more frames so fade #2 retires cleanly at frame 132.
+        (scenario "xfade_coalesce_retire_140" (->> st-xf0 (ses-proc p ins128 128) (ses-proc p ins12 12) (ses-check p)))
+        ;; Exact-retirement-boundary split `[68, 60]` + `[12]` (ending first call right at frame 68 retirement!)
+        (scenario "xfade_exact_retire_split_68_60_12"
+          (->> st-xf0 (ses-split p ins128 (list 68 60) 0) (ses-proc p ins12 12) (ses-check p)))
+        ;; Also verify mid-fade `bank_commit` cancels active fade + pending and resets all state & BankRt!
+        (scenario "xfade_mid_fade_bank_commit_cancel"
+          (->> st1 (ses-push p bg-good) (ses-push p bg-pnd1)
+               (ses-proc p (list (clean-signal 32 0) (clean-signal 32 3)) 32)
+               (ses-bank p good-bank)
+               (ses-proc p (list (clean-signal 8 0) (clean-signal 8 3)) 8) (ses-check p)))
+        ;; Stamp a group AT exact retirement boundary frame 68 and split `[68, 60]`!
+        (scenario "xfade_event_at_exact_retire_68"
+          (->> st1 (ses-push p bg-good) (ses-push p (section-events 0 0 68 (list 0.5 0.0 0.0 -0.1 0.0)))
+               (ses-split p ins128 (list 68 60) 0))))))
+  ;; Scenario 6 (`adsp_ops_u`): every IR opcode, table_commit + mirror, reversed log_to_phys bank_commit & group,
+  ;; block(4) + control(3) steps crossing split boundaries!
+  (def ops-u-scenarios ((p sc/Program)) -> (list str)
+    (let* ((ins (list (adv-signal 16 0) (adv-signal 16 5)))
+           (tb-vals (list 1.5 -0.5 0.25 2.0))
+           (setup (lambda ((s Ses)) -> Ses
+                    (->> s (ses-table p tb-vals) (ses-bank p (list 0.8 0.2 0.1 -0.3 0.15)) (ses-param p 2 -0.375)
+                         (ses-push p (section-events 0 0 7 (list 0.6 -0.1 0.05 0.2 -0.1)))))))
+      (list
+        (scenario "unsplit_all_ops"
+          (->> (funcall setup (ses-raw (step-table 3 tb-vals -2) (ses-init p))) (ses-proc p ins 16) (ses-check p)))
+        (scenario "split_1_2_5_3_5_all_ops"
+          (ses-split p ins (list 1 2 5 3 5) 0 (funcall setup (ses-init p)))))))
+  ;; Build `n` single parameter events to fill a ring to capacity.
+  (def- fill-ring-evs ((n i64) (i i64) (acc (list sc/Event))) -> (list sc/Event)
+    (if (fx>= i n) (reverse acc) (fill-ring-evs n (fx+ i 1) (cons (ev-param 0 0 1.0) acc))))
+  ;; Push `chunk` `k` times, each accepted, to fill the ring.
+  (def- fill-ring ((p sc/Program) (k i64) (chunk (list sc/Event)) (s Ses)) -> Ses
+    (if (fx<= k 0) s (fill-ring p (fx- k 1) chunk (ses-push p chunk s))))
+  ;; Scenario 8 (`partial_multi_u`): 2-section partial bank group + repeated/decreasing section malformed rejections.
+  (def partial-multi-scenarios ((p sc/Program)) -> (list str)
+    (let ((unit (list 1.0 0.0 0.0 0.0 0.0)))
+      (list
+        (scenario "partial_multi_and_order_negatives"
+          (->> (ses-init p)
+               (ses-raw (step-push 11 (bank-group 2 (list (cons 0 unit) (cons 0 unit))) -4))
+               (ses-raw (step-push 11 (bank-group 2 (list (cons 5 unit) (cons 0 unit))) -4))
+               (ses-push p (bank-group 3 (list (cons 0 (list 0.75 0.1 0.05 -0.25 0.1))
+                                               (cons 10 (list 0.6 0.05 0.02 -0.2 0.08)))))
+               (ses-proc p (list (clean-signal 8 0)) 8) (ses-check p))))))
+  ;; One scenario that processes the mono blocks `b1` and `b2` in a row and then checks all persistent state.
+  (def two-blocks ((p sc/Program) (name str) (b1 (list f64)) (b2 (list f64))) -> (list str)
+    (list (scenario name (->> (ses-init p) (ses-proc p (list b1) (len b1)) (ses-proc p (list b2) (len b2)) (ses-check p)))))
+)

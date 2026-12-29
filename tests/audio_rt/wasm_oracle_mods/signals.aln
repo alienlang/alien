@@ -1,0 +1,57 @@
+;;; tests/audio_rt/wasm_oracle_mods/signals.aln -- Signals, events, and host parameter helpers for wasm_oracle_test.aln.
+
+(module wasm_oracle_mods.signals
+  (export ev-param bank-group  adv-signal clean-signal floats ints)
+  (import dsp.sample_helpers :only (sample-list))
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+
+  ;; One single parameter event: set parameter `id` to `v` at frame `when`.
+  (def ev-param ((id i64) (when i64) (v f64)) -> sc/Event
+    (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) id when 0 v))
+
+  ;; A bank group at frame `when`: a head counting the whole group, then each section's `(first-index . coeffs)` in order.
+  (def bank-group ((when i64) (secs (list (pair i64 (list f64))))) -> (list sc/Event)
+    (let ((ms (bank-members when secs nil)))
+      (cons (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 when (fx+ 1 (len ms)) 0.0) ms)))
+
+  ;; The coefficient member events of `secs`.
+  (def- bank-members ((when i64) (secs (list (pair i64 (list f64)))) (acc (list sc/Event))) -> (list sc/Event)
+    (cond
+      ((null secs) (reverse acc))
+      ((null (cdr (car secs))) (bank-members when (cdr secs) acc))
+      (t (let ((i (car (car secs))) (vs (cdr (car secs))))
+           (bank-members when (cons (cons (fx+ i 1) (cdr vs)) (cdr secs))
+                         (cons (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) i when 0 (car vs)) acc))))))
+
+  ;; Sixteen-sample cycle containing both ordinary and adversarial binary32 values.
+  (def adv-signal ((n i64) (seed i64)) -> (list f64)
+    (sample-list 0 n (lambda ((i i64)) -> f64
+        (case (fxmod (fx+ i seed) 16)
+          (0 0.0)
+          (1 (fe/f32-of-bits 2147483648))     ; -0.0f
+          (2 0.5)
+          (3 -0.75)
+          (4 (fe/f32-of-bits 1))              ; subnormal 2^-149
+          (5 (fe/f32-of-bits 2143289344))     ; qNaN
+          (6 (fe/f32-of-bits 2139095040))     ; +Inf
+          (7 (fe/f32-of-bits 4286578688))     ; -Inf
+          (8 1.0)
+          (9 -1.0)
+          (10 0.125)
+          (11 -0.25)
+          (12 (fe/f32-of-bits 8388608))       ; min normal 2^-126
+          (13 0.375)
+          (14 -0.625)
+          (else 0.0625)))))
+
+  ;; Bounded eight-sample cycle for well-conditioned filter runs.
+  (def clean-signal ((n i64) (seed i64)) -> (list f64)
+    (sample-list 0 n (lambda ((i i64)) -> f64
+      (case (fxmod (fx+ i seed) 8)
+        (0 0.5) (1 -0.25) (2 0.75) (3 -0.5) (4 0.125) (5 -0.375) (6 0.25) (else -0.125)))))
+  ;; Evaluator values for floating-point and integer region contents.
+  (def floats ((xs (list f64))) -> (list ev/Val) (if (null xs) nil (cons (ev/VF (car xs)) (floats (cdr xs)))))
+  (def ints ((xs (list i64))) -> (list ev/Val) (if (null xs) nil (cons (ev/VI (car xs)) (ints (cdr xs)))))
+)

@@ -1,0 +1,15 @@
+;;; tests/audio_rt/clap_host_driver_mods/ffi.aln -- Foreign bindings for the recording CLAP host driver.
+
+(module clap_host_driver_mods.ffi
+
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-exit "exit" ((rc i32)) -> void)
+  (extern-c c-puts "puts" ((text c-str)) -> i32)
+  (extern-c host-get "ab_ctx_get" () -> i64)
+  (extern-c host-set "ab_ctx_set" ((p i64)) -> i64)
+  (extern-c plugin-create "adsp_clap_plugin_create"
+    ((vt c-ptr) (desc c-ptr) (clap-desc c-ptr) (host c-ptr) (quiesce-ns u64)) -> c-ptr)
+  (extern-c set-param "adsp_clap_set_param_offthread" ((p c-ptr) (id u32) (v f64)) -> i32)
+  (extern-c active "adsp_clap_get_active_voice_mask" ((p c-ptr)) -> u64)
+  (extern-c pending "adsp_clap_get_pending_note_off_mask" ((p c-ptr)) -> u64)
+)

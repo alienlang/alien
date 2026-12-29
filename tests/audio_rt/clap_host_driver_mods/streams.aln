@@ -1,0 +1,89 @@
+;;; tests/audio_rt/clap_host_driver_mods/streams.aln -- State streams and save-load cases for the CLAP host driver.
+
+(module clap_host_driver_mods.streams
+  (export flush-and-save load-and-reset)
+  (import clap_host_driver_mods.ffi)
+  (import clap_host_driver_mods.kernel :only (k-sets put32 get32 chk close?))
+  (import clap_host_driver_mods.describe :only (clear! make))
+  (import clap_host_driver_mods.host_calls :only (extension flush save load reset value? set? events list-of param-ev note-ev activate destroy))
+
+  ;; ---- State streams ----
+  ;; A stream that moves at most `step` bytes per call, or reports `step` itself when that isn't positive. The
+  ;; CLAP struct is at 0, then size at 16, position at 24, step at 32, calls at 40 and up to 256 bytes at 64.
+  (def- transfer ((s int) (buf int) (size int) (saving bool)) -> int !ffi
+    (let ((step (ffi-read-i64 s 32)) (pos (ffi-read-i64 s 24)))
+      (put32 s 10 (fx+ (get32 s 10) 1))
+      (if (<= step 0)
+        step
+        (let* ((want (if (< size step) size step))
+               (room (- (if saving 256 (ffi-read-i64 s 16)) pos))
+               (n (if (> want room) room want)))
+          (if (> n 0) (if saving (ffi-memcpy (+ (+ s 64) pos) buf n) (ffi-memcpy buf (+ (+ s 64) pos) n)))
+          (ffi-write-i64 s 24 (+ pos n))
+          (if saving (ffi-write-i64 s 16 (+ pos n)))
+          n))))
+  (def- st-write ((os int) (buf int) (size int)) -> int !ffi (transfer os buf size t))
+  (def- st-read ((is int) (buf int) (size int)) -> int !ffi (transfer is buf size nil))
+
+  ;; An empty stream to save into, and one holding the first `size` bytes another stream saved.
+  (def- sink ((step i64)) -> int !ffi
+    (let ((s (c-calloc 1 320)))
+      (ffi-write-ptr s 0 s)
+      (ffi-write-ptr s 8 (ffi-callback st-write ((os c-ptr) (buf c-ptr) (size u64)) -> i64))
+      (ffi-write-i64 s 32 step)
+      s))
+  (def- source ((from int) (size i64) (step i64)) -> int !ffi
+    (let ((s (sink step)))
+      (ffi-write-ptr s 8 (ffi-callback st-read ((is c-ptr) (buf c-ptr) (size u64)) -> i64))
+      (ffi-memcpy (+ s 64) (+ from 64) 256)
+      (ffi-write-i64 s 16 size)
+      s))
+
+  ;; Saved record i holds this parameter.
+  (def- saved? ((s int) (i i64) (id i64) (v f64)) -> bool !ffi
+    (let ((r (+ s (fx+ 76 (fx* 12 i))))) (and (fx= (get32 r 0) id) (close? (ffi-read-f64 r 4) v))))
+
+  ;; Flush marks what it stored dirty and applies exactly those parameters. The note-off decodes to the id of a
+  ;; real parameter, but it isn't a parameter event. The state then saves through a stream
+  ;; that takes five bytes at a time, and every byte must land where it belongs, since a wrong offset step skips
+  ;; or repeats payload instead. A host that reports no progress, or an error, ends the call after one try.
+  (def flush-and-save ((h int)) -> int !ffi
+    (let* ((p (make h)) (pm (extension p "clap.params")) (state (extension p "clap.state")) (out (sink 5))
+           (stuck (sink 0)) (broken (sink -1)))
+      (chk (activate p 48000.0) "activate for state")
+      (clear! h)
+      (flush pm p (list-of (events (list (param-ev 0 300 8.0) (param-ev 0 999 1.0) (note-ev 1 -1 0 100 1.0)))))
+      (chk (and (fx= (get32 h (k-sets)) 1) (set? h 0 300 8.0)) "flush applies what it stored")
+      (chk (fx= (set-param p 100 0.625) 1) "change a parameter before saving")
+      (chk (save state p out) "save")
+      (chk (and (= (ffi-read-i64 out 16) 48) (fx> (get32 out 10) 8)) "saved size in short writes")
+      (chk (and (fx= (get32 (+ out 64) 1) 5) (fx= (get32 (+ out 64) 2) 3)) "saved version and count")
+      (chk (and (saved? out 0 100 0.625) (saved? out 1 200 -0.5) (saved? out 2 300 8.0)) "saved values")
+      (chk (and (not (save state p stuck)) (fx= (get32 stuck 10) 1)) "save to a stuck stream")
+      (chk (and (not (save state p broken)) (fx= (get32 broken 10) 1)) "save to a failing stream")
+      (destroy p)
+      out))
+
+  ;; Load the same bytes a few at a time into a fresh instance. The values arrive, and the dirty bits they carry
+  ;; make a bare flush apply them to the active slab. Truncated, stuck and wrong-version streams are refused.
+  (def load-and-reset ((h int) (out int)) -> i64 !ffi
+    (let* ((p (make h)) (pm (extension p "clap.params")) (state (extension p "clap.state"))
+           (in (source out 48 7)) (stuck (source out 48 0)) (old (source out 48 64)))
+      (chk (activate p 48000.0) "activate for load")
+      (chk (load state p in) "load")
+      (chk (and (= (ffi-read-i64 in 24) 48) (fx> (get32 in 10) 6)) "loaded in short reads")
+      (chk (and (value? pm p 100 0.625) (value? pm p 300 8.0)) "loaded values")
+      (clear! h)
+      (flush pm p 0)
+      (chk (fx= (get32 h (k-sets)) 3) "loaded slots are dirty")
+      (chk (and (set? h 0 100 0.625) (set? h 1 200 -0.5) (set? h 2 300 8.0)) "loaded slots applied")
+      (chk (not (load state p (source out 20 7))) "load a truncated stream")
+      (chk (and (not (load state p stuck)) (fx= (get32 stuck 10) 1)) "load from a stuck stream")
+      (put32 (+ old 64) 1 6)
+      (chk (not (load state p old)) "load another version")
+      ;; Reset zeroes the gates, then replays the shadow.
+      (clear! h)
+      (reset p)
+      (chk (and (fx= (get32 h (k-sets)) 11) (set? h 8 100 0.625)) "reset replays the shadow")
+      (destroy p)))
+)

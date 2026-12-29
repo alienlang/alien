@@ -1,0 +1,127 @@
+;;; tests/audio_rt/wasm_oracle_mods/runner.aln -- Case builder and Wasm32 oracle runner for wasm_oracle_test.aln.
+
+(module wasm_oracle_mods.runner
+  (export run-in-tmp)
+  (import sh :as sh)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt_ref_helpers :only (section-events))
+  (import audio_rt.sched :as sc)
+  (import audio_rt_lower_helpers :only (must-lower))
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.kernels_w2 :as kw2)
+  (import wasm_oracle_check :only (ses-raw ses-init ses-param ses-push ses-proc ses-check step-push scenario whole-and-split build-case-json run-cases))
+  (import audio_rt_oracle_programs :only (r1-sound-program xf-safe-program core-chain-program xf-fb-graph))
+  (import wasm_oracle_mods.signals :only (ev-param adv-signal clean-signal))
+  (import wasm_oracle_mods.ops_programs :only (ops-unfused-program))
+  (import wasm_oracle_mods.bank_kernels :only (whole-bank-program partial-multi-program ping-pong-program licm-hyg-program rd-nan-u-program rd-cur-o1-program const-o2-program))
+  (import wasm_oracle_mods.scenarios :only (gain-mix-scenarios biquad8-scenarios ops-u-scenarios partial-multi-scenarios two-blocks))
+
+  ;; Write one case: `p` emitted as shared and unshared Wasm plus the scenarios `f` builds for it.
+  (def- case-of ((tdir str) (name str) (p sc/Program) (f (fn (sc/Program) (list str)))) -> str !fs
+    (build-case-json tdir name p (funcall f p)))
+  ;; Run the whole Wasm audit suite as Wasm32 without tail calls on a 60 KB stack, as a browser page runs the audit. A walk
+  ;; that takes one frame per instruction passes every native run and overflows here.
+  (def- check-audit-stack ((root str) (tdir str)) -> i64 (!io !fs-ro !exec)
+    (if-some (node (sh/which "node"))
+      (let* ((out (sh/path-join tdir "wasm_audit_test.wasm"))
+             (built (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "wasm32-web" "-O1" "--wasm-strip" "--wasm-compact"
+                                       "--wasm-no-eh" "--wasm-no-tail-call" "--wasm-max-pages" "2048"
+                                       "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt")
+                                       "--file" (sh/path-join root "tests/audio_rt/compiler/wasm_audit_test.aln") "--out-obj" out) ""))
+             (js (cat "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
+                      "process.exit(Number(new WebAssembly.Instance(m,{}).exports.main()))"))
+             (ran (if (fx= (at built 0) 0) (sh/exec-cmd (list node "--stack-size=60" "-e" js out) "") built)))
+        (if (fx= (at ran 0) 0) 0
+          (error (cat "wasm_audit_test.aln as Wasm32 without tail calls: exit " (str (at ran 0)) "\n" (at ran 1) (at ran 2)))))
+      (progn (print "[SKIP] wasm_oracle_test (audit stack): node not found on PATH") 0)))
+  ;; Run all oracle verification inside temporary directory `tdir`.
+  (def run-in-tmp ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+    (check-audit-stack root tdir)
+    (run-cases "wasm_oracle_test" root tdir 36
+      (list
+        (case-of tdir "gain_mix" (must-lower (kw1/w1-gain-mix-graph nil)) gain-mix-scenarios)
+        (case-of tdir "biquad8" (must-lower (kw1/w1-biquad8-graph nil)) biquad8-scenarios)
+        ;; `svf16` W2, 4 x f32x4 SIMD128: adversarial inputs + param events + split vs unsplit.
+        (case-of tdir "svf16" (must-lower (kw1/w2-svf16-graph nil))
+          (lambda ((p sc/Program)) -> (list str)
+            (whole-and-split p "unsplit_simd128" "split_3_5_8_simd128" (list (adv-signal 16 1)) (list 3 5 8)
+              (ses-push p (list (ev-param 0 6 0.4) (ev-param 1 11 0.6)) (ses-init p)))))
+        ;; `delay`: adversarial inputs + fractional delay sweep + split vs unsplit.
+        (case-of tdir "delay" (must-lower (kw1/w1-delay-graph nil))
+          (lambda ((p sc/Program)) -> (list str)
+            (whole-and-split p "unsplit_delay" "split_2_7_5_6_delay"
+              (list (adv-signal 20 2) (adv-signal 20 5)) (list 2 7 5 6)
+              (->> (ses-init p) (ses-param p 0 3.25) (ses-param p 1 0.45)))))
+        ;; `core_chain`: all 5 remaining Wave 1 core nodes, split vs unsplit.
+        (case-of tdir "core_chain" (core-chain-program "adsp_core_chain_u" nil)
+          (lambda ((p sc/Program)) -> (list str)
+            (whole-and-split p "unsplit_core_chain" "split_1_6_9_core_chain" (list (adv-signal 16 0)) (list 1 6 9)
+              (ses-init p))))
+        (case-of tdir "ops_u" (ops-unfused-program) ops-u-scenarios)
+        ;; `whole_bank_u`: verifies whole-bank-only rejects partial 1-section group (-4) and accepts full 10-coeff group.
+        (case-of tdir "whole_bank_u" (whole-bank-program)
+          (lambda ((p sc/Program)) -> (list str)
+            (list
+              (scenario "whole_bank_only_policy"
+                (->> (ses-init p)
+                     (ses-raw (step-push 6 (section-events 0 0 2 (list 0.25 0.0 0.0 0.0 0.0)) -4))
+                     (ses-push p (section-events 0 0 3 (list 0.25 0.0 0.0 -0.2 0.1 0.75 0.0 0.0 0.1 0.05)))
+                     (ses-proc p (list (clean-signal 8 0)) 8) (ses-check p))))))
+        (case-of tdir "partial_multi_u" (partial-multi-program) partial-multi-scenarios)
+        ;; `synth64` W3, 64-voice independently addressable SIMD128 synth: per-voice gate & pitch automation + split vs unsplit.
+        (case-of tdir "synth64" (kw2/w3-synth64 nil)
+          (lambda ((p sc/Program)) -> (list str)
+            (whole-and-split p "unsplit_w3_synth64" "split_3_5_8_w3_synth64" nil (list 3 5 8)
+              (ses-push p (list (ev-param 128 4 0.4) (ev-param 64 7 0.0) (ev-param 1 10 0.02)) (ses-init p)))))
+        ;; `comp_lim` W6, stereo lookahead compressor + limiter, latency=32: adversarial NaN/Inf + split vs unsplit.
+        (case-of tdir "comp_lim" (kw2/w6-comp-lim nil)
+          (lambda ((p sc/Program)) -> (list str)
+            (whole-and-split p "unsplit_w6_comp_lim" "split_7_17_24_w6_comp_lim"
+              (list (adv-signal 48 0) (adv-signal 48 6)) (list 7 17 24)
+              (ses-push p (list (ev-param 0 8 0.2) (ev-param 5 20 0.85)) (ses-init p)))))
+        ;; `xf_fb_loop`: live crossfade + pending coalescing inside a delayed feedback cycle, split vs unsplit.
+        (case-of tdir "xf_fb_loop" (must-lower (xf-fb-graph nil 32 0.0 8 8))
+          (lambda ((p sc/Program)) -> (list str)
+            (whole-and-split p "unsplit_xf_fb_loop" "split_6_9_7_10_xf_fb_loop" (list (clean-signal 32 1)) (list 6 9 7 10)
+              (->> (ses-init p)
+                   (ses-push p (section-events 0 0 4 (list 0.7 0.05 0.0 -0.2 0.05)))
+                   (ses-push p (section-events 0 0 7 (list 0.35 0.0 0.0 -0.1 0.0)))))))
+        ;; `ping_pong`: live delay-time modulation inside a cross-coupled fractional feedback loop.
+        (case-of tdir "ping_pong" (ping-pong-program)
+          (lambda ((p sc/Program)) -> (list str)
+            (whole-and-split p "unsplit_ping_pong" "split_5_8_11_ping_pong"
+              (list (clean-signal 24 0) (clean-signal 24 5)) (list 5 8 11)
+              (ses-push p (list (ev-param 0 7 4.25) (ev-param 3 13 0.4)) (ses-init p)))))
+        ;; `adsp_licm_hyg` with mid-block parameter update verifying unrolled LICM re-hoists per segment.
+        (case-of tdir "licm_hyg" (licm-hyg-program)
+          (lambda ((p sc/Program)) -> (list str)
+            (list (scenario "licm_hyg_unroll_seg"
+                    (->> (ses-init p) (ses-push p (list (ev-param 1 6 1.25)))
+                         (ses-proc p (list (clean-signal 16 2)) 16) (ses-check p))))))
+        ;; `r1_sound`: two 6-frame calls (12 frames total, wrapping cap=8 delay rings & checking `_adsp_sched`)
+        ;; across hostile `[qNaN, -0.0, +0.0, -Inf, +Inf, 0.5]` and `[-0.5, subnormal, +1.0, -1.0, 0.25, -0.25]`.
+        (case-of tdir "r1_sound" (r1-sound-program nil)
+          (lambda ((p sc/Program)) -> (list str)
+            (two-blocks p "r1_sound_hostile"
+              (list (fe/f32-of-bits 2143289344) (fe/f32-of-bits 2147483648) 0.0
+                    (fe/f32-of-bits 4286578688) (fe/f32-of-bits 2139095040) 0.5)
+              (list -0.5 (fe/f32-of-bits 1) 1.0 -1.0 0.25 -0.25))))
+        ;; `adsp_xf_safe`: trigger bank swap A(2^-100)->B(0.0) at frame 2 (`fade_len=2`), verify frames 0..5.
+        (case-of tdir "xf_safe" (xf-safe-program nil)
+          (lambda ((p sc/Program)) -> (list str)
+            (list (scenario "xf_safe_flush_2_neg101"
+                    (->> (ses-init p) (ses-push p (section-events 0 0 2 (list 0.0)))
+                         (ses-proc p (list (list 0.0 0.0 0.0 0.0 0.0 0.0)) 6) (ses-check p))))))
+        ;; `adsp_rd_nan_u`: 2 blocks (8 frames) so block 0 writes `0x7fc01234` and block 1 drains canonical `0x7fc00000`.
+        (case-of tdir "rd_nan_u" (rd-nan-u-program)
+          (lambda ((p sc/Program)) -> (list str)
+            (two-blocks p "rd_nan_canonical" (list 0.25 0.5 0.75 1.0) (list -0.25 -0.5 -0.75 -1.0))))
+        ;; `adsp_rd_cur_o1`: 2 blocks (8 frames) checking `out 1` = `[1, 0, 0, 0]` per block.
+        (case-of tdir "rd_cur_o1" (rd-cur-o1-program)
+          (lambda ((p sc/Program)) -> (list str)
+            (two-blocks p "rd_cur_out1_pulse" (list 0.1 0.2 0.3 0.4) (list 0.5 0.6 0.7 0.8))))
+        ;; `adsp_const_o2`: 2 blocks (8 frames), first sets flag=1, second drains `1.0`.
+        (case-of tdir "const_o2" (const-o2-program)
+          (lambda ((p sc/Program)) -> (list str)
+            (two-blocks p "const_o2_unused_port1" (list 0.25 0.0 0.0 0.0) (list -0.25 0.0 0.0 0.0)))))))
+)

@@ -1,0 +1,150 @@
+;;; tests/audio_rt/clap_host_driver_mods/kernel.aln -- Recorded state and fake kernel for the CLAP host driver.
+
+(module clap_host_driver_mods.kernel
+  (export k-in k-out k-max k-ring k-pos k-no-groups k-error k-refuse k-sets k-pushes k-calls k-inits k-chunks k-init-error k-slabs k-overlaps put32 get32 chk close? write-vtable)
+  (import clap_host_driver_mods.ffi)
+
+  ;; ---- Recorded state ----
+  ;; One block holds the kernel's shape and counters as 32-bit words, then the audio buffers' address at 96,
+  ;; chunk sizes at 128, the kernel vtable at 640, the plugin description at 800, parameter sets at 1024
+  ;; (id, value: 16 bytes each) and pushed events at 9216 (target, when, group size, value: 24 bytes each).
+  (def k-in () -> i64 0)
+  (def k-out () -> i64 1)
+  (def k-max () -> i64 2)
+  (def k-ring () -> i64 3)
+  (def k-pos () -> i64 4)
+  (def k-no-groups () -> i64 5)
+  (def k-error () -> i64 6)
+  (def k-refuse () -> i64 7)
+  (def k-sets () -> i64 8)
+  (def k-pushes () -> i64 9)
+  (def k-calls () -> i64 10)
+  (def k-inits () -> i64 11)
+  (def k-chunks () -> i64 12)
+  (def k-init-error () -> i64 13)
+  (def k-slabs () -> i64 14)
+  (def k-overlaps () -> i64 15)
+
+  ;; Aligned 32-bit words by index. Stores take the full unsigned range.
+  (def put32 ((p int) (i i64) (v i64)) -> i64 !ffi (progn (ffi-atomic-store-rel-u32! p (fx* i 4) v) 0))
+  (def get32 ((p int) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+
+  ;; Stop the whole run at the first check that fails, and name it.
+  (def chk ((ok bool) (what str)) -> i64 !ffi
+    (if ok 0 (progn (c-puts (cat "MISMATCH " what)) (c-exit 1) 1)))
+
+  ;; Equality for parameter values that went through a clamp or a division.
+  (def close? ((a f64) (b f64)) -> bool
+    (let ((d (f64- a b))) (and (f64< d 1e-12) (f64< -1e-12 d))))
+
+  ;; ---- The kernel the adapter drives ----
+  (def- k-abi () -> i64 1)
+  (def- k-hash () -> int 7)
+  (def- k-slab () -> i64 4096)
+  (def- k-latency () -> i64 0)
+  (def- k-max-frames () -> i64 !ffi (get32 (host-get) (k-max)))
+  (def- k-channels-in () -> i64 !ffi (get32 (host-get) (k-in)))
+  (def- k-channels-out () -> i64 !ffi (get32 (host-get) (k-out)))
+  (def- k-capacity () -> i64 !ffi (get32 (host-get) (k-ring)))
+  (def- k-prefault ((s int)) -> i64 0)
+  (def- k-position ((s int) (out int)) -> i64 !ffi (put32 out 0 (get32 (host-get) (k-pos))))
+  (def- k-bulk ((s int) (id i64) (data int) (n i64)) -> i64 0)
+  (def- k-interleaved ((s int) (in int) (out int) (frames i64)) -> i64 0)
+
+  ;; Add one to a counter and return its old value.
+  (def- bump! ((h int) (k i64)) -> i64 !ffi (let ((n (get32 h k))) (put32 h k (fx+ n 1)) n))
+
+  ;; Count slab starts, so a reset that skips the kernel shows, and fail them when a case asks for it.
+  (def- k-init ((s int) (rate i64)) -> i64 !ffi
+    (let ((h (host-get))) (bump! h (k-inits)) (fx- 0 (get32 h (k-init-error)))))
+
+  ;; Count slab sizings, so an activation refused too late shows.
+  (def- k-align () -> i64 !ffi (progn (bump! (host-get) (k-slabs)) 128))
+
+  ;; Record a direct parameter write.
+  (def- k-param-set ((s int) (id i64) (v f64)) -> i64 !ffi
+    (let ((h (host-get)))
+      (if (fx< (get32 h (k-sets)) 512)
+        (let ((p (+ h (fx+ 1024 (fx* 16 (bump! h (k-sets)))))))
+          (put32 p 0 id) (ffi-write-f64 p 8 v)))
+      0))
+
+  ;; Copy pushed events into the trace with the size of the group they came in.
+  (def- record-push ((h int) (evs int) (i i64) (n i64)) -> i64 !ffi
+    (if (or (fx= i n) (fx>= (get32 h (k-pushes)) 1024))
+      0
+      (let ((p (+ h (fx+ 9216 (fx* 24 (bump! h (k-pushes)))))) (e (+ evs (fx* 24 i))))
+        (put32 p 0 (get32 e 1)) (put32 p 1 (get32 e 2)) (put32 p 2 n) (ffi-write-f64 p 16 (ffi-read-f64 e 16))
+        (record-push h evs (fx+ i 1) n))))
+
+  ;; Accept a push, or refuse it the way the current case asks: always, for groups, or for one target alone.
+  (def- k-push ((s int) (evs int) (n i64)) -> i64 !ffi
+    (let ((h (host-get)))
+      (bump! h (k-calls))
+      (cond ((not (fx= (get32 h (k-error)) 0)) (fx- 0 (get32 h (k-error))))
+            ((and (fx= (get32 h (k-no-groups)) 1) (fx> n 1)) -2)
+            ((and (fx= n 1) (fx= (get32 evs 1) (get32 h (k-refuse)))) -3)
+            (t (record-push h evs 0 n)))))
+
+  ;; Channel c repeats its input (or the first one) plus c, or counts frames from 1000 * c without inputs.
+  (def- fill-channel ((src int) (dst int) (c i64) (base i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n)
+      0
+      (progn (ffi-write-f32 dst (fx* i 4) (if (= src 0) (f64 (fx+ base i)) (f64+ (ffi-read-f32 src (fx* i 4)) (f64 c))))
+             (fill-channel src dst c base (fx+ i 1) n))))
+
+  ;; Fill every output channel of one chunk.
+  (def- fill-channels ((h int) (ins int) (outs int) (c i64) (n i64)) -> i64 !ffi
+    (if (fx= c (get32 h (k-out)))
+      0
+      (let* ((ci (get32 h (k-in)))
+             (src (if (or (= ins 0) (fx= ci 0)) 0 (ffi-read-ptr ins (fx* 8 (if (fx< c ci) c 0))))))
+        (fill-channel src (ffi-read-ptr outs (fx* 8 c)) c (fx+ (fx* c 1000) (get32 h (k-pos))) 0 n)
+        (fill-channels h ins outs (fx+ c 1) n))))
+
+  ;; Count the channels in a list that share memory with the one at `x`, each `bytes` long.
+  (def- count-overlaps ((h int) (x int) (spans (list int)) (bytes i64)) -> i64 !ffi
+    (if (null spans)
+      0
+      (let ((d (- x (car spans))))
+        (if (and (< d bytes) (< (- 0 bytes) d)) (bump! h (k-overlaps)))
+        (count-overlaps h x (cdr spans) bytes))))
+
+  ;; Every channel the adapter hands over is its own block of frames, inputs and outputs alike.
+  (def- check-spans ((h int) (spans (list int)) (bytes i64)) -> i64 !ffi
+    (if (null spans) 0 (progn (count-overlaps h (car spans) (cdr spans) bytes) (check-spans h (cdr spans) bytes))))
+
+  ;; The first `n` channel pointers of an array, in front of `rest`.
+  (def- spans-of ((ps int) (n i64) (rest (list int))) -> (list int) !ffi
+    (if (fx= n 0) rest (spans-of ps (fx- n 1) (cons (ffi-read-ptr ps (fx* 8 (fx- n 1))) rest))))
+
+  ;; Record the chunk, render it and advance the kernel's position.
+  (def- k-process ((s int) (ins int) (outs int) (n i64)) -> i64 !ffi
+    (let ((h (host-get)))
+      (if (fx< (get32 h (k-chunks)) 128) (put32 (+ h 128) (bump! h (k-chunks)) n))
+      (check-spans h (spans-of ins (get32 h (k-in)) (spans-of outs (get32 h (k-out)) nil)) (fx* 4 (get32 h (k-max))))
+      (fill-channels h ins outs 0 n)
+      (put32 h (k-pos) (fx+ (get32 h (k-pos)) n))))
+
+  ;; The kernel vtable, in header order.
+  (def write-vtable ((vt int)) -> i64 !ffi
+    (ffi-write-ptr vt 0 (ffi-callback k-abi () -> u32))
+    (ffi-write-ptr vt 8 (ffi-callback k-hash () -> u64))
+    (ffi-write-ptr vt 16 (ffi-callback k-slab () -> u32))
+    (ffi-write-ptr vt 24 (ffi-callback k-align () -> u32))
+    (ffi-write-ptr vt 32 (ffi-callback k-max-frames () -> u32))
+    (ffi-write-ptr vt 40 (ffi-callback k-channels-in () -> u32))
+    (ffi-write-ptr vt 48 (ffi-callback k-channels-out () -> u32))
+    (ffi-write-ptr vt 56 (ffi-callback k-latency () -> u32))
+    (ffi-write-ptr vt 64 (ffi-callback k-capacity () -> u32))
+    (ffi-write-ptr vt 72 (ffi-callback k-init ((s c-ptr) (rate u32)) -> i32))
+    (ffi-write-ptr vt 80 (ffi-callback k-param-set ((s c-ptr) (id u32) (v f64)) -> i32))
+    (ffi-write-ptr vt 88 (ffi-callback k-bulk ((s c-ptr) (id u32) (data c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr vt 96 (ffi-callback k-bulk ((s c-ptr) (id u32) (data c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr vt 104 (ffi-callback k-prefault ((s c-ptr)) -> i32))
+    (ffi-write-ptr vt 112 (ffi-callback k-position ((s c-ptr) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 120 (ffi-callback k-push ((s c-ptr) (evs c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr vt 128 (ffi-callback k-process ((s c-ptr) (ins c-ptr) (outs c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr vt 136 (ffi-callback k-interleaved ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+    0)
+)

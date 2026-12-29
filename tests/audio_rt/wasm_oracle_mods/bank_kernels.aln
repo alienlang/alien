@@ -1,0 +1,119 @@
+;;; tests/audio_rt/wasm_oracle_mods/bank_kernels.aln -- Bank, ping-pong, LICM, and drain kernels for wasm_oracle_test.aln.
+
+(module wasm_oracle_mods.bank_kernels
+  (export whole-bank-program partial-multi-program ping-pong-program licm-hyg-program rd-nan-u-program rd-cur-o1-program const-o2-program)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt_lower_helpers :only (must-lower))
+  (import audio_rt_oracle_programs :only (ping-pong-graph licm-hyg-loop licm-hyg-build))
+  (import wasm_oracle_mods.ops_fp :only (fadd fmul iadd load-at store-at i32c f32-0))
+  (import wasm_oracle_mods.ops_programs :only (regions bank-regions))
+
+  ;; Build an unfused one-bank kernel of `n` coefficients that scales its input by `gain`, computed after `pre`.
+  ;; Bank `bank-name` accepts partial section groups when `partial` is set, up to `group-cap` events per batch.
+  (def- one-bank-program ((name str) (bank-name str) (n i64) (partial bool) (group-cap i64) (pre (list ir/Stmt)) (gain ir/Expr)
+                          (order (list i64)) (init (list f64))) -> sc/Program
+    (let* ((f32 (ir/TF32))
+           (body (append (cons (ir/SLet "x" f32 (ir/XIn 0)) pre)
+                         (list (ir/SLet "y" f32 (fmul f32 (ir/XVar "x") gain))
+                               (store-at f32 "st" 0 (f32-0 (ir/XVar "y")))
+                               (ir/SOut 0 (ir/XVar "y")))))
+           (k (ir/make-kernel name 32 1 1 (list 48000) 5 16 group-cap nil 8192
+                (append (bank-regions n) (regions (ir/KState) "n0" (ir/EF32) 2 (list "st")))
+                (list (ir/make-step "n0" (ir/SKFrame) 1 1 body))))
+           (bk (sc/make-bankspec 0 bank-name "ba" "bt" "bp" "bs" n 5 partial 100.0 0.001 t order init (list "st") 0 0)))
+      (sc/program-build k 0 nil nil (list bk) nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+  ;; A whole-bank-only (`partial-p = nil`) 2-section biquad kernel (10 coeffs, G = 12).
+  (def whole-bank-program () -> sc/Program
+    (one-bank-program "adsp_wb_u" "wb" 10 nil 12
+      (list (ir/SLet "c0" (ir/TF32) (load-at (ir/TF32) "ba" 0)) (ir/SLet "c5" (ir/TF32) (load-at (ir/TF32) "ba" 5)))
+      (fadd (ir/TF32) (ir/XVar "c0") (ir/XVar "c5"))
+      (list 0 1 2 3 4 5 6 7 8 9)
+      (list 1.0 0.0 0.0 0.0 0.0 0.5 0.0 0.0 0.0 0.0)))
+  ;; A 3-section partial bank kernel (15 coeffs, G = 16) testing multi-section partial groups
+  ;; (advancing `prev_end`) plus repeated-section and decreasing-section rejections (-4).
+  (def partial-multi-program () -> sc/Program
+    (one-bank-program "adsp_pm_u" "pm" 15 t 16
+      (list (ir/SLet "s" (ir/TF32) (fadd (ir/TF32) (load-at (ir/TF32) "ba" 0) (load-at (ir/TF32) "ba" 10))))
+      (ir/XVar "s")
+      (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14)
+      (list 1.0 0.0 0.0 0.0 0.0 0.5 0.0 0.0 0.0 0.0 0.25 0.0 0.0 0.0 0.0)))
+  ;; Scenario 12 (`ping_pong`): cross-coupled stereo fractional feedback delay loop.
+  (def ping-pong-program () -> sc/Program
+    (let* ((ps (list (gr/make-gparam 0 "dl" 1.0 16.0 2.5 0.0)
+                     (gr/make-gparam 1 "dr" 1.0 16.0 3.25 0.0)
+                     (gr/make-gparam 2 "fb0" -0.9 0.9 0.0 1.0)
+                     (gr/make-gparam 3 "g" 0.0 2.0 0.6 0.0)))
+           )
+      (must-lower (ping-pong-graph ps))))
+  ;; LICM & hygienic unrolling regression program (`adsp_licm_hyg`): exercises:
+  ;;   - genuine fresh-prefix collision (`%l_0` already present at top level -> `fresh-prefix` bumps to `%l__`),
+  ;;   - genuine segment-hoisted `KParam` load (`%l_0 = pr[1]`) whose value changes at a mid-block `EV-PARAM` event,
+  ;;   - outer `u0_0_x` collision with unrolled `SFor` binding `x`, `SIf` branch binding `a` vs outer `t_a`,
+  ;;   - BOTH `then` (`i == 0`) and `else` (`i == 1`) arms live-executed and accumulated into `outv`,
+  ;;   - AND `i32` index local `j` referenced via `IVar` inside `(IMask 1 (IVar "j"))`.
+  (def licm-hyg-program () -> sc/Program
+    (let* ((f32 (ir/TF32))
+           (regs (list (ir/make-region "pr" (ir/EF32) 2 16 (ir/KParam) "")))
+           (body (append (cons (ir/SLet "%l_0" f32 (ir/XLoad f32 "pr" (ir/IConst 1)))
+                         (licm-hyg-loop 1 (ir/XFBin (ir/FAdd) f32 (ir/XVar "outv")
+                                          (ir/XFBin (ir/FAdd) f32 (ir/XVar "a") (ir/XVar "x")))))
+                         (list (ir/SOut 0 (ir/XFBin (ir/FAdd) f32
+                                    (ir/XFBin (ir/FAdd) f32 (ir/XVar "u0_0_x") (ir/XVar "%l_0"))
+                                    (ir/XVar "outv"))))))
+           (p (licm-hyg-build nil regs body)))
+      (if (null (sc/program-violations p)) p
+        (error (cat "licm-hyg-program invalid: " (car (sc/program-violations p)))))))
+  ;; One 4-frame block step and then one frame step of owner `owner` with `n-out` outputs, all wired to the program's
+  ;; `n-pub` outputs from port 0 up.
+  (def- block-frame-program ((name str) (owner str) (n-out i64) (n-pub i64) (regs (list ir/Region)) (blk (list ir/Stmt))
+                             (frame (list ir/Stmt))) -> sc/Program
+    (sc/program-build
+      (ir/make-kernel name 4 1 n-pub (list 48000) 4 4 4 nil 65536 regs
+        (list (ir/make-step owner (ir/SKBlock 4) 1 0 blk) (ir/make-step owner (ir/SKFrame) 0 n-out frame)))
+      4 nil nil nil nil (list (list (sc/WireIn 0)) nil)
+      (if (fx= n-pub 1) (list (sc/WireOut 1 0)) (list (sc/WireOut 1 0) (sc/WireOut 1 1))) nil nil nil))
+  ;; The regions of a 4-sample ring drain: its buffer and its cursor.
+  (def- drain-regions () -> (list ir/Region)
+    (append (regions (ir/KState) "rd" (ir/EF32) 4 (list "rd_buf")) (regions (ir/KState) "rd" (ir/EI32) 1 (list "rd_cur"))))
+  ;; Store `value` of block sample "i" into each ring slot and rewind the cursor.
+  (def- drain-fill ((value ir/Expr)) -> (list ir/Stmt)
+    (list (ir/SFor "i" 4 (list (ir/SStore (ir/TF32) "rd_buf" (ir/IVar "i") value))) (store-at (ir/TI32) "rd_cur" 0 (i32c 0))))
+  ;; Drain one sample to `out 0`, run `more`, and advance the cursor modulo 4.
+  (def- drain-frame ((more (list ir/Stmt))) -> (list ir/Stmt)
+    (let ((i32 (ir/TI32)))
+      (append (list (ir/SLet "ri" i32 (load-at i32 "rd_cur" 0))
+                    (ir/SOut 0 (ir/XLoad (ir/TF32) "rd_buf" (ir/IClamp 0 3 (ir/IVar "ri")))))
+              (append more
+                      (list (ir/SLet "rn" i32 (iadd i32 (ir/XVar "ri") (i32c 1)))
+                            (store-at i32 "rd_cur" 0
+                              (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (i32c 4)) (ir/XVar "rn") (i32c 0))))))))
+  ;; Ring-drain unguarded NaN regression (`adsp_rd_nan_u`): `SKBlock 4` writes non-canonical qNaN `0x7fc01234`
+  ;; into unguarded `KState` `rd_buf[0]`, and `SKFrame` drains `rd_buf[ri]` to `out 0`; Wasm must emit `0x7fc00000`.
+  (def rd-nan-u-program () -> sc/Program
+    (block-frame-program "adsp_rd_nan_u" "rd" 1 1 (drain-regions)
+      (drain-fill (ir/XSelect (ir/TF32) (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XIdx (ir/IVar "i")) (i32c 0))
+                    (ir/XF32 2143294004) (ir/XBlockIn 0 (ir/IVar "i"))))
+      (drain-frame nil)))
+  ;; Ring-drain cursor-dependent `out 1` regression (`adsp_rd_cur_o1`): `out 1` tests `rd_cur[0] == 0`,
+  ;; so frames 0..3 must emit `[1.0, 0.0, 0.0, 0.0]` rather than splatting `[1.0, 1.0, 1.0, 1.0]`.
+  (def rd-cur-o1-program () -> sc/Program
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+      (block-frame-program "adsp_rd_cur_o1" "rd" 2 2 (drain-regions)
+        (drain-fill (ir/XFUn (ir/FFlush) f32 (f32-0 (ir/XBlockIn 0 (ir/IVar "i")))))
+        (cons (ir/SLet "o1" f32 (ir/XSelect f32 (ir/XICmp (ir/IEqI) i32 (load-at i32 "rd_cur" 0) (i32c 0))
+                                  (ir/XF32 (fe/f32-bits 1.0)) (ir/XF32 0)))
+              (drain-frame (list (ir/SOut 1 (ir/XVar "o1"))))))))
+  ;; Multi-port `SKFrame` `const-out0` regression (`adsp_const_o2`): step 1 has `n-out = 2` (writing `SOut 0` & `SOut 1`),
+  ;; while only port 0 is wired to program `out 0`; Wasm must compile without crashing and match reference bit-exact.
+  (def const-o2-program () -> sc/Program
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+      (block-frame-program "adsp_const_o2" "co" 2 1 (regions (ir/KState) "co" (ir/EI32) 1 (list "st_flag"))
+        (list (store-at i32 "st_flag" 0
+                (ir/XSelect i32 (ir/XFCmp (ir/FLt) f32 (ir/XF32 0) (ir/XBlockIn 0 (ir/IConst 0))) (i32c 1) (i32c 0))))
+        (list (ir/SOut 0 (ir/XSelect f32 (ir/XICmp (ir/ILtS) i32 (i32c 0) (load-at i32 "st_flag" 0))
+                                     (ir/XF32 (fe/f32-bits 1.0)) (ir/XF32 0)))
+              (ir/SOut 1 (ir/XF32 (fe/f32-bits 0.5)))))))
+)
