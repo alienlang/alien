@@ -317,6 +317,7 @@
     (chk st4 (and (stale-status? (ring/shm-stale-handle))
                   (fx= (fxor (ring/FLAG-STOP-AWARE-WORKER) (ring/FLAG-STOP-AWARE-CLIENT))
                        (ring/FLAG-STOP-AWARE))
+                  (fx= (ring/shm-ring-default-cap) 4194304)
                   (fx= (ring/shm-ring-clamp-cap 0) (ring/shm-ring-default-cap))
                   (fx= (ring/shm-ring-clamp-cap 1) 65536)
                   (fx= (ring/shm-ring-clamp-cap 999999999) 33554432))

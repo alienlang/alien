@@ -1012,6 +1012,13 @@
                     (cu 'graph-launch (vec 501 101)) (dc 'event-record (vec 212 101 0) 1 0 0 nil)
                     (cu 'stream-sync (vec 101)) (pf 601 0 22 2 2863848987867729625 1)) "" -1 0)))
     (Run-checks b)))
+;; Add 512 live slots so a full 512-handle capture can name one stale handle.
+(def- add-many ((run Run) (h i64) (n i64)) -> Run
+  (if (fx>= n 512) run (add-many (add-slot run (fx+ 1000 h) (fx+ 16384 (fx* h 4096)) 0 8 t) (fx+ h 1) (fx+ n 1))))
+;; A vec of 512 handle ids with one unknown handle at the end.
+(def- handles-512-bad ((i i64) (acc vec)) -> vec
+  (if (= i 512) (vec-set acc 511 42424242) (handles-512-bad (+ i 1) (vec-set acc i (+ 1000 i)))))
+
 ;; Slice offsets are checked in bytes; partial aliases are rejected, not in-place.
 (def- slice-and-destinations () -> i64
   (let* ((b (base (bare) 0))
@@ -1024,7 +1031,8 @@
          (d (add-slot (add-slot b 13 12288 0 8 t) 14 12288 0 8 t))
          (d (verified d (c/capture-multi (start d "M6-duplicate-destinations-rejected" nil) 0 1 0 2 (vec 10 12) (vec 13 14)) "ERR_INVALID_ARG" 0 0))
          (d (add-slot d 16 0 0 0 t))
-         (d (verified d (c/capture-multi (start d "M6-513-tensors-rejected" nil) 0 1 0 513 (vec-make 513 16) (vec)) "ERR_INVALID_ARG" 0 0)))
+         (d (verified d (c/capture-multi (start d "M6-513-tensors-rejected" nil) 0 1 0 513 (vec-make 513 16) (vec)) "ERR_INVALID_ARG" 0 0))
+         (d (verified (add-many d 0 0) (c/capture-multi (start (add-many d 0 0) "M6-512-handles-one-stale" nil) 0 1 0 512 (handles-512-bad 0 (vec-make 512 0)) (vec)) "ERR_STALE_HANDLE" 0 0)))
     (+ (Run-checks a) (Run-checks d))))
 ;; As in C, a fork starts from the current stream. Abort joins every branch.
 (def- fork-gaps () -> i64
