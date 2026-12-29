@@ -11,6 +11,7 @@
 ;;; Per-job timeout defaults to 120s (override via MLM_SIZE_JOB_TIMEOUT_SECS in 1..3600).
 
 (import devtools.ml_mobile_metal :as shader)
+(import devtools.mlm_watchdog :as wd)
 (import devtools.mlm_wasm_build :as mwb)
 (import sh :as sh)
 (import str :as s)
@@ -74,32 +75,18 @@
 ;; Default per-job wall deadline in seconds (finite bound so hung jobs cannot stall forever).
 (def- default-job-timeout-secs () -> i64 120)
 
-;; Shell wrapper run under timeout/gtimeout: writes watchdog marker ($1) only when TERM/INT/HUP fires,
-;; runs cmd in its own pgrp (set -m), escalates TERM -> 2s grace -> KILL to the whole group, and reaps
-;; any lingering group members on exit.
-(def- pgrp-timeout-script () -> str
-  (cat "set -m; m=\"$1\"; shift; rm -f \"$m\"; p=\"\"; "
-       "trap ': > \"$m\"; if [ -n \"$p\" ]; then kill -TERM -- -\"$p\" 2>/dev/null || true; sleep 2; "
-       "kill -KILL -- -\"$p\" 2>/dev/null || true; fi; exit 124' TERM INT HUP; "
-       "\"$@\" & p=$!; wait \"$p\"; rc=$?; kill -KILL -- -\"$p\" 2>/dev/null || true; exit \"$rc\""))
-
-;; Wrap a command argv with timeout/gtimeout, watchdog marker file, and process-group SIGKILL escalation.
-(def- wrap-timed-argv ((tbin str) (tsecs i64) (marker str) (argv (list str))) -> (list str)
-  (cons tbin (cons "-k" (cons "5" (cons "--" (cons (str tsecs)
-    (cons "/bin/sh" (cons "-c" (cons (pgrp-timeout-script) (cons "--" (cons marker argv)))))))))))
-
 ;; Build a sh/run-parallel job spec inheriting parent env/cwd with a finite per-job deadline.
 (def- make-job ((id str) (argv (list str))) -> SrJob (vec id argv nil nil (default-job-timeout-secs)))
 
 ;; Stamp timeout wrapper + marker file across every job in a batch (returns wrapped-specs . marker-paths).
-(def- apply-job-timeout ((specs (list SrJob)) (tbin str) (tsecs i64) (tdir str) (idx i64)
+(def- apply-job-timeout ((specs (list SrJob)) (tbin str) (ss (? str)) (tsecs i64) (tdir str) (idx i64)
                          (acc (list SrJob)) (mks (list str))) -> (pair (list SrJob) (list str))
   (if (null specs)
     (cons (reverse acc) (reverse mks))
     (let* ((sp (car specs))
            (mk (cat tdir "/" (str idx) ".to"))
-           (wsp (vec (at sp 0) (wrap-timed-argv tbin tsecs mk (at sp 1)) (at sp 2) (at sp 3) (fx+ tsecs 6))))
-      (apply-job-timeout (cdr specs) tbin tsecs tdir (fx+ idx 1) (cons wsp acc) (cons mk mks)))))
+           (wsp (vec (at sp 0) (wd/wrap-argv tbin tsecs "/bin/sh" ss mk (at sp 1)) (at sp 2) (at sp 3) (fx+ tsecs 6))))
+      (apply-job-timeout (cdr specs) tbin ss tsecs tdir (fx+ idx 1) (cons wsp acc) (cons mk mks)))))
 
 ;; Strip per-job timeout deadlines when timeout/gtimeout is unavailable (so sh/run-parallel runs cleanly).
 (def- strip-job-timeout ((specs (list SrJob)) (acc (list SrJob))) -> (list SrJob)
@@ -157,7 +144,7 @@
         (let ((tr (xa-try (lambda () -> SrMap
                     (let* ((pair (if (null tbin)
                                    (cons (strip-job-timeout specs nil) nil)
-                                   (apply-job-timeout specs tbin tsecs tdir 0 nil nil)))
+                                   (apply-job-timeout specs tbin (sh/sys-which "setsid") tsecs tdir 0 nil nil)))
                            (run-specs (car pair))
                            (mks (cdr pair))
                            (raw (if (fx<= jobs 1)

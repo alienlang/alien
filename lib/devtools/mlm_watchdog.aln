@@ -1,0 +1,31 @@
+;;; Deadline for one ml_mobile build job: GNU timeout around a small POSIX shell watchdog that runs the job in a
+;;; process group of its own, so that a deadline or a finished job leaves no process of its group behind. A process that
+;;; starts a session of its own leaves the group and is not stopped.
+;;; The group comes from setsid when the host has one, because job control depends on the shell. The dash of Ubuntu 24.04
+;;; needs a terminal for set -m: in CI it prints "set: can't access tty; job control turned off" into the stderr of the
+;;; job and leaves the job in the group of the watchdog. Hosts without setsid (macOS) use set -m, but only once $- shows
+;;; that it took effect. The job does not start (exit 97) when neither works.
+
+(module devtools.mlm_watchdog
+  (export wrap-argv)
+
+  ;; Arguments: the path of setsid or "", a marker file that exists afterwards only if a signal ended the job, the command.
+  ;; TERM goes to the whole group first, then KILL after two seconds. The group is named -PID with no -- before it, since
+  ;; dash rejects that. Until setsid has run there is no such group, so the job itself is the fallback. set +m keeps an
+  ;; exported SHELLOPTS from making the job a group leader, for which setsid would fork, and stops job notices in stderr.
+  ;; The -- after setsid keeps a program name that begins with a dash from being read as an option.
+  (def- watchdog-sh () -> str
+    (cat "set +m; s=\"$1\"; m=\"$2\"; shift 2; rm -f \"$m\"; p=\"\"; "
+         "sig() { kill \"$1\" \"-$p\" 2>/dev/null || kill \"$1\" \"$p\" 2>/dev/null; }; "
+         "trap ': > \"$m\"; if [ -n \"$p\" ]; then sig -TERM; sleep 2; sig -KILL; fi; exit 124' TERM INT HUP; "
+         "if [ -n \"$s\" ]; then \"$s\" -- \"$@\" & p=$!; "
+         "else set -m 2>/dev/null; case \"$-\" in *m*) ;; "
+         "*) echo \"mlm_watchdog: no setsid, and this shell has no job control\" >&2; exit 97 ;; esac; "
+         "\"$@\" & p=$!; set +m; fi; "
+         "wait \"$p\"; rc=$?; kill -KILL \"-$p\" 2>/dev/null; exit \"$rc\""))
+
+  ;; The argv that runs argv for at most secs seconds under timeout (the path of timeout or gtimeout), or ends it and
+  ;; exits 124. shell is /bin/sh except in tests, setsid is nil on a host without one, and marker is as above.
+  (def wrap-argv ((timeout str) (secs i64) (shell str) (setsid (? str)) (marker str) (argv (list str))) -> (list str)
+    (append (list timeout "-k" "5" "--" (str secs) shell "-c" (watchdog-sh) "mlm-watchdog" (if (null setsid) "" setsid) marker)
+            argv)))
