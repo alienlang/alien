@@ -16,6 +16,7 @@
 
 (import result :as res)
 (import db.types :as dbt)
+(import db_mobile.validate :as v)
 (import db_mobile.proto :as pr)
 (import db_mobile.segment :as sg)
 (import db_mobile.engine :as en)
@@ -218,6 +219,25 @@
          (fx= (sg/logentry-replay-end-lsn (car logs)) 2) (fx= (sg/logentry-first-lsn (car (cdr logs))) 3)
          (fx/cases open-ok 2 (0 0) (3 0) (3 13) (3 -1)))))
 
+;; Pin a recovered cell row's widths and reject a row with all values missing.
+(def- reopened-widths-ok () -> bool
+  (let* ((w (solo-world (new-dev 11 nil 0) 1))
+         (written (world-x (done (write w t 1 1 0))))
+         (e (eng (must (open (must (ckpt written))))))
+         (tables (en/dbsnap-tables (en/engine-pub-snap e)))
+         (tbl (en/tablesnap-table (get tables 1)))
+         (empty (dbt/make-dbrow 1 (vec))))
+    (match (en/eng-get-row e 1 1)
+      ((res/Ok row)
+       (and (not (null row)) (fx= (v/row-encoded-size tbl row) 95)
+            (match (v/table-worst-row-bytes tbl) ((res/Ok n) (fx= n 157)) (_ nil))
+            ;; With no columns, only the 14-byte row header and 24-byte sync overhead remain.
+            (fx= (v/row-encoded-size tbl empty) 38)
+            (match (v/validate-row tbl empty)
+              ((res/Err e) (fx= (v/val-err-code e) 24))
+              (_ nil))))
+      (_ nil))))
+
 ;; Group g passes when nothing broke in at least `cuts` cuts.
 (def- group-ok ((s Sum) (cuts i64)) -> bool (and (equal (sum-why s) "") (fx>= (sum-cuts s) cuts)))
 
@@ -232,5 +252,6 @@
              (7 (and (copies-ok 1) (copies-ok 2)))
              (8 (reader-ok))
              (11 (and (rescue-ok) (rescue-trailing)))
+             (12 (reopened-widths-ok))
              (9 (group-ok (run-seeds 0 60 t 14 (make-sum 0 0 "")) 2200))
              (10 (group-ok (run-seeds 1000 1030 nil 14 (make-sum 0 0 "")) 1000))))
