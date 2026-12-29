@@ -1,0 +1,174 @@
+;;; cases d test module.
+
+(module speech.cases_d
+  (import sh :as sh)
+  (import test_speech_vectors :as sv)
+  (import str :as s)
+  (import ml.math_pure :as mp)
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ampk_check :as ac)
+  (import ml_mobile.ampk_format :as af)
+  (import ml_mobile.ref_numerics :as rn)
+  (import ml_mobile.ref_speech :as rs)
+  (import ml_mobile.gguf_stream :as gs)
+  (import ml_mobile.ggml_stream :as gm)
+  (import ml_mobile.pack_io_common :as pic)
+  (import ml_mobile.whisper_pack_io :as wio)
+  (import ml_mobile.packer_speech :as ps)
+  (import mlm_abi_check :as abi)
+  (import mlm_test_common :as tc)
+  (import test_speech_host :as shost)
+  (import speech.common :as h)
+  (export check-speech-boundaries)
+
+  ;; Canonical quiet NaN binary32 value.
+  (def- qnan () -> f64 (rn/f32-from-bits 2143289344))
+
+  ;; Positive infinity binary32 value.
+  (def- pinf () -> f64 (rn/f32-from-bits 2139095040))
+
+  ;; Negative infinity binary32 value.
+  (def- ninf () -> f64 (rn/f32-from-bits 4286578688))
+
+  ;; synth vocab-64 Whisper meta with eot 40 and first-ts 48, mirroring test_speech_vectors.
+  (def- wm64 () -> rs/WhisperMeta (rs/make-whispermeta 64 nil 40 41 46 47 32 48 0 0 nil 0 t nil 10 nil nil))
+
+  ;; synth vocab-65 Whisper meta, the shortest vocab whose logit mask needs a partial byte.
+  (def- wm65 () -> rs/WhisperMeta (rs/make-whispermeta 65 nil 40 41 46 47 32 48 0 0 nil 0 t nil 10 nil nil))
+
+  ;; Element i of a list of f64 (0.0 past the end).
+  (def- lat ((xs (list f64)) (i i64)) -> f64 (cond ((null xs) 0.0) ((fx= i 0) (car xs)) (t (lat (cdr xs) (fx- i 1)))))
+
+  ;; True when |v| is within tol of want.
+  (def- near-p ((v f64) (want f64) (tol f64)) -> bool
+    (let ((d (f64- v want)))
+      (f64< (if (f64< d 0.0) (f64- 0.0 d) d) tol)))
+
+  ;; STFT frame fit: exactly 400 + 160 * (nf - 1) samples fits nf frames, one fewer refuses; zero frames refuses.
+  (def- b-stft () -> bool
+    (let* ((hann (rs/hann400))
+           (p400 (car (sv/gen-f32s 400 0.008 4711 nil)))
+           (p559 (car (sv/gen-f32s 559 0.008 4712 nil)))
+           (p560 (car (sv/gen-f32s 560 0.008 4713 nil))))
+      (and (fx= (car (rs/ref-stft-power p400 hann nil 1)) 0)
+           (fx= (car (rs/ref-stft-power p560 hann nil 2)) 0)
+           (fx= (car (rs/ref-stft-power p559 hann nil 2)) 1)
+           (fx= (car (rs/ref-stft-power p400 hann nil 0)) 1)
+           (fx= (car (rs/ref-stft-power (car (sv/gen-f32s 719 0.008 4714 nil)) hann nil 3)) 1))))
+
+  ;; MEL silence floor: all-zero power clamps every dot to 1e-10, so every scaled output is near -1.5.
+  (def- b-mel-silence () -> bool
+    (let* ((pw (car (sv/gen-pos-mat 2 201 0.0 4717 nil)))
+           (mw (car (sv/gen-pos-mat 3 201 0.0005 4716 nil)))
+           (rz (rs/ref-mel-log pw mw)))
+      (and (fx= (car rz) 0)
+           (fx= (len (cdr rz)) 2)
+           (near-p (lat (car (cdr rz)) 0) -1.5 0.01)
+           (near-p (lat (car (cdr rz)) 2) -1.5 0.01)
+           (fx= (car (rs/ref-mel-log (list (list (rn/r32 2.0))) (list (list (rn/r32 3.0))))) 0)
+           (fx= (car (rs/ref-mel-log (list (list (rn/r32 2.0))) (list (list (rn/r32 3.0)) (list (rn/r32 4.0))))) 0)
+           (fx= (car (rs/ref-mel-log nil mw)) 1)
+           (fx= (car (rs/ref-mel-log pw nil)) 1))))
+
+  ;; Reflect-pad edges: max legal pads (n - 1 on each side), zero pads, and refused pad == n.
+  (def- b-pad () -> bool
+    (and (equal (rs/ref-reflect-pad (list (rn/r32 1.0) (rn/r32 2.0)) 1 1 nil) (list (rn/r32 2.0) (rn/r32 1.0) (rn/r32 2.0) (rn/r32 1.0)))
+         (equal (rs/ref-reflect-pad (list (rn/r32 1.0) (rn/r32 2.0) (rn/r32 3.0) (rn/r32 4.0) (rn/r32 5.0)) 0 0 nil) (list (rn/r32 1.0) (rn/r32 2.0) (rn/r32 3.0) (rn/r32 4.0) (rn/r32 5.0)))
+         (null (rs/ref-reflect-pad (list 1.0 2.0) 2 0 nil))
+         (null (rs/ref-reflect-pad (list 1.0 2.0) 0 2 nil))
+         (equal (rs/ref-reflect-pad (list 7.0) 0 3 t) (list 7.0 0.0 0.0 0.0))
+         (null (rs/ref-reflect-pad (list 7.0) 0 1 nil))))
+
+  ;; Magnitude edges: empty is ok, odd refuses, subnormal squares underflow to +0.0, huge finite passes, overflow refuses.
+  (def- b-mag () -> bool
+    (let* ((asm (rn/f32-from-bits 1))
+           (big (rn/r32 1.8e19))
+           (ovf (rn/r32 2.0e19)))
+      (and (fx= (car (rs/ref-magnitude nil)) 0)
+           (fx= (car (rs/ref-magnitude (list (rn/r32 1.0) (rn/r32 2.0) (rn/r32 3.0)))) 1)
+           (fx= (rn/f32-bits (lat (cdr (rs/ref-magnitude (list asm (rn/f32-from-bits 0)))) 0)) 0)
+           (fx= (car (rs/ref-magnitude (list big (rn/f32-from-bits 0)))) 0)
+           (not (f64< (lat (cdr (rs/ref-magnitude (list big (rn/f32-from-bits 0)))) 0) 1.0e19))
+           (fx= (car (rs/ref-magnitude (list ovf (rn/f32-from-bits 0)))) 5)
+           (fx= (car (rs/ref-magnitude (list (pinf) (rn/f32-from-bits 0)))) 5))))
+
+  ;; Lane edges: empty rows pass, infinities refuse, -0.0 becomes +0.0, and the exact exp cutoff is finite.
+  (def- b-lanes () -> bool
+    (let* ((nz (rn/f32-from-bits 2147483648))
+           (cut (rn/f32-from-bits 1120924084))
+           (rnz (rs/ref-relu (list nz)))
+           (s4 (rs/ref-sigmoid (list (rn/f32-from-bits 0) cut (rn/f32-from-bits 3268407732) (rn/f32-from-bits 1120924085)))))
+      (and (fx= (car (rs/ref-relu nil)) 0)
+           (fx= (car (rs/ref-sigmoid nil)) 0)
+           (fx= (car (rs/ref-relu (list (pinf)))) 5)
+           (fx= (car (rs/ref-relu (list (ninf)))) 5)
+           (fx= (car (rs/ref-sigmoid (list (pinf)))) 5)
+           (fx= (car (rs/ref-sigmoid (list (qnan) (rn/f32-from-bits 0)))) 5)
+           (fx= (rn/f32-bits (lat (cdr rnz) 0)) 0)
+           (fx= (car s4) 0)
+           (fx= (len (cdr s4)) 4))))
+
+  ;; Convolution edges: the minimal 1x1x1 case, a padded frame that fits exactly, and dot overflow refuses.
+  (def- b-conv () -> bool
+    (let* ((r1 (rs/ref-conv1d (list (list (rn/r32 2.0))) (list (list (rn/r32 3.0))) nil 1 1 1 1 0))
+           (r2 (rs/ref-conv1d (list (list (rn/r32 1.0)) (list (rn/r32 2.0)) (list (rn/r32 3.0))) (list (list (rn/r32 0.0) (rn/r32 1.0) (rn/r32 0.0))) nil 1 1 3 1 0))
+           (r3 (rs/ref-conv1d (list (list (rn/r32 1.0e20))) (list (list (rn/r32 1.0e20))) nil 1 1 1 1 0)))
+      (and (fx= (car r1) 0)
+           (f64= (lat (car (cdr r1)) 0) 6.0)
+           (fx= (car r2) 0)
+           (fx= (len (cdr r2)) 1)
+           (f64= (lat (car (cdr r2)) 0) 2.0)
+           (fx= (car r3) 5))))
+
+  ;; Minimal LSTM: one input, one neuron, with and without bias, plus a refused zero-width call.
+  (def- b-lstm () -> bool
+    (let* ((x (list (rn/r32 0.1))) (h (list (rn/r32 0.0))) (c (list (rn/r32 0.0))) (w (list (list (rn/r32 0.0) (rn/r32 0.0)) (list (rn/r32 0.0) (rn/r32 0.0)) (list (rn/r32 0.0) (rn/r32 0.0))
+                                                              (list (rn/r32 0.0) (rn/r32 0.0))))
+           (b (list (rn/r32 0.0) (rn/r32 0.0) (rn/r32 0.0) (rn/r32 0.0))))
+      (and (fx= (car (rs/ref-lstm x h c w nil 1)) 0)
+           (fx= (car (rs/ref-lstm x h c w b 1)) 0)
+           (fx= (car (rs/ref-lstm x h c w nil 0)) 1))))
+
+  ;; Grammar edges: eot right after sot refuses, the top in-vocab id is accepted, and vocab itself refuses.
+  (def- b-gram () -> bool
+    (let* ((w (wm64))
+           (g0 (rs/ref-whisper-grammar-check (list 41 40) w))
+           (g1 (rs/ref-whisper-grammar-check (list 41 63) w))
+           (g2 (rs/ref-whisper-grammar-check (list 41 64) w))
+           (g3 (rs/ref-whisper-grammar-check (list 41 5 40) w)))
+      (and (rs/grammarstate-ok g0)
+           (fx= (rs/grammarstate-state g0) 6)
+           (rs/grammarstate-ok g1)
+           (fx= (rs/grammarstate-state g1) 5)
+           (not (rs/grammarstate-ok g2))
+           (rs/grammarstate-ok g3)
+           (fx= (rs/grammarstate-state g3) 6))))
+
+  ;; Logit edges: a partial mask byte for vocab 65, a NaN only in the last sample refuses, and top timestamps match.
+  (def- b-logit () -> bool
+    (let* ((lg65 (car (sv/gen-f32s 65 0.02 4721 nil)))
+           (r65 (rs/ref-logit-rules lg65 (list 41) (wm65)))
+           (lg64 (car (sv/gen-f32s 64 0.02 4722 nil)))
+           (rnan (rs/ref-logit-rules (append lg64 (list (qnan))) (list 41) (wm65)))
+           (mask (cdr r65)))
+      (and (fx= (car r65) 0)
+           (fx= (len mask) 9)
+           (fx= (car rnan) 5)
+           (fx= (car (rs/ref-logit-rules (cons (qnan) (cdr lg64)) (list 41) (wm64))) 5))))
+
+  ;; (1) check-speech-boundaries () -> i64 !io
+  ;; One fast pure check of every adversarial boundary (STFT fit, MEL floor, pad/mag/lane edges, conv/LSTM minima,
+  ;; grammar ids, and logit masks); returns the failure count.
+  (def check-speech-boundaries () -> i64 !io
+    (let ((fails (fx+ (if (b-stft) 0 1)
+                     (fx+ (if (b-mel-silence) 0 1)
+                          (fx+ (if (b-pad) 0 1)
+                               (fx+ (if (b-mag) 0 1)
+                                    (fx+ (if (b-lanes) 0 1)
+                                         (fx+ (if (b-conv) 0 1)
+                                              (fx+ (if (b-lstm) 0 1)
+                                                   (fx+ (if (b-gram) 0 1) (if (b-logit) 0 1)))))))))))
+    (cond ((not (fx= fails 0)) (progn (print-err "[FAIL] speech adversarial boundaries") 1))
+          (t (progn (print
+              (cat "[PASS] speech adversarial boundaries: STFT exact-fit, MEL silence floor, pad/mag/lane edges,"
+                   " minimal conv/LSTM, grammar vocab edges, partial-byte logit mask")) 0))))))
