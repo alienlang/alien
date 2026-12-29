@@ -21,6 +21,7 @@
   (import audio_rt.a64_enc :as enc)
   (import audio_rt.a64_buf :as buf)
   (import audio_rt.emit_a64_expr :as ex)
+  (import audio_rt.emit_a64_vec :as vec)
   (import audio_rt.emit_a64_rt :as rt)
 
   ;; Byte offset of bank `bk`'s 4-word runtime quadruple `[hp, fading, prog, has_pending]` inside `_adsp_sched`.
@@ -46,7 +47,7 @@
   ;; Emit inline crossfade starter for bank `bk` from `src-off` (`stage` or `pending`). Uses stack slots `[sp + tmp-off .. tmp-off + 15]` to preserve warm-up loop counters across `emit-step-body`! Returns `(pair updated-buf updated-pool)`.
   (def- emit-start-xf ((b buf/A64Buf) (p sc/Program) (bk sc/BankSpec) (src-off i64)
                        (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
-                       (out-slot-map (map i64 i64)) (delay-idx-map (map str i64))
+                       (out-slot-map (map i64 i64)) (px vec/ProgIdx)
                        (lp ex/LocPool)) -> (pair buf/A64Buf ex/LocPool)
     (let* ((k (sc/program-kernel p))
            (sz (sc/bankspec-size bk))
@@ -77,8 +78,8 @@
                         (bj (buf/b-ldr-sp bi 0 1 tmp-off 16))
                         (bk1 (buf/buf-emit bj (enc/enc-add-reg 0 28 1 0)))
                         (bk2 (buf/buf-emit (buf/b-mov-u32 bk1 0 2 mask) (enc/enc-and-reg 0 28 28 2)))
-                        (ctx (ex/make-stepctx p eval-base loc-base out-base nil hoff hw 28 -1
-                                              (es/xf-region-remap bk) out-slot-map nil delay-idx-map))
+                        (ctx (ex/make-stepctx px eval-base loc-base out-base nil hoff hw 28 -1
+                                              (es/xf-region-remap bk) out-slot-map nil))
                         (rb (ex/emit-step-body bk2 ctx lp (map) (ir/step-body st)))
                         (bl (buf/b-ldr-sp (car rb) 0 0 (fx+ tmp-off 4) 16))
                         (bm (buf/b-str-sp (buf/buf-emit bl (enc/enc-add-imm 0 0 0 1 0)) 0 0 (fx+ tmp-off 4) 16)))
@@ -91,7 +92,7 @@
   ;; Emit bank-group apply dispatch cases (`w0 = bid`, `w1 = head_idx`, `w2 = n_mem`, `x19 = slab`). Returns `(pair updated-buf updated-pool)`.
   (def- emit-bank-grp-cases ((b buf/A64Buf) (p sc/Program) (bs (list sc/BankSpec))
                              (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
-                             (out-slot-map (map i64 i64)) (delay-idx-map (map str i64))
+                             (out-slot-map (map i64 i64)) (px vec/ProgIdx)
                              (lp ex/LocPool) (l-done i64)) -> (pair buf/A64Buf ex/LocPool)
     (if (null bs) (cons b lp)
       (let* ((bk (car bs))
@@ -155,7 +156,7 @@
                           (bb (buf/b-ldr-mem ba 0 3 19 (fx+ boff 4) 16))
                           (bc (buf/buf-cbnz bb 0 3 l-pnd))
                           (sr (emit-start-xf bc p bk soff eval-base loc-base out-base tmp-off
-                                             out-slot-map delay-idx-map lp))
+                                             out-slot-map px lp))
                           (bd (buf/buf-def-lbl (buf/buf-b (car sr) l-done) l-pnd))
                           (be (copy-slab-const bd soff poff (fx* sz 4)))
                           (bf (buf/b-str-mem (buf/b-mov-u32 be 0 10 1) 0 10 19 (fx+ boff 12) 16)))
@@ -165,16 +166,16 @@
              (b39 (buf/buf-b (rt/emit-bump-stat (buf/b-mov-u32 b38 1 11 1) p 19 3 11) l-done))
              (b40 (buf/buf-def-lbl b39 l-next)))
         (emit-bank-grp-cases b40 p (cdr bs) eval-base loc-base out-base tmp-off
-                             out-slot-map delay-idx-map (cdr cp) l-done))))
+                             out-slot-map px (cdr cp) l-done))))
 
   ;; Emit inline bank-group application (`w0=bid`, `w1=head_idx`, `w2=n_mem`, `x19=slab`).
   (def emit-apply-bank-group-inline ((b buf/A64Buf) (p sc/Program)
                                      (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
-                                     (out-slot-map (map i64 i64)) (delay-idx-map (map str i64))
+                                     (out-slot-map (map i64 i64)) (px vec/ProgIdx)
                                      (lp ex/LocPool)) -> (pair buf/A64Buf ex/LocPool)
     (let* ((l-done-p (buf/buf-new-lbl b)) (l-done (car l-done-p)) (b1 (cdr l-done-p))
            (r (emit-bank-grp-cases b1 p (sc/program-banks p) eval-base loc-base out-base tmp-off
-                                   out-slot-map delay-idx-map lp l-done)))
+                                   out-slot-map px lp l-done)))
       (cons (buf/buf-def-lbl (car r) l-done) (cdr r))))
 
   ;; Clamp `w24` (`seg_len`) against every active crossfade's remaining frames (`fade_len - prog`).
@@ -224,13 +225,13 @@
   ;; Emit the per-frame crossfade history recording + optional target instance B + blend for step `si` owning bank `bk`. Runs immediately AFTER instance A's step body wrote its outputs to `a-slot .. a-slot + nout - 1`.
   (def emit-xf-frame-tail ((b buf/A64Buf) (p sc/Program) (bk sc/BankSpec) (st ir/Step) (ws (list sc/Wire))
                            (a-slot i64) (b-slot i64) (eval-base i64) (loc-base i64) (out-base i64)
-                           (out-slot-map (map i64 i64)) (delay-idx-map (map str i64))
+                           (out-slot-map (map i64 i64)) (px vec/ProgIdx)
                            (lp ex/LocPool)) -> (pair buf/A64Buf ex/LocPool)
     (let* ((boff (bank-rt-off p bk))
            (fl (sc/bankspec-fade-len bk))
            (hw (sc/bankspec-warm-hist bk))
            (nout (ir/step-outs st))
-           (ctx-in (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 a-slot (map) out-slot-map nil delay-idx-map))
+           (ctx-in (ex/make-stepctx px eval-base loc-base out-base ws -1 0 0 a-slot (map) out-slot-map nil))
            ;; 1. Always record inputs into `hist_state` if `hw > 0`
            (b1 (if (fx<= hw 0) b
                  (let* ((hoff (es/slab-off "emit_a64_xf" p (sc/bank-xf-hist-region bk)))
@@ -244,7 +245,7 @@
            ;; 2. If `fading != 0`: run instance B into `b-slot`, blend with `a-slot`, increment `prog`
            (l-sk-p (buf/buf-new-lbl b1)) (l-sk (car l-sk-p)) (b2 (cdr l-sk-p))
            (b3 (buf/buf-cbz (buf/b-ldr-mem b2 0 0 19 (fx+ boff 4) 16) 0 0 l-sk))
-           (ctx-b (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 b-slot (es/xf-region-remap bk) out-slot-map nil delay-idx-map))
+           (ctx-b (ex/make-stepctx px eval-base loc-base out-base ws -1 0 0 b-slot (es/xf-region-remap bk) out-slot-map nil))
            (rb (ex/emit-step-body b3 ctx-b lp (map) (ir/step-body st)))
            ;; Load `w0 = prog`, check `prog + 1 >= fl` (exact final-frame handoff vs linear blend)
            (b4 (buf/b-ldr-mem (car rb) 0 0 19 (fx+ boff 8) 16))
@@ -267,14 +268,14 @@
   ;; Emit Phase 2 crossfade retirement and pending-bank activation BEFORE periodic steps.
   (def emit-phase2-xf ((b buf/A64Buf) (p sc/Program) (bs (list sc/BankSpec))
                        (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
-                       (out-slot-map (map i64 i64)) (delay-idx-map (map str i64))
+                       (out-slot-map (map i64 i64)) (px vec/ProgIdx)
                        (lp ex/LocPool)) -> (pair buf/A64Buf ex/LocPool)
     (if (null bs)
       (cons b lp)
       (let* ((bk (car bs))
              (fl (sc/bankspec-fade-len bk)))
         (if (fx<= fl 0)
-          (emit-phase2-xf b p (cdr bs) eval-base loc-base out-base tmp-off out-slot-map delay-idx-map lp)
+          (emit-phase2-xf b p (cdr bs) eval-base loc-base out-base tmp-off out-slot-map px lp)
           (let* ((sz (sc/bankspec-size bk))
                  (aoff (es/slab-off "emit_a64_xf" p (sc/bankspec-active bk)))
                  (toff (es/slab-off "emit_a64_xf" p (sc/bankspec-target bk)))
@@ -305,6 +306,6 @@
                  (b11 (buf/b-str-mem b10 0 (enc/REG-ZR) 19 (fx+ boff 12) 16))
                  (b12 (buf/buf-cbz (buf/b-ldr-sp b11 0 0 (fx+ tmp-off 8) 16) 0 0 l-sk))
                  (sr (emit-start-xf b12 p bk poff eval-base loc-base out-base tmp-off
-                                    out-slot-map delay-idx-map lp)))
+                                    out-slot-map px lp)))
             (emit-phase2-xf (buf/buf-def-lbl (car sr) l-sk) p (cdr bs) eval-base loc-base out-base tmp-off
-                            out-slot-map delay-idx-map (cdr sr))))))))
+                            out-slot-map px (cdr sr))))))))

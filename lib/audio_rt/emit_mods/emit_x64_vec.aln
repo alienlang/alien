@@ -29,6 +29,7 @@
   (import audio_rt.x64_regalloc :as ra)
   (import audio_rt.regalloc_common :as rc)
   (import audio_rt.emit_x64_expr :as ex)
+  (import audio_rt.emit_x64_fold :as fold)
   (import audio_rt.emit_x64_rt :as rt)
 
   ;; ---- Contiguous `4 * vn + c` -> `8 * vn + c` YMM Widening Analysis ----
@@ -1147,13 +1148,13 @@
   ;; Emit complete x86-64 AVX2/FMA 0-ULP cascade-stage interchanged segment (steady state + optional hist capture).
   (def emit-x64-cas-seg ((b enc/X64Buf) (p sc/Program) (plan opt/CascadePlan)
                          (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
-                         (out-map (map i64 i64)) (dmap (map str i64)) (lp ex/LocPool)
+                         (out-map (map i64 i64)) (px fold/ProgIdx) (lp ex/LocPool)
                          (stride i64) (pin-p bool)) -> (pair enc/X64Buf ex/LocPool)
     (let* ((ci (ir/kernel-chans-in (sc/program-kernel p)))
            (chans (opt/cas-chans plan))
            (ctx-s (ex/stepctx-with-stride
                     (ex/stepctx-with-pin
-                      (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 0 (map) out-map nil dmap) pin-p)
+                      (ex/make-stepctx px eval-base loc-base out-base nil -1 0 0 0 (map) out-map nil) pin-p)
                     stride))
            (b1-p (ex/emit-stmts b ctx-s lp (map) (opt/cas-hoist plan))) (b1 (car b1-p)) (lp1 (car (cdr b1-p)))
            (henv (cdr (cdr b1-p)))

@@ -3,6 +3,8 @@
 ;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.4, 7.4, and 11). Pure (--caps none --strict-types).
 (module audio_rt.emit_a64_vec
   (export
+    ;; Name-indexed program facts
+    ProgIdx prog-idx progidx-prog progidx-delays progidx-kinfo idx-region idx-off
     ;; GPR-only eval-depth analysis
     stmts-gpr-eval-depth
     ;; Static `IExpr` interval bounds, `KConst` table range inference, and `pack4` fusion
@@ -11,10 +13,10 @@
     match-pack4-load
     ;; Mutation hygiene and loop-local CSE / constant-vector hoisting planners
     CseState make-csestate csestate-ib csestate-kregs csestate-ixc csestate-kvecs csestate-kranges
-    cse-new cse-drop-var-map cse-after-slet cse-for-enter cse-for-enter-map
+    cse-new cse-at cse-drop-var-map cse-after-slet cse-for-enter cse-for-enter-map
     emit-hoist-kconsts emit-hoist-kvecs emit-cache-iexprs
-    prune-ixc prune-ixc-tag
-    build-reg-info collect-for-cse collect-for-kvecs
+    prune-ixc prune-ixc-tag prune-ixc-var
+    collect-for-cse collect-for-kvecs
     ;; Bulk NEON readout fast path
     ReadoutChan RCRing RCConst BulkReadoutPlan
     try-bulk-readout bulk-readout-extra-loops emit-a64-bulk-readout emit-a64-bulk-periodic
@@ -31,6 +33,7 @@
   (import audio_rt.opt_licm :as opt)
   (import common_util :as _cu)
   (import audio_rt.eval :as ev)
+  (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
   (import audio_rt.a64_enc :as enc)
   (import audio_rt.a64_buf :as buf)
@@ -108,26 +111,18 @@
 
   ;; ---- Const-Table `[min, max]` Range Inference ----
 
-  ;; Sign-extend `v` as signed 32-bit or 16-bit integer matching `el`.
-  (def- norm-const-int ((el ir/Elem) (v int)) -> i64
-    (let* ((u (mod v 4294967296))
-           (u64 (if (fixnump u) u 0)))
-      (cond
-        ((equal el (ir/EI16))
-         (let ((w (fxand u64 65535)))
-           (if (fx>= w 32768) (fx- w 65536) w)))
-        ((fx>= u64 2147483648) (fx- u64 4294967296))
-        (t u64))))
+  ;; Low 32 bits of `v` as a signed integer.
+  (def- wrap-i32 ((v int)) -> i64
+    (let ((u (if (fixnump v) (fxand v 4294967295) (let ((m (mod v 4294967296))) (if (fixnump m) m 0)))))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
 
-  ;; Compute `(min . max)` over `ev/Val` list `vs` for integer element type `el`, or `nil` if non-int.
-  (def- vals-int-range ((el ir/Elem) (vs (list ev/Val)) (lo i64) (hi i64) (seen bool)) -> (? (pair i64 i64))
+  ;; Compute `(min . max)` over the `EI32` values `vs`, or `nil` when a value is not an integer or none was `seen`.
+  (def- vals-int-range ((vs (list ev/Val)) (lo i64) (hi i64) (seen bool)) -> (? (pair i64 i64))
     (if (null vs)
       (and seen (cons lo hi))
       (when-match (ev/VI v) (car vs)
-        (let* ((x (norm-const-int el v))
-               (l1 (if (or (not seen) (fx< x lo)) x lo))
-               (h1 (if (or (not seen) (fx> x hi)) x hi)))
-          (vals-int-range el (cdr vs) l1 h1 t)))))
+        (let ((x (wrap-i32 v)))
+          (vals-int-range (cdr vs) (if (and seen (fx>= x lo)) lo x) (if (and seen (fx<= x hi)) hi x) t)))))
 
   ;; Find `ConstInit` for region `rn` in `cs`, or `nil`.
   (def- find-const-init ((cs (list sc/ConstInit)) (rn str)) -> (? sc/ConstInit)
@@ -147,7 +142,7 @@
           (let ((acc1
                   (if-some (ci (find-const-init cs rn))
                     (let ((vs (sc/constinit-values ci)))
-                      (if-some (rg (vals-int-range el vs 0 0 nil))
+                      (if-some (rg (vals-int-range vs 0 0 nil))
                         (let* ((has-z (fx< (len vs) (ir/region-count r)))
                                (lo (if (and has-z (fx> (car rg) 0)) 0 (car rg)))
                                (hi (if (and has-z (fx< (cdr rg) 0)) 0 (cdr rg))))
@@ -160,6 +155,46 @@
   ;; Build `region-name -> (min . max)` map for all `KConst` `EI32` tables in `p`.
   (def build-const-ranges ((p sc/Program)) -> (map str (pair i64 i64))
     (build-const-ranges-loop (ir/kernel-regions (sc/program-kernel p)) (sc/program-consts p) (map)))
+
+  ;; ---- Name-Indexed Program Facts ----
+
+  ;; Slab region `reg` and its placed byte offset, or `-1` when the layout does not place it.
+  (struct RegionSlot (reg ir/Region) (off i64))
+
+  ;; Name-indexed facts of one program, built once per `process` body: delay-line indices, regions with their offsets,
+  ;; `KConst` integer table ranges, and the `(is-const . count)` region metadata of the CSE scan.
+  (struct ProgIdx
+    (prog sc/Program)
+    (delays (map str i64))
+    (regions (map str RegionSlot))
+    (kranges (map str (pair i64 i64)))
+    (kinfo (map str (pair bool i64))))
+
+  ;; Byte offset of every placed region of `ps` by name.
+  (def- index-offsets ((ps (list lay/Placed)) (acc (map str i64))) -> (map str i64)
+    (if (null ps) acc
+      (index-offsets (cdr ps) (map-put acc (ir/region-name (lay/placed-region (car ps))) (lay/placed-offset (car ps))))))
+
+  ;; Every region of `rs` by name with its offset from `offs`.
+  (def- index-regions ((rs (list ir/Region)) (offs (map str i64)) (acc (map str RegionSlot))) -> (map str RegionSlot)
+    (if (null rs) acc
+      (let ((nm (ir/region-name (car rs))))
+        (index-regions (cdr rs) offs (map-put acc nm (make-RegionSlot (car rs) (or (map-get offs nm) -1)))))))
+
+  ;; Index `p`. Region names are unique in a checked program.
+  (def prog-idx ((p sc/Program)) -> ProgIdx
+    (let ((rs (ir/kernel-regions (sc/program-kernel p))))
+      (make-ProgIdx p (es/build-delay-map (sc/program-delays p) 0 (map))
+                    (index-regions rs (index-offsets (lay/layout-placed (sc/program-layout p)) (map)) (map))
+                    (build-const-ranges p) (es/build-reg-info rs (map)))))
+
+  ;; The region of `ix` with this name, or `nil`.
+  (def idx-region ((ix ProgIdx) (rn str)) -> (? ir/Region)
+    (when-some (s (map-get (ProgIdx-regions ix) rn)) (RegionSlot-reg s)))
+
+  ;; Slab offset of the region of `ix` with this name, or `-1` when there is none.
+  (def idx-off ((ix ProgIdx) (rn str)) -> i64
+    (if-some (s (map-get (ProgIdx-regions ix) rn)) (RegionSlot-off s) -1))
 
   ;; ---- Static `IExpr` Interval Bounds, `IClamp` Elimination & 4-Lane `pack4` Fusion ----
 
@@ -410,8 +445,15 @@
   (def cse-new ((p sc/Program)) -> CseState
     (make-CseState (map) (map) (map) (map) (build-const-ranges p)))
 
+  ;; `cse-new` for the indexed program `px`.
+  (def cse-at ((px ProgIdx)) -> CseState (make-CseState (map) (map) (map) (map) (ProgIdx-kranges px)))
+
   ;; Drop all `ixc` entries mentioning `tag` via unordered `map-fold` (O(|ixc|), zero sort).
   (def prune-ixc-tag ((ixc (map str i64)) (tag str)) -> (map str i64) (ec/prune-ixc-tag ixc tag))
+
+  ;; Drop all `ixc` entries mentioning variable `nm`.
+  (def prune-ixc-var ((ixc (map str i64)) (nm str)) -> (map str i64)
+    (if (fx= (len ixc) 0) ixc (prune-ixc-tag ixc (iexpr-var-tok nm))))
 
   ;; Drop variables in mutation map `wm` from `ib` and `ixc` via unordered `map-fold` (O(min(|ib|,|wm|)+|ixc|), zero sorts).
   (def cse-drop-var-map ((cs CseState) (wm (map str bool))) -> CseState
@@ -434,8 +476,8 @@
   (def cse-after-slet ((cs CseState) (nm str) (ty ir/Ty) (e ir/Expr)) -> CseState
     (let* ((ib (CseState-ib cs))
            (kr (CseState-kranges cs))
-           (ixc1 (prune-ixc-tag (CseState-ixc cs) (iexpr-var-tok nm)))
-           (bd (and (equal ty (ir/TI32))
+           (ixc1 (prune-ixc-var (CseState-ixc cs) nm))
+           (bd (and (if-match (ir/TI32) ty t nil)
                     (match e
                       ((ir/XInt _ c) (and (fixnump c) (es/fits-i32-p c) (cons c c)))
                       ((ir/XIdx ix) (iexpr-bounds ib ix))
@@ -534,10 +576,6 @@
 
   ;; Canonical injective structural string key for `IExpr` CSE lookup.
   (def iexpr-key ((ix ir/IExpr)) -> str (es/iexpr-key ix))
-
-  ;; Build `region-name -> (is-const . count)` metadata map for CSE scanning.
-  (def build-reg-info ((rs (list ir/Region)) (acc (map str (pair bool i64)))) -> (map str (pair bool i64))
-    (es/build-reg-info rs acc))
 
   ;; Simplify `IExpr` by folding constant arithmetic, constant `IVar` bounds (`lo == hi`), and in-bounds `IClamp`.
   (def simplify-iexpr ((ib (map str (pair i64 i64))) (ix ir/IExpr)) -> ir/IExpr
@@ -770,7 +808,7 @@
           (or (opt/bits-if-finite-p a)
               (when-match (ir/XVar nm) a (or (map-get bfin nm) nil))))))
 
-  ;; Match `FPmax ty (denan x hi) lo` when `lo <= hi` are finite non-NaN literals and `eq-ok` is pre-verified via O(1) `DTree-id`.
+  ;; Match `FPmax ty (denan x hi) lo` when `lo <= hi` are finite non-NaN literals and the caller has verified (`eq-ok`) that both bounds `hi` are bit-identical.
   (def match-clamp-hi-inner ((ty ir/Ty) (a ir/Expr) (hi ir/Expr) (eq-ok bool)) -> (? ir/Expr)
     (and eq-ok
          (when-some (hv (es/finite-float-lit ty hi))

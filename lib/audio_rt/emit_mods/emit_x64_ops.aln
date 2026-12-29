@@ -26,7 +26,7 @@
     pow2-sh iexpr-g0-safe-p emit-iadd32 expr-ty simple-leaf-p ivar-reg
     ix-nonneg-p emit-clamp-gpr
     reserved-ib-name-p fits-i32-p sum-ib-key iexpr-bounds expr-i32-bounds stmts-collect-ib simplify-iexpr iexpr-var-tok iexpr-key ix-peel-const match-pack4-load collect-for-cse
-    const-icmp-val stmts-has-for-p build-reg-info prune-ixc peel-sib-scale stmts-uses-xvar-p
+    const-icmp-val stmts-has-for-p prune-ixc peel-sib-scale stmts-uses-xvar-p
     ty-slot-bytes ty-vmov-kind emit-load-memsrc-w delay-after-c-p sched-free emit-hoist-kconsts filter-evict-regs
     expr-safe-in-p)
 
@@ -175,7 +175,7 @@
   ;; Emit float binary op with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-fbin-w ((b enc/X64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (wide-p bool)) -> enc/X64Buf
     (let* ((w (w32-p ty wide-p)) (pp (if w 0 (f-pp ty))) (opc (fbin-opc op))
-           (swap (or (equal op (ir/FPmin)) (equal op (ir/FPmax)))))
+           (swap (match op ((or (ir/FPmin) (ir/FPmax)) t) (_ nil))))
       (vfp-rr w b pp opc dst (if swap rb ra) (if swap ra rb))))
 
   ;; Emit float binary op `op` (`ra`, `rb` -> `dst`).
@@ -930,10 +930,6 @@
 
   ;; Canonical structural string key for `IExpr` CSE lookup.
   (def iexpr-key ((ix ir/IExpr)) -> str (es/iexpr-key ix))
-
-  ;; Build `region-name -> (is-const . count)` metadata map for CSE scanning.
-  (def build-reg-info ((rs (list ir/Region)) (acc (map str (pair bool i64)))) -> (map str (pair bool i64))
-    (es/build-reg-info rs acc))
 
   ;; Simplify `IExpr` by folding constant arithmetic, constant `IVar` bounds (`lo == hi`), and in-bounds `IClamp`.
   (def simplify-iexpr ((ib (map str (pair i64 i64))) (ix ir/IExpr)) -> ir/IExpr

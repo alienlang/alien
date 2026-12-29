@@ -3,7 +3,8 @@
 ;;; Pure (--caps none --strict-types).
 (module audio_rt.emit_x64_fold
   (export
-    drop-rdi-ixc update-rdi-ixc expr-rdi-clean-p prune-ixc-tag
+    ProgIdx prog-idx progidx-prog progidx-delays progidx-consts progidx-kinfo idx-region idx-off
+    drop-rdi-ixc update-rdi-ixc update-rdi-ixc-at expr-rdi-clean-p prune-ixc-tag prune-ixc-var
     ib-prune-sums-for loop-exit-ib
     ib-prune-sums-idx ib-put-var-idx loop-exit-ib-idx drop-var-map-idx drop-one-var-idx
     drop-loop-wm-idx ctx-tracked-keys advance-slet-cse emit-sout-accum-ymm
@@ -24,7 +25,46 @@
   (import audio_rt.regalloc_common :as rc)
   (import audio_rt.opt_licm :as opt)
   (import audio_rt.emit_common :as ec)
+  (import audio_rt.emit_shared :as es)
   (import audio_rt.emit_x64_ops :as ops)
+
+  ;; Slab region `reg` and its placed byte offset, or `-1` when the layout does not place it.
+  (struct RegionSlot (reg ir/Region) (off i64))
+
+  ;; Name-indexed facts of one program, built once per `process` body: delay-line indices, regions with their offsets,
+  ;; `(min . max)` of each `KConst EI32` table, and the `(is-const . count)` region metadata of the CSE scan.
+  (struct ProgIdx
+    (prog sc/Program)
+    (delays (map str i64))
+    (regions (map str RegionSlot))
+    (consts (map str (pair i64 i64)))
+    (kinfo (map str (pair bool i64))))
+
+  ;; Byte offset of every placed region of `ps` by name.
+  (def- index-offsets ((ps (list lay/Placed)) (acc (map str i64))) -> (map str i64)
+    (if (null ps) acc
+      (index-offsets (cdr ps) (map-put acc (ir/region-name (lay/placed-region (car ps))) (lay/placed-offset (car ps))))))
+
+  ;; Every region of `rs` by name with its offset from `offs`.
+  (def- index-regions ((rs (list ir/Region)) (offs (map str i64)) (acc (map str RegionSlot))) -> (map str RegionSlot)
+    (if (null rs) acc
+      (let ((nm (ir/region-name (car rs))))
+        (index-regions (cdr rs) offs (map-put acc nm (make-RegionSlot (car rs) (or (map-get offs nm) -1)))))))
+
+  ;; Index `p`. Region names are unique in a checked program.
+  (def prog-idx ((p sc/Program)) -> ProgIdx
+    (let ((rs (ir/kernel-regions (sc/program-kernel p))))
+      (make-ProgIdx p (es/build-delay-map (sc/program-delays p) 0 (map))
+                    (index-regions rs (index-offsets (lay/layout-placed (sc/program-layout p)) (map)) (map))
+                    (build-kconst-i32-map p) (es/build-reg-info rs (map)))))
+
+  ;; The region of `ix` with this name, or `nil`.
+  (def idx-region ((ix ProgIdx) (rn str)) -> (? ir/Region)
+    (when-some (s (map-get (ProgIdx-regions ix) rn)) (RegionSlot-reg s)))
+
+  ;; Slab offset of the region of `ix` with this name, or `-1` when there is none.
+  (def idx-off ((ix ProgIdx) (rn str)) -> i64
+    (if-some (s (map-get (ProgIdx-regions ix) rn)) (RegionSlot-off s) -1))
 
   ;; Return `ixc` with any `RDI` (`7`) scratch-cache entry removed via unordered `map-fold` (O(|ixc|), zero sort).
   (def drop-rdi-ixc ((ixc (map str i64))) -> (map str i64)
@@ -35,6 +75,10 @@
 
   ;; Drop all `ixc` entries mentioning `tag` via unordered `map-fold` (`O(|ixc|)`, zero sort).
   (def prune-ixc-tag ((ixc (map str i64)) (tag str)) -> (map str i64) (ec/prune-ixc-tag ixc tag))
+
+  ;; Drop all `ixc` entries mentioning variable `nm`.
+  (def prune-ixc-var ((ixc (map str i64)) (nm str)) -> (map str i64)
+    (if (fx= (len ixc) 0) ixc (prune-ixc-tag ixc (ops/iexpr-var-tok nm))))
 
   ;; True when `ty` is a float vector type whose lane ops (`XSplat`/`XExtract`/`XInsert`/`XHadd`) stay in XMM/YMM.
   (def- fp-vec-ty-p ((ty ir/Ty)) -> bool
@@ -78,11 +122,10 @@
       (_ nil)))
 
   ;; Update `ixc` after a single `XLoad` or `SStore` on region `rn` with index `ix` and type `ty`.
-  (def- update-rdi-for-mem ((p sc/Program) (remap (map str str)) (env (map str ra/LocSlot)) (u32 (map str bool))
+  (def- update-rdi-for-mem ((px ProgIdx) (remap (map str str)) (env (map str ra/LocSlot)) (u32 (map str bool))
                             (ib (map str (pair i64 i64))) (ixc (map str i64)) (ymm-p bool)
                             (ty ir/Ty) (rn str) (ix ir/IExpr)) -> (map str i64)
-    (let* ((rnm (or (map-get remap rn) rn))
-           (r (ir/kernel-find-region (sc/program-kernel p) rnm)))
+    (let ((r (idx-region px (or (map-get remap rn) rn))))
       (if (null r)
         (drop-rdi-ixc ixc)
         (let* ((eb (ir/elem-bytes (ir/region-elem r)))
@@ -115,17 +158,23 @@
                          (map-put (drop-rdi-ixc ixc) key (enc/RDI))
                          (drop-rdi-ixc ixc)))))))))))))
 
-  ;; Update `RDI` scratch-register `IExpr` cache in `ixc` after emitting statement `st`.
+  ;; `update-rdi-ixc-at` for a caller without an index of `p`.
   (def update-rdi-ixc ((p sc/Program) (remap (map str str)) (env (map str ra/LocSlot)) (u32 (map str bool))
                        (ib (map str (pair i64 i64))) (ixc (map str i64)) (ymm-p bool)
                        (st ir/Stmt)) -> (map str i64)
+    (update-rdi-ixc-at (prog-idx p) remap env u32 ib ixc ymm-p st))
+
+  ;; Update `RDI` scratch-register `IExpr` cache in `ixc` after emitting statement `st`.
+  (def update-rdi-ixc-at ((px ProgIdx) (remap (map str str)) (env (map str ra/LocSlot)) (u32 (map str bool))
+                          (ib (map str (pair i64 i64))) (ixc (map str i64)) (ymm-p bool)
+                          (st ir/Stmt)) -> (map str i64)
     (match st
       ((ir/SLet _ ty e)
        (cond
          ((not (ir/ty-vreg-p ty)) (drop-rdi-ixc ixc))
          ((expr-rdi-clean-p env e) ixc)
          (t (if-some (ld (expr-single-fp-load env e))
-              (update-rdi-for-mem p remap env u32 ib ixc ymm-p (car ld) (car (cdr ld)) (cdr (cdr ld)))
+              (update-rdi-for-mem px remap env u32 ib ixc ymm-p (car ld) (car (cdr ld)) (cdr (cdr ld)))
               (drop-rdi-ixc ixc)))))
       ((ir/SSet nm e)
        (if-some (sl (map-get env nm))
@@ -133,12 +182,12 @@
            ((not (ir/ty-vreg-p (ra/LocSlot-ty sl))) (drop-rdi-ixc ixc))
            ((expr-rdi-clean-p env e) ixc)
            (t (if-some (ld (expr-single-fp-load env e))
-                (update-rdi-for-mem p remap env u32 ib ixc ymm-p (car ld) (car (cdr ld)) (cdr (cdr ld)))
+                (update-rdi-for-mem px remap env u32 ib ixc ymm-p (car ld) (car (cdr ld)) (cdr (cdr ld)))
                 (drop-rdi-ixc ixc))))
          (drop-rdi-ixc ixc)))
       ((ir/SStore ty rn ix v)
        (if (and (ir/ty-vreg-p ty) (expr-rdi-clean-p env v))
-         (update-rdi-for-mem p remap env u32 ib ixc ymm-p ty rn ix)
+         (update-rdi-for-mem px remap env u32 ib ixc ymm-p ty rn ix)
          (drop-rdi-ixc ixc)))
       (_ (drop-rdi-ixc ixc))))
 
@@ -272,18 +321,22 @@
   (def advance-slet-cse ((u32 (map str bool)) (ib (map str (pair i64 i64))) (sidx (map str (list str)))
                          (ixc (map str i64)) (ldelta (map str bool)) (kci (map str (pair i64 i64)))
                          (nn (map str bool)) (nm str) (ty ir/Ty) (e ir/Expr))
-      -> (pair (pair (map str bool) (map str (pair i64 i64)))
-               (pair (pair (map str (list str)) (map str i64)) (map str bool)))
-    (let* ((bd (and (equal ty (ir/TI32)) (or (ops/expr-i32-bounds ib e) (lookup-kconst-i32-bounds kci e))))
-           (fb (and (equal ty (ir/TF32)) (expr-f32-i32-bounds nn e)))
+    -> (pair (pair (map str bool) (map str (pair i64 i64)))
+             (pair (pair (map str (list str)) (map str i64)) (map str bool)))
+    (let* ((bd
+             (when-match (ir/TI32) ty
+               (or (ops/expr-i32-bounds ib e) (lookup-kconst-i32-bounds kci e))))
+           (fb (when-match (ir/TF32) ty (expr-f32-i32-bounds nn e)))
            (nn-u32 (and (not (null bd)) (fx>= (car bd) 0)))
            (u32n (if nn-u32 (map-put u32 nm t) (map-del u32 nm)))
            (res (ops/reserved-ib-name-p nm))
-           (ib-p-p (if res (cons ib sidx) (ib-prune-sums-idx ib sidx nm))) (ib-p (car ib-p-p)) (si-p (cdr ib-p-p))
+           (ib-p-p (if res (cons ib sidx) (ib-prune-sums-idx ib sidx nm)))
+           (ib-p (car ib-p-p))
+           (si-p (cdr ib-p-p))
            (ib0 (cond (res ib-p) ((not (null bd)) (map-put ib-p nm bd)) (t (map-del ib-p nm))))
            (ibn (cond (res ib0) ((not (null fb)) (map-put ib0 (cat "__fb_" nm) fb)) (t (map-del ib0 (cat "__fb_" nm)))))
            (ld1 (if (or nn-u32 (not (null bd)) (not (null fb))) (map-put ldelta nm t) ldelta))
-           (ixc1 (prune-ixc-tag ixc (ops/iexpr-var-tok nm))))
+           (ixc1 (prune-ixc-var ixc nm)))
       (cons (cons u32n ibn) (cons (cons si-p ixc1) ld1))))
 
   ;; Saved pre-`SLet` fact entry for O(1)-per-`SLet` block-exit rollback across nested `SIf` arms.
@@ -370,7 +423,7 @@
            (p (if (ops/reserved-ib-name-p nm) (cons ib sidx)
                 (let ((pr (ib-prune-sums-idx ib sidx nm)))
                   (cons (map-del (map-del (car pr) nm) (cat "__fb_" nm)) (cdr pr)))))
-           (ixc-1 (prune-ixc-tag ixc (ops/iexpr-var-tok nm))))
+           (ixc-1 (prune-ixc-var ixc nm)))
       (cons (cons u32-1 (car p)) (cons (cdr p) ixc-1))))
 
   ;; Drop all names in mutation map `wm` from `(u32, ib, sidx, ixc)` via `sidx` without scanning `ib`
@@ -616,7 +669,7 @@
              (when-match (ir/IVar vn) sib-ix (or (map-get u32 vn) nil)) (cons ra0 sc)))))
 
   ;; Return direct VEX memory operand (`MSRip`, `MSDisp`, or `MSSib`) for `e` of float/vector type `ty`, or `MSNone`.
-  (def mem-src-of ((p sc/Program) (remap (map str str)) (loc-base i64) (stride i64)
+  (def mem-src-of ((px ProgIdx) (remap (map str str)) (loc-base i64) (stride i64)
                    (u32 (map str bool)) (ib (map str (pair i64 i64)))
                    (kregs (map str i64)) (ixc (map str i64)) (ymm-p bool)
                    (env (map str ra/LocSlot)) (e ir/Expr) (ty ir/Ty)) -> ops/MemSrc
@@ -645,10 +698,10 @@
         (if (not (equal lty ty))
           (ops/MSNone)
           (let* ((rnm (or (map-get remap rn) rn))
-                 (r (ir/kernel-find-region (sc/program-kernel p) rnm)))
-            (if (null r)
+                 (slot (map-get (ProgIdx-regions px) rnm)))
+            (if (null slot)
               (ops/MSNone)
-              (let* ((kd (ir/region-kind r))
+              (let* ((r (RegionSlot-reg slot)) (kd (ir/region-kind r))
                      (eb (ir/elem-bytes (ir/region-elem r)))
                      (is-const (ir/rkind-const-p kd))
                      (kreg (if is-const (or (map-get kregs (ir/region-name r)) -1) -1)))
@@ -661,11 +714,7 @@
                          (base-ix (car pp))
                          (c-bytes (fx* (cdr pp) eb))
                          (breg (if is-const kreg (enc/RBX)))
-                         (soff
-                           (if-some
-                             (pl (lay/layout-find (sc/program-layout p) rnm))
-                             (lay/placed-offset pl)
-                             0))
+                         (soff (if (fx>= (RegionSlot-off slot) 0) (RegionSlot-off slot) 0))
                          (disp (if is-const c-bytes (fx+ soff c-bytes))))
                     (if (null base-ix)
                       (ops/MSDisp breg disp)
@@ -675,7 +724,7 @@
       (_ (ops/MSNone))))
 
   ;; True when `e` is a statically non-NaN memory operand (safe to commute LHS/RHS in `FAdd`/`FMul`/`XFma`).
-  (def commutable-mem-p ((p sc/Program) (remap (map str str)) (env (map str ra/LocSlot))
+  (def commutable-mem-p ((px ProgIdx) (remap (map str str)) (env (map str ra/LocSlot))
                          (nn (map str bool)) (e ir/Expr)) -> bool
     (cond
       ((ops/expr-non-nan-p nn e) t)
@@ -686,8 +735,7 @@
               (and (not (ra/LocSlot-is-reg sl)) (fx< (ra/LocSlot-idx sl) 0))
               nil))
            ((ir/XLoad _ rn _)
-            (let* ((rnm (or (map-get remap rn) rn))
-                   (r (ir/kernel-find-region (sc/program-kernel p) rnm)))
+            (let ((r (idx-region px (or (map-get remap rn) rn))))
               (and (not (null r)) (equal (ir/region-kind r) (ir/KBank)))))
            (_ nil)))))
 
