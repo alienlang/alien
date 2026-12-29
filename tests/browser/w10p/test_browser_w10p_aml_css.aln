@@ -438,20 +438,21 @@
 (def- node-verify-script () -> str
   (cat (node-verify-wasm-script) (node-verify-web-script)))
 
+;; An explicitly supplied bundle must exist. Never hide a failed shared build by rebuilding it locally.
+(def- shared-bundle ((env (? str)) (local str)) -> str (!fs-ro !exec)
+  (cond
+    ((or (null env) (equal env "")) local)
+    ((sh/file-p env) env)
+    (t (error (cat "[FAIL] missing shared Wasm bundle: " env)))))
+
 ;; Run all Wave 10P checks inside `tmp`.
 (def- run-w10p ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((env-wasm (sh/getenv "ALIEN_MEDIA_WASM"))
-         (wasm-path (if (and env-wasm (not (equal env-wasm "")) (sh/file-p env-wasm))
-                      env-wasm
-                      (sh/path-join tmp "alien_browser_media.wasm")))
+         (wasm-path (shared-bundle env-wasm (sh/path-join tmp "alien_browser_media.wasm")))
          (env-full (sh/getenv "ALIEN_FULL_WASM"))
-         (full-path (if (and env-full (not (equal env-full "")) (sh/file-p env-full))
-                      env-full
-                      (sh/path-join tmp "alien_browser.wasm")))
+         (full-path (shared-bundle env-full (sh/path-join tmp "alien_browser.wasm")))
          (env-shell (sh/getenv "ALIEN_SHELL_WASM"))
-         (shell-path (if (and env-shell (not (equal env-shell "")) (sh/file-p env-shell))
-                       env-shell
-                       (sh/path-join tmp "alien_browser_shell.wasm")))
+         (shell-path (shared-bundle env-shell (sh/path-join tmp "alien_browser_shell.wasm")))
          (min-dir (sh/path-join tmp "min"))
          (script-path (sh/path-join tmp "verify_w10p.mjs"))
          (p 0)
@@ -462,7 +463,7 @@
                                            "--file" "examples/alien_browser/browser_wasm_media.aln"
                                            "--out-obj" wasm-path) "")))
                 (chk (fx= (at cr 0) 0) (cat "compile browser_wasm_media.aln failed: " (at cr 1) (at cr 2)) p))
-              p))
+              (chk (sh/file-p wasm-path) "shared alien_browser_media.wasm exists" p)))
          (p (if (equal full-path (sh/path-join tmp "alien_browser.wasm"))
               (let ((cr (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "-O1"
                                            "--wasm-strip" "--wasm-compact" "--gc-size" "4194304"
@@ -471,7 +472,7 @@
                                            "--file" "examples/alien_browser/browser_wasm.aln"
                                            "--out-obj" full-path) "")))
                 (chk (fx= (at cr 0) 0) (cat "compile browser_wasm.aln failed: " (at cr 1) (at cr 2)) p))
-              p))
+              (chk (sh/file-p full-path) "shared alien_browser.wasm exists" p)))
          (p (if (equal shell-path (sh/path-join tmp "alien_browser_shell.wasm"))
               (let ((cr (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "-O1"
                                            "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call"
@@ -479,7 +480,7 @@
                                            "--file" "examples/alien_browser/browser_wasm_shell.aln"
                                            "--out-obj" shell-path) "")))
                 (chk (fx= (at cr 0) 0) (cat "compile browser_wasm_shell.aln failed: " (at cr 1) (at cr 2)) p))
-              p))
+              (chk (sh/file-p shell-path) "shared alien_browser_shell.wasm exists" p)))
          (mr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
                                 "examples/alien_browser/web/minify_web_assets.aln" "--" min-dir) ""))
          (p (chk (fx= (at mr 0) 0) (cat "minify_web_assets.aln failed: " (at mr 1) (at mr 2)) p))
