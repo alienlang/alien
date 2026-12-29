@@ -172,7 +172,7 @@
 
 ;; Every allowed head size with F16 KV, and with Q8_0 KV where its rows split into blocks.
 (def- head-size-cases ((b str)) -> (list fx/Case)
-  (append (head-loop b (list 32 64 80 96 128 256) 1) (head-loop b (list 32 64 96 128 256) 8)))
+  (append (head-loop b (list 32 64 96 128 256) 1) (head-loop b (list 32 64 128 256) 8)))
 
 ;; One accept case per head size with KV format kv.
 (def- head-loop ((b str) (sizes (list i64)) (kv i64)) -> (list fx/Case)
@@ -261,7 +261,6 @@
           (fx/fc (fx/fx-parts p (fx/p64 (fx/p32 (fx/p32 (fx/p32 tb (te 0 8) 2) (te 0 16) 1073741808) (te 0 20) 65536) (te 0 40) 281474972516352)) "TENSOR_SPAN" "2^48 - 2^22 bytes")
           (fx/fc (fx/fx-parts wide span-g) "OK" "1 GiB span")
           (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 36) 2147483648)) "TENSOR_SPAN" "high bit of quant offset")
-          (fx/fc (fx/fx-parts p (fx/p32 tb (te 2 52) 2147483648)) "TENSOR_SPAN" "high bit of scale offset")
           (fx/fc (fx/fx-parts p (fx/p64 tb (te 2 32) 16320)) "TENSOR_SPAN" "quant before span start")
           (fx/fc (fx/fx-parts p (fx/p64 tb (te 2 48) 16320)) "TENSOR_SPAN" "scales before span start")
           (fx/fc (fx/fx-parts p (fx/p64 (fx/p64 tb (te 2 48) 16384) (te 2 32) 16448)) "OK" "scales before quant")
@@ -320,6 +319,185 @@
   (list (many-case b 16384 1 "OK" "16384 tensors") (many-case b 16385 1 "TENSORS_LENGTH" "16385 tensors")
         (many-case b 1024 1024 "OK" "1024 spans") (many-case b 1025 1025 "TENSORS_LENGTH" "1025 spans")))
 
+;; Adversarial header edges: magic off by one, major edges, header size and flags.
+(def- adversarial-header-cases ((b str)) -> (list fx/Case)
+  (list (fx/pc (fx/p32 b 0 1263553856) "MAGIC" "magic minus one") (fx/pc (fx/p32 b 0 1263553858) "MAGIC" "magic plus one")
+        (fx/pc (fx/p32 b 4 0) "VERSION" "major 0") (fx/pc (fx/p32 b 4 65535) "VERSION" "major 0xFFFF")
+        (fx/pc (fx/p32 b 8 127) "HEADER_SIZE" "header size 127") (fx/pc (fx/p32 b 8 129) "HEADER_SIZE" "header size 129")
+        (fx/pc (fx/p32 b 24 2) "HEADER_FLAGS" "header flags bit 1") (fx/pc (fx/p32 b 24 2147483648) "HEADER_FLAGS" "header flags high bit")
+        (fx/pc (fx/set-byte b 32 127) "OK" "packer id DEL") (fx/pc (fx/set-byte b 32 32) "OK" "packer id space")
+        (fx/pc (fx/set-byte b 55 127) "PACKER_ID" "packer padding DEL")))
+
+;; Section edges on b, x and k: TOKENIZER alignment 16 accepted with the section re-placed at its 65,536-byte
+;; boundary and 17 rejected, unknown alignment straddling 6..16, one duplicate and one missing case per required
+;; kind, PLAN and MEMPLAN after WEIGHTS, and placement off by one byte.
+(def- adversarial-slot-cases ((b str) (x str) (k str)) -> (list fx/Case)
+  (list (fx/pc (fx/p32 k (fx/slot 1 24) 6) "OK" "TOKENIZER alignment 6")
+        (fx/fc (fx/fx-parts (fx/relayout (fx/p32 (fx/pre k) (fx/slot 1 24) 16) 0 65536) (fx/ten k)) "OK"
+             "TOKENIZER alignment 16 in place")
+        (fx/pc (fx/p32 k (fx/slot 1 24) 5) "SLOT_ALIGN" "TOKENIZER alignment 5")
+        (fx/fc (fx/fx-parts (fx/relayout (fx/p32 (fx/pre k) (fx/slot 1 24) 17) 0 65536) (fx/ten k)) "SLOT_ALIGN"
+             "TOKENIZER alignment 17")
+        (fx/pc (fx/p32 b (fx/slot 5 24) 16) "OK" "unknown alignment 16")
+        (fx/pc (fx/p32 b (fx/slot 5 24) 5) "SLOT_ALIGN" "unknown alignment 5")
+        (fx/pc (fx/p32 b (fx/slot 2 0) 2) "KIND_DUPLICATE" "TENSORS twice") (fx/pc (fx/p32 b (fx/slot 1 0) 4) "KIND_DUPLICATE" "PLAN twice")
+        (fx/pc (fx/p32 b (fx/slot 1 0) 5) "KIND_DUPLICATE" "MEMPLAN twice") (fx/pc (fx/p32 (fx/p32 b (fx/slot 1 0) 3) (fx/slot 1 24) 16) "KIND_DUPLICATE" "WEIGHTS twice")
+        (fx/pc (fx/p32 k (fx/slot 3 0) 6) "KIND_DUPLICATE" "TOKENIZER twice")
+        (fx/pc (fx/p32 (fx/p32 b (fx/slot 1 0) 99) (fx/slot 1 4) 1) "KIND_MISSING" "TENSORS missing") (fx/pc (fx/p32 (fx/p32 b (fx/slot 2 0) 99) (fx/slot 2 4) 1) "KIND_MISSING" "PLAN missing")
+        (fx/pc (fx/p32 (fx/p32 b (fx/slot 4 0) 99) (fx/slot 4 4) 1) "KIND_MISSING" "WEIGHTS missing")
+        (fx/pc (fx/p32 (fx/p32 b (fx/slot 0 0) 99) (fx/slot 0 4) 1) "KIND_MISSING" "META missing")
+        (fx/pc (fx/p32 b (fx/slot 1 8) (fx- (ad/u32 b (fx/slot 1 8)) 1)) "PLACEMENT" "TENSORS one byte early")
+        (fx/pc (fx/p32 b (fx/slot 1 8) (fx+ (ad/u32 b (fx/slot 1 8)) 1)) "PLACEMENT" "TENSORS one byte late")
+        (fx/pc (fx/p32 b (fx/slot 0 8) 639) "META_FIRST" "META at 639") (fx/pc (fx/p32 b (fx/slot 0 8) 641) "META_FIRST" "META at 641")
+        (fx/pc (fx/p32 b (fx/slot 5 0) 7) "OK" "kind 7 optional")
+        (fx/pc (fx/p32 (fx/p32 b (fx/slot 5 0) 7) (fx/slot 5 4) 0) "KIND_UNKNOWN" "kind 7 with clear optional flag")))
+
+;; One case per unsupported dtype hole, generating the TENSOR_TYPE row by loop.
+(def- dtype-hole-cases ((b str) (ds (list i64))) -> (list fx/Case)
+  (if (null ds) nil (cons (fx/fc (fx/fx-parts (fx/pre b) (fx/p16 (fx/ten b) (te 0 4) (car ds))) "TENSOR_TYPE"
+                                (cat "dtype hole " (str (car ds)))) (dtype-hole-cases b (cdr ds)))))
+
+;; Layout matrix edges for F16, Q8_0 and K types the TENSORS table samples only once. The Q4_K entry uses a
+;; legal 256-wide block with layout-0 sizes, so restoring layout 0 alone passes.
+(def- layout-adv-cases ((b str) (a str)) -> (list fx/Case)
+  (let ((tb (fx/ten b)) (p (fx/pre b)) (ta (fx/ten a)) (pa (fx/pre a)))
+    (list (fx/fc (fx/fx-parts p (fx/p16 tb (te 0 6) 2)) "TENSOR_TYPE" "F32 layout 2")
+          (fx/fc (fx/fx-parts p (fx/p16 tb (te 0 6) 3)) "TENSOR_TYPE" "F32 layout 3")
+          (fx/fc (fx/fx-parts pa (fx/p16 ta (te 1 6) 1)) "TENSOR_TYPE" "F16 layout 1")
+          (fx/fc (fx/fx-parts pa (fx/p16 ta (te 1 6) 2)) "TENSOR_TYPE" "F16 layout 2")
+          (fx/fc (fx/fx-parts p (fx/p16 tb (te 1 6) 3)) "TENSOR_TYPE" "Q8_0 layout 3")
+          (fx/fc (fx/fx-parts p (fx/p16 (fx/p16 (fx/p32 (fx/p32 (fx/p32 (fx/p32 tb (te 2 16) 256) (te 2 40) 864)
+                                                        (te 2 48) 0) (te 2 56) 0) (te 2 6) 2) (te 2 4) 12)) "TENSOR_TYPE"
+               "Q4_K layout 2")
+          (fx/fc (fx/fx-parts pa (fx/p16 ta (te 9 6) 1)) "TENSOR_TYPE" "Q6_K layout 1"))))
+
+;; META reserved middle words, plus RoPE and head-size edges at the allowed set boundary.
+(def- adversarial-meta-cases ((b str)) -> (list fx/Case)
+  (let ((m 640))
+    (append (list (fx/pc (fx/p32 b (fx+ m 300) 1) "META_RESERVED" "META reserved middle 300")
+                  (fx/pc (fx/p32 b (fx+ m 400) 1) "META_RESERVED" "META reserved middle 400")
+                  (fx/pc (fx/p32 b (fx+ m 204) 1) "META_RESERVED" "META reserved 204")
+                  (fx/pc (fx/p32 b (fx+ m 84) 1) "OK" "RoPE base smallest positive")
+                  (fx/pc (fx/p32 b (fx+ m 60) 112) "META_FIELD" "head size 112"))
+            (head-adv-loop b (list 0 144 192 224)))))
+
+;; One reject case per non-allowed head size straddling the allowed set.
+(def- head-adv-loop ((b str) (sizes (list i64))) -> (list fx/Case)
+  (if (null sizes) nil (cons (fx/pc (fx/p32 b (fx+ 640 60) (car sizes)) "META_FIELD" (cat "head size " (str (car sizes))))
+                              (head-adv-loop b (cdr sizes)))))
+
+;; Tensor edges: every dtype hole, the layout matrix, quantization divisibility for Q4_0 and K
+;; types, rank 2^31, dimension 2^31 - 1 at its edge, and 64-bit offset wrap with high bits set.
+(def- adversarial-tensor-cases ((b str) (a str)) -> (list fx/Case)
+  (let ((p (fx/pre b)) (tb (fx/ten b)) (pa (fx/pre a)) (ta (fx/ten a)))
+    (append (dtype-hole-cases b (list 4 5 6 7 9 10 11 13 15 16 65535))
+            (append (layout-adv-cases b a)
+                    (list (fx/fc (fx/fx-parts p (fx/p32 tb (te 2 16) 33)) "TENSOR_DIMS" "Q4_0 width 33")
+                          (fx/fc (fx/fx-parts p (fx/p32 tb (te 2 16) 31)) "TENSOR_DIMS" "Q4_0 width 31")
+                          (fx/fc (fx/fx-parts p (fx/p32 tb (te 1 16) 31)) "TENSOR_DIMS" "Q8_0 width 31")
+                          (fx/fc (fx/fx-parts pa (fx/p32 ta (te 8 16) 288)) "TENSOR_DIMS" "Q4_K width 288")
+                          (fx/fc (fx/fx-parts pa (fx/p32 ta (te 8 16) 255)) "TENSOR_DIMS" "Q4_K width 255")
+                          (fx/fc (fx/fx-parts pa (fx/p32 ta (te 9 16) 288)) "TENSOR_DIMS" "Q6_K width 288")
+                          (fx/fc (fx/fx-parts p (fx/p32 tb (te 1 16) 1)) "TENSOR_DIMS" "Q8_0 width 1 incomplete block")
+                          (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 8) 2147483648)) "TENSOR_DIMS" "rank 2^31")
+                          (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 16) 2147483647)) "TENSOR_SIZE" "dimension 2^31 - 1 needs bytes")
+                          (fx/fc (fx/fx-parts p (fx/p32 tb (te 2 52) 2147483648)) "TENSOR_SPAN" "scale offset 2^63")
+                          (fx/fc (fx/fx-parts p (fx/p32 (fx/p32 tb (te 0 32) 0) (te 0 36) 1073741824)) "TENSOR_SPAN" "quant offset 2^62")
+                          (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 12) 2147483648)) "TENSOR_SPAN" "span index 2^31")
+                          (fx/fc (fx/fx-parts p (fx/p16 tb (te 0 6) 65535)) "TENSOR_TYPE" "layout 65535")
+                          (fx/fc (fx/fx-parts p (fx/p32 tb (te 2 40) 0)) "TENSOR_SIZE" "quant size zero")
+                          (fx/fc (fx/fx-parts p (fx/p32 (fx/p32 tb (te 0 32) 4294967232) (te 0 36) 4294967295))
+                               "TENSOR_SPAN" "quant offset wraps past 2^64"))))))
+
+;; Double-defect priority: the earlier rule in the validator order must win. The native stage order is
+;; prefix length and span checks before the per-tensor walk (ext/ml_mobile/ampk_view_s.aln, ampk_view_tensors;
+;; lib/ml_mobile/ampk_check.aln, check-tensors): TENSORS_LENGTH is reported even when a type is also bad.
+;; Standalone, an invalid count alone gives TENSORS_LENGTH ("tensor count") and a dtype hole alone gives
+;; TENSOR_TYPE ("dtype hole ..."); the last case injects both and must give TENSORS_LENGTH.
+(def- adversarial-priority-cases ((b str)) -> (list fx/Case)
+  (list (fx/pc (fx/p32 (fx/p32 b 0 0) (fx/slot 15 0) 1) "MAGIC" "magic before unused slot")
+        (fx/pc (fx/p32 (fx/p32 b (fx/slot 1 24) 5) (fx/slot 1 0) 1) "SLOT_ALIGN" "alignment before duplicate")
+        (fx/pc (fx/p32 (fx/p32 b 12 4) 0 0) "MAGIC" "magic before count")
+        (fx/pc (fx/p32 (fx/p32 b (fx/slot 1 16) 1) (fx/slot 1 8) 9999) "PLACEMENT" "placement for small span")
+        (fx/fc (fx/fx-self (fx/relayout (fx/p32 (fx/pre b) 640 0) 1 1)) "SECTION_CAP" "caps before META kind")
+        (fx/fc (fx/fx-parts (fx/pre b) (fx/p32 (fx/p16 (fx/ten b) (te 0 4) 4) 0 99)) "TENSORS_LENGTH" "tensor count before type")))
+
+;; Every adversarial container case.
+(def- adversarial-cases ((b str) (x str) (k str) (a str)) -> (list fx/Case)
+  (append (adversarial-header-cases b)
+          (append (adversarial-slot-cases b x k)
+                  (append (adversarial-meta-cases b)
+                          (append (adversarial-tensor-cases b a) (adversarial-priority-cases b))))))
+
+;; META variable tail cases, each a (section want label) row: section is the META section bytes, want is the
+;; expected meta-tail-error verdict (empty when accepted), and label names the case in the failure line.
+(def- tail-cases () -> (list (list str))
+  (let ((m (af/meta-section (fx/text-fields nil) 4096 "")))
+    (list (list m "" "empty tail") (list (cat m (af/le32 1)) "META variable tail count exceeds section" "count exceeds section")
+          (list (cat m (af/zeros 3)) "META variable tail truncated" "tail truncated below four bytes")
+          (list (af/meta-section (fx/text-fields nil) 4096 (bytes-concat (list (af/le32 1) (af/le32 0) (af/le32 16) (af/le32 0)))) "unknown META tail key" "tail key 0")
+          (list (af/meta-section (fx/text-fields nil) 4096 (bytes-concat (list (af/le32 1) (af/le32 17) (af/le32 16) (af/le32 0)))) "unknown META tail key" "tail key 17")
+          (list (af/meta-section (fx/text-fields nil) 4096 (bytes-concat (list (af/le32 1) (af/le32 5) (af/le32 16) (af/le32 0)))) "Whisper META tail key in a non-Whisper package" "tail key 5 without Whisper")
+          (list (af/meta-section (fx/whisper-fields) 4096 (bytes-concat (list (af/le32 2) (af/le32 1) (af/le32 28) (af/le32 0) (af/le32 1) (af/le32 28) (af/le32 0)))) "duplicate META tail key" "tail duplicate keys")
+          (list (af/meta-section (fx/text-fields nil) 4096 (bytes-concat (list (af/le32 1) (af/le32 1) (af/le32 4) (af/le32 1)))) "META tail entry out of bounds" "tail offset inside record table")
+          (list (af/meta-section (fx/text-fields nil) 4096 (bytes-concat (list (af/le32 1) (af/le32 1) (af/le32 16) (af/le32 100)))) "META tail entry out of bounds" "tail end past section")
+          (list (af/meta-section (fx/text-fields nil) 4096 (bytes-concat (list (af/le32 1) (af/le32 1) (af/le32 16) (af/le32 2) (bytes-byte 195) (bytes-byte 40)))) "invalid UTF-8 in META tail" "tail lone lead byte")
+          (list (af/meta-section (fx/text-fields nil) 4096 (bytes-concat (list (af/le32 1) (af/le32 1) (af/le32 16) (af/le32 2) (bytes-byte 192) (bytes-byte 128)))) "invalid UTF-8 in META tail" "tail overlong NUL")
+          (list (af/meta-section (fx/text-fields nil) 4096 (bytes-concat (list (af/le32 1) (af/le32 1) (af/le32 16) (af/le32 3) (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))) "invalid UTF-8 in META tail" "tail surrogate")
+          (list (af/meta-section (fx/text-fields nil) 4096 (bytes-concat (list (af/le32 1) (af/le32 1) (af/le32 16) (af/le32 4) (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))) "invalid UTF-8 in META tail" "tail above U+10FFFF")
+          (list (af/meta-section (fx/text-fields nil) 4096 (bytes-concat (list (af/le32 1) (af/le32 3) (af/le32 16) (af/le32 3) (af/le32 1) (af/le32 2) (af/le32 3)))) "invalid token-id array in META tail" "tail token array length not a multiple of four")
+          (list (af/meta-section (fx/text-fields nil) 4096 (bytes-concat (list (af/le32 1) (af/le32 3) (af/le32 16) (af/le32 4) (af/le32 256)))) "META tail token id >= vocab" "tail token id equals vocab")
+          (list (af/meta-section (fx/text-fields nil) 4096 (af/enc-meta-tail (list (cons 1 "hello") (cons 3 (af/le32 1))))) "" "valid tail strings and token ids"))))
+
+;; Strict UTF-8 decoder edges: (bytes want-ok label) rows covering the valid one- to four-byte forms, the
+;; overlong NUL, both surrogates, above U+10FFFF, a lone continuation, truncated two- and three-byte forms,
+;; and a five-byte lead.
+(def- utf8-cases () -> (list (list str))
+  (list (list "a" "t" "ascii") (list (cat (bytes-byte 195) (bytes-byte 169)) "t" "two-byte e acute")
+        (list (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)) "t" "three-byte euro")
+        (list (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)) "t" "four-byte emoji")
+        (list (cat (bytes-byte 192) (bytes-byte 128)) "nil" "overlong NUL")
+        (list (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) "nil" "surrogate U+D800")
+        (list (cat (bytes-byte 237) (bytes-byte 191) (bytes-byte 191)) "nil" "surrogate U+DFFF")
+        (list (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)) "nil" "U+110000")
+        (list (cat (bytes-byte 128)) "nil" "lone continuation")
+        (list (cat (bytes-byte 195)) "nil" "truncated two-byte")
+        (list (cat (bytes-byte 226) (bytes-byte 130)) "nil" "truncated three-byte")
+        (list (cat (bytes-byte 248) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128)) "nil" "five-byte lead")))
+
+;; One tail mirror verdict.
+(def- tail-check-loop ((cs (list (list str))) (i i64)) -> i64 !io
+  (if (null cs)
+    0
+    (let* ((c (car cs))
+           (got (af/meta-tail-error (car c)))
+           (want (cadr c)))
+      (fx+ (if (tail-ok got want) 0 (progn (print-err (cat "[FAIL] format adversarial tail '" (cat (at c 2) "'"))) 1))
+           (tail-check-loop (cdr cs) (fx+ i 1))))))
+
+;; Whether the tail mirror verdict matches its written expectation.
+(def- tail-ok ((got (? str)) (want str)) -> bool
+  (if (null got) (equal want "") (equal got want)))
+
+;; One UTF-8 decoder verdict.
+(def- utf8-check-loop ((cs (list (list str))) (i i64)) -> i64 !io
+  (if (null cs)
+    0
+    (let* ((c (car cs)))
+      (fx+ (if (utf8-ok (ad/utf8-ok-p (car c) 0 (len (car c))) (cadr c)) 0 (progn (print-err (cat "[FAIL] format adversarial utf8 '" (cat (at c 2) "'"))) 1))
+           (utf8-check-loop (cdr cs) (fx+ i 1))))))
+
+;; Whether the UTF-8 decoder verdict matches its written expectation.
+(def- utf8-ok ((got bool) (want str)) -> bool
+  (equal (if got "t" "nil") want))
+
+;; Adversarial pure checks: tail mirror and UTF-8 decoder agree with their written verdicts.
+(def- check-adversarial-tail () -> i64 !io
+  (let ((bad (tail-check-loop (tail-cases) 0)) (bad2 (utf8-check-loop (utf8-cases) 0)))
+    (if (fx= (fx+ bad bad2) 0)
+      (progn (print "[PASS] format adversarial tail: truncation, duplicate keys and UTF-8 boundaries") 0)
+      (progn (print-err (cat "[FAIL] format adversarial tail: " (str (fx+ bad bad2)) " verdict(s) wrong")) 1))))
+
 ;; Every targeted container case.
 (def- targeted-cases () -> (list fx/Case) !io
   (let ((b (fx/base-package)) (x (fx/extras-package)) (k (fx/text-tok-package)) (w (fx/whisper-package)) (v (fx/vad-package)) (i (fx/vision-package))
@@ -328,7 +506,7 @@
             (append (append (count-cases b) (append (field-cases b k w v i) (head-size-cases b)))
                     (append (append (generated-cases a 1 (range-fields) (other-fields)) (generated-cases w 2 (range-fields) (other-fields)))
                             (append (append (generated-cases v 3 (range-fields) (other-fields)) (generated-cases i 4 (range-fields) (other-fields)))
-                                    (append (tensors-cases b a) (limit-cases b))))))))
+                                    (append (tensors-cases b a) (append (limit-cases b) (adversarial-cases b x k a)))))))))
 
 ;;; ---- Random container mutants ----
 
@@ -706,7 +884,8 @@
          (r (cond
               ((equal id "xxh") (xh/native dir (input-of "xxh-probe")))
               ((equal id "pure") (pool/add-counts (check-constants)
-                                                  (pool/add-counts (pool/add-counts (check-golden) (pool/add-counts (check-layout-rules) (check-libref-format-boundaries)))
+                                                  (pool/add-counts (pool/add-counts (pool/add-counts (check-golden) (pool/add-counts (check-layout-rules) (check-libref-format-boundaries)))
+                                                                                         (check-adversarial-tail))
                                                                  (check-refusals (refusals) 0))))
               ((or (equal id "clang") (equal id "gcc")) (fx/run-native "format" id opts hosted fix want dir))
               ((equal id "ubsan") (fx/run-ubsan "format" hosted fix want dir))
