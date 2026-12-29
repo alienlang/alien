@@ -2578,8 +2578,7 @@
   ;; trusted job runs, so one extra step there could replace `build/alien-run`. Rotate like `ci-step-digests`. Remove
   ;; the first entry once the workflow carries the second one.
   (def- ci-bootstrap-digests () -> (list str)
-    (list "6e34c1c277e3407d52f11049feb59e100bdca8e281567dece0f9040c542fe8ce"
-          "a843046f5ce7ab86fa76563773f5c2d7a655f7af27c41f63c8e76b6b95c72280"))
+    (list "a843046f5ce7ab86fa76563773f5c2d7a655f7af27c41f63c8e76b6b95c72280"))
 
   ;; Keys of the job that builds the tools the trusted job runs. When it is skipped, the trusted job is skipped with it.
   (def- ci-bootstrap-header () -> (list str)
@@ -2713,8 +2712,9 @@
   (def- print-unread ((snap str) (paths (list str))) -> i64 (!io !fs-ro)
     (if (null paths)
       0
-      (let ((why (if (pv/regular-no-symlink-p snap (car paths)) (ci-unread (read-file (sh/path-join snap (car paths)))) "")))
-        (progn (if (equal why "") nil (print-err (cat "[FAIL] " (car paths) ": " why))) (print-unread snap (cdr paths))))))
+      (let* ((raw (if (pv/regular-no-symlink-p snap (car paths)) (read-file (sh/path-join snap (car paths))) "")) (why (ci-unread raw)))
+        (progn (if (equal why "") nil (print-err (cat "[FAIL] " (car paths) ": " why)))
+               (if (s/ends-with (car paths) "/multi-target.yml") (print-hints (car paths) (ci-cross-hints raw)) 0) (print-unread snap (cdr paths))))))
 
   ;; SHA-256 digest of a pinned job or step.
   (def- pin-digest ((lines (list str)) (notes bool)) -> str
@@ -2968,6 +2968,37 @@
       (and (not (eq es 'odd)) (pairp es) (fx= (at (car es) 0) 4)
            (steps-ok-p es nil) (foreign-job-names-ok-p ln es es -1))))
 
+  ;; Accepted SHA-256 digests of `arm-host-crossbuild`, comments included. It cross-builds for ARM and Apple with a compiler of its own, must
+  ;; compare Stage-2 with Stage-3, and records what it used. Rotate like `ci-step-digests`.
+  (def- ci-cross-digests () -> (list str)
+    (list "427b9ec0d91a5c7a6240097446dded38c26eeff71a9626ea85151c2cc5c2a1e8"))
+
+  ;; Accepted SHA-256 digests of `linux-aarch64` up to its step `ci-compare-head`, comments included. That step compares this compiler with
+  ;; the packed one, so what comes before it decides what it reads and which programs it runs. Rotate like `ci-step-digests`.
+  (def- ci-compare-digests () -> (list str)
+    (list "8f20b3eaecd2baf820434ad73e6f359a068464c8bbe2c0d0b42f4ca837ba26ce"))
+  (def- ci-compare-head () -> str "      - name: Check that the cross-built artifacts come from the tested compiler")
+
+  ;; Digest of the body of `linux-aarch64` up to the end of that step, or "" without the step.
+  (def- ci-compare-digest ((body (list str))) -> str
+    (let ((sp (split-lines-at body (ci-compare-head) nil)))
+      (if (null sp) "" (pin-digest (append (car sp) (cons (cadr sp) (s/split-char (take-step (cddr sp) nil) 10))) t))))
+
+  ;; Judge the body of `linux-aarch64`: the pinned part, then steps that are free as in any job, and no key of the job behind them.
+  (def- ci-native-ok-p ((ln str) (body (list str))) -> bool
+    (and (not (null (member (ci-compare-digest body) (ci-compare-digests)))) (ci-foreign-job-ok-p ln body)
+         (null (cdr (take-block (after-step (cddr (split-lines-at body (ci-compare-head) nil))) 5 nil)))))
+
+  ;; What to do about each of these two jobs whose text in the workflow `raw` has no accepted digest.
+  (def- ci-cross-hints ((raw str)) -> (list str)
+    (let* ((hint (lambda ((job str) (what str) (have str) (pins (list str)) (place str)) -> (list str)
+                   (if (member have pins) nil
+                     (list (cat "the text of " job what " has no accepted digest. Check that its comparison still holds, then land this one first, beside the old one in " place ": " have)))))
+           (body (lambda ((key str)) -> (list str) (let ((sp (split-lines-at (s/split-char raw 10) key nil))) (if (null sp) nil (car (take-block (cddr sp) 2 nil)))))))
+      (append (hint "arm-host-crossbuild" "" (pin-digest (body "  arm-host-crossbuild:") t) (ci-cross-digests) "ci-cross-digests")
+              (hint "linux-aarch64" " up to its comparison" (ci-compare-digest (body "  linux-aarch64:")) (ci-compare-digests) "ci-compare-digests"))))
+  (def- print-hints ((path str) (hs (list str))) -> i64 !io (if (null hs) 0 (progn (print-err (cat "[FAIL] " path ": " (car hs))) (print-hints path (cdr hs)))))
+
   ;; Expected header of the digest-pinned `lean-provenance-gate:` job in post-split `multi-target.yml`.
   (def- ci-prov-gate-header () -> (list str)
     (list "    name: Lean Provenance Ratchet & Extraction Gate" "    runs-on: ubuntu-24.04"
@@ -3038,6 +3069,8 @@
          (if (and (equal ln "  lean-provenance-gate:") (ci-prov-gate-ok-p body)) 1 -1))
         ((and split (equal ln "  ci-summary:"))
          (if (not (null (member (pin-digest body t) (ci-summary-digests)))) 1000 -1))
+        ((equal ln "  arm-host-crossbuild:") (if (null (member (pin-digest body t) (ci-cross-digests))) -1 0))
+        ((equal ln "  linux-aarch64:") (if (ci-native-ok-p ln body) 0 -1))
         ((ci-foreign-job-ok-p ln body) 0)
         (t -1))))
 
@@ -6684,6 +6717,39 @@
            (f23 (fx+ f22 (neg "code output fixed" "      code: ${{ steps.filter.outputs.code }}\n" "      code: 'false'\n"))))
       (fx+ f23 (neg "step continue-on-error" "        id: filter\n" "        id: filter\n        continue-on-error: true\n"))))
 
+  ;; Judge `multi-target.yml` after replacing every `a` with `b` in the text `job` of one job.
+  (def- ci-job-case ((split-mt str) (job str) (label str) (a str) (b str) (want bool)) -> i64 !io
+    (ci-pred-case ci-split-mt-accepts-p (cat "ci-cross " (if want "positive: " "negative: ") label) split-mt job (s/replace-all job a b) want))
+
+  ;; Ways to lose one of the two comparisons that vouch for what is cross-built for ARM and Apple. Repeated and quoted keys of these jobs, and
+  ;; a `ci-summary` that does not ask for them, are refused by the controls above.
+  (def- ci-cross-controls ((split-mt str)) -> i64 !io
+    (let* ((arm (slice-between split-mt "  arm-host-crossbuild:\n" "\n  linux-aarch64:\n")) (a64 (slice-between split-mt "  linux-aarch64:\n" "\n  macos-arm64:\n"))
+           (cross (lambda ((label str) (a str) (b str)) -> i64 (ci-job-case split-mt arm (cat "arm-host-crossbuild " label) a b nil)))
+           (native (lambda ((label str) (a str) (b str)) -> i64 (ci-job-case split-mt a64 (cat "linux-aarch64 " label) a b nil)))
+           (head (cat (ci-compare-head) "\n")) (on "    runs-on: ubuntu-24.04-arm\n") (sum "          sha256sum --strict -c digests/tools.sha256\n") (free "      - name: Checkout\n")
+           (f0 (cross "without the comparison of Stage-2 and Stage-3" " && cmp \"$D/s2\" \"$D/s3\"; then" "; then"))
+           (f1 (fx+ f0 (cross "comparison that cannot fail" "cmp \"$D/s2\" \"$D/s3\"; then" "{ cmp \"$D/s2\" \"$D/s3\" || true; }; then")))
+           (f2 (fx+ f1 (cross "digests of other files" "sha256sum build/alien-compiler build/alien >" "sha256sum build/seed >")))
+           (f3 (fx+ f2 (cross "job if: false" "    if: needs.changes.outputs.code == 'true'\n" "    if: false\n")))
+           (f4 (fx+ f3 (native "without the comparison" sum "")))
+           (f5 (fx+ f4 (native "comparison that cannot fail" sum (s/replace-all sum "\n" " || true\n"))))
+           (f6 (fx+ f5 (native "comparison with a condition" head (cat head "        if: github.event_name == 'release'\n"))))
+           (f7 (fx+ f6 (native "step before the comparison writes the digests" head (cat "      - name: Fix\n        run: sha256sum build/alien > digests/tools.sha256\n\n" head))))
+           (f8 (fx+ f7 (native "step before the comparison changes PATH" head (cat "      - name: Path\n        run: echo \"$PWD/fake\" >> \"$GITHUB_PATH\"\n\n" head))))
+           (f9 (fx+ f8 (native "without the download of the digests" "          name: cross-build-digests\n" "          name: multi-target-artifacts\n")))
+           (f10 (fx+ f9 (native "job container" on (cat on "    container: alpine\n"))))
+           (f11 (fx+ f10 (native "job condition" on (cat on "    if: github.event_name == 'release'\n"))))
+           (f12 (fx+ f11 (native "job container behind the steps" a64 (cat a64 "    container: alpine\n"))))
+           (f13 (fx+ f12 (native "condition of the comparison behind a blank line" free (cat "        if: false\n\n" free))))
+           (f14 (fx+ f13 (ci-job-case split-mt a64 "linux-aarch64 step behind the comparison" free (cat "      - name: More\n        run: 'true'\n\n" free) t)))
+           (hints (lambda ((job str) (a str) (b str)) -> str (string-join (ci-cross-hints (s/replace-all split-mt job (s/replace-all job a b))) "|")))
+           (f14 (fx+ f14 (assert-bool "ci-cross positive: no hint for accepted jobs" (equal (hints a64 "" "") "") t)))
+           (f14 (fx+ f14 (assert-bool "ci-cross positive: a hint names linux-aarch64 alone, with a digest" (let ((h (hints a64 sum ""))) (and (s/starts-with h "the text of linux-aarch64 up to") (not (s/contains h "|")) (s/contains h (ci-compare-digest (cdr (s/split-char (s/replace-all a64 sum "") 10)))))) t)))
+           (f14 (fx+ f14 (assert-bool "ci-cross positive: a hint names arm-host-crossbuild" (s/starts-with (hints arm "sha256sum" "md5sum") "the text of arm-host-crossbuild has") t)))
+           (f15 (fx+ f14 (ci-job-case split-mt a64 "linux-aarch64 comment behind the comparison" free (cat "      # note\n" free) t))))
+      (fx+ f15 (native "later step that replaces the packed tools" free (cat "      - uses: actions/upload-artifact@v7\n        with:\n          name: linux-x64-build\n          path: x\n\n" free)))))
+
   ;; Every way to skip, soften or redirect the trusted CI comparison must be rejected.
   (def- ci-step-controls ((root str)) -> i64 (!io !fs-ro)
     (let* ((ci-pair (load-ci-pair root))
@@ -6708,7 +6774,7 @@
            (f13 (fx+ f12 (ci-case "ci-step negative: shard 0 dropped from the matrix" yml "        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, " "        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, " nil)))
            (f14 (fx+ f13 (ci-case "ci-step negative: workflow default shell" yml "\njobs:\n" "\ndefaults:\n  run:\n    shell: true {0}\njobs:\n" nil)))
            (f15 (fx+ f14 (ci-case "ci-step negative: step commented out" yml nm (cat "#" nm) nil))))
-      (fx+ f15 (fx+ (ci-route-controls yml) (fx+ (fx+ (ci-changes-controls split-mt) (ci-script-controls split-mt split-lv)) (fx+ (ci-split-lv-controls split-lv) (ci-split-mt-controls yml split-mt)))))))
+      (fx+ f15 (fx+ (ci-route-controls yml) (fx+ (fx+ (ci-changes-controls split-mt) (ci-script-controls split-mt split-lv)) (fx+ (fx+ (ci-cross-controls split-mt) (ci-split-lv-controls split-lv)) (ci-split-mt-controls yml split-mt)))))))
 
   ;; Attacks on what surrounds the comparison step: keys after `steps:`, triggers, job dependencies and earlier steps.
   (def- ci-route-controls ((yml str)) -> i64 !io
@@ -7394,5 +7460,5 @@
                (fails (fx+ (fx+ f25 (wave-a-controls root tmp)) (fx+ (move-path-controls) (move-header-controls tmp))))
                (_rm (sh/rm-rf tmp)))
           (if (fx= fails 0)
-            (progn (print "[PASS] provenance-selftest: 906/906 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 926/926 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))
