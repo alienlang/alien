@@ -1,0 +1,189 @@
+;;; Sidecar cases for db.acr_dist_alnr_side.
+;;; Token, uniq, FTS build, dfs, topk, sort and vector topk rows.
+;;; Hits print pk colon bits; scores use exact f64 bits.
+;;; The zero rows swap which pk carries -0.0 in both orders and at k 1, so treating -0.0 as above or below +0.0, or dropping its sign, changes a row.
+
+(import db.acr_dist_alnr_side :as side)
+(import str :as s)
+(import show :as w)
+
+;; Two-lane vector.
+(def- f2 ((a f64) (b f64)) -> f32-vec (f32-vec-set (f32-vec-set (f32-vec-make 2 0.0) 0 a) 1 b))
+
+;; Three-lane vector.
+(def- f3 ((a f64) (b f64) (c f64)) -> f32-vec (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 3 0.0) 0 a) 1 b) 2 c))
+
+;; Text of a string list as count colon joined tokens, 0 for nil.
+(def- toks-text ((xs (list str))) -> str
+  (if (null xs) "0" (cat (str (len xs)) ":" (string-join xs ","))))
+
+;; Hex of tokens joined, so byte cases stay in ASCII text.
+(def- toks-hex-text ((xs (list str))) -> str
+  (if (null xs) "0" (cat (str (len xs)) ":" (string-join (hex-strs xs nil) ","))))
+
+;; Hex of tokens in order.
+(def- hex-strs ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (hex-strs (cdr xs) (cons (s/bytes-to-hex (car xs)) acc))))
+
+;; Text of an int list as joined digits, empty for nil.
+(def- ints-text ((xs (list i64))) -> str
+  (if (null xs) "empty" (string-join (ints-strs xs nil) ",")))
+
+;; Digits of ints in order.
+(def- ints-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (ints-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Hits joined in order, empty for nil.
+(def- hits-text ((hs (list (pair i64 f64)))) -> str
+  (if (null hs) "empty" (hits-join hs "")))
+
+;; Append hits to acc.
+(def- hits-join ((hs (list (pair i64 f64))) (acc str)) -> str
+  (if (null hs) acc
+    (let ((p (car hs)))
+      (hits-join (cdr hs) (cat acc (if (equal acc "") "" ",") (str (car p)) ":" (str (f64->bits (cdr p))))))))
+
+;; Lens of an FTS side as pk colon len in pk order.
+(def- lens-text ((m (map i64 i64))) -> str
+  (if (fx= (len m) 0) "empty" (lens-join (map-keys m) m "")))
+
+;; Append lens entries.
+(def- lens-join ((ks (list i64)) (m (map i64 i64)) (acc str)) -> str
+  (if (null ks) acc
+    (let ((k (car ks)))
+      (lens-join (cdr ks) m (cat acc (if (equal acc "") "" ",") (str k) ":" (str (get m k)))))))
+
+;; Postings of an FTS side as term colon pk colon tf in key order.
+(def- post-text ((m (map str (map i64 i64)))) -> str
+  (if (fx= (len m) 0) "empty" (post-join (map-keys m) m "")))
+
+;; Append postings for term keys in order.
+(def- post-join ((ts (list str)) (m (map str (map i64 i64))) (acc str)) -> str
+  (if (null ts) acc
+    (let ((t (car ts)))
+      (post-join (cdr ts) m (post-inner (map-keys (get m t)) (get m t) t acc)))))
+
+;; Append postings for pk keys of one term.
+(def- post-inner ((ks (list i64)) (pm (map i64 i64)) (t str) (acc str)) -> str
+  (if (null ks) acc
+    (let ((k (car ks)))
+      (post-inner (cdr ks) pm t (cat acc (if (equal acc "") "" ",") t ":" (str k) ":" (str (get pm k)))))))
+
+;; Text of an FTS side: total, lens and postings.
+(def- fts-text ((f side/FtsSide)) -> str
+  (cat "total=" (str (side/ftsside-total f)) " lens=" (lens-text (side/ftsside-lens f)) " post=" (post-text (side/ftsside-post f))))
+
+;; Total, lens and hex terms, so byte cases stay in ASCII text.
+(def- fts-hex-text ((f side/FtsSide)) -> str
+  (cat "total=" (str (side/ftsside-total f)) " lens=" (lens-text (side/ftsside-lens f)) " terms=" (string-join (hex-strs (map-keys (side/ftsside-post f)) nil) ",")))
+
+;; Docs A corpus: three docs with shared terms.
+(def- docs-a () -> (list (pair i64 str))
+  (list (cons 10 "apple banana") (cons 20 "banana cherry") (cons 30 "apple apple cherry")))
+
+;; FTS side of docs A.
+(def- fa () -> side/FtsSide (side/dan-fts-build (docs-a)))
+
+;; Vector docs with three rows.
+(def- vdocs () -> (list (pair i64 f32-vec))
+  (list (cons 7 (f2 0.0 0.0)) (cons 9 (f2 1.0 0.0)) (cons 11 (f2 0.0 2.0))))
+
+;; F64 infinities and NaN from hardware division.
+(def- inf () -> f64 (f64/ 1.0 0.0))
+(def- nan () -> f64 (f64/ 0.0 0.0))
+
+(def- rows () -> str
+  (cat
+    (w/check "toks.empty" (toks-text (side/dan-toks "")) "0")
+    (w/check "toks.single" (toks-text (side/dan-toks "hello")) "1:hello")
+    (w/check "toks.mixed" (toks-text (side/dan-toks "Hello, HELLO world_123! Caf")) "4:hello,hello,world_123,caf")
+    (w/check "toks.delimonly" (toks-text (side/dan-toks "!!! ,,, ")) "0")
+    (w/check "toks.underscore" (toks-text (side/dan-toks "a_b __ x")) "3:a_b,__,x")
+    (w/check "toks.digit" (toks-text (side/dan-toks "a1b2 123")) "2:a1b2,123")
+    (w/check "toks.utf8" (toks-hex-text (side/dan-toks (cat "caf" (bytes-byte 195) (bytes-byte 169) " x"))) "2:636166c3a9,78")
+    (w/check "toks.leaddelim" (toks-text (side/dan-toks "!!!hello")) "1:hello")
+    (w/check "uniq.empty" (toks-text (side/dan-uniq nil (map) nil)) "0")
+    (w/check "uniq.nodup" (toks-text (side/dan-uniq (list "a" "b" "c") (map) nil)) "3:a,b,c")
+    (w/check "uniq.dup" (toks-text (side/dan-uniq (list "a" "b" "a" "c" "b") (map) nil)) "3:a,b,c")
+    (w/check "uniq.seenprefill" (toks-text (side/dan-uniq (list "a" "b") (put (map) "b" t) nil)) "1:a")
+    (w/check "uniq.accprefill" (toks-text (side/dan-uniq (list "b" "c") (put (map) "a" t) (list "a"))) "3:a,b,c")
+    (w/check "uniq.bothprefill" (toks-text (side/dan-uniq (list "a" "x") (put (map) "a" t) (list "z"))) "2:z,x")
+    (w/check "build.empty" (fts-text (side/dan-fts-build nil)) "total=0 lens=empty post=empty")
+    (w/check "build.single" (fts-text (side/dan-fts-build (list (cons 5 "hello")))) "total=1 lens=5:1 post=hello:5:1")
+    (w/check "build.multi" (fts-text (fa)) "total=7 lens=10:2,20:2,30:3 post=apple:10:1,apple:30:2,banana:10:1,banana:20:1,cherry:20:1,cherry:30:1")
+    (w/check "build.repeat" (fts-text (side/dan-fts-build (list (cons 7 "apple apple apple")))) "total=3 lens=7:3 post=apple:7:3")
+    (w/check "build.zerolen" (fts-text (side/dan-fts-build (list (cons 5 "!!!")))) "total=0 lens=5:0 post=empty")
+    (w/check "build.nonzero" (fts-text (side/dan-fts-build (list (cons 100 "hello world") (cons 200 "world")))) "total=3 lens=100:2,200:1 post=hello:100:1,world:100:1,world:200:1")
+    (w/check "build.casefold" (fts-text (side/dan-fts-build (list (cons 1 "Apple APPLE apple")))) "total=3 lens=1:3 post=apple:1:3")
+    (w/check "build.underscore" (fts-text (side/dan-fts-build (list (cons 1 "a_b 123")))) "total=2 lens=1:2 post=123:1:1,a_b:1:1")
+    (w/check "build.utf8" (fts-hex-text (side/dan-fts-build (list (cons 1 (cat "caf" (bytes-byte 195) (bytes-byte 169)))))) "total=1 lens=1:1 terms=636166c3a9")
+    (w/check "dfs.emptyterms" (ints-text (side/dan-fts-dfs (fa) nil nil)) "empty")
+    (w/check "dfs.known" (ints-text (side/dan-fts-dfs (fa) (list "apple" "banana") nil)) "2,2")
+    (w/check "dfs.unknown" (ints-text (side/dan-fts-dfs (fa) (list "missing" "apple") nil)) "0,2")
+    (w/check "dfs.accprefill" (ints-text (side/dan-fts-dfs (fa) (list "apple") (list 99 98))) "98,99,2")
+    (w/check "dfs.dupterms" (ints-text (side/dan-fts-dfs (fa) (list "apple" "apple" "missing") nil)) "2,2,0")
+    (w/check "dfs.emptyside" (ints-text (side/dan-fts-dfs (side/dan-fts-build nil) (list "a") nil)) "0")
+    (w/check "topk.k0" (hits-text (side/dan-fts-topk (fa) (list "apple") 3 2.0 (list 2) 0)) "empty")
+    (w/check "topk.kneg" (hits-text (side/dan-fts-topk (fa) (list "apple") 3 2.0 (list 2) -1)) "empty")
+    (w/check "topk.emptyterms" (hits-text (side/dan-fts-topk (fa) nil 3 2.0 nil 2)) "empty")
+    (w/check "topk.unknown" (hits-text (side/dan-fts-topk (fa) (list "missing") 3 2.0 (list 0) 2)) "empty")
+    (w/check "topk.apple" (hits-text (side/dan-fts-topk (fa) (list "apple") 3 2.0 (list 2) 2)) "30:4603278515954015625,10:4602138452596041425")
+    (w/check "topk.banana" (hits-text (side/dan-fts-topk (fa) (list "banana") 3 2.0 (list 2) 2)) "10:4602138452596041425,20:4602138452596041425")
+    (w/check "topk.two" (hits-text (side/dan-fts-topk (fa) (list "apple" "banana") 3 2.0 (list 2 2) 3)) "10:4606642052223411921,30:4603278515954015625,20:4602138452596041425")
+    (w/check "topk.k1" (hits-text (side/dan-fts-topk (fa) (list "apple") 3 2.0 (list 2) 1)) "30:4603278515954015625")
+    (w/check "topk.kover" (hits-text (side/dan-fts-topk (fa) (list "apple") 3 2.0 (list 2) 10)) "30:4603278515954015625,10:4602138452596041425")
+    (w/check "topk.df0" (hits-text (side/dan-fts-topk (fa) (list "apple") 3 2.0 (list 0) 2)) "10:0,30:0")
+    (w/check "topk.avgdl0" (hits-text (side/dan-fts-topk (fa) (list "apple") 3 0.0 (list 2) 2)) "30:4606273929063492987,10:4605339462580621843")
+    (w/check "sort.empty" (hits-text (side/dan-sort-hits nil t 2)) "empty")
+    (w/check "sort.k0" (hits-text (side/dan-sort-hits (list (cons 7 1.5)) t 0)) "empty")
+    (w/check "sort.kneg" (hits-text (side/dan-sort-hits (list (cons 7 1.5)) t -1)) "empty")
+    (w/check "sort.single" (hits-text (side/dan-sort-hits (list (cons 7 1.5)) t 1)) "7:4609434218613702656")
+    (w/check "sort.desctie" (hits-text (side/dan-sort-hits (list (cons 2 0.5) (cons 1 0.5) (cons 3 0.1)) t 2)) "1:4602678819172646912,2:4602678819172646912")
+    (w/check "sort.asctie" (hits-text (side/dan-sort-hits (list (cons 2 0.5) (cons 1 0.5) (cons 3 0.1)) nil 2)) "3:4591870180066957722,1:4602678819172646912")
+    (w/check "sort.desc3" (hits-text (side/dan-sort-hits (list (cons 30 0.5) (cons 10 0.9) (cons 20 0.7)) t 3)) "10:4606281698874543309,20:4604480259023595110,30:4602678819172646912")
+    (w/check "sort.asc3" (hits-text (side/dan-sort-hits (list (cons 30 0.5) (cons 10 0.9) (cons 20 0.7)) nil 3)) "30:4602678819172646912,20:4604480259023595110,10:4606281698874543309")
+    (w/check "sort.k1of3" (hits-text (side/dan-sort-hits (list (cons 30 0.5) (cons 10 0.9) (cons 20 0.7)) t 1)) "10:4606281698874543309")
+    (w/check "sort.kover" (hits-text (side/dan-sort-hits (list (cons 30 0.5) (cons 10 0.9) (cons 20 0.7)) t 10)) "10:4606281698874543309,20:4604480259023595110,30:4602678819172646912")
+    (w/check "sort.reversed" (hits-text (side/dan-sort-hits (list (cons 10 0.9) (cons 20 0.7) (cons 30 0.5)) t 3)) "10:4606281698874543309,20:4604480259023595110,30:4602678819172646912")
+    (w/check "sort.duppk" (hits-text (side/dan-sort-hits (list (cons 5 0.5) (cons 5 1.5)) t 2)) "5:4609434218613702656,5:4602678819172646912")
+    (w/check "sort.negdesc" (hits-text (side/dan-sort-hits (list (cons 1 -1.0) (cons 2 -2.0) (cons 3 0.0)) t 3)) "3:0,1:13830554455654793216,2:13835058055282163712")
+    (w/check "sort.negasc" (hits-text (side/dan-sort-hits (list (cons 1 -1.0) (cons 2 -2.0) (cons 3 0.0)) nil 3)) "2:13835058055282163712,1:13830554455654793216,3:0")
+    (w/check "sort.naninfdesc" (hits-text (side/dan-sort-hits (list (cons 1 (inf)) (cons 2 (nan)) (cons 3 1.0)) t 3)) "2:18444492273895866368,1:9218868437227405312,3:4607182418800017408")
+    (w/check "sort.naninfasc" (hits-text (side/dan-sort-hits (list (cons 1 (inf)) (cons 2 (nan)) (cons 3 1.0)) nil 3)) "3:4607182418800017408,1:9218868437227405312,2:18444492273895866368")
+    (w/check "sort.nannan" (hits-text (side/dan-sort-hits (list (cons 2 (nan)) (cons 1 (nan))) t 2)) "1:18444492273895866368,2:18444492273895866368")
+    (w/check "sort.negzero" (hits-text (side/dan-sort-hits (list (cons 2 0.0) (cons 1 (bits->f64 9223372036854775808))) t 2)) "1:9223372036854775808,2:0")
+    (w/check "sort.negzeroflip" (hits-text (side/dan-sort-hits (list (cons 1 0.0) (cons 2 (bits->f64 9223372036854775808))) t 2)) "1:0,2:9223372036854775808")
+    (w/check "sort.negzeroasc" (hits-text (side/dan-sort-hits (list (cons 2 0.0) (cons 1 (bits->f64 9223372036854775808))) nil 2)) "1:9223372036854775808,2:0")
+    (w/check "sort.negzeroascflip" (hits-text (side/dan-sort-hits (list (cons 1 0.0) (cons 2 (bits->f64 9223372036854775808))) nil 2)) "1:0,2:9223372036854775808")
+    (w/check "sort.negzerok1desc" (hits-text (side/dan-sort-hits (list (cons 2 0.0) (cons 1 (bits->f64 9223372036854775808))) t 1)) "1:9223372036854775808")
+    (w/check "sort.negzerok1desckeep" (hits-text (side/dan-sort-hits (list (cons 1 0.0) (cons 2 (bits->f64 9223372036854775808))) t 1)) "1:0")
+    (w/check "sort.negzerok1asc" (hits-text (side/dan-sort-hits (list (cons 2 0.0) (cons 1 (bits->f64 9223372036854775808))) nil 1)) "1:9223372036854775808")
+    (w/check "sort.negzerok1asckeep" (hits-text (side/dan-sort-hits (list (cons 1 0.0) (cons 2 (bits->f64 9223372036854775808))) nil 1)) "1:0")
+    (w/check "sort.negzerorecip" (str (f64->bits (f64/ 1.0 (cdr (car (side/dan-sort-hits (list (cons 1 (bits->f64 9223372036854775808))) t 1)))))) "18442240474082181120")
+    (w/check "sort.poszerorecip" (str (f64->bits (f64/ 1.0 (cdr (car (side/dan-sort-hits (list (cons 1 0.0)) t 1)))))) "9218868437227405312")
+    (w/check "sort.infneg" (hits-text (side/dan-sort-hits (list (cons 1 (f64- 0.0 (inf))) (cons 2 0.0)) t 2)) "2:0,1:18442240474082181120")
+    (w/check "sort.nannan3" (hits-text (side/dan-sort-hits (list (cons 1 (nan)) (cons 3 (nan)) (cons 2 (nan))) t 3)) "1:18444492273895866368,2:18444492273895866368,3:18444492273895866368")
+    (w/check "sort.tiekeep" (hits-text (side/dan-sort-hits (list (cons 2 0.5) (cons 1 0.5)) t 1)) "1:4602678819172646912")
+    (w/check "sort.tiedrop" (hits-text (side/dan-sort-hits (list (cons 1 0.5) (cons 2 0.5)) t 1)) "1:4602678819172646912")
+    (w/check "sort.replace" (hits-text (side/dan-sort-hits (list (cons 10 0.9) (cons 20 0.7) (cons 30 0.8)) t 2)) "10:4606281698874543309,30:4605380978949069210")
+    (w/check "sort.desc6" (hits-text (side/dan-sort-hits (list (cons 60 0.1) (cons 10 0.9) (cons 50 0.3) (cons 20 0.7) (cons 40 0.5) (cons 30 0.6)) t 6)) "10:4606281698874543309,20:4604480259023595110,30:4603579539098121011,40:4602678819172646912,50:4599075939470750515,60:4591870180066957722")
+    (w/check "sort.asc6" (hits-text (side/dan-sort-hits (list (cons 60 0.1) (cons 10 0.9) (cons 50 0.3) (cons 20 0.7) (cons 40 0.5) (cons 30 0.6)) nil 6)) "60:4591870180066957722,50:4599075939470750515,40:4602678819172646912,30:4603579539098121011,20:4604480259023595110,10:4606281698874543309")
+    (w/check "sort.desc12" (hits-text (side/dan-sort-hits (list (cons 120 0.1) (cons 110 0.2) (cons 100 0.3) (cons 90 0.4) (cons 80 0.5) (cons 70 0.6) (cons 60 0.7) (cons 50 0.8) (cons 40 0.9) (cons 30 1.0) (cons 20 1.1) (cons 10 1.2)) t 12)) "10:4608083138725491507,20:4607632778762754458,30:4607182418800017408,40:4606281698874543309,50:4605380978949069210,60:4604480259023595110,70:4603579539098121011,80:4602678819172646912,90:4600877379321698714,100:4599075939470750515,110:4596373779694328218,120:4591870180066957722")
+    (w/check "sort.top5of12" (hits-text (side/dan-sort-hits (list (cons 120 0.1) (cons 110 0.2) (cons 100 0.3) (cons 90 0.4) (cons 80 0.5) (cons 70 0.6) (cons 60 0.7) (cons 50 0.8) (cons 40 0.9) (cons 30 1.0) (cons 20 1.1) (cons 10 1.2)) t 5)) "10:4608083138725491507,20:4607632778762754458,30:4607182418800017408,40:4606281698874543309,50:4605380978949069210")
+    (w/check "vec.nempty" (str (side/vecside-n (side/dan-vec-build nil))) "0")
+    (w/check "vec.topkempty" (hits-text (side/dan-vec-topk (side/dan-vec-build nil) (f2 0.0 0.0) 3)) "empty")
+    (w/check "vec.nsingle" (str (side/vecside-n (side/dan-vec-build (list (cons 7 (f2 0.0 0.0)))))) "1")
+    (w/check "vec.topksingle" (hits-text (side/dan-vec-topk (side/dan-vec-build (list (cons 7 (f2 0.0 0.0)))) (f2 0.0 0.0) 1)) "7:0")
+    (w/check "vec.nmulti" (str (side/vecside-n (side/dan-vec-build (vdocs)))) "3")
+    (w/check "vec.topkq0k2" (hits-text (side/dan-vec-topk (side/dan-vec-build (vdocs)) (f2 0.0 0.0) 2)) "7:0,9:4607182418800017408")
+    (w/check "vec.topkq0k10" (hits-text (side/dan-vec-topk (side/dan-vec-build (vdocs)) (f2 0.0 0.0) 10)) "7:0,9:4607182418800017408,11:4616189618054758400")
+    (w/check "vec.topkq1" (hits-text (side/dan-vec-topk (side/dan-vec-build (vdocs)) (f2 1.0 0.0) 2)) "9:0,7:4607182418800017408")
+    (w/check "vec.topkqmid" (hits-text (side/dan-vec-topk (side/dan-vec-build (vdocs)) (f2 0.0 1.0) 2)) "7:4607182418800017408,11:4607182418800017408")
+    (w/check "vec.dim3k2" (hits-text (side/dan-vec-topk (side/dan-vec-build (list (cons 1 (f3 1.0 2.0 3.0)) (cons 2 (f3 1.0 2.0 4.0)))) (f3 1.0 2.0 3.0) 2)) "1:0,2:4607182418800017408")
+    (w/check "vec.tiek2" (hits-text (side/dan-vec-topk (side/dan-vec-build (list (cons 10 (f2 0.0 0.0)) (cons 11 (f2 0.0 0.0)))) (f2 0.0 0.0) 2)) "10:0,11:0")
+    (w/check "vec.negk2" (hits-text (side/dan-vec-topk (side/dan-vec-build (list (cons 1 (f2 -1.0 0.0)) (cons 2 (f2 1.0 0.0)))) (f2 0.0 0.0) 2)) "1:4607182418800017408,2:4607182418800017408")
+    (w/check "vec.k0" (hits-text (side/dan-vec-topk (side/dan-vec-build (vdocs)) (f2 0.0 0.0) 0)) "empty")
+    (w/check "vec.kneg" (hits-text (side/dan-vec-topk (side/dan-vec-build (vdocs)) (f2 0.0 0.0) -1)) "empty")))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (rows)))

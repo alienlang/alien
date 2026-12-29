@@ -1,0 +1,74 @@
+;;; mTLS server refusal cases for db.acr_mtls, built with --acr for a real listener.
+;;; Each row queues a client that sends junk, then calls mtls-serve-once and accepts whatever is left.
+;;; A refused configuration answers no and leaves the client queued, so skipping a check changes the row.
+;;; A valid configuration answers no too, because the junk fails TLS, but it has taken the client.
+
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import db.acr_mtls :as mtls)
+(import str :as s)
+(import show :as w)
+
+;; Handler for server calls; the junk client never reaches it.
+(def- handler ((_peer str) (payload str)) -> str (str (len payload)))
+
+;; 32-byte key material with zero nowhere.
+(def- ok32 () -> str "0123456789abcdef0123456789abcdef")
+
+;; 32 NUL bytes.
+(def- zero32 () -> str (s/repeat (bytes-byte 0) 32))
+
+;; 1 plus 31 NULs.
+(def- head32 () -> str (cat "1" (s/repeat (bytes-byte 0) 31)))
+
+;; Descriptor of a socket result, or -1 when there is none.
+(def- fd-of ((x (? i64))) -> i64 (if (null x) -1 x))
+
+;; Queue one junk client, run the server call, then say whether that client is still on the listener.
+;; The accept waits 400 ms only when the queue is empty, because a queued client is ready at once.
+(def- probe ((lfd i64) (port i64) (cert str) (seed str) (keys (map str str)) (ms i64)) -> str (!io !fs-ro !try)
+  (let ((c (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+    (if (null c) "connect-failed"
+      (let* ((_w (net/acr-tcp-write-opt (fd-of c) "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" 5000))
+             (ok (mtls/mtls-serve-once lfd cert seed keys ms handler))
+             (a (net/acr-tcp-accept-opt lfd 400)))
+        (if (null a) nil (net/acr-tcp-close (fd-of a)))
+        (net/acr-tcp-close (fd-of c))
+        (cat (w/flag ok) "/" (if (null a) "gone" "queued"))))))
+
+;; Server cases: refused rows keep the client, valid rows take it.
+(def- serves ((lfd i64) (port i64) (cert str) (seed str)) -> str (!io !fs-ro !try)
+  (let* ((ok (ok32)) (keys (put (map) "p1" ok)))
+    (cat
+      (w/check "serve.ms0" (probe lfd port cert seed keys 0) "no/queued")
+      (w/check "serve.msneg" (probe lfd port cert seed keys -1) "no/queued")
+      (w/check "serve.ms60001" (probe lfd port cert seed keys 60001) "no/queued")
+      (w/check "serve.ms60000" (probe lfd port cert seed keys 60000) "no/gone")
+      (w/check "serve.seed31" (probe lfd port cert (sub ok 0 31) keys 1000) "no/queued")
+      (w/check "serve.seed33" (probe lfd port cert (cat ok "f") keys 1000) "no/queued")
+      (w/check "serve.seedzero" (probe lfd port cert (zero32) keys 1000) "no/queued")
+      (w/check "serve.seedhead" (probe lfd port cert (head32) keys 1000) "no/gone")
+      (w/check "serve.certempty" (probe lfd port "" seed keys 1000) "no/queued")
+      (w/check "serve.certjunk" (probe lfd port "junk" seed keys 1000) "no/queued")
+      (w/check "serve.key31" (probe lfd port cert seed (put (map) "p1" (sub ok 0 31)) 1000) "no/queued")
+      (w/check "serve.key33" (probe lfd port cert seed (put (map) "p1" (cat ok "f")) 1000) "no/queued")
+      (w/check "serve.keyzero" (probe lfd port cert seed (put (map) "p1" (zero32)) 1000) "no/queued")
+      (w/check "serve.peeremptykey" (probe lfd port cert seed (put (map) "" ok) 1000) "no/queued")
+      (w/check "serve.peerctlkey" (probe lfd port cert seed (put (map) (cat "p1" (bytes-byte 0)) ok) 1000) "no/queued")
+      (w/check "serve.peerctl0key" (probe lfd port cert seed (put (map) (cat (bytes-byte 0) "p1") ok) 1000) "no/queued")
+      (w/check "serve.peerdelkey" (probe lfd port cert seed (put (map) (cat "p1" (bytes-byte 127)) ok) 1000) "no/queued")
+      (w/check "serve.peerdel0key" (probe lfd port cert seed (put (map) (cat (bytes-byte 127) "p1") ok) 1000) "no/queued")
+      (w/check "serve.keybadsecond" (probe lfd port cert seed (put (put (map) "p1" ok) "p2" (sub ok 0 31)) 1000) "no/queued")
+      (w/check "serve.valid" (probe lfd port cert seed keys 1000) "no/gone")
+      (w/check "serve.keygoodtwo" (probe lfd port cert seed (put (put (map) "p1" ok) "p2" ok) 1000) "no/gone")
+      (w/check "serve.keysempty" (probe lfd port cert seed (map) 1000) "no/gone")
+      (w/check "serve.peer1280key" (probe lfd port cert seed (put (map) (cat (bytes-byte 128) "p1") ok) 1000) "no/gone")
+      (w/check "serve.peerspace0key" (probe lfd port cert seed (put (map) " p1" ok) 1000) "no/gone"))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !try !exec)
+  (let* ((cert (tls/acr-tls-self-signed-cert)) (lp (net/acr-tcp-listen-opt 0)))
+    (if (or (null lp) (fx<= (if (null lp) 0 (cdr lp)) 0))
+      (progn (print-err "listener setup failed") 1)
+      (let* ((lfd (car lp)) (rows (serves lfd (cdr lp) (car cert) (cdr cert))))
+        (net/acr-tcp-close lfd)
+        (w/finish rows)))))

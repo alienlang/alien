@@ -1,0 +1,112 @@
+;;; mTLS configuration cases for db.acr_mtls.
+;;; Client calls probe timeout, port, host, pin, secret, peer and payload edges.
+;;; Bad host bytes sit at index 0, at interior indices 1, 2, 4, 5 and 7, and at the end, so a scan that starts late, steps too far or checks only the ends changes a row.
+;;; Server refusals live in serve_fix, which needs a real listener.
+;;; Checks use LABEL=value rows with the computed text.
+;;; Answers come from an independent Python model of the predicates.
+
+(import db.acr_mtls :as mtls)
+(import result :as res)
+(import str :as s)
+(import show :as w)
+
+;; 32-byte key material with zero nowhere.
+(def- ok32 () -> str "0123456789abcdef0123456789abcdef")
+
+;; 32 NUL bytes.
+(def- zero32 () -> str (s/repeat (bytes-byte 0) 32))
+
+;; 31 NULs plus 1 as last byte.
+(def- tail32 () -> str (cat (s/repeat (bytes-byte 0) 31) "1"))
+
+;; 1 plus 31 NULs.
+(def- head32 () -> str (cat "1" (s/repeat (bytes-byte 0) 31)))
+
+;; 15 NULs, 1, 16 NULs.
+(def- mid32 () -> str (cat (s/repeat (bytes-byte 0) 15) "1" (s/repeat (bytes-byte 0) 16)))
+
+;; Text of a client call outcome.
+(def- fmt ((r (res/Result str str))) -> str
+  (match r ((res/Ok v) (cat "Ok:" v)) ((res/Err e) (cat "err:" e))))
+
+;; Maximum payload for peer p1 (len 2): 4194304-33-2.
+(def- p1max () -> str (s/repeat "a" 4194269))
+
+;; One byte past the p1 maximum.
+(def- p1over () -> str (cat (p1max) "b"))
+
+;; One byte past the peer1 maximum (peer len 5): 4194304-33-5+1.
+(def- peer5over () -> str (s/repeat "a" 4194267))
+
+;; Client cases; want text names the expected outcome.
+(def- calls () -> str (!io !fs-ro)
+  (let ((ok (ok32)))
+    (cat
+      (w/check "call.ms0" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" ok "hi" 0)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.msneg" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" ok "hi" -1)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.ms1hand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" ok "hi" 1)) "err:TLS RPC handshake failed")
+      (w/check "call.ms60000hand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" ok "hi" 60000)) "err:TLS RPC handshake failed")
+      (w/check "call.ms60001" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" ok "hi" 60001)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.port0" (fmt (mtls/mtls-call "127.0.0.1" 0 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.portneg" (fmt (mtls/mtls-call "127.0.0.1" -1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.port1hand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.port65535hand" (fmt (mtls/mtls-call "127.0.0.1" 65535 ok "p1" ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.port65536" (fmt (mtls/mtls-call "127.0.0.1" 65536 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.hostempty" (fmt (mtls/mtls-call "" 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.host256" (fmt (mtls/mtls-call (s/repeat "a" 256) 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.host255hand" (fmt (mtls/mtls-call (s/repeat "a" 255) 1 ok "p1" ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.host1hand" (fmt (mtls/mtls-call "1" 1 ok "p1" ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.hostspace" (fmt (mtls/mtls-call "127.0.0.1 " 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.hostnul" (fmt (mtls/mtls-call (cat "127.0.0.1" (bytes-byte 0)) 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.hostnl" (fmt (mtls/mtls-call "127.0.0.1\n" 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.hostdel" (fmt (mtls/mtls-call (cat "127.0.0.1" (bytes-byte 127)) 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.host128" (fmt (mtls/mtls-call (cat "127.0.0.1" (bytes-byte 128)) 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.hostbanghand" (fmt (mtls/mtls-call "!" 1 ok "p1" ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.hosttildehand" (fmt (mtls/mtls-call "~" 1 ok "p1" ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.hostspace0" (fmt (mtls/mtls-call " 127.0.0.1" 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.hostnul0" (fmt (mtls/mtls-call (cat (bytes-byte 0) "127.0.0.1") 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.hostctl0" (fmt (mtls/mtls-call (cat (bytes-byte 31) "127.0.0.1") 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.hostdel0" (fmt (mtls/mtls-call (cat (bytes-byte 127) "127.0.0.1") 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.host1280" (fmt (mtls/mtls-call (cat (bytes-byte 128) "127.0.0.1") 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.hostnul1" (fmt (mtls/mtls-call (cat "1" (bytes-byte 0) "27.0.0.1") 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.hostctl2" (fmt (mtls/mtls-call (cat "12" (bytes-byte 31) "7.0.0.1") 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.hostdel4" (fmt (mtls/mtls-call (cat "127." (bytes-byte 127) "0.0.1") 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.hostspace5" (fmt (mtls/mtls-call "127.0 .0.1" 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.host128at7" (fmt (mtls/mtls-call (cat "127.0.0" (bytes-byte 128) ".1") 1 ok "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.pin31" (fmt (mtls/mtls-call "127.0.0.1" 1 (sub ok 0 31) "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.pin33" (fmt (mtls/mtls-call "127.0.0.1" 1 (cat ok "f") "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.pinzero" (fmt (mtls/mtls-call "127.0.0.1" 1 (zero32) "p1" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.pinhand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.pintailhand" (fmt (mtls/mtls-call "127.0.0.1" 1 (tail32) "p1" ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.pinheadhand" (fmt (mtls/mtls-call "127.0.0.1" 1 (head32) "p1" ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.pinmidhand" (fmt (mtls/mtls-call "127.0.0.1" 1 (mid32) "p1" ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.sec31" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" (sub ok 0 31) "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.sec33" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" (cat ok "f") "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.seczero" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" (zero32) "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.sectailhand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" (tail32) "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.secheadhand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" (head32) "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.peerempty" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.peer256" (fmt (mtls/mtls-call "127.0.0.1" 1 ok (s/repeat "a" 256) ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.peer255hand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok (s/repeat "a" 255) ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.peer1hand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p" ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.peerspacehand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p 1" ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.peerctl31" (fmt (mtls/mtls-call "127.0.0.1" 1 ok (cat "p1" (bytes-byte 31)) ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.peerdel" (fmt (mtls/mtls-call "127.0.0.1" 1 ok (cat "p1" (bytes-byte 127)) ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.peer128hand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok (cat "p1" (bytes-byte 128)) ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.peernul" (fmt (mtls/mtls-call "127.0.0.1" 1 ok (cat "p1" (bytes-byte 0)) ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.peernl" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1\n" ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.peertildehand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "~" ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.peerctlmid" (fmt (mtls/mtls-call "127.0.0.1" 1 ok (cat "a" (bytes-byte 31) "c") ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.peerdelmid" (fmt (mtls/mtls-call "127.0.0.1" 1 ok (cat "a" (bytes-byte 127) "c") ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.peernul0" (fmt (mtls/mtls-call "127.0.0.1" 1 ok (cat (bytes-byte 0) "p1") ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.peerctl0" (fmt (mtls/mtls-call "127.0.0.1" 1 ok (cat (bytes-byte 31) "p1") ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.peerdel0" (fmt (mtls/mtls-call "127.0.0.1" 1 ok (cat (bytes-byte 127) "p1") ok "hi" 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.peerspace0hand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok " p1" ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.peer1280hand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok (cat (bytes-byte 128) "p1") ok "hi" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.payemptyhand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" ok "" 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.paymaxhand" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" ok (p1max) 1000)) "err:TLS RPC handshake failed")
+      (w/check "call.payover" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "p1" ok (p1over) 1000)) "err:invalid TLS RPC configuration or payload")
+      (w/check "call.payoverpeer5" (fmt (mtls/mtls-call "127.0.0.1" 1 ok "peer1" ok (peer5over) 1000)) "err:invalid TLS RPC configuration or payload"))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (w/finish (calls)))
