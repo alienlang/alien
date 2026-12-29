@@ -1,0 +1,50 @@
+;;; tests/db_mobile/playground_pages_mods/playground_pages_publish.aln -- Bundle publisher runs and the native playground core suites.
+(module playground_pages_mods.playground_pages_publish
+  (export publish-pages run-publish-pages run-core-suite)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Invoke the bundle publisher with optional verification-only flags.
+  (def publish-pages ((root str) (wd str) (flags (list str))) -> (tuple i64 str str) (!exec !try)
+    (sh/exec-cmd
+      (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                    (sh/path-join root "examples/db_mobile/playground/publish_pages.aln") "--out-dir" wd)
+              flags)
+      ""))
+
+  ;; Build and verify the offline CSP-clean playground bundle into wd.
+  (def run-publish-pages ((root str) (wd str)) -> i64 (!io !exec !try)
+    (let* ((r (publish-pages root wd nil)))
+      (if (not (equal (at r 1) "")) (print (s/rstrip-nl (at r 1))) 0)
+      (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) 0)
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] db_mobile publish_pages"))
+        0
+        (progn (print-err "[FAIL] playground_pages_test: publish_pages verification failed") 1))))
+
+  ;; Return the playground core module filenames (pure pg_*.aln siblings of playground_core_wasm.aln) in dir.
+  (def- core-modules ((names (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null names) acc)
+      ((and (s/starts-with (car names) "pg_") (s/ends-with (car names) ".aln"))
+       (core-modules (cdr names) (cons (car names) acc)))
+      (t (core-modules (cdr names) acc))))
+
+  ;; Run a pure suite with the checkout's playground modules on the import path.
+  (def- run-pure-suite ((root str) (name str)) -> i64 (!io !fs-ro !exec !try)
+    (let* ((pg-dir (sh/path-join root "examples/db_mobile/playground"))
+           (mods (core-modules (sys-readdir pg-dir) nil))
+           (suite (sh/path-join root (cat "tests/db_mobile/playground/" name ".aln")))
+           (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                 "--lib-dir" pg-dir "--caps" "none" "-O2" "--strict-types" "--file" suite "--run" "main")
+                           ""))
+           (lines (s/split-lines (s/trim (at r 1))))
+           (last (if (null lines) "" (car (reverse lines)))))
+      (if (and (fx= (at r 0) 0) (fx>= (len mods) 4) (equal last "0"))
+        (progn (print (cat "[PASS] " name ": " (str (len mods)) " pg_*.aln modules (native, --caps none)"))
+               0)
+        (progn (print-err (cat "[FAIL] " name ": rc=" (str (at r 0)) " group=" last " " (at r 2))) 1))))
+
+  ;; Run the pure playground core suite, then the controller boot-plan suite.
+  (def run-core-suite ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((rc (run-pure-suite root "playground_core_suite")))
+      (if (fx= rc 0) (run-pure-suite root "playground_ctrl_suite") rc))))

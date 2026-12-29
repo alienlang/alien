@@ -1,0 +1,101 @@
+;;; tests/db_mobile/playground_pages_mods/playground_pages_assets.aln -- Bundle asset verifier fixtures: digests, case tables and checks.
+(module playground_pages_mods.playground_pages_assets
+  (export AssetCase make-AssetCase AssetCase-label AssetCase-needle AssetCase-replacement AssetCase-pass AssetCase-message
+    check-asset html-cases css-cases)
+  (import sh :as sh)
+  (import str :as s)
+  (import playground_pages_mods.playground_pages_publish :only (publish-pages))
+
+  ;; Convert raw 32-byte SHA-256 string to 64-char lowercase hex.
+  (def- hex-loop ((b str) (i i64) (n i64) (sb any)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((v (byte b i)) (hx "0123456789abcdef"))
+        (hex-loop b (fx+ i 1) n
+                  (strbuf-push-byte! (strbuf-push-byte! sb (byte hx (fxshr v 4)))
+                                     (byte hx (fxand v 15)))))))
+
+  ;; Compute lowercase hex SHA-256 digest of s.
+  (def- sha256-hex ((s str)) -> str
+    (let ((h (sha256 s))) (hex-loop h 0 (len h) (strbuf-new 64))))
+
+  ;; Replace first occurrence of old with rep in s.
+  (def- replace-once ((s str) (old str) (rep str)) -> str
+    (let ((i (string-find s old 0)))
+      (if (fx< i 0) s (cat (sub s 0 i) rep (sub s (fx+ i (len old)) (len s))))))
+
+  ;; Verify publish_pages.aln --check-only result (pass or reject with expected reason) for a modified bundle asset.
+  (def- test-one-asset-check ((root str) (wd str) (fname str) (orig str) (orig-mf str) (orig-sha str)
+                              (mut str) (expect-pass bool) (expect-msg str) (label str)) -> i64
+                              (!io !fs !fs-ro !exec !try)
+    (let* ((ap (sh/path-join wd fname))
+           (mf-p (sh/path-join wd "playground_manifest.json"))
+           (mut-sha (sha256-hex mut))
+           (old-ent (cat "\"" fname "\":{\"bytes\":" (str (len orig)) ",\"sha256\":\"" orig-sha "\"}"))
+           (new-ent (cat "\"" fname "\":{\"bytes\":" (str (len mut)) ",\"sha256\":\"" mut-sha "\"}"))
+           (mut-mf (replace-once orig-mf old-ent new-ent))
+           (_w1 (write-file ap mut))
+           (_w2 (write-file mf-p mut-mf))
+           (r (publish-pages root wd (list "--check-only")))
+           (out (cat (at r 1) (at r 2)))
+           (_r1 (write-file ap orig))
+           (_r2 (write-file mf-p orig-mf))
+           (ok (if expect-pass
+                 (fx= (at r 0) 0)
+                 (and (not (fx= (at r 0) 0))
+                      (or (equal expect-msg "") (s/contains out expect-msg))))))
+      (if ok
+        0
+        (progn
+          (print-err (cat "[FAIL] playground_pages_test: unexpected publish_pages result for " label
+                          " (rc=" (str (at r 0)) ", out=" out ")"))
+          1))))
+
+  ;; One bundle fixture edit and the verifier result it must produce.
+  (struct AssetCase (label str) (needle str) (replacement str) (pass bool) (message str))
+
+  ;; Apply each fixture edit to the original asset, refreshing its manifest digest for the verifier.
+  ;; An empty needle appends the replacement. Each case restores both files before the next case.
+  (def- check-asset-cases ((root str) (wd str) (fname str) (orig str) (mf str) (sha str) (cases (list AssetCase)))
+      -> i64 (!io !fs !fs-ro !exec !try)
+    (if (null cases)
+      0
+      (let* ((c (car cases))
+             (needle (AssetCase-needle c))
+             (rep (AssetCase-replacement c))
+             (mut (if (equal needle "") (cat orig rep) (replace-once orig needle rep)))
+             (rc (test-one-asset-check root wd fname orig mf sha mut (AssetCase-pass c) (AssetCase-message c)
+                                       (AssetCase-label c))))
+        (if (fx= rc 0) (check-asset-cases root wd fname orig mf sha (cdr cases)) rc))))
+
+  ;; Read the original asset and manifest once for this group of verifier fixtures.
+  (def check-asset ((root str) (wd str) (file str) (cases (list AssetCase))) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((orig (read-file (sh/path-join wd file)))
+          (mf (read-file (sh/path-join wd "playground_manifest.json"))))
+      (check-asset-cases root wd file orig mf (sha256-hex orig) cases)))
+
+  ;; The HTML verifier exercises attribute boundaries, script inventory, and comment handling.
+  (def html-cases () -> (list AssetCase)
+    (let ((script "<script type=\"module\" src=\"./playground_app.mjs\"></script>")
+          (missing "index.html must contain at least one local <script> tag"))
+      (list
+        (make-AssetCase "slash-onclick" "</body>" "<div/onclick=\"alert(1)\"></div></body>" nil "")
+        (make-AssetCase "quote-adj-onerror" "</body>" "<img src=\"./index.html\"onerror=\"alert(1)\"></body>" nil "")
+        (make-AssetCase "quoted-gt-onclick" "</body>" "<div title=\"a>b\" onclick=\"alert(1)\"></div></body>" nil "")
+        (make-AssetCase "slash-style" "</body>" "<div/style=\"color:red\"></div></body>" nil "")
+        (make-AssetCase "zero-script-tags" script "" nil missing)
+        (make-AssetCase "commented-out-script-tag" script (cat "<!-- " script " -->") nil missing)
+        (make-AssetCase "quoted-html-attr-comment-token" "</body>" "<div data-note=\"<!-- ok\"></div></body>" t "")
+        (make-AssetCase "unclosed-html-comment" "</body>" "<!-- unclosed</body>" nil "unclosed HTML comment"))))
+
+  ;; The CSS verifier exercises declaration order, comments, and quoted comment tokens.
+  (def css-cases () -> (list AssetCase)
+    (let ((hidden "[hidden] {\n  display: none !important;\n}"))
+      (list
+        (make-AssetCase "multiline-html-body-overflow-x" "html,\nbody {" "html,\nbody {\n  overflow-x: hidden;" nil "")
+        (make-AssetCase "reordered-hidden-css" "display: none !important;" "!important none display:;" nil "")
+        (make-AssetCase "commented-out-hidden-css" hidden (cat "/* " hidden " */") nil
+                        "playground.css missing [hidden] rule block")
+        (make-AssetCase "quoted-css-string-comment-token" "" "\n.quote-check::after { content: \"/* ok\"; }\n" t "")
+        (make-AssetCase "escaped-quote-before-unclosed-css-comment" "" "\n.esc\\\"sel { color: red; } /* unclosed\n" nil
+                        "unclosed CSS comment")))))

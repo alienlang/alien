@@ -1,0 +1,70 @@
+;;; tests/db_mobile/playground_pages_mods/playground_pages_checks.aln -- Negative security checks: stray files, symlinked out-dirs, CSP, tampered Wasm and app URLs.
+(module playground_pages_mods.playground_pages_checks
+  (export test-rejects-stray-file test-rejects-symlink-out test-rejects-csp-bypasses test-rejects-app-urls test-rejects-tampered-core-wasm)
+  (import sh :as sh)
+  (import playground_pages_mods.playground_pages_publish :only (publish-pages))
+  (import playground_pages_mods.playground_pages_assets :only (make-AssetCase check-asset html-cases css-cases))
+
+  ;; Verify publish_pages.aln --check-only rejects a bundle containing any stray file.
+  (def test-rejects-stray-file ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((stray (sh/path-join wd "stray.txt"))
+           (_w (write-file stray "unexpected"))
+           (r (publish-pages root wd (list "--check-only")))
+           (_u (sys-unlink stray)))
+      (if (not (fx= (at r 0) 0))
+        0
+        (progn (print-err "[FAIL] playground_pages_test: publish_pages failed to reject stray file") 1))))
+
+  ;; Verify build_playground.aln refuses a symlinked --out-dir without clobbering the target.
+  (def test-rejects-symlink-out ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((base (sh/mktemp-dir "dbm-pg-symtest"))
+           (victim-dir (sh/path-join base "victim"))
+           (victim-file (sh/path-join victim-dir "index.html"))
+           (sym-out (sh/path-join base "sym_out"))
+           (_m (sh/mkdir-p victim-dir))
+           (_w (write-file victim-file "KEEP_INTACT"))
+           (_ln (sh/exec-cmd (list "ln" "-s" victim-dir sym-out) ""))
+           (alien-run (sh/path-join root "build/alien-run"))
+           (lib-dir (sh/path-join root "lib"))
+           (bld (sh/path-join root "examples/db_mobile/playground/build_playground.aln"))
+           (r (sh/exec-cmd (list alien-run "--lib-dir" lib-dir bld "--out-dir" sym-out) ""))
+           (after (read-file victim-file))
+           (_rm (sh/rm-rf base)))
+      (if (and (not (fx= (at r 0) 0)) (equal after "KEEP_INTACT"))
+        0
+        (progn (print-err "[FAIL] playground_pages_test: build_playground did not refuse symlinked out-dir") 1))))
+
+  ;; Verify publish_pages.aln --check-only rejects CSP/CSS violations and preserves quoted comment tokens.
+  (def test-rejects-csp-bypasses ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((rc (check-asset root wd "index.html" (html-cases))))
+      (if (fx= rc 0) (check-asset root wd "playground.css" (css-cases)) rc)))
+
+  ;; Verify publish_pages.aln --check-only rejects a tampered bundle Wasm binary.
+  (def- test-rejects-tampered-wasm ((root str) (wd str) (fname str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((wp (sh/path-join wd fname))
+           (orig (read-file wp))
+           (bad (cat (sub orig 0 (fx- (len orig) 1)) (bytes-byte (fxxor (byte orig (fx- (len orig) 1)) 1))))
+           (_w (write-file wp bad))
+           (r (publish-pages root wd (list "--check-only")))
+           (_r (write-file wp orig)))
+      (if (not (fx= (at r 0) 0))
+        0
+        (progn (print-err (cat "[FAIL] playground_pages_test: publish_pages failed to reject tampered " fname)) 1))))
+
+  ;; The only allowed external URL in the app is the single exact SVG namespace declaration.
+  (def test-rejects-app-urls ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((ns "'http://www.w3.org/2000/svg'")
+          (msg "forbidden external pattern 'http://' in playground_app.mjs"))
+      (check-asset root wd "playground_app.mjs"
+        (list
+          (make-AssetCase "extra-url" "" "// http://evil.example\n" nil msg)
+          (make-AssetCase "lengthened-svg-ns" ns "'http://www.w3.org/2000/svg/extra'" nil msg)
+          (make-AssetCase "indented-svg-ns" "\nconst SVG_NS = " "\n  const SVG_NS = " nil msg)
+          (make-AssetCase "recased-svg-ns" "\nconst SVG_NS = " "\nconst Svg_Ns = " nil msg)
+          (make-AssetCase "duplicate-svg-ns" "" (cat "const SVG_NS = " ns ";\n") nil msg)
+          (make-AssetCase "second-svg-ns" "" (cat "export const NS2 = " ns ";\n") nil msg)))))
+
+  ;; Verify publish_pages.aln --check-only rejects tampered playground_core.wasm and web_codec.wasm binaries.
+  (def test-rejects-tampered-core-wasm ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((c1 (test-rejects-tampered-wasm root wd "playground_core.wasm")))
+      (if (fx= c1 0) (test-rejects-tampered-wasm root wd "web_codec.wasm") c1))))
