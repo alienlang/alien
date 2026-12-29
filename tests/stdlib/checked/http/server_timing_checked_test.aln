@@ -1,0 +1,254 @@
+;;; Server-Timing byte grammar, diagnostics, affine writers and allocation probes.
+(import server_timing_checked :as st)
+
+;; Copy exact bytes into a caller-owned test buffer.
+(def- put ((s str) (i i64) (p i64) (b !u8-vec)) -> !u8-vec
+  (if (fx= i (len s)) b (put s (fx+ i 1) (fx+ p 1) (u8-vec-set b p (byte s i)))))
+;; Valid-looking bytes beyond the slice expose both overread and overacceptance.
+(def- wire ((s str) (p i64)) -> u8-vec
+  (put s 0 p (put "9\",z" 0 (fx+ p (len s)) (u8-vec-make (fx+ (fx+ p (len s)) 4) 97))))
+;; Compare a contiguous portion with an independent expected wire image.
+(def- matches? ((b &u8-vec) (p i64) (s str) (i i64)) -> bool
+  (or (fx= i (len s)) (and (fx= (u8-vec-ref b p) (byte s i)) (matches? b (fx+ p 1) s (fx+ i 1)))))
+;; Check all canaries after an expected atomic refusal.
+(def- canaries? ((b &u8-vec) (i i64)) -> bool
+  (or (fx= i (u8-vec-len b)) (and (fx= (u8-vec-ref b i) 165) (canaries? b (fx+ i 1)))))
+;; Check the complete validator diagnostic, including cleared fields and tail.
+(def- fault? ((s str) (p i64) (f i64) (ml i64) (mm i64) (mp i64) (rc i64) (at i64)) -> bool
+  (let ((m (st/server-timing-validate-into (wire s p) p (fx+ p (len s)) f ml mm mp (i64-vec-make 7 88))))
+    (and (fx= (st/server-timing-meta-ref m 0) rc) (fx= (st/server-timing-meta-ref m 4) (if (fx< at 0) at (fx+ p at)))
+         (fx= (st/server-timing-meta-ref m 1) -1) (fx= (st/server-timing-meta-ref m 2) -1)
+         (fx= (st/server-timing-meta-ref m 3) -1) (fx= (st/server-timing-meta-ref m 5) -1)
+         (fx= (i64-vec-ref m 6) 88))))
+;; Ordered, absolute failure diagnostics at both zero and nonzero starts.
+(def- faults? ((p i64)) -> bool
+  (and (fault? "@" p 8 0 0 0 -1 -1) (fault? "@" p 0 -1 0 0 -1 -1) (fault? "@" p 0 10 -1 0 -1 -1)
+       (fault? "@" p -1 10 0 0 -1 -1) (fault? "@" p 0 10 0 -1 -1 -1) (fault? "@" p 0 10 0 17 -1 -1)
+       (fault? "@" p 0 0 0 0 -2 0) (fault? " @" p 0 10 0 16 -3 1) (fault? "a, @" p 0 10 1 16 -3 3)
+       (fault? "a ;@" p 0 10 1 0 -4 2) (fault? "a;x=1;!" p 0 10 1 1 -4 5)
+       (fault? ",a" p 1 10 2 16 -5 0) (fault? "a, \t" p 1 10 2 16 -5 1) (fault? "a, ,b" p 1 10 2 16 -5 3)
+       (fault? "a b" p 0 10 2 16 -6 2) (fault? "a; =x" p 0 10 2 16 -6 3) (fault? "a; x \t" p 0 10 2 16 -6 6)
+       (fault? "a; x = 'a'@" p 0 100 2 16 -6 10) (fault? "a;x=" p 0 10 2 16 -7 4)
+       (fault? "a;x=\"a" p 0 10 2 16 -7 6) (fault? "a;x=\"\\" p 0 10 2 16 -7 6)
+       (fault? "a;x=\"\\\r\"" p 0 10 2 16 -7 6) (fault? "a;x=\"\n\"" p 0 10 2 16 -7 5)
+       (fault? "a;dur=" p 2 10 2 16 -7 6) (fault? "a;dur=\"\"" p 2 10 2 16 -8 7)
+       (fault? "a;dur=+1" p 2 10 2 16 -8 6) (fault? "a;dur=-1" p 2 10 2 16 -8 6)
+       (fault? "a;dur=1." p 2 10 2 16 -8 8) (fault? "a;dur=.1" p 2 10 2 16 -8 6)
+       (fault? "a;dur=1.2.3" p 2 100 2 16 -8 9) (fault? "a;dur=1.0001" p 2 100 2 16 -8 11)
+       (fault? "a;dur=1junk" p 2 100 2 16 -8 7) (fault? "a;dur=\"+\r\"" p 2 100 2 16 -8 7)
+       (fault? "a;dur=\".\"" p 2 100 2 16 -8 7) (fault? "a;dur=\"/\"" p 2 100 2 16 -8 7)
+       (fault? "a;dur=\"\\/\"" p 2 100 2 16 -8 8) (fault? "a;dur=1000000000000000junk" p 2 100 2 16 -9 21)
+       (fault? "a;dur=0; DuR = @" p 6 100 2 16 -10 9)
+       (fault? "a;DesC=x; desc" p 4 100 2 16 -10 10)
+       (fault? "a;xyz=\";,\\\"\"; p=0; XyZ=?" p 4 100 2 16 -10 19)))
+;; Check every metric and parameter field, including exact raw quoted spans.
+(def- iterators? () -> bool
+  (let* ((s " \tfOo ; DuR = \"12.0\\3\" ; DeSc=\"\\a,;\\\"\\\\\" ,z\t") (p 3) (e (fx+ p (len s))) (b (wire s p))
+         (m (st/server-timing-validate-into b p e 7 (len s) 2 16 (i64-vec-make 7 88)))
+         (a (st/server-timing-next-metric-into b p e 7 16 (i64-vec-make 14 88)))
+         (b1 (st/server-timing-next-metric-into b (st/server-timing-metric-ref a 12) e 7 16 (i64-vec-make 13 88)))
+         (b2 (st/server-timing-next-metric-into b (st/server-timing-metric-ref b1 12) e 7 16 (i64-vec-make 13 88)))
+         (pe (st/server-timing-metric-ref a 11))
+         (x (st/server-timing-next-param-into b (st/server-timing-metric-ref a 10) pe 7 (i64-vec-make 8 88)))
+         (y (st/server-timing-next-param-into b (st/server-timing-param-ref x 6) pe 7 (i64-vec-make 7 88)))
+         (z (st/server-timing-next-param-into b (st/server-timing-param-ref y 6) pe 7 (i64-vec-make 7 88))))
+    (and (fx= (st/server-timing-meta-ref m 0) 0) (fx= (st/server-timing-meta-ref m 1) 2)
+         (fx= (st/server-timing-meta-ref m 2) 5) (fx= (st/server-timing-meta-ref m 3) pe)
+         (fx= (st/server-timing-meta-ref m 4) e) (fx= (st/server-timing-meta-ref m 5) 3) (fx= (i64-vec-ref m 6) 88)
+         (fx= (st/server-timing-metric-ref a 0) 1) (fx= (st/server-timing-metric-ref a 1) 5)
+         (fx= (st/server-timing-metric-ref a 2) 8) (fx= (st/server-timing-metric-ref a 3) 1)
+         (fx= (st/server-timing-metric-ref a 4) 12) (fx= (st/server-timing-metric-ref a 5) 30)
+         (fx= (st/server-timing-metric-ref a 6) 1) (fx= (st/server-timing-metric-ref a 7) (st/server-timing-param-ref y 3))
+         (fx= (st/server-timing-metric-ref a 8) pe) (fx= (st/server-timing-metric-ref a 9) 1)
+         (fx= (st/server-timing-metric-ref a 10) 8) (fx= (st/server-timing-metric-ref a 12) (fx- e 2))
+         (fx= (i64-vec-ref a 13) 88) (fx= (st/server-timing-metric-ref b1 0) 1)
+         (fx= (st/server-timing-metric-ref b1 1) (fx- e 2)) (fx= (st/server-timing-metric-ref b1 2) (fx- e 1))
+         (fx= (st/server-timing-metric-ref b1 3) 0) (fx= (st/server-timing-metric-ref b1 4) -1)
+         (fx= (st/server-timing-metric-ref b1 5) -1) (fx= (st/server-timing-metric-ref b1 6) 0)
+         (fx= (st/server-timing-metric-ref b1 7) -1) (fx= (st/server-timing-metric-ref b1 8) -1)
+         (fx= (st/server-timing-metric-ref b1 9) 0) (fx= (st/server-timing-metric-ref b1 10) (fx- e 1))
+         (fx= (st/server-timing-metric-ref b1 11) (fx- e 1)) (fx= (st/server-timing-metric-ref b2 0) 0)
+         (fx= (st/server-timing-metric-ref b2 12) e) (fx= (st/server-timing-metric-ref b2 1) -1)
+         (fx= (st/server-timing-param-ref x 0) 1) (fx= (st/server-timing-param-ref x 1) 11)
+         (fx= (st/server-timing-param-ref x 2) 14) (fx= (st/server-timing-param-ref x 3) 17)
+         (fx= (st/server-timing-param-ref x 4) 25) (fx= (st/server-timing-param-ref x 5) 1)
+         (fx= (st/server-timing-param-ref x 6) 25) (fx= (i64-vec-ref x 7) 88)
+         (fx= (st/server-timing-param-ref y 0) 1) (fx= (st/server-timing-param-ref y 1) 28)
+         (fx= (st/server-timing-param-ref y 2) 32) (fx= (st/server-timing-param-ref y 3) 33)
+         (fx= (st/server-timing-param-ref y 4) pe) (fx= (st/server-timing-param-ref y 5) 1)
+         (fx= (st/server-timing-param-ref z 0) 0) (fx= (st/server-timing-param-ref z 1) -1)
+         (fx= (st/server-timing-param-ref z 6) pe))))
+;; Check decimal limits and exact extraction without float rounding.
+(def- dur? ((s str) (f i64) (has i64) (ms i64) (us i64)) -> bool
+  (let ((m (st/server-timing-next-metric-into (wire s 2) 2 (fx+ 2 (len s)) f 16 (i64-vec-make 13 88))))
+    (and (fx= (st/server-timing-metric-ref m 0) 1) (fx= (st/server-timing-metric-ref m 3) has)
+         (fx= (st/server-timing-metric-ref m 4) ms) (fx= (st/server-timing-metric-ref m 5) us))))
+;; Lenient empty slots, duplicates, unknown names and all timing scales.
+(def- policies? () -> bool
+  (let* ((s ", , a;desc=first;dESC=second,,b;dur=x;dur=22, ,") (e (fx+ 2 (len s))) (b (wire s 2))
+         (m (st/server-timing-validate-into b 2 e 0 (len s) 2 16 (i64-vec-make 6 88)))
+         (e0 (st/server-timing-validate-into (wire " \t" 2) 2 4 7 2 0 0 (i64-vec-make 6 88))))
+    (and (fx= (st/server-timing-meta-ref m 0) 0) (fx= (st/server-timing-meta-ref m 1) 2)
+         (fx= (st/server-timing-meta-ref m 5) 3) (fx= (st/server-timing-meta-ref e0 0) 0)
+         (fx= (st/server-timing-meta-ref e0 1) 0) (fx= (st/server-timing-meta-ref e0 2) -1)
+         (fx= (st/server-timing-meta-ref e0 3) -1) (fx= (st/server-timing-meta-ref e0 4) 4)
+         (fx= (st/server-timing-meta-ref e0 5) 0)
+         (dur? "a;DuR=000999999999999999.999000" 2 1 999999999999999 999)
+         (dur? "a;dur=1.2" 2 1 1 200) (dur? "a;dur=0.00" 2 1 0 0) (dur? "a;dur=2" 2 1 2 0)
+         (dur? "a;dur=\"\\1\\.\\0\\0\\1\"" 2 1 1 1) (dur? "a;Dur=42;dur=1" 2 1 42 0)
+         (dur? "a;dUr=+1;dur=2" 0 0 -1 -1) (dur? "a;dur=1000000000000000" 0 0 -1 -1)
+         (dur? "a;durX=1;duX=2;xur=3;dXr=4" 7 0 -1 -1))))
+;; Canonical output is exact, leaves canaries and agrees with both size checks.
+(def- emitters? () -> bool
+  (let* ((s " \tCache ; ExT = toKen ; DESC = \"\\a;\\\"\\\\\" \t") (p 3) (e (fx+ p (len s))) (b (wire s p))
+         (want "Cache;ext=toKen;desc=\"a;\\\"\\\\\"") (n (len want)) (wp 2) (room (fx+ wp n))
+         (out (st/server-timing-emit-metric-into b p e 7 16 (u8-vec-make (fx+ room 2) 165) wp room))
+         (par (wire " \t;  DeSc = \"\\a;\\\"\\\\\" \t" 4)) (pe (fx- (u8-vec-len par) 4))
+         (pa (st/server-timing-emit-param-into par 4 pe 7 (u8-vec-make 22 165) wp 16)))
+    (and (fx= (st/server-timing-metric-wire-size b p e 7 16) n)
+         (fx= (st/server-timing-emit-metric-check b p e 7 16 wp room) n)
+         (fx= (st/server-timing-emit-metric-check b p e 7 16 wp (fx- room 1)) -11)
+         (fx= (st/server-timing-emit-metric-check b p e 7 16 5 4) -1)
+         (matches? out wp want 0) (fx= (u8-vec-ref out 1) 165) (fx= (u8-vec-ref out room) 165)
+         (fx= (st/server-timing-param-wire-size par 4 pe 7) 14)
+         (fx= (st/server-timing-emit-param-check par 4 pe 7 wp 16) 14)
+         (fx= (st/server-timing-emit-param-check par 4 pe 7 wp 15) -11)
+         (fx= (st/server-timing-emit-param-check par 4 pe 7 -1 14) -1)
+         (matches? pa wp ";desc=\"a;\\\"\\\\\"" 0) (fx= (u8-vec-ref pa 1) 165) (fx= (u8-vec-ref pa 16) 165)
+         (canaries? (st/server-timing-emit-param-into par 4 pe 7 (u8-vec-make 20 165) wp 15) 0)
+         (canaries? (st/server-timing-emit-param-into par 4 pe 7 (u8-vec-make 20 165) wp 21) 0)
+         (canaries? (st/server-timing-emit-metric-into b p e 7 16 (u8-vec-make room 165) wp (fx- room 1)) 0)
+         (canaries? (st/server-timing-emit-metric-into b p e 7 16 (u8-vec-make room 165) wp (fx+ room 1)) 0)
+         (canaries? (st/server-timing-emit-metric-into b -1 e 7 16 (u8-vec-make room 165) wp room) 0)
+         (canaries? (st/server-timing-emit-param-into par 4 (fx- pe 4) 7 (u8-vec-make 20 165) wp 20) 0)
+         (fx= (st/server-timing-metric-wire-size (wire "a,b" 0) 0 3 0 16) -6)
+         (fx= (st/server-timing-param-wire-size (wire ";a=b;c=d" 0) 0 8 0) -6))))
+
+;; Character classes are listed independently of the parser's range checks.
+(def- token-byte? ((b i64) (p i64)) -> bool
+  (let ((chars "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"))
+    (and (fx< p (len chars)) (or (fx= b (byte chars p)) (token-byte? b (fx+ p 1))))))
+;; Mutate every byte at each lexical border at a nonzero source offset.
+(def- byte-case? ((c i64) (s str) (p i64) (rc i64) (off i64)) -> bool
+  (let* ((e (fx+ (len s) 2)) (b (u8-vec-set (put s 0 2 (u8-vec-make (fx+ e 3) 120)) p c))
+         (m (st/server-timing-validate-into b 2 e 7 100 5 16 (i64-vec-make 6 -1))))
+    (and (fx= (st/server-timing-meta-ref m 0) rc) (fx= (st/server-timing-meta-ref m 4) (if (fx= rc 0) e off)))))
+;; Exhaustive tchar, qdtext and quoted-pair sweep; structural bytes have own vectors.
+(def- bytes? ((c i64)) -> bool
+  (if (fx= c 256) t
+    (let* ((tok (token-byte? c 0)) (q (or (fx= c 9) (and (fx>= c 32) (not (fx= c 127)))))
+           (space (or (fx= c 9) (fx= c 32))))
+      (and (byte-case? c "Xz" 2 (cond ((or tok space) 0) ((fx= c 44) -5) (t -6)) 2)
+           (byte-case? c "m;X=v" 4 (if tok 0 -6) (if space 5 4))
+           (byte-case? c "m;k=X" 6 (if tok 0 -7) (if (or space (fx= c 34)) 7 6))
+           (byte-case? c "m;k=\"X\"" 7 (cond ((fx= c 34) -6) ((or (not q) (fx= c 92)) -7) (t 0))
+             (cond ((fx= c 34) 8) ((fx= c 92) 9) (t 7)))
+           (byte-case? c "m;k=\"\\X\"" 8 (if q 0 -7) 8)
+           (bytes? (fx+ c 1))))))
+
+;; Store raw foreign i64 values; the checked readers must not box these words.
+(def- poison ((n i64) (i i64) (v !i64-vec)) -> !i64-vec
+  (if (fx= i n) v
+    (poison n (fx+ i 1)
+      (cond ((fx= (fxmod i 4) 0) (i64-vec-set v i 9223372036854775807))
+            ((fx= (fxmod i 4) 1) (i64-vec-set v i -9223372036854775808))
+            ((fx= (fxmod i 4) 2) (i64-vec-set v i 1152921504606846976))
+            (t (i64-vec-set v i -1152921504606846977))))))
+;; Check every reader at each valid and invalid index on poison or short vectors.
+(def- raw-readers? ((m &i64-vec) (i i64)) -> bool
+  (or (fx= i 15)
+      (and (fx= (st/server-timing-meta-ref m i) -1) (fx= (st/server-timing-metric-ref m i) -1)
+           (fx= (st/server-timing-param-ref m i) -1) (raw-readers? m (fx+ i 1)))))
+;; Short buffers are untouched for any contents, with no allocation in the API.
+(def- short-work ((b &u8-vec) (n i64) (m !i64-vec)) -> !i64-vec
+  (let* (((x !i64-vec) (if (fx< n 6) (st/server-timing-validate-into b 1 4 7 5 1 16 m) m))
+         ((y !i64-vec) (if (fx< n 7) (st/server-timing-next-param-into b 1 4 7 x) x)))
+    (st/server-timing-next-metric-into b 1 4 7 16 y)))
+;; Keep setup allocation identical in the two GC runs, one short size at a time.
+(def- short-runs? ((b &u8-vec) (n i64) (m !i64-vec) (rounds i64)) -> bool
+  (if (fx= rounds 0) t
+    (let (((z !i64-vec) (short-work b n m)))
+      (and (raw-readers? z -1) (or (fx= n 0) (u64= (u64+ (i64-vec-ref z 0) 0) 9223372036854775807))
+           (short-runs? b n z (fx- rounds 1))))))
+;; Exercise 0..12 slot vectors, not just a representative short workspace.
+(def- all-shorts? ((b &u8-vec) (n i64) (rounds i64)) -> bool
+  (or (fx= n 13) (and (short-runs? b n (poison n 0 (i64-vec-make n 9)) rounds) (all-shorts? b (fx+ n 1) rounds))))
+;; The hot probe includes accepted validation, both iterators, and both writers.
+(def- reuse ((b &u8-vec) (e i64) (n i64) (raw &i64-vec) (m !i64-vec) (a !i64-vec) (p !i64-vec)
+             (d !u8-vec) (score i64)) -> i64
+  (if (fx= n 0) score
+    (let* (((vm !i64-vec) (st/server-timing-validate-into b 1 e 7 64 10 16 m))
+           ((am !i64-vec) (st/server-timing-next-metric-into b 1 e 7 16 a))
+           (ps (st/server-timing-metric-ref am 10))
+           ((pm !i64-vec) (st/server-timing-next-param-into b ps e 7 p))
+           ((d1 !u8-vec) (st/server-timing-emit-metric-into b 1 e 7 16 d 0 64)) (first (u8-vec-ref d1 0))
+           ((d2 !u8-vec) (st/server-timing-emit-param-into b ps (st/server-timing-param-ref pm 6) 7 d1 0 64)))
+      (if (and (raw-readers? raw -1) (fx= (st/server-timing-meta-ref vm 0) 0)
+               (fx= (st/server-timing-metric-ref am 0) 1) (fx= (st/server-timing-param-ref pm 0) 1)
+               (fx= first 109) (fx= (u8-vec-ref d2 0) 59))
+        (reuse b e (fx- n 1) raw vm am pm d2 (fx+ score 1)) -1))))
+;; Keep the printed result identical so boxing it cannot affect GC comparison.
+(def gc-probe ((n i64)) -> i64
+  (let* ((s "m;DUR=1.22;DeSc=\"\\x,;\\\"\"") (b (wire s 1)))
+    (if (and (all-shorts? b 0 n)
+             (fx= n (reuse b (fx+ 1 (len s)) n (poison 13 0 (i64-vec-make 13 0))
+                      (i64-vec-make 6 0) (i64-vec-make 13 0) (i64-vec-make 7 0) (u8-vec-make 64 165) 0))) 0 -1)))
+
+;; Each shape has a changing metric and extension name and a different mix of values.
+(def- shape ((kind i64)) -> str
+  (cond ((fx= kind 0) "m00000;x00000=t;dur=1.23;DESC=\"a,;\\b\";")
+        ((fx= kind 1) "m00000;x00000=t;b1=t;c2=t;d3=t;e4=t;f5=t;g6=t;h7=t;i8=t;j9=t;k0=t;l1=t;m2=t;n3=t;o4=t;p5=t;")
+        (t "m00000;x00000=v;Desc=\"P\\a, \\b; \\c, \\d; \\e\";DuR=\"1\\.2\";extra=token;")))
+;; Write five decimal bytes without allocating a temporary string.
+(def- digits ((b !u8-vec) (p i64) (n i64) (left i64)) -> !u8-vec
+  (if (fx= left 0) b
+    (digits (u8-vec-set b p (fx+ 48 (fxmod n 10))) (fx- p 1) (fx/ n 10) (fx- left 1))))
+;; Clone a shape, overwriting both names' five digits and the final comma.
+(def- build-shape ((s str) (b !u8-vec) (i i64) (n i64) (p i64)) -> !u8-vec
+  (if (fx= i n) b
+    (let* ((last (fx- (fx+ p (len s)) 1))
+           ((d !u8-vec) (digits (digits (put s 0 p b) (fx+ p 5) i 5) (fx+ p 12) i 5)))
+      (build-shape s (u8-vec-set d last (if (fx= (fx+ i 1) n) 32 44)) (fx+ i 1) n (fx+ last 1)))))
+;; Exercise the standalone iterator and size query on each distinct extension.
+(def- first-param ((b &u8-vec) (start i64) (end i64) (out !i64-vec)) -> !i64-vec
+  (let* (((p !i64-vec) (st/server-timing-next-param-into b start end 7 out))
+         (next (st/server-timing-param-ref p 6)))
+    (if (and (fx= (st/server-timing-param-ref p 0) 1)
+             (fx= (st/server-timing-param-wire-size b start next 7) 9)) p (i64-vec-set p 0 -1))))
+;; Traverse each metric and use both canonical size checks on real operands.
+(def- walk ((b &u8-vec) (p i64) (e i64) (i i64) (m !i64-vec) (a !i64-vec)) -> i64
+  (let* (((x !i64-vec) (st/server-timing-next-metric-into b p e 7 16 m)) (rc (st/server-timing-metric-ref x 0)))
+    (cond ((fx= rc 0) i)
+          ((fx< rc 0) -1)
+          (t (let* ((end (st/server-timing-metric-ref x 11))
+                    ((q !i64-vec) (first-param b (st/server-timing-metric-ref x 10) end a)))
+               (if (and (fx= (st/server-timing-param-ref q 0) 1)
+                        (fx> (st/server-timing-metric-wire-size b (st/server-timing-metric-ref x 1) end 7 16) 0))
+                 (walk b (st/server-timing-metric-ref x 12) e (fx+ i 1) x q) -1))))))
+;; Validate and iterate every distinct metric, including 5,000 in compact Wasm.
+(def scale-shape ((kind i64) (n i64)) -> i64
+  (if (or (fx< n 0) (fx> n 100000)) -1
+    (let* ((s (shape kind)) (e (fx+ 1 (fx* n (len s)))) (b (build-shape s (u8-vec-make (fx+ e 1) 120) 0 n 1))
+           (m (st/server-timing-validate-into b 1 e 7 (fx- e 1) n 16 (i64-vec-make 6 0))))
+      (if (and (fx= (st/server-timing-meta-ref m 0) 0) (fx= (st/server-timing-meta-ref m 1) n))
+        (walk b 1 e 0 (i64-vec-make 13 0) (i64-vec-make 7 0)) -1))))
+;; 10,000 refusals on one MiB must not run a whole-input prepass.
+(def- refuse ((b &u8-vec) (n i64) (m !i64-vec)) -> i64
+  (if (fx= n 0) 10000
+    (let* (((x !i64-vec) (st/server-timing-validate-into b 1 1048577 7 1048575 100 16 m))
+           (ok (and (fx= (st/server-timing-meta-ref x 0) -2) (fx= (st/server-timing-meta-ref x 4) 1)))
+           ((y !i64-vec) (st/server-timing-validate-into b 1 1048577 7 1048576 100 16 x)))
+      (if (and ok (fx= (st/server-timing-meta-ref y 0) -6) (fx= (st/server-timing-meta-ref y 4) 1))
+        (refuse b (fx- n 1) y) -1))))
+;; The timed runner checks the exact checksum and measures wall time.
+(def early-refusals () -> i64
+  (refuse (u8-vec-make 1048578 64) 10000 (i64-vec-make 6 0)))
+
+;; Pure conformance entrypoint shared by native, AArch64 and compact Wasm.
+(def main () -> str
+  (cond ((not (and (faults? 0) (faults? 3))) "FAIL diagnostics")
+        ((not (iterators?)) "FAIL iterators") ((not (policies?)) "FAIL policies")
+        ((not (emitters?)) "FAIL emitters") ((not (bytes? 0)) "FAIL byte classes")
+        ((not (fx= (gc-probe 2) 0)) "FAIL workspace")
+        ((not (fx= (scale-shape 0 5000) 5000)) "FAIL distinct metric stress")
+        (t "SERVER_TIMING_CHECKED_OK ALL_TESTS_PASSED")))

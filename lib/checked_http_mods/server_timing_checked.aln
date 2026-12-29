@@ -1,0 +1,401 @@
+;;; W3C Server-Timing field value (not the field name), RFC 9110 byte grammar.
+;;; This checked profile requires '=' and a value on every parameter. OWS is
+;;; SP/HTAB. Flags: 1 rejects comma-created empty elements (an empty field is
+;;; still zero metrics); 2 rejects invalid dur; 4 rejects ASCII-insensitive
+;;; duplicate parameter names, including extensions, within one metric.
+;;; Other bits are invalid. Use MAX-PARAMS (16) as the default per-metric cap;
+;;; a smaller cap is allowed. Duplicate checking probes at most fifteen prior
+;;; parameters per name, independent of header size: O(n) time, O(1) space.
+;;; First dur/desc occurrence wins, even if the first dur is invalid. Without
+;;; flag 2, an invalid dur is ignored, but its wire grammar is still checked.
+;;; Dur is decoded as digits [ '.' digits ], with no sign, and has a maximum
+;;; of 999999999999999.999 ms. Beyond three fractional digits only zeros are
+;;; accepted (exact microsecond resolution, no float conversion or rounding).
+;;;
+;;; Errors: -1 bad bounds/flags/caps, -2 length cap, -3 metric cap, -4 param
+;;; cap, -5 empty list element, -6 bad name/separator/assignment, -7 bad wire
+;;; value, -8 invalid duration, -9 overflow, -10 duplicate, -11 output room.
+;;; Bad arguments precede scanning, length precedes grammar, and an exhausted
+;;; count budget wins at the start of that item. At a parameter: name, duplicate,
+;;; '=', value, separator. Errors report absolute offsets; bad args use -1.
+;;;
+;;; Validator (6 slots): rc, metric_count, first_start, first_end (excludes
+;;; trailing OWS), err_offset (end on success), flags_seen (1 dur, 2 desc names).
+;;; Iterator (13 slots): rc, name_start, name_end, has_dur, dur_int (ms),
+;;; dur_frac_us (0..999), has_desc, desc_start, desc_end, desc_quoted,
+;;; params_start (name_end), params_end (end of last value or name_end), next_pos.
+;;; Parameter iterator (7 slots): rc, name_start, name_end, val_start, val_end,
+;;; is_quoted, next_pos. Value and description spans include any wire quotes and
+;;; escapes; the emitter interprets quoted-pair as the byte following backslash.
+;;; The next cursor starts past the metric comma, or past the parameter value;
+;;; pass the same end/flags each time. Param iteration uses the metric's params
+;;; bounds. Iteration checks local grammar, not header-wide metric/length caps
+;;; or cross-param duplicates in the param iterator. Stop at rc <= 0 (1 = item,
+;;; 0 = end); on error next_pos is the absolute fault, not a resume cursor.
+;;; Absent spans/numbers and unused slots are -1, absent booleans are zero on
+;;; a metric item. On failure the validator retains only rc/err_offset; an
+;;; iterator retains only rc/next_pos. End clears item slots and sets next_pos
+;;; to end. Short workspaces and slots beyond the documented prefix are untouched.
+;;; Slot readers refuse short workspaces, indices outside 0..5, 0..12, or 0..6
+;;; respectively, and raw values outside [-2^60, 2^60-1], returning -1. They
+;;; check representability, not semantic validity of values inside that range.
+;;;
+;;; Emitter size/check functions accept exactly one complete metric or one
+;;; '; k=v' parameter, including optional outer OWS. They strip OWS outside
+;;; values, lowercase parameter names, preserve order, metric name case and
+;;; token/quoted form, and drop redundant escapes (retaining them for quote
+;;; and backslash). Supply disjoint borrowed src and affine dst. Every -into
+;;; returns dst; use -check for the byte count or a negative status. Source
+;;; bounds/flags/caps and destination window [wp,dlen) are checked before
+;;; scanning, then exact size before writes; any refusal leaves dst unchanged.
+;;; Scalar arguments to all APIs are typed fixnums. A non-fixnum scalar is a
+;;; typed call-boundary error, not a negative codec status. In-range bad
+;;; arguments return -1 (or write -1 to a full out). Offsets in source slices
+;;; are limited to 2^56-1 for error packing. All APIs reuse caller storage.
+(module server_timing_checked
+  (export FLAG-NONE FLAG-STRICT-LIST FLAG-STRICT-DUR FLAG-NO-DUPLICATES MAX-PARAMS
+          server-timing-validate-into server-timing-next-metric-into server-timing-next-param-into
+          server-timing-meta-ref server-timing-metric-ref server-timing-param-ref
+          server-timing-metric-wire-size server-timing-param-wire-size
+          server-timing-emit-metric-check server-timing-emit-param-check
+          server-timing-emit-metric-into server-timing-emit-param-into server-timing-err-msg)
+
+  ;; Accept the tolerant list and duration profile, retaining first occurrences.
+  (def FLAG-NONE () -> i64 0)
+  ;; Refuse comma-created empty elements rather than skipping them.
+  (def FLAG-STRICT-LIST () -> i64 1)
+  ;; Refuse durations that cannot be represented exactly in microseconds.
+  (def FLAG-STRICT-DUR () -> i64 2)
+  ;; Refuse repeated names, including extension names.
+  (def FLAG-NO-DUPLICATES () -> i64 4)
+  ;; Hard bound on per-metric work for duplicate names.
+  (def MAX-PARAMS () -> i64 16)
+
+  ;; Check bounds before subtraction, error packing or any byte read.
+  (def- span? ((src &u8-vec) (p i64) (end i64)) -> bool
+    (and (fx>= p 0) (fx>= end p) (fx<= end (u8-vec-len src)) (fx<= end 72057594037927935)))
+  ;; Check flags and the fixed duplicate-check budget.
+  (def- policy? ((flags i64) (mp i64)) -> bool
+    (and (fx>= flags 0) (fx<= flags 7) (fx>= mp 0) (fx<= mp (MAX-PARAMS))))
+  ;; Select a flag without a boxed bitset.
+  (def- flagged? ((flags i64) (bit i64)) -> bool (not (fx= (fxand flags bit) 0)))
+  ;; Encode absolute error offset and kind without allocating.
+  (def- fault ((kind i64) (p i64)) -> i64 (fx- 0 (fx+ (fx* p 16) kind)))
+  ;; Extract the public status of an internal packed error.
+  (def- status ((r i64)) -> i64 (fx- 0 (fxand (fx- 0 r) 15)))
+  ;; Extract the absolute fault position without shifting signed values.
+  (def- offset ((r i64)) -> i64 (fx/ (fx- 0 r) 16))
+  ;; Write only the declared prefix; a short vector is never passed here.
+  (def- reset ((out !i64-vec) (p i64) (n i64)) -> !i64-vec
+    (if (fx= p n) out (reset (i64-vec-set out p -1) (fx+ p 1) n)))
+
+  ;; Raw unsigned operations guard every foreign-slot conversion before boxing.
+  (def server-timing-meta-ref ((out &i64-vec) (i i64)) -> i64
+    (cond ((or (fx< (i64-vec-len out) 6) (fx< i 0) (fx>= i 6)) -1)
+          ((u64<= (u64+ (i64-vec-ref out i) 1152921504606846976) 2305843009213693951)
+           (let ((v (u64->i64 (u64+ (i64-vec-ref out i) 0)))) (if (fixnump v) v -1)))
+          (t -1)))
+  ;; Use the metric workspace bounds, including the final cursor slot.
+  (def server-timing-metric-ref ((out &i64-vec) (i i64)) -> i64
+    (cond ((or (fx< (i64-vec-len out) 13) (fx< i 0) (fx>= i 13)) -1)
+          ((u64<= (u64+ (i64-vec-ref out i) 1152921504606846976) 2305843009213693951)
+           (let ((v (u64->i64 (u64+ (i64-vec-ref out i) 0)))) (if (fixnump v) v -1)))
+          (t -1)))
+  ;; Use the parameter workspace bounds, including the final cursor slot.
+  (def server-timing-param-ref ((out &i64-vec) (i i64)) -> i64
+    (cond ((or (fx< (i64-vec-len out) 7) (fx< i 0) (fx>= i 7)) -1)
+          ((u64<= (u64+ (i64-vec-ref out i) 1152921504606846976) 2305843009213693951)
+           (let ((v (u64->i64 (u64+ (i64-vec-ref out i) 0)))) (if (fixnump v) v -1)))
+          (t -1)))
+
+  ;; RFC 9110 OWS has exactly two byte values.
+  (def- ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+  ;; Fold ASCII only; obs-text is not a token byte.
+  (def- lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+  ;; RFC 9110 tchar, shared by all three kinds of tokens.
+  (def- tchar? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122)) (fx= b 33) (fx= b 35) (fx= b 36)
+        (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 45)
+        (fx= b 46) (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+  ;; qdtext plus the two structural bytes; quote/escape are processed separately.
+  (def- quoted-byte? ((b i64)) -> bool (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127)))))
+  ;; Each byte scanner is bounded by this slice, not the underlying vector.
+  (def- skip-ows ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (ows? (u8-vec-ref src p))) (skip-ows src (fx+ p 1) end) p))
+  ;; Find the first non-token byte without consuming a separator.
+  (def- token-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (tchar? (u8-vec-ref src p))) (token-end src (fx+ p 1) end) p))
+  ;; Return the first position past a closing quote, or the bad byte position.
+  (def- quoted-end ((src &u8-vec) (p i64) (end i64) (pair? bool)) -> i64
+    (cond ((fx>= p end) (fault 7 end))
+          (t (let ((b (u8-vec-ref src p)))
+               (cond ((and (not pair?) (fx= b 34)) (fx+ p 1))
+                     ((quoted-byte? b) (quoted-end src (fx+ p 1) end (and (not pair?) (fx= b 92))))
+                     (t (fault 7 p)))))))
+  ;; OWS around '=' is permitted, but '=' itself is required.
+  (def- value-start ((src &u8-vec) (p i64) (end i64)) -> i64
+    (let ((q (skip-ows src p end)))
+      (if (and (fx< q end) (fx= (u8-vec-ref src q) 61)) (skip-ows src (fx+ q 1) end) (fault 6 q))))
+  ;; A value is a nonempty token or a possibly empty quoted-string.
+  (def- value-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (cond ((fx>= p end) (fault 7 end))
+          ((fx= (u8-vec-ref src p) 34) (quoted-end src (fx+ p 1) end nil))
+          (t (let ((q (token-end src p end))) (if (fx= p q) (fault 7 p) q)))))
+  ;; Recognize only the exact known names, using checked spans and ASCII fold.
+  (def- kind ((src &u8-vec) (p i64) (end i64)) -> i64
+    (let ((n (fx- end p)))
+      (cond ((and (fx= n 3) (fx= (lower (u8-vec-ref src p)) 100)
+                  (fx= (lower (u8-vec-ref src (fx+ p 1))) 117)
+                  (fx= (lower (u8-vec-ref src (fx+ p 2))) 114)) 1)
+            ((and (fx= n 4) (fx= (lower (u8-vec-ref src p)) 100)
+                  (fx= (lower (u8-vec-ref src (fx+ p 1))) 101)
+                  (fx= (lower (u8-vec-ref src (fx+ p 2))) 115)
+                  (fx= (lower (u8-vec-ref src (fx+ p 3))) 99)) 2)
+            (t 0))))
+
+  ;; A digit must follow state -2 (start) or 100 (just after the decimal dot).
+  ;; -1 denotes an integer; 10/1/0 are the remaining fractional weights.
+  (def- number-end ((n i64) (weight i64) (p i64)) -> i64
+    (cond ((or (fx= weight -2) (fx= weight 100)) (fault 8 p))
+          ((fx= weight -1) (fx* n 1000)) (t n)))
+  ;; Mode 0 is a token, 1 a quoted string and 2 a pending quoted-pair byte.
+  ;; Decode and validate in wire order, stopping at the first strict fault.
+  (def- duration-loop ((src &u8-vec) (p i64) (end i64) (mode i64) (n i64) (weight i64)) -> i64
+    (cond ((fx>= p end) (if (fx= mode 0) (number-end n weight p) (fault 7 end)))
+          (t (let ((b (u8-vec-ref src p)))
+               (cond
+                 ((and (fx= mode 1) (fx= b 34)) (number-end n weight p))
+                 ((and (fx> mode 0) (not (quoted-byte? b))) (fault 7 p))
+                 ((and (fx= mode 1) (fx= b 92)) (duration-loop src (fx+ p 1) end 2 n weight))
+                 ((and (fx= mode 0) (not (tchar? b)))
+                  (if (fx= weight -2) (fault 7 p) (number-end n weight p)))
+                 (t (let* ((digit (fx- b 48)) (after (if (fx= mode 2) 1 mode)))
+                      (cond
+                        ((and (fx= b 46) (fx= weight -1)) (duration-loop src (fx+ p 1) end after (fx* n 1000) 100))
+                        ((or (fx< digit 0) (fx> digit 9)) (fault 8 p))
+                        ((fx< weight 0)
+                         (if (fx> n 99999999999999) (fault 9 p)
+                           (duration-loop src (fx+ p 1) end after (fx+ (fx* n 10) digit) -1)))
+                        ((and (fx= weight 0) (not (fx= digit 0))) (fault 8 p))
+                        (t (duration-loop src (fx+ p 1) end after (fx+ n (fx* weight digit)) (fx/ weight 10)))))))))))
+  ;; Select the quoted or token numeric grammar without reading past end.
+  (def- duration ((src &u8-vec) (p i64) (end i64)) -> i64
+    (cond ((fx>= p end) (fault 7 end))
+          ((fx= (u8-vec-ref src p) 34) (duration-loop src (fx+ p 1) end 1 0 -2))
+          (t (duration-loop src p end 0 0 -2))))
+
+  ;; Compare equal-length names with just one moving cursor.
+  (def- same-name? ((src &u8-vec) (p i64) (end i64) (delta i64)) -> bool
+    (if (fx= p end) t
+      (let* ((a (u8-vec-ref src p)) (b (u8-vec-ref src (fx+ p delta))))
+        (if (fx= (lower a) (lower b)) (same-name? src (fx+ p 1) end delta) nil))))
+  ;; Rewalk only already validated parameters, at most MAX-PARAMS - 1 of them.
+  (def- duplicate? ((src &u8-vec) (p i64) (stop i64) (ns i64) (ne i64)) -> bool
+    (let ((semi (skip-ows src p stop)))
+      (if (fx= semi stop) nil
+        (let* ((a (skip-ows src (fx+ semi 1) stop)) (b (token-end src a stop)) (n (fx- b a)))
+          (or (and (fx= n (fx- ne ns)) (same-name? src a b (fx- ns a)))
+              (duplicate? src (value-end src (value-start src b stop) stop) stop ns ne))))))
+  ;; Finish a single parameter. Strict dur faults precede later wire faults.
+  (def- param-end ((src &u8-vec) (vs i64) (end i64) (k i64) (flags i64)) -> i64
+    (cond ((fx< vs 0) vs)
+          ((and (fx= k 1) (flagged? flags 2))
+           (let ((d (duration src vs end))) (if (fx< d 0) d (value-end src vs end))))
+          (t (value-end src vs end))))
+  ;; Scan a metric's tail. Success packs its syntax end and observed-name mask.
+  (def- params ((src &u8-vec) (base i64) (p i64) (end i64) (flags i64) (left i64) (seen i64)) -> i64
+    (let ((s (skip-ows src p end)))
+      (cond ((or (fx= s end) (fx= (u8-vec-ref src s) 44)) (fx+ (fx* p 4) seen))
+            ((not (fx= (u8-vec-ref src s) 59)) (fault 6 s))
+            ((fx= left 0) (fault 4 s))
+            (t (let* ((ns (skip-ows src (fx+ s 1) end)) (ne (token-end src ns end)))
+                 (cond ((fx= ns ne) (fault 6 ns))
+                       ((and (flagged? flags 4) (duplicate? src base s ns ne)) (fault 10 ns))
+                       (t (let* ((k (kind src ns ne)) (ve (param-end src (value-start src ne end) end k flags)))
+                            (if (fx< ve 0) ve (params src base ve end flags (fx- left 1) (fxor seen k)))))))))))
+
+  ;; Lenient list recipients ignore empty elements; strict readers stop on ',' .
+  (def- list-head ((src &u8-vec) (p i64) (end i64) (flags i64)) -> i64
+    (let ((s (skip-ows src p end)))
+      (cond ((or (fx= s end) (not (fx= (u8-vec-ref src s) 44))) s)
+            ((flagged? flags 1) (fault 5 s))
+            (t (list-head src (fx+ s 1) end flags)))))
+  ;; Success consumes one separator, never bytes from the next metric.
+  (def- list-next ((src &u8-vec) (p i64) (end i64) (flags i64)) -> i64
+    (let ((q (skip-ows src p end)))
+      (cond ((fx= q end) end)
+            ((and (flagged? flags 1) (fx= (skip-ows src (fx+ q 1) end) end)) (fault 5 q))
+            (t (fx+ q 1)))))
+  ;; Store a validator fault over the reset prefix.
+  (def- validation-fault ((out !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set out 0 rc) 4 off))
+  ;; Walk each metric once, carrying aggregate metadata as scalars.
+  (def- validate-loop ((src &u8-vec) (p i64) (end i64) (flags i64) (mm i64) (mp i64)
+                       (count i64) (fs i64) (fe i64) (seen i64) (out !i64-vec)) -> !i64-vec
+    (let ((s (list-head src p end flags)))
+      (cond ((fx< s 0) (validation-fault out (status s) (offset s)))
+            ((fx= s end)
+             (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+               (i64-vec-set out 0 0) 1 count) 2 fs) 3 fe) 4 end) 5 seen))
+            ((fx= count mm) (validation-fault out -3 s))
+            (t (let* ((ne (token-end src s end)) (r (if (fx= ne s) (fault 6 s) (params src ne ne end flags mp 0))))
+                 (if (fx< r 0) (validation-fault out (status r) (offset r))
+                   (let* ((e (fx/ r 4)) (next (list-next src e end flags)))
+                     (if (fx< next 0) (validation-fault out (status next) (offset next))
+                       (validate-loop src next end flags mm mp (fx+ count 1)
+                         (if (fx= count 0) s fs) (if (fx= count 0) e fe) (fxor seen (fxand r 3)) out)))))))))
+  ;; Validate one complete header slice before exposing any successful metadata.
+  (def server-timing-validate-into ((src &u8-vec) (start i64) (end i64) (flags i64)
+                                  (ml i64) (mm i64) (mp i64) (out !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 6) out
+      (let (((m !i64-vec) (reset out 0 6)))
+        (cond ((not (and (span? src start end) (policy? flags mp) (fx>= ml 0) (fx>= mm 0)))
+               (validation-fault m -1 -1))
+              ((fx> (fx- end start) ml) (validation-fault m -2 start))
+              (t (validate-loop src start end flags mm mp 0 -1 -1 0 m))))))
+
+  ;; Return iterator status and cursor in shared error/end paths.
+  (def- iter-status ((out !i64-vec) (slot i64) (rc i64) (p i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set out 0 rc) slot p))
+  ;; Extract first known values from the already checked metric tail.
+  (def- extract ((src &u8-vec) (p i64) (end i64) (dur i64) (ds i64) (de i64) (out !i64-vec)) -> !i64-vec
+    (if (fx= p end)
+      (let* ((has (fx>= dur 0)) (desc (fx>= ds 0))
+             ((m !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set out 3 (if has 1 0))
+                             4 (if has (fx/ dur 1000) -1)) 5 (if has (fxmod dur 1000) -1))))
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 6 (if desc 1 0)) 7 ds) 8 de)
+          9 (if (and desc (fx= (u8-vec-ref src ds) 34)) 1 0)))
+      (let* ((ns (skip-ows src (fx+ (skip-ows src p end) 1) end)) (ne (token-end src ns end))
+             (k (kind src ns ne)) (vs (value-start src ne end)) (ve (value-end src vs end))
+             (first-desc (and (fx= k 2) (fx< ds 0))))
+        (extract src ve end (if (and (fx= k 1) (fx= dur -2))
+                             (let ((d (duration src vs ve))) (if (fx< d 0) -1 d)) dur)
+          (if first-desc vs ds) (if first-desc ve de) out))))
+  ;; Iterate validated metrics, also refusing malformed local syntax independently.
+  (def server-timing-next-metric-into ((src &u8-vec) (pos i64) (end i64) (flags i64) (mp i64) (out !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 13) out
+      (let (((m !i64-vec) (reset out 0 13)))
+        (if (not (and (span? src pos end) (policy? flags mp))) (iter-status m 12 -1 -1)
+          (let ((s (list-head src pos end flags)))
+            (cond ((fx< s 0) (iter-status m 12 (status s) (offset s)))
+                  ((fx= s end) (iter-status m 12 0 end))
+                  (t (let* ((ne (token-end src s end)) (r (if (fx= ne s) (fault 6 s) (params src ne ne end flags mp 0))))
+                       (if (fx< r 0) (iter-status m 12 (status r) (offset r))
+                         (let* ((e (fx/ r 4)) (next (list-next src e end flags)))
+                           (if (fx< next 0) (iter-status m 12 (status next) (offset next))
+                             (extract src ne e -2 -1 -1
+                               (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (iter-status m 12 1 next)
+                                 1 s) 2 ne) 10 ne) 11 e)))))))))))))
+  ;; Iterate a metric's raw parameters without allocating or decoding to a new buffer.
+  (def server-timing-next-param-into ((src &u8-vec) (pos i64) (end i64) (flags i64) (out !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 7) out
+      (let (((m !i64-vec) (reset out 0 7)))
+        (if (not (and (span? src pos end) (policy? flags 0))) (iter-status m 6 -1 -1)
+          (let ((s (skip-ows src pos end)))
+            (cond ((fx= s end) (iter-status m 6 0 end))
+                  ((not (fx= (u8-vec-ref src s) 59)) (iter-status m 6 -6 s))
+                  (t (let* ((ns (skip-ows src (fx+ s 1) end)) (ne (token-end src ns end))
+                            (vs (if (fx= ns ne) (fault 6 ns) (value-start src ne end)))
+                            (ve (param-end src vs end (kind src ns ne) flags)))
+                       (if (fx< ve 0) (iter-status m 6 (status ve) (offset ve))
+                         (let ((after (skip-ows src ve end)))
+                           (if (and (fx< after end) (not (fx= (u8-vec-ref src after) 59))) (iter-status m 6 -6 after)
+                             (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (iter-status m 6 1 ve)
+                               1 ns) 2 ne) 3 vs) 4 ve) 5 (if (fx= (u8-vec-ref src vs) 34) 1 0)))))))))))))
+
+  ;; Redundant quoted-pairs lose one byte; every other wire byte is retained.
+  (def- quoted-size ((src &u8-vec) (p i64) (end i64) (size i64)) -> i64
+    (cond ((fx= p end) size)
+          ((fx= (u8-vec-ref src p) 92)
+           (let ((b (u8-vec-ref src (fx+ p 1))))
+             (quoted-size src (fx+ p 2) end (fx+ size (if (or (fx= b 34) (fx= b 92)) 2 1)))))
+          (t (quoted-size src (fx+ p 1) end (fx+ size 1)))))
+  ;; Exact byte count of a previously validated value.
+  (def- value-size ((src &u8-vec) (vs i64) (ve i64)) -> i64
+    (if (fx= (u8-vec-ref src vs) 34) (quoted-size src (fx+ vs 1) (fx- ve 1) 2) (fx- ve vs)))
+  ;; Exact size of a previously validated metric tail.
+  (def- params-size ((src &u8-vec) (p i64) (end i64) (n i64)) -> i64
+    (if (fx= p end) n
+      (let* ((ns (skip-ows src (fx+ (skip-ows src p end) 1) end)) (ne (token-end src ns end))
+             (vs (value-start src ne end)) (ve (value-end src vs end)))
+        (params-size src ve end (fx+ n (fx+ 2 (fx+ (fx- ne ns) (value-size src vs ve))))))))
+  ;; Refuse lists and give the exact canonical size of one metric.
+  (def server-timing-metric-wire-size ((src &u8-vec) (start i64) (end i64) (flags i64) (mp i64)) -> i64
+    (if (not (and (span? src start end) (policy? flags mp))) -1
+      (let* ((ns (skip-ows src start end)) (ne (token-end src ns end)))
+        (if (fx= ns ne) -6
+          (let ((r (params src ne ne end flags mp 0)))
+            (cond ((fx< r 0) (status r))
+                  ((not (fx= (skip-ows src (fx/ r 4) end) end)) -6)
+                  (t (params-size src ne (fx/ r 4) (fx- ne ns)))))))))
+  ;; Refuse a missing parameter or extra syntax after its value.
+  (def server-timing-param-wire-size ((src &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (if (not (and (span? src start end) (policy? flags 0))) -1
+      (let ((s (skip-ows src start end)))
+        (if (or (fx= s end) (not (fx= (u8-vec-ref src s) 59))) -6
+          (let* ((ns (skip-ows src (fx+ s 1) end)) (ne (token-end src ns end)))
+            (if (fx= ns ne) -6
+              (let* ((vs (value-start src ne end)) (ve (param-end src vs end (kind src ns ne) flags)))
+                (cond ((fx< ve 0) (status ve))
+                      ((not (fx= (skip-ows src ve end) end)) -6)
+                      (t (fx+ 2 (fx+ (fx- ne ns) (value-size src vs ve))))))))))))
+  ;; Check all destination arithmetic before measuring or writing.
+  (def- window? ((wp i64) (dlen i64)) -> bool (and (fx>= wp 0) (fx>= dlen wp)))
+  ;; Consistent error precedence: bad args, then wire syntax, then capacity.
+  (def- room ((n i64) (wp i64) (dlen i64)) -> i64 (if (fx> n (fx- dlen wp)) -11 n))
+  ;; Check a metric against a logical destination length.
+  (def server-timing-emit-metric-check ((src &u8-vec) (start i64) (end i64) (flags i64) (mp i64) (wp i64) (dlen i64)) -> i64
+    (if (window? wp dlen) (room (server-timing-metric-wire-size src start end flags mp) wp dlen) -1))
+  ;; Check a standalone parameter against a logical destination length.
+  (def server-timing-emit-param-check ((src &u8-vec) (start i64) (end i64) (flags i64) (wp i64) (dlen i64)) -> i64
+    (if (window? wp dlen) (room (server-timing-param-wire-size src start end flags) wp dlen) -1))
+  ;; Copy one previously checked token, optionally folding its ASCII letters.
+  (def- copy-token ((src &u8-vec) (p i64) (end i64) (fold bool) (dst !u8-vec) (w i64)) -> !u8-vec
+    (if (fx= p end) dst
+      (let ((b (u8-vec-ref src p)))
+        (copy-token src (fx+ p 1) end fold (u8-vec-set dst w (if fold (lower b) b)) (fx+ w 1)))))
+  ;; Interpret quoted-pairs and only escape bytes that need it in canonical form.
+  (def- write-quoted ((src &u8-vec) (p i64) (end i64) (dst !u8-vec) (w i64)) -> !u8-vec
+    (cond ((fx= p end) (u8-vec-set dst w 34))
+          ((fx= (u8-vec-ref src p) 92)
+           (let ((b (u8-vec-ref src (fx+ p 1))))
+             (if (or (fx= b 34) (fx= b 92))
+               (write-quoted src (fx+ p 2) end (u8-vec-set (u8-vec-set dst w 92) (fx+ w 1) b) (fx+ w 2))
+               (write-quoted src (fx+ p 2) end (u8-vec-set dst w b) (fx+ w 1)))))
+          (t (write-quoted src (fx+ p 1) end (u8-vec-set dst w (u8-vec-ref src p)) (fx+ w 1)))))
+  ;; Serialize one validated parameter without touching the rest of the window.
+  (def- write-param ((src &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64) (dst !u8-vec) (w i64)) -> !u8-vec
+    (let* ((at (fx+ (fx+ w 1) (fx- ne ns)))
+           ((d !u8-vec) (u8-vec-set (copy-token src ns ne t (u8-vec-set dst w 59) (fx+ w 1)) at 61))
+           (v (fx+ at 1)))
+      (if (fx= (u8-vec-ref src vs) 34)
+        (write-quoted src (fx+ vs 1) (fx- ve 1) (u8-vec-set d v 34) (fx+ v 1))
+        (copy-token src vs ve nil d v))))
+  ;; Serialize a validated parameter sequence; the preflight bounds all writes.
+  (def- write-params ((src &u8-vec) (p i64) (end i64) (dst !u8-vec) (w i64)) -> !u8-vec
+    (let ((s (skip-ows src p end)))
+      (if (fx= s end) dst
+        (let* ((ns (skip-ows src (fx+ s 1) end)) (ne (token-end src ns end))
+               (vs (value-start src ne end)) (ve (value-end src vs end))
+               (next (fx+ w (fx+ 2 (fx+ (fx- ne ns) (value-size src vs ve))))))
+          (write-params src ve end (write-param src ns ne vs ve dst w) next)))))
+  ;; Emit atomically into a caller-owned destination or return it untouched.
+  (def server-timing-emit-metric-into ((src &u8-vec) (start i64) (end i64) (flags i64) (mp i64)
+                                      (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (or (fx> dlen (u8-vec-len dst)) (fx< (server-timing-emit-metric-check src start end flags mp wp dlen) 0)) dst
+      (let* ((ns (skip-ows src start end)) (ne (token-end src ns end)))
+        (write-params src ne end (copy-token src ns ne nil dst wp) (fx+ wp (fx- ne ns))))))
+  ;; Use the same preflight as the metric emitter for standalone parameters.
+  (def server-timing-emit-param-into ((src &u8-vec) (start i64) (end i64) (flags i64)
+                                     (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (or (fx> dlen (u8-vec-len dst)) (fx< (server-timing-emit-param-check src start end flags wp dlen) 0)) dst
+      (write-params src start end dst wp)))
+
+  ;; Stable diagnostic labels require no construction at the caller boundary.
+  (def server-timing-err-msg ((rc i64)) -> str
+    (cond ((fx= rc 0) "ok") ((fx= rc 1) "item") ((fx= rc -1) "bad arguments")
+          ((fx= rc -2) "length limit") ((fx= rc -3) "metric limit") ((fx= rc -4) "parameter limit")
+          ((fx= rc -5) "empty list element") ((fx= rc -6) "invalid name or separator")
+          ((fx= rc -7) "invalid value") ((fx= rc -8) "invalid duration") ((fx= rc -9) "duration overflow")
+          ((fx= rc -10) "duplicate parameter") ((fx= rc -11) "insufficient destination room") (t "unknown status"))))
