@@ -1,0 +1,161 @@
+;;; DNS parity fixture for dns_fast.
+(import dns_fast :as df)
+(import result :as res)
+
+(def- hex-dig ((n i64)) -> i64
+  (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+(def- hex2 ((b i64) (sb !strbuf)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! sb (hex-dig (fxshr b 4))) (hex-dig (fxand b 15))))
+(def- hex-loop ((x str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (hex-loop x (fx+ i 1) n (hex2 (byte x i) sb))))
+(def- hex-of ((x str)) -> str
+  (hex-loop x 0 (len x) (strbuf-new (fx* 2 (len x)))))
+(def- emit ((l str) (v str)) -> i64 !io
+  (progn (print (cat l "=" v)) 0))
+(def- rep ((ch i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep ch (fx- n 1) (strbuf-push-byte! sb ch))))
+(def- rep-str ((ch i64) (n i64)) -> str
+  (rep ch n (strbuf-new n)))
+(def- rh ((r (res/Result str str))) -> str
+  (match r ((res/Ok v) (cat "OK:" (hex-of v))) ((res/Err e) (cat "ERR:" (hex-of e)))))
+(def- rh-pair ((r (res/Result (pair str i64) str))) -> str
+  (match r ((res/Ok v) (cat "OK:" (hex-of (car v)) ":" (str (cdr v)))) ((res/Err e) (cat "ERR:" (hex-of e)))))
+(def- rh-pair-list ((r (res/Result (pair (list str) i64) str))) -> str
+  (match r ((res/Ok v) (cat "OK:" (str (len (car v))) ":" (str (cdr v)))) ((res/Err e) (cat "ERR:" (hex-of e)))))
+(def- rh-pair-str ((r (res/Result (pair str str) str))) -> str
+  (match r ((res/Ok v) (cat "OK:" (hex-of (car v)) "|" (hex-of (cdr v)))) ((res/Err e) (cat "ERR:" (hex-of e)))))
+(def- rh-list ((r (res/Result (list str) str))) -> str
+  (match r ((res/Ok v) (cat "OK:" (str (len v)))) ((res/Err e) (cat "ERR:" (hex-of e)))))
+(def- viol () -> str
+  (cat (bytes-byte 0) (bytes-byte 31) (bytes-byte 32) (bytes-byte 126) (bytes-byte 127) (bytes-byte 128) (bytes-byte 255)))
+(def- san-row () -> str
+  (let* ((s1 (cat "A" (viol) "B"))
+        (a (df/sanitize-err-loop s1 0 (len s1) (strbuf-new 16)))
+        (b (df/sanitize-err-loop "hello" 1 4 (strbuf-new 8)))
+        (c (df/sanitize-err-loop "ab" 0 2 (strbuf-new 4)))
+        (s127 (cat "abcdefg" (bytes-byte 127)))
+        (s200 (cat "abcdefg" (bytes-byte 200)))
+        (d (df/sanitize-err-loop s127 0 8 (strbuf-new 8)))
+        (e (df/sanitize-err-loop s200 0 8 (strbuf-new 8))))
+    (cat (hex-of a) "|" (hex-of b) "|" (hex-of c) "|" (hex-of d) "|" (hex-of e))))
+(def- trunc-row () -> str
+  (let* ((s1 (cat "A" (viol) "B"))
+        (a (df/trunc-name s1))
+        (b (df/trunc-name (rep-str 65 64)))
+        (c (df/trunc-name (rep-str 65 65))))
+    (cat (str (len a)) ":" (hex-of a) "|" (str (len b)) ":" (hex-of b) "|" (str (len c)) ":" (hex-of c))))
+(def- fmt-lab ((xs str) (a i64) (b i64) (c i64)) -> str
+  (bind ((err str) (nxt i64) (lbl (? str)) (ll i64)) (df/parse-label-fast xs a b c)
+    (cat (hex-of err) "|" (str nxt) "|" (str ll))))
+(def- lab-row () -> str
+  (let* ((xs "example.com")
+        (s63 (rep-str 97 63))
+        (s64 (rep-str 97 64)))
+    (cat (fmt-lab xs 0 0 11) "|" (fmt-lab s63 0 0 63) "|" (fmt-lab s64 0 0 64) "|" (fmt-lab xs 0 5 4))))
+(def- fmt-row () -> str
+  (let* ((w (cat (bytes-byte 7) "example" (bytes-byte 3) "com" (bytes-byte 0)))
+        (wsb (df/fmt-wire-labels w 0 (strbuf-new 32)))
+        (v (df/fmt-wire-validated w))
+        (vf (df/valid-wire-full? w))
+        (vl (df/valid-wire-labels-fast? w 0 (len w)))
+        (vl2 (df/valid-wire-labels-fast? w 0 15))
+        (bad (cat (bytes-byte 64) (rep-str 97 64) (bytes-byte 0)))
+        (bad2 (cat (bytes-byte 3) "foo"))
+        (zeroMid (cat (bytes-byte 3) "foo" (bytes-byte 0) (bytes-byte 3) "bar" (bytes-byte 0)))
+        (past (cat (bytes-byte 10) "ab" (bytes-byte 0)))
+        (dotLab (cat (bytes-byte 3) "a.b" (bytes-byte 0))))
+    (cat (hex-of (strbuf-to-str wsb)) "|" (hex-of v) "|" (str (if vf 1 0)) "|" (str (if vl 1 0)) "|" (str (if vl2 1 0)) "|"
+         (hex-of (df/fmt-wire-validated bad)) "|" (hex-of (df/fmt-wire-validated bad2)) "|" (hex-of (df/fmt-wire-validated zeroMid)) "|" (hex-of (df/fmt-wire-validated past)) "|" (hex-of (df/fmt-wire-validated dotLab)) "|"
+         (str (if (df/valid-wire-full? bad) 1 0)) "|" (str (if (df/valid-wire-full? zeroMid) 1 0)))))
+(def- cmp-row () -> str
+  (let* ((a (df/cmp-labels-rev (list "a" "b" "c") (list "a" "b" "c")))
+        (b (df/cmp-labels-rev (list "a" "b") (list "a" "c")))
+        (c (df/cmp-labels-rev (list "a") (list "a" "b")))
+        (d (df/cmp-labels-rev (list "x" "y" "z") (list "x" "y")))
+        (e (df/cmp-labels-rev (list "ab" "x") (list "a" "x")))
+        (f (df/cmp-labels-rev (list "ab" "x" "y") (list "a" "x")))
+        (w1 (cat (bytes-byte 3) "www" (bytes-byte 7) "example" (bytes-byte 3) "com" (bytes-byte 0)))
+        (w2 (cat (bytes-byte 3) "foo" (bytes-byte 7) "example" (bytes-byte 3) "com" (bytes-byte 0)))
+        (w8 (cat (bytes-byte 8) "abcdefgh" (bytes-byte 0)))
+        (w8b (cat (bytes-byte 8) "abcdeZgh" (bytes-byte 0))))
+    (cat (str a) "|" (str b) "|" (str c) "|" (str d) "|" (str e) "|" (str f) "|"
+         (str (df/wire-cmp-canonical w1 w1)) "|" (str (df/wire-cmp-canonical w1 w2)) "|" (str (df/wire-cmp-canonical w8 w8b)) "|"
+         (str (if (df/wire-ci-eq? "EXAMPLE" "example" 0 7) 1 0)) "|" (str (if (df/wire-ci-eq? "abc" "abd" 0 3) 1 0)) "|" (str (if (df/wire-ci-eq? "ABCDEFGH" "abcdefgh" 0 8) 1 0)) "|" (str (if (df/wire-ci-eq? "ABCDEFGZ" "abcdefgh" 0 8) 1 0)))))
+(def- v4-row () -> str
+  (cat (rh (df/dns-ipv4-parse-fast "192.168.73.117")) "|" (rh (df/dns-ipv4-parse-fast "1.2.3.4")) "|" (rh (df/dns-ipv4-parse-fast "10.20.30.40")) "|" (rh (df/dns-ipv4-parse-fast "1.2.3.4.5")) "|" (rh (df/dns-ipv4-parse-fast "1.2.3.4x")) "|" (rh (df/dns-ipv4-parse-fast "1x2x3x4")) "|" (rh (df/dns-ipv4-parse-fast "a.1.1.1")) "|" (rh (df/dns-ipv4-parse-fast "10.20.30")) "|" (rh (df/dns-ipv4-parse-fast "255.255.255.255")) "|" (rh (df/dns-ipv4-parse-fast "256.1.1.1")) "|" (rh (df/dns-ipv4-parse-fast "01.1.1.1")) "|"
+       (rh (df/dns-ipv4-format-fast (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)))) "|" (rh (df/dns-ipv4-format-fast (cat (bytes-byte 1) (bytes-byte 9) (bytes-byte 100) (bytes-byte 255)))) "|" (rh (df/dns-ipv4-format-fast (cat (bytes-byte 192) (bytes-byte 168) (bytes-byte 73) (bytes-byte 117)))) "|" (rh (df/dns-ipv4-format-fast "abc")) "|" (rh (df/dns-ipv4-format-fast (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4) (bytes-byte 5))))))
+(def- v6-row () -> str
+  (cat (rh (df/dns-ipv6-parse-fast "2001:db8::1")) "|" (rh (df/dns-ipv6-parse-fast "::")) "|" (rh (df/dns-ipv6-parse-fast "2001:0db8:0000:0000:0000:ff00:0042:8329")) "|" (rh (df/dns-ipv6-parse-fast "::ffff:192.168.1.1")) "|" (rh (df/dns-ipv6-parse-fast "12345::")) "|" (rh (df/dns-ipv6-parse-fast "2001:db8:::1")) "|" (rh (df/dns-ipv6-parse-fast ":2001:db8::1")) "|" (rh (df/dns-ipv6-parse-fast "2001:db8::1:")) "|" (rh (df/dns-ipv6-parse-fast "::1:2:3:4:5:6:7:8:9")) "|" (rh (df/dns-ipv6-parse-fast "1:2:3")) "|" (rh (df/dns-ipv6-parse-fast "2001:DB8::1")) "|" (rh (df/dns-ipv6-parse-fast "2001:db8::g")) "|" (rh (df/dns-ipv6-parse-fast "1234567890123456789012345678901234567890123456")) "|"
+       (rh (df/dns-ipv6-format-fast (cat (bytes-byte 32) (bytes-byte 1) (bytes-byte 13) (bytes-byte 184) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))) "|" (rh (df/dns-ipv6-format-fast (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))) "|" (rh (df/dns-ipv6-format-fast "short")) "|" (rh (df/dns-ipv6-format-fast (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4) (bytes-byte 5) (bytes-byte 6) (bytes-byte 7) (bytes-byte 8) (bytes-byte 9) (bytes-byte 10) (bytes-byte 11) (bytes-byte 12) (bytes-byte 13) (bytes-byte 14) (bytes-byte 15) (bytes-byte 16))))))
+(def- b64-row () -> str
+  (let* ((enc (df/b64u-encode-wire "hello"))
+        (enc2 (df/b64u-encode-wire (cat (bytes-byte 255) (bytes-byte 251) (bytes-byte 255))))
+        (enc3 (df/b64u-encode-wire ""))
+        (dec (df/b64u-decode-wire "aGVsbG8" 10))
+        (dec2 (df/b64u-decode-wire "AB" 10))
+        (dec3 (df/b64u-decode-wire "A" 10))
+        (dec4 (df/b64u-decode-wire "A**" 10))
+        (dec5 (df/b64u-decode-wire "aGVsbG8" 2))
+        (encLoop (df/b64u-enc-loop "hello" 0 5 (strbuf-new 8)))
+        (decLoop (df/b64u-dec-loop "aGVsbG8" 0 7 (strbuf-new 8)))
+        (encLoop2 (df/b64u-enc-loop "hello" 1 4 (strbuf-new 8)))
+        (decLoop2 (df/b64u-dec-loop "aGVsbG8" 1 6 (strbuf-new 8))))
+    (cat (hex-of enc) "|" (hex-of enc2) "|" enc3 "|" (rh dec) "|" (rh dec2) "|" (rh dec3) "|" (rh dec4) "|" (rh dec5) "|" (hex-of encLoop) "|" (rh decLoop) "|" (hex-of encLoop2) "|" (rh decLoop2))))
+(def- txt-row () -> str
+  (let* ((w (cat (bytes-byte 5) "hello" (bytes-byte 5) "world"))
+        (lst (list "hello" "world"))
+        (one (list "solo"))
+        (len1 (df/txt-list-len lst 0))
+        (len2 (df/txt-list-len nil 0))
+        (sb (df/emit-txt-strs (strbuf-new 32) lst))
+        (sb2 (df/emit-txt-strs (strbuf-new 32) one)))
+    (cat (hex-of (strbuf-to-str sb)) "|" (hex-of (strbuf-to-str sb2)) "|" (str len1) "|" (str len2) "|" (rh-list (df/check-txt-list lst 0 nil)) "|" (rh-list (df/check-txt-list nil 0 nil)) "|" (str (df/raw-txt-list-len lst 0 nil)) "|" (str (df/raw-txt-list-len nil 0 nil)) "|" (rh-list (df/check-txt-list (list "a" "b") 0 nil)) "|" (str (if (df/modeled-rtype? 1) 1 0)) "," (str (if (df/modeled-rtype? 999) 1 0)) "," (str (if (df/modeled-rtype? 257) 1 0)) "|" (str (df/clamp-u 5 10)) "," (str (df/clamp-u -5 10)) "," (str (df/clamp-u 999 10)) "|" (str (df/check-u 5 0 10)) "," (str (df/check-u 99 0 10)) "," (str (df/check-u -1 0 10)) "|"
+         (bind ((txs (list str)) (terr str)) (df/dec-txt-fast w 0 (len w)) (cat (str (len txs)) ":" terr)))))
+(def- name-row () -> str
+  (let* ((domx "example.com")
+        (r (df/parse-name-wire-loop domx 0 11 (strbuf-new 32)))
+        (r2 (df/parse-name-wire-loop domx 0 12 (strbuf-new 32)))
+        (lst (list "example" "com"))
+        (lw (df/labels-to-wire-str lst (strbuf-new 32)))
+        (w (cat (bytes-byte 7) "example" (bytes-byte 3) "com" (bytes-byte 0)))
+        (rev (df/wire-labels-rev w 0 nil)))
+    (cat (rh r) "|" (rh r2) "|" (rh lw) "|" (str (len rev)) ":" (hex-of (if (pairp rev) (car rev) "")) "|" (rh (df/dns-name-parse-wire "example.com")) "|" (rh (df/dns-name-parse-wire "")) "|" (rh (df/dns-name-parse-wire ".example.com")) "|" (rh (df/dns-name-parse-wire (rep-str 97 1000))) "|"
+         (str (if (df/str-eq-mode? "abc" "ABC" nil) 1 0)) "," (str (if (df/str-eq-mode? "abc" "ABD" nil) 1 0)) "," (str (if (df/str-eq-mode? "abc" "abc" t) 1 0)) "|" (str (if (df/str-list-eq? (list "a" "b") (list "a" "b")) 1 0)) "," (str (if (df/str-list-eq? (list "a") (list "b")) 1 0)) "|"
+         (bind ((dn str) (nh i64) (un i64) (de str)) (df/dec-name-comp-wire w 0 0 (strbuf-new 32) (map) 0 0) (cat (hex-of dn) "|" (str nh) "|" de)))))
+(def- tcp-row () -> str
+  (let* ((payload (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4) (bytes-byte 5) (bytes-byte 6) (bytes-byte 7) (bytes-byte 8) (bytes-byte 9) (bytes-byte 10) (bytes-byte 11) (bytes-byte 12)))
+        (short "short")
+        (big (rep-str 65 65535))
+        (tooBig (rep-str 65 65536))
+        (frame (match (df/dns-frame-tcp-fast payload) ((res/Ok v) v) ((res/Err e) "")))
+        (frameBig (match (df/dns-frame-tcp-fast big) ((res/Ok v) v) ((res/Err e) ""))))
+    (cat (rh (df/dns-frame-tcp-fast payload)) "|" (rh (df/dns-frame-tcp-fast short)) "|" (str (len frameBig)) "|" (rh (df/dns-frame-tcp-fast tooBig)) "|"
+         (rh-pair (df/dns-unframe-tcp-at-fast frame 0)) "|" (rh-pair (df/dns-unframe-tcp-at-fast frame 1)) "|" (rh-pair-list (df/dns-unframe-tcp-all-fast frame)) "|" (rh-pair-str (df/dns-unframe-tcp-fast frame)) "|" (rh (df/dns-unframe-tcp-exact-fast frame)) "|"
+         (str (df/pack-hdr-w0 4660 t 0 t nil t nil nil nil nil 0)) "," (str (df/pack-hdr-w0 1 nil 0 nil nil nil nil nil nil nil 5)) "," (str (df/pack-hdr-w0 4660 nil 1 nil t nil nil nil nil nil 0)) "|" (str (df/pack-hdr-w0 4660 nil 0 nil nil nil t nil nil nil 0)) "|" (str (df/pack-hdr-w0 4660 nil 0 nil nil nil nil t nil nil 0)) "," (str (df/pack-hdr-w0 4660 nil 0 nil nil nil nil nil t nil 0)) "," (str (df/pack-hdr-w0 4660 nil 0 nil nil nil nil nil nil t 0)) "|"
+         (str (df/pack-edns-ttl 3 1 t 12345)) "," (str (df/pack-edns-ttl 0 0 nil 0)) "," (str (df/pack-edns-ttl 200 0 t 0)) "|"
+         (str (if (df/caa-tag-valid? "issue" 0 5) 1 0)) "," (str (if (df/caa-tag-valid? "ISSUE9" 0 6) 1 0)) "," (str (if (df/caa-tag-valid? "9" 0 1) 1 0)) "," (str (if (df/caa-tag-valid? "a!" 0 2) 1 0)) "|"
+         (str (df/dns-type-name-fast 1)) "," (str (df/dns-type-name-fast 2)) "," (str (df/dns-type-name-fast 28)) "," (str (df/dns-type-name-fast 9999)) "|" (str (df/dns-class-name-fast 1)) "," (str (df/dns-class-name-fast 255)) "," (str (df/dns-class-name-fast 999)) "|" (str (df/dns-rcode-name-fast 0)) "," (str (df/dns-rcode-name-fast 3)) "," (str (df/dns-rcode-name-fast 200)) "|"
+         (str (df/enc-code-err -2)) "," (str (df/enc-code-err -3)) "," (str (df/enc-code-err 0)))))
+(def- comp-row () -> str
+  (let* ((ct (df/comp-tab-new 4))
+        (w (cat (bytes-byte 7) "example" (bytes-byte 3) "com" (bytes-byte 0)))
+        (h (df/suffix-hash-ci w))
+        (sb (df/emit-planned-name (strbuf-new 32) w 8 12)))
+    (bind ((nct df/CompTab) (pre i64) (hit i64)) (df/comp-plan-record ct w (len w) 12)
+      (cat (hex-of (strbuf-to-str sb)) "|" (str h) "|" (str pre) "|" (str hit)))))
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit "d.san" (san-row))
+    (emit "d.trunc" (trunc-row))
+    (emit "d.lab" (lab-row))
+    (emit "d.fmt" (fmt-row))
+    (emit "d.cmp" (cmp-row))
+    (emit "d.v4" (v4-row))
+    (emit "d.v6" (v6-row))
+    (emit "d.b64" (b64-row))
+    (emit "d.txt" (txt-row))
+    (emit "d.name" (name-row))
+    (emit "d.tcp" (tcp-row))
+    (emit "d.comp" (comp-row))
+    (print "complete")
+    0))
