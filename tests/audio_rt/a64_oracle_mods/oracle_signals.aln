@@ -1,0 +1,48 @@
+;;; tests/audio_rt/a64_oracle_mods/oracle_signals.aln -- test signals, list slicing and scheduler state helpers for a64_oracle_test.aln.
+
+(module a64_oracle_mods.oracle_signals
+  (export clean-sig drop-list slice-list set-at boot push bank-group map-slice-ins)
+  (import audio_rt_ref_helpers :only (section-events))
+  (import audio_rt_test_helpers :only (take-n))
+  (import compiler.oracle_helpers :as oh)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.sched :as sc)
+
+  ;; Deterministic rational signal matching the Typed Alien-S oracle.
+  (def clean-sig ((n i64) (off i64) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc)
+      (let* ((m (fx- (fx* 2 (mod (fx+ (fx* (fx+ i off) 5) 1) 16)) 15))
+             (v (fe/f32-round (* (fe/int-to-f64 m) 0.05))))
+        (clean-sig n off (fx+ i 1) (cons v acc)))))
+
+  ;; Drop first `n` elements of `xs`.
+  (def drop-list ((xs (list f64)) (n i64)) -> (list f64)
+    (if (or (null xs) (fx<= n 0)) xs (drop-list (cdr xs) (fx- n 1))))
+
+  ;; Slice list `xs` from `start` for `count` items.
+  (def slice-list ((xs (list f64)) (start i64) (count i64)) -> (list f64)
+    (take-n (drop-list xs start) count nil))
+
+  ;; Replace element `idx` in `xs` with `val`.
+  (def set-at ((xs (list f64)) (idx i64) (val f64)) -> (list f64)
+    (cond
+      ((null xs) nil)
+      ((fx= idx 0) (cons val (cdr xs)))
+      (t (cons (car xs) (set-at (cdr xs) (fx- idx 1) val)))))
+
+  ;; Fresh 48 kHz state of `p`.
+  (def boot ((p sc/Program)) -> sc/SchedState
+    (oh/boot p 48000 (cat (ir/kernel-name (sc/program-kernel p)) " init")))
+
+  ;; Push the event group `evs` onto the ring of `st`.
+  (def push ((p sc/Program) (st sc/SchedState) (evs (list sc/Event))) -> sc/SchedState
+    (oh/ok-st (sc/sched-ring-push-n p st evs) (cat (ir/kernel-name (sc/program-kernel p)) " push")))
+
+  ;; Bank update group at frame `when`: a head event, then one member event per coefficient in `cs`.
+  (def bank-group ((when i64) (cs (list f64))) -> (list sc/Event)
+    (section-events 0 0 when cs))
+
+  ;; Slice each channel list in `ins` to `[off, off + cnt)`.
+  (def map-slice-ins ((ins (list (list f64))) (off i64) (cnt i64)) -> (list (list f64))
+    (oh/list-map (lambda ((channel (list f64))) -> (list f64) (slice-list channel off cnt)) ins)))
