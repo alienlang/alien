@@ -563,7 +563,7 @@
     (if (or (not (fx= n 33)) (fx< cap 57) (not (list-eq-p in n 0 4))) -1
       (let ((more (mv-bool in n 5 -1)) (end (mv-int in n 6 -1))
             (next (mv-int in n 15 -1)) (dur (mv-int in n 24 -1)))
-        (if (or (fx< more 0) (fx< end 0) (fx< next 0) (fx< dur 0)) -1
+        (if (fx< (fxor (fxor more end) (fxor next dur)) 0) -1
           (progn
             (ws/web-plan-seal-log-window more end next dur sc 24)
             (let* ((p (kv-i64 out cap (mw-rec out cap 0 3) (K "reqLsn") (read-u64 sc 0)))

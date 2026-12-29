@@ -5,7 +5,7 @@
   (export web-seg-verify-init web-seg-verify-step)
   (import db_mobile.segment :as sg)
   (import web_host_codec :as wc)
-  (import web_host_codec :only (at-most write-u32-le! read-u32 read-u64 read-i64 write-i64 zeroize!))
+  (import web_host_codec :only (at-most write-u32-le! read-u32 read-i64 write-i64 zeroize!))
 
   ;; State fields are u32s unless noted: 0 phase, 4 exp-len, 8 exp-crc, 12 exp-kind, 16 fmt/ver, 20 pay-len,
   ;; 24 running CRC, 28 blocks, 32 cursor (bytes, block, or items left), 36 tables, 40 dir-off, 44 prev-end,
@@ -62,34 +62,35 @@
   ;; Request the next offsets batch, or advance to the next table when the last offset lands on end-off.
   (def- next-adrs-offs ((st int) (req int)) -> i64 !ffi
     (let ((rem (read-u32 st 32)))
-      (cond
-        ((fx> rem 0) (batch req (read-u32 st 60) (fx- (fx+ (read-u32 st 52) 1) rem) rem 4 16384))
-        ((not (fx= (read-u32 st 76) (read-u32 st 64))) -11)
-        (t (write-u32-le! st 44 (read-u32 st 64))
-           (write-u32-le! st 48 (fx+ (read-u32 st 48) 1))
-           (next-adrs-tbl st req)))))
+      (if (fx> rem 0)
+        (batch req (read-u32 st 60) (fx- (fx+ (read-u32 st 52) 1) rem) rem 4 16384)
+        (let ((end (read-u32 st 64)))
+          (if (not (fx= (read-u32 st 76) end))
+            -11
+            (progn
+              (write-u32-le! st 44 end)
+              (write-u32-le! st 48 (fx+ (read-u32 st 48) 1))
+              (next-adrs-tbl st req)))))))
 
   ;; Phase 0: validate the 80B ADMS header and schedule the v1 payload or the v2 ADMB footer read.
   (def- step-adms-hdr ((st int) (buf int) (blen i64) (req int)) -> i64 !ffi
     (let ((tmp (+ st 4320)))
       (if (not (fx= (wc/web-verify-adms-hdr buf blen (read-u32 st 4) (read-u32 st 12) (read-u32 st 16) tmp 24) 0))
         -2
-        (let ((ver (read-u32 tmp 0)) (pay-len (read-u64 tmp 16)))
-          (if (or (not (fixnump pay-len)) (fx< pay-len 0))
-            -2
-            (progn
-              (write-u32-le! st 16 ver) (write-u32-le! st 20 pay-len)
-              (write-u32-le! st 28 (read-u32 tmp 4)) (write-u32-le! st 96 (read-u32 tmp 8))
-              (cond
-                ((not (fx= ver 1))
-                 (wc/copy-b! (+ st 4224) 0 buf 0 0 80)
-                 (go st 3 req (fx+ 80 pay-len) (read-u32 st 96)))
-                (t
-                 (write-u32-le! st 24 (wc/web-crc32c-update 0 buf 80))
-                 (write-u32-le! st 32 0)
-                 (if (fx= pay-len 0)
-                   (go st 2 req 80 4)
-                   (progn (write-u32-le! st 0 1) (chunk req 80 pay-len)))))))))))
+        ;; The header validator bounds payload length to 64 MiB before writing it.
+        (let ((ver (read-u32 tmp 0)) (pay-len (read-u32 tmp 16)))
+          (write-u32-le! st 16 ver) (write-u32-le! st 20 pay-len)
+          (write-u32-le! st 28 (read-u32 tmp 4)) (write-u32-le! st 96 (read-u32 tmp 8))
+          (cond
+            ((not (fx= ver 1))
+             (wc/copy-b! (+ st 4224) 0 buf 0 0 80)
+             (go st 3 req (fx+ 80 pay-len) (read-u32 st 96)))
+            (t
+             (write-u32-le! st 24 (wc/web-crc32c-update 0 buf 80))
+             (write-u32-le! st 32 0)
+             (if (fx= pay-len 0)
+               (go st 2 req 80 4)
+               (progn (write-u32-le! st 0 1) (chunk req 80 pay-len)))))))))
 
   ;; Phase 1: fold one v1 payload chunk into the running CRC32C, then read the next chunk or the trailer.
   (def- step-v1-chunk ((st int) (buf int) (blen i64) (req int)) -> i64 !ffi
@@ -127,7 +128,8 @@
           (write-u32-le! st 32 nxt)
           (if (fx>= nxt (read-u32 st 28))
             (start-adrs-or-eof st req)
-            (chunk req (fx+ 80 (fx* nxt 65536)) (fx- (read-u32 st 20) (fx* nxt 65536))))))))
+            (let ((off (fxshl nxt 16)))
+              (chunk req (fx+ 80 off) (fx- (read-u32 st 20) off))))))))
 
   ;; Phase 5: validate the 32B ADRS header + schema header, keep (tables, dir-off, prev-end), and loop.
   (def- step-adrs-hdr ((st int) (buf int) (blen i64) (req int)) -> i64 !ffi
@@ -149,8 +151,9 @@
         (progn
           (write-i64 st 80 (read-i64 tmp 0))
           (wc/copy-b! st 52 tmp 8 0 16)
-          (write-u32-le! st 68 (fx+ (read-u32 st 60) (fx* (fx+ (read-u32 st 52) 1) 4)))
-          (write-u32-le! st 32 (read-u32 st 52))
+          (let ((rows (read-u32 st 52)))
+            (write-u32-le! st 68 (fx+ (read-u32 st 60) (fx* (fx+ rows 1) 4)))
+            (write-u32-le! st 32 rows))
           (write-u32-le! st 72 (fxand (read-u32 st 72) 4))
           (write-i64 st 88 0) (write-u32-le! st 0 7)
           (next-adrs-pks st req)))))
@@ -170,7 +173,7 @@
   ;; Phase 8: verify one batch of monotonic row offsets, clearing the first-offset flag after it.
   (def- step-adrs-offs ((st int) (buf int) (blen i64) (req int)) -> i64 !ffi
     (let* ((rem (read-u32 st 32)) (b (at-most rem 16384)) (fl (read-u32 st 72)) (tmp (+ st 4320)))
-      (if (not (fx= (wc/web-verify-adrs-offs-batch buf blen b (if (fx= (fxand fl 2) 0) 0 1) (read-u32 st 68)
+      (if (not (fx= (wc/web-verify-adrs-offs-batch buf blen b (fxand (fxshr fl 1) 1) (read-u32 st 68)
                                                    (read-u32 st 76) (read-u32 st 64) tmp 4) 0))
         -9
         (progn

@@ -87,8 +87,7 @@
       (cond
         ((fx< cnt 0) cnt)
         ((fx> (fx+ off 8) cap) -6)
-        (t (write-u8 out off op) (write-u8 out (fx+ off 1) a0)
-           (write-u8 out (fx+ off 2) a1) (write-u8 out (fx+ off 3) 0)
+        (t (ffi-write-i32 out off (fxor op (fxor (fxshl a0 8) (fxshl a1 16))))
            (write-u32-le! out (fx+ off 4) idx) (fx+ cnt 1)))))
 
   ;; Append an action only when b holds, so conditional steps still thread the sticky count.
@@ -146,14 +145,15 @@
   (def- scan-open ((ed int) (i i64) (n i64) (base i64) (a-cls i64) (c i64)) -> i64 !ffi
     (if (fx>= i n)
       c
-      (let ((s (ed-u8 ed i 0)) (k (fxand c 3)) (dm (ed-u8 ed i 8)))
+      (let ((s (ed-u8 ed i 0)) (k (fxand c 3)))
         (scan-open ed (fx+ i 1) n base a-cls
                    (cond
                      ((fx= s 5) c)
                      ((fx> k 0) (fx+ c (bit (fx= k 1) 1)))
-                     (t (fx+ 1 (fx+ (fxshl s 2)
-                                 (fx+ (bit (and (not (fx= dm 0)) (fx< a-cls (ed-u8 ed i 9))) 32)
-                                   (fx+ (bit (not (fx= dm 0)) 64) (fxshl (fx+ base i) 7)))))))))))
+                     (t (let ((durable (not (fx= (ed-u8 ed i 8) 0))))
+                          (fx+ 1 (fx+ (fxshl s 2)
+                                    (fx+ (bit (and durable (fx< a-cls (ed-u8 ed i 9))) 32)
+                                      (fx+ (bit durable 64) (fxshl (fx+ base i) 7))))))))))))
 
   ;; Resolve the OPEN carry after the last chunk: -4 corrupt (several editions, or one corrupt), -1 unreadable,
   ;; select (act 7 at the global index, done), -5 when a destroying edition needs a stronger class, else the

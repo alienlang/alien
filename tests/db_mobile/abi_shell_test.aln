@@ -328,6 +328,9 @@
     "(def- payload ((tb (sl/FfiSlotTable i64)) (h i64)) -> i64\n"
     "  (let* ((r (sl/ffi-table-get-for-exec tb h)) (slot (cdr r)))\n"
     "    (if (null slot) (car r) (sl/ffislot-payload slot))))\n"
+    ;; Read with a valid capacity. The open idle handle supplies the control.
+    "(def- read-code ((tb (sl/FfiSlotTable i64)) (h i64)) -> i64\n"
+    "  (car (sl/ffi-table-check-read tb h 64)))\n"
     "(def xa-cli-main () -> i64 !io\n"
     "  (let* ((lo (pr/ADMP-MIN-BYTES)) (top (pr/ADMQ-MAX-BYTES))\n"
     "         (o1 (sl/ffi-table-open (sl/ffi-table-empty 3) 100))\n"
@@ -343,12 +346,17 @@
     ;; Fill the last slot and try to open one handle beyond capacity.
     "    (let* ((o4 (sl/ffi-table-open tb 400)) (o5 (sl/ffi-table-open (car o4) 500)))\n"
     "      (print (cat \"handle-capacity \" (str (cdr o4)) \" \" (str (cdr o5)))))\n"
+    ;; Handle 2 is open, 1 is closed, and the other four tokens were never opened.
+    "    (print (cat \"read-handle \" (str (read-code tb 2)) \" \" (str (read-code tb -1)) \" \"\n"
+    "                (str (read-code tb 0)) \" \" (str (read-code tb 9)) \" \"\n"
+    "                (str (read-code tb 99)) \" \" (str (read-code tb 1))))\n"
     "    0))\n"))
 
-;; Expect both request length boundaries, the stale-handle check, and the slot-capacity boundary.
+;; Expected output for the request boundaries, stale handle, capacity, and response reads.
 (def- slot-lines () -> (list str)
   (list "smallest-request 21 -2" "largest-request 16777216 -2"
-        "stale-handle 0 3 300 200 -1" "handle-capacity 4 -9"))
+        "stale-handle 0 3 300 200 -1" "handle-capacity 4 -9"
+        "read-handle -5 -1 -1 -1 -1 -1"))
 
 ;; Compare the driver's lines with the expected ones and report the first that differs.
 (def- check-lines ((tier str) (got (list str)) (want (list str))) -> i64 !io

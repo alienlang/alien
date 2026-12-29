@@ -85,7 +85,9 @@
 
   ;; Create an empty handle table bounded to max-slots (clamped to [1, ADM-MAX-HANDLES]).
   (def (ffi-table-empty s) ((max-slots i64)) -> (FfiSlotTable s)
-    (let ((cap (cond ((fx< max-slots 1) 1) ((fx> max-slots (ADM-MAX-HANDLES)) (ADM-MAX-HANDLES)) (t max-slots))))
+    (let* ((lo (if (fx< max-slots 1) 1 max-slots))
+           (limit (ADM-MAX-HANDLES))
+           (cap (if (fx> lo limit) limit lo)))
       (make-ffislottable 1 cap (map))))
 
   ;; Narrow a full 64-bit C-ABI int to signed 61-bit i64, returning fallback when out of range (section 5.4).
@@ -107,13 +109,13 @@
   ;; Layout: inc_id(8) sid(8) tid(8) max_bytes(8) flags(4) imp_id(1..256, prefix "vec-import-").
   (def ffi-decode-vec-meta ((raw str)) -> (values bool i64 i64 i64 i64 i64 str)
     (let ((n (len raw)))
-      (if (or (fx< n 47) (fx> n 292))
+      (if (or (fx< n 47) (fx> n 292) (not (string-eq-at raw 36 "vec-import-")))
         (values nil 0 0 0 0 0 "")
         (bind (inc ok0) (ffi-read-i61 raw 0)
           (bind (sid ok1) (ffi-read-i61 raw 8)
             (bind (tid ok2) (ffi-read-i61 raw 16)
               (bind (mb ok3) (ffi-read-i61 raw 24)
-                (if (and ok0 ok1 ok2 ok3 (fx> inc 0) (string-eq-at raw 36 "vec-import-"))
+                (if (and ok0 ok1 ok2 ok3 (fx> inc 0))
                   (values t inc sid tid mb (bytes-u32-at raw 32) (sub raw 36 n))
                   (values nil 0 0 0 0 0 "")))))))))
 
@@ -137,27 +139,24 @@
     (let ((gen (ffislottable-next-gen tbl))
           (cap (ffislottable-max-slots tbl))
           (slots (ffislottable-slots tbl)))
-      (cond
-        ((or (fx>= (len slots) cap) (fx>= gen 1152921504606846974))
-         (cons tbl (ADM-ABI-ERR-FULL)))
-        (t (let ((sl (make-ffislot gen (ADM-SLOT-IDLE) "" nil init-payload)))
-             (cons (make-ffislottable (fx+ gen 1) cap (put slots gen sl)) gen))))))
+      (if (or (fx>= gen 1152921504606846974) (fx>= (len slots) cap))
+        (cons tbl (ADM-ABI-ERR-FULL))
+        (let ((sl (make-ffislot gen (ADM-SLOT-IDLE) "" nil init-payload)))
+          (cons (make-ffislottable (fx+ gen 1) cap (put slots gen sl)) gen)))))
 
   ;; Validate handle for adm_exec; returns (status-or-0 . slot-or-nil). Status 0 means Idle and ready.
   (def (ffi-table-get-for-exec s) ((tbl (FfiSlotTable s)) (h int)) -> (pair i64 (? (FfiSlot s)))
-    (cond
-      ((not (fixnump h)) (cons (ADM-ABI-ERR-RANGE) nil))
-      ((fx< h 1) (cons (ADM-ABI-ERR-BAD-HANDLE) nil))
-      (t
-       (let ((slot (get (ffislottable-slots tbl) h)))
-         (if (null slot)
-           (cons (ADM-ABI-ERR-BAD-HANDLE) nil)
-           (let ((st (ffislot-state slot)))
-             (cond
-               ((fx= st (ADM-SLOT-IDLE)) (cons 0 slot))
-               ((fx= st (ADM-SLOT-PENDING)) (cons (ADM-ABI-ERR-RESP-PENDING) nil))
-               ((fx= st (ADM-SLOT-POISONED)) (cons (ADM-ABI-ERR-POISONED) nil))
-               (t (cons (ADM-ABI-ERR-BAD-HANDLE) nil)))))))))
+    (if (not (fixnump h))
+      (cons (ADM-ABI-ERR-RANGE) nil)
+      (let ((slot (if (fx< h 1) nil (get (ffislottable-slots tbl) h))))
+        (if (null slot)
+          (cons (ADM-ABI-ERR-BAD-HANDLE) nil)
+          (let ((st (ffislot-state slot)))
+            (cond
+              ((fx= st (ADM-SLOT-IDLE)) (cons 0 slot))
+              ((fx= st (ADM-SLOT-PENDING)) (cons (ADM-ABI-ERR-RESP-PENDING) nil))
+              ((fx= st (ADM-SLOT-POISONED)) (cons (ADM-ABI-ERR-POISONED) nil))
+              (t (cons (ADM-ABI-ERR-BAD-HANDLE) nil))))))))
 
   ;; Replace one slot while preserving allocation metadata.
   (defmacro ffi-table-put-slot (table handle new-slot)
@@ -190,25 +189,19 @@
   ;; Inspect handle h for adm_read_response with capacity cap; returns (rc . resp-bytes).
   ;; rc > 0 means ready to copy and consume; rc <= -21 means cap < len (do NOT consume); -1..-15 means ABI error.
   (def (ffi-table-check-read s) ((tbl (FfiSlotTable s)) (h int) (cap int)) -> (pair i64 str)
-    (let ((cap-rc (ffi-check-read-cap cap)))
-      (cond
-        ((not (fixnump h)) (cons (ADM-ABI-ERR-RANGE) ""))
-        ((fx< cap-rc 0) (cons cap-rc ""))
-        ((fx< h 1) (cons (ADM-ABI-ERR-BAD-HANDLE) ""))
-        (t
-         (let ((slot (get (ffislottable-slots tbl) h)))
-           (if (null slot)
-             (cons (ADM-ABI-ERR-BAD-HANDLE) "")
-             (let ((st (ffislot-state slot)))
-               (cond
-                 ((fx= st (ADM-SLOT-IDLE)) (cons (ADM-ABI-ERR-NO-RESP) ""))
-                 ((fx= st (ADM-SLOT-POISONED)) (cons (ADM-ABI-ERR-POISONED) ""))
-                 ((not (fx= st (ADM-SLOT-PENDING))) (cons (ADM-ABI-ERR-BAD-HANDLE) ""))
-                 (t (let* ((resp (ffislot-pending slot))
-                           (rlen (len resp)))
-                      (if (fx< cap-rc rlen)
-                        (cons (fx- 0 rlen) "")
-                        (cons rlen resp))))))))))))
+    (if (or (not (fixnump h)) (not (fixnump cap)) (fx< cap 0))
+      (cons (ADM-ABI-ERR-RANGE) "")
+      (let ((slot (if (fx< h 1) nil (get (ffislottable-slots tbl) h))))
+        (if (null slot)
+          (cons (ADM-ABI-ERR-BAD-HANDLE) "")
+          (let ((st (ffislot-state slot)))
+            (if (fx= st (ADM-SLOT-PENDING))
+              (let* ((resp (ffislot-pending slot)) (rlen (len resp)))
+                (if (fx< cap rlen) (cons (fx- 0 rlen) "") (cons rlen resp)))
+              (cons (cond
+                      ((fx= st (ADM-SLOT-IDLE)) (ADM-ABI-ERR-NO-RESP))
+                      ((fx= st (ADM-SLOT-POISONED)) (ADM-ABI-ERR-POISONED))
+                      (t (ADM-ABI-ERR-BAD-HANDLE))) "")))))))
 
   ;; Consume pending response of handle h after copying into caller buffer; transitions to Idle or Poisoned.
   (def (ffi-table-consume-read s) ((tbl (FfiSlotTable s)) (h i64)) -> (FfiSlotTable s)

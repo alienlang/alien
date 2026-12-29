@@ -55,9 +55,30 @@
     "    (wc/write-u32-le! b (fx- n 4) (fxxor c file-flip))\n"
     "    (pull st b rq (wg/web-seg-verify-init st n (fxxor c manifest-flip) 2 ver 0 rq))))\n"))
 
+;; Driver helpers for the directory row span and the ADMS v2 block boundary.
+(def- boundary-driver-src () -> str
+  (cat
+    ;; One row starts 16 bytes after pk-off, after its key and two offsets.
+    "(def- dir-case ((b int) (o int) (pk i64) (prev-end i64) (end i64)) -> i64 !ffi\n"
+    "  (u32s! b 0 (list 2 0 1 pk (fx+ pk 8) end))\n"
+    "  (wc/web-verify-adrs-dir b 24 1 prev-end 122 o 24))\n"
+    ;; Extend the last row, updating table 2's directory end and final row offset.
+    ;; Then write the footer CRCs for one or two blocks.
+    "(def- block-case ((st int) (b int) (o int) (n i64) (blocks i64)\n"
+    "                  (stored i64) (extra i64)) -> i64 !ffi\n"
+    "  (let* ((end (fx+ 80 n)) (ft (ffi-ptr-add b end)) (crc-off (if (fx= blocks 1) 20 24)))\n"
+    "    (seg! b 2 2 0) (ffi-zeroize! (ffi-ptr-add b 202) (fx- end 202))\n"
+    "    (ffi-write-u64 b 64 n) (wc/write-u32-le! b 162 n) (wc/write-u32-le! b 196 n)\n"
+    "    (u32s! ft 0 (list 1112360001 65536 stored 0 (crc! (ffi-ptr-add b 80) 65536)))\n"
+    "    (if (fx= blocks 2) (wc/write-u32-le! ft 20 (crc! (ffi-ptr-add b 65616) 1)) 0)\n"
+    "    (let ((c (wc/web-crc32c-update (crc! b 80) ft crc-off)))\n"
+    "      (wc/write-u32-le! ft crc-off c)\n"
+    "      (pull st b o (wg/web-seg-verify-init st (fx+ end (fx+ crc-off (fx+ 4 extra)))\n"
+    "                                          c 2 2 0 o)))))\n"))
+
 ;; Driver helpers for the planners, then one line per check: label, accepted case, refused case.
 (def- pair-driver-src () -> str
-  (cat (seg-driver-src) (native-driver-mv-src)
+  (cat (seg-driver-src) (boundary-driver-src) (native-driver-mv-src)
     "(def- show ((label str) (xs (list i64)) (acc str)) -> i64 !io\n"
     "  (if (null xs) (progn (print (cat label acc)) 0)\n"
     "    (show label (cdr xs) (cat acc \" \" (str (car xs))))))\n"
@@ -108,6 +129,17 @@
     "    (show \"wal-sequence-limit\" (append (wal-prefix b o st 2 1152921504606846974)\n"
     "                                       (wal-prefix b o st 2 1152921504606846975)) \"\")\n"
     "    (show \"wal-format-override\" (wal-prefix b o st 1 7) \"\")\n"
+    "    (show \"adrs-row-span\" (list (dir-case b o 104 104 122)\n"
+    "                                (dir-case b o 104 104 121)) \"\")\n"
+    "    (show \"adrs-row-start\" (list (dir-case b o 86 86 104) (dir-case b o 85 86 103)) \"\")\n"
+    "    (show \"adrs-prev-end\" (list (dir-case b o 104 104 122)\n"
+    "                                (dir-case b o 103 104 121)) \"\")\n"
+    "    (let ((large (ffi-alloc-buf 65645)))\n"
+    "      (show \"adms-65536\" (list (block-case st large o 65536 1 1 0)\n"
+    "                                (block-case st large o 65536 1 2 0)) \"\")\n"
+    "      (show \"adms-65537\" (list (block-case st large o 65537 2 2 0)\n"
+    "                                (block-case st large o 65537 2 2 -1)) \"\")\n"
+    "      (ffi-free-buf large 65645))\n"
     "    (ffi-free-buf st 4608) (ffi-free-buf b 512) (ffi-free-buf o 128) 0))\n"))
 
 ;; Expected driver output. An accepted segment ends on the end-of-file probe (2).
@@ -127,7 +159,12 @@
         "wal-action-range 23 2 8 -1 0 0"
         "wal-action-zero -1 0 0"
         "wal-sequence-limit 23 2 1152921504606846975 -1 0 0"
-        "wal-format-override 23 0 8"))
+        "wal-format-override 23 0 8"
+        "adrs-row-span 0 -1"
+        "adrs-row-start 0 -1"
+        "adrs-prev-end 0 -1"
+        "adms-65536 2 -4"
+        "adms-65537 2 -2"))
 
 ;; Compare the driver's lines with the expected ones and report the first that differs.
 (def- check-lines ((tier str) (got (list str)) (want (list str))) -> i64 !io
