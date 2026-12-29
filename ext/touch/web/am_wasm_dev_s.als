@@ -17,7 +17,7 @@
 (extern-c b-input ((k i64)) -> i64 "am_wasm_b_input")
 (extern-c b-cap ((k i64)) -> i64 "am_wasm_b_cap")
 (extern-c b-admit ((op i64) (x i64) (y i64)) -> i64 "am_wasm_b_admit")
-(extern-c b-finish ((rc i64)) -> i64 "am_wasm_b_finish")
+(extern-c b-finish ((rc i64)) -> i32 "am_wasm_b_finish")
 (extern-c s-pending ((o u32) (rc i64) (p u32) (m u32)) -> i64 "am_wasm_s_pending")
 (extern-c b-output ((rc i64) (flags i64) (addr i64) (n i64) (m0 i64) (m1 i64)) -> i64
   "am_wasm_b_output")
@@ -47,7 +47,6 @@
 (extern-c c-memcpy ((d u32) (s u32) (n u32)) -> u32 "am_memcpy")
 
 ;; Mode hooks for the shared bridge. Destroying the instance drops the tape with it.
-(def am_wasm_b_mode () -> i64 (return 0))
 (def am_wasm_b_aux_init ((pages i64)) -> i64 (return (b-vm-init pages)))
 (def am_wasm_b_aux_destroy () -> i64
   (b-vm-destroy)

@@ -100,8 +100,8 @@
     (vec "random seed cut to its low half" "release" 0 "(shl (bit-xor random (shr random 32)) 32)" "(shl random 32)")
     (vec "step reads bytecode buffer" "release" 2 "(c-step (static-get appw) (call-leaf am_wasm_b_input 1)"
          "(c-step (static-get appw) (call-leaf am_wasm_b_input 0)")
-    (vec "wrong measure reply buffer" "release" 2 "(c-measures (static-get appw) token (call-leaf am_wasm_b_input 2)"
-         "(c-measures (static-get appw) token (call-leaf am_wasm_b_input 1)")
+    (vec "wrong measure reply buffer" "release" 2 "(c-measures (static-get appw) x (call-leaf am_wasm_b_input 2)"
+         "(c-measures (static-get appw) x (call-leaf am_wasm_b_input 1)")
     (vec "wrong delta output buffer" "dev" 5 "(b-output rc 0 (b-input 0) (load-u32 scratch 0)"
          "(b-output rc 0 (b-input 1) (load-u32 scratch 0)")
     (vec "wrong animation slot passed to encoder" "release" 4 "(s-handle (bit-and h 65535) (shr h 16))"
@@ -132,8 +132,15 @@
     (vec "reentrant metadata denied" "aot" 3 "(static-buf vt AmAotVTable :align 8)"
          "(static-buf vt AmAotVTable :align 8)\n(static-u32 active 0)")
     (vec "trap leaves stale output" "aot" 3 "(b-admit 6 0 0)" "(if (= (b-app) 0) -1 0)")
-    (vec "step publishes status before app callback" "aot" 2 "(set! rc (c-step"
-         "(put-i32! out (offsetof AmWasmOut status) -123)\n        (set! rc (c-step")))
+    (vec "step publishes status before app callback" "aot" 2 "(set! rc (cond ((= op 0) (c-step"
+         "(put-i32! out (offsetof AmWasmOut status) -123)\n        (set! rc (cond ((= op 0) (c-step")
+    (vec "recovery reset runs a step" "release" 2 "(call-leaf turn 4 0 0)" "(call-leaf turn 0 0 0)")
+    (vec "answers to measures reach the tape" "dev" 2 "(and (= @WASM_MODE@ 0) (= op 0))" "(= @WASM_MODE@ 0)")
+    (vec "AOT core exposes a bytecode buffer" "aot" 2 "(if (= @WASM_MODE@ 2) (put-u32! buf" "(if (= @WASM_MODE@ 3) (put-u32! buf")
+    (vec "VM features miss the start of an instance" "release" 2 "(if (!= @WASM_MODE@ 2) (b-aux-init pages))" "(if (= @WASM_MODE@ 2) (b-aux-init pages))")
+    (vec "VM features outlive their instance" "release" 2 "(if (!= @WASM_MODE@ 2) (b-aux-destroy))" "(if (= @WASM_MODE@ 2) (b-aux-destroy))")
+    (vec "output record outlives its instance" "release" 2 "(call-leaf am_wasm_b_clear (static-addr out) (sizeof AmWasmOut))"
+         "(call-leaf am_wasm_b_clear (static-addr out) 0)")))
 
 ;; Prefix the staged source names for one copy command.
 (def- source-paths ((dir str) (names (vec str)) (i i64)) -> (list str)
@@ -174,7 +181,8 @@
                   ((equal (at m 0) "wrong measure reply buffer") (trace/probe node out normal (car bc) t))
                   ((or (equal (at m 0) "signed high region") (equal (at m 0) "lost high handle bit")
                        (equal (at m 0) "noncanonical cancel boolean") (equal (at m 0) "reentrant metadata denied")
-                       (equal (at m 0) "trap leaves stale output") (equal (at m 0) "step publishes status before app callback"))
+                       (equal (at m 0) "trap leaves stale output") (equal (at m 0) "step publishes status before app callback")
+                       (equal (at m 0) "VM features outlive their instance"))
                    (trace/boundaries node out (at m 1)))
                   (t (trace/run node out bc (at m 1) "")))))
         (if (= rc 42)

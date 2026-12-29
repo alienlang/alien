@@ -344,7 +344,12 @@
                          "{\"op\":\"spring_handles\"}"
                          "{\"op\":\"read_u32\",\"at\":2147483656}"
                          (call "varlist_set_height_anchored" (vec 2 24 0 "0n" "1n") nil)
-                         "{\"op\":\"read_u32\",\"at\":2147483656}")))
+                         "{\"op\":\"read_u32\",\"at\":2147483656}"
+                         ;; Springs do not outlive their instance.
+                         (call "anim_start_spring" (vec 1 4 1 0 0 100 300 26) nil)
+                         (call "destroy" (vec) nil)
+                         (call "init" (vec 0 0 0) nil)
+                         (call "anim_active_count" (vec) nil))))
            (obs (read-trace node dir mode cmds)))
       (if (not (= (len obs) (+ (len cmds) 1))) (error "Missing Wasm boundary observations")
         (let ((ok (if aot
@@ -367,7 +372,9 @@
                          (< (j/jget-int (at obs 9) "handle" 0) 0)
                          (j/jget-bool (at obs 9) "canonical" nil)
                          (= (j/jget-int (at obs 10) "u32" 0) 16)
-                         (= (j/jget-int (at obs 12) "u32" 0) 24)))))
+                         (= (j/jget-int (at obs 12) "u32" 0) 24)
+                         (not (= (j/jget-int (at obs 13) "rc" 0) 0))
+                         (= (j/jget-int (at obs 16) "rc" -1) 0)))))
           (if ok 0 (progn (print-err (cat "[PARITY] " mode " boundary observations: " (j/encode obs))) 42))))))
 
   ;; An app import may attempt another step and init. The busy engine rejects
