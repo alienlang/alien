@@ -370,10 +370,17 @@
                    (<= -1000000000 dim) (<= dim 1000000000)
                    (<= -1000000000 dpr-q4) (<= dpr-q4 1000000000)))
     (ensures (and (<= 1 result) (<= result 4096)))
-    (let* ((d (if (fx< dim lo) lo (if (fx> dim hi) hi dim)))
-           (q (if (fx< dpr-q4 16) 16 (if (fx> dpr-q4 48) 48 dpr-q4)))
+    ;; Keep sequential two-way if bindings (do not rewrite back to cond):
+    ;; alien-fmt's cond layout causes alien-lean to lose the branch range facts during Lean extraction.
+    (let* ((d-hi (if (fx> dim hi) hi dim))
+           (d (if (fx< dim lo) lo d-hi))
+           (q-hi (if (fx> dpr-q4 48) 48 dpr-q4))
+           (q (if (fx< dpr-q4 16) 16 q-hi))
            (px (fx/ (fx* d q) 16)))
-      (if (fx< px 1) 1 (if (fx> px 4096) 4096 px))))
+      (cond
+        ((fx< px 1) 1)
+        ((fx> px 4096) 4096)
+        (t px))))
 
   ;; Strip-scroll blit bounds guard: verifies 0 <= dy < h and exposed strip [strip-y, strip-y + strip-h)
   ;; lies strictly within [0, h] with exact strip height dy.
@@ -457,7 +464,10 @@
     (if (fx> u 0)
       (let* ((e (fx- ph dr))
              (r0 (fx* (fx/ e u) u)))
-        (if (fx< r0 0) 0 (if (fx> r0 e) e r0)))
+        (cond
+          ((fx< r0 0) 0)
+          ((fx> r0 e) e)
+          (t r0)))
       0))
 
   ;; JBC try-scalar-dom fuel equivalence guard: deducts 4*k + 7 ticks for k >= 0 loop iterations,
@@ -564,11 +574,11 @@
                            (<= max-dim 4096)
                            (<= (* w h) 4194304)
                            (<= (* (* w h) 4) 16777216)))))
-    (if (or (fx< max-dim 1) (fx> max-dim 4096))
-      0
-      (if (or (fx< w 1) (fx> w max-dim) (fx< h 1) (fx> h max-dim))
-        0
-        (if (fx<= (fx* w h) 4194304) 1 0))))
+    (cond
+      ((or (fx< max-dim 1) (fx> max-dim 4096)) 0)
+      ((or (fx< w 1) (fx> w max-dim) (fx< h 1) (fx> h max-dim)) 0)
+      ((fx<= (fx* w h) 4194304) 1)
+      (t 0)))
 
   ;; Form submission URL scheme-lock and length guard: permits only HTTP(2)/HTTPS(1) and 1 <= len <= 4096.
   ;; Blocks javascript:/file:/data:/aml: scheme escalation on form submission.
