@@ -202,6 +202,14 @@
     (same "zero rows" nil
           (words-of st (ok-h "zero rows"
                              (call st reg "HASH_BYTES" (list "xxh64" "0" (i64-tensor st (list 0)) (u8-tensor st nil))))))
+    ;; Exactly one 32-byte stripe takes the four-accumulator xxHash64 path,
+    ;; not the short-input tail. The golden is the reference value for 0..31.
+    (same "xxh64 exactly one stripe" (list 14696824831085589172)
+          (words-of st (ok-h "one stripe"
+                             (call st reg "HASH_BYTES"
+                                   (list "xxh64" "0" (i64-tensor st (list 0 32))
+                                         (u8-tensor st (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+                                                             16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)))))))
     t))
 
 ;; Bucket reduction by modulo and by mask, byte-form buckets, the wide

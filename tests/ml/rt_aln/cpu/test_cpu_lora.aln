@@ -275,6 +275,10 @@
     (expect-error (rt/verb-dispatch reg st "LORA_FWD" (append p (list (h other) "3"))) "ERR_DTYPE" "mixed dtype")
     (expect-error (rt/verb-dispatch reg st "LORA_FWD" (append p (list (h flat) "3"))) "ERR_SHAPE" "logical shape")
     (expect-error (rt/verb-dispatch reg st "LORA_FWD" (list (h x) (h az) (h b) (h y) "3")) "ERR_SHAPE" "zero rank")
+    ;; Matching zero widths in X[2,0] and A[2,0] don't make K positive.
+    (let ((xk (slot st dt (list 2 0))) (ak (slot st dt (list 2 0))))
+      (expect-error (rt/verb-dispatch reg st "LORA_FWD" (list (h xk) (h ak) (h b) (h y) "3"))
+                    "ERR_SHAPE" "zero input width"))
     (expect-error (rt/verb-dispatch reg st "LORA_FWD" (append p (list (h b) "3"))) "ERR_INVALID_ARG" "input alias")
     (expect-error (rt/verb-dispatch reg st "LORA_BWD" (append p (list (h y) (h w) (h w) (h flat) "3")))
                   "ERR_INVALID_ARG" "gradient alias")
