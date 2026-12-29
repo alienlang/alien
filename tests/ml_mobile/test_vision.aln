@@ -10,11 +10,12 @@
 ;;;      numpy oracle; pinned AMPK-RS1 golden pixels plus a PIL-equivalent binary64 resize model (every pixel within
 ;;;      1); the exact HuggingFace inventories of google/siglip-base-patch16-224 and openai/clip-vit-base-patch32
 ;;;      (header only); packer negatives (unsupported dtype and missing or misshaped tensors named, Q8_0 block rule,
-;;;      head-size rule, F16 overflow, non-finite weights); and the lowered op inventories of both towers.
-;;;   1. Bit-exact differential ops (ref_vision.aln vs ampk_ops_vision_s.als): RESIZE (SigLIP and CLIP, non-square,
-;;;      boundary sizes, padded rows), IMAGE_NORM, PATCH_EMBED (+ NaN weight), CLS_PREPEND, POOL class token, mean
-;;;      (+ overflow) and attention probe (> 64 tile), L2_NORM (zero, 2^-80, 2^100, NaN, Inf, in place), quick and
-;;;      tanh GELU (+ non-finite inputs and intermediates), and LAYERNORM (F32 and fused A8_32).
+;;;      head-size rule, F16 overflow, non-finite weights); lowered op inventories; and pure reference boundaries.
+;;;   1. Native leaf ABI boundaries and bit-exact differential ops (Pure Alien vs compiled Alien-S):
+;;;      RESIZE (SigLIP and CLIP, non-square, boundary sizes, padded rows), IMAGE_NORM, PATCH_EMBED (+ NaN weight),
+;;;      CLS_PREPEND, POOL class token, mean (+ overflow) and attention probe (> 64 tile), full attention (hd=256),
+;;;      L2_NORM (zero, 2^-80, 2^100, NaN, Inf, in place), quick and tanh GELU (+ non-finite inputs and intermediates),
+;;;      and LAYERNORM (F32 and fused A8_32).
 ;;;   2. Synthetic SigLIP and CLIP E2E (F16 and Q8_0 layouts 0/1/2): the C embedding set equals the Alien reference
 ;;;      interpreter bit for bit, layouts agree, threads 1/2/4, Clang/GCC/trapping UBSan (and -O0/-O3/-Os with
 ;;;      --full), argument errors, UNSUPPORTED on a non-vision model, NaN-weight failure handling, 0 hot allocations.
@@ -44,6 +45,7 @@
 (import mlm_c_probes :as cp)
 (import mlm_test_common :as tc)
 (import common.mlm_parallel :as par)
+(import vision_data.vision_cases_d :as d)
 
 ;; Suite inputs table audited statically by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -494,6 +496,20 @@
     (bytes-concat (list "POOL 2 128 2 32 0 3f800000\n" (vv/f32s->hex q nil) "\n" (vv/mat->hex k) "\n"
                         (vv/mat->hex v) "\n" (vv/mat->hex (cdr r))))))
 
+;; Wide attention fixtures exercise both the single-query POOL path and the four-query path of the same leaf.
+(def- wide-attn-vectors () -> (list str)
+  (let* ((hq (d/wide-attn-row 0 0.0000152587890625))
+         (hk (list (d/wide-attn-row 256 0.00390625) (d/wide-attn-row 512 -0.00390625)))
+         (hv (list (d/wide-attn-row 768 0.00390625) (d/wide-attn-row 1024 0.00390625)))
+         (qs (list hq (d/wide-attn-row 256 0.0000152587890625) (d/wide-attn-row 512 0.0000152587890625)
+                   (d/wide-attn-row 768 0.0000152587890625)))
+         (hr (rs/ref-full-attn (list hq) hk hv 1 1 256 1.0))
+         (mr (rs/ref-full-attn qs hk hv 1 1 256 1.0))
+         (kv (cat (vv/mat->hex hk) "\n" (vv/mat->hex hv) "\n")))
+    (if (not (and (fx= (car hr) 0) (fx= (car mr) 0))) (error "wide attention reference refused valid inputs") nil)
+    (list (cat "POOL 2 2 1 256 0 3f800000\n" (vv/f32s->hex hq nil) "\n" kv (vv/mat->hex (cdr hr)))
+          (cat "ATTN_4X256\n" (vv/mat->hex qs) "\n" kv (vv/mat->hex (cdr mr))))))
+
 ;; IMAGE_NORM, PATCH_EMBED, CLS_PREPEND and POOL cases.
 (def- op-vectors-a () -> (list str)
   (let* ((rgb (vv/det-rgb 8 8 24 21)) (img (rv/ref-image-norm 7 8 rgb)) (img8 (rv/ref-image-norm 8 8 rgb))
@@ -517,7 +533,13 @@
          (w8 (car (vv/gen-mat 32 192 0.25 7 nil))) (pe8 (rv/ref-patch-embed img 8 8 1 w8 b))
          (nanrows (list (cons (vv/qnan) (rep-f 31 1.0)) (rep-f 32 0.0)))
          ;; 33-channel NaN pool mean: NaN sits in channel 32, the scalar tail past the 32-channel SIMD body.
-         (nanrows33 (list (append (rep-f 32 1.0) (list (vv/qnan))) (rep-f 33 0.0))))
+         (nanrows33 (list (append (rep-f 32 1.0) (list (vv/qnan))) (rep-f 33 0.0)))
+         (rgb5 (vv/det-rgb 10 10 30 201)) (img5 (rv/ref-image-norm 7 10 rgb5))
+         (w5 (car (vv/gen-mat 4 75 0.25 202 nil))) (b5 (car (vv/gen-f32s 4 0.5 203 nil)))
+         (pe5 (rv/ref-patch-embed img5 10 5 4 w5 b5))
+         (sq (car (vv/gen-f32s 32 0.5 204 nil))) (sk (car (vv/gen-mat 3 32 0.5 205 nil)))
+         (sv (car (vv/gen-mat 3 32 0.5 206 nil))) (sr (rs/ref-full-attn (list sq) sk sv 2 2 16 (rn/r32 0.25)))
+         (single (car (vv/gen-mat 1 32 1.0 207 nil))) (smean (rv/ref-pool-mean single 32)))
     (list (cat "IMAGE_NORM 7 8\n" (cat (vv/bytes->hex rgb) (cat "\n" (vv/f32s->hex img nil))))
           (cat "IMAGE_NORM 8 8\n" (cat (vv/bytes->hex rgb) (cat "\n" (vv/f32s->hex img8 nil))))
           (bytes-concat (list "PATCH_EMBED 8 4 4 32 1 0\n" (vv/f32s->hex img nil) "\n" (vv/mat->hex w) "\n"
@@ -538,6 +560,11 @@
           (bytes-concat (list "POOL 1 2 1 32 5 0\n" (vv/mat->hex ovf)))
           (bytes-concat (list "POOL 2 70 2 32 0 " (vv/hexn sc 8 nil) "\n" (vv/f32s->hex q nil) "\n" (vv/mat->hex k) "\n"
               (vv/mat->hex v) "\n" (vv/mat->hex (cdr pr))))
+          (bytes-concat (list "PATCH_EMBED 10 5 4 4 1 0\n" (vv/f32s->hex img5 nil) "\n" (vv/mat->hex w5) "\n"
+              (vv/f32s->hex b5 nil) "\n" (vv/mat->hex (cdr pe5))))
+          (bytes-concat (list "POOL 2 3 2 16 0 3e800000\n" (vv/f32s->hex sq nil) "\n" (vv/mat->hex sk) "\n"
+              (vv/mat->hex sv) "\n" (vv/mat->hex (cdr sr))))
+          (bytes-concat (list "POOL 1 1 1 32 0 0\n" (vv/mat->hex single) "\n" (vv/f32s->hex (cdr smean) nil)))
           (pool-boundary-case 64)
           (pool-boundary-case 65)
           (pool-boundary-case 128)
@@ -595,6 +622,7 @@
                      (car (vv/gen-f32s 56 6.0 53 nil))))
          (lr (car (vv/gen-mat 3 64 3.0 57 nil))))
     (list (l2-case x 0) (l2-case x 1) (l2-case (list (vv/nzero) 0.0 (vv/nzero) 0.0) 0)
+          (l2-case (list (rn/r32 -7.5)) 0) (l2-case (list (rn/r32 7.5)) 1)
           (l2-case (list (rn/f32-from-bits 394264576) 0.0) 0) (l2-case (list (rn/f32-from-bits 1904214016) 0.0 (rn/r32
               -1.0)) 0)
           (l2-case (list (rn/r32 3.0e38) (rn/r32 3.0e38) (rn/r32 -3.0e38)) 0) (l2-case (list sub0 (f64- 0.0 sub0) sub0)
@@ -608,7 +636,7 @@
 
 ;; Write the differential vectors; returns the case count.
 (def- emit-diff-vectors ((path str)) -> i64 !fs
-  (let ((cases (append (resize-vectors (vv/resize-cases) nil) (append (op-vectors-a) (op-vectors-b)))))
+  (let ((cases (append (resize-vectors (vv/resize-cases) nil) (op-vectors-a) (wide-attn-vectors) (op-vectors-b))))
     (write-file path (cat "COUNT " (cat (str (len cases)) (cat "\n" (cat (string-join cases "\n") "\n")))))
     (len cases)))
 
@@ -1840,8 +1868,8 @@
   (fx+ (fx+ (check-vision-hostile (pkg-of pk "sig_f16")) (fx+ (vv/check-safetensors) (fx+ (vv/check-q8-golden)
       (check-pillow))))
        (fx+ (fx+ (vv/check-resize) (check-real-inventory))
-            (check-packer (pkg-of pk "src_sig") (pkg-of pk "src_clip") (pkg-of pk "sig_f16") (pkg-of pk "sig_q8l0")
-                          (pkg-of pk "clip_f16") (pkg-of pk "clip_q8l0")))))
+            (fx+ (check-packer (pkg-of pk "src_sig") (pkg-of pk "src_clip") (pkg-of pk "sig_f16") (pkg-of pk "sig_q8l0")
+                          (pkg-of pk "clip_f16") (pkg-of pk "clip_q8l0")) (d/check-vision-boundaries)))))
 
 ;; Fallback when host Alien native object link is unsupported: keep AArch64 and static Wasm audits running,
 ;; and emit explicit [SKIP] markers for each hosted-Alien-dependent family.

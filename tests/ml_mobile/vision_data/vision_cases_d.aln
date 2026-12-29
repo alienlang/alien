@@ -1,0 +1,147 @@
+;;; Pure reference boundaries and shared full-width attention inputs.
+;;; The hosted differential runner tests the compiled leaves and their ABI guards separately.
+
+(module vision_data.vision_cases_d
+  (import test_vision_vectors :as vv)
+  (import ml_mobile.ref_numerics :as rn)
+  (import ml_mobile.ref_vision :as rv)
+  (import ml_mobile.ref_speech :as rs)
+  (export check-vision-boundaries wide-attn-row)
+
+  ;; Canonical quiet NaN binary32 value.
+  (def- qnan () -> f64 (rn/f32-from-bits 2143289344))
+
+  ;; Positive infinity binary32 value.
+  (def- pinf () -> f64 (rn/f32-from-bits 2139095040))
+
+  ;; Element i of a list of f64 (0.0 past the end).
+  (def- lat ((xs (list f64)) (i i64)) -> f64 (cond ((null xs) 0.0) ((fx= i 0) (car xs)) (t (lat (cdr xs) (fx- i 1)))))
+
+  ;; True when v is within tol of want.
+  (def- near-p ((v f64) (want f64) (tol f64)) -> bool
+    (let ((d (f64- v want)))
+      (f64< (if (f64< d 0.0) (f64- 0.0 d) d) tol)))
+
+  ;; n copies of x.
+  (def- rep-f ((n i64) (x f64)) -> (list f64) (if (fx<= n 0) nil (cons x (rep-f (fx- n 1) x))))
+
+  ;; Bicubic kmax edge: s=1 gives kmax 16385 at the axis cap, s=4096 gives 5.
+  (def- b-kmax () -> bool
+    (and (fx= (rv/vis-kmax 1) 16385)
+         (fx= (rv/vis-kmax 4096) 5)
+         (fx= (rv/vis-kmax 0) 5)
+         (fx= (rv/vis-kmax 2) 8193)
+         (not (null (cdr (rv/vis-axis-coefs 4 1 0 16385))))
+         (null (cdr (rv/vis-axis-coefs 10 10 5 1)))))
+
+  ;; Resize edges: s=1 upsample from 4x4 keeps tap bound, 1x1 down to 4096 geometry is exact.
+  (def- b-resize () -> bool
+    (let ((rgb (vv/det-rgb 4 4 12 101)))
+      (and (not (null (rv/ref-resize 7 1 rgb 4 4 12)))
+           (fx= (len (rv/ref-resize 7 1 rgb 4 4 12)) 3)
+           (equal (rv/vis-geometry 7 48 48 48) (list 48 48 0 0))
+           (equal (rv/vis-geometry 8 48 100 50) (list 96 48 24 0))
+           (equal (rv/vis-geometry 8 48 50 100) (list 48 96 0 24))
+           (null (rv/ref-resize 7 1 "ab" 4 4 12)))))
+
+  ;; Patch remainder: ps=5 needs a scalar tail after one V128 step, s=10 ps=5 fills a 2x2 grid.
+  (def- b-patch () -> bool
+    (let* ((rgb (vv/det-rgb 10 10 30 102)) (img (rv/ref-image-norm 7 10 rgb))
+           (w (car (vv/gen-mat 4 75 0.25 103 nil))) (b (car (vv/gen-f32s 4 0.5 104 nil)))
+           (pe (rv/ref-patch-embed img 10 5 4 w b))
+           (pe1 (rv/ref-patch-embed img 10 5 1 w b)))
+      (and (fx= (car pe) 0)
+           (fx= (len (cdr pe)) 4)
+           (fx= (len (car (cdr pe))) 4)
+           (fx= (car pe1) 0)
+           (fx= (len (cdr pe1)) 1)
+           (fx= (car (rv/ref-patch-embed img 10 5 5 w b)) 1))))
+
+  ;; Pool single row: tsrc=1 mean is the row itself, tsrc=2 mean averages the pair.
+  (def- b-pool-single () -> bool
+    (let ((r1 (rv/ref-pool-mean (list (list (rn/r32 3.0) (rn/r32 4.0))) 2))
+          (r2 (rv/ref-pool-mean (list (list (rn/r32 1.0) (rn/r32 2.0)) (list (rn/r32 3.0) (rn/r32 4.0))) 2)))
+      (and (fx= (car r1) 0)
+           (f64= (lat (cdr r1) 0) 3.0)
+           (f64= (lat (cdr r1) 1) 4.0)
+           (fx= (car r2) 0)
+           (f64= (lat (cdr r2) 0) 2.0)
+           (f64= (lat (cdr r2) 1) 3.0)
+           (fx= (car (rv/ref-pool-mean nil 2)) 1))))
+
+  ;; L2 single element: one finite value normalizes to sign, zero stays zero, NaN refuses.
+  (def- b-l2-single () -> bool
+    (let* ((r1 (rv/ref-l2-norm (list (rn/r32 -7.5)))) (r2 (rv/ref-l2-norm (list (rn/r32 0.0))))
+           (r3 (rv/ref-l2-norm (list (qnan)))))
+      (and (fx= (car r1) 0)
+           (fx= (rn/f32-bits (lat (cdr r1) 0)) 3212836864)
+           (fx= (car r2) 0)
+           (fx= (rn/f32-bits (lat (cdr r2) 0)) 0)
+           (fx= (car r3) 5)
+           (fx= (car (rv/ref-l2-norm (list (pinf)))) 5))))
+
+  ;; 256 distinct, nonzero binary fractions, including every lane past the first 128 bytes.
+  (def wide-attn-row ((base i64) (step f64)) -> (list f64) (wide-row-loop base step 256 nil))
+
+  ;; Build the row from its last dimension to its first.
+  (def- wide-row-loop ((base i64) (step f64) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx= i 0) acc (wide-row-loop base step (fx- i 1) (cons (f64* (f64 (fx+ base i)) step) acc))))
+
+  ;; Full attention reference head edges: hd=16 and hd=256 succeed. Alignment is a native ABI rule.
+  (def- b-attn-hd () -> bool
+    (let* ((q16 (car (vv/gen-f32s 32 0.5 105 nil))) (k16 (car (vv/gen-mat 2 32 0.5 106 nil)))
+           (v16 (car (vv/gen-mat 2 32 0.5 107 nil))) (sc (rn/r32 0.25))
+           (r16 (rs/ref-full-attn (list q16) k16 v16 2 2 16 sc))
+           (q (wide-attn-row 0 0.0000152587890625))
+           (k (list (wide-attn-row 256 0.00390625) (wide-attn-row 512 -0.00390625)))
+           (v (list (wide-attn-row 768 0.00390625) (wide-attn-row 1024 0.00390625)))
+           (r256 (rs/ref-full-attn (list q) k v 1 1 256 1.0)))
+      (and (fx= (car r16) 0)
+           (fx= (len (car (cdr r16))) 32)
+           (fx= (car r256) 0)
+           (fx= (len (car (cdr r256))) 256)
+           (fx= (car (rs/ref-full-attn (list q16) k16 v16 2 3 16 sc)) 1)
+           (fx= (car (rs/ref-full-attn (list q16) k16 v16 2 2 16 (rn/r32 0.0))) 1))))
+
+  ;; Attention tile edges: 64 keys average indices to 31.5, 65 keys to 32.0, masking keeps sums finite.
+  (def- b-attn-tile () -> bool
+    (let* ((q (rep-f 64 0.0)) (k (vzero 64 64)) (v (vindex 64 64))
+           (r64 (rs/ref-full-attn (list q) k v 2 2 32 1.0))
+           (r65 (rs/ref-full-attn (list q) (vzero 65 64) (vindex 65 64) 2 2 32 1.0)))
+      (and (fx= (car r64) 0)
+           (near-p (lat (car (cdr r64)) 0) 31.5 0.001)
+           (fx= (car r65) 0)
+           (near-p (lat (car (cdr r65)) 0) 32.0 0.001)
+           (fx= (car (rs/ref-full-attn (list (list 0.0)) (list (list (qnan))) (list (list 0.0)) 1 1 1 1.0)) 5))))
+
+  ;; r by c zero matrix.
+  (def- vzero ((r i64) (c i64)) -> (list (list f64)) (vzero-l r c nil))
+
+  ;; Loop of vzero.
+  (def- vzero-l ((r i64) (c i64) (acc (list (list f64)))) -> (list (list f64))
+    (if (fx<= r 0) (reverse acc) (vzero-l (fx- r 1) c (cons (rep-f c 0.0) acc))))
+
+  ;; r by c index matrix (row i has i in column 0).
+  (def- vindex ((r i64) (c i64)) -> (list (list f64)) (vindex-l r c 0 nil))
+
+  ;; Loop of vindex.
+  (def- vindex-l ((r i64) (c i64) (i i64) (acc (list (list f64)))) -> (list (list f64))
+    (if (fx<= r 0) (reverse acc)
+      (vindex-l (fx- r 1) c (fx+ i 1) (cons (cons (f64 i) (rep-f (fx- c 1) 0.0)) acc))))
+
+  ;; Name every failing pure sub-check and return their count.
+  (def- report-failures ((checks (list (pair str bool)))) -> i64 !io
+    (if (null checks) 0
+      (let* ((check (car checks))
+             (fail (if (cdr check) 0 (progn (print-err (cat "[FAIL] vision reference boundary: " (car check))) 1))))
+        (fx+ fail (report-failures (cdr checks))))))
+
+  ;; Run the pure reference checks without reading sources or invoking native leaves.
+  (def check-vision-boundaries () -> i64 !io
+    (let ((fails (report-failures
+                   (list (cons "kmax" (b-kmax)) (cons "resize" (b-resize)) (cons "patch remainder" (b-patch))
+                         (cons "single-row pool" (b-pool-single)) (cons "single-element L2" (b-l2-single))
+                         (cons "attention head width" (b-attn-hd)) (cons "attention tile" (b-attn-tile))))))
+      (if (fx= fails 0) (print "[PASS] vision reference boundaries: 7 checks") nil)
+      fails))
+)
