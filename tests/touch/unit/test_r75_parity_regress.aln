@@ -239,3 +239,7 @@
     (print (cat "[PASS] R75 touch/C parity: 8-screen presentation cap (reconcile/encode/decode/app-step before layout), "
                 "PRESENT_STACK root/duplicate rules and rollover-range text revisions"))
     0))
+
+;; Standalone alien-run must execute the same gate as the consolidated --call main runner.
+(def xa-cli-main () -> i64 !io
+  (main))

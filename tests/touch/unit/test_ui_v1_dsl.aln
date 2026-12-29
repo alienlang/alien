@@ -456,3 +456,7 @@
     (print "[PASS] pure engine AM_PROFILE_UI_V1 render, sheet height & AM_EFF_NATIVE parity")
     (print "[PASS] pure engine section 3.1 FULL_RESET OOM guard & am_rt_mk_str/am_rt_mk_vnode admission precedence")
     0))
+
+;; Standalone alien-run must execute the same gate as the consolidated --call main runner.
+(def xa-cli-main () -> i64 !io
+  (main))

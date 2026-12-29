@@ -191,6 +191,21 @@
             (rec/reconcile-trees-profile profile snap (res/Some ln) pres (lay/layoutctx-is-full-reset ctx)
                                          (if (= (rec/treesnapshot-view-epoch snap) 0) 1 2) (+ frame 1) nil))))))))
 
+;; Retain the exact frame identity when its independent status oracle disagrees.
+(def- frame-mismatch ((input str) (r (res/Result rec/ReconcileOutput i64))) -> str
+  (let* ((want (word input 32))
+         (got (match r ((res/Err e) e) ((res/Ok _) 0))))
+    (if (= got want) ""
+      (cat "case=" (str (word input 0)) " frame=" (str (word input 4))
+           " want=" (str want) " got=" (str got)))))
+
+;; Built-in fixtures fail immediately; corpus replay defers this check until every record is emitted.
+(def- checked-frame ((input str) (snap rec/TreeSnapshot) (frame i64)) -> (res/Result rec/ReconcileOutput i64)
+  (let* ((r (execute-frame input snap frame))
+         (mismatch (frame-mismatch input r)))
+    (if (= (len mismatch) 0) r
+      (error (cat "differential fixture status mismatch: " mismatch)))))
+
 ;; Render every byte, including NUL, as exactly two lowercase hex digits.
 (def- hex-loop ((bytes str) (pos i64) (acc (list str))) -> str
   (if (= pos (len bytes))
@@ -201,30 +216,87 @@
                 (cons (bytes-byte (byte digits (fxand b 15)))
                       (cons (bytes-byte (byte digits (fxshr b 4))) acc))))))
 
-;; Emit one record per frame, retaining the old snapshot on rejection.
-(def- replay ((corpus str) (pos i64) (prev rec/TreeSnapshot)) -> i64 !io
+;; Emit every frame before failing on status mismatches, retaining the old snapshot on rejection.
+(def- replay ((corpus str) (pos i64) (prev rec/TreeSnapshot) (mismatches (list str)) (bad-count i64)) -> i64 !io
   (if (= pos (len corpus))
-    0
+    (if (= bad-count 0) 0
+      (error (cat "differential fixture status mismatch: mismatched frames=" (str bad-count) "\n"
+                  (bytes-concat (reverse mismatches)))))
     (let* ((n (count-at corpus pos 131068))
            (end (+ pos 4 n))
            (input (if (> end (len corpus)) (error "truncated differential fixture frame") (sub corpus (+ pos 4) end)))
            (id (word input 0))
            (frame (word input 4))
            (snap (if (= frame 0) (rec/empty-tree-snapshot) prev))
-           (prefix (cat (str id) " " (str frame) " ")))
-      (match (execute-frame input snap frame)
+           (prefix (cat (str id) " " (str frame) " "))
+           (r (execute-frame input snap frame))
+           (mismatch (frame-mismatch input r))
+           (bad (not (= (len mismatch) 0)))
+           (next-mismatches (if bad (cons (cat mismatch "\n") mismatches) mismatches))
+           (next-count (+ bad-count (if bad 1 0))))
+      (match r
         ((res/Err e)
          (progn
            (print (cat prefix (str e) " "))
-           (replay corpus end snap)))
+           (replay corpus end snap next-mismatches next-count)))
         ((res/Ok out)
          (progn
            (print (cat prefix "0 " (hex-loop (rec/reconcileoutput-bytes out) 0 nil)))
-           (replay corpus end (rec/reconcileoutput-snapshot out))))))))
+           (replay corpus end (rec/reconcileoutput-snapshot out) next-mismatches next-count)))))))
 
-;; Read the shared generated replay and write raw status/hex records to stdout.
+;; An empty file contains no evidence and must not pass a differential gate.
+(def- replay-corpus ((corpus str)) -> i64 !io
+  (if (= (len corpus) 0) (error "empty differential fixture corpus")
+    (replay corpus 0 (rec/empty-tree-snapshot) nil 0)))
+
+;; Encode signed fixture words directly; this tests the reader ABI without optional C tooling.
+(def- fixture-words ((xs (list i64))) -> str
+  (if (null xs) ""
+    (cat (bytes-u32 (fxand (car xs) 4294967295)) (fixture-words (cdr xs)))))
+
+;; A fixed BOX fixture in the documented style ABI order, with no props, binds, children or screens.
+(def- fixture-frame ((id i64) (frame i64) (width i64) (status i64)) -> str
+  (cat (fixture-words (list id frame 6400 3200 32 0 0 0 status))
+       (fixture-words (list 0 1 width 2560 0 536870911 0 536870911
+                            0 0 0 0 0 0 1 -1 0 0 255 0 0 0 0 0))))
+
+;; A NATIVE fixture distinguishes UI_V1 admission from LEGACY instead of using the same BOX in both profiles.
+(def- fixture-native ((id i64) (status i64)) -> str
+  (cat (fixture-words (list id 0 6400 3200 32 0 0 0 status))
+       (fixture-words (list 12 1 5120 2560 0 536870911 0 536870911
+                            0 0 0 0 0 0 1 -1 0 0 255 0 1 108 3))
+       "map" (fixture-words (list 0 0 0))))
+
+;; Check exact reset and incremental patch bytes through the same production kernels as corpus replay.
+(def- fixture-patch ((input str) (snap rec/TreeSnapshot) (frame i64) (want str)) -> rec/TreeSnapshot
+  (match (checked-frame input snap frame)
+    ((res/Err e) (error (cat "fixture expected patch, got status " (str e))))
+    ((res/Ok out)
+     (if (equal (hex-loop (rec/reconcileoutput-bytes out) 0 nil) want)
+       (rec/reconcileoutput-snapshot out)
+       (error "differential fixture exact patch mismatch")))))
+
+;; Default standalone coverage pins both wire profiles, a committed incremental turn, and INVALID admission.
+(def- self-check () -> i64 !io
+  (let* ((empty (rec/empty-tree-snapshot))
+         (reset "414d425001000100010000000100000004000000010100000000020100000003000c01000000000000000000000000190000800c0000")
+         (snap (fixture-patch (fixture-frame 0 0 5120 0) empty 0 reset)))
+    (fixture-patch (fixture-frame 0 1 5120 0) snap 1 "414d425001000000010000000200000000000000")
+    (fixture-patch (fixture-native 520 0) empty 0
+                   "414d42500100010001000000010000000500000001010000000c0201000000030009010000006c0003006d61700c01000000000000000000000000190000800c0000")
+    (match (checked-frame (fixture-native 0 -1) empty 0)
+      ((res/Err e) (if (= e (p/AM-ERR-INVALID)) 0 (error "fixture expected LEGACY INVALID")))
+      ((res/Ok _) (error "fixture LEGACY admitted NATIVE")))
+    (match (checked-frame (fixture-frame 520 0 -2 -1) empty 0)
+      ((res/Err e) (if (= e (p/AM-ERR-INVALID)) 0 (error "fixture expected INVALID")))
+      ((res/Ok _) (error "fixture invalid style admitted")))
+    (print "[PASS] Phase 1 replay: exact reset/incremental patches, both profiles and expected-status oracle")
+    0))
+
+;; With no arguments run pure regressions; a supplied corpus retains the comparator's raw status/hex format.
 (def xa-cli-main () -> i64 (!fs-ro !io)
   (let ((args (cdr (sys-argv))))
-    (if (= (len args) 1)
-      (replay (read-file (car args)) 0 (rec/empty-tree-snapshot))
-      (progn (print "usage: diff-alien CORPUS") 2))))
+    (cond
+      ((null args) (self-check))
+      ((= (len args) 1) (replay-corpus (read-file (car args))))
+      (t (progn (print "usage: diff-alien [CORPUS]") 2)))))

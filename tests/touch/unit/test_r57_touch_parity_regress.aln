@@ -358,3 +358,7 @@
     (dag-and-wrap-checks)
     (print "[PASS] R57 layout depth cap, lay_build_roots order, am_rt_mk_vnode shape and AMBP reader parity ALL_TESTS_PASSED")
     0))
+
+;; Standalone alien-run must execute the same gate as the consolidated --call main runner.
+(def xa-cli-main () -> i64 !io
+  (main))
