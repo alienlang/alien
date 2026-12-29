@@ -15,6 +15,7 @@
 (import num.dsp_core :as dc)
 (import media_stdlib_helpers :only (assert!))
 (import dsp_hostile_mods.fuzz :only (n-ops fuzz sweep))
+(import dsp_hostile_mods.regressions_dct :only (reg-dct2))
 (import dsp_hostile_mods.regressions :only (reg-c1 reg-h2 reg-h3 reg-h4 reg-m6 reg-m7 reg-m8 reg-m9 reg-m10
         reg-wasm-o1-stack reg-r659-mel-and-61b reg-run reg-subnormal-kaiserord reg-forged-sos-a0
         reg-sinc-and-mel-collapsed reg-resample-par-parity reg-swing236-fused-ola-and-sparse-mel))
@@ -53,7 +54,7 @@
 ;; Entry point: regressions, crafted sweep plus 52,000 mutated calls; prints the tallies and DSP_HOSTILE_OK.
 (def main () -> str (!io !try)
   (let* ((t0 (sys-time-ns))
-         (fails (regress))
+         (fails (fx+ (regress) (reg-run "DCT periodic representation bits and validation" (lambda () -> bool (reg-dct2)))))
          (swept (sweep 0 0 64 0))
          (r (fuzz 0 52000 20261206 0 0))
          (total (fx+ (fx* (n-ops) 64) 52000))
@@ -66,7 +67,7 @@
 
 ;; Short subset for emulated targets: the regressions, 8 sweep seeds per api id and 1,000 mutated calls.
 (def smoke () -> str (!io !try)
-  (let* ((fails (regress)) (swept (sweep 0 0 8 0)) (r (fuzz 0 1000 777 0 0)))
+  (let* ((fails (fx+ (regress) (reg-run "DCT periodic representation bits and validation" (lambda () -> bool (reg-dct2))))) (swept (sweep 0 0 8 0)) (r (fuzz 0 1000 777 0 0)))
     (assert! (fx= fails 0) (cat (str fails) " review regressions failed"))
     (print (cat "DSP_HOSTILE_SMOKE calls=" (str (fx+ (fx* (n-ops) 8) 1000)) " raises=0 nonfinite-ok=0 ok-results=" (str (fx+ swept (car r)))))
     "DSP_HOSTILE_OK"))
