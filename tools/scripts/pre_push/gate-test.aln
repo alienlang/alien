@@ -881,7 +881,7 @@
 (def- message-cases-ip () -> (list any)
   (let* ((co "new m0; co() { printf \"$1\" | g commit -q --allow-empty --cleanup=verbatim -F -; }; at_main() { g update-ref refs/remotes/origin/main HEAD; }; ")
          (who "alienlang-bot[bot] <") (at-gh "alienlang-bot[bot]@users.noreply.github.com>") (bot (cat "Co-authored-by: " who "373006809+" at-gh)) (old-uid (cat "Co-authored-by: " who "41898282+" at-gh))
-         (low-mac (cat "/" "users" "/" "someone" "/")) (host (cat "dev" "vm" "16458")) (gpu (cat "dev" "gpu" "042")) (site (cat "docs.internal" "fb" "." "com")) (home (cat "/" "home" "/" "someone" "/")) (mac (cat "/" "Users" "/" "someone" "/")) (data (cat "/" "data" "/" "users" "/" "someone" "/")) (route (cat "/" "users" "/"))
+         (low-mac (cat "/" "users" "/" "someone" "/")) (host (cat "build." "corp.example")) (site (cat "docs." "internal.example")) (home (cat "/" "home" "/" "someone" "/")) (mac (cat "/" "Users" "/" "someone" "/")) (data (cat "/" "data" "/" "users" "/" "someone" "/")) (route (cat "/" "users" "/"))
          (home-dir (lambda ((top str) (name str)) -> str (cat "/" top "/" name))) (ip "commit message contains blocked OSS IP\n") (id "Co-authored-by: expected the canonical bot identity\n") (cut "blank line splits the trailer block\n")
          (ci (list "--base" "HEAD^" "--head" "HEAD" "--trusted-ref" "HEAD^")) (ci-main (list "--base" "HEAD^" "--head" "HEAD" "--trusted-ref" "HEAD"))
          (legacy (cat co "co 'old topic\n'; g tag -f oldtip; new m0; co \"f\n\n" bot "\n\n$two\n\"; g tag -f legacy; ")) (rebased (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "legacy" "--skip-review-trailer")) (extra (cons "env" (cons "ALIEN_EXTRA_IP_TOKENS=other-word, Zeta-Widget" (topic "m0"))))
@@ -912,7 +912,7 @@
       (vec "and the old footer when the trusted commit lacks it" (cat legacy "co 'g\n'") (topic "m0") 1 cut)
       ;; Blocked strings anywhere in the message.
       (vec "a blocked host in the subject fails" (cat co "co 'run on " host "\n'") (topic "m0") 1 ip host)
-      (vec "a numbered GPU host fails" (say (cat "Ran on " gpu ".")) (topic "m0") 1 ip gpu)
+      (vec "a generic intranet URL fails" (say (cat "See https://" "intra" "net.example/guide")) (topic "m0") 1 ip (cat "intra" "net.example"))
       (vec "an internal URL fails" (say (cat "See https://" site "/guide")) (topic "m0") 1 ip site)
       (vec "a home path fails" (say (cat "Built in " home "alien.")) (topic "m0") 1 ip home)
       (vec "so does a macOS home path" (say (cat "Built in " mac "alien.")) (topic "m0") 1 ip mac)
@@ -961,8 +961,8 @@
            (to-main "m0") 1 "octopus merges (> 2 parents) are rejected fail-closed" host)
       (vec "nor from a commit whose message is clean but whose author is not" (cat co "export GIT_AUTHOR_NAME='T " host "'; " doc "co 'f\n\nReviewed-By: other-text\n'") (to-main "m0") 1 (head-ip "author") "other-text")
       (vec "nor from a revert trailer on main" (rev (cat "Dir-Density-Revert: " host "\n$three")) (to-main "m0") 1 ip host)
-      ;; These bytes are `f`, `g` and a review with the blocked host in EBCDIC. Git recodes them when it knows IBM037.
-      (vec "nor when only the declared encoding spells it" (cat obj doc "raw 'encoding IBM037\\n' '\\206%%%%\\207%%%%\\331\\205\\245\\211\\205\\246\\205\\204\\140\\302\\250\\172\\100\\204\\205\\245\\245\\224\\361\\366\\364\\365\\370\\100\\115\\360\\303\\141\\360\\310\\141\\360\\324\\135%%'") (to-main "m0") 1 "commit encoding is not UTF-8: IBM037\n" host)
+      ;; The EBCDIC body has a review with the synthetic blocked host. Git can recode IBM037.
+      (vec "nor when only the declared encoding spells it" (cat obj doc "raw 'encoding IBM037\\n' '\\206%%%%\\207%%%%\\331\\205\\245\\211\\205\\246\\205\\204\\140\\302\\250\\172\\100\\202\\244\\211\\223\\204\\113\\203\\226\\231\\227\\113\\205\\247\\201\\224\\227\\223\\205\\100\\115\\360\\303\\141\\360\\310\\141\\360\\324\\135%%'") (to-main "m0") 1 "commit encoding is not UTF-8: IBM037\n" host)
       (vec "another commit of the push still gets its review error" (cat (rev (cat "Reviewed-By: " host " (0C/0H/0M)")) "; echo more >> docs/r.md; g add -A; co 'g\n\nReviewed-By: plain-text\n'") (to-main "m0") 1 "plain-text" host)
       (vec "a URL route with users in the subject passes" (cat co "co 'fix " route "123 route\n'") (topic "m0") 0 "0 violations")
       (vec "and in the text" (say (cat "GET " route "123/posts and https://example.com" "/" "home" "/news/ work.\n\n" bot)) (topic "m0") 0 "0 violations")

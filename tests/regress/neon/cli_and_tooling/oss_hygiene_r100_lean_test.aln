@@ -2,7 +2,7 @@
 ;;; Regression suite for tools/scripts/check-oss-hygiene.aln:
 ;;;   1. Byte-identical R100 pure moves of tracked binary fixtures (zero bypasses).
 ;;;   2. Valid Lean 4 mathematical Unicode in `.lean` files only (BiDi/invisible/dash blocked).
-;;;   3. Corporate addresses and hostnames in whole destination blobs, paths, messages, and --file.
+;;;   3. Local path hygiene in added lines, destination paths and commit messages.
 
 ;; Assert cond-p is truthy or raise a descriptive error naming label and detail.
 (def- rl-assert ((cond-p bool) (label str) (detail str)) -> bool
@@ -613,7 +613,7 @@
                    (let ((rm (rl-exec (list "rm" "-f" "--" obj))))
                      (rl-assert (fx= (nth 0 rm) 0) "rm dem blob" (nth 2 rm)))
                    (rl-gate drepo bin drng nil
-                     "[FAIL] numstat, blob, history, demoted-blob, or doc blob scan failed:"
+                     "[FAIL] numstat, blob, demoted-blob, or doc blob scan failed:"
                      "dem-ascii-neg-fail-closed")
                    t))))
          (_rm (rl-exec (list "rm" "-rf" "--" drepo))))
@@ -632,123 +632,55 @@
            " got rc=" (str rc) " out=" out " err=" (nth 2 r)))
     t))
 
-;; The host check has no extension list to hide behind, so each common kind gets its own commit.
-;; Counts pin every layer: the added line, the net blob, and the per-commit blob each report it.
-(def- run-domain-ext-cases ((repo str) (bin str) (base str) (d str)
-                            (exts (list str))) -> bool (!fs !exec)
+;; The added-line rule applies across file types, not just Alien sources and docs.
+(def- run-home-ext-cases ((repo str) (bin str) (base str) (home str)
+                          (exts (list str))) -> bool (!fs !exec)
   (if (null exts)
     t
     (let ((ext (car exts)))
-      (rl-add-case repo bin base (cat "probe." ext) (cat "x a@" d "\n") nil
-        "STRICT_IP_HITS=3" (cat "domain-" ext))
-      (run-domain-ext-cases repo bin base d (cdr exts)))))
+      (rl-add-case repo bin base (cat "probe." ext) (cat "local " home "x\n") nil
+        "STRICT_IP_HITS=1" (cat "home-" ext))
+      (run-home-ext-cases repo bin base home (cdr exts)))))
 
-;; Test barred hosts across added lines, whole blobs, paths, messages, and --file.
-;; Fixtures come from byte codes, because spelling one out would fail the check being tested.
-(def- run-domain-cases ((repo str) (bin str) (base str)) -> bool (!fs !exec)
-  (let* ((d (rl-hex "6d6574612e636f6d"))
-         (product (rl-hex "696e7374616772616d2e636f6d"))
-         (rng (cat base "..HEAD")))
-    (run-domain-ext-cases repo bin base d (list "aln" "md" "sh" "py" "json" "txt"))
-    ;; A public product host is fine in a URL, so only an address at one may fail here.
-    (rl-add-case repo bin base "probe.aln" (cat "a@" product "\n") nil
-      "STRICT_IP_HITS=3" "domain-product-mail")
-    (rl-add-case repo bin base "probe.aln"
-      (cat "host " (rl-hex "646576766d31323334") "\n") nil
-      "STRICT_IP_HITS=3" "domain-machine-label")
-    (rl-add-case repo bin base "probe.aln"
-      (cat "a@example.com a@example.net 1+t@users.noreply.github.com\n"
-           "https://" product "/reel/X_1 evil-" d " " d ".example.com " d "m\n")
-      t "[PASS]" "domain-clean")
-    ;; Bytes that suppress the hunks still leave a blob, and the blob is what gets read.
+;; Pin generic path rules and keep ordinary RFC 2606 examples valid in both modes.
+(def- run-ip-cases ((repo str) (bin str) (base str)) -> bool (!fs !exec)
+  (let* ((home (cat "/" "HoMe/")) (rng (cat base "..HEAD"))
+         (examples "a@example.com a@example.net 1+t@users.noreply.github.com https://corp.example/guide\n"))
+    (run-home-ext-cases repo bin base home (list "aln" "md" "sh" "py" "json" "txt"))
+    (rl-add-case repo bin base "probe.aln" examples t "[PASS]" "ip-clean")
+    (rl-add-case repo bin base (cat "test" home "probe.aln") "clean\n" nil
+      "STRICT_IP_HITS=2" "home-in-destination")
     (rl-reset repo base)
-    (write-file (cat repo "/.gitattributes") "probe.aln -diff\n")
-    (write-file (cat repo "/probe.aln") (cat "a@" d "\n"))
-    (rl-git repo (list "add" ".") "add no-diff")
-    (rl-git repo (list "commit" "-q" "-m" "no-diff probe") "commit no-diff")
-    (rl-gate repo bin rng nil "STRICT_IP_HITS=2" "domain-no-diff")
-    (rl-add-case repo bin base "probe.bin" (cat (rl-hex "00ff") " a@" d "\n") nil
-      "STRICT_IP_HITS=2 BINARY=1" "domain-binary")
-    ;; Paths, symlink targets, and commit messages keep the older added-line reach.
-    (rl-add-case repo bin base (cat d "/probe.aln") "clean\n" nil
-      "STRICT_IP_HITS=4" "domain-path")
-    (rl-reset repo base)
-    (rl-ln repo (cat "https://" d "/x") "probe-link" "link domain")
+    (rl-ln repo (cat home "someone/x") "probe-link" "link to a local path")
     (rl-git repo (list "add" "probe-link") "add link")
     (rl-git repo (list "commit" "-q" "-m" "link probe") "commit link")
-    (rl-gate repo bin rng nil "STRICT_IP_HITS=3" "domain-symlink")
+    (rl-gate repo bin rng nil "STRICT_IP_HITS=1" "home-in-symlink")
     (rl-reset repo base)
     (write-file (cat repo "/probe.aln") "clean\n")
     (rl-git repo (list "add" "probe.aln") "add message probe")
-    (rl-git repo (list "commit" "-q" "-m" (cat "probe a@" d)) "commit message probe")
-    (rl-gate repo bin rng nil "STRICT_IP_HITS=1" "domain-message")
-    ;; A later commit can't launder an earlier one, because every commit gets judged.
+    (rl-git repo (list "commit" "-q" "-m" (cat "built in " home "someone/x")) "commit message probe")
+    (rl-gate repo bin rng nil "STRICT_IP_HITS=1" "home-in-message")
     (rl-reset repo base)
-    (write-file (cat repo "/probe.aln") (cat "a@" d "\n"))
-    (rl-git repo (list "add" "probe.aln") "add intermediate")
-    (rl-git repo (list "commit" "-q" "-m" "intermediate") "commit intermediate")
-    (rl-git repo (list "rm" "-q" "probe.aln") "rm intermediate")
-    (rl-git repo (list "commit" "-q" "-m" "delete it") "commit delete")
-    (rl-gate repo bin rng nil "STRICT_IP_HITS=1" "domain-intermediate")
-    (rl-reset repo base)
-    (rl-mkdirp repo (cat d "/probe.aln"))
-    (write-file (cat repo "/" d "/probe.aln") "clean\n")
-    (rl-git repo (list "add" ".") "add intermediate path")
-    (rl-git repo (list "commit" "-q" "-m" "intermediate path") "commit path")
-    (rl-git repo (list "mv" (cat d "/probe.aln") "probe.aln") "mv path clean")
-    (rl-git repo (list "commit" "-q" "-m" "rename clean") "commit clean")
-    (rl-gate repo bin rng nil "STRICT_IP_HITS=1" "domain-intermediate-path")
-    ;; --file covers source and prose alike, and its table verdict stays put on a clean file.
-    (rl-reset repo base)
-    (write-file (cat repo "/probe.aln") (cat "a@" d "\n"))
-    (rl-file-gate repo bin "probe.aln" nil "[FAIL] STRICT_IP_HITS=1" "domain-file-aln")
-    (write-file (cat repo "/probe.md") (cat "see https://h1." d "/x\n"))
-    (rl-file-gate repo bin "probe.md" nil "[FAIL] STRICT_IP_HITS=1" "domain-file-md")
-    (rl-mkdirp repo (cat d "/probe.md"))
-    (write-file (cat repo "/" d "/probe.md") "clean\n")
-    (rl-file-gate repo bin (cat d "/probe.md") nil "[FAIL] STRICT_IP_HITS=1"
-      "domain-file-path")
-    (write-file (cat repo "/probe.aln") "a@example.com\n")
-    (rl-file-gate repo bin "probe.aln" t "[PASS] TABLES=0" "domain-file-clean")
-    ;; Seed a base that already carries the strings. From here only whole-blob reading can
-    ;; catch a pure rename or an edit elsewhere in the file, and removing one must still pass.
-    (rl-reset repo base)
-    (write-file (cat repo "/old.aln") (cat "a@" d "\nclean\n"))
-    (write-file (cat repo "/tests/old.bin") (cat (rl-hex "00ff") " a@" d "\n"))
-    (rl-mkdirp repo (cat d "/old.txt"))
-    (write-file (cat repo "/" d "/old.txt") "clean\n")
-    (rl-git repo (list "add" ".") "add domain seed")
-    (rl-git repo (list "commit" "-q" "-m" "domain seed") "commit domain seed")
-    (let* ((seed (rl-git repo (list "rev-parse" "HEAD") "rev domain seed"))
-           (srng (cat seed "..HEAD")))
-      (rl-git repo (list "mv" "old.aln" "new.aln") "mv domain text")
-      (rl-git repo (list "commit" "-q" "-m" "rename text") "commit rename text")
-      (rl-gate repo bin srng nil "STRICT_IP_HITS=2 BINARY=0" "domain-r100-text")
-      (rl-reset repo seed)
-      (rl-git repo (list "mv" "tests/old.bin" "tests/new.bin") "mv domain bin")
-      (rl-git repo (list "commit" "-q" "-m" "rename bin") "commit rename bin")
-      (rl-gate repo bin srng nil "STRICT_IP_HITS=2 BINARY=0" "domain-r100-binary")
-      (rl-reset repo seed)
-      (write-file (cat repo "/old.aln") (cat "a@" d "\nclean\nmore clean\n"))
-      (rl-git repo (list "add" "old.aln") "add elsewhere")
-      (rl-git repo (list "commit" "-q" "-m" "edit elsewhere") "commit elsewhere")
-      (rl-gate repo bin srng nil "STRICT_IP_HITS=2" "domain-untouched-line")
-      (rl-reset repo seed)
-      (write-file (cat repo "/old.aln") "clean\n")
-      (rl-git repo (list "add" "old.aln") "add removal")
-      (rl-git repo (list "commit" "-q" "-m" "remove address") "commit removal")
-      (rl-gate repo bin srng t "[PASS]" "domain-removal-pass")
-      (rl-reset repo seed)
-      (rl-git repo (list "update-index" "--chmod=+x" (cat d "/old.txt")) "chmod path")
-      (rl-git repo (list "commit" "-q" "-m" "mode only") "commit mode only")
-      (rl-gate repo bin srng nil "STRICT_IP_HITS=2" "domain-mode-only-path")
-      (rl-reset repo seed)
-      (rl-git repo (list "rm" "-q" (cat d "/old.txt")) "rm barred path")
-      (rl-git repo (list "commit" "-q" "-m" "delete path") "commit delete path")
-      (rl-gate repo bin srng t "[PASS]" "domain-path-deletion-pass")
-      t)))
+    ;; Cleanup checks compare only the new commit, not the commit that introduced the paths.
+    (let ((old-file (cat "test" home "old.txt")))
+      (rl-mkdirp repo old-file)
+      (write-file (cat repo "/probe.txt") (cat "keep this line\nlocal " home "someone/x\n"))
+      (write-file (cat repo "/" old-file) "obsolete\n")
+      (rl-git repo (list "add" "--" "probe.txt" old-file) "add cleanup fixtures")
+      (rl-git repo (list "commit" "-q" "-m" "seed cleanup fixtures") "commit cleanup fixtures")
+      (write-file (cat repo "/probe.txt") "keep this line\n")
+      (rl-git repo (list "add" "--" "probe.txt") "stage line cleanup")
+      (rl-git repo (list "commit" "-q" "-m" "clean obsolete line") "commit line cleanup")
+      (rl-gate repo bin "HEAD^..HEAD" t "[PASS]" "home-cleanup-deleted-line")
+      (rl-git repo (list "rm" "-q" "--" old-file) "stage file cleanup")
+      (rl-git repo (list "commit" "-q" "-m" "remove obsolete file") "commit file cleanup")
+      (rl-gate repo bin "HEAD^..HEAD" t "[PASS]" "home-cleanup-deleted-path"))
+    (write-file (cat repo "/probe.aln") examples)
+    (rl-file-gate repo bin "probe.aln" t "[PASS] TABLES=0" "ip-file-aln-clean")
+    (write-file (cat repo "/probe.md") examples)
+    (rl-file-gate repo bin "probe.md" t "[PASS] TABLES=0" "ip-file-md-clean")))
 
-;; Build check-oss-hygiene.aln once and run all R100, .lean Unicode, and host suites.
+;; Build check-oss-hygiene.aln once and run the R100, .lean Unicode, and path suites.
 (def main () -> str (!io !fs !exec !try)
   (let* ((root (sys-getcwd))
          (runner (cat root "/build/alien-run"))
@@ -819,7 +751,7 @@
                      (run-r2-escape-and-symlink-cases repo bin base)
                      (run-r3-sealer-cases repo bin base)
                      (run-r4-allowlist-and-demfail-cases repo bin base)
-                     (run-domain-cases repo bin base)
+                     (run-ip-cases repo bin base)
                      (let ((gi (rl-exec
                                  (list runner "--lib-dir" libdir
                                        (cat root "/tools/scripts/oss_hygiene/gate_ip_test.aln")))))

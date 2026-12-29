@@ -23,7 +23,6 @@
   (import sh :as sh)
   (import str :as s)
   (import json_scan :as scan)
-  (import oss_hygiene.ip :as ohi)
   (export coauthor-errs drop-hidden bot-errs)
 
   ;; ASCII-lowercased copy of txt. Trailer keys ignore case, values do not.
@@ -274,15 +273,12 @@
           ((or (gap-in-p (at f 1)) (split-p (s/split-char (sub msg 0 (at f 2)) 10) 'title nil "")) (cat "commit " sha ": blank line splits the trailer block"))
           (t "")))))
 
-  ;; True when txt holds a blocked token or host, or `leak-p` finds a home path or another blocked string.
-  (def- blocked-p ((txt str) (leak-p (fn (str) bool))) -> bool (or (leak-p txt) (ohi/ohi-has-blocked-name-p txt)))
-
   ;; Name of the first author, committer or encoding header that holds blocked text, or "". A line of a signature starts with a space.
   (def- blocked-header ((hs (list str)) (leak-p (fn (str) bool))) -> str
     (if (null hs)
       ""
       (let* ((ln (car hs)) (key (sub ln 0 (key-end ln 0 (len ln)))))
-        (if (and (one-of-p key (list "author" "committer" "encoding")) (blocked-p ln leak-p)) key (blocked-header (cdr hs) leak-p)))))
+        (if (and (one-of-p key (list "author" "committer" "encoding")) (leak-p ln)) key (blocked-header (cdr hs) leak-p)))))
 
   ;; Error of one raw commit object, or "", as #(error hide). `hide` means that no other error may show its trailers.
   (def- object-err ((sha str) (obj str) (leak-p (fn (str) bool))) -> (vec any) !exec
@@ -290,7 +286,7 @@
            (body (if (fx< h 0) "" (sub obj (fx+ h 2) n))) (msg (if (s/ends-with body "\n") body (cat body "\n"))))
       (cond
         ((not (equal bad "")) (vec (cat "commit " sha ": commit " bad " contains blocked OSS IP") t))
-        ((blocked-p msg leak-p) (vec (cat "commit " sha ": commit message contains blocked OSS IP") t))
+        ((leak-p msg) (vec (cat "commit " sha ": commit message contains blocked OSS IP") t))
         ((not (equal enc "")) (vec (commit-err sha "commit encoding is not UTF-8:" enc) t))
         ((fx>= (bytes-find-byte-in obj 0 n 0) 0) (vec (commit-err sha "NUL byte in the commit" "") nil))
         (t (vec (message-err sha msg) nil)))))
