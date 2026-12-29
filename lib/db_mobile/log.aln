@@ -112,7 +112,7 @@
       (let* (((sb !strbuf) (strbuf-push-u64! (strbuf-push-str! (strbuf-push-u64!
                              (strbuf-push-u32! (strbuf-push-str! (strbuf-new 36) "ADML") (ADML-VERSION)) seq) salt) first-lsn))
              (body (strbuf-to-str sb)))
-        (res/Ok (sl/dbm-append-u32 body (crc32c-str 0 body 0 32))))))
+        (res/Ok (strbuf-to-str (strbuf-push-u32! sb (crc32c-str 0 body 0 32)))))))
 
   ;; The u60 LSN in the 8-byte lane at off, or -1 if its high bits are set; integer reads only, no allocation.
   (def- lane-lsn ((raw str) (off i64)) -> i64
@@ -147,14 +147,18 @@
     (let ((s (fx+ (frame-start fr) 20)) (e (fx- (frame-end fr) 4)))
       (if (or (fx< s 0) (fx< e s) (fx> e (len raw))) "" (sub raw s e))))
 
-  ;; Check the 20-byte frame header at off without heap allocation: nil on ok, constant reason string on error.
-  (def- check-head ((raw str) (off i64) (seed i64) (expected i64)) -> (? str)
-    (let ((n (bytes-u32-at raw off)) (op (bytes-u32-at raw (fx+ off 4))))
+  ;; Read and validate the frame header, returning the length, CRC, and any constant reason string.
+  (def- check-head ((raw str) (off i64) (seed i64) (expected i64)) -> (values i64 i64 (? str))
+    (let ((n (bytes-u32-at raw off)) (hcrc (bytes-u32-at raw (fx+ off 16))))
       (cond
-        ((not (fx= (bytes-u32-at raw (fx+ off 16)) (crc32c-str seed raw off 16))) "frame header CRC mismatch")
-        ((or (not (adml-op-valid-p op)) (fx> (fx+ n (ADML-FRAME-OVERHEAD)) (ADML-MAX-FRAME-BYTES))) "frame header invalid")
+        ((not (fx= hcrc (crc32c-str seed raw off 16))) (values 0 0 "frame header CRC mismatch"))
+        ((or (not (adml-op-valid-p (bytes-u32-at raw (fx+ off 4))))
+             (fx> (fx+ n (ADML-FRAME-OVERHEAD)) (ADML-MAX-FRAME-BYTES)))
+         (values 0 0 "frame header invalid"))
         (t (let ((lsn (lane-lsn raw (fx+ off 8))))
-             (cond ((fx< lsn 0) "frame header invalid") ((fx= lsn expected) nil) (t "nonconsecutive LSN")))))))
+             (cond ((fx< lsn 0) (values 0 0 "frame header invalid"))
+                   ((fx= lsn expected) (values n hcrc nil))
+                   (t (values 0 0 "nonconsecutive LSN"))))))))
 
   ;; Validate the whole frame at off, which must carry LSN expected, without allocating. Return the offset after it,
   ;; -1 for short input, -2 and a reason for invalid input or arguments, or -3 for a clean end.
@@ -165,28 +169,28 @@
          (values -2 "frame header invalid"))
         ((fx= off rlen) (values -3 nil))
         ((fx< (fx- rlen off) 20) (values -1 nil))
-        (t (let ((bad (check-head raw off seed expected)))
+        (t (bind (n hcrc bad) (check-head raw off seed expected)
              (if (not (null bad))
                (values -2 bad)
-               (let* ((n (bytes-u32-at raw off)) (start (fx+ off 20)) (end (fx+ start n)))
+               (let* ((start (fx+ off 20)) (end (fx+ start n)))
                  (cond
                    ((fx> (fx+ end 4) rlen) (values -1 nil))
-                   ;; Continue the verified CRC across the payload, bypassing the stored CRC lane.
-                   ((not (fx= (bytes-u32-at raw end)
-                              (crc32c-str (bytes-u32-at raw (fx+ off 16)) raw start n)))
+                   ((not (fx= (bytes-u32-at raw end) (crc32c-str hcrc raw start n)))
                     (values -2 "frame CRC mismatch"))
                    (t (values (fx+ end 4) nil))))))))))
 
-  ;; Skip the frame at off by its header alone, for frames at or below the checkpoint cut: the offset after it,
-  ;; or -1 (too few bytes), -2 (invalid header or LSN) or -3 (clean end).
+  ;; Skip the frame at off by its header alone, for frames at or below the checkpoint cut.
+  ;; Uses the same negative boundary sentinels as frame-boundary.
   (def- skip-at ((raw str) (off i64) (salt str) (seed i64) (expected i64)) -> i64
     (let ((rlen (len raw)))
       (cond
         ((fx= off rlen) -3)
         ((fx< (fx- rlen off) 20) -1)
-        ((not (null (check-head raw off (if (fx< seed 0) (crc32c-str 0 salt 0 8) seed) expected))) -2)
-        (t (let ((end (fx+ off (fx+ (bytes-u32-at raw off) 24))))
-             (if (fx> end rlen) -1 end))))))
+        (t (bind (n _hcrc bad) (check-head raw off (if (fx< seed 0) (crc32c-str 0 salt 0 8) seed) expected)
+             (if (not (null bad))
+               -2
+               (let ((end (fx+ off (fx+ n 24))))
+                 (if (fx> end rlen) -1 end))))))))
 
   ;; Materialize frame metadata once the header and payload have been verified.
   (def- decoded-frame ((raw str) (off i64) (end i64) (lsn i64)) -> Frame
@@ -205,12 +209,6 @@
   (def- scan-out ((hdr LogHeader) (acc (list Frame)) (last i64) (off i64) (cut? bool) (tag i64))
       -> (res/Result (pair Scan i64) LogErr)
     (res/Ok (cons (make-scan hdr (reverse acc) last off cut?) tag)))
-
-  ;; Seed CRC32C once for the whole-log or streaming scan batch.
-  (def- scan-loop ((raw str) (hdr LogHeader) (off i64) (expected i64) (cut i64) (required i64) (stop i64)
-                   (open? bool) (overlap? bool) (budget i64) (eof? bool) (acc (list Frame)))
-      -> (res/Result (pair Scan i64) LogErr)
-    (scan-iter raw hdr (frame-seed (logheader-salt hdr)) off expected cut required stop open? overlap? budget eof? acc))
 
   ;; Scan loop from off, expecting LSN expected (supports both whole-log eof?=t and streaming chunk eof?=nil).
   (def- scan-iter ((raw str) (hdr LogHeader) (seed i64) (off i64) (expected i64) (cut i64) (required i64) (stop i64)
@@ -275,10 +273,11 @@
   (def- scan-from ((raw str) (hdr LogHeader) (off i64) (expected i64) (cut i64) (required i64)
                    (end i64) (end-recorded? bool) (max-frames i64) (eof? bool)) -> (res/Result (pair Scan i64) LogErr)
     (let ((open? (fx< end 0)))
-      (scan-loop raw hdr off expected cut (effective-required (logheader-first-lsn hdr) cut required end end-recorded?)
+      (scan-iter raw hdr (frame-seed (logheader-salt hdr)) off expected cut
+                 (effective-required (logheader-first-lsn hdr) cut required end end-recorded?)
                  (if open? (sl/DBM-U60-MAX) end) open? (and (not open?) (not end-recorded?)) max-frames eof? nil)))
 
-  ;; Streaming chunk scanner sharing scan-loop with adml-scan.
+  ;; Streaming chunk scanner sharing the scan loop with adml-scan.
   ;; When expected == 0, decodes & validates the 36-byte ADML log header at raw[0..36) first (pausing if len < 36).
   ;; Returns (Scan . tag): tag = -1 (log complete), 0 (pause at scan-end-offset), >0 (discard tag pre-cut bytes).
   (def adml-scan-chunk ((raw str) (off i64) (seq i64) (salt str) (first-lsn i64) (expected i64) (cut i64)
