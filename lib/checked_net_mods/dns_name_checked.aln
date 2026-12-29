@@ -1,0 +1,551 @@
+;;; Pure, zero-GC DNS domain name codec: strict single-pass validators for the text
+;;; form and for the RFC 1035 wire form (with hardened compression pointers), exact
+;;; converters between both, and a lowercase text emitter (`--caps none --strict-types
+;;; --fail-on-opt-fallback`, zero imports, bounded fixnum arithmetic, every loop calls
+;;; only itself, so the stack is constant on Wasm32 `--wasm-no-tail-call`).
+;;;
+;;; Text (RFC 1035 2.3.1, RFC 1123 2.1): labels of 1..63 bytes joined by `.`, with an
+;;; optional trailing `.`; `[A-Za-z0-9-]` without `-` at either end of a label. At most
+;;; 253 bytes, or 254 with the trailing dot, which is 255 bytes on the wire.
+;;; Wire (RFC 1035 3.1, 4.1.4; RFC 2181 11 limits): octet 0 ends the name, 1..63 starts a
+;;; label, 64..191 is reserved and always refused, 192..255 starts a 2-byte pointer.
+;;; Label bytes follow the same rules as text, so `.` or NUL inside a label is refused.
+;;;
+;;; Pointers: a target is `pkt-start` + 14 bits and must lie strictly before the start of
+;;; the run of labels being read (`pos`, or the last target). Being before the pointer
+;;; itself is not enough: `01 61 C0 00` at offset 0 would loop. Run starts only decrease,
+;;; so self loops, longer cycles, forward jumps and targets past `pkt-end` are all refused
+;;; in O(1) without a table of visited offsets. At most `max-hops` (0..64) pointers are
+;;; followed and at most 255 bytes are expanded. A target is not required to be the start
+;;; of a label some earlier name used, nor to lie past a message header: the codec sees
+;;; one name, not the message. Whatever is found there must itself be a valid name.
+;;;
+;;; Flags (any other bit: -1). One value serves both forms.
+;;;    1 FLAG-ALLOW-ROOT: accept the root name (text `.`, wire `00`).
+;;;    2 FLAG-ALLOW-UNDERSCORE: `_` anywhere in a label (SRV, TXT, DMARC).
+;;;    4 FLAG-ALLOW-WILDCARD: `*` as the whole leftmost label with a label after it.
+;;;      A bare `*`, which RFC 4592 allows, stays refused.
+;;;    8 FLAG-REQUIRE-FQDN: text must end with `.`; text made from wire then does too.
+;;;   16 FLAG-FORBID-NUMERIC-TLD: the last label must not be all digits (RFC 3696 2).
+;;;   32 FLAG-ALLOW-POINTERS: follow compression pointers. No effect on text.
+;;;
+;;; Limits: `max-len` (0..65535, DNS-MAX-LEN) bounds the text, or the packet window
+;;; `pkt-end - pkt-start`. Bounds, flags and limits are checked in O(1), before any
+;;; subtraction and before any byte is read. A scan reads each byte once, and stops after
+;;; at most 255 name bytes and `max-hops` pointers.
+;;;
+;;; Errors. The first one in reading order wins. Offsets are absolute; -1 has offset -1.
+;;;   -1  bad bounds, flags, `max-len`, `max-hops` or `wp`
+;;;   -2  no input (offset start or pos)
+;;;   -3  input longer than max-len (offset start or pkt-start); from -check functions
+;;;       also: a valid name for which the destination has no room
+;;;   -4  root name without its flag
+;;;   -5  text: empty label (offset of the `.` found where a label must start)
+;;;   -6  text: label over 63 bytes (offset of byte 64); wire: reserved octet 64..191
+;;;   -7  name over 255 wire bytes (text: first byte over; wire: octet of that label)
+;;;   -8  byte not allowed in a label
+;;;   -9  `-` at the start or end of a label (offset of the `-`)
+;;;   -10 `*` without its flag, not leftmost, not a whole label, or alone (its offset)
+;;;   -11 text: no trailing `.` under FLAG-REQUIRE-FQDN (offset end); wire: truncated
+;;;       (offset of the octet whose label or pointer does not fit, or pkt-end)
+;;;   -12 all-digit last label under its flag (offset of its first digit)
+;;;   -13 pointer without its flag, or target not strictly before the current run
+;;;   -14 more than max-hops pointers
+;;; A lone `*` and -12 are known only once the name has ended without another error.
+;;; At one offset the order is: text -7, -5, -6, then the byte; wire label -11, -7;
+;;; pointer flag -13, -11, target -13, -14.
+;;;
+;;; Metadata, 12 slots of a reusable `!i64-vec`: rc, err-off, label-count (0..127),
+;;; wire-consumed (input bytes of the name: all text, or up to the root octet or first
+;;; pointer), wire-expanded (1..255, uncompressed), text-canon-len (1..254, what the
+;;; text emitters write), has-trailing-dot (of that text), has-upper, has-wildcard,
+;;; has-underscore, ptr-hops, flags-seen (the bits above whose subject the name has: root,
+;;; `_`, `*`, trailing dot, all-digit last label, pointer). Every call writes slots
+;;; 0..11; on failure slots 2..11 are -1. Slots from 12 up, and vectors shorter than 12,
+;;; are left alone. Accessors return -1 for a short vector or a value out of range.
+;;;
+;;; Allocation: dns-meta-new, dns-text-validate, dns-text-valid?, dns-wire-validate and
+;;; dns-wire-valid? allocate one vector. Every other export allocates 0 bytes at -O1, -O2
+;;; and -Os.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module dns_name_checked
+  (export FLAG-NONE FLAG-ALLOW-ROOT FLAG-ALLOW-UNDERSCORE FLAG-ALLOW-WILDCARD
+          FLAG-REQUIRE-FQDN FLAG-FORBID-NUMERIC-TLD FLAG-ALLOW-POINTERS
+          DNS-MAX-LEN DNS-MAX-HOPS
+          dns-meta-new dns-meta-rc dns-meta-err-off dns-meta-label-count
+          dns-meta-wire-consumed dns-meta-wire-expanded dns-meta-text-canon-len
+          dns-meta-has-trailing-dot dns-meta-has-upper dns-meta-has-wildcard
+          dns-meta-has-underscore dns-meta-ptr-hops dns-meta-flags-seen dns-err-msg
+          dns-text-validate-into dns-text-validate dns-text-valid?
+          dns-wire-validate-into dns-wire-validate dns-wire-valid?
+          dns-text-to-wire-size dns-text-to-wire-check dns-text-to-wire-into
+          dns-wire-to-text-size dns-wire-to-text-check dns-wire-to-text-into
+          dns-text-canonical-size dns-text-canonical-check dns-text-canonical-into
+          dns-text-equal?)
+
+  ;; Strict host names: no root, `_`, `*` or pointer; the trailing dot is optional.
+  (def FLAG-NONE () -> i64 0)
+  ;; Accept the root name.
+  (def FLAG-ALLOW-ROOT () -> i64 1)
+  ;; Accept `_` anywhere in a label.
+  (def FLAG-ALLOW-UNDERSCORE () -> i64 2)
+  ;; Accept `*` as the whole leftmost label of at least two.
+  (def FLAG-ALLOW-WILDCARD () -> i64 4)
+  ;; Require, and write, a trailing dot.
+  (def FLAG-REQUIRE-FQDN () -> i64 8)
+  ;; Refuse an all-digit last label.
+  (def FLAG-FORBID-NUMERIC-TLD () -> i64 16)
+  ;; Follow compression pointers on the wire.
+  (def FLAG-ALLOW-POINTERS () -> i64 32)
+  ;; Largest accepted `max-len`, the size of the largest DNS message.
+  (def DNS-MAX-LEN () -> i64 65535)
+  ;; Largest accepted `max-hops`.
+  (def DNS-MAX-HOPS () -> i64 64)
+
+  ;; ============================================================================
+  ;; 1. Checks, packed results and metadata
+  ;; ============================================================================
+
+  ;; Bounds, flags and max-len in O(1), using comparisons only.
+  (def- config? ((n i64) (s i64) (e i64) (f i64) (ml i64)) -> bool
+    (and (fx>= s 0) (fx<= s e) (fx<= e n) (fx>= f 0) (fx<= f 63)
+         (fx>= ml 0) (fx<= ml 65535)))
+
+  ;; True iff flag or feature bit `bit` is set.
+  (def- has? ((f i64) (bit i64)) -> bool (fx> (fxand f bit) 0))
+
+  ;; Scanners return a non-negative packed result, or this negative code and offset.
+  (def- fail ((code i64) (off i64)) -> i64 (fx- -1 (fx+ (fx* off 16) code)))
+
+  ;; Public error code of a packed failure.
+  (def- fail-rc ((r i64)) -> i64 (fx- 0 (fxand (fx- -1 r) 15)))
+
+  ;; Absolute offset of a packed failure; argument errors have none.
+  (def- fail-off ((r i64)) -> i64 (if (fx= (fail-rc r) -1) -1 (fxshr (fx- -1 r) 4)))
+
+  ;; Success result: feature bits (the flags, 64 for uppercase), label count from bit 8,
+  ;; hops from bit 15, expanded length from bit 22, consumed length from bit 30.
+  (def- pack ((acc i64) (hops i64) (x i64) (used i64)) -> i64
+    (fx+ (fx+ acc (fx* hops 32768)) (fx+ (fx* x 4194304) (fx* used 1073741824))))
+
+  ;; Uncompressed wire length of a packed result.
+  (def- wire-len ((r i64)) -> i64 (fxand (fxshr r 22) 255))
+
+  ;; Canonical text length of a packed result; the root is the single byte `.`.
+  (def- text-len ((r i64)) -> i64
+    (if (has? r 1) 1 (fx+ (fx- (wire-len r) 2) (fxand (fxshr r 3) 1))))
+
+  ;; Allocate a 12-slot metadata vector.
+  (def dns-meta-new () -> !i64-vec (i64-vec-make 12 -1))
+
+  ;; Read a slot known to exist, as a value in lo..hi or -1. The range check is on
+  ;; the raw 64-bit word, so a foreign value outside 61 bits is never boxed.
+  (def- get-i64 ((m &i64-vec) (slot i64) (lo i64) (hi i64)) -> i64
+    (let ((d (u64- (i64-vec-ref m slot) lo)))
+      (if (u64<= d (u64- hi lo))
+        (let ((x (u64->i64 d))) (if (fixnump x) (fx+ lo x) -1))
+        -1)))
+
+  ;; Checked status shared by the accessors.
+  (def- meta-rc ((m &i64-vec)) -> i64
+    (if (fx< (i64-vec-len m) 12) -1 (get-i64 m 0 -14 0)))
+
+  ;; Read a slot that only a successful result defines. The two lengths, slots 4 and 5,
+  ;; are at least 1.
+  (def- ok-slot ((m &i64-vec) (slot i64) (hi i64)) -> i64
+    (if (fx= (meta-rc m) 0) (get-i64 m slot (if (or (fx= slot 4) (fx= slot 5)) 1 0) hi) -1))
+
+  ;; Status: 0, or -1..-14.
+  (def dns-meta-rc ((m &i64-vec)) -> i64 (meta-rc m))
+  ;; Absolute offset of the error for rc -2..-14.
+  (def dns-meta-err-off ((m &i64-vec)) -> i64
+    (if (fx< (meta-rc m) -1) (get-i64 m 1 0 72057594037927935) -1))
+  ;; Number of labels, 0 for the root.
+  (def dns-meta-label-count ((m &i64-vec)) -> i64 (ok-slot m 2 127))
+  ;; Input bytes the name takes; on the wire, the next field is at `pos` plus this.
+  (def dns-meta-wire-consumed ((m &i64-vec)) -> i64 (ok-slot m 3 256))
+  ;; Uncompressed wire length, root octet included.
+  (def dns-meta-wire-expanded ((m &i64-vec)) -> i64 (ok-slot m 4 255))
+  ;; Length of the lowercase text form.
+  (def dns-meta-text-canon-len ((m &i64-vec)) -> i64 (ok-slot m 5 254))
+  ;; 1 when the lowercase text form ends with a dot.
+  (def dns-meta-has-trailing-dot ((m &i64-vec)) -> i64 (ok-slot m 6 1))
+  ;; 1 when the input has a byte in `A-Z`.
+  (def dns-meta-has-upper ((m &i64-vec)) -> i64 (ok-slot m 7 1))
+  ;; 1 when the leftmost label is `*`.
+  (def dns-meta-has-wildcard ((m &i64-vec)) -> i64 (ok-slot m 8 1))
+  ;; 1 when some label has a `_`.
+  (def dns-meta-has-underscore ((m &i64-vec)) -> i64 (ok-slot m 9 1))
+  ;; Number of pointers followed.
+  (def dns-meta-ptr-hops ((m &i64-vec)) -> i64 (ok-slot m 10 64))
+  ;; Bits of the flags whose subject the name has.
+  (def dns-meta-flags-seen ((m &i64-vec)) -> i64 (ok-slot m 11 63))
+
+  ;; Write slots 0..11. The caller has checked the length.
+  (def- meta-put ((m !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)
+                  (s6 i64) (s7 i64) (s8 i64) (s9 i64) (s10 i64) (s11 i64)) -> !i64-vec
+    (let* (((a !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 s0) 1 s1) 2 s2) 3 s3))
+           ((b !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set a 4 s4) 5 s5) 6 s6) 7 s7)))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set b 8 s8) 9 s9) 10 s10) 11 s11)))
+
+  ;; Store a packed result, or reset the metadata to a packed failure.
+  (def- meta-fill ((m !i64-vec) (r i64)) -> !i64-vec
+    (if (fx< r 0)
+      (meta-put m (fail-rc r) (fail-off r) -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (meta-put m 0 -1 (fxand (fxshr r 8) 127) (fxshr r 30) (wire-len r) (text-len r)
+                (fxand (fxshr r 3) 1) (fxand (fxshr r 6) 1) (fxand (fxshr r 2) 1)
+                (fxand (fxshr r 1) 1) (fxand (fxshr r 15) 127) (fxand r 63))))
+
+  ;; Message for rc 0 and -1..-14.
+  (def dns-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok") (-1 "bad bounds, flags, limits or cursor") (-2 "no input")
+      (-3 "input longer than max-len or no room in the destination")
+      (-4 "root name is not allowed") (-5 "empty label")
+      (-6 "label longer than 63 bytes or reserved label type")
+      (-7 "name longer than 255 wire bytes") (-8 "byte not allowed in a label")
+      (-9 "hyphen at the start or end of a label") (-10 "misplaced or forbidden wildcard")
+      (-11 "truncated wire name or missing trailing dot") (-12 "all-digit last label")
+      (-13 "forbidden, forward or cyclic compression pointer")
+      (-14 "too many compression pointers")
+      (else "unknown dns_name_checked error")))
+
+  ;; ============================================================================
+  ;; 2. Label bytes, shared by both forms
+  ;; ============================================================================
+
+  ;; Bits one label byte adds: 128 not a digit, 64 uppercase, 2 for `_`; negative when
+  ;; refused. The edges of a label are checked by the callers.
+  (def- byte-bits ((c i64) (f i64)) -> i64
+    (cond
+      ((fx>= c 97) (if (fx<= c 122) 128 -8))
+      ((fx>= c 65) (cond ((fx<= c 90) 192) ((and (fx= c 95) (has? f 2)) 130) (t -8)))
+      ((fx>= c 48) (if (fx<= c 57) 0 -8))
+      ((fx= c 45) 128)
+      (t (if (fx= c 42) -10 -8))))
+
+  ;; Check the first byte `c` of a label: 0, 132 for an accepted `*`, or a refusal.
+  ;; `acc` holds the label count, 1 in the leftmost label; `one` is true when no label
+  ;; byte follows.
+  (def- label-open ((c i64) (f i64) (acc i64) (one bool)) -> i64
+    (cond
+      ((fx= c 45) -9)
+      ((not (fx= c 42)) 0)
+      ((and one (has? f 4) (fx= (fxand acc 32512) 256)) 132)
+      (t -10)))
+
+  ;; Checks at the end of a name whose last label starts at `ls`. Turns the "not a
+  ;; digit" bit of that label into feature bit 16.
+  (def- name-end ((f i64) (ls i64) (acc i64)) -> i64
+    (cond
+      ((fx= (fxand acc 32516) 260) (fail 10 ls))
+      ((has? acc 128) (fx- acc 128))
+      ((has? f 16) (fail 12 ls))
+      (t (fx+ acc 16))))
+
+  ;; ============================================================================
+  ;; 3. Text
+  ;; ============================================================================
+
+  ;; End of the text [s..e); `dot` is 8 when it ends with a dot, else 0.
+  (def- text-end ((s i64) (e i64) (f i64) (ls i64) (acc i64) (dot i64)) -> i64
+    (let ((a (name-end f ls acc)) (n (fx- e s)))
+      (cond
+        ((fx< a 0) a)
+        ((and (fx= dot 0) (has? f 8)) (fail 11 e))
+        (t (pack (fx+ a dot) 0 (if (fx= dot 0) (fx+ n 2) (fx+ n 1)) n)))))
+
+  ;; Scan label bytes up to a dot or `lim`; returns that offset times 32768 plus `acc`.
+  (def- text-label ((b &u8-vec) (i i64) (lim i64) (f i64) (acc i64)) -> i64
+    (decreases (fx- lim i))
+    (if (fx>= i lim)
+      (fx+ (fx* i 32768) acc)
+      (let ((c (u8-vec-ref b i)))
+        (if (fx= c 46)
+          (fx+ (fx* i 32768) acc)
+          (let ((k (byte-bits c f)))
+            (if (fx< k 0) (fail (fx- 0 k) i) (text-label b (fx+ i 1) lim f (fxor acc k))))))))
+
+  ;; Smaller of two values.
+  (def- least ((x i64) (y i64)) -> i64 (if (fx< x y) x y))
+
+  ;; True iff `i` is a dot or the end of the text.
+  (def- text-stop? ((b &u8-vec) (i i64) (e i64)) -> bool (or (fx>= i e) (fx= (u8-vec-ref b i) 46)))
+
+  ;; Scan the label at `ls`, which is before `e` and at most 252 bytes after `s`, then the
+  ;; next ones. `cap` is the end or 253 bytes after `s`. Bits 8..14 of `acc` count labels.
+  (def- text-scan ((b &u8-vec) (s i64) (e i64) (cap i64) (f i64) (ls i64) (acc i64)) -> i64
+    (decreases (fx- e ls))
+    (let* ((c (u8-vec-ref b ls))
+           (k (if (fx>= c 46) 0 (label-open c f acc (and (fx= c 42) (text-stop? b (fx+ ls 1) e))))))
+      (if (fx< k 0)
+        (fail (fx- 0 k) ls)
+        (let* ((r (text-label b (if (fx> k 0) (fx+ ls 1) ls) (least cap (fx+ ls 63)) f (fxor acc k)))
+               (i (fxshr r 15)) (a (fxand r 32767)))
+          (cond
+            ((fx< r 0) r)
+            ((not (text-stop? b i e)) (fail (if (fx= (fx- i s) 253) 7 6) i))
+            ((fx= i ls) (fail 5 i))
+            ((fx= (u8-vec-ref b (fx- i 1)) 45) (fail 9 (fx- i 1)))
+            ((fx>= i e) (text-end s e f ls a 0))
+            ((fx= (fx+ i 1) e) (text-end s e f ls a 8))
+            ((fx< (fx- i s) 252) (text-scan b s e cap f (fx+ i 1) (fx+ (fxand a 32639) 256)))
+            ((and (fx= (fx- i s) 252) (fx= (u8-vec-ref b (fx+ i 1)) 46)) (fail 5 (fx+ i 1)))
+            (t (fail 7 (fx+ i 1))))))))
+
+  ;; Checked entry of every text function: O(1) checks, then one scan.
+  (def- text-name ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64)) -> i64
+    (cond
+      ((not (config? (u8-vec-len b) s e f ml)) (fail 1 0))
+      ((fx= s e) (fail 2 s))
+      ((fx> (fx- e s) ml) (fail 3 s))
+      ((and (fx= (fx- e s) 1) (fx= (u8-vec-ref b s) 46))
+       (if (has? f 1) (pack 9 0 1 1) (fail 4 s)))
+      (t (text-scan b s e (least e (fx+ s 253)) f s 256))))
+
+  ;; Validate a text name and fill `m`; a vector shorter than 12 is left alone.
+  (def dns-text-validate-into ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                               (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 12) m (meta-fill m (text-name b start end flags max-len))))
+
+  ;; Status only; allocates one metadata vector.
+  (def dns-text-validate ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> i64
+    (meta-rc (dns-text-validate-into b start end flags max-len (dns-meta-new))))
+
+  ;; Predicate form; allocates one metadata vector.
+  (def dns-text-valid? ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> bool
+    (fx= (dns-text-validate b start end flags max-len) 0))
+
+  ;; ============================================================================
+  ;; 4. Wire
+  ;; ============================================================================
+
+  ;; Scan the label bytes [i..le); returns the new `acc`, which holds the flags from bit 15.
+  (def- label-scan ((b &u8-vec) (i i64) (le i64) (acc i64)) -> i64
+    (decreases (fx- le i))
+    (if (fx>= i le)
+      acc
+      (let ((k (byte-bits (u8-vec-ref b i) (fxshr acc 15))))
+        (if (fx< k 0) (fail (fx- 0 k) i) (label-scan b (fx+ i 1) le (fxor acc k))))))
+
+  ;; Check the whole label [p..le), which is not empty.
+  (def- wire-label ((b &u8-vec) (p i64) (le i64) (f i64) (acc i64)) -> i64
+    (let ((k (label-open (u8-vec-ref b p) f acc (fx= (fx+ p 1) le))))
+      (if (fx< k 0)
+        (fail (fx- 0 k) p)
+        (let ((a (label-scan b (if (fx> k 0) le p) le (fxor (fx+ acc (fx* f 32768)) k))))
+          (cond
+            ((fx< a 0) a)
+            ((fx= (u8-vec-ref b (fx- le 1)) 45) (fail 9 (fx- le 1)))
+            (t (fxand a 32767)))))))
+
+  ;; End of a wire name at the root octet `i`; `x` bytes were expanded before it.
+  (def- wire-end ((f i64) (i i64) (x i64) (ls i64) (acc i64) (hops i64) (used i64)) -> i64
+    (if (fx= acc 0)
+      (if (has? f 1) (pack (if (fx> hops 0) 41 9) hops 1 used) (fail 4 i))
+      (let ((a (name-end f ls acc)))
+        (if (fx< a 0)
+          a
+          (pack (fx+ a (fx+ (fxand f 8) (if (fx> hops 0) 32 0))) hops (fx+ x 1) used)))))
+
+  ;; Absolute target of the pointer at `i`, whose second byte is in bounds.
+  (def- target ((b &u8-vec) (base i64) (i i64)) -> i64
+    (fx+ base (fx+ (fx* (fxand (u8-vec-ref b i) 63) 256) (u8-vec-ref b (fx+ i 1)))))
+
+  ;; Read the octet at `i`. `run` is the start of the current run of labels, `x` the
+  ;; bytes expanded so far, `ls` the start of the last label and `acc` its bits. `j` is
+  ;; 0 until the first pointer, then the hops plus 128 times the consumed length.
+  (def- wire-scan ((b &u8-vec) (base i64) (e i64) (f i64) (mh i64) (i i64) (run i64)
+                   (x i64) (ls i64) (acc i64) (j i64)) -> i64
+    (if (fx>= i e)
+      (fail 11 i)
+      (let ((c (u8-vec-ref b i)))
+        (cond
+          ((fx= c 0)
+           (wire-end f i x ls acc (fxand j 127) (if (fx= j 0) (fx+ (fx- i run) 1) (fxshr j 7))))
+          ((fx< c 64)
+           (let* ((p (fx+ i 1)) (le (fx+ p c)))
+             (cond
+               ((fx> le e) (fail 11 i))
+               ((fx> (fx+ x c) 253) (fail 7 i))
+               (t (let ((a (wire-label b p le f (fx+ (fxand acc 32639) 256))))
+                    (if (fx< a 0)
+                      a
+                      (wire-scan b base e f mh le run (fx+ x (fx+ c 1)) p a j)))))))
+          ((fx< c 192) (fail 6 i))
+          ((not (has? f 32)) (fail 13 i))
+          ((fx>= (fx+ i 1) e) (fail 11 i))
+          (t (let ((to (target b base i)))
+               (cond
+                 ((fx>= to run) (fail 13 i))
+                 ((fx>= (fxand j 127) mh) (fail 14 i))
+                 (t (wire-scan b base e f mh to to x ls acc
+                      (if (fx= j 0) (fx+ (fx* (fx+ (fx- i run) 2) 128) 1) (fx+ j 1)))))))))))
+
+  ;; Checked entry of every wire function: O(1) checks, then one scan from `pos`.
+  (def- wire-name ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64) (ml i64) (mh i64)) -> i64
+    (cond
+      ((not (and (config? (u8-vec-len b) s e f ml) (fx>= pos s) (fx<= pos e)
+                 (fx>= mh 0) (fx<= mh 64)))
+       (fail 1 0))
+      ((fx> (fx- e s) ml) (fail 3 s))
+      ((fx= pos e) (fail 2 pos))
+      (t (wire-scan b s e f mh pos pos 0 pos 0 0))))
+
+  ;; Validate the name at `pos` of the message pkt[pkt-start..pkt-end) and fill `m`; a
+  ;; vector shorter than 12 is left alone. Bytes after the name are not read. For a name
+  ;; outside a message pass pkt-start = pos. Pointers count from pkt-start.
+  (def dns-wire-validate-into ((pkt &u8-vec) (pkt-start i64) (pkt-end i64) (pos i64) (flags i64)
+                               (max-len i64) (max-hops i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 12)
+      m
+      (meta-fill m (wire-name pkt pkt-start pkt-end pos flags max-len max-hops))))
+
+  ;; Status only; allocates one metadata vector.
+  (def dns-wire-validate ((pkt &u8-vec) (pkt-start i64) (pkt-end i64) (pos i64) (flags i64)
+                          (max-len i64) (max-hops i64)) -> i64
+    (meta-rc (dns-wire-validate-into pkt pkt-start pkt-end pos flags max-len max-hops (dns-meta-new))))
+
+  ;; Predicate form; allocates one metadata vector.
+  (def dns-wire-valid? ((pkt &u8-vec) (pkt-start i64) (pkt-end i64) (pos i64) (flags i64)
+                        (max-len i64) (max-hops i64)) -> bool
+    (fx= (dns-wire-validate pkt pkt-start pkt-end pos flags max-len max-hops) 0))
+
+  ;; ============================================================================
+  ;; 5. Converters and emitters
+  ;; ============================================================================
+
+  ;; `r` when it is a failure or `size` bytes fit at `wp` of `dlen`, else a failure.
+  (def- fit ((r i64) (size i64) (dlen i64) (wp i64)) -> i64
+    (cond
+      ((or (fx< wp 0) (fx> wp dlen)) (fail 1 0))
+      ((fx< r 0) r)
+      ((fx> size (fx- dlen wp)) (fail 3 0))
+      (t r)))
+
+  ;; `size` for a success, else the public error code.
+  (def- size-or-rc ((r i64) (size i64)) -> i64 (if (fx< r 0) (fail-rc r) size))
+
+  ;; Lowercase form of a validated name byte.
+  (def- lower ((c i64)) -> i64 (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+
+  ;; Exact size dns-text-to-wire-into writes, or the validator's error.
+  (def dns-text-to-wire-size ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> i64
+    (let ((r (text-name b start end flags max-len))) (size-or-rc r (wire-len r))))
+
+  ;; The size when the wire form can be written at `wp` of `dlen` bytes, else an error.
+  (def dns-text-to-wire-check ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                               (dlen i64) (wp i64)) -> i64
+    (let ((r (text-name b start end flags max-len)))
+      (size-or-rc (fit r (wire-len r) dlen wp) (wire-len r))))
+
+  ;; Write text backwards from `i`: byte `i` goes to `wp`, and the place of a dot takes
+  ;; `n`, the length of the label after it, as the place before the first byte does.
+  (def- wire-write ((b &u8-vec) (s i64) (i i64) (out !u8-vec) (wp i64) (n i64)) -> !u8-vec
+    (decreases (fx+ (fx- i s) 1))
+    (if (fx< i s)
+      (u8-vec-set out wp n)
+      (let ((c (u8-vec-ref b i)))
+        (if (fx= c 46)
+          (wire-write b s (fx- i 1) (u8-vec-set out wp n) (fx- wp 1) 0)
+          (wire-write b s (fx- i 1) (u8-vec-set out wp (lower c)) (fx- wp 1) (fx+ n 1))))))
+
+  ;; Write the lowercase uncompressed wire form at `wp`, or leave `out` alone on any error;
+  ;; call dns-text-to-wire-check first to see the error.
+  (def dns-text-to-wire-into ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                              (out !u8-vec) (wp i64)) -> !u8-vec
+    (let* ((r (text-name b start end flags max-len))
+           (k (fit r (wire-len r) (u8-vec-len out) wp))
+           (n (fx- (wire-len r) 1)))
+      (cond
+        ((fx< k 0) out)
+        ((has? r 1) (u8-vec-set out wp 0))
+        (t (wire-write b start (fx- (fx+ start n) 2) (u8-vec-set out (fx+ wp n) 0)
+             (fx- (fx+ wp n) 1) 0)))))
+
+  ;; Exact size dns-wire-to-text-into writes, or the validator's error.
+  (def dns-wire-to-text-size ((pkt &u8-vec) (pkt-start i64) (pkt-end i64) (pos i64) (flags i64)
+                              (max-len i64) (max-hops i64)) -> i64
+    (let ((r (wire-name pkt pkt-start pkt-end pos flags max-len max-hops)))
+      (size-or-rc r (text-len r))))
+
+  ;; The size when the text form can be written at `wp` of `dlen` bytes, else an error.
+  (def dns-wire-to-text-check ((pkt &u8-vec) (pkt-start i64) (pkt-end i64) (pos i64) (flags i64)
+                               (max-len i64) (max-hops i64) (dlen i64) (wp i64)) -> i64
+    (let ((r (wire-name pkt pkt-start pkt-end pos flags max-len max-hops)))
+      (size-or-rc (fit r (text-len r) dlen wp) (text-len r))))
+
+  ;; Write a validated wire name as text. Bytes [i..le) finish the current label; at `le`
+  ;; comes the next octet. `w0` is where the text starts, and `we` where it ends.
+  (def- text-write ((b &u8-vec) (base i64) (i i64) (le i64) (out !u8-vec) (wp i64) (w0 i64)
+                    (we i64)) -> !u8-vec
+    (let ((c (u8-vec-ref b i)))
+      (cond
+        ((fx< i le) (text-write b base (fx+ i 1) le (u8-vec-set out wp (lower c)) (fx+ wp 1) w0 we))
+        ((fx= c 0) (if (fx< wp we) (u8-vec-set out wp 46) out))
+        ((fx> c 63) (let ((to (target b base i))) (text-write b base to to out wp w0 we)))
+        ((fx= wp w0) (text-write b base (fx+ i 1) (fx+ (fx+ i 1) c) out wp w0 we))
+        (t (text-write b base (fx+ i 1) (fx+ (fx+ i 1) c) (u8-vec-set out wp 46) (fx+ wp 1) w0 we)))))
+
+  ;; Write the lowercase text form at `wp`, following pointers, or leave `out` alone on
+  ;; any error. It ends with a dot under FLAG-REQUIRE-FQDN, and for the root.
+  (def dns-wire-to-text-into ((pkt &u8-vec) (pkt-start i64) (pkt-end i64) (pos i64) (flags i64)
+                              (max-len i64) (max-hops i64) (out !u8-vec) (wp i64)) -> !u8-vec
+    (let ((r (wire-name pkt pkt-start pkt-end pos flags max-len max-hops)))
+      (if (fx< (fit r (text-len r) (u8-vec-len out) wp) 0)
+        out
+        (text-write pkt pkt-start pos pos out wp wp (fx+ wp (text-len r))))))
+
+  ;; Exact size dns-text-canonical-into writes, or the validator's error.
+  (def dns-text-canonical-size ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> i64
+    (let ((r (text-name b start end flags max-len))) (size-or-rc r (text-len r))))
+
+  ;; The size when the lowercase text can be written at `wp` of `dlen` bytes, else an error.
+  (def dns-text-canonical-check ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                 (dlen i64) (wp i64)) -> i64
+    (let ((r (text-name b start end flags max-len)))
+      (size-or-rc (fit r (text-len r) dlen wp) (text-len r))))
+
+  ;; Copy b[i..e) to `wp` in lowercase.
+  (def- copy-lower ((b &u8-vec) (i i64) (e i64) (out !u8-vec) (wp i64)) -> !u8-vec
+    (decreases (fx- e i))
+    (if (fx>= i e)
+      out
+      (copy-lower b (fx+ i 1) e (u8-vec-set out wp (lower (u8-vec-ref b i))) (fx+ wp 1))))
+
+  ;; Write the lowercase text at `wp`, or leave `out` alone on any error. A trailing dot is
+  ;; kept but never added, since a name without one may be relative.
+  (def dns-text-canonical-into ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                (out !u8-vec) (wp i64)) -> !u8-vec
+    (let ((r (text-name b start end flags max-len)))
+      (if (fx< (fit r (text-len r) (u8-vec-len out) wp) 0)
+        out
+        (copy-lower b start end out wp))))
+
+  ;; True iff the validated bytes a[i..e) and as many bytes of `b` from `k` differ only in
+  ;; case, which is bit 5 of a letter.
+  (def- same-name? ((a &u8-vec) (i i64) (e i64) (b &u8-vec) (k i64)) -> bool
+    (decreases (fx- e i))
+    (if (fx>= i e)
+      t
+      (let* ((x (u8-vec-ref a i)) (y (u8-vec-ref b k)) (l (fxor x 32)))
+        (and (or (fx= x y) (and (fx= l (fxor y 32)) (fx>= l 97) (fx<= l 122)))
+             (same-name? a (fx+ i 1) e b (fx+ k 1))))))
+
+  ;; True iff both texts are valid under `flags` and `max-len` and name the same domain,
+  ;; ignoring ASCII case. `ignore-dot` makes `a.b` equal `a.b.`; otherwise they differ.
+  ;; Only `a` is scanned: a text that differs from it only in case, or in the trailing dot
+  ;; that is checked here, breaks no rule that `a` keeps.
+  (def dns-text-equal? ((a &u8-vec) (a-start i64) (a-end i64) (b &u8-vec) (b-start i64) (b-end i64)
+                        (flags i64) (max-len i64) (ignore-dot bool)) -> bool
+    (let ((r (text-name a a-start a-end flags max-len)))
+      (if (or (fx< r 0) (not (config? (u8-vec-len b) b-start b-end flags max-len))
+              (fx= b-start b-end) (fx> (fx- b-end b-start) max-len))
+        nil
+        (let* ((da (fxand (fxshr r 3) 1))
+               (db (if (fx= (u8-vec-ref b (fx- b-end 1)) 46) 1 0))
+               (ae (fx- a-end da)))
+          (and (or (fx= da db) (and ignore-dot (not (has? flags 8))))
+               (fx= (fx- ae a-start) (fx- (fx- b-end db) b-start))
+               (same-name? a a-start ae b b-start)))))))

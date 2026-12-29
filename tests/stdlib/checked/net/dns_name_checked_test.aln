@@ -1,0 +1,741 @@
+;;; DNS name codec suite: every error code in both forms behind sentinels, exact limits,
+;;; pointer attacks, metadata, converters, a digest over 120,000 trials computed by an
+;;; independent Python reference, a 5,000-round stack test, and per-export probes.
+(import dns_name_checked :as d)
+
+;; ============================================================================
+;; 1. Helpers
+;; ============================================================================
+
+;; Stop with a named difference.
+(def- ck ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat name " got=" (str got) " want=" (str want)))))
+
+;; Stop unless `v` holds.
+(def- yes ((name str) (v bool)) -> i64 (if v 0 (error name)))
+
+;; Copy string bytes to `out` at `p`.
+(def- put-str ((s str) (i i64) (out !u8-vec) (p i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str s (fx+ i 1) (u8-vec-set out (fx+ p i) (byte s i)) p)))
+
+;; Bytes of `s` alone.
+(def- bytes ((s str)) -> !u8-vec (put-str s 0 (u8-vec-make (len s) 0) 0))
+
+;; Value of one uppercase or decimal hex digit.
+(def- hex-val ((c i64)) -> i64 (if (fx< c 65) (fx- c 48) (fx- c 55)))
+
+;; Decode hex digits of `s` to `out` at `p`.
+(def- put-hex ((s str) (i i64) (out !u8-vec) (p i64)) -> !u8-vec
+  (if (fx>= i (len s)) out
+    (put-hex s (fx+ i 2) (u8-vec-set out p (fx+ (fx* (hex-val (byte s i)) 16) (hex-val (byte s (fx+ i 1))))) (fx+ p 1))))
+
+;; Bytes of hex text `s`.
+(def- hex ((s str)) -> !u8-vec (put-hex s 0 (u8-vec-make (fx/ (len s) 2) 0) 0))
+
+;; Copy v[i..) to `out` at `p`.
+(def- put-vec ((v &u8-vec) (i i64) (out !u8-vec) (p i64)) -> !u8-vec
+  (if (fx>= i (u8-vec-len v)) out (put-vec v (fx+ i 1) (u8-vec-set out (fx+ p i) (u8-vec-ref v i)) p)))
+
+;; `v` after `pre` and before 3 sentinel bytes `pad`. With pad -1 the buffer ends with `v`,
+;; so that any read past the end stops the program.
+(def- framed ((v &u8-vec) (pre i64) (pad i64)) -> !u8-vec
+  (put-vec v 0 (u8-vec-make (fx+ (u8-vec-len v) (fx+ pre (if (fx< pad 0) 0 3))) (if (fx< pad 0) 97 pad)) pre))
+
+;; `s` repeated `n` times, by halving so that long inputs do not use stack.
+(def- rep ((s str) (n i64)) -> str
+  (if (fx<= n 0) "" (let ((h (rep s (fx/ n 2)))) (cat h h (if (fx= (fxand n 1) 0) "" s)))))
+
+;; True iff b[i..e) holds only `v`.
+(def- all? ((b &u8-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx>= i e) (and (fx= (u8-vec-ref b i) v) (all? b (fx+ i 1) e v))))
+
+;; True iff m[i..e) holds only `v`.
+(def- mall? ((m &i64-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx>= i e) (and (fx= (i64-vec-ref m i) v) (mall? m (fx+ i 1) e v))))
+
+;; True iff b[p..] starts with `w`.
+(def- has-at? ((b &u8-vec) (p i64) (w &u8-vec) (i i64)) -> bool
+  (or (fx>= i (u8-vec-len w)) (and (fx= (u8-vec-ref b (fx+ p i)) (u8-vec-ref w i)) (has-at? b p w (fx+ i 1)))))
+
+;; ============================================================================
+;; 2. Validation tables
+;; ============================================================================
+
+;; Check a refusal: code, offset, reset slots and kept tail.
+(def- refused ((name str) (m &i64-vec) (rc i64) (off i64)) -> i64
+  (progn
+    (ck (cat name " rc") (i64-vec-ref m 0) rc) (ck (cat name " off") (i64-vec-ref m 1) off)
+    (ck (cat name " rc accessor") (d/dns-meta-rc m) rc) (ck (cat name " off accessor") (d/dns-meta-err-off m) off)
+    (yes (cat name " reset") (mall? m 2 12 -1)) (yes (cat name " tail") (mall? m 12 14 77))
+    (ck (cat name " accessors")
+      (fx+ (fx+ (d/dns-meta-label-count m) (d/dns-meta-wire-consumed m)) (fx+ (d/dns-meta-flags-seen m) (d/dns-meta-ptr-hops m))) -4)))
+
+;; Expect text `s` to be refused at one start.
+(def- tbad-at ((s str) (f i64) (ml i64) (rc i64) (off i64) (st i64) (pad i64)) -> i64
+  (refused (cat "text '" s "' start=" (str st) " pad=" (str pad))
+    (d/dns-text-validate-into (framed (bytes s) st pad) st (fx+ st (len s)) f ml (i64-vec-make 14 77))
+    rc (if (fx= rc -1) -1 (fx+ st off))))
+
+;; Text refused at start 0 and behind sentinels that could extend or end a name.
+(def- tbad ((s str) (f i64) (rc i64) (off i64)) -> i64
+  (progn
+    (tbad-at s f 65535 rc off 0 97) (tbad-at s f 65535 rc off 0 -1) (tbad-at s f 65535 rc off 3 46)
+    (tbad-at s f 65535 rc off 1 -1) (tbad-at s f 65535 rc off 5 45) (tbad-at s f 65535 rc off 2 42)
+    (tbad-at s f 65535 rc off 4 49)))
+
+;; Check every slot of an accepted name at packet offset 0.
+(def- accepted ((name str) (m &i64-vec) (labels i64) (used i64) (x i64) (tl i64) (up i64) (hops i64) (seen i64) (dot i64)) -> i64
+  (progn
+    (ck (cat name " rc") (d/dns-meta-rc m) 0) (ck (cat name " off") (i64-vec-ref m 1) -1)
+    (ck "off accessor" (d/dns-meta-err-off m) -1)
+    (ck (cat name " labels") (d/dns-meta-label-count m) labels) (ck (cat name " consumed") (d/dns-meta-wire-consumed m) used)
+    (ck (cat name " expanded") (d/dns-meta-wire-expanded m) x) (ck (cat name " canon") (d/dns-meta-text-canon-len m) tl)
+    (ck (cat name " dot") (d/dns-meta-has-trailing-dot m) dot) (ck (cat name " upper") (d/dns-meta-has-upper m) up)
+    (ck (cat name " wild") (d/dns-meta-has-wildcard m) (fx/ (fxand seen 4) 4))
+    (ck (cat name " under") (d/dns-meta-has-underscore m) (fx/ (fxand seen 2) 2))
+    (ck (cat name " hops") (d/dns-meta-ptr-hops m) hops) (ck (cat name " seen") (d/dns-meta-flags-seen m) seen)
+    (ck (cat name " raw") (fx+ (i64-vec-ref m 2) (i64-vec-ref m 11)) (fx+ labels seen))
+    (yes (cat name " tail") (mall? m 12 14 77))))
+
+;; Accept text `s` at one start with the exact max-len.
+(def- tok-at ((s str) (f i64) (labels i64) (up i64) (seen i64) (st i64) (pad i64)) -> i64
+  (let* ((n (len s)) (dot (if (fx= (byte s (fx- n 1)) 46) 1 0)))
+    (accepted (cat "text '" s "'")
+      (d/dns-text-validate-into (framed (bytes s) st pad) st (fx+ st n) f n (i64-vec-make 14 77))
+      labels n (if (fx= labels 0) 1 (fx+ n (fx- 2 dot))) n up 0 seen dot)))
+
+;; Accept text `s`: labels, has-upper and flags-seen.
+(def- tok ((s str) (f i64) (labels i64) (up i64) (seen i64)) -> i64
+  (progn (tok-at s f labels up seen 0 97) (tok-at s f labels up seen 0 -1) (tok-at s f labels up seen 3 45)
+         (tok-at s f labels up seen 2 -1) (tok-at s f labels up seen 1 46)))
+
+;; 63 and 62 letters.
+(def- l63 () -> str (rep "a" 63))
+
+;; Text of `n` >= 193 bytes: three labels of 63 and one of n - 192.
+(def- long ((n i64)) -> str (cat (l63) "." (l63) "." (l63) "." (rep "b" (fx- n 192))))
+
+;; Refused text names.
+(def- text-errors () -> i64
+  (progn
+    (tbad "a" 64 -1 0) (tbad "a" -1 -1 0) (tbad-at "a" 0 -1 -1 0 0 97) (tbad-at "a" 0 65536 -1 0 0 97)
+    (tbad "" 63 -2 0) (tbad-at "" 0 0 -2 0 3 97) (tbad-at "ab" 0 1 -3 0 0 97) (tbad-at "-." 0 0 -3 0 3 97)
+    (tbad "." 62 -4 0) (tbad ".." 63 -5 0) (tbad ".example.com" 63 -5 0) (tbad "a..b" 63 -5 2) (tbad "a.." 63 -5 2)
+    (tbad ".a" 0 -5 0) (tbad "..." 1 -5 0) (tbad "*.." 4 -5 2)
+    (tbad (cat (l63) "a") 0 -6 63) (tbad (cat "x." (l63) "a.c") 0 -6 65) (tbad (cat (l63) "-") 0 -6 63)
+    (tbad (cat (rep "a" 62) "-_") 0 -6 63) (tbad (cat (l63) "!") 0 -6 63) (tbad (rep "1" 64) 16 -6 63)
+    (tbad (cat (rep "a" 62) "-") 0 -9 62) (tbad (cat (rep "a" 62) "-.c") 0 -9 62)
+    (tbad (long 254) 0 -7 253) (tbad (cat (long 253) ".c") 0 -7 254) (tbad (cat (long 253) "..") 0 -7 254)
+    (tbad (cat (long 253) "-") 0 -7 253) (tbad (cat (long 252) "-") 0 -9 252) (tbad (cat (long 252) "-.") 0 -9 252)
+    (tbad (cat (long 252) ".-") 0 -7 253) (tbad (cat (long 252) ".a") 0 -7 253) (tbad (cat (long 252) "..") 0 -5 253)
+    (tbad (cat (long 252) "-a") 0 -7 253) (tbad (cat (rep "a." 126) "a.a") 0 -7 254) (tbad (cat (rep "a." 126) "ab") 0 -7 253)
+    (tbad "a b" 63 -8 1) (tbad "a/b" 63 -8 1) (tbad "a:b" 63 -8 1) (tbad "a@b" 63 -8 1) (tbad "a[b" 63 -8 1)
+    (tbad "a`b" 63 -8 1) (tbad "a{b" 63 -8 1) (tbad "a_b" 61 -8 1) (tbad "a^b" 63 -8 1) (tbad "a,b" 63 -8 1)
+    (tbad "a)b" 63 -8 1) (tbad "a+b" 63 -8 1) (tbad "ab\n" 63 -8 2) (tbad "_dmarc.example.com" 0 -8 0) (tbad "\\046" 63 -8 0)
+    (tbad "-a" 63 -9 0) (tbad "a-" 63 -9 1) (tbad "a.-b" 63 -9 2) (tbad "a-.b" 63 -9 1) (tbad "-" 63 -9 0) (tbad "a.-.b" 63 -9 2)
+    (tbad "a--.b" 63 -9 2) (tbad "-*" 63 -9 0) (tbad "a.b-." 63 -9 3)
+    (tbad "*.example.com" 59 -10 0) (tbad "a.*.example.com" 63 -10 2) (tbad "a*.example.com" 63 -10 1)
+    (tbad "*a.example.com" 63 -10 0) (tbad "**.example.com" 63 -10 0) (tbad "*" 63 -10 0) (tbad "*." 63 -10 0)
+    (tbad "*.*.com" 63 -10 2) (tbad "*-.com" 63 -10 0) (tbad "example.*" 63 -10 8)
+    (tbad "example.com" 8 -11 11) (tbad "*.com" 12 -11 5)
+    (tbad "a.123" 16 -12 2) (tbad "a.123." 24 -12 2) (tbad "1.2.3.4" 24 -12 6) (tbad "0" 16 -12 0) (tbad "9." 16 -12 0)))
+
+;; Accepted text names: each flag alone, and both ends of each range.
+(def- text-accepts () -> i64
+  (progn
+    (tok "example.com" 0 2 0 0) (tok "example.com." 0 2 0 8) (tok "example.com." 8 2 0 8) (tok "eXample.com" 0 2 1 0)
+    (tok "." 1 0 0 9) (tok "." 25 0 0 9) (tok "a" 0 1 0 0) (tok "A." 0 1 1 8) (tok "Z.z" 0 2 1 0) (tok "azAZ09" 0 1 1 0)
+    (tok "a.1" 0 2 0 16) (tok "a.0x1f" 16 2 0 0) (tok "1.a" 16 2 0 0) (tok "1.1a" 16 2 0 0) (tok "1.a1" 16 2 0 0) (tok "1.2.3.4." 8 4 0 24)
+    (tok "a.1-1" 16 2 0 0) (tok "1.1A" 16 2 1 0) (tok "a.1_" 18 2 0 2) (tok "xn--nxasmq6b.xn--j6w193g" 16 2 0 0) (tok "a--b" 0 1 0 0) (tok "3com.com" 0 2 0 0)
+    (tok "_dmarc.example.com" 2 3 0 2) (tok "_sip._tcp.a_.b_c._" 2 5 0 2) (tok "*.example.com" 4 3 0 4) (tok "*.c" 55 2 0 4)
+    (tok "*._a.1." 14 3 0 30) (tok "*.a-b" 4 2 0 4)
+    (tok (l63) 0 1 0 0) (tok (cat (l63) ".") 0 1 0 8) (tok (cat "x." (l63) ".c") 0 3 0 0) (tok (rep "1" 63) 0 1 0 16)
+    (tok (long 253) 0 4 0 0) (tok (cat (long 253) ".") 8 4 0 8) (tok (long 252) 0 4 0 0)
+    (tok (cat (rep "a." 126) "a") 0 127 0 0) (tok (rep "a." 127) 0 127 0 8) (tok (cat "*." (rep "a." 126)) 4 127 0 12)))
+
+;; Expect a packet to be refused at one packet start.
+(def- wbad-at ((v &u8-vec) (pos i64) (f i64) (ml i64) (mh i64) (rc i64) (off i64) (st i64) (pad i64)) -> i64
+  (refused (cat "wire rc=" (str rc) " off=" (str off) " start=" (str st) " pad=" (str pad))
+    (d/dns-wire-validate-into (framed v st pad) st (fx+ st (u8-vec-len v)) (fx+ st pos) f ml mh (i64-vec-make 14 77))
+    rc (if (fx= rc -1) -1 (fx+ st off))))
+
+;; Name at `pos` of packet `v` refused, whatever surrounds the packet.
+(def- wbadv ((v &u8-vec) (pos i64) (f i64) (mh i64) (rc i64) (off i64)) -> i64
+  (progn
+    (wbad-at v pos f 65535 mh rc off 0 97) (wbad-at v pos f 65535 mh rc off 0 -1) (wbad-at v pos f 65535 mh rc off 3 0)
+    (wbad-at v pos f 65535 mh rc off 1 -1) (wbad-at v pos f 65535 mh rc off 2 192) (wbad-at v pos f 65535 mh rc off 5 1)))
+
+;; The same for hex text and 64 hops.
+(def- wbad ((s str) (pos i64) (f i64) (rc i64) (off i64)) -> i64 (wbadv (hex s) pos f 64 rc off))
+
+;; Accept the name at `pos` of packet `v` at one packet start.
+(def- wok-at ((v &u8-vec) (pos i64) (f i64) (mh i64) (labels i64) (used i64) (x i64) (up i64) (hops i64) (seen i64) (st i64) (pad i64)) -> i64
+  (let* ((n (u8-vec-len v)) (dot (if (or (fx= x 1) (fx> (fxand f 8) 0)) 1 0)))
+    (accepted (cat "wire pos=" (str pos) " x=" (str x) " start=" (str st))
+      (d/dns-wire-validate-into (framed v st pad) st (fx+ st n) (fx+ st pos) f n mh (i64-vec-make 14 77))
+      labels used x (if (fx= x 1) 1 (fx+ (fx- x 2) dot)) up hops (fxor seen (fx* dot 8)) dot)))
+
+;; Accept a name: hop limit, labels, consumed, expanded, has-upper, hops and flags-seen.
+(def- wokv ((v &u8-vec) (pos i64) (f i64) (mh i64) (labels i64) (used i64) (x i64) (up i64) (hops i64) (seen i64)) -> i64
+  (progn
+    (wok-at v pos f mh labels used x up hops seen 0 97) (wok-at v pos f mh labels used x up hops seen 0 -1)
+    (wok-at v pos f mh labels used x up hops seen 3 192) (wok-at v pos f mh labels used x up hops seen 2 -1)))
+
+;; `n` labels of one letter from `out` at `p`.
+(def- ones ((out !u8-vec) (p i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0) out (ones (u8-vec-set (u8-vec-set out p 1) (fx+ p 1) 97) (fx+ p 2) (fx- n 1))))
+
+;; Root octet, then `n` pointers, each to the one before; the last is at 2n - 1.
+(def- chain ((n i64)) -> !u8-vec (links (u8-vec-make (fx+ (fx* n 2) 1) 0) 1 n 0))
+
+;; Write `n` pointers from `p`, the first to `to`.
+(def- links ((out !u8-vec) (p i64) (n i64) (to i64)) -> !u8-vec
+  (if (fx<= n 0) out
+    (links (u8-vec-set (u8-vec-set out p (fx+ 192 (fx/ to 256))) (fx+ p 1) (fxand to 255)) (fx+ p 2) (fx- n 1) p)))
+
+;; Root octet, `name` at 1, then a pointer to the root in place of its own root octet.
+(def- to-root ((name &u8-vec)) -> !u8-vec
+  (let ((n (u8-vec-len name)))
+    (u8-vec-set (u8-vec-set (put-vec name 0 (u8-vec-make (fx+ n 3) 0) 1) (fx+ n 1) 192) (fx+ n 2) 0)))
+
+;; Wire form of the text name `s`.
+(def- wire ((s str) (f i64)) -> !u8-vec
+  (let ((n (d/dns-text-to-wire-size (bytes s) 0 (len s) f 65535)))
+    (d/dns-text-to-wire-into (bytes s) 0 (len s) f 65535 (u8-vec-make n 170) 0)))
+
+;; Refused wire names. "example" is 076578616D706C65 and "com" is 03636F6D.
+(def- wire-errors () -> i64
+  (let* ((big (ones (u8-vec-make 257 0) 0 128)))
+    (progn
+      (wbad "016100" 0 64 -1 0) (wbad "016100" 0 -1 -1 0) (wbadv (hex "016100") 0 0 65 -1 0) (wbadv (hex "016100") 0 0 -1 -1 0)
+      (wbad "016100" 4 0 -1 0) (wbad "016100" -1 0 -1 0) (wbad-at (hex "016100") 0 0 65536 0 -1 0 0 0) (wbad-at (hex "016100") 0 0 -1 0 -1 0 0 0)
+      (wbad "" 0 63 -2 0) (wbad "016100" 3 63 -2 3) (wbad-at (hex "016100") 3 0 2 0 -3 0 1 97) (wbad-at (hex "FF") 0 0 0 0 -3 0 3 97)
+      (wbad "00" 0 62 -4 0) (wbad "00C000" 1 62 -4 0)
+      (wbad "4061" 0 63 -6 0) (wbad "80" 0 63 -6 0) (wbad "BFFF" 0 63 -6 0) (wbad "7F" 0 63 -6 0) (wbad "016140" 0 63 -6 2)
+      (wbad "41C000" 1 63 -6 0) (wbad "037777770001C00200" 6 63 -6 2)
+      (wbadv big 0 0 0 -7 254) (wbadv (hex (cat "3F" (rep "61" 63) "3F" (rep "61" 63) "3F" (rep "61" 63) "3E" (rep "61" 62) "00")) 0 0 0 -7 192)
+      (wbad "01002E" 0 63 -8 1) (wbad "03612E6200" 0 63 -8 2) (wbad "03610062" 0 63 -8 2) (wbad "02615F00" 0 61 -8 2)
+      (wbad "0261FF00" 0 63 -8 2) (wbad "02618000" 0 63 -8 2) (wbad "03202020" 0 63 -8 1)
+      (wbad "022D6100" 0 63 -9 1) (wbad "02612D00" 0 63 -9 2) (wbad "012D00" 0 63 -9 1) (wbad "0161022D61" 0 63 -9 3) (wbad "03612D2D00" 0 63 -9 3)
+      (wbad "03612D21" 0 63 -8 3)
+      (wbad "012A00" 0 63 -10 1) (wbad "012A016100" 0 59 -10 1) (wbad "0161012A00" 0 63 -10 3) (wbad "022A6100" 0 63 -10 1)
+      (wbad "02612A00" 0 63 -10 2) (wbad "022A2E00" 0 63 -10 1) (wbad "00012AC000" 1 63 -10 2) (wbad "012A00C000" 3 63 -10 1) (wbad "012AC0" 0 63 -11 2)
+      (wbad "01" 0 63 -11 0) (wbad "0161" 0 63 -11 2) (wbad "0261" 0 63 -11 0) (wbad "3F00" 0 63 -11 0) (wbad "C0" 0 63 -11 0)
+      (wbad "016103" 0 63 -11 2) (wbad "00016100C0" 4 63 -11 4) (wbad "0161C0" 0 31 -13 2)
+      (wbad "01610131" 0 16 -11 4) (wbad "0161013100" 0 16 -12 3) (wbad "013100" 0 16 -12 1) (wbad "013100C000" 3 48 -12 1)
+      (wbad "0131000161C000" 3 48 -12 1)
+      (wbad "00C000" 1 31 -13 1) (wbad "000161C000" 1 31 -13 3))))
+
+;; Loops, forward and outside targets, and hop limits. Every loop must end with -13.
+(def- pointer-errors () -> i64
+  (progn
+    (wbad "C000" 0 63 -13 0) (wbad "00C001" 1 63 -13 1) (wbad "C002C000" 0 63 -13 0) (wbad "C002C000" 2 63 -13 0)
+    (wbad "0161C000" 0 63 -13 2) (wbad "0161C002" 0 63 -13 2) (wbad "0161C001" 0 63 -13 2) (wbad "000161C001" 1 63 -13 3)
+    (wbad "0161C0050162C000" 4 63 -13 2) (wbad "C00300016100" 0 63 -13 0) (wbad "C00200" 0 63 -13 0)
+    (wbad "FFFF00" 0 63 -13 0) (wbad "C003" 0 63 -13 0) (wbad "00FFFF" 1 63 -13 1) (wbad "00C003" 1 63 -13 1) (wbad "00C100" 1 63 -13 1)
+    (wbad "0361626300C001" 5 63 -6 1) (wbad "016100C000C003C005C009" 9 63 -13 9) (wbad "0161C000C001" 4 63 -6 1) (wbad "0161C000C000" 4 63 -13 2)
+    (wbad "0361C0020161C002" 4 63 -13 2) (wbadv (hex "00C001") 1 63 0 -13 1)
+    (wbadv (chain 1) 1 63 0 -14 1) (wbadv (chain 2) 3 63 1 -14 1) (wbadv (chain 64) 127 63 63 -14 1) (wbadv (chain 65) 129 63 64 -14 1)))
+
+;; Accepted wire names: limits, RFC 1035 4.1.4 compression, chains and each flag alone.
+(def- wire-accepts () -> i64
+  (let ((full (ones (u8-vec-make 255 0) 0 127)) (tail "03636F6D000161C0000162C0050163C009"))
+    (progn
+      (wokv (hex "076578616D706C6503636F6D00") 0 0 0 2 13 13 0 0 0) (wokv (hex "076578616D706C6503636F6D00FF") 0 8 0 2 13 13 0 0 0)
+      (wokv (hex "00") 0 1 0 0 1 1 0 0 1) (wokv (hex "0041") 0 9 0 0 1 1 0 0 1) (wokv (hex "00C000") 1 33 1 0 2 1 0 1 33)
+      (wokv (hex "025F6100") 0 2 0 1 4 4 0 0 2) (wokv (hex "012A016300") 0 4 0 2 5 5 0 0 4) (wokv (hex "00012A0163C000") 1 36 1 2 6 5 0 1 36)
+      (wokv (hex "013100") 0 0 0 1 3 3 0 0 16) (wokv (hex "01310161013200") 0 0 0 3 7 7 0 0 16) (wokv (hex "0131016100") 0 16 0 2 5 5 0 0 0)
+      (wokv (hex "015A00") 0 0 0 1 3 3 1 0 0) (wokv (hex "03612D6200") 0 0 0 1 5 5 0 0 0) (wokv (hex "FFFF016100") 2 32 0 1 3 3 0 0 0)
+      (wokv full 0 0 0 127 255 255 0 0 0) (wokv (wire (long 253) 0) 0 0 0 4 255 255 0 0 0)
+      (wokv (to-root (ones (u8-vec-make 254 0) 0 127)) 1 32 1 127 256 255 0 1 32)
+      (wokv (chain 64) 127 33 64 0 2 1 0 64 33) (wokv (chain 1) 1 33 1 0 2 1 0 1 33)
+      (wokv (hex "01460349534904415250410003464F4FC000C006") 12 32 64 4 6 16 1 1 32)
+      (wokv (hex "01460349534904415250410003464F4FC000C006") 18 32 64 1 2 6 1 1 32)
+      (wokv (hex tail) 13 32 3 4 4 11 0 3 32) (wokv (hex tail) 9 32 2 3 4 9 0 2 32) (wokv (hex "016100C000C003C005C007") 9 32 4 1 2 3 0 4 32)
+      (wokv (put-hex "C001" 0 (put-hex (cat "3130" (rep "61" 48) "00") 0 (u8-vec-make 53 0) 0) 51) 51 32 1 1 2 50 0 1 32)
+      (wokv (links (put-hex "016100" 0 (u8-vec-make 131 0) 0) 3 64 0) 129 32 64 1 2 3 0 64 32) (far-target))))
+
+;; The largest pointer target, 16383, and the first byte after it.
+(def- far-target () -> i64
+  (let* (((v !u8-vec) (put-hex "016100FFFF" 0 (u8-vec-make 16388 0) 16383)) ((w !u8-vec) (put-hex "00FFFF" 0 (u8-vec-make 16388 0) 16383)))
+    (progn (wokv v 16386 32 1 1 2 3 0 1 32) (wokv w 16384 33 1 0 2 1 0 1 33)
+           (wbadv (put-hex "FFFF" 0 (u8-vec-make 16386 0) 16383) 16383 63 64 -13 16383))))
+
+;; ============================================================================
+;; 3. Arguments, wrappers, constants and accessors
+;; ============================================================================
+
+;; Refused bounds: every call must leave err-off at -1 and read nothing.
+(def- span-refused ((st i64) (e i64) (pos i64)) -> i64
+  (let ((b (bytes "abc")))
+    (progn
+      (refused "text span" (d/dns-text-validate-into b st e 0 65535 (i64-vec-make 14 77)) -1 -1)
+      (refused "wire span" (d/dns-wire-validate-into b st e pos 0 65535 64 (i64-vec-make 14 77)) -1 -1)
+      (ck "span size" (d/dns-text-to-wire-size b st e 0 65535) -1) (ck "span text size" (d/dns-text-canonical-size b st e 0 65535) -1)
+      (ck "span wire size" (d/dns-wire-to-text-size b st e pos 0 65535 64) -1)
+      (yes "span equal" (not (d/dns-text-equal? b st e b 0 3 0 65535 t))) (yes "span equal 2" (not (d/dns-text-equal? b 0 3 b st e 0 65535 t))))))
+
+;; A vector of `n` < 12 slots comes back with the same length and slots, and reads as -1.
+(def- short-kept ((n i64)) -> i64
+  (let* (((x !i64-vec) (d/dns-text-validate-into (bytes "a") 0 1 0 1 (i64-vec-make n 5)))
+         ((y !i64-vec) (d/dns-wire-validate-into (hex "016100") 0 3 0 0 3 0 (i64-vec-make n 5))))
+    (progn (ck "short text length" (i64-vec-len x) n) (ck "short wire length" (i64-vec-len y) n)
+           (yes "short slots" (and (mall? x 0 n 5) (mall? y 0 n 5)))
+           (ck "short text rc" (d/dns-meta-rc x) -1) (ck "short wire rc" (d/dns-meta-rc y) -1))))
+
+;; Bounds, short metadata, wrappers, constants and messages.
+(def- arguments () -> i64
+  (let ((b (bytes "a.b")) (w (hex "0161016200")) (big 1152921504606846975) (low -1152921504606846976))
+    (progn
+      (span-refused -1 3 0) (span-refused 2 1 2) (span-refused 0 4 0) (span-refused 4 4 4) (span-refused low 3 0) (span-refused 0 big 0)
+      (span-refused big big big) (span-refused low low low) (span-refused 0 low 0) (span-refused big 0 0)
+      (yes "short text" (mall? (d/dns-text-validate-into b 0 3 0 3 (i64-vec-make 11 5)) 0 11 5))
+      (yes "short wire" (mall? (d/dns-wire-validate-into w 0 5 0 0 5 0 (i64-vec-make 11 5)) 0 11 5))
+      (short-kept 0) (short-kept 1) (short-kept 11)
+      (yes "new" (and (fx= (i64-vec-len (d/dns-meta-new)) 12) (mall? (d/dns-meta-new) 0 12 -1)))
+      (ck "text rc" (d/dns-text-validate b 0 3 0 2) -3) (ck "text ok" (d/dns-text-validate b 0 3 0 3) 0)
+      (yes "text valid" (d/dns-text-valid? b 0 3 0 3)) (yes "text invalid" (not (d/dns-text-valid? b 1 3 0 3)))
+      (ck "wire rc" (d/dns-wire-validate w 0 5 0 0 4 0) -3) (ck "wire ok" (d/dns-wire-validate w 0 5 0 0 5 0) 0)
+      (yes "wire valid" (d/dns-wire-valid? w 0 5 0 0 5 0)) (yes "wire invalid" (not (d/dns-wire-valid? w 0 4 0 0 5 0)))
+      (ck "wire at pos" (d/dns-wire-validate (hex "00025F6100") 0 5 1 2 5 0) 0) (yes "wire valid at pos" (d/dns-wire-valid? (hex "00025F6100") 0 5 1 2 5 0))
+      (ck "wire hops" (d/dns-wire-validate (chain 3) 0 7 5 33 7 2) -14) (yes "wire hops ok" (d/dns-wire-valid? (chain 3) 0 7 5 33 7 3))
+      (ck "flags" (fx+ (fx+ (fx+ (d/FLAG-NONE) (d/FLAG-ALLOW-ROOT)) (fx+ (fx* 100 (d/FLAG-ALLOW-UNDERSCORE)) (fx* 10000 (d/FLAG-ALLOW-WILDCARD))))
+        (fx+ (fx+ (fx* 1000000 (d/FLAG-REQUIRE-FQDN)) (fx* 100000000 (d/FLAG-FORBID-NUMERIC-TLD))) (fx* 10000000000 (d/FLAG-ALLOW-POINTERS)))) 321608040201)
+      (ck "none" (d/FLAG-NONE) 0) (ck "max-len" (d/DNS-MAX-LEN) 65535) (ck "max-hops" (d/DNS-MAX-HOPS) 64)
+      (messages 0) (ranges 0) (zeros))))
+
+;; Exact message of every code.
+(def- message ((rc i64)) -> str
+  (at (vec "ok" "bad bounds, flags, limits or cursor" "no input" "input longer than max-len or no room in the destination"
+           "root name is not allowed" "empty label" "label longer than 63 bytes or reserved label type"
+           "name longer than 255 wire bytes" "byte not allowed in a label" "hyphen at the start or end of a label"
+           "misplaced or forbidden wildcard" "truncated wire name or missing trailing dot" "all-digit last label"
+           "forbidden, forward or cyclic compression pointer" "too many compression pointers"
+           "unknown dns_name_checked error") (fx- 0 rc)))
+
+;; Compare messages 0..-15; both neighbours of the range are unknown.
+(def- messages ((rc i64)) -> i64
+  (if (fx< rc -15) (yes "message 1" (equal (d/dns-err-msg 1) (message -15)))
+    (progn (yes (cat "message " (str rc)) (equal (d/dns-err-msg rc) (message rc))) (messages (fx- rc 1)))))
+
+;; Accessor of slot `k`.
+(def- slot ((k i64) (m &i64-vec)) -> i64
+  (case k
+    (0 (d/dns-meta-rc m)) (1 (d/dns-meta-err-off m)) (2 (d/dns-meta-label-count m)) (3 (d/dns-meta-wire-consumed m))
+    (4 (d/dns-meta-wire-expanded m)) (5 (d/dns-meta-text-canon-len m)) (6 (d/dns-meta-has-trailing-dot m)) (7 (d/dns-meta-has-upper m))
+    (8 (d/dns-meta-has-wildcard m)) (9 (d/dns-meta-has-underscore m)) (10 (d/dns-meta-ptr-hops m)) (else (d/dns-meta-flags-seen m))))
+
+;; A vector with status `rc` and `v`, possibly outside 61 bits, in slot `k`.
+(def- slotted ((rc int) (k i64) (v int)) -> !i64-vec (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 rc) k v))
+
+;; Slot `k` accepts `lo` and `hi`, and maps every value outside that range to -1.
+(def- range-of ((k i64) (rc i64) (lo i64) (hi i64)) -> i64
+  (progn
+    (ck (cat "slot low " (str k)) (slot k (slotted rc k lo)) lo) (ck (cat "slot below " (str k)) (slot k (slotted rc k (fx- lo 1))) -1)
+    (ck (cat "slot high " (str k)) (slot k (slotted rc k hi)) hi)
+    (ck (cat "slot over " (str k)) (slot k (slotted rc k (fx+ hi 1))) -1) (ck (cat "slot under " (str k)) (slot k (slotted rc k -2)) -1)
+    (ck (cat "slot max " (str k)) (slot k (slotted rc k 9223372036854775807)) -1) (ck (cat "slot min " (str k)) (slot k (slotted rc k -9223372036854775808)) -1)
+    (ck (cat "slot 2^60 " (str k)) (slot k (slotted rc k 1152921504606846976)) -1) (ck (cat "slot -2^60-1 " (str k)) (slot k (slotted rc k -1152921504606846977)) -1)
+    (ck (cat "slot short " (str k)) (slot k (i64-vec-set (i64-vec-make 11 1) 0 rc)) -1) (ck (cat "slot bad rc " (str k)) (slot k (slotted -1 k lo)) -1)
+    (ck (cat "slot foreign rc " (str k)) (slot k (slotted 9223372036854775807 k lo)) -1)))
+
+;; A foreign vector of 12 zeros reads as a success, but no name has a length of 0.
+(def- zeros () -> i64
+  (let ((m (i64-vec-make 12 0)))
+    (progn (ck "zeros rc" (d/dns-meta-rc m) 0) (ck "zeros expanded" (d/dns-meta-wire-expanded m) -1) (ck "zeros canon" (d/dns-meta-text-canon-len m) -1))))
+
+;; Ranges of all twelve accessors.
+(def- ranges ((k i64)) -> i64
+  (cond
+    ((fx= k 12) (progn (ck "rc -14" (slot 0 (slotted -14 1 0)) -14) (ck "rc -15" (slot 0 (slotted -15 1 0)) -1) (ck "rc 1" (slot 0 (slotted 1 1 0)) -1)
+                       (ck "rc 0" (slot 0 (slotted 0 1 5)) 0) (ck "off at rc 0" (slot 1 (slotted 0 1 5)) -1) (ck "off at rc -1" (slot 1 (slotted -1 1 5)) -1)
+                       (ck "rc short" (slot 0 (i64-vec-make 11 0)) -1)
+                       (ck "rc max" (slot 0 (slotted 9223372036854775807 1 0)) -1) (ck "rc min" (slot 0 (slotted -9223372036854775808 1 0)) -1)
+                       (ck "rc 2^60" (slot 0 (slotted 1152921504606846976 1 0)) -1)))
+    ((fx= k 0) (ranges 1))
+    (t (progn (range-of k (if (fx= k 1) -2 0) (at #(0 0 0 0 1 1 0 0 0 0 0 0) k) (at #(0 72057594037927935 127 256 255 254 1 1 1 1 64 63) k)) (ranges (fx+ k 1))))))
+
+;; ============================================================================
+;; 4. Converters, emitters and equality
+;; ============================================================================
+
+;; Check one emitted buffer: `want` at `wp`, or nothing written when `rc` < 0.
+(def- wrote ((name str) (o &u8-vec) (wp i64) (rc i64) (want &u8-vec)) -> i64
+  (let ((room (u8-vec-len o)))
+    (if (fx< rc 0) (yes (cat name " untouched") (all? o 0 room 170))
+      (yes (cat name " bytes") (and (fx= (u8-vec-len want) rc) (has-at? o wp want 0) (all? o 0 wp 170) (all? o (fx+ wp rc) room 170))))))
+
+;; Text to wire: result of -check, then the bytes in hex.
+(def- t2w ((s str) (f i64) (room i64) (wp i64) (rc i64) (want str)) -> i64
+  (let* ((n (len s)) (b (framed (bytes s) 3 97)))
+    (progn
+      (ck (cat "to-wire check " s) (d/dns-text-to-wire-check b 3 (fx+ 3 n) f 65535 room wp) rc)
+      (if (fx< rc 0) 0 (ck (cat "to-wire size " s) (d/dns-text-to-wire-size b 3 (fx+ 3 n) f 65535) rc))
+      (wrote (cat "to-wire " s) (d/dns-text-to-wire-into b 3 (fx+ 3 n) f 65535 (u8-vec-make room 170) wp) wp rc (hex want)))))
+
+;; Lowercase text: result of -check, then the text.
+(def- can ((s str) (f i64) (room i64) (wp i64) (rc i64) (want str)) -> i64
+  (let* ((n (len s)) (b (framed (bytes s) 3 97)))
+    (progn
+      (ck (cat "canon check " s) (d/dns-text-canonical-check b 3 (fx+ 3 n) f 65535 room wp) rc)
+      (if (fx< rc 0) 0 (ck (cat "canon size " s) (d/dns-text-canonical-size b 3 (fx+ 3 n) f 65535) rc))
+      (wrote (cat "canon " s) (d/dns-text-canonical-into b 3 (fx+ 3 n) f 65535 (u8-vec-make room 170) wp) wp rc (bytes want)))))
+
+;; Wire to text from `pos` of a hex packet: result of -check, then the text.
+(def- w2t ((s str) (pos i64) (f i64) (room i64) (wp i64) (rc i64) (want str)) -> i64
+  (let* ((n (fx/ (len s) 2)) (b (framed (hex s) 3 97)) (e (fx+ 3 n)) (p (fx+ 3 pos)))
+    (progn
+      (ck (cat "to-text check " s) (d/dns-wire-to-text-check b 3 e p f 65535 64 room wp) rc)
+      (if (fx< rc 0) 0 (ck (cat "to-text size " s) (d/dns-wire-to-text-size b 3 e p f 65535 64) rc))
+      (wrote (cat "to-text " s) (d/dns-wire-to-text-into b 3 e p f 65535 64 (u8-vec-make room 170) wp) wp rc (bytes want)))))
+
+;; Exact fit, one byte short, cursors and content of all three emitters.
+(def- emitters () -> i64
+  (let ((big 1152921504606846975) (low -1152921504606846976) (rfc "01460349534904415250410003464F4FC000C00600"))
+    (progn
+      (t2w "Ab.C" 0 6 0 6 "026162016300") (t2w "Ab.C" 0 9 3 6 "026162016300") (t2w "Ab.C" 0 9 4 -3 "") (t2w "Ab.C" 0 5 0 -3 "")
+      (t2w "Ab.C." 8 6 0 6 "026162016300") (t2w "Ab.C." 0 5 0 -3 "") (t2w "Ab.C" 0 9 1 6 "026162016300") (t2w "Ab.C" 0 9 9 -3 "")
+      (t2w "Ab.C" 0 9 10 -1 "") (t2w "Ab.C" 0 9 -1 -1 "") (t2w "Ab.C" 0 9 big -1 "") (t2w "Ab.C" 0 9 low -1 "") (t2w "Ab.C" 64 9 0 -1 "")
+      (t2w "." 1 1 0 1 "00") (t2w "." 1 3 1 1 "00") (t2w "." 1 1 1 -3 "") (t2w "." 0 1 0 -4 "") (t2w "a..b" 0 9 0 -5 "") (t2w "a..b" 0 0 0 -5 "")
+      (t2w "a..b" 0 0 1 -1 "") (t2w "*._x.Z9." 6 10 1 9 "012A025F78027A3900") (t2w "a" 0 3 0 3 "016100") (t2w "" 0 3 0 -2 "") (t2w "a-B" 0 5 0 5 "03612D6200")
+      (can "Ab.C" 0 4 0 4 "ab.c") (can "Ab.C." 0 5 0 5 "ab.c.") (can "Ab.C" 0 7 3 4 "ab.c") (can "Ab.C" 0 7 4 -3 "") (can "Ab.C" 0 3 0 -3 "")
+      (can "Ab.C" 0 7 7 -3 "") (can "Ab.C" 0 7 8 -1 "") (can "Ab.C" 0 7 -1 -1 "") (can "Ab.C" 0 7 big -1 "") (can "Ab.C" 0 7 low -1 "") (can "Ab.C" 8 7 0 -11 "")
+      (can "." 1 1 0 1 ".") (can "." 1 1 1 -3 "") (can "*._AZ-09" 6 9 1 8 "*._az-09") (can "Ab.-C" 0 0 1 -1 "") (can "Ab.-C" 0 0 0 -9 "")
+      (w2t "0241620143000A" 0 0 4 0 4 "ab.c") (w2t "0241620143000A" 0 8 5 0 5 "ab.c.") (w2t "02416201430A" 0 8 5 0 -11 "") (w2t "0241620143000A" 0 0 7 3 4 "ab.c")
+      (w2t "0241620143000A" 0 0 7 4 -3 "") (w2t "0241620143000A" 0 0 3 0 -3 "") (w2t "0241620143000A" 0 8 4 0 -3 "") (w2t "02416201430000" 0 0 7 7 -3 "")
+      (w2t "0241620143000A" 0 0 7 8 -1 "") (w2t "0241620143000A" 0 0 7 -1 -1 "") (w2t "0241620143000A" 0 0 7 big -1 "") (w2t "0241620143000A" 0 0 7 low -1 "")
+      (w2t "00" 0 1 1 0 1 ".") (w2t "00" 0 9 3 1 1 ".") (w2t "00" 0 1 1 1 -3 "") (w2t "00" 0 0 1 0 -4 "") (w2t "00C000" 1 33 1 0 1 ".")
+      (w2t rfc 12 32 14 0 14 "foo.f.isi.arpa") (w2t rfc 12 40 17 1 15 "foo.f.isi.arpa.") (w2t rfc 18 32 4 0 4 "arpa") (w2t rfc 0 0 10 0 10 "f.isi.arpa")
+      (w2t "00012A0163C000" 1 44 4 0 4 "*.c.") (w2t "0161C000" 0 63 9 0 -13 "") (w2t "0161C000" 0 63 0 1 -1 "") (w2t "00025F5AC000" 1 34 9 0 2 "_z")
+      (max-sizes) (ck "dlen low" (d/dns-text-canonical-check (bytes "a") 0 1 0 1 -1 0) -1) (ck "dlen low wire" (d/dns-text-to-wire-check (bytes "a") 0 1 0 1 -1 0) -1)
+      (ck "dlen big" (d/dns-text-canonical-check (bytes "a") 0 1 0 1 big (fx- big 1)) 1) (ck "max-len" (d/dns-text-canonical-size (bytes "ab") 0 2 0 1) -3)
+      (ck "wire max-len" (d/dns-wire-to-text-size (hex "016100") 0 3 0 0 2 0) -3) (ck "wire hops" (d/dns-wire-to-text-check (chain 2) 0 5 3 33 5 1 9 0) -14)
+      (ck "text max-len" (d/dns-text-to-wire-size (bytes "ab") 0 2 0 1) -3) (ck "check max-len" (d/dns-text-to-wire-check (bytes "ab") 0 2 0 1 9 0) -3))))
+
+;; Longest name through every emitter at exact fit.
+(def- max-sizes () -> i64
+  (let* ((s (long 253)) (w (wire s 0))
+         ((o !u8-vec) (d/dns-wire-to-text-into w 0 255 0 0 255 0 (u8-vec-make 253 170) 0))
+         ((q !u8-vec) (d/dns-wire-to-text-into w 0 255 0 8 255 0 (u8-vec-make 254 170) 0)))
+    (progn
+      (yes "max text" (has-at? o 0 (bytes s) 0)) (yes "max fqdn" (has-at? q 0 (bytes (cat s ".")) 0))
+      (yes "max wire" (has-at? w 0 (wire (cat s ".") 8) 0)) (ck "max size" (d/dns-text-to-wire-size (bytes s) 0 253 0 253) 255))))
+
+;; Compare two texts in both orders, inside larger buffers.
+(def- eqv ((x str) (y str) (f i64) (dot bool) (want bool)) -> i64
+  (let ((a (framed (bytes x) 2 97)) (b (framed (bytes y) 3 46)) (n (len x)) (k (len y)))
+    (progn
+      (yes (cat "equal " x " " y) (equal (d/dns-text-equal? a 2 (fx+ 2 n) b 3 (fx+ 3 k) f 65535 dot) want))
+      (yes (cat "equal " y " " x) (equal (d/dns-text-equal? b 3 (fx+ 3 k) a 2 (fx+ 2 n) f 65535 dot) want)))))
+
+;; Case, trailing dots, root, invalid names and limits.
+(def- equality () -> i64
+  (progn
+    (eqv "Example.COM" "eXAMPLE.com" 0 nil t) (eqv "a.b" "a.b." 0 nil nil) (eqv "a.b" "A.B." 0 t t) (eqv "a.b." "A.B." 0 nil t) (eqv "a.b." "A.B." 8 t t)
+    (eqv "a.b" "a.b." 8 t nil) (eqv "a.b" "a.b" 8 t nil) (eqv "a.b" "a.c" 0 t nil) (eqv "a.b" "a.bc" 0 t nil) (eqv "a.b" "c.b" 0 t nil) (eqv "a.b" "" 0 t nil)
+    (eqv "" "" 55 t nil) (eqv "." "." 1 nil t) (eqv "." "." 0 t nil) (eqv "." "" 1 t nil) (eqv "." ".." 1 t nil) (eqv "a" "." 1 t nil) (eqv "a" "a.." 0 t nil)
+    (eqv "a_b" "a_B" 2 nil t) (eqv "a_b" "a_b" 0 nil nil) (eqv "a_b" (cat "a" (chr 127) "b") 55 t nil) (eqv "a-b" (cat "a" (chr 13) "b") 55 t nil)
+    (eqv "a1" (cat "a" (chr 17)) 55 t nil) (eqv "aZ" (cat "a" (chr 90)) 0 t t) (eqv "zz" "ZZ" 0 t t) (eqv "aa" "AA" 0 t t) (eqv "*.c" "*.C" 4 t t)
+    (eqv "a.9" "a.9" 16 t nil) (eqv "a" "a" 64 t nil) (eqv "-a" "-a" 55 t nil) (eqv "ab" (cat (chr 1) "b") 55 t nil)
+    (yes "equal max" (d/dns-text-equal? (bytes "ab") 0 2 (bytes "AB.") 0 3 0 3 t)) (yes "equal over" (not (d/dns-text-equal? (bytes "ab") 0 2 (bytes "AB.") 0 3 0 2 t)))
+    (yes "equal over 1" (not (d/dns-text-equal? (bytes "ab.") 0 3 (bytes "AB") 0 2 0 2 t)))))
+
+;; The one-byte string `c`.
+(def- chr ((c i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) c)))
+
+;; ============================================================================
+;; 5. Differential digest
+;; ============================================================================
+
+;; Generator state `w`: [0] seed, [1] length, [2] last draw, [3] number of label starts,
+;; [4..19] drawn parameters, bytes from slot 20, label starts from slot 4000.
+;; Draw a value below `n` into `slot`.
+(def- draw ((w !i64-vec) (slot i64) (n i64)) -> !i64-vec
+  (let ((s (fxand (fx+ (fx* (i64-vec-ref w 0) 1103515245) 12345) 2147483647)))
+    (i64-vec-set (i64-vec-set w 0 s) slot (fxmod (fxshr s 12) n))))
+
+;; Append one byte.
+(def- emit ((w !i64-vec) (c i64)) -> !i64-vec
+  (let ((n (i64-vec-ref w 1))) (i64-vec-set (i64-vec-set w (fx+ 20 n) c) 1 (fx+ n 1))))
+
+;; Append a string.
+(def- emits ((w !i64-vec) (s str) (i i64)) -> !i64-vec
+  (if (fx>= i (len s)) w (emits (emit w (byte s i)) s (fx+ i 1))))
+
+;; Append `n` bytes drawn from alphabet `a`.
+(def- chars ((w !i64-vec) (a str) (n i64)) -> !i64-vec
+  (if (fx<= n 0) w
+    (let* (((w1 !i64-vec) (draw w 2 (len a))) (k (i64-vec-ref w1 2))) (chars (emit w1 (byte a k)) a (fx- n 1)))))
+
+;; Length of a label of kind `k`, `r` being one more draw below 60.
+(def- label-len ((k i64) (r i64)) -> i64
+  (case k (0 0) (1 1) (2 6) ((3 4) 2) (5 3) (6 3) (7 (fx+ 61 (fxmod r 4))) (else (fx+ 1 (fxmod r 5)))))
+
+;; Append a label of kind `k` (0..15); 7 is near the 63-byte limit.
+(def- gen-label ((w !i64-vec) (k i64) (n i64)) -> !i64-vec
+  (case k
+    (0 w) (1 (emits w "*" 0)) (2 (emits w "_dmarc" 0)) (3 (emits w "-a" 0)) (4 (emits w "a-" 0)) (5 (emits w "123" 0)) (6 (emits w "COM" 0))
+    (7 (chars w "abz09Z" n)) ((8 9) (chars w "abz09-AZ_" n)) (else (chars w "abz09AZ" n))))
+
+;; Append text labels j..n with dots. In `mode` 1 labels are near 63 bytes, in 2 one byte.
+(def- gen-text ((w !i64-vec) (j i64) (n i64) (mode i64)) -> !i64-vec
+  (if (fx>= j n) w
+    (let* (((a !i64-vec) (draw (if (fx> j 0) (emit w 46) w) 4 16)) (k0 (i64-vec-ref a 4)) ((b !i64-vec) (draw a 5 60)) (r (i64-vec-ref b 5))
+           (k (cond ((fx= mode 0) k0) ((fx= mode 1) 7) (t 10)))
+           (ln (cond ((fx= mode 0) (label-len k r)) ((fx= mode 2) (if (fx= r 0) 2 1)) ((fx= j 3) (fx+ 56 (fxmod r 8))) ((fx< r 50) 63) (t (fx+ 60 (fxmod r 4))))))
+      (gen-text (gen-label b k ln) (fx+ j 1) n mode))))
+
+;; Append a pointer to packet offset `to`.
+(def- gen-ptr ((w !i64-vec) (to i64)) -> !i64-vec (emit (emit w (fx+ 192 (fx/ to 256))) (fxand to 255)))
+
+;; Record the next byte as a label start.
+(def- mark ((w !i64-vec)) -> !i64-vec
+  (let ((k (i64-vec-ref w 3)) (n (i64-vec-ref w 1))) (i64-vec-set (i64-vec-set w (fx+ 4000 k) n) 3 (fx+ k 1))))
+
+;; Append wire labels j..n; most `mode` 1 labels are near 63 bytes.
+(def- gen-labels ((w !i64-vec) (j i64) (n i64) (mode i64)) -> !i64-vec
+  (if (fx>= j n) w
+    (let* (((a !i64-vec) (draw (mark w) 4 15)) (k0 (i64-vec-ref a 4)) ((b !i64-vec) (draw a 5 60)) (r (i64-vec-ref b 5))
+           (k (if (and (fx= mode 1) (fx< r 50)) 7 (fx+ k0 1))) (ln (label-len k r)))
+      (gen-labels (gen-label (emit b ln) k ln) (fx+ j 1) n mode))))
+
+;; Append `n` names: labels, then a root octet, a pointer to some label start, a pointer
+;; anywhere near, or nothing. Slot 6 keeps the start of the last one.
+(def- gen-names ((w !i64-vec) (n i64)) -> !i64-vec
+  (if (fx<= n 0) w
+    (let* ((at0 (i64-vec-ref w 1)) ((a !i64-vec) (draw (i64-vec-set w 6 at0) 7 5)) (nl (i64-vec-ref a 7)) ((b !i64-vec) (draw a 8 5)) (md (i64-vec-ref b 8))
+           ((c !i64-vec) (draw (gen-labels (mark b) 0 nl (if (fx= md 0) 1 0)) 9 12)) (z (i64-vec-ref c 9)) (marks (i64-vec-ref c 3)) (n1 (i64-vec-ref c 1))
+           ((e !i64-vec) (draw c 10 marks)) (tgt (i64-vec-ref e (fx+ 4000 (i64-vec-ref e 10))))
+           ((g !i64-vec) (draw e 11 (fx+ n1 4))) (any (i64-vec-ref g 11)))
+      (gen-names (cond ((fx< z 3) (emit g 0)) ((fx< z 10) (gen-ptr g tgt)) ((fx= z 10) (gen-ptr g any)) (t g)) (fx- n 1)))))
+
+;; Bytes at the edge of some byte class or octet type.
+(def- edges () -> (vec i64)
+  #(0 1 2 9 31 42 45 46 47 48 57 58 63 64 65 90 91 95 96 97 122 123 127 128 191 192 193 255))
+
+;; Sometimes replace one byte, and sometimes cut the input.
+(def- mutate ((w !i64-vec)) -> !i64-vec
+  (let* ((n (i64-vec-ref w 1)) ((g !i64-vec) (dr 18 12 (dr 17 28 (dr 16 (fx+ n 1) (dr 15 5 w)))))
+         (k (i64-vec-ref g 15)) (p (i64-vec-ref g 16)) (v (i64-vec-ref g 17)) (cut (i64-vec-ref g 18)))
+    (patch g (if (and (fx= k 0) (fx< p n)) (fx+ 20 p) 2) (at (edges) v) (if (fx= cut 0) p n))))
+
+;; Store one byte in slot `i` (2 is unused) and the input length.
+(def- patch ((w !i64-vec) (i i64) (v i64) (n i64)) -> !i64-vec (i64-vec-set (i64-vec-set w i v) 1 n))
+
+;; Draw flags, limit, start, sentinel, cursor, room, hop limit, position and variant.
+(def- params ((w !i64-vec)) -> !i64-vec
+  (let ((n (i64-vec-ref w 1)))
+    (dr 18 2 (dr 17 (fx+ n 1) (dr 16 5 (dr 15 (fx+ n 1) (dr 14 6 (dr 13 4 (dr 12 8 (dr 11 (fx+ n 8) (dr 10 8
+      (dr 9 28 (dr 8 4 (dr 7 (fx+ n 2) (dr 5 8 (dr 4 64 w))))))))))))))))
+
+;; `draw` with the state last, for nested calls that run inside out.
+(def- dr ((slot i64) (n i64) (w !i64-vec)) -> !i64-vec (draw w slot n))
+
+;; Generate trial `i`: text when even, else a packet.
+(def- trial ((i i64) (w !i64-vec)) -> !i64-vec
+  (let* (((a !i64-vec) (draw (i64-vec-set (i64-vec-set (i64-vec-set w 0 (fx+ (fx* i 7919) 12345)) 1 0) 3 0) 4 16)) (k (i64-vec-ref a 4))
+         ((b !i64-vec) (draw a 5 5)) (n (i64-vec-ref b 5)))
+    (params (mutate
+      (if (fx= (fxand i 1) 0)
+        (let* (((c !i64-vec) (cond ((fx= k 0) (gen-text b 0 4 1)) ((fx= k 1) (gen-text b 0 (fx+ 124 n) 2)) ((fx= k 2) (gen-text (emits b "*." 0) 0 n 0)) (t (gen-text b 0 (fx+ n 1) 0))))
+               ((e !i64-vec) (draw c 4 3)) (z (i64-vec-ref e 4)))
+          (if (fx= z 0) (emit e 46) e))
+        (gen-names (chars b "0a-" (fx- n 1)) (fx+ 1 (fxand k 3))))))))
+
+;; Mix one value into a 29-bit digest.
+(def- mix ((v i64) (h i64)) -> i64 (fxand (fx+ (fx* h 33) (fx+ v 19)) 536870911))
+
+;; Mix m[i..n).
+(def- mix-vec ((m &i64-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (mix-vec m (fx+ i 1) n (mix (i64-vec-ref m i) h))))
+
+;; Mix b[i..n).
+(def- mix-bytes ((b &u8-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (mix-bytes b (fx+ i 1) n (mix (u8-vec-ref b i) h))))
+
+;; Copy the generated bytes after `st` sentinels.
+(def- input-of ((w &i64-vec) (i i64) (st i64) (o !u8-vec)) -> !u8-vec
+  (if (fx>= i (i64-vec-ref w 1)) o (input-of w (fx+ i 1) st (u8-vec-set o (fx+ st i) (i64-vec-ref w (fx+ 20 i))))))
+
+;; Swap the case of every letter from `i`.
+(def- swap-case ((o !u8-vec) (i i64)) -> !u8-vec
+  (if (fx>= i (u8-vec-len o)) o
+    (let ((c (u8-vec-ref o i))) (swap-case (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))) (u8-vec-set o i (fxxor c 32)) o) (fx+ i 1)))))
+
+;; Second text for the comparison: same, other case, one dot more, one less, one byte changed.
+(def- variant ((w &i64-vec)) -> !u8-vec
+  (let* ((op (i64-vec-ref w 16)) (n (i64-vec-ref w 1)) (p (i64-vec-ref w 17))
+         ((o !u8-vec) (swap-case (input-of w 0 0 (u8-vec-make (if (fx= op 2) (fx+ n 1) n) 46)) (if (fx= op 0) n p))))
+    (cond ((and (fx= op 3) (fx> n 0)) (put-vec (slice-to o (fx- n 1)) 0 (u8-vec-make (fx- n 1) 0) 0))
+          ((and (fx= op 4) (fx< p n)) (u8-vec-set o p (at (edges) (i64-vec-ref w 9))))
+          (t o))))
+
+;; The first `n` bytes of `v`.
+(def- slice-to ((v &u8-vec) (n i64)) -> !u8-vec (clip v 0 n (u8-vec-make n 0)))
+
+;; Copy v[i..n) to `o`.
+(def- clip ((v &u8-vec) (i i64) (n i64) (o !u8-vec)) -> !u8-vec
+  (if (fx>= i n) o (clip v (fx+ i 1) n (u8-vec-set o i (u8-vec-ref v i)))))
+
+;; 1 for true.
+(def- bit ((v bool)) -> i64 (if v 1 0))
+
+;; Digest of every text result for the generated input.
+(def- text-results ((w &i64-vec)) -> i64
+  (let* ((n (i64-vec-ref w 1)) (f (i64-vec-ref w 4)) (ml (if (fx= (i64-vec-ref w 5) 0) (i64-vec-ref w 7) 65535)) (st (i64-vec-ref w 8)) (e (fx+ st n))
+         (b (input-of w 0 st (u8-vec-make (fx+ e 3) (at (edges) (i64-vec-ref w 9))))) (wp (fx- (i64-vec-ref w 10) 1)) (dl (i64-vec-ref w 11))
+         ((m !i64-vec) (d/dns-text-validate-into b st e f ml (i64-vec-make 13 77))) (x (d/dns-text-to-wire-size b st e f ml))
+         ((o !u8-vec) (d/dns-text-to-wire-into b st e f ml (u8-vec-make dl 170) wp)) ((q !u8-vec) (d/dns-text-canonical-into b st e f ml (u8-vec-make dl 170) wp))
+         (v (variant w)) (k (u8-vec-len v)) (ig (fx= (i64-vec-ref w 18) 1))
+         (h (->> (mix-vec m 0 13 0) (mix x) (mix (d/dns-text-canonical-size b st e f ml)) (mix (d/dns-text-to-wire-check b st e f ml dl wp))
+              (mix (d/dns-text-canonical-check b st e f ml dl wp)) (mix-bytes o 0 dl) (mix-bytes q 0 dl)
+              (mix (bit (d/dns-text-equal? b st e v 0 k f ml ig))) (mix (bit (d/dns-text-equal? v 0 k b st e f ml ig))))))
+    (if (fx< x 0) h
+      (let ((z (d/dns-text-to-wire-into b st e f ml (u8-vec-make x 170) 0)))
+        (mix-bytes (d/dns-wire-to-text-into z 0 x 0 f 65535 0 (u8-vec-make 256 170) 1) 0 256 h)))))
+
+;; Digest of every wire result for the generated packet.
+(def- wire-results ((w &i64-vec)) -> i64
+  (let* ((n (i64-vec-ref w 1)) (f (fxor (i64-vec-ref w 4) (cond ((fx= (i64-vec-ref w 13) 0) 0) ((fx< (i64-vec-ref w 14) 3) 32) (t 39)))) (ml (if (fx= (i64-vec-ref w 5) 0) (i64-vec-ref w 7) 65535))
+         (st (i64-vec-ref w 8)) (e (fx+ st n))
+         (pos (fx+ st (if (or (fx= (i64-vec-ref w 14) 0) (fx> (i64-vec-ref w 6) n)) (i64-vec-ref w 15) (i64-vec-ref w 6)))) (mh (if (fx< (i64-vec-ref w 12) 2) (i64-vec-ref w 13) 64))
+         (b (input-of w 0 st (u8-vec-make (fx+ e 3) (at (edges) (i64-vec-ref w 9))))) (wp (fx- (i64-vec-ref w 10) 1)) (dl (i64-vec-ref w 11))
+         ((m !i64-vec) (d/dns-wire-validate-into b st e pos f ml mh (i64-vec-make 13 77))) (x (d/dns-wire-to-text-size b st e pos f ml mh))
+         ((o !u8-vec) (d/dns-wire-to-text-into b st e pos f ml mh (u8-vec-make dl 170) wp))
+         (h (->> (mix-vec m 0 13 0) (mix x) (mix (d/dns-wire-to-text-check b st e pos f ml mh dl wp)) (mix-bytes o 0 dl))))
+    (if (fx< x 0) h
+      (let ((z (d/dns-wire-to-text-into b st e pos f ml mh (u8-vec-make x 170) 0)))
+        (mix-bytes (d/dns-text-to-wire-into z 0 x f 65535 (u8-vec-make 257 170) 1) 0 257 h)))))
+
+;; Digest of trials [i..n).
+(def- trials ((i i64) (n i64) (w !i64-vec) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* (((x !i64-vec) (trial i w)) (r (if (fx= (fxand i 1) 0) (text-results x) (wire-results x)))) (trials (fx+ i 1) n x (mix r h)))))
+
+;; Digest of trials [i..n), also used to bisect a difference from the reference.
+(def digest ((i i64) (n i64)) -> i64 (trials i n (i64-vec-make 5000 0) 0))
+
+;; ============================================================================
+;; 6. Stack, allocation and early-refusal probes
+;; ============================================================================
+
+;; `n` rounds over the longest inputs of every loop, reusing all vectors: 127 labels, 253
+;; bytes of text, 64 pointers. A loop that kept a frame per step would overflow on Wasm32.
+(def- stress ((n i64) (s &u8-vec) (many &u8-vec) (c &u8-vec) (m !i64-vec) (w !u8-vec) (x !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* (((m1 !i64-vec) (d/dns-text-validate-into s 0 253 0 253 m)) (a (i64-vec-ref m1 4)) ((m2 !i64-vec) (d/dns-wire-validate-into many 0 255 0 0 255 0 m1)) (b (i64-vec-ref m2 2))
+           ((m3 !i64-vec) (d/dns-wire-validate-into c 0 129 127 33 129 64 m2)) (g (i64-vec-ref m3 10))
+           ((w1 !u8-vec) (d/dns-text-to-wire-into s 0 253 0 253 w 0)) ((x1 !u8-vec) (d/dns-wire-to-text-into w1 0 255 0 8 255 0 x 0))
+           ((x2 !u8-vec) (d/dns-text-canonical-into x1 0 254 8 254 (u8-vec-set (d/dns-wire-to-text-into many 0 255 0 0 255 0 w1 0) 0 97) 1))
+           (e (bit (d/dns-text-equal? x1 0 254 s 0 253 0 254 t))) (z (u8-vec-ref x2 254)))
+      (stress (fx- n 1) s many c m3 x2 x1 (fx+ acc (fx+ (fx+ (fx+ a b) (fx+ g e)) z))))))
+
+;; Run `stress`; each round adds 255 + 127 + 64 + 1 + 46.
+(def- stack-rounds ((n i64)) -> i64
+  (ck "stress" (stress n (bytes (long 253)) (ones (u8-vec-make 255 0) 0 127) (chain 64) (d/dns-meta-new) (u8-vec-make 255 0) (u8-vec-make 255 0) 0) (fx* n 493)))
+
+;; A vector with status `rc` whose other slots all hold `v`.
+(def- foreign ((rc int) (v int)) -> !i64-vec (i64-vec-set (flood (i64-vec-make 12 0) 1 v) 0 rc))
+
+;; Store `v`, possibly outside 61 bits, in m[i..12).
+(def- flood ((m !i64-vec) (i i64) (v int)) -> !i64-vec
+  (if (fx>= i 12) m (flood (i64-vec-set m i v) (fx+ i 1) v)))
+
+;; Real, short and foreign metadata. Slots behind a good status reach every range check.
+(def- metas () -> (vec i64-vec)
+  (let ((mx 9223372036854775807) (mn -9223372036854775808) (big 1152921504606846976) (s (bytes "*._A.b")) (c (hex "0161C000")))
+    (vec (d/dns-text-validate-into s 0 6 6 6 (d/dns-meta-new)) (d/dns-text-validate-into s 0 6 0 6 (d/dns-meta-new))
+         (d/dns-wire-validate-into c 0 4 0 32 4 64 (d/dns-meta-new)) (i64-vec-make 11 mx) (foreign 0 mx) (foreign 0 mn) (foreign 0 big)
+         (foreign -2 mx) (foreign -2 mn) (foreign -2 big) (foreign mx 0) (foreign mn 0) (foreign big 0))))
+
+;; Accepted and refused texts, one per flag and per kind of failure.
+(def- texts () -> (vec u8-vec)
+  (vec (bytes "Example.com") (bytes "*._a.1.") (bytes ".") (bytes (long 253)) (bytes (long 254)) (bytes "a..b") (bytes "a.-b") (bytes "")))
+
+;; Packets read from offset 1: names, chains, loops and every kind of failure.
+(def- packets () -> (vec u8-vec)
+  (vec (hex "000361426300") (hex "00012A0162C000") (hex "00C000") (put-vec (ones (u8-vec-make 254 0) 0 127) 0 (u8-vec-make 256 0) 1)
+       (hex "000161C001") (hex "0040") (hex "00022D61") (hex "00")))
+
+;; Start of probe round `n`: one round in 16 passes -2^60.
+(def- start-of ((n i64)) -> i64 (if (fx= (fxand n 15) 15) -1152921504606846976 0))
+
+;; Policy of probe round `n`: strict, everything allowed, or an unknown bit.
+(def- flags-of ((n i64)) -> i64 (cond ((fx= (fxand n 31) 16) 64) ((fx= (fxand n 8) 0) 32) (t 39)))
+
+;; One call of scalar export `k`: 0..11 accessors, 12..20 constants, then the rest.
+(def- scalar ((k i64) (n i64) (ms (vec i64-vec)) (ts (vec u8-vec)) (ps (vec u8-vec))) -> i64
+  (let* ((s (at ts (fxand n 7))) (p (at ps (fxand n 7))) (e (u8-vec-len s)) (z (u8-vec-len p)) (f (flags-of n)) (st (start-of n)) (dl (fx* (fxand n 3) 100)) (wp (fx- (fxand (fxshr n 4) 3) 1)))
+    (case k
+      (12 (d/FLAG-NONE)) (13 (d/FLAG-ALLOW-ROOT)) (14 (d/FLAG-ALLOW-UNDERSCORE)) (15 (d/FLAG-ALLOW-WILDCARD)) (16 (d/FLAG-REQUIRE-FQDN))
+      (17 (d/FLAG-FORBID-NUMERIC-TLD)) (18 (d/FLAG-ALLOW-POINTERS)) (19 (d/DNS-MAX-LEN)) (20 (d/DNS-MAX-HOPS)) (21 (len (d/dns-err-msg (fx- 1 (fxand n 15)))))
+      (22 (d/dns-text-to-wire-size s st e f 65535)) (23 (d/dns-text-to-wire-check s st e f 65535 dl wp))
+      (24 (d/dns-wire-to-text-size p st z (if (fx< st 0) st 1) f 65535 64)) (25 (d/dns-wire-to-text-check p st z 1 f 65535 (fxand n 63) dl wp))
+      (26 (d/dns-text-canonical-size s st e f 65535)) (27 (d/dns-text-canonical-check s st e f 65535 dl wp))
+      (28 (bit (d/dns-text-equal? s st e s (if (fx= (fxand n 32) 0) st 0) e f 65535 (fx= (fxand n 1) 0))))
+      (else (slot k (at ms (fxmod n 13)))))))
+
+;; `n` calls of a scalar export.
+(def- spin-scalar ((k i64) (n i64) (ms (vec i64-vec)) (ts (vec u8-vec)) (ps (vec u8-vec)) (acc i64)) -> i64
+  (if (fx<= n 0) acc (spin-scalar k (fx- n 1) ms ts ps (fx+ acc (scalar k n ms ts ps)))))
+
+;; `n` calls of the text (29) or wire (30) validator over one vector.
+(def- spin-meta ((k i64) (n i64) (ts (vec u8-vec)) (ps (vec u8-vec)) (m !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((b (at (if (fx= k 29) ts ps) (fxand n 7))) (e (u8-vec-len b)) (f (flags-of n)) (st (start-of n))
+           ((r !i64-vec) (if (fx= k 29) (d/dns-text-validate-into b st e f 65535 m) (d/dns-wire-validate-into b st e 1 f 65535 (fxand n 63) m)))
+           (rc (i64-vec-ref r 0)))
+      (spin-meta k (fx- n 1) ts ps r (fx+ acc rc)))))
+
+;; `n` calls of emitter 31 (text to wire), 32 (wire to text) or 33 (lowercase text) over one buffer.
+(def- spin-emit ((k i64) (n i64) (ts (vec u8-vec)) (ps (vec u8-vec)) (o !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((b (at (if (fx= k 32) ps ts) (fxand n 7))) (e (u8-vec-len b)) (f (flags-of n)) (st (start-of n)) (wp (fx- (fxand (fxshr n 4) 3) 1))
+           ((r !u8-vec) (case k (31 (d/dns-text-to-wire-into b st e f 65535 o wp)) (32 (d/dns-wire-to-text-into b st e 1 f 65535 (fxand n 63) o wp))
+                          (else (d/dns-text-canonical-into b st e f 65535 o wp))))
+           (c (u8-vec-ref r 0)))
+      (spin-emit k (fx- n 1) ts ps r (fx+ acc c)))))
+
+;; `n` calls of non-allocating export `k` (0..33). The set-up and the result do not depend on
+;; `n`, so the runner requires equal ALLOC_BYTES for 1000 and 9000 rounds.
+(def gc-probe ((k i64) (n i64)) -> i64 (if (fx= (probe k n) 1234567) 1 0))
+
+;; Sum of the results of `n` calls of export `k`.
+(def- probe ((k i64) (n i64)) -> i64
+  (let ((ms (metas)) (ts (texts)) (ps (packets)))
+    (cond ((fx< k 29) (spin-scalar k n ms ts ps 0)) ((fx< k 31) (spin-meta k n ts ps (i64-vec-make 12 0) 0)) (t (spin-emit k n ts ps (u8-vec-make 256 0) 0)))))
+
+;; One round of refusals on 1 MiB inputs that must not read them.
+(def- refuse ((n i64) (big &u8-vec) (m !i64-vec) (o !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((e (u8-vec-len big))
+           ((m1 !i64-vec) (d/dns-text-validate-into big 0 e 63 65535 m)) (a (i64-vec-ref m1 0)) ((m2 !i64-vec) (d/dns-wire-validate-into big 0 e 0 63 65535 64 m1)) (b (i64-vec-ref m2 0))
+           ((m3 !i64-vec) (d/dns-text-validate-into big 0 65535 64 65535 m2)) (c (i64-vec-ref m3 0)) ((m4 !i64-vec) (d/dns-text-validate-into big 0 65535 0 65535 m3)) (g (i64-vec-ref m4 0))
+           ((m5 !i64-vec) (d/dns-wire-validate-into big 0 65535 0 0 65535 65 m4)) (h (i64-vec-ref m5 0))
+           ((o1 !u8-vec) (d/dns-text-to-wire-into big 0 e 63 65535 o 0)) ((o2 !u8-vec) (d/dns-wire-to-text-into big 0 e 0 63 65535 64 o1 0))
+           ((o3 !u8-vec) (d/dns-text-canonical-into big 0 e 63 65535 o2 0)) (z (u8-vec-ref o3 0)) (q (bit (d/dns-text-equal? big 0 e big 0 e 63 65535 t))))
+      (refuse (fx- n 1) big m5 o3 (fx+ acc (fx+ (fx+ (fx+ a b) (fx+ c g)) (fx+ h (fx+ z q))))))))
+
+;; `n` rounds of the four wire functions on a 3-byte name at the start of window `w`. They
+;; must not read the bytes after the name. Each round adds 0 + 1 + 1 + 97.
+(def- after-name ((n i64) (w &u8-vec) (m !i64-vec) (o !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((e (u8-vec-len w)) ((m1 !i64-vec) (d/dns-wire-validate-into w 0 e 0 0 65535 0 m)) (a (i64-vec-ref m1 0))
+           (b (d/dns-wire-to-text-size w 0 e 0 0 65535 0)) (c (d/dns-wire-to-text-check w 0 e 0 0 65535 0 1 0))
+           ((o1 !u8-vec) (d/dns-wire-to-text-into w 0 e 0 0 65535 0 o 0)) (z (u8-vec-ref o1 0)))
+      (after-name (fx- n 1) w m1 o1 (fx+ acc (fx+ (fx+ a b) (fx+ c z)))))))
+
+;; `n` rounds of `refuse` and 32n of `after-name`; the runner compares the time of 0 and many
+;; rounds. With 32 calls a round, one function that reads its window goes over the limit even
+;; when that read is a vector loop.
+(def early-probe ((n i64)) -> str
+  (if (and (fx= (refuse n (u8-vec-make 1048576 97) (d/dns-meta-new) (u8-vec-make 255 0) 0) (fx* n -14))
+           (fx= (after-name (fx* n 32) (put-hex "016100" 0 (u8-vec-make 65535 97) 0) (d/dns-meta-new) (u8-vec-make 1 0) 0) (fx* n 3168)))
+    "DNS_NAME_EARLY_OK" (error "early refusal status")))
+
+;; Run every table, the reference digest, the stack rounds and one round of each probe.
+(def main () -> str
+  (progn
+    (text-errors) (text-accepts) (wire-errors) (pointer-errors) (wire-accepts) (arguments) (emitters) (equality)
+    (stack-rounds 5000) (ck "oracle digest" (digest 0 120000) 265834577) (early-probe 1) (gc-probe 0 13)
+    "DNS_NAME_CHECKED_OK ALL_TESTS_PASSED"))
