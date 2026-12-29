@@ -7,7 +7,7 @@
 ;;; Llama-style Transformer (16-token prefill + 8-step KV-cache decode, FP32/FP16/Q8_0/Q4_G32)
 ;;; through lib/ml/gpu_mods/metal_rt.aln, comparing logits and argmax tokens with a pure-Alien model.
 ;;; Linux: `--device metal` must fail cleanly with ERR_NO_METAL (exit 3), and alien_ml_rt.c must also
-;;; compile in a simulated Darwin environment (__APPLE__, no __linux__, Linux-only headers poisoned). Darwin: links
+;;; compile in a simulated Darwin environment (__APPLE__, no __linux__, no Linux-only header or function). Darwin: links
 ;;; ext/ml/rt_metal_ops.m (-fobjc-arc -framework Metal -framework Foundation), runs the same model
 ;;; on the Metal GPU vs the CPU FP32 reference session (max_abs_err < 1e-3, 100% argmax parity),
 ;;; checks metal_active_handles == 0 and prints simdgroup_matrix GEMM GFLOPS and tok/s.
@@ -21,6 +21,7 @@
 (import ml.math_pure :as m)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rtb)
+(import ml.cabi_harness :as ch)
 (import ml.metal_rt :as mtl)
 (import ml_cpu_pure_helpers :only (check! f64-list-max lsum slice-loop))
 
@@ -144,44 +145,163 @@
     (print "[PASS] clang -fobjc-arc rt_metal_ops.m + alien_ml_rt.c -framework Metal -framework Foundation (-Werror)")
     exe))
 
-;; Header overlay for the Darwin portability check: Linux-only headers #error, Darwin-only ones are stubs.
-(def- darwin-sim-files () -> (list (pair str str))
-  (list (cons "linux/futex.h" "#error \"<linux/futex.h> does not exist on macOS\"\n")
-        (cons "sys/prctl.h" "#error \"<sys/prctl.h> does not exist on macOS\"\n")
-        (cons "sys/auxv.h" "#error \"<sys/auxv.h> does not exist on macOS\"\n")
-        (cons "sys/syscall.h" "#error \"syscall() is deprecated on macOS\"\n")
-        (cons "sys/random.h" "#include <stddef.h>\nint getentropy(void *, size_t);\n")
-        (cons "sys/sysctl.h" "#include <stddef.h>\nint sysctlbyname(const char *, void *, size_t *, void *, size_t);\n")
-        (cons "pre.h" (cat "#define _DEFAULT_SOURCE 1\n#define _XOPEN_SOURCE 700\n#include <features.h>\n"
-                           "#undef __linux__\n#undef __linux\n#undef linux\n#undef __gnu_linux__\n"
-                           "#define __APPLE__ 1\n#define __MACH__ 1\n#include <stddef.h>\n"
-                           "void *memmem(const void *, size_t, const void *, size_t);\n"
-                           "typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info;\n"
-                           "int dladdr(const void *, Dl_info *);\n"
-                           "#ifndef RTLD_DEFAULT\n#define RTLD_DEFAULT ((void *)-2)\n#endif\n"
-                           "#include <fcntl.h>\n#include <sched.h>\n#include <sys/mman.h>\n"
-                           "#pragma GCC poison posix_fallocate sched_getaffinity sched_setaffinity memfd_create\n"))))
+;; Compiler flags for macOS's view of the C library: no Linux, and only the functions of POSIX and BSD. <features.h> comes
+;; first, so a later _GNU_SOURCE has no effect.
+(def- darwin-flags () -> (list str)
+  (list "-U__linux__" "-U__linux" "-Ulinux" "-U__gnu_linux__" "-D__APPLE__=1" "-D__MACH__=1" "-D_DEFAULT_SOURCE=1"
+        "-D_XOPEN_SOURCE=700" "-DRTLD_DEFAULT=((void*)-2)" "-include" "features.h" "-include" "stddef.h"))
 
-;; Writes the overlay files under root.
-(def- write-sim-files! ((root str) (fs (list (pair str str)))) -> bool !fs
-  (if (null fs)
-    t
-    (let* ((p (sh/path-join root (car (car fs))))
-           (_d (sh/mkdir-p (sh/dirname p)))
-           (_w (write-file p (cdr (car fs)))))
-      (write-sim-files! root (cdr fs)))))
+;; Directories of headers that only Linux has. The C library includes some of them itself, so only the runtime may not.
+(def- linux-directories () -> (list str) (list "/linux/" "/asm/" "/asm-generic/"))
+;; Headers that macOS doesn't have, wherever they are included.
+(def- linux-headers () -> (list str)
+  (list "/sys/prctl.h" "/sys/auxv.h" "/sys/syscall.h" "/sys/epoll.h" "/sys/eventfd.h" "/sys/timerfd.h" "/sys/signalfd.h"
+        "/sys/inotify.h" "/sys/fanotify.h" "/sys/sendfile.h"))
+;; Functions and flags that macOS doesn't have, or that take other arguments there, as sendfile does.
+(def- linux-functions () -> (list str)
+  (list "posix_fallocate" "posix_fadvise" "sched_getaffinity" "sched_setaffinity" "memfd_create" "getrandom" "GRND_NONBLOCK"
+        "GRND_RANDOM" "syscall" "clock_nanosleep" "timerfd_create" "timerfd_settime" "timerfd_gettime" "inotify_init"
+        "inotify_init1" "inotify_add_watch" "inotify_rm_watch" "epoll_create" "epoll_create1" "epoll_ctl" "epoll_wait"
+        "epoll_pwait" "eventfd" "signalfd" "fanotify_init" "sendfile" "prctl" "getauxval" "accept4" "pipe2" "mremap" "gettid"
+        "splice"))
+
+;; Splits C text into its file-scope declarations, each up to a semicolon outside braces.
+(def- c-declarations ((text str) (from i64) (i i64) (depth i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len text))
+    (reverse acc)
+    (let ((c (byte text i)))
+      (if (and (fx= c 59) (fx= depth 0))
+        (c-declarations text (fx+ i 1) (fx+ i 1) 0 (cons (sub text from (fx+ i 1)) acc))
+        (c-declarations text from (fx+ i 1) (cond ((fx= c 123) (fx+ depth 1)) ((fx= c 125) (fx- depth 1)) (t depth)) acc)))))
+
+;; True for a byte of a C identifier.
+(def- word-byte? ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+;; End of the string or character literal that starts at i.
+(def- literal-end ((s str) (quote-byte i64) (i i64)) -> i64
+  (cond ((fx>= i (len s)) i)
+        ((fx= (byte s i) 92) (literal-end s quote-byte (fx+ i 2)))
+        ((fx= (byte s i) quote-byte) (fx+ i 1))
+        (t (literal-end s quote-byte (fx+ i 1)))))
+;; End of the identifier or number at i.
+(def- word-end ((s str) (i i64)) -> i64 (if (and (fx< i (len s)) (word-byte? (byte s i))) (word-end s (fx+ i 1)) i))
+;; First identifier of names in the C text s from i on, outside literals, or nil.
+(def- find-word ((s str) (i i64) (names (list str))) -> (? str)
+  (if (fx>= i (len s))
+    nil
+    (let ((c (byte s i)))
+      (cond
+        ((or (fx= c 34) (fx= c 39)) (find-word s (literal-end s c (fx+ i 1)) names))
+        ((word-byte? c)
+         (let* ((e (word-end s i)) (hit (member (sub s i e) names)))
+           (if (null hit) (find-word s e names) (str (car hit)))))
+        (t (find-word s (fx+ i 1) names))))))
+
+;; First of the declarations ds that name mentions. A missing one is an error.
+(def- declaration-of ((ds (list str)) (name str)) -> str
+  (cond ((null ds) (error (cat "the C library declares no " name)))
+        ((null (find-word (car ds) 0 (list name))) (declaration-of (cdr ds) name))
+        (t (s/trim (car ds)))))
+
+;; Reads the preprocessor output of the C file source, with its line markers, macros and #include lines, up to the first use of
+;; something that macOS doesn't have: a header in linux-headers, or outside the system's own headers a header in linux-directories
+;; or a name in linux-functions. The headers in the directory root are macOS's. own counts the lines of code of source so far:
+;; without any, nothing was checked. Returns what is wrong, or nil.
+(def- linux-only-use ((lines (list str)) (root str) (source str) (file str) (system bool) (own i64)) -> (? str)
+  (if (null lines)
+    (if (fx> own 0) nil (cat "no code of " source))
+    (let ((ln (car lines)))
+      (cond
+        ((s/starts-with ln "# ")
+         (let* ((parts (s/split-str ln "\"")) (path (if (fx= (length parts) 3) (nth 1 parts) file)))
+           (if (and (not (s/starts-with path root)) (ends-with-any? path (cons "/sys/random.h" (linux-headers))))
+             (cat "<" path ">")
+             (linux-only-use (cdr lines) root source path
+                             (s/contains (cat (nth (fx- (length parts) 1) parts) " ") " 3 ") own))))
+        (system (linux-only-use (cdr lines) root source file system own))
+        ((and (s/starts-with ln "#in") (contains-any? (included-path ln) (linux-directories))) (cat ln " in " file))
+        (t (let ((hit (find-word ln 0 (linux-functions)))
+                 (code (and (equal file source) (fx> (len (s/trim ln)) 0) (not (s/starts-with ln "#")))))
+             (if (null hit)
+               (linux-only-use (cdr lines) root source file system (if code (fx+ own 1) own))
+               (cat (str hit) " in " file ": " ln))))))))
+;; Path that an #include line names, after a "/".
+(def- included-path ((ln str)) -> str
+  (cat "/" (nth 1 (s/split-str (s/replace-all (s/replace-all ln "<" "\"") ">" "\"") "\""))))
+;; True when path ends with one of the names.
+(def- ends-with-any? ((path str) (names (list str))) -> bool
+  (and (not (null names)) (or (s/ends-with path (car names)) (ends-with-any? path (cdr names)))))
+;; True when path contains one of the names.
+(def- contains-any? ((path str) (names (list str))) -> bool
+  (and (not (null names)) (or (s/contains path (car names)) (contains-any? path (cdr names)))))
+
+;; What is wrong with a C file in macOS's view, or nil: args are the compiler and its flags, source is the file, or "-" for text.
+(def- scan ((timer str) (root str) (args (list str)) (source str) (text str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (append (list timer "300") (append args (list "-std=c11" "-E" "-dD" "-dI" source))) text)))
+    (if (fx= (at r 0) 0)
+      (linux-only-use (s/split-lines (at r 1)) root (if (equal source "-") "<stdin>" source) "" t 0)
+      (cat "preprocessor: " (at r 2)))))
+
+;; Checks that scan refuses text, and says name in the reason.
+(def- refuses! ((timer str) (root str) (args (list str)) (name str) (text str)) -> bool !exec
+  (let ((r (scan timer root args "-" text)))
+    (check! (cat "Darwin portability: the scan refuses " name ": " (str r)) (and (not (null r)) (s/contains (str r) name)))))
+;; Checks that scan refuses every header of names. <limits.h> includes <linux/limits.h> first, which must not hide it.
+(def- refuses-headers! ((timer str) (root str) (args (list str)) (names (list str))) -> bool !exec
+  (or (null names)
+      (progn (refuses! timer root args (car names) (cat "#include <limits.h>\n#include <" (car names) ">\nint x;\n"))
+             (refuses-headers! timer root args (cdr names)))))
+;; Checks that scan refuses every function or flag of names, where the headers that macOS has too were included.
+(def- refuses-functions! ((timer str) (root str) (args (list str)) (names (list str))) -> bool !exec
+  (or (null names)
+      (progn (refuses! timer root args (car names)
+                       (cat "#include <sys/random.h>\n#include <time.h>\n#include <unistd.h>\nlong f(void) { return (long)"
+                            (car names) "; }\n"))
+             (refuses-functions! timer root args (cdr names)))))
+;; Checks scan itself on small C files: it accepts code for macOS and refuses everything that only Linux has, and no code at all.
+(def- check-scan! ((timer str) (root str) (args (list str))) -> bool !exec
+  (let ((r (scan timer root args "-"
+                 (cat "#include <limits.h>\n#include <errno.h>\n#include <sys/random.h>\n"
+                      "int f(void *p) { return getentropy(p, 8); }\n"))))
+    (check! (cat "Darwin portability: the scan accepts code for macOS: " (str r)) (null r)))
+  (refuses! timer root args "no code of" "")
+  (refuses! timer root args "no code of" "#include <limits.h>\n")
+  (refuses-headers! timer root args
+                    (append (list "linux/futex.h" "linux/mman.h" "linux/limits.h" "linux/errno.h" "asm/unistd.h")
+                            (map-f (lambda ((h any)) -> any (sub h 1 (len h))) (linux-headers))))
+  (refuses-functions! timer root args (linux-functions)))
+
+;; Writes the declarations that macOS has and this view of glibc lacks: <sys/sysctl.h>, a <sys/random.h> without Linux's
+;; getrandom, and in extra.h the GNU functions that macOS has too, as glibc itself declares them.
+(def- write-darwin-headers! ((clang str) (timer str) (root str)) -> bool (!fs !exec)
+  (sh/mkdir-p (sh/path-join root "sys"))
+  (checked! timer "60" (list "build/alien" "--lib" "--target" (ch/host-target) "--file" "tests/ml/cpu/darwin_view/sysctl.aln"
+                             "--out-obj" (sh/path-join root "sysctl.o") "--emit-header" (sh/path-join root "sys/sysctl.h")))
+  (checked! timer "60" (list "build/alien" "--target" (ch/host-target) "--file" "tests/ml/cpu/darwin_view/random.als"
+                             "--out-obj" (sh/path-join root "random.o") "--emit-header" (sh/path-join root "sys/random.h")))
+  (let ((ds (c-declarations (checked! timer "60" (list clang "-E" "-P" "-D_GNU_SOURCE" "-include" "dlfcn.h" "-include" "string.h"
+                                                       "-x" "c" "/dev/null")) 0 0 0 nil)))
+    (write-file (sh/path-join root "extra.h")
+                (cat (declaration-of ds "Dl_info") "\n" (declaration-of ds "dladdr") "\n" (declaration-of ds "memmem") "\n"))
+    t))
 
 ;; Regression for the live macOS build break (unconditional <linux/futex.h>): on a glibc host, compiles the
-;; daemon with __linux__ undefined, __APPLE__ defined, no GNU extensions and Linux-only headers poisoned.
+;; daemon with __linux__ undefined, __APPLE__ defined and no GNU extensions, and refuses every Linux-only header and function.
 (def- check-darwin-portability! ((dir str) (timer str)) -> bool (!io !fs !exec)
   (let ((clang (sh/which "clang")))
     (if (or (null clang) (not (sh/file-p "/usr/include/features.h")))
       (print "[SKIP] Darwin portability compile: clang or glibc headers not found")
-      (let ((root (sh/path-join dir "darwin_sim")))
-        (write-sim-files! root (darwin-sim-files))
-        (checked! timer "300" (append (list (str clang) "-O2" "-fsyntax-only" "-I" root "-include" (sh/path-join root "pre.h"))
-                                      (strict-flags) (append (rtb/cpu-leaf-defs) (list "ext/ml/alien_ml_rt.c"))))
-        (print "[PASS] Darwin portability: alien_ml_rt.c compiles with __APPLE__, no __linux__, no Linux headers (-Werror)")))
+      (let* ((root (sh/path-join dir "darwin_view"))
+             (_h (write-darwin-headers! (str clang) timer root))
+             (view (append (darwin-flags) (list "-I" root "-include" (sh/path-join root "extra.h"))))
+             (source (append (rtb/cpu-leaf-defs) (list "ext/ml/alien_ml_rt.c")))
+             (use (scan timer root (append (list (str clang) "-O2") (append view (rtb/cpu-leaf-defs))) "ext/ml/alien_ml_rt.c" "")))
+        (check-scan! timer root (append (list (str clang) "-x" "c") view))
+        (if (null use) nil (error (cat "Darwin portability: the scan of the runtime found " (str use))))
+        (checked! timer "300" (append (list (str clang) "-O2" "-fsyntax-only") (append view (append (strict-flags) source))))
+        (print "[PASS] Darwin portability: alien_ml_rt.c compiles with __APPLE__, no __linux__, no Linux headers (-Werror)")
+        (print "[PASS] Darwin portability: the scan refuses every planted Linux header, function and flag, and an empty file")))
     t))
 
 ;; On non-Apple hosts every spelling of the Metal device must exit 3 with ERR_NO_METAL before any session exists.

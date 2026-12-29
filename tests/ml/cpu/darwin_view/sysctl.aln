@@ -1,0 +1,6 @@
+;;; tests/ml/cpu/darwin_view/sysctl.aln -- The one function of macOS's <sys/sysctl.h> that the ML runtime calls.
+;;; m13_metal_ml_rt_test.aln has the compiler write its C declaration, because glibc has no such header. Nothing links it.
+
+(export-c "sysctlbyname" by-name ((name c-str) (old c-ptr) (old_size c-ptr) (fresh c-ptr) (fresh_size u64)) -> i32)
+;; Stands for the function.
+(def by-name ((name str) (old int) (old-size int) (fresh int) (fresh-size int)) -> int -1)

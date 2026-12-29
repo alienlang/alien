@@ -18,7 +18,7 @@
 ;;;   6. Fused LM probe with controlled logits (v % 32 = 23 masked tail, 1T & 8T): all-negative rows with ties,
 ;;;      NaN / +Inf / -Inf rows (status=2), and finite logits whose sum overflows just past the certified guard.
 ;;;   7. Fused worker logits themselves, captured per step from the fast path's freed workspace by a poisoning
-;;;      allocator shim (LD_PRELOAD): exact PLAN_RUN bits, and no byte written past column v.
+;;;      allocator (trace_alloc/trace_alloc.als, LD_PRELOAD): exact PLAN_RUN bits, and no byte written past column v.
 ;;;
 ;;; Run from repo root:
 ;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml --file tests/ml/cpu/m18_qdecode_bf16_fast_test.aln --run main
@@ -82,67 +82,17 @@
          (_c (sh/exec-cmd (list "/bin/chmod" "+x" p) "")))
     p))
 
-;; C allocator shim: fills every 64-byte-aligned block with 'Z' and writes it to $M18_TRACE when it is freed. The BF16
-;; fast path frees exactly one such block per call, its workspace, so the file then holds the worker's own logits.
-(def- trace-shim-src () -> str
-  (string-join
-    (list
-      "#define _GNU_SOURCE"
-      "#include <dlfcn.h>"
-      "#include <fcntl.h>"
-      "#include <pthread.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#include <unistd.h>"
-      "static struct { void *p; size_t n; } blk[4096];"
-      "static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;"
-      "/* Moves the entry for pointer from to (to, n), returning its previous size (0 when absent). */"
-      "static size_t swap_blk(void *from, void *to, size_t n) {"
-      "    size_t old = 0;"
-      "    pthread_mutex_lock(&mu);"
-      "    for (int i = 0; i < 4096; ++i) {"
-      "        if (blk[i].p != from) continue;"
-      "        old = blk[i].n; blk[i].p = to; blk[i].n = n;"
-      "        break;"
-      "    }"
-      "    pthread_mutex_unlock(&mu);"
-      "    return old;"
-      "}"
-      "int posix_memalign(void **out, size_t al, size_t n) {"
-      "    static int (*real)(void **, size_t, size_t);"
-      "    if (!real) real = (int (*)(void **, size_t, size_t))dlsym(RTLD_NEXT, \"posix_memalign\");"
-      "    int rc = real(out, al, n);"
-      "    if (rc == 0 && al == 64) { memset(*out, 'Z', n); (void)swap_blk(NULL, *out, n); }"
-      "    return rc;"
-      "}"
-      "void free(void *p) {"
-      "    static void (*real)(void *);"
-      "    if (!real) real = (void (*)(void *))dlsym(RTLD_NEXT, \"free\");"
-      "    size_t n = p ? swap_blk(p, NULL, 0) : 0;"
-      "    const char *path = n ? getenv(\"M18_TRACE\") : NULL;"
-      "    int fd = path ? open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600) : -1;"
-      "    for (size_t o = 0; fd >= 0 && o < n;) {"
-      "        ssize_t w = write(fd, (const char *)p + o, n - o);"
-      "        if (w <= 0) break;"
-      "        o += (size_t)w;"
-      "    }"
-      "    if (fd >= 0) close(fd);"
-      "    real(p);"
-      "}")
-    "\n"))
-
-;; Compiles the allocator shim into dir, returning its path, or nil when no C compiler is on PATH.
-(def- build-trace-shim! ((dir str)) -> (? str) (!fs !fs-ro !exec)
-  (let ((cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang"))))
-    (if (not (stringp cc))
+;; Builds the poisoning allocator (trace_alloc/trace_alloc.als) in dir and returns its path, or nil when no C compiler or no
+;; objcopy is on PATH. The BF16 fast path frees one traced block per call, its workspace.
+(def- build-trace-alloc! ((dir str)) -> (? str) (!fs-ro !exec)
+  (let ((cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang")))
+        (objcopy (or (sh/which "objcopy") (sh/which "llvm-objcopy"))))
+    (if (not (and (stringp cc) (stringp objcopy)))
       nil
-      (let* ((src (sh/path-join dir "trace_shim.c"))
-             (so (sh/path-join dir "trace_shim.so"))
-             (_w (write-file src (cat (trace-shim-src) "\n")))
-             (r (sh/exec-cmd (list (str cc) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fno-builtin" "-shared"
-                                   "-fPIC" src "-o" so "-ldl" "-pthread") "")))
-        (assert-true (cat "trace shim build: " (at r 2)) (fx= (at r 0) 0))
-        so))))
+      (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
+                                  "tests/ml/cpu/trace_alloc/build_trace_alloc.aln" (str cc) (str objcopy) dir) "")))
+        (assert-true (cat "trace allocator build: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+        (sh/path-join dir "trace_alloc.so")))))
 
 ;; Returns (n k) for a 2D Llama projection in fp-handles, optionally including tied/untied lm_head.
 (def- pack-shape ((cfg mdl/InferModelConfig) (key str) (pack-lm bool)) -> (? (list i64))
@@ -487,10 +437,10 @@
 ;; multi-worker shapes with masked vocab tails and both tied and untied heads. An ASan daemon brings its own allocator,
 ;; which the shim cannot interpose, so only that build skips the capture.
 (def- check-fused-logits! ((scr str) (rt-bin str) (sess-s rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let ((shim (build-trace-shim! scr))
+  (let ((shim (build-trace-alloc! scr))
         (asan (fx= (at (sh/exec-cmd (list "grep" "-q" "-a" "__asan_init" rt-bin) "") 0) 0)))
     (cond
-      ((null shim) (print "[SKIP] m18_qdecode_bf16_fast_test fused logit capture: C compiler not found"))
+      ((null shim) (print "[SKIP] m18_qdecode_bf16_fast_test fused logit capture: C compiler or objcopy not found"))
       (asan (print "[SKIP] m18_qdecode_bf16_fast_test fused logit capture: ASan daemon allocator"))
       (t (let* ((trace (sh/path-join scr "ws.bin"))
                 (w (make-wrap! scr "rt_trace8.sh" rt-bin 8

@@ -1,0 +1,162 @@
+;;; tests/ml/recsys_perf/sequence/bar_scalar/bar_driver.aln -- Runs the 2D bar kernel, y = silu(x + bias) + res, on tensors
+;;; that start 2 bytes after a 16-byte boundary, which sends it to its 64-bit scalar loop. Compares every output with f64 and
+;;; checks that nothing next to the output changed.
+;;;
+;;;   bar_driver PTX KERNEL IS_F16 [LIBRARY]
+;;;
+;;; LIBRARY is the CUDA library, libcuda.so.1 of the loader's search path when it is not given.
+;;; Status: 0 pass, 2 usage, 3 no LIBRARY, 4 device, 5 context, 6 no PTX file, 7 kernel, 8 allocation, 9 upload, 10 launch,
+;;; 11 download, 12 error too large, 13 output not finite, 14 write outside the output, 15 free.
+
+(import w26_pure_drivers.native_mem :only (alloc release-all! stoh! ldh ldi ldp stoi! sto! f32r le))
+(import ml.bin_codec :only (bits-to-f16 bits-to-bf16))
+
+(extern-c c-dlopen "dlopen" ((name c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-sinf "sinf" ((x f32)) -> f32)
+(extern-c c-cosf "cosf" ((x f32)) -> f32)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+
+;; Shape of the output, its elements, and the elements of each device block: 8 more than the data.
+(def- rows () -> i64 40)
+(def- cols () -> i64 256)
+(def- count () -> i64 (fx* (rows) (cols)))
+(def- padded () -> i64 (fx+ (count) 8))
+
+;; Function name of the driver library.
+(def- entry ((cu int) (name str)) -> int !ffi
+  (let ((p (c-dlsym cu name))) (if (= p 0) (error (cat "bar_driver: libcuda has no " name)) p)))
+
+;; A block of n bytes 0xa5, so that a value which a call forgets to store is neither zero nor a sentinel.
+(def- unwritten ((n i64)) -> int !ffi (c-memset (alloc n) 165 n))
+
+;; The exit status code when a CUDA call failed, otherwise nil.
+(def- failed ((code i64) (status i64)) -> (? i64) (if (fx= status 0) nil code))
+
+;; A finite float as 16 bits, rounded toward zero. f16 has no subnormals here: they become a zero.
+(def- encode ((f16 bool) (x f64)) -> i64
+  (let* ((u (f64->f32-bits x)) (sign (fxand (fxshr u 16) 32768)) (e (fx- (fxand (fxshr u 23) 255) 112)))
+    (cond ((not f16) (fxshr u 16)) ((fx<= e 0) sign) ((fx>= e 31) (fx+ sign 31744))
+          (t (fx+ sign (fx+ (fxshl e 10) (fxand (fxshr u 13) 1023)))))))
+;; Element i of the 16-bit tensor at p.
+(def- elem ((f16 bool) (p int) (i i64)) -> f64 !ffi
+  (let ((h (ldh p (fx* 2 i)))) (if f16 (bits-to-f16 h) (bits-to-bf16 h))))
+
+;; The C library's sine and cosine of a float.
+(def- sine ((x f64)) -> f64 !ffi (c-sinf x))
+(def- cosine ((x f64)) -> f64 !ffi (c-cosf x))
+;; Stores f(k step) scale for k from i to n - 1, computed in f32, and returns p.
+(def- wave! ((f16 bool) (p int) (f (fn (f64) f64 !ffi)) (step f64) (scale f64) (i i64) (n i64)) -> int !ffi
+  (if (fx>= i n) p
+    (let ((x (f (f32r (f64* (f64 i) (f32r step))))))
+      (stoh! p (fx* 2 i) (encode f16 (f32r (f64* x (f32r scale)))))
+      (wave! f16 p f step scale (fx+ i 1) n))))
+;; Stores v in elements i to n - 1 and returns p.
+(def- fill! ((p int) (v i64) (i i64) (n i64)) -> int !ffi
+  (if (fx>= i n) p (progn (stoh! p (fx* 2 i) v) (fill! p v (fx+ i 1) n))))
+
+;; First of the elements i to n - 1 that is not v, or -1.
+(def- first-other ((p int) (v i64) (i i64) (n i64)) -> i64 !ffi
+  (cond ((fx>= i n) -1) ((fx= (ldh p (fx* 2 i)) v) (first-other p v (fx+ i 1) n)) (t i)))
+
+;; The tensors on the host: inputs x, res and bias, and the whole output block y, whose data starts at element 1.
+(struct Host (x int) (res int) (bias int) (y int))
+
+;; Largest error of outputs i and up, or the infinity when one of them is not finite.
+(def- max-error ((f16 bool) (h Host) (i i64) (worst f64)) -> f64 (!io !ffi)
+  (if (fx>= i (count)) worst
+    (let* ((y (elem f16 (Host-y h) (fx+ i 1))) (v (f64+ (elem f16 (Host-x h) i) (elem f16 (Host-bias h) (fxmod i (cols)))))
+           (e (f64- y (f64+ (f64/ v (f64+ 1.0 (c-exp (f64- 0.0 v)))) (elem f16 (Host-res h) i))))
+           (size (if (f64< e 0.0) (f64- 0.0 e) e)))
+      (if (f64= (f64- y y) 0.0) (max-error f16 h (fx+ i 1) (if (le size worst) worst size))
+        (progn (print-err (cat "bar_driver: output " (str i) " is not finite")) (f64/ 1.0 0.0))))))
+
+;; Exit status of a finished run. Every element of the output block except the data must still be guard.
+(def- verdict ((f16 bool) (h Host) (guard i64)) -> i64 (!io !ffi)
+  (let ((y (Host-y h)) (after (first-other (Host-y h) guard (fx+ (count) 1) (padded))))
+    (if (or (not (fx= (ldh y 0) guard)) (fx>= after 0))
+      (progn (print-err (cat "bar_driver: write outside the output, at element " (str (if (fx< after 0) 0 after)))) 14)
+      (let ((e (max-error f16 h 0 0.0)))
+        (cond ((f64= e (f64/ 1.0 0.0)) 13)
+              ((le e (if f16 3.0e-3 2.0e-2)) 0)
+              (t (print-err (cat "bar_driver: error " (str e))) 12))))))
+
+;; Initializes CUDA, makes a context on device 0 and gets kernel name of the PTX file. Stores the kernel at fn. Returns nil,
+;; or the exit status of the step that failed.
+(def- open-kernel! ((cu int) (ptx str) (name str) (fn int)) -> (? i64) (!ffi !fs-ro)
+  (let* ((dev (unwritten 4)) (ctx (unwritten 8)) (module (unwritten 8))
+         (code (or (failed 4 (call-c-fn (c-fn (u32) -> i32) (entry cu "cuInit") 0))
+                   (failed 4 (call-c-fn (c-fn (c-ptr i32) -> i32) (entry cu "cuDeviceGet") dev 0))
+                   (failed 5 (call-c-fn (c-fn (c-ptr u32 i32) -> i32) (entry cu "cuCtxCreate_v2") ctx 0 (ldi dev 0)))
+                   (if (null (sys-stat ptx)) 6 nil)
+                   (failed 7 (call-c-fn (c-fn (c-ptr c-str) -> i32) (entry cu "cuModuleLoadData") module (read-file ptx)))
+                   (failed 7 (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (entry cu "cuModuleGetFunction")
+                                        fn (ldp module 0) name)))))
+    (release-all! (list dev ctx module))
+    code))
+
+;; Allocates a device block for each element count of ns and stores the addresses at out + off and up.
+(def- alloc-blocks! ((cu int) (out int) (off i64) (ns (list i64))) -> (? i64) !ffi
+  (if (null ns) nil
+    (or (failed 8 (call-c-fn (c-fn (c-ptr u64) -> i32) (entry cu "cuMemAlloc_v2") (+ out off) (fx* 2 (car ns))))
+        (alloc-blocks! cu out (fx+ off 8) (cdr ns)))))
+;; Uploads n elements to device address d.
+(def- upload ((cu int) (d int) (p int) (n i64)) -> (? i64) !ffi
+  (failed 9 (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (entry cu "cuMemcpyHtoD_v2") d p (fx* 2 n))))
+;; Frees the n device blocks whose addresses are at p.
+(def- free-blocks! ((cu int) (p int) (n i64)) -> (? i64) !ffi
+  (if (fx= n 0) nil
+    (or (failed 15 (call-c-fn (c-fn (u64) -> i32) (entry cu "cuMemFree_v2") (ldp p 0))) (free-blocks! cu (+ p 8) (fx- n 1)))))
+
+;; Launches fn on 2 x 3 blocks of 256 threads. args holds the addresses of x, res, bias and y, then the length of all but
+;; bias, that of bias, and the shape. ps gets the address of each parameter: address and length of every tensor, then the shape.
+(def- launch ((cu int) (fn int) (args int) (ps int)) -> (? i64) !ffi
+  (store-params! ps 0 (list args (+ args 32) (+ args 8) (+ args 32) (+ args 16) (+ args 40) (+ args 24) (+ args 32)
+                            (+ args 48) (+ args 52)))
+  (or (failed 10 (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (entry cu "cuLaunchKernel")
+                            fn 2 3 1 256 1 1 0 0 ps 0))
+      (failed 10 (call-c-fn (c-fn () -> i32) (entry cu "cuCtxSynchronize")))))
+;; Stores parameter addresses from p + off on.
+(def- store-params! ((p int) (off i64) (xs (list int))) -> int !ffi
+  (if (null xs) p (progn (ffi-write-ptr p off (car xs)) (store-params! p (fx+ off 8) (cdr xs)))))
+
+;; Runs the kernel on the tensors of h, of which y holds only guard. The download goes to another block, which becomes y.
+(def- run-kernel! ((cu int) (fn int) (f16 bool) (h Host) (guard i64)) -> i64 (!io !ffi)
+  (let* ((base (unwritten 32)) (args (unwritten 56)) (ps (unwritten 80)) (y (unwritten (fx* 2 (padded)))) (n (count))
+         (code (or (alloc-blocks! cu base 0 (list (padded) (padded) (fx+ (cols) 8) (padded)))
+                   (progn (shift! base args 0) (sto! args 32 n) (sto! args 40 (cols)) (stoi! args 48 (rows))
+                          (stoi! args 52 (cols)) nil)
+                   (upload cu (ldp args 0) (Host-x h) n) (upload cu (ldp args 8) (Host-res h) n)
+                   (upload cu (ldp args 16) (Host-bias h) (cols)) (upload cu (ldp base 24) (Host-y h) (padded))
+                   (launch cu fn args ps)
+                   (failed 11 (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (entry cu "cuMemcpyDtoH_v2")
+                                         y (ldp base 24) (fx* 2 (padded))))
+                   (let* ((v (verdict f16 (Host-with-y h y) guard)) (freed (if (fx> v 12) nil (free-blocks! cu base 4))))
+                     (if (fx= v 0) freed v)))))
+    (release-all! (list base args ps y))
+    (or code 0)))
+;; Stores the four addresses at base, 2 bytes further each, at args.
+(def- shift! ((base int) (args int) (i i64)) -> int !ffi
+  (if (fx= i 32) args (progn (sto! args i (+ (ldp base i) 2)) (shift! base args (fx+ i 8)))))
+
+;; Makes the tensors and runs the kernel fn.
+(def- run! ((cu int) (fn int) (f16 bool)) -> i64 (!io !ffi)
+  (let* ((n (count)) (guard (encode f16 -999.0))
+         (h (make-Host (wave! f16 (alloc (fx* 2 n)) sine 0.013 1.5 0 n) (wave! f16 (alloc (fx* 2 n)) cosine 0.019 0.8 0 n)
+                       (wave! f16 (alloc (fx* 2 (cols))) sine 0.07 0.4 0 (cols))
+                       (fill! (alloc (fx* 2 (padded))) guard 0 (padded))))
+         (code (run-kernel! cu fn f16 h guard)))
+    (release-all! (list (Host-x h) (Host-res h) (Host-bias h) (Host-y h)))
+    code))
+
+;; Runs one kernel and returns the exit status.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let ((av (sys-argv)))
+    (if (fx< (length av) 4) 2
+      (let ((cu (c-dlopen (if (fx> (length av) 4) (nth 4 av) "libcuda.so.1") 2)))
+        (if (= cu 0) 3
+          (let* ((fn (unwritten 8))
+                 (code (or (open-kernel! cu (nth 1 av) (nth 2 av) fn) (run! cu (ldp fn 0) (equal (nth 3 av) "1")))))
+            (release-all! (list fn))
+            code))))))

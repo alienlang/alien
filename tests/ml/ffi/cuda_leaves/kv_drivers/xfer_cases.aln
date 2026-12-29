@@ -1,0 +1,180 @@
+;;; tests/ml/ffi/cuda_leaves/kv_drivers/xfer_cases.aln -- The 18 kv_as_kvx_* leaves: sizes and copy tables of a KV cache
+;;; transfer, its launch, header and footer, and the checks and states of its requests.
+
+(module kv_drivers.xfer_cases
+  (import kv_drivers.quant_cases :only (plan-start))
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w51_pure_drivers.leaf_calls)
+  (export check-xfer)
+
+  (leaves "kv_as_kvx_"
+    (stage-align i) (parse-timeout i b) (check-peer i i i) (geom b b b) (build-tables b b b b b) (launch-plan b b)
+    (check-hdr b i i i i i i i i) (check-ftr b i i) (make-hdr i i i i i i i b) (make-ftr i i i b)
+    (apply-step-plan i i i i i i) (mode-plan b i i) (pipe-plan b b b)
+    (group-work-state i i i i i i i i) (handoff-slot i i) (rpc-prep i i i i i i i b) (dispatch-plan b i i i i i))
+  (leaves "kv_as_" (kvx-classify-verb b i))
+
+  ;; Sizes of a transfer.
+  (def- sizes () -> Layout
+    (layout '((8 seq-kv-off) (8 seq-sc-off) (8 layer-kv) (8 layer-sc) (8 layer-total) (8 payload) (8 pipe))))
+  ;; The copy of a transfer as a launch.
+  (def- launch () -> Layout (layout '((8 nsegs) (8 meta-off) (8 tiles) (8 nrows) (8 threads))))
+  ;; What goes in front of the blocks, and what follows them.
+  (def- header () -> Layout (layout '((4 magic) (4 layers) (4 blocks) (4 ntok) (4 first-tok) (4 wire) (4 hkv) (4 dh))))
+  ;; The footer.
+  (def- footer () -> Layout (layout '((4 magic) (4 first-tok) (4 ntok) (4 flags))))
+  ;; A checked prefill request.
+  (def- request () -> Layout (layout '((8 rows) (8 ntok) (8 blocks) (8 fingerprint))))
+  ;; An output record without a single zero byte.
+  (def- unwritten ((l Layout)) -> int !ffi (k/dirty (size-of l) 90))
+
+  ;; Page sizes, timeouts in milliseconds and peers. A timeout that is no number leaves the default.
+  (def- check-options () -> bool !ffi
+    (gives (stage-align 0) 0  (stage-align 1) 4096  (stage-align 100) 4096  (stage-align 4096) 4096  (stage-align -1) -1
+           (stage-align (k/imax)) -1
+           (parse-timeout 0 (cons 0 0)) 15000  (parse-timeout 5000 "") 5000  (parse-timeout 5000 "  1200") 1200
+           (parse-timeout 5000 "+42") 42  (parse-timeout 5000 "999999999999") 2147483647  (parse-timeout 5000 "-000") 0
+           (parse-timeout 5000 "-5") 5000  (parse-timeout 5000 "12x") 5000  (parse-timeout 5000 "12 ") 5000
+           (parse-timeout 5000 "+") 5000  (parse-timeout 0 "4500") 4500  (parse-timeout 2000 "bad") 2000
+           (check-peer 1 0 2) 0  (check-peer 0 0 2) -1  (check-peer 2 0 2) -1))
+
+  ;; Sizes for 32 layers of 4 blocks, a key pool that is too small, and a ninth sequence in 8.
+  (def- check-sizes () -> bool !ffi
+    (let ((g (unwritten (sizes)))
+          (shape (lambda ((seqs i64)) -> int (k/i64s (list 0 2 16 32 4 8 128 1 1 4 seqs))))
+          (pools (lambda ((keys i64)) -> int (k/i64s (list keys 67108864 1048576 1048576)))))
+      (gives (geom (shape 1) (pools 67108864) g) 0)
+      (k/chk! "sizes" (fields? (sizes) g seq-kv-off 65536 seq-sc-off 1024 layer-kv 16384 layer-sc 256 layer-total 33280
+                               payload (fx* 33280 32) pipe (fx* 33280 4)))
+      (gives (geom (shape 1) (pools 1024) g) -5  (geom (shape 9) (pools 67108864) g) -2)
+      (k/chk! "short blocks" (< (geom (plan-start) (k/zbuf 16) (k/dirty 16 90)) 0))))
+
+  ;; Checks a build-tables call that must be refused and leave its inputs as they are.
+  (def- refused-tables! ((want int) (layers int) (shape int) (f (fn (int) int !ffi))) -> bool !ffi
+    (let ((l (k/copy! (k/buf 64) layers 64)) (s (k/copy! (k/buf 64) shape 64)))
+      (gives-one! 'build-tables (f (k/dirty 128 90)) want)
+      (k/chk! "refused tables leave their inputs" (and (k/same-bytes? l layers 64) (k/same-bytes? s shape 64)))))
+
+  ;; Copy tables for two layers of keys, values and their scales. No output may overlap an input or another output, and no
+  ;; address may wrap.
+  (def- check-tables ((base int)) -> bool !ffi
+    (let* ((shape (lambda ((first i64) (n i64)) -> int (k/i64s (list 2 first n 0 65536 1024 16384 256)))) (one (shape 1 1))
+           (layers (lambda ((keys int)) -> int
+                     (k/i64s (list keys (+ base 2097152) (+ base 3145728) (+ base 4194304)
+                                   (+ base 5242880) (+ base 6291456) (+ base 7340032) (+ base 8388608)))))
+           (ly (layers (+ base 1048576))) (p (k/dirty 128 90)) (o (k/dirty 128 90)) (n (k/dirty 128 90)))
+      (gives (build-tables one ly p o n) 4)
+      (k/chk! "keys" (and (= (ffi-read-u64 p 0) (+ base (fx+ 1048576 65536))) (= (ffi-read-u64 o 0) 0)
+                          (= (ffi-read-u64 n 0) 16384)))
+      (k/chk! "key scales" (and (= (ffi-read-u64 p 16) (+ base (fx+ 3145728 1024))) (= (ffi-read-u64 o 16) 32768)
+                                (= (ffi-read-u64 n 16) 256)))
+      (gives (build-tables (shape 0 2) ly p o n) 2  (build-tables (shape 1 2) ly p o n) -1
+             (build-tables one (layers (- (k/u64max) 16)) p o n) -2)
+      (refused-tables! -2 ly one (lambda ((free int)) -> int (build-tables one ly ly o free)))
+      (refused-tables! -2 ly one (lambda ((free int)) -> int (build-tables one ly free (cons (+ free 8) 120) n)))
+      (refused-tables! -2 ly one (lambda ((free int)) -> int (build-tables one ly one o free)))
+      (refused-tables! -2 ly one (lambda ((free int)) -> int (build-tables one ly p one free)))
+      (refused-tables! -2 ly one (lambda ((free int)) -> int (build-tables one ly p o one)))
+      (let ((two (shape 1 2)))
+        (refused-tables! -2 ly two (lambda ((free int)) -> int (build-tables two ly two o free))))
+      (k/chk! "short blocks" (< (build-tables (plan-start) (k/zbuf 16) (k/dirty 16 90) (k/dirty 16 90) (k/dirty 16 90)) 0))))
+
+  ;; Launches of a whole transfer and of one step, and shapes whose products wrap.
+  (def- check-launch () -> bool !ffi
+    (let ((lo (unwritten (launch))))
+      (gives (launch-plan (k/i64s (list 32 0 32 4 4 4 8 128 1 1)) lo) 0)
+      (k/chk! "launch" (fields? (launch) lo nsegs 128 meta-off 0 threads 256))
+      (k/chk! "tiles" (>= (u64->i64 (field (launch) lo "tiles" 0)) 1))
+      (gives (launch-plan (k/i64s (list 32 0 32 2 4 4 8 128 0 2)) lo) 0)
+      (k/chk! "launch by rows" (fields? (launch) lo threads 128 nrows 128))
+      (gives (launch-plan (k/i64s (list 32 (k/imax) 1 2 4 4 8 128 0 2)) lo) -1
+             (launch-plan (k/i64s (list 32 0 1 2 1 1 576460752303423488 128 0 2)) lo) -2
+             (launch-plan (k/i64s (list 32 0 1 2 1 1 8 128 1 2)) lo) -2)
+      (k/chk! "short blocks" (< (launch-plan (plan-start) (k/dirty 16 90)) 0))))
+
+  ;; A header and a footer pass their own checks, but not with another magic number or token count.
+  (def- check-frames () -> bool !ffi
+    (let ((h (unwritten (header))) (f (unwritten (footer))))
+      (gives (make-hdr 32 4 64 7 2 2 128 h) 0)
+      (k/chk! "header" (fields? (header) h magic (hex "4b565831") layers 32 first-tok 7))
+      (gives (check-hdr h 32 4 8 128 2048 128 128256 0) 0)
+      (fill! (header) h magic (hex "12345678"))
+      (gives (check-hdr h 32 4 8 128 2048 128 128256 0) -1
+             (make-ftr 7 64 0 f) 0)
+      (k/chk! "footer" (fields? (footer) f magic (hex "4b564631")))
+      (gives (check-ftr f 64 128256) 0  (check-ftr f 63 128256) -1)))
+
+  ;; Steps, modes, requests and the work of a group.
+  (def- check-requests () -> bool !ffi
+    (gives (apply-step-plan 0 64 7 1 128256 2048) 4  (apply-step-plan 3 64 7 4 128256 2048) 16
+           (apply-step-plan 4 64 7 4 128256 2048) -1
+           (mode-plan "bulk" 0 1) 0  (mode-plan "bulk_fp8" 0 1) 2  (mode-plan "bulk_fp8" 1 1) -2  (mode-plan "layer" 2 0) 18
+           (mode-plan "bulk_fp8" 0 0) -1
+           (kvx-classify-verb "LLAMA3_CLOSE" 0) 1  (kvx-classify-verb "LLAMA3_KV_INFO" 0) 2
+           (kvx-classify-verb "LLAMA3_KV_RECV_POLL" 0) 3  (kvx-classify-verb "LLAMA3_KV_SEND" 6) 4
+           (kvx-classify-verb "LLAMA3_KV_RECV" 5) 5  (kvx-classify-verb "LLAMA3_KV_RECV_ASYNC" 4) 6
+           (kvx-classify-verb "LLAMA3_KV_RECV_COMMIT" 2) 7  (kvx-classify-verb "LLAMA3_KV_PREFILL_PIPE" 6) 8
+           (kvx-classify-verb "LLAMA3_KV_RECV_PIPE" 4) 9  (kvx-classify-verb "LLAMA3_KV_SEND" 5) -1
+           (kvx-classify-verb "OTHER" 0) 0
+           (group-work-state 0 1 0 1 1 0 -1 1) 0  (group-work-state 1 1 16 1 1 0 -1 1) 0  (group-work-state 1 1 -1 1 1 0 -1 1) 0
+           (group-work-state 1 1 5 1 32 0 -1 0) 1  (group-work-state 1 1 5 1 0 1 5 0) 1  (group-work-state 1 1 5 1 0 0 -1 1) 2
+           (group-work-state 1 1 5 1 0 0 -1 0) 0  (group-work-state 1 1 3 1 8 0 -1 0) 1  (group-work-state 1 1 3 1 0 0 -1 1) 2
+           (group-work-state 1 0 3 1 8 0 -1 1) 0
+           (handoff-slot 0 1) -1  (handoff-slot 512 512) -1  (handoff-slot 512 4) 9  (handoff-slot 32768 1) 15
+           (handoff-slot 8 8) -1  (handoff-slot 8 2) 3  (handoff-slot 0 2) -1)
+    (gives (dispatch-plan "LLAMA3_CLOSE" 0 0 1 0 0) 1  (dispatch-plan "LLAMA3_CLOSE" 0 0 1 1 128) 107
+           (dispatch-plan "LLAMA3_CLOSE" 0 0 1 1 16) 104  (dispatch-plan "LLAMA3_KV_INFO" 0 1 1 1 0) -2
+           (dispatch-plan "LLAMA3_KV_INFO" 0 0 0 0 0) -4  (dispatch-plan "LLAMA3_KV_INFO" 0 0 0 1 0) 2
+           (dispatch-plan "LLAMA3_KV_RECV_POLL" 0 0 0 1 0) 3  (dispatch-plan "LLAMA3_KV_SEND" 6 0 0 1 0) -3
+           (dispatch-plan "LLAMA3_KV_SEND" 6 0 1 1 0) 4  (dispatch-plan "LLAMA3_KV_SEND" 5 0 1 1 0) -1
+           (dispatch-plan "LLAMA3_KV_SEND" 5 0 0 1 0) -3  (dispatch-plan "LLAMA3_KV_SEND" 6 1 1 1 0) -2
+           (dispatch-plan "OTHER" 0 0 1 1 0) 0))
+
+  ;; Checks one request whose bounds go to a new block: its status, and words given as (index value).
+  (def- prepared! ((verb i64) (ap i64) (sp i64) (rows i64) (argc i64) (want int) (words (list (list i64)))) -> bool !ffi
+    (k/scope
+      (let ((bd (k/dirty 80 90)))
+        (gives-one! (list 'rpc-prep verb ap sp rows argc) (rpc-prep verb ap sp rows 2048 128256 argc bd) want)
+        (k/each (w words) (k/chk! (cat "bound " (str (car w))) (= (ffi-read-u64 bd (fx* 8 (car w))) (cadr w)))))))
+  ;; Requests with their numbers of integers and the bounds of these, and blocks that cannot hold ten words.
+  (def- check-prep () -> bool !ffi
+    (prepared! 4 0 0 4 6 5 '((7 2048) (9 128255)))
+    (prepared! 4 1 0 4 6 -1 nil)
+    (prepared! 5 0 0 4 5 4 '((5 63) (7 1)))
+    (prepared! 6 0 0 4 4 4 '((5 2048) (7 2)))
+    (prepared! 7 1 0 4 2 2 '((1 63) (3 1)))
+    (prepared! 7 0 0 4 2 -1 nil)
+    (prepared! 8 0 4 1 9 5 '((7 2044) (9 4)))
+    (prepared! 8 0 0 1 6 5 '((7 2047) (9 1)))
+    (prepared! 8 0 0 2 7 -2 nil)
+    (prepared! 8 0 4 1 8 -2 nil)
+    (gives (rpc-prep 4 0 0 4 2048 128256 6 (cons 0 80)) -3)
+    (refuses! "72 bytes of bounds" 72 -3 (lambda ((out int)) -> int (rpc-prep 4 0 0 4 2048 128256 6 out))))
+
+  ;; The fingerprint of a prefill request: an FNV-1a hash of its tokens from the start value h, without the sign bit.
+  (def- fnv ((h int) (tokens (list i64))) -> int
+    (if (null tokens) (u64-and h (k/imax)) (fnv (u64* (u64-xor h (car tokens)) 1099511628211) (cdr tokens))))
+  ;; A prefill request of 4 tokens, one with a token outside the vocabulary and one with an endless context.
+  (def- check-pipe () -> bool !ffi
+    (let ((po (unwritten (request))) (seed (hex "123456789abcdef0")))
+      (let ((shape (lambda ((context int)) -> int (k/i64s (list 4 1 context 128256 seed 9 0 1 0 16 3)))))
+        (gives (pipe-plan (shape 2048) (k/i32s '(10 20 30 40)) po) 0)
+        (k/chk! "prefill" (fields? (request) po rows 4 ntok 19 blocks 2
+                                   fingerprint (fnv (u64-xor (u64-xor seed 1048576) 3) '(10 20 30 40))))
+        (gives (pipe-plan (shape 2048) (k/i32s '(10 20 999999 40)) po) -1002
+               (pipe-plan (shape (k/imax)) (k/i32s '(10 20 30 40)) po) -2))
+      (let ((h (unwritten (header))) (f (unwritten (footer))))
+        (gives (make-hdr 32 4 64 7 2 2 128 h) 0  (make-ftr 7 64 0 f) 0)
+        (k/chk! "short blocks" (< (pipe-plan (k/copy! (k/buf 16) h 16) f (k/dirty 16 90)) 0)))))
+
+  ;; All cases of the module.
+  (def check-xfer () -> bool !ffi
+    (k/scope
+      (check-options)
+      (check-sizes)
+      (k/each (base (list 0 (hex "b400000000000000"))) (check-tables base))
+      (check-launch)
+      (check-frames)
+      (check-requests)
+      (check-prep)
+      (check-pipe))))
