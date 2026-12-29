@@ -26,12 +26,9 @@
   (import audio_rt.emit_c11 :as c11)
   (import audio_rt.wasm_layout :as wl)
   (import audio_rt.emit_wasm :as ew)
-  (import audio_rt.wasm_audit :as wa)
   (import audio_rt.obj_macho :as om)
   (import audio_rt.emit_a64 :as ea)
-  (import audio_rt.a64_audit :as aa)
   (import audio_rt.emit_x64 :as ex64)
-  (import audio_rt.x64_audit :as ax64)
   (import audio_rt.cert :as cert)
   (import audio_rt.cert_emit :as ce)
   (import audio_rt.kernels_w1 :as kw1)
@@ -363,9 +360,9 @@
                                    "  \"const_align\": " (str (lay/layout-const-align l)) ",\n")
                               "" "" arts)))
 
-  ;; Emit and source-check the standalone Lean 4 certificate for `p` and `model-text`.
-  (def- build-full-cert ((p sc/Program) (model-text str)) -> (res/Result str str)
-    (match (ce/cert-for-program p)
+  ;; Emit and source-check the standalone Lean 4 certificate for `cp` and `model-text`.
+  (def- build-full-cert ((cp sc/CheckedProgram) (model-text str)) -> (res/Result str str)
+    (match (ce/cert-for-program-valid cp)
       ((res/Err m) (res/Err (cat "cert-for-program failed: " m)))
       ((res/Ok cert-sec)
        (let ((cvs (cert/cert-source-violations cert-sec)))
@@ -382,13 +379,13 @@
            ((res/Err ,msg) (res/Err ,(if label `(cat ,label ,msg) msg)))
            ((res/Ok ,(car b)) ,(artifact-binds (cdr bindings) body msg))))))
 
-  ;; Bind successful artifacts before moving to the next emission stage.
+  ;; Bind successful artifacts before moving to the next emission stage. Every object emitter below returns `Ok` only
+  ;; for bytes that its independent auditor has decoded and accepted, so a bundle never audits the same bytes again.
   (defmacro with-artifacts (bindings body) (artifact-binds bindings body `msg#))
 
-  ;; Emit C11 header and standalone Lean 4 certificate for `p`, returning `(hdr . full-cert)`.
-  (def- build-hdr-and-cert ((p sc/Program) (model-text str)) -> (res/Result (pair str str) str)
-    (with-artifacts ((hdr (c11/emit-c11-header p) "emit-c11-header failed: ") (fc (build-full-cert p model-text)))
-      (res/Ok (cons hdr fc))))
+  ;; Emit C11 header and standalone Lean 4 certificate for `cp`, returning `(hdr . full-cert)`.
+  (def- build-hdr-and-cert ((cp sc/CheckedProgram) (model-text str)) -> (res/Result (pair str str) str)
+    (with-artifacts ((fc (build-full-cert cp model-text))) (res/Ok (cons (c11/emit-c11-header-valid cp) fc))))
 
   ;; Verify every `(key fname bytes want-sha)` entry matches its SHA-256 and appears in `m`.
   (def- verify-artifacts ((m str) (xs (list (list str)))) -> bool
@@ -401,26 +398,26 @@
   ;; The first of violations `vs` after `label`, or nil when there is none.
   (def- labeled-error ((label str) (vs (list str))) -> (? str) (if (null vs) nil (cat label (car vs))))
 
-  ;; Shared input policy: refuse the first program error before running the source checker.
-  (def- bundle-error ((p sc/Program) (model str)) -> (? str)
-    (or (labeled-error "invalid program: " (sc/program-violations p))
-        (labeled-error "invalid shared Lean model: " (cert/cert-source-violations model))))
+  ;; Shared input policy: refuse the first program error before running the source checker. Emitters take the checked
+  ;; program, so a bundle validates `p` once.
+  (def- check-inputs ((p sc/Program) (model str)) -> (res/Result sc/CheckedProgram str)
+    (with-artifacts ((cp (sc/check-program p) "invalid program: "))
+      (let ((err (labeled-error "invalid shared Lean model: " (cert/cert-source-violations model))))
+        (if (null err) (res/Ok cp) (res/Err err)))))
 
   ;; Validate `p` and `model-text`, emit C11 source, C11 header, and a standalone self-contained Lean 4
   ;; certificate file (shared model + kernel section + `#print axioms`), verify certificate source rules,
   ;; and package everything with a deterministic SHA-256 manifest.
   (def build-c11-bundle ((p sc/Program) (model-text str)) -> (res/Result ArtBundle str)
-    (let ((err (bundle-error p model-text)))
-      (if (not (null err)) (res/Err err)
-         (with-artifacts ((src (c11/emit-c11 p) "emit-c11 failed: ") (hc (build-hdr-and-cert p model-text)))
-           (let* ((k (sc/program-kernel p)) (pfx (ir/kernel-name k)) (fused (ir/kernel-fused k))
-                  (prof (if fused "fused" "unfused")) (stem (if fused pfx (cat pfx "_unfused")))
-                  (hdr (car hc)) (full-cert (cdr hc))
-                  (s1 (sha256-hex src)) (s2 (sha256-hex hdr)) (s3 (sha256-hex full-cert))
-                  (m-txt (render-std-manifest p "adsp-c11-bundle-v1" stem prof "c11"
-                           (list (list "source" (cat stem ".c") s1) (list "header" (cat stem ".h") s2)
-                                 (list "certificate" (cat stem ".cert.lean") s3)))))
-             (res/Ok (make-ArtBundle pfx stem prof "c11" src hdr full-cert m-txt s1 s2 s3)))))))
+    (with-artifacts ((cp (check-inputs p model-text)) (hc (build-hdr-and-cert cp model-text)))
+      (let* ((k (sc/program-kernel p)) (pfx (ir/kernel-name k)) (fused (ir/kernel-fused k))
+             (prof (if fused "fused" "unfused")) (stem (if fused pfx (cat pfx "_unfused")))
+             (src (c11/emit-c11-valid cp)) (hdr (car hc)) (full-cert (cdr hc))
+             (s1 (sha256-hex src)) (s2 (sha256-hex hdr)) (s3 (sha256-hex full-cert))
+             (m-txt (render-std-manifest p "adsp-c11-bundle-v1" stem prof "c11"
+                      (list (list "source" (cat stem ".c") s1) (list "header" (cat stem ".h") s2)
+                            (list "certificate" (cat stem ".cert.lean") s3)))))
+        (res/Ok (make-ArtBundle pfx stem prof "c11" src hdr full-cert m-txt s1 s2 s3)))))
 
   ;; True iff `needle` occurs as a substring of `hay`.
   (def- contains-p ((hay str) (needle str)) -> bool
@@ -556,26 +553,22 @@
   (def build-wasm-bundle-buses ((p sc/Program) (model-text str)
                                 (in-buses (list BusSpec)) (out-buses (list BusSpec)))
       -> (res/Result WasmBundle str)
-    (let* ((k (sc/program-kernel p))
-           (err (bundle-error p model-text))
-           (ibe (check-buses in-buses (ir/kernel-chans-in k) t 0 nil nil))
-           (obe (check-buses out-buses (ir/kernel-chans-out k) nil 0 nil nil)))
-      (cond
-        ((not (null err)) (res/Err err))
-        ((not (equal ibe "")) (res/Err (cat "invalid input buses: " ibe)))
-        ((not (equal obe "")) (res/Err (cat "invalid output buses: " obe)))
-        ((ir/kernel-fused k) (res/Err "wasm32 bundle requires the unfused floating-point profile"))
-        (t
-         (with-artifacts ((bu (ew/emit-wasm p nil) "emit-wasm (unshared) failed: ")
-                          (bs (ew/emit-wasm p t) "emit-wasm (shared) failed: "))
-           (let ((ae (or (labeled-error "wasm_audit (unshared) failed: " (wa/audit-wasm p nil bu))
-                         (labeled-error "wasm_audit (shared) failed: " (wa/audit-wasm p t bs)))))
-             (if (not (null ae)) (res/Err ae)
-               (with-artifacts ((full-cert (build-full-cert p model-text)))
-                 (let* ((pfx (ir/kernel-name k)) (stem (cat pfx "_unfused")) (wml (wl/wasm-layout-of p))
-                        (u-sha (sha256-hex bu)) (s-sha (sha256-hex bs)) (c-sha (sha256-hex full-cert))
-                        (m-txt (render-wasm-manifest p wml stem in-buses out-buses u-sha s-sha c-sha)))
-                   (res/Ok (make-WasmBundle pfx stem bu bs full-cert m-txt u-sha s-sha c-sha)))))))))))
+    (with-artifacts ((cp (check-inputs p model-text)))
+      (let* ((k (sc/program-kernel p))
+             (ibe (check-buses in-buses (ir/kernel-chans-in k) t 0 nil nil))
+             (obe (check-buses out-buses (ir/kernel-chans-out k) nil 0 nil nil)))
+        (cond
+          ((not (equal ibe "")) (res/Err (cat "invalid input buses: " ibe)))
+          ((not (equal obe "")) (res/Err (cat "invalid output buses: " obe)))
+          ((ir/kernel-fused k) (res/Err "wasm32 bundle requires the unfused floating-point profile"))
+          (t
+           (with-artifacts ((bu (ew/emit-wasm-valid cp nil) "emit-wasm (unshared) failed: ")
+                            (bs (ew/emit-wasm-valid cp t) "emit-wasm (shared) failed: ")
+                            (full-cert (build-full-cert cp model-text)))
+             (let* ((pfx (ir/kernel-name k)) (stem (cat pfx "_unfused")) (wml (wl/wasm-layout-of p))
+                    (u-sha (sha256-hex bu)) (s-sha (sha256-hex bs)) (c-sha (sha256-hex full-cert))
+                    (m-txt (render-wasm-manifest p wml stem in-buses out-buses u-sha s-sha c-sha)))
+               (res/Ok (make-WasmBundle pfx stem bu bs full-cert m-txt u-sha s-sha c-sha)))))))))
 
   ;; Validate `p` (must be unfused) and `model-text`, emit and audit both unshared and shared wasm32 binaries with default single-bus descriptors derived from `channels_in`/`channels_out`.
   (def build-wasm-bundle ((p sc/Program) (model-text str)) -> (res/Result WasmBundle str)
@@ -619,35 +612,27 @@
   ;; Validate `p` (must be fused) and `model-text`, emit and audit all 4 direct AArch64 NEON objects (Android ELF64 + macOS/iOS/iOS-Sim Mach-O with optional per-platform `minos` overrides), header, and Lean 4 cert.
   (def build-a64-bundle-minos ((p sc/Program) (model-text str)
                                (minos-mac (? i64)) (minos-ios (? i64)) (minos-sim (? i64))) -> (res/Result A64Bundle str)
-    (let* ((k (sc/program-kernel p))
-           (err (bundle-error p model-text))
-           (m-mac (if (null minos-mac) (om/default-minos (om/PLAT-MACOS)) minos-mac))
+    (let* ((m-mac (if (null minos-mac) (om/default-minos (om/PLAT-MACOS)) minos-mac))
            (m-ios (if (null minos-ios) (om/default-minos (om/PLAT-IOS)) minos-ios))
            (m-sim (if (null minos-sim) (om/default-minos (om/PLAT-IOSSIM)) minos-sim)))
-      (cond
-        ((not (null err)) (res/Err err))
-        ((not (ir/kernel-fused k)) (res/Err "a64 bundle requires the fused floating-point profile"))
-        (t
-         (with-artifacts ((b-elf (ea/emit-a64-elf p) "emit-a64-elf failed: ")
-                          (b-mac (ea/emit-a64-macho-minos p (om/PLAT-MACOS) m-mac) "emit-a64-macho (macos) failed: ")
-                          (b-ios (ea/emit-a64-macho-minos p (om/PLAT-IOS) m-ios) "emit-a64-macho (ios) failed: ")
-                          (b-sim (ea/emit-a64-macho-minos p (om/PLAT-IOSSIM) m-sim) "emit-a64-macho (iossim) failed: "))
-           (let ((ae (or (labeled-error "a64_audit (elf) failed: " (aa/audit-a64-elf p b-elf))
-                         (labeled-error "a64_audit (macos) failed: " (aa/audit-a64-macho p (om/PLAT-MACOS) b-mac))
-                         (labeled-error "a64_audit (ios) failed: " (aa/audit-a64-macho p (om/PLAT-IOS) b-ios))
-                         (labeled-error "a64_audit (iossim) failed: " (aa/audit-a64-macho p (om/PLAT-IOSSIM) b-sim)))))
-             (if (not (null ae)) (res/Err ae)
-               (finish-a64-bundle p model-text b-elf b-mac b-ios b-sim))))))))
+      (with-artifacts ((cp (check-inputs p model-text)))
+        (if (not (ir/kernel-fused (sc/program-kernel p))) (res/Err "a64 bundle requires the fused floating-point profile")
+          (with-artifacts ((pt (ea/emit-a64-parts-valid cp) "emit-a64-elf failed: ")
+                           (b-elf (ea/a64-parts-elf cp pt) "emit-a64-elf failed: ")
+                           (b-mac (ea/a64-parts-macho cp pt (om/PLAT-MACOS) m-mac) "emit-a64-macho (macos) failed: ")
+                           (b-ios (ea/a64-parts-macho cp pt (om/PLAT-IOS) m-ios) "emit-a64-macho (ios) failed: ")
+                           (b-sim (ea/a64-parts-macho cp pt (om/PLAT-IOSSIM) m-sim) "emit-a64-macho (iossim) failed: "))
+            (finish-a64-bundle cp model-text b-elf b-mac b-ios b-sim))))))
 
   ;; Validate `p` (must be fused) and `model-text`, emit and audit all 4 direct AArch64 NEON objects using freestanding Mach-O deployment-target defaults (`macOS 11.0`, `iOS 12.0`, `iOS-Sim 14.0`).
   (def build-a64-bundle ((p sc/Program) (model-text str)) -> (res/Result A64Bundle str)
     (build-a64-bundle-minos p model-text nil nil nil))
 
   ;; Emit header, certificate, and SHA-256 manifest for already-audited direct AArch64 objects.
-  (def- finish-a64-bundle ((p sc/Program) (model-text str) (b-elf str) (b-mac str)
+  (def- finish-a64-bundle ((cp sc/CheckedProgram) (model-text str) (b-elf str) (b-mac str)
                            (b-ios str) (b-sim str)) -> (res/Result A64Bundle str)
-    (with-artifacts ((hc (build-hdr-and-cert p model-text)))
-      (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+    (with-artifacts ((hc (build-hdr-and-cert cp model-text)))
+      (let* ((p (sc/checkedprogram-prog cp)) (pfx (ir/kernel-name (sc/program-kernel p)))
               (hdr (car hc)) (full-cert (cdr hc))
               (e-sha (sha256-hex b-elf)) (m-sha (sha256-hex b-mac))
               (i-sha (sha256-hex b-ios)) (s-sha (sha256-hex b-sim))
@@ -693,31 +678,24 @@
 
   ;; Shared builder for direct x86-64 ELF64 (`is-coff = nil`) and Win64 COFF (`is-coff = t`) bundles.
   (def- build-x64-one-bundle ((p sc/Program) (model-text str) (is-coff bool)) -> (res/Result X64Bundle str)
-    (let* ((k (sc/program-kernel p))
-           (err (bundle-error p model-text)))
-      (cond
-        ((not (null err)) (res/Err err))
-        ((not (ir/kernel-fused k))
-         (res/Err (if is-coff "x64 COFF bundle requires the fused floating-point profile"
-                    "x64 bundle requires the fused floating-point profile")))
-        (t
-         (with-artifacts ((b-obj (if is-coff (ex64/emit-x64-coff p) (ex64/emit-x64-elf p))
-                                 (if is-coff "emit-x64-coff failed: " "emit-x64-elf failed: ")))
-            (let ((ae (if is-coff (ax64/audit-x64-coff p b-obj) (ax64/audit-x64-elf p b-obj))))
-              (if (not (null ae))
-                (res/Err (cat (if is-coff "audit-x64-coff failed: " "x64_audit failed: ") (car ae)))
-                (with-artifacts ((hc (build-hdr-and-cert p model-text)))
-                   (let* ((pfx (ir/kernel-name k)) (hdr (car hc)) (full-cert (cdr hc))
-                          (e-sha (sha256-hex b-obj)) (h-sha (sha256-hex hdr)) (c-sha (sha256-hex full-cert))
-                          (schema (if is-coff "adsp-x64-coff-bundle-v1" "adsp-x64-bundle-v1"))
-                          (tgt (if is-coff "x86_64-windows-coff" "x86_64"))
-                          (ak (if is-coff "coff_x64" "elf_x64"))
-                          (ext (if is-coff ".x86_64.obj" ".x86_64.o"))
-                          (m-txt (render-std-manifest p schema pfx "fused" tgt
-                                   (list (list ak (cat pfx ext) e-sha)
-                                         (list "header" (cat pfx ".h") h-sha)
-                                         (list "certificate" (cat pfx ".cert.lean") c-sha)))))
-                     (res/Ok (make-X64Bundle pfx pfx b-obj hdr full-cert m-txt e-sha h-sha c-sha)))))))))))
+    (with-artifacts ((cp (check-inputs p model-text)))
+      (if (not (ir/kernel-fused (sc/program-kernel p)))
+        (res/Err (if is-coff "x64 COFF bundle requires the fused floating-point profile"
+                   "x64 bundle requires the fused floating-point profile"))
+        (with-artifacts ((b-obj (if is-coff (ex64/emit-x64-coff-valid cp) (ex64/emit-x64-elf-valid cp))
+                                (if is-coff "emit-x64-coff failed: " "emit-x64-elf failed: "))
+                         (hc (build-hdr-and-cert cp model-text)))
+          (let* ((pfx (ir/kernel-name (sc/program-kernel p))) (hdr (car hc)) (full-cert (cdr hc))
+                 (e-sha (sha256-hex b-obj)) (h-sha (sha256-hex hdr)) (c-sha (sha256-hex full-cert))
+                 (schema (if is-coff "adsp-x64-coff-bundle-v1" "adsp-x64-bundle-v1"))
+                 (tgt (if is-coff "x86_64-windows-coff" "x86_64"))
+                 (ak (if is-coff "coff_x64" "elf_x64"))
+                 (ext (if is-coff ".x86_64.obj" ".x86_64.o"))
+                 (m-txt (render-std-manifest p schema pfx "fused" tgt
+                          (list (list ak (cat pfx ext) e-sha)
+                                (list "header" (cat pfx ".h") h-sha)
+                                (list "certificate" (cat pfx ".cert.lean") c-sha)))))
+            (res/Ok (make-X64Bundle pfx pfx b-obj hdr full-cert m-txt e-sha h-sha c-sha)))))))
 
   ;; Verify that an `X64Bundle`'s recorded hashes match all 3 artifact payloads and manifest entries.
   (def- verify-x64-one ((b X64Bundle) (ak str) (ext str)) -> bool

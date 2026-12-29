@@ -9,7 +9,7 @@
   (export
     ABI-SYSV ABI-WIN64
     X64Parts make-x64parts x64parts-text x64parts-rodata x64parts-rodata-align x64parts-syms x64parts-rels
-    emit-x64-parts emit-x64-parts-abi emit-x64-elf emit-x64-coff
+    emit-x64-parts emit-x64-parts-abi emit-x64-elf emit-x64-elf-valid emit-x64-coff emit-x64-coff-valid
     emit-x64-dispatcher-elf emit-x64-fallback-wrapper-elf)
 
   (import result :as res)
@@ -1058,12 +1058,11 @@
                                                          (fx+ (oe/objsym-offset sy) (oe/objsym-size sy))
                                                          fsz fp) acc))))))
 
-  ;; Validate `p` (must be `fused` profile) and assemble all 18 C ABI functions + `.rodata` for `abi`. Internal helper returning `(X64Parts . (fsz-proc . fsz-inter))`.
-  (def- emit-x64-parts-with-frames ((p sc/Program) (abi i64)) -> (res/Result (pair X64Parts (pair i64 i64)) str)
-    (let ((vs (sc/program-violations p))
-          (k (sc/program-kernel p)))
+  ;; Assemble all 18 C ABI functions + `.rodata` of checked program `cp` (must be `fused` profile) for `abi`. Internal helper returning `(X64Parts . (fsz-proc . fsz-inter))`.
+  (def- emit-x64-parts-with-frames ((cp sc/CheckedProgram) (abi i64)) -> (res/Result (pair X64Parts (pair i64 i64)) str)
+    (let* ((p (sc/checkedprogram-prog cp))
+           (k (sc/program-kernel p)))
       (cond
-        ((not (null vs)) (res/Err (cat "emit_x64: " (car vs))))
         ((not (ir/kernel-fused k))
          (res/Err "emit_x64: direct x86-64 AVX2/FMA backend requires the fused floating-point profile"))
         (t
@@ -1094,9 +1093,10 @@
 
   ;; Assemble all 18 C ABI functions + `.rodata` for `abi` (`ABI-SYSV` or `ABI-WIN64`).
   (def emit-x64-parts-abi ((p sc/Program) (abi i64)) -> (res/Result X64Parts str)
-    (match (emit-x64-parts-with-frames p abi)
-      ((res/Err m) (res/Err m))
-      ((res/Ok pr) (res/Ok (car pr)))))
+    (match (sc/check-program p)
+      ((res/Err m) (res/Err (cat "emit_x64: " m)))
+      ((res/Ok cp)
+       (match (emit-x64-parts-with-frames cp abi) ((res/Err m) (res/Err m)) ((res/Ok pr) (res/Ok (car pr)))))))
 
   ;; Assemble all 18 System V AMD64 C ABI functions + `.rodata`.
   (def emit-x64-parts ((p sc/Program)) -> (res/Result X64Parts str)
@@ -1104,22 +1104,36 @@
 
   ;; Emit and fail-closed sections 6.5/6.6 audit a freestanding direct x86-64 AVX2/FMA ELF64 `.o` object.
   (def emit-x64-elf ((p sc/Program)) -> (res/Result str str)
-    (match (emit-x64-parts p)
+    (match (sc/check-program p)
+      ((res/Err m) (res/Err (cat "emit_x64: " m)))
+      ((res/Ok cp) (emit-x64-elf-valid cp))))
+
+  ;; `emit-x64-elf` for a caller that already holds a checked program.
+  (def emit-x64-elf-valid ((cp sc/CheckedProgram)) -> (res/Result str str)
+    (match (emit-x64-parts-with-frames cp (rt/ABI-SYSV))
       ((res/Err m) (res/Err m))
-      ((res/Ok pt)
-       (match (oe/emit-x64-elf64-reloc (X64Parts-text pt) (X64Parts-rodata pt) (X64Parts-rodata-align pt)
-                                       (X64Parts-syms pt) (X64Parts-rels pt))
-         ((res/Err m) (res/Err m))
-         ((res/Ok bs)
-          (let ((errs (au/audit-x64-elf p bs)))
-            (if (null errs) (res/Ok bs) (res/Err (cat "emit_x64: elf audit failed: " (car errs))))))))))
+      ((res/Ok pr)
+       (let ((pt (car pr)))
+         (match (oe/emit-x64-elf64-reloc (X64Parts-text pt) (X64Parts-rodata pt) (X64Parts-rodata-align pt)
+                                         (X64Parts-syms pt) (X64Parts-rels pt))
+           ((res/Err m) (res/Err m))
+           ((res/Ok bs)
+            (let ((errs (au/audit-x64-elf (sc/checkedprogram-prog cp) bs)))
+              (if (null errs) (res/Ok bs) (res/Err (cat "emit_x64: elf audit failed: " (car errs)))))))))))
 
   ;; Emit and fail-closed Phase 3 section 4.1 audit a freestanding Windows x64 COFF `.obj` object.
   (def emit-x64-coff ((p sc/Program)) -> (res/Result str str)
-    (match (emit-x64-parts-with-frames p (rt/ABI-WIN64))
+    (match (sc/check-program p)
+      ((res/Err m) (res/Err (cat "emit_x64: " m)))
+      ((res/Ok cp) (emit-x64-coff-valid cp))))
+
+  ;; `emit-x64-coff` for a caller that already holds a checked program.
+  (def emit-x64-coff-valid ((cp sc/CheckedProgram)) -> (res/Result str str)
+    (match (emit-x64-parts-with-frames cp (rt/ABI-WIN64))
       ((res/Err m) (res/Err m))
       ((res/Ok pr)
-       (let* ((pt (car pr))
+       (let* ((p (sc/checkedprogram-prog cp))
+              (pt (car pr))
               (fsz-p (car (cdr pr)))
               (fsz-i (cdr (cdr pr)))
               (nm (ir/kernel-name (sc/program-kernel p)))

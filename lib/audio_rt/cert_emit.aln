@@ -12,7 +12,7 @@
 ;;;   `frames <= max_frames`, proving the call work bound computed directly via `staticBound` is `<= ceiling`.
 ;;; This source is ASCII: Lean's symbols are UTF-8 bytes packed into little-endian words with a neighboring ASCII byte.
 (module audio_rt.cert_emit
-  (export cert-for-program cert-for-program-profile wave1-kernel-sections wave1-required-kernel-theorems)
+  (export cert-for-program cert-for-program-valid cert-for-program-profile wave1-kernel-sections wave1-required-kernel-theorems)
 
   (import result :as res)
   (import common_util :only (pow2-p))
@@ -303,21 +303,27 @@
 
   ;; Validate `p` and emit its complete Lean 4 kernel certificate section with suffix `sfx`.
   (def- cert-for-program-sfx ((p sc/Program) (sfx str)) -> (res/Result str str)
-    (let ((vs (sc/program-violations p)))
-      (cond
-        ((not (null vs)) (res/Err (cat "audio_rt.cert_emit: " (car vs))))
-        ((has-event-step-p (ir/kernel-steps (sc/program-kernel p)))
-         (res/Err "audio_rt.cert_emit: SKEvent work-term emission is not implemented yet"))
-        (t
-         (match (emit-access-thm-sfx p sfx)
-           ((res/Err m) (res/Err m))
-           ((res/Ok acc-thm)
-            (res/Ok
-              (cat "namespace AdspCertificates\n\n"
-                   (emit-layout-thm-sfx p sfx) "\n"
-                   acc-thm "\n"
-                   (emit-work-thm-sfx p sfx) "\n"
-                   "end AdspCertificates\n"))))))))
+    (match (sc/check-program p)
+      ((res/Err m) (res/Err (cat "audio_rt.cert_emit: " m)))
+      ((res/Ok cp) (cert-for-checked-sfx cp sfx))))
+
+  ;; `cert-for-program-sfx` for a checked program.
+  (def- cert-for-checked-sfx ((cp sc/CheckedProgram) (sfx str)) -> (res/Result str str)
+    (let ((p (sc/checkedprogram-prog cp)))
+      (if (has-event-step-p (ir/kernel-steps (sc/program-kernel p)))
+        (res/Err "audio_rt.cert_emit: SKEvent work-term emission is not implemented yet")
+        (match (emit-access-thm-sfx p sfx)
+          ((res/Err m) (res/Err m))
+          ((res/Ok acc-thm)
+           (res/Ok
+             (cat "namespace AdspCertificates\n\n"
+                  (emit-layout-thm-sfx p sfx) "\n"
+                  acc-thm "\n"
+                  (emit-work-thm-sfx p sfx) "\n"
+                  "end AdspCertificates\n")))))))
+
+  ;; `cert-for-program` for a caller that already holds a checked program.
+  (def cert-for-program-valid ((cp sc/CheckedProgram)) -> (res/Result str str) (cert-for-checked-sfx cp ""))
 
   ;; Validate `p` and emit its complete Lean 4 kernel certificate section (legacy unqualified name).
   (def cert-for-program ((p sc/Program)) -> (res/Result str str)
