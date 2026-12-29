@@ -261,6 +261,8 @@
     (same "enc sdpa prefill" (enc 8 nil '(1 8 2 99 99 128 64) t 1 0 nil 0) '(9 (1 8 2 99 99 64 5 1 128 1) #(99 2 1) #(128 1 1)))
     (same "enc sdpa decode" (enc 8 nil '(1 8 2 1 99 128 64) t 1 0 nil 0) '(9 (1 8 2 1 99 64 5 1 128 4) #(4 2 1) #(128 1 1)))
     (same "enc sdpa forced split" (enc 8 nil '(1 8 2 1 99 128 64) t 1 0 nil 2) '(9 (1 8 2 1 99 64 5 1 128 2) #(2 2 1) #(128 1 1)))
+    (same "enc sdpa just under the split limit" (enc 8 nil '(1 4 1 159 99 4 2) t 1 0 nil 0) '(9 (1 4 1 159 99 2 5 1 4 2) #(318 1 1) #(128 1 1)))
+    (same "enc sdpa exactly at the split limit" (enc 8 nil '(1 4 1 160 99 4 2) t 1 0 nil 0) '(9 (1 4 1 160 99 2 5 1 4 1) #(160 1 1) #(128 1 1)))
     (same "enc sdpa no keys" (enc 8 nil '(1 1 1 1 0 4 2) t 2 0 nil 0) '(2 . 8))
     (same "enc swiglu" (enc 7 nil '(257) nil 257 0 nil 0) '(10 (257) #(2 1 1) #(256 1 1)))
     (same "enc add" (enc 9 nil '(256) nil 256 0 nil 0) '(11 (256) #(1 1 1) #(256 1 1)))

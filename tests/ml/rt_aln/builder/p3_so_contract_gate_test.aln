@@ -56,7 +56,9 @@
       (expect "directive cannot complete a prototype" t
               (r/err-p (gate/header-exports "RT_FFI_API int alien_ml_x(void)\n#define X 1" "alien_ml_")))
       (expect "unterminated multiline comment on a directive" t
-              (r/err-p (gate/header-exports "RT_FFI_API int alien_ml_x(void);\n#define X /*\n" "alien_ml_")))))))
+              (r/err-p (gate/header-exports "RT_FFI_API int alien_ml_x(void);\n#define X /*\n" "alien_ml_")))
+      (expect "vertical tab form feed and carriage return count as whitespace" '("alien_ml_ws")
+              (unwrap-exports (gate/header-exports (cat "RT_FFI_API" (bytes-byte 11) (bytes-byte 12) "int" (bytes-byte 13) "alien_ml_ws(void);") "alien_ml_")))))))
 
 ;; Put a disabled declaration next to a valid one so the test cannot pass with just a no-exports error.
 (def- conditional-header ((label str) (start str) (body str)) -> i64 !io
@@ -134,6 +136,21 @@
 ;; Obtain one section header offset in the unmodified fixture.
 (def- fixture-section ((image str) (kind i64)) -> i64
   (find-section image kind (bytes-u64-at image 40) (bytes-u16-at image 60)))
+
+;; Appends (128 - phnum) empty program headers after the real table.
+(def- wide128-pad ((acc str) (k i64)) -> str
+  (if (fx<= k 0)
+    acc
+    (wide128-pad (bytes-concat (list acc (s/repeat (bytes-byte 0) 56))) (fx- k 1))))
+
+;; Build an image with a 128-entry program header table at the file end,
+;; copying the real entries first and padding with empty ones.
+(def- wide128 ((image str) (phoff i64) (phnum i64)) -> str
+  (let ((n (len image)))
+    (bytes-concat (list
+      (replace-bytes (replace-bytes image 32 (bytes-u64 n)) 56 (elf-half 128))
+      (sub image phoff (fx+ phoff (fx* phnum 56)))
+      (wide128-pad "" (fx- 128 phnum))))))
 
 ;; Read the section's byte offset for constructing single-field mutations.
 (def- fixture-section-data ((image str) (kind i64)) -> i64
@@ -227,9 +244,11 @@
          (kind-error (list (cat "required export is not STB_GLOBAL/STT_FUNC: " required)))
          (vis-error (list (cat "required export is not STV_DEFAULT: " required)))
          (outside (list (cat "required export is outside executable PT_LOAD: " required))))
-    (fx+ (check-image root dir (hash-in-unreadable-load image 1879048182 1879047925)
+    (fx+ (fx+ (check-image root dir (wide128 image (bytes-u64-at image 32) (bytes-u16-at image 56))
+                      "128 program headers accepted" (fx+ (len image) (* 56 128)))
+      (check-image root dir (hash-in-unreadable-load image 1879048182 1879047925)
                       "DT_GNU_HASH in a non-readable PT_LOAD"
-                      '("dynamic hash table is outside readable PT_LOAD"))
+                      '("dynamic hash table is outside readable PT_LOAD")))
       (run-mutations root dir image
       (list
         (vec "ELF32 rejected" 4 (bytes-byte 1) '("candidate is not ELFCLASS64"))
