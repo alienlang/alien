@@ -636,6 +636,7 @@
       (check "refuse relative without session" (null (confine-info "data.bin" "" nil)))
       (check-eq "relative under session" "data.bin" (confine-leaf "data.bin" root nil))
       (check "refuse parent escape" (null (confine-info (sh/path-join root "../data.bin") "" (list root))))
+      (check "absolute path valid with root as session root" (not (null (confine-info good root nil))))
       (check "no fd leak in confine" (fx= before (fd-count)))
       t)))
 

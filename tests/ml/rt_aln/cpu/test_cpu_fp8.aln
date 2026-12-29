@@ -324,6 +324,19 @@
   (let ((r (rt/verb-dispatch reg st verb args)))
     (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)) (cat verb " expected " code))))
 
+;; Uncovered rows: F64 quantize input refusal, lowercase layout.
+(def- check-uncovered ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((f64t (tensor st (rt/DT-F64) (list 1 1))) (x (tensor st (rt/DT-F32) (list 1 1))) (q (tensor st (rt/DT-U8) (list 1 1))) (s (tensor st (rt/DT-F32) (list))))
+    (ffi-write-f32 (rt/tensorslot-host-ptr s) 0 1.0)
+    (check (and (eq (car (rt/verb-dispatch reg st "FP8_QUANTIZE_E4M3" (list (handle f64t)))) 'err)
+                (equal (rt/rterr-code (cdr (rt/verb-dispatch reg st "FP8_QUANTIZE_E4M3" (list (handle f64t))))) "ERR_DTYPE"))
+           "F64 as quantize input refused")
+    (let ((qargs (list (handle q) (handle q) (handle s) (handle s))))
+      (check (and (eq (car (rt/verb-dispatch reg st "FP8_GEMM_CPU" (append qargs (list "1" "1" "1" "nn")))) 'err)
+                  (equal (rt/rterr-code (cdr (rt/verb-dispatch reg st "FP8_GEMM_CPU" (append qargs (list "1" "1" "1" "nn"))))) "ERR_INVALID_ARG"))
+             "lowercase layout refused"))
+    t))
+
 ;; Cover malformed calls, wrong geometry, invalid scales and stale handles.
 (def- check-errors ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
   (let* ((x (tensor st (rt/DT-F32) (list 1 1)))
@@ -398,6 +411,7 @@
     (check-gemm-layout reg st "TT")
     (check-gemm-ties reg st)
     (print "[PASS] FP8 GEMM F32 reference and BF16 output, 4 layouts x 4 scale pairs")
+    (check-uncovered reg st)
     (check-errors reg st)
     (test-poisoned reg)
     (print "[PASS] FP8 dispatch errors and no allocation on failure")
