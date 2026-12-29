@@ -22,12 +22,19 @@
 (const-cstr msg-poisoned "ERR_SESSION_POISONED session is poisoned")
 (const-cstr msg-cuda "ERR_CUDA CUDA operation failed")
 (const-cstr msg-init "ERR_INIT bridge unavailable")
+(const-cstr msg-vulkan "ERR_NO_VULKAN runtime was built without Vulkan support")
+(const-cstr msg-cuda-na "ERR_NO_CUDA this bridge is built for the CPU only")
+(const-cstr msg-backend "ERR_INVALID_ARG invalid backend: ")
+(const-cstr sym-free "free")
 
-;; Indexed by the negated ABI status, including zero for no error.
+;; Entries 0 to 12 are indexed by the negated ABI status, including zero for no error. Entries 13 and 14
+;; name an accelerator that is not built in, 15 is the prefix of the unknown-backend text, and 16 is the
+;; symbol whose address becomes the destructor of the buffer key.
 (const-ptr-table messages
   ((const-addr msg-ok) (const-addr msg-invalid) (const-addr msg-busy) (const-addr msg-closed)
    (const-addr msg-too-large) (const-addr msg-rpc) (const-addr msg-oom) (const-addr msg-stale)
-   (const-addr msg-dtype) (const-addr msg-unsupported) (const-addr msg-poisoned) (const-addr msg-cuda) (const-addr msg-init)))
+   (const-addr msg-dtype) (const-addr msg-unsupported) (const-addr msg-poisoned) (const-addr msg-cuda) (const-addr msg-init)
+   (const-addr msg-vulkan) (const-addr msg-cuda-na) (const-addr msg-backend) (const-addr sym-free)))
 
 ;; Returns a NUL-terminated diagnostic whose lifetime is independent of the registry.
 (def ml_bridge_message ((idx i64)) -> i64

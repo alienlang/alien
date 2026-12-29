@@ -16,6 +16,8 @@
 (extern-c c-barrier-wait "pthread_barrier_wait" ((bar c-ptr)) -> i32)
 (extern-c c-barrier-destroy "pthread_barrier_destroy" ((bar c-ptr)) -> i32)
 (extern-c c-key-create "pthread_key_create" ((key c-ptr) (destructor c-ptr)) -> i32)
+(extern-c c-key-delete "pthread_key_delete" ((key u32)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((what i32) (limits c-ptr)) -> i32)
 (extern-c c-fork "fork" () -> i32)
 (extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
 (extern-c c-alarm "alarm" ((seconds u32)) -> u32)
@@ -114,7 +116,25 @@
 
 ;; Read the per-thread diagnostic without transferring ownership of its C string.
 (def- last-error ((lib int)) -> str !ffi
-  (or (ffi-read-cstr (last-error-address lib) 96) (error "last error has no text")))
+  (or (ffi-read-cstr (last-error-address lib) 128) (error "last error has no text")))
+
+;; Ask for a context on a named backend that must be refused, and return the diagnostic.
+(def- refused ((lib int) (name str)) -> str !ffi
+  (if (= (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) (sym lib "alien_ml_ffi_gpu_create") name 0 1) 0) (last-error lib)
+    (error (cat "backend was accepted: " name))))
+
+;; The exact text for an unknown backend, which keeps the first 64 bytes of its name.
+(def- unknown-text ((name str)) -> str
+  (cat "ERR_INVALID_ARG invalid backend: " (sub name 0 (if (fx> (len name) 64) 64 (len name)))))
+
+;; Memcheck cannot run every check below; each one that it skips prints a note.
+(def- under-memcheck? () -> bool !fs-ro
+  (s/contains (read-file "/proc/self/maps") "/vgpreload_"))
+
+;; Fail on an unknown backend and return the borrowed pointer to its text.
+(def- named-pointer ((lib int) (name str)) -> int !ffi
+  (refused lib name)
+  (last-error-address lib))
 
 ;; Dispose is separate from Alien's enclosing DSO lifecycle.
 (def- dispose ((lib int)) -> i64 !ffi
@@ -127,6 +147,10 @@
                 (= (ffi-read-u64 out 0) 8) (= (ffi-read-u64 dst 0) 0)
                 (s/starts-with (last-error lib) "ERR_TOO_LARGE"))
       "download overflow reports required bytes without modifying data")
+    (check (and (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32) raw st h dst 9223372036854775808 out) 0)
+                (= (ffi-read-u64 out 0) 8) (= (ffi-read-u32 dst 0) 1069547520) (= (ffi-read-u32 dst 4) 3222274048)
+                (progn (ffi-memset dst 0 8) (equal (last-error lib) "")))
+      "raw download reads a 2^63 capacity as unsigned")
     (check (and (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32) raw st h dst 18446744073709551615 out) 0)
                 (= (ffi-read-u64 out 0) 8) (= (ffi-read-u32 dst 0) 1069547520) (= (ffi-read-u32 dst 4) 3222274048)
                 (equal (last-error lib) ""))
@@ -283,6 +307,54 @@
 (def- exhaust-keys? ((cell int) (left i64)) -> bool !ffi
   (and (fx> left 0) (or (not (fx= (c-key-create cell 0) 0)) (exhaust-keys? cell (fx- left 1)))))
 
+;; Counts the pthread keys that are still free by taking them all and giving them back.
+(def- free-keys ((cell int)) -> i64 !ffi
+  (if (not (fx= (c-key-create cell 0) 0)) 0
+    (let* ((key (ffi-read-u32 cell 0)) (n (fx+ (free-keys cell) 1)))
+      (c-key-delete key)
+      n)))
+
+;; Drain the C heap: with no address space left to map, allocate until even 128 bytes are refused.
+(def- drain-heap? ((left i64)) -> bool !ffi
+  (and (fx> left 0) (or (= (c-calloc 1 128) 0) (drain-heap? (fx- left 1)))))
+
+;; RLIMIT_AS is 9 on Linux. The child exits right after this, so nothing is given back.
+(def- exhaust-heap? ((cell int)) -> bool !ffi
+  (ffi-memset cell 0 16)
+  (and (fx= (c-setrlimit 9 cell) 0) (drain-heap? 10000000)))
+
+;; Without a buffer an unknown name falls back to the fixed text, twice at one address, and a later
+;; success still clears it.
+(def- fallback-status ((lib int) (buf int) (heap bool)) -> i64 !ffi
+  (let ((st (open-cpu lib)) (want "ERR_INVALID_ARG invalid argument"))
+    (cond
+      ((= st 0) 7)
+      ((not (if heap (exhaust-heap? buf) (exhaust-keys? buf 4096))) 8)
+      ((not (and (equal (refused lib "bogus") want) (equal (refused lib "another") want))) 9)
+      ((not (= (last-error-address lib) (last-error-address lib))) 10)
+      ((or (not (fx= (session-call lib "alien_ml_ffi_destroy" st) 0)) (not (equal (last-error lib) ""))) 11)
+      (t 0))))
+
+;; The child starts with no error, can still read its parent's text, and reuses the surviving thread's
+;; buffer instead of leaking it. text is the pointer that the parent got for "fork_parent".
+(def- inherited-name-status ((lib int) (text int)) -> i64 !ffi
+  (cond
+    ((not (equal (last-error lib) "")) 12)
+    ((not (equal (ffi-read-cstr text 128) (unknown-text "fork_parent"))) 13)
+    ((not (= (named-pointer lib "fork_child") text)) 14)
+    ((not (equal (last-error lib) (unknown-text "fork_child"))) 15)
+    (t 0)))
+
+;; The parent has a registry but no buffer key yet. The child trades the parent's index key for its own and makes one
+;; buffer key. A child that took the parent's empty key slot for a real key would make none, and write to a key of
+;; somebody else.
+(def- first-name-status ((lib int) (buf int)) -> i64 !ffi
+  (let ((before (free-keys buf)))
+    (cond
+      ((not (equal (refused lib "first_in_child") (unknown-text "first_in_child"))) 16)
+      ((not (fx= (free-keys buf) (fx- before 1))) 17)
+      (t 0))))
+
 ;; These cases must call dispose or last_error before any child-local registry exists.
 (def- child-status ((lib int) (st int) (buf int) (mode sym)) -> i64 !ffi
   (cond
@@ -292,18 +364,31 @@
     ((eq mode 'key-exhaustion)
      (if (and (exhaust-keys? buf 4096) (= (open-cpu lib) 0) (equal (last-error lib) "ERR_INIT bridge unavailable")
               (= (last-error-address lib) (last-error-address lib))) 0 6))
+    ((eq mode 'no-buffer-key) (fallback-status lib buf nil))
+    ((eq mode 'no-memory) (fallback-status lib buf t))
+    ((eq mode 'names) (inherited-name-status lib st))
+    ((eq mode 'first-name) (first-name-status lib buf))
     (t (fork-child-status lib st buf (eq mode 'live)))))
 
 ;; Fork only with the DSO quiescent. Reap the child and require a normal zero exit, not a signal.
 (def- check-fork ((lib int) (st int) (buf int) (mode sym) (label str)) -> nil (!ffi !io)
   (let ((pid (c-fork)))
     (if (fx= pid 0)
-      (progn (c-alarm 10) (c-exit (child-status lib st buf mode)))
+      ;; The child drops its copy of the scratch block, so that Memcheck can require zero leaks here too.
+      (let ((status (progn (c-alarm 10) (child-status lib st buf mode))))
+        (c-free buf)
+        (c-exit status))
       (progn
         (check (fx> pid 0) (cat "fork: " label))
         (check (fx= (c-waitpid pid buf 0) pid) (cat "waitpid: " label))
         (let ((status (ffi-read-i32 buf 0)))
           (check (fx= status 0) (cat label "; child wait status " (str status))))))))
+
+;; Memcheck cannot follow these children: one takes away all address space, and the others abandon their
+;; copy of the parent's registry and sessions on purpose, which counts as a leak.
+(def- check-native-fork ((lib int) (st int) (buf int) (mode sym) (label str)) -> nil (!ffi !io !fs-ro)
+  (if (under-memcheck?) (progn (print (cat "[NOTE] native runs only: " label)) nil)
+    (check-fork lib st buf mode label)))
 
 ;; Poison dst plus one guard byte before it and eight after its 64-byte span with
 ;; 0xA5 before every exec call, so stale bytes can never satisfy a reply check and
@@ -607,15 +692,11 @@
   (let ((gpu (sym lib "alien_ml_ffi_gpu_create")))
     (check (and (fx= (session-call lib "alien_ml_ffi_gpu_is_cuda" st) 0)
                 (fx= (session-call lib "alien_ml_ffi_cuda_sync" st) 0)
-                (= (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) gpu "cuda" 0 1) 0)
-                (s/starts-with (last-error lib) "ERR_UNSUPPORTED")) "CPU sync succeeds; CUDA create is explicitly unsupported")
-    (check (and (= (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) gpu "vulkan" 0 1) 0)
-                (s/starts-with (last-error lib) "ERR_UNSUPPORTED")
-                (= (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) gpu "bogus" 0 1) 0)
-                (s/starts-with (last-error lib) "ERR_INVALID_ARG")
-                (= (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) gpu "auto" 0 1) 0)
-                (s/starts-with (last-error lib) "ERR_UNSUPPORTED"))
-      "[A] vulkan and auto-with-device fail closed as bridge policy (not C parity); bogus fails closed")
+                (equal (refused lib "cuda") "ERR_NO_CUDA this bridge is built for the CPU only")
+                (equal (refused lib "vulkan") "ERR_NO_VULKAN runtime was built without Vulkan support"))
+      "CPU sync succeeds; CUDA and Vulkan say how the bridge was built, not that a driver failed")
+    (check (equal (refused lib "auto") "ERR_UNSUPPORTED backend unavailable in this bridge")
+      "auto with a device fails closed")
     (let ((auto1 (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) gpu "auto" -1 1)))
       (check (and (> auto1 0) (fx= (session-call lib "alien_ml_ffi_destroy" auto1) 0))
         "auto without device creates a CPU context")))
@@ -636,11 +717,133 @@
               (s/starts-with (last-error lib) "ERR_INVALID_ARG"))
     "pool cap accepts 16777216 MiB and rejects one more"))
 
+;; Each name must come back exactly, up to its first 64 bytes.
+(def- check-names ((lib int) (names (list str))) -> nil (!ffi !io)
+  (if (null names) nil
+    (let ((name (car names)) (got (refused lib (car names))))
+      (check (equal got (unknown-text name))
+        (cat "unknown backend of " (str (len name)) " bytes: " (sub name 0 (if (fx> (len name) 16) 16 (len name)))))
+      (check-names lib (cdr names)))))
+
+;; Pin the unknown-backend text at its limits, and the lifetime of the pointer to it.
+(def- check-backend-names ((lib int)) -> nil (!ffi !io)
+  (let* ((a16 "abcdefghijklmnop") (a64 (cat a16 a16 a16 a16)) (block (c-calloc 1 64))
+         (create (sym lib "alien_ml_ffi_create")) (mine (named-pointer lib a64)))
+    ;; The empty name right after a 64-byte one also shows that no stale tail survives. The two-byte
+    ;; character near the end of the list is split at byte 64, as it is in C.
+    (check-names lib (list "" "c" "cpuXXXX" "cpux" "cp" "CPU" "vulkanX" "vulkan1.3" "autoauto"
+                           (sub a64 0 63) a64 (cat a64 "Z") (cat a64 a64 a64) (cat (sub a64 0 63) (bytes-byte 195) (bytes-byte 169)) "x"))
+    (check (= (last-error-address lib) mine) "one thread keeps one buffer for every unknown name")
+    (check (not (= block 0)) "unterminated name allocation")
+    (ffi-write-bytes block 64 a64)
+    (check (and (= (call-c-fn (c-fn (c-ptr i32) -> c-ptr) create block 1) 0) (equal (last-error lib) (unknown-text a64)))
+      "a name without a NUL is read for 64 bytes only")
+    (c-free block)
+    (session-call lib "alien_ml_ffi_gpu_is_cuda" 1)
+    (check (and (equal (last-error lib) "ERR_CLOSED session is not live") (equal (ffi-read-cstr mine 128) (unknown-text a64)))
+      "a fixed diagnostic leaves the text of an earlier unknown backend in place")))
+
+;; Runs on a foreign pthread: report one unknown backend, keep the pointer, and exit.
+(def- once-worker ((arg int)) -> int !ffi
+  (let ((lib (ffi-read-ptr arg 0)))
+    (ffi-write-ptr arg 32 (named-pointer lib "short_lived"))
+    (if (fx= (call-c-fn (c-fn () -> i32) (sym lib "alien_lib_thread_detach")) 0) 1 0)))
+
+(export-c "p1_bridge_once_worker" once-worker ((arg c-ptr)) -> c-ptr)
+
+;; True when a thread is given the address of an earlier thread's buffer. Buffers that are never freed
+;; all have different addresses.
+(def- buffer-reused? ((lib int) (start int) (arg int) (seen (list int)) (left i64)) -> bool !ffi
+  (if (fx= left 0) nil
+    (progn
+      (ffi-write-ptr arg 0 lib)
+      (if (and (fx= (c-thread-start (ffi-ptr-add arg 16) 0 start arg) 0)
+               (fx= (c-thread-join (ffi-read-u64 arg 16) (ffi-ptr-add arg 24)) 0) (= (ffi-read-ptr arg 24) 1))
+        (let ((p (ffi-read-ptr arg 32)))
+          (or (not (null (member p seen))) (buffer-reused? lib start arg (cons p seen) (fx- left 1))))
+        (error "short-lived pthread failed")))))
+
+;; Runs on a foreign pthread, in step with check-thread-buffers. Never return early, or the others hang.
+(def- name-worker ((arg int)) -> int !ffi
+  (let* ((lib (ffi-read-ptr arg 0)) (bar (ffi-read-ptr arg 8)) (name (or (ffi-read-cstr (ffi-ptr-add arg 48) 80) "?"))
+         (detach (sym lib "alien_lib_thread_detach")))
+    (c-barrier-wait bar)
+    (let ((p (named-pointer lib name)))
+      (c-barrier-wait bar)
+      (ffi-write-i64 arg 40 (if (equal (last-error lib) (unknown-text name)) 1 0))
+      (c-barrier-wait bar)
+      (c-barrier-wait bar)
+      (let* ((kept (equal (ffi-read-cstr p 128) (unknown-text name)))
+             (gone (equal (last-error lib) "ERR_INIT bridge unavailable"))
+             (detached (fx= (call-c-fn (c-fn () -> i32) detach) 0)))
+        (c-barrier-wait bar)
+        (c-barrier-wait bar)
+        (if (and kept gone detached (equal (ffi-read-cstr p 128) (unknown-text name))) 1 0)))))
+
+(export-c "p1_bridge_name_worker" name-worker ((arg c-ptr)) -> c-ptr)
+
+;; A name worker's record: library, barrier, pthread id, join result, spare, own-name flag, and its name.
+(def- start-namers ((arg int) (left i64) (start int) (lib int) (bar int)) -> nil (!ffi !io)
+  (if (fx= left 0) nil
+    (let ((name (cat "backend_of_thread_" (str left))))
+      (ffi-write-ptr arg 0 lib)
+      (ffi-write-ptr arg 8 bar)
+      (ffi-write-bytes (ffi-ptr-add arg 48) (len name) name)
+      (if (fx= (c-thread-start (ffi-ptr-add arg 16) 0 start arg) 0)
+        (start-namers (ffi-ptr-add arg 128) (fx- left 1) start lib bar)
+        (error "pthread_create for backend names")))))
+
+;; Whether every worker read its own name back while all the others held theirs.
+(def- own-names? ((arg int) (left i64)) -> bool !ffi
+  (or (fx= left 0) (and (= (ffi-read-i64 arg 40) 1) (own-names? (ffi-ptr-add arg 128) (fx- left 1)))))
+
+;; Join every name worker, even after one reports a failure.
+(def- join-namers ((arg int) (left i64) (ok bool)) -> bool !ffi
+  (if (fx= left 0) ok
+    (let ((joined (c-thread-join (ffi-read-u64 arg 16) (ffi-ptr-add arg 24))))
+      (join-namers (ffi-ptr-add arg 128) (fx- left 1) (and (fx= joined 0) (= (ffi-read-ptr arg 24) 1) ok)))))
+
+;; Dispose, shut down and unload the bridge while other threads still hold buffers, then let them exit.
+(def- check-thread-buffers ((lib int) (worker int)) -> nil (!ffi !io)
+  (let* ((n 4) (mem (c-calloc 1 (fx+ 64 (fx* n 128)))) (records (ffi-ptr-add mem 64)))
+    (check (and (not (= mem 0)) (fx= (c-barrier-init mem 0 (fx+ n 1)) 0)) "set up backend name threads")
+    (c-alarm 60)
+    (start-namers records n (sym worker "p1_bridge_name_worker") lib mem)
+    (c-barrier-wait mem)
+    (let ((mine (named-pointer lib "backend_of_main")))
+      (c-barrier-wait mem)
+      (c-barrier-wait mem)
+      (check (and (own-names? records n) (equal (last-error lib) (unknown-text "backend_of_main")))
+        "5 threads that fail on different unknown backends each read back their own name")
+      (session-call lib "alien_ml_ffi_gpu_is_cuda" 1)
+      (let ((closed (last-error-address lib)) (keys (free-keys (ffi-ptr-add mem 48))))
+        (check (and (fx= (dispose lib) 0) (equal (ffi-read-cstr closed 96) "ERR_CLOSED session is not live")
+                    (equal (last-error lib) "ERR_INIT bridge unavailable")
+                    (= (last-error-address lib) (last-error-address lib)))
+          "last-error pointers remain static across terminal bridge disposal")
+        (check (fx= (free-keys (ffi-ptr-add mem 48)) (fx+ keys 1))
+          "disposal gives back the index key and keeps the buffer key, so exiting threads still free their buffers"))
+      (check (equal (ffi-read-cstr mine 128) (unknown-text "backend_of_main"))
+        "the text of an unknown backend outlives disposal")
+      (c-barrier-wait mem)
+      (c-barrier-wait mem)
+      (check (and (fx= (call-c-fn (c-fn () -> i32) (sym lib "alien_lib_thread_detach")) 0)
+                  (fx= (call-c-fn (c-fn () -> i32) (sym lib "alien_lib_shutdown")) 0)) "bridge and Alien runtime release cleanly")
+      (check (fx= (c-close lib) 0) "dlclose succeeds for the bridge while 4 threads hold buffers")
+      (c-barrier-wait mem)
+      (check (join-namers records n t) "each thread's text outlives disposal and dlclose until that thread exits")
+      (check (equal (ffi-read-cstr mine 128) (unknown-text "backend_of_main")) "other threads' exits leave this thread's text alone"))
+    (c-alarm 0)
+    (check (fx= (c-barrier-destroy mem) 0) "backend name threads are done with their barrier")
+    (c-free mem)))
+
 ;; Exercise every requested symbol, then cleanly tear down both the bridge and its embedding runtime.
-(def- exercise ((lib int) (worker int) (buf int)) -> nil (!ffi !io)
+(def- exercise ((lib int) (worker int) (buf int)) -> nil (!ffi !io !fs-ro)
   (check (and (= (call-c-fn (c-fn () -> u32) (sym lib "alien_ml_ffi_abi_version")) 1)
               (= (call-c-fn (c-fn () -> u32) (sym lib "alien_ml_dlpack_abi_version")) 1)) "both ABI versions are 1")
   (check-fork lib 0 buf 'dispose "child with an uninitialized registry can dispose on its first call")
+  (check-fork lib 0 buf 'no-buffer-key "an unknown backend without a buffer key falls back to the fixed text")
+  (check-native-fork lib 0 buf 'no-memory "an unknown backend without memory falls back to the fixed text")
   (let* ((st (open-cpu lib)) (id (session-id lib st))
          (other (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) (sym lib "alien_ml_ffi_gpu_create") "cpu" 0 1)))
     (check (and (> id 0) (> (session-id lib other) id)
@@ -650,11 +853,15 @@
     (check-tensors lib st other buf)
     (check-dtypes lib st buf)
     (check-controls lib st buf)
+    (check-native-fork lib st buf 'first-name "child makes its own buffer key when its parent never needed one")
+    (check-backend-names lib)
+    (check-native-fork lib (named-pointer lib "fork_parent") buf 'names "child keeps its thread's unknown-backend text and buffer")
+    (check (equal (last-error lib) (unknown-text "fork_parent")) "child leaves the parent's unknown-backend text alone")
     (check-tls lib worker st buf)
     (session-call lib "alien_ml_ffi_gpu_is_cuda" 1)
-    (check-fork lib st buf 'dispose "child can dispose on its first call despite live parent sessions")
-    (check-fork lib st buf 'key-exhaustion "last error is static and non-NULL when registry initialization fails")
-    (check-fork lib st buf 'live "child rejects a live parent token and round trips a fresh CPU tensor")
+    (check-native-fork lib st buf 'dispose "child can dispose on its first call despite live parent sessions")
+    (check-native-fork lib st buf 'key-exhaustion "last error is static and non-NULL when registry initialization fails")
+    (check-native-fork lib st buf 'live "child rejects a live parent token and round trips a fresh CPU tensor")
     (check (and (s/starts-with (last-error lib) "ERR_CLOSED") (= (session-id lib st) id)
                 (stats lib st buf 1 0)) "child leaves the parent's session, tensor and diagnostic intact")
     (check-exec lib st buf)
@@ -668,16 +875,14 @@
                   (fx= (session-call lib "alien_ml_ffi_destroy" st) -3) (stats lib next buf 0 0)
                   (fx= (dispose lib) -2) (fx= (session-call lib "alien_ml_ffi_destroy" next) 0))
         "NULL backend defaults to auto; a stale token cannot affect a new session")
-      (check-fork lib next buf 'idle "child can also initialize after the parent destroys all sessions")
-      (check-fork lib next buf 'dispose "child can dispose an inherited empty registry on its first call")))
-  (session-call lib "alien_ml_ffi_gpu_is_cuda" 1)
-  (let ((closed (last-error-address lib)))
-    (check (and (fx= (dispose lib) 0) (equal (ffi-read-cstr closed 96) "ERR_CLOSED session is not live")
-                (equal (last-error lib) "ERR_INIT bridge unavailable")
-                (= (last-error-address lib) (last-error-address lib)))
-      "last-error pointers remain static across terminal bridge disposal"))
-  (check (and (fx= (call-c-fn (c-fn () -> i32) (sym lib "alien_lib_thread_detach")) 0)
-              (fx= (call-c-fn (c-fn () -> i32) (sym lib "alien_lib_shutdown")) 0)) "bridge and Alien runtime release cleanly"))
+      (check-native-fork lib next buf 'idle "child can also initialize after the parent destroys all sessions")
+      (check-native-fork lib next buf 'dispose "child can dispose an inherited empty registry on its first call")))
+  (if (under-memcheck?) (print "[NOTE] native runs only: buffer reuse, which Memcheck delays; its leak check covers exited threads")
+    (let ((rec (c-calloc 1 128)))
+      (check (and (not (= rec 0)) (buffer-reused? lib (sym worker "p1_bridge_once_worker") rec nil 64))
+        "a thread's unknown-backend buffer is freed when the thread exits")
+      (c-free rec)))
+  (check-thread-buffers lib worker))
 
 ;; Open with RTLD_NOW so missing imports cannot pass silently.
 (def- open-library ((path str)) -> int !ffi
@@ -687,7 +892,7 @@
 ;; Build the DSO and the worker in a private directory; leave no generated source files.
 ;; The 105-byte scratch holds a 32-byte command, one guard byte, a 64-byte dst
 ;; and eight guard bytes after it.
-(def- run-in ((wd str) (alien str) (nm str) (target str) (flags (list str))) -> nil (!ffi !exec !io !try)
+(def- run-in ((wd str) (alien str) (nm str) (target str) (flags (list str))) -> nil (!ffi !exec !fs-ro !io !try)
   (let* ((so (build-bridge wd alien target flags)) (worker-so (sh/path-join wd "worker.so")))
     (checked-output (cons alien (append flags
       (list "--lib" "--lib-prefix" "p1_worker_" "--lib-dir" "lib" "--link-shared" worker-so
@@ -696,7 +901,7 @@
       (if (= buf 0) (error "test scratch allocation failed")
         (unwind-protect (progn (check-symbols nm so lib) (exercise lib worker buf)) (c-free buf)))
       (check (and (fx= (call-c-fn (c-fn () -> i32) (sym worker "p1_worker_alien_lib_shutdown")) 0)
-                  (fx= (c-close worker) 0) (fx= (c-close lib) 0)) "dlclose succeeds for the worker and bridge"))))
+                  (fx= (c-close worker) 0) (= (c-open so 6) 0)) "dlclose succeeds for the worker, and the bridge is gone"))))
 
 ;; Run from the repository root; the outer suite preflights the hosted compiler and nm.
 (def main () -> i64 (!ffi !io !fs-ro !exec !try)
