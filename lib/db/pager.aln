@@ -1147,14 +1147,15 @@
   (def- recount ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
     (let* (((s1 !i64-vec) (count-from st (PG-FIXMIN) 0)) (n (rd s1 (hx r0))))
       (if (or (errp s1) (fx< n 1)) (set-err s1 (PG-ERR-CORRUPT)) (op-end (wr (wal-rec (op-begin s1) (wx rowset) 5 0 n 0) (hx rows) n)))))
-  ;; k plus the rows of the leaf that covers key and of all after it, into r0. The upper bound of a leaf (see descend-get,
-  ;; mode 1) leads to the next one. The count of a page is right also while a leaf in memory has a gap, and no page is
-  ;; kept: the pool may have fewer frames than the tree has levels.
+  ;; k plus the rows of the leaf that covers key and of all after it, into r0. The last leaf is the one without a right
+  ;; sibling, as in a scan: its upper bound can't tell, since the largest key can be a separator too. From any other leaf
+  ;; that bound (see descend-get, mode 1) leads to the next one. The count of a page is right also while a leaf in memory
+  ;; has a gap, and no page is kept: the pool may have fewer frames than the tree has levels.
   (def- count-from ((st !i64-vec) (key i64) (k i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((root (rd st (hx root))) ((s1 !i64-vec) (descend-get st root key 1 (PG-FIXMIN) (PG-FIXMAX))) (f (rd s1 (hx r2))) (hi (rd s1 (hx bhi))))
       (if (fx< f 0) s1
-        (let ((n (fx+ k (rd s1 (fx+ (fb s1 f) (px n))))))
-          (cond ((fx= hi (PG-FIXMAX)) (wr s1 (hx r0) n)) ((fx<= hi key) (set-err s1 (PG-ERR-CORRUPT))) (t (count-from s1 hi n)))))))
+        (let* ((b (fb s1 f)) (n (fx+ k (rd s1 (fx+ b (px n))))))
+          (cond ((fx= (rd s1 (fx+ b (px right))) 0) (wr s1 (hx r0) n)) ((fx<= hi key) (set-err s1 (PG-ERR-CORRUPT))) (t (count-from s1 hi n)))))))
   ;; == 9. Range scan cursor ==
   ;; Inner scan loop over entry words e .. end-1 of one leaf: writes cnt/sum/done(1|0) into scann/r0/r1.
   (def- scan-run ((st !i64-vec) (e i64) (end i64) (hi i64) (limit i64) (cnt i64) (sum i64)) -> !i64-vec
