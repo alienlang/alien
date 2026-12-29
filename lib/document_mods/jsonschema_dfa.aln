@@ -361,14 +361,14 @@
               nil
               (collect-fixed-ranges (cdr its) (fill lo-b lo rlo) (fill hi-b lo rhi))))))))
 
-  ;; Packs 7-byte SWAR lo/chi words into dst vectors for fixed lengths 22..56 (last word overlaps at n-7).
-  (def- fill-swar-n ((los str) (his str) (n i64) (k i64) (nw i64) (dl !i64-vec) (dc !i64-vec)) -> (pair i64-vec i64-vec)
+  ;; Packs w-byte SWAR lo/chi words of n fixed positions into dst vectors (the last word overlaps at n - w).
+  (def- fill-swar ((los str) (his str) (n i64) (w i64) (k i64) (nw i64) (dl !i64-vec) (dc !i64-vec)) -> (values i64-vec i64-vec)
     (if (fx>= k nw)
-      (let ((l1 dl) (c1 dc)) (cons l1 c1))
-      (let ((off (if (fx= (fx+ k 1) nw) (fx- n 7) (fx* k 7))))
-        (fill-swar-n los his n (fx+ k 1) nw
-                     (i64-vec-set dl k (pack-swar los off 7 0 nil 0))
-                     (i64-vec-set dc k (pack-swar his off 7 0 t 0))))))
+      (let ((l1 dl) (c1 dc)) (values l1 c1))
+      (let ((off (if (fx= (fx+ k 1) nw) (fx- n w) (fx* k w))))
+        (fill-swar los his n w (fx+ k 1) nw
+                   (i64-vec-set dl k (pack-swar los off w 0 nil 0))
+                   (i64-vec-set dc k (pack-swar his off w 0 t 0))))))
 
   ;; Builds a zero-table SWAR matcher (PFSwar2/PFSwar3/PFSwarN) when its is a fixed-length sequence of single ASCII ranges.
   (def- build-swar-fixed ((its (list Item))) -> (? (pair Pat i64))
@@ -376,28 +376,21 @@
       (if (fx<= flen 0)
         nil
         (let ((rh (collect-fixed-ranges its (strbuf-new flen) (strbuf-new flen))))
-          (if (null rh)
-            nil
-            (let ((los (car rh)) (his (cdr rh)))
-              (cond
-                ((fx= flen 1) (cons (PFSwar2 1 1 0 (byte los 0) (byte his 0) 0 0) 0))
-                ((fx<= flen 6)
-                 (let* ((w (if (fx<= flen 3) 2 4)) (o1 (fx- flen w)))
-                   (cons (PFSwar2 flen w o1 (pack-swar los 0 w 0 nil 0) (pack-swar his 0 w 0 t 0)
-                                  (pack-swar los o1 w 0 nil 0) (pack-swar his o1 w 0 t 0)) 0)))
-                ((fx<= flen 14)
-                 (let ((o1 (fx- flen 7)))
-                   (cons (PFSwar2 flen 7 o1 (pack-swar los 0 7 0 nil 0) (pack-swar his 0 7 0 t 0)
-                                  (pack-swar los o1 7 0 nil 0) (pack-swar his o1 7 0 t 0)) 0)))
-                ((fx<= flen 21)
-                 (let ((o2 (fx- flen 7)))
-                   (cons (PFSwar3 flen o2 (pack-swar los 0 7 0 nil 0) (pack-swar his 0 7 0 t 0)
-                                  (pack-swar los 7 7 0 nil 0) (pack-swar his 7 7 0 t 0)
-                                  (pack-swar los o2 7 0 nil 0) (pack-swar his o2 7 0 t 0)) 0)))
-                (t
-                 (let* ((nw (fx+ (fx/ (fx- flen 1) 7) 1))
-                        (pv (fill-swar-n los his flen 0 nw (i64-vec-make nw 0) (i64-vec-make nw 0))))
-                   (cons (PFSwarN flen (car pv) (cdr pv)) 0))))))))))
+          (cond
+            ((null rh) nil)
+            ((fx= flen 1) (cons (PFSwar2 1 1 0 (byte (car rh) 0) (byte (cdr rh) 0) 0 0) 0))
+            (t
+             (let* ((w (cond ((fx<= flen 3) 2) ((fx<= flen 6) 4) (t 7)))
+                    (nw (fx+ (fx/ (fx- flen 1) w) 1)))
+               (bind ((ls i64-vec) (cs i64-vec))
+                     (fill-swar (car rh) (cdr rh) flen w 0 nw (i64-vec-make nw 0) (i64-vec-make nw 0))
+                 (cons (cond
+                         ((fx<= flen 14)
+                          (PFSwar2 flen w (fx- flen w) (at ls 0) (at cs 0) (at ls (fx- nw 1)) (at cs (fx- nw 1))))
+                         ((fx<= flen 21)
+                          (PFSwar3 flen (fx- flen 7) (at ls 0) (at cs 0) (at ls 1) (at cs 1) (at ls 2) (at cs 2)))
+                         (t (PFSwarN flen ls cs)))
+                       0)))))))))
 
   ;; Splits leading fixed single-byte literal items (up to 64 bytes) into a prefix string, returning (pref . rest).
   (def- split-lit-prefix ((its (list Item)) (out !strbuf) (plen i64)) -> (pair str (list Item))
@@ -716,20 +709,18 @@
                (nx (nexts ps 0 k (i64-vec-make (fx+ k 1) 0)))
                (fin (finals ps k k 0))
                (sg (sigs ps 0 k (i64-vec-make 128 0)))
-               (colmap (columns sg 0 (map) nil))
-               (cols-of (car colmap))
-               (col-sigs (cdr colmap))
                ((st0 !i64-vec) (i64-vec-set (i64-vec-make 255 0) 0 1))
                (lim (if (fx< cap (max-states)) cap (max-states))))
-          (bind ((states i64-vec) (nst i64) (rows (list str)) (ok bool))
-                (explore nx col-sigs restart st0 1 (map 1 0) 0 -1 0 (strbuf-new (len col-sigs)) nil lim)
-            (if (not ok)
-              nil
-              (let ((acc (acc-flags states nst fin 0 (strbuf-new (fx+ nst 1)))))
-                (make-dfa 0 nst anch-end minl maxl
-                          (widen (reverse rows) (byte-cols sg cols-of 0 (strbuf-new 256)) nst 0 (if anch-end "" acc)
-                                 (strbuf-new (fx* 256 (fx+ nst 1))))
-                          acc))))))))
+          (bind ((cols-of (map i64 i64)) (col-sigs (vec i64))) (columns sg 0 (map) nil)
+            (bind ((states i64-vec) (nst i64) (rows (list str)) (ok bool))
+                  (explore nx col-sigs restart st0 1 (map 1 0) 0 -1 0 (strbuf-new (len col-sigs)) nil lim)
+              (if (not ok)
+                nil
+                (let ((acc (acc-flags states nst fin 0 (strbuf-new (fx+ nst 1)))))
+                  (make-dfa 0 nst anch-end minl maxl
+                            (widen (reverse rows) (byte-cols sg cols-of 0 (strbuf-new 256)) nst 0 (if anch-end "" acc)
+                                   (strbuf-new (fx* 256 (fx+ nst 1))))
+                            acc)))))))))
 
   ;; Expands rows of per-column entries (state i first) to 256 entries per state (remapping sentinel 255 to dead) plus the
   ;; dead row. States flagged in halt, the accept flags of a pattern without `$`, loop on themselves.
@@ -746,14 +737,14 @@
       (let ((ns (byte row (byte cols b))))
         (widen-row row cols dead (fx+ b 1) (strbuf-push-byte! out (if (fx= ns 255) dead ns))))))
 
-  ;; Distinct signatures in first-seen order (signature 0 always present for non-ASCII bytes): (sig->col . sigs).
-  (def- columns ((sg i64-vec) (b i64) (m (map i64 i64)) (acc (list i64))) -> (pair (map i64 i64) (vec i64))
+  ;; Distinct signatures in first-seen order (signature 0 always present for non-ASCII bytes): (values sig->col sigs).
+  (def- columns ((sg i64-vec) (b i64) (m (map i64 i64)) (acc (list i64))) -> (values (map i64 i64) (vec i64))
     (cond
       ((fx< b 128)
        (let ((s (i64-vec-ref sg b)))
          (if (has m s) (columns sg (fx+ b 1) m acc) (columns sg (fx+ b 1) (put m s (length acc)) (cons s acc)))))
-      ((has m 0) (cons m (apply vec (reverse acc))))
-      (t (cons (put m 0 (length acc)) (apply vec (reverse (cons 0 acc)))))))
+      ((has m 0) (values m (apply vec (reverse acc))))
+      (t (values (put m 0 (length acc)) (apply vec (reverse (cons 0 acc)))))))
 
   ;; The 256-byte byte-to-column map.
   (def- byte-cols ((sg i64-vec) (m (map i64 i64)) (b i64) (out !strbuf)) -> str
