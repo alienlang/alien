@@ -1,0 +1,201 @@
+;;; tests/web/openapi_oidc_mods/idtoken.aln -- ID Token pinned verification, hook and custom-alg checks for tests/web/pure/openapi_oidc_test.aln.
+(module openapi_oidc_mods.idtoken
+  (export test-id-token-sig test-id-token-claims test-id-token-time test-id-token-hook test-oidc-custom-alg-payload-precheck)
+  (import result :as res)
+  (import crypto :as crypto)
+  (import webauth :as webauth)
+  (import web.oidc :as oidc)
+  (import openapi_oidc_mods.common :only (chk err-p err-has-p ok-p ok-str iss cid nonce now hkey hook-key b64 hs256-raw claims good-claims vcfg verify-hs sign-hs sign-raw good-disc good-client make-pad-byte mk-rep-str es-verifier hk))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. ID Token: built-in pinned verification
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pinned HS256 / HS512 / Ed25519 verification, alg=none and key confusion.
+  (def test-id-token-sig () -> bool
+    (let* ((cfg (vcfg))
+           (tok (sign-hs (good-claims)))
+           (cl (match (verify-hs tok cfg) ((res/Ok c) c) ((res/Err e) (error (cat "FAIL: id-token-ok: " e)))))
+           (seed (ok-str "seed" (crypto/hex-decode "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")))
+           (pub (ok-str "pub" (crypto/ed25519-public-key seed)))
+           (ed-tok (ok-str "ed-sign" (webauth/jwt-sign-ed25519 seed (good-claims))))
+           (k512 (cat (hkey) (hkey)))
+           (hs512-tok (ok-str "hs512" (webauth/jwt-sign-hs512 k512 (good-claims))))
+           (none-tok (cat (b64 "{\"alg\":\"none\",\"typ\":\"JWT\"}") "." (b64 (good-claims)) "."))
+           (none-sig-tok (hs256-raw (hkey) "{\"alg\":\"none\",\"typ\":\"JWT\"}" (good-claims)))
+           (confused (hs256-raw pub "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" (good-claims)))
+           (d2 (bytes-find-byte tok (fx+ (bytes-find-byte tok 0 46) 1) 46))
+           (tampered (cat (sub tok 0 (fx+ d2 1)) (b64 (make-pad-byte 32 7 (strbuf-new 32))))))
+      (and
+        (chk "idt-hs256-sub" (equal (oidc/oidcidtokenclaims-sub cl) "user-42"))
+        (chk "idt-hs256-aud" (equal (oidc/oidcidtokenclaims-aud cl) (list (cid))))
+        (chk "idt-hs256-nonce" (equal (oidc/oidcidtokenclaims-nonce cl) (nonce)))
+        (chk "idt-hs256-exp" (fx= (oidc/oidcidtokenclaims-exp cl) (fx+ (now) 600)))
+        (chk "idt-ed25519-ok" (ok-p (oidc/oidc-verify-id-token ed-tok (oidc/OidcKeyEd25519 pub) cfg)))
+        (chk "idt-hs512-ok" (ok-p (oidc/oidc-verify-id-token hs512-tok (oidc/OidcKeyHs512 k512) cfg)))
+        (chk "idt-alg-none-unsigned" (err-p (verify-hs none-tok cfg)))
+        (chk "idt-alg-none-signed" (err-has-p (verify-hs none-sig-tok cfg) "none"))
+        (chk "idt-alg-none-ed" (err-p (oidc/oidc-verify-id-token none-tok (oidc/OidcKeyEd25519 pub) cfg)))
+        (chk "idt-hs-ed-key-confusion" (err-p (oidc/oidc-verify-id-token confused (oidc/OidcKeyEd25519 pub) cfg)))
+        (chk "idt-ed-token-hs-key" (err-p (verify-hs ed-tok cfg)))
+        (chk "idt-hs512-token-hs256-key" (err-p (oidc/oidc-verify-id-token hs512-tok (oidc/OidcKeyHs256 k512) cfg)))
+        (chk "idt-hs256-token-hs512-key" (err-p (oidc/oidc-verify-id-token tok (oidc/OidcKeyHs512 k512) cfg)))
+        (chk "idt-wrong-secret" (err-p (oidc/oidc-verify-id-token tok (oidc/OidcKeyHs256 (cat "X" (sub (hkey) 1 32))) cfg)))
+        (chk "idt-tampered-sig" (err-p (verify-hs tampered cfg)))
+        (chk "idt-four-segments" (err-p (verify-hs (cat tok ".x") cfg)))
+        (chk "idt-two-segments" (err-p (verify-hs (sub tok 0 d2) cfg)))
+        (chk "idt-oversized" (err-has-p (verify-hs (cat tok (make-pad-byte 16400 65 (strbuf-new 16400))) cfg) "16384"))
+        (chk "idt-crit-header" (err-p (verify-hs (hs256-raw (hkey) "{\"alg\":\"HS256\",\"crit\":[\"exp\"]}" (good-claims)) cfg)))
+        (chk "idt-jku-header" (err-p (verify-hs (hs256-raw (hkey) "{\"alg\":\"HS256\",\"jku\":\"https://evil/k\"}" (good-claims)) cfg)))
+        (chk "idt-at-jwt-typ" (err-has-p (verify-hs (hs256-raw (hkey) "{\"alg\":\"HS256\",\"typ\":\"at+jwt\"}" (good-claims)) cfg)
+                                "access token"))
+        (chk "idt-dup-header-alg" (err-p (verify-hs (hs256-raw (hkey) "{\"alg\":\"none\",\"alg\":\"HS256\"}" (good-claims)) cfg)))
+        (chk "idt-now-zero" (err-has-p (verify-hs tok (oidc/make-oidcverifycfg (iss) (cid) (nonce) 0 30 nil 3600)) "fail-closed"))
+        (chk "idt-now-negative" (err-p (verify-hs tok (oidc/make-oidcverifycfg (iss) (cid) (nonce) -5 30 nil 3600))))
+        (chk "idt-convenience-cfg" (ok-p (verify-hs tok (oidc/oidc-verify-cfg (good-disc) (good-client) (nonce) (now)))))
+        (chk "idt-cfg-empty-nonce" (err-p (verify-hs tok (oidc/make-oidcverifycfg (iss) (cid) "" (now) 30 nil 3600)))))))
+
+  ;; OIDC Core 3.1.3.7 claim rules (iss, aud, azp, sub, nonce) through the built-in path.
+  (def test-id-token-claims () -> bool
+    (let* ((cfg (vcfg))
+           (exp (fx+ (now) 600))
+           (iat (fx- (now) 10))
+           (v (lambda ((c str)) -> (res/Result oidc/OidcIdTokenClaims str) (verify-hs (sign-raw c) cfg))))
+      (and
+        (chk "idt-wrong-iss" (err-p (funcall v (claims "https://evil.example.com" "\"client-abc\"" exp iat (nonce) ""))))
+        (chk "idt-iss-trailing-slash" (err-p (funcall v (claims "https://id.example.com/" "\"client-abc\"" exp iat (nonce) ""))))
+        (chk "idt-wrong-aud" (err-p (funcall v (claims (iss) "\"other-client\"" exp iat (nonce) ""))))
+        (chk "idt-aud-array-single-ok" (ok-p (funcall v (claims (iss) "[\"client-abc\"]" exp iat (nonce) ""))))
+        (chk "idt-multi-aud-no-azp" (err-has-p (funcall v (claims (iss) "[\"client-abc\",\"other\"]" exp iat (nonce) "")) "azp"))
+        (chk "idt-multi-aud-azp-ok" (ok-p (funcall v (claims (iss) "[\"client-abc\",\"other\"]" exp iat (nonce)
+                                                       ",\"azp\":\"client-abc\""))))
+        (chk "idt-multi-aud-azp-other" (err-p (funcall v (claims (iss) "[\"client-abc\",\"other\"]" exp iat (nonce)
+                                                           ",\"azp\":\"other\""))))
+        (chk "idt-azp-mismatch-single" (err-p (funcall v (claims (iss) "\"client-abc\"" exp iat (nonce) ",\"azp\":\"evil\""))))
+        (chk "idt-aud-array-nonstring" (err-p (funcall v (claims (iss) "[\"client-abc\",5]" exp iat (nonce) ",\"azp\":\"client-abc\""))))
+        (chk "idt-aud-empty-array" (err-p (funcall v (claims (iss) "[]" exp iat (nonce) ""))))
+        (chk "idt-wrong-nonce" (err-has-p (funcall v (claims (iss) "\"client-abc\"" exp iat "n-ffffffffffffffff" "")) "nonce"))
+        (chk "idt-nonce-prefix" (err-p (funcall v (claims (iss) "\"client-abc\"" exp iat "n-0123456789abcde" ""))))
+        (chk "idt-missing-nonce"
+          (err-p (funcall v (cat "{\"iss\":\"https://id.example.com\",\"sub\":\"u\",\"aud\":\"client-abc\",\"exp\":"
+                                 (str exp) ",\"iat\":" (str iat) "}"))))
+        (chk "idt-missing-sub"
+          (err-p (funcall v (cat "{\"iss\":\"https://id.example.com\",\"aud\":\"client-abc\",\"exp\":" (str exp)
+                                 ",\"iat\":" (str iat) ",\"nonce\":\"n-0123456789abcdef\"}"))))
+        (chk "idt-dup-claim-key" (err-p (verify-hs (hs256-raw (hkey) "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+                                                    (claims (iss) "\"client-abc\"" exp iat (nonce) ",\"nonce\":\"evil\""))
+                                          cfg))))))
+
+  ;; Temporal claims: exp, nbf, iat window, max_age / auth_time, leeway.
+  (def test-id-token-time () -> bool
+    (let* ((cfg (vcfg))
+           (n (now))
+           (v (lambda ((c str) (cf oidc/OidcVerifyCfg)) -> (res/Result oidc/OidcIdTokenClaims str) (verify-hs (sign-raw c) cf)))
+           (ma (oidc/make-oidcverifycfg (iss) (cid) (nonce) n 30 300 3600)))
+      (and
+        (chk "idt-expired" (err-p (funcall v (claims (iss) "\"client-abc\"" (fx- n 100) (fx- n 200) (nonce) "") cfg)))
+        (chk "idt-exp-within-leeway" (ok-p (funcall v (claims (iss) "\"client-abc\"" (fx- n 10) (fx- n 200) (nonce) "") cfg)))
+        (chk "idt-exp-missing"
+          (err-p (funcall v (cat "{\"iss\":\"https://id.example.com\",\"sub\":\"u\",\"aud\":\"client-abc\",\"iat\":"
+                                 (str n) ",\"nonce\":\"n-0123456789abcdef\"}")
+                   cfg)))
+        (chk "idt-exp-float"
+          (err-p (funcall v (cat "{\"iss\":\"https://id.example.com\",\"sub\":\"u\",\"aud\":\"client-abc\",\"exp\":"
+                                 (str (fx+ n 600)) ".5,\"iat\":" (str n) ",\"nonce\":\"n-0123456789abcdef\"}")
+                   cfg)))
+        (chk "idt-nbf-future" (err-has-p (funcall v (claims (iss) "\"client-abc\"" (fx+ n 600) (fx- n 10) (nonce)
+                                                       (cat ",\"nbf\":" (str (fx+ n 120))))
+                                           cfg)
+                                "not yet valid"))
+        (chk "idt-nbf-past-ok" (ok-p (funcall v (claims (iss) "\"client-abc\"" (fx+ n 600) (fx- n 10) (nonce)
+                                                  (cat ",\"nbf\":" (str (fx- n 5))))
+                                       cfg)))
+        (chk "idt-iat-future" (err-p (funcall v (claims (iss) "\"client-abc\"" (fx+ n 600) (fx+ n 300) (nonce) "") cfg)))
+        (chk "idt-iat-too-old" (err-p (funcall v (claims (iss) "\"client-abc\"" (fx+ n 600) (fx- n 7200) (nonce) "") cfg)))
+        (chk "idt-max-age-ok" (ok-p (funcall v (claims (iss) "\"client-abc\"" (fx+ n 600) (fx- n 10) (nonce)
+                                                 (cat ",\"auth_time\":" (str (fx- n 100))))
+                                      ma)))
+        (chk "idt-max-age-exceeded" (err-has-p (funcall v (claims (iss) "\"client-abc\"" (fx+ n 600) (fx- n 10) (nonce)
+                                                            (cat ",\"auth_time\":" (str (fx- n 1000))))
+                                                 ma)
+                                      "max_age"))
+        (chk "idt-max-age-no-auth-time" (err-p (funcall v (good-claims) ma)))
+        (chk "idt-auth-time-string" (err-p (funcall v (claims (iss) "\"client-abc\"" (fx+ n 600) (fx- n 10) (nonce)
+                                                        ",\"auth_time\":\"yesterday\"")
+                                             cfg)))
+        (chk "idt-leeway-out-of-range" (err-p (verify-hs (sign-hs (good-claims))
+                                                (oidc/make-oidcverifycfg (iss) (cid) (nonce) n 9999 nil 3600)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. ID Token: custom signature verifier hook (JWKS-style RS256/ES256 plug-in)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Hook path: allow-list policy, verifier verdicts and full claim enforcement.
+  (def test-id-token-hook () -> bool
+    (let* ((cfg (vcfg))
+           (hdr "{\"alg\":\"ES256\",\"kid\":\"k1\",\"typ\":\"JWT\"}")
+           (tok (hs256-raw (hook-key) hdr (good-claims)))
+           ((good-v oidc/OidcSigVerifier) (lambda ((a str) (k (? str)) (i str) (s str)) -> (res/Result bool str) (es-verifier a k i s)))
+           ((no-v oidc/OidcSigVerifier) (lambda ((a str) (k (? str)) (i str) (s str)) -> (res/Result bool str) (res/Ok nil)))
+           ((err-v oidc/OidcSigVerifier) (lambda ((a str) (k (? str)) (i str) (s str)) -> (res/Result bool str) (res/Err "<script>boom")))
+           (es (list "ES256" "RS256" "PS256")))
+      (and
+        (chk "hook-pass" (match (hk tok es good-v)
+                           ((res/Ok c) (equal (oidc/oidcidtokenclaims-sub c) "user-42"))
+                           ((res/Err e) (error (cat "FAIL: hook-pass: " e)))))
+        (chk "hook-verdict-false" (err-has-p (hk tok es no-v) "verification failed"))
+        (chk "hook-verdict-err" (err-has-p (hk tok es err-v) "?script?boom"))
+        (chk "hook-bad-sig" (err-p (hk (hs256-raw "wrong-key-wrong-key-wrong-key-00" hdr (good-claims)) es good-v)))
+        (chk "hook-wrong-kid" (err-p (hk (hs256-raw (hook-key) "{\"alg\":\"ES256\",\"kid\":\"k2\"}" (good-claims)) es good-v)))
+        (chk "hook-alg-not-allowed" (err-has-p (hk tok (list "RS256") good-v) "not allowed"))
+        (chk "hook-alg-none" (err-p (hk (hs256-raw (hook-key) "{\"alg\":\"none\",\"kid\":\"k1\"}" (good-claims)) es good-v)))
+        (chk "hook-alg-None-case" (err-p (hk (hs256-raw (hook-key) "{\"alg\":\"NoNe\",\"kid\":\"k1\"}" (good-claims))
+                                           (list "NoNe") good-v)))
+        (chk "hook-allowed-has-none" (err-p (hk tok (list "ES256" "none") good-v)))
+        (chk "hook-allowed-empty" (err-p (hk tok nil good-v)))
+        (chk "hook-alg-confusion-mix" (err-has-p (hk tok (list "ES256" "HS256") good-v) "key confusion"))
+        (chk "hook-hs-token-against-asym-allow" (err-p (hk (hs256-raw (hook-key) "{\"alg\":\"HS256\",\"kid\":\"k1\"}"
+                                                                  (good-claims))
+                                                         es good-v)))
+        (chk "hook-wrong-nonce" (err-p (hk (hs256-raw (hook-key) hdr (claims (iss) "\"client-abc\"" (fx+ (now) 600)
+                                                                           (fx- (now) 10) "n-ffffffffffffffff" ""))
+                                        es good-v)))
+        (chk "hook-expired" (err-p (hk (hs256-raw (hook-key) hdr (claims (iss) "\"client-abc\"" (fx- (now) 600)
+                                                                       (fx- (now) 900) (nonce) ""))
+                                    es good-v)))
+        (chk "hook-multi-aud-no-azp" (err-p (hk (hs256-raw (hook-key) hdr (claims (iss) "[\"client-abc\",\"x\"]"
+                                                                                (fx+ (now) 600) (fx- (now) 10) (nonce) ""))
+                                             es good-v)))
+        (chk "hook-empty-sig" (err-p (hk (cat (b64 hdr) "." (b64 (good-claims)) ".") es good-v)))
+        (chk "hook-now-zero" (err-p (oidc/oidc-verify-id-token-with-hook tok es good-v
+                                      (oidc/make-oidcverifycfg (iss) (cid) (nonce) 0 30 nil 3600)))))))
+
+  ;; Wave 8C Round-2: custom-alg (-17) must validate payload JSON + depth <= 60 BEFORE invoking OidcSigVerifier.
+  (def test-oidc-custom-alg-payload-precheck () -> bool
+    (let* ((cust-algs (list "ES256K"))
+           (cust-hdr "{\"alg\":\"ES256K\",\"kid\":\"k1\",\"typ\":\"JWT\"}")
+           (std-hdr "{\"alg\":\"ES256\",\"kid\":\"k1\",\"typ\":\"JWT\"}")
+           ((panic-v oidc/OidcSigVerifier)
+            (lambda ((_a str) (_k (? str)) (_i str) (_s str)) -> (res/Result bool str)
+              (error "FAIL: OidcSigVerifier must not be invoked on invalid payload")))
+           ((ok-v oidc/OidcSigVerifier)
+            (lambda ((a str) (_k (? str)) (inp str) (sig str)) -> (res/Result bool str)
+              (if (equal a "ES256K") (res/Ok (crypto/ct-eq (crypto/hmac-sha256 (hook-key) inp) sig)) (res/Err "bad"))))
+           (non-json-tok (hs256-raw (hook-key) cust-hdr "not-json-at-all"))
+           (open61 (mk-rep-str "[" 61 (strbuf-new 61)))
+           (close61 (mk-rep-str "]" 61 (strbuf-new 61)))
+           (deep61-claims (claims (iss) "\"client-abc\"" (fx+ (now) 600) (fx- (now) 10) (nonce)
+                            (cat ",\"a\":" open61 "1" close61)))
+           (cust-deep-tok (hs256-raw (hook-key) cust-hdr deep61-claims))
+           (std-deep-tok (hs256-raw (hook-key) std-hdr deep61-claims))
+           (open32 (mk-rep-str "[" 32 (strbuf-new 32)))
+           (close32 (mk-rep-str "]" 32 (strbuf-new 32)))
+           (deep32-claims (claims (iss) "\"client-abc\"" (fx+ (now) 600) (fx- (now) 10) (nonce)
+                            (cat ",\"a\":" open32 "1" close32)))
+           (cust-ok32-tok (hs256-raw (hook-key) cust-hdr deep32-claims)))
+      (and
+        (chk "w8c-oidc-custom-alg-non-json-pre-hook" (err-p (hk non-json-tok cust-algs panic-v)))
+        (chk "w8c-oidc-custom-alg-depth-gt60-pre-hook" (err-p (hk cust-deep-tok cust-algs panic-v)))
+        (chk "w8c-oidc-std-alg-depth-gt60-pre-hook" (err-p (hk std-deep-tok (list "ES256") panic-v)))
+        (chk "w8c-oidc-custom-alg-depth-32-ok" (ok-p (hk cust-ok32-tok cust-algs ok-v))))))
+)
