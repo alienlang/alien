@@ -1,0 +1,94 @@
+;;; Requests to the VLM and MLA dispatchers as the daemon would parse them, on a session whose driver is the CUDA stand-in.
+
+(module cuda_leaves.w45_pure_drivers.dispatch
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w45_pure_drivers.cuda :as cu)
+  (import str :as s)
+  (export open-session! close-session! launched pins! check-pins! capture! capture-failed! Reply reply-rc reply-pay vlm! mla!
+          ok! refused! same! float-bits)
+
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c rt-vlm "bd15_rt_cuda_vlm_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (n i32) (pay c-ptr) (pay-size u64) (ec c-ptr) (eb c-ptr) (eb-size u64)) -> i32)
+  (extern-c rt-mla "bd15_rt_cuda_mla_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (n i32) (pay c-ptr) (pay-size u64) (ec c-ptr) (eb c-ptr) (eb-size u64)) -> i32)
+
+  ;; Bits of x as a float.
+  (def float-bits ((x f64)) -> i64 (f64->f32-bits x))
+
+  ;; Two texts are equal, or the driver ends and shows both.
+  (def same! ((label str) (got str) (want str)) -> bool !ffi (k/chk! (cat label "\n got: " got "\nwant: " want) (equal got want)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Session
+  ;; ---------------------------------------------------------------------------
+
+  ;; A zeroed sm_90 session on the stand-in, with the modules that VLM_PREPARE and MLA_PREPARE would load.
+  (def open-session! ((tagged bool)) -> int !ffi
+    (cu/open-cuda! tagged)
+    (let ((st (cu/attach! (c/new "RtState"))) (vlm (cu/load-image! 'vlm)) (d80 (cu/load-image! 'd80)))
+      (ffi-write-bytes (c/at st "RtState.sm_arch") 5 "sm_90")
+      (c/fill! st "RtState" "cu.vlm_mod" vlm "cu.vlm_flash_d80_mod" d80 "cu.q3_mod" vlm "cu.l3_mod" vlm "cu.w4t_mod" vlm
+               "cu.vlm_flash_d80_fn" (cu/kernel "d80_bm64") "cu.vlm_flash_d80_bm128_fn" (cu/kernel "d80_bm128"))
+      (k/times (i 0 (c/enum "RT_VLM_FN_COUNT")) (c/put-at! st "RtState.cu.vlm_fn" i (+ (cu/kernel "patchify") (fx* 16 i))))
+      st))
+
+  ;; Ends the session with everything that a request left in it.
+  (def close-session! ((st int)) -> bool !ffi
+    (c-free (c/get (graph st) "RtCudaGraph.flash_handles"))
+    (cu/close-cuda!))
+
+  ;; Launches that the session counted.
+  (def launched ((st int)) -> int !ffi (c/get st "RtState.cuda_launches"))
+
+  ;; CUDA graph 1, which captures while (capture! st 1) is in force.
+  (def- graph ((st int)) -> int !ffi (c/at st "RtState.cgraphs" 1))
+  (def capture! ((st int) (on i64)) -> bool !ffi
+    (c/fill! (graph st) "RtCudaGraph" "in_use" 1)
+    (c/fill! st "RtState" "cu.is_capturing" on "cu.capturing_gid" on)
+    t)
+
+  ;; Whether the capture was marked as failed. Clears the mark.
+  (def capture-failed! ((st int)) -> bool !ffi
+    (let ((failed (c/get (graph st) "RtCudaGraph.failed_capture")))
+      (c/put! (graph st) "RtCudaGraph.failed_capture" 0)
+      (= failed 1)))
+
+  ;; Drops the slot handles that the graph keeps alive, and checks that they are exactly want.
+  (def pins! ((st int)) -> bool !ffi (progn (c/fill! (graph st) "RtCudaGraph" "n_flash_handles" 0 "flash_sorted_n" 0) t))
+  (def check-pins! ((label str) (st int) (want (list int))) -> bool !ffi
+    (let ((p (c/get (graph st) "RtCudaGraph.flash_handles")) (n (c/get (graph st) "RtCudaGraph.n_flash_handles")))
+      (k/chk! (cat label " pins its slots") (and (= n (len want)) (all-in? want p (k/low32 n))))))
+  (def- all-in? ((hs (list int)) (p int) (n i64)) -> bool !ffi
+    (or (null hs) (and (word-in? (car hs) p n) (all-in? (cdr hs) p n))))
+  (def- word-in? ((h int) (p int) (n i64)) -> bool !ffi
+    (and (fx> n 0) (or (= (ffi-read-u64 p (fx* 8 (fx- n 1))) h) (word-in? h p (fx- n 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Requests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return code, error code, error text, payload and trace of a request.
+  (struct Reply (rc i64) (ec str) (eb str) (pay str) (trace str))
+
+  ;; An empty string in n bytes that are otherwise not 0, so a reply without its NUL is noticed.
+  (def- reply-buf ((n i64)) -> int !ffi (let ((p (k/dirty n 126))) (ffi-write-u8 p 0 0) p))
+
+  ;; Sends verb with args, which are numbers or text, to a dispatcher. Every token and reply buffer has its exact size.
+  (def- request! ((mla bool) (st int) (verb str) (args list)) -> Reply !ffi
+    (k/scope
+      (let* ((toks (k/i64s (tokens (append (list "0" "0" verb) args)))) (n (fx+ 3 (len args))) (v (k/cstr verb))
+             (pay (reply-buf 64)) (ec (reply-buf 64)) (eb (reply-buf 256))
+             (rc (if mla (rt-mla st v toks n pay 64 ec eb 256) (rt-vlm st v toks n pay 64 ec eb 256))))
+        (make-reply rc (k/cstr-at ec 64) (k/cstr-at eb 256) (k/cstr-at pay 64) (cu/take-trace!)))))
+  (def- tokens ((args list)) -> (list int) !ffi (if (null args) nil (cons (k/cstr (str (car args))) (tokens (cdr args)))))
+  (def vlm! ((st int) (verb str) (args list)) -> Reply !ffi (request! nil st verb args))
+  (def mla! ((st int) (verb str) (args list)) -> Reply !ffi (request! t st verb args))
+
+  ;; A reply that succeeded with exactly this trace, and one that failed with this error code, text and trace.
+  (def ok! ((label str) (r Reply) (trace str)) -> bool !ffi
+    (same! label (cat (str (reply-rc r)) " " (reply-ec r) (reply-eb r) "\n" (reply-trace r)) (cat "1 \n" trace)))
+  (def refused! ((label str) (r Reply) (ec str) (text str) (trace str)) -> bool !ffi
+    (same! label (cat (str (reply-rc r)) " " (reply-ec r) "\n" (reply-trace r)) (cat "-1 " ec "\n" trace))
+    (k/chk! (cat label ": error text " (reply-eb r)) (s/contains (reply-eb r) text))))

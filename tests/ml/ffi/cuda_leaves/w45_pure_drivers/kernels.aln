@@ -1,0 +1,31 @@
+;;; Images of the CUDA modules that fake_cuda.als loads: the kernels of the runtime under test with the kinds of their
+;;; parameters, p an address, u 32 bits and l 64 bits. The VLM launcher starts with 18 NULL pointers, so a final dot says that
+;;; no parameter may follow.
+
+(module cuda_leaves.w45_pure_drivers.kernels
+  (export image image-kernels)
+
+  ;; Kernels of an image in order, as name and kinds.
+  (def image-kernels ((image sym)) -> (list (list str))
+    (cond
+      ((eq image 'vlm)
+       '(("patchify" "ppuuuuu.") ("pos_embed" "ppuuuuuu.") ("qkv_rope_pad" "ppppppuuuu.") ("attn_unpad" "ppuuuu.")
+         ("mrope_gather" "pppppuuuuu.") ("scatter" "pppuuuu.") ("rope_gather_delta" "ppppppuuu.") ("add" "pppu.")
+         ("prefill" "pppppppppppuuuuuuu")))
+      ((eq image 'd80) '(("d80_bm64" "pppppuuuuuupu.") ("d80_bm128" "pppppuuuupu.")))
+      ((eq image 'mla)
+       '(("mla_prep8" "pppppppppuuuu") ("mla_attn16" "pppppppppppuuuuuuuu") ("mla_attn8" "pppppppppppuuuuuuuu")
+         ("mla_gather" "pupuupp") ("mla_pf_attn" "pppppppuuuuuu") ("mla_moe_gu" "ppppppuuuuu") ("mla_moe_dn" "pppppppuuuuu")
+         ("mla_moe_group" "pppuu") ("mla_moe_reduce" "ppuuu") ("mla_tc_attn" "pppppppppppuuuuuuuu")))
+      ((eq image 'deepseek) '(("combine" "pppuu")))
+      ((eq image 'wgmma) (append (numbered "attention_" 12 "pppppppllllluuu") (numbered "gemm_" 5 "pppppplllluuuu")))
+      (t (error "no such image"))))
+
+  ;; Kernels prefix0, prefix1 and so on, which all have the same parameters.
+  (def- numbered ((prefix str) (n i64) (kinds str)) -> (list (list str))
+    (if (fx= n 0) nil (append (numbered prefix (fx- n 1) kinds) (list (list (cat prefix (str (fx- n 1))) kinds)))))
+
+  ;; Text of an image, one kernel to a line.
+  (def image ((image sym)) -> str (lines (image-kernels image)))
+  (def- lines ((ks (list (list str)))) -> str
+    (if (null ks) "" (cat (nth 0 (car ks)) " " (nth 1 (car ks)) "\n" (lines (cdr ks))))))

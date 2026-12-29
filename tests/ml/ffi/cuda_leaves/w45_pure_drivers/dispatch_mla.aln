@@ -1,0 +1,220 @@
+;;; All 12 MLA verbs through rt_cuda_mla_try_dispatch.
+
+(module cuda_leaves.w45_pure_drivers.dispatch_mla
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w45_pure_drivers.cuda :only
+          (kernel load-image! handle dev devs slots! launch faulted note! fail-launch! fail-copy!))
+  (import cuda_leaves.w45_pure_drivers.dispatch :only
+          (launched pins! check-pins! capture! Reply reply-rc reply-pay mla! ok! refused! same! float-bits))
+  (export test-mla!)
+
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c rt-mx-state "bd15_rt_mx_state" ((st c-ptr) (create bool)) -> c-ptr)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parsing and the FP8 cache write
+  ;; ---------------------------------------------------------------------------
+
+  (def- test-parsing! ((st int)) -> bool !ffi
+    (k/chk! "a foreign verb is not handled" (= (reply-rc (mla! st "OTHER" nil)) 0))
+    (refused! "MLA_BOGUS" (mla! st "MLA_BOGUS" nil) "ERR_PARSE" "" "")
+    (ok! "MLA_PREPARE" (mla! st "MLA_PREPARE" nil) "")
+    (refused! "MLA_PREPARE with an argument" (mla! st "MLA_PREPARE" '(1)) "ERR_PARSE" "takes no arguments" "")
+    (check-tiled-count! st "0"))
+  (def- check-tiled-count! ((st int) (want str)) -> bool !ffi
+    (let ((r (mla! st "MLA_TILED_COUNT" nil))) (ok! "MLA_TILED_COUNT" r "")
+      (same! "MLA_TILED_COUNT payload" (reply-pay r) want)))
+
+  ;; T = 3, rq = 16, P = 32 and 48 cache slots, captured, so all nine slots stay alive. Epsilon must lie in (0, 1).
+  (def- test-kv-write! ((st int)) -> bool !ffi
+    (let ((hs (slots! st 50 '((bf16 1776) (bf16 16) (bf16 512) (f32 1024) (f32 1024) (i32 3) (i32 3) (bf16 48)
+                              (u8 30912)))))
+      (capture! st 1)
+      (pins! st)
+      (ok! "MLA_FP8_KV_WRITE" (mla! st "MLA_FP8_KV_WRITE" (append hs '(3 16 32 "1e-5")))
+           (launch "mla_prep8" '(3 1 1 256 1 1) 0 (append (devs 50 9) (list 16 32 48 (float-bits 0.00001)))))
+      (check-pins! "MLA_FP8_KV_WRITE" st hs)
+      (capture! st 0)
+      (refused! "MLA_FP8_KV_WRITE epsilon 1" (mla! st "MLA_FP8_KV_WRITE" (append hs '(3 16 32 "1.0")))
+                "ERR_INVALID_ARG" "bad args" "")
+      (refused! "MLA_FP8_KV_WRITE epsilon 0" (mla! st "MLA_FP8_KV_WRITE" (append hs '(3 16 32 "0.0")))
+                "ERR_INVALID_ARG" "" "")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Decode attention
+  ;; ---------------------------------------------------------------------------
+
+  ;; Slots 59 to 70: latent q, q, cos, sin, FP8 cache of 48 slots, block table, row sequences, row lengths, partial
+  ;; outputs, partial log-sums, output, and a bf16 cache of 20 slots. A request has T = 3 rows, 5 blocks per sequence,
+  ;; 2 sequences, P = 64, h heads, and nsplit chunks, whose partial results are combined by a second launch.
+  (struct Decode (cache i64) (parts bool) (h i64) (chunk i64) (nsplit i64))
+  (def- decode! ((st int) (verb str) (d Decode) (scale str)) -> Reply !ffi
+    (mla! st verb (append (operands handle (operand-slots d))
+                          (list 3 (decode-h d) 5 2 64 (decode-chunk d) (decode-nsplit d) scale))))
+
+  ;; Slot number of each operand, 0 for an absent one, and what a function returns for each: its handle or its
+  ;; address.
+  (def- operand-slots ((d Decode)) -> (list i64)
+    (let ((parts (if (decode-parts d) '(67 68 69) '(0 0 69))))
+      (append (list 59 60 61 62 (decode-cache d) 64 65 66) parts)))
+  (def- operands ((fn (fn (i64) int !ffi)) (slots (list i64))) -> (list int) !ffi
+    (if (null slots) nil (cons (if (fx= (car slots) 0) 0 (funcall fn (car slots))) (operands fn (cdr slots)))))
+
+  ;; Scale 0.125 as the kernels take it, times log2(e).
+  (def- scale-bits () -> i64 (float-bits (f64* 0.125 1.4426950408889634)))
+
+  ;; Launches of a decode request: kernel over groups of 16 heads, then the combine step if there are partial results.
+  (def- decode-launches ((kernel str) (d Decode) (groups i64) (shared i64)) -> str !ffi
+    (let ((h (decode-h d)) (n (decode-nsplit d)) (fp8 (fx= (decode-cache d) 63)))
+      (cat (launch kernel (list n 3 groups 256 1 1) shared
+                   (append (operands dev (operand-slots d))
+                           (list h 5 2 (if fp8 48 20) 64 (decode-chunk d) (scale-bits) (if fp8 1 0))))
+           (if (decode-parts d) (launch "combine" (list 3 h 1 128 1 1) 0 (append (devs 67 3) (list h n))) ""))))
+
+  ;; Tensor-core attention over either cache. It needs its shared memory, a positive scale, and counts both launches.
+  (def- test-decode-tc! ((st int) (mx int)) -> bool !ffi
+    (let ((split (make-decode 63 t 32 128 4)) (whole (make-decode 63 nil 32 96 1)) (two (make-decode 63 t 32 128 2))
+          (bf16-split (make-decode 70 t 32 128 4)) (bf16-whole (make-decode 70 nil 32 96 1))
+          (smem (c/enum "RT_MX_TC_SMEM")))
+      (ok! "FP8 decode in 4 splits" (decode! st "MLA_FP8_ATTN_DECODE" split "0.125")
+           (decode-launches "mla_tc_attn" split 2 smem))
+      (ok! "FP8 decode without splits" (decode! st "MLA_FP8_ATTN_DECODE" whole "0.125")
+           (decode-launches "mla_tc_attn" whole 2 smem))
+      (c/put! mx "RtMlaState.tc_ok" 0)
+      (refused! "FP8 decode without shared memory" (decode! st "MLA_FP8_ATTN_DECODE" split "0.125") "ERR_UNSUPPORTED"
+                "" "")
+      (refused! "bf16 decode without shared memory" (decode! st "MLA_ATTN_DECODE_TC" bf16-split "0.125")
+                "ERR_UNSUPPORTED" "" "")
+      (c/put! mx "RtMlaState.tc_ok" 1)
+      (ok! "bf16 decode in 4 splits" (decode! st "MLA_ATTN_DECODE_TC" bf16-split "0.125")
+           (decode-launches "mla_tc_attn" bf16-split 2 smem))
+      (ok! "bf16 decode without splits" (decode! st "MLA_ATTN_DECODE_TC" bf16-whole "0.125")
+           (decode-launches "mla_tc_attn" bf16-whole 2 smem))
+      (let ((before (launched st)))
+        (ok! "FP8 decode in 2 splits" (decode! st "MLA_FP8_ATTN_DECODE" two "0.125")
+             (decode-launches "mla_tc_attn" two 2 smem))
+        (k/chk! "a split decode counts two launches" (= (launched st) (+ before 2))))
+      (refused! "FP8 decode with scale 0" (decode! st "MLA_FP8_ATTN_DECODE" split "0.0") "ERR_INVALID_ARG" "" "")
+      (refused! "FP8 decode with a negative scale" (decode! st "MLA_FP8_ATTN_DECODE" split "-0.125") "ERR_INVALID_ARG"
+                "" "")))
+
+  ;; The SIMT kernels: groups of 8 heads up to H = 8, of 16 from H = 9.
+  (def- test-decode-simt! ((st int)) -> bool !ffi
+    (let ((split (make-decode 63 t 32 128 4)) (h8 (make-decode 63 nil 8 96 1)) (h9 (make-decode 63 nil 9 96 1))
+          (h32 (make-decode 63 nil 32 96 1)))
+      (ok! "SIMT decode in 4 splits" (decode! st "MLA_FP8_ATTN_DECODE_SIMT" split "0.125")
+           (decode-launches "mla_attn16" split 2 0))
+      (ok! "SIMT decode of 8 heads" (decode! st "MLA_FP8_ATTN_DECODE_SIMT" h8 "0.125")
+           (decode-launches "mla_attn8" h8 1 0))
+      (ok! "SIMT decode of 9 heads" (decode! st "MLA_FP8_ATTN_DECODE_SIMT" h9 "0.125")
+           (decode-launches "mla_attn16" h9 1 0))
+      (ok! "SIMT decode of 32 heads" (decode! st "MLA_FP8_ATTN_DECODE_SIMT" h32 "0.125")
+           (decode-launches "mla_attn16" h32 2 0))))
+
+  ;; Four positions of either cache are gathered into slots 71 and 72.
+  (def- test-gather! ((st int)) -> bool !ffi
+    (let ((out (slots! st 71 '((bf16 2048) (bf16 256)))))
+      (ok! "MLA_KV_GATHER FP8" (mla! st "MLA_KV_GATHER" (append (list (handle 63) 1 (handle 64) 5 4) out))
+           (launch "mla_gather" '(4 1 1 64 1 1) 0 (list (dev 63) 1 (dev 64) 5 48 (dev 71) (dev 72))))
+      (ok! "MLA_KV_GATHER bf16" (mla! st "MLA_KV_GATHER" (append (list (handle 70) 0 (handle 64) 5 4) out))
+           (launch "mla_gather" '(4 1 1 64 1 1) 0 (list (dev 70) 0 (dev 64) 5 20 (dev 71) (dev 72))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Prefill attention and mixture of experts
+  ;; ---------------------------------------------------------------------------
+
+  (def- test-prefill! ((st int)) -> bool !ffi
+    (let ((hs (slots! st 73 '((bf16 1536) (bf16 2048) (bf16 2048) (bf16 512) (f32 512) (f32 512) (bf16 1024)))))
+      (ok! "MLA_PREFILL_ATTN" (mla! st "MLA_PREFILL_ATTN" (append hs '(4 2 8 3 16 "0.125")))
+           (launch "mla_pf_attn" '(1 2 1 128 1 1) 0 (append (devs 73 7) (list 4 2 8 3 16 (scale-bits)))))))
+
+  ;; T = 3 tokens, 2 of 8 experts each, I = 64 and D = 128, swapped for the down projection. Each verb launches two
+  ;; kernels.
+  (def- test-moe! ((st int) (mx int)) -> bool !ffi
+    (let* ((up (slots! st 80 '((bf16 384) (u32 16384) (f32 1024) (i32 6) (i32 9) (i32 6) (bf16 384))))
+           (down (slots! st 87 '((bf16 768) (u32 8192) (f32 512) (i32 6) (f32 6) (i32 9) (i32 6) (f32 384)
+                                 (bf16 192))))
+           (ints '(3 64 128 8 2)) (loaded (c/get mx "RtMlaState.mod"))
+           (dn (launch "mla_moe_dn" '(1 8 1 128 1 1) 0 (append (devs 87 3) (append (devs 91 4) ints))))
+           (reduce (launch "mla_moe_reduce" '(1 3 1 256 1 1) 0 (append (devs 94 2) '(3 64 2)))))
+      (ok! "MLA_MOE_GU_MMA" (mla! st "MLA_MOE_GU_MMA" (append up ints))
+           (cat (launch "mla_moe_group" '(1 1 1 512 1 1) 0 (append (devs 83 3) '(6 8)))
+                (launch "mla_moe_gu" '(2 8 1 128 1 1) 0 (append (devs 80 3) (append (devs 84 3) ints)))))
+      (ok! "MLA_MOE_DN_MMA" (mla! st "MLA_MOE_DN_MMA" (append down ints))
+           (cat dn reduce))
+      (fail-launch! 2)
+      (refused! "MLA_MOE_DN_MMA second launch failure" (mla! st "MLA_MOE_DN_MMA" (append down ints)) "ERR_CUDA" ""
+                (cat dn (faulted reduce)))
+      ;; The last launch verb also needs the module, and this build has no PTX to load it from.
+      (c/put! mx "RtMlaState.mod" 0)
+      (refused! "MLA_MOE_DN_MMA without a module" (mla! st "MLA_MOE_DN_MMA" (append down ints)) "ERR_NO_CUDA" "" "")
+      (c/put! mx "RtMlaState.mod" loaded)
+      (c/put! st "RtState.is_cuda" 0)
+      (refused! "MLA_PREPARE without CUDA" (mla! st "MLA_PREPARE" nil) "ERR_UNSUPPORTED" "" "")
+      (c/put! st "RtState.is_cuda" 1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tiled all-reduce and copy
+  ;; ---------------------------------------------------------------------------
+
+  ;; 104 bf16 or 40 f32 elements in tiles of 64 or 32, so the last tile is partial. Tile i of request s has number
+  ;; 4096 s + i.
+  (def- test-ar-tiled! ((st int)) -> bool !ffi
+    (let* ((hs (slots! st 96 '((bf16 104) (bf16 104) (f32 40) (f32 40)))) (a (nth 0 hs)) (b (nth 1 hs)))
+      (refused! "MLA_AR_TILED outside a capture" (mla! st "MLA_AR_TILED" (list 3 5 a b 104 64)) "ERR_CAPTURE" "" "")
+      (capture! st 1)
+      (pins! st)
+      (ok! "MLA_AR_TILED bf16" (mla! st "MLA_AR_TILED" (list 3 5 a b 104 64))
+           "allreduce 3 20480 0 @96 @97 64 8\nallreduce 3 20481 0 @96+128 @97+128 40 8\n")
+      (check-pins! "MLA_AR_TILED" st (list a b))
+      (ok! "MLA_AR_TILED f32" (mla! st "MLA_AR_TILED" (list 1 2 (nth 2 hs) (nth 3 hs) 40 32))
+           "allreduce 1 8192 0 @98 @99 32 0\nallreduce 1 8193 0 @98+128 @99+128 8 0\n")
+      (refused! "MLA_AR_TILED sequence -1" (mla! st "MLA_AR_TILED" (list 3 -1 a b 104 64)) "ERR_INVALID_ARG"
+                "expects pg seq" "")
+      (refused! "MLA_AR_TILED sequence above 2^40" (mla! st "MLA_AR_TILED" (list 3 1099511627777 a b 104 64))
+                "ERR_INVALID_ARG" "expects pg seq" "")
+      (capture! st 0)
+      (check-tiled-count! st "4")))
+
+  ;; Copies n of 16 values from offset 2 to offset 4.
+  (def- test-copy! ((st int)) -> bool !ffi
+    (let* ((hs (slots! st 100 '((i32 16) (i32 16))))
+           (args (lambda ((n i64)) -> list (list (nth 0 hs) 2 (nth 1 hs) 4 n))))
+      (ok! "MLA_COPY_I32" (mla! st "MLA_COPY_I32" (funcall args 6)) "copy @101+16 @100+8 24\n")
+      (ok! "MLA_COPY_I32 of nothing" (mla! st "MLA_COPY_I32" (funcall args 0)) "")
+      (fail-copy! 1)
+      (refused! "MLA_COPY_I32 failure" (mla! st "MLA_COPY_I32" (funcall args 4)) "ERR_CUDA" "" (faulted "copy @101+16 @100+8 16\n"))
+      (c/put! st "RtState.cu.cuMemcpyDtoDAsync_v2" 0)
+      (refused! "MLA_COPY_I32 without the driver call" (mla! st "MLA_COPY_I32" (funcall args 4)) "ERR_UNSUPPORTED" ""
+                "")))
+
+  ;; Stands for rt_dist_graph_capture_allreduce_ptr.
+  (def- on-allreduce ((_st int) (group i64) (seq int) (op i64) (src int) (dst int) (n int) (dt i64) (_ec int) (_eb int) (_ez int))
+      -> bool !ffi
+    (note! 'allreduce (list group seq op src dst n dt)))
+  (export-c "bd15_rt_dist_graph_capture_allreduce_ptr" on-allreduce
+    ((st c-ptr) (group i32) (seq i64) (op i32) (src u64) (dst u64) (n i64) (dt i32) (ec c-ptr) (eb c-ptr) (ez u64)) -> bool)
+
+  ;; Gives the session loaded MLA and DeepSeek modules, runs everything above, and takes them back.
+  (def test-mla! ((st int)) -> bool !ffi
+    (let ((mx (rt-mx-state st t)) (ds (c/new "RtDsState")) (mla (load-image! 'mla)) (deepseek (load-image! 'deepseek)))
+      (k/chk! "MLA state" (not (= mx 0)))
+      (c/fill! mx "RtMlaState" "mod" mla "tc_ok" 1)
+      (k/times (i 0 (c/enum "RT_MX_FN_COUNT")) (c/put-at! mx "RtMlaState.fn" i (+ (kernel "mla_prep8") (fx* 16 i))))
+      (c/fill! ds "RtDsState" "mod" deepseek)
+      (c/put-at! ds "RtDsState.fn" (c/enum "RT_DS_FN_COMBINE") (kernel "combine"))
+      (c/put! st "RtState.ds_state" ds)
+      (test-parsing! st)
+      (test-kv-write! st)
+      (slots! st 59 '((bf16 49152) (bf16 18432) (f32 2048) (f32 2048) (u8 30912) (i32 10) (i32 3) (i32 3) (f32 196608)
+                      (f32 768) (bf16 49152) (bf16 11520)))
+      (test-decode-tc! st mx)
+      (test-decode-simt! st)
+      (test-gather! st)
+      (test-prefill! st)
+      (test-moe! st mx)
+      (test-ar-tiled! st)
+      (test-copy! st)
+      (c/fill! st "RtState" "mx_state" 0 "ds_state" 0)
+      (c-free mx))))

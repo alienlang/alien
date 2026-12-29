@@ -1,0 +1,59 @@
+;;; The WGMMA and FP8 entry points of ext/ml/rt_ffi_api.h, and tensors of a session.
+
+(module cuda_leaves.w45_pure_drivers.ffi_api
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import str :as s)
+  (export open-cpu! close! expect! upload! zeros! download! handles! wgmma-prepare attention grouped-gemm fp8-prepare fp8-gemm)
+
+  (extern-c c-create "alien_ml_ffi_create" ((backend c-str) (threads i32)) -> c-ptr)
+  (extern-c c-destroy "alien_ml_ffi_destroy" ((h c-ptr)) -> i32)
+  (extern-c c-last-error "alien_ml_ffi_last_error" () -> c-ptr)
+  (extern-c c-upload "alien_ml_ffi_upload" ((h c-ptr) (dt i32) (src c-ptr) (n i64) (out c-ptr)) -> i32)
+  (extern-c c-download "alien_ml_ffi_download" ((h c-ptr) (t u64) (dst c-ptr) (cap u64) (n c-ptr)) -> i32)
+  (extern-c c-wgmma-prepare "alien_ml_ffi_wgmma_prepare" ((h c-ptr)) -> i32)
+  (extern-c c-attention "alien_ml_ffi_wgmma_jagged_attn_fwd" ((h c-ptr) (d c-ptr)) -> i32)
+  (extern-c c-grouped-gemm "alien_ml_ffi_wgmma_grouped_gemm" ((h c-ptr) (d c-ptr)) -> i32)
+  (extern-c c-fp8-prepare "alien_ml_ffi_fp8_lt_prepare" ((h c-ptr) (bytes i64)) -> i32)
+  (extern-c c-fp8-gemm "alien_ml_ffi_fp8_lt_gemm_ex" ((h c-ptr) (d c-ptr)) -> i32)
+
+  (def wgmma-prepare ((h int)) -> i64 !ffi (c-wgmma-prepare h))
+  (def attention ((h int) (d int)) -> i64 !ffi (c-attention h d))
+  (def grouped-gemm ((h int) (d int)) -> i64 !ffi (c-grouped-gemm h d))
+  (def fp8-prepare ((h int) (bytes i64)) -> i64 !ffi (c-fp8-prepare h bytes))
+  (def fp8-gemm ((h int) (d int)) -> i64 !ffi (c-fp8-gemm h d))
+
+  ;; A CPU session with one thread, and its end.
+  (def open-cpu! () -> int !ffi (let ((h (c-create "cpu" 1))) (k/chk! "ffi_create" (not (= h 0))) h))
+  (def close! ((h int)) -> bool !ffi (k/chk! "ffi_destroy" (fx= (c-destroy h) 0)))
+
+  ;; Return code of a result by name.
+  (def- code ((name sym)) -> i64
+    (cond ((eq name 'ok) (c/enum "RT_FFI_OK")) ((eq name 'invalid) (c/enum "RT_FFI_E_INVAL"))
+          ((eq name 'oom) (c/enum "RT_FFI_E_OOM")) ((eq name 'dtype) (c/enum "RT_FFI_E_DTYPE"))
+          ((eq name 'unsupported) (c/enum "RT_FFI_E_UNSUPPORTED")) ((eq name 'poisoned) (c/enum "RT_FFI_E_POISONED"))
+          ((eq name 'cuda) (c/enum "RT_FFI_E_CUDA")) (t (error "no such result"))))
+
+  ;; Return code rc must be that of want. A failure must also have text in its message.
+  (def expect! ((label str) (rc i64) (want sym) (text str)) -> bool !ffi
+    (let ((why (k/cstr-at (c-last-error) 4096)))
+      (k/chk! (cat label ": rc " (str rc) ", want " (str want) ": " why)
+        (and (fx= rc (code want)) (or (eq want 'ok) (s/contains why text))))))
+
+  ;; Handle of a new tensor with the n values at p, and of one with n zeros. dt is an RT_FFI_* dtype.
+  (def upload! ((h int) (dt i64) (p int) (n i64)) -> int !ffi
+    (k/scope
+      (let* ((out (k/zbuf 8)) (rc (c-upload h dt p n out)) (x (ffi-read-u64 out 0)))
+        (k/chk! "ffi_upload" (and (fx= rc 0) (not (= x 0))))
+        x)))
+  (def zeros! ((h int) (dt i64) (n i64)) -> int !ffi (upload! h dt (k/zbuf (fx* n 4)) n))
+
+  ;; The n bytes of tensor x in a new block.
+  (def download! ((h int) (x int) (n i64)) -> int !ffi
+    (let* ((p (k/buf n)) (size (k/zbuf 8)) (rc (c-download h x p n size)))
+      (k/chk! "ffi_download" (and (fx= rc 0) (= (ffi-read-u64 size 0) n)))
+      p))
+
+  ;; Stores tensor handles in the first words of descriptor d. 0 stands for none.
+  (def handles! ((d int) (hs (list int))) -> int !ffi
+    (if (null hs) d (progn (ffi-write-u64 d 0 (car hs)) (handles! (+ d 8) (cdr hs)) d))))
