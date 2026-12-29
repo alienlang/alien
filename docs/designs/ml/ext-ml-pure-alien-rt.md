@@ -666,6 +666,10 @@ The library must report the module's ABI number and define the leaves itself: th
 count. A session looks for it once, even when several threads ask first, and the process keeps it open. Opening a file
 runs its constructors before it can be refused, so the path needs the same trust as `LD_LIBRARY_PATH`.
 
+`ST_LOAD` reads tensors of 4 MiB and more on up to eight threads when `ALIEN_ML_ST_LOAD_LIB` holds the absolute path of
+a shared object built from `io/st_load_leaf.als`; the file's header has the build commands. Without it, or with another
+ABI number, loads stay on one thread. The path needs the same trust as `LD_LIBRARY_PATH`.
+
 - A request is `V1 <req_id> <VERB>` plus arguments, LF terminated, and the `V1` isn't optional. Replies are
   `OK <req_id>` with an optional payload, or `ERR` with request id, operation index, code, and message.
   Unknown verbs keep the legacy `ERR_PARSE`.
