@@ -368,9 +368,11 @@
 ;; True when a symbol/reloc section tag denotes `.bss`.
 (def- xa-obj-bss-sec-p (sec) (or (eq sec 'bss) (equal sec "bss")))
 
-;; True when `nm` is one of the standalone 16-byte-aligned runtime or static-quote `.bss` buffers moved by `xa-rt-bss-split`.
+;; True when `nm` is one of the standalone runtime or static-quote `.bss` buffers moved by `xa-rt-bss-split`
+;; (`rt_lib_fork_state` is 56 B, 8-aligned, after every `align16` RT buffer on ELF/Mach-O (Windows COFF
+;; appends the Win32 futex table after it); `xa_qs_cells` can follow; the rest are 16-aligned).
 (def- xa-obj-rt-bss-prunable-p (nm)
-  (xa-set-has nm " rt_actor_buckets rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_leaf_gate rt_lib_pool_thr rt_slab_pool rt_otel_bss xa_qs_cells "))
+  (xa-set-has nm " rt_actor_buckets rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_leaf_gate rt_lib_pool_thr rt_lib_fork_state rt_slab_pool rt_otel_bss xa_qs_cells "))
 
 ;; Mark every target symbol referenced by `.text` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
 (def- xa-obj-bss-treloc-refs (trelocs (m !map)) -> !map
@@ -419,7 +421,9 @@
 (def- xa-obj-bss-sort (syms acc)
   (if (null syms) acc (xa-obj-bss-sort (cdr syms) (xa-obj-bss-insert (car syms) acc nil))))
 
-;; Compact contiguous 16-byte-aligned runtime `.bss` symbols, dropping unreferenced tables; returns `(new-bss-sz . kept)` or `nil`.
+;; Compact contiguous runtime `.bss` symbols, dropping unreferenced tables; returns `(new-bss-sz . kept)` or `nil`.
+;; `rt_lib_fork_state` (56 B) sits after every `align16` RT buffer on ELF/Mach-O (Windows COFF appends the
+;; Win32 futex table after it); `xa_qs_cells` can follow (padded); kept non-fork symbols pad `new-off` to 16.
 (def- xa-obj-compact-bss-syms (sorted bss-sz ref-m prev-end new-off acc)
   (if (null sorted)
     (if (fx= prev-end bss-sz) (cons new-off (reverse acc)) nil)
@@ -427,14 +431,18 @@
            (off (xa-obj-sym-off s))
            (next-off (if (pairp (cdr sorted)) (xa-obj-sym-off (car (cdr sorted))) bss-sz))
            (span (fx- next-off off))
-           (orig-sz (xa-obj-sym-size s)))
+           (orig-sz (xa-obj-sym-size s))
+           (nm (xa-obj-sym-name s))
+           (is-fork (equal nm "rt_lib_fork_state"))
+           (at-new (if (and (not is-fork) (not (fx= (fxand new-off 15) 0))) (fx+ new-off (fxand (fx- 0 new-off) 15)) new-off)))
       (cond
-        ((or (not (fx= off prev-end)) (fx<= span 0) (not (fx= (fxand span 15) 0))
+        ((or (not (fx= off prev-end)) (fx<= span 0)
+             (not (or (fx= (fxand span 15) 0) (and is-fork (fx= (fxand span 7) 0))))
              (fx< orig-sz 0) (fx> orig-sz span))
          nil)
-        ((has ref-m (xa-obj-sym-name s))
-         (let ((s1 (xa-append-fast (list (nth 0 s) (nth 1 s) new-off orig-sz (nth 4 s)) (xa-obj-bss-drop s 5))))
-           (xa-obj-compact-bss-syms (cdr sorted) bss-sz ref-m next-off (fx+ new-off span) (cons s1 acc))))
+        ((has ref-m nm)
+         (let ((s1 (xa-append-fast (list (nth 0 s) (nth 1 s) at-new orig-sz (nth 4 s)) (xa-obj-bss-drop s 5))))
+           (xa-obj-compact-bss-syms (cdr sorted) bss-sz ref-m next-off (fx+ at-new span) (cons s1 acc))))
         (t (xa-obj-compact-bss-syms (cdr sorted) bss-sz ref-m next-off new-off acc))))))
 
 ;; Prune unreferenced standalone runtime `.bss` buffers from a `--lib` ObjBundle before ELF64, Mach-O, or PE/COFF
