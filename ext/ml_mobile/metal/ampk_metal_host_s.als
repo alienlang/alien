@@ -513,7 +513,7 @@ plan outside Metal eligibility or envelope")
         (else (call-leaf finish s then)))))
   (return 1))
 
-;; The entry points of ampk_metal.h. A command (40) and a close (27) name the step at which the bridge starts them.
+;; The Metal entry points, whose emulated and weak versions are in ampk_run.c. A command (40) and a close (27) name the step at which the bridge starts them.
 (def ampk_metal_init ((m i64) (qe i64) (made i64) (err i64)) -> i64
   (local-buf s 22272)
   (field-put! HostCall err s 0 err)

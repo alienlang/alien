@@ -14,7 +14,7 @@
   ;; fa_worker + ampk_full_attn_rows + fa_mix, the deepest of the leaf's functions:
   ;;   x86-64   11,152 B: 10,400 in fa_worker and 752 in the leaf
   ;;   AArch64  11,680 B (11,648 with 21.1.0): 11,168 in fa_worker and 512 in the leaf
-  ;; Both stay below AMPK_FA_STACK_BOUND, 12,288 B, and that leaves 4,096 of the AMPK_STACK_TOUCH_BYTES, 16,384 B.
+  ;; Both stay below AMPK_FA_STACK_BOUND, 12,288 B, and that leaves 4,096 of the 16,384 B that a worker touches.
   (def- san-flags () -> (list str) !fs-ro
     (append (base-flags) (tc/run-defs "ampk_run.c" "full")
             (list "-O0" "-fsanitize=address,undefined" "-ffunction-sections" "-Wno-frame-larger-than")))

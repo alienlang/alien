@@ -108,11 +108,6 @@
          (lex src end file line acc))
         (t (error (cat file ":" (str line) ": unsupported directive " text))))))
 
-  ;; Bind the integer fields of the two host ABI records visible to shaders.
-  (def- integer-fields ((env (map str any)) (record str) (ty str) (names (list str))) -> (map str any)
-    (if (null names) env
-      (integer-fields (put env (cat "field:" record "." (car names)) ty) record ty (cdr names))))
-
   ;; Each integer type keeps its own width and signedness, which bit casts, shuffles and shifts depend on. The host
   ;; map gives each Metal type its fixed-width spelling. Two-component vectors are packed in one word.
   (def- initial-env ((soft bool)) -> (map str any)
@@ -123,16 +118,8 @@
          "host:uint" "uint32_t" "host:ulong" "uint64_t" "host:ushort" "uint16_t" "host:uchar" "uint8_t"
          "host:uint2" "uint64_t"
          "type:uint2" "uint2" "field:uint2.x" "uint" "field:uint2.y" "uint"
-         "type:atomic_uint" "atomic_uint" "type:simdgroup_float8x8" "matrix"
-         "type:ampk_mtl_op_args" "ampk_mtl_op_args" "field:ampk_mtl_op_args.f0" "float"
-         "type:ampk_mtl_probe_args" "ampk_mtl_probe_args")))
-      (integer-fields
-        (integer-fields (integer-fields env "ampk_mtl_probe_args" "uint"
-                                        (s/split-ws "mode count base fault_tg fault_lane fault_code pad0 pad1"))
-                        "ampk_mtl_op_args"
-                        "ulong" (s/split-ws "status_off in0_off in1_off out_off wq_off ws_off aux_off kv_base_off kv_side_stride kv_head_stride"))
-        "ampk_mtl_op_args" "uint"
-        (s/split-ws "in0_stride in1_stride out_stride op flags n_rows pos dim0 dim1 dim2 dt layout kv_row_bytes pad0 pad1"))))
+         "type:atomic_uint" "atomic_uint" "type:simdgroup_float8x8" "matrix")))
+      env))
 
   ;; Recognize every integral canonical type.
   (def- integral? ((ty str)) -> bool

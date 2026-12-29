@@ -35,7 +35,6 @@ static inline void ampk_q4_k_decode_sc_m(const uint8_t *scales, unsigned i, int3
     if (i < 4u) { *sc = (int32_t)(scales[i] & 63u); *m = (int32_t)(scales[i + 4u] & 63u); }
     else { *sc = (int32_t)((scales[i + 4u] & 15u) | ((scales[i - 4u] >> 6) << 4)); *m = (int32_t)((scales[i + 4u] >> 4) | ((scales[i] >> 6) << 4)); }
 }
-static inline int ampk_is_finite(float f) { return (ampk_f32_bits(f) & 0x7F800000u) != 0x7F800000u; }
 static inline float ampk_f16_to_f32(uint16_t h) {
     uint32_t sign = (uint32_t)(h & 0x8000u) << 16, ax = (uint32_t)(h & 0x7FFFu);
     if (__builtin_expect((ax - 0x0400u) < 0x7800u, 1)) return ampk_bits_f32(sign | ((ax + 0x1C000u) << 13));

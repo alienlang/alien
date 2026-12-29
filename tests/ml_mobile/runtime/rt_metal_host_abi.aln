@@ -526,7 +526,7 @@
   (def default-metal-allow () -> int (!ffi)
     (if (fc/is-darwin-p) 67108864 16777216))
 
-  ;; Write the generous 48-byte ampk_metal_envelope at ptr+off.
+  ;; Write the generous 48-byte Metal envelope at ptr+off.
   (def write-generous-env ((ptr int) (off i64)) -> i64 (!ffi)
     (ffi-write-i32 ptr (fx+ off 0) 512)
     (ffi-write-i32 ptr (fx+ off 4) 4096)

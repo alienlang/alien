@@ -156,25 +156,23 @@
            (fx= (find-c-hdr-const s2 (s/split-lines s2) "AMPK_OK") -1)
            (fx= (find-c-hdr-const s3 (s/split-lines s3) "AMPK_OK") 77))))
 
-  ;; Pin ext/ml_mobile/ampk.h & ampk_rt_internal.h constants against tests/ml_mobile/runtime/rt_speech_e2e.aln.
+  ;; Pin ext/ml_mobile/ampk.h constants and the encoder state of ampk_run_s.als against tests/ml_mobile/runtime/rt_speech_e2e.aln.
   (def check-speech-header-constants ((rt-sp str)) -> i64 (!io !fs-ro)
     (let* ((htxt (strip-c-comments (read-file "ext/ml_mobile/ampk.h")))
-           (stxt (strip-c-comments (read-file "ext/ml_mobile/include/ampk_rt_internal.h")))
+           (leaf (read-file "ext/ml_mobile/runtime/ampk_run_s.als"))
            (hdr (s/split-lines htxt))
-           (shdr (s/split-lines stxt))
            (lines (s/split-lines (read-file rt-sp)))
            (c-cs (list (cons "AMPK_OK" 0) (cons "AMPK_ERR_ARG" 1) (cons "AMPK_ERR_FORMAT" 2)
                        (cons "AMPK_ERR_MEMORY" 3) (cons "AMPK_ERR_UNSUPPORTED" 4)
                        (cons "AMPK_ERR_NONFINITE" 5) (cons "AMPK_WEIGHTS_COPY" 0)))
-           (s-cs (list (cons "AMPK_ENC_NONE" 0)))
            (a-cs (list (cons "k-ok" 0) (cons "k-err-arg" 1) (cons "k-err-format" 2) (cons "k-err-memory" 3)
                        (cons "k-err-unsup" 4) (cons "k-err-nonfinite" 5) (cons "k-weights-copy" 0) (cons "k-enc-none" 0)))
            (rp (if (parser-self-test) 0 (progn (print-err "[FAIL] speech C-headers parser self-test failed") 1)))
-           (rc (fx+ (check-c-hdr-consts htxt hdr c-cs) (check-c-hdr-consts stxt shdr s-cs)))
+           (rc (check-c-hdr-consts htxt hdr c-cs))
            (ra (check-sp-aln-consts lines a-cs)))
-      (if (and (fx= rp 0) (fx= rc 0) (fx= ra 0))
-        (progn (print "[PASS] speech runtime constants: rt_speech_e2e.aln matches ampk.h and ampk_rt_internal.h") 0)
-        1)))
+      (if (and (fx= rp 0) (fx= rc 0) (fx= ra 0) (s/contains leaf "(!= (field-get RunModel enc_state m 0) 1)"))
+        (progn (print "[PASS] speech runtime constants: rt_speech_e2e.aln matches ampk.h and ampk_run_s.als") 0)
+        (progn (print-err "[FAIL] speech runtime constants: a header, leaf or test constant differs") 1))))
 
   ;; Build pure-Alien rt_speech_e2e.aln, the allocation counters and freestanding Typed Alien-S open_native_{fits,proc}.o; returns (status . rt-obj).
   (def build-rt-speech-obj ((rt-sp str) (counters str) (fenv str) (open-aln str) (metal-aln str) (dir str)) -> (pair i64 str) (!io !fs-ro !exec)

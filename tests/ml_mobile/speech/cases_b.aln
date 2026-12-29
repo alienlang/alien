@@ -242,7 +242,7 @@
     (let* ((pkg (read-file path)) (sec (h/pkg-section pkg 1)))
       (af/meta-tail-error (sub pkg (car sec) (fx+ (car sec) (cdr sec))))))
 
-  ;; af/meta-tail-error, the packers' mirror of ampk_validate_meta_tail, accepts the packed Whisper tail and the
+  ;; af/meta-tail-error, the packers' mirror of ampk_view_tail, accepts the packed Whisper tail and the
   ;; bad_wmeta_1 (BOS in NOTS' slot) and bad_wmeta_7 (suppress_nst) tails, which only ampk_whisper_parse_meta
   ;; refuses, and refuses bad_wmeta_2's duplicate key exactly as the C tail validator does.
   (def check-meta-tail-mirror ((dir str)) -> i64 (!io !fs-ro)
@@ -251,7 +251,7 @@
                  "/bad_wmeta_2.ampk")))))
       (progn (print
           (cat "[PASS] speech META tail mirror: af/meta-tail-error agrees with"
-               " ampk_validate_meta_tail on the Whisper tail and bad_wmeta_1/2/7")) 0)
+               " ampk_view_tail on the Whisper tail and bad_wmeta_1/2/7")) 0)
       (progn (print-err "[FAIL] speech META tail mirror: af/meta-tail-error disagrees with the C tail validator") 1)))
 
   ;; Build libampk.a and the native Alien rt_ffi_e2e, then drive rt-audio-encode / rt-vad-step / rt-vad-reset on the

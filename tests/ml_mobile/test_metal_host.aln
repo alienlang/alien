@@ -336,9 +336,9 @@
     ((equal (s/trim (car lines)) needle) t)
     (t (has-exact-line-loop (cdr lines) needle))))
 
-;; Check exact tokens in the public and internal C headers and in the Alien host ABI definitions.
+;; Check exact tokens in the public C header, in ampk_run.c and in the Alien host ABI definitions.
 (def- check-metal-header-constants () -> i64 (!io !fs-ro)
-  (let* ((h-mtl (read-file "ext/ml_mobile/include/ampk_metal.h"))
+  (let* ((h-mtl (read-file "ext/ml_mobile/ampk_run.c"))
          (h-pub (read-file "ext/ml_mobile/ampk.h"))
          (aln-abi (read-file (input-of "rt-metal-abi")))
          (c-hdr (cat h-pub "\n" h-mtl))

@@ -7,7 +7,6 @@
 ;;;   jni    the start routine, NewStringUTF and ExceptionCheck of a thread that runs no Alien code
 ;;;   attn   the stack that the full attention callback of ampk_run.c uses, with what an instrumented AArch64 build without a
 ;;;          libc has to link in place of the sanitizer runtimes
-;;;   meta   the math functions, and a linkable entry for each of the two static validators of ampk_rt_internal.h
 ;;; Everything else that the harnesses need is Alien or Typed Alien-S.
 
 (module mlm_c_probes
@@ -119,14 +118,6 @@
   (def- math-lines () -> (list str)
     (append (system-lines) (list "#define static" "#define inline" "#include \"ampk_math.h\"" "#undef static" "#undef inline")))
 
-  ;; ampk_rt_internal.h stays as it is: its error texts are a static array of a function, and callers keep a pointer into it.
-  (def- tail-lines () -> (list str)
-    (list "#include \"ampk_rt_internal.h\""
-          "int hx_meta_tail(const uint8_t *tail, uint64_t n, uint32_t vocab, uint32_t kind, ampk_err *e) {"
-          "    return ampk_validate_meta_tail(tail, n, vocab, kind, e); }"
-          "int hx_loaded_sections(ampk_model *m, uint8_t *r1, uint64_t end, ampk_err *e) {"
-          "    return ampk_validate_loaded_sections(m, r1, end, e); }"))
-
   ;; A program without a sanitizer runtime defines AMPK_TEST_ASAN_SHADOW as its shadow offset. Instrumented code then needs a
   ;; shadow for the stack and the image, the calls that set it, and something for a report to call. No check may fail here,
   ;; so every report traps.
@@ -203,7 +194,6 @@
       ((equal name "pool") (pool-lines))
       ((equal name "jni") (jni-lines))
       ((equal name "attn") (attn-lines))
-      ((equal name "meta") (append (math-lines) (tail-lines)))
       (t (error (cat "unknown C probe " name)))))
 
   ;; Write probe `name` into scratch directory `dir`; returns its path.

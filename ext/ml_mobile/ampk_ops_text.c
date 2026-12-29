@@ -15,24 +15,12 @@ typedef struct {
 } tx_job;
 /* The layouts and numbers that ampk_ops_text_s.als spells out. Field k of Job is 8-byte word k after the leading pointers. */
 #define TX_J(f, k) (offsetof(tx_job, f) == ((3u * sizeof(void *) + 7u) & ~(size_t)7u) + 8u * (k))
-#define TX_R(f, k) (offsetof(ampk_op_rec, f) == 4u * (k))
-#define TX_T(f, k) (offsetof(ampk_ten_ref, f) == 4u * (k))
 _Static_assert(offsetof(tx_op, total) == 0u && offsetof(tx_op, dyn) == 8u && sizeof(tx_op) == 816u, "Tx");
 _Static_assert(offsetof(tx_job, p) == 0u && offsetof(tx_job, q) == sizeof(void *) && offsetof(tx_job, dst) == 2u * sizeof(void *) && TX_J(ps, 0u) && TX_J(qs, 1u) &&
     TX_J(hs, 2u) && TX_J(qst, 3u) && TX_J(g, 4u) && TX_J(ng, 5u) && TX_J(m, 6u) && TX_J(nb, 7u) && TX_J(words, 8u) && TX_J(a, 23u) &&
     offsetof(tx_job, y) == offsetof(tx_job, a) + sizeof(((tx_job *)0)->a) && sizeof(tx_job) == offsetof(tx_job, y) + 2208u, "Job");
 _Static_assert(_Generic(&((tx_job *)0)->a, const uint8_t *(*)[16]: 1, default: 0), "Job.a has 16 activation pointers");
 _Static_assert(TX_JOB_LANES == 552, "Job.y has 552 lanes");
-_Static_assert(AMPK_ROPE_NORMAL == 1, "normal RoPE mode");
-_Static_assert(TX_R(op, 0u) && TX_R(fl, 1u) && TX_R(n_ops, 2u) && TX_R(v, 3u) && TX_R(i, 9u) && TX_R(f0, 15u) && sizeof(ampk_op_rec) == 64u && TX_T(dt, 0u) && TX_T(layout, 1u) &&
-    TX_T(d0, 2u) && TX_T(rows, 3u) && TX_T(q, 4u) && offsetof(ampk_ten_ref, s) == 16u + sizeof(void *) && sizeof(ampk_ten_ref) == 16u + 2u * sizeof(void *), "ampk_op_rec and Ten");
-_Static_assert(AMPK_M_EMBED == 44 && AMPK_M_HEADS == 52 && AMPK_M_KV_HEADS == 56 && AMPK_M_HEAD_DIM == 60 && AMPK_M_KV_FORMAT == 76 && AMPK_M_ROPE_MODE == 80 && AMPK_M_T_SRC == 88 && AMPK_ROWS_N == 1 &&
-    AMPK_ROWS_ONE == 2 && AMPK_OPF_QUANT_A8_32 == 1 && AMPK_OPF_QUANT_A8_256 == 2 && AMPK_OPF_BIAS == 4 && AMPK_OPF_FUSED_ROPE == 8 && AMPK_LAYOUT_GGUF == 0 && AMPK_LAYOUT_I4 == 1 &&
-    AMPK_LAYOUT_I8 == 2 && AMPK_LAYOUT_SPLIT == 3 && AMPK_DT_F32 == 0 && AMPK_DT_F16 == 1 && AMPK_DT_Q4_0 == 2 && AMPK_DT_Q8_0 == 8 && AMPK_DT_Q4_K == 12 && AMPK_DT_Q6_K == 14 &&
-    AMPK_O_OPCODE == 0 && AMPK_O_FLAGS == 2 && AMPK_O_OPERANDS == 4 && AMPK_O_VIEWS == 8 && AMPK_O_INTS == 32 && AMPK_O_F32 == 56, "format");
-_Static_assert(AMPK_OP_EMBED == 1 && AMPK_OP_RMSNORM == 2 && AMPK_OP_LAYERNORM == 3 && AMPK_OP_HEAD_RMSNORM == 4 && AMPK_OP_QUANT_A8 == 5 && AMPK_OP_MATMUL == 6 && AMPK_OP_ADD == 7 &&
-    AMPK_OP_MUL == 8 && AMPK_OP_SILU == 9 && AMPK_OP_SWIGLU == 10 && AMPK_OP_GELU == 11 && AMPK_OP_POS_EMBED == 17 && AMPK_OP_ROPE == 18 && AMPK_OP_KV_WRITE == 19 && AMPK_OP_ATTN == 20 &&
-    AMPK_OP_LOGITS == 21 && AMPK_OP_LOGIT_RULES == 22 && AMPK_OP_CROSS_ATTN == 28, "operators");
 _Static_assert(TX_RUN == 16 && TX_QUANT_32 == 17 && TX_QUANT_256 == 18 && TX_Q8_L2_RG == 19 && TX_Q4_K_4R == 20 && TX_Q6_K_4R == 21 && TX_Q4_K_MT == 22 && TX_Q6_K_MT == 23 && TX_Q8_L2 == 24 &&
     TX_Q4_L2 == 25 && TX_Q8_L1 == 26 && TX_Q4_L1 == 27 && TX_Q8_L1_MT == 28 && TX_Q4_L1_MT == 29 && TX_Q8_4R == 30 && TX_Q8 == 31 && TX_Q4 == 32 && TX_F32 == 33 && TX_RULES == 34 && TX_F16 == 35 && TX_F16_SUM == 36 &&
     TX_SERIAL == 2, "kernels");

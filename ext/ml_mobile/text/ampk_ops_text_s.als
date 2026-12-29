@@ -9,7 +9,7 @@
 ;;; Nor can a leaf test its target. text/build_text.aln appends half_dots and half_sums, the binary16 kernels of one
 ;;; target, to this file. Each returns 16 when it is done, or on Wasm the number of a C kernel that returns to the job.
 ;;; Addresses are plain i64 values taken from the C records below. Validation has already bounded every view.
-;;; Operation numbers AMPK_OP_, META offsets AMPK_M_ and tensor types AMPK_DT_ are those of ampk_rt_internal.h,
+;;; Operation numbers, META offsets and tensor types are those of lib/ml_mobile/ampk_defs.aln and ampk_run.c,
 ;;; and kernel numbers TX_ in ampk_ops_text.c. Results below 16 are AMPK_ERR_ codes: 5 is a value that is not finite.
 ;;;
 ;;; Three habits keep both targets small and fast. A leaf proves its record lengths once on entry, because one field
@@ -18,9 +18,6 @@
 ;;; has -0.0 added, because AArch64 needs a quiet one there to pick the same NaN as the other targets.
 
 ;; ---- Records in natural C layout. ampk_ops_text.c sizes Tx and Job, and each entry checks those sizes. ----
-
-;; A resolved tensor view (ampk_ten_ref).
-(struct-layout Ten (dt u32) (layout u32) (d0 u32) (rows u32) (q c-ptr) (s c-ptr))
 
 ;; One weight matrix: row r starts at p + r*ps and q + r*qs. hs and qst step between K-quant super-blocks.
 (struct-layout Mat (dt u64) (layout u64) (d0 u64) (rows u64) (bias u64) (p u64) (q u64) (inp u64) (outp u64) (ps u64)
@@ -132,19 +129,6 @@
 ;; Data address of tensor record e under a view. Only the inline layout takes row slices.
 (def- ten_data ((e i64) (view i64) (weights i64)) -> i64
   (return (+ (+ weights (call-leaf u64_at e 4)) (if (< (call-leaf u32_at e 1) 65536) (call-leaf u64_at view 1) 0))))
-
-;; Resolve tensor view vid into a C ampk_ten_ref.
-(def ampk_tx_view_ten ((tensors i64) (plan i64) (weights i64) (vid i64) (out (slice u8 mut))) -> i64
-  (if (!= (len out) (sizeof Ten)) (return 1))
-  (let*
-    ((v i64 (call-leaf view_rec plan vid)) (e i64 (call-leaf ten_rec tensors v)) (kind i64 (call-leaf u32_at e 1)))
-    (field-put! Ten dt out 0 (bit-and kind 0xffff))
-    (field-put! Ten layout out 0 (shr kind 16))
-    (field-put! Ten d0 out 0 (call-leaf u32_at e 4))
-    (field-put! Ten rows out 0 (call-leaf u32_at v 6))
-    (field-put! Ten q out 0 (call-leaf ten_data e v weights))
-    (field-put! Ten s out 0 (+ weights (call-leaf u64_at e 6)))
-    (return 0)))
 
 ;; Data address of a tensor view that holds binary32 parameters.
 (def- param_at ((c (slice u8)) (vid i64)) -> i64

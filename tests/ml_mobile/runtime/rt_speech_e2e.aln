@@ -105,7 +105,7 @@
     0)
   0)
 
-;; Verify out-of-range Whisper token ids are rejected by grammar step/state/accept (AMPK_WPG_* pinned in mlm_abi_pins.aln).
+;; Verify out-of-range Whisper token ids are rejected by grammar step/state/accept.
 (def- wb-grammar-oob ((m int)) -> i64 (!ffi)
   (let* ((wm (sdiff/whisper-meta m))
          (voc (if (= wm 0) 0 (ffi-read-u32 wm 4))))
@@ -152,7 +152,7 @@
 (def- k-err-nonfinite () -> i64 5)
 ;; AMPK_WEIGHTS_COPY from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-weights-copy () -> i64 0)
-;; AMPK_ENC_NONE from ext/ml_mobile/include/ampk_rt_internal.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
+;; No encoder cache in enc_state, as ext/ml_mobile/runtime/ampk_run_s.als resets it.
 (def- k-enc-none () -> i64 0)
 
 ;; Hexadecimal digit character for nibble 0..15.

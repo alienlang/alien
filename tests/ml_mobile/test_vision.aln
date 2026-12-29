@@ -806,21 +806,21 @@
                  ", want " (str want))))))) 1))
            (check-c-hdr-consts lines (cdr xs))))))
 
-;; Pin ext/ml_mobile/ampk.h and ampk_rt_internal.h constants against tests/ml_mobile/runtime/rt_vision_e2e.aln.
+;; Pin the constants of ext/ml_mobile/ampk.h and ampk_ops_vision_s.als against tests/ml_mobile/runtime/rt_vision_e2e.aln.
 (def- check-vis-header-constants () -> i64 (!io !fs-ro)
   (let* ((hdr (s/split-lines (read-file "ext/ml_mobile/ampk.h")))
-         (vhdr (s/split-lines (read-file "ext/ml_mobile/include/ampk_rt_internal.h")))
+         (leaf (read-file "ext/ml_mobile/ampk_ops_vision_s.als"))
          (lines (s/split-lines (read-file (input-of "rt-vis"))))
          (c-cs (list (cons "AMPK_OK" 0) (cons "AMPK_ERR_ARG" 1) (cons "AMPK_ERR_UNSUPPORTED" 4)
                      (cons "AMPK_ERR_NONFINITE" 5) (cons "AMPK_WEIGHTS_COPY" 0)))
-         (v-cs (list (cons "AMPK_VIS_MAX_EDGE" 4096) (cons "AMPK_VIS_MAX_STRIDE" 1048576)))
          (a-cs (list (cons "k-ok" 0) (cons "k-err-arg" 1) (cons "k-err-unsup" 4) (cons "k-err-nonfinite" 5)
                      (cons "k-weights-copy" 0) (cons "k-max-edge" 4096) (cons "k-max-stride" 1048576)))
-         (rc (fx+ (check-c-hdr-consts hdr c-cs) (check-c-hdr-consts vhdr v-cs)))
+         (rc (check-c-hdr-consts hdr c-cs))
          (ra (check-vis-aln-consts lines a-cs)))
-    (if (and (fx= rc 0) (fx= ra 0))
-      (progn (print "[PASS] vision runtime constants: rt_vision_e2e.aln matches ampk.h and ampk_rt_internal.h") 0)
-      1)))
+    (if (and (fx= rc 0) (fx= ra 0) (s/contains leaf "(or (u>= (- w 1) 4096) (u>= (- h 1) 4096))")
+             (s/contains leaf "(or (< stride (* 3 w)) (> stride 1048576))"))
+      (progn (print "[PASS] vision runtime constants: rt_vision_e2e.aln matches ampk.h and ampk_ops_vision_s.als") 0)
+      (progn (print-err "[FAIL] vision runtime constants: a header, leaf or test constant differs") 1))))
 
 ;; Build pure-Alien rt_vision_e2e.aln and freestanding Typed Alien-S open_native_{fits,proc}.o; returns (status .
 ;; rt-obj).
@@ -1190,7 +1190,7 @@
                             "ext/ml_mobile/ampk_cpu.c"
                             "ext/ml_mobile/ampk_ops_text.c"
                             "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
-                            (cp/probe "meta" dir)))
+                            (cp/probe "math" dir)))
                 (e10r (if (fx= (at c2b 0) 0)
                         (tc/build-e10-leaves-pfx "aarch64-none" "shipping" dir "via64_") (cons c2b nil)))
                 (c3 (if (fx= (at (car e10r) 0) 0)
