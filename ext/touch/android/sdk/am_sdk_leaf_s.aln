@@ -216,11 +216,8 @@
   (ptr-put-i64! out 2 0)
   (let ((flags i64 (ptr-load-i64 st 1)) (dark i64 (if (!= is_dark 0) 1 0)))
     (if (= role_id -1)
-      (let ((nf i64 (bit-and flags (bit-not 15))))
-        (if (!= (bit-and flags 16) 0) (set! nf (bit-or nf 1)))
-        (if (!= (bit-and flags 32) 0) (set! nf (bit-or nf 2)))
-        (if (!= (bit-and flags 64) 0) (set! nf (bit-or nf 4)))
-        (if (!= (bit-and flags 128) 0) (set! nf (bit-or nf 8)))
+      ;; Flags bits 4..7 move down to bits 0..3, so the shifted copy replaces four bit tests.
+      (let ((nf i64 (bit-or (bit-and flags (bit-not 15)) (bit-and (shr flags 4) 15))))
         (ptr-put-i64! st 1 nf)
         (ptr-put-i64! st 3 (ptr-load-i64 st 4))
         (ptr-put-i64! st 5 (ptr-load-i64 st 6))
@@ -1462,7 +1459,8 @@
   (let ((i i64 0))
     (while (< i 13)
       (let ((x i64 (ptr-load-i64 buf i)))
-        (if (or (< x -2147483648) (> x 4294967295)) (return -1)))
+        ;; One unsigned compare covers the whole int32-or-uint32 union after the +2^31 bias.
+        (if (not (u< (+ x 2147483648) 6442450944)) (return -1)))
       (set! i (+ i 1))))
   (let ((e f32 (bits->f32 (call-leaf am_sdk_s_anim_ease_f32 curve u)))
         (cx i64 (ptr-load-i64 buf 8)) (cy i64 (ptr-load-i64 buf 9))
