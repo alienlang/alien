@@ -1644,12 +1644,13 @@
          (v (view (nth 0 a) (nth 1 a) (+ 360448 32000)))
          (z (destroy (sess v) (drv v)))
          (ms (/ (- (sys-time-ns) t0) 1000000))
-         (ds (calls (drv z) 'deleter)))
-    (progn (print (cat "32000 imports and a destroy: " (str ms) " ms"))
-           (total (list (same "the last import resolves" (m/dlview-dev-ptr (pay v)) 131072000)
-                        (same "every deleter ran" (list (len ds) (car ds) (nth 31999 ds) (cnt z 'active-handles))
-                              '(32000 (deleter 77 100001) (deleter 77 132000) 0))
-                        (same "constant cost per tensor" (< ms 3000) t))))))
+         (ds (calls (drv z) 'deleter))
+         (n (total (list (same "the last import resolves" (m/dlview-dev-ptr (pay v)) 131072000)
+                         (same "every deleter ran" (list (len ds) (car ds) (nth 31999 ds) (cnt z 'active-handles))
+                               '(32000 (deleter 77 100001) (deleter 77 132000) 0))
+                         (same (cat "constant cost per tensor (" (str ms) " ms)") (< ms 3000) t)))))
+    (print "32000 imports and a destroy: timing bound checked")
+    n))
 
 ;; ---- strictness of the mock ----
 
