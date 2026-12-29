@@ -763,6 +763,42 @@ Typed Alien-S provides naturally aligned `u8` (1 B), `u16` (2 B), `u32` (4 B), a
 - **Range, alignment, and pointer rules:** Sub-64-bit stores, `xchg`, and both `cas` operands trap fail-closed outside `[0, 2^W - 1]`; `xadd`/`fetch-or`/`fetch-and` wrap modulo `2^W`. `u8` has 1-byte alignment (always aligned); `u16`/`u32` reject misaligned literal slice offsets at compile time and check dynamic alignment at runtime (`u64` traps at runtime). Pointer forms accept `(ptr u8|u16|u32|u64 [mut])` with matching element width.
 - **Optional `--tsan-atomics` instrumentation:** On `--out-obj` native ELF64 and Mach-O64 builds (rejected in `(attrs isr)` leaves, `--out-elf`/`--out-bin`, `wasm32-none`, and on non-escaping stack `(local-buf ...)` slices or subslices, which cannot pass stack pointers to external runtime hooks; pass a caller-owned slice/ptr or `static-buf` instead), `--tsan-atomics` lowers every checked atomic and fence to standard C11 ThreadSanitizer ABI hooks (`__tsan_atomic{8,16,32,64}_{load,store,fetch_add,fetch_or,fetch_and,exchange,compare_exchange_val}`, `__tsan_atomic_thread_fence`) with exact C11 `memory_order` integer codes (`0=relaxed`, `2=acquire`, `3=release`, `4=acq_rel`, `5=seq_cst`), C11 CAS failure-order mapping, and unsigned sub-word result masking. `--tsan-atomics` fails closed inside bounded recursion because the verifier cannot certify the external hooks' stack usage. Without `--tsan-atomics`, emitted objects are bit-identical with zero overhead. Verified end-to-end by [`tests/multi_target/freestanding/alien_s_s3_atomics_c11_test.aln`](../tests/multi_target/freestanding/alien_s_s3_atomics_c11_test.aln).
 
+### Symbol Visibility (`(attrs (visibility default))`)
+
+`--hidden` hides every exported leaf of a module. An exported `def` can name its own visibility instead, and that choice wins
+over the flag. So one object can hold the public entry points of a shared library next to leaves that only the library calls.
+
+```lisp
+;; Public entry point of the shared library, even in a `--hidden` build.
+(def mix_open ((rate i64)) -> i64 (attrs (visibility default))
+  (return (call-leaf mix_check rate)))
+;; Callable from the library's other objects, but never exported.
+(def mix_check ((rate i64)) -> i64 (attrs (visibility hidden))
+  (return (+ rate 1)))
+```
+
+- A leaf without the attribute follows the command line: hidden with `--hidden`, otherwise default. Its object, header and MIR dump stay
+  as they were. The attribute combines with the others. Any other value, a second one, or the attribute on a `def-` is an error.
+- **ELF64:** the symbol is `STB_GLOBAL` with `STV_DEFAULT` or `STV_HIDDEN`. **Mach-O64:** it is `N_EXT`, with `N_PEXT` when hidden.
+- **Wasm32:** a hidden leaf has `WASM_SYM_VISIBILITY_HIDDEN` and a default one has no flag. `wasm-ld --export-dynamic` then exports only the
+  default leaves, and `--export=NAME` works as before. The attribute alone exports nothing.
+- **Win64:** COFF symbols have no visibility, so both kinds are plain external symbols and the object doesn't change. Only `--export-dll` exports a
+  leaf from a DLL, and naming a hidden leaf there is an error.
+- **Images:** `--out-elf` and `--out-bin` have no dynamic symbols, so there the attribute has no effect.
+- `--emit-header` puts `__attribute__((visibility("...")))` on the declaration, for GCC and Clang outside Windows. It overrides the
+  header's `visibility push(hidden)` and the caller's `-fvisibility=hidden`.
+- Calls inside the module always go straight to the leaf. As with any default ELF symbol, though, a `(leaf-addr f)` in `static-data` may
+  resolve to another library's definition of the same name.
+- `--verify-ir` holds an ELF64 or Mach-O64 object to the declared visibility. The dump of a module that uses the attribute ends with
+  `(leaf-vis ("name" "default"|"hidden") ...)`, one row per exported leaf, with the symbol as a third string when `(link-name ...)` chose it.
+  `alien-ir-verify` requires each row to have a strong function symbol in the code section, under its exact name and with that visibility, and every
+  other global definition to be hidden. The rows come from the compiler, so this finds an object that differs from the dump. A `--hidden` build passes
+  `--hidden` on, which demands the same of a module without rows. For an `--out-elf` image only the rows are checked: each must name a function
+  of the dump. The Wasm32 verifier doesn't check visibility.
+- `alien-lean --alien-s` checks the attribute and then ignores it, as it doesn't change what a leaf computes.
+- [`tests/multi_target/alien_s/als_leaf_visibility_test.aln`](../tests/multi_target/alien_s/als_leaf_visibility_test.aln) checks the symbol bytes
+  of eight targets, forged objects and dumps, C and C++ callers under `-fvisibility=hidden -Werror`, and `dlsym` on a live `.so`.
+
 ### Interrupt-Safe Leaves (`(attrs isr)`)
 
 Interrupt service routines declare `(attrs isr)` immediately after `-> i64`:
@@ -1456,7 +1492,8 @@ build/alien --alien-s --target x86-64-windows -O2 --verify-ir --allow-fp-simd \
 - **Traps:** a failed bounds check runs `ud2` inside its own function. With `--trap-mode extern` or `sym:NAME` it calls
   that symbol first.
 - **DLL exports:** `--export-dll encode,table:data` adds linker directives for public leaves and, with `:data`, for exported
-  statics. Nothing is exported by default. COFF has no hidden visibility, so `--hidden` is an error.
+  statics. Nothing is exported by default. COFF has no hidden visibility, so `--hidden` is an error, and
+  [`(attrs (visibility ...))`](#symbol-visibility-attrs-visibility-default) changes no symbol.
 - **Imports:** the linker rejects an `extern-leaf` whose owner has another signature or was built without
   `--emit-leaf-sigs`. Under `--verify-ir`, list each import as `NAME:win64:SLOTS:RET:DIGEST`: one letter per argument
   position (`i` integer or pointer, `s` `f32`, `d` `f64`, or a single `-` for no arguments), one return letter (`i`, `s`,

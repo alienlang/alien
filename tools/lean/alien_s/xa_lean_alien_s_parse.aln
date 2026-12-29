@@ -1805,13 +1805,39 @@
 (def- xal-as-structs-to-map ((slist (list vec)) (acc (map str vec))) -> (map str vec)
   (if (null slist) acc (xal-as-structs-to-map (cdr slist) (put acc (at (car slist) 0) (car slist)))))
 
+;; Checks and removes the `(visibility default|hidden)` attribute in `as` as the native compiler does; `nm` is the leaf and `priv-p` a `def-`.
+(def- xal-as-drop-vis ((as (list any)) (nm any) (priv-p bool) (seen bool) (acc (list any))) -> xal-ResPair
+  (if (null as) (cons t (reverse acc))
+    (let ((a (car as)))
+      (cond
+        ((not (and (pairp a) (eq (car a) 'visibility))) (xal-as-drop-vis (cdr as) nm priv-p seen (cons a acc)))
+        ((not (or (equal a '(visibility default)) (equal a '(visibility hidden))))
+         (cons nil (cat "Alien-S: unsupported leaf attribute " (format-sexp a) " (expected (visibility default) or (visibility hidden))")))
+        (seen (cons nil "Alien-S: duplicate (visibility ...) attribute"))
+        (priv-p (cons nil (cat "Alien-S: (attrs " (format-sexp a) ") is only valid on exported def (not def-) in " (str nm))))
+        (t (xal-as-drop-vis (cdr as) nm priv-p t acc))))))
+;; Module `forms` without visibility attributes: symbol visibility is a property of the object file, so it changes no semantics to model.
+;; A leaf has one `(attrs ...)` clause. A second is an error here, as removing the first would let it take that place.
+(def- xal-as-strip-vis ((forms (list any)) (acc (list any))) -> xal-ResPair
+  (if (null forms) (cons t (reverse acc))
+    (let* ((f (car forms)) (def-p (and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xal-proper-list-len f) 6)))
+           (as (if def-p (nth 5 f) nil)))
+      (if (not (and (pairp as) (eq (car as) 'attrs) (xal-proper-list-p as))) (xal-as-strip-vis (cdr forms) (cons f acc))
+        (xal-let-ok ((ks (xal-as-drop-vis (cdr as) (nth 1 f) (eq (car f) 'def-) nil nil))
+                     (tail (let ((r (cdr (cdr (cdr (cdr (cdr (cdr f))))))))
+                             (if (and (pairp r) (pairp (car r)) (eq (car (car r)) 'attrs))
+                               (cons nil "Alien-S: unsupported statement attrs: a leaf has one (attrs ...) clause") (cons t r)))))
+          (xal-as-strip-vis (cdr forms)
+            (cons (append (list (nth 0 f) (nth 1 f) (nth 2 f) (nth 3 f) (nth 4 f)) (if (and (null ks) (pairp (cdr as)) (pairp tail)) tail (cons (cons 'attrs ks) tail))) acc)))))))
+
 ;; Returns the analyzed Typed Alien-S module. The default validates ALL module leaves first and only then
 ;; shakes, so a broken dead leaf still fails; `--slice-roots` checks declarations, then prunes to the closure.
-(def xal-as-analyze-module ((forms (list any)) (cfg (map str any))) -> xal-ResPair
+(def xal-as-analyze-module ((forms0 (list any)) (cfg (map str any))) -> xal-ResPair
   (let ((roots (get-or cfg "roots" nil)))
-    (if (get-or cfg "slice-roots" nil)
-      (if (null roots)
-        (cons nil "Alien-S: --slice-roots requires --roots")
-        (xal-let-ok ((kept (xal-as-slice-roots forms roots (get-or cfg "standalone-leaves" nil))))
-          (xal-as-analyze-kept kept cfg)))
-      (xal-as-analyze-kept forms cfg))))
+    (xal-let-ok ((forms (xal-as-strip-vis forms0 nil)))
+      (if (get-or cfg "slice-roots" nil)
+        (if (null roots)
+          (cons nil "Alien-S: --slice-roots requires --roots")
+          (xal-let-ok ((kept (xal-as-slice-roots forms roots (get-or cfg "standalone-leaves" nil))))
+            (xal-as-analyze-kept kept cfg)))
+        (xal-as-analyze-kept forms cfg)))))

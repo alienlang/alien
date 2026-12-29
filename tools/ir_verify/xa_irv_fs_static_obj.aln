@@ -200,6 +200,89 @@
                 (cat "leaf defines reserved symbol " p raw)))))
         "" (nth 4 form)))))
 
+;;; ---- Leaf visibility ----
+;;; The compiler ends the dump of a module with `(attrs (visibility V))` leaves with `(leaf-vis ("mir name" "default"|"hidden") ...)`,
+;;; one row per exported leaf, with the symbol as a third string when `(link-name ...)` chose it. Each row must then name a strong function
+;;; in the code section, under its exact symbol name and with that visibility, and any other global definition must be hidden. A
+;;; `--hidden` build holds a module without the table to the same rule: every global definition must be hidden.
+
+;; Split a trailing `(leaf-vis ...)` from dump root `form`: `(core . rows)`, where `rows` is nil when it is absent, a map from MIR name
+;; to the rest of its row, `(visibility)` or `(visibility symbol)`, or an error string.
+(def xav-sdo-vis-split ((form any)) -> (pair any any)
+  (let* ((rv (if (and (pairp form) (xav-sd-plist-p form)) (reverse form) nil)) (tb (if (pairp rv) (car rv) nil)))
+    (if (not (and (pairp tb) (symbolp (car tb)) (equal (str (car tb)) "leaf-vis"))) (cons form nil)
+      (cons (reverse (cdr rv)) (if (and (xav-sd-plist-p tb) (pairp (cdr tb))) (xav-sdo-vis-rows (cdr tb) (map)) "malformed leaf-vis table: it has no rows")))))
+;; Validate rows `rs` into `m`, or return an error string.
+(def- xav-sdo-vis-rows ((rs list) (m map)) -> any
+  (if (null rs) m
+    (let ((r (car rs)))
+      (cond
+        ((not (and (pairp r) (xav-sd-plist-p r) (stringp (car r)) (or (equal (nth 1 r) "default") (equal (nth 1 r) "hidden"))
+                   (or (fx= (xav-list-len r) 2) (and (fx= (xav-list-len r) 3) (stringp (nth 2 r)) (fx> (len (nth 2 r)) 0)))))
+         (cat "malformed leaf-vis row: " (format-sexp r)))
+        ((has m (car r)) (cat "duplicate leaf-vis row " (car r)))
+        (t (xav-sdo-vis-rows (cdr rs) (put m (car r) (cdr r))))))))
+;; Map the C name of each symbol of `rows` to its visibility, or return an error string. The name is the third string of a row, or else
+;; the MIR name of a function in `fents`, without the `xfn:` of an x86-64 dump, after prefix `pfx`.
+(def- xav-sdo-vis-want ((rows map) (fents list) (x64 bool) (pfx str)) -> any
+  (let ((fns (xav-list-fold (lambda ((m map) fe) -> map (if (and (pairp fe) (stringp (car fe))) (put m (car fe) t) m)) (map) fents)))
+    (map-fold
+      (lambda (m (k str) (v list)) -> any
+        (if (stringp m) m
+          (let ((nm (if (pairp (cdr v)) (nth 1 v) (cat pfx (if x64 (sub k 4 (len k)) k)))))
+            (cond ((or (not (has fns k)) (and x64 (not (xav-str-starts-with-p k "xfn:")))) (cat "leaf-vis row " k " names no function of the dump"))
+                  ((has m nm) (cat "two leaf-vis rows name the symbol " nm))
+                  (t (put m nm (car v)))))))
+      (map) rows)))
+;; Error of `rows` (nil for none) against the functions of dump `form`, or "", when there is no object to check.
+(def xav-sdo-vis-rows-err ((form any) (rows any)) -> str
+  (cond
+    ((null rows) "")
+    ((not (and (pairp form) (xav-sd-plist-p form) (fx>= (xav-list-len form) 5) (xav-sd-plist-p (nth 4 form)))) "leaf-vis requires a MIR dump with functions")
+    (t (let ((w (xav-sdo-vis-want rows (nth 4 form) (equal (nth 1 form) "x64-alien-s") ""))) (if (stringp w) w "")))))
+;; Position of the first of sections `hs` that `p` accepts, counted from `i`, or 0.
+(def- xav-sdo-sec-pos ((p any) (hs list) (i i64)) -> i64
+  (cond ((null hs) 0) ((funcall p (car hs)) i) (t (xav-sdo-sec-pos p (cdr hs) (fx+ i 1)))))
+;; Global definitions of ELF64 object `s` as `#(name default-p hidden-p leaf-p)`, read from its symbol table. The structure was checked
+;; before. A leaf is a `STB_GLOBAL STT_FUNC` symbol inside the executable section, of which there is one.
+(def- xav-sdo-elf-globals ((s str)) -> list
+  (let* ((secs (xav-sdo-elf-secs s (xav-sdo-le s 40 8) 0 (xav-sdo-le s 60 2) nil))
+         (ci (xav-sdo-sec-pos (lambda ((h vec)) -> bool (not (= (fxand (at h 2) 4) 0))) secs 0)) (csz (at (nth ci secs) 4))
+         (sy (xav-list-fold (lambda (a h) -> any (if (= (at h 1) 2) h a)) nil secs)) (st (nth (at sy 5) secs)))
+    (xav-list-fold
+      (lambda ((acc list) (y vec)) -> list
+        (if (or (fx= (fxshr (at y 1) 4) 0) (= (at y 3) 0)) acc
+          (cons (vec (at y 0) (= (at y 2) 0) (= (at y 2) 2) (and (= (at y 1) 18) (= (at y 3) ci) (< (at y 4) csz))) acc)))
+      nil (car (xav-sdo-elf-syms s (at sy 3) (fx+ (at sy 3) (at sy 4)) (at st 3) (at st 4) nil)))))
+;; The same for Mach-O64 object `s`: `N_SECT|N_EXT` is a default symbol, with `N_PEXT` a hidden one. A leaf is inside `__TEXT,__text`, has
+;; the `_` of a C name, and has no flag such as `N_WEAK_DEF`, except for `N_ALT_ENTRY`.
+(def- xav-sdo-mo-globals ((s str)) -> list
+  (let* ((lc (xav-sdo-mo-lcs s 32 (fx+ 32 (xav-sdo-le s 20 4)) (xav-sdo-le s 16 4) (len s) nil nil)) (st (at lc 2)) (secs (xav-t2-list-to-vec (at lc 1)))
+         (tord (xav-sdo-sec-pos (lambda ((h vec)) -> bool (and (equal (at h 1) "__TEXT") (equal (at h 0) "__text"))) (at lc 1) 1)))
+    (xav-list-fold
+      (lambda ((acc list) (y vec)) -> list
+        (if (or (not (xav-sdo-mo-def-p y)) (fx= (fxand (at y 1) 1) 0)) acc
+          (cons (vec (xav-sdo-mo-cname y) (fx= (at y 1) 15) (fx= (at y 1) 31) (and (xav-sdo-mo-us-p y) (xav-sdo-mo-own-p y tord secs (map)))) acc)))
+      nil (car (xav-sdo-mo-syms s (at st 0) (at st 1) (at st 2) (at st 3) nil)))))
+;; First visibility error of global definitions `gs` against `want` (symbol to visibility), or "". `seen` holds the rows found.
+(def- xav-sdo-vis-loop ((gs list) (want map) (seen map)) -> str
+  (if (null gs)
+    (map-fold (lambda ((e str) (k str) _v) -> str (if (or (not (equal e "")) (has seen k)) e (cat "leaf " k " has a leaf-vis row but no global symbol"))) "" want)
+    (let* ((g (car gs)) (nm (at g 0)) (w (get-or want nm nil)))
+      (cond
+        ((and w (has seen nm)) (cat "leaf " nm " has more than one global symbol"))
+        ((and w (not (at g 3))) (cat "leaf " nm " is not a strong function symbol in the code section under its exact name"))
+        ((equal w "default") (if (at g 1) (xav-sdo-vis-loop (cdr gs) want (put seen nm t)) (cat "leaf " nm " is declared (visibility default), but its symbol is not (st_other or N_PEXT)")))
+        ((at g 2) (xav-sdo-vis-loop (cdr gs) want (if w (put seen nm t) seen)))
+        (t (cat "global symbol " nm " is not hidden, and no leaf-vis row declares it (visibility default)"))))))
+;; Visibility error of checked object `obj` of dump `form`, or "", from its `(leaf-vis ...)` rows `rows` (nil for none), the module-wide `--hidden`
+;; (`hid`) and the `--sym-prefix` value `pfx`. A module with neither has no declared visibility to check.
+(def xav-sdo-vis-err ((obj any) (form any) (rows any) (hid bool) (pfx any)) -> str
+  (if (and (null rows) (not hid)) ""
+    (let ((want (if (null rows) (map) (xav-sdo-vis-want rows (nth 4 form) (equal (nth 1 form) "x64-alien-s") (if (stringp pfx) pfx "")))))
+      (cond ((stringp want) want) ((not (stringp obj)) "")
+            (t (let ((e (xav-sdo-vis-loop (if (fx= (at obj 0) 127) (xav-sdo-elf-globals obj) (xav-sdo-mo-globals obj)) want (map)))) (if (equal e "") "" (cat "staged object: " e))))))))
+
 ;; Map symbol name -> list of symbol indices over vector `syms`.
 (def- xav-sdo-sym-map ((syms vec) (i i64) (n i64) (m map)) -> map
   (if (fx>= i n) m

@@ -27,6 +27,13 @@
       (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (and (fx> i 0) (or (fx= c 95) (and (fx>= c 48) (fx<= c 57)))))
         (xa-fs-coff-name-loop s (fx+ i 1) n)
         nil))))
+;; A DLL may not export a leaf of layout `lay` whose own visibility is `hidden`; returns the export list `dll`.
+(def- xa-fs-coff-chk-hidden (lay dll)
+  (cond
+    ((null lay) dll)
+    ((and (eq (nth 9 (car lay)) 'hidden) (pairp (assoc (nth 2 (car lay)) dll)))
+     (error (cat "freestanding: --export-dll symbol has (attrs (visibility hidden)): " (nth 2 (car lay)))))
+    (t (xa-fs-coff-chk-hidden (cdr lay) dll))))
 ;; Build the export directives, checking that each symbol is an external definition of the declared kind (`gm` maps an
 ;; external name to `code` or `data`).
 (def- xa-fs-coff-export-toks (es gm acc)
@@ -216,7 +223,7 @@
                                  (if (fx> (len ro-bytes) 0) (xa-fs-coff-ro-syms (nth 1 ro-pack) (xa-fs-coff-sec-no s0 ".rdata" 1) (xa-fs-coff-leaf-syms lay t nil))
                                    (xa-fs-coff-leaf-syms lay t nil))))
                  (reverse (xa-fs-coff-static-syms secs s0 nil (xa-fs-coff-leaf-syms lay nil nil)))))
-         (dir (bytes-concat (reverse (xa-fs-coff-include-toks sigs (xa-fs-coff-export-toks dll (xa-fs-coff-global-kinds defs (map)) nil)))))
+         (dir (bytes-concat (reverse (xa-fs-coff-include-toks sigs (xa-fs-coff-export-toks (xa-fs-coff-chk-hidden lay dll) (xa-fs-coff-global-kinds defs (map)) nil)))))
          (ss (if (equal dir "") s0 (xa-append-fast s0 (list (vec ".drectve" 1051136 dir nil nil)))))
          (_n (if (fx> (len code) 2147483647) (error "freestanding COFF: .text too large") t))
          (syms (cons (list "@feat.00" 0 -1 0 3)

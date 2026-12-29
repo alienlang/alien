@@ -370,11 +370,12 @@
                 (ret-ty (nth 4 f)) (is-priv (eq (car f) 'def-))
                 (ap (xa-fs-p3-parse-def-attrs (cdr (cdr (cdr (cdr (cdr f)))))))
                 (isr-p (nth 0 ap)) (emit-nm (xa-fs-ec-leaf-emit-nm raw-nm sym-pfx (nth 3 ap) is-priv isr-p allow-ec))
+                (vis (xa-fs-p3-check-leaf-vis raw-nm (nth 4 ap) is-priv))
                 (_rp (xa-fs-p3-check-ret-policy raw-nm ret-ty is-priv is-wasm isr-p allow-fp-simd))
                 (_fp (xa-fs-check-leaf-fp raw-nm (nth 2 f) ret-ty (nth 2 ap) isr-p allow-fp-simd))
                 (pm (xa-fs-p3-parse-params-meta-s (nth 2 f) stbl nil 0)))
            (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm allow-ec stbl structs-acc
-             (cons (list raw-nm emit-nm (car pm) (cdr pm) isr-p is-priv ret-ty (xa-s3-v512-tail-bits (cdr (cdr (cdr (cdr (cdr f))))))) leaves-acc))))
+             (cons (list raw-nm emit-nm (car pm) (cdr pm) isr-p is-priv ret-ty (xa-s3-v512-tail-bits (cdr (cdr (cdr (cdr (cdr f)))))) vis) leaves-acc))))
         (t (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm allow-ec stbl structs-acc leaves-acc))))))
 
 ;; True when `s` is non-empty NUL-free printable ASCII matching `[A-Za-z0-9_.-]+`.
@@ -1524,7 +1525,7 @@
                 (is-x64 (xa-cl2 48 (xa-obj-chunks-str (xa-push-nops-raw pad nil)) flat-rev))
                 (t (xa-fs-a64-nops (fxshr pad 2) flat-rev))))
             (flat2 (xa-rev-prepend ir flat1))
-            (ent (list raw mir-nm emit start-off exact-sz (nth 3 lf) (nth 4 lf) (get priv-m raw) (nth 5 lf))))
+            (ent (list raw mir-nm emit start-off exact-sz (nth 3 lf) (nth 4 lf) (get priv-m raw) (nth 5 lf) (nth 8 lf))))
        (xa-fs-layout-leaves (cdr prepped) (cdr leaves) isa leaf-align priv-m (fx+ idx 1)
          (fx+ start-off exact-sz) flat2 (cons ent lay-rev))))))
 
@@ -2188,7 +2189,7 @@
                         (mir (if w64 (xa-fs-s3-mir (xa-w64-mir w-ps leaves lfuncs ext-leaves (nth 1 ro-pack)) ro-pack)
                                (xa-fs-s3-mir-ex2 (xa-fs-build-mir isa prepped lvs lfuncs exl (cdr (vec-ref cfg 27)) (or (vec-ref cfg 35) (vec-ref cfg 37)) smap-p elf-man stbl
                                                    (xa-fs-s3-aa-fn-set sctx structs lvs prepped is-x64)) ro-pack sctx structs lvs exl lay prepped))))
-                   (cons (cons emit-mir (xa-fs-p3-abi-mir (xa-s3-v512-mir mir leaves ext-leaves) leaves ext-leaves is-x64 apple)) outs)) outs))
+                   (cons (cons emit-mir (xa-fs-p3-vis-mir (xa-fs-p3-abi-mir (xa-s3-v512-mir mir leaves ext-leaves) leaves ext-leaves is-x64 apple) (if w64 nil leaves) is-x64 (vec-ref cfg 11) hidden-p)) outs)) outs))
          (outs (if want-sym
                  (let* ((mo (if (and (stringp sobj) (xa-tgt-apple-p td)) sobj macho-obj))
                         (sym-pair (if (stringp mo) (xa-fs-macho-extract-symmap-info mo) (cons code-bytes (if w64 (xa-fs-coff-symmap-rels (cdr cobj) nil) r4s))))

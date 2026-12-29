@@ -1046,7 +1046,7 @@
       (xac-push-opt-flag
         (xac-push-opt-flag
           (xac-push-opt-flag
-            (xac-push-opt-kv (xac-push-opt-kv (xac-push-opt-kv (xac-push-opt-kv r0 "--obj-file" obj-path) "--sym-prefix" (get opts "sym-prefix")) "--android-api" (get opts "android-api"))
+            (xac-push-opt-kv (xac-push-opt-kv (xac-push-opt-kv (xac-push-opt-kv (xac-push-opt-flag r0 "--hidden" (get opts "hidden")) "--obj-file" obj-path) "--sym-prefix" (get opts "sym-prefix")) "--android-api" (get opts "android-api"))
               "--tls-model" (get opts "tls-model"))
             "--allow-static-mut" (get opts "allow-static-mut"))
           "--allow-tls" (get opts "allow-tls"))

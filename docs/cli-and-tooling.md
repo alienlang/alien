@@ -1962,7 +1962,8 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   definitions, collision-free with any `export-c` identifier) for clean
   `-Wall -Wextra -Werror -Wreserved-identifier` C11/C++20 shared-library and `wasm-ld --export-dynamic`
   linking. Rejected fail-closed without `--out-obj`, on Windows COFF or hosted Wasm32
-  (`wasm32-unknown-unknown`/`wasm32-wasi`) targets, and with `--emit-lib-rt`.
+  (`wasm32-unknown-unknown`/`wasm32-wasi`) targets, and with `--emit-lib-rt`. A Typed Alien-S leaf can override it with
+  [`(attrs (visibility default))`](alien-s.md#symbol-visibility-attrs-visibility-default).
 - **`--lib`:** Library mode (valid with `--out-obj`/`--link-*`; implied and required on `aarch64-apple-ios*`). Exports `(export-c ...)` symbols plus the 6 core lifecycle exports (and 13 hosted POSIX native `ext-bytes` exports unless shaken under `-Os` when unused).
 - **`--lib-prefix <ident>`:** ASCII C identifier prefix for the emitted library lifecycle exports (`<pfx>alien_*`, 6 core plus hosted POSIX native `ext-bytes` exports).
 - **`--lib-tc=<gs|r15>` (`--lib-tc <gs|r15>`):**
@@ -2948,7 +2949,8 @@ All 18 native tools are written in pure-by-default Alien, compile to zero-libc s
     caller-saved register at a return) and writable statics when omitted (`--allow-tls`, `--tls-model
     local-exec`, and `--android-api N` admit Local-Exec TLS rows on hosted Linux/Android targets; `--obj-file
     <path>` additionally decodes the staged ELF64/Mach-O64 object and binds its sections, symbols, and
-    relocations to the verified rows); `--allow-fp-simd` (valid only with `--strict-unpriv`) permits baseline
+    relocations to the verified rows, and with `--hidden` requires every global definition to be hidden except leaves declared
+    [`(visibility default)`](alien-s.md#symbol-visibility-attrs-visibility-default)); `--allow-fp-simd` (valid only with `--strict-unpriv`) permits baseline
     SSE/SSE2/SSSE3 and ARMv8 NEON FP/SIMD (`f32`/`f64` and `v128` types `f32x4`/`f64x2`/`u8x16`/`i16x8`/`i32x4`/`i64x2`) and `popcnt` instructions in freestanding / Typed Alien-S MIR dumps (rejecting FP/SIMD MIR
     fail-closed on freestanding / Alien-S dumps when omitted, and still rejecting `.rodata` pools, crypto
     ops, AVX-512 and AVX2/FMA/F16C ops that are not dominated by a taken test of their probed CPU flag word or inside a leaf

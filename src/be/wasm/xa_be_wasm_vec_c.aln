@@ -2665,7 +2665,7 @@
   (if (null leaves)
     (cons acc smap)
     (let* ((lf (car leaves)) (emit (nth 1 lf)) (loc-p (nth 5 lf))
-           (flags (cond (loc-p 2) (hidden-p 4) (t 0)))
+           (flags (cond (loc-p 2) ((xa-fs-leaf-hidden-p (nth 8 lf) hidden-p) 4) (t 0)))
            (a1 (xa-fs-wasm-name emit (xa-obj-wasm-uleb (fx+ fbase idx) (xa-obj-wasm-uleb flags (cons 0 acc))))))
       (xa-fs-wasm-enc-leaf-syms (cdr leaves) (fx+ idx 1) fbase hidden-p a1 (put smap idx emit)))))
 

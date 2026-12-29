@@ -1184,11 +1184,12 @@
 
 ;; Verify MIR dump `root` under `rt-tbls`, then require the freestanding ELF image `elf` to hold its exact encoding. The CPU
 ;; feature rules run first: verification sees the instructions they model, and the encoder sees the original ones without the
-;; contract rows. The `(abi-table ...)` of a module with 32-bit C types comes last in the dump. It is checked and taken off here.
+;; contract rows. The `(abi-table ...)` of a module with 32-bit C types is checked and taken off here, and so is the last element of the
+;; dump, `(leaf-vis ...)`: an image has no symbol visibility to compare, but every row must name a function of the dump.
 (def xav-fs-elf-bind-form-rt ((elf str) dump (comp str) (td str) (rt-tbls list)) -> str (!fs !exec)
-  (let* ((ab (xab-split dump)) (root (car ab)) (v5 (xav-simd-any-prelude root (xav-rt-cli-target rt-tbls) rt-tbls t nil))
+  (let* ((vs (xav-sdo-vis-split dump)) (ab (xab-split (car vs))) (root (car ab)) (ve (if (stringp (cdr vs)) (cdr vs) (xav-sdo-vis-rows-err root (cdr vs)))) (v5 (xav-simd-any-prelude root (xav-rt-cli-target rt-tbls) rt-tbls t nil))
          (ae (if (equal (at v5 1) "") (xab-audit (car (xav-sd-split (car (xav-arr-split-meta (at v5 0))))) (cdr ab) (xav-rt-ext-leaves rt-tbls) nil) nil)))
-    (cond ((stringp ae) ae) ((equal (at v5 1) "") (xav-fs-elf-bind-core elf (if (null (at v5 2)) root (xav-simd-strip-contracts root)) (at v5 0) comp td (append rt-tbls (at v5 2))))
+    (cond ((not (equal ve "")) ve) ((stringp ae) ae) ((equal (at v5 1) "") (xav-fs-elf-bind-core elf (if (null (at v5 2)) root (xav-simd-strip-contracts root)) (at v5 0) comp td (append rt-tbls (at v5 2))))
       (t (at v5 1)))))
 
 ;; Bind `elf` to dump `form0`, whose modeled form `mform` passes the machine-IR verifier; returns the error or "".

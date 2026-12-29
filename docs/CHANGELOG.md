@@ -11,6 +11,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   writes once the next one would pass 256 MiB of row WAL. An archive of `db.pitr` can mix two histories when the old
   archive and the old cursor are used again after a restore. For most of these there is no safe way yet, and the guide
   says so.
+- **Typed Alien-S leaves can choose their symbol visibility:** `(attrs (visibility default))` keeps an exported leaf public in a
+  `--hidden` build, and `(attrs (visibility hidden))` hides one in any build. A shared library no longer needs C forwarding functions
+  or a second object for its public entry points. It works on ELF64, Mach-O64 and Wasm32, and `--emit-header` declares the same
+  visibility. `--verify-ir` now also checks that a `--hidden` object exports only the leaves declared default. Modules that
+  don't use the attribute compile to the same bytes.
 - The AlienDB guide lists the known problems of the `ALNR` cluster and of TCP Raft. Acknowledged writes can be lost
   after a failover, a membership change, a move whose `MIG_COMMIT` reply gets lost, a stale read in a transaction or a
   failed disk write. Clusters with one replica for each shard are affected by the move and the stale reads. A Raft
