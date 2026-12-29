@@ -1123,7 +1123,8 @@
       (err-ck "zero block" (g/guard-checked-grid 1 1 1 1 0 1 0 0) "ERR_INVALID_ARG")
       (err-ck "negative extent" (g/guard-checked-grid 1 1 -1 1 1 1 0 0) "ERR_INVALID_ARG")
       (err-ck "shared memory over" (g/guard-checked-grid 1 1 1 1 1 1 1025 1024) "ERR_INVALID_ARG")
-      (err-ck "shared memory negative" (g/guard-checked-grid 1 1 1 1 1 1 -1 1024) "ERR_INVALID_ARG")) 0)))
+      (err-ck "shared memory negative" (g/guard-checked-grid 1 1 1 1 1 1 -1 1024) "ERR_INVALID_ARG")
+      (err-ck "shared memory limit too large" (g/guard-checked-grid 1 1 1 1 1 1 0 2147483648) "ERR_INVALID_ARG")) 0)))
 
 ;; Tokens pinned from glibc strtod and strtof under the C scalar range rule, as
 ;; (token binary64-bits binary32-bits) with nil where the wire parser refuses.

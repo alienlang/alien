@@ -154,6 +154,7 @@
   (scenario 9223372036854775808 (append (bound) (buffer-prefix))
     '((e 0 "cuEventCreate" (0) 0 any)
       (tail 0 "cuEventCreate" (0) 0 any)
+      (bad-event-flags 0 "cuEventCreate" (9) 1 "invalid event flags")
       (zero-stream 0 "cuStreamSynchronize" (0) 1 "zero, dead or foreign stream")
       (zero-event 0 "cuEventQuery" (0) 1 "zero, dead or foreign event")
       (default-destroy-refused 0 "cuStreamDestroy_v2" (default) 1 "cannot destroy the default stream")
