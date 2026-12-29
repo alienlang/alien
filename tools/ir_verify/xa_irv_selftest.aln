@@ -2436,7 +2436,10 @@
                       (bind (pok plogs perr) (xav-run-air-pos-rt-loop poss rt-tbls verbose nil)
                         (vec pok ncnt2 total (xav-append-fast logs2 plogs) perr)))))))))))
       ((eq kind 'ct-leaf) (let ((cl (xcl-selftest))) (vec (car cl) (cdr cl))))
-      ((eq kind 'fpre-dec) (let* ((e0 (xav-fpre-decoder-unit-tests)) (fe (if (equal e0 "") (xav-t2-vbcast-yrip-unit-tests) e0))) (vec (equal fe "") fe)))
+      ((eq kind 'fpre-dec)
+       (let* ((e0 (xav-fpre-decoder-unit-tests)) (fe (if (equal e0 "") (xav-t2-vbcast-yrip-unit-tests) e0))
+              (rt (if (equal fe "") (xav-fpre-runtime-table-tests) (cons nil fe))))
+         (vec (car rt) (cdr rt))))
       (t (vec nil (cat "unknown self-test job kind: " (str kind)))))))
 
 ;; Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors.
@@ -2972,5 +2975,6 @@
                                      (t (xav-st-gcd-summary (get rmap "gcd") (get rmap "sh")
                                           (cat "targets=5x2+6xO2 air_fns=" (str af) " mir_fns=" (str mf) " mir_insts=" (str mi)
                                                " neg_rejected=" (str (at rn-air 1)) "/" (str (at rn-air 2))
-                                               " a64_neg=" (str (at ra64 1)) " " (str (at ra64 4)) " ct_leaf_units=" (at cl 1))
+                                               " a64_neg=" (str (at ra64 1)) " " (str (at ra64 4)) " ct_leaf_units=" (at cl 1)
+                                               " " (at fp 1))
                                           (cat (at renc 1) " elf_mir_binding=OK"))))))))))))))))))))))

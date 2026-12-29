@@ -18,7 +18,7 @@
 
 ;; RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
 (def xav-x64-lower-edge-data-syms () -> list
-  '("rt_has_fsgsbase" "rt_has_avx2_fma" "rt_has_f16c" "rt_has_sse41" "rt_has_sse42" "rt_has_avx512vl_dq" "rt_has_bmi2" "rt_hash_seed" "rt_otel_bss"))
+  '("rt_has_fsgsbase" "rt_has_avx2_fma" "rt_has_f16c" "rt_has_sse41" "rt_has_sse42" "rt_has_avx512vl_dq" "rt_has_avx512_vnni" "rt_has_avx512_bf16" "rt_has_bmi2" "rt_hash_seed" "rt_otel_bss"))
 
 ;; `(arch version)` of a MIR dump root: the `-v1` roots `xa-air-mir-dump` / `xa-air-a64-mir-dump` and their versioned
 ;; `-v2` successors (whose entries carry a mandatory 7th evidence element), nil for any other head.
