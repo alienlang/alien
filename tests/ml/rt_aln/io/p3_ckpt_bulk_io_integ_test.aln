@@ -492,6 +492,47 @@
     (check-no-leak! st before)
     (no-staged! dir)))
 
+;; An error with exactly this code and message.
+(def- expect-exact ((code str) (msg str) (r (pair sym any))) -> i64
+  (expect-err code r)
+  (check (cat "expected " msg ", got " (rt/rterr-msg (cdr r))) (equal (rt/rterr-msg (cdr r)) msg)))
+
+;; A zero-byte transfer at exactly the slot end is valid; one byte past it is not.
+(def- test-bulk-slot-end ((st rt/RtState) (dir str)) -> i64 (!ffi !fs !fs-ro)
+  (let* ((path (cat dir "/slot-end.dat"))
+         (a (alloc-bytes! st (rt/DT-U8) (list 5) "12345"))
+         (ha (str (rt/tensorslot-handle a)))
+         (before (leak-pair st)))
+    (fixture-file path "keep")
+    (check "zero at slot end" (= (value "end zero" (bcall st "BULK_FILE_WRITE" (list ha path "0" "5" "0"))) 0))
+    (expect-exact "ERR_INVALID_ARG" "bulk file or slot range exceeds bounds" (bcall st "BULK_FILE_WRITE" (list ha path "0" "5" "1")))
+    (check "end faults left file intact" (equal (read-file path) "keep"))
+    (check-no-leak! st before)
+    (no-staged! dir)))
+
+;; Opaque resume metadata is bounded at 1 MiB independently of tensor data.
+(def- test-ckpt-meta-bounds ((st rt/RtState) (dir str)) -> i64 (!ffi !fs !fs-ro !io !try)
+  (let* ((path (cat dir "/meta-bounds.ckpt"))
+         (a (alloc-bytes! st (rt/DT-U8) (list 1) "z"))
+         (ha (str (rt/tensorslot-handle a)))
+         (ok-meta (s/repeat "m" 1048576))
+         (big-meta (cat ok-meta "m"))
+         (before (leak-pair st)))
+    (check "meta 1MiB save" (= (value "meta max" (ccall st "CKPT_SAVE" (list path "1" "0" ok-meta ha))) 1))
+    (expect-exact "ERR_INVALID_ARG" "checkpoint manifest exceeds limits" (ccall st "CKPT_SAVE" (list path "1" "0" big-meta ha)))
+    (value "meta verify" (ccall st "CKPT_VERIFY" (list path)))
+    (let ((fd (fd-open path 2 0)))
+      (check "open metadata checkpoint" (>= fd 0))
+      (unwind-protect
+        (progn
+          (check "stored metadata" (equal (fd-pread fd 1048576 40) ok-meta))
+          (check "returned metadata" (equal (get (value "manifest at the limit" (ccall st "CKPT_MANIFEST" (list path))) "optimizer") ok-meta))
+          (fd-pwrite fd (bytes-u32 1048577) 32)
+          (expect-exact "ERR_CKPT_FORMAT" "unknown version or invalid checkpoint manifest bounds" (ccall st "CKPT_MANIFEST" (list path))))
+        (fd-close fd)))
+    (check-no-leak! st before)
+    (no-staged! dir)))
+
 ;; Chunked transfer across the 1 MiB native loop chunk plus FIFO rejection.
 ;; The guard rejects non-regular files, so chunks come from a large regular
 ;; file. Bytes differ on each side of 1 MiB, and the file is checked with the
@@ -845,11 +886,13 @@
         (test-bulk-basic st dir)
         (test-bulk-faults st dir)
         (test-bulk-cap st dir)
+        (test-bulk-slot-end st dir)
         (test-bulk-chunk st dir)
         (let ((layout (test-ckpt-base st dir)))
           (test-ckpt-faults st dir layout)
           (test-ckpt-tensor st dir layout))
         (test-ckpt-stage-fail st dir)
+        (test-ckpt-meta-bounds st dir)
         (test-gguf st dir)
         (test-async-ok st dir)
         (test-async-fail st dir)

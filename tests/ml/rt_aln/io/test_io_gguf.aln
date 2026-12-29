@@ -5,6 +5,7 @@
 (import cpu.rt_iface :as rt)
 (import io.gguf :as gg)
 (import sh :as sh)
+(import str :as s)
 
 (extern-c test-truncate "truncate" ((path c-str) (size i64)) -> i32)
 
@@ -481,8 +482,105 @@
     (let ((longname (bytes-concat (repeat-word (bytes-byte 97) 65536 nil))))
       (bytes-write-file (file-data (cat (hdr 3 1 0) (entry longname 1 (bytes-u64 1) 0 0))
                       (bytes-concat (repeat-word z 16 nil))) path 384)
-      (expect-error (gg/open-verb st (list path)) "ERR_GGUF_FORMAT" "tensor name above 65535 bytes"))
+      (exact-error (gg/open-verb st (list path)) "ERR_GGUF_FORMAT" "invalid GGUF string length" "tensor name above 65535 bytes")
+      (bytes-write-file (cat (hdr 3 0 1) (kv longname 0 (bytes-byte 0))) path 384)
+      (exact-error (gg/open-verb st (list path)) "ERR_GGUF_FORMAT" "invalid GGUF string length" "metadata key above 65535 bytes"))
     0))
+
+;; Pin the rejecting guard even when a later guard returns the same error code.
+(def- exact-error ((r (pair sym any)) (code str) (msg str) (label str)) -> i64
+  (expect-error r code label)
+  (check (equal (rt/rterr-msg (cdr r)) msg) (cat label ": expected " msg ", got " (rt/rterr-msg (cdr r)))))
+
+;; A nest of one-element arrays terminates with an empty u8 array.
+(def- nested-wire ((depth i64)) -> str
+  (cat (s/repeat (cat (bytes-u32 9) (bytes-u64 1)) (fx- depth 1)) (bytes-u32 0) (bytes-u64 0)))
+
+;; Counts the arrays of a one-element chain that ends in an empty u8 array.
+(def- nest-depth ((a gg/GgufArray)) -> i64
+  (if (null (gg/ggufarray-items a))
+    (progn (check (fx= (gg/ggufarray-element-type a) 0) "innermost array holds u8") 1)
+    (progn (check (fx= (gg/ggufarray-element-type a) 9) "outer array holds arrays")
+           (fx+ 1 (nest-depth (car (gg/ggufarray-items a)))))))
+
+;; The stored "nest" value has exactly 32 levels.
+(def- check-nest ((st rt/RtState) (id str)) -> i64 !ffi
+  (check (fx= (nest-depth (gg/ggufmeta-value (need (gg/meta-verb st (list id "nest")) "nest"))) 32) "32 nested arrays"))
+
+;; A tensor of a refused rank whose dimensions, dtype and data are all present.
+(def- read-rank ((st rt/RtState) (path str) (rank i64)) -> i64 (!ffi !fs)
+  (bytes-write-file (file-data (cat (hdr 3 1 0) (entry "x" rank (s/repeat (bytes-u64 1) rank) 0 0)) (s/repeat (bytes-u64 0) 16)) path 384)
+  (exact-error (gg/open-verb st (list path)) "ERR_GGUF_FORMAT" "GGUF tensor rank must be 1..4" (cat "read tensor rank " (str rank))))
+
+;; Reader limits use independent on-disk fixtures rather than a round trip through SAVE.
+(def- read-boundaries ((st rt/RtState) (path str)) -> i64 (!ffi !fs)
+  (let ((meta (hdr 3 0 1)) (fmt "ERR_GGUF_FORMAT"))
+    (bytes-write-file (cat meta (kv "nest" 9 (nested-wire 32))) path 384)
+    (let ((id (str (need (gg/open-verb st (list path)) "read array depth 32"))))
+      (check-nest st id)
+      (need (gg/close-verb st (list id)) "close depth 32"))
+    (bytes-write-file (cat meta (kv "nest" 9 (nested-wire 33))) path 384)
+    (exact-error (gg/open-verb st (list path)) fmt "invalid GGUF metadata array or item limit exceeded" "read array depth 33")
+    (bytes-write-file (cat meta (kv "xs" 9 (cat (bytes-u32 12) (bytes-u64 1) (bytes-u64 4607182418800017408)))) path 384)
+    (let* ((id (str (need (gg/open-verb st (list path)) "read array element tag 12")))
+           (m (need (gg/meta-verb st (list id "xs")) "read named array")) (a (gg/ggufmeta-value m)))
+      (check (and (fx= (gg/ggufarray-element-type a) 12) (equal (gg/ggufarray-items a) (list 1.0))) "array tag 12 value")
+      (exact-error (gg/meta-verb st (list id "xs" "extra")) "ERR_INVALID_ARG" "GGUF_META handle [key]" "GGUF_META three arguments")
+      (need (gg/close-verb st (list id)) "close tag 12"))
+    (bytes-write-file (cat meta (kv "xs" 9 (cat (bytes-u32 13) (bytes-u64 0)))) path 384)
+    (exact-error (gg/open-verb st (list path)) fmt "invalid GGUF metadata array or item limit exceeded" "read array element tag 13")
+    (read-rank st path 0)
+    (read-rank st path 5)
+    (exact-error (gg/meta-verb st nil) "ERR_INVALID_ARG" "GGUF_META handle [key]" "GGUF_META without arguments")))
+
+;; Writer bounds are exercised before reopening, so the reader cannot hide a faulty writer.
+(def- save-boundaries ((st rt/RtState) (path str)) -> i64 !ffi
+  (let* ((code "ERR_INVALID_ARG") (name (s/repeat "n" 65535)) (too-long (cat name "n"))
+         (f32-one (bytes-u32 1065353216))
+         (rank4 (tensor st (rt/DT-F32) (list 1 1 1 1) f32-one))
+         (rank5 (tensor st (rt/DT-F32) (list 1 1 1 1 1) f32-one))
+         (float-token (cat (s/repeat "0" 4095) "1")))
+    (need (gg/save-verb st (append (list path name rank4 "--meta" name "f64" float-token "--meta" "nest" (cat (s/repeat "array:" 32) "u8"))
+                                   (repeat-word "1" 31 (list "0")))) "save max name, key, float token, rank and array depth")
+    (let ((id (str (need (gg/open-verb st (list path)) "reopen boundary file"))))
+      (check (equal (need (gg/list-verb st (list id)) "list boundary name") (list name)) "65535-byte name")
+      (check-meta st id name 12 1.0) (check-nest st id)
+      (need (gg/close-verb st (list id)) "close boundary file"))
+    (exact-error (gg/save-verb st (list path "--meta" "f" "f64" (cat "0" float-token))) code
+                 "invalid GGUF float metadata" "save float token of 4097 bytes")
+    (exact-error (gg/save-verb st (list path "--meta" too-long "u8" "0")) code
+                 "invalid GGUF metadata key, type, or count" "save metadata key of 65536 bytes")
+    (exact-error (gg/save-verb st (list path too-long rank4)) code
+                 "invalid or duplicate GGUF tensor name or offset" "save tensor name of 65536 bytes")
+    (exact-error (gg/save-verb st (list path "x" rank5)) code
+                 "unsupported GGUF tensor dtype, shape, or extent" "save rank 5")
+    (exact-error (gg/save-verb st (list path "--meta" "nest" (cat (s/repeat "array:" 33) "u8") "0")) code
+                 "invalid GGUF metadata key, type, or count" "save array depth 33")))
+
+;; Integer widths, bool spelling, scalar shape and plain u8 use independent guards.
+;; Each pair pins its rejecting guard with the exact diagnostic.
+(def- save-scalar-int-bounds ((st rt/RtState) (path str)) -> i64 !ffi
+  (let* ((code "ERR_INVALID_ARG")
+         (f32-one (bytes-u32 1065353216))
+         (rank1 (tensor st (rt/DT-F32) (list 1) f32-one))
+         (scalar (tensor st (rt/DT-F32) (list) f32-one)))
+    (need (gg/save-verb st (list path "ok" rank1 "--meta" "a" "u8" "255" "--meta" "b" "i8" "127")) "save u8 255 and i8 127")
+    (let ((id (str (need (gg/open-verb st (list path)) "reopen integers"))))
+      (check-meta st id "a" 0 255) (check-meta st id "b" 1 127)
+      (need (gg/close-verb st (list id)) "close integers"))
+    (exact-error (gg/save-verb st (list path "--meta" "a" "u8" "256")) code
+                 "invalid or overflowing GGUF integer metadata" "save u8 256")
+    (exact-error (gg/save-verb st (list path "--meta" "b" "i8" "128")) code
+                 "invalid or overflowing GGUF integer metadata" "save i8 128")
+    (need (gg/save-verb st (list path "ok" rank1 "--meta" "c" "bool" "true" "--meta" "d" "bool" "1" "--meta" "e" "bool" "0")) "save bool true, 1 and 0")
+    (let ((id (str (need (gg/open-verb st (list path)) "reopen bools"))))
+      (check-meta st id "c" 7 t) (check-meta st id "d" 7 t) (check-meta st id "e" 7 nil)
+      (need (gg/close-verb st (list id)) "close bools"))
+    (exact-error (gg/save-verb st (list path "--meta" "c" "bool" "2")) code
+                 "invalid GGUF boolean metadata" "save bool 2")
+    (need (gg/save-verb st (list path "ok" rank1)) "save rank 1")
+    (exact-error (gg/save-verb st (list path "s" scalar)) code
+                 "unsupported GGUF tensor dtype, shape, or extent" "save scalar rank 0")))
 
 ;; Writer validation must fail before replacing a previously valid file.
 (def- save-errors ((st rt/RtState) (path str)) -> i64 !ffi
@@ -557,6 +655,9 @@
     (typed-fixtures st path t)
     (malformed st path)
     (test-size-limits st path)
+    (read-boundaries st path)
+    (save-boundaries st path)
+    (save-scalar-int-bounds st path)
     (save-errors st path)
     (streaming st path)
     (poisoned st path)
