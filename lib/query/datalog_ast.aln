@@ -5,6 +5,7 @@
 
 (module query.datalog_ast
   (import result :as r)
+  (import internal_util :only (u64->fx))
   (export DatalogLimits make-dataloglimits dataloglimits-p
           dataloglimits-max-source-bytes dataloglimits-max-rules dataloglimits-max-preds
           dataloglimits-max-arity dataloglimits-max-body-lits dataloglimits-max-tuples
@@ -549,15 +550,15 @@
   (defmacro set-pair (a i k e)
     `(let ((sp--p (fxshl ,i 1))) (i64-vec-set (i64-vec-set ,a sp--p ,k) (fx+ sp--p 1) ,e)))
   ;; Value of the cell in column col of pair i's row.
-  (defmacro cell-at (tups vals a i col) `(pvec-ref ,vals (i32-vec-ref ,tups (fx+ (row-at ,a ,i) ,col))))
+  (defmacro cell-at (tups vals a i col) `(vec-ref ,vals (i32-vec-ref ,tups (fx+ (row-at ,a ,i) ,col))))
 
   ;; Compares the rows at offsets a and b of tups by value from column i on. Cells with the same ID are equal.
-  (def- cmp-id-row ((tups &i32-vec) (vals (pvec DlVal)) (a i64) (b i64) (i i64) (arity i64)) -> i64
+  (def- cmp-id-row ((tups &i32-vec) (vals (vec DlVal)) (a i64) (b i64) (i i64) (arity i64)) -> i64
     (if (fx>= i arity)
       0
       (let* ((x (i32-vec-ref tups (fx+ a i)))
              (y (i32-vec-ref tups (fx+ b i)))
-             (c (if (fx= x y) 0 (dl-val-cmp (pvec-ref vals x) (pvec-ref vals y)))))
+             (c (if (fx= x y) 0 (dl-val-cmp (vec-ref vals x) (vec-ref vals y)))))
         (if (fx= c 0) (cmp-id-row tups vals a b (fx+ i 1) arity) c))))
 
   ;; Class of v, ascending in value order: 1 integer below 61 bits, 2 and 4 negative and other 61-bit integers, 8
@@ -575,13 +576,13 @@
   ;; Text of a symbol or string.
   (def- val-text ((v DlVal)) -> str (match v ((DlSym s) s) ((DlStr s) s) (_ "")))
 
-  ;; Prepends the values in column col of pairs lo..i to acc.
-  (def- span-vals ((tups &i32-vec) (vals (pvec DlVal)) (col i64) (a &i64-vec) (lo i64) (i i64) (acc (list DlVal))) -> (list DlVal)
-    (if (fx< i lo) acc
-      (span-vals tups vals col a lo (fx- i 1) (cons (cell-at tups vals a i col) acc))))
+  ;; Sets v[i..k) to the values in column col of pairs lo+i..lo+k-1.
+  (def- span-vals ((tups &i32-vec) (vals (vec DlVal)) (col i64) (a &i64-vec) (lo i64) (i i64) (k i64) (v (!vec DlVal))) -> (vec DlVal)
+    (if (fx>= i k) v
+      (span-vals tups vals col a lo (fx+ i 1) k (vec-set v i (cell-at tups vals a (fx+ lo i) col)))))
 
   ;; True iff the values in column col of pairs i..hi-1 are all of class c.
-  (def- same-class? ((tups &i32-vec) (vals (pvec DlVal)) (col i64) (a &i64-vec) (i i64) (hi i64) (c i64)) -> bool
+  (def- same-class? ((tups &i32-vec) (vals (vec DlVal)) (col i64) (a &i64-vec) (i i64) (hi i64) (c i64)) -> bool
     (cond
       ((fx>= i hi) t)
       ((fx= (val-class (cell-at tups vals a i col)) c) (same-class? tups vals col a (fx+ i 1) hi c))
@@ -596,7 +597,7 @@
       (t i)))
 
   ;; Length of the prefix shared by s and the texts in column col of pairs i..hi-1. It is at least pre and at most m.
-  (def- text-prefix ((tups &i32-vec) (vals (pvec DlVal)) (col i64) (a &i64-vec) (i i64) (hi i64) (s str) (pre i64) (m i64)) -> i64
+  (def- text-prefix ((tups &i32-vec) (vals (vec DlVal)) (col i64) (a &i64-vec) (i i64) (hi i64) (s str) (pre i64) (m i64)) -> i64
     (if (or (fx>= i hi) (fx= m pre))
       m
       (let* ((s1 (val-text (cell-at tups vals a i col))) (n (len s1)))
@@ -615,7 +616,7 @@
       (t (match v ((DlInt n) (lim-i64 n)) (_ 0)))))
 
   ;; Conses the keys of the values in column col of pairs i..j-1 onto acc.
-  (def- key-list ((tups &i32-vec) (vals (pvec DlVal)) (col i64) (a &i64-vec) (pre i64) (i i64) (j i64) (acc (list i64))) -> (list i64)
+  (def- key-list ((tups &i32-vec) (vals (vec DlVal)) (col i64) (a &i64-vec) (pre i64) (i i64) (j i64) (acc (list i64))) -> (list i64)
     (if (fx>= i j) acc
       (key-list tups vals col a pre (fx+ i 1) j (cons (val-key (cell-at tups vals a i col) pre) acc))))
 
@@ -624,7 +625,7 @@
     (if (null ks) a (store-keys (cdr ks) (fx- i 1) (i64-vec-set a (fxshl i 1) (car ks)))))
 
   ;; Sets the keys of pairs i..hi-1 to those of their values in column col, 512 at a time so that lists stay short.
-  (def- set-keys ((tups &i32-vec) (vals (pvec DlVal)) (col i64) (pre i64) (i i64) (hi i64) (a !i64-vec)) -> !i64-vec
+  (def- set-keys ((tups &i32-vec) (vals (vec DlVal)) (col i64) (pre i64) (i i64) (hi i64) (a !i64-vec)) -> !i64-vec
     (if (fx>= i hi) a
       (let* ((j (if (fx< (fx+ i 512) hi) (fx+ i 512) hi)) (ks (key-list tups vals col a pre i j nil)))
         (set-keys tups vals col pre j hi (store-keys ks (fx- j 1) a)))))
@@ -639,13 +640,13 @@
 
   ;; Compares the pairs (k, e) and (k1, e1), whose rows are equal before column col. In all sorting by value, a pair's
   ;; key is the index in vs of its value in column col.
-  (def- cmp-pairs ((tups &i32-vec) (vals (pvec DlVal)) (vs (vec DlVal)) (col i64) (arity i64) (k i64) (e i64) (k1 i64) (e1 i64))
+  (def- cmp-pairs ((tups &i32-vec) (vals (vec DlVal)) (vs (vec DlVal)) (col i64) (arity i64) (k i64) (e i64) (k1 i64) (e1 i64))
     -> i64
     (let ((c (dl-val-cmp (vec-ref vs k) (vec-ref vs k1))))
       (if (fx= c 0) (cmp-id-row tups vals e e1 (fx+ col 1) arity) c)))
 
   ;; Position of the pair (k, e) after the sorted pairs lo..i-1 that do not exceed it.
-  (def- insert-pos ((tups &i32-vec) (vals (pvec DlVal)) (vs (vec DlVal)) (col i64) (arity i64) (a &i64-vec) (lo i64) (i i64)
+  (def- insert-pos ((tups &i32-vec) (vals (vec DlVal)) (vs (vec DlVal)) (col i64) (arity i64) (a &i64-vec) (lo i64) (i i64)
                     (k i64) (e i64)) -> i64
     (if (or (fx<= i lo) (fx<= (cmp-pairs tups vals vs col arity (key-at a (fx- i 1)) (row-at a (fx- i 1)) k e) 0)) i
       (insert-pos tups vals vs col arity a lo (fx- i 1) k e)))
@@ -656,14 +657,14 @@
       (let ((k1 (key-at a (fx- i 1))) (e1 (row-at a (fx- i 1)))) (insert-pair q (fx- i 1) k e (set-pair a i k1 e1)))))
 
   ;; Stable insertion sort of pairs lo..hi-1, of which lo..i-1 are sorted.
-  (def- insertion-sort ((tups &i32-vec) (vals (pvec DlVal)) (vs (vec DlVal)) (col i64) (arity i64) (lo i64) (i i64) (hi i64)
+  (def- insertion-sort ((tups &i32-vec) (vals (vec DlVal)) (vs (vec DlVal)) (col i64) (arity i64) (lo i64) (i i64) (hi i64)
                         (a !i64-vec)) -> !i64-vec
     (if (fx>= i hi) a
       (let* ((k (key-at a i)) (e (row-at a i)) (q (insert-pos tups vals vs col arity a lo i k e)))
         (insertion-sort tups vals vs col arity lo (fx+ i 1) hi (insert-pair q i k e a)))))
 
   ;; Merges the sorted pairs li..mid-1 and ri..hi-1 to position q and on.
-  (def- merge-rows ((tups &i32-vec) (vals (pvec DlVal)) (vs (vec DlVal)) (col i64) (arity i64) (li i64) (mid i64) (ri i64)
+  (def- merge-rows ((tups &i32-vec) (vals (vec DlVal)) (vs (vec DlVal)) (col i64) (arity i64) (li i64) (mid i64) (ri i64)
                     (hi i64) (q i64) (a !i64-vec)) -> !i64-vec
     (if (and (fx>= li mid) (fx>= ri hi)) a
       (let* ((left (or (fx>= ri hi)
@@ -673,7 +674,7 @@
         (merge-rows tups vals vs col arity (if left (fx+ li 1) li) mid (if left ri (fx+ ri 1)) hi (fx+ q 1) (set-pair a q k e)))))
 
   ;; Merges neighbouring runs of w pairs among the pairs i..end-1 to position q and on.
-  (def- merge-pass ((tups &i32-vec) (vals (pvec DlVal)) (vs (vec DlVal)) (col i64) (arity i64) (i i64) (end i64) (w i64) (q i64)
+  (def- merge-pass ((tups &i32-vec) (vals (vec DlVal)) (vs (vec DlVal)) (col i64) (arity i64) (i i64) (end i64) (w i64) (q i64)
                     (a !i64-vec)) -> !i64-vec
     (if (fx>= i end) a
       (let* ((mid (let ((m (fx+ i w))) (if (fx< m end) m end)))
@@ -683,7 +684,7 @@
 
   ;; Stable mergesort by columns col..arity-1 of the n pairs at from, moving them to position to and back until they
   ;; are sorted and at home, the lower position.
-  (def- merge-sort ((tups &i32-vec) (vals (pvec DlVal)) (vs (vec DlVal)) (col i64) (arity i64) (from i64) (to i64)
+  (def- merge-sort ((tups &i32-vec) (vals (vec DlVal)) (vs (vec DlVal)) (col i64) (arity i64) (from i64) (to i64)
                     (w i64) (n i64) (a !i64-vec)) -> !i64-vec
     (if (and (fx>= w n) (fx< from to)) a
       (merge-sort tups vals vs col arity to from (fxshl w 1) n
@@ -745,13 +746,13 @@
   ;; Sorts each span of todo by its column, then the runs of equal keys that this leaves. Short spans, spans
   ;; whose texts keep long prefixes in common and integers beyond 61 bits (only in hand-made databases) are mergesorted
   ;; by value.
-  (def- sort-spans ((tups &i32-vec) (vals (pvec DlVal)) (arity i64) (n i64) (todo (list i64)) (a !i64-vec)) -> i64-vec
+  (def- sort-spans ((tups &i32-vec) (vals (vec DlVal)) (arity i64) (n i64) (todo (list i64)) (a !i64-vec)) -> i64-vec
     (if (null todo)
       a
       (let* ((w (car todo)) (lo (fxand w 4194303)) (hi (fxand (fxshr w 22) 4194303)) (col (fxshr w 44))
              (pw (cadr todo)) (slow (fxshr pw 32)) (rest (cddr todo)) (k (fx- hi lo)))
         (if (or (fx<= k 24) (fx> slow 1))
-          (let ((vs (apply vec (span-vals tups vals col a lo (fx- hi 1) nil)))
+          (let ((vs (span-vals tups vals col a lo 0 k (vec-make k (DlInt 0))))
                 ((b !i64-vec) (number-keys (fx- k 1) (fx- hi 1) a)))
             (sort-spans tups vals arity n rest
               (if (fx<= k 8) (insertion-sort tups vals vs col arity lo (fx+ lo 1) hi b)
@@ -766,10 +767,10 @@
                 (sort-spans tups vals arity n (push-runs d lo hi k col pre slow arity rest) d))))))))
 
   ;; Sorts the n rows whose offsets are in the pairs of a, with keys 0, 1 and so on.
-  (def- sort-order ((tups &i32-vec) (vals (pvec DlVal)) (arity i64) (n i64) (a !i64-vec)) -> i64-vec
+  (def- sort-order ((tups &i32-vec) (vals (vec DlVal)) (arity i64) (n i64) (a !i64-vec)) -> i64-vec
     (cond
       ((or (fx<= n 1) (fx= arity 0)) a)
-      ((fx<= n 8) (insertion-sort tups vals (apply vec (span-vals tups vals 0 a 0 (fx- n 1) nil)) 0 arity 0 1 n a))
+      ((fx<= n 8) (insertion-sort tups vals (span-vals tups vals 0 a 0 0 n (vec-make n (DlInt 0))) 0 arity 0 1 n a))
       (t (sort-spans tups vals arity n (push-span 0 n 0 0 0 nil) a))))
 
   ;; Allocates a row order for n rows.
@@ -785,23 +786,80 @@
            (fx<= (fx* cnt arity) (i32-vec-len tups))
            (rel-ids-in-bounds? tups 0 (fx* cnt arity) nvals))))
 
-  ;; Canonical order of the n rows of tups.
-  (def- order-all ((tups &i32-vec) (vals (pvec DlVal)) (arity i64) (n i64)) -> i64-vec
-    (sort-order tups vals arity n (all-rows (new-order n) 0 n arity)))
+  ;; Sets v[i..n) to the atoms i..n-1 of vals.
+  (def- fill-atoms ((vals (pvec DlVal)) (i i64) (n i64) (v (!vec DlVal))) -> (vec DlVal)
+    (if (fx>= i n) v (fill-atoms vals (fx+ i 1) n (vec-set v i (pvec-ref vals i)))))
+
+  ;; Flat copy of all na atoms if they are no more than m, the number of cells that will be read, else an empty vector.
+  ;; Sorting and printing read most cells several times, and a pvec-ref costs far more than a vec-ref.
+  (def- flat-atoms ((vals (pvec DlVal)) (na i64) (m i64)) -> (vec DlVal)
+    (if (and (fx> na 0) (fx<= na m) (fx<= na (pvec-len vals))) (fill-atoms vals 0 na (vec-make na (DlInt 0))) (vec)))
+
+  ;; Sets v[i..n) to the values of the cells b+i..b+n-1 of tups.
+  (def- fill-cells ((vals (pvec DlVal)) (tups &i32-vec) (b i64) (i i64) (n i64) (v (!vec DlVal))) -> (vec DlVal)
+    (if (fx>= i n) v
+      (fill-cells vals tups b (fx+ i 1) n (vec-set v i (pvec-ref vals (i32-vec-ref tups (fx+ b i)))))))
+
+  ;; The vector that the cell-ids of the n cells of tups from b on index: flat, or their values if flat is empty.
+  (def- cell-vals ((flat (vec DlVal)) (vals (pvec DlVal)) (tups &i32-vec) (b i64) (n i64)) -> (vec DlVal)
+    (if (fx> (vec-len flat) 0) flat (fill-cells vals tups b 0 n (vec-make n (DlInt 0)))))
+
+  ;; Sets v[i..n) to i..n-1.
+  (def- fill-iota ((v !i32-vec) (i i64) (n i64)) -> i32-vec
+    (if (fx>= i n) v (fill-iota (i32-vec-set v i i) (fx+ i 1) n)))
+
+  ;; Index into their cell-vals of each of the m cells of tups.
+  (def- cell-ids ((tups i32-vec) (flat (vec DlVal)) (m i64)) -> i32-vec
+    (if (fx> (vec-len flat) 0) tups (fill-iota (i32-vec-make m 0) 0 m)))
+
+  ;; Sets rank[id] for the atoms id of pairs i..n-1 of ord, which is their order by value: k for the first atom, and one
+  ;; more after each step to a larger value.
+  (def- set-ranks ((vals (vec DlVal)) (ord &i64-vec) (i i64) (n i64) (k i64) (rank !i32-vec)) -> i32-vec
+    (if (fx>= i n) rank
+      (let* ((id (row-at ord i))
+             (k1 (if (and (fx> i 0) (not (dl-val-eq (vec-ref vals (row-at ord (fx- i 1))) (vec-ref vals id)))) (fx+ k 1) k)))
+        (set-ranks vals ord (fx+ i 1) n k1 (i32-vec-set rank id k1)))))
+
+  ;; Appends the ranks of the cells tups[p..end), w bits each, to key acc.
+  (def- rank-key ((tups &i32-vec) (rank &i32-vec) (p i64) (end i64) (w i64) (acc i64)) -> i64
+    (if (fx>= p end) acc
+      (rank-key tups rank (fx+ p 1) end w (fx+ (fxshl acc w) (i32-vec-ref rank (i32-vec-ref tups p))))))
+
+  ;; Sets each pair i..n-1 to the ranks of row i as one key and its offset i * arity.
+  (def- rank-rows ((tups &i32-vec) (rank &i32-vec) (arity i64) (w i64) (i i64) (n i64) (a !i64-vec)) -> !i64-vec
+    (if (fx>= i n) a
+      (let* ((e (fx* i arity)) (k (rank-key tups rank e (fx+ e arity) w 0)))
+        (rank-rows tups rank arity w (fx+ i 1) n (set-pair a i k e)))))
+
+  ;; Canonical order of the n rows of tups, found by sorting the na atoms by value and then the rows by rank. The ranks,
+  ;; w bits each, of a row must fit in a key.
+  (def- rank-order ((tups &i32-vec) (vals (vec DlVal)) (na i64) (w i64) (arity i64) (n i64)) -> i64-vec
+    (let* ((ord (sort-order (fill-iota (i32-vec-make na 0) 0 na) vals 1 na (all-rows (new-order na) 0 na 1)))
+           (rank (set-ranks vals ord 0 na 0 (i32-vec-make na 0)))
+           ((a !i64-vec) (rank-rows tups rank arity w 0 n (new-order n))))
+      (radix-sort 0 n n 0 (key-diff a 0 n (key-at a 0) 0) a)))
+
+  ;; Canonical order of the n rows of tups, by rank if there are few atoms for that many rows.
+  (def- order-all ((tups &i32-vec) (vals (vec DlVal)) (arity i64) (n i64)) -> i64-vec
+    (let* ((na (vec-len vals)) (w (fx- 64 (i64-clz (fxor na 1)))))
+      (cond
+        ((fx<= n 1) (new-order n))
+        ((and (fx>= n 256) (fx<= (fxshl na 2) n) (fx<= (fx* w arity) 60)) (rank-order tups vals na w arity n))
+        (t (sort-order tups vals arity n (all-rows (new-order n) 0 n arity))))))
 
   ;; Prepends the values of tups[lo..i] to acc.
-  (def- decode-cells ((tups &i32-vec) (lo i64) (i i64) (vals (pvec DlVal)) (acc (list DlVal))) -> (list DlVal)
-    (if (fx< i lo) acc (decode-cells tups lo (fx- i 1) vals (cons (pvec-ref vals (i32-vec-ref tups i)) acc))))
+  (def- decode-cells ((tups &i32-vec) (lo i64) (i i64) (vals (vec DlVal)) (acc (list DlVal))) -> (list DlVal)
+    (if (fx< i lo) acc (decode-cells tups lo (fx- i 1) vals (cons (vec-ref vals (i32-vec-ref tups i)) acc))))
 
   ;; Decodes the row at offset b into a DlVal vector.
-  (def- decode-row ((tups &i32-vec) (b i64) (arity i64) (vals (pvec DlVal))) -> (vec DlVal)
+  (def- decode-row ((tups &i32-vec) (b i64) (arity i64) (vals (vec DlVal))) -> (vec DlVal)
     (cond
-      ((fx= arity 2) (vec (pvec-ref vals (i32-vec-ref tups b)) (pvec-ref vals (i32-vec-ref tups (fx+ b 1)))))
-      ((fx= arity 1) (vec (pvec-ref vals (i32-vec-ref tups b))))
+      ((fx= arity 2) (vec (vec-ref vals (i32-vec-ref tups b)) (vec-ref vals (i32-vec-ref tups (fx+ b 1)))))
+      ((fx= arity 1) (vec (vec-ref vals (i32-vec-ref tups b))))
       (t (apply vec (decode-cells tups b (fx+ b (fx- arity 1)) vals nil)))))
 
   ;; Prepends the decoded rows 0..i of ord to acc.
-  (def- decode-rows ((tups &i32-vec) (ord &i64-vec) (i i64) (arity i64) (vals (pvec DlVal)) (acc (list (vec DlVal))))
+  (def- decode-rows ((tups &i32-vec) (ord &i64-vec) (i i64) (arity i64) (vals (vec DlVal)) (acc (list (vec DlVal))))
     -> (list (vec DlVal))
     (if (fx< i 0) acc
       (decode-rows tups ord (fx- i 1) arity vals (cons (decode-row tups (row-at ord i) arity vals) acc))))
@@ -813,6 +871,27 @@
       ((match (vec-ref pat j) ((DlVar w) (fx= (cmp-bytes w vn) 0)) (_ nil)) j)
       (t (first-col pat vn (fx+ j 1) i))))
 
+  ;; Mixes the word w into the 59-bit hash h.
+  (defmacro mix-word (h w) `(u64->fx (u64-shr (u64* (u64-xor ,h ,w) 11400714819323198485) 5)))
+
+  ;; Hash of s[i..n) from h on. The last of its words of 8 bytes may overlap the one before.
+  (def- text-hash ((s str) (i i64) (n i64) (h i64)) -> i64
+    (cond
+      ((fx>= i n) h)
+      ((fx< n 8) (text-hash s (fx+ i 1) n (mix-word h (byte s i))))
+      (t (let ((k (if (fx> (fx+ i 8) n) (fx- n 8) i))) (text-hash s (fx+ k 8) n (mix-word h (bytes-u64-at s k)))))))
+
+  ;; Signature of a text of kind h: from its length, its last 8 bytes and its first 128 bytes if deep, else 8 bytes.
+  (def- text-sig ((s str) (deep bool) (h i64)) -> i64
+    (let* ((n (len s)) (m (if deep 128 8)) (h1 (fx+ h (fx* 4 n))))
+      (if (fx<= n m) (text-hash s 0 n h1) (text-hash s 0 m (mix-word h1 (bytes-u64-at s (fx- n 8)))))))
+
+  ;; Signature of v, 1 to 2^30: equal values have equal signatures, and other values rarely share one. A deep one tells
+  ;; more texts apart but costs more.
+  (def- val-sig ((v DlVal) (deep bool)) -> i64
+    (let ((w (match v ((DlInt n) (lim-i64 n)) ((DlSym s) (text-sig s deep 1)) ((DlStr s) (text-sig s deep 2)))))
+      (fx+ 1 (fxshr (mix-word w 0) 29))))
+
   ;; Fills pc[i..n): -1 for a constant, i for a free column, else the earlier column holding the same variable.
   (def- pattern-cols ((pat (vec DlTerm)) (i i64) (n i64) (pc !i32-vec)) -> i32-vec
     (if (fx>= i n) pc
@@ -820,48 +899,102 @@
         (i32-vec-set pc i
           (match (vec-ref pat i) ((DlConst _) -1) ((DlVar vn) (if (equal vn "_") i (first-col pat vn 0 i))))))))
 
-  ;; True iff the row at offset b matches pattern pat, whose column plan is pc.
-  (def- row-matches? ((tups &i32-vec) (vals (pvec DlVal)) (pat (vec DlTerm)) (pc &i32-vec) (b i64) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((j (i32-vec-ref pc i)) (id (i32-vec-ref tups (fx+ b i))))
-        (if (cond
-              ((fx= j i) t)
-              ((fx< j 0) (match (vec-ref pat i) ((DlConst v) (dl-val-eq (pvec-ref vals id) v)) (_ nil)))
-              (t (let ((id0 (i32-vec-ref tups (fx+ b j))))
-                   (or (fx= id id0) (dl-val-eq (pvec-ref vals id) (pvec-ref vals id0))))))
-          (row-matches? tups vals pat pc b (fx+ i 1) n)
-          nil))))
+  ;; Prepends to acc the signature of each constant 0..i of pattern pat, or 0 for a variable.
+  (def- const-sigs ((pat (vec DlTerm)) (i i64) (deep bool) (acc (list i64))) -> i32-vec
+    (if (fx< i 0) (i32-vec-from-list acc)
+      (const-sigs pat (fx- i 1) deep (cons (match (vec-ref pat i) ((DlConst v) (val-sig v deep)) (_ 0)) acc))))
 
-  ;; Conses the offsets of the matching rows i..cnt-1 onto acc.
-  (def- match-rows ((tups &i32-vec) (vals (pvec DlVal)) (pat (vec DlTerm)) (pc &i32-vec) (arity i64) (i i64) (cnt i64)
-                    (acc (list i64))) -> (list i64)
-    (if (fx>= i cnt) acc
-      (let ((b (fx* i arity)))
-        (match-rows tups vals pat pc arity (fx+ i 1) cnt (if (row-matches? tups vals pat pc b 0 arity) (cons b acc) acc)))))
+  ;; First column i..n-1 that is not free in plan pc, or n.
+  (def- first-bound ((pc &i32-vec) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (i32-vec-ref pc i) i)) (first-bound pc (fx+ i 1) n) i))
 
-  ;; Sets the row offsets of pairs i, i-1 and so on to the elements of es, and their keys to i, i-1 and so on.
-  (def- listed-rows ((es (list i64)) (i i64) (a !i64-vec)) -> !i64-vec
-    (if (null es) a (listed-rows (cdr es) (fx- i 1) (set-pair a i i (car es)))))
+  ;; First cell p, p+step .. before end whose atom has signature want or none yet, or end or more if there is none.
+  (def- skip-cells ((tups &i32-vec) (sigs &i32-vec) (p i64) (step i64) (end i64) (want i64)) -> i64
+    (if (fx>= p end) p
+      (let ((s (i32-vec-ref sigs (i32-vec-ref tups p))))
+        (if (or (fx= s 0) (fx= s want)) p (skip-cells tups sigs (fx+ p step) step end want)))))
+
+  ;; Whether m cells over na atoms call for deep signatures: only if the cells repeat the atoms.
+  (defmacro deep-sigs? (na m) `(fx<= (fxshl ,na 1) ,m))
+
+  ;; Runs body with s bound to the signature of atom id and g to sigs, where it is kept once computed.
+  (defmacro with-sig (sigs vals id deep s g body)
+    `(let* ((ws--k (i32-vec-ref ,sigs ,id)) (,s (if (fx= ws--k 0) (val-sig (pvec-ref ,vals ,id) ,deep) ws--k))
+            ((,g !i32-vec) (if (fx= ws--k 0) (i32-vec-set ,sigs ,id ,s) ,sigs)))
+       ,body))
+
+  ;; True iff atom id has the value of column c of pattern pat, which is a constant or the value of atom id0.
+  (def- same-val? ((vals (pvec DlVal)) (pat (vec DlTerm)) (c i64) (id i64) (id0 i64)) -> bool
+    (dl-val-eq (pvec-ref vals id) (match (vec-ref pat c) ((DlConst v) v) (_ (pvec-ref vals id0)))))
+
+  ;; Conses the offsets of the rows b, b+arity .. before end that match pattern pat with plan pc onto acc. c0 is its first
+  ;; bound column, and row b matches in the columns before c. Atoms with one ID are equal; hit is an ID found to have the
+  ;; value of the constant in column c0, or -1. Others are told apart by signature, kept in sigs once computed (0 = not
+  ;; yet), with those of the constants in ks, and by value only if that fails, as a database made by hand can hold an
+  ;; atom twice. If sigs is empty, ks is not used and all is by value.
+  (def- match-rows ((tups &i32-vec) (vals (pvec DlVal)) (pat (vec DlTerm)) (pc &i32-vec) (ks &i32-vec) (arity i64) (c0 i64) (hit i64)
+                    (b i64) (end i64) (c i64) (sigs !i32-vec) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx>= b end) acc)
+      ((fx>= c arity) (match-rows tups vals pat pc ks arity c0 hit (fx+ b arity) end c0 sigs (cons b acc)))
+      (t
+       (let* ((j (i32-vec-ref pc c)) (id (i32-vec-ref tups (fx+ b c)))
+              (id0 (cond ((fx>= j 0) (i32-vec-ref tups (fx+ b j))) ((fx= c c0) hit) (t -1))))
+         (cond
+           ((fx= id id0) (match-rows tups vals pat pc ks arity c0 hit b end (fx+ c 1) sigs acc))
+           ((fx= (i32-vec-len sigs) 0)
+            (if (same-val? vals pat c id id0) (match-rows tups vals pat pc ks arity c0 hit b end (fx+ c 1) sigs acc)
+              (match-rows tups vals pat pc ks arity c0 hit (fx+ b arity) end c0 sigs acc)))
+           (t
+            (with-sig sigs vals id (deep-sigs? (i32-vec-len sigs) end) s g
+              (if (fx< j 0)
+                (let ((want (i32-vec-ref ks c)))
+                  (cond
+                    ((and (fx= s want) (same-val? vals pat c id 0))
+                     (match-rows tups vals pat pc ks arity c0 (if (fx= c c0) id hit) b end (fx+ c 1) g acc))
+                    ((fx> c c0) (match-rows tups vals pat pc ks arity c0 hit (fx+ b arity) end c0 g acc))
+                    (t (match-rows tups vals pat pc ks arity c0 hit
+                         (fx- (skip-cells tups g (fx+ (fx+ b arity) c) arity end want) c) end c0 g acc))))
+                (with-sig g vals id0 (deep-sigs? (i32-vec-len g) end) s0 g0
+                  (if (and (fx= s s0) (same-val? vals pat c id id0))
+                    (match-rows tups vals pat pc ks arity c0 hit b end (fx+ c 1) g0 acc)
+                    (match-rows tups vals pat pc ks arity c0 hit (fx+ b arity) end c0 g0 acc)))))))))))
+
+  ;; Copies the k-th cell and the ones before it of the rows at the offsets es into v[i*arity..) and before.
+  (def- copy-rows ((tups &i32-vec) (es (list i64)) (arity i64) (i i64) (k i64) (v !i32-vec)) -> i32-vec
+    (cond
+      ((null es) v)
+      ((fx< k 0) (copy-rows tups (cdr es) arity (fx- i 1) (fx- arity 1) v))
+      (t (copy-rows tups es arity i (fx- k 1) (i32-vec-set v (fx+ (fx* i arity) k) (i32-vec-ref tups (fx+ (car es) k)))))))
+
+  ;; The n rows of tups as canonically sorted vectors of values. na is the number of atoms.
+  (def- sorted-rows ((vals (pvec DlVal)) (na i64) (tups i32-vec) (arity i64) (n i64)) -> (list (vec DlVal))
+    (if (fx= n 1) (list (cell-vals (vec) vals tups 0 arity))
+      (let* ((m (fx* n arity)) (flat (flat-atoms vals na m)) (ids (cell-ids tups flat m)) (vs (cell-vals flat vals tups 0 m)))
+        (decode-rows ids (order-all ids vs arity n) (fx- n 1) arity vs nil))))
 
   ;; Extracts a relation's tuples as a canonically sorted list of DlVal vectors (safe against cross-DB relations).
   (def dl-rel-sorted-rows ((db DlDb) (rel DlRel)) -> (list (vec DlVal))
-    (let ((tab (dldb-interner db)))
-      (if (not (rel-ok? rel (dlinterner-count tab)))
-        nil
-        (let ((vals (dlinterner-vals tab)) (tups (dlrel-tuples rel)) (arity (dlrel-arity rel)) (n (dlrel-count rel)))
-          (decode-rows tups (order-all tups vals arity n) (fx- n 1) arity vals nil)))))
+    (let* ((tab (dldb-interner db)) (na (dlinterner-count tab)))
+      (if (rel-ok? rel na) (sorted-rows (dlinterner-vals tab) na (dlrel-tuples rel) (dlrel-arity rel) (dlrel-count rel)) nil)))
 
   ;; Canonically sorted tuples of rel that match pattern pat, which has one term per column. Only matching rows are
   ;; sorted and decoded.
   (def dl-rel-matching-rows ((db DlDb) (rel DlRel) (pat (vec DlTerm))) -> (list (vec DlVal))
-    (let ((tab (dldb-interner db)))
-      (if (not (rel-ok? rel (dlinterner-count tab)))
+    (let* ((tab (dldb-interner db)) (na (dlinterner-count tab)))
+      (if (not (rel-ok? rel na))
         nil
-        (let* ((vals (dlinterner-vals tab)) (tups (dlrel-tuples rel)) (arity (dlrel-arity rel))
-               (pc (pattern-cols pat 0 arity (i32-vec-make arity 0)))
-               (es (match-rows tups vals pat pc arity 0 (dlrel-count rel) nil))
-               (n (len es)))
-          (decode-rows tups (sort-order tups vals arity n (listed-rows es (fx- n 1) (new-order n))) (fx- n 1) arity vals nil)))))
+        (let* ((tups (dlrel-tuples rel)) (arity (dlrel-arity rel)) (cnt (dlrel-count rel)) (vals (dlinterner-vals tab))
+               (pc (pattern-cols pat 0 arity (i32-vec-make arity 0))) (c0 (first-bound pc 0 arity)))
+          (if (fx= c0 arity) (sorted-rows vals na tups arity cnt)
+            (let* ((memo (and (fx>= cnt 16) (fx<= na (fx* 16 cnt)) (fx<= na 4000000)))
+                   (ks (if memo (const-sigs pat (fx- arity 1) (deep-sigs? na (fx* cnt arity)) nil) pc))
+                   (es (match-rows tups vals pat pc ks arity c0 -1 0 (fx* cnt arity) c0 (i32-vec-make (if memo na 0) 0) nil)))
+              (cond
+                ((null es) nil)
+                ((null (cdr es)) (list (cell-vals (vec) vals tups (car es) arity)))
+                (t (let ((n (len es)))
+                     (sorted-rows vals na (copy-rows tups es arity (fx- n 1) (fx- arity 1) (i32-vec-make (fx* n arity) 0)) arity n))))))))))
 
   ;; Merges sorted DlRel runs src[li..mid) and src[ri..hi) stably into dst[k..] by predicate name.
   (def- merge-rel-run ((src (&vec DlRel)) (li i64) (mid i64) (ri i64) (hi i64)
@@ -900,14 +1033,14 @@
           (if (fx<= n 2) b1 (sort-rels-vec-loop b1 (vec-make n z) 2 n))))))
 
   ;; Appends the comma-separated formatted cells tups[i..end) of the row starting at offset b.
-  (def- push-row-args ((sb !strbuf) (tups &i32-vec) (vals (pvec DlVal)) (b i64) (i i64) (end i64)) -> !strbuf
+  (def- push-row-args ((sb !strbuf) (tups &i32-vec) (vals (vec DlVal)) (b i64) (i i64) (end i64)) -> !strbuf
     (if (fx>= i end)
       sb
       (let (((sb1 !strbuf) (if (fx> i b) (strbuf-push-str! sb ", ") sb)))
-        (push-row-args (push-formatted-val sb1 (pvec-ref vals (i32-vec-ref tups i))) tups vals b (fx+ i 1) end))))
+        (push-row-args (push-formatted-val sb1 (vec-ref vals (i32-vec-ref tups i))) tups vals b (fx+ i 1) end))))
 
   ;; Appends the rows of one predicate ord[i..n) into sb as "pred(a, b).\n".
-  (def- push-rel-text ((sb !strbuf) (pred str) (arity i64) (tups &i32-vec) (vals (pvec DlVal)) (ord &i64-vec) (i i64) (n i64)) -> !strbuf
+  (def- push-rel-text ((sb !strbuf) (pred str) (arity i64) (tups &i32-vec) (vals (vec DlVal)) (ord &i64-vec) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
       (let* ((b (row-at ord i))
@@ -916,26 +1049,31 @@
         (push-rel-text (strbuf-push-str! sb2 ").\n") pred arity tups vals ord (fx+ i 1) n))))
 
   ;; Appends all sorted relations in rels[i..n) into sb.
-  (def- push-db-text ((sb !strbuf) (tab DlInterner) (rels (vec DlRel)) (i i64) (n i64)) -> !strbuf
+  (def- push-db-text ((sb !strbuf) (tab DlInterner) (flat (vec DlVal)) (rels (vec DlRel)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
       (let ((rel (vec-ref rels i)))
         (if (not (rel-ok? rel (dlinterner-count tab)))
-          (push-db-text sb tab rels (fx+ i 1) n)
-          (let* ((vals (dlinterner-vals tab)) (tups (dlrel-tuples rel)) (arity (dlrel-arity rel)) (nr (dlrel-count rel))
+          (push-db-text sb tab flat rels (fx+ i 1) n)
+          (let* ((arity (dlrel-arity rel)) (nr (dlrel-count rel)) (m (fx* nr arity)) (rows (dlrel-tuples rel))
+                 (vals (cell-vals flat (dlinterner-vals tab) rows 0 m)) (tups (cell-ids rows flat m))
                  (ord (order-all tups vals arity nr))
                  ((sb1 !strbuf) (push-rel-text sb (dlrel-pred rel) arity tups vals ord 0 nr)))
-            (push-db-text sb1 tab rels (fx+ i 1) n))))))
+            (push-db-text sb1 tab flat rels (fx+ i 1) n))))))
 
   ;; Computes a bounded initial strbuf capacity from total tuple count without overflow.
   (def- db-buf-est ((db DlDb)) -> i64
     (let ((tc (dldb-total-tuples db)))
       (fx+ 256 (fxshl (cond ((fx< tc 0) 0) ((fx> tc 65536) 65536) (t tc)) 4))))
 
+  ;; Flat copy of the atoms of tab if they are no more than four times the tuples behind the db-buf-est est.
+  (def- db-atoms ((tab DlInterner) (est i64)) -> (vec DlVal)
+    (flat-atoms (dlinterner-vals tab) (dlinterner-count tab) (fxshr (fx- est 256) 2)))
+
   ;; Formats an entire database canonically (predicates sorted, tuples sorted per predicate).
   (def dl-format-db ((db DlDb)) -> str
-    (let* ((sorted (sort-rels-vec (dldb-rels db)))
-           ((sb !strbuf) (push-db-text (strbuf-new (db-buf-est db)) (dldb-interner db) sorted 0 (vec-len sorted))))
+    (let* ((sorted (sort-rels-vec (dldb-rels db))) (tab (dldb-interner db)) (est (db-buf-est db))
+           ((sb !strbuf) (push-db-text (strbuf-new est) tab (db-atoms tab est) sorted 0 (vec-len sorted))))
       (strbuf-to-str sb)))
 
   ;; Appends one length-delimited tagged string (tag 'Y' or 'S') into sb for canonical hashing.
@@ -951,26 +1089,27 @@
       ((DlStr s) (push-digest-str sb 83 s))))
 
   ;; Appends the type-tagged cells tups[i..end) of one row and a newline into sb for canonical hashing.
-  (def- push-digest-row ((sb !strbuf) (tups &i32-vec) (vals (pvec DlVal)) (i i64) (end i64)) -> !strbuf
+  (def- push-digest-row ((sb !strbuf) (tups &i32-vec) (vals (vec DlVal)) (i i64) (end i64)) -> !strbuf
     (if (fx>= i end)
       (strbuf-push-byte! sb 10)
-      (push-digest-row (push-digest-val sb (pvec-ref vals (i32-vec-ref tups i))) tups vals (fx+ i 1) end)))
+      (push-digest-row (push-digest-val sb (vec-ref vals (i32-vec-ref tups i))) tups vals (fx+ i 1) end)))
 
   ;; Appends the rows of one relation ord[i..n) into sb for canonical hashing.
-  (def- push-digest-rows ((sb !strbuf) (arity i64) (tups &i32-vec) (vals (pvec DlVal)) (ord &i64-vec) (i i64) (n i64)) -> !strbuf
+  (def- push-digest-rows ((sb !strbuf) (arity i64) (tups &i32-vec) (vals (vec DlVal)) (ord &i64-vec) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
       (let ((b (row-at ord i)))
         (push-digest-rows (push-digest-row sb tups vals b (fx+ b arity)) arity tups vals ord (fx+ i 1) n))))
 
   ;; Appends the sorted non-empty relations in rels[i..n) with explicit length-prefixed headers into sb.
-  (def- push-db-digest ((sb !strbuf) (tab DlInterner) (rels (vec DlRel)) (i i64) (n i64)) -> !strbuf
+  (def- push-db-digest ((sb !strbuf) (tab DlInterner) (flat (vec DlVal)) (rels (vec DlRel)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
       (let ((rel (vec-ref rels i)))
         (if (not (rel-ok? rel (dlinterner-count tab)))
-          (push-db-digest sb tab rels (fx+ i 1) n)
-          (let* ((vals (dlinterner-vals tab)) (tups (dlrel-tuples rel)) (ar (dlrel-arity rel)) (nr (dlrel-count rel))
+          (push-db-digest sb tab flat rels (fx+ i 1) n)
+          (let* ((ar (dlrel-arity rel)) (nr (dlrel-count rel)) (m (fx* nr ar)) (rows (dlrel-tuples rel))
+                 (vals (cell-vals flat (dlinterner-vals tab) rows 0 m)) (tups (cell-ids rows flat m))
                  (ord (order-all tups vals ar nr))
                  (pred (dlrel-pred rel))
                  ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 80) (len pred)) 58))
@@ -978,10 +1117,10 @@
                  ((sb3 !strbuf) (strbuf-push-byte! (strbuf-push-i64! sb2 ar) 47))
                  ((sb4 !strbuf) (strbuf-push-byte! (strbuf-push-i64! sb3 nr) 10))
                  ((sb5 !strbuf) (push-digest-rows sb4 ar tups vals ord 0 nr)))
-            (push-db-digest sb5 tab rels (fx+ i 1) n))))))
+            (push-db-digest sb5 tab flat rels (fx+ i 1) n))))))
 
   ;; Computes the deterministic, type-tagged, collision-free SHA-256 hex digest of a database.
   (def dl-db-digest ((db DlDb)) -> str
-    (let* ((sorted (sort-rels-vec (dldb-rels db)))
-           ((sb !strbuf) (push-db-digest (strbuf-new (db-buf-est db)) (dldb-interner db) sorted 0 (vec-len sorted))))
+    (let* ((sorted (sort-rels-vec (dldb-rels db))) (tab (dldb-interner db)) (est (db-buf-est db))
+           ((sb !strbuf) (push-db-digest (strbuf-new est) tab (db-atoms tab est) sorted 0 (vec-len sorted))))
       (dl-bytes-hex (sha256 (strbuf-to-str sb))))))
