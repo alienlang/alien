@@ -4,6 +4,7 @@
 ;;; (unrecognized modes exit 2 rather than falling through to VAD).
 
 (import rt_a64_common :as a)
+(import rt_prefill_env :as pe)
 
 ;; Direct AMPK speech C API declarations (ext/ml_mobile/ampk.h).
 (extern-c x-audio-encode "ampk_audio_encode" ((m c-ptr) (pcm c-ptr) (n i32) (err c-ptr)) -> i32)
@@ -275,11 +276,40 @@
     (a/c-guarded-free pcm 2048)
     rc))
 
-;; Freestanding AArch64 speech E2E entry point (usage: speech_a64 <whisper|vad> <pkg> <tier> | --check-fpcr).
+;; Check the caller's FPCR and FPSR around ampk_audio_encode or ampk_vad_step on one package.
+(def- env-error ((whisper bool) (pkg str) (own int) (pcm int) (buf int)) -> str (!io !fs !ffi)
+  (let* ((m (if (or (= own 0) (= pcm 0) (= buf 0)) 0 (a/c-open-pkg pkg (a/c-find-tier "neon") own)))
+         (n
+           (cond
+             ((= m 0) 0)
+             (whisper (a/c-meta32 m 92))
+             (t 512)))
+         (ps (ffi-ptr-add pcm (fx- 16384 (fx* n 4))))
+         (scratch (a/c-fenv-scratch)))
+    (if (or (fx<= n 0) (fx> n 4096) (= scratch 0)) "open failed"
+      (progn
+        (fill-det-pcm scratch ps 0 n 324508639)
+        (a/c-buf-free scratch 28)
+        (if whisper (pe/audio-env-error m ps n buf) (pe/vad-env-error m ps buf))))))
+
+;; Run both environment checks.
+(def- run-check-env ((whisper-pkg str) (vad-pkg str)) -> i64 (!io !fs !ffi)
+  (let* ((own (a/c-slab-new 4194304)) (pcm (a/c-guarded 16384)) (buf (a/c-buf-alloc (pe/env-bytes)))
+         (bad (env-error t whisper-pkg own pcm buf)) (bad2 (if (equal bad "") (env-error nil vad-pkg own pcm buf) bad)))
+    (a/c-buf-free buf (pe/env-bytes))
+    (a/c-guarded-free pcm 16384)
+    (a/c-slab-free own)
+    (if (equal bad2 "")
+      (progn (print "[PASS] a64-speech-env encode and VAD: success=restored early-error=kept late-error=restored") 0)
+      (progn (print-err (cat "[FAIL] a64 hostile FP environment: " bad2)) 1))))
+
+;; Freestanding AArch64 speech E2E entry point (usage: speech_a64 <whisper|vad> <pkg> <tier> | --check-fpcr |
+;; --check-env <whisper pkg> <vad pkg>).
 (def main () -> i64 (!io !fs !ffi)
   (let ((av (sys-argv)))
     (cond
       ((and (fx= (len av) 2) (equal (a/nth-str av 1) "--check-fpcr")) (run-check-fpcr))
+      ((and (fx= (len av) 4) (equal (a/nth-str av 1) "--check-env")) (run-check-env (a/nth-str av 2) (a/nth-str av 3)))
       ((not (fx= (len av) 4)) (progn (print-err "usage: speech_a64 <whisper|vad> <pkg> <tier>") 2))
       (t
        (let* ((mode (a/nth-str av 1))

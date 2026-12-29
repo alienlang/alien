@@ -285,6 +285,50 @@
       (set! i (- i 1)))
     (return 0)))
 
+;; Follow the grammar cache {len, st, hdr_len, last_ts, has_nots, valid} at address from over toks[0..n) and write the
+;; result to the cache at address to. Returns its valid word, 0 when the grammar rejects a token or m->wm is not valid.
+;; No tokens at all leave the state alone. Only the text after the header has timestamps.
+(def- wh_track ((wm (ptr u32)) (from i64) (to i64) (toks (ptr u32)) (n i64)) -> i64
+  (let-mv ((c (ptr u32 mut)) (z i64)) (call-leaf wh_p32 from)
+    (let ((pos i64 (ptr-load-u32 c 0)) (hdr i64 (ptr-load-u32 c 2)) (last i64 (ptr-load-u32 c 3))
+          (nots i64 (ptr-load-u32 c 4)))
+      (let-mv ((st i64) (head i64)) (call-leaf wh_run wm toks (ptr-load-u32 c 1) pos n)
+        (if (and (> n 0) (= (ptr-load-u32 wm 0) 0)) (set! st 4294967295))
+        (if (!= head 0) (progn (set! hdr (bit-and head 4294967295)) (set! nots (shr head 32))))
+        (let* ((body i64 (if (= hdr 0) n (- hdr pos))) (new i64 (call-leaf wh_last wm toks (if (< body 0) 0 body) n)))
+          (if (!= new 0) (set! last new)))
+        (let-mv ((d (ptr u32 mut)) (y i64)) (call-leaf wh_p32 to)
+          (ptr-put-u32! d 0 (bit-and (+ pos n) 4294967295))
+          (ptr-put-u32! d 1 (bit-and st 4294967295))
+          (ptr-put-u32! d 2 hdr)
+          (ptr-put-u32! d 3 last)
+          (ptr-put-u32! d 4 (bit-and nots 4294967295))
+          (let ((ok i64 (if (= st 4294967295) 0 1)))
+            (ptr-put-u32! d 5 ok)
+            (return ok)))))))
+
+;; Check the grammar of a Whisper model: n > 0 admits toks[0..n) and leaves their state in m->wpg_tent, 0 admits
+;; sampling and -1 decoding. m->wpg follows the committed history and is replayed after a rollback left it behind.
+;; Without a history buffer the cache is invalid and nothing is admitted. Returns 0 or a message number of ampk_run.c.
+(def ampk_whisper_admit ((m (ptr u32)) (toks (ptr u32)) (n i64)) -> i64
+  (let ((pos i64 (ptr-load-u32 m 1)) (ca i64 (+ (ptr-addr m) (call-leaf wh_at 3572 3456))))
+    (let-mv ((c (ptr u32 mut)) (z i64)) (call-leaf wh_p32 ca)
+      (let-mv ((wm (ptr u32 mut)) (y i64)) (call-leaf wh_p32 (- ca 1096))
+        (let-mv ((hist (ptr u32 mut)) (x i64)) (call-leaf wh_p32 (call-leaf wh_role m 7))
+          (if (ptr-null? hist)
+            (progn
+              (ptr-put-u32! c 1 4294967295)
+              (ptr-put-u32! c 5 0)
+              (return (if (> n 0) 32 (- 16 n)))))
+          (if (or (= (ptr-load-u32 c 5) 0) (!= (ptr-load-u32 c 0) pos))
+            (progn
+              (let ((i i64 0)) (while (< i 5) (ptr-put-u32! c i 0) (set! i (+ i 1))))
+              (call-leaf wh_track wm ca ca hist pos))))
+        (let ((st i64 (ptr-load-u32 c 1)))
+          (if (<= n 0) (return (if (u< (- st 4) (+ 3 n)) 0 (- 16 n))))
+          (if (= st 4294967295) (return 32)))
+        (return (if (= (call-leaf wh_track wm ca (+ ca 24) toks n) 0) 12 0))))))
+
 ;; Write the eligible-token mask for tlen tokens in grammar state st. Text tokens are eligible in [first value,
 ;; eot + 1); the second value packs the eligible timestamps [low word, high word), or is 0 when there are none.
 (def- wh_prep ((wm (ptr u32)) (hist (ptr u32)) (mask i64) (vocab i64) (tlen i64) (st i64) (head i64) (last-ts i64))

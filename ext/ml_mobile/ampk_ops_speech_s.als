@@ -2,14 +2,14 @@
 ;;; splitting and the FP/SIMD row kernels for STFT_POWER, MEL_LOG, CONV1D, CROSS_KV, LSTM and the VAD row ops.
 ;;; Results are bit-exact on x86-64, AArch64 and WebAssembly (IEEE-754 binary32, no fused multiply-add).
 ;;;
-;;; A leaf cannot call C or take the address of another leaf, so the bridge at the end of ampk_whisper.c drives these:
+;;; A leaf cannot call C or take the address of another leaf, so the bridge in ampk_run.c drives these:
 ;;;   ampk_speech_next  decodes an op, executes simple row ops, and selects how the bridge handles remaining items;
 ;;;   ampk_speech_task  runs items [pos, end) and returns the next item. It stops early to hand a Tile of row pointers
-;;;                     to the shared C GEMM, dot product or KV store kernel.
+;;;                     to the shared GEMM or KV store kernel.
 ;;; Every status is an AMPK_ERR_* code: 1 bad argument, 4 unsupported, 5 non-finite, 8 missing role.
 ;;; Offsets into the arena and the weights count f32 elements and are checked against the slice that they index.
 
-;; One decoded op. Must match ampk_speech_op in ampk_whisper.c. `mode` is 1 for serial items, 2 for the pool and 3 for
+;; One decoded op. Must match ampk_speech_op in ampk_run.c. `mode` is 1 for serial items, 2 for the pool and 3 for
 ;; an encoder op that C runs, or 4 for a serial single-row convolution. The bridge treats 4 like 1.
 ;; `phase` is 1 while MEL_LOG still needs its second pass. kv is the byte offset of
 ;; ENCODER_KV in the arena, or -1 without one. kv_size is the length of that role in bytes.
@@ -21,9 +21,8 @@
 ;; First element and row step of an operand. Six follow each Op.
 (struct-layout View (off u64) (step u64))
 
-;; A request to the C kernels. Must match ampk_speech_tile in ampk_whisper.c. C fills in the four base addresses. kind 1
-;; is a GEMM of `rows` inputs against `outs` weight rows, kind 2 stores `rows` KV rows in format `outs`, and kind 3 writes
-;; the dot products of `rows` inputs with the weight pointer to consecutive elements of the first output.
+;; A request to the C kernels. Must match ampk_tile in ampk_run.c. C fills in the four base addresses. kind 1
+;; is a GEMM of `rows` inputs against `outs` weight rows, and kind 2 stores `rows` KV rows in format `outs`.
 (struct-layout Tile
   (arena u64) (weights u64) (scratch u64) (work u64)
   (kind u32) (rows u32) (outs u32) (dim u32) (floor u32) (pad u32))
@@ -696,21 +695,11 @@
         (set! rc (call-leaf sp_load ws 0 a (call-leaf sp_row s 0 0) x 0))
         (if (= rc 0) (set! rc (call-leaf sp_load ws x a (call-leaf sp_row s 1 0) hid 0)))
         (if (!= rc 0) (return rc))))
-    (let* ((off i64 (* dim (+ (* g hid) j0)))
-           (wo i64 (+ (call-leaf sp_row s 2 0) off))
-           (base i64 (ptr-load-u64 tile 1))
-           (ptr i64 (+ base (* 4 wo))) (step i64 (* 4 dim)) (k i64 0))
-      (if (or (< wo 0) (> (* cnt dim) (len w)) (> wo (- (len w) (* cnt dim)))) (return 1))
-      (while (< k cnt)
-        (call-leaf sp_place tile (+ 2 k) ptr)
-        (set! ptr (+ ptr step))
-        (set! k (+ k 1))))
-    ;; The state update checks these dot products, so they do not need the finite check of a GEMM.
-    (ptr-put-u64! tile 4 (bit-or 3 (shl cnt 32)))
-    (ptr-put-u64! tile 5 (shl dim 32))
+    ;; One activation row: the joined input against the weight rows of the block.
     (let ((work i64 (ptr-load-u64 tile 3)))
-      (call-leaf sp_place tile 0 work)
-      (return (call-leaf sp_place tile 34 (+ work (* 4 (+ 2048 (* g cnt)))))))))
+      (call-leaf sp_place tile 2 work)
+      (call-leaf sp_place tile 34 (+ work (* 4 (+ 2048 (* g cnt))))))
+    (return (call-leaf sp_gemm tile (len w) (+ (call-leaf sp_row s 2 0) (* dim (+ (* g hid) j0))) 1 cnt dim 0))))
 
 ;; The worker's float workspace can hold packed pairs for STFT.
 (def- sp_fft_workspace ((addr i64)) -> (values (ptr f32 mut) i64)

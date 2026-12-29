@@ -393,6 +393,7 @@
                         ((equal name "metal_apple_e3") "ext/ml_mobile/metal/")
                         ((member name (list "view_leaf" "plan_leaf" "tokenize_view" "tok_e9" "vision_e10"))
                          "ext/ml_mobile/leaves/")
+                        ((equal name "run") "ext/ml_mobile/runtime/")
                         (t "ext/ml_mobile/"))
                      (if (s/starts-with name "open/") name (cat "ampk_" name "_s.als"))))
            (out (cat dir "/" (s/replace-all name "/" "-") ".o"))

@@ -195,7 +195,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   (one module: [`ampk_view_s.aln`](../ext/ml_mobile/ampk_view_s.aln), tensor storage, PLAN views and MEMPLAN;
   [`ampk_plan_s.aln`](../ext/ml_mobile/ampk_plan_s.aln), operation checks and workspace; and
   [`ampk_validate_plan_s.als`](../ext/ml_mobile/ampk_validate_plan_s.als), their C entry points, the only visible symbols),
-  `ampk_run_s.o` ([`ampk_run_s.als`](../ext/ml_mobile/ampk_run_s.als), model state machines),
+  `ampk_run_s.o` ([`ampk_run_s.als`](../ext/ml_mobile/runtime/ampk_run_s.als), model state machines),
   `ampk_scalar_s.o` ([`ampk_scalar_s.als`](../ext/ml_mobile/ampk_scalar_s.als), A8 quantization and packed dots),
   `ampk_ops_full_attn_s.o` ([`ampk_ops_full_attn_s.als`](../ext/ml_mobile/leaves/ampk_ops_full_attn_s.als), encoder attention),
   `sample_e10_native.o` ([`ampk_sample_s.als`](../ext/ml_mobile/ampk_sample_s.als), greedy and top-k sampling),

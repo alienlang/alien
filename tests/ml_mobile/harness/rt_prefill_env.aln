@@ -1,0 +1,154 @@
+;;; tests/ml_mobile/harness/rt_prefill_env.aln -- ampk_prefill, ampk_sample, ampk_audio_encode, ampk_vad_step and
+;;; ampk_image_embed in a hostile caller FP environment, for the native harnesses and the freestanding AArch64 drivers.
+;;; Every exit must give the caller its control and status registers back.
+(module rt_prefill_env
+  (export env-bytes text-env-error audio-env-error vad-env-error image-env-error)
+  (import rt_fenv_bracket :as fe)
+
+  (extern-c x-prefill "ampk_prefill" ((m c-ptr) (toks c-ptr) (n i32) (err c-ptr)) -> i32)
+  (extern-c x-sample "ampk_sample" ((m c-ptr) (sampling c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+  (extern-c x-reset "ampk_reset" ((m c-ptr) (keep i32) (err c-ptr)) -> i32)
+  (extern-c x-logits "ampk_logits" ((m c-ptr) (vocab c-ptr)) -> c-ptr)
+  (extern-c x-audio "ampk_audio_encode" ((m c-ptr) (pcm c-ptr) (n i32) (err c-ptr)) -> i32)
+  (extern-c x-vad "ampk_vad_step" ((m c-ptr) (pcm c-ptr) (prob c-ptr) (err c-ptr)) -> i32)
+  (extern-c x-vad-reset "ampk_vad_reset" ((m c-ptr) (err c-ptr)) -> i32)
+  (extern-c x-image "ampk_image_embed"
+    ((m c-ptr) (rgb c-ptr) (n u64) (w i32) (h i32) (stride i32) (out c-ptr) (dim c-ptr) (err c-ptr)) -> i32)
+
+  ;; Size of the buffer that each check needs: the registers before and after a call, 16 bytes of arguments and results,
+  ;; and an ampk_sampling.
+  (def env-bytes () -> i64 96)
+
+  ;; Run step k in the hostile environment. True if its status is want and the 16 bytes of registers at buf survive.
+  ;; Only integer code runs until the reset.
+  (def- kept-p ((run (fn (i64) i64 !ffi)) (k i64) (want i64) (buf int)) -> bool !ffi
+    (fe/hostile)
+    (fe/observe buf 0)
+    (let ((rc (run k)))
+      (fe/observe buf 16)
+      (fe/reset)
+      (and (fx= rc want)
+           (not (= (ffi-read-u64 buf 0) (fe/contract)))
+           (= (ffi-read-u64 buf 0) (ffi-read-u64 buf 16))
+           (= (ffi-read-u64 buf 8) (ffi-read-u64 buf 24)))))
+
+  ;; True if step k returns the first of wants, step k + 1 the next and so on, and each keeps the environment.
+  (def- rejects-ok ((run (fn (i64) i64 !ffi)) (k i64) (wants (list i64)) (buf int)) -> bool !ffi
+    (or (null wants) (and (kept-p run k (car wants) buf) (rejects-ok run (fx+ k 1) (cdr wants) buf))))
+
+  ;; What is wrong with an entry point, or "". Its steps are 0 to prepare a valid call, 1 to make that call, 2 to digest
+  ;; the results into a positive number, and 3 to spoil the model, so that step 1 fails inside the bracket with status 5,
+  ;; not finite. Steps from 4 on are calls that fail before the bracket with the statuses in wants.
+  (def- exits-error ((name str) (run (fn (i64) i64 !ffi)) (wants (list i64)) (buf int)) -> str !ffi
+    (let* ((r0 (run 0)) (r1 (run 1)) (digest (run 2)) (r2 (run 0))
+           (bad (cond
+                  ((not (and (fx= r0 0) (fx= r1 0) (fx= r2 0) (fx> digest 0))) "setup failed")
+                  ((not (kept-p run 1 0 buf)) "success did not restore the caller environment")
+                  ((not (fx= (run 2) digest)) "the result depends on the caller environment")
+                  ((not (rejects-ok run 4 wants buf)) "an early error did not keep the caller environment")
+                  ((progn (run 3) (not (kept-p run 1 5 buf))) "a late error did not restore the caller environment")
+                  (t ""))))
+      (if (equal bad "") "" (cat name ": " bad))))
+
+  ;; Mix the n words at p into h.
+  (def- mix ((p int) (i i64) (n i64) (h i64)) -> i64 !ffi
+    (if (fx= i n) h (mix p (fx+ i 1) n (fxand (fx+ (fx* h 31) (ffi-read-u32 p (fx* i 4))) 1099511627775))))
+
+  ;; Digest of the first n words of a model role, or of all of them when n is 0. The offsets of ampk_model here and below
+  ;; are pinned in mlm_abi_pins.aln.
+  (def- role-digest ((m int) (role i64) (n i64)) -> i64 !ffi
+    (let ((p (ffi-read-ptr m (fx+ 2176 (fx* 8 role)))))
+      (if (= p 0) 0 (mix p 0 (if (fx= n 0) (fxshr (ffi-read-u32 m (fx+ 2288 (fx* 8 role))) 2) n) 1))))
+
+  ;; Overwrite the weights of m, which must be a copy. Bytes of 255 are a NaN in every format.
+  (def- spoil-weights ((m int)) -> i64 !ffi (ffi-memset (ffi-read-ptr m 48) 255 (ffi-read-u64 m 56)) 0)
+
+  ;; Put v at p and return the word that was there.
+  (def- swap-word ((p int) (v i64)) -> i64 !ffi (let ((old (ffi-read-i32 p 0))) (ffi-write-i32 p 0 v) old))
+
+  ;; The binary32 NaN 0x7FC00000.
+  (def- nan-word () -> i64 2143289344)
+
+  ;; ampk_prefill with tokens 1 and 2: null tokens and an invalid second token.
+  (def- prefill-step ((m int) (buf int) (k i64)) -> i64 !ffi
+    (let ((toks (ffi-ptr-add buf 32)) (v (ffi-ptr-add buf 40)))
+      (case k
+        ((0) (swap-word toks 1) (swap-word (ffi-ptr-add toks 4) 2) (x-reset m 0 0))
+        ((1) (x-prefill m toks 2 0))
+        ((2) (let ((p (x-logits m v))) (if (= p 0) 0 (mix p 0 (ffi-read-i32 v 0) 1))))
+        ((3) (spoil-weights m))
+        ((4) (x-prefill m 0 2 0))
+        (else
+          (let* ((t2 (ffi-ptr-add toks 4)) (old (swap-word t2 -1)) (rc (x-prefill m toks 2 0))) (swap-word t2 old) rc)))))
+
+  ;; ampk_sample after that prefill, at temperature 0.8 with top_p 0.95, min_p 0.05, repetition_penalty 1.1 and seed 7:
+  ;; null output and null sampling. A NaN logit spoils it, because sampling does not read the weights.
+  (def- sample-step ((m int) (buf int) (k i64)) -> i64 !ffi
+    (let ((out (ffi-ptr-add buf 40)) (cfg (ffi-ptr-add buf 48)))
+      (case k
+        ((0)
+         (ffi-memset cfg 0 48)
+         (ffi-write-f64 cfg 0 0.8)
+         (ffi-write-f64 cfg 16 0.95)
+         (ffi-write-f64 cfg 24 0.05)
+         (ffi-write-f64 cfg 32 1.1)
+         (ffi-write-i32 cfg 40 7)
+         (fx+ (prefill-step m buf 0) (prefill-step m buf 1)))
+        ((1) (x-sample m cfg out 0))
+        ((2) (fx+ (ffi-read-i32 out 0) 1))
+        ((3) (swap-word (x-logits m 0) (nan-word)))
+        ((4) (x-sample m cfg 0 0))
+        (else (x-sample m 0 out 0)))))
+
+  ;; ampk_audio_encode of n samples at pcm: null samples, no samples and a NaN sample.
+  (def- audio-step ((m int) (pcm int) (n i64) (k i64)) -> i64 !ffi
+    (case k
+      ((0) 0)
+      ((1) (x-audio m pcm n 0))
+      ((2) (role-digest m 8 0))
+      ((3) (spoil-weights m))
+      ((4) (x-audio m 0 n 0))
+      ((5) (x-audio m pcm 0 0))
+      (else (let* ((old (swap-word pcm (nan-word))) (rc (x-audio m pcm n 0))) (swap-word pcm old) rc))))
+
+  ;; ampk_vad_step of 512 samples at pcm: null samples, null output and a NaN sample.
+  (def- vad-step ((m int) (pcm int) (buf int) (k i64)) -> i64 !ffi
+    (let ((prob (ffi-ptr-add buf 32)))
+      (case k
+        ((0) (x-vad-reset m 0))
+        ((1) (x-vad m pcm prob 0))
+        ((2) (mix prob 0 1 (role-digest m 9 0)))
+        ((3) (spoil-weights m))
+        ((4) (x-vad m 0 prob 0))
+        ((5) (x-vad m pcm 0 0))
+        (else (let* ((old (swap-word pcm (nan-word))) (rc (x-vad m pcm prob 0))) (swap-word pcm old) rc)))))
+
+  ;; ampk_image_embed of a tight w x h RGB image at rgb: a null image, no width and a short buffer.
+  (def- image-step ((m int) (rgb int) (w i64) (h i64) (buf int) (k i64)) -> i64 !ffi
+    (let* ((out (ffi-ptr-add buf 32)) (dim (ffi-ptr-add buf 40)) (stride (fx* 3 w)) (n (fx* stride h)))
+      (case k
+        ((0) 0)
+        ((1) (x-image m rgb n w h stride out dim 0))
+        ((2) (role-digest m 5 (ffi-read-i32 dim 0)))
+        ((3) (spoil-weights m))
+        ((4) (x-image m 0 n w h stride out dim 0))
+        ((5) (x-image m rgb n 0 h stride out dim 0))
+        (else (x-image m rgb (fx- n 1) w h stride out dim 0)))))
+
+  ;; Check ampk_sample and then ampk_prefill on m, a READY or EMPTY text model. Each check here leaves the model with NaN
+  ;; weights.
+  (def text-env-error ((m int) (buf int)) -> str !ffi
+    (let ((bad (exits-error "ampk_sample" (lambda ((k i64)) -> i64 (sample-step m buf k)) (list 1 1) buf)))
+      (if (equal bad "") (exits-error "ampk_prefill" (lambda ((k i64)) -> i64 (prefill-step m buf k)) (list 1 1) buf) bad)))
+
+  ;; Check ampk_audio_encode on the Whisper model m with n samples at pcm.
+  (def audio-env-error ((m int) (pcm int) (n i64) (buf int)) -> str !ffi
+    (exits-error "ampk_audio_encode" (lambda ((k i64)) -> i64 (audio-step m pcm n k)) (list 1 1 5) buf))
+
+  ;; Check ampk_vad_step on the VAD model m with 512 samples at pcm.
+  (def vad-env-error ((m int) (pcm int) (buf int)) -> str !ffi
+    (exits-error "ampk_vad_step" (lambda ((k i64)) -> i64 (vad-step m pcm buf k)) (list 1 1 5) buf))
+
+  ;; Check ampk_image_embed on the vision model m with a tight w x h RGB image at rgb.
+  (def image-env-error ((m int) (rgb int) (w i64) (h i64) (buf int)) -> str !ffi
+    (exits-error "ampk_image_embed" (lambda ((k i64)) -> i64 (image-step m rgb w h buf k)) (list 1 1 1) buf)))

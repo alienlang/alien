@@ -53,7 +53,7 @@
 
   ;; Compile one pure-Alien harness file to a host target object file; returns path or "".
   (def- compile-alien-obj ((label str) (caps str) (src str) (obj str) (tgt str)) -> str (!io !fs-ro !exec)
-    (let ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" caps
+    (let ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (cat (sh/dirname (sh/dirname src)) "/harness") "--strict-types" "--caps" caps
                                 "--target" tgt "--file" src "--out-obj" obj) "")))
       (if (fx= (at r 0) 0)
         obj
@@ -324,7 +324,7 @@
                               (rl2 (run-expect-marker "l2-pad"
                                     "[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0"
                                                       (list ubin "--l2-pad")))
-                              (rto (run-expect-marker "text-ops" "[PASS] text-ops: dot tails and aliases, "
+                              (rto (run-expect-marker "text-ops" "[PASS] text-ops: GEMM tails, bias, bounds and aliases, "
                                                       (list ubin "--text-ops")))
                               (fneg (check-unit-negatives ubin dir)))
                          (if (car rs) (print (cdr rs)) nil)
@@ -521,7 +521,7 @@
       (cons tot (cons sf sq))))
 
   ;; Run AArch64 freestanding E2E parity across scalar, neon, dotprod and i8mm under qemu-aarch64.
-  (def run-a64-e2e ((a64-src str) (mem-src str) (io-src str)
+  (def run-a64-e2e ((a64-src str) (mem-src str) (io-src str) (fenv-src str)
                      (open-native-src str) (metal-native-src str)
                      (llama-p str) (llama2-p str) (q8kv-p str) (kq3-p str) (g5f-p str) (g5q-p str)
                      (merge-p str) (ref-a str) (ref-b str) (ref-k str) (ref-g5f str) (ref-g5q str) (dir str))
@@ -569,7 +569,7 @@
                 (c3 (if (fx= (at (car e10r) 0) 0)
                       (let ((tail (append (cdr e10r) (tc/nolibc-objs mem-src io-src dir)
                                           (tc/runtime-leaves open-native-src "aarch64-linux" dir nil)
-                                          (list (cp/probe "meta" dir)
+                                          (list (cp/probe "meta" dir) (tc/fenv-obj fenv-src "aarch64-linux" dir)
                                                 alno mobj m3obj dp i8 fenv "-o" bin))))
                         (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                       (append tgt (list "-nostdlib" "-static" (cat "--ld-path=" lld))
@@ -613,7 +613,10 @@
                     (rm (run-expect-marker "a64 merges" "[PASS] a64-merges"
                                            (list qemu "-cpu" "max" bin "--check-merges" merge-p)))
                     (_pm (if (car rm) (print (cdr rm)) nil))
-                    (f (fx+ (fx+ f1 f2) (if (car rm) 0 1))))
+                    (rp (run-expect-marker "a64 env" "[PASS] a64-env"
+                                           (list qemu "-cpu" "max" bin "--check-env" llama-p)))
+                    (_pp (if (car rp) (print (cdr rp)) nil))
+                    (f (fx+ (fx+ f1 f2) (fx+ (if (car rm) 0 1) (if (car rp) 0 1)))))
                (if (fx= f 0)
                  (print
                      (cat "[PASS] runtime AArch64 E2E parity: scalar, neon, dotprod and i8mm match"
@@ -759,7 +762,7 @@
 
   ;; Build them all for `tgt`. A variant this host can't build has an empty path, and so has the allocation audit unless `audits`.
   (def build-runtime-bins ((open-native-src str) (metal-native-src str) (main-src str) (state-src str) (hot-src str)
-                            (pool-cb-src str) (interpose-src str) (counters-src str)
+                            (pool-cb-src str) (interpose-src str) (counters-src str) (fenv-src str)
                             (cl str) (gcc-opt (? str)) (tgt str) (audits bool) (dir str)) -> RtBins (!io !fs !fs-ro !exec)
     (let* ((ub-extra (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined"))
            (op-r (if (or (equal cl "") (equal tgt "")) (vec 0 "" "")
@@ -775,7 +778,8 @@
            (hobj (if (or (not audits) (equal cl "") (equal tgt "") (not op-ok)) ""
                    (compile-alien-obj "rt_hot_alloc" "ffi,io,fs" hot-src (cat dir "/rt_hot_alloc.o")
                        tgt)))
-           (pa-srcs (if (equal sobj "") nil (list (cp/probe "pool" dir) (tc/leaf-obj pool-cb-src tgt dir nil))))
+           (pa-srcs (if (equal sobj "") nil (list (cp/probe "pool" dir) (tc/leaf-obj pool-cb-src tgt dir nil)
+                                                 (tc/fenv-obj fenv-src tgt dir))))
            (ba-cl (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil nil aobj dir
                "clang_o2")))
            (ba-ub (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" ub-extra nil nil aobj dir

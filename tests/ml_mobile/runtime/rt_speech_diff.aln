@@ -549,6 +549,8 @@
                                             (fx= (ffi-read-u8 pekv0 0) 165) (fx= (ffi-read-u8 pekv0 (fx- ekv-sz 1)) 165)
                                             (not (fx= (md/mini-set-role e (role-ekv) pekv ekv-sz) 0))
                                             (md/mini-view-pair e vs v2 v3)
+                                            ;; lay.kv_row_bytes of ampk_model (pinned in mlm_abi_pins.aln).
+                                            (progn (ffi-write-u64 (md/mini-model e) 800 row-b) t)
                                             (md/check-rc "CROSS_ATTN"
                                                          (c-cross-attn (md/mini-model e) vs sc-u nq) 0)
                                             (md/check-u32-bits "CROSS_ATTN" po wo qn))))))))

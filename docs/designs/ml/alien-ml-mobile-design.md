@@ -134,15 +134,18 @@ included.
         argument checks in `ampk_tokenize_view_s.als` is checked against the shipped version.
       - `xxh64_native.o` from `ext/ml_mobile/ampk_xxh64_e11_s.als` (seed-zero streaming package and KV hashes).
         Split stripes and complete input stripes use the same four-lane loop. Finalization is read-only.
-      - `ampk_run_s.o` from `ext/ml_mobile/ampk_run_s.als`: role binding, prefill chunks and commits, sampling and
-        reset admission, audio and VAD state, and the read-only accessors. `ampk_run.c` keeps the reader, token and
-        Metal function pointers, the calls into C kernels and the FP environment, the weak profile stubs and the
-        `ampk_err` message pointers. `test_abi_pins.aln` compares the leaves' view of `ampk_model` with the C struct.
+      - `ampk_run_s.o` from `ext/ml_mobile/runtime/ampk_run_s.als`: layout sizes, role binding, token checks and commits,
+        sampling and reset admission, the Metal greedy test, audio and VAD state, and the read-only accessors.
+        `ampk_run.c` keeps the reader and Metal function pointers, the calls into C kernels and the FP environment, the
+        weak profile stubs and the `ampk_err` message pointers. `test_abi_pins.aln` compares the leaves' view of
+        `ampk_model` with the C struct, and checks the records and constants that the speech, vision and Metal leaves share
+        with `ampk_run.c`.
   - Hidden freestanding FP/SIMD objects (`--allow-fp-simd`, `-Os` unless noted, `--verify-ir`):
     - `ampk_whisper_s.o` builds directly from `ext/ml_mobile/ampk_whisper_s.als` and implements META tail validation,
-      the prompt grammar, and the `LOGIT_RULES` mask and timestamp preference. The runtime headers pin the offsets
-      the leaf reads. `ampk_whisper_parse_meta` in `ampk_run.c` translates diagnostic indexes into the existing
-      error messages. The speech and full profiles link the object.
+      the prompt grammar, its cache with the prefill and sampling checks (`ampk_whisper_admit`), and the `LOGIT_RULES`
+      mask and timestamp preference. `test_abi_pins.aln` pins the offsets the leaf reads. `ampk_whisper_parse_meta` in
+      `ampk_run.c` translates diagnostic indexes into the existing error messages. The speech and full profiles link the
+      object.
     - `ampk_scalar_s.o` from `ext/ml_mobile/ampk_scalar_s.als` quantizes A8 blocks and computes Q8_0, Q4_0,
       Q4_K and Q6_K dots. ELF64 builds include the `const-ptr-table` in `ampk_tier_scalar_s.als`.
       Mach-O and Wasm32 define the table in `ampk_cpu.c`.
@@ -150,13 +153,13 @@ included.
       attention of the Whisper and vision encoders and the SigLIP pool: four query rows per pass, or one when it is
       alone, 64-key tiles, an online softmax and no FMA. It takes head sizes that are multiples of 16, which META
       guarantees, and it is built at `-O2`. The speech, vision and full profiles link the leaf. Its pool adapter in
-      `ampk_run.c` owns the worker scratch and records stack use. The adapter and the encoder kernels that speech and
+      `ampk_run.c` owns the worker scratch and records stack use. The adapter and the operator dispatch that speech and
       vision share are only in builds with `AMPK_SPEECH_STRONG` or `AMPK_VISION_STRONG`.
     - `sample_e10_native.o` from `ext/ml_mobile/ampk_sample_s.als` implements greedy and top-k sampling.
     - `ampk_ops_vision_s.o` from `ext/ml_mobile/ampk_ops_vision_s.als` checks image requests, drives the AMPK-RS1
-      resize and runs IMAGE_NORM, CLS_PREPEND, POOL (class token and mean) and L2_NORM. `ampk_run.c` keeps the row
-      provider, the worker pool for PATCH_EMBED and the attention probe, and the FP bracket. Only the vision and full
-      profiles link it, with `-DAMPK_VISION_STRONG=1` on `ampk_run.c`.
+      resize and runs IMAGE_NORM, CLS_PREPEND, POOL (class token and mean) and L2_NORM. `ampk_run.c` keeps the
+      worker pool for PATCH_EMBED and the attention probe, and the FP bracket. Only the vision and full profiles link it,
+      with `-DAMPK_VISION_STRONG=1` on `ampk_run.c`.
     - `ampk_ops_text_s.o` from `ext/ml_mobile/text/ampk_ops_text_s.als` walks the `STEP` program and runs its text
       operators: view resolution, `EMBED`, norms, activations, RoPE, KV rows, self and cross attention, F32 and F16
       tiles, tile stores and `MATMUL` fusion. A leaf cannot call a function pointer, so it returns the number of the
@@ -169,6 +172,8 @@ included.
       integer sums that make widening fast in V8.
       `CROSS_ATTN` needs no speech unit. Without an `ENCODER_KV` buffer it returns `AMPK_ERR_BACKEND` in every
       profile. Text packages can't contain it, because validation rejects it.
+      `ampk_gemm_f32_rows` in the same leaf is the F32 GEMM of MEL_LOG, CONV1D, LSTM and PATCH_EMBED. `ampk_run.c` calls
+      it from the speech and vision pool callbacks and then applies the logarithm of MEL_LOG.
     - `math_e10_native.o` builds from `ext/ml_mobile/ampk_math_e10_s.als`. The runtime also links
       `ampk_ops_speech_s.o` (`ext/ml_mobile/ampk_ops_speech_s.als`): speech and VAD program runner plus STFT,
       log-mel, LSTM and VAD row kernels. Standalone text and vision profiles leave it out.

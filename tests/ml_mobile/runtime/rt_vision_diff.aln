@@ -9,8 +9,8 @@
   (extern-c c-exec-image "ampk_exec_image_encode" ((m c-ptr)) -> i32)
   (extern-c c-vis-ws-size "ampk_open_vis_ws" ((s i64)) -> i64)
   (extern-c c-admit "ampk_vis_admit"
-            ((ready i64) (w i64) (h i64) (edge i64) (raw i64) (stride i64) (len i64) (gap i64) (cap i64)) -> i64)
-  (extern-c c-vis-step "ampk_vis_resize_step"
+            ((ready i64) (w i64) (h i64) (edge i64) (stride i64) (len i64) (gap i64) (cap i64)) -> i64)
+  (extern-c c-vis-step "ampk_vis_resize"
             ((st c-ptr) (st-n i64) (ws c-ptr) (ws-n i64) (ring c-ptr) (ring-n i64) (src c-ptr) (src-n i64)
              (out c-ptr) (out-n i64)) -> i64)
 
@@ -23,37 +23,31 @@
   (extern-c c-madvise "madvise" ((addr c-ptr) (n u64) (advice i32)) -> i32)
   (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
 
-  ;; Expected result, then the nine admission arguments: both sides of every limit, and the first failure when several
+  ;; Expected result, then the eight admission arguments: both sides of every limit, and the first failure when several
   ;; apply. A 10 x 4 image with a 32-byte stride spans 126 bytes.
   (def- admit-cases () -> (list (list i64))
-    '((0 1 10 4 4096 1 32 126 0 126) (1 0 0 0 1 1 0 0 -1 0) (2 1 0 4 4096 1 32 126 0 126) (2 1 10 0 4096 1 32 126 0 126)
-      (2 1 -1 4 4096 0 0 0 0 0) (2 1 4097 4 8192 0 0 0 0 0) (2 1 10 4097 8192 0 0 0 0 0) (0 1 4096 4096 4096 0 0 0 0 0)
-      (0 1 2048 2048 2048 0 0 0 0 0) (3 1 2049 1 2048 0 0 0 0 0) (3 1 1 2049 2048 1 0 0 0 0) (4 1 10 4 4096 1 29 126 0 126)
-      (0 1 10 4 4096 1 30 120 0 120) (4 1 10 4 4096 1 0 126 0 126) (4 1 10 4 4096 1 -32 126 0 126)
-      (0 1 1 1 4096 1 1048576 3 0 3) (4 1 1 1 4096 1 1048577 3 0 3) (5 1 10 4 4096 1 32 125 0 125)
-      (5 1 10 4 4096 1 32 -1 0 126) (6 1 10 4 4096 1 32 126 0 125) (6 1 10 4 4096 1 32 126 -1 126)
-      (0 1 10 4 4096 1 32 126 7 133) (6 1 10 4 4096 1 32 126 8 133) (6 1 10 4 4096 1 32 126 134 133)))
+    '((0 1 10 4 4096 32 126 0 126) (1 0 0 0 1 0 0 -1 0) (2 1 0 4 4096 32 126 0 126) (2 1 10 0 4096 32 126 0 126)
+      (2 1 -1 4 4096 0 0 0 0) (2 1 4097 4 8192 0 0 0 0) (2 1 10 4097 8192 0 0 0 0)
+      (0 1 4096 4096 4096 12288 50331648 0 50331648) (0 1 2048 2048 2048 6144 12582912 0 12582912)
+      (3 1 2049 1 2048 0 0 0 0) (3 1 1 2049 2048 0 0 0 0) (4 1 10 4 4096 29 126 0 126)
+      (0 1 10 4 4096 30 120 0 120) (4 1 10 4 4096 0 126 0 126) (4 1 10 4 4096 -32 126 0 126)
+      (0 1 1 1 4096 1048576 3 0 3) (4 1 1 1 4096 1048577 3 0 3) (5 1 10 4 4096 32 125 0 125)
+      (5 1 10 4 4096 32 -1 0 126) (6 1 10 4 4096 32 126 0 125) (6 1 10 4 4096 32 126 -1 126)
+      (0 1 10 4 4096 32 126 7 133) (6 1 10 4 4096 32 126 8 133) (6 1 10 4 4096 32 126 134 133)))
 
   ;; Report every admission row whose result differs.
   (def- check-admit ((cs (list (list i64))) (ok bool)) -> bool (!io !ffi)
     (if (null cs)
       ok
       (let* ((c (car cs))
-             (got (c-admit (nth 1 c) (nth 2 c) (nth 3 c) (nth 4 c) (nth 5 c) (nth 6 c) (nth 7 c) (nth 8 c) (nth 9 c)))
+             (got (c-admit (nth 1 c) (nth 2 c) (nth 3 c) (nth 4 c) (nth 5 c) (nth 6 c) (nth 7 c) (nth 8 c)))
              (good (fx= got (car c))))
         (if good nil (print-err (cat "[FAIL] vision admission: got " (str got) " want " (str (car c)))))
         (check-admit (cdr cs) (and ok good)))))
 
-  ;; Feed one row per request until the leaf finishes (0) or fails (negative).
-  (def- feed-rows ((r i64) (st int) (ws int) (wsz i64) (rgb int) (w i64) (stride i64) (out int) (out-n i64)) -> i64 (!ffi)
-    (if (fx<= r 0)
-      r
-      (feed-rows (c-vis-step st 64 ws wsz ws wsz (ffi-ptr-add rgb (fx* (fx- r 1) stride)) (fx* 3 w) out out-n)
-                 st ws wsz rgb w stride out out-n)))
-
-  ;; Zero the 64-byte state and set its geometry. stride = 0 selects one row per request.
+  ;; Zero the 32-byte request and set its geometry.
   (def- init-state ((st int) (arch i64) (s i64) (w i64) (h i64) (stride i64)) -> i64 (!ffi)
-    (ffi-memset st 0 64)
+    (ffi-memset st 0 32)
     (md/wr-u32 st 0 arch)
     (md/wr-u32 st 4 s)
     (md/wr-u32 st 8 w)
@@ -74,23 +68,19 @@
   ;; Each invalid resize request starts with fresh state and must leave the output sentinel alone.
   (def- resize-boundaries ((st int) (ws int) (sz i64) (src int) (out int)) -> bool (!ffi)
     (ffi-memset out 165 12)
-    (and (bad-resize st 0 64 ws sz sz src 12 out 12 6)
-         (bad-resize st st 63 ws sz sz src 12 out 12 6)
-         (bad-resize st st 64 0 sz sz src 12 out 12 6)
-         (bad-resize st st 64 ws sz (fx- sz 1) src 12 out 12 6)
-         (bad-resize st st 64 ws (fx- sz 1) (fx- sz 1) src 12 out 12 6)
-         (bad-resize st st 64 ws sz sz 0 12 out 12 6)
-         (bad-resize st st 64 ws sz sz src 12 0 12 6)
-         (bad-resize st st 64 ws sz sz src 11 out 12 6)
-         (bad-resize st st 64 ws sz sz src 12 out 11 6)
-         (bad-resize st st 64 ws sz sz src 12 out 0 6)
-         (bad-resize st st 64 ws sz sz src 12 out -1 6)
-         ;; The same short output in row-callback mode is refused before it asks for a row, and also on resumption.
-         (bad-resize st st 64 ws sz sz src 0 out 11 0)
-         (progn (init-state st 7 2 2 2 0) (= (c-vis-step st 64 ws sz ws sz src 0 out 12) 1))
-         (= (c-vis-step st 64 ws sz ws sz src 6 out 11) -8)
-         (bad-resize st st 64 ws sz sz src 12 out 12 -1)
-         (bad-resize st st 64 ws sz sz src 12 out 12 5)
+    (and (bad-resize st 0 32 ws sz sz src 12 out 12 6)
+         (bad-resize st st 31 ws sz sz src 12 out 12 6)
+         (bad-resize st st 32 0 sz sz src 12 out 12 6)
+         (bad-resize st st 32 ws sz (fx- sz 1) src 12 out 12 6)
+         (bad-resize st st 32 ws (fx- sz 1) (fx- sz 1) src 12 out 12 6)
+         (bad-resize st st 32 ws sz sz 0 12 out 12 6)
+         (bad-resize st st 32 ws sz sz src 12 0 12 6)
+         (bad-resize st st 32 ws sz sz src 11 out 12 6)
+         (bad-resize st st 32 ws sz sz src 12 out 11 6)
+         (bad-resize st st 32 ws sz sz src 12 out 0 6)
+         (bad-resize st st 32 ws sz sz src 12 out -1 6)
+         (bad-resize st st 32 ws sz sz src 12 out 12 -1)
+         (bad-resize st st 32 ws sz sz src 12 out 12 5)
          (= (ffi-read-u8 out 0) 165)
          (= (ffi-read-u8 out 11) 165)))
 
@@ -132,8 +122,7 @@
       (fc/xfree a) (fc/xfree out) (fc/xfree buf) (fc/xfree st) (fc/xfree ws)
       (if ok t (progn (print-err "[FAIL] vision raw ABI boundaries") nil))))
 
-  ;; Resize from the strided image, then again row by row. Both must succeed and write the same bytes. A workspace
-  ;; one byte short must be refused.
+  ;; Resize a strided image. A workspace or an image one byte short must be refused.
   (def- c-vis-resize ((arch i64) (s i64) (rgb int) (w i64) (h i64) (stride i64) (out int)) -> i64 (!io !ffi)
     (if (or (= rgb 0) (= out 0) (fx<= s 0) (fx> s 4096) (fx<= w 0) (fx<= h 0)
             (fx> w 4096) (fx> h 4096) (fx< stride (fx* 3 w)) (fx> stride 1048576))
@@ -141,21 +130,17 @@
       (let ((wsz (c-vis-ws-size s)))
         (if (<= wsz 0)
           (md/k-err-arg)
-          (let* ((n (fx* 3 (fx* s s))) (ws (fc/xalloc wsz)) (st (fc/xalloc 64)) (rows (fc/xalloc n)))
-            (if (or (= ws 0) (= st 0) (= rows 0))
-              (progn (fc/xfree rows) (fc/xfree st) (fc/xfree ws) 3)
+          (let* ((n (fx* 3 (fx* s s))) (ws (fc/xalloc wsz)) (st (fc/xalloc 64)) (in-n (fx+ (fx* stride (fx- h 1)) (fx* 3 w))))
+            (if (or (= ws 0) (= st 0))
+              (progn (fc/xfree st) (fc/xfree ws) 3)
               (progn
-                (init-state st arch s w h 0)
-                (let* ((short (c-vis-step st 64 ws (fx- wsz 1) ws (fx- wsz 1) rgb 0 rows n))
-                       (_ (init-state st arch s w h 0))
-                       (r1 (feed-rows (c-vis-step st 64 ws wsz ws wsz rgb 0 rows n) st ws wsz rgb w stride rows n))
-                       (_2 (init-state st arch s w h stride))
-                       (r2 (c-vis-step st 64 ws wsz ws wsz rgb (fx+ (fx* stride (fx- h 1)) (fx* 3 w)) out n))
-                       (ok (and (fx= short -8) (fx= r1 0) (fx= r2 0) (md/check-u8-exact "RESIZE rows" rows out n))))
-                  (fc/xfree rows)
+                (init-state st arch s w h stride)
+                (let* ((short-ws (c-vis-step st 32 ws (fx- wsz 1) ws (fx- wsz 1) rgb in-n out n))
+                       (short-in (c-vis-step st 32 ws wsz ws wsz rgb (fx- in-n 1) out n))
+                       (rc (c-vis-step st 32 ws wsz ws wsz rgb in-n out n)))
                   (fc/xfree st)
                   (fc/xfree ws)
-                  (if ok 0 (md/k-err-arg))))))))))
+                  (if (and (fx= short-ws -8) (fx= short-in -8) (fx= rc 0)) 0 (md/k-err-arg))))))))))
 
   ;; Pack one PLAN op record in Pure Alien and execute it via image_encode.
   (def- c-vis-exec-op ((e int) (op i64) (fl i64) (n-ops i64) (vs int) (ints int) (f0-bits i64)) -> i64 (!ffi)

@@ -9,10 +9,10 @@
   (import ml_mobile.ampk_defs :as ad)
   (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-text row-count step-probe-text)
 
-  ;; One compiled probe. target is "host", "a64", "ios", "macos" or "wasm32" and lang "c" or "c++". Two headers define the status codes
-  ;; and the first one included wins, so order names it: "ampk.h" states every row, "ampk_numerics.h" the status rows.
-  ;; The order "os" states the values and functions of the operating system that target names, "Linux", "Darwin" or "iOS",
-  ;; and "sdk" those of Metal and the Objective-C runtime on the last two.
+  ;; One compiled probe. target is "host", "a64", "ios", "macos", "armv7" or "wasm32" and lang "c" or "c++". Two headers
+  ;; define the status codes and the first one included wins, so order names it: "ampk.h" states every row,
+  ;; "ampk_numerics.h" the status rows. The order "os" states the values and functions of the operating system that target
+  ;; names, "Linux", "Darwin" or "iOS", and "sdk" those of Metal and the Objective-C runtime on the last two.
   ;; jni adds the rows that need jni.h.
   (struct Probe (target str) (lang str) (order str) (jni bool))
 
@@ -147,6 +147,17 @@
                 (cat "72 stride 0 32 stride[0] 0 8 stride[1] 8 8 stride[2] 16 8 stride[3] 24 8 rows 32 8 heads 40 8 "
                      "kv_heads 48 8 head_dim 56 8 t_src 64 8"))))
 
+  ;; The private records of ampk_run.c that ampk_ops_speech_s.als reads and writes: Op with its six Views, then Tile with
+  ;; its 66 pointers of w bytes. The leaf rejects any other size.
+  (def- bridge-structs ((w i64)) -> (list (pair str str))
+    (list (cons "ampk_speech_op"
+                (cat "184 op 0 4 flags 4 4 mode 8 4 phase 12 4 items 16 4 floor 20 4 kv 24 8 kv_size 32 8 ints 40 48 "
+                     "views 88 96"))
+          (cons "ampk_tile"
+                (cat (str (fx+ 56 (fx* 66 w))) " base 0 32 kind 32 4 rows 36 4 outs 40 4 dim 44 4 floor 48 4 w 56 " (str w)
+                     " bias " (str (fx+ 56 w)) " " (str w) " x " (str (fx+ 56 (fx* 2 w))) " " (str (fx* 32 w))
+                     " y " (str (fx+ 56 (fx* 34 w))) " " (str (fx* 32 w))))))
+
   ;; Runtime layouts of the 64-bit hosts.
   (def- lp64-structs () -> (list (pair str str))
     (list (cons "void *" "8") (cons "size_t" "8") (cons "int" "4") (cons "ampk_par_task_fn" "8")
@@ -164,9 +175,9 @@
                      "has_tok 24 4 max_stack_used 28 4 slab_base 32 8 slab_size 40 8 weights_base 48 8 weights_size 56 8 "
                      "weights_map_base 64 8 weights_map_size 72 8 owned_bytes 80 8 budget_b 88 8 budget_b_cg 96 8 "
                      "pi 104 576 pi.sec 120 512 "
-                     "pi.sec[0].offset 128 8 pi.sec[0].size 136 8 pi.idx[2] 640 4 "
+                     "pi.sec[0].offset 128 8 pi.sec[0].size 136 8 pi.sec[1].size 168 8 pi.idx 632 28 pi.idx[2] 640 4 "
                      "pi.idx[4] 648 4 pi.meta 672 8 lay 680 296 lay.r3_size 744 8 lay.r5_off 768 8 "
-                     "lay.per_thread_scratch 792 8 lay.vis_ws_size 960 8 tok 976 1136 tok.sec 976 8 tok.sec_size 984 8 "
+                     "lay.per_thread_scratch 792 8 lay.kv_row_bytes 800 8 lay.vis_ws_size 960 8 tok 976 1136 tok.sec 976 8 tok.sec_size 984 8 "
                      "tok.family 992 4 tok.vocab 996 4 tok.tok_tab_off 1024 8 tok.blob_off 1048 8 tok.trie 1056 8 tok.trie_nodes 1064 4 "
                      "tok.has_user_defined 1068 4 tok.vocab_idx 1072 8 tok.byte_tok 1084 1024 meta_sec 2112 8 "
                      "tensors_sec 2120 8 plan_sec 2128 8 memplan_sec 2136 8 r2_static 2144 8 r3_kv 2152 8 "
@@ -212,7 +223,7 @@
                      "dt 120 4 layout 124 4 kv_row_bytes 128 4 f0 132 4"))
           (cons "ampk_mtl_gpu_ctrl" "64 status 0 4 argmax_idx 4 4 argmax_val 8 4")))
 
-  ;; The runtime layouts that differ on Wasm32.
+  ;; The runtime layouts that differ on the 32-bit targets.
   (def- ilp32-structs () -> (list (pair str str))
     (list (cons "void *" "4") (cons "size_t" "4") (cons "ampk_err" "8 code 0 4 message 4 4")
           (cons "ampk_prefix_info" "576 file_size 0 8 count 8 4 sec 16 512 idx 528 28 unknown_optional 560 8 meta 568 4")
@@ -222,11 +233,6 @@
                      "max_input 40 4 force_tier 44 4 "
                      "metal_profile_policy 48 4"))
           (cons "ampk_budget_info" "88 total_bytes 0 8 wasm_retained_bytes 80 8")
-          (cons "ampk_wasm_read_req" "24 id 0 4 stage 4 4 offset 8 8 length 16 8")
-          (cons "ampk_wasm_reads" "3080 count 0 4 structural_count 4 4 reqs 8 3072")
-          (cons "ampk_wasm_io"
-                (cat "88 size 0 8 off 8 8 total 16 8 buf 24 4 got 28 4 n 32 4 gen 36 4 req 40 4 pos 44 4 kind 48 4 "
-                     "seq 52 4 state 56 4 pass 60 4 width 64 4 height 68 4 model 72 4 out_w 76 4 out_h 80 4"))
           (cons "ampk_layout"
                 (cat "296 r0_gpu_off 16 8 r1_off 24 8 r1_size 32 8 r2_off 40 8 r2_size 48 8 r3_off 56 8 r3_size 64 8 r4_off 72 8 r4_size 80 8 "
                      "r5_off 88 8 r5_size 96 8 slab_size 104 8 meta_off 216 8 tensors_off 224 8 plan_off 232 8 "
@@ -241,8 +247,18 @@
                      "tok.family 992 4 tok.vocab 996 4 tok.tok_tab_off 1024 8 tok.blob_off 1048 8 tok.trie 1056 4 "
                      "tok.trie_nodes 1060 4 tok.has_user_defined 1064 4 tok.vocab_idx 1068 4 tok.byte_tok 1076 1024 "
                      "role_ptr[0] 2136 4 role_ptr[4] 2152 4 role_ptr[8] 2168 4 role_ptr[12] 2184 4 role_size[0] 2192 8 "
-                     "role_size[12] 2288 8 pool 2308 4 par_run 2312 4 step_first_op 2324 4 step_op_count 2328 4 vad_op_count 2344 4 enc_state 2356 4 wm 2360 1096 "
+                     "role_size[12] 2288 8 pool 2308 4 par_run 2312 4 step_first_op 2324 4 step_op_count 2328 4 audio_first_op 2332 4 "
+                     "audio_op_count 2336 4 vad_first_op 2340 4 vad_op_count 2344 4 image_first_op 2348 4 image_op_count 2352 4 "
+                     "enc_state 2356 4 wm 2360 1096 "
                      "wpg 3456 24 wpg_tent 3480 24"))))
+
+  ;; The read requests and the I/O state of the Wasm32 host protocol.
+  (def- wasm-structs () -> (list (pair str str))
+    (list (cons "ampk_wasm_read_req" "24 id 0 4 stage 4 4 offset 8 8 length 16 8")
+          (cons "ampk_wasm_reads" "3080 count 0 4 structural_count 4 4 reqs 8 3072")
+          (cons "ampk_wasm_io"
+                (cat "88 size 0 8 off 8 8 total 16 8 buf 24 4 got 28 4 n 32 4 gen 36 4 req 40 4 pos 44 4 kind 48 4 "
+                     "seq 52 4 state 56 4 pass 60 4 width 64 4 height 68 4 model 72 4 out_w 76 4 out_h 80 4"))))
 
   ;; The slots of the ampk_tier table in order; each is one pointer.
   (def- tier-slots () -> str
@@ -461,7 +477,8 @@
             (FnTypes (list "ampk_math_e10_exp_f32" "ampk_math_e10_silu_f32") "float (*)(float)")
             (FnTypes (list "ampk_dot_f16_f32") "float (*)(const uint8_t *, const float *, size_t)")
             (FnTypes (list "ampk_tx_rope_head") "int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)")
-            (FnTypes (list "ampk_dot_f32_4x4") "int64_t (*)(const float *const *, const float *const *, int64_t, float *)")
+            (FnTypes (list "ampk_gemm_f32_rows")
+              "int64_t (*)(const float *, const float *, const float *const *, float *const *, int64_t, int64_t, int64_t, int64_t)")
             (FnTypes (list "ampk_expdiff_row_f32") "int64_t (*)(float *, float, int64_t)")
             (FnTypes (list "ampk_tx_kv_row") "int64_t (*)(int64_t, int64_t, int64_t, int64_t)")
             (FnTypes (list "ampk_tx_q8_row") "int64_t (*)(int64_t, int64_t, int64_t)")
@@ -507,9 +524,10 @@
       (cons (Size "ampk_tier" (fx* i w)) acc)
       (tier-rows (cdr ws) (fx+ i 1) w (cons (Field "ampk_tier" (car ws) (fx* i w) w) acc))))
 
-  ;; Every row of a probe. "wasm32" is ILP32 and every other target LP64.
+  ;; Every row of a probe. "armv7" and "wasm32" are ILP32 and every other target is LP64.
   (def- rows ((p Probe)) -> (list Row)
-    (let ((wasm (equal (probe-target p) "wasm32")) (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
+    (let* ((wasm (equal (probe-target p) "wasm32")) (w (if (or wasm (equal (probe-target p) "armv7")) 4 8))
+           (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
       (cond
         ((equal (probe-order p) "ampk_numerics.h") status)
         ((equal (probe-order p) "os") (os-rows (probe-target p)))
@@ -517,10 +535,10 @@
         (t
         (let* ((consts (const-rows (s/split-ws (string-join (append (format-consts) (append (metal-consts) (runtime-consts))) " "))
                                    (append (if (equal (probe-target p) "host") (posix-rows) nil) (append (wire-rows) (append (type-rows) (append (open-rows) (metal-rows) (step-rows) (adapter-rows) (append (fn-rows (probe-lang p)) (append (bound-rows) status))))))))
-               (common (struct-rows (append (if (equal (probe-lang p) "c") (attn-structs) nil) (fixed-structs))
-                                    (tier-rows (s/split-ws (tier-slots)) 0 (if wasm 4 8)
-                                               (cons (PointerBits (if wasm 32 64)) (cons (Size "uintptr_t" (if wasm 4 8)) consts)))))
-               (wide (if wasm (struct-rows (ilp32-structs) common)
+               (common (struct-rows (append (if (equal (probe-lang p) "c") (append (attn-structs) (bridge-structs w)) nil) (fixed-structs))
+                                    (tier-rows (s/split-ws (tier-slots)) 0 w
+                                               (cons (PointerBits (fx* 8 w)) (cons (Size "uintptr_t" w) consts)))))
+               (wide (if (fx= w 4) (struct-rows (append (if wasm (wasm-structs) nil) (ilp32-structs)) common)
                        (struct-rows (lp64-structs) (struct-rows (metal-structs) common)))))
           (if (probe-jni p) (struct-rows (jni-structs) (cons (Const "FE_INVALID" 1) wide)) wide))))))
 

@@ -376,7 +376,7 @@
 ;; Build the model state machines that ampk_run.c calls.
 (def- build-mlm-run-leaves ((tgt str) (out str)) -> i64 (!io !exec)
   (run "Build ml_mobile model state"
-    (append (list "build/alien" "--target" tgt "--hidden" "-Os" "--verify-ir" "--file" "ext/ml_mobile/ampk_run_s.als"
+    (append (list "build/alien" "--target" tgt "--hidden" "-Os" "--verify-ir" "--file" "ext/ml_mobile/runtime/ampk_run_s.als"
                   "--out-obj" out)
             (if (equal tgt "aarch64-apple-darwin") (list "--minos" "14.0") nil))))
 

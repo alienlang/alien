@@ -3,8 +3,8 @@
 ;;; ext/ml/kernels/build_fs_leaf_obj.aln compiles this one file with --strict-unpriv --verify-ir --visibility hidden
 ;;; into metal_meta_native.o: 0 OOB traps, 0 relocs, 0 UND, 0 data/rodata/bss and 0 FP/SIMD across 7 targets.
 ;;; ampk_run.c holds the locks, the test hooks and the host probe, and calls these leaves with snapshots.
-;;; ampk_run.c pins with _Static_assert every layout that is read here by word index, and mlm_abi_pins.aln checks the same
-;;; layouts for Linux and, cross-compiled, for iOS and macOS. A (pointer, byte length) pair is one C slice argument; optional demand and limit outputs may be null with length 0.
+;;; tests/ml_mobile/mlm_abi_pins.aln pins every layout that is read here by word index, for Linux and, cross-compiled, for
+;;; iOS and macOS. A (pointer, byte length) pair is one C slice argument; optional demand and limit outputs may be null with length 0.
 ;;; Leaves reject null pointers instead of trapping, and loops repeat the test so that no null trap is emitted.
 
 ;; Step 9 plan gate: META geometry, full-plan op scan, and 9-term envelope check in one leaf.

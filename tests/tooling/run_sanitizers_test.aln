@@ -145,15 +145,16 @@
 
 ;; The ml_mobile rt_runtime_state inputs, with the pool-audit callbacks and the C entries that give them a checked type.
 (def- mlm-rt-state-srcs ((wd str)) -> (list str)
-  (append (mlm-rt-common-srcs wd) (list (sh/path-join wd "mlm_probe_pool.c") (sh/path-join wd "mlm_rt_pool_callbacks.o"))))
+  (append (mlm-rt-common-srcs wd) (list (sh/path-join wd "mlm_probe_pool.c") (sh/path-join wd "mlm_rt_pool_callbacks.o")
+                                          (sh/path-join wd "mlm_fenv_hostile.o"))))
 
 ;; The ml_mobile speech runtime units and Wave 5 speech harness (Section 10.2).
 (def- mlm-speech-srcs ((wd str)) -> (list str)
-  (append (mlm-rt-common-srcs wd) (list (sh/path-join wd "mlm_rt_interpose.o"))))
+  (append (mlm-rt-common-srcs wd) (list (sh/path-join wd "mlm_rt_interpose.o") (sh/path-join wd "mlm_fenv_hostile.o"))))
 
 ;; The ml_mobile vision runtime units and Wave 6 vision harness (Section 10.2).
 (def- mlm-vision-srcs ((wd str)) -> (list str)
-  (append (mlm-rt-common-srcs wd) (list (sh/path-join wd "mlm_rt_interpose.o"))))
+  (append (mlm-rt-common-srcs wd) (list (sh/path-join wd "mlm_rt_interpose.o") (sh/path-join wd "mlm_fenv_hostile.o"))))
 
 ;; The ml_mobile tokenizer sources and allocation counters (Section 7.8 & Section 10.2).
 (def- mlm-tok-srcs ((wd str)) -> (list str)
@@ -272,7 +273,8 @@
 (def- mlm-rt-spec ((wd str) (stem str) (flags (list str)) (caps str)) -> any !exec
   (vec (cat "ml_mobile " (sh/basename stem) ".o build")
        (append (list "build/alien" "--target" (dbm-host-target))
-               (append flags (list "--caps" caps "--lib-dir" "lib" "--file" (cat "tests/ml_mobile/" stem ".aln")
+               (append flags (list "--caps" caps "--lib-dir" "lib" "--lib-dir" "tests/ml_mobile/harness"
+                                   "--file" (cat "tests/ml_mobile/" stem ".aln")
                                    "--out-obj" (sh/path-join wd (cat "mlm_" (sh/basename stem) ".o")))))
        nil nil 300))
 
@@ -432,7 +434,7 @@
             (mlm-check t0 "rt_kernel_unit (l2-pad)" (list (art wd t0 "ampk_rt_kernel_unit") "--l2-pad")
                        "[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0")
             (mlm-check t0 "rt_kernel_unit (text-ops)" (list (art wd t0 "ampk_rt_kernel_unit") "--text-ops")
-                       "[PASS] text-ops: dot tails and aliases, ")
+                       "[PASS] text-ops: GEMM tails, bias, bounds and aliases, ")
             (mlm-check t0 "rt_kernel_unit (sample)"
                        (list (art wd t0 "ampk_rt_kernel_unit") "--sample" (cat rdir "/sampler_vectors.txt"))
                        "[PASS] sampler oracle: 76 vectors bit-exact with ref_sample.aln")
@@ -795,7 +797,7 @@
           (vg-check vg "ml_mobile rt_kernel_unit (l2-pad)" 300
                     "[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0"
                     (list (art wd trap "ampk_rt_kernel_unit") "--l2-pad"))
-          (vg-check vg "ml_mobile rt_kernel_unit (text-ops)" 300 "[PASS] text-ops: dot tails and aliases, "
+          (vg-check vg "ml_mobile rt_kernel_unit (text-ops)" 300 "[PASS] text-ops: GEMM tails, bias, bounds and aliases, "
                     (list (art wd trap "ampk_rt_kernel_unit") "--text-ops"))
           (vg-check vg "ml_mobile rt_kernel_unit (sample)" 300
                     "[PASS] sampler oracle: 76 vectors bit-exact with ref_sample.aln"
@@ -1038,7 +1040,7 @@
                                              (alien-s-leaf-job "ml_mobile rt_pool_callbacks.o build"
                                                "tests/ml_mobile/runtime/rt_pool_callbacks.aln"
                                                (sh/path-join wd "mlm_rt_pool_callbacks.o"))
-                                             (alien-s-leaf-job "ml_mobile ampk_run_s.o build" "ext/ml_mobile/ampk_run_s.als"
+                                             (alien-s-leaf-job "ml_mobile ampk_run_s.o build" "ext/ml_mobile/runtime/ampk_run_s.als"
                                                (sh/path-join wd "mlm_ampk_run_s.o"))
                                              (mlm-fs-leaf-spec wd "ml_mobile xxh64_native.o build"
                                                "ext/ml_mobile/ampk_xxh64_e11_s.als" ""

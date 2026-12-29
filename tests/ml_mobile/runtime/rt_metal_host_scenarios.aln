@@ -55,6 +55,29 @@
          (check-one-bad-greedy m-mtl sp out-t err 0 1.0 -0.1)
          (check-one-bad-greedy m-mtl sp out-t err 0 1.0 1.5)))
 
+  ;; Metal must not pick a token under a logit mask or without a vocabulary. m is a READY Metal model whose greedy token is
+  ;; top and sp samples greedily. A command error that waits for the next Metal pick shows whether one was made. The LP64
+  ;; offsets of role 13 and pi.meta are pinned in mlm_abi_pins.aln, and META holds the vocabulary at byte 64.
+  (def- greedy-stays-on-cpu ((m-cpu int) (m int) (vc i64) (top i64) (sp int) (out-t int) (err int)) -> bool (!io !ffi)
+    (let* ((n (fx+ (fx/ vc 8) 1)) (mask (fc/xalloc n)) (at (fx/ top 8)) (meta (ffi-read-ptr m 672))
+           (old-c (ffi-read-ptr m-cpu 2280)) (old-m (ffi-read-ptr m 2280)))
+      (if (= mask 0) nil
+        (progn
+          (ffi-memset mask 255 n)
+          (ffi-write-u8 mask at (fx- 255 (fxshl 1 (fxmod top 8))))
+          (ffi-write-ptr m-cpu 2280 mask)
+          (ffi-write-ptr m 2280 mask)
+          (ma/set-cmd-err-hook (ma/k-cmd-sample) 1)
+          (let* ((a (sample-valid m-cpu sp out-t err vc)) (b (sample-valid m sp out-t err vc))
+                 (_ (ffi-write-ptr m-cpu 2280 old-c)) (_ (ffi-write-ptr m 2280 old-m))
+                 (_ (ffi-write-i32 meta 64 0)) (_ (ffi-write-i32 out-t 0 -1))
+                 (empty (fc/err-is (ma/sample-tok m sp out-t err) err (ma/k-err-arg) "invalid sampling arguments"))
+                 (_ (ffi-write-i32 meta 64 vc))
+                 (armed (fx= (ma/sample-tok m sp out-t err) (ma/k-err-backend)))
+                 (c (sample-valid m sp out-t err vc)))
+            (fc/xfree mask)
+            (and (car a) (car b) (not (fx= (cdr a) top)) (fx= (cdr b) (cdr a)) empty armed (car c) (fx= (cdr c) top)))))))
+
   ;; Test 6 part B: stochastic/hot/penalty parity + forced STEP error poisoning & reset(4) recovery.
   (def- check-cmd-err-sampling-and-step ((m-cpu int) (m-mtl int) (vc i64) (t-cpu i64)
                                          (sp int) (out-t int) (out-v int) (err int)) -> i64 (!io !ffi)
@@ -165,7 +188,8 @@
                              (car gm) (fx= (cdr gm) t-cpu)
                              (fx= r-se (ma/k-err-backend)) (fx= t-se -99)
                              (not (= lp2 0)) (fx= vm2 vc)
-                             (car sr) (fx= (cdr sr) t-cpu)))
+                             (car sr) (fx= (cdr sr) t-cpu)
+                             (greedy-stays-on-cpu m-cpu m-mtl vc t-cpu sp out-t err)))
                (f (if ok-samp
                     (check-cmd-err-sampling-and-step m-cpu m-mtl vc t-cpu sp out-t out-v err)
                     (ma/fail-msg "t6 open/sample-cmd-err"))))

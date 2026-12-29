@@ -93,6 +93,12 @@
 (def- cell_at ((a i64) (i i64)) -> i64
   (return (if (= (sizeof Cell) 4) (call-leaf u32_at a i) (call-leaf u64_at a i))))
 
+;; Pointers 0 and 1 of such an array. One call for both keeps dot_rows fast on short rows. On Wasm32 one load reads both.
+(def- cell_pair ((a i64)) -> (values i64 i64)
+  (let-mv ((p (ptr u64)) (_a i64)) (call-leaf u64_ptr a)
+    (if (= (sizeof Cell) 4) (let ((v i64 (ptr-load-u64 p 0))) (return (values (bit-and v 0xffffffff) (shr v 32)))))
+    (return (values (ptr-load-u64 p 0) (ptr-load-u64 p 1)))))
+
 ;; The byte at an address, and the binary16 there widened exactly: zero signs, infinities and NaN payloads survive.
 (def- byte_at ((a i64)) -> i64
   (let-mv ((p (ptr u8 mut)) (_a i64)) (call-leaf u8_ptr a) (return (ptr-load-u8 p 0))))
@@ -576,7 +582,8 @@
       (if (> r 6) (set! p6 (f32+ p6 (f32* (load-f32 w 6) (load-f32 x 6)))))))
   (return (f32+ (f32+ (f32+ p0 p1) (f32+ p2 p3)) (f32+ (f32+ p4 p5) (f32+ p6 p7)))))
 
-;; Dot products of one weight row with two activation rows, 8 partials each. Equal outputs mean there is no second row.
+;; Dot products of one weight row with two activation rows, or of one activation row with two weight rows, 8 partials each.
+;; Equal outputs mean there is no second row.
 ;; All loads come before the first store.
 (def- dot_pair ((wa i64) (xa i64) (ya i64) (n i64) (outa i64) (outb i64)) -> i64
   ;; Adding -0 keeps every value and marks the weights quiet, which spares AArch64 a fix-up per product.
@@ -609,28 +616,42 @@
           (put-f32! o 0 s))))
     (return 0)))
 
-;; Dot products of one weight row with the m activation rows that xs points to, stored step bytes apart. An odd last
-;; row runs alone.
-(def- dot_row ((wa i64) (xs i64) (m i64) (n i64) (outa i64) (step i64)) -> i64
-  (let ((i i64 0))
-    (while (< i m)
-      (let* ((k i64 (if (< (+ i 1) m) (+ i 1) i)) (x i64 (call-leaf cell_at xs i)) (y i64 (call-leaf cell_at xs k))
-             (oa i64 (+ outa (* i step))) (ob i64 (+ outa (* k step))))
-        (call-leaf dot_pair wa x y n oa ob))
-      (set! i (+ i 2)))
-    (return 0)))
+;; Dot products of g weight rows, ps bytes apart, with m activation rows of n lanes. xs and ys hold the addresses of the
+;; activation rows and of their results. The first weight row's result goes to byte off, and the next follow it.
+;; Activation rows run in pairs. An odd last one, such as the input of an LSTM gate, takes the weight rows in pairs
+;; instead, because dot_pair computes two products in nearly the time of one.
+(def- dot_rows ((wa i64) (ps i64) (g i64) (xs i64) (m i64) (n i64) (ys i64) (off i64)) -> i64
+  (let ((w i64 wa) (o i64 off) (e i64 (bit-and m -2)) (i i64 0) (end i64 (+ off (shl g 2))))
+    (while (and (< o end) (> e 0))
+      (set! i 0)
+      (while (< i e)
+        (let-mv ((x i64) (y i64)) (call-leaf cell_pair (+ xs (* i (sizeof Cell))))
+          (let-mv ((oa i64) (ob i64)) (call-leaf cell_pair (+ ys (* i (sizeof Cell))))
+            (call-leaf dot_pair w x y n (+ oa o) (+ ob o))))
+        (set! i (+ i 2)))
+      (set! w (+ w ps))
+      (set! o (+ o 4)))
+    (if (= e m) (return 0))
+    (let ((x i64 (call-leaf cell_at xs e)) (oa i64 (+ (call-leaf cell_at ys e) off)))
+      (while (> g 0)
+        (let ((k i64 (if (> g 1) 1 0)))
+          (call-leaf dot_pair x wa (+ wa (* k ps)) n oa (+ oa (shl k 2))))
+        (set! wa (+ wa (shl ps 1)))
+        (set! oa (+ oa 8))
+        (set! g (- g 2)))
+      (return 0))))
 
-;; Dot products of one weight row with any number of activation rows.
-(def ampk_dot_f32_mt ((w (ptr f32)) (xs (ptr u8)) (m i64) (n i64) (out (ptr f32 mut))) -> i64
-  (return (call-leaf dot_row (ptr-addr w) (ptr-addr xs) m n (ptr-addr out) 4)))
-
-;; A tile of 4 weight rows by 4 activation rows. Weight rows step slowest.
-(def ampk_dot_f32_4x4 ((w (ptr u8)) (xs (ptr u8)) (n i64) (out (ptr f32 mut))) -> i64
-  (let ((r i64 0))
-    (while (< r 4)
-      (call-leaf dot_row (call-leaf cell_at (ptr-addr w) r) (ptr-addr xs) 4 n (+ (ptr-addr out) (shl r 4)) 4)
-      (set! r (+ r 1)))
-    (return 0)))
+;; GEMM of weight rows o to end with m activation rows of n lanes: ys[i][o] = w[o] . xs[i], plus bias[o] unless bias is
+;; null. The speech and vision encoders call it from ampk_run.c. Returns 5 when a result is not finite.
+(def ampk_gemm_f32_rows ((w (ptr f32)) (bias (ptr f32)) (xs (ptr u8)) (ys (ptr u8)) (m i64) (n i64) (o i64)
+                         (end i64)) -> i64
+  (let ((at i64 (shl o 2)) (rc i64 0))
+    (call-leaf dot_rows (+ (ptr-addr w) (* at n)) (shl n 2) (- end o) (ptr-addr xs) m n (ptr-addr ys) at)
+    (while (and (> m 0) (= rc 0))
+      (set! m (- m 1))
+      (let ((y i64 (+ (call-leaf cell_at (ptr-addr ys) m) at)))
+        (set! rc (call-leaf store_run y y (- (+ (ptr-addr bias) at) y) (- end o) (if (ptr-null? bias) 0 1)))))
+    (return rc)))
 
 ;; Add e * lane to each query's 64-lane sum for 16 lanes of a Q8_0 row at va with scale d. e is at sca, 256 bytes
 ;; apart per query like the sums at ta.
@@ -921,29 +942,24 @@
       (field-put! Job ng j 0 ng)
       (field-put! Job m j 0 m)
       (field-put! Job nb j 0 nb)
-      (field-put! Job ps j 0 (field-get Mat ps c mo))
-      (field-put! Job qs j 0 (field-get Mat qs c mo))
       (field-put! Job hs j 0 (if (or (= fn 16) (>= fn 31)) g (field-get Mat hs c mo)))
       (field-put! Job qst j 0 (field-get Mat qst c mo))
-      (field-put! Job p j 0 (+ (field-get Mat p c mo) (* r (field-get Mat ps c mo))))
-      (field-put! Job q j 0 (+ (field-get Mat q c mo) (* r (field-get Mat qs c mo))))
-      (while (< i m)
-        (field-put! Cell p j (+ (offsetof Job a) (* (bit-and i 15) (sizeof Cell)))
-          (if (= inp 0) (call-leaf row_at c (field-get Mat vin c mo) (+ tk i)) inp))
-        (set! i (+ i 1)))
-      (if (= fn 16)
-        (let ((wa i64 (field-get Job p j 0)) (ps i64 (field-get Mat ps c mo)))
-          (if (= dt 0) (call-leaf dot_tile wa ps g m nb ya) (set! fn (call-leaf half_dots wa ps g m nb ya g)))))
+      (let* ((qs i64 (field-get Mat qs c mo)) (ps i64 (field-get Mat ps c mo)) (wa i64 (+ (field-get Mat p c mo) (* r ps))) (oa i64 ya))
+        (field-put! Job ps j 0 ps)
+        (field-put! Job qs j 0 qs)
+        (field-put! Job p j 0 wa)
+        (field-put! Job q j 0 (+ (field-get Mat q c mo) (* r qs)))
+        ;; Point at the activation rows, and at the results of each for dot_rows. Those pointers follow the 512 results.
+        (while (< i m)
+          (let ((at i64 (+ (offsetof Job a) (* (bit-and i 15) (sizeof Cell)))))
+            (field-put! Cell p j (+ at (+ (* 16 (sizeof Cell)) 2048)) oa)
+            (field-put! Cell p j at (if (= inp 0) (call-leaf row_at c (field-get Mat vin c mo) (+ tk i)) inp)))
+          (set! oa (+ oa (shl g 2)))
+          (set! i (+ i 1)))
+        (if (= fn 16)
+          (if (= dt 0) (call-leaf dot_rows wa ps g (- ya (* 16 (sizeof Cell))) m nb (+ ya 2048) 0)
+            (set! fn (call-leaf half_dots wa ps g m nb ya g)))))
       (return fn))))
-
-;; Binary32 dots of g weight rows, ps bytes apart, with the m activation rows of a job whose temporaries start at ya.
-;; Row i by activation row k is result k * g + i.
-(def- dot_tile ((wa i64) (ps i64) (g i64) (m i64) (n i64) (ya i64)) -> i64
-  (let ((i i64 0))
-    (while (< i g)
-      (call-leaf dot_row (+ wa (* i ps)) (- ya (* 16 (sizeof Cell))) m n (+ ya (shl i 2)) (shl g 2))
-      (set! i (+ i 1)))
-    (return 0)))
 
 ;; Run a share of the items of up to three fused matrices, numbered in sequence.
 (def- mat_work ((c (slice u8)) (j (slice u8 mut)) (ya i64)) -> i64

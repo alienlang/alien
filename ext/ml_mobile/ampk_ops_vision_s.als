@@ -1,7 +1,7 @@
 ;;; Vision runtime for ampk_run.c: admission, AMPK-RS1 resize, IMAGE_NORM, PATCH_EMBED gather, CLS_PREPEND, POOL and L2_NORM.
 ;;; Compiled with --allow-fp-simd --hidden -Os for x86-64-none, aarch64-none, aarch64-apple-none and wasm32-none:
-;;; 0 UND, 0 libm, 0 FMA, bit-exact with C11 -ffp-contract=off. C keeps the row callback, the worker pool and the FP
-;;; bracket, because Typed Alien-S has no indirect calls, callback addresses or C calls on wasm32-none.
+;;; 0 UND, 0 libm, 0 FMA, bit-exact with C11 -ffp-contract=off. C keeps the worker pool and the FP bracket,
+;;; because Typed Alien-S has no indirect calls, callback addresses or C calls on wasm32-none.
 
 ;; The target folds this layout size to the native word width.
 (struct-layout VisWord (word usize))
@@ -345,102 +345,76 @@
         (return 0)))))
 
 ;; Request checks in their reporting order. The result indexes the messages in ampk_run.c.
-;; ready: IMAGE_ENCODE is runnable. raw: one buffer of len bytes, gap bytes into an ingress span of cap bytes.
-;; A caller without outputs passes w = 0, and one without a buffer passes stride = 0.
-(def ampk_vis_admit ((ready i64) (w i64) (h i64) (edge i64) (raw i64) (stride i64) (len i64) (gap i64) (cap i64)) -> i64
+;; ready: IMAGE_ENCODE is runnable. The image holds len bytes, gap bytes into an ingress span of cap bytes.
+;; A caller without outputs passes w = 0, and one without an image passes stride = 0.
+(def ampk_vis_admit ((ready i64) (w i64) (h i64) (edge i64) (stride i64) (len i64) (gap i64) (cap i64)) -> i64
   (if (= ready 0) (return 1))
   (if (or (u>= (- w 1) 4096) (u>= (- h 1) 4096)) (return 2))
   (if (or (> w edge) (> h edge)) (return 3))
-  (if (= raw 0) (return 0))
   (if (or (< stride (* 3 w)) (> stride 1048576)) (return 4))
   ;; At most 4095 strides of 1 MiB and one row, so the extent stays below 2^33.
   (let ((extent i64 (+ (* (- h 1) stride) (* 3 w))))
     (if (< len extent) (return 5))
     (return (if (or (< gap 0) (> gap cap) (> extent (- cap gap))) 6 0))))
 
-;; Sixteen u32 words that C zeroes, filling the first five. stride = 0 asks C for one row at a time.
-(struct-layout VisResize (arch u32) (s u32) (w u32) (h u32) (stride u32) (row_off u32) (km u32) (fh u32) (y0 u32)
-               (next u32) (out_row u32) (ylen u32) (ymin u32) (xmin u32) (pad u64))
+;; One resize request, five u32 words from C and two words of scratch for the axis coefficients.
+(struct-layout VisResize (arch u32) (s u32) (w u32) (h u32) (stride u32) (min u32) (pad u32) (pad1 u32))
 
-;; Write the initial state and horizontal taps once, before any source rows are consumed.
-(def- vi_resize_open ((st (slice u8 mut)) (ws (slice u8 mut))
-                      (s i64) (w i64) (h i64) (km i64) (a4 i64) (row_off i64)) -> i64
-  (let ((km4 i64 (shl km 2)) (fw i64 s) (fh i64 s) (j i64 0))
-    ;; CLIP scales the short edge to s, then centre-crops. SigLIP stretches both edges.
-    (if (= (field-get VisResize arch st 0) 8)
-      (if (<= w h) (set! fh (udiv (* s h) w)) (set! fw (udiv (* s w) h))))
-    (field-put! VisResize row_off st 0 (bit-and row_off 0xFFFFFFFF))
-    (field-put! VisResize fh st 0 (bit-and fh 0xFFFFFFFF))
-    (field-put! VisResize y0 st 0 (bit-and (shr (- fh s) 1) 0xFFFFFFFF))
+;; Write the starts, counts and weights of the horizontal taps. Returns 0 when they do not fit.
+(def- vi_resize_taps ((st (slice u8 mut)) (ws (slice u8 mut)) (s i64) (w i64) (fw i64) (km i64) (a4 i64)) -> i64
+  (let ((km4 i64 (shl km 2)) (j i64 0))
     (while (< j s)
-      (slice-sub lo st (offsetof VisResize xmin) 4)
+      (slice-sub lo st (offsetof VisResize min) 4)
       (slice-sub taps ws (+ (* 2 a4) (* j km4)) km4)
       (let ((n i64 (call-leaf ampk_vis_e10_axis_coefs w fw (+ (shr (- fw s) 1) j) km lo taps)))
         (if (= n 0) (return 0))
         (put-u32! ws (shl j 2) (load-u32 lo 0))
         (put-u32! ws (+ a4 (shl j 2)) (bit-and n 0xFFFFFFFF)))
       (set! j (+ j 1)))
-    (field-put! VisResize km st 0 (bit-and km 0xFFFFFFFF))
     (return 1)))
 
-;; Resize into s x s x 3 HWC. Return 0 when done, -8 on failure, or y + 1 to request source row y.
+;; Resize a strided image into s x s x 3 HWC. Returns 0, or -8 on failure.
 ;; st and ws are private to one request. ring aliases ws and writes only the ring slots.
-(def ampk_vis_resize_step ((st (slice u8 mut)) (ws (slice u8 mut)) (ring (slice u8 mut)) (src (slice u8))
-                           (out (slice u8 mut))) -> i64
-  (if (or (slice-null? st) (slice-null? ws) (slice-null? ring) (slice-null? out)
+(def ampk_vis_resize ((st (slice u8 mut)) (ws (slice u8 mut)) (ring (slice u8 mut)) (src (slice u8))
+                      (out (slice u8 mut))) -> i64
+  (if (or (slice-null? st) (slice-null? ws) (slice-null? ring) (slice-null? src) (slice-null? out)
           (< (len st) (sizeof VisResize)) (!= (len ws) (len ring))) (return -8))
   (let* ((s i64 (field-get VisResize s st 0)) (w i64 (field-get VisResize w st 0))
-         (h i64 (field-get VisResize h st 0)) (w3 i64 (* 3 w))
-         (stride i64 (field-get VisResize stride st 0)) (rb i64 (* 3 s))
-         (have i64 1))
+         (h i64 (field-get VisResize h st 0)) (w3 i64 (* 3 w)) (fw i64 s) (fh i64 s)
+         (stride i64 (field-get VisResize stride st 0)) (rb i64 (* 3 s)))
     (if (or (u>= (- s 1) 4096) (u>= (- w 1) 4096) (u>= (- h 1) 4096)
-            (< (len out) (* s rb)) (> stride 1048576)
-            (and (!= stride 0) (< stride w3))) (return -8))
+            (< (len out) (* s rb)) (> stride 1048576) (< stride w3)
+            (< (len src) (+ (* (- h 1) stride) w3))) (return -8))
+    ;; CLIP scales the short edge to s, then centre-crops. SigLIP stretches both edges.
+    (if (= (field-get VisResize arch st 0) 8)
+      (if (<= w h) (set! fh (udiv (* s h) w)) (set! fw (udiv (* s w) h))))
     ;; Workspace sections use the 64-byte alignment in ampk_open_vis_ws.
-    (let* ((saved i64 (field-get VisResize km st 0)) (s4 i64 (shl s 2))
-           (k i64 (+ (udiv 16384 s) 1)) (km i64 (if (< k 5) 5 k))
+    (let* ((s4 i64 (shl s 2)) (k i64 (+ (udiv 16384 s) 1)) (km i64 (if (< k 5) 5 k))
            (a4 i64 (bit-and (+ s4 63) -64)) (km4 i64 (shl km 2)) (xk_n i64 (* s km4))
            (yk i64 (+ (* 2 a4) (bit-and (+ xk_n 63) -64)))
            (off i64 (+ yk (bit-and (+ km4 63) -64))) (ring_n i64 (* rb km))
-           (row_off i64 (+ off (bit-and (+ ring_n 63) -64)))
-           (y i64 (field-get VisResize next st 0)) (r i64 (field-get VisResize out_row st 0))
-           (ylen i64 (field-get VisResize ylen st 0)))
-      (if (or (< (len ws) (+ row_off 12288)) (>= r s) (> y h) (> ylen km)) (return -8))
-      (if (= saved 0)
-        (progn (if (= (call-leaf vi_resize_open st ws s w h km a4 row_off) 0) (return -8)) (set! have 0)))
-      (if (or (!= stride 0) (!= have 0))
-        (if (or (slice-null? src) (< (len src) (+ (* (- h 1) stride) w3))) (return -8)))
+           (y i64 0) (r i64 0))
+      ;; ampk_open_vis_ws adds one 12 KiB source row after the ring.
+      (if (< (len ws) (+ (+ off (bit-and (+ ring_n 63) -64)) 12288)) (return -8))
+      (if (= (call-leaf vi_resize_taps st ws s w fw km a4) 0) (return -8))
       (slice-sub xmin ws 0 s4)
       (slice-sub xlen ws a4 s4)
       (slice-sub xk ws (* 2 a4) xk_n)
       (slice-sub rows ws off ring_n)
       (slice-sub taps ws yk km4)
       (while (< r s)
-        ;; ylen = 0 marks an output row whose taps are not computed yet.
-        (if (= ylen 0)
-          (progn
-            (slice-sub lo st (offsetof VisResize ymin) 4)
-            (set! ylen (call-leaf ampk_vis_e10_axis_coefs h (field-get VisResize fh st 0)
-                                  (+ (field-get VisResize y0 st 0) r) km lo taps))
-            (if (= ylen 0) (return -8))))
-        (let* ((ymin i64 (field-get VisResize ymin st 0)) (yend i64 (+ ymin ylen)))
-          (if (> yend h) (return -8))
+        (slice-sub lo st (offsetof VisResize min) 4)
+        (let* ((ylen i64 (call-leaf ampk_vis_e10_axis_coefs h fh (+ (shr (- fh s) 1) r) km lo taps))
+               (ymin i64 (load-u32 lo 0)) (yend i64 (+ ymin ylen)))
+          (if (or (= ylen 0) (> yend h)) (return -8))
           (if (< y ymin) (set! y ymin))
           (while (< y yend)
-            (if (and (= stride 0) (= have 0))
-              (progn
-                (field-put! VisResize next st 0 (bit-and y 0xFFFFFFFF))
-                (field-put! VisResize out_row st 0 (bit-and r 0xFFFFFFFF))
-                (field-put! VisResize ylen st 0 (bit-and ylen 0xFFFFFFFF))
-                (return (+ y 1))))
-            (set! have 0)
             (slice-sub row src (* y stride) w3)
             (slice-sub dst ring (+ off (* (urem y km) rb)) rb)
             (if (= (call-leaf ampk_vis_e10_hrow xmin xlen xk row dst s km) 0) (return -8))
             (set! y (+ y 1)))
           (slice-sub dst out (* r rb) rb)
           (if (= (call-leaf ampk_vis_e10_vrow rows taps dst rb (urem ymin km) km ylen) 0) (return -8)))
-        (set! ylen 0)
         (set! r (+ r 1)))
       (return 0))))
 

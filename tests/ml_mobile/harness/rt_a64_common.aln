@@ -5,7 +5,7 @@
   (export
     c-guarded c-guarded-free c-free-guarded c-buf-alloc c-buf-free c-free-bufs c-find-tier c-tier-valid
     c-tier-self-check c-fenv-scratch c-fpcr-get c-fpcr-set
-    c-scale-f32 c-tagged c-slab-new c-slab-free c-open-pkg c-meta32 c-meta32-self-check c-reopen-self-check
+    c-scale-f32 c-slab-new c-slab-free c-open-pkg c-meta32 c-meta32-self-check c-reopen-self-check
     c-xxh-init c-xxh-update c-xxh-final c-prefill c-decode c-reset c-append
     c-logits-hash c-kv-hash hash-buf-hex
     lcg32 hex8 hex64-buf eq-u64-buf eq-u32-span nth-str)
@@ -42,17 +42,24 @@
   (extern-c x-fenv-leave "ampk_fenv_leave" ((saved c-ptr)) -> void)
   (extern-c x-fenv-call "ampk_fenv_call" ((f (c-fn ((ctx c-ptr)) -> i32)) (ctx c-ptr)) -> i32)
 
+  ;; The models and the caller buffers have the 0xb4 top byte of heap pointers on arm64 Android 11 and later, which sets
+  ;; bit 63. AArch64 ignores the byte in an access, so results change only if code takes a pointer for a negative number.
+  (def- heap-tag () -> int (* 180 72057594037927936))
+  (def- tagged ((p int)) -> int (if (= p 0) 0 (+ p (heap-tag))))
+  ;; munmap wants the address without the tag.
+  (def- untagged ((p int)) -> int (if (< p (heap-tag)) p (- p (heap-tag))))
+
   ;; Allocate bytes ending flush against a trailing PROT_NONE guard page.
-  (def c-guarded ((n int)) -> int !ffi (x-guarded n))
+  (def c-guarded ((n int)) -> int !ffi (tagged (x-guarded n)))
   ;; Release a trailing-guard mapping acquired via c-guarded (no-op for NULL).
-  (def c-guarded-free ((p int) (n int)) -> i64 !ffi (if (not (= p 0)) (x-guarded-free p n 0) nil) 0)
+  (def c-guarded-free ((p int) (n int)) -> i64 !ffi (if (not (= p 0)) (x-guarded-free (untagged p) n 0) nil) 0)
   ;; Release every (ptr . bytes) trailing-guard entry in ps (no-op for NULL pointers).
   (def c-free-guarded ((ps (list (pair int i64)))) -> i64 !ffi
     (if (null ps) 0 (progn (c-guarded-free (car (car ps)) (cdr (car ps))) (c-free-guarded (cdr ps)))))
   ;; Allocate n zeroed scratch bytes via rt_io.aln.
-  (def c-buf-alloc ((n i64)) -> int !ffi (x-buf-alloc n))
+  (def c-buf-alloc ((n i64)) -> int !ffi (tagged (x-buf-alloc n)))
   ;; Release a scratch buffer acquired via c-buf-alloc (no-op for NULL).
-  (def c-buf-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-buf-free p n) nil) 0)
+  (def c-buf-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-buf-free (untagged p) n) nil) 0)
   ;; Release every (ptr . bytes) scratch entry in ps (no-op for NULL pointers).
   (def c-free-bufs ((ps (list (pair int i64)))) -> i64 !ffi
     (if (null ps) 0 (progn (c-buf-free (car (car ps)) (cdr (car ps))) (c-free-bufs (cdr ps)))))
@@ -233,13 +240,8 @@
   (def c-slab-free ((own int)) -> i64 !ffi
     (if (= own 0) 0 (progn (slab-unmap own) (c-buf-free own 16))))
 
-  ;; Address p with the top byte 0xb4 of an Android 11 heap pointer. AArch64 ignores that byte, but it sets bit 63, so code
-  ;; that takes a negative address for an error fails. NULL stays NULL.
-  (def c-tagged ((p int)) -> int (if (= p 0) 0 (+ p (* 180 72057594037927936))))
-
-  ;; Give own a fresh mapping and return its first 64 KiB boundary, tagged, or 0 with the old mapping still live. Every
-  ;; address in the model derives from it. New anonymous storage has no declared type (C11 6.5p6), so the validators may
-  ;; store any C object in it.
+  ;; Give own a fresh mapping and return its first 64 KiB boundary, tagged, or 0 with the old mapping still live. New
+  ;; anonymous storage has no declared type (C11 6.5p6), so the validators may store any C object in it.
   (def- slab-remap ((own int)) -> int !ffi
     (let ((map (x-guarded (+ (ffi-read-u64 own 8) 65536))))
       (if (= map 0)
@@ -247,7 +249,7 @@
         (progn
           (slab-unmap own)
           (ffi-write-ptr own 0 map)
-          (let ((end (+ map 65535))) (c-tagged (- end (mod end 65536))))))))
+          (let ((end (+ map 65535))) (tagged (- end (mod end 65536))))))))
 
   ;; Read a bounds-checked 32-bit META field at byte offset key through m->pi.meta.
   (def c-meta32 ((m int) (key i64)) -> i64 !ffi
