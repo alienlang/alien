@@ -385,9 +385,11 @@
         (_ (if ok (settle r (expected kind) (case-thm (Run-lc r)))
              (settle r "INVALID" (cat "audit rejected the proof: " (brief (at res 2) (at res 3)))))))))
 
-  ;; Clone a directory tree with hard links, or with plain copies where `cp -l` is unsupported.
+  ;; Clone a directory tree with hard links, or with plain copies where `cp -l` is unsupported. `-P` keeps the `build`
+  ;; symlink a link: `-l` alone follows it and hard-links the real toolchain, whose new change times make every
+  ;; `alien-run` that compiles meanwhile fail with "kept changing during compilation".
   (def- clone-tree ((src str) (dst str)) -> bool !exec
-    (or (fx= (at (sh/exec-cmd (list "cp" "-R" "-l" "--" src dst) "") 0) 0)
+    (or (fx= (at (sh/exec-cmd (list "cp" "-R" "-P" "-l" "--" src dst) "") 0) 0)
         (and (fx= (at (sh/exec-cmd (list "rm" "-rf" "--" dst) "") 0) 0)
              (fx= (at (sh/exec-cmd (list "cp" "-R" "--" src dst) "") 0) 0))))
 
