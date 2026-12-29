@@ -318,96 +318,9 @@
      (cli/err (cat "ERROR: unsupported syntax '" (car args) "' (use space-separated --gc-size N / --gc-thresh N)")))
     (t (xrt-check-raw-gc-eq (cdr args)))))
 
-;; Parse comma-separated strictly ascending Linux CPU range tokens (e.g. "0,2-3") into inclusive (lo . hi) pairs, or nil on invalid syntax.
-(def- xrt-parse-cpu-range-list ((parts xrt-str-list) (prev-hi i64) (acc (list (pair i64 i64)))) -> (? (list (pair i64 i64)))
-  (if (null parts)
-    (if (null acc) nil (reverse acc))
-    (let* ((seg (s/trim (car parts)))
-           (dash (s/index-of seg "-")))
-      (cond
-        ((fx= (len seg) 0) nil)
-        ((fx< dash 0)
-         (if (s/digits-p seg)
-           (let ((v (string-to-number seg)))
-             (if (and (>= v 0) (<= v 65536) (> v prev-hi))
-               (xrt-parse-cpu-range-list (cdr parts) v (cons (cons v v) acc))
-               nil))
-           nil))
-        (t
-         (let ((lo-s (sub seg 0 dash))
-               (hi-s (sub seg (fx+ dash 1) (len seg))))
-           (if (and (fx> (len lo-s) 0) (fx> (len hi-s) 0) (s/digits-p lo-s) (s/digits-p hi-s))
-             (let ((lo (string-to-number lo-s))
-                   (hi (string-to-number hi-s)))
-               (if (and (>= lo 0) (>= hi lo) (<= hi 65536) (> lo prev-hi))
-                 (xrt-parse-cpu-range-list (cdr parts) hi (cons (cons lo hi) acc))
-                 nil))
-             nil)))))))
-
-;; Sum the number of CPUs covered by a list of inclusive (lo . hi) ranges.
-(def- xrt-sum-cpu-ranges ((rs (list (pair i64 i64))) (acc i64)) -> i64
-  (if (null rs)
-    acc
-    (let ((r (car rs)))
-      (xrt-sum-cpu-ranges (cdr rs) (fx+ acc (fx+ (fx- (cdr r) (car r)) 1))))))
-
-;; Count CPUs in the intersection of two sorted disjoint inclusive (lo . hi) range lists in O(|a| + |b|).
-(def- xrt-intersect-cpu-ranges ((a (list (pair i64 i64))) (b (list (pair i64 i64))) (acc i64)) -> i64
-  (if (or (null a) (null b))
-    acc
-    (let* ((ra (car a))
-           (rb (car b))
-           (alo (car ra))
-           (ahi (cdr ra))
-           (blo (car rb))
-           (bhi (cdr rb))
-           (lo (if (fx> alo blo) alo blo))
-           (hi (if (fx< ahi bhi) ahi bhi))
-           (add (if (fx<= lo hi) (fx+ (fx- hi lo) 1) 0)))
-      (if (fx<= ahi bhi)
-        (xrt-intersect-cpu-ranges (cdr a) b (fx+ acc add))
-        (xrt-intersect-cpu-ranges a (cdr b) (fx+ acc add))))))
-
-;; Extract the trimmed Cpus_allowed_list value from /proc/self/status text, or nil.
-(def- xrt-extract-cpus-allowed ((txt str)) -> (? str)
-  (let* ((key "\nCpus_allowed_list:")
-         (klen (len key))
-         (p0 (if (s/starts-with txt "Cpus_allowed_list:")
-               18
-               (let ((hit (string-find txt key 0)))
-                 (if (fx< hit 0) -1 (fx+ hit klen))))))
-    (if (fx< p0 0)
-      nil
-      (let* ((nl (bytes-find-byte txt p0 10))
-             (end (if (fx< nl 0) (len txt) nl))
-             (val (s/trim (sub txt p0 end))))
-        (if (fx> (len val) 0) val nil)))))
-
-;; Count effective affinity-allowed online CPUs via /proc/self/status Cpus_allowed_list intersected with sysfs online, or -1 if unavailable.
-(def- xrt-detect-affinity-cpus () -> i64 (!fs-ro !try)
-  (let ((rs (xa-try (lambda () -> str (read-file "/proc/self/status")))))
-    (if (not (and (vecp rs) (eq (at rs 0) 'ok)))
-      -1
-      (let ((allowed-s (xrt-extract-cpus-allowed (at rs 1))))
-        (if (null allowed-s)
-          -1
-          (let ((allowed (xrt-parse-cpu-range-list (s/split-char allowed-s ",") -1 nil)))
-            (if (null allowed)
-              -1
-              (let* ((ro (xa-try (lambda () -> str (read-file "/sys/devices/system/cpu/online"))))
-                     (online (if (and (vecp ro) (eq (at ro 0) 'ok))
-                               (let ((ot (s/trim (at ro 1))))
-                                 (if (fx> (len ot) 0)
-                                   (xrt-parse-cpu-range-list (s/split-char ot ",") -1 nil)
-                                   nil))
-                               nil)))
-                (if (not (null online))
-                  (xrt-intersect-cpu-ranges allowed online 0)
-                  (xrt-sum-cpu-ranges allowed 0))))))))))
-
 ;; Auto-detect default parallel job count honoring process CPU affinity (taskset/cpuset) and OMP_* env vars, clamped to 1..8.
 (def- xrt-detect-jobs-with ((has-omp-env bool)) -> i64 (!fs-ro !exec !try)
-  (let* ((fast-n (if has-omp-env -1 (xrt-detect-affinity-cpus)))
+  (let* ((fast-n (if has-omp-env -1 (exp-manifest/xrt-detect-affinity-cpus)))
          (n (if (fx> fast-n 0) fast-n (sh/nproc))))
     (cond
       ((< n 1) 4)
