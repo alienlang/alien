@@ -2,7 +2,7 @@
 ;;; only results that prove their own completeness.
 ;;;
 ;;; A suite makes one Worker per independent group of checks and calls run-pool. Each worker is a command that prints only
-;;; verdict lines ([PASS], [PASS-WITH-SKIPS], [SKIP] or [FAIL] at the start of the line, on either stream) and calls finish
+;;; verdict lines ([PASS], [PASS-WITH-SKIPS], [SKIP] or [FAIL]) or [INFO] diagnostics, on either stream, and calls finish
 ;;; last. run-pool prints all output in submission order and returns (failures . skips).
 ;;;
 ;;; Processes. lib/devtools_mods/proc_group.aln runs every worker in its own session (its own process group where the host
@@ -64,7 +64,10 @@
               (more (if joined args (cdr args)))
               (raw (cond (joined (sub (car args) 7 (len (car args)))) ((null more) "") (t (car more))))
               (n (job-count raw)))
-         (if (null n) (res/Err (bad-jobs "--jobs" raw)) (parse-jobs-loop (cdr more) n fallback rest))))
+         (cond
+           ((and (not joined) (or (null more) (s/starts-with raw "--"))) (res/Err "--jobs: missing value"))
+           ((null n) (res/Err (bad-jobs "--jobs" raw)))
+           (t (parse-jobs-loop (cdr more) n fallback rest)))))
       (t (parse-jobs-loop (cdr args) jobs fallback (cons (car args) rest)))))
 
   ;; How many of n workers run at once, at least 1. Each takes a thread here, so 64 is the most.
@@ -125,7 +128,8 @@
            (all (append (s/split-lines (outcome-out o)) (s/split-lines (outcome-err o))))
            (marks (len (keep all (lambda ((l str)) -> bool (s/contains l (mark))))))
            (body (keep all (lambda ((l str)) -> bool (not (s/contains l (mark))))))
-           (junk (keep body (lambda ((l str)) -> bool (not (verdict-p l)))))
+           (junk (keep body (lambda ((l str)) -> bool (not (or (verdict-p l) (s/starts-with l "[INFO]"))))))
+           (verdicts (keep body verdict-p))
            (f (len (keep body (lambda ((l str)) -> bool (s/starts-with l "[FAIL]")))))
            (k (len (keep body (lambda ((l str)) -> bool (s/starts-with l "[SKIP]")))))
            (hidden (keep body (lambda ((l str)) -> bool (s/contains l "[FAIL]"))))
@@ -136,7 +140,7 @@
                   ((not (fx= marks 1)) "has more than one completion record")
                   ((not (equal (nth 1 words) id)) (cat "has the completion record of another worker: " rec))
                   ((not (equal rec (record id skips fails))) (cat "has a malformed completion record: " rec))
-                  ((fx= (len junk) (len body)) "printed no verdict")
+                  ((null verdicts) "printed no verdict")
                   ((not (fx= skips k)) (cat "reported " (str skips) " skips but printed " (str k) " [SKIP] lines"))
                   ((and (fx= rc 0) (pairp hidden)) (cat "passed but printed a failure: " (car hidden)))
                   ((not (eq (fx= rc 0) (fx= fails 0))) (cat "reported " (str fails) " failures"))

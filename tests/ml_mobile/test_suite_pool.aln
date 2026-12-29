@@ -475,6 +475,8 @@
           (list "record of another worker" (cat ok "; echo '@@mlm-worker-done v skips=0 fails=0'") "has the completion record of another worker")
           (list "no verdict" rec "printed no verdict")
           (list "only other text" (cat "echo all good; " rec) "printed no verdict")
+          (list "only information" (cat "echo '[INFO] diagnostic'; " rec) "printed no verdict")
+          (list "information hiding failure" (cat ok "; echo '[INFO] [FAIL] hidden'; " rec) "passed but printed a failure")
           (list "other text on stdout" (cat ok "; echo all good; " rec) "printed a line that is no verdict: all good")
           (list "other text on stderr" (cat ok "; echo oops >&2; " rec) "printed a line that is no verdict: oops")
           (list "indented verdict" (cat ok "; echo ' [PASS] y'; " rec) "printed a line that is no verdict")
@@ -522,7 +524,7 @@
         (list "failure and skip" "echo '[PASS] x'; echo '[FAIL] y' >&2; echo '  detail of y' >&2; echo '[SKIP] z'; echo '@@mlm-worker-done w skips=1 fails=1'; exit 1"
               "tally fails=1 skips=1")
         (list "two failures" "echo '[FAIL] x'; echo '[FAIL] y'; echo '@@mlm-worker-done w skips=0 fails=2'; exit 1" "tally fails=2 skips=0")
-        (list "all verdicts" "echo '[PASS] x'; echo '[PASS-WITH-SKIPS] y' >&2; echo '[SKIP] z' >&2; echo '@@mlm-worker-done w skips=1 fails=0'"
+        (list "all verdicts" "echo '[INFO] stdout diagnostic'; echo '[INFO] stderr diagnostic' >&2; echo '[PASS] x'; echo '[PASS-WITH-SKIPS] y' >&2; echo '[SKIP] z' >&2; echo '@@mlm-worker-done w skips=1 fails=0'"
               "tally fails=0 skips=1")))
 
 ;; Run the pool of one table row and return the exit status.
@@ -564,11 +566,12 @@
           (vec "0" (list "--jobs" "2") 0 "jobs 2 rest ()") (vec "junk" (list "--jobs=2" "x") 0 "jobs 2 rest (x)")
           (vec nil (list "--fast" "--jobs" "2" "--jobs" "7" "dir") 0 "jobs 7 rest (--fast dir)") (vec nil (list "--jobs" "9999") 0 "jobs 9999 rest ()")
           (vec nil (list "a" "--jobs" "2" "--" "--jobs" "x" "--" "b") 0 "jobs 2 rest (a -- --jobs x -- b)") (vec "5" (list "--" "--jobs=2") 0 "jobs 5 rest (-- --jobs=2)")
-          (vec nil (list "--jobs" "--" "2") 2 (bad "--jobs" "--"))
+          (vec nil (list "--jobs" "--" "2") 2 "--jobs: missing value")
+          (vec nil (list "--jobs" "--jobs" "2") 2 "--jobs: missing value")
           (vec "5" (list "--jobs" "0") 2 (bad "--jobs" "0")) (vec "5" (list "--jobs" "0" "--jobs" "2") 2 (bad "--jobs" "0"))
           (vec "5" (list "--jobs" "2" "--jobs" "-1") 2 (bad "--jobs" "-1")) (vec nil (list "--jobs" "x4") 2 (bad "--jobs" "x4"))
           (vec nil (list "--jobs" "4x") 2 (bad "--jobs" "4x")) (vec nil (list "--jobs" "+4") 2 (bad "--jobs" "+4"))
-          (vec nil (list "--jobs" "") 2 (bad "--jobs" "")) (vec nil (list "--jobs=") 2 (bad "--jobs" "")) (vec nil (list "--jobs") 2 (bad "--jobs" ""))
+          (vec nil (list "--jobs" "") 2 (bad "--jobs" "")) (vec nil (list "--jobs=") 2 (bad "--jobs" "")) (vec nil (list "--jobs") 2 "--jobs: missing value")
           (vec nil (list "--jobs" " 4") 2 (bad "--jobs" " 4")) (vec nil (list "--jobs" "4 ") 2 (bad "--jobs" "4 "))
           (vec nil (list "--jobs" "4\n") 2 (bad "--jobs" "4\n")) (vec nil (list "--jobs" "04") 2 (bad "--jobs" "04"))
           (vec nil (list "--jobs" "10000") 2 (bad "--jobs" "10000"))

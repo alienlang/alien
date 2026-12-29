@@ -13,6 +13,8 @@
 (import ml_mobile.ref_numerics :as rn)
 (import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
+(import common.mlm_suite_pool :as pool)
+(import result :as res)
 (import sh :as sh)
 (import sjson :as sj)
 (import str :as s)
@@ -410,13 +412,16 @@
          (cpu (and (fx> c0 0) (fx> c1 c0) (fx> c2 c1)))
          (t2k (if cpu (fx- c1 c0) (fx- w1 w0))) (t32k (if cpu (fx- c2 c1) (fx- w2 w1)))
          (info (cat label " gaps, trial " (str trial) ": " (str t2k) " -> " (str t32k) (if cpu " ns CPU" " ns wall"))))
+    (print-err (cat "[INFO] planner timing: " info))
     (cond
       ((not large) (print-err (cat "[FAIL] scaled overlap region or offsets: " label)) (cons 1 0))
       ((and (not cpu) (or (fx<= w0 0) (fx<= t2k 0) (fx<= t32k 0)))
        (print (cat "[SKIP] no usable planner clock: " label)) (cons 0 1))
       ((and (fx<= t32k 1500000000) (<= t32k (* 80 (if (fx< t2k 1000000) 1000000 t2k))))
-       (print (cat "[PASS] " info)) (cons 0 0))
-      ((fx< trial 3) (print (cat "[RETRY] " info)) (gap-scale persistent (fx+ trial 1)))
+       (print (cat "[PASS] " label " gaps: exact layouts, 1500 ms limit and 80x growth bound")) (cons 0 0))
+      ((fx< trial 3)
+       (print-err (cat "[INFO] planner timing: retrying " label " after trial " (str trial)))
+       (gap-scale persistent (fx+ trial 1)))
       (t (print-err (cat "[FAIL] overlap planner exceeded 1500 ms or 80x growth: " info)) (cons 1 0)))))
 
 ;; Pin exact layouts and MEMPLAN bytes, then guard both overlap paths against quadratic suffix shifts.
@@ -1447,10 +1452,39 @@
       (t (print "[PASS] K-quant A8_256 (276 B) pack, 97-layer mixed-rep group planning, 8000-KV tail-rec merge sort, and out-dir refusal")
          0))))
 
-;; Run a case in its own process. Publish the encoded counts only after the case completes.
-(def- run-case ((id str) (dir str) (inputs (list str))) -> i64 (!io !fs !fs-ro !exec)
+;; Preserve child diagnostics and verdicts on their original streams, counting only explicit skips.
+(def- report-size-lines ((lines (list str)) (err bool) (skips i64)) -> i64 !io
+  (if (null lines) skips
+    (let ((line (car lines)))
+      (if err (print-err line) (print line))
+      (report-size-lines (cdr lines) err (fx+ skips (if (s/starts-with line "[SKIP]") 1 0))))))
+
+;; A successful child must end stdout with a known suite summary, not a per-target pass or information line.
+(def- size-summary-p ((out str)) -> bool
+  (let* ((lines (s/split-lines (s/trim-right out)))
+         (summary (if (null lines) "" (car (reverse lines)))))
+    (or (s/starts-with summary "[PASS] size_report_par:")
+        (s/starts-with summary "[PASS-WITH-SKIPS] size_report_par:")
+        (s/starts-with summary "[PASS] size_report:")
+        (s/starts-with summary "[PASS-WITH-SKIPS] size_report:"))))
+
+;; Run a case in its own process. Publish the canonical completion record only after all checks return.
+(def- run-case ((id str) (dir str) (inputs (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((result
           (cond
+            ((and (equal id "checks") (null inputs))
+             (let* ((gaps (test-planner-gaps))
+                    (fails (fx+ (car gaps) (fx+ (test-planner-numerics)
+                             (fx+ (test-models-json) (fx+ (test-stream-xxh64) (test-gguf-negatives)))))))
+               (fx+ fails (fx* (tc/skip-mark) (cdr gaps)))))
+            ((and (equal id "size-report") (null inputs))
+             (let* ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" (input-of "size-report-par")) ""))
+                    (ok (and (fx= (at r 0) 0) (size-summary-p (at r 1))))
+                    (skips (report-size-lines (s/split-lines (at r 2)) t
+                             (report-size-lines (s/split-lines (at r 1)) nil 0))))
+               (if ok (fx* (tc/skip-mark) skips)
+                 (progn (print-err (cat "[FAIL] size_report: missing completion summary or subprocess exited " (str (at r 0))))
+                        (fx+ 1 (fx* (tc/skip-mark) skips))))))
             ((and (equal id "sparse") (null inputs))
              (test-large-sparse-stream dir))
             ((and (equal id "deep-plan") (fx= (len inputs) 1))
@@ -1459,115 +1493,107 @@
              (let ((r (test-e2e-native dir (nth 0 inputs) (nth 1 inputs) (nth 2 inputs) (nth 3 inputs) (nth 4 inputs))))
                (fx+ (car r) (fx* (tc/skip-mark) (cdr r)))))
             (t (error "invalid packer worker arguments")))))
-    (write-file (cat dir "/result") (str result))
-    0))
+    (pool/finish id (tc/skips-of result) (tc/fails-of result))))
 
-;; Allocate private case scratch and preserve the caller's working directory for repository inputs.
-(def- case-spec ((root str) (id str) (inputs (list str))) -> (vec any) (!io !fs !fs-ro)
-  (let* ((dir (cat root "/" id))
-         (argv (if (equal id "size-report")
-                   (list "build/alien-run" "--lib-dir" "lib" (input-of "size-report-par"))
-                   (append (list (car (sys-argv)) "--case" id dir) inputs))))
-    (if (not (sh/mkdir-p dir)) (error (cat "packer scratch: " dir)) nil)
-    (vec dir argv (list (cons "TMPDIR" dir)) nil 900)))
+;; The canonical pool owns each worker's scratch, deadline, budget and ordered result validation.
+(def- case-spec ((exe str) (root str) (id str) (inputs (list str))) -> pool/Worker
+  (pool/make-worker id id
+    (append (list exe "--case" id (pool/worker-dir root id)) inputs) 900000))
 
-;; Replay logs in case order and reject missing completion records or a failed child.
-(def- case-result ((r (vec any))) -> i64 (!io !fs-ro !try)
-  (let* ((dir (at r 0))
-         (id (sh/basename dir))
-         (out (s/trim-right (at r 2)))
-         (err (s/trim-right (at r 3)))
-         (raw (sh/read-file-or (cat dir "/result") ""))
-         (result
-           (if (equal id "size-report")
-             (let ((summary (car (reverse (s/split-lines out)))))
-               (if (and (stringp summary)
-                        (or (s/starts-with summary "[PASS] size_report_par:")
-                            (s/starts-with summary "[PASS] size_report:")
-                            (s/starts-with summary "[PASS-WITH-SKIPS] size_report:")))
-                 (if (s/contains out "[SKIP]") (tc/skip-mark) 0)
-                 nil))
-             (s/parse-int-strict raw))))
-    (if (not (equal out "")) (print out) nil)
-    (if (not (equal err "")) (print-err err) nil)
-    (if (and (fx= (at r 1) 0) (not (null result)) (fx>= result 0))
-      result
-      (progn (print-err (cat "[FAIL] packer " id ": child failed or did not report (rc=" (str (at r 1)) ")")) 1))))
-
-;; Sum case counts while replaying the results in submission order.
-(def- case-results ((rs (list (vec any))) (total i64)) -> i64 (!io !fs-ro !try)
-  (if (null rs) total
-    (case-results (cdr rs) (fx+ total (case-result (car rs))))))
-
-;; Direct invocations may override the width supplied by make.
-(def- case-jobs ((args (list str))) -> i64 !exec
+;; The shared parser permits repeated overrides; these suite CLIs deliberately accept only one.
+(def- repeated-jobs ((args (list str)) (seen bool)) -> bool
   (cond
-    ((null args) (or (s/parse-pos-int (sh/getenv-or "MLM_TEST_JOBS" "")) 4))
-    ((equal (car args) "--jobs")
-     (or (and (pairp (cdr args)) (s/parse-pos-int (cadr args))) (error "packer --jobs needs a positive integer")))
-    (t (case-jobs (cdr args)))))
+    ((or (null args) (equal (car args) "--")) nil)
+    ((or (equal (car args) "--jobs") (s/starts-with (car args) "--jobs="))
+     (or seen (repeated-jobs (cdr args) t)))
+    (t (repeated-jobs (cdr args) seen))))
 
-;; Entry point.
-(def- run-cli ((jobs i64)) -> i64 (!io !fs !fs-ro !exec !try !actors)
-  (let* ((gaps (test-planner-gaps))
-         (f1 (fx+ (test-planner-numerics) (car gaps)))
-         (f2 (test-models-json))
-         (f2b (test-stream-xxh64))
-         (f3 (test-gguf-negatives))
-         (dir (sh/mktemp-dir "mlm-packer")))
-    (if (null dir)
-      (progn (print-err "[FAIL] packer: mktemp-dir failed") 1)
-      (let* ((gguf (build-real-llama3-gguf nil nil))
-             (gguf-f32 (build-real-llama3-gguf nil t))
-             (gpath (cat dir "/llama3_real.gguf"))
-             (_ (write-file gpath gguf))
-             (hdr-r (gs/gguf-parse-header gguf))
-             (hdr-f32 (gs/gguf-parse-header gguf-f32))
-             (fetch (lambda ((off i64) (n i64)) -> str (sub gguf off (fx+ off n))))
-             (fetch-f32 (lambda ((off i64) (n i64)) -> str (sub gguf-f32 off (fx+ off n))))
-             (pk0 (pack-parsed hdr-r fetch nil 80))
-             (pk1 (pack-parsed hdr-r fetch t 80))
-             (pk-f32 (pack-parsed hdr-f32 fetch-f32 nil 80))
-             (p0 (cat dir "/llama3_l0.ampk"))
-             (p1 (cat dir "/llama3_l1.ampk"))
-             (p1-stream (cat dir "/llama3_l1_stream.ampk"))
-             (p-long (cat dir "/llama3_1040.ampk"))
-             (st-r (pio/pack-gguf-file gpath p1-stream t 1 8 2 80))
-             (st-long (pio/pack-gguf-file gpath p-long t 1 64 2 1040))
-             (stream-bytes (if (and (car st-r) (sh/file-p p1-stream)) (read-file p1-stream) ""))
-             (f-pk (cond
-                     ((or (not (car pk0)) (not (car pk1)))
-                      (print-err (cat "[FAIL] pack-gguf-llama: " (cat (cdr pk0) (cat " / " (cdr pk1))))) 1)
-                     ((not (car pk-f32))
-                      (print-err (cat "[FAIL] mixed-F32 (incl. attn_output) pack-gguf-llama: " (cdr pk-f32))) 1)
-                     ((or (not (car st-r)) (not (car st-long)))
-                      (print-err (cat "[FAIL] fd-pread streaming pack-gguf-file: " (cat (cdr st-r) (cat " / " (cdr st-long))))) 1)
-                     ((not (equal stream-bytes (cdr pk1)))
-                      (print-err "[FAIL] fd-pread pack-gguf-file output != in-memory pack-gguf-llama bytes") 1)
-                     ((not (check-packed-slab-reuse (cdr pk1)))
-                      (print-err "[FAIL] packed 2-layer Llama static slab did not reuse transient buffers") 1)
-                     (t (write-file p0 (cdr pk0))
-                        (write-file p1 (cdr pk1))
-                        (print (cat "[PASS] real-layout Llama 3.2 pack + fd-pread stream: split gate+up, tied embd, rope_freqs, GPT-2 BPE+specials, BF16+F16 norms, F32-qkv+o valid, slab reuse verified, fd-pread stream == in-memory byte-for-byte ("
-                                    (cat (str (len (cdr pk1))) " B)")))
-                        0)))
-             (f-w2p (test-w2-pack-negatives dir))
-             (specs (append
-                      (list (case-spec dir "sparse" nil) (case-spec dir "deep-plan" (list gpath)))
-                      (if (fx= f-pk 0)
-                        (list (case-spec dir "native" (list gpath p0 p1-stream p-long (cat dir "/deconly.ampk"))))
-                        nil)
-                      (list (case-spec dir "size-report" nil))))
-             (cases (case-results (sh/run-parallel jobs specs) 0))
-             (fails (fx+ (tc/fails-of cases) (fx+ (fx+ f1 f2) (fx+ (fx+ f2b f3) (fx+ f-pk f-w2p)))))
-             (skips (fx+ (cdr gaps) (tc/skips-of cases))))
-        (sh/rm-rf dir)
-        (cond
-          ((fx> fails 0)
-           (print-err (cat "[FAIL] packer: " (cat (str fails) " failure(s)"))) 1)
-          ((fx> skips 0)
-           (print (cat "[PASS-WITH-SKIPS] packer: every executed check passed (" (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
-          (t (print "[PASS] packer: all checks passed") 0))))))
+;; Accept one optional tier and scratch directory after the pool has removed the job argument.
+(def- suite-dir ((args (list str)) (tier bool) (dir (? str))) -> (vec any)
+  (cond
+    ((null args) (vec t (or dir "")))
+    ((or (equal (car args) "--fast") (equal (car args) "--full"))
+     (if tier (vec nil "") (suite-dir (cdr args) t dir)))
+    ((or dir (equal (car args) "") (s/starts-with (car args) "-")) (vec nil ""))
+    (t (suite-dir (cdr args) tier (car args)))))
+
+;; Invalid or repeated jobs exit 2 before any scratch allocation, even when a scratch path is supplied.
+(def- parse-cli ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (match (pool/parse-jobs args 4)
+    ((res/Err e) (usage e))
+    ((res/Ok p)
+     (if (repeated-jobs args nil) (usage "repeated --jobs")
+       (let ((d (suite-dir (cdr p) nil nil)))
+         (if (at d 0) (if (abi/layouts-ok-p "") (run-cli (car p) (at d 1)) 1) (usage "invalid arguments")))))))
+
+;; Keep the diagnostic and command syntax together for every argument rejection.
+(def- usage ((why str)) -> i64 !io
+  (print-err (cat "test_packer_rt: " why))
+  (print-err "usage: test_packer_rt.aln [--fast|--full] [--jobs N] [SCRATCH_DIR]")
+  2)
+
+;; Own fixture scratch through the exception-safe shared temporary-directory adapter.
+(def- run-cli ((jobs i64) (scratch str)) -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let ((base (if (equal scratch "") "" (sh/abs-path scratch))))
+    (if (equal base "") nil (sh/mkdir-p base))
+    (sh/with-temp-dir-in base "mlm-packer" (lambda ((dir str)) (run-in-dir jobs dir)))))
+
+;; Prepare read-only fixtures before starting the independent worker groups.
+(def- run-in-dir ((jobs i64) (dir str)) -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (if (null dir)
+    (progn (print-err "[FAIL] packer: mktemp-dir failed") 1)
+    (let* ((gguf (build-real-llama3-gguf nil nil))
+           (gguf-f32 (build-real-llama3-gguf nil t))
+           (gpath (cat dir "/llama3_real.gguf"))
+           (_ (write-file gpath gguf))
+           (hdr-r (gs/gguf-parse-header gguf))
+           (hdr-f32 (gs/gguf-parse-header gguf-f32))
+           (fetch (lambda ((off i64) (n i64)) -> str (sub gguf off (fx+ off n))))
+           (fetch-f32 (lambda ((off i64) (n i64)) -> str (sub gguf-f32 off (fx+ off n))))
+           (pk0 (pack-parsed hdr-r fetch nil 80))
+           (pk1 (pack-parsed hdr-r fetch t 80))
+           (pk-f32 (pack-parsed hdr-f32 fetch-f32 nil 80))
+           (p0 (cat dir "/llama3_l0.ampk"))
+           (p1 (cat dir "/llama3_l1.ampk"))
+           (p1-stream (cat dir "/llama3_l1_stream.ampk"))
+           (p-long (cat dir "/llama3_1040.ampk"))
+           (st-r (pio/pack-gguf-file gpath p1-stream t 1 8 2 80))
+           (st-long (pio/pack-gguf-file gpath p-long t 1 64 2 1040))
+           (stream-bytes (if (and (car st-r) (sh/file-p p1-stream)) (read-file p1-stream) ""))
+           (f-pk (cond
+                   ((or (not (car pk0)) (not (car pk1)))
+                    (print-err (cat "[FAIL] pack-gguf-llama: " (cat (cdr pk0) (cat " / " (cdr pk1))))) 1)
+                   ((not (car pk-f32))
+                    (print-err (cat "[FAIL] mixed-F32 (incl. attn_output) pack-gguf-llama: " (cdr pk-f32))) 1)
+                   ((or (not (car st-r)) (not (car st-long)))
+                    (print-err (cat "[FAIL] fd-pread streaming pack-gguf-file: " (cat (cdr st-r) (cat " / " (cdr st-long))))) 1)
+                   ((not (equal stream-bytes (cdr pk1)))
+                    (print-err "[FAIL] fd-pread pack-gguf-file output != in-memory pack-gguf-llama bytes") 1)
+                   ((not (check-packed-slab-reuse (cdr pk1)))
+                    (print-err "[FAIL] packed 2-layer Llama static slab did not reuse transient buffers") 1)
+                   (t (write-file p0 (cdr pk0))
+                      (write-file p1 (cdr pk1))
+                      (print (cat "[PASS] real-layout Llama 3.2 pack + fd-pread stream: split gate+up, tied embd, rope_freqs, GPT-2 BPE+specials, BF16+F16 norms, F32-qkv+o valid, slab reuse verified, fd-pread stream == in-memory byte-for-byte ("
+                                  (cat (str (len (cdr pk1))) " B)")))
+                      0)))
+           (f-w2p (test-w2-pack-negatives dir))
+           (exe (car (sys-argv)))
+           (cases (pool/run-pool "packer" dir jobs (pool/max-deadline-ms) (pool/default-grace-ms)
+                    (lambda ((root str)) -> (list pool/Worker)
+                      (append
+                        (list (case-spec exe root "checks" nil) (case-spec exe root "sparse" nil)
+                              (case-spec exe root "deep-plan" (list gpath)))
+                        (if (fx= f-pk 0)
+                          (list (case-spec exe root "native" (list gpath p0 p1-stream p-long (cat dir "/deconly.ampk")))) nil)
+                        (list (case-spec exe root "size-report" nil))))))
+           (fails (fx+ (car cases) (fx+ f-pk f-w2p)))
+           (skips (cdr cases)))
+      (cond
+        ((fx> fails 0)
+         (print-err (cat "[FAIL] packer: " (cat (str fails) " failure(s)"))) 1)
+        ((fx> skips 0)
+         (print (cat "[PASS-WITH-SKIPS] packer: every executed check passed (" (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
+        (t (print "[PASS] packer: all checks passed") 0)))))
 
 ;; Refuse to run with a harness literal that differs from the headers.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
@@ -1575,5 +1601,4 @@
     (cond
       ((and (pairp args) (equal (car args) "--case") (fx>= (len args) 3))
        (run-case (cadr args) (nth 2 args) (cdr (cdr (cdr args)))))
-      ((abi/layouts-ok-p "") (run-cli (case-jobs args)))
-      (t 1))))
+      (t (parse-cli args)))))
