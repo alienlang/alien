@@ -1,0 +1,805 @@
+;;; Pure-Alien Linux ABI tests, auto-discovered by tests/ml/run_ml_tests.aln.
+;;; ALIEN_NO_SIMD=1 selects the scalar token; ALIEN_V128_ELEM_BENCH=1 times both.
+;;; ALIEN_V128_ELEM_FAULTS=0 runs the accuracy and boundary suite without replay.
+;;; ALIEN_V128_ELEM_TBI=1 runs synthetic AArch64 tagged-address validation only.
+
+(import ml.math_pure :as mp)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((p c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-sysconf "sysconf" ((key i32)) -> i64)
+(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-exit "_exit" ((rc i32)) -> void)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (limits c-ptr)) -> i32)
+(extern-c c-feenable "feenableexcept" ((mask i32)) -> i32)
+(extern-c c-feclear "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-fetest "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-getenv "getenv" ((key c-str)) -> c-ptr)
+
+(struct Api (handle i64) (init i64) (has i64) (overlap i64) (binary i64) (unary i64) (rms i64))
+(struct Buffers (x i64) (r i64) (h i64) (y i64) (w i64))
+
+;; Fail at the exact numerical or ABI assertion, including in a mutation child.
+(def- must! ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "test_simd_v128_elem: " label))))
+
+;; Resolve all six exports; no linked helper can stand in for a missing symbol.
+(def- sym ((h i64) (name str)) -> i64 !ffi
+  (let ((f (c-dlsym h name))) (must! (not (= f 0)) (cat "missing symbol " name)) f))
+
+;; Load one verified object through its actual C ABI.
+(def- open! ((path str)) -> Api !ffi
+  (let ((h (c-dlopen path 2)))
+    (must! (not (= h 0)) (cat "dlopen " path))
+    (make-api h (sym h "v128_elem_init") (sym h "v128_elem_has_simd") (sym h "v128_elem_check_overlap")
+              (sym h "v128_binary_f32") (sym h "v128_unary_f32") (sym h "v128_fused_add_rmsnorm_f32"))))
+
+;; Require caller-owned tokens, including interleaved on/off and invalid tokens.
+(def- token ((a Api) (off bool)) -> i64 !ffi
+  (let* ((init (api-init a)) (has (api-has a))
+         (on (call-c-fn (c-fn (i64) -> i64) init 0))
+         (no (call-c-fn (c-fn (i64) -> i64) init 1)))
+    (must! (and (fx= on 1) (fx= no 0) (fx= (call-c-fn (c-fn (i64) -> i64) init -7) 0)
+                (fx= (call-c-fn (c-fn (i64) -> i64) has no) 0)
+                (fx= (call-c-fn (c-fn (i64) -> i64) has on) 1)
+                (fx= (call-c-fn (c-fn (i64) -> i64) has 2) 0)) "dispatch token")
+    (if off no on)))
+
+;; Invoke binary, unary and fused kernels with the exact native argument types.
+(def- binary! ((a Api) (simd i64) (op i64) (y int) (x int) (r int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr i64 i64) -> i64) (api-binary a) op y x r n simd))
+
+;; p0 and p1 narrow to f32 at the FFI boundary.
+(def- unary! ((a Api) (simd i64) (op i64) (y int) (x int) (n i64) (p0 f64) (p1 f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr c-ptr i64 f32 f32 i64) -> i64) (api-unary a) op y x n p0 p1 simd))
+
+;; Full row count and width are declared independently of buffer locations.
+(def- rms! ((a Api) (simd i64) (rows i64) (n i64) (h int) (y int) (x int) (r int) (w int) (eps f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr f64 i64) -> i64) (api-rms a) rows n h y x r w eps simd))
+
+;; Unsigned endpoints must not be truncated to signed fixnums.
+(def- overlaps ((a Api) (x int) (xn i64) (y int) (yn i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 i64 u64 i64) -> i64) (api-overlap a) x xn y yn))
+
+;; Allocate exact spans and initialize every byte, including empty-call sentinels.
+(def- buf ((bytes i64)) -> i64 !ffi
+  (let* ((n (if (fx> bytes 0) bytes 4)) (p (c-malloc n)))
+    (must! (not (= p 0)) "malloc") (ffi-memset p 0 n) p))
+
+;; Release exactly the owned allocations, not any interior pointers or aliases.
+(def- free-all! ((ps (list i64))) -> i64 !ffi
+  (if (null ps) 0 (progn (c-free (car ps)) (free-all! (cdr ps)))))
+
+;; Read f32 bits without quieting or converting an sNaN.
+(def- bits ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+
+;; Initialize exact raw IEEE values independent of the FFI float conversion.
+(def- put-bits! ((p i64) (i i64) (v i64)) -> i64 !ffi
+  (let ((off (fx* i 4)))
+    (ffi-write-u16 p off (fxand v 65535))
+    (ffi-write-u16 p (fx+ off 2) (fxshr v 16)) 0))
+
+;; Widen a live f32 for reference arithmetic.
+(def- getf ((p i64) (i i64)) -> f64 !ffi (f32-bits->f64 (bits p i)))
+
+;; Narrow reference fixtures explicitly once.
+(def- putf! ((p i64) (i i64) (v f64)) -> i64 !ffi (put-bits! p i (f64->f32-bits v)))
+
+;; Raw bit classifications avoid converting sNaNs in the test oracle.
+(def- nan? ((v i64)) -> bool (fx> (fxand v 2147483647) 2139095040))
+
+;; Arithmetic NaN payloads are architecture-dependent, but must be quiet.
+(def- qnan? ((v i64)) -> bool (and (nan? v) (not (fx= (fxand v 4194304) 0))))
+
+;; Positive magnitude, retaining NaN so the bounds below fail closed.
+(def- absf ((v f64)) -> f64 (if (f64< v 0.0) (f64- 0.0 v) v))
+
+;; Independent IEEE min/max oracle: float comparison, explicit zero ties.
+(def- select-bits ((op i64) (a i64) (b i64)) -> i64
+  (if (or (nan? a) (nan? b)) 2143289344
+    (let ((x (f32-bits->f64 a)) (y (f32-bits->f64 b)))
+      (cond ((f64= x y) (if (fx= op 4) (fxor a b) (fxand a b)))
+            ((if (fx= op 4) (f64< x y) (f64> x y)) a)
+            (t b)))))
+
+;; Arithmetic oracle widens each finite input before rounding the result once.
+(def- binary-ref ((op i64) (a i64) (b i64)) -> i64
+  (cond ((fx>= op 4) (select-bits op a b))
+        ((or (nan? a) (nan? b)) 2143289344)
+        (t (let ((x (f32-bits->f64 a)) (y (f32-bits->f64 b)))
+             (f64->f32-bits (cond ((fx= op 0) (f64+ x y)) ((fx= op 1) (f64- x y))
+                                  ((fx= op 2) (f64* x y)) (t (f64/ x y))))))))
+
+;; Bit-exact discrete operations and independent lib/ml f64 transcendentals.
+(def- unary-ref ((op i64) (b i64) (lo f64) (hi f64)) -> i64
+  (cond ((fx= op 0) (fxand b 2147483647))
+        ((fx= op 1) (fxxor b 2147483648))
+        ((nan? b) 2143289344)
+        ((fx= op 2) (if (fx>= b 2147483648) 0 b))
+        ((fx= op 3) (if (fx>= b 2147483648) (f64->f32-bits (f64* lo (f32-bits->f64 b))) b))
+        ((fx= op 4) (select-bits 4 (select-bits 5 b (f64->f32-bits lo)) (f64->f32-bits hi)))
+        ((fx= op 5) (f64->f32-bits (mp/sigmoid (f32-bits->f64 b))))
+        (t (f64->f32-bits (mp/tanh (f32-bits->f64 b))))))
+
+;; All elements are compared; only the arithmetic NaN payload is relaxed.
+(def- check-bin! ((op i64) (d i64) (a i64) (b i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let ((want (binary-ref op (bits a i) (bits b i))) (got (bits d i)))
+      (if (if (and (fx< op 4) (nan? want)) (qnan? got) (fx= got want))
+        (check-bin! op d a b (fx+ i 1) n)
+        (must! nil (cat "numerical binary op=" (str op) " n=" (str n) " i=" (str i) " want/got=" (str (list want got))))))))
+
+;; Require exact special endpoints and dense absolute accuracy. For the deep
+;; sigmoid tail, exact zero and within-one-bit subnormals have separate checks.
+(def- activation-ok? ((op i64) (b i64) (want i64) (got i64)) -> bool
+  (let ((ab (fxand b 2147483647)))
+    (cond ((or (nan? b) (fx= ab 2139095040) (fx= ab 0) (and (fx= op 6) (fx< ab 964689920))) (fx= want got))
+          ((or (nan? got) (fx>= (fxand got 2147483647) 2139095040)) nil)
+          ((and (fx= op 5) (fx= want 0)) (fx= got 0))
+          ((and (fx= op 5) (fx< want 8388608))
+           (and (fx> got 0) (fx<= (fx- got want) 1) (fx<= (fx- want got) 1)))
+          (t (let* ((x (f32-bits->f64 got)) (y (f32-bits->f64 want)) (err (absf (f64- x y))))
+               (if (and (fx= op 5) (f64< y 1.0e-4)) (f64< err (f64* y 2.0e-6)) (f64< err 6.0e-7)))))))
+
+;; Check exact unary bits, except for a selected invalid leaky product and
+;; the stated numerical tolerances for sigmoid/tanh.
+(def- check-un! ((op i64) (d i64) (x i64) (i i64) (n i64) (lo f64) (hi f64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let* ((b (bits x i)) (want (unary-ref op b lo hi)) (got (bits d i))
+           (ok (cond ((fx>= op 5) (activation-ok? op b want got))
+                     ((and (fx= op 3) (not (nan? b)) (nan? want)) (qnan? got))
+                     (t (fx= got want)))))
+      (if ok (check-un! op d x (fx+ i 1) n lo hi)
+        (must! nil (cat "numerical unary op=" (str op) " n=" (str n) " i=" (str i) " want/got=" (str (list want got))))))))
+
+;; Nonsymmetric and nonzero finite fixture; optional exact IEEE sweeps below.
+(def- fill! ((p i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let ((mag (f64/ (f64 (fx+ 1 (fxmod (fx+ (fx* i 7919) (fx* seed 371)) 4093))) 137.0)))
+      (putf! p i (if (fx= (fxand (fx+ i seed) 1) 0) mag (f64- 0.0 mag)))
+      (fill! p (fx+ i 1) n seed))))
+
+;; All operation IDs, writing disjoint and both permitted exact binary aliases.
+(def- elem-ops! ((a Api) (simd i64) (n i64) (x i64) (r i64) (d i64) (op i64) (alias bool)) -> i64 !ffi
+  (if (fx= op 7) 0
+    (let ((by (fx* n 4)) (lo (if (fx= op 3) 0.125 -1.0)))
+      (if (fx< op 6)
+        (progn
+          (ffi-memset d 255 by)
+          (must! (fx= (binary! a simd op d x r n) 0) "valid binary status")
+          (check-bin! op d x r 0 n)
+          (if alias
+            (progn (ffi-memcpy d x by)
+                   (must! (fx= (binary! a simd op d d r n) 0) "binary lhs inplace") (check-bin! op d x r 0 n)
+                   (ffi-memcpy d r by)
+                   (must! (fx= (binary! a simd op d x d n) 0) "binary rhs inplace") (check-bin! op d x r 0 n)) 0)) 0)
+      (ffi-memset d 255 by)
+      (must! (fx= (unary! a simd op d x n lo 1.0) 0) "valid unary status")
+      (check-un! op d x 0 n lo 1.0)
+      (if alias (progn (ffi-memcpy d x by)
+                       (must! (fx= (unary! a simd op d d n lo 1.0) 0) "unary inplace")
+                       (check-un! op d x 0 n lo 1.0)) 0)
+      (elem-ops! a simd n x r d (fx+ op 1) alias))))
+
+;; Independent reference for the sum of squares of *rounded* residual adds.
+(def- rms-sum ((x i64) (r i64) (i i64) (end i64) (sum f64)) -> f64 !ffi
+  (if (fx= i end) sum
+    (let ((h (f32-bits->f64 (binary-ref 0 (bits x i) (bits r i)))))
+      (rms-sum x r (fx+ i 1) end (f64+ sum (f64* h h))))))
+
+;; RMS normal error is relative, not absolute; exact zero signs and nonfinite
+;; results are checked separately. Allow one minimum subnormal of rounding slack.
+(def- rms-ok? ((want i64) (got i64)) -> bool
+  (cond ((nan? want) (qnan? got))
+        ((or (fx= (fxand want 2147483647) 0) (fx= (fxand want 2147483647) 2139095040)) (fx= want got))
+        ((fx>= (fxand got 2147483647) 2139095040) nil)
+        (t (let ((x (f32-bits->f64 want)) (y (f32-bits->f64 got)))
+             (f64< (absf (f64- x y)) (f64+ (f64* (absf x) 5.0e-6) 2.802596928649634e-45))))))
+
+;; Check both user-visible outputs at every lane, with the original inputs.
+(def- rms-row! ((b Buffers) (x i64) (r i64) (w i64) (n i64) (o i64) (i i64) (scale f64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let* ((j (fx+ o i)) (hb (binary-ref 0 (bits x j) (bits r j))) (gh (bits (buffers-h b) j))
+           (want (f64->f32-bits (f64* (f64* (f32-bits->f64 hb) scale) (getf w i))))
+           (got (bits (buffers-y b) j)))
+      (if (and (if (nan? hb) (qnan? gh) (fx= hb gh)) (rms-ok? want got))
+        (rms-row! b x r w n o (fx+ i 1) scale)
+        (must! nil (cat "numerical RMS n=" (str n) " i=" (str j) " h/want h/y/want y=" (str (list gh hb got want))))))))
+
+;; Recompute the reference for each row against the unchanged inputs.
+(def- rms-check! ((b Buffers) (x i64) (r i64) (w i64) (row i64) (rows i64) (n i64) (eps f64)) -> i64 !ffi
+  (if (or (fx= n 0) (fx= row rows)) 0
+    (let* ((o (fx* row n)) (sum (rms-sum x r o (fx+ o n) 0.0))
+           (scale (f64/ 1.0 (f64sqrt (f64+ (f64/ sum (f64 n)) eps)))))
+      (rms-row! b x r w n o 0 scale)
+      (rms-check! b x r w (fx+ row 1) rows n eps))))
+
+;; Poison both outputs before invoking an ordinary fused call and checking all.
+(def- rms-case! ((a Api) (simd i64) (b Buffers) (rows i64) (n i64) (eps f64)) -> i64 !ffi
+  (let ((x (buffers-x b)) (r (buffers-r b)) (w (buffers-w b)) (h (buffers-h b)) (y (buffers-y b))
+        (bytes (fx* 4 (fx* rows n))))
+    (ffi-memset h 255 bytes) (ffi-memset y 255 bytes)
+    (must! (fx= (rms! a simd rows n h y x r w eps) 0) "valid RMS status")
+    (rms-check! b x r w 0 rows n eps)))
+
+;; Exercise n=0..33 with unaligned-to-vector starts and exactly sized spans.
+(def- lengths! ((a Api) (simd i64) (n i64)) -> i64 !ffi
+  (if (fx> n 33) 0
+    (let* ((by (fx* n 4)) (xx (buf (fx+ by 4))) (rr (buf (fx+ by 4))) (yy (buf (fx+ by 4)))
+           (x (ffi-ptr-add xx 4)) (r (ffi-ptr-add rr 4)) (y (ffi-ptr-add yy 4)) (h (buf by)) (w (buf by)))
+      (fill! x 0 n 2) (fill! r 0 n 5) (fill! w 0 n 1)
+      (elem-ops! a simd n x r y 0 t)
+      (rms-case! a simd (make-buffers x r h y w) 1 n 1.0e-6)
+      (free-all! (list xx rr yy h w))
+      (lengths! a simd (fx+ n 1)))))
+
+;; Each special value appears in all four vector lanes, both operand orders,
+;; and at the last scalar tail. The remaining lanes carry distinct sentinels.
+(def- lane-fixtures! ((a Api) (simd i64) (b Buffers) (v i64) (lane i64)) -> i64 !ffi
+  (if (fx= lane 4) 0
+    (let ((x (buffers-x b)) (r (buffers-r b)) (y (buffers-y b)) (w (buffers-w b)))
+      (fill! x 0 9 2) (fill! r 0 9 5) (fill! w 0 9 1)
+      (put-bits! x lane v) (put-bits! x 8 v)
+      (put-bits! r lane (if (fx= v 0) 2147483648 0)) (put-bits! r 8 0)
+      (elem-ops! a simd 9 x r y 0 nil)
+      (elem-ops! a simd 9 r x y 0 nil)
+      (rms-case! a simd b 1 9 1.0e-6)
+      (lane-fixtures! a simd b v (fx+ lane 1)))))
+
+;; Covers NaN signs/payloads, infinities, extrema, signed zero and subnormals.
+(def- specials! ((a Api) (simd i64) (b Buffers) (vs (list i64))) -> i64 !ffi
+  (if (null vs) 0
+    (progn (lane-fixtures! a simd b (car vs) 0) (specials! a simd b (cdr vs)))))
+
+;; Dense sweep plus a tail grid straddling subnormal sigmoid output and both
+;; saturation limits. Test the tail grid in vectors and one element at a time.
+(def- dense-fill! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (progn (putf! p i (f64/ (f64 (fx- i 8000)) 400.0)) (dense-fill! p (fx+ i 1) n))))
+
+;; Verify every IEEE tail value and its scalar result without a bitwise split promise.
+(def- tail-grid! ((a Api) (simd i64) (x i64) (d i64) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs) 0
+    (let ((p (ffi-ptr-add x (fx* i 4))))
+      (putf! x i (car xs))
+      (must! (fx= (unary! a simd 5 d p 1 0.0 0.0) 0) "sigmoid single")
+      (check-un! 5 d p 0 1 0.0 0.0)
+      (tail-grid! a simd x d (cdr xs) (fx+ i 1)))))
+
+;; Compare both approximate activations against the independent f64 oracle.
+(def- dense! ((a Api) (simd i64)) -> i64 !ffi
+  (let* ((n 16001) (x (buf (fx* n 4))) (d (buf (fx* n 4)))
+         (grid '(-18.0 -35.0 -50.0 -75.0 -87.0 -87.34 -88.0 -92.0 -95.0 -100.0 -103.0 -104.0 -105.0 45.0 0.0)))
+    (dense-fill! x 0 n)
+    (must! (fx= (unary! a simd 5 d x n 0.0 0.0) 0) "dense sigmoid") (check-un! 5 d x 0 n 0.0 0.0)
+    (must! (fx= (unary! a simd 6 d x n 0.0 0.0) 0) "dense tanh") (check-un! 6 d x 0 n 0.0 0.0)
+    (tail-grid! a simd x d grid 0)
+    (must! (fx= (unary! a simd 5 d x (length grid) 0.0 0.0) 0) "sigmoid tail grid")
+    (check-un! 5 d x 0 (length grid) 0.0 0.0)
+    (free-all! (list x d))))
+
+;; Both zero orderings, negative/zero leaky slopes, infinite clamp bounds.
+(def- params! ((a Api) (simd i64) (x i64) (d i64) (op i64) (ps (list (list f64)))) -> i64 !ffi
+  (if (null ps) 0
+    (let ((lo (car (car ps))) (hi (nth 1 (car ps))))
+      (must! (fx= (unary! a simd op d x 9 lo hi) 0) "parameter call")
+      (check-un! op d x 0 9 lo hi)
+      (params! a simd x d op (cdr ps)))))
+
+;; Confirm RMS output aliasing on multiple rows and y/weight for one row.
+(def- rms-alias! ((a Api) (simd i64)) -> i64 !ffi
+  (let ((x (buf 1064)) (r (buf 1064)) (h (buf 1064)) (y (buf 1064)) (w (buf 532)))
+    (fill! x 0 266 1) (fill! r 0 266 4) (fill! w 0 133 2)
+    (rms-case! a simd (make-buffers x r h y w) 2 133 1.0e-6)
+    (ffi-memcpy h x 1064) (ffi-memcpy y r 1064)
+    (must! (fx= (rms! a simd 2 133 h y h y w 1.0e-6) 0) "fused h/x and y/res alias")
+    (rms-check! (make-buffers x r h y w) x r w 0 2 133 1.0e-6)
+    (ffi-memcpy h r 1064) (ffi-memcpy y x 1064)
+    (must! (fx= (rms! a simd 2 133 h y y h w 1.0e-6) 0) "fused h/res and y/x alias")
+    (rms-check! (make-buffers x r h y w) x r w 0 2 133 1.0e-6)
+    (ffi-memcpy y w 532)
+    (must! (fx= (rms! a simd 1 133 h y x r y 1.0e-6) 0) "one-row y/weight alias")
+    (rms-check! (make-buffers x r h y w) x r w 0 1 133 1.0e-6)
+    (free-all! (list x r h y w))))
+
+;; Fill a uniform exact bit fixture, including vector lanes and the scalar tail.
+(def- uniform! ((p i64) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx= i n) 0 (progn (put-bits! p i v) (uniform! p (fx+ i 1) n v))))
+
+;; Probe square-screen endpoints across multiple 128-element blocks, both
+;; weight signs at and beyond 2^32, and the positive reciprocal-scale endpoints.
+(def- rms-boundaries! ((a Api) (simd i64) (vs (list i64))) -> i64 !ffi
+  (if (null vs) 0
+    (let* ((n 257) (nb (fx* n 4)) (x (buf nb)) (r (buf nb)) (h (buf nb)) (y (buf nb)) (w (buf nb))
+           (b (make-buffers x r h y w)))
+      (uniform! x 0 n (car vs)) (uniform! w 0 n 1065353216)
+      (rms-case! a simd b 1 n 0.0)
+      (uniform! w 0 n 1333788672) (put-bits! w 255 3481272320)
+      (rms-case! a simd b 1 n 0.0)
+      (put-bits! w 255 3481272321) (put-bits! w 256 1333788673)
+      (rms-case! a simd b 1 n 0.0)
+      (uniform! w 0 n 1065353216)
+      (rms-case! a simd b 1 n 2.938735877055719e-39)
+      (rms-case! a simd b 1 n 3.402823669209385e38)
+      (free-all! (list x r h y w))
+      (rms-boundaries! a simd (cdr vs)))))
+
+;; Exact tanh tiny-input identity on both sides of 2^-12, with both signs,
+;; in every vector lane and the tail. A raised threshold must not hide error.
+(def- tanh-threshold! ((a Api) (simd i64)) -> i64 !ffi
+  (let ((x (buf 36)) (y (buf 36)))
+    (uniform! x 0 9 964689919)
+    (put-bits! x 1 964689920) (put-bits! x 2 964689921)
+    (put-bits! x 3 3112173567) (put-bits! x 4 3112173568) (put-bits! x 5 3112173569)
+    (putf! x 6 0.01) (putf! x 7 -0.01) (putf! x 8 0.01)
+    (must! (fx= (unary! a simd 6 y x 9 0.0 0.0) 0) "tanh threshold status")
+    (check-un! 6 y x 0 9 0.0 0.0)
+    (free-all! (list x y))))
+
+;; Stress the fast-path screen at a late block, epsilon limits and weight extrema.
+(def- rms-extremes! ((a Api) (simd i64)) -> i64 !ffi
+  (let* ((n 261) (nb (fx* n 4)) (x (buf nb)) (r (buf nb)) (h (buf nb)) (y (buf nb)) (w (buf nb))
+         (b (make-buffers x r h y w)))
+    (fill! w 0 n 1)
+    (rms-case! a simd b 1 n 0.0)
+    (put-bits! x 0 2147483648) (put-bits! r 0 2147483648)
+    (rms-case! a simd b 1 n 1.0e-280)
+    (put-bits! x 255 1) (put-bits! x 259 2147483649)
+    (rms-case! a simd b 1 n 0.0)
+    (put-bits! x 255 2139095039) (put-bits! x 259 4286578687)
+    (rms-case! a simd b 1 n 1.0e-6)
+    (fill! x 0 n 1) (fill! r 0 n 4)
+    (rms-case! a simd b 1 n 1.7976931348623157e308)
+    (put-bits! w 259 2139095039) (put-bits! w 258 2143289345)
+    (rms-case! a simd b 1 n 1.0e-6)
+    (free-all! (list x r h y w))))
+
+;; Signed lengths, unsigned ranges, huge spans and wrap opposite an empty span.
+(def- range-checks! ((a Api)) -> i64 !ffi
+  (let ((top (u64- 0 4)) (middle (u64-shl 1 63)))
+    (must! (and (fx= (overlaps a 100 4 104 8) 0) (fx= (overlaps a 100 5 104 8) 1)
+                (fx= (overlaps a 104 8 100 4) 0) (fx= (overlaps a 0 -1 9 0) -1)
+                (fx= (overlaps a 0 0 0 -1) -1) (fx= (overlaps a 64 0 top 4) -1)
+                (fx= (overlaps a top 4 64 0) -1) (fx= (overlaps a top 3 top 3) 1)
+                (fx= (overlaps a 64 4294967304 4294967364 8) 1)
+                (fx= (overlaps a 64 4294967304 4294967368 8) 0)
+                (fx= (overlaps a (u64- middle 8) 24 (u64+ middle 8) 8) 1)
+                (fx= (overlaps a (u64+ middle 8) 8 (u64- middle 8) 24) 1)) "unsigned range validation")))
+
+;; Probe every declared endpoint independently, including weights with zero rows.
+(def- rejection! ((a Api) (simd i64) (x i64) (r i64) (h i64) (y i64) (w i64)) -> i64 !ffi
+  (let ((top (u64- 0 4)) (huge (u64- 0 4294967296)) (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)))
+    (putf! y 0 19.0) (putf! h 0 17.0)
+    (must! (and (fx= (binary! a simd -1 y x r 0) -1) (fx= (binary! a simd 6 y x r 0) -1)
+                (fx= (binary! a simd 0 y x r -1) -1) (fx= (binary! a simd 0 y x r 1073741825) -1)
+                (fx= (binary! a simd 0 0 x r 0) -1) (fx= (binary! a simd 0 y 0 r 0) -1)
+                (fx= (binary! a simd 0 y x 0 0) -1) (fx= (binary! a simd 0 top top r 1) -1)
+                (fx= (binary! a simd 0 y top r 1) -1) (fx= (binary! a simd 0 y x top 1) -1)
+                (fx= (binary! a simd 0 huge huge r 1073741824) -1)) "binary pre-access validation")
+    (must! (and (fx= (unary! a simd -1 y x 0 0.0 0.0) -1) (fx= (unary! a simd 7 y x 0 0.0 0.0) -1)
+                (fx= (unary! a simd 0 y x -1 0.0 0.0) -1) (fx= (unary! a simd 0 y x 1073741825 0.0 0.0) -1)
+                (fx= (unary! a simd 0 0 x 0 0.0 0.0) -1) (fx= (unary! a simd 0 y 0 0 0.0 0.0) -1)
+                (fx= (unary! a simd 3 y x 0 nan 0.0) -1) (fx= (unary! a simd 3 y x 0 inf 0.0) -1)
+                (fx= (unary! a simd 4 y x 0 2.0 1.0) -1) (fx= (unary! a simd 4 y x 0 1.0 nan) -1)
+                (fx= (unary! a simd 4 y x 0 nan 1.0) -1) (fx= (unary! a simd 0 top top 1 0.0 0.0) -1)
+                (fx= (unary! a simd 0 y top 1 0.0 0.0) -1)) "unary pre-access validation")
+    (must! (and (fx= (rms! a simd -1 0 h y x r w 0.0) -1) (fx= (rms! a simd 0 -1 h y x r w 0.0) -1)
+                (fx= (rms! a simd 1 1073741825 h y x r w 0.0) -1) (fx= (rms! a simd 1073741825 0 h y x r w 0.0) -1)
+                (fx= (rms! a simd 1073741824 1073741824 h y x r w 0.0) -1)
+                (fx= (rms! a simd 0 0 h y x r w -1.0) -1) (fx= (rms! a simd 0 0 h y x r w inf) -1)
+                (fx= (rms! a simd 0 0 h y x r w nan) -1) (fx= (rms! a simd 0 0 h h x r w 0.0) -1)
+                (fx= (rms! a simd 0 0 0 y x r w 0.0) -1) (fx= (rms! a simd 0 0 h 0 x r w 0.0) -1)
+                (fx= (rms! a simd 0 0 h y 0 r w 0.0) -1) (fx= (rms! a simd 0 0 h y x 0 w 0.0) -1)
+                (fx= (rms! a simd 0 0 h y x r 0 0.0) -1) (fx= (rms! a simd 0 1 h y x r top 0.0) -1)
+                (fx= (rms! a simd 0 1073741824 h y x r huge -0.0) -1)
+                (fx= (rms! a simd 2 1 top y x r w 0.0) -1) (fx= (rms! a simd 2 1 h top x r w 0.0) -1)
+                (fx= (rms! a simd 2 1 h y top r w 0.0) -1) (fx= (rms! a simd 2 1 h y x top w 0.0) -1)
+                (fx= (rms! a simd 1 1 h top x r top 0.0) -1)) "fused pre-access validation")
+    (must! (and (f64= (getf y 0) 19.0) (f64= (getf h 0) 17.0)) "invalid call wrote output")))
+
+;; Exercise short and one-element-at-end overlaps in both directions, plus
+;; touching spans and the one-row weight rule.
+(def- partial! ((a Api) (simd i64) (p i64) (x i64) (r i64) (h i64) (y i64) (w i64) (offsets (list i64))) -> i64 !ffi
+  (if (null offsets) 0
+    (let* ((off (car offsets)) (q (ffi-ptr-add p off)) (want (if (fx= off 136) 0 -1)))
+      (must! (and (fx= (binary! a simd 0 p q r 34) want) (fx= (binary! a simd 0 q p r 34) want)
+                  (fx= (binary! a simd 0 p x q 34) want) (fx= (binary! a simd 0 q x p 34) want)
+                  (fx= (unary! a simd 0 p q 34 0.0 0.0) want) (fx= (unary! a simd 0 q p 34 0.0 0.0) want)
+                  (fx= (rms! a simd 2 17 p q x r w 1.0) want) (fx= (rms! a simd 2 17 q p x r w 1.0) want)
+                  (fx= (rms! a simd 2 17 p y q r w 1.0) want) (fx= (rms! a simd 2 17 q y x p w 1.0) want)
+                  (fx= (rms! a simd 2 17 h p q r w 1.0) want) (fx= (rms! a simd 2 17 h q x p w 1.0) want)
+                  (fx= (rms! a simd 2 17 p y x r q 1.0) want) (fx= (rms! a simd 2 17 h p x r q 1.0) want)
+                  (fx= (rms! a simd 2 17 q y x r p 1.0) (if (fx< off 68) -1 0))
+                  (fx= (rms! a simd 2 17 h q x r p 1.0) (if (fx< off 68) -1 0))) "partial versus adjacent overlap")
+      (partial! a simd p x r h y w (cdr offsets)))))
+
+;; Check every byte after a refusal, not just the first output element.
+(def- unchanged! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (progn (must! (fx= (ffi-read-u8 p i) 90) "overlap refusal changed memory")
+           (unchanged! p (fx+ i 1) n))))
+
+;; Two rows of 17 have simultaneous h/x and y/res partial overlaps; h/y
+;; themselves are adjacent. Check both directions and the entire storage.
+(def- multi-overlap! ((a Api) (simd i64) (p i64) (w i64)) -> i64 !ffi
+  (let ((q (ffi-ptr-add p 136)) (x (ffi-ptr-add p 4)) (r (ffi-ptr-add p 140)))
+    (ffi-memset p 90 280)
+    (must! (and (fx= (rms! a simd 2 17 p q x r w 1.0) -1)
+                (fx= (rms! a simd 2 17 x r p q w 1.0) -1)) "simultaneous two-row partial overlaps")
+    (unchanged! p 0 280)))
+
+;; Real tagged input/output pointers keep their original tags during accesses;
+;; compare all results through the owned, untagged allocations.
+(def- tbi-live! ((a Api) (simd i64) (tag int) (other int)) -> i64 !ffi
+  (let* ((n 17) (nb 68) (x (buf nb)) (r (buf nb)) (h (buf nb)) (y (buf nb)) (w (buf nb))
+         (tx (u64+ tag x)) (tr (u64+ other r)) (th (u64+ tag h)) (ty (u64+ other y)) (tw (u64+ tag w)))
+    (fill! x 0 n 3) (fill! r 0 n 2) (fill! w 0 n 1)
+    (must! (fx= (binary! a simd 0 ty tx tr n) 0) "TBI live binary status")
+    (check-bin! 0 y x r 0 n)
+    (must! (fx= (unary! a simd 0 ty tx n 0.0 0.0) 0) "TBI live unary status")
+    (check-un! 0 y x 0 n 0.0 0.0)
+    (must! (fx= (rms! a simd 1 n th ty tx tr tw 1.0e-6) 0) "TBI live RMS status")
+    (rms-check! (make-buffers x r h y w) x r w 0 1 n 1.0e-6)
+    (free-all! (list x r h y w))))
+
+;; Both b4/b5 and b4/untagged identify the same 16 bytes. These synthetic
+;; pointers must be refused before access; no tagged-pointer syscall is needed.
+(def- tbi! ((a Api) (simd i64)) -> i64 (!ffi !io)
+  (let* ((tag (u64-shl 180 56)) (other (u64-shl 181 56)) (p (u64+ tag 4096))
+         (q (u64+ other 4096)) (top (u64+ tag 72057594037927932)) (adj (u64+ tag 72057594037927920)))
+    (must! (and (fx= (overlaps a p 16 q 16) 1) (fx= (overlaps a p 16 4096 16) 1)
+                (fx= (overlaps a q 16 p 16) 1) (fx= (overlaps a 4096 16 p 16) 1)
+                (fx= (rms! a simd 0 4 p q (u64+ tag 8192) (u64+ tag 12288) (u64+ tag 16384) 1.0e-6) -1)
+                (fx= (rms! a simd 4 0 p q (u64+ tag 8192) (u64+ tag 12288) (u64+ tag 16384) 1.0e-6) -1)
+                (fx= (rms! a simd 0 4 p 4096 (u64+ tag 8192) (u64+ tag 12288) (u64+ tag 16384) 1.0e-6) -1)
+                (fx= (rms! a simd 4 0 p 4096 (u64+ tag 8192) (u64+ tag 12288) (u64+ tag 16384) 1.0e-6) -1)
+                (fx= (overlaps a tag 0 8192 0) -1) (fx= (overlaps a 8192 0 tag 0) -1)
+                (fx= (overlaps a top 8 8192 0) -1) (fx= (overlaps a 8192 0 top 8) -1)
+                (fx= (overlaps a adj 16 8192 0) 0)) "TBI overlap, tagged null and 56-bit endpoints")
+    (must! (and (fx= (binary! a simd 0 p q 8192 4) -1) (fx= (binary! a simd 0 p 4096 8192 4) -1)
+                (fx= (unary! a simd 0 p q 4 0.0 0.0) -1) (fx= (unary! a simd 0 p 4096 4 0.0 0.0) -1)
+                (fx= (rms! a simd 1 4 p q 8192 12288 16384 1.0) -1)
+                (fx= (rms! a simd 1 4 p 4096 8192 12288 16384 1.0) -1)
+                (fx= (binary! a simd 0 tag 8192 12288 0) -1)
+                (fx= (unary! a simd 0 8192 tag 0 0.0 0.0) -1)
+                (fx= (rms! a simd 0 0 8192 12288 16384 20480 tag 1.0) -1)
+                (fx= (binary! a simd 0 top 8192 12288 2) -1)
+                (fx= (unary! a simd 0 8192 top 2 0.0 0.0) -1)
+                (fx= (rms! a simd 0 2 8192 12288 16384 20480 top 1.0) -1)) "TBI pre-access kernel refusals")
+    (tbi-live! a simd tag other)
+    (print "[PASS] AArch64 TBI b4/b5 and b4/untagged overlap refused, tagged null refused, 56-bit crossing refused; tagged accesses checked") 0))
+
+;; Synthetic wrapped pointers are never accessed. Real adjacent memory is initialized.
+(def- validation! ((a Api) (simd i64)) -> i64 !ffi
+  (let ((p (buf 280)) (x (buf 136)) (r (buf 136)) (h (buf 136)) (y (buf 136)) (w (buf 68)))
+    (range-checks! a) (rejection! a simd x r h y w)
+    (partial! a simd p x r h y w '(4 64 68 132 136))
+    (multi-overlap! a simd p w)
+    (must! (and (fx= (rms! a simd 2 17 h p x r p 1.0) -1)
+                (fx= (rms! a simd 1 17 h p x r (ffi-ptr-add p 4) 1.0) -1)
+                (fx= (binary! a simd 0 y p (ffi-ptr-add p 4) 17) 0)
+                (fx= (rms! a simd 0 17 h y x r w -0.0) 0)) "weight overlap and read-only overlap")
+    (free-all! (list p x r h y w))))
+
+;; Set PR_SET_DUMPABLE=0 and zero both RLIMIT_CORE limits in every fault child.
+(def- no-core! ((limit i64)) -> bool !ffi
+  (and (fx= (c-prctl 4 0 0 0 0) 0) (fx= (c-setrlimit 4 limit) 0)))
+
+;; Require a successful fork and a status from that exact pid, not any child.
+(def- child-status! ((f (fn () i64 !ffi))) -> i64 !ffi
+  (let* ((status (buf 4)) (limit (buf 16)) (pid (c-fork)))
+    (must! (not (fx= pid -1)) "fork failed")
+    (if (fx= pid 0)
+      (progn (c-exit (if (no-core! limit) (f) 111)) 0)
+      (progn
+        (must! (fx= (c-waitpid pid status 0) pid) "waitpid did not return child pid")
+        (let ((v (ffi-read-u32 status 0))) (free-all! (list status limit)) v)))))
+
+;; Valgrind does not faithfully deliver hardware FP traps. Intentional guard
+;; violations are excluded too; all nonfaulting protected calls still run.
+(def- valgrind? () -> bool !ffi
+  (let ((p (c-getenv "LD_PRELOAD")))
+    (and (not (= p 0)) (s/contains (or (ffi-read-cstr p 65536) "") "vgpreload_"))))
+
+;; Ensure each data page actually has inaccessible pages on both sides.
+(def- protect! ((base i64) (page i64) (i i64) (last i64)) -> i64 !ffi
+  (if (fx> i last) 0
+    (let ((p (ffi-ptr-add base (fx* i page))))
+      (must! (fx= (c-mprotect p page 0) 0) "mprotect PROT_NONE")
+      (protect! base page (fx+ i 2) last))))
+
+;; Put each operand directly against one protected end; n=0 uses PROT_NONE.
+(def- guard-buffers ((base i64) (page i64) (n i64) (right bool)) -> Buffers !ffi
+  (let* ((stride (fx* 2 page)) (off (cond ((fx= n 0) 0) (right (fx- (fx* 2 page) (fx* n 4))) (t page)))
+         (p (ffi-ptr-add base off)))
+    (make-buffers p (ffi-ptr-add p stride) (ffi-ptr-add p (fx* 2 stride))
+                  (ffi-ptr-add p (fx* 3 stride)) (ffi-ptr-add p (fx* 4 stride)))))
+
+;; All functions, both edges, every tail from 0..33, with initialized inputs.
+(def- guard-sweep! ((a Api) (simd i64) (base i64) (page i64) (n i64) (right bool)) -> i64 !ffi
+  (if (fx> n 33) 0
+    (let* ((b (guard-buffers base page n right)) (x (buffers-x b)) (r (buffers-r b)) (w (buffers-w b)))
+      (if (fx= n 0) 0
+        (progn (ffi-memset x 0 (fx* n 4)) (ffi-memset r 0 (fx* n 4)) (ffi-memset w 0 (fx* n 4))))
+      (fill! x 0 n 3) (fill! r 0 n 1) (fill! w 0 n 2)
+      (elem-ops! a simd n x r (buffers-y b) 0 nil)
+      (rms-case! a simd b 1 n 1.0e-6)
+      (guard-sweep! a simd base page (fx+ n 1) right))))
+
+;; MAP_FAILED = 18446744073709551615: test the raw c-ptr before arithmetic.
+(def- guards! ((a Api) (simd i64)) -> i64 !ffi
+  (let ((page (c-sysconf 30)))
+    (must! (fx>= page 4096) "sysconf pagesize")
+    (let* ((len (fx* 11 page)) (p (c-mmap 0 len 3 34 -1 0)))
+      (must! (and (not (= p 18446744073709551615)) (not (= p 0))) "mmap MAP_FAILED")
+      (protect! p page 0 10)
+      (if (valgrind?) 0
+        (let ((lo (ffi-ptr-add p (fx- page 1))) (hi (ffi-ptr-add p (fx* 2 page))))
+          (must! (fx= (child-status! (lambda () -> i64 (ffi-read-u8 lo 0))) 11) "lower guard SIGSEGV")
+          (must! (fx= (child-status! (lambda () -> i64 (ffi-read-u8 hi 0))) 11) "upper guard SIGSEGV")))
+      (guard-sweep! a simd p page 0 nil) (guard-sweep! a simd p page 0 t)
+      (must! (fx= (c-munmap p len) 0) "munmap"))))
+
+;; x86-64 glibc FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW = 13, all flags = 61.
+;; Run only the kernel under traps: setup, floating oracles and text stay outside.
+(def- armed! ((f (fn () i64 !ffi))) -> i64 !ffi
+  (child-status! (lambda () -> i64
+    (if (and (fx= (c-feclear 61) 0) (fx>= (c-feenable 13) 0))
+      (if (and (fx= (f) 0) (fx= (c-fetest 13) 0)) 0 112)
+      113))))
+
+;; Same lane is a real sNaN for both safe min/max/activation and trapping add.
+(def- safe-fp! ((a Api) (simd i64) (x i64) (r i64) (h i64) (y i64) (w i64)) -> i64 !ffi
+  (put-bits! x 0 2139095041) (put-bits! x 4 4286578689)
+  (must! (fx= (armed! (lambda () -> i64
+    (if (and (fx= (binary! a simd 4 y x r 5) 0) (fx= (binary! a simd 5 y r x 5) 0)
+             (fx= (unary! a simd 0 y x 5 0.0 0.0) 0) (fx= (unary! a simd 1 y x 5 0.0 0.0) 0)
+             (fx= (unary! a simd 2 y x 5 0.0 0.0) 0) (fx= (unary! a simd 3 y x 5 1000.0 0.0) 0)
+             (fx= (unary! a simd 4 y x 5 -1.0 1.0) 0) (fx= (unary! a simd 5 y x 5 0.0 0.0) 0)
+             (fx= (unary! a simd 6 y x 5 0.0 0.0) 0)) 0 1))) 0) "sNaN scrub must not trap")
+  (must! (fx= (armed! (lambda () -> i64 (binary! a simd 0 y x r 4))) 8) "sNaN full-block add must SIGFPE")
+  (put-bits! x 0 0)
+  (must! (fx= (armed! (lambda () -> i64 (binary! a simd 0 y x r 5))) 8) "sNaN tail add must SIGFPE")
+  (put-bits! x 0 2139095039) (put-bits! x 4 2139095040)
+  (must! (fx= (armed! (lambda () -> i64 (unary! a simd 3 y x 5 0.0 0.0))) 0) "unused leaky arm Inf*0")
+  (must! (fx= (armed! (lambda () -> i64 (unary! a simd 3 y x 5 1000.0 0.0))) 0) "unused leaky arm overflow")
+  (put-bits! x 4 2139095039)
+  (must! (fx= (armed! (lambda () -> i64 (binary! a simd 3 y x r 5))) 0) "division tail has no inactive lanes")
+  (must! (fx= (armed! (lambda () -> i64 (rms! a simd 1 5 h y x r w 1.0e-6))) 0) "RMS extreme square must not trap")
+  (must! (fx= (armed! (lambda () -> i64 (binary! a simd 2 y x r 5))) 8) "real overflow control must SIGFPE")
+  (put-bits! r 4 0)
+  (must! (fx= (armed! (lambda () -> i64 (binary! a simd 3 y x r 5))) 8) "real divide by zero must SIGFPE"))
+
+;; Keep all 257 squares finite through the f64 fallback, with the bad lane
+;; beyond the first 128-element block. This also covers the n>=16 dispatch.
+(def- rms-safe-fp! ((a Api) (simd i64)) -> i64 !ffi
+  (let ((x (buf 1028)) (r (buf 1028)) (h (buf 1028)) (y (buf 1028)) (w (buf 1028)))
+    (uniform! x 0 257 1065353216) (uniform! w 0 257 1065353216)
+    (put-bits! x 255 1602224128)
+    (must! (fx= (armed! (lambda () -> i64 (rms! a simd 1 257 h y x r w 0.0))) 0)
+           "RMS late-block square width limit must not trap")
+    (free-all! (list x r h y w))))
+
+;; Positive controls must really signal; an ordinary child exit is insufficient.
+(def- traps! ((a Api) (simd i64)) -> i64 (!ffi !io)
+  (if (valgrind?) (progn (print "[INFO] Valgrind: native intentional SIGFPE/SIGSEGV controls not rerun") 0)
+    (let ((x (buf 20)) (r (buf 20)) (h (buf 20)) (y (buf 20)) (w (buf 20)))
+      (putf! r 0 2.0) (putf! r 1 2.0) (putf! r 2 2.0) (putf! r 3 2.0) (putf! r 4 2.0)
+      (fill! w 0 5 2) (safe-fp! a simd x r h y w)
+      (rms-safe-fp! a simd)
+      (free-all! (list x r h y w)))))
+
+;; Full suite on one verified object and its selected dispatch token.
+(def- accuracy! ((a Api) (simd i64)) -> i64 (!ffi !io)
+  (let* ((x (buf 36)) (r (buf 36)) (h (buf 36)) (y (buf 36)) (w (buf 36)) (b (make-buffers x r h y w)))
+    (validation! a simd) (lengths! a simd 0)
+    (specials! a simd b '(0 2147483648 1 2147483649 8388607 2155872255 8388608 2139095039 4286578687
+                          2139095040 4286578688 2139095041 4286578689 2143289345 4290772999))
+    (put-bits! x 0 0) (put-bits! x 1 2147483648) (put-bits! x 2 4286578688) (put-bits! x 3 2139095040)
+    (params! a simd x y 3 '((0.0 0.0) (-0.0 0.0) (-2.0 0.0) (1000.0 0.0)))
+    (params! a simd x y 4 (list '(-0.0 0.0) '(0.0 -0.0) (list (f64/ -1.0 0.0) (f64/ 1.0 0.0))))
+    (free-all! (list x r h y w)))
+  (dense! a simd) (tanh-threshold! a simd) (rms-alias! a simd) (rms-extremes! a simd)
+  (rms-boundaries! a simd '(645922815 645922816 645922817 1484783615 1484783616 1484783617
+                          536870912 1602224128))
+  (guards! a simd) (traps! a simd)
+  (print (if (fx= simd 1) "[PASS] v128 SSE2 accuracy and boundaries" "[PASS] v128 forced scalar accuracy and boundaries")) 0)
+
+;; Execute argv without generating a shell command or compiling any C text.
+(def- step! ((argv (list str))) -> str (!exec !io)
+  (let ((r (sh/exec-cmd argv "")))
+    (must! (fx= (at r 0) 0) (cat "command failed: " (str argv) "\n" (at r 1) (at r 2)))
+    (cat (at r 1) (at r 2))))
+
+;; One source path, used for all native test and mutation builds.
+(def- source () -> str "ext/ml/rt_aln/cpu/simd/simd_v128_elem.als")
+
+;; Build a closed ELF object, independently verify its MIR and reject imports.
+(def- compile! ((alien str) (ld str) (src str) (stem str) (opt str)) -> str (!exec !io)
+  (let ((obj (cat stem ".o")) (mir (cat stem ".mir")) (so (cat stem ".so"))
+        (irv (sh/getenv-or "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify")))
+    (step! (list alien "--file" src "--quoted-def" "v128-elem-x64" "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir"
+                 "--ir-verify-bin" irv "--out-obj" obj "--emit-mir" mir))
+    (step! (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file" mir "--obj-file" obj))
+    (must! (equal (step! (list "nm" "-u" obj)) "") "undefined kernel symbols")
+    (step! (list ld "-shared" "-z" "defs" obj "-o" so)) so))
+
+;; Each mutation is local to one named function and must fail the stated
+;; numerical assertion, not the compiler, verifier, dlopen or signal handling.
+(def- faults () -> (list (list str))
+  (list
+    '("add" "elem-add" "v128-f32x4-add" "v128-f32x4-sub" "binary op=0" "0")
+    '("sub" "elem-sub" "v128-f32x4-sub" "v128-f32x4-add" "binary op=1" "0")
+    '("mul" "elem-mul" "v128-f32x4-mul" "v128-f32x4-add" "binary op=2" "0")
+    '("div" "elem-bin-tail" "(f32/ x y)" "(f32* x y)" "binary op=3" "0")
+    '("min-order" "elem-minmax4" "(v128-i32x4-lt kx ky)" "(v128-i32x4-gt kx ky)" "binary op=4" "0")
+    '("max-order" "elem-minmax4" "(v128-i32x4-gt kx ky)" "(v128-i32x4-lt kx ky)" "binary op=5" "0")
+    '("add-tail" "elem-bin-tail" "(f32+ x y)" "(f32- x y)" "binary op=0" "0")
+    '("abs" "elem-sign4" "0x7fffffff" "0xffffffff" "unary op=0" "0")
+    '("neg" "elem-sign4" "0x80000000" "0" "unary op=1" "0")
+    '("relu" "elem-relu4" "(v128-i32x4-gt v z)" "(v128-i32x4-lt v z)" "unary op=2" "0")
+    '("leaky" "elem-leaky4" "(v128-splat-i32 slope_bits)" "(v128-splat-i32 0x3f800000)" "unary op=3" "0")
+    '("clamp" "elem-clamp4" "(v128-splat-i32 lo)" "(v128-splat-i32 hi)" "unary op=4" "0")
+    '("sigmoid-tail" "elem-trans4" "104.0 12.0" "30.0 12.0" "unary op=5" "0")
+    '("tanh-cancel" "elem-trans4" "(v128-f32x4-sub one pow)" "(v128-f32x4-sub one e)" "unary op=6" "0")
+    '("rms-square" "elem-rms-sum" "(v128-fma-f32 sum sf sf)" "(v128-fma-f32 sum sf (v128-splat-f32 1.0))" "RMS" "0")
+    '("rms-weight" "elem-rms-write4" "(load-v128-f32 w i)" "(load-v128-f32 x at)" "RMS" "0")
+    '("rms-scalar-denominator" "elem-rms-slow" "(i64->f64 n)" "(i64->f64 (+ n 1))" "RMS" "1")
+    '("rms-scale-sign" "elem-rms-row" "(f32->bits (f64->f32 (f64/ 1.0 (f64-sqrt den))))" "(bit-or (f32->bits (f64->f32 (f64/ 1.0 (f64-sqrt den)))) 0x80000000)" "RMS" "0")
+    '("tanh-threshold" "elem-trans4" "0x39800000" "0x3d800000" "unary op=6" "0")
+    '("tanh-scalar-threshold" "elem-trans" "0x39800000" "0x3d800000" "unary op=6" "1")))
+
+;; Locate exactly one occurrence inside the nominated def, never a global replace.
+(def- mutate ((src str) (f (list str))) -> str
+  (let* ((name (nth 1 f)) (old (nth 2 f)) (new (nth 3 f))
+         (priv (string-find src (cat "\n(def- " name " ") 0))
+         (start (if (fx>= priv 0) priv (string-find src (cat "\n(def " name " ") 0))))
+    (must! (fx>= start 0) (cat "fault function not found: " name))
+    (let* ((next (string-find src "\n(def" (fx+ start 1))) (end (if (fx< next 0) (len src) next))
+           (scope (sub src start end)) (i (string-find scope old 0)))
+      (must! (and (fx>= i 0) (fx< (string-find scope old (fx+ i (len old))) 0)) (cat "nonunique fault target: " (car f)))
+      (cat (sub src 0 (fx+ start i)) new (sub src (fx+ start (fx+ i (len old))) (len src))))))
+
+;; Execute the actual binary with only runtime tests enabled in the child.
+(def- child-command ((so str) (off str)) -> (list str) !io
+  (list "env" (cat "ALIEN_V128_ELEM_SO=" so) (cat "ALIEN_NO_SIMD=" off) (car (sys-argv))))
+
+;; Pairwise object comparison rules out textually different but equivalent
+;; compiler output and duplicate planted changes; cmp exit 2 is never success.
+(def- distinct! ((obj str) (prior (list str))) -> i64 (!exec !io)
+  (if (null prior) 0
+    (let ((r (sh/exec-cmd (list "cmp" "-s" obj (car prior)) "")))
+      (must! (fx= (at r 0) 1) (cat "mutant object not distinct: " obj " vs " (car prior)))
+      (distinct! obj (cdr prior)))))
+
+;; Every numerical mutant must compile, differ at byte level, and fail its own assertion.
+(def- replay! ((alien str) (ld str) (dir str) (src str) (fs (list (list str))) (prior (list str))) -> i64 (!exec !io !fs)
+  (if (null fs) 0
+    (let* ((f (car fs)) (name (car f)) (stem (cat dir "/" name)) (path (cat stem ".als")) (obj (cat stem ".o")))
+      (write-file path (mutate src f))
+      (let ((so (compile! alien ld path stem "-O2")))
+        (distinct! obj prior)
+        (let* ((r (sh/exec-cmd (child-command so (nth 5 f)) "")) (out (cat (at r 1) (at r 2))))
+          (must! (and (fx= (at r 0) 1) (s/contains out (cat "test_simd_v128_elem: numerical " (nth 4 f))))
+                 (cat "uncaught planted fault " name " rc=" (str (at r 0)) ": " out))))
+      (print (cat "[PASS] caught numerical fault " name))
+      (fx+ 1 (replay! alien ld dir src (cdr fs) (cons obj prior))))))
+
+;; A comment-only rewrite through the same mechanism must run to completion.
+(def- mutations! ((alien str) (ld str) (dir str) (baseline str)) -> i64 (!exec !io !fs !fs-ro)
+  (let* ((src (read-file (source))) (stem (cat dir "/noop")) (path (cat stem ".als")) (fs (faults)))
+    (write-file path (mutate src '("noop" "elem-add" "(return i)" "(return i)\n    ;; replay control\n    ")))
+    (let* ((so (compile! alien ld path stem "-O2")) (out (step! (child-command so "0"))))
+      (step! (list "cmp" "-s" (cat stem ".o") (cat baseline ".o")))
+      (must! (s/contains out "[PASS] v128 SSE2 accuracy and boundaries") "noop must survive")
+      (print "[PASS] byte-identical noop survives"))
+    (let ((n (replay! alien ld dir src fs (list (cat baseline ".o")))))
+      (must! (fx= n (length fs)) "fault count")
+      (print (cat "[PASS] numerical planted faults " (str n) "/" (str (length fs)))) 0)))
+
+;; One benchmark invocation using the same ABI and buffers in both arms.
+(def- bench-call! ((a Api) (mode i64) (op i64) (b Buffers) (n i64)) -> i64 !ffi
+  (let ((x (buffers-x b)) (r (buffers-r b)) (y (buffers-y b)))
+    (cond ((fx= op 0) (binary! a mode 0 y x r n))
+          ((fx= op 1) (unary! a mode 0 y x n 0.0 0.0))
+          ((fx= op 7) (rms! a mode 1 n (buffers-h b) y x r (buffers-w b) 1.0e-6))
+          (t (unary! a mode op y x n -1.0 1.0)))))
+
+;; Allocation-free timed work; every invocation must report success.
+(def- batch! ((a Api) (mode i64) (op i64) (b Buffers) (n i64) (rep i64)) -> i64 !ffi
+  (if (fx= rep 0) 0
+    (let ((rc (bench-call! a mode op b n)))
+      (if (fx= rc 0) (batch! a mode op b n (fx- rep 1)) rc))))
+
+;; Clear both outputs immediately before each timed arm, then check all outputs.
+(def- bench-arm! ((a Api) (mode i64) (op i64) (b Buffers) (n i64) (rep i64)) -> i64 (!ffi !io)
+  (let ((by (fx* n 4)) (y (buffers-y b)) (h (buffers-h b)) (x (buffers-x b)) (r (buffers-r b)))
+    (ffi-memset y 255 by) (ffi-memset h 255 by)
+    (let* ((start (sys-time-ns)) (rc (batch! a mode op b n rep)) (ns (fx- (sys-time-ns) start)))
+      (must! (and (fx= rc 0) (fx> ns 0)) "benchmark status/time")
+      (cond ((fx= op 0) (check-bin! 0 y x r 0 n))
+            ((fx= op 7) (rms-check! b x r (buffers-w b) 0 1 n 1.0e-6))
+            (t (check-un! (if (fx= op 1) 0 op) y x 0 n -1.0 1.0))) ns)))
+
+;; Insertion sort for the fixed five samples is simple and preserves raw timings.
+(def- insert-ns ((x i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (insert-ns x (cdr xs)))))
+
+;; Alternate first arm to reduce fixed order bias; never claim pinned timing.
+(def- samples! ((a Api) (op i64) (b Buffers) (n i64) (rep i64) (i i64) (vs (list i64)) (ss (list i64)))
+  -> (pair (list i64) (list i64)) (!ffi !io)
+  (if (fx= i 5) (cons vs ss)
+    (let* ((first (if (fx= (fxand i 1) 1) (bench-arm! a 0 op b n rep) 0))
+           (v (bench-arm! a 1 op b n rep)) (scalar (if (fx= first 0) (bench-arm! a 0 op b n rep) first)))
+      (samples! a op b n rep (fx+ i 1) (insert-ns v vs) (insert-ns scalar ss)))))
+
+;; Report an unpinned scalar/v128 median ratio and both sorted sample sets.
+(def- bench-ops! ((a Api) (b Buffers) (n i64) (ops (list i64))) -> i64 (!ffi !io)
+  (if (null ops) 0
+    (let ((op (car ops)) (reps (if (fx< n 100) 150000 100)))
+      (bench-arm! a 1 op b n (fx/ reps 10)) (bench-arm! a 0 op b n (fx/ reps 10))
+      (let* ((ss (samples! a op b n reps 0 nil nil))
+             (ratio (f64/ (f64 (nth 2 (cdr ss))) (f64 (nth 2 (car ss))))))
+        (print (cat "BENCH " (nth op '("add" "abs" "relu" "leaky" "clamp" "sigmoid" "tanh" "RMSNorm"))
+                    " n=" (str n) " unpinned checked scalar/v128=" (str ratio) "x sorted-ns=" (str ss)))
+      (fx+ 1 (bench-ops! a b n (cdr ops)))))))
+
+;; Clear/verify even the warmup batches. Report regressions rather than hiding
+;; a ratio below one or making a flaky speed threshold a correctness assertion.
+(def- bench-size! ((a Api) (n i64)) -> i64 (!ffi !io)
+  (let* ((nb (fx* n 4)) (x (buf nb)) (r (buf nb)) (h (buf nb)) (y (buf nb)) (w (buf nb)) (b (make-buffers x r h y w)))
+    (fill! x 0 n 3) (fill! r 0 n 4) (fill! w 0 n 1)
+    (let ((cases (bench-ops! a b n (if (fx<= n 16) '(7) '(0 1 4 5 6 7)))))
+      (free-all! (list x r h y w))
+      cases)))
+
+;; Measure every small RMS width, including the SIMD crossover at 16.
+(def- bench-small! ((a Api) (n i64)) -> i64 (!ffi !io)
+  (if (fx> n 16) 0
+    (progn (must! (fx= (bench-size! a n) 1) "small RMS benchmark coverage")
+           (fx+ 1 (bench-small! a (fx+ n 1))))))
+
+;; Run native accuracy in-process so Valgrind sees the actual kernel accesses.
+(def- native! ((so str)) -> i64 (!exec !ffi !io)
+  (let ((a (open! so)))
+    (let ((simd (token a (equal (sh/getenv "ALIEN_NO_SIMD") "1"))))
+      (if (equal (sh/getenv "ALIEN_V128_ELEM_TBI") "1") (tbi! a simd) (accuracy! a simd)))
+    (must! (fx= (c-dlclose (api-handle a)) 0) "dlclose")))
+
+;; Benchmark the verified -O2 library with both tokens in a single process.
+(def- benchmark! ((so str)) -> i64 (!ffi !io)
+  (let ((a (open! so)))
+    (must! (and (fx= (token a nil) 1) (fx= (token a t) 0)) "benchmark dispatch")
+    (print "BENCH x86-64-linux -O2, five samples per arm, unpinned")
+    (let ((widths (bench-small! a 4)) (small (bench-size! a 33)) (large (bench-size! a 262144)))
+      (must! (and (fx= widths 13) (fx= small 6) (fx= large 6))
+             (cat "benchmark case coverage: " (str (list widths small large))))
+      (must! (fx= (c-dlclose (api-handle a)) 0) "benchmark dlclose"))))
+
+;; All three native optimization levels, then independent one-fault-at-a-time replay.
+(def- suite! ((alien str) (ld str) (dir str)) -> i64 (!exec !io !ffi !fs !fs-ro)
+  (let* ((base (cat dir "/o2")) (o2 (compile! alien ld (source) base "-O2")))
+    (native! (compile! alien ld (source) (cat dir "/o1") "-O1"))
+    (native! o2)
+    (native! (compile! alien ld (source) (cat dir "/os") "-Os"))
+    (if (equal (sh/getenv "ALIEN_V128_ELEM_FAULTS") "0") 0 (mutations! alien ld dir base))
+    (if (equal (sh/getenv "ALIEN_V128_ELEM_BENCH") "1") (benchmark! o2) 0)
+    (print "[PASS] simd_v128_elem ALL PASS") 0))
+
+;; Runner discovery compiles this test with --link-exe and libm/libdl (Linux x86-64).
+(def main () -> i64 (!exec !io !ffi !fs !fs-ro !try)
+  (let* ((so (sh/getenv "ALIEN_V128_ELEM_SO")) (alien (sh/getenv-or "ALIEN" "build/alien")) (ld (sh/which "ld")))
+    (cond ((stringp so) (if (equal (sh/getenv "ALIEN_V128_ELEM_BENCH_ONLY") "1") (benchmark! so) (native! so)))
+          ((or (null ld) (null (sh/which "nm")) (null (sh/which "cmp")) (not (sh/exec-p alien)))
+           (print "[SKIP-SUITE] simd_v128_elem needs alien, ld, cmp and nm") 0)
+          (t (sh/with-temp-dir "v128-elem" (lambda ((dir str)) -> i64 (suite! alien ld dir)))))))
