@@ -166,6 +166,7 @@
 ;; The directory rule through each entry point of the gate.
 (def- density-cases () -> (list any)
   (list
+    (vec "a push that deletes a module of the gate fails" "new m0; g rm -q tools/scripts/pre_push/playground.aln; ci \"d\n\n$three\"" (to-main "m0") 1 "forbidden deletion of tools/scripts/pre_push/playground.aln")
     (vec "a 51st staged file fails" "new m0; echo x > full/x; g add -A" (staged "m0") 1 "full has 51 files, limit 50")
     (vec "a 51st file on a topic push fails" "ci a" (topic "m0") 1 "full has 51 files, limit 50")
     (vec "a 51st file on a push to main fails" "true" (to-main "m0") 1 "full has 51 files, limit 50")
@@ -1017,7 +1018,7 @@
     (vec "os-d2" 31 (d2-cases))
     (vec "large-moves" 4 (large-cases))
     (vec "reverts" 15 (revert-cases))
-    (vec "density" 15 (density-cases))
+    (vec "density" 16 (density-cases))
     (vec "settings" 10 (settings-cases))
     (vec "docs" 12 (docs-cases))
     (vec "tradeoff" 4 (tradeoff-cases))

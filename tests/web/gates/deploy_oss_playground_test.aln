@@ -179,17 +179,17 @@
 ;; True when every input appears in xs as itself or with the given directory suffix.
 (def- all-covered-p ((ins (list str)) (xs (list str)) (dir-sfx str)) -> bool
   (or (null ins) (and (or (has-str-p xs (car ins)) (has-str-p xs (cat (car ins) dir-sfx))) (all-covered-p (cdr ins) xs dir-sfx))))
-;; Verifies the watched-input list is 1:1 across deploy_oss_playground.aln, check_pre_push.aln, and deploy-playground.yml.
+;; Verifies the watched-input list is 1:1 across deploy_oss_playground.aln, the module playground.aln of check_pre_push.aln, and deploy-playground.yml.
 (def- test-sync ((root str) (fails i64)) -> i64 (!io !fs-ro !exec !try)
   (let* ((ins (drop-empty (s/split-lines (at (deploy root root (list "--print-inputs")) 1)) nil))
-         (cpp (read-file (sh/path-join root "tools/scripts/check_pre_push.aln")))
-         (a (string-find cpp "(def- playground-input-prefixes" 0)) (b (if (fx< a 0) -1 (string-find cpp "\n;;" a)))
+         (cpp (read-file (sh/path-join root "tools/scripts/pre_push/playground.aln")))
+         (a (string-find cpp "(def playground-input-prefixes" 0)) (b (if (fx< a 0) -1 (string-find cpp "\n  ;;" a)))
          (lits (if (fx< b 0) nil (quoted-strs (sub cpp a b) 0 nil)))
          (yps (yml-paths (s/split-lines (read-file (sh/path-join root "tools/ci/deploy-playground.yml"))) nil)))
     (->> fails
          (chk (fx= (len ins) 26) (cat "--print-inputs lists 26 watched inputs (got " (str (len ins)) ")"))
          (chk (has-str-p ins "tools/common") "--print-inputs watches tools/common (shared Makefile scanner)")
-         (chk (and (fx= (len lits) (len ins)) (all-covered-p ins lits "/")) "check_pre_push.aln watched prefixes match --print-inputs 1:1")
+         (chk (and (fx= (len lits) (len ins)) (all-covered-p ins lits "/")) "pre_push/playground.aln watched prefixes match --print-inputs 1:1")
          (chk (and (fx= (len yps) (fx+ (len ins) 1)) (all-covered-p ins yps "/**") (has-str-p yps "tools/scripts/deploy_oss_playground.aln"))
               "deploy-playground.yml push paths match --print-inputs 1:1 (+ the deploy tool)"))))
 ;; Verifies --check against the bare remote for missing, matching, stale, malformed, and duplicate-key stamps plus strict fetch.
