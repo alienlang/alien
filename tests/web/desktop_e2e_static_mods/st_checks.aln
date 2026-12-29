@@ -1,0 +1,186 @@
+;;; tests/web/desktop_e2e_static_mods/st_checks.aln -- Group static checks for desktop_e2e_static.
+
+(module desktop_e2e_static_mods.st_checks
+  (export check-g1-static check-g10d-gif check-g11a-static check-g11f-publish-pages check-g11-css check-g12-static check-g13-static check-g14-static)
+
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import web_test_helpers :as h)
+  (import desktop_e2e_static_mods.st_core :only (chk jstr-eq read-json-map count-loc count-split-nl check-digests-loop exec-bounded PUBLISH_BUILD_SECS bounded-failure bytes-of EXPECTED_AOSD1 WORKLET_SHA256_PIN))
+  (import desktop_e2e_static_mods.st_scan :only (has-html-sink has-http-url find-rel-mjs-loop))
+  (import desktop_e2e_static_mods.st_wasm :only (wasm-import-count))
+  (import desktop_e2e_static_mods.st_css :only (norm-css css-rule-has))
+  (import desktop_e2e_static_mods.st_pub :only (run-gif-neg build-over256-loop check-rel-imports-loop run-pub-check))
+  (import desktop_e2e_static_mods.st_neg_csp :only (check-pub-csp-svg-negatives))
+  (import desktop_e2e_static_mods.st_neg_struct :only (check-pub-struct-wasm-negatives))
+
+  ;; Group 1 static checks: manifest AOSD1, desktop_host.mjs sinks & <=1500 LOC, web_digests SHA-256.
+  (def check-g1-static ((dist-dir str)) -> bool !fs-ro
+    (let* ((man (read-json-map (sh/path-join dist-dir "manifest.json")))
+           (host-src (read-file (sh/path-join dist-dir "desktop_host.mjs")))
+           (wd (j/jget-map man "web_digests" (map))))
+      (chk (jstr-eq man "aosd1_digest" (EXPECTED_AOSD1)) "manifest AOSD1 golden digest mismatch")
+      (chk (not (has-html-sink host-src)) "forbidden DOM HTML sink in desktop_host.mjs")
+      (chk (fx<= (count-split-nl host-src) 1500) "desktop_host.mjs exceeded 1500 LOC budget")
+      (check-digests-loop dist-dir (map-keys wd) wd)))
+
+  ;; Group 10d: render_showcase_gif.aln rejects path traversal, absolute path, non-numeric delay, and > 256 frames.
+  (def check-g10d-gif ((root str)) -> bool (!fs-ro !fs-rw !exec !try)
+    (run-gif-neg root "../secret.png 10\n" "path traversal ../secret.png" "invalid manifest filename")
+    (run-gif-neg root "/etc/passwd 10\n" "absolute path /etc/passwd" "invalid manifest filename")
+    (run-gif-neg root "frame_001.png abc\n" "non-numeric delay abc" "invalid frame delay")
+    (run-gif-neg root (build-over256-loop 1 (strbuf-new 4096)) "> 256 frames" "exceeds 256 frame limit"))
+
+  ;; Check modular ES file caps, zero HTML sinks, and assets_sha256 pins for Group 11a.
+  (def- check-g11a-caps ((dist-dir str) (caps (list (pair str i64))) (assets (map str any))) -> bool !fs-ro
+    (if (null caps)
+      t
+      (let* ((fname (car (car caps)))
+             (max-loc (cdr (car caps)))
+             (fpath (sh/path-join dist-dir fname)))
+        (chk (sh/file-p fpath) (cat "missing " fname " in " dist-dir))
+        (let* ((src (read-file fpath))
+               (loc (count-loc src))
+               (dg (s/bytes-to-hex (sha256 src))))
+          (chk (fx<= loc max-loc) (cat fname " exceeded " (str max-loc) " LOC cap (" (str loc) ")"))
+          (chk (not (has-html-sink src)) (cat "forbidden HTML sink in " fname))
+          (chk (equal dg (j/jget-str assets fname "")) (cat "assets_sha256 mismatch for " fname))
+          (check-g11a-caps dist-dir (cdr caps) assets)))))
+
+  ;; Group 11a: modular ES split + LOC caps + desktop_manifest.json SHA-256 pins + index.html CSP/URLs.
+  (def check-g11a-static ((dist-dir str)) -> bool !fs-ro
+    (let* ((man (read-json-map (sh/path-join dist-dir "desktop_manifest.json")))
+           (assets (j/jget-map man "assets_sha256" (map)))
+           (idx (read-file (sh/path-join dist-dir "index.html"))))
+      (chk (jstr-eq man "aosd1_sha256" (EXPECTED_AOSD1)) "desktop_manifest aosd1_sha256 mismatch")
+      (chk (and (has man "kernel") (has man "workers") (has man "worker_sha256") (has man "worklet_sha256"))
+           "desktop_manifest missing required top-level keys")
+      (check-g11a-caps dist-dir
+        (list (cons "desktop_host.mjs" 1050) (cons "desktop_wm_input.mjs" 520)
+              (cons "desktop_media_bridge.mjs" 520) (cons "desktop_attack_lab.mjs" 350)
+              (cons "desktop_browser_v16_bridge.mjs" 350) (cons "desktop_worker.mjs" 1500)
+              (cons "desktop_worklet.mjs" 1500))
+        assets)
+      (chk (s/contains idx "Content-Security-Policy") "index.html missing Content-Security-Policy")
+      (chk (s/contains idx "img-src 'self' blob: data:") "index.html missing img-src 'self' blob: data:")
+      (chk (not (has-http-url idx)) "index.html must contain zero external http/https URLs")
+      t))
+
+  ;; Group 11f: publish_pages.aln --out-dir / --check-dir + import pinning + all negative tamper/CSP/SVG/Wasm checks.
+  (def check-g11f-publish-pages ((root str) (dist-dir str)) -> bool (!fs-ro !fs-rw !exec !try)
+    (sh/with-temp-dir "alien-pages-e2e"
+      (lambda ((tmp-dir str)) -> bool
+        (let* ((runner (sh/path-join root "build/alien-run"))
+               (script (sh/path-join root "examples/alien_os/desktop/publish_pages.aln"))
+               (r-out (exec-bounded (list runner "--lib-dir" (sh/path-join root "lib") script "--out-dir" tmp-dir)
+                                    (PUBLISH_BUILD_SECS)))
+               (_c0 (chk (fx= (at r-out 0) 0) (bounded-failure "publish_pages --out-dir" r-out (PUBLISH_BUILD_SECS))))
+               (pages-raw (read-file (sh/path-join tmp-dir "pages_sha256.json")))
+               (pages-sha (s/bytes-to-hex (sha256 pages-raw)))
+               (orig-dman (read-file (sh/path-join tmp-dir "desktop_manifest.json")))
+               (_c1 (chk (fx= (run-pub-check root tmp-dir (list "--expected-manifest-sha256" pages-sha)) 0)
+                         "publish_pages --check-dir --expected-manifest-sha256 failed"))
+               (pj (cdr (j/decode pages-raw)))
+               (fmap (j/jget-map pj "files" (map)))
+               (fkeys (map-keys fmap))
+               (pub-w-sha (s/bytes-to-hex (sha256 (read-file (sh/path-join tmp-dir "alien_os_desktop.wasm")))))
+               (dist-w-sha (s/bytes-to-hex (sha256 (read-file (sh/path-join dist-dir "alien_os_desktop.wasm"))))))
+          (chk (equal pub-w-sha dist-w-sha) "published alien_os_desktop.wasm must match DIST_DIR bytes")
+          (chk (jstr-eq pj "aosd1_sha256" (EXPECTED_AOSD1)) "pages_sha256.json aosd1_sha256 mismatch")
+          (chk (fx= (length fkeys) 50) (cat "pages_sha256.json expected 50 files, got " (str (length fkeys))))
+          ;; Relative './*.mjs' import coverage + positive/negative controls (comments/strings ignored; CR/LS/PS & ${...} scanned)
+          (let* ((dh (check-rel-imports-loop tmp-dir fkeys fmap 0))
+                 (ls (bytes-of (list 226 128 168)))
+                 (ps (bytes-of (list 226 128 169)))
+                 (neg-src (cat "// import './in_line_comment.mjs'\r"
+                               "import './after_cr.mjs';\n"
+                               "// cmt-ls" ls "import './after_ls.mjs';\n"
+                               "// cmt-ps" ps "import './after_ps.mjs';\n"
+                               "/* import('./in_block_comment.mjs') */\n"
+                               "const s1 = './not_an_import.mjs';\n"
+                               "const s2 = \"import './in_string.mjs'\";\n"
+                               "const s3 = `import './in_tpl_text.mjs' ${await import('./in_tpl_expr.mjs')}`;\n"
+                               "const q = /[']/; import './after_regex.mjs';\n"
+                               "const x = await import('./missing_lazy.mjs');\n"
+                               "const y = await import('./with_opts.mjs', { with: {} });\n"
+                               "import './missing_side.mjs';\n"))
+                 (neg (find-rel-mjs-loop neg-src 0 nil)))
+            (chk (fx> dh 0) "import checker must cover dynamic import('./desktop_wireless_bridge.mjs')")
+            (chk (equal neg (list "after_cr.mjs" "after_ls.mjs" "after_ps.mjs" "in_tpl_expr.mjs"
+                                  "after_regex.mjs" "missing_lazy.mjs" "with_opts.mjs" "missing_side.mjs"))
+                 "controls: CR/LS/PS/tpl-expr/regex/dynamic/options/side-effect imports must match; comments/strings ignored"))
+          (check-pub-struct-wasm-negatives root tmp-dir pages-raw orig-dman)
+          (check-pub-csp-svg-negatives root tmp-dir pages-raw orig-dman)))))
+
+  ;; Group 11 Mobile Safari EV-R CSS checks on examples/alien_os/desktop/web/desktop.css + negative controls.
+  (def check-g11-css ((root str)) -> bool !fs-ro
+    (let* ((raw (read-file (sh/path-join root "examples/alien_os/desktop/web/desktop.css")))
+           (ncss (norm-css raw)))
+      (chk (css-rule-has ncss "input,textarea,select" "font-size:max(16px,1em)")
+           "desktop.css must guard form controls at >=16px against iOS Safari auto-zoom")
+      (chk (css-rule-has ncss ".pass-input" "font-size:16px") ".pass-input must specify font-size: 16px")
+      (chk (css-rule-has ncss ".ime-proxy" "font-size:16px") ".ime-proxy must specify font-size: 16px")
+      (chk (not (css-rule-has (norm-css "@media print { .pass-input { font-size: 16px; } }") ".pass-input" "font-size:16px"))
+           "CSS guard must reject @media-nested rules")
+      (chk (not (css-rule-has (norm-css ".pass-input { .child { color: red; font-size: 16px; } }") ".pass-input" "font-size:16px"))
+           "CSS guard must reject declarations nested inside child rules")
+      (chk (not (css-rule-has (norm-css ".pass-input { --probe: var(--missing, ;font-size:16px;); }") ".pass-input" "font-size:16px"))
+           "CSS guard must ignore semicolons inside function parens")
+      (chk (not (css-rule-has (norm-css ".pass-input { content: \";font-size:16px;\"; }") ".pass-input" "font-size:16px"))
+           "CSS guard must ignore declaration text inside quoted strings")
+      (chk (not (css-rule-has (norm-css "/* .pass-input { font-size: 16px; } */") ".pass-input" "font-size:16px"))
+           "CSS guard must ignore commented-out rules")
+      t))
+
+  ;; Group 12 static checks: manifest gzip caps, browser_v16 pin, zero HTML/eval sinks & assets_sha256.
+  (def check-g12-static ((dist-dir str)) -> bool !fs-ro
+    (let* ((man (read-json-map (sh/path-join dist-dir "desktop_manifest.json")))
+           (kern (j/jget-map man "kernel" (map)))
+           (bv16 (j/jget-map man "browser_v16" (map)))
+           (assets (j/jget-map man "assets_sha256" (map))))
+      (chk (fx<= (j/jget-int kern "gzip_bytes" 9999999) 600000) "alien_os_desktop.wasm gzip must stay <= 600000 B")
+      (chk (jstr-eq bv16 "file" "alien_browser_v16.wasm") "desktop_manifest.json must pin browser_v16")
+      (chk (fx<= (j/jget-int bv16 "gzip_bytes" 9999999) (fx* 550 1024)) "alien_browser_v16.wasm gzip must stay <= 550 KiB")
+      (let* ((f1 "desktop_attack_lab.mjs")
+             (s1 (read-file (sh/path-join dist-dir f1)))
+             (f2 "desktop_browser_v16_bridge.mjs")
+             (s2 (read-file (sh/path-join dist-dir f2))))
+        (chk (and (not (has-html-sink s1)) (not (h/has-eval-call s1 0)) (not (h/has-new-function s1 0 nil))
+                  (equal (s/bytes-to-hex (sha256 s1)) (j/jget-str assets f1 "")))
+             "desktop_attack_lab.mjs static sink/digest check failed")
+        (chk (and (not (has-html-sink s2)) (not (h/has-eval-call s2 0)) (not (h/has-new-function s2 0 nil))
+                  (equal (s/bytes-to-hex (sha256 s2)) (j/jget-str assets f2 "")))
+             "desktop_browser_v16_bridge.mjs static sink/digest check failed")
+        t)))
+
+  ;; Group 13 static check: examples/alien_os/desktop/web/desktop_host.mjs LOC < 1050.
+  (def check-g13-static ((root str)) -> bool !fs-ro
+    (let* ((src (read-file (sh/path-join root "examples/alien_os/desktop/web/desktop_host.mjs")))
+           (n (count-split-nl src)))
+      (chk (fx< n 1050) (cat "desktop_host.mjs LOC (" (str n) ") must stay < 1050"))
+      t))
+
+  ;; Group 14 static checks: host < 1050 LOC, worklet SHA-256, manifest budgets/exports, ADSP 0 imports.
+  (def check-g14-static ((root str) (dist-dir str)) -> bool !fs-ro
+    (let* ((host-src (read-file (sh/path-join root "examples/alien_os/desktop/web/desktop_host.mjs")))
+           (host-loc (fx- (count-split-nl host-src) 1))
+           (wkl-sha (s/bytes-to-hex (sha256 (read-file (sh/path-join root "examples/alien_os/desktop/web/desktop_worklet.mjs")))))
+           (man (read-json-map (sh/path-join dist-dir "desktop_manifest.json")))
+           (kern (j/jget-map man "kernel" (map)))
+           (ws (j/jget-map man "workers" (map)))
+           (term (j/jget-map ws "alien_term" (map)))
+           (adsp (j/jget-map man "audio_dsp" (map)))
+           (adsp-bytes (read-file (sh/path-join dist-dir "alien_audio_dsp.unshared.wasm"))))
+      (chk (fx< host-loc 1050) (cat "desktop_host.mjs must be < 1050 LOC, got " (str host-loc)))
+      (chk (equal wkl-sha (WORKLET_SHA256_PIN)) "desktop_worklet.mjs SHA-256 mismatch")
+      (chk (jstr-eq man "aosd1_digest" (EXPECTED_AOSD1)) "desktop_manifest aosd1_digest mismatch")
+      (chk (fx= (len (j/jget-vec kern "exports" (vec))) 20) "kernel must have 20 exports")
+      (chk (fx<= (j/jget-int kern "gzip_bytes" 9999999) 385000) "kernel gzip_bytes > 385000")
+      (chk (fx<= (j/jget-int term "gzip_bytes" 9999999) 46080) "alien_term.wasm gzip_bytes > 46080")
+      (h/chk-eq-i (j/jget-int term "max_pages" -1) 64 "alien_term max_pages must be 64")
+      (chk (fx<= (j/jget-int adsp "gzip_bytes" 9999999) 40960) "alien_audio_dsp.unshared.wasm gzip_bytes > 40960")
+      (chk (fx= (wasm-import-count adsp-bytes) 0) "alien_audio_dsp.unshared.wasm must have 0 imports")
+      t))
+
+)

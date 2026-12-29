@@ -1,0 +1,87 @@
+;;; tests/web/desktop_e2e_static_mods/st_css.aln -- CSS normalization and rule matching for desktop_e2e_static.
+
+(module desktop_e2e_static_mods.st_css
+  (export norm-css css-rule-has)
+
+  ;; True when byte c is CSS punctuation around which optional whitespace is stripped during normalization.
+  (def- css-punct-p ((c i64)) -> bool
+    (or (fx= c 44) (fx= c 58) (fx= c 59) (fx= c 40) (fx= c 41) (fx= c 123) (fx= c 125)))
+
+  ;; Skip a CSS quoted string literal starting after quote byte q (handles backslash escapes); returns next index.
+  (def- skip-css-str ((css str) (i i64) (n i64) (q i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte css i) 92) (skip-css-str css (fx+ i 2) n q))
+      ((fx= (byte css i) q) (fx+ i 1))
+      (t (skip-css-str css (fx+ i 1) n q))))
+
+  ;; Single-pass O(N) CSS comment-stripping, string-redacting, and whitespace normalizer.
+  (def- norm-css-loop ((css str) (i i64) (n i64) (prev-p bool) (pend-sp bool) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((c (byte css i)))
+        (cond
+          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte css (fx+ i 1)) 42))
+           (let ((e (string-find css "*/" (fx+ i 2))))
+             (norm-css-loop css (if (fx< e 0) n (fx+ e 2)) n prev-p (not prev-p) sb)))
+          ((or (fx= c 34) (fx= c 39))
+           (let ((nxt (skip-css-str css (fx+ i 1) n c)))
+             (norm-css-loop css nxt n nil nil (strbuf-push-byte! (strbuf-push-byte! sb c) c))))
+          ((or (fx= c 32) (and (fx>= c 9) (fx<= c 13)))
+           (norm-css-loop css (fx+ i 1) n prev-p (not prev-p) sb))
+          ((css-punct-p c)
+           (norm-css-loop css (fx+ i 1) n t nil (strbuf-push-byte! sb c)))
+          (t
+           (if pend-sp
+             (norm-css-loop css (fx+ i 1) n nil nil (strbuf-push-byte! (strbuf-push-byte! sb 32) c))
+             (norm-css-loop css (fx+ i 1) n nil nil (strbuf-push-byte! sb c))))))))
+
+  ;; Normalize raw CSS source into comment-free, string-redacted, canonical whitespace form.
+  (def norm-css ((raw str)) -> str
+    (norm-css-loop raw 0 (len raw) t nil (strbuf-new (len raw))))
+
+  ;; Scan directly inside a CSS rule block (starting right after '{') matching exact declaration decl ONLY at rel-depth 0 & paren-d 0.
+  (def- css-block-direct-has ((ncss str) (i i64) (n i64) (rel-d i64) (par-d i64) (seg-start i64) (decl str)) -> bool
+    (if (fx>= i n) nil
+      (let ((c (byte ncss i)))
+        (cond
+          ((fx= c 40)
+           (css-block-direct-has ncss (fx+ i 1) n rel-d (fx+ par-d 1) seg-start decl))
+          ((fx= c 41)
+           (css-block-direct-has ncss (fx+ i 1) n rel-d (if (fx> par-d 0) (fx- par-d 1) 0) seg-start decl))
+          ((fx= c 123)
+           (css-block-direct-has ncss (fx+ i 1) n (fx+ rel-d 1) par-d (fx+ i 1) decl))
+          ((fx= c 125)
+           (if (fx= rel-d 0)
+             (and (fx= par-d 0) (equal (sub ncss seg-start i) decl))
+             (css-block-direct-has ncss (fx+ i 1) n (fx- rel-d 1) par-d (fx+ i 1) decl)))
+          ((and (fx= c 59) (fx= rel-d 0) (fx= par-d 0))
+           (if (equal (sub ncss seg-start i) decl)
+             t
+             (css-block-direct-has ncss (fx+ i 1) n 0 0 (fx+ i 1) decl)))
+          (t
+           (css-block-direct-has ncss (fx+ i 1) n rel-d par-d seg-start decl))))))
+
+  ;; Walk normalized CSS tracking brace depth; match ONLY depth-0 top-level rules `sel{...}` with direct declaration decl.
+  (def- css-top-rule-loop ((ncss str) (i i64) (n i64) (depth i64) (hdr-start i64) (sel str) (decl str)) -> bool
+    (if (fx>= i n) nil
+      (let ((c (byte ncss i)))
+        (cond
+          ((fx= c 123)
+           (if (and (fx= depth 0)
+                    (equal (sub ncss hdr-start i) sel)
+                    (css-block-direct-has ncss (fx+ i 1) n 0 0 (fx+ i 1) decl))
+             t
+             (css-top-rule-loop ncss (fx+ i 1) n (fx+ depth 1) (fx+ i 1) sel decl)))
+          ((fx= c 125)
+           (let ((nd (if (fx> depth 0) (fx- depth 1) 0)))
+             (css-top-rule-loop ncss (fx+ i 1) n nd (fx+ i 1) sel decl)))
+          ((and (fx= c 59) (fx= depth 0))
+           (css-top-rule-loop ncss (fx+ i 1) n 0 (fx+ i 1) sel decl))
+          (t
+           (css-top-rule-loop ncss (fx+ i 1) n depth hdr-start sel decl))))))
+
+  ;; Verify an unconditional top-level CSS rule `sel { ... }` contains direct exact declaration decl.
+  (def css-rule-has ((ncss str) (sel str) (decl str)) -> bool
+    (css-top-rule-loop ncss 0 (len ncss) 0 0 sel decl))
+
+)

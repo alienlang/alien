@@ -1,0 +1,81 @@
+;;; tests/web/desktop_e2e_static_mods/st_neg_struct.aln -- Structural and Wasm negatives for publish_pages for desktop_e2e_static.
+
+(module desktop_e2e_static_mods.st_neg_struct
+  (export check-pub-struct-wasm-negatives)
+
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import desktop_e2e_static_mods.st_core :only (chk bytes-of))
+  (import desktop_e2e_static_mods.st_pub :only (chk-pub-rej repin-pic-wasm run-pub-check restore-manifests))
+
+  ;; Run structural, symlink, stray, smuggle, AOSD1-zero, and Wasm section negatives for publish_pages.aln.
+  (def check-pub-struct-wasm-negatives ((root str) (tmp-dir str) (pages-raw str) (orig-dman str)) -> bool (!fs-ro !fs-rw !exec !try)
+    ;; Neg 0: wrong --expected-manifest-sha256
+    (chk-pub-rej root tmp-dir (list "--expected-manifest-sha256" (s/repeat "0" 64))
+                 "publish_pages --check-dir MUST reject wrong --expected-manifest-sha256")
+    ;; Neg 1: 1-byte tamper in desktop_host.mjs
+    (let* ((hp (sh/path-join tmp-dir "desktop_host.mjs"))
+           (ho (read-file hp)))
+      (write-file hp (cat ho "\n"))
+      (chk-pub-rej root tmp-dir nil "publish_pages --check-dir MUST reject tampered file")
+      (write-file hp ho))
+    ;; Neg 2: symlink replacement on desktop.css (target inside isolated temp dir so cleanup always succeeds)
+    (sh/with-temp-dir "alien-css-sym"
+      (lambda ((sym-dir str)) -> bool
+        (let* ((cp (sh/path-join tmp-dir "desktop.css"))
+               (co (read-file cp))
+               (ext (sh/path-join sym-dir "desktop.css")))
+          (write-file ext co)
+          (sys-unlink cp)
+          (chk (fx= (at (sh/exec-cmd (list "ln" "-s" ext cp) "") 0) 0) "ln -s failed")
+          (chk-pub-rej root tmp-dir nil "publish_pages --check-dir MUST reject symlinks")
+          (sys-unlink cp)
+          (write-file cp co)
+          t)))
+    ;; Neg 3: whitespace-prefixed stray file " index.html"
+    (let ((ws (sh/path-join tmp-dir " index.html")))
+      (write-file ws "<html>stray</html>")
+      (chk-pub-rej root tmp-dir nil "Neon M2: must reject whitespace-prefixed ' index.html'")
+      (sys-unlink ws))
+    ;; Neg 4: smuggled evil.js in pages_sha256.json
+    (let* ((ep (sh/path-join tmp-dir "evil.js"))
+           (eb "console.log(1);\n")
+           (pj (cdr (j/decode pages-raw)))
+           (fs0 (j/jget-map pj "files" (map)))
+           (ent (put (put (map) "sha256" (s/bytes-to-hex (sha256 eb))) "bytes" (len eb))))
+      (write-file ep eb)
+      (write-file (sh/path-join tmp-dir "pages_sha256.json") (j/encode (put pj "files" (put fs0 "evil.js" ent))))
+      (chk-pub-rej root tmp-dir nil "Sol L1: must reject smuggled evil.js in pages_sha256.json")
+      (sys-unlink ep)
+      (restore-manifests tmp-dir pages-raw orig-dman))
+    ;; Neg 7: zeroed aosd1_sha256 across all manifests
+    (let* ((z64 (s/repeat "0" 64))
+           (dm0 (put (put (cdr (j/decode orig-dman)) "aosd1_sha256" z64) "aosd1_digest" z64))
+           (dm-str (j/encode dm0))
+           (dm-ent (put (put (map) "sha256" (s/bytes-to-hex (sha256 dm-str))) "bytes" (len dm-str)))
+           (pj0 (cdr (j/decode pages-raw)))
+           (fs0 (j/jget-map pj0 "files" (map)))
+           (pj1 (put (put pj0 "aosd1_sha256" z64) "files" (put (put fs0 "desktop_manifest.json" dm-ent) "manifest.json" dm-ent))))
+      (write-file (sh/path-join tmp-dir "desktop_manifest.json") dm-str)
+      (write-file (sh/path-join tmp-dir "manifest.json") dm-str)
+      (write-file (sh/path-join tmp-dir "pages_sha256.json") (j/encode pj1))
+      (chk-pub-rej root tmp-dir nil "Opus L4: must reject zeroed/mismatched aosd1_sha256")
+      (restore-manifests tmp-dir pages-raw orig-dman))
+    ;; Neg 12 + 12b: Wasm LEB128 overflow, unknown section id 14, duplicate type section, valid 5-byte LEB128 custom section
+    (let* ((pp (sh/path-join tmp-dir "alien_pic.wasm"))
+           (po (read-file pp)))
+      (repin-pic-wasm tmp-dir orig-dman pages-raw
+        (bytes-of (list 0 97 115 109 1 0 0 0 2 128 128 128 128 112)))
+      (chk-pub-rej root tmp-dir nil "must reject Wasm LEB128 u32 overflow")
+      (repin-pic-wasm tmp-dir orig-dman pages-raw (cat po (bytes-of (list 14 0))))
+      (chk-pub-rej root tmp-dir nil "must reject unknown Wasm section id 14")
+      (repin-pic-wasm tmp-dir orig-dman pages-raw (cat po (bytes-of (list 1 1 0))))
+      (chk-pub-rej root tmp-dir nil "must reject duplicate Wasm type section")
+      (repin-pic-wasm tmp-dir orig-dman pages-raw
+        (cat po (bytes-of (list 0 133 128 128 128 0 4 97 98 99 100))))
+      (chk (fx= (run-pub-check root tmp-dir nil) 0) "must accept valid 5-byte LEB128 custom section size")
+      (write-file pp po)
+      (restore-manifests tmp-dir pages-raw orig-dman)))
+
+)

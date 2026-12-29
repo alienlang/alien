@@ -1,0 +1,79 @@
+;;; tests/web/desktop_e2e_ops_b_mods/ob_g8_c.aln -- Group 8 fixes 8, 9 and 11 for desktop_e2e_ops_b.
+
+(module desktop_e2e_ops_b_mods.ob_g8_c
+  (export op-g8-c)
+
+  (import web_bridge :as b)
+  (import desktop_e2e_ops_a :as da)
+
+  ;; Group 8 fixes 8, 9, 11 + output merge.
+  (def op-g8-c () -> (list any)
+    (list
+      ;; Fix 8
+      (b/s-let "oW8" (b/ropt (list "global" "Worker"))) (b/s-let "oF8" (b/ropt (list "global" "fetch")))
+      (b/s-let "mode8" "error_decode") (b/s-let "ws8" (b/jvec))
+      (b/s-try-blk
+        (list
+          (b/s-set "global" "fetch" (b/jafn (list "u") (list (b/s-read "_b" (b/jcat (list (b/r "DIST_DIR") "/" (b/jrep1 (b/sstr (b/r "u")) "./" ""))) "bin")) (b/jmap (list (cons "ok" (b/jt)) (cons "arrayBuffer" (b/jafn nil nil (b/ab (b/r "_b"))))))))
+          (b/s-mk "W8" "mock_worker" (b/jmap (list
+            (cons "onInit" (b/jfn (list "self") (list (b/s-push "ws8" (b/r "self"))) (b/jundef)))
+            (cons "onPost" (b/jfn (list "m" "self") (list
+              (b/s-if (b/jeq (b/rp (list "m" "type")) "boot")
+                (list (b/s-if (b/jne (b/r "mode8") "hang_boot")
+                  (list (b/s-call0 "queueMicrotask" (list (b/jfn nil (list (b/s-call0 (list "self" "emit") (list "message" (b/jmap (list (cons "data" (b/jmap (list (cons "type" "boot_ok") (cons "cid" (b/rp (list "m" "expectedCid"))) (cons "memMin" 16) (cons "memMax" (b/rp (list "m" "maxPages"))))))))))) (b/jundef))))))))
+              (b/s-if (b/jeq (b/rp (list "m" "type")) "step")
+                (list (b/s-call0 "queueMicrotask" (list (b/jfn nil (list (b/s-call0 (list "self" "emit") (list "message" (b/jmap (list (cons "data" (b/jmap (list (cons "type" "step_ok") (cons "reqId" (b/rp (list "m" "reqId"))) (cons "result" 42))))))))) (b/jundef))))))
+              (b/s-if (b/jand (list (b/jeq (b/rp (list "m" "type")) "decode_tile") (b/jeq (b/r "mode8") "error_decode")))
+                (list (b/s-call0 "queueMicrotask" (list (b/jfn nil (list (b/s-call0 (list "self" "emit") (list "error" (b/jmap (list (cons "message" "crash")))))) (b/jundef)))))))
+              (b/jundef))))))
+          (b/s-set "global" "Worker" (b/r "W8"))
+          (da/load-kern "k8") (b/s-new "s8" (list "dh" "DesktopHostShim") (list (b/r "k8") (b/jmap (list (cons "framedRo" (b/jf)) (cons "workerRpcTimeoutMs" 25)))))
+          (b/s-set "s8" "manifest" (b/r "MAN"))
+          (b/s-call0 (list "s8" "bootDesktop") (list 640 400 1000))
+          (b/s-call "_u8" (list "s8" "unlockWithFixture") (list "alien-demo-unlock" 1100))
+          (b/s-mut "mode8" "error_decode") (b/s-call "d1" (list "s8" "decodeFilesTiles") nil)
+          (b/s-let "st1" (b/jmap (list (cons "t" (b/rp (list "ws8" 0 "terminated"))) (cons "aj" (b/rp (list "s8" "decoderPool" "activeJobId"))) (cons "rs" (b/rp (list "s8" "decoderPool" "retiringSlots"))) (cons "ab" (b/rp (list "s8" "decoderPool" "abortedCount"))))))
+          (b/s-mut "mode8" "hang_decode") (b/s-call "d2" (list "s8" "decodeFilesTiles") nil)
+          (b/s-let "st2" (b/jmap (list (cons "t" (b/rp (list "ws8" 1 "terminated"))) (cons "aj" (b/rp (list "s8" "decoderPool" "activeJobId"))) (cons "rs" (b/rp (list "s8" "decoderPool" "retiringSlots"))) (cons "ab" (b/rp (list "s8" "decoderPool" "abortedCount"))))))
+          (b/s-mut "mode8" "hang_boot") (b/s-call "d3" (list "s8" "ensureCertifiedWorker") (list "alien-files"))
+          (b/s-let "st3" (b/jmap (list (cons "t" (b/rp (list "ws8" 2 "terminated"))) (cons "pb" (b/rp (list "s8" "_pendingBoots" "size"))))))
+          (b/s-set "res" "f8" (b/jmap (list (cons "uLs" (b/rp (list "_u8" "lock_state"))) (cons "d1" (b/r "d1")) (cons "st1" (b/r "st1")) (cons "d2" (b/r "d2")) (cons "st2" (b/r "st2")) (cons "d3Null" (b/jisnull (b/r "d3"))) (cons "st3" (b/r "st3"))))))
+        "" nil (list (b/s-set "global" "Worker" (b/r "oW8")) (b/s-set "global" "fetch" (b/r "oF8"))))
+      ;; Fix 9
+      (da/load-kern "k9")
+      (b/s-let "mb9" (b/utf8 (b/jstr (b/jmap (list (cons "w" 512) (cons "h" 300) (cons "now_ms" 1000) (cons "framed_ro" (b/jf)) (cons "host_nonce" (b/rep "0123456789abcdef" 4)))))))
+      (b/s-call "mp9" (list "k9" "_allocBytes") (list (b/r "mb9")))
+      (b/s-try-blk
+        (list (b/s-call "_brB" (list "k9" "_readBytes") (list (b/jfn (list "p" "c") (list (b/s-call "_r" (list "k9" "e" "os_k_boot") (list (b/bi 7) (b/bi 0) (b/r "mp9") (b/bi (b/jlen (b/r "mb9"))) (b/r "p") (b/bi (b/r "c"))))) (b/r "_r"))))
+              (b/s-let "br9" (b/jparse (b/utf8of (b/r "_brB")))))
+        "" nil (list (b/s-call0 (list "k9" "e" "alien_wasm_free") (list (b/r "mp9")))))
+      (b/s-let "tok9" (b/rp (list "br9" "host_token")))
+      (b/s-call "h1" (list "k9" "execRawHandle") (list (b/jmap (list (cons "ep" "host") (cons "host_token" (b/r "tok9")) (cons "host_ctrl" (b/jmap (list (cons "op" "host_fb_slice") (cons "offset" 0) (cons "len" 64))))))))
+      (b/s-call "_b1" (list "k9" "_readBytes") (list (b/jfn (list "p" "c") (list (b/s-call "_r" (list "k9" "e" "os_k_read") (list (b/bi (b/r "h1")) (b/r "p") (b/bi (b/r "c"))))) (b/r "_r"))))
+      (b/s-call "rc9" (list "k9" "execJson") (list (b/jmap (list (cons "ep" "host") (cons "host_token" (b/r "tok9")) (cons "host_ctrl" (b/jmap (list (cons "op" "host_recompose") (cons "w" 560) (cons "h" 320))))))))
+      (b/s-call "st1_9" (list "k9" "readHandleJson") (list (b/r "h1")))
+      (b/s-call "h2" (list "k9" "execRawHandle") (list (b/jmap (list (cons "ep" "host") (cons "host_token" (b/r "tok9")) (cons "host_ctrl" (b/jmap (list (cons "op" "host_fb_slice") (cons "offset" 0) (cons "len" 64))))))))
+      (b/s-call "_b2" (list "k9" "_readBytes") (list (b/jfn (list "p" "c") (list (b/s-call "_r" (list "k9" "e" "os_k_read") (list (b/bi (b/r "h2")) (b/r "p") (b/bi (b/r "c"))))) (b/r "_r"))))
+      (b/s-call "fl9" (list "k9" "execJson") (list (b/jmap (list (cons "ep" "host") (cons "host_token" (b/r "tok9")) (cons "host_ctrl" (b/jmap (list (cons "op" "host_framed_latch"))))))))
+      (b/s-call "st2_9" (list "k9" "readHandleJson") (list (b/r "h2")))
+      (b/s-set "res" "f9" (b/jmap (list (cons "tokLen" (b/jlen (b/r "tok9"))) (cons "h1Odd" (b/jand (list (b/jgt (b/r "h1") 0) (b/jeq (b/jmod (b/r "h1") 2) 1))))
+        (cons "b1Len" (b/jlen (b/r "_b1"))) (cons "rcOk" (b/rp (list "rc9" "ok"))) (cons "st1" (b/rp (list "st1_9" "code")))
+        (cons "b2Len" (b/jlen (b/r "_b2"))) (cons "flOk" (b/rp (list "fl9" "ok"))) (cons "st2" (b/rp (list "st2_9" "code"))))))
+      ;; Fix 11
+      (b/s-let "oN11" (b/ropt (list "global" "navigator"))) (b/s-let "gd11" 0)
+      (b/s-try-blk
+        (list
+          (b/s-def-prop "global" "navigator" (b/jmap (list (cons "storage" (b/jmap (list (cons "getDirectory" (b/jafn nil (list (b/s-inc "gd11" 1) (b/s-throw "no" "")) (b/jundef)))))))))
+          (da/load-kern "k11a") (b/s-new "s11a" (list "dh" "DesktopHostShim") (list (b/r "k11a") (b/jmap (list (cons "framedRo" (b/jt))))))
+          (b/s-call0 (list "s11a" "initBrowserExtras") nil) (b/s-call0 (list "s11a" "bootDesktop") (list 512 300 1000))
+          (b/s-call "wr1" (list "s11a" "opfs" "addItem") (list "forbidden.png" "bad"))
+          (b/s-call "_l1" (list "s11a" "opfs" "list") nil) (b/s-let "be1" (b/rp (list "s11a" "opfs" "backend")))
+          (da/load-kern "k11b") (b/s-new "s11b" (list "dh" "DesktopHostShim") (list (b/r "k11b") (b/jmap (list (cons "framedRo" (b/jf))))))
+          (b/s-call0 (list "s11b" "bootDesktop") (list 512 300 1000)) (b/s-call0 (list "s11b" "latchLateFramedRo") (list (b/jf) (b/jf)))
+          (b/s-call "wr2" (list "s11b" "opfs" "addItem") (list "late.png" "bad"))
+          (b/s-set "res" "f11" (b/jmap (list (cons "gd" (b/r "gd11")) (cons "be1" (b/r "be1")) (cons "wr1Ok" (b/rp (list "wr1" "ok")))
+            (cons "wr1Code" (b/rp (list "wr1" "code"))) (cons "len1" (b/jlen (b/r "_l1"))) (cons "be2" (b/rp (list "s11b" "opfs" "backend"))) (cons "wr2Code" (b/rp (list "wr2" "code")))))))
+        "" nil (list (b/s-def-prop "global" "navigator" (b/r "oN11"))))
+      (b/s-out-merge (b/r "res"))))
+
+)

@@ -1,0 +1,53 @@
+;;; tests/web/desktop_e2e_static_mods/st_wasm.aln -- Wasm binary import counter for desktop_e2e_static.
+
+(module desktop_e2e_static_mods.st_wasm
+  (export wasm-import-count)
+
+  (import web_test_helpers :as h)
+
+  ;; Read strict Wasm 1.0 ULEB128 u32 (at most 5 bytes, 5th byte <= 15, within [p, lim)); returns (val . next-p).
+  (def- read-wasm-u32-loop ((b str) (p i64) (lim i64) (cnt i64) (sh i64) (acc i64)) -> (pair i64 i64)
+    (h/chk (and (fx< p lim) (fx< cnt 5)) "truncated or overlong Wasm u32 ULEB128")
+    (let* ((x (byte b p))
+           (_c5 (h/chk (or (fx< cnt 4) (fx<= x 15)) "Wasm u32 ULEB128 overflow in 5th byte"))
+           (v (fx+ acc (fxshl (fxand x 127) sh))))
+      (if (fx= (fxand x 128) 0)
+        (cons v (fx+ p 1))
+        (read-wasm-u32-loop b (fx+ p 1) lim (fx+ cnt 1) (fx+ sh 7) v))))
+
+  ;; Map non-custom Wasm 1.0 section id (1..12) to its canonical order rank (DataCount 12 precedes Code 10).
+  (def- wasm-sec-rank ((sec-id i64)) -> i64
+    (cond
+      ((fx= sec-id 12) 10)
+      ((fx= sec-id 10) 11)
+      ((fx= sec-id 11) 12)
+      (t sec-id)))
+
+  ;; Walk Wasm binary sections failing closed on truncation, overlong u32, unknown/duplicate/out-of-order id, or trailing bytes.
+  (def- wasm-imports-loop ((b str) (p i64) (n i64) (prev-rank i64) (imp-cnt i64)) -> i64
+    (if (fx= p n) imp-cnt
+      (let* ((sec-id (byte b p))
+             (_c0 (h/chk (and (fx>= sec-id 0) (fx<= sec-id 12)) (cat "unknown Wasm section id " (str sec-id))))
+             (rank (if (fx= sec-id 0) 0 (wasm-sec-rank sec-id)))
+             (_c1 (h/chk (or (fx= sec-id 0) (fx> rank prev-rank)) (cat "duplicate/out-of-order Wasm section id " (str sec-id))))
+             (szp (read-wasm-u32-loop b (fx+ p 1) n 0 0 0))
+             (body (cdr szp))
+             (end (fx+ body (car szp)))
+             (_c2 (h/chk (and (fx>= end body) (fx<= end n)) "truncated Wasm section exceeds buffer length"))
+             (next-prev (if (fx= sec-id 0) prev-rank rank))
+             (next-imp (if (fx= sec-id 2)
+                         (let* ((_c3 (h/chk (fx< body end) "empty Wasm import section"))
+                                (icp (read-wasm-u32-loop b body end 0 0 0))
+                                (ic (car icp))
+                                (_c4 (h/chk (or (not (fx= ic 0)) (fx= (cdr icp) end))
+                                            "trailing bytes in zero-import Wasm section 2")))
+                           ic)
+                         imp-cnt)))
+        (wasm-imports-loop b end n next-prev next-imp))))
+
+  ;; Validate Wasm binary header and section framing and return total import count.
+  (def wasm-import-count ((b str)) -> i64
+    (h/chk (h/wasm-magic-ok-p b) "invalid Wasm magic/version header")
+    (wasm-imports-loop b 8 (len b) 0 0))
+
+)

@@ -1,0 +1,91 @@
+;;; tests/web/desktop_e2e_static_mods/st_neg_csp.aln -- CSP and SVG negatives for publish_pages for desktop_e2e_static.
+
+(module desktop_e2e_static_mods.st_neg_csp
+  (export check-pub-csp-svg-negatives)
+
+  (import sh :as sh)
+  (import desktop_e2e_static_mods.st_core :only (chk))
+  (import desktop_e2e_static_mods.st_pub :only (check-repinned-neg chk-pub-rej run-pub-check repin-file restore-manifests extract-csp-tag replace-first replace-span))
+
+  ;; Run CSP, SVG, and decoy negatives (Negatives 5-11 and 14-18) for publish_pages.aln.
+  (def check-pub-csp-svg-negatives ((root str) (tmp-dir str) (pages-raw str) (orig-dman str)) -> bool (!fs-ro !fs-rw !exec)
+    (let* ((idx-orig (read-file (sh/path-join tmp-dir "index.html")))
+           (host-orig (read-file (sh/path-join tmp-dir "desktop_host.mjs")))
+           (svg-orig (read-file (sh/path-join tmp-dir "alien-os-icon-dark.svg")))
+           (csp-pair (extract-csp-tag idx-orig))
+           (csp-tag (car csp-pair))
+           (csp-val (cdr csp-pair))
+           (weak-csp (replace-first csp-val "script-src 'self'" "script-src 'self' 'unsafe-inline' evil.example")))
+      ;; Neg 5: weakened connect-src *
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig "connect-src 'self'" "connect-src *")
+        "Sol M3: publish_pages --check-dir MUST reject weakened connect-src * CSP")
+      ;; Neg 6: string-split URL smuggling
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "desktop_host.mjs" host-orig
+        (cat host-orig "\nconst _s = \"https:\" + \"//evil.example/x.js\";\n")
+        "Opus M6: publish_pages --check-dir MUST reject string-split URL smuggling")
+      ;; Neg 8: external https:// URL in index.html
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (cat idx-orig "\n<!-- https://evil.example/cdn.js -->\n")
+        "publish_pages --check-dir MUST reject external URLs even when hash-pinned")
+      ;; Neg 9: comment-smuggled CSP
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig csp-tag (cat "<!-- " csp-tag " -->"))
+        "publish_pages --check-dir MUST reject comment-smuggled CSP in index.html")
+      ;; Neg 10: CSP meta tag after <script>
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig "<head>" "<head>\n  <script type=\"module\" src=\"./desktop_host.mjs\"></script>")
+        "publish_pages --check-dir MUST reject CSP appearing after <script>")
+      ;; Neg 11 (Audit M1): 1-byte tamper in SVG
+      (let ((svg-path (sh/path-join tmp-dir "alien-os-icon-dark.svg")))
+        (write-file svg-path (cat svg-orig "\n"))
+        (chk-pub-rej root tmp-dir nil "Audit M1: must reject tampered alien-os-icon-dark.svg")
+        (write-file svg-path svg-orig))
+      ;; Neg 12 & 13 (Audit M1): malicious <script> & inline onload in SVG
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "alien-os-icon-dark.svg" svg-orig
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>fetch(\"https://evil.example/x\")</script></svg>"
+        "Audit M1: must reject re-pinned <script>/https:// in SVG")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "alien-os-icon-dark.svg" svg-orig
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"><circle cx=\"8\" cy=\"8\" r=\"4\"/></svg>"
+        "Audit M1: must reject inline onload handler in SVG")
+      ;; Neg 9b, 10b, 11b: smuggled script-src/worker-src hosts & duplicate connect-src
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig "script-src 'self' 'wasm-unsafe-eval' blob:" "script-src 'self' 'wasm-unsafe-eval' blob: evil.example")
+        "publish_pages --check-dir MUST reject smuggled host in script-src")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig "worker-src 'self' blob:" "worker-src 'self' blob: evil.example")
+        "publish_pages --check-dir MUST reject smuggled host in worker-src")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig "connect-src 'self'" "connect-src evil.example; connect-src 'self'")
+        "publish_pages --check-dir MUST reject duplicate CSP directives")
+      ;; Negatives 14-18: CSP decoys
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig csp-tag (cat "<meta http-equiv=\"Content-Security-Policy\" data-content=\"" csp-val "\" content=\"" weak-csp "\" />"))
+        "must reject data-content attribute decoy")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig csp-tag (cat "<body>" csp-tag))
+        "must reject CSP meta tag after an implicit </head>")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-span idx-orig "<html lang=\"en\">" csp-tag (cat "<html data-a='><head>" csp-tag "'><head>"))
+        "must reject CSP meta tag inside single-quoted <html> attribute")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-span idx-orig "<html lang=\"en\">" csp-tag (cat "<html lang=\"en\" x\"=\"><head>" csp-tag))
+        "must reject CSP meta tag swallowed after stray quote in <html> attribute name")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-span idx-orig "<html lang=\"en\">" csp-tag (cat "<html lang=en\" x=\"><head>" csp-tag))
+        "must reject CSP meta tag swallowed after stray quote in unquoted <html> value")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig "script-src 'self' 'wasm-unsafe-eval' blob:" "script-src 'self' 'wasm-unsafe-eval'")
+        "must reject CSP dropping blob: from script-src")
+      (check-repinned-neg root tmp-dir pages-raw orig-dman "index.html" idx-orig
+        (replace-first idx-orig "worker-src 'self' blob:" "worker-src 'self'")
+        "must reject CSP dropping blob: from worker-src")
+      ;; Positive control: canonical name="value" <html> attributes MUST pass!
+      (let ((idx-attrs (replace-first idx-orig "<html lang=\"en\">" "<html lang=\"en\" data-theme=\"dark\">")))
+        (write-file (sh/path-join tmp-dir "index.html") idx-attrs)
+        (repin-file tmp-dir "index.html" idx-attrs)
+        (chk (fx= (run-pub-check root tmp-dir nil) 0) "publish_pages --check-dir MUST accept canonical name=\"value\" <html> attributes")
+        (write-file (sh/path-join tmp-dir "index.html") idx-orig)
+        (restore-manifests tmp-dir pages-raw orig-dman))))
+
+)
