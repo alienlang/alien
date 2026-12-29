@@ -1,0 +1,151 @@
+;;; tests/web/desktop_e2e_static_mods/st_scan.aln -- HTML sink and ES import scanners for desktop_e2e_static.
+
+(module desktop_e2e_static_mods.st_scan
+  (export has-html-sink has-http-url find-rel-mjs-loop)
+
+  (import str :as s)
+  (import web_test_helpers :as h)
+
+  ;; True when byte c is a JS regex \w word byte [A-Za-z0-9_].
+  (def- js-word-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+  ;; True when src contains needle at a trailing JS \b word boundary ([^A-Za-z0-9_] or EOF).
+  (def- has-sink-one ((src str) (needle str) (pos i64) (n i64)) -> bool
+    (let ((hit (string-find src needle pos)))
+      (if (fx< hit 0) nil
+        (let ((end (fx+ hit (len needle))))
+          (if (or (fx>= end n) (not (js-word-p (byte src end)))) t (has-sink-one src needle (fx+ hit 1) n))))))
+
+  ;; True when src contains any forbidden DOM HTML sink.
+  (def has-html-sink ((src str)) -> bool
+    (let ((n (len src)))
+      (or (has-sink-one src ".innerHTML" 0 n) (has-sink-one src ".outerHTML" 0 n) (has-sink-one src ".insertAdjacentHTML" 0 n))))
+
+  ;; Lowercase ASCII letters in src in O(N).
+  (def- ascii-lower-loop ((src str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((c (byte src i)))
+        (ascii-lower-loop src (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))))))
+
+  ;; True when src contains http:// or https:// (case-insensitive).
+  (def has-http-url ((src str)) -> bool
+    (let ((lo (ascii-lower-loop src 0 (len src) (strbuf-new (len src)))))
+      (or (s/contains lo "http://") (s/contains lo "https://"))))
+
+  ;; Advance past an ECMAScript LineTerminator (LF, CR, UTF-8 U+2028 LS, or U+2029 PS) starting at i; returns next index.
+  (def- skip-to-after-eol ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((c (byte src i)))
+        (cond
+          ((or (fx= c 10) (fx= c 13)) (fx+ i 1))
+          ((and (fx= c 226) (fx< (fx+ i 2) n) (fx= (byte src (fx+ i 1)) 128)
+                (or (fx= (byte src (fx+ i 2)) 168) (fx= (byte src (fx+ i 2)) 169)))
+           (fx+ i 3))
+          (t (skip-to-after-eol src (fx+ i 1) n))))))
+
+  ;; Skip a single/double-quoted JS string literal starting after quote byte q; returns index of closing quote or n.
+  (def- skip-js-str ((src str) (i i64) (n i64) (q i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte src i) 92) (skip-js-str src (fx+ i 2) n q))
+      ((fx= (byte src i) q) i)
+      ((or (fx= (byte src i) 10) (fx= (byte src i) 13)) i)
+      (t (skip-js-str src (fx+ i 1) n q))))
+
+  ;; Skip JS whitespace and line (// terminated by LF/CR/U+2028/U+2029) / block (/*...*/) comments starting at pos.
+  (def- skip-js-ws-cmt ((src str) (pos i64) (n i64)) -> i64
+    (let ((p (h/skip-js-ws src pos)))
+      (cond
+        ((and (fx< (fx+ p 1) n) (fx= (byte src p) 47) (fx= (byte src (fx+ p 1)) 47))
+         (skip-js-ws-cmt src (skip-to-after-eol src (fx+ p 2) n) n))
+        ((and (fx< (fx+ p 1) n) (fx= (byte src p) 47) (fx= (byte src (fx+ p 1)) 42))
+         (let ((e (string-find src "*/" (fx+ p 2))))
+           (if (fx< e 0) n (skip-js-ws-cmt src (fx+ e 2) n))))
+        (t p))))
+
+  ;; Advance past a JS identifier starting at i.
+  (def- scan-js-id ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (h/js-id-p (byte src i))) (scan-js-id src (fx+ i 1) n) i))
+
+  ;; Skip a JS regex literal starting immediately after opening '/'; handles escapes and [...] char classes.
+  (def- skip-js-regex ((src str) (i i64) (n i64) (in-cls bool)) -> i64
+    (if (fx>= i n) n
+      (let ((c (byte src i)))
+        (cond
+          ((fx= c 92) (skip-js-regex src (fx+ i 2) n in-cls))
+          ((or (fx= c 10) (fx= c 13)) i)
+          (in-cls (skip-js-regex src (fx+ i 1) n (not (fx= c 93))))
+          ((fx= c 91) (skip-js-regex src (fx+ i 1) n t))
+          ((fx= c 47) (fx+ i 1))
+          (t (skip-js-regex src (fx+ i 1) n nil))))))
+
+  ;; True when JS keyword word w allows a following '/' to begin a RegExp literal instead of division.
+  (def- js-regex-kw-p ((w str)) -> bool
+    (or (equal w "return") (equal w "throw") (equal w "case") (equal w "yield") (equal w "await")
+        (equal w "typeof") (equal w "void") (equal w "delete") (equal w "in") (equal w "of")
+        (equal w "new") (equal w "else") (equal w "do")))
+
+  ;; True when punctuation byte c allows a following '/' to begin a RegExp literal.
+  (def- js-regex-punct-p ((c i64)) -> bool
+    (or (fx= c 40) (fx= c 91) (fx= c 123) (fx= c 44) (fx= c 59) (fx= c 58) (fx= c 61) (fx= c 33) (fx= c 63)
+        (fx= c 38) (fx= c 124) (fx= c 94) (fx= c 43) (fx= c 45) (fx= c 42) (fx= c 37) (fx= c 126) (fx= c 60) (fx= c 62)))
+
+  ;; Scan raw JS template literal text starting at i; resumes token scan on ${ (pushing brace depth 0) or closing `.
+  (def- scan-tpl-lit ((src str) (i i64) (n i64) (tpl-st (list i64)) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse acc))
+      ((fx= (byte src i) 92) (scan-tpl-lit src (fx+ i 2) n tpl-st acc))
+      ((fx= (byte src i) 96) (scan-rel-mjs-loop src (fx+ i 1) n 0 nil nil tpl-st acc))
+      ((and (fx= (byte src i) 36) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 123))
+       (scan-rel-mjs-loop src (fx+ i 2) n 0 nil t (cons 0 tpl-st) acc))
+      (t (scan-tpl-lit src (fx+ i 1) n tpl-st acc))))
+
+  ;; Token/comment/string/regex/template-aware O(N) scanner for relative './*.mjs' ES import/export specifiers.
+  ;; State st: 0=other, 1=after `from`, 2=after `import`, 3=after `import(`. tpl-st tracks nested ${...} brace depth.
+  (def- scan-rel-mjs-loop ((src str) (i i64) (n i64) (st i64) (prev-dot bool) (can-re bool) (tpl-st (list i64)) (acc (list str))) -> (list str)
+    (let ((p (skip-js-ws-cmt src i n)))
+      (if (fx>= p n) (reverse acc)
+        (let ((c (byte src p)))
+          (cond
+            ((and (fx= c 47) can-re)
+             (scan-rel-mjs-loop src (skip-js-regex src (fx+ p 1) n nil) n 0 nil nil tpl-st acc))
+            ((or (fx= c 34) (fx= c 39))
+             (let* ((qend (skip-js-str src (fx+ p 1) n c))
+                    (nxt (if (fx< qend n) (fx+ qend 1) n))
+                    (raw (if (fx< qend n) (sub src (fx+ p 1) qend) ""))
+                    (dyn-ok (if (not (fx= st 3)) t
+                              (let ((af (skip-js-ws-cmt src nxt n)))
+                                (and (fx< af n) (or (fx= (byte src af) 41) (fx= (byte src af) 44))))))
+                    (keep (and (fx>= st 1) dyn-ok (s/starts-with raw "./") (s/ends-with raw ".mjs")
+                               (not (s/contains raw "\n")) (not (s/contains raw "\r")))))
+               (scan-rel-mjs-loop src nxt n 0 nil nil tpl-st (if keep (cons (sub raw 2 (len raw)) acc) acc))))
+            ((fx= c 96)
+             (scan-tpl-lit src (fx+ p 1) n tpl-st acc))
+            ((and (fx= c 123) (not (null tpl-st)))
+             (scan-rel-mjs-loop src (fx+ p 1) n 0 nil t (cons (fx+ (car tpl-st) 1) (cdr tpl-st)) acc))
+            ((and (fx= c 125) (not (null tpl-st)))
+             (if (fx= (car tpl-st) 0)
+               (scan-tpl-lit src (fx+ p 1) n (cdr tpl-st) acc)
+               (scan-rel-mjs-loop src (fx+ p 1) n 0 nil t (cons (fx- (car tpl-st) 1) (cdr tpl-st)) acc)))
+            ((h/js-id-p c)
+             (let* ((e (scan-js-id src (fx+ p 1) n))
+                    (w (sub src p e))
+                    (nst (cond
+                           (prev-dot 0)
+                           ((equal w "from") 1)
+                           ((equal w "import") 2)
+                           (t 0))))
+               (scan-rel-mjs-loop src e n nst nil (and (not prev-dot) (js-regex-kw-p w)) tpl-st acc)))
+            ((and (fx= c 40) (fx= st 2))
+             (scan-rel-mjs-loop src (fx+ p 1) n 3 nil t tpl-st acc))
+            ((fx= c 46)
+             (scan-rel-mjs-loop src (fx+ p 1) n 0 t nil tpl-st acc))
+            (t
+             (scan-rel-mjs-loop src (fx+ p 1) n 0 nil (js-regex-punct-p c) tpl-st acc)))))))
+
+  ;; Scan JS source for relative './*.mjs' import/export specifiers (ignores comments/strings/regex; scans ${...}).
+  (def find-rel-mjs-loop ((src str) (pos i64) (acc (list str))) -> (list str)
+    (scan-rel-mjs-loop src pos (len src) 0 nil t nil acc))
+
+)

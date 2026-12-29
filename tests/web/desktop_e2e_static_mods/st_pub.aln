@@ -1,0 +1,163 @@
+;;; tests/web/desktop_e2e_static_mods/st_pub.aln -- Publish_pages repin and runner helpers for desktop_e2e_static.
+
+(module desktop_e2e_static_mods.st_pub
+  (export build-over256-loop run-gif-neg check-rel-imports-loop repin-file repin-pic-wasm run-pub-check chk-pub-rej restore-manifests check-repinned-neg extract-csp-tag replace-first replace-span)
+
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import desktop_e2e_static_mods.st_core :only (chk exec-bounded rc-rejected-p read-json-map))
+  (import desktop_e2e_static_mods.st_scan :only (find-rel-mjs-loop))
+
+  ;; Build a 257-frame manifest string for render_showcase_gif.aln frame-limit negative test.
+  (def build-over256-loop ((i i64) (sb !strbuf)) -> str
+    (if (fx> i 257)
+      (strbuf-to-str sb)
+      (let* ((pad (cond ((fx< i 10) "00") ((fx< i 100) "0") (t "")))
+             (ln (cat "frame_" pad (str i) ".png 10\n")))
+        (build-over256-loop (fx+ i 1) (strbuf-push-str! sb ln)))))
+
+  ;; Run one render_showcase_gif.aln negative manifest test and assert non-zero exit + expected message + no output file.
+  (def run-gif-neg ((root str) (content str) (label str) (want-sub str)) -> bool (!fs-ro !fs-rw !exec !try)
+    (sh/with-temp-dir "gif-neg"
+      (lambda ((td str)) -> bool
+        (let* ((runner (sh/path-join root "build/alien-run"))
+               (script (sh/path-join root "examples/alien_os/desktop/render_showcase_gif.aln"))
+               (out-gif (sh/path-join td "out.gif"))
+               (_w (write-file (sh/path-join td "manifest.txt") content))
+               (rr (exec-bounded (list runner "--lib-dir" (sh/path-join root "lib")
+                                       script "--frames-dir" td "--out" out-gif) "30"))
+               (txt (cat (at rr 1) "\n" (at rr 2))))
+          (chk (rc-rejected-p (at rr 0)) (cat "render_showcase_gif.aln must cleanly reject " label " (rc=" (str (at rr 0)) ")"))
+          (chk (s/contains txt want-sub) (cat "render_showcase_gif.aln rejection for " label " missing '" want-sub "': " txt))
+          (chk (not (sh/file-p out-gif)) (cat "render_showcase_gif.aln must not write output for " label))
+          t))))
+
+  ;; Verify all relative './*.mjs' imports in published files exist in pages_sha256.json and count wireless hits.
+  (def check-rel-imports-loop ((tmp-dir str) (fnames (list str)) (files-map (map str any)) (dyn-hits i64)) -> i64 !fs-ro
+    (if (null fnames)
+      dyn-hits
+      (let ((fname (car fnames)))
+        (if (not (s/ends-with fname ".mjs"))
+          (check-rel-imports-loop tmp-dir (cdr fnames) files-map dyn-hits)
+          (let* ((src (read-file (sh/path-join tmp-dir fname)))
+                 (imps (find-rel-mjs-loop src 0 nil))
+                 (dh (check-one-file-imps fname imps files-map dyn-hits)))
+            (check-rel-imports-loop tmp-dir (cdr fnames) files-map dh))))))
+
+  ;; Verify every imported target for one published .mjs file is pinned in files-map.
+  (def- check-one-file-imps ((fname str) (imps (list str)) (files-map (map str any)) (dyn-hits i64)) -> i64
+    (if (null imps)
+      dyn-hits
+      (let ((tgt (car imps)))
+        (chk (has files-map tgt)
+             (cat "published " fname " imports ./" tgt " which is missing from pages_sha256.json"))
+        (check-one-file-imps fname (cdr imps) files-map
+          (if (equal tgt "desktop_wireless_bridge.mjs") (fx+ dyn-hits 1) dyn-hits)))))
+
+  ;; Re-pin a mutated file fname with bytes buf in pages_sha256.json, desktop_manifest.json, and manifest.json.
+  (def repin-file ((tmp-dir str) (fname str) (buf str)) -> bool (!fs-ro !fs-rw)
+    (let* ((dg (s/bytes-to-hex (sha256 buf)))
+           (pj (read-json-map (sh/path-join tmp-dir "pages_sha256.json")))
+           (dm (read-json-map (sh/path-join tmp-dir "desktop_manifest.json")))
+           (assets (j/jget-map dm "assets_sha256" (map)))
+           (wd (j/jget-map dm "web_digests" (map)))
+           (dm2 (if (has assets fname)
+                  (let* ((d0 (put (put dm "assets_sha256" (put assets fname dg))
+                                  "web_digests" (put wd fname dg)))
+                         (d1 (if (equal fname "desktop_worker.mjs") (put d0 "worker_sha256" dg) d0)))
+                    (if (equal fname "desktop_worklet.mjs") (put d1 "worklet_sha256" dg) d1))
+                  dm))
+           (dm-str (j/encode dm2))
+           (dm-dg (s/bytes-to-hex (sha256 dm-str)))
+           (dm-ent (put (put (map) "sha256" dm-dg) "bytes" (len dm-str)))
+           (f-ent (put (put (map) "sha256" dg) "bytes" (len buf)))
+           (fs0 (j/jget-map pj "files" (map)))
+           (fs1 (put (put (put fs0 fname f-ent) "desktop_manifest.json" dm-ent) "manifest.json" dm-ent))
+           (pj2 (put pj "files" fs1)))
+      (write-file (sh/path-join tmp-dir "desktop_manifest.json") dm-str)
+      (write-file (sh/path-join tmp-dir "manifest.json") dm-str)
+      (write-file (sh/path-join tmp-dir "pages_sha256.json") (j/encode pj2))
+      t))
+
+  ;; Re-pin alien_pic.wasm with raw bytes buf across desktop_manifest.json, manifest.json, and pages_sha256.json.
+  (def repin-pic-wasm ((tmp-dir str) (orig-dman str) (pages-raw str) (buf str)) -> bool (!fs-ro !fs-rw)
+    (let* ((dg (s/bytes-to-hex (sha256 buf)))
+           (pic-path (sh/path-join tmp-dir "alien_pic.wasm"))
+           (_w (write-file pic-path buf))
+           (dm (cdr (j/decode orig-dman)))
+           (ws (j/jget-map dm "workers" (map)))
+           (ap (put (put (j/jget-map ws "alien_pic" (map)) "cid" dg) "bytes" (len buf)))
+           (dm-str (j/encode (put dm "workers" (put ws "alien_pic" ap))))
+           (dm-dg (s/bytes-to-hex (sha256 dm-str)))
+           (dm-ent (put (put (map) "sha256" dm-dg) "bytes" (len dm-str)))
+           (p-ent (put (put (map) "sha256" dg) "bytes" (len buf)))
+           (pj (cdr (j/decode pages-raw)))
+           (fs0 (j/jget-map pj "files" (map)))
+           (fs1 (put (put (put fs0 "alien_pic.wasm" p-ent) "desktop_manifest.json" dm-ent) "manifest.json" dm-ent)))
+      (write-file (sh/path-join tmp-dir "desktop_manifest.json") dm-str)
+      (write-file (sh/path-join tmp-dir "manifest.json") dm-str)
+      (write-file (sh/path-join tmp-dir "pages_sha256.json") (j/encode (put pj "files" fs1)))
+      t))
+
+  ;; Run publish_pages.aln --check-dir tmp-dir with extra-args under a 30s deadline; returns (rc . combined-output).
+  (def- run-pub-check-res ((root str) (tmp-dir str) (extra (list str))) -> (pair i64 str) (!fs-ro !exec)
+    (let* ((runner (sh/path-join root "build/alien-run"))
+           (script (sh/path-join root "examples/alien_os/desktop/publish_pages.aln"))
+           (argv (append (list runner "--lib-dir" (sh/path-join root "lib") script "--check-dir" tmp-dir) extra))
+           (rr (exec-bounded argv "30")))
+      (cons (at rr 0) (cat (at rr 1) "\n" (at rr 2)))))
+
+  ;; Run publish_pages.aln --check-dir tmp-dir with extra-args and return process exit code.
+  (def run-pub-check ((root str) (tmp-dir str) (extra (list str))) -> i64 (!fs-ro !exec)
+    (car (run-pub-check-res root tmp-dir extra)))
+
+  ;; Assert publish_pages.aln --check-dir cleanly rejected (1 <= rc <= 123 AND validator 'publish_pages: ' diagnostic).
+  (def chk-pub-rej ((root str) (tmp-dir str) (extra (list str)) (msg str)) -> bool (!fs-ro !exec)
+    (let* ((r (run-pub-check-res root tmp-dir extra))
+           (rc (car r))
+           (out (cdr r)))
+      (chk (and (rc-rejected-p rc) (s/contains out "publish_pages: "))
+           (cat msg " (rc=" (str rc) ", out=" out ")"))))
+
+  ;; Restore original pages_sha256.json, desktop_manifest.json, and manifest.json in tmp-dir.
+  (def restore-manifests ((tmp-dir str) (pages-raw str) (orig-dman str)) -> bool !fs-rw
+    (write-file (sh/path-join tmp-dir "pages_sha256.json") pages-raw)
+    (write-file (sh/path-join tmp-dir "desktop_manifest.json") orig-dman)
+    (write-file (sh/path-join tmp-dir "manifest.json") orig-dman)
+    t)
+
+  ;; Run one re-pinned negative test on target fname inside tmp-dir, restoring fname and manifests afterwards.
+  (def check-repinned-neg ((root str) (tmp-dir str) (pages-raw str) (orig-dman str)
+                            (fname str) (orig-buf str) (bad-buf str) (msg str)) -> bool (!fs-ro !fs-rw !exec)
+    (let ((fpath (sh/path-join tmp-dir fname)))
+      (write-file fpath bad-buf)
+      (repin-file tmp-dir fname bad-buf)
+      (chk-pub-rej root tmp-dir nil msg)
+      (write-file fpath orig-buf)
+      (restore-manifests tmp-dir pages-raw orig-dman)))
+
+  ;; Extract the full `<meta http-equiv="Content-Security-Policy" content="..." />` tag and content attribute value.
+  (def extract-csp-tag ((idx-str str)) -> (pair str str)
+    (let* ((p0 (string-find idx-str "<meta http-equiv=\"Content-Security-Policy\" content=\"" 0))
+           (_c0 (chk (fx>= p0 0) "index.html CSP meta tag not found"))
+           (v0 (fx+ p0 52))
+           (v1 (string-find idx-str "\" />" v0))
+           (_c1 (chk (fx>= v1 0) "index.html CSP meta tag closing not found")))
+      (cons (sub idx-str p0 (fx+ v1 4)) (sub idx-str v0 v1))))
+
+  ;; Replace first occurrence of needle in hay with repl.
+  (def replace-first ((hay str) (needle str) (repl str)) -> str
+    (let ((p (string-find hay needle 0)))
+      (chk (fx>= p 0) (cat "replace-first needle not found: " needle))
+      (cat (sub hay 0 p) repl (sub hay (fx+ p (len needle)) (len hay)))))
+
+  ;; Replace span from start-marker through end-marker (inclusive) in hay with repl.
+  (def replace-span ((hay str) (s-mark str) (e-mark str) (repl str)) -> str
+    (let* ((p0 (string-find hay s-mark 0))
+           (_c0 (chk (fx>= p0 0) (cat "replace-span start not found: " s-mark)))
+           (p1 (string-find hay e-mark p0))
+           (_c1 (chk (fx>= p1 0) (cat "replace-span end not found: " e-mark))))
+      (cat (sub hay 0 p0) repl (sub hay (fx+ p1 (len e-mark)) (len hay)))))
+
+)

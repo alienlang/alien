@@ -1,0 +1,93 @@
+;;; tests/web/desktop_e2e_static_mods/st_core.aln -- Core pins and generic helpers for desktop_e2e_static.
+
+(module desktop_e2e_static_mods.st_core
+  (export EXPECTED_AOSD1 EXPECTED_LOCK_512X300_SHA EXPECTED_UNLOCK_512X300_SHA WORKLET_SHA256_PIN chk jstr-eq read-json-map count-loc count-split-nl check-digests-loop exec-bounded PUBLISH_BUILD_SECS bounded-failure rc-rejected-p bytes-of)
+
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import web_test_helpers :as h)
+
+  ;; Canonical pinned AOSD1 golden digest.
+  (def EXPECTED_AOSD1 () -> str "6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977")
+
+  ;; Pinned locked 512x300 framebuffer SHA-256 golden.
+  (def EXPECTED_LOCK_512X300_SHA () -> str "0653c866ce3caeebd4b4ece4c28b25c28472f333e30b3eb190bae37d0c4ec34b")
+
+  ;; Pinned unlocked 512x300 framebuffer SHA-256 golden.
+  (def EXPECTED_UNLOCK_512X300_SHA () -> str "0b2fc857109964cdc72d63fd8d81a18c9905bc4cdb68e196b99c145b121f1e55")
+
+  ;; Pinned immutable desktop_worklet.mjs SHA-256 digest.
+  (def WORKLET_SHA256_PIN () -> str "42211d609e815d62739c2170140a1105a6b8a295086980b17644b5b10f9525a9")
+
+  ;; Module-local shorthand for web_test_helpers/chk.
+  (def chk ((ok bool) (msg str)) -> bool (h/chk ok msg))
+
+  ;; Module-local shorthand for web_test_helpers/jstr-eq.
+  (def jstr-eq ((m (map str any)) (k str) (w str)) -> bool (h/jstr-eq m k w))
+
+  ;; Decode a JSON file and fail closed on parse error.
+  (def read-json-map ((fpath str)) -> (map str any) !fs-ro
+    (let ((dec (j/decode (read-file fpath))))
+      (h/chk (and (eq (car dec) 'ok) (mapp (cdr dec))) (cat "invalid JSON object in " fpath))
+      (cdr dec)))
+
+  ;; Count newline-delimited lines in s (ignoring a single trailing newline, matching split('\n') semantics).
+  (def- count-lines-loop ((s str) (pos i64) (acc i64)) -> i64
+    (let ((nl (string-find s "\n" pos)))
+      (if (fx< nl 0) (fx+ acc 1) (count-lines-loop s (fx+ nl 1) (fx+ acc 1)))))
+
+  ;; Count LOC matching JS: src.length === 0 ? 0 : (src.endsWith('\n') ? src.slice(0, -1) : src).split('\n').length.
+  (def count-loc ((src str)) -> i64
+    (let ((n (len src)))
+      (cond
+        ((fx= n 0) 0)
+        ((fx= (byte src (fx- n 1)) 10) (if (fx= n 1) 1 (count-lines-loop (sub src 0 (fx- n 1)) 0 0)))
+        (t (count-lines-loop src 0 0)))))
+
+  ;; Count split('\n').length (including trailing empty element after final newline).
+  (def count-split-nl ((src str)) -> i64 (count-lines-loop src 0 0))
+
+  ;; Verify every key->sha256 pair in web_digests matches the file on disk in dist-dir.
+  (def check-digests-loop ((dist-dir str) (ks (list str)) (dg-map (map str any))) -> bool !fs-ro
+    (if (null ks)
+      t
+      (let* ((fname (car ks))
+             (want (j/jget-str dg-map fname ""))
+             (actual (s/bytes-to-hex (sha256 (read-file (sh/path-join dist-dir fname))))))
+        (chk (equal actual want) (cat "web digest drift for " fname))
+        (check-digests-loop dist-dir (cdr ks) dg-map))))
+
+  ;; Run command argv strictly bounded by a required timeout -k 5 deadline in seconds.
+  (def exec-bounded ((argv (list str)) (secs str)) -> (vec any) (!fs-ro !exec)
+    (let* ((to-opt (sh/which "timeout"))
+           (_c (h/chk (not (null to-opt)) "timeout executable required for bounded subprocess deadlines"))
+           (to-bin (or to-opt "")))
+      (sh/exec-cmd (append (list to-bin "-k" "5" secs) argv) "")))
+
+  ;; Seconds allowed for publish_pages.aln --out-dir, which builds every desktop Wasm module again. That takes about 40 s
+  ;; on an idle host and several times as long on a busy one, so this only catches a hang.
+  (def PUBLISH_BUILD_SECS () -> str "600")
+
+  ;; Failure text for a bounded command that must exit 0. A command stopped at its deadline may print nothing, so name
+  ;; the deadline. SIGKILL comes from timeout -k when SIGTERM did not end the command, or from outside.
+  (def bounded-failure ((what str) (r (vec any)) (secs str)) -> str
+    (cat what
+         (cond
+           ((fx= (at r 0) 124) (cat " timed out after " secs " s"))
+           ((fx= (at r 0) 137)
+            (cat " killed by SIGKILL (rc=137; timeout after " secs " s + -k 5, or external kill such as OOM)"))
+           (t (cat " failed (rc=" (str (at r 0)) ")")))
+         ": " (at r 1) "\n" (at r 2)))
+
+  ;; True when exit code rc is a clean script rejection (1..123; rejects 0, timeout 124/125/126/127, and >=128 signals).
+  (def rc-rejected-p ((rc i64)) -> bool (and (fx>= rc 1) (fx<= rc 123)))
+
+  ;; Build a raw byte string from a list of byte values 0..255.
+  (def- bytes-of-loop ((bs (list i64)) (sb !strbuf)) -> str
+    (if (null bs) (strbuf-to-str sb) (bytes-of-loop (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+  ;; Convert a list of byte integers into a raw byte string.
+  (def bytes-of ((bs (list i64))) -> str (bytes-of-loop bs (strbuf-new (length bs))))
+
+)
