@@ -22,7 +22,7 @@
     k-ftz-sign-na k-ftz-sign-signed k-ftz-sign-plus-zero
     k-disp-embed k-disp-quant-a8 k-disp-norm k-disp-head-rmsnorm k-disp-elem
     k-disp-rope k-disp-kv-write k-disp-attn k-disp-argmax k-disp-mm-decode k-disp-mm-prefill
-    k-disp-div-canary
+    k-disp-div-canary k-disp-simd-canary
     zero-op-args oa-set-u64 oa-set-u32 oa-set-f32-bits set-probe-args
     xorshift32 rand-f32-bits s8-byte is-subnorm-u32 div-bits-match? hex32
     gamma-bound f64-abs f64-le f32-bits-f64 f64-f32-bits
@@ -240,6 +240,8 @@
   (def k-disp-mm-prefill () -> i64 10)
   ;; Dispatch kind for barrier divergence canary.
   (def k-disp-div-canary () -> i64 11)
+  ;; Dispatch kind for a lane that leaves while the rest of its SIMD group waits.
+  (def k-disp-simd-canary () -> i64 13)
 
   ;; Zero 144-byte ampk_mtl_op_args buffer.
   (def zero-op-args ((oa int)) -> i64 !ffi (c-memset oa 0 144) 0)
