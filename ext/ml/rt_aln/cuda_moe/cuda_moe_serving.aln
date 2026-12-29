@@ -14,7 +14,7 @@
   (export sp24-verb-names sp24-dispatch sp24-prepare-capture! sp24-shutdown!
           dstc-verb-names dstc-dispatch
           q3-verb-names q3-dispatch q3-xf-fast-gemv-vec q3-xf-fast-gemv-scalar
-          q3-xf-fast-gemv-mma q3-xf-fast-norm-f32 q3-xf-fast-norm-bf16
+          q3-xf-fast-gemv-mma
           q3-xf-fast-swiglu q3-xf-fast-gemv-mma-vec
           q3-resolve-all! q3-table-find st-quant-ensure! q3-stored-ok-p
           q3-st-launch!)
@@ -660,8 +660,6 @@
   (def q3-xf-fast-gemv-vec () -> any  0)
   (def q3-xf-fast-gemv-scalar () -> any  1)
   (def q3-xf-fast-gemv-mma () -> any  2)
-  (def q3-xf-fast-norm-f32 () -> any  3)
-  (def q3-xf-fast-norm-bf16 () -> any  4)
   (def q3-xf-fast-swiglu () -> any  5)
   (def q3-xf-fast-gemv-mma-vec () -> any  6)
 
