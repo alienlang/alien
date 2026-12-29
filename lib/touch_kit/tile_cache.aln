@@ -121,10 +121,13 @@
       (let* ((k (car ks)) (e (map-get m k)) ((a !strbuf) (strbuf-push-u32! (strbuf-push-u56! sb k) (entry-bytes e)))
              ((b !strbuf) (strbuf-push-u16! (strbuf-push-u56! a (entry-used e)) (entry-pins e))))
         (push-entries b (cdr ks) m))))
-  ;; Frame each shard with its number, count and a CRC32C over header and records.
+  ;; Pack TKC1 (0x31434B54), shard in 0..255 and count into two writes, keeping the same
+  ;; nine-byte header and CRC32C over header and records.
   (def- encode ((i i64) (m (map i64 Entry))) -> str
-    (let* (((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ 13 (fx* (REC) (map-len m)))) "TKC1"))
-           ((head !strbuf) (strbuf-push-u32! (strbuf-push-byte! sb i) (map-len m)))
+    (let* ((n (map-len m))
+           ((sb !strbuf) (strbuf-push-u56! (strbuf-new (fx+ 13 (fx* (REC) n)))
+                           (fxor (bytes-u32-at "TKC1" 0) (fxor (fxshl i 32) (fxshl (fxand n 65535) 40)))))
+           ((head !strbuf) (strbuf-push-u16! sb (fxshr n 16)))
            ((body !strbuf) (push-entries head (map-keys m) m)) (s (strbuf-to-str body))
            ((tail !strbuf) (strbuf-push-u32! (strbuf-new 4) (bytes-crc32c s 0 (len s)))))
       (cat s (strbuf-to-str tail))))
