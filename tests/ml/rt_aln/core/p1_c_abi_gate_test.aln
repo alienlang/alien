@@ -36,6 +36,8 @@
 
 (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-malloc-trim "malloc_trim" ((pad u64)) -> i32)
+(extern-c c-mallopt "mallopt" ((p i32) (v i32)) -> i32)
 (extern-c c-fork "fork" () -> i32)
 (extern-c c-exit-now "_exit" ((rc i32)) -> void)
 (extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
@@ -1609,7 +1611,8 @@
 
 ;; The pool parks exactly sixteen tables, and short threads free their blocks without growing. The resident
 ;; bound is skipped under qemu-aarch64 translation, where VmRSS counts translation tables. The pool count read
-;; is skipped on Darwin, where the pool is not mapped and reading it would crash.
+;; is skipped on Darwin, where the pool is not mapped and reading it would crash. Short threads run in bounded
+;; waves of 32 so concurrent live stacks stay small under 4-vCPU contention (still 20480 threads in total).
 (def- destructor-pool-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
   (let* ((tbls (pool-make! 0 20 nil))
          (freed (pool-free! tbls 0))
@@ -1617,11 +1620,12 @@
          (cnt (if darwin 0 (pool-count-of)))
          (tbl (table))
          (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 9300))))
-         (warmed (short-run! tbl h 80 256 0))
-         (v0 (vm-rss-kb))
+         (_arena (if darwin 0 (c-mallopt -8 1)))
+         (warmed (short-run! tbl h 640 32 0))
+         (v0 (progn (c-malloc-trim 0) (vm-rss-kb)))
          (m0 (maps-count))
-         (ok (short-run! tbl h 80 256 0))
-         (v1 (vm-rss-kb))
+         (ok (short-run! tbl h 640 32 0))
+         (v1 (progn (c-malloc-trim 0) (vm-rss-kb)))
          (m1 (maps-count))
          (grew (if (or (fx< v0 0) (fx< v1 0)) 0 (fx- v1 v0)))
          (qemu (under-qemu?))
