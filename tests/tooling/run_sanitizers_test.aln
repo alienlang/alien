@@ -637,7 +637,7 @@
 ;; Check the ABI table that the Touch harnesses use with the compiler of tier t0 during the compile phase.
 (def- touch-abi-spec ((t0 Tier)) -> any
   (vec (cat (tier-name t0) " touch ABI table check")
-       (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/c11/touch_abi_check.aln" (tier-cc t0))
+       (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/c11/touch_abi_check.aln" (tier-cc t0))
        nil nil 300))
 
 ;; Emit R79 literal-pool AMBC/AOT fixtures into wd/touch-str-pool during the compile phase.
