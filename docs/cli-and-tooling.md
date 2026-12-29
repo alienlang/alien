@@ -3455,7 +3455,7 @@ All major subsystem and formal-verification runners support parallel execution a
   - **Parallelism & Tier Knobs:** `ML_TEST_JOBS=8`, `ML_DOMAIN_TEST_JOBS=4` (`1..16`, worker width for
     `make test-ml-serve`, `make test-ml-train`, and `make test-ml-vulkan` via
     `tests/ml/runners/run_ml_domain_tests.aln`), `ML_TEST_ARGS='--fast\|--full --jobs N'`,
-    `ML_TEST_SUITE=cpu` (`cpu_a` .. `cpu_e` runs one balanced fifth of the workers, while the default runs them all; any
+    `ML_TEST_SUITE=cpu` (`cpu_a` .. `cpu_f` runs one of six parts of the workers, while the default runs them all; any
     other `run_ml_tests.aln` section name works too), `ML_TEST_TAIL=1` (`0` skips `test-ml-w6` and the 5 trailing checks on non-final CI
     shards so they run once)
   - **Runtime binaries:** builds `make ml-runtime` first (when a C compiler is present). Tests that need a daemon tuned

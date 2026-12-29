@@ -2769,7 +2769,7 @@ games-site: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/build-games-site.aln
 
 # Run Alien-ML CPU fast regression suites in parallel (m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train,pure_gpu; pass ML_TEST_ARGS=--full for m2a+m8;
-# ML_TEST_SUITE=cpu_a .. cpu_e runs one balanced fifth of the workers (the default cpu runs them all in the one existing job; use ML_TEST_JOBS=2 for a part on 4 vCPUs,
+# ML_TEST_SUITE=cpu_a .. cpu_f runs one of six parts of the workers (the default cpu runs them all in the one existing job; use ML_TEST_JOBS=2 for a part on 4 vCPUs,
 # since each suite already compiles up to five files at once; several leaf suites need the ml-runtime outputs; pass ML_TEST_TAIL=0 on non-final CI shards to run the trailing checks once),
 # then the m15 model auto-detector + alien-ml-rt size ratchet suite and the ratchet itself (`--check`).
 ML_TEST_JOBS ?= 8
