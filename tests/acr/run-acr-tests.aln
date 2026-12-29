@@ -1170,8 +1170,9 @@
     (reverse acc)
     (pick (cdr xs) ys want (if (eq want (not (null (member (car xs) ys)))) (cons (car xs) acc) acc))))
 
-;; The units of shard si of sn: every shard has its share of the lib and strict fixtures, and one of the first three also the
-;; core fixtures, the steps with the negative fixtures, or the QoS cells. Shard 0 of 1 has every unit of the suite.
+;; The units of shard si of sn: every shard has its share of the lib and strict fixtures, and one of the first four also the
+;; core fixtures, the steps with the negative fixtures, or the QoS cells. The QoS cells take two minutes and are not in shard 2,
+;; which is the longest of six even without them. Shard 0 of 1 has every unit of the suite.
 (def- suite-units ((core StrList) (neg StrList) (lib StrList) (strict StrList) (si i64) (sn i64)) -> StrList
   (let ((step-p (fx= si (fxmod 1 sn))))
     (units-of "step" (if step-p (step-names) nil)
@@ -1179,7 +1180,7 @@
         (units-of "core" (if (fx= si (fxmod 0 sn)) core nil)
           (units-of "lib" (shard-filter lib si sn)
             (units-of "strict" (shard-filter strict si sn)
-              (units-of "qos" (if (fx= si (fxmod 2 sn)) (list "t46_acr_rt_qos") nil) nil))))))))
+              (units-of "qos" (if (fx= si (fxmod 3 sn)) (list "t46_acr_rt_qos") nil) nil))))))))
 
 ;; Seconds a child may take for its unit: more than any unit needs on a loaded machine.
 (def- unit-limit-s () -> i64 1500)
@@ -1292,7 +1293,7 @@
               (print (cat "=== ACR x86-64 shard " (str si) "/" (str sn)
                           " (core=" (if (fx= si (fxmod 0 sn)) "yes" "no")
                           " meta=" (if (fx= si (fxmod 1 sn)) "yes" "no")
-                          " qos=" (if (fx= si (fxmod 2 sn)) "yes" "no")
+                          " qos=" (if (fx= si (fxmod 3 sn)) "yes" "no")
                           " lib=" (str (len (shard-filter lib si sn))) "/" (str (len lib))
                           " strict=" (str (len (shard-filter strict si sn))) "/" (str (len strict)) ") ==="))
               nil)
