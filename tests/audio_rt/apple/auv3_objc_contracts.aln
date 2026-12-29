@@ -33,7 +33,7 @@
   (def- contracts () -> (list (tuple str str str))
     (list
       (vec "super initialization" "if (!self) return nil;" "if (self) return nil;")
-      (vec "adapter initialization" "adsp_auv3_adapter_init(&_adapter, vt, desc, 500000000ull)" "adsp_auv3_adapter_init(&_adapter, vt, desc, 0)")
+      (vec "adapter initialization" "adsp_auv3_adapter_init(_adapter, vt, desc, 500000000ull)" "adsp_auv3_adapter_init(_adapter, vt, desc, 0)")
       (vec "input bus direction" "AUAudioUnitBusTypeInput, vt->channels_in()" "AUAudioUnitBusTypeOutput, vt->channels_in()")
       (vec "output bus channels" "AUAudioUnitBusTypeOutput, vt->channels_out()" "AUAudioUnitBusTypeOutput, vt->channels_in()")
       (vec "parameter enumeration" "i < desc->param_count" "i + 1 < desc->param_count")
@@ -49,9 +49,9 @@
            "adsp_s_auv3o_alloc_plan(sr, ADSP_DEFAULT_H_MAX, ADSP_DEFAULT_H_MAX, &hmax)")
       (vec "allocation rollback" "[super deallocateRenderResources];\n    if (outError)"
            "if (outError)")
-      (vec "deallocation ordering" "adsp_auv3_adapter_deallocate(&_adapter);\n  [super deallocateRenderResources];"
-           "[super deallocateRenderResources]; adsp_auv3_adapter_deallocate(&_adapter);")
-      (vec "adapter destruction" "- (void)dealloc { adsp_auv3_adapter_destroy(&_adapter); }" "- (void)dealloc { }")
+      (vec "deallocation ordering" "adsp_auv3_adapter_deallocate(_adapter);\n  [super deallocateRenderResources];"
+           "[super deallocateRenderResources]; adsp_auv3_adapter_deallocate(_adapter);")
+      (vec "adapter destruction" "- (void)dealloc { (void)adsp_auv3_adapter_release(_adapter); _adapter = NULL; }" "- (void)dealloc { }")
       (vec "gate publication" "__atomic_load_n(&ad->active_ctx, __ATOMIC_ACQUIRE)" "__atomic_load_n(&ad->active_ctx, __ATOMIC_RELAXED)")
       (vec "gate readiness" "!ctx || !adsp_gate_is_ready(&ctx->gate) ||" "!ctx ||")
       (vec "gate admission" "adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED"
@@ -69,7 +69,7 @@
       (vec "gate release" "done:\n  adsp_gate_exit(&ctx->gate);\n  ADSP_RT_SCOPE_LEAVE();\n  return status;"
            "done: ADSP_RT_SCOPE_LEAVE(); return status;")
       (vec "raw render capture" "return adsp_auv3_block_trampoline(rawAdapter, timestamp, frameCount, outputData, realtimeEventListHead, pullInputBlock);"
-           "return adsp_auv3_block_trampoline(&_adapter, timestamp, frameCount, outputData, realtimeEventListHead, pullInputBlock);")))
+           "return adsp_auv3_block_trampoline(_adapter, timestamp, frameCount, outputData, realtimeEventListHead, pullInputBlock);")))
 
   ;; Return the first broken source contract, including duplicate stale code, or an empty string.
   (def check-contracts ((src str)) -> str

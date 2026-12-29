@@ -31,7 +31,7 @@ _Static_assert(sizeof(struct adsp_au_render_event) == adspauevent_SIZEOF &&
 
 @interface AdspAUAudioUnit : AUAudioUnit {
 @private
-  struct adsp_auv3_adapter _adapter;
+  struct adsp_auv3_adapter *_adapter;
   AUAudioUnitBusArray *_inputBusArray;
   AUAudioUnitBusArray *_outputBusArray;
   AUParameterTree *_paramTree;
@@ -64,7 +64,8 @@ static AUAudioUnitBusArray *adsp_auv3_bus_array(AUAudioUnit *unit, AUAudioUnitBu
                                                 error:(NSError **)outError {
   self = [super initWithComponentDescription:componentDescription options:options error:outError];
   if (!self) return nil;
-  if (!adsp_auv3_adapter_init(&_adapter, vt, desc, 500000000ull)) {
+  _adapter = calloc(1, sizeof(*_adapter));
+  if (!adsp_auv3_adapter_init(_adapter, vt, desc, 500000000ull)) { /* Refuses NULL. */
     if (outError) *outError = [NSError errorWithDomain:NSOSStatusErrorDomain code:kAudioUnitErr_InvalidPropertyValue userInfo:nil];
     return nil;
   }
@@ -86,7 +87,7 @@ static AUAudioUnitBusArray *adsp_auv3_bus_array(AUAudioUnit *unit, AUAudioUnitBu
   }
   _paramTree = [AUParameterTree createTreeWithChildren:params];
 
-  struct adsp_auv3_adapter *rawAdapter = &_adapter;
+  struct adsp_auv3_adapter *rawAdapter = _adapter;
   _paramTree.implementorValueObserver = ^(AUParameter *param, AUValue value) {
     int64_t id = adsp_s_auv3o_param_id((int64_t)param.address);
     if (id >= 0) (void)adsp_auv3_set_param_offthread(rawAdapter, (uint32_t)id, value);
@@ -109,7 +110,7 @@ static AUAudioUnitBusArray *adsp_auv3_bus_array(AUAudioUnit *unit, AUAudioUnitBu
   double sr = _outputBusArray.count ? _outputBusArray[0].format.sampleRate : adsp_s_auv3o_bus_rate(1);
   uint32_t hmax = 0u;
   int64_t rate = adsp_s_auv3o_alloc_plan(sr, (uint32_t)self.maximumFramesToRender, ADSP_DEFAULT_H_MAX, &hmax);
-  if (!rate || !adsp_auv3_adapter_allocate(&_adapter, (uint32_t)rate, hmax)) {
+  if (!rate || !adsp_auv3_adapter_allocate(_adapter, (uint32_t)rate, hmax)) {
     [super deallocateRenderResources];
     if (outError) *outError = [NSError errorWithDomain:NSOSStatusErrorDomain code:kAudioUnitErr_CannotDoInCurrentContext userInfo:nil];
     return NO;
@@ -118,13 +119,15 @@ static AUAudioUnitBusArray *adsp_auv3_bus_array(AUAudioUnit *unit, AUAudioUnitBu
 }
 
 - (void)deallocateRenderResources {
-  adsp_auv3_adapter_deallocate(&_adapter);
+  adsp_auv3_adapter_deallocate(_adapter);
   [super deallocateRenderResources];
 }
 
-- (void)dealloc { adsp_auv3_adapter_destroy(&_adapter); }
+/* Release keeps the adapter for a callback inside the gate. One that has started but not yet loaded active_ctx and
+ * entered the gate would read freed memory, so the host must finish tearing down its render block before dealloc. */
+- (void)dealloc { (void)adsp_auv3_adapter_release(_adapter); _adapter = NULL; }
 
-/* C bridge invoked directly by AUInternalRenderBlock (zero ObjC messages, zero ARC). */
+/* Called by AUInternalRenderBlock. No ObjC messages, no ARC. */
 static AUAudioUnitStatus adsp_auv3_block_trampoline(
     struct adsp_auv3_adapter *ad, const AudioTimeStamp *timestamp, AUAudioFrameCount frameCount,
     AudioBufferList *outputData, const AURenderEvent *events, __unsafe_unretained AURenderPullInputBlock pullInputBlock) {
@@ -184,7 +187,7 @@ done:
 }
 
 - (AUInternalRenderBlock)internalRenderBlock {
-  struct adsp_auv3_adapter *rawAdapter = &_adapter;
+  struct adsp_auv3_adapter *rawAdapter = _adapter;
   return ^AUAudioUnitStatus(AudioUnitRenderActionFlags *actionFlags, const AudioTimeStamp *timestamp,
                             AUAudioFrameCount frameCount, NSInteger outputBusNumber, AudioBufferList *outputData,
                             const AURenderEvent *realtimeEventListHead,

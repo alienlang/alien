@@ -1,0 +1,220 @@
+;;; Tear a real AUv3 adapter down around a callback that outlasts the control thread's 1 ns wait.
+;;; It is built as a --lib object, so the kernel and the audio worker can run on a foreign pthread. The C under test
+;;; allocates through the auv3_busy_* wrappers, which forward to libc and track every live block. The kernel touches
+;;; its slab and scratch through libc's memset and memcpy, which the sanitizers intercept.
+
+(import driver_common :only (memory-api pthread-api kernel-vtable! start-thread join-thread))
+
+(memory-api c-calloc c-free c-compare)
+(pthread-api c-create c-join)
+(extern-c c-memalign "posix_memalign" ((out c-ptr) (align u64) (bytes u64)) -> i32)
+(extern-c c-memset "memset" ((dst c-ptr) (byte i32) (n u64)) -> c-ptr)
+(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c ab-ctx-get "ab_ctx_get" () -> i64)
+(extern-c ab-ctx-set "ab_ctx_set" ((p i64)) -> i64)
+(extern-c ab-ld32-acq "ab_ld32_acq" ((p c-ptr)) -> i64)
+(extern-c ab-st32-rel "ab_st32_rel" ((p c-ptr) (v i64)) -> i64)
+(extern-c c-init "adsp_auv3_adapter_init" ((ad c-ptr) (vt c-ptr) (desc c-ptr) (timeout u64)) -> i32)
+(extern-c c-allocate "adsp_auv3_adapter_allocate" ((ad c-ptr) (rate u32) (cap u32)) -> i32)
+(extern-c c-deallocate "adsp_auv3_adapter_deallocate" ((ad c-ptr)) -> void)
+(extern-c c-destroy "adsp_auv3_adapter_destroy" ((ad c-ptr)) -> void)
+(extern-c c-release "adsp_auv3_adapter_release" ((ad c-ptr)) -> i32)
+(extern-c c-set-param "adsp_auv3_set_param_offthread" ((ad c-ptr) (id u32) (value f64)) -> i32)
+(extern-c c-enter "adsp_auv3_enter" ((ad c-ptr)) -> c-ptr)
+(extern-c c-exit "adsp_gate_exit" ((gate c-ptr)) -> void)
+(extern-c c-callback "adsp_auv3_render_c" ((ad c-ptr) (ts i64) (frames u32) (ev c-ptr) (in c-ptr) (out c-ptr)) -> i32)
+(extern-c c-render "adsp_auv3_render_c_locked" ((ad c-ptr) (ctx c-ptr) (ts i64) (frames u32) (ev c-ptr) (in c-ptr) (out c-ptr)) -> i32)
+
+;; The test block, reachable from every callback. Words at 0: callback inside the kernel, permission to leave, status
+;; and unchecked mode. Then the frees at 16, refused frees at 24, thread at 32, adapter at 40, vtable at 64,
+;; descriptor at 208, input and output lists at 264 and 296, eight samples each at 328 and 360, live blocks at 392, the
+;; only parameter at 520, and at 560 the last value that the kernel was sent for it.
+(def- rig () -> int !ffi (ab-ctx-get))
+(def- unchecked? () -> bool !ffi (fx= (ffi-read-u32 (rig) 12) 1))
+
+;; Index of `p` among the 16 live-block slots, or 16.
+(def- slot-of ((p int) (i i64)) -> i64 !ffi
+  (if (or (fx= i 16) (= (ffi-read-ptr (rig) (fx+ 392 (fx* i 8))) p)) i (slot-of p (fx+ i 1))))
+(def- live-from ((i i64)) -> i64 !ffi
+  (if (fx= i 16) 0 (fx+ (if (= (ffi-read-ptr (rig) (fx+ 392 (fx* i 8))) 0) 0 1) (live-from (fx+ i 1)))))
+
+;; Track a new block. No case holds more than ten.
+(def- track ((p int)) -> int !ffi
+  (ffi-write-ptr (rig) (fx+ 392 (fx* 8 (slot-of 0 0))) p)
+  p)
+
+;; Allocation wrappers. Only the control thread allocates or frees.
+(def busy-calloc ((n int) (width int)) -> int !ffi (track (c-calloc n width)))
+(def busy-memalign ((out int) (align int) (bytes int)) -> i64 !ffi
+  (let ((rc (c-memalign out align bytes))) (track (ffi-read-ptr out 0)) rc))
+
+;; Count a free. A block that isn't live is refused, except in unchecked mode, where the sanitizer has to see it.
+(def busy-free ((p int)) -> i64 !ffi
+  (if (= p 0) 0
+    (let ((r (rig)) (i (slot-of p 0)))
+      (ffi-write-i64 r 16 (fx+ 1 (ffi-read-i64 r 16)))
+      (if (fx= i 16) (ffi-write-i64 r 24 (fx+ 1 (ffi-read-i64 r 24))) (ffi-write-ptr r (fx+ 392 (fx* i 8)) 0))
+      (if (or (fx< i 16) (unchecked?)) (c-free p))
+      0)))
+
+(export-c "auv3_busy_calloc" busy-calloc ((n u64) (width u64)) -> c-ptr)
+(export-c "auv3_busy_memalign" busy-memalign ((out c-ptr) (align u64) (bytes u64)) -> i32)
+(export-c "auv3_busy_free" busy-free ((p c-ptr)) -> void)
+
+;; Spin until the word at `p` is set.
+(def- wait-word ((p int)) -> i64 !ffi (if (fx= (ab-ld32-acq p) 0) (wait-word p) 0))
+
+;; Kernel metadata: one channel each way, blocks of 4 frames and a 256-byte slab aligned to 128.
+(def- k-one () -> i64 1)
+(def- k-hash () -> int 1)
+(def- k-zero () -> i64 0)
+(def- k-frames () -> i64 4)
+(def- k-ring () -> i64 16)
+(def- k-align () -> i64 128)
+(def- k-slab () -> i64 256)
+(def- k-init ((_slab int) (_rate i64)) -> i64 0)
+(def- k-param ((_slab int) (_id i64) (_value f64)) -> i64 0)
+(def- k-data ((_slab int) (_id i64) (_data int) (_n i64)) -> i64 0)
+(def- k-prefault ((_slab int)) -> i64 0)
+(def- k-position ((_slab int) (out int)) -> i64 !ffi (ffi-write-i32 out 0 0) 0)
+(def- k-push ((_slab int) (ev int) (_n i64)) -> i64 !ffi (ffi-write-f64 (rig) 560 (ffi-read-f64 ev 16)) 0)
+
+;; Block in the first chunk until the control thread lets go, then write the slab and copy scratch to scratch.
+(def- k-process ((slab int) (in int) (out int) (n i64)) -> i64 !ffi
+  (let ((r (rig)))
+    (ab-st32-rel r 1)
+    (wait-word (+ r 4))
+    (c-memset slab 90 256)
+    (c-memcpy (ffi-read-ptr out 0) (ffi-read-ptr in 0) (fx* n 4))
+    0))
+
+;; Audio thread: one callback of two kernel blocks. pthread_join publishes its status.
+(def- worker ((r int)) -> int !ffi
+  (ffi-write-i32 r 8 (c-callback (ffi-read-ptr r 40) 0 8 0 (+ r 264) (+ r 296)))
+  0)
+
+;; Audio thread, as the SDK's render block does it: one gate span covers the input pull and the render. This pull blocks,
+;; so the callback reads the adapter's descriptor, vtable and parameters only after the control thread lets go.
+(def- pull-worker ((r int)) -> int !ffi
+  (let* ((ad (ffi-read-ptr r 40)) (ctx (c-enter ad)))
+    (ab-st32-rel r 1)
+    (wait-word (+ r 4))
+    (ffi-write-i32 r 8 (c-render ad ctx 0 8 0 (+ r 264) (+ r 296)))
+    (c-exit ctx)
+    0))
+
+;; Write a one-buffer list of eight samples at `data`, and fill them with `byte`.
+(def- list! ((lst int) (data int) (byte i64)) -> i64 !ffi
+  (ffi-write-i32 lst 0 1) (ffi-write-ptr lst 8 (+ lst 16))
+  (ffi-write-i32 lst 16 1) (ffi-write-i32 lst 20 32) (ffi-write-ptr lst 24 data)
+  (c-memset data byte 32)
+  0)
+
+;; Start a case with a fresh adapter whose waits last 1 ns. The adapter outlives the worker, as the header requires.
+(def- setup ((r int)) -> bool !ffi
+  (c-memset r 0 8) (c-memset (+ r 16) 0 16) (c-memset (+ r 392) 0 128)
+  (ffi-write-i32 r 208 1) (ffi-write-i32 r 232 1) (ffi-write-ptr r 240 (+ r 520))
+  (ffi-write-i32 r 520 7) (ffi-write-f64 r 544 1.0) (ffi-write-f64 r 560 0.0)
+  (list! (+ r 264) (+ r 328) 60) (list! (+ r 296) (+ r 360) 0)
+  (kernel-vtable! (+ r 64) (k-one k-hash k-slab k-align k-frames k-one k-one k-zero k-ring)
+    (k-init k-param k-data k-data k-prefault k-position k-push k-process k-process))
+  (let ((ad (c-calloc 1 696)))
+    (ffi-write-ptr r 40 ad)
+    (fx= (c-init ad (+ r 64) (+ r 208) 1) 1)))
+
+;; Allocate a context and return it, or 0.
+(def- fresh ((ad int)) -> int !ffi (if (fx= (c-allocate ad 48000 8) 1) (ffi-read-ptr ad 160) 0))
+
+;; Enter the callback on another thread and wait until the kernel, or the input pull, holds it.
+(def- enter ((r int) (pull bool)) -> bool !ffi
+  (if (fx= (if pull (start-thread c-create r 32 pull-worker) (start-thread c-create r 32 worker)) 0) (progn (wait-word r) t) nil))
+
+;; The callback finished with its input rendered.
+(def- rendered? ((r int)) -> bool !ffi
+  (join-thread c-join r 32)
+  (and (fx= (ffi-read-i32 r 8) 0) (fx= (c-compare (+ r 328) (+ r 360) 32) 0)))
+
+;; `live` blocks remain, `freed` were freed, and none twice.
+(def- blocks? ((r int) (live i64) (freed i64)) -> bool !ffi
+  (or (unchecked?) (and (fx= (live-from 0) live) (fx= (ffi-read-i64 r 16) freed) (fx= (ffi-read-i64 r 24) 0))))
+
+;; The adapter keeps exactly one closed context, still busy when `gate` is 3 and idle when it is 2, with its slab.
+(def- kept? ((ad int) (ctx int) (gate i64)) -> bool !ffi
+  (or (unchecked?)
+      (and (= (ffi-read-ptr ad 160) 0) (= (ffi-read-ptr ad 168) ctx) (= (ffi-read-ptr ctx 83336) 0)
+           (fx= (ab-ld32-acq ctx) gate) (not (= (ffi-read-ptr ctx 16) 0)))))
+
+;; Destroy until nothing is retired, without joining first, so only the gate orders the callback before the free.
+(def- drain ((ad int)) -> i64 !ffi
+  (c-destroy ad)
+  (if (= (ffi-read-ptr ad 168) 0) 0 (drain ad)))
+
+;; Deallocate gives up on a blocked callback, which then returns late. Destroy frees all four blocks once, and a second
+;; destroy frees nothing. Returns 0 or the step that failed.
+(def- late-return ((r int)) -> i64 !ffi
+  (let* ((ok (setup r)) (ad (ffi-read-ptr r 40)) (ctx (if ok (fresh ad) 0)))
+    (cond ((or (= ctx 0) (not (blocks? r 4 0)) (not (enter r nil))) 1)
+          ((progn (c-deallocate ad) (not (and (kept? ad ctx 3) (blocks? r 4 0)))) 2)
+          ((progn (ab-st32-rel (+ r 4) 1) (not (rendered? r))) 3)
+          ((not (and (kept? ad ctx 2) (blocks? r 4 0))) 4)
+          ((progn (c-destroy ad) (not (and (= (ffi-read-ptr ad 168) 0) (blocks? r 0 4)))) 5)
+          ((progn (c-destroy ad) (not (blocks? r 0 4))) 6)
+          (t (c-free ad) 0))))
+
+;; Destroy runs twice while the callback is inside and must keep its context. With `chain`, an idle context lies on each
+;; side of the busy one in the retired list, and both go. Once the callback leaves, destroy frees the rest.
+(def- busy-destroy ((r int) (chain bool)) -> i64 !ffi
+  (let* ((ok (setup r)) (ad (ffi-read-ptr r 40)) (older (if (and ok chain) (fresh ad) 1))
+         (ctx (if (and ok (not (= older 0))) (fresh ad) 0)) (idle (if chain 8 0)))
+    (cond ((or (= ctx 0) (not (enter r nil)) (and chain (= (fresh ad) 0))) 1)
+          ((progn (c-destroy ad) (not (and (kept? ad ctx 3) (blocks? r 4 idle)))) 2)
+          ((progn (c-destroy ad) (not (and (kept? ad ctx 3) (blocks? r 4 idle)))) 3)
+          ((progn (ab-st32-rel (+ r 4) 1) (drain ad) (not (blocks? r 0 (fx+ idle 4)))) 4)
+          ((not (rendered? r)) 5)
+          (t (c-free ad) 0))))
+
+;; Release `ad`. It returns `want`, and `live` and `freed` blocks follow.
+(def- released? ((r int) (ad int) (want i64) (live i64) (freed i64)) -> bool !ffi
+  (let ((got (c-release ad))) (and (or (unchecked?) (fx= got want)) (blocks? r live freed))))
+
+;; Release until the adapter is freed, again without joining first.
+(def- drain-release ((ad int)) -> i64 !ffi (if (fx= (c-release ad) 0) 0 (drain-release ad)))
+
+;; Release takes NULL, an adapter that was never set up, and an idle one with its context. Each block is freed once.
+(def- idle-release ((r int)) -> i64 !ffi
+  (let* ((ok (setup r)) (ad (track (ffi-read-ptr r 40))) (blank (busy-calloc 1 696)) (ctx (if ok (fresh ad) 0)))
+    (cond ((or (= ctx 0) (not (released? r 0 0 6 0))) 1)
+          ((not (released? r blank 0 5 1)) 2)
+          ((not (released? r ad 0 0 6)) 3)
+          (t 0))))
+
+;; Tear down as the SDK wrapper does, around a callback in the kernel or, with `pull`, in the input pull. Two releases
+;; must keep the adapter and its context. The callback then finishes over them, and the next release frees all five
+;; blocks. After a pull the callback still has to send the parameter that was set while it was blocked.
+(def- busy-release ((r int) (pull bool)) -> i64 !ffi
+  (let* ((ok (setup r)) (ad (track (ffi-read-ptr r 40))) (ctx (if ok (fresh ad) 0)))
+    (cond ((or (= ctx 0) (not (enter r pull)) (not (fx= (c-set-param ad 7 0.5) 1))) 1)
+          ((progn (c-deallocate ad) (not (and (released? r ad 1 5 0) (kept? ad ctx 3)))) 2)
+          ((not (and (released? r ad 1 5 0) (kept? ad ctx 3))) 3)
+          ((progn (ab-st32-rel (+ r 4) 1) (drain-release ad) (not (blocks? r 0 5))) 4)
+          ((not (and (rendered? r) (f64= (ffi-read-f64 r 560) (if pull 0.5 0.0)))) 5)
+          (t 0))))
+
+;; Report the failing step without letting a blocked callback go on over memory that may be gone.
+(def- report ((name str) (step i64)) -> bool !io
+  (or (fx= step 0) (progn (print (cat "AUv3 teardown mismatch at case " name " step " (str step))) nil)))
+
+;; Run every case. AUV3_BUSY_UNCHECKED turns the block checks off, so a sanitizer meets the faulty access itself.
+(def run () -> i64 (!io !ffi)
+  (let ((r (c-calloc 1 568)))
+    (ab-ctx-set r)
+    (ffi-write-i32 r 12 (if (= (c-getenv "AUV3_BUSY_UNCHECKED") 0) 0 1))
+    (if (and (report "late return" (late-return r)) (report "busy destroy" (busy-destroy r nil))
+             (report "busy destroy between idle contexts" (busy-destroy r t))
+             (report "idle release" (idle-release r)) (report "busy release" (busy-release r nil))
+             (report "busy release during the input pull" (busy-release r t)))
+      (progn (print "AUv3 teardown ok") (ab-ctx-set 0) (c-free r) 0)
+      1)))
+
+(export-c "auv3_busy_run" run () -> i32)

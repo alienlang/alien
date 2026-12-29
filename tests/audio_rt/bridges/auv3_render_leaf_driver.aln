@@ -2,16 +2,24 @@
 
 (extern-c c-alloc "calloc" ((n u64) (width u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-buffer "auv3_test_buffer" ((bufs c-ptr) (len i64) (channels i64) (out c-ptr)) -> i64)
-(extern-c c-param "auv3_test_param" ((desc c-ptr) (len i64) (out c-ptr)) -> i64)
-(extern-c c-copy "adsp_s_auv3_copy" ((dst c-ptr) (len i64) (src c-ptr) (src_len i64) (kind i64)) -> i64)
+(extern-c c-buffer "auv3_test_buffer" ((list c-ptr) (channels u32) (out c-ptr)) -> i64)
+(extern-c c-param "auv3_test_param" ((desc c-ptr) (out c-ptr)) -> i64)
+(extern-c c-copy "adsp_s_auv3_copy" ((dst c-ptr) (len i64) (src c-ptr) (src_len i64) (kind i64)) -> i32)
 (extern-c c-render "adsp_auv3_render_ctx_c" ((ad c-ptr) (ctx c-ptr) (ts i64) (frames u32) (ev c-ptr)
                                           (overflow i32) (in c-ptr) (out c-ptr)) -> i32)
 (extern-c c-init "adsp_auv3_adapter_init" ((ad c-ptr) (vt c-ptr) (desc c-ptr) (timeout u64)) -> i32)
 (extern-c c-allocate "adsp_auv3_adapter_allocate" ((ad c-ptr) (rate u32) (cap u32)) -> i32)
 (extern-c c-destroy "adsp_auv3_adapter_destroy" ((ad c-ptr)) -> void)
+(extern-c c-unretire "adsp_s_auv3_unretire" ((ad c-ptr) (len i64)) -> c-ptr)
+(extern-c c-begin "adsp_s_auv3_begin" ((s c-ptr) (len i64) (base i64) (frames u32) (overflow i32) (ev c-ptr) (in c-ptr) (out c-ptr)) -> void)
+(extern-c c-serve "adsp_s_auv3_serve" ((s c-ptr) (len i64) (ad c-ptr) (ctx c-ptr) (act i64)) -> i32)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-write "write" ((fd i32) (text c-str) (n u64)) -> i64)
+(extern-c c-leave "_exit" ((rc i32)) -> void)
 (extern-c c-enter "adsp_auv3_enter" ((ad c-ptr)) -> c-ptr)
-(extern-c c-wire "adsp_s_auv3_ctx_wire" ((ctx c-ptr) (len i64)) -> i64)
+(extern-c c-wire "adsp_s_auv3_ctx_wire" ((ctx c-ptr) (len i64)) -> i32)
+(extern-c c-set "adsp_auv3_set_param_offthread" ((ad c-ptr) (id u32) (value f64)) -> i32)
+(extern-c c-get "adsp_auv3_get_param" ((ad c-ptr) (id u32) (out c-ptr)) -> i32)
 (extern-c c-pool "auv3_test_pool" ((base c-ptr)) -> i64)
 (extern-c c-fail "auv3_test_fail" ((nth i64)) -> i64)
 (extern-c c-callback "adsp_auv3_render_c" ((ad c-ptr) (ts i64) (frames u32) (ev c-ptr) (in c-ptr) (out c-ptr)) -> i32)
@@ -24,7 +32,7 @@
 (def- next-word ((word i64)) -> i64
   (fxand (fx+ (fx* word 1664525) 1013904223) 4294967295))
 
-;; Exercise both extent calculations with full-width header counts and optional spans.
+;; Exercise both extent calculations with full-width header counts and missing objects.
 (def- views-ok ((i i64) (seed i64) (list-p int) (desc int) (data int) (out int)) -> bool !ffi
   (let* ((count (if (fx< i 80)
                   (at (vec 0 1 31 32 33 63 64 65 2147483648 4294967295) (fxmod i 10))
@@ -35,18 +43,15 @@
          (channels (if (fx= (fxmod i 9) 0) 0 (fx+ 1 (fxmod seed 33))))
          (list-live (not (fx= (fxmod i 13) 0)))
          (desc-live (not (fx= (fxmod i 17) 0)))
-         (list-size (if (fx= (fxmod i 19) 0) 15 16))
-         (desc-size (at (vec 39 40 55 56) (if (fx< (fxmod i 23) 3) (fxmod i 23) 3)))
-         (buffer-valid (and list-live (fx= list-size 16) (fx> channels 0) present))
-         (desc-valid (and desc-live (fx>= desc-size 40))))
+         (buffer-valid (and list-live (fx> channels 0) present)))
     (ffi-write-i32 list-p 0 signed-count)
     (ffi-write-ptr list-p 8 bufs)
     (ffi-write-i32 desc 24 signed-count)
     (ffi-write-ptr desc 32 bufs)
-    (and (= (c-buffer (if list-live list-p 0) list-size channels out) (if buffer-valid data 0))
+    (and (= (c-buffer (if list-live list-p 0) channels out) (if buffer-valid data 0))
          (= (ffi-read-u64 out 0) (if buffer-valid (fx* count 16) 0))
-         (= (c-param (if desc-live desc 0) desc-size out) (if desc-valid count 0))
-         (= (ffi-read-u64 out 0) (if (and desc-valid present) (fx* count 40) 0)))))
+         (= (c-param (if desc-live desc 0) out) (if desc-live count 0))
+         (= (ffi-read-u64 out 0) (if (and desc-live present) (fx* count 40) 0)))))
 
 ;; Give libc and the leaf identical storage, then compare the entire area, including canaries.
 (def- copy-ok ((i i64) (seed i64) (actual int) (expected int) (initial int)) -> bool !ffi
@@ -269,7 +274,7 @@
     (ffi-write-ptr ctx field 0)
     (let ((rc (c-wire ctx 83344)))
       (ffi-write-ptr ctx field held)
-      (= rc 0))))
+      (fx= rc 0))))
 
 ;; Compare one successful allocation's gate, metadata, scratch, and replay. A held gate refuses the
 ;; callback, and each zero-frame callback after it is restored must release what it entered.
@@ -426,6 +431,147 @@
       (if (and (fx= rc 0) (fx= n 257)) 0
         (progn (print (cat "AUv3 prefix mismatch at case " (str n) " status " (str rc))) 1)))))
 
+;; Kernel position for the suffix test, which makes the push times nonzero.
+(def- late-position ((_slab int) (out int)) -> i64 !ffi (ffi-write-i32 out 0 1000) 0)
+
+;; Record the id and time of the last push, and count every push.
+(def- suffix-push ((_slab int) (ev int) (_n i64)) -> i64 !ffi
+  (let ((k (kernel)))
+    (ffi-write-i32 k 0 (fx+ 1 (ffi-read-u32 k 0)))
+    (ffi-write-i32 k 4 (ffi-read-u32 ev 4)) (ffi-write-i32 k 8 (ffi-read-u32 ev 8))
+    0))
+
+;; The kernel must get the caller's input through scratch, and the output scratch itself.
+(def- suffix-process ((ctx int) (in int) (out int) (_n i64)) -> i64 !ffi
+  (let ((k (kernel)))
+    (ffi-write-i32 k 12
+      (if (and (= (ffi-read-ptr in 0) (ffi-read-ptr ctx 72)) (= (ffi-read-ptr out 0) (ffi-read-ptr ctx 328))
+               (= (ffi-read-u32 (ffi-read-ptr in 0) 12) 77)) 1 2))
+    0))
+
+;; Write one linked MIDI event at sample time 102.
+(def- midi-event! ((ev int) (next int) (status i64) (key i64)) -> i64 !ffi
+  (ffi-write-ptr ev 0 next) (ffi-write-u64 ev 8 102) (ffi-write-u8 ev 16 8) (ffi-write-u16 ev 18 3)
+  (ffi-write-u8 ev 36 status) (ffi-write-u8 ev 37 key) (ffi-write-u8 ev 38 0)
+  0)
+
+;; Link events i..n-1. All are note-offs for a key that no voice plays, except the last, which is for `key`.
+(def- note-events! ((p int) (i i64) (n i64) (key i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let ((ev (ffi-ptr-add p (fx* i 40))) (last (fx= (fx+ i 1) n)))
+      ;; A controller fills the suffix ahead of the last event, since an unmatched note-off there arms every voice.
+      (midi-event! ev (if last 0 (ffi-ptr-add ev 40)) (if (or last (fx< i 256)) 128 176) (if last key 99))
+      (note-events! p (fx+ i 1) n key))))
+
+;; Render four frames from time 100 with two sounding voices and `n` events, and check the pushes, both channel tables,
+;; the copied samples and the pending note-offs. Returns 0, or the rule that failed.
+(def- suffix-case ((mem int) (ad int) (ctx int) (n i64) (overflow i64) (pushes i64) (active i64) (pending i64)) -> i64 !ffi
+  (let ((k (ffi-ptr-add mem 96)) (in (ffi-ptr-add mem 128)) (out (ffi-ptr-add mem 160)))
+    (c-zero k 0 32)
+    (ffi-write-u64 ctx 584 3) (ffi-write-u64 ctx 592 0)
+    (ffi-write-u16 ctx 600 60) (ffi-write-u16 ctx 602 61)
+    (note-events! (ffi-ptr-add mem 512) 0 n 61)
+    (let ((rc (c-render ad ctx 100 4 (ffi-ptr-add mem 512) overflow in out)))
+      (cond ((not (fx= rc 0)) 1)
+            ((not (fx= (ffi-read-u32 k 0) pushes)) 2)
+            ((and (fx> pushes 0) (not (and (fx= (ffi-read-u32 k 4) 503) (fx= (ffi-read-u32 k 8) 1002)))) 3)
+            ((not (fx= (ffi-read-u32 k 12) 1)) 4)
+            ((not (= (ffi-read-u64 ctx 584) active)) 5)
+            ((not (= (ffi-read-u64 ctx 592) pending)) 6)
+            ((not (fx= (ffi-read-u32 (ffi-ptr-add mem 208) 12) 55)) 7)
+            (t 0)))))
+
+;; Voice 1 plays key 61. A note-off in the prefix closes its gate at once, and one in the suffix arms only that voice.
+;; An overflowed event list arms every voice.
+(def- test-suffix () -> i64 (!io !ffi)
+  (let* ((ad (c-alloc 1 696)) (ctx (c-alloc 1 83344)) (mem (c-alloc 1 12288)) (desc mem) (notes (ffi-ptr-add mem 56))
+         (in (ffi-ptr-add mem 128)) (out (ffi-ptr-add mem 160)))
+    (ffi-state-set (ffi-ptr-add mem 96))
+    (ffi-write-i32 desc 0 1) (ffi-write-ptr desc 40 notes)
+    (ffi-write-i32 notes 0 2) (ffi-write-i32 notes 4 500) (ffi-write-i32 notes 8 3)
+    (ffi-write-ptr ad 112 (ffi-callback late-position ((slab c-ptr) (out c-ptr)) -> i32))
+    (ffi-write-ptr ad 120 (ffi-callback suffix-push ((slab c-ptr) (ev c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr ad 128 (ffi-callback suffix-process ((slab c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr ad 144 desc)
+    (ffi-write-ptr ctx 16 ctx) (ffi-write-i32 ctx 36 4) (ffi-write-i32 ctx 40 4) (ffi-write-i32 ctx 44 16)
+    (ffi-write-i32 ctx 48 1) (ffi-write-i32 ctx 52 1)
+    (ffi-write-ptr ctx 72 (ffi-ptr-add mem 224)) (ffi-write-ptr ctx 328 (ffi-ptr-add mem 240))
+    (mono-buffer! in (ffi-ptr-add mem 192) 16) (mono-buffer! out (ffi-ptr-add mem 208) 16)
+    (ffi-write-i32 mem 204 77) (ffi-write-i32 mem 252 55)
+    (let* ((near (suffix-case mem ad ctx 256 0 1 1 0)) (far (if (fx= near 0) (suffix-case mem ad ctx 258 0 0 3 2) near))
+           (lost (if (fx= far 0) (suffix-case mem ad ctx 258 1 0 3 3) far)))
+      (ffi-state-set nil)
+      (c-free mem) (c-free ctx) (c-free ad)
+      (if (fx= lost 0) 0 (progn (print (cat "AUv3 suffix mismatch at case " (str lost))) 1)))))
+
+;; Set and read a parameter past the first through the off-thread accessors, which refuse an unknown id, a missing
+;; adapter or descriptor, and a missing result.
+(def- test-access () -> i64 (!io !ffi)
+  (let* ((ad (c-alloc 1 696)) (mem (c-alloc 1 256)) (params (ffi-ptr-add mem 56)) (out (ffi-ptr-add mem 184)))
+    (ffi-write-i32 mem 24 3) (ffi-write-ptr mem 32 params) (ffi-write-ptr mem 40 (ffi-ptr-add mem 200)) (ffi-write-ptr ad 144 mem)
+    (ffi-write-i32 params 0 7) (ffi-write-i32 params 40 8) (ffi-write-i32 params 80 9) (ffi-write-f64 params 104 4.0)
+    (let ((ok (and (fx= (c-set ad 9 2.5) 1) (= (ffi-read-u64 ad 688) 4) (= (ffi-read-f64 ad 192) 2.5)
+                   (fx= (c-get ad 9 out) 1) (= (ffi-read-f64 out 0) 2.5)
+                   (fx= (c-set ad 9 6.0) 1) (= (ffi-read-f64 ad 192) 4.0)
+                   (fx= (c-set ad 10 1.0) 0) (fx= (c-get ad 10 out) 0) (fx= (c-get ad 9 0) 0)
+                   (fx= (c-set 0 9 1.0) 0) (fx= (c-get 0 9 out) 0)
+                   (progn (ffi-write-ptr ad 144 0) (and (fx= (c-set ad 9 1.0) 0) (fx= (c-get ad 9 out) 0))))))
+      (c-free mem) (c-free ad)
+      (if ok 0 (progn (print "AUv3 accessor mismatch at case 0") 1)))))
+
+;; A null adapter that reaches the leaf's first field read faults. Report it as a mismatch from the signal handler.
+(def- on-null-read ((_sig i64)) -> i64 !ffi
+  (c-write 1 "AUv3 guard mismatch at case null adapter\n1\n" 43)
+  (c-leave 1)
+  0)
+
+;; Destroying a null adapter must do nothing.
+(def- null-destroy () -> bool !ffi
+  (let ((handler (ffi-callback on-null-read ((sig i32)) -> void)))
+    (c-signal 11 handler) (c-signal 10 handler) (c-signal 7 handler)
+    (c-destroy 0)
+    (c-signal 11 0) (c-signal 10 0) (c-signal 7 0)
+    t))
+
+;; The 64-bit words from `off` up to `end` are all zero.
+(def- clear? ((p int) (off i64) (end i64)) -> bool !ffi
+  (or (fx= off end) (and (= (ffi-read-u64 p off) 0) (clear? p (fx+ off 8) end))))
+
+;; Render four frames with `chans` output channels and no output list, or an empty one. Everything else is valid.
+(def- outputs ((ad int) (ctx int) (chans i64) (out int)) -> i64 !ffi
+  (ffi-write-i32 ctx 52 chans)
+  (c-render ad ctx 0 4 0 0 0 out))
+
+;; Guards that a well-formed call never reaches. The leaf takes no adapter shorter than the C struct. A call starts from
+;; a dirty stack, so its views at 1864 to 1944 must be cleared, and stay clear when there is no descriptor to borrow.
+;; An unknown request is refused and leaves the first status, or the C loop would never end. A missing output list is an
+;; error even for a kernel without outputs. Returns the first guard that failed, or "".
+(def- broken-guard ((ad int) (ctx int) (s int)) -> str !ffi
+  (ffi-write-ptr ad 168 ctx)
+  (c-zero s 165 3992)
+  (c-begin s 3992 0 4 0 0 0 0)
+  (cond
+    ((not (null-destroy)) "null adapter")
+    ((not (and (= (c-unretire ad 695) 0) (= (ffi-read-ptr ad 168) ctx))) "short adapter")
+    ((not (clear? s 1864 1944)) "call state")
+    ((not (and (fx= (c-serve s 3992 ad ctx 7) 1) (clear? s 1880 1912))) "missing descriptor")
+    ((not (= (ffi-read-i64 s 8) -10863)) "first status")
+    ((not (and (fx= (c-serve s 3992 ad ctx 4) 0) (fx= (c-serve s 3992 ad ctx 9) 0)
+               (= (ffi-read-i64 s 8) -10863))) "unknown request")
+    (t (ffi-write-ptr ad 144 s) (c-zero s 0 64) (ffi-write-i32 s 0 1)
+       (if (and (fx= (outputs ad ctx 0 (ffi-ptr-add s 64)) 0) (fx= (outputs ad ctx 0 0) -50)
+                (fx= (outputs ad ctx 1 0) -50)) "" "missing output list"))))
+
+;; Run the guards over a zeroed adapter and context with a kernel that does nothing.
+(def- test-guards () -> i64 (!io !ffi)
+  (let* ((ad (c-alloc 1 696)) (ctx (c-alloc 1 83344)) (s (c-alloc 1 3992)))
+    (ffi-write-ptr ad 112 (ffi-callback position ((slab c-ptr) (out c-ptr)) -> i32))
+    (ffi-write-ptr ad 128 (ffi-callback k-process ((slab c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+    (ffi-write-i32 ctx 36 4) (ffi-write-i32 ctx 40 4)
+    (let ((broken (broken-guard ad ctx s)))
+      (c-free s) (c-free ctx) (c-free ad)
+      (if (equal broken "") 0 (progn (print (cat "AUv3 guard mismatch at case " broken)) 1)))))
+
 ;; Reuse the same buffers across 4,096 cases. Exit 1 only for a differential mismatch.
 (def- compare-cases ((i i64) (seed i64) (headers int) (actual int) (expected int) (initial int)) -> i64 (!io !ffi)
   (cond
@@ -452,7 +598,10 @@
     (let* ((leaf (compare-cases 0 123456789 mem actual expected initial))
            (edges (if (fx= leaf 0) (edge-cases actual expected initial) leaf))
            (prefix (if (fx= edges 0) (test-prefix) edges))
-           (life (if (fx= prefix 0) (test-life) prefix))
+           (suffix (if (fx= prefix 0) (test-suffix) prefix))
+           (access (if (fx= suffix 0) (test-access) suffix))
+           (guards (if (fx= access 0) (test-guards) access))
+           (life (if (fx= guards 0) (test-life) guards))
            (rc (if (fx= life 0) (render-cases 0 987654321 actual expected initial) life)))
       (c-free mem)
       (print rc)
