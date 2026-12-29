@@ -4,7 +4,9 @@
 ;;; 5000-byte inputs, where a backtracking engine needs exponential time, and requires each to finish in under
 ;;; 25 ms (the best of 5 runs, so a loaded host does not fail the gate) plus a 50000-byte run under 250 ms. It also
 ;;; requires nested zero-size repeats such as (?:(?:(?:){1000}){1000}){1000} to compile in under 1 ms (they once
-;;; took 1000^k emit steps). Prints one "[TIME]" line per case and "REDOS_OK" when every case is fast and correct.
+;;; took 1000^k emit steps). Four anchored-failure patterns also check all iterative APIs on 4096, 8192 and 16384
+;;; bytes plus a failing suffix, requiring each doubling to stay below 3x plus 50 us. Prints "[TIME]" and "[SCALE]"
+;;; lines and "REDOS_OK" when every case is fast and correct.
 
 (import regex :as rx)
 (import result :as r)
@@ -68,6 +70,25 @@
         (timed-compile "a|(?:(?:(?:){1000}){1000}){1000}")
         (timed-compile "(?:a(?:(?:){1000}){1000}){990}")))
 
+;; Exercises all iterative APIs on a catastrophic-backtracking miss; none may invent a match or loop on empty.
+(def- hostile-miss? ((x rx/Regex) (s str)) -> bool
+  (and (not (rx/regex-match-p x s)) (not (rx/regex-full-match-p x s))
+       (null (rx/regex-find x s)) (null (rx/regex-find-all x s))
+       (equal (rx/regex-replace-all x s "#") s) (equal (rx/regex-split x s) (list s))))
+
+;; Doubles an anchored-failure subject twice, requiring linear rather than quadratic or exponential growth.
+;; The fixed 50 us allowance absorbs timer noise; every sample checks all results and each doubling stays below 3x.
+(def- scaling ((p str)) -> bool !io
+  (let* ((x (re p)) (s1 (cat (rep "a" 4096) "!")) (s2 (cat (rep "a" 8192) "!")) (s3 (cat (rep "a" 16384) "!"))
+         (a (best-ns (lambda () -> bool (hostile-miss? x s1)) t 5 1000000000000000 t))
+         (b (best-ns (lambda () -> bool (hostile-miss? x s2)) t 5 1000000000000000 t))
+         (c (best-ns (lambda () -> bool (hostile-miss? x s3)) t 5 1000000000000000 t))
+         (ok (and (at a 1) (at b 1) (at c 1)
+                  (<= (at b 0) (+ (* 3 (at a 0)) 50000)) (<= (at c 0) (+ (* 3 (at b 0)) 50000))
+                  (< (at c 0) 25000000))))
+    (print (cat "[SCALE] " p " 4096/8192/16384: " (str (at a 0)) "/" (str (at b 0)) "/" (str (at c 0)) " ns" (if ok "" " FAIL")))
+    ok))
+
 ;; Runs every case (all of them, so one failure does not hide the others) and prints REDOS_OK or REDOS_FAIL.
 (def main () -> str !io
   (let* ((a5k (rep "a" 5000))
@@ -95,5 +116,6 @@
                         (timed "^(([a-z])+.)+[A-Z]([a-z])+$ full a^5000" (lambda () -> bool (rx/regex-full-match-p p6 a5k)) nil 25000)
                         (timed "a* find-all b^5000 (5001 empty matches)" (lambda () -> bool (= (length (rx/regex-find-all (re "a*") (rep "b" 5000))) 5001)) t 25000)
                         (timed "(a+)+b match-p a^50000" (lambda () -> bool (rx/regex-match-p p1 a50k)) nil 250000)))
-         (compiled (compile-cases)))
-    (if (and (all-true runtime) (all-true compiled)) "REDOS_OK" "REDOS_FAIL")))
+         (compiled (compile-cases))
+         (scaled (list (scaling "(a+)+$") (scaling "(a|aa)+$") (scaling "(a*)*a$") (scaling "^((a|aa)+)+$"))))
+    (if (and (all-true runtime) (all-true compiled) (all-true scaled)) "REDOS_OK" "REDOS_FAIL")))

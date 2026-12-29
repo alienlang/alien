@@ -583,10 +583,16 @@
       ((and (fx= m 5) (code-like code "50.1.241351.2" 0)) (cls-plus-plan ctab (at code 4)))
       ((and (fx= m 7) (code-like code "50.65.1.342465.51.2" 0) (string-eq-at ctab (at code 7) (word-lut))) -2)
       (t -1)))
-  ;; First offset >= i in s[0..n) whose byte is in the 256-byte table lut, or n (single LUT load per byte).
+  ;; Searches offset-0 tables in two guarded scalar lanes, with one LUT load per byte and no offset arithmetic.
+  (def- word-out-lut-loop ((s str) (i i64) (n i64) (lut str)) -> i64
+    (cond ((fx<= (fx+ i 2) n)
+           (cond ((fx= (byte lut (byte s i)) 1) i) ((fx= (byte lut (byte s (fx+ i 1))) 1) (fx+ i 1))
+                 (t (word-out-lut-loop s (fx+ i 2) n lut))))
+          ((fx>= i n) n) ((fx= (byte lut (byte s i)) 1) i) (t n)))
+  ;; Retains the cheap first-byte exit before entering the separate offset-0 search loop.
   (def- word-skip-out-l ((s str) (i i64) (n i64) (lut str)) -> i64
-    (cond ((fx>= i n) n) ((fx= (byte lut (byte s i)) 1) i) (t (word-skip-out-l s (fx+ i 1) n lut))))
-  ;; First offset >= i in s[0..n) that is NOT an ASCII word byte, or n, by one word-LUT load per byte.
+    (cond ((fx>= i n) n) ((fx= (byte lut (byte s i)) 1) i) (t (word-out-lut-loop s (fx+ i 1) n lut))))
+  ;; Ends short mixed word runs without wide-load setup, using one word-LUT load per byte.
   (def- word-skip-in-lut ((s str) (i i64) (n i64) (lut str)) -> i64
     (cond ((fx>= i n) n) ((fx= (byte lut (byte s i)) 1) (word-skip-in-lut s (fx+ i 1) n lut)) (t i)))
   ;; First offset >= i in s[0..n) that is NOT an ASCII word byte, using borrow-free 7B SWAR for [a-z] runs then LUT.
@@ -610,12 +616,20 @@
                    ((fx= (byte lut (fxand (fxshr w 16) 255)) 0) (fx+ i 2)) ((fx= (byte lut (fxshr w 24)) 0) (fx+ i 3))
                    (t (cls-skip-in-lut lut s (fx+ i 4) n)))))
           ((fx>= i n) n) ((fx= (byte lut (byte s i)) 1) (cls-skip-in-lut lut s (fx+ i 1) n)) (t i)))
-  ;; Advances i while s[i] is inside class ctab[off..off+256) (2x unrolled; hot AltSeq uses 4x cls-skip-in-lut).
-  (def- cls-skip-in ((ctab str) (off i64) (s str) (i i64) (n i64)) -> i64
+  ;; Advances through nonzero-offset class tables without copying their bytes or repeating dispatch checks.
+  (def- cls-in-off ((ctab str) (off i64) (s str) (i i64) (n i64)) -> i64
     (cond ((fx<= (fx+ i 2) n)
            (cond ((fx= (byte ctab (fx+ off (byte s i))) 0) i) ((fx= (byte ctab (fx+ off (byte s (fx+ i 1)))) 0) (fx+ i 1))
-                 (t (cls-skip-in ctab off s (fx+ i 2) n))))
-          ((fx>= i n) n) ((fx= (byte ctab (fx+ off (byte s i))) 1) (cls-skip-in ctab off s (fx+ i 1) n)) (t i)))
+                 (t (cls-in-off ctab off s (fx+ i 2) n))))
+          ((fx>= i n) n) ((fx= (byte ctab (fx+ off (byte s i))) 1) (cls-in-off ctab off s (fx+ i 1) n)) (t i)))
+  ;; Evaluates each argument once and ends short runs before any scanner call or wide-load setup.
+  (defmacro cls-skip-in (ctab off s i n)
+    `(let* ((ci-tab# ,ctab) (ci-off# ,off) (ci-s# ,s) (ci-i# ,i) (ci-n# ,n))
+       (cond ((fx>= ci-i# ci-n#) ci-n#) ((fx= (byte ci-tab# (fx+ ci-off# (byte ci-s# ci-i#))) 0) ci-i#)
+             ((fx>= (fx+ ci-i# 1) ci-n#) ci-n#)
+             ((fx= (byte ci-tab# (fx+ ci-off# (byte ci-s# (fx+ ci-i# 1)))) 0) (fx+ ci-i# 1))
+             ((fx= ci-off# 0) (cls-skip-in-lut ci-tab# ci-s# (fx+ ci-i# 2) ci-n#))
+             (t (cls-in-off ci-tab# ci-off# ci-s# (fx+ ci-i# 2) ci-n#)))))
   ;; Tests a byte against the encoded inclusive range using one unsigned-width comparison.
   (defmacro in-range? (b lo hi)
     `(fx<= (fxand (fx- ,b ,lo) 255) (fx- ,hi ,lo)))

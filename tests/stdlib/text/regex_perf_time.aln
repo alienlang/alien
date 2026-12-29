@@ -5,9 +5,10 @@
 ;;; the gate): the cross-language benchmark's literal, alternation-with-capture and class patterns over 3.2 MB of logs
 ;;; (literal-prefix skipping with string-find), .*.*.*= and [a-z]+ing\b over 1 MB of text (the forward DFA), a
 ;;; 100-word alternation (cached DFA states over a 750-state NFA), 200000 \b\w+\b matches (per-match DFA bounds),
-;;; 40000 (\w+)=(\d+) matches (the bounded backtracker for captures) and (a|aa)*b and [ab]*a[ab]{9}c finds. The
-;;; previous engine (a Pike VM for every find) exceeded seven of the eight limits, by up to 25x. Each result is checked
-;;; too. Prints one "[TIME]" line per case and "REGEX_PERF_OK" when every case is fast and correct.
+;;; 40000 (\w+)=(\d+) matches (the bounded backtracker for captures), (a|aa)*b and [ab]*a[ab]{9}c finds, and a
+;;; 7 MB [a-zA-Z_]+ run (the four-byte class-table scanner). The previous engine (a Pike VM for every find)
+;;; exceeded seven of the original eight limits, by up to 25x. Each result is checked too. Prints one "[TIME]"
+;;; line per case and "REGEX_PERF_OK" when every case is fast and correct.
 
 (import regex :as rx)
 (import result :as r)
@@ -99,6 +100,11 @@
     ((car xs) (all-true (cdr xs)))
     (t nil)))
 
+;; Keeps the large class-run subject outside the other cases' live sets and outside its timed region.
+(def- timed-class () -> bool !io
+  (let ((mixed (rep "abcXYZ_" 1000000)) (pmixed (re "[a-zA-Z_]+")))
+    (timed "mixed character class find 7 MB" (lambda () -> i64 (first-end pmixed mixed)) 7000000 50000)))
+
 ;; Runs every case (all of them, so one failure does not hide the others) and prints REGEX_PERF_OK or REGEX_PERF_FAIL.
 (def main () -> str !io
   (let* ((lg (logs 0 32768 (strbuf-new 4194304)))
@@ -122,5 +128,6 @@
                       (timed "(\\w+)=(\\d+) find-all 1 MB (40000 capture matches)"
                              (lambda () -> i64 (g2-sum (rx/regex-find-all pkv kv) 0)) 19600060000 250000)
                       (timed "(a|aa)*b find a^50000" (lambda () -> i64 (first-end (re "(a|aa)*b") a50k)) -1 8000)
-                      (timed "[ab]*a[ab]{9}c find 200 KB" (lambda () -> i64 (first-end (re "[ab]*a[ab]{9}c") abs)) -1 25000))))
+                      (timed "[ab]*a[ab]{9}c find 200 KB" (lambda () -> i64 (first-end (re "[ab]*a[ab]{9}c") abs)) -1 25000)
+                      (timed-class))))
     (if (all-true cases) "REGEX_PERF_OK" "REGEX_PERF_FAIL")))

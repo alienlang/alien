@@ -856,7 +856,7 @@
           (let* ((l1 (if (fx>= ll 2) ll 1))
                  (p2 (fx+ j l1)))
             (cond
-              ((and (fx>= alo 0) (fx>= p2 n)) -1)
+              ((or (fx> p2 n) (and (fx>= alo 0) (fx>= p2 n))) -1)
               ((and (or (fx= mn 0) (fx= (len pre) 0) (and (fx> j 0) (fx= (byte pre (byte s (fx- j 1))) 1)))
                     (or (fx< alo 0) (let ((b (byte s p2))) (and (fx>= b alo) (fx<= b ahi)))))
                j)
@@ -865,15 +865,21 @@
   ;; Finds first occurrence of kind-3 required literal lit/b1 at or after from passing prefix-byte and follow-range checks.
   (def dfa-find-kind3 ((s str) (lit str) (b1 i64) (pre str) (from i64) (n i64) (mn i64) (alo i64) (ahi i64)) -> i64
     (if (or (fx< from 0) (fx< n 0) (fx> n (len s)) (fx>= from n)
+            (not (fx= (fxand b1 255) b1)) (fx< mn 0)
             (and (fx> (len pre) 0) (fx< (len pre) 256)))
       -1
       (find-kind3-loop s lit b1 pre from n mn alo ahi)))
 
-  ;; Walks backward from k down to pos while s[k - 1] belongs to the 256-byte prefix charset table pre.
-  (def dfa-back-prefix ((s str) (pre str) (k i64) (pos i64)) -> i64
+  ;; Walks a validated prefix range without repeating bounds checks at each byte.
+  (def- back-pre ((s str) (pre str) (k i64) (pos i64)) -> i64
     (if (and (fx> k pos) (fx= (byte pre (byte s (fx- k 1))) 1))
-      (dfa-back-prefix s pre (fx- k 1) pos)
+      (back-pre s pre (fx- k 1) pos)
       k))
+
+  ;; Returns the prefix start within [pos, k], or -1 for invalid bounds or a short charset table.
+  (def dfa-back-prefix ((s str) (pre str) (k i64) (pos i64)) -> i64
+    (if (or (fx< pos 0) (fx< k pos) (fx> k (len s)) (fx< (len pre) 256)) -1
+      (back-pre s pre k pos)))
 
   ;; Shared cold exit helper for f-fast-plain, f-fast-idle, and f-fast-track: writes final state words once out of the
   ;; hot loop so the inner DFA loops contain zero stores and stay L1i-compact with zero register spills.
@@ -1090,7 +1096,7 @@
                         (j (find-kind3-loop s (dfa-pf-lit d) (dfa-pf-b1 d) pre need n mn (dfa-pf-b2 d) (dfa-pf-d2 d))))
                    (if (fx< j 0)
                      (put mem 30 -1)
-                     (let ((k (if (fx= (len pre) 0) pos (dfa-back-prefix s pre j pos))))
+                     (let ((k (if (fx= (len pre) 0) pos (back-pre s pre j pos))))
                        (put (put (put mem 85 j) 86 j) 30 k)))))))))
         (t (put mem 30 pos)))))
 
