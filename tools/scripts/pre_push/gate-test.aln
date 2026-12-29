@@ -359,6 +359,82 @@
                 "Perf-Policy-Change: promote epsilon_gain_bp $old->$new fixture\"")
            (to-pr "policy" nil) 1 "change on epsilon_gain_bp requires unanimous 3-LLM"))))
 
+;; Frozen workloads of Perf-Guard: a file and its SHA-256 in budgets.json change together. The tag `w` pins a/w.txt with the content A.
+;; `put X` writes the content X, `pin X` sets the pin to that of X, `up X Y` prints the trailer for a step from X to Y. `red` has a file B and the pin of A.
+(def- pin-cases ((root str)) -> (list any)
+  (let* ((fns (cat "B=bench/perf_guard/budgets.json; f=a/w.txt; of() { echo $1 | sha256sum | cut -c1-64; }; put() { echo $1 > $f; }; "
+                   "pin() { sed -i 's#\"a/w.txt\": \"[0-9a-f]*\"#\"a/w.txt\": \"'$(of $1)'\"#' $B; }; add() { sed -i 's#\"workloads\": {#&\\n    \"a/w.txt\": \"'$(of $1)'\",#' $B; }; "
+                   "up() { echo \"Perf-Workload-Update: $f $(of $1)->$(of $2) fixture\"; }; "))
+         (setup (cat fns "new m0; cp '" root "/bench/perf_guard/tradeoff.json' bench/perf_guard/; put A; ci policy; g tag -f policy; add A; ci w; g tag -f w; "))
+         (red (cat setup "put B; ci r; g tag -f red; ")) (of (lambda ((x str)) -> str (s/bytes-to-hex (sha256 (cat x "\n")))))
+         (step (lambda ((x str) (y str)) -> str (cat "this trailer: Perf-Workload-Update: a/w.txt " (funcall of x) "->" (funcall of y) " <reason>")))
+         (bounce (cat "B=bench/perf_guard/budgets.json; C=tools/scripts/perf_guard/catalog.aln; f=bench/perf_guard/awfy/Bounce.aln; h() { sha256sum $C | cut -c1-64; }; "
+                      "start() { new m0; mkdir -p bench/perf_guard/awfy; cp '" root "/bench/perf_guard/tradeoff.json' bench/perf_guard/; cp '" root "'/$f $f; ci p; g tag -f p; }; "
+                      "left() { o=$(h); sed -i '/awfy.Bounce.aln\"/d; /\"awfy_bounce\"/d' $C; }; again() { sed -i \"s/$o/$(h)/\" $B; u=\"Perf-Workload-Update: $C $o->$(h) fixture\"; m=\"$u\"; }; "
+                      "rows() { for k in $(grep -o '\"runtime.awfy_bounce[^\"]*\":' $B | tr -d '\":' | sort -u); do m=\"$m\nPerf-Budget-Delete: $k fixture\"; done; "
+                      "sed -i '/^ *\"runtime.awfy_bounce/d' $B; sed -i -z 's/,\\n\\( *}\\)/\\n\\1/g' $B; }; "
+                      "go() { g rm -q $f; sed -i '/\"bench.perf_guard.awfy.Bounce.aln\": /d' $B; m=\"$m\nPerf-Budget-Delete: workloads.$f fixture\"; }; "))
+         (say "a/w.txt is a frozen Perf-Guard workload") (gone "still pins, but it is gone")
+         (over (lambda ((base str) (tr str)) -> (list str) (list "--base" base "--head" "HEAD" "--trusted-ref" tr "--skip-review-trailer"))))
+    (list
+      (vec "a frozen workload with its pinned bytes passes" (cat setup "g checkout -q --detach w") (topic "policy") 0 "0 violations")
+      (vec "a changed one fails and is told the exact trailer" (cat setup "put B; ci a") (topic "w") 1 (step "A" "B"))
+      (vec "it fails when staged and is told how to commit" "g reset -q --soft HEAD^" (staged "w") 1 (cat "Commit with ALIEN_ALLOW_BUDGET_RAISE=1 and " (step "A" "B")))
+      (vec "staged like that it passes" (cat fns "pin B; g add -A") (append (list "env" "ALIEN_ALLOW_BUDGET_RAISE=1") (staged "w")) 0 "0 violations")
+      (vec "it passes with the new pin in the same commit" (cat setup "put B; pin B; ci a \"$(up A B)\"") (topic "w") 0 "0 violations")
+      (vec "and in a later commit of the push" (cat setup "put B; ci a; pin B; ci b \"$(up A B)\"") (topic "w") 0 "0 violations")
+      (vec "after an earlier new pin the trailer starts from that one" (cat setup "put B; pin B; ci a \"$(up A B)\"; put C; ci b") (topic "w") 1 (step "B" "C"))
+      (vec "and a commit that does what it says passes" (cat fns "pin C; ci c \"$(up B C)\"") (topic "w") 0 "0 violations")
+      (vec "a wrong new pin fails and is told the way back" (cat setup "pin C; ci a \"$(up A C)\"") (topic "w") 1 (step "C" "A"))
+      (vec "when staged, that needs no trailer" "g reset -q --soft HEAD^" (staged "w") 1 (cat "under `workloads` to " (of "A") ". Commit with") "Perf-Workload-Update")
+      (vec "a new file with a wrong pin fails" (cat setup "g checkout -q --detach policy; add B; ci a") (topic "policy") 1 say "a/w.txt ->")
+      (vec "a moved one fails" (cat setup "g mv $f a/v.txt; ci a") (topic "w") 1 gone)
+      (vec "and a removed one is told the way in two pushes" (cat setup "g rm -q $f; ci a") (topic "w") 1
+           (cat "To retire it, land two pushes, each a commit with ALIEN_ALLOW_BUDGET_RAISE=1. In the first, drop its entries in tools/scripts/perf_guard/catalog.aln, "
+                "set the pin of that file again, and delete the budgets of the metrics that go: this gate names the trailer for each. In the second, delete the file and "
+                "its pin with this trailer: Perf-Budget-Delete: workloads.a/w.txt <reason>"))
+      (vec "whose second one passes, once the catalog has no such entry" (cat fns "drop() { sed -i '/\"a.w.txt\": /d' $B; }; drop; ci b \"Perf-Budget-Delete: workloads.$f fixture\"") (topic "w") 0 "0 violations")
+      ;; The same for Bounce.aln, which the catalog really has. `left` holds its entries and `rows` its budgets. `first` does what the message says for the first push.
+      (vec "a workload that the catalog has can not go in one push" (cat bounce "start; left; again; rows; go; ci a \"$m\"") (topic "p") 1 "required frozen workload missing from budgets.json: bench/perf_guard/awfy/Bounce.aln")
+      (vec "its first push fails when catalog.aln has no new pin" (cat bounce "start; left; ci a") (topic "p") 1 "this trailer: Perf-Workload-Update: tools/scripts/perf_guard/catalog.aln ")
+      (vec "and when a budget goes without its trailer" (cat bounce "start; left; again; m=\"$u\"; rows; ci a \"$u\"") (topic "p") 1 "without Perf-Budget-Delete: runtime.awfy_bounce.insns <reason>")
+      (vec "it passes when it does what the message says" (cat bounce "start; left; again; rows; ci a \"$m\"; g tag -f first") (topic "p") 0 "0 violations")
+      (vec "and so does the second push" (cat bounce "m=; go; ci b \"$m\"") (topic "first") 0 "0 violations")
+      ;; Both sides of a merge have a new pin, so the merge needs a trailer from each.
+      (vec "a staged merge is told a trailer for each parent"
+           (cat setup "put B; pin B; ci a \"$(up A B)\"; g tag -f side; g checkout -q --detach w; put C; pin C; ci b \"$(up A C)\"; g tag -f this; g merge -q --no-ff --no-commit -s ours side; put D; g add -A")
+           (staged "w") 1 (cat "a trailer for each parent: Perf-Workload-Update: a/w.txt " (funcall of "C") "->" (funcall of "D") " <reason> and Perf-Workload-Update: a/w.txt " (funcall of "B") "->" (funcall of "D") " <reason>"))
+      (vec "and passes when pushed with both" (cat fns "pin D; g add -A; g commit -q -m \"m\n\n$(up C D)\n$(up B D)\"") (topic "w") 0 "0 violations")
+      (vec "a removed one with an empty pin fails when staged" (cat setup "g rm -q $f; sed -i 's#\"a/w.txt\": \"[0-9a-f]*\"#\"a/w.txt\": \"\"#' $B; g add -A") (cons "env" (cons "ALIEN_ALLOW_BUDGET_RAISE=1" (staged "w"))) 1 gone)
+      (vec "a pin of null fails when staged" (cat setup "sed -i 's#\"a/w.txt\": \"[0-9a-f]*\"#\"a/w.txt\": null#' $B; g add -A") (cons "env" (cons "ALIEN_ALLOW_BUDGET_RAISE=1" (staged "w"))) 1 (cat "under `workloads` to " (of "A")))
+      (vec "so does one of a file that is gone" "g rm -q a/w.txt" (cons "env" (cons "ALIEN_ALLOW_BUDGET_RAISE=1" (staged "w"))) 1 gone)
+      (vec "so does a list of workloads" (cat setup "sed -i 's#\"workloads\": {#\"workloads\": [], \"other\": {#' $B; g add -A") (cons "env" (cons "ALIEN_ALLOW_BUDGET_RAISE=1" (staged "w"))) 1 "cannot read the workload pins")
+      (vec "a budgets.json that is no JSON fails" (cat setup "echo x > $B; ci a") (topic "w") 1 "cannot read the workload pins")
+      ;; A pull request is judged by its merge into the base.
+      (vec "a pull request that changes a file which main has pinned since fails" (cat setup "g checkout -q --detach policy; put B; ci a") (to-pr "w" (skip)) 1 (step "A" "B"))
+      (vec "and passes when it merges main and sets the pin in that commit"
+           (cat fns "g merge -q --no-ff --no-commit -s ours w; g show w:$B > $B; pin B; g add -A; g commit -q -m \"m\n\n$(up A B)\"") (to-pr "w" (skip)) 0 "0 violations")
+      (vec "one that has all of its base is asked for a commit on top" (cat setup "put B; pin B; ci a \"$(up A B)\"; put C; ci b") (to-pr "w" (skip)) 1 (cat ", or in a new commit on top set its pin under `workloads` to " (of "C") ". Commit with ALIEN_ALLOW_BUDGET_RAISE=1 and " (step "B" "C")) "merge the base branch")
+      (vec "and passes with it" (cat fns "pin C; ci c \"$(up B C)\"") (to-pr "w" (skip)) 0 "0 violations")
+      (vec "one that has not is asked for the merge" (cat setup "g checkout -q --detach policy; put B; ci a") (to-pr "w" (skip)) 1 ", or merge the base branch and in the merge commit set its pin")
+      (vec "a push that deletes this check fails" "new m0; g rm -q tools/scripts/pre_push/workload_pins.aln; ci \"d\n\n$three\"" (to-main "m0") 1 "forbidden deletion of tools/scripts/pre_push/workload_pins.aln")
+      (vec "one that Git can not merge is said to be checked alone" (cat setup "g checkout -q --detach policy; put B; ci a; g tag -f mine; g checkout -q --detach w; put C; pin C; ci b \"$(up A C)\"; g tag -f theirs; g checkout -q --detach mine")
+           (to-pr "theirs" (skip)) 1 "[WARN] workload pins: Git could not merge this pull request")
+      (vec "one that does not touch it passes on a red main" (cat red "g checkout -q --detach w; echo x > a/n.txt; ci a") (to-pr "red" (skip)) 0 "0 violations")
+      ;; An older mistake on main is not the fault of the next change.
+      (vec "another change on a red main passes" (cat red "echo x > a/n.txt; ci a") (topic "red") 0 "0 violations")
+      (vec "so does another change to budgets.json" (cat red "echo >> $B; ci a") (topic "red") 0 "0 violations")
+      (vec "and a new mode of the file" (cat red "chmod +x $f; ci a") (topic "red") 0 "0 violations")
+      (vec "a rebase onto a red main, pushed over the old topic, passes" (cat red "g checkout -q --detach w; echo x > a/n.txt; ci a; g tag -f old; g checkout -q --detach red; echo x > a/n.txt; ci a") (over "old" "red") 0 "0 violations")
+      (vec "so does a merge of it" "g checkout -q --detach old; g merge -q --no-ff -m m red" (over "old" "red") 0 "0 violations")
+      (vec "and a commit of that merge" "g checkout -q --detach old; g merge -q --no-ff --no-commit red" (staged "w") 0 "0 violations")
+      (vec "and the next commit after such a mistake in the topic" (cat red "echo x > a/n.txt; g add -A") (staged "w") 0 "0 violations")
+      (vec "and a topic that made the same mistake as main" (cat red "g checkout -q --detach w; echo x > a/n.txt; put B; ci a") (topic "red") 0 "0 violations")
+      (vec "and a topic from it after main was repaired" (cat red "pin B; ci fix \"$(up A B)\"; g tag -f fixed; g checkout -q --detach red; echo x > a/n.txt; ci a") (topic "fixed") 0 "0 violations")
+      ;; Without a common commit there is no fork point. The index has the same files as the pushed commit here and must not stand in for it.
+      (vec "a branch with a history of its own is checked against the trusted ref" (cat setup "g checkout -q --orphan own; ci o; g tag -f own0; put B; ci a") (over "own0" "w") 1 say)
+      (vec "a check of what has landed still sees it" (cat red "g checkout -q --detach red") (over "w" "red") 1 say))))
+
 ;; Pull requests: `--pr` compares the merged result and leaves the review check to its own flags.
 (def- pr-cases () -> (list any)
   (list
@@ -1020,10 +1096,11 @@
     (vec "reverts" 15 (revert-cases))
     (vec "density" 16 (density-cases))
     (vec "settings" 10 (settings-cases))
+    (vec "workload-pins" 45 (pin-cases root))
     (vec "docs" 12 (docs-cases))
     (vec "tradeoff" 4 (tradeoff-cases))
     (vec "launcher" 3 (launch-cases))))
-(def- group-count () -> i64 16)
+(def- group-count () -> i64 17)
 
 ;; One helper check: #(name script arguments phrase). It must exit with 0 and print the phrase.
 (def- helpers () -> (list any)

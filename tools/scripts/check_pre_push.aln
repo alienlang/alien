@@ -58,6 +58,7 @@
 (import pre_push.coauthor :as coa)
 (import pre_push.docs_layout :as dl)
 (import pre_push.playground :as pg)
+(import pre_push.workload_pins :as wp)
 (import oss_hygiene.ip :as ohi)
 ;; Lowercases ASCII uppercase bytes 'A'..'Z' in s in O(N) using !strbuf.
 (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str (if (fx>= i n) (strbuf-to-str sb) (let ((b (at s i))) (ascii-lower-loop s (fx+ i 1) n
@@ -2069,7 +2070,8 @@
                      (e5 (cond ((contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e4))
                            ((contains-str-p all-paths bud) (run-staged-budget-check tr-sha e4)) (t e4)))
                      (e6 (check-tier1-list "" del-paths all-paths (check-staged-tradeoff-policy tr-sha del-paths all-paths e5)))
-                     (e6b (check-os-d2 tr-sha (list "--staged") all-paths (check-dir-density tr-sha (list "--staged") (pgv/cov-check-gate tr-sha "" del-paths all-paths (run-ci-coverage-check tr-sha "" del-paths all-paths e6)))))
+                     (e6a (wp/pin-check-gate "HEAD" "" tr-sha nil (pgv/cov-check-gate tr-sha "" del-paths all-paths (run-ci-coverage-check tr-sha "" del-paths all-paths e6))))
+                     (e6b (check-os-d2 tr-sha (list "--staged") all-paths (check-dir-density tr-sha (list "--staged") e6a)))
                      (e7 (run-staged-lean-extract-check tr-sha live-paths del-paths all-paths modes shas verify-lean e6b))
                      (errs (reverse (check-doc-links tr-sha (list "--staged") (provenance-gate tr-sha "HEAD" ":index" nil e7))))) (if (null errs)
                   (progn (print (cat "[PASS] check_pre_push (--staged): " (str (len all-paths)) " staged file(s), 0 violations")) (loc-advisory-step "" "" t))
@@ -2138,7 +2140,11 @@
                        (e4b (if (and bud-changed end-pol-act (not (contains-str-p del-paths "bench/perf_guard/budgets.json"))
                                      (or (not (verify-regular-budget-blob-p bud-base)) (not (verify-regular-budget-blob-p head-sha))))
                               (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" e4) e4))
-                       (cmp (if pr (list "--pr" "--base" base0 "--head" head-sha) (list "--base" mb-sha "--head" head-sha))) (e4c (check-os-d2 trusted-sha cmp all-paths (check-dir-density trusted-sha (append (list (cond (require-ff "--main") (pr "--pr") (t "--topic")) "--base" base0 "--head" head-sha) (split-args (splits-of (coa/drop-hidden (at tr-d 1) hid)))) (pgv/cov-check-gate trusted-sha head-sha del-paths all-paths (run-ci-coverage-check trusted-sha head-sha del-paths all-paths e4b)))))
+                       (cmp (if pr (list "--pr" "--base" base0 "--head" head-sha) (list "--base" mb-sha "--head" head-sha)))
+                       (e4d (wp/pin-check-gate (if pr base0 mb-sha) head-sha trusted-sha pr
+                              (pgv/cov-check-gate trusted-sha head-sha del-paths all-paths (run-ci-coverage-check trusted-sha head-sha del-paths all-paths e4b))))
+                       (dens (append (list (cond (require-ff "--main") (pr "--pr") (t "--topic")) "--base" base0 "--head" head-sha) (split-args (splits-of (coa/drop-hidden (at tr-d 1) hid)))))
+                       (e4c (check-os-d2 trusted-sha cmp all-paths (check-dir-density trusted-sha dens e4d)))
                        (e5 (run-committed-tool-checks trusted-sha mb-sha bud-base head-sha check-paths del-paths all-paths blobs base-layout layout run-legacy-bud verify-lean e4c))
                        (errs (reverse (check-doc-links trusted-sha cmp (provenance-gate trusted-sha bud-base head-sha require-ff e5)))))
                   (if (null errs) (progn (print (cat "[PASS] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
@@ -2939,7 +2945,7 @@
          (f8c (st-chk (dl/run-self-test) "docs/ layout: folders, kebab-case names and point-in-time names"
                 (st-chk (equal t1-err "") (if (equal t1-err "") "Tier 1 list: exact paths, refused lines and the checked-in file" (cat "Tier 1 list: " t1-err)) f8b)))
          (f9 (st-chk-legacy-archive (st-chk-tradeoff (st-chk-ci-coverage-staged (st-chk-pre-push-helpers (st-chk-ci-coverage (st-chk (pgv/cov-run-self-test (resolve-commit-sha "HEAD")) "perf_guard benchmark coverage hook policy & trusted-snapshot checks pass" f8c)))))))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
-;; Self-test verifying a minimal gate archive (lib, check_pre_push.aln, its perf_guard_*, coauthor, docs_layout, playground and oss_hygiene modules) runs `--self-test` without `tools/scripts/perf_guard/`.
+;; Self-test verifying a minimal gate archive (lib, check_pre_push.aln, its perf_guard_*, coauthor, docs_layout, playground, workload_pins and oss_hygiene modules) runs `--self-test` without `tools/scripts/perf_guard/`.
 (def- st-chk-legacy-archive ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let ((f0 (st-chk (pgv/catalog-scan-self-test) "differential 5-bucket catalog scanner enrolls new compile stems for size.* & compile.*, keeps .gz9 host-only, & rejects comment-only edits" fails)))
   (if (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1") f0
@@ -2949,11 +2955,11 @@
       (if (or (not (fx= (at has-lib 0) 0)) (fx= (len run-bin) 0)) f0
         (let* ((td (sh/mktemp-dir "prepush-legacy-st-")) (tf (cat td "/a.tar"))
                (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/perf_guard_verdict.aln" "tools/scripts/pre_push/coauthor.aln"
-                       "tools/scripts/pre_push/docs_layout.aln" "tools/scripts/pre_push/playground.aln" "tools/scripts/oss_hygiene/ip.aln") ""))
+                       "tools/scripts/pre_push/docs_layout.aln" "tools/scripts/pre_push/playground.aln" "tools/scripts/pre_push/workload_pins.aln" "tools/scripts/oss_hygiene/ip.aln") ""))
                (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") (vec 1 "" "")))
                (rr (if (fx= (at rx 0) 0) (sh/exec-cmd (list "env" "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST=1" run-bin "--lib-dir" (cat td "/lib") (cat td "/tools/scripts/check_pre_push.aln") "--self-test") "") (vec 1 "" "")))
                (_rm (sh/rm-rf td)))
-          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict} + pre_push/{coauthor,docs_layout,playground} + oss_hygiene/ip, no perf_guard/) passes --self-test" f0)))))))
+          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict} + pre_push/{coauthor,docs_layout,playground,workload_pins} + oss_hygiene/ip, no perf_guard/) passes --self-test" f0)))))))
 ;; CLI entry point
 ;; True when Git confirms the cwd is the repo root. The gates read root-relative paths, so elsewhere (or under `diff.relative`) they would miss changes.
 (def- at-repo-root-p () -> bool (!exec !try)
