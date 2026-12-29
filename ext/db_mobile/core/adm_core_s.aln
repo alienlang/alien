@@ -171,7 +171,7 @@
 ;; A negative payload cursor or out-of-range pay_len rejects with -1 before any read request.
 (def- adm_s_rb_v1_next ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
   (let ((cur i64 (ptr-load-i64 ws 42)) (pay i64 (ptr-load-i64 ws 39)))
-    (if (or (< cur 0) (< pay 0) (> pay 67108864)) (return -1))
+    (if (or (< cur 0) (u> pay 67108864)) (return -1))
     (if (>= cur pay) (return (call-leaf adm_s_rb_emit ws rq 7 0 3 (+ 80 pay) 4 0 0 0)))
     (let ((want i64 (if (> (- pay cur) 65536) 65536 (- pay cur))))
       (ptr-put-i64! ws 43 want)
@@ -180,7 +180,7 @@
 ;; ADMS v2 loop head: read 64 KiB block ws[42] (rejecting out-of-range indices/counts) or finish.
 (def- adm_s_rb_v2_next ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
   (let ((b i64 (ptr-load-i64 ws 42)) (cnt i64 (ptr-load-i64 ws 40)) (pay i64 (ptr-load-i64 ws 39)))
-    (if (or (< b 0) (< cnt 0) (> cnt 1024) (> b cnt) (< pay 0) (> pay 67108864)) (return -1))
+    (if (or (< b 0) (u> cnt 1024) (> b cnt) (u> pay 67108864)) (return -1))
     (if (= b cnt) (return (call-leaf adm_s_rb_post ws rq)))
     (if (>= (shl b 16) pay) (return -1))
     (let ((n i64 (if (> (- pay (shl b 16)) 65536) 65536 (- pay (shl b 16)))))
@@ -198,7 +198,7 @@
       (return (call-leaf adm_s_rb_emit ws rq 2 2 0 0 80 (ptr-load-i64 ws 33) (ptr-load-i64 ws 34) el)))
     (if (= ph 2)
       (progn
-        (if (or (< rc 0) (> rc 1024) (< pay 0) (> pay 67108864)) (return -1))
+        (if (or (u> rc 1024) (u> pay 67108864)) (return -1))
         (ptr-put-i64! ws 40 rc)
         (return (call-leaf adm_s_rb_emit ws rq 3 1 0 0 80 0 0 0))))
     (ptr-put-i64! ws 41 rc)
@@ -240,10 +240,10 @@
   (let ((ph i64 (ptr-load-i64 ws 32)))
     (if (and (or (= ph 1) (= ph 5) (= ph 7) (= ph 8) (= ph 9) (= ph 12) (= ph 14) (= ph 15)) (!= rc 1))
       (return -1))
-    (if (and (or (= ph 3) (= ph 6) (= ph 10) (= ph 13)) (or (< rc 0) (> rc 4294967295))) (return -1))
+    (if (and (or (= ph 3) (= ph 6) (= ph 10) (= ph 13)) (u> rc 4294967295)) (return -1))
     (if (= ph 15) (return 0))
     (if (= ph 14) (return (call-leaf adm_s_rb_adrs ws rc rq)))
-    (if (and (>= ph 0) (<= ph 3)) (return (call-leaf adm_s_rb_head ws ph rc rq)))
+    (if (u<= ph 3) (return (call-leaf adm_s_rb_head ws ph rc rq)))
     (if (or (< ph 5) (> ph 13) (= ph 11)) (return -1))
     (return (call-leaf adm_s_rb_body ws ph rc rq ft tl))))
 
@@ -255,14 +255,14 @@
         (n0 i64 (ptr-load-i64 rq 4)) (n1 i64 (ptr-load-i64 rq 5)) (io i64 (ptr-load-i64 rq 6)))
     (if (= op 5) (return (if (>= a 0) 1 0)))
     (if (= op 4)
-      (return (if (or (!= s 1) (< n 0) (< n0 0) (< n1 0) (> n0 65536) (> n1 (- 65536 n0)) (< io 0) (> io 26)) 0 1)))
+      (return (if (or (!= s 1) (< n 0) (< n0 0) (< n1 0) (> n0 65536) (> n1 (- 65536 n0)) (u> io 26)) 0 1)))
     (let ((cap i64 (cond
                      ((= s 0) 80)
                      ((= s 1) 65536)
                      ((= s 2) 4116)
                      ((= s 3) 4)
                      (t -1))))
-      (if (or (< op 0) (> op 3) (< cap 0) (< a 0) (< n 0) (> n cap) (and (= op 1) (> a (- cap n)))
+      (if (or (u> op 3) (< cap 0) (< a 0) (< n 0) (> n cap) (and (= op 1) (> a (- cap n)))
               (and (= op 2) (!= s 0)) (and (= op 3) (!= s 2)))
         (return 0))
       (return 1))))
@@ -303,7 +303,7 @@
   (let ((n i64 (ptr-load-i64 ws 0)) (co i64 (ptr-load-i64 ws 8)) (pl i64 (ptr-load-i64 ws 9))
         (hc i64 (ptr-load-i64 ws 10)) (fc i64 (ptr-load-i64 ws 11)))
     (if (or (< n 60) (< co 36) (< pl 0) (> co (- n 24)) (> pl (- (- n co) 24))) (return 0))
-    (if (or (< hc 0) (> hc 4294967295) (< fc 0) (> fc 4294967295)) (return 0))
+    (if (or (u> hc 4294967295) (u> fc 4294967295)) (return 0))
     (return 1)))
 
 ;; One scan transition over a buffer of ws[0] bytes; a frame whose header and payload CRC32C both match is dirty.
@@ -311,7 +311,7 @@
 (def- adm_s_sl_step ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
   (let ((ph i64 (ptr-load-i64 ws 2)) (n i64 (ptr-load-i64 ws 0))
         (co i64 (ptr-load-i64 ws 8)) (pl i64 (ptr-load-i64 ws 9)))
-    (if (and (!= ph 0) (!= ph 2) (or (< rc 0) (> rc 4294967295))) (return -1))
+    (if (and (!= ph 0) (!= ph 2) (u> rc 4294967295)) (return -1))
     (if (< n 0) (return -1))
     (if (= ph 0)
       (progn
@@ -366,7 +366,7 @@
 ;; and il both lie in 0..67108948 (ADMS max file bytes), else 0.
 (def- adm_s_hc_preflight ((m i64) (ab (ptr i64))) -> i64
   (let ((a0 i64 (ptr-load-i64 ab 0)) (il i64 (ptr-load-i64 ab 4)))
-    (return (if (or (< a0 0) (> a0 67108948) (< il 0) (> il 67108948)) 0 (call-leaf adm_s_hc_io_need m)))))
+    (return (if (or (u> a0 67108948) (u> il 67108948)) 0 (call-leaf adm_s_hc_io_need m)))))
 
 ;; Load (dir 0) caller io into v[0..6) or store (dir 1) verified v back into io for ADRS step mode m.
 ;; ab[0..4) = {a0, a1, a2, f}; io needs >= 24/48/8/4 bytes for m = 0/1/2/3. Returns 1 on success, 0 on reject.
@@ -376,7 +376,7 @@
 ;; a short io length.
 (def adm_s_hc_adrs_io ((dir i64) (m i64) (io (slice u8 mut)) (ab (ptr i64)) (v (ptr i64 mut))) -> i64
   (if (= dir 2) (return (if (ptr-null? ab) 0 (call-leaf adm_s_hc_preflight m ab))))
-  (if (or (slice-null? io) (ptr-null? ab) (ptr-null? v) (< m 0) (> m 3)) (return 0))
+  (if (or (slice-null? io) (ptr-null? ab) (ptr-null? v) (u> m 3)) (return 0))
   (if (and (!= dir 0) (!= dir 1)) (return 0))
   (if (< (len io) (call-leaf adm_s_hc_io_need m)) (return 0))
   (let ((a0 i64 (ptr-load-i64 ab 0)) (a1 i64 (ptr-load-i64 ab 1))
@@ -432,17 +432,17 @@
     (return n)))
 
 ;; Value of canonical decimal s[i..end) (1..19 digits, no leading zero unless exactly "0"), or -1 when empty,
-;; non-canonical, or above 2^60 - 1 (overflow-safe: 115292150460684697 = (2^60 - 1) div 10).
+;; non-canonical, or above 2^60 - 1. Nineteen digits always fit in an unsigned 64-bit word.
 (def- adm_s_en_dec ((s (slice u8)) (i i64) (end i64)) -> i64
   (if (or (< i 0) (<= end i) (> (- end i) 19) (> end (len s))) (return -1))
   (if (and (= (at s i) 48) (> (- end i) 1)) (return -1))
   (let ((acc i64 0) (k i64 i))
     (while (< k end)
       (let ((d i64 (- (at s k) 48)))
-        (if (or (< d 0) (> d 9) (> acc 115292150460684697) (and (= acc 115292150460684697) (> d 5))) (return -1))
+        (if (u> d 9) (return -1))
         (set! acc (+ (* acc 10) d)))
       (set! k (+ k 1)))
-    (return acc)))
+    (return (if (u> acc 1152921504606846975) -1 acc))))
 
 ;; Classify the NUL-free engine file name s[o..o+e) (e <= 32): the sequence for `log-<seq>.adml`, -2 for
 ;; `manifest.0`, `manifest.1`, `genesis.adms`, or a ROWS segment `seg-<c>-<n>.adms` (c >= 1, n >= 0), else 0.
@@ -469,10 +469,12 @@
 (def- adm_s_en_seq_prefix ((src (slice u8)) (e i64)) -> i64
   (if (or (< e 5) (> e 64) (> e (len src)) (!= (load-u32 src 0) 761753452)) (return 0))
   (let ((p i64 4) (acc i64 0))
-    (while (and (< p e) (>= (at src p) 48) (<= (at src p) 57))
+    (while (< p e)
       (let ((d i64 (- (at src p) 48)))
-        (if (or (> acc 115292150460684697) (and (= acc 115292150460684697) (> d 5))) (return 0))
-        (set! acc (+ (* acc 10) d)))
+        (if (u> d 9) (break))
+        ;; One more digit of a valid u60 still fits in u64.
+        (set! acc (+ (* acc 10) d))
+        (if (u> acc 1152921504606846975) (return 0)))
       (set! p (+ p 1)))
     (return acc)))
 
@@ -736,7 +738,7 @@
   (let ((op i64 (ptr-load-i64 rq 0)) (a i64 (ptr-load-i64 rq 1)) (b i64 (ptr-load-i64 rq 2))
         (c i64 (ptr-load-i64 rq 3)) (d i64 (ptr-load-i64 rq 4)) (bs i64 (ptr-load-i64 ws 8))
         (mr i64 (ptr-load-i64 ws 3)) (fsz i64 (ptr-load-i64 ws 5)))
-    (if (or (< op 0) (> op 6) (< mr 0)) (return 0))
+    (if (or (u> op 6) (< mr 0)) (return 0))
     (if (= op 1) (return (if (or (u< a 84) (u> a mr)) 0 1)))
     (if (or (= op 4) (= op 5))
       (if (u> fsz mr) (return 0)))
@@ -843,7 +845,7 @@
     (if (= k 2) (return (if (= rc 1) 0 -6)))
     (if (= k 3)
       (progn
-        (if (or (< rc 0) (> rc 6)) (return -1))
+        (if (u> rc 6) (return -1))
         (ptr-put-i64! ws 12 (if (= rc 0) (if (>= ph 32) 3 2) rc))
         (return 0)))
     (if (!= rc 0) (return (if (< rc 0) rc -1)))
@@ -940,7 +942,7 @@
 ;; is CORRUPT.
 (def- adm_s_cp_step ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
   (let ((ph i64 (ptr-load-i64 ws 0)) (sealed i64 (bit-and (ptr-load-i64 ws 1) 1)))
-    (if (or (< ph 0) (> ph 42)) (return -1))
+    (if (u> ph 42) (return -1))
     (if (> ph 0)
       (progn
         (if (!= (call-leaf adm_s_cp_emit ws rq sealed ph) 1) (return -1))
@@ -972,7 +974,7 @@
   (let ((op i64 (ptr-load-i64 rq 0)) (f i64 (ptr-load-i64 rq 1)) (a i64 (ptr-load-i64 rq 2))
         (b i64 (ptr-load-i64 rq 3)) (c i64 (ptr-load-i64 rq 4)) (fl i64 (ptr-load-i64 ws 1)))
     (let ((sealed i64 (bit-and fl 1)))
-      (if (or (< op 0) (> op 12) (< f 0) (> f 2)) (return 0))
+      (if (or (u> op 12) (u> f 2)) (return 0))
       (if (and (= f 1) (= (bit-and fl 8) 0)) (return 0))
       (if (= f 2)
         (if (or (= (bit-and fl 16) 0) (!= sealed 0) (and (!= op 1) (!= op 3))) (return 0)))
@@ -987,9 +989,9 @@
           (if (= op 5) (return (if (or (< a 1) (> a 2) (!= b (+ 2 f))) 0 1)))
           (return (if (or (!= f 0) (and (!= b 2) (!= b 258)) (u< c 84) (u> c 67113060)) 0 1))))
       (if (= sealed 0) (return 0))
-      (if (= op 7) (return (if (or (< a 0) (> a 2)) 0 1)))
+      (if (= op 7) (return (if (u> a 2) 0 1)))
       (if (or (= op 8) (= op 9))
-        (if (or (< a 0) (> a 1)) (return 0)))
+        (if (u> a 1) (return 0)))
       (if (or (= op 9) (= op 11))
         (if (or (< b 1) (> b 6)) (return 0)))
       (if (= op 11) (return (if (or (< c 1) (> c 67371192)) 0 1)))
@@ -1140,7 +1142,7 @@
          (ln i64 (ptr-load-i64 ws (if (= m 0) 23 28)))
          (mo i64 (ptr-load-i64 ws (if (= m 0) 26 23)))
          (np i64 (ptr-load-i64 ws 14)))
-    (if (or (< sq 1) (> sq 1152921504606846975) (< ts 0) (> ts 1) (< np 0) (> np 16)) (return -1))
+    (if (or (< sq 1) (> sq 1152921504606846975) (u> ts 1) (u> np 16)) (return -1))
     (if (= (call-leaf adm_s_rw_span ws lo ln 0 4194304) 0) (return -1))
     (if (= (call-leaf adm_s_rw_span ws mo (ptr-load-i64 ws (if (= m 0) 27 24)) 65536 65536) 0) (return -1))
     (if (= p 8) (return (if (= m 0) 0 (call-leaf adm_s_rw_req ws rq 8 6 0 0 0))))
@@ -1677,7 +1679,7 @@
 (def- adm_s_os_parsed ((ws (ptr i64 mut)) (rc i64)) -> i64
   (let ((ob i64 (ptr-load-i64 ws 22)) (rn i64 (ptr-load-i64 ws 24)))
     (if (= rc 0) (return -2))
-    (if (or (and (!= rc 1) (!= rc -2)) (< ob 0) (> ob 32768) (< rn 0) (and (= rc 1) (> rn 512))) (return -1))
+    (if (or (and (!= rc 1) (!= rc -2)) (u> ob 32768) (< rn 0) (and (= rc 1) (> rn 512))) (return -1))
     (ptr-put-i64! ws 29 rc)
     (if (> (ptr-load-i64 ws 20) (ptr-load-i64 ws 3)) (ptr-put-i64! ws 3 (ptr-load-i64 ws 20)))
     (if (> (ptr-load-i64 ws 21) (ptr-load-i64 ws 4)) (ptr-put-i64! ws 4 (ptr-load-i64 ws 21)))
