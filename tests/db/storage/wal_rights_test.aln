@@ -1,0 +1,55 @@
+#!/usr/bin/env alien-run
+;;; tests/db/storage/wal_rights_test.aln -- db.wal: a new file has the rights of the one that it replaces, and never more.
+;;; Run with: build/alien-run --lib-dir lib tests/db/storage/wal_rights_test.aln
+;;;
+;;; wal-mode-like says which rights: the group of a file can't be seen, so it gets no more than everybody has, unless the folder
+;;; gives its group to new files (setgid). wal-open-new makes the file: exclusively, with 0600 first, and what had the name goes
+;;; before, so nothing is written through a link. Under strace: a failed fchmod leaves 0600, and a failed unlink is reported.
+;;; Rights that aren't known never widen: an old file that is gone, or a link to nothing, gives 0600. The owner always keeps read and
+;;; write.
+;;; Not covered: owner, group and access control lists, which the library can't see or set. Needs strace and fails without it.
+
+(import db.wal :as wal)
+(import sh :as sh)
+(import str :as s)
+
+(def- say ((id str) (why str)) -> bool !io (if (equal why "") (progn (print (cat "[PASS] " id)) t) (progn (print (cat "[FAIL] " id ": " why)) nil)))
+(def- mode-at ((path str)) -> i64 (!fs-ro) (let ((st (sys-lstat path))) (if (null st) -1 (fxand (nth 2 st) 511))))
+(def- sh-do ((script str) (args (list str))) -> (list any) (!fs-ro !exec) (sys-exec (append (list "/bin/sh" "-c" script (or (sys-readlink "/proc/self/exe") "")) args) ""))
+
+;; The rights of a file with the mode was, asked for in a folder with the mode folder.
+(def- like ((root str) (folder str) (was str) (want i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/like")) (_ (sh-do "rm -rf \"$1\" && mkdir \"$1\" && echo x > \"$1/old\" && chmod \"$3\" \"$1/old\" && chmod \"$2\" \"$1\"" (list d folder was))) (got (wal/wal-mode-like d (cat d "/old"))))
+    (say (cat "like " was " in " folder) (if (fx= got want) "" (cat "says " (str got) ", not " (str want))))))
+(def- like-gone ((root str) (what str) (how str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/like")) (_ (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && " how) (list d))) (got (wal/wal-mode-like d (cat d "/old")))) (say (cat "like " what) (if (fx= got 384) "" (cat "says " (str got) ", not 384")))))
+;; Something appears at an absent path between the look and the creation: its own error, not "nothing there".
+(def- collision ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/collision")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && strace -qq -o \"$1.log\" -P \"$1/new\" -e inject=openat:error=EEXIST \"$0\" new \"$1/new\" 420" (list d)))) (say "an absent path that is taken meanwhile" (if (equal (nth 1 r) "-17\n") "" (cat "says " (nth 1 r) (nth 2 r))))))
+;; A file made over what how leaves at $1/new, with the rights mode, under a umask: its rights, or -errno.
+(def- made ((root str) (what str) (how str) (umask str) (mode i64) (want i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/made")) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && echo precious > \"$1/other\" && cd \"$1\" && " how " && umask " umask " && exec \"$0\" new \"$1/new\" \"$2\"") (list d (str mode)))) (o (nth 1 r)))
+    (say (cat "new file over " what ", rights " (str mode) ", umask " umask)
+         (cond ((not (equal o (cat (str want) "\n"))) (cat "says " o (nth 2 r))) ((not (equal (read-file (cat d "/other")) "precious\n")) "another file was written to") (t "")))))
+;; The same under strace, with a call that fails: what it says, and whether the file was ever open to others.
+(def- failing ((root str) (inject str) (want str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/failing")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && echo x > \"$1/new\" && strace -f -qq -o \"$1.log\" -P \"$1/new\" -e \"inject=$2\" \"$0\" new \"$1/new\" 420" (list d inject))) (l (read-file (cat d ".log"))))
+    (say (cat "with " inject) (cond ((not (s/contains l "(INJECTED)")) "no call failed") ((not (equal (nth 1 r) want)) (cat "says " (nth 1 r))) ((and (s/contains l "O_CREAT") (not (s/contains l "O_CREAT|O_EXCL|O_CLOEXEC, 0600)"))) (cat "opened otherwise: " l)) (t "")))))
+
+(def- helper-part ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (all-true (list (like root "0755" "0600" 384) (like root "0755" "0644" 420) (like root "0755" "0640" 384) (like root "0755" "0664" 420) (like root "0755" "0666" 438) (like root "0755" "0604" 388) (like root "02755" "0640" 416) (like root "02755" "0664" 436)
+                  (like-gone root "nothing" "true") (like-gone root "a link to nothing" "ln -s gone \"$1/old\"") (say "like a file that can't be looked at" (if (fx= (wal/wal-mode-like root "/dev/null/old") 384) "" "not 0600"))
+                  (like root "0755" "4640" 384) (like root "02755" "2640" 416) (like root "0755" "1640" 384) (like root "0755" "0000" 384) (like root "0755" "0400" 384) (like root "0755" "0444" 420) (like root "02755" "0040" 416)
+                  (made root "nothing" "true" "022" -1 420) (made root "nothing" "true" "077" -1 384) (made root "a file" "echo old > new" "077" 420 420) (made root "a file" "echo old > new" "022" 384 384)
+                  (made root "a link" "ln -s other new" "022" 384 384) (made root "a second name" "ln other new" "022" 420 420) (made root "a folder" "mkdir new" "022" 420 -21)
+                  (failing root "fchmod:error=EIO" "384\n") (failing root "?unlink,?unlinkat:error=EIO" "-5\n") (collision root))))
+(def- all-true ((bs (list bool))) -> bool (or (null bs) (and (car bs) (all-true (cdr bs)))))
+
+(def- child ((a (list str))) -> i64 (!io !fs !fs-ro !try)
+  (let* ((fd (wal/wal-open-new (nth 1 a) (or (s/parse-int-strict (nth 2 a)) -1))) (_ (print (str (if (fx< fd 0) fd (mode-at (nth 1 a))))))) 0))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
+  (let ((a (cdr (sys-argv))))
+    (cond ((and (fx= (len a) 3) (equal (car a) "new")) (child a))
+          ((not (fx= 0 (car (sys-exec (list "strace" "-qq" "-o" "/dev/null" "/bin/true") "")))) (print "[FAIL] wal_rights_test needs strace, and strace is missing or may not trace a child here. Install it (apt-get install strace).") 1)
+          (t (if (sh/with-temp-dir-in (if (or (sh/getenv "TMPDIR") (null (sys-stat "/dev/shm"))) "" "/dev/shm") "alien_wal_rights" (lambda ((root str)) -> bool (all-true (list (helper-part root))))) 0 1)))))
