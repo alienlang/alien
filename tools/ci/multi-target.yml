@@ -3390,6 +3390,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha || '' }}
+          # End a fetch that stays below 100 bytes/s for 120 s, also one that git makes on its own for a missing object. A healthy
+          # one is never silent for that long: in green runs on main each finished within 105 s.
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 120
         run: |
           set -euo pipefail
           head=$(git rev-parse --verify HEAD)
@@ -3518,6 +3522,16 @@ jobs:
               }
             ' "$want_file" "$got_file"
           }
+          # Three tries, because GitHub may answer a fetch a moment after it failed. The third failure stops the step.
+          fetch_retry() {
+            local try
+            for try in 1 2 3; do
+              if "$@"; then return 0; fi
+              echo "git fetch failed (try $try of 3)" >&2
+              [ "$try" = 3 ] || sleep 5
+            done
+            return 1
+          }
           fetch_missing_blobs() {
             local pf_dir="$1" label="$2" missing="" still_missing=""
             [ -s "$pf_dir/want" ] || return 0
@@ -3525,7 +3539,8 @@ jobs:
             verify_blob_batch_check "$pf_dir/want" "$pf_dir/check" "$label"
             missing=$(awk '$2 != "blob" { print $1 }' "$pf_dir/check")
             if [ -n "$missing" ]; then
-              printf '%s\n' "$missing" | xargs -r -n 500 git fetch --no-tags --no-write-fetch-head origin
+              printf '%s\n' "$missing" > "$pf_dir/missing"
+              fetch_retry xargs -r -a "$pf_dir/missing" -n 500 git fetch --no-tags --no-write-fetch-head origin
               GIT_NO_LAZY_FETCH=1 git cat-file --batch-check='%(objectname) %(objecttype)' < "$pf_dir/want" > "$pf_dir/check"
               verify_blob_batch_check "$pf_dir/want" "$pf_dir/check" "$label"
               still_missing=$(awk '$2 != "blob" { print $1 }' "$pf_dir/check")
@@ -3538,14 +3553,15 @@ jobs:
 
           if [ "$EVENT_NAME" = "pull_request" ]; then
             test -n "$PR_BASE"
-            git fetch --no-tags --depth=1 origin "$PR_BASE"
+            fetch_retry git fetch --no-tags --depth=1 origin "$PR_BASE"
             base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
             echo "PRE_PUSH_BASE=$base" >> "$GITHUB_ENV"
             run_ratchet "$base"
           else
             is_shallow=$(git rev-parse --is-shallow-repository)
             if [ "$is_shallow" = "true" ]; then
-              git fetch --no-tags --filter=blob:none --unshallow origin "$GITHUB_SHA"
+              # This depth is what --unshallow means. Git takes it for a second try too, when the first one got the whole history.
+              fetch_retry git fetch --no-tags --filter=blob:none --depth=2147483647 origin "$GITHUB_SHA"
             fi
             if origin_is_promisor; then
               mt_dir=$(mktemp -d)
