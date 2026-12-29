@@ -1,0 +1,514 @@
+;;; GIF87a/GIF89a decoding parity probe for image_mods.gif_decode.
+;;; Prints LABEL=VALUE lines for every GIF case and ends with complete.
+(import result :as res)
+(import str :as s)
+(import image :as img)
+(import image_codec :as ic)
+(import gif_decode :as gd)
+(import gif_lzw :as lzw)
+
+;; Single byte as string.
+(def- u8 ((v i64)) -> str (bytes-byte (fxand v 255)))
+
+;; 16-bit little-endian.
+(def- u16le ((v i64)) -> str (cat (u8 v) (u8 (fxshr v 8))))
+
+;; Wrap raw LZW bytes in sub-blocks.
+(def- gif-subblocks ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! sb 0))
+    (let* ((rem (fx- n i))
+           (k (if (fx< rem 255) rem 255)))
+      (gif-subblocks raw (fx+ i k) n (strbuf-push-str! (strbuf-push-byte! sb k) (sub raw i (fx+ i k)))))))
+
+;; Minimal valid GIF89a with 4-color GCT (red, green, blue, white) and one image.
+(def- mk-gif-one ((sw i64) (sh i64) (left i64) (top i64) (fw i64) (fh i64) (iflags i64) (min-bits i64) (lzw-blocks str) (gce str)) -> str
+  (let* ((gct (cat (u8 255) (u8 0) (u8 0) (u8 0) (u8 255) (u8 0) (u8 0) (u8 0) (u8 255) (u8 255) (u8 255) (u8 255)))
+         (hdr (cat "GIF89a" (u16le sw) (u16le sh) (u8 145) (u8 0) (u8 0) gct))
+         (img-block (cat (u8 44) (u16le left) (u16le top) (u16le fw) (u16le fh) (u8 iflags) (u8 min-bits) lzw-blocks)))
+    (cat hdr gce img-block (u8 59))))
+
+;; Same with GIF87a magic.
+(def- mk-gif87-one ((sw i64) (sh i64) (left i64) (top i64) (fw i64) (fh i64) (iflags i64) (min-bits i64) (lzw-blocks str)) -> str
+  (let* ((gct (cat (u8 255) (u8 0) (u8 0) (u8 0) (u8 255) (u8 0) (u8 0) (u8 0) (u8 255) (u8 255) (u8 255) (u8 255)))
+         (hdr (cat "GIF87a" (u16le sw) (u16le sh) (u8 145) (u8 0) (u8 0) gct))
+         (img-block (cat (u8 44) (u16le left) (u16le top) (u16le fw) (u16le fh) (u8 iflags) (u8 min-bits) lzw-blocks)))
+    (cat hdr img-block (u8 59))))
+
+;; Encode indices via the GIF LZW encoder and frame them.
+(def- lzw-blocks-of ((idx (list i64)) (min-bits i64)) -> str
+  (let ((raw (u8-vec-from-list idx)))
+    (gif-subblocks (lzw/lzw-encode raw min-bits) 0 (len (lzw/lzw-encode raw min-bits)) (strbuf-new 128))))
+
+;; Same but from a prebuilt u8-vec.
+(def- lzw-blocks-u8 ((raw u8-vec) (min-bits i64)) -> str
+  (gif-subblocks (lzw/lzw-encode raw min-bits) 0 (len (lzw/lzw-encode raw min-bits)) (strbuf-new 512)))
+
+;; Hex of pixel bytes, FNV-1a 32 and CRC-32 for the outer oracle.
+(def- hex-of ((v u8-vec)) -> str (s/bytes-to-hex (bytes-from-tvec v 0 (u8-vec-len v))))
+
+(def- fnv-loop ((v u8-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n)
+    h
+    (fnv-loop v (fx+ i 1) n (fxand (fx* (fxxor h (u8-vec-ref v i)) 16777619) 4294967295))))
+
+(def- fnv-of ((v u8-vec)) -> i64 (fnv-loop v 0 (u8-vec-len v) 2166136261))
+
+(def- crc-byte ((crc i64) (b i64) (bit i64)) -> i64
+  (if (fx>= bit 8)
+    crc
+    (crc-byte (if (fx= (fxand crc 1) 0) (fxshr crc 1) (fxxor (fxshr crc 1) 3988292384)) b (fx+ bit 1))))
+
+(def- crc-loop ((v u8-vec) (i i64) (n i64) (crc i64)) -> i64
+  (if (fx>= i n)
+    (fxxor crc 4294967295)
+    (crc-loop v (fx+ i 1) n (crc-byte (fxxor crc (u8-vec-ref v i)) 0 0))))
+
+(def- crc-of ((v u8-vec)) -> i64 (crc-loop v 0 (u8-vec-len v) 4294967295))
+
+;; Emit LABEL=VALUE.
+(def- emit ((label str) (value str)) -> nil !io (print (cat label "=" value)))
+
+(def- emit-i ((label str) (v i64)) -> nil !io (print (cat label "=" (str v))))
+
+;; Tag of a Result.
+(def (res-tag a) ((r (res/Result a str))) -> str
+  (match r ((res/Ok _) "OK") ((res/Err _) "ERR")))
+
+;; Error text or OK.
+(def (res-err a) ((r (res/Result a str))) -> str
+  (match r ((res/Ok _) "OK") ((res/Err e) e)))
+
+;; Bytes of an Ok Image or empty.
+(def- img-bytes-of ((r (res/Result img/Image str))) -> u8-vec
+  (match r ((res/Ok im) (img/image-bytes im)) ((res/Err _) (u8-vec-make 0 0))))
+
+;; Dimensions of an Ok Image.
+(def- img-dims-of ((r (res/Result img/Image str))) -> str
+  (match r ((res/Ok im) (cat (str (img/image-width im)) "x" (str (img/image-height im)))) ((res/Err _) "ERR")))
+
+;; Graphic control extension: disposal, delay, transparent index (-1 = none).
+(def- gce-of ((disposal i64) (delay i64) (trans i64)) -> str
+  (cat (u8 33) (u8 249) (u8 4) (u8 (fxor (fxshl disposal 2) (if (fx< trans 0) 0 1))) (u16le delay) (u8 (if (fx< trans 0) 0 trans)) (u8 0)))
+
+;; NETSCAPE2.0 loop extension.
+(def- loop-ext-of ((loops i64)) -> str
+  (cat (u8 33) (u8 255) (u8 11) "NETSCAPE2.0" (u8 3) (u8 1) (u16le loops) (u8 0)))
+
+;; Single-frame GIF with given indices.
+(def- gif1 ((sw i64) (sh i64) (left i64) (top i64) (fw i64) (fh i64) (iflags i64) (min-bits i64) (idx (list i64)) (gce str)) -> str
+  (mk-gif-one sw sh left top fw fh iflags min-bits (lzw-blocks-of idx min-bits) gce))
+
+;; Three-frame GIF for disposal testing.
+(def- gif3 ((sw i64) (sh i64) (idx-a (list i64)) (idx-b (list i64)) (idx-c (list i64)) (min-bits i64) (gce-a str) (gce-b str) (gce-c str)) -> str
+  (let* ((gct (cat (u8 255) (u8 0) (u8 0) (u8 0) (u8 255) (u8 0) (u8 0) (u8 0) (u8 255) (u8 255) (u8 255) (u8 255)))
+         (hdr (cat "GIF89a" (u16le sw) (u16le sh) (u8 145) (u8 0) (u8 0) gct))
+         (img-a (cat (u8 44) (u16le 0) (u16le 0) (u16le sw) (u16le sh) (u8 0) (u8 min-bits) (lzw-blocks-of idx-a min-bits)))
+         (img-b (cat (u8 44) (u16le 0) (u16le 0) (u16le sw) (u16le sh) (u8 0) (u8 min-bits) (lzw-blocks-of idx-b min-bits)))
+         (img-c (cat (u8 44) (u16le 0) (u16le 0) (u16le sw) (u16le sh) (u8 0) (u8 min-bits) (lzw-blocks-of idx-c min-bits))))
+    (cat hdr gce-a img-a gce-b img-b gce-c img-c (u8 59))))
+
+;; Two-frame GIF: same screen, two full-screen images with given per-frame GCEs.
+(def- gif2 ((sw i64) (sh i64) (idx-a (list i64)) (idx-b (list i64)) (min-bits i64) (gce-a str) (gce-b str) (loops str)) -> str
+  (let* ((gct (cat (u8 255) (u8 0) (u8 0) (u8 0) (u8 255) (u8 0) (u8 0) (u8 0) (u8 255) (u8 255) (u8 255) (u8 255)))
+         (hdr (cat "GIF89a" (u16le sw) (u16le sh) (u8 145) (u8 0) (u8 0) gct))
+         (img-a (cat (u8 44) (u16le 0) (u16le 0) (u16le sw) (u16le sh) (u8 0) (u8 min-bits) (lzw-blocks-of idx-a min-bits)))
+         (img-b (cat (u8 44) (u16le 0) (u16le 0) (u16le sw) (u16le sh) (u8 0) (u8 min-bits) (lzw-blocks-of idx-b min-bits))))
+    (cat hdr loops gce-a img-a gce-b img-b (u8 59))))
+
+;; One GIF with a local palette of 4 colors (red, green, blue, white).
+(def- gif-lct ((sw i64) (sh i64) (fw i64) (fh i64) (idx (list i64)) (min-bits i64)) -> str
+  (let* ((gct (cat (u8 255) (u8 0) (u8 0) (u8 0) (u8 255) (u8 0) (u8 0) (u8 0) (u8 255) (u8 255) (u8 255) (u8 255)))
+         (hdr (cat "GIF89a" (u16le sw) (u16le sh) (u8 145) (u8 0) (u8 0) gct))
+         (img-block (cat (u8 44) (u16le 0) (u16le 0) (u16le fw) (u16le fh) (u8 129) gct (u8 min-bits) (lzw-blocks-of idx min-bits))))
+    (cat hdr img-block (u8 59))))
+
+;; Emit full success record for a decoded first image.
+;; Global palette red green blue white.
+(def- gct4 () -> str (cat (u8 255) (u8 0) (u8 0) (u8 0) (u8 255) (u8 0) (u8 0) (u8 0) (u8 255) (u8 255) (u8 255) (u8 255)))
+
+;; Local palette black yellow magenta cyan, distinct from the global one.
+(def- lct-distinct () -> str (cat (u8 0) (u8 0) (u8 0) (u8 255) (u8 255) (u8 0) (u8 255) (u8 0) (u8 255) (u8 0) (u8 255) (u8 255)))
+
+;; Header with custom background index and version string.
+(def- gif-header-bg ((ver str) (sw i64) (sh i64) (bg i64) (gct str)) -> str
+  (cat ver (u16le sw) (u16le sh) (u8 145) (u8 bg) (u8 0) gct))
+
+;; One image descriptor with optional local palette and preceding control.
+(def- gif-frame ((left i64) (top i64) (fw i64) (fh i64) (iflags i64) (lct str) (min-bits i64) (lzwb str) (gce str)) -> str
+  (cat gce (u8 44) (u16le left) (u16le top) (u16le fw) (u16le fh) (u8 iflags) lct (u8 min-bits) lzwb))
+
+;; Concatenate frame strings in order.
+(def- anim-join ((frames (list str))) -> str
+  (if (null frames) "" (cat (car frames) (anim-join (cdr frames)))))
+
+;; Join frames and loop extension into a full stream.
+(def- gif-anim ((sw i64) (sh i64) (bg i64) (frames (list str)) (loops str)) -> str
+  (cat (gif-header-bg "GIF89a" sw sh bg (gct4)) loops (anim-join frames) (u8 59)))
+
+;; Tile index for the 17x5 interlaced picture; rows y and y+4 differ.
+(def- tile-idx ((x i64) (dy i64)) -> i64
+  (fxmod (fx+ (fx* x 3) (fxshr dy 2)) 4))
+
+;; One destination row as indices left to right.
+(def- tile-row ((dy i64) (x i64) (tw i64) (acc (list i64))) -> (list i64)
+  (if (fx>= x tw) (reverse acc) (tile-row dy (fx+ x 1) tw (cons (tile-idx x dy) acc))))
+
+;; Append lists preserving order.
+(def- append-list ((a (list i64)) (b (list i64))) -> (list i64)
+  (if (null a) b (cons (car a) (append-list (cdr a) b))))
+
+;; All 85 interlaced indices in pass order for rows 0 4 2 1 3.
+(def- tile-idxs-17x5 () -> (list i64)
+  (append-list (append-list (append-list (tile-row 0 0 17 nil) (tile-row 4 0 17 nil)) (tile-row 2 0 17 nil)) (append-list (tile-row 1 0 17 nil) (tile-row 3 0 17 nil))))
+
+;; Row-major indices for a uniform tile.
+(def- uni-row ((v i64) (x i64) (tw i64) (acc (list i64))) -> (list i64)
+  (if (fx>= x tw) (reverse acc) (uni-row v (fx+ x 1) tw (cons v acc))))
+
+;; Repeat one row height times.
+(def- uni-tile ((v i64) (tw i64) (th i64) (y i64) (acc (list i64))) -> (list i64)
+  (if (fx>= y th) acc (uni-tile v tw th (fx+ y 1) (append-list acc (uni-row v 0 tw nil)))))
+
+;; Checkerboard 21x7 indices for the second large picture.
+(def- big-idx ((x i64) (y i64)) -> i64
+  (fxmod (fx+ (fx* x 3) (fx* y 5)) 4))
+
+;; Row of checkerboard indices.
+(def- big-row ((y i64) (x i64) (acc (list i64))) -> (list i64)
+  (if (fx>= x 21) (reverse acc) (big-row y (fx+ x 1) (cons (big-idx x y) acc))))
+
+;; All 147 indices for 21x7.
+(def- big-idxs-21x7 () -> (list i64)
+  (big-idxs-loop 0 nil))
+
+;; Loop over 7 rows.
+(def- big-idxs-loop ((y i64) (acc (list i64))) -> (list i64)
+  (if (fx>= y 7) acc (big-idxs-loop (fx+ y 1) (append-list acc (big-row y 0 nil)))))
+
+;; 256-entry palette with distinct rows for the 72x72 LZW stream.
+(def- gct256-loop ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 256) (strbuf-to-str sb)
+    (gct256-loop (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb i) (fx- 255 i)) (fxmod (fx* i 3) 256)))))
+
+;; 256-color global table.
+(def- gct256 () -> str
+  (gct256-loop 0 (strbuf-new 768)))
+
+;; Header with 256-color table.
+(def- gif-header-256 ((sw i64) (sh i64)) -> str
+  (cat "GIF89a" (u16le sw) (u16le sh) (u8 151) (u8 0) (u8 0) (gct256)))
+
+;; Hash index for the 72x72 picture.
+(def- full-idx ((i i64)) -> i64
+  (fxand (fxshr (fx* (fx+ i 17) 2654435761) 20) 255))
+
+;; Fill the 72x72 index vector.
+(def- fill-full ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (fill-full (u8-vec-set v i (full-idx i)) (fx+ i 1) n)))
+
+;; One 72x72 multi-width LZW GIF with min code size 8 (reaches code 2342 of 4096).
+(def- gif-full () -> str
+  (let* ((raw (fill-full (u8-vec-make 5184 0) 0 5184))
+         (lzwb (lzw-blocks-u8 raw 8))
+         (hdr (gif-header-256 72 72))
+         (img (cat (u8 44) (u16le 0) (u16le 0) (u16le 72) (u16le 72) (u8 0) (u8 8) lzwb)))
+    (cat hdr img (u8 59))))
+
+(def- emit-img ((label str) (r (res/Result img/Image str))) -> nil !io
+  (let ((b (img-bytes-of r)))
+    (progn
+      (emit (cat label ".tag") (res-tag r))
+      (emit (cat label ".dims") (img-dims-of r))
+      (emit (cat label ".hex") (hex-of b))
+      (emit (cat label ".fnv") (str (fnv-of b)))
+      (emit (cat label ".crc") (str (crc-of b)))
+      (emit (cat label ".len") (str (u8-vec-len b))))))
+
+;; Emit error record for a refused animation decode.
+;; Digest-only record for huge pictures; hex would be huge.
+(def- emit-img-digest ((label str) (r (res/Result img/Image str))) -> nil !io
+  (let ((b (img-bytes-of r)))
+    (progn
+      (emit (cat label ".tag") (res-tag r))
+      (emit (cat label ".dims") (img-dims-of r))
+      (emit (cat label ".fnv") (str (fnv-of b)))
+      (emit (cat label ".crc") (str (crc-of b)))
+      (emit (cat label ".len") (str (u8-vec-len b))))))
+
+(def- emit-err-a ((label str) (r (res/Result gd/GifAnimation str))) -> nil !io
+  (progn
+    (emit (cat label ".tag") (res-tag r))
+    (emit (cat label ".err") (res-err r))))
+
+;; Emit error record for a refused decode.
+(def- emit-err ((label str) (r (res/Result img/Image str))) -> nil !io
+  (progn
+    (emit (cat label ".tag") (res-tag r))
+    (emit (cat label ".err") (res-err r))))
+
+;; Frame summary for one frame: fields of its GifFrame record.
+(def- emit-frame ((label str) (f gd/GifFrame)) -> nil !io
+  (let* ((b (img/image-bytes (gd/gifframe-image f))))
+    (progn
+      (emit-i (cat label ".p") (if (gd/gifframe-p f) 1 0))
+      (emit (cat label ".dims") (cat (str (gd/gifframe-width f)) "x" (str (gd/gifframe-height f))))
+      (emit-i (cat label ".left") (gd/gifframe-left f))
+      (emit-i (cat label ".top") (gd/gifframe-top f))
+      (emit-i (cat label ".delay") (gd/gifframe-delay f))
+      (emit-i (cat label ".disposal") (gd/gifframe-disposal f))
+      (emit (cat label ".hex") (hex-of b))
+      (emit (cat label ".fnv") (str (fnv-of b)))
+      (emit (cat label ".crc") (str (crc-of b)))
+      (emit (cat label ".len") (str (u8-vec-len b))))))
+
+
+;; Emit frame i of an animation Result cleanly: on Err emits error lines instead of a wrong-typed fallback.
+(def- emit-anim-frame ((label str) (r (res/Result gd/GifAnimation str)) (idx i64)) -> nil !io
+  (match r
+    ((res/Ok a) (emit-frame label (nth idx (gd/gifanimation-frames a))))
+    ((res/Err e) (emit (cat label ".err") e))))
+
+;; Emit animation summary fields (p, count, loop) cleanly without wrong-typed fallback.
+(def- emit-anim-meta ((label str) (r (res/Result gd/GifAnimation str))) -> nil !io
+  (match r
+    ((res/Ok a)
+     (progn
+       (emit-i (cat label ".p") (if (gd/gifanimation-p a) 1 0))
+       (emit-i (cat label ".count") (len (gd/gifanimation-frames a)))
+       (emit-i (cat label ".loop") (gd/gifanimation-loop-count a))))
+    ((res/Err e) (emit (cat label ".err") e))))
+
+;; Emit animation loop count cleanly without wrong-typed fallback.
+(def- emit-anim-loop ((label str) (r (res/Result gd/GifAnimation str))) -> nil !io
+  (match r
+    ((res/Ok a) (emit-i (cat label ".count") (gd/gifanimation-loop-count a)))
+    ((res/Err e) (emit (cat label ".err") e))))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (let* ((def-lim (ic/codec-default-limits))
+         (g-basic (gif1 2 2 0 0 2 2 0 2 (list 0 1 2 3) ""))
+         (r-basic (gd/gif-decode g-basic)))
+    (progn
+      (emit-img "gif.basic" r-basic)
+      ;; GIF87a is accepted like GIF89a.
+      (emit-img "gif.v87a" (gd/gif-decode (mk-gif87-one 2 2 0 0 2 2 0 2 (lzw-blocks-of (list 2 0 1 3) 2))))
+      ;; Unequal widths and heights.
+      (emit-img "gif.unsq-3x1" (gd/gif-decode (gif1 3 1 0 0 3 1 0 2 (list 0 2 1) "")))
+      (emit-img "gif.unsq-1x3" (gd/gif-decode (gif1 1 3 0 0 1 3 0 2 (list 0 1 2) "")))
+      (emit-img "gif.min-1x1" (gd/gif-decode (gif1 1 1 0 0 1 1 0 2 (list 2) "")))
+      ;; Transparent index leaves background (index 0, red) where pixels match.
+      (emit-img "gif.trans" (gd/gif-decode (gif1 2 2 0 0 2 2 0 2 (list 0 1 2 1) (gce-of 0 5 1))))
+      ;; Out-of-palette transparent index (200) never matches pixels and stays opaque.
+      (emit-img "gif.trans-oob" (gd/gif-decode (gif1 2 1 0 0 2 1 0 2 (list 0 1) (gce-of 0 5 200))))
+      ;; Local palette accepted.
+      (emit-img "gif.lct" (gd/gif-decode (gif-lct 2 2 2 2 (list 3 2 1 0) 2)))
+      ;; Sub-rectangle at (1,1) on a 2x2 screen: other pixels are background red.
+      (emit-img "gif.subrect" (gd/gif-decode (gif1 2 2 1 1 1 1 0 2 (list 3) "")))
+      ;; Interlaced 2x8: LZW carries rows 0 4 2 6 1 3 5 7 for uniform index (row mod 4).
+      (emit-img "gif.interlaced" (gd/gif-decode (gif1 2 8 0 0 2 8 64 2 (list 0 0 0 0 2 2 2 2 1 1 3 3 1 1 3 3) "")))
+      ;; Palette index at pn (4) and at pn+1 are refused; pn-1 (3) above is accepted.
+      (emit-err "gif.pal-oob" (gd/gif-decode (mk-gif-one 2 1 0 0 2 1 0 8 (lzw-blocks-u8 (u8-vec-from-list (list 4 0)) 8) "")))
+      (emit-err "gif.pal-oob-hi" (gd/gif-decode (mk-gif-one 2 1 0 0 2 1 0 8 (lzw-blocks-u8 (u8-vec-from-list (list 5 0)) 8) "")))
+      ;; LZW minimum code size boundaries: 1 and 9 refused, 2 and 8 accepted below.
+      (emit-err "gif.lzw-mb0" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 0 (lzw-blocks-of (list 0 1 2 3) 2) "")))
+      (emit-err "gif.lzw-mb1" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 1 (lzw-blocks-of (list 0 1 2 3) 2) "")))
+      (emit-err "gif.lzw-mb9" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 9 (lzw-blocks-of (list 0 1 2 3) 2) "")))
+      (emit-err "gif.lzw-mb255" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 255 (lzw-blocks-of (list 0 1 2 3) 2) "")))
+      (emit-img "gif.lzw-mb8" (gd/gif-decode (mk-gif-one 2 1 0 0 2 1 0 8 (lzw-blocks-of (list 0 3) 8) "")))
+      ;; Malformed headers and rectangles.
+      (emit-err "gif.bad-magic" (gd/gif-decode "GIF88a\x01\x00\x01\x00\x00\x00\x00;"))
+      (emit-err "gif.short" (gd/gif-decode "GIF89a\x01"))
+      (emit-err "gif.zero-w" (gd/gif-decode (mk-gif-one 0 2 0 0 1 1 0 2 (lzw-blocks-of (list 0 1) 2) "")))
+      (emit-err "gif.zero-h" (gd/gif-decode (mk-gif-one 2 0 0 0 1 1 0 2 (lzw-blocks-of (list 0 1) 2) "")))
+      (emit-err "gif.rect-x" (gd/gif-decode (mk-gif-one 4 4 3 0 2 2 0 2 (lzw-blocks-of (list 0 1 2 3) 2) "")))
+      (emit-err "gif.rect-y" (gd/gif-decode (mk-gif-one 4 4 0 3 2 2 0 2 (lzw-blocks-of (list 0 1 2 3) 2) "")))
+      (emit-err "gif.rect-w0" (gd/gif-decode (mk-gif-one 4 4 0 0 0 2 0 2 (lzw-blocks-of (list 0 1) 2) "")))
+      (emit-err "gif.rect-h0" (gd/gif-decode (mk-gif-one 4 4 0 0 2 0 0 2 (lzw-blocks-of (list 0 1) 2) "")))
+      (emit-err "gif.nopal" (gd/gif-decode (cat "GIF89a" (u16le 2) (u16le 2) (u8 0) (u8 0) (u8 0) (u8 44) (u16le 0) (u16le 0) (u16le 2) (u16le 2) (u8 0) (u8 2) (lzw-blocks-of (list 0 1 2 3) 2) (u8 59))))
+      (emit-err "gif.bad-gce" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 2 (lzw-blocks-of (list 0 1 2 3) 2) (cat (u8 33) (u8 249) (u8 5) (u8 0) (u8 0) (u8 0) (u8 0) (u8 0)))))
+      (emit-err "gif.sub-trunc" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 2 (cat (u8 10) (u8 0) (u8 0)) "")))
+      (emit-err "gif.lzw-invalid-code" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 2 (cat (u8 2) (u8 180) (u8 1) (u8 0)) "")))
+      (emit-err "gif.lzw-oob" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 2 (cat (u8 2) (u8 188) (u8 1) (u8 0)) "")))
+      (emit-err "gif.unknown-block" (gd/gif-decode (cat "GIF89a" (u16le 2) (u16le 2) (u8 145) (u8 0) (u8 0) (cat (u8 255) (u8 0) (u8 0) (u8 0) (u8 255) (u8 0) (u8 0) (u8 0) (u8 255) (u8 255) (u8 255) (u8 255)) (u8 99))))
+      ;; Codec limit boundaries with small caps (last accepted / first refused).
+      (emit-img "gif.limit.w-at" (gd/gif-decode-opts (gif1 4 2 0 0 4 2 0 2 (list 0 1 2 3 3 2 1 0) "") (ic/codec-limits 4 3 12 200 200 3 100)))
+      (emit-err "gif.limit.w-over" (gd/gif-decode-opts (gif1 5 2 0 0 5 2 0 2 (list 0 1 2 3 0 1 2 3 1 2) "") (ic/codec-limits 4 3 20 200 200 3 100)))
+      (emit-img "gif.limit.h-at" (gd/gif-decode-opts (gif1 2 3 0 0 2 3 0 2 (list 0 1 2 3 0 1) "") (ic/codec-limits 4 3 12 200 200 3 100)))
+      (emit-err "gif.limit.h-over" (gd/gif-decode-opts (gif1 2 4 0 0 2 4 0 2 (list 0 1 2 3 0 1 2 3) "") (ic/codec-limits 4 3 20 200 200 3 100)))
+      (emit-img "gif.limit.px-at" (gd/gif-decode-opts (gif1 4 3 0 0 4 3 0 2 (list 0 1 2 3 3 2 1 0 1 2 3 0) "") (ic/codec-limits 4 3 12 200 200 3 100)))
+      (emit-err "gif.limit.px-over" (gd/gif-decode-opts (gif1 4 4 0 0 4 4 0 2 (list 0 1 2 3 3 2 1 0 1 2 3 0 0 1 2 3) "") (ic/codec-limits 4 4 12 200 200 3 100)))
+      (emit-img "gif.limit.bytes-at" (gd/gif-decode-opts g-basic (ic/codec-limits 4 4 100 16 200 3 100)))
+      (emit-err "gif.limit.bytes-over" (gd/gif-decode-opts g-basic (ic/codec-limits 4 4 100 15 200 3 100)))
+      (emit-img "gif.limit.input-at" (gd/gif-decode-opts g-basic (ic/codec-limits 4 4 100 200 (len g-basic) 3 100)))
+      (emit-err "gif.limit.input-over" (gd/gif-decode-opts g-basic (ic/codec-limits 4 4 100 200 (fx- (len g-basic) 1) 3 100)))
+      ;; Frame count admission via checked decode.
+      (emit-img "gif.checked.1-ok" (gd/gif-decode-opts-checked g-basic def-lim 1))
+      (emit-err "gif.checked.0" (gd/gif-decode-opts-checked g-basic def-lim 0))
+      (emit-err "gif.checked.neg" (gd/gif-decode-opts-checked g-basic def-lim -1))
+      (let ((g-two (gif2 2 2 (list 0 0 0 0) (list 3 3 3 3) 2 (gce-of 0 0 -1) (gce-of 0 0 -1) "")))
+        (progn
+          (emit-img "gif.checked.2-ok" (gd/gif-decode-opts-checked g-two def-lim 2))
+          (emit-err "gif.checked.2-over" (gd/gif-decode-opts-checked g-two def-lim 1))
+          (let ((r-frames (gd/gif-decode-frames g-two))
+                (r-frames-opts (gd/gif-decode-frames-opts g-two def-lim)))
+            (progn
+              (emit "gif.frames.tag" (res-tag r-frames))
+              (emit-anim-meta "gif.frames" r-frames))
+            (emit "gif.frames-opts.tag" (res-tag r-frames-opts))
+            ;; Per-frame accessors on both frames.
+            (progn
+              (emit-anim-frame "gif.frame0" r-frames 0)
+              (emit-anim-frame "gif.frame1" r-frames 1))
+            ;; Loop count 5 and 0 (infinite) plus delays and disposals.
+            (let* ((g-loop (gif2 2 2 (list 1 1 1 1) (list 2 2 2 2) 2 (gce-of 2 7 -1) (gce-of 3 9 -1) (loop-ext-of 5)))
+                   (r-loop (gd/gif-decode-frames g-loop)))
+              (progn
+                (emit "gif.loop.tag" (res-tag r-loop))
+                (emit-anim-loop "gif.loop" r-loop)
+                (emit-anim-frame "gif.loop-f0" r-loop 0)
+                (emit-anim-frame "gif.loop-f1" r-loop 1)))
+            (let* ((g-loop0 (gif2 2 2 (list 1 1 1 1) (list 2 2 2 2) 2 (gce-of 0 0 -1) (gce-of 0 0 -1) (loop-ext-of 0)))
+                   (r-loop0 (gd/gif-decode-frames g-loop0)))
+              (progn
+                (emit "gif.loop0.tag" (res-tag r-loop0))
+                (emit-anim-loop "gif.loop0" r-loop0)))
+            ;; Retaining budget: frames limit 1 refuses the 2-frame animation.
+            (emit-err-a "gif.frames.limit1" (gd/gif-decode-frames-opts g-two (ic/codec-limits 4 4 100 200 200 1 100)))
+            (emit-img "gif.frames.limit2" (gd/gif-decode-opts g-two (ic/codec-limits 4 4 100 200 200 2 100)))
+            ;; Fold counts frames without retaining.
+            (let* ((cnt (lambda ((acc i64) (_fr gd/GifFrame)) -> i64 (fx+ acc 1)))
+                   (r-fold (gd/gif-decode-fold g-two def-lim 0 cnt)))
+              (progn
+                (emit "gif.fold.tag" (res-tag r-fold))
+                (let ((p (match r-fold ((res/Ok x) x) ((res/Err _) (cons 0 -9)))))
+                  (emit-i "gif.fold.count" (car p))
+                  (emit-i "gif.fold.loop" (cdr p)))))
+            ;; Options objects and the -ex entry points.
+            (let ((opts-spec (gd/gif-decode-opts-make def-lim nil))
+                  (opts-web (gd/gif-decode-opts-make def-lim t)))
+              (progn
+                (emit-i "gif.opts.p-spec" (if (gd/gifdecodeopts-p opts-spec) 1 0))
+                (emit-i "gif.opts.p-web" (if (gd/gifdecodeopts-p opts-web) 1 0))
+                (emit-i "gif.opts.bg-spec" (if (gd/gifdecodeopts-transparent-bg opts-spec) 1 0))
+                (emit-i "gif.opts.bg-web" (if (gd/gifdecodeopts-transparent-bg opts-web) 1 0))
+                (emit-i "gif.opts.lim-w" (ic/codeclimits-max-width (gd/gifdecodeopts-limits opts-spec)))
+                (emit-i "gif.opts.lim-px" (ic/codeclimits-max-pixels (gd/gifdecodeopts-limits opts-spec)))
+                (emit-img "gif.ex.spec" (gd/gif-decode-ex g-basic opts-spec))
+                (emit-img "gif.ex.web" (gd/gif-decode-ex g-basic opts-web))
+                (let ((r-frames-ex (gd/gif-decode-frames-ex g-two opts-spec)))
+                  (progn
+                    (emit "gif.frames-ex.tag" (res-tag r-frames-ex))
+                    (emit-anim-frame "gif.frames-ex-f0" r-frames-ex 0)
+                    (emit-anim-frame "gif.frames-ex-f1" r-frames-ex 1)))
+                ;; Disposal 2 clears to background, disposal 1 keeps previous (frame 1 transparent).
+                (let ((r-dis2 (gd/gif-decode-frames (gif2 2 2 (list 1 1 1 1) (list 2 3 2 3) 2 (gce-of 2 0 -1) (gce-of 0 0 3) ""))))
+                  (progn (emit "gif.dis2.tag" (res-tag r-dis2)) (emit-anim-frame "gif.dis2-f1" r-dis2 1)))
+                (let ((r-dis1 (gd/gif-decode-frames (gif2 2 2 (list 1 1 1 1) (list 2 3 2 3) 2 (gce-of 1 0 -1) (gce-of 0 0 3) ""))))
+                  (progn (emit "gif.dis1.tag" (res-tag r-dis1)) (emit-anim-frame "gif.dis1-f1" r-dis1 1)))
+                ;; 3-frame disposal 3 restores to before frame 1 (green), not cleared red.
+                (let ((r-dis3 (gd/gif-decode-frames (gif3 2 2 (list 1 1 1 1) (list 2 2 2 2) (list 0 3 0 3) 2 (gce-of 1 0 -1) (gce-of 3 0 -1) (gce-of 0 0 3)))))
+                  (progn (emit "gif.dis3.tag" (res-tag r-dis3)) (emit-anim-frame "gif.dis3-f2" r-dis3 2)))
+                ;; Transparent canvas: sub-rect under web mode is RGBA 0 outside the tile.
+                (emit-img "gif.web-subrect" (gd/gif-decode-ex (gif1 2 2 1 1 1 1 0 2 (list 3) "") opts-web))
+                                (emit-img "gif.spec-subrect" (gd/gif-decode-ex (gif1 2 2 1 1 1 1 0 2 (list 3) "") opts-spec))
+                ;; M1: 2x2 sub-rect with transparent vs opaque background in both frames-ex and fold-ex.
+                (let* ((g-sub2 (gif1 2 2 1 1 1 1 0 2 (list 3) ""))
+                       (rf-web (gd/gif-decode-frames-ex g-sub2 opts-web))
+                       (rf-spec (gd/gif-decode-frames-ex g-sub2 opts-spec))
+                       (fh (lambda ((acc i64) (fr gd/GifFrame)) -> i64 (fx+ (fx* acc 31) (fnv-of (img/image-bytes (gd/gifframe-image fr))))))
+                       (rfl-web (gd/gif-decode-fold-ex g-sub2 opts-web 0 fh))
+                       (rfl-spec (gd/gif-decode-fold-ex g-sub2 opts-spec 0 fh)))
+                  (progn
+                    (emit-anim-frame "gif.frames-ex-web-sub" rf-web 0)
+                    (emit-anim-frame "gif.frames-ex-spec-sub" rf-spec 0)
+                    (emit-i "gif.fold-ex-web-sub.hash" (match rfl-web ((res/Ok x) (car x)) ((res/Err _) -1)))
+                    (emit-i "gif.fold-ex-spec-sub.hash" (match rfl-spec ((res/Ok x) (car x)) ((res/Err _) -1)))))
+                (let* ((cnt2 (lambda ((acc i64) (_fr gd/GifFrame)) -> i64 (fx+ acc 1)))
+                       (r-fold-ex (gd/gif-decode-fold-ex g-two opts-web 0 cnt2)))
+                  (progn
+                    (emit "gif.fold-ex.tag" (res-tag r-fold-ex))
+                    (let ((p2 (match r-fold-ex ((res/Ok x) x) ((res/Err _) (cons 0 -9)))))
+                      (emit-i "gif.fold-ex.count" (car p2))
+                      (emit-i "gif.fold-ex.loop" (cdr p2)))))
+                (let* ((cntp (lambda ((acc i64) (fr gd/GifFrame)) -> i64 (fx+ (fx* acc 31) (fnv-of (img/image-bytes (gd/gifframe-image fr))))))
+                       (r-foldp (gd/gif-decode-fold-ex g-two opts-web 0 cntp)))
+                  (progn
+                    (emit "gif.fold-ex.hash.tag" (res-tag r-foldp))
+                    (let ((pp2 (match r-foldp ((res/Ok x) x) ((res/Err _) (cons 0 -9)))))
+                      (emit-i "gif.fold-ex.hash.count" (car pp2))
+                      (emit-i "gif.fold-ex.hash.loop" (cdr pp2))
+                      (emit-i "gif.fold-ex.hash.value" (car pp2))))))
+            ;; R2 M1: 21x7 asymmetric with distinct local palette.
+            (let* ((g-asym (gif-anim 21 7 2
+                (list (gif-frame 3 1 17 5 193 (lct-distinct) 2
+                    (lzw-blocks-of (tile-idxs-17x5) 2) (gce-of 0 300 1)))
+                (loop-ext-of 772)))
+                (opts-s (gd/gif-decode-opts-make def-lim nil))
+                (opts-w (gd/gif-decode-opts-make def-lim t)))
+              (progn
+                (emit-img "gif.asym21a" (gd/gif-decode g-asym))
+                (emit-img "gif.asym21a-web" (gd/gif-decode-ex g-asym opts-w))
+                (let ((r-ex (gd/gif-decode-frames-ex g-asym opts-s)))
+                  (progn
+                    (emit "gif.asym21a-frames-ex.tag" (res-tag r-ex))
+                    (emit-anim-frame "gif.asym21a-ex-f0" r-ex 0)))
+                (let* ((cntp2 (lambda ((acc i64) (fr gd/GifFrame)) -> i64
+                    (fx+ (fx* acc 31) (fnv-of (img/image-bytes (gd/gifframe-image fr))))))
+                    (r-f2 (gd/gif-decode-fold-ex g-asym opts-s 0 cntp2)))
+                  (progn
+                    (emit "gif.asym21a-fold-ex.tag" (res-tag r-f2))
+                    (let ((pp (match r-f2 ((res/Ok x) x) ((res/Err _) (cons 0 -9)))))
+                      (emit-i "gif.asym21a-fold-ex.count" (car pp))
+                      (emit-i "gif.asym21a-fold-ex.loop" (cdr pp))
+                      (emit-i "gif.asym21a-fold-ex.hash" (car pp)))))
+                (emit-img "gif.retained-bytes-at" (gd/gif-decode-opts g-asym (ic/codec-limits 21 7 147 588 100000 10 100000)))
+                (emit-err "gif.retained-bytes-over" (gd/gif-decode-opts g-asym (ic/codec-limits 21 7 147 587 100000 10 100000)))
+                (emit-img "gif.blocks-at" (gd/gif-decode-opts g-asym (ic/codec-limits 21 7 147 33554432 100000 10 100)))
+                (emit-err "gif.blocks-over" (gd/gif-decode-opts g-asym (ic/codec-limits 21 7 147 33554432 100000 10 0)))))
+            ;; M1 second picture: same indices with global palette only.
+            (let ((g-asym2 (gif-anim 21 7 2
+                (list (gif-frame 3 1 17 5 64 "" 2
+                    (lzw-blocks-of (tile-idxs-17x5) 2) (gce-of 0 300 1)))
+                (loop-ext-of 772))))
+              (emit-img "gif.asym21b" (gd/gif-decode g-asym2)))
+            ;; M2 disposal chain on 21x7 with sub-rectangles.
+            (let* ((fr0 (gif-frame 3 1 17 5 0 "" 2
+                (lzw-blocks-of (uni-tile 1 17 5 0 nil) 2) (gce-of 2 0 -1)))
+                (fr1 (gif-frame 5 2 10 3 0 "" 2
+                (lzw-blocks-of (uni-tile 0 10 3 0 nil) 2) (gce-of 3 0 -1)))
+                (fr2 (gif-frame 3 1 2 2 0 "" 2
+                (lzw-blocks-of (list 3 3 3 3) 2) (gce-of 0 0 3)))
+                (g-disp (gif-anim 21 7 2 (list fr0 fr1 fr2) "")))
+              (progn
+                (let ((r-disp (gd/gif-decode-frames g-disp)))
+                  (progn
+                    (emit "gif.disp-sub.tag" (res-tag r-disp))
+                    (emit-anim-frame "gif.disp-sub-f1" r-disp 1)
+                    (emit-anim-frame "gif.disp-sub-f2" r-disp 2)))))
+            ;; M3 single-rule refusals and transparent-index edge cases.
+            (emit-err "gif.pal-oob-vec" (gd/gif-decode (mk-gif-one 21 1 0 0 21 1 0 8 (lzw-blocks-u8 (u8-vec-from-list (list 0 1 4 2 3 0 1 0 1 2 3 0 1 2 3 0 1 2 3 0 1)) 8) "")))
+            (emit-err "gif.pal-oob-tail" (gd/gif-decode (mk-gif-one 22 1 0 0 22 1 0 8 (lzw-blocks-u8 (u8-vec-from-list (list 0 1 2 3 0 1 2 3 0 1 2 3 0 1 2 3 0 1 2 3 0 4)) 8) "")))
+            (emit-err "gif.err-gct-short" (gd/gif-decode (cat "GIF89a" (u16le 2) (u16le 2) (u8 129) (u8 0) (u8 0) (sub (gct4) 0 11))))
+            (emit-img "gif.trans-oob-eq" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 8 (lzw-blocks-u8 (u8-vec-from-list (list 0 200 1 2)) 8) (gce-of 0 0 200))))
+            (emit-err "gif.trans-oob-bad" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 8 (lzw-blocks-u8 (u8-vec-from-list (list 0 4 1 2)) 8) (gce-of 0 0 200))))
+            (emit-err "gif.err-lct-cut-exact" (gd/gif-decode (cat (gif-header-bg "GIF89a" 2 2 0 (gct4)) (u8 44) (u16le 0) (u16le 0) (u16le 2) (u16le 2) (u8 129) (lct-distinct))))
+            (emit-err "gif.err-lct-cut-short" (gd/gif-decode (cat (gif-header-bg "GIF89a" 2 2 0 (gct4)) (u8 44) (u16le 0) (u16le 0) (u16le 2) (u16le 2) (u8 129) (sub (lct-distinct) 0 11))))
+            (emit-err "gif.err-gce-term" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 2 (lzw-blocks-of (list 0 1 2 3) 2) (cat (u8 33) (u8 249) (u8 4) (u8 0) (u16le 0) (u8 0) (u8 1)))))
+            (emit-img "gif.nopal-trans" (gd/gif-decode (cat "GIF89a" (u16le 2) (u16le 2) (u8 0) (u8 0) (u8 0) (gce-of 0 0 1) (u8 44) (u16le 0) (u16le 0) (u16le 2) (u16le 2) (u8 0) (u8 2) (lzw-blocks-of (list 1 1 1 1) 2) (u8 59))))
+            ;; M7 genuine valid LZW streams.
+            (emit-img "gif.lzw-kwkwk-ok" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 2 (cat (u8 2) (u8 132) (u8 81) (u8 0)) "")))
+            (emit-img "gif.lzw-midclear" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 2 (cat (u8 3) (u8 68) (u8 168) (u8 21) (u8 0)) "")))
+            (emit-img "gif.lzw-width-growth" (gd/gif-decode (gif1 21 7 0 0 21 7 0 2 (big-idxs-21x7) "")))
+            (emit-img-digest "gif.lzw-full" (gd/gif-decode (gif-full)))
+            ;; Every error arm prints a clean line; covering missing arms here.
+            (emit-err "gif.err-too-few" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 2 (cat (u8 2) (u8 68) (u8 1) (u8 0)) "")))
+            (emit-err "gif.err-missing-end" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 2 (cat (u8 1) (u8 4) (u8 0)) "")))
+            (emit-err "gif.err-trunc-ext" (gd/gif-decode (cat (gif-header-bg "GIF89a" 2 2 0 (gct4)) (u8 33))))
+            (emit-err "gif.err-no-images" (gd/gif-decode (cat (gif-header-bg "GIF89a" 2 2 0 (gct4)) (u8 59))))
+            (emit-err-a "gif.err-missing-trailer" (gd/gif-decode-frames (sub (gif1 2 2 0 0 2 2 0 2 (list 0 1 2 3) "") 0 (fx- (len (gif1 2 2 0 0 2 2 0 2 (list 0 1 2 3) "")) 1))))
+            (emit-err "gif.err-too-many" (gd/gif-decode (mk-gif-one 2 2 0 0 2 2 0 2 (cat (u8 2) (u8 132) (u8 95) (u8 0)) "")))
+            (emit-err "gif.err-trunc-ext2" (gd/gif-decode (cat (gif-header-bg "GIF89a" 2 2 0 (gct4)) (u8 33) (u8 255) (u8 11) "NETSCAPE2.0" (u8 3) (u8 1) (u16le 5) (u8 1))))
+            (emit-err "gif.err-trunc-image" (gd/gif-decode (cat (gif-header-bg "GIF89a" 2 2 0 (gct4)) (u8 44) (u16le 0))))
+            (print "complete")
+            0)))))))

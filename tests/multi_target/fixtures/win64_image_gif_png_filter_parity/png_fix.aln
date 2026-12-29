@@ -1,0 +1,351 @@
+;;; PNG unfiltering parity probe for image_mods.png_filter.
+;;; Prints LABEL=VALUE lines for every PNG case and ends with complete.
+(import result :as res)
+(import str :as s)
+(import png_filter :as pf)
+
+;; Byte list to string.
+(def- str-of-list ((xs (list i64)) (acc str)) -> str
+  (if (null xs)
+    acc
+    (str-of-list (cdr xs) (cat acc (bytes-byte (car xs))))))
+
+;; u8-vec from byte list.
+(def- vec-of-list ((xs (list i64)) (i i64) (acc !u8-vec)) -> !u8-vec
+  (if (null xs)
+    acc
+    (vec-of-list (cdr xs) (fx+ i 1) (u8-vec-set acc i (car xs)))))
+
+;; Hex, FNV-1a 32 and CRC-32 of pixel bytes.
+(def- hex-of ((v u8-vec)) -> str (s/bytes-to-hex (bytes-from-tvec v 0 (u8-vec-len v))))
+
+(def- fnv-loop ((v u8-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n)
+    h
+    (fnv-loop v (fx+ i 1) n (fxand (fx* (fxxor h (u8-vec-ref v i)) 16777619) 4294967295))))
+
+(def- fnv-of ((v u8-vec)) -> i64 (fnv-loop v 0 (u8-vec-len v) 2166136261))
+
+(def- crc-byte ((crc i64) (bit i64)) -> i64
+  (if (fx>= bit 8)
+    crc
+    (crc-byte (if (fx= (fxand crc 1) 0) (fxshr crc 1) (fxxor (fxshr crc 1) 3988292384)) (fx+ bit 1))))
+
+(def- crc-loop ((v u8-vec) (i i64) (n i64) (crc i64)) -> i64
+  (if (fx>= i n)
+    (fxxor crc 4294967295)
+    (crc-loop v (fx+ i 1) n (crc-byte (fxxor crc (u8-vec-ref v i)) 0))))
+
+(def- crc-of ((v u8-vec)) -> i64 (crc-loop v 0 (u8-vec-len v) 4294967295))
+
+(def- emit ((label str) (value str)) -> nil !io (print (cat label "=" value)))
+(def- emit-i ((label str) (v i64)) -> nil !io (print (cat label "=" (str v))))
+
+(def (res-tag a) ((r (res/Result a str))) -> str
+  (match r ((res/Ok _) "OK") ((res/Err _) "ERR")))
+
+(def (res-err a) ((r (res/Result a str))) -> str
+  (match r ((res/Ok _) "OK") ((res/Err e) e)))
+
+;; Unwrap an Ok after an err-p check (see lib ok-get; caller must have checked).
+(def- (ok-of a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err _) (ok-of r))))
+
+;; Flat bytes of a storage tuple, or empty on Err.
+(def- flat-of ((r (res/Result (tuple u8-vec (vec u8-vec) i64) str))) -> u8-vec
+  (if (res/err-p r) (u8-vec-make 0 0) (vec-ref (ok-of r) 0)))
+
+;; Strips count of a storage tuple.
+(def- strips-of ((r (res/Result (tuple u8-vec (vec u8-vec) i64) str))) -> i64
+  (if (res/err-p r) -1 (vec-len (vec-ref (ok-of r) 1))))
+
+;; Strip rows of a storage tuple.
+(def- strip-rows-of ((r (res/Result (tuple u8-vec (vec u8-vec) i64) str))) -> i64
+  (if (res/err-p r) -1 (vec-ref (ok-of r) 2)))
+
+;; Emit storage success record.
+(def- emit-st ((label str) (r (res/Result (tuple u8-vec (vec u8-vec) i64) str))) -> nil !io
+  (let ((b (flat-of r)))
+    (progn
+      (emit (cat label ".tag") (res-tag r))
+      (emit (cat label ".err") (res-err r))
+      (emit (cat label ".hex") (hex-of b))
+      (emit (cat label ".fnv") (str (fnv-of b)))
+      (emit (cat label ".crc") (str (crc-of b)))
+      (emit (cat label ".len") (str (u8-vec-len b)))
+      (emit (cat label ".strips") (str (strips-of r)))
+      (emit (cat label ".rows") (str (strip-rows-of r))))))
+
+;; Emit u8-vec success record.
+(def- emit-u8 ((label str) (r (res/Result u8-vec str))) -> nil !io
+  (let ((b (if (res/err-p r) (u8-vec-make 0 0) (ok-of r))))
+    (progn
+      (emit (cat label ".tag") (res-tag r))
+      (emit (cat label ".err") (res-err r))
+      (emit (cat label ".hex") (hex-of b))
+      (emit (cat label ".fnv") (str (fnv-of b)))
+      (emit (cat label ".crc") (str (crc-of b)))
+      (emit (cat label ".len") (str (u8-vec-len b))))))
+
+;; Digest-only record for large 21x7 cases; hex would make rows huge.
+(def- emit-u8-digest ((label str) (r (res/Result u8-vec str))) -> nil !io
+  (let ((b (if (res/err-p r) (u8-vec-make 0 0) (ok-of r))))
+    (progn
+      (emit (cat label ".tag") (res-tag r))
+      (emit (cat label ".err") (res-err r))
+      (emit (cat label ".fnv") (str (fnv-of b)))
+      (emit (cat label ".crc") (str (crc-of b)))
+      (emit (cat label ".len") (str (u8-vec-len b))))))
+
+;; Quadratic pixel value exercising mixed Sub/Up/Average/Paeth across 21x7.
+(def- png-byte ((bpp i64) (y i64) (x i64) (ch i64)) -> i64
+  (let ((base (fxmod (fx+ (fx+ (fx+ (fx* (fx* x x) 17) (fx* (fx* y y) 31)) (fx* (fx* x y) 13)) (fx* ch 29)) 256)))
+    (if (or (fx= bpp 6) (fx= bpp 8))
+        (if (fx= (fxand ch 1) 0) base (fxxor base 90))
+        base)))
+
+;; Unfiltered byte at row y and byte offset i.
+(def- png-unf ((bpp i64) (y i64) (i i64)) -> i64
+  (png-byte bpp y (fx/ i bpp) (fxmod i bpp)))
+
+;; Filter for row y: first row is Sub, later rows mix Up Avg Paeth.
+(def- png-row-filter ((y i64)) -> i64
+  (cond ((fx= y 0) 1) ((fx= y 1) 2) ((fx= y 2) 3) ((fx= y 3) 4) ((fx= y 4) 1) ((fx= y 5) 4) (t 3)))
+
+;; Predictor for byte i of row y.
+(def- png-pred ((bpp i64) (y i64) (i i64)) -> i64
+  (let* ((ft (png-row-filter y))
+         (a (if (fx>= i bpp) (png-unf bpp y (fx- i bpp)) 0))
+         (b (if (fx> y 0) (png-unf bpp (fx- y 1) i) 0))
+         (c (if (and (fx> y 0) (fx>= i bpp)) (png-unf bpp (fx- y 1) (fx- i bpp)) 0)))
+    (cond ((fx= ft 1) a) ((fx= ft 2) b) ((fx= ft 3) (fxshr (fx+ a b) 1)) ((fx= ft 4) (paeth-quad a b c)) (t 0))))
+
+;; Branchless Paeth matching png_geom.
+(def- paeth-quad ((a i64) (b i64) (c i64)) -> i64
+  (let* ((d (fx- a b)) (dm (fxand d (fxshr d 60))) (lo (fx+ b dm)) (hi (fx- a dm))
+         (t3 (fx- (fx* c 3) (fx+ a b))) (mlo (fxshr (fx- (fx- t3 lo) 1) 60))
+         (mhi (fxshr (fx- (fx- hi t3) 1) 60)) (r1 (fx+ c (fxand (fx- lo c) mhi))))
+    (fx+ r1 (fxand (fx- hi r1) mlo))))
+
+;; Filtered byte for row y and offset i.
+(def- png-filt-byte ((bpp i64) (y i64) (i i64)) -> i64
+  (fxand (fx- (png-unf bpp y i) (png-pred bpp y i)) 255))
+
+;; Fill one filtered row.
+(def- fill-png-row ((raw !u8-vec) (bpp i64) (y i64) (i i64) (rb i64)) -> !u8-vec
+  (if (fx>= i rb) raw
+    (fill-png-row (u8-vec-set raw (fx+ (fx+ (fx* y (fx+ rb 1)) 1) i) (png-filt-byte bpp y i)) bpp y (fx+ i 1) rb)))
+
+;; Fill all 7 rows.
+(def- fill-png-all ((raw !u8-vec) (bpp i64) (y i64) (rb i64)) -> !u8-vec
+  (if (fx>= y 7) raw
+    (fill-png-all (fill-png-row (u8-vec-set raw (fx* y (fx+ rb 1)) (png-row-filter y)) bpp y 0 rb) bpp (fx+ y 1) rb)))
+
+;; 21x7 raw scanlines for one pixel size.
+(def- png-21x7-raw ((bpp i64)) -> u8-vec
+  (let ((rb (fx* 21 bpp)))
+    (fill-png-all (u8-vec-make (fx* 7 (fx+ rb 1)) 0) bpp 0 rb)))
+
+
+;; 32 KiB pages for a flat raw buffer (list split at 32768).
+(def- pages-of ((raw str)) -> (vec u8-vec)
+  (let* ((n (len raw))
+         (npages (fxshr (fx+ n 32767) 15))
+         (last-len (fx- n (fxshl (fx- npages 1) 15))))
+    (pages-loop raw 0 npages last-len (list))))
+
+(def- pages-loop ((raw str) (pos i64) (npages i64) (last-len i64) (acc (list u8-vec))) -> (vec u8-vec)
+  (if (fx>= pos npages)
+    (apply vec (reverse acc))
+    (let* ((k (if (fx= pos (fx- npages 1)) last-len 32768))
+           (pg (u8-vec-copy-str (u8-vec-make k 0) 0 (sub raw pos (fx+ pos k)))))
+      (pages-loop raw (fx+ pos 1) npages last-len (cons pg acc)))))
+
+;; Freeze an affine u8-vec into an immutable one.
+(def- freeze-u8 ((v !u8-vec)) -> u8-vec v)
+
+;; String of n zero bytes.
+(def- zero-str-loop ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (zero-str-loop (fx- n 1) (strbuf-push-byte! sb 0))))
+
+(def- zero-str-of ((n i64)) -> str (zero-str-loop n (strbuf-new n)))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (let* ((e0 (u8-vec-make 0 0))
+         (plte4 (vec-of-list (list 255 0 0 0 255 0 0 0 255 255 255 255) 0 (u8-vec-make 12 0))))
+    (progn
+      ;; PngSpec accessors on a palette spec.
+      (let ((sp-acc (pf/make-pngspec 3 4 8 3 1 4 8 'rgba plte4 4 t (u8-vec-make 4 255) 11 12 13)))
+        (progn
+          (emit-i "png.spec.w" (pf/pngspec-w sp-acc))
+          (emit-i "png.spec.h" (pf/pngspec-h sp-acc))
+          (emit-i "png.spec.bd" (pf/pngspec-bit-depth sp-acc))
+          (emit-i "png.spec.ct" (pf/pngspec-color-type sp-acc))
+          (emit-i "png.spec.im" (pf/pngspec-interlace sp-acc))
+          (emit-i "png.spec.och" (pf/pngspec-out-ch sp-acc))
+          (emit-i "png.spec.plte-len" (u8-vec-len (pf/pngspec-plte sp-acc)))
+          (emit-i "png.spec.plte-n" (pf/pngspec-plte-n sp-acc))
+          (emit-i "png.spec.has-trns" (if (pf/pngspec-has-trns sp-acc) 1 0))
+          (emit-i "png.spec.trns-len" (u8-vec-len (pf/pngspec-trns-alpha sp-acc)))
+          (emit-i "png.spec.trns-r" (pf/pngspec-trns-r sp-acc))
+          (emit-i "png.spec.trns-g" (pf/pngspec-trns-g sp-acc))
+          (emit-i "png.spec.trns-b" (pf/pngspec-trns-b sp-acc))))
+      ;; png-expected-bytes for all 15 valid ct/bd pairs at 2x3 (unequal).
+      (emit-i "png.exp.gray1" (pf/png-expected-bytes 2 3 0 1 0))
+      (emit-i "png.exp.gray2" (pf/png-expected-bytes 2 3 0 2 0))
+      (emit-i "png.exp.gray4" (pf/png-expected-bytes 2 3 0 4 0))
+      (emit-i "png.exp.gray8" (pf/png-expected-bytes 2 3 0 8 0))
+      (emit-i "png.exp.gray16" (pf/png-expected-bytes 2 3 0 16 0))
+      (emit-i "png.exp.pal1" (pf/png-expected-bytes 2 3 3 1 0))
+      (emit-i "png.exp.pal2" (pf/png-expected-bytes 2 3 3 2 0))
+      (emit-i "png.exp.pal4" (pf/png-expected-bytes 2 3 3 4 0))
+      (emit-i "png.exp.pal8" (pf/png-expected-bytes 2 3 3 8 0))
+      (emit-i "png.exp.rgb8" (pf/png-expected-bytes 2 3 2 8 0))
+      (emit-i "png.exp.rgb16" (pf/png-expected-bytes 2 3 2 16 0))
+      (emit-i "png.exp.ga8" (pf/png-expected-bytes 3 2 4 8 0))
+      (emit-i "png.exp.ga16" (pf/png-expected-bytes 3 2 4 16 0))
+      (emit-i "png.exp.rgba8" (pf/png-expected-bytes 3 2 6 8 0))
+      (emit-i "png.exp.rgba16" (pf/png-expected-bytes 3 2 6 16 0))
+      (emit-i "png.exp.gray8-a7" (pf/png-expected-bytes 2 3 0 8 1))
+      (emit-i "png.exp.rgb8-a7" (pf/png-expected-bytes 5 3 2 8 1))
+      ;; Invalid geometry and the 2 GiB cap (last accepted / first refused).
+      (emit-i "png.exp.w0" (pf/png-expected-bytes 0 1 0 8 0))
+      (emit-i "png.exp.h0" (pf/png-expected-bytes 1 0 0 8 0))
+      (emit-i "png.exp.w-neg" (pf/png-expected-bytes -1 1 0 8 0))
+      (emit-i "png.exp.ct1" (pf/png-expected-bytes 1 1 1 8 0))
+      (emit-i "png.exp.ct5" (pf/png-expected-bytes 1 1 5 8 0))
+      (emit-i "png.exp.bd0" (pf/png-expected-bytes 1 1 0 0 0))
+      (emit-i "png.exp.bd3" (pf/png-expected-bytes 1 1 0 3 0))
+      (emit-i "png.exp.im2" (pf/png-expected-bytes 1 1 0 8 2))
+      (emit-i "png.exp.im-neg" (pf/png-expected-bytes 1 1 0 8 -1))
+      (emit-i "png.exp.cap-ok" (pf/png-expected-bytes 1 1073741824 0 8 0))
+      (emit-i "png.exp.cap-over" (pf/png-expected-bytes 1 1073741825 0 8 0))
+      (emit-i "png.exp.cap-ok-u" (pf/png-expected-bytes 2 715827882 0 8 0))
+      (emit-i "png.exp.cap-over-u" (pf/png-expected-bytes 2 715827883 0 8 0))
+      ;; Self-check.
+      (emit "png.selftest" (res-err (pf/png-filter-check-selftest)))
+      ;; build-pal8-tab with and without alpha.
+      (let ((tab (pf/build-pal8-tab plte4 (u8-vec-make 4 255) nil 4))
+            (tab-a (pf/build-pal8-tab plte4 (vec-of-list (list 255 128 0 64) 0 (u8-vec-make 4 0)) t 4)))
+        (progn
+          (emit "png.pal8tab.len" (str (u8-vec-len tab)))
+          (emit "png.pal8tab.fnv" (str (fnv-of tab)))
+          (emit "png.pal8tab.crc" (str (crc-of tab)))
+          (emit "png.pal8tab-a.len" (str (u8-vec-len tab-a)))
+          (emit "png.pal8tab-a.fnv" (str (fnv-of tab-a)))
+          (emit "png.pal8tab-a.crc" (str (crc-of tab-a)))))
+      ;; Flat decodes with every filter type (unequal 3x2 vs 2x3 where applicable).
+      (emit-st "png.gray8-f0" (pf/png-decode-pixels-str (pf/make-pngspec 3 2 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (str-of-list (list 0 10 20 30 0 40 50 60) "")))
+      (emit-st "png.gray8-f1" (pf/png-decode-pixels-str (pf/make-pngspec 2 3 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (str-of-list (list 1 10 10 1 10 10 1 10 10) "")))
+      (emit-st "png.gray8-f2" (pf/png-decode-pixels-str (pf/make-pngspec 2 2 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (str-of-list (list 2 10 20 2 3 5) "")))
+      (emit-st "png.rgb8-f0" (pf/png-decode-pixels-str (pf/make-pngspec 2 2 8 2 0 3 8 'rgb e0 0 nil e0 0 0 0) (str-of-list (list 0 10 20 30 40 50 60 0 70 80 90 100 110 120) "")))
+      (emit-st "png.rgb8-f1" (pf/png-decode-pixels-str (pf/make-pngspec 2 1 8 2 0 3 8 'rgb e0 0 nil e0 0 0 0) (str-of-list (list 1 10 20 30 30 30 30) "")))
+      (emit-st "png.rgb8-f3" (pf/png-decode-pixels-str (pf/make-pngspec 2 1 8 2 0 3 8 'rgb e0 0 nil e0 0 0 0) (str-of-list (list 3 10 20 30 35 40 45) "")))
+      (emit-st "png.rgb8-f4" (pf/png-decode-pixels-str (pf/make-pngspec 2 2 8 2 0 3 8 'rgb e0 0 nil e0 0 0 0) (str-of-list (list 4 10 20 30 30 30 30 4 60 60 60 30 30 30) "")))
+      ;; M5: first-row Up (2), Average (3), Paeth (4) on gray8 plus explicit Paeth tie (a=4, b=13, c=10 -> a=4).
+      (emit-st "png.gray8-row0-up" (pf/png-decode-pixels-str (pf/make-pngspec 3 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (str-of-list (list 2 17 41 99) "")))
+      (emit-st "png.gray8-row0-avg" (pf/png-decode-pixels-str (pf/make-pngspec 3 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (str-of-list (list 3 18 20 50) "")))
+      (emit-st "png.gray8-row0-paeth" (pf/png-decode-pixels-str (pf/make-pngspec 3 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (str-of-list (list 4 18 20 50) "")))
+      (emit-st "png.gray8-paeth-tie" (pf/png-decode-pixels-str (pf/make-pngspec 2 2 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (str-of-list (list 0 10 13 4 250 7) "")))
+      ;; Palette, sub-byte, and 16-bit colors.
+      (emit-st "png.pal8" (pf/png-decode-pixels-str (pf/make-pngspec 3 2 8 3 0 3 8 'rgb plte4 4 nil e0 0 0 0) (str-of-list (list 0 0 1 2 0 3 2 1) "")))
+      (emit-st "png.pal8-trns" (pf/png-decode-pixels-str (pf/make-pngspec 3 2 8 3 0 4 8 'rgba plte4 4 t (vec-of-list (list 255 128 0 64) 0 (u8-vec-make 4 0)) 0 0 0) (str-of-list (list 0 0 1 2 0 3 2 1) "")))
+      (emit-st "png.pal4" (pf/png-decode-pixels-str (pf/make-pngspec 2 1 4 3 0 3 8 'rgb plte4 4 nil e0 0 0 0) (str-of-list (list 0 18) "")))
+      (emit-st "png.gray1" (pf/png-decode-pixels-str (pf/make-pngspec 4 1 1 0 0 1 8 'gray e0 0 nil e0 0 0 0) (str-of-list (list 0 160) "")))
+      (emit-st "png.gray2" (pf/png-decode-pixels-str (pf/make-pngspec 2 1 2 0 0 1 8 'gray e0 0 nil e0 0 0 0) (str-of-list (list 0 96) "")))
+      (emit-st "png.gray16" (pf/png-decode-pixels-str (pf/make-pngspec 2 1 16 0 0 1 16 'gray e0 0 nil e0 0 0 0) (str-of-list (list 0 18 52 171 205) "")))
+      (emit-st "png.rgb16" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 16 2 0 3 16 'rgb e0 0 nil e0 0 0 0) (str-of-list (list 0 18 52 86 120 154 188) "")))
+      (emit-st "png.ga8" (pf/png-decode-pixels-str (pf/make-pngspec 2 1 8 4 0 2 8 'gray-alpha e0 0 nil e0 0 0 0) (str-of-list (list 0 10 255 20 128) "")))
+      (emit-st "png.rgba8" (pf/png-decode-pixels-str (pf/make-pngspec 2 1 8 6 0 4 8 'rgba e0 0 nil e0 0 0 0) (str-of-list (list 0 10 20 30 255 40 50 60 128) "")))
+      ;; tRNS expansion (key match transparent, non-match opaque).
+      (emit-st "png.gray-trns" (pf/png-decode-pixels-str (pf/make-pngspec 2 1 8 0 0 2 8 'gray-alpha e0 0 t e0 20 0 0) (str-of-list (list 0 20 30) "")))
+      (emit-st "png.gray-trns-max" (pf/png-decode-pixels-str (pf/make-pngspec 2 1 8 0 0 2 8 'gray-alpha e0 0 t e0 65535 0 0) (str-of-list (list 0 10 20) "")))
+      (emit-st "png.rgb-trns" (pf/png-decode-pixels-str (pf/make-pngspec 2 1 8 2 0 4 8 'rgba e0 0 t e0 10 20 30) (str-of-list (list 0 10 20 30 40 50 60) "")))
+      ;; Adam7 5x3 RGB8 with unequal passes (pass 2 empty).
+      (emit-st "png.a7-5x3" (pf/png-decode-pixels-str (pf/make-pngspec 5 3 8 2 1 3 8 'rgb e0 0 nil e0 0 0 0) (str-of-list (list 0 0 0 100 0 40 4 104 0 20 2 102 0 2 100 102 22 102 104 42 104 106 0 10 1 101 30 3 103 0 12 101 103 32 103 105 0 1 50 101 11 51 102 21 52 103 31 53 104 41 54 105) "")))
+      ;; u8-vec and paged entries on the same bytes.
+      (let ((sp-u (pf/make-pngspec 2 1 8 2 0 3 8 'rgb e0 0 nil e0 0 0 0))
+            (raw-u (vec-of-list (list 0 10 20 30 40 50 60) 0 (u8-vec-make 7 0))))
+        (progn
+          (emit-st "png.rgb8-u8" (pf/png-decode-pixels-u8 sp-u raw-u 7))
+          (emit-st "png.rgb8-paged" (pf/png-decode-pixels sp-u (vec (vec-of-list (list 0 10 20 30 40 50 60) 0 (u8-vec-make 7 0)))))
+          (emit-st "png.rgb8-paged-with" (pf/png-decode-pixels-with sp-u (vec (vec-of-list (list 0 10 20 30 40 50 60) 0 (u8-vec-make 7 0))) 1000000 1000000))))
+      ;; Strip routing just below and at the flat total.
+      (let ((sp-strip (pf/make-pngspec 2 1 8 2 0 3 8 'rgb e0 0 nil e0 0 0 0))
+            (raw-strip (str-of-list (list 0 10 20 30 40 50 60) "")))
+        (progn
+          (emit-st "png.strip-flat" (pf/png-decode-pixels-with sp-strip (pages-of raw-strip) 6 120))
+          (emit-st "png.strip-chunk" (pf/png-decode-pixels-with sp-strip (pages-of raw-strip) 5 120))))
+      ;; Direct entries (flat non-interlaced 8-bit, bpp 3 and 4; raw includes filter bytes).
+      (emit-u8 "png.direct-u8-rgb" (pf/png-decode-direct-u8 (vec-of-list (list 0 10 20 30 40 50 60) 0 (u8-vec-make 7 0)) 7 2 1 3))
+      (emit-u8 "png.direct-u8-rgba" (pf/png-decode-direct-u8 (vec-of-list (list 0 10 20 30 255) 0 (u8-vec-make 5 0)) 5 1 1 4))
+      (emit-u8 "png.direct-str-rgb" (pf/png-decode-direct-str (str-of-list (list 0 10 20 30 40 50 60) "") 2 1 3))
+      (emit-u8 "png.direct-str-rgba" (pf/png-decode-direct-str (str-of-list (list 0 10 20 30 255) "") 1 1 4))
+      ;; Direct refusals: bad bpp (0, 5) and short raw (u8 and str, 1 byte short of 2x1 RGB).
+      (emit-u8 "png.direct-bpp0" (pf/png-decode-direct-u8 (vec-of-list (list 0) 0 (u8-vec-make 1 0)) 1 1 1 0))
+      (emit-u8 "png.direct-bpp5" (pf/png-decode-direct-u8 (vec-of-list (list 0 10 20 30 0 0) 0 (u8-vec-make 6 0)) 6 1 1 5))
+      (emit-u8 "png.direct-u8-short" (pf/png-decode-direct-u8 (vec-of-list (list 0 10 20 30 40 50) 0 (u8-vec-make 6 0)) 6 2 1 3))
+      (emit-u8 "png.direct-str-short" (pf/png-decode-direct-str (str-of-list (list 0 10 20 30 40 50) "") 2 1 3))
+      ;; Refusals: refusal paths (err-pal-idx has an accepted twin beside it; err-pal-n257 passes pal-n=257 with an empty palette vec so both count and byte-length rules fail and the count rule answers first).
+      (emit-st "png.err-w0" (pf/png-decode-pixels-str (pf/make-pngspec 0 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) ""))
+      (emit-st "png.err-h0" (pf/png-decode-pixels-str (pf/make-pngspec 1 0 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) ""))
+      (emit-st "png.err-ctbd" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 1 0 1 8 'gray e0 0 nil e0 0 0 0) ""))
+      (emit-st "png.err-im2" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 0 2 1 8 'gray e0 0 nil e0 0 0 0) ""))
+      (emit-st "png.err-och" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 0 0 3 8 'gray e0 0 nil e0 0 0 0) ""))
+      (emit-st "png.err-depth" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 0 0 1 16 'gray e0 0 nil e0 0 0 0) ""))
+      (emit-st "png.err-cs" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 0 0 1 8 'rgb e0 0 nil e0 0 0 0) ""))
+      (emit-st "png.err-trns-alpha-ct" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 6 0 4 8 'rgba e0 0 t e0 0 0 0) ""))
+      (emit-st "png.err-pal-n0" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 3 0 3 8 'rgb e0 0 nil e0 0 0 0) ""))
+      (emit-st "png.err-pal-n257" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 3 0 3 8 'rgb (u8-vec-make 0 0) 257 nil e0 0 0 0) ""))
+      (emit-st "png.err-pal-bytes" (pf/png-decode-pixels-str (pf/make-pngspec 2 1 8 3 0 3 8 'rgb (u8-vec-make 11 0) 4 nil e0 0 0 0) ""))
+      (emit-st "png.err-pal-alpha" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 3 0 4 8 'rgba plte4 4 t (u8-vec-make 2 255) 0 0 0) ""))
+      (emit-st "png.err-key-neg" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 0 0 2 8 'gray-alpha e0 0 t e0 -1 0 0) ""))
+      (emit-st "png.err-key-hi" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 0 0 2 8 'gray-alpha e0 0 t e0 65536 0 0) ""))
+      (emit-st "png.err-rgb-key" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 2 0 4 8 'rgba e0 0 t e0 10 20 65536) ""))
+      (emit-st "png.err-w-ceil" (pf/png-decode-pixels-str (pf/make-pngspec 1048577 1 1 0 0 1 8 'gray e0 0 nil e0 0 0 0) ""))
+      (emit-st "png.err-thresh-neg" (pf/png-decode-pixels-with (pf/make-pngspec 1 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (vec) -1 9))
+      (emit-st "png.err-thresh-hi" (pf/png-decode-pixels-with (pf/make-pngspec 1 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (vec) 268435457 9))
+      (emit-st "png.err-chunk0" (pf/png-decode-pixels-with (pf/make-pngspec 1 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (vec) 26 0))
+      (emit-st "png.err-pages" (pf/png-decode-pixels (pf/make-pngspec 1 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (vec)))
+      (emit-st "png.err-raw-short" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) ""))
+      (emit-st "png.err-raw-long" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (str-of-list (list 0 10 20) "")))
+      (emit-st "png.err-rawlen-hi" (pf/png-decode-pixels-u8 (pf/make-pngspec 1 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (u8-vec-make 99 0) 99))
+      (emit-st "png.err-filter5" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (str-of-list (list 5 10) "")))
+      (emit-st "png.err-pal-idx" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 3 0 3 8 'rgb plte4 4 nil e0 0 0 0) (str-of-list (list 0 4) "")))
+      (emit-st "png.err-pal-idx-ok" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 3 0 3 8 'rgb plte4 4 nil e0 0 0 0) (str-of-list (list 0 3) "")))
+      ;; R2 M4 single-rule refusals.
+      (emit-st "png.err-r-key-r" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 2 0 4 8 'rgba e0 0 t e0 65536 20 30) ""))
+      (emit-st "png.err-r-key-g" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 2 0 4 8 'rgba e0 0 t e0 10 65536 30) ""))
+      (emit-st "png.err-h-ceil" (pf/png-decode-pixels-str (pf/make-pngspec 1 1048577 1 0 0 1 8 'gray e0 0 nil e0 0 0 0) ""))
+      (emit-st "png.err-pixels-ceil" (pf/png-decode-pixels-str (pf/make-pngspec 1048576 1025 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) ""))
+      (emit-st "png.err-filtered-size" (pf/png-decode-pixels-str (pf/make-pngspec 1048576 1024 8 2 0 3 8 'rgb e0 0 nil e0 0 0 0) ""))
+      (emit-st "png.err-trns-ct4" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 4 0 2 8 'gray-alpha e0 0 t e0 0 0 0) ""))
+      (emit-st "png.err-filter5-paged" (pf/png-decode-pixels (pf/make-pngspec 1 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (vec (vec-of-list (list 5 10) 0 (u8-vec-make 2 0)))))
+      (emit-st "png.err-filter5-a7" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 0 1 1 8 'gray e0 0 nil e0 0 0 0) (str-of-list (list 5 10) "")))
+      (emit-st "png.err-page-len" (pf/png-decode-pixels (pf/make-pngspec 1 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (vec (u8-vec-make 1 0))))
+      (emit-st "png.err-chunktarget-hi" (pf/png-decode-pixels-with (pf/make-pngspec 1 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (vec (u8-vec-make 2 0)) 26 268435457))
+      (emit-st "png.err-pal-idx-bd1" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 1 3 0 3 8 'rgb (vec-of-list (list 0 0 0) 0 (u8-vec-make 3 0)) 1 nil e0 0 0 0) (str-of-list (list 0 128) "")))
+      (emit-st "png.err-pal-idx-bd2" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 2 3 0 3 8 'rgb (vec-of-list (list 0 0 0) 0 (u8-vec-make 3 0)) 1 nil e0 0 0 0) (str-of-list (list 0 64) "")))
+      (emit-st "png.err-pal-idx-bd4" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 4 3 0 3 8 'rgb (vec-of-list (list 0 0 0) 0 (u8-vec-make 3 0)) 1 nil e0 0 0 0) (str-of-list (list 0 16) "")))
+      (emit-st "png.err-pal-idx-a7" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 3 1 3 8 'rgb plte4 4 nil e0 0 0 0) (str-of-list (list 0 4) "")))
+      (emit-st "png.err-raw-short1" (pf/png-decode-pixels-str (pf/make-pngspec 1 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (str-of-list (list 0) "")))
+      ;; R2 M5: 21x7 mixed filters for every pixel size.
+      (emit-u8-digest "png.m5-bpp1" (pf/png-decode-direct-u8 (png-21x7-raw 1) (fx* 7 (fx+ (fx* 21 1) 1)) 21 7 1))
+      (emit-u8-digest "png.m5-bpp2" (pf/png-decode-direct-u8 (png-21x7-raw 2) (fx* 7 (fx+ (fx* 21 2) 1)) 21 7 2))
+      (emit-u8-digest "png.m5-bpp3" (pf/png-decode-direct-u8 (png-21x7-raw 3) (fx* 7 (fx+ (fx* 21 3) 1)) 21 7 3))
+      (emit-u8-digest "png.m5-bpp4" (pf/png-decode-direct-u8 (png-21x7-raw 4) (fx* 7 (fx+ (fx* 21 4) 1)) 21 7 4))
+      (emit-u8-digest "png.m5-bpp6" (pf/png-decode-direct-u8 (png-21x7-raw 6) (fx* 7 (fx+ (fx* 21 6) 1)) 21 7 6))
+      (emit-u8-digest "png.m5-bpp8" (pf/png-decode-direct-u8 (png-21x7-raw 8) (fx* 7 (fx+ (fx* 21 8) 1)) 21 7 8))
+      ;; Direct string route on the same 21x7 bytes for bpp 3.
+      (emit-u8-digest "png.m5-bpp3-str" (pf/png-decode-direct-str (bytes-from-tvec (png-21x7-raw 3) 0 (fx* 7 (fx+ (fx* 21 3) 1))) 21 7 3))
+      ;; Hard ceiling last-accepted width (1 Mi pixels of zeros; digests only, no 2 MB hex).
+      (let* ((r-ceil (pf/png-decode-pixels-str (pf/make-pngspec 1048576 1 8 0 0 1 8 'gray e0 0 nil e0 0 0 0) (zero-str-of 1048577)))
+             (b-ceil (flat-of r-ceil)))
+        (progn
+          (emit "png.ceil-w-ok.tag" (res-tag r-ceil))
+          (emit "png.ceil-w-ok.err" (res-err r-ceil))
+          (emit "png.ceil-w-ok.fnv" (str (fnv-of b-ceil)))
+          (emit "png.ceil-w-ok.crc" (str (crc-of b-ceil)))
+          (emit "png.ceil-w-ok.len" (str (u8-vec-len b-ceil)))))
+      (print "complete")
+      0)))
