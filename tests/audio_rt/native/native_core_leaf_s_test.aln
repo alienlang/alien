@@ -5,10 +5,10 @@
 (import sh :as sh)
 (import str :as s)
 (import audio_rt_host_helpers :only (find-tool repo-root))
-(import native.native_core_leaf_s_host :only (compile-driver run-driver build-leaves compile-register-probe))
+(import native.native_core_leaf_s_host :only (driver-job jobs-ok run-drivers build-leaves register-job))
 (import native.native_core_leaf_s_driver_rack :only (core-driver))
 (import native.native_core_leaf_s_driver_wrapper :only (wrapper-driver))
-(import native.native_core_leaf_s_faults :only (mutants run-mutants wrapper-srcs run-wrapper c-mutants run-c-mutants
+(import native.native_core_leaf_s_faults :only (mutants run-mutants wrapper-srcs wrapper-job c-mutants run-c-mutants
     check-order))
 (import native.native_core_leaf_s_abi :only (check-abi))
 (import native.native_core_leaf_s_rack :only (rack-obj fallback-obj build-rack build-fallback check-mingw check-cases check-trace))
@@ -28,13 +28,17 @@
              (build-rack root dir tgt)
              (build-fallback cc root (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c") (fallback-obj dir))
              (check-mingw root dir)
-             (compile-register-probe cc root dir tgt)
-             (compile-driver root dir tgt "core_driver" nil (core-driver))
-             (compile-driver root dir tgt "wrap_driver" nil (wrapper-driver tgt))
-             (run-driver cc dir "native_core"
-                         (list (sh/path-join dir "core_driver.o") (sh/path-join dir "register_probe.o") (sh/path-join dir "core_host.o")) "")
-             (run-wrapper cc root dir "native_wrappers" (wrapper-srcs root "" "" (rack-obj dir)) "")
-             (run-wrapper cc root dir "native_wrappers_windows_rack" (wrapper-srcs root "" "" (fallback-obj dir)) "")
+             (jobs-ok (list (register-job cc root dir tgt)
+                            (driver-job root dir tgt "core_driver" nil (core-driver))
+                            (driver-job root dir tgt "wrap_driver" nil (wrapper-driver tgt))))
+             (run-drivers dir
+               (list (vec cc "native_core"
+                          (list (sh/path-join dir "core_driver.o") (sh/path-join dir "register_probe.o")
+                                (sh/path-join dir "core_host.o")) "")
+                     (wrapper-job cc root dir "native_wrappers" (wrapper-srcs root "" "" (rack-obj dir))
+                                  (sh/path-join dir "core_host.o") "")
+                     (wrapper-job cc root dir "native_wrappers_windows_rack"
+                                  (wrapper-srcs root "" "" (fallback-obj dir)) (sh/path-join dir "core_host.o") "")))
              (check-trace cc root dir tgt)
              (check-cases cc root dir tgt)
              (check-windows cc root dir tgt)

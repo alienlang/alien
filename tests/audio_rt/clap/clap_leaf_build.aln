@@ -3,23 +3,35 @@
 (module clap.clap_leaf_build
   (import sh :as sh)
   (import str :as s)
-  (import bridges.leaf_suite_helpers :only (cmd-ok alien-s-cmd driver-cmd c-cmd bad map-l))
-  (export ok compile-leaf compile-plugin-leaf no-und all-cases compile-driver compile-copies header-ok link-driver macro-text header-names run-driver bounds-trap-p rejected)
+  (import audio_rt_pool_helpers :only (SubJob SubRes job pool-run))
+  (import bridges.leaf_suite_helpers :only (alien-s-cmd driver-cmd c-cmd bad map-l))
+  (export jobs-ok leaf-job plugin-leaf-job driver-job copies-job header-job link-job no-und all-cases
+          macro-text header-names run-driver-result bounds-trap-p rejected-result)
 
-  ;; Run one command and report its output when it fails, since a build failure isn't a test result.
-  (def ok ((cmd (list str)) (what str)) -> bool (!io !exec)
-    (cmd-ok (cat "[FAIL] clap_leaf_s_test (" what "):\n") cmd))
+  ;; Report every failed job in submission order, and answer whether the whole stage passed.
+  (def- results-ok ((rs (list SubRes))) -> bool !io
+    (or (null rs)
+        (let* ((r (car rs))
+               (good (or (fx= (at r 1) 0)
+                         (progn (print-err (cat "[FAIL] clap_leaf_s_test (" (at r 0) "):\n" (at r 2) (at r 3))) nil))))
+          (and (results-ok (cdr rs)) good))))
+
+  ;; Run one independent stage in the bounded pool. Callers start dependent work only when this holds.
+  (def jobs-ok ((jobs (list SubJob))) -> bool (!io !fs-ro !exec !actors !try)
+    (results-ok (pool-run jobs)))
 
   ;; Compile one copy of the leaves under the verifier, generating the C header when `hdr` names one.
-  (def compile-leaf ((root str) (src str) (out str) (tgt str) (hdr str)) -> bool (!io !exec)
-    (ok (alien-s-cmd root (list "--hidden" "-O2" "--verify-ir") tgt src out
-                     (if (equal hdr "") nil (list "--emit-header" hdr))) (cat "compile leaves for " tgt)))
+  (def leaf-job ((root str) (src str) (out str) (tgt str) (hdr str)) -> SubJob
+    (job (cat "compile leaves for " tgt " " out)
+         (alien-s-cmd root (list "--hidden" "-O2" "--verify-ir") tgt src out
+                      (if (equal hdr "") nil (list "--emit-header" hdr))) nil))
 
   ;; The adapter takes note pitch from the plugin leaves, so the driver checks that leaf beside these.
-  (def compile-plugin-leaf ((root str) (dir str) (tgt str)) -> bool (!io !exec)
-    (ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--verify-ir") tgt
-                     (sh/path-join root "ext/audio_rt/native/adsp_plugin_leaf_s.aln") (sh/path-join dir "plugin.o") nil)
-        "compile plugin leaf"))
+  (def plugin-leaf-job ((root str) (dir str) (tgt str)) -> SubJob
+    (job "compile plugin leaf"
+         (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--verify-ir") tgt
+                      (sh/path-join root "ext/audio_rt/native/adsp_plugin_leaf_s.aln")
+                      (sh/path-join dir "plugin.o") nil) nil))
 
   ;; The leaf objects need no undefined symbols, on either architecture.
   (def no-und ((nm (? str)) (obj str)) -> bool (!io !exec)
@@ -33,26 +45,29 @@
   (def all-cases () -> str "cases=197015")
 
   ;; Compile the driver once. Every binary below links this same object.
-  (def compile-driver ((root str) (dir str) (tgt str)) -> bool (!io !exec)
-    (ok (driver-cmd root (list "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io")
-                    tgt (sh/path-join root "tests/audio_rt/bridges/clap_leaf_s_driver.aln") (sh/path-join dir "driver.o"))
-        "compile driver"))
+  (def driver-job ((root str) (dir str) (tgt str)) -> SubJob
+    (job "compile driver"
+         (driver-cmd root (list "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io")
+                     tgt (sh/path-join root "tests/audio_rt/bridges/clap_leaf_s_driver.aln")
+                     (sh/path-join dir "driver.o")) nil))
 
   ;; Compile the header's `_WIN32` copies as they are, dropping `static inline` for the leaf symbol names.
-  (def compile-copies ((cc str) (inc str) (out str)) -> bool (!io !exec)
-    (ok (c-cmd cc (list "-O2" "-D_WIN32=1" "-DADSP_WIN32_INLINE_LEAVES=1" "-Dstatic=" "-Dinline=" (cat "-I" inc)
-                        "-include" "clap/adsp_clap_adapter.h" "-x" "c" "-c" "/dev/null" "-o" out))
-        "compile _WIN32 header copies"))
+  (def copies-job ((cc str) (inc str) (out str)) -> SubJob
+    (job (cat "compile _WIN32 header copies " out)
+         (c-cmd cc (list "-O2" "-D_WIN32=1" "-DADSP_WIN32_INLINE_LEAVES=1" "-Dstatic=" "-Dinline=" (cat "-I" inc)
+                         "-include" "clap/adsp_clap_adapter.h" "-x" "c" "-c" "/dev/null" "-o" out)) nil))
 
   ;; The generated leaf header must compile as strict C11 beside the public one, as the adapter includes them.
-  (def header-ok ((cc str) (inc str) (dir str)) -> bool (!io !exec)
-    (ok (c-cmd cc (list (cat "-I" inc) (cat "-I" dir) "-include" "adsp_clap_leaf_s.h" "-include" "clap/adsp_clap_adapter.h"
-                        "-fsyntax-only" "-x" "c" "/dev/null")) "compile generated header"))
+  (def header-job ((cc str) (inc str) (dir str)) -> SubJob
+    (job "compile generated header"
+         (c-cmd cc (list (cat "-I" inc) (cat "-I" dir) "-include" "adsp_clap_leaf_s.h" "-include" "clap/adsp_clap_adapter.h"
+                         "-fsyntax-only" "-x" "c" "/dev/null")) nil))
 
   ;; Link the driver with one form of the leaves, bringing the plugin module only for a Typed Alien-S object.
-  (def link-driver ((cc str) (dir str) (obj str) (win bool) (bin str)) -> bool (!io !exec)
-    (ok (append (list cc (sh/path-join dir "driver.o") obj) (if win nil (list (sh/path-join dir "plugin.o")))
-                (list "-pthread" "-lm" "-o" bin)) (cat "link driver " bin)))
+  (def link-job ((cc str) (dir str) (obj str) (win bool) (bin str)) -> SubJob
+    (job (cat "link driver " bin)
+         (append (list cc (sh/path-join dir "driver.o") obj) (if win nil (list (sh/path-join dir "plugin.o")))
+                 (list "-pthread" "-lm" "-o" bin)) nil))
 
   ;; The value of one string macro in `cc -E -dM` output, or "" when the header doesn't define it.
   (def macro-text ((lines (list str)) (prefix str)) -> str
@@ -73,26 +88,23 @@
         (progn (print-err (cat "[FAIL] clap_leaf_s_test: header extension names:\n" (at r 2))) nil))))
 
   ;; A live run must finish every case. Faults match the expected failure.
-  (def run-driver ((bin str) (names (list str))) -> i64 (!io !exec)
-    (let ((r (sh/exec-cmd (cons bin names) "")))
-      (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (all-cases)))
-        (progn (print (cat "[OK] clap_leaf_s_test (" (s/trim (at r 1)) " in " bin ")")) 0)
-        (progn (bad (cat "[FAIL] clap_leaf_s_test driver:\n" (at r 1) (at r 2))) 1))))
+  (def run-driver-result ((bin str) (r SubRes)) -> i64 !io
+    (if (and (fx= (at r 1) 0) (equal (s/trim (at r 2)) (all-cases)))
+      (progn (print (cat "[OK] clap_leaf_s_test (" (s/trim (at r 2)) " in " bin ")")) 0)
+      (progn (bad (cat "[FAIL] clap_leaf_s_test (" (at r 0) "):\n" (at r 2) (at r 3))) 1)))
 
   ;; Short-slice faults that reach a checked load/store trap in the leaf.
   (def bounds-trap-p ((name str)) -> bool
     (or (equal name "short-push") (equal name "short-times")))
 
   ;; An exit caused by a crash or runtime error never counts as a failed assertion.
-  (def rejected ((bin str) (names (list str)) (name str) (tgt str)) -> bool (!io !exec)
-    (let ((r (sh/exec-cmd (cons bin names) "")))
-      (if (if (bounds-trap-p name)
-            (and (fx= (at r 0) (if (s/starts-with tgt "aarch64") 133 132))
-                 (equal (s/trim (at r 1)) ""))
-            (and (fx= (at r 0) 1) (s/starts-with (s/trim (at r 2)) "FAIL ")))
-        (progn
-          (if (s/starts-with name "windows-")
-            (print (cat "[OK] clap_leaf_s_test (" name " rejected: " (s/trim (at r 2)) ")")))
-          t)
-        (bad (cat "[FAIL] clap_leaf_s_test: fault " name " exit " (str (at r 0)) ":\n" (at r 1) (at r 2))))))
-)
+  (def rejected-result ((name str) (tgt str) (r SubRes)) -> bool !io
+    (if (if (bounds-trap-p name)
+          (and (fx= (at r 1) (if (s/starts-with tgt "aarch64") 133 132))
+               (equal (s/trim (at r 2)) ""))
+          (and (fx= (at r 1) 1) (s/starts-with (s/trim (at r 3)) "FAIL ")))
+      (progn
+        (if (s/starts-with name "windows-")
+          (print (cat "[OK] clap_leaf_s_test (" name " rejected: " (s/trim (at r 3)) ")")))
+        t)
+      (bad (cat "[FAIL] clap_leaf_s_test: fault " name " exit " (str (at r 1)) ":\n" (at r 2) (at r 3))))))

@@ -4,7 +4,10 @@
   (import sh :as sh)
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool))
-  (export ok compile-leaf compile-driver run-driver plant-fault plant-once build-leaves compile-register-probe)
+  (import audio_rt_pool_helpers :only (SubJob SubRes job pool-run))
+  (import bridges.leaf_suite_helpers :only (map-l))
+  (export ok compile-leaf leaf-job jobs-ok compile-driver driver-job DriverJob check-driver driver-runs run-driver run-drivers
+          plant-fault plant-once build-leaves register-job)
 
   ;; Run a command, reporting its output when it fails.
   (def ok ((what str) (cmd (list str))) -> bool (!io !exec)
@@ -12,10 +15,29 @@
       (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] native_core_leaf_s_test " what ":\n" (at r 1) (at r 2))) nil))))
 
   ;; Compile one leaf source under the strict gate, generating its header beside the object.
+  (def- leaf-cmd ((root str) (src str) (tgt str) (extra (list str)) (obj str) (hdr str)) -> (list str)
+    (append (append (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir" "--target" tgt) (if (equal tgt "x86-64-windows") nil (list "--hidden")))
+            (append extra (list "--file" src "--out-obj" obj "--emit-header" hdr))))
+
+  ;; Compile one leaf on its own, for callers whose next step reads exactly this object.
   (def compile-leaf ((root str) (src str) (tgt str) (extra (list str)) (obj str) (hdr str)) -> bool (!io !exec)
-    (ok (cat "compile " tgt)
-        (append (append (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir" "--target" tgt) (if (equal tgt "x86-64-windows") nil (list "--hidden")))
-                (append extra (list "--file" src "--out-obj" obj "--emit-header" hdr)))))
+    (ok (cat "compile " tgt) (leaf-cmd root src tgt extra obj hdr)))
+
+  ;; One leaf compile for a pooled stage. The object names the job, so two targets never share a label.
+  (def leaf-job ((root str) (src str) (tgt str) (extra (list str)) (obj str) (hdr str)) -> SubJob
+    (job (cat "compile " tgt " " obj) (leaf-cmd root src tgt extra obj hdr) nil))
+
+  ;; Report every failed job in submission order, and answer whether the whole stage passed.
+  (def- results-ok ((rs (list SubRes))) -> bool !io
+    (or (null rs)
+        (let* ((r (car rs))
+               (good (or (fx= (at r 1) 0)
+                         (progn (print-err (cat "[FAIL] native_core_leaf_s_test " (at r 0) ":\n" (at r 2) (at r 3))) nil))))
+          (and (results-ok (cdr rs)) good))))
+
+  ;; Run one independent stage in the bounded pool. Callers start dependent work only when this holds.
+  (def jobs-ok ((jobs (list SubJob))) -> bool (!io !fs-ro !exec !actors !try)
+    (results-ok (pool-run jobs)))
 
   ;; The leaves the core object has to define, all of them hidden.
   (def- core-syms () -> (list str)
@@ -61,27 +83,64 @@
     (if (null forms) "" (cat (str (car forms)) "\n" (driver-source (cdr forms)))))
 
   ;; Build a hosted Alien driver once and relink it against each implementation.
-  (def compile-driver ((root str) (dir str) (tgt str) (name str) (flags (list str)) (forms (list any))) -> bool (!io !fs !exec)
-    (let ((src (sh/path-join dir (cat name ".aln"))))
-      (write-file src (driver-source forms))
-      (ok (cat "compile " name)
-          (append (list (sh/path-join root "build/alien") "--target" tgt "-O2" "--file" src
-                        "--out-obj" (sh/path-join dir (cat name ".o"))) flags))))
+  (def- driver-argv ((root str) (dir str) (tgt str) (name str) (flags (list str))) -> (list str)
+    (append (list (sh/path-join root "build/alien") "--target" tgt "-O2" "--file" (sh/path-join dir (cat name ".aln"))
+                  "--out-obj" (sh/path-join dir (cat name ".o"))) flags))
 
-  ;; Run a linked driver. A planted fault must reach a real assertion, not fail to build or crash.
+  ;; Write one driver's source, then compile it on its own.
+  (def compile-driver ((root str) (dir str) (tgt str) (name str) (flags (list str)) (forms (list any))) -> bool (!io !fs !exec)
+    (write-file (sh/path-join dir (cat name ".aln")) (driver-source forms))
+    (ok (cat "compile " name) (driver-argv root dir tgt name flags)))
+
+  ;; Write one driver's source and hand its compile to a pooled stage, under its own object name.
+  (def driver-job ((root str) (dir str) (tgt str) (name str) (flags (list str)) (forms (list any))) -> SubJob !fs
+    (write-file (sh/path-join dir (cat name ".aln")) (driver-source forms))
+    (job (cat "compile " name) (driver-argv root dir tgt name flags) nil))
+
+  ;; A driver its compiler links in `dir` under its tag, the arguments after the compiler, and the
+  ;; assertion a planted fault must reach ("" for a live driver, which must print a parity line).
+  (type DriverJob (tuple str str (list str) str))
+
+  ;; Judge one driver run. A planted fault must reach a real assertion, not fail to build or crash.
+  (def check-driver ((tag str) (expected str) (rc i64) (out str) (err str)) -> bool !io
+    (let* ((output (cat out err))
+           (pass (if (equal expected "")
+                   (and (fx= rc 0) (equal err "")
+                        (or (equal (s/trim out) "native core parity ok")
+                            (equal (s/trim out) "native wrapper parity ok")))
+                   (and (fx= rc 1) (s/contains output (cat "native core assertion " expected " case "))))))
+      (if pass
+        (progn (print (cat "[OK] native_core_leaf_s_test " tag
+                           (if (equal expected "") "" (cat " rejected by " expected)))) t)
+        (progn (print-err (cat "[FAIL] native_core_leaf_s_test " tag " rc=" (str rc) "\n" output)) nil))))
+
+  ;; Link and run one driver on its own, for callers outside a pooled stage.
   (def run-driver ((cc str) (dir str) (tag str) (args (list str)) (expected str)) -> bool (!io !exec)
     (let ((bin (sh/path-join dir tag)))
       (and (ok (cat "link " tag) (append (cons cc args) (list "-o" bin)))
-           (let* ((r (sh/exec-cmd (list bin) "")) (output (cat (at r 1) (at r 2)))
-                  (pass (if (equal expected "")
-                            (and (fx= (at r 0) 0) (equal (at r 2) "")
-                                 (or (equal (s/trim (at r 1)) "native core parity ok")
-                                     (equal (s/trim (at r 1)) "native wrapper parity ok")))
-                            (and (fx= (at r 0) 1) (s/contains output (cat "native core assertion " expected " case "))))))
-             (if pass
-               (progn (print (cat "[OK] native_core_leaf_s_test " tag
-                                  (if (equal expected "") "" (cat " rejected by " expected)))) t)
-               (progn (print-err (cat "[FAIL] native_core_leaf_s_test " tag " rc=" (str (at r 0)) "\n" output)) nil))))))
+           (let ((r (sh/exec-cmd (list bin) "")))
+             (check-driver tag expected (at r 0) (at r 1) (at r 2))))))
+
+  ;; Check pooled runs in submission order, so the report never depends on which driver finished first.
+  (def check-drivers ((xs (list DriverJob)) (rs (list SubRes))) -> bool !io
+    (or (null xs)
+        (let ((good (check-driver (at (car xs) 1) (at (car xs) 3) (at (car rs) 1) (at (car rs) 2) (at (car rs) 3))))
+          (and (check-drivers (cdr xs) (cdr rs)) good))))
+
+  ;; Link every driver to its own binary, then run them all, but only once every link has passed.
+  (def driver-runs ((dir str) (xs (list DriverJob))) -> (? (list SubRes)) (!io !fs-ro !exec !actors !try)
+    (if (jobs-ok (map-l (lambda ((x DriverJob)) -> SubJob
+                          (job (cat "link " (at x 1))
+                               (append (cons (at x 0) (at x 2)) (list "-o" (sh/path-join dir (at x 1)))) nil)) xs))
+      (pool-run (map-l (lambda ((x DriverJob)) -> SubJob
+                         (job (cat "run " (at x 1)) (list (sh/path-join dir (at x 1))) nil)) xs))
+      nil))
+
+  ;; Link, run and judge a stage of drivers.
+  (def run-drivers ((dir str) (xs (list DriverJob))) -> bool (!io !fs-ro !exec !actors !try)
+    (if (null xs)
+      t
+      (if-some (rs (driver-runs dir xs)) (check-drivers xs rs) nil)))
 
   ;; Copy and patch a source in scratch space. Refuse a disappeared mutation anchor.
   (def plant-fault ((src str) (out str) (old str) (new str) (tag str)) -> bool (!io !fs)
@@ -96,25 +155,29 @@
       (if (or (fx< p 0) (fx>= (string-find src old (fx+ p 1)) 0)) nil
         (cat (sub src 0 p) new (sub src (fx+ p (len old)) (len src))))))
 
-  ;; Compile all original target configurations and check the host and Android ELF symbol tables.
-  (def build-leaves ((root str) (dir str) (tgt str) (leaf str)) -> bool (!io !exec)
-    (let ((hdr (sh/path-join dir "adsp_native_core_leaf_s.h")))
-      (and (compile-leaf root leaf "x86-64-linux" nil (sh/path-join dir "core_x64.o") hdr)
-           (compile-leaf root leaf "aarch64-linux" nil (sh/path-join dir "core_a64.o") hdr)
-           (compile-leaf root leaf "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "core_android.o") hdr)
-           (compile-leaf root leaf "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "core_macos.o") hdr)
-           (compile-leaf root leaf "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "core_ios.o") hdr)
-           (compile-leaf root leaf "x86-64-windows" nil (sh/path-join dir "core_win64.o") hdr)
-           (compile-leaf root leaf tgt nil (sh/path-join dir "core_host.o") hdr)
-           (compile-leaf root (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln") tgt nil (sh/path-join dir "native_host.o")
-                         (sh/path-join dir "adsp_native_leaf_s.h"))
+  ;; Compile all original target configurations and check the host and Android ELF symbol tables. Cross
+  ;; targets get private headers, because they used to take turns overwriting one file; the host job alone
+  ;; writes the header the later C compiles include, which is also the one the serial order left behind.
+  (def build-leaves ((root str) (dir str) (tgt str) (leaf str)) -> bool (!io !fs-ro !exec !actors !try)
+    (let ((cross (lambda ((target str) (extra (list str)) (name str)) -> SubJob
+                   (leaf-job root leaf target extra (sh/path-join dir name) (sh/path-join dir (cat name ".h"))))))
+      (and (jobs-ok (list (cross "x86-64-linux" nil "core_x64.o")
+                          (cross "aarch64-linux" nil "core_a64.o")
+                          (cross "aarch64-linux-android" (list "--android-api" "29") "core_android.o")
+                          (cross "aarch64-apple-darwin" (list "--minos" "14.0") "core_macos.o")
+                          (cross "aarch64-apple-ios" (list "--minos" "17.0") "core_ios.o")
+                          (cross "x86-64-windows" nil "core_win64.o")
+                          (leaf-job root leaf tgt nil (sh/path-join dir "core_host.o")
+                                    (sh/path-join dir "adsp_native_core_leaf_s.h"))
+                          (leaf-job root (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln") tgt nil
+                                    (sh/path-join dir "native_host.o") (sh/path-join dir "adsp_native_leaf_s.h"))))
            (audit-obj (sh/path-join dir "core_x64.o"))
            (audit-obj (sh/path-join dir "core_a64.o"))
            (audit-obj (sh/path-join dir "core_android.o"))
            (or (not (s/contains tgt "linux")) (audit-obj (sh/path-join dir "core_host.o"))))))
 
   ;; Bind the shared ABI probe to swap abort without making the hidden leaf public.
-  (def compile-register-probe ((cc str) (root str) (dir str) (tgt str)) -> bool (!io !fs !exec)
+  (def register-job ((cc str) (root str) (dir str) (tgt str)) -> SubJob !fs
     (let* ((x64 (equal tgt "x86-64-linux"))
            (probe (if x64 "cs_x64.S" "cs_a64.S"))
            (src (sh/path-join dir "register_probe.S")))
@@ -122,7 +185,7 @@
         (if x64
             ".text\n.globl lh_target\nlh_target:\n  leaq adsp_s_core_swap_abort(%rip), %rax\n  ret\n"
             ".text\n.globl CS_SYM(lh_target)\nCS_SYM(lh_target):\n  CS_ADDR x0, CS_SYM(adsp_s_core_swap_abort)\n  ret\n"))
-      (ok "compile register probe"
-          (list cc "-DCS_FULL_PROBE" "-include"
-                (sh/path-join root (cat "tests/multi_target/fixtures/leaf_cabi/" probe))
-                "-c" src "-o" (sh/path-join dir "register_probe.o"))))))
+      (job "compile register probe"
+           (list cc "-DCS_FULL_PROBE" "-include"
+                 (sh/path-join root (cat "tests/multi_target/fixtures/leaf_cabi/" probe))
+                 "-c" src "-o" (sh/path-join dir "register_probe.o")) nil))))

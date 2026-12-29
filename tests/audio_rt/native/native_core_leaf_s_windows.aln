@@ -4,7 +4,8 @@
   (import sh :as sh)
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool))
-  (import native.native_core_leaf_s_host :only (ok run-driver))
+  (import audio_rt_pool_helpers :only (SubJob SubRes job pool-run))
+  (import native.native_core_leaf_s_host :only (check-driver DriverJob driver-runs jobs-ok))
   (import native_gate_mods.native_core_leaf_s_fallback :only (compile-fallback))
   (export check-windows)
 
@@ -19,15 +20,55 @@
             (list "-include" (sh/path-join root "ext/audio_rt/native/adsp_fifo.h")
                   "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h"))))
 
-  ;; Link the inline header object and the production objectless Windows gate.
-  (def- windows-parity ((cc str) (root str) (dir str) (dialect str) (flags (list str)) (tag str) (tgt str)) -> bool (!io !exec)
-    (let ((obj (sh/path-join dir (cat tag ".o"))))
-      (and (ok (cat "compile " tag)
-               (append (header-args cc root dialect)
-                       (append flags (list "-Dstatic=" "-Dinline=" "-O2" "-Wall" "-Wextra" "-Werror"
-                                           "-fstrict-aliasing" "-ffunction-sections" "-c" "/dev/null" "-o" obj))))
-           (run-driver cc dir tag (list (if (s/contains tgt "darwin") "-Wl,-dead_strip" "-Wl,--gc-sections")
-                                   (sh/path-join dir "core_driver.o") (sh/path-join dir "register_probe.o") (sh/path-join dir "fallback_gate.o") obj) ""))))
+  ;; A parity dialect to build, or a skip message when its compiler or the host can't support it.
+  ;; Skips stay in the list, so the report keeps the serial order when a tool is missing.
+  (type ParityJob (tuple (? (pair SubJob DriverJob)) str))
+
+  ;; Compile the inline headers with one dialect, then link the result and the production
+  ;; objectless Windows gate with that same compiler.
+  (def- parity-job ((cc str) (root str) (dir str) (dialect str) (flags (list str)) (tag str) (tgt str)) -> ParityJob
+    (let* ((obj (sh/path-join dir (cat tag ".o")))
+           (argv (append (header-args cc root dialect)
+                         (append flags (list "-Dstatic=" "-Dinline=" "-O2" "-Wall" "-Wextra" "-Werror"
+                                             "-fstrict-aliasing" "-ffunction-sections" "-c" "/dev/null" "-o" obj))))
+           (driver (vec cc tag (list (if (s/contains tgt "darwin") "-Wl,-dead_strip" "-Wl,--gc-sections")
+                                     (sh/path-join dir "core_driver.o") (sh/path-join dir "register_probe.o")
+                                     (sh/path-join dir "fallback_gate.o") obj) "")))
+      (vec (cons (job (cat "compile " tag) argv nil) driver) "")))
+
+  ;; A dialect this host can't build, with the reason the report still owes.
+  (def- parity-skip ((msg str)) -> ParityJob (vec nil msg))
+
+  ;; The header compiles and drivers of the dialects that aren't skipped.
+  (def- parity-compiles ((xs (list ParityJob))) -> (list SubJob)
+    (if (null xs)
+      nil
+      (if-some (x (at (car xs) 0))
+        (cons (car x) (parity-compiles (cdr xs)))
+        (parity-compiles (cdr xs)))))
+
+  ;; Drivers in the same order as their header compiles.
+  (def- parity-drivers ((xs (list ParityJob))) -> (list DriverJob)
+    (if (null xs)
+      nil
+      (if-some (x (at (car xs) 0))
+        (cons (cdr x) (parity-drivers (cdr xs)))
+        (parity-drivers (cdr xs)))))
+
+  ;; Judge parity runs and print skips in the order the dialects were listed.
+  (def- parity-results ((xs (list ParityJob)) (rs (list SubRes))) -> bool !io
+    (if (null xs) t
+      (if-some (x (at (car xs) 0))
+        (let* ((d (cdr x)) (r (car rs)) (good (check-driver (at d 1) (at d 3) (at r 1) (at r 2) (at r 3))))
+          (and (parity-results (cdr xs) (cdr rs)) good))
+        (progn (print (at (car xs) 1)) (parity-results (cdr xs) rs)))))
+
+  ;; Compile every header, then link and run every parity driver. Links read the finished headers.
+  (def- run-parities ((dir str) (xs (list ParityJob))) -> bool (!io !fs-ro !exec !actors !try)
+    (and (jobs-ok (parity-compiles xs))
+         (let ((ds (parity-drivers xs)))
+           (if (null ds) (parity-results xs nil)
+             (if-some (rs (driver-runs dir ds)) (parity-results xs rs) nil)))))
 
   ;; Extract one LLVM IR definition with its body, including load/store alias metadata.
   (def- ir-definition ((ir str) (sym str)) -> str
@@ -47,26 +88,27 @@
 
   ;; Use Clang's AST to pin the pragma scope and LLVM IR to pin byte-based access to float storage
   ;; and arrays of float pointers. These checks exercise the actual header under strict aliasing.
-  (def- header-audit ((clang str) (root str)) -> bool (!io !exec)
+  (def- header-audit ((clang str) (root str)) -> bool (!io !fs-ro !exec !actors !try)
     (let* ((args (header-args clang root "c11"))
-           (ast (sh/exec-cmd (append args (list "-ffp-contract=off" "-fsyntax-only" "-Xclang" "-ast-dump" "/dev/null")) ""))
-           (out (at ast 1)) (blend (string-find out " adsp_s_core_swap_blend " 0))
+           (rs (pool-run (list (job "Windows header AST" (append args (list "-ffp-contract=off" "-fsyntax-only" "-Xclang" "-ast-dump" "/dev/null")) nil)
+                               (job "Windows header LLVM IR" (append args (list "-Dstatic=" "-Dinline=" "-O2" "-fstrict-aliasing" "-S" "-emit-llvm" "/dev/null" "-o" "-")) nil))))
+           (ast (car rs)) (ir (nth 1 rs))
+           (out (at ast 2)) (blend (string-find out " adsp_s_core_swap_blend " 0))
            (next (if (fx< blend 0) -1 (string-find out " adsp_s_core_swap_proc_begin " blend)))
-           (ir (sh/exec-cmd (append args (list "-Dstatic=" "-Dinline=" "-O2" "-fstrict-aliasing" "-S" "-emit-llvm" "/dev/null" "-o" "-")) ""))
-           (move (ir-definition (at ir 1) "adsp_s_core_swap_u32_move"))
-           (chan (ir-definition (at ir 1) "adsp_s_chan64"))
-           (mix (ir-definition (at ir 1) "adsp_s_core_swap_blend")))
-      (if (and (fx= (at ast 0) 0) (fx>= next 0)
+           (move (ir-definition (at ir 2) "adsp_s_core_swap_u32_move"))
+           (chan (ir-definition (at ir 2) "adsp_s_chan64"))
+           (mix (ir-definition (at ir 2) "adsp_s_core_swap_blend")))
+      (if (and (fx= (at ast 1) 0) (fx>= next 0)
                (not (s/contains (sub out 0 blend) "FPContractMode="))
                (s/contains (sub out blend next) "FPContractMode=0")
                (not (s/contains (sub out blend next) "FPContractMode=1"))
                (not (s/contains (sub out next (len out)) "FPContractMode="))
-               (fx= (at ir 0) 0) (s/contains move "llvm.memset") (s/contains move "llvm.memcpy")
+               (fx= (at ir 1) 0) (s/contains move "llvm.memset") (s/contains move "llvm.memcpy")
                (s/contains chan "load i64") (s/contains mix "store float")
                (alias-safe (s/split-lines (cat move "\n" chan "\n" mix))))
           (progn (print "[OK] native_core_leaf_s_test (Windows header FP pragma scope and alias metadata)") t)
           (progn (print-err (cat "[FAIL] native_core_leaf_s_test Windows header FP pragma scope or alias metadata\n"
-                                (at ast 2) (at ir 2))) nil))))
+                                (at ast 3) (at ir 3))) nil))))
 
   ;; Eight float words expose typed zero and copy stores even without IPA modref.
   ;; The volatile operands differ by 2^-46 between fused and unfused evaluation.
@@ -101,84 +143,127 @@
       "  return mul_add(a, b, c) == 0.f ? 0 : 5;\n"
       "}\n"))
 
-  ;; Compile and run the same caller in each dialect. Clang honors the STDC pragma;
+  ;; One header-smoke compile and the exit status its binary must give, or a skip message when the
+  ;; compiler or host can't build it. Skips stay in the list, so the report keeps the serial order.
+  (type SmokeJob (tuple (? (tuple str str (list str) i64)) str))
+
+  ;; Compile the same caller in one dialect into its own binary. Clang honors the STDC pragma;
   ;; GCC needs the command-line setting for the caller's unfused baseline.
-  (def- run-header-smoke ((cc str) (root str) (dir str) (dialect str) (flags (list str)) (fault str) (expected i64)) -> bool (!io !exec)
-    (let* ((bin (sh/path-join dir "header_smoke")) (tag (cat (sh/basename cc) " " dialect fault))
+  (def- smoke-job ((cc str) (root str) (dir str) (slug str) (dialect str) (flags (list str)) (fault str)
+                   (expected i64)) -> SmokeJob !exec
+    (let* ((bin (sh/path-join dir (cat "header_smoke_" slug))) (tag (cat (sh/basename cc) " " dialect fault))
            (version (sh/exec-cmd (list cc "--version") ""))
            (fp-flags (if (s/contains (at version 1) "clang") nil (list "-ffp-contract=off"))))
-      (and (ok (cat "compile header smoke " tag)
-               (append (windows-args cc dialect)
-                       (append (append flags fp-flags) (list "-O2" "-fstrict-aliasing" "-Wall" "-Wextra" "-Werror"
-                                           "-pedantic-errors" (cat "-I" (sh/path-join root "ext/audio_rt/native"))
-                                           (cat bin ".c") "-o" bin))))
-           (let ((rc (at (sh/exec-cmd (list bin) "") 0)))
-             (if (fx= rc expected)
-                 (progn (print (cat "[OK] native_core_leaf_s_test header smoke " tag
-                                    (if (fx= expected 0) "" (cat " rejected (rc=" (str rc) ")")))) t)
-                 (progn (print-err (cat "[FAIL] native_core_leaf_s_test header smoke " tag
-                                        " rc=" (str rc) " expected=" (str expected))) nil))))))
+      (vec (vec bin tag
+                (append (windows-args cc dialect)
+                        (append (append flags fp-flags) (list "-O2" "-fstrict-aliasing" "-Wall" "-Wextra" "-Werror"
+                                            "-pedantic-errors" (cat "-I" (sh/path-join root "ext/audio_rt/native"))
+                                            (sh/path-join dir "header_smoke.c") "-o" bin)))
+                expected)
+           "")))
+
+  ;; A smoke check this host can't build, with the reason the report still owes.
+  (def- smoke-skip ((msg str)) -> SmokeJob (vec nil msg))
+
+  ;; Compiles and runs of the smoke checks that aren't skipped, each in listed order.
+  (def- smoke-compiles ((xs (list SmokeJob))) -> (list SubJob)
+    (if (null xs) nil
+      (if-some (x (at (car xs) 0))
+        (cons (job (cat "compile header smoke " (at x 1)) (at x 2) nil) (smoke-compiles (cdr xs)))
+        (smoke-compiles (cdr xs)))))
+
+  ;; One run per compiled smoke binary.
+  (def- smoke-runs ((xs (list SmokeJob))) -> (list SubJob)
+    (if (null xs) nil
+      (if-some (x (at (car xs) 0))
+        (cons (job (cat "run header smoke " (at x 1)) (list (at x 0)) nil) (smoke-runs (cdr xs)))
+        (smoke-runs (cdr xs)))))
+
+  ;; Judge smoke runs and print skips in the order the checks were listed. A fault counts only on
+  ;; the designated exit status, so a crash or a different assertion can't kill it.
+  (def- smoke-results ((xs (list SmokeJob)) (rs (list SubRes))) -> bool !io
+    (if (null xs) t
+      (if-some (x (at (car xs) 0))
+        (let* ((rc (at (car rs) 1)) (expected (at x 3))
+               (good (if (fx= rc expected)
+                       (progn (print (cat "[OK] native_core_leaf_s_test header smoke " (at x 1)
+                                          (if (fx= expected 0) "" (cat " rejected (rc=" (str rc) ")")))) t)
+                       (progn (print-err (cat "[FAIL] native_core_leaf_s_test header smoke " (at x 1)
+                                              " rc=" (str rc) " expected=" (str expected))) nil))))
+          (and (smoke-results (cdr xs) (cdr rs)) good))
+        (progn (print (at (car xs) 1)) (smoke-results (cdr xs) rs)))))
+
+  ;; Compile every smoke caller, then run them all, but only once every compile has passed.
+  (def- run-smokes ((xs (list SmokeJob))) -> bool (!io !fs-ro !exec !actors !try)
+    (and (jobs-ok (smoke-compiles xs))
+         (let ((runs (smoke-runs xs)))
+           (if (null runs) (smoke-results xs nil) (smoke-results xs (pool-run runs))))))
 
   ;; Run the caller without removing inline linkage, even on hosts without FMA.
-  (def- check-header-smoke ((cc str) (root str) (dir str) (fma bool)) -> bool (!io !fs !exec)
+  (def- check-header-smoke ((cc str) (root str) (dir str) (fma bool)) -> bool (!io !fs !fs-ro !exec !actors !try)
     (let ((cxx (find-tool "clang++")) (gcc (find-tool "gcc")) (gxx (find-tool "g++"))
           (flags (if fma (list "-mfma") nil)))
       (write-file (sh/path-join dir "header_smoke.c") (header-smoke-source))
-      (and (run-header-smoke cc root dir "c11" flags "" 0)
-           (if cxx (run-header-smoke cxx root dir "c++17" flags "" 0)
-               (progn (print "[SKIP] native_core_leaf_s_test header smoke C++17: clang++ not found") t))
-           (if gcc
-               (and (run-header-smoke gcc root dir "c11" nil "" 0)
-                    (if fma (run-header-smoke gcc root dir "gnu11" flags "" 0)
-                        (progn (print "[SKIP] native_core_leaf_s_test header smoke GCC GNU11: needs x86-64 FMA") t)))
-               (progn (print "[SKIP] native_core_leaf_s_test header smoke C11 and GNU11: gcc not found") t))
-           (if gxx (run-header-smoke gxx root dir "c++17" nil "" 0)
-               (progn (print "[SKIP] native_core_leaf_s_test header smoke C++17: g++ not found") t)))))
+      (run-smokes
+        (append (list (smoke-job cc root dir "host" "c11" flags "" 0)
+                      (if cxx (smoke-job cxx root dir "clang_cxx" "c++17" flags "" 0)
+                        (smoke-skip "[SKIP] native_core_leaf_s_test header smoke C++17: clang++ not found")))
+                (append (if gcc
+                          (list (smoke-job gcc root dir "gcc_c11" "c11" nil "" 0)
+                                (if fma (smoke-job gcc root dir "gcc_gnu11" "gnu11" flags "" 0)
+                                  (smoke-skip "[SKIP] native_core_leaf_s_test header smoke GCC GNU11: needs x86-64 FMA")))
+                          (list (smoke-skip "[SKIP] native_core_leaf_s_test header smoke C11 and GNU11: gcc not found")))
+                        (list (if gxx (smoke-job gxx root dir "gxx" "c++17" nil "" 0)
+                                (smoke-skip "[SKIP] native_core_leaf_s_test header smoke C++17: g++ not found"))))))))
 
-  ;; Shadow the production header only for this compile. Require the designated assertion.
-  (def- run-header-mutant ((cc str) (root str) (dir str) (scratch str) (src str)
-                          (flags (list str)) (name str) (expected i64)) -> bool (!io !fs !exec)
-    (write-file (sh/path-join scratch "adsp_swap_rack.h") src)
-    (run-header-smoke cc root dir "c11" (cons (cat "-I" scratch) flags) (cat " " name) expected))
+  ;; Shadow the production header only for this compile, from a directory no other fault writes.
+  (def- header-mutant ((cc str) (root str) (dir str) (slug str) (src str) (flags (list str)) (name str)
+                       (expected i64)) -> SmokeJob (!fs !exec)
+    (let ((scratch (sh/path-join dir (cat "header_mutants_" slug))))
+      (sh/mkdir-p scratch)
+      (write-file (sh/path-join scratch "adsp_swap_rack.h") src)
+      (smoke-job cc root dir slug "c11" (cons (cat "-I" scratch) flags) (cat " " name) expected)))
 
   ;; Compile each fault in isolation so the zero check cannot mask a copy regression.
-  (def- check-header-mutants ((clang (? str)) (gcc (? str)) (root str) (dir str) (tgt str) (fma bool)) -> bool (!io !fs !fs-ro !exec)
+  (def- check-header-mutants ((clang (? str)) (gcc (? str)) (root str) (dir str) (tgt str) (fma bool)) -> bool
+      (!io !fs !fs-ro !exec !actors !try)
     (let* ((src (read-file (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h")))
-           (scratch (sh/path-join dir "header_mutants"))
            (zero (s/replace-all src "else memset((uint8_t *)d + doff * 4, 0, (size_t)n * 4u);"
                                 "else for (int64_t i = 0; i < n; i++) d[doff + i] = 0;"))
            (copy (s/replace-all src "if (s) memcpy((uint8_t *)d + doff * 4, (const uint8_t *)s + soff * 4, (size_t)n * 4u);"
-                                "if (s) { for (int64_t i = 0; i < n; i++) d[doff + i] = s[soff + i]; }")))
-      (and (sh/mkdir-p scratch)
-           (if (and gcc (equal tgt "x86-64-linux")
-                    (let ((version (sh/exec-cmd (list gcc "--version") "")))
-                      (and (fx= (at version 0) 0)
-                           (not (s/contains (string-downcase (cat (at version 1) (at version 2))) "clang")))))
-               (and (run-header-mutant gcc root dir scratch zero nil "typed zero" 2)
-                    (run-header-mutant gcc root dir scratch copy nil "typed copy" 4))
-               (progn (print "[SKIP] native_core_leaf_s_test header typed zero and copy mutants: needs GCC on x86-64 Linux") t))
-           (if (and clang fma)
-               (and (run-header-mutant clang root dir scratch (cat src "\n#pragma STDC FP_CONTRACT ON\n")
-                                      (list "-mfma") "FP_CONTRACT ON" 5)
-                    (run-header-mutant clang root dir scratch (cat src "\n#pragma STDC FP_CONTRACT DEFAULT\n")
-                                      (list "-mfma") "FP_CONTRACT DEFAULT" 5))
-               (progn (print "[SKIP] native_core_leaf_s_test header FP_CONTRACT mutants: needs clang and x86-64 FMA") t)))))
+                                "if (s) { for (int64_t i = 0; i < n; i++) d[doff + i] = s[soff + i]; }"))
+           )
+      (run-smokes
+        (append (if (and gcc (equal tgt "x86-64-linux")
+                         (let ((version (sh/exec-cmd (list gcc "--version") "")))
+                           (and (fx= (at version 0) 0)
+                                (not (s/contains (string-downcase (cat (at version 1) (at version 2))) "clang")))))
+                  (list (header-mutant gcc root dir "typed_zero" zero nil "typed zero" 2)
+                        (header-mutant gcc root dir "typed_copy" copy nil "typed copy" 4))
+                  (list (smoke-skip "[SKIP] native_core_leaf_s_test header typed zero and copy mutants: needs GCC on x86-64 Linux")))
+                (if (and clang fma)
+                  (list (header-mutant clang root dir "fp_on" (cat src "\n#pragma STDC FP_CONTRACT ON\n")
+                                       (list "-mfma") "FP_CONTRACT ON" 5)
+                        (header-mutant clang root dir "fp_default" (cat src "\n#pragma STDC FP_CONTRACT DEFAULT\n")
+                                       (list "-mfma") "FP_CONTRACT DEFAULT" 5))
+                  (list (smoke-skip "[SKIP] native_core_leaf_s_test header FP_CONTRACT mutants: needs clang and x86-64 FMA")))))))
 
   ;; Run the portable C11 copies everywhere and retain the FMA dialect checks on suitable hosts.
-  (def check-windows ((cc str) (root str) (dir str) (tgt str)) -> bool (!io !fs !fs-ro !exec)
+  (def check-windows ((cc str) (root str) (dir str) (tgt str)) -> bool (!io !fs !fs-ro !exec !actors !try)
     (let ((clang (find-tool "clang")) (cxx (find-tool "clang++")) (gcc (find-tool "gcc"))
           (fma (and (equal tgt "x86-64-linux") (s/contains (read-file "/proc/cpuinfo") " fma"))))
       (and (compile-fallback cc root dir)
            (check-header-smoke cc root dir fma)
            (check-header-mutants clang gcc root dir tgt fma)
-           (windows-parity cc root dir "c11" (list "-ffp-contract=off") "windows_c11" tgt)
+           (run-parities dir (list (parity-job cc root dir "c11" (list "-ffp-contract=off") "windows_c11" tgt)))
            (if clang (header-audit clang root)
                (progn (print "[SKIP] native_core_leaf_s_test Windows header scope and alias audit: clang not found") t))
-           (if (and clang fma) (windows-parity clang root dir "c11" (list "-mfma") "windows_clang_fma" tgt)
-               (progn (print "[SKIP] native_core_leaf_s_test Windows C11 FMA: needs clang and x86-64 FMA") t))
-           (if (and cxx fma) (windows-parity cxx root dir "c++17" (list "-mfma") "windows_cxx_fma" tgt)
-               (progn (print "[SKIP] native_core_leaf_s_test Windows C++17 FMA: needs clang++ and x86-64 FMA") t))
-           (if (and gcc fma)
-               (and (windows-parity gcc root dir "c11" nil "windows_gcc_c11" tgt)
-                    (windows-parity gcc root dir "gnu11" (list "-mfma") "windows_gcc_fma" tgt))
-               (progn (print "[SKIP] native_core_leaf_s_test Windows GCC aliasing and FMA: needs gcc and x86-64 FMA") t))))))
+           (run-parities dir
+             (append (list (if (and clang fma) (parity-job clang root dir "c11" (list "-mfma") "windows_clang_fma" tgt)
+                             (parity-skip "[SKIP] native_core_leaf_s_test Windows C11 FMA: needs clang and x86-64 FMA"))
+                           (if (and cxx fma) (parity-job cxx root dir "c++17" (list "-mfma") "windows_cxx_fma" tgt)
+                             (parity-skip "[SKIP] native_core_leaf_s_test Windows C++17 FMA: needs clang++ and x86-64 FMA")))
+                     (if (and gcc fma)
+                       (list (parity-job gcc root dir "c11" nil "windows_gcc_c11" tgt)
+                             (parity-job gcc root dir "gnu11" (list "-mfma") "windows_gcc_fma" tgt))
+                       (list (parity-skip "[SKIP] native_core_leaf_s_test Windows GCC aliasing and FMA: needs gcc and x86-64 FMA")))))))))
