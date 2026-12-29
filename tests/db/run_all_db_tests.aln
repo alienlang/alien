@@ -12,6 +12,8 @@
 (type db-env (list (pair str str)))
 (type db-job (tuple db-case (list str) (? db-env) str i64))
 (type db-result (tuple db-case i64 str str i64))
+(type db-builds (map str db-result))
+(type db-groups (map str str))
 
 ;; Declare CLI options for the parallel AlienDB test runner.
 (def- db-options ()
@@ -93,22 +95,121 @@
                           (list "--lib-dir" "lib" "--file" rel "--run" "main"))))))
     (vec (vec name check-ret) argv env root 120)))
 
-;; Job of the Lean mutant suite: `jobs` workers (at most 8), and a TMPDIR owned by this runner, so its snapshots are
-;; removed even when the time limit kills the suite before it can clean up.
-(def- make-lean-job ((runner str) (root str) (env db-env) (jobs i64) (tmp str)) -> db-job
+;; Start the slowest suites before the short ones. Keep discovery and reporting alphabetical.
+(def- db-long-jobs () -> (list str)
+  (list "distributed/raft_tcp_limit_test.aln" "storage/w11_pager_mmap_test.aln" "w14_chaos_c10_test.aln"
+        "w12_dist_rejoin_mtls_test.aln" "storage/ckpt_pieces_test.aln" "distributed/w13_dist_aql_membership_test.aln"
+        "storage/w12_pager_inline_test.aln" "power/power_fail_acr_test.aln" "distributed/raft_tcp_disk_test.aln"
+        "distributed/w11_dist_alnr_jepsen_test.aln" "w15_dogfood_apps_test.aln" "distributed/raft_tcp_request_test.aln"
+        "w13_chaos_c9_test.aln" "distributed/w14_dist_join_stream_test.aln" "power/power_fail_test.aln"
+        "vector/vector_w7_test.aln" "w12_chaos_c8_test.aln"))
+
+;; Keep the passing filenames in their original order.
+(def- db-filter ((pred (fn (str) bool)) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc)
+    (db-filter pred (cdr names) (if (pred (car names)) (cons (car names) acc) acc))))
+
+;; Select existing long jobs in priority order, then every other discovered job exactly once.
+(def- schedule-db-files ((files (list str))) -> (list str)
+  (let ((long (db-long-jobs)))
+    (append (db-filter (lambda ((n str)) -> bool (not (null (member n files)))) long nil)
+            (db-filter (lambda ((n str)) -> bool (null (member n long))) files nil))))
+
+;; Each suite gets private scratch while retaining the checkout cwd for repository-relative fixtures.
+(def- isolate-db-job ((job db-job) (tmp str) (i i64)) -> db-job
+  (let ((scratch (sh/path-join tmp (str i))))
+    (vec (at job 0)
+         (append (list "/bin/sh" "-c" "mkdir -m 700 -- \"$TMPDIR\" && exec \"$@\"" "_") (at job 1))
+         (cons (cons "TMPDIR" scratch) (at job 2)) (at job 3) (at job 4))))
+
+;; Job of the Lean mutant suite: `jobs` workers (at most 8). Its private TMPDIR is assigned like every other job.
+(def- make-lean-job ((runner str) (root str) (env db-env) (jobs i64)) -> db-job
   (vec (vec (lean-suite) nil)
        (list runner "--lib-dir" "lib" "--lib-dir" "bench/verify" (cat "tests/db/" (lean-suite)) "--jobs" (str (if (fx< jobs 8) jobs 8)))
-       (cons (cons "TMPDIR" tmp) env) root (if (fx<= jobs 1) 2400 1200)))
+       env root (if (fx<= jobs 1) 2400 1200)))
+
+;; These suites use the same strict ACR build flags and lib-only imports. Keep unrelated suites standalone.
+(def- shared-db-suites () -> (list (pair str (list str)))
+  (list (cons "dist" (list "distributed/w11_dist_alnr_jepsen_test.aln" "w12_dist_rejoin_mtls_test.aln"
+                           "distributed/w13_dist_aql_membership_test.aln" "distributed/w14_dist_join_stream_test.aln"))
+        (cons "chaos" (list "w11_chaos_c7_test.aln" "w12_chaos_c8_test.aln" "w13_chaos_c9_test.aln" "w14_chaos_c10_test.aln"))))
+
+;; Wrap one unchanged source in a private module to separate its test-local definitions.
+(def- stage-db-module ((root str) (dir str) (file str) (mod str)) -> bool (!fs !fs-ro !try)
+  (let ((src (read-file (sh/path-join root (cat "tests/db/" file)))))
+    (sh/write-atomic (sh/path-join dir (cat mod ".aln")) (cat "(module " mod "\n(export main)\n" src "\n)\n") 384)))
+
+;; Export a single main dispatch so self-execing suites and their children retain the original --call main ABI.
+(def- stage-db-driver ((root str) (dir str) (files (list str)) (i i64) (imports str) (clauses str)) -> bool (!fs !fs-ro !try)
+  (if (null files)
+    (sh/write-atomic (sh/path-join dir "driver.aln")
+      (cat imports "(import sh :as sh)\n"
+           "(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)\n"
+           "  (let ((suite (sh/getenv \"ALIEN_DB_CASE\")))\n    (cond\n" clauses
+           "      (t (error \"missing or unknown AlienDB suite\")))))\n") 384)
+    (let ((mod (cat "db_case_" (str i))))
+      (and (stage-db-module root dir (car files) mod)
+           (stage-db-driver root dir (cdr files) (fx+ i 1)
+             (cat imports "(import " mod " :as " mod ")\n")
+             (cat clauses "      ((equal suite \"" (car files) "\") (" mod "/main))\n"))))))
+
+;; Record the shared build key for every participating suite.
+(def- db-index-deps ((files (list str)) (key str) (acc db-groups)) -> db-groups
+  (if (null files) acc (db-index-deps (cdr files) key (put acc (car files) key))))
+
+;; Name every dependent explicitly, including on staging or compiler failure. A one-suite filter stays standalone.
+(def- plan-db-builds ((root str) (alien str) (tmp str) (files (list str)) (env db-env)
+                      (groups (list (pair str (list str)))) (builds (list db-job)) (deps db-groups))
+    -> (pair (list db-job) db-groups) (!fs !fs-ro !try)
+  (if (null groups)
+    (cons (reverse builds) deps)
+    (let* ((key (car (car groups)))
+           (members (db-filter (lambda ((file str)) -> bool (not (null (member file files)))) (cdr (car groups)) nil))
+           (dir (sh/path-join tmp key)))
+      (if (fx< (len members) 2)
+        (plan-db-builds root alien tmp files env (cdr groups) builds deps)
+        (let* ((staged (xa-try (lambda () -> bool (and (sh/mkdir-p dir) (stage-db-driver root dir members 0 "" "")))))
+               (argv (if (and (eq (at staged 0) 'ok) (at staged 1))
+                       (list alien "--acr" "--strict-types" "--lib-dir" "lib" "--file" (sh/path-join dir "driver.aln")
+                             "--bin" (sh/path-join dir "suite"))
+                       (list "/bin/sh" "-c" "printf '%s\\n' 'could not stage shared AlienDB build' >&2; exit 1")))
+               ((job db-job) (vec (vec key nil) argv env root 120))
+               (next (db-index-deps members key deps)))
+          (plan-db-builds root alien tmp files env (cdr groups) (cons job builds) next))))))
+
+;; Use group output only when the build succeeded; a failed build never executes a partial artifact.
+(def- make-shared-job ((root str) (env db-env) (tmp str) (name str) (key str) (build (? db-result))) -> db-job
+  (let* (((built db-result) (or build (vec (vec key nil) 1 "" "missing build result" 0)))
+         (ok (fx= (at built 1) 0))
+         (secs (if ok (fx- 120 (fx/ (fx+ (at built 4) 999) 1000)) 0))
+         (argv (if (fx> secs 0)
+                 (list (sh/path-join (sh/path-join tmp key) "suite") "--call" "main")
+                 (list "/bin/sh" "-c" "printf '%s\\n' \"$@\" >&2; exit 1" "_" (cat "shared AlienDB build " key " failed or exhausted its time budget")
+                       (cat (at built 2) "\n" (at built 3))))))
+    (vec (vec name t) argv (cons (cons "ALIEN_DB_CASE" name) env) root (if (fx> secs 0) secs 120))))
 
 ;; Build the list of parallel jobs for all discovered AlienDB tests.
 (def- build-db-jobs ((root str) (alien str) (runner str) (env db-env) (jobs i64) (tmp str)
-                     (names (list str)) (acc (list db-job))) -> (list db-job) !fs-ro
+                     (names (list str)) (deps db-groups) (built db-builds) (i i64) (acc (list db-job))) -> (list db-job) !fs-ro
   (if (null names)
     (reverse acc)
-    (build-db-jobs root alien runner env jobs tmp (cdr names)
-                   (cons (if (equal (car names) (lean-suite)) (make-lean-job runner root env jobs tmp)
-                           (make-db-job root alien runner env (car names)))
-                         acc))))
+    (let* ((name (car names))
+           (key (get deps name))
+           (job (cond ((equal name (lean-suite)) (make-lean-job runner root env jobs))
+                      ((not (null key)) (make-shared-job root env tmp name key (get built key)))
+                      (t (make-db-job root alien runner env name)))))
+      (build-db-jobs root alien runner env jobs tmp (cdr names) deps built (fx+ i 1) (cons (isolate-db-job job tmp i) acc)))))
+
+;; Index jobs by their original label so execution order has no effect on reported labels.
+(def- db-result-map ((rs (list db-result)) (acc db-builds)) -> db-builds
+  (if (null rs) acc (db-result-map (cdr rs) (put acc (at (at (car rs) 0) 0) (car rs)))))
+
+;; Missing results are explicit failures, not omitted rows.
+(def- db-results-in-order ((names (list str)) (rs db-builds)) -> (list db-result)
+  (if (null names) nil
+    (let ((r (get rs (car names))))
+      (cons (if (null r) (vec (vec (car names) nil) 1 "" "missing AlienDB job result" 0) r)
+            (db-results-in-order (cdr names) rs)))))
 
 ;; Remove the Lean mutant suite from the selected files.
 (def- drop-lean-suite ((names (list str)) (acc (list str))) -> (list str)
@@ -167,7 +268,7 @@
           (report-db-results (cdr results) pass (fx+ fail 1) skips))))))
 
 ;; Execute all discovered AlienDB test suites in parallel and return process exit code. `tmp` is a private directory.
-(def- run-db-suite ((root str) (jobs i64) (filt str) (skip-lean bool) (tmp str)) -> i64 (!io !fs-ro !exec !actors !try)
+(def- run-db-suite ((root str) (jobs i64) (filt str) (skip-lean bool) (tmp str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((start (sys-time-ns))
          (alien (sh/path-join root "build/alien"))
          (runner (sh/path-join root "build/alien-run"))
@@ -180,17 +281,19 @@
                              (db-fixtures)))
          (found (collect-db-files (car listing) filt nil))
          (files (if skip-lean (drop-lean-suite found nil) found))
-         (left-out (fx- (len found) (len files)))
-         (job-list (build-db-jobs root alien runner env jobs tmp files nil)))
+         (left-out (fx- (len found) (len files))))
     (cond
       ((fx> (tt/report "AlienDB: tests/db" (cdr listing)) 0) 1)
       ((null found) (print-err "[FAIL] AlienDB: no matching tests found in tests/db/") 1)
-      (t (let* ((_ (print (cat "AlienDB: running " (str (len job-list)) " suites (jobs=" (str jobs) ")")))
+      (t (let* ((_ (print (cat "AlienDB: running " (str (len files)) " suites (jobs=" (str jobs) ")")))
              (_s (if (fx= left-out 0) nil
                    (print (cat "[SKIP] " (lean-suite) " (skipped in test-quick 180s budget; run tests/db/" (lean-suite)
                                " --require-lean)"))))
-             (results (sh/run-parallel jobs job-list))
-             (tally (report-db-results results 0 0 left-out))
+             (plan (plan-db-builds root alien tmp files env (shared-db-suites) nil (map)))
+             (built (db-result-map (sh/run-parallel jobs (car plan)) (map)))
+             (job-list (build-db-jobs root alien runner env jobs tmp (schedule-db-files files) (cdr plan) built 0 nil))
+             (results (db-result-map (sh/run-parallel jobs job-list) (map)))
+             (tally (report-db-results (db-results-in-order files results) 0 0 left-out))
              (passed (at tally 0))
              (failed (at tally 1))
              (skips (at tally 2))
@@ -201,7 +304,7 @@
         (if (fx= failed 0) 0 1))))))
 
 ;; CLI entrypoint for running the full AlienDB test suite in parallel.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((specs (db-options))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))
     (if (not (cli/ok-p parsed))
