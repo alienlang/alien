@@ -7,7 +7,7 @@
 ;;; AlienTouchIosLeafS bundles the UIKit host of ios/host and the reconciler, UIKit projection and registry, native-service leaves and the opt-in TouchKit.
 ;;; One archive serves every configuration. Its separate am_ios_host_dev.o and uikit_host_dev.o members are extracted only by
 ;;; debug API references. Do not use -all_load or -force_load on this shared archive in Release: that pulls in dev-only core imports.
-;;; Its standalone staged header combines compiler-emitted prototypes with the source-build C boundary.
+;;; Its standalone staged header holds the compiler-emitted prototypes and nothing else.
 ;;; AlienTouchCoreLeafS also exports the am_prim_* leaves and the am_layout_v2.h API (am_varlist_*).
 ;;; AlienTouchCoreLeafS bundles am_core_s_*, am_anim_s_*, am_layout_s_*, am_rec_s_*, the development reload (whose
 ;;; members a release app never pulls from the archive), am_ambs_* (stream admission), am_vm_* (bytecode VM), am_rt_*
@@ -111,15 +111,15 @@
         (collect-emitted-hdrs alien-bin (cdr xs) probe (fx+ idx 1) (cat body (read-file h) "\n"))
         (progn (print-err (cat "build_leaf_xcframework: --emit-header failed for " src ":\n" (at r 2))) nil))))))
 
-;; Stage the compiler's headers, followed by the source-build C types and inline wrapper when needed.
-(def- emit-self-contained-hdr ((alien-bin str) (srcs (list str)) (compat str) (stem str) (hdr-path str) (tmp-dir str)) -> i64
+;; Stage the compiler's headers as one file.
+(def- emit-self-contained-hdr ((alien-bin str) (srcs (list str)) (stem str) (hdr-path str) (tmp-dir str)) -> i64
   (!exec !fs !fs-ro !io)
   (let ((body (collect-emitted-hdrs alien-bin srcs (cat tmp-dir "/hdr_probe_" stem "_") 0 "")))
     (if (null body) 1
-      (progn (write-file hdr-path (if (equal compat "") body (cat body (read-file compat)))) 0))))
+      (progn (write-file hdr-path body) 0))))
 
 ;; Build a 2-slice XCFramework (iphoneos + iphonesimulator) for one or more Typed Alien-S leaf modules.
-(def- build-xcf ((alien-bin str) (out-dir str) (srcs (list str)) (hdr str) (stem str) (fw-name str)) -> i64 (!exec !fs !fs-ro !io)
+(def- build-xcf ((alien-bin str) (out-dir str) (srcs (list str)) (stem str) (fw-name str)) -> i64 (!exec !fs !fs-ro !io)
   (let* ((lib-name (cat "lib" fw-name ".a"))
          (xcf (cat out-dir "/" fw-name ".xcframework"))
          (s1 (build-slice-multi alien-bin srcs stem lib-name "aarch64-apple-ios" out-dir (cat stem "_ios")))
@@ -128,7 +128,7 @@
       1
       (let* ((hdr-dir (cat out-dir "/headers_" stem))
              (_ (progn (sh/rm-rf hdr-dir) (sh/mkdir-p hdr-dir)))
-             (hrc (emit-self-contained-hdr alien-bin srcs hdr stem (cat hdr-dir "/" stem ".h") (cat out-dir "/" stem "_ios"))))
+             (hrc (emit-self-contained-hdr alien-bin srcs stem (cat hdr-dir "/" stem ".h") (cat out-dir "/" stem "_ios"))))
         (if (not (fx= hrc 0)) 1
           (progn
             (sh/rm-rf xcf)
@@ -157,9 +157,6 @@
   (list "lib/touch/am_ios_leaf_s.aln" "ext/touch/ios/am_uikit_leaf_s.aln"
         "ext/touch/core/am_native_service.als" "ext/touch/ios/am_uikit_node_index.als"))
 
-;; The standalone C boundary still used by source builds.
-(def- ios-compat-header () -> str "ext/touch/ios/am_ios_leaf_s.h")
-
 ;; Packaging requires Xcode; the header-only modes use the same generator on any host.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
   (let* ((args (cdr (sys-argv)))
@@ -172,7 +169,6 @@
            (lambda ((tmp str)) -> i64
              (let ((ios (equal (car args) "--ios-headers-only")))
                (emit-self-contained-hdr alien-bin (if ios (ios-sources) (core-sources))
-                                        (if ios (ios-compat-header) "")
                                         (if ios "am_ios_leaf_s" "am_core_leaf_s") (cadr args) tmp))))))
       ((not (null args)) (progn (print-err "usage: build_leaf_xcframework.aln [--headers-only OUTPUT | --ios-headers-only OUTPUT]") 2))
       ((not (equal host-os "Darwin"))
@@ -186,7 +182,7 @@
        1)
       (t
        (let* ((out-dir "ext/touch/ios/build")
-              (rc1 (build-xcf alien-bin out-dir (ios-sources) (ios-compat-header) "am_ios_leaf_s" "AlienTouchIosLeafS")))
+              (rc1 (build-xcf alien-bin out-dir (ios-sources) "am_ios_leaf_s" "AlienTouchIosLeafS")))
          (if (not (fx= rc1 0))
            rc1
-           (build-xcf alien-bin out-dir (core-sources) "" "am_core_leaf_s" "AlienTouchCoreLeafS")))))))
+           (build-xcf alien-bin out-dir (core-sources) "am_core_leaf_s" "AlienTouchCoreLeafS")))))))

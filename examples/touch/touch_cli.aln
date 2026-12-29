@@ -1832,7 +1832,7 @@
          (uikit "ext/touch/ios/AMUIKitHost.h")
          (core-files (append (pack-core-sources) (uikit-core-headers (s/split-lines (read-file uikit)) (pack-core-headers))))
          (ios-files (list "ext/touch/ios/AMUIKitHost.m" "ext/touch_kit/ios/AMTouchKitAdapter.h"
-                          "ext/touch/ios/am_ios_leaf_s.h" "ext/touch/ios/am_ios_reconciler.h" uikit)))
+                          "ext/touch/ios/am_ios_reconciler.h" uikit)))
     (if (not (and (safe-mkdir-under out-root "ios/Sources/AlienTouchCore/core")
                   (safe-mkdir-under out-root "ios/Sources/AlienTouchCore/ios")
                   (safe-mkdir-under out-root "ios/Sources/AlienTouchSwiftUI")

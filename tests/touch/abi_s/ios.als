@@ -56,7 +56,7 @@
     (field-put! IosThread mode record 1)
     (return (call-leaf run_thread record))))
 
-;; Reproduce the header adapter, including partial output on failure. Heap scratch is needed
+;; Check one native-service request into a zeroed record, with partial output on failure. Heap scratch is needed
 ;; because Typed Alien-S does not yet pass stack pointers in the parser's final ABI words.
 (def am_t_validate_native_svc_json ((svc (ptr u8)) (json (ptr u8)) (n u64) (out (ptr AmNativeServiceArgs mut))) -> i32
   (if (or (ptr-null? svc) (ptr-null? json) (ptr-null? out)) (return -26))

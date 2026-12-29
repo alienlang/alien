@@ -2,6 +2,7 @@
 ;;; Compare the engine's records in am_layouts.als with Clang's target-specific debug layout.
 ;;; Alien-S emits a header with static assertions for its own offsets and record
 ;;; sizes. Clang checks those assertions and reports field sizes for both headers.
+;;; Records that no C header declares are compared with the fixed numbers of alien-rows instead.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/touch/c11 tests/touch/unit/test_layout_offsets.aln [CLANG]
 
 (import sh :as sh)
@@ -13,37 +14,47 @@
 ;; Independent inventory: deleting a whole layout must not shrink the test.
 (def- records () -> (list str)
   (list "amobjhdr" "ampairobj" "amarena" "amexecctx" "amaotvtable" "amevhdr" "amevrec"
-        "amasyncreceipt" "amtextrevreceipt" "amscrollackreceipt" "amiosindexentry" "ampatchenvelope" "ammeasureenvelope"
+        "amasyncreceipt" "amtextrevreceipt" "amscrollackreceipt" "ampatchenvelope" "ammeasureenvelope"
         "amslabconfig" "ammentry" "ammreq" "amasyncslot" "amviewport" "amstagedscroll"
         "amstagedsv" "amstagededit" "amtnode" "amefwriter" "ampw" "ambcheader" "amcodeslot" "amturn" "amappstats" "amapp"
         "amdevtape" "amlivereloadreport" "amtapereplayreport" "amreloadauth" "amambpstreamreader" "amambshostgate"
-        "amvarlist" "amvarlistwindow" "amnativeserviceargs" "amanimengine" "amanimout" "amspringconfig" "amprimsection" "amprimpinned"
+        "amvarlist" "amvarlistwindow" "amanimengine" "amanimout" "amspringconfig" "amprimsection" "amprimpinned"
         "ambpop" "amwave3envblock" "amtreehdr" "amtprop" "amtbind" "amtpresent" "ammkey" "ambcview" "amflexitem"
         "amlazyin" "amlazyout" "amstructobj" "amlayoutstyle" "ampropentry" "ambindentry" "amvnodeobj" "nodeidx"
         "amdecayconfig" "amherorect"))
 
 ;; The native handle and iOS host records are not part of the Wasm bridge.
 (def- native-records () -> (list str)
-  '("amanimhandle" "amiospresentation" "amioslistwindow" "amnativeserviceargs" "amuikitops"))
+  '("amanimhandle" "amiospresentation" "amioslistwindow" "amuikitops"))
 
 ;; These public host declarations are freestanding even on native targets.
 (def- native-headers () -> (list str)
-  '("-include" "ext/touch/ios/am_ios_reconciler.h" "-include" "ext/touch/ios/am_ios_leaf_s.h"))
+  '("-include" "ext/touch/ios/am_ios_reconciler.h"))
 
-;; String and vector payloads still start just after AmObjHdr, but neither wrapper is a C record anymore.
-(def- payload-records () -> (list str) '("amstrobj" "amvecobj"))
+;; Records without a C declaration. String and vector payloads start just after AmObjHdr. am_ios_leaf_s.aln reads an index
+;; entry as two u32 words, and the iOS test ABI writes the service arguments.
+(def- alien-records () -> (list str) '("amstrobj" "amvecobj" "amiosindexentry" "amnativeserviceargs"))
 
-;; Pin the entire leaf-only inventory, including the member size and zero offset.
-(def- payload-facts ((xs (list str)) (m (map str i64))) -> (map str i64)
-  (if (null xs) m
-    (let ((name (car xs)))
-      (payload-facts (cdr xs) (put (put (put m (cat name ".size") 64) (cat name ".hdr.size") 64) (cat name ".hdr.offset") 0)))))
+;; Their full inventory in bytes, as (name offset size) with offset -1 for the record itself. w is the size of a usize.
+(def- alien-rows ((w i64)) -> (list (tuple str i64 i64))
+  (list (vec "amstrobj" -1 8) (vec "amstrobj.hdr" 0 8) (vec "amvecobj" -1 8) (vec "amvecobj.hdr" 0 8)
+        (vec "amiosindexentry" -1 8) (vec "amiosindexentry.key" 0 4) (vec "amiosindexentry.value" 4 4)
+        (vec "amnativeserviceargs" -1 (+ 9992 (* 3 w)))
+        (vec "amnativeserviceargs.has_title" 0 1) (vec "amnativeserviceargs.has_text" 1 1) (vec "amnativeserviceargs.has_url" 2 1)
+        (vec "amnativeserviceargs.title" 3 124) (vec "amnativeserviceargs.title_len" 128 w)
+        (vec "amnativeserviceargs.text" (+ 128 w) 7808) (vec "amnativeserviceargs.text_len" (+ 7936 w) w)
+        (vec "amnativeserviceargs.url" (+ 7936 (* 2 w)) 2056) (vec "amnativeserviceargs.url_len" (+ 9992 (* 2 w)) w)))
+
+;; The same rows as the bit facts that `layout` reads from debug info.
+(def- alien-facts ((rows (list (tuple str i64 i64))) (m (map str i64))) -> (map str i64)
+  (if (null rows) m
+    (let* ((r (car rows)) (name (at r 0)) (sized (put m (cat name ".size") (* 8 (at r 2)))))
+      (alien-facts (cdr rows) (if (< (at r 1) 0) sized (put sized (cat name ".offset") (* 8 (at r 1))))))))
 
 ;; Force inclusion of the C headers that own the bridge records and constants.
 (def- web-headers () -> (list str)
   (list "-include" "ext/touch/core/am_ambp_stream.h" "-include" "ext/touch/core/am_anim.h"
-        "-include" "ext/touch/core/am_layout_v2.h" "-include" "ext/touch/core/am_primitives.h"
-        "-include" "ext/touch/ios/am_ios_leaf_s.h"))
+        "-include" "ext/touch/core/am_layout_v2.h" "-include" "ext/touch/core/am_primitives.h"))
 
 ;; Take the text between a key and the next delimiter, or empty when absent.
 (def- part ((line str) (key str) (end str)) -> str
@@ -201,20 +212,20 @@
          (release (member "-DALIEN_TOUCH_RELEASE" flags))
          (wanted (if release (release-records all) all))
          (c (read-dump dump all)) (alien-dump (clang-dump clang ct header nil))
-         (alien (read-dump alien-dump wanted)) (payloads (read-dump alien-dump (payload-records)))
-         (pinned (payload-facts (payload-records) (map))))
+         (alien (read-dump alien-dump wanted)) (own (read-dump alien-dump (alien-records)))
+         (pinned (alien-facts (alien-rows (if web 4 8)) (map))))
         (if (not (and (complete? wanted c) (complete? wanted alien)))
           (progn (print (cat "[FAIL] " label ": a dump is empty or missing an engine record")) 1)
           (let ((bad (+ (compare "C" (map-keys c) c alien 0) (compare "Alien-S" (map-keys alien) alien c 0)
-                        (compare "payload" (map-keys pinned) pinned payloads 0)
-                        (compare "payload" (map-keys payloads) payloads pinned 0)
+                        (compare "fixed layout" (map-keys pinned) pinned own 0)
+                        (compare "Alien-S" (map-keys own) own pinned 0)
                         (if web (+ (check-constants clang ct c-flags dump)
                                    (if (packed-bridge? c release) 0
                                      (progn (print "[FAIL] packed Wasm bridge field relationship changed") 1))
                                    (if (app-abi? (app-offsets) c) 0
                                      (progn (print "[FAIL] offsets in compiled Wasm32 app modules changed") 1))) 0))))
             (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") label ": " (str (map-len c)) " shared layout checks, "
-                        (str (map-len pinned)) " leaf-only layout checks"
+                        (str (map-len pinned)) " Alien-only layout checks"
                         (if web (cat ", " (str (- (len (wasm-abi-rows)) (if release 1 0))) " constant checks") "")))
             bad))))
 

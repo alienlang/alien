@@ -92,7 +92,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     it drops ALL non-pointer parameter types (not only integer width and signedness; pre-existing parser quirk at line 287)
     and target-specific preprocessor branches (the only one today is the `__wasm32__` `AmAnimHandle` typedef, which this
     text comparison does not expand per target).
-  - `tests/touch/touch_test_abi.c` (`_Static_assert` function/field-type checks) pins exact C function and struct field
+  - `tests/touch/c11/touch_abi_check.aln` (declarations and debug info of Clang and GCC) pins exact C function and struct field
     types on compiled targets, EXCEPT the underlying scalar type of the Wasm `AmAnimHandle` typedef: on `__wasm32__`
     only `sizeof(AmAnimHandle) == 8` is pinned independently, and both the header declarations and the checks spell the
     type as `AmAnimHandle`, so changing `int64_t` to `double` still passes with size 8.
@@ -115,8 +115,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     and 26 match the same-valued `AM_PROP_*` entries of `am_protocol.h`, but animation-only 30 (scroll X), 31
     (scroll Y) and 32 (hero progress) do NOT live there (`am_protocol.h` has `AM_PROP_INPUT_TYPE`, `AM_PROP_RETURN_KEY`
     and `AM_PROP_FOCUSED` at those numbers).
-- The iOS leaf XCFramework now stages Typed Alien-S compiler declarations alongside its source-build C boundary.
+- The iOS leaf XCFramework now stages the declarations that the Typed Alien-S compiler emits, and nothing written by hand.
   The staged core and iOS headers can be included together in either order. The public UIKit and reconciler headers are unchanged.
+  - `ext/touch/ios/am_ios_leaf_s.h` is gone: no C, Objective-C or Swift file included it. A package that
+    `touch_cli.aln pack --target ios` writes now has no such file. Pack into a new folder when you upgrade, because an old
+    folder keeps the header of the last run.
+  - The staged iOS header no longer has `AmIosIndexEntry`, `AmNativeServiceArgs` and the inline
+    `am_validate_native_service_json`. The 99 declarations that the compiler emits stay, `am_nsv_parse` among them. A caller
+    of the inline function passes its own buffers to `am_nsv_parse` (124 bytes for the title, 7,808 for the text, 2,056 for the
+    URL and 32 for a key) and reads the three lengths and the flags from the four words of the result: bit 0 a title, bit 1 a
+    text, bit 2 a URL. An index entry is two `uint32_t` words, the key and the value.
 - **Per-module compiler build:** Declare the AArch64 ACR object writers' `!try` effects so `compiler-fast` can compile them.
 - **Compiler macro expansion:** The host evaluator now packs runtime tables with a bounded native codec instead of
   interpreting the codec for every table. It checks the prepared macro and helpers before selecting the native path.

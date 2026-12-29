@@ -89,10 +89,10 @@
     (+ (same (cat (if alien "Alien-S sizeof " "C sizeof ") name) (nth 2 r) (dw/byte-size info id ptr))
        (sum-check (lambda ((m any)) -> i64 (check-member info ptr alien name id m)) (cddr (cdr r)) 0))))
 
-;; The C phase gates omit adapter rows; only full builds enforce production symbol absence.
+;; The C phase gates omit adapter rows; only full builds enforce production symbol absence. No C build has an alien record.
 (def- built? ((condition any) (bits i64) (phase sym)) -> bool
   (cond ((eq phase 'phase0) (member condition '(all phase0)))
-        ((eq condition 'phase0) nil)
+        ((member condition '(phase0 alien)) nil)
         ((or (null condition) (eq condition 'all)) t)
         ((eq condition 'dev) (= (fxand bits 1) 0))
         ((eq condition 'vm) (= (fxand bits 2) 0))
@@ -214,7 +214,7 @@
 (def- expected-counts ((phase sym) (bits i64) (wasm bool)) -> (list i64)
   (cond ((eq phase 'phase0) '(2 7 42 28))
         ((eq phase 'anim) (if wasm '(6 32 0 20) '(6 34 0 20)))
-        (t (nth bits '((52 362 56 73) (48 352 54 55) (52 362 56 64) (48 352 54 54))))))
+        (t (nth bits '((51 357 56 73) (47 347 54 55) (51 357 56 64) (47 347 54 54))))))
 
 ;; Each header is forced into the compiler's input in dependency order.
 (def- includes ((names (list str))) -> (list str)
@@ -225,7 +225,7 @@
   (includes
     (cond ((eq phase 'phase0) '("am_aot_rt.h" "am_arena.h")) ((eq phase 'anim) '("am_anim.h"))
           (t '("am_aot_rt.h" "am_arena.h" "am_runtime.h" "am_ambp_stream.h" "am_layout_v2.h" "am_primitives.h"
-               "am_ios_reconciler.h" "am_ios_leaf_s.h" "am_anim.h")))))
+               "am_ios_reconciler.h" "am_anim.h")))))
 
 ;; Replay the old bad assertions as altered facts against the same compiler evidence.
 (def- drift-rows ((phase sym) (bits i64)) -> (list any)
@@ -243,26 +243,30 @@
            (fn "am_ios_host_tape_count" i32 (*c "AmIosHost")) (member "AmPatchEnvelope" "patch_len" 28 u32)
            (fn "am_ios_host_apply_patch" i32 (* "AmIosHost") (*c "AmPatchEnvelope") (* i32))
            (member "AMUIKitOps" "set_prop_i32" 64 (fn i32 (* void) u32 u32 i32))
-           (size "AmIosIndexEntry" 9) (member "AmBpOp" "h" 36 i32) (member "AmBpOp" "w" 36 u32)
+           (member "AmBpOp" "h" 36 i32) (member "AmBpOp" "w" 36 u32)
            (value "AM_EV_TAP" 3)))
         ((= bits 1)
-         '((member "AmAppStats" "frame_arena_peak" 12 u32) (member "AmNativeServiceArgs" "has_url" 2 u8)
+         '((member "AmAppStats" "frame_arena_peak" 12 u32)
            (fn "am_pw_set_str" void (* "AmPw") u32 u16 (*c u8) u32)
            (fn "am_ios_host_load_bytecode" i32 (* "AmIosHost") (*c u8))
            (member "AmIosListWindow" "item_h_q4" 16 u32)))
         ((= bits 2)
-         '((member "AmTNode" "x" 44 u32) (member "AmIosListWindow" "scroll_gen" 60 u32)
-           (member "AmNativeServiceArgs" "text_len" 7952 size)))
+         '((member "AmTNode" "x" 44 u32) (member "AmIosListWindow" "scroll_gen" 60 u32)))
         (t nil)))
 
+;; The same for the records that only am_layouts.als declares.
+(def- alien-drift-rows () -> (list any)
+  '((size "AmIosIndexEntry" 9) (member "AmIosIndexEntry" "value" 0 u32) (member "AmNativeServiceArgs" "has_url" 2 u16)
+    (member "AmNativeServiceArgs" "text_len" 7952 size)))
+
 ;; A valid baseline must reject each mutated offset, size, type, value or prototype.
-(def- drift-rejected? ((info dw/Info) (ptr i64) (m (map str str)) (decls (map str (list any))) (r any)) -> bool
-  (let ((label (cadr r)) (wanted (if (eq (car r) 'gone) 0 (nth 2 r))))
+(def- drift-rejected? ((info dw/Info) (ptr i64) (alien bool) (m (map str str)) (decls (map str (list any))) (r any)) -> bool
+  (let* ((label (cadr r)) (wanted (if (eq (car r) 'gone) 0 (nth 2 r))) (id (record-id info (if alien (string-downcase label) label))))
     (cond ((eq (car r) 'gone) (null (h/constant (put m label label) info label)))
           ((eq (car r) 'member)
-           (let ((actual (actual-member info ptr nil label (record-id info label) wanted)))
-             (and (car actual) (not (equal actual (expected-member info nil label (cddr r)))))))
-          ((eq (car r) 'size) (let ((n (dw/byte-size info (record-id info label) ptr))) (and (> n 0) (not (= n wanted)))))
+           (let ((actual (actual-member info ptr alien label id wanted)))
+             (and (car actual) (not (equal actual (expected-member info alien label (cddr r)))))))
+          ((eq (car r) 'size) (let ((n (dw/byte-size info id ptr))) (and (> n 0) (not (= n wanted)))))
           ((eq (car r) 'layout) (let ((n (layout-value info label ptr nil))) (and n (not (= n wanted)))))
           ((eq (car r) 'value) (let ((n (h/constant m info label))) (and n (not (= n wanted)))))
           ((eq (car r) 'fn)
@@ -271,11 +275,11 @@
           (t (error "unknown ABI fault control")))))
 
 ;; Check the selected fault cases only after the unmodified baseline succeeded.
-(def- drift-controls ((label str) (info dw/Info) (ptr i64) (m (map str str)) (decls (map str (list any))) (rows (list any)))
+(def- drift-controls ((label str) (info dw/Info) (ptr i64) (alien bool) (m (map str str)) (decls (map str (list any))) (rows (list any)))
   -> i64 !io
   (if (null rows) 0
     (let ((bad (sum-check (lambda ((r any)) -> i64
-                            (same (cat "reject mutated ABI fact " (str r)) t (drift-rejected? info ptr m decls r))) rows 0)))
+                            (same (cat "reject mutated ABI fact " (str r)) t (drift-rejected? info ptr alien m decls r))) rows 0)))
       (if (= bad 0) (print (cat "[PASS] " label ": " (str (len rows)) " mutated ABI facts rejected")) nil)
       bad)))
 
@@ -352,7 +356,7 @@
                 (if full (cat (str (apply + actual)) " rows (size/member/constant/prototype " (str actual) ")")
                   (cat "without debug info, " (str (len (macro-rows (append cs pins)))) " macros and " (str (len fns)) " declared names"))))
     (if (= bad 0)
-      (drift-controls (cat name " " label) info ptr m decls
+      (drift-controls (cat name " " label) info ptr nil m decls
         (if full (append (drift-rows phase bits) (if (equal label "freestanding full") '((member "AmApp" "turn.token" 195520 u64)) nil))
           (macro-drift cs)))
       bad)))
@@ -382,9 +386,13 @@
            (bad (+ (same "retired adapter prototype count" 4 (len rows))
                    (sum-check (lambda ((r any)) -> i64 (if full (check-fn info decls r) (check-declared decls r))) rows 0))))
       (+ bad (if (and full (= bad 0))
-               (drift-controls "retired adapter" info 8 (map) decls
+               (drift-controls "retired adapter" info 8 nil (map) decls
                  '((fn "am_mob_add" i64 i64 i64 (* i64)) (fn "am_mob_sub" void i64 i64 (* i64))
                    (fn "am_wr_i64" void (* u8) i32) (fn "am_rd_i64" i32 (*c u8)))) 0)))))
+
+;; The rows of records that C does not declare.
+(def- alien-rows ((rows (list any))) -> (list any)
+  (cond ((null rows) nil) ((eq (nth 1 (car rows)) 'alien) (cons (car rows) (alien-rows (cdr rows)))) (t (alien-rows (cdr rows)))))
 
 ;; Verify the entire duplicate driver projection, including nested and indexed members.
 (def- check-alien-layouts ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs !fs-ro !io)
@@ -393,12 +401,13 @@
                        ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux") (t "x86-64-linux")))
          (hdr (probe/emit-layouts dir target))
          (info (dw/read-info (or (h/compile-info cc (list "-include" hdr) (cat dir "/alien") nil) "")))
-         (bad (+ (sum-check (lambda ((r any)) -> i64 (check-record info 8 t r)) (append (nth 0 tb) (pin-structs)) 0)
+         (bad (+ (same "Alien-only row counts" '(2 7 0 0) (counts (alien-rows (nth 0 tb)) nil nil 0))
+                 (sum-check (lambda ((r any)) -> i64 (check-record info 8 t r)) (append (nth 0 tb) (pin-structs)) 0)
                  (sum-check (lambda ((r any)) -> i64
                    (let ((value (layout-value info (car r) 8 t)))
                      (if value (same (cat "Alien-S layout " (car r)) (nth 2 r) value) 0))) (nth 1 tb) 0))))
     (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") "native driver projection against am_layouts.als (" (h/compiler-path cc) ")"))
-    bad))
+    (if (= bad 0) (drift-controls "am_layouts.als" info 8 t (map) (map) (alien-drift-rows)) bad)))
 (def- check-alien ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs !fs-ro !io)
   (if (null (h/compiler-dumper cc))
     (progn (print (cat "[SKIP] Touch ABI sizes, offsets, types and enumerators with " (h/compiler-path cc) ": llvm-dwarfdump not found")) 0)

@@ -135,7 +135,8 @@
                  (b-o2 (sh/path-join wd "ios_unit"))
                  (receipt (sh/path-join wd "ios_receipt"))
                  (compile (if (fx>= r-so 0)
-                            (drv/compile-driver root (sh/path-join root "tests/touch/leaf_s/ios_scalar/ios_scalar_cases.aln") drv nil)
+                            (drv/compile-driver root (sh/path-join root "tests/touch/leaf_s/ios_scalar/ios_scalar_cases.aln") drv
+                              (list "--lib-dir" (sh/path-join root "tests/touch/c11")))
                             (vec 1 "" "")))
                  (c-o2 (if (fx= (at compile 0) 0) (sh/exec-cmd (list cc drv obj "-lm" "-o" b-o2) "") compile))
                  (build (if (fx= (at c-o2 0) 0) (drv/host-driver cc root wd obj receipt nil) c-o2))

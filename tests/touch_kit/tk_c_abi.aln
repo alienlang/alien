@@ -1,9 +1,9 @@
-;;; Build the C11 validator of native-service requests for the Alien FFI cases without a generated C translation unit, and pin the C ABI that
-;;; the native driver reads by offset. The parsers of the iOS Kit are Typed Alien-S and have their cases in ios/parse_cases.aln.
-(module tk_parser_obj
+;;; Pin the C ABI that the native driver reads by offset or calls, without a generated C translation unit. The parsers of the iOS Kit are
+;;; Typed Alien-S and have their cases in ios/parse_cases.aln.
+(module tk_c_abi
   (import sh :as sh)
   (import str :as s)
-  (export build check-metadata)
+  (export check check-metadata)
 
   ;; Compiler failures must never be reported as optional-tool skips.
   (def- run! ((argv (list str)) (input str) (label str)) -> str !exec
@@ -107,9 +107,9 @@
           (pin (car p) (if (integerp got) (str got) value) (cdr p)))
         (check-constants facts kind (cdr xs)))))
 
-  ;; Both compilation modes see the generated leaf ABI, the engine types and the C inline wrapper.
+  ;; Both compilation modes see the generated leaf ABI and the engine types.
   (def- header-args ((nsv-header str)) -> (list str)
-    (list "-include" nsv-header "-include" "ext/touch/core/am_runtime.h" "ext/touch/ios/am_ios_leaf_s.h"))
+    (list "-include" nsv-header "-include" "ext/touch/core/am_runtime.h" "/dev/null"))
 
   ;; AST types preserve signedness and pointee widths that the raw FFI cannot check.
   (def- check-prototypes ((cc str) (headers (list str)) (xs (list (pair str str)))) -> bool !exec
@@ -125,7 +125,6 @@
   ;; Retain the old C shim's ABI, wire constant, and prototype pins in Alien.
   (def- check-abi ((cc str) (headers (list str)) (lines (list str))) -> bool !exec
     (let ((facts (index-debug lines (map))))
-      (check-layout facts "AmNativeServiceArgs" 10016 nil)
       (check-layout facts "AmTNode" 0 '(("extra_off" . 24) ("prop_count" . 28) ("field_id" . 36) ("total_items" . 68)))
       (check-layout facts "AmTProp" 0 '(("prop_id" . 0) ("is_str" . 2) ("str_off" . 8) ("str_len" . 12)))
       (check-layout facts "AmPatchEnvelope" 72 nil)
@@ -143,24 +142,13 @@
           ("AM_PROP_NATIVE_KIND" . "108") ("AM_PROP_NATIVE_CONFIG" . "109")))
       (check-prototypes cc headers
         '(("am_app_read_effects" . "int (AmApp *, const uint8_t **, uint32_t *)")
-          ("am_validate_native_service_json" . "int (const char *, const uint8_t *, size_t, AmNativeServiceArgs *)")))))
+          ("am_nsv_parse" . "int64_t (const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t *)")))))
 
-  ;; Publish the one named function that Clang emitted from the header as an internal function.
-  (def- expose ((ir str) (name str)) -> str
-    (let* ((head (cat "\ndefine internal i32 @" name "(")) (i (s/index-of ir head)))
-      (if (fx< i 0) (error (cat "TouchKit C11 parser missing from Clang output: " name))
-        (cat (sub ir 0 i) "\ndefine i32 @" name "(" (sub ir (fx+ i (len head)) (len ir))))))
-
-  ;; Emit the static definitions from the shipped header, then give only the validator external linkage.
-  ;; Clang's final optimization drops the remaining unreferenced internal functions.
-  (def build ((cc str) (dir str) (nsv-header str)) -> str !exec
-    (let* ((headers (header-args nsv-header)) (obj (cat dir "/tk_parser.o"))
-           (ir (run! (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c" "-Dinline="
-                                   "-O2" "-g" "-fstandalone-debug" "-fno-eliminate-unused-debug-types" "-fdebug-macro"
-                                   "-Xclang" "-femit-all-decls" "-Xclang" "-disable-llvm-passes" "-S" "-emit-llvm" "-o" "-") headers)
-                     "" "TouchKit C11 parser frontend")))
-      (check-abi cc headers (s/split-lines ir))
-      (run! (list cc "-x" "ir" "-O2" "-c" "-" "-o" obj)
-        (expose ir "am_validate_native_service_json")
-        "TouchKit C11 parser object")
-      obj)))
+  ;; Compile an empty unit for the debug types and macros of the forced headers, then check them.
+  (def check ((cc str) (nsv-header str)) -> bool !exec
+    (let* ((headers (header-args nsv-header))
+           (ir (run! (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c"
+                                   "-g" "-fstandalone-debug" "-fno-eliminate-unused-debug-types" "-fdebug-macro"
+                                   "-S" "-emit-llvm" "-o" "-") headers)
+                     "" "TouchKit C11 ABI frontend")))
+      (check-abi cc headers (s/split-lines ir)))))

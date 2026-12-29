@@ -241,7 +241,7 @@
     (let* ((src (source "ios"))
            (decls (marker src "(extern-c c_strlen")) (lookup (marker src ";; Core implementations can delegate"))
            (worker (marker src ";; The callback's record is borrowed"))
-           (validation (marker src ";; Reproduce the header adapter")))
+           (validation (marker src ";; Check one native-service request")))
       (cat layouts "\n" (if threaded (sub src 0 (marker src "(extern-c mode_fn")) "")
            (sub src decls lookup) (if threaded (sub src worker validation) "") (sub src validation (len src)))))
 

@@ -1,4 +1,6 @@
 ;;; Exercise the live reconciler leaf with independently initialized ABI records.
+(import touch_abi :only (abi-off abi-size))
+
 (extern-c index-get "am_ios_s_index_get" ((p c-ptr) (n i64) (k i64)) -> i64)
 (extern-c index-op "am_ios_s_index_op" ((p c-ptr) (n i64) (k i64) (v i64)) -> i64)
 (extern-c rehash "am_ios_s_index_rehash" ((p c-ptr) (n i64) (q c-ptr) (m i64)) -> i64)
@@ -50,6 +52,11 @@
 (def- wire ((p int) (s str)) -> int !ffi (progn (ffi-write-bytes p (len s) s) p))
 (def- off ((p int) (n i64)) -> int !ffi (ffi-ptr-add p n))
 
+;; True if entry i of an index holds this key and value where AmIosIndexEntry has them. The leaf itself counts u32 words.
+(def- entry? ((p int) (i i64) (key i64) (value i64)) -> bool !ffi
+  (let ((e (off p (* i (abi-size "AmIosIndexEntry")))))
+    (and (= (ffi-read-u32 e (abi-off "AmIosIndexEntry" "key")) key) (= (ffi-read-u32 e (abi-off "AmIosIndexEntry" "value")) value))))
+
 ;; Cover backward-shift indexing as well as pending scroll acknowledgement and jump retirement.
 (def- index-cases ((p int)) -> i64 (!io !ffi)
   (let ((p2 (off p 128)) (ps (off p 384)) (idx (off p 512)) (a (off p 640)) (m (off p 680)) (j (off p 704)))
@@ -69,6 +76,9 @@
       (let ((id (* 10 (+ i 1))) (r (off ps (* 32 i))))
         (w! r 0 id) (q! r 1 (* id 10)) (w! r 4 (+ i 1)) (w! r 5 (+ 5 (* 2 i))) (w! r 6 (+ i 2))
         (ck 15 (= (index-op idx 4294967312 id (+ i 1)) 1))))
+    (let ((two (off p 1536)))
+      (ck 193 (and (= (index-op two 4294967298 7 9) 1) (= (index-op two 4294967298 8 10) 1)
+                   (or (and (entry? two 0 7 9) (entry? two 1 8 10)) (and (entry? two 0 8 10) (entry? two 1 7 9))))))
     (put-words m (list 3 16 20) 0 t) (ck 16 (= (pending 0 idx 0 m 0) 1))
     (put-words a (list 10 1 5 20 2 999) 0 nil) (q! m 2 2)
     (ck 17 (and (= (pending ps idx a m 2) 2) (= (q m 0) 2)))
