@@ -44,32 +44,8 @@
         (split-bt-leaves bs hi n
           (cons (list 'leaf clen (cat "(ByteTree.leaf " (pack-chunk-nat bs pos hi (fx- hi 1) 0) " " (str clen) ")")) acc)))))
 
-  (def- merge-bt-pass ((xs (list any)) (acc (list any))) -> (list any)
-    (cond ((null xs) (reverse acc))
-          ((null (cdr xs)) (reverse (cons (car xs) acc)))
-          (t (let ((a (car xs)) (b (car (cdr xs))))
-               (merge-bt-pass (cdr (cdr xs))
-                 (cons (list 'node (fx+ (nth 1 a) (nth 1 b)) (nth 1 a) a b) acc))))))
-
-  (def- merge-bt-tree ((xs (list any))) -> any
-    (cond ((null xs) (list 'leaf 0 "(ByteTree.leaf 0 0)"))
-          ((null (cdr xs)) (car xs))
-          (t (merge-bt-tree (merge-bt-pass xs nil)))))
-
-  ;; Explicit-stack tail-recursive O(B) flattener: emits each node/leaf fragment once, single `string-join`!
-  (def- flatten-bt-loop ((stk (list any)) (acc (list str))) -> str
-    (if (null stk) (string-join (reverse acc) "")
-      (let ((cur (car stk)) (rest (cdr stk)))
-        (cond
-          ((stringp cur) (flatten-bt-loop rest (cons cur acc)))
-          ((eq (car cur) 'leaf) (flatten-bt-loop rest (cons (nth 2 cur) acc)))
-          (t (flatten-bt-loop
-               (cons (cat "(ByteTree.node " (str (nth 2 cur)) " ")
-                 (cons (nth 3 cur) (cons " " (cons (nth 4 cur) (cons ")" rest))))) acc))))))
-
   (def bytes-to-bytetree-lean ((bs str)) -> str
-    (if (fx= (len bs) 0) "(ByteTree.leaf 0 0)"
-      (flatten-bt-loop (list (merge-bt-tree (split-bt-leaves bs 0 (len bs) nil))) nil)))
+    (eob/render-bytetree-leaves (split-bt-leaves bs 0 (len bs) nil)))
 
   (def- assoc-cl ((key any) (xs any)) -> any
     (cond ((not (pairp xs)) nil)
