@@ -1060,6 +1060,41 @@
                  (same "a million drafts" (list all (len (e/serve-spec-drafts h 999999))) (list 1000000 999999)))
            0)))
 
+;; Limits of the options, the pool and the driver's codes, each at the last value on one side and the first on the
+;; other.
+(def- t-edges () -> i64
+  (let* ((with (lambda ((k sym) (v any)) -> i64 (code (put (cfg 8) k v)))) (a (ask (rig (cfg 16)) (nums 0 20) 4))
+         (poisons (lambda ((rc i64)) -> any
+                    (get (e/serve-health (rig-e (answer a (e/make-serveresult rc nil nil)))) 'poisoned)))
+         (temp (lambda ((v i64)) -> i64
+                 (e/submitted-rc (e/serve-submit (rig-e a) (map 'prompt (list 1 2) 'max-tokens 4 'temp-milli v)))))
+         ;; Blocks for room that holds n of them once 512 MiB stay spare.
+         (pool (lambda ((n int)) -> i64 (e/serve-kv-budget-blocks (+ 536870912 (* n 2097152)) 0 1000 0 2097152)))
+         ;; Blocks of a one-layer engine with this many KV heads, asked for n of them or, for 0, for all of 32 TiB.
+         (held (lambda ((heads i64) (n i64)) -> any
+                 (let ((c (-> (cfg n) (put 'layers 1) (put 'kv-heads heads))))
+                   (get (e/serve-model-info
+                          (engine (if (fx= n 0)
+                                      (-> c (put 'total-bytes 35184372088832) (put 'free-bytes 35184372088832))
+                                      c)))
+                        'kv-blocks))))
+         (whole (e/arena-bytes (e/serve-arena (rig-e a))))
+         (fits (lambda ((free int)) -> i64 (code (put (cfg 16) 'free-bytes free)))))
+    (total (list (same "the lowest of the sticky codes from 714" (list (poisons 713) (poisons 714)) (list nil t))
+                 (same "the highest of the sticky codes from 714" (list (poisons 719) (poisons 720)) (list t nil))
+                 (same "most layers" (list (with 'layers 1024) (with 'layers 1025)) (list 0 -1))
+                 (same "largest vocabulary" (list (with 'vocab 2147483647) (with 'vocab 2147483648)) (list 0 -1))
+                 (same "highest temperature" (list (temp 1000000) (temp 1000001)) (list 0 -1))
+                 (same "largest pool" (list (pool 134217726) (pool 134217727) (pool 134217728))
+                       (list 134217726 134217727 134217727))
+                 ;; Blocks times heads times 16 stays below 2^31. 511 divides 2^27 - 1, so one less changes its count.
+                 (same "largest pool of an engine"
+                       (list (held 1024 131070) (held 1024 131071) (held 1024 131072) (held 1024 0) (held 511 262657)
+                             (held 511 262658))
+                       (list 131070 131071 131071 131071 262657 262657))
+                 (same "an arena of all free bytes" (list (fits whole) (fits (- whole 1))) (list 0 -2)))
+           0)))
+
 ;;; ---- Soak ----
 
 ;; Pseudorandom numbers, and one below n made of s.
@@ -1386,8 +1421,8 @@
 (def main () -> i64 (!ffi !io)
   (let ((n (total (list (t-plan) (t-config) (t-submit) (t-basic) (t-chunks) (t-cache) (t-preempt) (t-lines) (t-fork)
                         (t-cancel) (t-spec) (t-accepted) (t-undo) (t-faults) (t-memory) (t-handles) (t-drafts) (t-fair)
-                        (t-deltas) (t-sources) (t-counts) (t-limits) (t-flags) (t-soak) (t-launch) (t-layers) (t-wire)
-                        (t-scaling))
+                        (t-deltas) (t-sources) (t-counts) (t-limits) (t-edges) (t-flags) (t-soak) (t-launch) (t-layers)
+                        (t-wire) (t-scaling))
                   0)))
     (print (cat "PASS engine_serve_test: " (str n) " checks"))
     0))

@@ -982,6 +982,34 @@
   (if (stringp (p/ad-flux-config (flux-json) (flux-vae-json)
                                  (cat "{\"use_dynamic_shifting\":true,\"num_train_timesteps\":" n "}") nil))
       "refused" ""))
+;; "" for a model configuration that was accepted, else why it was not.
+(def- refusal ((x (or str p/ModelConfig))) -> str (if (stringp x) x ""))
+;; Limits of the checkpoints' block counts, the scheduler and the run: the last value on one side and the first on the
+;; other.
+(def- t-edges () -> i64
+  (let* ((f (p/ad-flux-dev nil)) (sched "{\"use_dynamic_shifting\":true}")
+         (blocks (lambda ((k str) (n str)) -> str
+                   (refusal (p/ad-flux-config (s/replace-all (flux-json) (cat k "2,") (cat k n ",")) (flux-vae-json)
+                                              sched nil))))
+         (dit (lambda ((n str)) -> str
+                (refusal (p/ad-dit-config (s/replace-all (dit-json) "\"num_layers\":2," (cat "\"num_layers\":" n ","))
+                                          (dit-vae-json) "{}"))))
+         (base (lambda ((n str)) -> str
+                 (refusal (p/ad-flux-config (flux-json) (flux-vae-json)
+                                            (cat "{\"use_dynamic_shifting\":true,\"base_image_seq_len\":" n "}") nil))))
+         (steps (lambda ((n i64)) -> str (p/ad-validate-run f (p/ad-default-run f 1 64 64 n 0 0)))))
+    (total (list (same "most FLUX double blocks"
+                       (list (blocks "\"num_layers\":" "64") (blocks "\"num_layers\":" "65"))
+                       (list "" "FLUX transformer config mismatch"))
+                 (same "most FLUX single blocks"
+                       (list (blocks "\"num_single_layers\":" "64") (blocks "\"num_single_layers\":" "65"))
+                       (list "" "FLUX transformer config mismatch"))
+                 (same "most DiT blocks" (list (dit "64") (dit "65")) (list "" "DiT transformer config mismatch"))
+                 ;; The longest sequence is 4096 when the scheduler doesn't say, and the shortest must be below it.
+                 (same "shortest and longest sequence" (list (base "4095") (base "4096"))
+                       (list "" "FLUX scheduler config invalid"))
+                 (same "most steps" (list (steps 256) (steps 257)) (list "" "batch or steps out of bounds")))
+           0)))
 ;; What the planner, the scheduler and the validator make of a run: the refusal, the arena, the steps and the plan.
 (def- verdict ((mc p/ModelConfig) (rc p/RunConfig)) -> (list any)
   (list (p/ad-validate-run mc rc) (p/slabplan-total (p/ad-plan-slab mc rc))
@@ -1788,7 +1816,7 @@
                          (t-create sg) (t-weights sg) (t-embeds sg) (t-handles sg) (t-failures sg) (t-entry sg)
                          (t-create-cleanup sg) (t-drain sg) (t-rollback sg) (t-regrow sg) (t-refused-text sg)
                          (same "fatal codes swept" (t-fatal (dit-ready sg 2) (fatal-codes) 0) 15) (t-dead sg)
-                         (t-dispatch sg) (t-wire sg))
+                         (t-dispatch sg) (t-wire sg) (t-edges))
                    0))
          (hits (sweeps sg 700)))
     (sweeps sg 1)
