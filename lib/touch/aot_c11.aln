@@ -804,7 +804,6 @@
                            "/* Do not edit: regenerate from source .aln via aot-emit-c11. */"
                            "#include \"am_aot_rt.h\""
                            "#include \"am_arena.h\""
-                           "#include \"am_mem.h\""
                            "")
                          (ce/emit-metering-helpers fns)
                          (cons (cat "/* Forward declarations for " (ce/d (len fns)) " user functions. */") decls)

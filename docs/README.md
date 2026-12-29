@@ -92,7 +92,7 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 
 ## Mobile, UI & Media
 
-- **[AlienTouch (`touch`)](touch.md)** ([Internals](internals/touch-internals.md)): Cross-platform native mobile UI framework for iOS, Android, and Web PWA.
+- **[AlienTouch (`touch`)](touch.md)** ([Internals](internals/touch-internals.md), [memory compatibility audit](internals/touch-memory-compatibility.md)): Cross-platform native mobile UI framework for iOS, Android, and Web PWA.
 - **[AlienTouch Kit (`touch_kit`)](touch-kit.md)**: Opt-in native navigation, sheets, forms, charts, theming, and device service kit.
 - **[AlienTouch Quickstart](touch-quickstart.md)** & **[AlienTouch FAQ](touch-faq.md)**: Fast path to building and shipping iOS/Android/Web apps.
 - **[Mobile Media (`media`)](media.md)**: Pure-Alien PNG, WebP, 48 MP JPEG, GIF, BMP, EXIF, and 1080p camera pipeline codecs.
