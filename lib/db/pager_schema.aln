@@ -594,7 +594,11 @@
        (let* (((s1 !i64-vec) (pg/pager-nowal (mark-clean st) on)) (ok (rd s1 (pg/pager-ix-found))))
          (wr (heap-remap (sync-err (mm/pager-mmap-remap s1)) t) (ux found) ok)))))
 
-  ;; Checkpoint (heap first) and close every file; returns 0, a PS-ERR-* code, or the pager's error code.
+  ;; Checkpoint (heap first) and close every file; returns 0, a PS-ERR-* code, or the pager's error code. After an error,
+  ;; and when heap.dat can't be synced, nothing that was staged since the last commit is written: the index would name rows
+  ;; that are not on the disk, and an overwritten row would be lost with them. The next open recovers the last commit.
+  ;; One case is still open: with a covering index and a full log buffer, the marker that close stages can push records out
+  ;; before heap.dat is synced.
   (def pschema-close ((st !i64-vec)) -> i64 (!fs !fs-ro !try)
     (if (fx= (rd st (ux magic)) 1) (close-open st) (closed-rc st)))
 
@@ -604,9 +608,10 @@
   ;; pschema-close of an open state.
   (def- close-open ((st0 !i64-vec)) -> i64 (!fs !fs-ro !try)
     (let* (((st !i64-vec) (heap-unmap (mark-clean st0))) (hfd (rd st (ux hfd))) (e0 (rd st (ux err)))
-           (hs (if (and (fx>= hfd 0) (fx= e0 0)) (fd-fdatasync hfd) 0)) (rc (mm/pager-mmap-close st))
+           (e1 (cond ((not (fx= e0 0)) e0) ((and (fx>= hfd 0) (fx< (fd-fdatasync hfd) 0)) (PS-ERR-IO)) (t 0)))
+           (rc (if (fx= e1 0) (mm/pager-mmap-close st) (mm/pager-mmap-crash-close st)))
            (_c (if (fx>= hfd 0) (fd-close hfd) 0)))
-      (cond ((not (fx= e0 0)) e0) ((not (fx= rc 0)) rc) ((fx< hs 0) (PS-ERR-IO)) (t 0))))
+      (if (fx= e1 0) rc e1)))
 
   ;; Close every file without flushing anything staged (what a process crash leaves); returns the error register.
   (def pschema-crash-close ((st !i64-vec)) -> i64 (!fs)

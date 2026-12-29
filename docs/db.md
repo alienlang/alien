@@ -452,6 +452,7 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
   - Every candidate is re-checked against the pk's current location (and, for inexact prefix buckets, against the stored value), so entries left by an overwrite or delete never match.
 - **Durability**:
   - Changes are staged in the WAL and become durable at `pschema-commit` (in sync mode the heap is `fdatasync`ed before the WAL, but [not always](#known-problem-a-power-failure-can-destroy-older-rows-dbpager_schema)); every update orders its steps (new index entries, the pk entry, then old entries) so any crash prefix only leaves entries the location check filters.
+  - After an error nothing staged since the last commit is written any more, also not by `pschema-close`, which returns the error. A refused query counts as one: after `pschema-idx-lookup` on a column without an index, `pschema-close` drops the rows that were staged before it.
   - Covered by [`tests/db/storage/w10_storage_floors_test.aln`](../tests/db/storage/w10_storage_floors_test.aln); scales to **10M rows in a 16 MiB pool** (`158 MiB` VmHWM, [section 11](internals/db-internals.md#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3)).
 - **Covering indexes**: `pschema-add-covering-index` keeps an index exact under every put, batch (overwrites and repeated pks) and delete, so a query skips the per-candidate primary lookup.
   - A dirty marker (pager key `-1`) is staged before the first change after each commit and reset at every commit point; an open that finds it set rebuilds the covering slots.
