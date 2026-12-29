@@ -1,0 +1,678 @@
+;;; Pure-Alien CUDA Plan Compiler, Pointer-Patch Executor and Graph Engine.
+;;; The caller threads the returned session and driver through every operation.
+;;; Poison is sticky: every driver submission passes the common boundary and a
+;;; failed join quarantines all registered storage without any free or unload.
+;;; A call that sets poison may return ERR_CUDA or ERR_TOO_LARGE rather than
+;;; ERR_SESSION_POISONED, so check the poison flag after every error.
+
+(module cuda_plan_exec
+  (import cuda_plan_exec_common :as c)
+  (import cuda_plan_exec_compile :as compiler)
+  (import cuda_plan_exec_io :as io)
+  (export plan-create plan-register plan-run! plan-run-handles! plan-run-repeat! plan-sync-io!
+          plan-free! plan-stats plan-patch-stats graph-run! plan-close! plan-ptx plan-opcodes plan-run-on-stream! plan-run-donate!)
+  (def plan-opcodes () -> map (compiler/opcode-catalog))
+  (def plan-ptx ((key str)) -> any (c/pe-ptx key))
+  (def plan-register ((s c/PeSession) (slots list)) -> any
+    (if (not (= (c/sg s 'poison) 0)) (c/fail "ERR_SESSION_POISONED" "session is poisoned") (io/register-slots s slots)))
+  (def plan-create ((s c/PeSession) (id int) (raw str)) -> any
+    (cond ((not (= (c/sg s 'poison) 0)) (c/fail "ERR_SESSION_POISONED" "session is poisoned"))
+          ((or (not (c/handle-p id)) (get (c/sg s 'plans) id)) (c/fail "ERR_INVALID_ARG" "invalid or duplicate plan id"))
+          (t (let ((p (compiler/compile-plan raw)))
+               (if (c/err-p p) p (c/ok (c/sp (c/sp s 'plans (put (c/sg s 'plans) id (cdr p))) 'residents
+                 (put (or (c/sg s 'residents) (map)) id (compiler/resident-handles (cdr p))))))))))
+  (def- store-graph ((s c/PeSession) (id int) (g map)) -> c/PeSession
+    (c/sp s 'graphs (put (c/sg s 'graphs) id g)))
+  (def- (loads! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (keys list)) -> (c/PeResult d) !e
+    (if (null keys)
+      (c/result s driver nil nil)
+      (let ((key (car keys)))
+        (if (get (c/sg s 'modules) key)
+          (loads! s driver (cdr keys))
+          (let* ((ptx (c/pe-ptx key))
+                 (r (if ptx (c/boundary! s driver 'load (list key ptx))
+                    (c/result s driver nil (c/fail "ERR_NO_CUDA" "missing live PTX emitter")))))
+            (cond
+              ((c/re r) r)
+              ((not (c/handle-p (c/rv r)))
+               (c/result (c/poison (c/rs r) 999) (c/rd r) nil (c/fail "ERR_INTERNAL" "null module from driver")))
+              (t
+               (loads! (c/sp (c/rs r) 'modules (put (c/sg (c/rs r) 'modules) key (c/rv r))) (c/rd r) (cdr keys)))))))))
+  (def- (copies! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (kind sym) (rows list)) -> (c/PeResult d) !e
+    (copy-loop! s driver kind rows nil nil))
+  ;; Return the addresses of completed caller writes even if a later copy
+  ;; fails. An ordered copy can include staging rows whose destinations are private.
+  (def- (copy-loop! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (kind sym) (rows list) (visible any) (wrote list)) -> (c/PeResult d) !e
+    (if (null rows) (c/result s driver wrote nil)
+      (let ((r (c/boundary! s driver kind (car rows))))
+        (if (c/re r) (c/result (c/rs r) (c/rd r) wrote (c/re r))
+          (copy-loop! (c/rs r) (c/rd r) kind (cdr rows) visible
+            (if (or (eq visible t) (and visible (get visible (car (car rows)))))
+              (cons (car (car rows)) wrote) wrote))))))
+  (def- (copy-ordered! d !e :where (c/PlanExecDriver d !e))
+      ((ordered (c/PeResult d)) (visible any)) -> (c/PeResult d) !e
+    (if (c/re ordered) (c/result (c/rs ordered) (c/rd ordered) nil (c/re ordered))
+      (copy-loop! (c/rs ordered) (c/rd ordered) 'copy (nth 0 (c/rv ordered)) visible nil)))
+  (def- (allocs! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (xs list) (out list)) -> (c/PeResult d) !e
+    (if (null xs) (c/result s driver (reverse out) nil)
+      (let* ((a (car xs)) (r (c/boundary! s driver 'alloc (list (c/peslot-dtype a) (c/peslot-numel a)))))
+        (if (c/re r) (c/result (c/rs r) (c/rd r) (reverse out) (c/re r))
+          (let ((reg (if (get (c/sg s 'slots) (c/peslot-handle (c/rv r)))
+                       (c/fail "ERR_INTERNAL" "allocation reused a live handle")
+                       (io/register-slots (c/rs r) (list (c/rv r))))))
+            (if (c/err-p reg) (c/result (c/poison (c/rs r) 999) (c/rd r) (reverse out) reg)
+              (allocs! (cdr reg) (c/rd r) (cdr xs) (cons (c/rv r) out))))))))
+  ;; Order copy rows so no earlier destination clobbers a later source.
+  ;; Cyclic rows return nil without a temp; allocate exactly one staging
+  ;; buffer with room for distinct source slices and retry. Result value is (ordered temp-slots).
+  (def- (copies-ordered! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (rows list)) -> (c/PeResult d) !e
+    (let ((plain (io/ordered-copy-pairs rows 0)))
+      (if (or (null rows) plain) (c/result s driver (list (or plain nil) nil) nil)
+        (let* ((need (io/staging-nbytes rows))
+               (seed (c/make-peslot 1 0 9 need need nil nil nil nil nil))
+               (made (allocs! s driver (list seed) nil)))
+          (if (c/re made) (c/result (c/rs made) (c/rd made) (list nil nil) (c/re made))
+            (let* ((temp (car (c/rv made)))
+                   (ordered (io/ordered-copy-pairs rows (c/peslot-addr temp))))
+              (c/result (c/rs made) (c/rd made) (list ordered (list temp)) nil)))))))
+  ;; UNIQUE is shrunk only after its launch and a stream sync; the count must
+  ;; never exceed the input length. Callers free the capacity buffers on error.
+  (def- (shrink-unique! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (op c/PeOp) (args map) (out c/PeSlot)) -> (c/PeResult d) !e
+    (if (not (= (c/peop-id op) 23)) (c/result s driver out nil)
+      (let ((cnt (c/boundary! s driver 'unique-count (list (c/peslot-handle (get args 1))))))
+        (if (c/re cnt) cnt
+          (let ((n (c/rv cnt)) (inlen (c/peslot-numel (get args 1))))
+            (if (or (< n 0) (> n inlen))
+              (c/result (c/rs cnt) (c/rd cnt) nil (c/fail "ERR_CUDA" "unique count exceeds input"))
+              (c/result (c/rs cnt) (c/rd cnt)
+                (c/make-peslot (c/peslot-handle out) (c/peslot-addr out) (c/peslot-dtype out) n
+                  (* n (c/dtype-size (c/peslot-dtype out))) (c/peslot-readonly out) (c/peslot-state out) (c/peslot-owned out) nil nil)
+                nil)))))))
+  ;; prepare reserves output and scratch once, before capture. It returns
+  ;; (output-slot opaque-launch-data scratch-slots), all plain immutable data.
+  (def- (prepare! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (p c/PePlan) (inputs map) (i int) (regs map) (rows list) (owned list)) -> (c/PeResult d) !e
+    (if (= i (c/peplan-count p)) (c/result s driver (list regs (reverse rows) owned) nil)
+      (let* ((op (get (c/peplan-ops p) i)) (resolved (compiler/resolve-op op inputs regs (c/sg s 'slots)))
+             (bad (if (c/err-p resolved) resolved (compiler/validate-operands op (cdr resolved)))))
+        (if bad (c/result s driver (list regs (reverse rows) owned) bad)
+          (let ((r (c/boundary! s driver 'prepare (list op (cdr resolved) (compiler/output-meta op (cdr resolved))))))
+            (if (c/re r) (c/result (c/rs r) (c/rd r) (list regs (reverse rows) owned) (c/re r))
+              (let* ((data (c/rv r)) (raw (nth 0 data)) (scratch (nth 2 data))
+                     (all (cons raw scratch)) (reg (io/register-slots (c/rs r) all)))
+                (if (c/err-p reg)
+                    (c/result (c/poison (c/rs r) 999) (c/rd r) (list regs (reverse rows) owned) reg)
+                    (prepare! (cdr reg) (c/rd r) p inputs (+ i 1) (put regs i raw)
+                      (cons (list op (cdr resolved) data) rows) (append (new-slots (c/rs r) all) owned))))))))))
+  (def- (launches! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (rows list) (mode sym)) -> (c/PeResult d) !e
+    (if (null rows)
+      (c/result s driver nil nil)
+      (let* ((row (car rows))
+             (r (c/boundary! s driver 'launch (append row (list mode)))))
+        (if (c/re r) r (launches! (c/rs r) (c/rd r) (cdr rows) mode)))))
+  (def- remember-orphans ((s c/PeSession) (id int) (left list)) -> c/PeSession
+    (if (null left) s
+      (let ((orphans (or (c/sg s 'orphans) (map))))
+        (c/sp s 'orphans (put orphans id (append (get orphans id) left))))))
+  (def- (rollback-id! d !e :where (c/PlanExecDriver d !e)) ((r (c/PeResult d)) (id int) (slots list)) -> (c/PeResult d) !e
+    (cond
+      ((not (= (c/sg (c/rs r) 'poison) 0)) r)
+      ((null slots) (c/result (c/rs r) (c/rd r) nil (c/re r)))
+      (t (let* ((clean (c/free-slots! (c/rs r) (c/rd r) slots)) (s (c/rs clean)))
+           (if (not (= (c/sg s 'poison) 0)) clean
+             (c/result (remember-orphans s id (c/rv clean)) (c/rd clean) nil (or (c/re r) (c/re clean))))))))
+  (def- (release-failed! d !e :where (c/PlanExecDriver d !e))
+      ((clean (c/PeResult d)) (id int) (fresh list)) -> (c/PeResult d) !e
+    (if (not (= (c/sg (c/rs clean) 'poison) 0)) clean
+      (let ((s (remember-orphans (c/rs clean) id (c/rv clean))))
+        (if (null fresh) (c/result s (c/rd clean) nil (c/re clean))
+          (let ((more (c/free-slots-drained! s (c/rd clean) fresh)))
+            (c/result (remember-orphans (c/rs more) id (c/rv more)) (c/rd more) nil (or (c/re more) (c/re clean))))))))
+  ;; Incomplete writes block execution. Successful drains still permit teardown.
+  (def- (poison-after-error d) ((r (c/PeResult d)) (changed bool)) -> (c/PeResult d)
+    (let ((s (c/rs r)))
+      (if (and changed (c/re r) (= (c/sg s 'poison) 0))
+        (c/result (c/sp (c/poison s 1) 'mutation-poison t) (c/rd r) nil (c/re r)) r)))
+  (def- (mutation-error d) ((r (c/PeResult d)) (changed bool)) -> (c/PeResult d)
+    (if (and changed (= (c/sg (c/rs r) 'poison) 0))
+      (poison-after-error (c/result (c/rs r) (c/rd r) nil
+        (c/fail "ERR_SESSION_POISONED" "plan failed after external mutation")) t)
+      r))
+  (def- new-slots ((before c/PeSession) (xs list)) -> list
+    (drop-owned xs (c/sg before 'slots)))
+  (def- keep-outs ((all list) (outs list)) -> list
+    (drop-owned all (map-fold (lambda ((m map) (k any) (a any)) -> map (put m (c/peslot-handle a) t)) (map) (c/indexed outs))))
+  (def- drop-owned ((xs list) (kept map)) -> list
+    (cond
+      ((null xs) nil)
+      ((get kept (c/peslot-handle (car xs))) (drop-owned (cdr xs) kept))
+      (t (cons (car xs) (drop-owned (cdr xs) kept)))))
+  ;; Sequential eager execution matching C dispatch order.
+  (def- (eager-seq! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (p c/PePlan) (inputs map) (i int) (regs map) (owned list) (mutated bool)) -> (c/PeResult d) !e
+    (if (= i (c/peplan-count p)) (c/result s driver (list regs owned mutated) nil)
+      (eager-one! s driver p inputs i regs owned mutated)))
+  (def- (eager-one! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (p c/PePlan) (inputs map) (i int) (regs map) (owned list) (mutated bool)) -> (c/PeResult d) !e
+    (let* ((op (get (c/peplan-ops p) i)) (resolved (compiler/resolve-op op inputs regs (c/sg s 'slots)))
+           (bad (if (c/err-p resolved) resolved (compiler/validate-operands op (cdr resolved)))))
+      (if bad (c/result s driver (list regs owned mutated) bad)
+        (let ((r (c/boundary! s driver 'prepare (list op (cdr resolved) (compiler/output-meta op (cdr resolved))))))
+          (if (c/re r) (c/result (c/rs r) (c/rd r) (list regs owned mutated) (c/re r))
+            (let* ((data (c/rv r)) (raw (nth 0 data)) (all (cons raw (nth 2 data)))
+                   (reg (io/register-slots (c/rs r) all)) (owned1 (append (new-slots (c/rs r) all) owned)))
+              (if (c/err-p reg)
+                (c/result (c/poison (c/rs r) 999) (c/rd r) (list regs owned1 mutated) reg)
+                (let* ((regs1 (put regs i raw))
+                       (mut1 (or mutated (compiler/op-mutates-ext op)))
+                       (launch (c/boundary! (cdr reg) (c/rd r) 'launch (list op (cdr resolved) data 'eager))))
+                  (cond
+                    ((c/re launch) (c/result (c/rs launch) (c/rd launch) (list regs1 owned1 mut1) (c/re launch)))
+                    ((not (= (c/peop-id op) 23)) (eager-seq! (c/rs launch) (c/rd launch) p inputs (+ i 1) regs1 owned1 mut1))
+                    (t (let* ((drain (c/drain! (c/rs launch) (c/rd launch)))
+                              (shrunk (if (c/re drain) drain (shrink-unique! (c/rs drain) (c/rd drain) op (cdr resolved) raw))))
+                         (if (c/re shrunk)
+                           (c/result (c/rs shrunk) (c/rd shrunk) (list regs1 owned1 mut1) (c/re shrunk))
+                           (let* ((slot (c/rv shrunk))
+                                  (sess (c/sp (c/rs shrunk) 'slots (put (c/sg (c/rs shrunk) 'slots) (c/peslot-handle slot) slot))))
+                             (eager-seq! sess (c/rd shrunk) p inputs (+ i 1) (put regs1 i slot) owned1 mut1))))))))))))))
+  (def- (eager! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (id int) (p c/PePlan) (inputs list) (outputs list)) -> (c/PeResult d) !e
+    (let* ((seq (eager-seq! s driver p (c/indexed inputs) 0 (map) nil nil))
+           (data (c/rv seq)) (owned (nth 1 data)) (mutated (nth 2 data))
+           (reads (if outputs (append inputs (resident-slots s id nil)) nil)))
+      (if (c/re seq) (mutation-error (rollback-id! seq id owned) mutated)
+        (let* ((want (io/output-slots p (nth 0 data)))
+               (bad (if outputs (io/check-outputs want outputs) nil)))
+          (if bad
+            (mutation-error (rollback-id! (c/result (c/rs seq) (c/rd seq) nil bad) id owned) mutated)
+            (let* ((clone (and (not outputs) (view-output-p p (c/peplan-outputs p))))
+                   (reserve (if clone (allocs! (c/rs seq) (c/rd seq) want nil)
+                              (c/result (c/rs seq) (c/rd seq) (or outputs want) nil)))
+                   (out (c/rv reserve)) (all (if clone (append out owned) owned)))
+              (if (c/re reserve) (mutation-error (rollback-id! reserve id all) mutated)
+                (eager-finish! reserve id out all (if outputs out nil) want (or outputs clone) mutated reads s))))))))
+  (def- (eager-finish! d !e :where (c/PlanExecDriver d !e))
+      ((reserve (c/PeResult d)) (id int) (out list) (owned list) (reuse list) (want list) (need-copy bool)
+       (mutated bool) (reads list) (before c/PeSession)) -> (c/PeResult d) !e
+    ;; Only a completed reuse write that overlaps a buffer the plan reads can
+    ;; corrupt a retry. Disjoint caller reuse, reuse a failed copy never
+    ;; reached and internal repeat outputs never poison.
+    (let* ((rows (if need-copy (io/copy-pairs out want (map) 0 (c/sg (c/rs reserve) 'stream)) nil))
+           (ordered (copies-ordered! (c/rs reserve) (c/rd reserve) rows))
+           (all (append (nth 1 (c/rv ordered)) owned))
+           (copy (copy-ordered! ordered (if reuse (io/copy-destinations rows) nil)))
+           (published (and reuse (io/written-alias-p reads reuse (c/rv copy))))
+           (changed (or mutated published)))
+      (if (c/re copy)
+        (mutation-error (rollback-id! copy id all) changed)
+        (let ((clean (c/free-slots! (c/rs copy) (c/rd copy) (keep-outs all out))))
+          (if (c/re clean)
+            (poison-after-error (release-failed! clean id (if reuse nil (new-slots before out))) changed)
+            (c/result (c/rs clean) (c/rd clean) (cons published out) nil))))))
+  (def- view-output-p ((p c/PePlan) (outs list)) -> bool
+    (and outs (or (= (c/peop-id (get (c/peplan-ops p) (car outs))) 53) (view-output-p p (cdr outs)))))
+  ;; Failed captures are ended and the partial template destroyed before storage can
+  ;; be released. graph-end answers (ended . template); a stuck capture poisons.
+  (def- (abort! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d)) -> (c/PeResult d) !e
+    (if (not (= (c/sg s 'poison) 0))
+      (c/result s driver nil (c/fail "ERR_SESSION_POISONED" "capture storage quarantined"))
+      (let* ((end (c/boundary! s driver 'graph-end (list (c/sg s 'stream))))
+             (v (c/rv end)))
+        (cond
+          ((not (= (c/sg (c/rs end) 'poison) 0)) end)
+          ;; A numeric error payload means the capture never ended, so quarantine it.
+          ((or (not (pairp v)) (not (car v)))
+           (c/result (c/poison (c/rs end) 999) (c/rd end) nil (c/fail "ERR_SESSION_POISONED" "capture failed to end")))
+          (t
+           (let ((next (c/sp (c/rs end) 'capture nil)))
+             (if (c/handle-p (cdr v)) (c/boundary! next (c/rd end) 'graph-destroy (list (cdr v)))
+               (c/result next (c/rd end) nil nil))))))))
+  ;; Forget a destroyed exec before releasing storage, retaining every failed free.
+  (def- (destroy-drained! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (id int)) -> (c/PeResult d) !e
+    (let* ((g (or (get (c/sg s 'graphs) id) (map)))
+           (r (if (get g 'exec) (c/boundary! s driver 'graph-destroy (list (get g 'exec))) (c/result s driver nil nil))))
+      (if (c/re r) r
+        (let* ((next (store-graph (c/rs r) id (put g 'exec nil)))
+               (clean (c/free-slots-drained! next (c/rd r) (get g 'owned))))
+          (c/result (store-graph (c/rs clean) id (put (put g 'exec nil) 'owned (c/rv clean))) (c/rd clean) nil (c/re clean))))))
+  (def- (destroy! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (id int)) -> (c/PeResult d) !e
+    (let ((g (get (c/sg s 'graphs) id)))
+      (if (or (null g) (and (not (get g 'exec)) (null (get g 'owned)))) (c/result s driver nil nil)
+        (let ((r (c/drain! s driver)))
+          (if (c/re r) r (destroy-drained! (c/rs r) (c/rd r) id))))))
+  (def- (capture! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (id int) (p c/PePlan) (inputs list)) -> (c/PeResult d) !e
+    (let ((stage (allocs! s driver inputs nil)))
+      (if (c/re stage)
+        (rollback-id! stage id (c/rv stage))
+        (let* ((staged (c/rv stage))
+               (copy (copies! (c/rs stage) (c/rd stage) 'copy (io/copy-pairs staged inputs (map) 0 (c/sg s 'stream))))
+               (prep (if (c/re copy) (c/result (c/rs copy) (c/rd copy) (list (map) nil nil) (c/re copy))
+                       (prepare! (c/rs copy) (c/rd copy) p (c/indexed staged) 0 (map) nil nil)))
+               (data (c/rv prep))
+               (owned (append staged (nth 2 data))))
+          (if (c/re prep)
+            (rollback-id! prep id owned)
+            (let* ((warm (launches! (c/rs prep) (c/rd prep) (nth 1 data) 'warmup))
+                   (drain (if (c/re warm) warm (c/drain! (c/rs warm) (c/rd warm))))
+                   (begin (if (c/re drain) drain (c/boundary! (c/rs drain) (c/rd drain) 'graph-begin (list (c/sg s 'stream))))))
+              (if (c/re begin)
+                (rollback-id! begin id owned)
+                (let* ((run (launches! (c/sp (c/rs begin) 'capture t) (c/rd begin) (nth 1 data) 'capture)))
+                  (if (c/re run)
+                    (let ((aborted (abort! (c/rs run) (c/rd run))))
+                      (rollback-id! (c/result (c/rs aborted) (c/rd aborted) nil (or (c/re aborted) (c/re run))) id owned))
+                    (let* ((end (c/boundary! (c/rs run) (c/rd run) 'graph-end (list (c/sg s 'stream))))
+                           (v (c/rv end)))
+                      (cond
+                        ((not (= (c/sg (c/rs end) 'poison) 0)) end)
+                        ((or (not (pairp v)) (not (car v))) (c/result (c/poison (c/rs end) 999) (c/rd end) nil (c/fail "ERR_SESSION_POISONED" "capture failed to end")))
+                        ((c/re end) (let ((destroy (if (c/handle-p (cdr v)) (c/boundary! (c/sp (c/rs end) 'capture nil) (c/rd end) 'graph-destroy (list (cdr v)))
+                                                        (c/result (c/sp (c/rs end) 'capture nil) (c/rd end) nil nil))))
+                                      (rollback-id! (c/result (c/rs destroy) (c/rd destroy) nil (or (c/re destroy) (c/re end))) id owned)))
+                        (t
+                         (let ((inst (c/boundary! (c/sp (c/rs end) 'capture nil) (c/rd end) 'graph-instantiate (list (cdr v)))))
+                           (cond
+                             ((c/re inst)
+                              (let ((destroy (c/boundary! (c/rs inst) (c/rd inst) 'graph-destroy (list (cdr v)))))
+                                (rollback-id! (c/result (c/rs destroy) (c/rd destroy) nil (or (c/re destroy) (c/re inst))) id owned)))
+                             ((not (c/handle-p (c/rv inst)))
+                              (c/result (c/poison (c/rs inst) 999) (c/rd inst) nil (c/fail "ERR_INTERNAL" "null graph exec")))
+                             (t
+                              (let* ((old (or (get (c/sg (c/rs inst) 'graphs) id) (map)))
+                                     (g (put (put (put (put (put (put (put (io/bump old 'captures 1)
+                                           'exec (c/rv inst)) 'owned owned) 'staged staged) 'regs (nth 0 data))
+                                           'rows (nth 1 data)) 'signature (cons (c/sg s 'tf32) (io/signature inputs))) 'disabled nil)))
+                                (c/result (store-graph (pin-rows (c/pin-slots (c/rs inst) (c/rv inst) owned) (c/rv inst) (nth 1 data)) id (put g 'bindings nil)) (c/rd inst) g nil)))))))))))))))))
+  (def- pin-rows ((s c/PeSession) (exec int) (rows list)) -> c/PeSession
+    (if (null rows) s (pin-rows (c/pin-slots s exec (c/map-values (nth 1 (car rows)))) exec (cdr rows))))
+  (def (graph-run! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (exec int) (repeat int) (sync bool)) -> (c/PeResult d) !e
+    (if (or (< repeat 1) (> repeat 10000000)) (c/result s driver nil (c/fail "ERR_INVALID_ARG" "bad graph repeat"))
+      (let ((r (graph-loop! s driver exec repeat)))
+        (if (or (c/re r) (not sync)) r (c/drain! (c/rs r) (c/rd r))))))
+  (def- (graph-loop! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (exec int) (n int)) -> (c/PeResult d) !e
+    (if (= n 0) (c/result s driver nil nil)
+      (let ((r (c/boundary! s driver 'graph-launch (list exec (c/sg s 'stream)))))
+        (if (c/re r) r (graph-loop! (c/rs r) (c/rd r) exec (- n 1))))))
+  (def- input-mask ((xs list) (i int) (patch bool) (out map)) -> map
+    (if (null xs) out
+      (let ((a (car xs))) (input-mask (cdr xs) (+ i 1) patch
+        (put out i (and patch (> (c/peslot-nbytes a) 0) (= (mod (c/peslot-addr a) 256) 0)))))))
+  ;; A buffer with no graph pointer site cannot contribute a zero-copy hit.
+  (def- used-inputs ((p c/PePlan)) -> map
+    (map-fold (lambda ((m map) (i any) (op any)) -> map (used-refs (c/peop-refs op) m)) (map) (c/peplan-ops p)))
+  (def- used-refs ((refs list) (m map)) -> map
+    (if (null refs) m
+      (let ((r (car refs))) (used-refs (cdr refs)
+        (if (eq (c/peref-kind r) 'input) (put m (c/peref-index r) t) m)))))
+  (def- site-mask ((p c/PePlan) (mask map)) -> map
+    (let ((used (used-inputs p)))
+      (map-fold (lambda ((m map) (i any) (yes any)) -> map (put m i (and yes (get used i)))) (map) mask)))
+  (def- count-mask ((mask map)) -> int
+    (map-fold (lambda ((n int) (k any) (v any)) -> int (if v (+ n 1) n)) 0 mask))
+  (def- saved-bytes ((xs list) (mask map) (i int)) -> int
+    (if (null xs) 0 (+ (if (get mask i) (c/peslot-nbytes (car xs)) 0) (saved-bytes (cdr xs) mask (+ i 1)))))
+  (def- (replay! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (id int) (p c/PePlan) (inputs list) (outputs list) (flags int)) -> (c/PeResult d) !e
+    (let* ((g (get (c/sg s 'graphs) id))
+           (want (io/output-slots p (get g 'regs)))
+           (reserve (if outputs (c/result s driver outputs (io/check-outputs want outputs)) (allocs! s driver want nil)))
+           (out (c/rv reserve)))
+      (if (c/re reserve)
+        (if outputs reserve (rollback-id! reserve id out))
+        (let* ((patch (and (c/peplan-patch p) (not (= (mod (/ flags 2) 2) 0))))
+               (im (site-mask p (input-mask inputs 0 patch (map))))
+               (om (if patch (io/candidates (append inputs (resident-slots s id nil)) out) (map)))
+               (bindings (io/retarget-bindings (get g 'staged) inputs want out im om))
+               ;; Every replay explicitly restores canonical addresses when it cannot
+               ;; patch a caller range. No stale binding survives an overlap fallback.
+               (changed (not (equal bindings (or (get g 'bindings) (canonical-bindings g want)))))
+               (bound (if changed (c/boundary! (c/rs reserve) (c/rd reserve) 'graph-patch (list (get g 'exec) bindings))
+                        (c/result (c/rs reserve) (c/rd reserve) 0 nil)))
+               (stage-rows (if (c/re bound) nil (io/copy-pairs (get g 'staged) inputs im 0 (c/sg (c/rs bound) 'stream))))
+               (stage-ord (if (c/re bound) (c/result (c/rs bound) (c/rd bound) (list nil nil) (c/re bound))
+                            (copies-ordered! (c/rs bound) (c/rd bound) stage-rows)))
+               (stage (copy-ordered! stage-ord nil))
+               (run (if (c/re stage) stage (graph-run! (c/rs stage) (c/rd stage) (get g 'exec) 1 nil)))
+               (ran (not (c/re run)))
+               (out-rows (if ran (io/copy-pairs out want om 0 (c/sg (c/rs run) 'stream)) nil))
+               (out-ord (if ran (copies-ordered! (c/rs run) (c/rd run) out-rows)
+                          (c/result (c/rs run) (c/rd run) (list nil nil) (c/re run))))
+               (copy (copy-ordered! out-ord (if outputs (io/copy-destinations out-rows) nil)))
+               (temps (append (nth 1 (c/rv stage-ord)) (nth 1 (c/rv out-ord))))
+               (fresh (if outputs nil out))
+               (reads (append inputs (resident-slots s id nil)))
+               ;; The graph wrote patched outputs itself, and copies wrote the
+               ;; rest they reached. Untouched reuse cannot block an eager retry.
+               (published (and ran outputs
+                            (io/written-alias-p reads outputs (append (io/masked-addrs out om) (c/rv copy)))))
+               (done (if (or (c/re copy) (= (mod flags 2) 1)) copy (c/drain! (c/rs copy) (c/rd copy)))))
+          (if (c/re done)
+            (let* ((destroy (if (not (= (c/sg (c/rs done) 'poison) 0)) done
+                              (destroy! (c/rs done) (c/rd done) id)))
+                   (broken (disable-graph (c/rs destroy) id))
+                   (clean (rollback-id! (c/result broken (c/rd destroy) nil (or (c/re destroy) (c/re done)))
+                                        id (append temps fresh))))
+              (cond ((not (= (c/sg (c/rs clean) 'poison) 0)) clean)
+                    ((and ran (plan-mutates-ext-p p)) (mutation-error clean t))
+                    ;; A completed reuse copy can overwrite a source. Return the
+                    ;; copy error because an eager retry could read those changed bytes.
+                    (published (poison-after-error clean t))
+                    ((c/re destroy) clean)
+                    (t (eager! (c/rs clean) (c/rd clean) id p inputs outputs))))
+            (let* ((ic (length (io/copy-pairs (get g 'staged) inputs im 0 (c/sg s 'stream))))
+                   (oc (length (io/copy-pairs out want om 0 (c/sg s 'stream))))
+                   (hits (+ (count-mask im) (count-mask om)))
+                   (g1 (put (put (put (put (put (put (io/bump (io/bump (io/bump (io/bump (io/bump g 'replays 1)
+                         'hits hits) 'fallbacks (if patch (+ ic oc) 0))
+                         'saved (+ (saved-bytes inputs im 0) (saved-bytes out om 0)))
+                         'in-copies ic) 'patched patch)
+                         'patch-inputs (count-mask im)) 'patch-outputs (count-mask om))
+                         'node-sets (+ (or (get g 'node-sets) 0) (or (c/rv bound) 0)))
+                         'in-skipped (+ (or (get g 'in-skipped) 0) (- (length inputs) ic)))
+                         'bindings bindings))
+                   (tempclean (if (null temps) done (c/free-slots! (c/rs done) (c/rd done) temps))))
+              (if (c/re tempclean)
+                (let* ((failed (release-failed! tempclean id fresh))
+                       (broken (disable-graph (c/rs failed) id)))
+                  (poison-after-error (c/result broken (c/rd failed) nil (c/re failed)) (or published (plan-mutates-ext-p p))))
+                (c/result (store-graph (c/rs tempclean) id g1) (c/rd tempclean) (cons published out) nil))))))))
+  (def- disable-graph ((s c/PeSession) (id int)) -> c/PeSession
+    (store-graph s id (put (or (get (c/sg s 'graphs) id) (map)) 'disabled t)))
+  ;; Identity bindings restore every canonical address and dirty the affected nodes.
+  (def- canonical-bindings ((g map) (want list)) -> map
+    (io/retarget-bindings (get g 'staged) (get g 'staged) want want (map) (map)))
+  (def- resident-slots ((s c/PeSession) (id int) (writes bool)) -> list
+    (let ((p (get (c/sg s 'plans) id)))
+      (map-fold (lambda ((xs list) (h any) (v any)) -> list
+        (let ((a (get (c/sg s 'slots) h))) (if a (cons a xs) xs))) nil
+        (if writes (compiler/written-residents p) (get (c/sg s 'residents) id)))))
+  (def (plan-run-handles! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (id int) (handles list) (reuse list) (flags int)) -> (c/PeResult d) !e
+    (let ((r (run-tracked! s driver id handles reuse flags)))
+      (if (c/re r) r (c/result (c/rs r) (c/rd r) (cdr (c/rv r)) nil))))
+  ;; The private success value is (reuse-written . output-slots).
+  (def- (run-tracked! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (id int) (handles list) (reuse list) (flags int)) -> (c/PeResult d) !e
+    (let* ((p (get (c/sg s 'plans) id)) (ins (io/resolve-handles s handles))
+           (outs (if reuse (io/resolve-handles s reuse) (c/ok nil)))
+           (fresh (if (and p (not (c/err-p ins))) (compiler/fresh-outputs p (cdr ins) (c/sg s 'slots)) nil))
+           (bad-out (if (and reuse (not (c/err-p outs)) (not (c/err-p fresh)))
+                        (io/check-outputs (cdr fresh) (cdr outs)) nil)))
+      (cond ((not (= (c/sg s 'poison) 0)) (c/result s driver nil (c/fail "ERR_SESSION_POISONED" "session is poisoned")))
+            ((or (null p) (< flags 0) (> flags 7) (not (= (length handles) (c/peplan-inputs p)))
+                 (and (or reuse (not (= (mod (/ flags 4) 2) 0))) (not (= (length reuse) (length (c/peplan-outputs p))))))
+             (c/result s driver nil (c/fail "ERR_INVALID_ARG" "unknown plan, input count or flags")))
+            ((c/err-p ins) (c/result s driver nil ins)) ((c/err-p outs) (c/result s driver nil outs))
+            ((c/err-p fresh) (c/result s driver nil fresh))
+            (bad-out (c/result s driver nil bad-out))
+            ((resident-error s id) (c/result s driver nil (resident-error s id)))
+            ((c/sg s 'capture) (c/result s driver nil (c/fail "ERR_CAPTURE" "plan run during caller capture")))
+            (t
+             (let* ((joined (if (same-stream-p s) (c/result s driver nil nil) (c/drain! s driver))) (loaded (if (c/re joined) joined (loads! (c/rs joined) (c/rd joined) (map-keys (c/peplan-modules p))))))
+               (if (c/re loaded) loaded
+                 (let* ((g (or (get (c/sg (c/rs loaded) 'graphs) id) (map))) (inputs (cdr ins)) (outputs (cdr outs))
+                        (alias (io/aliases-p inputs (resident-slots (c/rs loaded) id t)))
+                        (eligible (and (not alias) (c/peplan-graph p) (not (get g 'disabled)) (not (eq (c/sg s 'graph-enabled) 'off)))))
+                   (if (not eligible)
+                     (let ((clean (if alias (destroy! (c/rs loaded) (c/rd loaded) id) loaded)))
+                       (if (c/re clean) clean (eager! (c/rs clean) (c/rd clean) id p inputs outputs)))
+                     (let* ((same (and (get g 'exec) (equal (get g 'signature) (cons (c/sg s 'tf32) (io/signature inputs)))))
+                            (destroy (if same loaded (destroy! (c/rs loaded) (c/rd loaded) id)))
+                            (capture (if (or same (c/re destroy)) destroy (capture! (c/rs destroy) (c/rd destroy) id p inputs))))
+                       (if (c/re capture)
+                         (cond ((not (= (c/sg (c/rs capture) 'poison) 0)) capture)
+                               (t (eager! (disable-graph (c/rs capture) id) (c/rd capture) id p inputs outputs)))
+                         (replay! (c/rs capture) (c/rd capture) id p inputs outputs flags)))))))))))
+  (def- resident-error ((s c/PeSession) (id int)) -> any
+    (map-fold (lambda ((bad any) (h any) (kinds any)) -> any
+      (let ((a (get (c/sg s 'slots) h)))
+        (or bad (if (null a) (c/fail "ERR_STALE_HANDLE" "stale resident plan handle")
+          (or (c/slot-check a) (if (and (c/peslot-state a) (member 'handle kinds))
+                                 (c/fail "ERR_INVALID_ARG" "optimizer state used as tensor") nil))))))
+      nil (get (or (c/sg s 'residents) (map)) id)))
+  (def- same-stream-p ((s c/PeSession)) -> bool
+    (map-fold (lambda ((yes bool) (stream any) (busy any)) -> bool
+                (and yes (= stream (c/sg s 'stream)))) t (c/sg s 'busy)))
+  (def (plan-run! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (id int) (handles list)) -> (c/PeResult d) !e
+    (plan-run-handles! s driver id handles nil 0))
+  (def (plan-run-on-stream! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (id int) (handles list) (reuse list) (flags int) (stream int)) -> (c/PeResult d) !e
+    (if (or (< stream 0) (>= stream 18446744073709551616))
+      (c/result s driver nil (c/fail "ERR_INVALID_ARG" "invalid stream"))
+      (let* ((saved (c/sg s 'stream)) (switch (c/boundary! s driver 'switch (list stream))))
+        (if (c/re switch) switch
+          (let* ((next (c/sp (c/sp (c/rs switch) 'stream stream) 'streams
+                          (if (member stream (c/sg s 'streams)) (c/sg s 'streams) (cons stream (c/sg s 'streams)))))
+                 (run (plan-run-handles! next (c/rd switch) id handles reuse flags)))
+            ;; Restore the driver stream on every exit. The boundary refuses once
+            ;; poisoned, so a poisoned run clears poison just for the restore
+            ;; call and reinstates the exact poison state right after. A failed
+            ;; restore is fatal, though: it replaces a mutation poison instead
+            ;; of being downgraded back to one that teardown could still clear.
+            (if (not (= (c/sg (c/rs run) 'poison) 0))
+              (let* ((sick (c/rs run))
+                     (clear (c/sp (c/sp sick 'poison 0) 'mutation-poison nil))
+                     (restore (c/boundary! clear (c/rd run) 'restore (list saved)))
+                     (back (if (and (c/sg sick 'mutation-poison) (not (= (c/sg (c/rs restore) 'poison) 0)))
+                             (c/rs restore)
+                             (c/sp (c/sp (c/rs restore) 'poison (c/sg sick 'poison))
+                                   'mutation-poison (c/sg sick 'mutation-poison)))))
+                (c/result (c/sp back 'stream saved) (c/rd restore) nil (or (c/re restore) (c/re run))))
+              (let ((restore (c/boundary! (c/rs run) (c/rd run) 'restore (list saved))))
+                (c/result (c/sp (c/rs restore) 'stream saved) (c/rd restore) (if (c/re restore) nil (c/rv run)) (or (c/re restore) (c/re run))))))))))
+  (def (plan-run-donate! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (id int) (handles list) (donates list) (flags int)) -> (c/PeResult d) !e
+    (let ((don (io/resolve-handles s donates)))
+      (cond ((not (= (c/sg s 'poison) 0)) (c/result s driver nil (c/fail "ERR_SESSION_POISONED" "session is poisoned")))
+            ((c/err-p don) (c/result s driver nil don))
+            ((or (> (length donates) 4096) (not (= (map-len (donate-set donates (map))) (length donates))))
+             (c/result s driver nil (c/fail "ERR_INVALID_ARG" "duplicate or excessive donate handles")))
+            (t (let ((run (plan-run-handles! s driver id handles nil flags)))
+                 (if (c/re run) run (finish-donate! s run id donates)))))))
+  (def- (finish-donate! d !e :where (c/PlanExecDriver d !e))
+      ((before c/PeSession) (run (c/PeResult d)) (id int) (donates list)) -> (c/PeResult d) !e
+    (let* ((out (c/rv run)) (s (c/rs run))
+           (kept (donate-set (slot-handles out) (map)))
+           (aliased (donate-alias-p donates kept))
+           (clean (if aliased (c/result s (c/rd run) nil (c/fail "ERR_INVALID_ARG" "donate aliases output"))
+                    (donate-free! s (c/rd run) donates))))
+      (if (c/re clean)
+        (let* ((changed (or (plan-mutates-ext-p (get (c/sg s 'plans) id))
+                            (and donates (not (get (c/sg (c/rs clean) 'slots) (car donates))))))
+               (failed (rollback-id! clean id (new-slots before out))))
+          (poison-after-error failed changed))
+        (c/result (c/rs clean) (c/rd clean) out nil))))
+  (def- donate-set ((hs list) (m map)) -> map
+    (if (null hs) m (donate-set (cdr hs) (put m (car hs) t))))
+  (def- donate-alias-p ((hs list) (m map)) -> bool
+    (and hs (or (get m (car hs)) (donate-alias-p (cdr hs) m))))
+  ;; One batch drain covers pinned graph invalidation and all donated objects.
+  (def- (donate-free! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (hs list)) -> (c/PeResult d) !e
+    (let* ((pins (donate-pins s hs (map)))
+           (ids (map-fold (lambda ((xs list) (id any) (g any)) -> list
+                    (if (get pins (get g 'exec)) (cons id xs) xs)) nil (c/sg s 'graphs)))
+           (drained (c/drain! s driver))
+           (clean (if (c/re drained) drained (destroy-many-drained! (c/rs drained) (c/rd drained) ids))))
+      (if (c/re clean) clean (donate-loop! (c/rs clean) (c/rd clean) hs))))
+  (def- donate-pins ((s c/PeSession) (hs list) (m map)) -> map
+    (if (null hs) m
+      (donate-pins s (cdr hs) (map-fold (lambda ((out map) (exec any) (v any)) -> map (put out exec t))
+        m (or (get (c/sg s 'pins) (car hs)) (map))))))
+  (def- (destroy-many-drained! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (ids list)) -> (c/PeResult d) !e
+    (if (null ids) (c/result s driver nil nil)
+      (let ((r (destroy-drained! s driver (car ids))))
+        (if (c/re r) r (destroy-many-drained! (c/rs r) (c/rd r) (cdr ids))))))
+  (def- (donate-loop! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (hs list)) -> (c/PeResult d) !e
+    (if (null hs) (c/result s driver nil nil)
+      (let ((r (c/boundary! s driver 'free (list (car hs)))))
+        (if (c/re r) r (donate-loop! (c/sp (c/rs r) 'slots (map-del (c/sg (c/rs r) 'slots) (car hs))) (c/rd r) (cdr hs))))))
+  (def- slot-handles ((xs list)) -> list
+    (if (null xs) nil (cons (c/peslot-handle (car xs)) (slot-handles (cdr xs)))))
+  (def (plan-run-repeat! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (id int) (table list) (steps int) (per-step bool) (reuse list) (flags int)) -> (c/PeResult d) !e
+    (if (or (< steps 1) (> steps 10000000) (< flags 0) (> flags 7)
+            (and per-step (not (= (length table) steps))))
+      (c/result s driver nil (c/fail "ERR_INVALID_ARG" "bad PLAN_RUN_REPEAT arguments"))
+      (repeat-loop! s driver id table steps per-step reuse flags nil nil nil)))
+  ;; Later steps reuse the previous outputs. When the caller passed no reuse
+  ;; those outputs are internal, disjoint from caller reads, so the overlap
+  ;; gate in the eager and replay paths keeps their failures recoverable.
+  (def- (repeat-loop! d !e :where (c/PlanExecDriver d !e))
+      ((s c/PeSession) (driver d) (id int) (table list) (steps int) (per-step bool)
+       (reuse list) (flags int) (owned list) (ran bool) (published bool)) -> (c/PeResult d) !e
+    (if (= steps 0)
+      (let ((done (if (= (mod flags 2) 1) (c/result s driver nil nil) (c/drain! s driver))))
+        (if (c/re done) done (c/result (c/rs done) (c/rd done) (cdr (io/resolve-handles (c/rs done) reuse)) nil)))
+      (let* ((step-flags (+ (if (= (mod flags 2) 1) flags (+ flags 1)) (if (and reuse (< flags 4)) 4 0)))
+             (r (run-tracked! s driver id (if per-step (car table) table) reuse step-flags)))
+        (if (c/re r)
+          (repeat-failure! r id owned (or published (and ran (plan-mutates-ext-p (get (c/sg s 'plans) id)))))
+          (let ((out (cdr (c/rv r))))
+            (repeat-loop! (c/rs r) (c/rd r) id (if per-step (cdr table) table) (- steps 1) per-step
+              (slot-handles out) flags (or owned (if reuse nil (new-slots s out))) t
+              (or published (and reuse (null owned) (car (c/rv r))))))))))
+  (def- (repeat-failure! d !e :where (c/PlanExecDriver d !e))
+      ((r (c/PeResult d)) (id int) (owned list) (changed bool)) -> (c/PeResult d) !e
+    (let ((s (c/rs r)))
+      (cond
+        ((c/sg s 'mutation-poison)
+         (c/result (remember-orphans s id owned) (c/rd r) nil (c/re r)))
+        ((or owned (not (= (c/sg s 'poison) 0)) (= (map-len (c/sg s 'busy)) 0))
+         (poison-after-error (rollback-id! r id owned) changed))
+        (t (let ((drained (c/drain! s (c/rd r))))
+             (poison-after-error (c/result (c/rs drained) (c/rd drained) nil (or (c/re drained) (c/re r))) changed))))))
+  (def- plan-has-unique-p ((p c/PePlan)) -> bool
+    (map-fold (lambda ((yes bool) (i any) (op any)) -> bool (or yes (= (c/peop-id op) 23))) nil (c/peplan-ops p)))
+  (def- plan-mutates-ext-p ((p c/PePlan)) -> bool
+    (map-fold (lambda ((yes bool) (i any) (op any)) -> bool (or yes (compiler/op-mutates-ext op)))
+      nil (c/peplan-ops p)))
+  ;; Host descriptors are (host-address byte-count) for each input and
+  ;; (host-address capacity) for each output. nil skips a transfer. The executor
+  ;; supplies the actual device addresses and copies only the actual output bytes.
+  ;; A host buffer used as both upload source and download target therefore
+  ;; feeds downloaded bytes into a repeat, matching C, which does not poison there.
+  (def (plan-sync-io! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (id int) (handles list) (reuse list) (uploads list) (downloads list) (flags int)) -> (c/PeResult d) !e
+    (let* ((p (get (c/sg s 'plans) id))
+           (ins (io/resolve-handles s handles))
+           (outs (io/resolve-handles s reuse))
+           (fresh (if (and p (not (c/err-p ins))) (compiler/fresh-outputs p (cdr ins) (c/sg s 'slots)) nil))
+           (output-bad (if (and reuse (not (c/err-p outs)) (not (c/err-p fresh)))
+                            (io/check-outputs (cdr fresh) (cdr outs)) nil))
+           (known
+             (cond
+               (reuse (if (c/err-p outs) nil (cdr outs)))
+               ((c/err-p fresh) nil)
+               (t (cdr fresh))))
+           (bad (cond ((not (= (c/sg s 'poison) 0)) (c/fail "ERR_SESSION_POISONED" "session is poisoned"))
+                      ((c/sg s 'capture) (c/fail "ERR_CAPTURE" "host IO during capture"))
+                      ((or (null p) (< flags 0) (> flags 7) (not (= (length handles) (c/peplan-inputs p)))
+                           (and uploads (not (= (length uploads) (length handles))))
+                           (and downloads (not (= (length downloads) (length (c/peplan-outputs p))))))
+                       (c/fail "ERR_INVALID_ARG" "bad PLAN_SYNC_IO counts or flags"))
+                      ((c/err-p ins) ins) ((c/err-p outs) outs)
+                      ((and (= (mod (/ flags 4) 2) 1) (null reuse))
+                       (c/fail "ERR_INVALID_ARG" "flags 4 requires output reuse"))
+                      ((and reuse (not (= (length reuse) (length (c/peplan-outputs p)))))
+                       (c/fail "ERR_INVALID_ARG" "output count mismatch"))
+                      ((c/err-p fresh) fresh)
+                      (output-bad output-bad)
+                      ((resident-error s id) (resident-error s id))
+                      ((host-check downloads) (host-check downloads))
+                      (t (or (upload-check (cdr ins) uploads)
+                             (if (and known (not (plan-has-unique-p p))) (download-check known downloads) nil))))))
+      (if bad (c/result s driver nil bad)
+        (let* ((joined (if (= (map-len (c/sg s 'busy)) 0) (c/result s driver nil nil) (c/drain! s driver)))
+               (up (if (c/re joined) joined
+                     (copy-loop! (c/rs joined) (c/rd joined) 'upload (host-rows (cdr ins) uploads (c/sg s 'stream) t) t nil)))
+               (run (if (c/re up) up
+                      (run-tracked! (c/rs up) (c/rd up) id handles reuse (+ flags (if (= (mod flags 2) 0) 1 0))))))
+          ;; Uploads only repeat caller bytes, so a run failure after them never
+          ;; poisons here. Any poison the run needed is already set inside it.
+          (if (c/re run) run
+            (finish-sync-io! s run id p reuse downloads flags))))))
+  (def- (finish-sync-io! d !e :where (c/PlanExecDriver d !e))
+      ((before c/PeSession) (run (c/PeResult d)) (id int) (p c/PePlan) (reuse list) (downloads list)
+       (flags int)) -> (c/PeResult d) !e
+    (let* ((out (cdr (c/rv run))) (s (c/rs run))
+           (bad (download-check out downloads))
+           (down (if bad (c/result s (c/rd run) nil bad)
+                   (copy-loop! s (c/rd run) 'download (host-rows out downloads (c/sg s 'stream) nil) t nil)))
+           (done (if (or (c/re down) (= (mod flags 2) 1)) down (c/drain! (c/rs down) (c/rd down)))))
+      (if (c/re done)
+        (let ((failed (rollback-id! done id (if reuse nil (new-slots before out)))))
+          ;; Downloads only repeat caller bytes, so only in-place updates and
+          ;; reuse writes that overwrote a source poison here. The run already
+          ;; tested the writes it completed against the buffers it read.
+          (poison-after-error (mutation-error failed (plan-mutates-ext-p p)) (car (c/rv run))))
+        (c/result (c/rs done) (c/rd done) out nil))))
+  (def- host-check ((xs list)) -> any
+    (if (null xs) nil
+      (let ((a (car xs)))
+        (if (and a (or (not (= (length a) 2)) (not (c/range-p (nth 0 a) (nth 1 a)))))
+          (c/fail "ERR_INVALID_ARG" "bad host IO range") (host-check (cdr xs))))))
+  (def- upload-check ((slots list) (rows list)) -> any
+    (if (null rows) nil
+      (let ((a (car slots)) (r (car rows)))
+        (if (and r (or (host-check (list r)) (c/peslot-readonly a) (not (= (c/peslot-nbytes a) (nth 1 r)))))
+          (c/fail "ERR_INVALID_ARG" "upload length or writable input mismatch") (upload-check (cdr slots) (cdr rows))))))
+  (def- download-check ((outs list) (rows list)) -> any
+    (if (null rows) nil
+      (let ((a (car outs)) (r (car rows)))
+        (if (and r (> (c/peslot-nbytes a) (nth 1 r))) (c/fail "ERR_TOO_LARGE" "output exceeds host capacity")
+          (download-check (cdr outs) (cdr rows))))))
+  (def- host-rows ((slots list) (rows list) (stream int) (upload bool)) -> list
+    (if (null rows) nil
+      (let ((a (car slots)) (r (car rows)))
+        (if (or (null r) (= (c/peslot-nbytes a) 0)) (host-rows (cdr slots) (cdr rows) stream upload)
+          (cons (list (if upload (c/peslot-addr a) (nth 0 r)) (if upload (nth 0 r) (c/peslot-addr a)) (c/peslot-nbytes a) stream)
+                (host-rows (cdr slots) (cdr rows) stream upload))))))
+  (def plan-stats ((s c/PeSession) (id int)) -> any
+    (let ((p (get (c/sg s 'plans) id))) (if p (c/ok (io/stats p (or (get (c/sg s 'graphs) id) (map)))) (c/fail "ERR_INVALID_ARG" "unknown plan"))))
+  (def plan-patch-stats ((s c/PeSession) (id int)) -> any
+    (let ((p (get (c/sg s 'plans) id))) (if p (c/ok (io/patch-stats p (or (get (c/sg s 'graphs) id) (map)))) (c/fail "ERR_INVALID_ARG" "unknown plan"))))
+  ;; A driver or stream fault still blocks every operation. Only a mutation
+  ;; error on an otherwise healthy driver can enter the drained teardown path.
+  (def- teardown-session ((s c/PeSession)) -> c/PeSession
+    (if (c/sg s 'mutation-poison)
+      (c/sp (c/sp (c/sp s 'mutation-poison nil) 'quarantine (map)) 'poison 0) s))
+  (def- (teardown-result d) ((before c/PeSession) (r (c/PeResult d))) -> (c/PeResult d)
+    (if (and (c/sg before 'mutation-poison) (= (c/sg (c/rs r) 'poison) 0))
+      (c/result (c/sp (c/sp (c/rs r) 'poison 1) 'mutation-poison t) (c/rd r) (c/rv r) (c/re r)) r))
+  (def (plan-free! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (id int)) -> (c/PeResult d) !e
+    (teardown-result s (free-plan! (teardown-session s) driver id)))
+  (def- (free-plan! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (id int)) -> (c/PeResult d) !e
+    (cond
+      ((not (= (c/sg s 'poison) 0))
+       (c/result s driver nil (c/fail "ERR_SESSION_POISONED" "storage quarantined")))
+      ((not (get (c/sg s 'plans) id))
+       (c/result s driver nil (c/fail "ERR_INVALID_ARG" "unknown plan")))
+      (t
+       (let* ((joined (if (= (map-len (c/sg s 'busy)) 0) (c/result s driver nil nil) (c/drain! s driver)))
+              (r (if (c/re joined) joined (destroy! (c/rs joined) (c/rd joined) id))))
+         (if (c/re r) r
+           (let ((clean (c/free-slots-drained! (c/rs r) (c/rd r) (get (or (c/sg (c/rs r) 'orphans) (map)) id))))
+             (if (c/re clean)
+               (let* ((sess (c/rs clean))
+                      (next (c/sp sess 'orphans (put (or (c/sg sess 'orphans) (map)) id (c/rv clean)))))
+                 (c/result next (c/rd clean) nil (c/re clean)))
+               (c/result (c/sp (c/sp (c/sp (c/sp (c/rs clean) 'plans (map-del (c/sg (c/rs clean) 'plans) id))
+                                   'graphs (map-del (c/sg (c/rs clean) 'graphs) id)) 'residents
+                                   (map-del (or (c/sg (c/rs clean) 'residents) (map)) id)) 'orphans (map-del (or (c/sg (c/rs clean) 'orphans) (map)) id)) (c/rd clean) nil nil))))))))
+  (def (plan-close! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d)) -> (c/PeResult d) !e
+    (teardown-result s (close-plans! (teardown-session s) driver (map-keys (c/sg s 'plans)))))
+  (def- (close-plans! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (ids list)) -> (c/PeResult d) !e
+    (if (null ids) (unload! s driver (map-keys (c/sg s 'modules)))
+      (let ((r (free-plan! s driver (car ids)))) (if (c/re r) r (close-plans! (c/rs r) (c/rd r) (cdr ids))))))
+  ;; Module teardown drains every stream once, not once per module.
+  (def- (unload! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (keys list)) -> (c/PeResult d) !e
+    (let ((r (c/drain! s driver)))
+      (if (c/re r) r (unload-loop! (c/rs r) (c/rd r) keys))))
+  (def- (unload-loop! d !e :where (c/PlanExecDriver d !e)) ((s c/PeSession) (driver d) (keys list)) -> (c/PeResult d) !e
+    (if (null keys) (c/result s driver nil nil)
+      (let* ((key (car keys)) (r (c/boundary! s driver 'unload (list (get (c/sg s 'modules) key)))))
+        (if (c/re r) r (unload-loop! (c/sp (c/rs r) 'modules (map-del (c/sg (c/rs r) 'modules) key)) (c/rd r) (cdr keys)))))))

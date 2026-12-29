@@ -1,0 +1,675 @@
+;;; Byte-accurate executor, graph replay and host IO regressions without CUDA.
+;;; Every injected failure checks caller memory and ownership through the real executor.
+(import cuda_plan_exec_common :as c)
+(import cuda_plan_exec :as e)
+(import cuda_plan_exec_io :as io)
+
+(struct World (m map))
+;; Immutable driver state makes all submitted effects observable.
+(def wg ((w World) (k sym)) -> any (get (world-m w) k))
+(def wp ((w World) (k sym) (v any)) -> World (make-world (put (world-m w) k v)))
+;; A mismatch aborts the executable with the precise value diagnostic.
+(def same ((name str) (a any) (b any)) -> int
+  (if (equal a b) 1 (error (cat "executor: " name ": got " (format-sexp a) " expected " (format-sexp b)))))
+(def must ((yes any) (why str)) -> bool (if yes t (error (cat "executor: " why))))
+(def sum ((xs list)) -> int (if (null xs) 0 (+ (car xs) (sum (cdr xs)))))
+(def slot ((h int) (addr int) (dt int) (n int)) -> c/PeSlot
+  (c/make-peslot h addr dt n (* n (c/dtype-size dt)) nil nil nil nil nil))
+(def slot-map ((xs list) (m map)) -> map
+  (if (null xs) m (slot-map (cdr xs) (put m (c/peslot-handle (car xs)) (car xs)))))
+(def world ((slots list)) -> World
+  (make-world (map 'slots (slot-map slots (map)) 'caller-slots (slot-map slots (map)) 'mem (map) 'counts (map) 'faults (map)
+                  'graphs (map) 'busy (map) 'capture nil 'stream 0 'next-h 100 'next-p 65536 'calls 0)))
+(def count-op ((w World) (op sym)) -> int (or (get (wg w 'counts) op) 0))
+(def fault ((w World) (op sym) (n int)) -> World
+  (wp w 'faults (put (wg w 'faults) (cons op n) 2)))
+;; Read all bytes before writing, like an independent memmove oracle.
+(def read-bytes ((w World) (addr int) (n int)) -> list
+  (if (= n 0) nil (cons (or (get (wg w 'mem) addr) 0) (read-bytes w (+ addr 1) (- n 1)))))
+(def write-bytes ((w World) (addr int) (xs list)) -> World
+  (if (null xs) w (write-bytes (wp w 'mem (put (wg w 'mem) addr (car xs))) (+ addr 1) (cdr xs))))
+(def copy-bytes ((w World) (dst int) (src int) (n int)) -> World
+  (write-bytes w dst (read-bytes w src n)))
+(def word ((w World) (addr int) (v int)) -> World (write-bytes w addr (list v 0 0 0)))
+(def contains ((w World) (addr int) (nb int)) -> bool
+  (map-fold (lambda ((yes bool) (h any) (a any)) -> bool
+    (or yes (and (>= addr (c/peslot-addr a)) (<= (+ addr nb) (+ (c/peslot-addr a) (c/peslot-nbytes a)))))) nil (wg w 'slots)))
+(def allocate ((w World) (dt int) (n int)) -> (pair World c/PeSlot)
+  (let* ((raw (slot (wg w 'next-h) (wg w 'next-p) dt n))
+         (a (c/make-peslot (c/peslot-handle raw) (c/peslot-addr raw) dt n (c/peslot-nbytes raw) nil nil t nil nil)))
+    (cons (wp (wp (wp w 'slots (put (wg w 'slots) (c/peslot-handle a) a)) 'next-h (+ (wg w 'next-h) 1))
+              'next-p (+ (wg w 'next-p) (* 256 (+ 1 (/ (c/peslot-nbytes a) 256))))) a)))
+;; Model only the opcodes exercised by the fixtures.
+(def row-run ((w World) (row list) (bindings map)) -> World
+  (let* ((op (nth 0 row)) (args (nth 1 row)) (out (car (nth 2 row)))
+         (a (get args (if (= (c/peop-id op) 6) 2 1)))
+         (src (if a (or (get bindings (c/peslot-addr a)) (c/peslot-addr a)) 0))
+         (dst (or (get bindings (c/peslot-addr out)) (c/peslot-addr out))))
+    (cond ((= (c/peop-id op) 53) w)
+          ((= (c/peop-id op) 44) (word w src 1))
+          ((= (c/peop-id op) 36) (word w (c/peslot-addr (get args 10)) 7))
+          ((= (c/peop-id op) 6) (copy-bytes w dst src (c/peslot-nbytes out)))
+          ;; UNIQUE leaves candidate bytes in place; the shrink step applies the count.
+          ((= (c/peop-id op) 23) w)
+          (t (error "executor: unmodeled opcode")))))
+(def rows-run ((w World) (rows list) (bindings map)) -> World
+  (if (null rows) w (rows-run (row-run w (car rows) bindings) (cdr rows) bindings)))
+(def driver-failure ((w World) (op sym) (args list) (rc int)) -> (pair World any)
+  (let ((next (wp w 'fault-hit op)))
+    (cond
+      ;; Deferred kernel errors can follow a partially submitted in-place launch.
+      ((and (eq op 'launch) (eq (nth 3 args) 'eager) (member (c/peop-id (car args)) '(36 44)))
+       (cons (row-run next args (map)) (cons rc nil)))
+      ((eq op 'graph-end)
+       (cons (wp next 'capture nil) (cons rc (if (wg w 'numeric-end) 0 (cons t 0)))))
+      ((member op '(graph-patch sync)) (cons next (cons rc 0)))
+      (t (cons next (cons rc nil))))))
+;; The mock checks ranges, stream release and graph lifetime on every call.
+(impl (c/PlanExecDriver World)
+  (def pe-driver-call! ((w World) (op sym) (args list)) -> (pair World any)
+    (let* ((n (+ (count-op w op) 1))
+           (call (+ (wg w 'calls) 1))
+           (next (wp (wp w 'counts (put (wg w 'counts) op n)) 'calls call))
+           (rc (if (equal (wg w 'fault-at) call) 2 (or (get (wg w 'faults) (cons op n)) 0))))
+      (cond
+        ((not (= rc 0)) (driver-failure next op args rc))
+        ((eq op 'alloc) (let ((r (allocate next (nth 0 args) (nth 1 args)))) (cons (car r) (cons 0 (cdr r)))))
+        ((eq op 'prepare)
+         (let* ((op (nth 0 args)) (operands (nth 1 args)) (meta (nth 2 args))
+                (r (allocate next (nth 0 meta) (nth 1 meta))) (raw (cdr r))
+                (base (get operands 1))
+                (a (if (= (c/peop-id op) 53)
+                     (c/make-peslot (c/peslot-handle raw)
+                       (+ (c/peslot-addr base) (* (get (c/peop-fields op) 3) (c/dtype-size (nth 0 meta))))
+                       (nth 0 meta) (nth 1 meta) (c/peslot-nbytes raw) t nil t nil nil) raw)))
+           (cons (wp (car r) 'slots (put (wg (car r) 'slots) (c/peslot-handle a) a)) (cons 0 (list a nil nil)))))
+        ((member op '(copy upload download))
+         (let ((dst (nth 0 args)) (src (nth 1 args)) (nb (nth 2 args)))
+           (progn
+             (must (or (eq op 'upload) (contains next src nb)) "copy source bounds")
+             (must (or (eq op 'download) (contains next dst nb)) "copy destination bounds")
+             (cons (wp (copy-bytes next dst src nb) 'busy (put (wg next 'busy) (nth 3 args) t)) (cons 0 nil)))))
+        ((eq op 'launch)
+         (cond ((wg next 'capture)
+                (cons (wp next 'recorded (cons (c/take args 3) (wg next 'recorded))) (cons 0 nil)))
+               ((eq (nth 3 args) 'warmup) (cons next (cons 0 nil)))
+               (t (cons (wp (row-run next args (map)) 'busy (put (wg next 'busy) (wg next 'stream) t)) (cons 0 nil)))))
+        ((eq op 'graph-begin) (cons (wp (wp next 'capture t) 'recorded nil) (cons 0 nil)))
+        ((eq op 'graph-end)
+         (cons (wp (wp next 'capture nil) 'graphs (put (wg next 'graphs) 500 (map 'rows (reverse (wg next 'recorded)) 'bindings (map))))
+               (cons 0 (cons t 500))))
+        ((eq op 'graph-instantiate) (cons next (cons 0 (car args))))
+        ((eq op 'graph-patch)
+         (let ((g (get (wg next 'graphs) (car args))))
+           (cons (wp next 'graphs (put (wg next 'graphs) (car args) (put g 'bindings (nth 1 args)))) (cons 0 0))))
+        ((eq op 'graph-launch)
+         (let ((g (get (wg next 'graphs) (car args))))
+           (progn (must g "dead graph launch")
+             (cons (wp (rows-run next (get g 'rows) (get g 'bindings)) 'busy (put (wg next 'busy) (nth 1 args) t)) (cons 0 nil)))))
+        ((eq op 'graph-destroy)
+         (progn (must (= (map-len (wg next 'busy)) 0) "destroy over busy stream")
+           (must (get (wg next 'graphs) (car args)) "dead graph destroy")
+           (cons (wp next 'graphs (map-del (wg next 'graphs) (car args))) (cons 0 nil))))
+        ((eq op 'free)
+         (progn (must (= (map-len (wg next 'busy)) 0) "free over busy stream")
+           (must (get (wg next 'slots) (car args)) "double free")
+           (cons (wp next 'slots (map-del (wg next 'slots) (car args))) (cons 0 nil))))
+        ((eq op 'sync) (cons (wp next 'busy (map-del (wg next 'busy) (car args))) (cons 0 nil)))
+        ((member op '(switch restore)) (cons (wp next 'stream (car args)) (cons 0 nil)))
+        ;; Module handles are stubbed; UNIQUE over the fixture reports two live values.
+        ((eq op 'load) (cons next (cons 0 777)))
+        ((eq op 'unload) (cons next (cons 0 nil)))
+        ((eq op 'unique-count) (cons next (cons 0 2)))
+        (t (error (cat "executor: unmodeled driver operation " (str op))))))))
+;; Both execution modes use the same byte oracle and registered caller slots.
+(def fixture ((raw str) (slots list) (graph bool)) -> c/PeSession
+  (let* ((reg (e/plan-register (c/session-new) slots)) (made (e/plan-create (cdr reg) 1 raw)))
+    (progn (must (not (c/err-p reg)) "register fixture") (must (not (c/err-p made)) "create fixture")
+      (c/sp (cdr made) 'graph-enabled (if graph 'on 'off)))))
+(def checked ((r (c/PeResult World))) -> (c/PeResult World)
+  (progn (must (not (c/re r)) (format-sexp (c/re r))) r))
+(def error-code ((r (c/PeResult World))) -> any (car (cdr (c/re r))))
+(def cast-plan () -> str "INPUTS 1\nOUTPUTS 1 0\nNOPS 1\nCAST f32 p:0\n")
+(def unique-plan () -> str "INPUTS 1\nOUTPUTS 1 0\nNOPS 1\nUNIQUE_CONSECUTIVE p:0\n")
+(def two-cast-plan () -> str "INPUTS 1\nOUTPUTS 2 0 1\nNOPS 2\nCAST f32 p:0\nCAST f32 p:0\n")
+;; A waiting 8-byte row overlaps the 4-byte swap cycle at the exact reported addresses.
+(def cycle-test ((graph bool)) -> int
+  (let* ((slots (list (slot 1 256 0 2) (slot 2 1024 0 1) (slot 3 260 0 2) (slot 4 1024 0 1) (slot 5 256 0 1)))
+         (raw "INPUTS 0\nOUTPUTS 3 0 1 2\nNOPS 3\nVIEW h:2 f32 0 1\nVIEW h:1 f32 0 2\nVIEW h:1 f32 0 1\n")
+         (s (fixture raw slots graph))
+         (w (write-bytes (world slots) 256 '(11 12 13 14 15 16 17 18 19 20 21 22)))
+         (w (write-bytes w 1024 '(31 32 33 34)))
+         (r (checked (e/plan-run-handles! s w 1 nil '(5 3 4) 4)))
+         (r2 (if graph
+               (checked (e/plan-run-handles! (c/rs r)
+                 (write-bytes (write-bytes (c/rd r) 256 '(41 42 43 44 45 46 47 48 49 50 51 52)) 1024 '(61 62 63 64)) 1 nil '(5 3 4) 4)) r))
+         (w2 (c/rd r2)))
+    (sum (list (same "cycle destination" (read-bytes (c/rd r) 256 12) '(31 32 33 34 11 12 13 14 15 16 17 18))
+               (same "cycle source saved" (read-bytes (c/rd r) 1024 4) '(11 12 13 14))
+               (same "replay bytes" (read-bytes w2 256 12)
+                 (if graph '(61 62 63 64 41 42 43 44 45 46 47 48) '(31 32 33 34 11 12 13 14 15 16 17 18)))
+               (same "replay source" (read-bytes w2 1024 4) (if graph '(41 42 43 44) '(11 12 13 14)))
+               (same "graph actually replayed" (count-op w2 'graph-launch) (if graph 2 0))
+               (same "cycle staging released" (map-len (wg w2 'slots)) (if graph 8 5))))))
+;; Copy 3 fails after copy 2 has overwritten a source. Retrying would corrupt both swaps.
+(def replay-copy-failure-test () -> int
+  (let* ((slots (list (slot 1 256 0 1) (slot 2 1024 0 1) (slot 3 2048 0 1) (slot 4 4096 0 1)))
+         (raw "INPUTS 0\nOUTPUTS 4 0 1 2 3\nNOPS 4\nVIEW h:1 f32 0 1\nVIEW h:2 f32 0 1\nVIEW h:3 f32 0 1\nVIEW h:4 f32 0 1\n")
+         (s (fixture raw slots t))
+         (w (word (word (word (word (world slots) 256 11) 1024 22) 2048 33) 4096 44))
+         (r (e/plan-run-handles! s (fault w 'copy 3) 1 nil '(2 1 4 3) 4)))
+    (sum (list (same "output failure refused" (error-code r) "ERR_CUDA")
+               (same "overwritten caller storage poisons" (c/sg (c/rs r) 'poison) 1)
+               (same "first overwritten source" (read-bytes (c/rd r) 256 4) '(22 0 0 0))
+               (same "failed destination unchanged" (read-bytes (c/rd r) 1024 4) '(22 0 0 0))
+               (same "second swap left intact" (read-bytes (c/rd r) 2048 4) '(33 0 0 0))
+               (same "second source intact" (read-bytes (c/rd r) 4096 4) '(44 0 0 0))
+               (same "no eager second try" (count-op (c/rd r) 'copy) 3)
+               (same "staging and graph storage freed" (map-len (wg (c/rd r) 'slots)) 4)
+               (same "session storage agrees" (map-len (c/sg (c/rs r) 'slots)) 4)
+               (same "failed graph released" (map-len (wg (c/rd r) 'graphs)) 0)))))
+;; A recoverable eager rollback leaves one orphan; another plan then runs on stream 4.
+(def orphan-drain-test () -> int
+  (let* ((slots (list (slot 1 256 0 1))) (s (fixture (cast-plan) slots nil))
+         (w (word (world slots) 256 55))
+         (failed (e/plan-run! s (fault (fault w 'launch 1) 'free 1) 1 '(1)))
+         (s2 (cdr (e/plan-create (c/rs failed) 2 (cast-plan))))
+         (s2 (c/sp s2 'graph-enabled 'on))
+         (other (checked (e/plan-run-on-stream! s2 (c/rd failed) 2 '(1) nil 1 4)))
+         (freed (checked (e/plan-free! (c/rs other) (c/rd other) 1)))
+         (again (checked (e/plan-run-on-stream! (c/rs freed) (word (c/rd freed) 256 77) 2 '(1)
+                          (list (c/peslot-handle (car (c/rv other)))) 5 4))))
+    (sum (list (same "recoverable eager failure" (error-code failed) "ERR_CUDA")
+               (same "orphan retained for retry" (length (get (c/sg (c/rs failed) 'orphans) 1)) 1)
+               (same "other plan bytes" (read-bytes (c/rd other) (c/peslot-addr (car (c/rv other))) 4) '(55 0 0 0))
+               (same "stream 4 pending" (get (c/sg (c/rs other) 'busy) 4) t)
+               (same "orphan drain cleared busy" (map-len (c/sg (c/rs freed) 'busy)) 0)
+               (same "orphan removed" (get (c/sg (c/rs freed) 'orphans) 1) nil)
+               (same "orphan allocation removed" (get (wg (c/rd freed) 'slots) 100) nil)
+               (same "second plan still computes" (read-bytes (c/rd again) (c/peslot-addr (car (c/rv again))) 4) '(77 0 0 0))
+               (same "caller source intact" (read-bytes (c/rd again) 256 4) '(77 0 0 0))))))
+;; Host download fails only after the finite flag has changed from 17 to 1.
+(def download-poison-test () -> int
+  (let* ((slots (list (slot 1 256 0 1) (slot 5 4096 2 1)))
+         (s (fixture "INPUTS 1\nOUTPUTS 1 1\nNOPS 2\nGRAD_FINITE_INIT h:5\nCAST f32 p:0\n" slots t))
+         (w (word (word (word (world slots) 256 41) 4096 17) 8192 91))
+         (r (e/plan-sync-io! s (fault w 'download 1) 1 '(1) nil nil '((8192 4)) 0)))
+    (sum (list (same "download failure poisons" (error-code r) "ERR_SESSION_POISONED")
+               (same "mutation happened" (read-bytes (c/rd r) 4096 4) '(1 0 0 0))
+               (same "poison flag" (c/sg (c/rs r) 'poison) 1)
+               (same "failed download unchanged" (read-bytes (c/rd r) 8192 4) '(91 0 0 0))
+               (same "input value preserved" (read-bytes (c/rd r) 256 4) '(41 0 0 0))))))
+;; Invalid output dtype must be rejected before the host upload changes the input.
+(def dtype-before-upload-test () -> int
+  (let* ((slots (list (slot 1 256 0 1) (slot 2 1024 9 1)))
+         (s (fixture (cast-plan) slots t))
+         (w (word (word (word (world slots) 256 41) 4096 81) 1024 9))
+         (r (e/plan-sync-io! s w 1 '(1) '(2) '((4096 4)) nil 4)))
+    (sum (list (same "wrong dtype refused" (error-code r) "ERR_INVALID_ARG")
+               (same "no upload mutation" (read-bytes (c/rd r) 256 4) '(41 0 0 0))
+               (same "host upload source" (read-bytes (c/rd r) 4096 4) '(81 0 0 0))
+               (same "wrong output unchanged" (read-bytes (c/rd r) 1024 1) '(9))
+               (same "zero uploads" (count-op (c/rd r) 'upload) 0)
+               (same "no poison on refusal" (c/sg (c/rs r) 'poison) 0)))))
+(def cross-plan () -> str "INPUTS 2\nOUTPUTS 1 0\nNOPS 1\nCAST f32 p:1\n")
+(def cross-two-plan () -> str "INPUTS 2\nOUTPUTS 2 0 1\nNOPS 2\nCAST f32 p:1\nCAST f32 p:0\n")
+(def cross-slots () -> list (list (slot 1 256 0 1) (slot 2 1024 0 1) (slot 3 2048 0 1)))
+(def cross-world () -> World (word (word (word (world (cross-slots)) 256 11) 1024 22) 2048 33))
+(def resident-plan () -> str
+  "INPUTS 1\nOUTPUTS 1 1\nNOPS 2\nGRAD_FINITE_INIT h:5\nCAST f32 p:0\n")
+(def input-write-plan () -> str
+  "INPUTS 2\nOUTPUTS 1 1\nNOPS 2\nKERNEL_LAUNCH 1 1 1 1 32 1 1 0 1 w:f32:p:1\nCAST f32 p:0\n")
+(def swap-plan ((other int)) -> str
+  (cat "INPUTS 0\nOUTPUTS 2 0 1\nNOPS 2\nVIEW h:1 f32 0 1\nVIEW h:" (str other) " f32 0 1\n"))
+(def mutation-release-test () -> int
+  (let* ((slots (list (slot 1 256 0 1) (slot 5 4096 2 1)))
+         (s (fixture (resident-plan) slots nil))
+         (w (word (world slots) 4096 17))
+         (r (e/plan-run! s (fault w 'free 1) 1 '(1)))
+         (closed (checked (e/plan-close! (c/rs r) (c/rd r)))))
+    (sum (list (same "mutating run reports free error" (error-code r) "ERR_CUDA")
+               (same "mutating free failure poisons" (c/sg (c/rs r) 'poison) 1)
+               (same "mutation occurred before free" (read-bytes (c/rd r) 4096 4) '(1 0 0 0))
+               (same "mutating run closes with only caller slots" (wg (c/rd closed) 'slots) (wg w 'slots))))))
+(def input-download-failure-test () -> int
+  (let* ((slots (list (slot 1 256 0 1) (slot 2 1024 0 1)))
+         (s (fixture (input-write-plan) slots t))
+         (w (word (word (world slots) 1024 22) 4096 99))
+         (r (e/plan-sync-io! s (fault w 'download 1) 1 '(1 2) nil nil '((4096 4)) 0))
+         (closed (checked (e/plan-close! (c/rs r) (c/rd r)))))
+    (sum (list (same "input writer touched p:1" (read-bytes (c/rd r) 1024 4) '(7 0 0 0))
+               (same "failed host copy preserved destination" (read-bytes (c/rd r) 4096 4) '(99 0 0 0))
+               (same "input mutation poisons on download error" (c/sg (c/rs r) 'poison) 1)
+               (same "input mutation releases fresh output" (wg (c/rd closed) 'slots) (wg w 'slots))))))
+(def replay-release-test () -> int
+  (let* ((slots (list (slot 1 256 0 1) (slot 2 1024 0 1)))
+         (s (fixture (swap-plan 2) slots t))
+         (w (word (word (world slots) 256 11) 1024 22))
+         (r (e/plan-run-handles! s (fault w 'free 1) 1 nil '(2 1) 4))
+         (left (get (c/sg (c/rs r) 'orphans) 1))
+         (closed (checked (e/plan-close! (c/rs r) (c/rd r)))))
+    (sum (list (same "replay reports staging free failure" (error-code r) "ERR_CUDA")
+               (same "completed reuse writes poison on free error" (c/sg (c/rs r) 'poison) 1)
+               (same "staging remains tracked" (length left) 1)
+               (same "staging handle recorded" (if left (c/peslot-handle (car left)) nil) 102)
+               (same "staging freed on close" (wg (c/rd closed) 'slots) (wg w 'slots))
+               (same "graph freed on close" (map-len (wg (c/rd closed) 'graphs)) 0)))))
+(def fresh-replay-fallback-test ((patch bool)) -> int
+  (let* ((slots (list (slot 1 256 0 1)))
+         (s (fixture (cast-plan) slots t))
+         (w (word (world slots) 256 55))
+         (warm (checked (e/plan-run! s w 1 '(1))))
+         (warm-w (word (c/rd warm) 256 66))
+         (op (if patch 'graph-patch 'copy))
+         (failed-at (+ (count-op warm-w op) (if patch 1 2)))
+         (run (checked (e/plan-run-handles! (c/rs warm) (fault warm-w op failed-at) 1 '(1) nil (if patch 2 0))))
+         (closed (checked (e/plan-close! (c/rs run) (c/rd run))))
+         (w2 (c/rd closed)) (out (car (c/rv run))) (old (car (c/rv warm))))
+    (sum (list (same "intended replay call failed" (wg (c/rd run) 'fault-hit) op)
+               (same "failed graph released before eager retry" (map-len (wg w2 'graphs)) 0)
+               (same "successful retry leaves session healthy" (c/sg (c/rs run) 'poison) 0)
+               (same "retry returned fresh output bytes" (read-bytes w2 (c/peslot-addr out) 4) '(66 0 0 0))
+               (same "previous output survives retry" (read-bytes w2 (c/peslot-addr old) 4) '(55 0 0 0))
+               (same "only caller and returned output handles remain"
+                     (wg w2 'slots) (slot-map (list old out) (wg w 'slots)))))))
+;; A repeat step that reuses its own internal outputs must stay recoverable.
+(def repeat-internal-reuse-test () -> int
+  (let* ((slots (list (slot 1 256 0 1))) (s (fixture (cast-plan) slots nil))
+         (w (word (world slots) 256 55))
+         (r (e/plan-run-repeat! s (fault w 'free 1) 1 '(1) 3 nil nil 0))
+         (retry (checked (e/plan-run! (c/rs r) (c/rd r) 1 '(1)))))
+    (sum (list (same "repeat free failure code" (error-code r) "ERR_CUDA")
+               (same "internal reuse failure recoverable" (c/sg (c/rs r) 'poison) 0)
+               (same "caller source intact" (read-bytes (c/rd r) 256 4) '(55 0 0 0))
+               (same "retry stays healthy" (c/sg (c/rs retry) 'poison) 0)
+               (same "retry computes bytes" (read-bytes (c/rd retry) (c/peslot-addr (car (c/rv retry))) 4) '(55 0 0 0))))))
+;; An undersized host download after an upload stays recoverable and retries clean.
+(def unique-too-large-test () -> int
+  (let* ((slots (list (slot 1 256 4 4))) (s (fixture (unique-plan) slots nil))
+         (w (word (world slots) 8192 71))
+         (r (e/plan-sync-io! s w 1 '(1) nil '((8192 32)) '((12288 8)) 0))
+         (ok (checked (e/plan-sync-io! (c/rs r) (c/rd r) 1 '(1) nil '((8192 32)) '((12288 16)) 0))))
+    (sum (list (same "unique upload wrote distinct bytes" (read-bytes (c/rd r) 256 4) '(71 0 0 0))
+               (same "unique too large code" (error-code r) "ERR_TOO_LARGE")
+               (same "unique too large recoverable" (c/sg (c/rs r) 'poison) 0)
+               (same "retry with room stays healthy" (c/sg (c/rs ok) 'poison) 0)
+               (same "retry shrinks to two values" (c/peslot-nbytes (car (c/rv ok))) 16)
+               (same "retry downloads sixteen bytes" (read-bytes (c/rd ok) 12288 16)
+                     '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))))))
+;; A failed prepare after an upload reports without poisoning the session.
+(def sync-prepare-failure-test () -> int
+  (let* ((slots (list (slot 1 256 0 1))) (s (fixture (cast-plan) slots nil))
+         (w (word (word (world slots) 256 41) 4096 81))
+         (r (e/plan-sync-io! s (fault w 'prepare 1) 1 '(1) nil '((4096 4)) nil 0))
+         (ok (checked (e/plan-sync-io! (c/rs r) (c/rd r) 1 '(1) nil '((4096 4)) nil 0))))
+    (sum (list (same "prepare failure code" (error-code r) "ERR_CUDA")
+               (same "upload wrote the input" (read-bytes (c/rd r) 256 4) '(81 0 0 0))
+               (same "prepare failure recoverable" (c/sg (c/rs r) 'poison) 0)
+               (same "retry stays healthy" (c/sg (c/rs ok) 'poison) 0)
+               (same "retry computes upload bytes" (read-bytes (c/rd ok) (c/peslot-addr (car (c/rv ok))) 4) '(81 0 0 0))))))
+;; A failed module load after an upload reports without poisoning the session.
+(def sync-load-failure-test () -> int
+  (let* ((slots (list (slot 1 256 4 4))) (s (fixture (unique-plan) slots nil))
+         (w (world slots))
+         (r (e/plan-sync-io! s (fault w 'load 1) 1 '(1) nil '((8192 32)) '((12288 16)) 0))
+         (ok (checked (e/plan-sync-io! (c/rs r) (c/rd r) 1 '(1) nil '((8192 32)) '((12288 16)) 0))))
+    (sum (list (same "load failure code" (error-code r) "ERR_CUDA")
+               (same "load failure recoverable" (c/sg (c/rs r) 'poison) 0)
+               (same "retry stays healthy" (c/sg (c/rs ok) 'poison) 0)
+               (same "retry downloads sixteen bytes" (read-bytes (c/rd ok) 12288 16)
+                     '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))))))
+;; A failed second download leaves the session recoverable and retries clean.
+(def second-download-failure-test () -> int
+  (let* ((slots (list (slot 1 256 0 1))) (s (fixture (two-cast-plan) slots nil))
+         (w (word (word (world slots) 256 41) 8192 81))
+         (r (e/plan-sync-io! s (fault w 'download 2) 1 '(1) nil '((8192 4)) '((12288 4) (12292 4)) 0))
+         (ok (checked (e/plan-sync-io! (c/rs r) (c/rd r) 1 '(1) nil '((8192 4)) '((12288 4) (12292 4)) 0))))
+    (sum (list (same "second download code" (error-code r) "ERR_CUDA")
+               (same "second download recoverable" (c/sg (c/rs r) 'poison) 0)
+               (same "first download wrote uploaded host bytes" (read-bytes (c/rd r) 12288 4) '(81 0 0 0))
+               (same "failed download skipped" (read-bytes (c/rd r) 12292 4) '(0 0 0 0))
+               (same "retry stays healthy" (c/sg (c/rs ok) 'poison) 0)
+               (same "retry downloads both" (read-bytes (c/rd ok) 12292 4) '(81 0 0 0))))))
+;; A poisoned stream run still restores the driver, so a new session runs clean.
+(def stream-restore-test () -> int
+  (let* ((slots (list (slot 1 256 0 1) (slot 5 4096 2 1) (slot 2 1024 0 1)))
+         (s (fixture (resident-plan) slots nil))
+         (w (word (word (world slots) 256 41) 4096 17))
+         (r (e/plan-run-on-stream! s (fault w 'free 1) 1 '(1) '(2) 4 4))
+         (closed (checked (e/plan-close! (c/rs r) (c/rd r))))
+         (run3 (checked (e/plan-run! (fixture (cast-plan) slots nil) (c/rd closed) 1 '(1)))))
+    (sum (list (same "stream run reports free error" (error-code r) "ERR_CUDA")
+               (same "mutating free failure poisons" (c/sg (c/rs r) 'poison) 1)
+               (same "mutation happened" (read-bytes (c/rd r) 4096 4) '(1 0 0 0))
+               (same "driver stream restored" (wg (c/rd r) 'stream) 0)
+               (same "session stream restored" (c/sg (c/rs r) 'stream) 0)
+               (same "new session stays healthy" (c/sg (c/rs run3) 'poison) 0)
+               (same "new session computes bytes" (read-bytes (c/rd run3) (c/peslot-addr (car (c/rv run3))) 4) '(41 0 0 0))
+               (same "new session driver stream clean" (wg (c/rd run3) 'stream) 0)))))
+;; Caller reuse that overlaps nothing stays recoverable when a later repeat
+;; step fails, exactly like internal repeat outputs. The input never changed.
+(def repeat-caller-reuse-test () -> int
+  (let* ((slots (list (slot 1 256 0 1) (slot 2 1024 0 1))) (s (fixture (cast-plan) slots nil))
+         (w (word (word (world slots) 256 11) 1024 33))
+         (r (e/plan-run-repeat! s (fault w 'prepare 2) 1 '(1) 2 nil '(2) 0))
+         (ok (checked (e/plan-run-repeat! (c/rs r) (c/rd r) 1 '(1) 2 nil '(2) 0))))
+    (sum (list (same "second prepare failed" (error-code r) "ERR_CUDA")
+               (same "disjoint caller reuse does not poison" (c/sg (c/rs r) 'poison) 0)
+               (same "repeat input unchanged" (read-bytes (c/rd r) 256 4) '(11 0 0 0))
+               (same "first repeat wrote caller output" (read-bytes (c/rd r) 1024 4) '(11 0 0 0))
+               (same "repeat retry stays healthy" (c/sg (c/rs ok) 'poison) 0)
+               (same "repeat retry computes bytes" (read-bytes (c/rd ok) 1024 4) '(11 0 0 0))))))
+;; Caller reuse over an input does poison a later repeat step, because the
+;; first step already replaced the bytes a retry would read.
+(def repeat-overlap-test () -> int
+  (let* ((s (fixture (cross-plan) (cross-slots) nil))
+         (r (e/plan-run-repeat! s (fault (cross-world) 'prepare 2) 1 '(1 2) 2 nil '(1) 0))
+         (closed (checked (e/plan-close! (c/rs r) (c/rd r)))))
+    (sum (list (same "overlapping repeat prepare failed" (error-code r) "ERR_CUDA")
+               (same "reuse over an input poisons" (c/sg (c/rs r) 'poison) 1)
+               (same "first step overwrote the input" (read-bytes (c/rd r) 256 4) '(22 0 0 0))
+               (same "other input intact" (read-bytes (c/rd r) 1024 4) '(22 0 0 0))
+               (same "mutation teardown still closes" (map-len (wg (c/rd closed) 'slots)) 3)))))
+(def cross-two-run ((reuse list) (graph bool) (at int) (flags int)) -> (c/PeResult World)
+  (e/plan-run-handles! (fixture (cross-two-plan) (cross-slots) graph)
+    (fault (cross-world) 'copy at) 1 '(1 2) reuse flags))
+;; Copy order decides eager recovery. A failed copy into an input leaves the
+;; input intact, while a completed one has already destroyed its bytes.
+(def eager-input-overlap-test () -> int
+  (let* ((r (cross-two-run '(3 1) nil 2 4))
+         (ok (checked (e/plan-run-handles! (c/rs r) (c/rd r) 1 '(1 2) '(3 1) 4)))
+         (bad (cross-two-run '(1 3) nil 2 4)))
+    (sum (list (same "unreached input copy reports the copy error" (error-code r) "ERR_CUDA")
+               (same "unreached reuse does not poison" (c/sg (c/rs r) 'poison) 0)
+               (same "disjoint copy still landed" (read-bytes (c/rd r) 2048 4) '(22 0 0 0))
+               (same "input survived the failed copy" (read-bytes (c/rd r) 256 4) '(11 0 0 0))
+               (same "eager retry computes from intact input" (read-bytes (c/rd ok) 256 4) '(11 0 0 0))
+               (same "completed input copy poisons" (c/sg (c/rs bad) 'poison) 1)
+               (same "completed copy replaced the input" (read-bytes (c/rd bad) 256 4) '(22 0 0 0))
+               (same "later disjoint destination untouched" (read-bytes (c/rd bad) 2048 4) '(33 0 0 0))))))
+;; Replay sends copies five and six to the caller after capture and staging.
+;; Only a completed copy over an input may stop the eager retry, and a patched
+;; disjoint output written by the graph itself must not stop it either.
+(def replay-input-overlap-test () -> int
+  (let* ((r (cross-two-run '(3 1) t 6 4))
+         (bad (cross-two-run '(1 3) t 6 4))
+         (patched (cross-two-run '(3 1) t 3 6)))
+    (sum (list (same "replay retry succeeds" (c/re r) nil)
+               (same "replay retry stays healthy" (c/sg (c/rs r) 'poison) 0)
+               (same "graph really launched" (count-op (c/rd r) 'graph-launch) 1)
+               (same "eager retry repeated both copies" (count-op (c/rd r) 'copy) 8)
+               (same "retry kept the intact input" (read-bytes (c/rd r) 256 4) '(11 0 0 0))
+               (same "completed replay copy stops the retry" (error-code bad) "ERR_CUDA")
+               (same "completed replay copy poisons" (c/sg (c/rs bad) 'poison) 1)
+               (same "no eager prepare after the input changed" (count-op (c/rd bad) 'prepare) 2)
+               (same "replay copy replaced the input" (read-bytes (c/rd bad) 256 4) '(22 0 0 0))
+               (same "patched disjoint write still retries" (c/re patched) nil)
+               (same "patch really applied" (count-op (c/rd patched) 'graph-patch) 1)
+               (same "patched output has computed bytes" (read-bytes (c/rd patched) 2048 4) '(22 0 0 0))
+               (same "patched retry kept the input" (read-bytes (c/rd patched) 256 4) '(11 0 0 0))
+               (same "patched retry stays healthy" (c/sg (c/rs patched) 'poison) 0)))))
+;; Distinct upload bytes make every transfer observable. A failed download
+;; after disjoint reuse recovers, but reuse over an input poisons.
+(def sync-input-overlap-test () -> int
+  (let* ((w (word (word (cross-world) 8192 71) 8200 72))
+         (r (e/plan-sync-io! (fixture (cross-plan) (cross-slots) nil) (fault w 'download 1)
+              1 '(1 2) '(3) '((8192 4) (8200 4)) '((12288 4)) 4))
+         (ok (checked (e/plan-sync-io! (c/rs r) (c/rd r) 1 '(1 2) '(3)
+                        '((8192 4) (8200 4)) '((12288 4)) 4)))
+         (bad (e/plan-sync-io! (fixture (cross-plan) (cross-slots) nil) (fault w 'download 1)
+                 1 '(1 2) '(1) '((8192 4) (8200 4)) '((12288 4)) 4)))
+    (sum (list (same "uploads wrote distinct first input" (read-bytes (c/rd r) 256 4) '(71 0 0 0))
+               (same "uploads wrote distinct second input" (read-bytes (c/rd r) 1024 4) '(72 0 0 0))
+               (same "failed download after disjoint reuse recovers" (c/sg (c/rs r) 'poison) 0)
+               (same "retry downloads computed upload bytes" (read-bytes (c/rd ok) 12288 4) '(72 0 0 0))
+               (same "reuse over an input poisons sync io" (c/sg (c/rs bad) 'poison) 1)
+               (same "sync copy replaced the uploaded input" (read-bytes (c/rd bad) 256 4) '(72 0 0 0))))))
+;; The overlap sweep itself: touching ranges stay disjoint, partial ranges
+;; count from either side, and only ranges on opposite sides can alias.
+(def overlap-test () -> int
+  (let ((a (slot 1 256 0 2)) (synth (c/make-peslot 9 256 0 2 8 nil nil nil t nil)))
+    (sum (list (same "exact ranges alias" (io/aliases-p (list a) (list a)) t)
+               (same "partial right aliases" (io/aliases-p (list a) (list (slot 2 262 6 4))) t)
+               (same "partial left aliases" (io/aliases-p (list a) (list (slot 2 254 6 4))) t)
+               (same "contained write aliases" (io/aliases-p (list a) (list (slot 2 258 6 2))) t)
+               (same "touching right stays disjoint" (io/aliases-p (list a) (list (slot 2 264 0 1))) nil)
+               (same "touching left stays disjoint" (io/aliases-p (list a) (list (slot 2 252 0 1))) nil)
+               (same "zero bytes never alias" (io/aliases-p (list a) (list (slot 2 256 0 0))) nil)
+               (same "synthetic slots never alias" (io/aliases-p (list a) (list synth)) nil)
+               (same "overlapping inputs alone do not alias"
+                     (io/aliases-p (list a (slot 2 258 6 2)) (list (slot 3 2048 0 1))) nil)
+               (same "overlapping writes alone do not alias"
+                     (io/aliases-p (list a) (list (slot 2 2048 0 2) (slot 3 2050 6 2))) nil)
+               (same "unsorted ranges still alias"
+                     (io/aliases-p (list (slot 2 1024 0 1) a) (list (slot 3 2048 0 1) (slot 4 262 6 4))) t)
+               (same "unwritten reuse does not alias"
+                     (io/written-alias-p (list a) (list (slot 2 2048 0 1) a) '(2048)) nil)
+               (same "written reuse aliases"
+                     (io/written-alias-p (list a) (list (slot 2 2048 0 1) a) '(256)) t)
+               (same "no writes never alias" (io/written-alias-p (list a) (list a) nil) nil)
+               (same "masked addresses follow the mask"
+                     (io/masked-addrs (list a (slot 2 2048 0 1)) (map 1 t)) '(2048))))))
+;; A failed restore is fatal even when the run had only poisoned itself by
+;; mutating caller data, so teardown must refuse the quarantined session.
+(def stream-restore-fatal-test () -> int
+  (let* ((slots (list (slot 1 256 0 1) (slot 5 4096 2 1) (slot 2 1024 0 1)))
+         (s (fixture (resident-plan) slots nil))
+         (w (word (word (world slots) 256 41) 4096 17))
+         (r (e/plan-run-on-stream! s (fault (fault w 'free 1) 'restore 1) 1 '(1) '(2) 4 4))
+         (closed (e/plan-close! (c/rs r) (c/rd r))))
+    (sum (list (same "failed restore reported" (error-code r) "ERR_SESSION_POISONED")
+               (same "fatal poison survives the restore" (c/sg (c/rs r) 'poison) 2)
+               (same "fatal poison is not a mutation poison" (c/sg (c/rs r) 'mutation-poison) nil)
+               (same "mutation still happened first" (read-bytes (c/rd r) 4096 4) '(1 0 0 0))
+               (same "driver stayed on the failed stream" (wg (c/rd r) 'stream) 4)
+               (same "close refused after failed restore" (error-code closed) "ERR_SESSION_POISONED")
+               (same "close kept fatal poison" (c/sg (c/rs closed) 'poison) 2)
+               (same "close made no driver calls" (wg (c/rd closed) 'calls) (wg (c/rd r) 'calls))
+               (same "every live slot stayed quarantined"
+                     (map-len (c/sg (c/rs closed) 'quarantine)) (map-len (wg (c/rd closed) 'slots)))))))
+;; A numeric graph-end payload quarantines cleanly instead of crashing.
+(def numeric-graph-end-test () -> int
+  (let* ((slots (list (slot 1 256 0 1))) (s (fixture (cast-plan) slots t))
+         (w (wp (fault (world slots) 'graph-end 1) 'numeric-end t))
+         (r (e/plan-run! s w 1 '(1))))
+    (sum (list (same "numeric end code" (error-code r) "ERR_SESSION_POISONED")
+               (same "numeric end quarantines" (c/sg (c/rs r) 'poison) 999)
+               (same "numeric end hits graph-end" (wg (c/rd r) 'fault-hit) 'graph-end)))))
+;; A numeric graph-end during abort quarantines cleanly instead of crashing.
+(def numeric-graph-end-abort-test () -> int
+  (let* ((slots (list (slot 1 256 0 1))) (s (fixture (cast-plan) slots t))
+         (w (wp (fault (fault (world slots) 'launch 2) 'graph-end 1) 'numeric-end t))
+         (r (e/plan-run! s w 1 '(1))))
+    (sum (list (same "abort numeric code" (error-code r) "ERR_SESSION_POISONED")
+               (same "abort numeric quarantines" (c/sg (c/rs r) 'poison) 999)))))
+;; Discover the driver call count with a successful run. Start each failed
+;; execution from the same immutable driver and session so call indexes stay exact.
+(def sweep-call ((mode sym) (s c/PeSession) (w World)) -> (c/PeResult World)
+  (cond
+    ((member mode '(resident-run cold-graph)) (e/plan-run! s w 1 '(1)))
+    ((eq mode 'input-io) (e/plan-sync-io! s w 1 '(1 2) nil '((8192 4) (8200 4)) '((12288 4)) 0))
+    ((eq mode 'resident-io) (e/plan-sync-io! s w 1 '(1) nil nil '((12288 4)) 0))
+    ((member mode '(donate donate-pure)) (e/plan-run-donate! s w 1 '(1) '(2 3) 0))
+    ((eq mode 'repeat) (e/plan-run-repeat! s w 1 '(1) 2 nil nil 0))
+    ((eq mode 'repeat-pure) (e/plan-run-repeat! s w 1 '(1) 2 nil nil 0))
+    ((eq mode 'on-stream) (e/plan-run-on-stream! s w 1 '(1) nil 0 4))
+    ((eq mode 'replay-patch) (e/plan-run-handles! s w 1 '(1) nil 2))
+    ((eq mode 'unique-run) (e/plan-run! s w 1 '(1)))
+    ((eq mode 'unique-io) (e/plan-sync-io! s w 1 '(1) nil '((8192 32)) '((12288 16)) 0))
+    ((eq mode 'free) (e/plan-free! s w 1))
+    ((member mode '(close close-unload)) (e/plan-close! s w))
+    ((eq mode 'reuse-io) (e/plan-sync-io! s w 1 '(1) '(100) nil '((12288 4)) 4))
+    ((eq mode 'reuse) (e/plan-run-handles! s w 1 nil '(100 1) 4))
+    ((eq mode 'repeat-reuse) (e/plan-run-repeat! s w 1 '(1) 2 nil '(2) 0))
+    ((eq mode 'repeat-overlap) (e/plan-run-repeat! s w 1 '(1 2) 2 nil '(1) 0))
+    ((member mode '(overlap-run overlap-graph)) (e/plan-run-handles! s w 1 '(1 2) '(1 3) 4))
+    ((eq mode 'overlap-patch) (e/plan-run-handles! s w 1 '(1 2) '(3 1) 6))
+    ((eq mode 'overlap-io) (e/plan-sync-io! s w 1 '(1 2) '(1) '((8192 4) (8200 4)) '((12288 4)) 4))
+    ((eq mode 'disjoint-io) (e/plan-sync-io! s w 1 '(1 2) '(3) '((8192 4) (8200 4)) '((12288 4)) 4))
+    (t (e/plan-run-handles! s w 1 nil '(2 1) 4))))
+(def retained-callers ((mode sym) (before World) (after World)) -> map
+  (let ((slots (wg before 'caller-slots)))
+    (if (member mode '(donate donate-pure))
+      (map-fold (lambda ((out map) (h any) (a any)) -> map
+        (if (and (member h '(2 3)) (not (get (wg after 'slots) h))) (map-del out h) out)) slots slots)
+      slots)))
+(def caller-bytes-changed ((slots map) (before World) (after World)) -> bool
+  (map-fold (lambda ((changed bool) (h any) (a any)) -> bool
+    (let ((addr (c/peslot-addr a)) (n (c/peslot-nbytes a)))
+      (or changed (not (equal (read-bytes before addr n) (read-bytes after addr n))))))
+    nil slots))
+;; The session tracks logical sizes (UNIQUE shrinks outputs) while the driver
+;; tracks allocations, so agreement means identical handles, addresses and
+;; dtypes with session bytes within driver bytes.
+(def slots-agree ((a map) (b map)) -> bool
+  (and (= (map-len a) (map-len b))
+       (map-fold (lambda ((yes bool) (h any) (sa any)) -> bool
+         (let ((sb (get b h)))
+           (and yes sb (= (c/peslot-addr sa) (c/peslot-addr sb))
+                (= (c/peslot-dtype sa) (c/peslot-dtype sb))
+                (<= (c/peslot-nbytes sa) (c/peslot-nbytes sb)))))
+         t a)))
+;; Upload rows are (device host nbytes). The sweep uploads bytes that differ
+;; from every input, then applies the uploads that actually ran to its
+;; baseline, so only a real mutation can count as a change.
+(def sweep-uploads ((mode sym)) -> list
+  (cond ((member mode '(input-io overlap-io disjoint-io)) '((256 8192 4) (1024 8200 4)))
+        ((eq mode 'unique-io) '((256 8192 32)))
+        (t nil)))
+(def apply-uploads ((w World) (rows list) (n int)) -> World
+  (if (or (null rows) (<= n 0)) w
+    (apply-uploads (copy-bytes w (nth 0 (car rows)) (nth 1 (car rows)) (nth 2 (car rows))) (cdr rows) (- n 1))))
+(def sweep-check ((mode sym) (w World) (r (c/PeResult World)) (at int)) -> int
+  (let* ((label (cat (str mode) " call " (str at)))
+         (after (c/rd r)) (s (c/rs r)) (error (c/re r)) (op (wg after 'fault-hit))
+         (fatal (member op '(sync graph-launch graph-destroy restore)))
+         (callers (retained-callers mode w after))
+         (bytes-callers (cond ((eq mode 'reuse-io) (map-del callers 100))
+                              ((eq mode 'repeat-reuse) (map-del callers 2))
+                              ((member mode '(overlap-run overlap-graph overlap-patch disjoint-io)) (map-del callers 3))
+                              (t callers)))
+         ;; Downloads only touch the host, so they never count as a poisoning
+         ;; mutation. Disjoint reuse outputs likewise cannot corrupt a retry,
+         ;; while reuse over an input stays in the comparison.
+         (uploaded (- (count-op after 'upload) (count-op w 'upload) (if (eq op 'upload) 1 0)))
+         (baseline (apply-uploads w (sweep-uploads mode) uploaded))
+         (changed (or (caller-bytes-changed bytes-callers baseline after)
+                      (not (= (map-len callers) (map-len (wg w 'caller-slots))))))
+         (expected-poison (cond (fatal 2) ((and error changed) 1) (t 0)))
+         (preserved (if (or error (member mode '(reuse reuse-io replay cold-graph-reuse repeat-reuse repeat-overlap overlap-run overlap-graph overlap-patch overlap-io disjoint-io))) callers
+                      (slot-map (c/rv r) callers)))
+         (closed (e/plan-close! s after)) (final (c/rd closed)))
+    (sum (list (same (cat label " injected") (not (null op)) t)
+               (same (cat label " poison") (c/sg s 'poison) expected-poison)
+               (same (cat label " closes") (not (null (c/re closed))) (not (null fatal)))
+               (same (cat label " poison remains sticky") (c/sg (c/rs closed) 'poison) expected-poison)
+               (same (cat label " session and driver slots agree") (slots-agree (c/sg (c/rs closed) 'slots) (wg final 'slots)) t)
+               (same (cat label " caller handles survive")
+                     (map-fold (lambda ((yes bool) (h any) (a any)) -> bool
+                       (and yes (equal a (get (wg final 'slots) h)))) t callers) t)
+               ;; The stream runner restores the driver even on poisoned runs.
+               ;; Only a failed restore call itself can leave stream 4 behind.
+               (if (eq mode 'on-stream)
+                 (same (cat label " driver stream restored") (wg after 'stream)
+                       (if (eq op 'restore) 4 0))
+                 0)
+               (if fatal
+                 (+ (same (cat label " every live slot is quarantined") (slots-agree (c/sg s 'quarantine) (wg final 'slots)) t)
+                    (same (cat label " close made no driver calls") (wg final 'calls) (wg after 'calls)))
+                 (+ (same (cat label " only caller-owned slots remain") (wg final 'slots) preserved)
+                    (same (cat label " no live graphs") (map-len (wg final 'graphs)) 0)))))))
+(def sweep-faults ((mode sym) (s c/PeSession) (w World) (at int) (last int) (checks int)) -> int
+  (if (> at last) checks
+    (let ((r (sweep-call mode s (wp w 'fault-at at))))
+      (sweep-faults mode s w (+ at 1) last (+ checks (sweep-check mode w r at))))))
+(def sweep ((mode sym) (s c/PeSession) (w World)) -> (pair int int)
+  (let* ((baseline (checked (sweep-call mode s w)))
+         (last (wg (c/rd baseline) 'calls))
+         (first (+ (wg w 'calls) 1)))
+    (cons (+ 1 (- last first)) (sweep-faults mode s w first last 0))))
+(def sweep-total ((cases list) (calls int) (checks int)) -> (pair int int)
+  (if (null cases) (cons calls checks)
+    (sweep-total (cdr cases) (+ calls (car (car cases))) (+ checks (cdr (car cases))))))
+(def failure-sweep () -> (pair int int)
+  (let* ((slots (list (slot 1 256 0 1) (slot 2 1024 0 1) (slot 3 2048 0 1) (slot 5 4096 2 1)))
+         (w (word (word (word (word (world slots) 256 11) 1024 22) 4096 17) 12288 99))
+         ;; Uploads differ from both inputs, so a skipped upload stays visible.
+         (w (word (word w 8192 71) 8200 72))
+         (owned (c/make-peslot 100 1024 0 1 4 nil nil t nil nil))
+         (reuse-slots (list (car slots) owned))
+         (reuse-w (wp (word (word (world reuse-slots) 256 11) 1024 22) 'next-h 101))
+         (unique-slots (list (slot 1 256 4 4)))
+         (unique-w (write-bytes (world unique-slots) 8192
+                     '(71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102)))
+         (setup (checked (e/plan-run-handles! (fixture (cast-plan) reuse-slots t) reuse-w 1 '(1) '(100) 4)))
+         ;; A failed UNIQUE run loads modules without producing outputs, so the
+         ;; unload sweep starts from caller-owned slots only.
+         (unload-setup (e/plan-run! (fixture (unique-plan) unique-slots nil) (fault unique-w 'prepare 1) 1 '(1)))
+         (u-check (must (c/re unload-setup) "unload setup must fail"))
+         (cold (fixture (swap-plan 2) slots t))
+         (warm (checked (sweep-call 'cold-graph-reuse cold w)))
+         (replay-w (word (word (c/rd warm) 256 11) 1024 22))
+         (patch-warm (checked (e/plan-run-handles! (fixture (cast-plan) slots t) w 1 '(1) '(2) 4)))
+         (patch-w (word (word (c/rd patch-warm) 256 11) 1024 22))
+         (cases (list (sweep 'resident-run (fixture (resident-plan) slots nil) w)
+                      (sweep 'cold-graph (fixture (resident-plan) slots t) w)
+                      (sweep 'input-io (fixture (input-write-plan) slots t) w)
+                      (sweep 'resident-io (fixture (resident-plan) slots nil) w)
+                      (sweep 'donate (fixture (resident-plan) slots nil) w)
+                      (sweep 'donate-pure (fixture (cast-plan) slots nil) w)
+                      (sweep 'repeat (fixture (resident-plan) slots nil) w)
+                      (sweep 'reuse-io (fixture (cast-plan) reuse-slots nil) reuse-w)
+                      (sweep 'reuse (fixture (swap-plan 100) reuse-slots nil) reuse-w)
+                      (sweep 'cold-graph-reuse cold w)
+                      (sweep 'replay (c/rs warm) replay-w)
+                      (sweep 'repeat-pure (fixture (cast-plan) slots nil) w)
+                      (sweep 'on-stream (fixture (resident-plan) slots nil) w)
+                      (sweep 'replay-patch (c/rs patch-warm) patch-w)
+                      (sweep 'unique-run (fixture (unique-plan) unique-slots nil) unique-w)
+                      (sweep 'unique-io (fixture (unique-plan) unique-slots nil) unique-w)
+                      (sweep 'free (c/rs setup) (c/rd setup))
+                      (sweep 'close (c/rs setup) (c/rd setup))
+                      (sweep 'close-unload (c/rs unload-setup) (c/rd unload-setup))
+                      (sweep 'repeat-reuse (fixture (cast-plan) slots nil) w)
+                      (sweep 'repeat-overlap (fixture (cross-plan) slots nil) w)
+                      (sweep 'overlap-run (fixture (cross-two-plan) slots nil) w)
+                      (sweep 'overlap-graph (fixture (cross-two-plan) slots t) w)
+                      (sweep 'overlap-patch (fixture (cross-two-plan) slots t) w)
+                      (sweep 'overlap-io (fixture (cross-plan) slots nil) w)
+                      (sweep 'disjoint-io (fixture (cross-plan) slots nil) w))))
+    (sweep-total cases 0 0)))
+;; Thousands of independent swaps must use one graph build and preserve every byte.
+(def swaps ((i int) (n int) (out list)) -> list
+  (if (= i n) (reverse out)
+    (let ((a (+ 256 (* i 16))) (b (+ 264 (* i 16))))
+      (swaps (+ i 1) n (cons (list b a 4 0) (cons (list a b 4 0) out))))))
+(def swap-values ((w World) (i int) (n int)) -> World
+  (if (= i n) w
+    (swap-values (word (word w (+ 256 (* i 16)) (+ 1 (mod i 100))) (+ 264 (* i 16)) (+ 101 (mod i 100))) (+ i 1) n)))
+(def run-copies ((w World) (rows list)) -> World
+  (if (null rows) w (run-copies (copy-bytes w (nth 0 (car rows)) (nth 1 (car rows)) (nth 2 (car rows))) (cdr rows))))
+(def check-swaps ((w World) (i int) (n int)) -> int
+  (if (= i n) 0
+    (+ (same "scaled swap left" (read-bytes w (+ 256 (* i 16)) 4) (list (+ 101 (mod i 100)) 0 0 0))
+       (same "scaled swap right" (read-bytes w (+ 264 (* i 16)) 4) (list (+ 1 (mod i 100)) 0 0 0))
+       (check-swaps w (+ i 1) n))))
+(def scaling-test () -> int !io
+  (let* ((rows (swaps 0 2048 nil)) (start (sys-time-ns)) (ordered (io/ordered-copy-pairs rows 1048576))
+         (elapsed (- (sys-time-ns) start)) (w (run-copies (swap-values (world nil) 0 2048) ordered)))
+    (progn (must (< elapsed 5000000000) "2048 swap schedule exceeded five seconds")
+      (+ (same "2048 swaps with staging" (length ordered) 6144) (check-swaps w 0 2048)))))
+;; A stable banner is compared byte-for-byte across every compilation mode.
+(def main () -> int !io
+  (let* ((faults (failure-sweep))
+         (n (sum (list (cycle-test nil) (cycle-test t) (replay-copy-failure-test) (orphan-drain-test)
+                       (download-poison-test) (dtype-before-upload-test) (mutation-release-test)
+                       (input-download-failure-test) (replay-release-test) (fresh-replay-fallback-test nil)
+                       (fresh-replay-fallback-test t) (repeat-internal-reuse-test) (unique-too-large-test)
+                       (sync-prepare-failure-test) (sync-load-failure-test) (second-download-failure-test)
+                       (stream-restore-test) (repeat-caller-reuse-test) (repeat-overlap-test)
+                       (eager-input-overlap-test) (replay-input-overlap-test) (sync-input-overlap-test)
+                       (overlap-test) (stream-restore-fatal-test)
+                       (numeric-graph-end-test) (numeric-graph-end-abort-test)
+                       (scaling-test) (cdr faults)))))
+    (print (cat "CUDA_PLAN_EXEC_EXEC_TEST_PASSED checks=" (str n) " driver-faults=" (str (car faults)))) 0))
+(def xa-cli-main () -> int !io (main))
