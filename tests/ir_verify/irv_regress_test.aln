@@ -1,0 +1,11 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; Canonical entry point for the shared verifier regression family, run by `make test-mt`.
+(import sh :as sh)
+
+;; Keep the standalone gate and multi-target runner on the same regression cases and diagnostics.
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (let ((r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target"
+                            "tests/multi_target/toolchain/irv_regress_test.aln") "")))
+    (if (fx> (len (at r 1)) 0) (print (at r 1)) nil)
+    (if (fx> (len (at r 2)) 0) (print (at r 2)) nil)
+    (at r 0)))

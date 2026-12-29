@@ -1765,19 +1765,19 @@
 ;; `(values gc-p callees)`. Collecting are an indirect call or jump other than a jump-table dispatch, any transfer (`bl`,
 ;; `b` or a conditional branch) to a routine not known to be harmless, and a catch handler: a trap under it allocates and
 ;; comes back. A tail jump through rt_tail_guard goes to the function whose address the block put in `x10`.
-(def- xav-a64-gc-scan-nogc ((imap vec) (i i64) (n i64) (l2b xai-str-int-map) (jt list) (known xai-str-set) (sn xai-str-set) (cs list))
+(def- xav-a64-gc-scan-nogc ((imap vec) (i i64) (n i64) (l2b xai-str-int-map) (jt list) (known xai-str-set) (sn xai-str-set) (cs list) (nm str))
   -> (values bool list)
   (if (fx>= i n)
     (values nil cs)
     (let* ((ins (at imap i)) (op (car ins)) (tgt0 (xav-a64-xfer-lbl ins))
            (tgt (or (and (equal tgt0 "rt_tail_guard") (xav-a64-blk-reg-src imap (fx- i 1) 10 16 t)) tgt0)))
       (cond
-        ((or (eq op 'blr) (xav-xc-catch-ins-p nil ins l2b) (and (eq op 'br) (not (xav-xc-jtbl-p nil imap i (xav-i1 ins) jt l2b))))
+        ((or (eq op 'blr) (xav-xc-catch-ins-p nil ins l2b nm) (and (eq op 'br) (not (xav-xc-jtbl-p nil imap i (xav-i1 ins) jt l2b))))
          (values t cs))
-        ((or (null tgt) (and (not (eq op 'bl)) (has l2b (xav-lbl-key tgt)))) (xav-a64-gc-scan-nogc imap (fx+ i 1) n l2b jt known sn cs))
+        ((or (null tgt) (and (not (eq op 'bl)) (has l2b (xav-lbl-key tgt)))) (xav-a64-gc-scan-nogc imap (fx+ i 1) n l2b jt known sn cs nm))
         ((not (stringp tgt)) (values t cs))
-        ((xav-a64-gc-nogc-call-p tgt sn (map)) (xav-a64-gc-scan-nogc imap (fx+ i 1) n l2b jt known sn cs))
-        ((has known tgt) (xav-a64-gc-scan-nogc imap (fx+ i 1) n l2b jt known sn (cons tgt cs)))
+        ((xav-a64-gc-nogc-call-p tgt sn (map)) (xav-a64-gc-scan-nogc imap (fx+ i 1) n l2b jt known sn cs nm))
+        ((has known tgt) (xav-a64-gc-scan-nogc imap (fx+ i 1) n l2b jt known sn (cons tgt cs) nm))
         (t (values t cs))))))
 
 ;; Collect known function name set from AArch64 `mir-fns`.
@@ -1802,7 +1802,7 @@
         (let* ((c (get-or cfgm nm nil))
                (imap (if (pairp c) (nth 0 c) (apply vec (nth 4 fe))))
                (l2b (if (pairp c) (nth 3 c) (nth 1 (xav-a64-index-loop (nth 4 fe) 0 0 0 nil nil (map) (map))))))
-          (bind (gc cs) (xav-a64-gc-scan-nogc imap 0 (vec-len imap) l2b (xav-xc-jtbls fe) known sn nil)
+          (bind (gc cs) (xav-a64-gc-scan-nogc imap 0 (vec-len imap) l2b (xav-xc-jtbls fe) known sn nil nm)
             (xav-a64-gc-seed-nogc (cdr fents) cfgm known sn
               (if gc (cons nm wl) wl) (xav-a64-gc-rev-add cs nm rev))))))))
 
