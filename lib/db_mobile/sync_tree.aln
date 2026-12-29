@@ -170,16 +170,18 @@
       (let ((m (fxshr (fx+ lo hi) 1)))
         (if (fx< (mk-cmp (mk-at es m) k) 0) (seek es k (fx+ m 1) hi) (seek es k lo m)))))
 
-  ;; Copy entries i..n-1 of es to out from slot o on.
-  (def- copy ((es (vec LeafEntry)) (i i64) (n i64) (o i64) (out (!vec LeafEntry))) -> (!vec LeafEntry)
-    (if (fx>= i n) out (copy es (fx+ i 1) n (fx+ o 1) (vec-set out o (vec-ref es i)))))
+  ;; Copy entries i..n-1 of es to out to slots shifted by off.
+  (def- copy ((es (vec LeafEntry)) (i i64) (n i64) (off i64) (out (!vec LeafEntry))) -> (!vec LeafEntry)
+    (if (fx>= i n) out (copy es (fx+ i 1) n off (vec-set out (fx+ i off) (vec-ref es i)))))
 
-  ;; Extract node summary (count, xor).
+  ;; Extract node summary (count, xor), sharing the construction for leaf and inner nodes.
   (def- node-summary ((nd FpNode)) -> FpSummary
-    (match nd
-      ((FpEmpty) (fpsummary-empty))
-      ((FpLeaf _ c x _) (make-fpsummary c x))
-      ((FpInner _ c x _) (make-fpsummary c x))))
+    (bind (c x)
+        (match nd
+          ((FpEmpty) (values 0 (rg/rowdigest-zero)))
+          ((FpLeaf _ count xor _) (values count xor))
+          ((FpInner _ count xor _) (values count xor)))
+      (make-fpsummary c x)))
 
   ;; Extract node prefix (root for FpEmpty).
   (def- node-prefix ((nd FpNode)) -> Prefix
@@ -193,8 +195,8 @@
     (if (fx= i (vec-len es))
       (cons ch n)
       (let* ((digit (mk-digit (mk-at es i) (prefix-depth p)))
-             (s (run-summary es (child-prefix p digit) i 0 (rg/rowdigest-zero))) (c (fpsummary-count s))
-             (run (copy es i (fx+ i c) 0 (vec-make c (vec-ref es i)))))
+             (s (run-summary es (child-prefix p digit) i 0 0 0)) (c (fpsummary-count s))
+             (run (copy es i (fx+ i c) (fx- 0 i) (vec-make c (vec-ref es i)))))
         (split es p (fx+ i c) (fx+ n 1) (vec-set ch digit (leaf-of run (fpsummary-xor s)))))))
 
   ;; Fresh slots of an inner node without children.
@@ -209,9 +211,11 @@
        (let* ((e (make-leafentry mk pk de)) (i (seek es mk 0 c))
               (hit (and (fx< i c) (fx= (mk-cmp (mk-at es i) mk) 0)))
               (dx (if hit (rg/digest-xor de (leafentry-digest (vec-ref es i))) de)) (x1 (rg/digest-xor x dx))
-              (es1 (if hit (vec-set es i e) (copy es i c (fx+ i 1) (copy es 0 i 0 (vec-make (fx+ c 1) e)))))
+              (es1 (if hit (vec-set es i e) (copy es i c 1 (copy es 0 i 0 (vec-make (fx+ c 1) e)))))
               (c1 (vec-len es1))
-              (p1 (if (and (fx< 0 i) (fx< i c)) p (common-prefix (mk-at es1 0) (mk-at es1 (fx- c1 1))))))
+              (p1 (if (and (fx< 0 i) (fx< i c)) p
+                    (let* ((key (prefix-key p)) (depth (common-prefix-depth key mk)))
+                      (if (fx>= depth (prefix-depth p)) p (make-prefix depth (mask-mk-to-depth key depth)))))))
          (if (fx<= c1 (FPT-LEAF-MAX))
            (values (FpLeaf p1 c1 x1 es1) 0 (fx- c1 c) dx)
            (let ((r (split es1 p1 0 0 (slots)))) (values (FpInner p1 c1 x1 (car r)) (cdr r) 1 dx)))))
@@ -257,7 +261,7 @@
            (let ((e (vec-ref es i)))
              (if (fx= c 1)
                (values (FpEmpty) -1 e)
-               (values (leaf-of (copy es (fx+ i 1) c i (copy es 0 i 0 (vec-make (fx- c 1) e)))
+               (values (leaf-of (copy es (fx+ i 1) c -1 (copy es 0 i 0 (vec-make (fx- c 1) e)))
                                 (rg/digest-xor x (leafentry-digest e)))
                        0 e))))))
       ((FpInner p c x ch)
@@ -290,10 +294,12 @@
     (and (fx<= (prefix-depth q) (prefix-depth p)) (prefix-holds-p q (prefix-key p))))
 
   ;; Summarize the run of entries inside prefix q from index i on, stopping at the first entry past it.
-  (def- run-summary ((es (vec LeafEntry)) (q Prefix) (i i64) (c i64) (x rg/RowDigest)) -> FpSummary
-    (if (or (fx>= i (vec-len es)) (not (prefix-holds-p q (mk-at es i))))
-      (make-fpsummary c x)
-      (run-summary es q (fx+ i 1) (fx+ c 1) (rg/digest-xor x (leafentry-digest (vec-ref es i))))))
+  (def- run-summary ((es (vec LeafEntry)) (q Prefix) (i i64) (c i64) (hi i64) (lo i64)) -> FpSummary
+    (let ((entry (if (fx< i (vec-len es)) (vec-ref es i) nil)))
+      (if (and entry (prefix-holds-p q (leafentry-mk entry)))
+        (let ((d (leafentry-digest entry)))
+          (run-summary es q (fx+ i 1) (fx+ c 1) (fxxor hi (rg/rowdigest-hi60 d)) (fxxor lo (rg/rowdigest-lo60 d))))
+        (make-fpsummary c (rg/make-rowdigest hi lo)))))
 
   ;; First node on the way to prefix q that is not an inner node above q. It is the only one that can hold keys of q.
   (def- node-at ((nd FpNode) (q Prefix)) -> FpNode
@@ -311,7 +317,7 @@
         ((FpLeaf p c _ es)
          (if (prefix-covers-p q p)
            (node-summary nd1)
-           (run-summary es q (seek es (prefix-key q) 0 c) 0 (rg/rowdigest-zero))))
+           (run-summary es q (seek es (prefix-key q) 0 c) 0 0 0)))
         ((FpInner p _ _ _) (if (prefix-covers-p q p) (node-summary nd1) (fpsummary-empty)))
         (_ (fpsummary-empty)))))
 
@@ -338,9 +344,10 @@
       -> (values (list LeafEntry) i64)
     (cond
       ((or (fx= rem 0) (fx= i (vec-len es))) (values acc rem))
-      ((or (null q) (prefix-holds-p q (mk-at es i)))
-       (take-run es (fx+ i 1) q (fx- rem 1) (cons (vec-ref es i) acc)))
-      (t (values acc 0))))
+      (t (let ((entry (vec-ref es i)))
+           (if (or (null q) (prefix-holds-p q (leafentry-mk entry)))
+             (take-run es (fx+ i 1) q (fx- rem 1) (cons entry acc))
+             (values acc 0))))))
 
   ;; Collect up to rem entries inside q at or after key k under node nd, in reverse; return them and what is left of rem.
   (def- node-take ((nd FpNode) (k rg/MixedKey) (q Prefix) (rem i64) (acc (list LeafEntry)))
@@ -388,11 +395,13 @@
            (res/Ok (take tree (if (fx< (mk-cmp k qk) 0) qk k) q limit))))))
 
   ;; Verify strictly ascending mk, membership inside p, and exact XOR on a leaf's entries from i on (tail-rec).
-  (def- check-leaf-entries ((es (vec LeafEntry)) (p Prefix) (i i64) (x rg/RowDigest)) -> bool
+  (def- check-leaf-entries ((es (vec LeafEntry)) (p Prefix) (i i64) (hi i64) (lo i64)) -> bool
     (if (fx= i (vec-len es))
-      (rg/digest-eq x (rg/rowdigest-zero))
-      (and (prefix-contains-p p (mk-at es i)) (or (fx= i 0) (fx> (mk-cmp (mk-at es i) (mk-at es (fx- i 1))) 0))
-           (check-leaf-entries es p (fx+ i 1) (rg/digest-xor x (leafentry-digest (vec-ref es i)))))))
+      (and (fx= hi 0) (fx= lo 0))
+      (let* ((entry (vec-ref es i)) (mk (leafentry-mk entry)) (d (leafentry-digest entry)))
+        (and (mk-valid-p mk) (prefix-holds-p p mk)
+             (or (fx= i 0) (fx> (mk-cmp mk (mk-at es (fx- i 1))) 0))
+             (check-leaf-entries es p (fx+ i 1) (fxxor hi (rg/rowdigest-hi60 d)) (fxxor lo (rg/rowdigest-lo60 d)))))))
 
   ;; Verify all structural invariants of node nd; returns (values ok? nodes leaves).
   (def- check-node-inv ((nd FpNode)) -> (values bool i64 i64)
@@ -401,7 +410,7 @@
       ((FpLeaf p c x es)
        (values (and (prefix-valid-p p) (fx>= c 1) (fx<= c (FPT-LEAF-MAX)) (fx= c (vec-len es))
                     (fx= (prefix-depth p) (common-prefix-depth (mk-at es 0) (mk-at es (fx- c 1))))
-                    (check-leaf-entries es p 0 x))
+                    (check-leaf-entries es p 0 (rg/rowdigest-hi60 x) (rg/rowdigest-lo60 x)))
                1 1))
       ((FpInner p c x ch)
        (if (or (not (prefix-valid-p p)) (fx> (prefix-depth p) 13) (not (fx= (vec-len ch) 16))
