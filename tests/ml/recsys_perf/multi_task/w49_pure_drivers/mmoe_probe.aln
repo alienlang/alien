@@ -1,0 +1,392 @@
+;;; Launches one packed MMoE kernel through the CUDA driver API and checks what the plans cannot: slices that are not 16-byte
+;;; aligned must give the result of the vector path, and bad launches must trap with status 719.
+;;;
+;;;   mmoe-probe gate   PTX KERNEL ESIZE SKEW OFFSET MMOE4   gate combine, forward
+;;;   mmoe-probe bwd    PTX KERNEL ESIZE SKEW                gate combine, backward
+;;;   mmoe-probe tower  PTX KERNEL TYPE                      tower, forward
+;;;   mmoe-probe dx     PTX KERNEL TYPE MODE                 expert gradient plus gate gradient
+;;;   mmoe-probe train  PTX KERNEL TYPE MODE                 tower, forward for training
+;;;   mmoe-probe bmm    PTX KERNEL TYPE MODE                 batched product of the tower gradient
+;;;   mmoe-probe closed PTX KERNEL                           forward gate combine of f32, then every call after cuCtxDestroy
+;;;   mmoe-probe reopen PTX KERNEL PLAIN                     fills a context, then runs gate in two new ones with the file PLAIN
+;;;   mmoe-probe bare   PTX KERNEL BARE                      a good launch, then BARE without parameters in a new context
+;;;
+;;; TYPE is 0 for f32, 1 for bf16 and 2 for f16. Status 0 is a pass. 2 to 9 are failures to start, 10 and 11 of the aligned and
+;;; the offset launch, 12 and 14 to 16 wrong results, 13 a launch that did not trap, 17 a failed copy and
+;;; 18 a call that worked after cuCtxDestroy.
+
+(import str :as s)
+(import ml.num :only (f64-abs))
+
+(extern-c c-dlopen "dlopen" ((name c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-write "write" ((fd i32) (s c-str) (n u64)) -> i64)
+(extern-c c-exit "_exit" ((status i32)) -> void)
+
+;; Ends the probe with a failure.
+(def- quit! ((status i64) (why str)) -> i64 !ffi
+  (let ((line (cat "mmoe-probe: " why "\n"))) (c-write 2 line (len line)) (c-exit status) 0))
+(def- need! ((ok bool) (status i64) (why str)) -> i64 !ffi (if ok 0 (quit! status why)))
+
+;; n zeroed bytes.
+(def- zeroed ((n i64)) -> int !ffi (let ((p (c-calloc 1 n))) (need! (not (= p 0)) 9 "out of memory") p))
+
+;; ---- Driver ----
+
+;; Entry points by name, the context, the module and the kernel.
+(struct Cuda (api (map str int)) (context int) (module int) (kernel int))
+
+(def- api-names () -> (list str)
+  '("cuInit" "cuDeviceGet" "cuCtxCreate_v2" "cuCtxDestroy_v2" "cuModuleLoadData" "cuModuleGetFunction" "cuMemAlloc_v2"
+    "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2"
+    "cuLaunchKernel" "cuCtxSynchronize"))
+(def- resolve ((lib int) (names (list str)) (acc (map str int))) -> (map str int) !ffi
+  (if (null names) acc
+    (let ((p (c-dlsym lib (car names)))) (need! (not (= p 0)) 3 (cat "libcuda has no " (car names)))
+      (resolve lib (cdr names) (put acc (car names) p)))))
+(def- entry ((c Cuda) (name str)) -> int (get (cuda-api c) name))
+
+;; The pointer that a call of f stores in a new cell. A bad status ends the probe with failure.
+(def- out-pointer ((f (fn (int) i64 !ffi)) (failure i64) (what str)) -> int !ffi
+  (let* ((cell (zeroed 8)) (rc (f cell)) (p (ffi-read-ptr cell 0)))
+    (c-free cell)
+    (need! (fx= rc 0) failure (cat what " failed: " (str rc)))
+    p))
+
+;; Opens device 0 and the kernel nm of the PTX file.
+(def- open! ((path str) (nm str)) -> Cuda (!fs-ro !ffi !try)
+  (let* ((lib (c-dlopen "libcuda.so.1" 1))
+         (_l (need! (not (= lib 0)) 3 "no libcuda.so.1"))
+         (c (make-cuda (resolve lib (api-names) (map)) 0 0 0))
+         (rc (call-c-fn (c-fn (u32) -> i32) (entry c "cuInit") 0)) (_i (need! (fx= rc 0) 4 "cuInit failed")) (dev (zeroed 4))
+         (rd (call-c-fn (c-fn (c-ptr i32) -> i32) (entry c "cuDeviceGet") dev 0)) (_d (need! (fx= rd 0) 5 "cuDeviceGet failed"))
+         (text (xa-try (lambda () -> str (read-file path)))) (_t (need! (eq (at text 0) 'ok) 6 (cat "cannot read " path)))
+         (ptx (str (at text 1))) (d (ffi-read-i32 dev 0)) (image (zeroed (fx+ (len ptx) 1)))
+         (_w (ffi-write-bytes image (len ptx) ptx))
+         (ctx (out-pointer (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr u32 i32) -> i32) (entry c "cuCtxCreate_v2") p 0 d)) 7
+                           "cuCtxCreate"))
+         (m (out-pointer (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (entry c "cuModuleLoadData") p image)) 8
+                         "cuModuleLoadData"))
+         (f (out-pointer (lambda ((p int)) -> i64
+                           (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (entry c "cuModuleGetFunction") p m nm)) 8
+                           "cuModuleGetFunction")))
+    (c-free dev) (c-free image)
+    (make-cuda (cuda-api c) ctx m f)))
+
+;; Destroys the context. After a trap the status is the trap's, so close! ignores it.
+(def- destroy! ((c Cuda)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (entry c "cuCtxDestroy_v2") (cuda-context c)))
+(def- close! ((c Cuda)) -> i64 !ffi (progn (destroy! c) 0))
+;; A device buffer of n bytes, and copies of n bytes to and from device address d.
+(def- device-block! ((c Cuda) (n i64)) -> int !ffi
+  (out-pointer (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr u64) -> i32) (entry c "cuMemAlloc_v2") p n)) 9 "cuMemAlloc"))
+(def- upload! ((c Cuda) (d int) (h int) (n i64)) -> i64 !ffi
+  (need! (fx= (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (entry c "cuMemcpyHtoD_v2") d h n) 0) 17 "cuMemcpyHtoD failed"))
+(def- download! ((c Cuda) (d int) (n i64)) -> int !ffi
+  (let ((h (zeroed n)))
+    (need! (fx= (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (entry c "cuMemcpyDtoH_v2") h d n) 0) 17 "cuMemcpyDtoH failed") h))
+
+;; ---- Launches ----
+
+;; A slice parameter: its role, elements and fill seed. An in slice is uploaded. A probs slice is an f32 input of equal shares,
+;; which stays aligned, and aux an f32 output that is not compared. The outputs exact and near have a buffer for each launch and
+;; are compared bit by bit or within the tolerance.
+(struct Param (role sym) (n i64) (seed i64))
+;; Grid, block size, slice lengths and 32-bit parameters of a launch.
+(struct Shape (gx i64) (gy i64) (bx i64) (lens (list i64)) (dims (list i64)))
+;; What a bad launch changes: the slice at has the address of slice from plus by, or a null one if from is -1.
+(struct Trap (at i64) (from i64) (by i64) (shape Shape))
+;; A probe: element type, slices, shape, offset of the second launch, how to fill inputs, how many launches come before the bad
+;; one, and that one or nil. Three launches are two and one between them that writes over its first input.
+(struct Plan (dt i64) (slices (list Param)) (shape Shape) (offset i64) (wave sym) (runs i64) (trap any))
+
+(def- esize ((dt i64)) -> i64 (if (fx= dt 0) 4 2))
+(def- slice-bytes ((dt i64) (x Param)) -> i64 (fx* (param-n x) (if (member (param-role x) '(probs aux)) 4 (esize dt))))
+(def- output? ((x Param)) -> bool (not (null (member (param-role x) '(exact near)))))
+
+;; Cells with the parameters: an address and a length for each slice, then the 32-bit ones.
+(def- cells ((ps (list int)) (ns (list i64)) (dims (list i64))) -> (list int) !ffi
+  (cond ((not (null ps))
+         (let ((p (zeroed 8)) (n (zeroed 8)))
+           (ffi-write-ptr p 0 (car ps)) (ffi-write-u64 n 0 (car ns))
+           (cons p (cons n (cells (cdr ps) (cdr ns) dims)))))
+        ((null dims) nil)
+        (t (let ((d (zeroed 4))) (ffi-write-i32 d 0 (car dims)) (cons d (cells nil nil (cdr dims)))))))
+(def- put-pointers! ((p int) (xs (list int))) -> int !ffi
+  (if (null xs) p (progn (ffi-write-ptr p 0 (car xs)) (put-pointers! (+ p 8) (cdr xs)) p)))
+(def- free-all! ((ps (list int))) -> i64 !ffi (if (null ps) 0 (progn (c-free (car ps)) (free-all! (cdr ps)))))
+
+;; Launches the kernel with the slices at ps. cuLaunchKernel copies the parameters, so the cells can go at once.
+(def- start! ((c Cuda) (ps (list int)) (x Shape)) -> i64 !ffi
+  (let* ((cs (cells ps (shape-lens x) (shape-dims x))) (args (put-pointers! (zeroed (fx* 8 (len cs))) cs))
+         (rc (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (entry c "cuLaunchKernel")
+                        (cuda-kernel c)
+               (shape-gx x) (shape-gy x) 1 (shape-bx x) 1 1 0 0 args 0)))
+    (free-all! (cons args cs))
+    rc))
+(def- wait! ((c Cuda)) -> i64 !ffi (call-c-fn (c-fn () -> i32) (entry c "cuCtxSynchronize")))
+;; Launches and waits. The status is that of the launch, or else of the wait.
+(def- launch! ((c Cuda) (ps (list int)) (x Shape)) -> i64 !ffi (let ((rc (start! c ps x))) (if (fx= rc 0) (wait! c) rc)))
+
+;; ---- Numbers ----
+
+(def- r32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+;; Bits of element k of an input wave. tenths runs through 11 values from -0.4 on, eighths through 9 from -0.5 on, and codes
+;; is tenths for f32 and else 7 bit patterns from 0x3c00 on. The product and the difference of tenths are rounded one by one, as
+;; in C with -ffp-contract=off. A fused multiply-add rounds once and gives other bits.
+(def- wave-bits ((wave sym) (dt i64) (k i64)) -> i64
+  (if (and (eq wave 'codes) (fx> dt 0)) (fx+ 15360 (fxmod k 7))
+    (let* ((v (if (eq wave 'eighths) (f64* 0.125 (f64 (fx- (fxmod k 9) 4)))
+                  (r32 (f64- (r32 (f64* (r32 0.1) (f64 (fxmod k 11)))) (r32 0.4)))))
+           (u (f64->f32-bits v)))
+      (cond ((fx= dt 0) u) ((fx= dt 1) (fxshr u 16)) ((f64= v 0.0) 0)
+            (t (fxor (fxand (fxshr u 16) 32768)
+                     (fxor (fxshl (fx- (fxand (fxshr u 23) 255) 112) 10) (fxand (fxshr u 13) 1023))))))))
+;; Element i at p as a number.
+(def- element ((p int) (dt i64) (i i64)) -> f64 !ffi
+  (if (fx= dt 0) (ffi-read-f32 p (fx* i 4))
+    (let* ((h (ffi-read-u16 p (fx* i 2))) (e (fxand (fxshr h 10) 31)) (m (f64 (fxand h 1023))) (sign (if (fx< h 32768) 1.0 -1.0)))
+      (cond ((fx= dt 1) (f32-bits->f64 (fxshl h 16))) ((fx= e 0) (f64* sign (f64* m 0.000000059604644775390625)))
+            (t (f32-bits->f64 (fxor (fxshl (fxand h 32768) 16)
+                                    (fxor (if (fx= e 31) 2139095040 (fxshl (fx+ e 112) 23)) (fxshl (fxand h 1023) 13)))))))))
+
+;; Fills elements i to n - 1 of the input x at p.
+(def- fill! ((p int) (plan Plan) (x Param) (i i64)) -> int !ffi
+  (if (fx>= i (param-n x)) p
+    (let ((k (fx+ i (param-seed x))))
+      (cond ((eq (param-role x) 'probs) (ffi-write-f32 p (fx* i 4) (f64/ 1.0 3.0)))
+            ((fx= (plan-dt plan) 0) (ffi-write-f32 p (fx* i 4) (f32-bits->f64 (wave-bits (plan-wave plan) 0 k))))
+            (t (ffi-write-u16 p (fx* i 2) (wave-bits (plan-wave plan) (plan-dt plan) k))))
+      (fill! p plan x (fx+ i 1)))))
+
+;; Whether elements i to n - 1 at a and b differ by at most tol times one plus the size of a, in single precision. A NaN fails.
+(def- near? ((a int) (b int) (dt i64) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n)
+      (let* ((x (element a dt i)) (diff (r32 (f64-abs (f64- x (element b dt i)))))
+             (most (r32 (f64* (r32 (if (fx= dt 0) 1e-4 2e-2)) (r32 (f64+ 1.0 (f64-abs x)))))))
+        (and (or (f64< diff most) (f64= diff most)) (near? a b dt (fx+ i 1) n)))))
+
+;; ---- A probe ----
+
+;; Device buffers for the slices, 64 bytes too long: one each, and a second one for a compared output.
+(def- allocate! ((c Cuda) (dt i64) (xs (list Param))) -> (list (pair int int)) !ffi
+  (if (null xs) nil
+    (let* ((n (fx+ (slice-bytes dt (car xs)) 64)) (a (device-block! c n)) (b (if (output? (car xs)) (device-block! c n) a)))
+      (cons (cons a b) (allocate! c dt (cdr xs))))))
+;; Host copies of the inputs, or 0 for an output.
+(def- host-inputs ((plan Plan) (xs (list Param))) -> (list int) !ffi
+  (if (null xs) nil
+    (cons (if (member (param-role (car xs)) '(in probs)) (fill! (zeroed (slice-bytes (plan-dt plan) (car xs))) plan (car xs) 0) 0)
+          (host-inputs plan (cdr xs)))))
+
+;; Uploads the inputs hs. With an offset the shares stay where they are.
+(def- upload-all! ((c Cuda) (dt i64) (xs (list Param)) (hs (list int)) (ds (list (pair int int))) (by i64)) -> i64 !ffi
+  (if (null xs) 0
+    (progn (if (or (= (car hs) 0) (and (fx> by 0) (eq (param-role (car xs)) 'probs))) nil
+             (upload! c (+ (car (car ds)) by) (car hs) (slice-bytes dt (car xs))))
+           (upload-all! c dt (cdr xs) (cdr hs) (cdr ds) by))))
+;; Slice addresses of the first launch, or of the second when by is not 0.
+(def- addresses ((xs (list Param)) (ds (list (pair int int))) (by i64)) -> (list int)
+  (if (null xs) nil
+    (cons (cond ((or (fx= by 0) (member (param-role (car xs)) '(probs aux))) (car (car ds)))
+                ((output? (car xs)) (+ (cdr (car ds)) by))
+                (t (+ (car (car ds)) by)))
+          (addresses (cdr xs) (cdr ds) by))))
+(def- download-all! ((c Cuda) (dt i64) (xs (list Param)) (ps (list int))) -> (list int) !ffi
+  (cond ((null xs) nil) ((not (output? (car xs))) (download-all! c dt (cdr xs) (cdr ps)))
+        (t (let ((h (download! c (car ps) (slice-bytes dt (car xs))))) (cons h (download-all! c dt (cdr xs) (cdr ps)))))))
+;; Uploads the inputs, launches and returns the outputs.
+(def- run! ((c Cuda) (plan Plan) (hs (list int)) (ds (list (pair int int))) (by i64)) -> (list int) !ffi
+  (let ((ps (addresses (plan-slices plan) ds by)))
+    (upload-all! c (plan-dt plan) (plan-slices plan) hs ds by)
+    (need! (fx= (launch! c ps (plan-shape plan)) 0) (if (fx= by 0) 10 11) "launch failed")
+    (download-all! c (plan-dt plan) (plan-slices plan) ps)))
+
+;; Compares the outputs of two launches. The first one that differs gives status, a later one 14.
+(def- compare! ((dt i64) (xs (list Param)) (as (list int)) (bs (list int)) (status i64)) -> i64 !ffi
+  (cond ((null as) 0) ((not (output? (car xs))) (compare! dt (cdr xs) as bs status))
+        (t (need! (if (eq (param-role (car xs)) 'exact) (fx= (c-memcmp (car as) (car bs) (slice-bytes dt (car xs))) 0)
+                      (near? (car as) (car bs) dt 0 (param-n (car xs))))
+                  status "offset slices change the result")
+           (compare! dt (cdr xs) (cdr as) (cdr bs) 14))))
+
+;; The gradient added in place, where the output is also the first input, equals the one in a buffer of its own.
+(def- check-in-place! ((c Cuda) (plan Plan) (hs (list int)) (ds (list (pair int int))) (want int)) -> i64 !ffi
+  (let ((d (cdr (nth 3 ds))) (n (slice-bytes (plan-dt plan) (nth 3 (plan-slices plan)))))
+    (upload! c d (car hs) n)
+    (need! (fx= (launch! c (list d (car (nth 1 ds)) (car (nth 2 ds)) d) (plan-shape plan)) 0) 14 "in-place launch failed")
+    (let ((got (download! c d n))) (need! (fx= (c-memcmp want got n) 0) 15 "in-place result differs") (c-free got) 0)))
+
+;; Address list ps with element i replaced.
+(def- with-address ((ps (list int)) (i i64) (p int)) -> (list int)
+  (if (fx= i 0) (cons p (cdr ps)) (cons (car ps) (with-address (cdr ps) (fx- i 1) p))))
+;; Makes the bad launch, which must trap.
+(def- check-trap! ((c Cuda) (plan Plan) (ds (list (pair int int))) (x Trap)) -> i64 !ffi
+  (let* ((ps (addresses (plan-slices plan) ds 0)) (p (if (fx< (trap-from x) 0) 0 (+ (nth (trap-from x) ps) (trap-by x))))
+         (status (launch! c (with-address ps (trap-at x) p) (trap-shape x))))
+    (close! c)
+    (need! (fx= status 719) 13 (cat "expected 719, got " (str status)))))
+
+;; Runs a probe.
+(def- probe! ((c Cuda) (plan Plan)) -> i64 !ffi
+  (let* ((dt (plan-dt plan))
+         (xs (plan-slices plan))
+         (ds (allocate! c dt xs))
+         (runs (plan-runs plan))
+         (hs (if (fx> runs 0) (host-inputs plan xs) nil))
+         (as (if (fx> runs 0) (run! c plan hs ds 0) nil)))
+    (if (fx= runs 3) (check-in-place! c plan hs ds (car as)) nil)
+    (let ((bs (if (fx> runs 1) (run! c plan hs ds (plan-offset plan)) nil)))
+      (if (null bs) nil (compare! dt xs as bs 12))
+      (free-all! hs) (free-all! as) (free-all! bs))
+    (if (null (plan-trap plan)) (close! c) (check-trap! c plan ds (plan-trap plan)))))
+
+;; ---- The probes ----
+
+(def- lens-of ((xs (list Param))) -> (list i64) (if (null xs) nil (cons (param-n (car xs)) (lens-of (cdr xs)))))
+;; A plan whose shape has the lengths of its slices. trap takes that shape and gives the bad launch or nil.
+(def- plan-of ((dt i64) (xs (list Param)) (dims (list i64)) (gy i64) (bx i64) (offset i64) (wave sym) (runs i64)
+               (trap (fn (Shape) any))) -> Plan
+  (let ((x (make-shape 1 gy bx (lens-of xs) dims))) (make-plan dt xs x offset wave runs (trap x))))
+
+;; Forward gate combine of 8 rows, 16 features and 2 tasks: 2 shared experts and 1 per task, or for the MMoE kernel 5 shared
+;; ones. The experts are skewed for the bad launch, or without a skew the block has 128 threads.
+(def- gate ((esz i64) (skew i64) (offset i64) (mmoe4 bool)) -> Plan
+  (let* ((es (if mmoe4 5 2)) (et (if mmoe4 0 1)) (gates (fx* 16 (fx+ es et))) (experts (fx* 128 (fx+ es (fx* 2 et)))))
+    (plan-of (if (fx= esz 4) 0 1)
+             (list (make-param 'in gates 1) (make-param 'in experts 3) (make-param 'exact 256 0) (make-param 'aux gates 0))
+      (list 8 16 2 es et) 1 256 offset 'codes 2
+      (lambda ((x Shape)) -> any (make-trap 1 1 skew (shape-with-bx x (if (fx= skew 0) 128 256)))))))
+
+;; Backward gate combine of 8 rows, 2 tasks and 3 experts, with 128 features of f32 or 256 of bf16. A sum over features may
+;; round differently, so the gate gradient has a tolerance.
+(def- bwd ((esz i64) (skew i64)) -> Plan
+  (let ((d (if (fx= esz 4) 128 256)))
+    (plan-of (if (fx= esz 4) 0 1)
+      (list (make-param 'in (fx* 16 d) 1) (make-param 'in (fx* 24 d) 5) (make-param 'probs 48 0) (make-param 'exact (fx* 24 d) 0)
+            (make-param 'near 48 0))
+      (list 8 d 2 3) 1 256 esz 'tenths 2 (lambda ((x Shape)) -> any (make-trap 1 1 skew x)))))
+
+;; Slices of the tower with nt tasks, 64 rows, 32 features and a width of 256: mixture, both weights and logits, and for training
+;; also the values before the ReLU.
+(def- tower-slices ((nt i64) (train bool)) -> (list Param)
+  (append (list (make-param 'in (fx* nt 2048) 1) (make-param 'in (fx* nt 8192) 3) (make-param 'in (fx* nt 256) 5)
+                (make-param 'near (fx* nt 64) 0))
+          (if train (list (make-param 'near (fx* nt 16384) 0)) nil)))
+(def- tower ((dt i64)) -> Plan
+  (plan-of dt (tower-slices 2 nil) '(2 64 32 256) 2 256 2 'eighths 2 (lambda ((x Shape)) -> any (make-trap 0 0 1 x))))
+
+;; Modes of the training tower: 0 parity, 1 a skewed weight, 2 a wrong block, 3 a null mixture, 4 and 5 overlapping outputs.
+(def- train ((dt i64) (mode i64)) -> Plan
+  (plan-of dt (tower-slices 2 t) '(2 64 32 256) 2 256 2 'eighths (if (fx= mode 0) 2 0)
+    (lambda ((x Shape)) -> any
+      (cond ((fx= mode 0) nil)
+            ((fx= mode 1) (make-trap 1 1 1 x))
+            ((fx= mode 2) (make-trap 0 0 0 (shape-with-bx x 128)))
+            ((fx= mode 3) (make-trap 0 -1 0 x))
+            ((fx= mode 4) (make-trap 4 0 0 x)) (t (make-trap 3 4 0 x))))))
+
+;; Expert gradient of 64 rows and 64 inputs plus the gate gradient through 32 weights. Modes: 1 parity, in-place parity and a
+;; gradient skewed by 1, 2 skewed by 2, 3 and 4 the output on another input, 5 the output one element into the first input.
+(def- dx ((dt i64) (mode i64)) -> Plan
+  (plan-of dt (list (make-param 'in 4096 1) (make-param 'in 2048 3) (make-param 'in 2048 5) (make-param 'near 4096 0)) '(64 64 32)
+           (if (fx= dt 0) 2 1) 256
+    (esize dt) 'eighths (if (fx= mode 1) 3 1)
+    (lambda ((x Shape)) -> any
+      (cond ((fx< mode 3) (make-trap 0 0 mode x))
+            ((fx< mode 5) (make-trap 3 (fx- mode 2) 0 x))
+            (t (make-trap 3 0 (esize dt) x))))))
+
+;; Product of 2 tasks, 64 rows, 128 columns and an inner size of 96. Modes: 0 parity, 1 a skewed input, 2 a wrong block, 3 a null
+;; input, 4 and 5 the output on an input, 6 sizes whose products pass 32 bits.
+(def- bmm ((dt i64) (mode i64)) -> Plan
+  (plan-of dt (list (make-param 'in 12288 1) (make-param 'in 24576 3) (make-param 'near 16384 0)) '(2 64 128 96) 2 128 2 'eighths
+           (if (fx= mode 0) 2 0)
+    (lambda ((x Shape)) -> any
+      (cond ((fx= mode 0) nil)
+            ((fx= mode 1) (make-trap 0 0 1 x))
+            ((fx= mode 2) (make-trap 0 0 0 (shape-with-bx x 64)))
+            ((fx= mode 3) (make-trap 0 -1 0 x))
+            ((fx= mode 6) (make-trap 0 0 0 (make-shape 131072 1 128 '(17179869184 17179869184 17179869184)
+                                                       '(1 8388608 128 1024))))
+            (t (make-trap 2 (fx- mode 4) 0 x))))))
+
+;; Stores the 16-bit codes given as (index . code).
+(def- put-codes! ((p int) (cs (list (pair i64 i64)))) -> int !ffi
+  (if (null cs) p (progn (ffi-write-u16 p (fx* 2 (car (car cs))) (cdr (car cs))) (put-codes! p (cdr cs)))))
+;; Mode 7 of the training tower: with one task, a product too small for f16 must be 0 before and after a factor of 32768, and one
+;; too large must be infinite before and after a factor of 0.5, on aligned and on offset slices.
+(def- check-roundtrip! ((c Cuda)) -> i64 !ffi
+  (let* ((ds (allocate! c 2 (tower-slices 2 t)))
+         (plan (plan-of 2 (tower-slices 1 t) '(1 64 32 256) 1 256 2 'eighths 2 (lambda ((_x Shape)) -> any nil)))
+         (hs (list (put-codes! (zeroed 4096) '((0 . 1024) (33 . 23552))) (put-codes! (zeroed 16384) '((0 . 4096) (33 . 23552)))
+                   (put-codes! (zeroed 512) '((0 . 30720) (1 . 14336))) 0 0))
+         (as (run! c plan hs ds 0)) (bs (run! c plan hs ds 2))
+         (code (lambda ((xs (list int)) (k i64) (i i64)) -> i64 (ffi-read-u16 (nth k xs) (fx* i 2)))))
+    (need! (and (fx= (code as 1 0) 0) (fx= (code bs 1 0) 0) (fx= (code as 0 0) 0) (fx= (code bs 0 0) 0)) 15 "underflow is not 0")
+    (need! (and (fx= (code as 1 257) 31744) (fx= (code bs 1 257) 31744) (fx= (code as 0 1) 31744) (fx= (code bs 0 1) 31744)) 16
+           "overflow is not infinite")
+    (free-all! hs) (free-all! as) (free-all! bs)
+    (close! c)))
+
+;; Statuses of loading the PTX text image, looking up the kernel nm, an allocation, a copy each way, the launch of plan with the
+;; slices at ps, a wait, and cuCtxDestroy: every call that needs a context.
+(def- statuses ((c Cuda) (image int) (nm str) (plan Plan) (ps (list int)) (h int)) -> (list i64) !ffi
+  (list (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (entry c "cuModuleLoadData") h image)
+        (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (entry c "cuModuleGetFunction") h (cuda-module c) nm)
+        (call-c-fn (c-fn (c-ptr u64) -> i32) (entry c "cuMemAlloc_v2") h 64)
+        (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (entry c "cuMemcpyHtoD_v2") (car ps) h 64)
+        (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (entry c "cuMemcpyDtoH_v2") h (car ps) 64)
+        (start! c ps (plan-shape plan))
+        (wait! c)
+        (destroy! c)))
+;; The 8 calls that work with a context must all fail once it is destroyed.
+(def- check-closed! ((c Cuda) (path str) (nm str)) -> i64 (!fs-ro !ffi)
+  (let* ((plan (gate 4 1 4 nil)) (h (zeroed 64)) (ps (addresses (plan-slices plan) (allocate! c 0 (plan-slices plan)) 0))
+         (ptx (read-file path)) (image (zeroed (fx+ (len ptx) 1))) (_w (ffi-write-bytes image (len ptx) ptx))
+         (before (statuses c image nm plan ps h)) (after (statuses c image nm plan ps h)))
+    (c-free h) (c-free image)
+    (need! (equal before '(0 0 0 0 0 0 0 0)) 10 (cat "before cuCtxDestroy: " (str before)))
+    (need! (null (member 0 after)) 18 (cat "after cuCtxDestroy: " (str after)))))
+
+;; Leaves nothing for the next context: after two blocks of 400000 bytes in c, whose image may plant a fault, a new context has
+;; room for a block of that size and passes gate. That ends with a trap, after which one more context must do the same.
+(def- check-reopen! ((c Cuda) (plain str) (nm str) (more i64)) -> i64 (!fs-ro !ffi !try)
+  (device-block! c 400000)
+  (if (fx= more 2) (progn (device-block! c 400000) (need! (fx= (destroy! c) 0) 10 "cuCtxDestroy failed"))
+      (probe! c (gate 4 1 4 nil)))
+  (if (fx= more 0) 0 (check-reopen! (open! plain nm) plain nm (fx- more 1))))
+
+;; Leaves no parameters for the next context: after a good launch of gate in c, a kernel without parameters must trap in a new
+;; context with the same blocks, because its slices are null.
+(def- check-bare! ((c Cuda) (bare str) (nm str)) -> i64 (!fs-ro !ffi !try)
+  (let* ((plan (gate 4 1 4 nil)) (xs (plan-slices plan)) (x (plan-shape plan)))
+    (need! (fx= (launch! c (addresses xs (allocate! c 0 xs) 0) x) 0) 10 "launch with parameters failed")
+    (need! (fx= (destroy! c) 0) 10 "cuCtxDestroy failed")
+    (let ((d (open! bare nm)))
+      (allocate! d 0 xs)
+      (let ((rc (launch! d nil (make-shape (shape-gx x) (shape-gy x) (shape-bx x) nil nil))))
+        (need! (fx= rc 719) 13 (cat "launch without parameters: " (str rc) ", want 719")))
+      (close! d))))
+
+;; Command line entry point.
+(def main () -> i64 (!io !fs-ro !ffi !try)
+  (let* ((av (sys-argv))
+         (n (fx- (len av) 4))
+         (kind (if (fx< n 0) "" (nth 1 av)))
+         (arg (lambda ((i i64)) -> i64 (s/parse-int-strict (nth (fx+ i 4) av)))))
+    (need! (fx= n (cond ((equal kind "gate") 4) ((member kind '("tower" "reopen" "bare")) 1)
+                        ((member kind '("bwd" "dx" "train" "bmm")) 2) ((equal kind "closed") 0) (t -4))) 2
+           "bad arguments")
+    (let ((c (open! (nth 2 av) (nth 3 av))))
+      (cond ((equal kind "gate") (probe! c (gate (arg 0) (arg 1) (arg 2) (fx= (arg 3) 1))))
+            ((equal kind "closed") (check-closed! c (nth 2 av) (nth 3 av)))
+            ((equal kind "reopen") (check-reopen! c (nth 4 av) (nth 3 av) 2))
+            ((equal kind "bare") (check-bare! c (nth 4 av) (nth 3 av)))
+            ((equal kind "bwd") (probe! c (bwd (arg 0) (arg 1))))
+            ((equal kind "tower") (probe! c (tower (arg 0))))
+            ((equal kind "dx") (probe! c (dx (arg 0) (arg 1))))
+            ((equal kind "bmm") (probe! c (bmm (arg 0) (arg 1))))
+            ((fx= (arg 1) 7) (check-roundtrip! c)) (t (probe! c (train (arg 0) (arg 1))))))))

@@ -8,398 +8,20 @@
 ;;; integer, float and token mutations, warm and cold modules, eager and captured, and with one failing driver call. The
 ;;; trace holds module loads, launches with grid, block, shared memory and parameter bytes (sized by the kernel's own PTX
 ;;; declaration), memsets, copies and graph calls, then the reply, error code and text, counters, poison and slots. The
-;;; digests come from the C before the kernel table and the shared plan code. A mismatch prints the case number: rerun the binary as
-;;; `plan-traces 400 <case>` in both trees and compare the traces.
+;;; digests come from the C before the kernel table and the shared plan code. A mismatch prints the case number: rerun the
+;;; driver as `plan-traces CASES 400 <case>` in both trees and compare the traces.
+;;;
+;;; The driver is the Alien program w49_pure_drivers/plan_traces.aln, linked with the unmodified ext/ml/alien_ml_rt.c. The
+;;; runtime's functions are static, so objcopy exports the ones that the driver names, with the prefix ml_, and readelf gives
+;;; the offsets of its structs. One more run has device addresses with the top byte 0xb4. The digests hold glibc's text for a
+;;; null pointer, and the build needs ELF, so the test is for Linux only.
 
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_ffi_test_helpers :only (check!))
-
-;; Recording CUDA driver.
-(def- driver-src () -> str
-  (string-join
-    (list
-      "/* Differential trace of the CUDA plan verbs and of PLAN_CREATE / PLAN_RUN on a recording driver. */"
-      "#define _GNU_SOURCE"
-      "#include <errno.h>"
-      "#include <stdlib.h>"
-      "/* Host allocations of the runtime are numbered; g_oom makes one of them fail. */"
-      "static int g_allocs, g_oom, g_oom_next;"
-      "static void *t_malloc(size_t n) { if (++g_allocs == g_oom) { errno = ENOMEM; return NULL; } return malloc(n); }"
-      "static void *t_calloc(size_t n, size_t m) { if (++g_allocs == g_oom) { errno = ENOMEM; return NULL; } return calloc(n, m); }"
-      "#define malloc t_malloc"
-      "#define calloc t_calloc"
-      "#define main rt_daemon_main"
-      "#include \"alien_ml_rt.c\""
-      "#undef main"
-      "#include <assert.h>"
-      "#include <fenv.h>"
-      "#include <time.h>"
-      "#include <sys/mman.h>"
-      "#include <sys/socket.h>"
-      "typedef struct { char name[64]; int n; unsigned size[24]; bool used; } FkFn;"
-      "static uint64_t g_h, g_fh; static int g_quiet, g_print, g_calls, g_fail, g_nalloc;"
-      "static FkFn *g_fns[160]; static int g_nfn; static bool g_plain; static const char *g_text;"
-      "static void lg(const char *f, ...) {"
-      "  if (g_quiet) return;"
-      "  char b[1024]; va_list ap; va_start(ap, f); int n = vsnprintf(b, sizeof b, f, ap); va_end(ap);"
-      "  if (n > (int)sizeof b - 1) n = (int)sizeof b - 1;"
-      "  for (int i = 0; i < n; ++i) g_h = (g_h ^ (uint8_t)b[i]) * UINT64_C(1099511628211);"
-      "  if (g_print) fwrite(b, 1, (size_t)n, stdout);"
-      "}"
-      "static CUresult step(void) { return ++g_calls == g_fail ? 700 : CUDA_SUCCESS; }"
-      "static CUresult f_load(CUmodule *m, const void *p, unsigned n, CUjit_option *o, void **v) { (void)n; (void)o; (void)v; g_text = p; lg(\" load\"); *m = (CUmodule)(uintptr_t)0x77; return step(); }"
-      "static CUresult f_unload(CUmodule m) { (void)m; lg(\" unload\"); return 0; }"
-      "static CUresult f_getfn(CUfunction *f, CUmodule m, const char *name) {"
-      "  (void)m; for (int i = 0; i < g_nfn; ++i) if (!strcmp(g_fns[i]->name, name)) { CUresult r = step(); if (!r) *f = (CUfunction)g_fns[i]; return r; }"
-      "  char key[96]; snprintf(key, sizeof key, \".entry %s(\", name); const char *p = strstr(g_text, key);"
-      "  if (!p) { lg(\" nofn(%s)\", name); step(); return 500; }"
-      "  const char *e = strchr(p + strlen(key), ')'); FkFn *k = calloc(1, sizeof *k); assert(k && e && g_nfn < 160); snprintf(k->name, sizeof k->name, \"%s\", name);"
-      "  for (const char *q = p; (q = strstr(q, \".param \")) && q < e; ++q) {"
-      "    unsigned al = 0, by = 0; assert(k->n < 24);"
-      "    k->size[k->n++] = sscanf(q, \".param .align %u .b8 %*[^[][%u]\", &al, &by) == 2 ? by : strstr(q, \"64 \") == q + 9 ? 8u : 4u;"
-      "  }"
-      "  g_fns[g_nfn++] = k; CUresult r = step(); if (!r) *f = (CUfunction)k; return r;"
-      "}"
-      "static CUresult f_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **p, void **e) {"
-      "  FkFn *k = (FkFn *)f; assert(k && !e); if (g_plain) k->used = true;"
-      "  lg(\" %s(%u,%u,%u/%u,%u,%u sm=%u s=%p\", k->name, gx, gy, gz, bx, by, bz, sm, (void *)s);"
-      "  for (int i = 0; i < k->n; ++i) { if (k->size[i] > 8) { lg(\" blob%u\", k->size[i]); continue; } uint64_t v = 0; memcpy(&v, p[i], k->size[i]); lg(\" %\" PRIx64, v); }"
-      "  lg(\")\"); return step();"
-      "}"
-      "static CUresult f_set8(CUdeviceptr d, unsigned char v, size_t n, CUstream s) { lg(\" m8(%\" PRIx64 \",%u,%zu,%p)\", (uint64_t)d, v, n, (void *)s); return step(); }"
-      "static CUresult f_set32(CUdeviceptr d, unsigned v, size_t n, CUstream s) { lg(\" m32(%\" PRIx64 \",%u,%zu,%p)\", (uint64_t)d, v, n, (void *)s); return step(); }"
-      "static CUresult f_alloc(CUdeviceptr *p, size_t n) { *p = UINT64_C(0x500000000000) + UINT64_C(0x10000000) * (unsigned)++g_nalloc; lg(\" alloc(%zu)\", n); return step(); }"
-      "static CUresult f_free(CUdeviceptr p) { lg(\" free(%\" PRIx64 \")\", (uint64_t)p); return 0; }"
-      "static CUresult f_d2h(void *d, CUdeviceptr s, size_t n) { lg(\" d2h(%\" PRIx64 \",%zu)\", (uint64_t)s, n); memset(d, 0, n); return step(); }"
-      "/* Uploads are compared byte for byte. */"
-      "static CUresult f_h2d(CUdeviceptr d, const void *s, size_t n) {"
-      "  uint64_t h = UINT64_C(14695981039346656037); for (size_t i = 0; i < n; ++i) h = (h ^ ((const uint8_t *)s)[i]) * UINT64_C(1099511628211);"
-      "  lg(\" h2d(%\" PRIx64 \",%zu,%\" PRIx64 \")\", (uint64_t)d, n, h); return step();"
-      "}"
-      "static CUresult f_d2d(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream q) { (void)q; lg(\" d2d(%\" PRIx64 \",%\" PRIx64 \",%zu)\", (uint64_t)d, (uint64_t)s, n); return step(); }"
-      "static CUresult f_sync(CUstream s) { lg(\" sync(%p)\", (void *)s); return step(); }"
-      "static CUresult f_attr(int *v, int a, CUfunction f) { (void)a; (void)f; *v = 0; return 0; }")
-    "\n"))
-
-;; Builds, mutates and traces one direct verb call.
-(def- verb-src () -> str
-  (string-join
-    (list
-      "typedef struct { const char *name; int ns, ni, nf; } Verb;"
-      "enum { V_EMB, V_EMBB, V_RWS, V_RWP, V_J2P, V_P2J, V_BUCK, V_ARGS, V_TBEF, V_TBEQ, V_INTF, V_INTB, V_BWD, V_BWDC, V_HF, V_HB, V_TOPK, V_DIRECT };"
-      "static const Verb k_verbs[] = { {\"EMB\",4,4,0}, {\"EMBB\",4,4,0}, {\"RWS\",3,2,1}, {\"RWP\",3,2,3}, {\"J2P\",2,4,1}, {\"P2J\",2,4,0}, {\"BUCK\",2,1,0}, {\"ARGS\",1,4,0},"
-      "  {\"TBEF\",5,4,0}, {\"TBEQ\",6,5,0}, {\"INTF\",2,3,0}, {\"INTB\",3,3,0}, {\"BWD\",7,7,3}, {\"BWDC\",7,7,3}, {\"HF\",5,8,1}, {\"HB\",6,8,1}, {\"TOPK\",2,3,0}, {\"DIRECT\",7,7,3} };"
-      "static RtState *g_st; static uint32_t g_rng;"
-      "static uint32_t rnd(uint32_t n) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5; return g_rng % n; }"
-      "static RtSlot *g_s[8]; static int64_t g_i[10]; static double g_f[4]; static int g_v, g_ns;"
-      "static RtCudaScratch g_sc;"
-      "static void fresh(void) {"
-      "  RtState *st = g_st; CudaApi *c = &st->cu; for (int i = 0; i < 64; ++i) memset(&st->slots[i], 0, sizeof(RtSlot)); memset(&st->slots[RT_MAX_SLOTS - 4], 0, 4 * sizeof(RtSlot)); rt_tbe_fast_unbind(st);"
-      "    rt_hstu_fast_unbind(st); rt_topk_fast_unbind(st);"
-      "  memset(&st->cu, 0, sizeof st->cu); memset(&st->fn_plan_muon, 0, sizeof st->fn_plan_muon); memset(&g_sc, 0, sizeof g_sc);"
-      "  st->is_cuda = c->loaded = true; st->poisoned = false; st->cuda_launches = st->cuda_allocs = 0; g_nalloc = 0; st->cu_pool_len = 0; st->cu_pool_bytes = 0;"
-      "  st->free_slot_head = 0; st->last_new_slot = 0; st->active_handles = 0; st->active_bytes = st->peak_bytes = 0; st->handle_seed = 5; st->comp_epoch = 7; st->plan_warmup_dry = false;"
-      "    st->plan_own_capture = false;"
-      "  c->stream = (CUstream)(uintptr_t)0x30; c->cuModuleLoadDataEx = f_load; c->cuModuleUnload = f_unload; c->cuModuleGetFunction = f_getfn; c->cuLaunchKernel = f_launch;"
-      "  c->cuMemsetD8Async = f_set8; c->cuMemsetD32Async = f_set32; c->cuMemAlloc_v2 = f_alloc; c->cuMemFree_v2 = f_free; c->cuMemcpyDtoH_v2 = f_d2h; c->cuMemcpyHtoD_v2 = f_h2d;"
-      "  c->cuMemcpyDtoDAsync_v2 = f_d2d; c->cuStreamSynchronize = f_sync; c->cuFuncGetAttribute = f_attr;"
-      "  free(st->cgraphs[1].owned); memset(&st->cgraphs[1], 0, sizeof st->cgraphs[1]);"
-      "}"
-      "static void build(const char *cs) {"
-      "  char b[512]; snprintf(b, sizeof b, \"%s\", cs); char *sv = NULL, *t = strtok_r(b, \" \", &sv); g_v = -1;"
-      "  for (int i = 0; i < (int)(sizeof k_verbs / sizeof *k_verbs); ++i) if (!strcmp(t, k_verbs[i].name)) g_v = i;"
-      "  assert(g_v >= 0); const Verb *v = &k_verbs[g_v]; g_ns = 0;"
-      "  for (int i = 0; i < v->ns; ++i) {"
-      "    t = strtok_r(NULL, \" \", &sv); assert(t); if (*t != '$') { g_s[i] = NULL; continue; }"
-      "    RtSlot *s = &g_st->slots[++g_ns]; memset(s, 0, sizeof *s); s->in_use = s->is_cuda = true; s->gen = 1; s->numel = atoll(t + 2);"
-      "    s->dtype = t[1] == 'f' ? DT_F32 : t[1] == 'b' ? DT_BF16 : t[1] == 'h' ? DT_F16 : t[1] == 'i' ? DT_I32 : t[1] == 'l' ? DT_I64 : t[1] == 'd' ? DT_F64 : DT_U8;"
-      "    s->nbytes = s->alloc_bytes = (size_t)s->numel * rt_dtype_size(s->dtype); s->dev_ptr = (UINT64_C(1) << 40) * (unsigned)g_ns; g_s[i] = s;"
-      "  }"
-      "  for (int i = 0; i < v->ni; ++i) { t = strtok_r(NULL, \" \", &sv); assert(t); g_i[i] = atoll(t); }"
-      "  for (int i = 0; i < v->nf; ++i) { t = strtok_r(NULL, \" \", &sv); assert(t); g_f[i] = strtod(t, NULL); }"
-      "  assert(!strtok_r(NULL, \" \", &sv)); g_st->last_new_slot = g_ns;"
-      "}"
-      "static bool g_null_pad;"
-      "__attribute__((noinline)) static bool call(uint64_t *h, bool *mut, char *ec, char *eb, size_t en) {"
-      "  RtState *st = g_st; RtSlot **s = g_s; const int64_t *a = g_i; const double *f = g_f;"
-      "  switch (g_v) {"
-      "    case V_EMB: return rt_cuda_op_embedding_bag(st, s[0], s[1], s[2], s[3], a[0], a[1], a[2], (int)a[3], h, ec, eb, en);"
-      "    case V_EMBB: return rt_cuda_op_embedding_bag_bwd(st, s[0], s[1], s[2], s[3], a[0], a[1], a[2], (int)a[3], h, ec, eb, en);"
-      "    case V_RWS: return rt_cuda_op_rowwise_adagrad_state(st, s[0], s[1], s[2], a[0], a[1], f[0], h, ec, eb, en);"
-      "    case V_RWP: return rt_cuda_op_rowwise_adagrad_param(st, s[0], s[1], s[2], a[0], a[1], f[0], f[1], f[2], h, ec, eb, en);"
-      "    case V_J2P: { AlienArg p; memset(&p, 0, sizeof p); p.dtype = (RtDtype)a[3]; if (p.dtype == DT_F32) p.val.f32 = (float)f[0]; else p.val.f64 = f[0]; feclearexcept(FE_ALL_EXCEPT);"
-      "      return rt_cuda_op_jagged_to_padded(st, s[0], s[1], a[0], a[1], a[2], g_null_pad ? NULL : &p, h, ec, eb, en); }"
-      "    case V_P2J: return rt_cuda_op_padded_to_jagged(st, s[0], s[1], a[0], a[1], a[2], a[3], h, ec, eb, en);"
-      "    case V_BUCK: return rt_cuda_op_bucketize(st, s[0], s[1], a[0] != 0, h, ec, eb, en);"
-      "    case V_ARGS: return rt_cuda_op_argsort(st, s[0], a[0], a[1], a[2], a[3] != 0, h, ec, eb, en);"
-      "    case V_TBEF: return rt_cuda_op_tbe_fwd(st, s[0], s[1], s[2], s[3], s[4], a[0], a[1], a[2], (int)a[3], h, ec, eb, en);"
-      "    case V_TBEQ: return rt_cuda_op_tbe_quant_fwd(st, s[0], s[1], s[2], s[3], s[4], s[5], a[0], a[1], a[2], (int)a[3], (int)a[4], h, ec, eb, en);"
-      "    case V_INTF: return rt_cuda_op_interact_fwd(st, s[0], s[1], a[0], a[1], a[2], h, ec, eb, en);"
-      "    case V_INTB: return rt_cuda_op_interact_bwd(st, s[0], s[1], s[2], a[0], a[1], a[2], h, ec, eb, en);"
-      "    case V_BWD: case V_BWDC: return rt_cuda_op_tbe_bwd_adagrad(st, s[0], s[1], s[2], s[3], s[4], s[5],"
-      "      s[6], a[0], a[1], a[2], f[0], f[1], f[2], (int)a[3], (int)a[4], (uint64_t)a[5], (uint64_t)a[6], g_v == V_BWD ? &g_sc : NULL, g_v == V_BWD ? h : NULL, mut, ec, eb, en);"
-      "    case V_HF: return rt_cuda_op_hstu_fwd(st, s[0], s[1], s[2], s[3], s[4], a[0], a[1], a[2], a[3], a[4], a[5], f[0], a[6], a[7], h, ec, eb, en);"
-      "    case V_HB: return rt_cuda_op_hstu_bwd(st, s[0], s[1], s[2], s[3], s[4], s[5], a[0], a[1], a[2], a[3], a[4], a[5], f[0], a[6], a[7], h, ec, eb, en);"
-      "    case V_TOPK: return rt_cuda_topk_f32(st, s[0], a[0], a[1], a[2], s[1], h, ec, eb, en);"
-      "    default: { uint64_t h2 = 0; bool r = rt_cuda_tbe_bwd_direct(st, s[0], s[1], s[2], s[3], s[4], s[5],"
-      "      s[6], a[0], a[1], a[2], f[0], f[1], f[2], (int)a[3], a[5] & 1, (int)a[4], (uint64_t)a[5], (uint64_t)a[6], h, &h2, ec, eb, en); lg(\" h2=%\" PRIu64, h2); return r; }"
-      "  }"
-      "}"
-      "static const int64_t k_edge[] = { -1, 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 65535, 65536, INT32_MAX,"
-      "  INT64_C(1) << 31, INT64_C(1) << 32, INT64_C(1) << 40, INT64_MAX, INT64_MIN, INT64_MAX / 4 };"
-      "static const double k_fedge[] = { 0.0, -0.0, 1.0, -1.0, 0.1, 1e-46, 1e39, 1e300, -1e39, NAN, INFINITY, -INFINITY, 3.0000001 };"
-      "#define N_OF(a) (sizeof(a) / sizeof *(a))"
-      "static void mutate(void) {"
-      "  const Verb *v = &k_verbs[g_v]; uint32_t k = rnd(12);"
-      "  if (k < 4) g_i[rnd((uint32_t)v->ni)] = k_edge[rnd(N_OF(k_edge))];"
-      "  else if (k < 5 && v->nf) g_f[rnd((uint32_t)v->nf)] = k_fedge[rnd(N_OF(k_fedge))];"
-      "  else if (k < 6) g_s[rnd((uint32_t)v->ns)] = NULL;"
-      "  else if (k < 7) { int a = (int)rnd((uint32_t)v->ns), b = (int)rnd((uint32_t)v->ns); g_s[a] = g_s[b]; }"
-      "  else {"
-      "    RtSlot *s = g_s[rnd((uint32_t)v->ns)]; if (!s) return;"
-      "    switch (rnd(12)) {"
-      "      case 0: case 1: s->dtype = (RtDtype)(int[]){DT_F32, DT_BF16, DT_I32, DT_I64, DT_U8, DT_F16, DT_F64}[rnd(7)]; break;"
-      "      case 2: s->numel += rnd(2) ? 1 : -1; break;"
-      "      case 3: s->numel /= 2; break;"
-      "      case 4: s->numel *= 2; s->nbytes *= 2; break;"
-      "      case 5: s->numel = 0; s->nbytes = 0; break;"
-      "      case 6: s->dev_ptr += 1u << rnd(9); break;"
-      "      case 7: s->dev_ptr = g_st->slots[1 + rnd((uint32_t)g_ns)].dev_ptr + rnd(3) * 4u; break;"
-      "      case 8: s->is_cuda = false; s->host_ptr = (void *)(uintptr_t)0x9990; break;"
-      "      case 9: s->is_readonly = true; break;"
-      "      case 10: s->is_kv_pool = true; break;"
-      "      default: s->numel = k_edge[rnd(N_OF(k_edge))]; break;"
-      "    }"
-      "  }"
-      "}"
-      "static int fp_flags(void) { const int e = fetestexcept(FE_ALL_EXCEPT);"
-      "  return (e & FE_INVALID ? 1 : 0) | (e & FE_DIVBYZERO ? 2 : 0) | (e & FE_OVERFLOW ? 4 : 0) | (e & FE_UNDERFLOW ? 8 : 0) | (e & FE_INEXACT ? 16 : 0); }"
-      "static void log_fns(void) {"
-      "  CudaApi *c = &g_st->cu; CUfunction *a = (CUfunction *)((char *)c + offsetof(CudaApi, fn_plan_emb_bag)), *b = (CUfunction *)((char *)c + offsetof(CudaApi, fn_pr_tbe_fwd));"
-      "  for (int i = 0; i < 13; ++i) lg(\"%c\", a[i] ? '1' : '0');"
-      "  for (int i = 0; i < 17; ++i) lg(\"%c\", b[i] ? '1' : '0');"
-      "  lg(\" m%d%d\", c->plan_ops_mod != NULL, c->plan_recsys_mod != NULL);"
-      "}"
-      "static void run_case(const char *c, int i) {"
-      "  char ec[64] = \"\", eb[256] = \"KEEP\"; RtState *st = g_st; uint64_t h = 77; bool mut = false; fresh(); g_calls = g_fail = 0;"
-      "  st->cu.is_mock = i & 1; bool warm = i > 1 && rnd(4) != 0, cap = i > 3 && rnd(6) == 0; g_null_pad = false;"
-      "  if (warm) { char e2[64], b2[256]; g_quiet = 1; (void)rt_cuda_ensure_plan_ops_mod(st, e2, b2, sizeof b2); (void)rt_cuda_ensure_plan_recsys_mod(st, e2, b2, sizeof b2); g_quiet = 0; }"
-      "  build(c); if (i > 1) for (uint32_t m = rnd(3); m; --m) mutate();"
-      "  if (i > 1 && rnd(20) == 0) g_null_pad = true;"
-      "  if (i > 1 && rnd(8) == 0) st->plan_warmup_dry = true;"
-      "  if (i > 3 && rnd(30) == 0) st->last_new_slot = RT_MAX_SLOTS - 1 - (int)rnd(2);"
-      "  if (i > 3 && rnd(4) == 0) { g_sc = (RtCudaScratch){ .ptr = 0x700000000000u, .bytes = 1u << (12 + rnd(20)), .dirty = rnd(2), .zoff = rnd(2) * 512u, .zbytes = 64 }; }"
-      "  st->cu.is_capturing = cap; st->cu.capturing_gid = 1; st->cgraphs[1].in_use = cap; st->plan_own_capture = cap && rnd(2);"
-      "  g_calls = 0; g_fail = i > 3 && rnd(4) == 0 ? 1 + (int)rnd(rnd(3) ? 12 : 45) : 0; size_t en = i > 3 && rnd(16) == 0 ? rnd(40) : sizeof eb;"
-      "  lg(\"%s\", k_verbs[g_v].name); for (int k = 0; k < k_verbs[g_v].ni; ++k) lg(\" %\" PRId64, g_i[k]); lg(\" [w%d c%d m%d f%d] ->\", warm, cap, st->cu.is_mock, g_fail);"
-      "  g_plain = i < 2; errno = 0; feclearexcept(FE_ALL_EXCEPT);"
-      "  bool r = call(&h, &mut, ec, eb, en); const int er = errno, fx = fp_flags(); g_plain = false;"
-      "  g_fh = (g_fh ^ (uint64_t)(unsigned)(er * 32 + fx)) * UINT64_C(1099511628211); if (g_print) printf(\" e%d x%d\", er, fx);"
-      "  lg(\" => %d %s|%s h=%\" PRIx64 \" n=%\" PRIu64 \" p%d mut%d act=%\" PRIu64 \"/%\" PRIu64 \" free=%d last=%d pool=%d F%d sc=%\" PRIx64 \",%zu,%d,%zu,%zu \","
-      "    r, ec, eb, h, (uint64_t)st->cuda_launches, st->poisoned, mut, (uint64_t)st->active_handles, (uint64_t)st->active_bytes, st->free_slot_head, st->last_new_slot, st->cu_pool_len,"
-      "    st->cgraphs[1].failed_capture, (uint64_t)g_sc.ptr, g_sc.bytes, g_sc.dirty, g_sc.zoff, g_sc.zbytes);"
-      "  for (int k = 1; k <= g_ns; ++k) lg(\" %d\", (int)st->slots[k].last_use_epoch); log_fns(); lg(\"\\n\");"
-      "  st->cu.is_capturing = false;"
-      "}")
-    "\n"))
-
-;; Traces PLAN_CREATE, PLAN_RUN and one-line requests with token mutations, graph capture and driver failures.
-(def- plan-src () -> str
-  (string-join
-    (list
-      "/* Differential run of PLAN_CREATE / PLAN_RUN / one-line verbs with token mutations, driver failures and graph capture. */"
-      "static int g_mfd, g_rfd; static ssize_t take(char *b, size_t n) { ssize_t t = 0, r; while ((size_t)t < n - 1 && (r = recv(g_rfd, b + t, n - 1 - (size_t)t, MSG_DONTWAIT)) > 0) t += r; b[t] = 0;"
-      "  errno = 0; return t; } static uint64_t g_gid;"
-      "static CUresult f_begin(CUstream s, CUstreamCaptureMode m) { lg(\" begin(%p,%d)\", (void *)s, (int)m); return step(); }"
-      "static CUresult f_end(CUstream s, CUgraph *g) { lg(\" end(%p)\", (void *)s); CUresult r = step(); *g = r ? NULL : (CUgraph)(uintptr_t)(0x9000 + ++g_gid); return r; }"
-      "static CUresult f_iscap(CUstream s, int *c) { (void)s; *c = g_st->cu.is_capturing; return 0; }"
-      "static CUresult f_capinfo(CUstream s, int *c, uint64_t *a, void **b, void *const **d, size_t *e) { (void)s; (void)a; (void)b; (void)d; (void)e; lg(\" capinfo\"); *c = 0; return 0; }"
-      "static CUresult f_inst(CUgraphExec *x, CUgraph g, unsigned long long f) { lg(\" inst(%p,%llu)\", (void *)g, f); CUresult r = step(); *x = r ? NULL : (CUgraphExec)(uintptr_t)(0xa000 + g_gid); return r; }"
-      "static CUresult f_glaunch(CUgraphExec x, CUstream s) { lg(\" glaunch(%p,%p)\", (void *)x, (void *)s); return step(); }"
-      "static CUresult f_xdes(CUgraphExec x) { lg(\" xdestroy(%p)\", (void *)x); return 0; }"
-      "static CUresult f_gdes(CUgraph g) { lg(\" gdestroy(%p)\", (void *)g); return 0; }"
-      "static CUresult f_evc(CUevent *e, unsigned f) { lg(\" evc(%u)\", f); *e = (CUevent)(uintptr_t)0x4400; return step(); }"
-      "static CUresult f_evr(CUevent e, CUstream s) { (void)e; (void)s; lg(\" evr\"); return step(); }"
-      "static CUresult f_evs(CUevent e) { (void)e; lg(\" evs\"); return step(); }"
-      "static CUresult f_evd(CUevent e) { (void)e; lg(\" evd\"); return 0; }"
-      "static CUresult f_evw(CUstream s, CUevent e, unsigned f) { (void)s; (void)e; (void)f; lg(\" evw\"); return step(); }"
-      "static cublasStatus_t f_sgemm(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n,"
-      "  int k, const float *al, const float *A, int la, const float *B, int lb, const float *be, float *C, int lc) {"
-      "  (void)h; lg(\" sgemm(%d,%d,%d,%d,%d,%g,%p,%d,%p,%d,%g,%p,%d)\", (int)a, (int)b, m, n, k, *al, (const void *)A, la, (const void *)B, lb, *be, (void *)C, lc); return (cublasStatus_t)step(); }"
-      "static cublasStatus_t f_gemmex(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n,"
-      "  int k, const void *al, const void *A, cudaDataType_t ta, int la, const void *B, cudaDataType_t tb, int lb, const void *be, void *C, cudaDataType_t tc, int lc, cublasComputeType_t ct,"
-      "  cublasGemmAlgo_t g) {"
-      "  (void)h; (void)al; (void)be; lg(\" gemmex(%d,%d,%d,%d,%d,%p,%d,%d,%p,%d,%d,%p,%d,%d,%d,%d)\", (int)a, (int)b, m, n, k, A, (int)ta, la, B, (int)tb, lb, C, (int)tc, lc, (int)ct, (int)g);"
-      "    return (cublasStatus_t)step(); }"
-      "static cublasStatus_t f_bmmex(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n,"
-      "  int k, const void *al, const void *A, cudaDataType_t ta, int la, long long sa, const void *B, cudaDataType_t tb, int lb, long long sb, const void *be, void *C, cudaDataType_t tc, int lc,"
-      "  long long sc, int bc, cublasComputeType_t ct, cublasGemmAlgo_t g) {"
-      "  (void)h; (void)be; lg(\" bmmex(%d,%d,%d,%d,%d,%x,%p,%d,%d,%lld,%p,%d,%d,%lld,%p,%d,%d,%lld,%d,%d,%d)\","
-      "    (int)a, (int)b, m, n, k, *(const unsigned *)al, A, (int)ta, la, sa, B, (int)tb, lb, sb, C, (int)tc, lc, sc, bc, (int)ct, (int)g); return (cublasStatus_t)step(); }"
-      "static cublasStatus_t f_sgemmsb(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n,"
-      "  int k, const float *al, const float *A, int la, long long sa, const float *B, int lb, long long sb, const float *be, float *C, int lc, long long sc, int bc) {"
-      "  (void)h; (void)al; (void)be; lg(\" sgemmsb(%d,%d,%d,%d,%d,%p,%d,%lld,%p,%d,%lld,%p,%d,%lld,%d)\", (int)a, (int)b, m, n, k, (const void *)A, la, sa, (const void *)B, lb, sb, (void *)C, lc, sc, bc);"
-      "    return (cublasStatus_t)step(); }"
-      "static cublasStatus_t f_setst(cublasHandle_t h, CUstream s) { (void)h; lg(\" cbstream(%p)\", (void *)s); return (cublasStatus_t)step(); }"
-      "static cublasStatus_t f_setws(cublasHandle_t h, void *p, size_t n) { (void)h; lg(\" cbws(%p,%zu)\", p, n); return (cublasStatus_t)step(); }"
-      "static cublasStatus_t f_setmm(cublasHandle_t h, cublasMath_t m) { (void)h; lg(\" cbmath(%d)\", (int)m); return (cublasStatus_t)step(); }"
-      "/* '~' CPU, '^' CUDA with graph capture, else eager CUDA. ';' separates plan lines. '|' starts the PLAN_RUN operands. \"V:\" is a"
-      " * plain request. $S is an optimizer state. */"
-      "static void ck_kernel(uint32_t bid_x, uint32_t bid_y, uint32_t bid_z, uint32_t gdim_x, uint32_t gdim_y, uint32_t gdim_z, const AlienArg *args, int32_t nargs, _Atomic uint32_t *err_flag) { (void)bid_x;"
-      "  (void)bid_y; (void)bid_z; (void)gdim_x; (void)gdim_y; (void)gdim_z; (void)args; (void)nargs; (void)err_flag; }"
-      "static void pd_fresh(bool cu) {"
-      "  RtState *st = g_st; g_quiet = 1;"
-      "  for (int i = 1; i < RT_MAX_PLANS; ++i) if (st->plans[i]) { RtCompiledPlan *p = st->plans[i]; st->plans[i] = NULL; st->poisoned = false; st->cu.is_capturing = st->cu.capture_stuck = false;"
-      "    (void)rt_plan_free_with_cg(st, p); }"
-      "  for (int i = 1; i <= st->last_new_slot; ++i) if (st->slots[i].in_use && !st->slots[i].is_cuda) { st->poisoned = false; rt_free_slot_idx(st, i); }"
-      "  if (st->cu.optim_ctx) { free(st->cu.optim_ctx); st->cu.optim_ctx = NULL; }"
-      "  g_quiet = 0; fresh(); CudaApi *c = &st->cu; st->is_cuda = cu; c->loaded = cu; g_gid = 0; st->plan_async_maybe = st->plan_async_lost = false; st->comp_any_slot_epoch = 0;"
-      "    st->comp_completed_epoch = 0; st->live_plan_cgraph_count = 0;"
-      "  st->plan_seq = 0;"
-      "  c->cuStreamBeginCapture_v2 = f_begin; c->cuStreamEndCapture = f_end; c->cuStreamIsCapturing = f_iscap; c->cuStreamGetCaptureInfo_v2 = f_capinfo; c->cuGraphInstantiateWithFlags = f_inst;"
-      "    c->cuGraphLaunch = f_glaunch;"
-      "  c->cuGraphExecDestroy = f_xdes; c->cuGraphDestroy = f_gdes; c->cuEventCreate = f_evc; c->cuEventRecord = f_evr; c->cuEventSynchronize = f_evs; c->cuEventDestroy_v2 = f_evd;"
-      "    c->cuStreamWaitEvent = f_evw;"
-      "  c->is_mock = true; memset(&st->cublas, 0, sizeof st->cublas); st->cublas.loaded = cu; st->cublas.handle = (cublasHandle_t)(uintptr_t)0x51; st->cublas.cublasSgemm_v2 = f_sgemm;"
-      "    st->cublas.cublasGemmEx = f_gemmex;"
-      "  st->cublas.cublasGemmStridedBatchedEx = f_bmmex; st->cublas.cublasSgemmStridedBatched = f_sgemmsb; st->cublas.cublasSetStream_v2 = f_setst; st->cublas.cublasSetWorkspace_v2 = f_setws;"
-      "    st->cublas.cublasSetMathMode = f_setmm;"
-      "  RtKernel *k = &st->kernels[1]; memset(k, 0, sizeof *k); k->in_use = true; k->id = 1; k->is_ptx = cu; k->cpu_nargs = k->ptx_nparams = -1; static FkFn kf = { .name = \"user_kernel\", .n = 3, .size = {8,"
-      "    8, 8} }; k->cu_fn = (CUfunction)&kf; k->cu_mod = (CUmodule)(uintptr_t)0x66; k->static_smem_known = true; k->bx = 64; k->by = k->bz = 1; k->ptx_nparams = 5; kf.n = 5; kf.size[3] = kf.size[4] = 8;"
-      "  k->cpu_fn = ck_kernel;"
-      "}"
-      "static char g_reply[256]; /* start of the last reply */"
-      "static void rd(const char *what) { static char b[200000]; const int e = errno; (void)take(b, sizeof b); errno = e; snprintf(g_reply, sizeof g_reply, \"%.255s\", b);"
-      "  for (char *p = b; *p; p += strlen(p) < 700 ? strlen(p) : 700) lg(\"%s<%.700s>\", p == b ? what : \"\", p); if (!*b) lg(\" %s<>\", what); }"
-      "static uint64_t sum(const RtSlot *s) { uint64_t h = 1469598103934665603u; const uint8_t *p = s->host_ptr; for (size_t i = 0; p && i < s->nbytes; ++i) h = (h ^ p[i]) * 1099511628211u; return h; }"
-      "static void state(void) {"
-      "  RtState *st = g_st;"
-      "    lg(\" [p%d act=%\" PRIu64 \"/%\" PRIu64 \"/%\" PRIu64 \" last=%d free=%d l=%\" PRIu64 \" a=%\" PRIu64 \" ep=%\" PRIu64 \" pool=%d ha=%\" PRIu64 \" cr=%\" PRIu64 \"/%\" PRIu64 \"/%\" PRIu64 \"/%\" PRIu64 \"]\","
-      "    st->poisoned, (uint64_t)st->active_handles, (uint64_t)st->active_bytes, (uint64_t)st->peak_bytes, st->last_new_slot, st->free_slot_head,"
-      "     (uint64_t)st->cuda_launches, (uint64_t)st->cuda_allocs, (uint64_t)st->comp_epoch, st->cu_pool_len, (uint64_t)st->host_allocs, (uint64_t)st->cg_patch_hits, (uint64_t)st->cg_patch_fallbacks,"
-      "       (uint64_t)st->cg_d2d_bytes_saved, (uint64_t)st->cg_patch_rejects);"
-      "  for (int i = 1; i <= st->last_new_slot && i < 40; ++i) { const RtSlot *s = &st->slots[i]; if (s->in_use) lg(\" %d:%d:%\" PRId64 \":%\" PRIx64,"
-      "    i, (int)s->dtype, s->numel, s->is_cuda ? (uint64_t)s->dev_ptr : sum(s)); }"
-      "}"
-      "static void req(const char *what, const char *t) { static char w[65536]; snprintf(w, sizeof w, \"V1 9 %s\", t); (void)handle_line(g_st, g_mfd, w); rd(what); state(); }"
-      "static void mut_text(char *b, size_t cap, bool cu) {"
-      "  static const char *const tk[] = { \"0\", \"1\", \"-1\", \"2\", \"7\", \"64\", \"none\", \"p:0\", \"p:1\", \"p:2\", \"r:0\", \"r:1\", \"h:1\", \"x\", \"f32\", \"bf16\", \"f16\", \"1e999\", \"nan\", \"0.5\", \"relu\", \"bias\", \"65537\","
-      "    \"ZERO_ONCE\", \"UNINIT\", \"s:f32:2.5\", \"w:f32:p:0\", \"r:f32:r:0\", \"9223372036854775807\", \"4294967296\" };"
-      "  int ns = 0; char *at[400]; for (char *p = b; *p; ++p) if (*p == ' ' && ns < 400) at[ns++] = p + 1;"
-      "  if (!ns) return; char *p = at[rnd((uint32_t)ns)], *e = p; while (*e && *e != ' ' && *e != ';' && *e != '|') ++e;"
-      "  char tail[8192]; snprintf(tail, sizeof tail, \"%s\", e); const char *r = tk[rnd((uint32_t)N_OF(tk) - (cu ? 0 : 2))]; int k = (int)rnd(8);"
-      "  size_t left = cap - (size_t)(p - b); if (k == 0) snprintf(p, left, \"%s\", *tail ? tail + 1 : tail); else if (k == 1) snprintf(p, left, \"%s %s%s\", r, r, tail); else snprintf(p, left, \"%s%s\", r, tail);"
-      "}"
-      "static void pd_case(const char *cs, int it) {"
-      "  bool cg = *cs == '^', cu = *cs != '~'; if (cg || !cu) ++cs; RtState *st = g_st; g_fail = g_calls = 0; pd_fresh(cu); char b[8192], o[8192]; snprintf(b, sizeof b, \"%s\", cs);"
-      "  st->plan_cgraph_mode = cg ? 1 : 0; g_ns = 0; char *w = o; char lasts[32] = \"0\";"
-      "  for (char *p = b; *p;) {"
-      "    if (*p != '$') { *w++ = *p++; continue; }"
-      "    if (p[1] == 'T') { w += sprintf(w, \"%s\", lasts); p += 2; continue; }"
-      "    if (p[1] == 'S') { char m[256]; int before = st->last_new_slot; (void)before; g_quiet = 1; char l[64] = \"V1 9 OPTIM_STATE_NEW 1024 2.0 0.5 2000\"; (void)handle_line(st, g_mfd, l);"
-      "      (void)take(m, sizeof m); g_quiet = 0; if (it == 0) lg(\"{%s}\", m);"
-      "      char *h = strstr(m, \"OK 9 \"); w += snprintf(lasts, sizeof lasts, \"%s\", h ? strtok(h + 5, \" \\n\") : \"0\"); strcpy(w - strlen(lasts), lasts); p += 2; continue; }"
-      "    RtDtype dt = p[1] == 'f' ? DT_F32 : p[1] == 'b' ? DT_BF16 : p[1] == 'h' ? DT_F16 : p[1] == 'i' ? DT_I32 : p[1] == 'l' ? DT_I64 : p[1] == 'd' ? DT_F64 : DT_U8; int64_t nn = strtoll(p + 2, &p, 10);"
-      "    uint64_t h = 0; char eb[128]; g_quiet = 1; int s = rt_alloc_slot_ex(st, dt, nn, true, &h, eb, sizeof eb); g_quiet = 0; assert(s > 0); RtSlot *q = &st->slots[s];"
-      "    if (!cu) for (int64_t i = 0; i < nn; ++i) { float v = (float)((int)((i * 7 + s * 3) % 23) - 9) * 0.25f; if (dt == DT_F32) ((float *)q->host_ptr)[i] = v;"
-      "      else if (dt == DT_BF16) ((uint16_t *)q->host_ptr)[i] = rt_f32_to_bf16(v); else if (dt == DT_F16) ((uint16_t *)q->host_ptr)[i] = rt_f32_to_f16(v);"
-      "      else if (dt == DT_U8) ((uint8_t *)q->host_ptr)[i] = (uint8_t)(i * 37 + 11); else if (dt == DT_I64) ((int64_t *)q->host_ptr)[i] = nn == 3 ? i * 5 : nn == 5 ? i * 10 : i / 3;"
-      "      else if (dt == DT_I32) ((int32_t *)q->host_ptr)[i] = (int32_t)(nn == 3 ? i * 5 : nn == 5 ? i * 10 : i / 3); }"
-      "    w += sprintf(w, \"%\" PRIu64, h);"
-      "  }"
-      "  *w = 0; if (it > 0 && rnd(3)) for (uint32_t m = 1 + rnd(2); m; --m) mut_text(o, sizeof o, cu);"
-      "  if (it > 2 && rnd(5) == 0) st->cu.is_mock = false; if (it > 2 && rnd(6) == 0) setenv(\"ALIEN_ML_PLAN_CG_PATCH\", \"1\", 1); else unsetenv(\"ALIEN_ML_PLAN_CG_PATCH\");"
-      "  if (it > 2 && rnd(9) == 0) st->free_slot_head = 0, st->last_new_slot = RT_MAX_SLOTS - 1 - (int)rnd(4);"
-      "  lg(\"%d %s ->\", it, o); const int f = it > 1 && cu && rnd(2) ? 1 + (int)rnd(rnd(2) ? 12 : 90) : 0; g_calls = g_allocs = 0; g_fail = f; g_oom = g_oom_next; errno = 0; feclearexcept(FE_ALL_EXCEPT);"
-      "  if (!strncmp(o, \"V:\", 2)) { g_plain = it == 0; req(\"R\", o + 2); }"
-      "  else {"
-      "    char *bar = strchr(o, '|'); const char *in = \"0 0\"; if (bar) { *bar = 0; in = bar + 1; } int id = 0, fa = -7; char ec[64] = \"ECODE\", eb[256] = \"EBUF\";"
-      "    for (char *p = o; *p; ++p) if (*p == ';') *p = '\\n';"
-      "    bool ok = rt_plan_create_buf(st, o, strlen(o), &id, &fa, ec, eb, sizeof eb); lg(\" create=%d %d %s|%s\", ok, fa, ec, eb); state();"
-      "    if (ok) { char l[4096]; g_plain = it == 0; for (int r = 0; r < 4; ++r) { snprintf(l, sizeof l, \"PLAN_RUN %d %s\", id, in); req(\"run\", l); if (st->cu.is_capturing) lg(\"!cap\"); }"
-      "      snprintf(l, sizeof l, \"PLAN_INFO %d\", id); req(\"info\", l); snprintf(l, sizeof l, \"PLAN_FREE %d\", id); req(\"free\", l); }"
-      "  }"
-      "  g_plain = false; const int er = errno, fx = fp_flags(); g_fh = (g_fh ^ (uint64_t)(unsigned)(er * 32 + fx)) * UINT64_C(1099511628211); if (g_print) printf(\" e%d x%d\", er, fx); lg(\"\\n\"); g_fail = g_oom = 0;"
-      "}")
-    "\n"))
-
-;; Allocation failures with their own texts, and the list of kernels that must launch.
-(def- checks-src () -> str
-  (string-join
-    (list
-      "/* Fails each host allocation of a multi-tensor AdamW request in turn. The validation area and the descriptor report their own"
-      " * failure, and nothing is launched. */"
-      "static void test_adamw_oom(void) {"
-      "  static const char *const k_req[2] = { \"V:ADAMW_MULTI_STEP $S 0.01 0.9 0.999 1e-8 0.01 4 1 $f64 $f64 $f64 $f64\","
-      "    \"V:ADAMW_AMP_MULTI_STEP $S 0.01 0.9 0.999 1e-8 0.01 4 1 $f64 $b64 $f64 $f64 $b64\" };"
-      "  static const char *const k_want[2][2] = {"
-      "    { \"ERR_OOM ADAMW_MULTI_STEP alloc failed\", \"ERR_OOM ADAMW_MULTI_STEP descriptor alloc failed\" },"
-      "    { \"ERR_OOM ADAMW_AMP_MULTI_STEP alloc failed\", \"ERR_OOM ADAMW_AMP_MULTI_STEP descriptor alloc failed\" } };"
-      "  for (int amp = 0; amp < 2; ++amp) {"
-      "    int seen = 0;"
-      "    for (g_oom_next = 1;; ++g_oom_next) {"
-      "      g_quiet = 1; pd_case(k_req[amp], 0); g_quiet = 0;"
-      "      if (g_allocs < g_oom_next) break; /* the request makes no more of them */"
-      "      const bool a = strstr(g_reply, k_want[amp][0]) != NULL, d = strstr(g_reply, k_want[amp][1]) != NULL;"
-      "      if (a) assert(seen == 0); else if (d) assert(seen == 1); else { fprintf(stderr, \"allocation %d: %s\\n\", g_oom_next, g_reply); abort(); }"
-      "      assert(g_st->cuda_launches == 0 && !g_st->poisoned); seen += seen == (d ? 1 : 0);"
-      "    }"
-      "    assert(seen == 2 && strstr(g_reply, \"OK 9\") && g_st->cuda_launches == 1);"
-      "  }"
-      "  g_oom_next = 0;"
-      "}"
-      "/* A buffer whose address range holds a 64-bit scalar of the plan must not be patched, and none may be if the plan cannot be"
-      " * read. The first tally of a patched plan replaces its share of the session counters. */"
-      "static void test_patch_rules(void) {"
-      "  static const char k_plan[] = \"INPUTS 2\\nOUTPUTS 1 0\\nNOPS 1\\nKERNEL_LAUNCH 1 1 1 1 64 1 1 0 3 r:f32:p:0 w:f32:p:1 s:i64:1099511627876\"; /* 2^40 + 100 */"
-      "  int id = 0, fa = 0; char ec[64], eb[256]; RtState *st = g_st; g_quiet = 1; pd_fresh(true); assert(rt_plan_create_buf(st, k_plan, strlen(k_plan), &id, &fa, ec, eb, sizeof eb));"
-      "  RtCompiledPlan *pl = NULL; for (int i = 1; i < RT_MAX_PLANS; ++i) if (st->plans[i]) pl = st->plans[i]; assert(pl); RtPlanKernelLaunch *kl = (RtPlanKernelLaunch *)(uintptr_t)rt_plan_kl(&pl->ops[0]); assert(kl && kl->nargs == 3);"
-      "  for (int c = 0; c < 4; ++c) {"
-      "    RtCgpBufDesc d[2] = { { (CUdeviceptr)1 << 40, c == 1 ? 100 : 4096, 4096, true }, { (CUdeviceptr)1 << 41, 4096, 4096, true } }; if (c == 2) d[0].base += 101; if (c == 3) kl->nargs = -1;"
-      "    rt_plan_cgp_scalar_clash(pl, d, 2); kl->nargs = 3; assert(d[0].cand == (c == 1 || c == 2) && d[1].cand == (c != 3));"
-      "  }"
-      "  RtCgPatch *p = calloc(1, sizeof *p); assert(p && !pl->cg_patch); pl->cg_patch = p; pl->cg_patch_hits = st->cg_patch_hits = 5; st->cg_patch_hits += 100;"
-      "  rt_plan_cgp_release(st, pl); assert(st->cg_patch_hits == 100 + pl->cg_patch_hits); pl->cg_patch = NULL; free(p); g_quiet = 0;"
-      "}"
-      "/* Every kernel of both plan modules that a request can reach was launched by an unmodified case. */"
-      "static void test_launched(void) {"
-      "  int bad = 0;"
-      "  for (int i = 0; i < RT_PO_NFN; ++i) {"
-      "    bool ok = !strcmp(k_po_fn[i], \"alien_plan_padded_to_jagged_f32\"); /* loaded, but no verb launches it */"
-      "    for (int j = 0; j < g_nfn; ++j) ok = ok || (g_fns[j]->used && !strcmp(g_fns[j]->name, k_po_fn[i]));"
-      "    if (!ok) { fprintf(stderr, \"never launched: %s\\n\", k_po_fn[i]); bad = 1; }"
-      "  }"
-      "  if (bad) abort();"
-      "}")
-    "\n"))
-
-;; Harness main: traces every case, then checks the launched kernels.
-(def- main-src () -> str
-  (string-join
-    (list
-      "int main(int argc, char **argv) {"
-      "  g_st = calloc(1, sizeof *g_st); assert(g_st); const int n = argc > 1 ? atoi(argv[1]) : 1, only = argc > 2 ? atoi(argv[2]) : -1; g_print = only >= 0;"
-      "  int sv[2], bs = 4 << 20; assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv)); g_mfd = sv[0]; g_rfd = sv[1]; setsockopt(g_mfd, SOL_SOCKET, SO_SNDBUF, &bs, sizeof bs);"
-      "  rt_pool_init(&g_st->pool);"
-      "  for (int c = 0; c < (int)N_OF(k_cases); ++c) if (only < 0 || only == c) {"
-      "    const char *cs = k_cases[c]; const bool plan = strstr(cs, \"INPUTS\") || strstr(cs, \"V:\"); const int m = plan ? (n + 3) / 4 : n;"
-      "    g_h = g_fh = UINT64_C(14695981039346656037); g_rng = 0x9e3779b9u + (uint32_t)c * 7919u;"
-      "    for (int i = 0; i < m; ++i) if (plan) pd_case(cs, i); else run_case(cs, i);"
-      "#if defined(__GLIBC__) && !defined(__clang__) /* clang does not preserve FP exception flags */"
-      "    printf(\"%016\" PRIx64 \" %016\" PRIx64 \"\\n\", g_h, g_fh);"
-      "#else"
-      "    printf(\"%016\" PRIx64 \"\\n\", g_h);"
-      "#endif"
-      "  }"
-      "  if (only < 0) { test_launched(); test_adamw_oom(); test_patch_rules(); }"
-      "  pd_fresh(false); rt_session_scratch_free(g_st); rt_host_pool_drain(g_st); rt_pool_destroy(&g_st->pool);"
-      "  for (int i = 0; i < g_nfn; ++i) free(g_fns[i]);"
-      "  free(g_st); return 0;"
-      "}")
-    "\n"))
+(import cuda_leaves.w49_pure_drivers.rt_layout :as layout)
 
 ;; Trace digest and base case. $f, $b, $h, $i, $l, $d and $u name an f32, bf16, f16, i32, i64, f64 or u8 tensor of n elements.
 (def- verb-cases () -> (list (pair str str))
@@ -624,73 +246,171 @@
     (cons "d21dedbf4996753d bfb0407293899b3a" "~V:ADAMW_AMP_MULTI_STEP $S 0.01 0.9 0.999 1e-8 0.01 4 1 $f64 $b64 $f64 $f64 $b64")
     (cons "70f06074468ea364 1fc05eb337858375" "~INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_CHAIN p:0 2 relu neg|1 $f64 0")))
 
-;; Quotes each case as one C array element.
-(def- case-lines ((cs (list (pair str str))) (acc (list str))) -> (list str)
-  (if (null cs) (reverse acc) (case-lines (cdr cs) (cons (cat "  \"" (cdr (car cs)) "\",") acc))))
+;; Digest of all traces of the plain run and of the run with tagged device addresses. The second comes from the C reference
+;; with the same tag.
+(def- all-digest () -> str "all 06a882ba3e478cba")
+(def- tagged-digest () -> str "all 86d5885f5c32815b")
 
-;; Renders the case table as a C array.
-(def- case-array ((cs (list (pair str str)))) -> str
-  (cat "static const char *const k_cases[] = {\n" (string-join (case-lines cs nil) "\n") "\n};\n"))
-
-;; Compares digests in case order and names every mismatch. A case has a digest of the trace and one of errno and the FP
-;; exception flags, which the harness prints only where the compiler preserves them. Returns the number of mismatches.
-(def- compare! ((cs (list (pair str str))) (got (list str)) (i i64) (bad i64)) -> i64 !io
+;; Compares digests in case order and names every mismatch. A case has a digest of the trace and, with env, one of errno and
+;; the FP exception flags, which only gcc with glibc preserves. Returns the number of mismatches.
+(def- compare! ((cs (list (pair str str))) (got (list str)) (env bool) (i i64) (bad i64)) -> i64 !io
   (cond
     ((null cs) (if (null got) bad (fx+ bad 1)))
     ((null got) (print (cat "missing digest for case " (str i))) (fx+ bad 1))
-    ((or (equal (car (car cs)) (s/trim (car got)))
-         (and (fx= (len (s/trim (car got))) 16) (s/starts-with (car (car cs)) (s/trim (car got)))))
-     (compare! (cdr cs) (cdr got) (fx+ i 1) bad))
+    ((and (fx= (len (car got)) 33) (equal (if env (car got) (sub (car got) 0 16)) (if env (car (car cs)) (sub (car (car cs)) 0 16))))
+     (compare! (cdr cs) (cdr got) env (fx+ i 1) bad))
     (t (print (cat "trace differs, case " (str i) ": " (cdr (car cs)) " got " (car got) " want " (car (car cs))))
-       (compare! (cdr cs) (cdr got) (fx+ i 1) (fx+ bad 1)))))
+       (compare! (cdr cs) (cdr got) env (fx+ i 1) (fx+ bad 1)))))
 
-;; Builds the harness with cc and flags, and returns the binary path.
-(def- build! ((cc str) (dir str) (name str) (src str) (flags (list str)) (ov (list str))) -> str (!io !exec)
-  (let* ((bin (sh/path-join dir name))
-         (r (sh/exec-cmd (append (append (list cc "-std=c11" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror") flags)
-                                 (append (list "-I." "-Iext/ml" src) (append ov (list "-rdynamic" "-pthread" "-ldl" "-lm" "-o" bin)))) "")))
-    (check! (cat "build " name ": " (at r 2)) (fx= (at r 0) 0))
+;; Runs argv and returns its output, or fails with what it was for.
+(def- must-run! ((what str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-cmd argv ""))) (check! (cat what ": " (at r 1) (at r 2)) (fx= (at r 0) 0)) (at r 1)))
+
+;; Compiler, tools and directories of a build. env tells whether the host compiler preserves errno and the FP flags.
+(struct Kit (alien str) (target str) (cc str) (readelf str) (objcopy str) (nm str) (dir str) (src str) (overlay (list str)) (env bool) (clang-cc bool))
+
+;; Whether word w of the overlay flags is for the compiler, and not an object to link.
+(def- compile-flag? ((w str)) -> bool (or (s/starts-with w "-D") (s/starts-with w "-I")))
+(def- overlay-part ((ws (list str)) (flags bool)) -> (list str)
+  (cond ((null ws) nil) ((eq (compile-flag? (car ws)) flags) (cons (car ws) (overlay-part (cdr ws) flags))) (t (overlay-part (cdr ws) flags))))
+
+;; Compiles the runtime with its allocations numbered by the driver, and returns the object.
+(def- compile-runtime! ((k Kit) (cc str) (name str) (flags (list str))) -> str (!io !exec)
+  (let ((obj (sh/path-join (kit-dir k) (cat name ".o"))))
+    (must-run! (cat "compile " name)
+      (append (list cc "-std=c11" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-D_GNU_SOURCE="
+                    "-Dmain=rt_daemon_main" "-Dmalloc=t_malloc" "-Dcalloc=t_calloc" "-I." "-Iext/ml")
+              (append flags (append (overlay-part (kit-overlay k) t) (list "-c" "ext/ml/alien_ml_rt.c" "-o" obj)))))
+    obj))
+
+;; Writes module plan_layout: the offsets of the structs that the driver reads, and FE_INVALID, FE_DIVBYZERO, FE_OVERFLOW,
+;; FE_UNDERFLOW and FE_INEXACT of the target.
+(def- write-layout! ((k Kit) (obj str)) -> bool (!io !fs !exec)
+  (write-file (sh/path-join (kit-dir k) "plan_layout.aln")
+    (layout/layout-module (kit-readelf k) obj
+      '("RtState" "RtSlot" "CudaApi" "CublasApi" "RtCudaScratch" "AlienArg" "RtKernel" "RtCgpBufDesc" "RtCompiledPlan" "RtPlanOp" "RtPlanKernelLaunch"
+        "RtCgPatch" "RtCudaGraph")
+      '("DT_F32" "DT_F64" "DT_BF16" "DT_F16" "DT_I32" "DT_I64" "DT_U8" "RT_PO_NFN")
+      (if (equal (kit-target k) "x86-64-linux") "(\"FE\" 1 4 8 16 32)" "(\"FE\" 1 2 4 8 16)")))
+  t)
+
+;; readelf's text for typedef struct { int a; int b; } T, where member b also has the attribute line extra.
+(def- dump-of ((extra str)) -> str
+  (cat " <1><1d>: Abbrev Number: 2 (DW_TAG_structure_type)\n    <1e>   DW_AT_byte_size   : 8\n"
+       " <2><26>: Abbrev Number: 3 (DW_TAG_member)\n    <27>   DW_AT_name        : a\n    <2c>   DW_AT_type        : <0x59>\n"
+       "    <30>   DW_AT_data_member_location: 0\n"
+       " <2><31>: Abbrev Number: 4 (DW_TAG_member)\n    <32>   DW_AT_name        : b\n    <37>   DW_AT_type        : <0x59>\n" extra
+       "    <3e>   DW_AT_data_member_location: 4\n <2><58>: Abbrev Number: 0\n"
+       " <1><59>: Abbrev Number: 5 (DW_TAG_base_type)\n    <5a>   DW_AT_byte_size   : 4\n    <5b>   DW_AT_encoding    : 5\t(signed)\n"
+       " <1><67>: Abbrev Number: 7 (DW_TAG_typedef)\n    <68>   DW_AT_name        : T\n    <6d>   DW_AT_type        : <0x1d>\n"))
+;; A member with any bit-field attribute is refused by name, although gcc gives it a byte offset in DWARF 4. Without one it has
+;; a row.
+(def- check-bit-fields! ((attrs (list str))) -> bool (!io !try)
+  (if (null attrs)
+    (check! "plain member has no row" (s/contains (layout/layout-text (dump-of "") '("T") nil "") "(\"T.b\" 4 4 t 0)"))
+    (let ((r (xa-try (lambda () -> str (layout/layout-text (dump-of (cat "    <3c>   DW_AT_" (car attrs) ": 3\n")) '("T") nil "")))))
+      (check! (cat "bit-field not refused: " (car attrs) ": " (str (at r 1)))
+        (and (not (eq (at r 0) 'ok)) (s/contains (str (at r 1)) "T.b is a bit-field")))
+      (check-bit-fields! (cdr attrs)))))
+
+;; Compiles file of the driver directory to an object with the machine code verified.
+(def- compile-alien! ((k Kit) (file str) (flags (list str))) -> str (!io !exec)
+  (let ((obj (sh/path-join (kit-dir k) (cat file ".o"))))
+    (must-run! (cat "compile " file)
+      (append (list (kit-alien k) "--target" (kit-target k) "-O2" "--verify-ir" "--file" (sh/path-join (kit-src k) file) "--out-obj" obj) flags))
+    obj))
+
+;; Objects of the driver. C has no signature symbols for the malloc and calloc that trace_hooks.als calls, so its references
+;; to them become weak.
+(def- driver-objects! ((k Kit)) -> (list str) (!io !exec)
+  (let ((hooks (compile-alien! k "trace_hooks.als" '("--allow-static-mut" "--allow-extern-leaf" "malloc:1,calloc:2"))))
+    (must-run! "weaken signatures" (list (kit-objcopy k) "--wildcard" "--weaken-symbol=xa_leafsig_*" hooks))
+    (list (compile-alien! k "plan_traces.aln" (list "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" (kit-dir k)))
+          hooks (compile-alien! k "cublas_wide.aln" '("--lib" "--freestanding")))))
+
+;; The names with the prefix ml_ in the nm output lines.
+(def- runtime-names ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let ((w (s/trim (car lines)))) (if (s/starts-with w "U ml_") (cons (sub w 2 (len w)) (runtime-names (cdr lines))) (runtime-names (cdr lines))))))
+;; A line "name ml_name" for each of them.
+(def- renames ((names (list str))) -> str
+  (if (null names) "" (cat (sub (car names) 3 (len (car names))) " " (car names) "\n" (renames (cdr names)))))
+
+;; Exports the runtime's functions that the driver calls and links the program.
+(def- link! ((k Kit) (cc str) (name str) (runtime str) (objs (list str)) (flags (list str))) -> str (!io !fs !exec)
+  (let* ((names (cons "ml_k_po_fn" (runtime-names (s/split-lines (must-run! "nm" (list (kit-nm k) "-u" (car objs)))))))
+         (map-file (sh/path-join (kit-dir k) "renames")) (list-file (sh/path-join (kit-dir k) "exports")) (bin (sh/path-join (kit-dir k) name)))
+    (write-file map-file (renames names))
+    (write-file list-file (string-join names "\n"))
+    ;; Two runs, because llvm-objcopy looks up the names to make global before it renames.
+    (must-run! "rename runtime functions" (list (kit-objcopy k) (cat "--redefine-syms=" map-file) runtime))
+    (must-run! "export runtime functions" (list (kit-objcopy k) (cat "--globalize-symbols=" list-file) runtime))
+    (must-run! (cat "link " name)
+      (append (cons cc (append flags (append objs (cons runtime (overlay-part (kit-overlay k) nil))))) (list "-rdynamic" "-pthread" "-ldl" "-lm" "-o" bin)))
     bin))
 
-;; Runs a harness binary over every case and checks the digests.
-(def- check-digests! ((bin str) (label str) (cs (list (pair str str)))) -> bool (!io !exec)
-  (let ((r (sh/exec-cmd (list bin "400") "")))
-    (check! (cat label " run failed: " (at r 2)) (fx= (at r 0) 0))
-    (check! (cat label " trace digests differ") (fx= (compare! cs (s/split-lines (s/trim (at r 1))) 0 0) 0))
+;; Runs a driver binary over every case and checks the digests.
+(def- check-digests! ((bin str) (cases str) (label str) (env bool) (cs (list (pair str str)))) -> bool (!io !exec)
+  (let ((lines (reverse (s/split-lines (s/trim (must-run! (cat label " run") (list bin cases "400")))))))
+    (check! (cat label " trace digests differ")
+      (and (fx= (compare! cs (reverse (cdr lines)) env 0 0) 0) (equal (car lines) (all-digest))))
     (print (cat "[OK] " label ": " (str (len cs)) " cases with their mutations match the C reference traces"))))
 
-;; Checks the traces under the host compiler, Clang trapping UBSan and Valgrind.
-(def- run-all! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((pdir (sh/realpath dir))
-         (cs (append (verb-cases) (append (plan-cases-a) (plan-cases-b))))
-         (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
-         (_ov (check! (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
-         (src (sh/path-join pdir "plan-traces.c"))
-         (_w (write-file src (cat (driver-src) "\n" (verb-src) "\n" (plan-src) "\n" (case-array cs) (checks-src) "\n" (main-src) "\n")))
-         (bin (build! cc pdir "plan-traces" src (list "-O2") (cdr ov)))
-         (clang (sh/which "clang"))
-         (vg (sh/which "valgrind")))
-    (check-digests! bin "host compiler" cs)
+;; Runs the cases with tagged device addresses.
+(def- check-tagged! ((bin str) (cases str)) -> bool (!io !exec)
+  (let ((lines (reverse (s/split-lines (s/trim (must-run! "tagged run" (list bin cases "400" "--tagged")))))))
+    (check! (cat "tagged traces differ: " (car lines)) (equal (car lines) (tagged-digest)))
+    (print "[OK] device addresses with the top byte 0xb4: all traces match the C reference")))
+
+;; The program under Clang's trapping UBSan. At -O0 Clang keeps the C calling convention of static functions.
+(def- check-ubsan! ((k Kit) (objs (list str)) (cases str) (cs (list (pair str str)))) -> bool (!io !fs !fs-ro !exec)
+  (let ((clang (sh/which "clang")) (flags '("-O0" "-fsanitize=undefined" "-fsanitize-trap=undefined")))
     (if (stringp clang)
-      (check-digests! (build! clang pdir "plan-traces-ubsan" src (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") (cdr ov))
-                      "Clang trapping UBSan" cs)
-      (print "[SKIP] Clang trapping UBSan plan traces: clang not found"))
+      (check-digests! (link! k clang "plan-traces-ubsan" (compile-runtime! k clang "runtime-ubsan" flags) objs flags) cases "Clang trapping UBSan" nil cs)
+      (print "[SKIP] Clang trapping UBSan plan traces: clang not found"))))
+
+;; Checks the traces under the host compiler, Clang trapping UBSan and Valgrind.
+(def- run-all! ((k Kit)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((cs (append (verb-cases) (append (plan-cases-a) (plan-cases-b)))) (cases (sh/path-join (kit-dir k) "cases"))
+         (runtime (compile-runtime! k (kit-cc k) "runtime" (if (kit-clang-cc k) '("-O0") '("-O2" "-fkeep-static-functions" "-fkeep-inline-functions"))))
+         (_l (write-layout! k runtime)) (objs (driver-objects! k)) (bin (link! k (kit-cc k) "plan-traces" runtime objs nil)) (vg (sh/which "valgrind")))
+    (write-file cases (string-join (case-texts cs) "\n"))
+    (check-digests! bin cases "host compiler" (kit-env k) cs)
+    (check-tagged! bin cases)
+    (check-ubsan! k objs cases cs)
     (if (stringp vg)
-      (let ((r (sh/exec-cmd (vgs/valgrind-argv vg dir
-                              (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" bin "12")) "")))
-        (check! (cat "Valgrind: " (at r 2)) (fx= (at r 0) 0))
+      (progn
+        (must-run! "Valgrind"
+          (vgs/valgrind-argv vg (kit-dir k)
+            (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" bin cases "12")))
         (print "[OK] Valgrind Memcheck: 0 errors, 0 leaks"))
       (print "[SKIP] Valgrind plan traces: valgrind not found"))
     t))
 
+;; Texts of the cases.
+(def- case-texts ((cs (list (pair str str)))) -> (list str) (if (null cs) nil (cons (cdr (car cs)) (case-texts (cdr cs)))))
+
+;; Tools and overlays for a build in dir.
+(def- make-tools! ((dir str) (target str) (cc str) (readelf str) (objcopy str) (nm str)) -> Kit (!io !fs !fs-ro !exec)
+  (let* ((pdir (sh/realpath dir)) (macros (must-run! "compiler macros" (list cc "-dM" "-E" "-include" "features.h" "-x" "c" "/dev/null")))
+         (clang (s/contains macros "__clang__")) (ov (rb/emit-ptx-overlays-into "." pdir "ptx")))
+    (check! (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok))
+    (make-kit (sh/getenv-or "ALIEN_BIN" "build/alien") target cc readelf objcopy nm pdir "tests/ml/ffi/cuda_leaves/w49_pure_drivers" (cdr ov)
+              (and (s/contains macros "__GLIBC__") (not clang)) clang)))
+
 ;; Entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
-    (if (null cc)
-      (progn (print "[SKIP] plan traces: C compiler not found") (print "M18_PLAN_TRACES_FS_SKIPPED") 0)
-      (let* ((dir (sh/mktemp-dir "m18_plan_traces_"))
+  (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))) (readelf (sh/which "readelf")) (objcopy (sh/which "objcopy")) (nm (sh/which "nm"))
+         (host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
+         (target (cond ((equal host "Linux x86_64") "x86-64-linux") ((equal host "Linux aarch64") "aarch64-linux") (t "")))
+         (skip (cond ((equal target "") (cat "no Linux build for " host)) ((null cc) "C compiler not found") ((null readelf) "readelf not found")
+                     ((or (null objcopy) (null nm)) "objcopy or nm not found") (t ""))))
+    (if (not (equal skip ""))
+      (progn (print (cat "[SKIP] plan traces: " skip)) (print "M18_PLAN_TRACES_FS_SKIPPED") 0)
+      (let* ((_b (check-bit-fields! '("bit_size  " "bit_offset" "data_bit_offset")))
+             (dir (sh/mktemp-dir "m18_plan_traces_"))
              (_d (check! "mktemp-dir failed" (stringp dir)))
-             (r (xa-try (lambda () -> bool (run-all! (str dir) (str cc))))))
+             (r (xa-try (lambda () -> bool (run-all! (make-tools! (str dir) target (str cc) (str readelf) (str objcopy) (str nm)))))))
         (sh/rm-rf (str dir))
         (if (eq (at r 0) 'ok)
           (progn (print "M18_PLAN_TRACES_FS_OK") 0)

@@ -1,0 +1,212 @@
+;;; CUDA and cuBLAS driver of the plan traces. Every call goes to the trace with its operands and then counts as one step, of
+;;; which one can fail. A kernel is a table entry with the parameter sizes that its PTX declares, and a launch reads each
+;;; parameter through the array of addresses, as the real driver does.
+
+(module cuda_leaves.w49_pure_drivers.recording_driver
+  (import cuda_leaves.w49_pure_drivers.trace_kit)
+  (import str :as s)
+  (export st cu install-driver! install-graph-driver! install-kernel! device-base)
+
+  (extern-c c-strstr "strstr" ((s c-ptr) (part c-str)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+
+  ;; The runtime's state and its CUDA driver table.
+  (def st () -> int !ffi (var rt))
+  (def cu () -> int !ffi (fld (st) "RtState.cu"))
+
+  ;; n raised to the device address range of this run, whose top byte is 0xb4 in a tagged run.
+  (def device-base ((n int)) -> int !ffi (+ (var tag) n))
+
+  ;; Traces s and counts the call.
+  (def- traced ((s str)) -> i64 !ffi (progn (lg s) (step!)))
+
+  ;; Stores a handle at p unless the call fails.
+  (def- hand-out! ((p int) (h int) (rc i64)) -> i64 !ffi (progn (if (fx= rc 0) (ffi-write-ptr p 0 h) nil) rc))
+
+  ;; ---- Modules and kernels ----
+
+  ;; Loads a module: remembers its PTX.
+  (def- on-load ((m int) (image int) (_n i64) (_opts int) (_vals int)) -> i64 !ffi
+    (var! ptx image)
+    (lg " load")
+    (ffi-write-ptr m 0 119)
+    (step!))
+  (def- on-unload ((_m int)) -> i64 !ffi (progn (lg " unload") 0))
+
+  ;; Handle of the table's kernel nm among entries i to n - 1, or 0.
+  (def- find-fn ((nm str) (i i64) (n i64)) -> int !ffi
+    (cond ((fx>= i n) 0) ((equal (text-at (fn-at i) 64) nm) (fn-at i)) (t (find-fn nm (fx+ i 1) n))))
+
+  ;; Bytes of a parameter declaration: the length of an array of bytes, or a word of 64 or 32 bits.
+  (def- param-size ((decl str)) -> i64
+    (let ((p (string-find decl ".param " 0)) (b (string-find decl "[" 0)))
+      (cond ((fx>= b 0) (s/parse-int-strict (sub decl (fx+ b 1) (string-find decl "]" b))))
+            ((equal (sub decl (fx+ p 9) (fx+ p 12)) "64 ") 8)
+            (t 4))))
+
+  ;; Stores the sizes of the parameters in decls, from parameter i on, and then their count.
+  (def- put-params! ((k int) (decls (list str)) (i i64)) -> int !ffi
+    (cond ((null decls) (ffi-write-i64 k 64 i) k)
+          ((not (s/contains (car decls) ".param ")) (put-params! k (cdr decls) i))
+          ((fx>= i 24) (fail! "a kernel has more than 24 parameters"))
+          (t (ffi-write-i64 k (fx+ 72 (fx* i 8)) (param-size (car decls))) (put-params! k (cdr decls) (fx+ i 1)))))
+
+  ;; Adds a kernel to the table with the parameters of decls and returns its handle.
+  (def- add-fn! ((nm str) (decls (list str))) -> int !ffi
+    (let* ((n (num kernels)) (k (fn-at n)))
+      (if (or (>= n (max-fns)) (fx> (len nm) 63)) (fail! (cat "no room for kernel " nm)) nil)
+      (var! kernels (+ n 1))
+      (ffi-write-bytes k 63 nm)
+      (put-params! k decls 0)))
+
+  ;; Parameter list of kernel nm in the loaded PTX, or nil when it has no such entry.
+  (def- entry-params ((nm str)) -> (? str) !ffi
+    (let ((p (c-strstr (var ptx) (cat ".entry " nm "("))))
+      (if (= p 0) nil (ffi-read-str p (- (c-strstr p ")") p)))))
+
+  ;; Finds a kernel. One that the module lacks still counts as a step and gives CUDA_ERROR_NOT_FOUND.
+  (def- on-function ((f int) (_m int) (name int)) -> i64 !ffi
+    (let* ((nm (text-at name 96)) (known (find-fn nm 0 (num kernels))))
+      (if (not (= known 0)) (hand-out! f known (step!))
+        (let ((params (entry-params nm)))
+          (if (null params) (progn (lg (cat " nofn(" nm ")")) (step!) 500)
+            (let ((k (add-fn! nm (s/split-str params ",")))) (hand-out! f k (step!))))))))
+
+  ;; Value of parameter i, read through the address that the launch passes for it. A larger one is only named.
+  (def- param-text ((k int) (ps int) (i i64)) -> str !ffi
+    (let ((size (ffi-read-u64 k (fx+ 72 (fx* i 8)))) (p (ffi-read-ptr ps (fx* i 8))))
+      (cond ((= size 8) (cat " " (hex (ffi-read-u64 p 0)))) ((= size 4) (cat " " (hex (ffi-read-u32 p 0))))
+            ((> size 8) (cat " blob" (str size))) (t (fail! "parameter of an odd size") ""))))
+  (def- param-texts ((k int) (ps int) (i i64) (n int) (acc (list str))) -> str !ffi
+    (if (>= i n) (string-join (reverse acc) "") (param-texts k ps (fx+ i 1) n (cons (param-text k ps i) acc))))
+
+  (def- on-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (stream int) (ps int) (extra int))
+    -> i64 !ffi
+    (if (or (not (fn-known? f)) (not (= extra 0))) (fail! "launch of an unknown handle") nil)
+    (if (fx= (num plain) 0) nil (ffi-write-i64 f 264 1))
+    (traced (cat " " (text-at f 64) "(" (str gx) "," (str gy) "," (str gz) "/" (str bx) "," (str by) "," (str bz) " sm="
+                 (str shared)
+                 " s=" (ptr-text stream) (param-texts f ps 0 (ffi-read-u64 f 64) nil) ")")))
+  (def- on-attribute ((value int) (_attr i64) (_f int)) -> i64 !ffi (progn (ffi-write-i32 value 0 0) 0))
+
+  ;; ---- Memory ----
+
+  (def- on-set8 ((d int) (x i64) (n int) (stream int)) -> i64 !ffi
+    (traced (cat " m8(" (hex d) "," (str (fxand x 255)) "," (str n) "," (ptr-text stream) ")")))
+  (def- on-set32 ((d int) (x i64) (n int) (stream int)) -> i64 !ffi
+    (traced (cat " m32(" (hex d) "," (str x) "," (str n) "," (ptr-text stream) ")")))
+  ;; Device blocks lie 256 MiB apart, far from any host address.
+  (def- on-alloc ((p int) (n int)) -> i64 !ffi
+    (var! allocs (+ (num allocs) 1))
+    (ffi-write-ptr p 0 (device-base (+ 87960930222080 (* 268435456 (num allocs)))))
+    (traced (cat " alloc(" (str n) ")")))
+  (def- on-free ((p int)) -> i64 !ffi (progn (lg (cat " free(" (hex p) ")")) 0))
+  ;; A download gives zeros. Uploads are compared byte for byte.
+  (def- on-download ((d int) (p int) (n int)) -> i64 !ffi
+    (lg (cat " d2h(" (hex p) "," (str n) ")"))
+    (fill d 0 n)
+    (step!))
+  (def- on-upload ((d int) (p int) (n int)) -> i64 !ffi
+    (traced (cat " h2d(" (hex d) "," (str n) "," (hex (fnv1a 14695981039346656037 p n)) ")")))
+  (def- on-copy ((d int) (p int) (n int) (_stream int)) -> i64 !ffi (traced (cat " d2d(" (hex d) "," (hex p) "," (str n) ")")))
+  (def- on-sync ((stream int)) -> i64 !ffi (traced (cat " sync(" (ptr-text stream) ")")))
+
+  ;; ---- Graphs and events ----
+
+  (def- on-begin ((stream int) (mode i64)) -> i64 !ffi (traced (cat " begin(" (ptr-text stream) "," (str mode) ")")))
+  (def- on-end ((stream int) (graph int)) -> i64 !ffi
+    (let ((rc (traced (cat " end(" (ptr-text stream) ")"))))
+      (if (fx= rc 0) (var! graphs (+ (num graphs) 1)) nil)
+      (ffi-write-ptr graph 0 (if (fx= rc 0) (+ 36864 (num graphs)) 0))
+      rc))
+  (def- on-capturing ((_stream int) (value int)) -> i64 !ffi (progn (ffi-write-i32 value 0 (g (cu) "CudaApi.is_capturing")) 0))
+  (def- on-capture-info ((_stream int) (value int) (_id int) (_graph int) (_deps int) (_n int)) -> i64 !ffi
+    (progn (lg " capinfo") (ffi-write-i32 value 0 0) 0))
+  (def- on-instantiate ((exec int) (graph int) (flags int)) -> i64 !ffi
+    (let ((rc (traced (cat " inst(" (ptr-text graph) "," (str flags) ")"))))
+      (ffi-write-ptr exec 0 (if (fx= rc 0) (+ 40960 (num graphs)) 0))
+      rc))
+  (def- on-graph-launch ((exec int) (stream int)) -> i64 !ffi
+    (traced (cat " glaunch(" (ptr-text exec) "," (ptr-text stream) ")")))
+  (def- on-exec-destroy ((exec int)) -> i64 !ffi (progn (lg (cat " xdestroy(" (ptr-text exec) ")")) 0))
+  (def- on-graph-destroy ((graph int)) -> i64 !ffi (progn (lg (cat " gdestroy(" (ptr-text graph) ")")) 0))
+  (def- on-event-create ((event int) (flags i64)) -> i64 !ffi
+    (progn (lg (cat " evc(" (str flags) ")")) (ffi-write-ptr event 0 17408) (step!)))
+  (def- on-event-record ((_event int) (_stream int)) -> i64 !ffi (traced " evr"))
+  (def- on-event-sync ((_event int)) -> i64 !ffi (traced " evs"))
+  (def- on-event-destroy ((_event int)) -> i64 !ffi (progn (lg " evd") 0))
+  (def- on-event-wait ((_stream int) (_event int) (_flags i64)) -> i64 !ffi (traced " evw"))
+
+  ;; ---- cuBLAS ----
+
+  (def- on-sgemm
+    ((_h int) (ta i64) (tb i64) (m i64) (n i64) (k i64) (alpha int) (a int) (lda i64) (b int) (ldb i64) (beta int) (c int)
+     (ldc i64))
+      -> i64 !ffi
+    (traced (cat " sgemm("
+                 (string-join (list (str ta) (str tb) (str m) (str n) (str k) (gfloat alpha) (ptr-text a) (str lda) (ptr-text b)
+                                              (str ldb) (gfloat beta) (ptr-text c) (str ldc)) ",") ")")))
+  (def- on-blas-stream ((_h int) (stream int)) -> i64 !ffi (traced (cat " cbstream(" (ptr-text stream) ")")))
+  (def- on-blas-workspace ((_h int) (p int) (n int)) -> i64 !ffi (traced (cat " cbws(" (ptr-text p) "," (str n) ")")))
+  (def- on-blas-math ((_h int) (mode i64)) -> i64 !ffi (traced (cat " cbmath(" (str mode) ")")))
+
+  ;; ---- Installation ----
+
+  ;; Named callback parameters for the kinds p pointer, i int, u unsigned and z size_t or 64-bit integer.
+  (def- params ((ks (list sym)) (names (list sym))) -> (list any)
+    (if (null ks) nil
+      (cons (list (car names) (cond ((eq (car ks) 'p) 'c-ptr) ((eq (car ks) 'i) 'i32) ((eq (car ks) 'u) 'u32) (t 'u64)))
+            (params (cdr ks) (cdr names)))))
+
+  ;; (hook "member" f kinds): puts a C function pointer to f in the CUDA table.
+  (defmacro hook (member f ks)
+    `(s! (cu) ,(cat "CudaApi." member) (ffi-callback ,f ,(params ks '(a b c d e f g h i j k l m n)) -> i32)))
+  ;; The same for the cuBLAS table b.
+  (defmacro blas-hook (b member f ks)
+    `(s! ,b ,(cat "CublasApi." member) (ffi-callback ,f ,(params ks '(a b c d e f g h i j k l m n)) -> i32)))
+
+  ;; Fills the CUDA table with the calls that the verbs need.
+  (def install-driver! () -> i64 !ffi
+    (s! (cu) "CudaApi.loaded" 1 "CudaApi.stream" 48)
+    (hook "cuModuleLoadDataEx" on-load (p p u p p)) (hook "cuModuleUnload" on-unload (p))
+    (hook "cuModuleGetFunction" on-function (p p p))
+    (hook "cuLaunchKernel" on-launch (p u u u u u u u p p p)) (hook "cuFuncGetAttribute" on-attribute (p i p))
+    (hook "cuMemsetD8Async" on-set8 (z u z p)) (hook "cuMemsetD32Async" on-set32 (z u z p))
+    (hook "cuMemAlloc_v2" on-alloc (p z)) (hook "cuMemFree_v2" on-free (z))
+    (hook "cuMemcpyDtoH_v2" on-download (p z z)) (hook "cuMemcpyHtoD_v2" on-upload (z p z))
+    (hook "cuMemcpyDtoDAsync_v2" on-copy (z z z p))
+    (hook "cuStreamSynchronize" on-sync (p))
+    0)
+
+  ;; Fills in the calls that only plans need, and a cuBLAS that is loaded when cuda is 1.
+  (def install-graph-driver! ((cuda i64)) -> i64 !ffi
+    (hook "cuStreamBeginCapture_v2" on-begin (p i)) (hook "cuStreamEndCapture" on-end (p p))
+    (hook "cuStreamIsCapturing" on-capturing (p p))
+    (hook "cuStreamGetCaptureInfo_v2" on-capture-info (p p p p p p)) (hook "cuGraphInstantiateWithFlags" on-instantiate (p p z))
+    (hook "cuGraphLaunch" on-graph-launch (p p)) (hook "cuGraphExecDestroy" on-exec-destroy (p))
+    (hook "cuGraphDestroy" on-graph-destroy (p))
+    (hook "cuEventCreate" on-event-create (p u)) (hook "cuEventRecord" on-event-record (p p))
+    (hook "cuEventSynchronize" on-event-sync (p))
+    (hook "cuEventDestroy_v2" on-event-destroy (p)) (hook "cuStreamWaitEvent" on-event-wait (p p u))
+    (let ((b (fld (st) "RtState.cublas")))
+      (fill b 0 (size-of "CublasApi"))
+      (s! b "CublasApi.loaded" cuda "CublasApi.handle" (block))
+      (blas-hook b "cublasSgemm_v2" on-sgemm (p i i i i i p p i p i p p i))
+      (blas-hook b "cublasSetStream_v2" on-blas-stream (p p))
+      (blas-hook b "cublasSetWorkspace_v2" on-blas-workspace (p p z)) (blas-hook b "cublasSetMathMode" on-blas-math (p i))
+      (s! b "CublasApi.cublasGemmEx" (c-dlsym 0 "wide_gemm_ex") "CublasApi.cublasGemmStridedBatchedEx"
+          (c-dlsym 0 "wide_batched_ex")
+            "CublasApi.cublasSgemmStridedBatched" (c-dlsym 0 "wide_sgemm_batched"))
+      0))
+
+  ;; Registers kernel 1 of the KERNEL_LAUNCH plans: five 64-bit parameters on CUDA, a C function on the CPU.
+  (def install-kernel! ((cuda i64)) -> i64 !ffi
+    (let ((k (elt (st) "RtState.kernels" 1)) (known (find-fn "user_kernel" 0 (num kernels))))
+      (fill k 0 (size-of "RtKernel"))
+      (s! k "RtKernel.in_use" 1 "RtKernel.id" 1 "RtKernel.is_ptx" cuda "RtKernel.cpu_nargs" -1 "RtKernel.ptx_nparams" 5
+            "RtKernel.cu_fn" (if (= known 0) (add-fn! "user_kernel" (list ".param .u64 a" ".param .u64 b" ".param .u64 c"
+                                                                          ".param .u64 d" ".param .u64 e"))
+                               known)
+            "RtKernel.cu_mod" 102 "RtKernel.static_smem_known" 1 "RtKernel.bx" 64 "RtKernel.by" 1 "RtKernel.bz" 1
+            "RtKernel.cpu_fn" (c-dlsym 0 "ck_kernel"))
+      0)))
