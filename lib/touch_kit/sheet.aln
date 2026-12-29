@@ -35,14 +35,14 @@
            (det (p/am-clamp-i64 detent (p/AM-SHEET-DETENT-LARGE) (p/AM-SHEET-DETENT-MEDIUM-AND-LARGE)))
            (pad (th/themetokens-space-md-q4 th))
            (hdr-st (th/kit-style -1 768 0 0 0 0 (p/AM-ALIGN-CENTER) (p/AM-JUSTIFY-BETWEEN)))
-           (close-btn (th/kit-vnode (p/AM-VIEW-BUTTON) (fx+ sid 1001)
-                        (th/kit-style 704 704 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
-                        (th/kit-pi (p/AM-PROP-BG-RGBA) (th/themetokens-chip th)
-                          (th/kit-pi (p/AM-PROP-FG-RGBA) (th/themetokens-fg th) nil))
-                        (th/kit-ps (p/AM-PROP-TEXT) "Close" nil)
-                        (if (fx= close-hid 0) nil (th/kit-eb (p/AM-EV-TAP) close-hid nil)) nil))
+           ;; Keys: root sid + 999, header row sid + 1000, close button sid + 1001, title sid + 1002.
+           (btn-st (th/kit-style 704 704 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START)))
+           (btn-bg (th/themetokens-chip th))
+           (btn-fg (th/themetokens-fg th))
+           (close-btn (mk-btn (fx+ sid 1001) btn-st btn-bg btn-fg nil "Close" close-hid))
+           (title-n (th/kit-text-title (fx+ sid 1002) th title))
            (hdr (th/kit-vnode (p/AM-VIEW-HSTACK) (fx+ sid 1000) hdr-st nil nil nil
-                  (list (th/kit-text-title (fx+ sid 1002) th title) close-btn)))
+                  (list title-n close-btn)))
            (rst (th/kit-style -1 -1 0 pad pad pad (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START)))
            (root (th/kit-vnode (p/AM-VIEW-VSTACK) (fx+ sid 999) rst
                    (th/kit-pi (p/AM-PROP-BG-RGBA) (th/themetokens-surface th)
@@ -57,32 +57,32 @@
     (kit-sheet-entry (nav/navpresententry-screen-id e) th (nav/navpresententry-title e)
                      (nav/navpresententry-sheet-detent e) close-hid body))
 
-  ;; Render up to 3 dialog action buttons into an ordered VNode list sharing one button Style.
-  (def- render-acts ((th th/ThemeTokens) (acts (list DialogAction)) (bst ui/Style) (rem i64)
-                     (acc (list ui/VNode))) -> (list ui/VNode)
-    (if (or (null acts) (fx<= rem 0)) (reverse acc)
-      (let* ((a (car acts)) (hid (dialogaction-tap-hid a))
-             (bg (cond ((dialogaction-destructive a) (th/themetokens-danger th))
-                       ((dialogaction-primary a) (th/themetokens-accent th)) (t (th/themetokens-chip th))))
-             (fg (cond ((dialogaction-destructive a) (th/themetokens-danger-fg th))
-                       ((dialogaction-primary a) (th/themetokens-accent-fg th)) (t (th/themetokens-fg th))))
-             (btn (th/kit-vnode (p/AM-VIEW-BUTTON) (dialogaction-key a) bst
-                    (th/kit-pi (p/AM-PROP-BG-RGBA) bg (th/kit-pi (p/AM-PROP-FG-RGBA) fg
-                      (th/kit-pi (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-sm-q4 th) nil)))
-                    (th/kit-ps (p/AM-PROP-TEXT) (dialogaction-label a) nil)
-                    (if (fx= hid 0) nil (th/kit-eb (p/AM-EV-TAP) hid nil)) nil)))
-        (render-acts th (cdr acts) bst (fx- rem 1) (cons btn acc)))))
+  ;; Build a button with fill bg and label color fg; tl holds later props and hid 0 means no tap binding.
+  (def- mk-btn ((key i64) (st ui/Style) (bg i64) (fg i64) (tl (list ui/PropI32)) (label str) (hid i64)) -> ui/VNode
+    (th/kit-vnode (p/AM-VIEW-BUTTON) key st
+      (cons (ui/make-propi32 (p/AM-PROP-BG-RGBA) bg) (cons (ui/make-propi32 (p/AM-PROP-FG-RGBA) fg) tl))
+      (list (ui/make-propstr (p/AM-PROP-TEXT) label)) (if (fx= hid 0) nil (list (ui/make-eventbind (p/AM-EV-TAP) hid))) nil))
+
+  ;; Render the first rem dialog actions in order; the buttons share one Style and one radius prop list.
+  (def- render-acts ((th th/ThemeTokens) (acts (list DialogAction)) (bst ui/Style) (rad (list ui/PropI32)) (rem i64))
+      -> (list ui/VNode)
+    (if (or (null acts) (fx<= rem 0)) nil
+      (let* ((a (car acts)) (dng (dialogaction-destructive a)) (pri (dialogaction-primary a))
+             (bg (cond (dng (th/themetokens-danger th)) (pri (th/themetokens-accent th)) (t (th/themetokens-chip th))))
+             (fg (cond (dng (th/themetokens-danger-fg th)) (pri (th/themetokens-accent-fg th)) (t (th/themetokens-fg th)))))
+        (cons (mk-btn (dialogaction-key a) bst bg fg rad (dialogaction-label a) (dialogaction-tap-hid a))
+              (render-acts th (cdr acts) bst rad (fx- rem 1))))))
 
   ;; Build an alert dialog PresentEntry (AM_PRES_ALERT) with 1..3 action buttons.
   (def kit-dialog-entry ((screen-id i64) (th th/ThemeTokens) (title str) (message str)
                          (actions (list DialogAction))) -> ui/PresentEntry
     (let* ((sid (if (k/present-id-valid? screen-id) screen-id 1))
            (eff-acts (if (null actions) (list (make-dialogaction (fx+ sid 2010) "OK" 0 t nil)) actions))
-           (pad (th/themetokens-space-md-q4 th))
+           (pad (th/themetokens-space-md-q4 th)) (rad (th/kit-pi (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-sm-q4 th) nil))
            (bst (th/kit-style -1 -1 704 0 128 224 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START)))
            (row-st (th/kit-style -1 -1 0 128 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-END)))
            (card-st (th/kit-style -1 -1 0 (th/themetokens-space-sm-q4 th) pad pad (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START)))
-           (row (th/kit-vnode (p/AM-VIEW-HSTACK) (fx+ sid 2003) row-st nil nil nil (render-acts th eff-acts bst 3 nil)))
+           (row (th/kit-vnode (p/AM-VIEW-HSTACK) (fx+ sid 2003) row-st nil nil nil (render-acts th eff-acts bst rad 3)))
            (root (th/kit-vnode (p/AM-VIEW-VSTACK) (fx+ sid 2000) card-st
                    (th/kit-pi (p/AM-PROP-BG-RGBA) (th/themetokens-card th)
                      (th/kit-pi (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-md-q4 th) nil))
@@ -117,9 +117,9 @@
   ;; Compute Mode B tick count ((D + 499) / 500) + 1 guaranteeing ideal visible duration >= D ms.
   (def toast-ticks-needed ((duration-ms i64)) -> i64 (fx+ (fx/ (fx+ (toast-duration-clamp duration-ms) 499) 500) 1))
 
-  ;; Emit a single AM_EFF_TIMER effect carrying decimal duration ms.
-  (def- mk-timer-eff ((ms i64)) -> ui/Effect (ui/make-effect 0 (p/AM-EFF-TIMER) (str ms)))
-
+  ;; One AM_EFF_TIMER effect with ms as decimal text; callers pass id 0, and the self-call keeps the code in one copy.
+  (def- timer-effs ((id i64) (ms i64)) -> (list ui/Effect) (if (fx< id 0) (timer-effs 0 ms)
+    (list (ui/make-effect id (p/AM-EFF-TIMER) (case ms (500 "500") (3000 "3000") (else (str ms)))))))
   ;; Initialize an empty ToastQueue in Mode A (0) or Mode B (1) with clamped fixed duration.
   (def toast-queue-init ((mode i64) (fixed-duration-ms i64)) -> ToastQueue
     (make-toastqueue nil 1 (if (fx= mode (TOAST-MODE-TICKER)) (TOAST-MODE-TICKER) (TOAST-MODE-SOLE))
@@ -127,48 +127,48 @@
 
   ;; Enqueue a toast (capped at 16 queued items), arming one Mode A timer or anchoring Mode B expire tick.
   (def toast-enqueue ((q ToastQueue) (msg str) (duration-ms i64) (tone i64) (cur-tick i64)) -> ToastUpdate
-    (let ((items (toastqueue-items q)))
-      (if (fx>= (len items) 16) (make-toastupdate q nil)
-        (let* ((mode (toastqueue-mode q)) (fixed-d (toastqueue-fixed-duration-ms q))
+    (let* ((items (toastqueue-items q)) (empty (null items)))
+      (if (and (not empty) (fx>= (len items) 16)) (make-toastupdate q nil)
+        (let* ((mode (toastqueue-mode q)) (fixed-d (toastqueue-fixed-duration-ms q)) (id (toastqueue-next-id q))
                (dur (if (fx= mode (TOAST-MODE-SOLE)) fixed-d (toast-duration-clamp duration-ms)))
-               (was-empty (null items))
-               (arm-a (and was-empty (fx= mode (TOAST-MODE-SOLE)) (not (toastqueue-timer-armed q))))
-               (exp1 (if (and was-empty (fx= mode (TOAST-MODE-TICKER)))
-                       (fx+ cur-tick (toast-ticks-needed dur)) (toastqueue-head-expire-tick q)))
-               (it (make-toastitem (toastqueue-next-id q) msg dur (p/am-clamp-i64 tone 0 2)))
-               (q1 (make-toastqueue (append items (list it)) (fx+ (toastqueue-next-id q) 1) mode fixed-d
-                                    (or (toastqueue-timer-armed q) arm-a) (toastqueue-stale-timers-pending q)
-                                    exp1 (toastqueue-last-caps-epoch q))))
-          (make-toastupdate q1 (if arm-a (list (mk-timer-eff dur)) nil))))))
+               (new (list (make-toastitem id msg dur (p/am-clamp-i64 tone 0 2))))
+               (armed (toastqueue-timer-armed q)))
+          (if empty
+            (let ((arm-a (and (fx= mode (TOAST-MODE-SOLE)) (not armed)))
+                  (exp1 (if (fx= mode (TOAST-MODE-TICKER)) (fx+ cur-tick (toast-ticks-needed dur)) (toastqueue-head-expire-tick q))))
+              (make-toastupdate (make-toastqueue new (fx+ id 1) mode fixed-d (or armed arm-a) (toastqueue-stale-timers-pending q)
+                                  exp1 (toastqueue-last-caps-epoch q)) (if arm-a (timer-effs 0 dur) nil)))
+            (make-toastupdate (make-toastqueue (append items new) (fx+ id 1) mode fixed-d armed (toastqueue-stale-timers-pending q)
+                                (toastqueue-head-expire-tick q) (toastqueue-last-caps-epoch q)) nil))))))
 
   ;; Dismiss the active head toast early, tracking the retired Mode A timer as stale.
   (def toast-dismiss-head ((q ToastQueue) (cur-tick i64)) -> ToastUpdate
-    (let ((items (toastqueue-items q)))
-      (if (null items) (make-toastupdate q nil)
-        (let* ((rest (cdr items)) (mode (toastqueue-mode q)) (fixed-d (toastqueue-fixed-duration-ms q))
-               (stale1 (if (and (fx= mode (TOAST-MODE-SOLE)) (toastqueue-timer-armed q))
-                         (fx+ (toastqueue-stale-timers-pending q) 1) (toastqueue-stale-timers-pending q)))
-               (arm-next (and (fx= mode (TOAST-MODE-SOLE)) (not (null rest))))
-               (exp1 (if (and (fx= mode (TOAST-MODE-TICKER)) (not (null rest)))
-                       (fx+ cur-tick (toast-ticks-needed (toastitem-duration-ms (car rest)))) 0))
-               (q1 (make-toastqueue rest (toastqueue-next-id q) mode fixed-d arm-next stale1 exp1
-                                    (toastqueue-last-caps-epoch q))))
-          (make-toastupdate q1 (if arm-next (list (mk-timer-eff fixed-d)) nil))))))
+    (let* ((items (toastqueue-items q)) (rest (cdr items)) (mode (toastqueue-mode q))
+           (fixed-d (toastqueue-fixed-duration-ms q)) (stale (toastqueue-stale-timers-pending q)))
+      (cond ((null items) (make-toastupdate q nil))
+            ((fx= mode (TOAST-MODE-SOLE))
+             (make-toastupdate (make-toastqueue rest (toastqueue-next-id q) mode fixed-d (not (null rest))
+                                 (if (toastqueue-timer-armed q) (fx+ stale 1) stale) 0 (toastqueue-last-caps-epoch q))
+                               (if (null rest) nil (timer-effs 0 fixed-d))))
+            (t (let ((exp1 (if (or (null rest) (not (fx= mode (TOAST-MODE-TICKER)))) 0
+                             (fx+ cur-tick (toast-ticks-needed (toastitem-duration-ms (car rest)))))))
+                 (make-toastupdate (make-toastqueue rest (toastqueue-next-id q) mode fixed-d nil stale exp1
+                                     (toastqueue-last-caps-epoch q)) nil))))))
 
   ;; Consume one Mode A AM_EV_TIMER: drain stale retired timers first, else pop head and arm next.
   (def toast-handle-timer ((q ToastQueue)) -> ToastUpdate
-    (let ((stale (toastqueue-stale-timers-pending q)) (items (toastqueue-items q))
-          (fixed-d (toastqueue-fixed-duration-ms q)) (ep (toastqueue-last-caps-epoch q)))
+    (let ((stale (toastqueue-stale-timers-pending q)) (items (toastqueue-items q)))
       (cond
         ((not (fx= (toastqueue-mode q) (TOAST-MODE-SOLE))) (make-toastupdate q nil))
         ((fx> stale 0)
-         (make-toastupdate (make-toastqueue items (toastqueue-next-id q) (TOAST-MODE-SOLE) fixed-d
-                             (toastqueue-timer-armed q) (fx- stale 1) (toastqueue-head-expire-tick q) ep) nil))
-        ((null items)
-         (make-toastupdate (make-toastqueue nil (toastqueue-next-id q) (TOAST-MODE-SOLE) fixed-d nil 0 0 ep) nil))
-        (t (let* ((rest (cdr items)) (arm-next (not (null rest))))
-             (make-toastupdate (make-toastqueue rest (toastqueue-next-id q) (TOAST-MODE-SOLE) fixed-d arm-next 0 0 ep)
-                               (if arm-next (list (mk-timer-eff fixed-d)) nil)))))))
+         (make-toastupdate (make-toastqueue items (toastqueue-next-id q) (TOAST-MODE-SOLE) (toastqueue-fixed-duration-ms q)
+                             (toastqueue-timer-armed q) (fx- stale 1) (toastqueue-head-expire-tick q)
+                             (toastqueue-last-caps-epoch q)) nil))
+        (t (let* ((rest (cdr items)) (arm-next (not (null rest)))
+                  (fixed-d (toastqueue-fixed-duration-ms q)))
+             (make-toastupdate (make-toastqueue rest (toastqueue-next-id q) (TOAST-MODE-SOLE) fixed-d arm-next 0 0
+                                 (toastqueue-last-caps-epoch q))
+                               (if arm-next (timer-effs 0 fixed-d) nil)))))))
 
   ;; Advance Mode B ToastQueue on a tk-ticker tick, expiring head once cur-tick >= head-expire-tick.
   (def toast-handle-tick ((q ToastQueue) (cur-tick i64)) -> ToastQueue
@@ -182,20 +182,20 @@
 
   ;; Epoch-keyed probe-first reload recovery: records boot epoch, re-arms exactly one timer on reload.
   (def toast-recover-after-reload ((q ToastQueue) (ev-epoch i64) (cur-tick i64)) -> ToastUpdate
-    (let ((last-ep (toastqueue-last-caps-epoch q)) (items (toastqueue-items q))
-          (mode (toastqueue-mode q)) (fixed-d (toastqueue-fixed-duration-ms q)))
-      (cond
-        ((fx<= ev-epoch 0) (make-toastupdate q nil))
-        ((fx= last-ep 0)
-         (make-toastupdate (make-toastqueue items (toastqueue-next-id q) mode fixed-d (toastqueue-timer-armed q)
-                             (toastqueue-stale-timers-pending q) (toastqueue-head-expire-tick q) ev-epoch) nil))
-        ((fx> ev-epoch last-ep)
-         (let* ((has-hd (not (null items))) (arm-a (and (fx= mode (TOAST-MODE-SOLE)) has-hd))
-                (exp1 (if (and (fx= mode (TOAST-MODE-TICKER)) has-hd)
-                        (fx+ cur-tick (toast-ticks-needed (toastitem-duration-ms (car items)))) 0)))
-           (make-toastupdate (make-toastqueue items (toastqueue-next-id q) mode fixed-d arm-a 0 exp1 ev-epoch)
-                             (if arm-a (list (mk-timer-eff fixed-d)) nil))))
-        (t (make-toastupdate q nil)))))
+    (let ((last-ep (toastqueue-last-caps-epoch q)))
+      (if (or (fx<= ev-epoch 0) (fx<= ev-epoch last-ep)) (make-toastupdate q nil)
+        (let ((items (toastqueue-items q))
+              (id (toastqueue-next-id q))
+              (mode (toastqueue-mode q))
+              (fixed-d (toastqueue-fixed-duration-ms q)))
+          (if (fx= last-ep 0)
+            (make-toastupdate (make-toastqueue items id mode fixed-d (toastqueue-timer-armed q)
+                                (toastqueue-stale-timers-pending q) (toastqueue-head-expire-tick q) ev-epoch) nil)
+            (let* ((live (not (null items))) (arm-a (and live (fx= mode (TOAST-MODE-SOLE))))
+                   (exp1 (if (and live (fx= mode (TOAST-MODE-TICKER)))
+                           (fx+ cur-tick (toast-ticks-needed (toastitem-duration-ms (car items)))) 0)))
+              (make-toastupdate (make-toastqueue items id mode fixed-d arm-a 0 exp1 ev-epoch)
+                                (if arm-a (timer-effs 0 fixed-d) nil))))))))
 
   ;; Initialize the shared 500 ms single-in-flight tk-ticker.
   (def tk-ticker-init () -> TkTicker (make-tkticker 0 nil 0 500))
@@ -203,22 +203,22 @@
   ;; Update active subscriber count and arm the single 500 ms timer iff subscribers > 0 and unarmed.
   (def tk-ticker-sync ((tk TkTicker) (subscribers i64)) -> TickerUpdate
     (let* ((subs (if (fx< subscribers 0) 0 subscribers))
-           (arm-now (and (fx> subs 0) (not (tkticker-armed tk)))))
-      (make-tickerupdate (make-tkticker (tkticker-tick-count tk) (or (tkticker-armed tk) arm-now)
-                                        subs (tkticker-period-ms tk))
-                         (if arm-now (list (mk-timer-eff (tkticker-period-ms tk))) nil))))
+           (armed (tkticker-armed tk)) (ms (tkticker-period-ms tk))
+           (arm-now (and (fx> subs 0) (not armed))))
+      (make-tickerupdate (make-tkticker (tkticker-tick-count tk) (or armed arm-now) subs ms)
+                         (if arm-now (timer-effs 0 ms) nil))))
 
   ;; Advance tk-ticker on AM_EV_TIMER and re-arm one 500 ms timer while any subscriber remains active.
   (def tk-ticker-on-timer ((tk TkTicker)) -> TickerUpdate
-    (let* ((subs (tkticker-subscribers tk)) (arm-next (fx> subs 0)))
-      (make-tickerupdate (make-tkticker (fx+ (tkticker-tick-count tk) 1) arm-next subs (tkticker-period-ms tk))
-                         (if arm-next (list (mk-timer-eff (tkticker-period-ms tk))) nil))))
+    (let* ((subs (tkticker-subscribers tk)) (arm-next (fx> subs 0)) (ms (tkticker-period-ms tk)))
+      (make-tickerupdate (make-tkticker (fx+ (tkticker-tick-count tk) 1) arm-next subs ms)
+                         (if arm-next (timer-effs 0 ms) nil))))
 
   ;; Re-arm the single 500 ms tk-ticker once after an AMDP v1 reload if subscribers are active.
   (def tk-ticker-recover-after-reload ((tk TkTicker)) -> TickerUpdate
-    (let* ((subs (tkticker-subscribers tk)) (arm-now (fx> subs 0)))
-      (make-tickerupdate (make-tkticker (tkticker-tick-count tk) arm-now subs (tkticker-period-ms tk))
-                         (if arm-now (list (mk-timer-eff (tkticker-period-ms tk))) nil))))
+    (let* ((subs (tkticker-subscribers tk)) (arm-now (fx> subs 0)) (ms (tkticker-period-ms tk)))
+      (make-tickerupdate (make-tkticker (tkticker-tick-count tk) arm-now subs ms)
+                         (if arm-now (timer-effs 0 ms) nil))))
 
   ;; Render the active head toast banner if present, or None when the queue is empty.
   (def kit-toast-banner ((key i64) (th th/ThemeTokens) (q ToastQueue) (dismiss-hid i64)) -> (res/Option ui/VNode)
