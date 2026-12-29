@@ -240,6 +240,32 @@
     (err e "OVERFLOW" "KV_POOL_ALLOC" (list "f32" "9223372036854775807" "2" "2" "2"))
     (err e "OVERFLOW" "KV_POOL_ALLOC" (list "f32" "1048576" "1024" "64" "1"))))
 
+;; Expects one exact error code and no tensor left behind, under a check name of its own.
+(def- err-as ((e Env) (what str) (code str) (verb str) (args (list str))) -> i64 !ffi
+  (let* ((before (live e)) (got (code-of (call e verb args))))
+    (check e (equal got code) (cat what ": want " code ", got " got))
+    (check e (fx= (live e) before) (cat what ": a tensor is left behind"))))
+
+;; Operands just outside what a verb may read or write.
+(def- test-bounds ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((pools (filled-pools e)) (k (car pools)) (v (cdr pools)) (small (ok e "KV_POOL_ALLOC" (list "f32" "2" "2" "2" "3")))
+         (before (cat (bytes-of e k) (bytes-of e v))) (lens (ints e "i32" (list 1))) (q (made e "f32" 24 6 1.0))
+         (attend (lambda ((vp str)) (list q k vp (ints e "i32" (list 3)) lens lens "1" "2" "2" "1" "1" "1")))
+         (bag (lambda ((n i64)) (list (made e "f32" 30 15 1.0) (ints e "i64" (list 0 4 2 2 1)) (ints e "i32" (list 0 2 2 5)) (made e "f32" 31 n 1.0)
+                                      "5" "3" "3" "0"))))
+    (err-as e "KV_POOL_APPLY refuses a copy from block -1" "BAD_ARGS" "KV_POOL_APPLY"
+            (list k v (ints e "i32" (list -1 1 1)) "1" "0" "0" "0" "0"))
+    (check e (equal before (cat (bytes-of e k) (bytes-of e v))) "a refused copy changes neither pool")
+    (err-as e "PAGED_ATTN refuses a V pool with fewer blocks than the K pool" "BAD_SHAPE" "PAGED_ATTN" (attend small))
+    ;; With one token to attend to, the weight is 1, so each head returns its first V row of block 3.
+    (let ((vs (values-of e v)))
+      (golden e "PAGED_ATTN over one token" (ok e "PAGED_ATTN" (attend v))
+              (list (nth 36 vs) (nth 37 vs) (nth 38 vs) (nth 42 vs) (nth 43 vs) (nth 44 vs)) 0.0))
+    ;; Worked out by hand: weights 0, -1, -2, -3, -4 and rows (4 3 2), (1 0 -1), (-2 -3 -4), (-8 -9 9), all over 7.
+    (golden e "EMBEDDING_BAG with one weight per value" (ok e "EMBEDDING_BAG" (bag 5))
+            (list (f64/ 8.0 49.0) (f64/ 9.0 49.0) (f64/ -9.0 49.0) 0.0 0.0 0.0 (f64/ 6.0 49.0) (f64/ 15.0 49.0) (f64/ 24.0 49.0)) 0.0000001)
+    (err-as e "EMBEDDING_BAG refuses weights one element short of the values" "BAD_ARG" "EMBEDDING_BAG" (bag 4))))
+
 ;; ---- Fused verbs ----
 
 ;; Rotary, linear, reduction and AdamW values, then their error codes.
@@ -1156,6 +1182,7 @@
     (test-paged e)
     (test-query-total e)
     (test-pool-errors e)
+    (test-bounds e)
     (print "[PASS] paged attention: KV_POOL_ALLOC, KV_POOL_APPLY, PAGED_ATTN")
     (test-fused e)
     (test-packs e)

@@ -80,7 +80,6 @@
   (extern-c cio-readdir "readdir" ((dir c-ptr)) -> c-ptr)
   (extern-c cio-closedir "closedir" ((dir c-ptr)) -> i32)
   (extern-c cio-statx "statx" ((fd i32) (name c-str) (flags i32) (mask u32) (out c-ptr)) -> i32)
-  (extern-c cio-renameat "renameat" ((od i32) (old c-str) (nd i32) (new c-str)) -> i32)
   (extern-c cio-unlinkat "unlinkat" ((fd i32) (name c-str) (flags i32)) -> i32)
   (extern-c cio-symlinkat "symlinkat" ((target c-str) (fd i32) (name c-str)) -> i32)
   (extern-c cio-fsync "fsync" ((fd i32)) -> i32)

@@ -533,9 +533,21 @@
 (def- rt-view ((x rt/TensorSlot) (off i64)) -> rt/TensorSlot
   (rt/make-tensorslot 0 (rt/DT-U8) 0 0 nil nil (fx+ (rt/tensorslot-host-ptr x) off) 0 nil nil))
 
+;; What each descriptor in names points to, without the one that listed the directory: it is closed by now.
+(def- fd-targets ((names (list str))) -> (list str) !fs-ro
+  (if (null names) nil
+    (let ((to (sys-readlink (cat "/proc/self/fd/" (car names)))) (rest (fd-targets (cdr names))))
+      (if (not (stringp to)) rest (cons (cat (car names) " " to) rest)))))
+
+;; Open descriptors of this process. An empty list would hide a leak, so it stops the test.
+(def- open-fds () -> (list str) !fs-ro
+  (let ((fds (fd-targets (sys-readdir "/proc/self/fd"))))
+    (check "/proc/self/fd can be read" (pairp fds))
+    fds))
+
 ;; FILE_READ inside a private directory.
-(def- test-file ((st rt/RtState) (dir str)) -> i64 (!ffi !fs)
-  (let* ((g (make-rig st (map))) (at (lambda (name rest) (cat "FILE_READ " dir "/" name " " rest))))
+(def- test-file ((st rt/RtState) (dir str)) -> i64 (!ffi !fs !fs-ro)
+  (let* ((g (make-rig st (map))) (fds (open-fds)) (at (lambda (name rest) (cat "FILE_READ " dir "/" name " " rest))))
     (write-file (cat dir "/data.bin") (cat "ABCD" (bytes-byte 0) (bytes-byte 0) (bytes-byte 192) (bytes-byte 63)))
     (write-file (cat dir "/.hidden") "x")
     (check "symlink fixtures" (and (fx= (t-symlink (cat dir "/data.bin") (cat dir "/link")) 0) (fx= (t-symlink dir (cat dir "/loop")) 0)))
@@ -555,7 +567,8 @@
                 0)
        (refuses g "IO_ERROR" (list (at "none.bin" "0 u8 1") (at "link" "0 u8 1") (at "none/data.bin" "0 u8 1") (at "loop/data.bin" "0 u8 1")
                                    (at "data.bin/x" "0 u8 1") (at "fifo" "0 u8 1")) 0)
-       (refuses g "OVERFLOW" (list (at "data.bin" "0 u8 68719476737") (at "data.bin" "0 f32 4611686018427387904")) 0))))
+       (refuses g "OVERFLOW" (list (at "data.bin" "0 u8 68719476737") (at "data.bin" "0 f32 4611686018427387904")) 0)
+       (check "FILE_READ closes every descriptor it opens, and no other" (equal (open-fds) fds)))))
 
 ;; ---- Refusals ----
 
@@ -598,6 +611,28 @@
              "ARGSORT @x 9223372036854775807 2 0 0" "BUCKETIZE @x @d 0" "BUCKETIZE @u @u 0" "UNIQUE_CONSECUTIVE @half") 0)
      (refuses g "ERR_OOM" (list "ALLOC f32 17179869185" "ALLOC u8 9223372036854775807" "ALLOC f64 1152921504606846976") 0)
      (refuses g "ALLOC_FAIL" (list "GEMV_ROWS @x @x 2147483648 2147483648 0") 0)))
+
+;; Runs a line that must fail with one code and leave no tensor behind, under a check name of its own.
+(def- refuses-as ((g Rig) (name str) (code str) (line str)) -> i64 !ffi
+  (let* ((before (live (rig-st g))) (r (run-line g line)))
+    (check (cat name ": a tensor is left behind") (fx= (live (rig-st g)) before))
+    (check (cat name ": wanted " code ", got " (if (eq (car r) 'ok) "a tensor" (rt/rterr-code (cdr r))))
+           (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)))))
+
+;; Operands one element short and a scalar that underflows, each next to a call that is just inside. The short tensors
+;; are slices, so that a missing check stays inside the memory around them.
+(def- test-bounds ((st rt/RtState)) -> i64 !ffi
+  (let* ((f32 (rt/DT-F32)) (i64t (rt/DT-I64)) (f16 (rt/DT-F16)) (g (add (make-rig st (map)) "x" f32 (list 10.0 40.0 30.0 20.0)))
+         (g (add g "o" f32 (list 0.0))) (g (add g "h" f16 (list 1.0 2.0 3.0 4.0))) (g (add g "at" i64t (list 7.0 7.0 7.0 7.0)))
+         (g (slice g "h3" "h" 0 f16 3)) (g (slice g "at3" "at" 0 i64t 3)))
+    (+ (refuses-as g "TOPK_F32 refuses indices one entry short of B*K" "ERR_INVALID_ARG" "TOPK_F32 @x 1 4 4 @at3")
+       (check-from "refused TOPK_F32 leaves the indices untouched" (slot st (map-get (rig-names g) "at")) 0 (copies 4 7.0 nil))
+       (gives g "TOPK_F32 @x 1 4 4 @at" f32 (list 1 4) (list 40.0 30.0 20.0 10.0))
+       (check-from "TOPK_F32 indices" (slot st (map-get (rig-names g) "at")) 0 (list 1.0 2.0 3.0 0.0))
+       (refuses-as g "BMM_EX refuses a second operand one element short" "SHAPE_MISMATCH" "BMM_EX @h @h3 1 2 2 2 f32")
+       (gives g "BMM_EX @h @h 1 2 2 2 f32" f32 (list 1 2 2) (list 7.0 10.0 15.0 22.0))
+       (refuses-as g "a hex scalar whose only digit is a letter must not underflow to 0" "ERR_PARSE" "EW_CHAIN @o 1 adds:0xap-200")
+       (gives g "EW_CHAIN @o 1 adds:0xap-4" f32 (list 1) (list 0.625)))))
 
 ;; Malformed quantization calls.
 (def- test-quant-errors ((g Rig)) -> i64 !ffi
@@ -777,7 +812,7 @@
   (let* ((st (rt/rt-state-new 1)) (n (suite st))) (rt/rt-state-destroy! st) n))
 
 ;; Every suite, with dir as private scratch space.
-(def- suites ((dir str)) -> i64 (!io !ffi !dyn !fs)
+(def- suites ((dir str)) -> i64 (!io !ffi !dyn !fs !fs-ro)
   (let* ((a (report "ALLOC, EW_CHAIN" (on-state test-elementwise)))
          (m (report "scalars with a decimal comma"
                     (in-comma-locale (list "en_DK.UTF-8" "en_DK.utf8" "de_DE.UTF-8" "de_DE.utf8" "fr_FR.UTF-8" "fr_FR.utf8"))))
@@ -791,10 +826,10 @@
          (g (recorded-rig st)) (i (report "recorded replies" (check-recorded g (recorded) 0)))
          (j (report "registry and direct dispatch" (test-dispatch g dir)))
          (g (error-rig g)) (before (live st)) (k (report "tensor refusals" (test-tensor-errors g)))
-         (l (report "quantization refusals" (test-quant-errors g))))
+         (l (report "quantization refusals" (test-quant-errors g))) (o (report "operand bounds" (on-state test-bounds))))
     (check "refused calls leave no tensor behind" (fx= (live st) before))
     (rt/rt-state-destroy! st)
-    (+ a b c d e f h leak i j k l m 1)))
+    (+ a b c d e f h leak i j k l m o 1)))
 
 (def main () -> i64 (!io !ffi !dyn !fs !fs-ro !exec !try)
   (let ((n (sh/with-temp-dir "compat-tq" suites)))
