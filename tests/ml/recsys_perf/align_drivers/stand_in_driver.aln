@@ -1,0 +1,60 @@
+;;; Checks what fake_libcuda.als refuses, so that a run on it means something: a call before cuInit, foreign handles and
+;;; addresses, an address that lost its tag, and every use of a context that is gone.
+;;;
+;;; Arguments: "tagged" or "plain", as STAND_IN_CUDA_TAGGED says, and a PTX file with its kernel.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.expect :as x)
+(import align_drivers.cuda_calls :as cu)
+
+;; Checks the top byte of a handle or an address: b4 exactly for tagged ones.
+(def- top! ((what str) (v int) (top str)) -> int !ffi
+  (x/same! (cat "top byte of " what) (/ v (* 16777216 4294967296)) (x/hx top))
+  v)
+
+;; Handles and addresses that nobody gave out. at is a block of 64 bytes, and m the only module.
+(def- refused! ((lib int) (g cu/Gpu) (m int) (at int)) -> bool !ffi
+  (let ((host (k/dirty 65 90)) (f (cu/Gpu-kernel g)) (untagged (mod at (* 16777216 4294967296))))
+    (x/want! ((cu/Out-status (cu/create lib 0)) 1)
+             ((cu/Out-status (cu/load-ptx lib (k/cstr "no kernel"))) 218)
+             ((cu/Out-status (cu/function-in lib f "main")) 400)
+             ((cu/Out-status (cu/function-in lib m "main")) 500)
+             ((cu/launch lib m 1 1 nil) 400)
+             ((cu/upload lib at host 65) 1) ((cu/upload lib (- at 1) host 1) 1) ((cu/upload lib host host 1) 1)
+             ((cu/download lib host (+ at 1) 64) 1) ((cu/download lib host at 64) 0)
+             ((k/filled? host 165 0 64) t) ((ffi-read-u8 host 64) 90)
+             ((cu/upload lib untagged host 1) (if (= untagged at) 0 1))
+             ((cu/destroy lib m) 201))))
+
+;; Every call after the end of context ctx.
+(def- gone! ((lib int) (g cu/Gpu) (at int)) -> bool !ffi
+  (let ((host (k/dirty 1 90)))
+    (x/want! ((cu/destroy lib (cu/Gpu-ctx g)) 0) ((cu/destroy lib (cu/Gpu-ctx g)) 201) ((cu/sync lib) 201)
+             ((cu/Out-status (cu/alloc lib 1)) 201) ((cu/upload lib at host 1) 201) ((cu/download lib host at 1) 201)
+             ((cu/launch lib (cu/Gpu-kernel g) 1 1 nil) 201) ((cu/Out-status (cu/load-ptx lib (k/cstr ".entry f("))) 201)
+             ((cu/Out-status (cu/device lib)) 3) ((cu/Out-status (cu/create lib 0)) 3))))
+
+;; One context, and a second one that must start from nothing.
+(def- check! ((tagged bool) (path str) (name str)) -> bool (!ffi !fs-ro)
+  (let* ((lib (cu/load! '("libcuda.so.1"))) (top (if tagged "b4" "00"))
+         (_early (x/same! "cuDeviceGet before cuInit" (cu/Out-status (cu/device lib)) 3))
+         (g (cu/open-gpu! '("libcuda.so.1") path name)) (at (top! "an address" (cu/alloc! g 64) top)))
+    (top! "a context" (cu/Gpu-ctx g) top)
+    (top! "a kernel" (cu/Gpu-kernel g) top)
+    (x/same! "first address" at (if tagged (+ (* (x/hx "b4000000") 4294967296) (x/hx "10000")) (x/hx "4000")))
+    ;; The module is the handle between the context and the kernel.
+    (refused! lib g (/ (+ (cu/Gpu-ctx g) (cu/Gpu-kernel g)) 2) at)
+    (gone! lib g at)
+    (let ((h (cu/open-gpu! '("libcuda.so.1") path name)))
+      (x/same! "address in a new context" (cu/alloc! h 64) at)
+      (k/chk! "a new block has no old bytes" (k/filled? (cu/download! h at 64 90) 165 0 64))
+      (cu/destroy lib (cu/Gpu-ctx h))
+      t)))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let ((av (sys-argv)))
+    (k/scope (check! (equal (nth 1 av) "tagged") (nth 2 av) (nth 3 av)))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print "PASS stand_in_driver")
+    0))

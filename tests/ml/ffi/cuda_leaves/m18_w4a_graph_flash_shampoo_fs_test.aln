@@ -1,8 +1,9 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_w4a_graph_flash_shampoo_fs_test.aln
 ;;; Direct Pure-Alien C-ABI, parity, adversarial edge-case, zero-UND nm -u,
-;;; required libalien_ml_rt.so hidden-symbol leak audit, and Clang trapping UBSan
-;;; host-integration suite for all 5 Wave 4A freestanding Typed Alien-S leaf modules:
+;;; required libalien_ml_rt.so hidden-symbol leak audit, and host-integration suite (the runtime built with
+;;; Clang trapping UBSan, driven by tests/ml/runtime_leaves/cuda_graph_drivers/shampoo_host_driver.aln)
+;;; for all 5 Wave 4A freestanding Typed Alien-S leaf modules:
 ;;;   - ext/ml/kernels/rt_core_mods/rt_cuda_graph_leaves.aln      (w4a_cg_*)
 ;;;   - ext/ml/kernels/rt_core_mods/rt_cuda_flash_attn_leaves.aln (w4a_fa_*)
 ;;;   - ext/ml/kernels/rt_core_mods/rt_cuda_shampoo_leaves.aln    (w4a_sh_*)
@@ -12,7 +13,9 @@
 (import fs_safe :as fs-safe)
 (import sh :as sh)
 (import str :as s)
+(import valgrind_support :as vgs)
 (import ml.runtime_build :as rb)
+(import pure_drivers.driver_build :only (host-target))
 (import ml_ffi_test_helpers :only (find-tool))
 (import ml_ffi_pure_helpers :only (syms->map))
 
@@ -321,83 +324,12 @@
       "  (print \"W4A_DIRECT_CABI_OK\") 0)")
     "\n"))
 
-;; C11 host parity + Clang trapping UBSan harness (65,536-entry exhaustive F16/BF16 codec parity + host APIs).
-(def- ubsan-host-src () -> str
-  (string-join
-    (list
-      "#define _GNU_SOURCE"
-      "#include <math.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#define main rt_daemon_main"
-      "#include \"ext/ml/alien_ml_rt.c\""
-      "#undef main"
-      "#include \"ext/ml/rt_cuda_shampoo.h\""
-      "static uint32_t ref_f16_to_f32(uint16_t h) {"
-      "  unsigned exp = (h >> 10) & 31u, frac = h & 1023u;"
-      "  if (!exp) { float v = ldexpf((h & 0x8000u) ? -(float)frac : (float)frac, -24); return rt_shampoo_f32_bits(v); }"
-      "  return ((uint32_t)(h & 0x8000u) << 16) | ((exp == 31u ? 255u : exp + 112u) << 23) | (frac << 13);"
-      "}"
-      "static uint16_t ref_narrow(uint32_t n, rt_shampoo_dtype_t dt) {"
-      "  uint32_t ab = n & 0x7fffffffu;"
-      "  if (dt == RT_SHAMPOO_BF16) { if (ab > 0x7f800000u) return 0x7fffu; return (uint16_t)((n + 0x7fffu + ((n >> 16) & 1u)) >> 16); }"
-      "  uint16_t sign = (uint16_t)((n >> 16) & 0x8000u);"
-      "  int exp = (int)(ab >> 23) - 127; uint32_t frac = n & 0x7fffffu;"
-      "  if (exp == 128 && frac) return 0x7fffu;"
-      "  if (exp > 15) return (uint16_t)(sign | 0x7c00u);"
-      "  if (exp < -25) return sign;"
-      "  if (exp < -14) { unsigned sh = (unsigned)(-exp - 1); uint32_t m = frac | 0x800000u;"
-      "    return (uint16_t)(sign | ((m + (1u << (sh - 1)) - 1u + ((m >> sh) & 1u)) >> sh)); }"
-      "  return (uint16_t)(sign | (((uint32_t)(exp + 15) << 10) + ((frac + 0xfffu + ((frac >> 13) & 1u)) >> 13)));"
-      "}"
-      "int main(void) {"
-      "  for (uint32_t h = 0; h <= 0xffffu; ++h) {"
-      "    uint16_t u = (uint16_t)h;"
-      "    uint32_t g16 = rt_shampoo_f32_bits(rt_shampoo_read(&u, 0, RT_SHAMPOO_F16));"
-      "    if (g16 != ref_f16_to_f32(u)) { fprintf(stderr, \"F16 mismatch h=%u got=%08x want=%08x\\n\", h, g16, ref_f16_to_f32(u)); return 1; }"
-      "    uint32_t gbf = rt_shampoo_f32_bits(rt_shampoo_read(&u, 0, RT_SHAMPOO_BF16));"
-      "    if (gbf != ((uint32_t)u << 16)) { fprintf(stderr, \"BF16 mismatch h=%u\\n\", h); return 2; }"
-      "    if (rt_shampoo_narrow(rt_shampoo_bits_f32(g16), RT_SHAMPOO_F16) != ref_narrow(g16, RT_SHAMPOO_F16)) return 3;"
-      "    if (rt_shampoo_narrow(rt_shampoo_bits_f32(gbf), RT_SHAMPOO_BF16) != ref_narrow(gbf, RT_SHAMPOO_BF16)) return 4;"
-      "  }"
-      "  static const uint32_t edges[] = { 0u, 0x80000000u, 0x33000000u, 0x33800000u, 0x387fffffu, 0x38800000u,"
-      "    0x477fefffu, 0x477ff000u, 0x7f7fffffu, 0x7f800000u, 0xff800000u, 0x7fc00001u, 0xffc00001u, 0x3f808000u, 0x3f818000u };"
-      "  for (size_t i = 0; i < sizeof(edges)/sizeof(edges[0]); ++i) {"
-      "    if (rt_shampoo_narrow(rt_shampoo_bits_f32(edges[i]), RT_SHAMPOO_F16) != ref_narrow(edges[i], RT_SHAMPOO_F16)) return 5;"
-      "    if (rt_shampoo_narrow(rt_shampoo_bits_f32(edges[i]), RT_SHAMPOO_BF16) != ref_narrow(edges[i], RT_SHAMPOO_BF16)) return 6;"
-      "  }"
-      "  float w[4] = {1.f, -2.f, 3.f, -4.f}, g[4] = {0.25f, -0.5f, 0.75f, -1.f}, m[4] = {0}, v[4] = {0};"
-      "  rt_adam_clippy_v3_options_t o = {{0.01f, 0.9f, 1.0f, 1e-8f, 0.01f, 1.0f, 0.1f, 0.01f, 1u}, RT_ADAM_CLIPPY_FLAG_TENSORWISE, 0u};"
-      "  if (rt_cpu_adam_clippy_v3_step(w, NULL, g, m, v, NULL, 4u, RT_SHAMPOO_F32, &o) != RT_SHAMPOO_OK) return 7;"
-      "  rt_cuda_shampoo_state_t *st = NULL;"
-      "  if (rt_shampoo_state_init(&st, NULL, 4u, 4u, 2u, 0u, 1u) != RT_SHAMPOO_OK || !st) return 8;"
-      "  float sw[16], sg[16]; for (int i = 0; i < 16; ++i) { sw[i] = (float)(i + 1) * 0.1f; sg[i] = (float)((i % 5) - 2) * 0.25f; }"
-      "  rt_shampoo_options_t so = {0.01f, 0.9f, 0.99f, 1e-6f, 0.01f, RT_SHAMPOO_ADAM, 0u};"
-      "  if (rt_cpu_shampoo_step(st, sw, sg, &so) != RT_SHAMPOO_OK) { rt_shampoo_state_destroy(st); return 9; }"
-      "  rt_shampoo_state_destroy(st);"
-      "  /* 100,000-op 120-unique-handle regression exercising REAL rt_cuda_flash_capture_slots from rt_cuda_flash_attn.h."
-      "   * With U=120 (< 128), removing the n >= 2 * flash_sorted_n guard compacts every op (~100K times, O(U log U)/op);"
-      "   * with the guard, capacity doubles once to 256 and compacts only once per 136 handles (~5,882 times, O(log U)). */"
-      "  RtState *fst = (RtState *)calloc(1, sizeof(*fst));"
-      "  if (!fst) return 10;"
-      "  fst->cu.is_capturing = true; fst->cu.capturing_gid = 1;"
-      "  RtCudaGraph *fcg = &fst->cgraphs[1];"
-      "  uint64_t compactions = 0, batch[8];"
-      "  char fec[32] = {0}, feb[128] = {0};"
-      "  for (uint64_t op = 0; op < 100000u; ++op) {"
-      "    for (int k = 0; k < 8; ++k) batch[k] = 1000u + ((op * 8u + (uint64_t)k) % 120u);"
-      "    size_t prev_n = fcg->n_flash_handles;"
-      "    if (!rt_cuda_flash_capture_slots(fst, batch, 8, fec, feb, sizeof(feb))) { free(fcg->flash_handles); free(fst); return 11; }"
-      "    if (fcg->n_flash_handles <= prev_n) compactions++;"
-      "  }"
-      "  int64_t final_u = w4a_fa_capture_compact((uint8_t *)fcg->flash_handles, (int64_t)(fcg->flash_handle_capacity * 8u), (int64_t)fcg->n_flash_handles);"
-      "  size_t final_cap = fcg->flash_handle_capacity;"
-      "  free(fcg->flash_handles); free(fst);"
-      "  if (final_cap > 256u || compactions > 7000u || final_u != 120) return 12;"
-      "  printf(\"W4A_UBSAN_PARITY_OK\\n\"); return 0; }"
-    )
-    "\n"))
+;; Runs argv under Memcheck when vg is there, which must find no error and no block that is left. tmp gets the suppression file.
+(def- exec-checked! ((vg (? str)) (tmp str) (argv (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-cmd (if (null vg) argv
+                 (vgs/valgrind-argv (str vg) tmp
+                   (append (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all") argv)))
+               ""))
 
 ;; Compiles and executes the Pure-Alien direct C-ABI driver against all 5 leaf .o files.
 (def- run-direct-cabi! ((tmp str) (cc str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
@@ -406,28 +338,35 @@
          (drv-o (sh/path-join tmp "w4a_direct_driver.o"))
          (drv-bin (sh/path-join tmp "w4a_direct_driver"))
          (_w (write-file drv-aln (cat (driver-preamble) "\n" (driver-graph-flash-src) "\n" (driver-shampoo-mx-cgp-src) "\n")))
-         (r1 (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) ""))
+         (r1 (sh/exec-cmd (list al "--target" (or (host-target) (error "m18_w4a: no Alien target for this host")) "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) ""))
          (_c1 (chk! (cat "compile direct C-ABI driver: " (at r1 1) (at r1 2)) (fx= (at r1 0) 0)))
          (r2 (sh/exec-cmd (append (list cc "-O2" drv-o) (append objs (list "-o" drv-bin "-lm"))) ""))
          (_c2 (chk! (cat "link direct C-ABI driver: " (at r2 2)) (fx= (at r2 0) 0)))
-         (r3 (sh/exec-cmd (list drv-bin) "")))
+         (r3 (exec-checked! nil tmp (list drv-bin)))
+         (ok? (lambda ((r (vec any))) -> bool (and (fx= (at r 0) 0) (s/contains (at r 1) "W4A_DIRECT_CABI_OK"))))
+         (vg (sh/which "valgrind")))
     (print (s/rstrip-nl (at r3 1)))
-    (chk! (cat "run direct C-ABI driver: " (at r3 2))
-          (and (fx= (at r3 0) 0) (s/contains (at r3 1) "W4A_DIRECT_CABI_OK")))))
+    (chk! (cat "run direct C-ABI driver: " (at r3 2)) (ok? r3))
+    (if (null vg) (print "[SKIP] Valgrind Memcheck: valgrind not found")
+      (let ((r4 (exec-checked! vg tmp (list drv-bin)))) (chk! (cat "Memcheck of direct C-ABI driver: " (at r4 1) (at r4 2)) (ok? r4))))
+    t))
 
-;; Verifies that compiling a PTX C11 TU (-DALIEN_ML_HAVE_GENERATED_PTX) without -DALIEN_ML_HAVE_W4A_LEAVES fails closed via #error.
-(def- assert-no-w4a-fails! ((cc str) (tmp str) (tag str) (src str) (needle str)) -> bool (!fs !exec)
-  (let* ((c-path (sh/path-join tmp (cat "neg_" tag ".c")))
-         (o-path (sh/path-join tmp (cat "neg_" tag ".o")))
-         (_w (write-file c-path src))
-         (r (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" "-Iext/ml/build"
+;; Compiler flags that include each of the headers hs.
+(def- includes ((hs (list str))) -> (list str) (if (null hs) nil (cons "-include" (cons (car hs) (includes (cdr hs))))))
+
+;; Verifies that compiling the C11 file src after the headers hdrs with PTX (-DALIEN_ML_HAVE_GENERATED_PTX), but without
+;; -DALIEN_ML_HAVE_W4A_LEAVES, fails closed via #error.
+(def- assert-no-w4a-fails! ((cc str) (tmp str) (tag str) (hdrs (list str)) (src str) (needle str)) -> bool !exec
+  (let* ((o-path (sh/path-join tmp (cat "neg_" tag ".o")))
+         (r (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" "-Iext/ml/build"
                                "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
                                "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
                                "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
                                "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
                                "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
                                "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W4D_LEAVES"
-                               "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES" "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES" "-c" c-path "-o" o-path) ""))
+                               "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES" "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES")
+                                 (append (includes hdrs) (list "-c" "-x" "c" src "-o" o-path))) ""))
          (diag (cat (at r 1) (at r 2))))
     (chk! (cat "expected #error on PTX build without -DALIEN_ML_HAVE_W4A_LEAVES for " tag ", got rc=" (str (at r 0)) " diag=" diag)
           (and (not (fx= (at r 0) 0))
@@ -447,31 +386,39 @@
                      (and (s/ends-with x ".o") (not (null (member (sh/basename x) skip-names)))))))
       (filter-non-w4a-flags (cdr xs) skip-names (if drop acc (cons x acc))))))
 
-;; Compiles and executes the Clang trapping UBSan host parity harness + fail-closed #error negative checks.
+;; Those of xs that are compiler flags, or the others, which are objects.
+(def- flags-of ((xs (list str)) (want bool)) -> (list str)
+  (cond ((null xs) nil)
+        ((eq (s/starts-with (car xs) "-") want) (cons (car xs) (flags-of (cdr xs) want)))
+        (t (flags-of (cdr xs) want))))
+
+;; Command that builds the runtime with cc and the flags extra, and runs shampoo_host_driver.aln with it. mode is run or memcheck.
+(def- host-driver-argv ((tmp str) (mode str) (cc str) (extra (list str)) (w2f (list str)) (objs (list str))) -> (list str) (!fs-ro !exec)
+  (append (list (find-tool "alien-run") "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir" "tests/ml/w31_pure_drivers"
+                "tests/ml/runtime_leaves/cuda_graph_drivers/run_driver.aln" tmp "shampoo_host_driver" mode mode cc)
+          (list "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" "-DALIEN_ML_HAVE_W4A_LEAVES") extra (flags-of w2f t)
+          (list "-Dmain=rt_daemon_main" "-include" "ext/ml/alien_ml_rt.c" "-include" "ext/ml/rt_cuda_shampoo.h" "--link")
+          (flags-of w2f nil) objs))
+
+;; Runs the host driver on the runtime with Clang's trapping UBSan and under Memcheck, and the fail-closed #error checks.
 (def- run-ubsan-and-neg! ((tmp str) (cc str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((clang (sh/which "clang"))
-         (uc (sh/path-join tmp "w4a_ubsan_host.c"))
-         (ub (sh/path-join tmp "w4a_ubsan_host"))
-         (_w (write-file uc (ubsan-host-src)))
          (san-cc (if (stringp clang) (str clang) cc))
-         (san-fl (if (stringp clang)
-                   (list "-fsanitize=undefined" "-fsanitize-trap=undefined")
-                   (list "-O1")))
+         (san-fl (if (stringp clang) (list "-fsanitize=undefined" "-fsanitize-trap=undefined") nil))
          (w2f (filter-non-w4a-flags (rb/w2-leaf-flags "." tmp) (obj-basenames objs nil) nil))
-         (r1 (sh/exec-cmd (append (list san-cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
-                                        "-I." "-Iext/ml" "-DALIEN_ML_HAVE_W4A_LEAVES")
-                                  (append san-fl (append w2f (append (list uc) (append objs (list "-o" ub "-pthread" "-ldl" "-lm")))))) ""))
-         (_c1 (chk! (cat "compile UBSan parity harness: " (at r1 2)) (fx= (at r1 0) 0)))
-         (r2 (sh/exec-cmd (list ub) ""))
-         (_c2 (chk! (cat "run UBSan parity harness: " (at r2 1) (at r2 2))
-                    (and (fx= (at r2 0) 0) (s/contains (at r2 1) "W4A_UBSAN_PARITY_OK")))))
+         (drive! (lambda ((mode str) (use-cc str) (extra (list str))) -> bool
+                   (let ((r (sh/exec-cmd (host-driver-argv tmp mode use-cc extra w2f objs) "")))
+                     (chk! (cat "shampoo_host_driver " mode ": " (at r 1) (at r 2))
+                           (and (fx= (at r 0) 0) (s/contains (at r 1) "PASS shampoo_host_driver")))))))
+    (drive! "run" san-cc san-fl)
+    (if (null (sh/which "valgrind")) (print "[SKIP] shampoo_host_driver Memcheck: valgrind not found") (drive! "memcheck" cc nil))
     ;; Negative check: omitting -DALIEN_ML_HAVE_W4A_LEAVES MUST fail closed with #error.
-    (assert-no-w4a-fails! cc tmp "shampoo" "#include \"ext/ml/rt_cuda_shampoo.h\"\n" "rt_cuda_shampoo.h")
-    (assert-no-w4a-fails! cc tmp "cgpatch" "#include \"ext/ml/rt_cuda_cg_patch.h\"\n" "rt_cuda_cg_patch.h")
-    (assert-no-w4a-fails! cc tmp "mxfp4" "#include \"ext/ml/rt_common.h\"\n#include \"ext/ml/rt_cuda_mxfp4.h\"\n" "rt_cuda_mxfp4.h")
-    (assert-no-w4a-fails! cc tmp "flash" "#include \"ext/ml/rt_common.h\"\n#include \"ext/ml/rt_cuda_flash_attn.h\"\n" "rt_cuda_flash_attn.h")
-    (assert-no-w4a-fails! cc tmp "graph" "#include \"ext/ml/rt_common.h\"\n#include \"ext/ml/rt_cuda_graph.h\"\n" "rt_cuda_graph.h")
-    (assert-no-w4a-fails! cc tmp "rt" "#include \"ext/ml/alien_ml_rt.c\"\n" "ALIEN_ML_HAVE_W4A_LEAVES")
+    (assert-no-w4a-fails! cc tmp "shampoo" (list "ext/ml/rt_cuda_shampoo.h") "/dev/null" "rt_cuda_shampoo.h")
+    (assert-no-w4a-fails! cc tmp "cgpatch" (list "ext/ml/rt_cuda_cg_patch.h") "/dev/null" "rt_cuda_cg_patch.h")
+    (assert-no-w4a-fails! cc tmp "mxfp4" (list "ext/ml/rt_common.h" "ext/ml/rt_cuda_mxfp4.h") "/dev/null" "rt_cuda_mxfp4.h")
+    (assert-no-w4a-fails! cc tmp "flash" (list "ext/ml/rt_common.h" "ext/ml/rt_cuda_flash_attn.h") "/dev/null" "rt_cuda_flash_attn.h")
+    (assert-no-w4a-fails! cc tmp "graph" (list "ext/ml/rt_common.h" "ext/ml/rt_cuda_graph.h") "/dev/null" "rt_cuda_graph.h")
+    (assert-no-w4a-fails! cc tmp "rt" nil "ext/ml/alien_ml_rt.c" "ALIEN_ML_HAVE_W4A_LEAVES")
     (print (cat "[PASS] " (if (stringp clang) "Clang trapping UBSan" "C11")
                 " exhaustive 65,536-entry F16/BF16 parity + AdamClippy V3/Shampoo + 6 fail-closed #error negative checks"))
     t))

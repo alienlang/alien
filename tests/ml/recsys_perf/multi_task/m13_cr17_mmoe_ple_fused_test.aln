@@ -5,6 +5,7 @@
 ;;;   * Fail-closed config / dtype / loss / T / E_s / E_t / arch / missing-kid / missing-ref checks.
 ;;;   * ptxas -v: all 25 forward + backward kernel variants have 0 stack, 0 spill, and 0 warnings
 ;;;     across sm_80 / sm_86 / sm_90 / sm_100 (native sm_90 emit for sm_90 and sm_100).
+;;;   * The alignment driver of Gate 2 makes the right calls on a stand-in for the CUDA library (../align_drivers/).
 ;;; Gate 2 (live CUDA; [SKIP] when CUDA unavailable unless ALIEN_ML_REQUIRE_CUDA=1):
 ;;;   * FP64 parity for MMoE (E_t=0) and PLE (E_s>=1, E_t>=1), BCE & MSE, f32/bf16/f16, odd and
 ;;;     aligned shapes, NaN and all--Inf gate logits (uniform 1/E_k fallback -> zero NaN weights).
@@ -20,6 +21,7 @@
 (import ml.cuda_mmoe_ple_fused :as ple)
 (import sh :as sh)
 (import str :as s)
+(import align_drivers.align_run :as al)
 (import ml_common_helpers :as mh)
 (import ml_recsys_perf_math_pure_helpers :only (rel-l2-f64))
 (import ml_recsys_perf_pure_helpers :only (f64-abs p-refs ref-dot))
@@ -734,88 +736,38 @@
     (check (cat "forced-scalar relu-bwd bit-eq " dts " D=" (str dd)) (mh/f32-eq-p vr1 vr2 0 (len vr1)))
     t))
 
-;; C source for the standalone CUDA driver probe testing unmodified misaligned Lgc_un and odd-byte 719 traps.
-(def- align-probe-c-src () -> str
-  (string-join
-    '("#include <dlfcn.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "typedef int CUresult; typedef int CUdevice; typedef void* CUcontext;"
-      "typedef void* CUmodule; typedef void* CUfunction; typedef uint64_t CUdeviceptr;"
-      "static char* read_all(const char* p){FILE* f=fopen(p,\"rb\");if(!f)return 0;"
-      "  fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);"
-      "  char* b=(char*)malloc((size_t)n+1);if(!b){fclose(f);return 0;}"
-      "  if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return 0;}"
-      "  b[n]=0;fclose(f);return b;}"
-      "int main(int argc,char** argv){"
-      "  if(argc<4)return 2;"
-      "  void* lib=dlopen(\"libcuda.so.1\",RTLD_LAZY);if(!lib)return 3;"
-      "  CUresult(*cuInit)(unsigned)=dlsym(lib,\"cuInit\");"
-      "  CUresult(*cuDeviceGet)(CUdevice*,int)=dlsym(lib,\"cuDeviceGet\");"
-      "  CUresult(*cuCtxCreate)(CUcontext*,unsigned,CUdevice)=dlsym(lib,\"cuCtxCreate_v2\");"
-      "  CUresult(*cuCtxDestroy)(CUcontext)=dlsym(lib,\"cuCtxDestroy_v2\");"
-      "  CUresult(*cuModuleLoadData)(CUmodule*,const void*)=dlsym(lib,\"cuModuleLoadData\");"
-      "  CUresult(*cuModuleGetFunction)(CUfunction*,CUmodule,const char*)=dlsym(lib,\"cuModuleGetFunction\");"
-      "  CUresult(*cuMemAlloc)(CUdeviceptr*,size_t)=dlsym(lib,\"cuMemAlloc_v2\");"
-      "  CUresult(*cuMemFree)(CUdeviceptr)=dlsym(lib,\"cuMemFree_v2\");"
-      "  CUresult(*cuMemcpyHtoD)(CUdeviceptr,const void*,size_t)=dlsym(lib,\"cuMemcpyHtoD_v2\");"
-      "  CUresult(*cuMemcpyDtoH)(void*,CUdeviceptr,size_t)=dlsym(lib,\"cuMemcpyDtoH_v2\");"
-      "  CUresult(*cuLaunchKernel)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)=dlsym(lib,\"cuLaunchKernel\");"
-      "  CUresult(*cuCtxSync)(void)=dlsym(lib,\"cuCtxSynchronize\");"
-      "  if(cuInit(0))return 4; CUdevice dev=0; if(cuDeviceGet(&dev,0))return 5;"
-      "  char* ptx=read_all(argv[1]); if(!ptx)return 6;"
-      "  const char* fn_nm=argv[2]; int esz=atoi(argv[3]);"
-      "  uint32_t B=4,D=16,T=2,Es=2,Et=1,Ek=3,Etot=4;"
-      "  uint64_t lgl=(uint64_t)B*T*Ek, leo=(uint64_t)B*Etot*D, ly=(uint64_t)T*B*D;"
-      "  CUcontext ctx=0; if(cuCtxCreate(&ctx,0,dev))return 7;"
-      "  CUmodule mod=0; CUfunction fn=0;"
-      "  if(cuModuleLoadData(&mod,ptx)||cuModuleGetFunction(&fn,mod,fn_nm))return 8;"
-      "  CUdeviceptr dgl=0,deo=0,dy1=0,dy2=0,dpr=0;"
-      "  if(cuMemAlloc(&dgl,lgl*esz+64)||cuMemAlloc(&deo,leo*esz+64)||cuMemAlloc(&dy1,ly*esz+64)||cuMemAlloc(&dy2,ly*esz+64)||cuMemAlloc(&dpr,lgl*4+64))return 9;"
-      "  uint8_t* hgl=(uint8_t*)calloc(lgl*esz+64,1); uint8_t* heo=(uint8_t*)calloc(leo*esz+64,1);"
-      "  for(size_t i=0;i<lgl;i++){if(esz==4){float v=0.1f*(float)(i%7)-0.3f;memcpy(hgl+i*4,&v,4);}else{uint16_t v=(uint16_t)(0x3C00+(i%5));memcpy(hgl+i*2,&v,2);}}"
-      "  for(size_t i=0;i<leo;i++){if(esz==4){float v=0.05f*(float)(i%11)-0.2f;memcpy(heo+i*4,&v,4);}else{uint16_t v=(uint16_t)(0x3C00+(i%7));memcpy(heo+i*2,&v,2);}}"
-      "  cuMemcpyHtoD(dgl,hgl,lgl*esz); cuMemcpyHtoD(deo,heo,leo*esz);"
-      "  uint64_t pgl=dgl, peo=deo, py=dy1, ppr=dpr;"
-      "  void* args1[13]={&pgl,&lgl,&peo,&leo,&py,&ly,&ppr,&lgl,&B,&D,&T,&Es,&Et};"
-      "  if(cuLaunchKernel(fn,B,1,1,256,1,1,0,0,args1,0)||cuCtxSync())return 10;"
-      "  uint8_t* o1=(uint8_t*)calloc(ly*esz,1); cuMemcpyDtoH(o1,dy1,ly*esz);"
-      "  uint64_t off=(uint64_t)esz; cuMemcpyHtoD(dgl+off,hgl,lgl*esz); cuMemcpyHtoD(deo+off,heo,leo*esz);"
-      "  pgl=dgl+off; peo=deo+off; py=dy2+off; ppr=dpr;"
-      "  void* args2[13]={&pgl,&lgl,&peo,&leo,&py,&ly,&ppr,&lgl,&B,&D,&T,&Es,&Et};"
-      "  if(cuLaunchKernel(fn,B,1,1,256,1,1,0,0,args2,0)||cuCtxSync())return 11;"
-      "  uint8_t* o2=(uint8_t*)calloc(ly*esz,1); cuMemcpyDtoH(o2,dy2+off,ly*esz);"
-      "  if(memcmp(o1,o2,ly*esz)!=0)return 12;"
-      "  pgl=dgl+1; peo=deo; py=dy1; ppr=dpr;"
-      "  void* args3[13]={&pgl,&lgl,&peo,&leo,&py,&ly,&ppr,&lgl,&B,&D,&T,&Es,&Et};"
-      "  CUresult r1=cuLaunchKernel(fn,B,1,1,256,1,1,0,0,args3,0);"
-      "  CUresult r2=r1?r1:cuCtxSync();"
-      "  cuCtxDestroy(ctx);"
-      "  if(r2!=719){fprintf(stderr,\"expected 719, got %d\\n\",r2);return 13;}"
-      "  return 0;}" "")
-    "\n"))
-
-;; Runs the standalone C driver probe in private temp dir (unmodified Lgc_un bit-eq + odd-byte 719 trap).
-(def- test-align-driver-probe! ((dir str)) -> bool (!io !fs !fs-ro !exec)
+;; Builds the alignment driver and writes both of its kernels into dir. Gives the driver, or nil without a C compiler to link it.
+(def- align-driver! ((dir str)) -> (? str) (!fs !fs-ro !exec)
   (let ((cc (sh/which "cc")))
-    (if (null cc)
-      (print "[SKIP] align driver probe: cc not found")
-      (let* ((cfile (sh/path-join dir "align_probe.c"))
-             (bin (sh/path-join dir "align_probe"))
-             (p32 (sh/path-join dir "gc_f32.ptx"))
-             (p16 (sh/path-join dir "gc_bf16.ptx"))
-             (_wc (write-file cfile (align-probe-c-src)))
-             (_w32 (write-file p32 (ple/mmoe-gate-combine-ptx 'f32)))
-             (_w16 (write-file p16 (ple/mmoe-gate-combine-ptx 'bf16)))
-             (rc (sh/exec-in-dir "." nil (list cc "-O2" cfile "-ldl" "-o" bin) "")))
-        (check (cat "compile align_probe: " (at rc 2)) (fx= (at rc 0) 0))
-        (let ((r32 (sh/exec-in-dir "." nil (list bin p32 (ple/mmoe-gate-combine-name 'f32) "4") ""))
-              (r16 (sh/exec-in-dir "." nil (list bin p16 (ple/mmoe-gate-combine-name 'bf16) "2") "")))
-          (check (cat "align_probe f32 (Lgc_un + odd-byte 719): " (at r32 2)) (fx= (at r32 0) 0))
-          (check (cat "align_probe bf16 (Lgc_un + odd-byte 719): " (at r16 2)) (fx= (at r16 0) 0))))))
-  t)
+    (write-file (sh/path-join dir "gc_f32.ptx") (ple/mmoe-gate-combine-ptx 'f32))
+    (write-file (sh/path-join dir "gc_bf16.ptx") (ple/mmoe-gate-combine-ptx 'bf16))
+    (if (null cc) nil (al/build-driver! cc dir "gate_combine_driver"))))
+
+;; Arguments of the alignment driver for dtype dt with esz bytes.
+(def- align-args ((dir str) (dt sym) (esz str)) -> (list str)
+  (list (sh/path-join dir (cat "gc_" (str dt) ".ptx")) (ple/mmoe-gate-combine-name dt) esz))
+
+;; Gate 1d: the alignment driver on a stand-in for the CUDA library. Each row has the digests of all calls that it makes with
+;; plain and with tagged handles, and faults of the stand-in that it must find.
+(def- gate1d-align-stand-in! ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((exe (align-driver! dir)) (a32 (align-args dir 'f32 "4")) (a16 (align-args dir 'bf16 "2"))
+        (faults '(("1" . "the scalar path gives the same bytes") ("2" . "at an odd address returned 0, want 719")
+                  ("3" . "at an odd address returned 700, want 719") ("4" . "the scalar path gives the same bytes") ("5" . "PASS"))))
+    (print (if (null exe) "[SKIP] Gate 1d: cc not found"
+             (al/check-stand-in! (str (sh/which "cc")) dir exe (nth 0 a32) (nth 1 a32)
+               (list (list a32 '("022a89ce34c26876" "45de9268a368e996") faults)
+                     (list a16 '("0c219500aad3ed7c" "72126a805398d62b") faults)))))
+    t))
+
+;; Runs the alignment driver on the GPU: the scalar path of the unmodified kernel gives the same bytes, and an odd address traps
+;; with status 719.
+(def- test-align-driver-probe! ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((exe (align-driver! dir)))
+    (if (null exe) (print "[SKIP] align driver probe: cc not found")
+      (let ((r32 (al/run-driver! exe nil (align-args dir 'f32 "4"))) (r16 (al/run-driver! exe nil (align-args dir 'bf16 "2"))))
+        (check (cat "align driver f32 (Lgc_un + odd-byte 719): " (str r32)) (null r32))
+        (check (cat "align driver bf16 (Lgc_un + odd-byte 719): " (str r16)) (null r16))))
+    t))
 
 ;; Runs the full Gate 2a FP64 parity suite across MMoE/PLE, hard shapes, f32/bf16/f16, BCE/MSE, NaN, scalar fallback.
 (def- test-parity-suite! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -1072,6 +1024,7 @@
                  (gate1a-caps!)
                  (gate1b-fail-closed!)
                  (gate1c-ptxas! dir)
+                 (gate1d-align-stand-in! dir)
                  (if (and (mh/cuda-masked-p)
                           (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
                    (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")

@@ -1,0 +1,53 @@
+;;; Runs the jagged HSTU attention kernel on raw device addresses. "fallback" compares a run at aligned addresses with one an
+;;; element further, which takes the scalar path and must give the same bytes. "trap" starts the input half an element
+;;; further, which must trap.
+;;;
+;;; Arguments: fallback or trap, a PTX file, its kernel, and the bytes of an element: 4 for f32, 2 for bf16.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.expect :as x)
+(import align_drivers.cuda_calls :as cu)
+
+;; One sequence of 20 tokens with one head of width 64. A token has Q, K, V and U.
+(def- tokens () -> i64 20)
+(def- inputs () -> i64 (fx* (tokens) 256))
+(def- outputs () -> i64 (fx* (tokens) 64))
+
+;; Q, K, V and U: 17 values from -0.4 to 0.4, as floats or cut to BF16.
+(def- input ((size i64)) -> int !ffi
+  (let ((p (k/buf (fx* size (inputs)))) (step (x/single 0.05)))
+    (k/times (i 0 (inputs))
+      (let ((v (f64* (f64 (fx- (fxmod i 17) 8)) step)))
+        (if (fx= size 4) (k/f32! p i v) (ffi-write-u16 p (fx* 2 i) (fxshr (f64->f32-bits v) 16)))))
+    p))
+
+;; Cells of the kernel arguments, the last two of which are the scale 1/8 of the products and 1/20 of the sum.
+(def- cells ((in int) (offsets int) (out int)) -> (list int) !ffi
+  (list (cu/word in) (cu/word (inputs)) (cu/word offsets) (cu/word 2) (cu/word out) (cu/word (outputs))
+        (cu/half 1) (cu/half (tokens)) (cu/half 1) (cu/half 64) (cu/half (tokens)) (cu/half 1)
+        (cu/float 0.125) (cu/float 0.05)))
+
+;; Uploads the input off bytes into its block and runs the kernel.
+(def- attend! ((g cu/Gpu) (in int) (offsets int) (out int) (size i64) (off i64)) -> bool !ffi
+  (cu/upload! g (+ in off) (input size) (fx* size (inputs)))
+  (cu/run! g (cat "at +" (str off) " bytes") 1 128 (cells (+ in off) offsets (+ out off))))
+
+;; One of both modes. As before, the context stays until the process ends.
+(def- check! ((g cu/Gpu) (mode str) (size i64)) -> bool !ffi
+  (let* ((bytes (fx* size (outputs))) (in (cu/alloc! g (fx+ (fx* size (inputs)) 64))) (offsets (cu/alloc! g 16))
+         (first (cu/alloc! g (fx+ bytes 64))) (second (cu/alloc! g (fx+ bytes 64))))
+    (cu/upload! g offsets (k/i32s (list 0 (tokens))) 8)
+    (if (equal mode "trap") (cu/trap! g (cat "launch at +" (str (fx/ size 2)) " bytes") 1 128 (cells (+ in (fx/ size 2)) offsets first))
+      (progn
+        (attend! g in offsets first size 0)
+        (attend! g in offsets second size size)
+        (k/chk! "the scalar path gives the same bytes"
+          (k/same-bytes? (cu/download! g first bytes 90) (cu/download! g (+ second size) bytes 165) bytes))))))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let ((av (sys-argv)))
+    (k/scope (check! (cu/open-gpu! '("libcuda.so.1" "libcuda.so") (nth 2 av) (nth 3 av)) (nth 1 av) (if (equal (nth 4 av) "4") 4 2)))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print "PASS hstu_attention_driver")
+    0))

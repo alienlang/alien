@@ -518,60 +518,93 @@
     (print "  [PASS] Gate 4: scale benchmark ran FP32/Q8_VNNI/Q4_G32/BF16 packed modes and B=1/B=4 batching")
     t))
 
+;; Runs argv, and returns its output unless it fails.
+(def- run-step! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (assert-true (cat what ": rc=" (str (at r 0)) " " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; Alien program name: what variable env names, the one of this tree, or the installed one.
+(def- alien-tool ((env str) (name str)) -> str (!fs-ro !exec)
+  (let* ((hint (sh/getenv-or env (cat "build/" name))) (exe (if (sh/exec-p hint) hint (sh/which name))))
+    (if (null exe) (error (cat "ASSERT FAILED: no " name)) (str exe))))
+
+;; The compiler's name for this host.
+(def- alien-target () -> str !exec
+  (let ((host (strx/trim (run-step! "uname" (list "uname" "-sm")))))
+    (cond ((equal host "Linux x86_64") "x86-64-linux")
+          ((equal host "Linux aarch64") "aarch64-linux")
+          ((equal host "Darwin x86_64") "x86-64-apple-darwin")
+          ((equal host "Darwin arm64") "aarch64-apple-darwin")
+          (t (error (cat "ASSERT FAILED: no Alien target for " host))))))
+
+;; Labels for the signature symbols among the lines of nm -u. Only an Alien-S file has such symbols, not a C function.
+(def- signature-labels ((lines (list str))) -> str
+  (cond ((null lines) "")
+        ((strx/contains (car lines) "xa_leafsig_")
+         (let ((sym (car (reverse (strx/split-ws (car lines)))))) (cat ".globl " sym "\n" sym ":\n" (signature-labels (cdr lines)))))
+        (t (signature-labels (cdr lines)))))
+
+;; Compiles leaf file name.als of the drivers, which may call the C functions imports. Gives the files to link.
+(def- leaf-files! ((tmpdir str) (name str) (imports str)) -> (list str) (!fs !fs-ro !exec)
+  (let ((obj (sh/path-join tmpdir (cat name ".o"))) (sigs (sh/path-join tmpdir (cat name ".sig.s"))) (target (alien-target)))
+    (run-step! (cat "compile " name)
+      (list (alien-tool "ALIEN_BIN" "alien") "--target" target "-O2" "--verify-ir" "--allow-static-mut" "--allow-extern-leaf" imports
+            "--file" (cat "tests/ml/runtime_leaves/cuda_graph_drivers/" name ".als") "--out-obj" obj))
+    (write-file sigs (cat ".text\n" (signature-labels (strx/split-lines (run-step! "nm" (list "nm" "-u" obj))))
+                          (if (strx/ends-with target "-darwin") "" ".section .note.GNU-stack,\"\",%progbits\n")))
+    (list obj sigs)))
+
+;; Command cc-cmd as one file, for a tool that takes the name of a compiler.
+(def- cc-file! ((tmpdir str) (cc-cmd (list str))) -> str (!fs !exec)
+  (if (null (cdr cc-cmd)) (car cc-cmd)
+    (let ((path (sh/path-join tmpdir "gap4-cc")))
+      (write-file path (cat "#!/bin/sh\nexec " (string-join (map sh-squote cc-cmd) " ") " \"$@\"\n"))
+      (run-step! "chmod gap4-cc" (list "chmod" "+x" path))
+      path)))
+
+;; Those of xs that are compiler flags, or the others, which are objects.
+(def- flags-of ((xs (list str)) (want bool)) -> (list str)
+  (cond ((null xs) nil)
+        ((eq (strx/starts-with (car xs) "-") want) (cons (car xs) (flags-of (cdr xs) want)))
+        (t (flags-of (cdr xs) want))))
+
+;; Runs pool_fp_driver.aln against rt_common.h: a warm pool of four threads takes over the rounding mode and MXCSR.
+(def- check-pool-fp! ((tmpdir str) (cc-cmd (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((w2h (assert-ok "build W2H common leaves for pool_fp_driver" (rb/emit-ptx-overlays-into "." tmpdir "common")))
+         (opt (let ((v (sh/getenv "GAP4_OPT"))) (if (and (stringp v) (fx> (len v) 0)) v "-O2")))
+         (link (append (flags-of w2h nil) (leaf-files! tmpdir "pool_fp_probe" "fegetround:0,c_rt_mxcsr_get:0")))
+         (flags (append (list "-std=c11" opt "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-I." "-include" "ext/ml/rt_common.h")
+                        (flags-of w2h t)))
+         (drive! (lambda ((mode str) (arch (list str))) -> str
+                   (run-step! (cat "pool_fp_driver " mode)
+                     (append (list (alien-tool "ALIEN_RUN" "alien-run") "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves"
+                                   "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/runtime_leaves/cuda_graph_drivers/run_driver.aln"
+                                   tmpdir "pool_fp_driver" mode mode (cc-file! tmpdir cc-cmd))
+                             arch flags (list "--link") link)))))
+    (drive! "run" (list "-march=native"))
+    ;; Valgrind has no AVX-512, and it cannot run what a compiler with flags of its own, such as a sanitizer, builds.
+    (cond ((null (sh/which "valgrind")) (print "  [SKIP] Gate 6 Memcheck: valgrind not found"))
+          ((pairp (cdr cc-cmd)) (print "  [SKIP] Gate 6 Memcheck: the C compiler has flags of its own"))
+          (t (drive! "memcheck" nil)))
+    t))
+
 ;; Verifies warm-pool FP control propagation (x87 rounding + MXCSR), exact +0.0f under FE_DOWNWARD,
 ;; and real-daemon FTZ+DAZ + unmasked FE_INVALID packed-vs-unpacked Q8_VNNI bit-identity on K=17.
 (def- gate-fp-env! ((tmpdir str) (rt-bin str) (vnni bool)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((cc-cmd (match (ch/resolve-cc-cmd "GAP4")
-                   ((ch/CcOk cmd) cmd)
-                   ((ch/CcMissing r)
-                    (let ((e1 (sh/getenv "GAP4_CC"))
-                          (e2 (sh/getenv "CC")))
-                      (if (or (and (stringp e1) (fx> (len e1) 0)) (and (stringp e2) (fx> (len e2) 0)))
-                        (error (cat "m14_gap4_cpu_bf16_prefill_test: explicit C compiler not found: " r))
-                        nil)))
-                   ((ch/CcErr msg) (error (cat "m14_gap4_cpu_bf16_prefill_test: " msg)))))
-         (src (sh/path-join tmpdir "fp_env_probe.c"))
-         (bin (sh/path-join tmpdir "fp_env_probe"))
-         (code
-           (cat
-             "#include \"ext/ml/rt_common.h\"\n"
-             "static int g_rm[RT_POOL_MAX_THREADS];\n"
-             "static uint32_t g_mx[RT_POOL_MAX_THREADS];\n"
-             "static void probe_fp(void *ctx, int tid, int nt) {\n"
-             "    (void)ctx; (void)nt;\n"
-             "    g_rm[tid] = fegetround(); g_mx[tid] = rt_mxcsr_get();\n"
-             "}\n"
-             "int main(void) {\n"
-             "    setenv(\"ALIEN_ML_THREADS\", \"4\", 1);\n"
-             "    RtPool p; memset(&p, 0, sizeof(p)); rt_pool_init(&p);\n"
-             "    if (p.nthreads < 4) return 10;\n"
-             "    fesetround(FE_TONEAREST); rt_pool_run(&p, 4, probe_fp, NULL);\n"
-             "    for (int i = 0; i < 4; ++i) if (g_rm[i] != FE_TONEAREST) return 1;\n"
-             "    fesetround(FE_DOWNWARD);\n"
-             "#if defined(__x86_64__)\n"
-             "    uint32_t orig_mx = rt_mxcsr_get();\n"
-             "    rt_mxcsr_set(orig_mx | 0x8040u);\n"
-             "#endif\n"
-             "    uint32_t want_mx = rt_mxcsr_get();\n"
-             "    rt_pool_run(&p, 4, probe_fp, NULL);\n"
-             "    for (int i = 0; i < 4; ++i) if (g_rm[i] != FE_DOWNWARD || g_mx[i] != want_mx) return 2;\n"
-             "#if defined(__x86_64__)\n"
-             "    rt_mxcsr_set(orig_mx);\n"
-             "#endif\n"
-             "    fesetround(FE_TONEAREST); rt_pool_destroy(&p);\n"
-             "    return 0;\n"
-             "}\n")))
-    (if (null cc-cmd) (progn (print "  [SKIP] Gate 6: no C compiler found") t)
-      (let* ((w2h (assert-ok "build W2H common leaves for fp_env_probe" (rb/emit-ptx-overlays-into "." tmpdir "common")))
-             (opt (let ((v (sh/getenv "GAP4_OPT"))) (if (and (stringp v) (fx> (len v) 0)) v "-O2")))
-             (_w (write-file src code))
-             (cb (sh/exec-cmd (append cc-cmd
-                                      (append (list "-std=c11" opt "-march=native" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
-                                                    "-I." src)
-                                              (append w2h (list "-o" bin "-pthread" "-lm")))) ""))
-             (_ok1 (assert-true (cat "compile fp_env_probe: " (at cb 2)) (fx= (at cb 0) 0)))
-             (rr (sh/exec-cmd (list bin) ""))
-             (_ok2 (assert-true (cat "run fp_env_probe rc=" (str (at rr 0)) " " (at rr 2)) (fx= (at rr 0) 0)))
+  (let ((cc-cmd (match (ch/resolve-cc-cmd "GAP4")
+                  ((ch/CcOk cmd) cmd)
+                  ((ch/CcMissing r)
+                   (let ((e1 (sh/getenv "GAP4_CC"))
+                         (e2 (sh/getenv "CC")))
+                     (if (or (and (stringp e1) (fx> (len e1) 0)) (and (stringp e2) (fx> (len e2) 0)))
+                       (error (cat "m14_gap4_cpu_bf16_prefill_test: explicit C compiler not found: " r))
+                       nil)))
+                  ((ch/CcErr msg) (error (cat "m14_gap4_cpu_bf16_prefill_test: " msg))))))
+    ;; Typed Alien-S has no x86-64 macOS target, and no table of leaf addresses, which pool_fp_probe.als needs, on ARM64 macOS.
+    (if (or (null cc-cmd) (strx/ends-with (alien-target) "-darwin"))
+      (progn (print (if (null cc-cmd) "  [SKIP] Gate 6: no C compiler found" "  [SKIP] Gate 6: pool_fp_probe.als needs Linux")) t)
+      (let* ((_p (check-pool-fp! tmpdir cc-cmd))
              (ran-daemon (if vnni (gate-fp-daemon! tmpdir cc-cmd rt-bin)
                            (progn (print "  [SKIP] Gate 6 daemon: AVX-512 VNNI unavailable") nil))))
         (print (if ran-daemon
@@ -590,8 +623,8 @@
 (def- sh-squote ((p str)) -> str
   (cat "'" (strx/replace-all p "'" "'\\''") "'"))
 
-;; Runs the real daemon with FE_DOWNWARD + FTZ+DAZ + unmasked FE_INVALID via a tiny LD_PRELOAD shim,
-;; proves the constructor took effect (add(1,-1)==-0.0f, add(FLT_TRUE_MIN,0)==0.0f, sqrt(-1) traps),
+;; Runs the real daemon with FE_DOWNWARD + FTZ+DAZ + unmasked FE_INVALID, which fp_env_preload.als sets as a preloaded library,
+;; proves the initializer took effect (add(1,-1)==-0.0f, add(FLT_TRUE_MIN,0)==0.0f, sqrt(-1) traps),
 ;; and asserts bit-identical packed vs unpacked Q8_VNNI on M=1 N=20 K=17 (all FLT_MIN & active 0.0f)
 ;; and exact +0.0f on zero-dot under FE_DOWNWARD. Fails closed on build/start/parity errors on Linux x86-64.
 (def- gate-fp-daemon! ((tmpdir str) (cc-cmd (list str)) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -613,30 +646,19 @@
       ((not ldd-ok) (progn (print "  [SKIP] Gate 6 daemon: ldd failed or static rt-bin") nil))
       (has-san (progn (print "  [SKIP] Gate 6 daemon: sanitizer-instrumented rt-bin incompatible with constructor preload") nil))
       (t
-      (let* ((psrc (sh/path-join tmpdir "fp_preload.c"))
-             (pso (sh/path-join tmpdir "fp_preload.so"))
+      (let* ((pso (sh/path-join tmpdir "fp_env_preload.so"))
              (wrap (sh/path-join tmpdir "rt_fp_wrap"))
-             (pcode
-               (cat
-                 "#define _GNU_SOURCE\n"
-                 "#include <fenv.h>\n"
-                 "#include <stdint.h>\n"
-                 "__attribute__((constructor)) static void set_fp_env(void) {\n"
-                 "    (void)fesetround(FE_DOWNWARD);\n"
-                 "    uint32_t m = 0; __asm__ volatile(\"stmxcsr %0\" : \"=m\"(m));\n"
-                 "    m = (m | 0x8040u) & ~0x80u; /* FTZ + DAZ + unmask FE_INVALID */\n"
-                 "    __asm__ volatile(\"ldmxcsr %0\" :: \"m\"(m));\n"
-                 "}\n"))
-             (_w1 (write-file psrc pcode))
-             (cb (sh/exec-cmd (append cc-cmd (list "-std=c11" "-O2" "-shared" "-fPIC" psrc "-o" pso "-lm")) ""))
-             (_okc (assert-true (cat "compile fp_preload.so: " (at cb 2)) (fx= (at cb 0) 0)))
+             (_so (run-step! "link fp_env_preload.so"
+                    (append cc-cmd (list "-O2" "-shared" "-Wl,-init,fp_env_preload")
+                            (leaf-files! tmpdir "fp_env_preload" "fesetround:1,fegetenv:2:gpr:0:b1,fesetenv:2:gpr:0:b1")
+                            (list "-o" pso "-lm"))))
              (_w2 (write-file wrap (cat "#!/bin/sh\nALIEN_ML_QGEMM_IMPL=avx512 LD_PRELOAD=" (sh-squote pso) " exec " (sh-squote rt-bin) " \"$@\"\n")))
              (ch (sh/exec-cmd (list chmod-b "+x" wrap) ""))
              (_okm (assert-true (cat "chmod rt_fp_wrap: " (at ch 2)) (fx= (at ch 0) 0)))
              (s (assert-ok "start fp-preload daemon" (rt/rt-start wrap "cpu")))
              (res (xa-try
                     (lambda ()
-                      ;; Live proof that LD_PRELOAD constructor set FE_DOWNWARD, DAZ, and FTZ independently inside daemon:
+                      ;; Live proof that the preloaded initializer set FE_DOWNWARD, DAZ, and FTZ independently inside daemon:
                       ;; 1 + (-1) == -0.0f proves FE_DOWNWARD; FLT_TRUE_MIN * 2^23 == +0.0f proves DAZ; FLT_MIN * 0.5 == +0.0f proves FTZ.
                       (let* ((hp1 (assert-ok "up +1" (rt/rt-upload-f32 s (f32-vec-make 1 1.0))))
                              (hm1 (assert-ok "up -1" (rt/rt-upload-f32 s (f32-vec-make 1 -1.0))))

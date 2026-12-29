@@ -1,0 +1,101 @@
+;;; The CUDA driver functions that the drivers in this directory call, found by name in libcuda.so.1. Handles, addresses and
+;;; sizes are unsigned 64-bit words, so an address with a tag in its top byte keeps all its bits.
+
+(module align_drivers.cuda_calls
+  (import w18_pure_drivers.driver_kit :as k)
+  (export Gpu Gpu-lib Gpu-ctx Gpu-kernel load! init device create destroy sync load-ptx function-in alloc upload download launch
+          Out Out-status Out-value ok! handed! open-gpu! alloc! upload! download! run! trap! word half float)
+
+  (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+
+  ;; What a call that hands something out gave: its status and the word it stored.
+  (struct Out (status i64) (value int))
+  ;; An open library with a context on device 0 and the kernel of one PTX file.
+  (struct Gpu (lib int) (ctx int) (kernel int))
+
+  ;; ---- One function for each driver call, which returns its status ----
+
+  ;; Address of driver function name.
+  (def- entry ((lib int) (name str)) -> int !ffi
+    (let ((p (c-dlsym lib name))) (k/chk! (cat "libcuda has " name) (not (= p 0))) p))
+
+  ;; What a cell of 8 bytes holds before a call writes to it.
+  (def- unwritten () -> int !ffi (k/scope (ffi-read-u64 (k/dirty 8 90) 0)))
+
+  ;; Calls f with a cell for n bytes that no call has written yet.
+  (def- out ((n i64) (f (fn (int) i64 !ffi))) -> Out !ffi
+    (k/scope
+      (let* ((cell (k/dirty n 90)) (rc (f cell))) (make-Out rc (if (fx= n 4) (ffi-read-u32 cell 0) (ffi-read-u64 cell 0))))))
+
+  (def init ((lib int)) -> i64 !ffi (call-c-fn (c-fn (u32) -> i32) (entry lib "cuInit") 0))
+  (def device ((lib int)) -> Out !ffi
+    (out 4 (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr i32) -> i32) (entry lib "cuDeviceGet") p 0))))
+  (def create ((lib int) (dev i64)) -> Out !ffi
+    (out 8 (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr u32 i32) -> i32) (entry lib "cuCtxCreate_v2") p 0 dev))))
+  (def destroy ((lib int) (ctx int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (entry lib "cuCtxDestroy_v2") ctx))
+  (def sync ((lib int)) -> i64 !ffi (call-c-fn (c-fn () -> i32) (entry lib "cuCtxSynchronize")))
+  (def load-ptx ((lib int) (text int)) -> Out !ffi
+    (out 8 (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (entry lib "cuModuleLoadData") p text))))
+  (def function-in ((lib int) (m int) (name str)) -> Out !ffi
+    (out 8 (lambda ((p int)) -> i64
+             (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (entry lib "cuModuleGetFunction") p m name))))
+  (def alloc ((lib int) (n i64)) -> Out !ffi
+    (out 8 (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr u64) -> i32) (entry lib "cuMemAlloc_v2") p n))))
+  (def upload ((lib int) (to int) (from int) (n i64)) -> i64 !ffi
+    (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (entry lib "cuMemcpyHtoD_v2") to from n))
+  (def download ((lib int) (to int) (from int) (n i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (entry lib "cuMemcpyDtoH_v2") to from n))
+
+  ;; Launches a kernel on gx blocks of bx threads. cells are the addresses of its arguments.
+  (def launch ((lib int) (kernel int) (gx i64) (bx i64) (cells (list int))) -> i64 !ffi
+    (k/scope
+      (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (entry lib "cuLaunchKernel")
+                 kernel gx 1 1 bx 1 1 0 0 (k/i64s cells) 0)))
+
+  ;; Cells with exactly the bytes of one argument: a 64-bit word, a 32-bit word and a float.
+  (def word ((v int)) -> int !ffi (k/i64s (list v)))
+  (def half ((v i64)) -> int !ffi (k/u32s (list v)))
+  (def float ((v f64)) -> int !ffi (k/f32s (list v)))
+
+  ;; ---- Checked calls ----
+
+  ;; Checks that status rc of call what is 0.
+  (def ok! ((what str) (rc i64)) -> bool !ffi (k/chk! (cat what " returned " (str rc)) (fx= rc 0)))
+
+  ;; The word that call what handed out. It must differ from the bytes that the cell had before.
+  (def handed! ((what str) (o Out)) -> int !ffi
+    (ok! what (Out-status o))
+    (k/chk! (cat what " stored a value") (not (or (= (Out-value o) 0) (= (Out-value o) (unwritten)))))
+    (Out-value o))
+
+  ;; Opens the first library of names that exists.
+  (def load! ((names (list str))) -> int !ffi
+    (if (null names) (error "cannot load libcuda")
+      (let ((lib (c-dlopen (car names) 1))) (if (= lib 0) (load! (cdr names)) lib))))
+
+  ;; A session on device 0 with kernel name of the PTX file at path.
+  (def open-gpu! ((names (list str)) (path str) (name str)) -> Gpu (!ffi !fs-ro)
+    (let ((lib (load! names)))
+      (ok! "cuInit" (init lib))
+      (let ((dev (device lib)))
+        (ok! "cuDeviceGet" (Out-status dev))
+        (let* ((ctx (handed! "cuCtxCreate_v2" (create lib (k/signed32 (Out-value dev)))))
+               (m (k/scope (handed! "cuModuleLoadData" (load-ptx lib (k/cstr (read-file path)))))))
+          (make-Gpu lib ctx (handed! (cat "cuModuleGetFunction " name) (function-in lib m name)))))))
+
+  ;; Allocates n bytes, copies n bytes to the device, and copies n bytes from it into a new block that held pattern.
+  (def alloc! ((g Gpu) (n i64)) -> int !ffi (handed! "cuMemAlloc_v2" (alloc (Gpu-lib g) n)))
+  (def upload! ((g Gpu) (to int) (from int) (n i64)) -> bool !ffi (ok! "cuMemcpyHtoD_v2" (upload (Gpu-lib g) to from n)))
+  (def download! ((g Gpu) (from int) (n i64) (pattern i64)) -> int !ffi
+    (let ((p (k/dirty n pattern))) (ok! "cuMemcpyDtoH_v2" (download (Gpu-lib g) p from n)) p))
+
+  ;; Runs the kernel to its end.
+  (def run! ((g Gpu) (what str) (gx i64) (bx i64) (cells (list int))) -> bool !ffi
+    (ok! (cat "launch " what) (launch (Gpu-lib g) (Gpu-kernel g) gx bx cells))
+    (ok! (cat "cuCtxSynchronize after " what) (sync (Gpu-lib g))))
+
+  ;; Runs a launch that must end in a trap, status 719, which the launch or the wait after it may report.
+  (def trap! ((g Gpu) (what str) (gx i64) (bx i64) (cells (list int))) -> bool !ffi
+    (let* ((rc (launch (Gpu-lib g) (Gpu-kernel g) gx bx cells)) (end (if (fx= rc 0) (sync (Gpu-lib g)) rc)))
+      (k/chk! (cat what " returned " (str end) ", want 719") (fx= end 719)))))
