@@ -40,6 +40,10 @@
 (def- suite-timeout ((path str)) -> i64
   (cond ((s/ends-with path "_lean_mutants_test.aln") 600) ((s/ends-with path "/test_zero_bloat.aln") 900) (t 300)))
 
+;; Represent preflight failure as a job so diagnostics and tallies stay in manifest order.
+(def- failed-job ((path str) (why str)) -> tk-job
+  (vec path (list "/bin/sh" "-c" "printf '[FAIL] %s: %s\\n' \"$1\" \"$2\" >&2; exit 1" "_" path why) nil nil 5))
+
 ;; Build parallel job specs for all required .aln suites, failing closed on missing files or temp dirs.
 (def- build-aln-jobs ((suites (list str)) (tmp str) (idx i64) (acc (list tk-job)) (fails i64))
     -> (pair (list tk-job) i64) (!io !fs-ro !exec)
@@ -47,20 +51,72 @@
     (cons (reverse acc) fails)
     (let ((path (car suites)))
       (if (not (sh/file-p path))
-        (progn
-          (print-err (cat "[FAIL] " path ": required test file missing"))
-          (build-aln-jobs (cdr suites) tmp (fx+ idx 1) acc (fx+ fails 1)))
+        (build-aln-jobs (cdr suites) tmp (fx+ idx 1)
+          (cons (failed-job path "required test file missing") acc) fails)
         (let ((sdir (make-suite-tmp tmp idx)))
           (if (equal sdir "")
-            (progn
-              (print-err (cat "[FAIL] " path ": mktemp -d failed"))
-              (build-aln-jobs (cdr suites) tmp (fx+ idx 1) acc (fx+ fails 1)))
+            (build-aln-jobs (cdr suites) tmp (fx+ idx 1)
+              (cons (failed-job path "mktemp -d failed") acc) fails)
             (let* ((env (list (cons "TMPDIR" sdir)))
                    (opts (if (and (s/ends-with path "_lean_mutants_test.aln") (equal (sh/getenv "JOBS") "1"))
                            (list "--jobs" "1") nil))
                    (cmd (append (list "build/alien-run" "--lib-dir" "lib" path) opts))
                    (job (vec path cmd env nil (suite-timeout path))))
               (build-aln-jobs (cdr suites) tmp (fx+ idx 1) (cons job acc) fails))))))))
+
+;; Start expensive suites first; result reporting below still follows the immutable manifest.
+(def- priority ((path str)) -> i64
+  (cond ((s/ends-with path "/test_zero_bloat.aln") 0)
+        ((s/ends-with path "/test_map_canvas.aln") 1)
+        ((s/ends-with path "/test_ui_regression.aln") 2)
+        ((s/ends-with path "/test_device_caps.aln") 3)
+        ((s/ends-with path "/test_forms_list.aln") 4)
+        ((s/ends-with path "/test_parity.aln") 5)
+        (t 6)))
+
+;; Stable scheduling buckets never remove a required job.
+(def- schedule-jobs ((source (list tk-job)) (jobs (list tk-job)) (bucket i64) (acc (list tk-job))) -> (list tk-job)
+  (cond ((fx> bucket 6) (reverse acc))
+        ((null jobs) (schedule-jobs source source (fx+ bucket 1) acc))
+        (t (schedule-jobs source (cdr jobs) bucket
+             (if (fx= (priority (at (car jobs) 0)) bucket) (cons (car jobs) acc) acc)))))
+
+;; Index exactly one result per suite; duplicates and foreign results are fatal, never silently dropped.
+(def- index-results ((rs (list tk-result)) (m (map str tk-result))) -> (map str tk-result)
+  (if (null rs) m
+    (let ((label (at (car rs) 0)))
+      (if (or (has m label) (not (pairp (member label (aln-suites)))))
+        (error (cat "[FAIL] unexpected or duplicate suite result: " label))
+        (index-results (cdr rs) (put m label (car rs)))))))
+
+;; Reconstruct every manifest entry, synthesizing a failure if a worker result is absent.
+(def- manifest-results ((paths (list str)) (m (map str tk-result))) -> (list tk-result)
+  (if (null paths) nil
+    (cons (get-or m (car paths) (vec (car paths) 1 "" "[FAIL] missing suite result" 0))
+          (manifest-results (cdr paths) m))))
+
+;; Require a suite completion marker (or a visible skip), not merely a zero exit code.
+(def- completed? ((label str) (text str)) -> bool
+  (cond ((and (pairp (member label (list "tests/touch_kit/test_web_adapter.aln"
+                                       "tests/touch_kit/test_ui_regression.aln"
+                                       "tests/touch_kit/test_scroll_reducer.aln")))
+              (pairp (member (cat "[SKIP] " label ": node not found") (s/split-lines text)))) t)
+        ((s/ends-with label "/test_web_adapter.aln")
+         (tk/has-output-line text "ALL 28 WAVE 4 WEB ADAPTER TEST SUITES PASSED!"))
+        ((s/ends-with label "/test_ui_regression.aln")
+         (or (tk/has-output-line text "ALL 8 STANDING UI REGRESSION SUITES PASSED!")
+             (tk/has-output-line text "ALL 9 STANDING UI REGRESSION SUITES PASSED!")))
+        ((s/ends-with label "_lean_mutants_test.aln")
+         (s/contains text "[PASS] clean replay after mutation:"))
+        (t (completion-line? (s/split-lines text)
+             (cat "[PASS] " (sub (sh/basename label) 0 (fx- (len (sh/basename label)) 4)))))))
+
+;; A name must end at the marker or a diagnostic separator, not be a prefix of another suite.
+(def- completion-line? ((lines (list str)) (marker str)) -> bool
+  (if (null lines) nil
+    (let ((line (s/trim (car lines))))
+      (or (equal line marker) (s/starts-with line (cat marker " ("))
+          (s/starts-with line (cat marker ":")) (completion-line? (cdr lines) marker)))))
 
 ;; Echo every child [SKIP] line with its suite label so optional-tool skips are never hidden.
 (def- print-child-skips ((label str) (skips (list str))) -> i64 !io
@@ -89,7 +145,11 @@
         (if (fx> (len (s/trim out)) 0) (print (s/trim out)) nil)
         (if (fx> (len (s/trim err)) 0) (print-err (s/trim err)) nil)
         (cond
-          ((or (not (fx= rc 0)) (not (null fail-ls)))
+          ((or (not (fx= rc 0)) (not (null fail-ls))
+               (and (not whole-skip) (not (completed? label combined))
+                    (not (and (equal label "tests/touch_kit/touch_kit_lean_mutants_test.aln")
+                              (pairp (member "[SKIP] TOUCH_KIT lean mutants: Lean 4.36.0 not found"
+                                             (s/split-lines combined)))))))
            (progn
              (print-err (cat "[FAIL] " label " (rc=" (str rc) ", " (str ms) " ms)"))
              (report-results (cdr results) passed pws skipped (fx+ failed 1))))
@@ -108,13 +168,13 @@
              (print (cat "[PASS] " label " (" (str ms) " ms)"))
              (report-results (cdr results) (fx+ passed 1) pws skipped failed))))))))
 
-;; Respect a smaller job budget while retaining the host and ten-worker bounds.
+;; Respect a smaller job budget while retaining the host and eight-worker bounds.
 (def- worker-count () -> i64 (!fs-ro !exec)
   (let* ((cpus (sh/nproc)) (jobs (s/parse-pos-int (sh/getenv-or "JOBS" "")))
          (n (if (and (fixnump jobs) (fx< jobs cpus)) jobs cpus)))
     (cond
       ((fx< n 1) 1)
-      ((fx> n 10) 10)
+      ((fx> n 8) 8)
       (t n))))
 
 ;; Execute all AlienTouch Kit suites in parallel inside an auto-cleaned scratch root directory.
@@ -124,7 +184,12 @@
       (let* ((aln-built (build-aln-jobs (aln-suites) tmp 0 nil 0))
              (all-jobs (car aln-built))
              (pre-fails (cdr aln-built))
-             (results (if (null all-jobs) nil (sh/run-parallel (worker-count) all-jobs)))
+             (scheduled (schedule-jobs all-jobs all-jobs 0 nil))
+             (_manifest (if (and (fx= (len (aln-suites)) 14) (fx= (len all-jobs) 14)
+                                (fx= (len scheduled) 14)) t
+                          (error "[FAIL] expected exactly 14 required suites")))
+             (raw-results (sh/run-parallel (worker-count) scheduled))
+             (results (manifest-results (aln-suites) (index-results raw-results (map))))
              (counts (report-results results 0 0 0 pre-fails))
              (passed (at counts 0))
              (pws (at counts 1))
