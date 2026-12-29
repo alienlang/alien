@@ -18,6 +18,7 @@
           verify-pinned-oleans-post-compile
           verify-cert-with-lean
           check-cert-goal-pinned
+          cert-goal-reject-msg
           strip-lean-comments
           exec-with-timeout
           exec-with-timeout-stdin
@@ -2222,6 +2223,8 @@
   (def- tok-scan-end ((txt str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (not (lean-ident-char-p (byte txt i)))) i (tok-scan-end txt (fx+ i 1) n)))
 
+  ;; Words no generated certificate uses: declarations and notation that could change what the goal means, and the
+  ;; `debug` options, which skip the kernel check or turn proofs into `sorry`.
   (def- forbidden-cert-tok-p ((tk str)) -> bool
     (or (equal tk "inductive") (equal tk "coinductive") (equal tk "structure") (equal tk "class")
         (equal tk "opaque") (equal tk "axiom") (equal tk "section") (equal tk "export")
@@ -2233,7 +2236,9 @@
         (equal tk "hiding") (equal tk "renaming") (equal tk "namespace") (equal tk "unsafe")
         (equal tk "scoped") (equal tk "instance") (equal tk "abbrev") (equal tk "attribute")
         (equal tk "local") (equal tk "sorry") (equal tk "admit") (equal tk "include")
-        (equal tk "noncomputable") (equal tk "private") (equal tk "protected") (equal tk "deriving")))
+        (equal tk "noncomputable") (equal tk "private") (equal tk "protected") (equal tk "deriving")
+        (equal tk "debug") (equal tk "skipKernelTC") (equal tk "byAsSorry") (equal tk "proofAsSorry")
+        (equal tk "terminalTacticsAsSorry")))
 
   (def- all-digits-from-p ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
@@ -2340,6 +2345,20 @@
           (and (audit-cert-tokens toks 0)
                (scan-cert-goal-lines (s/split-lines clean) 0))))))
 
+  ;; The distinct forbidden words among `toks`, in order of first use.
+  (def- forbidden-cert-toks ((toks (list str)) (acc (list str))) -> (list str)
+    (cond ((null toks) (reverse acc))
+          ((and (forbidden-cert-tok-p (car toks)) (null (member (car toks) acc)))
+           (forbidden-cert-toks (cdr toks) (cons (car toks) acc)))
+          (t (forbidden-cert-toks (cdr toks) acc))))
+
+  ;; Message for a certificate that `check-cert-goal-pinned` refused: `base`, then the forbidden words if it has any.
+  (def cert-goal-reject-msg ((base str) (cert-txt str)) -> str
+    (let* ((br (blank-lean-for-cert-pin cert-txt 0 (len cert-txt) 0 nil nil 0 nil))
+           (clean (if (car br) (cdr br) ""))
+           (bad (forbidden-cert-toks (tok-scan-loop clean 0 (len clean) nil) nil)))
+      (if (null bad) base (cat base ": forbidden token(s) [" (string-join bad ", ") "]"))))
+
   ;; Audit in-memory `cert-txt` via goal-type pin + `run_verify.aln --audit-lean-file` inside private `snap-dir`,
   ;; then feed the EXACT audited in-memory `cert-txt` directly to Lean 4.36.0 via `--stdin` (zero on-disk TvCert race!)
   ;; using pre-compile SHA-256-pinned `.olean`s in `priv-olean-dir`!
@@ -2347,8 +2366,9 @@
   (def verify-cert-with-lean ((root str) (snap-dir str) (lean-bin str) (priv-olean-dir str)
                               (cert-txt str) (timeout-sec i64)) -> any (!io !fs !exec !try)
     (if (not (check-cert-goal-pinned cert-txt))
-      (cons 'reject "TvCert.lean failed goal-type pin: theorem tv_cert_main must prove AlienTV.RefinesModH2Mir, AlienTV.WasmRefinesAirH, or AlienTV.MirRefinesAirH_ElfCommitted")
-      (let ((aud-path (sh/path-join snap-dir "TvCert_audit.lean")))
+      (cons 'reject (cert-goal-reject-msg "TvCert.lean failed goal-type pin: theorem tv_cert_main must prove AlienTV.RefinesModH2Mir, AlienTV.WasmRefinesAirH, or AlienTV.MirRefinesAirH_ElfCommitted" cert-txt))
+      ;; run_verify.aln picks its rules by file name: only `TvCert.lean` gets the import allowlist and the goal check.
+      (let ((aud-path (sh/path-join snap-dir "TvCert.lean")))
         (if (not (write-file-excl-0600 aud-path cert-txt))
           (cons 'infra "failed writing exclusive audit snapshot of TvCert.lean")
           (let* ((arun (sh/path-join root "build/alien-run"))

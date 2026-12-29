@@ -686,7 +686,10 @@
 ;; Gate A cert-goal smuggling/shadowing table (R5-M2, M30a-pos, R6-H1, R7-C1).
 (def- run-gate-a-cert-goal-table ((alien-tv str) (td str)) -> bool (!io !fs !exec !try)
   (let ((hide "open AlienTV hiding RefinesModH2Mir\n")
-        (tgoal "theorem tv_cert_main : RefinesModH2Mir certSrcMod certMirMod x64Abi := "))
+        (tgoal "theorem tv_cert_main : RefinesModH2Mir certSrcMod certMirMod x64Abi := ")
+        (ok-goal (cat "theorem tv_cert_main : AlienTV.WasmRefinesAirH certSrcMod certWasmBT certWasmLen certManifest certGlobalRoles :=\n"
+                      "  source_to_wasm_sound certSrcMod certOptMod certWasmBT certWasmLen certManifest certGlobalRoles "
+                      "certS1Wit certS3Wit tv_wasm_valid tv_stage1_ok tv_stage3_ok\n")))
     (table-calls! check-cert-goal (alien-tv td)
       ;; Round 5 Panel B R5-M2: comment smuggling AND implication smuggling MUST be rejected!
       ("TvCertCommentSmuggle.lean"
@@ -695,11 +698,13 @@
       ("TvCertImpSmuggle.lean"
        "theorem tv_cert_main : RefinesModH2Mir certSrcMod certMirMod x64Abi -> True := fun _ => trivial\n"
        1 "[KILL R5-M2-impl] production --check-cert-goal rejected implication smuggling exit 1" "R5-M2 implication smuggling escaped")
-      ("TvCertOkGoal.lean"
-       (cat "theorem tv_cert_main : AlienTV.WasmRefinesAirH certSrcMod certWasmBT certWasmLen certManifest certGlobalRoles :=\n"
-            "  source_to_wasm_sound certSrcMod certOptMod certWasmBT certWasmLen certManifest certGlobalRoles "
-            "certS1Wit certS3Wit tv_wasm_valid tv_stage1_ok tv_stage3_ok\n")
+      ("TvCertOkGoal.lean" (cat "set_option maxRecDepth 131072\n" ok-goal)
        0 "[POS M30a-goal] production --check-cert-goal accepted valid AlienTV.WasmRefinesAirH goal exit 0" "M30a matched positive goal gate failed")
+      ;; The same accepted goal plus one `debug` option: Lean then skips the kernel check or proves every goal by `sorry`.
+      ("TvCertSkipKernel.lean" (cat "set_option debug.skipKernelTC true\n" ok-goal)
+       1 "[KILL M24h-skip-kernel] production --check-cert-goal rejected debug.skipKernelTC exit 1" "M24h debug.skipKernelTC escaped")
+      ("TvCertBySorry.lean" (cat "set_option debug.byAsSorry true\n" ok-goal)
+       1 "[KILL M24h-by-sorry] production --check-cert-goal rejected debug.byAsSorry exit 1" "M24h debug.byAsSorry escaped")
       ;; Panel B R6-H1: inductive/structure/multi-line-def/binder `[Bogus]` goal smuggling ALL rejected!
       ("r6_inductive.lean" (cat hide "inductive RefinesModH2Mir (_ : AirMod) (_ : MirMod) (_ : TargetAbi) : Prop where | mk\n" tgoal ".mk\n")
        1 "[KILL R6-H1-inductive] production --check-cert-goal rejected inductive shadowing exit 1" "R6-H1 inductive escaped")
