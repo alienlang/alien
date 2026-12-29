@@ -505,7 +505,7 @@
 
 ;; Type-checks constructor arguments while unifying polymorphic type parameters left-to-right for typed emission
 ;; (an unvalidated argument unifies by its shape; generic payloads are read back as unvalidated).
-(def xal-typed-infer-ctor-args (args ftypes tps tp-env vt tsigs tenv astrs)
+(def- xal-lower-infer-ctor-args (args ftypes tps tp-env vt tsigs tenv astrs contract-p)
   (cond
     ((and (null args) (null ftypes)) (cons t (cons tp-env (reverse astrs))))
     ((or (null args) (null ftypes)) (cons nil nil))
@@ -518,33 +518,12 @@
               (if (and (symbolp ft) (member ft tps) (has tp-env ft))
                 (get tp-env ft)
                 nil))
-            (ar (xal-typed-expr (car args) vt tsigs tenv nil ek)))
+            (ar (xal-t21c-sub (car args) vt tsigs tenv ek contract-p)))
        (if (null ar)
          (cons nil nil)
          (xal-let-ok-or xal-fail-cons
              ((ur (xal-unify-type-term ft (xal-strip-utd (car ar)) tps tp-env (xal-tenv-smap tenv) (xal-tenv-dmap tenv))))
-           (xal-typed-infer-ctor-args (cdr args) (cdr ftypes) tps ur vt tsigs tenv (cons (xal-t14-pack ref (cdr ar)) astrs))))))))
-
-;; Type-checks constructor arguments inside contract terms while unifying generic type parameters (by shape).
-(def xal-contract-infer-ctor-args (args ftypes tps tp-env vt tsigs tenv astrs)
-  (cond
-    ((and (null args) (null ftypes)) (cons t (cons tp-env (reverse astrs))))
-    ((or (null args) (null ftypes)) (cons nil nil))
-    (t
-     (let* ((ft (car ftypes))
-            (ref (if (xal-t14-ref-type-p ft)
-                   (xal-t14-ref-kind ft tp-env (xal-tenv-smap tenv) (xal-tenv-dmap tenv))
-                   nil))
-            (ek
-              (if (and (symbolp ft) (member ft tps) (has tp-env ft))
-                (get tp-env ft)
-                nil))
-            (ar (xal-contract-term (car args) vt tsigs tenv ek)))
-       (if (null ar)
-         (cons nil nil)
-         (xal-let-ok-or xal-fail-cons
-             ((ur (xal-unify-type-term ft (xal-strip-utd (car ar)) tps tp-env (xal-tenv-smap tenv) (xal-tenv-dmap tenv))))
-           (xal-contract-infer-ctor-args (cdr args) (cdr ftypes) tps ur vt tsigs tenv (cons (xal-t14-pack ref (cdr ar)) astrs))))))))
+           (xal-lower-infer-ctor-args (cdr args) (cdr ftypes) tps ur vt tsigs tenv (cons (xal-t14-pack ref (cdr ar)) astrs) contract-p)))))))
 
 ;; PROOF-1: the runtime never checks `bool` guards, so a bool-typed input (param, struct field,
 ;; data payload, list element) can hold ANY value; only its truthiness is meaningful.  Such values
@@ -745,17 +724,17 @@
 
 ;; Translates call arguments against a typed callee's parameter kinds: exact kinds, or an unvalidated value the
 ;; callee's entry guard (or a constructor's field check) re-validates (xal-kind-boundary-ok-p).
-(def xal-typed-call-args (args param-kinds vt tsigs tenv acc)
+(def- xal-lower-call-args (args param-kinds vt tsigs tenv acc contract-p)
   (cond
     ((and (null args) (null param-kinds)) (cons t (reverse acc)))
     ((or (null args) (null param-kinds)) (cons nil nil))
     (t
      (let* ((storage (car param-kinds))
             (base (xal-t14-value-kind storage))
-            (r (xal-typed-expr (car args) vt tsigs tenv nil base)))
+            (r (xal-t21c-sub (car args) vt tsigs tenv base contract-p)))
        (if (or (null r) (not (xal-kind-boundary-ok-p (car r) base t)))
          (cons nil nil)
-         (xal-typed-call-args (cdr args) (cdr param-kinds) vt tsigs tenv (cons (xal-t14-pack storage (cdr r)) acc)))))))
+         (xal-lower-call-args (cdr args) (cdr param-kinds) vt tsigs tenv (cons (xal-t14-pack storage (cdr r)) acc) contract-p))))))
 
 ;; Collects the set of symbols bound by a parallel `let` header so aliases do not capture shadowed names.
 (def xal-collect-let-bound-set (binds acc)
@@ -2041,7 +2020,7 @@
       ek)))
 
 ;; Verify argument kinds and emit the selected ADT constructor.
-(def- xal-typed-expr-adt (hd args len vt tsigs tenv expected-k vmap smap dmap)
+(def- xal-lower-adt (hd args len vt tsigs tenv contract-p expected-k vmap smap dmap)
   (let* ((vi (get vmap hd))
          (tname (at vi 0))
          (vname (at vi 1))
@@ -2054,7 +2033,7 @@
        (if (xal-any-aval-field-guarded-p ftypes nil nil smap dmap)
          nil
          (let ((fkinds (xal-field-kinds-list ftypes smap dmap nil)))
-           (xal-let-ok-nil ((astrs (xal-typed-call-args args fkinds vt tsigs tenv nil)))
+           (xal-let-ok-nil ((astrs (xal-lower-call-args args fkinds vt tsigs tenv nil contract-p)))
              (cons (list 'data tname nil)
                    (if (null astrs) cname (cat "(" cname " " (xal-join astrs " ") ")")))))))
       (t
@@ -2069,10 +2048,10 @@
              (if (xal-any-aval-field-guarded-p ftypes tps tp-env smap dmap)
                nil
                (let ((fkinds (xal-field-kinds-list-in ftypes tp-env smap dmap nil)))
-                 (xal-let-ok-nil ((astrs (xal-typed-call-args args fkinds vt tsigs tenv nil)))
+                 (xal-let-ok-nil ((astrs (xal-lower-call-args args fkinds vt tsigs tenv nil contract-p)))
                    (let ((app (if (null astrs) cname (cat cname " " (xal-join astrs " ")))))
                      (cons expected-k (cat "(" app " : " (xal-kind-lean-type expected-k) ")")))))))
-           (let ((ir (xal-typed-infer-ctor-args args ftypes tps (map) vt tsigs tenv nil)))
+           (let ((ir (xal-lower-infer-ctor-args args ftypes tps (map) vt tsigs tenv nil contract-p)))
              (if (null (car ir))
                nil
                (let* ((tp-env (cadr ir))
@@ -2085,7 +2064,7 @@
                        (cons rk (cat "(" app " : " (xal-kind-lean-type rk) ")"))))))))))))))
 
 ;; Check and emit structure construction, field reads, and functional updates.
-(def- xal-typed-expr-struct (hd args len vt tsigs tenv expected-k sop smap dmap)
+(def- xal-lower-struct (hd args len vt tsigs tenv contract-p expected-k sop smap dmap)
   (let* ((opinfo (get sop hd))
          (okind (at opinfo 0))
          (sn (at opinfo 1))
@@ -2100,7 +2079,7 @@
             (if (xal-any-aval-field-guarded-p ftypes nil nil smap dmap)
               nil
               (let ((fkinds (xal-field-kinds-list ftypes smap dmap nil)))
-                (xal-let-ok-nil ((astrs (xal-typed-call-args args fkinds vt tsigs tenv nil)))
+                (xal-let-ok-nil ((astrs (xal-lower-call-args args fkinds vt tsigs tenv nil contract-p)))
                   (cons (list 'struct sn nil)
                         (if (null astrs) mkname (cat "(" mkname " " (xal-join astrs " ") ")")))))))
            (t
@@ -2115,10 +2094,10 @@
                   (if (xal-any-aval-field-guarded-p ftypes tps tp-env smap dmap)
                     nil
                     (let ((fkinds (xal-field-kinds-list-in ftypes tp-env smap dmap nil)))
-                      (xal-let-ok-nil ((astrs (xal-typed-call-args args fkinds vt tsigs tenv nil)))
+                      (xal-let-ok-nil ((astrs (xal-lower-call-args args fkinds vt tsigs tenv nil contract-p)))
                         (let ((app (if (null astrs) mkname (cat mkname " " (xal-join astrs " ")))))
                           (cons expected-k (cat "(" app " : " (xal-kind-lean-type expected-k) ")")))))))
-                (let ((ir (xal-typed-infer-ctor-args args ftypes tps (map) vt tsigs tenv nil)))
+                (let ((ir (xal-lower-infer-ctor-args args ftypes tps (map) vt tsigs tenv nil contract-p)))
                   (if (null (car ir))
                     nil
                     (let* ((tp-env (cadr ir))
@@ -2130,7 +2109,7 @@
                                  (app (if (null astrs) mkname (cat mkname " " (xal-join astrs " ")))))
                             (cons rk (cat "(" app " : " (xal-kind-lean-type rk) ")"))))))))))))))
       ((and (eq okind 'get) (fx= len 1))
-       (let ((r0 (xal-typed-expr (car args) vt tsigs tenv nil nil)))
+       (let ((r0 (xal-t21c-sub (car args) vt tsigs tenv nil contract-p)))
          ;; The accessor checks the struct tag (an unvalidated receiver is fine); a monomorphic accessor
          ;; re-checks the field type, a generic one does not (its read is unvalidated, V-02).
          (if (or (null r0)
@@ -2145,7 +2124,7 @@
                       (fk (if (null tps) fk0 (xal-utd-kind fk0))))
                  (cons fk (cat (cdr r0) "." (xal-nt-field-ident (at opinfo 2))))))))))
       ((and (eq okind 'set) (fx= len 2))
-       (let ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil nil)))
+       (let ((r0 (xal-t21c-sub (nth 0 args) vt tsigs tenv nil contract-p)))
          (if (or (null r0)
                (not (pairp (xal-strip-utd (car r0))))
                (not (xaln-tag-p (xal-strip-utd (car r0)) 'struct))
@@ -2155,7 +2134,7 @@
              (if (xal-aval-field-guarded-p (at opinfo 3) tps tp-env smap dmap)
                nil
                (let* ((fk (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap))
-                      (r1 (xal-typed-expr (nth 1 args) vt tsigs tenv nil fk)))
+                      (r1 (xal-t21c-sub (nth 1 args) vt tsigs tenv fk contract-p)))
                  (if (and (not (null r1)) (xal-kind-boundary-ok-p (car r1) fk t))
                    (cons (xal-strip-utd (car r0))
                          (cat "{ " (cdr r0) " with " (xal-nt-field-ident (at opinfo 2)) " := " (cdr r1) " }"))
@@ -2591,9 +2570,9 @@
 (def- xal-typed-expr-call (hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap)
   (cond
     ((and (not (null vmap)) (has vmap hd))
-     (xal-typed-expr-adt hd args len vt tsigs tenv expected-k vmap smap dmap))
+     (xal-lower-adt hd args len vt tsigs tenv nil expected-k vmap smap dmap))
     ((and (not (null sop)) (has sop hd))
-     (xal-typed-expr-struct hd args len vt tsigs tenv expected-k sop smap dmap))
+     (xal-lower-struct hd args len vt tsigs tenv nil expected-k sop smap dmap))
     ((and (not (has vt hd)) (not (null (xal-t21a-pred-nt hd smap))))
      (xal-t21a-typed-pred (xal-t21a-pred-nt hd smap) args vt tsigs tenv))
     ((has tsigs hd)
@@ -2603,7 +2582,7 @@
             (pvlens (at sig 2)))
        (if (not (xal-call-vlens-ok-p args pvlens vt tsigs))
          nil
-         (xal-let-ok-nil ((ra (xal-typed-call-args args pks vt tsigs tenv nil)))
+         (xal-let-ok-nil ((ra (xal-lower-call-args args pks vt tsigs tenv nil nil)))
            (let ((cname (cat (xal-lean-ident hd) "_typed"))
                  (astrs ra))
              (cons rk (if (null astrs)
