@@ -1,0 +1,462 @@
+;;; tests/ml/recsys_perf/embedding_tables/emb_cache_driver/gpu_driver.aln -- Live CUDA driver of the embedding cache kernels.
+;;;
+;;; m13_cr19_emb_cache_test.aln compiles this program, links it with libdl and libm, and runs it on a directory that holds
+;;; one <kernel>.ptx file per kernel:
+;;;   gpu_driver <dir>               parity of all 7 kernels, then 3 valid and 18 trapping launches, each in a new process
+;;;   gpu_driver <dir> --sanitize    parity only, for compute-sanitizer
+;;;   gpu_driver <dir> --trap <mode> one launch: 0 if it succeeds, 19 if it raises CUDA error 719, 50 for any other error
+;;; Exit codes: 0 success, 2 unreadable PTX, 3 a module or function that does not load, 10 to 17 parity, 20 to 22 a valid
+;;; launch that failed, 30 to 47 a launch that did not trap, 77 no CUDA device. A driver call that fails where none may
+;;; fail ends the process with an error message and status 1.
+;;;
+;;; Host buffers are malloc blocks of exactly the size in use, so a host-side checker sees any access outside them. Only
+;;; blocks from zeroed are cleared. Kernel parameters are passed as CUDA wants them: an array of pointers to cells, each
+;;; cell a block of its own with the width of its parameter.
+
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-exit "exit" ((status i32)) -> void)
+(extern-c c-exit-now "_exit" ((status i32)) -> void)
+(extern-c c-sinf "sinf" ((x f32)) -> f32)
+(extern-c c-cosf "cosf" ((x f32)) -> f32)
+(extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-execv "execv" ((path c-str) (argv c-ptr)) -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+
+;; ---- Host memory ----
+
+;; A malloc or calloc result, which must not be null.
+(def- owned ((p int)) -> int (if (= p 0) (error "gpu_driver: out of host memory") p))
+
+;; A block of n bytes with undefined contents.
+(def- block ((n i64)) -> int !ffi (owned (c-malloc n)))
+
+;; A block of n zeros.
+(def- zeroed ((n i64)) -> int !ffi (owned (c-calloc 1 n)))
+
+;; Frees every block of ps.
+(def- free-all ((ps (list int))) -> bool !ffi
+  (if (null ps) t (progn (c-free (car ps)) (free-all (cdr ps)))))
+
+;; Reads the float at index i of p.
+(def- f32-at ((p int) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+
+;; Reads the unsigned 32-bit word at index i of p.
+(def- u32-at ((p int) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+
+;; Stores the 32-bit words vs at p from index i on.
+(def- put-u32s! ((p int) (i i64) (vs (list i64))) -> int !ffi
+  (if (null vs) p (progn (ffi-write-i32 p (fx* i 4) (car vs)) (put-u32s! p (fx+ i 1) (cdr vs)))))
+
+;; A block that holds exactly the 32-bit words vs.
+(def- u32-block ((vs (list i64))) -> int !ffi (put-u32s! (block (fx* 4 (length vs))) 0 vs))
+
+;; The float with IEEE 754 bits b.
+(def- float-of-bits ((b i64)) -> f64 !ffi
+  (let* ((p (u32-block (list b))) (x (f32-at p 0))) (c-free p) x))
+
+;; ---- CUDA driver entry points ----
+
+;; Entry points in table order.
+(def- cuda-names () -> (list str)
+  (list "cuInit" "cuDeviceGetCount" "cuDeviceGet" "cuCtxCreate_v2" "cuCtxDestroy_v2" "cuModuleLoadDataEx" "cuModuleUnload"
+        "cuModuleGetFunction" "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2" "cuLaunchKernel"
+        "cuCtxSynchronize"))
+
+;; Stores the address of each name at cu from index i on. False when one is missing.
+(def- load-names! ((lib int) (cu int) (names (list str)) (i i64)) -> bool !ffi
+  (if (null names)
+    t
+    (let ((f (c-dlsym lib (car names))))
+      (and (not (= f 0))
+           (progn (ffi-write-ptr cu (fx* i 8) f) (load-names! lib cu (cdr names) (fx+ i 1)))))))
+
+;; The table of entry points and, after them, the library handle. 0 when the CUDA driver library or an entry is missing.
+(def- load-cuda! () -> int !ffi
+  (let* ((versioned (c-dlopen "libcuda.so.1" 2))
+         (lib (if (= versioned 0) (c-dlopen "libcuda.so" 2) versioned)))
+    (if (= lib 0)
+      0
+      (let ((cu (block (fx* 8 (fx+ (length (cuda-names)) 1)))))
+        (ffi-write-ptr cu (fx* 8 (length (cuda-names))) lib)
+        (if (load-names! lib cu (cuda-names) 0) cu (progn (unload-cuda! cu) 0))))))
+
+;; Closes the driver library and frees the table.
+(def- unload-cuda! ((cu int)) -> bool !ffi
+  (let ((rc (c-dlclose (entry cu (length (cuda-names)))))) (c-free cu) (must! "dlclose" rc)))
+
+;; Entry point i.
+(def- entry ((cu int) (i i64)) -> int !ffi (ffi-read-ptr cu (fx* i 8)))
+
+;; Stops the process unless the call named what returned 0.
+(def- must! ((what str) (rc i64)) -> bool
+  (if (fx= rc 0) t (error (cat "gpu_driver: " what " failed with " (str rc)))))
+
+;; Reads the word a driver call stored in its 8-byte out cell, then frees the cell.
+(def- take-word! ((cell int)) -> int !ffi
+  (let ((v (ffi-read-u64 cell 0))) (c-free cell) v))
+
+;; cuInit(0).
+(def- cu-init ((cu int)) -> i64 !ffi (call-c-fn (c-fn (u32) -> i32) (entry cu 0) 0))
+
+;; Whether cuDeviceGetCount works and finds a device.
+(def- has-device? ((cu int)) -> bool !ffi
+  (let* ((cell (u32-block (list 0)))
+         (rc (call-c-fn (c-fn (c-ptr) -> i32) (entry cu 1) cell))
+         (n (ffi-read-i32 cell 0)))
+    (c-free cell)
+    (and (fx= rc 0) (fx> n 0))))
+
+;; Creates a context on device 0. Returns it, or 0 when a call fails.
+(def- open-context! ((cu int)) -> int !ffi
+  (let* ((cell (block 4))
+         (rc (call-c-fn (c-fn (c-ptr i32) -> i32) (entry cu 2) cell 0))
+         (dev (if (fx= rc 0) (ffi-read-i32 cell 0) -1)))
+    (c-free cell)
+    (if (not (fx= rc 0))
+      0
+      (let* ((out (block 8)) (rc2 (call-c-fn (c-fn (c-ptr u32 i32) -> i32) (entry cu 3) out 0 dev)))
+        (if (fx= rc2 0) (take-word! out) (progn (c-free out) 0))))))
+
+;; Allocates n bytes of device memory.
+(def- dev-alloc! ((cu int) (n i64)) -> int !ffi
+  (let ((out (block 8)))
+    (must! "cuMemAlloc" (call-c-fn (c-fn (c-ptr u64) -> i32) (entry cu 8) out n))
+    (take-word! out)))
+
+;; Frees every device allocation of ds.
+(def- dev-free-all! ((cu int) (ds (list int))) -> bool !ffi
+  (if (null ds)
+    t
+    (progn (must! "cuMemFree" (call-c-fn (c-fn (u64) -> i32) (entry cu 9) (car ds))) (dev-free-all! cu (cdr ds)))))
+
+;; Copies n host bytes at p to device address d.
+(def- upload! ((cu int) (d int) (p int) (n i64)) -> bool !ffi
+  (must! "cuMemcpyHtoD" (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (entry cu 10) d p n)))
+
+;; Copies n device bytes at d to host address p.
+(def- download! ((cu int) (p int) (d int) (n i64)) -> bool !ffi
+  (must! "cuMemcpyDtoH" (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (entry cu 11) p d n)))
+
+;; cuCtxSynchronize().
+(def- sync-context ((cu int)) -> i64 !ffi (call-c-fn (c-fn () -> i32) (entry cu 13)))
+
+;; Fills the parameter array argv from index i on with a cell for each (width . value) of ps. Returns the cells.
+(def- param-cells! ((argv int) (i i64) (ps (list (pair i64 int)))) -> (list int) !ffi
+  (if (null ps)
+    nil
+    (let* ((width (car (car ps))) (v (cdr (car ps))) (cell (block width)))
+      (if (fx= width 4) (ffi-write-i32 cell 0 v) (ffi-write-u64 cell 0 v))
+      (ffi-write-ptr argv (fx* i 8) cell)
+      (cons cell (param-cells! argv (fx+ i 1) (cdr ps))))))
+
+;; Launches kernel fn on a grid of gx blocks of bx threads, on the default stream. Returns the CUresult.
+(def- launch ((cu int) (fn int) (gx i64) (bx i64) (ps (list (pair i64 int)))) -> i64 !ffi
+  (let* ((argv (block (fx* 8 (length ps))))
+         (cells (param-cells! argv 0 ps))
+         (rc (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (entry cu 12)
+                        fn gx 1 1 bx 1 1 0 0 argv 0)))
+    (free-all (cons argv cells))
+    rc))
+
+;; A 64-bit kernel parameter.
+(def- p64 ((v int)) -> (pair i64 int) (cons 8 v))
+;; A 32-bit kernel parameter.
+(def- p32 ((v i64)) -> (pair i64 int) (cons 4 v))
+
+;; ---- Kernels ----
+
+;; Prints msg and ends the process with status.
+(def- quit! ((status i64) (msg str)) -> int (!io !ffi) (progn (print-err msg) (c-exit status) 0))
+
+;; Text of file p. A file that cannot be read ends the process with status 2.
+(def- slurp ((p str)) -> str (!io !fs-ro !try !ffi)
+  (let ((r (xa-try (lambda () -> str (read-file p)))))
+    (if (eq (at r 0) 'ok) (at r 1) (progn (quit! 2 (cat "open " p)) ""))))
+
+;; Copies text and its terminator into a new block.
+(def- c-text ((text str)) -> int !ffi
+  (let ((p (block (fx+ (len text) 1))))
+    (ffi-write-bytes p (len text) text)
+    (ffi-write-u8 p (len text) 0)
+    p))
+
+;; Loads <dir>/<name>.ptx and looks up its entry. Returns (module . function).
+(def- load-kernel! ((cu int) (dir str) (name str)) -> (pair int int) (!io !fs-ro !try !ffi)
+  (let* ((image (c-text (slurp (cat dir "/" name ".ptx"))))
+         (mcell (block 8))
+         (rc (call-c-fn (c-fn (c-ptr c-ptr u32 c-ptr c-ptr) -> i32) (entry cu 5) mcell image 0 0 0)))
+    (c-free image)
+    (if (not (fx= rc 0)) (quit! 3 (cat "load " name " err=" (str rc))) 0)
+    (let* ((m (take-word! mcell))
+           (fcell (block 8))
+           (frc (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (entry cu 7) fcell m name)))
+      (if (not (fx= frc 0)) (quit! 3 (cat "fn " name)) 0)
+      (cons m (take-word! fcell)))))
+
+;; Unloads the module of each kernel in ks.
+(def- unload-all! ((cu int) (ks (list (pair int int)))) -> bool !ffi
+  (if (null ks)
+    t
+    (progn (must! "cuModuleUnload" (call-c-fn (c-fn (c-ptr) -> i32) (entry cu 6) (car (car ks)))) (unload-all! cu (cdr ks)))))
+
+;; Parameters of the scatter kernel, and of the gather kernel with `from` and `to` swapped by the caller. Each address is
+;; followed by its length in elements.
+(def- copy-params ((from int) (from-n int) (slots int) (m i64) (to int) (to-n int) (cs i64) (d i64)) -> (list (pair i64 int))
+  (list (p64 from) (p64 from-n) (p64 slots) (p64 m) (p64 to) (p64 to-n) (p32 m) (p32 cs) (p32 d)))
+
+;; ---- Scatter and gather round trip ----
+
+;; Fills n bytes at p with (37 i + 13) mod 256.
+(def- fill-pattern! ((p int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n) t (progn (ffi-write-u8 p i (fxand (fx+ (fx* i 37) 13) 255)) (fill-pattern! p (fx+ i 1) n))))
+
+;; Scatters 11 rows of d elements into a 32-slot cache and gathers them back, with every row buffer `off` bytes past its
+;; allocation. Returns 0 when the bytes match, 1 or 2 when a launch fails. dt names the element type and esz is its size.
+(def- scatter-gather ((cu int) (dir str) (dt str) (esz i64) (d i64) (off i64)) -> i64 (!io !fs-ro !try !ffi)
+  (let* ((cs 32) (m 11)
+         (ks (load-kernel! cu dir (cat "alien_emb_cache_scatter_" dt)))
+         (kg (load-kernel! cu dir (cat "alien_emb_cache_gather_" dt)))
+         (slots (u32-block (list 31 0 17 5 29 3 22 11 8 19 14)))
+         (src-bytes (fx* (fx* m d) esz)) (cache-bytes (fx* (fx* cs d) esz))
+         (h-src (block src-bytes)) (h-dst (zeroed src-bytes))
+         (_fill (fill-pattern! h-src 0 src-bytes))
+         (b-src (dev-alloc! cu (fx+ src-bytes off))) (b-cache (dev-alloc! cu (fx+ cache-bytes off)))
+         (b-dst (dev-alloc! cu (fx+ src-bytes off))) (d-slots (dev-alloc! cu (fx* m 4)))
+         (d-src (+ b-src off)) (d-cache (+ b-cache off)) (d-dst (+ b-dst off))
+         (rows-n (fx* m d)) (cache-n (fx* cs d)))
+    (upload! cu d-src h-src src-bytes)
+    (upload! cu d-slots slots (fx* m 4))
+    (cond
+      ((not (and (fx= (launch cu (cdr ks) m 256 (copy-params d-src rows-n d-slots m d-cache cache-n cs d)) 0)
+                 (fx= (sync-context cu) 0))) 1)
+      ((not (and (fx= (launch cu (cdr kg) m 256 (copy-params d-cache cache-n d-slots m d-dst rows-n cs d)) 0)
+                 (fx= (sync-context cu) 0))) 2)
+      (t
+       (download! cu h-dst d-dst src-bytes)
+       (let ((same (fx= (c-memcmp h-src h-dst src-bytes) 0)))
+         (dev-free-all! cu (list b-src b-cache b-dst d-slots))
+         (unload-all! cu (list ks kg))
+         (free-all (list h-src h-dst slots))
+         (if same 0 1))))))
+
+;; ---- Adagrad step against 64-bit arithmetic ----
+
+;; Slot of each of the 6 updated rows.
+(def- update-slots () -> (list i64) (list 15 2 9 0 11 7))
+
+;; Fills the cache: weights 0.25 sin(31 r + c + 1) and state 0.01 ((r + c) mod 5), in single precision.
+(def- fill-cache! ((w int) (st int) (d i64) (i i64) (n i64) (hundredth f64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let ((r (fx/ i d)) (c (fxmod i d)))
+      (ffi-write-f32 w (fx* i 4) (f64* 0.25 (c-sinf (f64 (fx+ (fx+ (fx* r 31) c) 1)))))
+      (ffi-write-f32 st (fx* i 4) (f64* hundredth (f64 (fxmod (fx+ r c) 5))))
+      (fill-cache! w st d (fx+ i 1) n hundredth))))
+
+;; Fills the gradients: 0.1 cos(17 r + c + 3), in single precision.
+(def- fill-grads! ((g int) (d i64) (i i64) (n i64) (tenth f64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn
+      (ffi-write-f32 g (fx* i 4) (f64* tenth (c-cosf (f64 (fx+ (fx+ (fx* (fx/ i d) 17) (fxmod i d)) 3)))))
+      (fill-grads! g d (fx+ i 1) n tenth))))
+
+;; Whether |x - y| is at most 1e-6. A NaN is not.
+(def- close? ((x f64) (y f64)) -> bool
+  (let ((e (f64- x y))) (or (f64= e 1.0e-6) (f64= e -1.0e-6) (and (f64< e 1.0e-6) (f64< -1.0e-6 e)))))
+
+;; Whether elements i to n - 1 of the updated rows match the reference step from the old weights w, state st and gradients g.
+(def- updates-close? ((w int) (st int) (g int) (out-w int) (out-st int) (slots int) (d i64) (i i64) (n i64)
+                      (lr f64) (eps f64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let* ((k (fx+ (fx* (u32-at slots (fx/ i d)) d) (fxmod i d)))
+           (gv (f32-at g i))
+           (m1 (f64+ (f32-at st k) (f64* gv gv)))
+           (w1 (f64- (f32-at w k) (f64* lr (f64/ gv (f64+ (f64sqrt m1) eps))))))
+      (and (close? (f32-at out-w i) w1) (close? (f32-at out-st i) m1)
+           (updates-close? w st g out-w out-st slots d (fx+ i 1) n lr eps)))))
+
+;; Whether the dirty flag of every slot in ss is 1.
+(def- all-dirty? ((dirty int) (ss (list i64))) -> bool !ffi
+  (or (null ss) (and (fx= (u32-at dirty (car ss)) 1) (all-dirty? dirty (cdr ss)))))
+
+;; One Adagrad step on 6 of 16 cached rows of d floats, then a gather of the new weights and state. Returns 0 when they
+;; match the 64-bit reference and the dirty flags are set, 1 to 3 when a launch fails, 4 on a mismatch.
+(def- adagrad-step ((cu int) (dir str) (d i64) (off i64)) -> i64 (!io !fs-ro !try !ffi)
+  (let* ((cs 16) (m 6) (lr-bits 1008981770) (eps-bits 841731191)
+         (ka (load-kernel! cu dir "alien_emb_cache_adagrad_update_f32"))
+         (ks (load-kernel! cu dir "alien_emb_cache_scatter_f32"))
+         (kg (load-kernel! cu dir "alien_emb_cache_gather_f32"))
+         (slots (u32-block (update-slots)))
+         (cache-n (fx* cs d)) (rows-n (fx* m d)) (cb (fx* cache-n 4)) (mb (fx* rows-n 4))
+         (h-w (zeroed cb)) (h-st (zeroed cb)) (h-g (block mb)) (h-ow (block mb)) (h-ost (block mb)) (h-dirty (zeroed (fx* cs 4)))
+         (_c (fill-cache! h-w h-st d 0 cache-n (float-of-bits lr-bits)))
+         (_g (fill-grads! h-g d 0 rows-n (float-of-bits 1036831949)))
+         (b-w (dev-alloc! cu (fx+ cb off))) (b-st (dev-alloc! cu (fx+ cb off))) (b-g (dev-alloc! cu (fx+ mb off)))
+         (d-slots (dev-alloc! cu (fx* m 4))) (d-dirty (dev-alloc! cu (fx* cs 4)))
+         (d-ow (dev-alloc! cu mb)) (d-ost (dev-alloc! cu mb))
+         (d-w (+ b-w off)) (d-st (+ b-st off)) (d-g (+ b-g off)))
+    (upload! cu d-w h-w cb)
+    (upload! cu d-st h-st cb)
+    (upload! cu d-g h-g mb)
+    (upload! cu d-slots slots (fx* m 4))
+    (upload! cu d-dirty h-dirty (fx* cs 4))
+    (cond
+      ((not (and (fx= (launch cu (cdr ka) m 256
+                              (list (p64 d-slots) (p64 m) (p64 d-g) (p64 rows-n) (p64 d-w) (p64 cache-n) (p64 d-st) (p64 cache-n)
+                                    (p64 d-dirty) (p64 cs) (p32 m) (p32 cs) (p32 d) (p32 lr-bits) (p32 eps-bits))) 0)
+                 (fx= (sync-context cu) 0))) 1)
+      ((not (fx= (launch cu (cdr kg) m 256 (copy-params d-w cache-n d-slots m d-ow rows-n cs d)) 0)) 2)
+      ((not (and (fx= (launch cu (cdr kg) m 256 (copy-params d-st cache-n d-slots m d-ost rows-n cs d)) 0)
+                 (fx= (sync-context cu) 0))) 3)
+      (t
+       (download! cu h-ow d-ow mb)
+       (download! cu h-ost d-ost mb)
+       (download! cu h-dirty d-dirty (fx* cs 4))
+       (let ((ok (and (all-dirty? h-dirty (update-slots))
+                      (updates-close? h-w h-st h-g h-ow h-ost slots d 0 rows-n (float-of-bits lr-bits) (float-of-bits eps-bits)))))
+         (dev-free-all! cu (list b-w b-st b-g d-slots d-dirty d-ow d-ost))
+         (unload-all! cu (list ka ks kg))
+         (free-all (list h-w h-st h-g h-ow h-ost h-dirty slots))
+         (if ok 0 4))))))
+
+;; ---- Launches that must trap ----
+
+;; x when mode is k, otherwise y.
+(def- pick ((mode i64) (k i64) (x int) (y int)) -> int (if (fx= mode k) x y))
+
+;; Kernel under test in a mode: 0 to 8 scatter, 9 to 11 gather, 12 and up adagrad.
+(def- mode-kernel ((mode i64)) -> str
+  (cond ((fx>= mode 12) "alien_emb_cache_adagrad_update_f32")
+        ((fx>= mode 9) "alien_emb_cache_gather_f16")
+        (t "alien_emb_cache_scatter_f32")))
+
+;; The slot indices a mode uploads first: mode 1 has one past the last slot.
+(def- mode-slots ((mode i64)) -> (list i64) (list 0 (if (fx= mode 1) 4 3)))
+
+;; Parameters of a mode. ds are the five device buffers.
+(def- mode-params ((mode i64) (ds (list int))) -> (list (pair i64 int))
+  (let* ((d (cond ((fx= mode 2) 0) ((fx= mode 3) 65537) ((fx= mode 4) 4294967295) (t 8)))
+         (m (cond ((fx= mode 5) 16777217) ((fx= mode 20) 5) (t 2)))
+         (rows-n (pick mode 20 40 16)) (slots-n (pick mode 20 5 2)) (cache-n (pick mode 6 31 32))
+         (d0 (cond ((fx= mode 10) (+ (nth 0 ds) 1)) ((fx= mode 18) 0) (t (nth 0 ds))))
+         (d1 (nth 1 ds)) (d2 (nth 2 ds)))
+    (cond
+      ((fx>= mode 12)
+       (list (p64 d1) (p64 slots-n) (p64 d0) (p64 rows-n) (p64 d2) (p64 cache-n) (p64 (nth 3 ds)) (p64 cache-n)
+             (p64 (pick mode 19 0 (nth 4 ds))) (p64 (pick mode 15 3 4)) (p32 m) (p32 4) (p32 d)
+             (p32 (cond ((fx= mode 13) 3212836864) ((fx= mode 16) 2139095040) (t 1008981770)))
+             (p32 (cond ((fx= mode 14) 0) ((fx= mode 17) 2139095040) (t 841731191)))))
+      ((fx>= mode 9)
+       (list (p64 d2) (p64 cache-n) (p64 d1) (p64 slots-n) (p64 d0) (p64 rows-n) (p32 m) (p32 4) (p32 d)))
+      (t
+       (list (p64 d0) (p64 rows-n) (p64 d1) (p64 slots-n) (p64 d2) (p64 cache-n) (p32 m) (p32 4) (p32 d))))))
+
+;; Uploads two slot indices to device address d.
+(def- upload-slots! ((cu int) (d int) (vs (list i64))) -> bool !ffi
+  (let ((p (u32-block vs))) (upload! cu d p 8) (c-free p) t))
+
+;; Runs the launch of one mode in this process. Returns the exit status.
+(def- trap-child ((dir str) (mode i64)) -> i64 (!io !fs-ro !try !ffi)
+  (let ((cu (load-cuda!)))
+    (if (or (= cu 0) (not (fx= (cu-init cu) 0)) (= (open-context! cu) 0))
+      90
+      (let* ((k (load-kernel! cu dir (mode-kernel mode)))
+             (d0 (dev-alloc! cu 256)) (d1 (dev-alloc! cu 256)) (d2 (dev-alloc! cu 256)) (d3 (dev-alloc! cu 256))
+             (d4 (dev-alloc! cu 256)))
+        (upload-slots! cu d1 (mode-slots mode))
+        (if (fx= mode 11) (upload-slots! cu d1 (list 99 3)) nil)
+        (let* ((gx (cond ((fx= mode 7) 3) ((fx= mode 20) 5) (t 2)))
+               (rc (launch cu (cdr k) gx (if (fx= mode 8) 128 256) (mode-params mode (list d0 d1 d2 d3 d4))))
+               (r (if (fx= rc 0) (sync-context cu) rc)))
+          (c-free cu)
+          (cond ((fx= r 0) 0) ((fx= r 719) 19) (t 50)))))))
+
+;; Runs a mode in a new process, because a trap ruins its CUDA context. Returns its exit status, or 99 when it crashed.
+(def- run-child ((self str) (dir str) (mode i64)) -> i64 !ffi
+  (let ((args (list (c-text self) (c-text dir) (c-text "--trap") (c-text (str mode)))) (argv (zeroed 40)))
+    (put-ptrs! argv 0 args)
+    (let ((pid (c-fork)))
+      (if (fx= pid 0) (progn (c-execv self argv) (c-exit-now 91)) nil)
+      (if (fx< pid 0) (error "gpu_driver: fork failed") nil)
+      (let* ((cell (zeroed 4)) (got (c-waitpid pid cell 0)) (st (ffi-read-i32 cell 0)))
+        (free-all (cons cell (cons argv args)))
+        (if (not (fx= got pid)) (error "gpu_driver: waitpid failed") nil)
+        (if (fx= (fxand st 127) 0) (fxand (fxshr st 8) 255) 99)))))
+
+;; Stores the pointers ps at p from index i on.
+(def- put-ptrs! ((p int) (i i64) (ps (list int))) -> bool !ffi
+  (if (null ps) t (progn (ffi-write-ptr p (fx* i 8) (car ps)) (put-ptrs! p (fx+ i 1) (cdr ps)))))
+
+;; Runs each mode of ms. Returns 0 when all exit with want, or base plus the position of the first that does not.
+(def- run-modes ((self str) (dir str) (ms (list i64)) (want i64) (base i64)) -> i64 !ffi
+  (cond ((null ms) 0)
+        ((not (fx= (run-child self dir (car ms)) want)) base)
+        (t (run-modes self dir (cdr ms) want (fx+ base 1)))))
+
+;; ---- Program ----
+
+;; Runs the parity checks for one row width. Returns 0 or the exit code of the first that fails.
+(def- check-width ((cu int) (dir str) (d i64)) -> i64 (!io !fs-ro !try !ffi)
+  (cond
+    ((not (fx= (scatter-gather cu dir "f32" 4 d 0) 0)) 10)
+    ((not (fx= (scatter-gather cu dir "f32" 4 d 4) 0)) 11)
+    ((not (fx= (scatter-gather cu dir "bf16" 2 d 0) 0)) 12)
+    ((not (fx= (scatter-gather cu dir "bf16" 2 d 2) 0)) 13)
+    ((not (fx= (scatter-gather cu dir "f16" 2 d 0) 0)) 14)
+    ((not (fx= (scatter-gather cu dir "f16" 2 d 2) 0)) 15)
+    ((not (fx= (adagrad-step cu dir d 0) 0)) 16)
+    ((not (fx= (adagrad-step cu dir d 4) 0)) 17)
+    (t 0)))
+
+;; Checks every row width of ds. Returns 0 or the first failure.
+(def- check-widths ((cu int) (dir str) (ds (list i64))) -> i64 (!io !fs-ro !try !ffi)
+  (if (null ds)
+    0
+    (let ((rc (check-width cu dir (car ds)))) (if (fx= rc 0) (check-widths cu dir (cdr ds)) rc))))
+
+;; Runs the valid modes, then the 18 that must trap.
+(def- check-traps ((self str) (dir str)) -> i64 (!io !ffi)
+  (let ((ok (run-modes self dir (list 0 9 12) 0 20)))
+    (if (not (fx= ok 0))
+      ok
+      (let ((rc (run-modes self dir (list 1 2 3 4 5 6 7 8 10 11 13 14 15 16 17 18 19 20) 19 30)))
+        (if (fx= rc 0)
+          (print "[OK] gpu_cr19_emb_cache_parity_traps (f32/bf16/f16 scatter+gather+adagrad x 6 dims x aligned/+2B/+4B + 18x 719 traps + 3x OK)")
+          nil)
+        rc))))
+
+;; Prints why the GPU part cannot run and returns the skip status.
+(def- skip ((why str)) -> i64 !io (progn (print (cat "[SKIP] gpu_cr19_emb_cache: " why)) 77))
+
+;; Runs the parity checks in one context and then, unless sanitize is set, the launches in child processes.
+(def- run-all ((self str) (dir str) (sanitize bool)) -> i64 (!io !fs-ro !try !ffi)
+  (let ((cu (load-cuda!)))
+    (cond
+      ((= cu 0) (skip "libcuda not found"))
+      ((not (and (fx= (cu-init cu) 0) (has-device? cu))) (unload-cuda! cu) (skip "no CUDA GPU"))
+      (t
+       (let* ((ctx (open-context! cu))
+              (_open (if (= ctx 0) (error "gpu_driver: no context on device 0") nil))
+              (rc (check-widths cu dir (list 1 13 37 64 128 130))))
+         (if (fx= rc 0)
+           (progn (must! "cuCtxDestroy" (call-c-fn (c-fn (c-ptr) -> i32) (entry cu 4) ctx)) (unload-cuda! cu))
+           nil)
+         (cond ((not (fx= rc 0)) rc) (sanitize 0) (t (check-traps self dir))))))))
+
+;; Program entry.
+(def main () -> i64 (!io !fs-ro !try !ffi)
+  (let* ((argv (sys-argv)) (n (length argv)))
+    (cond
+      ((fx< n 2) (print-err "usage: gpu_driver <ptx-dir> [--sanitize | --trap <mode>]") 2)
+      ((and (fx> n 3) (equal (nth 2 argv) "--trap")) (trap-child (nth 1 argv) (int (nth 3 argv))))
+      (t (run-all (nth 0 argv) (nth 1 argv) (and (fx> n 2) (equal (nth 2 argv) "--sanitize")))))))

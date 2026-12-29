@@ -1,0 +1,298 @@
+;;; tests/ml/ffi/dw_stream_drivers/mock_probe.aln -- Streams batches through mock_cuda.als and fails every driver call in turn.
+;;;
+;;; Four configurations each stream six random frames, first on the CPU backend and then on the CUDA and automatic ones. All
+;;; batches must equal the CPU's byte for byte. Then the same stream runs once per driver call with that call failing: the
+;;; stream must report the failure where its header says, and leave no device memory, host memory or handle behind.
+
+(import dw_native :only (block zeroed release! create-stream! open-mem! start-stream! acquire! release-slab! destroy-stream!))
+
+(extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+
+;; Rows, dense features, tables, event sequences, events kept per sequence, labels, and whether offsets are 32-bit.
+(struct Shape (b i64) (d i64) (tables i64) (seqs i64) (keep i64) (labels i64) (narrow bool))
+
+;; Everything a run needs: the shape and its index, the shard and its size, the CPU batches, and the functions of the mock.
+(struct Env (sh Shape) (index i64) (shard int) (size i64) (gold int) (reset int) (state int))
+
+;; The backend of a run (0 automatic, 1 CPU, 2 CUDA) and the driver call that fails: call k of function sym by role.
+(struct Plan (backend i64) (sym i64) (k i64) (role i64))
+
+;; How a run went: the status of create, the last status of the stream, the status of the first destroy, and the backend of
+;; the last batch.
+(struct Outcome (created i64) (end i64) (closed i64) (used i64))
+
+;; Statuses of rt_dw_stream.h.
+(defmacro again () 1)
+(defmacro eof () 2)
+(defmacro invalid () -1)
+(defmacro cuda-error () -6)
+(defmacro unavailable () -7)
+(defmacro busy () -8)
+
+;; Frames per shard, and room for the six columns of one batch.
+(defmacro batches () 6)
+(defmacro gold-bytes () 4096)
+
+;; Stops the program unless ok.
+(def- ck ((e Env) (p Plan) (what str) (ok bool)) -> bool
+  (if ok
+    t
+    (error (cat "FAIL mock CUDA: " what " (shape " (str (env-index e)) " backend " (str (plan-backend p)) " fail "
+                (str (plan-sym p)) "." (str (plan-k p)) "." (str (plan-role p)) ")"))))
+
+;; ---- Random frames ----
+
+;; Next word of the xorshift64 generator with its state at cell, modulo n.
+(def- rnd ((cell int) (n int)) -> int !ffi
+  (let* ((x0 (ffi-read-u64 cell 0))
+         (x1 (u64-xor x0 (u64-shl x0 13)))
+         (x2 (u64-xor x1 (u64-shr x1 7)))
+         (x3 (u64-xor x2 (u64-shl x2 17))))
+    (ffi-write-u64 cell 0 x3)
+    (mod x3 n)))
+
+;; A random number below n as a small integer.
+(def- rnd-small ((cell int) (n i64)) -> i64 !ffi
+  (let ((v (rnd cell n))) (if (fixnump v) v (error "mock_probe: random number out of range"))))
+
+;; Stores v at p in 4 or 8 bytes.
+(def- put-word! ((p int) (off i64) (width i64) (v int)) -> i64 !ffi
+  (progn (if (fx= width 4) (ffi-write-i32 p off v) (ffi-write-u64 p off v)) (fx+ off width)))
+
+;; Stores n random words below limit from off on. Returns the offset after them.
+(def- put-random! ((f int) (off i64) (width i64) (rs int) (n i64) (limit int)) -> i64 !ffi
+  (if (fx= n 0) off (put-random! f (put-word! f off width (rnd rs limit)) width rs (fx- n 1) limit)))
+
+;; Stores n floats r / 7 - 100, computed in single precision, for random r below 10000.
+(def- put-features! ((f int) (off i64) (rs int) (n i64)) -> i64 !ffi
+  (if (fx= n 0)
+    off
+    (progn
+      (ffi-write-f32 f off (f64/ (f64 (rnd-small rs 10000)) 7.0))
+      (ffi-write-f32 f off (f64- (ffi-read-f32 f off) 100.0))
+      (put-features! f (fx+ off 4) rs (fx- n 1)))))
+
+;; Stores offsets i to n: 0, then random steps up to total, which is also the last one.
+(def- put-offsets! ((f int) (off i64) (width i64) (rs int) (i i64) (n i64) (prev i64) (total i64)) -> i64 !ffi
+  (if (fx> i n)
+    off
+    (let ((v (cond ((fx= i 0) prev) ((fx= i n) total) (t (fx+ prev (rnd-small rs (fx+ (fx- total prev) 1)))))))
+      (put-offsets! f (put-word! f off width v) width rs (fx+ i 1) n v total))))
+
+;; n random sequence lengths below 5, first to last.
+(def- lengths ((rs int) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx= n 0) (reverse acc) (lengths rs (fx- n 1) (cons (rnd-small rs 5) acc))))
+
+;; Stores the words xs from off on.
+(def- put-words! ((f int) (off i64) (width i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) off (put-words! f (put-word! f off width (car xs)) width (cdr xs))))
+
+;; Sum of xs.
+(def- total ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
+
+;; Marks off as the start of column c. Returns off.
+(def- column! ((f int) (c i64) (off i64)) -> i64 !ffi (progn (ffi-write-i64 f (fx+ 64 (fx* c 8)) off) off))
+
+;; Writes a random frame of shape h at f. Returns its size.
+(def- write-frame! ((h Shape) (f int) (rs int)) -> i64 !ffi
+  (let* ((b (shape-b h)) (width (if (shape-narrow h) 4 8))
+         (ns (if (fx> (shape-tables h) 0) (rnd-small rs 9) 0))
+         (ls (lengths rs (fx* b (shape-seqs h)) nil)) (nu (total ls 0))
+         (c1 (put-features! f (column! f 0 120) rs (fx* b (shape-d h))))
+         (c2 (put-offsets! f (column! f 1 c1) width rs 0 (fx* b (shape-tables h)) 0 ns))
+         (c3 (put-random! f (column! f 2 c2) 8 rs ns 18446744073709551615))
+         (c4 (put-words! f (column! f 3 c3) 4 ls))
+         (c5 (put-random! f (column! f 4 c4) 8 rs nu 18446744073709551615))
+         (c6 (put-random! f (column! f 5 c5) 4 rs (fx* b (shape-labels h)) 4294967295))
+         (size (put-random! f (column! f 6 c6) 4 rs (fx* b (shape-labels h)) 4294967295)))
+    (put-words! f 0 4
+      (list 1464093761 1 120 (if (shape-narrow h) 16777216 0) b (shape-d h) (shape-tables h) (shape-seqs h) (shape-keep h)
+            (shape-labels h)))
+    (put-words! f 40 8 (list ns nu size))
+    size))
+
+;; Appends n frames to the shard. Returns its size.
+(def- write-shard! ((h Shape) (shard int) (rs int) (n i64) (size i64)) -> i64 !ffi
+  (if (fx= n 0) size (write-shard! h shard rs (fx- n 1) (fx+ size (write-frame! h (ffi-ptr-add shard size) rs)))))
+
+;; ---- One stream ----
+
+;; Stores the floats xs at p.
+(def- put-f32s! ((p int) (i i64) (xs (list f64))) -> int !ffi
+  (if (null xs) p (progn (ffi-write-f32 p (fx* i 4) (car xs)) (put-f32s! p (fx+ i 1) (cdr xs)))))
+
+;; The configuration for backend. Its tables follow it in the same block: row counts at 96, means at 120, scales at 136.
+(def- config ((h Shape) (backend i64)) -> int !ffi
+  (let ((c (zeroed 152)) (b (shape-b h)))
+    (put-words! c 0 4
+      (list b (shape-d h) (shape-tables h) (shape-seqs h) (shape-keep h) (shape-labels h) backend 0 (if (shape-narrow h) 2 4)))
+    (put-words! c 40 8 (list (if (fx> (shape-tables h) 0) 9 0) (fx* 4 (fx* b (shape-seqs h))) 8192))
+    (ffi-write-ptr c 64 (ffi-ptr-add c 96))
+    (ffi-write-u64 c 72 18369614221190020847)
+    (ffi-write-ptr c 80 (ffi-ptr-add c 120))
+    (ffi-write-ptr c 88 (ffi-ptr-add c 136))
+    (put-words! c 96 8 (list 17 1000000007 2305843009213693957))
+    (put-f32s! (ffi-ptr-add c 120) 0 (list -2.0 -1.0 0.0 1.0))
+    (put-f32s! (ffi-ptr-add c 136) 0 (list 0.25 0.5 0.75 1.0))
+    c))
+
+;; Bytes of one element of column i. Offsets are 32-bit when narrow.
+(def- element-size ((i i64) (narrow bool)) -> i64
+  (cond ((fx= i 0) 2) ((fx= i 1) (if narrow 4 8)) ((fx< i 4) 8) (t 4)))
+
+;; Handles columns i to 5 of slab v at position off of the CPU batch at gold: stores them there when keep is set, or else
+;; compares them. Each column is preceded by its element count. Returns whether all were equal.
+(def- match-columns! ((v int) (gold int) (narrow bool) (keep bool) (i i64) (off i64)) -> bool !ffi
+  (if (fx= i 6)
+    t
+    (let* ((arg (fx+ 120 (fx* i 24))) (data (ffi-read-ptr v arg)) (n (ffi-read-i64-fx v (fx+ arg 8)))
+           (bytes (fx* n (element-size i narrow))) (at (ffi-ptr-add gold (fx+ off 8))) (next (fx+ off (fx+ 8 bytes))))
+      (if (fx> next (gold-bytes)) (error "mock_probe: a batch is larger than its CPU copy may be") nil)
+      (if keep
+        (progn (ffi-write-i64 gold off n) (if (fx> bytes 0) (ffi-memcpy at data bytes) nil))
+        nil)
+      (and (= (ffi-read-i64 gold off) n) (or (fx= bytes 0) (fx= (c-memcmp at data bytes) 0))
+           (match-columns! v gold narrow keep (fx+ i 1) next)))))
+
+;; Polls st for its next batch in slab v on compute stream q, for up to 20 seconds. After an automatic fallback the CPU
+;; backend refuses a compute stream, so the poll goes on without one. Returns (status . stream).
+(def- poll! ((e Env) (p Plan) (st int) (v int) (q int) (until int)) -> (pair i64 int) (!io !ffi)
+  (let ((rc (acquire! st q v)))
+    (if (or (fx= rc (again)) (and (fx= rc (invalid)) (not (= q 0))))
+      (progn
+        (ck e p "a batch within 20 seconds" (< (sys-time-ns) until))
+        (c-usleep 50)
+        (poll! e p st v (if (fx< rc 0) 0 q) until))
+      (cons rc q))))
+
+;; Takes batches of st from number n on until a call fails or the shard ends. Returns (status . backend of the last batch).
+(def- drain! ((e Env) (p Plan) (st int) (v int) (q int) (n i64) (used i64)) -> (pair i64 i64) (!io !ffi)
+  (let* ((got (poll! e p st v q (+ (sys-time-ns) 20000000000))) (rc (car got)))
+    (if (not (fx= rc 0))
+      (progn (ck e p "all batches before the end" (or (not (fx= rc (eof))) (fx= n (batches)))) (cons rc used))
+      (let ((backend (ffi-read-i32 v 264)))
+        (ck e p "no batch after the last" (fx< n (batches)))
+        (ck e p "batches in order" (= (ffi-read-i64 v 16) n))
+        (ck e p "a batch equal to the CPU's"
+            (match-columns! v (ffi-ptr-add (env-gold e) (fx* n (gold-bytes))) (shape-narrow (env-sh e))
+                            (fx= (plan-backend p) 1) 0 0))
+        (ck e p "a leased stream is busy"
+            (or (not (fx= n 1)) (fx= (plan-sym p) 1) (fx= (destroy-stream! st) (busy))))
+        (let ((freed (release-slab! st v)))
+          (if (not (fx= freed 0))
+            (cons freed backend)
+            (progn
+              (ck e p "a second release is invalid" (fx= (release-slab! st v) (invalid)))
+              (drain! e p st v (cdr got) (fx+ n 1) backend))))))))
+
+;; Closes the source at src, which no stream took.
+(def- close-source! ((src int)) -> bool !ffi
+  (progn (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr src 16) (ffi-read-ptr src 24)) t))
+
+;; Streams the whole shard on the plan's backend.
+(def- run ((e Env) (p Plan)) -> Outcome (!io !ffi)
+  (let ((cfg (config (env-sh e) (plan-backend p))) (src (block 32)) (cell (block 8)) (v (block 272)))
+    (ck e p "open the shard" (fx= (open-mem! (env-shard e) (env-size e) src) 0))
+    (ffi-write-ptr cell 0 cfg)
+    (let* ((created (create-stream! cell src cfg)) (st (ffi-read-ptr cell 0))
+           (out
+             (if (not (fx= created 0))
+               (progn (ck e p "no stream from a failed create" (= st 0)) (close-source! src) (make-outcome created 0 0 0))
+               (progn
+                 (ck e p "start once" (and (fx= (start-stream! st) 0) (fx= (start-stream! st) (invalid))))
+                 (let* ((last (drain! e p st v (if (fx= (plan-backend p) 1) 0 119) 0 0)) (closed (destroy-stream! st)))
+                   ;; A failed context query leaves the stream intact, so the caller can try again.
+                   (if (fx= closed (invalid)) (ck e p "a second destroy" (fx= (destroy-stream! st) 0)) nil)
+                   (make-outcome 0 (car last) closed (cdr last)))))))
+      (release! (list v cell src cfg))
+      out)))
+
+;; ---- Injected failures ----
+
+;; Word i of the mock's state: live allocations, live handles, and whether the chosen call failed.
+(def- mock-state ((e Env) (i i64)) -> i64 !ffi (call-c-fn (c-fn (i64) -> i64) (env-state e) i))
+
+;; Whether sym is a function whose failure makes create fail: an allocation, a copy of the options, the module, a kernel, a
+;; stream or an event.
+(def- setup-call? ((sym i64)) -> bool
+  (or (fx= sym 6) (fx= sym 8) (fx= sym 10) (fx= sym 12) (fx= sym 14) (fx= sym 15) (fx= sym 19)))
+
+;; Whether o is the documented outcome of the plan's failure. On a worker thread it ends the stream. While the driver is
+;; opened it makes CUDA unavailable. During setup it fails create, and later only a failed context query or drain shows.
+(def- expected? ((p Plan) (o Outcome)) -> bool
+  (let ((sym (plan-sym p)) (made (fx= (outcome-created o) 0)))
+    (cond
+      ((fx= (plan-role p) 1) (and made (fx= (outcome-end o) (cuda-error)) (fx= (outcome-closed o) 0)))
+      ((and (fx<= sym 3) (fx= (plan-k p) 0))
+       (if (fx= (plan-backend p) 0) (and made (fx= (outcome-used o) 1)) (fx= (outcome-created o) (unavailable))))
+      ((setup-call? sym) (fx= (outcome-created o) (cuda-error)))
+      (t (and made
+              ;; A batch that can't be acquired or released ends the stream. Any other late failure lets it run to the end.
+              (fx= (outcome-end o) (if (or (fx= sym 18) (fx= sym 21)) (cuda-error) (eof)))
+              (fx= (outcome-closed o)
+                   (cond ((fx= sym 1) (invalid)) ((or (fx= sym 17) (fx= sym 21) (fx= sym 22)) (cuda-error)) (t 0))))))))
+
+;; Clears the mock, frees its memory, and makes it fail call k of function sym by role.
+(def- reset-mock! ((reset int) (sym i64) (k i64) (role i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i32 i32 i32) -> i64) reset sym k role))
+
+;; Fails calls k, k + 1, ... of the plan's function until a run makes fewer. Returns hits plus the number that failed.
+(def- fail-each! ((e Env) (p Plan) (hits i64)) -> i64 (!io !ffi)
+  (reset-mock! (env-reset e) (plan-sym p) (plan-k p) (plan-role p))
+  (let ((o (run e p)))
+    (if (fx= (mock-state e 2) 0)
+      (progn
+        (ck e p "a clean run"
+            (and (fx= (outcome-created o) 0) (fx= (outcome-end o) (eof)) (fx= (outcome-closed o) 0) (fx= (outcome-used o) 2)
+                 (fx= (mock-state e 0) 0) (fx= (mock-state e 1) 0)))
+        hits)
+      ;; Only a failed record of a consumed batch keeps memory: the slab ring and that output's two events.
+      (let ((faulted (if (and (fx= (plan-sym p) 21) (fx= (plan-role p) 0)) 1 0)))
+        (ck e p "the documented status" (expected? p o))
+        (ck e p "no leak" (and (fx= (mock-state e 0) faulted) (fx= (mock-state e 1) (fx* 2 faulted))))
+        (fail-each! e (make-plan (plan-backend p) (plan-sym p) (fx+ (plan-k p) 1) (plan-role p)) (fx+ hits 1))))))
+
+;; Runs fail-each! for functions sym to 23, both roles, and the automatic and CUDA backends. Function -1 never fails.
+(def- fail-all! ((e Env) (sym i64) (hits i64)) -> i64 (!io !ffi)
+  (if (fx= sym 24)
+    hits
+    (let* ((h0 (fail-each! e (make-plan 0 sym 0 0) hits)) (h1 (fail-each! e (make-plan 2 sym 0 0) h0))
+           (h2 (fail-each! e (make-plan 0 sym 0 1) h1)))
+      (fail-all! e (fx+ sym 1) (fail-each! e (make-plan 2 sym 0 1) h2)))))
+
+;; Checks shapes hs, the first of which has index i. Returns hits plus the number of injected failures.
+(def- check-shapes! ((hs (list Shape)) (i i64) (rs int) (reset int) (state int) (hits i64)) -> i64 (!io !ffi)
+  (if (null hs)
+    hits
+    (let* ((shard (block 32768)) (gold (block (fx* (batches) (gold-bytes))))
+           (e (make-env (car hs) i shard (write-shard! (car hs) shard rs (batches) 0) gold reset state))
+           (cpu (make-plan 1 0 0 0)) (o (run e cpu)))
+      (ck e cpu "the CPU backend" (and (fx= (outcome-created o) 0) (fx= (outcome-end o) (eof)) (fx= (outcome-closed o) 0)))
+      (let ((n (fail-all! e -1 hits)))
+        (release! (list shard gold))
+        (check-shapes! (cdr hs) (fx+ i 1) rs reset state n)))))
+
+;; Program entry.
+(def main () -> i64 (!io !ffi)
+  (let* ((lib (c-dlopen "libcuda.so.1" 2))
+         (reset (if (= lib 0) 0 (c-dlsym lib "mock_reset"))) (state (if (= lib 0) 0 (c-dlsym lib "mock_state")))
+         (rs (block 8)))
+    (if (or (= reset 0) (= state 0))
+      (progn (print-err "FAIL mock CUDA driver not loaded") 1)
+      (progn
+        (ffi-write-u64 rs 0 88172645463325252)
+        (let ((hits (check-shapes!
+                      (list (make-shape 3 4 2 2 3 2 nil) (make-shape 2 3 3 1 2 1 t) (make-shape 2 0 3 0 0 0 t)
+                            (make-shape 1 1 0 1 2 0 nil))
+                      0 rs reset state 0)))
+          (release! (list rs))
+          (reset-mock! reset -1 0 0)
+          (if (fx> hits 700) nil (error (cat "FAIL mock CUDA: only " (str hits) " driver calls failed")))
+          (if (fx= (c-dlclose lib) 0) nil (error "FAIL mock CUDA: dlclose"))
+          (print (cat "[PASS] mock CUDA: batches equal the CPU backend; " (str hits)
+                      " injected driver failures unwind without leaks"))
+          0)))))

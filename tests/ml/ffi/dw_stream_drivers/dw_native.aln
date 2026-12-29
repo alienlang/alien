@@ -1,0 +1,94 @@
+;;; tests/ml/ffi/dw_stream_drivers/dw_native.aln -- Calls of rt_dw_stream.h, which pass a 32-byte struct by value.
+;;;
+;;; rt_dw_source_t holds four pointers, so every supported C ABI passes and returns it in memory:
+;;;   - x86-64 SysV: a parameter is its four words on the stack, after the six integer registers. The caller of a function
+;;;     that returns one passes the address of the result as a hidden first argument.
+;;;   - AArch64: a parameter is the address of a copy. The address of a result goes in x8, which Alien can't set, so those
+;;;     builds link the dw_x8_* entry stubs that m15_dw_stream_ffi_test.aln assembles. Finding one tells the ABIs apart.
+;;; Alien reserves names that start with rt_ for its own runtime and can't import them, so every function of the header is
+;;; looked up by name. A program that holds that runtime itself must export its symbols (-rdynamic).
+
+(module dw_native
+  (export block zeroed release! macos? symbol needed create-stream! open-file! open-fd! open-mem!
+          start-stream! acquire! release-slab! destroy-stream!)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+
+  ;; A malloc or calloc result, which must not be null.
+  (def- owned ((p int)) -> int (if (= p 0) (error "dw_native: out of memory") p))
+
+  ;; A block of n bytes with undefined contents.
+  (def block ((n i64)) -> int !ffi (owned (c-malloc n)))
+
+  ;; A block of n zeros.
+  (def zeroed ((n i64)) -> int !ffi (owned (c-calloc 1 n)))
+
+  ;; Frees every block of ps.
+  (def release! ((ps (list int))) -> bool !ffi
+    (if (null ps) t (progn (c-free (car ps)) (release! (cdr ps)))))
+
+  ;; Whether this is macOS, by its C library's names. RTLD_DEFAULT is 0 on Linux, and dlsym rejects 0 on macOS.
+  (def macos? () -> bool !ffi (= (c-dlsym 0 "__errno_location") 0))
+
+  ;; Address of the C symbol name in the process, or 0. RTLD_DEFAULT is -2 on macOS, a handle that would crash glibc.
+  (def symbol ((name str)) -> int !ffi (c-dlsym (if (macos?) 18446744073709551614 0) name))
+
+  ;; Address of name, which must exist.
+  (def needed ((name str)) -> int !ffi
+    (let ((p (symbol name))) (if (= p 0) (error (cat "dw_native: missing symbol " name)) p)))
+
+  ;; rt_dw_stream_create(out, *src, cfg).
+  (def create-stream! ((out int) (src int) (cfg int)) -> i64 !ffi
+    (let ((f (needed "rt_dw_stream_create")))
+      (if (= (symbol "dw_x8_mem_open") 0)
+        (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr) -> i32) f
+                   out cfg 0 0 0 0 (ffi-read-ptr src 0) (ffi-read-ptr src 8) (ffi-read-ptr src 16) (ffi-read-ptr src 24))
+        (let* ((copy (block 32))
+               (_c (ffi-memcpy copy src 32))
+               (rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) f out copy cfg)))
+          (c-free copy)
+          rc))))
+
+  ;; 0 if the source at out was opened, or -1: a source without a read function is a failed open.
+  (def- opened ((out int)) -> i64 !ffi (if (= (ffi-read-ptr out 0) 0) -1 0))
+
+  ;; *out = rt_dw_source_file_open(path), with path the address of a C string.
+  (def open-file! ((path int) (out int)) -> i64 !ffi
+    (let ((stub (symbol "dw_x8_file_open")))
+      (if (= stub 0)
+        (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) (needed "rt_dw_source_file_open") out path)
+        (call-c-fn (c-fn (c-ptr c-ptr) -> void) stub path out))
+      (opened out)))
+
+  ;; *out = rt_dw_source_fd_open(fd).
+  (def open-fd! ((fd i64) (out int)) -> i64 !ffi
+    (let ((stub (symbol "dw_x8_fd_open")))
+      (if (= stub 0)
+        (call-c-fn (c-fn (c-ptr i32) -> c-ptr) (needed "rt_dw_source_fd_open") out fd)
+        (call-c-fn (c-fn (i32 c-ptr) -> void) stub fd out))
+      (opened out)))
+
+  ;; *out = rt_dw_source_mem_open(buf, n).
+  (def open-mem! ((buf int) (n int) (out int)) -> i64 !ffi
+    (let ((stub (symbol "dw_x8_mem_open")))
+      (if (= stub 0)
+        (call-c-fn (c-fn (c-ptr c-ptr u64) -> c-ptr) (needed "rt_dw_source_mem_open") out buf n)
+        (call-c-fn (c-fn (c-ptr u64 c-ptr) -> void) stub buf n out))
+      (opened out)))
+
+  ;; rt_dw_stream_start(st).
+  (def start-stream! ((st int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (needed "rt_dw_stream_start") st))
+
+  ;; rt_dw_stream_acquire_gpu_batch(st, stream, slab).
+  (def acquire! ((st int) (stream int) (slab int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u64 c-ptr) -> i32) (needed "rt_dw_stream_acquire_gpu_batch") st stream slab))
+
+  ;; rt_dw_stream_release_gpu_batch(st, slab).
+  (def release-slab! ((st int) (slab int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (needed "rt_dw_stream_release_gpu_batch") st slab))
+
+  ;; rt_dw_stream_destroy(st).
+  (def destroy-stream! ((st int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (needed "rt_dw_stream_destroy") st)))

@@ -1,0 +1,156 @@
+;;; tests/ml/ffi/dw_stream_drivers/whitebox_driver.aln -- Two paths of rt_dw_stream.c that its API can't reach on a CPU host.
+;;;
+;;;   1. Decoding a raw column with no rows, null buffers, or no element size.
+;;;   2. Tearing down a stream whose release could not record a CUDA event. The driver starts a CPU stream, plants the
+;;;      functions of whitebox_mocks.als and made-up handles in its CUDA state, and releases a batch. The stream must fault,
+;;;      keep the slab ring, and free everything else only while its context is alive.
+;;;
+;;; The arguments are <member>=<offset> for the members of struct rt_dw_stream listed in dw_layout.aln, because Alien can't
+;;; include the C file. m15_dw_stream_ffi_test.aln reads them from debug information.
+
+(import str :as s)
+(import dw_native :only (block zeroed release! create-stream! open-mem! start-stream! acquire! release-slab! destroy-stream!))
+
+(extern-c decode-column "dw_fs_decode_column"
+  ((dst c-ptr) (n u64) (width u32) (tag u32) (is-float i32) (src c-ptr) (src-n u64)) -> i32)
+(extern-c wb-hook "wb_hook" ((i i64)) -> c-ptr)
+(extern-c wb-count "wb_count" ((k i64)) -> i64)
+(extern-c wb-reset "wb_reset" ((dead i64)) -> i64)
+(extern-c c-dlopen "dlopen" ((path c-ptr) (mode i32)) -> c-ptr)
+(extern-c c-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+(extern-c c-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+(extern-c c-wait "pthread_cond_wait" ((c c-ptr) (m c-ptr)) -> i32)
+(extern-c c-yield "sched_yield" () -> i32)
+
+;; Stops the program unless ok.
+(def- ck ((what str) (ok bool)) -> bool (if ok t (error (cat "FAIL whitebox: " what))))
+
+;; Offsets of the members named by the arguments args.
+(def- offsets ((args (list str)) (acc (map str i64))) -> (map str i64)
+  (if (null args)
+    acc
+    (let ((eq-at (string-find (car args) "=" 0)))
+      (offsets (cdr args) (put acc (sub (car args) 0 eq-at) (int (sub (car args) (fx+ eq-at 1) (len (car args)))))))))
+
+;; Address of member name of stream st.
+(def- member ((st int) (at-of (map str i64)) (name str)) -> int !ffi (ffi-ptr-add st (get at-of name)))
+
+;; Stores v in member name of stream st.
+(def- plant! ((st int) (at-of (map str i64)) (name str) (v int)) -> i64 !ffi
+  (progn (ffi-write-ptr (member st at-of name) 0 v) 0))
+
+;; 1. A raw column (codec 0) of 32-bit lanes.
+(def- check-raw-decode! () -> bool !ffi
+  (let ((src (block 4)) (dst (zeroed 4)))
+    (ffi-write-i32 src 0 67305985)
+    (ck "no rows need no buffers" (fx= (decode-column 0 0 4 0 0 0 0) 1))
+    (ck "a row needs a destination" (fx= (decode-column 0 1 4 0 0 src 4) 0))
+    (ck "a row needs a source" (fx= (decode-column dst 1 4 0 0 0 4) 0))
+    (ck "a row needs an element size" (fx= (decode-column dst 1 0 0 0 src 0) 0))
+    (release! (list dst src))))
+
+;; A stream configuration: 2 rows, the CPU backend, 32-bit offsets, and 124-byte frames.
+(def- small-config () -> int !ffi
+  (let ((c (zeroed 96)))
+    (ffi-write-i32 c 0 2)
+    (ffi-write-i32 c 24 1)
+    (ffi-write-i32 c 32 2)
+    (ffi-write-i64 c 56 124)
+    c))
+
+;; Stores off as the end of columns k to 6 in the header at f.
+(def- end-columns! ((f int) (k i64) (off i64)) -> int !ffi
+  (if (fx= k 7) f (progn (ffi-write-i64 f (fx+ 64 (fx* k 8)) off) (end-columns! f (fx+ k 1) off))))
+
+;; A frame for small-config that has only the one zero offset: magic, version, header size, flags (32-bit offsets), rows,
+;; frame size, then where each column starts.
+(def- small-frame () -> int !ffi
+  (let ((f (zeroed 124)))
+    (ffi-write-i32 f 0 1464093761)
+    (ffi-write-i32 f 4 1)
+    (ffi-write-i32 f 8 120)
+    (ffi-write-i32 f 12 16777216)
+    (ffi-write-i32 f 16 2)
+    (ffi-write-i64 f 56 124)
+    (ffi-write-i64 f 64 120)
+    (ffi-write-i64 f 72 120)
+    (end-columns! f 2 124)))
+
+;; Acquires a batch of st in slab v, yielding while there is none (1) for up to 10 seconds. Returns the status.
+(def- wait-batch! ((st int) (v int) (until int)) -> i64 (!io !ffi)
+  (let ((rc (acquire! st 0 v)))
+    (if (fx= rc 1)
+      (progn (ck "a batch within 10 seconds" (< (sys-time-ns) until)) (c-yield) (wait-batch! st v until))
+      rc)))
+
+;; Plants the CUDA state of a healthy stream in st. Returns its host ring.
+(def- plant-cuda! ((st int) (at-of (map str i64))) -> int !ffi
+  (let ((lib (c-dlopen 0 2)) (ring (ffi-read-ptr (member st at-of "host_ring") 0)))
+    (ck "dlopen of the program" (not (= lib 0)))
+    (ck "a CPU stream has a host ring and no CUDA state"
+        (and (not (= ring 0)) (= (ffi-read-ptr (member st at-of "cu.lib") 0) 0) (= (ffi-read-ptr (member st at-of "cu.copy") 0) 0)
+             (= (ffi-read-ptr (member st at-of "output[0].ready") 0) 0) (= (ffi-read-ptr (member st at-of "output[1].ready") 0) 0)))
+    (plant! st at-of "cu.lib" lib)
+    (plant! st at-of "cu.ctx" 4660)
+    (plant! st at-of "cu.slabs" 1048576)
+    (plant! st at-of "cu.stage" 2097152)
+    (plant! st at-of "cu.copy" 12288)
+    (plant! st at-of "cu.module" 16384)
+    (plant! st at-of "cu.input_done" 20480)
+    (plant! st at-of "output[0].ready" 20481)
+    (plant! st at-of "output[1].ready" 20482)
+    (plant! st at-of "cu.cuCtxGetCurrent" (wb-hook 0))
+    (plant! st at-of "cu.cuEventRecord" (wb-hook 1))
+    (plant! st at-of "cu.cuStreamSynchronize" (wb-hook 2))
+    (plant! st at-of "cu.cuMemFree" (wb-hook 3))
+    (plant! st at-of "cu.cuMemFreeHost" (wb-hook 4))
+    (plant! st at-of "cu.cuStreamDestroy" (wb-hook 5))
+    (plant! st at-of "cu.cuModuleUnload" (wb-hook 6))
+    (plant! st at-of "cu.cuEventDestroy" (wb-hook 7))
+    ring))
+
+;; Waits on the stream's condition until its workers finished. The caller holds the lock.
+(def- await-finished! ((st int) (at-of (map str i64))) -> bool !ffi
+  (if (fx= (ffi-read-u8 (member st at-of "finished") 0) 0)
+    (progn (ck "wait for the workers" (fx= (c-wait (member st at-of "change") (member st at-of "mutex")) 0))
+           (await-finished! st at-of))
+    t))
+
+;; Whether the mocks counted these frees of slabs, stage and host memory, streams, modules and events.
+(def- counted? ((want (list i64)) (k i64)) -> bool !ffi
+  (or (null want) (and (fx= (wb-count k) (car want)) (counted? (cdr want) (fx+ k 1)))))
+
+;; 2. Faults a stream and destroys it, with its context dead or alive. CUDA_ERROR is -6.
+(def- check-faulted! ((at-of (map str i64)) (dead bool)) -> bool (!io !ffi)
+  (let ((cfg (small-config)) (frame (small-frame)) (src (block 32)) (cell (zeroed 8)) (v (block 272)))
+    (ck "open the frame" (fx= (open-mem! frame 124 src) 0))
+    (ck "create a stream" (fx= (create-stream! cell src cfg) 0))
+    (let* ((st (ffi-read-ptr cell 0)) (mutex (member st at-of "mutex")))
+      (ck "start the stream" (fx= (start-stream! st) 0))
+      (ck "acquire a batch" (fx= (wait-batch! st v (+ (sys-time-ns) 10000000000)) 0))
+      (wb-reset (if dead 1 0))
+      (ck "lock" (fx= (c-lock mutex) 0))
+      (let ((ring (plant-cuda! st at-of)))
+        (ck "unlock" (fx= (c-unlock mutex) 0))
+        (ck "the release fails" (fx= (release-slab! st v) -6))
+        (ck "lock" (fx= (c-lock mutex) 0))
+        (await-finished! st at-of)
+        (let ((final (ffi-read-i32 (member st at-of "final_status") 0)))
+          (ck "unlock" (fx= (c-unlock mutex) 0))
+          (ck "the stream ends with a CUDA error" (fx= final -6)))
+        (ck "a later acquire fails" (fx= (acquire! st 0 v) -6))
+        (ck "the destroy fails" (fx= (destroy-stream! st) -6))
+        (ck "the slab ring is kept" (fx= (wb-count 0) 0))
+        (if dead
+          (progn (ck "a dead context frees nothing" (counted? (list 0 0 0 0 0 0) 0)) (release! (list ring)))
+          (ck "a live context frees the rest" (counted? (list 0 1 1 1 1 2) 0)))))
+    (release! (list v cell src frame cfg))))
+
+;; Program entry.
+(def main () -> i64 (!io !ffi)
+  (let ((at-of (offsets (cdr (sys-argv)) (map))))
+    (check-raw-decode!)
+    (check-faulted! at-of nil)
+    (check-faulted! at-of t)
+    (print "[PASS] faulted CUDA release/destroy quarantine & zero-len RAW decode")
+    0))

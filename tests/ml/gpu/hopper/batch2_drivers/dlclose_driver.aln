@@ -1,0 +1,45 @@
+;;; tests/ml/gpu/hopper/batch2_drivers/dlclose_driver.aln -- Unloads libalien_h100_batch2.so on a thread that called it.
+;;;
+;;; A call attaches the library's runtime to the calling thread, which then runs the library's thread-specific data
+;;; destructor when it ends. That happens after dlclose here, so the process crashes unless the library is linked with
+;;; -z nodelete. The program isn't linked with the library. It is an Alien library with `main` as an alias of
+;;; b2_dlclose_main, because a callback on a foreign thread needs a runtime that can attach to it.
+;;; usage: dlclose_driver <library>. Exit codes: 0 success, 1 a failed step, 10 no argument.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-ptr) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (out c-ptr)) -> i32)
+
+;; Loads the library at path with RTLD_NOW, calls it and unloads it. Returns 0 or the number of the step that failed.
+(def- worker ((path int)) -> int !ffi
+  (let ((lib (c-dlopen path 2)))
+    (if (= lib 0)
+      1
+      (let ((f (c-dlsym lib "alien_h100_moe_workspace_bytes")))
+        (cond
+          ((= f 0) 2)
+          ((= (call-c-fn (c-fn (i32 i32 i32) -> u64) f 4096 8 2) 0) 2)
+          ((not (fx= (c-dlclose lib) 0)) 3)
+          (t 0))))))
+
+;; Runs worker on a thread of its own. The result cell starts as 7, so a thread that never ran can't read as success.
+(def dlclose-main ((argc i64) (argv int)) -> i64 !ffi
+  (if (fx< argc 2)
+    10
+    (let ((th (c-malloc 8))
+          (out (c-malloc 8)))
+      (if (or (= th 0) (= out 0))
+        1
+        (let* ((_seed (ffi-write-i64 out 0 7))
+               (started (c-create th 0 (ffi-callback worker ((p c-ptr)) -> c-ptr) (ffi-read-ptr argv 8)))
+               (joined (if (fx= started 0) (c-join (ffi-read-u64 th 0) out) -1))
+               (result (ffi-read-i64 out 0)))
+          (c-free th)
+          (c-free out)
+          (if (and (fx= started 0) (fx= joined 0) (= result 0)) 0 1))))))
+
+(export-c "b2_dlclose_main" dlclose-main ((argc i32) (argv c-ptr)) -> i32 :on-error 99)
