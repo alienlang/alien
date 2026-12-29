@@ -7,6 +7,7 @@
 (import audio_rt.nodes_rnn_vad_weights :as rvw)
 (import audio_rt.emit_x64 :as ex)
 (import dsp.driver_helpers :as dh)
+(import audio_rt.eval :as ev)
 ;; Staged upstream tree, or nil when absent.
 (def- find-rnnoise-src () -> (? str) (!fs-ro !exec)
   (dh/find-upstream "RNNOISE_SRC_DIR" "/tmp/adsp_rnnoise_p3_a5ea/rnnoise-1cbdbcf1283499bbb2230a6b0f126eb9b236defd" "src/denoise.c"))
@@ -90,16 +91,51 @@
     (and (b85-err? "~~~~~" 5) (b85-err? "     " 5) (b85-err? "abc" 3) (b85-err? "*****" 6)
          (b85-err? ";****" 5) (b85-err? "\\****" 5)
          (equal (rvw/b85-words crlf (len crlf) nil) (rvw/b85-words lf (len lf) nil)))))
+;; Encode unsigned words independently with division rather than the production decoder.
+;; The weight alphabet substitutes dollar/hash for semicolon/backslash digits.
+(def- encode-word ((u i64) (n i64) (acc str)) -> str
+  (if (fx= n 0) acc
+    (let* ((d (fxmod u 85)) (c (cond ((fx= d 17) 36) ((fx= d 50) 35) (t (fx+ d 42)))))
+      (encode-word (fx/ u 85) (fx- n 1) (cat (bytes-byte c) acc)))))
+;; Signed expectations come from input words, including the sign transition and maximum word.
+(def- word-reference ((words (list i64))) -> bool
+  (if (null words) t
+    (let* ((u (car words)) (text (encode-word u 5 ""))
+           (want (if (fx< u 2147483648) u (fx- u 4294967296))))
+      (and (equal (rvw/b85-words text 5 nil) (list (ev/VI want)))
+           (word-reference (cdr words))))))
+;; Put every legal digit in each positional weight; leading digits stop at the u32 limit.
+(def- digit-reference ((digit i64)) -> bool
+  (if (fx= digit 85) t
+    (and (word-reference (list digit (fx* digit 85) (fx* digit 7225) (fx* digit 614125)
+                              (fx* (fxmod digit 83) 52200625)))
+         (digit-reference (fx+ digit 1)))))
+;; Check stream order, CR/LF separators, prefix length and preservation of the caller's accumulator.
+(def- stream-reference () -> bool
+  (let* ((a (encode-word 2147483647 5 "")) (b (encode-word 2147483648 5 ""))
+         (text (cat a (bytes-byte 13) b (bytes-byte 10) (bytes-byte 13)))
+         (tail (list (ev/VI 123))))
+    (and (equal (rvw/b85-words text (len text) tail) (list (ev/VI 2147483647) (ev/VI -2147483648) (ev/VI 123)))
+         (equal (rvw/b85-words text 5 tail) (list (ev/VI 2147483647) (ev/VI 123)))
+         (equal (rvw/b85-words text 0 tail) tail))))
+;; This pure entry exercises decoding even when the upstream parity driver cannot run.
+(def check-reference () -> i64
+  (if (and (word-reference (list 0 1 84 85 2147483646 2147483647 2147483648 2147483649 4294967294 4294967295))
+           (digit-reference 0) (stream-reference)) 0 1))
 ;; Entry point: returns 0 on pass (or `[SKIP]` if upstream `RNNOISE_SRC_DIR` or `clang`/`clang++` is absent).
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (if (not (check-b85-words))
-    (progn (print-err "[FAIL] rnnoise_parity_test: b85-words validation failed") 1)
-    (let ((rsrc (find-rnnoise-src))
-          (cc (sh/which "clang"))
-          (cxx (sh/which "clang++")))
-      (cond
-        ((null rsrc) (progn (print "[SKIP] rnnoise_parity_test: RNNOISE_SRC_DIR not found") 0))
-        ((or (null cc) (equal cc "") (null cxx) (equal cxx ""))
-         (progn (print "[SKIP] rnnoise_parity_test: clang/clang++ not found") 0))
-        (t (sh/with-temp-dir "adsp_rnnoise_par"
-             (lambda ((tdir str)) (run-parity-and-bench cc cxx rsrc tdir))))))))
+  (cond
+    ((not (fx= (check-reference) 0))
+     (progn (print-err "[FAIL] rnnoise_parity_test: independent DSP reference") 1))
+    ((not (check-b85-words))
+     (progn (print-err "[FAIL] rnnoise_parity_test: b85-words validation failed") 1))
+    (t
+     (let ((rsrc (find-rnnoise-src))
+           (cc (sh/which "clang"))
+           (cxx (sh/which "clang++")))
+       (cond
+         ((null rsrc) (progn (print "[SKIP] rnnoise_parity_test: RNNOISE_SRC_DIR not found") 0))
+         ((or (null cc) (equal cc "") (null cxx) (equal cxx ""))
+          (progn (print "[SKIP] rnnoise_parity_test: clang/clang++ not found") 0))
+         (t (sh/with-temp-dir "adsp_rnnoise_par"
+              (lambda ((tdir str)) (run-parity-and-bench cc cxx rsrc tdir)))))))))

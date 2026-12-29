@@ -7,6 +7,7 @@
 (import dsp.spectral_oracle_test :as host)
 (import audio_rt.nodes_ns :as nns)
 (import dsp.driver_helpers :as dh)
+(import audio_rt.eval :as ev)
 ;; Staged upstream tree, or nil when the comparator cannot run.
 (def- find-webrtc () -> (? str) (!fs-ro !exec)
   (dh/find-upstream "WEBRTC_SRC_DIR" "/tmp/adsp_webrtc/webrtc-audio-processing-1.3" "webrtc/modules/audio_processing/ns/noise_suppressor.cc"))
@@ -159,9 +160,48 @@
 (def- check-invalid-level-def () -> i64 (!io !try)
   (if (and (eq (level-result -1) 'err) (eq (level-result 4) 'err) (not (eq (level-result 0) 'err)) (not (eq (level-result 3) 'err))) 0
     (progn (print-err "[FAIL] ns_parity_test: w8-ns-program level-def range is not exactly 0..3") 1)))
+;; Compare initialized binary32 cells with fixed values, including the element type.
+(def- image-floats ((got (vec ev/Val)) (want (list f64)) (i i64)) -> bool
+  (if (null want) (fx= i (len got))
+    (and (fx< i (len got))
+         (match (at got i) ((ev/VF x) (f64= x (fe/f32-round (car want)))) (_ nil))
+         (image-floats got (cdr want) (fx+ i 1)))))
+;; Missing regions and extra cells fail the reference comparison.
+(def- float-image ((sl ev/Slab) (name str) (want (list f64))) -> bool
+  (let ((got (ev/slab-get sl name))) (and got (image-floats got want 0))))
+;; Compare initialized integer cells with fixed values, including the element type.
+(def- image-ints ((got (vec ev/Val)) (want (list i64)) (i i64)) -> bool
+  (if (null want) (fx= i (len got))
+    (and (fx< i (len got))
+         (match (at got i) ((ev/VI x) (= x (car want))) (_ nil))
+         (image-ints got (cdr want) (fx+ i 1)))))
+;; Missing regions and extra cells fail the reference comparison.
+(def- int-image ((sl ev/Slab) (name str) (want (list i64))) -> bool
+  (let ((got (ev/slab-get sl name))) (and got (image-ints got want 0))))
+;; Frozen WebRTC 1.3 suppression_params.cc level rows and NoiseSuppressor constructor state.
+;; Inspect the initialized slab so common table corruption cannot hide behind backend agreement.
+(def- ns-init-reference ((rates (list i64)) (fused bool)) -> bool
+  (if (null rates) t
+    (let* ((sr (car rates)) (p (nns/w8-ns-program sr 2 fused))
+           (init (sc/sched-init p (sc/sched-empty p) sr)) (sl (sc/schedstate-slab (cdr init))))
+      (and (fx= (car init) 0)
+           (float-image sl "ns_lvl_ov" (list 1.0 1.0 1.1 1.25))
+           (float-image sl "ns_lvl_mg" (list 0.5 0.25 0.125 0.09))
+           (int-image sl "ns_lvl_ua" (list 0 1 1 1))
+           (int-image sl "ns_q_cnt" (list 66 133 200 1))
+           (int-image sl "ns_meta" (list -1 500 0 0))
+           (float-image sl "ns_sm" (list 0.5 0.5 0.5 0.0 0.0 0.5 0.0 0.0))
+           (float-image sl "ns_pm" (list 0.5 0.5 0.5 1.0 0.0 0.0 0.0 0.0))
+           (ns-init-reference (cdr rates) fused)))))
+;; This pure entry also runs without host compilers or staged upstream source trees.
+(def check-reference () -> i64
+  (if (and (ns-init-reference (list 16000 32000 48000) nil)
+           (ns-init-reference (list 16000 32000 48000) t)) 0 1))
 ;; Check the parameter bounds and run both parity paths independently.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (fx+ (check-invalid-level-def)
-       (sh/with-temp-dir "adsp_ns_par"
-         (lambda ((dir str)) (fx+ (check-rates (host/hosts "ns_parity_test" "") dir (list 16000 32000 48000))
-                                   (check-upstream dir))))))
+  (if (not (fx= (check-reference) 0))
+    (progn (print-err "[FAIL] ns_parity_test: independent DSP reference") 1)
+    (fx+ (check-invalid-level-def)
+         (sh/with-temp-dir "adsp_ns_par"
+           (lambda ((dir str)) (fx+ (check-rates (host/hosts "ns_parity_test" "") dir (list 16000 32000 48000))
+                                     (check-upstream dir)))))))
