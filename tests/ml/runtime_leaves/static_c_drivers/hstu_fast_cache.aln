@@ -1,0 +1,137 @@
+;;; Lifecycle of the CUfunction cache of the fast HSTU kernels (g_rt_hstu_fast in ext/ml/rt_cuda_hstu_fast.h): more live
+;;; sessions than slots, changes of the CUcontext, and rt_cuda_shutdown followed by a new rt_cuda_init.
+;;; Usage: hstu_fast_cache LIBCUDA, the path of the mock driver, or "-" for the real one. Prints HSTU_FAST_CACHE_OK, and
+;;; exits with status 1 after a failed check. m13_cr6_hstu_fast_test.aln builds it with link_driver.aln and runs it.
+;;; C types: RtState RtHstuFastFns g_rt_hstu_fast
+;;; C macros: RT_HANDLE_GEN_MASK RT_HSTU_FAST_ENTS RT_HSTU_FAST_NV
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w48_pure_drivers.c_fields :as c)
+
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
+(extern-c cuda-init "c_rt_cuda_init" ((st c-ptr) (need bool) (device i32) (err c-ptr) (size u64)) -> bool)
+(extern-c cuda-shutdown "c_rt_cuda_shutdown" ((st c-ptr)) -> void)
+(extern-c load-recsys "c_rt_cuda_ensure_plan_recsys_mod" ((st c-ptr) (code c-ptr) (err c-ptr) (size u64)) -> bool)
+(extern-c lookup "c_rt_hstu_fast_lookup" ((st c-ptr) (fns c-ptr)) -> bool)
+(extern-c select "c_rt_hstu_fast_select" ((st c-ptr) (eligible bool) (v i32) (fns c-ptr) (code c-ptr) (err c-ptr) (size u64)) -> i32)
+
+;; How many sessions live at once. The cache has fewer slots.
+(def- sessions () -> i64 18)
+
+;; Reports a failed check and returns how many failed (0 or 1).
+(def- check ((ok bool) (msg str)) -> i64 !io (if ok 0 (progn (print-err (cat "FAIL hstu_fast_cache: " msg)) 1)))
+
+;; Sum of the failures of f for i to n - 1.
+(def- failures ((f (fn (i64) i64 (!io !ffi))) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n) 0 (let ((bad (f i))) (fx+ bad (failures f (fx+ i 1) n)))))
+
+;; ---- Sessions ----
+
+;; A session without a socket directory, whose handles start at a seed of its own.
+(def- new-state ((i i64)) -> int !ffi
+  (c/fields! (k/given (c/size "RtState")) "RtState" "dir_fd" -1 "lock_fd" -1
+             "handle_seed" (fxand (fx+ 36984440 (fx* i 65537)) (c/const "RT_HANDLE_GEN_MASK"))))
+
+;; Text of an error buffer of n bytes, which must end inside it.
+(def- message ((p int) (n i64)) -> str !ffi
+  (let ((s (ffi-read-cstr p n))) (if (or (null s) (fx>= (len s) n)) "message without an end" s)))
+
+;; Starts CUDA for session i and loads the module of the plan kernels. The buffers are empty strings until the runtime
+;; reports an error.
+(def- cuda-up! ((st int) (i i64)) -> i64 !ffi
+  (k/scope
+    (let ((err (k/zbuf 256)) (code (k/zbuf 64)))
+      (if (and (cuda-init st t 0 err 256) (= (c/get st "RtState.cu.loaded") 1)) nil
+        (error (cat "rt_cuda_init of session " (str i) ": " (message err 256))))
+      (if (load-recsys st code err 256) 0
+        (error (cat "plan_recsys module of session " (str i) ": " (message code 64) " " (message err 256)))))))
+
+;; Slots that belong to a session, or to none when st is 0.
+(def- slots-of ((st int) (i i64)) -> i64 !ffi
+  (if (fx>= i (c/const "RT_HSTU_FAST_ENTS")) 0
+    (fx+ (if (= (c/get (c/elem (c/global "g_rt_hstu_fast") "g_rt_hstu_fast" i) "g_rt_hstu_fast.st") st) 1 0) (slots-of st (fx+ i 1)))))
+
+;; ---- Selection ----
+
+;; Whether the runtime stored a function at p: neither null nor the fill byte that was there before.
+(def- function-at? ((p int) (fill i64)) -> bool !ffi
+  (let ((f (ffi-read-u64 p 0))) (not (or (= f 0) (k/filled? p fill 0 8)))))
+
+;; Whether each column variant from v on has its three kernels.
+(def- variants? ((fns int) (fill i64) (v i64)) -> bool !ffi
+  (or (fx>= v (c/const "RT_HSTU_FAST_NV"))
+      (and (function-at? (c/elem fns "RtHstuFastFns.fwd" v) fill) (function-at? (c/elem fns "RtHstuFastFns.dq" v) fill)
+           (function-at? (c/elem fns "RtHstuFastFns.dkv" v) fill) (variants? fns fill (fx+ v 1)))))
+
+;; What is wrong with a strict selection of variant v (the kernels for D <= 32, 64 or 128), or "". It must resolve all 12
+;; functions, and every variant must have its shared-memory opt-in. fill is what the output held before the call.
+(def- select-problem ((st int) (v i64) (fill i64)) -> str !ffi
+  (k/scope
+    (let* ((fns (k/dirty (c/size "RtHstuFastFns") fill)) (code (k/zbuf 64)) (err (k/zbuf 256)) (r (select st t v fns code err 256)))
+      (cond
+        ((not (fx= r 1)) (cat "result " (str r) " " (message code 64) " " (message err 256)))
+        ((not (variants? fns fill 0)) "a column variant has no kernel")
+        ((not (and (function-at? (+ fns (c/offset "RtHstuFastFns.dbrel")) fill)
+                   (function-at? (+ fns (c/offset "RtHstuFastFns.dbdense")) fill)
+                   (function-at? (+ fns (c/offset "RtHstuFastFns.prep")) fill))) "a bias or scratch kernel is missing")
+        ((not (= (c/get fns "RtHstuFastFns.vmask") 7)) (cat "opt-in mask " (str (c/get fns "RtHstuFastFns.vmask"))))
+        (t "")))))
+
+;; Whether the cache has the functions of a session.
+(def- cached? ((st int)) -> bool !ffi (k/scope (lookup st (k/buf (c/size "RtHstuFastFns")))))
+
+;; Checks a strict selection over outputs full of either fill byte. It must also leave the functions in the cache.
+(def- check-select ((st int) (v i64) (msg str)) -> i64 (!io !ffi)
+  (let ((a (select-problem st v 165)) (b (select-problem st v 218)))
+    (fx+ (check (and (equal a "") (equal b "")) (cat msg ": " a " " b)) (check (cached? st) (cat msg ": selected but not cached")))))
+
+;; ---- Checks ----
+
+;; C1 and C4: with more sessions than slots, each one keeps all its variants, twice over.
+(def- check-eviction ((ss (list int)) (round i64)) -> i64 (!io !ffi)
+  (failures (lambda ((i i64)) -> i64
+              (check-select (nth i ss) (fxmod (fx+ i round) 3) (cat "C1 round " (str round) ": session " (str i)))) 0 (sessions)))
+
+;; C2: an entry also belongs to one CUcontext, here to that of the session or to other.
+(def- check-context ((st int) (other int)) -> i64 (!io !ffi)
+  (let* ((own (c/get st "RtState.cu.ctx")) (_a (c/put! st "RtState.cu.ctx" other))
+         (stale (check (not (cached? st)) "C2: entry matched a different CUcontext"))
+         (rebound (check-select st 1 "C2: no rebind under the new context")) (_b (c/put! st "RtState.cu.ctx" own))
+         (left (check (not (cached? st)) "C2: other context's entry matched after restore")))
+    (fx+ (fx+ stale rebound) (fx+ left (check-select st 2 "C2: no rebind after restore")))))
+
+;; Shuts a session down, after which it has no slot.
+(def- check-shutdown ((st int) (msg str)) -> i64 (!io !ffi)
+  (cuda-shutdown st)
+  (let ((n (slots-of st 0))) (check (fx= n 0) (cat msg " has " (str n) " entries"))))
+
+;; C3: rt_cuda_shutdown empties the cache, and a session that starts again binds again.
+(def- check-restart ((ss (list int))) -> i64 (!io !ffi)
+  (let* ((gone (failures (lambda ((i i64)) -> i64 (check-shutdown (nth i ss) (cat "C3: session " (str i)))) 0 (sessions)))
+         (free (slots-of 0 0)) (empty (check (fx= free (c/const "RT_HSTU_FAST_ENTS")) (cat "C3: only " (str free) " slots are free")))
+         (again (failures (lambda ((i i64)) -> i64
+                            (progn (cuda-up! (nth i ss) i) (check-select (nth i ss) 0 (cat "C3: session " (str i) " not rebound"))))
+                          0 (sessions))))
+    (fx+ (fx+ gone empty)
+         (fx+ again (failures (lambda ((i i64)) -> i64
+                                (let ((bad (check-shutdown (nth i ss) (cat "C3: after the final shutdown session " (str i)))))
+                                  (k/take-back! (nth i ss))
+                                  bad)) 0 (sessions))))))
+
+;; Points the runtime at the mock driver lib, unless that is "-".
+(def- choose-driver! ((lib str)) -> i64 !ffi
+  (c-setenv "ALIEN_ML_HSTU_FAST" "2" 1)
+  (if (equal lib "-") 0
+    (progn (c-setenv "ALIEN_ML_ALLOW_MOCK" "1" 1) (c-setenv "ALIEN_ML_CUDA_LIB" lib 1) (c-setenv "ALIEN_ML_NO_CUBLAS" "1" 1))))
+
+;; Entry point. The other contexts are a host address, a low handle and one with a tag in its top byte. The runtime only
+;; compares them.
+(def main () -> i64 (!io !ffi)
+  (if (null (cdr (sys-argv))) 2
+    (let* ((_d (choose-driver! (nth 1 (sys-argv)))) (ss (k/listing (lambda ((i i64)) -> int (new-state i)) (sessions)))
+           (_u (failures (lambda ((i i64)) -> i64 (cuda-up! (nth i ss) i)) 0 (sessions))) (last (nth (fx- (sessions) 1) ss))
+           (evicted (fx+ (check-eviction ss 0) (check-eviction ss 1)))
+           (moved (fx+ (check-context last (c/global "g_rt_hstu_fast"))
+                       (fx+ (check-context last 16384) (check-context last (c/tag 81920)))))
+           (bad (fx+ (fx+ evicted moved) (check-restart ss))))
+      (if (fx= bad 0) (progn (print "HSTU_FAST_CACHE_OK") 0) 1))))

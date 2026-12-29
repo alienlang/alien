@@ -15,7 +15,8 @@
 ;;;          whose max |x| is a tiny subnormal, so every element quantized to +-127 or to a NaN quotient, and
 ;;;          rt_neon_rne_i32 converted that NaN to int32 (undefined behavior) and rounded with the current
 ;;;          fesetround mode although it claims to match rt_rne_i32. The Pure-Alien driver
-;;;          tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.aln (over a generated function table) checks the rt_quant_compute_scale_f32
+;;;          tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.aln, which
+;;;          tests/ml/runtime_leaves/static_c_drivers/link_driver.aln links with the header, checks the rt_quant_compute_scale_f32
 ;;;          contract (FLT_TRUE_MIN scale, exact codes) and rt_rne_i32 parity (NaN and +-Inf to 0, ties to
 ;;;          even under every rounding mode, saturation), plain and under UBSan when gcc or clang has it.
 ;;;
@@ -27,6 +28,7 @@
 
 (import str :as strx)
 (import sh :as sh)
+(import san_probe :as sp)
 (import valgrind_support :as vgs)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
@@ -233,46 +235,16 @@
 ;; R45-2: NEON Q8 row quantizer underflow / rounding parity (Alien driver)
 ;; ---------------------------------------------------------------------------
 
-;; C translation unit that hands the static inline functions of ext/ml/rt_neon_ops.h to the driver by index, with
-;; the <fenv.h> rounding modes. It holds no test logic: every case and verdict lives in the driver.
-(def- r45-table-src () -> str
-  (string-join
-    (list "#include <fenv.h>" "#include <stdint.h>" "#include \"ext/ml/rt_neon_ops.h\""
-          "_Static_assert(sizeof(float) == 4 && sizeof(int8_t) == 1, \"IEEE binary32 floats and byte codes\");"
-          "_Static_assert(_Generic(&rt_neon_quantize_row_q8_s8, bool (*)(const float *src, int8_t *dst, int64_t n, float *out_scale): 1, default: 0), \"rt_neon_quantize_row_q8_s8 signature\");"
-          "_Static_assert(_Generic(&rt_neon_rne_i32, int32_t (*)(float x): 1, default: 0), \"rt_neon_rne_i32 signature\");"
-          "typedef void (*r45_fn)(void);" "r45_fn r45_test_fn(int i);"
-          "r45_fn r45_test_fn(int i) {"
-          "    static const r45_fn fns[] = {(r45_fn)rt_neon_quantize_row_q8_s8, (r45_fn)rt_neon_rne_i32};"
-          "    return fns[i];" "}"
-          "const long long *r45_test_consts(void);"
-          "const long long *r45_test_consts(void) {"
-          "    static const long long ks[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};"
-          "    return ks;" "}" "")
-    "\n"))
-
-;; Writes that translation unit into tmpdir and returns its path.
-(def- r45-table! ((tmpdir str)) -> str !fs
-  (let ((tab (sh/path-join tmpdir "r45_table.c")))
-    (write-file tab (r45-table-src))
-    tab))
-
-;; Compiles the Pure-Alien R45-2 driver once to an object, so every compiler / sanitizer variant links the same code.
-(def- build-quant-obj! ((tmpdir str)) -> str (!fs-ro !exec !try)
-  (let ((al (or (ch/find-tool "ALIEN" "build/alien" "alien") (error "alien not found")))
-        (obj (sh/path-join tmpdir "r45_quant_driver.o")))
-    (run-ok! "R45-2 Alien driver build" (list al "-O2" "--lib-dir" "lib" "--file"
-                                              "tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.aln" "--out-obj" obj))
-    obj))
-
-;; Links the driver object with the generated table + NEON leaves (compiled by cc with argv extra flags), runs it, and checks its marker.
-(def- run-quant-driver! ((label str) (cc (list str)) (extra (list str)) (ng-flags (list str)) (tab str) (obj str) (exe str)) -> bool (!io !exec)
+;; Links the Pure-Alien R45-2 driver with the static functions of ext/ml/rt_neon_ops.h (compiled by cc with extra flags) and the
+;; NEON leaves, runs it, and checks its marker. link_driver.aln also checks the prototypes that the driver states.
+(def- run-quant-driver! ((label str) (cc str) (extra (list str)) (ng-flags (list str)) (exe str)) -> bool (!io !fs-ro !exec !try)
   (run-ok! (cat label " build")
-    (append cc
-            (append (list "-std=c11" "-O2") extra
-                    (append (strict-flags)
-                            (append (list "-I." tab obj)
-                                    (append ng-flags (list "-o" exe "-lm")))))))
+    (append (list (or (ch/find-tool "ALIEN_RUN" "build/alien-run" "alien-run") (error "alien-run not found")) "--lib-dir" "lib"
+                  "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/w31_pure_drivers"
+                  "tests/ml/runtime_leaves/static_c_drivers/link_driver.aln" exe cc
+                  "tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.aln" "-std=c11" "-O2")
+            (append (strict-flags)
+                    (append (list "-I." "-include" "fenv.h" "-include" "ext/ml/rt_neon_ops.h") (append extra ng-flags)))))
   (let ((res (sh/exec-cmd (list exe) "")))
     (assert-true (cat label " run (rc=" (str (at res 0)) "): " (at res 1) (at res 2))
                  (and (fx= (at res 0) 0) (strx/contains (at res 1) "M13_OPUS2_R45_NEON_QUANT_PASSED")))))
@@ -289,21 +261,24 @@
         (print "  [OK] R45-2 driver under Valgrind Memcheck: 0 errors, 0 definite/indirect leaks")
         nil))))
 
-;; True when cc links a trivial program under -fsanitize=undefined (the sanitizer runtime is installed).
-(def- ubsan-works-p ((cc str) (tmpdir str)) -> bool (!fs !exec)
-  (let ((src (sh/path-join tmpdir "ubsan_probe.c"))
-        (exe (sh/path-join tmpdir "ubsan_probe")))
-    (write-file src "int main(void) { return 0; }\n")
-    (fx= (at (sh/exec-cmd (list cc "-fsanitize=undefined" src "-o" exe) "") 0) 0)))
+;; A program that runs the compiler command cc, which can have several words, such as a cache in front of it.
+(def- one-word-cc! ((cc (list str)) (tmpdir str)) -> str (!fs !try)
+  (if (null (cdr cc)) (car cc)
+    (let ((path (sh/path-join tmpdir "r45_cc")))
+      (assert-true "write compiler launcher"
+        (sh/write-atomic path (cat "#!/bin/sh\nexec '" (string-join (map-quoted cc) "' '") "' \"$@\"\n") 448))
+      path)))
+
+;; Words for a shell command, each between single quotes that the caller adds.
+(def- map-quoted ((ws (list str))) -> (list str)
+  (if (null ws) nil (cons (strx/replace-all (car ws) "'" "'\\''") (map-quoted (cdr ws)))))
 
 ;; R45-2 gate: driver plain (the C compiler from the shared harness; an invalid CC is an error) and under
-;; -fsanitize=float-cast-overflow UBSan with the first compiler whose sanitizer runtime links (ALIEN_ML_SAN_CC,
+;; -fsanitize=float-cast-overflow UBSan with the first compiler whose sanitizer runtime works (ALIEN_ML_SAN_CC,
 ;; clang, then gcc).
 (def- test-neon-quant! ((tmpdir str)) -> (list str) (!io !fs !fs-ro !exec !try)
   (print "[R45-2] rt_neon_ops.h Q8 row quantizer underflowed scale and rt_rne_i32 rounding parity...")
-  (let ((gcc (ch/resolve-exe-path "gcc"))
-        (clang (ch/resolve-exe-path "clang"))
-        (fbclang (sh/getenv-or "ALIEN_ML_SAN_CC" "")))
+  (let ((san-flags (list "-fsanitize=undefined,float-cast-overflow" "-fno-sanitize-recover=all")))
     (match (ch/resolve-cc-cmd "R45")
       ((ch/CcErr msg) (error (cat "R45-2 driver: " msg)))
       ((ch/CcMissing reason)
@@ -311,26 +286,18 @@
          (error (cat "R45-2 driver: explicit compiler missing: " reason))
          (progn (print (cat "  [SKIP] R45-2 driver: " reason)) (list "R45-2 driver"))))
       ((ch/CcOk cc)
-        (let* ((tab (r45-table! tmpdir))
-               (obj (build-quant-obj! tmpdir))
-               (ng-r (rb/emit-ptx-overlays-into "." tmpdir "neon-gemm"))
+        (let* ((ng-r (rb/emit-ptx-overlays-into "." tmpdir "neon-gemm"))
                (_ng (assert-true (cat "build neon-gemm leaves: " (str (cdr ng-r))) (eq (car ng-r) 'ok)))
                (ng-flags (cdr ng-r)))
-          (run-quant-driver! "R45-2 driver" cc nil ng-flags tab obj (sh/path-join tmpdir "r45_quant"))
+          (run-quant-driver! "R45-2 driver" (one-word-cc! cc tmpdir) nil ng-flags (sh/path-join tmpdir "r45_quant"))
           (print "  [OK] FLT_TRUE_MIN scale for an underflowed nonzero row, exact codes, rt_rne_i32 parity")
           (let* ((mc-skipped (quant-memcheck! (sh/path-join tmpdir "r45_quant")))
-                 (san (cond
-                        ((and (fx> (len fbclang) 0) (sh/file-p fbclang) (ubsan-works-p fbclang tmpdir)) fbclang)
-                        ((and (not (null clang)) (ubsan-works-p clang tmpdir)) clang)
-                        ((and (not (null gcc)) (ubsan-works-p gcc tmpdir)) gcc)
-                        (t nil))))
-            (if (null san)
-              (progn (print "  [SKIP] R45-2 UBSan run: no gcc/clang with a working -fsanitize=undefined runtime")
+                 (san (sp/probe-sanitizer-flags san-flags nil)))
+            (if (not (eq (car san) 'ok))
+              (progn (print (cat "  [SKIP] R45-2 UBSan run: " (cdr san)))
                      (append mc-skipped (list "R45-2 UBSan run")))
               (progn
-                (run-quant-driver! "R45-2 driver (UBSan)" (list san)
-                  (list "-fsanitize=undefined,float-cast-overflow" "-fno-sanitize-recover=all")
-                  ng-flags tab obj (sh/path-join tmpdir "r45_quant_ubsan"))
+                (run-quant-driver! "R45-2 driver (UBSan)" (cdr san) san-flags ng-flags (sh/path-join tmpdir "r45_quant_ubsan"))
                 (print "  [OK] driver is clean under -fsanitize=undefined,float-cast-overflow (no NaN-to-int cast)")
                 mc-skipped))))))))
 

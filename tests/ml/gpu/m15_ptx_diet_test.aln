@@ -18,6 +18,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import san_probe :as sp)
 (import valgrind_support :as vgs)
 (import testkit :as tk)
 (import ml.runtime :as rt)
@@ -153,25 +154,23 @@
     (print (cat "  [PASS] deterministic re-pack: " (s/trim (at r3 1))))
     t))
 
-;; C translation unit that hands the static inline functions of ext/ml/rt_ptx_codec.h to tests/ml/gpu/ptx_codec_cabi.aln by
-;; index. shim_dlsym calls dlsym like the driver loaders do, through the macro that the header defines.
-(def- codec-table-src () -> str
-  (cat "#define RT_PTXZ_TEST_REGISTRY 1\n#include \"rt_ptx_codec.h\"\ntypedef void (*ptxz_fn)(void);\n"
-       "static void *shim_dlsym(void *h, const char *name) { return dlsym(h, name); }\n"
-       "ptxz_fn ptxz_test_fn(int i);\nptxz_fn ptxz_test_fn(int i) {\n    static const ptxz_fn fns[] = {(ptxz_fn)rt_ptxz_decode,\n"
-       "        (ptxz_fn)rt_ptxz_blob_size, (ptxz_fn)rt_ptxz_test_register, (ptxz_fn)rt_ptxz_load_with, (ptxz_fn)shim_dlsym};\n"
-       "    return fns[i];\n}\n"))
+;; Compiles ext/ml/rt_ptx_codec.h strictly with cc and flags, links it with the pure Alien program ptx_codec_cabi.aln and the
+;; leaf objects objs into out, and returns "" or what went wrong. The driver loaders of a file that includes the
+;; header must also get the decoding dlsym, which the header defines as a macro.
+(def- build-codec-test ((cc str) (flags (list str)) (objs (list str)) (out str)) -> str (!io !fs-ro !exec !try)
+  (let* ((c (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math" "-I." "-Iext/ml"
+                          "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DRT_PTXZ_TEST_REGISTRY=1" "-include" "rt_ptx_codec.h")
+                    flags))
+         (r (sh/exec-cmd (append (list (or (ch/find-tool "ALIEN_RUN" "build/alien-run" "alien-run") "build/alien-run") "--lib-dir" "lib"
+                                       "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/w31_pure_drivers"
+                                       "tests/ml/runtime_leaves/static_c_drivers/link_driver.aln" out cc "tests/ml/gpu/ptx_codec_cabi.aln")
+                                 (append c objs)) ""))
+         (m (sh/exec-cmd (cons cc (append c (list "-E" "-dM" "-x" "c" "/dev/null"))) "")))
+    (cond ((not (fx= (at r 0) 0)) (cat (at r 1) (at r 2) " "))
+          ((s/contains (at m 1) "\n#define dlsym(handle,name) rt_ptxz_dlsym((handle), (name))\n") "")
+          (t (cat "rt_ptx_codec.h does not replace dlsym " (at m 2))))))
 
-;; Writes that translation unit and the host program compiled for target into dir and returns both link inputs.
-(def- codec-harness! ((dir str) (target str)) -> (list str) (!io !fs !fs-ro !exec !try)
-  (let* ((tab (sh/path-join dir "ptx_codec_table.c")) (obj (sh/path-join dir "ptx_codec_cabi.o"))
-         (_w (write-file tab (codec-table-src)))
-         (r (sh/exec-cmd (list (or (ch/find-tool "ALIEN" "build/alien" "alien") "build/alien") "--target" target "-O2" "--lib-dir" "lib" "--file" "tests/ml/gpu/ptx_codec_cabi.aln" "--out-obj" obj) "")))
-    (check! (cat "build ptx_codec_cabi.o: " (at r 1) (at r 2)) (fx= (at r 0) 0))
-    (list tab obj)))
-
-;; Builds the freestanding Typed Alien-S CRC-32 & LZMA + Wave 10B PTX-codec leaf objects into tmp; returns them after the
-;; link inputs of the host program.
+;; Builds the freestanding Typed Alien-S CRC-32 & LZMA + Wave 10B PTX-codec leaf objects into tmp and returns them.
 (def- build-codec-leaf! ((tmp str)) -> (list str) (!io !fs !fs-ro !exec !try)
   (let* ((arun (or (ch/find-tool "ALIEN_RUN" "build/alien-run" "alien-run") "build/alien-run"))
          (alien (or (ch/find-tool "ALIEN" "build/alien" "alien") "build/alien"))
@@ -188,17 +187,7 @@
                                 "--visibility" "hidden" "--out" w10b "--alien" alien
                                 "--verifier" ver) ""))
          (_c2 (check! (cat "build rt_w10b_path_cluster_leaves_a.o: " (at r2 1) (at r2 2)) (fx= (at r2 0) 0))))
-    (append (codec-harness! tmp (ch/host-target)) (list obj w10b))))
-
-;; Compiles and links leaf-objs (the link inputs of build-codec-leaf!) with cc and flags into out; returns "" or output.
-(def- build-codec-test ((cc str) (flags (list str)) (leaf-objs (list str)) (out str)) -> str (!exec)
-  (let ((r (sh/exec-cmd (append (cons cc (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
-                                                       "-fno-fast-math" "-rdynamic" "-Iext/ml"
-                                                       "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES")
-                                                 flags))
-                                (append leaf-objs (list "-o" out "-pthread" "-ldl" "-lm")))
-                        "")))
-    (if (fx= (at r 0) 0) "" (cat (at r 1) (at r 2) " "))))
+    (list obj w10b)))
 
 ;; Encodes a 32-bit unsigned integer as 4 little-endian bytes.
 (def- le32 ((v i64)) -> str
@@ -325,7 +314,7 @@
 
 ;; Strict C11 builds of the codec test with every available compiler at -O2 and -O3 -march=native, all run on the
 ;; full corpus.
-(def- test-codec-builds! ((ccs (list str)) (tmp str) (leaf-objs (list str)) (corpus str) (n i64)) -> i64 (!io !fs-ro !exec)
+(def- test-codec-builds! ((ccs (list str)) (tmp str) (leaf-objs (list str)) (corpus str) (n i64)) -> i64 (!io !fs-ro !exec !try)
   (if (null ccs) n
     (let* ((cc (car ccs)) (b2 (sh/path-join tmp "codec_o2")) (b3 (sh/path-join tmp "codec_o3"))
            (e2 (build-codec-test cc (list "-O2") leaf-objs b2))
@@ -368,25 +357,16 @@
     (print "  [PASS] codec gate negative controls: mutations=0, zero-count manifest, manifest mismatch and trailing garbage all fail closed")
     t))
 
-;; Sanitizer runs: ASan+UBSan and trapping UBSan with the first compiler that links them, Valgrind on a small corpus.
-(def- test-sanitizers! ((ccs (list str)) (tmp str) (leaf-objs (list str)) (corpus str) (stream str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((asan (first-build ccs (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")
-                           leaf-objs (sh/path-join tmp "codec_asan")))
-        (trap (first-build ccs (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=all")
-                           leaf-objs (sh/path-join tmp "codec_ubtrap"))))
-    (if (fx= (len asan) 0)
-      (tk/skip! "codec ASan+UBSan" "no compiler links the sanitizer runtimes on this host")
-      (print (cat "  [PASS] ASan+UBSan: " (run-codec-test! "asan" nil asan stream))))
-    (if (fx= (len trap) 0)
-      (tk/skip! "codec trapping UBSan" "no compiler supports -fsanitize-trap=all")
-      (print (cat "  [PASS] trapping UBSan: " (run-codec-test! "ubsan-trap" nil trap stream))))
-    (test-valgrind! ccs tmp leaf-objs corpus)))
-
-;; Builds the codec test with the first compiler that accepts flags; returns the binary path or "".
-(def- first-build ((ccs (list str)) (flags (list str)) (leaf-objs (list str)) (out str)) -> str (!exec)
-  (cond ((null ccs) "")
-        ((fx= (len (build-codec-test (car ccs) flags leaf-objs out)) 0) out)
-        (t (first-build (cdr ccs) flags leaf-objs out))))
+;; Runs the full corpus under a sanitizer, with the first compiler whose sanitizer flags san work; [SKIP] when none does. The
+;; build itself must succeed.
+(def- test-sanitizer! ((lbl str) (san (list str)) (tmp str) (leaf-objs (list str)) (stream str)) -> bool (!io !fs-ro !exec !try)
+  (let ((cc (sp/probe-sanitizer-flags san nil)) (bin (sh/path-join tmp (cat "codec_" lbl))))
+    (if (not (eq (car cc) 'ok))
+      (tk/skip! (cat "codec " lbl) (cdr cc))
+      (let ((e (build-codec-test (cdr cc) (append (list "-O1" "-g") san) leaf-objs bin)))
+        (check! (cat lbl " build: " e) (fx= (len e) 0))
+        (print (cat "  [PASS] " lbl ": " (run-codec-test! lbl nil bin stream)))
+        t))))
 
 ;; Valgrind memcheck (errors and every leak kind fail) of a baseline -O2 build on the four smallest packed images.
 (def- test-valgrind! ((ccs (list str)) (tmp str) (leaf-objs (list str)) (corpus str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -397,7 +377,7 @@
              (_m (sh/mkdir-p small))
              (_cp (copy-corpus corpus small names))
              (sm-stream (emit-codec-stream! small (sh/path-join tmp "small.stream"))))
-        (check! "Valgrind codec build" (fx= (len (build-codec-test (car ccs) (list "-O2" "-g") leaf-objs bin)) 0))
+        (check! "Valgrind codec build" (equal (build-codec-test (car ccs) (list "-O2" "-g") leaf-objs bin) ""))
         (print (cat "  [PASS] Valgrind (0 errors, 0 leaks): "
                     (run-codec-test! "valgrind" (vgs/valgrind-argv vg tmp
                                                   (list "--error-exitcode=9" "--leak-check=full" "--errors-for-leak-kinds=all" "-q"))
@@ -454,10 +434,13 @@
 (def- mock-verbs () -> (list str)
   (list "L3_ARGMAX_PREPARE" "GRAMMAR_PREPARE" "PT_PREPARE" "SCALE8_PREPARE"))
 
-;; Builds an execv launcher that points rt-bin at the mock CUDA / cuBLAS libraries.
-(def- mock-launcher! ((cc str) (tmp str) (rt-bin str)) -> str (!io !fs !fs-ro !exec)
+;; x as one word of a shell command.
+(def- sh-word ((x str)) -> str (cat "'" (s/replace-all x "'" "'\\''") "'"))
+
+;; Builds a launcher that points rt-bin at the mock CUDA / cuBLAS libraries.
+(def- mock-launcher! ((cc str) (tmp str) (rt-bin str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((cu (sh/path-join tmp "mock_libcuda.so")) (bl (sh/path-join tmp "mock_libcublas.so"))
-         (log (sh/path-join tmp "mock_cuda.log")) (src (sh/path-join tmp "mock_launcher.c")) (bin (sh/path-join tmp "mock_launcher"))
+         (log (sh/path-join tmp "mock_cuda.log")) (bin (sh/path-join tmp "mock_launcher"))
          (r1f (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                  "--out-dir" tmp "--leaf" "mock_libcuda_fs") ""))
          (r1 (if (fx= (at r1f 0) 0)
@@ -471,14 +454,9 @@
                                   "ext/ml/mock_libcublas.c" (sh/path-join tmp "mock_libcublas_fs.o")) "")
                r2f)))
     (check! "build mock CUDA / cuBLAS libraries" (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)))
-    (write-file src (cat "#define _GNU_SOURCE\n#include <stdlib.h>\n#include <unistd.h>\n"
-                         "int main(int argc, char **argv) {\n    (void)argc;\n"
-                         "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                         "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cu "\", 1);\n"
-                         "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" bl "\", 1);\n"
-                         "    setenv(\"ALIEN_ML_MOCK_CUDA_LOG\", \"" log "\", 1);\n"
-                         "    argv[0] = \"" rt-bin "\";\n    execv(\"" rt-bin "\", argv);\n    return 127;\n}\n"))
-    (check! "build mock launcher" (fx= (at (sh/exec-cmd (list cc "-O2" src "-o" bin) "") 0) 0))
+    (check! "write mock launcher"
+      (sh/write-atomic bin (cat "#!/bin/sh\nexport ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" (sh-word cu) " ALIEN_ML_CUBLAS_LIB=" (sh-word bl)
+                                " ALIEN_ML_MOCK_CUDA_LOG=" (sh-word log) "\nexec " (sh-word rt-bin) " \"$@\"\n") 448))
     bin))
 
 ;; Sends verbs over a session, returning the list of (verb . trimmed-reply).
@@ -643,7 +621,9 @@
            (stream (emit-codec-stream! corpus (sh/path-join tmp "full.stream"))))
       (test-codec-builds! ccs tmp leaf-obj stream 0)
       (test-codec-negative-controls! (sh/path-join tmp "codec_o2") corpus tmp)
-      (test-sanitizers! ccs tmp leaf-obj corpus stream))
+      (test-sanitizer! "ASan+UBSan" (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") tmp leaf-obj stream)
+      (test-sanitizer! "trapping UBSan" (list "-fsanitize=undefined" "-fsanitize-trap=all") tmp leaf-obj stream)
+      (test-valgrind! ccs tmp leaf-obj corpus))
     (test-mock! (car ccs) tmp)
     (test-live!)
     (sh/rm-rf tmp)
@@ -651,21 +631,18 @@
     0))
 
 ;; Entry point: needs a C compiler (prints [SKIP-SUITE] without one). "--emit-stream CORPUS OUT" only writes the codec
-;; test stream of a packed corpus plus OUT.manifest, and "--codec-harness DIR [TARGET]" only writes ptx_codec_table.c
-;; and ptx_codec_cabi.o into DIR (both for m18_w10b_path_cluster_fs_test Gate 4); any other argument is refused.
+;; test stream of a packed corpus plus OUT.manifest, and "--codec-harness OUT CC OBJECT..." only links the codec
+;; program with those leaf objects (both for m18_w10b_path_cluster_fs_test Gate 4); any other argument is refused.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let ((args (cdr (sys-argv))) (ccs (compilers)))
     (cond
       ((and (fx= (length args) 3) (equal (car args) "--emit-stream"))
        (emit-codec-stream! (nth 1 args) (nth 2 args))
        0)
-      ((and (fx= (length args) 2) (equal (car args) "--codec-harness"))
-       (codec-harness! (nth 1 args) (ch/host-target))
+      ((and (fx>= (length args) 4) (equal (car args) "--codec-harness"))
+       (let ((e (build-codec-test (nth 2 args) (list "-O2") (cdr (cddr args)) (nth 1 args)))) (check! (cat "codec program: " e) (equal e "")))
        0)
-      ((and (fx= (length args) 3) (equal (car args) "--codec-harness"))
-       (codec-harness! (nth 1 args) (nth 2 args))
-       0)
-      ((not (null args)) (error "usage: m15_ptx_diet_test.aln [--emit-stream CORPUS OUT | --codec-harness DIR [TARGET]]"))
+      ((not (null args)) (error "usage: m15_ptx_diet_test.aln [--emit-stream CORPUS OUT | --codec-harness OUT CC OBJECT...]"))
       (t
        (print "=== m15_ptx_diet_test ===")
        (if (null ccs)

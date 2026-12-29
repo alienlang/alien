@@ -1,6 +1,8 @@
 ;;; tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.aln -- BugSwarm R45-2 regression driver for the ext/ml/rt_neon_ops.h
 ;;; Q8 row quantizer (rt_neon_quantize_row_q8_s8) and its rounding helper (rt_neon_rne_i32), which the runner
-;;; compiles from the header with its own compiler and sanitizer flags and exposes through r45_test_fn.
+;;; compiles from the header with its own compiler and sanitizer flags. link_driver.aln in
+;;; tests/ml/runtime_leaves/static_c_drivers/ makes them callable, checks the prototypes below against the header, and
+;;; looks up the <fenv.h> rounding modes, so no mode value is assumed for a platform.
 ;;;
 ;;; Contract checked (the one rt_ops.h already follows):
 ;;;   - rt_quant_compute_scale_f32: a nonzero finite row whose max|x| / 127 underflows keeps scale FLT_TRUE_MIN, never 0,
@@ -8,28 +10,26 @@
 ;;;   - rt_rne_i32: round half to even from the IEEE-754 bits, so NaN and +-Inf give 0, finite values saturate to
 ;;;     INT32_MIN / INT32_MAX, and the current fesetround mode never changes the result.
 ;;; Prints M13_OPUS2_R45_NEON_QUANT_PASSED on success (M13_OPUS2_R45_NEON_QUANT_FAILED (n) and exit 1 otherwise).
+;;;
+;;; C prototype: _Bool rt_neon_quantize_row_q8_s8(const float *, int8_t *, int64_t, float *)
+;;; C prototype: int32_t rt_neon_rne_i32(float)
+;;; C types: int8_t
+;;; C macros: FE_TONEAREST FE_UPWARD FE_DOWNWARD FE_TOWARDZERO
 
 (import ml_fixtures_effect_helpers :only (fill-bytes!))
+(import w48_pure_drivers.c_fields :as c)
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-fesetround "fesetround" ((m i32)) -> i32)
-(extern-c r45-fn "r45_test_fn" ((i i32)) -> c-ptr)
-(extern-c r45-consts "r45_test_consts" () -> c-ptr)
-
-;; The header's functions by table index: 0 rt_neon_quantize_row_q8_s8, 1 rt_neon_rne_i32. The constants are the
-;; <fenv.h> rounding modes in this driver's order (nearest, upward, downward, toward zero), so no mode value is
-;; assumed for a platform.
+(extern-c quantize-row "c_rt_neon_quantize_row_q8_s8" ((src c-ptr) (dst c-ptr) (n i64) (scale c-ptr)) -> bool)
+(extern-c rne-i32 "c_rt_neon_rne_i32" ((x f32)) -> i32)
 
 ;; rt_neon_quantize_row_q8_s8 over n host floats; 1 when the row is accepted.
-(def- r45-quantize ((src int) (dst int) (n i64) (scale int)) -> i64 !ffi
-  (if (call-c-fn (c-fn (c-ptr c-ptr i64 c-ptr) -> bool) (r45-fn 0) src dst n scale) 1 0))
+(def- r45-quantize ((src int) (dst int) (n i64) (scale int)) -> i64 !ffi (if (quantize-row src dst n scale) 1 0))
 
 ;; rt_neon_rne_i32 of the binary32 value with IEEE bits b, passed as a caller's f32 register value.
-(def- r45-rne ((b i64)) -> i64 !ffi (call-c-fn (c-fn (f32) -> i32) (r45-fn 1) (f32-bits->f64 b)))
-
-;; fesetround for mode 0 nearest, 1 upward, 2 downward, 3 toward zero; 0 on success.
-(def- r45-round ((m i64)) -> i64 !ffi (c-fesetround (ffi-read-i64 (r45-consts) (fx* (if (and (fx>= m 0) (fx<= m 3)) m 0) 8))))
+(def- r45-rne ((b i64)) -> i64 !ffi (rne-i32 (f32-bits->f64 b)))
 
 ;; Reports one failed expectation; returns the failure count it adds.
 (def- fail ((msg str)) -> i64 !io
@@ -124,11 +124,11 @@
 
 ;; The default-mode table runs unconditionally; failing to select FE_TONEAREST is itself a failure.
 (def- rne-nearest ((tab (list any))) -> i64 (!io !ffi)
-  (fx+ (if (fx= (r45-round 0) 0) 0 (fail "fesetround(FE_TONEAREST)")) (rne-fail "FE_TONEAREST" tab)))
+  (fx+ (if (fx= (c-fesetround (c/const "FE_TONEAREST")) 0) 0 (fail "fesetround(FE_TONEAREST)")) (rne-fail "FE_TONEAREST" tab)))
 
 ;; Checks the table in rounding mode m when fesetround accepts it.
 (def- rne-mode ((m i64) (mode str) (tab (list any))) -> i64 (!io !ffi)
-  (if (fx= (r45-round m) 0) (rne-fail mode tab) 0))
+  (if (fx= (c-fesetround m) 0) (rne-fail mode tab) 0))
 
 ;; Sum of failure counts.
 (def- total ((xs (list i64))) -> i64
@@ -137,7 +137,8 @@
 ;; Runs every R45-2 expectation and prints the marker.
 (def main () -> i64 (!io !ffi)
   (let* ((tab (rne-table)) (tm 1) (one 1065353216) (nz 2147483648)
-         (n (total (list (check-row "underflowed scale" (list tm 0 2147483649 3 nz) tm (list 1 0 -1 3 0))
+         (n (total (list (expect "bytes of int8_t" (c/size "int8_t") 1)
+                         (check-row "underflowed scale" (list tm 0 2147483649 3 nz) tm (list 1 0 -1 3 0))
                          (check-dequant (list tm 0 2147483649 3 nz))
                          (check-row "largest underflowed scale" (list 63 2147483710) tm (list 63 -62))
                          (check-row "normal row"
@@ -147,10 +148,10 @@
                          (check-reject "NaN" (list one 2143289344))
                          (check-reject "Inf" (list 2139095040 one))
                          (rne-nearest tab)
-                         (rne-mode 1 "FE_UPWARD" tab)
-                         (rne-mode 2 "FE_DOWNWARD" tab)
-                         (rne-mode 3 "FE_TOWARDZERO" tab)))))
-    (r45-round 0)
+                         (rne-mode (c/const "FE_UPWARD") "FE_UPWARD" tab)
+                         (rne-mode (c/const "FE_DOWNWARD") "FE_DOWNWARD" tab)
+                         (rne-mode (c/const "FE_TOWARDZERO") "FE_TOWARDZERO" tab)))))
+    (c-fesetround (c/const "FE_TONEAREST"))
     (if (fx= n 0)
       (progn (print "M13_OPUS2_R45_NEON_QUANT_PASSED") 0)
       (progn (print (cat "M13_OPUS2_R45_NEON_QUANT_FAILED (" (str n) ")")) 1))))

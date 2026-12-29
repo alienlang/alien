@@ -25,6 +25,7 @@
 ;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/gpu/m9_c11cuda_r13_test.aln --run main
 
 (import str :as strx)
+(import valgrind_support :as vgs)
 (import sh :as sh)
 (import ml.num :as num)
 (import ml.math_pure :as mp)
@@ -725,77 +726,37 @@
     (if (eq (at res 0) 'ok) t (error (at res 1)))))
 
 ;; ---------------------------------------------------------------------------
-;; R3/R7/R9 white-box: compile the daemon into a probe harness (main renamed)
+;; R3/R7/R9 white-box: link the daemon source with a probe program (main renamed)
 ;; ---------------------------------------------------------------------------
 
-;; C probe harness: hash spread vs the old masked product, ISA cache-key separation, grid clamp, half PTX dump.
-(def- harness-src () -> str
-  (cat "#define main alien_ml_rt_daemon_main\n"
-       "#include \"alien_ml_rt.c\"\n"
-       "#undef main\n"
-       "static void hash_spread(void) {\n"
-       "    const int64_t n = 4096, strides[5] = {1, 64, 4096, 65536, 1048576};\n"
-       "    size_t cap = 16; while (cap < (size_t)n * 2u) cap <<= 1;\n"
-       "    size_t mask = cap - 1;\n"
-       "    unsigned char *sn = malloc(cap), *so = malloc(cap); int64_t *ht = malloc(cap * sizeof(int64_t));\n"
-       "    if (!sn || !so || !ht) exit(3);\n"
-       "    for (int s = 0; s < 5; ++s) {\n"
-       "        memset(sn, 0, cap); memset(so, 0, cap);\n"
-       "        for (size_t i = 0; i < cap; ++i) ht[i] = -1;\n"
-       "        size_t dn = 0, dold = 0, maxp = 0;\n"
-       "        for (int64_t i = 0; i < n; ++i) {\n"
-       "            int64_t flat = i * strides[s];\n"
-       "            size_t hn = (size_t)mlops_kv_slot_hash(flat, (int64_t)mask);\n"
-       "            size_t ho = (size_t)(((uint64_t)flat * UINT64_C(11400714819323198485)) & mask);\n"
-       "            if (!sn[hn]) { sn[hn] = 1; dn++; }\n"
-       "            if (!so[ho]) { so[ho] = 1; dold++; }\n"
-       "            size_t idx = hn, p = 0;\n"
-       "            while (ht[idx] != -1) { idx = (idx + 1) & mask; p++; }\n"
-       "            ht[idx] = flat; if (p > maxp) maxp = p;\n"
-       "        }\n"
-       "        printf(\"spread %lld %zu %zu %zu\\n\", (long long)strides[s], dn, dold, maxp);\n"
-       "    }\n"
-       "    free(sn); free(so); free(ht);\n"
-       "}\n"
-       "static void isa_key(void) {\n"
-       "    static const uint8_t code[] = \"void k(void) {}\";\n"
-       "    RtIsaFingerprint host, alt;\n"
-       "    rt_isa_fingerprint(&host);\n"
-       "    char kh[65], kh2[65], ka[65];\n"
-       "    rt_c11_cache_key(&host, true, code, sizeof(code) - 1, kh);\n"
-       "    rt_c11_cache_key(&host, true, code, sizeof(code) - 1, kh2);\n"
-       "    int diff = 0;\n"
-       "    for (int w = 0; w < host.nwords; ++w) {\n"
-       "        for (int bit = 0; bit < 32; bit += 7) {\n"
-       "            alt = host; alt.words[w] ^= (1u << bit);\n"
-       "            rt_c11_cache_key(&alt, true, code, sizeof(code) - 1, ka);\n"
-       "            if (strcmp(ka, kh) != 0) diff++;\n"
-       "        }\n"
-       "    }\n"
-       "    RtSha256 c; rt_sha256_init(&c);\n"
-       "    static const char legacy[] = \"c11-v12|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math -mfma|\";\n"
-       "    rt_sha256_update(&c, legacy, sizeof(legacy) - 1); rt_sha256_update(&c, code, sizeof(code) - 1);\n"
-       "    char kl[65]; rt_sha256_hex(&c, kl);\n"
-       "    printf(\"isa %d %d %d %d %d\\n\", host.nwords, strcmp(kh, kh2) == 0, diff, host.nwords * 5, strcmp(kh, kl) != 0);\n"
-       "}\n"
-       "int main(int argc, char **argv) {\n"
-       "    if (argc < 2) return 2;\n"
-       "    if (strcmp(argv[1], \"spread\") == 0) { hash_spread(); return 0; }\n"
-       "    if (strcmp(argv[1], \"isa\") == 0) { isa_key(); return 0; }\n"
-       "    if (strcmp(argv[1], \"grid\") == 0) {\n"
-       "        printf(\"grid %u %u %u %u %u %u %u\\n\", rt_cuda_grid_1d(0, 256), rt_cuda_grid_1d(1, 256),\n"
-       "               rt_cuda_grid_1d(256, 256), rt_cuda_grid_1d(257, 256), rt_cuda_grid_1d((1ULL << 32) + 1, 256),\n"
-       "               rt_cuda_grid_1d(1ULL << 40, 256), rt_cuda_grid_1d(UINT64_MAX, 256));\n"
-       "        return 0;\n"
-       "    }\n"
-       "    if (strcmp(argv[1], \"ptx\") == 0) { fputs(RT_CUDA_HALF_PTX, stdout); return 0; }\n"
-       "    return 2;\n"
-       "}\n"))
+;; Links tests/ml/runtime_leaves/static_c_drivers/runtime_probe.aln, a pure Alien program that calls static functions of the
+;; daemon source, with that source and the overlay flags and objects ov.
+(def- build-probe! ((cc str) (ov (list str)) (bin str)) -> str (!io !exec)
+  (build-variant! "runtime probe"
+                  (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/w31_pure_drivers"
+                                "tests/ml/runtime_leaves/static_c_drivers/link_driver.aln" bin cc
+                                "tests/ml/runtime_leaves/static_c_drivers/runtime_probe.aln" "-std=c11" "-O1" "-Wall" "-Wextra" "-I."
+                                "-Iext/ml" "-Dmain=alien_ml_rt_daemon_main" "-include" "alien_ml_rt.c")
+                          ov)
+                  bin))
 
 ;; Runs one harness command and returns its stdout.
 (def- harness! ((bin str) (cmd str)) -> str (!io !exec)
   (let ((res (sh/exec-cmd (list bin cmd) "")))
     (if (fx= (at res 0) 0) (at res 1) (error (cat "harness " cmd " failed: " (at res 2))))))
+
+;; Runs each of cmds under Memcheck: no error, and no block of any kind left. The output must be that of a native run, except
+;; for the ISA key, because Valgrind shows the program a CPU of its own.
+(def- memcheck-probe! ((vg str) (tmpdir str) (bin str) (cmds (list str))) -> bool (!io !fs-ro !exec)
+  (if (null cmds)
+    t
+    (let ((res (sh/exec-cmd (vgs/valgrind-argv vg tmpdir
+                              (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all"
+                                    "--errors-for-leak-kinds=all" bin (car cmds))) "")))
+      (assert-true (cat "Memcheck of probe " (car cmds) " (rc=" (str (at res 0)) "): " (at res 2)) (fx= (at res 0) 0))
+      (assert-true (cat "probe " (car cmds) " prints the same under Memcheck")
+                   (or (equal (car cmds) "isa") (equal (at res 1) (harness! bin (car cmds)))))
+      (memcheck-probe! vg tmpdir bin (cdr cmds)))))
 
 ;; Parses the whitespace-separated integer fields of a harness line after its tag.
 (def- int-fields ((line str)) -> (list i64)
@@ -843,14 +804,7 @@
 (def- test-whitebox! ((tmpdir str) (cc str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((ov (rb/emit-ptx-overlays-into "." tmpdir "all"))
          (_ov (assert-true (cat "emit Pure-Alien PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
-         (src (sh/path-join tmpdir "probe.c"))
-         (bin (sh/path-join tmpdir "probe"))
-         (_w (write-file src (harness-src)))
-         (_b (build-variant! "probe harness"
-                             (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra")
-                                     (cdr ov)
-                                     (list "-Iext/ml" src "-o" bin "-pthread" "-ldl" "-lm"))
-                             bin))
+         (bin (build-probe! cc (cdr ov) (sh/path-join tmpdir "probe")))
          (spread (strx/split-lines (harness! bin "spread")))
          (isa (int-fields (car (strx/split-lines (harness! bin "isa")))))
          (grid (int-fields (car (strx/split-lines (harness! bin "grid")))))
@@ -865,6 +819,10 @@
     (assert-eq "half PTX wide grid-stride entries" 15 (count-substr ptx-txt "mad.lo.u64" 0 0))
     (assert-eq "half PTX grid-stride widths" 15 (count-substr ptx-txt "%nctaid.x" 0 0))
     (assert-eq "half PTX has no 32-bit index" 0 (count-substr ptx-txt "mad.lo.u32" 0 0))
+    (let ((vg (sh/which "valgrind")))
+      (if (stringp vg)
+        (memcheck-probe! (str vg) tmpdir bin (list "spread" "isa" "grid" "ptx"))
+        (print "  [SKIP] white-box Memcheck: valgrind not found")))
     (write-file ptx-path ptx-txt)
     (let* ((env-p (sh/getenv-or "ALIEN_ML_PTXAS" ""))
            (w-p (sh/which "ptxas"))

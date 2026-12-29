@@ -1,0 +1,137 @@
+#!/usr/bin/env alien-run
+;;; Builds a pure Alien driver together with C code whose static functions and variables it uses, without a line of C.
+;;;
+;;;   link_driver.aln EXE CC DRIVER.aln FLAG-OR-OBJECT...
+;;;
+;;; The flags name the C code with -include and say how CC compiles it. The program is linked with the objects (*.o, *.a).
+;;; ../w48_pure_drivers/build_driver.aln does the work: it gives each static NAME of the C code that the driver mentions the
+;;; global name c_NAME, and reads the struct layouts, enumerators and macros that the header of the driver lists.
+;;;
+;;; A C caller has its calls checked by the compiler. Here the debug information of the finished program does that: every
+;;; (extern-c local "c_NAME" (PARAMETER...) -> RESULT) of the driver must have the FFI types of the C function, and a header
+;;; line ";;; C prototype: ..." must be exactly its C declaration. Any step that fails is an error.
+;;; Needs --lib-dir lib, tests/ml/ffi and tests/ml/w31_pure_drivers.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :as ch)
+(import dwarf_reader :as d)
+(import cuda_leaves.w50_pure_drivers.c_bindings :as b)
+
+;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+(def- must-run! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; The elements of xs that keep? accepts.
+(def- kept ((keep? (fn (str) bool)) (xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((keep? (car xs)) (cons (car xs) (kept keep? (cdr xs)))) (t (kept keep? (cdr xs)))))
+
+;; Flags that only CC needs: for Clang, those without which this one refuses some inline functions of <immintrin.h>, and for
+;; GCC the one that leaves out the places of local variables, which take long to find and which nobody reads.
+(def- compiler-flags ((cc str)) -> (list str) !exec
+  (if (s/contains (must-run! "compiler version" (list cc "--version")) "clang")
+    (cddr (ch/clang-emit-all-decls-flags (list cc) nil))
+    (list "-fno-var-tracking")))
+
+;; ---- Types ----
+
+;; The FFI types in the text of an extern-c declaration after the name of its symbol: one for each parameter, "->", and
+;; the result.
+(def- ffi-types ((ws (list str))) -> (list str)
+  (if (equal (car ws) "->") (list "->" (cadr ws)) (cons (cadr ws) (ffi-types (cddr ws)))))
+(def- types-at ((text str) (i i64)) -> str
+  (let ((e (string-find text "->" i)))
+    (string-join (ffi-types (s/split-ws (s/replace-all (s/replace-all (sub text i (string-find text "\n" e)) "(" " ") ")" " "))) " ")))
+
+;; Fails unless every declaration in text of a symbol c_NAME has the types of the C function NAME. The C functions belong
+;; to the unit that defines type key. Returns how many there are.
+(def- check-externs ((x d/Dwarf) (key str) (text str) (from i64) (n i64)) -> i64 !try
+  (let ((p (string-find text "\n(extern-c " from)))
+    (if (fx< p 0) n
+      (let* ((a (fx+ (string-find text "\"" p) 1)) (e (string-find text "\"" a)) (sym (sub text a e)))
+        (if (not (s/starts-with sym "c_")) (check-externs x key text e n)
+          (let* ((c (b/fns-source x key nil (list (sub sym 2 (len sym)))))
+                 (want (types-at c (fx+ (string-find c "\" " 0) 1))) (got (types-at text (fx+ e 1))))
+            (if (equal got want) (check-externs x key text e (fx+ n 1))
+              (error (cat "link_driver: " sym " is declared as " got ", but C has " want)))))))))
+
+;; The C name of the type at entry i.
+(def- c-type ((u d/Unit) (i i64)) -> str
+  (if (fx= i 0) "void"
+    (let ((e (d/die-at u i)))
+      (case (d/die-tag e)
+        ((15) (let ((to (c-type u (d/ref e 73)))) (cat to (if (s/ends-with to "*") "*" " *"))))
+        ((38) (cat "const " (c-type u (d/ref e 73))))
+        (else (d/die-name u e))))))
+
+;; The types of the parameters from entry i on.
+(def- parameters ((u d/Unit) (i i64)) -> (list str)
+  (let* ((e (d/die-at u i)) (more (if (fx= (d/die-tag e) 0) nil (parameters u (d/past-kids u e)))))
+    (if (fx= (d/die-tag e) 5) (cons (c-type u (d/ref e 73)) more) more)))
+
+;; The C declaration of function nm, which is among the entries of u from i on.
+(def- prototype ((u d/Unit) (i i64) (nm str)) -> str
+  (let ((e (d/die-at u i)))
+    (cond ((fx= (d/die-tag e) 0) (error (cat "link_driver: C defines no function " nm)))
+          ((and (fx= (d/die-tag e) 46) (d/with? e 3) (equal (d/die-name u e) nm))
+           (cat (c-type u (d/ref e 73)) " " nm "(" (string-join (parameters u (d/die-next e)) ", ") ")"))
+          (t (prototype u (d/past-kids u e) nm)))))
+
+;; Fails unless each line ";;; C prototype: ..." states what C declares.
+(def- check-prototypes ((u d/Unit) (lines (list str))) -> bool
+  (if (null lines) t
+    (let* ((mark ";;; C prototype: ") (ln (car lines)) (want (if (s/starts-with ln mark) (sub ln (len mark) (len ln)) "")))
+      (if (equal want "") nil
+        (let* ((e (string-find want "(" 0)) (nm (car (reverse (s/split-ws (sub want 0 e)))))
+               (got (prototype u (d/die-next (d/die-at u (fx+ (d/unit-base u) 11))) nm)))
+          (if (equal got want) nil (error (cat "link_driver: C declares " got ", not " want)))))
+      (check-prototypes u (cdr lines)))))
+
+;; The first type that the header of a driver lists.
+(def- first-type ((text str)) -> str
+  (let ((p (string-find text "\n;;; C types: " 0)))
+    (if (fx< p 0) (error "link_driver: the driver lists no C types")
+      (car (s/split-ws (sub text (fx+ p 14) (string-find text "\n" (fx+ p 1))))))))
+
+;; Checks what the driver says about C against the debug information in image.
+(def- check-types! ((image str) (driver str)) -> bool (!io !fs-ro !try)
+  (let* ((x (d/dwarf-new (d/load-image image))) (text (read-file driver)) (key (first-type text))
+         (u (car (or (d/root-type x key) (error (cat "link_driver: C defines no type " key))))))
+    (check-prototypes u (s/split-lines text))
+    (print (cat "link_driver: " (str (check-externs x key text 0 0)) " C signatures match"))
+    t))
+
+;; ---- Build ----
+
+;; Runs build_driver.aln. Its output is a list of object files.
+(def- build! ((args (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (s/split-lines
+    (must-run! "build_driver.aln"
+      (append (list (or (ch/find-tool "ALIEN_RUN" "build/alien-run" "alien-run") (error "no alien-run")) "--lib-dir" "lib"
+                    "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir" "tests/ml/w31_pure_drivers"
+                    "tests/ml/runtime_leaves/w48_pure_drivers/build_driver.aln") args))))
+
+;; True for an object file or archive.
+(def- linked? ((a str)) -> bool (or (s/ends-with a ".o") (s/ends-with a ".a")))
+
+;; True for a flag that selects a sanitizer or how it reports.
+(def- sanitizer-flag? ((f str)) -> bool (or (s/starts-with f "-fsanitize") (s/starts-with f "-fno-sanitize")))
+
+;; Entry point. The layouts do not depend on sanitizers, whose runtime a program without libc could not link.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv))) (exe (nth 0 av)) (cc (nth 1 av)) (driver (nth 2 av)) (args (cddr (cdr av)))
+         (code (kept linked? args))
+         (flags (append (kept (lambda ((a str)) -> bool (not (linked? a))) args) (compiler-flags cc)))
+         (dir (cat exe ".parts")) (obj (sh/path-join dir "code.o"))
+         (darwin (s/ends-with (ch/host-target) "-darwin")) (_d (sh/mkdir-p dir))
+         (plain (kept (lambda ((f str)) -> bool (not (sanitizer-flag? f))) flags))
+         (objs (build! (append (list "driver" dir "exe" cc driver "--") plain code))))
+    (build! (append (list "runtime" obj cc "/dev/null" driver "--") flags (list "-gdwarf-4")))
+    (must-run! (cat "link " exe)
+      (cons cc (append (kept sanitizer-flag? flags) (cons obj objs) code
+                       (list (if darwin "-Wl,-export_dynamic" "-Wl,--export-dynamic") "-o" exe "-pthread" "-ldl" "-lm"))))
+    ;; The linker of Darwin leaves the debug information in the object.
+    (check-types! (if darwin obj exe) driver)
+    (sh/rm-rf dir)
+    0))

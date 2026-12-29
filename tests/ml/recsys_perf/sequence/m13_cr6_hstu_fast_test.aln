@@ -3,8 +3,9 @@
 ;;; Gate 1 (cc + ptxas): the 12 entries of RT_CUDA_HSTU_FAST_PTX_SRC (ext/ml/rt_cuda_hstu_fast.h) assemble with
 ;;;   0 stack frame, 0 spill bytes and no warnings on sm_80, sm_86, sm_90 and sm_100 ([SKIP] when cc or ptxas is
 ;;;   missing; sm_100 [SKIP]s on a ptxas without it).
-;;; Gate 2 (cc): a C harness that includes ext/ml/alien_ml_rt.c runs 18 CUDA sessions under ALIEN_ML_HSTU_FAST=2 and
-;;;   checks the CUfunction cache: C1 every session keeps its fast kernels with more sessions than the 16 slots,
+;;; Gate 2 (cc): tests/ml/runtime_leaves/static_c_drivers/hstu_fast_cache.aln, a pure Alien program linked with
+;;;   ext/ml/alien_ml_rt.c, runs 18 CUDA sessions under ALIEN_ML_HSTU_FAST=2 and checks the CUfunction cache:
+;;;   C1 every session keeps its fast kernels with more sessions than the 16 slots,
 ;;;   C2 an entry is keyed on the CUcontext too, C3 rt_cuda_shutdown unbinds and a re-initialized session
 ;;;   rebinds, C4 all three column variants got their shared-memory opt-in. Native and ASan + UBSan builds, on
 ;;;   the mock driver always and on the real driver with ALIEN_ML_HSTU_FAST_GPU=1 (ALIEN_ML_HSTU_FAST_HARNESS_DIR keeps
@@ -76,7 +77,36 @@
     (check (cat "emit hstu-fast overlay: " (at r 2)) (fx= 0 (at r 0)))
     gen))
 
-;; Gate 1 driver: extracts RT_CUDA_HSTU_FAST_PTX_SRC with a libc-only C program and certifies it on four targets.
+;; What macro nm stands for in defs, the output of cc -E -dM.
+(def- macro ((defs str) (nm str)) -> str
+  (let* ((mark (cat "\n#define " nm " ")) (p (string-find defs mark 0)))
+    (check (cat "the C header defines no macro " nm) (fx>= p 0))
+    (sub defs (fx+ p (len mark)) (string-find defs "\n" (fx+ p 1)))))
+
+;; Position of the quote that ends the C string literal whose text starts at i.
+(def- literal-end ((e str) (i i64)) -> i64
+  (case (byte e i) ((34) i) ((92) (literal-end e (fx+ i 2))) (else (literal-end e (fx+ i 1)))))
+
+;; The bytes that the text x of a C string literal stands for, from i on.
+(def- unescape ((x str) (i i64) (acc (list str))) -> str
+  (let ((k (string-find x "\\" i)))
+    (if (fx< k 0) (string-join (reverse (cons (sub x i (len x)) acc)) "")
+      (let ((c (assoc (sub x (fx+ k 1) (fx+ k 2)) '(("n" . "\n") ("t" . "\t") ("\"" . "\"") ("\\" . "\\")))))
+        (check (cat "unknown C escape at " (str k)) (not (null c)))
+        (unescape x (fx+ k 2) (cons (cdr c) (cons (sub x i k) acc)))))))
+
+;; The bytes of a C string expression from i on: adjacent literals, and macros of defs that stand for more of them.
+(def- c-string ((defs str) (e str) (i i64) (acc (list str))) -> str
+  (cond
+    ((fx>= i (len e)) (string-join (reverse acc) ""))
+    ((fx= (byte e i) 32) (c-string defs e (fx+ i 1) acc))
+    ((fx= (byte e i) 34)
+     (let ((j (literal-end e (fx+ i 1)))) (c-string defs e (fx+ j 1) (cons (unescape (sub e (fx+ i 1) j) 0 nil) acc))))
+    (t (let* ((sp (string-find e " " i)) (j (if (fx< sp 0) (len e) sp)))
+         (c-string defs e j (cons (c-string defs (macro defs (sub e i j)) 0 nil) acc))))))
+
+;; Gate 1 driver: reads RT_CUDA_HSTU_FAST_PTX_SRC as cc defines it for a file without the runtime, and certifies it on four
+;; targets.
 (def- ptx-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((cc (sh/which "cc"))
          (pp (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
@@ -84,18 +114,14 @@
     (if (null cc)
       (print "[SKIP] fast HSTU ptxas gate: cc not found")
       (let* ((gen (emit-hstu-overlay! dir))
-             (src (sh/path-join dir "hstu_fast_ptx.c"))
-             (bin (sh/path-join dir "hstu_fast_ptx"))
              (ptx (sh/path-join dir "hstu_fast.ptx"))
-             (_w (sh/write-atomic src (cat "#include <stdio.h>\n#include \"rt_cuda_hstu_fast.h\"\n"
-                                           "int main(void) { fputs(\".version 7.0\\n.target sm_80\\n.address_size 64\\n\", stdout);\n"
-                                           "  fputs(RT_CUDA_HSTU_FAST_PTX_SRC, stdout); return 0; }\n") 384))
-             (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror"
-                                   "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" gen) "-Iext/ml" src "-o" bin) ""))
-             (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
-             (r (sh/exec-cmd (list bin) ""))
-             (_o (sh/write-atomic ptx (at r 1) 384))
-             (n (mh/count-sub (at r 1) ".visible .entry" 0 0)))
+             (r (sh/exec-cmd (list cc "-std=c11" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" gen) "-Iext/ml" "-E" "-dM"
+                                   "-include" "rt_cuda_hstu_fast.h" "-x" "c" "/dev/null") ""))
+             (_r (check (cat "read the PTX macros: " (at r 2)) (fx= 0 (at r 0))))
+             (txt (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                       (c-string (cat "\n" (at r 1)) "RT_CUDA_HSTU_FAST_PTX_SRC" 0 nil)))
+             (_o (check "write the PTX" (sh/write-atomic ptx txt 384)))
+             (n (mh/count-sub txt ".visible .entry" 0 0)))
         (check (cat "fast HSTU PTX has 12 entries, got " (str n)) (fx= n 12))
         (if (null ptxas)
           (print "[SKIP] fast HSTU ptxas gate: ptxas not found (set ALIEN_ML_PTXAS)")
@@ -107,74 +133,12 @@
     t))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 2: CUfunction cache lifecycle (C harness)
+;; Gate 2: CUfunction cache lifecycle (pure Alien harness)
 ;; ---------------------------------------------------------------------------
 
-;; The C lifecycle harness (cat chunks keep each call small).
-(def- harness-src () -> str
-  (cat
-       (cat "/* CR6-W2 g_rt_hstu_fast lifecycle: >16 live sessions, context changes, rt_cuda_shutdown / re-init.\n"
-            " * argv[1] = mock libcuda path, or \"-\" for the real driver. */\n"
-            "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n\n"
-            "#define NS 18\nstatic int g_fail;\n"
-            "#define CHECK(c, ...) do { if (!(c)) { fprintf(stderr, \"FAIL %s:%d: \", __FILE__, __LINE__); \\\n"
-            "    fprintf(stderr, __VA_ARGS__); fprintf(stderr, \"\\n\"); g_fail++; } } while (0)\n\n"
-            "static RtState *new_state(int i) {\n"
-            "    RtState *st = calloc(1, sizeof *st);\n"
-            "    if (!st) abort();\n"
-            "    st->dir_fd = -1;\n    st->lock_fd = -1;\n"
-            "    st->handle_seed = (0x2345678ULL + (uint64_t)i * 0x10001ULL) & RT_HANDLE_GEN_MASK;\n"
-            "    return st;\n}\n\n"
-            "static bool cuda_up(RtState *st) {\n"
-            "    char eb[256] = { 0 }, ec[64] = { 0 };\n"
-            "    if (!rt_cuda_init(st, true, 0, eb, sizeof eb) || !st->cu.loaded) {\n"
-            "        fprintf(stderr, \"rt_cuda_init: %s\\n\", eb);\n        return false;\n    }\n"
-            "    if (!rt_cuda_ensure_plan_recsys_mod(st, ec, eb, sizeof eb)) {\n"
-            "        fprintf(stderr, \"plan_recsys module: %s %s\\n\", ec, eb);\n        return false;\n    }\n"
-            "    return true;\n}\n\n")
-       (cat "static int entries_of(const RtState *st) {\n"
-            "    int n = 0;\n"
-            "    for (int i = 0; i < RT_HSTU_FAST_ENTS; ++i) n += g_rt_hstu_fast[i].st == st;\n"
-            "    return n;\n}\n\n"
-            "/* Strict selection of variant v (the D <= 32 / 64 / 128 kernels) with all 12 functions resolved. */\n"
-            "static int select_fast(RtState *st, int v) {\n"
-            "    RtHstuFastFns fn;\n    memset(&fn, 0, sizeof fn);\n"
-            "    char ec[64] = { 0 }, eb[256] = { 0 };\n"
-            "    int r = rt_hstu_fast_select(st, true, v, &fn, ec, eb, sizeof eb);\n"
-            "    for (int k = 0; r == 1 && k < RT_HSTU_FAST_NV; ++k)\n"
-            "        if (!fn.fwd[k] || !fn.dq[k] || !fn.dkv[k]) r = -2;\n"
-            "    if (r == 1 && (!fn.dbrel || !fn.dbdense || !fn.prep)) r = -3;\n"
-            "    if (r == 1 && fn.vmask != 7u) r = -4;\n"
-            "    if (r != 1) fprintf(stderr, \"select: %d %s %s\\n\", r, ec, eb);\n"
-            "    return r;\n}\n\n")
-       (cat "int main(int argc, char **argv) {\n"
-            "    if (argc < 2) return 2;\n"
-            "    setenv(\"ALIEN_ML_HSTU_FAST\", \"2\", 1);\n"
-            "    if (strcmp(argv[1], \"-\") != 0) {\n"
-            "        setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n        setenv(\"ALIEN_ML_CUDA_LIB\", argv[1], 1);\n"
-            "        setenv(\"ALIEN_ML_NO_CUBLAS\", \"1\", 1);\n    }\n"
-            "    RtState *s[NS];\n"
-            "    for (int i = 0; i < NS; ++i) {\n        s[i] = new_state(i);\n        if (!cuda_up(s[i])) return 3;\n    }\n"
-            "    /* C1 + C4: more live sessions than slots: every one keeps all variants (strict mode), twice over. */\n"
-            "    for (int round = 0; round < 2; ++round)\n"
-            "        for (int i = 0; i < NS; ++i) CHECK(select_fast(s[i], (i + round) % 3) == 1, \"C1 round %d: session %d\", round, i);\n"
-            "    /* C2: keyed on the context too. */\n"
-            "    RtHstuFastFns fn;\n    CUcontext keep = s[NS - 1]->cu.ctx;\n"
-            "    s[NS - 1]->cu.ctx = (CUcontext)(void *)&g_fail;\n"
-            "    CHECK(!rt_hstu_fast_lookup(s[NS - 1], &fn), \"C2: entry matched a different CUcontext\");\n"
-            "    CHECK(select_fast(s[NS - 1], 1) == 1, \"C2: no rebind under the new context\");\n"
-            "    s[NS - 1]->cu.ctx = keep;\n"
-            "    CHECK(!rt_hstu_fast_lookup(s[NS - 1], &fn), \"C2: other context's entry matched after restore\");\n"
-            "    CHECK(select_fast(s[NS - 1], 2) == 1, \"C2: no rebind after restore\");\n"
-            "    /* C3: rt_cuda_shutdown unbinds; a re-initialized session binds again. */\n"
-            "    for (int i = 0; i < NS; ++i) {\n        rt_cuda_shutdown(s[i]);\n"
-            "        CHECK(entries_of(s[i]) == 0, \"C3: session %d kept %d entries\", i, entries_of(s[i]));\n    }\n"
-            "    for (int i = 0; i < RT_HSTU_FAST_ENTS; ++i) CHECK(g_rt_hstu_fast[i].st == NULL, \"C3: slot %d bound\", i);\n"
-            "    for (int i = 0; i < NS; ++i) {\n        if (!cuda_up(s[i])) return 3;\n"
-            "        CHECK(select_fast(s[i], 0) == 1, \"C3: session %d not rebound\", i);\n    }\n"
-            "    for (int i = 0; i < NS; ++i) {\n        rt_cuda_shutdown(s[i]);\n"
-            "        CHECK(entries_of(s[i]) == 0, \"C3: session %d bound after the final shutdown\", i);\n        free(s[i]);\n    }\n"
-            "    if (g_fail) return 1;\n    printf(\"HSTU_FAST_CACHE_OK\\n\");\n    return 0;\n}\n")))
+;; The lifecycle harness, and the program that links it with the C runtime. ext/ml/alien_ml_rt.c is compiled as it is.
+(def- harness-path () -> str "tests/ml/runtime_leaves/static_c_drivers/hstu_fast_cache.aln")
+(def- linker-path () -> str "tests/ml/runtime_leaves/static_c_drivers/link_driver.aln")
 
 ;; Runs the harness against one driver ("-" = real libcuda): pass marker and no sanitizer report.
 (def- run-case! ((label str) (bin str) (env (list str)) (driver str)) -> bool (!io !exec !try)
@@ -221,18 +185,19 @@
          (bdir (if (and (fx> (len hdir) 0) (sh/dir-p hdir)) hdir dir))
          (bin (sh/path-join bdir (cat "hfc_" label)))
          (stamp (sh/path-join bdir (cat "hfc_" label ".stamp")))
-         (key (cat cc "\n" (string-join flags " ") "\n" (src-digest) "\n" (harness-src)))
+         (key (cat cc "\n" (string-join flags " ") "\n" (src-digest) "\n" (read-file (linker-path)) (read-file (harness-path))))
          (fresh (and (sh/exec-p bin) (sh/file-p stamp) (equal (read-file stamp) key))))
     (if fresh
       (print (cat "[INFO] " label " harness reused from " bdir))
       (let* ((pdir (sh/realpath dir))
              (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
              (_ov (check (cat "emit PTX overlays (" label "): " (str (cdr ov))) (eq (car ov) 'ok)))
-             (b (sh/exec-cmd (append (cons cc flags)
-                                     (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
-                                                   "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                                                   (sh/path-join pdir "hstu_fast_cache.c"))
-                                             (append (cdr ov) (list "-o" bin "-pthread" "-ldl" "-lm"))))
+             (b (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
+                                           "--lib-dir" "tests/ml/w31_pure_drivers" (linker-path) bin cc (harness-path))
+                                     flags
+                                     (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                           "-I." "-Iext/ml" "-Dmain=rt_daemon_main" "-include" "alien_ml_rt.c")
+                                     (cdr ov))
                              "")))
         (check (cat "build " label " harness: " (at b 2)) (fx= 0 (at b 0)))
         (check "write harness stamp" (sh/write-atomic stamp key 384))))
@@ -244,13 +209,12 @@
       (print (cat "[SKIP] " label " live CUDA: set ALIEN_ML_HSTU_FAST_GPU=1 within an exclusive GPU allocation")))
     t))
 
-;; Gate 2 driver: writes the harness, builds the mock driver, runs the native and ASan + UBSan variants.
+;; Gate 2 driver: builds the mock driver, runs the native and ASan + UBSan variants.
 (def- cache-gate! ((dir str) (live bool)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((cc (sh/which "cc")))
     (if (null cc)
       (print "[SKIP] fast HSTU cache gate: cc not found")
-      (let* ((_w (check "write harness" (sh/write-atomic (sh/path-join dir "hstu_fast_cache.c") (harness-src) 384)))
-             (mock (sh/path-join dir "mock_libcuda.so"))
+      (let* ((mock (sh/path-join dir "mock_libcuda.so"))
              (mf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                     "--out-dir" dir "--leaf" "mock_libcuda_fs") ""))
              (_mf (check (cat "build mock_libcuda_fs.o: " (at mf 2)) (fx= 0 (at mf 0))))

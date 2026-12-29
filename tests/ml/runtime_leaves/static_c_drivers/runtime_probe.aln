@@ -1,0 +1,116 @@
+;;; Prints what four static parts of ext/ml/alien_ml_rt.c compute, for the white-box checks of m9_c11cuda_r13_test.aln.
+;;; Usage: runtime_probe COMMAND
+;;;   spread  for five strides of 4096 slot numbers: "spread STRIDE NEW OLD PROBE", the distinct buckets of
+;;;           mlops_kv_slot_hash and of the masked product it replaced, and the longest probe sequence of a table with the new hash
+;;;   isa     "isa WORDS STABLE CHANGED FLIPS NEW": the words of the CPU fingerprint, whether equal fingerprints give equal cache
+;;;           keys, how many of FLIPS changed bits change the key, and whether it differs from a key without the fingerprint
+;;;   grid    "grid N...": the grid width of rt_cuda_grid_1d for seven sizes
+;;;   ptx     the text of the half-precision PTX module
+;;; C types: RtIsaFingerprint RtSha256 RT_CUDA_HALF_PTX
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w48_pure_drivers.c_fields :as c)
+
+(extern-c slot-hash "mlops_kv_slot_hash" ((flat i64) (mask i64)) -> i64)
+(extern-c fingerprint "c_rt_isa_fingerprint" ((fp c-ptr)) -> void)
+(extern-c cache-key "c_rt_c11_cache_key" ((fp c-ptr) (fma bool) (code c-ptr) (n u64) (hex c-ptr)) -> bool)
+(extern-c sha-init "c_rt_sha256_init" ((s c-ptr)) -> void)
+(extern-c sha-update "c_rt_sha256_update" ((s c-ptr) (p c-ptr) (n u64)) -> void)
+(extern-c sha-hex "c_rt_sha256_hex" ((s c-ptr) (hex c-ptr)) -> void)
+(extern-c grid-1d "c_rt_cuda_grid_1d" ((items u64) (width u32)) -> u32)
+(extern-c c-write "write" ((fd i32) (s c-str) (n u64)) -> i64)
+
+;; ---- Slot hash ----
+
+;; Marks byte i of the zeroed set and returns 1 when it is new.
+(def- mark! ((set int) (i i64)) -> i64 !ffi
+  (if (fx= (ffi-read-u8 set i) 0) (progn (ffi-write-u8 set i 1) 1) 0))
+
+;; Stores flat at the first free place of the open-addressed table from idx on. Returns how many places were taken.
+(def- insert! ((table int) (mask i64) (idx i64) (flat i64) (taken i64)) -> i64 !ffi
+  (if (= (k/w table idx) -1) (progn (k/w! table idx flat) taken)
+    (insert! table mask (fxand (fx+ idx 1) mask) flat (fx+ taken 1))))
+
+;; Inserts slot numbers i * stride up to 4096 of them. new and old are the marked buckets of either hash so far, and probe is
+;; the longest probe sequence.
+(def- spread-from ((stride i64) (mask i64) (sets (pair int int)) (table int) (i i64) (new i64) (old i64) (probe i64)) -> str !ffi
+  (if (fx>= i 4096) (string-join (list "spread" (str stride) (str new) (str old) (str probe)) " ")
+    (let* ((flat (fx* i stride)) (h (slot-hash flat mask))
+           (_in (if (and (>= h 0) (<= h mask)) nil (error (cat "slot hash " (str h) " is outside the table"))))
+           (p (insert! table mask h flat 0)))
+      (spread-from stride mask sets table (fx+ i 1) (fx+ new (mark! (car sets) h))
+                   (fx+ old (mark! (cdr sets) (fxand (k/low32 (* flat 11400714819323198485)) mask))) (if (fx> p probe) p probe)))))
+
+;; The line of a stride. The table has twice as many places as slot numbers.
+(def- spread ((stride i64)) -> str !ffi
+  (k/scope
+    (spread-from stride 8191 (cons (k/zbuf 8192) (k/zbuf 8192)) (k/fill-byte! (k/buf 65536) 255 65536) 0 0 0 0)))
+
+(def- map-spread ((strides (list i64))) -> (list str) !ffi
+  (if (null strides) nil (cons (spread (car strides)) (map-spread (cdr strides)))))
+
+;; ---- Cache key ----
+
+;; The 64 characters that f writes, with a final NUL and none before it. The result must not depend on what the buffer held.
+(def- hex-from ((f (fn (int) any !ffi))) -> str !ffi
+  (k/scope
+    (let* ((run (lambda ((fill i64)) -> str
+                  (let* ((p (k/dirty 65 fill)) (_f (f p)) (s (k/cstr-at p 65)))
+                    (if (and (fx= (len s) 64) (fx= (ffi-read-u8 p 64) 0)) s (error "key is not 64 characters")))))
+           (a (run 165)))
+      (if (equal a (run 218)) a (error "key depends on its buffer")))))
+
+;; The cache key of the kernel source for fingerprint fp.
+(def- key-of ((fp int) (code int)) -> str !ffi
+  (hex-from (lambda ((p int)) -> any (if (cache-key fp t code (k/size code) p) t (error "rt_c11_cache_key failed")))))
+
+;; How many of the bits 0, 7, 14, 21 and 28 of the words from w on change the key when they are flipped.
+(def- changed-keys ((host int) (code int) (key str) (n i64) (w i64) (bit i64)) -> i64 !ffi
+  (cond
+    ((fx>= w n) 0)
+    ((fx>= bit 32) (changed-keys host code key n (fx+ w 1) 0))
+    (t (let* ((alt (k/copy! (k/buf (c/size "RtIsaFingerprint")) host (c/size "RtIsaFingerprint")))
+              (word (c/elem alt "RtIsaFingerprint.words" w)))
+         (k/w32! word 0 (fxxor (k/w32 word 0) (fxshl 1 bit)))
+         (fx+ (if (equal (key-of alt code) key) 0 1) (changed-keys host code key n w (fx+ bit 7)))))))
+
+;; The key that the cache used before the fingerprint: a fixed text and the source.
+(def- old-key ((code int)) -> str !ffi
+  (let ((sha (k/buf (c/size "RtSha256")))
+        (flags (k/bytes-of "c11-v12|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math -mfma|")))
+    (hex-from (lambda ((p int)) -> any
+                (progn (sha-init sha) (sha-update sha flags (k/size flags)) (sha-update sha code (k/size code)) (sha-hex sha p))))))
+
+(def- isa () -> str !ffi
+  (k/scope
+    (let* ((host (k/buf (c/size "RtIsaFingerprint"))) (_f (fingerprint host)) (code (k/bytes-of "void k(void) {}"))
+           (n (k/low32 (c/get host "RtIsaFingerprint.nwords"))) (key (key-of host code)))
+      (string-join (list "isa" (str n) (if (equal (key-of host code) key) "1" "0") (str (changed-keys host code key n 0 0))
+                         (str (fx* n 5)) (if (equal key (old-key code)) "0" "1")) " "))))
+
+;; ---- Grid and PTX ----
+
+;; Grid widths of 256-wide blocks for these sizes.
+(def- grid ((sizes (list int))) -> str !ffi
+  (if (null sizes) "" (cat " " (str (grid-1d (car sizes) 256)) (grid (cdr sizes)))))
+
+;; Writes text to standard output without a line end.
+(def- write-all! ((text str)) -> i64 !ffi
+  (if (equal text "") 0
+    (let ((n (c-write 1 text (len text)))) (if (fx<= n 0) (error "write failed") (write-all! (sub text n (len text)))))))
+
+;; The text in the PTX array, which must be one C string that fills it.
+(def- ptx-text () -> str !ffi
+  (let* ((n (c/count "RT_CUDA_HALF_PTX")) (text (k/cstr-at (c/global "RT_CUDA_HALF_PTX") n)))
+    (if (fx= (fx+ (len text) 1) n) text (error "the PTX array is not one string"))))
+
+(def main () -> i64 (!io !ffi)
+  (let ((cmd (if (null (cdr (sys-argv))) "" (nth 1 (sys-argv)))))
+    (cond
+      ((equal cmd "spread") (print (string-join (map-spread (list 1 64 4096 65536 1048576)) "\n")) 0)
+      ((equal cmd "isa") (print (isa)) 0)
+      ((equal cmd "grid")
+       (print (cat "grid" (grid (list 0 1 256 257 (+ (k/two32) 1) 1099511627776 (k/u64max)))))
+       0)
+      ((equal cmd "ptx") (write-all! (ptx-text)))
+      (t 2))))
