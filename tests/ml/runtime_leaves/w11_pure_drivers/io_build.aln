@@ -74,7 +74,9 @@
       (step! "runtime build"
              (append cc (append (list "-std=c11" "-O0" "-S" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-ffp-contract=off"
                                       "-DALIEN_ML_RT_LIBRARY=1" "-Iext/ml/build" "-Iext/ml")
-                                (append (if (clang? cc) (list "-femit-all-decls") nil)
+                                (append (if (clang? cc)
+                                          (ch/clang-emit-all-decls-flags cc (append (list "-Wall" "-Wextra" "-Werror") flags))
+                                          nil)
                                         (append flags (append (rb/cpu-leaf-defs) (list "ext/ml/alien_ml_rt.c" "-o" asm)))))))
       (write-file with-names
                   (cat ".include \"" asm "\"\n" (aliases (runtime-names (s/split-char (driver-src) 34) nil) "") ".weak rt_cuda_sync\n"))
