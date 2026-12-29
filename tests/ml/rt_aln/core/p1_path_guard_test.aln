@@ -1,0 +1,1242 @@
+;;; tests/ml/rt_aln/core/p1_path_guard_test.aln -- Native test of the pure Alien ML runtime path confinement.
+;;; The fixtures live under /dev/shm on purpose, because a tree under /tmp would already be allowed
+;;; and couldn't prove anything about $TMPDIR or $ALIEN_ML_PATH_ROOTS. A second tree under /tmp
+;;; proves that root on its own. Symlinks point out of every level, and daemon-shaped directories sit
+;;; inside an allowed root where the walk really has to refuse them. Linux glibc only.
+;;; R8 note: core.path_guard has NO fixed virtual address (the R7 181778251776 mapping is gone).
+;;; test-occupied-address maps PROT_NONE, PROT_READ, zeroed and x-filled foreign pages at that dead
+;;; address and proves open, close and every verb ignore them, crash nothing and modify no byte.
+;;; test-rss runs 20,000 open and close cycles and proves VmRSS stays flat (no per-policy leak).
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;          --file tests/ml/rt_aln/core/p1_path_guard_test.aln --link-exe /tmp/p1_path_guard_test \
+;;;          --link-lib dl --link-lib pthread --link-lib m && /tmp/p1_path_guard_test
+
+(import core.path_guard :as pg)
+(import core.error :as e)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+(extern-c c-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+(extern-c c-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c c-mkdir "mkdir" ((path c-str) (mode u32)) -> i32)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+(extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-fstatat "fstatat" ((dirfd i32) (name c-str) (st c-ptr) (flags i32)) -> i32)
+(extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+(extern-c c-getuid "getuid" () -> u32)
+(extern-c c-rename "rename" ((old c-str) (new c-str)) -> i32)
+(extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-fcntl "fcntl" ((fd i32) (cmd i32) (arg i64)) -> i32)
+(extern-c c-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+
+;; The two fixture trees and the uid the daemon-shaped names are built from.
+(struct Fix (base str) (tmp str) (uid i64))
+
+;; Records one check. State packs the total under a million and the failures above it, so groups thread one value.
+(def- chk ((st0 i64) (ok bool) (label str)) -> i64 !io
+  (if ok (fx+ st0 1) (progn (print (cat "[FAIL] " label)) (fx+ st0 1000001))))
+
+;; A C string the caller frees.
+(def- cstr ((s str)) -> i64 !ffi
+  (let ((p (c-malloc (fx+ (len s) 1))))
+    (ffi-write-bytes p (len s) s)
+    (ffi-write-u8 p (len s) 0)
+    p))
+
+;; A string of n copies of "x", for names that have to pass a cap.
+(def- xs-loop ((n i64) (acc str)) -> str
+  (if (fx>= (len acc) n) (sub acc 0 n) (xs-loop n (cat acc acc))))
+
+;; A string of n copies of "x".
+(def- xs ((n i64)) -> str
+  (xs-loop n "x"))
+
+;; A path in the main fixture tree.
+(def- p ((f Fix) (name str)) -> str
+  (cat (Fix-base f) "/" name))
+
+;; The session directory, named the way the daemon names one.
+(def- sess ((f Fix)) -> str
+  (p f (cat "alien-ml-" (str (Fix-uid f)) "-mine")))
+
+;; A path in the session directory.
+(def- sp ((f Fix) (name str)) -> str
+  (cat (sess f) "/" name))
+
+;; True on aarch64, where st_mode sits at a different offset.
+(def- host-aarch64? () -> bool !ffi
+  (let* ((ub (ffi-alloc-buf 1024))
+         (rc (c-uname ub))
+         (machine (if (fx= rc 0) (ffi-read-cstr (fx+ ub 260) 65) "")))
+    (ffi-free-buf ub 1024)
+    (equal machine "aarch64")))
+
+;; st_mode of a path without following a final link, or -1.
+(def- mode-at ((path str)) -> i64 !ffi
+  (let* ((st (ffi-alloc-buf 256))
+         (rc (c-fstatat -100 path st 256))
+         (mode (ffi-read-u32 st (if (host-aarch64?) 16 24))))
+    (ffi-free-buf st 256)
+    (if (fx= rc 0) mode -1)))
+
+;; st_ino of a path without following a final link, or 0. It sits at offset 8 on both hosts.
+(def- inode-at ((path str)) -> int !ffi
+  (let* ((st (ffi-alloc-buf 256))
+         (rc (c-fstatat -100 path st 256))
+         (ino (ffi-read-u64 st 8)))
+    (ffi-free-buf st 256)
+    (if (fx= rc 0) ino 0)))
+
+;; Writes every byte of s to fd.
+(def- write-str ((fd i64) (s str)) -> bool !ffi
+  (let* ((buf (cstr s))
+         (ok (fx= (c-write fd buf (len s)) (len s))))
+    (c-free buf)
+    ok))
+
+;; Everything a small descriptor holds, read until the kernel says it's done.
+(def- read-loop ((fd i64) (buf i64) (off i64)) -> i64 !ffi
+  (let ((n (c-read fd (fx+ buf off) (fx- 65536 off))))
+    (if (fx> n 0) (read-loop fd buf (fx+ off n)) off)))
+
+;; Everything a small descriptor holds.
+(def- read-all ((fd i64)) -> str !ffi
+  (let* ((buf (c-malloc 65536))
+         (n (read-loop fd buf 0))
+         (s (ffi-read-str buf n)))
+    (c-free buf)
+    s))
+
+;; Creates a fixture file directly, outside the guard, so the guard can't bless its own fixtures.
+(def- fixture ((path str) (content str)) -> bool !ffi
+  (let ((fd (c-open path 577 384)))
+    (and (fx>= fd 0) (write-str fd content) (fx= (c-close fd) 0))))
+
+;; Creates a fixture directory.
+(def- mkd ((path str)) -> bool !ffi
+  (fx= (c-mkdir path 448) 0))
+
+;; Content of a fixture read directly, for checking what the guard left behind.
+(def- raw-content ((path str)) -> str !ffi
+  (let ((fd (c-open path 0 0)))
+    (if (fx< fd 0)
+      "<missing>"
+      (let ((s (read-all fd)))
+        (c-close fd)
+        s))))
+
+;; A fresh policy for the fixture session with the given roots and unsafe setting.
+(def- policy ((f Fix) (tmpdir str) (roots str) (unsafe str)) -> pg/PathGuardPolicy !ffi
+  (pg/path-guard-policy (sess f) tmpdir roots unsafe))
+
+;; The default policy: session and /tmp only.
+(def- plain ((f Fix)) -> pg/PathGuardPolicy !ffi
+  (policy f "" "" ""))
+
+;; True when the guard opens this path for reading, closing it again either way.
+(def- reads? ((pol pg/PathGuardPolicy) (path str)) -> bool !ffi
+  (let ((r (pg/path-guard-open-read pol path)))
+    (if (e/rt-ok? r) (progn (pg/path-guard-close-read! (cdr r)) t) nil)))
+
+;; Reads path through a one-off policy, then closes it, so a case that opens a policy just to read
+;; once doesn't leave its table behind at exit.
+(def- reads-once ((pol pg/PathGuardPolicy) (path str)) -> bool !ffi
+  (let ((r (reads? pol path)))
+    (pg/path-guard-policy-close! pol)
+    r))
+
+;; The bytes the guard reads through a one-off policy, then closes it.
+(def- readtext-once ((pol pg/PathGuardPolicy) (path str)) -> str !ffi
+  (let ((r (read-text pol path)))
+    (pg/path-guard-policy-close! pol)
+    r))
+
+;; True when a one-off policy allows unsafe paths, then closes it.
+(def- unsafe?-once ((pol pg/PathGuardPolicy)) -> bool !ffi
+  (let ((r (pg/path-guard-unsafe? pol)))
+    (pg/path-guard-policy-close! pol)
+    r))
+
+;; The bytes the guard reads, or a marker no fixture contains.
+(def- read-text ((pol pg/PathGuardPolicy) (path str)) -> str !ffi
+  (let ((r (pg/path-guard-open-read pol path)))
+    (if (not (e/rt-ok? r))
+      "<refused>"
+      (let ((s (read-all (pg/PathGuardRead-fd (cdr r)))))
+        (pg/path-guard-close-read! (cdr r))
+        s))))
+
+;; Code and message of a refusal in one string, because the oracle rule is about both.
+(def- err-of ((r (pair sym any))) -> str
+  (if (e/rt-ok? r) "<allowed>" (cat (e/rt-err-code r) "|" (e/rt-err-msg r))))
+
+;; The policy refusal, exact, because several cases only mean anything if they're refused there rather
+;; than later by the walk.
+(def- policy-err () -> str
+  (cat "ERR_INVALID_ARG|path must be relative to the session dir or under an allowed root "
+       "(session dir, /tmp, $TMPDIR, $ALIEN_ML_PATH_ROOTS), without '..'"))
+
+;; The refusal a closed policy gives every verb.
+(def- closed-err () -> str
+  "ERR_IO|path guard policy is closed")
+
+;; Code and message of a refused read.
+(def- read-err ((pol pg/PathGuardPolicy) (path str)) -> str !ffi
+  (let ((r (pg/path-guard-open-read pol path)))
+    (if (e/rt-ok? r) (progn (pg/path-guard-close-read! (cdr r)) "<allowed>") (err-of r))))
+
+;; Stages content and commits it, handing back whichever step refused.
+(def- guarded-write ((pol pg/PathGuardPolicy) (path str) (content str)) -> (pair sym any) !ffi
+  (let ((r (pg/path-guard-open-write-staged pol path)))
+    (if (not (e/rt-ok? r))
+      r
+      (progn (write-str (pg/PathGuardStaged-fd (cdr r)) content)
+             (pg/path-guard-commit-staged! (cdr r))))))
+
+;; True when a whole guarded write lands.
+(def- writes? ((pol pg/PathGuardPolicy) (path str) (content str)) -> bool !ffi
+  (e/rt-ok? (guarded-write pol path content)))
+
+;; True when the guard opens this path read-write in place, closing it again either way.
+(def- inplace? ((pol pg/PathGuardPolicy) (path str)) -> bool !ffi
+  (let ((r (pg/path-guard-open-rw-inplace pol path)))
+    (if (e/rt-ok? r) (progn (pg/path-guard-close-inplace! (cdr r)) t) nil)))
+
+;; Code and message of a refused in-place open.
+(def- inplace-err ((pol pg/PathGuardPolicy) (path str)) -> str !ffi
+  (let ((r (pg/path-guard-open-rw-inplace pol path)))
+    (if (e/rt-ok? r) (progn (pg/path-guard-close-inplace! (cdr r)) "<allowed>") (err-of r))))
+
+;; Writes s at off through fd, the way a mapping would land on the same bytes.
+(def- pwrite-str ((fd i64) (s str) (off i64)) -> bool !ffi
+  (let* ((buf (cstr s))
+         (ok (fx= (c-pwrite fd buf (len s) off) (len s))))
+    (c-free buf)
+    ok))
+
+;; Reads n bytes at off through fd, or a marker no fixture contains.
+(def- pread-str ((fd i64) (n i64) (off i64)) -> str !ffi
+  (let* ((buf (c-malloc 4096))
+         (got (c-pread fd buf n off))
+         (s (if (fx= got n) (ffi-read-str buf n) "<short>")))
+    (c-free buf)
+    s))
+
+;; True when a directory holds no staged temp, because a refused commit should leave nothing behind.
+(def- no-temps? ((dir str) (names (list str))) -> bool
+  (cond ((null names) t)
+        ((fx>= (string-find (car names) ".alien-tmp." 0) 0) nil)
+        (t (no-temps? dir (cdr names)))))
+
+;; Builds both trees: real files at every level the policy treats differently, plus the hostile fixtures.
+(def- make-fixtures ((f Fix)) -> bool !ffi
+  (let ((uid (str (Fix-uid f))))
+    (and (mkd (sess f)) (mkd (sp f "sub")) (mkd (p f "outside")) (mkd (p f "tmpdir"))
+         (mkd (p f "allowed")) (mkd (p f "allowed/sub")) (mkd (p f "allowed_evil")) (mkd (p f "quota"))
+         (mkd (sp f "ro")) (mkd (p f "leak-quota")) (mkd (p f "stale-cleanup")) (mkd (p f "fork-cycle"))
+         (mkd (p f (cat "allowed/alien-ml-" uid "-other")))
+         (mkd (p f "allowed/.alien-ml-init-x"))
+         (mkd (p f "allowed/alien-ml-cache-k"))
+         (mkd (p f "allowed/cache-real"))
+         (mkd (p f (cat "allowed/alien-ml-0" uid "-odd")))
+         (fixture (sp f "real.txt") "session\n")
+         (fixture (sp f "sub/deep.txt") "deep\n")
+         (fixture (sp f ".hidden") "hidden\n")
+         (fixture (p f "outside/secret.txt") "secret\n")
+         (fixture (p f "outside/real.txt") "outside\n")
+         (fixture (p f "tmpdir/t.txt") "tmpdir\n")
+         (fixture (p f "allowed/a.txt") "allowed\n")
+         (fixture (p f "allowed/sub/b.txt") "allowed deep\n")
+         (fixture (p f "allowed_evil/e.txt") "evil\n")
+         (fixture (p f (cat "allowed/alien-ml-" uid "-other/theirs.txt")) "theirs\n")
+         (fixture (p f "allowed/.alien-ml-init-x/i.txt") "init\n")
+         (fixture (p f "allowed/alien-ml-cache-k/c.txt") "cache\n")
+         (fixture (p f "allowed/cache-real/c.txt") "cache real\n")
+         (fixture (p f (cat "allowed/alien-ml-0" uid "-odd/o.txt")) "odd\n")
+         (fixture (cat (Fix-tmp f) "/t.txt") "slash tmp\n")
+         (fx= (c-symlink (p f "outside") (sp f "sub_link")) 0)
+         (fx= (c-symlink (p f "outside/secret.txt") (sp f "file_link")) 0)
+         (fx= (c-symlink "real.txt" (sp f "inside_link")) 0)
+         (fx= (c-symlink (sess f) (p f "sess-link")) 0)
+         (fx= (c-mkfifo (sp f "fifo") 384) 0)
+         (fx= (c-chmod (sp f "ro") 365) 0))))
+
+;; Every spelling that should work: relative, absolute, each root kind, and spellings that normalize.
+(def- test-valid ((st0 i64) (f Fix)) -> i64 (!io !ffi)
+  (let* ((pol (plain f))
+         (st1 (chk st0 (and (equal (read-text pol "real.txt") "session\n")
+                            (equal (read-text pol "sub/deep.txt") "deep\n")
+                            (equal (read-text pol "./sub//deep.txt") "deep\n")
+                            (equal (read-text pol (sp f "real.txt")) "session\n")
+                            (equal (read-text pol (cat (sess f) "/./sub//deep.txt")) "deep\n")
+                            (equal (read-text pol (cat (Fix-tmp f) "/t.txt")) "slash tmp\n")
+                            (equal (read-text pol ".hidden") "hidden\n"))
+                   "relative, session, /tmp and normalized reads land"))
+         (st2 (chk st1 (let ((r (pg/path-guard-open-read pol "real.txt")))
+                         (and (e/rt-ok? r) (fx= (pg/PathGuardRead-size (cdr r)) 8)
+                              (fx>= (pg/PathGuardRead-fd (cdr r)) 0)
+                              (pg/path-guard-close-read! (cdr r))))
+                   "a read carries the size its fstat saw"))
+         (st3 (chk st2 (and (writes? pol "made.txt" "made\n")
+                            (writes? pol "sub/made.txt" "sub made\n")
+                            (writes? pol (cat (Fix-tmp f) "/made.txt") "tmp made\n")
+                            (equal (raw-content (sp f "made.txt")) "made\n")
+                            (fx= (fxand (mode-at (sp f "made.txt")) 511) 384))
+                   "relative, nested and /tmp writes land at 0600"))
+         (with-roots (policy f (p f "tmpdir/") (cat "::relative/ignored:" (p f "allowed")) ""))
+         (st4 (chk st3 (and (equal (read-text with-roots (p f "tmpdir/t.txt")) "tmpdir\n")
+                            (equal (read-text with-roots (p f "allowed/a.txt")) "allowed\n")
+                            (equal (read-text with-roots (p f "allowed/sub/b.txt")) "allowed deep\n")
+                            (writes? with-roots (p f "tmpdir/made.txt") "t\n")
+                            (writes? with-roots (p f "allowed/made.txt") "a\n"))
+                   "$TMPDIR and $ALIEN_ML_PATH_ROOTS read and write, empty and relative entries aside"))
+         (linked (pg/path-guard-policy (p f "sess-link") "" (Fix-base f) ""))
+         (st5 (chk st4 (equal (read-text linked (sp f "real.txt")) "session\n")
+                   "the session's own daemon-shaped name is exempt by identity")))
+    (pg/path-guard-policy-close! pol)
+    (pg/path-guard-policy-close! with-roots)
+    (pg/path-guard-policy-close! linked)
+    st5))
+
+;; The escapes: links at every level, traversal, prefix tricks and plain outside paths.
+(def- test-escapes ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((pol (plain f))
+         (roots (policy f "" (p f "allowed") ""))
+         (st1 (chk st0 (not (or (reads? pol "sub_link/secret.txt")
+                                (reads? pol (sp f "sub_link/secret.txt"))
+                                (writes? pol "sub_link/planted.txt" "x\n")))
+                   "a parent symlink can't carry a read or a write out"))
+         (st2 (chk st1 (not (or (reads? pol "file_link") (reads? pol (sp f "file_link"))
+                                (reads? pol "inside_link")))
+                   "a leaf symlink is refused, even one that points inside"))
+         (st3 (chk st2 (and (not (e/rt-ok? (guarded-write pol "file_link" "clobber\n")))
+                            (equal (raw-content (p f "outside/secret.txt")) "secret\n")
+                            (fx>= (mode-at (sp f "file_link")) 0)
+                            (no-temps? (sess f) (sys-readdir (sess f))))
+                   "a write over a leaf symlink fails at commit and leaves no temp"))
+         (st4 (chk st3 (not (or (reads? pol "../outside/secret.txt")
+                                (reads? pol "sub/../../outside/secret.txt")
+                                (reads? pol "..")
+                                (reads? pol (cat (sess f) "/../outside/secret.txt"))
+                                (reads? pol (cat (sess f) "/sub/../../outside/secret.txt"))
+                                (writes? pol "../outside/planted.txt" "x\n")))
+                   "'..' is refused in every position"))
+         (st5 (chk st4 (and (equal (read-err roots (p f "allowed_evil/e.txt")) (policy-err))
+                            (equal (inplace-err roots (p f "allowed_evil/e.txt")) (policy-err))
+                            (equal (err-of (pg/path-guard-open-write-staged roots (p f "allowed_evil/x.txt")))
+                                   (policy-err))
+                            (not (reads? pol (p f "allowed/a.txt")))
+                            (not (reads? pol (p f "outside/secret.txt")))
+                            (not (reads? pol "/etc/hostname"))
+                            (not (reads? pol (sess f))))
+                   "a prefix trick dies as a policy refusal, since a root matched without its '/' would walk and miss instead")))
+    (pg/path-guard-policy-close! pol)
+    (pg/path-guard-policy-close! roots)
+    st5))
+
+;; Shapes no path may take, kinds no leaf may be, and one message for everything unreachable.
+(def- test-shapes ((st0 i64) (f Fix)) -> i64 (!io !ffi)
+  (let* ((pol (plain f))
+         (st1 (chk st0 (not (or (reads? pol "") (reads? pol "/") (reads? pol ".")
+                                (reads? pol "real.txt/") (reads? pol (cat "real" (bytes-byte 0) ".txt"))
+                                (reads? pol (xs 4097)) (reads? pol (cat "/" (xs 4095)))
+                                (reads? pol (xs 256)) (reads? pol (cat (xs 256) "/x.txt"))
+                                (reads? pol (cat (sess f) "/" (xs 256) "/x.txt"))))
+                   "empty, NUL, trailing slash and overlong spellings are refused"))
+         (st2 (chk st1 (and (not (reads? pol "fifo")) (not (reads? pol "sub"))
+                            (not (reads? pol (sp f "fifo"))))
+                   "a FIFO and a directory aren't regular files"))
+         (walk (cat "ERR_IO|path is not reachable under its root "
+                    "(missing, inaccessible, or crosses a symlink)"))
+         (st3 (chk st2 (and (equal (read-err pol "missing.txt") walk)
+                            (equal (read-err pol "file_link") walk)
+                            (equal (read-err pol "fifo") walk)
+                            (equal (read-err pol "sub") walk)
+                            (equal (read-err pol "nope/deep.txt") walk))
+                   "missing, linked, FIFO and directory leaves share one refusal"))
+         (st4 (chk st3 (and (fx>= (string-find (read-err pol "../x") "ERR_INVALID_ARG|" 0) 0)
+                            (not (reads-once (pg/path-guard-policy "" "" "" "") "real.txt"))
+                            (equal (readtext-once (pg/path-guard-policy "" "" "" "") (cat (Fix-tmp f) "/t.txt"))
+                                   "slash tmp\n"))
+                   "a policy refusal names the argument, and no session still leaves /tmp")))
+    (pg/path-guard-policy-close! pol)
+    st4))
+
+;; A roots variable of n dummy absolute entries, then the allowed tree.
+(def- dummy-roots ((f Fix) (n i64) (i i64) (acc str)) -> str
+  (if (fx>= i n)
+    (cat acc (p f "allowed"))
+    (dummy-roots f n (fx+ i 1) (cat acc "/path-guard-dummy-" (str i) ":"))))
+
+;; How roots count and which of them may grant what.
+(def- test-roots ((st0 i64) (f Fix)) -> i64 (!io !ffi)
+  (let* ((st1 (chk st0 (not (or (reads-once (policy f "/" "" "") (p f "allowed/a.txt"))
+                                (reads-once (policy f "/." "" "") (p f "allowed/a.txt"))
+                                (reads-once (policy f "allowed" "" "") (p f "allowed/a.txt"))
+                                (reads-once (pg/path-guard-policy "/" "" "" "") (p f "allowed/a.txt"))))
+                   "an implicit root never grants /, and a relative $TMPDIR grants nothing"))
+         (st2 (chk st1 (equal (readtext-once (policy f "" "/" "") (p f "allowed/a.txt")) "allowed\n")
+                   "an explicit / in $ALIEN_ML_PATH_ROOTS does grant it, as in C"))
+         (st3 (chk st2 (and (reads-once (policy f "" (dummy-roots f 13 0 "") "") (p f "allowed/a.txt"))
+                            (not (reads-once (policy f "" (dummy-roots f 14 0 "") "") (p f "allowed/a.txt"))))
+                   "sixteen roots count in total, the session and /tmp included"))
+         (long (cat (p f "allowed") ":" (xs 4096)))
+         (st4 (chk st3 (and (not (reads-once (policy f "" long "") (p f "allowed/a.txt")))
+                            (not (reads-once (policy f "" (cat (p f "allowed") "/../allowed") "")
+                                         (p f "allowed/a.txt")))
+                            (reads-once (policy f "" (cat (p f "allowed") "/") "") (p f "allowed/a.txt")))
+                   "an overlong roots variable is ignored whole, '..' roots grant nothing, trailing slashes are fine"))
+         (other (p f (cat "allowed/alien-ml-" (str (Fix-uid f)) "-other")))
+         (st5 (chk st4 (reads-once (policy f "" (cat (p f "allowed") ":" other) "") (cat other "/theirs.txt"))
+                   "the longest root wins, and a root the operator named is trusted")))
+    st5))
+
+;; Daemon-owned trees and reserved names.
+(def- test-daemon-owned ((st0 i64) (f Fix)) -> i64 (!io !ffi)
+  (let* ((pol (policy f "" (p f "allowed") ""))
+         (uid (str (Fix-uid f)))
+         (st1 (chk st0 (and (not (reads? pol (p f (cat "allowed/alien-ml-" uid "-other/theirs.txt"))))
+                            (not (writes? pol (p f (cat "allowed/alien-ml-" uid "-other/x.txt")) "x\n"))
+                            (not (reads? pol (p f "allowed/.alien-ml-init-x/i.txt")))
+                            (reads? pol (p f (cat "allowed/alien-ml-0" uid "-odd/o.txt"))))
+                   "another session and an init directory are refused, with the C leading-zero rule"))
+         (st2 (chk st1 (and (equal (read-text pol (p f "allowed/alien-ml-cache-k/c.txt")) "cache\n")
+                            (not (writes? pol (p f "allowed/alien-ml-cache-k/x.txt") "x\n"))
+                            (not (writes? pol (p f "allowed/alien-ml-cache-k/c.txt") "x\n")))
+                   "the kernel cache reads but doesn't take writes"))
+         (cached (pg/path-guard-policy-with-cache (sess f) "" (p f "allowed") "" (p f "allowed/cache-real")))
+         (rooted (pg/path-guard-policy-with-cache (sess f) "" (p f "allowed/cache-real") "" (p f "allowed/cache-real")))
+         (st3 (chk st2 (and (reads? cached (p f "allowed/cache-real/c.txt"))
+                            (not (writes? cached (p f "allowed/cache-real/x.txt") "x\n"))
+                            (not (writes? rooted (p f "allowed/cache-real/x.txt") "x\n")))
+                   "the configured cache is refused by identity, even as the root itself"))
+         (st4 (chk st3 (not (or (writes? pol ".hidden" "x\n") (writes? pol ".new" "x\n")
+                                (writes? pol "rt.sock" "x\n") (writes? pol "rpc.shm" "x\n")
+                                (writes? pol "b_1.bin" "x\n") (writes? pol "bulk-in.bin" "x\n")
+                                (writes? pol "bulk-out.bin" "x\n") (writes? pol "bulk-ulbuf-9.bin" "x\n")
+                                (writes? pol "bulk-arena-in.bin" "x\n")
+                                (writes? pol (p f "allowed/.sneaky") "x\n")))
+                   "dot-files and the session's reserved names don't take writes"))
+         (st5 (chk st4 (and (writes? pol "sub/rt.sock" "fine\n") (writes? pol "b_1.txt" "fine\n")
+                            (equal (read-text pol ".hidden") "hidden\n"))
+                   "reserved names bind only where C binds them, and dot-files still read")))
+    (pg/path-guard-policy-close! pol)
+    (pg/path-guard-policy-close! cached)
+    (pg/path-guard-policy-close! rooted)
+    st5))
+
+;; The staged write itself: commit replaces whole, abort leaves the original, temps never linger.
+(def- test-staged ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((pol (plain f))
+         (st1 (chk st0 (and (writes? pol "swap.txt" "first\n")
+                            (equal (raw-content (sp f "swap.txt")) "first\n")
+                            (writes? pol "swap.txt" "second, longer\n")
+                            (equal (raw-content (sp f "swap.txt")) "second, longer\n")
+                            (writes? pol "swap.txt" "3\n")
+                            (equal (raw-content (sp f "swap.txt")) "3\n")
+                            (no-temps? (sess f) (sys-readdir (sess f))))
+                   "commit replaces the whole file each time and leaves no temp"))
+         (r (pg/path-guard-open-write-staged pol "swap.txt"))
+         (st2 (chk st1 (and (e/rt-ok? r) (pg/PathGuardStaged-in-session (cdr r))
+                            (equal (pg/PathGuardStaged-leaf (cdr r)) "swap.txt")
+                            (fx>= (string-find (pg/PathGuardStaged-tmp-name (cdr r)) ".swap.txt.alien-tmp." 0) 0)
+                            (write-str (pg/PathGuardStaged-fd (cdr r)) "never seen\n")
+                            (equal (raw-content (sp f "swap.txt")) "3\n")
+                            (e/rt-ok? (pg/path-guard-abort-staged! (cdr r)))
+                            (equal (raw-content (sp f "swap.txt")) "3\n")
+                            (no-temps? (sess f) (sys-readdir (sess f))))
+                   "an open stage hasn't touched the target, and abort leaves it exactly as it was"))
+         (a (pg/path-guard-open-write-staged pol "pair.txt"))
+         (b (pg/path-guard-open-write-staged pol "pair.txt"))
+         (st3 (chk st2 (and (e/rt-ok? a) (e/rt-ok? b)
+                            (not (equal (pg/PathGuardStaged-tmp-name (cdr a))
+                                        (pg/PathGuardStaged-tmp-name (cdr b))))
+                            (write-str (pg/PathGuardStaged-fd (cdr a)) "a\n")
+                            (write-str (pg/PathGuardStaged-fd (cdr b)) "b\n")
+                            (e/rt-ok? (pg/path-guard-commit-staged! (cdr a)))
+                            (equal (raw-content (sp f "pair.txt")) "a\n")
+                            (e/rt-ok? (pg/path-guard-commit-staged! (cdr b)))
+                            (equal (raw-content (sp f "pair.txt")) "b\n"))
+                   "two stages of one leaf keep separate temps and land in commit order"))
+         (st4 (chk st3 (and (not (e/rt-ok? (guarded-write pol "fifo" "x\n")))
+                            (not (e/rt-ok? (guarded-write pol "sub" "x\n")))
+                            (fx= (fxand (mode-at (sp f "fifo")) 61440) 4096)
+                            (no-temps? (sess f) (sys-readdir (sess f))))
+                   "a FIFO or directory target refuses the commit and keeps its kind")))
+    (pg/path-guard-policy-close! pol)
+    st4))
+
+;; In-place writable opens, the TBE_MMAP_OPEN shape: full write confinement, but no staging, so the
+;; descriptor lands on the caller's own inode and a missing leaf never appears.
+(def- test-inplace ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((pol (plain f))
+         (roots (policy f "" (p f "allowed") ""))
+         (made (and (fixture (sp f "table.bin") "0123456789")
+                    (fixture (sp f "sub/table.bin") "sub table\n")
+                    (fixture (p f "allowed/table.bin") "allowed table\n")
+                    (fixture (sp f "rt.sock") "reserved\n")
+                    (fixture (sp f "b_1.bin") "reserved\n")
+                    (fixture (p f "allowed/.sneaky-table") "sneaky\n")
+                    (fixture (sp f "readonly.bin") "read only\n")
+                    (fx= (c-chmod (sp f "readonly.bin") 292) 0)))
+         (before (inode-at (sp f "table.bin")))
+         (r (pg/path-guard-open-rw-inplace pol "table.bin"))
+         (st1 (chk st0 (and made (e/rt-ok? r) (fx= (pg/PathGuardInplace-size (cdr r)) 10)
+                            (fx= (fxand (c-fcntl (pg/PathGuardInplace-fd (cdr r)) 3 0) 3) 2)
+                            (fx= (fxand (c-fcntl (pg/PathGuardInplace-fd (cdr r)) 3 0) 2048) 2048)
+                            (fx= (fxand (c-fcntl (pg/PathGuardInplace-fd (cdr r)) 1 0) 1) 1)
+                            (equal (pread-str (pg/PathGuardInplace-fd (cdr r)) 10 0) "0123456789")
+                            (pwrite-str (pg/PathGuardInplace-fd (cdr r)) "AB" 4)
+                            (equal (raw-content (sp f "table.bin")) "0123AB6789")
+                            (= (inode-at (sp f "table.bin")) before)
+                            (no-temps? (sess f) (sys-readdir (sess f)))
+                            (pg/path-guard-close-inplace! (cdr r)))
+                   "an in-place open is O_RDWR on the same inode, untruncated, with no temp to commit"))
+         (st2 (chk st1 (and (fx= (pg/path-guard-session-file-count pol) 0)
+                            (fx= (pg/path-guard-cleanup-session! pol) 0)
+                            (equal (raw-content (sp f "table.bin")) "0123AB6789")
+                            (inplace? pol "sub/table.bin")
+                            (inplace? roots (p f "allowed/table.bin"))
+                            (inplace? pol (sp f "table.bin"))
+                            (inplace? pol (cat (Fix-tmp f) "/t.txt")))
+                   "cleanup doesn't own an in-place table, and nested, root and /tmp tables open"))
+         (walk (cat "ERR_IO|path is not reachable under its root "
+                    "(missing, inaccessible, or crosses a symlink)"))
+         (st3 (chk st2 (and (equal (inplace-err pol "absent.bin") walk)
+                            (fx= (mode-at (sp f "absent.bin")) -1)
+                            (equal (inplace-err pol "nope/table.bin") walk)
+                            (no-temps? (sess f) (sys-readdir (sess f))))
+                   "a missing table isn't created, because there's no O_CREAT to create it with"))
+         (st4 (chk st3 (and (equal (inplace-err pol "file_link") walk)
+                            (equal (inplace-err pol "inside_link") walk)
+                            (equal (inplace-err pol "sub_link/secret.txt") walk)
+                            (equal (inplace-err pol (sp f "file_link")) walk)
+                            (equal (raw-content (p f "outside/secret.txt")) "secret\n"))
+                   "O_NOFOLLOW refuses leaf and parent links, even one that points inside"))
+         (st5 (chk st4 (not (or (inplace? pol "../outside/secret.txt")
+                                (inplace? pol "sub/../../outside/secret.txt")
+                                (inplace? pol (p f "allowed/table.bin"))
+                                (inplace? roots (p f "allowed_evil/e.txt"))
+                                (inplace? pol "/etc/hostname")
+                                (inplace? pol (cat "table" (bytes-byte 0) ".bin"))))
+                   "traversal, a prefix trick, ungranted trees and a NUL byte stay refused"))
+         (cached (pg/path-guard-policy-with-cache (sess f) "" (p f "allowed") "" (p f "allowed/cache-real")))
+         (st6 (chk st5 (and (not (or (inplace? pol ".hidden") (inplace? pol "rt.sock")
+                                     (inplace? pol "b_1.bin")
+                                     (inplace? roots (p f "allowed/.sneaky-table"))
+                                     (inplace? roots (p f "allowed/alien-ml-cache-k/c.txt"))
+                                     (inplace? cached (p f "allowed/cache-real/c.txt"))
+                                     (inplace? roots (p f (cat "allowed/alien-ml-" (str (Fix-uid f))
+                                                                "-other/theirs.txt")))))
+                            (fx= (string-find (inplace-err pol ".hidden") "ERR_INVALID_ARG|" 0) 0))
+                   "the write rules bind in place: dot-files, reserved names, cache and other sessions"))
+         (st7 (chk st6 (and (equal (inplace-err pol "fifo") walk)
+                            (equal (inplace-err pol "sub") walk)
+                            (or (fx= (c-getuid) 0) (equal (inplace-err pol "readonly.bin") walk))
+                            (equal (raw-content (sp f "readonly.bin")) "read only\n"))
+                   "a FIFO, a directory and a read-only file share the walk refusal"))
+         (unsafe (policy f "" "" "1"))
+         (st8 (chk st7 (and (inplace? unsafe (p f "outside/secret.txt"))
+                            (inplace? unsafe (sp f "file_link"))
+                            (not (inplace? unsafe (sp f "fifo")))
+                            (not (inplace? unsafe (sp f "absent-unsafe.bin")))
+                            (fx= (mode-at (sp f "absent-unsafe.bin")) -1))
+                   "the unsafe override follows links in place, while kind and existence still bind")))
+    (pg/path-guard-policy-close! pol)
+    (pg/path-guard-policy-close! roots)
+    (pg/path-guard-policy-close! cached)
+    (pg/path-guard-policy-close! unsafe)
+    st8))
+
+;; The unsafe override, which takes one exact spelling and still honors the structural check.
+(def- test-unsafe ((st0 i64) (f Fix)) -> i64 (!io !ffi)
+  (let* ((pol (policy f "" "" "1"))
+         (st1 (chk st0 (and (pg/path-guard-unsafe? pol)
+                            (equal (read-text pol (p f "outside/secret.txt")) "secret\n")
+                            (equal (read-text pol (sp f "file_link")) "secret\n")
+                            (equal (read-text pol (sp f "sub_link/secret.txt")) "secret\n")
+                            (equal (read-text pol (cat (sess f) "/../outside/secret.txt")) "secret\n")
+                            (writes? pol (p f "outside/made.txt") "unsafe\n")
+                            (writes? pol (sp f ".hidden-new") "unsafe\n"))
+                   "ALIEN_ML_ALLOW_UNSAFE_PATHS=1 follows links and leaves the roots behind"))
+         (st2 (chk st1 (not (or (unsafe?-once (policy f "" "" "01"))
+                                (reads-once (policy f "" "" "01") (p f "outside/secret.txt"))
+                                (reads-once (policy f "" "" "true") (p f "outside/secret.txt"))
+                                (reads? pol "x/") (reads? pol (cat "x" (bytes-byte 0) "y"))
+                                (reads? pol (sp f "fifo"))))
+                   "only the exact string 1 relaxes anything, and shape and kind still bind")))
+    (pg/path-guard-policy-close! pol)
+    st2))
+
+;; Writes session files until the quota, returning how many landed.
+(def- fill-quota ((pol pg/PathGuardPolicy) (i i64) (landed i64)) -> i64 !ffi
+  (if (fx>= i 64)
+    landed
+    (fill-quota pol (fx+ i 1)
+                (if (writes? pol (cat "q" (str i) ".txt") "q\n") (fx+ landed 1) landed))))
+
+;; The 64-file session quota, replacement under it, and cleanup.
+(def- test-quota ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((pol (pg/path-guard-policy (p f "quota") "" "" ""))
+         (st1 (chk st0 (and (fx= (fill-quota pol 0 0) 64)
+                            (fx= (pg/path-guard-session-file-count pol) 64))
+                   "64 distinct session files land"))
+         (st2 (chk st1 (and (not (e/rt-ok? (guarded-write pol "q64.txt" "no\n")))
+                            (fx>= (string-find (err-of (guarded-write pol "q64.txt" "no\n"))
+                                               "too many files in the session directory (64)" 0) 0)
+                            (no-temps? (p f "quota") (sys-readdir (p f "quota")))
+                            (writes? pol "q0.txt" "again\n"))
+                   "the 65th session file is refused cleanly, while a landed one may be replaced"))
+         (st3 (chk st2 (and (fx= (pg/path-guard-cleanup-session! pol) 64)
+                            (fx= (pg/path-guard-session-file-count pol) 0)
+                            (fx= (len (sys-readdir (p f "quota"))) 0)
+                            (writes? pol "after.txt" "fresh\n"))
+                   "cleanup unlinks what the session landed and frees the quota")))
+    (pg/path-guard-policy-close! pol)
+    st3))
+
+;; The held session descriptor: swapping the name for a link to the outside changes nothing,
+;; because relative paths never consult the name again.
+(def- test-held ((st0 i64) (f Fix)) -> i64 (!io !ffi)
+  (let* ((pol (plain f))
+         (moved (fx= (c-rename (sess f) (p f "moved")) 0))
+         (linked (fx= (c-symlink (p f "outside") (sess f)) 0))
+         (st1 (chk st0 (and moved linked
+                            (equal (read-text pol "real.txt") "session\n")
+                            (not (reads? pol "secret.txt"))
+                            (writes? pol "held.txt" "held\n")
+                            (equal (raw-content (p f "moved/held.txt")) "held\n"))
+                   "a renamed session and a link in its place can't redirect a relative path")))
+    (pg/path-guard-policy-close! pol)
+    (chk st1 (and (fx= (c-unlink (sess f)) 0) (fx= (c-rename (p f "moved") (sess f)) 0))
+         "the session goes back under its own name")))
+
+;; True when a session directory that's really the filesystem root, or no absolute directory at all,
+;; grants nothing. The relative spelling names a real secret from the root, so an opened descriptor
+;; would read it, while /tmp has to keep working because refusing a session isn't refusing the policy.
+(def- refused-session? ((f Fix) (dir str)) -> bool !ffi
+  (let* ((pol (pg/path-guard-policy dir "" "" ""))
+         (secret (p f "outside/secret.txt"))
+         (ok (and (equal (pg/PathGuardPolicy-session-dir pol) "")
+                  (equal (read-err pol (sub secret 1 (len secret))) (policy-err))
+                  (equal (read-err pol secret) (policy-err))
+                  (equal (err-of (pg/path-guard-open-write-staged pol "planted.txt")) (policy-err))
+                  (equal (read-text pol (cat (Fix-tmp f) "/t.txt")) "slash tmp\n"))))
+    (pg/path-guard-policy-close! pol)
+    ok))
+
+;; Session directories that normalize to the root or to nothing, plus one spelling that normalizes home.
+(def- test-root-session ((st0 i64) (f Fix)) -> i64 (!io !ffi)
+  (let* ((st1 (chk st0 (refused-session? f "/") "a session directory of / opens nothing"))
+         (st2 (chk st1 (refused-session? f "/.") "a session directory of /. opens nothing either"))
+         (st3 (chk st2 (refused-session? f "/tmp/..") "and /tmp/.. can't climb back to the root"))
+         (st4 (chk st3 (and (refused-session? f "//")
+                            (refused-session? f "/tmp/../tmp")
+                            (refused-session? f "relative/dir")
+                            (refused-session? f (cat "/tmp/x" (bytes-byte 0) "y")))
+                   "repeated slashes, inner '..', a relative name and a NUL byte refuse the session too"))
+         (pol (pg/path-guard-policy (cat (sess f) "//./") "" "" ""))
+         (st5 (chk st4 (and (equal (pg/PathGuardPolicy-session-dir pol) (sess f))
+                            (equal (read-text pol "real.txt") "session\n"))
+                   "a real session directory is stored normalized and still works")))
+    (pg/path-guard-policy-close! pol)
+    st5))
+
+;; A closed policy, with its old descriptor number handed straight to the outside directory. The relative
+;; secret is the case that matters, since a policy that merely forgot its descriptor would happily
+;; duplicate the recycled one and read it.
+(def- test-closed ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((pol (plain f))
+         (was-live (equal (read-text pol "real.txt") "session\n"))
+         (closed (pg/path-guard-policy-close! pol))
+         (reused (c-open (p f "outside") 0 0))
+         (st1 (chk st0 (and was-live closed (fx>= reused 0)
+                            (equal (read-err pol "secret.txt") (closed-err))
+                            (equal (read-err pol "real.txt") (closed-err))
+                            (equal (read-err pol (sp f "real.txt")) (closed-err))
+                            (equal (read-err pol (cat (Fix-tmp f) "/t.txt")) (closed-err))
+                            (equal (inplace-err pol "real.txt") (closed-err))
+                            (equal (err-of (pg/path-guard-open-write-staged pol "closed.txt")) (closed-err))
+                            (fx= (mode-at (sp f "closed.txt")) -1))
+                   "a closed policy opens nothing, even with its descriptor number reused by the outside"))
+         (st2 (chk st1 (and (not (pg/path-guard-policy-close! pol))
+                            (fx>= (c-fcntl reused 3 0) 0)
+                            (fx= (pg/path-guard-session-file-count pol) 0)
+                            (fx= (pg/path-guard-cleanup-session! pol) 0)
+                            (equal (raw-content (sp f "real.txt")) "session\n"))
+                   "a second close answers nil and leaves the recycled descriptor alone"))
+         (unsafe (policy f "" "" "1"))
+         (unsafe-closed (pg/path-guard-policy-close! unsafe))
+         (st3 (chk st2 (and unsafe-closed
+                            (equal (read-err unsafe (p f "outside/secret.txt")) (closed-err)))
+                   "the unsafe override doesn't reopen a closed policy"))
+         (stage-pol (plain f))
+         (staged (pg/path-guard-open-write-staged stage-pol "orphan.txt"))
+         (st4 (chk st3 (and (e/rt-ok? staged)
+                            (write-str (pg/PathGuardStaged-fd (cdr staged)) "never seen\n")
+                            (pg/path-guard-policy-close! stage-pol)
+                            (equal (err-of (pg/path-guard-commit-staged! (cdr staged))) (closed-err))
+                            (fx= (mode-at (sp f "orphan.txt")) -1)
+                            (no-temps? (sess f) (sys-readdir (sess f))))
+                   "a stage that outlived its policy can't commit, and its temp doesn't linger")))
+    (c-close reused)
+    st4))
+
+;; One leak iteration: every way a walk, open, stage or commit can end while holding a descriptor.
+;; The refusals matter one by one here. An overlong component, a reserved leaf, a marked cache step,
+;; another session's directory, a temp that can't be created, a target that won't be replaced and a
+;; full quota each close a different descriptor on a different line, so dropping any one of those
+;; closes has to show up in the count. Successes, missing steps and leaves, links, FIFOs, an abort
+;; and a commit cover the rest.
+(def- leak-step ((pol pg/PathGuardPolicy) (roots pg/PathGuardPolicy) (quota pg/PathGuardPolicy)
+                  (f Fix)) -> bool !ffi
+  (let ((r (pg/path-guard-open-write-staged pol "leak.txt")))
+    (and (reads? pol "sub/deep.txt")
+         (not (reads? pol "sub_link/secret.txt"))
+         (not (reads? pol "nope/deep.txt"))
+         (not (reads? pol "missing.txt"))
+         (not (reads? pol "fifo"))
+         (not (reads? pol "sub"))
+         (not (reads? pol (cat (xs 256) "/x.txt")))
+         (not (reads? roots (p f (cat "allowed/alien-ml-" (str (Fix-uid f)) "-other/theirs.txt"))))
+         (not (reads? roots (p f "allowed/.alien-ml-init-x/i.txt")))
+         (inplace? pol "table.bin")
+         (not (inplace? pol "file_link"))
+         (not (inplace? pol "fifo"))
+         (not (inplace? pol "missing.bin"))
+         (not (e/rt-ok? (pg/path-guard-open-write-staged pol ".hidden")))
+         (not (e/rt-ok? (pg/path-guard-open-write-staged roots (p f "allowed/alien-ml-cache-k/x.txt"))))
+         (or (fx= (c-getuid) 0) (not (e/rt-ok? (pg/path-guard-open-write-staged pol "ro/x.txt"))))
+         (not (e/rt-ok? (guarded-write pol "fifo" "x\n")))
+         (not (e/rt-ok? (guarded-write pol "file_link" "x\n")))
+         (not (e/rt-ok? (guarded-write quota "q64.txt" "no\n")))
+         (e/rt-ok? r)
+         (write-str (pg/PathGuardStaged-fd (cdr r)) "discard\n")
+         (e/rt-ok? (pg/path-guard-abort-staged! (cdr r)))
+         (writes? pol "leak.txt" "kept\n"))))
+
+;; leak-step, n times, stopping at the first surprise.
+(def- leak-loop ((pol pg/PathGuardPolicy) (roots pg/PathGuardPolicy) (quota pg/PathGuardPolicy)
+                  (f Fix) (n i64)) -> bool !ffi
+  (or (fx<= n 0) (and (leak-step pol roots quota f) (leak-loop pol roots quota f (fx- n 1)))))
+
+;; Descriptors across 200 iterations of every way a walk can end. The quota policy fills first, since
+;; a refused 65th file is one of the commit endings the loop has to keep reaching.
+(def- test-leaks ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((pol (plain f))
+         (roots (policy f "" (p f "allowed") ""))
+         (quota (pg/path-guard-policy (p f "leak-quota") "" "" ""))
+         (filled (fill-quota quota 0 0))
+         (before (len (sys-readdir "/proc/self/fd")))
+         (ran (leak-loop pol roots quota f 200))
+         (after (len (sys-readdir "/proc/self/fd")))
+         (st1 (chk st0 (and (fx= filled 64) ran (fx= before after))
+                   "200 successes and every refusal path leave the descriptor count where it started")))
+    (pg/path-guard-policy-close! pol)
+    (pg/path-guard-policy-close! roots)
+    (pg/path-guard-policy-close! quota)
+    st1))
+
+;; 128 open, use and close cycles. Every cycle has to land on the slot the previous one freed, since
+;; that first slot is the head of the free list and nothing else is live to claim a different one. This
+;; is the number that says a long-lived process can open policies forever without keeping a block of
+;; its own per close, which is what the old per-policy tombstone did.
+(def- cycle-loop ((f Fix) (i i64) (slot i64)) -> bool !ffi
+  (if (fx>= i 128)
+    t
+    (let ((pol (plain f)))
+      (and (fx= (pg/path-guard-slot-of pol) slot)
+           (equal (read-text pol "real.txt") "session\n")
+           (writes? pol "cycle.txt" "cycle\n")
+           (pg/path-guard-policy-close! pol)
+           (cycle-loop f (fx+ i 1) slot)))))
+
+;; Open/use/close cycles with a persistent slot proof.
+(def- test-cycles ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((probe (plain f))
+         (slot (pg/path-guard-slot-of probe)))
+    (pg/path-guard-policy-close! probe)
+    (chk st0 (and (fx>= slot 0) (cycle-loop f 0 slot))
+         "128 open, use and close cycles reuse the one freed slot")))
+
+;; A copy of a closed policy, once the slot is live again with a new generation and the kernel handed
+;; the old descriptor number to the outside directory. The generation is what refuses it, and a second
+;; close answers nil without touching the descriptor the outside now holds.
+(def- test-stale ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((first (plain f))
+         (slot (pg/path-guard-slot-of first))
+         (closed (pg/path-guard-policy-close! first))
+         (reused (c-open (p f "outside") 0 0))
+         (second (plain f))
+         (slot2 (pg/path-guard-slot-of second))
+         (st1 (chk st0 (and closed (fx>= reused 0) (fx>= slot 0)
+                            (fx= slot slot2)
+                            (equal (read-text second "real.txt") "session\n")
+                            (equal (read-err first "secret.txt") (closed-err))
+                            (equal (read-err first "real.txt") (closed-err))
+                            (equal (inplace-err first "real.txt") (closed-err))
+                            (equal (err-of (pg/path-guard-open-write-staged first "x.txt")) (closed-err))
+                            (fx>= (c-fcntl reused 3 0) 0))
+                   "a stale copy is refused after its slot and descriptor number move on")))
+    (pg/path-guard-policy-close! second)
+    (c-close reused)
+    st1))
+
+;; A stale handle cleanup after slot reuse leaves the live policy 64 files intact. This is the exact
+;; H1 case: close A, open B on the same slot, land 64 files through B, then cleanup on A. A cleanup
+;; that forgets the generation would zero B count and let 64 more files land.
+(def- test-stale-cleanup ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((first (pg/path-guard-policy (p f "stale-cleanup") "" "" ""))
+         (slot (pg/path-guard-slot-of first))
+         (closed (pg/path-guard-policy-close! first))
+         (reused (c-open (p f "outside") 0 0))
+         (second (pg/path-guard-policy (p f "stale-cleanup") "" "" ""))
+         (slot2 (pg/path-guard-slot-of second))
+         (filled (fill-quota second 0 0))
+         (stale-removed (pg/path-guard-cleanup-session! first))
+         (st1 (chk st0 (and closed (fx>= reused 0) (fx>= slot 0) (fx= slot slot2)
+                            (fx= filled 64)
+                            (fx= (pg/path-guard-session-file-count second) 64)
+                            (fx= stale-removed 0)
+                            (fx= (pg/path-guard-session-file-count second) 64)
+                            (not (e/rt-ok? (guarded-write second "q64.txt" "no\n")))
+                            (fx>= (c-fcntl reused 3 0) 0))
+                   "a stale cleanup leaves the live 64 files intact and the quota full"))
+         (st2 (chk st1 (and (fx= (pg/path-guard-cleanup-session! second) 64)
+                            (fx= (pg/path-guard-session-file-count second) 0)
+                            (fx= (len (sys-readdir (p f "stale-cleanup"))) 0))
+                   "the live cleanup then removes all 64 files")))
+    (pg/path-guard-policy-close! second)
+    (c-close reused)
+    st2))
+
+;; In the child: a stale fork-drop must not disable the live handle that reused the slot.
+(def- stale-fork-child-check ((a pg/PathGuardPolicy) (b pg/PathGuardPolicy)) -> i64 !ffi
+  (progn (pg/path-guard-fork-drop! a)
+         (if (equal (read-text b "real.txt") "session\n") 0 1)))
+
+;; A stale fork-drop leaves the live policy working in the child, the M1 case.
+(def- test-stale-fork ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((first (plain f))
+         (_ (pg/path-guard-policy-close! first))
+         (second (plain f))
+         (pid (c-fork)))
+    (if (fx= pid 0)
+      (progn (c-exit (stale-fork-child-check first second)) 0)
+      (let* ((buf (c-malloc 8))
+             (waited (c-waitpid pid buf 0))
+             (status (ffi-read-i32 buf 0)))
+        (c-free buf)
+        (let ((st (chk st0 (and (fx= waited pid)
+                                (fx= (fxand status 127) 0)
+                                (fx= (fxshr status 8) 0)
+                                (equal (read-text second "real.txt") "session\n"))
+                         "a stale fork-drop leaves the live policy working in the child")))
+          (pg/path-guard-policy-close! second)
+          st)))))
+
+;; In the child: after a live fork-drop, every verb refuses, the slot is reusable, and no descriptor
+;; leaks. The child leaves 0 only when all three hold.
+(def- fork-no-leak-child-check ((pol pg/PathGuardPolicy) (f Fix)) -> i64 (!ffi !fs-ro)
+  (let* ((before (len (sys-readdir "/proc/self/fd")))
+         (_ (pg/path-guard-fork-drop! pol))
+         (after (len (sys-readdir "/proc/self/fd")))
+         (slot (pg/path-guard-slot-of pol))
+         (fresh (pg/path-guard-policy (p f "fork-cycle") "" "" ""))
+         (slot2 (pg/path-guard-slot-of fresh)))
+    (pg/path-guard-policy-close! fresh)
+    (if (and (fx< after before)
+             (fx= slot slot2)
+             (equal (read-err pol "real.txt") (closed-err))
+             (not (pg/path-guard-policy-close! pol)))
+      0 1)))
+
+;; A live fork-drop in the child leaks no descriptor, table or slot, the M2 case.
+(def- test-fork-no-leak ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((pol (plain f))
+         (pid (c-fork)))
+    (if (fx= pid 0)
+      (progn (c-exit (fork-no-leak-child-check pol f)) 0)
+      (let* ((buf (c-malloc 8))
+             (waited (c-waitpid pid buf 0))
+             (status (ffi-read-i32 buf 0)))
+        (c-free buf)
+        (let ((st (chk st0 (and (fx= waited pid)
+                                (fx= (fxand status 127) 0)
+                                (fx= (fxshr status 8) 0)
+                                (equal (read-text pol "real.txt") "session\n"))
+                         "a live fork-drop leaks no descriptor, table or slot in the child")))
+          (pg/path-guard-policy-close! pol)
+          st)))))
+
+;; In the child: after the drop, every verb answers with the closed refusal, and the child leaves 0.
+(def- fork-child-check ((pol pg/PathGuardPolicy)) -> i64 !ffi
+  (progn (pg/path-guard-fork-drop! pol)
+         (if (and (equal (read-err pol "real.txt") (closed-err))
+                  (equal (inplace-err pol "real.txt") (closed-err))
+                  (equal (err-of (pg/path-guard-open-write-staged pol "child.txt")) (closed-err)))
+             0 1)))
+
+;; Dropping a policy in a forked child makes it refuse, and the live policy in the parent is untouched.
+(def- test-fork ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((pol (plain f))
+         (pid (c-fork)))
+    (if (fx= pid 0)
+      (progn (c-exit (fork-child-check pol)) 0)
+      (let* ((buf (c-malloc 8))
+             (waited (c-waitpid pid buf 0))
+             (status (ffi-read-i32 buf 0)))
+        (c-free buf)
+        (let ((st (chk st0 (and (fx= waited pid)
+                                (fx= (fxand status 127) 0)
+                                (fx= (fxshr status 8) 0)
+                                (equal (read-text pol "real.txt") "session\n"))
+                         "fork-drop makes the child refuse while the parent stays live")))
+          (pg/path-guard-policy-close! pol)
+          st)))))
+
+;; A reader that runs n reads and counts anything that isn't the session content or a refusal.
+(def- race-reader-loop ((pol pg/PathGuardPolicy) (n i64) (escapes i64)) -> i64 (!actors !ffi !fs-ro)
+  (if (fx> n 0)
+    (race-reader-loop pol (fx- n 1)
+                      (let ((got (read-text pol "real.txt")))
+                        (if (or (equal got "session\n") (equal got "<refused>"))
+                          escapes
+                          (fx+ escapes 1))))
+    escapes))
+
+;; The reader tells the main thread how many escapes it saw, then ends.
+(def- race-reader ((pol pg/PathGuardPolicy) (me pid) (n i64)) -> i64 (!actors !ffi !fs-ro)
+  (let ((escapes (race-reader-loop pol n 0)))
+    (send me escapes)
+    escapes))
+
+;; One racing close and reopen: a fresh session policy, a reader launched on it, then the close, a
+;; recycled descriptor for the outside folder, and a second policy on the outside folder reusing the
+;; same slot, all landing on top of the reads. A reader that forgot the generation would duplicate the
+;; reused slot descriptor and read the outside real.txt content. The round is clean only when the
+;; reader saw no escape at all.
+(def- race-round ((f Fix)) -> bool (!actors !ffi !fs-ro)
+  (let* ((pol (plain f))
+         (_ (spawn race-reader (list pol (self) 100)))
+         (closed (pg/path-guard-policy-close! pol))
+         (reused (c-open (p f "outside") 0 0))
+         (live (pg/path-guard-policy (p f "outside") "" "" ""))
+         (got (recv)))
+    (pg/path-guard-policy-close! live)
+    (c-close reused)
+    (and closed (fx= got 0))))
+
+;; 2,500 racing rounds, stopping at the first escape. A close that let a read duplicate a recycled
+;; descriptor instead of refusing would show up here as the outside directory's content.
+(def- race-loop ((f Fix) (i i64)) -> bool (!actors !ffi !fs-ro)
+  (if (fx>= i 2500)
+    t
+    (and (race-round f) (race-loop f (fx+ i 1)))))
+
+;; Close racing with concurrent reads for 2,500 rounds, with zero escapes.
+(def- test-close-race ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro !actors)
+  (chk st0 (race-loop f 0)
+       "2,500 concurrent reads across a close never escape"))
+
+;; In a spawned actor: closes the handed policy once, then reports 1 when it won or 0 when it
+;; saw the policy already closed. Two of these race on the same policy in one round.
+(def- concurrent-close-child ((pol pg/PathGuardPolicy) (me pid)) -> i64 (!actors !ffi !fs-ro)
+  (let ((closed (pg/path-guard-policy-close! pol)))
+    (send me (if closed 1 0))
+    (if closed 0 1)))
+
+;; One round of two actors closing the same policy at once. The round is clean only when
+;; exactly one of them won and the policy stays closed afterwards without crashing.
+(def- concurrent-close-round ((f Fix)) -> bool (!actors !ffi !fs-ro)
+  (let* ((pol (plain f))
+         (_ (spawn concurrent-close-child (list pol (self))))
+         (_ (spawn concurrent-close-child (list pol (self))))
+         (a (recv))
+         (b (recv)))
+    (and (fx= (fx+ a b) 1)
+         (equal (read-err pol "real.txt") (closed-err))
+         (not (pg/path-guard-policy-close! pol)))))
+
+;; 5,000 rounds of two concurrent closers on the same policy, stopping at the first surprise.
+;; The header is never freed, so both closers always touch live memory and exactly one wins.
+(def- concurrent-close-loop ((f Fix) (i i64)) -> bool (!actors !ffi !fs-ro)
+  (if (fx>= i 5000)
+    t
+    (and (concurrent-close-round f) (concurrent-close-loop f (fx+ i 1)))))
+
+;; Two threads concurrently closing the same policy across 5,000 rounds never crash or race.
+(def- test-concurrent-close ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro !actors)
+  (chk st0 (concurrent-close-loop f 0)
+       "2 threads closing the same policy across 5,000 rounds never crash"))
+
+;; Opens n policies and returns them as one list.
+(def- open-many ((f Fix) (i i64) (n i64) (acc (list any))) -> (list any) !ffi
+  (if (fx>= i n) acc (open-many f (fx+ i 1) n (cons (plain f) acc))))
+
+;; True when every policy in the list still reads the session content.
+(def- read-many ((pols (list any))) -> bool !ffi
+  (if (null pols)
+    t
+    (and (equal (read-text (car pols) "real.txt") "session\n") (read-many (cdr pols)))))
+
+;; Closes every policy in the list, returning how many closes won.
+(def- close-many ((pols (list any)) (won i64)) -> i64 !ffi
+  (if (null pols)
+    won
+    (close-many (cdr pols) (if (pg/path-guard-policy-close! (car pols)) (fx+ won 1) won))))
+
+;; 40 policies open at once, all closed, then all closed again: zero crashes, every first close
+;; wins and every second close answers nil.
+(def- test-double-close ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((pols (open-many f 0 40 nil))
+         (live (read-many pols))
+         (first (close-many pols 0))
+         (second (close-many pols 0))
+         (fresh (readtext-once (plain f) "real.txt")))
+    (chk st0 (and live (fx= first 40) (fx= second 0) (equal fresh "session\n"))
+         "40 open policies close once and double-close cleanly")))
+
+;; malloc(128) filled with zeros, then freed. This is the write an old free-then-reuse header
+;; layout would mistake for a fresh header when the next policy reused the block.
+(def- zero-malloc-128? () -> bool !ffi
+  (let ((buf (c-malloc 128)))
+    (if (= buf 0)
+      nil
+      (progn (ffi-write-i64 buf 0 0) (ffi-write-i64 buf 8 0)
+             (ffi-write-i64 buf 16 0) (ffi-write-i64 buf 24 0)
+             (ffi-write-i64 buf 32 0) (ffi-write-i64 buf 40 0)
+             (ffi-write-i64 buf 48 0) (ffi-write-i64 buf 56 0)
+             (ffi-write-i64 buf 64 0) (ffi-write-i64 buf 72 0)
+             (ffi-write-i64 buf 80 0) (ffi-write-i64 buf 88 0)
+             (ffi-write-i64 buf 96 0) (ffi-write-i64 buf 104 0)
+             (ffi-write-i64 buf 112 0) (ffi-write-i64 buf 120 0)
+             (let ((ok (fx= (ffi-read-i64-fx buf 64) 0)))
+               (c-free buf)
+               ok)))))
+
+;; A closed header never comes back to life: open A on the session directory, close A,
+;; malloc(128) fill-zero and free, then open B on the outside directory. A must stay refused
+;; on reads, and closing A again must not shut down or affect B, which stays live throughout.
+(def- test-header-alias ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((a (plain f))
+         (a-live (equal (read-text a "real.txt") "session\n"))
+         (a-closed (pg/path-guard-policy-close! a))
+         (zeroed (zero-malloc-128?))
+         (b (pg/path-guard-policy (p f "outside") "" "" ""))
+         (b-live (equal (read-text b "real.txt") "outside\n"))
+         (a-refused (equal (read-err a "real.txt") (closed-err)))
+         (a-close2 (pg/path-guard-policy-close! a))
+         (b-still (equal (read-text b "real.txt") "outside\n")))
+    (pg/path-guard-policy-close! b)
+    (chk st0 (and a-live a-closed zeroed b-live a-refused (not a-close2) b-still)
+         "a closed header never aliases a fresh policy after a 128-byte malloc reuse")))
+
+;; In the spawned actor: a policy opened, used and closed there, never on the main thread.
+(def- actor-thread-child ((f Fix) (me pid)) -> i64 (!actors !ffi !fs-ro)
+  (let* ((pol (plain f))
+         (ok (and (equal (read-text pol "real.txt") "session\n")
+                  (writes? pol "actor.txt" "from actor\n")
+                  (equal (raw-content (sp f "actor.txt")) "from actor\n")
+                  (pg/path-guard-policy-close! pol))))
+    (send me (if ok 0 1))
+    (if ok 0 1)))
+
+;; A policy opened, used and closed inside a spawned actor works end to end, which the old
+;; main-thread-only registry could never do.
+(def- test-actor-thread ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro !actors)
+  (let* ((_ (spawn actor-thread-child (list f (self))))
+         (got (recv)))
+    (chk st0 (and (fx= got 0)
+                  (equal (readtext-once (plain f) "actor.txt") "from actor\n"))
+         "a policy opened, used and closed inside a spawned actor works")))
+
+;; A sentinel in ffi-state before and between policy opens changes nothing: the guard never reads the
+;; cell, so it can neither overwrite it nor crash on whatever the application put there. Runs first in
+;; run, with 7 already in the cell before the first set-up of this fresh process.
+(def- test-ffi-state ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((_ (ffi-state-set 7))
+         (pol (plain f))
+         (seven (equal (ffi-state-get) 7))
+         (read (equal (read-text pol "real.txt") "session\n"))
+         (_ (ffi-state-set (list 7 8 9)))
+         (between (equal (ffi-state-get) (list 7 8 9)))
+         (pol2 (plain f))
+         (after (and (equal (read-text pol2 "real.txt") "session\n")
+                     (equal (ffi-state-get) (list 7 8 9)))))
+    (pg/path-guard-policy-close! pol)
+    (pg/path-guard-policy-close! pol2)
+    (chk st0 (and seven read between after)
+         "ffi-state sentinels never disturb policy opening")))
+
+;; The R7 fixed address, 181778251776. R8 core.path_guard has no fixed virtual address at all:
+;; each policy owns a private malloc state freed on close. These tests prove the address is dead
+;; by occupying it with foreign pages of every kind.
+(def- dead-addr () -> int 181778251776)
+
+;; One foreign page at the dead address, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE (1048610).
+;; Success returns exactly the dead address, failure (for example a sanitizer reservation, the
+;; LD_PRELOAD and constrained case) returns anything else.
+(def- foreign-map ((prot i64)) -> int !ffi
+  (c-mmap (dead-addr) 4096 prot 1048610 -1 0))
+
+;; One policy open, read, write and close against the foreign page. Returns true only when every
+;; verb lands and the policy closes. The foreign page is never touched by the guard through here.
+(def- occupied-ops ((f Fix)) -> bool !ffi
+  (let ((pol (plain f)))
+    (and (equal (read-text pol "real.txt") "session\n")
+         (writes? pol "occ.txt" "occ\n")
+         (equal (raw-content (sp f "occ.txt")) "occ\n")
+         (pg/path-guard-policy-close! pol))))
+
+;; Fills a writable foreign page with 4096 x bytes and checks every byte is still x.
+(def- x-filled? ((base int)) -> bool !ffi
+  (let ((want (xs 4096)))
+    (ffi-write-bytes base (len want) want)
+    (equal (ffi-read-str base (len want)) want)))
+
+;; A zeroed page is zero at the offsets R7 used for its tag (32) and owner pid (40).
+(def- zeroed? ((base int)) -> bool !ffi
+  (and (fx= (ffi-read-i64-fx base 0) 0) (fx= (ffi-read-i64-fx base 32) 0)
+       (fx= (ffi-read-i64-fx base 40) 0) (fx= (ffi-read-i64-fx base 4088) 0)))
+
+;; One occupied-address case kind. Prot 0 is PROT_NONE and its bytes are never read back here,
+;; since touching it would fault this test process. Prot 1 is PROT_READ on zeroed anonymous
+;; memory. Prot 3 with fill 1 is zeroed writable memory, with fill 0 x-filled writable memory.
+;; The page must be exactly the dead address and still unmodified after open, use and close.
+(def- occupied-case ((f Fix) (prot i64) (fill i64)) -> bool !ffi
+  (let ((p (foreign-map prot)))
+    (if (not (= p (dead-addr)))
+      (occupied-ops f)
+      (let* ((pre (cond ((fx= prot 1) (zeroed? p))
+                        ((fx= fill 1) (zeroed? p))
+                        ((fx= prot 3) (x-filled? p))
+                        (t t)))
+             (ops (occupied-ops f))
+             (post (cond ((fx= prot 1) (zeroed? p))
+                         ((fx= fill 1) (zeroed? p))
+                         ((fx= prot 3) (equal (ffi-read-str p 4096) (xs 4096)))
+                         (t t)))
+             (unmapped (fx= (c-munmap p 4096) 0)))
+        (and pre ops post unmapped)))))
+
+;; A foreign page at the R7 fixed address changes nothing: no crash, no hang, no byte modified.
+;; R7 crashed on PROT_NONE, corrupted zeroed pages and wedged on x-filled pages. R8 never touches
+;; the address, so all four cases land. When the address itself cannot be occupied (sanitizer or
+;; LD_PRELOAD reservation), the case degrades to a normal open, read, write and close, which is
+;; itself the constrained proof: the guard works without any fixed mapping.
+(def- test-occupied-address ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((st1 (chk st0 (occupied-case f 0 0)
+                   "PROT_NONE foreign page at the dead address is ignored"))
+         (st2 (chk st1 (occupied-case f 1 1)
+                   "PROT_READ foreign page at the dead address is read-only and untouched"))
+         (st3 (chk st2 (occupied-case f 3 1)
+                   "zeroed foreign page at the dead address gains no tag or owner"))
+         (st4 (chk st3 (occupied-case f 3 0)
+                   "x-filled foreign page at the dead address is never taken for pid or generation")))
+    st4))
+
+;; Digits from i in s folded into acc, stopping at the first non-digit.
+(def- rss-digits ((s str) (i i64) (acc i64)) -> i64
+  (if (or (fx>= i (len s)) (fx< (byte s i) 48) (fx> (byte s i) 57))
+    acc
+    (rss-digits s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; First offset at or after i that is not a space (32) or a tab (9), or the length of s.
+(def- rss-ws-skip ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (not (or (fx= (byte s i) 32) (fx= (byte s i) 9))))
+    i
+    (rss-ws-skip s (fx+ i 1))))
+
+;; VmRSS of this process in KiB from /proc/self/status, or -1 when the host does not have it.
+;; "VmRSS:" is six bytes, so the digits start after every space and tab that follows the colon.
+(def- rss-kb () -> i64 !ffi
+  (let ((fd (c-open "/proc/self/status" 0 0)))
+    (if (fx< fd 0)
+      -1
+      (let* ((s (read-all fd))
+             (at (string-find s "VmRSS:" 0)))
+        (c-close fd)
+        (if (fx< at 0) -1 (rss-digits s (rss-ws-skip s (fx+ at 6)) 0))))))
+
+;; One open and close cycle, stopping at the first surprise, n times.
+(def- rss-loop ((f Fix) (n i64)) -> bool !ffi
+  (if (fx<= n 0)
+    t
+    (let ((pol (plain f)))
+      (and (fx>= (pg/path-guard-slot-of pol) 0)
+           (pg/path-guard-policy-close! pol)
+           (rss-loop f (fx- n 1))))))
+
+;; 20,000 open and close cycles stay flat in RSS. Each close frees only the 16,896-byte file
+;; table, while the 128-byte header stays permanently allocated: 20,000 headers cost about
+;; 2.5 MiB, so the delta is the headers plus a small arena wobble, well under the 16 MiB cap.
+;; A warmup cycle run first puts malloc bins and the Alien heap at stride so the baseline is
+;; honest. The parsed baseline must itself be positive (at least 1000 KiB), so a scanner that
+;; returns 0 can never pass silently and mask a leak.
+(def- test-rss ((st0 i64) (f Fix)) -> i64 (!io !ffi !fs-ro)
+  (let* ((warm (rss-loop f 100))
+         (before (rss-kb))
+         (ran (rss-loop f 20000))
+         (after (rss-kb))
+         (delta (fx- after before))
+         (usable (readtext-once (plain f) "real.txt")))
+    (chk st0 (and warm ran (fx>= before 1000) (fx>= after 1000)
+                  (fx< delta 16384) (equal usable "session\n"))
+         "20,000 open and close cycles keep RSS flat")))
+
+
+;; Removes a tree bottom-up without following its links, since unlink takes links and FIFOs alike.
+(def- remove-tree ((path str)) -> bool (!ffi !fs-ro)
+  (if (fx= (c-unlink path) 0)
+    t
+    (progn (remove-names path (sys-readdir path))
+           (fx= (c-rmdir path) 0))))
+
+;; Removes every named entry of a directory.
+(def- remove-names ((dir str) (names (list str))) -> nil (!ffi !fs-ro)
+  (if (null names)
+    nil
+    (progn (remove-tree (cat dir "/" (car names)))
+           (remove-names dir (cdr names)))))
+
+;; Runs every group over one pair of trees, then removes them and proves it.
+(def- run ((f Fix)) -> i64 (!io !ffi !fs-ro !actors)
+  (let* ((st0 (chk 0 (make-fixtures f) "fixtures exist in both trees"))
+         (st (test-rss (test-occupied-address (test-actor-thread (test-fork-no-leak (test-stale-fork (test-stale-cleanup (test-double-close (test-header-alias (test-concurrent-close (test-close-race (test-fork (test-stale (test-cycles (test-leaks (test-closed (test-root-session (test-held (test-quota (test-unsafe (test-inplace (test-staged (test-daemon-owned (test-roots (test-shapes (test-escapes (test-valid (test-ffi-state st0 f) f) f) f) f) f) f) f) f) f) f) f) f) f) f) f) f) f) f) f) f) f) f) f) f) f) f)))
+    (chk st (and (remove-tree (Fix-base f)) (remove-tree (Fix-tmp f)))
+         "both trees leave nothing behind")))
+
+;; Makes one fixture tree under a template, or "" when the host won't have it.
+(def- make-tree ((tmpl str)) -> str !ffi
+  (let* ((buf (cstr tmpl))
+         (made (c-mkdtemp buf))
+         (raw (if (fx= made 0) nil (ffi-read-cstr buf 256))))
+    (c-free buf)
+    (if (stringp raw) raw "")))
+
+;; Entry point: 0 only when every check passed. A host without /dev/shm can't run this test honestly,
+;; so it says so instead of quietly testing /tmp against itself.
+(def main () -> i64 (!io !ffi !fs-ro !actors)
+  (let ((base (make-tree "/dev/shm/alien-p1-path-guard-XXXXXX"))
+        (tmp (make-tree "/tmp/alien-p1-path-guard-XXXXXX")))
+    (if (or (equal base "") (equal tmp ""))
+      (progn (print "[FAIL] the test needs writable /dev/shm and /tmp trees") 1)
+      (let* ((st (run (make-fix base tmp (c-getuid))))
+             (fails (fx/ st 1000000))
+             (total (fxmod st 1000000)))
+        (print (if (fx= fails 0)
+                 (cat "P1_PATH_GUARD_TEST_PASSED " (str total) " checks")
+                 (cat "P1_PATH_GUARD_TEST failed " (str fails) " of " (str total) " checks")))
+        (if (fx= fails 0) 0 1)))))
