@@ -1,0 +1,50 @@
+;;; tests/db_mobile/c_core_shared/c_core_rotate_walk_draws.aln -- Table-driven engine, flow, name and
+;;; seal outcome draws of the rotate walk driver.
+(module c_core_shared.c_core_rotate_walk_draws
+  (import c_core_shared.walk_block :only (put4 rnd look draw-span claim))
+  (import c_core_shared.c_core_rotate_walk_block :only (pl rp tab-slot))
+  (export draw)
+
+  ;; Random AdmStatus: fatal IO (-16), PERSIST_FAILED (-7), CORRUPT (-6), DURABILITY_DEGRADED (-9), POISONED (-13),
+  ;; UNMAP_FAILED (-21), and non-fatal CAPACITY_EXCEEDED (-11) or BAD_RECORD (-2), else OK (55 in 64).
+  (def- pick ((r i64)) -> i64 (look (vec -16 -16 -7 -6 -9 -13 -21 -11 -2) (fxmod r 64) 0))
+
+  ;; Engine send outcome (op 1): transport failures, an ADMR refusal {0, admr, mapped}, else OK.
+  (def- draw-send ((m int) (e i64) (r i64)) -> i64 !ffi
+    (let ((x (fxmod r 32))) (put4 m e (look (vec -16 -11) x 0) (look (vec 0 0 3 7) x 0) (look (vec 0 0 -20 -12) x 0) 0)))
+
+  ;; Flow plan outcome (op 3) like adm_s_open_flow_plan mode 3 sub 1: an invalid reply rejects -9 (degraded) or -2,
+  ;; else mostly 1 with occasional -2 / -9.
+  (def- draw-flow ((m int) (e i64) (r i64)) -> i64 !ffi
+    (let ((bad (or (= (rp m 0) 0) (not (= (rp m 1) 0)) (not (= (rp m 4) 65536)))))
+      (put4 m e (cond ((not bad) (look (vec -2 -9) (fxmod r 16) 1)) ((= (rp m 1) 0) -2) (t -9)) 0 0 0)))
+
+  ;; Engine name outcome (op 4) {rc, copied length}: mode 0 the planned sequence (mismatched, short copy, or invalid
+  ;; occasionally), mode 1 a positive adopted sequence (or 0 / -1), mode 2 validity 1 (or 0).
+  (def- draw-name ((m int) (e i64) (r i64)) -> i64 !ffi
+    (let ((x (fxmod r 16)) (md (pl m 0)) (n (rp m (if (= (pl m 0) 0) 1 6))))
+      (cond
+        ((fx< x 2) (put4 m e (fx- 0 x) n 0 0))
+        ((= md 2) (put4 m e 1 n 0 0))
+        ((= md 1) (put4 m e (fx+ 1 (rnd m)) n 0 0))
+        (t (put4 m e (+ (pl m 3) (if (fx= x 2) 1 0)) (- n (if (fx= x 3) 1 0)) 0 0)))))
+
+  ;; Draw the outcome of the walker's current request into the next table entry of its op: slot header (5, valid with a generation or 0),
+  ;; seal header (11, sealed bytes 100 or 99), pair count (12, 0..16 or a status), sealed manifest, commit and OP-MANIFEST-FAILED
+  ;; (13..15, always 0). Returns the entry slot or -1 when op is out of range or its table is full.
+  (def draw ((m int) (op i64)) -> i64 !ffi
+    (let ((c (claim m op 17 64 8)))
+      (if (fx< c 0)
+        -1
+        (let* ((e (tab-slot op c)) (r (rnd m)) (x (fxmod r 16)))
+          (case op
+            (1 (draw-send m e r))
+            (2 (put4 m e (pl m 6) 0 0 0))
+            (3 (draw-flow m e r))
+            (4 (draw-name m e r))
+            (5 (if (fx= x 0) (put4 m e 0 0 0 0) (put4 m e 1 (fx+ 1 (fxmod (rnd m) 100000)) 0 0)))
+            (11 (put4 m e (pick r) (if (fx= x 0) 99 100) 0 0))
+            (12 (put4 m e (draw-span m x (vec (vec -16 0) (vec -2 0) (vec 0 0) (vec 0 17))) 0 0 0))
+            ((13 14 15) (put4 m e 0 0 0 0))
+            (else (put4 m e (if (and (fx= op 16) (fx= (fxmod r 32) 0)) -20 (pick r)) 0 0 0)))))))
+)

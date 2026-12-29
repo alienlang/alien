@@ -1,0 +1,68 @@
+;;; tests/db_mobile/c_core_wb/wb_leaf_unit_segments.aln -- Segment index, row verification, manifest
+;;; metadata and policies of the leaf unit suite.
+(module wb_leaf_unit_segments
+  (import wb_base :only (raw raws qs us q wq! wd! wb! q= str= crc steps))
+  (import adm_test_ffi :as tf)
+  (extern-c open-select-index "adm_s_open_select_index"
+          ((body c-ptr) (blen i64) (segs-base c-ptr) (segs-len i64) (ht c-ptr) (vals c-ptr) (out c-ptr)) -> i64)
+  (extern-c adrs-verify-step "adm_s_adrs_verify_step"
+          ((mode i64) (p0 c-ptr) (n0 i64) (p1 c-ptr) (n1 i64) (io c-ptr)) -> i64)
+  (extern-c admn-seg-meta-and-seal "adm_s_admn_seg_meta_and_seal"
+          ((mode i64) (buf c-ptr) (blen i64) (name c-ptr) (nlen i64) (out c-ptr)) -> i64)
+  (extern-c admq-policy "adm_s_admq_policy" ((prof i64) (buf c-ptr) (n i64) (calc-crc i64) (out-op c-ptr)) -> i64)
+  (extern-c vec-meta-encode "adm_s_vec_meta_encode" ((dst c-ptr) (cap i64) (vals c-ptr) (imp c-ptr) (ilen i64)) -> i64)
+  (extern-c seal-key-cfg-check "adm_s_seal_key_cfg_check" ((vals c-ptr)) -> i64)
+  (export chk-segments chk-metadata)
+
+  ;; The segment index of an open reply and the steps that verify a row segment.
+  (def chk-segments () -> i64 !ffi
+    (steps
+      (:= b (raw 96) segs (raw 80) ht (raw 64) si (qs '(0 1 80 16)) so (qs '(0 0 0 0 0 1515870810)))
+      (ffi-write-u8 b 0 7) (ffi-write-u8 b 1 7) (ffi-write-u8 b 5 3) (wq! b 6 2) (ffi-write-u8 b 14 5) (ffi-write-u8 b 15 7) (wb! b 19 "s1.adms")
+      (ffi-write-u8 b 26 3) (wq! b 27 128) (ffi-write-u8 b 39 7) (ffi-write-u8 b 40 1) (ffi-write-u8 b 44 7) (ffi-write-u8 b 45 5)
+      (ffi-write-u8 b 49 3) (wq! b 50 1) (ffi-write-u8 b 60 3) (wq! b 61 77)
+      (ok 250 (not (= (open-select-index b 70 segs 80 ht si so) 0)) (q= so 0 '(1 1 77 80 16 1515870810)) (str= segs "s1.adms"))
+      (is 251 (open-select-index 0 70 segs 80 ht si so) 0 (open-select-index b 70 0 80 ht si so) 0
+          (open-select-index b 70 segs 80 ht 0 so) 0 (open-select-index b 70 segs 80 ht si 0) 0)
+      (wq! si 8 -1) (is 251 (open-select-index b 70 segs 80 ht si so) 0)
+      (:= h (raws 24 "ADRS") sc (raws 8 "ADSC") de (raw 24) pks (qs '(10 20)) ofs (us '(90 95 100))
+          i0 (qs '(100 0 0 0 0 0)) i1 (qs '(0 62 100 0 0 0)) i2 (qs '(0 2 0 0 0 0)) i3 (qs '(0 90 3 100 1 0)))
+      (wd! h 4 2) (wd! h 8 1) (wd! h 12 38) (wd! h 16 62) (wd! h 20 14) (wd! sc 4 1)
+      (wq! de 0 1) (wd! de 8 2) (wd! de 12 62) (wd! de 16 78) (wd! de 20 100)
+      (is 252 (adrs-verify-step 0 0 24 sc 8 i0) 0 (adrs-verify-step 0 h 24 0 8 i0) 0 (adrs-verify-step 0 h 24 sc 8 0) 0)
+      (is 252 (adrs-verify-step 0 h 24 sc 8 i0) 1 (q i0 0) 1 (q i0 1) 38 (q i0 2) 62)
+      (is 252 (adrs-verify-step 1 de 24 0 0 i1) 1 (q i1 0) 1 (q i1 2) 2 (q i1 5) 90)
+      (is 253 (adrs-verify-step 2 pks 16 0 0 i2) 1 (q i2 0) 20)
+      (wq! pks 8 10) (wq! i2 16 0) (is 253 (adrs-verify-step 2 pks 16 0 0 i2) 0)
+      (is 253 (adrs-verify-step 3 ofs 12 0 0 i3) 1 (q i3 0) 100)
+      (wd! ofs 4 89) (wq! i3 0 0) (wq! i3 32 1) (is 253 (adrs-verify-step 3 ofs 12 0 0 i3) 0)))
+
+  ;; Manifest metadata, the request policy, vector metadata and sealing keys.
+  (def chk-metadata () -> i64 !ffi
+    (steps
+      (:= m (raws 65536 "ADMN") so (raw 16) mc (raw 8))
+      (wd! m 4 1) (wq! m 8 1) (ffi-write-u8 m 90 1) (ffi-write-u8 m 100 7) (wb! m 102 "s1.adms") (wq! m 136 512) (wd! m 144 305419896)
+      (is 254 (admn-seg-meta-and-seal 0 0 65536 (L "s1.adms") so) 0 (admn-seg-meta-and-seal 0 m 65536 0 7 so) 0
+          (admn-seg-meta-and-seal 1 0 65536 0 0 so) 0 (admn-seg-meta-and-seal 2 0 16 0 0 0) 0)
+      (is 254 (admn-seg-meta-and-seal 0 m 65536 (L "s1.adms") so) 1 (q so 0) 512 (q so 1) 305419896)
+      (wd! m 65532 (crc m 65532)) (wq! mc 0 (crc m 65532)) (is 255 (admn-seg-meta-and-seal 1 m 65536 0 0 mc) 0)
+      (ffi-write-u8 m 18 3)
+      (wd! m 65532 (crc m 65532)) (wq! mc 0 (crc m 65532)) (is 255 (admn-seg-meta-and-seal 1 m 65536 0 0 mc) 1)
+      (:= ad (raws 16 "ADMS"))
+      (ffi-write-u8 ad 8 4) (is 256 (admn-seg-meta-and-seal 2 ad 16 0 0 0) 4)
+      (ffi-write-u8 ad 8 99) (is 257 (admn-seg-meta-and-seal 2 ad 16 0 0 0) 0)
+      (:= rq (raws 21 "ADMQ") op (qs '(99)))
+      (wd! rq 4 1) (wd! rq 8 21) (wd! rq 12 16)
+      (:= c1 (crc rq 17))
+      (wd! rq 17 c1) (is 258 (admq-policy 0 0 21 0 op) -1 (q op 0) 0) (is 258 (admq-policy 0 rq 21 c1 op) 9 (q op 0) 16)
+      (wd! rq 12 32)
+      (:= c2 (crc rq 17))
+      (wd! rq 17 c2) (is 259 (admq-policy 0 rq 21 c2 op) 12 (q op 0) 32)
+      (is 260 (fxand (tf/i64-of (admq-policy 2 rq 21 (fxxor c2 1) op)) 8) 0)
+      (:= vm (raw 128) v2 (qs '(7 1 3 128 2 0)) vv (qs '(7 1 3 128 2)) kv (qs '(1 32 1 32 0 0 0 0)))
+      (is 261 (vec-meta-encode 0 128 vv (L "imp-1")) 0 (vec-meta-encode vm 128 vv 0 5) 0 (vec-meta-encode vm 128 0 (L "imp-1")) 0)
+      (wb! v2 36 "imp-1") (ok 261 (= (vec-meta-encode vm 128 vv (L "imp-1")) 41) (tf/mem-eq vm v2 41))
+      (is 262 (vec-meta-encode vm 10 vv (L "imp-1")) 0)
+      (is 263 (seal-key-cfg-check kv) 0) (wq! kv 8 16) (is 264 (seal-key-cfg-check kv) -1)
+      (wq! kv 8 32) (wq! kv 32 1) (wq! kv 40 1) (wq! kv 48 32) (is 265 (seal-key-cfg-check kv) 0)))
+)

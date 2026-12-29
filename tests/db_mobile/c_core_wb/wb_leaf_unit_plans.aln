@@ -1,0 +1,67 @@
+;;; tests/db_mobile/c_core_wb/wb_leaf_unit_plans.aln -- Reply headers, serve commands, open plans and
+;;; small reads of the leaf unit suite.
+(module wb_leaf_unit_plans
+  (import wb_base :only (raw z raws qs q wq! wd! crc each steps))
+  (import adm_test_ffi :as tf)
+  (extern-c admr-verify-hdr "adm_s_admr_verify_hdr"
+          ((resp-base c-ptr) (resp-len i64) (calc-crc i64) (out-st c-ptr)) -> i64)
+  (extern-c classify-abi-reply "adm_s_classify_abi_reply" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+  (extern-c serve-pack-cmd "adm_s_serve_pack_cmd"
+          ((cmd24-base c-ptr) (cmd24-len i64) (scratch-base c-ptr) (scratch-len i64) (vals c-ptr) (meta c-ptr)) -> i64)
+  (extern-c ptr-table-op "adm_s_ptr_table_op" ((tab-base c-ptr) (tab-len i64) (val i64) (mode i64)) -> i64)
+  (extern-c open-flow-plan "adm_s_open_flow_plan"
+          ((mode i64) (buf-base c-ptr) (buf-len i64) (vals c-ptr) (out c-ptr)) -> i64)
+  (extern-c core-op-plan "adm_s_core_op_plan"
+          ((mode i64) (buf-base c-ptr) (buf-len i64) (vals c-ptr) (out c-ptr)) -> i64)
+  (extern-c store-handle-guard "adm_s_store_handle_guard"
+          ((mode i64) (a-base c-ptr) (a-len i64) (b-base c-ptr) (b-len i64) (vals c-ptr)) -> i64)
+  (extern-c read-small-ro "adm_store_handle_read_small_ro"
+          ((h c-ptr) (nm c-ptr) (mx u64) (buf c-ptr) (cap u64) (osz c-ptr) (ord c-ptr)) -> i32)
+  (export chk-plans chk-small-reads)
+
+  ;; Reply headers and classes, serve commands, pointer tables and the plans of an open.
+  (def chk-plans () -> i64 !ffi
+    (steps
+      (:= r (raws 21 "ADMR") ost (raw 8) ro (raw 24) tv (qs '(4 0 0)))
+      (wd! r 4 1) (wd! r 8 21) (wd! r 12 914)
+      (:= c (crc r 17))
+      (wd! r 17 c)
+      (is 226 (admr-verify-hdr r 21 c ost) 1 (q ost 0) 914) (is 227 (admr-verify-hdr r 21 (fxxor c 1) ost) 0)
+      (is 228 (classify-abi-reply 0 (qs '(-100 64 -64 4096 16)) ro) -11 (q ro 0) 36)
+      (is 229 (classify-abi-reply 1 (qs '(0 -15 512 0 0)) ro) -1 (q ro 0) -12 (q ro 2) 1)
+      (is 230 (classify-abi-reply 3 (qs '(-164 100)) ro) 1 (q ro 0) 100)
+      (is 231 (classify-abi-reply 4 tv ro) 0) (wq! tv 0 2) (is 232 (classify-abi-reply 4 tv ro) 1)
+      (:= scr (raw 128) meta (raw 48) tab (raw 32) seq (raw 8) nbb (raw 8) sb (qs '(100 0 0 256)))
+      (tf/mem-set meta 90 48)
+      (is 233 (serve-pack-cmd (raw 24) 24 scr 128 (qs '(23 7 99 48 0)) meta) 1 (ffi-read-u8 scr 28) 90)
+      (is 234 (ptr-table-op tab 32 0 0) 0) (is 235 (ptr-table-op tab 32 4660 1) 0 (ptr-table-op tab 32 0 0) 1)
+      (is 236 (ptr-table-op tab 32 4660 2) 0 (ptr-table-op tab 32 0 0) 0)
+      (is 237 (open-flow-plan 3 (L "log-42.adml") (qs '(0 1 0 0 1 65536 1 0)) seq) 1 (q seq 0) 42)
+      (is 237 (open-flow-plan 1 0 0 sb nbb) 1 (q nbb 0) 388)
+      (wq! sb 0 16777217) (is 237 (open-flow-plan 1 0 0 sb nbb) -1)
+      (wq! sb 0 16776100) (wq! sb 16 1) (wq! sb 24 16776100) (is 237 (open-flow-plan 1 0 0 sb nbb) 0)
+      (:= co (raw 32) vp (qs '(0 2 1 0 1 0 1 1 0)))
+      (is 238 (core-op-plan 2 0 0 vp co) -20)
+      (wq! vp 8 0) (is 239 (core-op-plan 2 0 0 vp co) 0 (q co 0) 1 (q co 1) 1 (q co 2) 1)
+      (is 240 (core-op-plan 4 0 0 (qs '(1 4096 5000 4096)) co) 1 (q co 1) 12288)
+      (is 241 (store-handle-guard 3 0 0 0 0 (qs '(5 1 0 0 5 1024 0))) -11 (store-handle-guard 3 0 0 0 0 (qs '(5 1 0 0 0 1024 0))) 0
+          (store-handle-guard 3 0 0 0 0 (qs '(5 1 0 0 2048 1024 0))) -6)))
+
+  ;; adm_store_handle_read_small_ro with no room: only an empty file fits, the size is still reported and nothing is written.
+  (def chk-small-reads ((wdir str)) -> i64 !ffi
+    (let ((dfd (tf/fd-open wdir (tf/o-rdonly-dir))) (h (tf/xalloc 1)) (sh (tf/xalloc (tf/sizeof-store-handle))))
+      (ffi-write-u8 h 0 165) (wd! sh (tf/offsetof-ed-fd) dfd)
+      (let ((rc (steps
+                  (ok 242 (fx>= dfd 0))
+                  (ok 243 (tf/write-file-exact (cat wdir "/log-1.adml") (z "hello") 5) (tf/write-file-exact (cat wdir "/log-2.adml") h 0))
+                  (sub (each (list (cons "log-1.adml" (vec 244 0 -11 5)) (cons "log-1.adml" (vec 246 1 -11 5)) (cons "log-2.adml" (vec 247 0 0 0))
+                                   (cons "log-2.adml" (vec 248 1 0 0)))
+                             (lambda ((r (pair str (vec i64)))) -> i64
+                               (let ((v (cdr r)) (osz (qs '(99))) (ord (qs '(99))))
+                                 (if (and (= (read-small-ro sh (z (car r)) 1024 (if (fx= (at v 1) 1) h 0) 0 osz ord) (at v 2))
+                                          (= (q osz 0) (at v 3)) (= (q ord 0) 0) (= (ffi-read-u8 h 0) 165))
+                                   0 (at v 0)))))))))
+        (tf/unlinkat-p dfd "log-1.adml" nil) (tf/unlinkat-p dfd "log-2.adml" nil)
+        (tf/fd-close dfd) (tf/xfree h) (tf/xfree sh)
+        rc)))
+)

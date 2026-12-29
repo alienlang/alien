@@ -1,0 +1,35 @@
+;;; tests/db_mobile/c_core_wb/wb_leaf_unit_bounds.aln -- Unsigned limits of the open plans and the
+;;; cache-slot counts of the leaf unit suite.
+(module wb_leaf_unit_bounds
+  (import wb_base :only (raw qs q wq! wd! each steps))
+  (import wb_leaf_unit :as lu)
+  (extern-c open-flow-plan "adm_s_open_flow_plan"
+          ((mode i64) (buf-base c-ptr) (buf-len i64) (vals c-ptr) (out c-ptr)) -> i64)
+  (extern-c store-handle-guard "adm_s_store_handle_guard"
+          ((mode i64) (a-base c-ptr) (a-len i64) (b-base c-ptr) (b-len i64) (vals c-ptr)) -> i64)
+  (export chk-bounds)
+
+  ;; Sets used and the descriptor of cache slot i.
+  (def- slot! ((cs int) (i i64) (used i64) (fd i64)) -> i64 !ffi (ffi-write-u8 cs (fx* i 88) used) (wd! cs (fx+ 4 (fx* i 88)) fd))
+
+  ;; Unsigned limits of the open plans, and the count of used cache slots (fd at 4 of 88 bytes) with an open descriptor.
+  (def chk-bounds () -> i64 !ffi
+    (steps
+      (:= sb (qs '(100 0 1 -16)) nbb (raw 8) mn (lu/i64-min))
+      (is 282 (open-flow-plan 1 0 0 sb nbb) -1) (wq! sb 24 16776193) (is 283 (open-flow-plan 1 0 0 sb nbb) 0)
+      (wq! sb 16 0) (wq! sb 24 -133) (is 284 (open-flow-plan 1 0 0 sb nbb) 1 (q nbb 0) -1)
+      (is 285 (open-flow-plan 1 0 0 sb 0) -1) (wq! sb 24 -132) (is 286 (open-flow-plan 1 0 0 sb nbb) -1)
+      (is 289 (open-flow-plan 2 0 0 (qs '(0 10 5 10)) 0) -1)
+      (sub (each (list (cons '(-1 10 5 10) (vec 287 -1 0 0)) (cons '(0 10 -2 -1) (vec 288 -1 0 0)) (cons '(0 10 5 10) (vec 290 1 10 5))
+                       (cons '(9 10 5 10) (vec 291 -1 0 0)) (cons '(0 10 10 10) (vec 292 -1 0 0)) (cons '(0 10 -3 -1) (vec 293 1 -1 32))
+                       (cons '(1 10 -2 -1) (vec 294 1 10 32)) (cons (list mn -1 5 10) (vec 295 1 -1 5)) (cons (list mn -1 -2 -1) (vec 300 1 -1 32)))
+                 (lambda ((r (pair (list int) (vec i64)))) -> i64
+                   (let* ((v (cdr r)) (o (raw 16)) (g (open-flow-plan 2 0 0 (qs (car r)) o)))
+                     (if (and (= g (at v 1)) (or (not (= g 1)) (and (= (q o 0) (at v 2)) (= (q o 1) (at v 3))))) 0 (at v 0))))))
+      (:= cs (raw 1408) fds (qs '(-1 -1 -1 -1 -1 -1)))
+      (slot! cs 0 1 -1) (slot! cs 1 1 7) (is 296 (store-handle-guard 0 cs 1408 0 0 fds) 1)
+      (slot! cs 2 1 0) (slot! cs 3 1 -2147483648) (slot! cs 4 0 5) (slot! cs 15 1 9) (wq! fds 0 3)
+      (is 297 (store-handle-guard 0 cs 1408 0 0 fds) 4)
+      (slot! cs 6 1 1073741824) (is 298 (store-handle-guard 0 cs 1408 0 0 fds) 5)
+      (slot! cs 7 1 2147483647) (is 299 (store-handle-guard 0 cs 1408 0 0 fds) 6)))
+)

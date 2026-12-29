@@ -1,0 +1,27 @@
+;;; tests/db_mobile/c_core_shared/c_core_rotate_walk_compare.aln -- Runs one randomized plan through
+;;; the walker and the legacy oracle and compares them.
+(module c_core_shared.c_core_rotate_walk_compare
+  (import c_core_shared.walk_block :only (slot sfx drive same-trace tally-run fmt))
+  (import c_core_shared.c_core_rotate_walk_block :only (lw step pl))
+  (import c_core_shared.c_core_rotate_walk_draws :only (draw))
+  (import c_core_shared.c_core_rotate_walk_plans :only (gen-plan apply-entry))
+  (import c_core_shared.c_core_rotate_walk_replay :only (ref-run))
+  (export diff-one)
+
+  ;; Stats slot of the request at slot b: sealed write, OP-MANIFEST-FAILED send, publish, or other.
+  (def- req-kind ((m int) (b i64)) -> i64 !ffi
+    (case (sfx m b) (7 (if (= (slot m (fx+ b 1)) 1) 93 96)) (15 94) (16 95) (else 96)))
+
+  ;; Run one randomized plan through the walker and the legacy oracle, comparing result, poison verdict, trace, and on success the
+  ;; published generation and sequence; prints a diagnostic and returns 1 on mismatch.
+  (def diff-one ((m int) (it i64)) -> i64 (!io !ffi)
+    (gen-plan m)
+    (let* ((kb (drive (lw) step m 0 draw apply-entry)) (rb (if (= (slot m 0) -1) kb -97)) (ra (ref-run m)) (na (sfx m 81)))
+      (if (and (= ra rb) (= (slot m 10) (slot m 82)) (same-trace (lw) m na)
+               (or (not (= ra 0)) (and (= (slot m 12) (slot m 83)) (= (slot m 3) (slot m 84)))))
+        (progn (tally-run (lw) m (cond ((= ra 0) (fx+ 88 (sfx m 44))) ((not (= (slot m 82) 0)) 91) (t 92)) na req-kind) 0)
+        (progn
+          (print (fmt "[FAIL] core_s rotate walk it=% mode=% sealed=% parse=% ref=%/%/% walk=%/%/%"
+                      (list it (pl m 0) (pl m 1) (pl m 6) ra (slot m 82) na rb (slot m 10) (slot m 85))))
+          1))))
+)

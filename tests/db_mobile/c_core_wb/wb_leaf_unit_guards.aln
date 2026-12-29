@@ -1,0 +1,50 @@
+;;; tests/db_mobile/c_core_wb/wb_leaf_unit_guards.aln -- Edition states, slot plans, core guards and
+;;; sealed-inner verification of the leaf unit suite.
+(module wb_leaf_unit_guards
+  (import wb_base :only (raw raws qs q wq! wd! wb! crc upto steps))
+  (extern-c ed-classify-state "adm_s_ed_classify_state" ((vals c-ptr)) -> i64)
+  (extern-c slot-plan "adm_s_slot_plan" ((phase i64) (a i64) (b i64) (hint i64)) -> i64)
+  (extern-c core-op-guard "adm_s_core_op_guard" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+  (extern-c verify-sealed-inner-v1 "adm_s_verify_sealed_inner_v1" ((pt c-ptr) (n i64) (vals c-ptr)) -> i64)
+  (export chk-guards chk-inner)
+
+  ;; Status that operation i turns each of the nine error classes into.
+  (def- guard-table () -> (vec (vec i64))
+    (vec (vec -3 -7 -6 -6 -7 -7 -7 -7 -7) (vec -7 0 -6 -6 0 0 0 0 0) (vec -3 -16 -6 -16 -6 -6 -16 -16 -16)
+         (vec -7 -10 -7 -7 -7 -7 -7 -7 -7) (vec -16 -16 -16 -16 -16 -16 -16 -11 -16) (vec -3 -16 -1 -1 -16 -16 -16 -16 -16)
+         (vec -16 -16 -16 -1 -1 -16 -1 -16 -16) (vec -3 -16 -6 -16 -16 -6 -16 -16 -16) (vec -3 -16 -1 -16 -1 -1 -16 -16 -16)))
+
+  ;; Edition states, slot plans and the guards of the core operations.
+  (def chk-guards () -> i64 !ffi
+    (steps
+      (sub (upto 0 81 (lambda ((i i64)) -> i64
+                        (if (= (core-op-guard 0 (qs (list (fx/ i 9) (fxmod i 9))) 0) (at (at (guard-table) (fx/ i 9)) (fxmod i 9))) 0 269))))
+      (:= ev (qs '(0 1 1 1 1024 1 1 1 1024 0)) g3 (qs '(0 1 0 10 2)) g4 (qs '(1 1 32 21 100 1 1 64)) os (raw 8))
+      (is 266 (ed-classify-state ev) 3) (wq! ev 0 1) (is 267 (ed-classify-state ev) 2)
+      (wq! ev 0 0) (wq! ev 8 0) (wq! ev 40 0) (wq! ev 72 0) (is 268 (ed-classify-state ev) 6)
+      (is 270 (slot-plan 0 65536 -1 0) 0) (is 271 (slot-plan 1 -17 0 0) -17)
+      (is 272 (core-op-guard 2 ev 0) -1)
+      (is 273 (core-op-guard 3 g3 0) 1) (wq! g3 24 448) (is 273 (core-op-guard 3 g3 0) 0)
+      (is 274 (core-op-guard 4 g4 0) 0) (wq! g4 16 10) (is 274 (core-op-guard 4 g4 0) -1)
+      (is 275 (core-op-guard 5 (qs '(0 1 0 0 0 0 0)) os) 16 (q os 0) 0) (is 276 (core-op-guard 6 (qs '(0 84 448)) 0) -11)))
+
+  ;; Seal the first n bytes of pt with their checksum, and verify them as a segment of that kind and n + 4 bytes.
+  (def- verify-inner ((pt int) (kind i64) (n i64)) -> int !ffi
+    (let ((c (crc pt n))) (wd! pt n c) (verify-sealed-inner-v1 pt (fx+ n 4) (qs (list kind (fx+ n 4) c c)))))
+
+  ;; Unsealed plaintext of version 1: a register segment and a row segment with one bad key or offset.
+  (def chk-inner () -> i64 !ffi
+    (steps
+      (:= pt (raws 256 "ADMS"))
+      (wd! pt 4 1) (ffi-write-u8 pt 8 3) (is 277 (verify-inner pt 3 80) 1)
+      (:= c (crc pt 80))
+      (is 277 (verify-sealed-inner-v1 0 84 (qs (list 3 84 c c))) 0 (verify-sealed-inner-v1 pt 84 0) 0)
+      (is 278 (verify-sealed-inner-v1 pt 84 (qs (list 3 84 (fxxor c 1) c))) 0)
+      (:= p (raws 256 "ADMS"))
+      (wd! p 4 1) (ffi-write-u8 p 8 2) (wq! p 64 100)
+      (wb! p 80 "ADRS") (wd! p 84 2) (wd! p 88 1) (wd! p 92 38) (wd! p 96 62) (wd! p 100 14)
+      (wb! p 104 "ADSC") (wd! p 108 1) (wq! p 118 1) (wd! p 126 2) (wd! p 130 62) (wd! p 134 78)
+      (wd! p 138 100) (wq! p 142 10) (wq! p 150 20) (wd! p 158 90) (wd! p 162 95) (wd! p 166 100)
+      (is 279 (verify-inner p 2 180) 1) (wq! p 150 10) (is 280 (verify-inner p 2 180) 0)
+      (wq! p 150 20) (wd! p 162 89) (is 281 (verify-inner p 2 180) 0)))
+)

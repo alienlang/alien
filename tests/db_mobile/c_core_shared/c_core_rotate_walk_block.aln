@@ -1,0 +1,25 @@
+;;; tests/db_mobile/c_core_shared/c_core_rotate_walk_block.aln -- Slot layout, plan and outcome-table
+;;; accessors, and the walker under test, of the rotate walk driver.
+(module c_core_shared.c_core_rotate_walk_block
+  (import c_core_shared.walk_block :only (Walk make-walk slot))
+  (extern-c c-walk "adm_s_rotate_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+  (export lw step pl rp tab-slot)
+
+  ;; Slots: ws[0..40) at 0, rq[0..4) at 40, plan p[0..17) at 44 ({mode, sealed, flush, seq, gen, body length, parse result, reply
+  ;; r[0..10)}), per-op table fill counts at 64 (17 ops), oracle out {n, poison, gen, seq} at 81, walker request count at 85, stats at
+  ;; 88..97, outcome table at 100 (17 ops x 8 entries x {st, v0, v1, v2}), walker trace at 644, oracle trace at 900 (64 requests of 4
+  ;; slots each), oracle per-op replay cursors at 1156 (17 ops), and the oracle's last outcome {v0, v1} at 1173.
+  (def lw () -> Walk (make-walk "rotate walk" 40 4 1 85 644 900 64))
+
+  ;; The walker under test.
+  (def step ((ws int) (rc int) (rq int)) -> int !ffi (c-walk ws rc rq))
+
+  ;; Plan slot i (p[i] at 44 + i).
+  (def pl ((m int) (i i64)) -> int !ffi (slot m (fx+ 44 i)))
+
+  ;; Reply slot j (r[j] at 51 + j).
+  (def rp ((m int) (j i64)) -> int !ffi (slot m (fx+ 51 j)))
+
+  ;; Table entry slot of the c-th request of op.
+  (def tab-slot ((op i64) (c i64)) -> i64 (fx+ 100 (fx* 4 (fx+ (fx* op 8) c))))
+)

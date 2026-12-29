@@ -1,0 +1,102 @@
+;;; tests/db_mobile/c_core_shared/c_core_rotate_walk_edges.aln -- Fail-closed edge scripts of the rotate walk driver.
+(module c_core_shared.c_core_rotate_walk_edges
+  (import c_core_shared.walk_block :only (edge-list))
+  (export edge-scripts)
+
+  ;; Fail-closed edge scripts; code 0 sets mode ws[1] and flags ws[2].
+  (def edge-scripts () -> (list (vec i64))
+    (let* (;; Mode 0 unsealed setup with sequence 5, then past the nonce to the outstanding rotate-start send.
+           (m0a (vec 0 0 0 1 3 5))
+           (m0s (vec-append m0a (vec 2 0 1 2 0 1)))
+           ;; Mode 0 unsealed setup (flush, sequence 5, generation 9) driven to the outstanding parse with reply {name 8 + 10, header
+           ;; 80 + 36, slot 1, generation 77, manifest 400 + 65536} in a 70000-byte body.
+           (m0 (vec 0 0 2 1 3 5 1 4 9 2 0 1 3 0 0 3 1 1 2 0 1 3 0 1 2 0 1 3 0 2 1 6 70000 1 20 8 1 21 10 1 22 80 1 23 36 1 24 1
+                    1 25 77 1 26 400 1 27 65536))
+           ;; m0 past a valid parse to the outstanding canonical name request {4, 1, 8, 10}, past the matching name to the header write,
+           ;; and past the write, flush and slot to the publish.
+           (m0n (vec-append m0 (vec 2 1 1 3 0 4 3 1 1 3 2 8 3 3 10)))
+           (m0w (vec-append m0n (vec 1 8 10 2 5 1)))
+           (m0p (vec-append m0w (vec 2 0 1 2 0 1 2 0 1)))
+           ;; Mode 1 sealed setup (generation 4) driven to the outstanding parse with reply {writable, slot 1, manifest 400 + 65536, name
+           ;; 8 + 10, header 80 + 36, fence} in a 70000-byte body.
+           (m1 (vec 0 1 1 1 4 4 2 0 1 3 0 0 3 1 0 2 0 1 2 0 1 3 0 2 1 6 70000 1 20 1 1 22 1 1 23 400 1 24 65536 1 25 8 1 26 10
+                    1 27 80 1 28 36 1 29 1))
+           ;; m1 past the parse and flow plan to the outstanding name, past adopted sequence 42 to the slot header, past slot generation
+           ;; 55 to the prepare, and past the prepare and the salt to the seal header.
+           (m1n (vec-append m1 (vec 2 1 1 2 1 1)))
+           (m1s (vec-append m1n (vec 2 42 1)))
+           (m1p (vec-append m1s (vec 1 7 55 2 1 1)))
+           (m1h (vec-append m1p (vec 2 0 1 2 0 1)))
+           ;; Mode 2 unsealed setup (flush, sequence 7) with the caller-validated table of m1 (slot 0).
+           (m2 (vec 0 2 2 1 3 7 1 6 70000 1 20 1 1 23 400 1 24 65536 1 25 8 1 26 10 1 27 80 1 28 36)))
+      (edge-list
+        ;; 1..9: null ws/rq (latched), phase outside 0..21, mode 3, flags 4, sequence 0 / 2^60 / 2^60 - 1, a mode 1
+        ;; sequence, and a dirty progress slot.
+        (6 0 -1) (m0a 7 0 -1 4 0 -1) (m0a 1 0 22 2 0 -1 4 0 -1) (0 3 0 1 3 5 2 0 -1) (0 0 4 1 3 5 2 0 -1) (0 0 0 2 0 -1)
+        (0 0 0 1 3 1152921504606846976 2 0 -1 0 0 0 1 3 1152921504606846975 2 0 1 3 0 0 3 1 1) (0 1 0 1 3 5 2 0 -1) (m0a 1 19 1 2 0 -1)
+        ;; 10..15: mode 0 happy path (write, flush, slot, publish), positive nonce rc, nonce failure, transport -16
+        ;; (fatal, no poison) and -11 (poison POISONED), ADMR refusal pass-through.
+        (m0w 3 0 7 3 1 0 3 2 80 3 3 36 2 0 1 3 0 8 2 0 1 3 0 9 3 2 400 3 3 1 2 0 1 3 0 16 3 1 77 2 0 0 4 0 -1 4 10 0 4 12 77 4 19 3)
+        (m0a 2 0 1 2 3 -1 4 0 -1) (m0a 2 0 1 2 -11 -11 4 10 0) (m0s 2 -16 -16 4 10 0) (m0s 2 -11 -13 4 10 1) (m0s 1 5 3 2 -20 -20 4 10 0)
+        ;; 16..21: mode 0 parse -1 (OP-MANIFEST-FAILED for generation 10) and -2 (reply generation 77), name sequence 6
+        ;; and copy length 9 mismatches, then a positive publish status and a non-zero OP-MANIFEST-FAILED result.
+        (m0a 1 4 9 2 0 1 2 0 1 2 0 1 2 -1 1 3 0 15 3 1 10 4 10 1 2 0 -13 4 0 -1)
+        (m0a 1 4 9 2 0 1 2 0 1 2 0 1 1 25 77 2 -2 1 3 0 15 3 1 77 2 0 -13) (m0n 1 8 10 2 6 1 3 0 15 3 1 77 4 10 1 2 0 -13)
+        (m0n 1 8 9 2 5 1 3 0 15 3 1 77 2 0 -13) (m0p 3 0 16 2 3 -1 4 10 1) (m0n 1 8 10 2 6 1 2 5 -1 4 0 -1)
+        ;; 22..26: mode 0 write failures arm OP-MANIFEST-FAILED for 77 then pass fatal -16 through (no poison) or poison
+        ;; non-fatal -11 (POISONED); publish failures pass fatal -9 through or poison and clear (-11 -> POISONED); a
+        ;; positive write status rejects.
+        (m0w 2 -16 1 3 0 15 3 1 77 2 0 -16 4 10 0) (m0w 2 0 1 2 -11 1 3 0 15 3 1 77 2 0 -13 4 10 1) (m0p 2 -9 -9 4 10 0)
+        (m0p 2 -11 -13 4 10 2) (m0w 2 4 -1 4 10 1)
+        ;; 27..32: mode 0 span and range re-validation: name of 64 bytes, name past the body, slot 2, manifest of 65535
+        ;; bytes, log header past the body, and a 4 MiB + 1 body.
+        (m0 1 21 64 2 1 -1 4 0 -1) (m0 1 20 69991 2 1 -1) (m0 1 24 2 2 1 1 1 8 10 2 5 -1) (m0 1 27 65535 2 1 1 1 8 10 2 5 -1)
+        (m0 1 22 69965 2 1 1 1 8 10 2 5 -1) (m0 1 6 4194305 2 1 -1)
+        ;; 33..36: mode 1 sealed happy path (flow inputs, adopted sequence 42, slot generation 55, salt, seal header,
+        ;; 3 pairs, sealed manifest, sealed write, slot, commit, publish), a 99-byte sealed header (CORRUPT after
+        ;; OP-MANIFEST-FAILED, poison and clear), 17 pairs, and a pair status -16.
+        (m1 2 1 1 3 0 3 3 2 8 3 3 10 4 30 1 4 31 1 4 33 1 4 34 1 4 35 65536 4 36 1 2 1 1 3 0 4 3 1 1 2 42 1 3 0 5 3 2 400 1 7 55 2 1 1 3 0 6
+         2 0 1 3 0 10 2 0 1 3 0 11 3 1 42 3 2 80 3 3 36 1 9 100 2 0 1 3 0 12 3 1 42 3 2 400 2 3 1 3 0 13 3 3 3 2 0 1 3 0 7 3 1 1 2 0 1 3 0 9
+         3 1 1 3 3 1 2 0 1 3 0 14 3 1 42 3 3 3 2 0 1 3 0 16 3 1 55 2 0 0 4 3 42 4 12 55 4 10 0)
+        (m1h 1 9 99 2 0 1 3 0 15 3 1 55 4 10 2 2 0 -6) (m1h 1 9 100 2 0 1 2 17 -1 4 10 2) (m1h 1 9 100 2 0 1 2 -16 1 3 0 15 2 0 -16 4 10 2)
+        ;; 37..43: mode 1 reply failures: unparsed reply with a writable 64 KiB manifest reads its slot header and sends
+        ;; OP-MANIFEST-FAILED (31) before BAD_RECORD, degraded -9, slot header 0, not writable, failed flow -9, transport
+        ;; -11 (no poison), and the adopted-name and slot-header rejects (BAD_RECORD, poison and clear).
+        (m1 2 0 1 3 0 5 3 2 400 1 7 31 2 1 1 3 0 15 3 1 31 4 10 2 2 0 -2) (m1 1 21 1 2 0 1 3 0 5 2 0 -9 4 10 2) (m1 1 20 0 2 0 -2 4 10 2)
+        (m1 2 1 1 2 -9 1 3 0 5 1 7 8 2 1 1 3 0 15 3 1 8 2 0 -9) (0 1 0 2 0 1 2 0 1 2 -11 -11 4 10 0) (m1n 2 0 -2 4 10 2) (m1s 2 0 -2 4 10 2)
+        ;; 44..45: mode 1 prepare failure and publish failure (fatal -16 kept, poison and clear).
+        (m1p 2 -11 1 3 0 15 3 1 55 2 0 -11 4 10 2)
+        (0 1 2 1 4 4 2 0 1 2 0 1 2 0 1 1 6 70000 1 20 1 1 23 400 1 24 65536 1 25 8 1 26 10 1 27 80 1 28 36 2 1 1 2 1 1 2 42 1 1 7 55 2 1 1
+         2 0 1 3 0 7 2 0 1 2 0 1 2 0 1 3 0 16 2 -16 -16 4 10 2)
+        ;; 46..49: mode 2 write-only happy path (name validity, slot header, prepare, write, flush, slot, no publish),
+        ;; invalid name (no poison), write failure pass-through (no OP-MANIFEST-FAILED), and sequence 0.
+        (m2 2 0 1 3 0 4 3 1 0 3 2 8 3 3 10 2 1 1 3 0 5 1 7 66 2 1 1 3 0 6 2 0 1 3 0 7 3 2 80 2 0 1 3 0 8 2 0 1 3 0 9 3 3 0 2 0 0 4 12 66 4 3 7
+         4 10 0)
+        (m2 2 0 1 2 0 -2 4 10 0) (m2 2 0 1 2 1 1 1 7 66 2 1 1 2 0 1 2 -16 -16 4 10 0) (0 2 0 2 0 -1)
+        ;; 50..53: outstanding phase re-validation rejects -1 (latched): publish before a write, a failure slot header
+        ;; with nothing pending, a mode 0 flow plan, and a sealed phase of an unsealed plan.
+        (m0a 1 0 20 2 0 -1 4 0 -1) (m0a 1 0 5 2 1 -1) (m0a 1 0 4 2 1 -1) (m0w 1 0 13 2 0 -1 4 0 -1)
+        ;; 54: an outstanding failure slot header whose reply manifest size changed to 0 rejects -1 (latched).
+        (m1 2 0 1 3 0 5 1 24 0 2 1 -1 4 0 -1)
+        ;; 55..60: a tampered mode (3, or -1 on a mode 2 name), flags (4, -1), or progress (4) past entry rejects -1
+        ;; before consuming rc (no OP-MANIFEST-FAILED is armed), poisoning a corrupt mode.
+        (m0n 1 1 3 2 5 -1 4 0 -1 4 10 1 4 12 0) (m2 2 0 1 1 1 -1 2 0 -1 4 0 -1 4 17 0 4 10 1) (m0n 1 2 4 2 5 -1 4 0 -1 4 10 1 4 19 0)
+        (m0n 1 2 -1 2 5 -1 4 0 -1) (m0n 1 19 4 2 5 -1 4 0 -1) (m1n 1 1 3 2 42 -1 4 3 0 4 10 1)
+        ;; 61..65: publish fails closed (-1, progress stays written) on generation 0 when emitted, and when outstanding on
+        ;; sequence 0, sequence 2^60, or generation 0 or -5.
+        (m0w 2 0 1 2 0 1 1 12 0 2 0 -1 4 0 -1 4 10 1 4 19 2) (m0p 3 0 16 1 3 0 2 0 -1 4 19 2 4 10 1)
+        (m0p 3 0 16 1 3 1152921504606846976 2 0 -1 4 19 2) (m0p 3 0 16 1 12 0 2 0 -1 4 19 2) (m0p 3 0 16 1 12 -5 2 0 -1 4 19 2)
+        ;; 66..68: a positive pending failure rejects -1 at an outstanding failure slot header or OP-MANIFEST-FAILED
+        ;; (never looping or succeeding), as does an outstanding failure slot header after progress.
+        (m1 2 0 1 3 0 5 1 11 5 2 1 -1 4 0 -1 4 10 2) (m1 2 0 1 3 0 5 1 7 31 2 1 1 3 0 15 1 11 5 2 0 -1 4 0 -1)
+        (m1 2 0 1 3 0 5 1 19 1 2 1 -1 4 0 -1)
+        ;; 69..72: a mode 1 adopted sequence of 2^60 rejects -1 before adopting it (ws[3], ws[15] stay 0; poison and
+        ;; clear) while 2^60 - 1 is adopted; an outstanding slot header rejects sequence 2^60 and a zero parse result.
+        (m1n 2 1152921504606846976 -1 4 3 0 4 15 0 4 10 2) (m1n 2 1152921504606846975 1 3 0 5 4 3 1152921504606846975 4 15 1)
+        (m1s 1 3 1152921504606846976 2 1 -1 4 0 -1 4 10 2 4 19 0 4 12 0) (m1s 1 16 0 2 1 -1 4 0 -1)
+        ;; 73..75: dirty salt pair, parse result, or flow result slots on entry reject -1 before any request.
+        (m0a 1 14 1 2 0 -1 4 10 0) (0 1 0 1 16 1 2 0 -1 4 10 0) (m0a 1 18 1 2 0 -1 4 10 0)
+        ;; 76..78: a fail-closed -1 poisons only past the send: a mode 1 transport -1 passes through unpoisoned, a
+        ;; positive mode 1 send result poisons and clears, and a mode 2 positive write status never poisons.
+        (0 1 0 2 0 1 2 0 1 2 -1 -1 4 10 0) (0 1 0 2 0 1 2 0 1 2 5 -1 4 10 2) (m2 2 0 1 2 1 1 1 7 66 2 1 1 2 0 1 2 4 -1 4 10 0))))
+)
