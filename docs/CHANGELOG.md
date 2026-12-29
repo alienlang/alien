@@ -7,6 +7,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 ## Unreleased
 - **Touch layout ABI:** Native packages include the compiler-emitted Typed Alien-S layout header. The layout audit compares emitted record sizes, field offsets and widths against the C hosts, and the compatibility header retains the narrow C ABI and the Wasm build pins.
 
+- **Linux system calls without C or libc:** Two Typed Alien-S files,
+  [`linux_sys_x64.als`](../lib/os/linux_mods/linux_sys_x64.als) and
+  [`linux_sys_a64.als`](../lib/os/linux_mods/linux_sys_a64.als), export 41 system calls under the same `als_linux_*` names,
+  from `mount`, `clone` and `capset` to `sendmsg` with `SCM_RIGHTS`, `signalfd4` and `mmap`. The module
+  [`os.linux_sys_ffi`](../lib/os/linux_mods/linux_sys_ffi.aln) wraps them for Alien programs, also on the `alienos` targets.
+  It refuses arguments that the kernel would silently misread, such as a descriptor beyond 32 bits or a path with a zero
+  byte, and closes the descriptors of a message that arrives cut off. The tests run static programs on x86-64 and in
+  `qemu-aarch64`.
 - Touch's Android JNI bridge asks Typed Alien-S for AMBS gate storage and the chunk header size. The reconcile suite
   compares the remaining C audit records field for field against the leaf on 64-bit targets and Wasm32.
 

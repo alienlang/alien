@@ -1,0 +1,467 @@
+;;; tests/os/linux/linux_sys_live.aln -- Live checks of os.linux_sys_ffi and the als_linux_* leaves below it.
+;;;
+;;; test_linux_sys.aln builds it for x86-64-alienos and aarch64-alienos and runs it in a new directory that has the
+;;; symbolic link "link", and a file "emulated" if qemu-user runs it. lt_main returns the number of failed checks.
+
+(import os.linux_sys_ffi :as x)
+(import os_test_helpers :as h)
+(import result :as r)
+(import str :as s)
+
+(extern-c raw-read-u64 "als_linux_buf_read_u64" ((addr c-ptr) (off i64)) -> i64)
+(extern-c raw-write-u64 "als_linux_buf_write_u64" ((addr c-ptr) (off i64) (val i64)) -> i64)
+(extern-c raw-copy-from "als_linux_buf_copy_from_ptr" ((dst c-ptr) (src c-ptr) (n i64)) -> i64)
+(extern-c raw-copy-to "als_linux_buf_copy_to_ptr" ((dst c-ptr) (src c-ptr) (n i64)) -> i64)
+(extern-c raw-poll "als_linux_poll" ((fds c-ptr) (n i64) (ms i64)) -> i64)
+(extern-c raw-clone-fork "als_linux_clone_fork" ((flags i64) (stack i64)) -> i64)
+(extern-c raw-reboot "als_linux_reboot" ((magic1 i64) (magic2 i64) (cmd i64) (arg i64)) -> i64)
+(extern-c raw-recvfrom "als_linux_recvfrom" ((fd i64) (buf c-ptr) (n i64) (flags i64) (src c-ptr) (addrlen c-ptr)) -> i64)
+(extern-c raw-read "als_linux_read" ((fd i64) (buf c-ptr) (n i64)) -> i64)
+(extern-c raw-write "als_linux_write" ((fd i64) (buf c-ptr) (n i64)) -> i64)
+(extern-c raw-setrlimit "als_linux_setrlimit" ((resource i64) (rlim c-ptr)) -> i64)
+
+;; ---- Helpers ----
+
+;; Value of a result that must be good.
+(def- (must a) ((what str) (v (r/Result a i64))) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error (cat what " gave " (str e))))))
+;; The error of a result, or 0.
+(def- (err-of a) ((v (r/Result a i64))) -> i64 (match v ((r/Ok _x) 0) ((r/Err e) e)))
+;; A return value that must not be an error.
+(def- good ((what str) (rc i64)) -> i64 (if (fx< rc 0) (error (cat what " gave " (str rc))) rc))
+;; Check that got is want.
+(def- eqv ((name str) (got int) (want int)) -> (pair str bool)
+  (h/ck (cat name ": got " (str got) ", want " (str want)) (= got want)))
+;; Check that got is one of the results that differ between privileged and other users.
+(def- either ((name str) (got i64) (a i64) (b i64)) -> (pair str bool)
+  (h/ck (cat name ": got " (str got)) (or (fx= got a) (fx= got b))))
+;; Runs body in a forked child and returns the child's wait code.
+(def- in-child ((flags i64) (body (fn () i64 !ffi))) -> i64 !ffi
+  (let ((pid (x/sys-fork flags)))
+    (cond ((fx= pid 0) (x/sys-exit-group (body)))
+          ((fx< pid 0) pid)
+          (t (x/wait-code (x/waitres-status (x/sys-wait4 pid 0)))))))
+;; Lowest free descriptor, which shows a leak.
+(def- next-fd () -> i64 !ffi
+  (let ((fd (good "open ." (x/sys-openat (x/AT-FDCWD) "." 0 0)))) (x/sys-close fd) fd))
+(def- fd-pair ((type i64)) -> (pair i64 i64) !ffi (must "socketpair" (x/sys-socketpair (fxor type (x/SOCK-CLOEXEC)))))
+(def- close-pair ((p (pair i64 i64))) -> i64 !ffi (fxor (x/sys-close (car p)) (x/sys-close (cdr p))))
+
+;; ---- Sections ----
+
+(def- clock-checks () -> (list (pair str bool)) !ffi
+  (let* ((t0 (x/sys-clock-ns (x/CLOCK-MONOTONIC))) (slept (x/sys-nanosleep 3000000)) (t1 (x/sys-clock-ns (x/CLOCK-MONOTONIC)))
+         (a (must "getrandom" (x/sys-getrandom 1000))) (b (must "getrandom" (x/sys-getrandom 1000))))
+    (list
+      (h/ck "getpid is positive and stable" (and (fx> (x/sys-getpid) 1) (fx= (x/sys-getpid) (x/sys-getpid))))
+      (eqv "sched_yield" (x/sys-sched-yield) 0)
+      (eqv "nanosleep" slept 0)
+      (h/ck "the monotonic clock advances by the sleep" (and (> t0 0) (>= (- t1 t0) 3000000)))
+      (h/ck "the real-time clock is after 2023" (> (x/sys-clock-ns (x/CLOCK-REALTIME)) 1700000000000000000))
+      (eqv "clock_gettime of no clock" (x/sys-clock-ns 9999) -22)
+      (eqv "nanosleep of a negative time" (x/sys-nanosleep -1) -22)
+      (h/ck "getrandom fills and differs" (and (fx= (len a) 1000) (not (equal a b)) (not (equal (sub a 0 32) (sub a 968 1000)))))
+      (eqv "getrandom of 0 bytes" (len (must "getrandom" (x/sys-getrandom 0))) 0)
+      (eqv "getrandom of too much" (err-of (x/sys-getrandom 268435457)) -22))))
+
+(def- memory-checks () -> (list (pair str bool)) !ffi
+  (let* ((n 65536) (p (good "mmap" (x/sys-mmap-anon n))) (zeroed (raw-read-u64 p 65528))
+         (text (must "getrandom" (x/sys-getrandom 1003))) (buf (ffi-alloc-buf 2048)) (q (fd-pair (x/SOCK-STREAM))))
+    (ffi-memset buf 255 2048)
+    (ffi-write-bytes buf 2048 text)
+    (let* ((w (raw-write-u64 p 4093 81985529216486895)) (word (raw-read-u64 p 4093)) (low (ffi-read-u8 p 4093))
+           (to (raw-copy-to (+ p 8191) buf 1003)) (seen (ffi-read-str (+ p 8191) 1003)) (after (ffi-read-u8 p 9194))
+           (from (raw-copy-from (+ buf 1024) (+ p 8191) 1003)) (back (ffi-read-str (+ buf 1024) 1003))
+           (overlap (raw-copy-to (+ buf 8) buf 9)) (touching (raw-copy-to (+ buf 8) buf 8)) (nowhere (raw-copy-to 0 buf 8))
+           (mapped (raw-write (car q) p 8)) (gone (x/sys-munmap p n)) (unmapped (raw-write (car q) p 8)))
+      (close-pair q)
+      (ffi-free-buf buf 2048)
+      (list
+        (eqv "a new mapping is zeroed" zeroed 0)
+        (eqv "write_u64" w 0)
+        (eqv "read_u64 of an unaligned word" word 81985529216486895)
+        (eqv "words are little-endian" low 239)
+        (eqv "copy_to_ptr" to 1003)
+        (h/ck "copy_to_ptr copies exactly its bytes" (and (equal seen text) (= after 0)))
+        (eqv "copy_from_ptr" from 1003)
+        (h/ck "copy_from_ptr reads the mapping back" (equal back text))
+        (eqv "copy of overlapping ranges" overlap -22)
+        (eqv "copy of touching ranges" touching 8)
+        (eqv "copy to address 0" nowhere -14)
+        (eqv "copy of a negative length" (raw-copy-to 4096 8192 -1) -22)
+        (eqv "copy of nothing" (raw-copy-to 0 0 0) 0)
+        (eqv "the kernel reads the mapping" mapped 8)
+        (eqv "munmap" gone 0)
+        (eqv "the kernel can't read it any more" unmapped -14)
+        (eqv "mmap of nothing" (x/sys-mmap-anon 0) -22)
+        (eqv "munmap of an unaligned address" (x/sys-munmap 4097 4096) -22)))))
+
+(def- file-checks () -> (list (pair str bool)) !ffi
+  (let* ((cwd (x/AT-FDCWD)) (rw (fxor (x/O-RDWR) (fxor (x/O-CREAT) (x/O-CLOEXEC))))
+         (made (x/sys-mkdirat cwd "dir" 448)) (again (x/sys-mkdirat cwd "dir" 448))
+         (dir (good "open dir" (x/sys-openat cwd "dir" (fxor (x/o-directory) (x/O-CLOEXEC)) 0)))
+         (fd (good "create" (x/sys-openat dir "file" rw 384)))
+         (wrote (x/sys-write fd "hello, mapping")) (synced (x/sys-fsync fd))
+         (p (good "mmap file" (x/sys-mmap 0 4096 3 (x/MAP-SHARED) fd 0)))
+         (seen (ffi-read-str p 14)) (_w (ffi-write-bytes p 5 "HELLO")) (gone (x/sys-munmap p 4096))
+         (fd2 (good "reopen" (x/sys-openat cwd "dir/file" 0 0)))
+         (part (must "read" (x/sys-read fd2 8))) (rest (must "read" (x/sys-read fd2 100))) (end (must "read" (x/sys-read fd2 100)))
+         (st (x/sys-fstat fd)) (st2 (x/sys-fstat fd2)) (std (x/sys-fstat dir)))
+    (x/sys-close fd2)
+    (x/sys-close fd)
+    (x/sys-close dir)
+    (list
+      (eqv "mkdirat" made 0) (eqv "mkdirat again" again -17) (eqv "write" wrote 14) (eqv "fsync" synced 0)
+      (h/ck "a file mapping shows the file" (equal seen "hello, mapping"))
+      (eqv "munmap file" gone 0)
+      (h/ck "a write to a shared mapping reaches the file" (equal (cat part rest) "HELLO, mapping"))
+      (h/ck "read ends with an empty string" (equal end ""))
+      (eqv "fstat" (x/filestat-rc st) 0) (eqv "fstat size" (x/filestat-size st) 14)
+      (eqv "fstat mode of a file" (x/filestat-mode st) 33152) (eqv "fstat links" (x/filestat-nlink st) 1)
+      (eqv "fstat mode of a directory" (x/filestat-mode std) 16832)
+      (h/ck "fstat knows the same file" (and (= (x/filestat-ino st) (x/filestat-ino st2)) (> (x/filestat-ino st) 0)
+                                             (= (x/filestat-dev st) (x/filestat-dev st2)) (fx= (x/filestat-uid st) (x/filestat-uid std))
+                                             (fx= (x/filestat-gid st) (x/filestat-gid std))))
+      (eqv "O_DIRECTORY refuses a file" (x/sys-openat cwd "dir/file" (x/o-directory) 0) -20)
+      (eqv "O_NOFOLLOW refuses a link" (x/sys-openat cwd "link" (x/o-nofollow) 0) -40)
+      (eqv "openat of nothing" (x/sys-openat cwd "missing" 0 0) -2)
+      (eqv "a path with a zero byte" (x/sys-openat cwd (cat "dir" (bytes-byte 0) "x") 0 0) -22)
+      (eqv "read of too much" (err-of (x/sys-read 0 268435457)) -22))))
+
+(def- fd-checks () -> (list (pair str bool)) !ffi
+  (let* ((p (fd-pair (x/SOCK-STREAM)))
+         (a (car p))
+         (b (cdr p))
+         (dup (x/sys-dup3 a 50 (x/O-CLOEXEC)))
+         (sent (x/sys-write 50 "via dup"))
+         (got (must "read" (x/sys-read b 100)))
+         (wide (x/sys-close (fx+ a 4294967296)))
+         (alive (x/sys-write a "x"))
+         (range (x/sys-close-range 50 60 0))
+         (checks (list
+           (eqv "dup3" dup 50) (eqv "write to the copy" sent 7) (h/ck "read from the peer" (equal got "via dup"))
+           (eqv "dup3 to itself" (x/sys-dup3 a a 0) -22)
+           (eqv "a descriptor beyond 32 bits" wide -9) (eqv "and its low half stays open" alive 1)
+           (eqv "close_range" range 0) (eqv "close after close_range" (x/sys-close 50) -9)
+           (eqv "close_range backwards" (x/sys-close-range 60 50 0) -22)
+           (eqv "fstat of a closed descriptor" (x/filestat-rc (x/sys-fstat 50)) -9)
+           (eqv "FIONREAD" (byte (must "ioctl" (x/sys-ioctl-buf b 21531 "\t\t\t\t")) 0) 1)
+           (eqv "ioctl of no terminal" (err-of (x/sys-ioctl-buf b 21505 (bytes-concat (list (sub (must "getrandom" (x/sys-getrandom 64)) 0 64))))) -25)
+           (eqv "ioctl on no descriptor" (x/sys-ioctl -1 21531 0) -9))))
+    (close-pair p)
+    checks))
+
+;; FIONREAD and PR_GET_NAME copy to user memory, so valid buffers succeed and invalid addresses get kernel EFAULT.
+(def- syscall-word-checks () -> (list (pair str bool)) !ffi
+  (let* ((q (fd-pair (x/SOCK-STREAM))) (b (cdr q)) (p (ffi-alloc-buf 16))
+         (tagged 12970366926827033140) (tag-only (- tagged 4660)) ;; 0xb400000000001234 and 0xb400000000000000
+         (_w (good "write for FIONREAD" (x/sys-write (car q) "abc")))
+         (ioctl (x/sys-ioctl b 21531 p)) (pending (ffi-read-i32 p 0))
+         (prctl (x/sys-prctl 16 p 0 0 0)) (name (ffi-read-u8 p 0))
+         (checks (list
+           (h/ck "FIONREAD writes into an ffi-alloc-buf buffer" (and (fx= ioctl 0) (fx= pending 3)))
+           (h/ck "PR_GET_NAME writes into an ffi-alloc-buf buffer" (and (fx= prctl 0) (fx> name 0)))
+           (eqv "FIONREAD with an unmapped tagged address" (x/sys-ioctl b 21531 tagged) -14)
+           (eqv "PR_GET_NAME with an unmapped tagged address" (x/sys-prctl 16 tagged 0 0 0) -14)
+           (eqv "FIONREAD with -1 reaches the kernel" (x/sys-ioctl b 21531 -1) -14)
+           (eqv "PR_GET_NAME with -1 reaches the kernel" (x/sys-prctl 16 -1 0 0 0) -14)
+           ;; PR_GET_NO_NEW_PRIVS checks the full width of each reserved argument.
+           (eqv "prctl keeps high bits of arg 3" (x/sys-prctl 39 0 tag-only 0 0) -22)
+           (eqv "prctl keeps high bits of arg 4" (x/sys-prctl 39 0 0 tag-only 0) -22)
+           (eqv "prctl keeps high bits of arg 5" (x/sys-prctl 39 0 0 0 tag-only) -22)
+           (eqv "prctl accepts negative args 3, 4 and 5" (x/sys-prctl 39 0 -1 -1 -1) -22)))
+         ;; On x86-64 this starts as a valid buffer and fails only if the tag survives marshaling.
+         (alias-checks (if (fx= (x/sys-arch) 62)
+           (list (eqv "FIONREAD preserves the buffer's high tag bits" (x/sys-ioctl b 21531 (+ tag-only p)) -14)
+                 (eqv "PR_GET_NAME preserves the buffer's high tag bits" (x/sys-prctl 16 (+ tag-only p) 0 0 0) -14))
+           nil)))
+    (ffi-free-buf p 16)
+    (close-pair q)
+    (append checks alias-checks)))
+
+(def- socket-checks () -> (list (pair str bool)) !ffi
+  (let* ((free (next-fd)) (p (fd-pair (x/SOCK-SEQPACKET))) (a (car p)) (b (cdr p))
+         (fd (good "open" (x/sys-openat (x/AT-FDCWD) "dir/file" 0 0))) (ino (x/filestat-ino (x/sys-fstat fd)))
+         (sent (x/sys-sendmsg a "take this" (list fd) 0)) (_c (x/sys-close fd))
+         (m (x/sys-recvmsg b 100 4 0)) (got (x/recvmsg-fds m)) (fd1 (if (null got) -1 (car got)))
+         (text (r/result-unwrap-or (x/sys-read fd1 100) "")) (same (= (x/filestat-ino (x/sys-fstat fd1)) ino)) (_d (x/sys-close fd1))
+         (_s3 (good "send 3" (x/sys-sendmsg a "abc" (list a b b) 0))) (m3 (x/sys-recvmsg b 3 3 0))
+         (order (and (equal (inodes (x/recvmsg-fds m3)) (inodes (list a b b))) (not (equal (inodes (list a)) (inodes (list b))))))
+         (_e (close-list (x/recvmsg-fds m3)))
+         (open (next-fd))
+         (_s6 (good "send 1" (x/sys-sendmsg a "abcd" (list a) 0))) (short (x/sys-recvmsg b 3 1 0)) (kept (next-fd))
+         (_s7 (good "send" (x/sys-sendmsg a "plain" nil 0))) (buf (ffi-alloc-buf 16)) (plain (raw-recvfrom b buf 16 0 0 0))
+         (body (ffi-read-str buf 5)) (_f (ffi-free-buf buf 16)) (idle (x/recvmsg-rc (x/sys-recvmsg b 3 0 64)))
+         (_g (x/sys-close b)) (epipe (x/sys-sendmsg a "x" nil 0)) (eof (x/sys-recvmsg a 3 1 0)) (_h (x/sys-close a)))
+    (list
+      (eqv "sendmsg with a descriptor" sent 9)
+      (h/ck "recvmsg gets the data" (and (fx= (x/recvmsg-rc m) 9) (equal (x/recvmsg-data m) "take this")))
+      (h/ck "and one new descriptor for the same file" (and (fx= (length got) 1) same (equal text "HELLO, mapping")))
+      (h/ck "three descriptors arrive in one message" (and (equal (x/recvmsg-data m3) "abc") (fx= (length (x/recvmsg-fds m3)) 3)))
+      (h/ck "in their order" order)
+      (eqv "too much data" (x/recvmsg-rc short) -90) (eqv "a refused message leaks no descriptor" kept open)
+      (h/ck "recvfrom" (and (fx= plain 5) (equal body "plain"))) (eqv "recvmsg without a message" idle -11)
+      (eqv "sendmsg to a closed peer" epipe -32) (eqv "recvmsg from a closed peer" (x/recvmsg-rc eof) 0)
+      (eqv "sendmsg of no descriptor" (x/sys-sendmsg 1 "x" (list 4294967296) 0) -9)
+      (eqv "all is closed again" (next-fd) free)
+      (eqv "socketpair of no type" (err-of (x/sys-socketpair 77)) -22))))
+;; Inode numbers of the files behind fds.
+(def- inodes ((fds (list i64))) -> (list int) !ffi
+  (if (null fds) nil (cons (x/filestat-ino (x/sys-fstat (car fds))) (inodes (cdr fds)))))
+;; Messages with more descriptors than the receiver takes. QEMU's user mode (8.1.2) drops the kernel's MSG_CTRUNC and
+;; leaks such descriptors, so there is nothing to check in it.
+(def- surplus-checks () -> (list (pair str bool)) (!ffi !io)
+  (if (fx>= (x/sys-close (x/sys-openat (x/AT-FDCWD) "emulated" 0 0)) 0)
+    (progn (print "[SKIP] surplus descriptors: qemu-user does not report MSG_CTRUNC") nil)
+    (let* ((p (fd-pair (x/SOCK-SEQPACKET))) (a (car p)) (b (cdr p)) (open (next-fd))
+           (_s1 (good "send 3" (x/sys-sendmsg a "abc" (list a b a) 0))) (few (x/sys-recvmsg b 3 2 0))
+           (_s2 (good "send 1" (x/sys-sendmsg a "abc" (list a) 0))) (none (x/sys-recvmsg b 3 0 0)) (kept (next-fd)))
+      (close-pair p)
+      (list (eqv "too many descriptors" (x/recvmsg-rc few) -90) (eqv "an unexpected descriptor" (x/recvmsg-rc none) -90)
+            (h/ck "refused messages have no descriptors" (and (null (x/recvmsg-fds few)) (null (x/recvmsg-fds none))))
+            (eqv "refused messages leak no descriptor" kept open)))))
+(def- close-list ((fds (list i64))) -> i64 !ffi (if (null fds) 0 (progn (good "close" (x/sys-close (car fds))) (close-list (cdr fds)))))
+
+;; Reads the complete procfs snapshot into a preallocated buffer so the measurement does not grow the Alien heap.
+(def- read-maps ((fd i64) (p int) (off i64) (cap i64)) -> i64 !ffi
+  (if (fx>= off cap) (error "/proc/self/maps exceeds the test buffer")
+    (let ((n (good "read maps" (raw-read fd (+ p off) (fx- cap off)))))
+      (if (fx= n 0) off (read-maps fd p (fx+ off n) cap)))))
+
+;; Snapshot of the current process's mappings, not the parent process's mappings.
+(def- snapshot-maps ((p int) (cap i64)) -> i64 !ffi
+  (let* ((fd (good "open maps" (x/sys-openat (x/AT-FDCWD) "/proc/self/maps" 0 0))) (n (read-maps fd p 0 cap)))
+    (x/sys-close fd)
+    n))
+
+;; Parses a hexadecimal address, including addresses outside the signed range such as the x86-64 vsyscall page.
+(def- map-address ((text str) (i i64) (end i64) (acc int)) -> int
+  (if (fx= i end) acc
+    (let ((b (byte text i)))
+      (cond ((and (fx>= b 48) (fx<= b 57)) (map-address text (fx+ i 1) end (+ (* acc 16) (fx- b 48))))
+            ((and (fx>= b 97) (fx<= b 102)) (map-address text (fx+ i 1) end (+ (* acc 16) (fx- b 87))))
+            (t (error "invalid /proc/self/maps address"))))))
+
+;; Counts regions and mapped bytes. Bytes also expose a leak if adjacent pages are merged into one region.
+(def- map-usage ((text str) (off i64) (regions i64) (total int)) -> (pair i64 int)
+  (if (fx= off (len text)) (cons regions total)
+    (let* ((dash (bytes-find-byte text off 45)) (space (bytes-find-byte text (fx+ dash 1) 32))
+           (nl (bytes-find-byte text (fx+ space 1) 10)))
+      (if (or (fx<= dash off) (fx<= space (fx+ dash 1)) (fx< nl 0)) (error "malformed /proc/self/maps range")
+        (let ((lo (map-address text off dash 0)) (hi (map-address text (fx+ dash 1) space 0)))
+          (if (> hi lo) (map-usage text (fx+ nl 1) (fx+ regions 1) (+ total (- hi lo)))
+            (error "invalid /proc/self/maps address range")))))))
+
+;; Repeated finite calls must return normally. Even a zero timeout takes the mmap/ppoll/munmap path on AArch64.
+(def- finite-polls? ((n i64)) -> bool !ffi
+  (or (fx= n 0) (and (fx= (raw-poll 0 0 0) 0) (finite-polls? (fx- n 1)))))
+
+;; No regions or mapped bytes should be added by repeated finite polls.
+(def- poll-maps-checks () -> (list (pair str bool)) !ffi
+  (let* ((cap 65536) (before (ffi-alloc-buf cap)) (after (ffi-alloc-buf cap))
+         (_warm (finite-polls? 1)) (n0 (snapshot-maps before cap)) (polled (finite-polls? 64)) (n1 (snapshot-maps after cap))
+         (base (map-usage (ffi-read-str before n0) 0 0 0)) (now (map-usage (ffi-read-str after n1) 0 0 0)))
+    (ffi-free-buf before cap)
+    (ffi-free-buf after cap)
+    (list (h/ck "64 finite als_linux_poll calls return 0" polled)
+          (h/ck (cat "finite polls do not add /proc/self/maps regions: " (str (car base)) " -> " (str (car now)))
+            (and (fx> (car base) 0) (fx> (car now) 0) (fx<= (car now) (car base))))
+          (h/ck (cat "finite polls do not add mapped bytes: " (str (cdr base)) " -> " (str (cdr now)))
+            (and (> (cdr now) 0) (<= (cdr now) (cdr base)))))))
+
+;; Milliseconds that raw-poll takes on the pollfd at p, and its result.
+(def- timed-poll ((p int) (n i64) (ms i64)) -> (pair i64 int) !ffi
+  (let* ((t0 (x/sys-clock-ns 1)) (rc (raw-poll p n ms)))
+    (cons rc (/ (- (x/sys-clock-ns 1) t0) 1000000))))
+
+(def- poll-checks () -> (list (pair str bool)) !ffi
+  (let* ((q (fd-pair (x/SOCK-STREAM))) (a (car q)) (b (cdr q)) (in (x/POLLIN)) (p (ffi-alloc-buf 8))
+         (w (list (x/make-pollfd a in 0) (x/make-pollfd b (fxor in (x/POLLOUT)) 0)))
+         (t0 (x/sys-clock-ns 1)) (idle (x/sys-poll (list (x/make-pollfd a in 0)) 20)) (t1 (x/sys-clock-ns 1))
+         (_i (ffi-write-i32 p 0 b)) (_j (ffi-write-u16 p 4 in))
+         (now (timed-poll p 1 0)) (wait (timed-poll p 1 1030)) (_k (good "write" (x/sys-write a "!")))
+         (ready (x/sys-poll w 1000)) (forever (raw-poll p 1 -1)) (rev (ffi-read-u16 p 6)) (long (raw-poll p 1 1000000000000))
+         (_r (good "read" (err-of (x/sys-read b 1)))) (late (x/sys-fork 0))
+         (_n (if (fx= late 0) (progn (x/sys-nanosleep 50000000) (x/sys-write a "?") (x/sys-exit-group 0)) 0))
+         (longer (raw-poll p 1 4294967296)) (_o (x/sys-wait4 late 0))
+         (_l (x/sys-close a)) (hup (x/sys-poll (list (x/make-pollfd b in 0)) -1)) (_m (x/sys-close b))
+         (bad (x/sys-poll (list (x/make-pollfd b in 0)) -1)))
+    (ffi-free-buf p 8)
+    (list
+      (h/ck "poll times out" (and (fx= (x/pollres-rc idle) 0) (>= (- t1 t0) 20000000) (fx= (x/pollfd-revents (car (x/pollres-fds idle))) 0)))
+      (h/ck "als_linux_poll with timeout 0 returns at once" (and (fx= (car now) 0) (< (cdr now) 500)))
+      (h/ck (cat "als_linux_poll waits 1030 ms: " (str (cdr wait))) (and (fx= (car wait) 0) (>= (cdr wait) 1030) (< (cdr wait) 5000)))
+      (eqv "poll counts the ready descriptors" (x/pollres-rc ready) 1)
+      (h/ck "poll reports each descriptor's events"
+        (and (fx= (x/pollfd-revents (nth 0 (x/pollres-fds ready))) 0) (fx= (x/pollfd-revents (nth 1 (x/pollres-fds ready))) 5)))
+      (h/ck "als_linux_poll without a timeout" (and (fx= forever 1) (= rev 1))) (eqv "als_linux_poll with a huge timeout" long 1)
+      (eqv "als_linux_poll waits longer than 32 bits hold" longer 1)
+      (h/ck "poll reports a closed peer" (fx= (fxand (x/pollfd-revents (car (x/pollres-fds hup))) (x/POLLHUP)) (x/POLLHUP)))
+      (eqv "poll reports a closed descriptor" (x/pollfd-revents (car (x/pollres-fds bad))) 32)
+      (eqv "poll of no descriptor" (x/pollres-rc (x/sys-poll (list (x/make-pollfd 4294967296 1 0)) 0)) -9)
+      (eqv "poll of nothing" (x/pollres-rc (x/sys-poll nil 0)) 0))))
+
+(def- signal-checks () -> (list (pair str bool)) !ffi
+  (let* ((me (x/sys-getpid)) (sigs (list (x/SIGTERM) (x/SIGCHLD) 10 13)) (blocked (x/sys-sigprocmask (x/SIG-BLOCK) sigs))
+         (fd (good "signalfd4" (x/sys-signalfd4 -1 (cons 15 sigs) (fxor (x/O-NONBLOCK) (x/O-CLOEXEC)))))
+         (none (err-of (x/sys-read-siginfo fd))) (killed (x/sys-kill me (x/SIGTERM)))
+         (polled (x/pollres-rc (x/sys-poll (list (x/make-pollfd fd (x/POLLIN) 0)) 1000)))
+         (term (x/sys-read-siginfo fd))
+         (_drain (if (fx= polled 1) nil
+                   (progn (x/sys-signalfd4 fd sigs 0) (x/sys-read-siginfo fd))))
+         (code (in-child 17 (lambda () -> i64 7)))
+         (chld (x/sys-read-siginfo fd)) (q (fd-pair (x/SOCK-STREAM)))
+         (_c (x/sys-close (cdr q))) (epipe (x/sys-sendmsg (car q) "x" nil 16384)) (_d (x/sys-close (car q)))
+         (empty (err-of (x/sys-read-siginfo fd)))
+         (_u (x/sys-close fd)) (unblocked (x/sys-sigprocmask (x/SIG-UNBLOCK) sigs))
+         (dead (in-child 0 (lambda () -> i64 (progn (x/sys-kill (x/sys-getpid) (x/SIGTERM)) 3)))))
+    (list
+      (eqv "rt_sigprocmask" blocked 0) (eqv "signalfd without a signal" none -11) (eqv "kill" killed 0) (eqv "poll sees the signal" polled 1)
+      (h/ck "signalfd reports SIGTERM and sender when 15 appears twice"
+        (match term ((r/Ok info) (and (fx= (x/siginfo-signo info) 15) (fx= (x/siginfo-pid info) me))) ((r/Err _) nil)))
+      (h/ck "sys-fork 17 delivers SIGCHLD and the child's exit code"
+        (match chld ((r/Ok info) (and (fx= code 7) (fx= (x/siginfo-signo info) 17) (fx= (x/siginfo-status info) 7))) ((r/Err _) nil)))
+      (eqv "sendmsg to a closed peer" epipe -32) (eqv "explicit MSG_NOSIGNAL still suppresses SIGPIPE" empty -11) (eqv "rt_sigprocmask back" unblocked 0) (eqv "an unblocked SIGTERM ends a child" dead 143)
+      (eqv "signal 65" (x/sys-signalfd4 -1 (list 65) 0) -22) (eqv "signal 0 of a mask" (x/sys-sigprocmask 0 (list 0)) -22)
+      (eqv "kill with no signal" (x/sys-kill me 0) 0) (eqv "kill with a bad signal" (x/sys-kill me 999) -22))))
+
+;; Runs a shell command with the environment LT=value and returns its exit code.
+(def- shell ((script str) (setup (fn () i64 !ffi))) -> i64 (!ffi !try)
+  (let ((pid (good "spawn" (x/sys-spawn 0 "/bin/sh" (list "sh" "-c" script "zero" "one two") (list "LT=value" "PATH=/usr/bin:/bin") setup))))
+    (x/wait-code (x/waitres-status (x/sys-wait4 pid 0)))))
+(def- ready () -> i64 0)
+(def- first-fd ((fds (list i64))) -> (r/Result i64 i64) (if (null fds) (r/Err 0) (r/Ok (car fds))))
+
+;; Report the clone result without leaving a child behind if an invalid flag slips through.
+(def- rejected-clone ((rc i64)) -> i64 !ffi
+  (cond ((fx< rc 0) rc) ((fx= rc 0) (x/sys-exit-group 0))
+        (t (x/sys-wait4 rc 1073741824) rc))) ;; __WALL also reaps a child with a non-SIGCHLD exit signal.
+
+;; A received descriptor must disappear across exec even if CLOEXEC was explicitly requested.
+(def- recv-exec ((a i64) (b i64) (flags i64)) -> i64 (!ffi !try)
+  (good "send" (x/sys-sendmsg a "x" (list a) 0))
+  (let* ((msg (x/sys-recvmsg b 1 1 flags)) (fd (must "one descriptor" (first-fd (x/recvmsg-fds msg))))
+         (rc (shell (cat "test ! -e /proc/self/fd/" (str fd) " && exit 9") ready)))
+    (x/sys-close fd)
+    rc))
+
+(def- process-checks () -> (list (pair str bool)) (!ffi !try)
+  (let* ((q (fd-pair (x/SOCK-STREAM))) (a (car q)) (b (cdr q))
+         (pid (x/sys-fork 0)))
+    (if (fx= pid 0)
+      (progn (x/sys-read b 1) (x/sys-exit-group 5) (error "exit_group returned"))
+      (let* ((running (x/waitres-pid (x/sys-wait4 pid (x/WNOHANG)))) (_w (x/sys-write a "x")) (w (x/sys-wait4 pid 0))
+             (gone (x/waitres-pid (x/sys-wait4 -1 0)))
+             (killed (in-child 0 (lambda () -> i64 (progn (x/sys-kill (x/sys-getpid) (x/SIGKILL)) 3))))
+             (inherited (cat "test ! -e /proc/self/fd/" (str a) " && exit 9"))
+             (closed (shell inherited ready)) (hidden (recv-exec a b 0)) (explicit (recv-exec a b 1073741824))
+             (kept (shell inherited (lambda () -> i64 (progn (x/sys-dup3 a 51 0) (x/sys-dup3 51 a 0) 0)))))
+        (close-pair q)
+        (list
+          (h/ck "fork gives a child" (fx> pid 0)) (eqv "wait4 with WNOHANG" running 0)
+          (h/ck "wait4 returns the child and its code" (and (fx= (x/waitres-pid w) pid) (fx= (x/wait-code (x/waitres-status w)) 5)))
+          (eqv "wait4 without children" gone -10) (eqv "a killed child" killed 137)
+          (eqv "sys-fork rejects conflicting SIGURG" (rejected-clone (x/sys-fork 23)) -22)
+          (eqv "clone rejects a child stack" (raw-clone-fork 17 65536) -22)
+          (eqv "clone rejects CLONE_VM" (raw-clone-fork 273 0) -22)
+          (eqv "clone rejects CLONE_THREAD" (rejected-clone (raw-clone-fork 65553 0)) -22)
+          (eqv "clone rejects CLONE_SETTLS" (rejected-clone (raw-clone-fork 524305 0)) -22)
+          (eqv "clone rejects CLONE_PIDFD" (rejected-clone (raw-clone-fork 4113 0)) -22)
+          (eqv "clone rejects CLONE_PARENT_SETTID" (rejected-clone (raw-clone-fork 1048593 0)) -22)
+          (eqv "clone rejects CLONE_CHILD_SETTID" (rejected-clone (raw-clone-fork 16777233 0)) -22)
+          (eqv "clone rejects CLONE_CHILD_CLEARTID" (rejected-clone (raw-clone-fork 2097169 0)) -22)
+          (eqv "execve passes argv and envp" (shell "test \"$0,$1,$LT\" = 'zero,one two,value' && exit 42" ready) 42)
+          (eqv "execve closes close-on-exec descriptors" closed 9) (eqv "and those from recvmsg" hidden 9)
+          (eqv "and those from recvmsg with explicit MSG_CMSG_CLOEXEC" explicit 9)
+          (eqv "and keeps the others" kept 1)
+          (eqv "setup that fails" (shell "exit 1" (lambda () -> i64 -1)) 126)
+          (eqv "setup that raises" (shell "exit 1" (lambda () -> i64 (error "no"))) 126)
+          (eqv "execve of nothing" (x/sys-execve "./missing" (list "missing") nil) -2)
+          (eqv "execve with a zero byte" (x/sys-execve "/bin/sh" (list (bytes-byte 0)) nil) -22)
+          (eqv "wait-code of a stopped child" (x/wait-code 4991) -1))))))
+
+;; What /proc/self/status says.
+(def- proc-status () -> str !ffi
+  (let* ((fd (good "open status" (x/sys-openat (x/AT-FDCWD) "/proc/self/status" 0 0))) (text (must "read status" (x/sys-read fd 65536))))
+    (x/sys-close fd)
+    text))
+(def- credential-checks () -> (list (pair str bool)) !ffi
+  (list
+    (eqv "setresuid keeps ids with -1" (x/sys-setresuid -1 -1 -1) 0) (eqv "setresgid keeps ids with -1" (x/sys-setresgid -1 -1 -1) 0)
+    (eqv "setresuid of 2^32 - 1" (x/sys-setresuid 4294967295 -1 -1) -22) (eqv "setresgid of 2^32 - 1" (x/sys-setresgid -1 -1 4294967295) -22)
+    (eqv "setgroups of -1" (x/sys-setgroups (list -1)) -22)
+    (eqv "a child without capabilities can't change groups or ids"
+      (in-child 0 (lambda () -> i64
+        (cond ((not (fx= (x/sys-capset 0 0 0) 0)) 1) ((not (fx= (x/sys-setgroups nil) -1)) 2)
+              ((not (fx= (x/sys-setgroups (list 5 4000000000)) -1)) 3) ((not (fx= (x/sys-capset 1 1 0) -1)) 4)
+              ((not (fx= (x/sys-setresuid 12345 23456 34567) -1)) 5) ((not (fx= (x/sys-setresgid 12345 23456 34567) -1)) 6) (t 40)))) 40)
+    (eqv "setgroups, setresgid and setresuid, for root only"
+      (in-child 0 (lambda () -> i64
+        (let ((rc (x/sys-setgroups (list 5 4000000000))))
+          (cond ((fx= rc -1) 44) ((not (fx= rc 0)) 1) ((not (fx= (x/sys-setresgid 71 72 4000000001) 0)) 2)
+                ((not (fx= (x/sys-setresuid 81 82 4000000002) 0)) 3)
+                (t (let ((status (proc-status)))
+                     (if (and (s/contains status "\nGroups:\t5 4000000000 \n") (s/contains status "\nGid:\t71\t72\t4000000001\t72\n")
+                              (s/contains status "\nUid:\t81\t82\t4000000002\t82\n")) 44 4))))))) 44)
+    (eqv "PR_SET_NO_NEW_PRIVS holds"
+      (in-child 0 (lambda () -> i64
+        (cond ((not (fx= (x/sys-prctl 38 1 0 0 0) 0)) 1) ((not (fx= (x/sys-prctl 39 0 0 0 0) 1)) 2) (t 41)))) 41)
+    (eqv "prctl of nothing" (x/sys-prctl 99999 0 0 0 0) -22)
+    (eqv "setrlimit limits descriptors"
+      (in-child 0 (lambda () -> i64
+        (let ((p (ffi-alloc-buf 16)))
+          (cond ((not (fx= (x/sys-setrlimit 7 32 48) 0)) 1)
+                ((not (equal (must "getrlimit" (x/sys-getrlimit 7)) (cons 32 48))) 2)
+                ((not (fx= (x/sys-dup3 1 32 0) -9)) 3) ((not (fx= (x/sys-dup3 1 31 0) 31)) 4)
+                (t (progn (ffi-write-i64 p 0 20) (ffi-write-i64 p 8 40)
+                          (cond ((not (fx= (raw-setrlimit 7 p) 0)) 5)
+                                ((not (equal (must "getrlimit" (x/sys-getrlimit 7)) (cons 20 40))) 6)
+                                (t 42)))))))) 42)
+    (eqv "setrlimit of nothing" (x/sys-setrlimit 999 1 1) -22)))
+
+;; What a child in new user and mount namespaces finds: 43 if mounts and capset work, 45 if a security module takes the
+;; capabilities away there, else the step that failed.
+(def- mount-steps () -> i64 !ffi
+  (let ((before (dev-of "dir")) (rc (x/sys-mount "none" "dir" "tmpfs" 0 "size=nonsense")))
+    (cond ((or (fx= rc -1) (fx= rc -13)) 45)
+          ((not (fx= rc -22)) 1)
+          ((not (fx= (x/sys-mount "none" "dir" "tmpfs" 1 "size=65536") 0)) 2)
+          ((= (dev-of "dir") before) 3)
+          ((not (fx= (x/sys-openat (x/AT-FDCWD) "dir/new" 65 384) -30)) 4)
+          ((not (fx= (x/sys-umount2 "dir" 0) 0)) 5)
+          ((not (= (dev-of "dir") before)) 6)
+          ((not (fx= (x/sys-mount "none" "dir" "tmpfs" 0 "") 0)) 7)
+          ;; CAP_SYS_ADMIN is 21 and CAP_PERFMON 38.
+          ((not (fx= (x/sys-capset 2097152 274880004096 274877906944) 0)) 8)
+          (t (let ((status (proc-status)))
+               (if (and (s/contains status "\nCapInh:\t0000004000000000\n") (s/contains status "\nCapPrm:\t0000004000200000\n")
+                        (s/contains status "\nCapEff:\t0000000000200000\n")) 43 9))))))
+(def- dev-of ((path str)) -> int !ffi
+  (let* ((fd (good "open" (x/sys-openat (x/AT-FDCWD) path 0 0))) (st (x/sys-fstat fd))) (x/sys-close fd) (x/filestat-dev st)))
+
+(def- mount-checks () -> (list (pair str bool)) (!ffi !io)
+  (let* ((flags 268566528) (code (in-child flags mount-steps))) ;; CLONE_NEWUSER, CLONE_NEWNS
+    (if (or (fx< code 0) (fx= code 45))
+      (print (cat "[SKIP] mounts and capset in a user namespace: " (if (fx= code 45) "no rights in it" (cat "clone gave " (str code)))))
+      nil)
+    (list
+      (h/ck (cat "mount, umount2 and capset in a user namespace: " (str code)) (or (fx< code 0) (fx= code 43) (fx= code 45)))
+      (either "mount of no file system" (x/sys-mount "none" "dir" "no-such-fs" 0 "") -1 -19)
+      (either "mount on nothing" (x/sys-mount "none" "missing" "tmpfs" 0 "") -2 -1)
+      (eqv "mount with a zero byte" (x/sys-mount "none" "dir" (cat "tmpfs" (bytes-byte 0)) 0 "") -22)
+      (either "umount2 of no mount" (x/sys-umount2 "dir" 0) -1 -22)
+      (either "reboot with wrong magic numbers" (raw-reboot 0 0 0 0) -1 -22))))
+
+;; Runs all sections. Returns the number of failed checks.
+(def live () -> i64 (!io !ffi !try)
+  (print (cat "machine " (str (x/sys-arch))))
+  (let ((sums (h/sum-sections (list
+          (h/section "clocks and randomness" (clock-checks)) (h/section "memory" (memory-checks)) (h/section "files" (file-checks))
+          (h/section "descriptors" (fd-checks)) (h/section "syscall words" (syscall-word-checks)) (h/section "sockets" (socket-checks)) (h/section "surplus descriptors" (surplus-checks))
+          (h/section "poll" (append (poll-checks) (poll-maps-checks)))
+          (h/section "signals" (signal-checks)) (h/section "processes" (process-checks))
+          (h/section "credentials and limits" (credential-checks)) (h/section "mounts and reboot" (mount-checks))))))
+    (print (cat "live: " (str (at sums 0)) " checks, " (str (at sums 1)) " failed"))
+    (at sums 1)))
+
+(export-c "lt_main" live () -> i64 :on-error 89)
