@@ -481,6 +481,24 @@
 (def- metas ((dir str) (root i64) (np i64) (h i64) (rows i64)) -> i64 (!fs !fs-ro)
   (let* ((m (page (content (db dir)) (newer dir))) (w (lambda ((slot i64)) -> str (wb/meta-page-gen slot (fx+ 10 slot) (bytes-i64-at m 16) root np h rows (bytes-i64-at m 80))))) (fx+ (file-poke (db dir) 0 (w 0)) (file-poke (db dir) 4096 (w 1)))))
 
+;; The meta pages of a healthy tree count rows, which is too low, so a delete counts again. The tree in memory isn't quite like
+;; the file then: 2,000 rows with the keys 0, 10, 20.., and four puts into the middle of a leaf
+;; that has room leave a gap in it.
+(def- tens ((s !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try) (if (fx>= i n) (pg/pager-commit s) (tens (pg/pager-put s (fx* 10 i) i) (fx+ i 1) n)))
+(def- del-tens ((s !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try) (if (fx>= i n) s (del-tens (pg/pager-del s (fx* 10 i)) (fx+ i 1) n)))
+(def- recounted ((dir str) (cap i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (pg/pager-close (tens (pg/pager-open dir 512 1) 0 2000))) (_m (metas dir (meta dir 24) (meta dir 32) (meta dir 40) 41))
+         ((s !i64-vec) (pg/pager-put (pg/pager-put (pg/pager-put (pg/pager-put (del-tens (pg/pager-open dir cap 1) 504 544) 6301 1) 6302 2) 6303 3) 6304 4)) (r0 (i64-vec-ref s (pg/pager-ix-rows))) (b (gaps s 2 0))
+         ((s1 !i64-vec) (del-tens s 1900 1905)) (r1 (i64-vec-ref s1 (pg/pager-ix-rows))) ((s2 !i64-vec) (pg/pager-get (del-tens s1 1905 1906) 6303)) (e (i64-vec-ref s2 (pg/pager-ix-err))) (r2 (i64-vec-ref s2 (pg/pager-ix-rows))) (v (i64-vec-ref s2 (pg/pager-ix-val)))
+         (c1 (pg/pager-crash-close (pg/pager-commit s2))) (k (key-of dir 6304)) (c2 (pg/pager-close (del-tens (pg/pager-open dir cap 1) 0 1))) (k2 (key-of dir 10)))
+    (chk (cat "count again, a gap in a leaf, pool of " (str cap) ": " (str (list r0 b r1 e r2 v k k2))) (and (fx= c 0) (fx= r0 5) (fx> b 0) (fx= r1 0) (fx= e 0) (fx= r2 1958) (fx= v 3) (fx= c1 0) (equal k (list 0 1 4 1958)) (fx= c2 0) (equal k2 (list 0 1 1 1957))))))
+;; Pages pid..99 that are leaves in memory with a gap: pager-res-base-d gives less than -1 for them.
+(def- gaps ((s &i64-vec) (pid i64) (k i64)) -> i64 (if (fx>= pid 100) k (gaps s (fx+ pid 1) (if (fx< (pg/pager-res-base-d s pid) -1) (fx+ k 1) k))))
+;; And a tree of 20 levels in a pool of 8 frames.
+(def- recount-deep ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((w (tower dir 20)) (_m (metas dir 21 22 20 1)) ((s !i64-vec) (dels (pg/pager-open dir 8 1) 0 2)) (e (i64-vec-ref s (pg/pager-ix-err))) (r (i64-vec-ref s (pg/pager-ix-rows))) (c (pg/pager-close s)) (k (key-of dir 50)))
+    (chk (cat "count again, 20 levels, pool of 8: " (str (list e r k))) (and (fx= w 8192) (fx= e 0) (fx= r 98) (fx= c 0) (equal k (list 0 1 350 98))))))
+
 ;; Two leaves, the first one level deeper than the second: page 5 stands between it and the root.
 (def- mixed-levels ((dir str)) -> bool (!io !fs !fs-ro !try)
   (let* ((c (two-checkpoints dir 300 0 300 0)) (np (bytes-i64-at (page (content (db dir)) 0) 32)) (w (file-poke (db dir) (fx* np 4096) (inner np 1 2 nil))) (f (forge dir 4 40 (bytes-u64 np))) (m (metas dir 4 (fx+ np 1) 2 300)) (_h (hurt dir 0)))
@@ -723,7 +741,7 @@
                   (bad-page work 0) (bad-page work 1) (bad-page work 2) (bad-page work 3) (bad-page work 4)
                   (bad-page work 5) (bad-page work 6) (no-key (cat work "/nokey")) (two-damaged work) (no-wal (cat work "/nowal"))
                   (log-and-page work) (log-names-page (cat work "/names") 10) (log-names-page (cat work "/names0") 0) (old-image (cat work "/old-image")) (levels-limit work) (empty-root (cat work "/bulk")) (two-leaves (cat work "/twice") 0) (two-leaves (cat work "/twice1") 1) (low-count (cat work "/low"))
-                  (single-rules (cat work "/rules")) (mixed-levels (cat work "/mixed")) (wide (cat work "/wide")) (strays (cat work "/strays")) (big-log work) (small-records (cat work "/small") 290 0) (small-records (cat work "/small1") 126 1)
+                  (single-rules (cat work "/rules")) (mixed-levels (cat work "/mixed")) (recounted (cat work "/again64") 64) (recounted (cat work "/again8") 8) (recount-deep (cat work "/deep")) (wide (cat work "/wide")) (strays (cat work "/strays")) (big-log work) (small-records (cat work "/small") 290 0) (small-records (cat work "/small1") 126 1)
                   (buffered (cat work "/buffered")) (taken-over (cat work "/taken") 0) (taken-over (cat work "/taken1") 1) (high-lsn (cat work "/high")) (gap-in-file (cat work "/gap"))
                   (walk-cases (cat work "/walk")) (log-cases work)
                   (bad-log (cat work "/badlog")) (old-record (cat work "/record"))

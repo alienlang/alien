@@ -1143,10 +1143,18 @@
                   ((fx< rows 0) (pager-del (recount (op-end s1c)) key))
                   (t (op-end (wr (wr (log-change (gp/entry-remove s1c b pos) f (wx del) 4 key 0) (hx r1) 1) (hx rows) rows)))))))))))
   ;; Count the rows again and log the number: a row was found although there should be none, so the count was too low (see
-  ;; repair). Below 0, no open would take the next meta page. It reads the tree like a repair does, and finds an error in it.
+  ;; repair). Below 0, no open would take the next meta page.
   (def- recount ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s0 !i64-vec) (walk-new st)) (n (rd s0 (hx blo))) ((s1 !i64-vec) (wr* s0 (hx blo) 0 (hx bhi) 0 (hx bf) 0 (hx bpid) 0)))
+    (let* (((s1 !i64-vec) (count-from st (PG-FIXMIN) 0)) (n (rd s1 (hx r0))))
       (if (or (errp s1) (fx< n 1)) (set-err s1 (PG-ERR-CORRUPT)) (op-end (wr (wal-rec (op-begin s1) (wx rowset) 5 0 n 0) (hx rows) n)))))
+  ;; k plus the rows of the leaf that covers key and of all after it, into r0. The upper bound of a leaf (see descend-get,
+  ;; mode 1) leads to the next one. The count of a page is right also while a leaf in memory has a gap, and no page is
+  ;; kept: the pool may have fewer frames than the tree has levels.
+  (def- count-from ((st !i64-vec) (key i64) (k i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((root (rd st (hx root))) ((s1 !i64-vec) (descend-get st root key 1 (PG-FIXMIN) (PG-FIXMAX))) (f (rd s1 (hx r2))) (hi (rd s1 (hx bhi))))
+      (if (fx< f 0) s1
+        (let ((n (fx+ k (rd s1 (fx+ (fb s1 f) (px n))))))
+          (cond ((fx= hi (PG-FIXMAX)) (wr s1 (hx r0) n)) ((fx<= hi key) (set-err s1 (PG-ERR-CORRUPT))) (t (count-from s1 hi n)))))))
   ;; == 9. Range scan cursor ==
   ;; Inner scan loop over entry words e .. end-1 of one leaf: writes cnt/sum/done(1|0) into scann/r0/r1.
   (def- scan-run ((st !i64-vec) (e i64) (end i64) (hi i64) (limit i64) (cnt i64) (sum i64)) -> !i64-vec
