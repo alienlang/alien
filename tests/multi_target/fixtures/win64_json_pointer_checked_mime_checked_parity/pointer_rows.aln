@@ -1,0 +1,143 @@
+(import json_pointer_checked :as jp)
+(import observe :as obs)
+(import str :as s)
+
+;; Validate an interior slice and record the status and every metadata slot.
+(def- pointer ((tag str) (wire str) (cap-delta i64) (depth i64) (token i64) (flags i64) (slots i64))
+  -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire))) (cap (fx+ (len wire) cap-delta))
+         ((m !i64-vec) (jp/jptr-validate-into src sp ep cap depth token flags (i64-vec-make slots 703))))
+    (print (cat tag "=" (str (jp/jptr-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Isolate the wire, depth and token budgets with distinct bounds.
+(def- budgets () -> nil !io
+  (pointer "bytes-extra" "/ab/~1/def" 1 5 4 6 12)
+  (pointer "bytes-limit" "/ab/~1/def" 0 5 4 6 12)
+  (pointer "bytes-over" "/ab/~1/def" -1 5 4 6 12)
+  (pointer "depth-extra" "/ab/~1/def" 2 4 5 6 12)
+  (pointer "depth-limit" "/ab/~1/def" 2 3 5 6 12)
+  (pointer "depth-over" "/ab/~1/def" 2 2 5 6 12)
+  (pointer "token-extra" "/ab/~1/def" 2 5 4 6 12)
+  (pointer "token-limit" "/ab/~1/def" 2 5 3 6 12)
+  (pointer "token-over" "/ab/~1/def" 2 5 2 6 12)
+  (pointer "tilde0-exact" "/a~0b" 2 5 3 6 12)
+  (pointer "tilde0-over" "/a~0b" 2 5 2 6 12)
+  (pointer "tilde1-exact" "/a~1b" 2 5 3 6 12)
+  (pointer "tilde1-over" "/a~1b" 2 5 2 6 12)
+  (pointer "bad-flag-neighbour" "/ab/~1/def" 2 5 4 7 12)
+  (pointer "bad-flag" "/ab/~1/def" 2 5 4 8 12)
+  (pointer "many-exact" (obs/repeat-text "/ab" 161 (strbuf-new 0)) 2 161 5 6 12)
+  (pointer "many-over" (obs/repeat-text "/ab" 161 (strbuf-new 0)) 2 160 5 6 12)
+  (pointer "long-exact" (cat "/" (obs/repeat-text "r" 513 (strbuf-new 0))) 2 3 513 6 12)
+  (pointer "long-over" (cat "/" (obs/repeat-text "r" 513 (strbuf-new 0))) 2 3 512 6 12))
+
+;; Distinguish grammar, byte decoding and UTF-8 checks at the same offset.
+(def- grammar () -> nil !io
+  (pointer "empty-document" "" 4 5 3 6 12)
+  (pointer "empty-tokens" "///" 4 5 3 6 12)
+  (pointer "append-and-empty" "/-//-x/-" 4 7 3 6 12)
+  (pointer "separator-neighbour" "/k" 4 5 3 6 12)
+  (pointer "separator-refused" "xk" 4 5 3 6 12)
+  (pointer "tilde" "/a/~0z" 4 5 3 6 12)
+  (pointer "tilde-refused" "/a/~2z" 4 5 3 6 12)
+  (pointer "tilde-incomplete" "/a/~" 4 5 3 6 12)
+  (pointer "fragment" "#%2Fa%2fb%7E1c/%2D" 4 6 5 7 12)
+  (pointer "fragment-refused" "#%2Fa%2fb%7E1c/%2D" 4 6 5 6 12)
+  (pointer "fragment-root" "#" 4 6 5 7 12)
+  (pointer "plain-percent" "/%ZZ" 4 6 5 7 12)
+  (pointer "percent-neighbour" "#/b%4a" 4 6 5 7 12)
+  (pointer "percent-refused" "#/b%4g" 4 6 5 7 12)
+  (pointer "percent-incomplete" "#/b%4" 4 6 5 7 12)
+  (pointer "nul-allowed" "#/a%00c" 4 6 5 3 12)
+  (pointer "nul-refused" "#/a%00c" 4 6 5 7 12)
+  (pointer "utf8-four" "#/%F4%8F%BF%BF" 4 6 7 7 12)
+  (pointer "utf8-too-high" "#/%F4%90%BF%BF" 4 6 7 7 12)
+  (pointer "utf8-max-three-before-surrogate" "#/%ED%9F%BF" 4 6 7 7 12)
+  (pointer "utf8-surrogate" "#/%ED%A0%BF" 4 6 7 7 12)
+  (pointer "utf8-two" "#/a%C2%80" 4 6 7 7 12)
+  (pointer "utf8-overlong" "#/a%C0%80" 4 6 7 7 12)
+  (pointer "utf8-partial" "#/a%C2" 4 6 7 7 12)
+  (pointer "utf8-permissive" "#/a%C2" 4 6 7 5 12))
+
+;; Make the status slot distinguishable from its neighbours even on a short vector.
+(def- meta-status ((tag str) (n i64)) -> nil !io
+  (let (((m !i64-vec) (i64-vec-set (i64-vec-make n 631) 8 733)))
+    (print (cat tag "=" (str (jp/jptr-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Serialize token bounds and decoded length for a caller-specified raw cursor.
+(def- next-token ((tag str) (wire str) (cursor i64) (fragment i64) (n i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (end (fx+ (len lead) (len wire)))
+         ((m !i64-vec)
+          (jp/jptr-next-token-into src (fx+ (len lead) cursor) end fragment (i64-vec-make n 703))))
+    (print (cat tag "=" (str (jp/jptr-token-rc m)) (obs/slots m 0 "")))))
+
+;; Decode into a guarded destination and expose the size and full buffer.
+(def- unescape ((tag str) (wire str) (frag i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^"))) (cap 19)
+         (size (jp/jptr-unescape-token-size src (len lead) (len wire) frag))
+         ((out !u8-vec)
+          (jp/jptr-unescape-token-into (u8-vec-make cap 165) 4 src (len lead) (len wire) frag)))
+    (print (cat tag "=" (str size) ":" (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Escape an arbitrary byte slice with the RFC 6901 leading separator.
+(def- escape ((tag str) (hex str) (span-delta i64)) -> nil !io
+  (let* ((lead "x?!") (raw (s/hex-to-bytes hex)) (src (obs/input (cat lead raw)))
+         (n (fx+ (len raw) span-delta)) (cap 21)
+         (size (jp/jptr-escape-token-size src (len lead) n))
+         ((out !u8-vec) (jp/jptr-emit-token-into (u8-vec-make cap 165) 5 src (len lead) n)))
+    (print (cat tag "=" (str size) ":" (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Read a decoded array index from inside a larger vector.
+(def- index-row ((tag str) (value str)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead value "q^"))))
+    (print (cat tag "=" (str (jp/jptr-parse-array-index src (len lead) (len value)))))))
+
+;; Exercise iterator cursors, preflight refusals and complete writer buffers.
+(def- access () -> nil !io
+  (meta-status "meta-short" 9)
+  (meta-status "meta-exact" 10)
+  (meta-status "meta-larger" 12)
+  (pointer "storage-exact" "/ab/~0" 2 4 3 6 10)
+  (pointer "storage-short" "/ab/~0" 2 4 3 6 9)
+  (next-token "next-first" "#/a~1b%2F-/" 0 1 6)
+  (next-token "next-second" "#/a~1b%2F-/" (len "#/a~1b") 1 6)
+  (next-token "next-empty" "#/a~1b%2F-/" (len "#/a~1b%2F-") 1 6)
+  (next-token "next-end" "#/a~1b%2F-/" (len "#/a~1b%2F-/") 1 6)
+  (next-token "next-mid-token" "#/a~1b%2F-/" (len "#/") 1 6)
+  (next-token "next-tilde-neighbour" "/a~1b" 0 0 6)
+  (next-token "next-tilde-refused" "/a~2b" 0 0 6)
+  (next-token "next-storage-exact" "/a~1b" 0 0 4)
+  (next-token "next-storage-short" "/a~1b" 0 0 3)
+  (unescape "unescape-no-reparse" "a~01b" 0)
+  (unescape "unescape-tilde" "a~1b" 0)
+  (unescape "unescape-tilde-refused" "a~2b" 0)
+  (unescape "unescape-percent" "a%7e1b%00" 1)
+  (unescape "unescape-percent-plain" "a%7e1b%00" 0)
+  (unescape "unescape-percent-neighbour" "a%2Eb" 1)
+  (unescape "unescape-separator-refused" "a%2Fb" 1)
+  (unescape "unescape-percent-refused" "a%2Gb" 1)
+  (unescape "unescape-bad-mode" "a%2Eb" 2)
+  (unescape "unescape-empty" "" 1)
+  (escape "escape-empty" "" 0)
+  (escape "escape-arbitrary" "612f7e0036ff" 0)
+  (escape "escape-span-refused" "612f7e0036ff" 1)
+  (index-row "index-append" "-")
+  (index-row "index-zero" "0")
+  (index-row "index-empty" "")
+  (index-row "index-leading-zero" "02")
+  (index-row "index-decimal" "62719")
+  (index-row "index-nondigit" "627x9")
+  (index-row "index-max-minus-one" "1152921504606846974")
+  (index-row "index-max" "1152921504606846975")
+  (index-row "index-over" "1152921504606846976")
+  (index-row "index-over-prefix" "1152921504606846980")
+  (index-row "index-over-with-suffix" "1152921504606846976x"))
+
+(def xa-cli-main () -> i64 !io
+  (budgets)
+  (grammar)
+  (access)
+  (print "complete")
+  0)
