@@ -278,7 +278,8 @@
     "win64_boot_cert_boot_sm_parity_test.aln"
     "win64_email_checked_base64_ct_parity_test.aln"
     "win64_ui_v2_sm_ime_parity_test.aln"
-    "win64_lz4_encode_cookie_checked_parity_test.aln"))
+    "win64_lz4_encode_cookie_checked_parity_test.aln"
+    "win64_media_ffi_profiles_parity_test.aln"))
 
 ;; Ordered list of slowest known multi-target suites (longest first). It stands in three parts, because a function has at most
 ;; 150 lines.

@@ -1,0 +1,55 @@
+(import w218_show :as w)
+
+(def- le-len () -> int !ffi (amm-wasm-last-error-len))
+
+(def- le-copy ((dst int) (cap i64) (note str)) -> str !ffi
+  (cat "rc=" (str (amm-wasm-last-error-copy dst cap)) " e=" note))
+
+(def- xrow ((p int) (n i64)) -> str !ffi
+  (cat "rc=" (str (amm-wasm-exif-orient p n)) " elen=" (str (le-len))))
+
+(def- dimg-span () -> str !ffi
+  (let* ((img (w/wbytes "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082"))
+         (lim (w/wlim 4096 4096 16777216 67108864 64 67108864 67108864 0)) (out (w/zero-n 64)) (meta (w/zero-n 24))
+         (rc (amm-wasm-decode img 70 lim out 64 meta)))
+    (cat "rc=" (str rc) " meta=" (w/meta-hex meta) " elen=" (str (le-len)))))
+
+;; Guarded span refusal: 64-bit pointers fail span-range-ok?, so the call must
+;; return -1 without touching either 0x5a buffer and without touching guards.
+(def- dspan-guard () -> str !ffi
+  (let* ((img (w/wbytes "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082"))
+         (lim (w/wlim 4096 4096 16777216 67108864 64 67108864 67108864 0))
+         (out (w/guarded-n 64)) (meta (w/guarded-n 24))
+         (rc (amm-wasm-decode img 70 lim out 64 meta)))
+    (cat "rc=" (str rc) " outsum=" (w/sum-dec out 64) " metasum=" (w/sum-dec meta 24)
+         " og=" (w/guard-hex out 64) " mg=" (w/guard-hex meta 24) " elen=" (str (le-len)))))
+
+;; Guarded last-error copy refusal: a 64-bit dst fails span-range-ok? and the
+;; guarded dst must stay 0x5a with its guard intact.
+(def- le-guard ((dst int) (cap i64)) -> str !ffi
+  (cat "rc=" (str (amm-wasm-last-error-copy dst cap)) " sum=" (w/sum-dec dst cap) " g=" (w/guard-hex dst cap)))
+
+;; Reachable copy with a tiny pointer and zero capacity must return 0.
+(def- le-zero () -> str !ffi
+  (cat "rc=" (str (amm-wasm-last-error-copy 1 0)) " elen=" (str (le-len))))
+
+(def xa-cli-main () -> i64 (!io !exec !ffi)
+  (w/finish 17 (list
+    (w/row "profile" (str (amm-profile-level)) "0")
+    (w/row "le-init-len" (str (le-len)) "0")
+    (w/row "le-init-copy" (le-copy 1 8 "?(small)") "rc=0 e=?(small)")
+    (w/row "le-copy-real" (le-copy (w/zero-n 64) 8 "empty") "rc=-1 e=empty")
+    (w/row "x-real" (xrow (w/wbytes "00112233445566778899aabbccddeeff00112233") 20) "rc=-1 elen=23")
+    (w/row "x-p1-len0" (xrow 1 0) "rc=-1 elen=23")
+    (w/row "x-p1-64mi-ref" (xrow 1 67108865) "rc=-3 elen=48")
+    (w/row "d-spans" (dimg-span) "rc=-1 meta=0,0,0,0,0,0 elen=32")
+    (w/row "d-spans-lim0" (cat "rc=" (str (amm-wasm-decode (w/wbytes "00") 1 0 (w/zero-n 64) 64 (w/zero-n 24))) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "d-spans-out0" (cat "rc=" (str (amm-wasm-decode (w/wbytes "00") 1 (w/wlim 4096 4096 16777216 67108864 64 67108864 67108864 0) 0 64 (w/zero-n 24))) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "d-spans-meta0" (cat "rc=" (str (amm-wasm-decode (w/wbytes "00") 1 (w/wlim 4096 4096 16777216 67108864 64 67108864 67108864 0) (w/zero-n 64) 64 0)) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "le-after-err" (str (le-len)) "32")
+    (w/row "le-copy-after" (le-copy (w/zero-n 64) 64 "empty") "rc=-1 e=empty")
+    (w/row "le-len-again" (str (le-len)) "32")
+    (w/row "d-span-guard" (dspan-guard) "rc=-1 outsum=5760 metasum=2160 og=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a mg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a elen=32")
+    (w/row "le-copy-guard" (le-guard (w/guarded-n 64) 64) "rc=-1 sum=5760 g=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "le-copy-zero" (le-zero) "rc=0 elen=32")
+    )))

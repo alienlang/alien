@@ -1,0 +1,91 @@
+(import str :as s)
+(import w218_show :as w)
+
+(def- le-len () -> int !ffi (amm-wasm-last-error-len))
+
+(def- lim () -> int !ffi (w/wlim 4096 4096 16777216 67108864 64 67108864 67108864 0))
+
+;; Guarded wasm span refusal: 64-bit pointers fail span-range-ok?, so every
+;; guarded output must stay 0x5a with both guards intact.
+(def- g-d () -> str !ffi
+  (let* ((out (w/guarded-n 64)) (meta (w/guarded-n 24))
+         (rc (amm-wasm-decode (w/wbytes "00") 1 (lim) out 64 meta)))
+    (cat "rc=" (str rc) " outsum=" (w/sum-dec out 64) " metasum=" (w/sum-dec meta 24)
+         " og=" (w/guard-hex out 64) " mg=" (w/guard-hex meta 24) " elen=" (str (le-len)))))
+
+(def- g-e () -> str !ffi
+  (let* ((out (w/guarded-n 64)) (meta (w/guarded-n 24))
+         (rc (amm-wasm-encode (w/wbytes "80") 1 1 1 1 1 75 (lim) out 64 meta)))
+    (cat "rc=" (str rc) " outsum=" (w/sum-dec out 64) " metasum=" (w/sum-dec meta 24)
+         " og=" (w/guard-hex out 64) " mg=" (w/guard-hex meta 24) " elen=" (str (le-len)))))
+
+(def- g-c () -> str !ffi
+  (let* ((out (w/guarded-n 16))
+         (rc (amm-wasm-camera-grade (w/wbytes "648080") 3 1 1 1 2 1 1 0 0 out 16)))
+    (cat "rc=" (str rc) " outsum=" (w/sum-dec out 16) " og=" (w/guard-hex out 16) " elen=" (str (le-len)))))
+
+(def- g-le () -> str !ffi
+  (let* ((dst (w/guarded-n 64)) (rc (amm-wasm-last-error-copy dst 64)))
+    (cat "rc=" (str rc) " sum=" (w/sum-dec dst 64) " g=" (w/guard-hex dst 64))))
+
+;; Guarded probe span refusal (M8): the 32 byte probe record pre-filled with
+;; 0x5a must stay untouched when the 64-bit input span fails validation.
+(def- g-p () -> str !ffi
+  (let* ((pr (w/guarded-n 32))
+         (rc (amm-wasm-probe (w/wbytes "00112233445566778899aabbccddeeff00112233") 20 pr)))
+    (cat "rc=" (str rc) " prsum=" (w/sum-dec pr 32) " pg=" (w/guard-hex pr 32) " elen=" (str (le-len)))))
+
+;; Guarded region span refusal (M8): out pixels and 32 byte meta must stay 0x5a.
+(def- g-r () -> str !ffi
+  (let* ((out (w/guarded-n 64)) (meta (w/guarded-n 32))
+         (rc (amm-wasm-decode-region (w/wbytes "00") 1 0 0 1 1 out 64 meta)))
+    (cat "rc=" (str rc) " outsum=" (w/sum-dec out 64) " metasum=" (w/sum-dec meta 32)
+         " og=" (w/guard-hex out 64) " mg=" (w/guard-hex meta 32) " elen=" (str (le-len)))))
+
+;; Guarded extract-meta span refusal (M8): out payload and 16 byte lens must stay 0x5a.
+(def- g-m () -> str !ffi
+  (let* ((out (w/guarded-n 64)) (lens (w/guarded-n 16))
+         (rc (amm-wasm-extract-meta (w/wbytes "00") 1 out 64 lens)))
+    (cat "rc=" (str rc) " outsum=" (w/sum-dec out 64) " lenssum=" (w/sum-dec lens 16)
+         " og=" (w/guard-hex out 64) " lg=" (w/guard-hex lens 16) " elen=" (str (le-len)))))
+
+;; Guarded thumbnail span refusal (M8): out pixels and 32 byte meta must stay 0x5a.
+(def- g-t () -> str !ffi
+  (let* ((out (w/guarded-n 64)) (meta (w/guarded-n 32))
+         (rc (amm-wasm-decode-thumbnail (w/wbytes "00") 1 1 1 0 out 64 meta)))
+    (cat "rc=" (str rc) " outsum=" (w/sum-dec out 64) " metasum=" (w/sum-dec meta 32)
+         " og=" (w/guard-hex out 64) " mg=" (w/guard-hex meta 32) " elen=" (str (le-len)))))
+
+
+(def xa-cli-main () -> i64 (!io !exec !ffi)
+  (w/finish 29 (list
+    (w/row "profile" (str (amm-profile-level)) "1")
+    (w/row "le-init" (str (le-len)) "0")
+    (w/row "x-real" (cat "rc=" (str (amm-wasm-exif-orient (w/wbytes "00112233445566778899aabbccddeeff00112233") 20)) " elen=" (str (le-len))) "rc=-1 elen=23")
+    (w/row "x-p1-64mi-ref" (cat "rc=" (str (amm-wasm-exif-orient 1 67108865)) " elen=" (str (le-len))) "rc=-3 elen=48")
+    (w/row "d-spans" (cat "rc=" (str (amm-wasm-decode (w/wbytes "00") 1 (lim) (w/zero-n 64) 64 (w/zero-n 24))) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "e-spans" (cat "rc=" (str (amm-wasm-encode (w/wbytes "80") 1 1 1 1 1 75 (lim) (w/zero-n 64) 64 (w/zero-n 24))) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "e-spans-q" (cat "rc=" (str (amm-wasm-encode (w/wbytes "80") 1 1 1 1 1 75 (lim) (w/zero-n 64) 64 (w/zero-n 24))) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "c-spans" (cat "rc=" (str (amm-wasm-camera-grade (w/wbytes "648080") 3 1 1 1 2 1 1 0 0 (w/zero-n 16) 16)) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "c-len0" (cat "rc=" (str (amm-wasm-camera-grade (w/wbytes "648080") 0 1 1 1 2 1 1 0 0 (w/zero-n 16) 16)) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "p-real" (cat "rc=" (str (amm-wasm-probe (w/wbytes "00112233445566778899aabbccddeeff00112233") 20 (w/zero-n 32))) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "p-p1-64mi" (cat "rc=" (str (amm-wasm-probe 1 67108865 (w/zero-n 32))) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "r-spans" (cat "rc=" (str (amm-wasm-decode-region (w/wbytes "00") 1 0 0 1 1 (w/zero-n 64) 64 (w/zero-n 32))) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "m-spans" (cat "rc=" (str (amm-wasm-extract-meta (w/wbytes "00") 1 (w/zero-n 64) 64 (w/zero-n 16))) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "t-spans" (cat "rc=" (str (amm-wasm-decode-thumbnail (w/wbytes "00") 1 1 1 0 (w/zero-n 64) 64 (w/zero-n 32))) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "le-mid" (str (le-len)) "32")
+    (w/row "le-copy-real" (cat "rc=" (str (amm-wasm-last-error-copy (w/zero-n 64) 64))) "rc=-1")
+    (w/row "le-len-end" (str (le-len)) "32")
+    (w/row "x-p1-len0" (cat "rc=" (str (amm-wasm-exif-orient 1 0)) " elen=" (str (le-len))) "rc=-1 elen=23")
+    (w/row "p-null" (cat "rc=" (str (amm-wasm-probe 0 10 (w/zero-n 32))) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "m-len0" (cat "rc=" (str (amm-wasm-extract-meta (w/wbytes "00") 0 (w/zero-n 64) 64 (w/zero-n 16))) " elen=" (str (le-len))) "rc=-1 elen=32")
+    (w/row "le-final" (str (le-len)) "32")
+    (w/row "g-d-spans" (g-d) "rc=-1 outsum=5760 metasum=2160 og=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a mg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a elen=32")
+    (w/row "g-e-spans" (g-e) "rc=-1 outsum=5760 metasum=2160 og=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a mg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a elen=32")
+    (w/row "g-c-spans" (g-c) "rc=-1 outsum=1440 og=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a elen=32")
+    (w/row "g-le-copy" (g-le) "rc=-1 sum=5760 g=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (w/row "g-p-spans" (g-p) "rc=-1 prsum=2880 pg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a elen=32")
+    (w/row "g-r-spans" (g-r) "rc=-1 outsum=5760 metasum=2880 og=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a mg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a elen=32")
+    (w/row "g-m-spans" (g-m) "rc=-1 outsum=5760 lenssum=1440 og=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a lg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a elen=32")
+    (w/row "g-t-spans" (g-t) "rc=-1 outsum=5760 metasum=2880 og=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a mg=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a elen=32")
+    )))
