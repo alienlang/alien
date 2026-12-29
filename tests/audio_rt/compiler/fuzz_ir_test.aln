@@ -284,7 +284,7 @@
        "  leaq .Lfuzz_targets(%rip), %r10\n  leaq (%r10,%rax,4), %r10\n  movslq (%r10), %rax\n  addq %r10, %rax\n"
        "  movq %rdx, %rdi\n  movq %rcx, %rsi\n  movq %r8, %rdx\n  movq %r9, %rcx\n  jmp *%rax\n"))
 
-;; Keep the 64 KiB, 128-aligned slab from the original driver, followed by the shared workspace.
+;; Keep the 64 KiB, 128-aligned slab, followed by the shared workspace.
 ;; The companion symbol is the SHA-256 prefix of the exact six-i64 argument and i64 result signature.
 (def- boundary-source ((a64 bool) (n i64)) -> str
   (cat ".text\n" (if a64 (a64-boundary n) (x64-boundary n))
@@ -349,18 +349,18 @@
     (write-file asm (boundary-source nil n))
     (if (not (fx= (compile-driver root "x86-64-linux" fpath drv) 0)) 1
       (progn
-        ;; Compile each independent kernel with the original floating-point flags before the shared link.
+        ;; Compile each independent kernel with the fused floating-point flags before the shared link.
         (pool-check
           (lambda ((cf str)) -> SubJob
             (job cf (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off" "-c" cf "-o" (cat cf ".o")) nil))
           (lambda ((cf str) (r Out)) -> i64
-            (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] fuzz x64 C11 compile: " (at r 2))))) (fuzzgen-c11 gen))
+            (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] fuzz x64 C11 compile (" cf "): " (at r 2))))) (fuzzgen-c11 gen))
         (let ((r (sh/exec-cmd
                    (append (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off" asm drv)
                            (append (map-l (lambda ((cf str)) -> str (cat cf ".o")) (fuzzgen-c11 gen)) (list "-o" exe))) "")))
         (if (fx= (at r 0) 0)
           (run-native "fuzz-x64-c11" (list exe) (fuzzgen-wf gen))
-          (progn (print-err (cat "[FAIL] fuzz x64 C11 compile: " (at r 2))) 1)))))))
+          (progn (print-err (cat "[FAIL] fuzz x64 C11 link: " (at r 2))) 1)))))))
 
 ;; Link the direct AArch64 objects with Alien's freestanding linker and run the same driver under QEMU.
 (def- check-a64 ((root str) (tdir str) (fpath str) (cc str) (qemu str) (n i64) (gen FuzzGen)) -> i64 (!io !fs !fs-ro !exec)
@@ -408,29 +408,33 @@
          ;; 1. x86-64 C11 0-ULP check (fused, only on x86_64 with FMA + clang)
          (ran-c11 (and has-cc has-fma))
          (r-c11 (if ran-c11
-                  (if (check-event-abi root (or cc "") nil)
-                    (check-c11 root tdir fpath (or cc "") n gen)
-                    1)
+                  (let ((r (xa-try (lambda () (if (check-event-abi root (or cc "") nil)
+                                                  (check-c11 root tdir fpath (or cc "") n gen) 1)))))
+                    (if (eq (at r 0) 'ok) (at r 1)
+                      (progn (print-err (cat "[FAIL] fuzz x64 C11 lane: " (str (at r 1)))) 1)))
                   (progn (print "[SKIP] fuzz_ir_test (x64-c11): clang or x86_64 FMA unavailable") 0)))
          ;; 2. Direct AArch64 NEON (`qemu-aarch64`) 0-ULP check (fused)
          (qemu (find-qemu))
          (ran-a64 (and has-cc (not (null qemu))))
          (r-a64 (if ran-a64
-                  (if (check-event-abi root (or cc "") (list "--target=aarch64-linux-gnu"))
-                    (check-a64 root tdir fpath (or cc "") (or qemu "") n gen)
-                    1)
+                  (let ((r (xa-try (lambda () (if (check-event-abi root (or cc "") (list "--target=aarch64-linux-gnu"))
+                                                  (check-a64 root tdir fpath (or cc "") (or qemu "") n gen) 1)))))
+                    (if (eq (at r 0) 'ok) (at r 1)
+                      (progn (print-err (cat "[FAIL] fuzz a64 lane: " (str (at r 1)))) 1)))
                   (progn (print "[SKIP] fuzz_ir_test (a64): clang or qemu-aarch64 not found") 0)))
          ;; 3. Direct `wasm32` SIMD128 (`node`) 0-ULP check (unfused, runs even without clang!)
          (node (sh/which "node"))
          (ran-wasm (and (not (null node)) (not (equal node ""))))
          (r-wasm (if (not ran-wasm)
                    (progn (print "[SKIP] fuzz_ir_test (wasm32): node not found") 0)
-                   (let* ((js (sh/path-join tdir "run_fz.js"))
-                          (_ (write-file js (fuzz-js-drv n)))
-                          (rw (sh/exec-cmd (list node js tdir) "")))
-                     (if (not (fx= (at rw 0) 0))
-                       (progn (print-err (cat "[FAIL] fuzz wasm32:\n" (at rw 2))) 1)
-                       (cmp-lines "fuzz-wasm32" (s/split-lines (s/trim (at rw 1))) (fuzzgen-wu gen) 0)))))
+                   (let ((r (xa-try (lambda () (let* ((js (sh/path-join tdir "run_fz.js"))
+                                                       (_ (write-file js (fuzz-js-drv n)))
+                                                       (rw (sh/exec-cmd (list node js tdir) "")))
+                                                  (if (not (fx= (at rw 0) 0))
+                                                    (progn (print-err (cat "[FAIL] fuzz wasm32:\n" (at rw 2))) 1)
+                                                    (cmp-lines "fuzz-wasm32" (s/split-lines (s/trim (at rw 1))) (fuzzgen-wu gen) 0)))))))
+                     (if (eq (at r 0) 'ok) (at r 1)
+                       (progn (print-err (cat "[FAIL] fuzz wasm32 lane: " (str (at r 1)))) 1)))))
          (rc (if (and (fx= r-c11 0) (fx= r-a64 0) (fx= r-wasm 0)) 0 1))
          (summary (cat "[OK] fuzz_ir_test: 24 randomized kernels (SFor/IMask/IClamp + adversarial + split 13+19) audited & 0-ULP on:"
                        " eval"

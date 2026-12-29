@@ -88,7 +88,7 @@
         (vec "adsp_au_buffer_list" "" 16
              (list (vec "num_buffers" 0 "unsigned int") (vec "buffers" 8 "struct adsp_au_buffer *")))))
 
-;; A copied header still resolves its relative includes against the original directory.
+;; C11 include path for the portable AUv3 header, so its quoted includes resolve from the checkout.
 (def- portable-flags ((root str)) -> (list str)
   (list "-std=c11" "-iquote" (sh/path-join root "ext/audio_rt/apple")))
 
@@ -236,7 +236,7 @@
                "(num_channels u32) (padding u32) (data_byte_size u32)" "adspaubuffer_OFF_data_byte_size expected 4, got 8")
           (vec "missing event reserved field" " (reserved u8)" "" "missing C macro adspauevent_OFF_reserved"))))
 
-;; Rebuild one source mutant per iteration in the private test directory.
+;; Build each source mutant in its own private folder, then compile, audit, link and run them in bounded pools.
 (def- kill-mutants ((root str) (dir str) (cc str) (target str) (source str) (driver str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((rows (mutations))
         (folder (lambda ((m (vec str))) -> str (sh/path-join dir (cat "mutant-" (at m 0)))))

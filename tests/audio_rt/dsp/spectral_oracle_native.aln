@@ -118,13 +118,35 @@
   ;; Flags of the C11 parity legs, whose objects link with the freestanding x86-64 driver like the ELF emitter's.
   (def parity-flags () -> (list str)
     (list "-std=c11" "-O2" "-ffreestanding" "-fno-stack-protector" "-fno-fast-math" "-ffp-contract=off" "-fno-math-errno"))
+  ;; First bytes of bs starting at i, as booleans pair-wise equal to ws.
+  (def- bytes-eq-p ((bs str) (i i64) (ws (list i64))) -> bool
+    (or (null ws) (and (fx< i (len bs)) (fx= (byte bs i) (car ws)) (bytes-eq-p bs (fx+ i 1) (cdr ws)))))
+  ;; True when bs opens with a complete ELF64 header (magic plus the full fixed-size header).
+  (def- elf-p ((bs str)) -> bool
+    (and (fx>= (len bs) 64) (bytes-eq-p bs 0 (list 127 69 76 70))))
+  ;; True when bs opens with a complete Mach-O or fat header.
+  (def- macho-p ((bs str)) -> bool
+    (and (fx>= (len bs) 32)
+         (or (bytes-eq-p bs 0 (list 254 237 250 206)) (bytes-eq-p bs 0 (list 206 250 237 254))
+             (bytes-eq-p bs 0 (list 254 237 250 207)) (bytes-eq-p bs 0 (list 207 250 237 254))
+             (bytes-eq-p bs 0 (list 202 254 186 190)))))
+  ;; True when bs opens with a known COFF machine and the full 20-byte header.
+  (def- coff-p ((bs str)) -> bool
+    (and (fx>= (len bs) 20)
+         (or (bytes-eq-p bs 0 (list 100 134)) (bytes-eq-p bs 0 (list 76 1))
+             (bytes-eq-p bs 0 (list 100 170)) (bytes-eq-p bs 0 (list 192 1))
+             (bytes-eq-p bs 0 (list 196 1)))))
+  ;; True when obj is a complete ELF, Mach-O or COFF relocatable object, not a truncated stub.
+  (def- obj-valid? ((obj str)) -> bool (!fs-ro)
+    (and (sh/file-p obj)
+         (let ((bs (read-file obj))) (or (elf-p bs) (macho-p bs) (coff-p bs)))))
   ;; Write the production C11 output of `p` into `dir` and return `(object . compile command)`. The object is named by the
   ;; hash of the compiler, flags and source, so an object that exists was built from exactly these inputs.
-  (def- c11-build ((dir str) (cc str) (flags (list str)) (p sc/Program)) -> (pair str (list str)) !fs
+  (def- c11-build ((dir str) (cc str) (flags (list str)) (p sc/Program)) -> (pair str (list str)) (!fs !fs-ro)
     (let* ((source (bytes-ok (c11/emit-c11 p)))
            (cmd (append (list cc) flags (if (ir/kernel-fused (sc/program-kernel p)) (list "-mfma") nil)))
            (stem (sh/path-join dir (cat "c11-" (cr/sha256-hex (cat (format-sexp cmd) source))))) (src (cat stem ".c")) (obj (cat stem ".o")))
-      (if (and (sh/file-p obj) (fx> (or (sh/file-size obj) 0) 0)) nil (write-file src source))
+      (if (and (obj-valid? obj) (sh/file-p src)) nil (write-file src source))
       (cons obj (append cmd (list "-x" "c" "-c" src "-o" obj)))))
   ;; Fail with the compiler's diagnostics on a nonzero exit.
   (def- c11-ok ((rc i64) (diag str)) -> i64
@@ -132,18 +154,20 @@
   ;; Object of the emitted C11 of `p`, compiled unless this suite already built it in `dir`.
   (def c11-object ((dir str) (cc str) (flags (list str)) (p sc/Program)) -> str (!fs !fs-ro !exec)
     (let* ((job (c11-build dir cc flags p)) (obj (car job)))
-      (if (and (sh/file-p obj) (fx> (or (sh/file-size obj) 0) 0)) nil
+      (if (obj-valid? obj) nil
         (let ((r (sh/exec-cmd (cdr job) ""))) (c11-ok (at r 0) (at r 2))))
       obj))
   ;; A pooled C11 compile and its outcome, as handed to sh/run-parallel.
   (type C11Job (tuple str (list str) (? (list (pair str str))) (? str) (? i64)))
   (type C11Result (tuple str i64 str str i64))
-  ;; Pool specs for the distinct C11 objects of `ps`.
-  (def- c11-specs ((dir str) (cc str) (flags (list str)) (ps (list sc/Program)) (seen (list str)) (acc (list C11Job))) -> (list C11Job) !fs
+  ;; Pool specs for the distinct C11 objects of `ps` that are not already valid in `dir`.
+  (def- c11-specs ((dir str) (cc str) (flags (list str)) (ps (list sc/Program)) (seen (list str)) (acc (list C11Job))) -> (list C11Job) (!fs !fs-ro)
     (if (null ps) (reverse acc)
       (let ((job (c11-build dir cc flags (car ps))))
         (if (null (member (car job) seen))
-          (c11-specs dir cc flags (cdr ps) (cons (car job) seen) (cons (vec (car job) (cdr job) nil nil nil) acc))
+          (if (obj-valid? (car job))
+            (c11-specs dir cc flags (cdr ps) (cons (car job) seen) acc)
+            (c11-specs dir cc flags (cdr ps) (cons (car job) seen) (cons (vec (car job) (cdr job) nil nil nil) acc)))
           (c11-specs dir cc flags (cdr ps) seen acc)))))
   ;; Check every pooled compile, stopping at the first failure in submission order.
   (def- check-c11 ((rs (list C11Result))) -> i64
