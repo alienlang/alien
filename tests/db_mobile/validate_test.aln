@@ -38,6 +38,12 @@
                            (loop loop (cdr rs) (cons test acc))))))))
       (go go rows nil))))
 
+;; Error code of a result, or 0 on success.
+(def- (err-code a) ((r (res/Result a v/ValErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (v/val-err-code e))))
+
+;; True iff a result has exactly the computed code, where 0 is success. Use err= for a literal error code.
+(def- (code= a) ((r (res/Result a v/ValErr)) (code i64)) -> bool (fx= (err-code r) code))
+
 ;; True iff a result succeeded with exactly the expected value.
 (def- (ok= a e) ((r (res/Result a e)) (want a)) -> bool (match r ((res/Ok x) (equal x want)) ((res/Err _) nil)))
 
@@ -97,7 +103,11 @@
          (v/bridge-db-name-valid-p n64) (not (v/bridge-db-name-valid-p n65)) (v/ident-valid-p n64)
          (not (v/ident-valid-p n65)) (not (v/ident-valid-p "")) (ok= (v/encode-db-name "Foo_Bar-9") "+foo_+bar-9")
          (ok-with (v/encode-db-name "db") a (ok-with (v/encode-db-name "DB") b (not (equal a b))))
-         (ok-with (v/encode-db-name n120) s (fx= (len s) 240)) (err= (v/encode-db-name "bad/name") 1))))
+         (ok-with (v/encode-db-name n120) s (fx= (len s) 240))
+         (ok= (v/encode-db-name (cat (rep-byte 97 118) "Zb")) (cat (rep-byte 97 118) "+zb"))
+         ;; the only capital is the last byte, also of a one-byte name
+         (ok= (v/encode-db-name "abcZ") "abc+z") (ok= (v/encode-db-name "Z") "+z")
+         (err= (v/encode-db-name "bad/name") 1))))
 
 ;; Pin the error code and require nonempty diagnostic text.
 (def- error-entry-p ((err v/ValErr) (code i64)) -> bool
@@ -130,6 +140,10 @@
 ;; Generate distinct tables in descending id order.
 (def- many-tables ((id i64) (n i64) (build (fn (i64) v/MobileTable)) (acc (list v/MobileTable))) -> (list v/MobileTable)
   (if (fx<= n 0) acc (many-tables (fx+ id 1) (fx- n 1) build (cons (build id) acc))))
+
+;; Local tables t_1 to t_n in descending id order.
+(def- local-tables ((n i64)) -> (list v/MobileTable)
+  (many-tables 1 n (lambda (id) (bare-table id (cat "t_" (str id)) 0)) nil))
 
 ;; Build n column definitions (id + c_2..c_n).
 (def- mk-cols ((i i64) (n i64) (acc (list dbt/ColDef))) -> (list dbt/ColDef)
@@ -211,9 +225,11 @@
            ((bare-table 1 "ok64" 64) :ok))
          (check-cases :result v/validate-schema
            ((list t-wrap-st) 22) ((list (bare-table 1 "a" 40) (bare-table 2 "b" 25)) 22)
+           ((list (bare-table 1 "a" 30) (bare-table 2 "b" 30) (bare-table 3 "c" 5)) 22)
+           ((list (bare-table 1 "a" 30) (bare-table 2 "b" 30) (bare-table 3 "c" 4)) :ok)
            ((list (bare-table 7 "a" 0) (bare-table 7 "b" 0)) 4)
            ((list (bare-table 7 "a" 0) (bare-table 8 "a" 0)) 5)
-           ((many-tables 1 257 (lambda (id) (bare-table id (cat "t_" (str id)) 0)) nil) 3)))))
+           ((local-tables 257) 3)))))
 
 ;; Group 5: row validation, -0.0 -> +0.0 canonicalization, and exact binary row size.
 (def- g-row-valid () -> bool
@@ -316,12 +332,18 @@
          (t-min (fp-tbl 10 2 'i64 nil (v/col-limit-int-range (dbt/DB-I61-MIN) -5) nil))
          (raw-min (res/result-unwrap-or (v/replicated-schema-bytes (list t-min)) ""))
          (raw-2 (res/result-unwrap-or (v/replicated-schema-bytes (list s2 s1)) ""))
-         ;; Both directions at 256 tables stress the Wasm sort-by-id path.
-         (ms-desc (many-tables 1 256 (lambda (id) (sync-tbl id (cat "s_" (str id)) (v/SyncCell) 'cell "id" 32)) nil))
+         ;; The same 256 synced tables in descending, ascending, alternating low and high, and scattered id order.
+         (synced (lambda ((id i64)) -> v/MobileTable (sync-tbl id (cat "s_" (str id)) (v/SyncCell) 'cell "id" 32)))
+         (ms-desc (many-tables 1 256 synced nil))
+         (ms-alt (many-tables 0 256 (lambda (i) (let ((h (fxshr i 1)))
+                                                  (synced (if (fx= (fxand i 1) 0) (fx- 128 h) (fx+ 129 h))))) nil))
+         (ms-scat (many-tables 1 256 (lambda (i) (synced (fxmod (fx* i 97) 257))) nil))
          (ms-asc (reverse ms-desc))
          (fp-256-desc (res/result-unwrap-or (v/schema-fingerprint ms-desc) "")) (fp-256-asc (res/result-unwrap-or (v/schema-fingerprint ms-asc) "")))
     (and (all-of (list fp-base k-i64 k-f64 k-bool k-str k-byt k-i64-r0 k-str-0 fp-addcol fp-256-desc fp-256-asc)
-           (lambda (row) (fx= (len row) 32))) (equal fp-256-desc fp-256-asc)
+           (lambda (row) (fx= (len row) 32)))
+         (all-of (list ms-desc ms-alt ms-scat)
+           (lambda (row) (equal fp-256-asc (res/result-unwrap-or (v/schema-fingerprint row) ""))))
          (all-of (list (list s2 s1) (list s1 s2 loc) (list s1-locidx s2))
            (lambda (row) (equal fp-base (res/result-unwrap-or (v/schema-fingerprint row) ""))))
          (all-of (list s1-pk2 s1-row s1-lim)
@@ -380,9 +402,408 @@
          (ok= (v/validate-table (mk-lim-t 'bytes (v/col-limit-bytes 8))) 0)
          (err= (v/validate-table (mk-lim-t 'bytes (v/make-collimit t 8 t 0 1))) 15))))
 
+;; Reference alphabet for database names and identifiers.
+(def- name-alphabet () -> str "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+;; True iff byte b occurs in s[i..].
+(def- byte-in-p ((b i64) (s str) (i i64)) -> bool
+  (and (fx< i (len s)) (or (fx= b (at s i)) (byte-in-p b s (fx+ i 1)))))
+
+;; True iff every byte b..255 is accepted at the start, middle, and end of a name exactly when it is in the alphabet,
+;; and encode-db-name maps it to itself, or to `+` and its lowercase letter.
+(def- name-bytes-exact-p ((b i64)) -> bool
+  (or (fx> b 255)
+      (let* ((c (bytes-byte b)) (ok (byte-in-p b (name-alphabet) 0)) (mid (cat "a" (cat c "b"))) (end (cat "ab" c))
+             (enc (if (and (fx>= b 65) (fx<= b 90)) (cat "+" (bytes-byte (fx+ b 32))) c)))
+        (and (all-of (list c (cat c "ab") mid end) (lambda ((name str)) (equal ok (v/ident-valid-p name))))
+             (equal ok (v/db-name-valid-p end))
+             (if ok
+               (and (ok= (v/encode-db-name mid) (cat "a" (cat enc "b"))) (ok= (v/encode-db-name end) (cat "ab" enc)))
+               (code= (v/encode-db-name mid) 1))
+             (name-bytes-exact-p (fx+ b 1))))))
+
+;; Prepend a non-null i64 column for each name to acc, keeping the order of names.
+(def- i64-cols ((names (list str)) (acc (list dbt/ColDef))) -> (list dbt/ColDef)
+  (if (null names) (reverse acc) (i64-cols (cdr names) (cons (col (car names) 'i64 nil) acc))))
+
+;; True iff validating a local table of i64 columns with the given names and ids gives exactly code (0 is valid).
+(def- cols-err= ((names (list str)) (ids (vec i64)) (code i64)) -> bool
+  (code= (v/validate-table (plain-local "t" (i64-cols names nil) ids (vec-make (len names) (no-limit)))) code))
+
+;; Group 11: exact name bytes; duplicate column names (adjacent, distant, and after a filter collision); a column or
+;; table id equal to the largest, the first, or an inner earlier id.
+(def- g-dups () -> bool
+  (and (name-bytes-exact-p 0)
+       ;; Distinct names with equal length, middle, and last bytes; then duplicates that are adjacent, distant, and
+       ;; after a filter collision:
+       (all-of (list (cons (list "id" "xab" "yab" "zab" "ab" "b") 0) (cons (list "id" "xab" "xab") 10)
+                     (cons (list "id" "a" "b" "c" "d" "id") 10) (cons (list "id" "xab" "yab" "xab") 10)
+                     ;; ab and ba have equal byte sums: they are distinct, but a second ab after both is a duplicate
+                     (cons (list "id" "ab" "ba") 0) (cons (list "id" "ab" "ba" "ab") 10)
+                     (cons (list "id" "ab" "ba" "ba") 10))
+         (lambda (row) (let ((n (len (car row)))) (cols-err= (car row) (mk-cids 0 n (vec-make n 1)) (cdr row)))))
+       ;; Distinct ids out of order; then an id equal to the largest, the first, and an inner one:
+       (all-of (list (cons (vec 9 7 5 3) 0) (cons (vec 5 9 1 7) 0) (cons (vec 5 9 1 9) 11) (cons (vec 5 9 1 5) 11)
+                     (cons (vec 5 9 1 1) 11))
+         (lambda (row) (cols-err= (list "id" "a" "b" "c") (car row) (cdr row))))
+       (all-of (list (vec 3 9 3 4) (vec 9 3 9 4) (vec 9 3 5 0))
+         (lambda (row)
+           (code= (v/validate-schema (list (bare-table (at row 0) "a" 0) (bare-table (at row 1) "b" 0)
+                                          (bare-table (at row 2) "c" 0))) (at row 3))))))
+
+;; Table with id plus one text column of max-bytes mb and one index on it.
+(def- wide-tbl ((g v/SyncGran) (mode sym) (mb i64) (unique bool)) -> v/MobileTable
+  (let ((d (dbt/make-indexdef "ix" "body" nil)))
+    (v/make-mobiletable (dbt/make-tableschema 1 "t" 1 "id" (list (id-col) (col "body" 'text t)) (list d) mode)
+      (vec 1 2) (vec (no-limit) (v/col-limit-bytes mb)) g (list (v/make-mobileindex d unique 1)) 0)))
+
+;; Local table: id:i64, then a:ty, b:real, c:bytes, with the given limits.
+(def- row-tbl ((ty sym) (limits (vec v/ColLimit))) -> v/MobileTable
+  (plain-local "t" (list (id-col) (col "a" ty t) (col "b" 'real t) (col "c" 'bytes t)) (vec 1 2 3 4) limits))
+
+;; Four absent column limits.
+(def- no-limits () -> (vec v/ColLimit) (vec-make 4 (no-limit)))
+
+;; Group 12: exact worst-case width at the 1 MiB cap, and an index error reported before a too wide row.
+(def- g-width () -> bool
+  ;; 1048576 - 14 - 24 - 9 - 5, and - 16 more for the cell register
+  (let ((row-max 1048524) (cell-max 1048508) (hi (v/make-collimit nil 1152921504606846975 nil 0 0)))
+    (and (ok= (v/table-worst-row-bytes (wide-tbl (v/SyncRow) 'row row-max nil)) 1048576)
+         (ok= (v/table-worst-row-bytes (wide-tbl (v/SyncCell) 'cell cell-max nil)) 1048576)
+         (code= (v/table-worst-row-bytes (wide-tbl (v/SyncRow) 'row (fx+ row-max 1) nil)) 18)
+         (code= (v/validate-table (wide-tbl (v/SyncRow) 'row (fx+ row-max 1) nil)) 18)
+         (code= (v/validate-table (wide-tbl (v/SyncCell) 'cell (fx+ cell-max 1) nil)) 18)
+         ;; an index error outranks a too wide row
+         (code= (v/validate-table (wide-tbl (v/SyncRow) 'row (fx+ row-max 1) t)) 19)
+         ;; a local table has no worst case, even with a huge max-bytes value whose flag is off
+         (ok= (v/table-worst-row-bytes (wide-tbl (v/SyncLocal) 'local 1048576 nil)) 0)
+         (ok= (v/table-worst-row-bytes (row-tbl 'str (vec (no-limit) hi (no-limit) hi))) 0))))
+
+;; Validate row (7, a, b, c) under row-tbl ty without limits.
+(def- check-abc ((ty sym) (a dbt/DbVal) (b dbt/DbVal) (c dbt/DbVal)) -> (res/Result dbt/DbRow v/ValErr)
+  (v/validate-row-checked (row-tbl ty (no-limits)) 0 (dbt/make-dbrow 7 (vec (dbt/DbInt 7) a b c))))
+
+;; True iff value i of row is a real whose high IEEE word is hi.
+(def- hi-is ((row dbt/DbRow) (i i64) (hi i64)) -> bool
+  (match (vec-ref (dbt/dbrow-vals row) i) ((dbt/DbReal x) (fx= (f64-hi32 x) hi)) (_ nil)))
+
+;; Group 13: value kinds against every type name, -0.0 in any column, exact row cap, and an unchanged input row.
+(def- g-row-exact () -> bool
+  (let* ((neg0 (dbt/DbReal -0.0)) (none (dbt/DbNull)) (one (dbt/DbReal 1.0))
+         (neg (dbt/make-dbrow 7 (vec (dbt/DbInt 7) neg0 neg0 (dbt/DbBytes "k"))))
+         ;; 14 header + 9 id + 9 a + 9 b + 5 + n = 1048576
+         (fit (dbt/DbBytes (rep-byte 200 1048530))) (over (dbt/DbBytes (rep-byte 200 1048531))))
+    (and ;; each value kind fits exactly the type names of its own kind (4 is bytes); json (9) is unsupported
+         (all-of (list (cons 'i64 0) (cons 'int 0) (cons 'f64 1) (cons 'real 1) (cons 'bool 2) (cons 'str 3)
+                       (cons 'text 3) (cons 'bytes 4) (cons 'json 9))
+           (lambda (row)
+             (all-of (list (cons (dbt/DbInt 1) 0) (cons (dbt/DbReal 1.5) 1) (cons (dbt/DbBool t) 2)
+                           (cons (dbt/DbText "x") 3) (cons (dbt/DbBytes "x") 4))
+               (lambda (val)
+                 (code= (check-abc (car row) (car val) none none)
+                       (cond ((fx= (cdr row) 9) 13) ((fx= (cdr row) (cdr val)) 0) (t 26)))))))
+         (code= (check-abc 'json none none none) 13)
+         ;; every -0.0 becomes +0.0, the other values stay, and the caller's row keeps its -0.0
+         (ok-with (v/validate-row-checked (row-tbl 'f64 (no-limits)) 0 neg) r
+           (and (hi-is r 1 0) (hi-is r 2 0) (fx= (dbt/dbrow-pk r) 7)
+                (equal (vec-ref (dbt/dbrow-vals r) 0) (dbt/DbInt 7))
+                (equal (vec-ref (dbt/dbrow-vals r) 3) (dbt/DbBytes "k"))))
+         (hi-is neg 1 2147483648) (hi-is neg 2 2147483648)
+         (all-of (list one neg0)
+           (lambda (x) (and (code= (check-abc 'f64 x x fit) 0) (code= (check-abc 'f64 x x over) 27))))
+         ;; an error after a -0.0 is still reported
+         (code= (check-abc 'f64 neg0 (dbt/DbText "x") none) 26))))
+
+;; Reference encoding of one column, one field at a time (hi is never negative).
+(def- ref-col! ((sb !strbuf) (cid i64) (kind i64) (nul i64) (hb i64) (mb i64) (hr i64) (lo i64) (hi i64)) -> !strbuf
+  (let* (((a !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u32! sb cid) kind) nul))
+         ((b !strbuf) (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte! a hb) mb) hr))
+         ((c !strbuf) (strbuf-push-u32! (strbuf-push-u32! b (fxand lo 4294967295)) (if (fx< lo 0) 4294967295 0))))
+    (strbuf-push-u32! (strbuf-push-u32! c hi) 0)))
+
+;; Synced table tid with one column of each kind and boundary limits.
+(def- kinds-tbl ((tid i64)) -> v/MobileTable
+  (v/make-mobiletable
+    (dbt/make-tableschema tid (cat "t" (str tid)) 1 "id"
+      (list (col "id" 'int nil) (col "n" 'i64 t) (col "r" 'real t) (col "b" 'bool nil) (col "s" 'text t)
+            (col "y" 'bytes nil)) nil 'row) (vec 2147483647 2 3 4 5 6)
+    (vec (no-limit) (v/col-limit-int-range -7 9) (no-limit) (no-limit) (v/col-limit-bytes 1048000)
+         (v/col-limit-bytes 0)) (v/SyncRow) nil 0))
+
+;; Reference encoding of kinds-tbl tid.
+(def- ref-kinds! ((sb !strbuf) (tid i64)) -> !strbuf
+  (let* (((g !strbuf) (strbuf-push-byte! (strbuf-push-u32! sb tid) 2))
+         ((h !strbuf) (strbuf-push-u32! (strbuf-push-u32! g 2147483647) 6))
+         ((c1 !strbuf) (ref-col! h 2147483647 1 0 0 0 0 0 0)) ((c2 !strbuf) (ref-col! c1 2 1 1 0 0 1 -7 9))
+         ((c3 !strbuf) (ref-col! c2 3 2 1 0 0 0 0 0)) ((c4 !strbuf) (ref-col! c3 4 3 0 0 0 0 0 0))
+         ((c5 !strbuf) (ref-col! c4 5 4 1 1 1048000 0 0 0)))
+    (ref-col! c5 6 5 0 1 0 0 0 0)))
+
+;; Reference header of the replicated bytes of n synced tables.
+(def- ref-header! ((n i64)) -> !strbuf (strbuf-push-u32! (strbuf-push-str! (strbuf-new 64) "ADMSCH01") n))
+
+;; Reference encoding of kinds-tbl for the ids i..n except the multiples of 5.
+(def- ref-many! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (cond ((fx> i n) sb)
+        ((fx= (fxmod i 5) 0) (ref-many! sb (fx+ i 1) n))
+        (t (ref-many! (ref-kinds! sb i) (fx+ i 1) n))))
+
+;; True iff tables 1..n in the order step, 2*step, ... modulo n+1 (coprime to step) encode as the reference, where
+;; every fifth id is a local table.
+(def- rep-many-ok-p ((n i64) (step i64)) -> bool
+  (let ((tables (many-tables 1 n (lambda (i) (let ((id (fxmod (fx* i step) (fx+ n 1))))
+                                              (if (fx= (fxmod id 5) 0) (bare-table id (cat "t" (str id)) 0)
+                                                (kinds-tbl id)))) nil)))
+    (ok= (v/replicated-schema-bytes tables) (strbuf-to-str (ref-many! (ref-header! (fx- n (fx/ n 5))) 1 n)))))
+
+;; Group 14: replicated bytes equal the field-by-field reference for every order of three synced tables and a local
+;; one, and for table counts around multiples of 16 in ascending, descending, and scattered order.
+(def- g-rep-bytes () -> bool
+  (let* ((a (kinds-tbl 3)) (b (kinds-tbl 8)) (c (kinds-tbl 2147483647)) (l (bare-table 5 "loc" 0))
+         (want (strbuf-to-str (ref-kinds! (ref-kinds! (ref-kinds! (ref-header! 3) 3) 8) 2147483647))))
+    (and (all-of (list (list a b c) (list a c b) (list b a c) (list b c a) (list c a b) (list c b a) (list l a b c)
+                       (list c l a b) (list b a l c) (list b c a l))
+           (lambda (row) (ok= (v/replicated-schema-bytes row) want)))
+         (all-of (list 1 2 15 16 17 31 32 33 48 65)
+           (lambda ((n i64)) (all-of (list 1 n (if (fx= (fxmod (fx+ n 1) 7) 0) 5 7))
+                               (lambda ((step i64)) (rep-many-ok-p n step)))))
+         ;; 14 header + 24 sync + 9 id + 9 n + 9 r + 2 b + (5 + 1048000) s + 5 y
+         (ok= (v/table-worst-row-bytes a) 1048077)
+         (ok= (v/replicated-schema-bytes (list l)) (strbuf-to-str (ref-header! 0))))))
+
+;; True iff (id, a:ta) may migrate to (id, a:tb, n:str).
+(def- mig-type-ok-p ((ta sym) (tb sym)) -> bool
+  (v/mig-cols-extend-ok-p (list (id-col) (col "a" ta t)) (list (id-col) (col "a" tb t) (col "n" 'str t))
+                          (v/col-limit-bytes 8)))
+
+;; True iff extending the columns (id, a) by n of type ty and limit lim is accepted exactly when want, both for the
+;; column lists and for whole tables.
+(def- mig-add= ((ty sym) (nullable bool) (lim v/ColLimit) (want bool)) -> bool
+  (let* ((old (list (id-col) (col "a" 'i64 nil))) (new (append old (list (col "n" ty nullable)))))
+    (and (equal (v/mig-cols-extend-ok-p old new lim) want)
+         (equal (v/mig-table-ok-p (plain-local "t" old (vec 1 2) (vec (no-limit) (no-limit)))
+                                  (plain-local "t" new (vec 1 2 3) (vec (no-limit) (no-limit) lim)) 1) want))))
+
+;; Group 15: max-bytes boundaries, migration column types and limits, and table equality on invalid tables.
+(def- g-limits-mig () -> bool
+  (let* ((none (no-limit)) (cap (v/col-limit-bytes 4)) (ok (row-tbl 'str (no-limits))) (bad (row-tbl 'json (no-limits)))
+         ;; equal to ok in every compared field, but its schema sync-mode does not match its granularity
+         (odd (plain-table "t" (dbt/tableschema-cols (v/mobiletable-schema ok)) 'row (vec 1 2 3 4) (no-limits)
+                           (v/SyncLocal))))
+    (and ;; max-bytes on the text and on the bytes column: exact fit and one byte over
+         (all-of (list (vec none cap none none) (vec none none none cap))
+           (lambda (limits)
+             (all-of (list (cons "aaaa" 0) (cons "aaaaa" 27))
+               (lambda (row)
+                 (code= (v/validate-row-checked (row-tbl 'text limits) 0
+                         (dbt/make-dbrow 7 (vec (dbt/DbInt 7) (dbt/DbText (car row)) (dbt/DbNull)
+                                                (dbt/DbBytes (car row))))) (cdr row))))))
+         ;; type names of one kind are equal, others and unsupported ones are not
+         (all-of (list (cons 'i64 'i64) (cons 'i64 'int) (cons 'real 'f64) (cons 'text 'str) (cons 'bytes 'bytes))
+           (lambda (row) (mig-type-ok-p (car row) (cdr row))))
+         (all-of (list (cons 'i64 'f64) (cons 'str 'bytes) (cons 'bool 'json) (cons 'json 'json))
+           (lambda (row) (not (mig-type-ok-p (car row) (cdr row)))))
+         ;; the same added column is accepted when nullable and refused when not
+         (mig-add= 'i64 t none t) (mig-add= 'i64 nil none nil) (mig-add= 'str t cap t) (mig-add= 'str nil cap nil)
+         ;; one added column is the limit
+         (not (v/mig-cols-extend-ok-p (list (id-col)) (list (id-col) (col "n" 'i64 t) (col "m" 'i64 t)) none))
+         ;; an added str column needs max-bytes, an i64 column does not, and json is never allowed
+         (v/mig-col-limit-ok-p (col "s" 'str t) cap) (v/mig-col-limit-ok-p (col "s" 'i64 t) none)
+         (not (v/mig-col-limit-ok-p (col "s" 'str t) none)) (not (v/mig-col-limit-ok-p (col "s" 'json t) cap))
+         ;; equal tables must both be valid
+         (v/mt-exact-eq-p ok ok)
+         (all-of (list (cons bad bad) (cons ok bad) (cons bad ok) (cons ok odd) (cons odd ok))
+           (lambda (row) (not (v/mt-exact-eq-p (car row) (cdr row))))))))
+
+;; First nonzero code in codes, or 0.
+(def- first-code ((codes (list i64))) -> i64
+  (cond ((null codes) 0) ((fx= (car codes) 0) (first-code (cdr codes))) (t (car codes))))
+
+;; Error code of a cell-synced table (id, a, and the given third column, with column ids 1, 2, and cid).
+(def- third-col-code ((c dbt/ColDef) (cid i64) (lim v/ColLimit) (pk str)) -> i64
+  (err-code (v/validate-table
+              (v/make-mobiletable (dbt/make-tableschema 1 "t" 1 pk (list (id-col) (col "a" 'i64 nil) c) nil 'cell)
+                (vec 1 2 cid) (vec (no-limit) (no-limit) lim) (v/SyncCell) nil 0))))
+
+;; True iff a nullable third column reports the first of codes, or of codes and then 16 when it is itself the primary
+;; key or the primary key names no column.
+(def- col-code-ok-p ((nm str) (cid i64) (ast str) (ty sym) (lim v/ColLimit) (codes (list i64))) -> bool
+  (let ((c (dbt/make-coldef nm ty t ast)))
+    (and (fx= (third-col-code c cid lim "id") (first-code codes))
+         (all-of (list nm "none")
+           (lambda ((pk str)) (fx= (third-col-code c cid lim pk) (first-code (append codes (list 16)))))))))
+
+;; Group 16: a column with any combination of faults reports the first one in the order name (2 or 10), id (12 or 11),
+;; check-ast (14), type (13), limit (15, then 17), primary key (16). A duplicate of an invalid name or id cannot
+;; occur, because the earlier column fails first.
+(def- g-col-order () -> bool
+  (let ((none (no-limit)) (range (v/col-limit-int-range 0 1)) (bytes (v/col-limit-bytes 8)))
+    (and ;; a duplicate name (10) hides an id out of range (12), which hides a CHECK and an unsupported type
+         (fx= (third-col-code (col "a" 'i64 nil) 0 none "id") 10)
+         (fx= (third-col-code (dbt/make-coldef "a" 'json nil "x") 0 none "id") 10)
+         (fx= (third-col-code (dbt/make-coldef "c" 'json nil "x") 0 none "id") 12)
+         ;; all 240 combinations, each with three choices of the primary key
+         (all-of (list (cons "c" 0) (cons "c/d" 2) (cons "a" 10))
+           (lambda ((nm (pair str i64)))
+             (all-of (list (cons 3 0) (cons 0 12) (cons 2147483648 12) (cons 1 11) (cons 2 11))
+               (lambda ((id (pair i64 i64)))
+                 (all-of (list (cons "" 0) (cons "x" 14))
+                   (lambda ((ast (pair str i64)))
+                     (all-of (list (cons 'i64 (cons none 0)) (cons 'json (cons none 13)) (cons 'json (cons range 13))
+                                   (cons 'i64 (cons bytes 15)) (cons 'f64 (cons range 15)) (cons 'str (cons range 15))
+                                   (cons 'str (cons none 17)) (cons 'bytes (cons none 17)))
+                       (lambda ((ty (pair sym (pair v/ColLimit i64))))
+                         (col-code-ok-p (car nm) (car id) (car ast) (car ty) (car (cdr ty))
+                                        (list (cdr nm) (cdr id) (cdr ast) (cdr (cdr ty)))))))))))))))
+
+;; True iff (code-of k) is the k-th of codes. Rung k passes its first k checks and fails every later one, so the
+;; ladder fixes the order of every pair of checks.
+(def- ladder-p ((code-of (fn (i64) i64)) (k i64) (codes (list i64))) -> bool
+  (or (null codes) (and (fx= (code-of k) (car codes)) (ladder-p code-of (fx+ k 1) (cdr codes)))))
+
+;; Rung k of the table checks. Rungs 4 and 5 have no columns and 257 columns.
+(def- table-rung ((k i64)) -> i64
+  (let* ((d (dbt/make-indexdef "ix" "body" t)) (body (dbt/make-coldef "body" 'str t (if (fx> k 10) "" "x")))
+         (cols (cond ((fx<= k 4) nil) ((fx= k 5) (mk-cols 1 257 nil)) (t (list (id-col) body))))
+         (sc (dbt/make-tableschema (if (fx> k 0) 1 0) (if (fx> k 1) "t" "t/") (if (fx> k 2) 1 0) "id" cols
+                                   (if (fx> k 9) (list d) nil) (if (fx> k 3) 'row 'cell)))
+         (body-lim (v/col-limit-bytes (if (fx> k 12) 9 1048576))))
+    (err-code (v/validate-table
+                (v/make-mobiletable sc (if (fx> k 6) (vec 1 2) (vec 1))
+                  (if (fx> k 7) (vec (no-limit) body-lim) (vec (no-limit))) (v/SyncRow)
+                  (list (v/make-mobileindex d (fx<= k 11) 1)) (if (fx> k 8) 0 65))))))
+
+;; Rung k of the index checks, on a cell-synced table (id, r:f64).
+(def- index-rung ((k i64)) -> i64
+  (let ((d (dbt/make-indexdef (if (fx> k 0) "ix" "i/x") (if (fx> k 2) "r" "none") (fx> k 5))))
+    (err-code (v/validate-table
+                (v/make-mobiletable
+                  (dbt/make-tableschema 1 "t" 1 "id" (list (id-col) (col "r" 'f64 t))
+                    (list (if (fx> k 3) d (dbt/make-indexdef "other" "r" t))) 'cell)
+                  (vec 1 2) (vec (no-limit) (no-limit)) (v/SyncCell)
+                  (list (v/make-mobileindex d (fx<= k 4) (if (fx> k 1) 1 0))) 0)))))
+
+;; Rung k of the schema checks: the last table after 256 others (rung 0) or after one.
+(def- schema-rung ((k i64)) -> i64
+  (let* ((sc (dbt/make-tableschema (if (fx> k 1) 300 1) (if (fx> k 2) "u" "t_1") 1 "id" (list (id-col)) nil
+                                   (if (fx> k 4) 'local 'row)))
+         (last (v/make-mobiletable sc (vec 1) (vec (no-limit)) (v/SyncLocal) nil (if (fx> k 3) 0 65))))
+    (err-code (v/validate-schema (reverse (cons last (reverse (local-tables (if (fx= k 0) 256 1)))))))))
+
+;; Error code of row (pk 7) with one value v in a primary-key column of type ty with limit lim.
+(def- pk-val-code ((ty sym) (lim v/ColLimit) (v dbt/DbVal)) -> i64
+  (err-code (v/validate-row-checked (plain-local "t" (list (col "id" ty nil)) (vec 1) (vec lim)) 0
+                                    (dbt/make-dbrow 7 (vec v)))))
+
+;; Rung k of the row checks: key position, limit count, value count, key column name, then the values.
+(def- row-rung ((k i64)) -> i64
+  (let ((tbl (v/make-mobiletable
+               (dbt/make-tableschema 1 "t" 1 (if (fx> k 3) "id" "none") (list (id-col) (col "b" 'str nil)) nil 'local)
+               (vec 1 2) (if (fx> k 1) (vec (no-limit) (no-limit)) (vec (no-limit))) (v/SyncLocal) nil 0))
+        (key (dbt/DbInt (if (fx> k 4) 7 8))) (b (if (fx> k 5) (dbt/DbText "x") (dbt/DbNull))))
+    (err-code (v/validate-row-checked tbl (if (fx> k 0) 0 -1)
+                                      (dbt/make-dbrow 7 (if (fx> k 2) (vec key b) (vec key)))))))
+
+;; Group 17: the order of every pair of table, index, schema, and row checks, and of faults in two columns or tables.
+(def- g-order () -> bool
+  (let ((none (no-limit)) (range (v/col-limit-int-range 10 20)) (one (v/col-limit-bytes 1)))
+    (and (ladder-p table-rung 0 (list 6 2 7 23 8 9 12 15 22 21 14 19 18 0))
+         (ladder-p index-rung 0 (list 21 7 21 21 19 20 0))
+         (ladder-p schema-rung 0 (list 3 4 5 22 23 0))
+         (ladder-p row-rung 0 (list 16 15 24 16 28 25 0))
+         ;; the first faulty column decides, whatever the rank of the fault in the next one
+         (code= (v/validate-table (plain-local "t" (list (id-col) (col "x" 'i64 nil) (col "x" 'i64 nil)) (vec 1 0 2)
+                                              (vec none none none))) 12)
+         (code= (v/validate-table (plain-local "t" (list (id-col) (col "x" 'json nil) (col "x/" 'i64 nil)) (vec 1 2 3)
+                                              (vec none none none))) 13)
+         (code= (v/validate-schema (list (plain-local "t" nil (vec) (vec)) (plain-local "t" nil (vec) (vec)))) 8)
+         ;; a null key is refused even if its column is nullable, which no valid table allows
+         (err= (v/validate-row-checked (plain-local "t" (list (col "id" 'i64 t)) (vec 1) (vec none)) 0
+                                       (dbt/make-dbrow 7 (vec (dbt/DbNull)))) 25)
+         ;; one value: unsupported type, null, type or UTF-8, key mismatch, limit
+         (all-of (list (cons 'json (cons range (cons (dbt/DbInt 5) 13))) (cons 'json (cons none (cons (dbt/DbNull) 13)))
+                       (cons 'str (cons range (cons (dbt/DbInt 5) 26))) (cons 'i64 (cons range (cons (dbt/DbInt 5) 28)))
+                       (cons 'i64 (cons range (cons (dbt/DbInt 7) 27))) (cons 'i64 (cons range (cons (dbt/DbNull) 25)))
+                       (cons 'text (cons one (cons (dbt/DbText (rep-byte 200 2)) 26)))
+                       (cons 'text (cons one (cons (dbt/DbBytes "ab") 26)))
+                       (cons 'bytes (cons one (cons (dbt/DbText "ab") 26)))
+                       (cons 'json (cons one (cons (dbt/DbBytes "ab") 13)))
+                       ;; the type outranks even a limit that no valid table can have
+                       (cons 'text (cons (v/col-limit-bytes -9) (cons (dbt/DbBytes "ab") 26))))
+           (lambda (row) (fx= (pk-val-code (car row) (car (cdr row)) (car (cdr (cdr row)))) (cdr (cdr (cdr row)))))))))
+
+;; Table (id, n, s) with one index, changed in field k (0 is unchanged): 1 table id, 2 name, 3 version, 4 key, 5 sync
+;; granularity, 6 local structures, 7 index, 8 column id, 9 column name, 10 type, 11 nullable, 12 max-bytes flag,
+;; 13 range flag, 14 max-bytes, 15 minimum, 16 maximum, 17 one more column, 18 bounds whose flags are off. more? appends
+;; a nullable column.
+(def- field-tbl ((k i64) (more? bool)) -> v/MobileTable
+  (let* ((at-k (lambda ((j i64)) (fx= k j))) (d (dbt/make-indexdef "ix" "n" t)) (z (col "z" 'i64 t))
+         (s-col (col (if (at-k 9) "u" "s") (if (at-k 10) 'bytes 'str) (not (at-k 11))))
+         (tail (append (if (at-k 17) (list (col "y" 'i64 t)) nil) (if more? (list z) nil)))
+         (cols (append (list (id-col) (col "n" 'i64 nil) s-col) tail)) (n (len cols))
+         (ids (mk-cids 0 n (vec-make n 0)))
+         (id-lim (if (at-k 18) (v/make-collimit nil 5 nil 1 2) (no-limit)))
+         (n-lim (v/make-collimit nil 0 (not (at-k 13)) (if (at-k 15) 1 0) (if (at-k 16) 8 9)))
+         (s-lim (v/make-collimit (not (at-k 12)) (if (at-k 14) 9 8) nil 0 0)))
+    (v/make-mobiletable
+      (dbt/make-tableschema (if (at-k 1) 2 1) (if (at-k 2) "b" "a") (if (at-k 3) 2 1) (if (at-k 4) "n" "id") cols
+        (list d) (if (at-k 5) 'row 'local))
+      (if (at-k 8) (vec-set ids 2 9) ids) (vec-set (vec-set (vec-set (vec-make n (no-limit)) 0 id-lim) 1 n-lim) 2 s-lim)
+      (if (at-k 5) (v/SyncRow) (v/SyncLocal)) (list (v/make-mobileindex d (at-k 7) 1)) (if (at-k 6) 1 0))))
+
+;; True iff for every field from k on, equality and migration accept a table changed in that field exactly when they
+;; should: equality ignores only unused bounds, and migration ignores only the table id.
+(def- fields-ok-p ((k i64)) -> bool
+  (or (fx> k 18)
+      (let ((a (field-tbl 0 nil)) (b (field-tbl k nil)) (c (field-tbl k t)))
+        (and (fx= (err-code (v/validate-table b)) 0) (fx= (err-code (v/validate-table c)) 0)
+             (equal (v/mt-exact-eq-p a b) (or (fx= k 0) (fx= k 18))) (equal (v/mt-exact-eq-p b a) (v/mt-exact-eq-p a b))
+             (equal (v/mig-table-ok-p a c 1) (fx<= k 1)) (fields-ok-p (fx+ k 1))))))
+
+;; Group 18: table equality and migration notice a change in every field that they compare.
+(def- g-fields () -> bool (fields-ok-p 0))
+
+;; One-index list with every compared field given.
+(def- idx1 ((name str) (column str) (ordered bool) (unique bool) (ver i64)) -> (list v/MobileIndex)
+  (list (v/make-mobileindex (dbt/make-indexdef name column ordered) unique ver)))
+
+;; Error code of a local table (id, a, b) with the given mobile index list and schema index list.
+(def- raw-idx-code ((midxs (list v/MobileIndex)) (raws (list dbt/IndexDef))) -> i64
+  (err-code (v/validate-table
+              (v/make-mobiletable
+                (dbt/make-tableschema 1 "t" 1 "id" (list (id-col) (col "a" 'i64 nil) (col "b" 'i64 nil)) raws 'local)
+                (vec 1 2 3) (vec (no-limit) (no-limit) (no-limit)) (v/SyncLocal) midxs 0))))
+
+;; Group 19: a mobile index must match a schema index in name, column, and ordered flag; mobile index lists are equal
+;; exactly when they have the same length and agree in every field.
+(def- g-index-eq () -> bool
+  (let* ((raw (lambda ((name str) (column str) (ordered bool)) -> dbt/IndexDef (dbt/make-indexdef name column ordered)))
+         (one (idx1 "ix" "a" t nil 1)) (two (append one (idx1 "iy" "b" nil nil 1))) (none (cdr one)))
+    (and (fx= (raw-idx-code one (list (raw "ix" "a" t))) 0)
+         ;; same name, but another valid column or the other ordered flag, in both directions
+         (all-of (list (raw "ix" "b" t) (raw "ix" "a" nil) (raw "iz" "a" t))
+           (lambda (row) (fx= (raw-idx-code one (list row)) 21)))
+         (fx= (raw-idx-code (idx1 "ix" "a" nil nil 1) (list (raw "ix" "a" t))) 21)
+         ;; the matching schema index may come later, and every mobile index needs one
+         (fx= (raw-idx-code two (list (raw "iy" "b" nil) (raw "ix" "a" t))) 0)
+         (fx= (raw-idx-code two (list (raw "ix" "a" t) (raw "iy" "a" nil))) 21)
+         (fx= (raw-idx-code two (list (raw "ix" "a" t) (raw "iy" "b" t))) 21)
+         ;; empty lists, and lists of different length
+         (v/mobile-idxs-eq-p none none) (v/mobile-idxs-eq-p one (idx1 "ix" "a" t nil 1)) (v/mobile-idxs-eq-p two two)
+         (all-of (list (cons none one) (cons one none) (cons one two) (cons two one))
+           (lambda (row) (not (v/mobile-idxs-eq-p (car row) (cdr row)))))
+         ;; name, column, ordered, unique, and def-version, in the first and in the last index
+         (all-of (list (idx1 "iz" "a" t nil 1) (idx1 "ix" "b" t nil 1) (idx1 "ix" "a" nil nil 1) (idx1 "ix" "a" t t 1)
+                       (idx1 "ix" "a" t nil 2))
+           (lambda (row)
+             (and (not (v/mobile-idxs-eq-p one row)) (not (v/mobile-idxs-eq-p row one))
+                  (not (v/mobile-idxs-eq-p (append two one) (append two row)))))))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (cond ((not (g-names)) 1) ((not (g-errors)) 2) ((not (g-schema-valid)) 3) ((not (g-schema-reject)) 4)
         ((not (g-row-valid)) 5) ((not (g-row-reject)) 6) ((not (g-fingerprint)) 7)
         ((not (g-limit-and-index-precedence)) 8) ((not (g-index-order)) 9)
-        ((not (g-index-and-bytes-bounds)) 10) (t 0)))
+        ((not (g-index-and-bytes-bounds)) 10) ((not (g-dups)) 11) ((not (g-width)) 12) ((not (g-row-exact)) 13)
+        ((not (g-rep-bytes)) 14) ((not (g-limits-mig)) 15) ((not (g-col-order)) 16) ((not (g-order)) 17)
+        ((not (g-fields)) 18) ((not (g-index-eq)) 19) (t 0)))
