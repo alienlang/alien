@@ -34,12 +34,13 @@
         ((fx= pass 0) (scan 1 remote local remote held seen left left display cache))
         ((fx= pass 1) (scan 2 local local remote held seen left (fx- shown left) display cache))
         (t (let ((hydrate (reverse cache))) (make-hybridpage (reverse display) hydrate (skip hydrate shown)))))
-      (let* ((hit (car rows)) (key (hybridhit-key hit)) (show (fx> left 0)))
+      (let* ((hit (car rows)) (key (hybridhit-key hit)))
         (if (or (if (fx= pass 0) (not (hybridhit-pending hit)) (hybridhit-pending hit))
                 (and (fx= pass 1) (has held key)) (has seen key))
           (scan pass (cdr rows) local remote held seen left shown display cache)
-          (scan pass (cdr rows) local remote held (put seen key t) (if show (fx- left 1) 0) shown
-                (if show (cons hit display) display) (if (fx= pass 1) (cons hit cache) cache))))))
+          (let ((show (fx> left 0)))
+            (scan pass (cdr rows) local remote held (put seen key t) (if show (fx- left 1) 0) shown
+                (if show (cons hit display) display) (if (fx= pass 1) (cons hit cache) cache)))))))
 
   ;; Stale ticket: nil. Held keys (writes the reply may predate) fence remote rows; limit <= 0 only hides display.
   (def (hybrid-merge-held a) ((active HybridQuery) (issued HybridQuery) (local (list (HybridHit a)))

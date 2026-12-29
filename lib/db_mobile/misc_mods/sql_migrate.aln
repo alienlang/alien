@@ -194,11 +194,13 @@
   ;; Use migrate-apply-plan-resumable to save progress across checkpoints.
   (def migrate-apply-plan ((eng en/Engine) (steps (list MigrationStep)) (free-bytes i64))
       -> (res/Result MigPlanResult MigErr)
-    (with-ok _ (migrate-validate-plan steps)
-      (with-ok outcome (apply-plan-loop eng steps free-bytes 0 nil nil)
-        (match outcome
-          ((MigPlanComplete result) (res/Ok result))
-          ((MigPlanCheckpointNeeded _ _ _ _) (res/Err (MigEngineErr (en/EngRebuildFenceRequired))))))))
+    (let ((err (validate-plan-loop steps 0)))
+      (if (null err)
+        (with-ok outcome (apply-plan-loop eng steps free-bytes 0 nil nil)
+          (match outcome
+            ((MigPlanComplete result) (res/Ok result))
+            ((MigPlanCheckpointNeeded _ _ _ _) (res/Err (MigEngineErr (en/EngRebuildFenceRequired))))))
+        (res/Err err))))
 
   ;; Check the pending intervals and any partially applied step before staging migrations.
   (def- start-resumable-plan ((eng en/Engine) (steps (list MigrationStep)) (prev i64) (free-bytes i64))
@@ -283,9 +285,6 @@
       ((not (vec-finite-p (car rs) 0 (vec-len (car rs)))) nil)
       (t (rows-finite-p (cdr rs)))))
 
-  ;; Canonical comparable string key for a DbVal (reusing `dbt/dbval-key-str` for zero duplicate logic).
-  (def- dbval-key ((v dbt/DbVal)) -> str (dbt/dbval-key-str v))
-
   ;; Copy inputs into the fresh output vector without allocating intermediate row values.
   (def- concat-vals-loop ((a (vec dbt/DbVal)) (b (vec dbt/DbVal)) (i i64) (na i64) (n i64)
                           (out (!vec dbt/DbVal))) -> (vec dbt/DbVal)
@@ -301,7 +300,7 @@
   (def- join-key ((v dbt/DbVal)) -> (? ValueKey)
     (match v
       ((dbt/DbInt n) n)
-      (_ (if (unknown-val-p v) nil (dbval-key v)))))
+      (_ (if (unknown-val-p v) nil (dbt/dbval-key-str v)))))
 
   ;; Prepend right rows in reverse scan order so buckets are ready to probe without sorting their keys.
   (def- build-right-hash ((rs (list dbt/DbRow)) (rcol i64)
@@ -373,7 +372,7 @@
   (def- build-group-key ((rv (vec dbt/DbVal)) (gcols (list i64)) (sb !strbuf)) -> str
     (if (null gcols)
       (strbuf-to-str sb)
-      (let ((vk (dbval-key (row-col-or-null rv (car gcols)))))
+      (let ((vk (dbt/dbval-key-str (row-col-or-null rv (car gcols)))))
         (build-group-key rv (cdr gcols) (strbuf-push-str! (strbuf-push-u32! sb (len vk)) vk)))))
 
   ;; A single column needs no length prefix. Grouping retains NULL and NaN keys.
@@ -382,7 +381,7 @@
       ((null gcols) "")
       ((null (cdr gcols))
        (let ((v (row-col-or-null rv (car gcols))))
-         (match v ((dbt/DbInt n) n) (_ (dbval-key v)))))
+         (match v ((dbt/DbInt n) n) (_ (dbt/dbval-key-str v)))))
       (t (build-group-key rv gcols (strbuf-new 32)))))
 
   ;; Save the first row's original key values only when creating a group.
@@ -390,9 +389,6 @@
     (if (null gcols)
       out
       (group-key-values rv (cdr gcols) (fx+ i 1) (vec-set out i (row-col-or-null rv (car gcols))))))
-
-  ;; Order two DbVals (`-1`, `0`, `1`) for MIN/MAX and ORDER BY (reusing `dbt/dbval-compare`).
-  (def- cmp-dbval ((a dbt/DbVal) (b dbt/DbVal)) -> i64 (dbt/dbval-compare a b))
 
   ;; Add two i61 integers, promoting to DbReal on 61-bit signed overflow instead of wrapping silently.
   (def- add-i61-or-real ((n i64) (x i64)) -> dbt/DbVal
@@ -408,7 +404,7 @@
          ,acc
          (match ,acc
            ((dbt/DbNull) v#)
-           (_ (if (,better-p (cmp-dbval v# ,acc) 0) v# ,acc))))))
+           (_ (if (,better-p (dbt/dbval-compare v# ,acc) 0) v# ,acc))))))
 
   ;; Fold one aggregate value `acc` with row `rv` according to `SqlAggKind`.
   (def- fold-agg-one ((agg SqlAggKind) (acc dbt/DbVal) (rv (vec dbt/DbVal))) -> dbt/DbVal
@@ -567,53 +563,58 @@
        (if (fx>= hit 0) -2 (find-col-idx-loop (cdr cols) target (fx+ idx 1) idx)))
       (t (find-col-idx-loop (cdr cols) target (fx+ idx 1) hit))))
 
-  ;; Resolve column name (exact or unqualified suffix after `.`) to 0-based index, -1 if absent, or -2 if ambiguous.
-  (def- find-col-idx ((cols (list str)) (target str) (idx i64)) -> i64
-    (find-col-idx-loop cols target idx -1))
+  ;; Accumulate negatively so the minimum i61 stays representable throughout.
+  (def- read-int ((s str) (i i64) (n i64) (neg bool) (last-digit i64) (acc i64)) -> (? i64)
+    (if (fx= i n)
+      (if neg acc (fx- 0 acc))
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9) (fx< acc -115292150460684697)
+                (and (fx= acc -115292150460684697) (fx> d last-digit)))
+          nil
+          (read-int s (fx+ i 1) n neg last-digit (fx- (fx* acc 10) d))))))
 
-  ;; Parse decimal signed 61-bit integer token without wraparound (returns nil if invalid or out of i61 range).
-  (def- parse-i64-tok ((s str) (i i64) (n i64) (neg bool) (acc i64) (got bool)) -> (? i64)
-    (cond
-      ((fx>= i n) (if got acc nil))
-      ((and (fx= i 0) (fx= (byte s 0) 45)) (parse-i64-tok s 1 n t 0 nil))
-      (t
-       (let ((c (byte s i)))
-         (if (or (fx< c 48) (fx> c 57))
-           nil
-           (let ((d (fx- c 48)))
-             (cond
-               ((and neg (or (fx< acc -115292150460684697) (and (fx= acc -115292150460684697) (fx> d 6)))) nil)
-               ((and (not neg) (or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))) nil)
-               (neg (parse-i64-tok s (fx+ i 1) n t (fx- (fx* acc 10) d) t))
-               (t (parse-i64-tok s (fx+ i 1) n nil (fx+ (fx* acc 10) d) t)))))))))
+  ;; A minus sign is accepted only for SQL literals, never for LIMIT.
+  (def- parse-i64-tok ((s str) (signed bool)) -> (? i64)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) nil)
+        ((and signed (fx= (byte s 0) 45))
+         (if (fx= n 1) nil (read-int s 1 n t 6 0)))
+        (t (read-int s 0 n nil 5 0)))))
 
-  ;; True iff s[i..n) is a strict decimal float literal (`[-]<digits>.<digits>`) with at least one digit on each side.
-  (def- dec-real-tok-p ((s str) (i i64) (n i64) (saw-dot bool) (pre i64) (post i64)) -> bool
-    (cond
-      ((fx>= i n) (and saw-dot (fx> pre 0) (fx> post 0)))
-      ((and (fx= i 0) (fx= (byte s 0) 45)) (dec-real-tok-p s 1 n nil 0 0))
-      ((fx= (byte s i) 46) (if saw-dot nil (dec-real-tok-p s (fx+ i 1) n t pre post)))
-      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
-       (dec-real-tok-p s (fx+ i 1) n saw-dot (if saw-dot pre (fx+ pre 1)) (if saw-dot (fx+ post 1) post)))
-      (t nil)))
+  ;; Find the end of a decimal digit run.
+  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (fx= i n)
+      i
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57)) (scan-digits s (fx+ i 1) n) i))))
 
-  ;; Parse SQL literal token (`'text'`, `NULL`, `TRUE`, `FALSE`, finite decimal real, or i61 integer) into `DbVal`.
-  (def- parse-sql-lit ((tok str)) -> (res/Result dbt/DbVal SqlErr)
+  ;; Decimal reals need at least one digit on each side of the dot.
+  (def- dec-real-tok-p ((s str)) -> bool
+    (let* ((n (len s))
+           (start (if (fx= (byte s 0) 45) 1 0))
+           (dot (scan-digits s start n))
+           (next (fx+ dot 1)))
+      (and (fx> dot start) (fx< next n) (fx= (byte s dot) 46)
+           (fx= (scan-digits s next n) n))))
+
+  ;; Decode a SQL literal, with nil reserved for invalid input.
+  (def- parse-sql-lit ((tok str)) -> (? dbt/DbVal)
     (cond
-      ((and (fx> (len tok) 0) (fx= (byte tok 0) 39))
+      ((fx= (byte tok 0) 39)
        (let ((txt (sub tok 1 (len tok))))
-         (if (dbt/utf8-valid-p txt) (res/Ok (dbt/DbText txt)) (res/Err (SqlBadExpr)))))
-      ((sql-keyword-p tok "NULL") (res/Ok (dbt/DbNull)))
-      ((sql-keyword-p tok "TRUE") (res/Ok (dbt/DbBool t)))
-      ((sql-keyword-p tok "FALSE") (res/Ok (dbt/DbBool nil)))
-      ((and (fx>= (bytes-find-byte tok 0 46) 0) (dec-real-tok-p tok 0 (len tok) nil 0 0))
+         (if (dbt/utf8-valid-p txt) (dbt/DbText txt) nil)))
+      ((sql-keyword-p tok "NULL") (dbt/DbNull))
+      ((sql-keyword-p tok "TRUE") (dbt/DbBool t))
+      ((sql-keyword-p tok "FALSE") (dbt/DbBool nil))
+      ((and (fx>= (bytes-find-byte tok 0 46) 0) (dec-real-tok-p tok))
        (let ((rv (f64 tok)))
          (if (and (f64= rv rv) (f64= (f64- rv rv) 0.0))
-           (res/Ok (dbt/DbReal (if (f64= rv 0.0) 0.0 rv)))
-           (res/Err (SqlBadExpr)))))
+           (dbt/DbReal (if (f64= rv 0.0) 0.0 rv))
+           nil)))
       (t
-       (let ((iv (parse-i64-tok tok 0 (len tok) nil 0 nil)))
-         (if (null iv) (res/Err (SqlBadExpr)) (res/Ok (dbt/DbInt iv)))))))
+       (let ((iv (parse-i64-tok tok t)))
+         (if (null iv) nil (dbt/DbInt iv))))))
 
   ;; Positive masks encode which outcomes of dbval-compare satisfy a predicate.
   ;; Negative codes test NULL directly. Every ordinary comparison with NULL or NaN is UNKNOWN.
@@ -623,7 +624,7 @@
         ((fx< op 0)
          (eq (fx= op -1) (match v ((dbt/DbNull) t) (_ nil))))
         ((or (unknown-val-p v) (unknown-val-p lit)) nil)
-        (t (not (fx= (fxand op (fxshl 1 (fx+ (cmp-dbval v lit) 1))) 0))))))
+        (t (not (fx= (fxand op (fxshl 1 (fx+ (dbt/dbval-compare v lit) 1))) 0))))))
 
   ;; Filter rows by conjunctive WHERE predicates (column index, comparison code, literal).
   (def- row-matches-preds ((rv (vec dbt/DbVal)) (ps (list (pair i64 (pair i64 dbt/DbVal))))) -> bool
@@ -655,7 +656,7 @@
       ((null a) (sc/dbm-rev-append acc b))
       ((null b) (sc/dbm-rev-append acc a))
       (t
-       (let* ((c (cmp-dbval (vec-ref (car a) ocol) (vec-ref (car b) ocol)))
+       (let* ((c (dbt/dbval-compare (vec-ref (car a) ocol) (vec-ref (car b) ocol)))
               (take-a (if desc (fx>= c 0) (fx<= c 0))))
          (if take-a
            (merge-rows (cdr a) b ocol desc (cons (car a) acc))
@@ -715,7 +716,7 @@
 
   ;; Bind a column index directly, preserving the two lookup errors.
   (defmacro with-col (idx cols name body)
-    `(let ((,idx (find-col-idx ,cols ,name 0)))
+    `(let ((,idx (find-col-idx-loop ,cols ,name 0 -1)))
        (cond
          ((fx= ,idx -2) (res/Err (SqlBadExpr)))
          ((fx< ,idx 0) (res/Err (SqlUnknownCol)))
@@ -751,8 +752,10 @@
               (let ((mask (where-op-mask op)))
                 (if (fx= mask 0)
                   (res/Err (SqlParseErr))
-                  (with-ok value (parse-sql-lit (car operand))
-                    (next-predicate (cdr operand) (cons cidx (cons mask value)) acc cols cnt)))))))))))
+                  (let ((value (parse-sql-lit (car operand))))
+                    (if (null value)
+                      (res/Err (SqlBadExpr))
+                      (next-predicate (cdr operand) (cons cidx (cons mask value)) acc cols cnt))))))))))))
 
   ;; Parse comma-separated column names for `GROUP BY` capped at SQL-MAX-GROUP-COLS (tail-rec).
   (def- parse-group-cols ((ts (list str)) (cols (list str)) (acc (list i64)) (cnt i64))
@@ -777,10 +780,11 @@
   ;; Parse one SELECT projection item into `(is-agg? . (label . (col-or-agg)))` where `agg-code`: 0=col, 1=COUNT, 2=SUM, 3=MIN, 4=MAX.
   (def- parse-one-proj ((it (list str)) (cols (list str))) -> (res/Result (pair str (pair i64 i64)) SqlErr)
     (cond
-      ((and (fx= (len it) 1) (equal (car it) "*")) (res/Ok (cons "*" (cons -1 -1))))
-      ((fx= (len it) 1)
-       (with-col cidx cols (car it)
-         (res/Ok (cons (car it) (cons 0 cidx)))))
+      ((null (cdr it))
+       (if (equal (car it) "*")
+         (res/Ok (cons "*" (cons -1 -1)))
+         (with-col cidx cols (car it)
+           (res/Ok (cons (car it) (cons 0 cidx))))))
       ((and (fx= (len it) 4) (equal (nth 1 it) "(") (equal (nth 3 it) ")"))
        (let* ((tok (car it))
               (arg (nth 2 it))
@@ -891,11 +895,11 @@
   (def- proj-plain-cidxs ((ps (list (pair str (pair i64 i64)))) (acc (list i64))) -> (list i64)
     (if (null ps) (reverse acc) (proj-plain-cidxs (cdr ps) (cons (cdr (cdr (car ps))) acc))))
 
-  ;; Parse ORDER BY target expression (`col` or `FN(arg)`), returning `(values label rest-tokens)`.
+  ;; Match only the ORDER BY expression prefix, even when the remaining clauses are long.
   (def- parse-order-key ((ts (list str))) -> (values str (list str))
-    (if (and (fx>= (len ts) 4) (equal (nth 1 ts) "(") (equal (nth 3 ts) ")"))
-      (values (agg-label (up (car ts)) (nth 2 ts)) (cdr (cdr (cdr (cdr ts)))))
-      (values (car ts) (cdr ts))))
+    (match ts
+      ((cons fn (cons "(" (cons arg (cons ")" rest)))) (values (agg-label (up fn) arg) rest))
+      (_ (values (car ts) (cdr ts)))))
 
   ;; In explicit projections an identical label denotes the same expression, regardless of repetition.
   (def- find-order-col ((cols (list str)) (target str) (idx i64) (hit i64) (label str)) -> i64
@@ -906,47 +910,39 @@
       ((fx>= hit 0) -2)
       (t (find-order-col (cdr cols) target (fx+ idx 1) idx (car cols)))))
 
-  ;; Finish optional ORDER BY and LIMIT clauses over projected rows and column names.
-  (def- finish-order-limit ((rest (list str)) (out-cols (list str)) (rows (list (vec dbt/DbVal))) (star bool))
+  ;; Resolve ORDER BY before LIMIT. Use mode 1 for explicit projections, 2 for wildcard columns,
+  ;; and 0 after consuming ORDER BY.
+  (def- finish-order-limit ((rest (list str)) (out-cols (list str)) (rows (list (vec dbt/DbVal))) (mode i64))
       -> (res/Result SqlResult SqlErr)
-    (let* ((r-ord
-             (if (and (not (null rest)) (not (null (cdr rest)))
-                      (sql-keyword-p (car rest) "ORDER") (sql-keyword-p (car (cdr rest)) "BY"))
-               (let ((t1 (cdr (cdr rest))))
-                 (if (null t1)
-                   (res/Err (SqlParseErr))
-                   (bind (okey t2) (parse-order-key t1)
-                     (let ((ocol (if star (find-col-idx out-cols okey 0) (find-order-col out-cols okey 0 -1 ""))))
-                       (cond
-                         ((fx= ocol -2) (res/Err (SqlBadExpr)))
-                         ((fx< ocol 0) (res/Err (SqlUnknownCol)))
-                         (t
-                          (let* ((desc (and (not (null t2)) (sql-keyword-p (car t2) "DESC")))
-                                 (t3 (if (and (not (null t2)) (or (sql-keyword-p (car t2) "ASC") (sql-keyword-p (car t2) "DESC")))
-                                       (cdr t2) t2)))
-                            (res/Ok (cons (sort-row-runs (rows-to-runs rows nil) ocol desc) t3)))))))))
-               (res/Ok (cons rows rest)))))
-      (with-ok opr r-ord
-         (let* ((rows1 (car opr))
-                (rem1 (cdr opr))
-                (r-lim
-                  (if (and (not (null rem1)) (sql-keyword-p (car rem1) "LIMIT"))
-                    (if (null (cdr rem1))
-                      (res/Err (SqlParseErr))
-                      (let* ((ltok (car (cdr rem1)))
-                             (lv (if (and (fx> (len ltok) 0) (fx= (byte ltok 0) 45))
-                                   nil
-                                   (parse-i64-tok ltok 0 (len ltok) nil 0 nil))))
-                        (if (or (null lv) (fx< lv 0))
-                          (res/Err (SqlBadExpr))
-                          (res/Ok (cons (take-rows rows1 lv nil) (cdr (cdr rem1)))))))
-                    (res/Ok (cons rows1 rem1)))))
-           (with-ok lpr r-lim
-             (let ((rem2 (cdr lpr)))
-               (if (and (not (null rem2)) (not (and (equal (car rem2) ";") (null (cdr rem2)))))
-                 (res/Err (SqlParseErr))
-                 (res/Ok (make-sqlresult (str-list-to-vec out-cols 0 (vec-make (len out-cols) ""))
-                                         (car lpr))))))))))
+    (if (and (not (fx= mode 0)) (not (null rest)) (not (null (cdr rest)))
+             (sql-keyword-p (car rest) "ORDER") (sql-keyword-p (car (cdr rest)) "BY"))
+      (let ((keys (cdr (cdr rest))))
+        (if (null keys)
+          (res/Err (SqlParseErr))
+          (bind (label after-key) (parse-order-key keys)
+            (let ((ocol (if (fx= mode 2)
+                          (find-col-idx-loop out-cols label 0 -1)
+                          (find-order-col out-cols label 0 -1 ""))))
+              (cond
+                ((fx= ocol -2) (res/Err (SqlBadExpr)))
+                ((fx< ocol 0) (res/Err (SqlUnknownCol)))
+                (t
+                 (let* ((desc (and (not (null after-key)) (sql-keyword-p (car after-key) "DESC")))
+                        (tail (if (or desc (and (not (null after-key)) (sql-keyword-p (car after-key) "ASC")))
+                                (cdr after-key) after-key)))
+                   (finish-order-limit tail out-cols (sort-row-runs (rows-to-runs rows nil) ocol desc) 0))))))))
+      (let* ((limited (and (not (null rest)) (sql-keyword-p (car rest) "LIMIT")))
+             (args (if limited (cdr rest) rest)))
+        (if (and limited (null args))
+          (res/Err (SqlParseErr))
+          (let* ((limit (if limited (parse-i64-tok (car args) nil) 0))
+                 (tail (if limited (cdr args) args)))
+            (cond
+              ((null limit) (res/Err (SqlBadExpr)))
+              ((and (not (null tail)) (not (and (equal (car tail) ";") (null (cdr tail)))))
+               (res/Err (SqlParseErr)))
+              (t (res/Ok (make-sqlresult (str-list-to-vec out-cols 0 (vec-make (len out-cols) ""))
+                                         (if limited (take-rows rows limit nil) rows))))))))))
 
   ;; Project and validate grouped rows, seeding the single implicit group on empty input.
   (def- finish-grouped ((rows (list (vec dbt/DbVal))) (projs (list (pair str (pair i64 i64))))
@@ -957,7 +953,7 @@
                    (list (init-aggs-loop aggs 0 (vec-make (len aggs) (dbt/DbNull))))
                    (proj-group-rows (group-rows-multi rows gcols aggs) plan (len plan) nil))))
         (if (rows-finite-p out)
-          (finish-order-limit rest (proj-labels projs nil) out nil)
+          (finish-order-limit rest (proj-labels projs nil) out 1)
           (res/Err (SqlBadExpr))))))
 
   ;; Execute parsed FROM / JOIN / WHERE / GROUP BY / SELECT / ORDER BY / LIMIT pipeline over `snap`.
@@ -994,11 +990,11 @@
                               (let* ((ts2 (get tbls tid2))
                                      (c2 (table-col-names (dbt/tableschema-cols (val/mobiletable-schema (en/tablesnap-table ts2)))
                                                           (cat t2-name ".") nil))
-                                     (li0 (find-col-idx c1 lc-nm 0))
-                                     (ri0 (find-col-idx c2 rc-nm 0))
+                                     (li0 (find-col-idx-loop c1 lc-nm 0 -1))
+                                     (ri0 (find-col-idx-loop c2 rc-nm 0 -1))
                                      (swapped (or (fx< li0 0) (fx< ri0 0)))
-                                     (li (if swapped (find-col-idx c1 rc-nm 0) li0))
-                                     (ri (if swapped (find-col-idx c2 lc-nm 0) ri0)))
+                                     (li (if swapped (find-col-idx-loop c1 rc-nm 0 -1) li0))
+                                     (ri (if swapped (find-col-idx-loop c2 lc-nm 0 -1) ri0)))
                                 (if (or (fx< li 0) (fx< ri 0))
                                   (res/Err (SqlUnknownCol))
                                   (with-ok jrows (join-tables-equi snap tid1 li tid2 ri max-rows)
@@ -1032,13 +1028,13 @@
                              (finish-grouped rows1 projs (car gpr) aggs (cdr gpr) nil)))
                           ((not (null aggs)) (finish-grouped rows1 projs nil aggs rest2 t))
                           ((and (fx= (len projs) 1) (fx= (car (cdr (car projs))) -1))
-                           (finish-order-limit rest2 cols rows1 t))
+                           (finish-order-limit rest2 cols rows1 2))
                           ((projs-has-star-p projs) (res/Err (SqlBadExpr)))
                           (t
                            (let* ((cidxs (proj-plain-cidxs projs nil))
                                   (out-rows (proj-rows rows1 cidxs (len cidxs) nil))
                                   (out-cols (proj-labels projs nil)))
-                             (finish-order-limit rest2 out-cols out-rows nil)))))))))))))))
+                             (finish-order-limit rest2 out-cols out-rows 1)))))))))))))))
 
   ;; Parse and execute a declarative SQL SELECT query (with optional INNER JOIN, WHERE, multi-col GROUP BY,
   ;; COUNT/SUM/MIN/MAX aggregates, ORDER BY, LIMIT) directly over an immutable AlienDB Mobile snapshot `snap`.
