@@ -1181,6 +1181,44 @@
     (rt/rt-state-destroy! st)
     0))
 
+;; ---- Operand bounds ----
+
+;; Runs (check name, code, line) rows. Each must fail with its code, leave every tensor byte alone and leave no
+;; tensor behind.
+(def- each-bound ((n i64) (st rt/RtState) (xs (list (pair str rt/TensorSlot))) (h i64) (rows (list (list str)))) -> i64 !ffi
+  (if (null rows) 0
+    (let* ((row (car rows)) (name (car row)) (count (live st)) (got (code-of (run st xs (nth 2 row)))))
+      (check n (equal got (nth 1 row)) (cat name ": want " (nth 1 row) ", got " (if (equal got "") "success" got)))
+      (check n (fx= (hash-all xs 0) h) (cat name ": an operand changed"))
+      (check n (fx= (live st) count) (cat name ": a tensor is left behind"))
+      (each-bound n st xs h (cdr rows)))))
+
+;; Operands one step outside what a verb may touch, each next to a line that is just inside.
+(def- test-bounds ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (m (list 2 3)) (pool (list 2 2 2 3))
+         (xs (build st (list (rand "x" 0 m 1 1.0) (rand "y" 0 m 2 1.0) (rand "z" 0 m 3 1.0) (rand "short" 0 (list 5) 3 1.0)
+                             (rand "a" 0 (list 2) 4 1.0) (vals "mask" 9 (list 32) nil) (vals "mask31" 9 (list 31) nil)
+                             (rand "p" 0 pool 7 1.0) (rand "r" 0 pool 8 1.0) (vals "pages" 2 (list 2) (list 1 0)) (vals "neg" 2 (list 2) (list -1 0))
+                             (vals "len" 2 (list 1) (list 3)) (vals "slot" 2 (list 2) (list 0 0))
+                             (vals "t" 0 (list 2 1) (list 3.0 5.0)) (vals "o" 2 (list 2) (list 0 4)) (vals "u" 0 (list 1) nil)
+                             ;; Two indices that equal row 1 modulo 2^61, the range of a fixnum.
+                             (vals "wrap" 4 (list 4) (list 2305843009213693953 -2305843009213693951 1 0))) nil)))
+    (run-ok st xs "EMB_BAG_MULTI 1 sum %t %wrap %o none %u 2 1 4 1")
+    (near n (peek (slot xs "u") 0) 8.0 0.0 "i64 bag indices past a fixnum are skipped, not wrapped to row 1")
+    (each-bound n st xs (hash-all xs 0)
+      (list
+        (list "a negative page before the write page is refused" "BAD_ARGS" "PAGED_ATTN_APPEND %x %y %z %p %r %neg %len %slot 2 2 2 2 3 1")
+        (list "a Muon momentum one element short is refused" "ERR_INVALID_ARG" "MUON_GNS_MULTI_STEP none 1 0 2 1e-7 0 0 1 %x %y %short %x 2 3")
+        (list "a ReLU mask one byte short is refused" "SHAPE_MISMATCH" "LT_GEMM drelu_bgrad %x %y %a %mask31 2 2 3 0 0")))
+    ;; No mask bit is set, so every gradient of the bias is zero.
+    (run-ok st xs "LT_GEMM drelu_bgrad %x %y %a %mask 2 2 3 0 0")
+    (near n (peek (slot xs "a") 0) 0.0 0.0 "the first bias gradient under an empty ReLU mask")
+    (near n (peek (slot xs "a") 1) 0.0 0.0 "the last bias gradient under an empty ReLU mask")
+    (run-ok st xs "PAGED_ATTN_APPEND %x %y %z %p %r %pages %len %slot 2 2 2 2 3 1")
+    (run-ok st xs "MUON_GNS_MULTI_STEP none 1 0 2 1e-7 0 0 1 %x %y %z %x 2 3")
+    (rt/rt-state-destroy! st)
+    0))
+
 ;; ---- Registry ----
 
 ;; Sends one line to a registry and names its output, which must be a live tensor.
@@ -1256,7 +1294,8 @@
          (k (progn (test-range-sets n 0 1) (test-unsigned-ranges n) (test-overlap n) (test-empty n)
                    (section n i "overlapping and empty operands")))
          (l (progn (test-locale n (list "en_DK.UTF-8" "en_DK.utf8" "de_DE.UTF-8" "de_DE.utf8" "fr_FR.UTF-8" "fr_FR.utf8")) (section n k "decimal comma")))
-         (j (progn (test-rejected n) (section n l "rejected lines"))))
+         (o (progn (test-rejected n) (section n l "rejected lines")))
+         (j (progn (test-bounds n) (section n o "operand bounds"))))
     (test-registry n)
     (print (cat "COMPAT_PLAN_OPS_ALL_TESTS_PASSED: " (str (section n j "registry and dispatch")) " checks, 10 plan verbs"))
     (ffi-handle-free n)

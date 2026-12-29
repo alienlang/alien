@@ -444,8 +444,8 @@
 
   ;; ---- Argument lists ----
 
-  ;; Parsed arguments by class, each in wire order. An absent optional tensor is nil. pad holds raw element bits.
-  (struct Args (refs (list any)) (ints (list i64)) (reals (list f64)) (pad int))
+  ;; Parsed arguments by class, each in wire order. An absent optional tensor is nil.
+  (struct Args (refs (list any)) (ints (list i64)) (reals (list f64)))
 
   ;; Refuses a poisoned session before any argument is looked at.
   (def- live-session ((st rt/RtState)) -> Reply !ffi
@@ -510,7 +510,7 @@
                  (if (null ints) (fail code bad)
                    (let ((reals (scan-reals sig args 0 nil)))
                      (if (null reals) (fail code bad)
-                       (rt/ok-val (make-args refs (cdr ints) (cdr reals) 0))))))))))))
+                       (rt/ok-val (make-args refs (cdr ints) (cdr reals)))))))))))))
 
   ;; An error of a CPU_ verb, whose messages start with the verb.
   (def- cfail ((verb str) (code str) (msg str)) -> Reply (fail code (cat verb ": " msg)))
@@ -529,7 +529,7 @@
   ;; p an integer >= 1, d an f64, and w a word the verb reads itself.
   (def- fused-scan ((st rt/RtState) (verb str) (sig str) (args (list str)) (i i64)
                     (refs (list any)) (ints (list i64)) (reals (list f64))) -> Reply !ffi
-    (if (null args) (rt/ok-val (make-args (reverse refs) (reverse ints) (reverse reals) 0))
+    (if (null args) (rt/ok-val (make-args (reverse refs) (reverse ints) (reverse reals)))
       (let ((c (byte sig i)) (tok (car args)))
         (cond
           ((or (fx= c 114) (fx= c 122))
