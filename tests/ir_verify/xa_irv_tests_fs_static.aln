@@ -2,7 +2,6 @@
 ;;; --self-test`): sdata-table row validation, bounds/alignment/atomic proofs, escape and laundering bans, frame-slot
 ;;; aliasing, interprocedural context calls (regular and tail), stack-passed slice arguments, ISR transitivity, and
 ;;; positive loop/slice-sub/atomic shapes, each as a positive/negative kill-case pair on x86-64 and AArch64 MIR dumps.
-;;; The last section has the same kind of cases for the 32-bit C value audit of `xa_irv_fs_abi.aln`.
 ;;; Case dump texts spell double quotes as `'` (see xav-sd-q).
 
 ;; Dump text `s` with every `'` replaced by a double quote.
@@ -20,6 +19,13 @@
     (if (not (and (vecp pr) (eq (at pr 0) 'ok) (pairp (at pr 1))))
       "parse error"
       (cdr (xav-sd-audit (car (at pr 1)) sdf)))))
+
+;; `xav-sd-run` under `--allow-extern-c` with the C signatures `sig` (`--extern-c-fp-args`) and the C function `fp` that returns an FP
+;; value (`--extern-c-fp`), if any.
+(def- xav-sd-run-sig ((txt str) (sdf vec) (sig str) (fp str)) -> str
+  (if (and (equal sig "") (fx< (string-find txt "(extern-c " 0) 0)) (xav-sd-run txt sdf)
+    (let* ((rt0 (xav-rt-with-allow-extern-c (xav-make-rt-tables-opts t))) (rt (if (equal fp "") rt0 (xav-rt-with-extc-fps rt0 (put (map) fp t)))))
+      (at (xav-sd-audit-ext (car (at (try-parse-lisp txt) 1)) sdf nil (if (equal sig "") rt (xav-rt-with-extc-fp-args rt (cdr (xav-parse-extc-fp-args sig nil))))) 1))))
 
 ;; x86-64 module dump of `fns` = `((name mode body) ...)` with sdata-table rows `rs`.
 (def- xav-sd-xm ((fns list) (rs str)) -> str
@@ -1212,6 +1218,8 @@
       (list "sd-ext-stack-arg-part" (xav-sd-x1 (funcall sp "4 3) (9 'e7')") b) ok (cat nb "e7"))
       (list "sd-ext-stack-arg-kept-pos" (xav-sd-x1 (funcall sp "16 6) (4 1 5) (3 4 8 1) (9 'e7') (2 1 4 8) (40 0 3 1)") b) ok "")
       (list "sd-ext-stack-arg-changed" (xav-sd-x1 (funcall sp "16 6) (4 1 5) (3 4 0 1) (9 'e7') (2 1 4 0) (40 0 3 1)") b) ok "provably inside [0, ")
+      (list "sd-ext-stack-arg-no-count" (xav-sd-x1 (funcall sp "16 6) (4 1 5) (3 4 0 1) (9 'eu') (2 1 4 0) (40 0 3 1)") b) ok "provably inside [0, ")
+      (list "sd-ext-stack-arg-no-count-borrowed" (xav-sd-x1 (funcall sp "16 6) (4 1 5) (3 4 0 1) (9 'ev') (2 1 4 0) (40 0 3 1)") b) ok "provably inside [0, ")
       (list "sd-ext-frame-arg-spill" (xav-sd-x1 (funcall sp "0 3) (14 7 4 8) (9 'e1')") b) ok "spilled to a stack frame whose address escapes")
       (list "sd-ext-frame-left-pos" (xav-sd-x1 (funcall sp "0 3) (14 6 4 8) (4 7 1) (9 'e1') (2 3 4 0) (3 3 8 0)") b) ok "")
       (list "sd-ext-frame-left-used" (xav-sd-x1 (funcall sp "16 6) (4 1 5) (3 4 0 1) (14 6 4 0) (4 7 1) (9 'e1') (142 6 0 4096) (2 1 4 0) (40 0 3 1)") b) ok "provably inside [0, ")
@@ -1226,6 +1234,10 @@
         (fr (lambda ((s str)) -> str (cat "(stp-pre 29 30 31 -6) (mov-rr 29 31) " s " (ldp-post 29 30 31 6) (ret)"))))
     (list
       (list "sd-ext-a64-read-before-pos" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_c') (ldr-x 0 1 0) (bl 'e1') (movz 1 0 0)") c) ok "")
+      (list "sd-ext-a64-stack-arg-changed" (xav-sd-a1 (funcall fr "(sub-i 31 31 16) (adr-lbl 19 'xsd_b') (movz 1 5 0) (str-x 1 31 0) (movz 1 0 0) (bl 'e9') (ldr-x 1 31 0) (movz 0 0 0) (str-rb 0 19 1 0) (add-i 31 31 16)") b) ok "provably inside [0, ")
+      (list "sd-ext-a64-stack-arg-kept-pos" (xav-sd-a1 (funcall fr "(sub-i 31 31 16) (adr-lbl 19 'xsd_b') (movz 1 5 0) (str-x 1 31 8) (movz 1 0 0) (bl 'e9') (ldr-x 1 31 8) (movz 0 0 0) (str-rb 0 19 1 0) (add-i 31 31 16)") b) ok "")
+      (list "sd-ext-a64-stack-arg-no-count" (xav-sd-a1 (funcall fr "(sub-i 31 31 16) (adr-lbl 19 'xsd_b') (movz 1 5 0) (str-x 1 31 8) (movz 1 0 0) (bl 'eu') (ldr-x 1 31 8) (movz 0 0 0) (str-rb 0 19 1 0) (add-i 31 31 16)") b) ok "provably inside [0, ")
+      (list "sd-ext-a64-stack-arg-no-count-borrowed" (xav-sd-a1 (funcall fr "(sub-i 31 31 16) (adr-lbl 19 'xsd_b') (movz 1 5 0) (str-x 1 31 8) (movz 1 0 0) (bl 'ev') (ldr-x 1 31 8) (movz 0 0 0) (str-rb 0 19 1 0) (add-i 31 31 16)") b) ok "provably inside [0, ")
       (list "sd-ext-a64-write-after-pos" (xav-sd-a1 (funcall fr "(adr-lbl 19 'xsd_c') (movz 0 1 0) (bl 'e1') (str-x 0 19 0)") c) ok "")
       (list "sd-ext-a64-left-in-x16-pos" (xav-sd-a1 (funcall fr "(adr-lbl 16 'xsd_c') (ldr-x 0 16 0) (bl 'e1') (movz 16 0 0)") c) ok "")
       (list "sd-ext-a64-left-at-ret" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_c') (movz 0 1 0) (bl 'e1')") c) ok "caller-saved register 1")
@@ -1249,19 +1261,157 @@
       (list "sd-ext-a64-borrowed-pointer" (xav-sd-a1 (funcall fr "(adr-lbl 0 'xsd_b') (movz 1 16 0) (bl 'ep')") b) ok (cat nb "ep"))
       (list "sd-ext-a64-in-helper-pos" (xav-sd-am (list (list "h" "t" (funcall fr "(bl 'e1')")) (list "f" "t" (funcall fr "(adr-lbl 4 'xsd_c') (ldr-x 0 4 0) (bl 'h') (movz 4 0 0)"))) c) ok ""))))
 
-;; Every self-test case `(label dump-text sdf want-substring)` ("" = must pass).
+;; A stack pointer that was rounded down has an unknown offset: static accesses, calls and reloads after it stay checked.
+(def- xav-sd-cases-realign () -> list
+  (let* ((ok (xav-sd-ok)) (c (xav-sd-rc)) (b (xav-sd-rb)) (sp "unsupported use of the stack pointer by ") (row "unknown row or offset") (in "provably inside [0, ")
+         (a (lambda ((al str) (s str)) -> str (cat "(stp-pre 29 30 31 -8) (mov-rr 29 31) (add-i 9 31 0) " al " " s " (mov-rr 31 29) (ldp-post 29 30 31 8) (ret)")))
+         (a32 "(and-bm 31 9 59 58)")
+         (x (lambda ((s str)) -> str (cat "(18 5) (1 5 4) (20 0) (12 4 104) (31 4 -32) " s " (1 4 5) (19 5) (21)")))
+         (hx (list "h" "t" "(22 2 6) (5 'ae' 'rt_prim_oob') (40 0 7 2) (21)")) (two (lambda ((h any) (s str)) -> str (xav-sd-xm (list h (list "f" "t" (funcall x s))) b)))
+         (ha (list "h" "t" "(cmp-r 2 1) (bcond 'hs' 'rt_prim_oob') (ldr-rb 0 0 2 0) (ret)")) (twa (lambda ((h any) (s str)) -> str (xav-sd-am (list h (list "f" "t" (funcall a a32 s))) b))))
+    (list
+      (list "sd-al-a64-32-pos" (xav-sd-a1 (funcall a a32 "(adr-lbl 1 'xsd_c') (ldr-x 0 1 0) (movz 1 0 0)") c) ok "")
+      (list "sd-al-a64-64-pos" (xav-sd-a1 (funcall a "(and-bm 31 9 58 57)" "(adr-lbl 1 'xsd_c') (ldr-x 0 1 0) (movz 1 0 0)") c) ok "")
+      (list "sd-al-a64-oob" (xav-sd-a1 (funcall a a32 "(adr-lbl 1 'xsd_c') (ldr-x 0 1 8) (movz 1 0 0)") c) ok in)
+      (list "sd-al-a64-from-arg" (xav-sd-a1 (funcall a "(and-bm 31 0 59 58)" "") c) ok (cat sp "and-bm"))
+      (list "sd-al-a64-from-static" (xav-sd-a1 (funcall a "(adr-lbl 9 'xsd_c') (and-bm 31 9 59 58)" "") c) ok (cat sp "and-bm"))
+      (list "sd-al-a64-mask-gap" (xav-sd-a1 (funcall a "(and-bm 31 9 59 57)" "") c) ok (cat sp "and-bm"))
+      (list "sd-al-a64-mask-low" (xav-sd-a1 (funcall a "(and-bm 31 9 0 5)" "") c) ok (cat sp "and-bm"))
+      (list "sd-al-a64-mask-8" (xav-sd-a1 (funcall a "(and-bm 31 9 61 60)" "") c) ok (cat sp "and-bm"))
+      (list "sd-al-a64-orr" (xav-sd-a1 (funcall a "(orr-bm 31 9 59 58)" "") c) ok (cat sp "orr-bm"))
+      (list "sd-al-a64-reload" (xav-sd-a1 (funcall a a32 "(adr-lbl 1 'xsd_c') (str-x 1 29 16) (ldr-x 2 31 0) (ldr-x 0 2 0) (movz 1 0 0) (movz 2 0 0)") c) ok row)
+      (list "sd-al-x64-call-pos" (funcall two hx "(1 2 7) (15 7 'xsd_b') (4 6 16) (9 'xfn:h') (163 7 7)") ok "")
+      (list "sd-al-x64-call-oob" (funcall two (list "h" "t" "(22 2 6) (5 'ae' 'rt_prim_oob') (40 0 7 2 1) (21)") "(1 2 7) (15 7 'xsd_b') (4 6 16) (9 'xfn:h') (163 7 7)") ok in)
+      (list "sd-al-x64-call-returns-static" (funcall two (list "h" "t" "(28 6 6) (1 0 7) (21)") "(15 7 'xsd_b') (4 6 16) (9 'xfn:h') (163 7 7)") ok "caller-saved register 0")
+      (list "sd-al-x64-call-reads-frame" (funcall two (list "h" "t" "(2 1 6 0) (2 0 1 0) (163 1 1) (21)") "(15 7 'xsd_b') (3 5 -24 7) (163 7 7) (14 6 4 80) (9 'xfn:h')") ok row)
+      (list "sd-al-x64-call-writes-frame" (funcall two (list "h" "t" "(142 6 0 9) (21)") "(1 8 7) (4 0 5) (3 5 -24 0) (14 6 4 80) (163 7 7) (9 'xfn:h') (2 1 5 -24) (15 7 'xsd_b') (40 0 7 1) (163 7 7)") ok in)
+      (list "sd-al-x64-call-stack-arg" (funcall two (list "h" "t" "(2 2 4 8) (22 2 6) (5 'ae' 'rt_prim_oob') (40 0 7 2) (21)") "(15 7 'xsd_b') (4 6 16) (9 'xfn:h') (163 7 7)") ok "call with stack arguments and an unknown stack pointer")
+      (list "sd-al-a64-call-pos" (funcall twa ha "(mov-rr 2 0) (adr-lbl 0 'xsd_b') (movz 1 16 0) (bl 'h')") ok "")
+      (list "sd-al-a64-call-oob" (funcall twa (list "h" "t" "(cmp-r 2 1) (bcond 'hs' 'rt_prim_oob') (add-i 2 2 1) (ldr-rb 0 0 2 0) (ret)") "(mov-rr 2 0) (adr-lbl 0 'xsd_b') (movz 1 16 0) (bl 'h')") ok in)
+      (list "sd-al-a64-call-reads-frame" (funcall twa (list "h" "t" "(ldr-x 1 1 0) (ldr-x 0 1 0) (movz 1 0 0) (ret)") "(adr-lbl 0 'xsd_b') (str-x 0 29 16) (movz 0 0 0) (add-i 1 31 32) (bl 'h')") ok row))))
+
+;; A C call beside statics: the `extern-c` register mask of the dump may be forged, so only the argument count of the command line (the
+;; last item, as `--extern-c-fp-args`) says which registers C reads. Without a count, every argument register is one.
+(def- xav-sd-cases-extc-mask () -> list
+  (let* ((ok (xav-sd-ok)) (c (xav-sd-rc)) (in "provably inside [0, ")
+         (x (lambda ((m i64) (s str)) -> str
+              (xav-sd-q (cat "(xa-air-mir-dump 'x64-alien-s' nil nil (" (xav-sd-xm-fns (list (list "f" "t" (cat "(12 4 8) " s " (9 'c') (11 4 8) (163 7 7) (163 6 6) (21)"))) "")
+                          ") (extern-c ('c' " (str m) ")) (sdata-table " c "))"))))
+         (a (lambda ((m i64) (s str)) -> str
+              (xav-sd-q (cat "(xa-air-a64-mir-dump-v2 'a64-alien-s' nil nil ("
+                          (xav-sd-am-fns (list (list "f" "t" (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) " s " (bl 'c') (movz 0 0 0) (movz 1 0 0) (ldp-post 29 30 31 2) (ret)"))) "")
+                          ") (extern-c ('c' " (str m) ")) (sdata-table " c "))"))))
+         (xf "(15 7 'xsd_c') (14 7 7 9999)") (af "(adr-lbl 0 'xsd_c') (movz 9 9999 0) (add-r 0 0 9)"))
+    (list
+      (list "sd-extc-x64-pos" (funcall x 128 "(15 7 'xsd_c')") ok "" "c=0:0:1")
+      (list "sd-extc-x64-far" (funcall x 128 xf) ok in "c=0:0:1")
+      (list "sd-extc-x64-forged-mask" (funcall x 0 xf) ok in "c=0:0:1")
+      (list "sd-extc-x64-forged-mask-second" (funcall x 128 "(15 7 'xsd_c') (14 6 7 9999)") ok in "c=0:0:2")
+      (list "sd-extc-x64-forged-mask-no-signature" (funcall x 0 xf) ok in)
+      (list "sd-extc-x64-forged-mask-no-count" (funcall x 0 xf) ok in "c=0:0")
+      (list "sd-extc-x64-not-read-pos" (funcall x 966 "(15 7 'xsd_c') (14 6 7 9999)") ok "" "c=0:0:1")
+      (list "sd-extc-a64-pos" (funcall a 1 "(adr-lbl 0 'xsd_c')") ok "" "c=0:0:1")
+      (list "sd-extc-a64-far" (funcall a 1 af) ok in "c=0:0:1")
+      (list "sd-extc-a64-forged-mask" (funcall a 0 af) ok in "c=0:0:1")
+      (list "sd-extc-a64-forged-mask-no-signature" (funcall a 0 af) ok in)
+      (list "sd-extc-a64-not-read-pos" (funcall a 255 "(movz 0 0 0) (adr-lbl 1 'xsd_c') (movz 9 9999 0) (add-r 1 1 9)") ok "" "c=0:0:1"))))
+
+;; Register 0 keeps a static address across a C function or callback without an integer or pointer result, so it may not be returned. The
+;; command line says which result there is: `:i` or 0 is an integer or pointer result, `:n` or 2 is none, `--extern-c-fp` or 1 is FP,
+;; and omitting the return kind leaves it unknown (never an integer). Contradictions between dump and CLI are refused.
+(def- xav-sd-cases-extc-ret () -> list
+  (let* ((ok (xav-sd-ok)) (c (xav-sd-rc)) (b "static-derived pointer escapes through caller-saved register 0 at return")
+         (ec (lambda ((s str) (ed str)) -> str (xav-sd-q (cat s " (extern-c " ed ") (sdata-table " c "))"))))
+         (x (lambda ((fs list) (ed str)) -> str (funcall ec (cat "(xa-air-mir-dump 'x64-alien-s' nil nil (" (xav-sd-xm-fns fs "") ")") ed)))
+         (xev (lambda ((fs str) (ed str)) -> str (funcall ec (cat "(xa-air-mir-dump-v2 'x64-alien-s' nil nil (" fs ")") ed)))
+         (a (lambda ((fs list) (ed str)) -> str (funcall ec (cat "(xa-air-a64-mir-dump-v2 'a64-alien-s' nil nil (" (xav-sd-am-fns fs "") ")") ed)))
+         (aev (lambda ((fs str) (ed str)) -> str (funcall ec (cat "(xa-air-a64-mir-dump-v2 'a64-alien-s' nil nil (" fs ")") ed)))
+         (afn (lambda ((s str)) -> str (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) " s " (ldp-post 29 30 31 2) (ret)")))
+         ;; Direct extern-c dumps (plain, srt=2 FP, and through a second leaf `h`).
+         (xd (funcall x (list (list "f" "t" "(15 0 'xsd_c') (12 4 8) (9 'c') (11 4 8) (21)")) "('c' 0)"))
+         (xd2 (funcall x (list (list "f" "t" "(15 0 'xsd_c') (12 4 8) (9 'c') (11 4 8) (21)")) "('c' 0 0 2 0)"))
+         (xd1 (funcall x (list (list "f" "t" "(15 0 'xsd_c') (12 4 8) (9 'c') (11 4 8) (21)")) "('c' 0 0 1 0)"))
+         (xhd (funcall x (list (list "h" "t" "(12 4 8) (9 'c') (11 4 8) (21)") (list "f" "t" "(15 0 'xsd_c') (12 4 8) (9 'xfn:h') (11 4 8) (21)")) "('c' 0)"))
+         (xhd2 (funcall x (list (list "h" "t" "(12 4 8) (9 'c') (11 4 8) (21)") (list "f" "t" "(15 0 'xsd_c') (12 4 8) (9 'xfn:h') (11 4 8) (21)")) "('c' 0 0 2 0)"))
+         (ad (funcall a (list (list "f" "t" (funcall afn "(adr-lbl 0 'xsd_c') (bl 'c')"))) "('c' 0)"))
+         (ad2 (funcall a (list (list "f" "t" (funcall afn "(adr-lbl 0 'xsd_c') (bl 'c')"))) "('c' 0 0 2 0)"))
+         (ad1 (funcall a (list (list "f" "t" (funcall afn "(adr-lbl 0 'xsd_c') (bl 'c')"))) "('c' 0 0 1 0)"))
+         (ahd (funcall a (list (list "h" "t" (funcall afn "(bl 'c')")) (list "f" "t" (funcall afn "(adr-lbl 0 'xsd_c') (movz 1 4 0) (bl 'h')"))) "('c' 0)"))
+         (ahd2 (funcall a (list (list "h" "t" (funcall afn "(bl 'c')")) (list "f" "t" (funcall afn "(adr-lbl 0 'xsd_c') (movz 1 4 0) (bl 'h')"))) "('c' 0 0 2 0)"))
+         ;; Callback dumps: direct and through a second leaf `h`, with and without forged `(ext-cb-sig (IDX 512))`.
+         (xi (funcall x (list (list "f" "t" "(1 10 7) (163 7 7) (15 0 'xsd_c') (12 4 8) (59 10) (11 4 8) (21)")) "('c' 0)"))
+         (xif (funcall xev "('xfn:f' 0 0 t ((0 'xfn:f') (1 10 7) (163 7 7) (15 0 'xsd_c') (12 4 8) (59 10) (11 4 8) (21)) nil (ev 1 (ext-cb-sig (5 512))))" "('c' 0)"))
+         (xhi (funcall x (list (list "h" "t" "(1 10 7) (163 7 7) (12 4 8) (59 10) (11 4 8) (21)") (list "f" "t" "(15 0 'xsd_c') (12 4 8) (9 'xfn:h') (11 4 8) (21)")) "('c' 0)"))
+         (xhif (funcall xev "('xfn:h' 0 0 t ((0 'xfn:h') (1 10 7) (163 7 7) (12 4 8) (59 10) (11 4 8) (21)) nil (ev 1 (ext-cb-sig (4 512)))) ('xfn:f' 0 0 t ((0 'xfn:f') (15 0 'xsd_c') (12 4 8) (9 'xfn:h') (11 4 8) (21)) nil)" "('c' 0)"))
+         (ai (funcall a (list (list "f" "t" (funcall afn "(mov-rr 9 0) (adr-lbl 0 'xsd_c') (blr 9)"))) "('c' 0)"))
+         (aif (funcall aev "('f' 0 0 t ((lbl 'f') (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 9 0) (adr-lbl 0 'xsd_c') (blr 9) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (ext-cb-sig (5 512))))" "('c' 0)"))
+         ;; On AArch64 `x0` is an argument register of the callback, which already refuses a static address in it; `aj`/`bx` test non-x0.
+         (aj (funcall a (list (list "f" "t" (funcall afn "(mov-rr 9 0) (movz 0 1 0) (adr-lbl 10 'xsd_c') (blr 9) (movz 10 0 0)"))) "('c' 0)"))
+         (bx (funcall a (list (list "f" "t" (funcall afn "(mov-rr 9 0) (movz 0 1 0) (adr-lbl 10 'xsd_c') (blr 9) (mov-rr 0 10)"))) "('c' 0)"))
+         (ahi (funcall a (list (list "h" "t" (funcall afn "(mov-rr 9 2) (blr 9)")) (list "f" "t" (funcall afn "(adr-lbl 0 'xsd_c') (movz 1 4 0) (bl 'h')"))) "('c' 0)"))
+         (ahif (funcall aev "('h' 0 0 t ((lbl 'h') (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 9 2) (blr 9) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (ext-cb-sig (4 512)))) ('f' 0 0 t ((lbl 'f') (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 'xsd_c') (movz 1 4 0) (bl 'h') (ldp-post 29 30 31 2) (ret)) nil)" "('c' 0)"))
+         (arg "static-derived pointer passed to an unknown or indirect callee")
+         (aarg "static-derived pointer passed in argument register 0")
+         (dis "disagrees with --extern-c-fp")
+         (cf "conflicting --extern-c-fp and --extern-c-fp-args")
+         (rows (lambda ((isa str) (d str) (d2 str) (d1 str) (hd str) (hd2 str) (ip str) (i str) (ifd str) (hi str) (hif str) (f str) (hf str) (b2 str) (hb2 str)) -> list
+                 (list (list (cat "sd-ret-" isa "-integer-pos") d ok "" "c=0:0:0:i")
+                       (list (cat "sd-ret-" isa "-wrap-integer-pos") hd ok "" "c=0:0:0:i")
+                       (list (cat "sd-ret-" isa "-void") d ok b "c=0:0:0:n")
+                       (list (cat "sd-ret-" isa "-wrap-void") hd ok b "c=0:0:0:n")
+                       (list (cat "sd-ret-" isa "-f64") d ok b "c=0:0:0" "c")
+                       (list (cat "sd-ret-" isa "-wrap-f64") hd ok b "c=0:0:0" "c")
+                       (list (cat "sd-ret-" isa "-unknown-cli") d ok b "c=0:0:0")
+                       (list (cat "sd-ret-" isa "-wrap-unknown-cli") hd ok b "c=0:0:0")
+                       (list (cat "sd-ret-" isa "-srt2-incomplete-cli") d2 ok b "c=0:0:0")
+                       (list (cat "sd-ret-" isa "-wrap-srt2-incomplete-cli") hd2 ok b "c=0:0:0")
+                       (list (cat "sd-ret-" isa "-srt2-cli-int-contradict") d2 ok dis "c=0:0:0:i")
+                       (list (cat "sd-ret-" isa "-srt2-cli-void-contradict") d2 ok dis "c=0:0:0:n")
+                       (list (cat "sd-ret-" isa "-srt1-cli-fp-contradict") d1 ok dis "c=0:0:0" "c")
+                       (list (cat "sd-ret-" isa "-cli-int-fp-contradict") d ok cf "c=0:0:0:i" "c")
+                       (list (cat "sd-ret-" isa "-no-signature") d ok b)
+                       (list (cat "sd-ret-" isa "-no-signature-f64") d ok b "" "c")
+                       (list (cat "sd-ret-" isa "-callback-integer-pos") ip ok "" (cat "@" f "=0:0:0"))
+                       (list (cat "sd-ret-" isa "-callback-void") i ok b2 (cat "@" f "=0:2:0"))
+                       (list (cat "sd-ret-" isa "-callback-f64") i ok b2 (cat "@" f "=0:1:0"))
+                       (list (cat "sd-ret-" isa "-callback-f64-forged-sig") ifd ok b2 (cat "@" f "=0:1:0"))
+                       (list (cat "sd-ret-" isa "-callback-integer-and-void") i ok b2 (cat "@" f "=0:0:0+0:2:0"))
+                       (list (cat "sd-ret-" isa "-callback-f64-and-integer") i ok b2 (cat "@" f "=0:1:0+0:0:0"))
+                       (list (cat "sd-ret-" isa "-callback-f64-and-integer-forged-sig") ifd ok b2 (cat "@" f "=0:1:0+0:0:0"))
+                       (list (cat "sd-ret-" isa "-callback-two-field") i ok b2 (cat "@" f "=0:0"))
+                       (list (cat "sd-ret-" isa "-wrap-callback-f64") hi ok hb2 (cat "@" hf "=0:1:0"))
+                       (list (cat "sd-ret-" isa "-wrap-callback-f64-forged-sig") hif ok hb2 (cat "@" hf "=0:1:0"))
+                       (list (cat "sd-ret-" isa "-wrap-callback-f64-and-integer") hi ok hb2 (cat "@" hf "=0:1:0+0:0:0"))
+                       (list (cat "sd-ret-" isa "-wrap-callback-f64-and-integer-forged-sig") hif ok hb2 (cat "@" hf "=0:1:0+0:0:0"))
+                       (list (cat "sd-ret-" isa "-wrap-callback-two-field") hi ok hb2 (cat "@" hf "=0:0"))))))
+    (append (funcall rows "x64" xd xd2 xd1 xhd xhd2 xi xi xif xhi xhif "xfn:f" "xfn:h" b b)
+            (funcall rows "a64" ad ad2 ad1 ahd ahd2 aj ai aif ahi ahif "f" "h" arg arg)
+            (list (list "sd-ret-x64-wrap-callback-integer-pos" xhi ok "" "@xfn:h=0:0:0")
+                  (list "sd-ret-x64-callback-alias-bare-first" xi ok b "@f=0:1:0,@xfn:f=0:0:0")
+                  (list "sd-ret-x64-callback-alias-xfn-first" xi ok b "@xfn:f=0:0:0,@f=0:1:0")
+                  (list "sd-ret-x64-callback-alias-bare-first-forged-sig" xif ok b "@f=0:1:0,@xfn:f=0:0:0")
+                  (list "sd-ret-x64-callback-alias-xfn-first-forged-sig" xif ok b "@xfn:f=0:0:0,@f=0:1:0")
+                  (list "sd-ret-x64-callback-diff-mask-forged-sig" xif ok b "@xfn:f=0:0:0+2:1:0")
+                  (list "sd-ret-a64-callback-diff-mask-forged-sig" aif ok arg "@f=0:0:0+2:1:0")
+                  (list "sd-ret-a64-callback-void-kept" bx ok b "@f=0:2:0")
+                  (list "sd-ret-a64-callback-integer-kept" bx ok b "@f=0:0:0")))))
+;; Quoted dump text `s` with its `extern-c` trailer for `c` and static rows `rs`.
+(def- xav-sd-ec ((s str) (rs str)) -> str (xav-sd-q (cat s " (extern-c ('c' 0)) (sdata-table " rs "))")))
+
+
+;; Every self-test case `(label dump-text sdf want-substring [extern-c-signatures [fp-functions]])` ("" = must pass).
 (def- xav-sd-cases () -> list
-  (append (xav-sd-cases-rows) (xav-sd-w2b-rows) (xav-sd-cases-ro) (xav-sd-cases-basic) (xav-sd-cases-cmp) (xav-sd-cases-call) (xav-sd-cases-stack)
+  (append (xav-sd-cases-stack-words) (xav-sd-cases-frame-reach) (xav-sd-cases-rows) (xav-sd-w2b-rows) (xav-sd-cases-ro) (xav-sd-cases-basic) (xav-sd-cases-cmp) (xav-sd-cases-call) (xav-sd-cases-stack)
           (xav-sd-cases-frame) (xav-sd-cases-fp) (xav-sd-cases-rel) (xav-sd-cases-atomic) (xav-sd-cases-isr)
           (xav-sd-cases-r3) (xav-sd-cases-r4) (xav-sd-cases-r5) (xav-sd-cases-r6) (xav-sd-cases-r7)
-          (xav-sd-cases-modres) (xav-sd-cases-setcc) (xav-sd-cases-hooks) (xav-sd-cases-mv-scrub) (xav-sd-cases-desc) (xav-sd-cases-mxcsr) (xav-sd-cases-rmw) (xav-sd-cases-sp31) (xav-sd-cases-carry) (xav-sd-cases-cas) (xav-sd-cases-ext-x64) (xav-sd-cases-ext-a64)))
+          (xav-sd-cases-modres) (xav-sd-cases-setcc) (xav-sd-cases-hooks) (xav-sd-cases-mv-scrub) (xav-sd-cases-desc) (xav-sd-cases-mxcsr) (xav-sd-cases-rmw) (xav-sd-cases-sp31) (xav-sd-cases-carry) (xav-sd-cases-cas) (xav-sd-cases-ext-x64) (xav-sd-cases-ext-a64) (xav-sd-cases-realign) (xav-sd-cases-extc-mask) (xav-sd-cases-extc-ret)))
 
 ;; Run every self-test case.
 (def- xav-sd-self-loop ((cs list) (n i64)) -> (pair bool str)
   (if (null cs)
     (cons t (cat "static-audit " (str n) "/" (str n)))
     (let* ((c (car cs)) (want (nth 3 c))
-           (got (xav-sd-run (nth 1 c) (nth 2 c))))
+           (got (xav-sd-run-sig (nth 1 c) (nth 2 c) (if (fx> (xav-list-len c) 4) (nth 4 c) "") (if (fx> (xav-list-len c) 5) (nth 5 c) ""))))
       (if (if (equal want "") (equal got "") (and (not (equal got "")) (fx>= (string-find got want 0) 0)))
         (xav-sd-self-loop (cdr cs) (fx+ n 1))
         (cons nil (cat "static-audit self-test " (nth 0 c) " expected '" want "', got '" got "'"))))))
@@ -1273,362 +1423,1173 @@
     ((not (car (car rs))) (car rs))
     (t (xav-sd-suites (cdr rs) (cons (cat (if (null acc) "" ", ") (cdr (car rs))) acc)))))
 
-;;; ---- 32-bit C values (`xa_irv_fs_abi.aln`) ----
-;;; A case is `(label isa rets rows body expected)`: `body` is function `f` (whose parameter words `rows` gives first), `rets` its
-;;; `tier2-v1` result list, and `expected` part of the error, or "" when the audit must pass. Imports: `i1` and `iw` take one
-;;; integer (`iw` returns `u32`), `i7` takes 7 and `i9` 9, `iv` returns `void`, and `iu` declares no argument count.
+;;; Forged dumps: taint through outgoing stack words and FP result registers, opaque callbacks, and `extern-c` trailer trust.
 
-;; ` i64` for each of `n` parameters.
-(def- xab-i64s ((n i64)) -> str (if (fx<= n 0) "" (cat " i64" (xab-i64s (fx- n 1)))))
-;; Run the audit on one case and return its error text.
-(def- xab-case-run ((c list)) -> str
-  (let* ((x64 (equal (nth 1 c) "x64")) (nm (if x64 "xfn:f" "f"))
-         (txt (xav-sd-q (cat (if x64 "(xa-air-mir-dump-v2 'x64-alien-s' nil nil ((" "(xa-air-a64-mir-dump-v2 'a64-alien-s' nil nil ((") "'" nm "' 0 0 t ((" (if x64 "0 '" "lbl '") nm "') " (nth 4 c)
-                 ") nil (ev 1 (air-fn 'f') (tier2-v1 (sig (params" (xab-i64s (if (equal (nth 0 c) "words-short") 2 (fx- (string-find (nth 3 c) "'" 1) 1))) ") (rets" (nth 2 c) ") legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (abi-table ('" nm "' " (nth 3 c)
-                 ") ('" (if x64 "xfn:" "") "g' 'ww' 'u32') ('" (if x64 "xfn:" "") "h' 'x' nil) ('iw' nil 'u32')))")))
-         (pr (try-parse-lisp txt)) (p (lambda ((n i64)) -> i64 (xav-ext-val-pack-b n nil 0 0)))
-         (exts (put (put (put (put (put (put (map) "i1" (funcall p 1)) "iw" (funcall p 1)) "i7" (funcall p 7)) "i9" (funcall p 9)) "iv" (xav-ext-val-pack-v (funcall p 0) t)) "iu" (funcall p -1))))
-    (if (not (and (vecp pr) (eq (at pr 0) 'ok) (pairp (at pr 1)))) "parse error"
-      (let* ((ab (xab-split (car (at pr 1)))) (oe (xab-ops-err (car ab))) (e (if (null oe) (xab-audit (car ab) (cdr ab) exts nil) oe))) (if (null e) "" e)))))
+;; x86-64 entry with `k` frame bytes below `rbp`: `body` between the canonical prologue and epilogue.
+(def- xav-relay-xf ((name str) (k i64) (body list)) -> list (list name 0 (fx+ k 8) t (cons (list 0 name) (xav-raw-fr body k)) nil '(ev 1)))
 
-;; Results: an undefined half may not be returned in any integer lane, and a tail jump keeps the promise of the leaf.
-(def- xab-cases-ret () -> list
-  (let ((u "undefined upper half"))
+;; Two-leaf x86-64 dump: `xfn:w` over `body` (callback in `rsi`), and `xfn:f` handing it a zeroed 24-byte stack buffer in `rdi`, then `post`.
+(def- xav-relay-x64 ((k i64) (body list) (post list)) -> list
+  (xav-raw-x64 (list (xav-relay-xf "xfn:w" k body)
+                    (xav-relay-xf "xfn:f" 40 (append '((1 11 7) (142 5 -32 0) (142 5 -24 0) (142 5 -16 0) (14 7 5 -32) (1 6 11) (9 "xfn:w")) post))) t))
+
+;; AArch64 counterpart: `w` over `body` with `k` bytes below `x29` and call evidence `calls`; `f` passes its buffer in `x0`, the callback in `x1`.
+(def- xav-relay-a64 ((k i64) (body list) (calls list) (post list)) -> list
+  (xav-raw-a64 (list (xav-raw-af "w" (xav-raw-afr (cons (list 'sub-i 31 31 k) body)) calls (fx+ k 16) nil)
+                    (xav-raw-af "f" (xav-raw-afr (append '((sub-i 31 31 64) (mov-rr 1 0) (movz 4 0 0) (stur-x 4 29 -48) (stur-x 4 29 -40) (stur-x 4 29 -32)
+                                                         (sub-i 0 29 48) (bl "w")) post)) '((10 (call "w") 1)) 80 nil))))
+
+;; The callee's result may be a pointer passed in an outgoing stack word at any offset, and a callback may keep one.
+;; `.rodata` obeys the same summary.
+(def- xav-x64-rows () -> list
+  (let* ((z '((4 0 0))) (esc "escaping param of xfn:w") (cb '((28 6 6) (5 "e" "rt_prim_oob") (1 10 6)))
+         (stk (lambda ((d i64) (post list)) -> list (append (list (list 3 4 d 7) '(4 7 0) '(9 "c_ret")) post)))
+         (out "pointer in an outgoing stack argument slot")
+         (dir (lambda ((d i64)) -> list
+                (xav-raw-x64 (list (xav-relay-xf "xfn:f" 136 (append '((28 7 7) (5 "e" "rt_prim_oob") (1 10 7) (142 5 -32 0) (14 7 5 -32))
+                                                           (list (list 3 4 d 7) '(4 7 0) '(59 10) '(4 0 0))))) t))))
     (list
-      (list "ret-i64" "x64" " i64" "'w' nil" "(1 0 7) (21)" u) (list "ret-i64-full-pos" "x64" " i64" "'x' nil" "(1 0 7) (21)" "")
-      (list "ret-i64-extended-pos" "x64" " i64" "'w' nil" "(56 0 7) (21)" "") (list "ret-void-pos" "x64" "" "'w' nil" "(1 0 7) (21)" "")
-      (list "ret-f64-pos" "x64" " f64" "'w' nil" "(1 0 7) (21)" "") (list "ret-lane2" "x64" " i64 i64" "'w' nil" "(4 0 1) (1 2 7) (21)" u)
-      (list "ret-lane2-pos" "x64" " i64 i64" "'w' nil" "(4 0 1) (56 2 7) (21)" "") (list "ret-ext-u32-as-i64" "x64" " i64" "'x' nil" "(12 4 8) (9 'iw') (11 4 8) (21)" u)
-      (list "ret-ext-u32-extended-pos" "x64" " i64" "'x' nil" "(12 4 8) (9 'iw') (56 0 0) (11 4 8) (21)" "")
-      (list "ret-ext-u32-raw" "x64" " i64" "'x' 'u32'" "(12 4 8) (9 'iw') (11 4 8) (21)" "not zero-extended from u32")
-      (list "ret-local-u32-pos" "x64" " i64" "'x' 'u32'" "(4 6 1) (12 4 8) (9 'xfn:g') (11 4 8) (21)" "")
-      (list "tail-ext-u32" "x64" " i64" "'x' 'u32'" "(7 'iw')" "tail jump to iw does not return u32") (list "tail-ext-u32-as-i64" "x64" " i64" "'x' nil" "(7 'iw')" "tail jump to iw returns an undefined upper half")
-      (list "tail-ext-u32-as-void-pos" "x64" "" "'x' nil" "(7 'iw')" "") (list "tail-local-u32-pos" "x64" " i64" "'x' 'u32'" "(4 6 1) (7 'xfn:g')" "")
-      (list "tail-local-i64" "x64" " i64" "'x' 'u32'" "(7 'xfn:h')" "tail jump to xfn:h does not return u32") (list "tail-local-i32" "x64" " i64" "'x' 'i32'" "(4 6 1) (7 'xfn:g')" "tail jump to xfn:g does not return i32")
-      (list "cond-tail-ext-u32" "x64" " i64" "'x' 'u32'" "(4 0 1) (28 7 7) (5 'e' 'iw') (21)" "tail jump to iw does not return u32")
-      (list "words-short" "x64" " i64" "'x' nil" "(4 0 1) (21)" "abi-table lists 1 integer words, but the signature has 2")
-      (list "a64-ret-i64" "a64" " i64" "'w' nil" "(ret)" u) (list "a64-ret-i64-extended-pos" "a64" " i64" "'w' nil" "(sbfm 0 0 0 31) (ret)" "") (list "a64-ret-void-pos" "a64" "" "'w' nil" "(ret)" "")
-      (list "a64-ret-lane2" "a64" " i64 i64" "'xw' nil" "(ret)" u) (list "a64-ret-ext-u32" "a64" " i64" "'x' nil" "(stp-pre 29 30 31 -2) (bl 'iw') (ldp-post 29 30 31 2) (ret)" u)
-      (list "a64-tail-ext-u32-as-i64" "a64" " i64" "'x' nil" "(b 'iw')" "tail jump to iw returns an undefined upper half") (list "a64-tail-local-u32-pos" "a64" " i64" "'x' 'u32'" "(movz 1 1 0) (b 'g')" ""))))
+      (list "x64-neg-stk-write" (xav-fwd-ec (xav-relay-x64 24 (funcall stk 0 '((4 1 7) (3 0 64 1) (4 0 0))) z) '(("c_ret" 966))) nil "unbounded-write")
+      (list "x64-neg-stk-read" (xav-fwd-ec (xav-relay-x64 24 (funcall stk 0 '((2 0 0 64) (4 0 0))) z) '(("c_ret" 966))) nil "unbounded-read")
+      (list "x64-neg-ret-word10" (xav-fwd-ec (xav-relay-x64 104 (funcall stk 80 nil) nil) '(("c_ret" 966))) nil esc)
+      (list "x64-pos-dropped-word10" (xav-fwd-ec (xav-relay-x64 104 (funcall stk 80 z) z) '(("c_ret" 966))) t nil)
+      (list "x64-neg-cb-word10" (xav-relay-x64 104 (append cb '((3 4 80 7) (4 7 0) (59 10) (4 0 0))) z) nil esc)
+      (list "x64-neg-direct-cb-word0" (funcall dir 0) nil out)
+      (list "x64-neg-direct-cb-word10" (funcall dir 80) nil out)
+      (list "x64-neg-rodata-word10"
+            (xav-fwd-ec (xav-raw-x64 (list (xav-relay-xf "xfn:w" 104 '((3 4 80 7) (4 7 0) (9 "c_mut_ro") (4 0 0)))
+                                         (xav-relay-xf "xfn:f" 8 '((15 7 "xbx_dr_0") (9 "xfn:w") (4 0 0)))) t) '(("c_mut_ro" 966))) nil "read-only .rodata")
+      (list "x64-neg-plain" (xav-relay-x64 8 (append cb '((59 10) (4 0 0))) z) nil esc)
+      (list "x64-neg-return" (xav-relay-x64 8 (append cb '((59 10))) nil) nil esc)
+      (list "x64-neg-cb-oob" (xav-relay-x64 8 (append cb '((59 10) (4 1 7) (3 0 64 1) (4 0 0))) z) nil esc)
+      (list "x64-neg-uninit"
+            (xav-raw-x64 (list (xav-relay-xf "xfn:w" 8 (append cb '((59 10) (4 0 0)))) (xav-relay-xf "xfn:f" 40 '((1 6 7) (14 7 5 -32) (9 "xfn:w") (4 0 0)))) t) nil esc)
+      (list "x64-neg-unused-arg"
+            (xav-raw-x64 (list (xav-relay-xf "xfn:w" 8 (append cb '((59 10) (4 0 0))))
+                              (xav-relay-xf "xfn:f" 40 '((1 6 7) (142 5 -32 0) (14 2 5 -32) (4 7 0) (9 "xfn:w") (4 0 0)))) t) nil "frame pointer in rdx")
+      (list "x64-neg-2hop"
+            (xav-raw-x64 (list (xav-relay-xf "xfn:w" 8 (append cb '((59 10) (4 0 0)))) (xav-relay-xf "xfn:v" 8 '((9 "xfn:w")))
+                              (xav-relay-xf "xfn:f" 40 '((1 6 7) (142 5 -32 0) (14 7 5 -32) (9 "xfn:v") (4 0 0)))) t) nil "escaping param of xfn:v"))))
 
-;; Calls: every declared argument word must be fully defined, in a register or on the stack.
-(def- xab-cases-call () -> list
-  (let ((r "call passes a 32-bit C value without extending it") (s "call passes a 32-bit C value on the stack without extending it") (a "call passes the address of a stack slot with an undefined upper half")
-        (x (lambda ((s str)) -> str (cat "(12 4 24) " s " (4 0 0) (11 4 24) (21)"))) (f (lambda ((s str)) -> str (cat "(stp-pre 29 30 31 -4) " s " (movz 0 0 0) (ldp-post 29 30 31 4) (ret)"))))
+(def- xav-a64-rows () -> list
+  (let* ((z '((movz 0 0 0))) (bad "pointer passed in x0") (cb '((cbz 1 "rt_prim_oob") (mov-rr 9 1)))
+         (stk (lambda ((d i64) (post list)) -> list (append (list (list 'str-x 0 31 d) '(movz 0 0 0) '(bl "c_ret")) post)))
+         (ret '((6 (call "c_ret") 1))) (ic '((6 (icall) 1))) (out "pointer in an outgoing stack argument slot")
+         (dir (lambda ((d i64)) -> list
+                (xav-raw-a64 (list (xav-raw-af "f" (xav-raw-afr (append '((sub-i 31 31 96) (cbz 0 "rt_prim_oob") (mov-rr 9 0) (movz 4 0 0) (stur-x 4 29 -16) (sub-i 1 29 16))
+                                                                (list (list 'str-x 1 31 d) '(movz 0 0 0) '(movz 1 0 0) '(blr 9) '(movz 0 0 0))))
+                                             '((12 (icall) 1)) 112 nil))))))
     (list
-      (list "arg-ext" "x64" " i64" "'w' nil" (funcall x "(9 'i1')") r) (list "arg-ext-pos" "x64" " i64" "'w' nil" (funcall x "(56 7 7) (9 'i1')") "")
-      (list "arg-ext-beyond-count-pos" "x64" " i64" "'xw' nil" (funcall x "(9 'i1')") "") (list "arg-local" "x64" " i64" "'xw' nil" (funcall x "(9 'xfn:g')") r)
-      (list "arg-no-count" "x64" " i64" "'xw' nil" (funcall x "(9 'iu')") r) (list "arg-tail" "x64" " i64" "'w' nil" "(7 'i1')" r) (list "arg-cond-tail" "x64" " i64" "'w' nil" "(4 0 1) (28 6 6) (5 'e' 'i1') (21)" r)
-      (list "arg7" "x64" " i64" "'w' nil" (funcall x "(3 4 0 7) (4 7 1) (9 'i7')") s) (list "arg7-extended-pos" "x64" " i64" "'w' nil" (funcall x "(56 0 7) (3 4 0 0) (4 7 1) (9 'i7')") "")
-      (list "arg7-not-an-arg-pos" "x64" " i64" "'w' nil" (funcall x "(3 4 8 7) (4 7 1) (9 'i7')") "") (list "arg9-third-word" "x64" " i64" "'w' nil" (funcall x "(3 4 16 7) (4 7 1) (9 'i9')") s)
-      (list "arg7-low-half-stored-pos" "x64" " i64" "'w' nil" (funcall x "(3 4 0 7) (4 7 1) (136 4 4 7) (9 'i7')") "") (list "arg7-tail" "x64" " i64" "'w' nil" "(3 4 8 7) (4 7 1) (7 'i7')" s)
-      (list "arg7-reused-by-callee" "x64" " i64" "'w' 'u32'" "(12 4 24) (56 0 7) (3 4 0 0) (4 7 1) (9 'i7') (2 0 4 0) (11 4 24) (21)" "not zero-extended from u32")
-      (list "arg-slot-address" "x64" " i64" "'w' nil" (funcall x "(3 4 8 7) (14 7 4 8) (9 'i1')") a) (list "arg-other-slot-address-pos" "x64" " i64" "'w' nil" (funcall x "(3 4 8 7) (14 7 4 16) (9 'i1')") "")
-      (list "a64-arg" "a64" " i64" "'w' nil" (funcall f "(bl 'i1')") r) (list "a64-arg-pos" "a64" " i64" "'w' nil" (funcall f "(sbfm 0 0 0 31) (bl 'i1')") "") (list "a64-arg-tail" "a64" " i64" "'w' nil" "(b 'i1')" r)
-      (list "a64-arg9" "a64" " i64" "'w' nil" (funcall f "(str-x 0 31 0) (movz 0 1 0) (bl 'i9')") s) (list "a64-arg9-pair" "a64" " i64" "'xw' nil" (funcall f "(stp-off 1 0 31 0) (movz 0 1 0) (movz 1 1 0) (bl 'i9')") s)
-      (list "a64-arg9-extended-pos" "a64" " i64" "'w' nil" (funcall f "(sbfm 9 0 0 31) (str-x 9 31 0) (movz 0 1 0) (bl 'i9')") "") (list "a64-arg9-tail" "a64" " i64" "'w' nil" "(str-x 0 31 0) (movz 0 1 0) (b 'i9')" s))))
+      (list "a64-neg-stk-write" (xav-fwd-ec (xav-relay-a64 16 (funcall stk 0 '((movz 1 7 0) (str-x 1 0 64) (movz 0 0 0))) '((6 (call "c_ret") 1)) z) '(("c_ret" 255))) nil bad)
+      (list "a64-neg-stk-read" (xav-fwd-ec (xav-relay-a64 16 (funcall stk 0 '((ldr-x 0 0 64) (movz 0 0 0))) ret z) '(("c_ret" 255))) nil bad)
+      (list "a64-neg-ret-word8" (xav-fwd-ec (xav-relay-a64 80 (funcall stk 64 nil) ret nil) '(("c_ret" 255))) nil bad)
+      (list "a64-neg-ret-word10" (xav-fwd-ec (xav-relay-a64 96 (funcall stk 80 nil) ret nil) '(("c_ret" 255))) nil bad)
+      (list "a64-pos-dropped-word10" (xav-fwd-ec (xav-relay-a64 96 (funcall stk 80 z) ret z) '(("c_ret" 255))) t nil)
+      (list "a64-neg-cb-word8" (xav-relay-a64 80 (append cb '((str-x 0 31 64) (movz 0 0 0) (blr 9) (movz 0 0 0))) '((8 (icall) 1)) z) nil bad)
+      (list "a64-neg-direct-cb-word0" (funcall dir 0) nil out)
+      (list "a64-neg-direct-cb-word8" (funcall dir 64) nil out)
+      (list "a64-neg-rodata-word8"
+            (xav-fwd-ec (xav-raw-a64 (list (xav-raw-af "w" (xav-raw-afr '((sub-i 31 31 80) (str-x 0 31 64) (movz 0 0 0) (bl "c_mut_ro") (movz 0 0 0))) '((6 (call "c_mut_ro") 1)) 96 nil)
+                                         (xav-raw-af "f" (xav-raw-afr '((adr-lbl 0 "xbx_dr_0") (bl "w") (movz 0 0 0))) '((4 (call "w") 1)) 16 nil))) '(("c_mut_ro" 255)))
+            nil "read-only .rodata")
+      (list "a64-neg-plain" (xav-relay-a64 16 (append cb '((blr 9) (movz 0 0 0))) ic z) nil bad)
+      (list "a64-neg-return" (xav-relay-a64 16 (append cb '((blr 9))) ic nil) nil bad)
+      (list "a64-neg-cb-oob" (xav-relay-a64 16 (append cb '((blr 9) (movz 1 7 0) (str-x 1 0 64) (movz 0 0 0))) ic z) nil bad)
+      (list "a64-neg-uninit"
+            (xav-raw-a64 (list (xav-raw-af "w" (xav-raw-afr (append cb '((blr 9) (movz 0 0 0)))) '((5 (icall) 1)) 16 nil)
+                              (xav-raw-af "f" (xav-raw-afr '((sub-i 31 31 64) (mov-rr 1 0) (sub-i 0 29 48) (bl "w") (movz 0 0 0))) '((6 (call "w") 1)) 80 nil))) nil bad)
+      (list "a64-neg-unused-arg"
+            (xav-raw-a64 (list (xav-raw-af "w" (xav-raw-afr (append cb '((blr 9) (movz 0 0 0)))) '((5 (icall) 1)) 16 nil)
+                              (xav-raw-af "f" (xav-raw-afr '((sub-i 31 31 32) (mov-rr 1 0) (movz 4 0 0) (stur-x 4 29 -16) (sub-i 2 29 16) (movz 0 0 0) (bl "w") (movz 0 0 0)))
+                                         '((9 (call "w") 1)) 48 nil))) nil "pointer passed in x2")
+      ;; A stale call-clobbered register left in an argument position of a callback wrapper is no pointer.
+      (list "a64-pos-stale-arg"
+            (xav-raw-a64 (list (xav-raw-af "w" (xav-raw-afr '((cbz 0 "rt_prim_oob") (mov-rr 9 0) (movz 0 1 0) (blr 9))) '((6 (icall) 1)) 16 nil)
+                              (xav-raw-af "f" (xav-raw-afr '((sub-i 31 31 16) (stur-x 19 29 -16) (mov-rr 19 0) (bl "w") (mov-rr 0 19) (bl "w") (ldur-x 19 29 -16)))
+                                         '((6 (call "w") 1) (8 (call "w") 1)) 32 nil))) t nil))))
 
-;; Frame addresses and unknown argument counts next to a partly defined slot. The first case is a 16-byte stack buffer whose second
-;; word holds an unextended parameter, the second one an import that may take a seventh argument.
-(def- xab-cases-reach () -> list
-  (let ((a "call passes the address of a stack slot with an undefined upper half") (n "call with an unknown argument count may pass a 32-bit C value on the stack")
-        (f (lambda ((s str)) -> str (cat "(18 5) (1 5 4) (20 0) " s " (1 4 5) (19 5) (21)"))) (g (lambda ((s str)) -> str (cat "(stp-pre 29 30 31 -6) " s " (movz 0 0 0) (ldp-post 29 30 31 6) (ret)")))
-        (zs " (4 7 0) (4 6 0) (4 2 0) (4 1 0) (4 8 0) (4 9 0) (9 'iu')") (w7 "'xxxxxxw' nil"))
+;; Under `--allow-fp-simd`, a pointer-returning `extern-c` leaves no FP result for its caller, for a local wrapper's caller, or for `ret`.
+(def- xav-relay-fp-rows ((is-x64 bool)) -> list
+  (let* ((ec '(("c_ret_fp" 0 0 0))) (ec1 '(("c_ret_fp" 0 0 2))) (cls (lambda ((ty str)) -> list
+           (list 'tier2-v1 (list 'sig '(params) (list 'rets ty) 'legacy) '(layout) 0 0 '(entry-copy 0 0) '(calls))))
+         (acs (lambda ((s str)) -> list (list 'csp-v1 0 -1 '(imap) '(def) '(use) (list 'calls (list 3 (list 'call s) 1)))))
+         (xl (lambda ((n str) (body list) (ty str)) -> list
+               (list n 0 8 t (append (list (list 0 n) '(12 4 8)) (append body '((11 4 8) (21)))) nil (list 'ev 1 (funcall cls ty)))))
+         (v1 (lambda ((g list) (mid list)) -> list
+               (xav-raw-x64 (append (list (list "xfn:w" 0 8 t '((0 "xfn:w") (12 4 8) (9 "c_ret_fp") (11 4 8) (21)) nil))
+                             (append mid (list (list "xfn:g" 0 8 t (append '((0 "xfn:g") (12 4 8)) (append g '((11 4 8) (21)))) nil)))) nil)))
+         (al (lambda ((n str) (c str) (post list) (ty str)) -> list
+               (list n 0 16 t (cons (list 'lbl n) (xav-raw-afr (cons (list 'bl c) post))) nil (list 'ev 1 (funcall acs c) (funcall cls ty)))))
+         (x2 (lambda ((ty str)) -> list (xav-raw-x64 (list (funcall xl "xfn:w" '((9 "c_ret_fp")) ty) (funcall xl "xfn:g" '((9 "xfn:w") (80 0 0)) "i64")) t)))
+         (a2 (lambda ((ty str)) -> list (xav-raw-a64 (list (funcall al "w" "c_ret_fp" nil ty) (funcall al "g" "w" '((fmov-xd 0 0)) "i64"))))))
+    (if is-x64
+      (list
+        (list "x64-neg-ret" (xav-fwd-ec (xav-relay-x64 8 '((9 "c_ret_fp") (80 0 0)) nil) '(("c_ret_fp" 128 0 0))) nil "register xmm0 after")
+        (list "x64-neg-fp-ret-oob" (xav-fwd-ec (xav-relay-x64 8 '((9 "c_ret_fp") (80 0 0) (4 1 7) (3 0 64 1) (4 0 0)) '((4 0 0))) '(("c_ret_fp" 128 0 0))) nil "register xmm0 after")
+        (list "x64-neg-wrapper" (xav-fwd-ec (funcall x2 "i64") ec1) nil "xfn:g@3: read of call-clobbered XMM register xmm0")
+        (list "x64-neg-fp-ret" (xav-fwd-ec (funcall x2 "f64") ec) nil "xfn:w@4: read of call-clobbered XMM register xmm0")
+        (list "x64-pos-fp-ret" (xav-fwd-ec (funcall x2 "f64") ec1) t nil)
+        ;; A `-v1` dump names no return class: it follows from `xmm0` at every `ret` and tail jump.
+        (list "x64-neg-v1-wrapper" (xav-fwd-ec (funcall v1 '((9 "xfn:w") (80 0 0)) nil) ec) nil "xfn:g@3: read of call-clobbered XMM register xmm0")
+        (list "x64-neg-v1-tail" (xav-fwd-ec (funcall v1 '((9 "xfn:t") (80 0 0)) (list (list "xfn:t" 0 0 t '((0 "xfn:t") (7 "xfn:w")) nil))) ec) nil
+          "xfn:g@3: read of call-clobbered XMM register xmm0")
+        (list "x64-pos-v1-fp-ret" (xav-fwd-ec (funcall v1 '((9 "xfn:t") (80 0 0)) (list (list "xfn:t" 0 0 t '((0 "xfn:t") (7 "xfn:w")) nil))) ec1) t nil))
+      (list
+        (list "a64-neg-ret" (xav-fwd-ec (xav-relay-a64 16 '((bl "c_ret_fp") (fmov-xd 0 0)) '((4 (call "c_ret_fp") 1)) nil) '(("c_ret_fp" 1 0 0))) nil "register v0 after")
+        (list "a64-neg-fp-ret-oob" (xav-fwd-ec (xav-relay-a64 16 '((bl "c_ret_fp") (fmov-xd 0 0) (movz 1 7 0) (str-x 1 0 64) (movz 0 0 0)) '((4 (call "c_ret_fp") 1))
+                                               '((movz 0 0 0))) '(("c_ret_fp" 1 0 0))) nil "register v0 after")
+        (list "a64-neg-wrapper" (xav-fwd-ec (funcall a2 "i64") ec1) nil "g@4: read of call-clobbered NEON/FP register v0")
+        (list "a64-neg-fp-ret" (xav-fwd-ec (funcall a2 "f64") ec) nil "w@6: read of call-clobbered NEON/FP register v0")
+        (list "a64-pos-fp-ret" (xav-fwd-ec (funcall a2 "f64") ec1) t nil)))))
+
+;; `f`'s stack buffer comes back through `w` and `sym`, declared by the trailer entry `e`.
+(def- xav-trailer-trust-dump ((is-x64 bool) (sym str) e) -> list
+  (xav-fwd-ec (if is-x64 (xav-relay-x64 8 (list (list 9 sym)) nil) (xav-relay-a64 16 (list (list 'bl sym)) (list (list 4 (list 'call sym) 1)) nil)) (list e)))
+
+;; Scalar-flag corroboration requires `--extern-c-scalar`, never allows both roles for one symbol, and leaves no maskless blind spot.
+(def- xav-trailer-trust-tests ((is-x64 bool) (rt-b list)) -> (? str)
+  (let* ((rt-ec (xav-rt-int-rets (xav-rt-with-allow-extern-c rt-b) '("c_fn" "cr" "c_get" "@xfn:top" "@top")))
+         (sc (lambda ((s str)) -> list (xav-rt-with-extc-scalars rt-ec (cdr (xav-parse-extc-scalar s nil)))))
+         (p (if is-x64 "x64-trailer-" "a64-trailer-")) (arch (if is-x64 "x86-64" "aarch64")) (m (if is-x64 128 1))
+         (bad (if is-x64 "escaping param of xfn:w" "pointer passed in x0"))
+         (d1 (xav-trailer-trust-dump is-x64 "c_fn" (list "c_fn" m 0 1)))
+         (cb (if is-x64
+               (xav-raw-x64 (list (xav-raw-xf "xfn:top" (xav-raw-fr '((4 7 1) (9 "c_get") (28 0 0) (5 "e" "rt_prim_oob") (1 10 0) (4 7 0) (4 6 0) (4 2 0) (4 1 0) (4 8 0) (4 9 0) (59 10)) 8) '(ev 1 (ext-cb-ret 6)))) t)
+               (xav-raw-a64 (list (xav-raw-af "top" (xav-raw-afr '((movz 0 1 0) (bl "c_get") (cbz 0 "rt_prim_oob") (mov-rr 9 0) (blr 9)))
+                                            '((4 (call "c_get") 1) (7 (icall) 1)) 16 '((ext-cb-ret 4))))))))
+    (or (xav-fs-run-rows (list (list (cat p "pos-trusted") d1 t nil))
+          (xav-rt-with-extc-fp-args (funcall sc "c_a,c_fn") (cdr (xav-parse-extc-fp-args "c_fn=0:0:1:i" nil))) arch t)
+        (xav-fs-run-rows (list (list (cat p "neg-void-trusted") d1 nil (if is-x64 "clobbered register passed in rax" "dead register in x0")))
+          (xav-rt-with-extc-fp-args (funcall sc "c_a,c_fn") (cdr (xav-parse-extc-fp-args "c_fn=0:0:1:n" nil))) arch t)
+        (xav-fs-run-rows (list (list (cat p "neg-untrusted") d1 nil bad)
+                               (list (cat p "neg-bare") (xav-trailer-trust-dump is-x64 "cr" "cr") nil bad)) rt-ec arch t)
+        (xav-fs-run-rows (list (list (cat p "neg-other-symbol") d1 nil bad)) (funcall sc "c_other") arch t)
+        (xav-fs-run-rows (list (list (cat p "neg-flag0") (xav-trailer-trust-dump is-x64 "c_fn" (list "c_fn" m 0 0)) nil bad)) (funcall sc "c_fn") arch t)
+        (xav-fs-run-rows (list (list (cat p "neg-scalar-cb-ret") (xav-fwd-ec cb (list (list "c_get" m 0 1))) nil "declares scalar-returning")) rt-ec arch t)
+        (xav-fs-run-rows (list (list (cat p "pos-cb-ret") (xav-fwd-ec cb (list (list "c_get" m))) t nil)) rt-ec arch t)
+        (xav-fs-run-rows (list (list (cat p "neg-both-roles") (xav-trailer-trust-dump is-x64 "c_fn" (list "c_fn" m)) nil "also allowlisted by --allow-extern-leaf"))
+          (xav-fwd-rt-el rt-ec "c_fn:1:gpr:0") arch t))))
+
+;; Strictly def-proven `xmm0`/`v0` unclobbering across pointer/int return exploit variants
+;; (noop callback, void/i64 extern-c, local no-op helper, tail-jump to non-trans-set local no-op -- both escape and OOB)
+;; plus scalar-returning `extern-c` FP reads (`movq rax, xmm0 / fmov x0, d0 -> write +4096`) and positive controls.
+(def- xav-fp-unclob-rows ((is-x64 bool)) -> list
+  (let* ((cls (lambda ((ty str)) -> list
+                (list 'tier2-v1 (list 'sig '(params) (list 'rets ty) 'legacy) '(layout) 0 0 '(entry-copy 0 0) '(calls))))
+         (acs (lambda ((cs list)) -> list (list 'csp-v1 0 -1 '(imap) '(def) '(use) (cons 'calls cs))))
+         (xl (lambda ((n str) (body list) (ty str)) -> list
+               (list n 0 8 t (append (list (list 0 n) '(12 4 8)) (append body '((11 4 8) (21)))) nil (list 'ev 1 (funcall cls ty)))))
+         (al (lambda ((n str) (body list) (cs list) (ty str)) -> list
+               (list n 0 16 t (cons (list 'lbl n) (xav-raw-afr body)) nil (list 'ev 1 (funcall acs cs) (funcall cls ty)))))
+         (ec-all '(("c_ret_ptr" 0 0 0 0) ("c_i64" 0 0 1 0) ("c_ret_fp" 0 0 2 0))))
+    (if is-x64
+      (let* ((noop-i (list "xfn:noop_i" 0 0 t '((0 "xfn:noop_i") (4 0 0) (21)) nil (list 'ev 1 (funcall cls "i64"))))
+             (noop-f (list "xfn:noop_f" 0 0 t '((0 "xfn:noop_f") (21)) nil (list 'ev 1 (funcall cls "f64"))))
+             (def-f (list "xfn:def_f" 0 0 t '((0 "xfn:def_f") (168 0 0) (21)) nil (list 'ev 1 (funcall cls "f64"))))
+             (oob '((80 0 0) (4 1 7) (3 0 4096 1) (4 0 0)))
+             (mk (lambda ((fns list)) -> list (xav-fwd-ec (xav-raw-x64 fns t) ec-all))))
+        (list
+          ;; Variant 1: c_ret_ptr -> noop callback (escape + OOB)
+          (list "x64-neg-cb-esc" (funcall mk (list (funcall xl "xfn:f" '((1 10 7) (28 10 10) (5 "e" "rt_prim_oob") (9 "c_ret_ptr") (59 10) (80 0 0)) "i64"))) nil "register xmm0")
+          (list "x64-neg-cb-oob" (funcall mk (list (funcall xl "xfn:f" (append '((1 10 7) (28 10 10) (5 "e" "rt_prim_oob") (9 "c_ret_ptr") (59 10)) oob) "i64"))) nil "register xmm0")
+          ;; Variant 2: c_ret_ptr -> void/i64 extern-c (with --extern-c-scalar!) (escape + OOB)
+          (list "x64-neg-i64ec-esc" (funcall mk (list (funcall xl "xfn:f" '((9 "c_ret_ptr") (9 "c_i64") (80 0 0)) "i64"))) nil "register xmm0")
+          (list "x64-neg-i64ec-after-ptr-oob" (funcall mk (list (funcall xl "xfn:f" (append '((9 "c_ret_ptr") (9 "c_i64")) oob) "i64"))) nil "register xmm0")
+          ;; Variant 3: c_ret_ptr -> local no-op helper (i64 and f64, escape + OOB)
+          (list "x64-neg-locnoop-i-esc" (funcall mk (list noop-i (funcall xl "xfn:f" '((9 "c_ret_ptr") (9 "xfn:noop_i") (80 0 0)) "i64"))) nil "register xmm0")
+          (list "x64-neg-locnoop-i-oob" (funcall mk (list noop-i (funcall xl "xfn:f" (append '((9 "c_ret_ptr") (9 "xfn:noop_i")) oob) "i64"))) nil "register xmm0")
+          (list "x64-neg-locnoop-f-esc" (funcall mk (list noop-f (funcall xl "xfn:f" '((9 "c_ret_ptr") (9 "xfn:noop_f") (80 0 0)) "i64"))) nil "register xmm0")
+          (list "x64-neg-locnoop-f-oob" (funcall mk (list noop-f (funcall xl "xfn:f" (append '((9 "c_ret_ptr") (9 "xfn:noop_f")) oob) "i64"))) nil "register xmm0")
+          ;; Variant 4: c_ret_ptr -> tail-jump to non-trans-set local no-op (escape + OOB)
+          (list "x64-neg-tailnoop-esc"
+                (funcall mk (list noop-f (list "xfn:w" 0 8 t '((0 "xfn:w") (12 4 8) (9 "c_ret_ptr") (11 4 8) (7 "xfn:noop_f")) nil (list 'ev 1 (funcall cls "f64")))
+                                  (funcall xl "xfn:f" '((9 "xfn:w") (80 0 0)) "i64"))) nil "register xmm0")
+          (list "x64-neg-tailnoop-oob"
+                (funcall mk (list noop-f (list "xfn:w" 0 8 t '((0 "xfn:w") (12 4 8) (9 "c_ret_ptr") (11 4 8) (7 "xfn:noop_f")) nil (list 'ev 1 (funcall cls "f64")))
+                                  (funcall xl "xfn:f" (cons '(9 "xfn:w") oob) "i64"))) nil "register xmm0")
+          ;; i64 extern-c (with --extern-c-scalar) -> movq rax, xmm0 -> write +4096
+          (list "x64-neg-i64ec-oob" (funcall mk (list (funcall xl "xfn:f" (cons '(9 "c_i64") oob) "i64"))) nil "register xmm0")
+          ;; Positive controls: must-def local helper, corroborated --extern-c-fp, and clean id_f64
+          (list "x64-pos-mustdef-local" (funcall mk (list def-f (funcall xl "xfn:f" '((9 "c_ret_ptr") (9 "xfn:def_f") (80 0 0)) "i64"))) t nil)
+          (list "x64-pos-extc-fp" (funcall mk (list (funcall xl "xfn:f" '((9 "c_ret_ptr") (9 "c_ret_fp") (80 0 0)) "i64"))) t nil)
+          (list "x64-pos-clean-id-f64" (funcall mk (list noop-f (funcall xl "xfn:f" '((168 0 0) (9 "xfn:noop_f") (80 0 0)) "i64"))) t nil)
+          ;; Negative control: passing call-clobbered xmm1 to FP-taking extern-c `c_fp2` (and wrapper) is rejected.
+          (list "x64-neg-clob-fp-extc"
+                (xav-fwd-ec (xav-raw-x64 (list (funcall xl "xfn:f" '((9 "c_i64") (168 0 0) (9 "c_fp2") (4 0 0)) "i64")) t)
+                  '(("c_i64" 0 0 1 0) ("c_fp2" 0 0 1 3)))
+                nil "call-clobbered XMM register xmm1 passed to c_fp2")
+          (list "x64-neg-clob-fp-wrap"
+                (xav-fwd-ec (xav-raw-x64 (list (funcall xl "xfn:wfp" '((9 "c_fp2") (4 0 0)) "i64")
+                                             (funcall xl "xfn:f" '((9 "c_i64") (168 0 0) (9 "xfn:wfp") (4 0 0)) "i64")) t)
+                  '(("c_i64" 0 0 1 0) ("c_fp2" 0 0 1 3)))
+                nil "call-clobbered XMM register xmm1 passed to xfn:wfp")
+          ;; Positive control with --allow-fp-simd: integer-only extern-c wrapper (`fpm = 0`) passes.
+          (list "x64-pos-int-wrap-fp"
+                (xav-fwd-ec (xav-raw-x64 (list (funcall xl "xfn:shut" '((9 "c_close") (4 0 0)) "i64")
+                                             (funcall xl "xfn:f" '((9 "c_i64") (9 "xfn:shut") (4 0 0)) "i64")) t)
+                  '(("c_i64" 0 0 1 0) ("c_close" 0 0 1 0)))
+                t nil)))
+      (let* ((noop-i (list "noop_i" 0 0 t '((lbl "noop_i") (movz 0 0 0) (ret)) nil (list 'ev 1 (funcall acs nil) (funcall cls "i64"))))
+             (noop-f (list "noop_f" 0 0 t '((lbl "noop_f") (ret)) nil (list 'ev 1 (funcall acs nil) (funcall cls "f64"))))
+             (def-f (list "def_f" 0 0 t '((lbl "def_f") (fmov-di 0 0) (ret)) nil (list 'ev 1 (funcall acs nil) (funcall cls "f64"))))
+             (oob '((fmov-xd 0 0) (movz 1 7 0) (str-x 1 0 4096) (movz 0 0 0)))
+             (mk (lambda ((fns list)) -> list (xav-fwd-ec (xav-raw-a64 fns) ec-all))))
+        (list
+          ;; Variant 1: c_ret_ptr -> noop callback (escape + OOB)
+          (list "a64-neg-cb-esc"
+                (funcall mk (list (list "f" 0 32 t (cons '(lbl "f") (xav-raw-afr '((sub-i 31 31 16) (stur-x 19 29 -16) (mov-rr 19 0) (cbz 19 "rt_prim_oob") (bl "c_ret_ptr") (mov-rr 9 19) (blr 9) (fmov-xd 0 0) (ldur-x 19 29 -16))))
+                                        nil (list 'ev 1 (funcall acs '((7 (call "c_ret_ptr") 1) (9 (icall) 1))) (funcall cls "i64"))))) nil "register v0")
+          (list "a64-neg-cb-oob"
+                (funcall mk (list (list "f" 0 32 t (cons '(lbl "f") (xav-raw-afr (append '((sub-i 31 31 16) (stur-x 19 29 -16) (mov-rr 19 0) (cbz 19 "rt_prim_oob") (bl "c_ret_ptr") (mov-rr 9 19) (blr 9)) (append oob '((ldur-x 19 29 -16))))))
+                                        nil (list 'ev 1 (funcall acs '((7 (call "c_ret_ptr") 1) (9 (icall) 1))) (funcall cls "i64"))))) nil "register v0")
+          ;; Variant 2: c_ret_ptr -> void/i64 extern-c (with --extern-c-scalar!) (escape + OOB)
+          (list "a64-neg-i64ec-esc"
+                (funcall mk (list (funcall al "f" '((bl "c_ret_ptr") (bl "c_i64") (fmov-xd 0 0))
+                                    '((3 (call "c_ret_ptr") 1) (4 (call "c_i64") 1)) "i64"))) nil "register v0")
+          (list "a64-neg-i64ec-after-ptr-oob"
+                (funcall mk (list (funcall al "f" (append '((bl "c_ret_ptr") (bl "c_i64")) oob)
+                                    '((3 (call "c_ret_ptr") 1) (4 (call "c_i64") 1)) "i64"))) nil "register v0")
+          ;; Variant 3: c_ret_ptr -> local no-op helper (i64 and f64, escape + OOB)
+          (list "a64-neg-locnoop-i-esc"
+                (funcall mk (list noop-i (funcall al "f" '((bl "c_ret_ptr") (bl "noop_i") (fmov-xd 0 0))
+                                           '((3 (call "c_ret_ptr") 1) (4 (call "noop_i") 1)) "i64"))) nil "register v0")
+          (list "a64-neg-locnoop-i-oob"
+                (funcall mk (list noop-i (funcall al "f" (append '((bl "c_ret_ptr") (bl "noop_i")) oob)
+                                           '((3 (call "c_ret_ptr") 1) (4 (call "noop_i") 1)) "i64"))) nil "register v0")
+          (list "a64-neg-locnoop-f-esc"
+                (funcall mk (list noop-f (funcall al "f" '((bl "c_ret_ptr") (bl "noop_f") (fmov-xd 0 0))
+                                           '((3 (call "c_ret_ptr") 1) (4 (call "noop_f") 1)) "i64"))) nil "register v0")
+          (list "a64-neg-locnoop-f-oob"
+                (funcall mk (list noop-f (funcall al "f" (append '((bl "c_ret_ptr") (bl "noop_f")) oob)
+                                           '((3 (call "c_ret_ptr") 1) (4 (call "noop_f") 1)) "i64"))) nil "register v0")
+          ;; Variant 4: c_ret_ptr -> tail-jump to non-trans-set local no-op (escape + OOB)
+          (list "a64-neg-tailnoop-esc"
+                (funcall mk (list noop-f
+                                  (list "w" 0 16 t '((lbl "w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_ret_ptr") (mov-rr 31 29) (ldp-post 29 30 31 2) (b "noop_f"))
+                                        nil (list 'ev 1 (funcall acs '((3 (call "c_ret_ptr") 1))) (funcall cls "f64")))
+                                  (funcall al "f" '((bl "w") (fmov-xd 0 0)) '((3 (call "w") 1)) "i64"))) nil "register v0")
+          (list "a64-neg-tailnoop-oob"
+                (funcall mk (list noop-f
+                                  (list "w" 0 16 t '((lbl "w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_ret_ptr") (mov-rr 31 29) (ldp-post 29 30 31 2) (b "noop_f"))
+                                        nil (list 'ev 1 (funcall acs '((3 (call "c_ret_ptr") 1))) (funcall cls "f64")))
+                                  (funcall al "f" (cons '(bl "w") oob) '((3 (call "w") 1)) "i64"))) nil "register v0")
+          ;; i64 extern-c (with --extern-c-scalar) -> fmov x0, d0 -> write +4096
+          (list "a64-neg-i64ec-oob"
+                (funcall mk (list (funcall al "f" (cons '(bl "c_i64") oob) '((3 (call "c_i64") 1)) "i64"))) nil "register v0")
+          ;; Positive controls: must-def local helper, corroborated --extern-c-fp, and clean id_f64
+          (list "a64-pos-mustdef-local"
+                (funcall mk (list def-f (funcall al "f" '((bl "c_ret_ptr") (bl "def_f") (fmov-xd 0 0))
+                                          '((3 (call "c_ret_ptr") 1) (4 (call "def_f") 1)) "i64"))) t nil)
+          (list "a64-pos-extc-fp"
+                (funcall mk (list (funcall al "f" '((bl "c_ret_ptr") (bl "c_ret_fp") (fmov-xd 0 0))
+                                    '((3 (call "c_ret_ptr") 1) (4 (call "c_ret_fp") 1)) "i64"))) t nil)
+          (list "a64-pos-clean-id-f64"
+                (funcall mk (list noop-f (funcall al "f" '((fmov-di 0 0) (bl "noop_f") (fmov-xd 0 0))
+                                           '((4 (call "noop_f") 1)) "i64"))) t nil))))))
+
+;; Preserve outgoing-slot pointer taint across atomic RMW and partial-width (<8B) stores on BOTH x86-64 and AArch64.
+(def- xav-out-rmw-rows ((is-x64 bool)) -> list
+  (if is-x64
+    (let ((mk (lambda ((mid list)) -> list
+                (xav-raw-x64 (list (xav-raw-xf "xfn:f"
+                                    (xav-raw-fr (append '((1 10 7) (28 10 10) (5 "e" "rt_prim_oob") (14 8 5 -16) (3 4 0 8) (4 9 0))
+                                                 (append mid '((59 10) (4 0 0)))) 24) '(ev 1))) t))))
+      (list
+        (list "x64-neg-out-lock-xadd" (funcall mk '((72 4 0 9))) nil "outgoing stack argument")
+        (list "x64-neg-out-lock-cmpxchg" (funcall mk '((4 0 0) (74 4 0 9))) nil "outgoing stack argument")
+        (list "x64-neg-out-partial-32b" (funcall mk '((136 4 0 9))) nil "outgoing stack argument")
+        (list "x64-pos-out-full-64b-clr" (funcall mk '((3 4 0 9))) t nil)))
+    (let ((mk (lambda ((mid list)) -> list
+                (xav-raw-a64 (list (xav-raw-af "f"
+                                    (xav-raw-afr (append '((sub-i 31 31 32) (mov-rr 9 0) (cbz 9 "rt_prim_oob") (movz 4 0 0) (stur-x 4 29 -16) (sub-i 8 29 16) (str-x 8 31 0))
+                                                  (append mid '((blr 9) (movz 0 0 0)))))
+                                    '((11 (icall) 1)) 48 nil))))))
+      (list
+        (list "a64-neg-out-lse-ldadd" (funcall mk '((ldaddal-x 4 5 31))) nil "forbidden indexed/atomic store")
+        (list "a64-neg-out-stxr" (funcall mk '((stxr-x 5 4 31))) nil "forbidden indexed/atomic store")
+        (list "a64-neg-out-partial-32b" (funcall mk '((str-w 4 31 0))) nil "outgoing stack argument")
+        (list "a64-pos-out-full-64b-clr" (funcall mk '((str-x 4 31 0))) t nil)))))
+
+;; Upper-64-bit (`c128` / `cq`) FP clobber propagation across non-`trans-set` local helpers & tail-jumps (both ISAs),
+;; including `movaps`/`v-mov` provenance (with scalar `movaps`/`v-mov` positive controls).
+(def- xav-fp-hi-rows ((is-x64 bool)) -> list
+  (let* ((cls (lambda ((ty str)) -> list
+                (list 'tier2-v1 (list 'sig '(params) (list 'rets ty) 'legacy) '(layout) 0 0 '(entry-copy 0 0) '(calls))))
+         (acs (lambda ((cs list)) -> list (list 'csp-v1 0 -1 '(imap) '(def) '(use) (cons 'calls cs))))
+         (ec-all '(("c_ret_ptr" 0 0 0 0) ("c_ret_fp" 0 0 2 0))))
+    (if is-x64
+      (let* ((xl (lambda ((n str) (body list) (ty str)) -> list
+                   (list n 0 8 t (append (list (list 0 n) '(12 4 8)) (append body '((11 4 8) (21)))) nil (list 'ev 1 (funcall cls ty)))))
+             (h-hi (list "xfn:h_hi" 0 0 t '((0 "xfn:h_hi") (155 0 0 1) (21)) nil (list 'ev 1 (funcall cls "i64"))))
+             (h-mv (list "xfn:h_mv" 0 0 t '((0 "xfn:h_mv") (152 1 0) (155 0 1 1) (21)) nil (list 'ev 1 (funcall cls "i64"))))
+             (h-lo (list "xfn:h_lo" 0 0 t '((0 "xfn:h_lo") (152 1 0) (86 1 1) (80 0 1) (21)) nil (list 'ev 1 (funcall cls "i64"))))
+             (oob '((4 1 7) (3 0 4096 1) (4 0 0)))
+             (mk (lambda ((fns list)) -> list (xav-fwd-ec (xav-raw-x64 fns t) ec-all))))
+        (list
+          (list "x64-neg-hi-call-esc" (funcall mk (list h-hi (funcall xl "xfn:f" '((9 "c_ret_fp") (9 "xfn:h_hi")) "i64"))) nil "register xmm0")
+          (list "x64-neg-hi-call-oob" (funcall mk (list h-hi (funcall xl "xfn:f" (append '((9 "c_ret_fp") (9 "xfn:h_hi")) oob) "i64"))) nil "register xmm0")
+          (list "x64-neg-hi-tail-esc"
+                (funcall mk (list h-hi (list "xfn:w" 0 8 t '((0 "xfn:w") (12 4 8) (9 "c_ret_fp") (11 4 8) (7 "xfn:h_hi")) nil (list 'ev 1 (funcall cls "i64"))))) nil "register xmm0")
+          (list "x64-neg-hi-tail-oob"
+                (funcall mk (list h-hi (list "xfn:w" 0 8 t '((0 "xfn:w") (12 4 8) (9 "c_ret_fp") (11 4 8) (7 "xfn:h_hi")) nil (list 'ev 1 (funcall cls "i64")))
+                                  (funcall xl "xfn:f" (cons '(9 "xfn:w") oob) "i64"))) nil "register xmm0")
+          (list "x64-neg-hi-movaps" (funcall mk (list h-mv (funcall xl "xfn:f" '((9 "c_ret_fp") (9 "xfn:h_mv")) "i64"))) nil "register xmm0")
+          (list "x64-pos-lo-movaps" (funcall mk (list h-lo (funcall xl "xfn:f" '((9 "c_ret_fp") (9 "xfn:h_lo")) "i64"))) t nil)))
+      (let* ((al (lambda ((n str) (body list) (cs list) (ty str)) -> list
+                   (list n 0 16 t (cons (list 'lbl n) (xav-raw-afr body)) nil (list 'ev 1 (funcall acs cs) (funcall cls ty)))))
+             (h-v8 (list "h_v8" 0 0 t '((lbl "h_v8") (v-umov-d 0 8 1) (ret)) nil (list 'ev 1 (funcall acs nil) (funcall cls "i64"))))
+             (h-v8m (list "h_v8m" 0 0 t '((lbl "h_v8m") (v-mov 1 8) (v-umov-d 0 1 1) (ret)) nil (list 'ev 1 (funcall acs nil) (funcall cls "i64"))))
+             (h-v0 (list "h_v0" 0 0 t '((lbl "h_v0") (v-umov-d 0 0 1) (ret)) nil (list 'ev 1 (funcall acs nil) (funcall cls "i64"))))
+             (h-v0l (list "h_v0l" 0 0 t '((lbl "h_v0l") (v-mov 1 0) (fmov-xd 0 1) (ret)) nil (list 'ev 1 (funcall acs nil) (funcall cls "i64"))))
+             (oob '((movz 1 7 0) (str-x 1 0 4096) (movz 0 0 0)))
+             (mk (lambda ((fns list)) -> list (xav-fwd-ec (xav-raw-a64 fns) ec-all))))
+        (list
+          (list "a64-neg-v8hi-call-esc" (funcall mk (list h-v8 (funcall al "f" '((bl "c_ret_ptr") (bl "h_v8")) '((3 (call "c_ret_ptr") 1) (4 (call "h_v8") 1)) "i64"))) nil "upper 64 bits of NEON register v8")
+          (list "a64-neg-v8hi-call-oob" (funcall mk (list h-v8 (funcall al "f" (append '((bl "c_ret_ptr") (bl "h_v8")) oob) '((3 (call "c_ret_ptr") 1) (4 (call "h_v8") 1)) "i64"))) nil "upper 64 bits of NEON register v8")
+          (list "a64-neg-v8hi-tail-esc"
+                (funcall mk (list h-v8 (list "w" 0 16 t '((lbl "w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_ret_ptr") (mov-rr 31 29) (ldp-post 29 30 31 2) (b "h_v8"))
+                                             nil (list 'ev 1 (funcall acs '((3 (call "c_ret_ptr") 1))) (funcall cls "i64"))))) nil "upper 64 bits of NEON register v8")
+          (list "a64-neg-v8hi-vmov" (funcall mk (list h-v8m (funcall al "f" '((bl "c_ret_ptr") (bl "h_v8m")) '((3 (call "c_ret_ptr") 1) (4 (call "h_v8m") 1)) "i64"))) nil "upper 64 bits of NEON register v8")
+          (list "a64-neg-v0hi-call-esc" (funcall mk (list h-v0 (funcall al "f" '((bl "c_ret_fp") (bl "h_v0")) '((3 (call "c_ret_fp") 1) (4 (call "h_v0") 1)) "i64"))) nil "upper 64 bits of NEON register v0")
+          (list "a64-neg-v0hi-tail-esc"
+                (funcall mk (list h-v0 (list "w" 0 16 t '((lbl "w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_ret_fp") (mov-rr 31 29) (ldp-post 29 30 31 2) (b "h_v0"))
+                                             nil (list 'ev 1 (funcall acs '((3 (call "c_ret_fp") 1))) (funcall cls "i64"))))) nil "upper 64 bits of NEON register v0")
+          (list "a64-pos-v0lo-call" (funcall mk (list h-v0l (funcall al "f" '((bl "c_ret_fp") (bl "h_v0l")) '((3 (call "c_ret_fp") 1) (4 (call "h_v0l") 1)) "i64"))) t nil))))))
+
+;; Own-frame effective-address outgoing-slot taint (`[rbp-k]`, offset aliases),
+;; realignment anchor safety (FP store cannot clear SP outgoing slot), and wrapper-parameter RMW preservation.
+(def- xav-out-ea-rows ((is-x64 bool)) -> list
+  (if is-x64
+    (let* ((cb-hdr '((1 10 7) (28 10 10) (5 "e" "rt_prim_oob") (14 8 5 -16)))
+           (al-hdr '((18 5) (1 5 4) (20 0) (12 4 88) (31 4 -64)))
+           (epil '((1 4 5) (19 5) (21)))
+           (mk (lambda ((body list)) -> list (xav-raw-x64 (list (xav-raw-xf "xfn:f" (xav-raw-fr body 24) '(ev 1))) t))))
+      (list
+        (list "x64-neg-rbp-out" (funcall mk (append cb-hdr '((3 5 -24 8) (4 7 0) (59 10) (4 0 0)))) nil "outgoing stack argument")
+        (list "x64-neg-alias-out" (funcall mk (append cb-hdr '((14 9 4 8) (3 9 -8 8) (4 7 0) (59 10) (4 0 0)))) nil "outgoing stack argument")
+        (list "x64-neg-realign-fp-clr"
+              (xav-raw-x64 (list (xav-raw-xf "xfn:f"
+                                  (append al-hdr (append '((1 10 7) (28 10 10) (5 "e" "rt_prim_oob") (14 8 4 64) (3 4 0 8) (4 9 0) (3 5 -88 9) (4 7 0) (59 10) (4 0 0)) epil))
+                                  '(ev 1))) t)
+              nil "outgoing stack argument")
+        (list "x64-neg-wrap-lock-xadd"
+              (xav-fwd-ec (xav-relay-x64 24 '((3 4 0 7) (4 7 0) (4 9 0) (72 4 0 9) (9 "c_ret")) nil) '(("c_ret" 966)))
+              nil "escaping param of xfn:w")
+        (list "x64-neg-wrap-lock-cmpxchg"
+              (xav-fwd-ec (xav-relay-x64 24 '((3 4 0 7) (4 7 0) (4 0 0) (4 9 0) (74 4 0 9) (9 "c_ret")) nil) '(("c_ret" 966)))
+              nil "escaping param of xfn:w")))
+    (let* ((pre '((sub-i 31 31 32) (mov-rr 9 0) (cbz 9 "rt_prim_oob") (movz 4 0 0) (stur-x 4 29 -16) (sub-i 8 29 16)))
+           (al-pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (add-i 9 31 0) (and-bm 31 9 59 58)))
+           (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+           (mk (lambda ((mid list)) -> list
+                 (xav-raw-a64 (list (xav-raw-af "f" (xav-raw-afr (append pre (append mid '((movz 0 0 0) (blr 9) (movz 0 0 0)))))
+                                     '((11 (icall) 1)) 48 nil))))))
+      (list
+        (list "a64-neg-x29-out" (funcall mk '((stur-x 8 29 -32))) nil "outgoing stack argument")
+        (list "a64-neg-alias-out" (funcall mk '((add-i 10 31 8) (stur-x 8 10 -8))) nil "outgoing stack argument")
+        (list "a64-neg-realign-fp-clr"
+              (xav-raw-a64 (list (xav-raw-af "f"
+                                  (append al-pre (append '((mov-rr 9 0) (cbz 9 "rt_prim_oob") (movz 4 0 0) (stur-x 4 29 -16) (sub-i 8 29 16) (str-x 8 31 0) (stur-x 4 29 -80) (movz 0 0 0) (blr 9) (movz 0 0 0)) post))
+                                  '((13 (icall) 1)) 112 nil)))
+              nil "outgoing stack argument")))))
+
+;; Jump-table successors in FP scans, corroborated FP arg masks, indirect callback dead XMM/V, and AArch64 v0..v7 parity.
+(def- xav-jtbl-fpargs-rows ((is-x64 bool) (corr-p bool)) -> list
+  (let* ((cls (lambda ((ty str)) -> list
+                (list 'tier2-v1 (list 'sig '(params) (list 'rets ty) 'legacy) '(layout) 0 0 '(entry-copy 0 0) '(calls))))
+         (acs (lambda ((cs list)) -> list (list 'csp-v1 0 -1 '(imap) '(def) '(use) (cons 'calls cs)))))
+    (if is-x64
+      (let ((xl (lambda ((n str) (body list) (ty str)) -> list
+                  (list n 0 8 t (append (list (list 0 n) '(12 4 8)) (append body '((11 4 8) (21)))) nil (list 'ev 1 (funcall cls ty))))))
+        (if corr-p
+          (list
+            (list "x64-neg-jtbl-clob"
+                  (xav-fwd-ec (xav-raw-x64 (list (list "xfn:f" 0 8 t
+                    '((0 "xfn:f") (12 4 8) (9 "c_ret_ptr") (4 1 0) (10 1 2) (5 "ae" "rt_prim_oob")
+                      (15 2 "xjtbl_0") (44 11 2 1) (60 11) (0 ".L0") (4 0 0) (11 4 8) (21)
+                      (0 ".L1") (80 0 0) (11 4 8) (21))
+                    '(("xjtbl_0" ".L0" ".L1")) (list 'ev 1 (funcall cls "i64")))) t) '(("c_ret_ptr" 0 0 0 0)))
+                  nil "register xmm0")
+            (list "x64-neg-unval-jmpr"
+                  (xav-fwd-ec (xav-raw-x64 (list (funcall xl "xfn:f" '((9 "c_ret_ptr") (60 11)) "i64")) t) '(("c_ret_ptr" 0 0 0 0)))
+                  nil "unvalidated indirect jump"))
+          (list
+            (list "x64-neg-uncorr-mask"
+                  (xav-fwd-ec (xav-raw-x64 (list (funcall xl "xfn:f" '((9 "c_i64") (9 "c_close") (4 0 0)) "i64")) t)
+                    '(("c_i64" 0 0 1 0) ("c_close" 0 0 1 0)))
+                  nil "xmm0")
+            (list "x64-neg-cb-dead-xmm"
+                  (xav-fwd-ec (xav-raw-x64 (list (funcall xl "xfn:f" '((1 10 7) (28 10 10) (5 "e" "rt_prim_oob") (9 "c_i64") (59 10) (4 0 0)) "i64")) t)
+                    '(("c_i64" 0 0 1 0)))
+                  nil "xmm0"))))
+      (let ((al (lambda ((n str) (body list) (cs list) (ty str)) -> list
+                  (list n 0 16 t (cons (list 'lbl n) (xav-raw-afr body)) nil (list 'ev 1 (funcall acs cs) (funcall cls ty))))))
+        (if corr-p
+          (list
+            (list "a64-neg-jtbl-clob"
+                  (xav-fwd-ec (xav-raw-a64 (list (list "f" 0 16 t
+                    '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_ret_ptr") (movz 1 0 0) (cmp-i 1 2) (bcond "hs" "rt_prim_oob")
+                      (adr-lbl 2 "xjtbl_0") (ldr-rx 16 2 1 1) (br 16)
+                      (lbl ".L0") (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                      (lbl ".L1") (fmov-xd 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                    '(("xjtbl_0" ".L0" ".L1")) (list 'ev 1 (funcall acs '((3 (call "c_ret_ptr") 1))) (funcall cls "i64"))))) '(("c_ret_ptr" 0 0 0 0)))
+                  nil "register v0")
+            (list "a64-neg-unval-br"
+                  (xav-fwd-ec (xav-raw-a64 (list (funcall al "f" '((bl "c_ret_ptr") (br 16)) '((3 (call "c_ret_ptr") 1)) "i64"))) '(("c_ret_ptr" 0 0 0 0)))
+                  nil "unvalidated indirect branch")
+            (list "a64-neg-clob-fp-extc"
+                  (xav-fwd-ec (xav-raw-a64 (list (funcall al "f" '((bl "c_i64") (fmov-di 0 0) (bl "c_fp2") (movz 0 0 0))
+                                                 '((3 (call "c_i64") 1) (5 (call "c_fp2") 1)) "i64")))
+                    '(("c_i64" 0 0 1 0) ("c_fp2" 0 0 1 3)))
+                  nil "register v1")
+            (list "a64-neg-clob-fp-wrap"
+                  (xav-fwd-ec (xav-raw-a64 (list (funcall al "wfp" '((bl "c_fp2") (movz 0 0 0)) '((3 (call "c_fp2") 1)) "i64")
+                                               (funcall al "f" '((bl "c_i64") (fmov-di 0 0) (bl "wfp") (movz 0 0 0))
+                                                 '((3 (call "c_i64") 1) (5 (call "wfp") 1)) "i64")))
+                    '(("c_i64" 0 0 1 0) ("c_fp2" 0 0 1 3)))
+                  nil "register v1")
+            (list "a64-pos-int-wrap-fp"
+                  (xav-fwd-ec (xav-raw-a64 (list (funcall al "shut" '((bl "c_close") (movz 0 0 0)) '((3 (call "c_close") 1)) "i64")
+                                               (funcall al "f" '((bl "c_i64") (bl "shut") (movz 0 0 0))
+                                                 '((3 (call "c_i64") 1) (4 (call "shut") 1)) "i64")))
+                    '(("c_i64" 0 0 1 0) ("c_close" 0 0 1 0)))
+                  t nil))
+          (list
+            (list "a64-neg-uncorr-mask"
+                  (xav-fwd-ec (xav-raw-a64 (list (funcall al "f" '((bl "c_i64") (bl "c_close") (movz 0 0 0))
+                                                 '((3 (call "c_i64") 1) (4 (call "c_close") 1)) "i64")))
+                    '(("c_i64" 0 0 1 0) ("c_close" 0 0 1 0)))
+                  nil "register v0")
+            (list "a64-neg-cb-dead-v"
+                  (xav-fwd-ec (xav-raw-a64 (list (list "f" 0 32 t (cons '(lbl "f") (xav-raw-afr '((sub-i 31 31 16) (stur-x 19 29 -16) (mov-rr 19 0) (cbz 19 "rt_prim_oob") (bl "c_i64") (mov-rr 9 19) (blr 9) (movz 0 0 0) (ldur-x 19 29 -16))))
+                                                 nil (list 'ev 1 (funcall acs '((7 (call "c_i64") 1) (9 (icall) 1))) (funcall cls "i64")))))
+                    '(("c_i64" 0 0 1 0)))
+                  nil "register v0")))))))
+
+;; Relocated from `xa_irv_tests_neg_a.aln` plus forged-MIR regression rows for outgoing-slot and FP/SIMD taint.
+(def- xav-s3-hosted-frame-rows ((mode str) (wide bool)) -> list
+  (let* ((pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)))
+         (fixed (append pre (list (list 'sub-i 31 31 (if wide 48 16)))))
+         (aligned (append pre (list '(add-i 9 31 0) (if wide '(and-bm 31 9 58 57) '(and-bm 31 9 59 58)))))
+         (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (dump (lambda ((body list)) -> list
+                 (list 'xa-air-a64-mir-dump-v2 mode nil nil (list (xav-raw-af "xfn_kill" (append body post) nil 80 nil)))))
+         (join (lambda ((a list) (b list)) -> list
+                 (funcall dump (cons '(tbnz 0 0 2) (append a (append '((b 3) (lbl 2)) (append b '((lbl 3)))))))))
+         (err "stack/frame mismatch (realign) at CFG merge") (p (cat mode (if wide "-64" "-32"))))
+    (list (list (cat p "-restore") (funcall dump aligned) t nil)
+          (list (cat p "-fixed-first") (funcall join fixed aligned) nil err)
+          (list (cat p "-aligned-first") (funcall join aligned fixed) nil err))))
+
+(def- xav-s3-epilogue-rows () -> list
+  (let* ((pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (add-i 9 31 0)))
+         (dump (lambda ((mask list) (restore list)) -> list
+                 (xav-raw-a64 (list (xav-raw-af "xfn_epilogue"
+                   (append pre (list mask restore '(ldp-post 29 30 31 2) '(ret))) nil 80 nil)))))
+         (err "stack pointer sp raised above frame base"))
+    (list (list "a64-pad-32-add" (funcall dump '(and-bm 31 9 59 58) '(add-i 31 31 48)) nil err)
+          (list "a64-pad-64-add" (funcall dump '(and-bm 31 9 58 57) '(add-i 31 31 80)) nil err)
+          (list "a64-pad-32-pop" (funcall dump '(and-bm 31 9 59 58) '(add-i 31 31 32)) nil "unbalanced ldp-post")
+          (list "a64-pad-64-restore" (funcall dump '(and-bm 31 9 58 57) '(add-i 31 29 0)) t nil))))
+
+(def- xav-s3-hosted-sub-row () -> list
+  (list "hosted-jtbl-sub-one"
+    '(xa-air-mir-dump-v2 "air" nil nil
+       (("xfn_sub" 0 80 t ((0 "xfn_sub") (18 5) (1 5 4) (20 0)
+                          (1 0 7) (12 0 1) (10 0 1) (5 "ae" "xjtd_sub")
+                          (15 11 "xjtbl_sub") (44 11 11 7) (60 11)
+                          (0 "xjta_sub") (4 0 7) (1 4 5) (19 5) (21)
+                          (0 "xjtd_sub") (4 0 15) (1 4 5) (19 5) (21))
+          (("xjtbl_sub" "xjta_sub" "xjtd_sub")) (ev 1)))) t nil))
+
+(def- xav-s3-a64-anchor-rows ((mode str)) -> list
+  (let* ((p '((stp-pre 29 30 31 -2) (mov-rr 29 31)))
+         (a '((add-i 9 31 0) (and-bm 31 9 58 57)))
+         (dump (lambda ((body list) (size i64)) -> list
+                 (list 'xa-air-a64-mir-dump-v2 mode nil nil
+                   (list (xav-raw-af "xfn_anchor" (append p (append body '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))) nil size nil)))))
+         (stale (lambda ((label str) (mask list) (restore list) (off i64)) -> list
+                  (list (cat mode label) (funcall dump (list '(sub-i 31 31 32) '(add-i 9 31 0) mask '(add-i 10 31 0) restore
+                                         '(sub-i 31 31 80) (list 'str-x 0 10 off)) 80) nil "unknown-offset")))
+         (cs (lambda ((body list)) -> list (funcall dump (cons '(sub-i 31 31 208) body) 256)))
+         (err "callee-saved"))
+    (list (funcall stale "-stale-mov64" '(and-bm 31 9 58 57) '(mov-rr 31 29) 72)
+      (funcall stale "-stale-add64" '(and-bm 31 9 58 57) '(add-i 31 29 0) 72)
+      (funcall stale "-stale-mov32" '(and-bm 31 9 59 58) '(mov-rr 31 29) 40)
+      (funcall stale "-stale-add32" '(and-bm 31 9 59 58) '(add-i 31 29 0) 40)
+      (list (cat mode "-prewrite") (funcall cs (append a '((movz 1 7 0) (str-x 1 31 96) (stur-x 19 29 -160) (movz 19 1 0) (ldr-x 19 31 96)))) nil err)
+      (list (cat mode "-mixed-reload") (funcall cs (cons '(stur-x 19 29 -160) (append a '((movz 19 1 0) (ldr-x 19 31 96))))) nil err)
+      (list (cat mode "-pad-clobber") (funcall cs (append a '((stur-x 19 29 -160) (movz 1 7 0) (str-x 1 31 64) (movz 19 1 0) (ldur-x 19 29 -160)))) nil err)
+      (list (cat mode "-derived-clobber") (funcall cs (append a '((stur-x 19 29 -160) (add-i 10 31 0) (str-x 1 10 64) (movz 19 1 0) (ldur-x 19 29 -160)))) nil err)
+      (list (cat mode "-same-fp") (funcall cs (append a '((stur-x 19 29 -160) (movz 1 7 0) (str-x 1 31 40) (movz 19 1 0) (ldur-x 19 29 -160)))) t nil))))
+
+(def- xav-s3-x64-anchor-rows () -> list
+  (let* ((dump (lambda ((body list) (k i64)) -> list
+                 (xav-raw-x64 (list (xav-raw-xf "xfn_anchor" (xav-raw-fr (cons '(31 4 -64) body) k) '(ev 1))) t)))
+         (stale (lambda ((copy list) (off i64)) -> list
+                  (funcall dump (list copy '(1 4 5) '(1 5 4) '(20 0) '(12 4 96) (list 3 10 off 7) '(4 0 0)) 24)))
+         (cs (lambda ((body list)) -> list (funcall dump (append body '((4 0 0))) 200))))
+    (list (list "x64-stale-lea" (funcall stale '(14 10 4 0) 56) nil "unknown offset")
+      (list "x64-stale-mov" (funcall stale '(1 10 4) 56) nil "unknown offset")
+      (list "x64-stale-disp" (funcall stale '(14 10 4 8) 48) nil "unknown offset")
+      (list "x64-prewrite" (funcall cs '((3 4 96 7) (3 5 -160 3) (4 3 1) (2 3 4 96))) nil "callee-saved")
+      (list "x64-mixed-reload" (funcall cs '((3 5 -160 3) (4 3 1) (2 3 4 96))) nil "callee-saved")
+      (list "x64-pad-clobber" (funcall cs '((3 5 -160 3) (3 4 64 7) (4 3 1) (2 3 5 -160))) nil "overwrites saved")
+      (list "x64-derived-clobber" (funcall cs '((3 5 -160 3) (14 10 4 0) (3 10 64 7) (4 3 1) (2 3 5 -160))) nil "overwrites saved")
+      (list "x64-same-fp" (funcall cs '((3 5 -160 3) (3 4 40 7) (4 3 1) (2 3 5 -160))) t nil))))
+
+;; Check hosted frame proofs with and without strict-unpriv, independently of Alien-S policy.
+(def xav-s3-frame-tests ((rt-b list)) -> (? str)
+  (let ((rows (append (xav-s3-hosted-frame-rows "a64" nil)
+                (append (xav-s3-hosted-frame-rows "a64-o2" nil)
+                  (append (xav-s3-hosted-frame-rows "a64" t) (xav-s3-hosted-frame-rows "a64-o2" t)))))
+        (rt-a (xav-make-rt-tables-opts nil)))
+    (or
+        (xav-fs-run-rows (xav-s3-a64-anchor-rows "a64") rt-a "aarch64" nil)
+        (xav-fs-run-rows (xav-s3-a64-anchor-rows "a64-o2") rt-a "aarch64" nil)
+        (xav-fs-run-rows (xav-s3-a64-anchor-rows "a64-alien-s") rt-b "aarch64" t)
+        (xav-fs-run-rows (xav-s3-x64-anchor-rows) rt-b "x86-64" t)
+        (xav-fs-run-rows rows rt-a "aarch64" nil)
+        (xav-fs-run-rows rows rt-b "aarch64" nil)
+        (xav-fs-run-rows (xav-s3-epilogue-rows) rt-b "aarch64" t)
+        (xav-fs-run-rows (list (xav-s3-hosted-sub-row)) rt-a "x86-64" nil))))
+
+(def- xav-xcall-mk-chain-fns ((arch str) (i i64) (n i64) (acc list)) -> list
+  (if (fx> i n)
+    acc
+    (let* ((is-x64 (equal arch "x64"))
+           (nm (if is-x64 (cat "xfn:ch" (str i)) (cat "ch" (str i))))
+           (nxt (cond ((fx= i n) "c_ext") (is-x64 (cat "xfn:ch" (str (fx+ i 1)))) (t (cat "ch" (str (fx+ i 1))))))
+           (fe (if is-x64
+                 (xav-raw-xf nm (xav-raw-fr (if (fx= i 1) (list (list 9 nxt) '(86 0 1)) (list (list 9 nxt))) 8) '(ev 1))
+                 (xav-raw-af nm (xav-raw-afr (if (fx= i 1) (list (list 'bl nxt) '(fadd-d 0 4 4)) (list (list 'bl nxt))))
+                   (list (list 3 (list 'call nxt) 1)) 16 nil))))
+      (xav-xcall-mk-chain-fns arch (fx+ i 1) n (cons fe acc)))))
+
+(def- xav-xcall-mk-chain-dump ((arch str) (n i64) (desc-p bool)) -> list
+  (let* ((fns0 (xav-xcall-mk-chain-fns arch 1 n nil)) (fns (if desc-p fns0 (reverse fns0))))
+    (if (equal arch "x64")
+      (append (list 'xa-air-mir-dump-v2 "x64-alien-s" nil nil fns) '((extern-c ("c_ext" 0 0))))
+      (append (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil fns) '((extern-c ("c_ext" 0 0)))))))
+
+(def- xav-xcall-plain-fp-rows () -> (pair list list)
+  (let ((ev-pure '(ev 1 (air-fn "xfn:h"))))
+    (cons
+      (list)
+      (list
+        (list "a64-xcall-neg-sa-ret-leaf-noec"
+              (xav-raw-a64 (list (xav-raw-af "leaf_cb" '((movz 0 7 0) (ret)) nil 0 nil)
+                                (xav-raw-af "top" '((adr-lbl 0 "leaf_cb") (ret)) nil 0 nil)))
+              nil "without --allow-extern-c")
+        (list "a64-neg-rodata-esc-1call-noec"
+              (xav-raw-a64 (list (xav-raw-af "w" '((str-x 1 0 0) (movz 0 0 0) (ret)) nil 0 nil)
+                                (xav-raw-af "t" (xav-raw-afr '((adr-lbl 1 "xbx_dr_0") (bl "w"))) '((4 (call "w") 1)) 16 nil)))
+              nil "writing/escaping param")
+        (list "a64-neg-rodata-esc-2call-noec"
+              (xav-raw-a64 (list (xav-raw-af "w" '((str-x 1 0 0) (movz 0 0 0) (ret)) nil 0 nil)
+                                (xav-raw-af "m" (xav-raw-afr '((bl "w"))) '((3 (call "w") 1)) 16 nil)
+                                (xav-raw-af "t" (xav-raw-afr '((adr-lbl 1 "xbx_dr_0") (bl "m"))) '((4 (call "m") 1)) 16 nil)))
+              nil "writing/escaping param")))))
+
+(def- xav-xcall-x64-ec-rows () -> list
+  (let* ((al-hdr '((18 5) (1 5 4) (20 0) (12 4 88) (31 4 -64)))
+         (epil '((1 4 5) (19 5) (21)))
+         (mk-ec (lambda ((fns list) (tr list)) -> list (append (list 'xa-air-mir-dump-v2 "x64-alien-s" nil nil fns) tr))))
     (list
-      (list "buffer-second-word" "x64" " i64" "'w' nil" (funcall f "(12 4 88) (14 0 5 -96) (3 5 -88 7) (1 7 0) (142 0 0 0) (4 1 1) (39 0 0 1) (4 6 16) (9 'xfn:g')") a)
-      (list "buffer-second-word-extended-pos" "x64" " i64" "'w' nil" (funcall f "(12 4 88) (14 0 5 -96) (56 7 7) (3 5 -88 7) (1 7 0) (142 0 0 0) (4 1 1) (39 0 0 1) (4 6 16) (9 'xfn:g')") "")
-      (list "buffer-far-word" "x64" " i64" "'w' nil" (funcall f "(12 4 88) (3 5 -16 7) (14 7 5 -96) (4 6 16) (9 'xfn:g')") a)
-      (list "slot-below-buffer-pos" "x64" " i64" "'w' nil" (funcall f "(12 4 88) (3 5 -88 7) (14 7 5 -80) (4 6 16) (9 'xfn:g')") "")
-      (list "buffer-inside-slot" "x64" " i64" "'w' nil" (funcall f "(12 4 88) (3 5 -88 7) (14 7 5 -84) (4 6 16) (9 'xfn:g')") a)
-      (list "unknown-offset" "x64" " i64" "'wx' nil" (funcall f "(12 4 88) (3 5 -88 7) (14 7 5 -80) (23 7 6) (9 'i1')") a)
-      (list "unknown-offset-clean-frame-pos" "x64" " i64" "'xx' nil" (funcall f "(12 4 88) (3 5 -88 7) (14 7 5 -80) (23 7 6) (9 'i1')") "")
-      (list "unknown-offset-tail" "x64" " i64" "'wx' nil" "(3 4 -16 7) (14 7 4 -8) (23 7 6) (7 'i1')" a)
-      (list "incoming-word-pos" "x64" " i64" w7 (funcall f "(12 4 88) (14 7 5 -96) (9 'i1')") "") (list "incoming-word-address" "x64" " i64" w7 (funcall f "(12 4 88) (14 7 5 16) (9 'i1')") a)
-      (list "no-count-stack-word" "x64" " i64" "'w' nil" (funcall f (cat "(12 4 24) (3 4 0 7)" zs)) n) (list "no-count-other-slot" "x64" " i64" "'w' nil" (funcall f (cat "(12 4 24) (3 4 16 7)" zs)) n)
-      (list "no-count-extended-pos" "x64" " i64" "'w' nil" (funcall f (cat "(12 4 24) (56 7 7) (3 4 0 7)" zs)) "") (list "no-count-tail" "x64" " i64" "'w' nil" "(3 4 -16 7) (4 7 0) (7 'iu')" n)
-      (list "a64-buffer-second-word" "a64" " i64" "'w' nil" (funcall g "(str-x 0 31 24) (add-i 0 31 16) (bl 'i1')") a) (list "a64-slot-below-buffer-pos" "a64" " i64" "'w' nil" (funcall g "(str-x 0 31 16) (add-i 0 31 24) (bl 'i1')") "")
-      (list "a64-unknown-offset" "a64" " i64" "'wx' nil" (funcall g "(str-x 0 31 16) (add-i 0 31 24) (add-r 0 0 1) (bl 'i1')") a)
-      (list "a64-incoming-word-pos" "a64" " i64" "'xxxxxxxxw' nil" (funcall g "(add-i 0 31 16) (bl 'i1')") "") (list "a64-incoming-word-address" "a64" " i64" "'xxxxxxxxw' nil" (funcall g "(add-i 0 31 48) (bl 'i1')") a)
-      (list "a64-no-count-stack-word" "a64" " i64" "'w' nil" (funcall g "(str-x 0 31 0) (movz 0 0 0) (bl 'iu')") n) (list "a64-no-count-extended-pos" "a64" " i64" "'w' nil" (funcall g "(and-bm 0 0 0 31) (str-x 0 31 0) (bl 'iu')") ""))))
+      (list "x64-xcall-neg-sps-call-overwrite-2nd"
+            (funcall mk-ec (list (xav-raw-xf "xfn:top"
+              (xav-raw-fr '((14 1 5 -40) (3 5 -24 1) (14 7 5 -32) (9 "c_overwrite_second_qword") (2 2 5 -24) (4 0 9) (3 2 0 0)) 40) '(ev 1)))
+              '((extern-c ("c_overwrite_second_qword" 128 0))))
+            nil nil)
+      (list "x64-xcall-neg-extc-notrailer" (xav-raw-x64 (list (xav-raw-xf "xfn:top" (xav-raw-fr '((9 "c_ext") (86 0 1)) 8) '(ev 1))) t) nil "call-clobbered XMM")
+      (list "x64-xcall-neg-extc-chain20-asc" (xav-xcall-mk-chain-dump "x64" 20 nil) nil "call-clobbered XMM")
+      (list "x64-xcall-neg-extc-chain20-desc" (xav-xcall-mk-chain-dump "x64" 20 t) nil "call-clobbered XMM")
+      (list "x64-xcall-neg-extc-chain40-asc" (xav-xcall-mk-chain-dump "x64" 40 nil) nil "call-clobbered XMM")
+      (list "x64-xcall-neg-extc-chain40-desc" (xav-xcall-mk-chain-dump "x64" 40 t) nil "call-clobbered XMM")
+      (list "x64-xcall-neg-ext-al64-local"
+            (xav-raw-x64 (list (xav-raw-xf "xfn:h" '((4 0 0) (3 7 0 0) (21)) '(ev 1))
+                              (xav-raw-xf "xfn:top" (append al-hdr (append '((14 7 4 96) (9 "xfn:h")) epil)) '(ev 1))) t)
+            nil "frame pointer")
+      (list "x64-xcall-neg-op211-128b"
+            (funcall mk-ec (list (xav-raw-xf "xfn:top" (xav-raw-fr '((9 "c_ext") (117 1 0) (211 7 6 0 0 1 1) (4 0 0)) 24) '(ev 1)))
+              '((extern-c ("c_ext" 0 0 2))))
+            nil "call-clobbered XMM")
+      (list "x64-xcall-neg-dyn-al-eq-ahi"
+            (funcall mk-ec (list (xav-raw-xf "xfn:top"
+              (xav-raw-fr '((10 6 16) (5 "a" "rt_prim_oob") (14 7 5 -24) (23 7 6) (9 "c_ext")) 24) '(ev 1)))
+              '((extern-c ("c_ext" 128 0))))
+            nil "frame"))))
 
-;; AArch64 `sbfm` that ends below bit 63, as the peephole writes `(x * k) >> n`: bit `imms` is the sign only if the source fits.
-(def- xab-cases-sbfx () -> list
-  (let ((z "not zero-extended from u32") (m (lambda ((s str)) -> str (cat "(and-bm 0 0 0 31) " s " (ret)"))))
+(def- xav-xcall-a64-ec-rows () -> list
+  (let* ((pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)))
+         (al-pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (add-i 9 31 0) (and-bm 31 9 58 57)))
+         (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (mk-ec (lambda ((fns list) (tr list)) -> list (append (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil fns) tr)))
+         (id-fn (xav-raw-af "id" '((ret)) nil 0 nil)))
     (list
-      (list "a64-mul10-shr4-pos" "a64" " i64" "'w' 'u32'" (funcall m "(add-r-lsl 0 0 0 2) (sbfm 0 0 3 62)") "") (list "a64-mul6-shr3-pos" "a64" " i64" "'w' 'u32'" (funcall m "(add-r-lsl 0 0 0 1) (sbfm 0 0 2 62)") "")
-      (list "a64-mul12-shr5-pos" "a64" " i64" "'w' 'u32'" (funcall m "(add-r-lsl 0 0 0 1) (sbfm 0 0 3 61)") "")
-      (list "a64-sbfx62-fits-pos" "a64" " i64" "'w' 'u32'" (funcall m "(ubfm 1 0 34 33) (sbfm 0 1 40 62)") "") (list "a64-sbfx62-too-wide" "a64" " i64" "'w' 'u32'" (funcall m "(ubfm 1 0 33 32) (sbfm 0 1 40 62)") z)
-      (list "a64-sbfx31-too-wide" "a64" " i64" "'w' 'u32'" (funcall m "(sbfm 0 0 4 31)") z) (list "a64-sbfx32-fits-pos" "a64" " i64" "'w' 'u32'" (funcall m "(sbfm 0 0 4 32)") "")
-      (list "a64-sbfx62-unknown-source" "a64" " i64" "'x' 'u32'" "(sbfm 0 0 40 62) (ret)" z) (list "a64-sbfx62-undefined-source" "a64" " i64" "'w' 'u32'" "(sbfm 0 0 3 62) (ret)" z))))
+      (list "a64-xcall-neg-sps-sturw-part"
+            (xav-raw-a64 (list (xav-raw-af "f" (append pre (append '((sub-i 1 29 32) (stur-x 1 29 -16) (movz 4 0 0) (stur-w 4 29 -16) (ldur-x 1 29 -16) (str-x 4 1 0) (movz 0 0 0)) post)) nil 48 nil)))
+            nil nil)
+      (list "a64-xcall-neg-sps-53k-spv"
+            (xav-raw-a64 (list (xav-raw-af "f"
+              (append '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 13) (sub-i 1 29 16) (stur-x 1 29 -16)
+                        (sub-i 2 0 8) (str-x 2 31 0) (mov-rr 0 31) (ldr-x 1 31 0) (movz 4 0 0) (str-x 4 1 0)) post)
+              nil 53264 nil)))
+            nil nil)
+      (list "a64-xcall-neg-sps-call-overwrite-2nd"
+            (funcall mk-ec (list (xav-raw-af "f"
+              (append pre (append '((sub-i 1 29 32) (stur-x 1 29 -16) (sub-i 0 29 32) (bl "c_overwrite_second_qword") (ldur-x 1 29 -16) (movz 4 9 0) (str-x 4 1 0) (movz 0 0 0)) post))
+              '((6 (call "c_overwrite_second_qword") 1)) 48 nil))
+              '((extern-c ("c_overwrite_second_qword" 1 0))))
+            nil nil)
+      (list "a64-xcall-neg-v4-direct" (funcall mk-ec (list (xav-raw-af "f" (xav-raw-afr '((bl "c_ext") (fadd-d 0 4 4))) '((3 (call "c_ext") 1)) 16 nil)) '((extern-c ("c_ext" 0 0)))) nil "v4")
+      (list "a64-xcall-neg-v4-indirect" (xav-raw-a64 (list (xav-raw-af "f" (xav-raw-afr '((cbz 0 "rt_prim_oob") (mov-rr 9 0) (blr 9) (fadd-d 0 4 4))) '((5 (icall) 1)) 16 nil))) nil "v4")
+      (list "a64-xcall-neg-v16-diag" (funcall mk-ec (list (xav-raw-af "f" (xav-raw-afr '((bl "c_ext") (fadd-d 0 16 16))) '((3 (call "c_ext") 1)) 16 nil)) '((extern-c ("c_ext" 0 0)))) nil "v16")
+      (list "a64-xcall-neg-extc-notrailer" (xav-raw-a64 (list (xav-raw-af "f" (xav-raw-afr '((bl "c_ext") (fadd-d 0 4 4))) '((3 (call "c_ext") 1)) 16 nil))) nil "v4")
+      (list "a64-xcall-neg-extc-chain20-asc" (xav-xcall-mk-chain-dump "a64" 20 nil) nil "v4")
+      (list "a64-xcall-neg-extc-chain20-desc" (xav-xcall-mk-chain-dump "a64" 20 t) nil "v4")
+      (list "a64-xcall-neg-extc-chain40-asc" (xav-xcall-mk-chain-dump "a64" 40 nil) nil "v4")
+      (list "a64-xcall-neg-extc-chain40-desc" (xav-xcall-mk-chain-dump "a64" 40 t) nil "v4")
+      (list "a64-xcall-neg-al64-rodata-spill"
+            (xav-raw-a64 (list (xav-raw-af "h" '((ldr-x 1 0 0) (movz 2 0 0) (str-x 2 1 0) (movz 0 0 0) (ret)) nil 0 nil)
+                              (xav-raw-af "top" (append al-pre (append '((adr-lbl 1 "xbx_dr_0") (str-x 1 31 0) (sub-i 0 29 80) (bl "h") (movz 0 0 0)) post))
+                                '((8 (call "h") 1)) 144 nil)))
+            nil "pointer passed in x0")
+      (list "a64-xcall-neg-dyn-al-eq-ahi"
+            (funcall mk-ec (list (xav-raw-af "f"
+              (append pre (append '((cmp-i 1 32) (bcond "hi" "rt_prim_oob") (sub-i 0 29 32) (add-r 0 0 1) (bl "c_ext") (movz 0 0 0)) post))
+              '((7 (call "c_ext") 1)) 48 nil))
+              '((extern-c ("c_ext" 1 0))))
+            nil "pointer passed in x0")
+      (list "a64-xcall-neg-sa-ret-addi0" (xav-raw-a64 (list (xav-raw-af "f" '((lbl ".Lloc") (adr-lbl 0 ".Lloc") (add-i 0 0 0) (ret)) nil 0 nil))) nil "static code/label")
+      (list "a64-xcall-neg-sa-ret-csel" (xav-raw-a64 (list (xav-raw-af "f" '((lbl ".Lloc") (adr-lbl 0 ".Lloc") (cmp-i 1 0) (csel 0 0 0 "eq") (ret)) nil 0 nil))) nil "static code/label")
+      (list "a64-xcall-neg-sa-ret-orr" (xav-raw-a64 (list (xav-raw-af "f" '((lbl ".Lloc") (adr-lbl 0 ".Lloc") (orr-r 0 0 31) (ret)) nil 0 nil))) nil "static code/label")
+      (list "a64-xcall-neg-sa-ret-eor" (xav-raw-a64 (list (xav-raw-af "f" '((lbl ".Lloc") (adr-lbl 0 ".Lloc") (eor-r 0 0 31) (ret)) nil 0 nil))) nil "static code/label")
+      (list "a64-xcall-neg-sa-ret-fmov-rt" (xav-raw-a64 (list (xav-raw-af "f" '((lbl ".Lloc") (adr-lbl 0 ".Lloc") (fmov-dx 0 0) (fmov-xd 0 0) (ret)) nil 0 nil))) nil "static code/label")
+      (list "a64-xcall-neg-sa-host-strx" (xav-raw-a64 (list (xav-raw-af "f" '((lbl ".Lloc") (adr-lbl 1 ".Lloc") (add-i 1 1 0) (str-x 1 0 0) (movz 0 0 0) (ret)) nil 0 nil))) nil "static code/label")
+      (list "a64-xcall-neg-sa-fmov-bl" (xav-raw-a64 (list id-fn (xav-raw-af "f" (xav-raw-afr '((lbl ".Lloc") (adr-lbl 1 ".Lloc") (fmov-dx 0 1) (bl "id"))) '((6 (call "id") 1)) 16 nil))) nil "static code/label")
+      (list "a64-neg-rodata-esc-1call-ec"
+            (xav-raw-a64 (list (xav-raw-af "w" '((str-x 1 0 0) (movz 0 0 0) (ret)) nil 0 nil)
+                              (xav-raw-af "t" (xav-raw-afr '((adr-lbl 1 "xbx_dr_0") (bl "w"))) '((4 (call "w") 1)) 16 nil)))
+            nil "writing/escaping param")
+      (list "a64-neg-rodata-esc-2call-ec"
+            (xav-raw-a64 (list (xav-raw-af "w" '((str-x 1 0 0) (movz 0 0 0) (ret)) nil 0 nil)
+                              (xav-raw-af "m" (xav-raw-afr '((bl "w"))) '((3 (call "w") 1)) 16 nil)
+                              (xav-raw-af "t" (xav-raw-afr '((adr-lbl 1 "xbx_dr_0") (bl "m"))) '((4 (call "m") 1)) 16 nil)))
+            nil "writing/escaping param"))))
 
-;; x86-64 sign masks of vectors, which are 32-bit writes of at most 32 bits.
-(def- xab-cases-mask () -> list
-  (let ((c (lambda ((nm str) (ins str) (ty str) (want str)) -> list (list (cat nm "-as-" ty (if (equal want "") "-pos" "")) "x64" " i64" (cat "'x' '" ty "'") (cat ins " (21)") want)))
-        (u "not zero-extended from u32") (s "not sign-extended from i32"))
+;; Run the outgoing-slot, FP/SIMD, callback, and bounds forged-MIR suites.
+(def xav-fs-test-xcall-taint ((rt-fp list) (rt-ec-fp list)) -> (? str)
+  (let ((pr (xav-xcall-plain-fp-rows)))
+    (or (xav-fs-run-rows (car pr) rt-fp "x86-64" t)
+        (xav-fs-run-rows (cdr pr) rt-fp "aarch64" t)
+        (xav-fs-run-rows (xav-xcall-x64-ec-rows) rt-ec-fp "x86-64" t)
+        (xav-fs-run-rows (xav-xcall-a64-ec-rows) rt-ec-fp "aarch64" t))))
+
+;; Forged-MIR regression rows: diamond word-merge bit 256, wrapper `[rbp-k]`/`[x29-k]`/SP-alias outgoing-slot taint,
+;; 1-helper & 2-helper upper-64b `movdqa`/`v-mov`, fail-closed `q-read-p`, and integer callback bit-0 clobbering.
+(def- xav-wrap-taint-rows ((is-x64 bool)) -> list
+  (if is-x64
+    (let* ((ec '(("c_ret" 966) ("c_ret0" 966)))
+           (mk (lambda ((body list)) -> list (xav-fwd-ec (xav-relay-x64 40 body '((4 0 0))) ec)))
+           (cb '((28 6 6) (5 "e" "rt_prim_oob") (1 10 6))))
+      (list
+        (list "x64-neg-wrap-rbp-sink" (funcall mk '((3 5 -48 7) (4 7 0) (9 "c_ret"))) nil "escaping param of xfn:w")
+        (list "x64-neg-wrap-rbp-cb" (xav-relay-x64 40 (append cb '((3 5 -48 7) (4 7 0) (59 10) (4 0 0))) '((4 0 0))) nil "escaping param of xfn:w")
+        ;; A buffer pointer spilled once at entry and reloaded whole keeps its bound; any other write to its slot loses it.
+        (list "x64-pos-fwd-spill-store" (funcall mk '((3 5 -16 7) (4 7 0) (9 "c_ret0") (2 1 5 -16) (142 1 8 0) (4 0 0))) t nil)
+        (list "x64-neg-fwd-spill-oob" (funcall mk '((3 5 -16 7) (4 7 0) (9 "c_ret0") (2 1 5 -16) (142 1 4096 0) (4 0 0))) nil "required write span")
+        (list "x64-neg-fwd-spill-twice" (funcall mk '((3 5 -16 7) (14 1 7 4096) (3 5 -16 1) (2 1 5 -16) (142 1 0 0) (4 0 0))) nil "unbounded-write param of xfn:w")
+        (list "x64-neg-fwd-spill-partial" (funcall mk '((3 5 -16 7) (4 1 255) (39 5 -15 1) (2 1 5 -16) (142 1 0 0) (4 0 0))) nil "unbounded-write param of xfn:w")
+        (list "x64-neg-fwd-spill-late" (funcall mk '((14 7 7 4096) (3 5 -16 7) (2 1 5 -16) (142 1 0 0) (4 0 0))) nil "unbounded-write param of xfn:w")
+        (list "x64-neg-fwd-spill-ret" (funcall mk '((3 5 -16 7) (4 7 0) (2 0 5 -16))) nil "escaping param of xfn:w")
+        (list "x64-neg-wrap-sp-alias" (funcall mk '((14 9 4 0) (3 9 0 7) (4 7 0) (9 "c_ret"))) nil "frame pointer passed in rax")
+        (list "x64-pos-wrap-high-spill" (funcall mk '((3 5 -16 7) (4 7 0) (9 "c_ret0"))) t nil)))
+    (let* ((ec '(("c_ret" 255) ("c_ret0" 255)))
+           (mk (lambda ((k i64) (body list) (cs list)) -> list (xav-fwd-ec (xav-relay-a64 k body cs '((movz 0 0 0))) ec)))
+           (cb '((cbz 1 "rt_prim_oob") (mov-rr 9 1)))
+           (al-pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (add-i 9 31 0) (and-bm 31 9 58 57)))
+           (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+      (list
+        ;; FP-anchored outgoing-slot bit `256` must survive CFG diamond merge under dynamic stack realignment
+        (list "a64-neg-word-merge-256"
+              (xav-raw-a64 (list (xav-raw-af "f"
+                (append al-pre (append '((cbz 0 "rt_prim_oob") (mov-rr 9 0) (sub-i 10 29 32) (stur-x 10 29 -80)
+                                         (cbz 1 ".Lb") (movz 4 7 0) (stur-x 4 29 -16) (b ".Lm")
+                                         (lbl ".Lb") (movz 4 8 0) (stur-x 4 29 -24) (lbl ".Lm")
+                                         (blr 9) (movz 0 0 0)) post))
+                '((18 (icall) 1)) 144 nil)))
+              nil "outgoing stack argument")
+        (list "a64-neg-wrap-x29-sink" (funcall mk 16 '((stur-x 0 29 -16) (movz 0 0 0) (bl "c_ret")) '((6 (call "c_ret") 1))) nil "frame/stack/TC pointer passed in x0 to w")
+        (list "a64-neg-wrap-stp-x29-sink" (funcall mk 32 '((movz 16 0 0) (stp-off 0 16 29 -4) (movz 0 0 0) (bl "c_ret")) '((7 (call "c_ret") 1))) nil "frame/stack/TC pointer passed in x0 to w")
+        (list "a64-neg-wrap-x29-cb" (xav-relay-a64 16 (append cb '((stur-x 0 29 -16) (movz 0 0 0) (blr 9) (movz 0 0 0))) '((8 (icall) 1)) '((movz 0 0 0))) nil "frame/stack/TC pointer passed in x0 to w")
+        (list "a64-pos-fwd-spill-store" (funcall mk 32 '((stur-x 0 29 -16) (movz 0 0 0) (bl "c_ret0") (ldur-x 1 29 -16) (str-x 31 1 8) (movz 0 0 0)) '((6 (call "c_ret0") 1))) t nil)
+        (list "a64-neg-fwd-spill-oob" (funcall mk 32 '((stur-x 0 29 -16) (movz 0 0 0) (bl "c_ret0") (ldur-x 1 29 -16) (str-x 31 1 4096) (movz 0 0 0)) '((6 (call "c_ret0") 1))) nil "passed in x0 to w")
+        (list "a64-neg-fwd-spill-twice" (funcall mk 32 '((stur-x 0 29 -16) (add-i 1 0 4000) (stur-x 1 29 -16) (ldur-x 1 29 -16) (str-x 31 1 0) (movz 0 0 0)) nil) nil "passed in x0 to w")
+        (list "a64-neg-fwd-spill-partial" (funcall mk 32 '((stur-x 0 29 -16) (movz 1 255 0) (stur-b 1 29 -15) (ldur-x 1 29 -16) (str-x 31 1 0) (movz 0 0 0)) nil) nil "passed in x0 to w")
+        (list "a64-neg-fwd-spill-ret" (funcall mk 32 '((stur-x 0 29 -16) (ldur-x 0 29 -16)) nil) nil "passed in x0 to w")
+        (list "a64-neg-wrap-sp-alias" (funcall mk 16 '((add-i 10 31 0) (str-x 0 10 0) (movz 0 0 0) (bl "c_ret")) '((7 (call "c_ret") 1))) nil "frame/stack/TC pointer passed in x0 to w")
+        (list "a64-pos-wrap-high-spill" (funcall mk 48 '((stur-x 0 29 -16) (movz 0 0 0) (bl "c_ret0")) '((6 (call "c_ret0") 1))) t nil)))))
+
+(def- xav-fp-word-rows ((is-x64 bool)) -> list
+  (let* ((cls (lambda ((ty str)) -> list
+                (list 'tier2-v1 (list 'sig '(params) (list 'rets ty) 'legacy) '(layout) 0 0 '(entry-copy 0 0) '(calls))))
+         (acs (lambda ((cs list)) -> list (list 'csp-v1 0 -1 '(imap) '(def) '(use) (cons 'calls cs))))
+         (ec-all '(("c_i64" 0 0 1 0) ("c_ret_fp" 0 0 2 0))))
+    (if is-x64
+      (let* ((xl (lambda ((n str) (body list) (ty str)) -> list
+                   (list n 0 8 t (append (list (list 0 n) '(12 4 8)) (append body '((11 4 8) (21)))) nil (list 'ev 1 (funcall cls ty)))))
+             (h (list "xfn:h" 0 0 t '((0 "xfn:h") (155 0 1 1) (21)) nil (list 'ev 1 (funcall cls "i64"))))
+             (g (list "xfn:g" 0 0 t '((0 "xfn:g") (152 1 0) (21)) nil (list 'ev 1 (funcall cls "i64"))))
+             (m (funcall xl "xfn:m" '((9 "xfn:g") (9 "xfn:h")) "i64"))
+             (mk (lambda ((fns list)) -> list (xav-fwd-ec (xav-raw-x64 fns t) ec-all))))
+        (list
+          ;; 2-helper upper-64b `movdqa` propagation across `top -> m -> (g, h)`
+          (list "x64-neg-2h-movdqa"
+                (funcall mk (list h g m (funcall xl "xfn:f" '((9 "c_ret_fp") (168 1 1) (9 "xfn:m")) "i64")))
+                nil "register xmm0")
+          ;; Integer-returning callback (`@f_int=0:0:0`) clobbers `xmm0`; FP-returning (`@f_fp=0:1:0`) defines `xmm0`
+          (list "x64-neg-cb-int-xmm0"
+                (xav-raw-x64 (list (funcall xl "xfn:f_int" '((168 0 0) (28 7 7) (5 "e" "rt_prim_oob") (1 10 7) (59 10) (86 0 0) (80 0 0)) "i64")) t)
+                nil "register xmm0")
+          (list "x64-pos-cb-fp-xmm0"
+                (xav-raw-x64 (list (funcall xl "xfn:f_fp" '((168 0 0) (28 7 7) (5 "e" "rt_prim_oob") (1 10 7) (59 10) (86 0 0) (80 0 0)) "i64")) t)
+                t nil)))
+      (let* ((al (lambda ((n str) (body list) (cs list) (ty str)) -> list
+                   (list n 0 16 t (cons (list 'lbl n) (xav-raw-afr body)) nil (list 'ev 1 (funcall acs cs) (funcall cls ty)))))
+             (h1 (list "h1" 0 0 t '((lbl "h1") (v-mov 1 0) (ret)) nil (list 'ev 1 (funcall acs nil) (funcall cls "i64"))))
+             (h2 (list "h2" 0 0 t '((lbl "h2") (v-umov-d 0 1 1) (ret)) nil (list 'ev 1 (funcall acs nil) (funcall cls "i64"))))
+             (m (funcall al "m" '((bl "h1") (bl "h2")) '((3 (call "h1") 1) (4 (call "h2") 1)) "i64"))
+             (mk (lambda ((fns list)) -> list (xav-fwd-ec (xav-raw-a64 fns) ec-all))))
+        (list
+          ;; 1-helper & 2-helper AArch64 upper-64b `v-mov` propagation
+          (list "a64-neg-1h-vmov"
+                (funcall mk (list h1 (funcall al "f" '((bl "c_ret_fp") (v-movi0 1) (bl "h1") (v-umov-d 0 1 1)) '((3 (call "c_ret_fp") 1) (5 (call "h1") 1)) "i64")))
+                nil "upper 64 bits of NEON register v1")
+          (list "a64-neg-2h-vmov"
+                (funcall mk (list h1 h2 m (funcall al "f" '((bl "c_ret_fp") (v-movi0 1) (bl "m")) '((3 (call "c_ret_fp") 1) (5 (call "m") 1)) "i64")))
+                nil "upper 64 bits of NEON register v0")
+          ;; Fail-closed `xav-extc-a64-q-read-p` rejects `v-zip2-d` and `v-faddp-d` reading upper 64 bits of `v8`
+          (list "a64-neg-vzip2d"
+                (funcall mk (list (funcall al "f" '((bl "c_i64") (v-zip2-d 0 8 8) (fmov-xd 0 0)) '((3 (call "c_i64") 1)) "i64")))
+                nil "upper 64 bits of NEON register v8")
+          (list "a64-neg-vfaddpd"
+                (funcall mk (list (funcall al "f" '((bl "c_i64") (v-faddp-d 0 8) (fmov-xd 0 0)) '((3 (call "c_i64") 1)) "i64")))
+                nil "upper 64 bits of NEON register v8")
+          ;; Integer-returning callback (`@f_int=0:0:0`) clobbers `v0`; FP-returning (`@f_fp=0:1:0`) defines `v0`
+          (list "a64-neg-cb-int-v0"
+                (xav-raw-a64 (list (funcall al "f_int" '((fmov-di 0 0) (cbz 0 "rt_prim_oob") (mov-rr 9 0) (blr 9) (fadd-d 0 0 0) (fmov-xd 0 0)) '((6 (icall) 1)) "i64")))
+                nil "register v0")
+          (list "a64-pos-cb-fp-v0"
+                (xav-raw-a64 (list (funcall al "f_fp" '((fmov-di 0 0) (cbz 0 "rt_prim_oob") (mov-rr 9 0) (blr 9) (fadd-d 0 0 0) (fmov-xd 0 0)) '((6 (icall) 1)) "i64")))
+                t nil)
+          ;; `v-zip1-d` reads only low 64 bits of both inputs (unlike `v-zip2-d`), so `v8` low-64b survives `c_i64`
+          (list "a64-pos-vzip1d"
+                (funcall mk (list (funcall al "f" '((bl "c_i64") (v-zip1-d 0 8 8) (fmov-xd 0 0)) '((3 (call "c_i64") 1)) "i64")))
+                t nil))))))
+
+;; Forged-MIR regression rows for cross-anchor realignment taint, wrapper callee-saved leaks, csel clamp-z, bounds, and callback corroboration.
+(def- xav-a64-fpad-rows () -> list
+  (let* ((al-pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 96) (add-i 9 31 0) (and-bm 31 9 58 57)))
+         (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (mk (lambda ((body list) (cs list)) -> list
+               (xav-raw-a64 (list (xav-raw-af "f" (append al-pre (append body post)) cs 160 nil))))))
     (list
-      (funcall c "vpmovmskb" "(132 0 0)" "u32" "") (funcall c "vpmovmskb" "(132 0 0)" "i32" s) (funcall c "vpmovmskb-other-register" "(132 1 0) (1 0 7)" "u32" u) (funcall c "vpmovmskb-shifted" "(132 0 0) (34 0 1)" "u32" u)
-      (funcall c "pmovmskb" "(84 0 0)" "i32" "") (funcall c "vmovmskps" "(271 0 0)" "i32" "") (funcall c "vmovmskpd" "(272 0 0)" "u32" "") (funcall c "movmskps" "(396 0 0)" "u32" "") (funcall c "movmskpd" "(397 0 0)" "i32" "")
-      (funcall c "vmovmskps-shifted" "(271 0 0) (34 0 24)" "u32" "") (funcall c "vmovmskps-shifted" "(271 0 0) (34 0 24)" "i32" s) (funcall c "vmovmskps-shifted-out" "(271 0 0) (34 0 25)" "u32" u))))
+      ;; fpad=48 stack-buffer pointer at [x29,-56] (ea=-72) survives legal cross-anchor [sp,#88] (ea=-72) clean store
+      (list "a64-neg-fpad-stk-ret"
+            (funcall mk '((sub-i 1 29 48) (stur-x 1 29 -56) (str-x 31 31 88) (ldur-x 0 29 -56)) nil)
+            nil "forbids reading saved frame record")
+      ;; fpad=48 .rodata pointer at [x29,-56] (ea=-72) survives legal cross-anchor [sp,#88] (ea=-72) clean store
+      (list "a64-neg-fpad-ro-wr"
+            (funcall mk '((adr-lbl 1 "xbx_dr_0") (stur-x 1 29 -56) (str-x 31 31 88) (ldur-x 1 29 -56) (movz 2 7 0) (str-x 2 1 0) (movz 0 0 0)) nil)
+            nil "static code/data")
+      ;; fpad=48 outgoing-slot bit 256 erasure via add sp,64; sub sp,64; blr x9 (`@f_del=0:0:1`)
+      (list "a64-neg-fpad-del-below-256"
+            (xav-raw-a64 (list (xav-raw-af "f_del"
+              (append al-pre (append '((cbz 0 "rt_prim_oob") (mov-rr 9 0) (sub-i 1 29 32) (stur-x 1 29 -96)
+                                       (add-i 31 31 64) (sub-i 31 31 64) (movz 0 0 0) (blr 9) (movz 0 0 0)) post))
+              '((13 (icall) 1)) 160 nil)))
+            nil "outgoing stack argument")
+      ;; fpad=48 stack-ptr at [x29,-56] (ea=-72) survives `sub sp,#16; bl ext9; add sp,#16` + cross-anchor [sp,#88]
+      (list "a64-neg-fpad-ext9-x29-sp"
+            (xav-fwd-ec (funcall mk '((sub-i 1 29 48) (stur-x 1 29 -56) (movz 1 0 0) (sub-i 31 31 16) (movz 2 0 0) (str-x 2 31 0) (movz 0 0 0) (bl "ext9") (add-i 31 31 16) (str-x 31 31 88) (ldur-x 0 29 -56))
+                                '((12 (call "ext9") 1)))
+              '(("ext9" 255 0 1 0)))
+            nil "forbids reading saved frame record")
+      ;; An untainted scalar in the same over-aligned slot stays readable and returnable.
+      (list "a64-pos-fpad-scalar" (funcall mk '((movz 1 5 0) (stur-x 1 29 -56) (ldur-x 0 29 -56)) nil) t nil))))
 
-;; AArch64 moves out of FP/SIMD registers: which of them leave a canonical 32-bit value in the result register.
-(def- xab-cases-fmov () -> list
-  (let ((c (lambda ((nm str) (ins str) (ty str) (want str)) -> list (list (cat "a64-" nm "-as-" ty (if (equal want "") "-pos" "")) "a64" " i64" (cat "'x' '" ty "'") (cat ins " (ret)") want)))
-        (u "not zero-extended from u32") (s "not sign-extended from i32"))
+(def- xav-ostk-cs-rows ((is-x64 bool)) -> list
+  (if is-x64
+    (let* ((ec '(("c_ret" 966)))
+           (mk (lambda ((wbody list)) -> list
+                 (xav-fwd-ec
+                   (xav-raw-x64 (list (xav-relay-xf "xfn:w" 40 wbody)
+                                     (xav-relay-xf "xfn:f" 40 '((3 5 -16 3) (142 5 -32 0) (14 3 5 -32) (4 7 0) (9 "xfn:w") (2 3 5 -16) (4 0 0)))) t)
+                   ec))))
+      (list
+        ;; x86-64: callee-saved rbx leaked into outgoing stack slot via rbp, push, mov+push, lea rsp
+        (list "x64-neg-ostk-rbp-rbx" (funcall mk '((3 5 -48 3) (4 7 0) (9 "c_ret") (4 0 0))) nil "callee-saved")
+        (list "x64-neg-ostk-push-rbx" (funcall mk '((12 4 8) (18 3) (4 7 0) (9 "c_ret") (11 4 16) (4 0 0))) nil "callee-saved")
+        (list "x64-neg-ostk-mov-push-rbx" (funcall mk '((12 4 8) (1 0 3) (18 0) (4 7 0) (9 "c_ret") (11 4 16) (4 0 0))) nil "callee-saved")
+        (list "x64-neg-ostk-lea-rsp-rbx" (funcall mk '((14 10 4 0) (3 10 0 3) (4 7 0) (9 "c_ret") (4 0 0))) nil "callee-saved")))
+    (let* ((ec '(("c_ret" 255)))
+           (mk (lambda ((creg i64) (wk i64) (wbody list) (wcs list)) -> list
+                 (xav-fwd-ec
+                   (xav-raw-a64
+                     (list (xav-raw-af "w" (xav-raw-afr (cons (list 'sub-i 31 31 wk) wbody)) wcs (fx+ wk 16) nil)
+                           (xav-raw-af "f" (xav-raw-afr (list '(sub-i 31 31 64) (list 'stur-x creg 29 -16) '(movz 4 0 0) '(stur-x 4 29 -48)
+                                                            (list 'sub-i creg 29 48) '(movz 0 0 0) '(bl "w") (list 'ldur-x creg 29 -16) '(movz 0 0 0)))
+                                      '((9 (call "w") 1)) 80 nil)))
+                   ec))))
+      (list
+        ;; AArch64: callee-saved x19/x23 leaked into outgoing stack slot via x29, stp, stp-pre, mov+stur, add sp+str
+        (list "a64-neg-ostk-x29-x23" (funcall mk 23 32 '((stur-x 23 29 -24) (movz 0 0 0) (bl "c_ret") (movz 0 0 0)) '((6 (call "c_ret") 1))) nil "callee-saved")
+        (list "a64-neg-ostk-stp-x23-x29" (funcall mk 23 32 '((stp-off 23 1 29 -4) (movz 0 0 0) (bl "c_ret") (movz 0 0 0)) '((6 (call "c_ret") 1))) nil "callee-saved")
+        (list "a64-neg-ostk-stp-pre-x19" (funcall mk 19 16 '((stp-pre 19 31 31 -2) (movz 0 0 0) (bl "c_ret") (add-i 31 31 16) (movz 0 0 0)) '((6 (call "c_ret") 1))) nil "callee-saved")
+        (list "a64-neg-ostk-mov-stur-x23" (funcall mk 23 32 '((mov-rr 10 23) (stur-x 10 29 -24) (movz 0 0 0) (bl "c_ret") (movz 0 0 0)) '((7 (call "c_ret") 1))) nil "callee-saved")
+        (list "a64-neg-ostk-add-sp-str-x19" (funcall mk 19 16 '((add-i 9 31 0) (str-x 19 9 0) (movz 0 0 0) (bl "c_ret") (movz 0 0 0)) '((7 (call "c_ret") 1))) nil "callee-saved")))))
+
+(def- xav-cb-mix-rows ((is-x64 bool)) -> list
+  (let* ((cls (lambda ((ty str)) -> list
+                (list 'tier2-v1 (list 'sig '(params) (list 'rets ty) 'legacy) '(layout) 0 0 '(entry-copy 0 0) '(calls))))
+         (acs (lambda ((cs list)) -> list (list 'csp-v1 0 -1 '(imap) '(def) '(use) (cons 'calls cs))))
+         (ec-all '(("c_i64" 0 0 1 0))))
+    (if is-x64
+      (let ((xl (lambda ((n str) (body list)) -> list
+                  (list n 0 8 t (append (list (list 0 n) '(12 4 8)) (append body '((11 4 8) (21)))) nil (list 'ev 1 (funcall cls "i64"))))))
+        (list
+          ;; Mixed `@f_mix=0:0:0+1:1:0` MUST fail closed (`m=1, r=0`) regardless of MIR block order.
+          (list "x64-neg-mix-no-xmm0"
+                (xav-fwd-ec (xav-raw-x64 (list (funcall xl "xfn:f_mix" '((9 "c_i64") (28 7 7) (5 "e" "rt_prim_oob") (1 10 7) (59 10) (4 0 0)))) t) ec-all)
+                nil "register xmm0")
+          (list "x64-neg-mix-read-xmm0"
+                (xav-raw-x64 (list (funcall xl "xfn:f_mix" '((168 0 0) (28 7 7) (5 "e" "rt_prim_oob") (1 10 7) (59 10) (86 0 0) (80 0 0)))) t)
+                nil "register xmm0")
+          ;; Local helper defining xmm0 on only one path MUST NOT clear caller's clobbered xmm0
+          (list "x64-neg-partial-fp-def"
+                (xav-fwd-ec (xav-raw-x64 (list
+                  (list "xfn:maybe_fp" 0 0 t '((0 "xfn:maybe_fp") (28 7 7) (5 "e" ".L_skip") (168 0 0) (0 ".L_skip") (4 0 0) (21)) nil '(ev 1))
+                  (funcall xl "xfn:f_m1" '((9 "c_i64") (9 "xfn:maybe_fp") (93 0 0)))) t) ec-all)
+                nil "register xmm0")
+          ;; A full or scalar definition on every path clears it, unless the helper's own call clobbered the register first
+          (list "x64-pos-full-fp-def"
+                (xav-fwd-ec (xav-raw-x64 (list (list "xfn:def_fp" 0 0 t '((0 "xfn:def_fp") (168 0 0) (4 0 0) (21)) nil '(ev 1))
+                  (funcall xl "xfn:f_m1" '((9 "c_i64") (9 "xfn:def_fp") (93 0 0)))) t) ec-all) t nil)
+          (list "x64-pos-scalar-fp-def"
+                (xav-fwd-ec (xav-raw-x64 (list (list "xfn:cvt_fp" 0 0 t '((0 "xfn:cvt_fp") (92 0 7) (4 0 0) (21)) nil '(ev 1))
+                  (funcall xl "xfn:f_m1" '((9 "xfn:cvt_fp") (93 0 0)))) t) ec-all) t nil)
+          (list "x64-pos-scalar-fp-update"
+                (xav-fwd-ec (xav-raw-x64 (list (list "xfn:upd_fp" 0 0 t '((0 "xfn:upd_fp") (117 0 0) (4 0 0) (21)) nil '(ev 1))
+                  (funcall xl "xfn:f_m1" '((9 "c_i64") (168 0 0) (9 "xfn:upd_fp") (93 0 0)))) t) ec-all) t nil)
+          (list "x64-neg-scalar-fp-update-after-call"
+                (xav-fwd-ec (xav-raw-x64 (list (funcall xl "xfn:upd_fp" '((9 "c_i64") (117 0 0) (4 0 0)))
+                  (funcall xl "xfn:f_m1" '((168 0 0) (9 "xfn:upd_fp") (93 0 0)))) t) ec-all)
+                nil "register xmm0")
+          (list "x64-neg-scalar-fp-def-after-call"
+                (xav-fwd-ec (xav-raw-x64 (list (funcall xl "xfn:cvt_fp" '((9 "c_i64") (92 0 7) (4 0 0)))
+                  (funcall xl "xfn:f_m1" '((9 "xfn:cvt_fp") (93 0 0)))) t) ec-all)
+                nil "register xmm0")
+          ;; Corroborated `@f_cb2=0:0:2` checks outgoing slot 1 (`[rsp+8]`) for stack-ptr leak
+          (list "x64-neg-cb-nstack2-slot1"
+                (xav-raw-x64 (list (xav-relay-xf "xfn:f_cb2" 40 '((28 7 7) (5 "e" "rt_prim_oob") (1 10 7) (14 0 5 -16) (3 4 8 0) (59 10) (4 0 0)))) t)
+                nil "outgoing stack argument")))
+      (let ((al (lambda ((n str) (body list) (cs list)) -> list
+                  (list n 0 16 t (cons (list 'lbl n) (xav-raw-afr body)) nil (list 'ev 1 (funcall acs cs) (funcall cls "i64"))))))
+        (list
+          (list "a64-neg-mix-no-v0"
+                (xav-fwd-ec (xav-raw-a64 (list (funcall al "f_mix" '((bl "c_i64") (cbz 0 "rt_prim_oob") (mov-rr 9 0) (blr 9) (movz 0 0 0)) '((3 (call "c_i64") 1) (6 (icall) 1))))) ec-all)
+                nil "register v0")
+          (list "a64-neg-mix-read-v0"
+                (xav-raw-a64 (list (funcall al "f_mix" '((fmov-di 0 0) (cbz 0 "rt_prim_oob") (mov-rr 9 0) (blr 9) (fadd-d 0 0 0) (fmov-xd 0 0)) '((6 (icall) 1)))))
+                nil "register v0")
+          ;; Corroborated `@f_cb2=0:0:2` checks outgoing slot 1 (`[sp,#8]`) for stack-ptr leak
+          (list "a64-neg-cb-nstack2-slot1"
+                (xav-raw-a64 (list (xav-raw-af "f_cb2"
+                  (xav-raw-afr '((sub-i 31 31 32) (cbz 0 "rt_prim_oob") (mov-rr 9 0) (sub-i 1 29 16) (str-x 1 31 8) (movz 0 0 0) (blr 9) (movz 0 0 0)))
+                  '((9 (icall) 1)) 48 nil)))
+                nil "outgoing stack argument"))))))
+
+;; AArch64 programs whose facts once shared a `consts` key. Slots are named by `ea`, counted from the stack pointer at entry.
+(def- xav-a64-key-rows () -> list
+  (let* ((oob '(bcond "lt" "rt_prim_oob"))
+         (wide (lambda ((k i64) (body list)) -> list
+                 (xav-raw-a64 (list (xav-raw-af "f" (xav-raw-afr (cons (list 'sub-i12 31 31 k) body)) nil (fx+ (fxshl k 12) 16) nil)))))
+         ;; `x22 << 1` is bounded, and `x15 <= 64 - x13` is related. A copy of `x1` must not turn the first fact into one about `x25`.
+         (shl (lambda ((r i64)) -> list
+                (xav-raw-a64 (list (xav-raw-af "f" (xav-raw-afr
+                  (append '((sub-i 31 31 64) (stp-off 22 25 29 -4) (cmp-i 1 8) (bcond "lt" "rt_prim_oob") (sub-i 7 1 8) (ldr-x 22 0 0) (ldr-x 6 0 0) (add-r 22 22 6)
+                            (ubfm 22 22 63 62) (ubfm 9 22 63 62) (cmp-r 9 7) (bcond "hi" "rt_prim_oob") (movz 12 64 0) (and-bm 13 6 0 4) (and-bm 15 6 0 9)
+                            (sub-r 14 12 13) (cmp-r 15 14) (bcond "gt" "rt_prim_oob") (ldr-x 25 0 0) (mov-rr 4 1))
+                    (list (list 'add-r-lsl 10 0 r 1) '(ldr-x 11 10 0) '(movz 0 0 0) '(ldp-off 22 25 29 -4)))) nil 80 nil)))))
+         ;; A call between `x19 <= 112 - x20` and its use: rewriting `x19` after the call must drop the relation.
+         (rel (lambda ((mid list)) -> list
+                (let* ((nop (xav-raw-af "nop" '((movz 0 0 0) (ret)) nil 16 nil))
+                       (hrw (xav-raw-af "hrw" '((movz 2 0 0) (b 2) (lbl 3) (str-rb 31 0 2 0) (add-i 2 2 1) (lbl 2) (cmp-r 2 1) (bcond "lo" 3) (movz 0 0 0) (ret)) nil 16 nil))
+                       (pre '((sub-i 31 31 176) (stp-off 19 20 29 -4) (stur-x 23 29 -40) (mov-rr 20 1) (mov-rr 19 4) (mov-rr 23 5) (tbnz 19 63 9) (cmp-i 20 112) (bcond "hi" 9)
+                              (movz 2 112 0) (sub-r 3 2 20) (cmp-r 19 3) (bcond "gt" 9) (bl "nop"))) (n (fx+ 6 (xav-list-len mid))))
+                  (xav-raw-a64 (list nop hrw (xav-raw-af "f" (xav-raw-afr (append pre (append mid
+                    '((sub-i 0 29 176) (add-r 0 0 19) (mov-rr 1 20) (bl "hrw") (lbl 9) (movz 0 0 0) (ldur-x 23 29 -40) (ldp-off 19 20 29 -4)))))
+                    (list '(16 (call "nop") 1) (list (fx+ 14 n) '(call "hrw") 1)) 192 nil)))))))
     (list
-      (funcall c "fmov-w" "(fmov-xs 0 0)" "u32" "") (funcall c "fmov-w" "(fmov-xs 0 0)" "i32" s) (funcall c "fmov-w-sxtw" "(fmov-xs 0 0) (sbfm 0 0 0 31)" "i32" "")
-      (funcall c "fmov-x" "(fmov-xd 0 0)" "u32" u) (funcall c "fmov-x" "(fmov-xd 0 0)" "i32" s)
-      (funcall c "smov-s" "(v-smov-s 0 0 2)" "i32" "") (funcall c "smov-s" "(v-smov-s 0 0 2)" "u32" u) (funcall c "smov-h" "(v-smov-h 0 0 2)" "i32" "") (funcall c "smov-b" "(v-smov-b 0 0 2)" "i32" "") (funcall c "smov-b" "(v-smov-b 0 0 2)" "u32" u)
-      (funcall c "umov-s" "(v-umov-s 0 0 2)" "u32" "") (funcall c "umov-s" "(v-umov-s 0 0 2)" "i32" s) (funcall c "umov-h" "(v-umov-h 0 0 2)" "u32" "") (funcall c "umov-h" "(v-umov-h 0 0 2)" "i32" "") (funcall c "umov-b" "(v-umov-b 0 0 2)" "i32" "")
-      (funcall c "umov-d" "(v-umov-d 0 0 1)" "u32" u) (funcall c "umov-d" "(v-umov-d 0 0 1)" "i32" s) (funcall c "fmov-w-then-add" "(fmov-xs 0 0) (add-i 0 0 1)" "u32" u)
-      (funcall c "fmov-w-other-register" "(fmov-xs 1 0) (fmov-xd 0 0)" "u32" u) (list "a64-fmov-from-w-pos" "a64" " i64" "'w' 'u32'" "(fmov-sx 0 0) (fmov-xs 0 0) (ret)" ""))))
+      (list "a64-pos-shifted-bound-kept" (funcall shl 22) t nil)
+      (list "a64-pos-relation-across-call" (funcall rel nil) t nil)
+      (list "a64-neg-relation-after-call" (funcall rel '((and-bm 19 23 0 6))) nil "pointer passed in x0 to hrw")
+      ;; Slot -39920 is bounded on one arm only; that is no stack realignment.
+      (list "a64-pos-slot-bound-one-arm-40k" (funcall wide 10 (list '(ldr-x 5 0 0) '(str-x 5 31 1056) '(cbz 1 2) '(tbnz 5 63 "rt_prim_oob") '(cmp-i 5 3) oob '(lbl 2) '(movz 0 0 0))) t nil)
+      (list "a64-pos-slot-bound-one-arm-64k" (funcall wide 16 (list '(ldr-x 5 0 0) '(str-x 5 31 25632) '(cbz 1 2) '(tbnz 5 63 "rt_prim_oob") '(cmp-i 5 3) oob '(lbl 2) '(movz 0 0 0))) t nil)
+      (list "a64-pos-slot-bound-reload-64k" (funcall wide 16 (list '(cmp-i 1 256) oob '(ldr-x 5 0 0) '(and-bm 5 5 0 7) '(str-x 5 31 25632) '(str-x 5 31 25608) '(str-x 5 31 3160) '(str-x 5 31 3144)
+        '(ldr-x 6 31 25608) '(ldr-rb 7 0 6 0) '(ldr-x 6 31 3144) '(ldr-rb 7 0 6 0) '(ldr-x 6 31 3160) '(ldr-rb 0 0 6 0))) t nil)
+      (list "a64-pos-slot-checked-both-arms" (funcall wide 16 '((ldr-x 5 0 0) (str-x 5 31 25632) (cmp-r 5 1) (bcond "hs" "rt_prim_oob") (cbz 2 2) (movz 7 0 0) (lbl 2) (ldr-x 6 31 25632) (ldr-rb 0 0 6 0))) t nil)
+      (list "a64-pos-slot-length-diff" (funcall wide 16 (list '(sub-i 3 1 8) '(str-x 3 31 25632) '(cmp-i 1 8) oob '(ldr-x 3 31 25632) '(ldr-x 5 0 0) '(cmp-r 5 3) '(bcond "hs" "rt_prim_oob") '(ldr-rb 0 0 5 0))) t nil)
+      ;; A store into the slot after a join drops its `len - k`; a store beside it does not.
+      (list "a64-pos-slot-length-diff-join" (funcall wide 16 (list '(sub-i 3 1 8) '(str-x 3 31 3144) '(cbz 2 2) '(movz 7 0 0) '(lbl 2) '(str-b 2 31 3152) '(cmp-i 1 8) oob '(ldr-x 3 31 3144) '(ldr-x 5 0 0) '(cmp-r 5 3) '(bcond "hs" "rt_prim_oob") '(ldr-rb 0 0 5 0))) t nil)
+      ;; A constant in slot -62432 must not redefine the stack address spilled at [x29 - 16].
+      (list "a64-neg-slot-bound-as-stack-pointer" (funcall wide 16 '((sub-i 3 29 32) (stur-x 3 29 -16) (movz 5 63 0) (movk 5 1024 1) (str-x 5 31 3160) (str-x 5 31 3144) (str-x 5 31 3120)
+        (ldur-x 4 29 -16) (str-x 1 4 32) (movz 0 0 0))) nil "store overwrites saved x29/x30")
+      (list "a64-pos-stack-pointer-spill-64k" (funcall wide 16 '((sub-i 3 29 64) (stur-x 3 29 -16) (movz 5 5 0) (str-x 5 31 3160) (str-x 5 31 3144) (str-x 5 31 3120)
+        (ldur-x 4 29 -16) (str-x 1 4 40) (movz 0 0 0))) t nil))))
 
-;; Loops: a sum that every pass masks keeps its 32-bit range at the loop header, and one that some pass leaves alone does not.
-;; `x` and `a` build a loop of `rdi & 63` or `x0 & 63` passes from its set-up and body.
-(def- xab-cases-loop () -> list
-  (let ((x (lambda ((z str) (b str)) -> str (cat "(31 7 63) (163 1 1) " z " (8 2) (0 3) " b " (11 1 1) (0 2) (22 1 7) (6 'l' 3) (21)")))
-        (a (lambda ((z str) (b str)) -> str (cat "(and-bm 2 0 0 5) (movz 3 0 0) " z " (b 2) (lbl 3) " b " (add-i 3 3 1) (lbl 2) (cmp-r 3 2) (bcond 'lt' 3) (ret)")))
-        (u "not zero-extended from u32") (s "not sign-extended from i32") (w "'x' 'u32'") (i "'x' 'i32'"))
+;; A zeroing loop that recomputes its buffer address from the realigned `sp` on each turn initializes exactly the bytes it covers.
+(def- xav-a64-sp-zero-loop-rows () -> list
+  (let* ((fr (lambda ((base list) (body list)) -> list
+               (xav-raw-a64 (list (xav-raw-af "f" (xav-raw-afr (append '((sub-i12 31 31 2) (sub-i 31 31 256) (add-i 9 31 0) (and-bm 31 9 58 57) (stur-x 31 31 0) (movz 0 0 0) (b 2) (lbl 1))
+                                                                   (append base (append '((str-rx 31 16 0 0) (add-i 0 0 8) (lbl 2) (cmp-i 0 96) (bcond "cc" 1)) body)))) nil 8464 nil)))))
+         (un "unwritten") (at-64 '((add-i 16 31 64))) (deep '((add-i12 16 31 1) (add-i 16 16 64))))
     (list
-      (list "loop-mask-pos" "x64" " i64" w (funcall x "(163 0 0)" "(23 0 1) (31 0 100000)") "") (list "loop-mask-i32-pos" "x64" " i64" i (funcall x "(163 0 0)" "(23 0 1) (31 0 100000)") "")
-      (list "loop-mask-32-bits-pos" "x64" " i64" w (funcall x "(163 0 0)" "(23 0 1) (56 0 0)") "") (list "loop-mask-32-bits-as-i32" "x64" " i64" i (funcall x "(163 0 0)" "(23 0 1) (56 0 0)") s)
-      (list "loop-sign-extended-pos" "x64" " i64" i (funcall x "(163 0 0)" "(24 0 1) (34 0 32) (36 0 32)") "") (list "loop-sign-extended-as-u32" "x64" " i64" w (funcall x "(163 0 0)" "(24 0 1) (34 0 32) (36 0 32)") u)
-      (list "loop-no-mask" "x64" " i64" w (funcall x "(163 0 0)" "(23 0 1)") u) (list "loop-no-mask-i32" "x64" " i64" i (funcall x "(163 0 0)" "(23 0 1)") s) (list "loop-counts-down" "x64" " i64" i (funcall x "(163 0 0)" "(24 0 1)") s)
-      (list "loop-mask-too-wide" "x64" " i64" w (funcall x "(163 0 0)" "(23 0 1) (34 0 31) (35 0 31)") u) (list "loop-start-not-masked" "x64" " i64" "'xx' 'u32'" (funcall x "(1 0 6)" "(23 0 1) (31 0 100000)") u)
-      (list "loop-mask-on-one-path" "x64" " i64" "'xx' 'u32'" (funcall x "(163 0 0)" "(23 0 1) (28 6 6) (5 'e' 4) (31 0 100000) (0 4)") u) (list "loop-mask-on-both-paths-pos" "x64" " i64" "'xx' 'u32'" (funcall x "(163 0 0)" "(23 0 1) (28 6 6) (5 'e' 4) (31 0 100000) (8 5) (0 4) (31 0 255) (0 5)") "")
-      (list "loop-mask-before-add" "x64" " i64" "'xx' 'u32'" (funcall x "(163 0 0)" "(31 0 100000) (23 0 6)") u) (list "loop-spilled-pos" "x64" " i64" w (funcall x "(163 0 0) (3 4 -16 0)" "(2 0 4 -16) (23 0 1) (31 0 100000) (3 4 -16 0)") "")
-      (list "loop-undefined-half" "x64" " i64" "'xw' 'u32'" (funcall x "(163 0 0)" "(1 0 6)") u)
-      (list "a64-loop-mask-pos" "a64" " i64" w (funcall a "(movz 0 0 0)" "(add-r 0 0 3) (and-bm 0 0 0 15)") "") (list "a64-loop-mask-register-pos" "a64" " i64" w (funcall a "(movz 0 0 0) (movz 1 34464 0) (movk 1 1 1)" "(add-r 0 0 3) (and-r 0 0 1)") "")
-      (list "a64-loop-mask-32-bits-pos" "a64" " i64" w (funcall a "(movz 0 0 0)" "(add-r 0 0 3) (and-bm 0 0 0 31)") "") (list "a64-loop-sign-extended-pos" "a64" " i64" i (funcall a "(movz 0 0 0)" "(sub-r 0 0 3) (sbfm 0 0 0 31)") "")
-      (list "a64-loop-no-mask" "a64" " i64" w (funcall a "(movz 0 0 0)" "(add-r 0 0 3)") u) (list "a64-loop-no-mask-i32" "a64" " i64" i (funcall a "(movz 0 0 0)" "(add-r 0 0 3)") s) (list "a64-loop-mask-33-bits" "a64" " i64" w (funcall a "(movz 0 0 0)" "(add-r 0 0 3) (and-bm 0 0 0 32)") u)
-      (list "a64-loop-start-not-masked" "a64" " i64" w (funcall a "" "(add-r 0 0 3) (and-bm 0 0 0 15)") u) (list "a64-loop-undefined-half" "a64" " i64" "'xw' 'u32'" (funcall a "(movz 0 0 0)" "(mov-rr 0 1)") u))))
+      (list "a64-pos-sp-zero-loop-first" (funcall fr at-64 '((ldr-x 0 31 64))) t nil)
+      (list "a64-pos-sp-zero-loop-last" (funcall fr at-64 '((ldr-x 0 31 152))) t nil)
+      (list "a64-neg-sp-zero-loop-past" (funcall fr at-64 '((ldr-x 0 31 160))) nil un)
+      (list "a64-neg-sp-zero-loop-before" (funcall fr at-64 '((ldr-x 0 31 56))) nil un)
+      (list "a64-pos-sp-zero-loop-deep" (funcall fr deep '((ldr-x 0 31 4248))) t nil)
+      (list "a64-neg-sp-zero-loop-deep-past" (funcall fr deep '((ldr-x 0 31 4256))) nil un)
+      (list "a64-neg-sp-zero-loop-frame-lane" (funcall fr at-64 '((sub-i12 1 29 2) (ldur-x 0 1 -128))) nil un))))
 
-;; Stack slots: only a whole reload may copy an undefined half, so it never gets into an FP/SIMD register or turns into a
-;; defined value. Then shift counts, which are their low 6 bits, and the forms of bit counts.
-(def- xab-cases-slot () -> list
-  (let ((l "load of a stack slot reads the undefined upper half") (u "undefined upper half") (sp "(3 4 -16 7) ") (sa "(stp-pre 29 30 31 -4) (str-x 0 31 16) ") (ea " (ldp-post 29 30 31 4) (ret)"))
-    (list
-      (list "fp-load-movq" "x64" " i64" "'w' nil" (cat sp "(95 0 4 -16) (80 0 0) (21)") l) (list "fp-move-movq" "x64" " i64" "'w' nil" "(79 0 7) (80 0 0) (21)" u)
-      (list "fp-load-low-half-pos" "x64" " i64" "'w' nil" (cat sp "(4 0 0) (135 0 4 -16) (21)") "") (list "load-high-half" "x64" " i64" "'w' nil" (cat sp "(135 0 4 -12) (21)") l)
-      (list "load-misaligned" "x64" " i64" "'w' nil" (cat sp "(4 0 1) (3 4 -8 0) (2 0 4 -14) (21)") l) (list "load-whole-kept" "x64" " i64" "'w' nil" (cat sp "(2 0 4 -16) (21)") "result register has the undefined upper half")
-      (list "load-whole-extended-pos" "x64" " i64" "'w' nil" (cat sp "(2 0 4 -16) (56 0 0) (21)") "") (list "low-half-overwritten" "x64" " i64" "'w' nil" (cat sp "(4 1 5) (136 4 -16 1) (2 0 4 -16) (21)") u)
-      (list "high-half-overwritten-pos" "x64" " i64" "'w' nil" (cat sp "(4 1 5) (136 4 -12 1) (2 0 4 -16) (21)") "") (list "indexed-unknown" "x64" " i64" "'wx' nil" (cat sp "(14 8 4 -16) (40 0 8 6) (21)") l)
-      (list "string-copy" "x64" " i64" "'w' nil" (cat sp "(14 6 4 -16) (4 1 8) (54) (4 0 0) (21)") l)
-      (list "flags-setcc" "x64" " i64" "'w' nil" "(4 0 0) (11 7 5) (140 'e' 0) (141 0) (21)" "condition depends on the undefined upper half") (list "flags-setcc-pos" "x64" " i64" "'x' nil" "(4 0 0) (11 7 5) (140 'e' 0) (141 0) (21)" "")
-      (list "a64-fp-load" "a64" " i64" "'w' nil" (cat sa "(ldr-d 0 31 16) (fmov-xd 0 0)" ea) l) (list "a64-fp-pair-load" "a64" " i64" "'w' nil" (cat sa "(ldp-d-off 0 1 31 1) (fmov-xd 0 1)" ea) l)
-      (list "a64-fp-move" "a64" " i64" "'w' nil" "(fmov-dx 0 0) (fmov-xd 0 0) (ret)" u) (list "a64-load-high-half" "a64" " i64" "'w' nil" (cat sa "(ldr-w 0 31 20)" ea) l)
-      (list "a64-load-low-half-pos" "a64" " i64" "'w' nil" (cat sa "(ldr-w 0 31 16)" ea) "") (list "a64-reload-pair" "a64" " i64" "'w' nil" (cat sa "(ldp-off 1 0 31 1)" ea) "result register has the undefined upper half")
-      (list "shl-count-pos" "x64" " i64" "'xw' nil" "(1 1 6) (1 0 7) (57 0) (21)" "") (list "sar-count-pos" "x64" " i64" "'xw' nil" "(1 1 6) (1 0 7) (67 0) (21)" "")
-      (list "shr-count-u32-pos" "x64" " i64" "'ww' 'u32'" "(1 1 6) (56 0 7) (58 0) (21)" "") (list "shr-value" "x64" " i64" "'ww' 'u32'" "(1 1 6) (1 0 7) (58 0) (21)" "not zero-extended from u32")
-      (list "shr-count-garbage" "x64" " i64" "'xw' nil" "(1 1 6) (35 1 28) (1 0 7) (58 0) (21)" "reads the undefined upper half")
-      (list "a64-shift-counts-pos" "a64" " i64" "'xw' nil" "(lslv 0 0 1) (lsrv 0 0 1) (asrv 0 0 1) (ret)" "") (list "a64-shr-count-u32-pos" "a64" " i64" "'ww' 'u32'" "(and-bm 0 0 0 31) (lsrv 0 0 1) (ret)" "")
-      (list "a64-shr-count-garbage" "a64" " i64" "'xw' nil" "(ubfm 1 1 28 63) (lsrv 0 0 1) (ret)" "reads the undefined upper half")
-      (list "mul255-shr-pos" "x64" " i64" "'w' 'u32'" "(56 7 7) (1 0 7) (34 0 8) (24 0 7) (36 0 33) (21)" "") (list "mul255-other-register" "x64" " i64" "'wx' 'u32'" "(56 7 7) (1 0 7) (34 0 8) (24 0 6) (36 0 33) (21)" "not zero-extended from u32")
-      (list "mul255-changed-between" "x64" " i64" "'w' 'u32'" "(56 7 7) (1 0 7) (34 0 8) (11 7 1) (24 0 7) (36 0 33) (21)" "not zero-extended from u32")
-      (list "mul255-copies-pos" "x64" " i64" "'w' 'u32'" "(56 7 7) (1 1 7) (34 1 8) (1 11 7) (1 0 1) (24 0 11) (36 0 33) (21)" "") (list "mul255-over-label" "x64" " i64" "'w' 'u32'" "(56 7 7) (1 0 7) (34 0 8) (0 1) (24 0 7) (36 0 33) (21)" "not zero-extended from u32")
-      (list "a64-mul-shr-pos" "a64" " i64" "'w' 'u32'" "(and-bm 0 0 0 31) (ubfm 1 0 51 50) (sub-r-lsl 0 1 0 8) (sbfm 0 0 32 63) (ret)" "") (list "a64-mul-negative" "a64" " i64" "'w' 'u32'" "(and-bm 0 0 0 31) (ubfm 1 0 60 59) (sub-r-lsl 0 1 0 8) (sbfm 0 0 32 63) (ret)" "not zero-extended from u32")
-      (list "clz-pos" "x64" " i64" "'x' 'u32'" "(4 11 127) (139 0 7) (76 'e' 0 11) (33 0 63) (21)" "") (list "clz-ne-pos" "x64" " i64" "'x' 'u32'" "(4 0 127) (139 11 7) (76 'ne' 0 11) (33 0 63) (21)" "")
-      (list "clz-old-destination" "x64" " i64" "'xw' 'u32'" "(1 0 6) (139 0 7) (21)" "not zero-extended from u32") (list "clz-undefined-source" "x64" " i64" "'w' nil" "(139 0 7) (4 0 0) (21)" "reads the undefined upper half"))))
+;; ARM ARM meaning of the condition with encoding `code` for `nzcv`, computed from the encoding and not from the mnemonic.
+(def- xav-a64-cond-ref ((code i64) (nzcv i64)) -> i64
+  (let* ((n (fxand (fxshr nzcv 3) 1)) (z (fxand (fxshr nzcv 2) 1)) (c (fxand (fxshr nzcv 1) 1)) (v (fxand nzcv 1)) (nv (if (fx= n v) 1 0))
+         (r (case (fxshr code 1) (0 z) (1 c) (2 n) (3 v) (4 (fxand c (fx- 1 z))) (5 nv) (6 (fxand nv (fx- 1 z))) (else 1))))
+    (if (and (fx= (fxand code 1) 1) (fx< code 14)) (fx- 1 r) r)))
 
-;; Flags that `add edi, 5` computes from an undefined half: they stay unusable after `ins` unless that sets the flag which condition
-;; `cc` reads. `k` runs `setCC al` and `j` a jump after `ins`, both with `rsi` = 3, `rcx` = 0 and `rdx` = 0.
-(def- xab-cases-flags () -> list
-  (let* ((e "condition depends on the undefined upper half") (b "branch depends on the undefined upper half") (pre "(4 0 0) (4 1 0) (4 2 0) (4 6 3) (11 7 5) ")
-         (x (lambda ((nm str) (body str) (want str)) -> list (list (cat "flags-" nm (if (equal want "") "-pos" "")) "x64" " i64" "'w' 'u32'" body want)))
-         (k (lambda ((nm str) (ins str) (cc str) (want str)) -> list (funcall x (cat nm "-" cc) (cat pre ins " (140 '" cc "' 0) (141 0) (21)") want)))
-         (j (lambda ((nm str) (ins str) (cc str) (want str)) -> list (funcall x (cat nm "-j" cc) (cat pre ins " (5 '" cc "' 9) (4 0 1) (0 9) (31 0 1) (21)") want)))
-         (keep (list '("none" . "") '("pmovmskb" . "(84 1 0)") '("vpmovmskb" . "(132 1 0)") '("movmskpd" . "(397 1 0)") '("not" . "(62 6)") '("mov32" . "(56 1 6)") '("shl0" . "(34 6 0)") '("shr0" . "(35 6 0)") '("sar0" . "(36 6 0)") '("shl64" . "(34 6 64)")
-                 '("shl32-0" . "(285 6 0)") '("shr32-32" . "(286 6 32)") '("shl-cl" . "(57 6)") '("sar-cl" . "(67 6)") '("shlx" . "(384 1 6 1)") '("ror0" . "(183 6 0)") '("mov" . "(1 1 6)") '("mov-imm" . "(4 1 9)") '("lea" . "(14 1 6 1)") '("lea32" . "(287 1 6 6 0)")
-                 '("load" . "(2 1 6 0)") '("store" . "(3 6 0 1)") '("push-pop" . "(18 6) (19 1)") '("pause" . "(75)") '("movq" . "(80 1 0)") '("addsd" . "(86 0 1)") '("bswap" . "(207 6)") '("crc32" . "(405 1 6 8)") '("mulx" . "(410 1 8 6)")
-                 '("rdtsc" . "(68)") '("lock-xchg" . "(73 6 0 1)") '("div" . "(65 6)") '("label" . "(0 5)") '("unknown" . "(9998 1)")))
-         (sets (list '("cmp" . "(10 6 5)") '("add" . "(11 6 1)") '("test" . "(28 6 6)") '("and" . "(31 6 7)") '("xor32" . "(163 1 1)") '("xor-self" . "(27 1 1)") '("neg" . "(61 6)") '("popcnt" . "(69 1 6)") '("ucomisd" . "(91 0 1)") '("add32" . "(266 6 1)") '("lock-xadd" . "(72 6 0 1)")
-                 '("lock-cmpxchg" . "(74 6 0 1)") '("shl1" . "(34 6 1)") '("sar1" . "(36 6 1)") '("masked-and" . "(1 1 7) (31 1 255)") '("sub-mem" . "(190 6 1 0 0 24)") '("cmp-mem" . "(388 6 6 0)")))
-         ;; `pushfq` into the result after body `body`, and after `ins` from flags of an undefined half, or from flags never set.
-         (p (lambda ((nm str) (body str) (want str)) -> list (funcall x (cat "pushfq-" nm) (cat body " (425) (19 0) (56 0 0) (21)") want)))
-         (pe "pushfq copies a flag that depends on the undefined upper half") (pu "pushfq copies a flag that is not set after the function entry, a call or a syscall") (p0 "(4 0 0) (4 1 0) (4 2 0) (4 6 3) ") (dn "(4 6 3) (10 6 5) ")
-         (pk (lambda ((acc list) (c (pair str str))) -> list (cons (funcall p (cat "undefined-" (car c)) (cat pre (cdr c)) (if (equal (car c) "div") pu pe)) (cons (funcall p (cat "unset-" (car c)) (cat p0 (cdr c)) pu) acc))))
-         (ps (lambda ((acc list) (c (pair str str))) -> list (cons (funcall p (cat "undefined-" (car c)) (cat pre (cdr c)) "") (cons (funcall p (cat "unset-" (car c)) (cat p0 (cdr c)) "") acc))))
-         (all (lambda ((acc list) (c (pair str str))) -> list (cons (funcall k (car c) (cdr c) "s" e) (cons (funcall k (car c) (cdr c) "b" e) (cons (funcall j (car c) (cdr c) "l" b) acc)))))
-         (set (lambda ((acc list) (c (pair str str))) -> list (cons (funcall k (car c) (cdr c) "s" "") (cons (funcall k (car c) (cdr c) "o" "") (cons (funcall j (car c) (cdr c) "be" "") acc))))))
+;; First `(mnemonic . encoding)` pair and flag nibble on which the evaluator, its falsity test or the inverse disagree with
+;; `xav-a64-cond-ref`, or nil.
+(def- xav-a64-cond-unit ((ps list) (nzcv i64)) -> (? str)
+  (cond
+    ((null ps) nil)
+    ((fx> nzcv 15) (xav-a64-cond-unit (cdr ps) 0))
+    (t (let* ((cc (car (car ps))) (want (xav-a64-cond-ref (cdr (car ps)) nzcv)) (inv (xav-a64-inv-cc cc)))
+         (if (and (fx= (xav-a64-nzcv-cc-eval cc nzcv) want) (eq (xav-a64-nzcv-cc-false-p nzcv cc) (fx= want 0))
+                  (if (fx>= (cdr (car ps)) 14) (and (equal inv "") (not (xav-a64-nzcv-cc-false-p nzcv inv)))
+                    (fx= (xav-a64-nzcv-cc-eval inv nzcv) (fx- 1 want))))
+           (xav-a64-cond-unit ps (fx+ nzcv 1))
+           (cat "AArch64 condition " cc " with nzcv " (str nzcv) ": wrong value or inverse"))))))
+
+;; A failed `ccmp` leaves its own flags, so `x0 < 16` holds on an edge only when those flags cannot take it.
+(def- xav-a64-ccmp-rows ((ps list)) -> list
+  (if (null ps) nil
+    (let* ((p (car ps)) (nz (nth 0 p)) (cc (nth 1 p)) (ok (nth 2 p)) (st '((str-rx 31 2 0 1)))
+           (row (lambda ((sfx str) (tail list)) -> list
+                  (list (cat "a64-ccmp-" cc "-" (str nz) sfx)
+                    (xav-raw-a64 (list (xav-raw-af "f" (xav-raw-afr (append (list '(sub-i 31 31 144) '(sub-i 2 29 144) '(cmp-i 0 16) (list 'ccmp-i 1 0 nz "lo")) tail)) nil 160 nil)))
+                    ok (if ok nil "store through frame/stack/TC base x2")))))
+      (cons (funcall row "-taken" (append (list (list 'bcond cc 1) '(b 2) '(lbl 1)) (append st '((lbl 2) (movz 0 0 0)))))
+        (if (equal cc "al") (xav-a64-ccmp-rows (cdr ps))
+          (cons (funcall row "-fall" (append (list (list 'bcond (xav-a64-inv-cc cc) 2)) (append st '((lbl 2) (movz 0 0 0))))) (xav-a64-ccmp-rows (cdr ps))))))))
+
+;; Borrow tables (`tbl`: 2 words at `sp + 16`, between 16-byte buffers `a` at `sp` and `b` at `sp + 32`) in a plain and a realigned x86-64 frame.
+(def- xav-x64-tbl-rows ((al bool)) -> list
+  (let* ((alias "points at the table or at another pointer slot") (fp "frame pointer passed in rax")
+         (row (lambda ((nm str) (body list) (ok bool) why) -> list
+                (list (cat "x64-tbl-" nm (if al "-realigned" ""))
+                  (append (xav-raw-x64 (list (xav-raw-xf "xfn:f" (xav-raw-fr (append (if al '((31 4 -64)) nil)
+                                                     (append '((142 5 -144 0) (142 5 -120 0) (1 0 4) (142 0 0 0) (142 0 8 0) (14 1 4 16) (142 1 0 0) (142 1 8 0) (14 2 4 32) (142 2 0 0) (142 2 8 0)) body)) 216) '(ev 1))) t)
+                    '((extern-c ("c_sink" 128 0 1)))) ok why))))
     (append
       (list
-        ;; `pushfq` copies every flag, so each must be set on every path since the entry, a call or a `syscall`, from defined bits.
-        (funcall x "pushfq-stack-spill" "(12 4 16) (3 4 0 7) (4 6 3) (10 6 5) (425) (19 0) (56 0 0) (135 1 4 0) (11 4 16) (21)" "")
-        (list "pushfq-overwrites-spill-pos" "x64" " i64" "'w' nil" "(3 4 -8 7) (4 6 3) (10 6 5) (425) (19 0) (21)" "")
-        (funcall p "cmp-tzcnt" (cat p0 dn "(189 1 6)") pu) (funcall p "cmp-bzhi" (cat p0 dn "(392 1 6 1)") pu)
-        (funcall p "cmp-rdcr0" (cat p0 dn "(433 0 0)") pu) (funcall p "cmp-wrcr0" (cat p0 dn "(434 0 6)") pu)
-        (funcall p "cmp-div" (cat p0 dn "(65 6)") pu) (funcall p "cmp-idiv" (cat p0 dn "(66 6)") pu)
-        (funcall p "cmp-bsf" (cat p0 dn "(78 1 6)") pu) (funcall p "cmp-bsr" (cat p0 dn "(139 1 6)") pu)
-        (funcall p "cmp-imul" (cat dn "(37 6 6)") pu) (funcall p "cmp-bt" (cat dn "(263 6 1)") pu)
-        (funcall p "cmp-shl2" (cat dn "(34 6 2)") pu) (funcall p "cmp-shr2" (cat dn "(35 6 2)") pu)
-        (funcall p "cmp-sar2" (cat dn "(36 6 2)") pu) (funcall p "cmp-shl-cl" (cat dn "(57 6)") pu)
-        (funcall p "div-then-cmp" (cat p0 "(65 6)" dn) "") (funcall p "bsf-then-cmp" (cat p0 "(78 1 6)" dn) "")
-        (funcall p "entry" "" pu) (funcall p "after-cmp" dn "") (funcall p "twice" (cat dn "(425) (19 1)") "") (funcall p "after-call" (cat dn "(56 7 7) (12 4 8) (9 'xfn:g')") pu) (funcall p "after-import" (cat dn "(12 4 8) (4 7 0) (9 'i1')") pu) (funcall p "after-syscall" (cat dn "(4 0 39) (53)") pu)
-        (funcall p "after-call-cmp" (cat dn "(56 7 7) (12 4 8) (9 'xfn:g') (11 4 8)") "") (funcall p "after-syscall-cmp" (cat dn "(4 0 39) (53) (10 6 5)") "") (funcall p "undefined-half" "(11 7 5)" pe) (funcall p "extended-half" "(56 7 7) (11 7 5)" "") (funcall p "shl32-carry" "(34 7 32)" pu) (funcall p "cmp-shl32-carry" (cat dn "(34 7 32)") pu)
-        (funcall p "some-unset" "(4 6 3) (37 6 6)" pu) (funcall p "some-undefined" (cat pre "(37 6 6)") pu) (funcall p "over-label" "(0 5)" pu) (funcall p "set-over-label" (cat dn "(0 5)") "")
-        (funcall p "syscall-on-one-path" (cat dn "(5 'e' 9) (4 0 39) (53) (0 9)") pu) (funcall p "undefined-on-one-path" (cat dn "(5 'e' 9) (11 7 5) (0 9)") pe) (funcall p "set-on-both-paths" (cat dn "(5 'e' 9) (4 0 39) (53) (28 6 6) (0 9)") "")
-        ;; Instructions that set some flags: the others may keep their old value.
-        (funcall k "shl3" "(34 6 3)" "e" "") (funcall k "shl3" "(34 6 3)" "b" "") (funcall k "shl3" "(34 6 3)" "o" e) (funcall k "shl3" "(34 6 3)" "l" e) (funcall k "imul" "(37 6 6)" "o" "") (funcall k "imul" "(37 6 6)" "e" e) (funcall k "bt" "(263 6 1)" "b" "") (funcall k "bt" "(263 6 1)" "e" e)
-        (funcall k "bsf" "(78 1 6)" "e" "") (funcall k "bsf" "(78 1 6)" "s" e) (funcall k "bsf-mov" "(78 1 6) (1 8 1)" "s" e) (funcall k "bsf-lea" "(78 1 6) (14 8 1 1)" "e" "") (funcall k "bsf-lea" "(78 1 6) (14 8 1 1)" "b" e) (funcall k "tzcnt" "(189 1 6)" "b" "") (funcall k "tzcnt" "(189 1 6)" "s" e)
-        (funcall k "ror" "(183 6 9)" "b" "") (funcall k "ror" "(183 6 9)" "e" e) (funcall k "bzhi" "(392 1 6 1)" "s" "") (funcall k "unlisted-condition" "(37 6 6)" "p" e)
-        ;; `shl` leaves the lowest undefined bit in CF, and `sar` of the result sets every flag again.
-        (funcall x "shl32-carry" "(4 0 0) (34 7 32) (140 'b' 0) (141 0) (21)" e) (funcall x "shl32-below" "(4 0 0) (34 7 32) (140 'be' 0) (141 0) (21)" e) (funcall x "shl32-overflow" "(4 0 0) (34 7 32) (140 'l' 0) (141 0) (21)" e) (funcall x "shl32-sign" "(4 0 0) (34 7 32) (140 's' 0) (141 0) (21)" "") (funcall x "shl33-carry" "(4 0 0) (34 7 33) (140 'b' 0) (141 0) (21)" "")
-        (funcall x "shl32-sar-carry" "(4 0 0) (34 7 32) (36 7 32) (140 'b' 0) (141 0) (21)" "") (funcall x "shl32-carry-kept" "(4 0 0) (34 7 32) (4 7 1) (140 'b' 0) (141 0) (21)" e) (funcall x "shl32-carry-adc" "(4 0 0) (34 7 32) (29 0 0) (21)" e)
-        ;; The set survives a jump, a branch on a usable flag and a join.
-        (funcall x "over-jump" (cat pre "(8 5) (0 5) (62 6) (140 's' 0) (141 0) (21)") e) (funcall x "after-branch" (cat pre "(34 6 3) (5 'e' 9) (4 0 1) (0 9) (140 'o' 0) (141 0) (21)") e)
-        (funcall x "one-path" (cat pre "(28 6 6) (5 'e' 9) (11 7 5) (0 9) (140 's' 0) (141 0) (21)") e) (funcall x "both-paths-set" (cat pre "(28 6 6) (5 'e' 9) (11 7 5) (28 6 6) (0 9) (140 's' 0) (141 0) (21)") "")
-        (funcall x "after-call" "(4 6 1) (56 7 7) (12 4 8) (9 'xfn:g') (4 0 0) (140 'b' 0) (141 0) (11 4 8) (21)" e) (funcall x "after-call-set" "(4 6 1) (56 7 7) (12 4 8) (9 'xfn:g') (28 0 0) (140 'e' 0) (141 0) (11 4 8) (21)" "")
-        ;; Masks and register pairs without their operands.
-        (funcall x "mask-without-operands" "(84) (21)" "malformed instruction or missing operand: (84)") (funcall x "mask-without-source" "(84 0) (21)" "missing operand: (84 0)") (funcall x "mask32-without-source" "(132 0) (21)" "missing operand: (132 0)")
-        (funcall x "and-without-source" "(26 7) (21)" "missing operand: (26 7)") (funcall x "empty-instruction" "() (21)" "malformed instruction")
-        (list "a64-bitmask-without-fields" "a64" " i64" "'w' 'u32'" "(and-bm 0 0 0) (ret)" "missing operand: (and-bm 0 0 0)") (list "a64-test-without-fields" "a64" " i64" "'w' 'u32'" "(tst-bm 0 0) (ret)" "missing operand: (tst-bm 0 0)"))
-      (xav-list-fold ps (xav-list-fold pk (xav-list-fold set (xav-list-fold all nil keep) sets) keep) sets))))
+        (funcall row "neighbour-above" '((3 1 0 2) (3 1 8 2) (1 7 1) (9 "c_sink") (14 2 4 32) (2 0 2 0)) t nil)
+        (funcall row "neighbour-below" '((3 1 0 2) (1 8 0) (2 0 8 8)) t nil)
+        (funcall row "reload" '((3 1 0 2) (2 0 1 0)) nil fp)
+        (funcall row "reload-overlap" '((3 1 0 2) (1 8 0) (11 8 12) (2 0 8 0)) nil nil)
+        (funcall row "self" '((3 1 0 1) (4 0 0)) nil alias)
+        (funcall row "one-past-end" '((1 8 0) (11 8 16) (3 1 0 8) (4 0 0)) nil alias)
+        (funcall row "entry-to-entry" '((3 1 0 2) (3 1 8 1) (4 0 0)) nil alias)
+        (funcall row "entry-to-later-entry" '((3 1 8 1) (3 1 0 2) (4 0 0)) nil alias)
+        (funcall row "rodata" '((15 8 "xbx_dr_0") (3 1 0 8) (4 0 0)) nil "read-only .rodata address"))
+      ;; `rbp`-anchored bytes up to 48 above the nominal slot may be the slot itself, bytes beyond may not.
+      (if al (list (funcall row "cross-anchor" '((3 1 0 2) (2 0 5 -224)) nil nil) (funcall row "cross-anchor-far" '((3 1 0 2) (2 0 5 -120)) t nil)) nil))))
 
-;;; ---- Reserved names, relocation sites and whole dumps ----
-
-;; Reserved leaf names in a dump, with and without a prefix, and reserved global definitions in ELF64 and Mach-O64 objects.
-(def- xav-sd-names-selftest () -> (pair bool str)
-  (let* ((d (lambda ((mode str) (l str) (p any)) -> str (xav-sdo-mir-names-err (list 'r mode nil nil (list (list "xfn:ok" 0 0 t nil) (list l 0 0 t nil))) p)))
-         (x "x64-alien-s") (a "a64-alien-s") (r "defines reserved symbol ")
-         (el (lambda ((nm str) (info i64) (shn i64) (sz i64)) -> str (xav-sdo-elf-names-err (vec (vec "" 0 0 0 0 0) (vec nm info 0 shn 0 sz)) 1 2 1)))
-         ;; Mach-O symbols `ys` in an object with 96 bytes of code, 32 of data, 16 of constants and 16 more of data, whose dump declares and
-         ;; exports static `d` in section 2 and `k` in section 3.
-         (er (lambda ((ys vec)) -> str (xav-sdo-mo-names-err ys 1 (vec (vec "__text" "__TEXT" 0 96) (vec "__data" "__DATA" 96 32) (vec "__const" "__TEXT" 128 16) (vec "__bss" "__DATA" 144 16)) (map-from-pairs (list '("d" . 2) '("k" . 3))))))
-         (mo (lambda ((nm str) (ty i64) (sect i64)) -> str (funcall er (vec (vec nm ty sect 0 0)))))
-         ;; A leaf `_f` at 32, another at 0 and a static `_d`, next to one more symbol.
-         (co (lambda ((nm str) (ty i64) (sect i64) (v i64) (desc i64)) -> str (funcall er (vec (vec nm ty sect v desc) (vec "_g" 14 1 0 0) (vec "_f" 15 1 32 0) (vec "_d" 31 2 96 0) (vec "_u" 1 0 0 0)))))
-         (h "_0123456789abcdef") (ls (cat "_xa_leafsig_f" h)) (ds (cat "_xa_dsig_d" h))
-         ;; The leaf companion of `_f`, and the static companion of `_d` at `v`, next to the symbols `ys` alone.
-         (ow (lambda ((ys list)) -> str (funcall er (apply vec (cons (vec ls 31 1 32 512) ys)))))
-         (od (lambda ((v i64) (ys list)) -> str (funcall er (apply vec (cons (vec ds 31 1 v 512) ys)))))
-         ;; The static companion of `nm` at leaf `_f`, next to a symbol of that name.
-         (os (lambda ((nm str) (ty i64) (sect i64) (v i64)) -> str (funcall er (vec (vec (cat "_xa_dsig_" (if (equal (sub nm 0 1) "_") (sub nm 1 (len nm)) nm) h) 31 1 32 512) (vec nm ty sect v 0) (vec "_f" 15 1 32 0))))) (ns "is not defined in a section of the object")
-         ;; Code of its own under each reserved prefix, plain and with the marks of a companion.
-         (moc (xav-list-fold (lambda ((acc list) p) -> list
-                  (let ((s (cat p "victim" h)))
-                    (cons (list (cat "macho code " s) (funcall mo (cat "_" s) 15 1) (cat "defines reserved symbol " s)) (cons (list (cat "macho hidden code " s) (funcall mo (cat "_" s) 31 1) (cat "defines reserved symbol " s))
-                      (cons (list (cat "macho marked code " s) (funcall co (cat "_" s) 31 1 48 512) (cat "defines reserved symbol " s)) acc))))) nil
-                '("xa_leafsig_" "xa_dsig_" "xa_" "rt_" "_" "m4b_" "acr_" "xfn_" "alien_" "xbx_" "xjtbl_" "xstr_" "xglb_" "xpc_" "l_xa_")))
-         (pre (map-fold (lambda ((acc list) k _v) -> list (cons (list (cat "x64 " k) (xav-sdo-mir-names-err (list 'r "x64-alien-s" nil nil (list (list (cat "xfn:" (sub k 1 (len k))) 0 0 t nil))) (sub k 0 1)) (cat "leaf defines reserved symbol " k)) acc)) nil
-                (map-from-pairs (list '("rt_f" . t) '("xa_f" . t) '("m4b_f" . t) '("acr_f" . t) '("xfn_f" . t) '("xfn:f" . t) '("alien_f" . t) '("xbx_f" . t) '("xjtbl_f" . t) '("xstr_f" . t) '("xglb_f" . t) '("xpc_f" . t) '("l_xa_f" . t) '("main" . t) '("xa_leafsig_f" . t))))))
-    (xav-sd-obj-loop "reserved name cases"
-      (append pre moc (list
-        (list "x64 t_gc_run after r" (funcall d x "xfn:t_gc_run" "r") (cat r "rt_gc_run")) (list "x64 t_gc_run" (funcall d x "xfn:t_gc_run" nil) "") (list "x64 other prefix" (funcall d x "xfn:t_gc_run" "q_") "")
-        (list "a64 t_gc_run after r" (funcall d a "t_gc_run" "r") (cat r "rt_gc_run")) (list "a64 t_gc_run" (funcall d a "t_gc_run" nil) "") (list "a64 underscore" (funcall d a "_f" nil) (cat r "_f")) (list "image label" (funcall d a "xfn_f" nil) "") (list "image label of a reserved name" (funcall d x "xfn_rt_f" nil) (cat r "rt_f")) (list "prefix that completes xfn_" (funcall d a "fn_f" "x") (cat r "xfn_f"))
-        (list "public name from a prefix" (funcall d x "xfn:lien_ml_f" "a") (cat r "alien_ml_f")) (list "CPU probe" (funcall d x "xfn:xa_cpu_x64_probe" "r") "") (list "a64 CPU probe name" (funcall d a "xa_cpu_x64_probe" nil) r)
-        (list "hosted dump" (funcall d "hello" "rt_f" nil) "")
-        (list "elf function" (funcall el "rt_gc_run" 18 1 4) (cat r "rt_gc_run")) (list "elf hidden object" (funcall el "xa_x" 17 2 8) (cat r "xa_x")) (list "elf weak function" (funcall el "main" 34 1 4) (cat r "main"))
-        (list "elf local function" (funcall el "rt_gc_run" 2 1 4) "") (list "elf undefined" (funcall el "rt_prim_oob" 16 0 0) "") (list "elf companion" (funcall el "xa_leafsig_f_0" 16 1 0) "")
-        (list "elf absolute function" (funcall el "alien_ml_f" 18 65521 4) r) (list "elf common function" (funcall el "rt_dw_f" 18 65522 4) r) (list "elf function in data" (funcall el "alien_ml_f" 18 2 4) r) (list "elf absolute companion" (funcall el "xa_leafsig_f_0" 16 65521 0) r) (list "elf companion in data" (funcall el "xa_dsig_f_0" 16 3 0) "")
-        (list "elf companion with code" (funcall el "xa_leafsig_f_0" 18 1 4) r) (list "elf companion with a size" (funcall el "xa_leafsig_f_0" 16 1 4) r)
-        (list "elf alien_ml function" (funcall el "alien_ml_f" 18 1 4) "") (list "elf rt_dw function" (funcall el "rt_dw_f" 18 1 4) "") (list "elf alien_ml object" (funcall el "alien_ml_f" 17 2 4) r) (list "elf bare alien_ml_" (funcall el "alien_ml_" 18 1 4) r)
-        (list "macho function" (funcall mo "_rt_gc_run" 15 1) (cat r "rt_gc_run")) (list "macho hidden function" (funcall mo "_alien_x" 31 1) (cat r "alien_x")) (list "macho C underscore" (funcall mo "__f" 15 1) (cat r "_f"))
-        (list "macho plain" (funcall mo "_f" 15 1) "") (list "macho local" (funcall mo "_rt_gc_run" 14 1) "") (list "macho undefined" (funcall mo "_rt_prim_oob" 1 0) "") (list "macho leaf companion" (funcall co ls 31 1 32 512) "") (list "macho static companion" (funcall co ds 31 1 0 512) "")
-        (list "macho companion without N_ALT_ENTRY" (funcall co ls 31 1 32 0) r) (list "macho companion with another flag" (funcall co ls 31 1 32 640) r) (list "macho exported companion" (funcall co ls 15 1 32 512) r)
-        (list "macho companion at another leaf" (funcall co ls 31 1 0 512) r) (list "macho companion of no leaf" (funcall co (cat "_xa_leafsig_e" h) 31 1 32 512) r) (list "macho companion of an import" (funcall co (cat "_xa_leafsig_u" h) 31 1 0 512) r)
-        (list "macho companion without a hash" (funcall co "_xa_leafsig_f_0" 31 1 32 512) r) (list "macho companion in data" (funcall co ls 31 2 32 512) r) (list "macho leaf companion of a static" (funcall co (cat "_xa_leafsig_d" h) 31 1 64 512) r)
-        (list "macho static companion of a leaf" (funcall co (cat "_xa_dsig_f" h) 31 1 32 512) r) (list "macho static companion on its own code" (funcall co ds 31 1 16 512) r)
-        (list "macho owner exported" (funcall ow (list (vec "_f" 15 1 32 0))) "") (list "macho owner hidden" (funcall ow (list (vec "_f" 31 1 32 0))) "")
-        (list "macho owner local" (funcall ow (list (vec "_f" 14 1 32 0))) r) (list "macho owner private and local" (funcall ow (list (vec "_f" 30 1 32 0))) r)
-        (list "macho owner reserved local" (funcall co (cat "_xa_leafsig_rt_hack" h) 31 1 0 512) r)
-        (list "macho owner reserved local present" (funcall er (vec (vec (cat "_xa_leafsig_rt_hack" h) 31 1 32 512) (vec "_rt_hack" 14 1 32 0))) r)
-        (list "macho owner public library name" (funcall er (vec (vec (cat "_xa_leafsig_alien_ml_f" h) 31 1 32 512) (vec "_alien_ml_f" 15 1 32 0))) "")
-        (list "macho owner N_INDR" (funcall ow (list (vec "_f" 11 1 32 0))) r) (list "macho owner N_INDR without a section" (funcall ow (list (vec "_f" 11 0 32 0))) r)
-        (list "macho owner N_ABS" (funcall ow (list (vec "_f" 3 1 32 0))) r) (list "macho owner N_ABS without a section" (funcall ow (list (vec "_f" 3 0 32 0))) r) (list "macho owner N_PBUD" (funcall ow (list (vec "_f" 13 1 32 0))) r)
-        (list "macho owner later leaf of one atom" (funcall ow (list (vec "_f" 15 1 32 512))) "")
-        (list "macho owner N_ALT_ENTRY at the start" (funcall er (vec (vec ls 31 1 0 512) (vec "_f" 15 1 0 512))) r) (list "macho owner N_ALT_ENTRY local" (funcall ow (list (vec "_f" 14 1 32 512))) r)
-        (list "macho owner N_ALT_ENTRY reserved" (funcall er (vec (vec (cat "_xa_leafsig_xa_dsig_f" h) 31 1 32 512) (vec "_xa_dsig_f" 31 1 32 512))) r) (list "macho owner weak" (funcall ow (list (vec "_f" 15 1 32 128))) r)
-        (list "macho owner N_ALT_ENTRY and weak" (funcall ow (list (vec "_f" 15 1 32 640))) r) (list "macho static owner N_ALT_ENTRY" (funcall od 32 (list (vec "_d" 31 2 96 512) (vec "_f" 15 1 32 0))) r) (list "macho owner debug entry" (funcall ow (list (vec "_f" 47 1 32 0))) r) (list "macho owner in data" (funcall ow (list (vec "_f" 31 2 32 0))) r)
-        (list "macho owner without underscore" (funcall ow (list (vec "f" 15 1 32 0))) r)
-        (list "macho owner twice" (funcall ow (list (vec "_f" 15 1 0 0) (vec "_f" 15 1 32 0))) "object defines f twice") (list "macho owner twice, other order" (funcall ow (list (vec "_f" 15 1 32 0) (vec "_f" 15 1 0 0))) "object defines f twice")
-        (list "macho owner twice, with and without underscore" (funcall ow (list (vec "_f" 15 1 0 0) (vec "f" 15 1 32 0))) "object defines f twice") (list "macho owner in code and data" (funcall ow (list (vec "_f" 15 1 32 0) (vec "_f" 31 2 32 0))) "object defines f twice")
-        (list "macho owner next to a local of its name" (funcall ow (list (vec "_f" 15 1 0 0) (vec "_f" 14 1 32 0))) r)
-        (list "macho static owner at an exported leaf" (funcall od 32 (list (vec "_d" 31 2 96 0) (vec "_f" 15 1 32 0))) "") (list "macho static owner at a private first leaf" (funcall od 0 (list (vec "_d" 31 2 96 0) (vec "_g" 14 1 0 0))) "")
-        (list "macho static owner at a later private leaf" (funcall od 32 (list (vec "_d" 31 2 96 0) (vec "_g" 14 1 32 0))) r) (list "macho static owner at a reserved local" (funcall od 0 (list (vec "_d" 31 2 96 0) (vec "_rt_hack" 14 1 0 0))) r)
-        (list "macho static owner local" (funcall od 32 (list (vec "_d" 14 2 96 0) (vec "_f" 15 1 32 0))) r) (list "macho static owner N_ABS" (funcall od 32 (list (vec "_d" 3 2 96 0) (vec "_f" 15 1 32 0))) r) (list "macho static owner N_INDR" (funcall od 32 (list (vec "_d" 11 2 96 0) (vec "_f" 15 1 32 0))) r)
-        (list "macho static owner undeclared" (funcall os "_v" 31 2 96) r) (list "macho static owner undeclared, in constants" (funcall os "_v" 15 3 128) r) (list "macho static owner in section 0" (funcall os "_d" 31 0 96) r) (list "macho static owner in section 99" (funcall os "_d" 31 99 96) r)
-        (list "macho static owner in another section" (funcall os "_d" 31 3 128) r) (list "macho static owner past its section" (funcall os "_d" 31 2 144) r) (list "macho static owner declared in constants" (funcall os "_k" 31 3 128) "") (list "macho static owner declared in constants, but in data" (funcall os "_k" 31 2 96) r)
-        (list "macho static owner without underscore" (funcall os "d" 31 2 96) r) (list "macho static companion without underscore" (funcall er (vec (vec (cat "xa_dsig_d" h) 31 1 32 512) (vec "_d" 31 2 96 0) (vec "_f" 15 1 32 0))) r)
-        (list "macho static companion at a leaf without underscore" (funcall er (vec (vec ds 31 1 32 512) (vec "_d" 31 2 96 0) (vec "f" 15 1 32 0))) r) (list "macho leaf companion without underscore" (funcall er (vec (vec (cat "xa_leafsig_f" h) 31 1 32 512) (vec "_f" 15 1 32 0))) r)
-        (list "macho N_ABS library name" (funcall mo "_alien_ml_f" 3 1) (cat r "alien_ml_f")) (list "macho N_INDR library name" (funcall mo "_rt_dw_f" 11 1) (cat r "rt_dw_f")) (list "macho N_PBUD library name" (funcall mo "_rt_dw_f" 13 1) (cat r "rt_dw_f")) (list "macho library name in data" (funcall mo "_rt_dw_f" 15 2) (cat r "rt_dw_f"))
-        (list "macho library name past the code" (funcall er (vec (vec "_alien_ml_f" 15 1 96 0))) (cat r "alien_ml_f")) (list "macho N_ABS plain name" (funcall mo "_f" 3 1) ns) (list "macho N_INDR local" (funcall mo "_f" 10 1) ns) (list "macho symbol in section 0" (funcall mo "_f" 15 0) ns) (list "macho symbol in section 5" (funcall mo "_f" 15 5) ns)
-        (list "macho debug entry in section 99" (funcall mo "_f" 36 99) "")
-        (list "macho companion that replaces its leaf" (funcall er (vec (vec ls 31 1 0 512))) r) (list "macho rt_dw function" (funcall mo "_rt_dw_f" 15 1) "")))
-      0)))
-
-;; Relocations that name no static must sit at the field of the instruction they belong to: call and jump sites, and addresses of
-;; read-only data.
-(def- xav-sd-site-selftest () -> (pair bool str)
-  (let* ((z (bytes-u32 0)) (call (cat (bytes-byte 144) (bytes-byte 232) z (bytes-byte 233) z)) (lea (cat (bytes-byte 72) (bytes-byte 141) (bytes-byte 61) z))
-         (a64 (cat (bytes-u32 3573751839) (bytes-u32 2483027968) (bytes-u32 335544320) (bytes-u32 2415919111) (bytes-u32 2432696551)))
-         (u (vec "g" 16 0 0 0 0)) (e (lambda ((c str) (x64 bool) (rt i64) (off i64) (ro bool)) -> str (xav-sdo-elf-plain-err u rt off c x64 ro t)))
-         (m (lambda ((off i64)) -> str (at (xav-sdo-mo-rels (cat (bytes-u32 off) (bytes-u32 (fxor 754974720 0))) 0 1 (vec (vec "_g" 1 0 0)) a64 (map) 1 (map) (map) (map) (map) nil) 1)))
-         (no "is not a PLT32 call or jump") (nb "is not a CALL26/JUMP26 branch") (nr "of .rodata") (nm "is not at a BL or B"))
-    (xav-sd-obj-loop "relocation site cases"
+;; AArch64 counterpart of `xav-x64-tbl-rows`, and misaligned loads of exactly stored bytes.
+(def- xav-a64-tbl-rows ((al bool)) -> list
+  (let* ((alias "forbidden store escaping")
+         (row (lambda ((nm str) (body list) (calls list) (ok bool) why) -> list
+                (list (cat "a64-tbl-" nm (if al "-realigned" ""))
+                  (append (xav-raw-a64 (list (xav-raw-af "f" (xav-raw-afr (append '((sub-i 31 31 224)) (append (if al '((add-i 9 31 0) (and-bm 31 9 58 57)) '((add-i 9 31 0) (nop)))
+                                                     (append '((stur-x 31 29 -144) (stur-x 31 29 -120) (add-i 0 31 0) (stp-off 31 31 0 0) (add-i 1 31 16) (stp-off 31 31 1 0) (add-i 2 31 32) (stp-off 31 31 2 0)) body))))
+                                                 calls 288 nil)))
+                    '((extern-c ("c_sink" 1 0 1)))) ok why))))
+    (append
       (list
-        (list "x64 call" (funcall e call t 4 2 nil) "") (list "x64 jump" (funcall e call t 4 7 nil) "") (list "x64 opcode byte" (funcall e call t 4 1 nil) no) (list "x64 inside the field" (funcall e call t 4 3 nil) no)
-        (list "x64 start of code" (funcall e call t 4 0 nil) no) (list "x64 past the end" (funcall e call t 4 9 nil) no) (list "x64 call field not zero" (funcall e (cat (bytes-byte 232) (bytes-u32 5)) t 4 1 nil) no)
-        (list "x64 lea" (funcall e lea t 2 3 t) "") (list "x64 lea opcode" (funcall e lea t 2 2 t) nr) (list "x64 data relocation at a call" (funcall e call t 2 2 t) nr)
-        (list "x64 NONE" (funcall e call t 0 2 nil) "is forbidden") (list "a64 NONE" (funcall e a64 nil 0 4 nil) "is forbidden")
-        (list "a64 bl" (funcall e a64 nil 283 4 nil) "") (list "a64 b" (funcall e a64 nil 282 8 nil) "") (list "a64 ret" (funcall e a64 nil 283 0 nil) nb) (list "a64 jump type at bl" (funcall e a64 nil 282 4 nil) nb) (list "a64 between words" (funcall e a64 nil 283 6 nil) nb)
-        (list "a64 adrp" (funcall e a64 nil 275 12 t) "") (list "a64 add" (funcall e a64 nil 277 16 t) "") (list "a64 page type at add" (funcall e a64 nil 275 16 t) nr) (list "a64 offset type at adrp" (funcall e a64 nil 277 12 t) nr) (list "a64 page type at bl" (funcall e a64 nil 275 4 t) nr)
-        (list "macho bl" (funcall m 4) "") (list "macho b" (funcall m 8) "") (list "macho ret" (funcall m 0) nm) (list "macho adrp" (funcall m 12) nm) (list "macho between words" (funcall m 6) nm) (list "macho past the end" (funcall m 20) nm))
-      0)))
+        (funcall row "neighbour-above" '((stp-off 2 2 1 0) (mov-rr 0 1) (mov-rr 3 2) (ldr-x 0 3 0)) nil t nil)
+        (funcall row "neighbour-below" '((str-x 2 1 0) (mov-rr 3 0) (ldr-x 0 3 8)) nil t nil)
+        (funcall row "reload" '((str-x 2 1 0) (ldr-x 0 1 0)) nil nil nil)
+        (funcall row "self" '((str-x 1 1 0) (movz 0 0 0)) nil nil alias)
+        (funcall row "one-past-end" '((add-i 3 0 16) (str-x 3 1 0) (movz 0 0 0)) nil nil alias)
+        (funcall row "pair-one-past-end" '((add-i 3 0 16) (stp-off 2 3 1 0) (movz 0 0 0)) nil nil alias)
+        (funcall row "pair-later-entry" '((add-i 3 1 8) (stp-off 3 2 1 0) (movz 0 0 0)) nil nil alias)
+        (funcall row "entry-to-entry" '((str-x 2 1 0) (str-x 1 1 8) (movz 0 0 0)) nil nil alias)
+        (funcall row "entry-to-later-entry" '((str-x 1 1 8) (str-x 2 1 0) (movz 0 0 0)) nil nil alias)
+        (funcall row "rodata" '((adr-lbl 3 "xbx_dr_0") (str-x 3 1 0) (movz 0 0 0)) nil nil "read-only .rodata address")
+        (funcall row "rodata-spill" '((adr-lbl 3 "xbx_dr_0") (stur-x 3 29 -120) (movz 0 0 0)) nil t nil)
+        (funcall row "misaligned-exact" '((movz 3 5 0) (stur-x 3 2 1) (ldur-x 0 2 1)) nil t nil)
+        (funcall row "misaligned-word" '((movz 3 5 0) (stur-w 3 2 6) (ldur-x 0 2 0) (ldur-x 0 2 8)) nil t nil))
+      (if al (list (funcall row "cross-anchor" '((str-x 2 1 0) (ldur-x 0 29 -224)) nil nil nil) (funcall row "cross-anchor-far" '((str-x 2 1 0) (ldur-x 0 29 -120)) nil t nil))
+        ;; Without the zeroing stores only the bytes of the one store are initialized.
+        (let ((raw (lambda ((nm str) (body list) (ok bool) why) -> list
+                     (list nm (xav-raw-a64 (list (xav-raw-af "f" (xav-raw-afr (append '((sub-i 31 31 32) (sub-i 2 29 32) (movz 3 5 0) (stur-x 3 2 1)) body)) nil 48 nil))) ok why))))
+          (list (funcall raw "a64-misaligned-fresh" '((ldur-x 0 2 1)) t nil) (funcall raw "a64-misaligned-fresh-inside" '((ldur-w 0 2 1)) t nil)
+                (funcall raw "a64-misaligned-fresh-past" '((ldur-x 0 2 2)) nil nil) (funcall raw "a64-misaligned-fresh-before" '((ldur-x 0 2 0)) nil nil)))))))
 
-;; Parse result of a dump with one x86-64 leaf `f(i64) -> i64` named `nm` with body `body`, and `abi` after its functions.
-(def- xav-sd-dump-parse ((nm str) (body str) (abi str)) -> any
-  (try-parse-lisp (xav-sd-q (cat "(xa-air-mir-dump-v2 'x64-alien-s' nil nil (('xfn:" nm "' 0 32 t ((0 'xfn:" nm "') (18 5) (1 5 4) (20 0) (12 4 24) " body " (1 4 5) (19 5) (21)) nil (ev 1 (air-fn '" nm
-    "') (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))))" abi ")"))))
-;; Error text of the whole verifier with `--allow-priv-isa` on such a dump, or with `elf` of `--verify-elf-mir` for an empty image.
-(def- xav-sd-dump-priv ((body str) (abi str) (elf bool)) -> str (!fs !exec)
-  (let ((pr (xav-sd-dump-parse "f" body abi)) (rt (xav-rt-with-allow-priv-isa (xav-make-rt-tables-opts t))))
-    (cond
-      ((not (and (vecp pr) (eq (at pr 0) 'ok))) "parse error")
-      (elf (xav-fs-elf-bind-form-rt "" (car (at pr 1)) "" "" rt))
-      (t (bind (ok msg _a _f _i) (xav-sd-verify-form (car (at pr 1)) rt nil t (vec t nil nil "x86-64-none" t nil nil nil nil (map) nil)) (if ok "" msg))))))
-;; `pushfq`, a table without rows, and masks without operands, which an ELF check must refuse before any pass reads them.
-(def- xav-sd-priv-selftest () -> (pair bool str) (!fs !exec)
-  (let ((w " (abi-table ('xfn:f' 'w' nil))") (pf "(425) (19 0)") (e "malformed abi-table: it has no rows") (m "malformed instruction or missing operand: ") (man "requires authenticated (fs-elf-manifest-v1 ...)"))
-    (xav-sd-obj-loop "privileged and ELF dump cases"
-      (list
-        (list "pushfq of undefined flags" (xav-sd-dump-priv (cat "(11 7 5) " pf) w nil) "pushfq copies a flag that depends on the undefined upper half") (list "pushfq after cmp" (xav-sd-dump-priv (cat "(4 6 3) (10 6 5) " pf) w nil) "")
-        (list "pushfq of undefined flags in an ELF" (xav-sd-dump-priv (cat "(11 7 5) " pf) w t) "pushfq copies a flag that depends on the undefined upper half") (list "pushfq after cmp in an ELF" (xav-sd-dump-priv (cat "(4 6 3) (10 6 5) " pf) w t) man)
-        (list "abi-table without rows" (xav-sd-dump-priv "(4 0 0)" " (abi-table)" nil) e) (list "abi-table without rows in an ELF" (xav-sd-dump-priv "(4 0 0)" " (abi-table)" t) e) (list "abi-table with a string for rows in an ELF" (xav-sd-dump-priv "(4 0 0)" " (abi-table . '')" t) e)
-        (list "no abi-table" (xav-sd-dump-priv "(4 0 0)" "" nil) "") (list "no abi-table in an ELF" (xav-sd-dump-priv "(4 0 0)" "" t) man)
-        (list "mask without operands in an ELF" (xav-sd-dump-priv "(84)" w t) (cat m "(84)")) (list "mask without source in an ELF" (xav-sd-dump-priv "(84 0)" w t) (cat m "(84 0)"))
-        (list "vector mask without operands in an ELF" (xav-sd-dump-priv "(132)" "" t) (cat m "(132)")) (list "AVX mask without source in an ELF" (xav-sd-dump-priv "(271 0)" "" t) (cat m "(271 0)")))
-      0)))
+;; A scratch register that points into the leaf's own buffer before a loop and is dead after the call inside it.
+(def- xav-dead-join-rows ((is-x64 bool)) -> list
+  (let ((x (lambda ((nm str) (set list) (tail list) (ok bool) why) -> list
+             (list (cat "x64-dead-join-" nm)
+               (append (xav-raw-x64 (list (xav-raw-xf "xfn:f" (xav-raw-fr (append '((142 5 -32 0) (142 5 -24 0)) (append set (append '((0 1) (14 7 5 -32) (9 "c_sink") (28 0 0) (5 "ne" 1)) tail))) 40) '(ev 1))) t)
+                 '((extern-c ("c_sink" 128 0 1)))) ok why)))
+        (a (lambda ((nm str) (set list) (tail list) (ok bool) why) -> list
+             (list (cat "a64-dead-join-" nm)
+               (append (xav-raw-a64 (list (xav-raw-af "f" (xav-raw-afr (append '((sub-i 31 31 32) (stur-x 31 29 -32) (stur-x 31 29 -24)) (append set (append '((lbl 1) (sub-i 0 29 32) (bl "c_sink") (cbnz 0 1)) tail))))
+                                                 '((9 (call "c_sink") 1)) 48 nil)))
+                 '((extern-c ("c_sink" 1 0 1)))) ok why))))
+    (if is-x64
+      (list (funcall x "buffer" '((14 1 5 -24)) nil t nil) (funcall x "buffer-read" '((14 1 5 -24)) '((1 0 1)) nil "call-clobbered")
+            (funcall x "frame-pointer" '((1 1 5)) nil nil "non-alloca frame/TC pointer passed in rcx"))
+      (list (funcall a "buffer" '((sub-i 2 29 24)) nil t nil) (funcall a "buffer-read" '((sub-i 2 29 24)) '((mov-rr 0 2)) nil "clobbered")
+            (funcall a "frame-pointer" '((mov-rr 2 29)) nil nil "pointer passed in x2")))))
 
-;; Error text of the whole verifier on one x86-64 leaf `f(i64) -> i64` named `nm` with body `body`, `--allow-extern-leaf` list
-;; `ext` and `--sym-prefix` `pfx`.
-(def- xav-sd-dump-run ((nm str) (body str) (ext str) (pfx any) (abi str)) -> str
-  (let* ((pr (xav-sd-dump-parse nm body abi)) (em (xav-parse-allow-extern-leaf ext nil)))
-    (if (not (and (vecp pr) (eq (at pr 0) 'ok) (car em))) "parse error"
-      (bind (ok msg _a _f _i) (xav-sd-verify-form (car (at pr 1)) (xav-rt-with-ext-leaves (xav-make-rt-tables-opts t) (cdr em)) nil t (vec t nil nil "x86-64-none" t nil nil nil nil (cdr em) pfx))
-        (if ok "" msg)))))
-;; Whole dumps: the result register after a `void` call, a 32-bit value for an import without a declared argument count, and a
-;; leaf name that turns into a runtime name behind its prefix.
-(def- xav-sd-dump-selftest () -> (pair bool str)
-  (let ((v "call-clobbered register passed in rax to <return>") (zs " (4 7 0) (4 6 0) (4 2 0) (4 1 0) (4 8 0) (4 9 0) (9 'iu')") (w " (abi-table ('xfn:f' 'w' nil))"))
-    (xav-sd-obj-loop "whole dump cases"
-      (list
-        (list "result after an i64 call" (xav-sd-dump-run "f" "(9 'iv')" "iv:0:gpr" nil "") "") (list "result after a void call" (xav-sd-dump-run "f" "(9 'iv')" "iv:0:void" nil "") v)
-        (list "copied result after a void call" (xav-sd-dump-run "f" "(9 'iv') (1 1 0) (4 0 0) (1 0 1)" "iv:0:void" nil "") "rax") (list "result set after a void call" (xav-sd-dump-run "f" "(9 'iv') (4 0 1)" "iv:0:void" nil "") "")
-        (list "seventh word for an unknown count" (xav-sd-dump-run "f" (cat "(3 4 0 7)" zs) "iu" nil w) "call with an unknown argument count") (list "extended seventh word" (xav-sd-dump-run "f" (cat "(56 7 7) (3 4 0 7)" zs) "iu" nil w) "")
-        (list "sign mask without operands" (xav-sd-dump-run "f" "(84)" "iu" nil w) "malformed instruction or missing operand") (list "vector sign mask without operands" (xav-sd-dump-run "f" "(132)" "iu" nil "") "malformed instruction or missing operand")
-        (list "t_gc_run" (xav-sd-dump-run "t_gc_run" "(4 0 1)" "iu" nil "") "") (list "t_gc_run after prefix r" (xav-sd-dump-run "t_gc_run" "(4 0 1)" "iu" "r" "") "leaf defines reserved symbol rt_gc_run"))
-      0)))
+;; A `.rodata` address in an outgoing stack word: only a declared C function may take it, and the frame never reads it back.
+(def- xav-x64-ro-out-rows ((al bool)) -> list
+  (let* ((sfx (if al "-realigned" "")) (esc "read-only .rodata address escapes register file") (unw "this frame has not written") (out "pointer in an outgoing stack argument slot")
+         (f (lambda ((body list)) -> list
+              (xav-raw-xf "xfn:f" (xav-raw-fr (append (if al '((31 4 -32)) nil) (append '((15 6 "xbx_dr_0") (12 4 16)) (append body '((11 4 16) (4 0 0))))) 72) '(ev 1))))
+         (row (lambda ((nm str) (body list) why) -> list
+                (list (cat "x64-ro-out-" nm sfx) (append (xav-raw-x64 (list (funcall f body)) t) '((extern-c ("c7" 0) ("c0" 0)))) (null why) why))))
+    (list
+      (funcall row "call" '((3 4 0 6) (142 4 8 0) (9 "c7")) nil)
+      (funcall row "both-words" '((3 4 0 6) (3 4 8 6) (9 "c7")) nil)
+      (funcall row "overwritten-reload" '((3 4 0 6) (4 1 5) (3 4 0 1) (2 11 4 0) (9 "c0")) nil)
+      (funcall row "reload" '((3 4 0 6) (2 11 4 0) (9 "c7")) unw)
+      (funcall row "reload-byte" '((3 4 0 6) (38 11 4 3) (9 "c7")) unw)
+      (funcall row "reload-after-call" '((3 4 0 6) (9 "c7") (2 11 4 0)) unw)
+      (funcall row "reload-one-path" '((142 4 0 0) (28 7 7) (5 "e" 1) (3 4 0 6) (0 1) (2 11 4 0) (9 "c7")) unw)
+      (funcall row "write-through-reload" '((3 4 8 6) (9 "c7") (2 11 4 8) (142 11 0 1)) (if al "store through frame-derived address" unw))
+      (funcall row "pop" '((3 4 0 6) (19 11) (12 4 8) (9 "c7")) unw)
+      (funcall row "undeclared" '((3 4 0 6) (9 "c9")) "c9")
+      (funcall row "callback" '((28 7 7) (5 "e" "rt_prim_oob") (1 10 7) (3 4 0 6) (59 10)) out)
+      (funcall row "half-word" '((3 4 4 6) (9 "c7")) esc)
+      (funcall row "narrow" '((136 4 0 6) (9 "c7")) esc)
+      (funcall row "frame-slot" '((3 5 -24 6) (9 "c7")) esc)
+      (funcall row "copied-base" '((1 1 4) (3 1 0 6) (9 "c7")) esc)
+      (funcall row "push" '((18 6) (18 6) (9 "c7") (11 4 16)) esc)
+      (list (cat "x64-ro-out-local-leaf" sfx)
+        (append (xav-raw-x64
+                  (list (xav-raw-xf "xfn:k" (xav-raw-fr '((2 0 5 16) (142 0 0 1)) 8)
+                          '(ev 1 (air-fn "k") (tier2-v1 (sig (params i64 i64 i64 i64 i64 i64 i64) (rets i64) (fs-stack))
+                                                (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4) (5 i64 gpr 5) (6 i64 tier2 0)) 1 0 (entry-copy 5 6 (0 "g" 6 0)) (calls))))
+                        (funcall f '((3 4 0 6) (9 "xfn:k")))) t) '((extern-c ("c7" 0)))) nil out))))
 
-;; Run every case of the audit, after `n` earlier cases.
-(def- xab-self-loop ((cs list) (n i64)) -> (pair bool str)
-  (if (null cs) (cons t (cat "32-bit C values " (str n) "/" (str n)))
-    (let* ((c (car cs)) (want (nth 5 c)) (got (xab-case-run c)))
-      (if (if (equal want "") (equal got "") (fx>= (string-find got want 0) 0)) (xab-self-loop (cdr cs) (fx+ n 1))
-        (cons nil (cat "32-bit C value self-test " (nth 0 c) " expected '" want "', got '" got "'"))))))
+;; A sign-extending load gives an index that can be negative, so a signed upper bound alone never admits it. Each zero-extending load of
+;; the same shape is a control that passes.
+(def- xav-x64-sx-idx-rows ((al bool)) -> list
+  (let* ((row (lambda ((nm str) (ld list) (acc list) why) -> list
+                (list (cat "x64-sx-idx-" nm (if al "-realigned" ""))
+                  (xav-raw-x64
+                    (list (xav-raw-xf "xfn:f"
+                            (xav-raw-fr (append (if al '((31 4 -32)) nil) (append '((142 4 0 0) (142 4 8 0)) (cons ld (append '((10 7 8) (5 "ge" "rt_prim_oob")) acc)))) 72) '(ev 1)))
+                    t) (null why) why)))
+         (ld '((40 0 4 7))) (st '((41 4 7 6) (163 0 0))) (no-ld "SIB load through a frame register") (no-st "forbidden SIB store via rsp"))
+    (list
+      (funcall row "movzwl-load" '(245 7 6 0) ld nil)
+      (funcall row "movl-load" '(135 7 6 0) ld nil)
+      (funcall row "movl-sib-store" '(42 7 6 1) st nil)
+      (funcall row "movsxd-sib-load" '(120 7 6 1) ld no-ld)
+      (funcall row "movsxd-sib-store" '(120 7 6 1) st no-st)
+      (funcall row "movsxd-load" '(261 7 6 0) ld no-ld)
+      (funcall row "movswq-load" '(143 7 6 0) ld no-ld)
+      (funcall row "movswq-store" '(143 7 6 0) st no-st))))
 
-;; Entry point for the validator suite.
-(def xav-sd-selftest () -> (pair bool str) (!fs !exec)
-  (xav-sd-suites
-    (list (xav-sd-self-loop (xav-sd-cases) 0) (xav-sd-macho-symbol-selftest) (xav-sd-elf-obj-selftest) (xav-sd-coff-obj-selftest)
-          (xav-sd-mo-obj-selftest) (xav-sd-elf-whole-selftest) (xav-sd-mo-whole-selftest) (xav-sd-sret-selftest) (xav-sd-result-shapes-selftest) (xav-v5-selftest) (xav-y-selftest) (xav-nx-selftest)
-          (xab-self-loop (append (xab-cases-ret) (xab-cases-call) (xab-cases-reach) (xab-cases-sbfx) (xab-cases-mask) (xab-cases-fmov) (xab-cases-loop) (xab-cases-slot) (xab-cases-flags)) 0) (xav-sd-names-selftest) (xav-sd-site-selftest) (xav-sd-dump-selftest) (xav-sd-priv-selftest))
-    nil))
+;; An index from `rsp`, which an over-aligned frame uses for its lowest object, has the same rules as one from a copy of `rsp`.
+(def- xav-x64-rsp-idx-rows ((al bool)) -> list
+  (let* ((row (lambda ((nm str) (body list) (ok bool) why) -> list
+                (list (cat "x64-rsp-idx-" nm (if al "-realigned" ""))
+                  (xav-raw-x64 (list (xav-raw-xf "xfn:f" (xav-raw-fr (append (if al '((31 4 -32)) nil) (append '((142 4 0 0) (142 4 8 0)) body)) 72) '(ev 1))) t) ok why)))
+         (ub (lambda ((k i64) (rest list)) -> list (cons (list 10 7 k) (cons '(5 "ae" "rt_prim_oob") rest)))))
+    (list
+      (funcall row "load" (funcall ub 16 '((40 0 4 7))) t nil)
+      (funcall row "store" (funcall ub 16 '((41 4 7 6) (163 0 0))) t nil)
+      (funcall row "load-disp" (funcall ub 8 '((40 0 4 7 8))) t nil)
+      (funcall row "load-word" (funcall ub 2 '((44 0 4 7))) t nil)
+      (funcall row "store-unbounded" '((41 4 7 6) (163 0 0)) nil "forbidden SIB store via rsp")
+      (funcall row "store-below" (funcall ub 16 '((41 4 7 6 -1) (163 0 0))) nil "forbidden SIB store via rsp")
+      (funcall row "store-past-frame" (funcall ub 4096 '((41 4 7 6) (163 0 0))) nil "forbidden SIB store via rsp")
+      (funcall row "load-unbounded" '((44 0 4 7)) nil "SIB load through a frame register")
+      (funcall row "load-unwritten" (funcall ub 4 '((44 0 4 7))) nil "SIB load through a frame register")
+      (funcall row "load-rbp" (funcall ub 8 '((40 0 5 7 -64))) nil "SIB load through a frame register")
+      (funcall row "store-rbp" (funcall ub 8 '((41 5 7 6 -64) (163 0 0))) nil "forbidden SIB store via rbp"))))
+
+(def- xav-fs-test-ffi-alias ((rt-ec list)) -> (? str)
+  (or (xav-a64-cond-unit '(("eq" . 0) ("e" . 0) ("ne" . 1) ("cs" . 2) ("hs" . 2) ("ae" . 2) ("cc" . 3) ("lo" . 3) ("b" . 3) ("mi" . 4) ("s" . 4) ("pl" . 5) ("ns" . 5) ("vs" . 6) ("o" . 6)
+                           ("vc" . 7) ("no" . 7) ("hi" . 8) ("a" . 8) ("ls" . 9) ("be" . 9) ("ge" . 10) ("lt" . 11) ("l" . 11) ("gt" . 12) ("g" . 12) ("le" . 13) ("al" . 14)) 0)
+      (if (or (xav-a64-nzcv-cc-false-p 0 "") (xav-a64-nzcv-cc-false-p 0 "zz") (xav-a64-nzcv-cc-false-p 16 "mi") (xav-a64-nzcv-cc-false-p nil "mi")) "unknown AArch64 condition or flags count as false" nil)
+      (xav-fs-run-rows
+        (xav-a64-ccmp-rows '((8 "mi" nil) (0 "mi" t) (8 "s" nil) (0 "pl" nil) (8 "pl" t) (0 "ns" nil) (1 "vs" nil) (0 "vs" t) (1 "o" nil) (0 "vc" nil) (1 "vc" t) (0 "no" nil)
+                             (2 "hs" nil) (0 "hs" t) (2 "ae" nil) (0 "lo" nil) (2 "lo" t) (0 "b" nil) (2 "hi" nil) (0 "hi" t) (4 "ls" nil) (2 "ls" t) (0 "ge" nil) (8 "ge" t)
+                             (1 "lt" nil) (0 "lt" t) (0 "gt" nil) (4 "gt" t) (4 "le" nil) (0 "le" t) (4 "eq" nil) (0 "eq" t) (0 "ne" nil) (4 "ne" t) (0 "al" nil) (15 "al" nil))) rt-ec "aarch64" t)
+      (let ((rt-dj (xav-rt-with-extc-fp-args (xav-rt-with-extc-scalars rt-ec (map "c_sink" t)) (cdr (xav-parse-extc-fp-args "c_sink=0:0:1:i" nil)))))
+        (or (xav-fs-run-rows (xav-dead-join-rows t) rt-dj "x86-64" t) (xav-fs-run-rows (xav-dead-join-rows nil) rt-dj "aarch64" t)))
+      (xav-fs-run-rows (xav-x64-ro-out-rows nil) rt-ec "x86-64" t) (xav-fs-run-rows (xav-x64-ro-out-rows t) rt-ec "x86-64" t)
+      (xav-fs-run-rows (xav-x64-sx-idx-rows nil) rt-ec "x86-64" t) (xav-fs-run-rows (xav-x64-sx-idx-rows t) rt-ec "x86-64" t)
+      (xav-fs-run-rows (xav-x64-rsp-idx-rows nil) rt-ec "x86-64" t) (xav-fs-run-rows (xav-x64-rsp-idx-rows t) rt-ec "x86-64" t)
+      (xav-fs-run-rows (xav-x64-tbl-rows nil) rt-ec "x86-64" t) (xav-fs-run-rows (xav-x64-tbl-rows t) rt-ec "x86-64" t)
+      (xav-fs-run-rows (xav-a64-tbl-rows nil) rt-ec "aarch64" t) (xav-fs-run-rows (xav-a64-tbl-rows t) rt-ec "aarch64" t)))
+
+(def xav-fs-test-extern-c-relay ((rt-b list)) -> (? str)
+  (let* ((rt-ec (xav-rt-any-words (xav-rt-with-allow-extern-c rt-b) '("c_ret" "@xfn:w" "@w")))
+         (rt-fp0 (xav-rt-with-extc-fps
+                   (xav-rt-with-extc-scalars (xav-rt-with-allow-fp-simd rt-ec) (put (map) "c_i64" t))
+                   (put (map) "c_ret_fp" t)))
+         (rt-fp (xav-rt-with-extc-fp-args rt-fp0
+                  (cdr (xav-parse-extc-fp-args "c_ret_ptr=0:i,c_ret_fp=0,c_i64=0:i,c_close=0,c_fp2=3,c_ret0=0:0:i,c_ret=0:i,ext9=0:1,@f_del=0:0:1,@f_cb2=0:0:2,@f_int=0:0:0,@f_fp=0:1:0,@f_mix=0:0:0+1:1:0" nil)))))
+    (or (xav-fs-run-rows (xav-x64-rows) rt-ec "x86-64" t)
+        (xav-fs-run-rows (xav-a64-rows) rt-ec "aarch64" t)
+        (xav-fs-run-rows (xav-relay-fp-rows t) rt-fp "x86-64" t)
+        (xav-fs-run-rows (xav-relay-fp-rows nil) rt-fp "aarch64" t)
+        (xav-fs-run-rows (xav-fp-unclob-rows t) rt-fp "x86-64" t)
+        (xav-fs-run-rows (xav-fp-unclob-rows nil) rt-fp "aarch64" t)
+        (xav-fs-run-rows (xav-out-rmw-rows t) rt-ec "x86-64" t)
+        (xav-fs-run-rows (xav-out-rmw-rows nil) rt-ec "aarch64" t)
+        (xav-fs-run-rows (xav-fp-hi-rows t) rt-fp "x86-64" t)
+        (xav-fs-run-rows (xav-fp-hi-rows nil) rt-fp "aarch64" t)
+        (xav-fs-run-rows (xav-out-ea-rows t) rt-ec "x86-64" t)
+        (xav-fs-run-rows (xav-out-ea-rows nil) rt-ec "aarch64" t)
+        (xav-fs-run-rows (xav-jtbl-fpargs-rows t t) rt-fp "x86-64" t)
+        (xav-fs-run-rows (xav-jtbl-fpargs-rows nil t) rt-fp "aarch64" t)
+        (xav-fs-run-rows (xav-jtbl-fpargs-rows t nil) rt-fp0 "x86-64" t)
+        (xav-fs-run-rows (xav-jtbl-fpargs-rows nil nil) rt-fp0 "aarch64" t)
+        (xav-fs-run-rows (xav-wrap-taint-rows t) rt-fp "x86-64" t)
+        (xav-fs-run-rows (xav-wrap-taint-rows nil) rt-fp "aarch64" t)
+        (xav-fs-run-rows (xav-fp-word-rows t) rt-fp "x86-64" t)
+        (xav-fs-run-rows (xav-fp-word-rows nil) rt-fp "aarch64" t)
+        (xav-fs-run-rows (xav-a64-fpad-rows) rt-fp "aarch64" t)
+        (xav-fs-run-rows (xav-ostk-cs-rows t) rt-fp "x86-64" t)
+        (xav-fs-run-rows (xav-ostk-cs-rows nil) rt-fp "aarch64" t)
+        (xav-fs-run-rows (xav-a64-key-rows) rt-b "aarch64" t)
+        ;; Without `--allow-extern-c`, a `.rodata` address stays out of every stack word.
+        (xav-fs-run-rows
+          (list (list "x64-ro-out-no-opt-in" (xav-raw-x64 (list (xav-raw-xf "xfn:f" (xav-raw-fr '((15 6 "xbx_dr_0") (3 4 0 6) (4 0 0)) 24) '(ev 1))) t)
+                  nil "read-only .rodata address escapes register file")) rt-b "x86-64" t)
+        (xav-fs-run-rows (xav-a64-sp-zero-loop-rows) rt-b "aarch64" t)
+        (xav-fs-test-ffi-alias (xav-rt-int-rets rt-ec '("c_sink")))
+        (xav-fs-run-rows (xav-cb-mix-rows t) rt-fp "x86-64" t)
+        (xav-fs-run-rows (xav-cb-mix-rows nil) rt-fp "aarch64" t)
+        (xav-trailer-trust-tests t rt-b)
+        (xav-trailer-trust-tests nil rt-b))))

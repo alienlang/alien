@@ -452,6 +452,32 @@
          (lk "alien_foo" nil) (lk "rt_bar" nil) (lk "alien_ml_" nil) (lk "rt_dw_" nil) (lk "alien_ml" nil) (lk "alien_mlx_foo" nil) (lk "rt_dwx" nil)
          (lk "_alien_ml_foo" nil) (lk "__rt_dw_bar" nil) (lk "xa_alien_ml_foo" nil) (lk "alien_ML_foo" nil) (imp "alien_ml_foo") (imp "rt_dw_bar"))))
 
+;; Tests `extern-data` and `link-name` next to C calls and callbacks: they share `--allow-extern-c`, but each keeps its own limits.
+(def- test-with-extern-c ((alien str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((o (sh/path-join tmp "mix.o")) (f-mx (sh/path-join tmp "mix.als")) (f-c (sh/path-join tmp "mix_c.als"))
+         (f-cb (sh/path-join tmp "mix_cb.als")) (f-sy (sh/path-join tmp "mix_sym.als")) (f-ln (sh/path-join tmp "mix_ln.als"))
+         (ec (list "--allow-extern-c")) (ev (list "--allow-extern-c" "--verify-ir"))
+         (_w1 (sh/write-atomic f-mx
+                (cat "(extern-data d \"host_v\")\n(extern-c c_f ((x i64)) -> i64 \"c_f\")\n"
+                     "(def cb ((x i64)) -> i64 (attrs (link-name \"ExactCb\")) (return (+ x 1)))\n"
+                     "(def f ((g (c-fn ((x i64)) -> i64))) -> i64 (return (+ (c_f (extern-addr d)) (call-fn-ptr g 3))))\n"
+                     "(def h () -> i64 (return (call-leaf f (leaf-addr cb))))\n")
+                nil))
+         (_w2 (sh/write-atomic f-c "(extern-c c_f ((x i64)) -> i64 \"c_f\")\n(def f () -> i64 (return (c_f 1)))\n" nil))
+         (_w3 (sh/write-atomic f-cb "(def f ((g (c-fn ((x i64)) -> i64))) -> i64 (return (call-fn-ptr g 3)))\n" nil))
+         (_w4 (sh/write-atomic f-sy "(extern-data d \"shared\")\n(extern-c c_f ((x i64)) -> i64 \"shared\")\n(def f () -> i64 (return (c_f (extern-addr d))))\n" nil))
+         (_w5 (sh/write-atomic f-ln "(extern-c c_f ((x i64)) -> i64 \"ExactCb\")\n(def cb ((x i64)) -> i64 (attrs (link-name \"ExactCb\")) (return (c_f x)))\n" nil)))
+    (and (chk (comp-all-tgts alien (list "x86-64-none" "aarch64-none" "aarch64-apple-darwin") "-O2" ec f-mx tmp "mix")
+              "extern-data + link-name + extern-c + leaf-addr callback compiles on ELF64 and Mach-O64")
+         (chk (fx= (at (comp alien "x86-64-none" "-O2" ev f-c o) 0) 0) "extern-c module passes --allow-extern-c --verify-ir")
+         (chk (fx= (at (comp alien "wasm32-none" "-O2" ec f-c o) 0) 0) "extern-c module compiles on wasm32-none")
+         (neg-chk (comp alien "x86-64-none" "-O2" ev f-mx o) "cannot be combined with --verify-ir" "neg: extern-data beside extern-c + --verify-ir rejected")
+         (neg-chk (comp alien "wasm32-none" "-O2" ec f-mx o) "not supported on wasm32-none" "neg: extern-data beside extern-c on wasm32-none rejected")
+         (neg-chk (comp alien "x86-64-windows" "-O2" ec f-c o) "extern-c is not supported on Windows" "neg: extern-c on Windows rejected")
+         (neg-chk (comp alien "x86-64-windows" "-O2" ec f-cb o) "call-fn-ptr is not supported on Windows" "neg: call-fn-ptr on Windows rejected")
+         (neg-chk (comp alien "x86-64-none" "-O2" ec f-sy o) "collides" "neg: extern-data and extern-c naming one symbol rejected")
+         (neg-chk (comp alien "x86-64-none" "-O2" ec f-ln o) "collides with extern-c symbol" "neg: link-name naming an extern-c symbol rejected"))))
+
 ;; Main test entrypoint for Wave S3-1c-pre (`const-cstr`, `extern-data`/`extern-addr`, `(attrs (link-name ...))`).
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien "build/alien")
@@ -464,8 +490,9 @@
                        (e (test-site-verifiers tmp))
                        (f (test-negatives alien tmp))
                        (g (test-eo-namespace-compat alien tmp))
-                       (h (test-link-namespaces alien tmp)))
-                   (and a b c d e f g h))))))
+                       (h (test-link-namespaces alien tmp))
+                       (i (test-with-extern-c alien tmp)))
+                   (and a b c d e f g h i))))))
     (if ok
       (progn (print "[PASS] alien_s_extern_data_test: all checks passed") 0)
       (progn (print "[FAIL] alien_s_extern_data_test: one or more checks failed") 1))))

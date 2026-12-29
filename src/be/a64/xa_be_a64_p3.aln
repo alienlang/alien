@@ -2741,7 +2741,7 @@
         (t (xa-be-a64-p3-cs-rw r1 dgs dfs sp-fsz (cons ins acc)))))))
 
 ;; Pass A: Elide dead callee-saved GPR (`x19..x25` uncounted / `x23..x25` counted) & FPR (`d8..d15`) saves/restores below `gc-floor`.
-(def- xa-be-a64-p3-elide-unused-cs (ir gc-floor noesc sp-fsz has-sp-mem)
+(def xa-be-a64-p3-elide-unused-cs (ir gc-floor noesc sp-fsz has-sp-mem)
   (if (or (not noesc) (and has-sp-mem (fx<= sp-fsz 0))) ir
     (let ((sp (xa-be-a64-p3-split-pro ir nil nil)))
       (if (null sp) ir
@@ -2763,7 +2763,7 @@
       (xa-be-a64-p3-fwd-kill (cdr ks) (if (or hit-r hit-o) (del m o) m) gdef fdef lo hi))))
 
 ;; Pass B: O(N) intra-block private frame-slot reload forwarding (`|sm| <= 16`, `536870911` & `hasv` & `x30` guarded).
-(def- xa-be-a64-p3-fwd-loop (xs sp-fsz hasv in-pro sm acc chg)
+(def xa-be-a64-p3-fwd-loop (xs sp-fsz hasv in-pro sm acc chg)
   (if (null xs) (if chg (reverse acc) nil)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)) (md (xa-be-a64-p3-mem-desc ins op sp-fsz)) (mk (nth 0 md)) (fo (nth 2 md)))
       (cond
@@ -2978,12 +2978,3 @@
                (if (fx>= m 28)
                  (xa-be-a64-p3-sched-walk r1 noesc sp-fsz sp-cfg nil (list ins) (list d) 1 (fx>= (fxshr (vec-ref d 9) 2) 3) (xa-be-a64-p3-flush-chunk rins rds m has-hi nil noesc acc))
                  (xa-be-a64-p3-sched-walk r1 noesc sp-fsz sp-cfg nil (cons ins rins) (cons d rds) (fx+ m 1) hi1 acc))))))))))
-
-;; Public `-O2` post-RA optimizer: unused callee-save elision, O(N) spill/reload forwarding, and BB latency scheduling.
-(def xa-be-a64-p3-post-ra-opt (xs)
-  (if (or (null xs) (null (cdr xs)) (null (cddr xs))) xs
-    (let* ((meta (xa-be-a64-p3-scan-meta xs t nil nil nil 0 0)) (noesc (nth 0 meta)) (has-sp (nth 1 meta))
-           (sp-fsz (if has-sp (xa-be-a64-p3-fixed-sp-frame-sz xs) 0)) (ngc (car (xa-be-a64-csp-ev-frame (xa-air-list-to-vec xs))))
-           (xs1 (xa-be-a64-p3-elide-unused-cs xs (if (fx> ngc 0) (fx* -8 (fx+ ngc 1)) -8) noesc sp-fsz has-sp))
-           (r1 (if (or (not noesc) (and has-sp (fx<= sp-fsz 0))) nil (xa-be-a64-p3-fwd-loop xs1 sp-fsz (nth 3 meta) nil (map) nil nil))))
-      (xa-be-a64-p3-sched-walk (if (null r1) xs1 r1) noesc sp-fsz (cons 67043327 (if (nth 2 meta) (fxor 65280 (nth 4 meta)) 0)) nil nil nil 0 nil nil))))

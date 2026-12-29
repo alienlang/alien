@@ -488,16 +488,27 @@
          " at external call '"
          nm
          "'")))))
-(def- xas-ext-args ((lax bool) (st vec) (nm str) ev (ng i64) (x64 bool) so (gi i64) (tn i64) (fwd map) (wh str)) -> vec
-  (if (fx>= gi ng) (vec "" tn fwd)
-    (let* ((mx (xas-max-gi x64)) (v0 (xas-arg st gi x64 so))
+;; Argument words of external call `nm` at `i` of `fn`: `#(registers stack-words fp-ret known)`. The allowlist declares those of a leaf
+;; (`ev`), and the command line those of an `extern-c` function or a callback (`ind`). C reads no other register or stack word. Without
+;; a declaration, the 16 words that a leaf may have all count.
+(def- xas-ext-sig ((m vec) (nm str) ev (ind bool) (fn str) (i i64)) -> vec
+  (let* ((x64 (at m 1)) (mx (xas-max-gi x64)) (n (if (fixnump ev) (xav-ext-val-ngpr ev) -1)) (cs (if (fixnump ev) nil (xav-extc-cli-sig (at m 6) (if ind nil nm) fn i x64))))
+    (cond ((fx>= n 0) (vec (if (fx> n mx) mx n) (if (fx> n mx) (fx- n mx) 0) (or (xav-ext-val-fp-ret-p ev) (xav-ext-val-void-p ev)) t))
+          ((and (vecp cs) (at cs 4)) (vec (at cs 0) (at cs 1) (at cs 2) t))
+          (t (vec mx (fx- 16 mx) nil nil)))))
+;; First argument word at or after `gi` of a call with signature `sg`, or -1. Stack words follow the last argument register.
+(def- xas-ext-gi ((sg vec) (gi i64) (x64 bool)) -> i64
+  (let* ((mx (xas-max-gi x64)) (g (if (and (fx>= gi (at sg 0)) (fx< gi mx)) mx gi))) (if (fx< g (if (fx>= g mx) (fx+ mx (at sg 1)) mx)) g -1)))
+(def- xas-ext-args ((lax bool) (st vec) (nm str) ev (sg vec) (x64 bool) so (gi i64) (tn i64) (fwd map) (wh str)) -> vec
+  (if (fx< gi 0) (vec "" tn fwd)
+    (let* ((mx (xas-max-gi x64)) (nx (xas-ext-gi sg (fx+ gi 1) x64)) (v0 (xas-arg st gi x64 so))
            ;; Without a declared argument count, a leftover entry register is not an argument.
-           (v (if (and (not (and (fixnump ev) (fx>= (xav-ext-val-ngpr ev) 0))) (xas-own-p v0 (xas-arg-reg gi x64))) (xad-clean nil) v0)) (lv (if (fx< (fx+ gi 1) ng) (xas-arg st (fx+ gi 1) x64 so) (xad-clean nil)))
+           (v (if (and (not (and (fixnump ev) (fx>= (xav-ext-val-ngpr ev) 0))) (xas-own-p v0 (xas-arg-reg gi x64))) (xad-clean nil) v0)) (lv (if (fx= nx (fx+ gi 1)) (xas-arg st nx x64 so) (xad-clean nil)))
            (er (if (and (fx>= gi mx) (xas-restricted-p v)) (cat wh ": A5 stack-passed extern-object/link-range pointer at external call '" nm "'")
-                 (xas-ext-arg-err st nm ev v lv gi (or (fx= (fx+ gi 1) mx) (fx>= (fx+ gi 1) ng)) wh)))
+                 (xas-ext-arg-err st nm ev v lv gi (or (fx= (fx+ gi 1) mx) (not (fx= nx (fx+ gi 1)))) wh)))
            (bor (and (fixnump ev) (not (fx= (fxand (xav-ext-val-bmask ev) (fxshl 1 gi)) 0)))))
       (if (not (or lax (equal er ""))) (vec er tn fwd)
-        (xas-ext-args lax st nm ev ng x64 so (fx+ gi 1) (xad-imax tn (xad-taint v)) (if (xad-ptr-p v) (xas-fwd-put fwd (at (at v 1) 1) (or (not bor) (xas-ext-one-p ev gi))) fwd) wh)))))
+        (xas-ext-args lax st nm ev sg x64 so nx (xad-imax tn (xad-taint v)) (if (xad-ptr-p v) (xas-fwd-put fwd (at (at v 1) 1) (or (not bor) (xas-ext-one-p ev gi))) fwd) wh)))))
 ;; Lowest frame offset that argument `v` may address, or nil. A number that may be a stack address may name any slot.
 (def- xas-arg-lo ((st vec) v) -> any (cond ((xad-frame-p v) (car (xas-span st (xad-form v)))) ((xas-may-frame-p st v) -1099511627776) (t nil)))
 ;; Effect 64 when argument `v` may be an address that this function knows nothing about.
@@ -505,9 +516,9 @@
 ;; Lowest frame offset that code outside the module may write, or nil. It may have kept a stack address that got out earlier.
 (def- xas-kept-lo ((st vec) lo) -> any (if (xad-flag-p st 2) -1099511627776 lo))
 ;; Lowest frame offset any argument may address, or nil.
-(def- xas-frame-args ((st vec) (ng i64) (x64 bool) so (gi i64) acc) -> any
-  (if (fx>= gi ng) acc
-    (let* ((v (xas-arg st gi x64 so)) (l (xas-arg-lo st v))) (xas-frame-args st ng x64 so (fx+ gi 1) (cond ((null l) acc) ((or (null acc) (< l acc)) l) (t acc))))))
+(def- xas-frame-args ((st vec) (sg vec) (x64 bool) so (gi i64) acc) -> any
+  (if (fx< gi 0) acc
+    (let* ((v (xas-arg st gi x64 so)) (l (xas-arg-lo st v))) (xas-frame-args st sg x64 so (xas-ext-gi sg (fx+ gi 1) x64) (cond ((null l) acc) ((or (null acc) (< l acc)) l) (t acc))))))
 ;; Registers `cs` after a call to code outside the module: each keeps its old taint and gets at least `tn`. `ret` says that
 ;; the call is declared to return an integer in register 0. Otherwise (an FP result, no result, or an unknown callee)
 ;; register 0 is like any other and may still hold a pointer. `y0` is the reason of an untainted register.
@@ -521,21 +532,23 @@
             (o (cond ((not (and ret (fx= r 0))) (xas-loose v)) (own 0) ((fx= (xas-loose v) 0) 0) (t 1)))
             (t1 (xad-imax o tn)))
        (xas-clob-regs (xad-fresh (if (and own ret) (xad-flag st 512) st) i r (xad-min) (xad-max) t1 (cond ((fx= t1 0) (if (equal y0 "") (xad-why0 v) y0)) ((and own (not ret)) "entry-r0") ((fx= o 2) "call-clob") (t "ext-call-ret"))) i (fx+ r 1) cs tn ret y0)))))
-;; `st` after a leaf with `n` declared arguments may have overwritten the stack words that carried some of them, which it owns.
-(def- xas-ext-own-args ((st vec) (n i64) (x64 bool) so) -> vec
-  (let ((k (fx- n (xas-max-gi x64)))) (if (or (null so) (fx<= k 0)) st (xad-slots st (xas-kill-range (at st 1) so (+ so (fx* 8 k)) "slot-esc")))))
+;; `st` after a call with signature `sg` may have overwritten the stack words that carried arguments, which the callee owns. Without a declared
+;; count these may be all words from the stack pointer up to the saved frame pointer, and with an unknown stack pointer any word below it.
+(def- xas-ext-own-args ((st vec) (sg vec) so (x64 bool)) -> vec
+  (if (and (at sg 3) (fx<= (at sg 1) 0)) st
+    (xad-slots st (xas-kill-range (at st 1) (if (null so) -1099511627776 so) (if (or (null so) (not (at sg 3))) (if x64 -8 -16) (+ so (fx* 8 (at sg 1)))) "slot-esc"))))
 ;; Stack slots after code outside the module ran: it may write from `lo` up, and only taint survives below the stack pointer.
 (def- xas-ext-slots ((st vec) sp lo) -> map
   (let ((s1 (if (null lo) (at st 1) (xas-kill-range (at st 1) lo 1099511627776 "slot-esc")))) (xas-kill-range s1 (- 0 1099511627776) (if (null sp) 1099511627776 sp) "slot-call")))
 
 (def- xas-call-ext ((e vec) (w vec) (st0 vec) (nm str) (ind bool) (tail bool) (i i64) (wh str)) -> vec
-  (let* ((m (at e 0)) (x64 (at m 1)) (st (xad-cc st0 nil)) (ev (if (and (not ind) (mapp (at m 2))) (get-or (at m 2) nm nil) nil)) (n0 (if (fixnump ev) (xav-ext-val-ngpr ev) -1)) (ng (if (fx< n0 0) 16 n0))
+  (let* ((m (at e 0)) (x64 (at m 1)) (st (xad-cc st0 nil)) (ev (if (and (not ind) (mapp (at m 2))) (get-or (at m 2) nm nil) nil)) (sg (xas-ext-sig m nm ev ind (at (at e 1) 9) i)) (g0 (xas-ext-gi sg 0 x64))
          (spv (xad-get st (xas-spr x64))) (sp (xas-sp-off spv)) (so (cond ((null sp) nil) ((and x64 tail) (+ sp 8)) (t sp)))
-         (a (xas-ext-args (xas-lax-p e) st nm ev ng x64 so 0 0 (at w 7) wh)) (lo (xas-kept-lo st (xas-frame-args st ng x64 so 0 nil))))
+         (a (xas-ext-args (xas-lax-p e) st nm ev sg x64 so g0 0 (at w 7) wh)) (lo (xas-kept-lo st (xas-frame-args st sg x64 so g0 nil))))
     (cond
       ((not (or (equal (at a 0) "") (xas-lax-p e))) (xas-bad w (at a 0)))
       (t (let* ((tn (if (or (fx> (at a 1) 0) (and (not (null lo)) (fx> (xas-range-taint (at st 1) lo 1099511627776) 0))) 1 0))
-                (s1 (xas-clob-regs (xad-slots st (xas-ext-slots (xas-ext-own-args st n0 x64 so) sp lo)) i 0 (xas-csave x64) tn (and (fx>= n0 0) (not (xav-ext-val-fp-ret-p ev)) (not (xav-ext-val-void-p ev))) (if (or (not (null lo)) (xad-flag-p st 4096)) "frame-ret" ""))) (s2 (xad-flag s1 (if (fx= tn 0) 64 65))))
+                (s1 (xas-clob-regs (xad-slots st (xas-ext-slots (xas-ext-own-args st sg so x64) sp lo)) i 0 (xas-csave x64) tn (and (at sg 3) (not (at sg 2))) (if (or (not (null lo)) (xad-flag-p st 4096)) "frame-ret" ""))) (s2 (xad-flag s1 (if (fx= tn 0) 64 65))))
            ;; The leaf may return a frame address it was given or store it anywhere, and may write above it into a caller's frame. In
            ;; a caller whose frame address got out earlier, it may write any slot (effect 64).
            (xas-ok (if (null lo) s2 (xad-flag s2 14466)) (xas-w w 7 (at a 2))))))))
@@ -636,10 +649,10 @@
 (def- xas-fmap (fents (m map)) -> map (if (null fents) m (xas-fmap (cdr fents) (put m (str (nth 0 (car fents))) (car fents)))))
 
 ;; Build the module environment; `hdrs` maps each function to `(ptr-rows . slice-rows)`.
-(def xas-module (fents (x64 bool) (meta vec) (sd-rows any) (ext-m any) (hdrs map)) -> vec
+(def xas-module (fents (x64 bool) (meta vec) (sd-rows any) (ext-m any) (hdrs map) (xs any)) -> vec
   (let* ((fm (xas-fmap fents (map))) (o (xav-sd-call-order-pub fents x64)) (sums0 (map-fold (lambda ((a map) k _v) -> map (put a k (vec -1 0 0 0 0 0))) (map) fm)))
     (vec (map-fold (lambda ((a map) nm f) -> map (let ((h (get-or hdrs nm nil))) (put a nm (xas-fn f x64 meta (car h) (cdr h))))) (map) fm)
-         x64 ext-m meta sd-rows (xas-live-masks (if (null o) (map-keys fm) o) fm x64 sums0 (map)))))
+         x64 ext-m meta sd-rows (xas-live-masks (if (null o) (map-keys fm) o) fm x64 sums0 (map)) xs)))
 
 ;; `((name . nil) ...)` for each function of the module that instructions `iv` call, in front of `acc`.
 (def- xas-callees ((iv vec) (i i64) (x64 bool) (fm map) acc) -> list

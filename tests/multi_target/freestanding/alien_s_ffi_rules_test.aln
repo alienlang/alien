@@ -1,0 +1,315 @@
+#!/usr/bin/env alien-run
+;;; Accept and reject pairs for the Typed Alien-S stack and C FFI rules, each compiled with `--verify-ir` for x86-64, AArch64 ELF,
+;;; Apple AArch64 and Wasm32 at -O1, -O2 and -Os, then live runs of the accepted shapes on x86-64 and QEMU AArch64. Both sides of every
+;;; live call are Typed Alien-S, so no C compiler is needed.
+
+(import sh :as sh)
+(import str :as s)
+
+(def- fr-alien () -> str (!fs-ro !exec) (let ((v (sh/getenv "ALIEN_BIN"))) (if (and (stringp v) (sh/file-p v)) v "build/alien")))
+
+(def- fr-pass ((label str)) -> bool !io (progn (print (cat "[PASS] " label)) t))
+
+;; Skips fail when the caller asked for none.
+(def- fr-skip ((why str)) -> bool (!io !fs-ro !exec)
+  (if (equal (sh/getenv "ALIEN_NO_SKIP") "1") (error (cat "[FAIL] skipped: " why)) (progn (print (cat "[SKIP] " why)) t)))
+
+(def- fr-all-targets () -> (list str) '("x86-64-none" "aarch64-none" "aarch64-apple-none" "wasm32-none"))
+(def- fr-native () -> (list str) '("x86-64-none" "aarch64-none" "aarch64-apple-none"))
+
+;; Shared declarations of the rows below.
+(def- fr-decls () -> str
+  (cat "(extern-c sink ((p (ptr i64 mut))) -> i64 \"sink\")\n(extern-c sinkt ((p (ptr c-ptr))) -> i64 \"sinkt\")\n"
+       "(struct-layout Node (v i64) (next (ptr Node mut)))\n(def- keep ((p (ptr u8 mut))) -> (ptr u8 mut) (return p))\n"))
+
+;; Strings `(g i)` up to `(g (- n 1))`, separated by spaces.
+(def- fr-join ((g any) (i i64) (n i64) (acc str)) -> str (if (fx>= i n) acc (fr-join g (fx+ i 1) n (cat acc " " (funcall g i)))))
+
+;; Over-aligned buffers passed on the stack of an Apple variadic call while more values stay live than there are registers.
+(def- fr-wide-args ((al i64)) -> str
+  (let ((each (lambda ((g any)) -> str (fr-join g 0 18 ""))))
+    (cat "(extern-c va ((tag i64) (q (ptr u8 mut)) (p (ptr i64 mut))) -> i64 \"host_va\" :variadic 1)\n"
+         "(def f ((n i64) (m i64)) -> i64 (alloca-fixed p (array i64 4) :align " (str al) " (local-buf q 32) (ptr-put-i64! p 0 n) (put! q 0 (bit-and m 255)) (let* ("
+         (funcall each (lambda ((k i64)) -> str (cat "(v" (str k) " i64 (+ (* n " (str (+ 3 (* 2 k))) ") m))")))
+         " (r0 i64 (va 1 q p)) (r1 i64 (va 2 q p)) (z i64 (+ r0 r1))) "
+         (funcall each (lambda ((k i64)) -> str (cat "(set! z (+ (* z 3) v" (str k) "))")))
+         " (return (+ z (+ (ptr-load-i64 p 0) (at q 0)))))))")))
+
+;; Body of a leaf with a 63200-byte buffer `b` that stores small values around byte offsets 1000 and 23440 of its 64 KiB frame, then
+;; adds `(load)` of every third one to `r`. The verifier tracks each of those slots.
+(def- fr-big-body ((al i64) (load any)) -> str
+  (let ((each (lambda ((g any) (st i64)) -> str (cat (fr-join (lambda ((j i64)) -> str (funcall g (+ 112 (* st j)))) 0 (fx/ 28 st) "") (fr-join (lambda ((j i64)) -> str (funcall g (+ 2918 (* st j)))) 0 (fx/ 28 st) "")))))
+    (cat "(alloca-fixed b (array i64 7900) :align " (str al) " (let ((r i64 0))"
+         (funcall each (lambda ((i i64)) -> str (cat "(ptr-put-i64! b " (str i) " (bit-and (+ x " (str (mod i 50)) ") 63))")) 1)
+         (funcall each (lambda ((i i64)) -> str (cat "(set! r (+ r " (funcall load (cat "(ptr-load-i64 b " (str i) ")")) "))")) 4) " (return r)))")))
+(def- fr-big-row ((al i64)) -> str
+  (cat "(def f ((s (slice u8)) (x i64)) -> i64 (if (< (len s) 64) (return 0)) " (fr-big-body al (lambda ((e str)) -> str (cat "(at s " e ")"))) ")"))
+
+;; Read-only constants, and C functions that read up to four of them in stack words.
+(def- fr-text-decls () -> str
+  (cat "(const-cstr msg \"abcdef\")\n(const-bytes raw \"xyz\")\n(const-table tb (array u32 3) (5 7 9))\n(extern-c c1 ((p (ptr u8))) -> i64 \"host_c1\")\n"
+       "(extern-c c7 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (p (ptr u8))) -> i64 \"host_c7\")\n"
+       "(extern-c c10 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (p (ptr u8)) (n i64) (q (ptr u8)) (w (ptr u32))) -> i64 \"host_c10\")\n"))
+
+;; `(name targets flags source)`: programs that must compile and verify.
+(def- fr-accept-rows () -> list
+  (let ((nat (fr-native)) (all (fr-all-targets)) (fp '("--allow-fp-simd")))
+    (list
+      (list "unrolled loop allocates once" all nil
+        "(def f () -> i64 (let* ((i i64 0) (s i64 0)) (while (< i 8) (alloca-fixed buf (array u8 16384) (ptr-put-u8! buf 3 (bit-and i 255)) (set! s (+ s (ptr-load-u8 buf 3)))) (set! i (+ i 1))) (return s)))")
+      (list "address from a leaf after another leaf used the buffer" all nil
+        (cat "(def- at-addr ((a i64)) -> (values (ptr u64) (ptr u8)) (return (values a a)))\n(def- mix ((w (slice u8 mut)) (k i64)) -> i64 (put-u64! w (bit-and k 31) (+ (load-u64 w 24) k)) (return 0))\n"
+             "(def- blocks ((w (slice u8 mut)) (a i64) (n i64)) -> i64 (put-u64! w 24 1) (while (> n 0) (let-mv ((q (ptr u64)) (b (ptr u8))) (call-leaf at-addr a)"
+             " (put-u64! w 0 (+ (ptr-load-u64 q 0) (ptr-load-u8 b (- n 1))))) (call-leaf mix w n) (set! n (- n 1)) (set! a (+ a 8))) (return 0))\n"
+             "(def f ((a i64) (n i64)) -> i64 (local-buf w 40) (secure-wipe! w) (call-leaf blocks w a n) (return (load-u64 w 0)))"))
+      (list "c-ptr results in integer locals" all nil
+        (cat "(extern-c getp ((n i64)) -> c-ptr \"getp\")\n(def addr-of ((n i64)) -> c-ptr (return n))\n"
+             "(def f ((n i64)) -> i64 (let ((a i64 (call-leaf addr-of n)) (b u64 (getp n))) (let* ((c i64 (call-leaf addr-of a)) (d i64 (+ b c))) (return (- d a)))))"))
+      (list "allocation name shadows the loop counter" all nil
+        "(def f () -> i64 (let* ((i i64 0) (s i64 0)) (while (< i 8) (alloca-fixed i (array u8 16) (set! s (+ s 1))) (set! i (+ i 1))) (return s)))")
+      (list "large allocation next to another one" all nil
+        "(def f () -> i64 (alloca-fixed a (array u8 200) (alloca-fixed buf (array u8 40000) (ptr-put-u8! buf 3 1) (return (+ (ptr-load-u8 a 4) (ptr-load-u8 buf 3))))))")
+      (list "borrow table and slot address in a short loop" all nil
+        "(def f () -> i64 (let* ((i i64 0) (s i64 0)) (while (< i 8) (let* ((x i64 i)) (alloca-ptr-table tbl 1024 (ptr-table-set! tbl 0 (slot-addr x)) (set! s (+ s 1)))) (set! i (+ i 1))) (return s)))")
+      (list "table name shadows the loop counter" all nil
+        "(def f () -> i64 (let* ((i i64 0) (s i64 0) (x i64 3)) (while (< i 8) (alloca-ptr-table i 4 (ptr-table-set! i 1 (slot-addr x)) (set! s (+ s 1))) (set! i (+ i 1))) (return s)))")
+      (list "leaf address named like the loop counter" all nil
+        "(def- i ((x i64)) -> i64 (return (+ x 2)))\n(def f () -> i64 (let* ((i i64 0) (s i64 0)) (while (< i 8) (let* ((c (c-fn ((x i64)) -> i64) (leaf-addr i))) (set! s (+ s 1))) (set! i (+ i 1))) (return s)))")
+      (list "borrow table above an aligned buffer" all nil
+        "(def f ((n i64)) -> i64 (let ((x i64 n)) (alloca-ptr-table tbl 2 (alloca-fixed buf (array i64 1) :align 64 (ptr-table-set! tbl 0 (slot-addr x)) (ptr-table-set! tbl 1 (slot-addr x)) (let ((r i64 (sinkt tbl)) (q i64 (sink buf))) (return (+ r (+ q (ptr-load-i64 buf 0)))))))))")
+      (list "buffer addresses set up before a loop with a C call" all nil
+        "(def f ((n i64)) -> i64 (let ((x i64 n)) (alloca-ptr-table t1 4 (alloca-ptr-table t2 2 (let* ((i i64 0)) (while (< i 8) (set! x (sinkt t1)) (set! i (+ i 1)))) (return (+ x (sinkt t2)))))))")
+      (list "table entry at a masked index" all nil
+        "(def f ((k i64)) -> i64 (alloca-fixed b (array i64 8) :align 64 (alloca-ptr-table tbl 2 (ptr-table-set! tbl 0 (ptr-add b (bit-and k 7))) (return (sinkt tbl)))))")
+      (list "borrow table below an aligned buffer" all nil
+        "(def f ((n i64)) -> i64 (let ((x i64 n)) (alloca-fixed buf (array i64 2) :align 32 (alloca-ptr-table tbl 1 (ptr-table-set! tbl 0 (slot-addr x)) (let ((r i64 (sinkt tbl)) (q i64 (sink buf))) (return (+ r (+ q (ptr-load-i64 buf (bit-and n 1))))))))))")
+      (list "indexed buffer and table stores share one index" all nil
+        "(def f ((k i64) (n i64)) -> i64 (alloca-fixed buf (array i64 4) :align 64 (let ((x i64 n)) (alloca-ptr-table tbl 2 (ptr-put-i64! buf k 3) (ptr-table-set! tbl k (slot-addr x)) (let ((r i64 (sinkt tbl))) (return (+ r (+ x (ptr-load-i64 buf k)))))))))")
+      (list "indexed store, then a spilled slot address" all nil
+        "(def f ((k i64) (n i64)) -> i64 (alloca-fixed buf (array i64 8) :align 64 (let ((x i64 n)) (let ((q (stack-ptr i64 mut) (slot-addr x))) (ptr-put-i64! buf k 5) (let ((r i64 (sink q)) (r2 i64 (sink buf))) (ptr-put-i64! buf k r2) (let ((r3 i64 (sink q))) (return (+ r (+ r3 (+ x (ptr-load-i64 buf k)))))))))))")
+      (list "void callbacks of two shapes in progn" all fp
+        "(def f ((g (c-fn ((x i64)) -> void)) (k (c-fn ((x f64)) -> void)) (n i64)) -> i64 (progn (call-fn-ptr k 1.5) (call-fn-ptr g n)) (return 0))")
+      (list "local-buf inside progn, two callback shapes" all fp
+        "(def f ((g (c-fn ((p (ptr u8 mut) :borrowed)) -> i64)) (k (c-fn ((x f64)) -> f64))) -> i64 (let* ((r i64 0) (z f64 (call-fn-ptr k 1.5))) (progn (local-buf b 16) (set! r (call-fn-ptr g b))) (return (+ r (f64->i64 z)))))")
+      (list "slice-sub of local-buf, two callback shapes" all fp
+        "(def f ((g (c-fn ((p (ptr u8 mut) :borrowed)) -> i64)) (k (c-fn ((x f64)) -> f64))) -> i64 (let ((z f64 (call-fn-ptr k 1.5))) (local-buf b 16) (slice-sub s b 0 16) (let ((r i64 (call-fn-ptr g s))) (return (+ r (f64->i64 z))))))")
+      (list "slice-sub of a parameter, two callback shapes" all fp
+        "(def f ((g (c-fn ((p (ptr u8) :borrowed)) -> i64)) (k (c-fn ((x f64)) -> f64)) (q (slice u8))) -> i64 (let ((z f64 (call-fn-ptr k 1.5))) (if (< (len q) 4) (return 0)) (slice-sub s q 0 4) (if (< (len s) 1) (return 0)) (let ((r i64 (call-fn-ptr g s))) (return (+ r (f64->i64 z))))))")
+      ;; Native verification refuses every static address in a callback argument, so only Wasm32 can check this one end to end.
+      (list "static-buf, two callback shapes" '("wasm32-none") '("--allow-fp-simd" "--allow-static-mut")
+        "(static-buf gb 64)\n(def f ((g (c-fn ((p (ptr u8 mut) :borrowed)) -> i64)) (k (c-fn ((x f64)) -> f64))) -> i64 (let* ((z f64 (call-fn-ptr k 1.5)) (r i64 (call-fn-ptr g gb))) (return (+ r (f64->i64 z)))))")
+      (list "misaligned packed field" all nil
+        "(struct-layout :packed Packet (first u8) (value u64))\n(def packed_value () -> i64 (alloca-fixed p Packet (field-put! Packet value p 42) (return (field-get Packet value p))))")
+      (list "misaligned packed fields across words" all nil
+        "(struct-layout :packed P2 (a u8) (b u16) (c u32) (d u64) (e u32) (f u16) (g u64))\n(def k ((x i64)) -> i64 (alloca-fixed p P2 (field-put! P2 c p 9) (field-put! P2 b p 300) (field-put! P2 d p x) (field-put! P2 g p x) (return (+ (field-get P2 a p) (+ (field-get P2 b p) (+ (field-get P2 c p) (+ (field-get P2 d p) (field-get P2 g p))))))))")
+      (list "misaligned packed fields copied in a loop and across a call" all nil
+        "(struct-layout :packed P2 (a u8) (b u16) (c u32) (d u64) (e u32) (f u16) (g u64))\n(def f ((n i64)) -> i64 (let ((x i64 n)) (alloca-fixed p P2 (let* ((i i64 0)) (while (< i n) (field-put! P2 g p (field-get P2 d p)) (field-put! P2 c p (bit-and (field-get P2 g p) 65535)) (field-put! P2 d p i) (set! i (+ i 1)))) (field-put! P2 d p (field-get P2 d p)) (set! x (sink (slot-addr x))) (return (+ x (+ (field-get P2 a p) (field-get P2 d p)))))))")
+      (list "variadic tails of two shapes" nat fp
+        "(extern-c short-call ((tag i64) (n i64)) -> i64 \"host_var\" :variadic 1)\n(extern-c long-call ((tag i64) (x f64) (y i64)) -> i64 \"host_var\" :variadic 1)\n(def f ((n i64) (x f64)) -> i64 (return (+ (+ (short-call 1 n) (long-call 2 x n)) (short-call 1 n))))")
+      (list "variadic tails with pointer and callback results" nat fp
+        "(extern-c a1 ((tag i64)) -> (c-fn ((x i64)) -> i64) \"get_cb\" :variadic 1)\n(extern-c a2 ((tag i64) (x f64)) -> (c-fn ((x i64)) -> i64) \"get_cb\" :variadic 1)\n(def f ((n i64) (x f64)) -> i64 (let* ((g (c-fn ((x i64)) -> i64) (a1 1)) (h (c-fn ((x i64)) -> i64) (a2 2 x))) (return (+ (call-fn-ptr g n) (call-fn-ptr h n)))))")
+      (list "over-aligned buffers in stack argument slots, align 32" '("aarch64-apple-none") nil (fr-wide-args 32))
+      (list "over-aligned buffers in stack argument slots, align 64" '("aarch64-apple-none") nil (fr-wide-args 64))
+      (list "bounded slots all over a 64 KiB frame" nat nil (fr-big-row 16))
+      (list "bounded slots all over a realigned 64 KiB frame" nat nil (fr-big-row 64))
+      (list "read-only constants in C stack argument words" nat nil
+        (cat (fr-text-decls) "(def f ((a i64)) -> i64 (return (+ (c7 a 2 3 4 5 6 msg) (+ (c10 a 2 3 4 5 6 msg a raw tb) (c7 a 2 3 4 5 6 raw)))))"))
+      (list "read-only constants in C stack words beside a spilled aligned buffer" '("x86-64-none") nil
+        (cat (fr-text-decls) "(def f ((k i64)) -> i64 (alloca-fixed buf (array i64 8) :align 64 (let ((x i64 k)) (let ((q (stack-ptr i64 mut) (slot-addr x))) (ptr-put-i64! buf (bit-and k 7) 5)\n"
+             "  (let ((r0 i64 (c10 k 2 3 4 5 6 msg k msg tb)) (r1 i64 (sink q)) (r2 i64 (c7 k 2 3 4 5 6 msg)) (r3 i64 (sink buf))) (return (+ (+ r0 r1) (+ (+ r2 r3) (+ x (ptr-load-i64 buf (bit-and k 7)))))))))))"))
+      (list "read-only constant copied to a buffer for C" all '("--allow-static-mut")
+        (cat (fr-text-decls) "(static-buf sb 16)\n(def f () -> i64 (local-buf b 16) (slice-memcpy! b 0 msg 0 (len msg)) (slice-memcpy! sb 0 msg 0 (len msg)) (return (+ (c1 b) (c1 sb))))"))
+      (list "narrow integer results carry no pointer" nat nil
+        (cat "(extern-c h1 ((p (ptr u8 mut))) -> i8 \"h1\")\n(extern-c h2 ((p (ptr u8 mut))) -> u8 \"h2\")\n(extern-c h3 ((p (ptr u8 mut))) -> i16 \"h3\")\n(extern-c h4 ((p (ptr u8 mut))) -> u16 \"h4\")\n"
+             "(def f1 () -> i64 (local-buf b 16) (return (h1 b)))\n(def f2 () -> i64 (local-buf b 16) (return (h2 b)))\n(def f3 () -> i64 (local-buf b 16) (return (h3 b)))\n(def f4 () -> i64 (local-buf b 16) (return (h4 b)))"))
+      (list "local-buf after a pointer of unknown origin" all nil
+        "(def f ((g (c-fn ((x (ptr Node mut)) (b (ptr u8 mut) :borrowed)) -> i64)) (p (ptr Node mut))) -> i64 (local-buf b 16) (return (call-fn-ptr g (field-get Node next p) b)))")
+      (list "local-buf before a pointer of unknown origin" all nil
+        "(def f ((g (c-fn ((b (ptr u8 mut) :borrowed) (x (ptr Node mut))) -> i64)) (p (ptr Node mut))) -> i64 (local-buf b 16) (return (call-fn-ptr g b (field-get Node next p))))")
+      (list "local-buf through a :borrowed callback" all nil
+        "(def f ((g (c-fn ((p (ptr u8 mut) :borrowed)) -> i64))) -> i64 (local-buf b 16) (slice-sub s b 0 16) (return (call-fn-ptr g s)))")
+      (list "parameter slice through a local leaf to a callback" all nil
+        "(def- w ((c (c-fn ((s (slice u8 mut))) -> i64)) (s (slice u8 mut))) -> i64 (return (call-fn-ptr c s)))\n(def f ((c (c-fn ((s (slice u8 mut))) -> i64)) (q (slice u8 mut))) -> i64 (return (call-leaf w c q)))"))))
+
+;; `(name targets flags needle source)`: programs the compiler must refuse with `needle`.
+(def- fr-reject-rows () -> list
+  (let* ((all (fr-all-targets)) (nat (fr-native)) (fp '("--allow-fp-simd")) (nb "local-buf cannot be passed to non-:borrowed call-fn-ptr") (through "reaches a non-:borrowed call-fn-ptr parameter")
+         (w "(def- w ((c (c-fn ((s (slice u8 mut))) -> i64)) (s (slice u8 mut))) -> i64 (return (call-fn-ptr c s)))\n"))
+    (list
+      (list "slice-sub of local-buf kept by a callback" all nil nb "(def f () -> (ptr u8 mut) (local-buf b 16) (slice-sub s b 0 16) (return (call-fn-ptr (leaf-addr keep) s)))")
+      (list "nested slice-sub of local-buf kept by a callback" all nil nb "(def f () -> (ptr u8 mut) (local-buf b 16) (slice-sub s b 0 16) (slice-sub q s 4 8) (return (call-fn-ptr (leaf-addr keep) q)))")
+      (list "slice-sub of local-buf in stack word 6" all nil "word index >= 6"
+        "(extern-c c7 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (p (ptr u8 mut))) -> i64 \"c7\")\n(def f () -> i64 (local-buf b 16) (slice-sub s b 0 16) (return (c7 1 2 3 4 5 6 s)))")
+      (list "local-buf kept through a local leaf" all nil through (cat w "(def f ((c (c-fn ((s (slice u8 mut))) -> i64))) -> i64 (local-buf b 16) (return (call-leaf w c b)))"))
+      (list "local-buf kept through two leaves and slice-sub" all nil through
+        (cat "(def f ((c (c-fn ((s (slice u8 mut))) -> i64))) -> i64 (local-buf b 16) (slice-sub s b 0 8) (return (call-leaf v c s)))\n"
+             "(def- v ((c (c-fn ((s (slice u8 mut))) -> i64)) (s (slice u8 mut))) -> i64 (if (< (len s) 4) (return 0)) (slice-sub q s 0 4) (return (call-leaf w c q)))\n" w))
+      (list "local-buf kept as a pointer through a local leaf" all nil through
+        "(def- w ((c (c-fn ((p (ptr u8 mut))) -> i64)) (s (slice u8 mut))) -> i64 (if (< (len s) 1) (return 0)) (return (call-fn-ptr c s)))\n(def f ((c (c-fn ((p (ptr u8 mut))) -> i64))) -> i64 (local-buf b 16) (return (call-leaf w c b)))")
+      (list "table entry one past the end" all nil "insufficient remaining byte extent" "(def f () -> i64 (alloca-fixed buf (array u8 16) (alloca-ptr-table tbl 2 (ptr-table-set! tbl 0 (ptr-add buf 16)) (return (sinkt tbl)))))")
+      (list "table entry from a read-only parameter" all nil "read-only pointer" "(def f ((p (ptr u8))) -> i64 (alloca-ptr-table tbl 2 (ptr-table-set! tbl 0 p) (return (sinkt tbl))))")
+      (list "table entry from a read-only stack pointer" all nil "read-only pointer" "(def f () -> i64 (alloca-fixed buf (array u8 16) (let ((ro (stack-ptr u8) buf)) (alloca-ptr-table tbl 2 (ptr-table-set! tbl 0 ro) (return (sinkt tbl))))))")
+      (list "table entry to a pointer-bearing struct" all nil "pointer-bearing" "(def f ((p (ptr Node mut))) -> i64 (alloca-ptr-table tbl 2 (ptr-table-set! tbl 0 p) (return (sinkt tbl))))")
+      (list "table entry to a pointer slot" all nil "pointer-bearing" "(def f ((p (ptr i64 mut))) -> i64 (let ((q (ptr i64 mut) p)) (alloca-ptr-table tbl 2 (ptr-table-set! tbl 0 (slot-addr q)) (return (sinkt tbl)))))")
+      (list "variadic fixed prefix differs" nat fp "conflicting extern-c signatures"
+        "(extern-c a ((tag i64) (n i64)) -> i64 \"host_var\" :variadic 1)\n(extern-c b ((tag i32) (x f64)) -> i64 \"host_var\" :variadic 1)\n(def f () -> i64 (return 0))")
+      (list "variadic fixed count differs" nat fp "conflicting extern-c signatures"
+        "(extern-c a ((tag i64) (n i64)) -> i64 \"host_var\" :variadic 1)\n(extern-c b ((tag i64) (n i64)) -> i64 \"host_var\" :variadic 2)\n(def f () -> i64 (return 0))")
+      (list "variadic return type differs" nat fp "conflicting extern-c signatures"
+        "(extern-c a ((tag i64) (n i64)) -> i64 \"host_var\" :variadic 1)\n(extern-c b ((tag i64) (x f64)) -> i32 \"host_var\" :variadic 1)\n(def f () -> i64 (return 0))")
+      (list "variadic and plain prototype of one symbol" nat fp "conflicting extern-c signatures"
+        "(extern-c a ((tag i64) (n i64)) -> i64 \"host_var\" :variadic 1)\n(extern-c b ((tag i64) (n i64)) -> i64 \"host_var\")\n(def f () -> i64 (return 0))")
+      ;; Wasm32 memory has no read-only pages, so its verifier lets no constant's address out of the module.
+      (list "read-only constant passed to C on Wasm32" '("wasm32-none") nil "passed to a C function or callback, which could write through it"
+        (cat (fr-text-decls) "(def f () -> i64 (return (c1 msg)))"))
+      (list "read-only constant passed to C through a local leaf on Wasm32" '("wasm32-none") nil "passed to a C function or callback, which could write through it"
+        (cat (fr-text-decls) "(extern-c cs ((s (slice u8))) -> i64 \"host_cs\")\n(def- w ((s (slice u8))) -> i64 (return (cs s)))\n(def f () -> i64 (return (call-leaf w raw)))"))
+      (list "read-only constant passed to a callback on Wasm32" '("wasm32-none") nil "passed to a C function or callback, which could write through it"
+        (cat (fr-text-decls) "(def f ((g (c-fn ((p (ptr u32))) -> i64))) -> i64 (return (call-fn-ptr g tb)))"))
+      (list "read-only constant in a callback stack word on x86-64" '("x86-64-none") nil "pointer in an outgoing stack argument slot"
+        (cat (fr-text-decls) "(def f ((h (c-fn ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (p (ptr u8))) -> i64))) -> i64 (return (call-fn-ptr h 1 2 3 4 5 6 msg)))"))
+      (list "read-only constant in a stack word of a local leaf on x86-64" '("x86-64-none") nil "pointer in an outgoing stack argument slot"
+        (cat (fr-text-decls) "(def w ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (s (slice u8))) -> i64 (return (+ (+ a g) (at s 0))))\n(def f () -> i64 (return (call-leaf w 1 2 3 4 5 6 msg)))"))
+      (list "FP callback parameter without --allow-fp-simd" all nil "requires --allow-fp-simd" "(extern-c reg ((c (c-fn ((x f64)) -> i64))) -> i64 \"reg\")\n(def f () -> i64 (return 0))")
+      (list "FP callback result without --allow-fp-simd" all nil "requires --allow-fp-simd" "(extern-c reg ((c (c-fn ((x i64)) -> f32))) -> i64 \"reg\")\n(def f () -> i64 (return 0))")
+      (list "nested FP callback without --allow-fp-simd" all nil "requires --allow-fp-simd" "(extern-c reg ((c (c-fn ((g (c-fn ((x (ptr f64))) -> i64))) -> i64))) -> i64 \"reg\")\n(def f () -> i64 (return 0))")
+      (list "returned FP callback without --allow-fp-simd" all nil "requires --allow-fp-simd" "(extern-c reg ((a i64)) -> (c-fn ((x f64)) -> i64) \"reg\")\n(def f () -> i64 (return 0))")
+      (list "one local-buf passed twice to a callback" all nil "passes same slice twice"
+        "(def f ((g (c-fn ((a (ptr u8 mut) :borrowed) (b (ptr u8 mut) :borrowed)) -> i64))) -> i64 (local-buf b 16) (return (call-fn-ptr g b b)))")
+      (list "two pointers of unknown origin" all nil "mutable access"
+        "(def f ((g (c-fn ((a (ptr Node mut)) (b (ptr Node mut))) -> i64)) (p (ptr Node mut)) (q (ptr Node mut))) -> i64 (return (call-fn-ptr g (field-get Node next p) (field-get Node next q))))")
+      (list "reserved symbol prefix" all nil "invalid or reserved" "(extern-c a ((n i64)) -> i64 \"__alien_rt_evil\")\n(def f () -> i64 (return 0))")
+      (list "reserved verifier symbol prefix" all nil "invalid or reserved" "(extern-c a ((n i64)) -> i64 \"xrt_evil\")\n(def f () -> i64 (return 0))"))))
+
+;; Compile `src` for every target in `tgts` at each level in `opts`. A nil `needle` demands success.
+(def- fr-compile-loop ((dir str) (name str) (flags (list str)) needle (tgts (list str)) (opts (list str))) -> bool (!io !fs-ro !exec)
+  (cond
+    ((null tgts) (fr-pass name))
+    ((null opts) (fr-compile-loop dir name flags needle (cdr tgts) '("-O1" "-O2" "-Os")))
+    (t
+     (let* ((r (sys-exec (append (list (fr-alien) "--file" (cat dir "/m.aln") "--target" (car tgts) (car opts) "--out-obj" (cat dir "/m.o") "--allow-extern-c" "--verify-ir") flags) ""))
+            (out (cat (at r 1) (at r 2))) (ok (fx= (at r 0) 0)))
+       (if (if (null needle) ok (and (not ok) (s/contains out needle)))
+         (fr-compile-loop dir name flags needle tgts (cdr opts))
+         (error (cat "[FAIL] " name " " (car tgts) " " (car opts) ": " (if (null needle) "expected success" (cat "expected rejection with '" (str needle) "'")) ", got rc=" (str (at r 0)) " " out)))))))
+
+;; A C symbol may not name the private label of a static, even when the build does not ask for verification.
+(def- fr-static-label-loop ((dir str) (tgts (list str)) (syms (list str))) -> bool (!io !fs !exec)
+  (cond
+    ((null tgts) (fr-pass "reject: C symbol with a private label prefix, without --verify-ir"))
+    ((null syms) (fr-static-label-loop dir (cdr tgts) '("xsd_gb" "xba_df64_0" "xjtb_0" "xdbg_f")))
+    (t
+     (write-file (cat dir "/m.aln") (cat "(static-buf gb 64)\n(extern-c hook ((n i64)) -> i64 \"" (car syms) "\")\n(def f () -> i64 (put! gb 0 1) (return (hook (at gb 0))))\n"))
+     (let* ((r (sys-exec (list (fr-alien) "--file" (cat dir "/m.aln") "--target" (car tgts) "--out-obj" (cat dir "/m.o") "--allow-extern-c" "--allow-static-mut") "")) (out (cat (at r 1) (at r 2))))
+       (if (and (not (fx= (at r 0) 0)) (s/contains out "invalid or reserved")) (fr-static-label-loop dir tgts (cdr syms))
+         (error (cat "[FAIL] C symbol " (car syms) " on " (car tgts) ": got rc=" (str (at r 0)) " " out)))))))
+
+(def- fr-accept-loop ((dir str) (rows list)) -> bool (!io !fs !exec)
+  (if (null rows) t
+    (let ((r (car rows)))
+      (write-file (cat dir "/m.aln") (cat (fr-decls) (nth 3 r) "\n"))
+      (fr-compile-loop dir (cat "accept: " (nth 0 r)) (nth 2 r) nil (nth 1 r) '("-O1" "-O2" "-Os"))
+      (fr-accept-loop dir (cdr rows)))))
+
+(def- fr-reject-loop ((dir str) (rows list)) -> bool (!io !fs !exec)
+  (if (null rows) t
+    (let ((r (car rows)))
+      (write-file (cat dir "/m.aln") (cat (fr-decls) (nth 4 r) "\n"))
+      (fr-compile-loop dir (cat "reject: " (nth 0 r)) (nth 2 r) (nth 3 r) (nth 1 r) '("-O1" "-O2" "-Os"))
+      (fr-reject-loop dir (cdr rows)))))
+
+;; The Touch codec leaves, whose SHA-256 runs three leaves on one stack buffer, verify at every level. `m.als` holds them
+;; after the struct layouts that they share with the engine, as in the shipped build.
+(def- fr-shipped-loop ((dir str) (tgts (list str)) (opts (list str))) -> bool (!io !fs-ro !exec)
+  (cond
+    ((null tgts) (fr-pass "accept: ext/touch/core/am_codec_leaf_s.als"))
+    ((null opts) (fr-shipped-loop dir (cdr tgts) '("-O1" "-O2" "-Os")))
+    (t
+     (let ((r (sys-exec (list (fr-alien) "--alien-s" "--hidden" "--target" (car tgts) (car opts) "--verify-ir" "--file" (cat dir "/m.als") "--out-obj" (cat dir "/m.o")) "")))
+       (if (fx= (at r 0) 0) (fr-shipped-loop dir tgts (cdr opts))
+         (error (cat "[FAIL] ext/touch/core/am_codec_leaf_s.als " (car tgts) " " (car opts) ": " (at r 1) (at r 2))))))))
+
+;; Callees of the live program. `host_var` reads its arguments from the registers that both of its variadic call forms fill.
+(def- fr-live-callee () -> str
+  (cat "(struct-layout Ent (p (ptr i64)))\n"
+       "(def host_var ((tag i64) (y i64) (x f64)) -> i64 (if (= tag 1) (return (+ y 1000)) (return (+ (* y 10) (f64->i64 x)))))\n"
+       "(def host_tbl ((tb (ptr Ent)) (n i64)) -> i64 (let* ((i i64 0) (s i64 0)) (while (< i n) (set! s (+ s (ptr-load-i64 (field-get Ent p tb i) 0))) (set! i (+ i 1))) (return s)))\n"
+       "(def host_bump ((p (ptr i64 mut)) (d i64)) -> i64 (let ((v i64 (+ (ptr-load-i64 p 0) d))) (ptr-put-i64! p 0 v) (return v)))\n"
+       "(def host_c10 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (p (ptr u8)) (n i64) (q (ptr u8)) (w (ptr u32))) -> i64\n"
+       "  (return (+ (+ (+ a b) (+ c (+ d (+ e (* g 10))))) (+ (* (ptr-load-u8 p n) 100) (+ (ptr-load-u8 q 1) (ptr-load-u32 w 1))))))\n"
+       "(def host_c9 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64) (k i64) (p (ptr u8))) -> i64 (return (+ (+ (+ a b) (+ c d)) (+ (+ (+ e g) (+ h k)) (ptr-load-u8 p 0)))))\n"))
+
+;; Program whose exit status is the number of the first wrong result, or 0. `@x` is the exit system call number.
+(def- fr-live-src ((exit-nr i64)) -> str
+  (s/replace-all
+    (cat "(struct-layout :packed Packet (first u8) (value u64))\n(struct-layout :packed P2 (a u8) (b u16) (c u32) (d u64) (e u32) (f u16) (g u64))\n"
+         "(extern-c short-call ((tag i64) (n i64)) -> i64 \"host_var\" :variadic 1)\n(extern-c long-call ((tag i64) (x f64) (y i64)) -> i64 \"host_var\" :variadic 1)\n"
+         "(extern-c tbl-sum ((tb (ptr c-ptr)) (n i64)) -> i64 \"host_tbl\")\n(extern-c bump ((p (ptr i64 mut)) (d i64)) -> i64 \"host_bump\")\n"
+         "(def packed_value () -> i64 (alloca-fixed p Packet (field-put! Packet value p 42) (return (field-get Packet value p))))\n"
+         "(def packed_mix ((x i64)) -> i64 (alloca-fixed p P2 (field-put! P2 c p 9) (field-put! P2 b p 300) (field-put! P2 d p x) (field-put! P2 e p 5) (field-put! P2 g p (+ x 1)) (return (+ (field-get P2 b p) (+ (field-get P2 c p) (+ (field-get P2 d p) (+ (field-get P2 e p) (field-get P2 g p))))))))\n"
+         "(def variadic ((n i64) (x f64)) -> i64 (return (+ (* (short-call 1 n) 100000) (+ (long-call 2 x n) (short-call 1 1)))))\n"
+         "(def table_mix ((k i64) (n i64)) -> i64 (let ((x i64 n) (y i64 (* n 2))) (alloca-ptr-table tbl 3 (alloca-fixed buf (array i64 4) :align 64 (ptr-put-i64! buf 0 7) (ptr-put-i64! buf k 5) (ptr-table-set! tbl k (slot-addr x)) (ptr-table-set! tbl 0 (slot-addr y)) (ptr-table-set! tbl 2 (slot-addr y)) (let ((r i64 (tbl-sum tbl 3))) (return (+ (* r 100) (+ (ptr-load-i64 buf 0) (ptr-load-i64 buf k)))))))))\n"
+         "(def spilled_slot ((k i64) (n i64)) -> i64 (alloca-fixed buf (array i64 8) :align 64 (let ((x i64 n)) (let ((q (stack-ptr i64 mut) (slot-addr x))) (ptr-put-i64! buf k 5) (let ((r i64 (bump q 3))) (ptr-put-i64! buf k (+ r 1)) (let ((r3 i64 (bump q 4))) (return (+ (* x 100) (+ r3 (ptr-load-i64 buf k))))))))))\n"
+         "(def loop_alloca () -> i64 (let* ((i i64 0) (s i64 0)) (while (< i 8) (alloca-fixed buf (array u8 16384) (ptr-put-u8! buf 3 (bit-and i 255)) (set! s (+ s (ptr-load-u8 buf 3)))) (set! i (+ i 1))) (return s)))\n"
+         "(def loop_shadow () -> i64 (let* ((i i64 0) (s i64 0)) (while (< i 8) (alloca-fixed i (array u8 16) (ptr-put-u8! i 1 3) (set! s (+ s (ptr-load-u8 i 1)))) (set! i (+ i 1))) (return s)))\n"
+         "(def- fill ((p (ptr u8 mut) :borrowed)) -> i64 (ptr-put-u8! p 2 9) (return 11))\n(def- half ((x f64)) -> f64 (return (f64* x 0.5)))\n(def- note ((x i64)) -> i64 (return x))\n"
+         "(def two_shapes ((g (c-fn ((p (ptr u8 mut) :borrowed)) -> i64)) (k (c-fn ((x f64)) -> f64))) -> i64 (let* ((z f64 (call-fn-ptr k 8.0)) (r i64 0)) (progn (local-buf b 16) (slice-sub s b 0 8) (set! r (call-fn-ptr g s)) (set! r (+ r (at b 2)))) (return (+ r (f64->i64 z)))))\n"
+         "(const-cstr msg \"abcdef\")\n(const-bytes raw \"xyz\")\n(const-table tb (array u32 3) (5 7 9))\n"
+         "(extern-c c10 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (p (ptr u8)) (n i64) (q (ptr u8)) (w (ptr u32))) -> i64 \"host_c10\")\n"
+         "(def const_words ((k i64)) -> i64 (alloca-fixed buf (array i64 4) (ptr-put-i64! buf 0 k) (let ((r i64 (c10 1 2 3 4 5 6 msg k raw tb)) (r2 i64 (c10 0 0 0 0 0 0 raw 0 msg tb))) (return (+ (* r 100000) (+ r2 (ptr-load-i64 buf 0)))))))\n"
+         ;; `msg` goes in the 9th integer argument, a stack word below `buf` in the same realigned frame.
+         "(extern-c c9 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64) (k i64) (p (ptr u8))) -> i64 \"host_c9\")\n"
+         "(def aligned_const ((k i64)) -> i64 (alloca-fixed buf (array i64 8) :align 64 (ptr-put-i64! buf (bit-and k 7) 41) (let ((r i64 (c9 1 2 3 4 5 6 7 8 msg))) (return (+ r (ptr-load-i64 buf (bit-and k 7)))))))\n"
+         "(def big_frame ((x i64)) -> i64 " (fr-big-body 64 (lambda ((e str)) -> str e)) ")\n"
+         "(def fr_entry () -> i64\n"
+         "  (if (!= (packed_value) 42) (return (linux-syscall @x 1)))\n  (if (!= (packed_mix 1000) 2315) (return (linux-syscall @x 2)))\n"
+         "  (if (!= (variadic 7 3.0) 100701074) (return (linux-syscall @x 3)))\n  (if (!= (table_mix 1 10) 5012) (return (linux-syscall @x 4)))\n"
+         "  (if (!= (spilled_slot 2 20) 2751) (return (linux-syscall @x 5)))\n  (if (!= (loop_alloca) 28) (return (linux-syscall @x 6)))\n"
+         "  (if (!= (loop_shadow) 24) (return (linux-syscall @x 7)))\n  (if (!= (two_shapes (leaf-addr fill) (leaf-addr half)) 24) (return (linux-syscall @x 8)))\n  (if (!= (big_frame 0) 378) (return (linux-syscall @x 9)))\n"
+         "  (if (!= (const_words 2) 1010312107) (return (linux-syscall @x 10)))\n  (if (!= (aligned_const 13) 174) (return (linux-syscall @x 11)))\n"
+         "  (return (linux-syscall @x 0)))\n")
+    "@x" (str exit-nr)))
+
+;; Local leaves are called with `call-leaf`.
+(def- fr-calls ((src str) (names (list str))) -> str
+  (if (null names) src (fr-calls (s/replace-all src (cat "(!= (" (car names)) (cat "(!= (call-leaf " (car names))) (cdr names))))
+
+;; Compile `nm.aln` in `dir` to `nm.o`.
+(def- fr-build ((dir str) (nm str) (tgt str) (opt str) (flags (list str))) (!fs-ro !exec)
+  (sys-exec (append (list (fr-alien) "--alien-s" "--file" (cat dir "/" nm ".aln") "--target" tgt opt "--out-obj" (cat dir "/" nm ".o") "--allow-extern-c" "--allow-fp-simd" "--verify-ir") flags) ""))
+
+;; Build caller and callee objects with `--verify-ir`, link them and require exit status 0.
+(def- fr-live-loop ((dir str) (tgt str) (link str) (run (list str)) (opts (list str))) -> bool (!io !fs-ro !exec)
+  (if (null opts) t
+    (let* ((exe (cat dir "/live")) (o (car opts))
+           (a (fr-build dir (cat "caller-" tgt) tgt o '("--allow-syscall"))) (b (fr-build dir "callee" tgt o nil))
+           (l (if (and (fx= (at a 0) 0) (fx= (at b 0) 0)) (sys-exec (list link "-e" "fr_entry" "-o" exe (cat dir "/caller-" tgt ".o") (cat dir "/callee.o")) "") (vec 1 "" (cat (at a 1) (at a 2) (at b 1) (at b 2)))))
+           (r (if (fx= (at l 0) 0) (sys-exec (append run (list exe)) "") l)))
+      (if (fx= (at r 0) 0)
+        (progn (fr-pass (cat "live " tgt " " o)) (fr-live-loop dir tgt link run (cdr opts)))
+        (error (cat "[FAIL] live " tgt " " o " rc=" (str (at r 0)) ": " (at r 1) (at r 2)))))))
+
+(def- fr-live ((dir str)) -> bool (!io !fs !exec)
+  (let* ((lld (sh/which "ld.lld")) (qemu (sh/find-qemu-aarch64)) (m (sys-exec '("uname" "-m") "")) (host (if (fx= (at m 0) 0) (s/trim (at m 1)) ""))
+         (names '("packed_value" "packed_mix" "variadic" "table_mix" "spilled_slot" "loop_alloca" "loop_shadow" "two_shapes" "big_frame" "const_words" "aligned_const")) (opts '("-O1" "-O2" "-Os")))
+    (write-file (cat dir "/callee.aln") (fr-live-callee))
+    (write-file (cat dir "/caller-x86-64-linux.aln") (fr-calls (fr-live-src 60) names))
+    (write-file (cat dir "/caller-aarch64-linux.aln") (fr-calls (fr-live-src 93) names))
+    (if (not (stringp lld)) (fr-skip "ld.lld not found; live runs")
+      (progn
+        (if (equal host "x86_64") (fr-live-loop dir "x86-64-linux" lld nil opts) (fr-skip "x86-64 host; live x86-64 runs"))
+        (cond ((equal host "aarch64") (fr-live-loop dir "aarch64-linux" lld nil opts))
+              ((stringp qemu) (fr-live-loop dir "aarch64-linux" lld (list qemu) opts))
+              (t (fr-skip "qemu-aarch64 not found; live AArch64 runs")))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-s-ffi-rules"
+    (lambda ((dir str))
+      (fr-accept-loop dir (fr-accept-rows))
+      (write-file (cat dir "/m.als") (cat (read-file "ext/touch/core/am_layouts.als") (read-file "ext/touch/core/am_codec_leaf_s.als")))
+      (fr-shipped-loop dir '("x86-64-linux" "aarch64-linux") '("-O1" "-O2" "-Os"))
+      (fr-reject-loop dir (fr-reject-rows))
+      (fr-static-label-loop dir (fr-all-targets) '("xsd_gb" "xba_df64_0" "xjtb_0" "xdbg_f"))
+      (fr-live dir)
+      (print "ALL alien_s_ffi_rules_test CHECKS PASSED")
+      0)))

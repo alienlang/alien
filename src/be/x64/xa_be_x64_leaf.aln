@@ -1683,8 +1683,25 @@
              (if (fx< start 0) idx start) (fx+ idx 1) (cons (list j idx (nth 1 ins)) acc))))
         (t (xa-be-x64-t2-scan-entry (cdr xs) (fx+ idx 1) start end acc))))))
 
-;; Scan x86-64 MIR `ninsts` for Tier-2 call sites: `(call-idx callee (j store-idx) ...)` strictly within `[0, ob)`.
-(def- xa-be-x64-t2-scan-calls (xs idx ob cur-stores acc)
+;; Set of C symbols that the `call.ext.raw` instructions of blocks `[b, nb)` name, spelled as in the dump (`csym@k` for an extra
+;; `:variadic` declaration). Their stack arguments are not Tier-2 slots.
+(def xa-be-t2-ext-syms (blks b nb acc)
+  (if (fx>= b nb) acc
+    (let ((insts (xa-air-blk-insts (vec-ref blks b))))
+      (xa-be-t2-ext-syms blks (fx+ b 1) nb (xa-be-t2-ext-syms-i insts 0 (vec-len insts) acc)))))
+
+(def- xa-be-t2-ext-syms-i (insts i n acc)
+  (if (fx>= i n) acc
+    (let* ((ins (vec-ref insts i)) (args (xa-air-inst-args ins)))
+      (xa-be-t2-ext-syms-i insts (fx+ i 1) n
+        (if (and (equal (str (xa-air-inst-op ins)) "call.ext.raw") (pairp args) (not (eq (xa-air-v-op-tag (car args)) 'var)))
+          (let ((ops (xa-fs-extc-call-ops (xa-air-v-callee-name args) (xa-air-inst-attrs ins))))
+            (put acc (nth 1 (car (xa-fs-extc-name-forms (list (cons 9 ops)) t nil))) t))
+          acc)))))
+
+;; Scan x86-64 MIR `ninsts` for Tier-2 call sites: `(call-idx callee (j store-idx) ...)` strictly within `[0, ob)`, C calls
+;; (`ext`) aside.
+(def- xa-be-x64-t2-scan-calls (xs idx ob ext cur-stores acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
@@ -1692,15 +1709,15 @@
         ((and (or (fx= op 3) (fx= op 96) (fx= op 142)) (pairp (cdr (cdr ins)))
               (fx= (nth 1 ins) 4) (fx>= (nth 2 ins) 0) (fx< (nth 2 ins) ob) (fx= (fxmod (nth 2 ins) 8) 0))
          (let ((j (fx/ (nth 2 ins) 8)))
-           (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) ob (cons (cons j idx) cur-stores) acc)))
+           (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) ob ext (cons (cons j idx) cur-stores) acc)))
         ((and (fx= op 9) (pairp (cdr ins)))
-         (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) ob nil
-           (if (null cur-stores) acc (cons (list idx (str (nth 1 ins)) (reverse cur-stores)) acc))))
+         (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) ob ext nil
+           (if (or (null cur-stores) (has ext (str (nth 1 ins)))) acc (cons (list idx (str (nth 1 ins)) (reverse cur-stores)) acc))))
         ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 18) (fx= op 19) (fx= op 20)
              (fx= op 21) (fx= op 59) (fx= op 60)
              (and (or (fx= op 1) (fx= op 11) (fx= op 12)) (pairp (cdr ins)) (equal (nth 1 ins) 4)))
-         (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) ob nil acc))
-        (t (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) ob cur-stores acc))))))
+         (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) ob ext nil acc))
+        (t (xa-be-x64-t2-scan-calls (cdr xs) (fx+ idx 1) ob ext cur-stores acc))))))
 
 ;; Build map `j -> param-name` for incoming Tier-2 slots of `afn` under layout `lay`.
 (def- xa-be-t2-in-vid-map (params lay pos acc)
@@ -1817,10 +1834,10 @@
 ;; Text of the evidence element of one x86-64 `-v2` dump entry for AIR function `afn`, MIR `ninsts`, target `tgt`,
 ;; and optional `xcmdata` for exact rodata constant pool resolution.
 (def xa-be-x64-tier2-dump-ev-tgt-data (afn ninsts tgt xcmdata)
-  (let* ((ob (xa-be-x64-tier2-out-bytes-tgt afn tgt))
+  (let* ((ob (xa-be-x64-tier2-out-bytes-tgt afn tgt)) (blks (xa-air-fn-blocks afn))
          (m-in (xa-air-int-tier2-count (xa-air-int-fn-layout afn tgt)))
          (ec (if (fx> m-in 0) (xa-be-x64-t2-scan-entry ninsts 0 -1 0 nil) (list 0 0 nil)))
-         (cs (if (fx> ob 0) (xa-be-x64-t2-scan-calls ninsts 0 ob nil nil) nil))
+         (cs (if (fx> ob 0) (xa-be-x64-t2-scan-calls ninsts 0 ob (xa-be-t2-ext-syms blks 0 (vec-len blks) (map)) nil nil) nil))
          (afn-sec (cat "(air-fn " (cat (xa-ir-sexp-esc (xa-air-fn-name afn)) ") ")))
          (ro-sec (if (fx> ob 0) (xa-be-x64-t2-fmt-rodata ninsts xcmdata) "")))
     (bytes-concat (list " (ev 1 " afn-sec (xa-be-t2-fmt-section afn tgt ob ec cs) ro-sec ")"))))

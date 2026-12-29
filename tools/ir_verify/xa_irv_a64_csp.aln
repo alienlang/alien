@@ -50,7 +50,7 @@
     ((equal (xav-a64-csp-head (car secs)) "csp-v1")
      (if (null found) (xav-a64-csp-find-sec (cdr secs) (car secs)) "duplicate (csp-v1 ...) evidence section"))
     ((let ((h (xav-a64-csp-head (car secs))))
-       (or (equal h "tier2-v1") (equal h "air-fn") (equal h "rodata")))
+       (or (equal h "tier2-v1") (equal h "air-fn") (equal h "rodata") (equal h "ext-cb-ret") (equal h "ext-cb-sig")))
      (xav-a64-csp-find-sec (cdr secs) found))
     (t (cat "unknown evidence section: " (xav-a64-csp-head (car secs))))))
 
@@ -251,7 +251,7 @@
 ;; is cleared first (`xav-a64-csp-xb-drop-mask`); moves, `add`/`sub` immediates (`i12` shifted
 ;; by 12), and register adds of a known `movz` constant (`kb`) keep exact offsets when `d` is
 ;; written; any other non-call write of an x29-derived source marks written `d` unknown.
-(def- xav-a64-csp-xb-step ((ins list) (xb any) (kb any)) -> any
+(def xav-a64-csp-xb-step ((ins list) (xb any) (kb any)) -> any
   (let* ((op (car ins))
          (wm (xav-a64-gpr-write-mask ins))
          (d (xav-i1 ins))
@@ -284,7 +284,7 @@
 
 ;; x29 offset of address register `r` under `xb`: 0 for x29 itself, the recorded offset, `unk` for an x29-derived
 ;; register of unknown offset, else nil.
-(def- xav-a64-csp-fb ((r any) (xb any)) -> any
+(def xav-a64-csp-fb ((r any) (xb any)) -> any
   (cond
     ((equal r 29) 0)
     ((not (fixnump r)) nil)
@@ -301,7 +301,7 @@
   (reverse (xav-list-fold (lambda ((acc list) e) -> list (if (fx= (fxand wm (xav-bit (car e))) 0) (cons e acc) acc)) nil xb)))
 
 ;; Constant registers `kb` (`(reg . value)`) after `ins`: `movz` defines, `movk` updates, any other write drops.
-(def- xav-a64-csp-kb-step ((ins list) (kb any)) -> any
+(def xav-a64-csp-kb-step ((ins list) (kb any)) -> any
   (let* ((op (car ins))
          (d (xav-i1 ins))
          (wm (xav-a64-gpr-write-mask ins))
@@ -1598,6 +1598,7 @@
          (hi (fx+ o (cdr (cdr sp))))
          (op (car ins))
          (fr (cons 'i (fx+ (fx* j 64) 62)))
+         (raw (and (fx>= (vec-len cx) 12) (not (null (at cx 11))) (fx< (fxand lo -8) 0)))
          (ws (case op
                ((stur-x str-x) (list (cons lo (xav-a64-csp-gtok st (xav-i1 ins) nil))))
                ((stur-d str-d) (list (cons lo (xav-a64-csp-ftok (at st (fx+ 32 (xav-i1 ins)))))))
@@ -1608,10 +1609,17 @@
                (stp-q-off (let ((q1 (xav-a64-csp-qtok (at st (fx+ 32 (xav-i1 ins))) fr (at cx 2) (at cx 6)))
                                 (q2 (xav-a64-csp-qtok (at st (fx+ 32 (xav-i2 ins))) fr (at cx 2) (at cx 6))))
                             (list (cons lo q1) (cons (fx+ lo 8) q1) (cons (fx+ lo 16) q2) (cons (fx+ lo 24) q2))))
-               (else (let* ((alw (fxand lo -8)) (fm (at st 64)) (sp (and (fx>= (vec-len cx) 12) (not (null (at cx 11))))))
-                       (if (and sp (fx< alw 0) (fx<= hi (fx+ alw 8)) (or (not (eq (get-or fm alw (at st 65)) 'undef)) (xav-a64-csp-zinit-hit-p fm alw (fx+ alw 8))))
-                         (list (cons alw fr)) (xav-a64-csp-fresh-words lo hi fr)))))))
-    (put st 64 (xav-a64-csp-fm-store (at st 64) lo hi ws))))
+               (else (if raw nil (xav-a64-csp-fresh-words lo hi fr)))))
+         ;; A sub-word or misaligned store of a raw leaf keeps each word it meets initialized, with an unknown value.
+         (ws1 (if (and raw (or (null ws) (not (fx= (fxand lo 7) 0)))) (xav-a64-csp-part-words (at st 64) (at st 65) (fxand lo -8) lo hi fr ws) ws)))
+    (put st 64 (xav-a64-csp-fm-store (at st 64) lo hi ws1))))
+
+;; `acc` with a fresh token for every aligned word from `w` that a store of [lo, hi) covers whole, or that was initialized before.
+(def- xav-a64-csp-part-words ((fm map) defv (w i64) (lo i64) (hi i64) fr (acc list)) -> list
+  (if (fx>= w hi) acc
+    (xav-a64-csp-part-words fm defv (fx+ w 8) lo hi fr
+      (if (or (and (fx>= w lo) (fx<= (fx+ w 8) hi)) (not (eq (get-or fm w defv) 'undef)) (xav-a64-csp-zinit-hit-p fm w (fx+ w 8)))
+        (cons (cons w fr) acc) acc))))
 
 ;; Fresh tokens for the aligned words of a partial store of [lo, hi) that lie fully inside it (none for a sub-word).
 (def- xav-a64-csp-fresh-words ((lo i64) (hi i64) fr) -> list
@@ -2963,18 +2971,8 @@
           om0))
       om0)))
 
-;; Refine `st` on `bcond cc` (`taken-p`: branch taken vs fallthrough) using pending `om[640]` (`ridx < len(rv)*8` or `< len(rv)`).
-(def xav-a64-gc-fxv-bcond ((st vec) (cc str) (taken-p bool)) -> vec
-  (let ((om (at st 15)))
-    (if (not (has om 640))
-      st
-      (let* ((p (get om 640)) (sc8 (not (fx= (fxand p 1024) 0))) (ri (fxand (fxshr p 5) 31)) (rv (fxand p 31))
-             (om0 (del om 640))
-             (ok (if taken-p
-                   (or (equal cc "cc") (equal cc "lo") (equal cc "b"))
-                   (or (equal cc "cs") (equal cc "hs") (equal cc "ae")))))
-        (put st 15 (if (and ok (fx= (get-or om0 (fx+ 600 rv) 0) 1)) (put om0 (fx+ 600 ri) (fx+ (if sc8 82 50) rv)) om0))))))
-;; Evaluate AArch64 condition code `cc` against 4-bit NZCV flags (`N=8, Z=4, C=2, V=1`): 1=true, 0=false, -1=unknown.
+;; Evaluate AArch64 condition `cc` (every code and alias `xav-a64-cc-p` accepts) against 4-bit NZCV flags (`N=8, Z=4, C=2,
+;; V=1`): 1=true, 0=false, -1=unknown.
 (def xav-a64-nzcv-cc-eval ((cc str) (nzcv i64)) -> i64
   (let* ((n (not (fx= (fxand nzcv 8) 0))) (z (not (fx= (fxand nzcv 4) 0)))
          (c (not (fx= (fxand nzcv 2) 0))) (v (not (fx= (fxand nzcv 1) 0)))
@@ -2984,16 +2982,17 @@
       ((equal cc "ne") (if z 0 1))
       ((or (equal cc "cs") (equal cc "hs") (equal cc "ae")) (if c 1 0))
       ((or (equal cc "cc") (equal cc "lo") (equal cc "b")) (if c 0 1))
-      ((equal cc "mi") (if n 1 0))
-      ((equal cc "pl") (if n 0 1))
-      ((equal cc "vs") (if v 1 0))
-      ((equal cc "vc") (if v 0 1))
+      ((or (equal cc "mi") (equal cc "s")) (if n 1 0))
+      ((or (equal cc "pl") (equal cc "ns")) (if n 0 1))
+      ((or (equal cc "vs") (equal cc "o")) (if v 1 0))
+      ((or (equal cc "vc") (equal cc "no")) (if v 0 1))
       ((or (equal cc "hi") (equal cc "a")) (if (and c (not z)) 1 0))
       ((or (equal cc "ls") (equal cc "be")) (if (or (not c) z) 1 0))
       ((equal cc "ge") (if nv 1 0))
       ((or (equal cc "lt") (equal cc "l")) (if nv 0 1))
       ((or (equal cc "gt") (equal cc "g")) (if (and (not z) nv) 1 0))
       ((equal cc "le") (if (or z (not nv)) 1 0))
+      ((or (equal cc "al") (equal cc "nv")) 1)
       (t -1))))
 
 ;;; ---- Machine CFG and the token fixpoint ----

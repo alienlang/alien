@@ -560,7 +560,6 @@
     ((or (fx>= r lim) (fx= m 0)) -1)
     ((and (not (fx= (fxand m (xav-bit r)) 0)) (eq (at st (fx+ base r)) 'clob)) r)
     (t (xav-a64-csp-first-clob st m (fx+ r 1) lim base))))
-
 ;; Diagnostic when a size-compact raw-word store receives anything but a proven tagged value in one of its leading
 ;; lanes, or nil, at a call and at a tail branch alike. The trailing word stays unchecked here on purpose. AIR-free
 ;; dumps have no tokens, so the GC and frame checkers own those.
@@ -585,15 +584,16 @@
          (ls (if (pairp ss) nil (xav-a64-csp-load-span ins)))
          (lt (if (pairp ls) (xav-a64-csp-gtok st (car ls) t) nil))
          (lw (if (and (pairp lt) (eq (car lt) 'f)) (fx+ (cdr lt) (car (cdr ls))) nil))
-         (pro (at (at k 1) j)))
+         (pro (at (at k 1) j))
+         (raw-al-ok (and (fx= nn 0) (null (at k 3)) (fx>= (vec-len k) 9) (not (null (at k 8))))))
     (or (xav-a64-csp-raw-word-err st ins j k)
         (xav-a64-csp-clob-read-err st ins j (not (null (at k 3))) (at k 2))
-        (xav-a64-csp-dyn-addr-err st ins j (and (fx= nn 0) (null (at k 3)) (fx>= (vec-len k) 9) (not (null (at k 8)))))
+        (xav-a64-csp-dyn-addr-err st ins j raw-al-ok)
         (xav-a64-csp-pp-err st ins j nn)
         (cond
-          ((and (eq bt 'fpu) (not (xav-a64-csp-far-x16-save-p (at k 2) j)))
+          ((and (eq bt 'fpu) (not raw-al-ok) (not (xav-a64-csp-far-x16-save-p (at k 2) j)))
            (cat "@" (str j) ": store through an x29-derived register of unknown offset"))
-          ((and (eq lt 'fpu) (not (xav-a64-csp-far-x16-reload-p (at k 2) j)))
+          ((and (eq lt 'fpu) (not raw-al-ok) (not (xav-a64-csp-far-x16-reload-p (at k 2) j)))
            (cat "@" (str j) ": load through an x29-derived register of unknown offset"))
           ((eq lt 'tcu)
            (cat "@" (str j) ": load through a thread-context register of unknown offset"))
@@ -603,7 +603,8 @@
                 (let* ((fm (at st 64)) (defv (at st 65)) (nw (cdr (cdr ls))) (hi (fx+ lw nw))
                        (sp (and (fx>= (vec-len k) 9) (not (null (at k 8))))))
                   (and (not (and sp (fx> nw 0) (xav-a64-csp-zinit-hit-p fm lw hi)))
-                       (if (fx= (fxand lw 7) 0)
+                       ;; A misaligned key names the 8 bytes of one store, which cover a load inside them exactly.
+                       (if (or (fx= (fxand lw 7) 0) (and sp (fx<= nw 8) (not (eq (get-or fm lw 'undef) 'undef))))
                          (eq (get-or fm lw defv) 'undef)
                          (xav-a64-csp-load-undef-p fm defv (xav-align-down-8 lw) hi)))))
            (cat "@" (str j) ": load of " (if (xav-a64-csp-in-fp-p lw nn) "a GC" "a raw") " frame slot [x29 - " (str (fx- 0 lw))
@@ -691,7 +692,7 @@
     (xav-list-fold (lambda ((acc list) e) -> list (if (xav-a64-csp-cs-reg-p (nth 0 e)) (cons e acc) acc)) nil raw)))
 
 ;; First index of the run containing `k` (just after the previous site cut).
-(def- xav-a64-csp-run-start ((v vec) (k i64)) -> i64
+(def xav-a64-csp-run-start ((v vec) (k i64)) -> i64
   (if (or (fx< k 0) (xav-a64-csp-site-cut-p (at v k))) (fx+ k 1) (xav-a64-csp-run-start v (fx- k 1))))
 
 ;; True when the span `s` (`(lo . hi)` or `(lo . w)` when `w-p`) overlaps the word `[off, off + 8)`.
@@ -699,7 +700,7 @@
   (and (pairp s) (fx< (car s) (fx+ off 8)) (fx> (if w-p (fx+ (car s) (cdr s)) (cdr s)) off)))
 
 ;; Index of the last store to the word `off` in v[s, j], or -1 (scanning back from `j`).
-(def- xav-a64-csp-last-store ((sp vec) (j i64) (s i64) (off i64)) -> i64
+(def xav-a64-csp-last-store ((sp vec) (j i64) (s i64) (off i64)) -> i64
   (cond ((fx< j s) -1) ((xav-a64-csp-span-hits-p (at (at sp 0) j) off nil) j) (t (xav-a64-csp-last-store sp (fx- j 1) s off))))
 
 ;; True when no load in v(i, k) reads the word `off`.
@@ -737,7 +738,7 @@
 ;; Reload index of save entry `e` = `(rg off)` of the `bl` at `k` (run start `s`), or -1 when it is no save/reload pair:
 ;; the word's last store before the call is the save of `rg` and no load reads it before the call, and the first access
 ;; after the call is the reload of `rg`.
-(def- xav-a64-csp-save-reload ((v vec) (sp vec) (k i64) (s i64) (e list)) -> i64
+(def xav-a64-csp-save-reload ((v vec) (sp vec) (k i64) (s i64) (e list)) -> i64
   (let* ((off (nth 1 e))
          (si (xav-a64-csp-last-store sp (fx- k 1) s off))
          (ri (if (and (fx>= si 0) (not (null (member e (xav-a64-csp-acc-ents v sp si nil))))
@@ -878,6 +879,7 @@
                (or (not (null cl0)) (xav-a64-csp-cold-capable-p (nth 1 (get-or cm i (list i '(none) 1))))))
           (cat "@" (str i) ": GC slot saved and reloaded around the call without a nil scrub: " (str (cdr rr))))
          ((and (null rec) (null cl0)) (xav-a64-csp-sites-loop v sp (fx+ i 1) n nn sm k cm skip s-mode-p))
+         ((and (null cl0) (xav-a64-csp-outparam-only-p v sp i rec)) (xav-a64-csp-sites-loop v sp (fx+ i 1) n nn sm k cm skip s-mode-p))
          ((null cl0) (cat "@" (str i) ": bl saves and reloads caller-saved registers but has no site record"))
          ((fx= (cdr (xav-a64-csp-origin v i n)) 0) (cat "@" (str i) ": site record on a noreturn trap call"))
          ((not (xav-a64-csp-set-eq-p cl rec))
@@ -1242,7 +1244,6 @@
               m2)))
         m (at b 3)))
     (map) (at af 1)))
-
 ;; Names token `x` holds on every path: its value names, or for a `csel` the names both arms share (never either
 ;; arm alone, since the condition may pick the other one).
 (def- xav-a64-csp-held-tok-names (x) -> list

@@ -1038,15 +1038,16 @@
          (ldone-r (xa-be-x64-new-lbl ".Ls64dn_" (cdr lfail-r))) (ldone (car ldone-r))
          (s0 (xa-be-x64-emit-seq (list (list 18 1) (list 18 t0) (list 18 t1) (list 18 t2)) (cdr ldone-r)))
          (s0b (if save-rax (xa-be-x64-emit (list 18 0) s0) s0))
+         (fr1 (xa-be-x64-p3-fr-lowered fr (if save-rax 40 32)))
          ;; Save op-val->tmp1 and op-old->tmp3 BEFORE emit-addr-add (which may use tmp2!)
-         (s1 (xa-be-x64-emit (list 3 5 tmp1 11) (xa-be-x64-load-op-gpr op-val 11 loc-map vmap fr nil data-map s0b)))
+         (s1 (xa-be-x64-emit (list 3 5 tmp1 11) (xa-be-x64-load-op-gpr op-val 11 loc-map vmap fr1 nil data-map s0b)))
          (s1b (if is-cas
-                (xa-be-x64-emit (list 3 5 tmp3 11) (xa-be-x64-load-op-gpr op-old 11 loc-map vmap fr nil data-map s1))
+                (xa-be-x64-emit (list 3 5 tmp3 11) (xa-be-x64-load-op-gpr op-old 11 loc-map vmap fr1 nil data-map s1))
                 s1))
          (s2 (xa-be-x64-emit-seq
                (list (list 1 1 11) (list 31 1 7) (list 34 1 3) (list 1 t0 11) (list 31 t0 -8)
                      (list 4 11 mask) (list 57 11) (list 62 11) (list 3 5 tmp0 11) (list 2 t1 5 tmp1))
-               (xa-be-x64-emit-addr-add 11 op-base op-off loc-map vmap fr data-map s1b)))
+               (xa-be-x64-emit-addr-add 11 op-base op-off loc-map vmap fr1 data-map s1b)))
          (s2b (xa-be-x64-s64-mask mty t1 0 s2))
          (s3 (if is-cas (xa-be-x64-s64-mask mty t2 0 (xa-be-x64-emit (list 2 t2 5 tmp3) s2b)) s2b))
          ;; Enter CAS loop with rax = [t0]; extract shifted+masked old lane into tmp2
@@ -1405,7 +1406,7 @@
 (def- xa-be-x64-f16-widen (vec-p dst a hi air-fn lm vm fr dm st)
   (let* ((dx (xa-be-x64-op-xmm-id dst)) (r (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp fr nil)))
          (saved (if (and (fx< dx 0) (not (xa-be-x64-xmm-free-p fr r))) (list r) nil))
-         (nb (if (xa-be-x64-fr-has-simd fr) 32 16))
+         (nb (if (xa-be-x64-fr-has-simd fr) 32 16)) (fr1 (if saved (xa-be-x64-p3-fr-lowered fr nb) fr))
          (s (if saved (->> st (xa-be-x64-emit (list 12 4 nb)) (xa-be-x64-fpx-save saved 0 t fr)) st))
          (v (if vec-p (xa-be-x64-load-op-xmm a r lm vm fr dm s)
               (let* ((u16-p (xa-be-x64-u16-val-p a air-fn))
@@ -1413,8 +1414,8 @@
                            (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 a) lm vm fr)) -1)))
                 (cond
                   ((fx>= ag 0) (xa-be-x64-emit (list 79 r ag) s))
-                  (u16-p (xa-be-x64-emit (list 79 r 11) (xa-be-x64-load-op-gpr a 11 lm vm fr nil dm s)))
-                  (t (->> s (xa-be-x64-load-op-gpr a 11 lm vm fr nil dm)
+                  (u16-p (xa-be-x64-emit (list 79 r 11) (xa-be-x64-load-op-gpr a 11 lm vm fr1 nil dm s)))
+                  (t (->> s (xa-be-x64-load-op-gpr a 11 lm vm fr1 nil dm)
                        (xa-be-x64-emit (list 31 11 65535)) (xa-be-x64-emit (list 79 r 11))))))))
          (o (->> (if hi (xa-be-x64-emit (list 155 r r 238) v) v)
               (xa-be-x64-emit (list 225 r r)) (xa-be-x64-store-xmm dst r fr))))
@@ -1534,9 +1535,10 @@
          (tmp1 (xa-be-x64-fr-tmp1 fr))
          (s0 (if (fx< dg 0) (xa-be-x64-emit (list 3 5 tmp1 t0) st) st))
          (s1 (->> s0
-               (xa-be-x64-emit (list 98 5 tmp0 tx))
+               (xa-be-x64-emit-xmm-tmp-save-op fr 98 tmp0 tx)
                (xa-be-x64-load-op-xmm src-op tx loc-map vmap fr data-map)
-               (xa-be-x64-emit-seq (list (list direct-opc t0 tx) (list 97 tx 5 tmp0)))))
+               (xa-be-x64-emit (list direct-opc t0 tx))
+               (xa-be-x64-emit-xmm-tmp-rest-op fr 97 tx tmp0)))
          (s2 (cond
                ((not (fx= direct-opc 84)) s1)
                ((fx= eb 1)
@@ -1624,17 +1626,22 @@
     (cond
       (is-fl
        (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))
-              (t2 (xa-be-x64-pick-xmm-temp fr (list tx)))
-              (s0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save fr 5 tmp1 tx st) st))
-              (s1 (->> s0
-                    (xa-be-x64-emit-xmm-tmp-save fr 5 tmp2 t2)
+              (free15 (xa-be-x64-xmm-free-p fr 15))
+              (used (xa-be-x64-fr-used-xmms fr))
+              (t2 (if free15
+                    (xa-be-x64-sdot-pick '(15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0) (list tx) used)
+                    (xa-be-x64-pick-xmm-temp fr (list tx))))
+              (save-tx (and (fx< dx 0) (not (and free15 (or (fx= tx 15) (fx= (fxand used (fxshl 1 tx)) 0))))))
+              (save-t2 (not (and free15 (or (fx= t2 15) (fx= (fxand used (fxshl 1 t2)) 0)))))
+              (s0 (if save-tx (xa-be-x64-emit-xmm-tmp-save fr 5 tmp1 tx st) st))
+              (s1 (->> (if save-t2 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp2 t2 s0) s0)
                     (xa-be-x64-load-op-xmm src-op tx loc-map vmap fr data-map)
                     (xa-be-x64-emit (list 98 5 tmp0 tx))))
               (s2 (if (equal ety "f32") (xa-be-x64-emit (list 116 tx tx) s1) s1))
               (s3 (xa-be-x64-simd-red-float-loop rop ety 1 lanes eb tmp0 tx t2 s2))
               (s4 (if (equal ety "f32") (xa-be-x64-emit (list 117 tx tx) s3) s3))
-              (s5 (xa-be-x64-store-xmm d0-xloc tx fr (xa-be-x64-emit-xmm-tmp-rest fr t2 5 tmp2 s4))))
-         (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp1 s5) s5)))
+              (s5 (xa-be-x64-store-xmm d0-xloc tx fr (if save-t2 (xa-be-x64-emit-xmm-tmp-rest fr t2 5 tmp2 s4) s4))))
+         (if save-tx (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp1 s5) s5)))
       ;; SSE2 register horizontal sum for `(v.reduce add (vec i32 4) src)` when `src` is in XMM and `xmm15` is free.
       ((and (equal rop "add") (equal ety "i32") (fx= lanes 4) (xa-be-x64-xmm-free-p fr 15)
             (eq (xa-air-v-op-tag src-op) 'var)

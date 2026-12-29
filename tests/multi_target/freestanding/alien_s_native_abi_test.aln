@@ -265,7 +265,7 @@ __attribute__((noreturn)) void _start(void) {
 
 ;; A struct pointer and a slice of its own field alias: a call may take both only when it can write through neither.
 (def- verify-field-aliases ((alien str) (src str) (obj str)) -> bool (!exec !io !fs)
-  (let ((need "twice with mutable access: ptr:p"))
+  (let ((need "twice with mutable access: p:p"))
     (reject alien src obj (alias-src " mut" "(q (ptr S mut)) (s (slice u8 mut))" "p v") need)
     (reject alien src obj (alias-src " mut" "(q (ptr S)) (s (slice u8 mut))" "p v") need)
     (reject alien src obj (alias-src " mut" "(q (ptr S mut)) (s (slice u8))" "p v") need)

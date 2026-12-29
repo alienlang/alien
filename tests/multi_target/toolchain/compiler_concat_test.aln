@@ -30,6 +30,10 @@
     (let ((tline (s/trim (car lines))))
       (last-line (cdr lines) (if (equal tline "") last tline)))))
 
+;; Repeat every `[SKIP]` line of a passing suite, so a missing tool stays visible.
+(def- print-skips ((lines (list str))) -> bool !io
+  (cond ((null lines) t) ((s/contains (car lines) "[SKIP]") (progn (print (car lines)) (print-skips (cdr lines)))) (t (print-skips (cdr lines)))))
+
 ;; Report parallel compiler-concat results fail-closed (exit code, [FAIL] scan, pass marker, and return value).
 (def- report-concat ((results (list cc-res)) (fails i64)) -> i64 !io
   (if (null results)
@@ -57,6 +61,7 @@
       (if (equal why "")
         (progn
           (print (cat "[PASS] " tag " (" (str ms) " ms)"))
+          (print-skips (s/split-lines combined))
           (report-concat (cdr results) fails))
         (progn
           (print (cat "[FAIL] " tag " (" why ", " (str ms) " ms)"))
@@ -128,6 +133,7 @@
                          "tests/multi_target/lib_objects/ws2_pal_test.aln"
                          "tests/multi_target/lib_objects/ws3_elf_obj_test.aln"
                          "tests/multi_target/ffi/ffi_v2_test.aln"
+                         "tests/multi_target/ffi/call_ext_stack_align_test.aln"
                          "tests/multi_target/lib_objects/obj_bundle_strbuf_r16_test.aln"
                          "tests/multi_target/platforms/win64_acr_coff_test.aln"))
              (self-err (check-precheck-self))
@@ -155,6 +161,7 @@
                                                "WS2-PAL-TEST: ALL PASS" "\"WS2-PAL-TEST: ALL PASS\"")
                                  (make-run-job root out-bin "ws3_elf_obj" "ws3-run-all" "WS-3_TESTS_OK" "0")
                                  (make-run-job root out-bin "ffi_v2" "fv2-main" "FAIL=0" "0")
+                                 (make-run-job root out-bin "call_ext_stack_align" "cesa-run-all" "CALL_EXT_STACK_ALIGN_OK" "0")
                                  (make-run-job root out-bin "obj_bundle_r16" "xa-obj-bundle-r16-test"
                                                "obj-bundle-r16 PASS" "\"obj-bundle-r16 PASS\"")
                                  (make-run-job root out-bin "win64_acr_coff" "xa-win64-acr-coff-test"

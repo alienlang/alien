@@ -821,7 +821,7 @@
       (list "x86-64 frame with Win64 roots for a Linux target" (irvr-c-x64 w64 "2" (cat s2 cx r2)) "x86-64" (cat "r15" unsaved) "--target" "x86-64-linux")
       (list "x86-64 frame with Win64 roots in a note" (irvr-c-x64 (irvr-c-air "(note tgt-win64)" c) "2" (cat s2 cx r2)) "x86-64" (cat "r15" unsaved))
       (list "x86-64 C function named as a tsan fence" (irvr-c-x64 (irvr-c-air "" "__tsan_atomic_thread_fence") "3" (cat s3 " (4 7 5) (9 \"__tsan_atomic_thread_fence\")" r3))
-            "x86-64" "C re-entry call names __tsan_atomic_thread_fence" "--strict-unpriv" "--tsan-atomics"))))
+            "x86-64" "forbidden external C call call.ext in AIR under --strict-unpriv" "--strict-unpriv" "--tsan-atomics"))))
 
 ;; Run every C re-entry root case through `--air-file` in `tmp`; true when each verdict and reason matches.
 (def- irvr-root-lane ((cases (list (list str))) (tmp str) (i i64)) -> bool (!io !fs !fs-ro !exec !try)

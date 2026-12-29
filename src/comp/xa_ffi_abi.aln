@@ -2,7 +2,7 @@
 ;;; Stage-0 compliant, pure Alien.
 
 ;; Construct a normalized extern-c declaration record: (extern-c alien-name c-sym params-typed ret-type).
-(def- xa-ffi-mk-extern (alien-name c-sym params-typed ret-type)
+(def xa-ffi-mk-extern (alien-name c-sym params-typed ret-type)
   (list 'extern-c alien-name c-sym params-typed ret-type))
 ;; Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type [on-error]).
 (def xa-ffi-mk-export (c-sym alien-fn params-typed ret-type) (list 'export-c c-sym alien-fn params-typed ret-type))

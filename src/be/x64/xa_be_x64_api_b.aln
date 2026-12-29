@@ -1805,7 +1805,7 @@
              (fmode0 (if (not (null leaf-plan)) 'force-frame 'try-frameless))
              (fr00 (xa-be-x64-fr-with-xmm-cands (xa-be-x64-fr-with-scratch (xa-be-x64-build-frame-opts air-l-fn mfn ra-res vrep-m fmode0) target) xcands))
              (al0 (xa-be-remat-spilled-allocas ra-res fr00 air-l-fn mfn vmap target
-                    (xa-be-x64-fr-alloca-base fr00) (xa-be-x64-fr-alloca-map fr00) nil))
+                    (xa-be-x64-p3-remat-base fr00) (xa-be-x64-fr-alloca-map fr00) nil))
              (ra-res (at al0 0)) (loc-map (at al0 1)) (fr0 (at al0 2))
              (wc-bid (if (or fast-ra-p (not (xa-air-opt-loop-enabled-p air-l-fn0a))
                              (and (mapp fn-lbl-map) (has fn-lbl-map 'xa-no-wc)))

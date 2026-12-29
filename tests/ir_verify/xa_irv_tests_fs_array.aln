@@ -50,6 +50,11 @@
                 (xaj-a (cat n "-weaker-check") no (xaj-ab 175 a 172)) (xaj-x (cat n "-weaker-check") no (xaj-xb 175 x 172))
                 (xaj-a2 (cat n "-other-length") no (xaj-ab 176 a 172)) (xaj-x2 (cat n "-other-length") no (xaj-xb 176 x 172)))
           acc)))))
+;; The slice length waits in the lowest frame word while external code runs, which may own that word, or in a saved register.
+(def- xaj-own () -> (list (vec any))
+  (let ((ax "(mov-rr 19 0) ") (xx "(1 3 7) ") (a2 " (cmp-i 1 176) (bcond 'lt' 2) (ldur-w 0 19 172) (ret) (lbl 2) (ret)") (x2 " (10 6 176) (5 'l' 2) (135 0 3 172) (21) (0 2) (21)") (no (xaj-oob)))
+    (list (xaj-a "own-word" no (cat "(sub-i 31 31 32) (str-x 1 31 0) " ax "(bl 'c') (ldr-x 1 31 0)" a2)) (xaj-x "own-word" no (cat "(12 4 24) (3 4 0 6) " xx "(9 'c') (2 6 4 0)" x2))
+          (xaj-a "own-register" "" (cat "(mov-rr 20 1) " ax "(bl 'c') (mov-rr 1 20)" a2)) (xaj-x "own-register" "" (cat "(1 14 6) " xx "(9 'c') (1 6 14)" x2)))))
 ;; Only one path into the join, or none, has the check, or the load that reuses the register comes before it.
 (def- xaj-lost () -> (list (vec any))
   (let ((no (xaj-oob)))
@@ -89,7 +94,7 @@
          (fs (list (funcall fn "xfn:k" '((0 "xfn:k") (4 0 1) (21))) (funcall fn "xfn:h" '((0 "xfn:h") (4 0 2) (21))) (funcall fn "xfn:g" '((0 "xfn:g") (12 4 8) (9 "xfn:k") (9 "xfn:h") (11 4 8) (21)))
                    (funcall fn "xfn:f" '((0 "xfn:f") (12 4 8) (9 "xfn:h") (11 4 8) (21)))))
          (hs (put (put (put (put (map) "xfn:k" (cons nil nil)) "xfn:h" (cons nil nil)) "xfn:g" (cons nil nil)) "xfn:f" (cons nil (list (vec 0 1 nil)))))
-         (r (xav-arr-verify-mod fs t (vec (map) (map) (map) (map) (map) nil nil (map) (map) nil) (map) nil hs))
+         (r (xav-arr-verify-mod fs t (vec (map) (map) (map) (map) (map) nil nil (map) (map) nil) (map) nil hs nil))
          (got (lambda ((nm str)) -> str (if (has (cdr r) (xas-fn-key nm)) (cat " " nm) ""))))
     (cat (car r) (funcall got "xfn:f") (funcall got "xfn:h") (funcall got "xfn:g") (funcall got "xfn:k"))))
 
@@ -221,7 +226,7 @@
         (cons nil (cat "fs-array self-test " (at c 0) " expected '" want "', got '" got "'"))))))
 ;; Run the tests above and a small sample of the fuzzer.
 (def xaj-selftest () -> (pair bool str)
-  (let* ((r (xaj-cases (append (append (xaj-kept (xaj-mids) nil) (append (append (xaj-lost) (xaj-back)) (list (xaj-deep "deep-helpers" 200 8 "") (xaj-deep "deep-helpers-past-end" 200 9 (xaj-oob))))) (append (xaj-counts) (xaj-names '("#contexts" "#depth") nil))) 0)) (g (xaj-reached)) (b (xaj-states 1 150)) (v (xaj-wides (xaj-rows))) (w (xaj-work)))
+  (let* ((r (xaj-cases (append (append (xaj-kept (xaj-mids) nil) (append (append (append (xaj-lost) (xaj-own)) (xaj-back)) (list (xaj-deep "deep-helpers" 200 8 "") (xaj-deep "deep-helpers-past-end" 200 9 (xaj-oob))))) (append (xaj-counts) (xaj-names '("#contexts" "#depth") nil))) 0)) (g (xaj-reached)) (b (xaj-states 1 150)) (v (xaj-wides (xaj-rows))) (w (xaj-work)))
     (cond
       ((not (car r)) r)
       ((not (equal g " xfn:f xfn:h")) (cons nil (cat "fs-array self-test: verifying xfn:f analyzed" g)))

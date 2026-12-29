@@ -40,9 +40,9 @@
 (def xav-a64-ldxr-p (op) -> bool
   (case op ((ldxr-x ldxr-w ldxr-h ldxr-b) t) (else nil)))
 
-;; True when AArch64 opcode `op` is a relaxed ARMv8.0 exclusive store (`stxr-{x,w,h,b}`).
+;; True when AArch64 opcode `op` is an ARMv8.0 exclusive store (`stxr-{x,w,h,b}` or `stlxr-{x,w,h,b}`).
 (def xav-a64-stxr-p (op) -> bool
-  (case op ((stxr-x stxr-w stxr-h stxr-b) t) (else nil)))
+  (case op ((stxr-x stxr-w stxr-h stxr-b stlxr-x stlxr-w stlxr-h stlxr-b) t) (else nil)))
 
 ;; True when AArch64 opcode `op` is any ordered LSE CAS (`cas`/`casa`/`casl`/`casal` x `b/h/w/x`).
 (def xav-a64-lse-cas-p (op) -> bool
@@ -61,6 +61,11 @@
 ;; True when AArch64 opcode `op` is any ordered atomic op (`ldxr`, `stxr`, or LSE CAS/RMW).
 (def xav-a64-ord-atomic-p (op) -> bool
   (or (xav-a64-ldxr-p op) (xav-a64-stxr-p op) (xav-a64-lse-cas-p op) (xav-a64-lse-rmw-p op)))
+
+;; True when AArch64 opcode `op` atomically loads a 64-bit value into a GPR: `ldar`, `ldaxr`, `ldxr`, and every 8-byte LSE CAS/RMW.
+(def xav-a64-atomic-ld-x-p (op) -> bool
+  (case op ((ldar-x ldaxr-x ldxr-x cas-x casa-x casl-x casal-x swp-x swpa-x swpl-x swpal-x ldadd-x ldadda-x ldaddl-x ldaddal-x
+             ldset-x ldseta-x ldsetl-x ldsetal-x ldclr-x ldclra-x ldclrl-x ldclral-x) t) (else nil)))
 
 ;; Byte width (1/2/4/8) of an AArch64 ordered atomic opcode `op`, or 0 if not an ordered atomic.
 (def xav-a64-ord-atomic-width (op) -> i64

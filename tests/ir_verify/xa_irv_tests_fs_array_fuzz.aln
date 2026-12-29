@@ -504,7 +504,7 @@
 (def xaz-verify ((p vec)) -> str
   (let* ((x (at p 0)) (eo (put (put (put (map) "u" (vec 16 8 t nil)) "lo" (vec 0 8 t t)) "hi" (vec 0 8 t t)))
          (core (list 'dump "d" nil nil (xaz-map0 (at p 1) nil))) (sdf (vec t nil nil (if x "x86-64-none" "aarch64-none") t nil nil nil eo (xaz-exts))))
-    (at (xav-arr-audit-mir core (at p 2) x sdf (xaz-exts) (map)) 2)))
+    (at (xav-arr-audit-mir core (at p 2) x sdf (xaz-exts) (map) nil) 2)))
 
 ;;; ---- Interpreter ----
 ;;; A word is `(value . tag)` with value in `[0, 2^64)`. A tag is nil (a plain number), terms `((object . coef) ...)` when

@@ -238,7 +238,8 @@
                                     st2a)))
                           (xa-be-a64-save-raw-pairs 'x (cdr all-x) s2))
                         (xa-be-a64-save-raw-pairs 'x all-x (xa-be-a64-e4 'stur-x 31 29 -8 st2a)))))))
-        (->> st3 (xa-be-a64-save-raw-pairs 'd (xa-be-a64-fr-saved-fpsave fr)) (xa-be-a64-emit-prof-entry fr))))))
+        (->> st3 (xa-be-a64-save-raw-pairs 'd (xa-be-a64-fr-saved-fpsave fr))
+          (xa-be-a64-p3-emit-realign fr) (xa-be-a64-emit-prof-entry fr))))))
 
 ;; Restore callee-saved GC/raw/FP registers and tear down the AArch64 frame (`mov sp, x29; ldp x29, x30`).
 (def xa-be-a64-emit-epilogue (fr st)
@@ -2717,8 +2718,9 @@
              (xa-cl3 (fx+ j 1) idx (nth 2 ins) (xa-cl3 j idx (nth 1 ins) acc)))))
         (t (xa-be-a64-t2-scan-entry (cdr xs) (fx+ idx 1) start end acc))))))
 
-;; Scan AArch64 MIR `ir-list` for Tier-2 call sites: `(bl-idx callee (j store-idx) ...)` strictly within `[0, ob)`.
-(def- xa-be-a64-t2-scan-calls (xs idx ob cur-stores acc)
+;; Scan AArch64 MIR `ir-list` for Tier-2 call sites: `(bl-idx callee (j store-idx) ...)` strictly within `[0, ob)`, C calls
+;; (`ext`) aside.
+(def- xa-be-a64-t2-scan-calls (xs idx ob ext cur-stores acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
@@ -2726,29 +2728,29 @@
         ((and (or (eq op 'str-d) (eq op 'str-x)) (pairp (cdr (cdr (cdr ins))))
               (fx= (nth 2 ins) 31) (fx>= (nth 3 ins) 0) (fx< (nth 3 ins) ob) (fx= (fxmod (nth 3 ins) 8) 0))
          (let ((j (fx/ (nth 3 ins) 8)))
-           (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob (cons (cons j idx) cur-stores) acc)))
+           (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob ext (cons (cons j idx) cur-stores) acc)))
         ((and (or (eq op 'stp-d-off) (eq op 'stp-off)) (pairp (cdr (cdr (cdr (cdr ins)))))
               (fx= (nth 3 ins) 31) (fx>= (nth 4 ins) 0) (fx< (fx* 8 (fx+ (nth 4 ins) 1)) ob))
          (let ((j (nth 4 ins)))
-           (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob
+           (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob ext
              (cons (cons (fx+ j 1) idx) (cons (cons j idx) cur-stores)) acc)))
         ((and (eq op 'bl) (pairp (cdr ins)))
-         (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob nil
-           (if (null cur-stores) acc (xa-cl3 idx (str (nth 1 ins)) (reverse cur-stores) acc))))
+         (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob ext nil
+           (if (or (null cur-stores) (has ext (str (nth 1 ins)))) acc (xa-cl3 idx (str (nth 1 ins)) (reverse cur-stores) acc))))
         ((or (case op ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
                         blr br ret brk stp-pre ldp-post) t) (else nil))
              (and (case op ((sub-i sub-i12 add-i add-i12 sub-r add-r mov-rr) t) (else nil))
                   (pairp (cdr ins)) (fx= (nth 1 ins) 31)))
-         (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob nil acc))
-        (t (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob cur-stores acc))))))
+         (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob ext nil acc))
+        (t (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) ob ext cur-stores acc))))))
 
 ;; Text of the `(air-fn ...) (tier2-v1 ...)` sections of one AArch64 dump entry for AIR function `afn` and `ir-list`.
 (def xa-be-a64-tier2-dump-ev (afn ir-list)
   (let* ((tgt (xa-air-ra-target-a64))
-         (ob (xa-be-a64-tier2-out-bytes afn))
+         (ob (xa-be-a64-tier2-out-bytes afn)) (blks (xa-air-fn-blocks afn))
          (m-in (xa-air-int-tier2-count (xa-air-int-fn-layout afn tgt)))
          (ec (if (fx> m-in 0) (xa-be-a64-t2-scan-entry ir-list 0 -1 0 nil) (list 0 0 nil)))
-         (cs (if (fx> ob 0) (xa-be-a64-t2-scan-calls ir-list 0 ob nil nil) nil))
+         (cs (if (fx> ob 0) (xa-be-a64-t2-scan-calls ir-list 0 ob (xa-be-t2-ext-syms blks 0 (vec-len blks) (map)) nil nil) nil))
          (afn-sec (cat "(air-fn " (cat (xa-ir-sexp-esc (xa-air-fn-name afn)) ") "))))
     (cat afn-sec (xa-be-t2-fmt-section afn tgt ob ec cs))))
 

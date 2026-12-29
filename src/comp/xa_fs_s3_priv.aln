@@ -1654,3 +1654,266 @@
                          (t "x64-wrmsr"))))
          (list 'isa-void kind (xa-air-rt-s-expr (nth 1 x) 'i64 env fs) (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))))
       (t (error (cat "Alien-S: wrong operand count for ISA statement " (symbol-to-string op)))))))
+
+;;; ---- ISR, unchecked-access and escape summaries of leaf parameters over the call graph ----
+
+;; Seed initial `(cons pmap slice-or-ptr-param-mask)` from leaf parameter list `ps` (`((name ty [:borrowed]) ...)`).
+(def- xa-fs-s3-pd-params (ps idx pmap smask)
+  (if (not (pairp ps))
+    (cons pmap smask)
+    (let* ((p (car ps))
+           (ok (and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p))))
+           (ty (if ok (nth 1 p) nil))
+           (sl-p (and ok (not (null (xa-air-rt-s-slice-ty-info ty)))))
+           (pt-p (and ok (pairp ty) (eq (car ty) 'ptr)))
+           (bit (fxshl 1 idx)))
+      (xa-fs-s3-pd-params (cdr ps) (fx+ idx 1)
+        (if (or sl-p pt-p) (put pmap (symbol-to-string (car p)) bit) pmap)
+        (if sl-p (fxor smask bit) smask)))))
+
+;; Shadow every bound name in a `let` binding list `bs` to `0` in `pmap` and push initializer expressions onto `stk`.
+(def- xa-fs-s3-pd-let-bs (bs outer-pm pmap stk)
+  (if (not (pairp bs))
+    (cons pmap stk)
+    (let ((b (car bs)))
+      (if (and (pairp b) (symbolp (car b)) (not (null (car b))) (pairp (cdr b)) (pairp (cdr (cdr b))))
+        (xa-fs-s3-pd-let-bs (cdr bs) outer-pm (put pmap (symbol-to-string (car b)) 0)
+          (cons (cons 'expr (cons (nth 2 b) outer-pm)) stk))
+        (xa-fs-s3-pd-let-bs (cdr bs) outer-pm pmap stk)))))
+
+;; Push `let*` sequential bindings onto `stk` (returning final `pmap . stk` with each init evaluated in preceding `pmap`).
+(def- xa-fs-s3-pd-lets-bs (bs pmap stk)
+  (if (not (pairp bs))
+    (cons pmap stk)
+    (let ((b (car bs)))
+      (if (and (pairp b) (symbolp (car b)) (not (null (car b))) (pairp (cdr b)) (pairp (cdr (cdr b))))
+        (xa-fs-s3-pd-lets-bs (cdr bs) (put pmap (symbol-to-string (car b)) 0)
+          (cons (cons 'expr (cons (nth 2 b) pmap)) stk))
+        (xa-fs-s3-pd-lets-bs (cdr bs) pmap stk)))))
+
+;; Map lookup with default `d` (Stage-0 safe: distinguishes absent keys from nil values via `has`).
+(def- xa-fs-s3-mget (m k d) (if (has m k) (get m k) d))
+
+;; Collect `call-leaf` parameter-flow edges for args `as` starting at `idx`, pushing arg expressions onto `stk`.
+(def- xa-fs-s3-pd-call-args (cnm as idx pmap pflows stk)
+  (if (not (pairp as))
+    (cons pflows stk)
+    (let* ((a (car as))
+           (pm (if (and (symbolp a) (not (null a)) (not (eq a t))) (xa-fs-s3-mget pmap (symbol-to-string a) 0) 0)))
+      (xa-fs-s3-pd-call-args cnm (cdr as) (fx+ idx 1) pmap
+        (if (fx> pm 0) (cons (vec cnm idx pm) pflows) pflows)
+        (cons (cons 'expr (cons a pmap)) stk)))))
+
+;; Push `cond` clauses `(test body...)` onto `stk` under `pmap`.
+(def- xa-fs-s3-pd-cond (cs pmap stk)
+  (if (not (pairp cs))
+    stk
+    (let ((c (car cs)))
+      (if (pairp c)
+        (xa-fs-s3-pd-cond (cdr cs) pmap
+          (cons (cons 'expr (cons (car c) pmap)) (cons (cons 'stmts (cons (cdr c) pmap)) stk)))
+        (xa-fs-s3-pd-cond (cdr cs) pmap stk)))))
+
+;; Push expression list `xs` onto `stk` under `pmap`.
+(def- xa-fs-s3-pd-exprs (xs pmap stk)
+  (if (not (pairp xs)) stk (xa-fs-s3-pd-exprs (cdr xs) pmap (cons (cons 'expr (cons (car xs) pmap)) stk))))
+
+;; True when single-binding `let`/`let*` binds a `(slice u8 [mut])` initialized by `(slice-sub src off len)`.
+(def- xa-fs-s3-pd-slice-let-p (bs)
+  (and (pairp bs) (null (cdr bs)) (xa-air-rt-s-form-p (car bs) 3)
+       (or (equal (nth 1 (car bs)) '(slice u8)) (equal (nth 1 (car bs)) '(slice u8 mut)))
+       (xa-air-rt-s-form-p (nth 2 (car bs)) 4) (eq (car (nth 2 (car bs))) 'slice-sub)))
+
+;; Parameter bitmask of slice source `src` in `pmap` (0 when not param-derived).
+(def- xa-fs-s3-pd-src-mask (src pmap)
+  (if (and (symbolp src) (not (null src)) (not (eq src t))) (xa-fs-s3-mget pmap (symbol-to-string src) 0) 0))
+
+;; Collect `call-leaf` parameter-flow edges and non-`:borrowed` `extern-leaf` bitmask for args `as`.
+(def- xa-fs-s3-pd-ext-nb (as kinds pmap m)
+  (if (or (not (pairp as)) (not (pairp kinds)))
+    m
+    (let* ((a (car as)) (k (car kinds))
+           (pm (if (and (symbolp a) (not (null a)) (not (eq a t))) (xa-fs-s3-mget pmap (symbol-to-string a) 0) 0)))
+      (xa-fs-s3-pd-ext-nb (cdr as) (cdr kinds) pmap
+        (if (and (fx> pm 0) (not (xa-fs-p3-kind-borrowed-p k))) (fxor m pm) m)))))
+
+;; Shadow every bound name in a `let-mv` binding list `bs` (`((name ty) ...)`) to `0` in `pmap`.
+(def- xa-fs-s3-pd-mv-bs (bs pmap)
+  (if (not (pairp bs))
+    pmap
+    (let ((b (car bs)))
+      (xa-fs-s3-pd-mv-bs (cdr bs)
+        (if (and (pairp b) (symbolp (car b)) (not (null (car b)))) (put pmap (symbol-to-string (car b)) 0) pmap)))))
+
+;; Return bitmask of any parameter-derived pointer/slice returned directly by `(return e)` or `(return (values a b))`.
+(def- xa-fs-s3-pd-ret-mask (e pmap)
+  (if (and (pairp e) (eq (car e) 'values) (fx= (xa-list-len e) 3))
+    (fxor (xa-fs-s3-pd-src-mask (nth 1 e) pmap) (xa-fs-s3-pd-src-mask (nth 2 e) pmap))
+    (xa-fs-s3-pd-src-mask e pmap)))
+
+;; Union of the parameter masks of the bare names in `xs`.
+(def- xa-fs-s3-pd-names-mask (xs pmap m)
+  (if (not (pairp xs)) m (xa-fs-s3-pd-names-mask (cdr xs) pmap (fxor m (xa-fs-s3-pd-src-mask (car xs) pmap)))))
+;; Union of the parameter masks of the bare initializers in `let` binding list `bs`.
+(def- xa-fs-s3-pd-inits-mask (bs pmap m)
+  (if (not (pairp bs)) m
+    (xa-fs-s3-pd-inits-mask (cdr bs) pmap
+      (if (and (pairp (car bs)) (pairp (cdr (car bs))) (pairp (cdr (cdr (car bs))))) (fxor m (xa-fs-s3-pd-src-mask (nth 2 (car bs)) pmap)) m))))
+;; Union of the parameter masks of the bare names in `cond` clauses `cs`.
+(def- xa-fs-s3-pd-clauses-mask (cs pmap m)
+  (if (not (pairp cs)) m (xa-fs-s3-pd-clauses-mask (cdr cs) pmap (xa-fs-s3-pd-names-mask (car cs) pmap m))))
+;; Parameters that form `x` (operator `op`) copies, derives a pointer from, stores, or gives to a callback, so that this scan can't
+;; follow them any further. A plain access, a comparison, and an `extern-c` call, which may not keep its arguments, add none.
+(def- xa-fs-s3-pd-keep-mask (op x pmap)
+  (cond
+    ((or (not (symbolp op)) (null op)) 0)
+    ((xa-air-rt-in-list-p op '(ptr-add ptr-cast ptr-field as-const-ptr ptr-addr-diff call-fn-ptr ptr-table-set! set! if)) (xa-fs-s3-pd-names-mask (cdr x) pmap 0))
+    ((and (or (eq op 'field-put!) (eq op 'field-at-put!)) (fx>= (xa-list-len x) 5)) (xa-fs-s3-pd-names-mask (cdr (cdr (cdr (cdr x)))) pmap 0))
+    ((and (or (eq op 'let) (eq op 'let*)) (pairp (cdr x))) (xa-fs-s3-pd-inits-mask (nth 1 x) pmap 0))
+    ((eq op 'cond) (xa-fs-s3-pd-clauses-mask (cdr x) pmap 0))
+    (t 0)))
+;; Mask of the parameters in `ps` declared `:borrowed`: their types already keep the leaf from giving them away.
+(def- xa-fs-s3-pd-bor-mask (ps idx m)
+  (if (not (pairp ps)) m (xa-fs-s3-pd-bor-mask (cdr ps) (fx+ idx 1) (if (xa-fs-p3-param-borrowed-p (car ps)) (fxor m (fxshl 1 idx)) m))))
+
+;; Tail-recursive AST worklist collecting `(vec direct-unchk-mask pflows direct-extnb-mask direct-addr-mask)` for one leaf body.
+;; `extnb` tracks direct escapes to non-`:borrowed` `extern-leaf`, `(return ...)`, and `(ptr-addr ...)`, and from bit 28 on the
+;; parameters in `xa-fs-s3-pd-keep-mask` (a leaf has at most 24 parameters).
+(def- xa-fs-s3-pd-walk (stk ftbl unchk pflows extnb addr)
+  (if (null stk)
+    (vec unchk pflows extnb addr)
+    (let* ((it (car stk)) (rest (cdr stk)) (kind (car it)) (x (car (cdr it))) (pmap (cdr (cdr it))))
+      (cond
+        ((eq kind 'stmts)
+         (if (not (pairp x))
+           (xa-fs-s3-pd-walk rest ftbl unchk pflows extnb addr)
+           (let ((hd (car x)) (tl (cdr x)))
+             (cond
+               ((and (pairp hd) (eq (car hd) 'slice-sub) (xa-air-rt-s-form-p hd 5) (symbolp (nth 1 hd)))
+                (let ((pm1 (put pmap (symbol-to-string (nth 1 hd)) (xa-fs-s3-pd-src-mask (nth 2 hd) pmap))))
+                  (xa-fs-s3-pd-walk
+                    (cons (cons 'expr (cons (nth 3 hd) pmap))
+                      (cons (cons 'expr (cons (nth 4 hd) pmap)) (cons (cons 'stmts (cons tl pm1)) rest)))
+                    ftbl unchk pflows extnb addr)))
+               ((and (pairp hd) (eq (car hd) 'field-slice) (or (xa-air-rt-s-form-p hd 5) (xa-air-rt-s-form-p hd 6)) (symbolp (nth 1 hd)))
+                (let* ((pm1 (put pmap (symbol-to-string (nth 1 hd)) (xa-fs-s3-pd-src-mask (nth 4 hd) pmap)))
+                       (s1 (cons (cons 'stmts (cons tl pm1)) rest)))
+                  (xa-fs-s3-pd-walk
+                    (if (xa-air-rt-s-form-p hd 6) (cons (cons 'expr (cons (nth 5 hd) pmap)) s1) s1)
+                    ftbl unchk pflows extnb addr)))
+               ((and (pairp hd) (or (eq (car hd) 'local-buf) (eq (car hd) 'link-range) (eq (car hd) 'field-slice))
+                     (pairp (cdr hd)) (symbolp (nth 1 hd)))
+                (xa-fs-s3-pd-walk (cons (cons 'stmts (cons tl (put pmap (symbol-to-string (nth 1 hd)) 0))) rest)
+                  ftbl unchk pflows extnb addr))
+               (t (xa-fs-s3-pd-walk (cons (cons 'stmt (cons hd pmap)) (cons (cons 'stmts (cons tl pmap)) rest))
+                    ftbl unchk pflows extnb addr))))))
+        ((not (pairp x)) (xa-fs-s3-pd-walk rest ftbl unchk pflows extnb addr))
+        (t
+         (let* ((op (car x)) (extnb (fxor extnb (fxshl (xa-fs-s3-pd-keep-mask op x pmap) 28))))
+           (cond
+             ((and (eq op 'at-unchecked) (pairp (cdr x)))
+              (xa-fs-s3-pd-walk (xa-fs-s3-pd-exprs (cdr (cdr x)) pmap rest) ftbl
+                (fxor unchk (xa-fs-s3-pd-src-mask (nth 1 x) pmap)) pflows extnb addr))
+             ((and (eq op 'slice-addr) (pairp (cdr x)))
+              (xa-fs-s3-pd-walk rest ftbl unchk pflows extnb
+                (fxor addr (xa-fs-s3-pd-src-mask (nth 1 x) pmap))))
+             ((and (eq op 'ptr-addr) (pairp (cdr x)))
+              (xa-fs-s3-pd-walk (xa-fs-s3-pd-exprs (cdr x) pmap rest) ftbl unchk pflows
+                (fxor extnb (xa-fs-s3-pd-src-mask (nth 1 x) pmap)) addr))
+             ((and (eq op 'return) (pairp (cdr x)))
+              (xa-fs-s3-pd-walk (xa-fs-s3-pd-exprs (cdr x) pmap rest) ftbl unchk pflows
+                (fxor extnb (xa-fs-s3-pd-ret-mask (nth 1 x) pmap)) addr))
+             ((and (eq op 'let-mv) (fx>= (xa-list-len x) 4))
+              (let ((pm1 (xa-fs-s3-pd-mv-bs (nth 1 x) pmap)))
+                (xa-fs-s3-pd-walk
+                  (cons (cons 'expr (cons (nth 2 x) pmap)) (cons (cons 'stmts (cons (cdr (cdr (cdr x))) pm1)) rest))
+                  ftbl unchk pflows extnb addr)))
+             ((and (eq op 'call-leaf) (pairp (cdr x)) (symbolp (nth 1 x)))
+              (let* ((cnm (symbol-to-string (nth 1 x)))
+                     (fe (xa-sb-get cnm ftbl))
+                     (is-ext (and (not (null fe)) (fx>= (xa-list-len (cdr fe)) 5) (nth 4 (cdr fe))))
+                     (extnb1 (if is-ext (xa-fs-s3-pd-ext-nb (cdr (cdr x)) (nth 2 (cdr fe)) pmap extnb) extnb))
+                     (ca (xa-fs-s3-pd-call-args cnm (cdr (cdr x)) 0 pmap pflows rest)))
+                (xa-fs-s3-pd-walk (cdr ca) ftbl unchk (if is-ext pflows (car ca)) extnb1 addr)))
+             ((and (or (eq op 'let) (eq op 'let*)) (pairp (cdr x)) (xa-fs-s3-pd-slice-let-p (nth 1 x)))
+              (let* ((b (car (nth 1 x))) (rhs (nth 2 b))
+                     (pm1 (put pmap (symbol-to-string (car b)) (xa-fs-s3-pd-src-mask (nth 1 rhs) pmap))))
+                (xa-fs-s3-pd-walk
+                  (cons (cons 'expr (cons (nth 2 rhs) pmap))
+                    (cons (cons 'expr (cons (nth 3 rhs) pmap)) (cons (cons 'stmts (cons (cdr (cdr x)) pm1)) rest)))
+                  ftbl unchk pflows extnb addr)))
+             ((and (eq op 'let) (pairp (cdr x)))
+              (let ((lb (xa-fs-s3-pd-let-bs (nth 1 x) pmap pmap rest)))
+                (xa-fs-s3-pd-walk (cons (cons 'stmts (cons (cdr (cdr x)) (car lb))) (cdr lb))
+                  ftbl unchk pflows extnb addr)))
+             ((and (eq op 'let*) (pairp (cdr x)))
+              (let ((lb (xa-fs-s3-pd-lets-bs (nth 1 x) pmap rest)))
+                (xa-fs-s3-pd-walk (cons (cons 'stmts (cons (cdr (cdr x)) (car lb))) (cdr lb))
+                  ftbl unchk pflows extnb addr)))
+             ((and (eq op 'if) (pairp (cdr x)))
+              (let* ((s1 (cons (cons 'expr (cons (nth 1 x) pmap)) rest))
+                     (s2 (if (pairp (cdr (cdr x))) (cons (cons 'stmt (cons (nth 2 x) pmap)) s1) s1))
+                     (s3 (if (pairp (cdr (cdr (cdr x)))) (cons (cons 'stmt (cons (nth 3 x) pmap)) s2) s2)))
+                (xa-fs-s3-pd-walk s3 ftbl unchk pflows extnb addr)))
+             ((eq op 'cond) (xa-fs-s3-pd-walk (xa-fs-s3-pd-cond (cdr x) pmap rest) ftbl unchk pflows extnb addr))
+             ((and (eq op 'while) (pairp (cdr x)))
+              (xa-fs-s3-pd-walk (cons (cons 'expr (cons (nth 1 x) pmap)) (cons (cons 'stmts (cons (cdr (cdr x)) pmap)) rest))
+                ftbl unchk pflows extnb addr))
+             ((eq op 'progn) (xa-fs-s3-pd-walk (cons (cons 'stmts (cons (cdr x) pmap)) rest) ftbl unchk pflows extnb addr))
+             (t (xa-fs-s3-pd-walk (xa-fs-s3-pd-exprs (cdr x) pmap rest) ftbl unchk pflows extnb addr)))))))))
+
+;; Index parameter flows by callee: each `rev[callee]` entry is `#(caller callee-param-index caller-param-mask)`.
+(def- xa-fs-s3-pd-add-rev (caller flows rev)
+  (if (null flows)
+    rev
+    (let* ((e (car flows)) (c (at e 0)))
+      (xa-fs-s3-pd-add-rev caller (cdr flows) (put rev c (cons (vec caller (at e 1) (at e 2)) (xa-fs-s3-mget rev c nil)))))))
+
+;; Scan every leaf def once in O(AST) into `#(direct-summaries reverse-flows worklist)`; the worklist holds the leaves with
+;; a nonzero `#(isr-mask unchk-mask extnb-mask addr-mask keep-mask not-borrowed-mask)` summary. A `:borrowed` parameter never
+;; counts as kept, so the last mask limits `keep-mask`.
+(def- xa-fs-s3-pd-scan (defs ftbl psums rev q)
+  (if (null defs)
+    (vec psums rev (reverse q))
+    (let* ((f (car defs)) (nm (xa-air-rt-s-mod-fn-name (nth 1 f)))
+           (pp (xa-fs-s3-pd-params (nth 2 f) 0 (map) 0))
+           (ap (xa-air-rt-s-parse-def-attrs (cdr (cdr (cdr (cdr (cdr f)))))))
+           (w (xa-fs-s3-pd-walk (list (cons 'stmts (cons (cdr ap) (car pp)))) ftbl 0 nil 0 0))
+           (isr-m (if (car ap) (cdr pp) 0)) (nb-m (fxxor (xa-fs-s3-pd-bor-mask (nth 2 f) 0 0) 268435455))
+           (extnb-m (fxand (at w 2) 268435455)) (keep-m (fxand (fxshr (at w 2) 28) nb-m)))
+      (xa-fs-s3-pd-scan (cdr defs) ftbl (put psums nm (vec isr-m (at w 0) extnb-m (at w 3) keep-m nb-m))
+        (xa-fs-s3-pd-add-rev nm (at w 1) rev)
+        (if (fx= (fxor (fxor (fxor isr-m (at w 0)) (fxor extnb-m (at w 3))) keep-m) 0) q (cons nm q))))))
+
+;; Slot `k` of caller summary `old` after adding caller mask `pm` when callee summary `ps` marks parameter `bit`.
+(def- xa-fs-s3-pd-join (old ps k bit pm)
+  (if (fx= (fxand (at ps k) bit) 0) (at old k) (fxor (at old k) pm)))
+
+;; Push callee summary `ps` along flow edges `es`. A caller whose summary grows goes back on worklist `q`.
+(def- xa-fs-s3-pd-push (es ps psums q)
+  (if (null es)
+    (cons psums q)
+    (let* ((e (car es)) (nm (at e 0)) (bit (fxshl 1 (at e 1))) (pm (at e 2)) (old (get psums nm))
+           (new (vec (xa-fs-s3-pd-join old ps 0 bit pm) (xa-fs-s3-pd-join old ps 1 bit pm)
+                     (xa-fs-s3-pd-join old ps 2 bit pm) (xa-fs-s3-pd-join old ps 3 bit pm)
+                     (fxand (xa-fs-s3-pd-join old ps 4 bit pm) (at old 5)) (at old 5))))
+      (if (equal new old)
+        (xa-fs-s3-pd-push (cdr es) ps psums q)
+        (xa-fs-s3-pd-push (cdr es) ps (put psums nm new) (cons nm q))))))
+
+;; Least fixed point of the summaries over the whole call graph, cycles included. Masks only gain bits, so each leaf
+;; re-enters `q` at most once per mask bit and the total work stays linear in the number of flow edges.
+(def- xa-fs-s3-pd-fix (q rev psums)
+  (if (null q)
+    psums
+    (let ((r (xa-fs-s3-pd-push (xa-fs-s3-mget rev (car q) nil) (get psums (car q)) psums (cdr q))))
+      (xa-fs-s3-pd-fix (cdr r) rev (car r)))))
+
+;; Reject raw pointer operations, ptr-addr, or call-leaf escape on the hardware ISR frame parameter.
+(def xa-air-rt-s-forbid-hw-frame (arg env why)
+  (let ((hwf (xa-sb-get-val "xa-s-hw-frame" env)))
+    (if (and (stringp hwf) (symbolp arg) (equal (xa-air-rt-s-name arg) hwf)
+             (let ((e (xa-sb-get hwf env)))
+               (and (not (null e)) (xa-air-rt-s-ptr-b-p (cdr e)) (null (nth 5 (cdr e))))))
+      (error (cat "Alien-S: " why " is forbidden on hw-isr frame (hardware return frame pointer cannot escape; use hw-isr-* accessors)"))
+      t)))

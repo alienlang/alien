@@ -2615,8 +2615,10 @@
             ((and (or (fx= op 148) (fx= op 287))
                   (or (equal (xav-i2 ins) 5) (equal (xav-i3 ins) 5) (equal (xav-i2 ins) 4) (equal (xav-i3 ins) 4)))
              (cat fn-name "@" (str i) ": raw Alien-S forbids lea-sib from rbp/rsp"))
-            ((and (or (fx= mk 6) (fx= mk 7)) (or (fx= base 5) (fx= base 4)))
-             (cat fn-name "@" (str i) ": raw Alien-S forbids SIB access through rbp/rsp"))
+            ;; An index from `rsp` is as good as one from a copy of it: the register pass proves the bounds of both, or refuses the store
+            ;; and treats the loaded word as a frame pointer.
+            ((and (or (fx= mk 6) (fx= mk 7)) (or (fx= base 5) (and (fx= base 4) (fx> sp-fp 0))))
+             (cat fn-name "@" (str i) ": raw Alien-S forbids SIB access through rbp or an unframed rsp"))
             ((and (or (fx= mk 3) (fx= mk 4) (fx= mk 5)) (fx= base 5) (fx> (fx+ disp w) 16))
              (cat fn-name "@" (str i) ": forbidden write to caller frame / incoming Tier-2 slot"))
             ((and (or (fx= mk 3) (fx= mk 4) (fx= mk 5)) (fx= base 4)
@@ -2642,7 +2644,7 @@
             (cond
               ((and (eq op 'mov-rr) (equal (xav-i2 ins) 29) (not (equal (xav-i1 ins) 31)))
                (cat fn-name "@" (str i) ": raw Alien-S forbids copying x29 to non-sp register"))
-              ((and (or (eq op 'add-i) (eq op 'add-i12)) (equal (xav-i2 ins) 29))
+              ((and (or (eq op 'add-i) (eq op 'add-i12)) (equal (xav-i2 ins) 29) (not (xav-a64-restore-sp-p ins)))
                (cat fn-name "@" (str i) ": raw Alien-S forbids positive add from x29"))
               ((and (xav-t2-a64-dyn-store-p ins) (or (fx= (xav-a64-any-mem-base ins) 29) (fx= (xav-a64-any-mem-base ins) 31)))
                (cat fn-name "@" (str i) ": raw Alien-S forbids dynamic store through x29/sp"))
@@ -2936,7 +2938,8 @@
                            ((and (fx> out-b 0) (fx< tot-b out-b))
                             (values nil (cat fn-name ": frame size (" (str tot-b) ") smaller than Tier-2 OUT-BYTES (" (str out-b) ")")))
                            (t
-                            (bind (ok-st err-st) (xav-t2-check-no-stray-out-stores arch fn-name imap 0 n out-b used)
+                            (bind (ok-st err-st) (xav-t2-check-no-stray-out-stores arch fn-name imap 0 n out-b used
+                                                 (xav-raw-s-call-depths cmap sp-at) sp-at)
                               (if (not ok-st)
                                 (values nil err-st)
                                 (xav-raw-s-t2-pass2 arch (cdr recs) min-m cls-m v2-p))))))))))))))))))

@@ -905,7 +905,7 @@
   (if (fx>= b nb) ""
     (let* ((rng (at bmap b)) (s (car rng)) (e (cdr rng)))
       (cond
-        ((not (has vis b))
+        ((and (not (has vis b)) (not (has vis (fx+ b nb))))
          (let ((ci (xav-s3-a64-blk-code imap s e)))
            (if (fx>= ci 0)
              (cat fname "@" (str ci) ": unreachable AArch64 instruction in freestanding ELF binding"
@@ -951,8 +951,8 @@
       (xav-s3-collect-leaves (cdr fns) is-x64 (or has-oob (xav-s3-insts-has-oob-p insts is-x64))
         (cons (cons raw-nm insts) acc)))))
 
-(def- xav-s3-manifest-of (form0) -> list
-  (let ((n (if (pairp form0) (xav-list-len form0) 0)))
+(def- xav-s3-manifest-of (form) -> list
+  (let* ((form0 (xav-dump-strip-ptr-ops form)) (n (if (pairp form0) (xav-list-len form0) 0)))
     (cond
       ((and (fx= n 6) (xav-fs-elf-manifest-elem-p (nth 5 form0))) (nth 5 form0))
       ((and (fx= n 7) (xav-fs-elf-manifest-elem-p (nth 6 form0))) (nth 6 form0))
@@ -1188,7 +1188,7 @@
 ;; dump, `(leaf-vis ...)`: an image has no symbol visibility to compare, but every row must name a function of the dump.
 (def xav-fs-elf-bind-form-rt ((elf str) dump (comp str) (td str) (rt-tbls list)) -> str (!fs !exec)
   (let* ((vs (xav-sdo-vis-split dump)) (ab (xab-split (car vs))) (root (car ab)) (ve (if (stringp (cdr vs)) (cdr vs) (xav-sdo-vis-rows-err root (cdr vs)))) (v5 (xav-simd-any-prelude root (xav-rt-cli-target rt-tbls) rt-tbls t nil))
-         (ae (if (equal (at v5 1) "") (xab-audit (car (xav-sd-split (car (xav-arr-split-meta (at v5 0))))) (cdr ab) (xav-rt-ext-leaves rt-tbls) nil) nil)))
+         (ae (if (equal (at v5 1) "") (xab-audit (car (xav-sd-split (car (xav-arr-split-meta (at v5 0))))) (cdr ab) (xav-rt-ext-leaves rt-tbls) nil rt-tbls) nil)))
     (cond ((not (equal ve "")) ve) ((stringp ae) ae) ((equal (at v5 1) "") (xav-fs-elf-bind-core elf (if (null (at v5 2)) root (xav-simd-strip-contracts root)) (at v5 0) comp td (append rt-tbls (at v5 2))))
       (t (at v5 1)))))
 
@@ -2212,6 +2212,31 @@
 
 (def xav-rt-with-a64-no-dead-code ((rt-tbls list)) -> list
   (append rt-tbls (list 'a64-no-dead-code)))
+
+;; True when `fn` is an AArch64 state-restore leaf (per-function `ctx[23]`): it overwrites every vector register, `d8..d15` included.
+(def xav-a64-ctx-fx-p ((ctx vec) fn) -> bool
+  (and (fx> (vec-len ctx) 23) (mapp (at ctx 23)) (has (at ctx 23) fn)))
+
+;; Exit state of a tail branch to `tgt`: a state-restore leaf dirties `d8..d15` on behalf of the function that leaves through it.
+(def xav-a64-fx-exit-st ((st vec) tgt (ctx vec)) -> vec
+  (if (xav-a64-ctx-fx-p ctx tgt) (vec-set st 4 (fxor (at st 4) 32640)) st))
+
+;; Check function exit invariants at `ret`, non-trap tail-`b`, or closure tail-`br`.
+(def xav-a64-check-exit ((st vec) (fn-name str) (idx i64) (what str) (ret-m i64) (ctx vec)) -> str
+  (let ((csr-m (if (xav-a64-ctx-fx-p ctx fn-name) (fxand (at st 4) (fxxor 32640 -1)) (at st 4)))
+        (allow-ext (and (fx> (vec-len ctx) 16) (at ctx 16))))
+  (cond
+    ((or (at st 1) (at st 2))
+     (cat fn-name "@" (str idx) ": " what " with unbalanced x29/x30 frame still active"))
+    ((not (fx= (at st 0) 0))
+     (cat fn-name "@" (str idx) ": " what " with unbalanced stack pointer sp (" (str (at st 0)) ")"))
+    ((not (fx= csr-m 0))
+     (cat fn-name "@" (str idx) ": " what " with unrestored callee-saved register(s) mask=" (str csr-m)))
+    ((xav-a64-hstk-live-p (at st 26))
+     (cat fn-name "@" (str idx) ": " what " with own catch record still installed"))
+    ((not (equal (xav-a64-exit-ptr-err st what ret-m allow-ext) ""))
+     (cat fn-name "@" (str idx) ": " (xav-a64-exit-ptr-err st what ret-m allow-ext)))
+    (t ""))))
 
 ;;; ============================================================================
 ;;; 6. Wave S3-8d Verifier Obligations D1 & D2 (Cached FPU Profile, x64/A64 FP-Env, A64 FPSIMD)

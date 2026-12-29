@@ -1,9 +1,9 @@
 ;;; src/obj/xa_obj_fs_static.aln -- Typed Alien-S relocatable object writers for modules that declare static storage:
 ;;; multi-section ELF64 ET_REL (`.rodata`, `.data`, `.bss`, `.tdata`, `.tbss`, allowlisted `:section`s with alignment
 ;;; up to 4096) and ARM64 Mach-O64 MH_OBJECT (`__TEXT,__const`, `__DATA,__data`, `__DATA,__bss` S_ZEROFILL), direct and
-;;; Local-Exec TLS reference encoders, and fail-closed read-back verification. The last sections hold the Wasm32 object
-;;; read-back check, the imports of host functions from named modules, and the atomic publication of outputs. Stage-0
-;;; compliant, xa-fs-s3-.
+;;; Local-Exec TLS reference encoders, and fail-closed read-back verification. The last sections hold the Wasm32 frame,
+;;; `call_indirect` and `extern-c` import encoders, the Wasm32 object read-back check, the imports of host functions from named
+;;; modules, and the atomic publication of outputs. Stage-0 compliant, xa-fs-s3-.
 
 ;;; ============================================================================
 ;;; 1. Byte helpers and static reference encoders (called from the authoritative freestanding encoder)
@@ -195,8 +195,9 @@
 
 ;; Resolve one r4 `(off rtype sym addend)` to an ELF `(off type symidx addend)` tuple: direct static/ptr-table
 ;; references use the owning section symbol plus planned offset, `xeo_<sym>` resolves to `UND` `<sym>`, TLS uses
-;; the static's own STT_TLS symbol (by MIR label), and `ext-leaf`/sig/trap symbols resolve via `sym-ix`.
-(def- xa-fs-s3-elf-rel (r sym-ix lbl-ix lbl-m sec-sym0 ro-pos)
+;; the static's own STT_TLS symbol (by MIR label), and `ext-leaf`/sig/trap symbols resolve via `sym-ix`. The addend of a
+;; `leaf-addr` reference is the leaf's code offset, which its own symbol (offset `txt-m`) already includes.
+(def- xa-fs-s3-elf-rel (r sym-ix lbl-ix lbl-m sec-sym0 ro-pos txt-m)
   (let* ((off (nth 0 r)) (rt (nth 1 r)) (sym (nth 2 r)) (add (nth 3 r))
          (le (if (equal sym "") nil (get lbl-m sym))))
     (cond
@@ -207,14 +208,26 @@
        (list off rt (fx+ sec-sym0 (nth 0 le)) (+ add (nth 1 le))))
       ((and (not (null le)) (or (fx= rt 23) (fx= rt 549) (fx= rt 551)) (has lbl-ix sym)) (list off rt (get lbl-ix sym) add))
       ((not (null le)) (error (cat "freestanding: unsupported static relocation " (format-sexp r))))
-      ((has sym-ix sym) (list off rt (get sym-ix sym) add))
+      ((has sym-ix sym) (list off rt (get sym-ix sym) (xa-fs-s3-leaf-add r txt-m)))
       (t (error (cat "freestanding: unresolved relocation target " (str sym)))))))
 
+;; Addend of r4 `(off rtype sym addend)` once it targets the symbol `sym` itself: `0` for a `leaf-addr` page or page-offset reference,
+;; whose addend must be the code offset of `sym` in `txt-m`, else the addend unchanged.
+(def- xa-fs-s3-leaf-add (r txt-m)
+  (let ((rt (nth 1 r)) (sym (nth 2 r)) (add (nth 3 r)))
+    (cond ((not (or (fx= rt 275) (fx= rt 277))) add)
+          ((and (has txt-m sym) (equal (get txt-m sym) add)) 0)
+          (t (error (cat "freestanding: code relocation does not target the start of leaf " (format-sexp r)))))))
+
+;; Map every symbol of code layout `lay` to its code offset.
+(def- xa-fs-s3-txt-off-map (lay m)
+  (if (null lay) m (xa-fs-s3-txt-off-map (cdr lay) (put m (nth 2 (car lay)) (nth 3 (car lay))))))
+
 ;; Resolve all r4 relocations to ELF tuples.
-(def- xa-fs-s3-elf-rels (r4s sym-ix lbl-ix lbl-m sec-sym0 ro-pos acc)
+(def- xa-fs-s3-elf-rels (r4s sym-ix lbl-ix lbl-m sec-sym0 ro-pos txt-m acc)
   (if (null r4s) (reverse acc)
-    (xa-fs-s3-elf-rels (cdr r4s) sym-ix lbl-ix lbl-m sec-sym0 ro-pos
-      (cons (xa-fs-s3-elf-rel (car r4s) sym-ix lbl-ix lbl-m sec-sym0 ro-pos) acc))))
+    (xa-fs-s3-elf-rels (cdr r4s) sym-ix lbl-ix lbl-m sec-sym0 ro-pos txt-m
+      (cons (xa-fs-s3-elf-rel (car r4s) sym-ix lbl-ix lbl-m sec-sym0 ro-pos txt-m) acc))))
 
 ;; Serialize resolved relocation tuples as Elf64_Rela entries.
 (def- xa-fs-s3-elf-rela-bytes (rs acc)
@@ -292,7 +305,7 @@
          (sym-ix (xa-fs-s3-sym-index named (fx+ 2 nsec) (map)))
          (lbl-ix (xa-fs-s3-lbl-index named (fx+ 2 nsec) (map)))
          (lbl-m (xa-fs-s3-lbl-map secs 0 (map)))
-         (rels (xa-fs-s3-elf-rels r4s sym-ix lbl-ix lbl-m sec-sym0 ro-pos nil))
+         (rels (xa-fs-s3-elf-rels r4s sym-ix lbl-ix lbl-m sec-sym0 ro-pos (xa-fs-s3-txt-off-map lay (map)) nil))
          (lay-m (if (fx>= pt-pos 0) (xa-fs-s3-lay-off-map lay (map)) nil))
          (pt-pr (if (fx>= pt-pos 0)
                   (xa-fs-s3-build-pt-elf is-x64 (at (nth pt-pos secs) 4) lay-m ro-off-m sym-ix lbl-m sec-sym0 ro-pos nil nil)
@@ -451,7 +464,7 @@
          (lbl-ix (xa-fs-s3-lbl-index named 0 (map)))
          (lbl-m (xa-fs-s3-lbl-map secs 0 (map)))
          (ro-names (xa-fs-s3-ro-off-names ro-ldefs (map)))
-         (relocs (xa-fs-s3-macho-rels r4s sym-ix lbl-ix lbl-m ro-names nil))
+         (relocs (xa-fs-s3-macho-rels r4s sym-ix lbl-ix lbl-m ro-names (xa-fs-s3-txt-off-map lay (map)) nil))
          (ncmd-sz (fx+ (fx+ 72 (fx* 80 (fx+ nms 1))) (fx+ 24 (fx+ 24 80))))
          (seg-fo (xa-fs-s3-up (fx+ 32 ncmd-sz) 16))
          (file-end (xa-fs-s3-macho-file-end ms (cdr addrs) (len code-bytes)))
@@ -556,19 +569,20 @@
 (def- xa-fs-s3-ro-off-names (defs m) (if (null defs) m (xa-fs-s3-ro-off-names (cdr defs) (put m (nth 2 (car defs)) (nth 0 (car defs))))))
 
 ;; Resolve r4 relocations to Mach-O `(addr type pcrel symidx)` tuples (BRANCH26 / PAGE21 / PAGEOFF12, all extern);
-;; static targets resolve by MIR label to their exact symbol index.
-(def- xa-fs-s3-macho-rels (r4s sym-ix lbl-ix lbl-m ro-names acc)
+;; static targets resolve by MIR label to their exact symbol index, and `leaf-addr` targets to the leaf's own symbol.
+(def- xa-fs-s3-macho-rels (r4s sym-ix lbl-ix lbl-m ro-names txt-m acc)
   (if (null r4s) (reverse acc)
     (let* ((r (car r4s)) (off (nth 0 r)) (rt (nth 1 r)) (sym (nth 2 r)) (add (nth 3 r))
            (le (if (equal sym "") nil (get lbl-m sym)))
+           (sadd (cond ((equal sym "") 0) ((has txt-m sym) (xa-fs-s3-leaf-add r txt-m)) (t add)))
            (ix (cond ((equal sym "") (let ((tnm (get ro-names add))) (if (stringp tnm) (get sym-ix tnm) nil)))
                      ((not (null le)) (get lbl-ix sym))
                      (t (get sym-ix sym))))
            ;; 283 is a call and 282 the unreachable signature branch; Mach-O spells both BRANCH26. 311/312 are GOT_LOAD PAGE21/PAGEOFF12.
            (mt (cond ((or (fx= rt 282) (fx= rt 283)) 2) ((fx= rt 275) 3) ((fx= rt 277) 4) ((fx= rt 311) 5) ((fx= rt 312) 6) (t -1))))
-      (if (or (null ix) (fx< mt 0) (and (not (equal sym "")) (not (= add 0))))
+      (if (or (null ix) (fx< mt 0) (not (= sadd 0)))
         (error (cat "freestanding: unsupported static Mach-O relocation " (format-sexp r)))
-        (xa-fs-s3-macho-rels (cdr r4s) sym-ix lbl-ix lbl-m ro-names (cons (list off mt (if (or (fx= mt 4) (fx= mt 6)) 0 1) ix) acc))))))
+        (xa-fs-s3-macho-rels (cdr r4s) sym-ix lbl-ix lbl-m ro-names txt-m (cons (list off mt (if (or (fx= mt 4) (fx= mt 6)) 0 1) ix) acc))))))
 
 ;; Serialize Mach-O relocation_info entries (`r_length = 2`, `r_extern = 1`).
 (def- xa-fs-s3-macho-rel-bytes (rs acc)
@@ -845,9 +859,311 @@
 
 (def- xa-fs-s3-und-names (unds acc) (if (null unds) (reverse acc) (xa-fs-s3-und-names (cdr unds) (cons (at (car unds) 0) acc))))
 
+;; Index global `.text` symbols `(name -> (1 . off))` into `local-m` so internal `a64-adrp`/`a64-add-lo12` can reference public leaves.
+(def xa-obj-elf-add-glob-text-locs (gdefs m)
+  (if (null gdefs)
+    m
+    (let ((g (car gdefs)))
+      (xa-obj-elf-add-glob-text-locs (cdr gdefs)
+        (if (and (eq (xa-obj-sym-sec g) 'text) (not (has m (xa-obj-sym-name g))))
+          (put m (xa-obj-sym-name g) (cons 1 (xa-obj-sym-off g)))
+          m)))))
+
+;; Index global `.text` symbols `(name -> (sidx 1 off 0))` into `loc-map` so Mach-O `a64-adrp`/`a64-add-lo12` can reference public leaves.
+(def xa-macho-add-glob-text-locs (gdefs idx m)
+  (if (null gdefs)
+    m
+    (let ((g (car gdefs)))
+      (xa-macho-add-glob-text-locs (cdr gdefs) (fx+ idx 1)
+        (if (eq (xa-obj-sym-sec g) 'text)
+          (put m (xa-obj-sym-name g) (list idx 1 (xa-obj-sym-off g) 0))
+          m)))))
+
+;; Collect deduplicated external symbol names referenced by `r4s` (`rt == 4` x64 PLT32 or `rt == 283` A64 CALL26).
+(def xa-fs-r4s-ext-syms (r4s seen acc)
+  (if (null r4s)
+    (reverse acc)
+    (let* ((r (car r4s)) (rt (nth 1 r)) (sym (nth 2 r)))
+      (if (and (or (fx= rt 4) (fx= rt 283)) (stringp sym) (fx> (len sym) 0) (not (has seen sym)))
+        (xa-fs-r4s-ext-syms (cdr r4s) (put seen sym t) (cons sym acc))
+        (xa-fs-r4s-ext-syms (cdr r4s) seen acc)))))
+
+;; Format a Typed Alien-S pointer spec `(ptr elem mut)` or `(borrowed-ptr elem mut)` as its C99/C++20 pointer type prefix (scalars,
+;; `void`, `c-ptr`, or `struct S`).
+(def xa-fs-hdr-ptr-ctype (pk)
+  (xa-fs-p3-field-ctype (if (nth 2 pk) (list 'ptr (nth 1 pk) 'mut) (list 'ptr (nth 1 pk)))))
+
 ;;; ============================================================================
-;;; 6. Wasm32 object read-back check
+;;; 6. Wasm32 stack frames, indirect calls and `extern-c` imports of freestanding objects
 ;;; ============================================================================
+;;; Called from src/be/wasm/xa_be_wasm_vec_c.aln for:
+;;;   1. Over-aligned shadow-stack frames (32/64B): save old_sp, aligned_sp = (old_sp - fsz) & -A, restore old_sp.
+;;;   2. (leaf-addr f) via i32.const 0 + R_WASM_TABLE_INDEX_SLEB (reloc type 1) on function symbol f.
+;;;   3. (call-fn-ptr ...) via call_indirect (0x11) + R_WASM_TYPE_INDEX_LEB (6) + R_WASM_TABLE_NUMBER_LEB (20)
+;;;      against imported env.__indirect_function_table (funcref, SYMTAB_TABLE + WASM_SYM_UNDEFINED).
+;;;   4. 4-byte c-ptr/c-fn/ptr struct layout and ABI support on wasm32-none.
+
+;; Return the dynamic shadow-stack alignment (`32` or `64`) from `aoffs` map, or `0` for default 16B alignment.
+(def xa-be-wasm-p3-alloca-align (aoffs)
+  (let ((al (if (mapp aoffs) (get aoffs 'align) nil)))
+    (if (and (numberp al) (fx> al 16)) al 0)))
+
+;; Emit Wasm32 shadow-stack prologue supporting both standard 16B frames and 32/64B dynamic realignment.
+;; When `al-align > 16`: saves original `env.__stack_pointer` in `osp-loc`, forms `aligned_sp = (old_sp - fsz) & -A`,
+;; and commits `aligned_sp` to `env.__stack_pointer` when `commit-sp` is set.
+(def xa-be-wasm-p3-emit-pro (fsz al-align commit-sp sp-loc osp-loc acc)
+  (cond
+    ((fx<= fsz 0) acc)
+    ((fx> al-align 16)
+     (let* ((a1 (->> acc
+                  (xa-obj-wasm-op 35) (cons '(r-sp))
+                  (xa-fs-wasm-ltee osp-loc)
+                  (xa-obj-wasm-i32-const fsz)
+                  (xa-obj-wasm-op 107)
+                  (xa-obj-wasm-i32-const (fx- 0 al-align))
+                  (xa-obj-wasm-op 113))))
+       (if commit-sp
+         (->> a1 (xa-fs-wasm-ltee sp-loc) (xa-obj-wasm-op 36) (cons '(r-sp)))
+         (xa-fs-wasm-lset sp-loc a1))))
+    (commit-sp
+     (->> acc (xa-obj-wasm-op 35) (cons '(r-sp)) (xa-obj-wasm-i32-const fsz) (xa-obj-wasm-op 107)
+       (xa-fs-wasm-ltee sp-loc) (xa-obj-wasm-op 36) (cons '(r-sp))))
+    (t
+     (->> acc (xa-obj-wasm-op 35) (cons '(r-sp)) (xa-obj-wasm-i32-const fsz) (xa-obj-wasm-op 107)
+       (xa-fs-wasm-lset sp-loc)))))
+
+;; Emit Wasm32 `env.__stack_pointer` restoration on return or trap when `commit-sp` is active.
+;; For over-aligned frames (`al-align > 16`), restores saved `old_sp` directly; else restores `sp + fsz`.
+(def xa-be-wasm-p3-restore-sp (fx acc)
+  (if (fx> (get fx "al-align") 16)
+    (->> acc (xa-fs-wasm-lget (get fx "osp")) (xa-obj-wasm-op 36) (cons '(r-sp)))
+    (->> acc (xa-fs-wasm-lget (get fx "sp")) (xa-obj-wasm-i32-const (get fx "fsz"))
+      (xa-obj-wasm-op 106) (xa-obj-wasm-op 36) (cons '(r-sp)))))
+
+;; Map one `ext-arg-tys` / `ext-ret-ty` string tag to `(cons wasm-vt ptr-p)` for Wasm32 `call_indirect`.
+(def- xa-be-wasm-p3-tag-spec (tg allow-fp)
+  (cond
+    ((or (equal tg "i64") (equal tg "u64")) (cons 126 nil))
+    ((or (equal tg "i32") (equal tg "u32") (equal tg "usize") (equal tg "isize")
+         (equal tg "i16") (equal tg "u16") (equal tg "i8") (equal tg "u8") (equal tg "bool"))
+     (cons 127 nil))
+    ((or (equal tg "c-ptr") (equal tg "ptr") (equal tg "c-fn")) (cons 127 t))
+    ((and allow-fp (equal tg "f32")) (cons 125 nil))
+    ((and allow-fp (equal tg "f64")) (cons 124 nil))
+    (t (error (cat "freestanding wasm32-none: unsupported call-fn-ptr ABI type " (str tg))))))
+
+;; Map `ext-arg-tys` string list to `((vt . ptr-p) ...)` specs.
+(def- xa-be-wasm-p3-arg-specs (tags allow-fp acc)
+  (if (null tags)
+    (reverse acc)
+    (xa-be-wasm-p3-arg-specs (cdr tags) allow-fp
+      (cons (xa-be-wasm-p3-tag-spec (str (car tags)) allow-fp) acc))))
+
+;; Map `((vt . ptr-p) ...)` specs to Wasm valtype list `(vt ...)`.
+(def- xa-be-wasm-p3-specs-vts (sps acc)
+  (if (null sps) (reverse acc) (xa-be-wasm-p3-specs-vts (cdr sps) (cons (car (car sps)) acc))))
+
+;; Build deterministic signature key string for `(pvts . rvts)` matching `xa-fs-wasm-intern-sig`.
+(def- xa-be-wasm-p3-vts-key (vts acc)
+  (if (null vts) acc (xa-be-wasm-p3-vts-key (cdr vts) (cat acc (cat "," (str (car vts)))))))
+
+(def- xa-be-wasm-p3-sig-key (pvts rvts)
+  (cat (xa-be-wasm-p3-vts-key pvts "") (cat "->" (xa-be-wasm-p3-vts-key rvts ""))))
+
+;; Lower `(l.sym.addr (sym s))` on Wasm32: resolves `.rodata` symbols via `R_WASM_MEMORY_ADDR_SLEB`,
+;; or module leaf symbols (`leaf-addr`) via `i32.const 0` + `R_WASM_TABLE_INDEX_SLEB` (reloc type 1).
+(def xa-be-wasm-p3-emit-sym-addr (sym d0 fx acc)
+  (let ((re (get (get fx "ro-map") sym))
+        (fi (get (get fx "fn-map") sym)))
+    (cond
+      ((not (null re))
+       (xa-fs-wasm-set-dst d0 126 fx (cons 173 (cons (list 'r-mem 4 (nth 0 re) 0 (nth 1 re)) (cons 65 acc)))))
+      ((not (null fi))
+       (xa-fs-wasm-set-dst d0 126 fx (cons 173 (cons (list 'r-tidx (nth 0 fi)) (cons 65 acc)))))
+      (t (error (cat "freestanding wasm32-none: unresolved symbol in l.sym.addr: " sym))))))
+
+;; Push `call_indirect` arguments onto the Wasm stack with checked u32 narrowing for pointers/c-fn and exact scalar valtypes.
+(def- xa-be-wasm-p3-push-ind-args (args specs fx acc)
+  (cond
+    ((and (null args) (null specs)) acc)
+    ((or (null args) (null specs)) (error "freestanding wasm32-none: call-fn-ptr argument count mismatch"))
+    (t
+     (let* ((sp (car specs)) (vt (car sp)) (ptr-p (cdr sp))
+            (a1 (if ptr-p
+                  (xa-fs-wasm-narrow-u32 (car args) fx acc)
+                  (xa-fs-wasm-push-op (car args) vt fx acc))))
+       (xa-be-wasm-p3-push-ind-args (cdr args) (cdr specs) fx a1)))))
+
+;; Lower indirect `call.ext.raw` (`(var fn) (i 0) arg0 ...`) to Wasm32 `call_indirect` (opcode 17)
+;; with `R_WASM_TYPE_INDEX_LEB` (`'r-type`) and `R_WASM_TABLE_NUMBER_LEB` (`'r-tbl`).
+(def xa-be-wasm-p3-emit-call-ind (ins args d0 dt fx acc)
+  (let* ((allow-fp (get fx "allow-fp"))
+         (iattrs (xa-air-inst-attrs ins))
+         (fn-op (car args))
+         (cargs (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil))
+         (at-attr (xa-air-v-get-attr iattrs "ext-arg-tys"))
+         (atags (if (and (pairp at-attr) (pairp (cdr at-attr))) (cdr at-attr) nil))
+         (rt-attr (xa-air-v-get-attr iattrs "ext-ret-ty"))
+         (rtag (cond
+                 ((and (pairp rt-attr) (stringp (cdr rt-attr))) (cdr rt-attr))
+                 ((null d0) "void")
+                 ((equal dt "f32") "f32")
+                 ((equal dt "f64") "f64")
+                 (t "i64")))
+         (pspecs (xa-be-wasm-p3-arg-specs atags allow-fp nil))
+         (pvts (xa-be-wasm-p3-specs-vts pspecs nil))
+         (rvts (if (equal rtag "void") nil (list (car (xa-be-wasm-p3-tag-spec rtag allow-fp)))))
+         (skey (xa-be-wasm-p3-sig-key pvts rvts))
+         (a0 (xa-be-wasm-p3-push-ind-args cargs pspecs fx acc))
+         (a1 (xa-fs-wasm-narrow-u32 fn-op fx a0))
+         (a2 (cons '(r-tbl) (cons (list 'r-type skey pvts rvts) (cons 17 a1)))))
+    (cond
+      ((null rvts) a2)
+      ((null d0) (xa-obj-wasm-drop a2))
+      (t (xa-fs-wasm-set-dst d0 (car rvts) fx a2)))))
+
+;; Scan one compiled Wasm body's tokens for indirect table usage (`'r-tbl`, `'r-tidx`) and unique `'r-type` signatures.
+;; Returns `(list has-tbl ind-sigs-rev ind-sig-seen)`.
+(def- xa-be-wasm-p3-scan-toks (toks has-tbl sigs-rev seen)
+  (if (null toks)
+    (list has-tbl sigs-rev seen)
+    (let ((x (car toks)))
+      (cond
+        ((not (pairp x)) (xa-be-wasm-p3-scan-toks (cdr toks) has-tbl sigs-rev seen))
+        ((or (eq (car x) 'r-tbl) (eq (car x) 'r-tidx))
+         (xa-be-wasm-p3-scan-toks (cdr toks) t sigs-rev seen))
+        ((eq (car x) 'r-type)
+         (let ((sk (nth 1 x)))
+           (if (has seen sk)
+             (xa-be-wasm-p3-scan-toks (cdr toks) t sigs-rev seen)
+             (xa-be-wasm-p3-scan-toks (cdr toks) t (cons (list sk (nth 2 x) (nth 3 x)) sigs-rev) (put seen sk t)))))
+        (t (xa-be-wasm-p3-scan-toks (cdr toks) has-tbl sigs-rev seen))))))
+
+;; Scan all compiled Wasm bodies for indirect-table usage and unique `call_indirect` signatures.
+(def xa-be-wasm-p3-scan-bodies (bodies has-tbl sigs-rev seen)
+  (if (null bodies)
+    (list has-tbl (reverse sigs-rev))
+    (let ((r (xa-be-wasm-p3-scan-toks (nth 1 (car bodies)) has-tbl sigs-rev seen)))
+      (xa-be-wasm-p3-scan-bodies (cdr bodies) (nth 0 r) (nth 1 r) (nth 2 r)))))
+
+;; Rebuild `sig-key -> type-idx` lookup map from an existing forward `types-fwd` list `(list (params results) ...)`.
+(def xa-fs-wasm-types-to-tmap (ts idx m)
+  (if (null ts)
+    m
+    (let* ((t0 (car ts)) (k (xa-be-wasm-p3-sig-key (nth 0 t0) (nth 1 t0))))
+      (xa-fs-wasm-types-to-tmap (cdr ts) (fx+ idx 1) (put m k idx)))))
+
+;; Intern all `call_indirect` signatures into the module's Wasm `TYPE` section, returning `(list sig-ti-map types-rev tmap next)`.
+(def xa-be-wasm-p3-intern-ind-sigs (sigs types-rev tmap next sig-ti-m)
+  (if (null sigs)
+    (list sig-ti-m types-rev tmap next)
+    (let* ((s (car sigs)) (sk (nth 0 s)) (pvts (nth 1 s)) (rvts (nth 2 s))
+           (r (xa-fs-wasm-intern-sig pvts rvts types-rev tmap next)))
+      (xa-be-wasm-p3-intern-ind-sigs (cdr sigs) (nth 1 r) (nth 2 r) (nth 3 r) (put sig-ti-m sk (nth 0 r))))))
+
+;; Append `env.__indirect_function_table` (`funcref`, min 0, no max) to `IMPORT` payload accumulator when `has-tbl`.
+(def xa-be-wasm-p3-enc-tbl-imp (has-tbl imp-acc)
+  (if (not has-tbl)
+    imp-acc
+    (cons 0 (cons 0 (cons 112 (cons 1 (xa-fs-wasm-name "__indirect_function_table" (xa-fs-wasm-name "env" imp-acc))))))))
+
+;; Append `SYMTAB_TABLE` (kind 5, `WASM_SYM_UNDEFINED` = 16, table idx 0) to `WASM_SYMBOL_TABLE` when `has-tbl`.
+(def xa-be-wasm-p3-enc-tbl-sym (has-tbl tbl-si st-acc smap)
+  (if (not has-tbl)
+    (cons st-acc smap)
+    (cons (xa-obj-wasm-uleb 0 (xa-obj-wasm-uleb 16 (cons 5 st-acc)))
+          (put smap tbl-si "__indirect_function_table"))))
+
+;; Map one `extern-c` scalar/pointer/c-fn type into `(cons wasm-vt ptr-p)` (Clang Wasm32 C ABI).
+(def- xa-fs-wasm-extc-ty-spec (ty allow-fp)
+  (cond
+    ((or (eq ty 'i64) (eq ty 'u64)) (cons 126 nil))
+    ((or (eq ty 'i32) (eq ty 'u32) (eq ty 'usize) (eq ty 'isize) (eq ty 'i16) (eq ty 'u16) (eq ty 'i8) (eq ty 'u8) (eq ty 'bool)) (cons 127 nil))
+    ((or (eq ty 'c-ptr) (and (pairp ty) (or (eq (car ty) 'ptr) (eq (car ty) 'c-fn)))) (cons 127 t))
+    ((and allow-fp (eq ty 'f32)) (cons 125 nil))
+    ((and allow-fp (eq ty 'f64)) (cons 124 nil))
+    (t (error (cat "freestanding wasm32-none: unsupported extern-c type " (str ty))))))
+
+;; Map `extern-c` parameter kinds list `(pty ...)` to `((vt . ptr-p) ...)` (flattening slices to `(i32, i64)`).
+(def- xa-fs-wasm-extc-pspecs (ps allow-fp acc)
+  (if (null ps)
+    (reverse acc)
+    (let ((k (car ps)))
+      (if (or (eq k 'slice-ro) (eq k 'slice-mut))
+        (xa-fs-wasm-extc-pspecs (cdr ps) allow-fp (cons (cons 126 nil) (cons (cons 127 t) acc)))
+        (xa-fs-wasm-extc-pspecs (cdr ps) allow-fp (cons (xa-fs-wasm-extc-ty-spec k allow-fp) acc))))))
+
+;; Build `csym -> (list csym param-specs ret-vts)` map from parsed `extern-c` records, rejecting variadic on Wasm32.
+(def xa-fs-wasm-build-extc-map (recs allow-fp m)
+  (if (null recs)
+    m
+    (let* ((r (car recs)) (csym (nth 1 r)) (ps (nth 2 r)) (rt (nth 3 r)) (var-p (nth 5 r)))
+      (if var-p
+        (error (cat "freestanding wasm32-none: variadic extern-c is not supported on wasm32: " csym))
+        (let ((pspecs (xa-fs-wasm-extc-pspecs ps allow-fp nil))
+              (rvts (if (eq rt 'void) nil (list (car (xa-fs-wasm-extc-ty-spec rt allow-fp))))))
+          (xa-fs-wasm-build-extc-map (cdr recs) allow-fp (put m csym (list csym pspecs rvts))))))))
+
+;; Push `call.ext.raw` arguments onto the Wasm stack with checked u32 narrowing for pointers and exact scalar valtypes.
+(def xa-fs-wasm-push-extc-args (args pspecs fx acc)
+  (cond
+    ((and (null args) (null pspecs)) acc)
+    ((or (null args) (null pspecs)) (error "freestanding wasm32-none: extern-c call arity mismatch"))
+    (t
+     (let* ((sp (car pspecs)) (vt (car sp)) (ptr-p (cdr sp))
+            (a1 (if ptr-p
+                  (xa-fs-wasm-narrow-u32 (car args) fx acc)
+                  (xa-fs-wasm-push-op (car args) vt fx acc))))
+       (xa-fs-wasm-push-extc-args (cdr args) (cdr pspecs) fx a1)))))
+
+;; Collect deterministic list of used `extern-c` entries `(csym param-specs ret-vts)` preserving declaration order.
+(def xa-fs-wasm-used-extcs (recs extc-map used-m seen acc)
+  (if (null recs)
+    (reverse acc)
+    (let ((csym (nth 1 (car recs))))
+      (if (and (has used-m csym) (not (has seen csym)))
+        (xa-fs-wasm-used-extcs (cdr recs) extc-map used-m (put seen csym t) (cons (get extc-map csym) acc))
+        (xa-fs-wasm-used-extcs (cdr recs) extc-map used-m seen acc)))))
+
+;; Extract Wasm param valtype list from `((vt . ptr-p) ...)`.
+(def- xa-fs-wasm-pspec-vts (ps acc)
+  (if (null ps) (reverse acc) (xa-fs-wasm-pspec-vts (cdr ps) (cons (car (car ps)) acc))))
+
+;; Intern function types for all used `extern-c` imports, returning `(list extc-tis-fwd types-rev tmap next)`.
+(def xa-fs-wasm-intern-extcs (ecs types-rev tmap next idxs)
+  (if (null ecs)
+    (list (reverse idxs) types-rev tmap next)
+    (let* ((e (car ecs))
+           (pvts (xa-fs-wasm-pspec-vts (nth 1 e) nil))
+           (r (xa-fs-wasm-intern-sig pvts (nth 2 e) types-rev tmap next)))
+      (xa-fs-wasm-intern-extcs (cdr ecs) (nth 1 r) (nth 2 r) (nth 3 r) (cons (nth 0 r) idxs)))))
+
+;; Build `csym -> (cons func-idx sym-idx)` map, `IMPORT` entries, and `WASM_SYMBOL_TABLE` entries for used `extern-c`.
+(def xa-fs-wasm-enc-extcs (ecs tis fidx si imp-acc sym-acc smap idx-m)
+  (if (null ecs)
+    (list imp-acc sym-acc smap idx-m)
+    (let* ((csym (nth 0 (car ecs))) (ti (car tis))
+           (imp1 (xa-obj-wasm-uleb ti (cons 0 (xa-fs-wasm-name csym (xa-fs-wasm-name "env" imp-acc)))))
+           (sym1 (xa-obj-wasm-uleb fidx (xa-obj-wasm-uleb 16 (cons 0 sym-acc)))))
+      (xa-fs-wasm-enc-extcs (cdr ecs) (cdr tis) (fx+ fidx 1) (fx+ si 1)
+        imp1 sym1 (put smap si csym) (put idx-m csym (cons fidx si))))))
+
+;; Emit reversed Wasm instruction tokens for a single function body after prologue `p1`.
+(def xa-fs-wasm-emit-body (blks nb cfg p1 n0 fx)
+  (if (not (null cfg))
+    (let* ((op (xa-fs-wasm-s-open (get (nth 1 cfg) -1) (list nil 0 (map)) p1))
+           (a1 (xa-fs-wasm-s-blks blks 0 nb cfg (car op) fx (cdr op)))
+           (tl (str (xa-air-term-op (xa-air-blk-term (xa-air-v-blk-at blks (fx- nb 1)))))))
+      (if (and (xa-set-has tl " ret trap ") (not (and (fx>= nb 2) (has (nth 3 cfg) (fx- nb 2)))))
+        a1
+        (xa-obj-wasm-unreachable a1)))
+    (let* ((d0 (->> p1 (xa-obj-wasm-i32-const 0) (xa-fs-wasm-lset (fx+ n0 4)) (xa-obj-wasm-loop 64)))
+           (d1 (xa-fs-wasm-open-blocks nb d0)))
+      (->> (xa-obj-wasm-br-table (xa-fs-wasm-iota 0 nb nil) 0 (xa-fs-wasm-lget (fx+ n0 4) d1))
+        (xa-fs-wasm-emit-blks blks 0 nb fx)
+        xa-obj-wasm-unreachable
+        xa-obj-wasm-end
+        xa-obj-wasm-unreachable))))
 
 ;; Read unsigned LEB128 from binary string `bs` starting at `pos`, returning `(val . next-pos)`.
 (def- xa-fs-wasm-rd-uleb (bs pos n val sh)
@@ -1005,3 +1321,23 @@
         (progn
           (xa-fs-cleanup-tmps (xa-ffi-cstr-saved-regs staged nil))
           (error (cat "freestanding: failed publishing output " (cat dst (cat ": " (str (if (vecp r) (vec-ref r 1) r)))))))))))
+
+;; Scan forward token list of one body for `'r-trap` / `'r-sp` / `'r-sp-root` / `'r-chk` / `'r-extc` usage and byte length.
+(def- xa-fs-wasm-scan-toks-ext (toks blen has-tr has-sp has-spr chks used-ec)
+  (if (null toks)
+    (list blen has-tr has-sp has-spr chks used-ec)
+    (let ((x (car toks)))
+      (if (pairp x)
+        (xa-fs-wasm-scan-toks-ext (cdr toks) (fx+ blen 5)
+          (or has-tr (eq (car x) 'r-trap)) (or has-sp (eq (car x) 'r-sp))
+          (or has-spr (eq (car x) 'r-sp-root)) (if (eq (car x) 'r-chk) (fx+ chks 1) chks)
+          (if (eq (car x) 'r-extc) (put used-ec (nth 1 x) t) used-ec))
+        (xa-fs-wasm-scan-toks-ext (cdr toks) (fx+ blen 1) has-tr has-sp has-spr chks used-ec)))))
+
+;; Scan all compiled function bodies for total trap/sp/sp-root/simd/chk/extc usage and per-body lengths.
+(def xa-fs-wasm-scan-bodies-ext (bodies has-tr has-sp has-spr has-simd chks used-ec lens-rev)
+  (if (null bodies)
+    (list has-tr has-sp (reverse lens-rev) has-simd has-spr chks used-ec)
+    (let* ((b (car bodies)) (r (xa-fs-wasm-scan-toks-ext (nth 1 b) 0 has-tr has-sp has-spr 0 used-ec)))
+      (xa-fs-wasm-scan-bodies-ext (cdr bodies) (nth 1 r) (nth 2 r) (nth 3 r) (or has-simd (nth 2 b))
+        (fx+ chks (nth 4 r)) (nth 5 r) (cons (nth 0 r) lens-rev)))))

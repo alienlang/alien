@@ -1916,7 +1916,9 @@
     (s10-forge alien irv d tg "e10" (cat "(struct-layout Arr (a (array u8 32)))\n(extern-leaf e10 ((a i64) (b i64) (c i64) (e i64) (g i64) (h i64) (j i64) (k i64) (m i64) (n i64)) -> i64)\n"
         "(def f ((p (ptr Arr)) (x i64)) -> i64 (let ((r i64 (call-leaf e10 1 2 3 4 5 6 7 8 9 10))) (return (+ r (field-at Arr a p (bit-and x 15))))))\n") nil
       (list (list "@" "e10:10:gpr:0" "")
-            (list (if x64 "@ (28 3 3) (5 \"e\" \"rt_prim_oob\") (2 1 4 24) (4 1 10) (40 1 3 1)" "@ (cbz 23 \"rt_prim_oob\") (ldr-x 1 31 8) (movz 1 10 0) (ldr-rb 1 23 1 0)") "e10:10:gpr:0" "")
+            (list (if x64 "@ (28 3 3) (5 \"e\" \"rt_prim_oob\") (4 1 10) (40 1 3 1)" "@ (cbz 23 \"rt_prim_oob\") (movz 1 10 0) (ldr-rb 1 23 1 0)") "e10:10:gpr:0" "")
+            (list (if x64 "@ (28 3 3) (5 \"e\" \"rt_prim_oob\") (2 1 4 24) (4 1 10) (40 1 3 1)" "@ (cbz 23 \"rt_prim_oob\") (ldr-x 1 31 8) (movz 1 10 0) (ldr-rb 1 23 1 0)") "e10:10:gpr:0"
+              (if x64 "read of stack bytes this frame has not written" "read of unwritten stack bytes"))
             (list (if x64 "@ (28 3 3) (5 \"e\" \"rt_prim_oob\") (2 1 4 24) (40 1 3 1)" "@ (cbz 23 \"rt_prim_oob\") (ldr-x 1 31 8) (ldr-rb 1 23 1 0)") "e10:10:gpr:0" "out-of-bounds access on (ptr arr)")))
     ;; A borrowed last argument has no length after it, so it is a pointer without `:p1`.
     (s10-forge alien irv d tg "ps1" (cat box "(extern-object g_u u64 :count 2)\n(extern-leaf ps1 ((p (ptr Box) :borrowed)) -> i64)\n(def f ((p (ptr Box))) -> i64 (return (+ (load-u64 g_u 0) (call-leaf ps1 p))))\n") eo

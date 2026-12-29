@@ -2731,25 +2731,11 @@
 ;;; Typed Alien-S Wave B3 (--allow-fp-simd) Runtime Table & x86-64 FP/SIMD + ISR Audits
 ;;; ============================================================================
 
-;; Return true when `rt-tbls` carries the `--allow-fp-simd` marker symbol for freestanding/Alien-S FP/SIMD MIR.
-(def xav-rt-allow-fp-simd-p ((rt-tbls any)) -> bool
-  (if (pairp rt-tbls)
-    (xav-list-fold (lambda ((acc bool) x) -> bool (or acc (eq x 'allow-fp-simd))) nil rt-tbls)
-    nil))
-
-;; Return `rt-tbls` marked to permit baseline SSE2/NEON FP/SIMD MIR under freestanding `--strict-unpriv`.
-(def xav-rt-with-allow-fp-simd ((rt-tbls list)) -> list
-  (append rt-tbls (list 'allow-fp-simd)))
-
 ;; Return true when `rt-tbls` carries the freestanding `*-none` target marker.
 (def xav-rt-fs-target-p ((rt-tbls any)) -> bool
   (if (pairp rt-tbls)
     (xav-list-fold (lambda ((acc bool) x) -> bool (or acc (eq x 'fs-target))) nil rt-tbls)
     nil))
-
-;; Return `rt-tbls` marked as verifying a freestanding `*-none` target dump.
-(def xav-rt-with-fs-target ((rt-tbls list)) -> list
-  (append rt-tbls (list 'fs-target)))
 
 ;; True when x86-64 MIR opcode `op` is a floating-point, SIMD, or `popcnt` instruction.
 (def xav-amir-x64-fp-op-p ((op i64)) -> bool
@@ -2959,6 +2945,9 @@
               (or (and (or (fx= op 24) (fx= op 27) (fx= op 163)) (equal (xav-i1 ins) (xav-i2 ins)))
                   (and (fx= op 4) (equal (xav-i2 ins) 0))))
          (xav-amir-zinit-body-base imap (fx+ i 1) be ir base saw-st saw-inc lea-k lea-b lea-d sbase sreg soff saw-rest))
+        ((and (not saw-st) (not saw-inc) (fx>= lea-b 0) (fx= op 23) (equal (xav-i1 ins) lea-b) (equal (xav-i2 ins) ir)
+              (fx< (fx+ i 1) be) (equal (at imap (fx+ i 1)) (list 142 lea-b 0 0)))
+         (xav-amir-zinit-body-base imap (fx+ i 2) be ir lea-b t nil lea-k lea-b lea-d sbase sreg soff saw-rest))
         ((and (not saw-st) (not saw-inc) (fx= op 188) (equal (xav-i2 ins) ir) (not (equal (xav-i1 ins) ir))
               (fx= (xav-list-len ins) 4) (fixnump (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx< (xav-i1 ins) 16)
               (or (fx< lea-b 0) (fx= (xav-i1 ins) lea-b)))
@@ -2971,11 +2960,12 @@
         (t -1)))))
 
 ;; Match AArch64 zero-init loop body `v[i..be)` doing `(str-rx 31 B I 0)` + `(add-i I I 8)` (with optional remat
-;; `(sub-i[12] B 29 k)` base computation); returns GPR `B`, `(vec 'fp disp)`, or `-1`.
+;; `(sub-i[12] B 29 k)` or, in a realigned frame, `(add-i[12] B 31 k)` base computation); returns GPR `B`, `(vec 'fp disp)`,
+;; `(vec 'sp disp)`, or `-1`.
 (def xav-a64-zinit-body-base ((v vec) (i i64) (be i64) (ir i64) (base i64) (saw-st bool) (saw-inc bool)
                               (lea-b i64) (lea-d i64)) -> any
   (if (fx>= i be)
-    (if (and saw-st saw-inc (fx>= base 0)) (if (fx>= lea-b 0) (vec 'fp lea-d) base) -1)
+    (if (and saw-st saw-inc (fx>= base 0)) (if (fx>= lea-b 0) (vec (if (fx< lea-d 0) 'fp 'sp) lea-d) base) -1)
     (let* ((ins (at v i)) (op (car ins)))
       (cond
         ((or (eq op 'lbl) (eq op 'nop) (eq op 'align32))
@@ -2989,6 +2979,14 @@
               (fixnump (xav-i3 ins)) (fx> (xav-i3 ins) 0) (fx<= (xav-i3 ins) 4095)
               (fx<= lea-d -4096) (fx= (fxand (fx- 0 lea-d) 4095) 0))
          (xav-a64-zinit-body-base v (fx+ i 1) be ir base saw-st saw-inc lea-b (fx- lea-d (xav-i3 ins))))
+        ((and (not saw-st) (fx< lea-b 0) (or (eq op 'add-i) (eq op 'add-i12)) (equal (xav-i2 ins) 31)
+              (fixnump (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx< (xav-i1 ins) 28) (not (fx= (xav-i1 ins) ir))
+              (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 0) (fx<= (xav-i3 ins) (if (eq op 'add-i12) 16 4095)))
+         (xav-a64-zinit-body-base v (fx+ i 1) be ir base saw-st saw-inc (xav-i1 ins) (if (eq op 'add-i12) (fxshl (xav-i3 ins) 12) (xav-i3 ins))))
+        ((and (not saw-st) (fx>= lea-b 0) (eq op 'add-i) (equal (xav-i1 ins) lea-b) (equal (xav-i2 ins) lea-b)
+              (fixnump (xav-i3 ins)) (fx> (xav-i3 ins) 0) (fx<= (xav-i3 ins) 4095)
+              (fx>= lea-d 4096) (fx= (fxand lea-d 4095) 0))
+         (xav-a64-zinit-body-base v (fx+ i 1) be ir base saw-st saw-inc lea-b (fx+ lea-d (xav-i3 ins))))
         ((and (not saw-st) (not saw-inc) (eq op 'str-rx) (equal (xav-i1 ins) 31) (equal (xav-i3 ins) ir)
               (equal (xav-i4 ins) 0) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 28)
               (not (fx= (xav-i2 ins) ir)) (or (fx< lea-b 0) (fx= (xav-i2 ins) lea-b)))

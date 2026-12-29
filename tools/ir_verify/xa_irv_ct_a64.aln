@@ -62,7 +62,7 @@
   (let ((k (xca-cc cc)))
     (cond
       ((or (equal k "al") (equal k "nv")) 1)
-      ((and (pairp src) (equal (car src) "nzcv")) (xca-nzcv-decide cc (nth 1 src)))
+      ((and (pairp src) (equal (car src) "nzcv")) (xav-a64-nzcv-cc-eval cc (nth 1 src)))
       (t (xcb-decide k src)))))
 
 ;; Flags source of a logical result r (ands/tst set C = V = 0, so only Z is decided).
@@ -566,21 +566,6 @@
       ((fx= dec 1) (values c (xcb-set-flags st fs (xcb-cmp-src a b same)) 0 nil))
       ((fx= dec 0) (values c (xcb-set-flags st nil (list "nzcv" (nth 3 ins))) 0 nil))
       (t (values c (xcb-set-flags st (or fs (at fl 0)) nil) 0 nil)))))
-
-;; Decision of AArch64 condition cc on the constant flags nibble nz (N = 8, Z = 4, C = 2, V = 1): 1, 0, or -1 when
-;; cc is not a condition name.
-(def xca-nzcv-decide ((cc str) (nz i64)) -> i64
-  (let* ((n (fx= (fxand nz 8) 8)) (z (fx= (fxand nz 4) 4)) (cf (fx= (fxand nz 2) 2)) (v (fx= (fxand nz 1) 1))
-         (r (cond
-              ((equal cc "eq") z) ((equal cc "ne") (not z))
-              ((or (equal cc "cs") (equal cc "hs")) cf) ((or (equal cc "cc") (equal cc "lo")) (not cf))
-              ((equal cc "mi") n) ((equal cc "pl") (not n)) ((equal cc "vs") v) ((equal cc "vc") (not v))
-              ((equal cc "hi") (and cf (not z))) ((equal cc "ls") (or (not cf) z))
-              ((equal cc "ge") (eq n v)) ((equal cc "lt") (not (eq n v)))
-              ((equal cc "gt") (and (not z) (eq n v))) ((equal cc "le") (or z (not (eq n v))))
-              ((or (equal cc "al") (equal cc "nv")) t)
-              (t 'unk))))
-    (cond ((eq r 'unk) -1) (r 1) (t 0))))
 
 ;; csel/csinc/csinv/csneg and cset: constant-time selects whose result joins both arms and the flags taint.
 (def xca-step-csel ((c xai-cfg-map) st ins (idx i64))
@@ -2858,11 +2843,12 @@
             (if (fx<= s 0) (fx- s (xav-i2 ins)) 2))
            ((and (fx= op 11) (equal (xav-i1 ins) 4) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0))
             (if (and (fx<= s 0) (fx<= (fx+ s (xav-i2 ins)) 0)) (fx+ s (xav-i2 ins)) 2))
+           ((fx> (xav-x64-s3-realign-pad ins) 0) (if (fx<= s 0) (fx- s (xav-x64-s3-realign-pad ins)) 2))
            (t (bind (_rm wm _xr _xw) (xav-amir-rw-masks ins) (if (fx= (fxand wm 48) 0) s 2)))))
         ((case op ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far bl ret brk) t) (else nil)) s)
         ((and (fx= s 1) (equal ins '(stp-pre 29 30 31 -2))) 1)
         ((equal ins '(mov-rr 29 31)) (if (fx= s 1) 0 2))
-        ((equal ins '(mov-rr 31 29)) (if (fx<= s 0) 0 2))
+        ((xav-a64-restore-sp-p ins) (if (fx<= s 0) 0 2))
         ((equal ins '(ldp-post 29 30 31 2)) (if (fx= s 0) 1 2))
         ((and (eq op 'sub-i) (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 31) (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 0))
          (if (fx<= s 0) (fx- s (xav-i3 ins)) 2))
@@ -2876,6 +2862,7 @@
          (if (fx<= s 0) (fx+ s (fx* 8 (xav-i4 ins))) 2))
         ((and (eq op 'ldp-post) (equal (xav-i3 ins) 31) (fixnump (xav-i4 ins)) (fx> (xav-i4 ins) 0))
          (let ((d (fx* 8 (xav-i4 ins)))) (if (and (fx<= s 0) (fx<= (fx+ s d) 0)) (fx+ s d) 2)))
+        ((fx> (xav-a64-s3-realign-pad ins) 0) (if (fx<= s 0) (fx- s (xav-a64-s3-realign-pad ins)) 2))
         ((or (eq op 'stp-pre) (eq op 'ldp-post)
              (not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit 29)) 0))
              (and (case op ((mov-rr add-i add-i12 sub-i sub-i12 add-ext sub-ext add-r sub-r) t) (else nil))
@@ -2960,3 +2947,40 @@
            (if (not ok) (values nil msg (vec))
              (let (((v0 (!vec any)) (vec-make n 2)))
                (values t "OK" (xav-raw-s-sp-fill "x64" 0 nb bmap imap in-m v0))))))))))
+
+;; Refine `st` on `bcond cc` (`taken-p`: branch taken vs fallthrough) using pending `om[640]` (`ridx < len(rv)*8` or `< len(rv)`).
+(def xav-a64-gc-fxv-bcond ((st vec) (cc str) (taken-p bool)) -> vec
+  (let ((om (at st 15)))
+    (if (not (has om 640))
+      st
+      (let* ((p (get om 640)) (sc8 (not (fx= (fxand p 1024) 0))) (ri (fxand (fxshr p 5) 31)) (rv (fxand p 31))
+             (om0 (del om 640))
+             (ok (if taken-p
+                   (or (equal cc "cc") (equal cc "lo") (equal cc "b"))
+                   (or (equal cc "cs") (equal cc "hs") (equal cc "ae")))))
+        (put st 15 (if (and ok (fx= (get-or om0 (fx+ 600 rv) 0) 1)) (put om0 (fx+ 600 ri) (fx+ (if sc8 82 50) rv)) om0))))))
+
+;; Build merged `(100..104)` discriminant correlation preserving `ca`'s correlation against `cb`/`eb`/`sa-b`, or nil.
+(def xav-a64-merge-disc-keep ((c1 xai-int-int-map) (ca xai-int-int-map) (cb xai-int-int-map)
+                              (eb xai-int-int-map) (sa-b i64)) -> any
+  (if (not (and (has ca 100) (has ca 101)))
+    nil
+    (let* ((k (get ca 100)) (w (get ca 101)) (dr0 (get-or ca 102 0))
+           (dm (get-or ca 104 (xav-bit dr0)))
+           (clean-b (if (fx< w 0) (fx= (fxand (get-or eb w 0) 18) 0) (fx= (fxand sa-b w) 0)))
+           (same-b (and (has cb 100) (has cb 101) (fx= (get cb 100) k) (fx= (get cb 101) w)))
+           (dmb (if same-b (fxand dm (get-or cb 104 (xav-bit (get-or cb 102 0)))) 0))
+           (mr (xav-a64-disc-match-dr dm cb k))
+           (ndm (cond (clean-b dm) ((fx> dmb 0) dmb) ((fx>= mr 0) (xav-bit mr)) (t 0))))
+      (if (fx= ndm 0)
+        nil
+        (let* ((dr (if (not (fx= (fxand ndm (xav-bit dr0)) 0)) dr0 (xav-a64-first-bit ndm 0)))
+               (m0 (put (put (put c1 100 k) 101 w) 102 dr))
+               (m (if (not (fx= ndm (xav-bit dr))) (put m0 104 ndm) m0)))
+          (if (and (has ca 103)
+                   (let ((sw (get ca 103)))
+                     (or (fx= (fxand (get-or eb sw 0) 18) 0)
+                         (and same-b (fx> dmb 0) (fx= (fxand ndm (fxxor dmb 1073741823)) 0)
+                              (has cb 103) (fx= (get cb 103) sw))
+                         (and (fx= ndm (xav-bit dr)) (has cb dr) (xav-a64-k48-p (get cb dr)) (fx= (get cb dr) k)))))
+            (put m 103 (get ca 103)) m))))))

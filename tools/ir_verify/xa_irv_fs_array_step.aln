@@ -2,7 +2,7 @@
 ;;; tools/ir_verify/xa_irv_fs_array_dom.aln: memory checks, x86-64 and AArch64 instructions, and the per-function
 ;;; worklist. Calls are in tools/ir_verify/xa_irv_fs_array_call.aln.
 ;;;
-;;; Module environment `m`:  `#(functions x64 ext-leaves meta static-rows live-in-masks)`.
+;;; Module environment `m`:  `#(functions x64 ext-leaves meta static-rows live-in-masks extern-signatures)`.
 ;;; Function record `fe`:    `#(insts labels count ptr-rows slice-rows array-rows row-index thresholds loop-heads name)`.
 ;;; Environment `e`:         `#(m fe strict lax pass)`; a `pass` that is a multiple of 8 runs the worklist, any other
 ;;;                          narrows; array rows are enforced only when `strict`. A `lax` pass skips

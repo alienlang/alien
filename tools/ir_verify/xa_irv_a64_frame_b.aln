@@ -6,8 +6,8 @@
 ;; `DLV` + `FRESH` for any dead `x1..x7` lanes so a verified multi-value receive cascade can revive them.
 (def xav-a64-step-post ((ins list) (st vec) (nst vec) (mv-en bool)) -> vec
   (let ((op (car ins)))
-    (if (and (fx= (at st 31) 0)
-             (not (case op ((bl blr str-x stur-x stp-off stp-pre ldr-x ldur-x) t) (else nil))))
+    (if (and (fx= (at st 31) 0) (not (has (at st 13) 179999))
+             (not (case op ((bl blr str-x stur-x str-rx stp-off stp-pre ldr-x ldur-x ldp-off) t) (else nil))))
       nst
       (let* ((n0 (cond
                    ((fx= (at st 33) 0) nst)
@@ -20,7 +20,8 @@
                      (let ((w (fx+ boff (xav-i3 ins))))
                        (put n0 23 (put (at n0 23) w (fxor (get-or (at n0 23) w 0) 4)))))
                    n0))
-             (n2 (xav-a64-hdlv-post ins st n1)))
+             (n1b (xav-a64-s3-mark-ptbl-post ins op st n1))
+             (n2 (xav-a64-hdlv-post ins st n1b)))
         (if (or (eq op 'bl) (eq op 'blr))
           (let* ((cd7 (if (and mv-en (not (fx= (fxand (at st 20) 16) 0))) (fxand (at n2 33) 254) 0))
                  (h0 (fxor (at n2 31) (xav-a64-dead-bits 196608)))
@@ -74,6 +75,7 @@
         (fxand (fxor (at a 16) (at b 16))
           (fxand (fxor (xav-a64-dead-m ha) (fxxor (xav-a64-all-ptr-mask a) -1))
             (fxor (xav-a64-dead-m hb) (fxxor (xav-a64-all-ptr-mask b) -1))))))))
+
 ;; True when `ins` is the receive's `csel d k s "gt"` reviving dead lane k (1..7, still in DLV of `h`) into d: the flags
 ;; satisfy `gt` only when the entry marker equals x29 and the entry count exceeds J >= k (GTV), so a selected x_k holds
 ;; a delivered value, and s (the tagged nil selected otherwise) holds no pointer, static address or dead lane.
@@ -83,6 +85,7 @@
          (and (fixnump d) (fx>= d 0) (fx< d 31) (fixnump k) (fx>= k 1) (fx<= k (fxand (fxshr h 12) 7))
               (not (fx= (fxand h (xav-bit k)) 0)) (fixnump s) (fx>= s 0) (fx< s 31)
               (fx= (fxand (fxor (xav-a64-all-ptr-mask st) (fxor (at st 25) (at st 33))) (xav-bit s)) 0)))))
+
 ;; Handler delivery facts after `ins` from state `st` with facts `h` (xav-a64-hdlv-post): a call ends them; a write
 ;; retires the lanes and the marker/count registers it overwrites; a store overlapping TC [216, 232) ends FRESH; a load of
 ;; the marker or count while FRESH records its register (xav-a64-hdlv-loads); the flag facts follow xav-a64-hdlv-flags.
@@ -96,12 +99,14 @@
       (bind (mr cr) (xav-a64-hdlv-loads ins st fresh (fxand (fxshr h 15) keep) (fxand (fxshr h 33) keep))
         (fxor dlv (fxor (if (and fresh (not (xav-a64-hdlv-mv-store-p ins st))) 256 0)
                     (fxor (fxand h 512) (fxor (xav-a64-hdlv-flags ins st h) (fxor (fxshl mr 15) (fxshl cr 33))))))))))
+
 ;; True when store `ins` may write the multi-value count or marker (TC bytes [216, 232) through x28 or a TC pointer).
 (def- xav-a64-hdlv-mv-store-p ((ins list) (st vec)) -> bool
   (bind (is-st base lo hi) (xav-a64-store-span ins)
     (and is-st
          (bind (is-tc toff) (xav-a64-tc-base-off base (at st 14))
            (and is-tc (fx< (fx+ toff lo) 232) (fx> (fx+ toff hi) 216))))))
+
 ;; Entry marker / count registers `(mr cr)` (x0..x17 masks, written registers already retired) after `ins`: while FRESH
 ;; a qword load of the marker [x28 + 224] or the count [x28 + 216] (ldr-x, ldur-x, or either half of an ldp-off with two
 ;; distinct destinations, through x28 or an exact TC pointer) records its destination.
@@ -117,6 +122,7 @@
                  (b2 (if (and (eq op 'ldp-off) (fx< (xav-i2 ins) 18)) (xav-bit (xav-i2 ins)) 0)))
             (values (fxor mr (fxor (if (fx= t0 224) b1 0) (if (fx= t0 216) b2 0)))
               (fxor cr (fxor (if (fx= t0 216) b1 0) (if (fx= t0 208) b2 0))))))))))
+
 ;; Flag facts (EQM, GTV and J of xav-a64-hdlv-post, at their bit positions) after `ins`: `cmp-r m 29` (either order)
 ;; with an entry-marker m in the active frame gives EQM; `ccmp-i c j 4 cc` with an entry-count c gives GTV with J =
 ;; min(j, 7) when `cc` is "eq" under EQM or "gt" under GTV (a failed condition sets NZCV 4, so `gt` fails); `cmp-i c j`
@@ -142,6 +148,7 @@
            (fxor 2048 (fxshl (if (fx< j 7) j 7) 12))
            0)))
       (else 0))))
+
 ;; Return the unique `eslots` key `w < 0` with `sa` bit 2 set in `ea` and clear in `eb`, or `0` if none / multiple.
 (def- xav-a64-disc-uniq-slot ((ea xai-int-int-map) (eb xai-int-int-map)) -> i64
   (map-fold
@@ -153,10 +160,12 @@
         (t 1)))
     0
     ea))
+
 ;; xav-a64-refine-branch plus the receive's marker check (EQM/MKOK), sound multi-value `x0`-discriminant clearing, and
 ;; tag-5 high-half (`clo-gen`) clearing when every address-taken closure's static `x0` return is proven `(x0 & 7) != 5`.
 (def xav-a64-refine-branch-mv ((imap vec) (s i64) (e i64) (st vec) (sa-info vec)) -> (values vec vec)
-  (bind (st-t0 st-f0) (xav-a64-refine-branch imap s e st)
+  (bind (st-t0a st-f0a) (xav-a64-refine-branch imap s e st)
+    (bind (st-t0 st-f0) (xav-a64-refine-s-nz imap s e st-t0a st-f0a)
     (let* ((i0 (fx- e 1))
            (ins0 (at imap i0))
            (is-bc (eq (car ins0) 'bcond))
@@ -199,7 +208,8 @@
                 ((equal cc "eq")
                  (values (xav-a64-st-set-bit st-t 31 512)
                    (if (fx= (fxand (at st 31) 256) 0) st-f (xav-a64-st-set-bit st-f 20 16))))
-                (t (values st-t st-f))))))))))
+                (t (values st-t st-f)))))))))))
+
 ;;; ---- Inter-procedural static-label (`sa-m` / `fsa-m`) return & pass-through summary ----
 
 ;; Return the GPR return-lane mask (`x0..x7`) of function `nm` (`255` for MV publishers, `rmv-m[nm]` for raw-mv, else 1).
@@ -827,31 +837,6 @@
          (so2 (if (and nt-ok (fixnump d) (fx>= d 0) (fx< d 29)) (put (if (null so1) (map) so1) 397 (fxor (if (null so1) 0 (get-or so1 397 0)) (xav-bit d))) so1))
          (tcm1 (if (fixnump d) (xav-a64-tcm-set-nt5 tcm d nt-ok) tcm)))
     (values spm1 so2 tcm1)))
-
-;; Build merged `(100..104)` discriminant correlation preserving `ca`'s correlation against `cb`/`eb`/`sa-b`, or nil.
-(def xav-a64-merge-disc-keep ((c1 xai-int-int-map) (ca xai-int-int-map) (cb xai-int-int-map)
-                              (eb xai-int-int-map) (sa-b i64)) -> any
-  (if (not (and (has ca 100) (has ca 101)))
-    nil
-    (let* ((k (get ca 100)) (w (get ca 101)) (dr0 (get-or ca 102 0))
-           (dm (get-or ca 104 (xav-bit dr0)))
-           (clean-b (if (fx< w 0) (fx= (fxand (get-or eb w 0) 18) 0) (fx= (fxand sa-b w) 0)))
-           (same-b (and (has cb 100) (has cb 101) (fx= (get cb 100) k) (fx= (get cb 101) w)))
-           (dmb (if same-b (fxand dm (get-or cb 104 (xav-bit (get-or cb 102 0)))) 0))
-           (mr (xav-a64-disc-match-dr dm cb k))
-           (ndm (cond (clean-b dm) ((fx> dmb 0) dmb) ((fx>= mr 0) (xav-bit mr)) (t 0))))
-      (if (fx= ndm 0)
-        nil
-        (let* ((dr (if (not (fx= (fxand ndm (xav-bit dr0)) 0)) dr0 (xav-a64-first-bit ndm 0)))
-               (m0 (put (put (put c1 100 k) 101 w) 102 dr))
-               (m (if (not (fx= ndm (xav-bit dr))) (put m0 104 ndm) m0)))
-          (if (and (has ca 103)
-                   (let ((sw (get ca 103)))
-                     (or (fx= (fxand (get-or eb sw 0) 18) 0)
-                         (and same-b (fx> dmb 0) (fx= (fxand ndm (fxxor dmb 1073741823)) 0)
-                              (has cb 103) (fx= (get cb 103) sw))
-                         (and (fx= ndm (xav-bit dr)) (has cb dr) (xav-a64-k48-p (get cb dr)) (fx= (get cb dr) k)))))
-            (put m 103 (get ca 103)) m))))))
 
 ;; Find a register `r` in 30-bit mask `dm` whose exact 48-bit constant in `cb` equals `k`, or `-1`.
 (def xav-a64-disc-match-dr ((dm i64) (cb xai-int-int-map) (k i64)) -> i64
@@ -2620,7 +2605,7 @@
               (om1 (del (del (xav-a64-gc-orrm-kill (xav-a64-gc-orrm-kill-all-stk om) wm) 129) 131)))
          (values t (xav-a64-gc-mk (at st0 0) t (at st0 0) -1
                      (fxor rr wm) (fxand nfx nwm) (fxand am nwm) vn (at st0 8) (del cs 29) (at st0 10) (at st0 11) 0 -2 (fxand pf nwm) om1) "")))
-      ((and (eq op 'mov-rr) (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 29))
+      ((xav-a64-restore-sp-p ins)
        (values t (xav-a64-gc-mk (at st0 2) (at st0 1) (at st0 2) (at st0 3) rr nfx am vn (at st0 8) cs (at st0 10) (at st0 11) 0 -2 pf om) ""))
       ((and (eq op 'sub-i) (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 31))
        (values t (xav-a64-gc-mk (fx- (at st0 0) (xav-i3 ins)) (at st0 1) (at st0 2) (at st0 3) rr nfx am vn (at st0 8) cs (at st0 10) (at st0 11) (at st0 12) (at st0 13) pf om) ""))
@@ -2739,7 +2724,6 @@
     (map-fold (lambda ((acc xai-int-int-map) (k i64) _v) -> xai-int-int-map
                 (if (and (fx>= k 0) (fx< k 31) (not (fx= (fxand wm (xav-bit k)) 0))) (del acc k) acc))
       cs cs)))
-
 ;; Routine whose argument lanes transfer `ins` at `i` really fills: the raw-word store an `rt_tail_guard`
 ;; transfer forwards to through x10 (xav-a64-csp-raw-word-tgt), else its named target `tgt`. Without this the
 ;; AIR-free GC pass saw only `rt_tail_guard`, which has no tagged lanes of its own, so a raw word reached a
@@ -2971,7 +2955,6 @@
                 (bind (w1 m1) (if (fx>= ti 0) (xav-a64-gc-push ti st-t rest in-m) (values rest in-m))
                   (bind (w2 m2) (if (fx< (fx+ bi 1) (vec-len bmap)) (xav-a64-gc-push (fx+ bi 1) st-f w1 m1) (values w1 m1))
                     (xav-a64-gc-wl w2 m2 bmap imap l2b jtbls meta-ngc sn ln lf fn-name (fx+ steps 1) lim))))))))))))
-
 ;; (`xav-a64-gc-verify-fn` .. `xav-a64-gc-verify-mod-loop` live in `tools/xa_ir_verify.aln`.)
 
 ;; First arm of token `x` (nested `csel` arms included) that names a value no tagged lane may take, or nil.
@@ -2986,7 +2969,6 @@
   (let ((rb (xav-a64-csp-raw-leaf b tys gcs)))
     (if (pairp rb) (list 'csel a rb)
       (xav-a64-csp-sel-keep-raw (xav-a64-csp-csel-tok a 'tag0 gcs) a b tys gcs))))
-
 ;; Token `t0` of a select of `a` and `b`, as a `csel` that still names a raw arm the merge would forget (a raw counter
 ;; is tag-000 too). Only an arm as GC-safe as `t0` is kept, so every predicate that recurses over `csel` still agrees;
 ;; the trailing `t0` tells a check of types (xav-a64-csp-gc-word-bad) that the word was GC-safe all the same.
@@ -2996,3 +2978,5 @@
          (ra (if lost (funcall ok (xav-a64-csp-raw-leaf a tys gcs)) nil))
          (rb (if lost (funcall ok (xav-a64-csp-raw-leaf b tys gcs)) nil)))
     (if (and (null ra) (null rb)) t0 (list 'csel (if (null ra) t0 ra) (if (null rb) t0 rb) t0))))
+
+;; (`xav-a64-gc-verify-fn` .. `xav-a64-gc-verify-mod-loop` live in `tools/xa_ir_verify.aln`.)
