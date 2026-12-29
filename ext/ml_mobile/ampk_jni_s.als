@@ -1,6 +1,7 @@
-;;; Android JNI handle transitions, marshalling and the action sequence of every native call.
-;;; Operations are numbered by the enum of ampk_jni.c, which pins them: OPEN is 11 and HANDLE, which only closes, is 12.
-;;; The text table has a row of five diagnostics for each: argument, buffer, runtime error, missing result, and full.
+;;; Android JNI handle transitions, marshalling and the sequence of calls of every native method.
+;;; Operations are numbered by the enum of ampk_jni.c: 0 tokenize, 1 prefill, 2 logits, 3 token bytes, 4 image, 5 VAD,
+;;; 6 sample, 7 audio, 8 VAD reset, 9 append, 10 reset, 11 open, 12 close and 13 decode. The text table has a row of five
+;;; diagnostics for each, argument, buffer, runtime error, missing result and full, but decode shares that of sample.
 ;;; Compile with --allow-static-mut, because the live handle table is static storage of this file.
 
 ;; Handle transition on a table of 64 slots, each a model address, the generation of its handle and a busy flag. Returns the
@@ -33,16 +34,18 @@
           (return model))))
     (return 0)))
 
-(def ampk_jni_path ((src (slice u8)) (dst (slice u8 mut)) (n i64) (threads i64) (weights i64) (ceiling i64)) -> i64
-  (if (or (= (len src) -2) (<= n 0) (>= n 4096) (< threads 0) (< weights 0) (< ceiling 0)) (return -1))
-  (if (or (slice-null? src) (slice-null? dst) (< (len src) n) (<= (len dst) n)) (return -2))
-  (let ((i i64 0))
-    (while (and (< i n) (>= i 0) (< i (len src)) (< i (len dst)))
-      (let ((c i64 (at src i)))
-        (if (= c 0) (return -2))
-        (put! dst i c))
-      (set! i (+ i 1)))
-    (if (!= i n) (return -2)))
+;; Copy a path of n bytes from a direct buffer and terminate it. A capacity of -2 stands for a missing buffer.
+(def ampk_jni_path ((p i64) (cap i64) (dst (slice u8 mut)) (n i64) (threads i64) (weights i64) (ceiling i64)) -> i64
+  (if (or (= cap -2) (<= n 0) (>= n 4096) (< threads 0) (< weights 0) (< ceiling 0)) (return -1))
+  (if (or (= p 0) (slice-null? dst) (< cap n) (<= (len dst) n)) (return -2))
+  (let ((src (slice u8) (slice-from-addr p n)))
+    (let ((i i64 0))
+      (while (and (< i n) (>= i 0) (< i (len src)) (< i (len dst)))
+        (let ((c i64 (at src i)))
+          (if (= c 0) (return -2))
+          (put! dst i c))
+        (set! i (+ i 1)))
+      (if (!= i n) (return -2))))
   (put! dst n 0)
   (return 0))
 
@@ -86,42 +89,130 @@
       (return 1))
     (return 0)))
 
-;; One native method call, mirrored by jni_call in ampk_jni.c.
+;; One native method call, mirrored by jni_call in ampk_jni.c. C sets the words up to out, makes the calls and stores what each
+;; returns in rc. The rest from script on is private. It ends with the 64 bytes of an ampk_open_opts, from weights on.
 (struct-layout JniCall
-  (script i64) (phase i64) (handle i64) (move i64) (outcome i64) (rc i64) (result i64) (text i64)
-  (op u32) (a i32) (b i32) (cap i32) (value i32) (prob u32)
-  (in c-ptr) (in_cap i64) (out c-ptr) (out_cap i64) (model c-ptr) (code i32) (message c-ptr) (data c-ptr) (n u64))
-
-;; ampk_open_opts at the start of jni_open. The path buffer follows it.
-(struct-layout JniOpen
+  (op u64) (handle i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)
+  (temperature u64) (top_k u64) (top_p u64) (min_p u64) (penalty u64) (seed u64)
+  (env c-ptr) (mutex c-ptr) (error c-ptr) (path c-ptr) (in c-ptr) (out c-ptr)
+  (rc i64) (result i64)
+  (arg0 i64) (arg1 i64) (arg2 i64) (arg3 i64) (arg4 i64) (arg5 i64) (arg6 i64) (arg7 i64) (arg8 i64)
+  (script i64) (phase i64) (last i64) (move i64) (outcome i64) (text i64)
+  (in_p c-ptr) (in_cap i64) (out_p c-ptr) (out_cap i64) (cap i64)
+  (model c-ptr) (code i32) (message c-ptr) (data c-ptr) (n u64) (value i32) (prob u32)
   (weights i32) (max_ctx u32) (threads i32) (backend u32) (ceiling u64) (margin u64) (no_avail u32) (no_pin u32)
   (max_input u32) (tier c-ptr) (policy u32))
 
 ;; The live handle table. Only ampk_jni_step uses it, while C holds the mutex.
 (static-buf AMPK_JNI_SLOTS 1024)
 
-;; Normalize the flags of the options and copy the path behind them.
-(def- jni-open ((open (slice u8 mut)) (path (slice u8)) (n i64)) -> i64
-  (if (or (slice-null? open) (< (len open) (+ (sizeof JniOpen) 4096))) (return -2))
-  (field-put! JniOpen no_avail open 0 (if (= (field-get JniOpen no_avail open 0) 0) 0 1))
-  (field-put! JniOpen no_pin open 0 (if (= (field-get JniOpen no_pin open 0) 0) 0 1))
-  (slice-sub dst open (sizeof JniOpen) 4096)
-  (return (call-leaf ampk_jni_path path dst n (field-get JniOpen threads open 0) (field-get JniOpen weights open 0)
-                     (field-get JniOpen ceiling open 0))))
+;; Fill the options from the Java arguments, length, threads, weights, ceiling and the two flags, and copy the path.
+(def- jni-open ((k (slice u8 mut)) (path (slice u8 mut))) -> i64
+  (let ((threads i64 (field-get JniCall a1 k 0)) (weights i64 (field-get JniCall a2 k 0))
+        (ceiling i64 (field-get JniCall a3 k 0)))
+    (field-put! JniCall threads k 0 threads)
+    (field-put! JniCall weights k 0 weights)
+    (field-put! JniCall ceiling k 0 ceiling)
+    (field-put! JniCall no_pin k 0 (if (= (field-get JniCall a4 k 0) 0) 0 1))
+    (field-put! JniCall no_avail k 0 (if (= (field-get JniCall a5 k 0) 0) 0 1))
+    (return (call-leaf ampk_jni_path (field-get JniCall in_p k 0) (field-get JniCall in_cap k 0) path
+                       (field-get JniCall a0 k 0) threads weights ceiling))))
 
-;; Next action of a native method call: an operation of ampk_jni.c, whose runtime call C then makes, or PROBE (13),
-;; LOCK (14), COPY (15), DISCARD (16), REPORT (17), DONE (18), UNLOCK (19) or DECODE (22). Asking for UNLOCK also makes the
-;; handle transition. script holds the actions already decided, five bits each from the lowest. Once it is empty, phase
-;; tells what has just finished: nothing (0), a handle transition (1), the logits probe (2) or a runtime call (3). text is
-;; the diagnostic, as an index of ampk_jni_text, or -1 for none.
-(def ampk_jni_step ((k (slice u8 mut)) (arg (slice u8 mut)) (in (slice u8))) -> i64
-  (if (or (slice-null? k) (< (len k) (sizeof JniCall))) (return 18))
+;; Check the arguments of an operation once its buffers are known. Negative results are those of ampk_jni_path and
+;; ampk_jni_buffers.
+(def- jni-check ((k (slice u8 mut)) (path (slice u8 mut)) (op i64)) -> i64
+  (if (= op 11) (return (call-leaf jni-open k path)))
+  (if (and (u> op 5) (!= op 7)) (return 0))
+  (let ((checked i64 (call-leaf ampk_jni_buffers (if (= op 7) 1 op) (field-get JniCall out_p k 0)
+                                (field-get JniCall out_cap k 0) (field-get JniCall in_p k 0) (field-get JniCall in_cap k 0)
+                                (field-get JniCall a0 k 0) (field-get JniCall a1 k 0))))
+    (field-put! JniCall cap k 0 checked)
+    (return checked)))
+
+;; Store the arguments of an action. Each is one word of the C ABI, whatever its type in the prototype of the callee. Most
+;; actions take the model and up to three more words, w1 to w3.
+(def- jni-marshal ((k (slice u8 mut)) (action i64)) -> i64
+  (let* ((at i64 (slice-addr k)) (err i64 (+ at (offsetof JniCall code))) (value i64 (+ at (offsetof JniCall value)))
+         (data i64 (+ at (offsetof JniCall data))) (in i64 (field-get JniCall in_p k 0))
+         (out i64 (field-get JniCall out_p k 0)) (a i64 (field-get JniCall a0 k 0)) (b i64 (field-get JniCall a1 k 0))
+         (w0 i64 (field-get JniCall model k 0)) (w1 i64 0) (w2 i64 0) (w3 i64 0))
+    (cond
+      ((= action 0)
+       (set! w1 in) (set! w2 a) (set! w3 b)
+       (field-put! JniCall arg4 k 0 out)
+       (field-put! JniCall arg5 k 0 (field-get JniCall cap k 0))
+       (field-put! JniCall arg6 k 0 value)
+       (field-put! JniCall arg7 k 0 err))
+      ((or (= action 1) (= action 7)) (set! w1 out) (set! w2 a) (set! w3 err))
+      ((= action 2) (set! w1 value))
+      ((= action 3) (set! w1 a) (set! w2 data) (set! w3 (+ at (offsetof JniCall n))))
+      ((= action 4)
+       (set! w1 in) (set! w2 (field-get JniCall in_cap k 0)) (set! w3 a)
+       (field-put! JniCall arg4 k 0 b)
+       (field-put! JniCall arg5 k 0 (field-get JniCall a2 k 0))
+       (field-put! JniCall arg6 k 0 data)
+       (field-put! JniCall arg7 k 0 value)
+       (field-put! JniCall arg8 k 0 err))
+      ((= action 5) (set! w1 in) (set! w2 (+ at (offsetof JniCall prob))) (set! w3 err))
+      ((or (= action 6) (= action 13)) (set! w1 (+ at (offsetof JniCall temperature))) (set! w2 value) (set! w3 err))
+      ((= action 8) (set! w1 err))
+      ((or (= action 9) (= action 10)) (set! w1 a) (set! w2 err))
+      ((= action 11)
+       (set! w0 (field-get JniCall path k 0)) (set! w1 (+ at (offsetof JniCall weights)))
+       (set! w2 (+ at (offsetof JniCall model))) (set! w3 err))
+      ((or (= action 14) (= action 15)) (set! w0 (field-get JniCall mutex k 0)))
+      ((= action 16) (set! w0 out) (set! w1 (field-get JniCall data k 0)) (set! w2 (field-get JniCall n k 0)))
+      ((= action 17)
+       (set! w0 (field-get JniCall error k 0)) (set! w1 160) (set! w2 (field-get JniCall text k 0))
+       (set! w3 (field-get JniCall message k 0)))
+      ;; Close (12) and the probe (24) take the model alone, or for the latter a null address for the number of logits.
+      ((and (>= action 18) (< action 24))
+       (set! w0 (field-get JniCall env k 0))
+       (set! w1 (if (< action 21) (field-get JniCall in k 0) (field-get JniCall out k 0)))))
+    (field-put! JniCall arg0 k 0 w0)
+    (field-put! JniCall arg1 k 0 w1)
+    (field-put! JniCall arg2 k 0 w2)
+    (field-put! JniCall arg3 k 0 w3)
+    (return 0)))
+
+;; Keep what the last call returned, when it was one of the JNIEnv functions that read a buffer. JNI allows neither of the
+;; other two while an exception is pending. Both are then skipped, and the call is refused as for a null reference. Returns
+;; the rest of the script.
+(def- jni-buffer ((k (slice u8 mut)) (last i64) (script i64)) -> i64
+  (let ((rc i64 (field-get JniCall rc k 0)))
+    (cond
+      ((or (= last 18) (= last 21)) (if (!= (bit-and rc 255) 0) (return (shr script 10))))
+      ((= last 19) (field-put! JniCall in_p k 0 rc))
+      ((= last 20) (field-put! JniCall in_cap k 0 rc))
+      ((= last 22) (field-put! JniCall out_p k 0 rc))
+      ((= last 23) (field-put! JniCall out_cap k 0 rc))))
+  (return script))
+
+;; Next call of a native method, as an index of calls in ampk_jni.c with its arguments from arg0 on, or 21 when the method
+;; returns result. An action below 14 is the runtime function of that operation. The others are LOCK (14), UNLOCK (15), COPY
+;; (16), REPORT (17), and ExceptionCheck, GetDirectBufferAddress and GetDirectBufferCapacity for in (18 to 20) and for out
+;; (21 to 23). PROBE (24) asks whether logits exist and DONE is 25. Asking for UNLOCK also makes the handle transition.
+;; script holds the actions already decided, five bits each from the lowest. Once it is empty, phase tells what has just
+;; finished: nothing (0), the buffers (1), a handle transition (2), the logits probe (3) or a runtime call (4). text is the
+;; diagnostic, as an index of ampk_jni_text, or -1 for none.
+(def ampk_jni_step ((k (slice u8 mut)) (path (slice u8 mut))) -> i64
+  (if (or (slice-null? k) (< (len k) (sizeof JniCall))) (return 21))
   ;; An unknown operation has no action, and must not reach the handle table.
-  (if (u> (field-get JniCall op k 0) 12) (return 18))
-  (let ((script i64 (field-get JniCall script k 0)) (phase i64 (field-get JniCall phase k 0)) (action i64 0))
+  (if (u> (field-get JniCall op k 0) 13) (return 21))
+  (let ((script i64 (call-leaf jni-buffer k (field-get JniCall last k 0) (field-get JniCall script k 0)))
+        (phase i64 (field-get JniCall phase k 0)) (action i64 0))
+    ;; A missing buffer keeps the capacity -2, which is distinct from the -1 of one that is not direct.
+    (if (and (= script 0) (= phase 0))
+      (progn
+        (field-put! JniCall in_cap k 0 -2)
+        (field-put! JniCall out_cap k 0 -2)
+        (if (!= (field-get JniCall out k 0) 0) (set! script (+ 21 (* 32 (+ 22 (* 32 23))))))
+        (if (!= (field-get JniCall in k 0) 0) (set! script (+ 18 (* 32 (+ 19 (* 32 (+ 20 (* 32 script))))))))
+        (set! phase 1)
+        (field-put! JniCall phase k 0 1)))
     (if (= script 0)
-      (let* ((op i64 (field-get JniCall op k 0)) (row i64 (* op 5)) (transition i64 (+ 14 (* 32 19)))
-             (done i64 (+ 17 (* 32 18))) (release i64 (+ 17 (* 32 (+ 14 (* 32 (+ 19 (* 32 18)))))))
+      (let* ((op i64 (field-get JniCall op k 0)) (row i64 (* (if (= op 13) 6 op) 5)) (transition i64 (+ 14 (* 32 15)))
+             (done i64 (+ 17 (* 32 25))) (release i64 (+ 17 (* 32 (+ 14 (* 32 (+ 15 (* 32 25)))))))
              ;; Errors of prefill, VAD, audio, append, resets and close stay positive. Those of a value or a new handle
              ;; are negative.
              (status i64 (bit-and (shr 0x17a2 op) 1)))
@@ -131,54 +222,51 @@
         (field-put! JniCall text k 0 -1)
         (set! script done)
         (cond
-          ((= phase 0)
+          ((= phase 1)
            ;; Close goes straight to its handle. Everything else has arguments to check first.
-           (let ((checked i64 0))
-             (cond
-               ((= op 11) (set! checked (call-leaf jni-open arg in (field-get JniCall a k 0))))
-               ((or (u<= op 5) (= op 7))
-                (set! checked
-                  (call-leaf ampk_jni_buffers (if (= op 7) 1 op) (field-get JniCall out k 0)
-                             (field-get JniCall out_cap k 0) (field-get JniCall in k 0) (field-get JniCall in_cap k 0)
-                             (field-get JniCall a k 0) (field-get JniCall b k 0)))
-                (field-put! JniCall cap k 0 (bit-and checked 2147483647))))
+           (let ((checked i64 (call-leaf jni-check k path op)))
              (cond
                ((< checked 0) (field-put! JniCall text k 0 (- (- row checked) 1)))
-               ((= op 11) (field-put! JniCall phase k 0 3) (set! script op))
+               ((= op 11) (field-put! JniCall phase k 0 4) (set! script op))
                (t
                 (field-put! JniCall move k 0 (if (= op 12) 2 1))
-                (field-put! JniCall phase k 0 1)
+                (field-put! JniCall phase k 0 2)
                 (set! script transition)))))
-          ((= phase 1)
+          ((= phase 2)
            (let ((outcome i64 (field-get JniCall outcome k 0)))
              (cond
                ((= op 11)
                 (field-put! JniCall result k 0 outcome)
                 ;; A failed install takes the text of a full table.
                 (if (< outcome 0)
-                  (progn (field-put! JniCall text k 0 (+ row 4)) (set! script (+ 16 (* 32 done))))))
+                  (progn (field-put! JniCall text k 0 (+ row 4)) (set! script (+ 12 (* 32 done))))))
                ((u<= outcome 1)
                 ;; Row 12 has the texts of a malformed and of a stale handle. Close leaves out the first.
                 (if (or (= outcome 1) (!= op 12)) (field-put! JniCall text k 0 (+ 60 outcome))))
                (t
                 (field-put! JniCall model k 0 outcome)
                 (cond
-                  ((= op 12) (field-put! JniCall result k 0 0) (set! script (+ 16 (* 32 done))))
+                  ((= op 12) (field-put! JniCall result k 0 0) (set! script (+ 12 (* 32 done))))
                   (t
-                   (field-put! JniCall phase k 0 3)
+                   (field-put! JniCall phase k 0 4)
                    (set! script op)
-                   (if (= op 6)
+                   (if (= row 30)
                      (progn
                        (put-u32! k (offsetof JniCall value) 4294967295)
+                       (slice-sub sampling k (offsetof JniCall temperature) 48)
                        ;; Without logits the unsupported-model or readiness error of the runtime takes precedence.
-                       (if (!= (call-leaf ampk_jni_sampling arg) 0)
-                         (progn (field-put! JniCall phase k 0 2) (set! script 13)))))))))))
-          ((= phase 2)
+                       (if (!= (call-leaf ampk_jni_sampling sampling) 0)
+                         (progn (field-put! JniCall phase k 0 3) (set! script 24)))))))))))
+          ((= phase 3)
            (field-put! JniCall text k 0 row)
            (set! script release)
-           (if (= (field-get JniCall data k 0) 0) (progn (field-put! JniCall phase k 0 3) (set! script op))))
+           (if (= (field-get JniCall rc k 0) 0) (progn (field-put! JniCall phase k 0 4) (set! script op))))
           (t
+           ;; Logits come back as an address. Every other call returns an int, whose upper half is undefined.
            (let ((rc i64 (field-get JniCall rc k 0)) (n i64 (field-get JniCall value k 0)) (bytes i64 0))
+             (if (= op 2)
+               (progn (field-put! JniCall data k 0 rc) (set! rc 0))
+               (set! rc (sar (shl rc 32) 32)))
              (field-put! JniCall result k 0 (call-leaf ampk_jni_result rc n status))
              (if (!= op 11) (set! script release))
              (cond
@@ -190,7 +278,7 @@
                   ((= op 11)
                    (field-put! JniCall handle k 0 (field-get JniCall model k 0))
                    (field-put! JniCall move k 0 0)
-                   (field-put! JniCall phase k 0 1)
+                   (field-put! JniCall phase k 0 2)
                    (set! script transition))
                   ((= op 5) (field-put! JniCall data k 0 (+ (slice-addr k) (offsetof JniCall prob))) (set! bytes 4))
                   ((and (>= op 2) (<= op 4))
@@ -200,13 +288,14 @@
                    (field-put! JniCall result k 0 (if (< bytes 0) -1 n))
                    (if (< bytes 0) (field-put! JniCall text k 0 (- (+ row 2) bytes)))))
                 (if (> bytes 0)
-                  (progn (field-put! JniCall n k 0 bytes) (set! script (+ 15 (* 32 release))))))))))))
+                  (progn (field-put! JniCall n k 0 bytes) (set! script (+ 16 (* 32 release))))))))))))
     (field-put! JniCall script k 0 (shr script 5))
     (set! action (bit-and script 31))
+    (field-put! JniCall last k 0 action)
+    (if (>= action 25) (return 21))
     ;; UNLOCK follows LOCK, so C holds the mutex now.
-    (if (= action 19)
+    (if (= action 15)
       (field-put! JniCall outcome k 0
                   (call-leaf ampk_jni_slot AMPK_JNI_SLOTS (field-get JniCall handle k 0) (field-get JniCall move k 0))))
-    ;; a is nonzero for a decode.
-    (if (and (= action 6) (!= (field-get JniCall a k 0) 0)) (set! action 22))
-    (return action)))
+    (call-leaf jni-marshal k action)
+    (return (cond ((= action 24) 2) ((> action 20) (- action 3)) (t action)))))
