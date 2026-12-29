@@ -60,7 +60,7 @@
 
   ;; Run all source checks.
   (def run-source () -> i64 (!fs-ro !io)
-    (let ((src (read-sources (list "am_ios_reconciler.c" "am_uikit_leaf_s.aln" "app_bench.als") (map))))
+    (let ((src (read-sources (list "am_ios_host.als" "am_uikit_leaf_s.aln" "app_bench.als") (map))))
       (self-test)
       (pins/check-host-pins src)
       (print (cat "[PASS] UIKit source text: symbol names and " (str (check-rows (c/source-contracts) src 0)) " contracts of code that needs UIKit"))

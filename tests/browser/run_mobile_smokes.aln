@@ -3,6 +3,7 @@
 (import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import str :as s)
+(import touch.ios_build :as ib)
 
 ;; Capture stdout for the symbol audit and success markers; never ignore a failed child.
 (def- run ((argv (list str))) -> str (!io !exec)
@@ -49,15 +50,16 @@
     obj))
 
 ;; Bind the existing single-app accessor to the browser vtable, not the counter fixture.
-(def- run-v17 ((dir str) (app str) (target str) (opt str) (nm str) (cc (list str)) (objects (list str))) -> nil (!io !exec)
+(def- run-v17 ((dir str) (app str) (target str) (opt str) (nm str) (cc (list str)) (objects (list str))) -> nil (!io !exec !fs-ro)
   (let* ((aot (cat dir "/smoke_v17_aot_only")) (vm (cat dir "/smoke_v17_ambc"))
          (abi (cat dir "/abi.o")) (bridge "tests/touch/touch_test_abi.c")
          (flags (append cc (list "-std=c11" "-DAM_TEST_WITH_IOS" "-DAM_COUNTER_AOT" "-Dcounter_vtable=am_aot_vtable"
                                  "-Iext/touch/core" "-Iext/touch/ios")))
          (only (list "-DALIEN_TOUCH_AOT_ONLY" "-DAM_AOT_ONLY=1"))
+         (hosts (ib/build-host "./build/alien" "." (list "--target" target) dir ".o" t))
          (common (append flags objects
                    (list (cat app "/aot/app.c")
-                         "ext/touch/core/am_runtime.c" "ext/touch/ios/am_ios_reconciler.c"
+                         "ext/touch/core/am_runtime.c" (car hosts)
                          (leaf dir target opt "am_ios_leaf_s") (leaf dir target opt "am_native_service")
                          (leaf dir target opt "am_core_leaf_s") (leaf dir target opt "am_core_aot_leaf_s")
                          (leaf dir target opt "am_layout_leaf_s") (leaf dir target opt "am_reconcile_leaf_s")
@@ -73,13 +75,13 @@
               (fx>= (string-find syms "am_dev_tape_" 0) 0) (fx>= (string-find syms "am_app_hot_reload" 0) 0))
         (error "AOT-only symbol audit failed: missing vtable or forbidden VM/reload/tape symbol") nil))
     (expect (list aot) "[PASS] C11 AOT-ONLY native mock V17 (+ shared web_v17 AOT engine): mount and 36 committed inputs")
-    (run (append common (list bridge "ext/touch/core/am_reload.c" (leaf dir target opt "am_core_reload_leaf_s")
+    (run (append common (list bridge (cadr hosts) "ext/touch/core/am_reload.c" (leaf dir target opt "am_core_reload_leaf_s")
                               (leaf dir target "-Os" "am_reload_leaf_s") (leaf dir target opt "am_vm_leaf_s")
                               "-lm" "-lpthread" "-o" vm)))
     (expect (list vm (cat app "/vm/app.ambc")) "[PASS] AMBC native mock V17 (+ shared web_v17 AOT engine): mount and 36 committed inputs")))
 
 ;; Preserve the separate capability-free --lib engine and call its exported C symbols via FFI.
-(def- smoke ((dir str) (app str) (target str) (version str) (opt str) (cc str) (nm str)) -> nil (!io !exec)
+(def- smoke ((dir str) (app str) (target str) (version str) (opt str) (cc str) (nm str)) -> nil (!io !exec !fs-ro)
   (let* ((base "examples/alien_browser/mobile/") (v17 (equal version "v17"))
          (engine (cat dir "/engine.o")) (driver (cat dir "/driver.o")) (bin (cat dir "/smoke_v18"))
          (compiler (list "./build/alien" "--target" target opt "--strict-types"))

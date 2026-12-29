@@ -5,6 +5,7 @@
 (import sh :as sh)
 (import str :as strings)
 (import sjson :as json)
+(import touch.ios_build :as ib)
 
 (struct Tools (xcrun str) (timeout-bin str) (sdk str) (target str) (clang str) (swift str) (out str))
 
@@ -98,9 +99,8 @@
          (rt-leaf-o (cat (Tools-out ctx) "/am_rt_leaf_s_" tag ".o"))
          (rl-leaf-o (cat (Tools-out ctx) "/am_core_reload_leaf_s_" tag ".o"))
          (delta-o (cat (Tools-out ctx) "/am_reload_leaf_s_" tag ".o"))
-         (rec-o (cat (Tools-out ctx) "/am_ios_reconciler_" tag ".o"))
          (host-o (cat (Tools-out ctx) "/AMUIKitHost_" tag ".o"))
-         (comb-o (cat (Tools-out ctx) "/am_ios_reconciler_combined_" tag ".o"))
+         (comb-o (cat (Tools-out ctx) "/am_ios_host_combined_" tag ".o"))
          (alien (if (sh/file-p "build/alien") "build/alien" (need "alien")))
          (as-prefix (list alien "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0" "-O2" "--verify-ir"))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
@@ -187,13 +187,9 @@
                          (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
                                "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als"
                                "--out-obj" delta-o)))))
-         (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
-                       (append (compiler-env ctx)
-                         (list (Tools-clang ctx) "-target" (Tools-target ctx) "-isysroot" (Tools-sdk ctx)
-                               "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios")
-                         (if release (list "-DALIEN_TOUCH_RELEASE") nil)
-                         (list "-c" "ext/touch/ios/am_ios_reconciler.c" "-o" rec-o)))))
-         ;; The host calls hidden `_am_ios_s_*` leaves too, so it joins the reconciler before they are hidden.
+         (abi-os (ib/build-host alien "." (list "--target" "aarch64-apple-ios-sim" "--minos" "17.0") (Tools-out ctx) (cat "_" tag ".o")
+                   (not release)))
+         ;; AMUIKitHost.m calls hidden `_am_ios_s_*` leaves too, so it joins the host objects before they are hidden.
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (append (compiler-env ctx)
                          (list (Tools-clang ctx) "-target" (Tools-target ctx) "-isysroot" (Tools-sdk ctx)
@@ -202,9 +198,9 @@
                          (list "-c" "ext/touch/ios/AMUIKitHost.m" "-o" host-o)))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (append (list (Tools-xcrun ctx) "--sdk" "iphonesimulator" "ld" "-r" "-arch" "arm64" "-keep_private_externs"
-                                     "-unexported_symbol" "_am_ios_s_*" "-o" comb-o rec-o host-o
+                                     "-unexported_symbol" "_am_ios_s_*" "-o" comb-o host-o
                                      (cat uikit-host "uikit_host.o") (cat uikit-host "uikit_host_symbols.o") leaf-o)
-                               (if release nil (list dev-o))))))
+                               abi-os (if release nil (list dev-o))))))
          (src (append (list stream-o)
                       (if release nil (list "ext/touch/core/am_reload.c" rl-leaf-o delta-o sim-symbols-o projection-o))
                       (list "ext/touch/core/am_runtime.c"

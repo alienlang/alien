@@ -25,6 +25,7 @@
 (import host_fixtures :as hf)
 (import touch.codec :as cod)
 (import result :as res)
+(import touch.ios_build :as ib)
 
 ;; ---------------------------------------------------------------------------
 ;; Workload plan (full and --quick variants)
@@ -223,7 +224,7 @@
                                    "--file" src "--out-obj" (cat dir "/" stem "_leaf_s.o"))))
            (build-ios-leaves alien tgt dir (cdr rows))))))
 
-;; Return the iOS leaf object only after all the adapter's dependencies build.
+;; Return the iOS leaf object only after all the adapter's dependencies build, with the iOS host objects beside it.
 (def- ios-leaf-obj ((out-dir str)) -> (? str) (!io !exec !fs-ro)
   (let ((tgt (host-target)))
     (if (and (not (equal tgt ""))
@@ -232,12 +233,12 @@
                  ("am_core_reload" "lib/touch" "-O2") ("am_layout" "ext/touch/core" "-O2") ("am_reconcile" "ext/touch/core" "-O2")
                  ("am_reload" "ext/touch/core" "-Os") ("am_vm" "ext/touch/core" "-O2") ("am_codec" "ext/touch/core" "-Os")
                  ("am_rt" "ext/touch/core" "-Os") ("am_runtime" "ext/touch/core" "-O2") ("am_ambp_stream" "ext/touch/core" "-Os"))))
-      (cat out-dir "/am_ios_leaf_s.o") nil)))
+      (progn (ib/build-host (host-alien) "." (list "--target" tgt) out-dir ".o" t) (cat out-dir "/am_ios_leaf_s.o")) nil)))
 
 ;; Helper `core-c-srcs`.
 (def- core-c-srcs ((leaf-o str)) -> (list str)
   (list "ext/touch/core/am_runtime.c"
-        "ext/touch/ios/am_ios_reconciler.c"
+        (cat (sh/dirname leaf-o) "/am_ios_host.o")
         leaf-o
         (cat (sh/dirname leaf-o) "/am_layout_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_reconcile_leaf_s.o")
@@ -251,7 +252,7 @@
 
 ;; Core C sources plus the hot-reload helper (NOT linked in release builds).
 (def- core-c-srcs-dev ((leaf-o str)) -> (list str)
-  (append (list "ext/touch/core/am_reload.c" (cat (sh/dirname leaf-o) "/am_core_reload_leaf_s.o")
+  (append (list "ext/touch/core/am_reload.c" (cat (sh/dirname leaf-o) "/am_ios_host_dev.o") (cat (sh/dirname leaf-o) "/am_core_reload_leaf_s.o")
                 (cat (sh/dirname leaf-o) "/am_reload_leaf_s.o"))
           (core-c-srcs leaf-o)))
 

@@ -4,6 +4,7 @@
 (import str :as s)
 (import valgrind_support :as vgs)
 (import touch_native_support)
+(import touch.ios_build :as ib)
 
 ;; Build one hosted Typed Alien-S object, with options for that leaf's ABI.
 (def- leaf-object ((src str) (obj str) (flags (list str))) -> i64 (!io !exec)
@@ -19,6 +20,14 @@
 (def- objects ((xs (list str))) -> (list str)
   (cond ((null xs) nil) ((s/ends-with (car xs) ".o") (cons (car xs) (objects (cdr xs)))) (t (objects (cdr xs)))))
 
+;; The iOS host with its frees counted by the probe, as the C core is. Link inputs use the name of the shipped object.
+(def- counted-host ((dir str)) -> str (!io !exec !fs !fs-ro)
+  (let* ((d (cat dir "/counted")) (src (cat d "/am_ios_host.als")) (obj (cat d "/am_ios_host.o")))
+    (sh/mkdir-p d)
+    (write-file src (s/replace-all (read-file "ext/touch/ios/am_ios_host.als") "\"free\"" "\"am_test_count_free\""))
+    (run "Compile the iOS host with counted frees" (ib/host-argv "build/alien" src (list "--target" (dbm-host-alien-target)) obj))
+    obj))
+
 ;; Commands shared by the native probe and the freestanding leaf runner.
 (def- uikit-command ((args (list str))) -> (list str)
   (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_ios_uikit_pure.aln") args))
@@ -27,14 +36,14 @@
 ;; still exit with 0. host_replay.aln requires the same line.
 (def- last-line () -> str "[PASS] UIKit native boundary: every case ran")
 
-;; Link and run the ABI probes with unchanged C bridge, real core objects and the Alien-S thread caller.
-(def- boundary ((dir str) (cc str) (mutate bool)) -> i64 (!io !fs-ro !exec)
+;; Link and run the ABI probes with unchanged C bridge, real host and core objects and the Alien-S thread caller.
+(def- boundary ((dir str) (cc str) (mutate bool)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((leaf (cat dir "/am_uikit_leaf_s.o")) (obj (cat dir "/probe.o")) (owner (cat dir "/owner.o"))
          (cases (cat dir "/cases.o")) (core (cat dir "/core.o")) (bin (cat dir "/probe"))
          (common (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" "-Iext/touch/core" "-Iext/touch/ios"))
          (bridge (list "-Dfree=am_test_count_free" "-DAM_TEST_WITH_IOS" "tests/touch/touch_test_abi.c"))
          (wrap "-Wl,--wrap=am_app_step,--defsym=__wrap_am_app_step=am_test_capture_step")
-         (adapter (ios-adapter dir)) (core-os (objects (core-link dir)))
+         (adapter (cons (counted-host dir) (cdr (ios-adapter dir)))) (core-os (objects (core-link dir)))
          (inputs (append bridge (list core leaf) core-os (objects adapter)))
          (built (+ (leaf-object "ext/touch/ios/am_uikit_leaf_s.aln" leaf (list "--allow-fp-simd" "--hidden" "--verify-ir"))
                    (probe-object "tests/touch/c11/uikit/ios_uikit_boundary.aln" obj)
@@ -42,7 +51,7 @@
                    (run "UIKit cases object" (uikit-command (list "--cases-object" (dbm-host-alien-target) cases)))
                    (run "UIKit C core" (append common (list "-Dfree=am_test_count_free" "-r" "-nostdlib" "-o" core) (core-srcs)))))
          (probe (append (list wrap obj owner cases "-lm") inputs))
-         (linked (if (= built 0) (run "UIKit ABI link" (append common probe (list "ext/touch/ios/am_ios_reconciler.c" "-lm" "-o" bin))) 1)))
+         (linked (if (= built 0) (run "UIKit ABI link" (append common probe (list "-lm" "-o" bin))) 1)))
     (if (not (= linked 0)) 1
       (+ (run-to-line "UIKit native baseline" (list bin) (last-line))
          (if-some (vg (sh/which "valgrind"))
@@ -69,7 +78,7 @@
       (let ((adapter (ios-adapter dir)))
         (+ (if (= (run "iOS smoke dev compile" (append flags (core-link dir) adapter (list "-o" bin))) 0)
              (run "iOS smoke dev" (list bin counter pulse)) 1)
-           (if (= (run "iOS smoke release compile" (append flags (list "-DALIEN_TOUCH_RELEASE") (core-rel-link dir) adapter (list "-o" rel))) 0)
+           (if (= (run "iOS smoke release compile" (append flags (list "-DALIEN_TOUCH_RELEASE") (core-rel-link dir) (release-srcs adapter) (list "-o" rel))) 0)
              (run "iOS smoke release" (list rel counter pulse)) 1))))))
 
 ;; Default to Clang, except when smoke explicitly selects GCC or Clang.

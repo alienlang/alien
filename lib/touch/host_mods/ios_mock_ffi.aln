@@ -1,4 +1,4 @@
-;;; lib/touch/host_mods/ios_mock_ffi.aln -- Serves touch.ios_mock to the C iOS reconciler (am_ios_reconciler.c).
+;;; lib/touch/host_mods/ios_mock_ffi.aln -- Serves touch.ios_mock to the iOS host (am_ios_host.als).
 ;;;
 ;;; mock-ops! fills an AMUIKitOps with callbacks that run the pure mock. The context pointer that C passes back is a
 ;;; handle of the current MockRuntime, which this thread keeps until mock-close. An Alien program imports this module;

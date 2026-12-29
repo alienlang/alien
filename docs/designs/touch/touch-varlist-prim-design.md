@@ -110,8 +110,8 @@ Each host manages an optional, lazily initialized `AmVarList` separate from `AM_
 - **Android JNI (`am_jni_bridge.c`, `AlienJniBridge.java`, `AlienTouchHost.java`):**
   - Pre-validates all output arrays (`out != NULL && len >= required`) **before** calling `am_varlist_set_height_anchored` so a bad JNI array can never fail after C mutation. Copies out via `SetLongArrayRegion` and checks `ExceptionCheck`.
   - Methods: `nativeVarListInit`, `nativeVarListSetHeightAnchored`, `nativeVarListWindow`, `nativeStickyHeader`, `nativePullStep`, `nativeSheetStep`, `nativeSwipeStep`.
-- **iOS (`am_ios_reconciler.{h,c}`, `AMUIKitHost.{h,m}`):**
-  - C11 functions `am_ios_host_varlist_init`, `am_ios_host_varlist_set_height_anchored`, `am_ios_host_varlist_window`, `am_ios_host_sticky_header` + thin ObjC methods on `AMUIKitHost` (with nullable `outDelta`/`outScrollQ4`, non-NULL `outWindow`/`outPinned` checked fail-closed before mutation).
+- **iOS (`am_ios_reconciler.h`, `am_ios_host.als`, `AMUIKitHost.{h,m}`):**
+  - C functions `am_ios_host_varlist_init`, `am_ios_host_varlist_set_height_anchored`, `am_ios_host_varlist_window`, `am_ios_host_sticky_header` + thin ObjC methods on `AMUIKitHost` (with nullable `outDelta`/`outScrollQ4`, non-NULL `outWindow`/`outPinned` checked fail-closed before mutation).
 
 ---
 

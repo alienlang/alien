@@ -32,13 +32,13 @@
       (vec "whole tree swap" "188" "am_ios_s_tree_publish" "(while (< i 40)" "(while (< i 39)")
       ))
 
-  ;; (contract, source file, expected fragment, planted fragment, exact failing check) in the C that remains around publication,
+  ;; (contract, source file, expected fragment, planted fragment, exact failing check) in the host around publication,
   ;; replayed on the compiled host by host_replay.aln. A reserve fault that makes an index too small hangs the host
   ;; instead of failing it, so the leaf cases carry those bounds.
   (def publish-host-faults () -> (list (vec str))
     (list
-      (vec "bind provenance order" "am_ios_reconciler.c" "(uint64_t)a[4], (uint32_t)a[5], (uint32_t)a[6])" "(uint64_t)a[4], (uint32_t)a[6], (uint32_t)a[5])" "203")
-      (vec "freed arrays" "am_ios_reconciler.c" "    free(old);\n    return 0;" "    return 0;" "206")
+      (vec "bind provenance order" "am_ios_host.als" "(call-leaf arg f 4) (call-leaf arg-u32 f 5)" "(call-leaf arg f 4) (call-leaf arg-u32 f 6)" "203")
+      (vec "freed arrays" "am_ios_host.als" "(progn (c-free p) (return 0))" "(return 0)" "206")
       ))
 
   ;; The same for the callbacks of lib/touch/host_mods/ios_mock_ffi.aln, which the probe is compiled with again for each fault.

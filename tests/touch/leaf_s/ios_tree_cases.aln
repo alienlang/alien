@@ -1,5 +1,5 @@
 ;;; Drive the ShadowTree step am_ios_s_tree_walk against hand-computed trees, errors, frame runs and callback plans. Every
-;;; array grows by the least that am_ios_reconciler.c may give, so each allocation point also resumes. The committed tree
+;;; array grows by the least that am_ios_host.als may give, so each allocation point also resumes. The committed tree
 ;;; and the staged one are separate regions. A failed check exits with its id. test_ios_leaf_s.aln builds, links and mutates it.
 
 (extern-c c-walk "am_ios_s_tree_walk" ((tr c-ptr) (op c-ptr)) -> i64)

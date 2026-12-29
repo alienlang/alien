@@ -13,10 +13,11 @@
   (extern-c c-load-weak "objc_loadWeakRetained" ((slot c-ptr)) -> c-ptr)
   (extern-c c-destroy-weak "objc_destroyWeak" ((slot c-ptr)) -> void)
 
-  ;; Operation i of the host's AMUIKitOps table, and the context of all 17, from struct AmIosHost, which keeps the table at offset 592 and the
-  ;; context behind it. The SDK test pins these offsets.
+  ;; Operation i in the host's AMUIKitOps table at byte 592 of the private Host layout.
   (def op ((c int) (i i64)) -> int !ffi (ffi-read-ptr (o/msg c "alienHost" 0) (fx+ 592 (fx* 8 i))))
-  (def ctx ((c int)) -> int !ffi (op c 17))
+
+  ;; The callback context follows ops, owner, tape and record. The SDK suite checks these reads against a real host.
+  (def ctx ((c int)) -> int !ffi (ffi-read-ptr (o/msg c "alienHost" 0) 752))
 
   ;; An owned controller of its own for the checks, 390 by 800 points.
   (def new-probe () -> int !ffi

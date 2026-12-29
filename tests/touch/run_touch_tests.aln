@@ -9,6 +9,7 @@
 (import android_back_gate :as bk)
 (import android_ime_gate :as ig)
 (import touch_native_support)
+(import touch.ios_build :as ib)
 
 ;; All pure lib/touch modules are capability-free and are compiled
 ;; independently under strict types. The three reconcile_* sibling modules
@@ -139,6 +140,10 @@
          (rc (build-aln-obj "iOS smoke" "tests/touch/c11/test_ios_smoke.aln" "ffi,io,fs,fs-ro,try" obj)))
     (cons rc (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_PTHREAD" obj "tests/touch/touch_test_abi.c"))))
 
+;; Each host object has to be a Mach-O file for arm64.
+(def- audit-host-objs ((objs (list str))) -> i64 (!io !exec)
+  (if (null objs) 0 (+ (audit-object "iOS host Mach-O format" (car objs) "Mach-O 64-bit" "arm64") (audit-host-objs (cdr objs)))))
+
 ;; Core iOS suite body (dev + release mocks + ASan + cross) using resolved clang.
 (def- ios-suite-with-clang ((dir str) (assets str) (clang str))
   -> i64 (!io !exec !fs !fs-ro)
@@ -203,7 +208,7 @@
                  (append common
                    (append (cons "-DALIEN_TOUCH_RELEASE" (cons "-Wframe-larger-than=262144" smoke-srcs))
                      (append (core-rel-link dir)
-                       (append adapter (list "-pthread" "-o" release-bin))))))
+                       (append (release-srcs adapter) (list "-pthread" "-o" release-bin))))))
                1))
          (f8 (if (= f7 0)
                (audit-no-reload "iOS release zero-reload-symbol audit" release-bin nil)
@@ -230,10 +235,9 @@
                 1))
          (cross-dir (cat dir "/cross"))
          (_ (sh/mkdir-p cross-dir))
-         (cross-srcs (append (core-srcs)
-                       (list "ext/touch/ios/am_ios_reconciler.c")))
-         (f9 (cross-loop "iOS arm64 cross-compile" "arm64-apple-ios17.0"
-               "-DALIEN_TOUCH_IOS_SHIM" nil cross-srcs cross-dir 0 0))
+         (f9 (+ (cross-loop "iOS arm64 cross-compile" "arm64-apple-ios17.0"
+                  "-DALIEN_TOUCH_IOS_SHIM" nil (core-srcs) cross-dir 0 0)
+                (audit-host-objs (ib/build-host "build/alien" "." (list "--target" "aarch64-apple-ios" "--minos" "17.0") cross-dir "_ios.o" t))))
          (host-obj (cat cross-dir "/AMUIKitHost.o"))
          (f10 (run "iOS arm64 Objective-C host cross-compile"
                 (list clang "--target=arm64-apple-ios17.0"
@@ -857,6 +861,7 @@
       "ext/touch/ios/sdk/sim_projection.aln"
       "ext/touch/ios/sdk/sdk_symbols.als"
       "tests/touch/ios_sdk/double_data.als"
+      "tests/touch/ios_sdk/host_layout_probe.aln"
       "tests/touch/ios_sdk/sdk_probe.aln"
       "tests/touch/ios_sdk/test_ios_sdk_app.aln"
       "tests/touch/ios_sdk/uikit_double.aln"
@@ -917,6 +922,11 @@
       "tests/touch/leaf_s/ios_publish/ios_publish_host_cases.aln"
       "tests/touch/leaf_s/ios_publish/ios_publish_wrapper.aln"
       "tests/touch/leaf_s/ios_publish/ios_engine_cases.aln"
+      "tests/touch/leaf_s/ios_publish/ios_host_cases.aln"
+      "tests/touch/leaf_s/ios_publish/ios_host_checks.aln"
+      "ext/touch/ios/am_ios_host.als"
+      "ext/touch/ios/am_ios_host_dev.als"
+      "lib/touch/ios_build.aln"
       "tests/touch/leaf_s/ios_scalar/host_driver.aln"
       "tests/touch/leaf_s/ios_scalar/ios_gesture_wire.aln"
       "tests/touch/leaf_s/ios_scalar/ios_mock_host.aln"
@@ -1338,7 +1348,7 @@
                      (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                    "-DALIEN_TOUCH_RELEASE" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios"
                                    adv-o "tests/touch/touch_test_abi.c")
-                             (append (core-rel-link dir) (append adapter (list "-pthread" "-o" adv-rel)))))
+                             (append (core-rel-link dir) (append (release-srcs adapter) (list "-pthread" "-o" adv-rel)))))
                    1))
              (f8 (if (= f7 0)
                    (run "Adversarial wire-packet fuzz release run"
@@ -1360,7 +1370,7 @@
                       (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                     "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" "-Iext/touch/ios"
                                     cs-o "tests/touch/touch_test_abi.c")
-                              (append (core-rel-link dir) (append adapter (list "-o" cs-rel)))))
+                              (append (core-rel-link dir) (append (release-srcs adapter) (list "-o" cs-rel)))))
                     1))
              (f11 (if (= f10 0)
                     (run "feat-compact-slab release run"
@@ -1655,7 +1665,7 @@
                    (audit-no-reload "Differential hot-reload release am_reload.o 0 symbols" rel-obj nil)
                    1))
              (f4a (build-aln-obj "Differential hot-reload release" "tests/touch/c11/test_diff_reload_release.aln" "ffi,io" drr-o))
-             (rel-srcs (cons drr-o (cons "tests/touch/touch_test_abi.c" (append (core-rel-link dir) adapter))))
+             (rel-srcs (cons drr-o (cons "tests/touch/touch_test_abi.c" (append (core-rel-link dir) (release-srcs adapter)))))
              (f4 (if (= f4a 0)
                    (run "Differential hot-reload release compile"
                      (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
@@ -1998,7 +2008,7 @@
              ;; Links am_rt_leaf_s.als without am_vm_leaf_s.als (0 VM verifier/interpreter)
              ;; and deliberately omits am_reload.c to certify zero-VM AOT-only linking!
              (core-ios (append (list "ext/touch/core/am_runtime.c")
-                               (append (core-leaf-objs dir) (ios-adapter dir))))
+                               (append (core-leaf-objs dir) (release-srcs (ios-adapter dir)))))
              (srcs (append core-ios (list ambs-o "tests/touch/touch_test_abi.c")))
              (compile (if (= f0 0)
                         (run "Compile zero-VM AOT-only iOS reconciler + am_ambp_stream"

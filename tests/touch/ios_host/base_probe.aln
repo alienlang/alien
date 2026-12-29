@@ -230,7 +230,7 @@
 
 ;; ---- Operations ----
 
-;; The engine's own copy of the table sits at byte 592 of AmIosHost and its context at 728.
+;; The opaque engine's private am_ios_host.als layout has ops at 592 and ctx at 752, after owner, tape and record.
 (def- op ((h0 int) (i i64)) -> int !ffi (ffi-read-ptr h0 (fx+ 592 (fx* 8 i))))
 (def- filled ((h0 int) (s int) (i i64)) -> bool !ffi
   (or (fx= i 17) (and (not (= (op h0 i) 0)) (= (op h0 i) (ffi-read-ptr (h/ops-calls s) (fx* 8 i))) (filled h0 s (fx+ i 1)))))
@@ -240,7 +240,7 @@
          (call-3 (lambda ((i i64) (id i64) (a i64) (z i64)) -> i64 (call-c-fn (c-fn (c-ptr u32 u16 i32) -> i32) (op h0 i) s id a z)))
          (text (lambda ((id i64)) -> i64 (call-c-fn (c-fn (c-ptr u32 u16 c-ptr u16) -> i32) (op h0 9) s id 1 w 3)))
          (measure (call-c-fn (c-fn (c-ptr u16 u16 i32 i32 u16 c-ptr u16 c-ptr c-ptr) -> i32) (op h0 12) s 0 400 256 1000 0 w 3 w (+ w 8))))
-    (k/total (list (k/check "the engine accepts the table" (not (= h0 0))) (k/check "17 operations" (filled h0 s 0)) (k/check "with the state as context" (= (ffi-read-ptr h0 728) s))
+    (k/total (list (k/check "the engine accepts the table" (not (= h0 0))) (k/check "17 operations" (filled h0 s 0)) (k/check "with the state as context" (= (ffi-read-ptr h0 752) s))
       (k/check "an unknown node is invalid" (and (fx= (call-3 8 41 8 1) -1) (fx= (call-3 4 41 40 0) -1) (fx= (call-3 4 40 41 0) -1) (fx= (call-3 10 41 8 0) -1) (fx= (text 41) -1)))
       (k/check "properties arrive" (and (fx= (call-3 8 40 8 51) 0) (f64= (k/prop (h/node-view n) "alpha" 0) 0.2) (fx= (text 40) 0)))
       (k/check "a text is measured" (fx= measure 0))

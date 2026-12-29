@@ -126,7 +126,7 @@ Consequently `(applied_epoch, applied_seq)` is strictly monotonic for the entire
 ### 2.2 Public Host APIs & Thread-Safety Contract
 
 All host APIs enforce the existing AlienTouch single-UI-thread confinement contract (main thread on iOS, Android main/UI looper thread checked & synchronized on `AlienTouchHost`, single JS main thread on Web):
-- **iOS (`ext/touch/ios/am_ios_reconciler.{h,c}`, `AMUIKitHost.{h,m}`):**
+- **iOS (`ext/touch/ios/am_ios_reconciler.h`, `am_ios_host.als`, `AMUIKitHost.{h,m}`):**
   - `int am_ios_apply_ambs_chunk(AmIosReconciler *r, const uint8_t *chunk, size_t len, uint32_t *out_applied);`
   - `- (int)applyAmbsChunk:(NSData *)chunk;` (validates envelope-vs-AMBP header + runs full pre-validated `am_ios_apply_patch` + commits applied watermark iff `AM_OK`).
 - **Android (`ext/touch/android/am_jni_bridge.c`, `AlienJniBridge.java`, `AlienTouchHost.java`):**

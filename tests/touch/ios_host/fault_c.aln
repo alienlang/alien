@@ -14,9 +14,12 @@
 (def- cell () -> int !ffi (+ (k/area) 760))
 (def- controller () -> int !ffi (ffi-read-i64 (cell) 0))
 (def- on-clear () -> bool !ffi (let ((s (h/of (controller)))) (if (= s 0) t (progn (h/clear s) t))))
-;; The engine goes first, as in the controller's dealloc.
+;; The engine goes first. Detach it before destruction: an operation may still hold the controller and its state.
 (def- on-gone () -> bool !ffi
-  (let ((c (controller)) (eng (ffi-read-i64 (cell) 8))) (h/put! (cell) 0) (h/put! (+ (cell) 8) 0) (if (= eng 0) t (progn (c-destroy eng) t))
+  (let* ((c (controller)) (eng (ffi-read-i64 (cell) 8)) (s (h/of c)))
+    (h/put! (cell) 0) (h/put! (+ (cell) 8) 0)
+    (if (= s 0) t (h/put! (+ s (h/host-at 1)) 0))
+    (if (= eng 0) t (progn (c-destroy eng) t))
     (k/release c)))
 
 ;; An operation holds the controller and its node.

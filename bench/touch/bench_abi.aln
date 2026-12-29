@@ -10,6 +10,7 @@
 (import result :as res)
 (import sh :as sh)
 (import valgrind_support :as vgs)
+(import touch.ios_build :as ib)
 (import touch.fe_sexpr :as sx)
 (import touch.layout_build :as layout-build)
 (import touch.proto_ids :as p)
@@ -936,9 +937,8 @@
          (rel-bin (cat dir "/bench-reload-iter"))
          (cflags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DAM_TEST_WITH_IOS"
                        "-Iext/touch/core" "-Iext/touch/ios"))
-         (csrcs (append (list "tests/touch/touch_test_abi.c"
-                              "ext/touch/ios/am_ios_reconciler.c")
-                        (babi-core-c)))
+         (csrcs (append (list "tests/touch/touch_test_abi.c")
+                        (ib/build-host "build/alien" "." (list "--target" tgt) dir ".o" t) (babi-core-c)))
          (ok (and (babi-clock-obj "build/alien" tgt clk)
                   (babi-no-aot-obj "build/alien" tgt no-aot "am_bench_aot_get_vtable")
                   (babi-run-ok? (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"

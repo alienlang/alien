@@ -584,9 +584,9 @@
 (export-c "am_touch_aot_get_vtable" on-vtable () -> c-ptr)
 (export-c "UIApplicationMain" on-app-main ((n i32) (v c-ptr) (p c-ptr) (d c-ptr)) -> i32)
 
-;; Fills the 17 slots of AMUIKitOps, which struct AmIosHost keeps at offset 592, and the context behind them.
+;; Fills the 17 slots of AMUIKitOps at byte 592 and the callback context at byte 752 of the private Host layout.
 (def- fill-ops ((host int) (i i64)) -> int !ffi
-  (if (fx= i 17) (progn (p! host 728 (+ host 904)) host)
+  (if (fx= i 17) (progn (p! host 752 (+ host 904)) host)
     (progn
       (p! host (fx+ 592 (fx* 8 i))
         (case i

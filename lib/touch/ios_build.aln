@@ -1,0 +1,27 @@
+;;; lib/touch/ios_build.aln -- Compile the iOS host objects that implement ext/touch/ios/am_ios_reconciler.h.
+;;; Every link takes am_ios_host.o with am_ios_leaf_s.o and the core. Only dev links also take am_ios_host_dev.o, since its core
+;;; functions are left out by ALIEN_TOUCH_RELEASE and ALIEN_TOUCH_AOT_ONLY.
+
+(module touch.ios_build
+  (import sh :as sh)
+  (export host-argv build-host)
+
+  ;; Public C-ABI hosts must remain external across Apple ld -r and dynamic links. Inner leaves use separate hidden commands.
+  ;; `platform` starts "--target" T and may set --minos.
+  (def host-argv ((alien str) (src str) (platform (list str)) (obj str)) -> (list str)
+    (append (list alien "--alien-s" "--allow-extern-c") platform (list "-Os" "--verify-ir" "--file" src "--out-obj" obj)))
+
+  ;; Names of the host sources under ext/touch/ios, which are also the names of their objects.
+  (def- host-stems ((dev bool)) -> (list str)
+    (if dev (list "am_ios_host" "am_ios_host_dev") (list "am_ios_host")))
+
+  (def- build-all ((alien str) (root str) (platform (list str)) (stem str) (suffix str) (xs (list str))) -> (list str) !exec
+    (if (null xs) nil
+      (let* ((obj (cat stem (car xs) suffix))
+             (r (sh/exec-cmd (host-argv alien (cat root "/ext/touch/ios/" (car xs) ".als") platform obj) "")))
+        (if (= (at r 0) 0) nil (error (cat (car xs) ".als failed:\n" (at r 1) (at r 2))))
+        (cons obj (build-all alien root platform stem suffix (cdr xs))))))
+
+  ;; Compile the host objects into `dir` and return their paths, each ending in `suffix`. A failure is an error.
+  (def build-host ((alien str) (root str) (platform (list str)) (dir str) (suffix str) (dev bool)) -> (list str) !exec
+    (build-all alien root platform (cat dir "/") suffix (host-stems dev))))

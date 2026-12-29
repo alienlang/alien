@@ -1,7 +1,7 @@
-;;; The C that remains around publication, exercised through a real host and the mock UIKit vtable. The leaf
-;;; cases compare trees, but they cannot see whether the wrapper frees the arrays publication parked, honours a
+;;; The host around publication, exercised through a real host and the mock UIKit vtable. The leaf
+;;; cases compare trees, but they cannot see whether the host frees the arrays publication parked, honours a
 ;;; deferred op, or hands a scroll bind its provenance in the right order, so this program counts the frees a
-;;; patch makes and records the callbacks it sends. Planted faults in the wrapper and in the mock vtable then
+;;; patch makes and records the callbacks it sends. Planted faults in the host and in the mock vtable then
 ;;; have to fail their own check. Counting frees needs a linker wrap, so the check is Linux only.
 (module ios_publish.ios_publish_wrapper
   (import sh :as sh)
@@ -24,7 +24,7 @@
           (if (fx= (at r 0) 0) nil (error (cat "publish driver build: " (at r 1) (at r 2))))))
       o))
 
-  ;; Faults in the leaf's engine, the C reconciler, and the Alien callback bridge: target, label, check number and
+  ;; Faults in the leaf's engine, am_ios_host.als, and the Alien callback bridge: target, label, check number and
   ;; replacement text. Reserve faults that make an index too small hang rather than fail, so the leaf cases carry those bounds.
   (def- wrapper-mutants () -> (list (vec str))
     (list
@@ -38,9 +38,8 @@
                "(if (< v 0) (return (call-leaf ios_end f (if (= pc 50) -7 v) 31)))")
           (vec "leaf" "deferred text before its revision" "202" "(return (call-leaf ios_view f 8 id 13 (call-leaf ios_i32 n 14) 0 0))"
                "(return (call-leaf ios_go f 65))")
-          (vec "rec" "bind provenance order" "203" "(uint64_t)a[4], (uint32_t)a[5], (uint32_t)a[6])"
-               "(uint64_t)a[4], (uint32_t)a[6], (uint32_t)a[5])")
-          (vec "rec" "freed arrays" "206" "    free(old);\n    return 0;" "    return 0;")
+          (vec "host" "bind provenance order" "203" "(call-leaf arg f 4) (call-leaf arg-u32 f 5)" "(call-leaf arg f 4) (call-leaf arg-u32 f 6)")
+          (vec "host" "freed arrays" "206" "(progn (c-free p) (return 0))" "(return 0)")
           (vec "mock" "insert index" "101" "(mk/mock-insert m parent id i)" "(mk/mock-insert m parent id (+ i 1))")
           (vec "mock" "tap event" "102" "(mk/mock-bind m id (p/AM-EV-TAP)" "(mk/mock-bind m id (p/AM-EV-SCROLL)")
           (vec "mock" "measure bounds" "103" "size max-w (fxand max-lines 65535)" "size (fxand max-lines 65535) max-w")
@@ -49,14 +48,12 @@
                "(mk/mock-set-str m id prop (bytes-at s (- z 1)))")
           (vec "mock" "frame order" "106" "(mk/make-mockframe x y w h)" "(mk/make-mockframe y x w h)")))
 
-  ;; Compile the program with the given reconciler and mock object, then run the child raw.
-  (def- wrapper-run ((cc str) (root str) (wd str) (tag str) (flags (list str)) (dir str) (objs (list str)))
+  ;; Link the program to `objs`, which include a host and a mock object, then run the child raw.
+  (def- wrapper-run ((cc str) (root str) (wd str) (tag str) (flags (list str)) (objs (list str)))
                     -> (list any) (!fs !exec)
     (let* ((exe (sh/path-join wd (cat "ios_wrapper_" tag)))
-           (inc (list (cat "-I" wd) (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" (sh/path-join root "ext/touch/ios"))))
-           (srcs (list (driver-obj root wd) (sh/path-join dir "am_ios_reconciler.c")))
-           (cr (sh/exec-cmd (cons cc (append flags (append (list "-Wl,--gc-sections,--wrap=free,--defsym=__wrap_free=touch_count_free") (append inc
-                                     (append srcs (append objs (list "-lpthread" "-lm" "-o" exe))))))) "")))
+           (cr (sh/exec-cmd (append (list cc "-Wl,--gc-sections,--wrap=free,--defsym=__wrap_free=touch_count_free" (driver-obj root wd))
+                                    flags objs (list "-lpthread" "-lm" "-o" exe)) "")))
       (if (fx= (at cr 0) 0) (run-raw (list exe)) (list 0 "" (at cr 2)))))
 
   ;; Compile leaf source `src` to `o`; true when it was tried. A leaf that does not compile leaves no object to link.
@@ -80,31 +77,31 @@
         (if (fx= (at r 0) 0) obj (error (cat "publish mock mutant build: " (at r 1) (at r 2)))))))
 
   ;; Plant one fault, leave the other sides intact, and require the corresponding check to fail.
-  ;; `objs` is (mock core leaf ...core-leaves).
-  (def- wrapper-mutant-loop ((cc str) (root str) (wd str) (objs (list str)) (leaf str) (rec str) (mock str) (ev str)
+  ;; `objs` is (mock core leaf host ...core-leaves).
+  (def- wrapper-mutant-loop ((cc str) (root str) (wd str) (objs (list str)) (leaf str) (host str) (mock str)
                              (xs (list (vec str))) (i i64) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
     (if (null xs) bad
-      (let* ((sp (car xs)) (which (at sp 0)) (src (cond ((equal which "leaf") leaf) ((equal which "rec") rec) (t mock))) (old (at sp 3))
+      (let* ((sp (car xs)) (which (at sp 0)) (src (cond ((equal which "leaf") leaf) ((equal which "host") host) (t mock))) (old (at sp 3))
              (id (or (s/parse-pos-int (at sp 2)) -1)) (dir (sh/path-join wd (cat "ios_wrapper_mut_" (str i))))
              (a (s/index-of src old)) (once (and (fx>= a 0) (fx= a (s/last-index-of src old))))
              (_d (sh/mkdir-p dir))
-             (_r (write-file (sh/path-join dir "am_ios_reconciler.c")
-                             (if (equal which "rec") (s/replace-all rec old (at sp 4)) rec)))
-             (_e (write-file (sh/path-join dir "am_ios_reconciler_events.h") ev))
              (lo (sh/path-join dir "leaf.o"))
              (lb (if (equal which "leaf") (leaf-build root dir (s/replace-all leaf old (at sp 4)) lo) nil))
              (link (cond
                      (lb (cons (car objs) (cons (car (cdr objs)) (cons lo (cdr (cdr (cdr objs)))))))
+                     ((equal which "host")
+                      (append (list (nth 0 objs) (nth 1 objs) (nth 2 objs) (host-variant root (sh/path-join dir "host") (s/replace-all host old (at sp 4))))
+                              (cdr (cdr (cdr (cdr objs))))))
                      ((equal which "mock") (cons (mock-mutant root dir (s/replace-all mock old (at sp 4))) (cdr objs)))
                      (t objs)))
-             (rr (wrapper-run cc root wd (cat "m" (str i)) (list "-std=c11" "-O1" "-w") dir link))
+             (rr (wrapper-run cc root wd (cat "m" (str i)) (list "-w") link))
              (ok (and once (fx= (at rr 0) id) (equal (s/trim (at rr 2)) (cat "WRAPPER FAIL " (str id)))
                       (not (s/contains (at rr 1) "[PASS]")))))
         (if ok
           (print (cat "[OK] test_ios_leaf_s wrapper mutant killed: " (at sp 1) " (WRAPPER FAIL " (str id) ")"))
           (print-err (cat "[FAIL] wrapper mutant survived, failed to build or missed " (str id) ": " (at sp 1)
                           " (exit " (str (at rr 0)) ", stdout " (at rr 1) ")\n" (at rr 2))))
-        (wrapper-mutant-loop cc root wd objs leaf rec mock ev (cdr xs) (fx+ i 1) (if ok bad (fx+ bad 1))))))
+        (wrapper-mutant-loop cc root wd objs leaf host mock (cdr xs) (fx+ i 1) (if ok bad (fx+ bad 1))))))
 
   ;; Build the core objects once, run the program, then replay its faults; 0 ok, 1 skip, -1 fail.
   (def wrapper-check ((cc str) (root str) (wd str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
@@ -119,17 +116,16 @@
                (cr (sh/exec-cmd (cons cc (append (list "-std=c11" "-O2" "-r" "-nostdlib" "-ffunction-sections" "-fdata-sections"
                                                     "-DAM_TEST_WITH_IOS" (sh/path-join root "tests/touch/touch_test_abi.c"))
                                                  (append inc (append srcs (list "-o" core))))) ""))
-               (objs (cons (mock-lib-obj root wd) (cons core (cons obj (ensure-core-leaves root wd t)))))
+               (objs (append (list (mock-lib-obj root wd) core obj) (host-objs root wd t) (ensure-core-leaves root wd t)))
                (rr (if (fx= (at cr 0) 0)
-                     (wrapper-run cc root wd "ok" (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror") ios objs)
+                     (wrapper-run cc root wd "ok" nil objs)
                      (list 1 "" (at cr 2)))))
           (cond
             ((not (and (fx= (at rr 0) 0) (equal (at rr 1) "[PASS] ios wrapper\n")))
              (progn (print-err (cat "[FAIL] publish wrapper (exit " (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) -1))
             ((not (fx= (wrapper-mutant-loop cc root wd objs (read-file (sh/path-join root "lib/touch/am_ios_leaf_s.aln"))
-                                            (read-file (sh/path-join ios "am_ios_reconciler.c"))
+                                            (read-file (sh/path-join ios "am_ios_host.als"))
                                             (read-file (sh/path-join root "lib/touch/host_mods/ios_mock_ffi.aln"))
-                                            (read-file (sh/path-join ios "am_ios_reconciler_events.h"))
                                             (wrapper-mutants) 0 0) 0)) -1)
             (t (progn (print (cat "[OK] test_ios_leaf_s publish wrapper: mock vtable, deferred ops, bind provenance,"
                                   " parked frees, rejected and reset trees"))

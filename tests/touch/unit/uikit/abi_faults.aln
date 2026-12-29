@@ -7,77 +7,52 @@
   ;; events that it sends.
   (def event-faults () -> (list (vec str))
     (list
-      (vec "send_gesture a1 / a2 order" "am_ios_reconciler_events.h"
-        "a[0], a[1], a[2], a[3], NULL, 0);"
-        "a[0], a[2], a[1], a[3], NULL, 0);"
-        "82")
-      (vec "send_gesture a4" "am_ios_reconciler_events.h"
-        "a[0], a[1], a[2], a[3], NULL, 0);"
-        "a[0], a[1], a[2], 0, NULL, 0);"
-        "82")
-      (vec "send_gesture velocity" "am_ios_reconciler_events.h"
-        "a[0], a[1], a[2], a[3], NULL, 0);"
-        "a[0], INT64_C(1) << 32 | (uint32_t)a[1], a[2], a[3], NULL, 0);"
-        "88")
-      (vec "send_pan velocity" "am_ios_reconciler_events.h"
-        "INT64_C(1) << 32 | "
-        ""
-        "82")
-      (vec "send_gesture refresh admitted" "am_ios_reconciler_events.h"
-        "1U << AM_EV_REFRESH |"
-        "0U |"
-        "81")
-      (vec "send_gesture double tap admitted" "am_ios_reconciler_events.h"
-        " | 1U << AM_EV_DOUBLE_TAP;"
-        ";"
-        "81")
-      (vec "dismissal of a stale epoch admitted" "am_ios_reconciler_events.h"
-        "AM_EV_NAV_POP, 0, 0, ep, ts"
-        "AM_EV_NAV_POP, 0, 0, h ? h->w[W_EPOCH] : ep, ts"
-        "90")
-      (vec "dismissal depth cut" "am_ios_reconciler_events.h"
-        "ts, 0, depth, 0"
-        "ts, 0, h && depth > 1U ? 1U : depth, 0"
-        "90")
-      (vec "send_gesture scroll refused" "am_ios_reconciler_events.h"
-        "const uint32_t evs = 1U << AM_EV_TAP |"
-        "const uint32_t evs = 1U << AM_EV_SCROLL | 1U << AM_EV_TAP |"
-        "81")
-      (vec "send_gesture event bound" "am_ios_reconciler_events.h"
-        "ev > AM_EV_KIND_MAX_UI || !((evs >> ev) & 1U)"
-        "!((evs >> (ev & 31)) & 1U)"
+      (vec "send_gesture a1 / a2 order" "am_ios_host.als" "(ptr-load-i32 a 1) (ptr-load-i32 a 2)" "(ptr-load-i32 a 2) (ptr-load-i32 a 1)" "82")
+      (vec "send_gesture a4" "am_ios_host.als" "(ptr-load-i32 a 3) 0 0)" "0 0 0)" "82")
+      (vec "send_gesture velocity" "am_ios_host.als" "(ptr-load-i32 a 1)" "(bit-or 4294967296 (call-leaf as-u32 (ptr-load-i32 a 1)))" "88")
+      (vec "send_pan velocity" "am_ios_host.als" "(bit-or 4294967296 (bit-or" "(bit-or 0 (bit-or" "82")
+      (vec "send_gesture refresh admitted" "am_ios_host.als" "(shr 235532 ev)" "(shr 231436 ev)" "81")
+      (vec "send_gesture double tap admitted" "am_ios_host.als" "(shr 235532 ev)" "(shr 104460 ev)" "81")
+      (vec "dismissal of a stale epoch admitted" "am_ios_host.als"
+        "(call-leaf send h 7 0 0 ep ts" "(call-leaf send h 7 0 0 (if (= h 0) ep (call-leaf word h 80)) ts" "90")
+      (vec "dismissal depth cut" "am_ios_host.als"
+        "ts 0 depth 0" "ts 0 (if (> depth 1) 1 depth) 0" "90")
+      (vec "send_gesture scroll refused" "am_ios_host.als" "(shr 235532 ev)" "(shr 235596 ev)" "81")
+      (vec "send_gesture event bound" "am_ios_host.als"
+        "(> ev 18) (= (bit-and (shr 235532 ev) 1) 0)"
+        "(= (bit-and (shr 235532 (bit-and ev 31)) 1) 0)"
         "84")
-      (vec "send_gesture arguments before owner" "am_ios_reconciler_events.h"
-        "  int rc = owner_status(h);\n  if (rc != AM_OK) return rc;\n  if (!a ||"
-        "  if (!a) return AM_ERR_INVALID;\n  int rc = owner_status(h);\n  if (rc != AM_OK) return rc;\n  if ("
+      (vec "send_gesture arguments before owner" "am_ios_host.als"
+        "(ev i64 (mod ev0 256)))\n"
+        "(ev i64 (mod ev0 256)))\n    (if (= args 0) (return -1))\n"
         "53")
-      (vec "read_effects clears its output first" "am_ios_reconciler_events.h"
-        "int am_ios_host_read_effects(AmIosHost *h, const uint8_t **b, uint32_t *n) { int rc"
-        "int am_ios_host_read_effects(AmIosHost *h, const uint8_t **b, uint32_t *n) { if (h) *b = NULL, *n = 0; int rc"
+      (vec "read_effects clears its output first" "am_ios_host.als"
+        "(def am_ios_host_read_effects ((h c-ptr) (b c-ptr) (n c-ptr)) -> i32\n"
+        "(def am_ios_host_read_effects ((h c-ptr) (b c-ptr) (n c-ptr)) -> i32\n  (if (!= h 0) (progn (c-memset b 0 8) (c-memset n 0 4)))\n"
         "53")
-      (vec "read_effects clears its output without a host" "am_ios_reconciler_events.h"
-        "int am_ios_host_read_effects(AmIosHost *h, const uint8_t **b, uint32_t *n) { int rc"
-        "int am_ios_host_read_effects(AmIosHost *h, const uint8_t **b, uint32_t *n) { if (!h) *n = 0; int rc"
+      (vec "read_effects clears its output without a host" "am_ios_host.als"
+        "(def am_ios_host_read_effects ((h c-ptr) (b c-ptr) (n c-ptr)) -> i32\n"
+        "(def am_ios_host_read_effects ((h c-ptr) (b c-ptr) (n c-ptr)) -> i32\n  (if (= h 0) (c-memset n 0 4))\n"
         "42")
-      (vec "load_bytecode input before owner" "am_ios_reconciler.c"
-        "{ int rc = host_ready_guard(h, b && n); return rc != AM_OK ? rc : am_app_load_bytecode(h->app, b, n); }"
-        "{ int rc = h && b && n ? host_ready_guard(h, true) : AM_ERR_INVALID; return rc != AM_OK ? rc : am_app_load_bytecode(h->app, b, n); }"
+      (vec "load_bytecode input before owner" "am_ios_host.als"
+        "(def am_ios_host_load_bytecode ((h c-ptr) (b c-ptr) (n usize)) -> i32\n"
+        "(def am_ios_host_load_bytecode ((h c-ptr) (b c-ptr) (n usize)) -> i32\n  (if (or (= b 0) (= n 0)) (return -1))\n"
         "53")
-      (vec "load_bytecode empty input" "am_ios_reconciler.c"
-        "host_ready_guard(h, b && n)"
-        "host_ready_guard(h, b || !n)"
+      (vec "load_bytecode empty input" "am_ios_host.als"
+        "(if (or (= b 0) (= n 0)) 0 1)"
+        "(if (and (= b 0) (!= n 0)) 0 1)"
         "48")
-      (vec "varlist_window clears its output first" "am_ios_reconciler.c"
-        "  int rc = owner_status(h);\n  if (rc != AM_OK) return rc;\n  if (!out) return AM_ERR_INVALID;\n"
-        "  if (h && out) *out = (AmVarListWindow){0};\n  int rc = owner_status(h);\n  if (rc != AM_OK) return rc;\n  if (!out) return AM_ERR_INVALID;\n"
+      (vec "varlist_window clears its output first" "am_ios_host.als"
+        "(vh i64) (over u32) (out c-ptr)) -> i32\n"
+        "(vh i64) (over u32) (out c-ptr)) -> i32\n  (if (and (!= h 0) (!= out 0)) (c-memset out 0 40))\n"
         "53")
-      (vec "varlist_window output before owner" "am_ios_reconciler.c"
-        "  int rc = owner_status(h);\n  if (rc != AM_OK) return rc;\n  if (!out) return AM_ERR_INVALID;\n"
-        "  if (!out) return AM_ERR_INVALID;\n  int rc = owner_status(h);\n  if (rc != AM_OK) return rc;\n"
+      (vec "varlist_window output before owner" "am_ios_host.als"
+        "(vh i64) (over u32) (out c-ptr)) -> i32\n"
+        "(vh i64) (over u32) (out c-ptr)) -> i32\n  (if (= out 0) (return -1))\n"
         "53")
-      (vec "no host reads as another thread" "am_ios_reconciler.c"
-        "return !h ? AM_ERR_INVALID : (on_owner_thread(h) ? AM_OK : AM_ERR_THREAD);"
-        "return h && on_owner_thread(h) ? AM_OK : AM_ERR_THREAD;"
+      (vec "no host reads as another thread" "am_ios_host.als"
+        "(if (= h 0) (return -1))\n  (return (if (= (field-get Host owner"
+        "(if (= h 0) (return -20))\n  (return (if (= (field-get Host owner"
         "40")))
 
   ;; (description, leaf, guard, faulty guard, number of the call in the probe). Without its guard a leaf answers wrongly or crashes. The

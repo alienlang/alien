@@ -13,6 +13,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import touch.ios_build :as ib)
+(import touch.layout_build :as layout-build)
 
 ;; A command for sh/run-parallel: label, words, environment, folder and time limit in seconds.
 (type Job (tuple str (list str) (? (list (pair str str))) (? str) i64))
@@ -441,7 +443,10 @@
         (vec "alienpic bundle" "alienpic_launch.als" "" "")))
 
 ;; Case, file, old text and new text, and "crash" if the fault ends the run with a signal.
-(def- mutants () -> (list (vec str))
+(def- mutants () -> (list (vec str)) (append (mutants-1) (mutants-2)))
+
+;; Preserve the ordered fault rows in two bounded pure chunks.
+(def- mutants-1 () -> (list (vec str))
   (list
     (vec "feed" "app_bench.als" "(return 32)" "(return 33)")
     (vec "feed" "app_bench.als" "(+ (mod i width) 1)" "(mod i width)")
@@ -476,7 +481,7 @@
     (vec "failed check" "app_bench.als" "(< checked 0)" "(> checked 100)")
     (vec "views replaced" "app_bench.als" "(set! v (call-leaf send controller (c_sel primary-scroll)))" "(set! v v)")
     (vec "hooks" "sim_host.aln" "(op c 14)" "(op c 13)")
-    (vec "hooks" "sim_host.aln" "(def ctx ((c int)) -> int !ffi (op c 17))" "(def ctx ((c int)) -> int c)")
+    (vec "hooks" "sim_host.aln" "(def ctx ((c int)) -> int !ffi (ffi-read-ptr (o/msg c \"alienHost\" 0) 752))" "(def ctx ((c int)) -> int c)")
     (vec "hooks" "sim_host.aln" "(ffi-write-i32 w 60 jump)" "(ffi-write-i32 w 56 jump)")
     (vec "hooks" "sim_host.aln" "(ffi-write-f64 b 32 x)" "(ffi-write-f64 b 40 x)")
     (vec "hooks on a faulty host" "sim_host.aln" "(and reset (= left 0) " "(and reset ")
@@ -522,7 +527,11 @@
     (vec "plain launch" "app_rt.als" "(c_release d)" "(c_release 0)")
     (vec "plain launch" "app_rt.als" "(call-leaf signed-status argc)" "argc" "crash")
     (vec "plain launch" "app_rt.als" "(c_release e) (c_release n)" "(c_release n)")
-    (vec "plain launch" "app_rt.als" "(c_release e) (c_release n)" "(c_release e)")
+    (vec "plain launch" "app_rt.als" "(c_release e) (c_release n)" "(c_release e)")))
+
+;; Finish the same fault rows in source order.
+(def- mutants-2 () -> (list (vec str))
+  (list
     (vec "sweep alienpic C functions" "app_rt.als" "(if (and (!= n 0) (!= e 0))" "(if (!= e 0)")
     (vec "sweep alienpic C functions" "app_rt.als" "(if (and (!= n 0) (!= e 0))" "(if (!= n 0)")
     (vec "no bundle" "app_rt.als" "(or (= controller 0) (= path 0))" "(= controller 0)")
@@ -690,9 +699,12 @@
     (cond ((or (= n 0) (> at (len text))) nil) (in (words text (+ at 1) from n)) ((= at from) (words text (+ at 1) (+ at 1) n))
           (t (cons (sub text from at) (words text (+ at 1) (+ at 1) (- n 1)))))))
 
-;; True if the text goes on with these words at its first mention of the first one.
-(def- goes-on ((text str) (want (list str))) -> bool
-  (let ((i (s/index-of text (car want)))) (and (not (null i)) (>= i 0) (equal (words (sub text i (+ i 200)) 0 0 (len want)) want))))
+;; Pin the private Host prefix through ctx. The native probe independently checks the emitted offsets.
+(def- host-layout-p ((text str)) -> bool
+  (let ((at-host (s/index-of text "(struct-layout Host"))
+        (prefix (list "struct" "layout" "Host" "words" "u32" "words_" "array" "u32" "143" "app" "c" "ptr" "profile" "u32" "gated" "u32"
+                      "ops" "Ops" "owner" "c" "ptr" "tape" "c" "ptr" "record" "c" "fn" "tape" "i64" "b" "i64" "n" "i64" "i64" "ctx" "c" "ptr")))
+    (and (>= at-host 0) (equal (words text at-host at-host (len prefix)) prefix))))
 
 ;; Both Debug and Release must compile the host in release mode, so pin the define in target base settings.
 (def- alienpic-release-base-p ((yml str)) -> bool
@@ -705,14 +717,12 @@
            (and (not (s/contains rest "GCC_PREPROCESSOR_DEFINITIONS"))
                 (not (s/contains rest "ALIEN_TOUCH_RELEASE")))))))
 
-;; sim_host.aln reads the host's operations by slot number from byte 592: 144 words of 4 bytes, a pointer and a padded word come
-;; first. UIKit and Alien find the scene delegate and the AlienPic bridge by name.
+;; sim_host.aln reads ops at byte 592 and ctx at byte 752. UIKit and Alien find the scene delegate and AlienPic bridge by name.
 (def- pins () -> i64 (!fs-ro !io)
-  (let* ((c (read-file "ext/touch/ios/am_ios_reconciler.c")) (h (read-file "ext/touch/ios/am_ios_reconciler.h")) (at-host (s/index-of c "struct AmIosHost"))
+  (let* ((c (read-file "ext/touch/ios/am_ios_host.als")) (h (read-file "ext/touch/ios/am_ios_reconciler.h"))
          (swift (read-file "examples/alienpic/ios/AlienPicApp/AlienPicNativeViews.swift"))
          (yml (read-file "examples/alienpic/ios/project.yml"))
-         (ok (and (goes-on c (list "W_COUNT" "144")) (not (null at-host))
-                  (goes-on (sub c at-host (len c)) (list "struct" "AmIosHost" "_Alignas" "8" "uint32_t" "w" "W_COUNT" "AmApp" "app" "uint32_t" "profile" "AMUIKitOps" "ops" "void" "ops_ctx"))
+         (ok (and (host-layout-p c)
                   (equal (host-slots h)
                          (list "reset_all" "create_view" "destroy_view" "set_root" "insert_child" "remove_child" "move_child" "set_frame"
                                "set_prop_i32" "set_prop_str" "unset_prop" "bind_tap" "measure_text" "bind_event" "present_stack"
@@ -735,6 +745,38 @@
     (print (if ok "[OK] host table, struct, Info.plist, AlienPic bridge and project.yml pins"
                   "[FAIL] host table, struct, Info.plist, AlienPic bridge or project.yml changed"))
     (if ok 0 1)))
+
+;; The native layout probe links the real release host and AOT-only core, without UIKit or the SDK app double.
+(def- layout-leaves () -> (list str)
+  (list "lib/touch/am_ios_leaf_s.aln" "lib/touch/am_core_leaf_s.aln" "lib/touch/am_core_aot_leaf_s.aln"
+        "ext/touch/core/am_anim_abi.als" "ext/touch/core/am_codec_leaf_s.als" "ext/touch/core/am_ambp_stream.als"
+        "ext/touch/core/am_rt_leaf_s.als" "ext/touch/core/am_layout_leaf_s.als" "ext/touch/core/am_reconcile_leaf_s.als"
+        "ext/touch/core/am_runtime_leaf_s.als"))
+
+;; Map the same source list to compile jobs and linker inputs, keeping their order.
+(def- (map-layout a) ((f (fn (str) a)) (xs (list str))) -> (list a)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-layout f (cdr xs)))))
+
+;; Builds and exercises the compiled constructor and the shipped SDK reader in the same Linux process.
+(def- check-layout ((cc (list str)) (tmp str)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((exe (cat tmp "/host-layout")) (out (cat exe ".o")) (host (cat exe "-host.o")) (target (list "--target" "x86-64-linux"))
+         (object (lambda ((src str)) -> str (cat tmp "/layout-" (sh/basename src) ".o"))))
+    (build (append
+      (list (job "real host" 120 (ib/host-argv "build/alien" "ext/touch/ios/am_ios_host.als" target host))
+            (alien "host layout probe" (append target (list "--strict-types" "--strict-c-abi" "--caps" "ffi,io" "--lib-dir" "lib"
+                    "--lib-dir" (sdk-dir) "-O2" "--file" "tests/touch/ios_sdk/host_layout_probe.aln" "--out-obj" out))))
+      (map-layout (lambda ((src str)) -> Job
+        (job src 120 (layout-build/args "." (append (list "build/alien" "--alien-s" "--hidden") target (list (layout-build/opt-flag src) "--verify-ir")
+                                     (if (s/ends-with src "/am_anim_abi.als") (list "--allow-fp-simd") nil)
+                                     (list "--file" src "--out-obj" (object src)))))) (layout-leaves))))
+    (build (list (job "real host layout link" 60 (append cc
+      (list "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "ext/touch/core/am_runtime.c" out host)
+      (map-layout object (layout-leaves))
+      (list "-Wl,--defsym=sel_registerName=layout_select_host,--defsym=am_sdk_s_msg_send=layout_msg_send" "-lpthread" "-lm" "-o" exe)))))
+    (let* ((r (car (build (list (job "real host layout run" 30 (list exe))))))
+           (expect "[OK] real host ops at 592, ctx at 752; sim_host create_view returned 0"))
+      (if (equal (at r 2) (cat expect "\n")) (print expect) (error (cat "unexpected real host layout trace: " (at r 2))))
+      0)))
 
 ;; ---- iOS objects ----
 
@@ -882,6 +924,7 @@
         (lambda ((tmp str)) -> i64
           (run-in cc objcopy tmp))))))
 (def- run-in ((cc (list str)) (objcopy str) (tmp str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (check-layout cc tmp)
   (let* ((ms (append (controls) (mutants))) (as (mutant-apps tmp ms 0)))
     (build-all cc objcopy tmp (append (apps tmp (roots)) as))
     (let ((failed (+ (pins) (run-all tmp ms as))))

@@ -1,0 +1,194 @@
+;;; Run ios_host_cases.aln over am_ios_host.als and am_ios_host_dev.als, plant faults in both, and compare their exports with the
+;;; prototypes of am_ios_reconciler.h, which no compiler sees together.
+(module ios_publish.ios_host_checks
+  (import sh :as sh)
+  (import str :as s)
+  (import touch.ios_build :as ib)
+  (import valgrind_support :as vgs)
+  (import ios_leaf_s_common)
+  (export host-cases-check host-abi-check)
+
+  ;; Faults (source, label, check of ios_host_cases.aln, old text, new text), each at its only site.
+  (def- host-mutants () -> (list (vec str))
+    (list
+      (vec "am_ios_host" "optional callbacks" "2" "(ptr-load-i64 p 15) 2)" "(ptr-load-i64 p 15) 1)")
+      (vec "am_ios_host" "bindable kinds" "2" "(while (< view 13)" "(while (< view 12)")
+      (vec "am_ios_host" "profile bound" "3" "(> profile 2)" "(> profile 9)")
+      (vec "am_ios_host" "missing callback" "5" "(return (if (= (s-misc ops 136 0 0 0 0) 0) 0 1))" "(return 1)")
+      (vec "am_ios_host" "legacy binds" "6" "(if (< view 12) 124 0)" "(if (< view 12) 126 0)")
+      (vec "am_ios_host" "wave 3 admits" "6" "31742" "31743")
+      (vec "am_ios_host" "tap without bind_event" "11" "bind_tap o) c id hd ep)" "bind_tap o) c id ep hd)")
+      (vec "am_ios_host" "restore flag" "11" "(if (= (call-leaf arg f 4) 0) 0 1)" "0")
+      (vec "am_ios_host" "reset flag" "13" "(if (= (ptr-load-i64 f 31) 0) 0 1)" "0")
+      (vec "am_ios_host" "direct gate commit" "20" "((= kind 1) (set! rc (gate-commit g (ptr-load-u32 in 0) (ptr-load-u32 in 1))))" "((= kind 1) (set! rc 0))")
+      (vec "am_ios_host" "open gate skipped" "21" "(!= (field-get Host gated (call-leaf host h)) 0)) (set! kind 1)" "(!= (field-get Host gated (call-leaf host h)) 0)) (set! kind 0)")
+      (vec "am_ios_host" "stream gate commit" "22" "(set! rc (gate-commit-stream g (ptr-load-u32 in 0) (ptr-load-u32 in 1)))" "(set! rc 0)")
+      (vec "am_ios_host" "failed stream kept" "23" "(if (= kind 2) (gate-drop g))" "(if (= kind 9) (gate-drop g))")
+      (vec "am_ios_host" "chunk length" "24" "(> n 65564)" "(> n 65565)")
+      (vec "am_ios_host" "pan velocity" "30" "(call-leaf as-u16 vy)" "vy")
+      (vec "am_ios_host" "native arguments" "31" "ts code a1 a2 0 s n" "ts code a2 a1 0 s n")
+      (vec "am_ios_host" "app event epoch" "32" "(call-leaf send h 19 0 0 (call-leaf code-epoch h)" "(call-leaf send h 19 0 0 0")
+      (vec "am_ios_host" "measured size" "33" "(ptr-put-i64! f 1 (ptr-load-i32 size 0))" "(ptr-put-i64! f 1 (ptr-load-i32 size 1))")
+      (vec "am_ios_host" "abort reason" "34" "(app-abort app a (call-leaf as-i32 b))" "(app-abort app a 1)")
+      (vec "am_ios_host" "committed sequence" "38" "(ptr-put-i64! f 6 (app-frame (call-leaf app-of h)))" "(ptr-put-i64! f 6 0)")
+      (vec "am_ios_host" "generation rollover" "37" "(if (>= next 4294967040) 1 next)" "next")
+      (vec "am_ios_host" "links before load" "41" "(call-leaf app-loaded (call-leaf app-of h))" "1")
+      (vec "am_ios_host" "sent link kept" "42" "(if (= rc 0) (call-leaf links h 0 0 2))" "(if (= rc 1) (call-leaf links h 0 0 2))")
+      (vec "am_ios_host" "link slot" "43" "(* (ptr-load-i64 m 2) 2056)" "(* 0 2056)")
+      (vec "am_ios_host" "active code slot" "45" "(ptr-cast app (ptr u32)) 48336)" "(ptr-cast app (ptr u32)) 48337)")
+      (vec "am_ios_host" "stale MAC" "51" "((= kind 2) (c-memset out 0 32))" "((= kind 2) (c-memset out 0 31))")
+      (vec "am_ios_host" "stale replay report" "52" "(ptr-cast out (ptr i32 mut)) 1 -1)" "(ptr-cast out (ptr i32 mut)) 1 0)")
+      (vec "am_ios_host" "stale live report" "53" "(and (= kind 3) (!= out 0)) (c-memset out 0 16)" "(and (= kind 3) (!= out 0)) (c-memset out 0 0)")
+      (vec "am_ios_host" "empty tape" "54" "(ptr-load-u8 (ptr-cast tape (ptr u8)) 131092)" "1")
+      (vec "am_ios_host" "full tape" "57" "p) b n) 0) 1 0)" "p) b n) 0) 1 1)")
+      (vec "am_ios_host" "list bound" "60" "(> count 65536)" "(> count 65535)")
+      (vec "am_ios_host" "section bound" "61" "(u> count 4096) 4097 count)" "(u> count 4096) 4096 count)")
+      (vec "am_ios_host" "wide node" "70" "(def am_ios_host_send_tap ((h c-ptr) (id u32)" "(def am_ios_host_send_tap ((h c-ptr) (id i64)")
+      (vec "am_ios_host" "wide event" "71" "(mod ev0 256)" "(mod ev0 512)")
+      (vec "am_ios_host" "wide length" "72" "(ptr-put-i64! f 107 (call-leaf as-u16 n))" "(ptr-put-i64! f 107 n)")
+      (vec "am_ios_host" "wide scale" "73" "(kb i32) (sc i32)" "(kb i32) (sc i64)")
+      (vec "am_ios_host_dev" "replayed tape" "59" "(tape-replay app x b" "(tape-replay app b b")
+      (vec "am_ios_host_dev" "reload by diff" "58" "(app-reload-diff app b" "(app-reload app b")
+      (vec "am_ios_host_dev" "authentication" "58" "(app-reload-auth app x b" "(app-reload-auth app b b")
+      (vec "am_ios_host_dev" "live flags" "53" "(app-reload-live app b n vp vn fl" "(app-reload-live app b n vp vn 0")
+      (vec "am_ios_host_dev" "failed checkpoint" "54" "(if (!= rc 0) (tape-init tape))" "")
+      (vec "am_ios_host_dev" "tape stop" "66" "(ptr-put-u32! w 90 0)" "")))
+
+  ;; Link the case driver to `hosts` and run it.
+  (def- run-cases ((cc str) (exe str) (objs (list str)) (hosts (list str))) -> (list any) !exec
+    (let ((r (sh/exec-cmd (append (list cc) objs hosts (list "-lpthread" "-lm" "-o" exe)) "")))
+      (if (= (at r 0) 0) (run-raw (list exe)) (list 255 "" (at r 2)))))
+  (def- mutant-loop ((cc str) (root str) (wd str) (objs (list str)) (hosts (list str)) (xs (list (vec str))) (i i64) (bad i64))
+    -> i64 (!io !fs !fs-ro !exec)
+    (if (null xs) bad
+      (let* ((m (car xs)) (dev (equal (at m 0) "am_ios_host_dev")) (stem (sh/path-join wd (cat "ios_host_mut_" (str i))))
+             (text (read-file (sh/path-join root (cat "ext/touch/ios/" (at m 0) ".als")))) (old (at m 3)) (a (s/index-of text old))
+             (once (and (>= a 0) (= a (s/last-index-of text old))))
+             (obj (if once (host-variant root stem (s/replace-all text old (at m 4))) ""))
+             (r (if once (run-cases cc stem objs (if dev (list (car hosts) obj) (list obj (cadr hosts)))) (list 0 "" "no single site")))
+             (ok (and (equal (str (at r 0)) (at m 2)) (s/starts-with (at r 2) (cat "IOS LEAF FAIL " (at m 2) " ")))))
+        (if ok (print (cat "[OK] test_ios_leaf_s host mutant killed: " (at m 1) " (IOS LEAF FAIL " (at m 2) ")"))
+          (print-err (cat "[FAIL] host mutant survived or missed " (at m 2) ": " (at m 1) " (exit " (str (at r 0)) ") " (at r 2))))
+        (mutant-loop cc root wd objs hosts (cdr xs) (+ i 1) (if ok bad (+ bad 1))))))
+
+  ;; The cases have to pass, plainly and under Valgrind, and each fault has to fail its own check: 0 ok, 1 skip, -1 fail.
+  (def host-cases-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((target (host-target)) (cc (or (find-tool "clang") (find-tool "gcc"))))
+      (if (or (equal target "") (null cc))
+        (progn (print "[SKIP] test_ios_leaf_s (host ABI cases): no host target or C compiler") 1)
+        (let* ((drv (sh/path-join wd "ios_host_cases.o")) (exe (sh/path-join wd "ios_host_cases")) (vg (sh/which "valgrind"))
+               (co (sh/exec-cmd (list (sh/path-join root "build/alien") "--no-macro-cache" "--target" target "--lib-dir" (sh/path-join root "lib")
+                                      "--strict-types" "--caps" "ffi,io" "-O2"
+                                      "--file" (sh/path-join root "tests/touch/leaf_s/ios_publish/ios_host_cases.aln") "--out-obj" drv) ""))
+               (objs (list drv (sh/path-join wd (cat "am_ios_leaf_s_" target ".o")))) (hosts (host-objs root wd t))
+               (r (if (= (at co 0) 0) (run-cases cc exe objs hosts) (list (at co 0) (at co 1) (at co 2))))
+               (v (if (or (null vg) (not (= (at r 0) 0))) r
+                    (run-raw (vgs/valgrind-argv vg wd (list "--error-exitcode=99" "--leak-check=full" "-q" exe))))))
+          (cond
+            ((not (= (at v 0) 0)) (print-err (cat "[FAIL] host ABI cases (exit " (str (at v 0)) "):\n" (at v 1) (at v 2))) -1)
+            ((not (= (mutant-loop cc root wd objs hosts (host-mutants) 0 0) 0)) -1)
+            (t (print (s/trim (at r 1)))
+               (if (null vg) (progn (print "[SKIP] test_ios_leaf_s (host ABI cases, Valgrind): valgrind not found") 1) 0)))))))
+
+  ;; ---- Prototypes ----
+
+  ;; `text` without its block comments.
+  (def- uncommented ((text str)) -> str
+    (let* ((a (string-find text "/*" 0)) (b (if (< a 0) -1 (string-find text "*/" a))))
+      (if (< b 0) text (cat (sub text 0 a) (uncommented (sub text (+ b 2) (len text)))))))
+  ;; The leaf type of one C parameter or result. A leaf has no type below 32 bits, so bool and the 8- and 16-bit integers widen.
+  (def- leaf-type ((c str)) -> str
+    (cond ((or (s/contains c "*") (s/contains c "[")) "c-ptr")
+          ((s/contains c "uint64_t") "u64") ((s/contains c "int64_t") "i64") ((s/contains c "size_t") "usize")
+          ((or (s/contains c "uint32_t") (s/contains c "uint16_t") (s/contains c "uint8_t") (s/contains c "bool")) "u32")
+          ((or (s/contains c "int32_t") (s/contains c "int16_t") (equal (s/trim c) "int")) "i32")
+          (t (s/trim c))))
+  ;; The type and size in bytes of each C parameter.
+  (def- param-types ((xs (list str))) -> (list (pair str i64))
+    (if (null xs) nil
+      (let* ((c (car xs)) (k (leaf-type c)))
+        (cons (cons k (cond ((not (or (equal k "u32") (equal k "i32"))) 8) ((s/contains c "int16_t") 2)
+                            ((or (s/contains c "int8_t") (s/contains c "bool")) 1) (t 4)))
+              (param-types (cdr xs))))))
+
+  ;; Add the am_ios_* prototype in one declaration to `acc` as the types of its result and parameters.
+  (def- add-proto ((d str) (acc (map str (list (pair str i64))))) -> (map str (list (pair str i64)))
+    (let* ((open (string-find d "(am_ios" 0)) (name (s/last-index-of d "am_ios_")) (par (if (< name 0) -1 (string-find d "(" name)))
+           (start (if (< par 0) 0 (+ (s/last-index-of (sub d 0 name) "\n") 1))))
+      (if (or (>= open 0) (< par 0) (= name start) (string-eq-at d start "#")) acc
+        (map-put acc (sub d name par)
+          (cons (cons (leaf-type (sub d start name)) 0) (param-types (s/split-char (sub d (+ par 1) (s/last-index-of d ")")) 44)))))))
+  (def- protos ((xs (list str)) (acc (map str (list (pair str i64))))) -> (map str (list (pair str i64)))
+    (if (null xs) acc (protos (cdr xs) (add-proto (car xs) acc))))
+  (def- protos-of ((text str)) -> (map str (list (pair str i64))) (protos (s/split-char (uncommented text) 59) (map)))
+
+  (def- alike? ((a (list (pair str i64))) (b (list (pair str i64)))) -> bool
+    (cond ((or (null a) (null b)) (and (null a) (null b))) (t (and (equal (car (car a)) (car (car b))) (alike? (cdr a) (cdr b))))))
+  (def- differing ((names (list str)) (a (map str (list (pair str i64)))) (b (map str (list (pair str i64))))) -> (list str)
+    (cond ((null names) nil)
+          ((and (map-has a (car names)) (map-has b (car names)) (alike? (map-get-or a (car names) nil) (map-get-or b (car names) nil))) (differing (cdr names) a b))
+          (t (cons (car names) (differing (cdr names) a b)))))
+
+  ;; Apple arm64 packs the arguments from the ninth on by their C size. A leaf reads bool and 16-bit ones as 4 bytes, so the size of
+  ;; each such argument may not change where the next one starts. `c` and `leaf` are the ends of both layouts before `xs`.
+  (def- same-slots? ((xs (list (pair str i64))) (i i64) (c i64) (leaf i64)) -> bool
+    (or (null xs)
+        (if (< i 8) (same-slots? (cdr xs) (+ i 1) 0 0)
+          (let* ((n (cdr (car xs))) (m (if (< n 4) 4 n)) (at-c (* n (/ (+ c (- n 1)) n))) (at-leaf (* m (/ (+ leaf (- m 1)) m))))
+            (and (= at-c at-leaf) (same-slots? (cdr xs) (+ i 1) (+ at-c n) (+ at-leaf m)))))))
+  (def- misplaced ((names (list str)) (a (map str (list (pair str i64))))) -> (list str)
+    (cond ((null names) nil)
+          ((same-slots? (cdr (map-get-or a (car names) (list (cons "" 0)))) 0 0 0) (misplaced (cdr names) a))
+          (t (cons (car names) (misplaced (cdr names) a)))))
+  (def- missing ((xs (list str)) (ys (list str))) -> (list str)
+    (cond ((null xs) nil) ((member (car xs) ys) (missing (cdr xs) ys)) (t (cons (car xs) (missing (cdr xs) ys)))))
+
+  ;; Prototypes that the compiler emits for host source `name`.
+  (def- emitted ((root str) (wd str) (name str)) -> str (!exec !fs-ro)
+    (let* ((hdr (sh/path-join wd (cat name "_emitted.h")))
+           (r (sh/exec-cmd (append (ib/host-argv (sh/path-join root "build/alien") (sh/path-join root (cat "ext/touch/ios/" name ".als"))
+                                     (list "--target" "aarch64-apple-ios" "--minos" "17.0") (sh/path-join wd (cat name "_abi.o")))
+                                   (list "--emit-header" hdr)) "")))
+      (if (= (at r 0) 0) (read-file hdr) (error (cat name " header: " (at r 1) (at r 2))))))
+
+  ;; Match exact public externals; a private external must fail even though nm's short format also prints T.
+  (def- missing-visible ((text str) (names (list str))) -> (list str)
+    (cond ((null names) nil)
+          ((s/contains text (cat "(__TEXT,__text) external _" (car names) "\n")) (missing-visible text (cdr names)))
+          (t (cons (car names) (missing-visible text (cdr names))))))
+
+  ;; A public Mach-O API must not become a private external when the shared compile command changes.
+  ;; The emitted objects are the very ones whose prototypes the ABI check compares.
+  (def- host-visibility ((wd str) (names (list str))) -> i64 (!exec !fs-ro !io)
+    (let ((nm (sh/which "llvm-nm")))
+      (if (null nm) (progn (print "[SKIP] host Mach-O visibility: llvm-nm not found") 1)
+        (let* ((r (sh/exec-cmd (list nm "-m" (sh/path-join wd "am_ios_host_abi.o") (sh/path-join wd "am_ios_host_dev_abi.o")) ""))
+               (text (at r 1))
+               (bad (missing-visible text names)))
+          (if (and (= (at r 0) 0) (null bad))
+            (progn (print (cat "[OK] host Mach-O visibility: " (str (len names)) " public external APIs")) 0)
+            (progn (print-err (cat "[FAIL] host Mach-O public symbols: " (str bad) "\n" (at r 2))) -1))))))
+
+  ;; 0 when the header and the host agree but for the three *_via exports, else -1. A changed header has to be noticed.
+  (def host-abi-check ((root str) (wd str)) -> i64 (!io !fs-ro !exec)
+    (let* ((text (read-file (sh/path-join root "ext/touch/ios/am_ios_reconciler.h"))) (c (protos-of text))
+           (h (protos-of (cat (emitted root wd "am_ios_host") (emitted root wd "am_ios_host_dev"))))
+           (extra (missing (map-keys h) (map-keys c))) (bad (differing (map-keys c) c h)) (slots (misplaced (map-keys c) c))
+           (caught (lambda ((old str) (new str)) -> bool
+                     (and (s/contains text old)
+                          (let ((c2 (protos-of (s/replace-all text old new)))) (not (null (differing (map-keys c2) c2 h))))))))
+      (cond
+        ((not (null bad)) (print-err (cat "[FAIL] am_ios_reconciler.h and am_ios_host*.als differ: " (str bad))) -1)
+        ((not (and (= (len extra) 3) (null (missing extra (list "am_ios_host_load_via" "am_ios_host_reload_via" "am_ios_host_tape_start_via")))))
+         (print-err (cat "[FAIL] exports of am_ios_host*.als that no header declares: " (str extra))) -1)
+        ((not (null slots)) (print-err (cat "[FAIL] Apple stack arguments that a leaf misreads: " (str slots))) -1)
+        ((null (let ((c2 (protos-of (s/replace-all text "uint16_t len, uint32_t timestamp_ms" "uint16_t len, uint16_t timestamp_ms")))) (misplaced (map-keys c2) c2)))
+         (print-err "[FAIL] host ABI check misses packed 16-bit stack arguments") -1)
+        ((not (and (caught "int am_ios_host_ack_effects(" "int am_ios_host_ack_effect(") (caught "int64_t *out_delta" "int64_t out_delta")
+                   (caught "uint32_t direction," "") (caught "int32_t velocity_q4" "int64_t velocity_q4") (caught "bool on," "int32_t on,")
+                   (caught "void am_ios_host_destroy(" "int am_ios_host_destroy(")))
+         (print-err "[FAIL] host ABI check misses a changed prototype") -1)
+        (t (print (cat "[OK] test_ios_leaf_s host ABI: " (str (len (map-keys c)))
+                       " prototypes of am_ios_reconciler.h have the types and Apple stack offsets of am_ios_host*.als"))
+           (host-visibility wd (map-keys c))))))
+)
