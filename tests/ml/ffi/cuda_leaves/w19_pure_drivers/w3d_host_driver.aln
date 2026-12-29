@@ -1,0 +1,37 @@
+;;; Checks of the CUDA streams, Llama-3, expert parallelism and skinny products inside the unmodified runtime
+;;; ext/ml/alien_ml_rt.c, for m18_w3d_streams_tp4_ep8_skinny_fs_test.aln, which builds this file with
+;;; header_drivers/build.aln, and hostile arguments for all leaves of these four parts. No kernel runs: the CUDA, cuBLAS and
+;;; NCCL libraries are fakes. w3d_host_names.aln lists what the drivers use of C.
+;;;
+;;; Arguments: a scratch directory, and the seconds that each round of hostile arguments may take. The checks with device
+;;; addresses run twice, the second time with tagged ones.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w19_pure_drivers.cells)
+(import cuda_leaves.w19_pure_drivers.w3d_skinny)
+(import cuda_leaves.w19_pure_drivers.w3d_ep8)
+(import cuda_leaves.w19_pure_drivers.w3d_llama3)
+(import cuda_leaves.w19_pure_drivers.w3d_llama3_e2e)
+(import cuda_leaves.w19_pure_drivers.w3d_leaf_fuzz)
+(import str :as s)
+
+;; All checks with handles whose top byte is top.
+(def- check-runtime! ((top i64) (dir str)) -> bool (!ffi !fs)
+  (tag! top)
+  (check-skinny!)
+  (check-llama3!)
+  (check-session! dir)
+  (check-ep8-leaves!)
+  (check-ep8!)
+  (hooks-finished!))
+
+;; Program entry. The same hostile arguments must give the same results again.
+(def main () -> i64 (!io !ffi !fs)
+  (let* ((av (sys-argv)) (dir (nth 1 av)) (seconds (s/parse-int-strict (nth 2 av))))
+    (check-runtime! 0 dir)
+    (check-runtime! 180 dir)
+    (k/chk! "leaves repeat their results" (= (fuzz-leaves! seconds) (fuzz-leaves! seconds)))
+    (fuzz-guard-pages! seconds)
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat "W3D_HOST_OK checks=" (str (k/checks))))
+    0))

@@ -1,0 +1,30 @@
+;;; Checks of ext/ml/rt_cuda_vlm.h, rt_cuda_mla_fp8.h, rt_ffi_sm90a_wgmma.h and rt_ffi_fp8_lt.h inside the unmodified runtime
+;;; ext/ml/alien_ml_rt_lib.c, for m18_bd15_wgmma_fp8lt_vlm_mlafp8_test.aln, which builds this file with header_drivers/build.aln.
+;;; No kernel runs: the CUDA driver is a fake. bd15_host_names.aln lists what the drivers use of C.
+;;;
+;;; The argument is one of verbs, cpu and cuda. The checks with device addresses run twice, the second time with tagged ones.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w19_pure_drivers.cells)
+(import cuda_leaves.w19_pure_drivers.bd15_session)
+(import cuda_leaves.w19_pure_drivers.bd15_vlm)
+(import cuda_leaves.w19_pure_drivers.bd15_mla)
+(import cuda_leaves.w19_pure_drivers.bd15_ffi_cpu :only (check-cpu-api!))
+(import cuda_leaves.w19_pure_drivers.bd15_ffi_cuda)
+
+;; All VLM and MLA verbs on one session.
+(def- check-verbs! () -> i64 !ffi
+  (let ((st (open-session!))) (check-vlm! st) (check-mla! st) (close-session! st)))
+
+;; Program entry.
+(def main () -> i64 (!io !ffi)
+  (let ((part (nth 1 (sys-argv))))
+    (k/each (top (if (equal part "cpu") '(0) '(0 180)))
+      (k/scope
+        (tag! top)
+        (cond ((equal part "verbs") (check-verbs!)) ((equal part "cpu") (check-cpu-api!)) ((equal part "cuda") (check-cuda-api!))
+              (t (error (cat "unknown part " part))))
+        (hooks-finished!)))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat "BD15_HOST_OK " part " checks=" (str (k/checks))))
+    0))

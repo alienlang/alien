@@ -1,7 +1,8 @@
 ;;; tests/ml/ffi/cuda_leaves/m18_c9d_dw_arena_guards_fs_test.aln -- Wave C9D: certifies the freestanding Typed Alien-S leaves behind
 ;;; ext/ml/dw_gpu/dw_guards.h (ext/ml/kernels/rt_core_mods/rt_c9d_dw_arena_guards_leaves.aln).
 ;;;
-;;;   Gate 1: the header fails with its own #error without -DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES and compiles with it (C11, C++11).
+;;;   Gate 1: the header fails with its own #error without -DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES. With it, a small caller of the
+;;;           header compiles as C11 and as C++11.
 ;;;   Gate 2: 8 exact hidden exports, 0 undefined symbols. No ELF64 relocations; arm64 Mach-O64 permits only BRANCH26
 ;;;           relocations between defined symbols in the same __TEXT,__text section.
 ;;;   Gate 3: export auditors for linked ELF64 / Mach-O64 images with synthetic positive and negative controls, a live shared
@@ -14,7 +15,9 @@
 ;;;      (as tests/ml/run_ml_tests.aln does; the second directory holds w36_pure_drivers). ALIEN_BIN selects the compiler.
 ;;; All outputs go to a private temporary directory. ext/ml/build and ext/ml/dw_gpu/build are optional read-only inputs.
 (import w29_pure_drivers.dw_guard_faults :as gf)
+(import w29_pure_drivers.dw_guard_unit :as gu)
 (import w36_pure_drivers.driver_build :only (must-run! host-target))
+(import w36_pure_drivers.driver_build :as db)
 (import ml.cabi_harness :as ch)
 (import valgrind_support :as vgs)
 (import sh :as sh)
@@ -111,12 +114,23 @@
 ;; Gate 1: fail-closed #error guards
 ;; ---------------------------------------------------------------------------
 
-;; Without the define only the header's own #error may fail the compile, and with it the header must be warning-free.
+;; A caller of the planner and the validator. It has to be C, because only a C or C++ compiler can tell whether both languages
+;; see the functions of the header.
+(def- guard-caller ((hdr str)) -> str
+  (string-join
+    (list (cat "#include \"" hdr "\"")
+          "int c9d_guard_probe(const DwConfig *config, DwArenaPlan *plan) {"
+          "  int planned = dw_compute_plan_inline(config, plan);"
+          "  int valid = dw_validate_config(config);"
+          "  return planned + valid;"
+          "}"
+          "")
+    "\n"))
+
+;; Without the define only the header's own #error may fail the compile, and with it the caller must be warning-free.
 (def- guard! ((cc str) (tmp str) (hdr str) (lang (list str))) -> bool (!fs !exec)
   (let* ((probe (sh/path-join tmp "guard.c"))
-         (call "dw_compute_plan_inline(c, (DwArenaPlan *)0) + dw_validate_config(c)")
-         (_w (write-file probe (cat "#include \"" hdr "\"\nint c9d_guard_probe(const DwConfig *c) {\nreturn "
-                                   call ";\n}\n")))
+         (_w (write-file probe (guard-caller hdr)))
          (cmd (append (list cc) lang (list "-Wall" "-Wextra" "-Werror" "-pedantic" (inc) "-fsyntax-only" probe)))
          (bad (sh/exec-cmd cmd ""))
          (good (sh/exec-cmd (append cmd (list (leaf-def))) "")))
@@ -125,11 +139,11 @@
                (s/contains (at bad 2) (cat "#error \"" hdr " requires -DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES"))))
     (chk! (cat hdr ": positive control failed: " (at good 2)) (fx= (at good 0) 0))))
 
-;; Probes the header as C11 and, when a C++ compiler exists, as C++11.
+;; Compiles the caller as C11 and, when a C++ compiler exists, as C++11.
 (def- guards! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let ((cxx (or (sh/which "c++") (sh/which "g++") (sh/which "clang++"))) (c11 (list "-std=c11")) (c++11 (list "-x" "c++" "-std=c++11")))
     (guard! cc tmp "dw_guards.h" c11)
-    (print "[PASS] Gate 1: #error omission and positive control (C11)")
+    (print "[PASS] Gate 1: #error omission and planner and validator calls (C11)")
     (if cxx
       (progn (guard! cxx tmp "dw_guards.h" c++11)
              (print "[PASS] Gate 1: the same probes as C++11"))
@@ -749,12 +763,18 @@
   (artifact! "ext/ml/dw_gpu/build/libalien_dw_gpu_cuda.so" "dw_compute_plan"))
 
 ;; Links a real shared library whose one public function calls the planner leaf and returns its bytes.
-(def- link-probe! ((cc str) (tmp str) (leaf-o str) (name str)) -> str (!fs !fs-ro !exec)
-  (let* ((src (sh/path-join tmp "probe.c")) (so (sh/path-join tmp name))
-         (_w (write-file src (cat "#include \"dw_guards.h\"\nint dw_plan_probe(const DwConfig *c, DwArenaPlan *p);\n"
-                                  "int dw_plan_probe(const DwConfig *c, DwArenaPlan *p) {\n"
-                                  "return dw_compute_plan_inline(c, p);\n}\n")))
-         (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" (leaf-def) (inc) src leaf-o "-o" so) "")))
+(def- link-probe! ((cc str) (tmp str) (leaf-o str) (name str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((so (sh/path-join tmp name)) (obj (cat so ".o")) (asm (cat obj ".alias.s"))
+         (_obj (db/header-object! (list cc)
+                 (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" (leaf-def) (inc))
+                 (list "dw_guards.h") (list "dw_compute_plan_inline") obj))
+         (pre (if (db/darwin?) "_" ""))
+         (_alias (write-file asm (cat ".include \"" obj ".s\"\n.globl " pre "dw_plan_probe\n.set " pre
+                                     "dw_plan_probe, " pre "c_dw_compute_plan_inline\n"
+                                     (if (db/darwin?) (cat ".private_extern " pre "c_dw_compute_plan_inline\n")
+                                         ".hidden c_dw_compute_plan_inline\n"))))
+         (_as (must-run! "assemble public probe alias" (list cc "-c" asm "-o" obj)))
+         (r (sh/exec-cmd (list cc "-shared" obj leaf-o "-o" so) "")))
     (chk! (cat "shared probe link failed: " (at r 2)) (fx= (at r 0) 0))
     (read-file so)))
 
@@ -772,13 +792,13 @@
 ;; Gate 4: pure-Alien differential oracle and host whitebox
 ;; ---------------------------------------------------------------------------
 
-;; Link inputs of the host whitebox: its C table of the headers' inline functions and the compiled host program.
-(def- whitebox! ((tmp str)) -> (list str) (!fs-ro !exec !try)
+;; The compiled host whitebox, which calls the headers' inline functions.
+(def- whitebox! ((tmp str)) -> str (!fs-ro !exec !try)
   (let ((r (sh/exec-env (list (cons "ALIEN" (find-tool "alien")))
                         (list (find-tool "alien-run") "--lib-dir" "lib" "tests/ml/ffi/cuda_leaves/dw_host_whitebox_test.aln"
                               "--harness" tmp (host-target)) "")))
     (chk! (cat "host whitebox build failed: " (at r 1) (at r 2)) (fx= (at r 0) 0))
-    (list (sh/path-join tmp "dw_whitebox_table.c") (sh/path-join tmp "dw_whitebox_cabi.o"))))
+    (sh/path-join tmp "dw_whitebox_cabi.o")))
 
 ;; Runtime-free trapping UBSan: the Clang spelling first, then the GCC one.
 (def- trap-flags ((clang bool)) -> (list str)
@@ -786,27 +806,39 @@
           (list (if clang "-fsanitize-trap=undefined" "-fsanitize-undefined-trap-on-error"))))
 
 ;; True iff cc builds a trapping binary; a deliberate signed overflow must then die by SIGILL or SIGTRAP.
-(def- trap-probe! ((cc str) (tmp str) (clang bool)) -> bool (!io !fs !exec)
-  (let* ((src (sh/path-join tmp "overflow.c")) (bin (sh/path-join tmp "overflow"))
-         (_w (write-file src (cat "#include <limits.h>\n#include <sys/resource.h>\n"
-                                  "int main(void) {\n"
-                                  "struct rlimit lim = {0, 0};\n"
-                                  "setrlimit(RLIMIT_CORE, &lim);\n"
-                                  "volatile int x = INT_MAX;\n"
-                                  "x++;\n"
-                                  "return 0;\n}\n"))))
-    (trap-probe-build! cc tmp clang src bin)))
+(def- trap-probe! ((cc str) (tmp str) (clang bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((r (sh/exec-cmd (append (list cc) (trap-flags clang) (list "-fsyntax-only" "-x" "c" "/dev/null")) "")))
+    (if (not (fx= (at r 0) 0))
+      (progn (print (cat "[SKIP] Gate 4: " cc " cannot build trapping UBSan: " (at r 2))) nil)
+      (trap-probe-ready! cc tmp clang))))
 
-;; Runs the overflow probe build and checks for SIGILL (132) or SIGTRAP (133).
-(def- trap-probe-build! ((cc str) (tmp str) (clang bool) (src str) (bin str)) -> bool (!io !exec)
-  (let ((c (sh/exec-cmd (append (list cc) (trap-flags clang) (list src "-o" bin)) "")))
-    (if (not (fx= (at c 0) 0))
-      (progn (print (cat "[SKIP] Gate 4: " cc " cannot build trapping UBSan: " (at c 2))) nil)
-      (let ((status (at (sh/exec-cmd (list bin) "") 0)))
-        (chk! (cat cc ": signed overflow did not raise SIGILL/SIGTRAP, rc=" (str status))
-              (or (fx= status 132) (fx= status 133)))
-        (print (cat "[PASS] Gate 4: " cc " signed overflow -> " (if (fx= status 132) "SIGILL" "SIGTRAP")))
-        t))))
+;; Runs only after the compiler accepts the original trapping UBSan flags.
+(def- trap-probe-ready! ((cc str) (tmp str) (clang bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src "tests/ml/ffi/cuda_leaves/w29_pure_drivers/overflow_probe.aln")
+         (driver (sh/path-join tmp "overflow_driver.o")) (obj (sh/path-join tmp "overflow_header.o"))
+         (bin (sh/path-join tmp "overflow")) (dir (sh/path-join tmp "overflow_fault"))
+         (leaf (build-leaf! tmp (host-target) (list "--hidden") "overflow_leaf.o")))
+    (must-run! "compile overflow caller"
+      (list (find-tool "alien") "--verify-ir" "--target" (host-target) "-O2" "--file" src "--out-obj" driver))
+    (sh/mkdir-p dir)
+    ;; Reuse the established fault: volatile INT32_MAX plus one, observed by the host compiler's UBSan.
+    (write-file (sh/path-join dir "dw_guards.h")
+      (gf/plant (read-file "ext/ml/dw_gpu/dw_guards.h") (car (reverse (gf/faults)))))
+    (overflow-build! cc clang "ext/ml/dw_gpu" obj driver leaf bin)
+    (expect-marker! (list bin) "C9D_OVERFLOW_CONTROL_OK")
+    (overflow-build! cc clang dir obj driver leaf bin)
+    (let ((status (at (sh/exec-cmd (list "/bin/sh" "-c" "ulimit -c 0; exec \"$1\"" "_" bin) "") 0)))
+      (chk! (cat cc ": signed overflow did not raise SIGILL/SIGTRAP, rc=" (str status))
+            (or (fx= status 132) (fx= status 133)))
+      (print (cat "[PASS] Gate 4: " cc " signed overflow -> " (if (fx= status 132) "SIGILL" "SIGTRAP")))
+      t)))
+
+;; Calls the real header through an assembly alias, with no C caller or fixture.
+(def- overflow-build! ((cc str) (clang bool) (hdr str) (obj str) (driver str) (leaf str) (bin str)) -> str
+      (!fs !fs-ro !exec !try)
+  (db/header-object! (list cc) (append (trap-flags clang) (list (leaf-def) (cat "-I" hdr) (inc)))
+                    (list "dw_guards.h") (list "dw_mask_valid_tail") obj)
+  (must-run! "link overflow probe" (list cc obj driver leaf "-lm" "-o" bin)))
 
 ;; Compiles the oracle driver once. Returns the objects that every oracle program links.
 (def- oracle-objects! ((tmp str) (leaf-o str)) -> (list str) (!io !fs-ro !exec !try)
@@ -819,13 +851,12 @@
           (build-module! tmp (host-target) (list "--hidden") "reference.o" (cat here "/m18_c9d_reference.aln"))
           (build-module! tmp (host-target) (list "--hidden") "corpus.o" (cat here "/m18_c9d_corpus.aln")))))
 
-;; Compiles the C table of the header's wrappers with flags, where hdr is the directory of dw_guards.h, and links the oracle.
-(def- build-oracle! ((cc str) (tmp str) (name str) (flags (list str)) (hdr str) (objects (list str))) -> str !exec
+;; Compiles the header's wrappers with flags from gu/guard-flags, where hdr is the directory of dw_guards.h, and links the oracle.
+(def- build-oracle! ((cc str) (tmp str) (name str) (flags (list str)) (hdr str) (objects (list str))) -> str
+  (!fs !fs-ro !exec !try)
   (let ((bin (sh/path-join tmp name)))
     (must-run! (cat cc " " name)
-      (append (list cc) flags (list "-Wall" "-Wextra" "-Werror" "-DDW_TABLE_ONLY" (leaf-def) (cat "-I" hdr) (inc)
-                                    (sh/path-join tmp "dw_whitebox_table.c"))
-              objects (list "-lm" "-o" bin)))
+      (append (list cc) (gu/guard-objects! (find-tool "alien") cc flags hdr bin) objects (list "-lm" "-o" bin)))
     bin))
 
 ;; Runs the program and requires marker as its whole output.
@@ -835,7 +866,8 @@
 
 ;; Builds the oracle against the header with fault f and requires exactly the failure that the fault names. A trap must not
 ;; leave a core file.
-(def- fault! ((cc str) (tmp str) (flags (list str)) (objects (list str)) (hdr str) (f gf/Fault)) -> bool (!io !fs !exec)
+(def- fault! ((cc str) (tmp str) (flags (list str)) (objects (list str)) (hdr str) (f gf/Fault)) -> bool
+  (!io !fs !fs-ro !exec !try)
   (let ((dir (sh/path-join tmp "fault")) (want (gf/fault-want f)))
     (sh/mkdir-p dir)
     (write-file (sh/path-join dir "dw_guards.h") (gf/plant hdr f))
@@ -847,12 +879,13 @@
       (print (cat "[PASS] Gate 4: planted fault in " (gf/fault-fn f) ": " (if (equal want "") "UBSan trap" want))))))
 
 ;; Plants every fault of fs in turn.
-(def- faults! ((cc str) (tmp str) (flags (list str)) (objects (list str)) (hdr str) (fs (list gf/Fault))) -> bool (!io !fs !exec)
+(def- faults! ((cc str) (tmp str) (flags (list str)) (objects (list str)) (hdr str) (fs (list gf/Fault))) -> bool
+      (!io !fs !fs-ro !exec !try)
   (or (null fs) (progn (fault! cc tmp flags objects hdr (car fs)) (faults! cc tmp flags objects hdr (cdr fs)))))
 
 ;; Runs the full sweep on the wrappers under trapping UBSan, then the short sweep on every planted header fault.
-(def- run-ubsan-oracle! ((cc str) (tmp str) (clang bool) (objects (list str))) -> bool (!io !fs !fs-ro !exec)
-  (let* ((flags (trap-flags clang)) (hdr (read-file "ext/ml/dw_gpu/dw_guards.h")) (gap (gf/unplanted hdr 0)))
+(def- run-ubsan-oracle! ((cc str) (tmp str) (flags (list str)) (objects (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((hdr (read-file "ext/ml/dw_gpu/dw_guards.h")) (gap (gf/unplanted hdr 0)))
     (chk! (cat "dw_guards.h wrappers without a planted fault: " (string-join gap " ")) (null gap))
     (expect-marker! (list (build-oracle! cc tmp "oracle_ubsan" flags "ext/ml/dw_gpu" objects)) "C9D_ORACLE_OK")
     (print (cat "[PASS] Gate 4: " cc " full oracle sweep through the dw_guards.h wrappers under trapping UBSan"))
@@ -861,11 +894,12 @@
     t))
 
 ;; Builds the host whitebox with trapping UBSan and requires its pass line.
-(def- run-ubsan-whitebox! ((cc str) (tmp str) (clang bool) (wbox (list str)) (leaf-o str)) -> bool (!io !exec)
+(def- run-ubsan-whitebox! ((cc str) (tmp str) (flags (list str)) (wbox str) (leaf-o str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((bin (sh/path-join tmp "whitebox_ubsan_case"))
-         (c (sh/exec-cmd (append (list cc) (append (trap-flags clang)
-                                                  (list "-Wall" "-Wextra" "-Werror" (leaf-def) (inc) (car wbox)
-                                                        (nth 1 wbox) leaf-o "-lm" "-lpthread" "-o" bin))) "")))
+         (guards (gu/guard-objects! (find-tool "alien") cc flags "ext/ml/dw_gpu" bin))
+         ;; The program starts in a function of the whitebox, which has no C main.
+         (start (if (db/darwin?) "-Wl,-alias,_dw_host_whitebox_main,_main" "-Wl,--defsym=main=dw_host_whitebox_main"))
+         (c (sh/exec-cmd (append (list cc) guards (list wbox leaf-o start "-lm" "-lpthread" "-o" bin)) "")))
     (chk! (cat cc " whitebox UBSan compile failed: " (at c 2)) (fx= (at c 0) 0))
     (let ((r (sh/exec-cmd (list bin) "")))
       (chk! (cat "whitebox UBSan failed: " (str r))
@@ -874,15 +908,16 @@
       t)))
 
 ;; Runs oracle and whitebox with one compiler; false when it cannot trap.
-(def- ubsan-with! ((cc str) (tmp str) (clang bool) (leaf-o str) (objects (list str)) (wbox (list str))) -> bool (!io !fs !fs-ro !exec)
+(def- ubsan-with! ((cc str) (tmp str) (clang bool) (leaf-o str) (objects (list str)) (wbox str)) -> bool
+  (!io !fs !fs-ro !exec !try)
   (if (not (trap-probe! cc tmp clang)) nil
-    (progn
-      (run-ubsan-oracle! cc tmp clang objects)
-      (run-ubsan-whitebox! cc tmp clang wbox leaf-o)
+    (let ((flags (gu/guard-flags cc (append (trap-flags clang) (list (leaf-def))))))
+      (run-ubsan-oracle! cc tmp flags objects)
+      (run-ubsan-whitebox! cc tmp flags wbox leaf-o)
       t)))
 
 ;; Every installed compiler is tried, and at least one must trap. Only a host whose sole compiler is cc uses that name.
-(def- run-ubsan! ((tmp str) (leaf-o str) (objects (list str)) (wbox (list str))) -> bool (!io !fs !fs-ro !exec)
+(def- run-ubsan! ((tmp str) (leaf-o str) (objects (list str)) (wbox str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((clang (or (sh/which "clang") (sh/which "clang.par"))) (gcc (or (sh/which "gcc") (if clang nil (sh/which "cc"))))
          (a (if clang (ubsan-with! clang tmp t leaf-o objects wbox) (progn (print "[SKIP] Gate 4: clang not found") nil)))
          (b (if gcc (ubsan-with! gcc tmp nil leaf-o objects wbox) (progn (print "[SKIP] Gate 4: gcc not found") nil))))
@@ -906,7 +941,9 @@
 ;; Runs the oracle and the host whitebox. The build without sanitizers is the one that Memcheck checks.
 (def- run-oracle! ((cc str) (tmp str) (leaf-o str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((objects (oracle-objects! tmp leaf-o)) (wbox (whitebox! tmp)))
-    (memcheck! tmp (build-oracle! cc tmp "oracle_plain" (list "-std=c11" "-O2" "-g") "ext/ml/dw_gpu" objects))
+    (gu/check-pins! (find-tool "alien-run") cc (list "-std=c11" (leaf-def)) tmp)
+    (memcheck! tmp (build-oracle! cc tmp "oracle_plain" (gu/guard-flags cc (list "-std=c11" "-O2" "-g" (leaf-def)))
+                                  "ext/ml/dw_gpu" objects))
     (run-ubsan! tmp leaf-o objects wbox)
     (print (cat "[PASS] Gate 4: 12/12 dw_guards.h wrappers and 8/8 leaves match independent references on 1.2M plans, 65536 BF16 "
                 "and 17M scale patterns, hostile lengths and guard pages"))

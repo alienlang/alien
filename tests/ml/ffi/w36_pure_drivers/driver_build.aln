@@ -11,7 +11,8 @@
   (import sh :as sh)
   (import str :as s)
   (import w36_pure_drivers.struct_layout :as sl)
-  (export must-run! host-target darwin? header-object! reached-relocations layout-file! build-leaf! build-driver! gc-flag export-flags)
+  (export must-run! host-target darwin? keep-flags header-object! header-object-with! reached-relocations layout-file! build-leaf!
+          build-driver! gc-flag export-flags)
 
   ;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
   (def must-run! ((what str) (argv (list str))) -> str !exec
@@ -35,8 +36,8 @@
     (if (darwin?) (list (cat "-Wl,-u,_" nm)) (list (cat "-Wl,-u," nm) "-Wl,--export-dynamic")))
 
   ;; Flags that keep unused static functions and constants, each in its own section and with the calling convention of
-  ;; the C ABI. Clang keeps them only without optimization.
-  (def- keep-flags ((cc (list str)) (flags (list str))) -> (list str) !exec
+  ;; the C ABI. Clang keeps them only without optimization. This runs the compiler up to four times.
+  (def keep-flags ((cc (list str)) (flags (list str))) -> (list str) !exec
     (append (if (s/contains (must-run! "compiler version" (append cc (list "--version"))) "clang")
               (append (ch/clang-emit-all-decls-flags cc flags) (list "-fkeep-static-consts"))
               (list "-fkeep-static-functions" "-fkeep-inline-functions" "-fno-toplevel-reorder" "-fno-ipa-sra" "-fno-ipa-ra" "-fno-ipa-cp"))
@@ -55,9 +56,14 @@
   ;; Compiles the headers alone to obj, where each static function or constant of names is also a
   ;; global symbol c_NAME. Returns obj.
   (def header-object! ((cc (list str)) (flags (list str)) (headers (list str)) (names (list str)) (obj str)) -> str (!fs !fs-ro !exec)
+    (header-object-with! cc (append flags (keep-flags cc flags)) headers names obj))
+
+  ;; The same with flags that include the keep-flags of cc, for callers that compile many times.
+  (def header-object-with! ((cc (list str)) (flags (list str)) (headers (list str)) (names (list str)) (obj str)) -> str
+      (!fs !fs-ro !exec)
     (let ((asm (cat obj ".s")))
       (must-run! (cat "compile headers for " obj)
-        (append cc (append flags (append (keep-flags cc flags) (append (includes headers) (list "-S" "-x" "c" "/dev/null" "-o" asm))))))
+        (append cc (append flags (append (includes headers) (list "-S" "-x" "c" "/dev/null" "-o" asm)))))
       ;; The shell appends, because the text of a whole runtime with its debugging entries is too long for a string.
       (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "cat >> \"$1\"" "sh" asm) (globals names (if (darwin?) "_" "")))))
         (if (fx= (at r 0) 0) nil (error (cat "cannot add names to " asm ": " (at r 2)))))

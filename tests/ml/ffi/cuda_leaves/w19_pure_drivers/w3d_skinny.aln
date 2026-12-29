@@ -1,0 +1,334 @@
+;;; The skinny products of ext/ml/rt_cuda_skinny_gemm.h in the real runtime, on fake CUDA, cuBLAS and cuBLASLt libraries that run
+;;; nothing: how a shape is planned, tuned and routed, and how scratch, transposed weights and graph buffers are found again.
+
+(module cuda_leaves.w19_pure_drivers.w3d_skinny
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import w51_pure_drivers.leaf_calls :only (leaves span signed))
+  (import cuda_leaves.w19_pure_drivers.cells)
+  (import cuda_leaves.w19_pure_drivers.w3d_host)
+  (import w50_c :as rt)
+  (export check-skinny!)
+
+  (leaves "sk_as_" (graph-scratch-op b b b b b) (km-lookup b b b b) (km-commit b b b b b) (prefill-enter b b b b b)
+          (tune-setup b b b b b))
+
+  ;; ---- Fake libraries ----
+
+  ;; Allocations succeed, all at one address, but not the one that flushes the caches.
+  (def- on-alloc ((out int) (n int)) -> i64 !ffi (callback
+    (if (= n (c/enum "SK_FLUSH_BYTES")) (progn (ffi-write-u64 out 0 (dev "dead")) (c/enum "RT_CUDA_ERROR_OUT_OF_MEMORY"))
+      (progn (ffi-write-u64 out 0 (dev "500000")) 0))))
+  (def- on-free ((_p int)) -> i64 !ffi (callback (count! freed-buffers) 0))
+  (def- on-memory ((free int) (total int)) -> i64 !ffi (callback (k/w! free 0 17179869184) (k/w! total 0 34359738368) 0))
+  (def- on-exchange ((_mode int)) -> i64 !ffi (callback 0))
+  (def- on-set ((_p int) (_v i64) (_n int) (_s int)) -> i64 !ffi (callback 0))
+  (def- on-sync ((_s int)) -> i64 !ffi (callback 0))
+
+  ;; Events are one handle. They are busy until the time in cell clock-end. The product with the transposed weights at
+  ;; 0x500000 takes 1.5 ms and any other one 10.
+  (def- this-event! ((e int)) -> bool !ffi (k/hook-chk! "an event that was made" (= e (dev "9001"))))
+  (def- on-event ((out int) (_flags i64)) -> i64 !ffi (callback (ffi-write-u64 out 0 (dev "9001")) 0))
+  (def- on-destroy ((e int)) -> i64 !ffi (callback (this-event! e) 0))
+  (def- on-record ((e int) (_s int)) -> i64 !ffi (callback (this-event! e) 0))
+  (def- on-query ((e int)) -> i64 !ffi (callback (this-event! e)
+                                         (if (< (rt/rt_lt_monotonic_ns) (ref clock-end)) (c/enum "RT_CUDA_ERROR_NOT_READY") 0)))
+  (def- on-elapsed ((ms int) (a int) (b int)) -> i64 !ffi (callback
+    (this-event! a) (this-event! b)
+    (ffi-write-f32 ms 0 (if (= (ref classic-a) (dev "500000")) 1.5 10.0))
+    0))
+
+  ;; cuBLAS and cuBLASLt. The address of the first factor of the last product of each is kept, and the preference of the first
+  ;; search for algorithms, which finds none.
+  (def- on-sgemm ((h int) (_ta i64) (_tb i64) (_m i64) (_n i64) (_k i64) (_alpha int) (a int) (_lda i64) (_b int) (_ldb i64)
+                  (_beta int)
+                  (_c int) (_ldc i64)) -> i64 !ffi (callback
+    (k/hook-chk! "the cuBLAS handle" (= h (dev "7001")))
+    (set! classic-a a)
+    0))
+  (def- on-math ((h int) (_mode i64)) -> i64 !ffi (callback (k/hook-chk! "the cuBLAS handle" (= h (dev "7001"))) 0))
+  (def- on-op ((out int) (_compute i64) (_scale i64)) -> i64 !ffi (callback (ffi-write-u64 out 0 (dev "8001")) 0))
+  (def- on-layout ((out int) (_dt i64) (_rows int) (_columns int) (_ld int)) -> i64 !ffi
+    (callback (ffi-write-u64 out 0 (dev "8002")) 0))
+  (def- on-transform ((out int) (_dt i64)) -> i64 !ffi (callback (ffi-write-u64 out 0 (dev "8003")) 0))
+  (def- on-op-end ((p int)) -> i64 !ffi (callback (k/hook-chk! "an operation" (= p (dev "8001"))) 0))
+  (def- on-layout-end ((p int)) -> i64 !ffi (callback (k/hook-chk! "a layout" (= p (dev "8002"))) 0))
+  (def- on-transform-end ((p int)) -> i64 !ffi (callback (k/hook-chk! "a transformation" (= p (dev "8003"))) 0))
+  (def- on-op-set ((p int) (_what i64) (_v int) (_n int)) -> i64 !ffi (callback (on-op-end p)))
+  (def- on-layout-set ((p int) (_what i64) (_v int) (_n int)) -> i64 !ffi (callback (on-layout-end p)))
+  (def- on-transform-set ((p int) (_what i64) (_v int) (_n int)) -> i64 !ffi (callback (on-transform-end p)))
+  (def- on-transpose ((h int) (d int) (_alpha int) (_a int) (la int) (_beta int) (_b int) (_lb int) (_c int) (lc int)
+                      (_s int)) -> i64 !ffi (callback
+    (k/hook-chk! "the cuBLASLt handle" (= h (dev "7002")))
+    (on-transform-end d) (on-layout-end la) (on-layout-end lc)))
+  (def- on-search ((h int) (op int) (la int) (lb int) (_lc int) (_ld int) (pref int) (wanted i64) (_out int) (n int)) -> i64
+    !ffi (callback
+    (k/hook-chk! "the cuBLASLt handle" (= h (dev "7002")))
+    (on-op-end op) (on-layout-end la) (on-layout-end lb)
+    (if (and (fx= wanted (c/enum "SK_LT_CANDIDATES")) (= (ref first-pref) 0)) (set! first-pref pref) nil)
+    (ffi-write-i32 n 0 0)
+    0))
+  (def- on-product ((h int) (op int) (_alpha int) (a int) (la int) (_b int) (lb int) (_beta int) (_c int) (_lc int) (_d int)
+                    (_ld int)
+                    (_algo int) (_ws int) (_n int) (_s int)) -> i64 !ffi (callback
+    (k/hook-chk! "the cuBLASLt handle" (= h (dev "7002")))
+    (on-op-end op) (on-layout-end la) (on-layout-end lb)
+    (set! lt-a a)
+    0))
+
+  ;; ---- Session ----
+
+  ;; State of the skinny products with their module loaded and constant weights.
+  (def- new-context () -> int !ffi
+    (let ((cx (k/given (c/size "RtSkinnyCtx"))))
+      (c/hooks! cx "RtSkinnyCtx" "layout_set" on-layout-set)
+      (c/fill! cx "RtSkinnyCtx" "mod" (dev "7004") "static_weights" 1 "clock_warmed" 1 "layout_set_probed" 1)))
+  ;; cuBLASLt with plain products and the preferences 0x7003 and, for reductions to 16 bits, pref16.
+  (def- new-library ((pref16 int)) -> int !ffi
+    (let ((lt (c/new "struct RtCublasLt" "handle" (dev "7002") "plain_enabled" 1 "pref" (dev "7003") "pref16" pref16)))
+      (c/hooks! lt "struct RtCublasLt" "event_query" on-query "op_create" on-op "op_set" on-op-set "op_destroy" on-op-end
+                "layout_create" on-layout "layout_destroy" on-layout-end "transform_create" on-transform
+                "transform_set" on-transform-set "transform_destroy" on-transform-end "transform" on-transpose
+                "heuristic" on-search "matmul" on-product)))
+  ;; A session with both and a weight tensor of this generation in slot 3.
+  (def- new-session ((lt int) (cx int) (gen i64)) -> int !ffi
+    (set! classic-a 0 lt-a 0 first-pref 0 clock-end 0 freed-buffers 0)
+    (let ((st (c/new "RtState" "is_cuda" 1 "cu.loaded" 1 "cu.has_batch_events" 1 "cublas.loaded" 1
+                     "cublas.handle" (dev "7001") "cublaslt" lt "cu.skinny" cx)))
+      (k/copy! (c/at st "RtState.sm_arch") (k/cstr "sm_80") 6)
+      (c/hooks! st "RtState" "cu.cuMemAlloc_v2" on-alloc "cu.cuMemFree_v2" on-free "cu.cuMemGetInfo_v2" on-memory
+                "cu.cuEventCreate" on-event "cu.cuEventDestroy_v2" on-destroy "cu.cuEventRecord" on-record
+                "cu.cuEventElapsedTime" on-elapsed "cu.cuStreamSynchronize" on-sync "cublas.cublasSgemm_v2" on-sgemm
+                "cublas.cublasSetMathMode" on-math)
+      (weights! st gen (dev "20000"))
+      st))
+  ;; Puts a weight tensor into slot 3.
+  (def- weights! ((st int) (gen i64) (p int)) -> int !ffi
+    (c/fill! (c/at st "RtState.slots" 3) "RtSlot" "in_use" 1 "gen" gen "dev_ptr" p))
+
+  ;; Members of a plan, and of the first entries of other tables.
+  (def- plan ((cx int) (i i64)) -> int (c/at cx "RtSkinnyCtx.plans" i))
+  (defmacro plan-is? (cx i member) `(c/get (plan ,cx ,i) ,(cat "RtSkPlan." member)))
+
+  ;; Runs a float product of m rows by 256 with 512 terms and the weights in slot 3, transposed. It must be routed.
+  (def- prefill! ((st int) (m i64)) -> bool !ffi
+    (x/same! (cat "prefill of " (str m) " rows")
+             (status (lambda ((code int) (msg int)) -> any
+                       (k/signed32 (rt/rt_sk_prefill st (c/enum "DT_F32") (dev "10000") (dev "20000") (dev "30000") m 256 512 t
+                                                     3 code msg 256))))
+             (list 1 (untouched) (untouched))))
+
+  ;; ---- Leaves on real structs ----
+
+  ;; Graph scratch: nothing for graph 7 yet, then the spare buffer goes to it, is found again, and there is none for graph 8.
+  (def- check-graph-scratch! ((cx int)) -> bool !ffi
+    (let* ((io (words (list 0 0 1 7 99 (dev "1234") 0 0)))
+           (run (lambda () -> int (graph-scratch-op (part cx "RtSkinnyCtx.graph") (part cx "RtSkinnyCtx.graph_keys")
+                                                    (part cx "RtSkinnyCtx.graph_ht")
+                                                    (part cx "RtSkinnyCtx.spare") io))))
+      (c/put! cx "RtSkinnyCtx.n_spare" 1)
+      (c/put-at! cx "RtSkinnyCtx.spare" 0 (dev "a0000"))
+      (x/want! ((run) 0))
+      (put-words! io '(0 1))
+      (x/want! ((run) 1) ((word io 1) 1) ((word io 2) 0) ((word io 6) (dev "a0000")) ((word io 7) 0))
+      (put-words! io '(0 0 6 0))
+      (x/want! ((run) 1) ((word io 6) (dev "a0000")))
+      (put-words! io '(0 1 1 1 2 0 3 8 6 0))
+      (x/want! ((run) 2))))
+
+  ;; Transposed weights are found by slot, generation and address, and only after they were entered. A size that is negative or
+  ;; overflows is refused.
+  (def- check-weights! ((st int) (cx int)) -> bool !ffi
+    (let* ((slots (part st "RtState.slots")) (keys (part cx "RtSkinnyCtx.km_keys")) (table (part cx "RtSkinnyCtx.km_ht"))
+           (io (words (list 3 5 (dev "20000") 128 256 0 (dev "30000") (c/enum "RT_MAX_SLOTS"))))
+           (bad (words (list 3 5 (dev "20000") -1 (k/imax) 0 (dev "30000") (c/enum "RT_MAX_SLOTS"))))
+           (find (lambda () -> int (km-lookup slots keys table io)))
+           (enter (lambda ((what int)) -> int (km-commit slots (part cx "RtSkinnyCtx.km") keys table what))))
+      (weights! st 77 (dev "20000"))
+      (x/want! ((find) -1) ((enter io) 1) ((find) 0))
+      (weights! st 77 (dev "20100"))
+      (x/want! ((find) -1))
+      (weights! st 77 (dev "20000"))
+      (x/want! ((enter bad) -1))))
+
+  ;; A request to plan m rows by 256 with 512 terms.
+  (def- request ((m i64)) -> int !ffi
+    (c/new "RtSkPrefillReq" "m" m "dt" (c/enum "DT_F32") "tb" 1 "has_lt" 1 "plain_en" 1 "has_cb" 1 "has_gemm_ex" 1
+           "ptr_or" (dev "1000") "n" 256 "k" 512))
+  (def- enter-plan ((cx int) (req int) (io int)) -> int !ffi
+    (prefill-enter req (part cx "RtSkinnyCtx.plan_keys") (part cx "RtSkinnyCtx.plan_ht") (part cx "RtSkinnyCtx.plans") io))
+
+  ;; The third call of a shape is hot and asks for tuning. With constant weights, word 3, the first one is. A tuned plan is
+  ;; routed by its kind, those with transposed weights only while the weights are constant.
+  (def- check-planning! ((cx int)) -> bool !ffi
+    (let ((a (request 64)) (io (words '(0 0 0 0 3 0 0 0))) (b (request 128)))
+      (x/want! ((enter-plan cx a io) 0) ((plan-is? cx 0 "calls") 1))
+      (words? "first call" io '(1 1 2 0 3 0 6 0 7 0))
+      (x/want! ((enter-plan cx a io) 0) ((word io 6) 0) ((enter-plan cx a io) 0) ((word io 6) 1))
+      (c/put! (plan cx 0) "RtSkPlan.kind" (c/enum "SK_PLAN_LT_COL"))
+      (put-words! io '(0 1 5 0))
+      (x/want! ((enter-plan cx a io) 0) ((word io 7) 4))
+      (let ((io2 (words (list 0 (word io 1) 0 1 3 0 0 0))))
+        (x/want! ((enter-plan cx b io2) 1) ((plan-is? cx 1 "calls") 1))
+        (words? "first call with constant weights" io2 '(1 2 2 0 3 1 6 1 7 0))
+        (k/each (row (list (cons (c/enum "SK_PLAN_KMAJOR") 2) (cons (c/enum "SK_PLAN_KM_COL") 3)
+                           (cons (c/enum "SK_PLAN_KM_ROW") 3)))
+          (c/put! (plan cx 1) "RtSkPlan.kind" (car row))
+          (put-words! io2 '(0 1 5 1))
+          (x/want! ((enter-plan cx b io2) 1))
+          (words? "tuned plan" io2 (list 3 1 6 0 7 (cdr row))))
+        (c/put! (plan cx 1) "RtSkPlan.kind" (c/enum "SK_PLAN_KMAJOR"))
+        (put-words! io2 '(0 1 3 0 5 1))
+        (x/want! ((enter-plan cx b io2) 1) ((word io2 7) 0)))
+      ;; Hash entries that all point at key 128, behind the table, are no match, and there is no room. A negative number of
+      ;; calls counts.
+      (let ((keys (k/zbuf 5160)) (table (k/zbuf 512)) (hostile (words '(0 0 0 1 3 0 0 0))))
+        (k/times (i 0 256) (ffi-write-u16 table (fx* 2 i) 129))
+        (c/fill! (+ keys 5120) "RtSkPlanKey" "m" 64 "n" 256 "k" 512 "dt" (c/enum "DT_F32") "tb" 1)
+        (x/want! ((prefill-enter a keys table (part cx "RtSkinnyCtx.plans") hostile) -1)))
+      (c/put! (plan cx 0) "RtSkPlan.calls" -5)
+      (x/want! ((enter-plan cx a (words '(0 1 0 0 3 0 0 0))) 0))))
+
+  ;; Scratch of the runtime: in a capture that of the graph, otherwise that of the stream.
+  (def- check-scratch! ((st int) (cx int)) -> bool !ffi
+    (c/fill! st "RtState" "cu.stream" (dev "1234") "cu.is_capturing" 1 "cu.capturing_gid" 7)
+    (c/fill! (c/at st "RtState.cgraphs" 7) "RtCudaGraph" "in_use" 1 "cap_seq" 99)
+    (c/fill! cx "RtSkinnyCtx" "n_graph" 1 "n_spare" 0)
+    (x/want! ((rt/rt_sk_scratch st cx) (dev "a0000")))
+    (c/put! st "RtState.cu.is_capturing" 0)
+    (c/fill! cx "RtSkinnyCtx" "n_spare" (c/enum "SK_SPARES") "n_eager" 1)
+    (k/times (i 0 (c/enum "SK_SPARES")) (c/put-at! cx "RtSkinnyCtx.spare" i (+ (dev "c0000") (fx* 4096 i))))
+    (c/fill! (c/at cx "RtSkinnyCtx.eager" 0) "RtSkStreamBuf" "stream" (dev "1234") "buf" (dev "b0000"))
+    (c/put-at! cx "RtSkinnyCtx.eager_streams" 0 (dev "1234"))
+    (x/want! ((rt/rt_sk_scratch st cx) (dev "b0000"))))
+
+  ;; ---- The runtime ----
+
+  ;; Constant weights need a session with a loaded driver that is not poisoned. Without CUDA there is nothing to do. A graph
+  ;; that used them is stale when the session has none.
+  (def- make-constant ((st int) (code int) (msg int)) -> bool !ffi (rt/rt_sk_set_static_weights st t code msg 128))
+  (def- check-static-weights! ((st int)) -> bool !ffi
+    (let ((graph (c/new "RtCudaGraph" "uses_static_kmajor" 1 "static_kmajor_epoch" 1)))
+      (x/want! ((rt/rt_streams_capture_count st) 1))
+      (refused! "graph with old weights" "ERR_STALE_HANDLE" ""
+                (lambda ((code int) (msg int)) -> any (rt/rt_sk_cgraph_validate st graph code msg 128)))
+      (refused! "constant weights without a session" "ERR_INVALID_STATE" ""
+                (lambda ((code int) (msg int)) -> any (make-constant 0 code msg)))
+      (c/put! st "RtState.poisoned" 1)
+      (refused! "constant weights in a poisoned session" "ERR_SESSION_POISONED" "poisoned"
+                (lambda ((code int) (msg int)) -> any (make-constant st code msg)))
+      (c/put! st "RtState.poisoned" 0)
+      (x/want! ((car (status (lambda ((code int) (msg int)) -> any (make-constant st code msg)))) t))
+      (c/put! st "RtState.is_cuda" 1)
+      (refused! "constant weights without a driver" "ERR_UNSUPPORTED" ""
+                (lambda ((code int) (msg int)) -> any (make-constant st code msg)))))
+
+  ;; The first call of a shape tunes it, without the cache flush, whose allocation fails. The transposed weights are fastest,
+  ;; so cuBLAS gets them at once. A plan by columns gives them to cuBLASLt, and one by rows gives it the input first.
+  (def- check-routes! () -> bool !ffi
+    (let* ((cx (new-context)) (st (new-session (new-library 0) cx 11)))
+      (prefill! st 64)
+      (x/want! ((c/get cx "RtSkinnyCtx.flush") 0) ((plan-is? cx 0 "kind") (c/enum "SK_PLAN_KMAJOR"))
+               ((c/get st "RtState.cublas_calls") 1) ((ref classic-a) (dev "500000")))
+      (c/fill! (plan cx 0) "RtSkPlan" "kind" (c/enum "SK_PLAN_KM_COL") "ws" 0)
+      (prefill! st 64)
+      (x/want! ((ref lt-a) (dev "500000")))
+      (c/put! (plan cx 0) "RtSkPlan.kind" (c/enum "SK_PLAN_KM_ROW"))
+      (set! lt-a 0)
+      (prefill! st 64)
+      (x/want! ((ref lt-a) (dev "10000")))
+      (k/take-back! cx)
+      t))
+
+  ;; Shape 1 uses the plain preference. Shape 2, after shape 1 was deferred, gets plan 1 and the preference for 16 bits.
+  ;; Transposed weights stay until their slot has another generation.
+  (def- check-second-shape! ((st int) (cx int)) -> bool !ffi
+    (prefill! st 64)
+    (x/want! ((c/get cx "RtSkinnyCtx.n_plans") 1) ((plan-is? cx 0 "m") 64) ((ref first-pref) (dev "7003"))
+             ((c/get cx "RtSkinnyCtx.n_km") 1) ((c/get (c/at cx "RtSkinnyCtx.km" 0) "RtSkKmajor.gen") 77)
+             ((c/get (c/at cx "RtSkinnyCtx.km_keys" 0) "RtSkKmKey.gen") 77))
+    (rt/rt_sk_km_sweep st cx)
+    (x/want! ((c/get cx "RtSkinnyCtx.n_km") 1) ((c/get (c/at cx "RtSkinnyCtx.km" 0) "RtSkKmajor.gen") 77))
+    (c/put! (plan cx 0) "RtSkPlan.kind" (c/enum "SK_PLAN_DEFER"))
+    (set! first-pref 0 classic-a 0)
+    (prefill! st 256)
+    (x/want! ((c/get cx "RtSkinnyCtx.n_plans") 2) ((plan-is? cx 1 "m") 256) ((plan-is? cx 1 "kind") (c/enum "SK_PLAN_KMAJOR"))
+             ((ref first-pref) (dev "7016")))
+    (weights! st 78 (dev "20000"))
+    (rt/rt_sk_km_sweep st cx)
+    (x/want! ((c/get cx "RtSkinnyCtx.n_km") 0)))
+
+  ;; A spare buffer of a graph is not pinned, but one that the leaf or the runtime enters during a capture is.
+  (def- check-pinning! ((st int) (cx int)) -> bool !ffi
+    (let ((run (lambda ((io int)) -> int (graph-scratch-op (part cx "RtSkinnyCtx.graph") (part cx "RtSkinnyCtx.graph_keys")
+                                                           (part cx "RtSkinnyCtx.graph_ht") (part cx "RtSkinnyCtx.spare") io)))
+          (buffer (lambda ((i i64)) -> int (c/at cx "RtSkinnyCtx.graph" i))))
+      (c/put-at! cx "RtSkinnyCtx.spare" 0 (dev "a0000"))
+      (c/fill! cx "RtSkinnyCtx" "n_spare" 1 "n_graph" 0)
+      (x/want! ((run (words (list 1 0 1 7 99 (dev "1234") 0 0))) 1) ((c/get (buffer 0) "RtSkGraphBuf.pinned") 0)
+               ((run (words (list 1 1 0 8 99 (dev "1234") (dev "e0000") 1))) 1) ((c/get (buffer 1) "RtSkGraphBuf.pinned") 1)
+               ((c/get (buffer 1) "RtSkGraphBuf.buf") (dev "e0000")))
+      (k/each (p (list (part cx "RtSkinnyCtx.graph") (part cx "RtSkinnyCtx.graph_keys") (part cx "RtSkinnyCtx.graph_ht")))
+        (k/fill-byte! (car p) 0 (small (cdr p))))
+      (c/fill! cx "RtSkinnyCtx" "n_graph" 0 "n_spare" 0)
+      (c/fill! st "RtState" "cu.is_capturing" 1 "cu.capturing_gid" 7 "cu.stream" (dev "1234"))
+      (c/fill! (c/at st "RtState.cgraphs" 7) "RtCudaGraph" "in_use" 1 "cap_seq" 42)
+      (x/want! ((rt/rt_sk_scratch st cx) (dev "500000")) ((c/get cx "RtSkinnyCtx.n_graph") 1)
+               ((c/get (buffer 0) "RtSkGraphBuf.pinned") 1))
+      (c/put! st "RtState.cu.is_capturing" 0)
+      t))
+
+  ;; Tuning uses the preference for 16 bits when the output is narrower or has 256 rows or more, and that preference exists.
+  ;; The rows are a type, rows, a set of preferences and the answer. A budget in milliseconds splits into a drain and a
+  ;; confirmation.
+  (def- check-tune-setup! () -> bool !ffi
+    (let ((recipe (k/buf (c/size "RtSkRecipe"))))
+      (k/each (r '((0 256 3 1) (0 255 3 0) (8 64 3 1) (8 64 7 0) (0 256 1 0) (8 64 1 0)))
+        (let ((io (words (list (nth 0 r) (nth 1 r) 256 512 1 (nth 2 r) 3 0))))
+          (x/want! ((tune-setup (none) (none) "sm_80" io recipe) 1))
+          (x/same! (cat "preference of " (str r)) (word io 4) (nth 3 r))))
+      (k/each (r '(("2000" 2000000000 200000000 500000000) ("4000" 4000000000 2000000000 4000000000)))
+        (let ((io (words '(0 64 256 512 1 3 3 0))))
+          (x/want! ((tune-setup (nth 0 r) (none) "sm_80" io recipe) 1))
+          (words? (cat "budget of " (nth 0 r) " ms") io (list 0 (nth 1 r) 1 (nth 2 r) 2 (nth 3 r)))))))
+
+  ;; A stream that is busy for 40 ms can be tuned on, but not one that is busy for 280.
+  (def- check-drain! ((st int) (cx int)) -> bool !ffi
+    (env! "ALIEN_ML_SK_TUNE_BUDGET_MS" nil)
+    (k/each (r '((40000000 1 0) (280000000 0 1)))
+      (let ((p (c/new "RtSkPlan" "m" 64 "n" 256 "k" 512 "dt" (c/enum "DT_F32") "tb" 1)))
+        (set! clock-end (+ (rt/rt_lt_monotonic_ns) (nth 0 r)))
+        (rt/rt_sk_tune st cx (dev "10000") (dev "20000") (dev "30000") p 3)
+        (x/want! ((c/get p "RtSkPlan.tuned") (nth 1 r)) ((c/get p "RtSkPlan.tries") (nth 2 r)))))
+    (set! clock-end 0)
+    t)
+
+  ;; Everything that needs the 16-bit preference. The end of the session frees no buffer that a graph pinned.
+  (def- check-tuning! () -> bool !ffi
+    (let* ((cx (new-context)) (st (new-session (new-library (dev "7016")) cx 77)))
+      (c/hooks! st "RtState" "cu.cuThreadExchangeStreamCaptureMode" on-exchange)
+      (c/put! st "RtState.cu.cuMemsetD8Async" (ffi-callback on-set ((p u64) (v u32) (n u64) (s c-ptr)) -> i32))
+      (check-second-shape! st cx)
+      (check-pinning! st cx)
+      (check-tune-setup!)
+      (check-drain! st cx)
+      (c/fill! cx "RtSkinnyCtx" "n_km" 0 "n_eager" 0 "n_spare" 0)
+      (set! freed-buffers 0)
+      (rt/rt_sk_teardown st)
+      (x/want! ((ref freed-buffers) 0))
+      (k/take-back! (c/get st "RtState.cu.restore_quarantine_slot"))
+      (k/take-back! (c/get (c/at st "RtState.cgraphs" 7) "RtCudaGraph.pinned_pool"))
+      t))
+
+  ;; Every check of this file.
+  (def check-skinny! () -> bool !ffi
+    (k/scope
+      (let ((st (c/new "RtState")) (cx (c/new "RtSkinnyCtx")))
+        (check-static-weights! st)
+        (check-graph-scratch! cx)
+        (check-weights! st cx)
+        (check-planning! cx)
+        (check-scratch! st cx)))
+    (k/scope (check-routes!))
+    (k/scope (check-tuning!))))

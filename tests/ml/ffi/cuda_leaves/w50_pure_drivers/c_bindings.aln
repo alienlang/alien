@@ -163,11 +163,12 @@
   (def- word-params ((xs (list str)) (i i64)) -> (list str)
     (if (null xs) nil (cons (cat "(x" (str i) " u64)") (word-params (cdr xs) (fx+ i 1)))))
 
-  ;; The arguments as words: a C bool parameter becomes 0 or 1.
+  ;; The arguments as words: a C bool parameter becomes 0 or 1, and a negative number its two's complement.
   (def- map-plain ((args (list str)) (ks (list any)) (names (list str))) -> (list str)
     (cond
       ((null ks) args)
       ((eq (car ks) 'bool) (map-plain (replaced args (car names) (cat "(if " (car names) " 1 0)")) (cdr ks) (cdr names)))
+      ((member (car ks) '(i32 i64)) (map-plain (replaced args (car names) (cat "(u64 " (car names) ")")) (cdr ks) (cdr names)))
       (t (map-plain args (cdr ks) (cdr names)))))
 
   ;; xs with every a replaced by b.

@@ -20,6 +20,9 @@
 ;;;
 ;;; Gate 3 is Alien programs in w45_pure_drivers/, linked with the unmodified C runtime under GCC, Memcheck and Clang's trapping
 ;;; UBSan. Gates 3A and 3C run with ordinary and with 0xb4-tagged device addresses.
+;;;
+;;; Each part of Gate 3 then runs a second, independent set of programs, bd15_host_driver.aln in w19_pure_drivers/, which
+;;; header_drivers/build.aln builds into ext/ml/alien_ml_rt_lib.c with fakes for some of its functions.
 
 (import sh :as sh)
 (import valgrind_support :as vgs)
@@ -27,6 +30,8 @@
 (import ml.runtime :as rt)
 (import ml_ffi_test_helpers :only (find-tool))
 (import cuda_leaves.w45_pure_drivers.driver_build :as g3)
+(import header_drivers.build :as hd)
+(import cuda_leaves.w19_pure_drivers.bd15_host_names :as names)
 
 ;; Asserts cond is true, raising a diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
@@ -385,26 +390,73 @@
 
 ;; Verifies --emit-header prototype parity with ext/ml/alien_ml_rt.c and alien_ml_rt_lib.c
 ;; under cc (GCC or Clang) with -std=c11 -O2 -Wall -Wextra -Werror (-Wstrict-aliasing=3 on GCC).
-(def- check-emit-header-parity! ((cc str) (tmp str) (hdrs (list str))) -> bool (!io !fs-ro !exec)
+(def- check-emit-header-parity! ((cc str) (tmp str) (hdrs (list str))) -> bool (!fs-ro !exec)
   (let* ((base-defs (append (list "-DALIEN_ML_WITH_VULKAN" "-DALIEN_ML_WITH_HOPPER_SOC") (ml-leaf-defs)))
-         (sa-flag (if (s/contains cc "clang") nil (list "-Wstrict-aliasing=3")))
+         (sa-flag (if (s/contains (run-ok! "compiler version" (list cc "--version")) "clang") nil (list "-Wstrict-aliasing=3")))
          (dir (bd15-rt-dir))
          (ptxz (sh/path-join dir "ptx_z"))
          (common (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                               "-Wall" "-Wextra" "-Werror")
-                         sa-flag base-defs (list "-D_GNU_SOURCE=" "-I." (cat "-I" ptxz) "-Iext/ml" (cat "-I" dir))
-                         (hdr-includes hdrs)))
-         (o-noptx (sh/path-join tmp "parity_noptx.o"))
-         (o-ptx (sh/path-join tmp "parity_ptx.o"))
-         (c-lib-ptx (sh/path-join ptxz "alien_ml_rt_lib.c")))
+                               "-Wall" "-Wextra" "-Werror" "-D_GNU_SOURCE=")
+                         sa-flag base-defs (list "-I." (cat "-I" ptxz) "-Iext/ml" (cat "-I" dir)) (hdr-includes hdrs)))
+         (lib (append common (list "-DALIEN_ML_RT_FFI_WHITEBOX_ONLY")))
+         (packed (sh/path-join ptxz "alien_ml_rt_lib.c")))
     (run-ok! (cat cc " alien_ml_rt.c + emitted headers (no PTX)")
-             (append common (list "-c" "ext/ml/alien_ml_rt.c" "-o" o-noptx)))
-    (if (sh/file-p c-lib-ptx)
+             (append common (list "-c" "ext/ml/alien_ml_rt.c" "-o" (sh/path-join tmp "parity_noptx.o"))))
+    (if (sh/file-p packed)
       (run-ok! (cat cc " alien_ml_rt_lib.c + emitted headers (with PTX)")
-               (append common (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-include" "ext/ml/rt_ptx_codec.h"
-                                    "-DRT_PTXZ_HAVE_POOL" "-c" c-lib-ptx "-o" o-ptx)))
+               (append lib (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-include" "ext/ml/rt_ptx_codec.h"
+                                 "-DRT_PTXZ_HAVE_POOL" "-c" packed "-o" (sh/path-join tmp "parity_ptx.o"))))
       (run-ok! (cat cc " alien_ml_rt_lib.c + emitted headers (no PTX)")
-               (append common (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" o-ptx))))
+               (append lib (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" (sh/path-join tmp "parity_ptx.o")))))
+    t))
+
+;; The runtime with its leaf objects, and what the host drivers use of it. Some functions get fakes for the CUDA tests.
+(def- host-headers ((dir str)) -> hd/Headers
+  (hd/make-headers (append (list "-D_GNU_SOURCE=" "-DALIEN_ML_RT_FFI_WHITEBOX_ONLY" "-Wno-unused-function" "-I." "-Iext/ml"
+                                 (cat "-I" dir))
+                           (ml-leaf-defs))
+    (list "ext/ml/alien_ml_rt_lib.c") (names/structs) (names/constants) (names/functions) nil nil nil (names/fakes)))
+
+;; Builds the host drivers for Gates 3A to 3C with compiler cc and more compiler flags in a directory of their own. Returns
+;; the program.
+(def- build-host! ((ar str) (al str) (cc str) (tag str) (flags (list str)) (dir str) (tmp str)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((out (sh/path-join tmp tag)))
+    (sh/mkdir-p out)
+    (chk! (cat "host drivers do not build with " cc)
+      (hd/build-driver!
+        (hd/make-tools (list cc) nil (append (list "-O0") flags) nil (list "-pthread" "-ldl" "-lm") al ar ".")
+        (host-headers dir) out "cuda_leaves/w19_pure_drivers/bd15_host_driver.aln" "" ""
+        (collect-ml-objs dir (sys-readdir dir) nil)))
+    (sh/path-join out "driver")))
+
+;; Runs the gates, each a name and the part of the driver, behind the command words in front.
+(def- run-host! ((exe str) (how str) (front (list str)) (gates (list (pair str str)))) -> bool (!io !exec)
+  (or (null gates)
+      (let* ((part (cdr (car gates))) (out (run-ok! (cat (car (car gates)) " " how) (append front (list exe part)))))
+        (chk! (cat (car (car gates)) " " how " without its last line: " out)
+              (s/starts-with (car (reverse (s/split-lines (s/trim out)))) (cat "BD15_HOST_OK " part " checks=")))
+        (print (cat "[PASS] " (car (car gates)) " " how))
+        (run-host! exe how front (cdr gates)))))
+
+;; Runs the gates under Clang's trapping UBSan and, built with GCC, under Memcheck.
+(def- run-host-gates! ((ar str) (al str) (gates (list (pair str str))) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((clang (sh/which "clang")) (gcc (or (sh/which "gcc") (sh/which "cc"))) (vg (sh/which "valgrind")) (dir (bd15-rt-dir))
+        (checks "undefined,alignment,float-divide-by-zero"))
+    (chk! (cat dir " missing (run make ml-runtime first)") (sh/dir-p dir))
+    (if (stringp clang)
+      (run-host! (build-host! ar al (str clang) "host_ubsan" (list (cat "-fsanitize=" checks) (cat "-fsanitize-trap=" checks))
+                              dir tmp)
+                 "under Clang trapping UBSan" nil gates)
+      (print "[SKIP] Gate 3 Clang UBSan: clang not found"))
+    (if (stringp gcc)
+      (let ((exe (build-host! ar al (str gcc) "host_gcc" nil dir tmp)))
+        (if (stringp vg)
+          (run-host! exe "under Valgrind Memcheck (0/0)"
+                     (vgs/valgrind-argv (str vg) tmp
+                       (list "-q" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all"
+                             "--errors-for-leak-kinds=all")) gates)
+          (run-host! exe "under GCC" nil gates)))
+      (print "[SKIP] Gate 3 GCC/Valgrind: gcc not found"))
     t))
 
 ;; Execute the Alien differential driver directly and under Memcheck, with no C sanitizer claim.
@@ -450,6 +502,9 @@
          (do-g1 (equal mode "all"))
          (do-g2 (or (equal mode "all") (equal mode "gate2")))
          (g3-gates (cond ((equal mode "all") (list "gate3a" "gate3b" "gate3c")) ((s/starts-with mode "gate3") (list mode)) (t nil)))
+         (gates (append (if (member mode '("all" "gate3a")) (list (cons "gate3a header drivers" "verbs")) nil)
+                        (if (member mode '("all" "gate3b")) (list (cons "gate3b header drivers" "cpu")) nil)
+                        (if (member mode '("all" "gate3c")) (list (cons "gate3c header drivers" "cuda")) nil)))
          (ar (find-tool "alien-run"))
          (al (find-tool "alien"))
          (comp (find-tool "alien-compiler"))
@@ -482,5 +537,6 @@
               (chk! (cat dir " missing (run make ml-runtime first)") (sh/dir-p dir))
               (g3/run-gates! g3-gates al ar tmp (append (list "-I." "-Iext/ml" (cat "-I" dir)) (ml-leaf-defs))
                              (collect-ml-objs dir (sys-readdir dir) nil))))
+          (if (null gates) nil (run-host-gates! ar al gates tmp))
           (print "PASS: M18_BD15_WGMMA_FP8LT_VLM_MLAFP8_OK")
           0)))))

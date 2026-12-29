@@ -1,0 +1,340 @@
+;;; Expert parallelism of ext/ml/rt_cuda_ep8_train.h in the real runtime, on fake CUDA, cuBLAS and NCCL libraries that run
+;;; nothing: plans of its leaves for known shapes, then the operations of all four phases, their failures and their messages.
+
+(module cuda_leaves.w19_pure_drivers.w3d_ep8
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_graph_drivers.runtime_calls :only (argv))
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import w51_pure_drivers.leaf_calls :only (leaves span signed))
+  (import cuda_leaves.w19_pure_drivers.cells)
+  (import cuda_leaves.w19_pure_drivers.w3d_host)
+  (import cuda_leaves.w19_pure_drivers.w3d_globals :as g)
+  (import w50_c :as rt)
+  (export check-ep8-leaves! check-ep8!)
+
+  (leaves "ep8_as_" (build-plan b b b) (prep-idx i b) (shard-check b b b b) (prep-validate b b b b b) (plan-ops i b b b b b b))
+
+  ;; Addresses from first on, step apart, for the n slots or buffers of a request.
+  (def- addresses ((first int) (step i64) (n i64)) -> (list int) !ffi
+    (k/listing (lambda ((i i64)) -> any (+ first (fx* i step))) n))
+
+  ;; ---- Leaves ----
+
+  ;; Plans that count experts wrongly are refused: 1 local expert of 8 on 4 ranks, 2^62 + 1 of them, whose product with 4
+  ;; wraps to the 4 there are, and counts whose sum over 16 ranks overflows, which has a status of its own.
+  (def- check-plan-limits! () -> bool !ffi
+    (let ((schedule (k/buf 53600)) (counts (k/zbuf 128)) (many (k/i32s (k/listing (lambda ((_i i64)) -> any 67108864) 1024)))
+          (config (lambda ((w i64) (e i64) (local int)) -> int
+                          (c/new "RtEp8PlanCfg" "w" w "e" e "e_local" local "d" 64 "inter" 64 "has_batched_gemm" 1))))
+      (x/want! ((build-plan (config 4 8 1) counts schedule) -1)
+               ((build-plan (config 4 4 4611686018427387905) counts schedule) -1)
+               ((build-plan (config 16 64 4) many schedule) -2))))
+
+  ;; Which arguments of a forward and a backward request are tensors and which numbers.
+  (def- check-indices! () -> bool !ffi
+    (let ((p (k/buf 64)))
+      (x/want! ((prep-idx 0 (cons 0 64)) -1) ((prep-idx 0 (cons p 63)) -1) ((prep-idx 0 p) 11))
+      (indices? p '(1 24 2 4 3 34 4 36 5 0 8 3 9 28 15 35))
+      (x/want! ((prep-idx 1 p) 10))
+      (indices? p '(1 28 2 3 3 37 4 39 5 0 7 2 8 31 14 38))))
+  (def- indices? ((p int) (want (list i64))) -> bool !ffi
+    (or (null want) (progn (x/same! (cat "index " (str (car want))) (k/w32 p (car want)) (cadr want)) (indices? p (cddr want)))))
+
+  ;; Sets the address of slot i.
+  (def- slot-address! ((slots int) (i i64) (p int)) -> i64 !ffi
+    (c/put! (+ slots (fx* i (c/size "RtEp8SlotDesc"))) "RtEp8SlotDesc.dev_ptr" p))
+  ;; Where a shard of 64 by 32 goes. A wrong type, a wrong rank, an address near 2^64 and a missing job are refused.
+  (def- check-shard! () -> bool !ffi
+    (let* ((job (words '(128 256 64 32 8 2))) (tensor (words '(2 1 128 256))) (out (k/dirty 16 165))
+           (slots (k/zbuf (fx* 6 (c/size "RtEp8SlotDesc"))))
+           (run (lambda () -> int (shard-check job tensor slots out))))
+      (k/times (i 0 6) (slot-address! slots i (+ (dev "10000") (fx* 4096 i))))
+      (x/want! ((run) 0) ((word out 0) (dev "12040")) ((word out 1) (dev "13020")))
+      (put-words! tensor '(0 3))
+      (x/want! ((run) -1))
+      (put-words! tensor '(0 2))
+      (put-words! job '(5 1))
+      (x/want! ((run) -1))
+      (put-words! job '(5 2))
+      (slot-address! slots 2 (- (k/u64max) 10))
+      (x/want! ((run) -1) ((shard-check (cons 0 48) tensor slots out) -1))))
+
+  ;; The numbers that every phase gets: 8 tokens, 128 by 128, 4 experts, 2 for each token, 1, 2 ranks and 16 routes, three
+  ;; buffers, and the bits of 1.0 with two flags.
+  (def- phase-numbers () -> int !ffi
+    (words (append '(8 128 128 4 2 1 2 16) (devs "60000" "61000" "62000") (list (+ (hex "3f800000") 4294967296 2199023255552)))))
+
+  ;; Operation i, its kind, what it does, and number j of its sizes.
+  (def- op ((ops int) (i i64)) -> int (+ ops (fx* i (c/size "RtEp8StepOp"))))
+  (def- kind ((ops int) (i i64)) -> int !ffi (c/get (op ops i) "RtEp8StepOp.kind"))
+  (def- sub-kind ((ops int) (i i64)) -> int !ffi (c/get (op ops i) "RtEp8StepOp.sub"))
+  (def- size ((ops int) (i i64) (j i64)) -> int !ffi (c/get (op ops i) "RtEp8StepOp.s" j))
+
+  ;; The operations of the four phases. Phase -1 does not exist.
+  (def- check-operations! () -> bool !ffi
+    (let* ((plan (c/new "RtEp8tPlan" "valid" 1 "has_cache" 1 "W" 2 "E" 4 "T" 8 "D" 128 "I" 128 "K" 2 "sched.n_spans" 3
+                        "c_recv.ptr" (dev "99000")))
+           (stage (c/new "RtEp8Stage" "spans" (dev "88000") "span_bytes" 36 "zero_words" 16 "gx" 4 "elements" 512
+                         "checkpoint" 1 "grads[0]" 64 "grads[5]" 32))
+           (request (c/new "RtEp8StageReq")) (slots (words (addresses (dev "30000") 256 28))) (ex (phase-numbers))
+           (ops (k/buf (fx* 32 (c/size "RtEp8StepOp"))))
+           (run (lambda ((phase int)) -> int (plan-ops phase plan stage request slots ex
+                                                       (k/fill-byte! ops 165 (small (k/size ops))))))
+           (first (lambda ((phase int)) -> int (plan-ops phase (none) (none) (none) slots ex
+                                                         (k/fill-byte! ops 165 (small (k/size ops)))))))
+      (projections! stage)
+      (c/put-at! request "RtEp8StageReq.key" 1 1)
+      (k/times (i 0 11) (c/put-at! request "RtEp8StageReq.buf" i (+ (dev "70000") (fx* 256 i))))
+      (x/want! ((prep-validate (words '(1 2 0 1 0)) (words '(-1 1 0 1 8 128 128 4 2 0 1)) plan
+                               (k/zbuf (fx* 28 (c/size "RtEp8SlotDesc")))
+                               (k/dirty (c/size "RtEp8MoePlan") 165)) -2)
+               ((prep-validate (cons 0 40) (words '(-1 1 0 1 8 128 128 4 2 0 1)) plan (k/zbuf (fx* 28 (c/size "RtEp8SlotDesc")))
+                               (k/dirty (c/size "RtEp8MoePlan") 165)) -1)
+               ((run -1) -1))
+      (x/want! ((first 0) 4) ((kind ops 0) 1) ((kind ops 2) 4) ((size ops 2 3) 6) ((kind ops 3) 3) ((sub-kind ops 3) 0))
+      (x/want! ((first 1) 4) ((kind ops 0) 3) ((sub-kind ops 0) 1) ((kind ops 1) 2) ((sub-kind ops 2) 2) ((sub-kind ops 3) 3))
+      (x/want! ((run 2) 13) ((kind ops 0) 2) ((size ops 0 0) 2) ((kind ops 1) 6) ((kind ops 2) 7) ((sub-kind ops 2) 1)
+               ((kind ops 12) 3) ((sub-kind ops 12) 6))
+      (x/want! ((run 3) 23) ((kind ops 0) 2) ((kind ops 1) 1) ((sub-kind ops 2) 4) ((kind ops 22) 4) ((size ops 22 3) 8))))
+
+  ;; Input and output of the three projections of a stage.
+  (def- projections! ((stage int)) -> bool !ffi
+    (k/each (r (list (list 0 8 (dev "50000")) (list 0 9 (dev "51000")) (list 1 9 (dev "52000")) (list 2 8 (dev "53000"))))
+      (c/put-at! stage "RtEp8Stage.proj" (fx+ (fx* 14 (nth 0 r)) (nth 1 r)) (nth 2 r))))
+
+  ;; Every check of the leaves.
+  (def check-ep8-leaves! () -> bool !ffi
+    (k/scope (check-plan-limits!)) (k/scope (check-indices!)) (k/scope (check-shard!)) (k/scope (check-operations!)))
+
+  ;; ---- Fake libraries ----
+
+  ;; A call of a kind that can fail: number n of them, or none when n is 0. Counts it and gives its status.
+  (defmacro failing (counter at) `(if (= (+ 1 (count! ,counter)) (ref ,at)) 1 0))
+  (def- on-alloc ((out int) (_n int)) -> i64 !ffi
+    (callback (ffi-write-u64 out 0 (+ (dev "500000") (fx* 65536 (count! memory)))) 0))
+  (def- on-free ((_p int)) -> i64 !ffi (callback 0))
+  (def- on-sync ((_s int)) -> i64 !ffi (callback (count! synced) 0))
+  (def- on-set ((_p int) (_v i64) (_n int) (_s int)) -> i64 !ffi (callback (failing stores set-status)))
+  (def- on-move ((_to int) (_from int) (_n int) (_s int)) -> i64 !ffi (callback (failing moves move-fails)))
+  ;; Uploads fail at once, at the end of the stream, or not at all.
+  (def- on-upload ((_to int) (_from int) (n int)) -> i64 !ffi (callback (set! moved-bytes n) (if (= (ref copy-fails) 1) 1 0)))
+  (def- on-upload-later ((_to int) (_from int) (_n int) (_s int)) -> i64 !ffi (callback (if (= (ref copy-fails) 2) 1 0)))
+  (def- on-download ((to int) (_from int) (n int)) -> i64 !ffi (callback (k/fill-byte! to 0 (small n)) 0))
+
+  ;; Kernel i of the module. The third parameter word of those that count and spread tokens is kept in rows of 8 words.
+  (def- kernel ((i i64)) -> int !ffi (tagged (fx+ 1024 i)))
+  (def- param ((kernel i64) (i i64)) -> int !ffi (ffi-read-u64 (ref scalars) (fx* 8 (fx+ (fx* 8 kernel) i))))
+  (def- on-launch ((f int) (_gx i64) (_gy i64) (_gz i64) (_bx i64) (_by i64) (_bz i64) (_shared i64) (_s int) (params int)
+                   (_extra int)) -> i64 !ffi (callback
+    (let ((i (small (- f (kernel 0)))))
+      (k/hook-chk! "a kernel of the module" (and (fx>= i 0) (fx< i 14)))
+      (k/each (j (cond ((fx= i 2) '(4)) ((fx= i 3) '(4)) ((or (fx= i 9) (fx= i 12)) '(0 1 2)) (t nil)))
+        (k/w! (ref scalars) (fx+ (fx* 8 i) j) (ffi-read-u64 (ffi-read-u64 params (fx* 8 j)) 0)))
+      0)))
+
+  ;; A product: its factor for the output and the type of that are kept.
+  (def- on-gemm ((_h int) (_ta i64) (_tb i64) (_m i64) (_n i64) (_k i64) (_alpha int) (_a int) (_at i64) (_lda i64) (_b int)
+                 (_bt i64)
+                 (_ldb i64) (beta int) (_c int) (ct i64)) -> i64 !ffi (callback
+    (row! products 0 (list (ffi-read-u32 beta 0) ct))
+    0))
+  (def- on-math ((_h int) (_mode i64)) -> i64 !ffi (callback 0))
+  ;; Sends and receives: address and length.
+  (def- on-group () -> i64 !ffi (callback 0))
+  (def- on-send ((p int) (n int) (_dt i64) (_peer i64) (_comm int) (_s int)) -> i64 !ffi (callback (row! sends 8 (list p n)) 0))
+  (def- on-recv ((p int) (n int) (_dt i64) (_peer i64) (_comm int) (_s int)) -> i64 !ffi
+    (callback (row! receives 16 (list p n)) 0))
+  ;; (row! counter first pair): keeps the next pair of a kind in rows of the block transfers from number first on.
+  (defmacro row! (counter first pair)
+    `(let ((i# (count! ,counter)) (v# ,pair) (at# (ref transfers)))
+       (k/hook-chk! "room for a call" (fx< i# 8))
+       (k/w! at# (fx* 2 (fx+ ,first i#)) (car v#))
+       (k/w! at# (fx+ 1 (fx* 2 (fx+ ,first i#))) (cadr v#))))
+  (def- pairs ((first i64) (n int)) -> (list any) !ffi
+    (k/listing (lambda ((i i64)) -> any (list (word (ref transfers) (fx* 2 (fx+ first i)))
+                                              (word (ref transfers) (fx+ 1 (fx* 2 (fx+ first i)))))) (small n)))
+
+  ;; ---- Session ----
+
+  ;; A session with the module loaded, two ranks and one plan: this rank sends 1 token to itself and 3 to the other, from
+  ;; offset 2 on, and receives 1 and 5, from offset 7 on.
+  (def- new-session () -> int !ffi
+    (set! scalars (k/zbuf 896) transfers (k/zbuf 384) memory 0 synced 0 stores 0 set-status 0 moves 0 move-fails 0
+          moved-bytes 0 copy-fails 0)
+    (let ((st (c/new "RtState" "is_cuda" 1 "handle_seed" 1 "cu.loaded" 1 "cu.ctx" (dev "1") "cu.stream" (dev "2")
+                     "cublas.loaded" 1 "cublas.handle" (dev "3"))))
+      (c/hooks! st "RtState" "cu.cuMemAlloc_v2" on-alloc "cu.cuMemFree_v2" on-free "cu.cuStreamSynchronize" on-sync
+                "cu.cuMemsetD32Async" on-set "cu.cuMemcpyHtoD_v2" on-upload "cu.cuMemcpyHtoDAsync_v2" on-upload-later
+                "cu.cuMemcpyDtoH_v2" on-download "cu.cuMemcpyDtoDAsync_v2" on-move "cu.cuLaunchKernel" on-launch
+                "cublas.cublasSetMathMode" on-math)
+      ;; A callback has at most 16 parameters. The runtime passes three more on the stack behind them, which this one does not
+      ;; need.
+      (c/put! st "RtState.cublas.cublasGemmEx"
+        (ffi-callback on-gemm ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (alpha c-ptr) (a c-ptr) (at i32) (lda i32)
+                               (b c-ptr) (bt i32)
+                               (ldb i32) (beta c-ptr) (c c-ptr) (ct i32)) -> i32))
+      (c/fill! (g/peers) "RtNcclP2pApi" "tried" 1 "p2p_ok" 1)
+      (c/hooks! (g/peers) "RtNcclP2pApi" "ncclGroupStart" on-group "ncclGroupEnd" on-group "ncclSend" on-send "ncclRecv" on-recv)
+      (c/fill! (g/experts) "RtEp8tState" "mod" (dev "4") "owner" st "ctx" (dev "1"))
+      (k/times (i 0 14) (c/put-at! (g/experts) "RtEp8tState.fns" i (kernel i)))
+      (c/fill! (plan) "RtEp8tPlan" "valid" 1 "W" 2 "rank" 0 "E" 4 "E_local" 2 "T" 8 "D" 128 "I" 128 "K" 2 "sched.n_spans" 1
+               "sched.send_cnt[0]" 1 "sched.send_cnt[1]" 3 "sched.send_off[0]" 0 "sched.send_off[1]" 2 "sched.recv_cnt[0]" 1
+               "sched.recv_cnt[1]" 5 "sched.recv_off[0]" 0 "sched.recv_off[1]" 7)
+      st))
+  (def- plan () -> int !ffi (c/at (g/experts) "RtEp8tState.plans" 0))
+
+  ;; A request on that session. Its texts go to code and msg.
+  (def- new-request ((st int) (code int) (msg int)) -> int !ffi
+    (let ((r (c/new "RtEp8Exec" "st" st "pl" (plan) "code" code "msg" msg "size" 256 "stage.spans" (dev "88000")
+                    "stage.span_bytes" 12 "stage.gx" 1 "stage.elements" 128
+                    "pg" (c/new "RtDistGroup" "active" 1 "is_nccl" 1 "world_size" 2 "nccl_comm" (dev "5")))))
+      (projections! (c/at r "RtEp8Exec.stage"))
+      (k/times (i 0 28) (c/put-at! r "RtEp8Exec.slot" i (+ (dev "30000") (fx* 256 i))))
+      (k/times (i 0 11) (c/put-at! r "RtEp8Exec.req.buf" i (+ (dev "70000") (fx* 256 i))))
+      (c/put-at! r "RtEp8Exec.req.key" 6 (dev "66000"))
+      r))
+
+  ;; A request with what its phases need: numbers, sizes of the experts, and the flag that says whether a checkpoint was saved.
+  (struct Run (st int) (request int) (numbers int) (sizes int) (saved int))
+  ;; Runs phase p, whose products and transfers are counted from 0. The code and message buffers are full of 0xa5 before.
+  (def- phase ((r Run) (p i64) (numbers int)) -> (list any) !ffi
+    (let ((code (c/get (run-request r) "RtEp8Exec.code")) (msg (c/get (run-request r) "RtEp8Exec.msg")))
+      (k/fill-byte! code 165 64)
+      (k/fill-byte! msg 165 256)
+      (set! products 0 sends 0 receives 0)
+      (list (rt/rt_ep8t_run_ops (run-request r) p numbers (run-sizes r) (if (fx= p 2) (run-saved r) 0)) (text msg))))
+  (def- phase-ok! ((r Run) (p i64)) -> bool !ffi
+    (x/same! (cat "phase " (str p)) (phase r p (run-numbers r)) (list t (untouched))))
+  (def- phase-fails! ((r Run) (p i64) (msg str)) -> bool !ffi
+    (x/same! (cat "phase " (str p)) (phase r p (run-numbers r)) (list nil msg)))
+  ;; Fails the next upload (1 at once, 2 later), or memory fill number n from now, during body.
+  (defmacro with-upload-failure (how &rest body) `(progn (set! copy-fails ,how) ,@body (set! copy-fails 0)))
+  (defmacro with-fill-failure (n &rest body) `(progn (set! stores 0 set-status ,n) ,@body (set! set-status 0)))
+
+  ;; ---- Phases ----
+
+  ;; Bits of 1.0 as a factor, and the types of a float and a BF16 output.
+  (def- one () -> i64 (x/bits32 1.0))
+  ;; n rows of 128 elements at offset at rows of 256 bytes behind p.
+  (def- rows-at ((p int) (at i64) (n i64)) -> (list int) (list (+ p (fx* 256 at)) (fx* 128 n)))
+
+  ;; The router's product, the counts for each expert, whose offsets take 5 words, and the exchange of tokens and then of results.
+  (def- check-forward! ((r Run)) -> bool !ffi
+    (phase-ok! r 0)
+    (x/want! ((ref products) 1) ((pairs 0 1) (list (list 0 (c/enum "CUDA_R_32F")))))
+    (phase-ok! r 1)
+    (x/want! ((ref moved-bytes) 20) ((param 2 4) 16))
+    (phase-ok! r 2)
+    (x/want! ((k/listing (lambda ((j i64)) -> any (param 12 j)) 3) (devs "51000" "52000" "53000"))
+             ((pairs 8 (ref sends)) (list (rows-at (dev "62000") 2 3) (rows-at (dev "70000") 7 5)))
+             ((pairs 16 (ref receives)) (list (rows-at (dev "70000") 7 5) (rows-at (dev "31400") 2 3)))))
+
+  ;; The gradients take the way back. The first product of the router's gradients clears its output, and the last one adds to it.
+  (def- check-backward! ((r Run)) -> bool !ffi
+    (let ((buffer (lambda ((i i64)) -> int (+ (dev "70000") (fx* 256 i)))))
+      (phase-ok! r 3)
+      (x/want! ((k/listing (lambda ((j i64)) -> any (param 9 j)) 3) (list (buffer 10) (dev "66000") (dev "31400")))
+               ((pairs 8 (ref sends)) (list (rows-at (buffer 1) 2 3) (rows-at (buffer 4) 7 5)))
+               ((pairs 16 (ref receives)) (list (rows-at (buffer 4) 7 5) (rows-at (buffer 10) 2 3)))
+               ((pairs 0 (ref products)) (list (list 0 (c/enum "CUDA_R_32F")) (list (one) (c/enum "CUDA_R_16BF")))))))
+
+  ;; A checkpoint copies four buffers. When copy number fail fails the phase still succeeds, but the stream is waited for and
+  ;; nothing is kept.
+  (def- checkpoint! ((r Run) (fail i64)) -> bool !ffi
+    (let ((whole (fx= fail 0)) (saved (run-saved r)))
+      (set! moves 0 move-fails fail synced 0)
+      (ffi-write-u8 saved 0 (if (fx= fail 2) 1 0))
+      (phase-ok! r 2)
+      (x/want! ((ffi-read-u8 saved 0) (if whole 1 0)))
+      (k/chk! "a failed checkpoint waits for the stream" (or whole (> (ref synced) 0)))))
+  (def- check-checkpoints! ((r Run)) -> bool !ffi
+    (c/fill! (run-request r) "RtEp8Exec" "stage.checkpoint" 1 "stage.save_bytes" 256)
+    (c/fill! (run-sizes r) "RtEp8MoePlan" "send_bytes" 256 "logits_bytes" 256)
+    (checkpoint! r 2)
+    (x/want! ((c/get (plan) "RtEp8tPlan.has_cache") 0))
+    (checkpoint! r 4)
+    (x/want! ((c/get (plan) "RtEp8tPlan.c_recv.ptr") 0))
+    (checkpoint! r 0)
+    (k/chk! "a whole checkpoint is kept" (not (= (c/get (plan) "RtEp8tPlan.c_recv.ptr") 0)))
+    (set! move-fails 0)
+    (c/put! (run-request r) "RtEp8Exec.stage.checkpoint" 0)
+    t)
+
+  ;; Each failed upload and memory fill has its own message.
+  (def- check-messages! ((r Run)) -> bool !ffi
+    (with-upload-failure 1
+      (phase-fails! r 1 "EP8T_MOE_EP_FWD: src_offs upload failed")
+      (phase-fails! r 2 "EP8T_MOE_EP: span upload failed"))
+    (with-upload-failure 2 (phase-fails! r 3 "EP8T_MOE_EP_BWD: gcnt upload failed"))
+    (with-fill-failure 1 (phase-fails! r 0 "EP8T_MOE_EP_FWD: memset failed"))
+    ;; Without the weight of the auxiliary loss its output is cleared.
+    (let ((plain (k/copy! (k/buf 96) (run-numbers r) 96)))
+      (k/w! plain 11 2199023255552)
+      (with-fill-failure 1 (x/want! ((phase r 1 plain) (list nil "EP8T_MOE_EP_FWD: zero aux_out failed")))))
+    (c/put! (run-request r) "RtEp8Exec.stage.zero_words" 8)
+    (with-fill-failure 1 (phase-fails! r 2 "EP8T: zero padded local_x failed"))
+    (c/put-at! (run-request r) "RtEp8Exec.stage.grads" 0 8)
+    (with-fill-failure 1 (phase-fails! r 3 "EP8T_MOE_EP_BWD: zero padded local_dy failed"))
+    (with-fill-failure 2 (phase-fails! r 3 "EP8T_MOE_EP_BWD: zero LoRA grads failed"))
+    (c/put! (run-request r) "RtEp8Exec.stage.zero_words" 0)
+    (c/put-at! (run-request r) "RtEp8Exec.stage.grads" 0 0)
+    t)
+
+  ;; Routes tokens on world ranks. It must fail, with the slots that it allocated in tmp, which are freed here. Gives its texts.
+  (def- route-fails ((r Run) (numbers (list int)) (world i64)) -> (list str) !ffi
+    (let* ((tmp (k/zbuf 32)) (code (c/get (run-request r) "RtEp8Exec.code")) (msg (c/get (run-request r) "RtEp8Exec.msg")))
+      (k/fill-byte! code 165 64)
+      (k/fill-byte! msg 165 256)
+      (k/chk! "routing fails"
+        (not (rt/rt_ep8t_fwd_route_and_plan (run-request r) (words numbers) world 0 0.1 (run-sizes r) (dev "60000")
+                                            (dev "61000") (dev "62000") tmp)))
+      (k/times (i 0 4) (if (= (word tmp i) 0) nil (free-handle! (run-st r) (word tmp i))))
+      (list (text code) (text msg))))
+  (def- free-handle! ((st int) (h int)) -> i64 !ffi (rt/rt_free_slot_idx st (rt/rt_handle_slot h)) 0)
+
+  ;; Failed uploads of the counts, with and without an output for them, and a sequence number at its limit.
+  (def- check-routing! ((r Run)) -> bool !ffi
+    (c/put! (run-sizes r) "RtEp8MoePlan.e_local" 4)
+    (with-upload-failure 1
+      (x/want! ((nth 1 (route-fails r '(-1 1 0 0 8 128 128 4 2 0 1) 1)) "EP8T_MOE_EP_FWD: gcnt_out upload failed"))
+      (c/put-at! (run-request r) "RtEp8Exec.slot" 23 0)
+      (x/want! ((nth 1 (route-fails r '(-1 1 0 0 8 128 128 4 2 0 1) 1)) "EP8T_MOE_EP_FWD: aux counts upload failed")))
+    (let ((e (route-fails r (list 0 (k/imax) 0 0 8 128 128 4 2 0 1) 2)))
+      (x/want! ((car e) "ERR_INVALID_ARG"))
+      (k/chk! "sequence overflow" (fx>= (string-find (cadr e) "sequence overflow" 0) 0))))
+
+  ;; The largest change of a bias must be positive. Its bits reach the kernel.
+  (def- check-bias! ((r Run)) -> bool !ffi
+    (let* ((st (run-st r)) (cell (k/dirty 8 165))
+           (new (lambda ((dt i64)) -> int (k/chk! "slot" (fx>= (k/signed32 (rt/rt_alloc_slot st dt 4 cell (k/dirty 256 165)
+                                                                                      256)) 0)) (word cell 0)))
+           (counts (new (c/enum "DT_I32"))) (bias (new (c/enum "DT_F32")))
+           (update (lambda ((most str)) -> any
+                     (car (status (lambda ((code int) (msg int)) -> any
+                                    (k/signed32 (rt/rt_ep8t_simple_k st 3 (argv (list (str counts) (str bias) "4" "0.01" most))
+                                                                     code msg 256))))))))
+      (x/want! ((update "0.0") -1) ((update "0.25") 1) ((k/low32 (param 3 4)) (x/bits32 0.25)))
+      (rt/rt_ep8t_do_cleanup st 0 0 nil)
+      (free-handle! st counts)
+      (free-handle! st bias)
+      t))
+
+  ;; Every check of the runtime. The global tables are put back.
+  (def check-ep8! () -> bool !ffi
+    (k/scope
+      (let* ((peers (k/copy! (k/buf (c/size "RtNcclP2pApi")) (g/peers) (c/size "RtNcclP2pApi")))
+             (experts (k/copy! (k/buf (c/size "RtEp8tState")) (g/experts) (c/size "RtEp8tState")))
+             (_c (g/clear!)) (st (new-session))
+             (r (make-run st (new-request st (k/buf 64) (k/buf 256)) (phase-numbers)
+                          (c/new "RtEp8MoePlan" "e_local" 2 "tk" 16 "route_gx" 2)
+                          (k/zbuf 1))))
+        (check-forward! r)
+        (check-backward! r)
+        (check-checkpoints! r)
+        (check-messages! r)
+        (check-routing! r)
+        (check-bias! r)
+        (k/copy! (g/experts) experts (c/size "RtEp8tState"))
+        (k/copy! (g/peers) peers (c/size "RtNcclP2pApi"))
+        t))))

@@ -17,7 +17,7 @@
     (list "RtState" "RtJagBmmAttnState")
     (list "CUDA_SUCCESS" "RT_JAG_BMM_NFN" "RT_JAG_DT_BF16" "RT_JAG_ATTN_SOFTMAX_FULL")
     (list "rt_cuda_jag_bmm_attn_init" "rt_cuda_jag_attn_fwd" "rt_cuda_jag_attn_bwd" "rt_cuda_jag_dense_bmm")
-    (list "RT_CUDA_JAG_BMM_ATTN_SM80_PTX" "RT_CUDA_JAG_BMM_ATTN_SM89_PTX") nil nil))
+    (list "RT_CUDA_JAG_BMM_ATTN_SM80_PTX" "RT_CUDA_JAG_BMM_ATTN_SM89_PTX") nil nil nil))
 
 ;; Compiles and executes the jagged BMM & attention host suite inside raw-tmp (canonicalized for PTX emission).
 (def- run-suite! ((cc-cmd (list str)) (alien str) (arun str)

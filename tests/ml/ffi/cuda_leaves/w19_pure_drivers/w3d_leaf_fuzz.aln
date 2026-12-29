@@ -1,0 +1,169 @@
+;;; Hostile arguments for all W3D leaves: random blocks with lengths that are negative, zero, too short or right, random
+;;; numbers, null blocks, and blocks that end at an unreadable page. No leaf may trap, read past a block or take forever. An
+;;; alarm ends a leaf that hangs.
+
+(module cuda_leaves.w19_pure_drivers.w3d_leaf_fuzz
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w51_pure_drivers.leaf_calls :only (leaves span signed))
+  (import cuda_leaves.w19_pure_drivers.w3d_host)
+  (export fuzz-leaves! fuzz-guard-pages!)
+
+  (leaves "stm_as_" (classify-verb b i) (parse-nccl-op b) (clamp-prio i i i) (parse-timeout-ms b i i) (find-free-slot b i i)
+          (is-live b b b)
+    (capture-count b b b) (cap-slot b b b) (cap-has-unjoined b i) (cap-dag-op b i i i i) (dedup-streams b b i) (plan-coll b b b)
+    (plan-ar-rmsnorm b b b) (parse-csv-u64 b i b) (plan-bucket-ar b b b) (pack-bucket-meta b b b) (plan-bucket-fsdp b b b))
+  (leaves "" (l3tp-as-classify-verb b) (ep8-as-classify-verb b i))
+  (leaves "l3tp_as_" (shape-select b b) (shape-fits b i) (shard-dims b i b) (matrix-layout i i i b) (concat-plan b i b)
+    (convert-norm-bf16 b b i i) (check-bin-hdr b b) (hf-matrix-plan b b) (fill-page-table b i i i) (fnv1a-bytes i b)
+    (fnv1a-u32s i b i)
+    (agree-meta3 i i) (wants-all-one b i) (conf-match-line b b b) (strtoll-nz b) (oneshot-policy b i i b) (parse-splits b b)
+    (plan-l3 b b b)
+    (rope-params b b) (init-plan b b b i b b) (init-err i b b) (init-decide i i) (fmt-path i b i b) (concat-matrices b i b)
+    (hf-mat-prep b b b b) (weight-mat-desc b b b i i b) (oneshot-fmt i i i i b i b) (norm-plan b i i b) (run-prep b b i i b))
+  (leaves "ep8_as_" (a2a-xfer-bytes b i i i) (buf-grow i b) (dequant-gx i i) (plan-simple b b b) (validate-moe b b b)
+          (build-plan b b b)
+    (prep-idx i b) (shard-check b b b b) (prep-validate b b b b b) (plan-ops i b b b b b b))
+  (leaves "sk_as_" (parse-f32-mode b) (prefer-inplace b) (parse-budget-ns b) (swiglu-arch-ok b) (abba-reps i i i)
+          (abba-eligible i b i i i)
+    (sort6-u32 b) (plan-argmax i i i i b) (plan-gemm b b) (plan-gemm-f32 b b) (plan-rope-qkv i i i i) (plan-swiglu b b)
+    (plan-lt-desc i i i i b) (prefill-eligible b) (cgraph-ok i i i i i) (plan-find b b b) (plan-ht-put b b i) (km-find b b b)
+    (km-ht-sync b b i) (graph-buf-find b b b) (graph-ht-sync b b i) (eager-buf-find b i i) (static-weights-check i i)
+    (abba-eval b b)
+    (tune-setup b b b b b) (km-lookup b b b b) (km-commit b b b b b) (graph-scratch-op b b b b b) (eager-scratch-op b b i i i)
+    (prefill-enter b b b b b))
+
+  (extern-c w-seed "w3d_seed" ((v i64)) -> i64)
+  (extern-c w-next "w3d_next" () -> u64)
+  (extern-c w-pick "w3d_pick" () -> i64)
+  (extern-c w-fill "w3d_fill" ((p c-ptr) (n i64)) -> i64)
+  (extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+  (extern-c c-memalign "posix_memalign" ((out c-ptr) (align u64) (n u64)) -> i32)
+  (extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+
+  ;; All results of one round, mixed into one word.
+  (def- mixed ((xs (list int)) (acc int)) -> int
+    (if (null xs) acc (mixed (cdr xs) (u64-xor (u64* acc 1099511628211) (u64 (car xs))))))
+
+  ;; ---- Random arguments ----
+
+  ;; Lengths of blocks, which all have 2048 random bytes and as many more.
+  (def- lengths () -> (list int) (list -1 (k/imin) 0 1 7 24 40 48 56 64 72 96 256 512 2048))
+
+  ;; Leaves of the streams.
+  (def- fuzz-streams ((b any) (o any) (w any) (a int) (c int) (d int)) -> int !ffi
+    (mixed (list (classify-verb b a) (parse-nccl-op b) (clamp-prio a c d) (parse-timeout-ms b a c) (find-free-slot b a c)
+                 (is-live b o w)
+                 (capture-count b o w) (cap-slot b o w) (cap-has-unjoined b a) (cap-dag-op b a c d (w-pick)) (dedup-streams b o a)
+                 (plan-coll b o w) (plan-ar-rmsnorm b o w) (parse-csv-u64 b a o) (plan-bucket-ar b o w) (pack-bucket-meta b o w)
+                 (plan-bucket-fsdp b o w))
+           0))
+  ;; Leaves of Llama-3.
+  (def- fuzz-llama ((b any) (o any) (w any) (a int) (c int) (d int)) -> int !ffi
+    (mixed (list (l3tp-as-classify-verb b) (shape-select b o) (shape-fits b a) (shard-dims b a o) (matrix-layout a c d o)
+                 (concat-plan b a o)
+                 (convert-norm-bf16 b o a c) (check-bin-hdr b o) (hf-matrix-plan b o) (fill-page-table o a c d) (fnv1a-bytes a b)
+                 (fnv1a-u32s a b c) (agree-meta3 a c) (wants-all-one b a) (conf-match-line b o w) (strtoll-nz b)
+                 (oneshot-policy b a c o)
+                 (parse-splits b o) (plan-l3 b o w) (rope-params b o) (init-plan b o w a o w) (init-err a o w) (init-decide a c)
+                 (fmt-path a b c o) (concat-matrices b a o) (hf-mat-prep b o w o) (weight-mat-desc b o w a c o)
+                 (oneshot-fmt a c d (w-pick) b a o) (norm-plan b a c o) (run-prep b o a c w))
+           0))
+  ;; Leaves of expert parallelism. Some rounds give a block the size that a leaf needs, or a null one. big and ops are blocks
+  ;; of 53800 and 4608 bytes.
+  (def- fuzz-experts ((round i64) (b any) (o any) (w any) (ops int) (a int) (c int) (d int)) -> int !ffi
+    (let* ((every (lambda ((n i64)) -> bool (fx= (fxand round (fx- n 1)) 0))) (big (car w)) (n (cdr w))
+           (or-null (lambda ((n i64) (x any)) -> any (if (fx= (fxand round (fx- n 1)) 0) (cons 0 (cdr x)) x))))
+      (mixed (list (ep8-as-classify-verb b a) (a2a-xfer-bytes b a c d) (buf-grow a o) (dequant-gx a c) (plan-simple b o w)
+                   (validate-moe b o w)
+                   (build-plan b o (cons big (if (every 8) 53600 n))) (prep-idx a (or-null 16 o))
+                   (shard-check (or-null 32 b) o w o)
+                   (prep-validate b o (or-null 16 w) b o)
+                   (plan-ops (k/low8 (fxand (k/low32 a) 7)) (cons big (if (every 8) 53800 n)) b o b o
+                             (cons (if (every 16) 0 ops) (if (every 4) 4608 n))))
+             0)))
+  ;; Leaves of the skinny products.
+  (def- fuzz-skinny ((b any) (o any) (w any) (a int) (c int) (d int)) -> int !ffi
+    (mixed (list (parse-f32-mode b) (prefer-inplace b) (parse-budget-ns b) (swiglu-arch-ok b) (abba-reps a c d)
+                 (abba-eligible a b c d (w-pick))
+                 (sort6-u32 b) (plan-argmax a c d (w-pick) o) (plan-gemm b o) (plan-gemm-f32 b o) (plan-rope-qkv a c d (w-pick))
+                 (plan-swiglu b o) (plan-lt-desc a c d (w-pick) o) (prefill-eligible b) (cgraph-ok a c d (w-pick) (w-pick))
+                 (plan-find b o w)
+                 (plan-ht-put b o a) (km-find b o w) (km-ht-sync b o a) (graph-buf-find b o w) (graph-ht-sync b o a)
+                 (eager-buf-find b a c)
+                 (static-weights-check a c) (abba-eval b o) (tune-setup b o w o w) (km-lookup b o w b) (km-commit b w w o b)
+                 (graph-scratch-op w w o o b) (eager-scratch-op o w a c d) (prefill-enter b w o w b))
+           0))
+
+  ;; Rounds i to n - 1, with fresh blocks and lengths in each.
+  (def- rounds ((i i64) (n i64) (b int) (o int) (w int) (ops int) (acc int)) -> int !ffi
+    (if (fx= i n) acc
+      (progn
+        (k/each (p (list b o w)) (w-fill p 2048))
+        (let* ((l1 (a-length)) (l2 (a-length)) (l3 (a-length)) (a (w-pick)) (c (w-pick)) (d (w-pick)) (sb (cons b l1))
+               (so (cons o l2)) (sw (cons w l3))
+               (r1 (fuzz-streams sb so sw a c d)) (r2 (fuzz-llama sb so sw a c d)) (r3 (fuzz-experts i sb so sw ops a c d))
+               (r4 (fuzz-skinny sb so sw a c d)))
+          (rounds (fx+ i 1) n b o w ops (mixed (list r1 r2 r3 r4) acc))))))
+  (def- a-length () -> int !ffi (nth (k/low32 (mod (w-next) 15)) (lengths)))
+
+  ;; 256 rounds from a fixed seed, which must end within seconds. Returns one word that depends on every result.
+  (def fuzz-leaves! ((seconds i64)) -> int !ffi
+    (w-seed 17274346118976034)
+    (c-alarm seconds)
+    (let ((r (k/scope (rounds 0 256 (k/zbuf 4096) (k/zbuf 4096) (k/zbuf 53800) (k/zbuf 4608) 0))))
+      (c-alarm 0)
+      r))
+
+  ;; ---- Null blocks and unreadable pages ----
+
+  ;; Every Llama-3 leaf with null blocks of length n and the number e, and those that format text also with an output of 64 bytes.
+  (def- fuzz-null ((i i64) (n int) (e int)) -> int !ffi
+    (let ((z (cons 0 n)) (out (k/zbuf 64)) (kind (fxmod i 4)))
+      (mixed (list (l3tp-as-classify-verb z) (shape-select z z) (shape-fits z e) (shard-dims z e z) (matrix-layout e e e z)
+                   (concat-plan z e z)
+                   (concat-matrices z e z) (convert-norm-bf16 z z e kind) (check-bin-hdr z z) (hf-matrix-plan z z)
+                   (hf-mat-prep z z z z)
+                   (fill-page-table z e e e) (fnv1a-bytes e z) (fnv1a-u32s e z e) (agree-meta3 e n) (wants-all-one z e)
+                   (conf-match-line z z z)
+                   (strtoll-nz z) (oneshot-policy z e e z) (oneshot-policy z e e out) (oneshot-fmt kind e e e z e z)
+                   (oneshot-fmt 2 e e e z 0 out) (parse-splits z z) (parse-splits z out) (plan-l3 z z z) (rope-params z z)
+                   (init-plan z z z e z z) (init-err (fx- -1 kind) z z) (init-err (fx- -1 kind) out z) (init-decide e n)
+                   (fmt-path kind z e z) (fmt-path kind z e out) (weight-mat-desc z z z e e z) (norm-plan z e e z)
+                   (run-prep z z e e z))
+             0)))
+
+  ;; Leaves whose input is the last n bytes in front of the unreadable page at end. A text that claims to be nearly 2^63 bytes
+  ;; long does not fit a path, and is cut to the end of a reason.
+  (def- fuzz-guarded! ((end int) (n i64)) -> int !ffi
+    (let* ((p (- end n)) (g (cons p n)) (out (k/zbuf 64)) (long (cons p 9223372036854775802)))
+      (k/times (kind 0 4) (k/chk! "no path from an endless text" (= (fmt-path kind long 0 out) -1)))
+      (if (fx>= n 64)
+        (k/chk! "a reason from an endless text ends" (and (= (oneshot-fmt 2 1048576 8 1 long 0 out) 2)
+                                                          (fx= (ffi-read-u8 out 63) 0)))
+        nil)
+      (mixed (list (l3tp-as-classify-verb g) (shape-select g out) (shape-fits g 4) (shard-dims g 4 out) (concat-matrices g 2 out)
+                   (convert-norm-bf16 g out n 1) (check-bin-hdr g out) (hf-mat-prep g g out out) (fnv1a-bytes 0 g)
+                   (fnv1a-u32s 0 g (fx/ n 4))
+                   (wants-all-one g (fx/ n 8)) (conf-match-line g g out) (strtoll-nz g) (oneshot-policy g 4 0 out)
+                   (parse-splits g out)
+                   (plan-l3 g g out) (rope-params g out) (init-plan g g g 6 out out) (norm-plan g 0 0 out) (run-prep g g 1 1 out)
+                   (weight-mat-desc g g g 0 0 out))
+             0)))
+
+  ;; Both of them. A page of slashes comes before the unreadable one. 65536 is a multiple of the page size of every host.
+  (def fuzz-guard-pages! ((seconds i64)) -> bool !ffi
+    (c-alarm seconds)
+    (k/each (r (list (cons 0 (cons -4 -4)) (cons 1 (cons -1 -1)) (cons 2 (cons 0 0)) (cons 3 (cons 1 1))
+                     (cons 4 (cons 9223372036854775802 2147483647))))
+      (k/scope (fuzz-null (car r) (cadr r) (cddr r))))
+    (k/scope
+      (let* ((cell (k/zbuf 8)) (_m (k/chk! "two pages" (fx= (c-memalign cell 65536 131072) 0))) (p (ffi-read-u64 cell 0))
+             (end (+ p 65536))
+             (protect! (lambda ((bits i64)) -> bool (k/chk! "protection of a page" (fx= (c-mprotect end 65536 bits) 0)))))
+        (k/fill-byte! p 47 65536)
+        (protect! 0)
+        (k/each (n '(0 1 7 16 40 64 512)) (k/scope (fuzz-guarded! end n)))
+        (protect! 3)
+        (k/take-back! p)))
+    (c-alarm 0)
+    t))

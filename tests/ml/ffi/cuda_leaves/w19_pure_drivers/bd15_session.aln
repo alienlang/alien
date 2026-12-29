@@ -1,0 +1,204 @@
+;;; The fake CUDA driver of the BD15 tests, which records launches and copies, the zeroed RtState of the VLM and MLA verb
+;;; tests, and requests to it. A launch is recorded with its grid, block, shared memory and every parameter, read with the
+;;; width that the kernel declares.
+
+(module cuda_leaves.w19_pure_drivers.bd15_session
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_graph_drivers.runtime_calls :only (argv))
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w19_pure_drivers.cells)
+  (import w50_c :as rt)
+  (export open-session! close-session! open-log! on-launch launched! stream vlm-kernel d80-kernel mla-kernel combine
+          attention-kernel
+          product-kernel launch tensors! tensor! accepts! ignores! refuses! runs!
+          graph capture! captured! copied reductions)
+
+  ;; ---- Kernels ----
+
+  ;; Parameters of each kernel: p for a 64-bit word and u for a 32-bit one.
+  (def- vlm-widths () -> (list str)
+    '("ppuuuuu" "ppuuuuuu" "ppppppuuuu" "ppuuuu" "pppppuuuuu" "pppuuuu" "ppppppuuu" "pppu" "pppppppppppuuuuuuu"))
+  (def- d80-widths () -> (list str) '("pppppuuuuuupu" "pppppuuuupu"))
+  (def- mla-widths () -> (list str)
+    '("pppppppppuuuu" "pppppppppppuuuuuuuu" "pppppppppppuuuuuuuu" "pupuupp" "pppppppuuuuuu" "ppppppuuuuu" "pppppppuuuuu" "pppuu"
+      "ppuuu"
+      "pppppppppppuuuuuuuu"))
+  ;; Handles of the kernels: number i of the VLM and MLA modules, the D80 attention for blocks of 64 and 128, and the kernel that
+  ;; combines split attention.
+  (def vlm-kernel ((i i64)) -> int !ffi (tagged (fx+ 8192 i)))
+  (def d80-kernel ((i i64)) -> int !ffi (tagged (fx+ 8448 i)))
+  (def mla-kernel ((i i64)) -> int !ffi (tagged (fx+ 12288 i)))
+  (def combine () -> int !ffi (tagged (fx+ 16384 (c/enum "RT_DS_FN_COMBINE"))))
+  ;; Kernels of the WGMMA state: jagged attention by types and channels, and grouped products by types.
+  (def attention-kernel ((types i64) (channels i64)) -> int !ffi (tagged (fx+ 20480 (fx+ (fx* 4 types) channels))))
+  (def product-kernel ((types i64)) -> int !ffi (tagged (fx+ 20736 types)))
+  (def- widths ((f int)) -> str !ffi
+    (let ((n (small (- f (ref tag)))))
+      (cond ((fx>= n 20736) "ppppppppppuuuu") ((fx>= n 20480) "ppppppppppppuuu") ((= f (combine)) "pppuu")
+            ((fx>= n 12288) (nth (fx- n 12288) (mla-widths))) ((fx>= n 8448) (nth (fx- n 8448) (d80-widths)))
+            (t (nth (fx- n 8192) (vlm-widths))))))
+
+  ;; ---- Driver functions ----
+
+  ;; Words of a launch record: the kernel, grid, block, shared memory, number of parameters, and up to 20 of them.
+  (def- record-words () -> i64 29)
+  (def- record ((i i64)) -> int !ffi (+ (ref records) (fx* i (fx* 8 (record-words)))))
+  ;; The stream of the session.
+  (def stream () -> int !ffi (dev "57000"))
+  (def- this-stream! ((s int)) -> bool !ffi (k/hook-chk! "the session's stream" (= s (stream))))
+
+  ;; cuLaunchKernel. Launch number fail-at fails.
+  (def on-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (s int) (params int)
+                  (_extra int)) -> i64 !ffi
+    (callback
+      (this-stream! s)
+      (if (= (ref launches) (ref fail-at)) 700
+        (let* ((r (record (count! launches))) (ws (widths f)) (n (len ws)))
+          (k/hook-chk! "room for a launch" (<= (ref launches) 16))
+          (put-words! r (list f gx gy gz bx by bz shared n) 0)
+          (k/times (i 0 n)
+            (let ((p (ffi-read-u64 params (fx* 8 i))))
+              (k/w! r (fx+ 9 i) (if (fx= (byte ws i) 112) (ffi-read-u64 p 0) (ffi-read-u32 p 0)))))
+          0))))
+  (def- put-words! ((p int) (vs (list int)) (i i64)) -> bool !ffi
+    (or (null vs) (progn (k/w! p i (car vs)) (put-words! p (cdr vs) (fx+ i 1)))))
+  ;; Launch i as a list, without the number of its parameters.
+  (def- launch-at ((i i64)) -> (list int) !ffi
+    (let ((r (record i))) (append (k/listing (lambda ((j i64)) -> any (ffi-read-u64 r (fx* 8 j))) 8)
+                                  (k/listing (lambda ((j i64)) -> any (ffi-read-u64 r (fx* 8 (fx+ 9 j))))
+                                             (small (ffi-read-u64 r 64))))))
+  ;; Checks the launches since the last call or open-log!. Each is a kernel, grid and block, shared memory and parameters.
+  (def launched! ((what str) (want (list any))) -> bool !ffi
+    (let ((n (small (ref launches))))
+      (set! launches 0)
+      (x/same! (cat "launches of " what) (k/listing (lambda ((i i64)) -> any (launch-at i)) n) want)))
+  (def launch ((f int) (grid (list int)) (shared int) (params (list int))) -> (list int)
+    (append (list f) grid (list shared) params))
+
+  ;; cuMemcpyHtoDAsync_v2. The first two copies are kept: destination, size, and up to 8192 bytes.
+  (def- on-upload ((to int) (from int) (n int) (s int)) -> i64 !ffi (callback
+    (this-stream! s)
+    (if (= (ref copy-fails) 1) 700
+      (let ((row (+ (ref copy-rows) (fx* 8208 (count! copies)))))
+        (k/hook-chk! "room for a copy" (and (<= (ref copies) 2) (<= n 8192)))
+        (put-words! row (list to n) 0)
+        (k/copy! (+ row 16) from (small n))
+        0))))
+  ;; Address of the bytes of copy i, which must have had this destination and size.
+  (def copied ((i i64) (to int) (n i64)) -> int !ffi
+    (let ((row (+ (ref copy-rows) (fx* 8208 i)))) (x/want! ((ffi-read-u64 row 0) to) ((ffi-read-u64 row 8) n)) (+ row 16)))
+  ;; cuMemcpyDtoDAsync_v2 and cuStreamSynchronize.
+  (def- on-move ((to int) (from int) (n int) (s int)) -> i64 !ffi (callback
+    (this-stream! s)
+    (if (= (ref move-fails) 1) 700 (progn (count! moves) (set! move-to to move-from from move-bytes n) 0))))
+  (def- on-sync ((s int)) -> i64 !ffi (callback (this-stream! s) 0))
+
+  ;; What the runtime calls instead of rt_dist_graph_capture_allreduce_ptr. It keeps the group, sequence number, buffers,
+  ;; length and type.
+  (def- on-reduce ((_st int) (pg i64) (seq int) (_flags i64) (from int) (to int) (n int) (dt i64) (_code int) (_msg int)
+                   (_size int)) -> bool !ffi (callback
+    (let ((i (count! n-reductions)))
+      (k/hook-chk! "room for a reduction" (fx< i 8))
+      (put-words! (+ (ref reduction-rows) (fx* 48 i)) (list pg seq from to n dt) 0)
+      t)))
+  (export-c "bd15_on_reduce" on-reduce
+    ((st c-ptr) (pg i32) (seq i64) (flags i32) (from u64) (to u64) (n i64) (dt i32) (code c-ptr) (msg c-ptr) (size u64)) -> bool)
+  ;; The reductions since the last call.
+  (def reductions () -> (list any) !ffi
+    (let ((n (small (ref n-reductions))))
+      (set! n-reductions 0)
+      (k/listing (lambda ((i i64)) -> any
+                   (k/listing (lambda ((j i64)) -> any (ffi-read-u64 (ref reduction-rows) (fx* 8 (fx+ (fx* 6 i) j)))) 6)) n)))
+
+  ;; ---- Session ----
+
+  ;; Starts to record launches, in the current scope.
+  (def open-log! () -> int !ffi (set! records (k/zbuf (fx* 16 (fx* 8 (record-words)))) launches 0 fail-at (never)))
+  ;; A session with all modules loaded, in the current scope. The runtime allocates its MLA state.
+  (def open-session! () -> int !ffi
+    (open-log!)
+    (set! copy-rows (k/zbuf 16416) reduction-rows (k/zbuf 384) copies 0 copy-fails 0 moves 0 move-fails 0 n-reductions 0)
+    (let* ((st (c/new "RtState" "is_cuda" 1 "cu.loaded" 1 "cu.stream" (stream) "cu.vlm_mod" (dev "1111")
+                      "cu.q3_mod" (dev "1112") "cu.l3_mod" (dev "1113") "cu.w4t_mod" (dev "1114")
+                      "cu.vlm_flash_d80_fn" (d80-kernel 0) "cu.vlm_flash_d80_bm128_fn" (d80-kernel 1)))
+           (mx (rt/rt_mx_state st t)) (ds (c/new "RtDsState" "mod" (dev "4444"))))
+      (k/copy! (c/at st "RtState.sm_arch") (k/cstr "sm_90") 6)
+      (c/hooks! st "RtState" "cu.cuLaunchKernel" on-launch "cu.cuMemcpyHtoDAsync_v2" on-upload
+                "cu.cuMemcpyDtoDAsync_v2" on-move "cu.cuStreamSynchronize" on-sync)
+      (k/chk! "MLA state" (not (= mx 0)))
+      (c/fill! mx "RtMlaState" "mod" (dev "3333") "tc_ok" 1)
+      (c/put! st "RtState.ds_state" ds)
+      (k/times (i 0 (c/enum "RT_VLM_FN_COUNT")) (c/put-at! st "RtState.cu.vlm_fn" i (vlm-kernel i)))
+      (k/times (i 0 (c/enum "RT_MX_FN_COUNT")) (c/put-at! mx "RtMlaState.fn" i (mla-kernel i)))
+      (k/times (i 0 (c/enum "RT_DS_FN_COUNT")) (c/put-at! ds "RtDsState.fn" i (tagged (fx+ 16384 i))))
+      st))
+  ;; Frees what the runtime allocated.
+  (def close-session! ((st int)) -> i64 !ffi
+    (k/each (i '(0 1)) (k/take-back! (c/get (graph st i) "RtCudaGraph.flash_handles")))
+    (k/take-back! (c/get st "RtState.mx_state")))
+
+  ;; Puts numel elements of a type at device address p into slot i. Returns the handle, of generation 1.
+  (def tensor! ((st int) (i i64) (dt i64) (numel i64) (p int)) -> int !ffi
+    (let ((slot (k/fill-byte! (c/at st "RtState.slots" i) 0 (c/size "RtSlot"))) (n (* numel (rt/rt_dtype_size dt))))
+      (c/fill! slot "RtSlot" "in_use" 1 "is_cuda" 1 "dtype" dt "numel" numel "dev_ptr" p "nbytes" n "alloc_bytes" n "gen" 1)
+      (rt/rt_make_handle i 1)))
+  ;; (tensors! st i ("DT_F32" numel "10000") ...): the handles of new tensors in slots i on.
+  (defmacro tensors! (st i &rest rows) (cons 'list (tensor-forms st i rows)))
+  (def- tensor-forms ((st any) (i i64) (rows (list any))) -> (list any)
+    (if (null rows) nil
+      (let ((r (car rows)))
+        (cons `(tensor! ,st ,i (c/enum ,(car r)) ,(nth 1 r) (dev ,(nth 2 r))) (tensor-forms st (fx+ i 1) (cdr rows))))))
+
+  ;; ---- Requests ----
+
+  ;; Sends a request. Gives the status, error code, message and reply. The three buffers are full of 0xa5 before.
+  (def- ask ((st int) (verb str) (args (list any))) -> (list any) !ffi
+    (k/scope
+      (let* ((words (append (list "0" "0" verb) (words-of args))) (toks (argv words)) (n (len words)) (pay (k/dirty 64 165))
+             (code (k/dirty 64 165)) (msg (k/dirty 256 165))
+             (rc (if (s/starts-with verb "MLA") (rt/rt_cuda_mla_try_dispatch st (k/cstr verb) toks n pay 64 code msg 256)
+                     (rt/rt_cuda_vlm_try_dispatch st (k/cstr verb) toks n pay 64 code msg 256))))
+        (list (k/signed32 rc) (text code) (text msg) (text pay)))))
+  (def- words-of ((xs (list any))) -> (list str) (if (null xs) nil (cons (str (car xs)) (words-of (cdr xs)))))
+
+  ;; Checks that a request succeeds with this reply and no error.
+  (def accepts! ((st int) (verb str) (args (list any)) (reply str)) -> bool !ffi
+    (x/same! verb (ask st verb args) (list 1 (untouched) (untouched) reply)))
+  ;; Checks that both dispatchers leave a verb to others.
+  (def ignores! ((st int) (verb str)) -> bool !ffi
+    (k/scope
+      (let* ((toks (argv (list "0" "0" verb))) (out (k/dirty 256 165)))
+        (x/want! ((rt/rt_cuda_vlm_try_dispatch st (k/cstr verb) toks 3 out 64 out out 256) 0)
+                 ((rt/rt_cuda_mla_try_dispatch st (k/cstr verb) toks 3 out 64 out out 256) 0))
+        (k/chk! "an ignored verb writes nothing" (k/filled? out 165 0 256)))))
+  ;; Checks that a request fails with code and a message that contains part.
+  (def refuses! ((st int) (verb str) (args (list any)) (code str) (part str)) -> bool !ffi
+    (let ((r (ask st verb args)))
+      (x/same! (cat verb " " (str args) " refused, " (nth 2 r)) (list (car r) (nth 1 r) (nth 3 r)) (list -1 code ""))
+      (k/chk! (cat verb " says " (nth 2 r) ", not " part) (s/contains (nth 2 r) part))))
+
+  ;; Checks that a request succeeds and makes exactly these launches.
+  (def runs! ((st int) (verb str) (args (list any)) (want (list any))) -> bool !ffi
+    (set! launches 0)
+    (accepts! st verb args "")
+    (launched! (cat verb " " (str args)) want))
+
+  ;; ---- Captures ----
+
+  ;; Graph i of the session.
+  (def graph ((st int) (i i64)) -> int (c/at st "RtState.cgraphs" i))
+  ;; Starts to capture graph 1, which holds no handles yet, or ends that.
+  (def capture! ((st int) (on i64)) -> int !ffi
+    (c/fill! st "RtState" "cu.is_capturing" on "cu.capturing_gid" on)
+    (if (fx= on 1) (c/fill! (graph st 1) "RtCudaGraph" "in_use" 1 "failed_capture" 0 "n_flash_handles" 0 "flash_sorted_n" 0) st))
+  ;; Checks that graph 1 holds exactly the handles hs, in any order, and starts again with none.
+  (def captured! ((st int) (hs (list int))) -> bool !ffi
+    (let* ((g (graph st 1)) (n (small (c/get g "RtCudaGraph.n_flash_handles"))) (at (c/get g "RtCudaGraph.flash_handles"))
+           (held (k/listing (lambda ((i i64)) -> any (ffi-read-u64 at (fx* 8 i))) n)))
+      (x/same! "handles of the graph" n (len hs))
+      (k/each (h hs) (k/chk! (cat "the graph holds " (str h)) (not (null (member h held)))))
+      (x/same! "failed capture" (c/get g "RtCudaGraph.failed_capture") 0)
+      (c/fill! g "RtCudaGraph" "n_flash_handles" 0 "flash_sorted_n" 0)
+      t)))

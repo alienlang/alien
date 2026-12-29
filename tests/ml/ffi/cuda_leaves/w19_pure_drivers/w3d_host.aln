@@ -1,0 +1,79 @@
+;;; What the W3D host drivers share: slices of C structs for the leaves, 64-bit argument blocks, runtime calls that explain a
+;;; refusal, and the environment.
+
+(module cuda_leaves.w19_pure_drivers.w3d_host
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_graph_drivers.runtime_calls :only (argv))
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w19_pure_drivers.cells)
+  (import w50_c :as rt)
+  (export part whole none words unset put-words! word words? status refused! env! llama llama-ok! llama-fails! llama-call
+          call-ok! call-fails!)
+
+  (extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+  (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+
+  ;; (part p "Type.member") and (whole p "Type"): the bytes of a member or of all of the struct at p, as a leaf takes them.
+  ;; none is a null slice.
+  (defmacro part (p path) `(cons (c/at ,p ,path) (c/size ,path)))
+  (defmacro whole (p type) `(cons ,p (c/size ,type)))
+  (def none () -> (pair int int) (cons 0 0))
+
+  ;; A block of 64-bit words, signed or not, and one of n words that are all 0xa5 bytes, for results. (put-words! p (list i v
+  ;; ...)) stores v in word i, and word reads one unsigned.
+  (def words ((vs (list any))) -> int !ffi (k/i64s vs))
+  (def unset ((n i64)) -> int !ffi (k/dirty (fx* 8 n) 165))
+  (def put-words! ((p int) (xs (list any))) -> int !ffi
+    (if (null xs) p (progn (k/w! p (small (car xs)) (cadr xs)) (put-words! p (cddr xs)))))
+  (def word ((p int) (i i64)) -> int !ffi (ffi-read-u64 p (fx* 8 i)))
+  ;; Checks the words at the even places of xs against the values behind them.
+  (def words? ((what str) (p int) (xs (list any))) -> bool !ffi
+    (or (null xs)
+        (progn (x/same! (cat what ", word " (str (car xs))) (k/w p (small (car xs))) (cadr xs)) (words? what p (cddr xs)))))
+
+  ;; Calls f with buffers for an error code of 64 bytes and a message of 256, both full of 0xa5. Gives what f returned and
+  ;; both texts.
+  (def status ((f (fn (int int) any !ffi))) -> (list any) !ffi
+    (k/scope (let* ((code (k/dirty 64 165)) (msg (k/dirty 256 165)) (r (f code msg))) (list r (text code) (text msg)))))
+  ;; Checks that f returns false, with this error code and a message that contains part.
+  (def refused! ((what str) (code str) (part str) (f (fn (int int) any !ffi))) -> bool !ffi
+    (let ((r (status f)))
+      (x/same! (cat what ", " (nth 2 r)) (list (car r) (nth 1 r)) (list nil code))
+      (k/chk! (cat what " says " (nth 2 r) ", not " part) (s/contains (nth 2 r) part))))
+
+  ;; Sets an environment variable, or removes it when value is nil.
+  (def env! ((name str) (value (? str))) -> bool !ffi
+    (k/chk! (cat "environment variable " name)
+      (fx= (if (null value) (c-unsetenv name) (c-setenv name (str value) 1)) 0)))
+
+  ;; ---- Llama-3 requests ----
+
+  ;; Sends a request to the Llama-3 dispatcher. Gives the status, reply, error code and message.
+  (def llama ((st int) (verb str) (args (list str))) -> (list any) !ffi
+    (k/scope
+      (let* ((reply (k/dirty 256 165)) (toks (append (list "1" "0" verb) args))
+             (r (status (lambda ((code int) (msg int)) -> any
+                          (k/signed32 (rt/rt_llama3_try_dispatch st (k/cstr verb) (argv toks) (len toks) reply 256 code msg
+                                                                 256))))))
+        (list (car r) (text reply) (nth 1 r) (nth 2 r)))))
+  ;; Checks that a request succeeds and gives its reply.
+  (def llama-ok! ((st int) (verb str) (args (list str))) -> str !ffi
+    (let ((r (llama st verb args))) (x/same! (cat verb " " (str args)) (list (car r) (nth 2 r) (nth 3 r))
+                                             (list 1 (untouched) (untouched))) (nth 1 r)))
+  ;; Checks that it fails with this code and a message that contains part.
+  (def llama-fails! ((st int) (verb str) (args (list str)) (code str) (part str)) -> bool !ffi
+    (let ((r (llama st verb args)))
+      (x/same! (cat verb " " (str args) " refused, " (nth 3 r)) (list (car r) (nth 2 r)) (list -1 code))
+      (k/chk! (cat verb " says " (nth 3 r) ", not " part) (s/contains (nth 3 r) part))))
+
+  ;; Calls f with the call record that the functions of the model take by value. Gives its result and both texts.
+  (def llama-call ((st int) (f (fn (int) any !ffi))) -> (list any) !ffi
+    (status (lambda ((code int) (msg int)) -> any (f (c/new "RtLlama3Call" "st" st "code" code "message" msg "capacity" 256)))))
+  (def call-ok! ((what str) (st int) (f (fn (int) any !ffi))) -> bool !ffi
+    (x/same! what (llama-call st f) (list t (untouched) (untouched))))
+  (def call-fails! ((what str) (st int) (code str) (part str) (f (fn (int) any !ffi))) -> bool !ffi
+    (let ((r (llama-call st f)))
+      (x/same! (cat what ", " (nth 2 r)) (list (car r) (nth 1 r)) (list nil code))
+      (k/chk! (cat what " says " (nth 2 r) ", not " part) (s/contains (nth 2 r) part)))))

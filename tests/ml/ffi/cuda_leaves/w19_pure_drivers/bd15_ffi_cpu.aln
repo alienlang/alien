@@ -1,0 +1,145 @@
+;;; The C API of ext/ml/rt_ffi_sm90a_wgmma.h and rt_ffi_fp8_lt.h on a CPU session: results against known sums, and what it
+;;; refuses.
+
+(module cuda_leaves.w19_pure_drivers.bd15_ffi_cpu
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w19_pure_drivers.cells)
+  (import w50_c :as rt)
+  (export open-api! close-api! ok! fails! check-cpu-api!)
+
+  ;; ---- Calls of the API ----
+
+  ;; Starts a session of the library on the CPU with one thread, and ends it.
+  (def open-api! () -> int !ffi
+    (let ((h (k/scope (rt/alien_ml_ffi_create (k/cstr "cpu") 1)))) (k/chk! "session" (not (= h 0))) h))
+  (def close-api! ((h int)) -> bool !ffi (ok! "destroy" (rt/alien_ml_ffi_destroy h)))
+  ;; Checks that a call succeeded.
+  (def ok! ((what str) (rc int)) -> bool !ffi (x/same! what (k/signed32 rc) (c/enum "RT_FFI_OK")))
+  ;; Checks that a call failed with status want and a message that contains part.
+  (def fails! ((what str) (rc int) (want i64) (part str)) -> bool !ffi
+    (let ((msg (k/cstr-at (rt/alien_ml_ffi_last_error) 512)))
+      (x/same! (cat what ", " msg) (k/signed32 rc) want)
+      (k/chk! (cat what " says " msg ", not " part) (s/contains msg part))))
+
+  ;; Handle of a new tensor with n elements of a type and the contents of block p.
+  (def- upload! ((h int) (dt i64) (p int) (n i64)) -> int !ffi
+    (let ((cell (k/dirty 8 165)))
+      (ok! "upload" (rt/alien_ml_ffi_upload h dt p n cell))
+      (k/chk! "upload gives a handle" (not (or (= (ffi-read-u64 cell 0) 0) (k/filled? cell 165 0 8))))
+      (ffi-read-u64 cell 0)))
+  ;; (tensor h "RT_FFI_F32" n p) and (zeros h "RT_FFI_F32" n).
+  (defmacro tensor (h dt n p) `(upload! ,h (c/enum ,dt) ,p ,n))
+  (defmacro zeros (h dt n) `(upload! ,h (c/enum ,dt) (k/zbuf ,(* n 8)) ,n))
+  ;; Its n bytes, in a block that was full of 0xa5.
+  (def- download! ((h int) (t int) (n i64)) -> int !ffi
+    (let ((p (k/dirty n 165)) (size (k/dirty 8 165)))
+      (ok! "download" (rt/alien_ml_ffi_download h t p n size))
+      (x/same! "downloaded bytes" (ffi-read-u64 size 0) n)
+      p))
+  (def- float ((p int) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* 4 i)))
+
+  ;; A block of n 16-bit numbers, f of each index.
+  (def- halves ((n i64) (f (fn (i64) i64 !ffi))) -> int !ffi
+    (let ((p (k/buf (fx* 2 n)))) (k/times (i 0 n) (ffi-write-u16 p (fx* 2 i) (f i))) p))
+  ;; n BF16 ones, and n bytes that are ones in E4M3.
+  (def- ones ((n i64)) -> int !ffi (halves n (lambda ((_i i64)) -> i64 (hex "3f80"))))
+  (def- small-ones ((n i64)) -> int !ffi (k/dirty n (hex "38")))
+
+  ;; ---- WGMMA ----
+
+  ;; Both queries see the same two keys, whose values are ones. The HSTU mode has no log-sum-exp. An unknown mode and an
+  ;; output that is also the input are refused.
+  (def- check-attention! ((h int)) -> bool !ffi
+    (let* ((spans (k/i32s '(0 2))) (q (tensor h "RT_FFI_BF16" 256 (ones 256))) (out (zeros h "RT_FFI_BF16" 256))
+           (d (c/new "RtFfiWgmmaJaggedAttnDesc" "head_dim" 64 "H" 2 "H_kv" 2 "B" 1 "total_q" 2 "total_k" 2 "max_q" 2
+                     "eff_scale" 0.125 "out_scale" 1.0 "q_h" q "k_h" (tensor h "RT_FFI_BF16" 256 (ones 256))
+                     "v_h" (tensor h "RT_FFI_BF16" 256 (ones 256)) "cu_q_h" (tensor h "RT_FFI_I32" 2 spans)
+                     "cu_k_h" (tensor h "RT_FFI_I32" 2 spans) "out_h" out "lse_h" (zeros h "RT_FFI_F32" 4)))
+           (run (lambda () -> int (rt/alien_ml_ffi_wgmma_jagged_attn_fwd h d))))
+      (fails! "attention without a descriptor" (rt/alien_ml_ffi_wgmma_jagged_attn_fwd h 0) (c/enum "RT_FFI_E_INVAL") "NULL desc")
+      (ok! "attention" (run))
+      (x/same! "attention output" (ffi-read-u16 (download! h out 512) 0) (hex "3f80"))
+      (c/fill! d "RtFfiWgmmaJaggedAttnDesc" "mode" (c/enum "RT_FFI_WGMMA_ATTN_HSTU_CAUSAL") "lse_h" 0)
+      (ok! "HSTU attention" (run))
+      (c/put! d "RtFfiWgmmaJaggedAttnDesc.mode" 99)
+      (fails! "attention in mode 99" (run) (c/enum "RT_FFI_E_INVAL") "ERR_INVALID_ARG")
+      (c/fill! d "RtFfiWgmmaJaggedAttnDesc" "mode" 0 "out_h" q)
+      (fails! "attention onto its queries" (run) (c/enum "RT_FFI_E_INVAL") "overlap")))
+
+  ;; 258 ones times a row of ones and one of minus ones, after each activation. ReLU cuts the second sum to 0.
+  (def- check-product! ((h int)) -> bool !ffi
+    (let* ((out (zeros h "RT_FFI_F32" 2)) (signs (halves 516
+                                                         (lambda ((i i64)) -> i64 (if (fx< i 258) (hex "3f80") (hex "bf80")))))
+           (d (c/new "RtFfiWgmmaGroupedGemmDesc" "G" 1 "total_M" 1 "K" 258 "N" 2 "ab_scale" 1.0 "out_inv_scale" 1.0
+                     "out_h" out "x_h" (tensor h "RT_FFI_BF16" 258 (ones 258)) "w_h" (tensor h "RT_FFI_BF16" 516 signs)
+                     "offsets_h" (tensor h "RT_FFI_I32" 2 (k/i32s '(0 1)))))
+           (run! (lambda ((name str) (epilogue i64)) -> bool
+                         (c/put! d "RtFfiWgmmaGroupedGemmDesc.epilogue" epilogue)
+                         (ok! name (rt/alien_ml_ffi_wgmma_grouped_gemm h d)))))
+      (fails! "product without a descriptor" (rt/alien_ml_ffi_wgmma_grouped_gemm h 0) (c/enum "RT_FFI_E_INVAL") "NULL desc")
+      (run! "product with ReLU" (c/enum "RT_FFI_WGMMA_EP_RELU"))
+      (let ((y (download! h out 8)))
+        (k/chk! "sum of 258 ones" (x/near? (float y 0) 258.0 0.0001))
+        (k/chk! "negative sum after ReLU" (f64= (float y 1) 0.0)))
+      (run! "product with SiLU" (c/enum "RT_FFI_WGMMA_EP_SILU"))
+      (run! "product with GELU" (c/enum "RT_FFI_WGMMA_EP_GELU"))))
+
+  ;; ---- FP8 ----
+
+  ;; Ones times ones, 2 by 2, plus one and a bias of 1/2 and -1/2, onto the addend itself, after GELU. The largest results
+  ;; overall and of each row come with it. Then with a scale for each row and column, without addend or bias, after SiLU: 2 *
+  ;; 2 * 1.5 = 6 is the first sum and 2 * 0.5 * 0.5 the last.
+  (def- check-fp8! ((h int)) -> bool !ffi
+    (let* ((y (tensor h "RT_FFI_F32" 4 (k/f32s '(1.0 1.0 1.0 1.0)))) (top (zeros h "RT_FFI_F32" 1))
+           (tops (zeros h "RT_FFI_F32" 2))
+           (d (c/new "RtFfiFp8LtGemmDesc" "M" 2 "N" 2 "K" 2 "alpha" 1.0 "beta" 1.0 "a_dtype" (c/enum "RT_FFI_FP8_DT_E4M3")
+                     "b_dtype" (c/enum "RT_FFI_FP8_DT_E4M3") "d_dtype" (c/enum "RT_FFI_FP8_DT_F32")
+                     "bias_dtype" (c/enum "RT_FFI_FP8_DT_F32") "epilogue" (c/enum "RT_FFI_FP8_EPI_GELU_BIAS")
+                     "scale_mode" (c/enum "RT_FFI_FP8_SCALE_NONE") "a_h" (tensor h "RT_FFI_U8" 4 (small-ones 4))
+                     "b_h" (tensor h "RT_FFI_U8" 4 (small-ones 4)) "d_h" y "c_h" y
+                     "bias_h" (tensor h "RT_FFI_F32" 2 (k/f32s '(0.5 -0.5))) "amax_d_h" top "row_amax_d_h" tops))
+           (run (lambda () -> int (rt/alien_ml_ffi_fp8_lt_gemm_ex h d))))
+      (fails! "FP8 product without a descriptor" (rt/alien_ml_ffi_fp8_lt_gemm_ex h 0) (c/enum "RT_FFI_E_INVAL") "NULL desc")
+      (ok! "FP8 product" (run))
+      (let ((first (float (download! h y 16) 0)))
+        (k/chk! "GELU of 3.5" (and (f64< (x/single 3.4) first) (f64< first (x/single 3.6))))
+        (k/chk! "largest result" (x/near? (float (download! h top 4) 0) first 0.00001))
+        (k/chk! "largest result of row 0" (x/near? (float (download! h tops 8) 0) first 0.00001)))
+      (c/fill! d "RtFfiFp8LtGemmDesc" "scale_mode" (c/enum "RT_FFI_FP8_SCALE_ROWWISE") "beta" 0.0 "c_h" 0 "bias_h" 0
+               "epilogue" (c/enum "RT_FFI_FP8_EPI_SILU") "scale_a_h" (tensor h "RT_FFI_F32" 2 (k/f32s '(2.0 0.5)))
+               "scale_b_h" (tensor h "RT_FFI_F32" 2 (k/f32s '(1.5 0.5))))
+      (ok! "scaled FP8 product" (run))
+      (let ((p (download! h y 16)))
+        (k/chk! "SiLU of 6" (x/near? (float p 0) (x/single 5.985164) 0.001))
+        (k/chk! "SiLU of 1/2" (x/near? (float p 3) (x/single 0.311229) 0.001)))
+      (c/put! d "RtFfiFp8LtGemmDesc.a_dtype" 99)
+      (fails! "FP8 product of type 99" (run) (c/enum "RT_FFI_E_DTYPE") "ERR_DTYPE")
+      (c/fill! d "RtFfiFp8LtGemmDesc" "a_dtype" (c/enum "RT_FFI_FP8_DT_E4M3") "M" 0)
+      (fails! "FP8 product without rows" (run) (c/enum "RT_FFI_E_INVAL") "ERR_SHAPE")))
+
+  ;; An FP8 output has scales of its own, 2 for the addend and 3 for the result: (4 + 2) * 3 = 18, which is 0x59.
+  (def- check-fp8-output! ((h int)) -> bool !ffi
+    (let* ((y (zeros h "RT_FFI_U8" 6)) (e4m3 (c/enum "RT_FFI_FP8_DT_E4M3"))
+           (d (c/new "RtFfiFp8LtGemmDesc" "M" 2 "N" 3 "K" 4 "alpha" 1.0 "beta" 1.0 "a_dtype" e4m3 "b_dtype" e4m3
+                     "d_dtype" e4m3 "epilogue" (c/enum "RT_FFI_FP8_EPI_NONE") "scale_mode" (c/enum "RT_FFI_FP8_SCALE_NONE")
+                     "a_h" (tensor h "RT_FFI_U8" 8 (small-ones 8)) "b_h" (tensor h "RT_FFI_U8" 12 (small-ones 12))
+                     "c_h" (tensor h "RT_FFI_U8" 6 (small-ones 6)) "d_h" y
+                     "scale_c_h" (tensor h "RT_FFI_F32" 1 (k/f32s '(2.0)))
+                     "scale_d_h" (tensor h "RT_FFI_F32" 1 (k/f32s '(3.0))))))
+      (ok! "FP8 product with FP8 output" (rt/alien_ml_ffi_fp8_lt_gemm_ex h d))
+      (k/chk! "every FP8 result is 18" (k/filled? (download! h y 6) (hex "59") 0 6))))
+
+  ;; Every check of this file, on a session of its own.
+  (def check-cpu-api! () -> bool !ffi
+    (let ((h (open-api!)))
+      (ok! "WGMMA prepared" (rt/alien_ml_ffi_wgmma_prepare h))
+      (k/scope (check-attention! h))
+      (k/scope (check-product! h))
+      (fails! "FP8 scratch of -1 bytes" (rt/alien_ml_ffi_fp8_lt_prepare h -1) (c/enum "RT_FFI_E_INVAL") "negative scratch_bytes")
+      (ok! "FP8 prepared" (rt/alien_ml_ffi_fp8_lt_prepare h 0))
+      (k/scope (check-fp8! h))
+      (k/scope (check-fp8-output! h))
+      (close-api! h))))

@@ -1,0 +1,178 @@
+;;; The 12 VLM verbs of ext/ml/rt_cuda_vlm.h on the fake CUDA session: which kernel each one launches, with which grid and
+;;; parameters, what it keeps alive for a graph, and what it refuses.
+
+(module cuda_leaves.w19_pure_drivers.bd15_vlm
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w19_pure_drivers.cells)
+  (import cuda_leaves.w19_pure_drivers.bd15_session)
+  (export check-vlm!)
+
+  (extern-c c-sin "sin" ((x f64)) -> f64)
+
+  ;; Verbs that are not VLM ones, unknown ones, and wrong numbers of arguments.
+  (def- check-verbs! ((st int)) -> bool !ffi
+    (ignores! st "OTHER")
+    (refuses! st "VLM_UNKNOWN" nil "ERR_PARSE" "unknown VLM verb")
+    (accepts! st "VLM_PREPARE" nil "")
+    (refuses! st "VLM_PREPARE" '("x") "ERR_PARSE" "expects")
+    (refuses! st "VLM_ADD_BF16" nil "ERR_PARSE" "expects 4 arguments"))
+
+  ;; Patches of an image of 16 by 24 pixels, 2 by 2 pixels and 3 frames each, merged in fours, and the addition of positions.
+  (def- check-patches! ((st int)) -> bool !ffi
+    (runs! st "VLM_PATCHIFY_RGB_BF16" (append (tensors! st 1 ("DT_U8" 1152 "10000") ("DT_BF16" 3456 "20000")) '(16 24 2 3 4))
+      (list (launch (vlm-kernel 0) '(96 1 1 256 1 1) 0 (append (devs "10000" "20000") '(16 24 2 3 4)))))
+    (runs! st "VLM_ADD_POS_EMBED_BF16" (append (tensors! st 3 ("DT_BF16" 768 "30000") ("DT_BF16" 1024 "40000")) '(2 4 6 2 8 16))
+      (list (launch (vlm-kernel 1) '(48 1 1 256 1 1) 0 (append (devs "30000" "40000") '(2 4 6 2 8 16))))))
+
+  ;; The rotary table of a grid of 2 by 4 by 6 is computed on the host and copied: cos(0) = 1 is the first cosine, and sin(1) the
+  ;; sine 24 floats later. A graph capture and a failed copy refuse it, and the latter poisons the session.
+  (def- check-rope-table! ((st int)) -> bool !ffi
+    (let ((args (append (tensors! st 5 ("DT_F32" 384 "50000") ("DT_F32" 384 "60000")) '(2 4 6 2 16 "10000.0")))
+          (float (lambda ((p int) (i i64)) -> f64 (ffi-read-f32 p (fx* 4 i)))))
+      (set! copies 0)
+      (accepts! st "VLM_VIT_ROPE_TABLE" args "")
+      (x/want! ((ref copies) 2))
+      (k/chk! "first cosine" (x/near? (float (copied 0 (dev "50000") 1536) 0) 1.0 0.000001))
+      (k/chk! "sine of 1" (x/near? (float (copied 1 (dev "60000") 1536) 24) (x/single (c-sin 1.0)) 0.000001))
+      (capture! st 1)
+      (refuses! st "VLM_VIT_ROPE_TABLE" args "ERR_CAPTURE" "")
+      (capture! st 0)
+      (set! copy-fails 1)
+      (refuses! st "VLM_VIT_ROPE_TABLE" args "ERR_SESSION_POISONED" "")
+      (x/want! ((c/get st "RtState.poisoned") 1))
+      (c/put! st "RtState.poisoned" 0)
+      (set! copy-fails 0)
+      t))
+
+  ;; Attention inputs of the vision tower, its output without padding, and the positions of the language model.
+  (def- check-attention-inputs! ((st int)) -> bool !ffi
+    (runs! st "VLM_VIT_QKV_ROPE_PAD_BF16"
+      (append (tensors! st 7 ("DT_BF16" 192 "70000") ("DT_F32" 16 "80000") ("DT_F32" 16 "90000") ("DT_BF16" 128 "a0000")
+                          ("DT_BF16" 128 "b0000") ("DT_BF16" 128 "c0000")) '(4 2 8 16))
+      (list (launch (vlm-kernel 2) '(4 2 1 128 1 1) 0
+                    (append (devs "70000" "80000" "90000" "a0000" "b0000" "c0000") '(4 2 8 16)))))
+    (runs! st "VLM_VIT_ATTN_UNPAD_BF16" (append (tensors! st 13 ("DT_BF16" 128 "d0000") ("DT_BF16" 64 "e0000")) '(4 2 8 16))
+      (list (launch (vlm-kernel 3) '(4 2 1 128 1 1) 0 (append (devs "d0000" "e0000") '(4 2 8 16)))))
+    (runs! st "VLM_MROPE_GATHER"
+      (append (tensors! st 15 ("DT_I32" 12 "150000") ("DT_F32" 512 "160000") ("DT_F32" 512 "170000") ("DT_F32" 64 "180000")
+                          ("DT_F32" 64 "190000")) '(4 16 32 6 5))
+      (list (launch (vlm-kernel 4) '(4 1 1 128 1 1) 0
+                    (append (devs "150000" "160000" "170000" "180000" "190000") '(4 16 32 6 5)))))
+    (runs! st "VLM_SCATTER_BF16"
+      (append (tensors! st 20 ("DT_BF16" 128 "200000") ("DT_BF16" 48 "210000") ("DT_I32" 3 "220000")) '(3 8 16 1))
+      (list (launch (vlm-kernel 5) '(3 1 1 256 1 1) 0 (append (devs "200000" "210000" "220000") '(3 8 16 1)))))
+    (runs! st "VLM_ROPE_GATHER_DELTA"
+      (append (tensors! st 23 ("DT_I32" 4 "230000") ("DT_I32" 4 "240000") ("DT_F32" 512 "250000") ("DT_F32" 512 "260000")
+                          ("DT_F32" 64 "270000") ("DT_F32" 64 "280000")) '(4 16 32))
+      (list (launch (vlm-kernel 6) '(4 1 1 128 1 1) 0
+                    (append (devs "230000" "240000" "250000" "260000" "270000" "280000") '(4 16 32))))))
+
+  ;; Arguments of an addition of 512 elements.
+  (def- addends ((st int)) -> (list any) !ffi
+    (append (tensors! st 29 ("DT_BF16" 512 "290000") ("DT_BF16" 512 "2a0000") ("DT_BF16" 512 "2b0000")) '(512)))
+  ;; An addition counts as one launch, unless the launch fails. A session without CUDA refuses it.
+  (def- check-add! ((st int)) -> bool !ffi
+    (let ((before (c/get st "RtState.cuda_launches")) (args (addends st)))
+      (runs! st "VLM_ADD_BF16" args
+        (list (launch (vlm-kernel 7) '(2 1 1 256 1 1) 0 (append (devs "290000" "2a0000" "2b0000") '(512)))))
+      (x/want! ((c/get st "RtState.cuda_launches") (+ before 1)))
+      (c/put! st "RtState.is_cuda" 0)
+      (refuses! st "VLM_ADD_BF16" args "ERR_UNSUPPORTED" "")
+      (c/put! st "RtState.is_cuda" 1)
+      (set! launches 0 fail-at 0)
+      (refuses! st "VLM_ADD_BF16" args "ERR_CUDA" "")
+      (set! fail-at (never))
+      (x/want! ((c/get st "RtState.cuda_launches") (+ before 1)))))
+
+  ;; Queries, keys and values of 5 tokens with 6 query and 2 key heads of 8 channels, written to a cache with blocks of 16 and 48
+  ;; slots. The two norms are optional, and epsilon must be positive.
+  (def- check-prefill! ((st int)) -> bool !ffi
+    (let* ((h (tensors! st 32 ("DT_BF16" 400 "320000") ("DT_BF16" 8 "330000") ("DT_BF16" 8 "340000") ("DT_F32" 20 "350000")
+                              ("DT_F32" 20 "360000") ("DT_I32" 5 "370000") ("DT_BF16" 240 "380000") ("DT_BF16" 80 "390000")
+                              ("DT_BF16" 80 "3a0000") ("DT_BF16" 768 "3b0000") ("DT_BF16" 768 "3c0000")))
+           (verb "VLM_PREFILL_QKNORM_MROPE_KV_BF16")
+           (args (lambda ((norms (list any)) (eps str)) -> (list any)
+                         (append (list (car h)) norms (cdr (cdr (cdr h))) (list 5 6 2 8 16 eps))))
+           (want (lambda ((norms (list int))) -> (list any)
+                         (list (launch (vlm-kernel 8) '(13 1 1 128 1 1) 0
+                                       (append (devs "320000") norms
+                                               (devs "350000" "360000" "370000" "380000" "390000" "3a0000" "3b0000" "3c0000")
+                                               (list 5 6 2 8 16 48 (x/bits32 0.000001))))))))
+      (runs! st verb (args '(0 0) "1e-6") (want '(0 0)))
+      (runs! st verb (args (list (nth 1 h) (nth 2 h)) "1e-6") (want (devs "330000" "340000")))
+      (refuses! st verb (args (list (nth 1 h) (nth 2 h)) "-1e-6") "ERR_INVALID_ARG" "")))
+
+  ;; ---- Attention with 80 channels ----
+
+  ;; Its six tensors.
+  (def- d80-tensors ((st int)) -> (list int) !ffi
+    (tensors! st 43 ("DT_BF16" 204800 "1000000") ("DT_BF16" 204800 "1100000") ("DT_BF16" 204800 "1200000")
+              ("DT_BF16" 204800 "1300000")
+                    ("DT_F32" 2048 "1400000") ("DT_F32" 4096 "1500000")))
+  ;; Addresses of the first five, which every launch gets.
+  (def- d80-devs () -> (list int) !ffi (devs "1000000" "1100000" "1200000" "1300000" "1400000"))
+  ;; Arguments of two groups of 6 query and 2 key heads, 72 queries and 136 keys, and what the kernel with blocks of 64 gets.
+  (def- wide ((h (list int)) (norm any) (scale str) (causal i64)) -> (list any)
+    (append (list (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h) (nth 4 h) norm) (list 2 6 2 72 136 scale causal "bshd")))
+  (def- wide-launch ((causal i64)) -> (list any) !ffi
+    (list (launch (d80-kernel 0) '(2 12 1 128 1 1) (c/enum "RT_VLM_D80_SMEM_BM64")
+                  (append (d80-devs) (list 72 136 6 3 (x/bits32 0.125) causal (dev "1500000") 1)))))
+  ;; Arguments of one group of 2 heads, 1024 queries and 1280 keys, and what the kernel with blocks of 128 gets.
+  (def- long ((h (list int)) (norm any) (layout (list str))) -> (list any)
+    (append (list (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h) (nth 4 h) norm) '(1 2 2 1024 1280 "0.125" 0) layout))
+  (def- long-launch ((norm int) (layout i64)) -> (list any) !ffi
+    (list (launch (d80-kernel 1) '(8 2 1 256 1 1) (c/enum "RT_VLM_D80_SMEM_BM128")
+                  (append (d80-devs) (list 1024 1280 2 (x/bits32 0.125) norm layout)))))
+
+  ;; Causal or not, with and without a norm, and in both layouts. Without the kernel for blocks of 128 the other one runs.
+  (def- check-d80! ((st int) (h (list int))) -> bool !ffi
+    (let ((verb "VLM_FLASH_FWD_D80"))
+      (runs! st verb (wide h (nth 5 h) "0.125" 1) (wide-launch 1))
+      (runs! st verb (wide h (nth 5 h) "0.125" 0) (wide-launch 0))
+      (runs! st verb (long h 0 '("tok72")) (long-launch 0 1))
+      (runs! st verb (long h (nth 5 h) '("tok72")) (long-launch (dev "1500000") 1))
+      (runs! st verb (long h 0 nil) (long-launch 0 0))
+      (c/put! st "RtState.cu.vlm_flash_d80_bm128_fn" 0)
+      (runs! st verb (long h 0 '("tok72"))
+        (list (launch (d80-kernel 0) '(16 2 1 128 1 1) (c/enum "RT_VLM_D80_SMEM_BM64")
+                      (append (d80-devs) (list 1024 1280 2 1 (x/bits32 0.125) 0 0 2)))))
+      (c/put! st "RtState.cu.vlm_flash_d80_bm128_fn" (d80-kernel 1))
+      (refuses! st verb (append (wide h 999999 "0.125" 1) nil) "ERR_STALE_HANDLE" "")))
+
+  ;; A graph holds the tensors that a launch uses. A failed launch, a bad argument or a missing kernel marks the capture as
+  ;; failed.
+  (def- check-d80-capture! ((st int) (h (list int))) -> bool !ffi
+    (let ((verb "VLM_FLASH_FWD_D80") (args (wide h (nth 5 h) "0.125" 1))
+          (fails! (lambda ((args (list any)) (code str)) -> bool
+                          (refuses! st "VLM_FLASH_FWD_D80" args code "")
+                          (x/want! ((c/get (graph st 1) "RtCudaGraph.failed_capture") 1))
+                          (c/put! (graph st 1) "RtCudaGraph.failed_capture" 0)
+                          t)))
+      (capture! st 1)
+      (runs! st verb args (wide-launch 1))
+      (captured! st h)
+      (runs! st verb (long h 0 '("tok72")) (long-launch 0 1))
+      (captured! st (list (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h) (nth 4 h)))
+      (set! launches 0 fail-at 0)
+      (fails! args "ERR_CUDA")
+      (set! fail-at (never))
+      (fails! (wide h (nth 5 h) "0.0" 1) "ERR_INVALID_ARG")
+      (c/put! st "RtState.cu.vlm_flash_d80_fn" 0)
+      (fails! args "ERR_UNSUPPORTED")
+      (c/put! st "RtState.cu.vlm_flash_d80_fn" (d80-kernel 0))
+      (capture! st 0)
+      t))
+
+  ;; Every check of this file.
+  (def check-vlm! ((st int)) -> bool !ffi
+    (check-verbs! st)
+    (check-patches! st)
+    (check-rope-table! st)
+    (check-attention-inputs! st)
+    (check-add! st)
+    (check-prefill! st)
+    (let ((h (d80-tensors st)))
+      (check-d80! st h)
+      (check-d80-capture! st h))))

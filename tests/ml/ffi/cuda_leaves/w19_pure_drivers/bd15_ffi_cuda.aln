@@ -1,0 +1,314 @@
+;;; The C API of ext/ml/rt_ffi_sm90a_wgmma.h and rt_ffi_fp8_lt.h on a fake CUDA session: how it checks captures and pending
+;;; work, what it hands to the WGMMA kernels and to the cuBLASLt engine, how it names their errors, and which outputs it
+;;; invalidates. The functions of the runtime around it are fakes, which c_unit.aln puts in their place. Those that other
+;;; tests reach too call the real one unless this file runs.
+
+(module cuda_leaves.w19_pure_drivers.bd15_ffi_cuda
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w19_pure_drivers.cells)
+  (import cuda_leaves.w19_pure_drivers.bd15_session)
+  (import cuda_leaves.w19_pure_drivers.bd15_ffi_cpu :only (open-api! close-api! ok! fails!))
+  (import w50_c :as rt)
+  (export check-cuda-api!)
+
+  ;; ---- Fakes ----
+
+  ;; Copies the text in a cell to a buffer of n bytes, if there is room. Returns whether the text was empty, which means no error.
+  (def- say ((to int) (n int) (text int)) -> bool !ffi
+    (let ((e (small (k/size text)))) (k/hook-chk! "room for a message" (<= e n)) (k/copy! to text e) (fx= e 1)))
+
+  ;; State of the stream, 0 without a capture, 1 in one and -1 for a failed query, and whether pending work could be joined.
+  (def- on-capture-state ((st int)) -> i64 !ffi (callback
+    (cond ((= (ref faking) 0) (small (rt/rt_cuda_capture_state st))) ((= (ref capture) 2) -1) (t (small (ref capture))))))
+  (def- on-join ((st int)) -> bool !ffi (callback (if (= (ref faking) 0) (rt/ffi_join_async_if_pending st) (= (ref joined) 1))))
+  (export-c "bd15_on_capture_state" on-capture-state ((st c-ptr)) -> i32)
+  (export-c "bd15_on_join" on-join ((st c-ptr)) -> bool)
+
+  ;; Start of the WGMMA state, which gets the kernels for devices without tensor maps and 50 cores, and its end.
+  (def- on-wgmma-init ((_st int) (ws int) (msg int) (n int)) -> bool !ffi (callback
+    (count! attention-inits)
+    (if (= (ref init-fails) 1) (progn (say msg n (ref init-text)) nil)
+      (progn
+        (k/times (t 0 3) (k/times (d 0 4) (ffi-write-u64 (c/at ws "RtSm90WgmmaState.fn_attn_fb") (fx* 8 (fx+ (fx* 4 t) d))
+                                                         (attention-kernel t d))))
+        (k/times (t 0 5) (c/put-at! ws "RtSm90WgmmaState.fn_ggemm_fb" t (product-kernel t)))
+        (c/fill! ws "RtSm90WgmmaState" "num_sms" 50 "has_sm89" 1 "initialized" 1)
+        t))))
+  (def- on-wgmma-free ((_st int) (ws int)) -> i64 !ffi (callback (count! frees) (c/put! ws "RtSm90WgmmaState.initialized" 0) 0))
+  (export-c "bd15_on_wgmma_init" on-wgmma-init ((st c-ptr) (ws c-ptr) (msg c-ptr) (n u64)) -> bool)
+  (export-c "bd15_on_wgmma_free" on-wgmma-free ((st c-ptr) (ws c-ptr)) -> void)
+
+  ;; Start of the cuBLASLt engine and of its stream, which fail with the text of a cell unless it is empty, and its end.
+  (def- on-engine-init ((_st int) (e int) (msg int) (n int)) -> bool !ffi (callback
+    (and (say msg n (ref init-text)) (progn (c/put! e "RtFp8LtEngine.initialized" 1) t))))
+  (def- on-engine-warm ((_st int) (_e int) (s int) (bytes int) (msg int) (n int)) -> bool !ffi (callback
+    (k/hook-chk! "the stream and size to warm up" (and (= s (stream)) (= bytes 4096)))
+    (say msg n (ref warm-text))))
+  (def- on-engine-free ((_st int) (e int)) -> i64 !ffi (callback (count! frees) (c/put! e "RtFp8LtEngine.initialized" 0) 0))
+  (def- on-engine-abandon ((e int)) -> i64 !ffi (callback (on-engine-free 0 e)))
+  (export-c "bd15_on_engine_init" on-engine-init ((st c-ptr) (e c-ptr) (msg c-ptr) (n u64)) -> bool)
+  (export-c "bd15_on_engine_warm" on-engine-warm ((st c-ptr) (e c-ptr) (s c-ptr) (bytes u64) (msg c-ptr) (n u64)) -> bool)
+  (export-c "bd15_on_engine_free" on-engine-free ((st c-ptr) (e c-ptr)) -> void)
+  (export-c "bd15_on_engine_abandon" on-engine-abandon ((e c-ptr)) -> void)
+
+  ;; An FP8 product. Its descriptor is kept, and it fails with the code of a cell unless that is empty.
+  (def- on-engine-gemm ((st int) (_e int) (d int) (capture bool) (code int) (msg int) (n int)) -> bool !ffi (callback
+    (count! gemms)
+    (set! gemm-captures (if capture 1 0))
+    (k/copy! (ref gemm-desc) d (c/size "RtFp8GemmDesc"))
+    (if (= (ref gemm-poisons) 1) (c/put! st "RtState.poisoned" 1) nil)
+    (and (say code 64 (ref gemm-code)) (say msg n (ref gemm-code)))))
+  (export-c "bd15_on_engine_gemm" on-engine-gemm
+    ((st c-ptr) (e c-ptr) (d c-ptr) (capture bool) (code c-ptr) (msg c-ptr) (n u64)) -> bool)
+
+  ;; The outputs whose caches must be forgotten, as a bit set of operands.
+  (def- on-invalidate ((st int) (slots int) (handles int) (n i64) (mask i64)) -> i64 !ffi (callback
+    (if (= (ref faking) 0) (rt/ffi_swish_ln_invalidate_writes st slots handles n mask)
+        (progn (count! writes) (set! write-mask mask)))
+    0))
+  (export-c "bd15_on_invalidate" on-invalidate ((st c-ptr) (slots c-ptr) (handles c-ptr) (n u32) (mask u32)) -> void)
+
+  ;; cuLaunchKernel, which may poison the session.
+  (def- on-wgmma-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (s int) (params int)
+                         (extra int)) -> i64 !ffi (callback
+    (if (= (ref gemm-poisons) 1) (c/put! (ref memory) "RtState.poisoned" 1) nil)
+    (on-launch f gx gy gz bx by bz shared s params extra)))
+  ;; Driver functions that only have to be there.
+  (def- on-alloc ((_p int) (_n int)) -> i64 !ffi (callback 0))
+  (def- on-free ((_p int)) -> i64 !ffi (callback 0))
+  (def- on-load ((_m int) (_image int) (_n i64) (_o int) (_v int)) -> i64 !ffi (callback 0))
+  (def- on-lookup ((_f int) (_m int) (_name int)) -> i64 !ffi (callback 0))
+
+  ;; ---- Session ----
+
+  ;; Makes the CPU session of h a CUDA one. Tensors of the tests are in slots 1 to 34.
+  (def- fake-cuda! ((st int)) -> int !ffi
+    (open-log!)
+    (set! faking 1 memory st capture 0 joined 1 attention-inits 0 init-fails 0 frees 0 init-text (k/cstr "")
+          warm-text (k/cstr "") gemm-code (k/cstr "") gemm-poisons 0 gemms 0 gemm-captures 0
+          gemm-desc (k/zbuf (c/size "RtFp8GemmDesc")) writes 0 write-mask 0)
+    (c/hooks! st "RtState" "cu.cuMemAlloc_v2" on-alloc "cu.cuMemFree_v2" on-free "cu.cuModuleLoadDataEx" on-load
+              "cu.cuModuleGetFunction" on-lookup "cu.cuLaunchKernel" on-wgmma-launch)
+    (c/fill! st "RtState" "is_cuda" 1 "cu.loaded" 1 "cu.stream" (stream)))
+
+  ;; Handle of a tensor without elements or address, as other libraries give them.
+  (def- empty! ((st int) (i i64)) -> int !ffi
+    (let ((h (tensor! st i (c/enum "DT_U8") 0 0))) (ffi-write-u8 (c/at st "RtState.slots" i) (c/off "RtSlot.is_external") 1) h))
+
+  ;; Checks that the session was poisoned, and heals it.
+  (def- heal! ((st int)) -> i64 !ffi (x/want! ((c/get st "RtState.poisoned") 1)) (c/put! st "RtState.poisoned" 0) 0)
+  ;; Checks how many times outputs were invalidated since the last call, and the last set of them.
+  (def- invalidated! ((n i64) (mask i64)) -> int !ffi (x/want! ((ref writes) n) ((ref write-mask) mask))
+    (set! writes 0 write-mask 0))
+
+  ;; ---- WGMMA ----
+
+  ;; Preparation is refused in a capture, when work cannot be joined, when the stream cannot be queried, which poisons the
+  ;; session, and when the kernels cannot be loaded.
+  (def- check-prepare! ((h int) (st int)) -> bool !ffi
+    (let ((run (lambda () -> int (rt/alien_ml_ffi_wgmma_prepare h))))
+      (set! capture 1)
+      (fails! "WGMMA prepared in a capture" (run) (c/enum "RT_FFI_E_UNSUPPORTED") "ERR_CAPTURE")
+      (set! capture 0 joined 0)
+      (fails! "WGMMA prepared after lost work" (run) (c/enum "RT_FFI_E_POISONED") "")
+      (set! joined 1 capture 2)
+      (fails! "WGMMA prepared on a broken stream" (run) (c/enum "RT_FFI_E_POISONED") "")
+      (heal! st)
+      (set! capture 0 init-fails 1 init-text (k/cstr "mock wg init fail"))
+      (fails! "WGMMA prepared without kernels" (run) (c/enum "RT_FFI_E_CUDA") "mock wg init fail")
+      (set! init-fails 0 init-text (k/cstr ""))
+      (ok! "WGMMA prepared" (run))
+      (x/want! ((ref attention-inits) 2))))
+
+  ;; Launch of the attention over 2 sequences with 4 query and 2 key heads of 64 channels, FP8 to BF16, in causal mode. It has
+  ;; a grid row for each 64 queries of the longest sequence.
+  (def- attention ((qkv (list int)) (queries i64) (keys i64) (rows i64)) -> (list any) !ffi
+    (list (launch (attention-kernel 1 0) (list 8 rows 1 128 1 1) 8192
+                  (append qkv (devs "40000" "50000" "60000" "70000")
+                          (list 2 queries keys 4 2 (x/bits32 0.125) (x/bits32 0.75) 1)))))
+
+  ;; Attention writes operands 5 and 6. Keys and values without elements get the address of the queries. A failed launch
+  ;; invalidates nothing.
+  (def- check-attention! ((h int) (st int)) -> bool !ffi
+    (let* ((d (c/new "RtFfiWgmmaJaggedAttnDesc" "B" 2 "total_q" 5 "total_k" 7 "max_q" 3 "H" 4 "H_kv" 2 "head_dim" 64
+                     "eff_scale" 0.125 "out_scale" 0.75 "mode" 1))
+           (run (lambda () -> int (rt/alien_ml_ffi_wgmma_jagged_attn_fwd h d))) (qkv (devs "10000" "20000" "30000"))
+           (sizes! (lambda ((q i64) (longest i64)) -> bool
+                           (c/fill! d "RtFfiWgmmaJaggedAttnDesc" "total_q" q "max_q" longest
+                                    "q_h" (tensor! st 1 (c/enum "DT_U8") (fx* q 256) (dev "10000"))
+                                    "out_h" (tensor! st 6 (c/enum "DT_BF16") (fx* q 256) (dev "60000"))
+                                    "lse_h" (tensor! st 7 (c/enum "DT_F32") (fx* q 4) (dev "70000")))
+                           t)))
+      (c/fill! d "RtFfiWgmmaJaggedAttnDesc" "k_h" (tensor! st 2 (c/enum "DT_U8") 896 (dev "20000"))
+               "v_h" (tensor! st 3 (c/enum "DT_U8") 896 (dev "30000"))
+               "cu_q_h" (tensor! st 4 (c/enum "DT_I32") 3 (dev "40000"))
+               "cu_k_h" (tensor! st 5 (c/enum "DT_I32") 3 (dev "50000")))
+      (sizes! 5 3)
+      (ok! "attention" (run))
+      (launched! "attention" (attention qkv 5 7 1))
+      (invalidated! 1 96)
+      ;; The longest sequence decides about the grid.
+      (sizes! 66 64)
+      (ok! "attention over 64 queries" (run))
+      (launched! "attention over 64 queries" (attention qkv 66 7 1))
+      (sizes! 66 65)
+      (ok! "attention over 65 queries" (run))
+      (launched! "attention over 65 queries" (attention qkv 66 7 2))
+      (sizes! 5 3)
+      (c/fill! d "RtFfiWgmmaJaggedAttnDesc" "total_k" 0 "k_h" (empty! st 8) "v_h" (empty! st 9))
+      (ok! "attention without keys" (run))
+      (launched! "attention without keys" (attention (devs "10000" "10000" "10000") 5 0 1))
+      (invalidated! 3 96)
+      (set! fail-at 0)
+      (fails! "attention that cannot launch" (run) (c/enum "RT_FFI_E_CUDA") "launch failed (700)")
+      (set! gemm-poisons 1)
+      (fails! "attention that breaks the session" (run) (c/enum "RT_FFI_E_POISONED") "launch failed (700)")
+      (heal! st)
+      (set! gemm-poisons 0 fail-at (never))
+      (invalidated! 0 0)
+      t))
+
+  ;; A grouped product of FP8 factors with float bias and output, after SiLU, on twice as many blocks as the device has cores.
+  ;; It writes operand 5. Factors without elements get the address of the offsets.
+  (def- check-product! ((h int) (st int)) -> bool !ffi
+    (let* ((hs (tensors! st 10 ("DT_U8" 40 "100000") ("DT_U8" 192 "110000") ("DT_I32" 3 "120000") ("DT_F32" 24 "130000")
+                         ("DT_F32" 2 "140000")
+                               ("DT_F32" 60 "150000")))
+           (d (c/new "RtFfiWgmmaGroupedGemmDesc" "G" 2 "total_M" 5 "K" 8 "N" 12 "ab_scale" 0.5 "out_inv_scale" 1.25
+                     "epilogue" (c/enum "RT_FFI_WGMMA_EP_SILU") "x_h" (nth 0 hs) "w_h" (nth 1 hs) "offsets_h" (nth 2 hs)
+                     "bias_h" (nth 3 hs) "alpha_h" (nth 4 hs) "out_h" (nth 5 hs)))
+           (want (lambda ((factors (list int)) (inner i64)) -> (list any)
+                         (list (launch (product-kernel 3) '(100 1 1 256 1 1) 0
+                                       (append factors (devs "120000" "130000" "140000" "150000")
+                                               (list 2 5 inner 12 (x/bits32 0.5) (x/bits32 1.25) (c/enum "RT_FFI_WGMMA_EP_SILU")
+                                                     1)))))))
+      (ok! "product" (rt/alien_ml_ffi_wgmma_grouped_gemm h d))
+      (launched! "product" (want (devs "100000" "110000") 8))
+      (invalidated! 1 32)
+      (c/fill! d "RtFfiWgmmaGroupedGemmDesc" "K" 0 "x_h" (empty! st 16) "w_h" (empty! st 17))
+      (ok! "product of nothing" (rt/alien_ml_ffi_wgmma_grouped_gemm h d))
+      (launched! "product of nothing" (want (devs "120000" "120000") 0))
+      (invalidated! 1 32)
+      t))
+
+  ;; ---- FP8 ----
+
+  ;; Checks that preparation fails with the message msg of the engine.
+  (def- fp8-start-fails! ((h int) (msg str) (want i64)) -> bool !ffi
+    (fails! msg (rt/alien_ml_ffi_fp8_lt_prepare h 4096) want msg))
+  ;; The same refusals, and the errors of cuBLASLt: a library that is missing, or lacks a function, is unsupported.
+  (def- check-fp8-prepare! ((h int) (st int)) -> bool !ffi
+    (let ((run (lambda () -> int (rt/alien_ml_ffi_fp8_lt_prepare h 4096))))
+      (set! capture 1)
+      (fails! "FP8 prepared in a capture" (run) (c/enum "RT_FFI_E_UNSUPPORTED") "ERR_CAPTURE")
+      (set! capture 2)
+      (fails! "FP8 prepared on a broken stream" (run) (c/enum "RT_FFI_E_POISONED") "")
+      (heal! st)
+      (set! capture 0 joined 0)
+      (fails! "FP8 prepared after lost work" (run) (c/enum "RT_FFI_E_POISONED") "")
+      (set! joined 1)
+      (k/each (row (list (cons "libcublasLt unavailable on host" (c/enum "RT_FFI_E_UNSUPPORTED"))
+                         (cons "could not load cuBLASLt shared lib" (c/enum "RT_FFI_E_UNSUPPORTED"))
+                         (cons "missing cuBLASLt symbol cublasLtMatmul" (c/enum "RT_FFI_E_UNSUPPORTED"))
+                         (cons "generic cublas error" (c/enum "RT_FFI_E_CUDA"))))
+        (set! init-text (k/cstr (car row)))
+        (fp8-start-fails! h (car row) (cdr row)))
+      (set! init-text (k/cstr ""))
+      (k/each (row (list (cons "cuMemAlloc OOM (CUresult=2)" (c/enum "RT_FFI_E_OOM"))
+                         (cons "driver busy" (c/enum "RT_FFI_E_CUDA"))))
+        (set! warm-text (k/cstr (car row)))
+        (fp8-start-fails! h (car row) (cdr row)))
+      (set! warm-text (k/cstr ""))
+      (ok! "FP8 prepared" (run))))
+
+  ;; (gemm-is? "member" value ...): checks members of the descriptor of the last product.
+  (defmacro gemm-is? (&rest xs) `(let ((gemm (ref gemm-desc))) (x/want! ,@(gemm-rows xs))))
+  (def- gemm-rows ((xs (list any))) -> (list any)
+    (if (null xs) nil
+      (cons (list (list 'c/get 'gemm (cat "RtFp8GemmDesc." (car xs))) (cadr xs)) (gemm-rows (cddr xs)))))
+  ;; Operands 3, 9 and 10: the result and its largest values.
+  (def- results () -> i64 1544)
+
+  ;; Tensors of a product of 16 by 24 with 32 terms, E4M3 by E5M2, plus a BF16 addend and bias, after GELU.
+  (def- fp8-desc ((st int)) -> int !ffi
+    (let ((hs (tensors! st 18 ("DT_U8" 512 "200000") ("DT_U8" 768 "210000") ("DT_BF16" 384 "220000") ("DT_BF16" 384 "230000")
+                              ("DT_BF16" 24 "240000") ("DT_F32" 1 "250000") ("DT_F32" 1 "260000") ("DT_F32" 1 "270000")
+                              ("DT_F32" 16 "280000"))))
+      (c/new "RtFfiFp8LtGemmDesc" "M" 16 "N" 24 "K" 32 "alpha" 1.5 "beta" 0.25 "a_dtype" (c/enum "RT_FFI_FP8_DT_E4M3")
+             "b_dtype" (c/enum "RT_FFI_FP8_DT_E5M2") "d_dtype" (c/enum "RT_FFI_FP8_DT_BF16")
+             "bias_dtype" (c/enum "RT_FFI_FP8_DT_BF16") "epilogue" (c/enum "RT_FFI_FP8_EPI_GELU_BIAS")
+             "scale_mode" (c/enum "RT_FFI_FP8_SCALE_TENSOR") "trans_a" 0 "trans_b" 1 "fast_accum" 1 "a_h" (nth 0 hs)
+             "b_h" (nth 1 hs) "c_h" (nth 2 hs) "d_h" (nth 3 hs) "bias_h" (nth 4 hs) "scale_a_h" (nth 5 hs)
+             "scale_b_h" (nth 6 hs) "amax_d_h" (nth 7 hs) "row_amax_d_h" (nth 8 hs))))
+
+  ;; Every member of the descriptor reaches the engine, also in a capture.
+  (def- check-fp8! ((h int) (d int)) -> bool !ffi
+    (set! capture 1 gemms 0 writes 0)
+    (ok! "FP8 product" (rt/alien_ml_ffi_fp8_lt_gemm_ex h d))
+    (x/want! ((ref gemms) 1) ((ref gemm-captures) 1))
+    (gemm-is? "m" 16 "n" 24 "k" 32 "alpha" 1.5 "beta" 0.25 "trans_a" 0 "trans_b" 1 "fast_accum" 1)
+    (gemm-is? "a_dtype" (c/enum "RT_FP8_DT_E4M3") "b_dtype" (c/enum "RT_FP8_DT_E5M2") "d_dtype" (c/enum "RT_FP8_DT_BF16")
+              "bias_dtype" (c/enum "RT_FP8_DT_BF16") "epilogue" (c/enum "RT_FP8_EPI_GELU_BIAS")
+              "scale_mode" (c/enum "RT_FP8_SCALE_TENSOR"))
+    (gemm-is? "a_ptr" (dev "200000") "b_ptr" (dev "210000") "c_ptr" (dev "220000") "d_ptr" (dev "230000")
+              "bias_ptr" (dev "240000") "scale_a_ptr" (dev "250000") "scale_b_ptr" (dev "260000") "amax_d_ptr" (dev "270000")
+              "row_amax_d_ptr" (dev "280000"))
+    (invalidated! 1 (results))
+    (set! capture 0)
+    t)
+
+  ;; An FP8 result has scales for the addend and itself. d is a copy of the first descriptor.
+  (def- check-fp8-output! ((h int) (st int) (d int)) -> bool !ffi
+    (let ((hs (tensors! st 27 ("DT_U8" 384 "290000") ("DT_U8" 384 "2a0000") ("DT_F32" 1 "2b0000") ("DT_F32" 1 "2c0000"))))
+      (c/fill! d "RtFfiFp8LtGemmDesc" "d_dtype" (c/enum "RT_FFI_FP8_DT_E4M3") "alpha" 2.25 "beta" 0.75 "c_h" (nth 0 hs)
+               "d_h" (nth 1 hs) "scale_c_h" (nth 2 hs) "scale_d_h" (nth 3 hs))
+      (ok! "FP8 product with FP8 output" (rt/alien_ml_ffi_fp8_lt_gemm_ex h d))
+      (gemm-is? "d_dtype" (c/enum "RT_FP8_DT_E4M3") "c_ptr" (dev "290000") "d_ptr" (dev "2a0000") "scale_c_ptr" (dev "2b0000")
+                "scale_d_ptr" (dev "2c0000") "alpha" 2.25 "beta" 0.75)))
+
+  ;; Checks the status of a product that the engine refuses with code. Its outputs are invalid all the same.
+  (def- fp8-fails! ((h int) (d int) (code str) (want i64)) -> int !ffi
+    (set! gemm-code (k/cstr code) writes 0 write-mask 0)
+    (fails! (cat "FP8 product with " code) (rt/alien_ml_ffi_fp8_lt_gemm_ex h d) want code)
+    (invalidated! 1 (results)))
+  ;; Without addend and bias both addresses are null and the type of the bias is that of floats. Each error code of the engine
+  ;; has its status, but a poisoned session wins.
+  (def- check-fp8-errors! ((h int) (st int) (d int)) -> bool !ffi
+    (c/fill! d "RtFfiFp8LtGemmDesc" "beta" 0.0 "c_h" 0 "epilogue" (c/enum "RT_FFI_FP8_EPI_RELU") "bias_h" 0)
+    (ok! "FP8 product alone" (rt/alien_ml_ffi_fp8_lt_gemm_ex h d))
+    (gemm-is? "c_ptr" 0 "bias_ptr" 0 "bias_dtype" (c/enum "RT_FP8_DT_F32"))
+    (k/each (row (list (cons "ERR_CAPTURE" (c/enum "RT_FFI_E_UNSUPPORTED")) (cons "BAD_DTYPE" (c/enum "RT_FFI_E_DTYPE"))
+                       (cons "BAD_ARGS" (c/enum "RT_FFI_E_INVAL")) (cons "BAD_SHAPE" (c/enum "RT_FFI_E_INVAL"))
+                       (cons "OVERFLOW" (c/enum "RT_FFI_E_INVAL")) (cons "ERR_CUDA" (c/enum "RT_FFI_E_CUDA"))))
+      (fp8-fails! h d (car row) (cdr row)))
+    (set! gemm-poisons 1)
+    (fp8-fails! h d "BAD_ARGS" (c/enum "RT_FFI_E_POISONED"))
+    (heal! st)
+    (set! gemm-poisons 0 gemm-code (k/cstr ""))
+    t)
+
+  ;; ---- All ----
+
+  ;; Every check of this file, on a session of its own. The WGMMA state and the engine are freed once each.
+  (def check-cuda-api! () -> bool !ffi
+    (let* ((h (open-api!)) (slot (rt/ffi_find_slot h)) (st (c/get slot "FfiCtxSlot.st")))
+      (k/chk! "state of the session" (not (= st 0)))
+      (fake-cuda! st)
+      (check-prepare! h st)
+      (check-attention! h st)
+      (check-product! h st)
+      (check-fp8-prepare! h st)
+      (let ((d (fp8-desc st)))
+        (check-fp8! h d)
+        (check-fp8-output! h st (k/copy! (k/buf (c/size "RtFfiFp8LtGemmDesc")) d (c/size "RtFfiFp8LtGemmDesc")))
+        (check-fp8-errors! h st d))
+      (k/times (i 1 31) (k/fill-byte! (c/at st "RtState.slots" i) 0 (c/size "RtSlot")))
+      (rt/ffi_wgmma_cleanup_session st (c/get slot "FfiCtxSlot.session_id") nil)
+      (x/want! ((ref frees) 1))
+      (call-c-fn (c-fn (c-ptr) -> void) (c/get st "RtState.cu.fp8_lt_teardown") st)
+      (x/want! ((ref frees) 2) ((c/get st "RtState.cu.fp8_lt_state") 0))
+      (c/fill! st "RtState" "is_cuda" 0 "cu.loaded" 0)
+      (set! faking 0)
+      (close-api! h))))

@@ -15,9 +15,10 @@
 
   ;; Compiler flags and the headers, then what the driver uses of them: structs, constants, functions, data, and functions that an
   ;; Alien-S leaf imports as w50_NAME with their C types. The address of the i-th of data is what header_data_i returns. rows are
-  ;; more facts that must hold, as c_unit.aln reads them.
+  ;; more facts that must hold, and calls are "NAME=OTHER" for functions whose callers get another one, both as c_unit.aln
+  ;; reads them.
   (struct Headers (flags (list str)) (files (list str)) (structs (list str)) (constants (list str)) (functions (list str)) (data (list str))
-          (leaf-imports (list (pair str str))) (rows (list str)))
+          (leaf-imports (list (pair str str))) (rows (list str)) (calls (list str)))
 
   ;; The names of functions with types, and their rows for c_unit.aln.
   (def- names-of ((xs (list (pair str str)))) -> (list str) (if (null xs) nil (cons (car (car xs)) (names-of (cdr xs)))))
@@ -48,16 +49,18 @@
       (cat "(extern-data d" (str i) " \"w50_" (car data) "\")\n(def header_data_" (str i) " () -> i64 (return (extern-addr d" (str i)
            ")))\n" (data-leaves (cdr data) (fx+ i 1)))))
 
-  ;; Compiles the headers to obj, and writes w50_c.aln and header_data.als to dir.
-  (def- bind-headers! ((x Tools) (h Headers) (dir str) (obj str)) -> bool (!io !fs !exec !try)
-    (let* ((names (string-join (append (headers-functions h) (headers-data h) (names-of (headers-leaf-imports h))) ",")) (target (ch/host-target))
+  ;; Compiles the headers to obj, and writes w50_c.aln and header_data.als to dir. link has what the driver is linked with.
+  (def- bind-headers! ((x Tools) (h Headers) (dir str) (obj str) (link (list str))) -> bool (!io !fs !exec !try)
+    (let* ((names (string-join (append (headers-functions h) (headers-data h) (names-of (headers-leaf-imports h))
+                                       (headers-calls h)) ",")) (target (ch/host-target))
            (image (if (s/ends-with target "-darwin") obj (cat obj ".linked"))) (macros (sh/path-join dir "macros.txt")))
       (and (ch/run-step! "compile the headers"
              (script x "w31_pure_drivers/c_unit.aln" (append (list "object" obj "w50_" names) (tools-cc x) (list "--") (unit-args x h))))
-           ;; Debug info has its final offsets only in a linked image. This one never runs, so it may lack symbols.
+           ;; Debug info has its final offsets only in a linked image. This one never runs, so it may lack symbols that are
+           ;; not hidden.
            (or (equal image obj)
                (ch/run-step! "link for debug info"
-                 (append (tools-cc x) (list obj "-nostdlib" "-Wl,--unresolved-symbols=ignore-all" "-o" image))))
+                 (append (tools-cc x) (list obj) link (list "-nostdlib" "-Wl,--unresolved-symbols=ignore-all" "-o" image))))
            (progn (write-file (sh/path-join dir "facts.rows") (cat (rows-of (headers-leaf-imports h)) (string-join (headers-rows h) "\n"))) t)
            (ch/run-step! "check facts about the headers"
              (script x "w31_pure_drivers/c_unit.aln"
@@ -105,13 +108,15 @@
   (def build-driver! ((x Tools) (h Headers) (dir str) (src str) (bits str) (contracts str) (link (list str))) -> bool
       (!io !fs !fs-ro !exec !try)
     (let ((at (lambda ((p str)) -> str (sh/path-join (tools-root x) p))) (in (lambda ((p str)) -> str (sh/path-join dir p))))
-      (and (bind-headers! x h dir (in "headers.o"))
-           (compile! x (in "header_data.als") (in "data.o") (list "--allow-extern-c"))
+      (and (bind-headers! x h dir (in "headers.o") link)
+           (or (null (headers-data h)) (compile! x (in "header_data.als") (in "data.o") (list "--allow-extern-c")))
            (compile! x (at "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als") (in "state.o") (list "--allow-static-mut" "--verify-ir"))
            (compile! x (at (cat "tests/ml/ffi/" src)) (in "driver.o")
-                     (list "--lib-dir" (at "lib") "--lib-dir" (at "tests/ml/ffi") "--lib-dir" (at "tests/ml/runtime_leaves") "--lib-dir" dir))
+                     (list "--lib-dir" (at "lib") "--lib-dir" (at "tests/ml/ffi") "--lib-dir" (at "tests/ml/ffi/cuda_leaves")
+                           "--lib-dir" (at "tests/ml/runtime_leaves") "--lib-dir" dir))
            (ch/run-step! (cat "link " src)
-             (append (tools-cc x) (code-flags x) (tools-ldf x) (list (in "driver.o") (in "state.o") (in "data.o") (in "headers.o"))
+             (append (tools-cc x) (code-flags x) (tools-ldf x) (list (in "driver.o") (in "state.o") (in "headers.o"))
+                     (if (null (headers-data h)) nil (list (in "data.o")))
                      (bits-objects! x dir bits contracts) link
                      (list (if (s/ends-with (ch/host-target) "-darwin") "-Wl,-dead_strip" "-Wl,--gc-sections") "-o" (in "driver"))
                      (tools-ldlibs x)))))))
