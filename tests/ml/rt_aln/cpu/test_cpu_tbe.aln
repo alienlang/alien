@@ -440,6 +440,8 @@
            (count-up t (f32-bits->f64 (fx+ 1065353216 1235)) 15360 0 0 8192))
     (check "f16 subnormal: 2.25 steps round up a quarter of the time" 1024
            (count-up t (f64/ 2.25 16777216.0) 2 0 20 4096))
+    ;; Negative subnormals retain their sign when stochastic rounding moves outward.
+    (check "[C] negative f16 subnormal SR" 32771 (tbe/f32->f16-sr (f64/ -2.25 16777216.0) 0))
     (check "f16 below the smallest subnormal" 64 (count-up t (f64/ 1.0 1073741824.0) 0 0 20 4096))
     (check "f16 smallest f32 rounds up only on zero noise" 1 (count-up t (f32-bits->f64 1) 0 0 20 4096))
     (check "exact values never move" '(16256 15360 49152 32768 0)

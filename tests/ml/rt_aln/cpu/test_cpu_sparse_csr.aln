@@ -458,6 +458,10 @@
              (affine sampled (list 1.0 2.0 -3.0 4.0 0.5 1.5) 2.0 0.5))
     (check-i (cat name " sddmm keeps indptr") (triple-ip a) (list 0 2 2 5 6))
     (check-i (cat name " sddmm keeps indices") (triple-ix a) (list 0 2 1 3 4 4))
+    ;; An empty shared depth has a zero sampled product and still applies beta.
+    (let* ((fresh (make-a reg st dt)) (q0 (alloc-t! st dt (list 4 0))) (k0 (alloc-t! st dt (list 5 0))))
+      (unwrap (call reg st "SPARSE_CSR_SDDMM" (csr-args fresh "5" (list (hs q0) (hs k0) "1" "2"))) "sddmm zero depth")
+      (check-f "sddmm zero depth scales old values" (triple-v fresh) (list 2.0 4.0 -6.0 8.0 1.0 3.0)))
     ;; A zero beta drops the old values outright, leaving the pure sampled product.
     (let ((fresh (make-a reg st dt)))
       (unwrap (call reg st "SPARSE_CSR_SDDMM" (csr-args fresh "5" (list (hs q) (hs k) "1" "0")))

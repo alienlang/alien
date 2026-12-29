@@ -655,6 +655,21 @@
                    (check "err rope garbage theta"
                           (err-is? st reg "CPU_ROPE_2D" (list (str hr) "garbage" "0")
                                    "ERR_INVALID_ARG"))
+                   ;; The 10 MHz sample rate limit is exact: 10000001 refuses with the exact code and message, while 10000000 is accepted with live rows.
+                   (check "err mel sample rate past cap"
+                          (let ((r (rt/verb-dispatch reg st "CPU_MEL_FILTERBANK"
+                                                     (list "f32" "2" "1" "10000001" "0" "0" "slaney" "none"))))
+                            (and (eq (car r) 'err)
+                                 (equal (rt/rterr-code (cdr r)) "ERR_INVALID_ARG")
+                                 (equal (rt/rterr-msg (cdr r)) "sample_rate must be finite, positive, and no more than 10 MHz"))))
+                   (check "mel sample rate at cap accepted"
+                          (let ((h (call st reg "CPU_MEL_FILTERBANK"
+                                         (list "f32" "400" "2" "10000000" "0" "5000000" "slaney" "none"))))
+                            (and (fx>= h 0)
+                                 (let ((s (slot st h)))
+                                   (and (equal (rt/tensorslot-shape s) (list 2 201))
+                                        (nonneg? s 0)
+                                        (rows-live? s 0 2 201))))))
                    (check "err mel junk sample rate"
                           (err-is? st reg "CPU_MEL_FILTERBANK"
                                    (list "f32" "400" "80" "16000junk" "0" "0" "slaney" "none")
@@ -796,7 +811,6 @@
                                    "ERR_SESSION_POISONED")))))
     (rt/rt-state-destroy! st2)
     out))
-
 
 ;; True when every element is finite, which neither NaN nor an infinity can satisfy.
 (def- all-finite? ((s rt/TensorSlot) (i i64)) -> bool !ffi
@@ -1102,46 +1116,46 @@
                       "1e-10" "slaney" "slaney" "ln"))
          (warm (time-log-mel st reg targs 1 1000000000000))
          (best (time-log-mel st reg targs 3 1000000000000))
-         (shown (slot st (call st reg "CPU_LOG_MEL_SPEC" targs))))
-    (print (cat "log-mel n_fft=8192: " (str (fx/ best 128000))
-                " us per frame over 128 frames, best of 3" (if (under-memcheck?) " (under Valgrind Memcheck, timing informational)" "") "\n"))
-    (and (check "log-mel n_fft=8192 accuracy"
-                (and (equal (rt/tensorslot-shape big) (list 16 1))
-                     (vals-ok? big
-                               (list 3.7601295960925922 4.389015048130499
-                                     4.75251855905132 3.624349939615947
-                                     3.532088107510299 5.223106318230772
-                                     3.9722628019366146 6.796688323094118
-                                     5.03873046960912 4.076121993846746
-                                     5.567319019913072 5.514503732673961
-                                     6.142745095100654 6.185751895165286
-                                     7.566077795484701 6.76882456367056)
-                               0 1.0e-9)))
-         (check "log-mel n_fft=999 bluestein accuracy"
-                (and (equal (rt/tensorslot-shape odd) (list 8 1))
-                     (vals-ok? odd
-                               (list 0.1714808850706664 -0.055627518222134374
-                                     0.40350500909136444 1.9064272075844906
-                                     0.9992234902399658 1.180349891740915
-                                     1.9239133460595943 3.0421013601794984)
-                               0 1.0e-9)))
-         (check "log-mel n_fft=1000 packed bluestein accuracy"
-                (vals-ok? even
-                          (list 0.17351702242097827 -0.053638762499917655
-                                0.4050679980543046 1.9084367143720047
-                                1.0012519542597593 1.1823552262647272
-                                1.925935748949588 3.0440325807507542)
-                          0 1.0e-9))
-         (check "log-mel frame scale moves rows by 2 ln scale"
-                (and (all-finite? huge 0) (shifted? base huge 0 690.7755278982137)))
-         (check "log-mel non-finite sample makes the frame nan" (all-nan? ninf 0))
-         (check "log-mel 1e-150 at 1e-307 sample rate stays finite"
-                (and (equal (rt/tensorslot-shape tiny) (list 1 1))
-                     (all-finite? tiny 0)
-                     (vals-ok? tiny (list 20.27697873431805) 0 1.0e-6)))
-         (check "log-mel timed shape" (equal (rt/tensorslot-shape shown) (list 8 128)))
-         (check "log-mel n_fft=8192 under 5 ms per frame"
-                (or (under-memcheck?) (fx< best (fx* 128 5000000)))))))
+         (shown (slot st (call st reg "CPU_LOG_MEL_SPEC" targs)))
+         (ok (and (check "log-mel n_fft=8192 accuracy"
+               (and (equal (rt/tensorslot-shape big) (list 16 1))
+                    (vals-ok? big
+                              (list 3.7601295960925922 4.389015048130499
+                                    4.75251855905132 3.624349939615947
+                                    3.532088107510299 5.223106318230772
+                                    3.9722628019366146 6.796688323094118
+                                    5.03873046960912 4.076121993846746
+                                    5.567319019913072 5.514503732673961
+                                    6.142745095100654 6.185751895165286
+                                    7.566077795484701 6.76882456367056)
+                              0 1.0e-9)))
+        (check "log-mel n_fft=999 bluestein accuracy"
+               (and (equal (rt/tensorslot-shape odd) (list 8 1))
+                    (vals-ok? odd
+                              (list 0.1714808850706664 -0.055627518222134374
+                                    0.40350500909136444 1.9064272075844906
+                                    0.9992234902399658 1.180349891740915
+                                    1.9239133460595943 3.0421013601794984)
+                              0 1.0e-9)))
+        (check "log-mel n_fft=1000 packed bluestein accuracy"
+               (vals-ok? even
+                         (list 0.17351702242097827 -0.053638762499917655
+                               0.4050679980543046 1.9084367143720047
+                               1.0012519542597593 1.1823552262647272
+                               1.925935748949588 3.0440325807507542)
+                         0 1.0e-9))
+        (check "log-mel frame scale moves rows by 2 ln scale"
+               (and (all-finite? huge 0) (shifted? base huge 0 690.7755278982137)))
+        (check "log-mel non-finite sample makes the frame nan" (all-nan? ninf 0))
+        (check "log-mel 1e-150 at 1e-307 sample rate stays finite"
+               (and (equal (rt/tensorslot-shape tiny) (list 1 1))
+                    (all-finite? tiny 0)
+                    (vals-ok? tiny (list 20.27697873431805) 0 1.0e-6)))
+        (check "log-mel timed shape" (equal (rt/tensorslot-shape shown) (list 8 128)))
+        (check "log-mel n_fft=8192 under 5 ms per frame"
+               (or (under-memcheck?) (fx< best (fx* 128 5000000)))))))
+    (print (cat "log-mel n_fft=8192: timing and accuracy checks completed" (if (under-memcheck?) " (under Valgrind Memcheck, timing informational)" "") "\n"))
+    ok))
 
 ;; Run every suite against one state and registry, then report a single verdict.
 (def main () -> i64 (!ffi !dyn !io !fs-ro)
