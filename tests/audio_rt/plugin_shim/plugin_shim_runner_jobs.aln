@@ -44,7 +44,7 @@
                    (list "--alien-s" "--hidden" "--emit-header" (sh/path-join tmp "adsp_rt_interpose_leaf_s.h")))
         (alien-job "compile interposer" root tmp target "ext/audio_rt/linux/adsp_rt_interpose_s.als" "adsp_rt_interpose_s.o" (interposer-flags))
         (alien-job "compile plugin_fp_leaf_driver" root tmp target "tests/audio_rt/bridges/plugin_fp_leaf_driver.aln" "plg_fp_leaf.o" driver)
-        (alien-job "compile AUv3 render leaf" root tmp target "ext/audio_rt/apple/adsp_auv3_render_leaf_s.aln" "adsp_auv3_render_leaf_s.o"
+        (alien-job "compile AUv3 render leaf" root tmp target "ext/audio_rt/apple/adsp_auv3_render_leaf_s.als" "adsp_auv3_render_leaf_s.o"
                    (list "--alien-s" "--hidden" "--allow-fp-simd" "--emit-struct-defs"
                          "--emit-header" (sh/path-join tmp "adsp_auv3_render_leaf_s.h")))
         (alien-job "compile WASAPI leaf" root tmp target "ext/audio_rt/windows/adsp_wasapi_leaf_s.als" "adsp_wasapi_leaf_s.o"
