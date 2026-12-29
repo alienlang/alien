@@ -1,0 +1,241 @@
+;;; Checks that libcuda_stand_in.als refuses what a real driver would: calls without a context, handles that lost their tag or
+;;; belong to something that ended, spans outside a block, and launches that read memory nobody wrote. Every refusal pins its
+;;; status. The PTX texts, names and argument lists end where an unreadable page starts, so a read past their end is a crash.
+;;; m13_cr19_quant_serve_test.aln links it to the stand-in, runs it with plain and with tagged handles, and checks the trace.
+;;; Usage: stand_in_checks <top byte of every handle: 0 or 180>
+
+(import str :as s)
+(import ml_test_native :as n)
+
+(extern-c c-init "cuInit" ((flags u32)) -> i32)
+(extern-c c-device "cuDeviceGet" ((out c-ptr) (ordinal i32)) -> i32)
+(extern-c c-context "cuCtxCreate_v2" ((out c-ptr) (flags u32) (dev i32)) -> i32)
+(extern-c c-destroy "cuCtxDestroy_v2" ((ctx c-ptr)) -> i32)
+(extern-c c-sync "cuCtxSynchronize" () -> i32)
+(extern-c c-load "cuModuleLoadDataEx" ((out c-ptr) (ptx c-ptr) (n u32) (keys c-ptr) (vals c-ptr)) -> i32)
+(extern-c c-unload "cuModuleUnload" ((m c-ptr)) -> i32)
+(extern-c c-function "cuModuleGetFunction" ((out c-ptr) (m c-ptr) (name c-ptr)) -> i32)
+(extern-c c-alloc "cuMemAlloc_v2" ((out c-ptr) (n u64)) -> i32)
+(extern-c c-free "cuMemFree_v2" ((p u64)) -> i32)
+(extern-c c-upload "cuMemcpyHtoD_v2" ((to u64) (src c-ptr) (n u64)) -> i32)
+(extern-c c-launch "cuLaunchKernel" ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32) (stream c-ptr)
+                                     (args c-ptr) (extra c-ptr)) -> i32)
+(extern-c c-download "cuMemcpyDtoH_v2" ((to c-ptr) (from u64) (n u64)) -> i32)
+(extern-c c-event "cuEventCreate" ((out c-ptr) (flags u32)) -> i32)
+(extern-c c-event-record "cuEventRecord" ((event c-ptr) (stream c-ptr)) -> i32)
+(extern-c c-event-wait "cuEventSynchronize" ((event c-ptr)) -> i32)
+(extern-c c-event-time "cuEventElapsedTime" ((out c-ptr) (from c-ptr) (to c-ptr)) -> i32)
+(extern-c c-event-end "cuEventDestroy_v2" ((event c-ptr)) -> i32)
+(extern-c c-aligned "aligned_alloc" ((align u64) (n u64)) -> c-ptr)
+(extern-c c-protect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+
+;; Kernel copy reads one span and writes another.
+(def- ptx () -> str
+  ".visible .entry copy(\n .param .u64 a,\n .param .u64 na,\n .param .u64 b,\n .param .u64 nb,\n .param .u32 m\n)\n{\n}\n")
+
+;; Fails unless a call returned status want.
+(def- gives! ((what str) (got i64) (want i64)) -> bool (n/assert! (fx= got want) (cat what ": status " (str got) ", want " (str want))))
+
+;; Address of 64 KiB of memory with 64 KiB behind it that nobody may read or write. No host has larger pages.
+(def- fence! () -> int !ffi
+  (let ((p (c-aligned 65536 131072)))
+    (n/assert! (not (ffi-ptr-null? p)) "aligned_alloc")
+    (n/status! (c-protect (+ p 65536) 65536 0) "mprotect")
+    p))
+
+;; Gives the memory of fence! back.
+(def- unfence! ((p int)) -> bool !ffi (n/status! (c-protect (+ p 65536) 65536 3) "mprotect") (n/free! p))
+
+;; Loads PTX text, whose NUL is the last byte before the fence.
+(def- load! ((fence int) (out int) (text str)) -> i64 !ffi
+  (let ((p (+ fence (fx- 65535 (len text)))))
+    (put-text! p text 0)
+    (c-load out p 0 0 0)))
+
+;; Looks up a kernel in module m by its name, whose NUL is the last byte before the fence.
+(def- lookup! ((fence int) (out int) (m int) (name str)) -> i64 !ffi
+  (let ((p (+ fence (fx- 65535 (len name)))))
+    (put-text! p name 0)
+    (c-function out m p)))
+
+;; Writes text from byte i on and a NUL to p.
+(def- put-text! ((p int) (text str) (i i64)) -> bool !ffi
+  (if (fx= i (len text)) (progn (ffi-write-u8 p i 0) t) (progn (ffi-write-u8 p i (byte text i)) (put-text! p text (fx+ i 1)))))
+
+;; Status of a launch of f on a grid of gx blocks with the 64-bit parameters wide, and if narrow is true with one of 32 bits.
+;; The last entry of the argument list is the last word before the fence.
+(def- launch! ((fence int) (f int) (gx i64) (wide (list int)) (narrow bool)) -> i64 !ffi
+  (let* ((cells (n/exact-u64s wide)) (last (n/exact-i32s (list 7))) (n (len wide))
+         (args (+ fence (fx- 65536 (fx* 8 (if narrow (fx+ n 1) n))))))
+    (put-pointers! args cells n 0)
+    (if narrow (ffi-write-ptr args (fx* 8 n) last) nil)
+    (let ((rc (c-launch f gx 1 1 64 1 1 0 0 args 0)))
+      (n/free-all! (list cells last))
+      rc)))
+
+;; Writes the addresses of the 64-bit cells i to n - 1 to args.
+(def- put-pointers! ((args int) (cells int) (n i64) (i i64)) -> bool !ffi
+  (if (fx= i n) t (progn (ffi-write-ptr args (fx* 8 i) (+ cells (fx* 8 i))) (put-pointers! args cells n (fx+ i 1)))))
+
+;; Handle that a call stores in the cell out, with the top byte that every handle must have. The cell starts with other bits.
+(def- made! ((what str) (tag i64) (out int) (call (fn () i64 !ffi))) -> int !ffi
+  (n/fill! out 90 8)
+  (gives! what (call) 0)
+  (let ((h (ffi-read-u64 out 0)))
+    (n/assert! (and (= (u64-shr h 56) tag) (>= (u64-and h 72057594037927935) 16384)) (cat what ": top byte of " (str h)))
+    h))
+
+;; The calls that the stand-in does not support give status want. The test finds each of them in the trace.
+(def- check-unsupported! ((out int) (host int) (want i64)) -> bool !ffi
+  (gives! "cuMemcpyDtoH_v2" (c-download host 4096 16) want)
+  (gives! "cuEventCreate" (c-event out 0) want)
+  (gives! "cuEventRecord" (c-event-record 8192 0) want)
+  (gives! "cuEventSynchronize" (c-event-wait 8192) want)
+  (gives! "cuEventElapsedTime" (c-event-time out 8192 8193) want)
+  (gives! "cuEventDestroy_v2" (c-event-end 8192) want))
+
+;; Ends of a context and lookups of a kernel, whose name nobody may read, give status want when there is no context.
+(def- check-absent! ((fence int) (out int) (want i64)) -> bool !ffi
+  (gives! "end of no context" (c-destroy 16384) want)
+  (gives! "function with an unreadable name" (c-function out 8192 (+ fence 65536)) want))
+
+;; Calls before cuInit and without a context. A refused cuInit neither starts nor ends anything.
+(def- check-start! ((fence int) (out int) (host int)) -> bool !ffi
+  (gives! "context before cuInit" (c-context out 0 0) 3)
+  (check-unsupported! out host 3)
+  (check-absent! fence out 3)
+  (gives! "cuInit with flags" (c-init 1) 1)
+  (gives! "device after a refused cuInit" (c-device out 0) 3)
+  (gives! "context after a refused cuInit" (c-context out 0 0) 3)
+  (gives! "cuInit" (c-init 0) 0)
+  (gives! "second cuInit with flags" (c-init 1) 1)
+  (gives! "second device" (c-device out 1) 101)
+  (gives! "device" (c-device out 0) 0)
+  (gives! "memory without a context" (c-alloc out 16) 201)
+  (gives! "module without a context" (load! fence out (ptx)) 201)
+  (gives! "wait without a context" (c-sync) 201)
+  (check-unsupported! out host 201)
+  (check-absent! fence out 201))
+
+;; Spans and lifetimes of memory. bad turns a handle into one whose top byte is wrong.
+(def- check-memory! ((tag i64) (out int) (host int) (bad (fn (int) int))) -> bool !ffi
+  (let ((p (made! "memory" tag out (lambda () -> i64 (c-alloc out 16)))))
+    (gives! "empty block" (c-alloc out 0) 1)
+    (gives! "upload to another top byte" (c-upload (bad p) host 16) 1)
+    (gives! "upload past the end" (c-upload (+ p 1) host 16) 1)
+    (gives! "free of another top byte" (c-free (bad p)) 1)
+    (gives! "free inside a block" (c-free (+ p 4)) 1)
+    (gives! "free" (c-free p) 0)
+    (gives! "second free" (c-free p) 1)
+    (gives! "upload after free" (c-upload p host 16) 1)))
+
+;; Every beginning of text from n bytes on down to 1 byte is refused as PTX.
+(def- check-cut! ((fence int) (out int) (text str) (n i64)) -> bool !ffi
+  (if (fx= n 0) t (progn (gives! (cat "PTX " (sub text 0 n)) (load! fence out (sub text 0 n)) 218) (check-cut! fence out text (fx- n 1)))))
+
+;; PTX of kernel name whose parameters have the types in kinds.
+(def- kernel ((name str) (kinds (list str))) -> str (cat ".entry " name "(.param ." (string-join kinds " a, .param .") " a)\n{\n}\n"))
+
+;; Lifetimes of modules and what a launch may read.
+(def- check-modules! ((fence int) (tag i64) (out int) (host int) (bad (fn (int) int))) -> bool !ffi
+  (gives! "text without a kernel" (load! fence out "no kernel") 218)
+  (check-cut! fence out ".entry copy(.param .u" 21)
+  (let* ((copy! (lambda ((f int) (gx i64) (a int) (na i64) (b int)) -> i64 (launch! fence f gx (list a na b 16) t)))
+         (m (made! "module" tag out (lambda () -> i64 (load! fence out (ptx)))))
+         (f (made! "function" tag out (lambda () -> i64 (lookup! fence out m "copy"))))
+         (a (made! "memory" tag out (lambda () -> i64 (c-alloc out 16)))) (b (made! "memory" tag out (lambda () -> i64 (c-alloc out 16)))))
+    (gives! "unknown kernel" (lookup! fence out m "copy2") 500)
+    (gives! "launch that reads unwritten memory" (copy! f 1 a 16 b) 1)
+    (gives! "upload of a part" (c-upload a host 8) 0)
+    (gives! "launch that reads half-written memory" (copy! f 1 a 16 b) 1)
+    (gives! "upload" (c-upload a host 16) 0)
+    (gives! "launch past the end" (copy! f 1 a 17 b) 1)
+    (gives! "launch of no blocks" (copy! f 0 a 16 b) 1)
+    (gives! "launch of another top byte" (copy! (bad f) 1 a 16 b) 400)
+    (gives! "launch on another top byte" (copy! f 1 (bad a) 16 b) 1)
+    (gives! "launch" (copy! f 1 a 16 b) 0)
+    (gives! "launch that reads what a kernel wrote" (copy! f 1 b 16 a) 0)
+    (gives! "unload of another top byte" (c-unload (bad m)) 400)
+    (gives! "unload" (c-unload m) 0)
+    (gives! "second unload" (c-unload m) 400)
+    (gives! "function of an unloaded module" (lookup! fence out m "copy") 400)
+    (gives! "launch from an unloaded module" (copy! f 1 a 16 b) 400)
+    (gives! "free" (c-free a) 0)
+    (gives! "free" (c-free b) 0)))
+
+;; A launch needs whole spans, with 2, 4 and 2 bytes per element for the kernel here, and pairs of 64-bit parameters.
+(def- check-spans! ((fence int) (tag i64) (out int) (host int)) -> bool !ffi
+  (let* ((load (lambda ((name str) (kinds (list str))) -> (pair int int)
+                 (let ((m (made! name tag out (lambda () -> i64 (load! fence out (kernel name kinds))))))
+                   (cons m (made! name tag out (lambda () -> i64 (lookup! fence out m name)))))))
+         (dot (load "dlrm_dot_interact_concat_f16_f32_f16" (list "u64" "u64" "u64" "u64" "u64" "u64" "u32")))
+         (odd (load "copy" (list "u64" "u64" "u64"))) (new (load "unknown" (list "u64" "u64" "u32")))
+         (a (made! "memory" tag out (lambda () -> i64 (c-alloc out 16)))) (b (made! "memory" tag out (lambda () -> i64 (c-alloc out 16))))
+         (spans! (lambda ((na int) (nb int) (nc int)) -> i64 (launch! fence (cdr dot) 1 (list a na a nb b nc) t))))
+    (gives! "upload" (c-upload a host 16) 0)
+    (gives! "16 of 16 bytes" (spans! 8 4 8) 0)
+    (gives! "first span twice too long" (spans! 16 4 8) 1)
+    (gives! "second span twice too long" (spans! 8 8 8) 1)
+    (gives! "second span four times too long" (spans! 8 16 8) 1)
+    (gives! "output twice too long" (spans! 8 4 16) 1)
+    (gives! "span whose bytes overflow" (spans! 8 4611686018427387904 8) 1)
+    (gives! "odd number of 64-bit parameters" (launch! fence (cdr odd) 1 (list a 16 b) nil) 1)
+    (gives! "kernel of unknown element sizes" (launch! fence (cdr new) 1 (list a 16) t) 801)
+    (gives! "free" (c-free a) 0)
+    (gives! "free" (c-free b) 0)
+    (gives! "unload" (c-unload (car dot)) 0)
+    (gives! "unload" (c-unload (car odd)) 0)
+    (gives! "unload" (c-unload (car new)) 0)))
+
+;; n whole lives of a context. Each starts with cuInit and has the numbers of the first one, and its end finds nothing alive,
+;; not even the module that was refused.
+(def- rounds! ((fence int) (tag i64) (out int) (ctx int) (n i64)) -> bool !ffi
+  (if (fx= n 0) t
+    (progn
+      (gives! "cuInit of a round" (c-init 0) 0)
+      (n/assert! (= (made! "context of a round" tag out (lambda () -> i64 (c-context out 0 0))) ctx) "same context")
+      (let ((m (made! "module of a round" tag out (lambda () -> i64 (load! fence out (ptx)))))
+            (p (made! "memory of a round" tag out (lambda () -> i64 (c-alloc out 16)))))
+        (n/assert! (= m (+ ctx 16384)) "first module of a context")
+        (n/assert! (= p (+ ctx 49152)) "first memory of a context")
+        (gives! "64-bit parameter after a 32-bit one" (load! fence out (kernel "copy" (list "u32" "u64"))) 218)
+        (gives! "free of a round" (c-free p) 0)
+        (gives! "unload of a round" (c-unload m) 0)
+        (gives! "end of a round" (c-destroy ctx) 0))
+      (rounds! fence tag out ctx (fx- n 1)))))
+
+;; The end of a context ends all that is in it and leaves the stand-in as it was before cuInit.
+(def- check-contexts! ((fence int) (tag i64) (out int) (host int) (ctx int) (bad (fn (int) int))) -> bool !ffi
+  (let* ((p (made! "memory" tag out (lambda () -> i64 (c-alloc out 16))))
+         (m (made! "module" tag out (lambda () -> i64 (load! fence out (ptx))))))
+    (gives! "second context" (c-context out 0 0) 1)
+    (gives! "end of another top byte" (c-destroy (bad ctx)) 201)
+    (gives! "end of the context" (c-destroy ctx) 0)
+    (gives! "second end" (c-destroy ctx) 3)
+    (gives! "memory after the end" (c-free p) 3)
+    (gives! "device after the end" (c-device out 0) 3)
+    (gives! "context after the end" (c-context out 0 0) 3)
+    (rounds! fence tag out ctx 130)
+    (gives! "cuInit after the end" (c-init 0) 0)
+    (n/assert! (= (made! "next context" tag out (lambda () -> i64 (c-context out 0 0))) ctx) "the next context has the first number")
+    (gives! "old memory" (c-upload p host 16) 1)
+    (gives! "old module" (c-unload m) 400)
+    (made! "new memory" tag out (lambda () -> i64 (c-alloc out 16)))
+    (gives! "wait" (c-sync) 0)
+    (gives! "end of the next context" (c-destroy ctx) 0)))
+
+;; Runs every group.
+(def main () -> i64 (!io !ffi)
+  (let* ((tag (or (s/parse-int-strict (nth 1 (sys-argv))) -1)) (out (n/malloc! 8)) (host (n/exact-u64s (list 1 2))) (fence (fence!))
+         (flip (* 180 72057594037927936)) (bad (lambda ((h int)) -> int (if (fx= tag 0) (+ h flip) (- h flip)))))
+    (check-start! fence out host)
+    (let ((ctx (made! "context" tag out (lambda () -> i64 (c-context out 0 0)))))
+      (check-memory! tag out host bad)
+      (check-unsupported! out host 801)
+      (check-modules! fence tag out host bad)
+      (check-spans! fence tag out host)
+      (check-contexts! fence tag out host ctx bad))
+    (unfence! fence)
+    (n/free-all! (list out host))
+    (print (cat "QSERVE_STAND_IN_REFUSALS_OK top byte " (str tag)))
+    0))

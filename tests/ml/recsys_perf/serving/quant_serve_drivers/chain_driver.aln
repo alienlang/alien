@@ -1,0 +1,94 @@
+;;; Launches the kernels of the quantized DLRM serving engine in order through the CUDA driver API: bottom MLP, embedding bags,
+;;; dot interaction and top MLP, for one sample and for a batch of 32. m13_cr19_quant_serve_test.aln runs it on a GPU under
+;;; compute-sanitizer, and on any host with libcuda_stand_in.als.
+;;; Usage: chain_driver <directory with a name.ptx for each kernel>. Exits with 0, 1 for a failed launch, 2 without a directory,
+;;; or 77 without a GPU. Any other failed call is an error that names it.
+
+(import ml_cuda_driver_fixture :as cu)
+(import ml_test_native :as n)
+
+;; The integers from i to e - 1, mapped by f.
+(def- mapped ((f (fn (i64) i64)) (i i64) (e i64)) -> (list i64) (if (fx>= i e) nil (cons (f i) (mapped f (fx+ i 1) e))))
+
+;; Device buffers for batch b as (name bytes contents). The contents are zeros, int32 values, or nil for what a kernel writes.
+;; There are 2 tables of 16 rows by 32, 2 indices in each of the 2 b bags, and 35 inputs to the top MLP. Weights have 4 bits.
+(def- buffers ((b i64)) -> (list any)
+  (let* ((bags (fx* 2 b)) (indices (fx* 2 bags)))
+    (list (list "x" (fx* b 32) 'zeros) (list "bottom-w" 256 'zeros) (list "bottom-qp" 256 'zeros) (list "bottom-bias" 64 'zeros)
+          (list "bottom-out" (fx* b 64) nil) (list "rows" 256 'zeros) (list "rows-qp" 64 'zeros)
+          (list "indices" (fx* 4 indices) (mapped (lambda ((i i64)) -> i64 (fxmod i 8)) 0 indices))
+          (list "offsets" (fx* 4 (fx+ bags 1)) (mapped (lambda ((i i64)) -> i64 (fx* 2 i)) 0 (fx+ bags 1)))
+          (list "table-offsets" 8 (list 0 8)) (list "embeddings" (fx* bags 128) nil) (list "interactions" (fx* b 70) nil)
+          (list "top-w" 18 'zeros) (list "top-qp" 8 'zeros) (list "top-bias" 2 'zeros) (list "logits" (fx* b 2) nil))))
+
+;; Allocates every buffer. The result maps its name to its address.
+(def- alloc-all! ((lib int) (rows (list any)) (acc (map str int))) -> (map str int) !ffi
+  (if (null rows) acc (alloc-all! lib (cdr rows) (put acc (nth 0 (car rows)) (cu/alloc! lib (nth 1 (car rows)))))))
+
+;; Uploads the contents of every buffer that has some, each from a host block of exactly its size.
+(def- upload-all! ((lib int) (rows (list any)) (at (map str int))) -> bool !ffi
+  (if (null rows) t
+    (let* ((row (car rows)) (bytes (nth 1 row)) (contents (nth 2 row)))
+      (if (null contents) nil
+        (let ((h (if (pairp contents) (n/exact-i32s contents) (n/malloc! bytes))))
+          (if (pairp contents) nil (n/fill! h 0 bytes))
+          (cu/up! lib (get at (car row)) h bytes)
+          (n/free! h)))
+      (upload-all! lib (cdr rows) at))))
+
+;; Frees every buffer.
+(def- free-all! ((lib int) (rows (list any)) (at (map str int))) -> bool !ffi
+  (if (null rows) t (progn (cu/free! lib (get at (nth 0 (car rows)))) (free-all! lib (cdr rows) at))))
+
+;; The 64-bit parameters for the pairs of a buffer name and a number of elements in xs.
+(def- spans ((at (map str int)) (xs (list any))) -> (list int)
+  (if (null xs) nil (cons (get at (car xs)) (cons (cadr xs) (spans at (cddr xs))))))
+
+;; Launches a grid of gx by gy blocks of bx threads. Reports a failure, after which the chain goes on to free its buffers.
+(def- launch! ((lib int) (what str) (kernel int) (gx i64) (gy i64) (bx i64) (wide (list int)) (narrow (list i64))) -> bool (!io !ffi)
+  (let* ((p (cu/params! wide narrow)) (rc (cu/launch! lib kernel gx gy 1 bx (car p))))
+    (n/free-all! (list (car p) (cdr p)))
+    (if (fx= rc 0) t (progn (print-err (cat "launch of " what ": rc=" (str rc))) nil))))
+
+;; The four launches and the wait for them. The top MLP has 1 output and adds no activation.
+(def- run-kernels! ((lib int) (at (map str int)) (b i64) (cores bool) (mlp int) (bags-fn int) (interact int)) -> bool (!io !ffi)
+  (let* ((bags (fx* 2 b)) (per-launch (if cores 32 8)) (gy (if cores (fx/ (fx+ b 63) 64) b))
+         (bottom (launch! lib "bottom MLP" mlp (fx/ 32 per-launch) gy 128
+                          (spans at (list "x" (fx* b 16) "bottom-w" 256 "bottom-qp" 64 "bottom-bias" 32
+                                          "x" (fx* b 16) "bottom-out" (fx* b 32)))
+                          (list b 32 16 1 1)))
+         (bag (launch! lib "embedding bags" bags-fn (fx/ (fx+ bags 31) 32) 1 256
+                       (spans at (list "rows" 256 "rows-qp" 32 "indices" (fx* 2 bags) "offsets" (fx+ bags 1) "table-offsets" 2
+                                       "embeddings" (fx* bags 32)))
+                       (list 2 b 32 16 (fx* 2 bags))))
+         (dot (launch! lib "dot interaction" interact b 1 256
+                       (spans at (list "bottom-out" (fx* b 32) "embeddings" (fx* bags 32) "interactions" (fx* b 35))) (list b 2 32 35)))
+         (top (launch! lib "top MLP" mlp 1 gy 128
+                       (spans at (list "interactions" (fx* b 35) "top-w" 18 "top-qp" 2 "top-bias" 1 "interactions" (fx* b 35) "logits" b))
+                       (list b 1 35 0 1)))
+         (sync (cu/sync lib)))
+    (if (fx= sync 0) nil (print-err (cat "cuCtxSynchronize: rc=" (str sync))))
+    (and bottom bag dot top (fx= sync 0))))
+
+;; The chain for batch b, with the tensor-core MLP kernel or the one for few samples.
+(def- run-chain! ((lib int) (dir str) (b i64) (cores bool)) -> bool (!io !fs-ro !ffi)
+  (let* ((load (lambda ((nm str)) -> (pair int int) (cu/load! lib nm (read-file (cat dir "/" nm ".ptx")))))
+         (bags (load "alien_tbe_q4_qpf16_fwd_f32_sum_uw")) (mlp (load (if cores "alien_qmlp_q4_tc_f16" "alien_qmlp_q4_gemv_f16")))
+         (interact (load "dlrm_dot_interact_concat_f16_f32_f16")) (rows (buffers b)) (at (alloc-all! lib rows (map))))
+    (upload-all! lib rows at)
+    (let ((ok (run-kernels! lib at b cores (cdr mlp) (cdr bags) (cdr interact))))
+      (free-all! lib rows at)
+      (cu/unload! lib (car bags))
+      (cu/unload! lib (car mlp))
+      (cu/unload! lib (car interact))
+      ok)))
+
+;; Runs both chains, the second one also when the first has failed.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2
+      (let* ((lib (cu/open!)) (ctx (cu/context! lib)))
+        (if (= ctx 0) 77
+          (let* ((one (run-chain! lib (car args) 1 nil)) (many (run-chain! lib (car args) 32 t)))
+            (cu/destroy! lib ctx)
+            (if (and one many) 0 1)))))))

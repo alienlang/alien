@@ -1,0 +1,51 @@
+;;; What the parts of plan_unit_driver.aln share: a CPU session, its slots, and calls that report an error as text.
+
+(module rt_plan_drivers.plan_unit_kit
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import w50_c :as rt)
+  (export session! end-session! slot-at alloc! no-alloc! Report report-code report-message report! code-of text-of number-cell)
+
+  ;; A zeroed session. Its file descriptors are closed.
+  (def session! () -> int !ffi (c/new "RtState" "dir_fd" -1 "lock_fd" -1 "handle_seed" 1))
+
+  ;; Frees what the runtime allocated for the session, whose block belongs to the caller's scope.
+  (def end-session! ((st int)) -> bool !ffi
+    (rt/rt_host_pool_drain st)
+    (k/take-back! (c/get st "RtState.plan_scratch"))
+    t)
+
+  ;; Address of slot i.
+  (def slot-at ((st int) (i i64)) -> int !ffi (c/at st "RtState.slots" i))
+
+  ;; Where a call puts its error code (64 bytes) and message (256 bytes).
+  (struct Report (code int) (message int))
+  ;; A new one, full of bytes that end no string.
+  (def report! () -> Report !ffi (make-report (k/dirty 64 90) (k/dirty 256 165)))
+
+  ;; The string at the start of the n bytes at p, which must have its NUL.
+  (def- string-in ((what str) (p int) (n i64)) -> str !ffi
+    (let* ((all (ffi-read-str p n)) (end (string-find all (bytes-byte 0) 0)))
+      (k/chk! (cat what " ends with a NUL") (fx>= end 0))
+      (sub all 0 end)))
+  ;; The error code that a call left.
+  (def code-of ((r Report)) -> str !ffi (string-in "error code" (report-code r) 64))
+  ;; Its message.
+  (def text-of ((r Report)) -> str !ffi (string-in "error message" (report-message r) 256))
+
+  ;; A cell for one 32-bit result that holds no plausible one yet.
+  (def number-cell () -> int !ffi (k/dirty 4 90))
+
+  ;; Allocates a slot of n elements and returns its index and handle.
+  (def alloc! ((st int) (type i64) (n i64)) -> (pair i64 int) !ffi
+    (let* ((r (report!)) (h (k/dirty 8 90)) (i (rt/rt_alloc_slot st type n h (report-message r) 256)))
+      (k/chk! "slot allocated" (fx> i 0))
+      (k/chk! "handle written" (not (k/filled? h 90 0 8)))
+      (cons i (ffi-read-u64 h 0))))
+
+  ;; An allocation that must fail with a message about why.
+  (def no-alloc! ((st int) (n int) (why str)) -> bool !ffi
+    (let ((r (report!)))
+      (k/chk! (cat "no slot: " why) (fx= (rt/rt_alloc_slot st (c/enum "DT_F32") n (k/dirty 8 90) (report-message r) 256) -1))
+      (k/chk! (cat "message: " why) (s/contains (text-of r) why)))))

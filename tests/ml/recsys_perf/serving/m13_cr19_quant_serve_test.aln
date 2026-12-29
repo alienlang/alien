@@ -12,6 +12,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_test_target :only (host-target))
+(import valgrind_support :as vgs)
 (import ml_recsys_perf_effect_helpers :only (sanitize-enabled-p))
 (import ml_recsys_perf_pure_helpers :only (p-refs))
 
@@ -505,85 +507,110 @@
         (if (eq (at res 0) 'err) (error (str (at res 1))) t)))))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 3 (ALIEN_CR19_SANITIZE=1): compute-sanitizer on End-to-End Kernel Chain
+;; Gate 3: the End-to-End Kernel Chain through the CUDA Driver API, on a Stand-in and (ALIEN_CR19_SANITIZE=1) under compute-sanitizer
 ;; ---------------------------------------------------------------------------
 
-;; Minimal C11 CUDA Driver-API harness launching the 3 composed kernels (bot MLP -> TBE -> dot-interact -> top MLP).
-(def- c-sanitize-driver () -> str
-  (string-join
-    (list
-      "#define _POSIX_C_SOURCE 200809L"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <stdint.h>"
-      "#include <string.h>"
-      "#include <dlfcn.h>"
-      "typedef int CUresult; typedef int CUdevice; typedef void* CUcontext; typedef void* CUmodule;"
-      "typedef void* CUfunction; typedef uint64_t CUdeviceptr;"
-      "static CUresult (*p_init)(unsigned); static CUresult (*p_dev)(CUdevice*,int);"
-      "static CUresult (*p_ctx)(CUcontext*,unsigned,CUdevice); static CUresult (*p_ctxd)(CUcontext);"
-      "static CUresult (*p_load)(CUmodule*,const void*,unsigned,void*,void**);"
-      "static CUresult (*p_unload)(CUmodule); static CUresult (*p_fn)(CUfunction*,CUmodule,const char*);"
-      "static CUresult (*p_alloc)(CUdeviceptr*,size_t); static CUresult (*p_free)(CUdeviceptr);"
-      "static CUresult (*p_h2d)(CUdeviceptr,const void*,size_t);"
-      "static CUresult (*p_launch)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);"
-      "static CUresult (*p_sync)(void);"
-      "static char *rd(const char *p){FILE *f=fopen(p,\"rb\");if(!f)return NULL;fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);char *b=malloc((size_t)n+1);if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return NULL;}b[n]=0;fclose(f);return b;}"
-      "static int lmod(const char *d, const char *n, CUmodule *m, CUfunction *f){char p[512];snprintf(p,512,\"%s/%s.ptx\",d,n);char *s=rd(p);if(!s)return 1;int r=(p_load(m,s,0,NULL,NULL)!=0||p_fn(f,*m,n)!=0);free(s);return r;}"
-      "static int run_chain(const char *dir, int B, int tc) {"
-      "  const uint32_t T=2, D=32, IN=16, IDIM=35, RPT=8, NR=16, NB=T*(uint32_t)B, NNZ=NB*2;"
-      "  CUmodule mt, mm, mi; CUfunction ft, fm, fi;"
-      "  const char *nt=\"alien_tbe_q4_qpf16_fwd_f32_sum_uw\";"
-      "  const char *nm=tc?\"alien_qmlp_q4_tc_f16\":\"alien_qmlp_q4_gemv_f16\";"
-      "  const char *ni=\"dlrm_dot_interact_concat_f16_f32_f16\";"
-      "  if(lmod(dir,nt,&mt,&ft)||lmod(dir,nm,&mm,&fm)||lmod(dir,ni,&mi,&fi)) return 1;"
-      "  CUdeviceptr dx,dbw,dbqp,dbb,dbot,dew,deqp,didx,doff,dtoff,dembs,dinter,dtw,dtqp,dtb,dout;"
-      "  p_alloc(&dx,(size_t)B*IN*2); p_alloc(&dbw,(size_t)D*(IN/2)); p_alloc(&dbqp,(size_t)D*8); p_alloc(&dbb,(size_t)D*2);"
-      "  p_alloc(&dbot,(size_t)B*D*2); p_alloc(&dew,(size_t)NR*(D/2)); p_alloc(&deqp,(size_t)NR*4);"
-      "  p_alloc(&didx,(size_t)NNZ*4); p_alloc(&doff,(size_t)(NB+1)*4); p_alloc(&dtoff,(size_t)T*4);"
-      "  p_alloc(&dembs,(size_t)NB*D*4); p_alloc(&dinter,(size_t)B*IDIM*2);"
-      "  p_alloc(&dtw,(size_t)1*((IDIM+1)/2)); p_alloc(&dtqp,8); p_alloc(&dtb,2); p_alloc(&dout,(size_t)B*2);"
-      "  uint8_t *z=calloc(4096,1); uint32_t *ho=calloc(NB+1,4), *hi=calloc(NNZ,4), ht[2]={0,8};"
-      "  for(uint32_t i=0;i<=NB;i++) ho[i]=i*2; for(uint32_t i=0;i<NNZ;i++) hi[i]=i%RPT;"
-      "  p_h2d(dx,z,(size_t)B*IN*2); p_h2d(dbw,z,(size_t)D*(IN/2)); p_h2d(dbqp,z,(size_t)D*8); p_h2d(dbb,z,(size_t)D*2);"
-      "  p_h2d(dew,z,(size_t)NR*(D/2)); p_h2d(deqp,z,(size_t)NR*4); p_h2d(didx,hi,(size_t)NNZ*4);"
-      "  p_h2d(doff,ho,(size_t)(NB+1)*4); p_h2d(dtoff,ht,(size_t)T*4);"
-      "  p_h2d(dtw,z,(size_t)((IDIM+1)/2)); p_h2d(dtqp,z,8); p_h2d(dtb,z,2);"
-      "  uint64_t lx=(uint64_t)B*IN, lbw=(uint64_t)D*(IN/2), lbqp=(uint64_t)D*2, lbb=D, lbot=(uint64_t)B*D;"
-      "  uint32_t uB=(uint32_t)B, uD=D, uIN=IN, uA1=1, uA0=0, uF=1, uT=T, uNR=NR, uNNZ=NNZ, uID=IDIM, uN1=1;"
-      "  void *ab[17]={&dx,&lx,&dbw,&lbw,&dbqp,&lbqp,&dbb,&lbb,&dx,&lx,&dbot,&lbot,&uB,&uD,&uIN,&uA1,&uF};"
-      "  unsigned gxb=tc?(uD+31)/32:(uD+7)/8, gyb=tc?(uB+63)/64:uB;"
-      "  int err = p_launch(fm,gxb,gyb,1,128,1,1,0,NULL,ab,NULL)!=0;"
-      "  uint64_t lew=(uint64_t)NR*(D/2), leqp=(uint64_t)NR*2, li=NNZ, lo=NB+1, lt=T, lem=(uint64_t)NB*D;"
-      "  void *ae[17]={&dew,&lew,&deqp,&leqp,&didx,&li,&doff,&lo,&dtoff,&lt,&dembs,&lem,&uT,&uB,&uD,&uNR,&uNNZ};"
-      "  err |= p_launch(ft,(NB+31)/32,1,1,256,1,1,0,NULL,ae,NULL)!=0;"
-      "  uint64_t linter=(uint64_t)B*IDIM;"
-      "  void *ai[10]={&dbot,&lbot,&dembs,&lem,&dinter,&linter,&uB,&uT,&uD,&uID};"
-      "  err |= p_launch(fi,uB,1,1,256,1,1,0,NULL,ai,NULL)!=0;"
-      "  uint64_t ltw=(uint64_t)((IDIM+1)/2), ltqp=2, ltb=1, lout=(uint64_t)B;"
-      "  void *at[17]={&dinter,&linter,&dtw,&ltw,&dtqp,&ltqp,&dtb,&ltb,&dinter,&linter,&dout,&lout,&uB,&uN1,&uID,&uA0,&uF};"
-      "  unsigned gxt=1, gyt=tc?(uB+63)/64:uB;"
-      "  err |= p_launch(fm,gxt,gyt,1,128,1,1,0,NULL,at,NULL)!=0;"
-      "  err |= p_sync()!=0;"
-      "  free(z); free(ho); free(hi);"
-      "  p_free(dx);p_free(dbw);p_free(dbqp);p_free(dbb);p_free(dbot);p_free(dew);p_free(deqp);"
-      "  p_free(didx);p_free(doff);p_free(dtoff);p_free(dembs);p_free(dinter);p_free(dtw);p_free(dtqp);p_free(dtb);p_free(dout);"
-      "  p_unload(mt); p_unload(mm); p_unload(mi); return err;"
-      "}"
-      "int main(int argc, char **argv) {"
-      "  if(argc<2) return 2;"
-      "  void *h=dlopen(\"libcuda.so.1\",RTLD_NOW); if(!h) return 77;"
-      "  *(void**)&p_init=dlsym(h,\"cuInit\"); *(void**)&p_dev=dlsym(h,\"cuDeviceGet\");"
-      "  *(void**)&p_ctx=dlsym(h,\"cuCtxCreate_v2\"); *(void**)&p_ctxd=dlsym(h,\"cuCtxDestroy_v2\");"
-      "  *(void**)&p_load=dlsym(h,\"cuModuleLoadDataEx\"); *(void**)&p_unload=dlsym(h,\"cuModuleUnload\");"
-      "  *(void**)&p_fn=dlsym(h,\"cuModuleGetFunction\"); *(void**)&p_alloc=dlsym(h,\"cuMemAlloc_v2\");"
-      "  *(void**)&p_free=dlsym(h,\"cuMemFree_v2\"); *(void**)&p_h2d=dlsym(h,\"cuMemcpyHtoD_v2\");"
-      "  *(void**)&p_launch=dlsym(h,\"cuLaunchKernel\"); *(void**)&p_sync=dlsym(h,\"cuCtxSynchronize\");"
-      "  CUdevice dev; CUcontext ctx; if(p_init(0)!=0||p_dev(&dev,0)!=0||p_ctx(&ctx,0,dev)!=0) return 77;"
-      "  int err = run_chain(argv[1], 1, 0) | run_chain(argv[1], 32, 1);"
-      "  p_ctxd(ctx); return err;"
-      "}")
-    "\n"))
+;; Runs a build step or fails with its output, which it returns.
+(def- step! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (check (cat what ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; Builds quant_serve_drivers/<name>.aln, linked with extra, and returns the program. chain_driver launches the 3 composed
+;; kernels (bot MLP -> TBE -> dot-interact -> top MLP) for B=1 and B=32.
+(def- build-driver! ((cc str) (dir str) (name str) (extra (list str))) -> str !exec
+  (let ((bin (cat dir "/" name)))
+    (step! (cat "compile " name)
+      (list (sh/getenv-or "ALIEN_BIN" "build/alien") "--target" (host-target) "--verify-ir" "-O2" "--lib-dir" "lib"
+            "--lib-dir" "tests/ml/recsys_perf"
+            "--file" (cat "tests/ml/recsys_perf/serving/quant_serve_drivers/" name ".aln") "--out-obj" (cat bin ".o")))
+    (step! (cat "link " name) (append (list cc (cat bin ".o") "-o" bin) (append extra (list "-ldl" "-lm"))))
+    bin))
+
+;; Writes the PTX of the chain's kernels, for B=1 and B=32, to dir.
+(def- write-chain-ptx! ((dir str)) -> bool (!fs !try)
+  (write-ks! dir (qs/quant-dlrm-serve-kernels-for "sm_80" (qs/make-quantdlrmcfg 1 2 32 16 '(32) '(1) 4 'f16 4 'f16)))
+  (write-ks! dir (qs/quant-dlrm-serve-kernels-for "sm_80" (qs/make-quantdlrmcfg 32 2 32 16 '(32) '(1) 4 'f16 4 'f16))))
+
+;; Runs argv on the stand-in in dir, whose handles have the top byte 0 or 180, and returns its standard output and error.
+(def- on-stand-in! ((dir str) (top i64) (argv (list str))) -> (pair str str) !exec
+  (let ((r (sh/exec-env (append (list (cons "LD_LIBRARY_PATH" dir) (cons "DYLD_LIBRARY_PATH" dir))
+                                (if (fx= top 0) nil (list (cons "QSERVE_TAGGED" "1")))) argv "")))
+    (check (cat (string-join argv " ") " on the stand-in, top byte " (str top) " (rc=" (str (at r 0)) "): " (at r 1) (at r 2))
+           (fx= (at r 0) 0))
+    (cons (at r 1) (at r 2))))
+
+;; The chain makes exactly the 120 accepted calls whose arguments hash to trace. The stand-in writes one line for each.
+(def- check-trace ((top i64) (out (pair str str)) (trace str)) -> bool
+  (check (cat "the chain prints nothing on success: " (car out)) (equal (car out) ""))
+  (check (cat "no refused call: " (cdr out)) (not (s/contains (cdr out) "!")))
+  (check (cat "120 calls, got " (cdr out)) (fx= (len (s/split-lines (s/trim (cdr out)))) 120))
+  (check (cat "calls with top byte " (str top) ", got sha256 " (s/bytes-to-hex (sha256 (cdr out))) ":\n" (cdr out))
+         (equal (s/bytes-to-hex (sha256 (cdr out))) trace)))
+
+;; The lines that start with one of letters.
+(def- lines-from ((letters str) (lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let ((rest (lines-from letters (cdr lines))))
+      (if (and (fx> (len (car lines)) 0) (s/contains letters (sub (car lines) 0 1))) (cons (car lines) rest) rest))))
+
+;; What stand_in_checks leaves in the trace of the six unsupported calls, before cuInit (3), without a context (201) and with one
+;; (801), and of the ends of contexts. Those give the number of modules and blocks still alive: 2 at first, none in 130 rounds
+;; although each had a refused module, and 1 at last.
+(def- refusal-log ((top i64)) -> (list str)
+  (let* ((plain "4000") (tagged "b400000000004000") (ctx (if (fx= top 0) plain tagged)) (other (if (fx= top 0) tagged plain))
+         (six (lambda ((status str)) -> (list str)
+                (list (cat "G 1000 10 ! " status) (cat "E 0 ! " status) (cat "R 2000 0 ! " status) (cat "W 2000 ! " status)
+                      (cat "T 2000 2001 ! " status) (cat "Y 2000 ! " status)))))
+    (append (six "3") (list "X 4000 ! 3") (six "c9") (list "X 4000 ! c9") (six "321")
+            (list (cat "X " other " ! c9") (cat "X " ctx " 2") (cat "X " ctx " ! 3"))
+            (copies 130 (cat "X " ctx " 0")) (list (cat "X " ctx " 1")))))
+
+;; n times line.
+(def- copies ((n i64) (line str)) -> (list str) (if (fx= n 0) nil (cons line (copies (fx- n 1) line))))
+
+;; Runs both drivers with plain and with tagged handles, each also under Memcheck. No kernel runs, so this says nothing about a GPU.
+(def- run-on-stand-in! ((dir str) (chain str) (refusals str) (vg (? str)) (cases (list any))) -> bool (!fs-ro !exec)
+  (if (null cases) t
+    (let* ((top (nth 0 (car cases))) (trace (nth 1 (car cases))) (want (cat "QSERVE_STAND_IN_REFUSALS_OK top byte " (str top)))
+           (log (string-join (refusal-log top) "\n"))
+           (memcheck (lambda ((argv (list str))) -> (list str)
+                       (vgs/valgrind-argv (str vg) dir
+                         (append (list "--quiet" "--error-exitcode=99" "--leak-check=full"
+                                       "--show-leak-kinds=all" "--errors-for-leak-kinds=all") argv))))
+           (refuses (lambda ((argv (list str))) -> bool
+                      (let ((out (on-stand-in! dir top argv)))
+                        (check (cat "stand-in refusals, top byte " (str top) ": " (car out)) (equal (s/trim (car out)) want))
+                        (check (cat "calls in the trace: " (cdr out))
+                               (equal (string-join (lines-from "GERWTYX" (s/split-lines (cdr out))) "\n") log))
+                        (check (cat "refused lookups of an unreadable name in the trace: " (cdr out))
+                               (and (s/contains (cdr out) "\nF 2000 ! 3\n") (s/contains (cdr out) "\nF 2000 ! c9\n")))))))
+      (check-trace top (on-stand-in! dir top (list chain dir)) trace)
+      (refuses (list refusals (str top)))
+      (if (null vg) nil
+        (progn (check-trace top (on-stand-in! dir top (memcheck (list chain dir))) trace)
+               (refuses (memcheck (list refusals (str top))))))
+      (run-on-stand-in! dir chain refusals vg (cdr cases)))))
+
+;; Gate 3a: the calls of the chain, on any host with a C compiler to link it. Everything is in a directory of its own, so no other
+;; gate can find this libcuda.so.1.
+(def- gate-stand-in! ((root str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cc (mh/find-cc)) (vg (sh/which "valgrind")))
+    (if (equal cc "") (progn (print "[SKIP] cr19_quant_serve_stand_in: C compiler not found") t)
+      (let* ((dir (cat root "/stand_in")) (_d (check (cat "make " dir) (sh/mkdir-p dir))) (lib (cat dir "/libcuda.so.1"))
+             (fake (s/split-lines (s/trim (step! "compile the stand-in"
+                     (list "build/alien-run" "--lib-dir" "lib" "tests/ml/w31_pure_drivers/als_object.aln"
+                           "tests/ml/recsys_perf/serving/quant_serve_drivers/libcuda_stand_in.als" (cat dir "/stand_in.o"))))))
+             (_l (step! "link the stand-in" (append (list cc "-shared") (append fake (list "-o" lib)))))
+             (chain (build-driver! cc dir "chain_driver" nil)) (refusals (build-driver! cc dir "stand_in_checks" (list lib))))
+        (write-chain-ptx! dir)
+        (run-on-stand-in! dir chain refusals vg
+          '((0 "972793ec1ee0b33022284bedd95437be86f28cfb3eaa0009f37aba3b44f67487")
+            (180 "7abd8f97578c5509c01150c56d34de163deeefcaefd4fa0cb95f2f4a48a02fa0")))
+        (if (null vg) (print "[SKIP] cr19_quant_serve_stand_in Memcheck: valgrind not found") nil)
+        (print (cat "[OK] cr19_quant_serve_stand_in (stand-in driver that runs no kernel: 120 driver calls of the B=1 + B=32 chain and the stand-in's refusals, "
+                    "plain and 0xb4-tagged handles" (if (null vg) "" ", Memcheck clean") ")"))
+        t))))
 
 ;; Writes QuantDlrmKSpec list to dir/<name>.ptx.
 (def- write-ks! ((dir str) (ks (list qs/QuantDlrmKSpec))) -> bool (!fs !try)
@@ -600,7 +627,7 @@
       (check (cat "compute-sanitizer " tl ": " (at rs 1) " " (at rs 2)) (fx= (at rs 0) 0))
       (run-san-tools! cs bpath dir (cdr tools)))))
 
-;; Optional Gate 3: compute-sanitizer memcheck + initcheck + synccheck on end-to-end serving chain.
+;; Optional Gate 3b: compute-sanitizer memcheck + initcheck + synccheck on end-to-end serving chain.
 (def- gate-sanitizer! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((cs (mh/find-cuda-tool "compute-sanitizer"))
         (cc (mh/find-cc)))
@@ -615,15 +642,8 @@
        (print "[SKIP] cr19_quant_serve_sanitizer: C compiler not found")
        t)
       (t
-       (let* ((c1 (qs/make-quantdlrmcfg 1 2 32 16 '(32) '(1) 4 'f16 4 'f16))
-              (c2 (qs/make-quantdlrmcfg 32 2 32 16 '(32) '(1) 4 'f16 4 'f16))
-              (_w1 (write-ks! dir (qs/quant-dlrm-serve-kernels-for "sm_80" c1)))
-              (_w2 (write-ks! dir (qs/quant-dlrm-serve-kernels-for "sm_80" c2)))
-              (cpath (cat dir "/cr19_quant_serve_san.c"))
-              (bpath (cat dir "/cr19_quant_serve_san"))
-              (_wc (write-file cpath (c-sanitize-driver)))
-              (rc (sh/exec-cmd (list cc "-std=c11" "-O2" cpath "-o" bpath "-ldl") "")))
-         (check (cat "cc sanitizer driver: " (at rc 2)) (fx= (at rc 0) 0))
+       (let ((bpath (build-driver! cc dir "chain_driver" nil)))
+         (write-chain-ptx! dir)
          (run-san-tools! cs bpath dir '("memcheck" "initcheck" "synccheck"))
          (print "[OK] cr19_quant_serve_sanitizer (memcheck=0, initcheck=0, synccheck=0 on B=1 GEMV + B=32 TC e2e chain)")
          t)))))
@@ -636,6 +656,7 @@
       (gate-cfg-and-pack!)
       (gate-safetensors!)
       (gate-ref-validation!)
+      (gate-stand-in! dir)
       (if (mh/cuda-enabled-p)
         (if (gate-gpu-e2e!) (gate-sanitizer! dir) nil)
         (if (mh/cuda-required-p)

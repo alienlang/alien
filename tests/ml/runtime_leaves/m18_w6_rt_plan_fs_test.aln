@@ -10,7 +10,7 @@
 ;;;           byte-identical .o + --no-cache + symlinked alien + symlinked --archive ancestor refusal,
 ;;;           and 0 leaked w6{p,g,v,e}_* dynamic globals in libalien_ml_rt.so (Linux ELF + Darwin)
 ;;;   Gate 3: Pure-Alien direct C-ABI driver + R2/R3/R4 regressions (C1, M2, M3 Big-O, M6, L3 words, L4) + seeded
-;;;           hostile fuzz across ALL 64 exported leaves + live C runtime unit tests (C1 live
+;;;           hostile fuzz across ALL 64 exported leaves + pure-Alien unit driver of the live C runtime (C1 live
 ;;;           rt_plan_lt_gemm_cpu + M4 0-malloc poisoned teardown with >256 scratch pointers) + Valgrind
 ;;;   Gate 4: Standalone plain-C alien_ml_rt.c --backend cpu (-Wall -Wextra -Werror) boots READY and
 ;;;           executes compiled plans (including C1/M2 live daemon checks + NaN-rejecting exact parity)
@@ -369,18 +369,21 @@
       (check-byte-identical! d1 d2 (cdr mods)))))
 
 ;; Gate 1: compiling ext/ml/rt_plan.h without -DALIEN_ML_HAVE_W6_PLAN_LEAVES must fail closed with #error.
-(def- gate1-fail-closed! ((cc str) (dir str)) -> bool (!io !fs !exec)
-  (let* ((src (sh/path-join dir "fail_closed.c"))
-         (obj (sh/path-join dir "fail_closed.o"))
-         (_w (write-file src "#include \"rt_plan.h\"\nint dummy(void) { return 0; }\n"))
-         (r (sh/exec-cmd (list cc "-std=c11" "-Iext/ml" "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W4A_LEAVES"
-                               "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES"
-                               "-c" src "-o" obj) "")))
+(def- gate1-fail-closed! ((cc str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list cc "-std=c11" "-Iext/ml" "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W4A_LEAVES"
+                              "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES"
+                              "-fsyntax-only" "-include" "rt_plan.h" "-x" "c" "/dev/null") "")))
     (check! "rt_plan.h must fail closed without -DALIEN_ML_HAVE_W6_PLAN_LEAVES"
             (and (not (fx= (at r 0) 0))
                  (s/contains (at r 2) "ALIEN_ML_HAVE_W6_PLAN_LEAVES")))
     (print "[PASS] Gate 1: rt_plan.h fails closed with #error without -DALIEN_ML_HAVE_W6_PLAN_LEAVES")
     t))
+
+;; Runs script, a program of tests/ml with its arguments, with the library directories roots, and returns its output lines.
+(def- run-script! ((what str) (roots (list str)) (script (list str))) -> (list str) (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (append (list (find-bin "build/alien-run" "alien-run") "--lib-dir" "lib") (append roots script)) "")))
+    (check! (cat what " failed: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (s/split-lines (s/trim (at r 1)))))
 
 ;; Checks shared library visibility for zero w6* dynamic leaks (Pure-Alien ELF64 on Linux, nm -gU on Darwin).
 (def- check-so-visibility! ((cc str) (dir str) (w6-a str) (darwin bool)) -> bool (!io !fs !fs-ro !exec)
@@ -392,18 +395,11 @@
                 (not (has-w6-sym? (s/split-lines (at nm-d 1))))))
       (check-elf64-so-no-w6-leaks! "ext/ml/build/libalien_ml_rt.so"))
     (let* ((so (sh/path-join dir (if darwin "libw6_vis_probe.dylib" "libw6_vis_probe.so")))
-           (pc (sh/path-join dir "w6_vis_probe.c"))
-           (_w (write-file pc (cat "#include <stdint.h>\n"
-                                   "extern int64_t w6g_segtree_build_static(void *, int64_t, void *, int64_t, int64_t);\n"
-                                   "extern int64_t w6e_op_ref_spec(int64_t);\n"
-                                   "__attribute__((visibility(\"default\"))) int64_t probe_entry(int64_t x) {\n"
-                                   "  return w6g_segtree_build_static(0, 0, 0, 0, x) + w6e_op_ref_spec(x);\n"
-                                   "}\n")))
-           (link-argv (if darwin
-                        (list cc "-std=c11" "-O2" "-fPIC" "-dynamiclib" "-fvisibility=hidden"
-                              pc w6-a "-Wl,-unexported_symbol,_w6*" "-o" so)
-                        (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-fvisibility=hidden"
-                              pc w6-a "-Wl,--exclude-libs,libalien_w6_plan_leaves.a" "-o" so)))
+           (probe (run-script! "compile visibility_probe.als" nil
+                    (list "tests/ml/w31_pure_drivers/als_object.aln" "tests/ml/runtime_leaves/rt_plan_drivers/visibility_probe.als"
+                          (sh/path-join dir "w6_vis_probe.o"))))
+           (link-argv (append (list cc (if darwin "-dynamiclib" "-shared"))
+                              (append probe (list w6-a (if darwin "-Wl,-unexported_symbol,_w6*" "-Wl,--exclude-libs,libalien_w6_plan_leaves.a") "-o" so))))
            (r-so (sh/exec-cmd link-argv ""))
            (_ok1 (check! (cat "build visibility probe shared lib failed: " (at r-so 2)) (fx= (at r-so 0) 0))))
       (if darwin
@@ -474,245 +470,35 @@
     (print "[PASS] Gate 2: Pure-Alien ELF64+Mach-O64 (parse=8 graph=5 valid=14 exec=37 total=64, 0 UND, 0 non-hidden, 64/64 production liveness), SHA-256 cache, M8 symlink guards, 0 .so leaks")
     w6-a))
 
-;; C11 live runtime unit test: C1 live rt_plan_lt_gemm_cpu + M2 mixed-prec bwd + M4 0-malloc poisoned teardown (>256 scratch).
-(def- rt-unit-c-src () -> str
-  (cat "#define main alien_ml_rt_daemon_main\n"
-       "#include \"ext/ml/alien_ml_rt.c\"\n"
-       "#undef main\n\n"
-       "#ifdef W6_WRAP_ALLOC\n"
-       "extern void *__real_malloc(size_t);\n"
-       "extern void *__real_calloc(size_t, size_t);\n"
-       "extern void *__real_realloc(void *, size_t);\n"
-       "static int g_track_alloc = 0;\n"
-       "static size_t g_alloc_calls = 0;\n"
-       "static size_t g_realloc_calls = 0;\n"
-       "void *__wrap_malloc(size_t n) { if (g_track_alloc) g_alloc_calls++; return __real_malloc(n); }\n"
-       "void *__wrap_calloc(size_t a, size_t b) { if (g_track_alloc) g_alloc_calls++; return __real_calloc(a, b); }\n"
-       "void *__wrap_realloc(void *p, size_t n) { if (g_track_alloc) g_realloc_calls++; return __real_realloc(p, n); }\n"
-       "#endif\n\n"
-       "#define UCHK(c, m) do { if (!(c)) { fprintf(stderr, \"UNIT FAIL: %s (line %d)\\n\", (m), __LINE__); return 1; } } while (0)\n\n"
-       "static int test_c1_m2_live_cpu(void) {\n"
-       "  RtState *st = (RtState *)calloc(1, sizeof(RtState)); UCHK(st != NULL, \"oom st\");\n"
-       "  st->dir_fd = -1; st->lock_fd = -1; st->handle_seed = 1u; st->is_cuda = false;\n"
-       "  uint64_t ha = 0, hb = 0, hbu8 = 0, hcu8 = 0, hbf = 0, hba = 0, hbb = 0, hbf32 = 0;\n"
-       "  char ec[64] = {0}, eb[256] = {0};\n"
-       "  float arena[4] = {1, 2, 3, 4}; st->arena_bind_ptr = arena; st->arena_bind_nbytes = sizeof(arena);\n"
-       "  UCHK(rt_alloc_slot(st, DT_F32, -1, &ha, eb, sizeof(eb)) == -1 && strstr(eb, \"negative\"), \"negative count\");\n"
-       "  UCHK(rt_alloc_slot(st, DT_F32, INT64_MAX, &ha, eb, sizeof(eb)) == -1 && strstr(eb, \"overflow\"), \"byte overflow\");\n"
-       "  UCHK(rt_alloc_slot(st, DT_F32, RT_MAX_SLOT_BYTES/4+1, &ha, eb, sizeof(eb)) == -1 && strstr(eb, \"limit\"), \"slot limit\");\n"
-       "  int ar = rt_alloc_slot(st, DT_F32, 4, &ha, eb, sizeof(eb));\n"
-       "  UCHK(ar > 0 && st->slots[ar].host_ptr == arena && st->slots[ar].arena_owned && arena[3] == 0 && !st->arena_bind_ptr, \"exact CPU arena\");\n"
-       "  rt_free_slot_idx(st, ar); RT_ASAN_UNPOISON(arena, sizeof(arena));\n"
-       "  st->arena_bind_ptr = arena; st->arena_bind_nbytes = sizeof(arena);\n"
-       "  ar = rt_alloc_slot(st, DT_F32, 0, &ha, eb, sizeof(eb));\n"
-       "  UCHK(ar > 0 && !st->slots[ar].arena_owned && !st->slots[ar].nbytes && !st->arena_bind_ptr, \"empty CPU slot\");\n"
-       "  rt_free_slot_idx(st, ar); eb[0] = 0; st->arena_bind_ptr = arena; st->arena_bind_nbytes = 8;\n"
-       "  int sa = rt_alloc_slot(st, DT_F32, 4, &ha, eb, sizeof(eb));\n"
-       "  UCHK(sa > 0 && !st->slots[sa].arena_owned && !st->arena_bind_ptr, \"mismatched CPU arena\");\n"
-       "  int sb = rt_alloc_slot(st, DT_F32, 4, &hb, eb, sizeof(eb));\n"
-       "  int sbu8 = rt_alloc_slot(st, DT_U8, 2, &hbu8, eb, sizeof(eb));\n"
-       "  int scu8 = rt_alloc_slot(st, DT_U8, 4, &hcu8, eb, sizeof(eb));\n"
-       "  int sbf = rt_alloc_slot(st, DT_F32, 2, &hbf, eb, sizeof(eb));\n"
-       "  UCHK(sa > 0 && sb > 0 && sbu8 > 0 && scu8 > 0 && sbf > 0, \"alloc cpu slots\");\n"
-       "  const uint64_t handles[] = {0, 1, RT_MAX_SLOTS-1, RT_MAX_SLOTS, RT_HANDLE_GEN_MASK, ha, hb, INT64_MAX, UINT64_MAX};\n"
-       "  for (size_t i = 0; i < sizeof(handles)/sizeof(handles[0]); ++i) {\n"
-       "    uint64_t h = handles[i], g = h >> RT_HANDLE_SLOT_BITS; int slot = rt_handle_slot(h);\n"
-       "    uint64_t next = (h + 1) & RT_HANDLE_GEN_MASK;\n"
-       "    UCHK(rt_advance_gen(h) == (next ? next : 1), \"handle generation wrap\");\n"
-       "    UCHK(slot == (int)(h & (RT_MAX_SLOTS - 1)), \"handle fields\");\n"
-       "    UCHK(rt_make_handle(slot, g) == h, \"handle round trip\");\n"
-       "  }\n"
-       "  RtPlanScratch *ps = rt_plan_ensure_scratch(st); RtCompiledPlan *pl = calloc(1, sizeof(*pl));\n"
-       "  UCHK(ps && pl, \"preflight scratch\"); RtPlanOp op = {.kind = POP_PAGED_ATTN_APPEND};\n"
-       "  op.dims[1] = op.dims[3] = 1; op.dims[4] = 4; pl->has_paged_append = true; pl->ops = &op; pl->n_ops = 1; pl->n_inputs = 2;\n"
-       "  RtSlot *inputs[] = {&st->slots[sa], &st->slots[sb]}; int fail_at = 0;\n"
-       "  for (int i = 0; i < 2; ++i) { op.refs[3+i].kind = REF_INPUT; op.refs[3+i].idx = i;\n"
-       "    inputs[i]->is_kv_pool = true; inputs[i]->kv_meta = (KvPoolMeta){1,1,1,4}; }\n"
-       "  memset(ps->out_buf, 0xff, sizeof(ps->out_buf));\n"
-       "  UCHK(rt_plan_kv_preflight(st, pl, inputs, ps, &fail_at, ec, eb, sizeof(eb)), \"KV preflight\");\n"
-       "  UCHK(w6v_resolve_don_bits(&ha, 8, st->slots, sizeof(st->slots), ps->out_buf, 8192) == -2, \"reject paged donation\");\n"
-       "  memset(ps->out_buf, 0xff, 4096);\n"
-       "  UCHK(w6v_resolve_don_bits(&hbf, 8, st->slots, sizeof(st->slots), ps->out_buf, 8192) == 1, \"allow ordinary donation\");\n"
-       "  for (int32_t i = 1; i < RT_MAX_SLOTS; ++i)\n"
-       "    UCHK(w6v_donate_check_outputs(&i, 4, ps->out_buf, 4096, 1) == (i != sbf), \"only the donated slot is in the set\");\n"
-       "  UCHK(ps->out_buf[4095] == (char)0xff && ps->out_buf[8200] == (char)0xff, \"slot set bounds\");\n"
-       "  /* 14 handles still fit the short form; the 15th switches both sets to bitmaps. */\n"
-       "  for (int nh = 13; nh <= 17; ++nh) { uint64_t dh[17]; int32_t ds[17]; RtPlanOp *pops = calloc(9, sizeof(*pops)); UCHK(pops, \"oom\");\n"
-       "    for (int i = 0; i < nh; ++i) { ds[i] = rt_alloc_slot(st, DT_F32, 4, &dh[i], eb, sizeof(eb)); UCHK(ds[i] > 0, \"slot set slots\"); }\n"
-       "    memset(ps->out_buf, 0xff, 4096); memset(ps->out_buf + 4096, 0, 4096);\n"
-       "    UCHK(w6v_resolve_don_bits(dh, nh * 8, st->slots, sizeof(st->slots), ps->out_buf, 8192) == 1, \"donate many\");\n"
-       "    for (int32_t i = 1; i < RT_MAX_SLOTS; ++i) { int in = 0; for (int j = 0; j < nh; ++j) in |= ds[j] == i;\n"
-       "      UCHK(w6v_donate_check_outputs(&i, 4, ps->out_buf, 4096, 1) == !in, \"donated set membership\"); }\n"
-       "    dh[nh - 1] = dh[0]; UCHK(w6v_resolve_don_bits(dh, nh * 8, st->slots, sizeof(st->slots), ps->out_buf, 8192) == -3, \"duplicate donation\");\n"
-       "    int nk = nh / 2; RtCompiledPlan kp = {.has_paged_append = true, .ops = pops, .n_ops = nk};\n"
-       "    for (int i = 0; i < 2 * nk; ++i) { RtSlot *s = &st->slots[ds[i]]; s->is_kv_pool = true; s->kv_meta = (KvPoolMeta){1,1,1,4};\n"
-       "      pops[i / 2].kind = POP_PAGED_ATTN_APPEND; pops[i / 2].dims[1] = pops[i / 2].dims[3] = 1; pops[i / 2].dims[4] = 4;\n"
-       "      pops[i / 2].refs[3 + i % 2].kind = REF_HANDLE; pops[i / 2].refs[3 + i % 2].handle = rt_make_handle(ds[i], s->gen); }\n"
-       "    memset(ps->out_buf, 0xff, sizeof(ps->out_buf));\n"
-       "    UCHK(rt_plan_kv_preflight(st, &kp, inputs, ps, &fail_at, ec, eb, sizeof(eb)), \"many KV pools\");\n"
-       "    for (int i = 0; i < 2 * nk; ++i) { uint64_t one = rt_make_handle(ds[i], st->slots[ds[i]].gen);\n"
-       "      UCHK(w6v_resolve_don_bits(&one, 8, st->slots, sizeof(st->slots), ps->out_buf, 8192) == -2, \"every paged pool is refused\"); }\n"
-       "    UCHK(w6v_resolve_don_bits(&hbf, 8, st->slots, sizeof(st->slots), ps->out_buf, 8192) == 1, \"other slots stay donatable\");\n"
-       "    pops[nk - 1].refs[4].handle = pops[0].refs[3].handle; free(kp.kv_undo); kp.kv_undo = NULL;\n"
-       "    UCHK(!rt_plan_kv_preflight(st, &kp, inputs, ps, &fail_at, ec, eb, sizeof(eb)) && fail_at == nk - 1, \"aliased KV pool\");\n"
-       "    for (int i = 0; i < nh; ++i) { st->slots[ds[i]].is_kv_pool = false; rt_free_slot_idx(st, ds[i]); }\n"
-       "    free(kp.kv_undo); free(pops); }\n"
-       "  op.refs[7].kind = REF_HANDLE; op.refs[7].handle = ha ^ (1ULL << RT_HANDLE_SLOT_BITS);\n"
-       "  UCHK(!rt_plan_ref_handles_live(st, pl), \"stale final sparse ref\");\n"
-       "  inputs[0]->is_kv_pool = inputs[1]->is_kv_pool = false; free(pl->kv_undo); free(pl);\n"
-       "  float av[4] = {1.f, 2.f, 3.f, 4.f}, bv[4] = {2.f, 0.f, 0.f, 3.f};\n"
-       "  memcpy(st->slots[sa].host_ptr, av, sizeof(av)); memcpy(st->slots[sb].host_ptr, bv, sizeof(bv));\n"
-       "  uint64_t oh = 0;\n"
-       "  UCHK(!rt_plan_lt_gemm_cpu(st, RT_LT_BGRADB, &st->slots[sa], &st->slots[sb], &st->slots[sbu8], NULL, NULL, DT_F32, 2, 2, 2, false, false, &oh, ec, eb, sizeof(eb)) && strcmp(ec, \"BAD_DTYPE\") == 0, \"C1 live u8 bias bgradb\");\n"
-       "  ec[0] = 0;\n"
-       "  UCHK(!rt_plan_lt_gemm_cpu(st, RT_LT_BIAS, &st->slots[sa], &st->slots[sb], &st->slots[sbu8], NULL, NULL, DT_F32, 2, 2, 2, false, false, &oh, ec, eb, sizeof(eb)) && strcmp(ec, \"BAD_DTYPE\") == 0, \"C1 live u8 bias fwd\");\n"
-       "  ec[0] = 0;\n"
-       "  UCHK(!rt_plan_lt_gemm_cpu(st, RT_LT_NONE, &st->slots[sa], &st->slots[sb], NULL, &st->slots[scu8], NULL, DT_F32, 2, 2, 2, false, false, &oh, ec, eb, sizeof(eb)) && strcmp(ec, \"BAD_DTYPE\") == 0, \"C1 live u8 c_in LT_GEMM_ACC\");\n"
-       "  RtSlot fake_cu; memset(&fake_cu, 0, sizeof(fake_cu)); fake_cu.in_use = true; fake_cu.is_cuda = true; fake_cu.dtype = DT_F32; fake_cu.numel = 4; fake_cu.dev_ptr = 0x10000ULL;\n"
-       "  ec[0] = 0;\n"
-       "  UCHK(!rt_plan_lt_gemm_cpu(st, RT_LT_BIAS, &st->slots[sa], &st->slots[sb], &fake_cu, NULL, NULL, DT_F32, 2, 2, 2, false, false, &oh, ec, eb, sizeof(eb)) && strcmp(ec, \"BAD_DTYPE\") == 0, \"C1 live CUDA bias NULL host_ptr\");\n"
-       "  ec[0] = 0;\n"
-       "  UCHK(!rt_plan_lt_gemm_cpu(st, RT_LT_NONE, &st->slots[sa], &st->slots[sb], NULL, &fake_cu, NULL, DT_F32, 2, 2, 2, false, false, &oh, ec, eb, sizeof(eb)) && strcmp(ec, \"BAD_DTYPE\") == 0, \"C1 live CUDA c_in NULL host_ptr\");\n"
-       "  /* M2: live bf16 A/B -> f32 out + f32 dbias on RT_LT_BGRADB */\n"
-       "  int sba = rt_alloc_slot(st, DT_BF16, 4, &hba, eb, sizeof(eb));\n"
-       "  int sbb = rt_alloc_slot(st, DT_BF16, 4, &hbb, eb, sizeof(eb));\n"
-       "  int sbf32 = rt_alloc_slot(st, DT_F32, 2, &hbf32, eb, sizeof(eb));\n"
-       "  UCHK(sba > 0 && sbb > 0 && sbf32 > 0, \"alloc bf16 slots\");\n"
-       "  for (int i = 0; i < 4; ++i) { ((uint16_t *)st->slots[sba].host_ptr)[i] = rt_f32_to_bf16(av[i]); ((uint16_t *)st->slots[sbb].host_ptr)[i] = rt_f32_to_bf16(bv[i]); }\n"
-       "  UCHK(rt_plan_lt_gemm_cpu(st, RT_LT_BGRADB, &st->slots[sba], &st->slots[sbb], &st->slots[sbf32], NULL, NULL, DT_F32, 2, 2, 2, false, false, &oh, ec, eb, sizeof(eb)), \"M2 live bf16->f32 bgradb ok\");\n"
-       "  const float *out = (const float *)st->slots[rt_handle_slot(oh)].host_ptr;\n"
-       "  const float *db = (const float *)st->slots[sbf32].host_ptr;\n"
-       "  UCHK(out[0] == 2.f && out[1] == 6.f && out[2] == 6.f && out[3] == 12.f && db[0] == 2.f && db[1] == 3.f, \"M2 live bf16->f32 exact values\");\n"
-       "  rt_free_slot_idx(st, rt_handle_slot(oh));\n"
-       "  rt_free_slot_idx(st, sa); rt_free_slot_idx(st, sb); rt_free_slot_idx(st, sbu8); rt_free_slot_idx(st, scu8);\n"
-       "  rt_free_slot_idx(st, sbf); rt_free_slot_idx(st, sba); rt_free_slot_idx(st, sbb); rt_free_slot_idx(st, sbf32);\n"
-       "  rt_host_pool_drain(st); free(st->plan_scratch); free(st);\n"
-       "  return 0;\n"
-       "}\n\n"
-       "static int test_m4_zero_alloc_teardown(void) {\n"
-       "  RtState *st = (RtState *)calloc(1, sizeof(RtState));\n"
-       "  RtCompiledPlan *pl = (RtCompiledPlan *)calloc(1, sizeof(RtCompiledPlan));\n"
-       "  RtCgPatch *cgp = (RtCgPatch *)calloc(1, sizeof(RtCgPatch));\n"
-       "  UCHK(st && pl && cgp, \"oom m4\");\n"
-       "  st->is_cuda = true; st->cu.loaded = true; st->cu.capture_stuck = true; st->poisoned = true;\n"
-       "  const int n_sc = 300;\n"
-       "  UCHK(rt_plan_cg_reserve_quarantine(pl, (size_t)(n_sc + 4)), \"M4 pre-reserve quarantine chunk\");\n"
-       "  cgp->graph = (CUgraph)(uintptr_t)0x900001ULL;\n"
-       "  cgp->qchunk = rt_cublas_stuck_chunk_alloc(1u); UCHK(cgp->qchunk != NULL, \"M4 cgp qchunk\");\n"
-       "  pl->cg_patch = cgp;\n"
-       "  rt_plan_cg_set_exec(st, pl, (CUgraphExec)(uintptr_t)0x900002ULL);\n"
-       "  pl->cg_async_ev = (CUevent)(uintptr_t)0x900003ULL;\n"
-       "  pl->cg_n_scratch = n_sc;\n"
-       "  for (int i = 0; i < n_sc; ++i) { pl->cg_scratch_bufs[i].dev_ptr = (CUdeviceptr)(0xA00000ULL + (uint64_t)i * 64ULL); pl->cg_scratch_bufs[i].alloc_bytes = 64u; }\n"
-       "  size_t before = rt_cublas_stuck_handle_count();\n"
-       "  size_t drop_before = rt_cublas_stuck_handle_dropped();\n"
-       "#ifdef W6_WRAP_ALLOC\n"
-       "  g_alloc_calls = 0; g_realloc_calls = 0; g_track_alloc = 1;\n"
-       "#endif\n"
-       "  bool clean = rt_plan_cg_destroy(st, pl);\n"
-       "#ifdef W6_WRAP_ALLOC\n"
-       "  g_track_alloc = 0;\n"
-       "  UCHK(g_alloc_calls == 0 && g_realloc_calls == 0, \"M4: poisoned teardown with 300 scratch ptrs made 0 malloc/calloc/realloc calls\");\n"
-       "#endif\n"
-       "  UCHK(!clean && st->live_plan_cgraph_count == 0 && pl->cg_qchunk == NULL && pl->cg_patch == NULL, \"M4: teardown state reset\");\n"
-       "  size_t after = rt_cublas_stuck_handle_count();\n"
-       "  UCHK(after == before + (size_t)(n_sc + 3) && rt_cublas_stuck_handle_dropped() == drop_before, \"M4: all 303 handles tracked with 0 drops\");\n"
-       "  UCHK(rt_cublas_stuck_handle_at(before) == (void *)(uintptr_t)0x900001ULL, \"M4: template graph tracked\");\n"
-       "  UCHK(rt_cublas_stuck_handle_at(before + 1u) == (void *)(uintptr_t)0x900002ULL, \"M4: exec tracked\");\n"
-       "  UCHK(rt_cublas_stuck_handle_at(before + 2u) == (void *)(uintptr_t)0x900003ULL, \"M4: async ev tracked\");\n"
-       "  UCHK(rt_cublas_stuck_handle_at(before + 3u) == (void *)(uintptr_t)0xA00000ULL, \"M4: first scratch tracked\");\n"
-       "  UCHK(rt_cublas_stuck_handle_at(before + 2u + (size_t)n_sc) == (void *)(uintptr_t)(0xA00000ULL + (uint64_t)(n_sc - 1) * 64ULL), \"M4: last scratch tracked\");\n"
-       "  /* Clean teardown frees pre-allocated cg_qchunk with 0 Valgrind leaks */\n"
-       "  st->cu.capture_stuck = false; st->poisoned = false;\n"
-       "  UCHK(rt_plan_cg_reserve_quarantine(pl, 32u) && rt_plan_cg_destroy(st, pl) && pl->cg_qchunk == NULL, \"M4: clean teardown frees cg_qchunk\");\n"
-       "  free(pl); free(st);\n"
-       "  return 0;\n"
-       "}\n\n"
-       "static int test_plan_spare_reuse_and_fail(void) {\n"
-       "  RtState *st = (RtState *)calloc(1, sizeof(RtState));\n"
-       "  UCHK(st != NULL, \"oom spare st\");\n"
-       "  char ec[64] = {0}, eb[256] = {0}; int pid1 = 0, pid2 = 0, pid3 = 0, fail_at = 0;\n"
-       "  const char *good1 = \"INPUTS 1\\nOUTPUTS 1 0\\nNOPS 1\\nEW_UNARY neg p:0\\n\";\n"
-       "  const char *bad1  = \"INPUTS 1\\nOUTPUTS 1 0\\nNOPS 1\\nBOGUS_OP p:0\\n\";\n"
-       "  const char *good2 = \"INPUTS 1\\nOUTPUTS 1 0\\nNOPS 1\\nEW_UNARY abs p:0\\n\";\n"
-       "  UCHK(rt_plan_create_buf(st, good1, strlen(good1), &pid1, &fail_at, ec, eb, sizeof(eb)), \"spare create 1\");\n"
-       "  RtCompiledPlan *pl1 = rt_plan_lookup(st, pid1);\n"
-       "  UCHK(pl1 != NULL && pl1->is_mmap == 1 && pl1->out_regs != NULL && pl1->ops != NULL, \"spare pl1 mmap\");\n"
-       "  st->plans[pid1 & (RT_MAX_PLANS - 1)] = NULL;\n"
-       "  UCHK(rt_plan_free_with_cg(st, pl1), \"spare free 1\");\n"
-       "  UCHK(st->plan_spare == pl1 && st->plan_spare_bytes == sizeof(RtCompiledPlan), \"spare cached\");\n"
-       "  UCHK(((RtCompiledPlan *)st->plan_spare)->is_mmap == 1 && ((RtCompiledPlan *)st->plan_spare)->out_regs == NULL &&\n"
-       "       ((RtCompiledPlan *)st->plan_spare)->ops == NULL, \"spare zeroed with is_mmap=1\");\n"
-       "  /* Failed PLAN_CREATE after PLAN_FREE reuses spare; without memset this double-frees stale pointers under Valgrind. */\n"
-       "  ec[0] = 0; eb[0] = 0;\n"
-       "  UCHK(!rt_plan_create_buf(st, bad1, strlen(bad1), &pid2, &fail_at, ec, eb, sizeof(eb)), \"spare fail create\");\n"
-       "  UCHK(st->plan_spare == pl1 && ((RtCompiledPlan *)st->plan_spare)->is_mmap == 1, \"spare returned after fail\");\n"
-       "  /* Valid PLAN_CREATE after PLAN_FREE reuses the exact cached spare mapping. */\n"
-       "  UCHK(rt_plan_create_buf(st, good2, strlen(good2), &pid2, &fail_at, ec, eb, sizeof(eb)), \"spare create 2\");\n"
-       "  RtCompiledPlan *pl2 = rt_plan_lookup(st, pid2);\n"
-       "  UCHK(pl2 == pl1 && st->plan_spare == NULL && pl2->is_mmap == 1 && !pl2->has_paged_append, \"spare reused\");\n"
-       "  /* Second live plan exercises munmap path when spare slot is already occupied. */\n"
-       "  UCHK(rt_plan_create_buf(st, good1, strlen(good1), &pid3, &fail_at, ec, eb, sizeof(eb)), \"spare create 3\");\n"
-       "  RtCompiledPlan *pl3 = rt_plan_lookup(st, pid3);\n"
-       "  UCHK(pl3 != NULL && pl3 != pl2 && pl3->is_mmap == 1, \"spare pl3 distinct\");\n"
-       "  st->plans[pid2 & (RT_MAX_PLANS - 1)] = NULL; UCHK(rt_plan_free_with_cg(st, pl2), \"spare free 2\");\n"
-       "  st->plans[pid3 & (RT_MAX_PLANS - 1)] = NULL; UCHK(rt_plan_free_with_cg(st, pl3), \"spare free 3 munmap\");\n"
-       "  UCHK(st->plan_spare == pl2, \"spare holds pl2 after pl3 munmap\");\n"
-       "  /* Synthetic calloc'd RtCompiledPlan must free() without caching in plan_spare or calling munmap(). */\n"
-       "  RtCompiledPlan *synth = (RtCompiledPlan *)calloc(1, sizeof(*synth));\n"
-       "  UCHK(synth != NULL && synth->is_mmap == 0, \"synth calloc is_mmap==0\");\n"
-       "  rt_plan_free_struct(st, synth);\n"
-       "  UCHK(st->plan_spare == pl2, \"synth free left spare intact\");\n"
-       "  /* rt_session_scratch_free must release plan_spare with 0 leaks. */\n"
-       "  rt_session_scratch_free(st);\n"
-       "  UCHK(st->plan_spare == NULL && st->plan_spare_bytes == 0, \"session scratch free dropped spare\");\n"
-       "  rt_host_pool_drain(st); free(st);\n"
-       "  return 0;\n"
-       "}\n\n"
-       "int main(int argc, char **argv) {\n"
-       "  if (argc > 1 && strcmp(argv[1], \"--w6-rt-unit\") == 0) {\n"
-       "    if (test_c1_m2_live_cpu() != 0) return 1;\n"
-       "    if (test_m4_zero_alloc_teardown() != 0) return 2;\n"
-       "    if (test_plan_spare_reuse_and_fail() != 0) return 3;\n"
-       "    printf(\"W6_RT_UNIT_OK\\n\");\n"
-       "    return 0;\n"
-       "  }\n"
-       "  return alien_ml_rt_daemon_main(argc, argv);\n"
-       "}\n"))
-
-;; Gate 3: pure-Alien leaf driver for direct C-ABI + R2/R3 regressions + seeded hostile fuzz; the
-;; live C1/M2/M4 unit test stays in C because it #includes the production alien_ml_rt.c and pokes C structs.
-;; Returns the built standalone plain-C alien_ml_rt binary path for reuse in Gate 4 (avoids compiling alien_ml_rt.c twice).
+;; Gate 3: pure-Alien leaf driver for direct C-ABI + R2/R3 regressions + seeded hostile fuzz, and the live C1/M2/M4 unit driver
+;; (rt_plan_drivers/), which calls static functions of the production alien_ml_rt.c and pokes its C structs through its DWARF.
+;; Returns the standalone plain-C alien_ml_rt binary for Gate 4.
 (def- gate3-abi-fuzz! ((cc str) (dir str) (w6-a str) (other-flags (list str))) -> str (!io !fs !fs-ro !exec)
   (let* ((bin (driver/build! cc dir "w6_leaf_driver" (list w6-a)))
-         (marker "W6_ABI_FUZZ_OK")
-         (darwin (darwin-host?))
-         (u-path (sh/path-join dir "w6_rt_unit.c"))
-         (ubin (sh/path-join dir "alien_ml_rt_plain_cpu"))
-         (_wu (write-file u-path (rt-unit-c-src)))
-         (wrap-f (if darwin nil (list "-DW6_WRAP_ALLOC" "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc")))
-         (libs (if darwin (list "-pthread" "-lm") (list "-pthread" "-ldl" "-lm")))
-         (rubld (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
-                                           "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" u-path)
-                                     (append other-flags (append (list w6-a) (append wrap-f (append (list "-o" ubin) libs))))) ""))
-         (_ub (check! (cat "compile standalone alien_ml_rt + w6_rt_unit failed: " (at rubld 2)) (fx= (at rubld 0) 0)))
-         (rurun (sh/exec-cmd (list ubin "--w6-rt-unit") ""))
-         (_ur (check! (cat "run w6_rt_unit failed: " (at rurun 1) (at rurun 2))
-                      (and (fx= (at rurun 0) 0) (s/contains (at rurun 1) "W6_RT_UNIT_OK"))))
-         (vg (sh/which "valgrind")))
+         (marker "W6_ABI_FUZZ_OK") (unit-marker "W6_RT_UNIT_OK checks=197597")
+         (daemon (sh/path-join dir "alien_ml_rt_plain_cpu"))
+         (libs (if (darwin-host?) (list "-pthread" "-lm") (list "-pthread" "-ldl" "-lm")))
+         (rd (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" "ext/ml/alien_ml_rt.c")
+                                  (append other-flags (append (list w6-a "-o" daemon) libs))) ""))
+         (_d (check! (cat "compile standalone alien_ml_rt failed: " (at rd 2)) (fx= (at rd 0) 0)))
+         (unit (car (reverse (run-script! "build plan_unit_driver"
+                               (list "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/w31_pure_drivers" "--lib-dir" "tests/ml/runtime_leaves")
+                               (append (list "tests/ml/runtime_leaves/rt_plan_drivers/build_plan_unit.aln" dir cc (find-bin "build/alien-run" "alien-run")) (append other-flags (list w6-a)))))))
+         (skip (s/starts-with unit "[SKIP]")) (vg (sh/which "valgrind")))
+    (if skip (print unit) (driver/run! (list unit) unit-marker))
     (driver/run! (list bin "--bench") marker)
     (if (null vg)
       (print "[SKIP] Gate 3b Valgrind Memcheck: valgrind not found")
-      (let* ((rv2 (sh/exec-cmd (vgs/valgrind-argv (str vg) dir
-                                 (list "--error-exitcode=99" "--leak-check=full"
-                                       "--errors-for-leak-kinds=definite,indirect" ubin "--w6-rt-unit")) ""))
-             (_v2 (check! (cat "Valgrind w6_rt_unit failed: " (at rv2 2))
-                          (and (fx= (at rv2 0) 0) (s/contains (at rv2 1) "W6_RT_UNIT_OK")))))
+      (progn
+        ;; Lists of a lost device's handles stay reachable by design, so only lost blocks count as leaks here.
+        (if skip nil
+          (driver/run! (vgs/valgrind-argv (str vg) dir
+                         (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--quiet" unit)) unit-marker))
         (driver/run! (vgs/valgrind-argv (str vg) dir
                        (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" "--quiet" bin)) marker)
-        (print "[PASS] Gate 3b: Valgrind Memcheck pure-Alien leaf driver + w6_rt_unit (0 errors, 0 leaks)")))
+        (print (cat "[PASS] Gate 3b: Valgrind Memcheck pure-Alien leaf driver" (if skip "" " + live runtime unit driver") " (0 errors, 0 leaks)"))))
     (print "[PASS] Gate 3: pure-Alien direct C-ABI driver + R2/R3/R4 (C1/M2/M3/M4/M6/L3/L4) + seeded fuzz all 64 leaves (0 SIGILL/UB)")
-    ubin))
+    daemon))
 
 ;; NaN-rejecting comparator: true iff every element satisfies |a[i] - b[i]| <= tol (NaN fails !(err <= tol)).
 (def- f32-close? ((a f32-vec) (b (list f64)) (i i64) (tol f64)) -> bool
@@ -851,7 +637,7 @@
         0)
       (sh/with-temp-dir "m18_w6_plan_fs_"
         (lambda (dir)
-          (gate1-fail-closed! (str cc) dir)
+          (gate1-fail-closed! (str cc))
           (let* ((ldir (sh/path-join dir "rt_leaves"))
                  (_mk (sh/mkdir-p ldir))
                  (w2r (rb/emit-ptx-overlays-into "." ldir "w2+w4"))
