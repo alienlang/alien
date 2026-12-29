@@ -1,7 +1,7 @@
 ;;; Shared compilation, process and mutation helpers for the POSIX leaf gate.
 (module posix_cases.support
   (export compile-leaf s-obj-argv oracle-objs build-runs driver-pass first-bad mutant-verdict each drop-n batch
-           write-mutant commands)
+           write-mutant commands slice-note)
   (import sh :as sh)
   (import str :as s)
 
@@ -123,7 +123,12 @@
         (progn (print-err (cat label ": fragment not unique")) nil)
         (progn (write-file file (cat (sub src 0 hit) (at m 2) (sub src (fx+ hit (len old)) (len src)))) t))))
 
-  ;; The commands (f i) for i in [i, n).
-  (def commands ((i i64) (n i64) (f (fn (i64) (list str)))) -> (list (list str))
-    (if (fx>= i n) nil (cons (f i) (commands (fx+ i 1) n f))))
+  ;; The commands (f i) for every step-th i in [i, n).
+  (def commands ((i i64) (n i64) (step i64) (f (fn (i64) (list str)))) -> (list (list str))
+    (if (fx>= i n) nil (cons (f i) (commands (fx+ i step) n step f))))
+
+  ;; What a mutant report says about its slice (k . n) of a catalog: nothing when that is the whole
+  ;; catalog.
+  (def slice-note ((sl (pair i64 i64))) -> str
+    (if (fx= (cdr sl) 1) "" (cat " in slice " (str (car sl)) "/" (str (cdr sl)))))
 )

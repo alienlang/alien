@@ -1,5 +1,5 @@
 ;;; tests/db_mobile/host/jni_bridge.aln -- Build commands and source contracts of the Android JNI bridge (adm_jni.aln),
-;;; shared by jni_leaf_s_suite.aln and packaged_consumer_smoke_test.aln.
+;;; shared by jni_leaf_s_suite.aln and packaged_consumer_smoke_suite.aln.
 (module host.jni_bridge
   (import sh :as sh)
   (import str :as s)

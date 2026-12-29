@@ -71,10 +71,13 @@
 ;; `n` is at most 10, so a shard number is one digit.
 (struct Sharded (folder str) (label str) (prefix str) (n i64) (total i64))
 
-;; The suites that run as shards. The totals are pinned here too, outside the suites' own coverage checks.
+;; The suites that run as shards. The totals are pinned here too, outside the suites' own coverage
+;; checks.
 (def- sharded-suites () -> (list Sharded)
   (list (make-Sharded "engine_shards" "c_core_test" "c_core_test_" 8 31)
         (make-Sharded "engine_shards" "seal_sdk_e2e_test" "seal_sdk_e2e_test_" 6 13)
+        (make-Sharded "engine_shards" "posix_leaf_s_test" "posix_leaf_s_test_" 10 15)
+        (make-Sharded "engine_shards" "packaged_consumer_smoke_test" "packaged_consumer_smoke_test_" 9 19)
         (make-Sharded "jni_leaf" "jni_leaf_s_test" "jni_leaf_s_" 8 235)))
 
 ;; The sharded suites of one folder.

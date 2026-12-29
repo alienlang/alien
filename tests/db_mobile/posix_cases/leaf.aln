@@ -3,42 +3,41 @@
 ;;; with the leaf and the retired oracle leaves, and keeps the typed C header bindings, which stay in C on
 ;;; purpose: generating them from the header under test would weaken the parity check to a tautology.
 (module posix_cases.leaf
-  (export check-header-parity hosted-programs a64-programs)
+  (export check-header-parity build-bridge build-oracles hosted-programs a64-programs)
   (import sh :as sh)
   (import valgrind_support :as vgs)
   (import str :as s)
   (import san_probe :as sp)
   (import posix_cases.support :as support)
 
-  ;; Compile one pure driver for a target. The cases are Alien models, so the driver generates them in process
-  ;; rather than reading a generated table.
-  (def- compile-driver ((root str) (tgt str) (name str) (obj str)) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" tgt "-O2" "--lib-dir" (sh/path-join root "lib")
-                       "--lib-dir" (sh/path-join root "tests/db_mobile")
-                       "--file" (sh/path-join root (cat "tests/db_mobile/posix_pure_drivers/" name))
-                       "--out-obj" obj)
-                 ""))
+  ;; Command that compiles one pure driver for a target. The cases are Alien models, so the driver
+  ;; generates them in process rather than reading a generated table.
+  (def- driver-argv ((root str) (tgt str) (name str) (obj str)) -> (list str)
+    (list (sh/path-join root "build/alien") "--target" tgt "-O2" "--lib-dir" (sh/path-join root "lib")
+          "--lib-dir" (sh/path-join root "tests/db_mobile")
+          "--file" (sh/path-join root (cat "tests/db_mobile/posix_pure_drivers/" name)) "--out-obj" obj))
 
-  ;; Compile one typed Alien-S support leaf. These aren't hidden, because the driver finds the fault handler
-  ;; by name and the freestanding link needs the libc names.
-  (def- compile-typed ((root str) (tgt str) (name str) (obj str)) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--target" tgt "-O2" "--verify-ir" "--allow-syscall"
-                       "--allow-static-mut" "--file" (sh/path-join root (cat "tests/db_mobile/posix_pure_drivers/" name))
-                       "--out-obj" obj)
-                 ""))
+  ;; Command that compiles one typed Alien-S support leaf. These aren't hidden, because the driver
+  ;; finds the fault handler by name and the freestanding link needs the libc names.
+  (def- typed-argv ((root str) (tgt str) (name str) (obj str)) -> (list str)
+    (list (sh/path-join root "build/alien") "--alien-s" "--target" tgt "-O2" "--verify-ir" "--allow-syscall"
+          "--allow-static-mut" "--file" (sh/path-join root (cat "tests/db_mobile/posix_pure_drivers/" name))
+          "--out-obj" obj))
 
-  ;; Run compile commands in order, stopping at the first failure.
-  (def- compile-all ((rs (list (tuple i64 str str)))) -> (tuple i64 str str)
-    (if (or (null (cdr rs)) (not (fx= (at (car rs) 0) 0))) (car rs) (compile-all (cdr rs))))
+  ;; Object of support source n for the target named by tag.
+  (def- driver-obj ((wd str) (n str) (tag str)) -> str (sh/path-join wd (cat "pleaf_" n "_" tag ".o")))
 
-  ;; Both drivers and the fault handler for a target, named by tag. AArch64 also gets the libc subset, since
-  ;; that check has never required a sysroot.
-  (def- compile-drivers ((root str) (wd str) (tgt str) (tag str)) -> (tuple i64 str str) !exec
-    (let ((obj (lambda ((n str)) -> str (sh/path-join wd (cat "pleaf_" n "_" tag ".o")))))
-      (compile-all (append (list (compile-driver root tgt "unit.aln" (obj "unit"))
-                                 (compile-driver root tgt "bridge.aln" (obj "bridge"))
-                                 (compile-typed root tgt "fault.als" (obj "fault")))
-                           (if (equal tag "a64") (list (compile-typed root tgt "a64_rt.als" (obj "rt"))) nil)))))
+  ;; Commands for the bridge driver and the fault handler for a target, named by tag. AArch64 also
+  ;; gets the libc subset, since that check has never required a sysroot.
+  (def- bridge-cmds ((root str) (wd str) (tgt str) (tag str)) -> (list (list str))
+    (cons (driver-argv root tgt "bridge.aln" (driver-obj wd "bridge" tag))
+          (cons (typed-argv root tgt "fault.als" (driver-obj wd "fault" tag))
+                (if (equal tag "a64") (list (typed-argv root tgt "a64_rt.als" (driver-obj wd "rt" tag))) nil))))
+
+  ;; Compile both drivers and what the bridge needs beside it; the first failure's output, or nil.
+  (def- build-drivers ((root str) (wd str) (tgt str) (tag str)) -> (? str) (!io !fs-ro !exec !actors !try)
+    (support/first-bad (support/batch wd (cons (driver-argv root tgt "unit.aln" (driver-obj wd "unit" tag))
+                                               (bridge-cmds root wd tgt tag)))))
 
   ;; Commands that build the legacy classification, path and errno oracles for this target.
   (def- oracle-cmds ((root str) (wd str) (tgt str) (tag str)) -> (list (list str))
@@ -46,6 +45,18 @@
                               (sh/path-join wd (cat "w12f_cleaf_" tag ".o")))
           (support/s-obj-argv root (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln") tgt
                               (sh/path-join wd (cat "w12l_sleaf_" tag ".o")))))
+
+  ;; Compile the host oracles unless they are there; the first failure's output, or nil.
+  (def build-oracles ((root str) (wd str) (tgt str)) -> (? str) (!io !fs-ro !exec !actors !try)
+    (if (sh/file-p (sh/path-join wd "w12l_sleaf_host.o")) nil
+      (support/first-bad (support/batch wd (oracle-cmds root wd tgt "host")))))
+
+  ;; Compile what the leaf mutants link beside their leaf, unless the hosted check did; the first
+  ;; failure's output, or nil.
+  (def build-bridge ((root str) (wd str) (tgt str)) -> (? str) (!io !fs-ro !exec !actors !try)
+    (or (build-oracles root wd tgt)
+        (if (sh/file-p (driver-obj wd "bridge" "host")) nil
+          (support/first-bad (support/batch wd (bridge-cmds root wd tgt "host"))))))
 
   ;; C header text h from i with each comment replaced (block comments by a newline); one forward scan, O(len h).
   (def- strip-c-comments ((h str) (i i64) (acc (list str))) -> str
@@ -236,11 +247,9 @@
       (append plain (append san vg-prog))))
   (def hosted-programs ((root str) (wd str) (tgt str)) -> (pair (? str) (list (vec any))) (!io !fs !fs-ro !exec !actors !try)
     (let* ((obj (sh/path-join wd "pleaf_host.o")) (fault (sh/path-join wd "pleaf_fault_host.o"))
-           (rd (compile-drivers root wd tgt "host"))
-           (err (support/first-bad (support/batch wd (oracle-cmds root wd tgt "host")))))
+           (bad (build-drivers root wd tgt "host")) (err (build-oracles root wd tgt)))
       (cond
-        ((not (fx= (at rd 0) 0))
-         (cons (cat "pure driver compile: " (at rd 1) (at rd 2)) nil))
+        (bad (cons (cat "pure driver compile: " bad) nil))
         (t (let ((unit (hosted-drivers wd "unit" tgt (list (sh/path-join wd "pleaf_unit_host.o") obj fault)))
                  (bridge (hosted-drivers wd "w12f" tgt
                                          (append (list (sh/path-join wd "pleaf_bridge_host.o") obj)
@@ -261,7 +270,7 @@
         (t
          (let* ((rc (support/compile-leaf root wd "aarch64-linux" "pleaf_a64"))
                 (err (support/first-bad (support/batch wd (oracle-cmds root wd "aarch64-linux" "a64"))))
-                (rd (compile-drivers root wd "aarch64-linux" "a64"))
+                (bad (build-drivers root wd "aarch64-linux" "a64"))
                 (start (sh/path-join wd "pleaf_start_a64.c")) (_w (write-file start (a64-start)))
                 (flags (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                              "-ffreestanding" "-fno-builtin" "-fno-stack-protector" "-nostdlib" "-static"
@@ -271,7 +280,7 @@
            (cond
              ((not (fx= (at rc 0) 0)) (cons (cat "aarch64-linux leaf compile: " (at rc 2)) nil))
              (err (cons (cat "aarch64 oracle compile: " err) nil))
-             ((not (fx= (at rd 0) 0)) (cons (cat "aarch64 pure driver compile: " (at rd 1) (at rd 2)) nil))
+             (bad (cons (cat "aarch64 pure driver compile: " bad) nil))
              (t (cons nil
                   (list (vec "posix_leaf_s AArch64 freestanding (qemu-aarch64)"
                              (append flags (append (list (sh/path-join wd "pleaf_unit_a64.o")

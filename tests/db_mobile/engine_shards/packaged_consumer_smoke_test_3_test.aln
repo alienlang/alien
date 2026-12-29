@@ -1,0 +1,10 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/engine_shards/packaged_consumer_smoke_test_3_test.aln -- Shard 3 of 9 of
+;;; packaged_consumer_smoke_suite.aln: slice 2 of 5 of the JNI bridge mutants.
+;;; Running packaged_consumer_smoke_suite.aln without --shard still does the whole suite in order.
+
+(import engine_shard_wrapper :as w)
+
+;; Entry point: run this shard.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (w/run-shard "packaged_consumer_smoke" "packaged_consumer_smoke_test" 3 9))

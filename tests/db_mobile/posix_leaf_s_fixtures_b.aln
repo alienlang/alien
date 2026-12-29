@@ -1,5 +1,5 @@
 ;;; tests/db_mobile/posix_leaf_s_fixtures_b.aln -- Wave 13H/13S adapter whitebox fixtures imported by
-;;; posix_leaf_s_test.aln. The direct verdict, manifest plan, row append and ledger cases live in
+;;; posix_leaf_s_suite.aln. The direct verdict, manifest plan, row append and ledger cases live in
 ;;; posix_fixtures_b/ and run in the pure driver, which imports them directly. What remains here are the C fixtures of
 ;;; posix_fixtures_b/h.aln for the adapter whitebox, which runs posix_fixtures_b/n_wb.aln as Alien.
 ;;; The corresponding leaf and C adapter mutations live in posix_leaf_s_mutants.aln.

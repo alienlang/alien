@@ -681,7 +681,7 @@ All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tes
   - [`c_core_reopen_suite.aln`](../tests/db_mobile/host/c_core_reopen_suite.aln) (`200` open and shutdown cycles in one
     process with steady memory and threads, shells that overlap on three threads, new shells after an engine trap, forked
     children, and library unload; all four profiles, sealed, and sealed under ASan).
-  - The native C and sealed end-to-end suites run as shards in
+  - The native C, sealed end-to-end, POSIX leaf and packaged consumer suites run as shards in
     [`engine_shards/`](../tests/db_mobile/engine_shards), beside each other and each well inside the runner's
     300-second limit. The runner accepts them only when every wired shard reports its completed items and the
     items add up. `build/alien-run --lib-dir lib tests/db_mobile/c_core_suite.aln` still runs the whole native C

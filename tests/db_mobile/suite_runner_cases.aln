@@ -774,8 +774,9 @@
     (at (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil)) argv nil) 0)
     -1))
 
-;; Engine shard stubs for the miniature checkout, which requires eight C core and six seal shards in every listing. Stub k
-;; of a suite reports the text of its line in `ends`, such as "c_core_test 3/8 items=4".
+;; Engine shard stubs for the miniature checkout, which requires every wired shard of each engine
+;; suite in every listing. Stub k of a suite reports the text of its line in `ends`, such as
+;; "c_core_test 3/8 items=4".
 (def- write-engine-stubs ((mdir str) (label str) (ends (list str)) (k i64)) -> bool (!fs !try)
   (or (null ends)
       (and (write-file (sh/path-join mdir (cat "engine_shards/" label "_" (str k) "_test.aln"))
@@ -790,6 +791,21 @@
   (list "seal_sdk_e2e_test 0/6 items=3" "seal_sdk_e2e_test 1/6 items=2" "seal_sdk_e2e_test 2/6 items=2"
         "seal_sdk_e2e_test 3/6 items=2" "seal_sdk_e2e_test 4/6 items=2" tail))
 
+;; The shard lines from k on of a suite with n shards, whose item counts are `items`.
+(def- shard-ends ((label str) (n i64) (items (list i64)) (k i64)) -> (list str)
+  (if (null items) nil
+    (cons (cat label " " (str k) "/" (str n) " items=" (str (car items)))
+          (shard-ends label n (cdr items) (fx+ k 1)))))
+
+;; Write the stubs of the POSIX leaf suite, 15 items when the last shard reports 1, and of the
+;; packaged consumer suite, 19 when it reports 2.
+(def- write-posix-stubs ((mdir str) (last i64)) -> bool (!fs !try)
+  (write-engine-stubs mdir "posix_leaf_s_test"
+                      (shard-ends "posix_leaf_s_test" 10 (list 1 2 1 1 2 2 2 2 1 last) 0) 0))
+(def- write-packaged-stubs ((mdir str) (last i64)) -> bool (!fs !try)
+  (let ((label "packaged_consumer_smoke_test"))
+    (write-engine-stubs mdir label (shard-ends label 9 (list 7 2 1 1 1 1 2 2 last) 0) 0)))
+
 ;; Exit code of the engine shard folder of the miniature checkout when the last stub of each suite ends as given.
 (def- engine-rc ((mini str) (argv (list str)) (core-tail str) (seal-tail str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((mdir (sh/path-join mini "tests/db_mobile")))
@@ -798,10 +814,12 @@
       (at (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil)) argv nil) 0)
       -1)))
 
-;; The completion records of both engine suites are checked apart, and the folder must hold exactly the wired files. Every
-;; case after the first one breaks one thing. Leaves the folder as the first case has it.
+;; The completion records of the engine suites are checked apart, and the folder must hold exactly
+;; the wired files. Every case after the first one breaks one thing. Leaves the folder as the first
+;; case has it.
 (def- engine-shard-cases ((mini str) (argv (list str))) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((c-ok "c_core_test 7/8 items=3") (s-ok "seal_sdk_e2e_test 5/6 items=2")
+         (mdir (sh/path-join mini "tests/db_mobile"))
          (last (sh/path-join mini "tests/db_mobile/engine_shards/c_core_test_7_test.aln"))
          (extra (sh/path-join mini "tests/db_mobile/engine_shards/c_core_test_8_test.aln"))
          (moved (sh/path-join mini "c_core_test_7_test.aln"))
@@ -815,6 +833,12 @@
          (chk "a C core file that ran the whole suite fails" (fx= (run "c_core_test 0/1 items=31" s-ok) 1))
          (chk "a seal file that ran the other suite fails" (fx= (run c-ok "c_core_test 5/6 items=2") 1))
          (chk "an engine shard without a completion record fails" (fx= (run "" s-ok) 1))
+         (chk "a missing POSIX leaf item fails"
+              (and (write-posix-stubs mdir 0) (fx= (run c-ok s-ok) 1) (write-posix-stubs mdir 1)))
+         (chk "an extra POSIX leaf item can't hide a missing packaged consumer item"
+              (and (write-posix-stubs mdir 2) (write-packaged-stubs mdir 1) (fx= (run c-ok s-ok) 1)
+                   (write-posix-stubs mdir 1) (fx= (run c-ok s-ok) 1)
+                   (write-packaged-stubs mdir 2)))
          (chk "a missing engine shard file fails"
               (and (fx= (run c-ok s-ok) 0) (sys-rename last moved)
                    (fx= (at (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil)) argv nil) 0) 1)
@@ -841,6 +865,7 @@
              (made (and (sh/mkdir-p (sh/path-join mdir "engine_shards"))
                         (write-engine-stubs mdir "c_core_test" (c-core-ends "c_core_test 7/8 items=3") 0)
                         (write-engine-stubs mdir "seal_sdk_e2e_test" (seal-ends "seal_sdk_e2e_test 5/6 items=2") 0)
+                        (write-posix-stubs mdir 1) (write-packaged-stubs mdir 2)
                         (sh/mkdir-p (sh/path-join mdir "jni_leaf")) (write-jni-stubs mdir (jni-ends (list "5/8 items=29" "6/8 items=29" "7/8 items=32")) 0) (sh/mkdir-p mdir) (sh/mkdir-p mlib) (sh/mkdir-p mtools)
                         (fx= (at (sh/exec-cmd (list (or ln "ln") "-s" (sh/path-join root "build")
                                                     (sh/path-join mini "build")) nil) 0) 0)
