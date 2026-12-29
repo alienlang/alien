@@ -42,6 +42,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   MiB never catches up. The guide gives advice only where a test has shown that it works, and no longer promises
   exactly-once change streams.
 - Removed the seven unreachable `DL-CLEAR`..`DL-DRAW-TEXT` opcode constants from `lib/os/ui_mods/raster_2d.aln` (they were shadowed by the case-insensitively equal `dl-clear`..`dl-draw-text` builder functions).
+- **A killed ACR actor's cleanup no longer waits behind another actor beside an idle worker:** when a file job ended just as
+  the cleanup parked for it, the scheduler queued the actor again without waking a sleeping peer. The worker could then
+  run another actor for a whole slice or a long builtin while the 100 ms bound of the cleanup ran out. This park now shows
+  and counts the worker's other actors and wakes a peer, as an ordinary I/O wait does, on x86-64 and AArch64. The handover
+  probe ends the job at every step of the park, with other work in each of the four queues.
 - **ML test drivers in Alien:** The ALDW stream, Hopper Batch 2 and embedding cache suites build their mock CUDA
   drivers, C ABI shims, host ABI callers and white-box probes from Alien and Typed Alien-S sources instead of C text. The
   stream suite also checks that a stream ends with a CUDA error when a batch can't be acquired.

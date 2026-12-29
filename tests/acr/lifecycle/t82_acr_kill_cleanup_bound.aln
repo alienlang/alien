@@ -12,6 +12,9 @@
 ;;;      actor that is dispatched again gets none.
 ;;;   4. A cleanup that waits for the connection lock of another node gives up before the holder does.
 ;;;   5. Many nested cleanups share the 4,096 polls and let ready actors run, and slow builtins meet the deadline.
+;;;   6. A cleanup that waits for a file job beside an actor that computes for longer than the bound still ends in time when
+;;;      another worker is idle. The exact race of a job that ends during the park itself is forced, for both ISAs, by cases
+;;;      36 to 39 of the handover probe (xa-acr-handover-elf, run by tests/acr/t_perf_acr_compile.aln).
 ;;; T82_DEPTH sets the nesting depth of part 5 (default 300; more needs ALIEN_ACR_STACK_KB).
 
 (import acr_supervisor :as sup)
@@ -731,6 +734,42 @@
     (assert-ok (cat "slow builtins: " (str n) " hashes in " (str ms) " ms") (fx< n 150))
     n))
 
+;; ---------------------------------------------------------------------------
+;; 6. A cleanup beside a long computation
+;; ---------------------------------------------------------------------------
+
+;; Compute for 250 ms with few polls, so that no slice ends meanwhile, then report it.
+(def- computer ((parent (pid sym)) (s str)) -> i64 (!io !actors)
+  (burn (fx+ (sys-time-ns) 250000000) s)
+  (send parent 'computed)
+  0)
+
+;; Start the computation on this worker in the cleanup, wait for a file job, and report the end of the cleanup.
+(def- v-beside ((parent (pid sym)) (s str)) -> i64 (!io !fs-ro !actors)
+  (unwind-protect (progn (send parent 'in) (recv-match ('never 1)))
+    (progn (spawn computer (list parent s)) (stat-loop 1) (send parent 'freed))))
+
+;; Of n such victims, count those whose cleanup finished before the computation did. All workers sleep before each kill.
+(def- count-beside ((n i64) (s str)) -> i64 (!io !fs-ro !actors)
+  (if (fx<= n 0)
+    0
+    (let ((p (spawn v-beside (list (self) s))))
+      (monitor p)
+      (recv-match ('in t))
+      (pause 20)
+      (sup/exit-actor p 'kill)
+      (let ((first (recv-match ('freed 'freed) ('computed 'computed) ((:after 20000) 'hung))))
+        (assert-ok (cat "cleanup beside a computation: " (str first)) (not (eq first 'hung)))
+        (assert-ok "cleanup beside a computation: no DOWN"
+          (recv-match ((list 'down q r) :when (equal q p) t) ((:after 20000) nil)))
+        (if (eq first 'freed) (assert-ok "computation lost" (recv-match ('computed t) ((:after 20000) nil))) nil)
+        (fx+ (if (eq first 'freed) 1 0) (count-beside (fx- n 1) s))))))
+
+;; Only a stall of the host for 100 ms can cut one short, so most must finish.
+(def- test-beside ((n i64)) -> bool (!io !fs-ro !actors)
+  (let ((got (count-beside n (cat-times "0123456789abcdef" 65536))))
+    (assert-ok (cat "cleanups beside a computation: " (str got) " of " (str n) " in time") (fx> (fx* got 2) n))))
+
 ;; Smaller of a and b.
 (def- fxmin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 
@@ -753,6 +792,7 @@
           (assert-ok "mkfifo" (fx= (car (sys-exec (list "/usr/bin/mkfifo" fifo) "")) 0))
           (test-fifo fifo)))
       (test-node exe)
+      (if (equal (env-of "ALIEN_ACR_WORKERS") "1") nil (test-beside 10))
       (test-slice 4)
       (sys-exec (list "/bin/rm" "-rf" dir) "")
       (print (cat "PASS t82_acr_kill_cleanup_bound: nested=" (str nested) " hashes=" (str hashes)))
