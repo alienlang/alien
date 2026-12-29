@@ -8,8 +8,93 @@
 (import cert_test_mods.cert_emit :only (t-emit t-emit-control t-emit-invalid t-helpers))
 (import cert_test_mods.cert_fixed_edges :only (t-cert-edges t-cert-fixed t-cert-kernel-order t-forbidden-full))
 
+;; R18-166: numeral edges. A glued declaration after a well-formed numeral stays visible, including
+;; signed exponents in both cases. The clean signed rows carry the real sign check, because a
+;; declaration glued straight onto the number shows up whether the sign is read or not.
+(def- t-r166-numerals () -> bool
+  (let* ((m (clean-model))
+         (count (lambda ((s str) (n i64)) -> bool
+                  (violations-n (inside m (cat "theorem p : True := by\n  trivial " s "\n")) n))))
+    (and (rejects-inside m (list
+           "theorem p : True := by\n  trivial 1_000def hidden_def (n : Nat) : Nat := n\n"
+           "theorem p : True := by\n  trivial 0xFF_FFtheorem hidden_thm : True := trivial\n"
+           "theorem p : True := by\n  trivial 0b1_0def hidden_def (n : Nat) : Nat := n\n"
+           "theorem p : True := by\n  trivial 1E2def hidden_def (n : Nat) : Nat := n\n"
+           "theorem p : True := by\n  trivial 1e+2def hidden_def (n : Nat) : Nat := n\n"
+           "theorem p : True := by\n  trivial 1e-2theorem hidden_thm : True := trivial\n"
+           "theorem p : True := by\n  trivial 1E+2def hidden_def (n : Nat) : Nat := n\n"
+           "theorem p : True := by\n  trivial 1E-2def hidden_def (n : Nat) : Nat := n\n"
+           "theorem p : True := by\n  trivial 0X1Ftheorem hidden_thm : True := trivial\n"
+           "theorem p : True := by\n  trivial 0B101def hidden_def (n : Nat) : Nat := n\n"
+           "theorem p : True := by\n  trivial 0O777def hidden_def (n : Nat) : Nat := n\n"))
+         ;; Plain signed exponents are clean. With `e5def` glued on, they only stay clean when the
+         ;; scanner reads the sign and the exponent digits, since that leaves `e5def` as one ordinary
+         ;; name. Drop either sign and the scanner falls back to the plain `1`, reads `2e5` as a new
+         ;; number, and exposes `def` for exactly one violation.
+         (bool-cases count
+           ("1e+2" 0) ("1e-2" 0) ("1E+2" 0) ("1E-2" 0)
+           ("1e+2e5def" 0) ("1e-2e5def" 0) ("1E+2e5def" 0) ("1E-2e5def" 0)
+           ;; A sign without exponent digits, or a second sign, isn't a number, so the fallback
+           ;; to plain digits exposes the glued declaration.
+           ("1e+def" 1) ("1e-def" 1) ("1E+theorem" 1) ("1E-theorem" 1)
+           ("1e++2def" 1) ("1e+-2def" 1) ("1e-+2def" 1)))))
+
+;; R18-166: all six direct escapes and uppercase hex in character literals. The suffix differs by
+;; kind, because it has to make a rejected escape visible rather than merely sit beside one.
+(def- t-r166-escapes () -> bool
+  (let* ((m (clean-model))
+         (count (lambda ((lit str) (rest str)) -> i64
+                  (len (cert/cert-source-violations
+                         (inside m (cat "theorem p : True := by\n  exact f '" lit "'" rest "\n"))))))
+         (is (lambda ((lit str) (rest str) (n i64)) -> bool (fx= (funcall count lit rest) n))))
+    ;; A letter escape ends at its quote and exposes `sorry`; rejected, the letter would swallow
+    ;; it into one name such as `r'sorry`. Punctuation can't do that, so those three take
+    ;; `a'sorry` instead, which is one ordinary name after a valid literal. If the escape were
+    ;; rejected, the closing quote would open a fresh `'a'` and `sorry` would stand alone, which
+    ;; is one violation more. The double quote also earns its own forbidden-character violation.
+    (bool-cases is
+      ("\\\\" "a'sorry" 0) ("\\\"" "a'sorry" 1) ("\\'" "a'sorry" 0)
+      ("\\r" "sorry" 1) ("\\n" "sorry" 1) ("\\t" "sorry" 1)
+      ("\\x4A" "sorry" 1) ("\\u00E9" "sorry" 1) ("\\xAB" "sorry" 1) ("\\uABCD" "sorry" 1))))
+
+;; R18-166: apostrophe/bang/question keep names whole. A declaration prefix needs a blank after it,
+;; so an indented `defx` hides no declaration, while the same name at column zero doesn't become a
+;; declaration either and gets rejected as an unexpected top-level line.
+(def- t-r166-idents () -> bool
+  (let* ((m (clean-model))
+         (indented (lambda ((line str)) -> bool (violations-n (inside m (cat "  " line "\n")) 0)))
+         (top (lambda ((line str)) -> bool
+                (equal (cert/cert-source-violations (inside m (cat line "\n")))
+                       (list (cat "an unexpected top-level line: " line))))))
+    (and (violations-n (inside m "theorem p : True := by\n  trivial sorry'x'\n") 0)
+         (violations-n (inside m "theorem p : True := by\n  trivial sorry!\n") 0)
+         (violations-n (inside m "theorem p : True := by\n  trivial sorry?\n") 0)
+         (bool-cases indented ("theoremx : True := trivial") ("defx : Nat := 1")
+                     ("structurex where") ("inductivex where"))
+         (bool-cases top ("defxy : Nat := 1") ("theoremx : True := trivial")
+                     ("structurex where") ("inductivex where")))))
+
+;; R18-166: exact messages for hash, backtick and attribute brackets.
+(def- t-r166-chars () -> bool
+  (let ((m (clean-model)))
+    (and (equal (cert/cert-source-violations (inside m "#eval 1\n"))
+                (list "an unexpected top-level line: #eval 1" "forbidden character '#'"))
+         (equal (cert/cert-source-violations (inside m "theorem p : True := by\n  trivial `foo\n"))
+                (list "forbidden character '`'"))
+         (equal (cert/cert-source-violations (inside m "  @[simp] theorem h : True := trivial\n"))
+                (list "a declaration keyword that does not start a line: @[simp] theorem h : True := trivial"
+                      "forbidden character '@['")))))
+
+;; R18-166: definitions keep their bodies in the contract, where a theorem keeps only its
+;; statement. Kernel theorem order isn't repeated here, since t-cert-kernel-order already pins
+;; the same eighteen names exactly.
+(def- t-r166-spec () -> bool
+  (let ((d "namespace AdspCertificates\n\ndef x : Nat := 1\n\ntheorem t : True := trivial\n\nend AdspCertificates\n"))
+    (equal (cert/cert-spec d) "def x : Nat := 1\ntheorem t : True\n")))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-names) (t-violations) (t-axioms) (t-render) (t-paths) (t-spec)
                     (t-linear-code-scan) (t-utf8-bytes) (t-char-literals) (t-helpers) (t-emit)
-                    (t-spec-bindings) (t-emit-control) (t-emit-invalid) (t-forbidden-full) (t-cert-fixed) (t-cert-edges) (t-cert-kernel-order)) 1))
+                    (t-spec-bindings) (t-emit-control) (t-emit-invalid) (t-forbidden-full) (t-cert-fixed) (t-cert-edges)
+                    (t-cert-kernel-order) (t-r166-numerals) (t-r166-escapes) (t-r166-idents) (t-r166-chars) (t-r166-spec)) 1))

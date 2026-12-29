@@ -10,7 +10,15 @@
 ;;; 6. Last uses with repeated names, names in index expressions, and loop counters or nested locals that hide a local.
 ;;; 7. top-k and the constant collection: least score, skipped keys, and order when fewer keys than asked for qualify.
 ;;; 8. Loop counters in the register peaks.
-;;; 9-11. Bulk release, reset across branches, and scanning windows above bit or slot zero.
+;;; 9. AArch64 bulk release and reset across branches, with the frame capacity a restored snapshot still needs.
+;;; 10. The same bulk release and reset checks on the x86-64 pool, which begins at xmm4 and r8.
+;;; 11. Scanning windows above bit or slot zero.
+;;; 12. Boolean-map set algebra, including a union whose left or right side is empty.
+;;; 13. Slot identity, which needs both the storage class and the index to match.
+;;; 14. Freed-before scans, which cover [lo, hi) and nothing outside it.
+;;; 15. The first dying vector register, skipping general registers and spills.
+;;; 16. The exact x86-64 f32x4 constant weights, pinned from below and above.
+;;; 17. BlockInfo SSet mutations, at the top level and inside branches and both loop forms.
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import audio_rt.ir :as ir)
@@ -386,7 +394,95 @@
        (fx= (rc/count-free-bits 18 5 5 7) 7)
        (fx= (rc/first-free-slot (list 11 4 9 8 9) 8) 10)))
 
+;; Group 12 (R18-166): boolean-map set algebra for BlockInfo free vars.
+(def- t-r166-maps () -> bool
+  (let* ((a (map-put (map-put (map) "a" t) "b" t))
+         (b (map-put (map-put (map) "b" t) "c" t))
+         (u (rc/map-union-s2l a b))
+         (i (rc/intersect-bool-maps a b))
+         (d (rc/del-bool-keys a b)))
+    (and (map-has u "a") (map-has u "b") (map-has u "c") (fx= (len u) 3)
+         (map-has i "b") (fx= (len i) 1)
+         (map-has d "a") (not (map-has d "b")) (fx= (len d) 1)
+         (fx= (len (rc/map-union-s2l (map) b)) 2)
+         (map-has (rc/map-union-s2l (map) b) "b") (map-has (rc/map-union-s2l (map) b) "c")
+         ;; An empty right side takes the other early return and keeps the left map whole.
+         (fx= (len (rc/map-union-s2l a (map))) 2)
+         (map-has (rc/map-union-s2l a (map)) "a") (map-has (rc/map-union-s2l a (map)) "b")
+         (not (map-has (rc/map-union-s2l a (map)) "c"))
+         (fx= (len (rc/map-union-s2l (map) (map))) 0)
+         (fx= (len (rc/intersect-bool-maps a (map))) 0)
+         (fx= (len (rc/del-bool-keys a (map))) 2))))
+
+;; Group 13 (R18-166): slot identity needs both storage class and index.
+(def- t-r166-slots () -> bool
+  (let ((r8 (x64/make-locslot t 8 (ir/TI32)))
+        (r8b (x64/make-locslot t 8 (ir/TI32)))
+        (r9 (x64/make-locslot t 9 (ir/TI32)))
+        (s8 (x64/make-locslot nil 8 (ir/TI32))))
+    (and (x64/same-slot-p r8 r8b)
+         (not (x64/same-slot-p r8 r9))
+         (not (x64/same-slot-p r8 s8))
+         (not (x64/same-slot-p s8 r8)))))
+
+;; Group 14 (R18-166): freed-before scans [lo,hi) only.
+(def- t-r166-freed () -> bool
+  (let* ((tgt (x64/make-locslot t 8 (ir/TI32)))
+         (pf (map-put (map) 5 (list tgt))))
+    (and (x64/slot-freed-before-p pf 0 6 tgt)
+         (x64/slot-freed-before-p pf 5 6 tgt)
+         (not (x64/slot-freed-before-p pf 0 5 tgt))
+         (not (x64/slot-freed-before-p pf 6 7 tgt))
+         (not (x64/slot-freed-before-p pf 5 5 tgt))
+         (not (x64/slot-freed-before-p (map) 0 6 tgt)))))
+
+;; Group 15 (R18-166): first dying VREG skips GPRs and spills.
+(def- t-r166-dying () -> bool
+  (let ((g (x64/make-locslot t 8 (ir/TI32)))
+        (v4 (x64/make-locslot t 4 (ir/TF32)))
+        (v5 (x64/make-locslot t 5 (ir/TF32)))
+        (s0 (x64/make-locslot nil 0 (ir/TF32))))
+    (and (null (x64/first-dying-vreg nil))
+         (null (x64/first-dying-vreg (list g s0)))
+         (equal (x64/first-dying-vreg (list g v4 v5)) v4)
+         (equal (x64/first-dying-vreg (list v5 g v4)) v5))))
+
+;; Group 16 (R18-166): the exact x86-64 f32x4 weights. Zero scores 1 and everything else scores 4,
+;; which is neither the 6 the other machine uses nor anything below it.
+(def- t-r166-v4w () -> bool
+  (let* ((body (list (splat 7) (splat 0) (splat 0) (splat 0)))
+         (one (lambda ((u i64) (least i64) (want (list i64))) -> bool
+                (equal (x64/collect-v4-consts (list (splat u)) (map) 2 least) want))))
+    (and (equal (x64/collect-v4-consts body (map) 1 1) (list 7))
+         (equal (x64/collect-v4-consts body (map) 2 1) (list 7 0))
+         ;; Ordering against three zeros only shows that the weight beats 3. A lone constant at
+         ;; the threshold itself pins it from both sides, since it qualifies at a least score of 4
+         ;; and drops out at 5, so 3, 5 and 6 each get one of the two rows wrong. Zero gets the
+         ;; same pair of rows at 1 and 2.
+         (bool-cases one (7 4 (list 7)) (7 5 nil) (0 1 (list 0)) (0 2 nil)))))
+
+;; Group 17 (R18-166): BlockInfo tracks SSet mutations wherever they sit. Each nested form mutates
+;; its own name, so the root block only holds them all when every child union really runs.
+(def- t-r166-wm () -> bool
+  (let* ((ss (list (dcl "x" (ir/XF32 0)) (ir/SSet "x" (ir/XF32 1)) (dcl "y" (ir/XF32 2))
+                   (ir/SIf (cnd) (list (ir/SSet "th" (ir/XF32 3))) (list (ir/SSet "el" (ir/XF32 4))))
+                   (ir/SFor "i" 2 (list (ir/SSet "fr" (ir/XF32 5))))
+                   (ir/SLoopExit "j" 2 (cnd) (list (ir/SSet "ex" (ir/XF32 6))))))
+         (bm (rc/precompute-block-info ss))
+         (wm
+           (lambda ((bid i64)) -> (list str)
+             (if-some (b (map-get bm bid))
+               (map-keys (rc/BlockInfo-wm b))
+               (list "missing")))))
+    ;; Blocks arrive in pre-order, so the branch children are 1 and 2, the counted loop is 3,
+    ;; and the early-exit loop is 4. Checking the children too keeps a name from passing merely
+    ;; because some other block happened to record it.
+    (and (equal (funcall wm 0) (list "el" "ex" "fr" "th" "x"))
+         (equal (funcall wm 1) (list "th")) (equal (funcall wm 2) (list "el"))
+         (equal (funcall wm 3) (list "fr")) (equal (funcall wm 4) (list "ex")))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-bits) (t-new) (a64-histories 0) (x64-histories 0) (t-helpers) (t-last-use) (t-top-k) (t-counters)
-                    (t-a64-pool-branches) (t-x64-pool-branches) (t-pool-windows)) 1))
+                    (t-a64-pool-branches) (t-x64-pool-branches) (t-pool-windows)
+                    (t-r166-maps) (t-r166-slots) (t-r166-freed) (t-r166-dying) (t-r166-v4w) (t-r166-wm)) 1))

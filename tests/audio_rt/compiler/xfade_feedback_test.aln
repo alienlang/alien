@@ -504,9 +504,92 @@
          (not (xf/any-other-step-uses-region steps "unused" -1 0))
          (not (xf/any-other-step-uses-region (list read) "a" 5 5)))))
 
+;; R18-166: empty kernels have no bank steps.
+(def- t-r166-empty-bank () -> bool
+  (let ((k (kern "empty" 16 1 1 4 8 8 32768 (bank-regs) nil)))
+    (and (null (xf/bank-step-indices k "ba"))
+         (null (xf/bank-step-indices k "unused")))))
+
+;; R18-166: ownership skip aligns with physical step indices.
+(def- t-r166-skip-align () -> bool
+  (let* ((bank (ir/make-step "bank" (ir/SKFrame) 1 1 (list (ir/SOut 0 (ld0 "ba")))))
+         (read (ir/make-step "reader" (ir/SKFrame) 1 1
+                 (list (ir/SOut 0 (ir/XDelayRead "a" (ir/XInt (ir/TI32) 1))))))
+         (write (ir/make-step "writer" (ir/SKFrame) 1 1 (list (ir/SDelayWrite "b" (ir/XIn 0)))))
+         (steps (list read bank write)))
+    (and (not (xf/any-other-step-uses-region steps "ba" 1 0))
+         (xf/any-other-step-uses-region steps "ba" 0 0)
+         (xf/any-other-step-uses-region steps "ba" 2 0))))
+
+;; R18-166: staging regions are not filter state.
+(def- t-r166-kstage () -> bool
+  (let* ((st (ir/make-step "f" (ir/SKFrame) 1 1 (list (ir/SOut 0 (ld0 "bs")))))
+         (k (kern "ks" 16 1 1 4 8 8 32768 (bank-regs) (list st))))
+    (and (xf/step-uses-region st "bs")
+         (null (xf/step-state-regions k st)))))
+
+;; R18-166: substitution keeps delay line names, renames their indices and values.
+(def- t-r166-delay-subst () -> bool
+  (let* ((mk (lambda ((ln str) (ld str)) -> ir/Step
+               (ir/make-step "f" (ir/SKFrame) 1 1
+                 (list (ir/SOut 0 (ir/XDelayRead ln (ld0 ld)))
+                       (ir/SDelayWrite ln (ld0 ld))))))
+         (st (funcall mk "ba" "sa"))
+         (want (funcall mk "ba" "sb"))
+         (sub (xf/step-subst-regions st "ba" "bt" "sa" "sb")))
+    (equal sub want)))
+
+;; R18-166: region use ignores delay line names on both arms, while the value a write stores and
+;; the index a read computes still count. The two steps use different line and region names, so
+;; dropping either guard shows up on its own row.
+(def- t-r166-delay-ignored () -> bool
+  (let ((wr (ir/make-step "f" (ir/SKFrame) 1 1 (list (ir/SDelayWrite "bw" (ld0 "pp")))))
+        (rd (ir/make-step "f" (ir/SKFrame) 1 1
+              (list (ir/SOut 0 (ir/XDelayRead "br"
+                                 (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ld0 "qq"))))))))
+    (and (not (xf/step-uses-region wr "bw")) (xf/step-uses-region wr "pp") (xf/step-uses-delay wr)
+         (not (xf/step-uses-region rd "br")) (xf/step-uses-region rd "qq") (xf/step-uses-delay rd))))
+
+;; R18-166: the state scan keeps distinct regions, one row per access form. Each step touches its
+;; region twice and nothing else, so a scan that forgot to deduplicate that form would return the
+;; name twice rather than once, and the two writes to one delay line say as much as the loads do.
+(def- t-r166-distinct () -> bool
+  (let* ((zero (ir/XF32 0)) (one (ir/XInt (ir/TI32) 1))
+         (put (lambda ((rn str)) -> ir/Stmt (ir/SStore (ir/TF32) rn (ir/IConst 0) zero)))
+         (is (lambda ((body (list ir/Stmt)) (want (list str))) -> bool
+               (let* ((st (ir/make-step "f" (ir/SKFrame) 1 1 body))
+                      (k (kern "kd" 16 1 1 4 8 8 32768
+                           (list (reg "sa" (ir/EF32) 1 (ir/KState) "f")
+                                 (reg "dl" (ir/EF32) 8 (ir/KState) "f")) (list st))))
+                 (equal (xf/step-state-regions k st) want)))))
+    (bool-cases is
+      ((list (ir/SOut 0 (fadd (ld0 "sa") (ld0 "sa")))) (list "sa"))
+      ((list (funcall put "sa") (funcall put "sa")) (list "sa"))
+      ((list (ir/SDelayWrite "dl" zero) (ir/SDelayWrite "dl" zero)) (list "dl"))
+      ((list (ir/SOut 0 (fadd (ir/XDelayRead "dl" one) (ir/XDelayRead "dl" one)))) (list "dl"))
+      ;; Deduplication doesn't drop a second region that the same step also touches.
+      ((list (ir/SDelayWrite "dl" (ld0 "sa")) (ir/SDelayWrite "dl" zero)) (list "sa" "dl")))))
+
+;; R18-166: bank mapping wins when both sources coincide.
+(def- t-r166-sub-order () -> bool
+  (let* ((st (ir/make-step "f" (ir/SKFrame) 1 1 (list (ir/SOut 0 (ld0 "x")))))
+         (sub (xf/step-subst-regions st "x" "y" "x" "z")))
+    (and (xf/step-uses-region sub "y")
+         (not (xf/step-uses-region sub "z"))
+         (not (xf/step-uses-region sub "x")))))
+
+;; R18-166: empty steps use nothing.
+(def- t-r166-empty-delay () -> bool
+  (let ((st (ir/make-step "f" (ir/SKFrame) 1 1 nil)))
+    (and (not (xf/step-uses-delay st))
+         (not (xf/step-uses-region st "ba"))
+         (null (xf/step-state-regions (kern "ke" 16 1 1 4 8 8 32768 (bank-regs) (list st)) st)))))
+
 ;; Main entry point.
 (def main () -> i64
   (first-fail (list (t-crossfade-core) (t-highq-and-phase2-order) (t-delayed-feedback-cycles)
                     (t-negatives) (t-opt-licm) (t-xf-blend-bounds) (t-mutation-walls)
                     (t-xf-blend-ends) (t-subst-forms) (t-access-alone)
-                    (t-xf-blend-ieee) (t-sparse-access)) 1))
+                    (t-xf-blend-ieee) (t-sparse-access)
+                    (t-r166-empty-bank) (t-r166-skip-align) (t-r166-kstage) (t-r166-delay-subst)
+                    (t-r166-delay-ignored) (t-r166-distinct) (t-r166-sub-order) (t-r166-empty-delay)) 1))
