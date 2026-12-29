@@ -1,0 +1,85 @@
+;;; Direct Wasm seal cursor and bounded scratch wipe probes.
+(module web_sdk_codec_wipes
+  (export w12d-wipe-probe-js)
+  (import web_sdk_suite_seal :as seal)
+
+  ;; Probe the seal cursor directly, including noncanonical wire integers and partial writes on late errors.
+  (def- seal-prefix-probe-js () -> str
+    (cat
+      "{ const salt = new Uint8Array(24).fill(7), short = salt.subarray(1), name = 'x'.repeat(64);\n"
+      "const body = xs => C.admqEncode(C.OP.STATS, xs).subarray(16, -4);\n"
+      "const logs = Array.from({ length: 16 }, (_, i) => [BigInt(i), salt]).flat();\n"
+      "const frame = [1n, salt, 2n, 3n, 0xffffffff], wal = [1n, salt, 1n, 0n, 0n, 0n, 2, 0];\n"
+      "const reject = (op, bytes, cap, n) => {\n"
+      "  chk(ctl(op, bytes, cap, n) === -1 && scWiped(({40: 540, 50: 72})[op] ?? 96)\n"
+      "    && wm().subarray(outP, outP + 8192).every(x => x === 0xaa), `seal ${op}: atomic reject`); };\n"
+      "for (const [op, xs, size] of [[40, [salt, 16, ...logs], 540], [41, [0, 65536], 8],\n"
+      "  [42, [salt, 65536, name], 96], [43, [name], 68], [45, frame, 52], [50, wal, 72], [47, [salt], 24]]) {\n"
+      "  const bytes = body(xs);\n"
+      "  chk(ctl(op, bytes) === size + 5 && scWiped(({40: 540, 50: 72})[op] ?? 96) && wm()[outP] === 6\n"
+      "    && C.readU32LE(wm(), outP + 1) === size && wm()[outP + size + 5] === 0xaa, `seal ${op}: prefix`);\n"
+      "  for (const n of [-1, 0, 4, bytes.length - 1]) reject(op, bytes, 8192, n); reject(op, bytes, size + 4);\n"
+      "  reject(op, [...bytes, 0]); }\n"
+      "for (const [op, xs] of [[40, [salt, -1]], [40, [salt, 1]], [40, [salt, 17, ...logs, 1n, salt]],\n"
+      "  [40, [salt, 1, -1n, salt]], [41, [-1, 0]], [41, [0, 65537]], [42, [short, 0, name]],\n"
+      "  [42, [salt, 1.5, name]], [43, [name + 'x']], [43, [salt]], [45, [1n, salt, 0n, -1n, 1]],\n"
+      "  [45, [1n, salt, 0n, 0n, 2 ** 32]], [50, [...wal.slice(0, 6), 3, 0]], [50, [...wal.slice(0, 7), -1]],\n"
+      "  [47, [short]], [47, ['x'.repeat(24)]]]) reject(op, body(xs));\n"
+      "for (const v of [-1n, -(1n << 60n), 1n << 60n, 1n << 63n]) { const bytes = body(frame);\n"
+      "  bytes.set(rawLsn(v), 5); reject(45, bytes); }\n"
+      "for (const [tag, len, rc] of [[6, 541, 546], [6, 0xffffffff, 57], [7, 52, 57], [6, 53, 58]]) {\n"
+      "  const dst = new Uint8Array(1024).fill(9); chk(initAs((x, a) => {\n"
+      "    new Uint8Array(x.memory.buffer, a[3], 5).set([tag, ...u32(len)]); return rc;\n"
+      "  }, 45) === 'ok', 'seal fault injection'); let code;\n"
+      "  try { C.wcCtlIn(45, frame, () => dst); } catch (e) { code = e.code; }\n"
+      "  chk(code === 'protocol-error' && !C.hasWebCodec() && dst.every(x => x === 9), 'seal reply ceiling'); }\n"
+      "C.initWebCodec(wcB); }\n"))
+
+  ;; JS for Suite 37 part E: Wasm-owned scratch wipes (bounded per op), op 0 version and op 20 wipe bounds
+  ;; (op 20 stages its packed editions in out: a mid-array edition failure wipes exactly out[0..24) and leaves sc).
+  (def w12d-wipe-probe-js () -> str
+    (cat
+      "{ const wxMod = new WebAssembly.Module(fs.readFileSync(wd + '/web_codec.wasm'));\n"
+      "const wx = new WebAssembly.Instance(wxMod, {}).exports;\n"
+      "if (typeof wx.alien_lib_init === 'function') wx.alien_lib_init();\n"
+      "const inP = Number(wx.alien_wasm_alloc(4096)) >>> 0, scP = Number(wx.alien_wasm_alloc(196608)) >>> 0;\n"
+      "const outP = Number(wx.alien_wasm_alloc(8192)) >>> 0, wm = () => new Uint8Array(wx.memory.buffer);\n"
+      "const u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, v >>> 24];\n"
+      "const mvI = (v) => [3, ...u32(v), 0, 0, 0, 0], mvL = (...xs) => [7, ...u32(xs.length), ...xs.flat()];\n"
+      "const ed = (...vs) => mvL(...vs.map(mvI)); const ctl = (op, bytes, cap = 8192, n = bytes.length) => {\n"
+      "  wm().set(bytes, inP); wm().fill(0xaa, scP, scP + 196608); wm().fill(0xaa, outP, outP + 8192);\n"
+      "  return wx.adm_web_ctl(op, inP, n, scP, outP, cap); };\n"
+      "const scWiped = (n) => wm().subarray(scP, scP + n).every((b) => b === 0)\n"
+      "  && wm().subarray(scP + n, scP + 196608).every((b) => b === 0xaa);\n"
+      "const rawLsn = (v) => [3, ...u32(Number(v & 0xffffffffn)), ...u32(Number(v >> 32n))];\n"
+      (seal-prefix-probe-js)
+      "const pair = [0n, 1n]; for (const bad of [-1n, -1n << 60n, 1n << 60n]) {\n"
+      "  for (const [cut, dur, ring] of [[bad, 0n, [pair]], [0n, bad, [pair]], [0n, bad, [pair, pair]],\n"
+      "    [0n, 0n, [[bad, 1n]]], [0n, 0n, [[0n, bad]]], [0n, 0n, [pair, [bad, 1n]]],\n"
+      "    [0n, 0n, [pair, [0n, bad]]], [0n, bad, []], [bad, 0n, []]]) {\n"
+      "    const req = mvL(rawLsn(cut), rawLsn(dur), mvL(...ring.map((p) => mvL(...p.map(rawLsn)))));\n"
+      "    chk(ctl(39, req) === -1 && scWiped(20) && wm().subarray(outP, outP + 99).every((v) => v === 0xaa),\n"
+      "      `bad replay LSN emitted output or left scratch: ${cut}/${dur}/${ring}`);\n"
+      "    if (bad < 0n) chk(C.wcCtl(39, [cut, dur, ring]) === undefined && C.wcCtl(0, []) === 17,\n"
+      "      `bad replay LSN poisoned codec: ${cut}/${dur}/${ring}`); }\n"
+      "}\n"
+      "const win = (...more) => JSON.stringify(C.wcCtl(39, [2n, 9n, [[1n, 4n], [5n, 0n]], ...more]), (k, v) => String(v) === v ? v : typeof v === 'object' ? v : String(v));\n"
+      "chk(win() === win(false) && win().includes('true') && win(true) !== win() && win(true).includes('true') && win(true).includes('\"-1\"')\n"
+      "  && C.wcCtl(39, [2n, 9n, [], 1n]) === undefined && C.wcCtl(39, [2n, -1n, [], true]) === undefined\n"
+      "  && C.wcCtl(39, [2n, 9n, [], true, true]) === undefined, 'rescue windows');\n"
+      "const r0 = ctl(0, mvL()), v0 = wm().slice(outP, outP + 5).join();\n"
+      (seal/seal-window-probe-js)
+      "const r20 = ctl(20, mvL(mvI(2), mvI(1), mvL(ed(2, 0, 0, 1, 0, 0, 0, 1, 0, 0)), [0], mvI(1))), w20 = scWiped(32);\n"
+      "const r20e = ctl(20, mvL(mvI(0), mvI(1), mvL(ed(2, 0, 0, 0, 0, 0, 0, 0, 0, 0)))), w20e = scWiped(64);\n"
+      "const ed2 = (dc) => mvL(ed(2, 0, 0, 1, 0, 0, 0, 1, 0, 0), ed(2, 0, 0, 1, 0, 0, 0, 1, 0, dc));\n"
+      "const r20m = ctl(20, mvL(mvI(2), mvI(1), ed2(256))), w20m = scWiped(0)\n"
+      "  && wm().subarray(outP, outP + 24).every((b) => b === 0) && wm()[outP + 24] === 0xaa;\n"
+      "const r37 = ctl(37, mvL(mvI(30))), w37 = scWiped(0);\n"
+      "const r19 = ctl(19, mvL([5, 0, 0, 0, 0], [5, 0, 0, 0, 0])), w19 = scWiped(136320);\n"
+      "const r19e = ctl(19, mvL([5, ...u32(17), ...new Array(17).fill(48)], [5, 0, 0, 0, 0])), w19e = scWiped(136320);\n"
+      "chk(r0 === 5 && v0 === '9,17,0,0,0' && r20 > 0 && w20 && r20e > 0 && w20e && r37 === 1 && w37\n"
+      "  && r19 > 0 && w19 && r19e === -1 && w19e && r20m === -1 && w20m,\n"
+      "  `W13B: Wasm-owned bounded scratch wipes (${[r0, r20, r20e, r37, r19, r19e, r20m]})`);\n"
+      "for (let n = 1; n <= 4; n++) { const p = wm().length - n; wm().set([7, 0, 0, 0].slice(0, n), p);\n"
+      "  chk(wx.adm_web_ctl(19, p, n, scP, outP, 8192) === -1, `op 19 ${n}-byte span at memory end`); }\n"
+      "}\n")))

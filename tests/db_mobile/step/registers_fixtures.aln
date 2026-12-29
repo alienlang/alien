@@ -1,0 +1,61 @@
+;;; Shared register results, cell rows, and table fixtures.
+(module step.registers_fixtures
+  (export all-of err= err-code ok-with cell-of text-cell col-map alive-cells deleted-cells ok-i64 is-pos-zero-val-p mk-tbl4)
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.registers :as rg)
+
+  ;; Extract RegErr code (0 when Ok).
+  (def (err-code a) ((r (res/Result a rg/RegErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (rg/reg-err-code e))))
+
+  ;; True iff check passes for every row of a test table, in order.
+  (def (all-of a !e) ((rows (list a)) (check (fn (a) bool !e))) -> bool !e
+    (or (null rows) (and (check (car rows)) (all-of (cdr rows) check))))
+
+  ;; True iff a result failed with exactly the given error code (0 means it succeeded).
+  (def (err= a) ((r (res/Result a rg/RegErr)) (code i64)) -> bool (fx= (err-code r) code))
+
+  ;; Check a successful result's value, or nil when it failed.
+  (def (ok-with a e !f) ((r (res/Result a e)) (check (fn (a) bool !f))) -> bool !f
+    (match r ((res/Ok x) (check x)) ((res/Err _) nil)))
+
+  ;; A cell register holding a value, and the text case most fixtures want.
+  (def cell-of ((ver rg/RegVer) (v dbt/DbVal)) -> rg/CellReg (rg/make-cellreg ver (rg/CellValVal v)))
+
+  ;; A cell register holding text.
+  (def text-cell ((ver rg/RegVer) (s str)) -> rg/CellReg (cell-of ver (dbt/DbText s)))
+
+  ;; Column registers by column id, from a table of id and register.
+  (def col-map ((rows (list (pair i64 rg/CellReg)))) -> (map i64 rg/CellReg)
+    (if (null rows) (map) (put (col-map (cdr rows)) (car (car rows)) (cdr (car rows)))))
+
+  ;; An alive cell row and its deleted counterpart at the same version.
+  (def alive-cells ((pk i64) (ver rg/RegVer) (cols (map i64 rg/CellReg))) -> rg/CellRow
+    (rg/make-cellrow pk (rg/make-livereg ver (rg/LiveAlive)) cols))
+
+  ;; A deleted cell row.
+  (def deleted-cells ((pk i64) (ver rg/RegVer) (cols (map i64 rg/CellReg))) -> rg/CellRow
+    (rg/make-cellrow pk (rg/make-livereg ver (rg/LiveDeleted)) cols))
+
+  ;; Unwrap i64 Result or -1.
+  (def ok-i64 ((r (res/Result i64 rg/RegErr))) -> i64 (match r ((res/Ok n) n) ((res/Err _) -1)))
+
+  ;; True iff DbVal is DbReal whose IEEE-754 bytes equal +0.0 (lo=0, hi=0; NOT -0.0).
+  (def is-pos-zero-val-p ((v dbt/DbVal)) -> bool
+    (match v
+      ((dbt/DbReal r)
+       (let ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) r))))
+         (and (fx= (bytes-u32-at b 0) 0) (fx= (bytes-u32-at b 4) 0))))
+      (_ nil)))
+
+  ;; Build a synced MobileTable with 4 columns: (id:i64, name:str<=32 not null, score:f64?, note:str<=32?).
+  (def mk-tbl4 ((gran val/SyncGran) (sm sym)) -> val/MobileTable
+    (let* ((c0 (dbt/make-coldef "id" 'i64 nil "")) (c1 (dbt/make-coldef "name" 'str nil ""))
+           (c2 (dbt/make-coldef "score" 'f64 t "")) (c3 (dbt/make-coldef "note" 'str t ""))
+           (sc (dbt/make-tableschema 1 "docs" 1 "id" (list c0 c1 c2 c3) nil sm))
+           (cids (vec-set (vec-set (vec-set (vec 1 0 0 0) 1 2) 2 3) 3 4))
+           (lims (vec-set (vec-set (vec-set (vec (val/col-limit-int-range -1000 1000) (val/col-limit-none)
+                                                 (val/col-limit-none) (val/col-limit-none)) 1 (val/col-limit-bytes 32))
+                                   2 (val/col-limit-none)) 3 (val/col-limit-bytes 32))))
+      (val/make-mobiletable sc cids lims gran nil 0))))

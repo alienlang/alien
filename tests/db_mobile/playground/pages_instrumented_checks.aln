@@ -1,0 +1,82 @@
+;;; Assertions over decoded faulty-core and fake-DOM scenario outputs.
+(module playground.pages_instrumented_checks
+  (export checks-faulty checks-ui-boot checks-ui-flow)
+  (import sjson :as j)
+  (import playground.pages_steps :only (is-int is-str ov va))
+  (import str :as s)
+  (import playground.pages_instrumented_ui :only (ui-canary))
+
+  ;; True when alias output k refused with a protocol-error overlap, rendered and freed nothing, dropped the faulty
+  ;; core, and left the poisoned span untouched.
+  (def- alias-ok ((o any) (k str)) -> bool
+    (let ((v (ov o k)))
+      (and (is-str (va v 0) "protocol-error") (stringp (va v 1)) (s/contains (va v 1) "overlap") (is-int (va v 2) 0)
+           (is-int (va v 3) 0) (j/json-false-p (va v 4)) (j/json-true-p (va v 5)))))
+
+  ;; Faulty-core checks over decoded outputs o.
+  (def checks-faulty ((o any)) -> (list any)
+    (let ((ai (ov o "alias-init")))
+      (list (cons "step-shapes" (equal (j/encode (ov o "step-shapes"))
+                                       "[\"protocol-error\",\"protocol-error\",\"protocol-error\",\"protocol-error\"]"))
+            (cons "alias-big" (alias-ok o "alias-big")) (cons "alias-tail" (alias-ok o "alias-tail"))
+            (cons "alias-tmp" (alias-ok o "alias-tmp"))
+            (cons "alias-init"
+                  (and (is-str (va ai 0) "protocol-error") (stringp (va ai 1)) (s/contains (va ai 1) "overlap")))
+            (cons "throw-null" (equal (j/encode (ov o "throw-null")) "[true,false,true]")))))
+
+  ;; True when decoded x is a string starting with prefix.
+  (def- starts-p ((x any) (prefix str)) -> bool
+    (and (stringp x) (s/starts-with x prefix)))
+
+  ;; True when decoded array v holds exactly the strings xs from index i on.
+  (def- strs-p ((v any) (i i64) (xs (list str))) -> bool
+    (cond
+      ((null xs) (and (vecp v) (fx= (len v) i)))
+      ((not (is-str (va v i) (car xs))) nil)
+      (t (strs-p v (fx+ i 1) (cdr xs)))))
+
+  ;; Fake-DOM UI boot and panel checks over decoded outputs o.
+  (def checks-ui-boot ((o any)) -> (list any)
+    (let ((lf (ov o "layout-fail"))
+          (b (ov o "ui-boot"))
+          (sl (ov o "ui-seal")))
+      (list (cons "svg-ns" (equal (j/encode (ov o "bar")) "[true,true,\"bar-fill\",\"svg\",\"rect\"]"))
+            (cons "text-cat" (equal (j/encode (ov o "text-cat")) "[\"ABC\",\"SPAN\"]"))
+            (cons "layout-fail" (and (j/json-true-p (va lf 0)) (is-int (va lf 1) 0) (is-str (va lf 2) "")
+                                     (j/json-false-p (va lf 3))
+                                     (starts-p (va lf 4) "Boot failed: injected layout failure")))
+            (cons "auto-boot" (and (j/json-false-p (va b 0)) (j/json-false-p (va b 1)) (is-int (va b 2) 2)
+                                   (starts-p (va b 3) "Ready (") (is-str (va b 5) "1,000") (is-str (va b 6) "2 notes")
+                                   (fixnump (va b 7)) (fx>= (va b 7) 1) (is-int (va b 8) 6) (j/json-false-p (va b 9))
+                                   (j/json-true-p (va b 10))))
+            (cons "chip" (strs-p (ov o "ui-chip") 0 (list "\"wasm\"" "wasm" "chip active" "chip")))
+            (cons "typed" (strs-p (ov o "ui-typed") 0 (list "\"sync\"" "chip active")))
+            (cons "sync" (is-str (ov o "ui-sync") "Converged"))
+            (cons "edit" (and (stringp (ov o "ui-edit")) (s/contains (ov o "ui-edit") "[edited on A @ ")))
+            (cons "seal" (and (is-str (va sl 0) "Ready to verify") (j/json-false-p (va sl 1))))
+            (cons "tamper" (is-str (ov o "ui-tamper") "PASS: Rejected (auth-failed)")))))
+
+  ;; Fake-DOM UI traffic, race, list, and failing-action checks over decoded outputs o.
+  (def checks-ui-flow ((o any)) -> (list any)
+    (let ((cv (ov o "ui-canary"))
+          (w (ov o "ui-wide"))
+          (rc (ov o "ui-race"))
+          (bn (ov o "ui-bench"))
+          (sync "Sync Replicas (ADMC v1)"))
+      (list (cons "canary"
+                  (and (is-str (va cv 0) (cat (ui-canary) " (rev 2)")) (is-int (va cv 1) -1) (is-int (va cv 2) 0)))
+            (cons "o-query-k" (and (fixnump (va w 0)) (fx>= (va w 0) 16) (fixnump (va w 1)) (fixnump (va w 2))
+                                   (fx> (va w 1) 0) (fx< (va w 1) (fx+ (va w 2) 16384))))
+            (cons "mode" (strs-p (ov o "ui-mode") 0 (list "Vector ANN (HNSW)" "btn mode-btn active" "btn mode-btn")))
+            (cons "race" (and (stringp (va rc 2)) (strs-p (va (va rc 0) 0) 0 (list (va rc 2) "vector"))
+                              (strs-p (va (va rc 0) 1) 0 (list (va rc 2) "bm25")) (fx= (len (va rc 0)) 2)
+                              (is-str (va rc 1) (va rc 2))))
+            (cons "bench" (and (stringp (va bn 0)) (not (equal (va bn 0) "--")) (is-str (va bn 1) "Run Live Bench")))
+            (cons "reset" (equal (j/encode (ov o "ui-reset")) "[\"Diverged (Reset)\",false]"))
+            (cons "lists" (equal (j/encode (ov o "ui-lists")) "[\"1300 notes\",\"1300 notes\",1300,1300,true,\"\"]"))
+            (cons "fail-sync"
+                  (equal (j/encode (ov o "fail-sync")) (cat "[\"injected sync failure\",false,\"" sync "\"]")))
+            (cons "fail-refresh"
+                  (equal (j/encode (ov o "fail-refresh")) (cat "[\"injected refresh failure\",false,\"" sync "\"]")))
+            (cons "fail-add" (equal (j/encode (ov o "fail-add")) "[\"injected add failure\",false,true]"))
+            (cons "no-core-diag" (equal (j/encode (ov o "fail-diag")) "[0,\"FAIL: quota-exceeded\"]"))))))

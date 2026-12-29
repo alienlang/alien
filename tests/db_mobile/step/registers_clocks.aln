@@ -1,0 +1,121 @@
+;;; Hybrid logical clocks, liveness joins, and digest halves.
+(module step.registers_clocks
+  (export g-write-replica-limit g-pack-counter-limit clock-is recv-clock g-hlc g-live-join-and-digest)
+  (import db.types :as dbt)
+  (import db_mobile.registers :as rg)
+  (import step.registers_fixtures :only (all-of err= ok-with ok-i64))
+
+  ;; True iff a clock reads exactly this millisecond and counter.
+  (def clock-is ((h rg/Hlc) (ms i64) (counter i64)) -> bool
+    (and (fx= (rg/hlc-ms h) ms) (fx= (rg/hlc-counter h) counter)))
+
+  ;; The same check for the clock a receive returned.
+  (def recv-clock ((r rg/HlcReceiveResult) (ms i64) (counter i64)) -> bool
+    (clock-is (rg/hlcreceiveresult-clock r) ms counter))
+
+  ;; Group 1: HLC packing, monotonicity, all receive branches & boundaries, quarantine, ceiling C, write-version (P4).
+  (def g-hlc () -> bool
+    (let* ((c-max (fx- (rg/HLC-CEILING-MS) 1)) (skew (rg/HLC-DEFAULT-MAX-SKEW-MS)) (h-last (rg/make-hlc c-max 65535))
+           (h-ceil (rg/make-hlc (rg/HLC-CEILING-MS) 0)) (h-ov (rg/make-hlc 1000 65535)) (h-loc (rg/make-hlc 1000 5))
+           (h-at-skew (rg/make-hlc (fx+ 1000 skew) 3)) (h-far (rg/make-hlc (fx+ 1000 (fx+ skew 1)) 7)))
+      (and (fx= (rg/reg-err-code (rg/RegBadArg)) 1) (fx= (rg/reg-err-code (rg/RegBadStamp)) 2)
+           (fx= (rg/reg-err-code (rg/RegClockExhausted)) 3) (fx= (rg/reg-err-code (rg/RegSchemaErr)) 4)
+           (fx= (rg/reg-err-code (rg/RegInvalidRow)) 5) (fx> (len (rg/reg-err-msg (rg/RegClockExhausted))) 5)
+           ;; Pinned on purpose, the end of the clock and the skew limit: the other tests take both from the constants and
+         ;; would follow a change.
+         (fx= (rg/HLC-CEILING-MS) 17523466567680) (fx= skew 86400000)
+           (all-of (list (vec 2 1 1) (vec 1 2 -1) (vec 1 1 0))
+             (lambda (row)
+               (fx= (rg/regver-cmp (rg/make-regver 100 (at row 0)) (rg/make-regver 100 (at row 1))) (at row 2))))
+           (ok-with (rg/hlc-pack h-last)
+             (lambda (p) (ok-with (rg/hlc-unpack p) (lambda (u) (fx= (rg/hlc-cmp u h-last) 0)))))
+           (err= (rg/hlc-pack h-ceil) 2) (err= (rg/hlc-pack (rg/make-hlc -1 0)) 2)
+           (err= (rg/hlc-unpack (fxshl (rg/HLC-CEILING-MS) 16)) 2) (err= (rg/hlc-unpack -1) 2)
+           (err= (rg/hlc-local-event h-loc -1) 1)
+           (ok-with (rg/hlc-local-event h-loc 900) (lambda (h) (clock-is h 1000 6)))
+           (ok-with (rg/hlc-local-event h-loc 2000) (lambda (h) (clock-is h 2000 0)))
+           (ok-with (rg/hlc-local-event h-ov 1000) (lambda (h) (clock-is h 1001 0)))
+           (err= (rg/hlc-local-event h-last c-max) 3) (err= (rg/hlc-local-event h-loc (rg/HLC-CEILING-MS)) 3)
+           (err= (rg/hlc-receive h-loc h-loc -1 skew) 1) (err= (rg/hlc-receive h-loc h-loc 1000 -1) 1)
+           (err= (rg/hlc-receive h-loc h-ceil 1000 skew) 2)
+           ;; eq-both (l' == l == lm): c=5 < cm=9 -> 10 AND c=9 > cm=5 -> 10 (kills cm+1 mutant)!
+           (ok-with (rg/hlc-receive h-loc (rg/make-hlc 1000 9) 950 skew)
+             (lambda (r) (and (not (rg/hlcreceiveresult-quarantined r)) (recv-clock r 1000 10))))
+           (ok-with (rg/hlc-receive (rg/make-hlc 1000 9) h-loc 950 skew) (lambda (r) (recv-clock r 1000 10)))
+           ;; Exact c1 == 65535 boundary (MUST NOT overflow to ms+1, 0!):
+           (ok-with (rg/hlc-receive (rg/make-hlc 1000 1) (rg/make-hlc 1000 65534) 1000 0)
+             (lambda (r) (recv-clock r 1000 65535)))
+           ;; eq-local-only (l' == l > lm): counter = local.c + 1 = 6
+           (ok-with (rg/hlc-receive h-loc (rg/make-hlc 900 99) 950 skew) (lambda (r) (recv-clock r 1000 6)))
+           ;; eq-remote-only (l' == lm > l) at EXACT skew boundary pt + max-skew -> NOT quarantined!
+           (ok-with (rg/hlc-receive h-loc h-at-skew 1000 skew)
+             (lambda (r) (and (not (rg/hlcreceiveresult-quarantined r)) (recv-clock r (fx+ 1000 skew) 4))))
+           ;; pt-wins (pt > max(l, lm)): counter = 0
+           (ok-with (rg/hlc-receive h-loc (rg/make-hlc 1000 9) 5000 skew) (lambda (r) (recv-clock r 5000 0)))
+           ;; Counter overflow (0xFFFF + 1 -> ms+1, 0):
+           (ok-with (rg/hlc-receive h-loc h-ov 1000 skew) (lambda (r) (recv-clock r 1001 0)))
+           ;; Far-future stamp > pt + max-skew -> quarantined, local clock unchanged:
+           (ok-with (rg/hlc-receive h-loc h-far 1000 skew)
+             (lambda (r)
+               (and (rg/hlcreceiveresult-quarantined r) (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock r) h-loc) 0))))
+           ;; pt == C (exact ceiling!) -> NEVER fails valid message, clamps local clock!
+           (ok-with (rg/hlc-receive h-loc h-loc (rg/HLC-CEILING-MS) skew)
+             (lambda (r)
+               (and (rg/hlcreceiveresult-ceiling-clamped r) (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock r) h-loc) 0))))
+           ;; Remote at (C-1, 0xFFFF) within skew -> clamps local clock without failing!
+           (ok-with (rg/hlc-receive h-loc h-last c-max skew)
+             (lambda (r) (and (not (rg/hlcreceiveresult-quarantined r)) (rg/hlcreceiveresult-ceiling-clamped r)
+                              (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock r) h-loc) 0))))
+           ;; Large max-skew = DB-U60-MAX with pt > 0 must never overflow pt + max-skew!
+           (ok-with (rg/hlc-receive h-loc (rg/make-hlc 2000 3) 1000 (dbt/DB-U60-MAX))
+             (lambda (r) (and (not (rg/hlcreceiveresult-quarantined r)) (not (rg/hlcreceiveresult-ceiling-clamped r))
+                              (recv-clock r 2000 4))))
+           ;; Exact last valid stamp (C-1, 0xFFFF) reachable via receive from (C-1, 65534)!
+           (ok-with (rg/hlc-receive (rg/make-hlc c-max 65534) (rg/make-hlc c-max 65534) c-max skew)
+             (lambda (r) (and (not (rg/hlcreceiveresult-quarantined r)) (not (rg/hlcreceiveresult-ceiling-clamped r))
+                              (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock r) h-last) 0))))
+           ;; Local (C-1, 65534) receiving (C-1, 65535) clamps instead of overflowing C!
+           (ok-with (rg/hlc-receive (rg/make-hlc c-max 65534) h-last c-max skew)
+             (lambda (r) (and (not (rg/hlcreceiveresult-quarantined r)) (rg/hlcreceiveresult-ceiling-clamped r)
+                              (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock r) (rg/make-hlc c-max 65534)) 0))))
+           (err= (rg/hlc-write-version h-loc 1000 (rg/hlc-zero) nil 0) 1)
+           (ok-with (rg/hlc-write-version h-loc 2000 (rg/hlc-zero) nil 42)
+             (lambda (w) (and (fx= (rg/hlc-ms (rg/writeverresult-local-clock w)) 2000)
+                              (fx= (rg/regver-hlc (rg/writeverresult-version w))
+                                   (ok-i64 (rg/hlc-pack (rg/make-hlc 2000 0)))))))
+           (ok-with (rg/hlc-write-version h-loc 2000 (rg/make-hlc 500 1) t 42)
+             (lambda (w) (fx= (rg/regver-hlc (rg/writeverresult-version w)) (ok-i64 (rg/hlc-pack (rg/make-hlc 2000 0))))))
+           (ok-with (rg/hlc-write-version h-loc 1000 h-far t 42)
+             (lambda (w) (let* ((lc (rg/writeverresult-local-clock w)) (wv (rg/writeverresult-version w))
+                                (want (ok-i64 (rg/hlc-pack (rg/make-hlc (rg/hlc-ms h-far) 8)))))
+                           (and (clock-is lc 1000 6) (fx= (rg/regver-hlc wv) want) (fx= (rg/regver-replica wv) 42)))))
+           (err= (rg/hlc-write-version h-loc 1000 h-last t 42) 3))))
+
+  ;; Group 6: the empty liveness register is alive, the newer version wins a liveness join from either side, a delete wins
+  ;; only at the same version, and digests differ when either half does.
+  (def g-live-join-and-digest () -> bool
+    (let* ((live (lambda ((hlc i64) (dead bool)) -> rg/LiveReg
+                   (rg/make-livereg (rg/make-regver hlc 1) (if dead (rg/LiveDeleted) (rg/LiveAlive)))))
+           (dead-p (lambda ((r rg/LiveReg)) -> bool
+                     (match (rg/livereg-state r) ((rg/LiveDeleted) t) ((rg/LiveAlive) nil))))
+           (digest (lambda ((hi i64) (lo i64)) -> bool (rg/digest-eq (rg/make-rowdigest 5 7) (rg/make-rowdigest hi lo)))))
+      (and (not (dead-p (rg/livereg-bottom)))
+           ;; One join per row: version and deleted flag of both sides, and whether the join is deleted.
+           (all-of (list (vec 9 0 8 1 0) (vec 8 1 9 0 0) (vec 9 1 8 0 1) (vec 8 0 9 1 1) (vec 9 0 9 1 1) (vec 9 1 9 0 1))
+             (lambda (row)
+               (let ((j (rg/live-reg-join (live (at row 0) (fx= (at row 1) 1)) (live (at row 2) (fx= (at row 3) 1)))))
+                 (and (eq (dead-p j) (fx= (at row 4) 1)) (fx= (rg/regver-hlc (rg/livereg-ver j)) 9)))))
+           (digest 5 7) (not (digest 5 8)) (not (digest 5 6)) (not (digest 6 7)) (not (digest 4 7)))))
+
+  ;; A write keeps the caller's replica id through the highest legal id.
+  (def g-write-replica-limit () -> bool
+    (let ((h (rg/hlc-zero)) (limit (dbt/DB-U60-MAX)))
+      (all-of (list (fx- limit 1) limit)
+        (lambda (replica)
+          (ok-with (rg/hlc-write-version h 0 h nil replica)
+            (lambda (w) (equal (rg/writeverresult-version w) (rg/make-regver 1 replica))))))))
+
+  ;; Raw counters must fit 16 bits before packing, so bit 16 cannot alias the milliseconds.
+  (def g-pack-counter-limit () -> bool
+    (and (fx= (ok-i64 (rg/hlc-pack (rg/make-hlc 1 65535))) 131071)
+         (err= (rg/hlc-pack (rg/make-hlc 1 65536)) 2))))

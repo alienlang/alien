@@ -1,0 +1,42 @@
+;;; OPEN_DEFS wire budget, codec error isolation, and fixed RPC payload probes.
+(module web_sdk_codec_budget
+  (export w12d-budget-probe-js)
+
+  ;; Check the exact OPEN_DEFS wire budget, isolate nested codec errors and ignore extra RPC arguments.
+  (def w12d-budget-probe-js () -> str
+    (cat
+      "{ const { mem, h } = mkProbeHost();\n"
+      "const ec = errStatus;\n"
+      "const tb = probeTables();\n"
+      "await h.create({ name: 'w12q', profile: 'core', wasmBytes: coreBytes, tables: tb });\n"
+      "let fL = 0, fE = 0, rsvN = 0; const shF = new Proxy(new Array(65536).fill([1n, 2]), { get(t, k, r) {\n"
+      "  if (k === 'length') fL++; else if (typeof k === 'string' && /^[0-9]+$/.test(k)) fE++;\n"
+      "  return Reflect.get(t, k, r); } });\n"
+      "const shD = new Array(65536).fill({ tableId: 1n, defVersion: 1n, fields: shF });\n"
+      "const rsv = h.admission.reserve; h.admission.reserve = (b) => { rsvN++; return rsv.call(h.admission, b); };\n"
+      "const t0 = Date.now();\n"
+      "const q = await ec(() => h.open({ name: 'w12q', profile: 'core', wasmBytes: coreBytes, searchDefs: shD }));\n"
+      "const dt = Date.now() - t0; h.admission.reserve = rsv;\n"
+      "const g = [q, fL, fE, rsvN, h.admission.usedSlots, h.openDbCount];\n"
+      "chk(g.join() === ['protocol-error/1', 10, 9 * 65536, 0, 0, 0].join(),\n"
+      "  `W12D: shared searchDefs fields fail the OPEN_DEFS budget before admission (${g}; ${dt} ms)`);\n"
+      "const mt = (a) => ec(() => h.maintain('db-x', a));\n"
+      "const thrA = (get) => Object.defineProperty([], 0, { get, enumerable: true });\n"
+      "const stale = await h.maintain('db-x', [[, 1]]).catch((e) => e); const nested = () => {\n"
+      "  try { C.snapshotArgs([[, 1]]); } catch (e) { return e; }\n"
+      "}; const bo = new Uint8Array(4); structuredClone(bo.buffer, { transfer: [bo.buffer] }); const span = () => {\n"
+      "  try { C.snapshotArgs([bo]); } catch (e) { return e; }\n"
+      "}; const m3 = [`${stale.code}/${stale.status}`, await mt(thrA(() => { throw stale; })),\n"
+      "  await mt(thrA(() => { throw nested(); })), await mt(thrA(() => { throw C.mapCap(7, (x) => x); })),\n"
+      "  await mt([[, 1]]), await mt([2n ** 61n]), await mt([NaN]), await mt([{}]), await mt(new Array(70000)),\n"
+      "  await mt([bo]), await mt(thrA(() => { throw span(); }))];\n"
+      "chk(m3.join() === ['bad-argument/16', 'bad-arg/0', 'bad-arg/0', 'bad-arg/0', 'bad-argument/16',\n"
+      "  'bad-argument/0', 'protocol-error/10', 'bad-argument/16', 'protocol-error/12', 'bad-argument/0',\n"
+      "  'bad-arg/0'].join(),\n"
+      "  `W12D: maintain keeps only its own walk's codec errors; rethrown stale/nested ones are bad-arg (${m3})`);\n"
+      "const sent = [], fk = Object.create(AlienDBMobile.prototype);\n"
+      "Object.assign(fk, { _dbId: 'd', _transport: { call: (c, a) => sent.push(`${c}:${JSON.stringify(a)}`) } });\n"
+      "fk.newId(9); fk.query(1, 2); fk.syncSeal(3, 4, 5);\n"
+      "chk(sent.join('|') === 'newId:{\"dbId\":\"d\"}|query:{\"dbId\":\"d\",\"spec\":1}|'\n"
+      "  + 'syncSeal:{\"dbId\":\"d\",\"direction\":3,\"rawAdmc\":4}',\n"
+      "  `W12D: fixed-arity RPC payloads ignore extra arguments (${sent.join('|')})`); }\n")))
