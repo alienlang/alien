@@ -266,14 +266,32 @@
 (def- text-total ((dst int) (i i64) (acc i64)) -> i64 !ffi
   (if (fx>= i 65) acc (text-total dst (fx+ i 1) (fx+ acc (error-text dst 160 i)))))
 
+;; Every byte of dst[0..n) matches src, so a copy of n-1 bytes cannot pass.
+(def- path-bytes-eq ((src int) (dst int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n) t
+    (and (fx= (ffi-read-u8 dst i) (ffi-read-u8 src i)) (path-bytes-eq src dst (fx+ i 1) n))))
+
+;; True when every byte of dst[0..4096) is 90, so a refusal that writes any byte cannot pass.
+(def- dst-all-90 ((dst int) (i i64)) -> bool !ffi
+  (if (fx>= i 4096) t
+    (and (fx= (ffi-read-u8 dst i) 90) (dst-all-90 dst (fx+ i 1)))))
+
 ;; Exact-fit path and diagnostic truncation, with a canary beyond the terminator.
 (def- check-strings ((p int)) -> bool !ffi
   (let ((dst (ffi-ptr-add p 4096)))
-    (ffi-memset p 97 8192)
-    (and (fx= (path-copy p 4095 dst 4096 4095 0 0 0) 0) (fx= (ffi-read-u8 dst 4095) 0)
-         (fx= (path-copy p 4096 dst 4096 4096 0 0 0) -1) (fx= (path-copy p 1 dst 4096 2 0 0 0) -2)
-         (fx= (path-copy 0 1 dst 4096 1 0 0 0) -2) (fx= (path-copy p 1 dst 4096 1 0 0 -1) -1)
-         (fx= (error-copy dst 160 p) 159) (fx= (ffi-read-u8 dst 159) 0) (fx= (ffi-read-u8 dst 160) 97)
+    (ffi-memset p 97 4096)
+    (ffi-write-u8 p 4094 98)
+    (ffi-memset dst 90 4096)
+    ;; Path boundaries: n=4095 succeeds with all 4095 bytes and exact terminator; n=0, 4096, -1 and exact-n fail closed with every byte of dst still 90 (zero OOB).
+    (and (fx= (path-copy p 4095 dst 4096 4095 0 0 0) 0) (path-bytes-eq p dst 0 4095) (fx= (ffi-read-u8 dst 4095) 0) (fx= (ffi-read-u8 dst 4094) 98)
+         (progn (ffi-memset dst 90 4096) (fx= (path-copy p 4096 dst 4096 4096 0 0 0) -1)) (dst-all-90 dst 0)
+         (progn (ffi-memset dst 90 4096) (fx= (path-copy p 4096 dst 4096 0 0 0 0) -1)) (dst-all-90 dst 0)
+         (progn (ffi-memset dst 90 4096) (fx= (path-copy p 4096 dst 4096 -1 0 0 0) -1)) (dst-all-90 dst 0)
+         (progn (ffi-memset dst 90 4096) (fx= (path-copy p 4095 dst 4095 4095 0 0 0) -2)) (dst-all-90 dst 0)
+         (progn (ffi-memset dst 90 4096) (fx= (path-copy p 1 dst 4096 2 0 0 0) -2)) (dst-all-90 dst 0)
+         (progn (ffi-memset dst 90 4096) (fx= (path-copy 0 1 dst 4096 1 0 0 0) -2)) (dst-all-90 dst 0)
+         (progn (ffi-memset dst 90 4096) (fx= (path-copy p 1 dst 4096 1 0 0 -1) -1)) (dst-all-90 dst 0)
+         (fx= (error-copy dst 160 p) 159) (fx= (ffi-read-u8 dst 159) 0) (fx= (ffi-read-u8 dst 160) 90)
          (fx= (error-copy dst 160 0) 0) (fx= (ffi-read-u8 dst 0) 0)
          ;; A missing destination, and an empty one whose first byte stays, then one with room for the terminator alone.
          (fx= (error-copy 0 160 p) 0) (progn (ffi-write-u8 dst 0 98) (fx= (error-copy dst 0 p) 0)) (fx= (ffi-read-u8 dst 0) 98)

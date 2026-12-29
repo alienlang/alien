@@ -30,6 +30,7 @@
 (import kernel_builds.runtime :only (run-fenv-native run-a64-tests))
 (import kernel_builds.footprint :only (run-footprint))
 (import kernel_builds.attn_stack :only (run-attn-stack))
+(import kernel_builds.ir_verify :only (run-guard-ir))
 
 ;; Test files this suite executes by group (read by check-test-hygiene.aln and consumed via input-of).
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -112,6 +113,7 @@
          (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2" "-O3")))
          (flags (check-mk-flags (required-flags)))
          (inventory (check-unit-lists))
+         (guard-ir (run-guard-ir dir))
          (tier-in (tier-call-inputs (input-of "tier-facts") (tc/host-alien-target) dir))
          (shipped (run-shipped-audit dir (input-of "open-native") (input-of "metal-native") (input-of "metal-vectors") (input-of "out-aln")
                                     (input-of "short-write") (input-of "fenv-aln") (input-of "dispatch-aln")
@@ -129,7 +131,7 @@
          (symbols (fp/audit dir))
          (tokenizer (wt/run dir full (input-of "tok-fixtures") (input-of "wt-native")
                             (list (input-of "wt-wasm") (input-of "mem") (input-of "wasm-region"))))
-         (total (sum-results (list flags inventory shipped a64 x64 wasm footprint native a64-runtime stack symbols tokenizer) 0))
+         (total (sum-results (list flags inventory guard-ir shipped a64 x64 wasm footprint native a64-runtime stack symbols tokenizer) 0))
          (fails (fails-of total))
          (skips (skips-of total)))
     (cond

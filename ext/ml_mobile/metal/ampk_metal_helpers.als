@@ -88,7 +88,8 @@
         (v1 i64 (if (= c 0) 142724 0))
         (wb i64 (if (= c 0) 142724 (if (= c 1) 0 2147483648)))
         (wi i64 (if (= c 2) 0 i1)) (i i64 0) (off i64 0))
-    (while (and (< i dim) (>= off 0) (< off 256) (<= (+ off 4) (len lg)))
+    ;; Bound the entire four-byte store, not just its first byte, so local-buffer callers retain a finite span.
+    (while (and (< i dim) (u<= off 252) (<= (+ off 4) (len lg)))
       (put-u32! lg off 3212836864) ;; -1.0f = 0xBF800000
       (set! i (+ i 1)) (set! off (+ off 4)))
     (put-u32! lg 0 (bit-and v0 4294967295))

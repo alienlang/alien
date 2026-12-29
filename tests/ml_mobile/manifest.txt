@@ -108,6 +108,7 @@ tests/ml_mobile/kernel_builds/attn_stack.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/common.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/footprint.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/isa.aln builds,fmt,size
+tests/ml_mobile/kernel_builds/ir_verify.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/objects.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/runtime.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/wasm.aln builds,fmt,size
