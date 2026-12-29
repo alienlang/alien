@@ -1,0 +1,120 @@
+;;; ASCII scans, Hsieh/Murmur3/CRC32C/xxHash64 hashes and civil-date batches,
+;;; for win64_num_simd_batch_fft_core_parity_test.aln.
+;;; Every value below is recomputed by an independent Python implementation of the same math.
+
+(import num.simd_batch :as sb)
+(import result :as res)
+(import w :as w)
+
+;; Build an i32-vec from a raw literal list.
+(def i32r ((xs (list i64)) (i i64) (v !i32-vec)) -> !i32-vec
+  (if (null xs) v (i32r (cdr xs) (fx+ i 1) (i32-vec-set v i (car xs)))))
+
+;; Empty biased counters of n lanes (unsigned zero in every lane).
+(def blank32 ((n i64)) -> !i32-vec (i32-vec-make n -2147483648))
+
+;; Text used below: ASCII case variety, digits, and a 64-byte patterned string (exact for span tests).
+(def txt () -> str "Hello, World! 12345 ABC xyz")
+
+;; ASCII folds, case-insensitive equality, counting, printability.
+(def- ascii-cases () -> str
+  (cat
+    (w/check "ascii-downcase" (sb/ascii-downcase "AbC XYZ 09") "abc xyz 09")
+    (w/check "ascii-upcase" (sb/ascii-upcase "AbC XYZ 09") "ABC XYZ 09")
+    (w/check "ascii-ieq-yes" (if (sb/ascii-ieq? "Hello World" "HELLO world") 1 0) 1)
+    (w/check "ascii-ieq-no" (if (sb/ascii-ieq? "Hello" "HellO!") 1 0) 0)
+    (w/check "ascii-ieq-len" (if (sb/ascii-ieq? "AB" "ABC") 1 0) 0)
+    (w/check "ascii-count-a" (sb/ascii-count-byte "banana" 0 6 97) 3)
+    (w/check "ascii-count-clamped" (sb/ascii-count-byte "banana" 2 99 97) 2)
+    (w/check "ascii-count-neg-start" (sb/ascii-count-byte "banana" -4 3 97) 1)
+    (w/check "ascii-count-bad-needle" (sb/ascii-count-byte "banana" 0 6 256) 0)
+    (w/check "ascii-count-neg-needle" (sb/ascii-count-byte "banana" 0 6 -1) 0)
+    (w/check "ascii-printable-yes" (if (sb/ascii-all-printable? "Hello ~!") 1 0) 1)
+    (w/check "ascii-printable-empty" (if (sb/ascii-all-printable? "") 1 0) 1)
+    (w/check "ascii-printable-no" (if (sb/ascii-all-printable? "a\tb") 1 0) 0)))
+
+;; Hsieh SuperFastHash over every remainder class and slice bounds (both sides of each limit).
+(def- hsieh-cases () -> str !try
+  (cat
+    (w/check "hsieh-empty" (sb/hsieh-hash32 "" 0 0) 0)
+    (w/check "hsieh-one" (sb/hsieh-hash32 "A" 0 1) 390553811)
+    (w/check "hsieh-two" (sb/hsieh-hash32 "AB" 0 2) 74341169)
+    (w/check "hsieh-three" (sb/hsieh-hash32 "ABC" 0 3) 799716153)
+    (w/check "hsieh-four" (sb/hsieh-hash32 "ABCD" 0 4) 4123335826)
+    (w/check "hsieh-eight" (sb/hsieh-hash32 "ABCDEFGH" 0 8) 3182225341)
+    (w/check "hsieh-twentythree" (sb/hsieh-hash32 "abcdefghijklmnopqrstuvw" 0 23) 2504090689)
+    (w/check "hsieh-offset" (sb/hsieh-hash32 (txt) 7 13) 569272708)
+    (w/check "hsieh-oob-start" (w/err-raised (lambda () (sb/hsieh-hash32 "ABC" -1 1))) "simd_batch: hsieh-hash32 slice out of bounds")
+    (w/check "hsieh-oob-len" (w/err-raised (lambda () (sb/hsieh-hash32 "ABC" 0 4))) "simd_batch: hsieh-hash32 slice out of bounds")
+    (w/check "hsieh-oob-past" (w/err-raised (lambda () (sb/hsieh-hash32 "ABC" 4 0))) "simd_batch: hsieh-hash32 slice out of bounds")))
+
+;; MurmurHash3 x86_32 over remainder classes, seeds (including negative, masked to 32 bits) and bounds.
+(def- murmur3-cases () -> str !try
+  (cat
+    (w/check "mu3-empty-zero" (sb/murmur3-hash32 "" 0 0 0) 0)
+    (w/check "mu3-empty-seed" (sb/murmur3-hash32 "" 0 0 12345) 1011272156)
+    (w/check "mu3-one" (sb/murmur3-hash32 "A" 0 1 0) 1423767502)
+    (w/check "mu3-two" (sb/murmur3-hash32 "AB" 0 2 0) 4094335635)
+    (w/check "mu3-three" (sb/murmur3-hash32 "ABC" 0 3 0) 1136772405)
+    (w/check "mu3-four" (sb/murmur3-hash32 "ABCD" 0 4 0) 1230572953)
+    (w/check "mu3-sixteen" (sb/murmur3-hash32 "0123456789abcdef" 0 16 0) 919068895)
+    (w/check "mu3-negseed" (sb/murmur3-hash32 "0123456789abcdef" 0 16 -1) 980576390)
+    (w/check "mu3-fullseed" (sb/murmur3-hash32 "0123456789abcdef" 0 16 4294967295) 980576390)
+    (w/check "mu3-oob" (w/err-raised (lambda () (sb/murmur3-hash32 "ABC" 0 4 0))) "simd_batch: murmur3-hash32 slice out of bounds")))
+
+;; fmix64 batch over key extremes (buffer pre-filled with 90: every lane must be overwritten).
+(def- fmix-cases () -> str !try
+  (let* ((keys (i64-vec-from-list (list 0 1 2 100 -1 9223372036854775807 -9223372036854775808))))
+    (cat
+      (w/check "fmix-batch" (sb/murmur3-fmix64-batch! keys (i64-vec-make 7 90)) (i64-vec-from-list (list 0 -5451962507482445012 4233148493373801447 -1819968182471218078 7256831767414464289 -6072754518692401686 -8108722261328812909)))
+      (w/check "fmix-batch-bad-len" (w/err-raised (lambda () (sb/murmur3-fmix64-batch! keys (i64-vec-make 6 90)))) "simd_batch: murmur3-fmix64-batch! length mismatch"))))
+
+;; CRC32C / xxHash64 batches over spans, with one-rule slice refusals.
+(def- digest-cases () -> str !try
+  (let* ((s (txt))
+         (offs (i32r (list 0 6 13) 0 (blank32 3)))
+         (lens (i32r (list 5 5 7) 0 (blank32 3)))
+         (crc-out (sb/crc32c-batch! s offs lens (i32-vec-make 3 90)))
+         (xx-out (sb/xxh64-batch! s offs lens 0 (i64-vec-make 3 90))))
+    (cat
+      (w/check "crc-batch" crc-out (i32r (list -2116481509 -620688184 -1501182885) 0 (blank32 3)))
+      (w/check "crc-batch-seed-absent" (sb/crc32c-batch! s (i32r (list 0) 0 (blank32 1)) (i32r (list 0) 0 (blank32 1)) (i32-vec-make 1 90)) (i32r (list 0) 0 (blank32 1)))
+      (w/check "crc-bad-len" (w/err-raised (lambda () (sb/crc32c-batch! s offs (i32r (list 5 5) 0 (blank32 2)) (i32-vec-make 3 90)))) "simd_batch: crc32c-batch! length mismatch")
+      (w/check "crc-bad-span" (w/err-raised (lambda () (sb/crc32c-batch! s (i32r (list 0 6 25) 0 (blank32 3)) (i32r (list 5 5 5) 0 (blank32 3)) (i32-vec-make 3 90)))) "simd_batch: crc32c-batch! span out of bounds")
+      (w/check "xxh-batch" xx-out (i64-vec-from-list (list 753694413698530628 -2955866806148157946 -7325094844900244177)))
+      (w/check "xxh-bad-len" (w/err-raised (lambda () (sb/xxh64-batch! s offs lens 0 (i64-vec-make 2 90)))) "simd_batch: xxh64-batch! length mismatch")
+      (w/check "xxh-bad-span" (w/err-raised (lambda () (sb/xxh64-batch! s (i32r (list 0 100000) 0 (blank32 2)) (i32r (list 1 1) 0 (blank32 2)) 0 (i64-vec-make 2 90)))) "simd_batch: xxh64-batch! span out of bounds"))))
+
+;; Civil dates: range limits on both sides, leap rules, validity refusal (one rule per case).
+(def- date-cases () -> str !try
+  (let* ((days (i32r (list -1887938 -1 0 719468 20000 72329337) 0 (blank32 6)))
+         (ys (i32r (list 1970 2024 2000 1900 2100 2400) 0 (blank32 6)))
+         (ms (i32r (list 1 2 2 3 3 2) 0 (blank32 6)))
+         (ds (i32r (list 1 29 29 1 1 29) 0 (blank32 6))))
+    (cat
+      (w/check "date-packed" (w/must "date-packed" (sb/days-to-packed-batch days)) (i32r (list -1637855 1008543 1008673 2017123 1036612 102400415) 0 (blank32 6)))
+      (w/check "date-ymd-years" (sb/civildatebatch-years (w/must "date-ymd" (sb/days-to-ymd-batch days))) (i32r (list -3199 1969 1970 3939 2024 200000) 0 (blank32 6)))
+      (w/check "date-ymd-months" (sb/civildatebatch-months (w/must "date-ymd" (sb/days-to-ymd-batch days))) (i32r (list 1 12 1 11 10 12) 0 (blank32 6)))
+      (w/check "date-ymd-days" (sb/civildatebatch-days (w/must "date-ymd" (sb/days-to-ymd-batch days))) (i32r (list 1 31 1 3 4 31) 0 (blank32 6)))
+      (w/check "date-days" (w/must "date-days" (sb/ymd-to-days-batch ys ms ds)) (i32r (list 0 19782 11016 -25508 47541 157113) 0 (blank32 6)))
+      (w/check "date-low-out" (w/err-of (sb/days-to-packed-batch (i32r (list -1887939) 0 (blank32 1)))) "simd_batch: batch day out of supported range [-1887938, 72329337]")
+      (w/check "date-high-out" (w/err-of (sb/days-to-packed-batch (i32r (list 72329338) 0 (blank32 1)))) "simd_batch: batch day out of supported range [-1887938, 72329337]")
+      (w/check "date-1900-not-leap" (w/err-of (sb/ymd-to-days-batch (i32r (list 1900) 0 (blank32 1)) (i32r (list 2) 0 (blank32 1)) (i32r (list 29) 0 (blank32 1)))) "simd_batch: invalid proleptic Gregorian date in batch")
+      (w/check "date-2023-not-leap" (w/err-of (sb/ymd-to-days-batch (i32r (list 2023) 0 (blank32 1)) (i32r (list 2) 0 (blank32 1)) (i32r (list 29) 0 (blank32 1)))) "simd_batch: invalid proleptic Gregorian date in batch")
+      (w/check "date-april-31" (w/err-of (sb/ymd-to-days-batch (i32r (list 2024) 0 (blank32 1)) (i32r (list 4) 0 (blank32 1)) (i32r (list 31) 0 (blank32 1)))) "simd_batch: invalid proleptic Gregorian date in batch")
+      (w/check "date-month13" (w/err-of (sb/ymd-to-days-batch (i32r (list 2024) 0 (blank32 1)) (i32r (list 13) 0 (blank32 1)) (i32r (list 1) 0 (blank32 1)))) "simd_batch: invalid proleptic Gregorian date in batch")
+      (w/check "date-year-lo" (w/err-of (sb/ymd-to-days-batch (i32r (list -3200) 0 (blank32 1)) (i32r (list 1) 0 (blank32 1)) (i32r (list 1) 0 (blank32 1)))) "simd_batch: invalid proleptic Gregorian date in batch")
+      (w/check "date-year-hi" (w/err-of (sb/ymd-to-days-batch (i32r (list 200001) 0 (blank32 1)) (i32r (list 1) 0 (blank32 1)) (i32r (list 1) 0 (blank32 1)))) "simd_batch: invalid proleptic Gregorian date in batch")
+      (w/check "date-packed-to-days" (w/must "date-packed-to-days" (sb/packed-to-days-batch (i32r (list -1637855 1008543 1008673 2017123 1036612 102400415) 0 (blank32 6)))) (i32r (list -1887938 -1 0 719468 20000 72329337) 0 (blank32 6)))
+      (w/check "date-packed-into" (sb/days-to-packed-batch-into! days (i32-vec-make 6 90)) (i32r (list -1637855 1008543 1008673 2017123 1036612 102400415) 0 (blank32 6)))
+      (w/check "date-into-back" (sb/packed-to-days-batch-into! (i32r (list -1637855 1008543 1008673 2017123 1036612 102400415) 0 (blank32 6)) (i32-vec-make 6 90)) (i32r (list -1887938 -1 0 719468 20000 72329337) 0 (blank32 6)))
+      (w/check "date-ymd-into" (sb/ymd-to-days-batch-into! ys ms ds (i32-vec-make 6 90)) (i32r (list 0 19782 11016 -25508 47541 157113) 0 (blank32 6)))
+      (w/check "date-into-bad-len" (w/err-raised (lambda () (sb/days-to-packed-batch-into! days (i32-vec-make 5 90)))) "simd_batch: days-to-packed-batch-into! length mismatch")
+      (w/check "date-ymd-into-bad-len" (w/err-raised (lambda () (sb/ymd-to-days-batch-into! ys (i32r (list 1 2) 0 (blank32 2)) ds (i32-vec-make 6 90)))) "simd_batch: ymd-to-days-batch-into! length mismatch")
+      (w/check "date-into-bad-date" (w/err-raised (lambda () (sb/ymd-to-days-batch-into! (i32r (list 2023) 0 (blank32 1)) (i32r (list 2) 0 (blank32 1)) (i32r (list 29) 0 (blank32 1)) (i32-vec-make 1 90)))) "simd_batch: invalid proleptic Gregorian date in batch")
+      (w/check "date-ymd-bad-col" (w/err-of (sb/ymd-to-days-batch ys (i32r (list 1 2) 0 (blank32 2)) ds)) "simd_batch: ymd-to-days-batch column length mismatch")
+      (w/check "date-packed-into-bad-len" (w/err-raised (lambda () (sb/packed-to-days-batch-into! days (i32-vec-make 5 90)))) "simd_batch: packed-to-days-batch-into! length mismatch")
+      (w/check "date-packed-invalid" (w/err-of (sb/packed-to-days-batch (i32r (list 253824) 0 (blank32 1)))) "simd_batch: invalid proleptic Gregorian date in packed batch"))))
+
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish (cat (ascii-cases) (hsieh-cases) (murmur3-cases) (fmix-cases) (digest-cases) (date-cases))))

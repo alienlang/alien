@@ -1,0 +1,89 @@
+;;; Lossless text form of the simd_batch / fft_core check outputs, for win64_num_simd_batch_fft_core_parity_test.aln.
+;;; Every printed line comes from check, near or holds, so no line is print-only. Lines are LABEL=VALUE.
+
+(module w
+  (export must err-of err-raised check near holds show finish inf nan fv)
+  (import result :as res)
+
+  ;; Value of a call that must succeed, or a named failure.
+  (def (must a) ((name str) (r (res/Result a str))) -> a
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "wrong " name ": " e)))))
+
+  ;; Error text of a result, or a marker when the call wrongly succeeded.
+  (def (err-of a) ((r (res/Result a str))) -> str
+    (match r ((res/Err e) e) ((res/Ok _) "wrongly ok")))
+
+  ;; Error text of a call that must raise, or a marker when it wrongly returned. Built on xa-try.
+  (def (err-raised a) ((f (fn () a !try))) -> str (!try)
+    (let ((r (xa-try f)))
+      (if (eq (at r 0) 'err) (str (at r 1)) "wrongly ok")))
+
+  ;; Positive infinity, made at run time so no compiler folds it into a literal.
+  (def inf () -> f64 (f64/ 1.0 0.0))
+
+  ;; A quiet NaN with the payload the hardware gives 0.0 / 0.0.
+  (def nan () -> f64 (f64/ 0.0 0.0))
+
+  ;; Append every element of an indexable value between delimiters.
+  (def- put-items! ((b !strbuf) (x any) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (put-items! (put! (strbuf-push-str! b (if (fx= i 0) "" " ")) (at x i)) x (fx+ i 1) n)))
+
+  ;; Append list elements and an improper tail.
+  (def- put-list! ((b !strbuf) (x any) (first bool)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b ")"))
+      ((pairp x) (put-list! (put! (strbuf-push-str! b (if first "" " ")) (car x)) (cdr x) nil))
+      (t (strbuf-push-str! (put! (strbuf-push-str! b " . ") x) ")"))))
+
+  ;; Append a value. A float carries its decimal text and its IEEE bits.
+  (def- put! ((b !strbuf) (x any)) -> !strbuf
+    (match x
+      ((res/Ok v) (put! (strbuf-push-str! b "Ok ") v))
+      ((res/Err e) (put! (strbuf-push-str! b "Err ") e))
+      (_ (put-plain! b x))))
+
+  ;; Append a value that is not a Result.
+  (def- put-plain! ((b !strbuf) (x any)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b "nil"))
+      ((stringp x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str (len x))) ":") x))
+      ((f64p x) (strbuf-push-str! (strbuf-push-str! b (str x)) (str (f64->bits x))))
+      ((pairp x) (put-list! (strbuf-push-str! b "(") x t))
+      ((or (vecp x) (pvecp x) (i64-vecp x) (i32-vecp x) (f64-vecp x) (u8-vecp x))
+       (strbuf-push-str! (put-items! (strbuf-push-str! b "#(") x 0 (len x)) ")"))
+      (t (strbuf-push-str! b (str x)))))
+
+  ;; Render any value; Ok and Err are named at every depth.
+  (def show ((x any)) -> str (strbuf-to-str (put! (strbuf-new 256) x)))
+
+  ;; One named checked line.
+  (def- line ((name str) (x any)) -> str (cat name "=" (show x) "\n"))
+
+  ;; True when both values print the same text.
+  (def- same? ((a any) (b any)) -> bool (equal (show a) (show b)))
+
+  ;; Record a case whose answer is known independently.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (same? got want) (line name got)
+      (error (cat "wrong " name ": " (show got) ", expected " (show want)))))
+
+  ;; Record a case that must hold, printing the value it was judged on.
+  (def holds ((name str) (ok-p bool) (x any)) -> str
+    (if ok-p (line name x) (error (cat "wrong " name ": " (show x)))))
+
+  ;; Record a float that must lie within tol of an independently known value.
+  ;; The printed value is rounded to 6 decimals, so an independent recomputation agrees digit-for-digit.
+  ;; A NaN distance fails: only a distance at most the tolerance passes.
+  (def near ((name str) (got f64) (want f64) (tol f64)) -> str
+    (let* ((d0 (f64- got want))
+           (d (if (f64< d0 0.0) (f64- 0.0 d0) d0))
+           (r (f64/ (f64-floor (f64+ (f64* got 1000000.0) 0.5)) 1000000.0)))
+      (holds name (and (f64= d d) (or (f64< d tol) (f64= d tol))) r)))
+
+  ;; Packed floats from a literal list.
+  (def fv ((xs (list f64))) -> f64-vec (f64-vec-from-list xs))
+
+  ;; Print the cases and a last line that shows that nothing is missing.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases) (write-stdout "complete\n") 0)))

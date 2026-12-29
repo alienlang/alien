@@ -1,0 +1,163 @@
+;;; Bloom64 filters, u8 bitsets and saturating u32 counters, for win64_num_simd_batch_fft_core_parity_test.aln.
+;;; Every value below is recomputed by an independent Python implementation of the same math, which prints the
+;;; same LABEL=VALUE lines; expected values here are oracle output, checked with exact equality.
+
+(import num.simd_batch :as sb)
+(import result :as res)
+(import w :as w)
+
+;; Build a biased-lane !i32-vec from unsigned counter values: lane = c - 2147483648 (signed i32).
+(def i32v ((xs (list i64)) (i i64) (v !i32-vec)) -> !i32-vec
+  (if (null xs) v (i32v (cdr xs) (fx+ i 1) (i32-vec-set v i (fx- (car xs) 2147483648)))))
+
+;; Build a raw !i32-vec from a literal list (for bitset indices, which are not biased counters).
+(def i32r ((xs (list i64)) (i i64) (v !i32-vec)) -> !i32-vec
+  (if (null xs) v (i32r (cdr xs) (fx+ i 1) (i32-vec-set v i (car xs)))))
+
+;; Build a !u8-vec from a literal list.
+(def u8v ((xs (list i64)) (i i64) (v !u8-vec)) -> !u8-vec
+  (if (null xs) v (u8v (cdr xs) (fx+ i 1) (u8-vec-set v i (car xs)))))
+
+;; Empty biased counters of n lanes (unsigned zero in every lane).
+(def blank32 ((n i64)) -> !i32-vec (i32-vec-make n -2147483648))
+
+;; Keys used below: 0, small positives, negatives, and the i64 extremes. The extremes exercise the u64
+;; reinterpretation (key & 0xFFFFFFFFFFFFFFFF) inside the module.
+(def keys () -> i64-vec
+  (i64-vec-from-list (list 0 1 2 3 7 255 256 1000000 -1 -123456789 9223372036854775807 -9223372036854775808)))
+
+;; bloom64-new: every claimed limit probed on both sides with one rule violated per refused case.
+(def- new-cases () -> str
+  (cat
+    (w/check "bloom-new-nbits-63" (w/err-of (sb/bloom64-new 63 7 11)) "simd_batch: bloom64 nbits out of range [64, 268435456]")
+    (w/check "bloom-new-nbits-low-ok" (sb/bloom64-nbits (w/must "bloom-new-nbits-low-ok" (sb/bloom64-new 64 7 11))) 64)
+    (w/check "bloom-new-nbits-high-ok" (sb/bloom64-nbits (w/must "bloom-new-nbits-high-ok" (sb/bloom64-new 268435456 32 -5))) 268435456)
+    (w/check "bloom-new-k32-ok" (sb/bloom64-k (w/must "bloom-new-k32-ok" (sb/bloom64-new 268435456 32 -5))) 32)
+    (w/check "bloom-new-nbits-268435457" (w/err-of (sb/bloom64-new 268435457 32 -5)) "simd_batch: bloom64 nbits out of range [64, 268435456]")
+    (w/check "bloom-new-k0" (w/err-of (sb/bloom64-new 256 0 11)) "simd_batch: bloom64 k out of range [1, 32]")
+    (w/check "bloom-new-k1-ok" (sb/bloom64-k (w/must "bloom-new-k1-ok" (sb/bloom64-new 256 1 11))) 1)
+    (w/check "bloom-new-k33" (w/err-of (sb/bloom64-new 256 33 11)) "simd_batch: bloom64 k out of range [1, 32]")
+    (w/check "bloom-new-round-up" (sb/bloom64-nbits (w/must "bloom-new-round-up" (sb/bloom64-new 100 7 11))) 128)))
+
+;; bloom64-from-words: multiple-of-64 rule, words-length rule, k rule, each in isolation.
+(def- from-words-cases () -> str
+  (let* ((one (i64-vec-from-list (list 90))))
+    (cat
+      (w/check "bloom-from-nbits-not-multiple" (w/err-of (sb/bloom64-from-words one 65 7 11)) "simd_batch: bloom64 nbits must be a multiple of 64 in [64, 268435456]")
+      (w/check "bloom-from-words-length" (w/err-of (sb/bloom64-from-words (i64-vec-from-list (list 90 91)) 64 7 11)) "simd_batch: bloom64 words length does not match nbits / 64")
+      (w/check "bloom-from-k0" (w/err-of (sb/bloom64-from-words one 64 0 11)) "simd_batch: bloom64 k out of range [1, 32]")
+      (w/check "bloom-from-ok-words" (sb/bloom64-words (w/must "bloom-from-ok-words" (sb/bloom64-from-words one 64 7 11))) (i64-vec-from-list (list 90))))))
+
+;; bloom64-union / bloom64-intersect: compatible parameters and one-rule refusals.
+(def- union-cases () -> str
+  (let* ((a (w/must "bloom-a" (sb/bloom64-from-words (i64-vec-from-list (list 15 240)) 128 7 3)))
+         (b (w/must "bloom-b" (sb/bloom64-from-words (i64-vec-from-list (list 51 204)) 128 7 3)))
+         (u (w/must "bloom-union" (sb/bloom64-union a b)))
+         (i (w/must "bloom-intersect" (sb/bloom64-intersect a b))))
+    (cat
+      (w/check "bloom-union-words" (sb/bloom64-words u) (i64-vec-from-list (list 63 252)))
+      (w/check "bloom-intersect-words" (sb/bloom64-words i) (i64-vec-from-list (list 3 192)))
+      (w/check "bloom-union-nbits-mismatch" (w/err-of (sb/bloom64-union a (w/must "bloom-c" (sb/bloom64-from-words (i64-vec-from-list (list 1)) 64 7 3)))) "simd_batch: bloom64-union incompatible parameters")
+      (w/check "bloom-union-k-mismatch" (w/err-of (sb/bloom64-union a (w/must "bloom-d" (sb/bloom64-from-words (i64-vec-from-list (list 1 2)) 128 3 3)))) "simd_batch: bloom64-union incompatible parameters")
+      (w/check "bloom-intersect-seed-mismatch" (w/err-of (sb/bloom64-intersect a (w/must "bloom-e" (sb/bloom64-from-words (i64-vec-from-list (list 1 2)) 128 7 4)))) "simd_batch: bloom64-intersect incompatible parameters"))))
+
+;; Batch insert + membership on all three probe paths: k=7 pow2, k=7 non-pow2, general k<7.
+;; Buffer guard: words buffers are exact-length by the module rules; the guard is the exact oracle word
+;; comparison itself (a missed lane keeps its pre-filled 90 and fails the table).
+(def- insert-cases () -> str
+  (let* ((ks (keys))
+         (add1 (sb/bloom64-add-batch (w/must "bloom-1" (sb/bloom64-new 256 7 7)) ks))
+         (add2 (sb/bloom64-add-batch (w/must "bloom-2" (sb/bloom64-new 192 7 7)) ks))
+         (add3 (sb/bloom64-add-batch (w/must "bloom-3" (sb/bloom64-new 128 3 7)) ks))
+         (probe (i64-vec-from-list (list 0 1 2 3 7 42 1000 999999999)))
+         (probe2 (i64-vec-from-list (list 0 2 7 1000000 -1))))
+    (cat
+      (w/check "bloom-k7pow2-words" (sb/bloom64-words add1) (i64-vec-from-list (list 7174316225495908991 12470111193694352 -9223067177358195380 2450003313282258945)))
+      (w/check "bloom-k7pow2-count" (sb/bloom64-count-batch add1 ks) 12)
+      (w/check "bloom-k7pow2-probe" (sb/bloom64-contains-batch add1 probe) (u8v (list 1 1 1 1 1 0 0 0) 0 (u8-vec-make 8 0)))
+      (w/check "bloom-k7pow2-popcount" (sb/bloom64-popcount add1) 71)
+      (w/check "bloom-k7mod-words" (sb/bloom64-words add2) (i64-vec-from-list (list 2462701057180435583 4764934611962843917 -6802654747283978108)))
+      (w/check "bloom-k7mod-probe" (sb/bloom64-contains-batch add2 probe2) (u8v (list 1 1 1 1 1) 0 (u8-vec-make 5 0)))
+      (w/check "bloom-k7mod-popcount" (sb/bloom64-popcount add2) 70)
+      (w/check "bloom-k3-words" (sb/bloom64-words add3) (i64-vec-from-list (list 2305945367025369103 11263982876889217)))
+      (w/check "bloom-k3-probe" (sb/bloom64-contains-batch add3 probe2) (u8v (list 1 1 1 1 1) 0 (u8-vec-make 5 0)))
+      (w/check "bloom-k3-popcount" (sb/bloom64-popcount add3) 29)
+      (w/check "bloom-single-absent-42" (if (sb/bloom64-contains? add1 42) 1 0) 0)
+      (w/check "bloom-single-absent-999" (if (sb/bloom64-contains? add1 999999999) 1 0) 0)
+      (w/check "bloom-single-extreme-hit" (if (sb/bloom64-contains? add1 9223372036854775807) 1 0) 1)
+      (w/check "bloom-single-min-hit" (if (sb/bloom64-contains? add1 -9223372036854775808) 1 0) 1))))
+
+;; Raw! insert: the buffer is pre-filled with 90 in every lane, so a skipped lane is visibly wrong.
+;; Errors raise (no Result): each is captured with err-raised, one rule per case.
+(def- raw-cases () -> str !try
+  (let* ((ks (keys))
+         (r (sb/bloom64-add-batch-raw! (i64-vec-make 4 0) ks 256 7 7))
+         (r90 (sb/bloom64-add-batch-raw! (i64-vec-make 4 90) ks 256 7 7)))
+    (cat
+      (w/check "bloom-raw-words" r (i64-vec-from-list (list 7174316225495908991 12470111193694352 -9223067177358195380 2450003313282258945)))
+      (w/check "bloom-raw-words-90-or" r90 (i64-vec-from-list (list 7174316225495908991 12470111193694426 -9223067177358195362 2450003313282259035)))
+      (w/check "bloom-raw-bad-nbits" (w/err-raised (lambda () (sb/bloom64-add-batch-raw! (i64-vec-make 1 90) ks 65 7 7))) "simd_batch: bloom64-add-batch-raw! invalid nbits/words length")
+      (w/check "bloom-raw-words-length" (w/err-raised (lambda () (sb/bloom64-add-batch-raw! (i64-vec-make 2 90) ks 64 7 7))) "simd_batch: bloom64-add-batch-raw! invalid nbits/words length")
+      (w/check "bloom-raw-bad-k" (w/err-raised (lambda () (sb/bloom64-add-batch-raw! (i64-vec-make 4 90) ks 256 0 7))) "simd_batch: bloom64-add-batch-raw! k out of range [1, 32]")
+      (w/check "bloom-union-bad-length" (w/err-raised (lambda () (sb/bloom64-union! (i64-vec-make 2 90) (i64-vec-from-list (list 1 2)) (i64-vec-from-list (list 1))))) "simd_batch: bloom64-union! length mismatch")
+      (w/check "bloom-intersect-bad-dst" (w/err-raised (lambda () (sb/bloom64-intersect! (i64-vec-make 3 90) (i64-vec-from-list (list 1)) (i64-vec-from-list (list 1))))) "simd_batch: bloom64-intersect! length mismatch"))))
+
+;; u8 bitset batches: set/probe/union/and/popcount, dst buffers pre-filled with 90.
+(def- bitset-cases () -> str !try
+  (let* ((set (sb/bitset-u8-set-batch! (u8-vec-make 4 0) (i32r (list 0 3 7 8 15 31) 0 (blank32 6))))
+         (idx (i32r (list 0 3 4 7 8 31) 0 (blank32 6)))
+         (resu (sb/bitset-u8-union! (u8-vec-make 4 90) (u8v (list 1 2 4 8) 0 (u8-vec-make 4 90)) (u8v (list 3 5 4 7) 0 (u8-vec-make 4 90))))
+         (resa (sb/bitset-u8-and! (u8-vec-make 4 90) (u8v (list 1 2 4 8) 0 (u8-vec-make 4 90)) (u8v (list 3 5 4 7) 0 (u8-vec-make 4 90)))))
+    (cat
+      (w/check "bitset-set-bytes" set (u8v (list 137 129 0 128) 0 (u8-vec-make 4 0)))
+      (w/check "bitset-probe" (sb/bitset-u8-probe-batch set idx) (u8v (list 1 1 0 1 1 1) 0 (u8-vec-make 6 0)))
+      (w/check "bitset-union" resu (u8v (list 3 7 4 15) 0 (u8-vec-make 4 0)))
+      (w/check "bitset-and" resa (u8v (list 1 0 4 0) 0 (u8-vec-make 4 0)))
+      (w/check "bitset-popcount" (sb/bitset-u8-popcount set) 6)
+      (w/check "bitset-set-oob" (w/err-raised (lambda () (sb/bitset-u8-set-batch! (u8-vec-make 1 0) (i32r (list 8) 0 (blank32 1))))) "simd_batch: bitset-u8-set-batch! bit index out of range")
+      (w/check "bitset-probe-oob" (w/err-raised (lambda () (sb/bitset-u8-probe-batch (u8-vec-make 1 0) (i32r (list -1) 0 (blank32 1))))) "simd_batch: bitset-u8-probe-batch bit index out of range")
+      (w/check "bitset-union-bad" (w/err-raised (lambda () (sb/bitset-u8-union! (u8-vec-make 2 90) (u8-vec-make 1 0) (u8-vec-make 1 0)))) "simd_batch: bitset-u8-union! length mismatch")
+      (w/check "bitset-and-bad" (w/err-raised (lambda () (sb/bitset-u8-and! (u8-vec-make 2 90) (u8-vec-make 2 0) (u8-vec-make 1 0)))) "simd_batch: bitset-u8-and! length mismatch"))))
+
+;; Saturating u32 scalar/vector ops: encode/decode boundaries and clamp behavior.
+(def- sat-cases () -> str !try
+  (let* ((a (i32v (list 4294967295 7 0) 0 (blank32 3)))
+         (b (i32v (list 1 8 0) 0 (blank32 3)))
+         (added (sb/sat-u32-add-batch! (blank32 3) a b))
+         (mins (sb/sat-u32-min-batch! (blank32 3) a b))
+         (scl (sb/sat-u32-add-scalar-batch! (blank32 3) a 1)))
+    (cat
+      (w/check "sat-enc-neg" (sb/sat-u32-encode -1) -2147483648)
+      (w/check "sat-enc-zero" (sb/sat-u32-encode 0) -2147483648)
+      (w/check "sat-enc-mid" (sb/sat-u32-encode 2147483648) 0)
+      (w/check "sat-enc-max" (sb/sat-u32-encode 4294967295) 2147483647)
+      (w/check "sat-enc-clamp" (sb/sat-u32-encode 4294967296) 2147483647)
+      (w/check "sat-dec-min" (sb/sat-u32-decode -2147483648) 0)
+      (w/check "sat-dec-max" (sb/sat-u32-decode 2147483647) 4294967295)
+      (w/check "sat-add-clamp" added (i32v (list 4294967295 15 0) 0 (blank32 3)))
+      (w/check "sat-min" mins (i32v (list 1 7 0) 0 (blank32 3)))
+      (w/check "sat-add-scalar" scl (i32v (list 4294967295 8 1) 0 (blank32 3)))
+      (w/check "sat-add-bad-len" (w/err-raised (lambda () (sb/sat-u32-add-batch! (blank32 2) a b))) "simd_batch: sat-u32-add-batch! length mismatch")
+      (w/check "sat-min-bad-len" (w/err-raised (lambda () (sb/sat-u32-min-batch! (blank32 2) a b))) "simd_batch: sat-u32-min-batch! length mismatch")
+      (w/check "sat-scalar-bad-delta" (w/err-raised (lambda () (sb/sat-u32-add-scalar-batch! (blank32 3) a -1))) "simd_batch: sat-u32-add-scalar-batch! delta out of u32 range")
+      (w/check "sat-scalar-delta-hi" (w/err-raised (lambda () (sb/sat-u32-add-scalar-batch! (blank32 3) a 4294967296))) "simd_batch: sat-u32-add-scalar-batch! delta out of u32 range")
+      (w/check "sat-scalar-bad-len" (w/err-raised (lambda () (sb/sat-u32-add-scalar-batch! (blank32 2) a 1))) "simd_batch: sat-u32-add-scalar-batch! length mismatch"))))
+
+;; bu8-set-loop ORs (fxor): setting the same bit twice keeps it set (never carries or clears).
+(def- u8-toggle () -> str
+  (cat
+    (w/check "u8-set-twice" (sb/bitset-u8-set-batch! (u8-vec-make 1 0) (i32r (list 5 5) 0 (blank32 2))) (u8v (list 32) 0 (u8-vec-make 1 0)))
+    (w/check "u8-set-twice-more" (sb/bitset-u8-set-batch! (u8-vec-make 1 0) (i32r (list 5 5 3) 0 (blank32 3))) (u8v (list 40) 0 (u8-vec-make 1 0)))
+    (w/check "u8-set-twice-byte1" (sb/bitset-u8-set-batch! (u8-vec-make 2 0) (i32r (list 0 8 8 1) 0 (blank32 4))) (u8v (list 3 1) 0 (u8-vec-make 2 0)))))
+
+;; Single-key membership query range: the key rule is one rule per side.
+(def- contains-cases () -> str !try
+  (let* ((bf (w/must "bf" (sb/bloom64-new 256 4 7))))
+    (cat
+      (w/check "contains-min-ok" (if (sb/bloom64-contains? bf -9223372036854775808) 1 0) 0)
+      (w/check "contains-max-ok" (if (sb/bloom64-contains? bf 9223372036854775807) 1 0) 0)
+      (w/check "contains-key-lo" (w/err-raised (lambda () (sb/bloom64-contains? bf -99999999999999999999))) "simd_batch: bloom64-contains? key out of signed 64-bit range")
+      (w/check "contains-key-hi" (w/err-raised (lambda () (sb/bloom64-contains? bf 99999999999999999999))) "simd_batch: bloom64-contains? key out of signed 64-bit range"))))
+
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish (cat (new-cases) (from-words-cases) (union-cases) (insert-cases) (raw-cases) (bitset-cases) (sat-cases) (u8-toggle) (contains-cases))))
