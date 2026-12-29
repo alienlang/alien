@@ -5,6 +5,7 @@
 ;;; compiler keeps each static function whole and calls it by the C ABI, then has objcopy make the functions a
 ;;; host calls global and redirect the core's own calls to that host's exports. No C is emitted here, and the
 ;;; layouts and signatures the hosts use are rows of c_core/adm_abi.aln, which the C compiler checks.
+;;; The "vector" tag runs two hosts: its own, then the "edges" host for the limits that the other checks leave open.
 
 (module c_core_test_native_policy
   (import sh :as sh)
@@ -69,6 +70,7 @@
        (cons (list "ext_cb_vec_mmap" "vec_commit_locked" "read_exact_fd" "read_retry" "g_vec_pending_bind")
              (list "read=adm_np_read" "alien_ext_bytes_va_reserve=adm_np_va_reserve"
                    "alien_ext_bytes_register=adm_np_register")))
+      ((equal tag "edges") (cons (list "deliver_pump_resp") nil))
       (t (cons (list "open_phase_select" "open_drop_reply") (list "malloc=adm_np_malloc")))))
 
   ;; objcopy flags for syms, each behind prefix.
@@ -239,6 +241,36 @@
           (vec "(if (!= direct 0) -15 -4)) 0 (call-leaf adm_s_map_status 2 rc)"
                "(if (!= direct 0) -15 -4)) 0 rc" "81")))
 
+  ;; Faults at the limits that the edges host asks of the leaves. The refusal of -1 logs in check 97 has none here: without it,
+  ;; put-u32! traps on the count and ends the host, which policy-cases does not take for a failed check.
+  (def- edges-leaf-mutants () -> (list (vec str))
+    (list (vec "(< nl 1) (> nl 16) (> (+ off_logs" "(< nl 1) (> nl 17) (> (+ off_logs" "92")
+          (vec "(< nl 1) (> nl 16) (> (+ off_logs" "(< nl 0) (> nl 16) (> (+ off_logs" "92")
+          (vec "(> lcnt 16) (< nl 1) (> nl 16)" "(> lcnt 16) (< nl 1) (> nl 15)" "93")
+          (vec "(> lcnt 16) (< nl 1) (> nl 16)" "(> lcnt 16) (< nl 1) (> nl 17)" "93")
+          (vec "(> lcnt 16) (< nl 1) (> nl 16)" "(> lcnt 16) (< nl 0) (> nl 16)" "93")
+          (vec "(> lcnt 16) (< nl 1) (> nl 16)" "(> lcnt 17) (< nl 1) (> nl 16)" "93")
+          (vec "(!= flsn (ptr-load-i64 meta 0))" "(< flsn (ptr-load-i64 meta 0))" "94")
+          (vec "(!= flsn (ptr-load-i64 meta 0))" "(> flsn (ptr-load-i64 meta 0))" "94")
+          (vec "(u> nl 16) (!= mlen (+ hb 65536))" "(u> nl 15) (!= mlen (+ hb 65536))" "95")
+          (vec "(u> nl 16) (!= mlen (+ hb 65536))" "(u> nl 17) (!= mlen (+ hb 65536))" "95")
+          (vec "(and (>= v0 0) (<= v0 4294967295) (>= v1 0))" "(and (>= v0 0) (>= v1 0))" "96")
+          (vec "(< cnt 0) (> cnt 16) (< dlen (+ 65564" "(< cnt 0) (> cnt 15) (< dlen (+ 65564" "97")
+          (vec "(< cnt 0) (> cnt 16) (< dlen (+ 65564" "(< cnt 0) (> cnt 17) (< dlen (+ 65564" "97")
+          (vec "(>= op 1) (<= op 5)" "(>= op 1) (<= op 6)" "98")
+          (vec "(>= op 1) (<= op 5)" "(>= op 0) (<= op 5)" "98")))
+
+  ;; The transport and owner checks of adm_core.c, and what it does with a reply that does not fit.
+  (def- edges-adapter-mutants () -> (list (vec str))
+    (list (vec "(shell->use_r1_direct && enabled)" "enabled" "99")
+          (vec "out_gen == NULL) return ADM_ERR_BAD_ARG;\n    if (!shell_check_direct_owner(h->shell))"
+               "out_gen == NULL) return ADM_ERR_BAD_ARG;\n    if (!h->shell)" "100")
+          (vec "out_gen == NULL) return ADM_ERR_BAD_ARG;\n    if (!shell_check_direct_owner(h->shell))"
+               (cat "out_gen == NULL) return ADM_ERR_BAD_ARG;\n"
+                    "    if (!pthread_equal(pthread_self(), h->shell->owner_tid))") "100")
+          (vec "    if (src_len > resp_cap) {" "    if (src_len >= resp_cap) {" "101")
+          (vec "clear_pending_pump_resp(h); *out_resp_len = src_len;" "*out_resp_len = src_len;" "101")))
+
   ;; Run one native policy fixture against the full engine profile and the host leaves that the caller built into wd.
   (def run-native-policy ((root str) (wd str) (cc str) (tag str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((core (read-file (sh/path-join root "ext/db_mobile/core/adm_core.c"))))
@@ -246,7 +278,10 @@
         ((equal tag "revoke")
          (run-policy-probe root wd cc tag core (revoke-leaf-mutants) (revoke-adapter-mutants) nil))
         ((equal tag "vector")
-         (run-policy-probe root wd cc tag core (vector-leaf-mutants) (vector-adapter-mutants) nil))
+         (let ((rc (run-policy-probe root wd cc tag core (vector-leaf-mutants) (vector-adapter-mutants) nil)))
+           (if (fx= rc 0)
+             (run-policy-probe root wd cc "edges" core (edges-leaf-mutants) (edges-adapter-mutants) nil)
+             rc)))
         ((equal tag "select")
          (run-policy-probe root wd cc tag core
                            (select-leaf-mutants) (select-adapter-mutants) (select-store-mutants)))
