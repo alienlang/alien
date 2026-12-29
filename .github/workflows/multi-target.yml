@@ -3540,7 +3540,9 @@ jobs:
             missing=$(awk '$2 != "blob" { print $1 }' "$pf_dir/check")
             if [ -n "$missing" ]; then
               printf '%s\n' "$missing" > "$pf_dir/missing"
-              fetch_retry xargs -r -a "$pf_dir/missing" -n 500 git fetch --no-tags --no-write-fetch-head origin
+              # This clone has the commits, but not their blobs. By default git tells the server which commits it has, and GitHub then
+              # leaves out the blobs of those. With noop it tells nothing, as git does itself when it fetches a missing object.
+              fetch_retry xargs -r -a "$pf_dir/missing" -n 500 git -c fetch.negotiationAlgorithm=noop fetch --no-tags --no-write-fetch-head origin
               GIT_NO_LAZY_FETCH=1 git cat-file --batch-check='%(objectname) %(objecttype)' < "$pf_dir/want" > "$pf_dir/check"
               verify_blob_batch_check "$pf_dir/want" "$pf_dir/check" "$label"
               still_missing=$(awk '$2 != "blob" { print $1 }' "$pf_dir/check")
