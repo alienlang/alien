@@ -228,16 +228,26 @@
   ;; so first land the digest of a new recipe beside the old one, then the recipe.
   (def- required-recipes () -> (list (list str))
     (list (list "templates-check" "fc141dae4fd8ea243d007b03ea641888a211f7e91ea18fdd58385790dfdf9ffe")
-          (list "compiler-repeat-check" "9697d7754bedceaf38432dbaf8483b3d0174b9c1f07ea714c345fdc7da22a358")))
+          (list "compiler-repeat-check" "9697d7754bedceaf38432dbaf8483b3d0174b9c1f07ea714c345fdc7da22a358")
+          ;; They must pass on `--shard`, or every ACR job would run the same units. ci_acr_jobs.aln pins the jobs.
+          (list "test-acr" "4bf6b467c8154c00d2a8744669cdf3a775b61f840d30cc24d373bc128ff40543")
+          (list "test-acr-a64" "316c603081eed056e4a9270fd21db76a5c44c8ce055f227df76977dc746cf8b5")))
 
   ;; True when the word w is the variable name, alone or followed by something that is no letter, digit, `_` or `-`.
   (def- names-p ((w str) (name str)) -> bool
     (and (s/starts-with w name) (or (fx= (len w) (len name)) (not (cov/target-char-p (at w (len name)))))))
 
-  ;; True when ln sets how make runs every recipe, or includes another file, which could replace one.
+  ;; True when a line with the words ws overrides a variable, which would replace even what the job passes to make. The two
+  ;; settings of the compiler caches do not count.
+  (def- override-p ((ws (list str))) -> bool
+    (and (equal (car ws) "override")
+         (not (and (equal (nth 1 ws) "export") (not (null (member (nth 2 ws) '("ALIEN_DERIVED_CACHE" "ALIEN_NO_MACRO_CACHE"))))))))
+
+  ;; True when a line with the words ws sets how make runs every recipe, overrides a variable, or includes another file, which
+  ;; could replace a recipe.
   (def- global-line-p ((ws (list str))) -> bool
     (and (pairp ws)
-         (or (names-p (car ws) "SHELL") (names-p (car ws) ".SHELLFLAGS") (names-p (car ws) "MAKEFLAGS")
+         (or (override-p ws) (names-p (car ws) "SHELL") (names-p (car ws) ".SHELLFLAGS") (names-p (car ws) "MAKEFLAGS")
              (names-p (car ws) "GNUMAKEFLAGS") (s/starts-with (car ws) ".IGNORE") (s/starts-with (car ws) "include")
              (s/starts-with (car ws) "-include") (s/starts-with (car ws) "sinclude")
              (and (not (null (member (car ws) '("override" "export")))) (global-line-p (cdr ws))))))
@@ -254,7 +264,7 @@
           (in-def (rule-text (cdr ls) tgt depth (not (equal tr "endef")) nil acc))
           (recipe (rule-text (cdr ls) tgt depth nil mine (if mine (cons ln acc) acc)))
           ((equal tr "") (rule-text (cdr ls) tgt depth nil mine acc))
-          ((cov/mk-define-start-p tr) (rule-text (cdr ls) tgt depth t nil acc))
+          ((cov/mk-define-start-p tr) (rule-text (cdr ls) tgt depth t nil (if (s/starts-with tr "override") (cons tr acc) acc)))
           ((cov/mk-directive-line-p tr) (rule-text (cdr ls) tgt (cov/mk-conditional-depth tr depth) nil mine (if mine (cons tr acc) acc)))
           (t
            (let* ((co (cov/find-mk-rule-colon clean 0 (len clean))) (head (if (fx> co 0) (cov/split-hws (cov/strip-grouped-amp (sub clean 0 co))) nil))
@@ -456,6 +466,8 @@
                    (list "not phony" p ".PHONY: all\n" nil) (list "phony in a conditional" p (cat "ifdef NEVER\n" p "endif\n") nil)
                    (list ".IGNORE" x ".IGNORE:\n" nil) (list "MAKEFLAGS" x "MAKEFLAGS += -n\n" nil) (list "exported MAKEFLAGS" x "export MAKEFLAGS := -i\n" nil)
                    (list "variables with longer names" x "X := 1\nSHELL_HELPER := a\nMAKEFLAGS2 := b\n" t) (list "SHELL with a computed end" x "SHELL$(E) := /bin/true\n" nil)
+                   (list "override" x "override A := --shard 0/6\n" nil) (list "exported override" x "override export A := 1\n" nil)
+                   (list "override of several lines" x "override define A\n1\nendef\n" nil) (list "cache settings" x "override export ALIEN_NO_MACRO_CACHE := 1\n" t)
                    (list "SHELL" x "override SHELL := /bin/true\n" nil) (list "include" x "include other.mk\n" nil)))
            (bad (lost-recipe-cases (required-recipes) (recipe-cases rows mk 0))) (total (str (fx+ (length rows) (fx* 3 (length (required-recipes)))))))
       (if (fx= bad 0)
