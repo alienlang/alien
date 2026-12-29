@@ -1,10 +1,6 @@
 ;;; Zero-GC wire admission for native.share, native.clipboard and native.open_url.
 ;;; The host lends independent decoded byte spans and four i64 result slots.
 
-;; Read one checked byte from s at index i.
-(def- nsv-at ((s (slice u8)) (i i64)) -> i64
-  (return (at s i)))
-
 ;; Parse k hex digits starting at p without looking past s, or return -1.
 (def- nsv-hexn ((s (slice u8)) (p i64) (k i64)) -> i64
   (if (or (< p 0) (> p (- (len s) k))) (return -1))
@@ -13,48 +9,45 @@
       (let* ((c i64 (at s p))
              (d i64 (- c 48))
              (q i64 (- (bit-or c 32) 97)))
-        (cond
-          ((u<= d 9) (set! v (bit-or (shl v 4) d)))
-          ((u<= q 5) (set! v (bit-or (shl v 4) (+ q 10))))
-          (t (return -1))))
+        (if (not (u<= d 9))
+          (progn
+            (if (not (u<= q 5)) (return -1))
+            (set! d (+ q 10))))
+        (set! v (+ (shl v 4) d)))
       (set! p (+ p 1)))
     (return v)))
 
-;; Match s[0..n) against [off..off+m) in the packed scheme, service and key table.
-(def- nsv-eq ((s (slice u8)) (n i64) (off i64) (m i64)) -> i64
-  (if (or (!= n m) (< n 0) (> n (len s)) (< off 0) (> (+ off m) 68)) (return 0))
-  (let ((lit (slice u8) (bytes "https://native.share....native.clipboardnative.open_urltitletext.url")))
-    (let ((i i64 0))
-      (while (< i m)
-        (if (!= (at s i) (at lit (+ off i))) (return 0))
-        (set! i (+ i 1)))
-      (return 1))))
+;; Match s[0..n) against the bytes at off in the packed service and key table, last byte first.
+(def- nsv-eq ((s (slice u8)) (n i64) (off i64)) -> i64
+  (let ((lit (slice u8) (bytes "native.share....native.clipboardnative.open_urltitletext.url")))
+    (while (> n 0)
+      (set! n (- n 1))
+      (if (!= (at s n) (at lit (+ off n))) (return 0)))
+    (return 1)))
 
-;; Require a literal HTTPS scheme, bounded lowercase DNS labels and complete escapes.
+;; Require a literal HTTPS scheme, bounded lowercase DNS labels and complete escapes. The word is "https://".
 (def am_https_url_valid ((s (slice u8))) -> i64
   (if (or (slice-null? s) (< (len s) 11) (> (len s) 2048)
-          (= (call-leaf nsv-eq s 8 0 8) 0)) (return 0))
-  (let ((i i64 8)
-        (labels i64 0)
-        (label i64 0)
-        (first i64 0)
-        (prev i64 0))
-    (while (< i (len s))
+          (!= (load-u64 s 0) 0x2f2f3a7370747468)) (return 0))
+  (let ((i i64 8) (start i64 8) (first i64 0))
+    ;; Each turn scans one label, then checks its length, its first byte and its last.
+    (while (= 0 0)
+      (while (< i (len s))
+        (let ((c i64 (at s i)))
+          (if (not (or (u<= (- c 97) 25) (u<= (- c 48) 9) (= c 45))) (break)))
+        (set! i (+ i 1)))
+      (if (u> (- (- i start) 1) 62) (return 0))
+      (set! first (at s start))
+      (if (or (= first 45) (= (at s (- i 1)) 45)) (return 0))
+      (if (>= i (len s)) (break))
       (let ((c i64 (at s i)))
-        (if (or (= c 47) (= c 63) (= c 35)) (break))
-        (if (= c 46)
+        (if (!= c 46)
           (progn
-            (if (or (= label 0) (= prev 45)) (return 0))
-            (set! labels (+ labels 1))
-            (set! label 0))
-          (progn
-            (if (not (or (u<= (- c 97) 25) (u<= (- c 48) 9) (= c 45))) (return 0))
-            (if (= label 0) (progn (if (= c 45) (return 0)) (set! first c)))
-            (set! label (+ label 1))
-            (if (> label 63) (return 0))
-            (set! prev c))))
-      (set! i (+ i 1)))
-    (if (or (> (- i 8) 253) (= label 0) (= prev 45) (= labels 0) (u> (- first 97) 25)) (return 0))
+            (if (not (or (= c 47) (= c 63) (= c 35))) (return 0))
+            (break))))
+      (set! i (+ i 1))
+      (set! start i))
+    (if (or (> (- i 8) 253) (= start 8) (u> (- first 97) 25)) (return 0))
     (while (< i (len s))
       (let ((c i64 (at s i)))
         (if (= c 37)
@@ -77,71 +70,82 @@
     (set! i (+ i 1)))
   (return i))
 
-;; Validate the decoded UTF-8; escaped scalars are already encoded canonically.
+;; Validate the decoded UTF-8 in one pass; w continuation bytes are still due, and a is the lead before the first one.
 (def- nsv-utf8 ((s (slice u8)) (n i64)) -> i64
   (if (or (< n 0) (> n (len s))) (return 0))
-  (let ((i i64 0))
+  (let ((i i64 0) (a i64 0) (w i64 0))
     (while (< i n)
-      (let* ((a i64 (at s i))
-             (w i64 (cond ((< a 128) 1) ((u<= (- a 194) 29) 2) ((u<= (- a 224) 15) 3)
-                          ((u<= (- a 240) 4) 4) (t 0))))
-        (if (or (= w 0) (> w (- n i))) (return 0))
-        (if (> w 1)
-          (let ((b i64 (at s (+ i 1))) (j i64 1))
-            (if (or (and (= a 224) (< b 160)) (and (= a 237) (>= b 160))
+      (let ((b i64 (at s i)))
+        (if (= w 0)
+          (if (>= b 128)
+            (progn
+              (set! a b)
+              (if (u> (- a 194) 50) (return 0))
+              (set! w (+ (+ 1 (if (>= a 224) 1 0)) (if (>= a 240) 1 0)))))
+          (progn
+            (if (or (!= (bit-and b 192) 128)
+                    (and (= a 224) (< b 160)) (and (= a 237) (>= b 160))
                     (and (= a 240) (< b 144)) (and (= a 244) (> b 143))) (return 0))
-            (while (< j w)
-              (if (!= (bit-and (at s (+ i j)) 192) 128) (return 0))
-              (set! j (+ j 1)))))
-        (set! i (+ i w))))
-    (return 1)))
+            (set! a 0)
+            (set! w (- w 1)))))
+      (set! i (+ i 1)))
+    (return (if (= w 0) 1 0))))
+
+;; Decode the escape after a backslash at i; return (next, bytes), or -1 for next. The first UTF-8 byte is the lowest
+;; one of the word, and no byte is zero, since \u0000 is refused.
+(def- nsv-esc ((s (slice u8)) (i i64)) -> (values i64 i64)
+  (if (or (< i 0) (>= i (len s))) (return (values -1 0)))
+  (let* ((c i64 (at s i)) (k i64 (- c 98)) (bs i64 0) (lim i64 63))
+    (set! i (+ i 1))
+    (if (or (= c 34) (= c 92) (= c 47)) (return (values i c)))
+    (if (u<= k 18)
+      (let ((e i64 (bit-and (shr 0x86003000005001 (* k 3)) 7)))
+        (if (= e 0) (return (values -1 0)))
+        (return (values i (+ e 7)))))
+    (if (!= c 117) (return (values -1 0)))
+    (set! c (call-leaf nsv-hexn s i 4))
+    (if (or (<= c 0) (= (shr c 10) 55)) (return (values -1 0)))
+    (set! i (+ i 4))
+    (if (= (shr c 10) 54)
+      (progn
+        (if (or (< i 0) (> i (- (len s) 6)) (!= (load-u16 s i) 0x755c)) (return (values -1 0)))
+        (let ((lo i64 (call-leaf nsv-hexn s (+ i 2) 4)))
+          (if (!= (sar lo 10) 55) (return (values -1 0)))
+          (set! c (+ (shl c 10) (- lo (- 0x360dc00 0x10000)))))
+        (set! i (+ i 6))))
+    (if (< c 128) (return (values i c)))
+    ;; lim is the largest payload of the lead byte so far: 31, 15 or 7 after one, two or three continuation bytes.
+    (while (> c lim)
+      (set! bs (shl (bit-or bs (bit-or (bit-and c 63) 128)) 8))
+      (set! c (shr c 6))
+      (set! lim (shr lim 1)))
+    (return (values i (bit-or bs (+ c (- 254 (* lim 2))))))))
 
 ;; Decode at i; return (next, length). A failed decode leaves the cursor unpublished.
 (def- nsv-string ((s (slice u8)) (i i64) (out (slice u8 mut))) -> (values i64 i64)
-  (if (or (< i 0) (>= i (len s)) (!= (call-leaf nsv-at s i) 34)) (return (values -1 0)))
+  (if (or (< i 0) (>= i (len s)) (!= (at s i) 34)) (return (values -1 0)))
   (set! i (+ i 1))
   (let ((n i64 0))
     (while (< i (len s))
-      (let ((c i64 (call-leaf nsv-at s i)) (more i64 0))
+      (let ((c i64 (at s i)))
         (set! i (+ i 1))
         (if (= c 34)
           (return (values (if (= (call-leaf nsv-utf8 out n) 0) -1 i) n)))
         (if (or (< c 32) (slice-null? out)) (return (values -1 0)))
         (if (= c 92)
-          (progn
-            (if (>= i (len s)) (return (values -1 0)))
-            (set! c (call-leaf nsv-at s i))
-            (set! i (+ i 1))
-            (let ((k i64 (- c 98)))
-              (cond
-                ((u<= k 18)
-                 (let ((e i64 (bit-and (shr 0x86003000005001 (* k 3)) 7)))
-                   (if (= e 0) (return (values -1 0)))
-                   (set! c (+ e 7))))
-                ((= c 117)
-                 (set! c (call-leaf nsv-hexn s i 4))
-                 (if (or (<= c 0) (= (shr c 10) 55)) (return (values -1 0)))
-                 (set! i (+ i 4))
-                 (if (= (shr c 10) 54)
-                   (progn
-                     (if (or (> i (- (len s) 6)) (!= (call-leaf nsv-at s i) 92)
-                             (!= (call-leaf nsv-at s (+ i 1)) 117)) (return (values -1 0)))
-                     (let ((lo i64 (call-leaf nsv-hexn s (+ i 2) 4)))
-                       (if (!= (sar lo 10) 55) (return (values -1 0)))
-                       (set! c (+ (+ (shl (- c 0xd800) 10) (- lo 0xdc00)) 0x10000)))
-                     (set! i (+ i 6))))
-                 (set! more (cond ((< c 128) 0) ((< c 2048) 1) ((< c 65536) 2) (t 3))))
-                ((= (if (or (= c 34) (= c 92) (= c 47)) 1 0) 0) (return (values -1 0)))))))
-        (if (>= more (- (len out) n)) (return (values -1 0)))
-        (if (= more 0)
-          (put! out n (bit-and c 255))
-          (progn
-            (put! out n (bit-and (bit-or (sar -128 more) (shr c (* more 6))) 255))
-            (while (> more 0)
-              (set! more (- more 1))
+          (let-mv ((next i64) (bs i64)) (call-leaf nsv-esc s i)
+            ;; A scalar that does not fit writes none of its bytes.
+            (let ((room i64 (- (len out) n)))
+              (if (or (< next 0) (<= room 0) (and (< room 4) (!= (shr bs (* room 8)) 0))) (return (values -1 0))))
+            (set! i next)
+            (while (!= bs 0)
+              (put! out n (bit-and bs 255))
               (set! n (+ n 1))
-              (put! out n (bit-and (bit-or 128 (bit-and (shr c (* more 6)) 63)) 255)))))
-        (set! n (+ n 1))))
+              (set! bs (shr bs 8))))
+          (progn
+            (if (>= n (len out)) (return (values -1 0)))
+            (put! out n c)
+            (set! n (+ n 1))))))
     (return (values -1 0))))
 
 ;; Publish the two scalar cursor words on success only. An empty output may be NULL.
@@ -161,7 +165,7 @@
 
 ;; Decode into out[0..cap) when out has at least cap bytes; return (next, length).
 (def- nsv-dec ((s (slice u8)) (i i64) (out (slice u8 mut)) (cap i64)) -> (values i64 i64)
-  (if (or (< cap 0) (> cap 8192) (< (len out) cap)) (return (values -1 0)))
+  (if (or (< cap 0) (< (len out) cap)) (return (values -1 0)))
   (slice-sub dst out 0 cap)
   (let-mv ((nx i64) (n i64)) (call-leaf nsv-string s i dst)
     (return (values nx n))))
@@ -176,20 +180,21 @@
   (ptr-put-i64! result 1 0)
   (ptr-put-i64! result 2 0)
   (ptr-put-i64! result 3 0)
+  ;; Two bits for each id length: 12 is share (1), 16 is clipboard (2) and 15 is open_url (3).
   (let* ((idn i64 (len id))
-         (svc i64 (cond ((= idn 12) 1) ((= idn 16) 2) ((= idn 15) 3) (t 0))))
-    (if (or (= svc 0) (= (call-leaf nsv-eq id idn (- (shl svc 4) 8) idn) 0)) (return -26))
+         (svc i64 (if (u<= idn 16) (bit-and (shr 0x2c1000000 (* idn 2)) 3) 0)))
+    (if (or (= svc 0) (= (call-leaf nsv-eq id idn (shl (- svc 1) 4)) 0)) (return -26))
     (let-mv ((i0 i64) (open i64)) (call-leaf nsv-punct s 0)
       (if (!= open 123) (return -26))
       (slice-sub key scratch 0 32)
       (let ((i i64 i0) (seen i64 0))
-        (while (< i (len s))
+        (while (= 0 0)
           (let-mv ((next i64) (klen i64)) (call-leaf nsv-string s i key)
             (let-mv ((vi i64) (colon i64)) (call-leaf nsv-punct s next)
               (let ((slot i64 (- 5 klen)))
                 (if (or (!= colon 58) (u> slot 2) (not (or (= svc 1) (= (+ slot 1) svc)))
                         (!= (bit-and seen (shl 1 slot)) 0)
-                        (= (call-leaf nsv-eq key klen (+ 55 (* slot 5)) klen) 0))
+                        (= (call-leaf nsv-eq key klen (+ 47 (* slot 5))) 0))
                   (return -26))
                 (let ((vlen i64 0))
                   (cond
@@ -215,6 +220,5 @@
           (let-mv ((after i64) (sep i64)) (call-leaf nsv-punct s i)
             (set! i after)
             (if (= sep 125)
-              (return (if (and (= i (len s)) (!= (bit-and (ptr-load-i64 result 3) 6) 0)) 0 -26)))
-            (if (!= sep 44) (return -26))))
-        (return -26)))))
+              (if (and (= i (len s)) (!= (bit-and (ptr-load-i64 result 3) 6) 0)) (return 0)))
+            (if (!= sep 44) (return -26))))))))

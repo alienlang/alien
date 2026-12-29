@@ -21,12 +21,13 @@
           (vec "nul escape" "11" "(<= c 0)" "(< c 0)")
           (vec "raw control" "12" "(< c 32)" "(< c 0)")
           (vec "utf8 check" "13" "(= (call-leaf nsv-utf8 out n) 0)" "(= (call-leaf nsv-utf8 out n) 999)")
-          (vec "utf8 2-byte min" "13" "(u<= (- a 194) 29)" "(u<= (- a 192) 31)")
+          (vec "utf8 2-byte min" "13" "(u> (- a 194) 50)" "(u> (- a 192) 52)")
           (vec "utf8 e0 overlong" "13" "(and (= a 224) (< b 160))" "(and (= a 224) (< b 128))")
           (vec "utf8 ed surrogate" "13" "(and (= a 237) (>= b 160))" "(and (= a 237) (> b 191))")
           (vec "utf8 f0 overlong" "13" "(and (= a 240) (< b 144))" "(and (= a 240) (< b 128))")
           (vec "utf8 f4 max" "13" "(and (= a 244) (> b 143))" "(and (= a 244) (> b 191))")
-          (vec "string cap" "15" "(>= more (- (len out) n))" "(>= (+ more 1) (- (len out) n))")
+          (vec "string cap" "15" "(if (>= n (len out))" "(if (>= (+ n 1) (len out))")
+          (vec "escape cap" "15" "(shr bs (* room 8))" "(shr bs (* room 7))")
           (vec "hex4 bound" "30" "(if (or (< p 0) (> p (- (len s) k))) (return -1))"
                "(if (or (< p 0) (> p (- (len s) k))) (return (if (= p (- (len s) 3)) 65 -1)))")
           (vec "ws vertical tab" "32" "(= c 10) (= c 13)" "(= c 10) (= c 11) (= c 13)")
@@ -35,8 +36,8 @@
           (vec "string null guard" "33" "(if (or (slice-null? s) (ptr-null? io)) (return 0))"
                "(if (or (slice-null? s) (ptr-null? io)) (return 1))")
           (vec "string neg cursor" "33"
-               "(if (or (< i 0) (>= i (len s)) (!= (call-leaf nsv-at s i) 34)) (return (values -1 0)))"
-               "(if (< i 0) (return (values 2 0))) (if (or (>= i (len s)) (!= (call-leaf nsv-at s i) 34)) (return (values -1 0)))")))
+               "(if (or (< i 0) (>= i (len s)) (!= (at s i) 34)) (return (values -1 0)))"
+               "(if (< i 0) (return (values 2 0))) (if (or (>= i (len s)) (!= (at s i) 34)) (return (values -1 0)))")))
 
   ;; Link one pure Alien case driver to a leaf object, run it plainly and under Valgrind, then require each
   ;; planted fault in that leaf to fail its own check.
@@ -71,15 +72,15 @@
 
   ;; URL and object admission faults in am_native_service.als.
   (def- nsv-object-mutants () -> (list (vec str))
-    (list (vec "url scheme" "1" "https://native.share" "https:/xnative.share")
+    (list (vec "url scheme" "1" "0x2f2f3a7370747468" "0x782f3a7370747468")
           (vec "url min len" "1" "(< (len s) 11)" "(< (len s) 12)")
-          (vec "label dot" "3" "(or (= label 0) (= prev 45))" "(or (= label 999) (= prev 45))")
-          (vec "label end hyphen" "3" "(= label 0) (= prev 45) (= labels 0)" "(= label 0) (= prev 999) (= labels 0)")
-          (vec "single label" "3" "(= labels 0)" "(< labels 0)")
+          (vec "label dot" "3" "(u> (- (- i start) 1) 62)" "(u> (- i start) 63)")
+          (vec "label end hyphen" "3" "(= (at s (- i 1)) 45)" "(= (at s (- i 1)) 999)")
+          (vec "label start hyphen" "3" "(= first 45)" "(= first 999)")
+          (vec "single label" "3" "(= start 8)" "(= start 9)")
           (vec "tld letter" "4" "(u> (- first 97) 25)" "(u> (- first 48) 74)")
-          (vec "digit label start" "1" "(if (= label 0) (progn (if (= c 45) (return 0)) (set! first c)))"
-               "(if (= label 0) (progn (if (u> (- c 97) 25) (return 0)) (set! first c)))")
-          (vec "label cap" "6" "(> label 63)" "(> label 64)")
+          (vec "digit label start" "1" "(= first 45)" "(or (= first 45) (u<= (- first 48) 9))")
+          (vec "label cap" "6" "(u> (- (- i start) 1) 62)" "(u> (- (- i start) 1) 63)")
           (vec "host cap high" "7" "(> (- i 8) 253)" "(> (- i 8) 254)")
           (vec "host cap low" "7" "(> (- i 8) 253)" "(> (- i 8) 252)")
           (vec "url cap" "8" "(> (len s) 2048)" "(> (len s) 2049)")
@@ -255,7 +256,7 @@
           (if (< (+ (run-w "o2") (run-w "os")) 0) -1
             (progn (print "[OK] test_ios_leaf_s am_native_service Wasm32 Node (-O2 and -Os, 0 imports)") 0))))))
 
-  ;; Audit all 8 targets (-Os/-O2), then run native, Valgrind, ASan+UBSan, AArch64 QEMU, Wasm32 Node and 49 mutants.
+  ;; Audit all 8 targets (-Os/-O2), then run native, Valgrind, ASan+UBSan, AArch64 QEMU, Wasm32 Node and 51 mutants.
   (def- native-service-cases ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((src "ext/touch/core/am_native_service.als")
            (tgt (common/host-target))
