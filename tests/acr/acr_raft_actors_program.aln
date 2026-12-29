@@ -328,7 +328,7 @@
   (let* ((me (self)) (vs (list 0 1 2)) (st (raft/raft-make-node 0 3 'leader 0 (list (raft/make-raftlogentry 3 1 (vec 'noop "" "" ""))) 1 0 0))
          (rt (raft/make-raftnodert st 3 me (make-map) 0 1 (make-map) (make-map) 0 nil nil nil 0 0 nil vs vs 0 (spawn refusing-store (list whys)) 0)) (p (spawn raft/node-loop (list rt))))
     (send-writes p whys) (send p (raft/NodeTick)) (send p (raft/NodeInspect me 99))
-    (let ((role (role-said))) (progn (send p (raft/NodeCrash me 98)) (send p (raft/NodeStop)) role))))
+    (let ((role (role-said))) (progn (send p (raft/NodeStop)) role))))
 (def- send-writes ((p (pid raft/RaftNodeMsg)) (whys (list str))) -> bool !actors
   (or (null whys) (progn (send p (raft/NodeClient (self) 1 (raft/ClientWrite (vec 'put "k" "1" "")))) (ck/check "a refused write isn't confirmed" (refused-p)) (send-writes p (cdr whys)))))
 (def- refused-p () -> bool !actors
