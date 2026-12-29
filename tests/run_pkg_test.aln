@@ -679,6 +679,7 @@
 (import sh :as sh)
 (import shard_plan :as sp)
 (import testkit :as tk)
+(import stdlib.formats.markup.html5_group_engine :as hge)
 
 ;; Map a canonical dotted lib module name (e.g. series.kalman) to its lib/ source path.
 (def lib-mod-path ((m str)) -> str !fs-ro (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln")))
@@ -7221,6 +7222,15 @@
       (progn (print-skips (skip-lines out)) tally)
       (check-exec-result desc res "DSP_ORACLE_OK" nil tally))))
 
+;; Shared-binary html5 groups (see tests/stdlib/formats/markup/html5_group_engine.aln): thin local
+;; wrappers because section specs resolve only bare helper names, not qualified module paths.
+(def- run-html5-group-a (repo alien tmp tally) (!io !fs !exec) (hge/run-html5-group-a repo alien tmp tally))
+(def- run-html5-group-w8m (repo alien tmp tally) (!io !fs !exec) (hge/run-html5-group-w8m repo alien tmp tally))
+(def- run-html5-group-hostile (repo alien tmp tally) (!io !fs !exec) (hge/run-html5-group-hostile repo alien tmp tally))
+(def- run-html5-group-regress (repo alien tmp tally) (!io !fs !exec) (hge/run-html5-group-regress repo alien tmp tally))
+(def- run-html5-group-r72 (repo alien tmp tally) (!io !fs !exec) (hge/run-html5-group-r72 repo alien tmp tally))
+(def- run-html5-group-opt (repo alien tmp tally) (!io !fs !exec) (hge/run-html5-group-opt repo alien tmp tally))
+
 ;; The bench/html5 C baseline built with -fsanitize=address,undefined and run on all three workloads (parse, 200
 ;; queries, sanitize) over a freshly generated fixture with leak detection on; [SKIP] when no compiler links a
 ;; sanitizer build.
@@ -9915,30 +9925,21 @@
     (sec "html5" '((rat run-pdf-compiles
                      ("html5_ent" "html5_tags" "html5_tok" "html5_dom" "html5_body" "html5_tree" "html5_table" "html5" "html5_sanitize"
                        "css_selector_parse" "css_selector"))
-      (ra run-modes "html5 conformance (trees, fragments, entities, sanitizer, selectors) --strict-types --caps none"
-        "tests/stdlib/formats/markup/html5_test.aln" strict
-        "ALL_TESTS_PASSED 646 checks DIGEST=bc8f08958f7f40e527ac83b13bbf11cad634d3b5a9b894496ce77db49a1af721" all)
+      (rat run-html5-group-a)
       (rat run-a64-cases "html5" "tests/stdlib/formats/markup/html5_test.aln" ("main")
         "ALL_TESTS_PASSED 646 checks DIGEST=bc8f08958f7f40e527ac83b13bbf11cad634d3b5a9b894496ce77db49a1af721")
       (rat run-pure-wasm32-compact "html5" "tests/stdlib/formats/markup/html5_test.aln") (rat run-html5-u64-wasm32)
-      (ra run-opt-fallback-dual-fn "html5 hot kernels (ent, PTW, dom, tok)" "tests/stdlib/formats/markup/html5_test.aln"
-        "html5_ent/html-decode-until-lt-fast,html5_ent/fast-ent-w7-u8,html5_ent/u8-copy-raw,html5/fp-loop,html5/fp-attrs-clean,html5/fp-bang,html5_dom/build-tidx-tail,html5_dom/fp-build-tidx,html5_tok/utf8-valid-at")
-      (rat run-shared-rows "html5_hostile" "tests/stdlib/formats/markup/html5_hostile_test.aln" ("--strict-types" "--caps" "io,fs-ro,try")
-        ((call "html5_hostile crafted bombs + 6,000 mutants --strict-types --caps io,fs-ro,try" all "main" nil "ALL_TESTS_PASSED")
-          (call "html5_hostile 60,000 document/selector mutants: 0 raises" (o2 o2gc) "fuzz60k" nil "FUZZ60K_PASSED")))
+      (rat run-html5-group-opt)
+      (rat run-html5-group-hostile)
       (rat run-caps-a64 "html5_hostile" "tests/stdlib/formats/markup/html5_hostile_test.aln" "io,fs-ro,try")
-      (ra run-modes "html5_regress adversarial-review findings H1-H4 M1-M4 --strict-types --caps try" "tests/stdlib/formats/markup/html5_regress_test.aln"
-        ("--strict-types" "--caps" "try") "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED" all)
+      (rat run-html5-group-regress)
       (rat run-caps-a64 "html5_regress" "tests/stdlib/formats/markup/html5_regress_test.aln" "try")
       (r run-strict-marker-check "html5_tok linear sandbox fuel + M1 macro-shadow gate"
         ("build/alien-run" "--lib-dir" "lib" "tests/stdlib/formats/markup/html5_tok_fuel_test.aln" "--" alien (tmp "html5_tok_fuel")) nil
         "REGRESS_FUEL_OK")
-      (ra run-modes
-        "html5_r72_regress Noah's Ark, column group, CDATA NUL, frameset-ok, template forms, R74 digest, post-error stops, R76 DOCTYPE scans and open-tag refcounts --strict-types --caps io,try"
-        "tests/stdlib/formats/markup/html5_r72_regress_test.aln" ("--strict-types" "--caps" "io,try") "REGRESS_R72_OK ALL_TESTS_PASSED" all)
+      (rat run-html5-group-r72)
       (rat run-caps-a64 "html5_r72_regress" "tests/stdlib/formats/markup/html5_r72_regress_test.aln" "io,try")
-      (ra run-modes "css_selector_parse_w8m Wave-8M SWAR/Bloom/O(1)-stack parity --strict-types --caps none"
-        "tests/stdlib/formats/markup/css_selector_parse_w8m_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-html5-group-w8m)
       (rat run-pure-a64 "css_selector_parse_w8m" "tests/stdlib/formats/markup/css_selector_parse_w8m_test.aln")
       (rat run-pure-wasm32-compact "css_selector_parse_w8m" "tests/stdlib/formats/markup/css_selector_parse_w8m_test.aln")
       (rat run-html5-c-sanitizer)))

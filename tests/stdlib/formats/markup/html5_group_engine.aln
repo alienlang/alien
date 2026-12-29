@@ -1,0 +1,329 @@
+;;; tests/stdlib/formats/markup/html5_group_engine.aln -- Shared-binary consolidation for the
+;;; html5 section of tests/run_pkg_test.aln, following the MVC acr-group pattern: the html5,
+;;; hostile, regress, round-72 and css w8m suites compile the same giant document/css closure once
+;;; per opt level instead of once per suite. Every suite keeps its exact labels, markers, modes and
+;;; capabilities; every mode runs in its own OS process; a failed shared build fails every
+;;; dependent check. AArch64, Wasm and sanitizer rows stay on their existing calls.
+
+(module stdlib.formats.markup.html5_group_engine
+  (export run-html5-group-a run-html5-group-w8m run-html5-group-hostile run-html5-group-regress
+    run-html5-group-r72 run-html5-group-opt)
+
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; The Alien CLI flags of a test mode (mirrors mode-flags in tests/run_pkg_test.aln).
+  (def- group-mode-flags (mode)
+    (cond
+      ((eq mode 'o1) (list "-O1"))
+      ((eq mode 'o2) (list "-O2"))
+      ((eq mode 'o1gc) (list "-O1" "--gc-size" "65536"))
+      (t (list "-O2" "--gc-size" "65536"))))
+
+  ;; The human-readable label of a test mode (mirrors mode-label in tests/run_pkg_test.aln).
+  (def- group-mode-label (mode)
+    (cond
+      ((eq mode 'o1) "-O1")
+      ((eq mode 'o2) "-O2")
+      ((eq mode 'o1gc) "-O1 GC64K")
+      (t "-O2 GC64K")))
+
+  ;; True in the fast tier (mirrors pkg-fast-p: -O2/GC64K only).
+  (def- group-fast-p () -> bool (!io !exec)
+    (equal (or (sh/getenv "ALIEN_PKG_FAST") "") "1"))
+
+  ;; True only on x86_64 Linux, the one host where the x86-64 opt gate may fold into the native
+  ;; Group A -O2 build. Any other host (or a failing uname) takes the explicit cross-target gate,
+  ;; exactly as base does, so the x86-64 verdict never comes from foreign codegen.
+  (def- group-fold-x86-p () -> bool (!io !exec)
+    (let ((res (sh/exec-cmd (list "uname" "-s" "-m") "")))
+      (and (fx= (at res 0) 0) (equal (s/trim (at res 1)) "Linux x86_64"))))
+
+  ;; The native modes of a row: all four in full, -O2/GC64K in fast (mirrors all-modes).
+  (def- group-all-modes () -> (list sym) (!io !exec)
+    (if (group-fast-p) (list 'o2 'o2gc) (list 'o1 'o2 'o1gc 'o2gc)))
+
+  ;; Judge one finished execution as check-exec-result does: exit 0 plus marker as a substring of the
+  ;; combined output, else one [FAIL] line with the output and a failed tally.
+  (def- group-check ((desc str) (res (tuple i64 str str)) (marker str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !exec)
+    (let ((out (cat (at res 1) (at res 2))))
+      (if (and (fx= (at res 0) 0) (s/contains out marker))
+        (progn (print (cat "[PASS] " desc)) (cons (fx+ (car tally) 1) (cdr tally)))
+        (progn (print (cat "[FAIL] " desc))
+               (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+               (cons (car tally) (fx+ (cdr tally) 1))))))
+
+  ;; Fail one check that never ran because its shared build failed.
+  (def- group-missing ((desc str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+    (progn (print (cat "[FAIL] " desc ": not run, the shared build failed"))
+           (cons (car tally) (fx+ (cdr tally) 1))))
+
+  ;; The forwarding entries of one staged module: (def MOD_FN () -> str EFF (MOD/FN)) per entry.
+  (def- group-fwds ((mod str) (fns (list any)) (eff str)) -> str
+    (if (null fns) ""
+      (cat "(def " mod "_" (car fns) " () -> str " eff " (" mod "/" (car fns) "))\n"
+           (group-fwds mod (cdr fns) eff))))
+
+  ;; Stage one suite (mod file (entries) effects) as a module of the shared program; returns the host
+  ;; text extended with the module import and its forwarding entries.
+  (def- group-stage-one ((repo str) (root str) (suite (list any)) (host str)) -> str (!io !fs)
+    (let* ((mod (nth 0 suite))
+           (_w (write-file (sh/path-join root (cat mod ".aln"))
+                 (cat "(module " mod " (export " (string-join (nth 2 suite) " ") ") "
+                      (read-file (sh/path-join repo (nth 1 suite))) "\n)\n"))))
+      (cat host "(import " mod " :as " mod ")\n" (group-fwds mod (nth 2 suite) (nth 3 suite)))))
+
+  ;; Stage every suite as a module and write the host importing them all (host main keeps --bin happy).
+  (def- group-stage ((repo str) (root str) (suites (list any)) (host str)) -> str (!io !fs)
+    (if (null suites)
+      (progn (write-file (sh/path-join root "host.aln")
+               (cat host "(def main () -> str \"HTML5_GROUP_HOST\")\n")) host)
+      (group-stage repo root (cdr suites) (group-stage-one repo root (car suites) host))))
+
+  ;; Build the staged host at opt under caps plus extra opt flags; returns (binary ok output) with ok
+  ;; needing exit 0 plus the artifact (a missing binary with exit 0 still fails, as shared-builds does).
+  (def- group-build ((repo str) (alien str) (root str) (key str) (caps str) (opt str) (extra (list any)))
+    -> (tuple str bool str) (!io !fs !exec)
+    (let* ((bin (sh/path-join root (cat key opt)))
+           (res (sh/exec-in-dir repo nil
+                  (append (list alien opt "--strict-types" "--caps" caps) (append extra
+                    (list "--lib-dir" root "--lib-dir" "lib"
+                          "--file" (sh/path-join root "host.aln") "--bin" bin))) ""))
+           (ok (and (fx= (at res 0) 0) (sh/file-p bin))))
+      (vec bin ok (cat (at res 1) (at res 2)))))
+
+  ;; The exact strict --caps gates of narrower suites sharing a broader binary, silent on success so
+  ;; check counts stay identical; returns "" or the first failure text (fails every dependent check).
+  (def- group-gates ((repo str) (alien str) (gates (list (list any)))) -> str (!io !exec)
+    (if (null gates) ""
+      (let* ((gate (car gates))
+             (res (sh/exec-in-dir repo nil
+                    (list alien "--check-only" "--strict-types" "--caps" (nth 1 gate)
+                          "--lib-dir" "lib" "--file" (nth 0 gate)) "")))
+        (if (fx= (at res 0) 0)
+          (group-gates repo alien (cdr gates))
+          (cat "strict --caps " (nth 1 gate) " gate failed for " (nth 0 gate) "\n" (at res 1) (at res 2))))))
+
+  ;; Print one shared build line (the build the entries run on), passing iff the build did.
+  (def- group-build-line ((ok bool) (out str) (desc str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !exec)
+    (if ok
+      (progn (print (cat "[PASS] " desc)) (cons (fx+ (car tally) 1) (cdr tally)))
+      (progn (print (cat "[FAIL] " desc))
+             (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+             (cons (car tally) (fx+ (cdr tally) 1)))))
+
+  ;; Run the remaining modes of one (label entry marker modes) row, each in its own process of the
+  ;; shared binary (GC modes pass --gc-size to the process, as mode-exec does); a failed build fails
+  ;; every remaining mode with its exact label.
+  (def- group-modes ((repo str) (root str) (key str) (row (list any)) (modes (list any))
+                     (ok1 bool) (ok2 bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+    (if (null modes) tally
+      (let* ((flags (group-mode-flags (car modes)))
+             (ok (if (equal (car flags) "-O1") ok1 ok2))
+             (desc (cat (nth 0 row) " " (group-mode-label (car modes))))
+             (next (if ok
+                     (group-check desc
+                       (sh/exec-in-dir repo nil
+                         (append (list (sh/path-join root (cat key (car flags))) "--call" (nth 1 row))
+                                 (cdr flags)) "")
+                       (nth 2 row) tally)
+                     (group-missing desc tally))))
+        (group-modes repo root key row (cdr modes) ok1 ok2 next))))
+
+  ;; Run every row of rows on the shared binaries.
+  (def- group-runs ((repo str) (root str) (key str) (rows (list (list any)))
+                    (ok1 bool) (ok2 bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+    (if (null rows) tally
+      (group-runs repo root key (cdr rows) ok1 ok2
+        (group-modes repo root key (car rows) (nth 3 (car rows)) ok1 ok2 tally))))
+
+  ;; The opt flag of each mode of modes (-O1 for o1/o1gc, -O2 otherwise).
+  (def- map-group-opt ((modes (list any))) -> (list str)
+    (if (null modes) nil
+      (cons (if (member (car modes) (list 'o1 'o1gc)) "-O1" "-O2") (map-group-opt (cdr modes)))))
+
+  ;; True when some row runs in a mode of optimization flag opt (unbuilt levels stay unbuilt, as in
+  ;; run-modes: the fast tier never builds -O1).
+  (def- group-need ((rows (list (list any))) (opt str)) -> bool
+    (cond ((null rows) nil)
+          ((member opt (map-group-opt (nth 3 (car rows)))) t)
+          (t (group-need (cdr rows) opt))))
+
+  ;; (ok . output) of the opt build carrying extra flags, or (t . "") when no row needs the level.
+  (def- group-build-ok ((repo str) (alien str) (root str) (key str) (caps str) (opt str)
+                        (extra (list any)) (need bool)) -> (pair bool str) (!io !fs !exec)
+    (if (not need) (cons t "")
+      (let ((b (group-build repo alien root key caps opt extra)))
+        (cons (at b 1) (at b 2)))))
+
+  ;; Stage the suites, pass the silent caps gates and build the shared binaries each row needs (the
+  ;; -O2 build may carry folded gate flags); returns ((ok1 . out1) . (ok2 . out2)) so build lines
+  ;; print the real outcomes.
+  (def- group-fresh ((repo str) (alien str) (root str) (key str) (caps str)
+                     (suites (list (list any))) (gates (list (list any))) (rows (list (list any)))
+                     (o2extra (list any))) -> (pair (pair bool str) (pair bool str)) (!io !fs !exec)
+    (let ((_m (sh/exec-cmd (list "/bin/mkdir" "-p" root) ""))
+          (_s (group-stage repo root suites ""))
+          (gate (group-gates repo alien gates)))
+      (if (equal gate "")
+        (cons (group-build-ok repo alien root key caps "-O1" nil (group-need rows "-O1"))
+              (group-build-ok repo alien root key caps "-O2" o2extra (group-need rows "-O2")))
+        (cons (cons nil gate) (cons nil gate)))))
+
+  ;; True when the shared binary of level opt is usable: unneeded, or built earlier in this run (the
+  ;; section tmp is fresh per run, so a binary there is this run's; a missing one fails every check).
+  (def- group-reuse-ok ((root str) (key str) (rows (list (list any))) (opt str)) -> bool
+    (!io !fs !exec)
+    (or (not (group-need rows opt)) (sh/file-p (sh/path-join root (cat key opt)))))
+
+  ;; Group A (--caps none): html5_test and css_selector_parse_w8m_test share one binary per level.
+  (def- html5-a-suites () -> (list (list any))
+    (list (list "html5_test" "tests/stdlib/formats/markup/html5_test.aln" (list "main") "")
+          (list "css_selector_parse_w8m_test" "tests/stdlib/formats/markup/css_selector_parse_w8m_test.aln"
+                (list "main") "")))
+
+  ;; The hot-kernel --opt-notes-fn list folded into the Group A -O2 build (same as the x86-64 gate).
+  (def- html5-opt-fns () -> str
+    "html5_ent/html-decode-until-lt-fast,html5_ent/fast-ent-w7-u8,html5_ent/u8-copy-raw,html5/fp-loop,html5/fp-attrs-clean,html5/fp-bang,html5_dom/build-tidx-tail,html5_dom/fp-build-tidx,html5_tok/utf8-valid-at")
+
+  ;; The w8m rows on the Group A binaries (the leader builds them; a missing binary fails every check).
+  (def- html5-a-w8m-rows () -> (list (list any)) (!io !exec)
+    (list (list "css_selector_parse_w8m Wave-8M SWAR/Bloom/O(1)-stack parity --strict-types --caps none"
+                "css_selector_parse_w8m_test_main" "ALL_TESTS_PASSED" (group-all-modes))))
+
+  ;; Group B (--caps io,fs-ro,try): hostile, regress and round-72 share one binary per level, with
+  ;; exact silent strict gates for the two narrower suites.
+  (def- html5-b-suites () -> (list (list any))
+    (list (list "html5_hostile_test" "tests/stdlib/formats/markup/html5_hostile_test.aln"
+                (list "main" "fuzz60k") "(!io !fs-ro !try)")
+          (list "html5_regress_test" "tests/stdlib/formats/markup/html5_regress_test.aln"
+                (list "main") "(!io !fs-ro !try)")
+          (list "html5_r72_regress_test" "tests/stdlib/formats/markup/html5_r72_regress_test.aln"
+                (list "main") "(!io !fs-ro !try)")))
+
+  ;; The silent strict gates of Group B's narrower suites (same flags as their rows use today).
+  (def- html5-b-gates () -> (list (list any))
+    (list (list "tests/stdlib/formats/markup/html5_regress_test.aln" "try")
+          (list "tests/stdlib/formats/markup/html5_r72_regress_test.aln" "io,try")))
+
+  ;; The hostile rows on the Group B binaries.
+  (def- html5-b-hostile-rows () -> (list (list any)) (!io !exec)
+    (list (list "html5_hostile crafted bombs + 6,000 mutants --strict-types --caps io,fs-ro,try"
+                "html5_hostile_test_main" "ALL_TESTS_PASSED" (group-all-modes))
+          (list "html5_hostile 60,000 document/selector mutants: 0 raises"
+                "html5_hostile_test_fuzz60k" "FUZZ60K_PASSED" (list 'o2 'o2gc))))
+
+  ;; The regress rows on the Group B binaries.
+  (def- html5-b-regress-rows () -> (list (list any)) (!io !exec)
+    (list (list "html5_regress adversarial-review findings H1-H4 M1-M4 --strict-types --caps try"
+                "html5_regress_test_main" "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED" (group-all-modes))))
+
+  ;; The round-72 rows on the Group B binaries.
+  (def- html5-b-r72-rows () -> (list (list any)) (!io !exec)
+    (list (list "html5_r72_regress Noah's Ark, column group, CDATA NUL, frameset-ok, template forms, R74 digest, post-error stops, R76 DOCTYPE scans and open-tag refcounts --strict-types --caps io,try"
+                "html5_r72_regress_test_main" "REGRESS_R72_OK ALL_TESTS_PASSED" (group-all-modes))))
+
+  ;; Group A leader: build the shared --caps none binaries and emit the html5 conformance
+  ;; checks. On x86_64 Linux the -O2 build carries the folded x86-64 hot-kernel opt gate with an
+  ;; explicit --target (shim-proof); elsewhere the opt step gates explicitly, as base does.
+  (def run-html5-group-a ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "html5_a"))
+           (rows (list (list "html5 conformance (trees, fragments, entities, sanitizer, selectors) --strict-types --caps none"
+                             "html5_test_main"
+                             "ALL_TESTS_PASSED 646 checks DIGEST=bc8f08958f7f40e527ac83b13bbf11cad634d3b5a9b894496ce77db49a1af721"
+                             (group-all-modes))))
+           (fold (group-fold-x86-p))
+           (built (group-fresh repo alien root "html5_a" "none" (html5-a-suites) nil rows
+                    (if fold
+                      (list "--target" "x86-64-linux" "--opt-notes" "--fail-on-opt-fallback"
+                            "--no-shake" "--opt-notes-fn" (html5-opt-fns))
+                      nil)))
+           (ok1 (car (car built))) (ok2 (car (cdr built))) (out2 (cdr (cdr built)))
+           (_v (write-file (sh/path-join root "x64_opt")
+                 (if fold (cat (if ok2 "OPT_OK\n" "OPT_FAIL\n") out2) "OPT_EXPLICIT\n")))
+           (t1 (group-runs repo root "html5_a" rows ok1 ok2 tally)))
+      t1))
+
+  ;; Group A follower: emit the w8m checks on the leader's binaries.
+  (def run-html5-group-w8m ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "html5_a"))
+           (rows (html5-a-w8m-rows)))
+      (group-runs repo root "html5_a" rows
+        (group-reuse-ok root "html5_a" rows "-O1") (group-reuse-ok root "html5_a" rows "-O2") tally)))
+
+  ;; Group B leader: build the shared binaries and emit the hostile checks (builds, all modes, 60k
+  ;; fuzz); regress and round-72 reuse the binaries.
+  (def run-html5-group-hostile ((repo str) (alien str) (tmp str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "html5_b"))
+           (rows (html5-b-hostile-rows))
+           (built (group-fresh repo alien root "html5_b" "io,fs-ro,try" (html5-b-suites) (html5-b-gates)
+                    rows nil))
+           (ok1 (car (car built))) (out1 (cdr (car built)))
+           (ok2 (car (cdr built))) (out2 (cdr (cdr built)))
+           (t1 (if (group-need rows "-O1") (group-build-line ok1 out1 "html5_hostile -O1 build" tally) tally))
+           (t2 (if (group-need rows "-O2") (group-build-line ok2 out2 "html5_hostile -O2 build" t1) t1)))
+      (group-runs repo root "html5_b" rows ok1 ok2 t2)))
+
+  ;; Group B follower: emit the regress checks on the leader's binaries.
+  (def run-html5-group-regress ((repo str) (alien str) (tmp str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "html5_b"))
+           (rows (html5-b-regress-rows)))
+      (group-runs repo root "html5_b" rows
+        (group-reuse-ok root "html5_b" rows "-O1") (group-reuse-ok root "html5_b" rows "-O2") tally)))
+
+  ;; Group B follower: emit the round-72 checks on the leader's binaries.
+  (def run-html5-group-r72 ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "html5_b"))
+           (rows (html5-b-r72-rows)))
+      (group-runs repo root "html5_b" rows
+        (group-reuse-ok root "html5_b" rows "-O1") (group-reuse-ok root "html5_b" rows "-O2") tally)))
+
+  ;; Verdict of the x86-64 opt gate: the leader's folded -O2 outcome ('folded), a request to
+  ;; gate explicitly ('explicit, non-x86_64 host), or a failure when the verdict is missing.
+  (def- group-opt-verdict ((root str)) -> (list any) (!io !fs !exec)
+    (let ((path (sh/path-join root "x64_opt")))
+      (if (not (sh/file-p path))
+        (list 'missing nil "the folded x86-64 opt verdict is missing")
+        (let ((text (read-file path)))
+          (cond ((s/starts-with text "OPT_OK\n") (list 'folded t (sub text 7 (len text))))
+                ((s/starts-with text "OPT_FAIL\n") (list 'folded nil (sub text 9 (len text))))
+                ((s/starts-with text "OPT_EXPLICIT\n") (list 'explicit nil ""))
+                (t (list 'missing nil "the folded x86-64 opt verdict is malformed")))))))
+
+  ;; The exact base x86-64 hot-kernel gate, run explicitly (non-x86_64 hosts and shimmed targets).
+  (def- group-opt-x64-explicit ((repo str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !exec)
+    (let ((res (sh/exec-in-dir repo nil
+                 (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none"
+                       "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--no-shake"
+                       "--opt-notes-fn" (html5-opt-fns)
+                       "--lib-dir" "lib" "--file" "tests/stdlib/formats/markup/html5_test.aln") "")))
+      (group-build-line (fx= (at res 0) 0) (cat (at res 1) (at res 2))
+        "html5 hot kernels (ent, PTW, dom, tok) x86-64 -O2 --opt-notes --fail-on-opt-fallback" tally)))
+
+  ;; Both hot-kernel opt lines in their original spot: x86-64 from the leader's folded -O2 verdict
+  ;; on x86_64 Linux (explicitly targeted, so a default-target shim cannot smuggle in foreign
+  ;; codegen), else from the explicit base-identical gate; AArch64 on its exact original flags.
+  (def run-html5-group-opt ((repo str) (alien str) (tmp str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (let* ((verdict (group-opt-verdict (sh/path-join tmp "html5_a")))
+           (t1 (if (equal (nth 0 verdict) 'explicit)
+                 (group-opt-x64-explicit repo alien tally)
+                 (group-build-line (nth 1 verdict) (nth 2 verdict)
+                   "html5 hot kernels (ent, PTW, dom, tok) x86-64 -O2 --opt-notes --fail-on-opt-fallback"
+                   tally)))
+           (res (sh/exec-in-dir repo nil
+                  (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none"
+                        "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--no-shake"
+                        "--opt-notes-fn" (html5-opt-fns)
+                        "--lib-dir" "lib" "--file" "tests/stdlib/formats/markup/html5_test.aln") "")))
+      (group-build-line (fx= (at res 0) 0) (cat (at res 1) (at res 2))
+        "html5 hot kernels (ent, PTW, dom, tok) aarch64 -O2 --opt-notes --fail-on-opt-fallback" t1)))
+)
