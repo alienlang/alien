@@ -1,0 +1,524 @@
+;;; tests/ml/rt_aln/cuda_frontier_llms_oracle/cuda_frontier_llms_oracle_dispatch_test.aln -- Dispatch oracle.
+;;;
+;;; Runner: alien-run
+;;; From the root:
+;;;   ./build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_frontier_llms \
+;;;     --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_core_mods \
+;;;     --lib-dir ext/ml/kernels/emit_flash_mods --lib-dir ext/ml/kernels/emit_llm_mods \
+;;;     --lib-dir ext/ml/kernels/emit_serve_mods --lib-dir ext/ml/kernels/emit_train_mods \
+;;;     tests/ml/rt_aln/cuda_frontier_llms_oracle/cuda_frontier_llms_oracle_dispatch_test.aln
+;;; Boundary digests were computed with the shipped leaves and headers.
+
+(import cuda_frontier_llms :as f)
+(import cuda_frontier_llms_core :as c)
+(import emit_deepseek_mla :only (emit-deepseek-mla-ptx))
+(import emit_kimi_fp8 :only (emit-kimi-fp8-ptx))
+(import emit_llama3 :only (emit-llama3-ptx))
+(import emit_llama3_pp :only (emit-llama3-pp-ptx))
+(import emit_llama4 :only (emit-llama4-ptx))
+(import emit_quant_w4_turbo :only (emit-w4-turbo-ptx))
+(import emit_qwen3_moe :only (emit-qwen3-moe-ptx))
+(import emit_qwen3_vl_tp8 :only (emit-qwen3-vl-tp8-ptx))
+(import emit_safetensors :only (emit-safetensors-ptx))
+(import emit_vlm :only (emit-vlm-ptx emit-vlm-flash-d80-ptx))
+
+(def- check ((n str) (ok bool)) -> bool
+  (if ok t (error (cat "CHECK FAILED: " n))))
+
+(def- check-eq ((n str) (want any) (got any)) -> bool
+  (if (equal want got) t
+    (error (cat "CHECK FAILED: " n "\n want " (format-sexp want) "\n got " (format-sexp got)))))
+
+(def- code-of ((res any)) -> str
+  (cond ((null res) "nil") ((c/errp res) (c/rterr-code (cdr res))) (t "ok")))
+
+(def- emit ((e str)) -> str
+  (cond ((equal e "emit-llama3-ptx") (emit-llama3-ptx))
+        ((equal e "emit-deepseek-mla-ptx") (emit-deepseek-mla-ptx))
+        ((equal e "emit-kimi-fp8-ptx") (emit-kimi-fp8-ptx))
+        ((equal e "emit-llama4-ptx") (emit-llama4-ptx))
+        ((equal e "emit-llama3-pp-ptx") (emit-llama3-pp-ptx))
+        ((equal e "emit-qwen3-vl-tp8-ptx") (emit-qwen3-vl-tp8-ptx))
+        ((equal e "emit-vlm-ptx") (emit-vlm-ptx))
+        ((equal e "emit-vlm-flash-d80-ptx") (emit-vlm-flash-d80-ptx))
+        ((equal e "emit-qwen3-moe-ptx") (emit-qwen3-moe-ptx))
+        ((equal e "emit-safetensors-ptx") (emit-safetensors-ptx))
+        ((equal e "emit-w4-turbo-ptx") (emit-w4-turbo-ptx))
+        (t (error (cat "no emitter " e)))))
+
+(def- ent () -> str (cat ".visible .ent" "ry "))
+
+(def- cnt-ent ((t str) (p i64) (n i64)) -> i64
+  (let ((x (string-find t (ent) p)))
+    (if (fx< x 0) n (cnt-ent t (fx+ x 1) (fx+ n 1)))))
+
+(def- has-k ((t str) (n str)) -> bool
+  (fx>= (string-find t (cat (ent) n "(") 0) 0))
+
+(def- test-ptx-rows ((rows (list any))) -> bool
+  (or (null rows)
+    (let* ((row (car rows))
+           (txt (emit (nth 1 row))))
+      (and (check (cat "counts " (nth 0 row))
+                  (fx>= (cnt-ent txt 0 0) (length (nth 4 row))))
+           (test-ptx-kernels txt (nth 4 row))
+           (test-ptx-rows (cdr rows))))))
+
+(def- test-ptx-kernels ((t str) (ns (list str))) -> bool
+  (or (null ns)
+      (and (check (cat "has " (car ns)) (has-k t (car ns)))
+           (test-ptx-kernels t (cdr ns)))))
+
+;; ---- mock ----
+
+(def- cell-loop ((bag any)) -> any !actors
+  (recv-match ((list 'get from k) (send from (map-get-or bag k nil)) (cell-loop bag))
+              ((list 'put from k v) (send from t) (cell-loop (map-put bag k v)))
+              ('stop nil)))
+
+(def- recall ((cell any) (k str)) -> any !actors
+  (send cell (list 'get (self) k))
+  (recv-match (x x)))
+
+(def- keep! ((cell any) (k str) (v any)) -> any !actors
+  (send cell (list 'put (self) k v))
+  (recv-match (x x)))
+
+(def- slot-ptr ((h i64)) -> int
+  (fx* h 4294967296))
+
+(def- mk-t ((h i64) (dt i64) (n int)) -> any
+  (c/make-tensorslot h dt n (* n (c/dtype-size dt)) nil t 0 (slot-ptr h) nil))
+
+;; Slot with a custom device pointer and byte size, so a huge numel can pass fits without overlapping.
+(def- mk-ptr ((h i64) (dt i64) (n int) (nb int) (ptr int)) -> any
+  (c/make-tensorslot h dt n nb nil t 0 ptr nil))
+
+(def- by-h ((ts (list any)) (h i64)) -> any
+  (cond ((null ts) nil)
+        ((= (c/tensorslot-handle (car ts)) h) (car ts))
+        (t (by-h (cdr ts) h))))
+
+(def- log-of ((cell any)) -> (list str) !actors
+  (reverse (recall cell "log")))
+
+(def- drive ((cell any) (op sym) (a (list any))) -> any (!io !ffi !actors)
+  (cond ((eq op 'session)
+         (let ((arch (recall cell "arch")) (cap (recall cell "capturing"))
+               (pois (recall cell "poisoned")) (stuck (recall cell "stuck"))
+               (loaded (recall cell "loaded")))
+           (c/make-flsession t (if (null loaded) t loaded) nil
+                             (if (null arch) "sm_90" arch)
+                             (if (null cap) nil cap) (if (null stuck) nil stuck)
+                             (if (null pois) nil pois) 108 77)))
+        ((eq op 'tensor) (by-h (recall cell "tensors") (car a)))
+        ((eq op 'poison!) (progn (keep! cell "poisoned" t) nil))
+        ((eq op 'state-get) (map-get-or (recall cell "state") (car a) nil))
+        ((eq op 'state-put!)
+         (progn (keep! cell "state" (map-put (recall cell "state") (nth 0 a) (nth 1 a))) t))
+        ((eq op 'has-op?)
+         (or (eq (car a) 'cu-memcpy-dtod-async) (eq (car a) 'cu-memcpy-htod-async)
+             (eq (car a) 'cu-memset-d32-async) (eq (car a) 'cu-func-set-attr)))
+        ((eq op 'cu-module-load)
+         (progn (keep! cell "log" (cons (cat "load " (car a)) (recall cell "log")))
+                (cons 0 (if (equal (car a) "llama3") 100 200))))
+        ((eq op 'cu-module-get-fn)
+         (progn (keep! cell "log" (cons "getfn" (recall cell "log")))
+                (cons 0 (+ (nth 0 a) 1))))
+        ((eq op 'cu-module-unload)
+         (progn (keep! cell "log" (cons "unload" (recall cell "log"))) 0))
+        ((eq op 'defer-stuck-handle!)
+         (progn (keep! cell "log" (cons "defer" (recall cell "log"))) t))
+        ((eq op 'cu-func-set-attr)
+         (progn (keep! cell "log" (cons "setattr" (recall cell "log"))) 0))
+        ((eq op 'cu-launch)
+         (let ((bad (recall cell "launch-rc")))
+           (progn (keep! cell "log"
+                         (cons (cat "launch " (str (nth 1 a)) " " (str (nth 2 a)) " " (str (nth 3 a))
+                                    " " (str (nth 4 a)) " " (str (nth 5 a)) " " (str (nth 6 a))
+                                    " " (str (nth 7 a)) " args=" (str (length (nth 9 a))))
+                               (recall cell "log")))
+                  (if (null bad) 0 bad))))
+        ((eq op 'cu-memset-d32-async)
+         (let ((bad (recall cell "memset-rc")))
+           (progn (keep! cell "log" (cons "memset" (recall cell "log")))
+                  (if (null bad) 0 bad))))
+        ((eq op 'cu-memcpy-dtod-async)
+         (let ((bad (recall cell "memcpy-rc")))
+           (progn (keep! cell "log"
+                         (cons (cat "memcpy dst=" (str (nth 0 a)) " src=" (str (nth 1 a))
+                                    " bytes=" (str (nth 2 a)))
+                               (recall cell "log")))
+                  (if (null bad) 0 bad))))
+        ((eq op 'cu-memcpy-htod-async)
+         (let ((bad (recall cell "htod-rc")))
+           (progn (keep! cell "log" (cons "htod" (recall cell "log")))
+                  (if (null bad) 0 bad))))
+        ((eq op 'read-u32) (list 0 0 0))
+        ((eq op 'cu-sync)
+         (let ((bad (recall cell "sync-rc")))
+           (progn (keep! cell "log" (cons "sync" (recall cell "log")))
+                  (if (null bad) 0 bad))))
+        ((eq op 'alloc-dev)
+         (let ((bad (recall cell "alloc-rc")))
+           (if (null bad)
+             (let ((base (recall cell "alloc-base")))
+               (progn (keep! cell "alloc-base"
+                              (fx+ (if (null base) 1099511627776 base) (car a)))
+                      (keep! cell "log" (cons "alloc" (recall cell "log")))
+                      (cons (if (null base) 1099511627776 base) (car a))))
+             (progn (keep! cell "log" (cons "alloc-fail" (recall cell "log"))) nil))))
+        ((eq op 'free-dev)
+         (progn (keep! cell "log" (cons "free" (recall cell "log"))) t))
+        ((eq op 'streams-drain!)
+         (let ((bad (recall cell "drain-rc")))
+           (progn (keep! cell "log" (cons "drain" (recall cell "log")))
+                  (if (null bad) t bad))))
+        ((eq op 'pool-trim!)
+         (let ((bad (recall cell "trim-rc")) (n (recall cell "trim-n")))
+           (progn (keep! cell "log" (cons "trim" (recall cell "log")))
+                  (if (null bad) (if (null n) 0 n) bad))))
+        ((eq op 'capture-slots)
+         (progn (keep! cell "log" (cons "pins" (recall cell "log"))) (c/ok "")))
+        ((eq op 'cgraph-mark-failed!)
+         (progn (keep! cell "log" (cons "mark" (recall cell "log"))) t))
+        ((eq op 'launches++!)
+         (progn (keep! cell "log" (cons "launches++" (recall cell "log"))) t))
+        ((eq op 'st-open?) (recall cell "st-open"))
+        ((eq op 'st-find) nil)
+        ((eq op 'st-read) (c/ok ""))
+        ((eq op 'st-upload) (c/ok ""))
+        ((eq op 'st-upload-strided) (c/ok ""))
+        ((eq op 'st-loaded!)
+         (progn (keep! cell "log" (cons "st-loaded" (recall cell "log"))) t))
+        (t (error (cat "unknown op " (str op))))))
+
+;; ---- checks: each refusal breaks exactly one rule ----
+
+(def- test-plan ((cell any)) -> bool (!io !ffi !actors)
+  (and (check-eq "plan ok" "1 0 1"
+                 (cdr (f/cuda-frontier-llms-try-dispatch
+                       (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                       "L3_PLAN" (list "1" "8" "128"))))
+       (check-eq "plan m0" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_PLAN" (list "0" "8" "128"))))
+       (check-eq "plan m65" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_PLAN" (list "65" "8" "128"))))
+       (check-eq "plan n0" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_PLAN" (list "1" "0" "128"))))
+       (check-eq "plan n9" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_PLAN" (list "1" "9" "128"))))
+       (check-eq "plan k0" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_PLAN" (list "1" "8" "0"))))
+       (check-eq "plan k129" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_PLAN" (list "1" "8" "129"))))
+       (check-eq "plan n big" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_PLAN" (list "1" "2147483648" "128"))))
+       (check-eq "plan k big" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_PLAN" (list "1" "8" "2147483648"))))
+       (check-eq "plan short" "ERR_PARSE"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_PLAN" (list "1" "8"))))
+       (check-eq "plan suffix" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_PLAN" (list "1x" "8" "128"))))))
+
+;; Copy overflow and copy bounds. Every slot here has a small byte size at a distant pointer, so fits passes on
+;; numel while overlaps stays false and cannot mask the count or the end check.
+(def- test-copy ((cell any)) -> bool (!io !ffi !actors)
+  (keep! cell "tensors"
+         (list (mk-ptr 1 2 5000000000000000000 400 4294967296)
+               (mk-ptr 2 2 5000000000000000000 400 8589934592)))
+  (keep! cell "log" nil)
+  (and (check-eq "copy off big" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_COPY_I32" (list "1" "2" "4611686018427387904" "1"))))
+       (check-eq "copy n big" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_COPY_I32" (list "1" "2" "0" "4611686018427387904"))))
+       (check-eq "copy overflow silent" 0 (length (log-of cell)))
+       (check-eq "copy off max n0" "ok"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_COPY_I32" (list "1" "2" "4611686018427387903" "0"))))
+       (check-eq "copy off max n0 silent" 0 (length (log-of cell)))
+       (check-eq "copy off big n0" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_COPY_I32" (list "1" "2" "4611686018427387904" "0"))))
+       (check-eq "copy off big n0 silent" 0 (length (log-of cell)))
+       (keep! cell "tensors" (list (mk-t 1 2 100) (mk-t 2 2 100)))
+       (keep! cell "log" nil)
+       (check-eq "copy ok" "ok"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_COPY_I32" (list "1" "2" "0" "10"))))
+       (check-eq "copy bytes" '("memcpy dst=8589934592 src=4294967296 bytes=40")
+                 (log-of cell))
+       (keep! cell "log" nil)
+       (keep! cell "memcpy-rc" 1)
+       (check-eq "copy fail" "ERR_CUDA"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_COPY_I32" (list "1" "2" "0" "10"))))
+       (check-eq "copy fail bytes" '("memcpy dst=8589934592 src=4294967296 bytes=40")
+                 (log-of cell))
+       (keep! cell "memcpy-rc" nil)
+       (keep! cell "log" nil)
+       (keep! cell "tensors"
+              (list (mk-ptr 1 2 5000000000000000000 400 4096)
+                    (mk-ptr 2 2 5000000000000000000 400 18446744073709551612)))
+       (check-eq "copy n0 wrap" "ok"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_COPY_I32" (list "1" "2" "1" "0"))))
+       (check-eq "copy n0 wrap silent" 0 (length (log-of cell)))
+       (keep! cell "tensors"
+              (list (mk-ptr 1 2 5000000000000000000 400 4096)
+                    (mk-ptr 2 2 5000000000000000000 400 12970366926827028480)))
+       (check-eq "copy n0 tagged" "ok"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_COPY_I32" (list "1" "2" "1" "0"))))
+       (check-eq "copy n0 tagged silent" 0 (length (log-of cell)))
+       (keep! cell "tensors"
+              (list (mk-ptr 1 2 5000000000000000000 400 4096)
+                    (mk-ptr 2 2 5000000000000000000 400 18446744073709551612)))
+       (check-eq "copy end wrap" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_COPY_I32" (list "1" "2" "0" "1"))))
+       (check-eq "copy end silent" 0 (length (log-of cell)))
+       (keep! cell "tensors"
+              (list (mk-ptr 1 2 5000000000000000000 400 8589934592)
+                    (mk-ptr 2 2 5000000000000000000 400 1)))
+       (check-eq "copy n max" "ok"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_COPY_I32" (list "1" "2" "0" "4611686018427387903"))))
+       (check-eq "copy n max bytes"
+                 '("memcpy dst=1 src=8589934592 bytes=18446744073709551612")
+                 (log-of cell))
+       (keep! cell "log" nil)
+       (keep! cell "tensors"
+              (list (mk-ptr 1 2 100 400 4294967296)
+                    (mk-ptr 2 2 100 400 4294967296)))
+       (check-eq "copy aliased" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_COPY_I32" (list "1" "2" "0" "10"))))
+       (check-eq "copy aliased silent" 0 (length (log-of cell)))
+       (keep! cell "log" nil)
+       (keep! cell "tensors"
+              (list (mk-ptr 1 2 100 400 4294967296)
+                    (mk-ptr 2 2 100 400 18446744073709551575)))
+       (check-eq "copy end exact" "ok"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_COPY_I32" (list "1" "2" "0" "10"))))
+       (check-eq "copy end exact bytes"
+                 '("memcpy dst=18446744073709551575 src=4294967296 bytes=40")
+                 (log-of cell))
+       (keep! cell "log" nil)
+       (keep! cell "tensors"
+              (list (mk-ptr 1 2 5 400 4294967296)
+                    (mk-ptr 2 2 100 400 8589934592)))
+       (check-eq "copy src short" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_COPY_I32" (list "1" "2" "0" "10"))))
+       (check-eq "copy src short silent" 0 (length (log-of cell)))
+       (keep! cell "tensors"
+              (list (mk-ptr 1 2 100 400 4294967296)
+                    (mk-ptr 2 2 5 400 8589934592)))
+       (check-eq "copy dst short" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_COPY_I32" (list "1" "2" "0" "10"))))
+       (check-eq "copy dst short silent" 0 (length (log-of cell)))))
+
+(def- test-rope ((cell any)) -> bool (!io !ffi !actors)
+  (keep! cell "tensors" (list (mk-t 1 0 2147483648) (mk-t 2 0 2147483648)))
+  (keep! cell "log" nil)
+  (and (check-eq "rope p big" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_ROPE_TABLE_LLAMA3"
+                           (list "1" "2" "2147483648" "1" "500000" "1" "1" "4" "4096"))))
+       (check-eq "rope p silent" 0 (length (log-of cell)))
+       (check-eq "rope p zero" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_ROPE_TABLE" (list "1" "2" "0" "1" "500000"))))
+       (check-eq "rope half big" "ERR_INVALID_ARG"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_ROPE_TABLE" (list "1" "2" "1" "4097" "500000"))))))
+
+;; One launch and its exact logged extents; the log has one entry on success and none on refusal.
+(def- test-launch ((cell any) (n str) (grid (list int)) (block (list int)) (want str) (logged str))
+  -> bool (!io !ffi !actors)
+  (progn (keep! cell "log" nil)
+         (and (check-eq n want
+                        (code-of (c/launch-in
+                                  (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                                  (drive cell 'session nil) (c/loaded-module
+                                  (lambda ((op sym) (a (list any))) -> any (drive cell op a)) "llama3")
+                                  "l3_w4_gemv_m1" grid block 0 nil)))
+              (check-eq (cat n " log") (if (equal want "ok") (list logged "launches++") nil)
+                        (log-of cell)))))
+
+(def- test-extents ((cell any)) -> bool (!io !ffi !actors)
+  (let ((s (drive cell 'session nil))
+        (r (c/ensure-module (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                            (drive cell 'session nil) "llama3")))
+    (if (c/errp r) (check-eq "ensure" "ok" "err")
+      (and (check-eq "ensure ok" "ok" "ok")
+           (keep! cell "log" nil)
+           (test-launch cell "gx max" (list 2147483647 1 1) (list 256 1 1) "ok"
+                        "launch 2147483647 1 1 256 1 1 0 args=0")
+           (test-launch cell "gx big" (list 2147483648 1 1) (list 256 1 1) "ERR_INTERNAL" "")
+           (test-launch cell "gx zero" (list 0 1 1) (list 256 1 1) "ERR_INTERNAL" "")
+           (test-launch cell "gy max" (list 1 65535 1) (list 256 1 1) "ok"
+                        "launch 1 65535 1 256 1 1 0 args=0")
+           (test-launch cell "gy big" (list 1 65536 1) (list 256 1 1) "ERR_INTERNAL" "")
+           (test-launch cell "gz max" (list 1 1 65535) (list 256 1 1) "ok"
+                        "launch 1 1 65535 256 1 1 0 args=0")
+           (test-launch cell "gz big" (list 1 1 65536) (list 256 1 1) "ERR_INTERNAL" "")
+           (test-launch cell "grid short" (list 1 1) (list 256 1 1) "ERR_INTERNAL" "")
+           (test-launch cell "grid long" (list 1 1 1 1) (list 256 1 1) "ERR_INTERNAL" "")
+           (test-launch cell "bx max" (list 1 1 1) (list 1024 1 1) "ok"
+                        "launch 1 1 1 1024 1 1 0 args=0")
+           (test-launch cell "bx big" (list 1 1 1) (list 1025 1 1) "ERR_INTERNAL" "")
+           (test-launch cell "by max" (list 1 1 1) (list 1 1024 1) "ok"
+                        "launch 1 1 1 1 1024 1 0 args=0")
+           (test-launch cell "by big" (list 1 1 1) (list 1 1025 1) "ERR_INTERNAL" "")
+           (test-launch cell "bz max" (list 1 1 1) (list 1 1 64) "ok"
+                        "launch 1 1 1 1 1 64 0 args=0")
+           (test-launch cell "bz big" (list 1 1 1) (list 1 1 65) "ERR_INTERNAL" "")
+           (test-launch cell "bz flat" (list 1 1 1) (list 1 1 1024) "ERR_INTERNAL" "")
+           (test-launch cell "prod max" (list 1 1 1) (list 32 32 1) "ok"
+                        "launch 1 1 1 32 32 1 0 args=0")
+           (test-launch cell "prod big" (list 1 1 1) (list 33 32 1) "ERR_INTERNAL" "")
+           (test-launch cell "prod z max" (list 1 1 1) (list 16 1 64) "ok"
+                        "launch 1 1 1 16 1 64 0 args=0")
+           (test-launch cell "prod z big" (list 1 1 1) (list 17 1 64) "ERR_INTERNAL" "")
+           (test-launch cell "prod exact" (list 1 1 1) (list 205 5 1) "ERR_INTERNAL" "")
+           (test-launch cell "block short" (list 1 1 1) (list 256 1) "ERR_INTERNAL" "")
+           (test-launch cell "block long" (list 1 1 1) (list 256 1 1 1) "ERR_INTERNAL" "")))))
+
+(def- test-capture ((cell any)) -> bool (!io !ffi !actors)
+  (keep! cell "tensors" (list (mk-t 1 0 1) (mk-t 2 0 1)))
+  (keep! cell "capturing" t)
+  (keep! cell "log" nil)
+  (and (check-eq "trim cap" "ERR_CAPTURE"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_TRIM_POOL" nil)))
+       (check-eq "rope cap" "ERR_CAPTURE"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_ROPE_TABLE" (list "1" "2" "1" "1" "500000"))))
+       (check-eq "cap silent" 0 (length (log-of cell)))
+       (keep! cell "capturing" nil)))
+
+(def- test-poison ((cell any)) -> bool (!io !ffi !actors)
+  (keep! cell "state" (map))
+  (keep! cell "log" nil)
+  (keep! cell "poisoned" t)
+  (and (check-eq "poisoned" "ERR_SESSION_POISONED"
+                 (code-of (f/cuda-frontier-llms-try-dispatch
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           "L3_PLAN" (list "1" "8" "128"))))
+       (check-eq "poison silent" 0 (length (log-of cell)))
+       (check-eq "poison state kept" nil (map-get (recall cell "state") "frontier-ptx/llama3"))
+       (keep! cell "poisoned" nil)
+       (keep! cell "state" (map))
+       (keep! cell "log" nil)
+       (check-eq "ensure" "ok"
+                 (code-of (let ((r (c/ensure-module
+                                     (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                                     (drive cell 'session nil) "llama3")))
+                             (if (c/errp r) (c/err "ERR_X" "x") (c/ok "")))))
+       (check-eq "ensure loaded" t
+                 (not (null (c/loaded-module
+                             (lambda ((op sym) (a (list any))) -> any (drive cell op a)) "llama3"))))
+       (keep! cell "log" nil)
+       (keep! cell "stuck" t)
+       (check-eq "stuck" t
+                 (f/cuda-frontier-llms-cleanup!
+                  (lambda ((op sym) (a (list any))) -> any (drive cell op a))))
+       (check-eq "stuck defer" '("defer") (log-of cell))
+       (keep! cell "log" nil)
+       (keep! cell "stuck" nil)
+       (keep! cell "poisoned" t)
+       (check-eq "forgot" t
+                 (f/cuda-frontier-llms-cleanup!
+                  (lambda ((op sym) (a (list any))) -> any (drive cell op a))))
+       (check-eq "forgot silent" 0 (length (log-of cell)))
+       (check-eq "forgot state" nil (c/loaded-module
+                 (lambda ((op sym) (a (list any))) -> any (drive cell op a)) "llama3"))
+       (keep! cell "poisoned" nil)
+       (keep! cell "log" nil)
+       (keep! cell "alloc-rc" t)
+       (check-eq "oom" "ERR_OOM"
+                 (code-of (c/alloc-temps
+                           (lambda ((op sym) (a (list any))) -> any (drive cell op a))
+                           (list 999999999999) "oom")))
+       (check-eq "oom log" '("alloc-fail") (log-of cell))
+       (keep! cell "alloc-rc" nil)))
+
+;; Row length in fits-all: rows that are not 3 or 4 items long fail closed and never crash.
+(def- test-fits () -> bool
+  (let ((ss (list (mk-t 1 2 100) (mk-t 2 2 100))))
+    (and (check-eq "fits ok" t (c/fits-all ss 1 (list (list 0 2 10) (list 1 2 10))))
+         (check-eq "fits short" nil (c/fits-all ss 1 (list (list 0 2))))
+         (check-eq "fits long" nil (c/fits-all ss 1 (list (list 0 2 10 1 2))))
+         (check-eq "fits empty" nil (c/fits-all ss 1 (list nil)))
+         (check-eq "fits none" t (c/fits-all ss 1 nil)))))
+
+(def- done ((name str) (ok bool)) -> bool !io
+  (progn (print (cat "[PASS] " name)) ok))
+
+(def xa-cli-main () -> i64 (!io !ffi !actors !try)
+  (let ((cell (spawn cell-loop (list (map)))))
+    (keep! cell "log" nil)
+    (keep! cell "tensors" nil)
+    (keep! cell "state" (map))
+    (keep! cell "arch" "sm_90")
+    (keep! cell "capturing" nil)
+    (keep! cell "poisoned" nil)
+    (keep! cell "stuck" nil)
+    (keep! cell "loaded" t)
+    (keep! cell "st-open" t)
+    (done "ptx" (test-ptx-rows (f/cuda-frontier-llms-ptx-modules)))
+    (done "plan" (test-plan cell))
+    (done "copy" (test-copy cell))
+    (done "rope" (test-rope cell))
+    (done "extents" (test-extents cell))
+    (done "capture" (test-capture cell))
+    (done "fits" (test-fits))
+    (done "poison" (test-poison cell))
+    (send cell 'stop)
+    (print "PASS cuda_frontier_llms_oracle_dispatch_test: 8 parts")
+    0))

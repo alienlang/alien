@@ -1,0 +1,238 @@
+;;; tests/ml/rt_aln/cuda_frontier_llms_oracle/cuda_frontier_llms_oracle_pure_test.aln -- Pure oracle for helpers.
+;;;
+;;; Ground truth comes from a temporary C harness against ext/ml/rt_cuda_nvfp4.h and the shipped
+;;; Llama-3 leaf in ext/ml/kernels/rt_tail_mods/rt_llama3_leaves.aln. The harness was rt_nvfp4_parse_f64
+;;; (strtod with a full-token parse and a finite check, then a cast to f32) plus rt_ds_parse_f64 as a
+;;; cross-check; its source is not copied here, only its stdout digests are copied here as literals. The harness
+;;; accepted a leading-space token such
+;;; as " 1" as 1.0, because strtod skips leading C isspace bytes, and Alien now does the same; rt_parse_f64_str is
+;;; the only shipped helper that refuses a leading isspace byte and the frontier verbs do not use it. Hex floats
+;;; such as "0x1p3" are accepted by strtod as 8.0 but are refused here as the documented refusal-more difference.
+;;;
+;;; Runner: alien-run
+;;; From the root:
+;;;   ./build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_frontier_llms \
+;;;     tests/ml/rt_aln/cuda_frontier_llms_oracle/cuda_frontier_llms_oracle_pure_test.aln
+
+(import cuda_frontier_llms_core :as c)
+(import cuda_frontier_llms_engine :as g)
+
+;; Raises with a name when a check fails.
+(def- check ((name str) (fine bool)) -> bool
+  (if fine t (error (cat "CHECK FAILED: " name))))
+
+;; Raises with both values when they differ.
+(def- check-eq ((name str) (want any) (got any)) -> bool
+  (if (equal want got)
+    t
+    (error (cat "CHECK FAILED: " name "\n  want " (format-sexp want) "\n  got  " (format-sexp got)))))
+
+;; f64 value of a token, or nil. Hexadecimal floats are refused in the same way as the frontier parser.
+(def- c-parse-f64 ((tok str)) -> (? f64)
+  (c/parse-f64 tok))
+
+;; f32 bits of a token, or nil.
+(def- c-parse-f32 ((tok str)) -> (? i64)
+  (c/parse-f32-once tok))
+
+;; Unsigned IEEE-754 bits of an f64: f64->bits is signed, so add 2^64 when it is negative.
+(def- f64-u ((x f64)) -> int
+  (let ((b (f64->bits x))) (if (< b 0) (+ b 18446744073709551616) b)))
+
+;; Exact float oracle. Each row is (tok f64ok f64bits f32ok f32bits), where the bits are the oracle literals and a
+;; zero flag wants nil. Checking the bits means flipping any bit fails, not only flipping accepted or refused.
+(def- test-f64s ((rows (list any))) -> bool
+  (or (null rows)
+      (let* ((row (car rows)) (tok (car row)) (v64 (c-parse-f64 tok)) (v32 (c-parse-f32 tok)))
+        (and (check-eq (cat "f64 " tok) (nth 1 row) (if (null v64) 0 1))
+             (if (equal (nth 1 row) 1)
+               (if (null v64)
+                 (check-eq (cat "f64bits " tok) (nth 2 row) nil)
+                 (check-eq (cat "f64bits " tok) (nth 2 row) (f64-u v64)))
+               (check-eq (cat "f64nil " tok) nil v64))
+             (check-eq (cat "f32 " tok) (nth 3 row) (if (null v32) 0 1))
+             (if (equal (nth 3 row) 1)
+               (check-eq (cat "f32bits " tok) (nth 4 row) v32)
+               (check-eq (cat "f32nil " tok) nil v32))
+             (test-f64s (cdr rows))))))
+
+;; Allocation and geometry pure helpers against the C oracle digests.
+(def- test-arithmetic () -> bool
+  (and (check-eq "ceil-div 0 8" 0 (c/ceil-div 0 8))
+       (check-eq "ceil-div 1 8" 1 (c/ceil-div 1 8))
+       (check-eq "ceil-div 8 8" 1 (c/ceil-div 8 8))
+       (check-eq "ceil-div 9 8" 2 (c/ceil-div 9 8))
+       (check-eq "ceil-div large" 16777216 (c/ceil-div 2147483647 128))
+       (check-eq "w4t 1 8" 16 (c/w4t-words 1 8))
+       (check-eq "w4t 0 128" 0 (c/w4t-words 0 128))
+       (check-eq "w4t 1024 4096" 524288 (c/w4t-words 1024 4096))
+       (check-eq "w4t 16 128" 256 (c/w4t-words 16 128))
+       (check-eq "dtype f32" 4 (c/dtype-size 0))
+       (check-eq "dtype bf16" 2 (c/dtype-size 8))
+       (check-eq "dtype unknown" 0 (c/dtype-size 11))))
+
+;; Integer token boundaries: 0, negative, max, overflow, and bit-63 addresses as decimal tokens.
+(def- test-ints () -> bool
+  (and (check-eq "u64 0" 0 (c/parse-u64 "0"))
+       (check-eq "u64 max" 18446744073709551615 (c/parse-u64 "18446744073709551615"))
+       (check-eq "u64 over" nil (c/parse-u64 "18446744073709551616"))
+       (check-eq "u64 empty" nil (c/parse-u64 ""))
+       (check-eq "u64 plus" nil (c/parse-u64 "+1"))
+       (check-eq "u64 neg" nil (c/parse-u64 "-1"))
+       (check-eq "u64 bit63" 9223372036854775808 (c/parse-u64 "9223372036854775808"))
+       (check-eq "i64 max" 9223372036854775807 (c/parse-i64 "9223372036854775807"))
+       (check-eq "i64 min" -9223372036854775808 (c/parse-i64 "-9223372036854775808"))
+       (check-eq "i64 over" nil (c/parse-i64 "9223372036854775808"))
+       (check-eq "i64 under" nil (c/parse-i64 "-9223372036854775809"))
+       (check-eq "i64 plus" nil (c/parse-i64 "+5"))
+       (check-eq "i32 max" 2147483647 (c/parse-i32 "2147483647"))
+       (check-eq "i32 over" nil (c/parse-i32 "2147483648"))
+       (check-eq "i32 min" -2147483648 (c/parse-i32 "-2147483648"))
+       (check-eq "i32 under" nil (c/parse-i32 "-2147483649"))))
+
+;; One leading byte b before tail, built with a strbuf because the literals only cover tab, newline
+;; and carriage return. Bytes 9..13 and 32 are C isspace; neighbours 8, 14, 28..31, 133 and 160
+;; match no C isspace byte and stay refused, as strtod refuses them.
+(def- ws-tok ((b i64) (tail str)) -> str
+  (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-new 16) b) tail)))
+
+;; Float boundaries from the C harness. The f64 and f32 columns are exact bits from strtod and the (float) cast,
+;; so " 1" is 1.0 as the harness gave it. Each leading isspace byte 9..13 and 32 before "1" is 1.0, and
+;; " -1" is -1.0, "\t-1.5" is -1.5 and " +1" is 1.0, so accepting only the space byte or reading the sign
+;; from byte 0 fails loudly. Neighbour bytes 8, 14, 28..31, 133 and 160 before "1" are refused, as
+;; strtod refuses them, so accepting any of them in ws width fails loudly. Hex "0x1p3" is 8.0 there
+;; but nil here by design, and "inf" plus "nan" are nil in both because the harness requires a
+;; finite f64 and a finite f32 cast.
+(def- test-floats () -> bool
+  (test-f64s
+    (list (list "0" 1 0 1 0) (list "-0" 1 9223372036854775808 1 2147483648)
+          (list "1" 1 4607182418800017408 1 1065353216) (list "-1" 1 13830554455654793216 1 3212836864)
+          (list "1.5" 1 4609434218613702656 1 1069547520) (list "-1.5" 1 13832806255468478464 1 3217031168)
+          (list "1e309" 0 0 0 0) (list "1e310" 0 0 0 0)
+          (list "1e308" 1 9214871658872686752 0 0) (list "0e9999" 1 0 1 0) (list "0e-9999" 1 0 1 0)
+          (list "inf" 0 0 0 0) (list "-inf" 0 0 0 0) (list "nan" 0 0 0 0) (list "0x1p3" 0 0 0 0)
+          (list "1 " 0 0 0 0) (list " 1" 1 4607182418800017408 1 1065353216)
+          (list "+1" 1 4607182418800017408 1 1065353216)
+          (list "1e" 0 0 0 0) (list "e1" 0 0 0 0) (list "." 0 0 0 0) (list "1." 1 4607182418800017408 1 1065353216)
+          (list ".5" 1 4602678819172646912 1 1056964608) (list "1e-5" 1 4532020583610935537 1 925353388)
+          (list "1e38" 1 5175426328141668785 1 2123789977) (list "3.4028235e38" 1 5183643170655547384 1 2139095039)
+          (list "3.4028236e38" 1 5183643170920245180 0 0) (list "1e39" 1 5190260616003865117 0 0)
+          (list "1e-46" 1 3918770277926589793 1 0) (list "1.5e2" 1 4639481672377565184 1 1125515264)
+          (list "1000000" 1 4696837146684686336 1 1232348160) (list "0.0001" 1 4547007122018943789 1 953267991)
+          (list "2.5" 1 4612811918334230528 1 1075838976) (list "-0.0" 1 9223372036854775808 1 2147483648)
+          (list "0.1" 1 4591870180066957722 1 1036831949) (list "1e-9999" 1 0 1 0)
+          (list (ws-tok 9 "1") 1 4607182418800017408 1 1065353216)
+          (list (ws-tok 10 "1") 1 4607182418800017408 1 1065353216)
+          (list (ws-tok 11 "1") 1 4607182418800017408 1 1065353216)
+          (list (ws-tok 12 "1") 1 4607182418800017408 1 1065353216)
+          (list (ws-tok 13 "1") 1 4607182418800017408 1 1065353216)
+          (list (ws-tok 32 "1") 1 4607182418800017408 1 1065353216)
+          (list (ws-tok 8 "1") 0 0 0 0)
+          (list (ws-tok 14 "1") 0 0 0 0)
+          (list (ws-tok 28 "1") 0 0 0 0)
+          (list (ws-tok 29 "1") 0 0 0 0)
+          (list (ws-tok 30 "1") 0 0 0 0)
+          (list (ws-tok 31 "1") 0 0 0 0)
+          (list (ws-tok 133 "1") 0 0 0 0)
+          (list (ws-tok 160 "1") 0 0 0 0)
+          (list " -1" 1 13830554455654793216 1 3212836864)
+          (list (ws-tok 9 "-1.5") 1 13832806255468478464 1 3217031168)
+          (list " +1" 1 4607182418800017408 1 1065353216))))
+
+;; Split factors from the C port of w4b_l3_default_splits.
+(def- test-splits () -> bool
+  (and (check-eq "splits 1 8192 4096 108" 1 (g/l3-default-splits 1 8192 4096 108))
+       (check-eq "splits 1 1024 4096 108" 1 (g/l3-default-splits 1 1024 4096 108))
+       (check-eq "splits 2 1024 4096 108" 8 (g/l3-default-splits 2 1024 4096 108))
+       (check-eq "splits 16 8192 8192 108" 6 (g/l3-default-splits 16 8192 8192 108))
+       (check-eq "splits 32 32768 8192 108" 4 (g/l3-default-splits 32 32768 8192 108))
+       (check-eq "splits 64 32768 8192 108" 2 (g/l3-default-splits 64 32768 8192 108))
+       (check-eq "splits 1 16384 16384 128" 1 (g/l3-default-splits 1 16384 16384 128))
+       (check-eq "splits 8 2048 2048 80" 4 (g/l3-default-splits 8 2048 2048 80))
+       (check-eq "splits 64 1024 128 108" 1 (g/l3-default-splits 64 1024 128 108))
+       (check-eq "splits 17 8192 8192 108" 3 (g/l3-default-splits 17 8192 8192 108))
+       (check-eq "splits 1 8 128 0" 1 (g/l3-default-splits 1 8 128 0))
+       (check-eq "splits 1 8 128 1" 1 (g/l3-default-splits 1 8 128 1))
+       (check-eq "splits 64 131072 32768 132" 1 (g/l3-default-splits 64 131072 32768 132))
+       (check-eq "splits 2 131072 32768 132" 1 (g/l3-default-splits 2 131072 32768 132))
+       (check-eq "splits 16 131072 32768 132" 1 (g/l3-default-splits 16 131072 32768 132))
+       (check-eq "splits fuzz a" 6 (g/l3-default-splits 8 6576 19456 121))
+       (check-eq "splits fuzz b" 4 (g/l3-default-splits 17 9104 29312 27))
+       (check-eq "splits fuzz c" 8 (g/l3-default-splits 2 13776 26496 173))
+       (check-eq "splits fuzz d" 16 (g/l3-default-splits 58 72 5120 155))))
+
+;; Workspace and stream-K waves against the leaf formulas.
+(def- test-workspace () -> bool
+  (and (check-eq "ws split1" 0 (g/l3-plan-workspace 1 1024 4096 108 1))
+       (check-eq "ws split4" 4096 (g/l3-plan-workspace 1 1024 4096 108 4))
+       (check-eq "ws m64" 3538944 (g/l3-plan-workspace 64 8192 8192 108 2))
+       (check-eq "waves small" 0 (g/l3-stream-k-waves 1024 128 108 0))
+       (check-eq "waves zero sms" 0 (g/l3-stream-k-waves 8192 8192 0 0))))
+
+;; Overlap and alignment from the exact interval rule. Ends are exact big integers in Alien, so an interval that
+;; starts past 2^63 stays exact with no saturation at 2^64 - 1; a is 8 bytes before b and c starts at the end of a.
+(def- test-overlap () -> bool
+  (let ((a (c/make-tensorslot 1 8 100 200 nil t 9223372036854775808 9223372036854775808 nil))
+        (b (c/make-tensorslot 2 8 100 200 nil t 9223372036854775816 9223372036854775816 nil))
+        (c (c/make-tensorslot 3 8 100 200 nil t 9223372036854776008 9223372036854776008 nil)))
+    (and (check "overlap bit63" (c/overlaps a b))
+         (check "overlap sym" (c/overlaps b a))
+         (check "disjoint bit63" (not (c/overlaps a c)))
+         (check "disjoint sym" (not (c/overlaps c a)))
+         (check "same handle" (c/same-slot-p a a))
+         (check "aliased same" (c/aliased-p a a))
+         (check "fits ok" (c/fits a 8 100 1))
+         (check "fits short" (not (c/fits a 8 101 1)))
+         (check "fits wrong dtype" (not (c/fits a 0 100 1))))))
+
+;; Device support from the plain-integer rule: sm_80 and above with no suffix.
+(def- test-supported () -> bool
+  (and (check-eq "sm_79" nil (c/supported-p (c/make-flsession t t nil "sm_79" nil nil nil 108 0)))
+       (check-eq "sm_80" t (c/supported-p (c/make-flsession t t nil "sm_80" nil nil nil 108 0)))
+       (check-eq "sm_90" t (c/supported-p (c/make-flsession t t nil "sm_90" nil nil nil 108 0)))
+       (check-eq "sm_90a" nil (c/supported-p (c/make-flsession t t nil "sm_90a" nil nil nil 108 0)))
+       (check-eq "sm_100a" nil (c/supported-p (c/make-flsession t t nil "sm_100a" nil nil nil 108 0)))
+       (check-eq "mock" nil (c/supported-p (c/make-flsession t t t "sm_90" nil nil nil 108 0)))
+       (check-eq "no cuda" nil (c/supported-p (c/make-flsession nil t nil "sm_90" nil nil nil 108 0)))))
+
+;; Turbo and pipeline pure helpers at their boundaries.
+(def- test-turbo () -> bool
+  (and (check-eq "opts empty" 'ok (car (g/turbo-parse-opts "" 1 1024)))
+       (check-eq "opts dash" 'ok (car (g/turbo-parse-opts "-" 1 1024)))
+       (check-eq "opts long" 'err
+                 (car (g/turbo-parse-opts
+                       (cat "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") 1 1024)))
+       (check-eq "opts spec mismatch" 'err (car (g/turbo-parse-opts "spec=4" 2 1024)))
+       (check-eq "opts spec ok" 'ok (car (g/turbo-parse-opts "spec=2" 2 1024)))
+       (check-eq "cache bf16" (g/make-cacheplan 2048 0 8192)
+                 (g/turbo-cache-plan (cdr (g/turbo-parse-opts "" 1 1024)) 1 2 8 2 16))
+       (check-eq "cache refused" nil (g/turbo-cache-plan (cdr (g/turbo-parse-opts "" 1 1024)) 1 2 7 2 16))))
+
+;; Pipeline geometry boundaries.
+(def- test-pipeline () -> bool
+  (and (check-eq "pp-split refused n" 0 (g/pp-split 7 128 108))
+       (check-eq "pp-split refused k" 0 (g/pp-split 8 129 108))
+       (check-eq "pp-split ok" 1 (g/pp-split 8192 128 108))
+       (check-eq "pp-fill zero" nil (g/pp-fill 0 2 4 t 2 4))
+       (check-eq "pp-fill ok" '(2 1 0 0) (g/pp-fill 3 2 4 t 2 3))
+       (check-eq "pp-handoff zero" nil (g/pp-handoff 0 8 128 4 20))
+       (check-eq "pp-rowpar refused" nil (g/pp-rowpar 1 12 8 2 t))))
+
+;; Prints the name of a finished part.
+(def- done ((name str) (fine bool)) -> bool !io
+  (progn (print (cat "[PASS] " name)) fine))
+
+(def xa-cli-main () -> i64 (!io !ffi !actors !try)
+  (progn (done "arithmetic" (test-arithmetic))
+         (done "integer tokens" (test-ints))
+         (done "float tokens" (test-floats))
+         (done "split factors" (test-splits))
+         (done "workspace" (test-workspace))
+         (done "overlap" (test-overlap))
+         (done "supported" (test-supported))
+         (done "turbo" (test-turbo))
+         (done "pipeline" (test-pipeline))
+         (print "PASS cuda_frontier_llms_oracle_pure_test: 9 parts")
+         0))

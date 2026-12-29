@@ -220,13 +220,19 @@
                                        stream))
                            (f32-arg mean) (f32-arg sd)))))))
 
-  ;; L3_COPY_I32 src dst dst_off n. The two slots must share no bytes, and nothing to copy is no call.
+  ;; L3_COPY_I32 src dst dst_off n. The two slots must share no bytes, and nothing to copy is no call. Byte counts
+  ;; of off * 4 and n * 4 must fit in 64 bits, as the C umulh checks in w4b_l3_plan_op require. That leaf also
+  ;; returns a zero-work no-op for n = 0 without touching the destination pointer, so a zero-element copy succeeds
+  ;; even when dst + off * 4 wraps past 2^64 - 1. For n > 0, Alien adds the END check dst + (off + n) * 4 past
+  ;; 2^64 - 1 as a defensive safety guard, which the leaf does not itself make; the start alone is never refused.
   (def- (l3-copy !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
     (let ((ss (slots drv a 2 nil)) (off (parse-u64 (nth 2 a))) (n (parse-u64 (nth 3 a))))
       (cond
         ((or (slots-bad-p ss) (null off) (null n) (not (op drv 'has-op? '(cu-memcpy-dtod-async))))
          (bad "L3_COPY_I32 expects distinct i32 src dst, dst_off and n within both slots"))
-        ((or (not (fits (nth 0 ss) 2 n 1)) (not (fits (nth 1 ss) 2 (+ off n) 1)) (aliased-p (nth 0 ss) (nth 1 ss)))
+        ((or (> off 4611686018427387903) (> n 4611686018427387903)
+             (and (> n 0) (> (+ (ptr-of (nth 1 ss)) (* (+ off n) 4)) 18446744073709551615))
+             (not (fits (nth 0 ss) 2 n 1)) (not (fits (nth 1 ss) 2 (+ off n) 1)) (aliased-p (nth 0 ss) (nth 1 ss)))
          (bad "L3_COPY_I32: invalid shape, dtype, or aliasing"))
         ((= n 0) (ok ""))
         (t
