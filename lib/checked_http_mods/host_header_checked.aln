@@ -1,0 +1,519 @@
+;;; RFC 9110 section 7.2 Host, strict RFC 3986/4291 checked-wire profile.
+;;; Pure, zero imports, fixnum-only scan, O(N) time and O(1) space. Each byte
+;;; is consumed once across prefix, DNS/IPv6, port and suffix states. No
+;;; projection rescans. Bounds/config/max-len refusal precedes subtraction.
+;;; DNS: LDH labels 1..63, <=253 bytes (254 only with a trailing dot).
+;;; RFC 9110 Host uses RFC 3986 host syntax with a strict LDH DNS profile.
+;;; This intentionally narrower policy refuses empty Host, '_' and sub-delims
+;;; in reg-name, and '%' percent-encoded reg-name bytes, although RFC 9110 /
+;;; RFC 3986 permit them. Empty ports and leading-zero ports are also RFC-legal;
+;;; empty ports require opt-in here, and multi-digit leading zeros are refused.
+;;; WHATWG ends-in-a-number also parses bare 0x/0X as zero: the hexadecimal
+;;; suffix may be empty (n == 2), or all hex digits (n >= 3). Decimal or such
+;;; hexadecimal final labels fail closed unless the whole host is a strict
+;;; dotted IPv4 quad; 0xgg is DNS, but 0x, a.0x and a.0x1 are not. IPs are allowed by
+;;; default; FLAG-FORBID-IP-LITERAL disables both IPv4 and IPv6. This is NOT
+;;; an SSRF address/routing allowlist: resolve and authorize destinations too.
+;;; IPv6: one optional ::, exactly eight groups without compression, fewer
+;;; with compression, strict IPv4 tail worth two groups. No IPvFuture.
+;;; Zones opt in with bit 32: exactly %25 followed by 1..63 unreserved bytes.
+;;; Zone identifiers are case sensitive, never lowercased by emission/equality.
+;;; Flags: NONE=0, ALLOW-EMPTY-PORT=1, ALLOW-PORT-ZERO=2,
+;;; ALLOW-TRAILING-DOT=4, FORBID-IP-LITERAL=8, ALLOW-OWS=16,
+;;; ALLOW-IPV6-ZONE=32. Bits outside 0..63 are invalid (-1).
+;;; Errors: -1 bounds/config/short meta; -2 empty host; -3 CTL/whitespace,
+;;; DEL/non-ASCII/backslash; -4 @ / ? #; -5 DNS character/hyphen;
+;;; -6 empty/oversized label; -7 DNS length/trailing-dot policy;
+;;; -8 ambiguous numeric final label; -9 invalid dotted IPv4;
+;;; -10 forbidden IP; -11 malformed IPv6/brackets; -12 zone;
+;;; -13 port (empty, zero, leading zero, non-digit or >65535);
+;;; -14 max-len exceeded or insufficient emitter room.
+;;; First error detected left-to-right wins; lexical byte errors precede
+;;; grammar at the same byte when that byte is scanned. The encoded zone
+;;; marker is admitted first: [::1%@25a] fails -12 at offset 5, before scanning
+;;; '@'; a short marker such as [::1%2 fails -12 at '%' (offset 4), not EOF.
+;;; Deferred numeric/terminal checks run at the host boundary, before port/
+;;; suffix consumption. Offsets are absolute; other EOF errors use end,
+;;; bad bounds/config use 0, max-len uses start+max-len.
+;;; All 12 slots reset on every sufficiently sized call (tail untouched):
+;;; rc, err-off, kind, host-off (brackets included), host-len, label-count,
+;;; has-port, port (-1 absent/empty), trailing-dot, upper, canon-len, flags-seen.
+;;; Error slots: rc/code, err-off/absolute, kind=0, host-off=-1, port=-1,
+;;; all other slots zero. flags-seen records policy exceptions actually used.
+;;; Accessors sanitize raw i64 slots with unboxed u64< range tests; no boxing
+;;; even for INT64_MIN/MAX. Short meta is untouched and reads as -1.
+;;; Size/check/emission/equality require caller-owned 12-slot scratch vectors.
+;;; They validate rather than trust forged/stale metadata. Scratch is updated;
+;;; destination is unchanged on any error. Bounds and necessary room admission
+;;; run BEFORE reading source: exact wire size without OWS/elision, otherwise
+;;; at least one byte. Exact room is rechecked after validation, before copying.
+;;; Successful check returns exact canonical length; into returns the buffer.
+;;; Explicit-default size/check/into require 0..65535 and omit only an equal
+;;; nonempty port. No-default wrappers preserve ports (private -1 sentinel).
+;;; All three share canonical-len; metadata canon-len stays pre-omission.
+;;; Canonical means ASCII case normalization and OWS removal, NOT RFC 5952
+;;; IPv6 compression/address equivalence or trailing-dot removal. Equality
+;;; validates both spans then compares every host byte without a content-based
+;;; early exit; length/kind/port and validation are public, not secret-time.
+(module host_header_checked
+  (export FLAG-NONE FLAG-ALLOW-EMPTY-PORT FLAG-ALLOW-PORT-ZERO
+          FLAG-ALLOW-TRAILING-DOT FLAG-FORBID-IP-LITERAL FLAG-ALLOW-OWS
+          FLAG-ALLOW-IPV6-ZONE host-meta-len host-meta-new host-meta-rc
+          host-meta-err-off host-meta-host-kind host-meta-host-off
+          host-meta-host-len host-meta-label-count host-meta-has-port
+          host-meta-port host-meta-has-trailing-dot host-meta-has-upper
+          host-meta-canon-len host-meta-flags-seen host-validate-into
+          host-validate host-valid? host-canonical-size host-emit-canonical-check
+          host-canonical-default-port-size host-emit-canonical-default-port-check
+          host-emit-canonical-into host-emit-canonical-default-port-into
+          host-equivalent?)
+
+  ;; Policy constants are functions so callers need no allocating global data.
+  (def FLAG-NONE () -> i64 0)
+  ;; Permit an explicit colon without port digits.
+  (def FLAG-ALLOW-EMPTY-PORT () -> i64 1)
+  ;; Permit a single zero port, not a leading-zero multi-digit port.
+  (def FLAG-ALLOW-PORT-ZERO () -> i64 2)
+  ;; Permit the DNS root dot, retained by canonical emission.
+  (def FLAG-ALLOW-TRAILING-DOT () -> i64 4)
+  ;; Require a domain name rather than either IP literal kind.
+  (def FLAG-FORBID-IP-LITERAL () -> i64 8)
+  ;; Permit only leading/trailing SP and HTAB, never internal whitespace.
+  (def FLAG-ALLOW-OWS () -> i64 16)
+  ;; Permit the deliberately narrow RFC 6874 %25 ZoneID profile.
+  (def FLAG-ALLOW-IPV6-ZONE () -> i64 32)
+  ;; Fixed reusable metadata size, with optional caller-owned tail.
+  (def host-meta-len () -> i64 12)
+  ;; Allocates one vector; hot APIs accept reusable scratch instead.
+  (def host-meta-new () -> !i64-vec (i64-vec-make 12 0))
+
+  ;; Range checks stay raw/unboxed until values are known to be fixnums.
+  (def- slot ((m &i64-vec) (s i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx< (i64-vec-len m) 12) -1)
+      ((u64< (u64- (i64-vec-ref m s) lo) (u64+ (u64- hi lo) 1)) (i64-vec-ref m s))
+      (t -1)))
+  ;; Status: zero success or one of the fourteen exact errors.
+  (def host-meta-rc ((m &i64-vec)) -> i64 (slot m 0 -14 0))
+  ;; Absolute error offset, or -1 on success.
+  (def host-meta-err-off ((m &i64-vec)) -> i64 (slot m 1 -1 1152921504606846975))
+  ;; 0 on failure; 1 DNS, 2 IPv4, 3 bracketed IPv6.
+  (def host-meta-host-kind ((m &i64-vec)) -> i64 (slot m 2 0 3))
+  ;; Host start, including an opening bracket; -1 on failure.
+  (def host-meta-host-off ((m &i64-vec)) -> i64 (slot m 3 -1 1152921504606846975))
+  ;; Wire host length, including brackets and any root dot or zone.
+  (def host-meta-host-len ((m &i64-vec)) -> i64 (slot m 4 0 254))
+  ;; DNS label count; zero for both IP kinds and failures.
+  (def host-meta-label-count ((m &i64-vec)) -> i64 (slot m 5 0 127))
+  ;; Explicit port colon, even when the permitted port is empty.
+  (def host-meta-has-port ((m &i64-vec)) -> i64 (slot m 6 0 1))
+  ;; Parsed port value; -1 distinguishes absent/empty from zero.
+  (def host-meta-port ((m &i64-vec)) -> i64 (slot m 7 -1 65535))
+  ;; DNS root-dot presence, retained in canonical output.
+  (def host-meta-has-trailing-dot ((m &i64-vec)) -> i64 (slot m 8 0 1))
+  ;; Uppercase host bytes, excluding the case-sensitive zone identifier.
+  (def host-meta-has-upper ((m &i64-vec)) -> i64 (slot m 9 0 1))
+  ;; Exact canonical wire length without surrounding OWS.
+  (def host-meta-canon-len ((m &i64-vec)) -> i64 (slot m 10 0 260))
+  ;; Actually used exception flags, not simply the input configuration.
+  (def host-meta-flags-seen ((m &i64-vec)) -> i64 (slot m 11 0 63))
+
+  ;; A bounded tail loop keeps the reset cold and avoids replicated stores.
+  (def- reset-loop ((m !i64-vec) (i i64)) -> !i64-vec
+    (requires (and (fx>= i 0) (fx<= i 12))) (decreases (fx- 12 i))
+    (if (fx= i 12) m
+      (reset-loop (i64-vec-set m i
+        (if (or (fx= i 0) (fx= i 3) (fx= i 7)) -1 0)) (fx+ i 1))))
+  ;; Reset every public slot without touching extra caller workspace.
+  (def- reset ((m !i64-vec)) -> !i64-vec (reset-loop m 0))
+  ;; Errors clear any host projection already committed before a port failure.
+  (def- fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (reset m) 0 rc) 1 off))
+  ;; Byte predicates operate only on bounded ASCII byte values.
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+  ;; ASCII letter, with no locale/Unicode interpretation.
+  (def- alpha? ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+  ;; Hex accepts either ASCII case.
+  (def- hex? ((b i64)) -> bool
+    (or (digit? b) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
+  ;; Uppercase classification is also used for the final projection.
+  (def- upper? ((b i64)) -> bool (and (fx>= b 65) (fx<= b 90)))
+  ;; SP and HTAB are the only optional whitespace bytes.
+  (def- ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+  ;; Common lexical errors precede state-specific grammar at the same byte.
+  (def- byte-error ((b i64)) -> i64
+    (cond ((or (fx<= b 32) (fx>= b 127) (fx= b 92)) -3)
+      ((or (fx= b 64) (fx= b 47) (fx= b 63) (fx= b 35)) -4) (t 0)))
+  ;; All arithmetic arguments must be raw-range checked before fixnum use.
+  (def- bounds? ((buf &u8-vec) (s i64) (e i64) (f i64) (max-len i64)) -> bool
+    (and (u64<= s 1152921504606846975) (u64<= e 1152921504606846975)
+      (u64<= f 63) (u64<= (u64- max-len 1) 1152921504606846974)
+      (fx<= s e) (fx<= e (u8-vec-len buf))))
+  ;; Strip the prefix in a single forward scan, without trimming from the end.
+  (def- prefix ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (ows? (u8-vec-ref buf i)))
+      (prefix buf (fx+ i 1) end) i))
+  ;; A suffix is all OWS or fails at its first non-OWS byte.
+  (def- suffix ((buf &u8-vec) (i i64) (end i64) (m !i64-vec)) -> !i64-vec
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (cond ((fx= i end) m)
+      ((ows? (u8-vec-ref buf i)) (suffix buf (fx+ i 1) end m))
+      (t (fail m -3 i))))
+  ;; Commit exact canonical size before walking an optional trailing OWS suffix.
+  (def- finish ((buf &u8-vec) (i i64) (end i64) (f i64) (m !i64-vec)) -> !i64-vec
+    (let* ((hs (i64-vec-ref m 3))
+           (seen (i64-vec-ref m 11))
+           ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set m 0 0) 1 -1)
+                           10 (fx- i hs))))
+      (cond
+        ((fx= i end) m1)
+        ((fx= (fxand f 16) 0) (fail m1 -3 i))
+        (t
+         (suffix buf (fx+ i 1) end
+           (i64-vec-set m1 11 (fxor seen 16)))))))
+  ;; Port accumulation is capped before multiplication can grow unbounded.
+  (def- port-loop ((buf &u8-vec) (i i64) (end i64) (ps i64)
+                   (f i64) (v i64) (n i64) (m !i64-vec)) -> !i64-vec
+    (requires (fx<= i end))
+    (decreases (fx- end i))
+    (let ((b (if (fx< i end) (u8-vec-ref buf i) -1)))
+      (cond
+        ((or (fx= i end) (and (ows? b) (fx> (fxand f 16) 0)))
+         (cond
+           ((and (fx= n 0) (fx= (fxand f 1) 0)) (fail m -13 i))
+           ((and (fx> n 0) (fx= v 0) (fx= (fxand f 2) 0)) (fail m -13 ps))
+           (t
+            (let ((seen (i64-vec-ref m 11)))
+              (finish buf
+                i
+                end
+                f
+                (i64-vec-set (i64-vec-set m 7 (if (fx= n 0) -1 v))
+                  11
+                  (fxor seen
+                    (cond
+                      ((fx= n 0) 1)
+                      ((fx= v 0) 2)
+                      (t 0)))))))))
+        ((fx< (byte-error b) 0) (fail m (byte-error b) i))
+        ((not (digit? b)) (fail m -13 i))
+        ((and (fx= n 1) (fx= v 0)) (fail m -13 i))
+        (t (let ((nv (fx+ (fx* v 10) (fx- b 48))))
+             (if (fx> nv 65535) (fail m -13 i)
+               (port-loop buf (fx+ i 1) end ps f nv (fx+ n 1) m)))))))
+  ;; Host projection is written once, then ownership moves to the port/suffix.
+  (def- host-finish ((buf &u8-vec) (hs i64) (i i64) (end i64) (f i64)
+                     (kind i64) (labels i64) (dot i64) (up i64)
+                     (seen i64) (m !i64-vec)) -> !i64-vec
+    (let* (((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set
+              (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 2 kind)
+                3 hs) 4 (fx- i hs)) 5 labels) 8 dot) 9 up) 11 seen))
+           (b (if (fx< i end) (u8-vec-ref buf i) -1)))
+      (cond
+        ((fx= b 58)
+         (port-loop buf (fx+ i 1) end (fx+ i 1) f 0 0 (i64-vec-set m1 6 1)))
+        ((or (fx= i end) (ows? b)) (finish buf i end f m1))
+        (t (fail m1 (if (fx< (byte-error b) 0) (byte-error b) -11) i)))))
+
+  ;; Numeric final-label state: 0 empty, 1 decimal, 2 single zero, 3 0xHEX,
+  ;; 4 nonnumeric. Only state 3 needs hex classification of later letters.
+  (def- numeric-step ((st i64) (n i64) (b i64)) -> i64
+    (cond ((fx= st 0) (if (digit? b) (if (fx= b 48) 2 1) 4))
+      ((and (fx= st 2) (fx= n 1) (or (fx= b 120) (fx= b 88))) 3)
+      ((fx= st 3) (if (hex? b) 3 4))
+      ((fx= st 4) 4) (t (if (digit? b) 1 4))))
+  ;; Decide DNS versus IPv4 only at the host boundary. Numeric candidates
+  ;; remember IPv4 faults, so 999.example is DNS but 999.1.2.3 is not.
+  (def- dns-finish ((buf &u8-vec) (hs i64) (i i64) (end i64) (f i64)
+                    (n i64) (labels i64) (num i64) (all-dec bool)
+                    (ipbad i64) (hyphen bool) (up i64) (dot i64)
+                    (seen i64) (m !i64-vec)) -> !i64-vec
+    (cond ((and (fx= n 0) (fx= dot 0)) (fail m (if (fx= hs i) -2 -6) i))
+      (hyphen (fail m -5 (fx- i 1)))
+      ((and (fx= dot 1) (fx= (fxand f 4) 0)) (fail m -7 (fx- i 1)))
+      ((fx> (fx- i hs) (if (fx= dot 1) 254 253)) (fail m -7 (fx- i 1)))
+      ((or (fx= num 1) (fx= num 2) (and (fx= num 3) (fx>= n 2)))
+       (cond ((not all-dec) (fail m -8 (fx- i (fx+ n dot))))
+         ((not (fx= labels 4)) (fail m -8 hs))
+         ((fx>= ipbad 0) (fail m -9 ipbad))
+         ((fx= dot 1) (fail m -9 (fx- i 1)))
+         ((fx> (fxand f 8) 0) (fail m -10 hs))
+         (t (host-finish buf hs i end f 2 0 0 up seen m))))
+      (t (host-finish buf hs i end f 1 labels dot up
+           (fxor seen (if (fx= dot 1) 4 0)) m))))
+  ;; Shared limits apply identically to fast letters and general LDH bytes.
+  (def- dns-limit ((hs i64) (i i64) (ln i64)) -> i64
+    (cond ((fx>= ln 63) -6) ((fx>= (fx- i hs) 253) -7) (t 0)))
+
+  ;; Single-pass LDH scan; octet value saturates at 256. No byte projection
+  ;; loops, rescans, substring allocation, big integers or generic arithmetic.
+  (def- dns-loop ((buf &u8-vec) (hs i64) (i i64) (end i64) (f i64)
+                  (n i64) (labels i64) (num i64) (all-dec bool)
+                  (oct i64) (zero bool) (ipbad i64) (hyphen bool)
+                  (up i64) (seen i64) (m !i64-vec)) -> !i64-vec
+    (requires (fx<= i end))
+    (decreases (fx- end i))
+    (let* ((b (if (fx< i end) (u8-vec-ref buf i) -1))
+           (ln (if (fx< n 0) 0 n)))
+      (cond
+        ((and (fx= num 4) (fx>= n 0) (alpha? b))
+         (let ((limit (dns-limit hs i ln)))
+           (if (fx< limit 0) (fail m limit i)
+             (dns-loop buf hs (fx+ i 1) end f (fx+ n 1) labels 4 nil
+               0 zero ipbad nil (if (or (fx= up 1) (upper? b)) 1 0) seen m))))
+        ((or (fx= i end) (fx= b 58) (and (ows? b) (fx> (fxand f 16) 0)))
+         (dns-finish buf hs i end f (if (fx< n 0) (fx- 0 n) n)
+           labels num all-dec ipbad hyphen up (if (fx< n 0) 1 0) seen m))
+        ((fx< (byte-error b) 0) (fail m (byte-error b) i))
+        ((fx= b 46)
+         (cond ((fx<= n 0) (fail m -6 i))
+           (hyphen (fail m -5 (fx- i 1)))
+           ((fx>= (fx- i hs) 254) (fail m -7 i))
+           (t (dns-loop buf hs (fx+ i 1) end f (fx- 0 n) labels num
+                all-dec 0 nil ipbad nil up seen m))))
+        ((not (or (alpha? b) (digit? b) (fx= b 45)))
+         (fail m (if (or (fx= b 91) (fx= b 93)) -11 -5) i))
+        ((and (fx= ln 0) (fx= b 45)) (fail m -5 i))
+        ((fx< (dns-limit hs i ln) 0) (fail m (dns-limit hs i ln) i))
+        (t
+         (let* ((d (digit? b))
+                (nv (if d (if (fx>= oct 256) 256 (fx+ (fx* oct 10) (fx- b 48))) 0))
+                (bad
+                  (cond
+                    ((fx>= ipbad 0) ipbad)
+                    ((and d (or (fx> nv 255) (and (fx> ln 0) zero))) i)
+                    (t -1))))
+           (dns-loop buf hs (fx+ i 1) end f (fx+ ln 1)
+             (if (fx< n 0) (fx+ labels 1) labels)
+             (numeric-step (if (fx< n 0) 0 num) ln b) (and all-dec d)
+             (if (fx> nv 256) 256 nv)
+             (if (fx= ln 0) (fx= b 48) zero) bad (fx= b 45)
+             (if (upper? b) 1 up) seen m))))))
+
+  ;; Safe byte lookup isolates vector bounds from high-pressure state loops.
+  ;; Negative indices map to the end sentinel and never read a source byte.
+  (def- byte-at ((buf &u8-vec) (i i64)) -> i64
+    (if (or (fx< i 0) (fx>= i (u8-vec-len buf))) 0 (u8-vec-ref buf i)))
+
+  ;; Final IPv6 shape check uses only bounded group and separator state.
+  (def- v6-shape? ((groups i64) (n i64) (sep i64) (dc bool)) -> bool
+    (and (not (fx= sep 1))
+      (let ((g (fx+ groups (if (fx> n 0) 1 0))))
+        (if dc (fx< g 8) (fx= g 8)))))
+  ;; Zone grammar is deliberately unreserved-only, 1..63 bytes after %25.
+  (def- zone-loop ((buf &u8-vec) (hs i64) (i i64) (end i64) (f i64)
+                   (n i64) (up i64) (m !i64-vec)) -> !i64-vec
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (fx= i end) (fail m -11 i)
+      (let ((b (u8-vec-ref buf i)))
+        (cond ((fx= b 93)
+               (if (fx= n 0) (fail m -12 i)
+                 (host-finish buf hs (fx+ i 1) end f 3 0 0 up (fxor (i64-vec-ref m 11) 32) m)))
+          ((fx< (byte-error b) 0) (fail m (byte-error b) i))
+          ((or (fx>= n 63) (not (or (alpha? b) (digit? b)
+              (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)))) (fail m -12 i))
+          (t (zone-loop buf hs (fx+ i 1) end f (fx+ n 1) up m))))))
+  ;; Consume the mandatory encoded '%' separator once, never decoding ZoneID.
+  (def- v6-zone ((buf &u8-vec) (hs i64) (i i64) (end i64) (f i64)
+                 (up i64) (seen i64) (m !i64-vec)) -> !i64-vec
+    (cond ((fx= (fxand f 32) 0) (fail m -12 i))
+      ((fx< (fx- end i) 3) (fail m -12 i))
+      ((not (fx= (u8-vec-ref buf (fx+ i 1)) 50)) (fail m -12 (fx+ i 1)))
+      ((not (fx= (u8-vec-ref buf (fx+ i 2)) 53)) (fail m -12 (fx+ i 2)))
+      (t (zone-loop buf hs (fx+ i 3) end f 0 up (i64-vec-set m 11 seen)))))
+  ;; Embedded IPv4 consumes only the remaining three octets; the first was
+  ;; accumulated alongside hex digits before the dot identified the tail.
+  (def- v6-ipv4 ((buf &u8-vec) (hs i64) (i i64) (end i64) (f i64)
+                 (groups i64) (dc bool) (octs i64) (n i64) (v i64)
+                 (zero bool) (up i64) (seen i64) (m !i64-vec)) -> !i64-vec
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (fx= i end) (fail m -11 i)
+      (let ((b (byte-at buf i)))
+        (cond
+          ((or (fx= b 93) (fx= b 37))
+           (if (and (fx= octs 3) (fx> n 0)
+                     (if dc (fx< (fx+ groups 2) 8) (fx= (fx+ groups 2) 8)))
+             (if (fx= b 37) (v6-zone buf hs i end f up seen m)
+               (host-finish buf hs (fx+ i 1) end f 3 0 0 up seen m))
+             (fail m -11 i)))
+          ((fx< (byte-error b) 0) (fail m (byte-error b) i))
+          ((fx= b 46)
+           (if (or (fx= n 0) (fx>= octs 3)) (fail m -11 i)
+             (v6-ipv4 buf hs (fx+ i 1) end f groups dc (fx+ octs 1) 0 0 nil up seen m)))
+          ((not (digit? b)) (fail m -11 i))
+          ((or (fx>= n 3) (and (fx> n 0) zero)) (fail m -11 i))
+          (t (let ((nv (fx+ (fx* v 10) (fx- b 48))))
+               (if (fx> nv 255) (fail m -11 i)
+                 (v6-ipv4 buf hs (fx+ i 1) end f groups dc octs (fx+ n 1) nv
+                   (if (fx= n 0) (fx= b 48) zero) up seen m))))))))
+  ;; Separator states: 0 group/start, 1 single colon pending, 2 completed ::.
+  ;; Decimal state is bounded and parallel, so an IPv4 tail needs no rescan.
+  (def- v6-loop ((buf &u8-vec) (hs i64) (i i64) (end i64) (f i64)
+                 (groups i64) (n i64) (sep i64) (dc bool)
+                 (dec bool) (v i64) (zero bool) (up i64)
+                 (seen i64) (m !i64-vec)) -> !i64-vec
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (fx= i end) (fail m -11 i)
+      (let ((b (byte-at buf i)))
+        (cond
+          ((or (fx= b 93) (fx= b 37))
+           (if (v6-shape? groups n sep dc)
+             (if (fx= b 37) (v6-zone buf hs i end f up seen m)
+               (host-finish buf hs (fx+ i 1) end f 3 0 0 up seen m))
+             (fail m -11 i)))
+          ((fx< (byte-error b) 0) (fail m (byte-error b) i))
+          ((fx= b 58)
+           (cond ((fx> n 0)
+                  (v6-loop buf hs (fx+ i 1) end f (fx+ groups 1) 0 1 dc t 0 nil up seen m))
+             ((and (fx= sep 0) (fx= groups 0))
+              (v6-loop buf hs (fx+ i 1) end f 0 0 1 dc t 0 nil up seen m))
+             ((and (fx= sep 1) (not dc) (fx< groups 8))
+              (v6-loop buf hs (fx+ i 1) end f groups 0 2 t t 0 nil up seen m))
+             (t (fail m -11 i))))
+          ((fx= b 46)
+           (if (and dec (fx> n 0) (fx<= n 3) (fx<= v 255) (fx<= groups 6))
+             (v6-ipv4 buf hs (fx+ i 1) end f groups dc 1 0 0 nil up seen m)
+             (fail m -11 i)))
+          ((not (hex? b)) (fail m -11 i))
+          ((or (fx>= n 4) (fx>= groups 8)
+               (and (fx= sep 1) (fx= groups 0))) (fail m -11 i))
+          (t (let* ((d (digit? b))
+                    (nv (if (and d (fx<= v 255)) (fx+ (fx* v 10) (fx- b 48)) 256)))
+               (v6-loop buf hs (fx+ i 1) end f groups (fx+ n 1) 0 dc
+                 (and dec d (not (and (fx> n 0) zero)))
+                 (if (fx> nv 256) 256 nv) (if (fx= n 0) (fx= b 48) zero)
+                 (if (upper? b) 1 up) seen m)))))))
+
+  ;; Validate [start,end), resetting 12 slots; short meta remains untouched.
+  ;; Raw O(1) checks happen before subtraction, prefix scan or any byte load.
+  (def host-validate-into ((buf &u8-vec) (start i64) (end i64)
+                          (flags i64) (max-len i64) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 12) m)
+      ((not (bounds? buf start end flags max-len)) (fail m -1 0))
+      ((fx> (fx- end start) max-len) (fail m -14 (fx+ start max-len)))
+      (t (let* (((m0 !i64-vec) (reset m))
+                (hs (if (fx> (fxand flags 16) 0) (prefix buf start end) start))
+                (seen (if (fx> hs start) 16 0)))
+           (cond ((fx= hs end) (fail m0 -2 hs))
+             ((fx= (u8-vec-ref buf hs) 91)
+              (if (fx> (fxand flags 8) 0) (fail m0 -10 hs)
+                (v6-loop buf hs (fx+ hs 1) end flags 0 0 0 nil t 0 nil 0 seen m0)))
+             (t (dns-loop buf hs hs end flags 0 1 0 t 0 nil -1 nil 0 seen m0)))))))
+  ;; Convenience wrapper: allocates exactly one metadata vector.
+  (def host-validate ((buf &u8-vec) (start i64) (end i64)
+                     (flags i64) (max-len i64)) -> i64
+    (if (and (u64< start 1152921504606846976) (u64< end 1152921504606846976)
+          (u64< flags 64) (u64< (u64- max-len 1) 1152921504606846975))
+      (host-meta-rc (host-validate-into buf start end flags max-len (host-meta-new))) -1))
+  ;; Convenience predicate: allocates exactly one metadata vector.
+  (def host-valid? ((buf &u8-vec) (start i64) (end i64)
+                   (flags i64) (max-len i64)) -> bool
+    (and (u64< start 1152921504606846976) (u64< end 1152921504606846976)
+      (u64< flags 64) (u64< (u64- max-len 1) 1152921504606846975)
+      (fx= (host-validate buf start end flags max-len) 0)))
+  ;; All sizing and copying use this same validated port-presence decision.
+  (def- canonical-len ((m &i64-vec) (d i64)) -> i64
+    (if (and (fx>= d 0) (fx= (host-meta-has-port m) 1)
+          (fx= (host-meta-port m) d))
+      (host-meta-host-len m) (host-meta-canon-len m)))
+  ;; Validate once; metadata retains wire canonical length before port omission.
+  (def- canonical-size ((buf &u8-vec) (s i64) (e i64) (f i64) (max-len i64)
+                        (d i64) (m !i64-vec)) -> i64
+    (let* (((r !i64-vec) (host-validate-into buf s e f max-len m))
+           (rc (host-meta-rc r)))
+      (if (fx= rc 0) (canonical-len r d) rc)))
+  ;; No default: preserve explicit ports, including a permitted empty port.
+  (def host-canonical-size ((buf &u8-vec) (s i64) (e i64)
+                           (f i64) (max-len i64) (m !i64-vec)) -> i64
+    (canonical-size buf s e f max-len -1 m))
+  ;; Explicit default must be 0..65535; only an equal nonempty port is omitted.
+  (def host-canonical-default-port-size ((buf &u8-vec) (s i64) (e i64)
+                                        (f i64) (max-len i64) (d i64) (m !i64-vec)) -> i64
+    (if (u64< d 65536) (canonical-size buf s e f max-len d m) -1))
+  ;; Necessary capacity admission is O(1) and runs before any source scan.
+  ;; When trimming/eliding may shrink the span, require the minimum host byte.
+  (def- room ((buf &u8-vec) (s i64) (e i64) (f i64) (max-len i64)
+              (dlen i64) (wp i64) (d i64)) -> i64
+    (cond ((or (not (bounds? buf s e f max-len))
+               (not (u64<= dlen 1152921504606846975))
+               (not (u64<= wp 1152921504606846975))) -1)
+      ((fx> wp dlen) -1)
+      ((fx> (fx- e s) max-len) -14)
+      ((fx> (if (or (fx>= d 0) (fx> (fxand f 16) 0)) (if (fx= s e) 0 1) (fx- e s))
+             (fx- dlen wp)) -14)
+      (t 0)))
+  ;; Shared admission and exact-fit check use the same size as the emitter.
+  (def- canonical-check ((buf &u8-vec) (s i64) (e i64) (f i64) (max-len i64)
+                         (d i64) (dlen i64) (wp i64) (m !i64-vec)) -> i64
+    (let ((rc (room buf s e f max-len dlen wp d)))
+      (if (fx< rc 0) rc
+        (let ((size (canonical-size buf s e f max-len d m)))
+          (if (and (fx>= size 0) (fx> size (fx- dlen wp))) -14 size)))))
+  ;; Fail closed on bounds/room before validation; preserve all explicit ports.
+  (def host-emit-canonical-check ((buf &u8-vec) (s i64) (e i64)
+                                 (f i64) (max-len i64) (dlen i64) (wp i64)
+                                 (m !i64-vec)) -> i64
+    (if (and (u64< dlen 1152921504606846976) (u64< wp 1152921504606846976))
+      (canonical-check buf s e f max-len -1 dlen wp m) -1))
+  ;; Exact same explicit-default validation and omission as size and emission.
+  (def host-emit-canonical-default-port-check ((buf &u8-vec) (s i64) (e i64)
+                                            (f i64) (max-len i64) (d i64)
+                                            (dlen i64) (wp i64) (m !i64-vec)) -> i64
+    (if (and (u64< d 65536) (u64< dlen 1152921504606846976)
+          (u64< wp 1152921504606846976))
+      (canonical-check buf s e f max-len d dlen wp m) -1))
+  ;; Copy exactly the committed canonical span. Lowercase only host letters,
+  ;; not case-sensitive ZoneID bytes or any byte after the host boundary.
+  (def- emit-loop ((buf &u8-vec) (i i64) (end i64) (he i64)
+                   (zone bool) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (fx= i end) dst
+      (let* ((b (u8-vec-ref buf i)) (z (or zone (fx= b 37)))
+             (v (if (and (fx< i he) (not z) (upper? b)) (fx+ b 32) b)))
+        (emit-loop buf (fx+ i 1) end he z (u8-vec-set dst wp v) (fx+ wp 1)))))
+  ;; Atomic shared emitter: preadmission, validation, exact room, then copying.
+  (def- canonical-into ((buf &u8-vec) (s i64) (e i64) (f i64) (max-len i64)
+                        (d i64) (dst !u8-vec) (wp i64) (m !i64-vec)) -> !u8-vec
+    (if (fx< (room buf s e f max-len (u8-vec-len dst) wp d) 0) dst
+      (let* (((r !i64-vec) (host-validate-into buf s e f max-len m))
+             (hs (host-meta-host-off r)) (size (canonical-len r d)))
+        (if (or (not (fx= (host-meta-rc r) 0))
+              (fx> size (fx- (u8-vec-len dst) wp))) dst
+          (emit-loop buf hs (fx+ hs size) (fx+ hs (host-meta-host-len r)) nil dst wp)))))
+  ;; An explicit default outside 0..65535 leaves destination and scratch intact.
+  (def host-emit-canonical-default-port-into ((buf &u8-vec) (s i64) (e i64)
+                                            (f i64) (max-len i64) (d i64)
+                                            (dst !u8-vec) (wp i64) (m !i64-vec)) -> !u8-vec
+    (if (u64< d 65536) (canonical-into buf s e f max-len d dst wp m) dst))
+  ;; Canonical emission preserves explicit ports, including allowed empty ports.
+  (def host-emit-canonical-into ((buf &u8-vec) (s i64) (e i64)
+                                (f i64) (max-len i64) (dst !u8-vec)
+                                (wp i64) (m !i64-vec)) -> !u8-vec
+    (canonical-into buf s e f max-len -1 dst wp m))
+  ;; Full-span comparison accumulates mismatches without early content exits.
+  (def- equivalent-loop ((a &u8-vec) (ai i64) (b &u8-vec) (bi i64)
+                         (n i64) (zone bool) (diff i64)) -> bool
+    (requires (fx>= n 0)) (decreases n)
+    (if (fx= n 0) (fx= diff 0)
+      (let* ((x (byte-at a ai)) (y (byte-at b bi))
+             (z (or zone (fx= x 37) (fx= y 37)))
+             (xx (if (and (not z) (upper? x)) (fx+ x 32) x))
+             (yy (if (and (not z) (upper? y)) (fx+ y 32) y)))
+        (equivalent-loop a (fx+ ai 1) b (fx+ bi 1) (fx- n 1) z
+          (fxor diff (if (fx= xx yy) 0 1))))))
+  ;; Validated textual host equivalence, explicit port presence and value match.
+  ;; Scratch vectors must be distinct; no allocating wrappers in the hot path.
+  (def host-equivalent? ((a &u8-vec) (as i64) (ae i64)
+                        (b &u8-vec) (bs i64) (be i64) (f i64) (max-len i64)
+                        (am !i64-vec) (bm !i64-vec)) -> bool
+    (let* (((ar !i64-vec) (host-validate-into a as ae f max-len am))
+           ((br !i64-vec) (host-validate-into b bs be f max-len bm)))
+      (and (fx= (host-meta-rc ar) 0) (fx= (host-meta-rc br) 0)
+        (fx= (host-meta-host-kind ar) (host-meta-host-kind br))
+        (fx= (host-meta-host-len ar) (host-meta-host-len br))
+        (fx= (host-meta-has-port ar) (host-meta-has-port br))
+        (fx= (host-meta-port ar) (host-meta-port br))
+        (equivalent-loop a (host-meta-host-off ar) b (host-meta-host-off br)
+          (host-meta-host-len ar) nil 0)))))

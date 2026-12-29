@@ -1,0 +1,539 @@
+;;; Strict Host grammar, injection defenses, exact offsets, scratch reset,
+;;; canonical atomic emission and raw-i64 accessor allocation regression.
+(import host_header_checked :as h)
+
+;; Build byte fixtures outside allocation probes, including non-NUL sentinels.
+(def- copy-string ((s str) (i i64) (v !u8-vec)) -> !u8-vec
+  (if (fx= i (len s)) v (copy-string s (fx+ i 1) (u8-vec-set v i (byte s i)))))
+;; Strings are test setup, not part of the zero-allocation API measurements.
+(def bytes ((s str)) -> !u8-vec (copy-string s 0 (u8-vec-make (len s) 0)))
+;; Fail with a useful fixture name while retaining the exact comparison.
+(def- expect ((name str) (got i64) (want i64)) -> bool
+  (if (fx= got want) t (error (cat name ": got " (str got) " want " (str want)))))
+;; Validate a string with the default generous wire limit.
+(def- rc ((s str) (f i64)) -> i64 (h/host-validate (bytes s) 0 (len s) f 4096))
+;; Check every failure slot and optional tail, not just the status code.
+(def- cleared ((m &i64-vec) (i i64)) -> bool
+  (if (fx= i 12) t
+    (and (fx= (i64-vec-ref m i) (if (or (fx= i 3) (fx= i 7)) -1 0))
+      (cleared m (fx+ i 1)))))
+;; Every error fixture runs at zero and nonzero absolute source offsets.
+(def- error-case ((s str) (f i64) (max-len i64) (want i64) (off i64) (pad i64)) -> bool
+  (let* ((v (bytes (if (fx= pad 0) s (cat "XYZ" s "UV"))))
+         ((m !i64-vec) (h/host-validate-into v pad (fx+ pad (len s)) f max-len (i64-vec-make 14 77))))
+    (and (expect s (h/host-meta-rc m) want)
+      (expect (cat s " offset") (h/host-meta-err-off m) (if (fx= want -1) 0 (fx+ pad off)))
+      (cleared m 2) (fx= (i64-vec-ref m 12) 77) (fx= (i64-vec-ref m 13) 77))))
+;; Pair zero and sentinel-padded source slices for every exact error.
+(def- bad ((s str) (f i64) (max-len i64) (want i64) (off i64)) -> bool
+  (and (error-case s f max-len want off 0) (error-case s f max-len want off 3)))
+;; All fourteen errors, first-error precedence and host-header injection.
+(def- test-errors () -> bool
+  (and (bad "a.com" 64 4096 -1 0) (bad "" 0 4096 -2 0)
+    (bad ":" 0 4096 -2 0) (bad "::[::]:0" 36 4096 -2 0)
+    (bad "good.com\r\nX-Inject: 1" 0 4096 -3 8)
+    (bad "good.com\n" 16 4096 -3 8) (bad "good.com\r" 16 4096 -3 8)
+    (bad "good.com\r\n" 16 4096 -3 8)
+    (bad "evil.com@good.com" 0 4096 -4 8)
+    (bad "a_b.com" 0 4096 -5 1) (bad "a..com" 0 4096 -6 2)
+    (bad "a.com." 0 4096 -7 5) (bad "a.123" 0 4096 -8 2)
+    (bad "127.0.0.01" 0 4096 -9 9) (bad "127.0.0.1" 8 4096 -10 0)
+    (bad "[1::2::3]" 0 4096 -11 6) (bad "[::1%25eth0]" 0 4096 -12 4)
+    (bad "good.com:080" 0 4096 -13 10) (bad "abcdef" 0 3 -14 3)
+    (bad "good.com:80/path" 0 4096 -4 11)
+    (bad "good.com?x" 0 4096 -4 8) (bad "good.com#x" 0 4096 -4 8)
+    (bad "good.com\\evil" 0 4096 -3 8) (bad "good.com x" 0 4096 -3 8)
+    (bad "good.com\t" 0 4096 -3 8) (bad "a%2eb" 0 4096 -5 1)
+    (bad "-a.com" 0 4096 -5 0) (bad "a-.com" 0 4096 -5 1)
+    (bad ".a" 0 4096 -6 0) (bad "a..." 4 4096 -6 2)
+    (bad "127.1" 0 4096 -8 0) (bad "0x7f000001" 0 4096 -8 0)
+    (bad "01.2.3.4" 0 4096 -9 1) (bad "256.2.3.4" 0 4096 -9 2)
+    (bad "1.2.3.4." 4 4096 -9 7) (bad "a.com:" 0 4096 -13 6)
+    (bad "a.com:0" 0 4096 -13 6) (bad "a.com:00" 2 4096 -13 7)
+    (bad "a.com:65536" 0 4096 -13 10) (bad "a.com:abc" 0 4096 -13 6)
+    (bad "a.com:80:90" 0 4096 -13 8) (bad "[]" 0 4096 -11 1)
+    (bad "[::1" 0 4096 -11 4) (bad "[:::1]" 0 4096 -11 3)
+    (bad "[1:2:3:4:5:6:7]" 0 4096 -11 14)
+    (bad "[1:2:3:4:5:6:7:8:9]" 0 4096 -11 17)
+    (bad "[1:2:3:4:5:6:7::8]" 0 4096 -11 17)
+    (bad "[1:2:3:4:5:6:7:8:]" 0 4096 -11 17)
+    (bad "[:1:2:3:4:5:6:7:8]" 0 4096 -11 2)
+    (bad "[::ffff:01.2.3.4]" 0 4096 -11 10)
+    (bad "[::ffff:192.0.2.01]" 0 4096 -11 17)
+    (bad "[::ffff:256.0.2.1]" 0 4096 -11 11)
+    (bad "[v1.example]" 0 4096 -11 1) (bad "[::1]junk" 0 4096 -11 5)
+    (bad "[::1%eth0]" 32 4096 -12 5) (bad "[::1%25]" 32 4096 -12 7)
+    (bad "[::1%25a%20]" 32 4096 -12 8) (bad "a.com x" 16 4096 -3 6)
+    (bad "a_b.com\r" 0 4096 -5 1) (bad "a.com:080\r" 0 4096 -13 7)))
+;; Default policy, all opt-ins and DNS-versus-IP distinction.
+(def- test-valid () -> bool
+  (and (expect "DNS" (rc "EXAMPLE.Com" 0) 0) (fx= (rc "localhost" 0) 0)
+    (fx= (rc "3com.example" 0) 0) (fx= (rc "999.example" 0) 0)
+    (fx= (rc "01.example" 0) 0) (fx= (rc "x.0xg" 0) 0)
+    (fx= (rc "a-b.c-d" 0) 0) (fx= (rc "a.com:1" 0) 0)
+    (fx= (rc "a.com:65535" 0) 0) (fx= (rc "a.com:" 1) 0)
+    (fx= (rc "a.com:0" 2) 0) (fx= (rc "a.com.:80" 4) 0)
+    (fx= (rc " \tEXAMPLE.com:80\t " 16) 0)
+    (fx= (rc "127.0.0.1" 0) 0) (fx= (rc "0.0.0.0" 0) 0)
+    (fx= (rc "255.255.255.255:443" 0) 0)
+    (fx= (rc "[::1]:443" 0) 0) (fx= (rc "[::]" 0) 0)
+    (fx= (rc "[2001:DB8::A]" 0) 0) (fx= (rc "[1:2:3:4:5:6:7:8]" 0) 0)
+    (fx= (rc "[::ffff:192.0.2.1]:80" 0) 0)
+    (fx= (rc "[1:2:3:4:5:6:192.0.2.1]" 0) 0)
+    (fx= (rc "[1:2:3:4:5::192.0.2.1]" 0) 0)
+    (fx= (rc "[FE80::1%25Eth_0-~.]:443" 32) 0)
+    (fx= (rc " \tA.com.:0\t" 22) 0) (fx= (rc "[::1]" 8) -10)
+    (fx= (h/FLAG-NONE) 0) (fx= (h/FLAG-ALLOW-EMPTY-PORT) 1)
+    (fx= (h/FLAG-ALLOW-PORT-ZERO) 2) (fx= (h/FLAG-ALLOW-TRAILING-DOT) 4)
+    (fx= (h/FLAG-FORBID-IP-LITERAL) 8) (fx= (h/FLAG-ALLOW-OWS) 16)
+    (fx= (h/FLAG-ALLOW-IPV6-ZONE) 32) (fx= (h/host-meta-len) 12)))
+;; Generate bounded LDH labels and total-name boundary fixtures.
+(def- repeat ((s str) (n i64) (out str)) -> str
+  (if (fx= n 0) out (repeat s (fx- n 1) (cat out s))))
+;; Exact label and total name limits, raw bytes and configuration extremes.
+(def- test-bounds () -> bool
+  (let* ((l63 (repeat "a" 63 "")) (l64 (cat l63 "a"))
+         (n253 (cat l63 "." l63 "." l63 "." (repeat "a" 61 "")))
+         (v (bytes "XYZexample.comUV")))
+    (and (fx= (rc l63 0) 0) (bad l64 0 4096 -6 63)
+      (fx= (rc n253 0) 0) (fx= (rc (cat n253 ".") 4) 0)
+      (bad (cat n253 "a") 0 4096 -7 253)
+      (bad (cat n253 "a@") 0 4096 -7 253)
+      (fx= (h/host-validate (bytes "a.com") 0 5 0 5) 0)
+      (fx= (h/host-validate v 3 14 0 4096) 0)
+      (fx= (h/host-validate v -1152921504606846976 14 0 4096) -1)
+      (fx= (h/host-validate v 0 1152921504606846975 0 4096) -1)
+      (fx= (h/host-validate v 0 14 1152921504606846975 4096) -1)
+      (fx= (h/host-validate v 0 14 0 0) -1)
+      (fx= (h/host-validate v 0 14 0 -1) -1)
+      (fx= (rc (bytes-byte 0) 0) -3) (fx= (rc (bytes-byte 127) 0) -3)
+      (fx= (rc (bytes-byte 128) 0) -3) (fx= (rc (bytes-byte 255) 0) -3))))
+;; Check all successful projection slots and clear stale results on error.
+(def- test-meta () -> bool
+  (let* (((m !i64-vec) (h/host-validate-into (bytes "XY \tEXAMPLE.Com.:0\tZZ") 2 19 22 4096 (i64-vec-make 14 77)))
+         (ok (and (fx= (h/host-meta-rc m) 0) (fx= (h/host-meta-err-off m) -1)
+               (fx= (h/host-meta-host-kind m) 1) (fx= (h/host-meta-host-off m) 4)
+               (fx= (h/host-meta-host-len m) 12) (fx= (h/host-meta-label-count m) 2)
+               (fx= (h/host-meta-has-port m) 1) (fx= (h/host-meta-port m) 0)
+               (fx= (h/host-meta-has-trailing-dot m) 1) (fx= (h/host-meta-has-upper m) 1)
+               (fx= (h/host-meta-canon-len m) 14) (fx= (h/host-meta-flags-seen m) 22)))
+         ((badm !i64-vec) (h/host-validate-into (bytes "a_b") 0 3 0 4096 m))
+         ((short !i64-vec) (h/host-validate-into (bytes "a") 0 1 0 4096 (i64-vec-make 11 77)))
+         ((ip !i64-vec) (h/host-validate-into (bytes "192.0.2.1:80") 0 12 0 4096 (h/host-meta-new)))
+         ((v6 !i64-vec) (h/host-validate-into (bytes "[::FFFF:192.0.2.1]") 0 18 0 4096 (h/host-meta-new))))
+    (and ok (fx= (h/host-meta-rc badm) -5) (cleared badm 2)
+      (fx= (i64-vec-ref badm 12) 77) (fx= (i64-vec-ref short 0) 77)
+      (fx= (i64-vec-ref short 10) 77) (fx= (h/host-meta-rc short) -1)
+      (fx= (h/host-meta-host-kind ip) 2) (fx= (h/host-meta-label-count ip) 0)
+      (fx= (h/host-meta-port ip) 80) (fx= (h/host-meta-host-kind v6) 3)
+      (fx= (h/host-meta-has-upper v6) 1))))
+;; Compare an output slice while checking both surrounding sentinels.
+(def- output-equal ((v &u8-vec) (s str) (wp i64) (i i64)) -> bool
+  (if (fx= i (u8-vec-len v)) t
+    (and (fx= (u8-vec-ref v i)
+              (if (and (fx>= i wp) (fx< i (fx+ wp (len s)))) (byte s (fx- i wp)) 170))
+      (output-equal v s wp (fx+ i 1)))))
+;; Atomic into, exact-fit/room-1, invalid write pointer and default elision.
+(def- emitted ((s str) (f i64) (d i64) (wp i64) (size i64) (want str)) -> bool
+  (if (output-equal
+        (if (fx= d -1)
+          (h/host-emit-canonical-into (bytes s) 0 (len s) f 4096
+            (u8-vec-make size 170) wp (h/host-meta-new))
+          (h/host-emit-canonical-default-port-into (bytes s) 0 (len s) f 4096 d
+            (u8-vec-make size 170) wp (h/host-meta-new))) want wp 0) t
+    (error (cat "emitted " s " want " want))))
+;; Canonical APIs validate actual source, never trust metadata supplied by callers.
+(def- test-emit () -> bool
+  (and (emitted "EXAMPLE.COM:80" 0 -1 0 14 "example.com:80")
+    (emitted "EXAMPLE.COM:80" 0 -1 2 18 "example.com:80")
+    (emitted "EXAMPLE.COM:80" 0 80 0 14 "example.com")
+    (emitted "EXAMPLE.COM:80" 0 80 0 11 "example.com")
+    (emitted "EXAMPLE.COM:80" 0 80 0 10 "")
+    (emitted "EXAMPLE.COM:443" 0 80 0 15 "example.com:443")
+    (emitted "[2001:DB8::A]:443" 0 443 1 19 "[2001:db8::a]")
+    (emitted "[FE80::A%25Eth0]" 32 -1 0 16 "[fe80::a%25Eth0]")
+    (emitted " \tEXAMPLE.Com.:0\t" 22 -1 1 19 "example.com.:0")
+    (emitted " \tEXAMPLE.Com.:0\t" 22 -1 0 14 "example.com.:0")
+    (emitted " \tEXAMPLE.Com.:0\t" 22 -1 0 13 "")
+    (emitted "a.com:" 1 -1 0 6 "a.com:")
+    (emitted "a.com" 0 -1 -1 10 "") (emitted "a.com" 0 -1 11 10 "")
+    (emitted "a.com" 0 -1 6 10 "") (emitted "a_b" 0 -1 0 10 "")
+    (emitted "a.com" 0 65536 0 10 "")
+    (fx= (h/host-canonical-size (bytes "a.com:80") 0 8 0 4096 (h/host-meta-new)) 8)
+    (fx= (h/host-emit-canonical-check (bytes "a.com") 0 5 0 4096 6 1 (h/host-meta-new)) 5)
+    (fx= (h/host-emit-canonical-check (bytes "a.com") 0 5 0 4096 5 1 (h/host-meta-new)) -14)
+    (fx= (h/host-emit-canonical-check (bytes "a.com") 0 5 0 4096 5 -1 (h/host-meta-new)) -1)
+    (fx= (h/host-emit-canonical-check (bytes "a.com") 0 5 0 4096 5 6 (h/host-meta-new)) -1)
+    (fx= (h/host-canonical-size (bytes "a_b") 0 3 0 4096 (h/host-meta-new)) -5)
+    (fx= (h/host-emit-canonical-check (bytes " A.com ") 0 7 16 4096 5 0 (h/host-meta-new)) 5)
+    (fx= (h/host-emit-canonical-check (bytes " A.com ") 0 7 16 4096 4 0 (h/host-meta-new)) -14)))
+;; Textual case folding with explicit ports, not RFC 5952 address normalization.
+(def- equiv ((a str) (b str) (f i64)) -> bool
+  (h/host-equivalent? (bytes a) 0 (len a) (bytes b) 0 (len b) f 4096 (h/host-meta-new) (h/host-meta-new)))
+;; Mismatch at either end, case-sensitive zones, absent versus empty and ports.
+(def- test-equivalence () -> bool
+  (and (equiv "EXAMPLE.Com:80" "example.com:80" 0)
+    (equiv "[2001:DB8::A]:443" "[2001:db8::a]:443" 0)
+    (equiv " \tA.com \t" "a.COM" 16)
+    (not (equiv "a.com" "b.com" 0)) (not (equiv "a.com" "a.con" 0))
+    (not (equiv "a.com" "a.comm" 0)) (not (equiv "a.comm" "a.com" 0))
+    (equiv "Z.com" "z.com" 0)
+    (not (equiv "a.com:80" "a.com:81" 0)) (not (equiv "a.com:80" "a.com" 0))
+    (not (equiv "a.com:" "a.com" 1)) (not (equiv "a.com." "a.com" 4))
+    (not (equiv "[::1]" "[0::1]" 0)) (not (equiv "a_b" "a_b" 0))
+    (not (equiv "[::1%25Eth0]" "[::1%25eth0]" 32))))
+;; All twelve accessors must sanitize arbitrary raw i64 slots, zero allocation.
+(def- accessors ((m &i64-vec)) -> bool
+  (and (fx= (h/host-meta-rc m) -1) (fx= (h/host-meta-err-off m) -1)
+    (fx= (h/host-meta-host-kind m) -1) (fx= (h/host-meta-host-off m) -1)
+    (fx= (h/host-meta-host-len m) -1) (fx= (h/host-meta-label-count m) -1)
+    (fx= (h/host-meta-has-port m) -1) (fx= (h/host-meta-port m) -1)
+    (fx= (h/host-meta-has-trailing-dot m) -1) (fx= (h/host-meta-has-upper m) -1)
+    (fx= (h/host-meta-canon-len m) -1) (fx= (h/host-meta-flags-seen m) -1)))
+;; Hot probe reuses buffers; neither fixture conversion nor result formatting is timed.
+(def- probe-loop ((n i64) (v &u8-vec) (m !i64-vec) (maxm &i64-vec)
+                  (minm &i64-vec) (bigm &i64-vec) (short &i64-vec)) -> !i64-vec
+  (if (fx= n 0) m
+    (let* (((badm !i64-vec) (h/host-validate-into v -1152921504606846976 14 0 4096 m))
+           (badok (fx= (h/host-meta-rc badm) -1))
+           ((next !i64-vec) (h/host-validate-into v 0 14 0 4096 badm))
+           (ok (and badok (fx= (h/host-meta-rc next) 0)
+                 (accessors maxm) (accessors minm) (accessors bigm) (accessors short))))
+      (if ok
+        (probe-loop (fx- n 1) v next maxm minm bigm short)
+        (error "host allocation probe result")))))
+;; Identical setup for n=0 and n=2000 permits exact ALLOC_BYTES subtraction.
+(def gc-probe ((n i64)) -> i64
+  (let* ((v (bytes "EXAMPLE.COM:80")) (lower (bytes "example.com:80"))
+         ((m !i64-vec) (probe-loop n v (h/host-meta-new)
+           (i64-vec-make 12 9223372036854775807) (i64-vec-make 12 -9223372036854775808)
+           (i64-vec-make 12 1152921504606846976) (i64-vec-make 11 77)))
+         ((sz !i64-vec) (h/host-meta-new)) ((ck !i64-vec) (h/host-meta-new))
+         ((dp !i64-vec) (h/host-meta-new)) ((ds !i64-vec) (h/host-meta-new))
+         ((dk !i64-vec) (h/host-meta-new)) ((am !i64-vec) (h/host-meta-new))
+         ((bm !i64-vec) (h/host-meta-new)) ((dst !u8-vec) (u8-vec-make 14 170))
+         ((dst2 !u8-vec) (u8-vec-make 14 170)))
+    (if (fx= n 0) 0
+      (let* ((size (h/host-canonical-size v 0 14 0 4096 sz))
+             (check (h/host-emit-canonical-check v 0 14 0 4096 14 0 ck))
+             (dsize (h/host-canonical-default-port-size v 0 14 0 4096 80 ds))
+             (dcheck (h/host-emit-canonical-default-port-check v 0 14 0 4096 80 11 0 dk))
+             (eqv (h/host-equivalent? v 0 14 lower 0 14 0 4096 am bm))
+             ((out !u8-vec) (h/host-emit-canonical-into v 0 14 0 4096 dst 0 m))
+             ((out2 !u8-vec) (h/host-emit-canonical-default-port-into v 0 14 0 4096 80 dst2 0 dp)))
+        (if (and (fx= size 14) (fx= check 14) (fx= dsize 11) (fx= dcheck 11) eqv
+              (fx= (u8-vec-ref out 0) 101) (fx= (u8-vec-ref out2 11) 170))
+          (fx+ size (fx- (u8-vec-ref out 0) 101)) -1)))))
+;; Reusable timing kernel; callers check the last metadata after timing.
+(def timed-loop ((v &u8-vec) (n i64) (m !i64-vec)) -> !i64-vec
+  (if (fx= n 0) m
+    (timed-loop v (fx- n 1) (h/host-validate-into v 0 (u8-vec-len v) 0 4096 m))))
+;; Exercise direct tail loops on long OWS and 5000 maximum-length DNS calls.
+;; This runs in the normal compact/no-tail-call Wasm32 matrix, not a scratch gate.
+(def- test-stress () -> bool
+  (let* ((bomb (u8-vec-set (u8-vec-make 1048576 32) 524288 97))
+         ((m !i64-vec) (h/host-validate-into bomb 0 1048576 16 1048576 (h/host-meta-new)))
+         (ok (and (fx= (h/host-meta-rc m) 0) (fx= (h/host-meta-host-off m) 524288)
+               (fx= (h/host-meta-host-len m) 1) (fx= (h/host-meta-canon-len m) 1)))
+         (l63 (repeat "a" 63 ""))
+         (v (bytes (cat l63 "." l63 "." l63 "." (repeat "a" 61 ""))))
+         ((r !i64-vec) (timed-loop v 5000 m)))
+    (and ok (fx= (h/host-meta-rc r) 0) (fx= (h/host-meta-host-len r) 253))))
+
+;; Little-endian fixture integers are bounded and require no imported codec.
+(def- word16 ((v &u8-vec) (p i64)) -> i64
+  (fx+ (u8-vec-ref v p) (fx* 256 (u8-vec-ref v (fx+ p 1)))))
+;; Python oracle records: 25-byte header, wire, canonical and default output.
+;; Header: u16 len, flags, kind, u32 port+1, u16 canonical length/host offset/
+;; host length, labels/port?/dot?/upper?/seen/default case, u16 default length,
+;; exact error magnitude (0 unknown) and u16 relative error offset.
+(def- oracle-loop ((v &u8-vec) (i i64) (count i64) (m !i64-vec)) -> i64
+  (cond ((fx= i (u8-vec-len v)) count)
+    ((fx> (fx+ i 25) (u8-vec-len v)) (error "oracle short header"))
+    (t (let* ((n (word16 v i)) (s (fx+ i 25)) (e (fx+ s n))
+              (f (u8-vec-ref v (fx+ i 2))) (kind (u8-vec-ref v (fx+ i 3)))
+              ((r !i64-vec) (h/host-validate-into v s e f 4096 m))
+              (rc (h/host-meta-rc r))
+              (port (fx- (fx+ (word16 v (fx+ i 4)) (fx* 65536 (word16 v (fx+ i 6)))) 1))
+              (cn (word16 v (fx+ i 8))) (dn (word16 v (fx+ i 20)))
+              (d (oracle-default (u8-vec-ref v (fx+ i 19))))
+              (err (u8-vec-ref v (fx+ i 22)))
+              (rawok (raw-slots r 0))
+              (ok (if (fx= kind 0) (and (fx< rc 0) (cleared r 2)
+                      (if (fx= err 0) (and (fx>= (h/host-meta-err-off r) 0)
+                        (fx<= (h/host-meta-err-off r) e))
+                        (and (fx= rc (fx- 0 err))
+                          (fx= (h/host-meta-err-off r) (if (fx= rc -1) 0
+                            (fx+ s (word16 v (fx+ i 23))))))))
+                    (and (fx= rc 0) (fx= (h/host-meta-err-off r) -1)
+                      (fx= (h/host-meta-host-kind r) kind)
+                      (fx= (h/host-meta-port r) port)
+                      (fx= (h/host-meta-canon-len r) (word16 v (fx+ i 8)))
+                      (fx= (h/host-meta-host-off r) (fx+ s (word16 v (fx+ i 10))))
+                      (fx= (h/host-meta-host-len r) (word16 v (fx+ i 12)))
+                      (fx= (h/host-meta-label-count r) (u8-vec-ref v (fx+ i 14)))
+                      (fx= (h/host-meta-has-port r) (u8-vec-ref v (fx+ i 15)))
+                      (fx= (h/host-meta-has-trailing-dot r) (u8-vec-ref v (fx+ i 16)))
+                      (fx= (h/host-meta-has-upper r) (u8-vec-ref v (fx+ i 17)))
+                      (fx= (h/host-meta-flags-seen r) (u8-vec-ref v (fx+ i 18)))))))
+         (if (and rawok ok (oracle-apis v s e f rc cn d dn))
+           (oracle-loop v (fx+ e (fx+ cn dn)) (fx+ count 1) r)
+           (error (cat "Host oracle mismatch record=" (str count) " kind=" (str kind) " rc=" (str rc))))))))
+;; Explicit defaults include invalid negatives and one above the maximum.
+(def- oracle-default ((id i64)) -> i64
+  (cond ((fx= id 0) -1) ((fx= id 1) 0) ((fx= id 2) 80) ((fx= id 3) 443)
+    ((fx= id 4) 65535) ((fx= id 5) 65536) (t -2)))
+;; Compare every destination byte, including prefix and suffix sentinels.
+(def- oracle-output ((out &u8-vec) (v &u8-vec) (p i64) (n i64) (i i64)) -> bool
+  (if (fx= i (u8-vec-len out)) t
+    (and (fx= (u8-vec-ref out i) (if (and (fx> i 0) (fx<= i n))
+              (u8-vec-ref v (fx+ p (fx- i 1))) 170))
+      (oracle-output out v p n (fx+ i 1)))))
+;; Independent expected canonical bytes drive both emitters and all scalar APIs.
+(def- oracle-apis ((v &u8-vec) (s i64) (e i64) (f i64) (rc i64)
+                   (cn i64) (d i64) (dn i64)) -> bool
+  (let* ((valid (fx= rc 0)) (want (if valid cn rc))
+         (defvalid (and (fx>= d 0) (fx<= d 65535)))
+         (dwant (if defvalid (if valid dn rc) -1))
+         ((out !u8-vec) (h/host-emit-canonical-into v s e f 4096
+                         (u8-vec-make (fx+ (fx- e s) 2) 170) 1 (h/host-meta-new)))
+         ((dout !u8-vec) (h/host-emit-canonical-default-port-into v s e f 4096 d
+                          (u8-vec-make (fx+ (fx- e s) 2) 170) 1 (h/host-meta-new))))
+    (and (fx= (h/host-validate v s e f 4096) rc)
+      (equal (h/host-valid? v s e f 4096) valid)
+      (fx= (h/host-canonical-size v s e f 4096 (h/host-meta-new)) want)
+      (fx= (h/host-emit-canonical-check v s e f 4096 (fx+ (fx- e s) 2) 1 (h/host-meta-new)) want)
+      (fx= (h/host-canonical-default-port-size v s e f 4096 d (h/host-meta-new)) dwant)
+      (fx= (h/host-emit-canonical-default-port-check v s e f 4096 d
+              (fx+ (fx- e s) 2) 1 (h/host-meta-new)) dwant)
+      (oracle-output out v e cn 0) (oracle-output dout v (fx+ e cn) dn 0)
+      (equal (h/host-equivalent? v s e v s e f 4096 (h/host-meta-new) (h/host-meta-new)) valid)
+      (if valid
+        (and (fx= (h/host-emit-canonical-check v s e f 4096 cn 0 (h/host-meta-new)) cn)
+          (fx= (h/host-emit-canonical-check v s e f 4096 (fx- cn 1) 0 (h/host-meta-new)) -14)
+          (oracle-output (h/host-emit-canonical-into v s e f 4096
+            (u8-vec-make (fx- cn 1) 170) 0 (h/host-meta-new)) v e 0 0)
+          (if defvalid
+            (and (fx= (h/host-emit-canonical-default-port-check v s e f 4096 d dn 0 (h/host-meta-new)) dn)
+              (fx= (h/host-emit-canonical-default-port-check v s e f 4096 d (fx- dn 1) 0 (h/host-meta-new)) -14)) t)) t))))
+;; File arguments are data only; the production validator stays pure.
+(def oracle-batch ((data str)) -> i64 (oracle-loop (bytes data) 0 0 (h/host-meta-new)))
+
+;; WHATWG parses the empty hexadecimal suffix as zero, not a DNS label.
+(def- test-numeric () -> bool
+  (and (bad "0x" 0 4096 -8 0) (bad "0X" 0 4096 -8 0)
+    (bad "a.0x" 0 4096 -8 2) (bad "a.0x0" 0 4096 -8 2)
+    (bad "a.0x1" 0 4096 -8 2) (fx= (rc "a.0xgg" 0) 0)
+    (bad "0x7f000001" 0 4096 -8 0) (fx= (rc "127.0.0.1" 0) 0)
+    (bad "a.0X" 0 4096 -8 2) (fx= (rc "0xgg" 0) 0)
+    (bad "0" 0 4096 -8 0) (bad "a.0" 0 4096 -8 2)
+    (bad "a.1." 4 4096 -8 2) (bad "1.2.3.4.5" 0 4096 -8 0)
+    (expect "0xg.com" (rc "0xg.com" 0) 0) (expect "x0" (rc "x0" 0) 0)
+    (expect "0x1.com" (rc "0x1.com" 0) 0)))
+;; Fresh convenience scratch has exactly twelve zeroed slots before validation.
+(def- new-meta-zero? ((m &i64-vec) (i i64)) -> bool
+  (and (fx= (i64-vec-len m) 12)
+    (if (fx= i 12) t (and (fx= (i64-vec-ref m i) 0) (new-meta-zero? m (fx+ i 1))))))
+;; Raw slots must not hide a malformed value behind an accessor's -1 sentinel.
+(def- raw-slots ((m &i64-vec) (i i64)) -> bool
+  (if (fx= i 12) t
+    (and (fx= (i64-vec-ref m i) (read-slot m i)) (raw-slots m (fx+ i 1)))))
+;; One accessor per slot, independent from the production dispatch helper.
+(def- read-slot ((m &i64-vec) (i i64)) -> i64
+  (cond ((fx= i 0) (h/host-meta-rc m)) ((fx= i 1) (h/host-meta-err-off m))
+    ((fx= i 2) (h/host-meta-host-kind m)) ((fx= i 3) (h/host-meta-host-off m))
+    ((fx= i 4) (h/host-meta-host-len m)) ((fx= i 5) (h/host-meta-label-count m))
+    ((fx= i 6) (h/host-meta-has-port m)) ((fx= i 7) (h/host-meta-port m))
+    ((fx= i 8) (h/host-meta-has-trailing-dot m)) ((fx= i 9) (h/host-meta-has-upper m))
+    ((fx= i 10) (h/host-meta-canon-len m)) (t (h/host-meta-flags-seen m))))
+;; Isolate slot identity and both inclusive bounds, plus all raw-i64 extremes.
+(def- slot-case ((i i64) (lo i64) (hi i64)) -> bool
+  (and (fx= (read-slot (i64-vec-set (i64-vec-make 12 99) i lo) i) lo)
+    (fx= (read-slot (i64-vec-set (i64-vec-make 12 99) i hi) i) hi)
+    (fx= (read-slot (i64-vec-set (i64-vec-make 12 99) i (fx- lo 1)) i) -1)
+    (fx= (read-slot (i64-vec-set (i64-vec-make 12 99) i (u64+ hi 1)) i) -1)
+    (fx= (read-slot (i64-vec-make 12 9223372036854775807) i) -1)
+    (fx= (read-slot (i64-vec-make 12 -9223372036854775808) i) -1)
+    (fx= (read-slot (i64-vec-make 12 1152921504606846976) i) -1)
+    (fx= (read-slot (i64-vec-make 11 0) i) -1)))
+;; Every public slot has a distinct range contract, not merely a valid fixture.
+(def- test-slots () -> bool
+  (and (new-meta-zero? (h/host-meta-new) 0) (slot-case 0 -14 0) (slot-case 1 -1 1152921504606846975)
+    (slot-case 2 0 3) (slot-case 3 -1 1152921504606846975)
+    (slot-case 4 0 254) (slot-case 5 0 127) (slot-case 6 0 1)
+    (slot-case 7 -1 65535) (slot-case 8 0 1) (slot-case 9 0 1)
+    (slot-case 10 0 260) (slot-case 11 0 63)))
+;; Independent ASCII membership using string lookup rather than range tests.
+(def- member-byte? ((b i64) (s str)) -> bool
+  (fx>= (string-find s (bytes-byte b) 0) 0))
+;; Each byte appears in host, port, IPv6 and ZoneID positions, with sentinels.
+(def- classes ((b i64)) -> bool
+  (if (fx= b 256) t
+    (let* ((c (bytes-byte b))
+           (letters "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+           (digits "0123456789") (hex "0123456789ABCDEFabcdef")
+           (ldh (or (member-byte? b letters) (member-byte? b digits) (fx= b 45)))
+           (lex (cond ((or (fx<= b 32) (fx>= b 127) (fx= b 92)) -3)
+                  ((member-byte? b "@/?#") -4) (t 0)))
+           (dnswant (cond ((fx< lex 0) lex) ((or ldh (fx= b 46)) 0)
+                      ((fx= b 58) -13) ((member-byte? b "[]") -11) (t -5)))
+           (portwant (cond ((fx< lex 0) lex) ((member-byte? b digits) 0) (t -13)))
+           (v6want (cond ((fx< lex 0) lex) ((member-byte? b hex) 0)
+                     ((fx= b 37) -12) (t -11)))
+           (zonewant (cond ((fx< lex 0) lex) ((fx= b 93) -11)
+                       ((or ldh (member-byte? b "._~")) 0) (t -12))))
+      (and (expect (cat "DNS byte " (str b)) (rc (cat "a" c "a") 0) dnswant)
+        (expect (cat "port byte " (str b)) (rc (cat "a:1" c "1") 0) portwant)
+        (expect (cat "IPv6 byte " (str b)) (rc (cat "[::" c "1]") 0) v6want)
+        (expect (cat "zone byte " (str b)) (rc (cat "[::1%25a" c "a]") 32) zonewant)
+        (classes (fx+ b 1))))))
+;; Non-NUL continuation bytes behind end must never be interpreted as input.
+(def- slice-case ((s str) (tail str) (f i64) (want i64) (off i64)) -> bool
+  (let* ((v (bytes (cat "XY" s tail)))
+         ((m !i64-vec) (h/host-validate-into v 2 (fx+ 2 (len s)) f 4096 (h/host-meta-new))))
+    (and (expect (cat "slice " s tail) (h/host-meta-rc m) want)
+      (fx= (h/host-meta-err-off m) (if (fx= want 0) -1 (fx+ 2 off))))))
+;; EOF in every state, with bytes behind end that could falsely complete it.
+(def- test-slices () -> bool
+  (and (slice-case "a" "@evil" 0 0 0) (slice-case "a:" "80" 0 -13 2)
+    (slice-case "a:" "80" 1 0 0) (slice-case "a:0" "1" 2 0 0)
+    (slice-case "a:65535" "6" 0 0 0) (slice-case "a." "com" 4 0 0)
+    (slice-case "a.0x" "gg" 0 -8 2) (slice-case "[::1" "]" 0 -11 4)
+    (slice-case "[::" "1]" 0 -11 3) (slice-case "[::1%" "25eth0]" 32 -12 4)
+    (slice-case "[::1%2" "5eth0]" 32 -12 4)
+    (slice-case "[::1%25" "eth0]" 32 -11 7)
+    (slice-case "[::ffff:1.2.3." "4]" 0 -11 14)
+    (slice-case "[::1]" ":80" 0 0 0) (slice-case " a " "x" 16 0 0)
+    (slice-case " \t" "a" 16 -2 2) (slice-case " \t" " a" 16 -2 2)))
+;; All raw bounds are admitted before fixnum arithmetic and any input scan.
+(def- bound-value ((v &u8-vec) (raw &i64-vec)) -> bool
+  (and (fx= (h/host-validate v (i64-vec-ref raw 0) 1 0 1) -1)
+    (fx= (h/host-validate v 0 (i64-vec-ref raw 0) 0 1) -1)
+    (fx= (h/host-validate v 0 1 (i64-vec-ref raw 0) 1) -1)
+    (fx= (h/host-validate v 0 1 0 (i64-vec-ref raw 0)) -1)
+    (fx= (h/host-emit-canonical-check v 0 1 0 1 (i64-vec-ref raw 0) 0 (h/host-meta-new)) -1)
+    (fx= (h/host-emit-canonical-check v 0 1 0 1 1 (i64-vec-ref raw 0) (h/host-meta-new)) -1)))
+;; Exact valid config edges and nonzero offsets supplement raw extreme checks.
+(def- test-config () -> bool
+  (let ((v (bytes "a")))
+    (and (bound-value v (i64-vec-make 1 -1))
+      (fx= (h/host-validate v 1 0 0 1) -1) (fx= (h/host-validate v 0 2 0 1) -1)
+      (fx= (h/host-validate v 0 1 63 1) 0) (fx= (h/host-validate v 0 1 64 1) -1)
+      (fx= (h/host-validate v 0 1 0 1152921504606846975) 0)
+      (h/host-valid? v 0 1 0 1152921504606846975)
+      (fx= (h/host-emit-canonical-check v 0 1 0 1 1 0 (h/host-meta-new)) 1)
+      (fx= (h/host-emit-canonical-check v 0 1 0 1 0 0 (h/host-meta-new)) -14)
+      (fx= (h/host-emit-canonical-check v 0 1 0 1 1 1 (h/host-meta-new)) -14))))
+;; Explicit-default sizing/checking/emission agree at exact fit and room minus one.
+(def- default-case ((s str) (f i64) (d i64) (want str)) -> bool
+  (let* ((v (bytes s)) (n (len s)) (size (len want)))
+    (and (fx= (h/host-canonical-default-port-size v 0 n f 4096 d (h/host-meta-new)) size)
+      (fx= (h/host-emit-canonical-default-port-check v 0 n f 4096 d (fx+ size 2) 2 (h/host-meta-new)) size)
+      (fx= (h/host-emit-canonical-default-port-check v 0 n f 4096 d (fx+ size 1) 2 (h/host-meta-new)) -14)
+      (emitted s f d 2 (fx+ size 2) want) (emitted s f d 2 (fx+ size 1) ""))))
+;; Invalid explicit defaults never touch destination, even on otherwise valid input.
+(def- default-bad ((raw &i64-vec)) -> bool
+  (let ((v (bytes "A:80")))
+    (and (fx= (h/host-canonical-default-port-size v 0 4 0 4096 (i64-vec-ref raw 0) (h/host-meta-new)) -1)
+      (fx= (h/host-emit-canonical-default-port-check v 0 4 0 4096 (i64-vec-ref raw 0) 4 0 (h/host-meta-new)) -1)
+      (output-equal (h/host-emit-canonical-default-port-into v 0 4 0 4096 (i64-vec-ref raw 0)
+        (u8-vec-make 4 170) 0 (h/host-meta-new)) "" 0 0))))
+;; Empty and absent ports are not numeric zero; matching zero requires opt-in.
+(def- test-defaults () -> bool
+  (and (default-case "EXAMPLE.COM:80" 0 80 "example.com")
+    (default-case "EXAMPLE.COM:80" 0 443 "example.com:80")
+    (default-case "A:0" 2 0 "a") (default-case "A:0" 2 1 "a:0")
+    (default-case "A:65535" 0 65535 "a") (default-case "A:65535" 0 0 "a:65535")
+    (default-case " A:80\t" 16 80 "a") (default-case "A:" 1 0 "a:")
+    (default-case "A" 0 80 "a") (default-case "[::FFFF:1.2.3.4]:80" 0 80 "[::ffff:1.2.3.4]")
+    (default-bad (i64-vec-make 1 -1)) (default-bad (i64-vec-make 1 -2))
+    (default-bad (i64-vec-make 1 65536))))
+;; Necessary room refusal precedes source validation; logical lengths need no allocation.
+(def- test-room-edges () -> bool
+  (let ((v (bytes "a_b")) (a (bytes "a")))
+    (and (fx= (h/host-emit-canonical-check v 0 3 0 4096 1 0 (h/host-meta-new)) -14)
+      (fx= (h/host-emit-canonical-check a 0 1 0 4096 1152921504606846975 0 (h/host-meta-new)) 1)
+      (fx= (h/host-emit-canonical-check a 0 1 0 4096 1152921504606846975 1152921504606846975 (h/host-meta-new)) -14)
+      (fx= (h/host-emit-canonical-default-port-check a 0 1 0 4096 80 1152921504606846975 0 (h/host-meta-new)) 1)
+      (fx= (h/host-emit-canonical-default-port-check a 0 1 0 4096 80 1152921504606846975 1152921504606846975 (h/host-meta-new)) -14)
+      (fx= (h/host-emit-canonical-default-port-check (bytes "") 0 0 0 4096 80 0 0 (h/host-meta-new)) -2)
+      (fx= (h/host-emit-canonical-check v 0 3 0 2 10 0 (h/host-meta-new)) -14)
+      (fx= (h/host-canonical-size a 0 1 0 4096 (i64-vec-make 11 77)) -1)
+      (fx= (h/host-emit-canonical-check a 0 1 0 4096 1 0 (i64-vec-make 11 77)) -1))))
+;; Boundary IPv6 groups, embedded quad, labels, ports and zone length.
+(def- test-grammar-edges () -> bool
+  (and (fx= (rc "[FFFF:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF]" 0) 0)
+    (bad "[FFFFF::]" 0 4096 -11 5) (bad "[1:2:3:4:5:6:7:8::]" 0 4096 -11 17)
+    (bad "[1:2:3:4:5:6:7:8:1.2.3.4]" 0 4096 -11 17)
+    (fx= (rc "[::ffff:255.255.255.255]" 0) 0)
+    (bad "[::ffff:1.2.3.256]" 0 4096 -11 16)
+    (bad "[::ffff:1..3.4]" 0 4096 -11 10)
+    (bad "[::ffff:1.2.3.4.5]" 0 4096 -11 15)
+    (bad "[::ffff:1.2.3.4:5]" 0 4096 -11 15)
+    (bad "[::ffff:1.2.3.]" 0 4096 -11 14)
+    (bad "[::ffff:1.2.3.000]" 0 4096 -11 15)
+    (bad "[1:2:3:4:5:6::1.2.3.4]" 0 4096 -11 21)
+    (bad "[::1%35a]" 32 4096 -12 5) (bad "[::1%24a]" 32 4096 -12 6)
+    (fx= (rc (cat "[::1%25" (repeat "a" 63 "") "]") 32) 0)
+    (bad (cat "[::1%25" (repeat "a" 64 "") "]") 32 4096 -12 70)
+    (bad "[::1%25a" 32 4096 -11 8) (bad "a-" 0 4096 -5 1)
+    (bad "a.." 4 4096 -6 2) (fx= (rc "a-1.b" 0) 0)
+    (fx= (rc "9.9.9.9:9" 0) 0) (fx= (rc "a:9999" 0) 0)
+    (fx= (rc "a:" 17) 0) (fx= (rc "a: \t" 17) 0)
+    (bad "a:0\t" 16 4096 -13 2) (bad "a: \tx" 17 4096 -3 4)
+    (bad "a\t x" 16 4096 -3 3) (bad "a  x" 0 4096 -3 1)
+    (bad "[::1] " 0 4096 -3 5) (bad "a: " 0 4096 -3 2)
+    (bad "a:0 " 0 4096 -3 3) (bad "0 " 0 4096 -3 1)
+    (bad "a. " 0 4096 -3 2) (bad "a- " 0 4096 -3 2)
+    (bad "[::.1.2.3]" 0 4096 -11 3)
+    (bad "[1:2:3:4:5:6:7:1.2.3.4]" 0 4096 -11 16)
+    (fx= (rc "[1:2:3:4:5:6:7::]" 0) 0)))
+
+;; Each feature must remain refused with every unrelated single policy bit.
+;; IPv6's forbid-IP bit intentionally takes precedence over its zone policy.
+(def- wrong-flags ((flags (list i64))) -> bool
+  (if (null flags) t
+    (let ((f (car flags)))
+      (and (if (fx= f 4) t (bad "a.com." f 4096 -7 5))
+        (if (fx= f 32) t (bad "[::1%25a]" f 4096 (if (fx= f 8) -10 -12) (if (fx= f 8) 0 4)))
+        (if (fx= f 16) t
+          (and (bad " a.com" f 4096 -3 0) (bad "a.com " f 4096 -3 5)
+            (bad "a.com:80 " f 4096 -3 8) (bad "a.com: " f 4096 -3 6)
+            (bad "a.com:0 " f 4096 -3 7)
+            (bad "[::1] " f 4096 (if (fx= f 8) -10 -3) (if (fx= f 8) 0 5))))
+        (if (fx= f 2) t (bad "a.com:0" f 4096 -13 6))
+        (if (fx= f 1) t (bad "a.com:" f 4096 -13 6))
+        (wrong-flags (cdr flags))))))
+;; Verify actually used flags independently, including preservation across zones.
+(def- seen-case ((s str) (f i64) (want i64)) -> bool
+  (let (((m !i64-vec) (h/host-validate-into (bytes s) 0 (len s) f 4096 (h/host-meta-new))))
+    (and (expect s (h/host-meta-rc m) 0)
+      (expect (cat s " flags-seen") (h/host-meta-flags-seen m) want))))
+;; Prefix, suffix and zone transitions must not drop previously recorded flags.
+(def- test-policy () -> bool
+  (and (wrong-flags (list 0 1 2 4 8 16 32))
+    (seen-case " a.com" 16 16) (seen-case "a.com " 16 16)
+    (seen-case " a.com " 16 16) (seen-case "a.com" 63 0)
+    (seen-case " [::1%25a]" 48 48) (seen-case "[::1%25a] " 48 48)
+    (seen-case " [::1%25a] " 48 48) (seen-case "[::1%25a]" 48 32)
+    (emitted "Z.com" 0 -1 0 5 "z.com")
+    (bad "[::1%@25a]" 32 4096 -12 5)))
+
+;; Run all pure assertions on every supported target/mode.
+(def main () -> str
+  (cond ((not (test-policy)) (error "host independent policy flags"))
+    ((not (test-numeric)) (error "host numeric"))
+    ((not (test-slots)) (error "host slot ranges"))
+    ((not (classes 0)) (error "host byte classes"))
+    ((not (test-slices)) (error "host slice sentinels"))
+    ((not (test-config)) (error "host raw config"))
+    ((not (test-defaults)) (error "host default API consistency"))
+    ((not (test-grammar-edges)) (error "host grammar edges"))
+    ((not (test-room-edges)) (error "host room admission edges"))
+    ((not (test-errors)) (error "host errors"))
+    ((not (test-valid)) (error "host valid")) ((not (test-bounds)) (error "host bounds"))
+    ((not (test-meta)) (error "host meta")) ((not (test-emit)) (error "host emit"))
+    ((not (test-equivalence)) (error "host equivalence"))
+    ((not (fx= (gc-probe 1) 14)) (error "host probe"))
+    ((not (test-stress)) (error "host compact tail stress"))
+    (t "HOST_HEADER_CHECKED_OK ALL_TESTS_PASSED")))
