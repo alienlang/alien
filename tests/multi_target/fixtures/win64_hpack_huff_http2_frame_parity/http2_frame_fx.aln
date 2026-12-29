@@ -1,0 +1,203 @@
+;;; Parity fixture for http.http2_frame (lib/http/http2_frame.aln).
+;;; Prints distinct LABEL=VALUE rows with exact hex and isolated limits.
+(import http.http2_frame :as fr)
+(import result :as res)
+
+(def- hex-dig ((n i64)) -> i64
+  (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+(def- hex2 ((b i64) (sb !strbuf)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! sb (hex-dig (fxshr b 4))) (hex-dig (fxand b 15))))
+
+(def- hex-loop ((x str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (hex-loop x (fx+ i 1) n (hex2 (byte x i) sb))))
+
+(def- hex-of ((x str)) -> str
+  (hex-loop x 0 (len x) (strbuf-new (fx+ (fx* 2 (len x)) 4))))
+
+(def- emit ((l str) (v str)) -> i64 !io
+  (progn (print (cat l "=" v)) 0))
+
+(def- b2s ((b bool)) -> str
+  (if b "1" "0"))
+
+(def- const-row () -> str
+  (cat (hex-of (fr/h2-preface)) "|"
+       (str (fr/h2-default-max-frame-size)) "," (str (fr/h2-max-frame-size-limit)) "," (str (fr/h2-max-window)) "|"
+       (hex-of (fr/h2-err-name 0)) "," (hex-of (fr/h2-err-name 1)) "," (hex-of (fr/h2-err-name 6)) ","
+       (hex-of (fr/h2-err-name 13)) "," (hex-of (fr/h2-err-name 99)) "|"
+       (str (fr/h2-setting-header-table-size)) "," (str (fr/h2-setting-enable-push)) "," (str (fr/h2-setting-max-frame-size)) ","
+       (str (fr/h2-setting-enable-connect-protocol)) "," (str (fr/h2-setting-no-rfc7540-priorities)) "|"
+       (str (fr/grpc-default-max-message))))
+
+(def- enc-row () -> str
+  (cat (hex-of (fr/h2-encode-data 7 "Zq9*aK7" t)) "|"
+       (hex-of (fr/h2-encode-data-padded 7 "m3" t 3)) "|"
+       (hex-of (fr/h2-encode-headers 7 "blk7" t t -1 16 nil)) "|"
+       (hex-of (fr/h2-encode-headers 11 "blk11" nil nil 3 85 t)) "|"
+       (hex-of (fr/h2-encode-priority 7 3 85 t)) "|"
+       (hex-of (fr/h2-encode-rst-stream 7 8)) "|"
+       (hex-of (fr/h2-encode-settings (list (cons 1 4096) (cons 4 65535) (cons 5 16384)))) "|"
+       (hex-of (fr/h2-encode-settings-ack)) "|"
+       (hex-of (fr/h2-encode-push-promise 7 11 "pr7" t)) "|"
+       (hex-of (fr/h2-encode-ping "12345678" t)) "|"
+       (hex-of (fr/h2-encode-goaway 11 1 "dbg7")) "|"
+       (hex-of (fr/h2-encode-window-update 7 1000)) "|"
+       (hex-of (fr/h2-encode-window-update 0 65536)) "|"
+       (hex-of (fr/h2-encode-continuation 7 "cont7" nil)) "|"
+       (hex-of (fr/h2-frame-encode (fr/FData 7 t "Zq9*aK7" 7))) "|"
+       (hex-of (fr/h2-frame-encode (fr/FPing t "87654321"))) "|"
+       (hex-of (fr/h2-frame-header 9 1 5 7))))
+
+(def- show-settings ((ps (list (pair i64 i64)))) -> str
+  (if (null ps) ""
+    (cat (str (car (car ps))) ":" (str (cdr (car ps)))
+         (if (null (cdr ps)) "" (cat "," (show-settings (cdr ps)))))))
+
+(def- show-frame ((f fr/H2Frame)) -> str
+  (match f
+    ((fr/FData s es d flow) (cat "DATA:" (str s) ":" (b2s es) ":" (hex-of d) ":" (str flow)))
+    ((fr/FHeaders s es eh block dep weight excl)
+     (cat "HDR:" (str s) ":" (b2s es) ":" (b2s eh) ":" (hex-of block) ":" (str dep) ":" (str weight) ":" (b2s excl)))
+    ((fr/FPriority s dep weight excl) (cat "PRIO:" (str s) ":" (str dep) ":" (str weight) ":" (b2s excl)))
+    ((fr/FRstStream s code) (cat "RST:" (str s) ":" (str code)))
+    ((fr/FSettings ack params) (cat "SET:" (b2s ack) ":" (show-settings params)))
+    ((fr/FPushPromise s eh prom block) (cat "PUSH:" (str s) ":" (b2s eh) ":" (str prom) ":" (hex-of block)))
+    ((fr/FPing ack data) (cat "PING:" (b2s ack) ":" (hex-of data)))
+    ((fr/FGoaway last code debug) (cat "AWAY:" (str last) ":" (str code) ":" (hex-of debug)))
+    ((fr/FWindowUpdate s inc) (cat "WIN:" (str s) ":" (str inc)))
+    ((fr/FContinuation s eh block) (cat "CONT:" (str s) ":" (b2s eh) ":" (hex-of block)))
+    ((fr/FUnknown ty fl s payload) (cat "UNK:" (str ty) ":" (str fl) ":" (str s) ":" (hex-of payload)))))
+
+(def- show-parse ((p fr/H2Parse)) -> str
+  (match p
+    ((fr/H2NeedMore n) (cat "NEED:" (str n)))
+    ((fr/H2ConnErr code msg) (cat "CERR:" (str code) ":" (hex-of msg)))
+    ((fr/H2StreamErr s code msg next) (cat "SERR:" (str s) ":" (str code) ":" (hex-of msg) ":" (str next)))
+    ((fr/H2Got f next) (cat "GOT:" (str (fr/h2-frame-type f)) ":" (str (fr/h2-frame-stream f)) ":" (str next) ":" (show-frame f)))))
+
+(def- show-parse-span ((buf str) (off i64) (mfs i64)) -> str
+  (bind ((tag i64) (sid i64) (ps i64) (pl i64) (aux i64) (next i64)) (fr/h2-frame-parse-span buf off mfs)
+    (cat (str tag) ":" (str sid) ":" (str ps) ":" (str pl) ":" (str aux) ":" (str next))))
+
+(def- show-strict-span ((buf str) (off i64) (mfs i64) (expect i64) (known bool)) -> str
+  (show-parse (fr/h2-frame-parse-strict buf off mfs expect known)))
+
+(def- parse-row () -> str
+  (let* ((w1 (fr/h2-encode-data 7 "Zq9*aK7" t))
+         (w2 (fr/h2-encode-ping "87654321" nil))
+         (w3 (fr/h2-encode-settings (list (cons 1 4096) (cons 4 65535))))
+         (w4 (fr/h2-encode-window-update 7 1000)))
+    (cat (show-parse (fr/h2-frame-parse w1 0 16384)) "|"
+         (show-parse (fr/h2-frame-parse w2 0 16384)) "|"
+         (show-parse (fr/h2-frame-parse w3 0 16384)) "|"
+         (show-parse (fr/h2-frame-parse w4 0 16384)) "|"
+         (show-parse-span w1 0 16384) "|" (show-parse-span w2 0 16384) "|"
+         (show-strict-span w1 0 16384 0 nil) "|"
+         (show-parse (fr/h2-frame-parse (sub w1 0 12) 0 16384)) "|"
+         (show-parse (fr/h2-frame-parse w1 0 5)) "|"
+         (hex-of (fr/h2-frame-header 16385 0 0 7)) "|"
+         (str (fr/h2-prefetch-span w1 0 (len w1))) "," (str (fr/h2-prefetch-span w1 2 10)))))
+
+(def- raw-frame ((n i64) (ty i64) (fl i64) (sid i64) (payload str)) -> str
+  (cat (fr/h2-frame-header n ty fl sid) payload))
+
+(def- limit-row () -> str
+  (let* ((d9 "Zq9*aK7m3"))
+    (cat
+      (show-parse (fr/h2-frame-parse (fr/h2-encode-data 7 d9 t) 0 9)) "|"
+      (show-parse (fr/h2-frame-parse (fr/h2-encode-data 7 d9 t) 0 8)) "|"
+      (show-parse (fr/h2-frame-parse (fr/h2-encode-ping "12345678" nil) 0 16384)) "|"
+      (show-parse (fr/h2-frame-parse (raw-frame 7 6 0 0 "1234567") 0 16384)) "|"
+      (show-parse (fr/h2-frame-parse (fr/h2-encode-rst-stream 7 8) 0 16384)) "|"
+      (show-parse (fr/h2-frame-parse (raw-frame 5 3 0 7 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 8) (bytes-byte 9))) 0 16384)) "|"
+      (show-parse (fr/h2-frame-parse (fr/h2-encode-priority 7 3 85 nil) 0 16384)) "|"
+      (show-parse (fr/h2-frame-parse (raw-frame 4 2 0 7 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 3))) 0 16384)) "|"
+      (show-parse (fr/h2-frame-parse (fr/h2-encode-settings (list (cons 1 4096))) 0 16384)) "|"
+      (show-parse (fr/h2-frame-parse (raw-frame 5 4 0 0 "12345") 0 16384)) "|"
+      (show-parse (fr/h2-frame-parse (fr/h2-encode-settings-ack) 0 16384)) "|"
+      (show-parse (fr/h2-frame-parse (raw-frame 6 4 1 0 (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 16) (bytes-byte 0))) 0 16384)))))
+
+(def- limit2-row () -> str
+  (cat
+    (show-parse (fr/h2-frame-parse (fr/h2-encode-goaway 11 1 "dbg7") 0 16384)) "|"
+    (show-parse (fr/h2-frame-parse (raw-frame 7 7 0 0 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 11) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1))) 0 16384)) "|"
+    (show-parse (fr/h2-frame-parse (fr/h2-encode-window-update 7 1) 0 16384)) "|"
+    (show-parse (fr/h2-frame-parse (raw-frame 4 8 0 7 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))) 0 16384)) "|"
+    (show-parse (fr/h2-frame-parse (fr/h2-encode-data 7 "Zq9*aK7" t) 0 16384)) "|"
+    (show-parse (fr/h2-frame-parse (raw-frame 3 0 0 0 "abc") 0 16384)) "|"
+    (show-parse (fr/h2-frame-parse (fr/h2-encode-settings (list (cons 2 1))) 0 16384)) "|"
+    (show-parse (fr/h2-frame-parse (fr/h2-encode-settings (list (cons 2 2))) 0 16384)) "|"
+    (show-parse (fr/h2-frame-parse (fr/h2-encode-settings (list (cons 5 16384))) 0 16384)) "|"
+    (show-parse (fr/h2-frame-parse (fr/h2-encode-settings (list (cons 5 16383))) 0 16384)) "|"
+    (show-parse (fr/h2-frame-parse (fr/h2-encode-data-padded 7 "ab" t 1) 0 16384)) "|"
+    (show-parse (fr/h2-frame-parse (raw-frame 3 0 8 7 (cat (bytes-byte 3) (bytes-byte 97) (bytes-byte 98))) 0 16384))))
+
+(def- show-grpc ((g fr/GrpcDecode)) -> str
+  (match g
+    ((fr/GrpcNeedMore n) (cat "GNEED:" (str n)))
+    ((fr/GrpcErr msg) (cat "GERR:" (hex-of msg)))
+    ((fr/GrpcGot msg next) (cat "GGOT:" (b2s (fr/grpcmessage-compressed msg)) ":" (hex-of (fr/grpcmessage-data msg)) ":" (str next)))))
+
+(def- grpc-row () -> str
+  (let* ((p1 "Zq9*aK7")
+         (p2 (cat (bytes-byte 1) (bytes-byte 171) (bytes-byte 205)))
+         (e1 (fr/grpc-frame-encode p1 nil))
+         (e2 (fr/grpc-frame-encode p2 nil))
+         (both (cat e1 e2))
+         (trunc (sub e1 0 6))
+         (badflag (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 3) "ab7"))
+         (gz (fr/grpc-frame-encode-compressed p1 "gzip")))
+    (cat (hex-of e1) "|" (hex-of e2) "|"
+         (show-grpc (fr/grpc-frame-decode e1 0 100 "identity")) "|"
+         (show-grpc (fr/grpc-frame-decode e1 0 7 "identity")) "|"
+         (show-grpc (fr/grpc-frame-decode e1 0 6 "identity")) "|"
+         (show-grpc (fr/grpc-frame-decode trunc 0 100 "identity")) "|"
+         (show-grpc (fr/grpc-frame-decode badflag 0 100 "identity")) "|"
+         (match (fr/grpc-frame-decode-all both 100 "identity")
+           ((res/Ok msgs) (cat "ALL:" (str (len msgs)) ":" (hex-of (fr/grpcmessage-data (car msgs))) ":" (hex-of (fr/grpcmessage-data (car (cdr msgs))))))
+           ((res/Err e) (cat "ALLERR:" (hex-of e)))) "|"
+         (show-grpc (fr/grpc-frame-decode gz 0 100 "gzip")) "|"
+         (hex-of (fr/grpc-frame-encode-compressed p1 "identity")))))
+
+(def- stream-row () -> str
+  (let* ((w (fr/h2-encode-settings (list (cons 1 4096) (cons 5 16384))))
+         (wl (fr/h2-encode-data 7 "Zq9*aK7" t))
+         (stream (cat w wl)))
+    (cat
+      (match (fr/h2-stream-validate-strict stream 0 (len stream) 16384 8 nil nil)
+        ((res/Ok v) (cat "OK:" (str v)))
+        ((res/Err e) (cat "ERR:" (str e)))) "|"
+      (match (fr/h2-stream-validate-strict stream 0 (len stream) 16384 1 nil nil)
+        ((res/Ok v) (cat "OK:" (str v)))
+        ((res/Err e) (cat "ERR:" (str e)))) "|"
+      (match (fr/h2-stream-validate-strict (cat (fr/h2-preface) stream) 0 (fx+ 24 (len stream)) 16384 8 t nil)
+        ((res/Ok v) (cat "OK:" (str v)))
+        ((res/Err e) (cat "ERR:" (str e)))) "|"
+      (match (fr/h2-stream-validate-strict (cat (fr/h2-preface) stream) 0 (fx+ 24 (len stream)) 16384 8 nil nil)
+        ((res/Ok v) (cat "OK:" (str v)))
+        ((res/Err e) (cat "ERR:" (str e)))))))
+
+(def- goaway-row () -> str
+  (show-parse (fr/h2-frame-parse (fr/h2-encode-goaway 11 1 "") 0 16384)))
+
+(def- grpc-flag-row () -> str
+  (let* ((p1 "Zq9*aK7")
+         (gz (fr/grpc-frame-encode-compressed p1 "gzip"))
+         (gz2 (cat (bytes-byte 2) (sub gz 1 (len gz)))))
+    (show-grpc (fr/grpc-frame-decode gz2 0 100 "gzip"))))
+
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit "f.const" (const-row))
+    (emit "f.enc" (enc-row))
+    (emit "f.parse" (parse-row))
+    (emit "f.limit" (limit-row))
+    (emit "f.limit2" (limit2-row))
+    (emit "f.grpc" (grpc-row))
+    (emit "f.stream" (stream-row))
+    (emit "f.goaway" (goaway-row))
+    (emit "f.grpcflag" (grpc-flag-row))
+    (print "complete")
+    0))
