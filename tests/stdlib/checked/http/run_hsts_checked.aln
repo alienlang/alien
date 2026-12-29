@@ -1,0 +1,399 @@
+#!/usr/bin/env alien-run
+;;; Thin execution adapters for the pure HSTS suite: exact zero-GC with a planted
+;;; positive control, independent live Python RFC oracle, scratch-lib semantic
+;;; mutants, timing and real full-API caller images. No production logic mirrored.
+(import sh :as sh)
+(import str :as s)
+
+;; Run a bounded command and fail closed on a nonzero exit, preserving diagnostics.
+(def- exec ((argv (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-timeout 120 nil argv "")))
+    (if (fx= (at r 0) 0) (cat (at r 1) (at r 2))
+      (error (cat "HSTS_GATE command failed: " (str argv) "\n" (at r 1) (at r 2))))))
+;; Require a semantic marker, never count a crash or compile error as a pass.
+(def- require-text ((out str) (marker str)) -> i64
+  (if (s/contains out marker) 0 (error (cat "HSTS_GATE missing " marker "\n" out))))
+;; Parse one unsigned decimal field from the GC/runtime output.
+(def- figure ((out str) (key str)) -> i64
+  (let ((p (string-find out key 0)))
+    (if (fx< p 0) -1 (let ((start (fx+ p (len key)))) (number-loop out start 0)))))
+;; Bounded decimal output scanner, no general-purpose parser dependency.
+(def- number-loop ((out str) (p i64) (n i64)) -> i64
+  (if (and (fx< p (len out)) (fx>= (byte out p) 48) (fx<= (byte out p) 57))
+    (number-loop out (fx+ p 1) (fx+ (fx* n 10) (fx- (byte out p) 48))) n))
+;; Compiler argv always requests strict zero caps and fail-on-opt-fallback.
+(def- build ((alien str) (opt str) (src str) (bin str) (extra (list str))) -> i64 (!io !exec)
+  (progn (exec (append (append (list alien opt "--strict-types" "--caps" "none")
+                               (if (equal opt "-O2") (list "--fail-on-opt-fallback") nil))
+                       (append extra (list "--lib-dir" "lib" "--file" src "--bin" bin)))) 0))
+;; Same setup at n=0/n=100, with a planted allocation positive control.
+(def- alloc-mode ((alien str) (tmp str) (opt str)) -> i64 (!io !exec)
+  (let* ((src "tests/stdlib/checked/http/hsts_checked_test.aln")
+         (bin (sh/path-join tmp (cat "alloc" opt))) (_ (build alien opt src bin nil))
+         (r0 (exec (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" "(0)")))
+         (r1 (exec (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" "(100)")))
+         (p0 (exec (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-planted" "--args" "(0)")))
+         (p1 (exec (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-planted" "--args" "(100)")))
+         (a0 (figure r0 "ALLOC_BYTES=")) (a1 (figure r1 "ALLOC_BYTES="))
+         (b0 (figure p0 "ALLOC_BYTES=")) (b1 (figure p1 "ALLOC_BYTES=")))
+    (if (and (s/starts-with r0 "0\n") (s/starts-with r1 "0\n") (fx> a0 0) (fx= a0 a1)
+             (fx>= b0 0) (fx> b1 b0))
+      (progn (print (cat "HSTS_ALLOC " opt " BASE=" (str a0) " DELTA=0 PLANTED=" (str (fx- b1 b0)))) 0)
+      (error (cat "HSTS_GATE allocation " opt "\n" r0 r1 p0 p1)))))
+
+;; Independent Python reference uses regex token/OWS matching and local grammar,
+;; recording all metadata, every iterator result (including errors), and writers.
+;; Complete reference parser; errors retain relative offsets for batch relocation.
+(def- python-parser () -> str
+  (cat
+    "Q=chr(34); B=chr(92); TAB=chr(9); OWS=' '+TAB\n"
+    "tok=re.compile('[!#$%&'+chr(39)+'*+.^_`|~0-9A-Za-z-]+')\n"
+    "kinds={'max-age':1,'includesubdomains':2,'preload':4}\n"
+    "def ws(s,p): return p+len(s[p:])-len(s[p:].lstrip(OWS))\n"
+    "def head(s,p):\n"
+    " p=ws(s,p); m=tok.match(s,p); e=m.end() if m else p\n"
+    " name=s[p:e].lower(); return p,e,name,kinds.get(name,0)\n"
+    "def err(code,p): return [-code,p]+[-1]*6,0\n"
+    "def local(s,f,p):\n"
+    " ns,ne,name,k=head(s,p); n=len(s)\n"
+    " if ns==n: return [0,n]+[-1]*6,0\n"
+    " if ns==ne: return err(4 if s[ns]==';' else 5,ns)\n"
+    " if not k and not f&1: return err(6,ns)\n"
+    " vp=ws(s,ne); has=vp<n and s[vp]=='='; vs=ws(s,vp+1) if has else vp\n"
+    " q=has and vs<n and s[vs]==Q; age=0\n"
+    " if k in (2,4) and has: return err(11,vp)\n"
+    " if k==1 and not has: return err(9,vp)\n"
+    " if k==1:\n"
+    "  ds=vs+int(q); de=ds\n"
+    "  while de<n and s[de] not in (Q if q else OWS+';'): de+=1\n"
+    "  if de==ds: return err(9,ds)\n"
+    "  for i in range(ds,de):\n"
+    "   if s[i] not in '0123456789': return err(9,i)\n"
+    "   age=age*10+int(s[i])\n"
+    "   if age>999999999999: return err(10,i)\n"
+    "  if q and (de==n or s[de]!=Q): return err(9,de)\n"
+    "  ve=de+int(q)\n"
+    " elif has:\n"
+    "  if vs==n: return err(9,vs)\n"
+    "  if q:\n"
+    "   ve=vs+1; escaped=False\n"
+    "   while ve<n:\n"
+    "    c=s[ve]\n"
+    "    if not escaped and c==Q: ve+=1; break\n"
+    "    if c!=TAB and (ord(c)<32 or ord(c)==127): return err(9,ve)\n"
+    "    escaped=not escaped and c==B; ve+=1\n"
+    "   else: return err(9,n)\n"
+    "  else:\n"
+    "   m=tok.match(s,vs)\n"
+    "   if not m: return err(9,vs)\n"
+    "   ve=m.end()\n"
+    " else: ve=vp\n"
+    " after=ws(s,ve)\n"
+    " if after<n and s[after]!=';': return err(5,after)\n"
+    " if after<n and ws(s,after+1)==n and not f&2: return err(4,after)\n"
+    " return [1,after+1 if after<n else n,ns,ne,vs if has else -1,ve if has else -1,k,int(q)],age\n"
+    "def failure(code,p): return [-code,p]+[-1]*9+[code],''\n"
+    "def oracle(s,f):\n"
+    " p=0; seen=set(); age=0; mask=0; ext=0; quoted=0; count=0; n=len(s)\n"
+    " while ws(s,p)<n:\n"
+    "  ns,ne,name,k=head(s,p)\n"
+    "  if count>=30: return failure(3,ns)\n"
+    "  if ns==ne: return failure(4 if s[ns]==';' else 5,ns)\n"
+    "  if not k and not f&1: return failure(6,ns)\n"
+    "  if name in seen: return failure(7,ns)\n"
+    "  if not k and ext>=16: return failure(13,ns)\n"
+    "  item,a=local(s,f,p)\n"
+    "  if item[0]<0: return failure(-item[0],item[1])\n"
+    "  seen.add(name); count+=1; mask|=k; ext+=int(not k); p=item[1]\n"
+    "  if k==1: age=a; quoted=item[7]\n"
+    " if not mask&1: return failure(8,n)\n"
+    " eligible=int(age>=31536000 and mask==7)\n"
+    " if f&4 and age==0 or f&8 and not eligible: return failure(12,n)\n"
+    " inc=int(bool(mask&2)); pre=int(bool(mask&4))\n"
+    " canon='max-age='+str(age)+('; includeSubDomains' if inc else '')+('; preload' if pre else '')\n"
+    " return [0,n,age,inc,pre,eligible,count,ext,quoted,len(canon),mask,0],canon\n"))
+;; Seeded valid/invalid corpus retains independent parser metadata and exact bytes.
+(def- python-oracle () -> str
+  (cat
+    "import random,re,struct,sys\n"
+    "rng=random.Random(6797)\n"
+    (python-parser)
+
+    "def case(i):\n"
+    " f=rng.randrange(16); age=rng.choice([0,1,31535999,31536000,999999999999,1000000000000,rng.randrange(10**12)])\n"
+    " v=str(age); v=('0'*rng.randrange(5))+v\n"
+    " if rng.randrange(2): v='\\\"'+v+'\\\"'\n"
+    " ds=['max-age='+v]\n"
+    " if rng.randrange(2): ds.append('includeSubDomains')\n"
+    " if rng.randrange(2): ds.append('preload')\n"
+    " if i%5==0: ds.extend(['x'+str(j)+rng.choice(['','=token','=\\\"a;b\\\\\\\"c\\\"']) for j in range(rng.randrange(19))])\n"
+    " if i%7==0: ds.append(rng.choice(ds))\n"
+    " rng.shuffle(ds); ds=[''.join(c.upper() if rng.randrange(2) else c for c in d) for d in ds]\n"
+    " s=rng.choice(['',' ','\\t'])+rng.choice([';',' ; ',';\\t']).join(ds)+rng.choice(['',' ','\\t'])\n"
+    " if i%11==0: s+=';'\n"
+    " if i%3==0:\n"
+    "  at=rng.randrange(len(s)+1); s=s[:at]+rng.choice(['@','=', ';','\\\"','-','x','\\r','\\n',' ','\\x00'])+s[at:]\n"
+    " return s,f\n"
+    "with open(sys.argv[1],'wb') as out:\n"
+    " for i in range(50000):\n"
+    "  s,f=case(i); meta,canon=oracle(s,f); items=[]; p=0\n"
+    "  while True:\n"
+    "   item,age=local(s,f,p); items.append(item)\n"
+    "   if item[0]<=0: break\n"
+    "   assert item[1]>p; p=item[1]\n"
+    "  b=s.encode('latin1'); c=canon.encode('ascii')\n"
+    "  size=len(c) if meta[0]==0 else meta[0]\n"
+    "  out.write(struct.pack('<II12qIqI',len(b),f,*meta,len(items),size,len(c)))\n"
+    "  for item in items: out.write(struct.pack('<8q',*item))\n"
+    "  out.write(c+b)\n"
+    "print('HSTS_PYTHON_CORPUS COUNT=50000')\n"))
+
+;; External reference generates a binary batch, the pure Alien caller checks it.
+(def- oracle-gate ((alien str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((py (sh/which "python3")))
+    (if (null py) (progn (print "[SKIP] hsts_checked Python oracle: python3 not found") 0)
+      (let* ((script (sh/path-join tmp "rfc6797_oracle.py")) (corpus (sh/path-join tmp "oracle.bin"))
+             (_ (write-file script (python-oracle)))
+             (_g (require-text (exec (list py script corpus)) "HSTS_PYTHON_CORPUS COUNT=50000"))
+             (caller (sh/path-join tmp "oracle.aln")) (bin (sh/path-join tmp "oracle"))
+             (_w (write-file caller (cat (read-file "tests/stdlib/checked/http/hsts_checked_test.aln")
+                "\n(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+                " (progn (print (oracle (read-file (car (cdr (sys-argv)))))) 0))\n")))
+             (_b (exec (list alien "-O2" "--strict-types" "--caps" "io,fs-ro" "--fail-on-opt-fallback"
+                            "--lib-dir" "lib" "--file" caller "--bin" bin)))
+             (out (exec (list bin corpus))))
+        (progn (require-text out "HSTS_ORACLE_OK COUNT=50000") (print "HSTS_ORACLE_OK COUNT=50000") 0)))))
+
+;; Execute one exact scratch-library mutant. Compile/process failures are NOT kills.
+(def- mutant ((alien str) (tmp str) (source str) (old str) (new str) (id i64)) -> i64 (!io !fs !exec)
+  (let* ((lib (sh/path-join tmp "mutlib")) (path (sh/path-join lib "hsts_checked.aln"))
+         (bin (sh/path-join tmp "mutant")) (text (s/replace-all source old new)))
+    (if (equal text source) (error (cat "HSTS_GATE missing mutant site " old))
+      (let* ((_ (write-file path text))
+             (_b (build alien "-O2" "tests/stdlib/checked/http/hsts_checked_test.aln" bin (list "--lib-dir" lib)))
+             (out (exec (list bin "--call" "main"))))
+        (if (s/contains out "HSTS_ASSERT ") 1
+          (let* ((r0 (exec (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" "(0)")))
+                 (r1 (exec (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" "(100)")))
+                 (a0 (figure r0 "ALLOC_BYTES=")) (a1 (figure r1 "ALLOC_BYTES=")))
+            (if (and (s/starts-with r0 "0\n") (s/starts-with r1 "0\n") (fx> a0 0) (fx> a1 a0))
+              (progn (print (cat "HSTS_MUTANT_ALLOC_KILL ID=" (str id) " DELTA=" (str (fx- a1 a0)))) 1)
+              (error (cat "HSTS_GATE survived mutant " (str id) " " old " -> " new "\n" out r0 r1)))))))))
+;; Change each canonical literal byte to three distinct ASCII bytes (108 mutants).
+(def- literal-mutants ((alien str) (tmp str) (source str) (lit str) (p i64) (v i64) (count i64)) -> i64 (!io !fs !exec)
+  (cond ((fx>= p (len lit)) count)
+        ((fx>= v 3) (literal-mutants alien tmp source lit (fx+ p 1) 0 count))
+        (t (let* ((new (cat (sub lit 0 p) (cond ((fx= v 0) "Z") ((fx= v 1) "0") (t "!")) (sub lit (fx+ p 1) (len lit))))
+                  (k (mutant alien tmp source (cat "\"" lit "\"") (cat "\"" new "\"") count)))
+             (literal-mutants alien tmp source lit p (fx+ v 1) (fx+ count k))))))
+;; Recognition byte mutations (31 distinct additional semantic faults).
+(def- name-mutants ((alien str) (tmp str) (source str) (lit str) (p i64) (count i64)) -> i64 (!io !fs !exec)
+  (if (fx>= p (len lit)) count
+    (let* ((new (cat (sub lit 0 p) "!" (sub lit (fx+ p 1) (len lit))))
+           (k (mutant alien tmp source (cat "\"" lit "\"") (cat "\"" new "\"") count)))
+      (name-mutants alien tmp source lit (fx+ p 1) (fx+ count k)))))
+;; Named policy/grammar/bounds faults complement literal-byte sensitivity.
+(def- semantic-sites () -> (list (list str))
+  (list (list "(fx+ count 1)" "count")
+        (list "(fx< b 48)" "(fx< b 47)")
+        (list "(fx> b 57)" "(fx> b 58)")
+        (list "(literal? src p \"max-age\" 0 7)" "(literal? src p \"max-age\" 1 7)")
+        (list "(cond ((fx>= i n) t) ((fx=" "(cond ((fx>= i (fx- n 1)) t) ((fx=")
+        (list "(and (not escaped) (fx= b 92))" "(fx= b 92)")
+        (list "(cond ((fx>= p end) (fail 9 end))" "(cond ((fx> p end) (fail 9 end))")
+        (list "(fx> (fx- end start) ml) (iter-result meta -2"
+              "(fx>= (fx- end start) ml) (iter-result meta -2")
+        (list "(iter-result meta -2 start -1 -1 -1 -1 -1 -1)"
+              "(iter-result meta -2 start 0 0 0 0 0 0)")
+        (list "\"max-len exceeded\"" "\"ok\"")
+        (list "(fx<= flags 15)" "(fx<= flags 31)")
+        (list "(fx>= start 0)" "(fx>= start -1)")
+        (list "(fx> (fx- end start) ml)" "(fx>= (fx- end start) ml)")
+        (list "(fx>= count md)" "(fx> count md)")
+        (list "(fx> (fxand mask k) 0)" "nil")
+        (list "(duplicate-ext? src start ns ns ne)" "nil")
+        (list "(fx>= ext 16)" "(fx>= ext 15)")
+        (list "(fx> age 99999999999)" "(fx> age 999999999999)")
+        (list "(fx= (fxand mask 1) 0)" "nil")
+        (list "(fx< age 31536000)" "(fx<= age 31536000)")
+        (list "(fx= age 0)" "nil")
+        (list "(fx= ds de)" "nil")
+        (list "(fx= (u8-vec-ref src next) 59)" "(fx= (u8-vec-ref src next) 32)")
+        (list "(fx= (fxand flags 1) 0)" "nil")
+        (list "(fx> (fxand flags 2) 0)" "t")
+        (list "(fx< (i64-vec-len meta) 12)" "(fx< (i64-vec-len meta) 14)")
+        (list "(fx>= i 12)" "(fx>= i 14)")
+        (list "(fx<= wp n)" "(fx< wp n)")
+        (list "(fx< cursor start)" "nil")
+        (list "(fx> cursor end)" "nil")
+        (list "(fx< (i64-vec-len meta) 8)" "(fx< (i64-vec-len meta) 10)")
+        (list "(fx= b 127)" "nil")
+        (list "(fx>= b 32)" "(fx>= b 31)")
+        (list "(fx= b 9)" "(fx= b 8)")
+        (list "(fx>= b 48)" "(fx>= b 47)")
+        (list "(fx<= b 57)" "(fx<= b 58)")
+        (list "(fx>= b 65)" "(fx>= b 64)")
+        (list "(fx<= b 90)" "(fx<= b 91)")
+        (list "(fx>= b 97)" "(fx>= b 98)")
+        (list "(fx<= b 122)" "(fx<= b 123)")
+        (list "(fx= b 33)" "nil")
+        (list "(fx= b 126)" "nil")
+        (list "(fx= b 35)" "nil")
+        (list "(fx= b 36)" "nil")
+        (list "(fx= b 37)" "nil")
+        (list "(fx= b 38)" "nil")
+        (list "(fx= b 39)" "nil")
+        (list "(fx= b 42)" "nil")
+        (list "(fx= b 43)" "nil")
+        (list "(fx= b 45)" "nil")
+        (list "(fx= b 46)" "nil")
+        (list "(fx= b 94)" "nil")
+        (list "(fx= b 95)" "nil")
+        (list "(fx= b 96)" "nil")
+        (list "(fx= b 124)" "nil")
+        (list "(fx< b 48)" "(fx< b 49)")
+        (list "(fx> b 57)" "(fx> b 56)")
+        (list "(not (fx= mask 7))" "nil")
+        (list "(and (fx>= age 31536000) (fx= mask 7))" "(fx>= age 31536000)")
+        (list "(and (fx>= age 31536000) (fx= mask 7))" "(fx= mask 7)")
+        (list "(fx+ ext (fx+ 1 (fx+ inc pre)))" "(fx+ 1 (fx+ inc pre))")
+        (list "7 ext" "7 0")
+        (list "(fx>= n 100000000000)" "(fx> n 100000000000)")
+        (list "(fx>= n 10000000000)" "(fx> n 10000000000)")
+        (list "(fx>= n 1000000000)" "(fx> n 1000000000)")
+        (list "(fx>= n 100000000)" "(fx> n 100000000)")
+        (list "(fx>= n 10000000)" "(fx> n 10000000)")
+        (list "(fx>= n 1000000)" "(fx> n 1000000)")
+        (list "(fx>= n 100000)" "(fx> n 100000)")
+        (list "(fx>= n 10000)" "(fx> n 10000)")
+        (list "(fx>= n 1000)" "(fx> n 1000)")
+        (list "(fx>= n 100)" "(fx> n 100)")
+        (list "(fx>= n 10)" "(fx> n 10)")
+        (list "(fx+ dp (if inc 19 0))" "dp")
+        (list "(fx+ dp (if inc 19 0))" "(fx+ dp (if inc 18 0))")
+        (list "(fx< (fx- dlen wp) 9)" "(fx<= (fx- dlen wp) 9)")
+        (list "(fx< (fx- (u8-vec-len dst) wp) 9)" "(fx<= (fx- (u8-vec-len dst) wp) 9)")
+        (list "(fx> n (fx- dlen wp))" "(fx>= n (fx- dlen wp))")
+        (list "(checked src start end flags ml md)" "(checked src start end 0 ml md)")
+        (list "(checked src start end flags ml md)" "(checked src start end (fxand flags 7) ml md)")
+        (list "(checked src start end flags ml md)" "(checked src start end (fxand flags 11) ml md)")
+        (list "(fx- 0 (fx+ (fx* off 16) kind))" "(fx- 0 (fx+ (fx* off 16) 1))")
+        (list "(fx- 0 (fx+ (fx* off 16) kind))"
+              "(i64-vec-ref (i64-vec-make 1 (fx- 0 (fx+ (fx* off 16) kind))) 0)")
+        (list "(status (checked src start end flags ml md))"
+              "(i64-vec-ref (i64-vec-make 1 (status (checked src start end flags ml md))) 0)")
+        (list "(hsts-fields-size age inc pre)" "(i64-vec-ref (i64-vec-make 1 (hsts-fields-size age inc pre)) 0)")))
+;; Run all selected distinct semantic replacements, counting only explicit assertions.
+(def- semantic-loop ((alien str) (tmp str) (source str) (sites (list (list str))) (count i64)) -> i64 (!io !fs !exec)
+  (if (null sites) count
+    (semantic-loop alien tmp source (cdr sites)
+      (fx+ count (mutant alien tmp source (car (car sites)) (car (cdr (car sites))) count)))))
+;; Exact total is 108 literal + 31 recognition + len(semantic-sites) logic faults.
+;; No compile failures/crashes or equivalent replacements count as semantic kills.
+(def- mutation-gate ((alien str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((source (read-file "lib/checked_http_mods/hsts_checked.aln"))
+         (_ (exec (list "mkdir" "-p" (sh/path-join tmp "mutlib"))))
+         (a (literal-mutants alien tmp source "max-age=" 0 0 0))
+         (b (literal-mutants alien tmp source "; includeSubDomains" 0 0 a))
+         (c (literal-mutants alien tmp source "; preload" 0 0 b))
+         (d (name-mutants alien tmp source "max-age" 0 c))
+         (e (name-mutants alien tmp source "includesubdomains" 0 d))
+         (f (name-mutants alien tmp source "preload" 0 e))
+         (n (semantic-loop alien tmp source (semantic-sites) f)))
+    (if (fx= n (fx+ 139 (len (semantic-sites))))
+      (progn (print (cat "HSTS_MUTANTS NON_EQ=" (str n) " KILLED=" (str n) " SURVIVED=0")) 0)
+      (error "HSTS_GATE incorrect mutant count"))))
+
+;; Prepare accepted quoted extension values of exactly 64 KiB and 256 KiB.
+;; Alternate sizes in one process, best of seven; setup is outside the clocks.
+(def- timing-source ((source str)) -> str
+  (cat source "\n;; Fill the quoted body before timing either accepted input.\n"
+    "(def- accepted ((n i64)) -> u8-vec\n"
+    " (u8-vec-set (copy \"max-age=60; x=\\\"\" 0 (u8-vec-make (fx+ n 16) 65) 0) (fx+ n 15) 34))\n"
+    ";; Retain every status, so refusals cannot masquerade as fast scans.\n"
+    "(def- samples ((a &u8-vec) (b &u8-vec) (left i64) (sa i64) (sb i64)) -> i64 !io\n"
+    " (if (fx= left 0)\n"
+    "  (progn (print (cat \"HSTS_SCALING SMALL_NS=\" (str sa) \" LARGE_NS=\" (str sb) \" INPUT_RATIO=4 BEST_OF=7 RC=0\"))\n"
+    "   (if (and (fx> sa 0) (fx> sb 0) (fx< sb (fx* sa 8))) 0 (error \"HSTS_GATE accepted-input scaling ratio >= 8\")))\n"
+    "  (let* ((t0 (sys-time-ns)) (ra (h/hsts-check a 0 (u8-vec-len a) 1 (u8-vec-len a) 20))\n"
+    "         (da (fx- (sys-time-ns) t0)) (t1 (sys-time-ns))\n"
+    "         (rb (h/hsts-check b 0 (u8-vec-len b) 1 (u8-vec-len b) 20)) (db (fx- (sys-time-ns) t1)))\n"
+    "   (if (and (fx= ra 0) (fx= rb 0))\n"
+    "    (samples a b (fx- left 1) (if (fx< da sa) da sa) (if (fx< db sb) db sb))\n"
+    "    (error \"HSTS_GATE scaling inputs must be accepted\")))))\n"
+    ";; Single invocation owns both prepared buffers and all fourteen samples.\n"
+    "(def timed () -> i64 !io (samples (accepted 65536) (accepted 262144) 7 1152921504606846975 1152921504606846975))\n"))
+;; Runtime ratio, not image size, is the verdict; quadratic scanning must fail.
+(def- timing-gate ((alien str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tmp "timing.aln")) (bin (sh/path-join tmp "timing"))
+         (_ (write-file src (timing-source (read-file "tests/stdlib/checked/http/hsts_checked_test.aln"))))
+         (_b (exec (list alien "-O2" "--strict-types" "--caps" "io" "--fail-on-opt-fallback"
+                         "--lib-dir" "lib" "--file" src "--bin" bin)))
+         (out (exec (list bin "--call" "timed"))))
+    (progn (require-text out "HSTS_SCALING SMALL_NS=") (print out) 0)))
+
+;; Real caller invokes every exported API, not a --lib build or validator-only stub.
+(def- full-caller () -> str
+  (cat "(import hsts_checked :as h)\n"
+    "(def- cp ((s str) (i i64) (b !u8-vec)) -> !u8-vec\n"
+    " (if (fx>= i (len s)) b (cp s (fx+ i 1) (u8-vec-set b i (byte s i)))))\n"
+    "(def full-api ((age i64) (flags i64)) -> i64\n"
+    " (let* ((n (h/hsts-fields-size age t t))\n"
+    "        ((src !u8-vec) (h/hsts-emit-from-fields-into age t t (u8-vec-make 64 0) 0))\n"
+    "        ((m !i64-vec) (h/hsts-validate-into src 0 n flags 100 20 (h/hsts-meta-new)))\n"
+    "        ((it !i64-vec) (h/hsts-next-directive-into src 0 n 0 flags 100 (i64-vec-make 8 0)))\n"
+    "        ((dst !u8-vec) (h/hsts-emit-canonical-into src 0 n flags 100 20 (u8-vec-make 64 0) 0))\n"
+    "        (sum (fx+ (h/hsts-meta-rc m) (fx+ (h/hsts-meta-err-off m)\n"
+    "         (fx+ (h/hsts-meta-max-age m) (fx+ (h/hsts-meta-has-include-subdomains m)\n"
+    "         (fx+ (h/hsts-meta-has-preload m) (fx+ (h/hsts-meta-preload-eligible m)\n"
+    "         (fx+ (h/hsts-meta-directive-count m) (fx+ (h/hsts-meta-ext-count m)\n"
+    "         (fx+ (h/hsts-meta-quoted-max-age m) (fx+ (h/hsts-meta-canon-len m)\n"
+    "         (fx+ (h/hsts-meta-flags-seen m) (h/hsts-meta-err-kind m)))))))))))))\n"
+    "        (checks (fx+ (h/hsts-check src 0 n flags 100 20)\n"
+    "          (fx+ (h/hsts-validate src 0 n flags 100 20)\n"
+    "          (fx+ (h/hsts-canonical-size src 0 n flags 100 20)\n"
+    "          (fx+ (h/hsts-emit-canonical-check src 0 n flags 100 20 64 0)\n"
+    "               (h/hsts-emit-from-fields-check age t t 64 0)))))))\n"
+    "   (if (and (h/hsts-valid? src 0 n flags 100 20) (h/hsts-flags-valid? flags)\n"
+    "            (equal (h/hsts-err-msg (h/hsts-meta-rc m)) \"ok\")\n"
+    "            (fx= (h/FLAG-NONE) 0) (fx= (h/FLAG-ALLOW-EXTENSIONS) 1)\n"
+    "            (fx= (h/FLAG-ALLOW-TRAILING-SEMI) 2) (fx= (h/FLAG-FORBID-ZERO-MAX-AGE) 4)\n"
+    "            (fx= (h/FLAG-REQUIRE-PRELOAD) 8) (fx= (h/MAX-EXT-DIRECTIVES) 16))\n"
+    "       (fx+ sum (fx+ checks (fx+ (i64-vec-ref it 0) (u8-vec-ref dst 0)))) -99)))\n"
+    "(def xa-cli-main () -> i64 !io (progn (print (full-api 31536000 8)) 0))\n"))
+;; Sum file-backed PT_LOAD sizes, excluding ELF section/symbol/debug bookkeeping.
+(def- load-loop ((data str) (ph i64) (stride i64) (left i64) (sum i64)) -> i64
+  (if (fx<= left 0) sum
+    (let ((size (bytes-u64-at data (fx+ ph 32))))
+      (if (not (fixnump size)) (error "HSTS_GATE invalid ELF size")
+        (load-loop data (fx+ ph stride) stride (fx- left 1)
+          (fx+ sum (if (fx= (bytes-u32-at data ph) 1) size 0)))))))
+;; ELF64 images share program-header layout across the two Linux targets.
+(def- loadable ((data str)) -> i64
+  (let ((ph (bytes-u64-at data 32)))
+    (if (fixnump ph) (load-loop data ph (bytes-u16-at data 54) (bytes-u16-at data 56) 0)
+      (error "HSTS_GATE invalid ELF header"))))
+;; Measure actual -O2/-Os caller images on every required target.
+(def- size-one ((alien str) (tmp str) (src str) (opt str) (target str)) -> i64 (!io !fs-ro !exec)
+  (let* ((wasm (equal target "wasm32-wasip1"))
+         (bin (sh/path-join tmp (cat "full-api" opt "-" target (if wasm ".wasm" ""))))
+         (_ (exec (append (list alien opt "--strict-types" "--caps" "io" "--lib-dir" "lib"
+                               "--target" target "--file" src)
+                         (if wasm (list "--wasm-compact" "--wasm-no-tail-call" "--out-obj" bin) (list "--bin" bin)))))
+         (data (read-file bin)) (size (if wasm (len data) (loadable data))))
+    (progn (if (equal target "x86-64-linux") (require-text (exec (list bin)) "31536343") 0)
+           (print (cat "HSTS_SIZE " target " " opt " LOADABLE=" (str size) " FILE=" (str (len data)))) 0)))
+;; Size gates always build all targets, even when an execution emulator is absent.
+(def- size-gate ((alien str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tmp "full-api.aln")) (_ (write-file src (full-caller))))
+    (progn (size-one alien tmp src "-O2" "x86-64-linux") (size-one alien tmp src "-Os" "x86-64-linux")
+           (size-one alien tmp src "-O2" "aarch64-linux") (size-one alien tmp src "-Os" "aarch64-linux")
+           (size-one alien tmp src "-O2" "wasm32-wasip1") (size-one alien tmp src "-Os" "wasm32-wasip1") 0)))
+;; Driver arguments are supplied by the package runner, temp dir is isolated.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (not (fx= (len args) 2)) (error "usage: run_hsts_checked.aln ALIEN TMP")
+      (let ((alien (car args)) (tmp (car (cdr args))))
+        (progn (alloc-mode alien tmp "-O1") (alloc-mode alien tmp "-O2") (alloc-mode alien tmp "-Os")
+               (oracle-gate alien tmp) (mutation-gate alien tmp) (timing-gate alien tmp) (size-gate alien tmp)
+               (print "HSTS_CHECKED_GATES_OK") 0)))))

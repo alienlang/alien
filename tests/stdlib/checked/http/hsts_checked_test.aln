@@ -1,0 +1,499 @@
+;;; RFC 6797 checked-codec semantics, absolute diagnostics, canaries, constant
+;;; stack stress and full API zero-GC probes. Pure except timing entrypoints.
+;;; tests/run_pkg_test.aln wires all modes, compact WASI, live oracle and mutants.
+(import hsts_checked :as h)
+
+;; Copy raw string bytes without interpreting non-NUL canary prefixes.
+(def- copy ((s str) (i i64) (out !u8-vec) (p i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (copy s (fx+ i 1) (u8-vec-set out (fx+ p i) (byte s i)) p)))
+;; Include non-NUL prefix AND suffix sentinels outside the validated span.
+(def- wire ((s str) (p i64)) -> u8-vec
+  (copy s 0 (u8-vec-make (fx+ (fx+ p (len s)) 3) 165) p))
+;; Scalar validation of exactly the requested string span.
+(def- rc ((s str) (p i64) (f i64) (ml i64) (md i64)) -> i64
+  (h/hsts-check (wire s p) p (fx+ p (len s)) f ml md))
+;; A diagnostic case checks status, absolute offset, reset and err-kind.
+(def- diagnostic ((s str) (p i64) (f i64) (ml i64) (md i64) (want i64) (off i64)) -> bool
+  (let* (((m !i64-vec) (h/hsts-validate-into (wire s p) p (fx+ p (len s)) f ml md (i64-vec-make 14 77)))
+         (ok (and (fx= (h/hsts-meta-rc m) want) (fx= (h/hsts-meta-err-off m) off)
+                  (fx= (h/hsts-meta-err-kind m) (fx- 0 want))
+                  (fx= (i64-vec-ref m 12) 77) (fx= (i64-vec-ref m 13) 77))))
+    (and ok (fx= (h/hsts-meta-max-age m) -1) (fx= (h/hsts-meta-flags-seen m) -1)
+         (fx= (h/hsts-meta-has-include-subdomains m) -1) (fx= (h/hsts-meta-has-preload m) -1)
+         (fx= (h/hsts-meta-preload-eligible m) -1) (fx= (h/hsts-meta-directive-count m) -1)
+         (fx= (h/hsts-meta-ext-count m) -1) (fx= (h/hsts-meta-quoted-max-age m) -1)
+         (fx= (h/hsts-meta-canon-len m) -1))))
+;; The fourteen public errors at zero and nonzero starts (-14 is an emitter error).
+(def- errors ((p i64)) -> bool
+  (and (diagnostic "max-age=1" p 16 100 20 -1 -1)
+       (diagnostic "max-age=1" p 0 8 20 -2 p)
+       (diagnostic "max-age=1" p 0 100 0 -3 p)
+       (diagnostic ";max-age=1" p 0 100 20 -4 p)
+       (diagnostic "@;max-age=1" p 0 100 20 -5 p)
+       (diagnostic "x;max-age=1" p 0 100 20 -6 p)
+       (diagnostic "max-age=1; MAX-AGE=2" p 0 100 20 -7 (fx+ p 11))
+       (diagnostic "includeSubDomains" p 0 100 20 -8 (fx+ p 17))
+       (diagnostic "max-age=-1" p 0 100 20 -9 (fx+ p 8))
+       (diagnostic "max-age=1000000000000" p 0 100 20 -10 (fx+ p 20))
+       (diagnostic "max-age=1; preload=1" p 0 100 20 -11 (fx+ p 18))
+       (diagnostic "max-age=0" p 4 100 20 -12 (fx+ p 9))
+       (diagnostic "max-age=1; a;b;c;d;e;f;g;h;i;j;k;l;m;n;o;p;q" p 1 100 30 -13 (fx+ p 43))
+       (fx= (h/hsts-emit-canonical-check (wire "max-age=1" p) p (fx+ p 9) 0 100 20 8 0) -14)))
+;; All standard vectors, mixed case, quoted digits and policy boundaries.
+(def- grammar () -> bool
+  (and (fx= (rc "max-age=0" 0 0 100 20) 0)
+       (fx= (rc " MaX-AgE = \"31536000\" ; InClUdEsUbDoMaInS ; PrElOaD \t" 3 8 100 20) 0)
+       (fx= (rc "max-age=\"\"" 0 0 100 20) -9)
+       (fx= (rc "max-age=\" 31536000\"" 0 0 100 20) -9)
+       (fx= (rc "max-age=\"31536000 \"" 0 0 100 20) -9)
+       (fx= (rc "max-age=\"31536000" 0 0 100 20) -9)
+       (fx= (rc "max-age=\"1\\1\"" 0 0 100 20) -9)
+       (fx= (rc "max-age=1.0" 0 0 100 20) -9)
+       (fx= (rc "max-age=1:" 0 0 100 20) -9)
+       (fx= (rc "max-age=1/" 0 0 100 20) -9)
+       (fx= (rc "Xax-age=60" 0 0 100 20) -6)
+       (fx= (rc "max-agX=60" 0 0 100 20) -6)
+       (fx= (rc "max-age=60; x=\"\\\\\"" 0 1 100 20) 0)
+       (fx= (rc "max-age=60; includeSubDomains; preload; x" 0 1 100 2) -3)
+       (fx= (rc "max-age=+1" 0 0 100 20) -9)
+       (fx= (rc "max-age" 0 0 100 20) -9)
+       (fx= (rc "max-age=999999999999" 0 0 100 20) 0)
+       (fx= (rc "max-age=000999999999999" 0 0 100 20) 0)
+       (fx= (rc "max-age=1; includeSubDomains=1" 0 0 100 20) -11)
+       (fx= (rc "max-age=1; preload=true" 0 0 100 20) -11)
+       (fx= (rc "max-age=1; includeSubDomains; INCLUDESUBDOMAINS" 0 0 100 20) -7)
+       (fx= (rc "max-age=1; preload; PRELOAD" 0 0 100 20) -7)
+       (fx= (rc "max-age=31535999; includeSubDomains; preload" 0 8 100 20) -12)
+       (fx= (rc "max-age=31536000; includeSubDomains; preload" 0 8 100 20) 0)
+       (fx= (rc "max-age=31536000; preload" 0 8 100 20) -12)
+       (fx= (rc "max-age=31536000; includeSubDomains" 0 8 100 20) -12)
+       (fx= (rc "max-age=1;" 0 0 100 20) -4)
+       (fx= (rc "max-age=1; \t" 0 2 100 20) 0)
+       (fx= (rc "max-age=1;;preload" 0 2 100 20) -4)
+       (fx= (rc "max-age=1 x" 0 0 100 20) -5)
+       (fx= (rc "max-age=1\r\n" 0 0 100 20) -9)
+       (fx= (rc "" 0 0 100 20) -8)
+       (fx= (rc "x" 0 1 100 20) -8)
+       (fx= (rc "max-age=1; a;b;c;d;e;f;g;h;i;j;k;l;m;n;o;p" 0 1 100 30) 0)
+       (fx= (rc "max-age=1; x=\"a; b\\\"c\"; X" 0 1 100 30) -7)
+       (fx= (rc "max-age=1; x=\"\"; y=token" 0 1 100 30) 0)
+       (fx= (rc "max-age=1; x=" 0 1 100 30) -9)
+       (fx= (rc "max-age=1; x=\"a" 0 1 100 30) -9)
+       (fx= (rc "max-age=1; x=\"a\"junk" 0 1 100 30) -5)
+       (fx= (rc "max-age=1000000000000x" 0 0 100 20) -10)
+       (fx= (rc "max-age=x1000000000000" 0 0 100 20) -9)
+       (fx= (rc "max-age=1; max-age=x" 0 0 100 20) -7)))
+;; Read all twelve public accessors, without allocating composite results.
+(def- access ((m &i64-vec)) -> i64
+  (fx+ (fx+ (fx+ (h/hsts-meta-rc m) (h/hsts-meta-err-off m))
+             (fx+ (h/hsts-meta-max-age m) (h/hsts-meta-has-include-subdomains m)))
+       (fx+ (fx+ (fx+ (h/hsts-meta-has-preload m) (h/hsts-meta-preload-eligible m))
+                  (fx+ (h/hsts-meta-directive-count m) (h/hsts-meta-ext-count m)))
+            (fx+ (fx+ (h/hsts-meta-quoted-max-age m) (h/hsts-meta-canon-len m))
+                 (fx+ (h/hsts-meta-flags-seen m) (h/hsts-meta-err-kind m))))))
+;; Fill all slots with raw INT64 extremes, unboxed at the store boundary.
+(def- poison ((m !i64-vec) (i i64) (which i64)) -> !i64-vec
+  (if (fx>= i 12) m
+    (poison (cond ((fx= which 0) (i64-vec-set m i 9223372036854775807))
+                  ((fx= which 1) (i64-vec-set m i -9223372036854775808))
+                  (t (i64-vec-set m i 1152921504606846976))) (fx+ i 1) which)))
+;; Assert corrupt metadata fails closed at each accessor and each extreme.
+(def- extreme-loop ((which i64) (m !i64-vec)) -> bool
+  (if (fx>= which 3) t
+    (let (((p !i64-vec) (poison m 0 which)))
+      (and (fx= (access p) -12) (extreme-loop (fx+ which 1) p)))))
+;; Short vectors are untouched; all success/failure slots are reset, tail preserved.
+(def- short-loop ((n i64) (b &u8-vec)) -> bool
+  (if (fx>= n 12) t
+    (let (((m !i64-vec) (h/hsts-validate-into b 0 9 0 100 20 (i64-vec-make n 77))))
+      (and (fx= (h/hsts-meta-rc m) -1) (or (fx= n 0) (fx= (i64-vec-ref m (fx- n 1)) 77))
+           (short-loop (fx+ n 1) b)))))
+;; Verify the complete successful metadata contract and bad bounds.
+(def- metadata () -> bool
+  (let* ((b (wire "max-age=\"31536000\"; includeSubDomains; preload" 3))
+         (end (fx- (u8-vec-len b) 3))
+         ((m !i64-vec) (h/hsts-validate-into b 3 end 8 100 20 (i64-vec-make 14 77))))
+    (and (fx= (h/hsts-meta-rc m) 0) (fx= (h/hsts-meta-err-off m) end)
+         (fx= (h/hsts-meta-max-age m) 31536000) (fx= (h/hsts-meta-has-include-subdomains m) 1)
+         (fx= (h/hsts-meta-has-preload m) 1) (fx= (h/hsts-meta-preload-eligible m) 1)
+         (fx= (h/hsts-meta-directive-count m) 3) (fx= (h/hsts-meta-ext-count m) 0)
+         (fx= (h/hsts-meta-quoted-max-age m) 1) (fx= (h/hsts-meta-canon-len m) 44)
+         (fx= (h/hsts-meta-flags-seen m) 7) (fx= (h/hsts-meta-err-kind m) 0)
+         (fx= (i64-vec-ref m 12) 77) (fx= (i64-vec-ref m 13) 77)
+         (short-loop 0 (wire "max-age=1" 0)) (extreme-loop 0 (h/hsts-meta-new))
+         (fx= (h/hsts-check b -1152921504606846976 end 0 100 20) -1)
+         (fx= (h/hsts-check b -1 end 0 100 20) -1)
+         (fx= (rc "max-age=1" 3 0 9 1) 0)
+         (fx= (h/hsts-check b 3 (fx+ (u8-vec-len b) 1) 0 100 20) -1)
+         (fx= (h/hsts-check b 4 3 0 100 20) -1)
+         (fx= (h/hsts-check b 3 end -1 100 20) -1)
+         (fx= (h/hsts-check b 3 end 0 -1 20) -1)
+         (fx= (h/hsts-check b 3 end 0 100 -1) -1)
+         (h/hsts-valid? b 3 end 8 100 20)
+         (fx= (h/hsts-validate b 3 end 8 100 20) 0))))
+;; Exact wire comparison without allocating a string conversion.
+(def- matches ((b &u8-vec) (p i64) (s str) (i i64)) -> bool
+  (if (fx>= i (len s)) t
+    (and (fx= (u8-vec-ref b (fx+ p i)) (byte s i)) (matches b p s (fx+ i 1)))))
+;; Every destination canary must survive every failed operation.
+(def- filled ((b &u8-vec) (i i64)) -> bool
+  (if (fx>= i (u8-vec-len b)) t
+    (and (fx= (u8-vec-ref b i) 165) (filled b (fx+ i 1)))))
+;; Exact-fit, room-minus-one, bad cursors, invalid source and direct builder.
+(def- emitters () -> bool
+  (let* ((s "preload; max-age=\"00031536000\"; includeSubDomains; x=1")
+         (b (wire s 3)) (end (fx+ 3 (len s))) (canon "max-age=31536000; includeSubDomains; preload")
+         ((dst !u8-vec) (h/hsts-emit-canonical-into b 3 end 1 100 20 (u8-vec-make 48 165) 4)))
+    (and (fx= (len canon) 44) (matches dst 4 canon 0) (fx= (u8-vec-ref dst 3) 165)
+         (fx= (h/hsts-canonical-size b 3 end 1 100 20) 44)
+         (fx= (h/hsts-emit-canonical-check b 3 end 1 100 20 48 4) 44)
+         (fx= (h/hsts-emit-canonical-check b 3 end 1 100 20 47 4) -14)
+         (fx= (h/hsts-emit-canonical-check b 3 end 1 100 20 48 -1) -1)
+         (fx= (h/hsts-emit-canonical-check b 3 end 1 100 20 48 49) -1)
+         (filled (h/hsts-emit-canonical-into b 3 end 1 100 20 (u8-vec-make 47 165) 4) 0)
+         (filled (h/hsts-emit-canonical-into b 3 end 1 100 20 (u8-vec-make 48 165) -1) 0)
+         (filled (h/hsts-emit-canonical-into b 3 end 1 100 20 (u8-vec-make 48 165) 49) 0)
+         (filled (h/hsts-emit-canonical-into b 3 end 0 100 20 (u8-vec-make 48 165) 4) 0)
+         (matches (h/hsts-emit-from-fields-into 31536000 t t (u8-vec-make 44 165) 0) 0 canon 0)
+         (matches (h/hsts-emit-from-fields-into 0 nil nil (u8-vec-make 9 165) 0) 0 "max-age=0" 0)
+         (matches (h/hsts-emit-from-fields-into 999999999999 nil nil (u8-vec-make 20 165) 0) 0 "max-age=999999999999" 0)
+         (fx= (h/hsts-fields-size -1 nil nil) -1) (fx= (h/hsts-fields-size 1000000000000 t t) -1)
+         (fx= (h/hsts-emit-from-fields-check 0 nil nil 9 0) 9)
+         (fx= (h/hsts-emit-from-fields-check 0 nil nil 8 0) -14)
+         (fx= (h/hsts-emit-from-fields-check 0 nil nil 9 -1) -1)
+         (fx= (h/hsts-emit-from-fields-check 0 nil nil 9 10) -1)
+         (fx= (h/hsts-emit-from-fields-check 0 nil nil 9 9) -14)
+         (filled (h/hsts-emit-from-fields-into -1 t t (u8-vec-make 48 165) 0) 0))))
+;; Walk one item at a time, checking forward progress and the exact end status.
+(def- iter-loop ((b &u8-vec) (start i64) (end i64) (p i64) (f i64) (n i64) (m !i64-vec)) -> i64
+  (let* (((out !i64-vec) (h/hsts-next-directive-into b start end p f 1000000 m))
+         (r (i64-vec-ref out 0)) (next (i64-vec-ref out 1)))
+    (cond ((fx< r 0) r) ((fx= r 0) n)
+          ((fx<= next p) -99) (t (iter-loop b start end next f (fx+ n 1) out)))))
+;; Iterator local grammar agrees on empty and trailing separators and value errors.
+(def- iterators () -> bool
+  (and (fx= (iter-loop (wire "max-age=1; preload; includeSubDomains" 3) 3 40 3 0 0 (i64-vec-make 10 77)) 3)
+       (fx= (iter-loop (wire "max-age=1;" 0) 0 10 0 0 0 (i64-vec-make 8 0)) -4)
+       (fx= (iter-loop (wire "max-age=1;" 0) 0 10 0 2 0 (i64-vec-make 8 0)) 1)
+       (fx= (iter-loop (wire "max-age=1;;preload" 0) 0 18 0 2 0 (i64-vec-make 8 0)) -4)
+       (fx= (iter-loop (wire "max-age=\" 1\"" 0) 0 12 0 0 0 (i64-vec-make 8 0)) -9)
+       (fx= (iter-loop (wire "preload=1" 0) 0 9 0 0 0 (i64-vec-make 8 0)) -11)))
+;; Iterator spans, local case-insensitive kinds, short workspace and tail canaries.
+(def- iterator-spans () -> bool
+  (let* ((s "MAX-AGE=\"1\"; preload") (b (wire s 3)) (end (fx+ 3 (len s)))
+         ((m !i64-vec) (h/hsts-next-directive-into b 3 end 3 0 100 (i64-vec-make 10 77)))
+         (ok (and (fx= (i64-vec-ref m 0) 1) (fx= (i64-vec-ref m 1) 15)
+                  (fx= (i64-vec-ref m 2) 3) (fx= (i64-vec-ref m 3) 10)
+                  (fx= (i64-vec-ref m 4) 11) (fx= (i64-vec-ref m 5) 14)
+                  (fx= (i64-vec-ref m 6) 1) (fx= (i64-vec-ref m 7) 1)
+                  (fx= (i64-vec-ref m 8) 77) (fx= (i64-vec-ref m 9) 77)))
+         ((m2 !i64-vec) (h/hsts-next-directive-into b 3 end 15 0 100 m))
+         ((short !i64-vec) (h/hsts-next-directive-into b 3 end 3 0 100 (i64-vec-make 7 77))))
+    (and ok (fx= (i64-vec-ref m2 0) 1) (fx= (i64-vec-ref m2 1) end)
+         (fx= (i64-vec-ref m2 4) -1) (fx= (i64-vec-ref m2 5) -1)
+         (fx= (i64-vec-ref m2 6) 4) (fx= (i64-vec-ref m2 7) 0)
+         (fx= (i64-vec-ref short 0) 77) (fx= (i64-vec-ref short 6) 77))))
+;; Reject cursors before start and preserve error/end slots and tail canaries.
+(def- iterator-bounds () -> bool
+  (let* ((b (wire "max-age=1" 3))
+         ((m !i64-vec) (h/hsts-next-directive-into b 3 12 2 0 100 (i64-vec-make 10 77)))
+         ((e !i64-vec) (h/hsts-next-directive-into b 3 12 12 0 100 (i64-vec-make 10 77)))
+         ((hi !i64-vec) (h/hsts-next-directive-into b 3 12 13 0 100 (i64-vec-make 10 77))))
+    (and (fx= (i64-vec-ref m 0) -1) (fx= (i64-vec-ref m 1) -1)
+         (fx= (i64-vec-ref m 2) -1) (fx= (i64-vec-ref m 7) -1) (fx= (i64-vec-ref m 8) 77)
+         (fx= (i64-vec-ref hi 0) -1) (fx= (i64-vec-ref e 0) 0)
+         (fx= (i64-vec-ref e 1) 12) (fx= (i64-vec-ref e 2) -1))))
+;; Closing quote immediately beyond end must not complete a truncated value.
+(def- quote-boundary () -> bool
+  (let* ((s "max-age=60; x=\"abc\"") (b (wire s 3)) (end (fx+ 3 (len s)))
+         ((m !i64-vec) (h/hsts-next-directive-into b 3 (fx- end 1) 14 1 100 (i64-vec-make 8 77))))
+    (and (fx= (h/hsts-check b 3 end 1 100 20) 0)
+         (fx= (h/hsts-check b 3 (fx- end 1) 1 100 20) -9)
+         (fx= (i64-vec-ref m 0) -9))))
+;; Exact max-len succeeds; one extra byte refuses and resets every span slot.
+(def- iterator-length () -> bool
+  (let* ((b (wire "max-age=60" 3))
+         ((ok !i64-vec) (h/hsts-next-directive-into b 3 13 3 0 10 (i64-vec-make 10 77)))
+         (valid (and (fx= (i64-vec-ref ok 0) 1) (fx= (i64-vec-ref ok 1) 13)))
+         ((bad !i64-vec) (h/hsts-next-directive-into b 3 13 3 0 9 ok)))
+    (and valid (fx= (i64-vec-ref bad 0) -2) (fx= (i64-vec-ref bad 1) 3)
+         (fx= (i64-vec-ref bad 2) -1) (fx= (i64-vec-ref bad 3) -1)
+         (fx= (i64-vec-ref bad 4) -1) (fx= (i64-vec-ref bad 5) -1)
+         (fx= (i64-vec-ref bad 6) -1) (fx= (i64-vec-ref bad 7) -1)
+         (fx= (i64-vec-ref bad 8) 77) (fx= (i64-vec-ref bad 9) 77))))
+;; Check exact, nonempty distinct public messages, including the unknown fallback.
+(def- error-messages ((code i64) (messages (list str))) -> bool
+  (if (null messages) (equal (h/hsts-err-msg -15) "unknown hsts_checked error")
+    (and (fx> (len (car messages)) 0) (equal (h/hsts-err-msg code) (car messages))
+         (error-messages (fx- code 1) (cdr messages)))))
+;; Complete public error text contract for success and all fourteen errors.
+(def- messages () -> bool
+  (error-messages 0 (list "ok" "bad arguments, bounds, flags, or workspace"
+    "max-len exceeded" "max-directives exceeded" "empty directive"
+    "invalid name or separator" "unknown directive" "duplicate directive"
+    "missing max-age" "invalid directive value" "max-age overflow"
+    "flag directive has a value" "HSTS policy not satisfied"
+    "extension cap exceeded" "insufficient destination room")))
+;; RFC token membership, independent of the production scanner's control flow.
+(def- token-byte? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (punct-byte? b "!#$%&'*+-.^_`|~" 0)))
+;; Match the explicit punctuation alphabet without making byte strings.
+(def- punct-byte? ((b i64) (alphabet str) (i i64)) -> bool
+  (and (fx< i (len alphabet))
+       (or (fx= b (byte alphabet i)) (punct-byte? b alphabet (fx+ i 1)))))
+;; Exhaust all 256 bytes in names, token values, qdtext and quoted-pairs.
+(def- byte-classes ((b i64)) -> bool
+  (if (fx>= b 256) t
+    (let* ((name (u8-vec-set (wire "max-age=1; ?=v" 0) 11 b))
+           (value (u8-vec-set (wire "max-age=1;x=?" 0) 12 b))
+           (quoted (u8-vec-set (wire "max-age=1;x=\"a?b\"" 0) 14 b))
+           (pair (u8-vec-set (wire "max-age=1;x=\"a\\?b\"" 0) 15 b))
+           (qok (and (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127)))) (not (fx= b 34))))
+           (pok (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127)))))
+           ((it !i64-vec) (h/hsts-next-directive-into quoted 0 17 10 1 100 (i64-vec-make 8 0))))
+      (and (equal (fx= (h/hsts-check name 0 14 1 100 20) 0) (token-byte? b))
+           (equal (fx= (h/hsts-check value 0 13 1 100 20) 0) (token-byte? b))
+           (equal (fx= (h/hsts-check quoted 0 17 1 100 20) 0) qok)
+           (equal (fx= (i64-vec-ref it 0) 1) qok)
+           (equal (fx= (h/hsts-check pair 0 18 1 100 20) 0) pok)
+           (byte-classes (fx+ b 1))))))
+;; Check eligibility independently for every presence mask and both age sides.
+(def- eligibility ((age i64) (inc bool) (pre bool) (want i64)) -> bool
+  (let* ((s (cat "max-age=" (str age) (if inc "; includeSubDomains" "") (if pre "; preload" "")))
+         (b (wire s 3)) (end (fx+ 3 (len s)))
+         ((m !i64-vec) (h/hsts-validate-into b 3 end 0 100 20 (h/hsts-meta-new))))
+    (and (fx= (h/hsts-meta-rc m) 0) (fx= (h/hsts-meta-preload-eligible m) want)
+         (fx= (h/hsts-check b 3 end 8 100 20) (if (fx= want 1) 0 -12)))))
+;; Metadata counts must include each accepted unknown directive, not just knowns.
+(def- policy-metadata () -> bool
+  (let* ((s "max-age=1; x=token; y=\"a;b\"; z") (b (wire s 3))
+         ((m !i64-vec) (h/hsts-validate-into b 3 (fx+ 3 (len s)) 1 100 20 (h/hsts-meta-new))))
+    (and (fx= (h/hsts-meta-rc m) 0) (fx= (h/hsts-meta-ext-count m) 3)
+         (fx= (h/hsts-meta-directive-count m) 4)
+         (eligibility 31535999 t t 0) (eligibility 31536000 t t 1)
+         (eligibility 31536001 nil nil 0) (eligibility 31536001 t nil 0)
+         (eligibility 31536001 nil t 0) (eligibility 0 t t 0))))
+;; Both canonical APIs independently obey flags 4 and 8, including refusal writes.
+(def- writer-policy ((s str) (f i64) (want i64)) -> bool
+  (let* ((b (wire s 3)) (end (fx+ 3 (len s)))
+         ((d !u8-vec) (h/hsts-emit-canonical-into b 3 end f 100 20 (u8-vec-make 64 165) 3)))
+    (and (fx= (h/hsts-canonical-size b 3 end f 100 20) want)
+         (fx= (h/hsts-emit-canonical-check b 3 end f 100 20 64 3) want)
+         (if (fx< want 0) (filled d 0)
+           (matches d 3 s 0)))))
+;; Powers of ten and exact boundaries check lengths, decimal bytes and room.
+(def- decimal-cases ((cases (list (list i64)))) -> bool
+  (if (null cases) t
+    (let* ((age (car (car cases))) (n (car (cdr (car cases))))
+           (s (cat "max-age=" (str age))) (b (wire s 0))
+           ((d !u8-vec) (h/hsts-emit-canonical-into b 0 (len s) 0 100 20 (u8-vec-make n 165) 0)))
+      (and (fx= (len s) n) (fx= (h/hsts-fields-size age nil nil) n)
+           (fx= (h/hsts-canonical-size b 0 (len s) 0 100 20) n)
+           (fx= (h/hsts-emit-canonical-check b 0 (len s) 0 100 20 n 0) n)
+           (fx= (h/hsts-emit-canonical-check b 0 (len s) 0 100 20 (fx- n 1) 0) -14)
+           (matches d 0 s 0)
+           (matches (h/hsts-emit-from-fields-into age nil nil (u8-vec-make n 165) 0) 0 s 0)
+           (filled (h/hsts-emit-canonical-into b 0 (len s) 0 100 20 (u8-vec-make (fx- n 1) 165) 0) 0)
+           (decimal-cases (cdr cases))))))
+;; Exact preload offsets with/without includeSubDomains, nonzero wp and suffix.
+(def- writer-boundaries () -> bool
+  (let* (((d !u8-vec) (h/hsts-emit-from-fields-into 0 nil t (u8-vec-make 24 165) 3))
+         ((both !u8-vec) (h/hsts-emit-from-fields-into 0 t t (u8-vec-make 43 165) 3)))
+    (and (matches d 3 "max-age=0; preload" 0) (fx= (u8-vec-ref d 2) 165) (fx= (u8-vec-ref d 21) 165)
+         (matches both 3 "max-age=0; includeSubDomains; preload" 0)
+         (fx= (u8-vec-ref both 40) 165)
+         (writer-policy "max-age=0" 4 -12) (writer-policy "max-age=1" 4 9)
+         (writer-policy "max-age=31535999; includeSubDomains; preload" 8 -12)
+         (writer-policy "max-age=31536000; preload" 8 -12)
+         (writer-policy "max-age=31536000; includeSubDomains" 8 -12)
+         (writer-policy "max-age=31536000; includeSubDomains; preload" 8 44)
+         (decimal-cases (list (list 0 9) (list 9 9) (list 10 10) (list 99 10) (list 100 11)
+           (list 999 11) (list 1000 12) (list 9999 12) (list 10000 13)
+           (list 99999 13) (list 100000 14) (list 999999 14) (list 1000000 15)
+           (list 9999999 15) (list 10000000 16) (list 99999999 16) (list 100000000 17)
+           (list 999999999 17) (list 1000000000 18) (list 9999999999 18) (list 10000000000 19)
+           (list 99999999999 19) (list 100000000000 20) (list 999999999999 20))))))
+;; Refusal probes reuse all caller storage and assert each result before looping.
+(def- refusal-loop ((b &u8-vec) (n i64) (m !i64-vec) (it !i64-vec) (dst !u8-vec)) -> bool
+  (if (fx<= n 0) t
+    (let* ((end (fx- (u8-vec-len b) 3))
+         ((m1 !i64-vec) (h/hsts-validate-into b 0 end 0 1 20 m))
+         (ok (and (fx= (access m1) -9) (fx= (h/hsts-meta-rc m1) -2)))
+         ((m2 !i64-vec) (h/hsts-validate-into b 0 end 0 100 0 m1))
+         (ok2 (fx= (h/hsts-meta-rc m2) -3))
+         ((m3 !i64-vec) (h/hsts-validate-into b 0 end 16 100 20 m2))
+         (ok3 (fx= (h/hsts-meta-rc m3) -1))
+         ((m4 !i64-vec) (h/hsts-validate-into b 0 8 0 100 20 m3))
+         ((i1 !i64-vec) (h/hsts-next-directive-into b 1 end 0 0 100 it))
+         ((i2 !i64-vec) (h/hsts-next-directive-into b 0 end 0 0 1 i1))
+         ((d1 !u8-vec) (h/hsts-emit-canonical-into b 0 end 16 100 20 dst 0))
+         ((d2 !u8-vec) (h/hsts-emit-canonical-into b 0 end 0 100 20 d1 40))
+         ((d3 !u8-vec) (h/hsts-emit-from-fields-into -1 t t d2 0))
+         ((d4 !u8-vec) (h/hsts-emit-canonical-into b 0 8 0 100 20 d3 0)))
+    (and ok ok2 ok3 (fx= (h/hsts-meta-rc m4) -9) (fx= (i64-vec-ref i2 0) -2)
+         (fx= (h/hsts-check b 0 end 0 100 0) -3)
+         (fx= (h/hsts-canonical-size b 0 end 16 100 20) -1)
+         (fx= (h/hsts-emit-canonical-check b 0 end 16 100 20 44 0) -1)
+         (fx= (h/hsts-emit-canonical-check b 0 end 0 100 20 8 0) -14)
+         (fx= (h/hsts-fields-size -1 t t) -1)
+         (fx= (h/hsts-emit-from-fields-check -1 t t 44 0) -1)
+         (fx= (u8-vec-ref d4 0) 109) (refusal-loop b (fx- n 1) m4 i2 d4)))))
+;; One warm full-API iteration, with caller-provided vectors and raw accessor probes.
+(def- warm-loop ((b &u8-vec) (n i64) (m !i64-vec) (it !i64-vec) (dst !u8-vec)) -> i64
+  (if (fx<= n 0) 0
+    (let* ((end (fx- (u8-vec-len b) 3))
+           ((m1 !i64-vec) (h/hsts-validate-into b 0 end 9 100 20 m))
+           (a (access m1))
+           ((m2 !i64-vec) (poison m1 0 0)) (a2 (access m2))
+           ((m3 !i64-vec) (poison m2 0 1)) (a3 (access m3))
+           ((m4 !i64-vec) (poison m3 0 2)) (a4 (access m4))
+           ((i1 !i64-vec) (h/hsts-next-directive-into b 0 end 0 9 100 it))
+           ((d1 !u8-vec) (h/hsts-emit-canonical-into b 0 end 9 100 20 dst 0))
+           ((d2 !u8-vec) (h/hsts-emit-from-fields-into 31536000 t t d1 0))
+           (ok (and (fx> a 0) (fx= a2 -12) (fx= a3 -12) (fx= a4 -12)
+                    (fx= (h/hsts-check b -1152921504606846976 end 0 100 20) -1)
+                    (fx= (h/hsts-check b 0 end 9 100 20) 0)
+                    (fx= (h/hsts-canonical-size b 0 end 9 100 20) 44)
+                    (fx= (h/hsts-emit-canonical-check b 0 end 9 100 20 44 0) 44)
+                    (fx= (h/hsts-fields-size 31536000 t t) 44)
+                    (fx= (h/hsts-emit-from-fields-check 31536000 t t 44 0) 44))))
+      (if ok (warm-loop b (fx- n 1) m4 i1 d2) -99))))
+;; Exercise every public validator refusal kind, plus policy flags 4 and 8.
+;; Case data and vectors are prepared once; repeated refusals must allocate 0 B.
+(def- refusal-matrix ((n i64) (all (list u8-vec)) (bodies (list u8-vec))
+                      (specs (list (list i64))) (left (list (list i64)))
+                      (m !i64-vec) (it !i64-vec) (dst !u8-vec)) -> bool
+  (cond ((fx<= n 0) t)
+        ((null bodies) (refusal-matrix (fx- n 1) all all specs specs m it dst))
+        (t (let* ((b (car bodies)) (end (fx- (u8-vec-len b) 3))
+                  (f (car (car left))) (want (car (cdr (car left))))
+                  (ml (if (fx= want -2) 8 100)) (md (if (fx= want -3) 0 30))
+                  ((out !i64-vec) (h/hsts-validate-into b 0 end f ml md m))
+                  ((item !i64-vec) (h/hsts-next-directive-into b 0 end 0 f ml it))
+                  ((d !u8-vec) (h/hsts-emit-canonical-into b 0 end f ml md dst 0)))
+             (and (fx= (h/hsts-meta-rc out) want)
+                  (fx= (h/hsts-check b 0 end f ml md) want)
+                  (fx= (h/hsts-canonical-size b 0 end f ml md) want)
+                  (fx= (h/hsts-emit-canonical-check b 0 end f ml md 64 0) want)
+                  (fx<= (i64-vec-ref item 0) 1) (filled d 0)
+                  (refusal-matrix n all (cdr bodies) specs (cdr left) out item d))))))
+;; Prepared rejection corpus spans arguments, budgets, grammar, cap and policy.
+(def- matrix-probe ((n i64)) -> bool
+  (let* ((bodies (list (wire "max-age=1" 0) (wire "max-age=1" 0) (wire "max-age=1" 0)
+           (wire ";max-age=1" 0) (wire "@;max-age=1" 0) (wire "x;max-age=1" 0)
+           (wire "max-age=1; MAX-AGE=2" 0) (wire "includeSubDomains" 0)
+           (wire "max-age=-1" 0) (wire "max-age=1000000000000" 0) (wire "max-age=1; preload=1" 0)
+           (wire "max-age=0" 0) (wire "max-age=31536000; preload" 0)
+           (wire "max-age=1; a;b;c;d;e;f;g;h;i;j;k;l;m;n;o;p;q" 0)
+           (wire "max-age=1; x=\"unterminated" 0)))
+         (specs (list (list 16 -1) (list 0 -2) (list 0 -3) (list 0 -4) (list 0 -5)
+           (list 0 -6) (list 0 -7) (list 0 -8) (list 0 -9) (list 0 -10) (list 0 -11)
+           (list 4 -12) (list 8 -12) (list 1 -13) (list 1 -9))))
+    (refusal-matrix n bodies bodies specs specs (h/hsts-meta-new) (i64-vec-make 8 0) (u8-vec-make 64 165))))
+;; Public probe takes iteration count; setup is identical at every count.
+(def gc-probe ((n i64)) -> i64
+  (let* ((b (wire "max-age=\"31536000\"; includeSubDomains; preload; x=\"a;b\"; y=token" 0))
+         (r (warm-loop b n (h/hsts-meta-new) (i64-vec-make 8 0) (u8-vec-make 44 0)))
+         (ok (refusal-loop b n (h/hsts-meta-new) (i64-vec-make 8 0) (u8-vec-make 44 109))))
+    (if (and ok (matrix-probe n)) r -99)))
+;; Plant allocations that must be detected by the exact same GC stats comparison.
+(def- planted-loop ((n i64) (sum i64)) -> i64
+  (if (fx<= n 0) sum
+    (let ((v (i64-vec-make 12 n))) (planted-loop (fx- n 1) (fx+ sum (i64-vec-ref v 0))))))
+;; Positive control for zero-GC measurement, never used by production paths.
+(def gc-planted ((n i64)) -> i64 (planted-loop n 0))
+;; Long quoted zero digits exercise both independent self-tail numeric loops.
+(def- long-zero () -> u8-vec
+  (let* (((b !u8-vec) (u8-vec-make 200010 48))
+         ((b1 !u8-vec) (copy "max-age=\"" 0 b 0)))
+    (u8-vec-set b1 200009 34)))
+;; Stress runs in main, including compact Wasm with no tail-call instructions.
+(def- stress () -> bool
+  (let ((b (long-zero)))
+    (and (fx= (gc-probe 5000) 0) (fx= (h/hsts-check b 0 200010 0 200010 20) 0)
+         (fx= (iter-loop b 0 200010 0 0 0 (i64-vec-make 8 0)) 1))))
+;; Pure throughput loop retains exact validation outputs.
+(def- timing-loop ((b &u8-vec) (n i64) (sum i64) (m !i64-vec)) -> i64
+  (if (fx<= n 0) sum
+    (let (((out !i64-vec) (h/hsts-validate-into b 0 (fx- (u8-vec-len b) 3) 8 100 20 m)))
+      (timing-loop b (fx- n 1) (fx+ sum (h/hsts-meta-rc out)) out))))
+;; Pure timing workload; the runner supplies the thin clock adapter and workspace.
+(def throughput ((b &u8-vec) (n i64) (m !i64-vec)) -> i64 (timing-loop b n 0 m))
+;; Signed reference slots are bounded fixnums, with relative offsets relocated.
+(def- expected ((b &u8-vec) (p i64) (start i64) (offset bool)) -> i64
+  (let ((v (u64->i64 (u8-vec-u64-at b p))))
+    (if (fixnump v) (if (and offset (fx>= v 0)) (fx+ v start) v) -99)))
+;; Compare EVERY validator slot, including reset/error slots, and tail canaries.
+(def- oracle-meta ((b &u8-vec) (p i64) (start i64) (m &i64-vec) (i i64)) -> bool
+  (if (fx>= i 12) (and (fx= (i64-vec-ref m 12) 77) (fx= (i64-vec-ref m 13) 77))
+    (and (fx= (i64-vec-ref m i) (expected b (fx+ p (fx* i 8)) start (fx= i 1)))
+         (oracle-meta b p start m (fx+ i 1)))))
+;; Compare all eight iterator slots; only slots 1..5 contain source offsets.
+(def- oracle-iter-slots ((b &u8-vec) (p i64) (start i64) (m &i64-vec) (i i64)) -> bool
+  (if (fx>= i 8) (and (fx= (i64-vec-ref m 8) 77) (fx= (i64-vec-ref m 9) 77))
+    (and (fx= (i64-vec-ref m i)
+              (expected b (fx+ p (fx* i 8)) start (and (fx>= i 1) (fx<= i 5))))
+         (oracle-iter-slots b p start m (fx+ i 1)))))
+;; Replay local iteration even for globally refused headers, ending on rc <= 0.
+(def- oracle-iter ((b &u8-vec) (p i64) (left i64) (start i64) (end i64) (cursor i64)
+                   (f i64) (m !i64-vec)) -> bool
+  (if (fx<= left 0) nil
+    (let* (((out !i64-vec) (h/hsts-next-directive-into b start end cursor f 4096 m))
+           (r (i64-vec-ref out 0)) (next (i64-vec-ref out 1)))
+      (and (oracle-iter-slots b p start out 0)
+           (if (fx<= r 0) (fx= left 1)
+             (and (fx> next cursor) (oracle-iter b (fx+ p 64) (fx- left 1) start end next f out)))))))
+;; Exact canonical bytes against the reference, never a substring/string roundtrip.
+(def- oracle-bytes ((b &u8-vec) (p i64) (d &u8-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (fx= (u8-vec-ref b (fx+ p i)) (u8-vec-ref d (fx+ 3 i)))
+         (oracle-bytes b p d (fx+ i 1) n))))
+;; Both writer families must agree with the independent bytes; failures write none.
+(def- oracle-writers ((b &u8-vec) (cp i64) (n i64) (start i64) (end i64) (f i64)
+                      (size i64) (m &i64-vec)) -> bool
+  (let* ((room (if (fx< size 0) 64 (fx+ n 6)))
+         ((d !u8-vec) (h/hsts-emit-canonical-into b start end f 4096 30 (u8-vec-make room 165) 3)))
+    (and (fx= (h/hsts-check b start end f 4096 30) (h/hsts-meta-rc m))
+         (fx= (h/hsts-canonical-size b start end f 4096 30) size)
+         (fx= (h/hsts-emit-canonical-check b start end f 4096 30 room 3) size)
+         (if (fx< size 0) (and (fx= n 0) (filled d 0))
+           (let* ((age (h/hsts-meta-max-age m)) (inc (fx= (h/hsts-meta-has-include-subdomains m) 1))
+                  (pre (fx= (h/hsts-meta-has-preload m) 1))
+                  ((fields !u8-vec) (h/hsts-emit-from-fields-into age inc pre (u8-vec-make room 165) 3)))
+             (and (fx= n size) (fx= (h/hsts-fields-size age inc pre) n)
+                  (fx= (h/hsts-emit-from-fields-check age inc pre room 3) n)
+                  (oracle-bytes b cp d 0 n) (oracle-bytes b cp fields 0 n)
+                  (fx= (u8-vec-ref d 0) 165) (fx= (u8-vec-ref d 2) 165)
+                  (fx= (u8-vec-ref d (fx+ n 3)) 165) (fx= (u8-vec-ref d (fx+ n 5)) 165)
+                  (fx= (u8-vec-ref fields 2) 165) (fx= (u8-vec-ref fields (fx+ n 3)) 165)))))))
+;; Records: 120-byte header (length, flags, 12 slots, iter count, size, byte count),
+;; eight-slot iterator records, canonical bytes, raw source. Workspaces are reused.
+(def- oracle-loop ((b &u8-vec) (p i64) (count i64) (m !i64-vec)) -> i64
+  (cond ((fx= p (u8-vec-len b)) count)
+        ((fx> (fx+ p 120) (u8-vec-len b)) -99)
+        (t (let* ((n (u8-vec-u32-at b p)) (f (u8-vec-u32-at b (fx+ p 4)))
+                  (items (u8-vec-u32-at b (fx+ p 104))) (size (expected b (fx+ p 108) 0 nil))
+                  (cn (u8-vec-u32-at b (fx+ p 116))) (ip (fx+ p 120))
+                  (cp (fx+ ip (fx* items 64))) (start (fx+ cp cn)) (end (fx+ start n)))
+             (if (or (fx> end (u8-vec-len b)) (fx<= items 0)) -99
+               (let* (((out !i64-vec) (h/hsts-validate-into b start end f 4096 30 m))
+                      (ok (and (oracle-meta b (fx+ p 8) start out 0)
+                               (oracle-iter b ip items start end start f (i64-vec-make 10 77))
+                               (oracle-writers b cp cn start end f size out))))
+                 (if ok (oracle-loop b end (fx+ count 1) out) (fx- 0 (fx+ count 100)))))))))
+;; Pure external-reference adapter; the runner's CLI supplies file bytes.
+(def oracle ((data str)) -> str
+  (let ((n (oracle-loop (copy data 0 (u8-vec-make (len data) 0) 0) 0 0 (i64-vec-make 14 77))))
+    (if (fx>= n 50000) (cat "HSTS_ORACLE_OK COUNT=" (str n)) (cat "HSTS_ASSERT oracle index=" (str n)))))
+;; Explicit assertion strings distinguish semantic mutant kills from crashes.
+(def main () -> str
+  (cond ((not (errors 0)) "HSTS_ASSERT errors0") ((not (errors 3)) "HSTS_ASSERT errors3")
+        ((not (grammar)) "HSTS_ASSERT grammar") ((not (metadata)) "HSTS_ASSERT metadata")
+        ((not (and (emitters) (writer-boundaries))) "HSTS_ASSERT emitters")
+        ((not (and (iterators) (iterator-spans) (iterator-bounds) (iterator-length) (quote-boundary))) "HSTS_ASSERT iterators")
+        ((not (messages)) "HSTS_ASSERT messages")
+        ((not (byte-classes 0)) "HSTS_ASSERT byte-classes")
+        ((not (policy-metadata)) "HSTS_ASSERT policy-metadata")
+        ((not (stress)) "HSTS_ASSERT stress") (t "HSTS_CHECKED_OK ALL_TESTS_PASSED")))
