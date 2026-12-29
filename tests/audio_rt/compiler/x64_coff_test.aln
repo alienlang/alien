@@ -400,6 +400,22 @@
             (cons "M13e" (funcall forge (list 15 132 7 0 0 0 72 141 139 8 1 0 0 137 1) "unauthorized base-reg store"))))
     (list (cons "M13-no-rp" nil))))
 
+;; Reject unordered runtime-function records, overlapping ends, and ends in alignment padding.
+;; Swapping two intact records leaves their section-symbol relocations and unwind programs valid.
+(def- t-pdata-span-guards () -> bool
+  (let ((p (kw1/w1-gain-mix t)))
+    (if-some ((bs (emit-coff p)) (obj (decode-coff bs)))
+      (let* ((rs (cd/coffdecobj-pdata-recs obj)) (a (car rs)) (b (nth 1 rs))
+             (pd (cd/coffdecobj-pdata obj)) (ao (cd/coffpdatarec-off a)) (bo (cd/coffpdatarec-off b))
+             (swapped (patch-sec (patch-sec bs obj ".pdata" ao (sub pd bo (fx+ bo 12))) obj ".pdata" bo (sub pd ao (fx+ ao 12))))
+             (overlap (patch-sec bs obj ".pdata" (fx+ ao 4) (bytes-u32 (fx+ (cd/coffpdatarec-begin b) 1))))
+             (padding (patch-sec bs obj ".pdata" (fx+ ao 4) (bytes-u32 (fx+ (cd/coffpdatarec-end a) 1)))))
+        (and (null (au/audit-x64-coff p bs))
+             (must-reject-with p swapped ".pdata records overlap or are out of order")
+             (must-reject-with p overlap ".pdata records overlap or are out of order")
+             (must-reject-with p padding ".pdata EndAddress mismatch")))
+      nil)))
+
 ;; ---- 4. Optional `lld-link` Cross-Link Check ----
 
 ;; Cross-link a generated COFF `.obj` via `lld-link` if available, else print `[SKIP]`.
@@ -595,6 +611,7 @@
   (+ (check "positive audits" (t-positive-audits))
      (check "software unwind walker" (t-unwind-walker))
      (check "negative mutants" (t-negative-mutants))
+     (check "COFF .pdata span and ordering guards" (t-pdata-span-guards))
      (check "unwind 61-bit wrap guard" (t-unwind-wrap-guard))
      (check "COFF alloc/O(N^2) bomb guards" (t-coff-bomb-guards))
      (check "COFF linear audit guards" (t-coff-audit-linear-guards))
