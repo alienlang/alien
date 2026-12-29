@@ -541,6 +541,23 @@
             (progn (print (cat "[PASS] " label ": native " family " slab, affinity offsets, pthread tails and compiled Pool/Job match; arm64 Linux and Darwin literals pinned")) 0)
             (progn (print-err (cat "[FAIL] " label ": " (at r 1) (at r 2))) 1))))))
 
+  ;; Compare the scalar leaf with its pin for one target. The object is the production one, and its header comes from the
+  ;; Alien-S definition, whose types neither the C declaration nor the linker compares.
+  (def- check-scalar-leaf ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((label (cat "abi pins scalar leaf " c-target)) (stem (cat dir "/scalar_leaf_" c-target)) (abi (cat stem ".h")))
+      (if (null cc) (tc/skip (cat label ": clang not found"))
+        (let* ((b (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" tgt (cat stem ".o")
+                                             "--emit-header" abi)
+                                       (if (equal c-target "ios") (list "--minos" "15.0") nil)) ""))
+               (r (if (fx= (at b 0) 0)
+                    (sh/exec-cmd (append (compiler-argv cc c-target)
+                                         (append (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) "") (list "-x" "c" "-fsyntax-only" "-")))
+                                 (ap/leaf-probe-text abi))
+                    b)))
+          (if (fx= (at r 0) 0)
+            (progn (print (cat "[PASS] " label ": the Alien-S definition has the pinned type")) 0)
+            (progn (print-err (cat "[FAIL] " label ": " (at r 1) (at r 2))) 1))))))
+
   ;; The source text of the top-level form that starts at i.
   (def- form-text ((src str) (i i64) (j i64) (depth i64)) -> str
     (let ((c (byte src j)))
@@ -690,6 +707,9 @@
               (h/worker-job exe root "tok-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins tokenizer leaf wasm32:")
               (h/worker-job exe root "open-steps" (list (or cl "")) 1 1 "abi pins native open steps:")
               (h/worker-job exe root "pool-host" (list (or cl "")) 1 1 "abi pins pool host source:")
+              (h/worker-job exe root "scalar-host" (list (or cl "") "x86-64-none" "host") 1 1 "abi pins scalar leaf host:")
+              (h/worker-job exe root "scalar-ios" (list (or cl "") "aarch64-apple-ios" "ios") 1 1 "abi pins scalar leaf ios:")
+              (h/worker-job exe root "scalar-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins scalar leaf wasm32:")
               (h/worker-job exe root "harness-jobs" (list jni-dir) 1 1 "abi pins: only this suite"))
         (append (bridge-specs exe root) (probe-specs (jobs root t t) exe root jni-dir 0)))))
 
@@ -704,6 +724,8 @@
                 (check-text-leaf dir (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
                ((and (member id (list "tok-host" "tok-wasm32")) (fx= (len args) 3))
                 (check-tok-leaf dir (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
+               ((and (member id (list "scalar-host" "scalar-ios" "scalar-wasm32")) (fx= (len args) 3))
+                (check-scalar-leaf (absolute dir) (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
                ((and (equal id "open-steps") (fx= (len args) 1))
                 (check-open-steps dir (if (equal (car args) "") nil (car args))))
                ((and (equal id "pool-host") (fx= (len args) 1))

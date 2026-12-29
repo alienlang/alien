@@ -207,17 +207,29 @@
                   cnt 1)))
               (t (fold-su-lines (cdr ls) mc (fx+ nc sz) q4 (fx+ cnt 1)))))))))
 
-  ;; Verify -fstack-usage .su call-chain ceiling: all-static, i8mm (max-core + non-core <= 8192, non-core <= 4096
-  ;; and q4_0 <= 768), and non-i8mm tiers total <= 4096. A DotProd leaf that the i8mm tier calls uses at most 768 bytes, which
-  ;; the compiler certifies in build_scalar.aln, so that chain stays below 8192 as well.
-  (def- check-su-file ((su-path str) (is-i8mm bool) (label str)) -> i64 (!io !fs-ro)
+  ;; The shared zero-fill leaf lives in the scalar object, whose call chains build_scalar.aln caps at 768 stack bytes
+  ;; (pinned by the unit-lists check in kernel_builds/common.aln). A caller charges those bytes like any normal leaf.
+  (def- zero-leaf-stack () -> i64 768)
+
+  ;; True when the unit's assembly calls the shared zero-fill leaf. Compiler output keeps no comments, so any mention
+  ;; is a call; a false positive only overcharges.
+  (def- calls-zero-leaf-p ((lines (list str))) -> bool
+    (cond ((null lines) nil)
+          ((s/contains (car lines) "ampk_zero_f32") t)
+          (t (calls-zero-leaf-p (cdr lines)))))
+
+  ;; Verify -fstack-usage .su call-chain ceiling: all-static, i8mm (max-core + non-core + shared leaf <= 8192,
+  ;; non-core <= 4096 and q4_0 <= 768), and non-i8mm tiers total <= 4096. A DotProd leaf that the i8mm tier calls uses at
+  ;; most 768 bytes, which the compiler certifies in build_scalar.aln, so that chain stays below 8192 as well.
+  (def- check-su-file ((su-path str) (is-i8mm bool) (leaf i64) (label str)) -> i64 (!io !fs-ro)
     (let* ((r (fold-su-lines (s/split-lines (if (sh/file-p su-path) (read-file su-path) "")) 0 0 0 0))
-           (bad (car r)) (mc (car (cdr r))) (nc (car (cdr (cdr r)))) (q4 (cdr (cdr (cdr r)))) (chain (fx+ mc nc)))
+           (bad (car r)) (mc (car (cdr r))) (nc (car (cdr (cdr r)))) (q4 (cdr (cdr (cdr r)))) (chain (fx+ (fx+ mc nc)
+               leaf)))
       (cond
         ((fx> bad 0) (print-err (cat "[FAIL] stack-usage " (cat label ": missing/dynamic/malformed .su entry"))) 1)
         ((and is-i8mm (or (fx> chain 8192) (fx> nc 4096) (fx> q4 768)))
          (print-err (cat "[FAIL] stack-usage " (cat label (cat ": i8mm chain " (cat (str chain) (cat " non-core " (cat
-             (str nc) (cat " q4_0 " (str q4))))))))) 1)
+             (str nc) (cat " q4_0 " (cat (str q4) (cat " leaf " (str leaf))))))))))) 1)
         ((and (not is-i8mm) (fx> chain 4096))
          (print-err (cat "[FAIL] stack-usage " (cat label (cat ": tier total stack " (cat (str chain) " > 4096"))))) 1)
         (t 0))))
@@ -260,7 +272,8 @@
                (su-bad (cond
                          ((equal opt "-O0") 0)
                          ((and (s/contains (car u) "ampk_tier_") (not (s/contains (car u) "wasm")))
-                          (check-su-file su-path (s/contains (car u) "i8mm") label))
+                          (check-su-file su-path (s/contains (car u) "i8mm")
+                                         (if (calls-zero-leaf-p lines) (zero-leaf-stack) 0) label))
                          ((s/contains (car u) "ampk_run")
                           (check-attn-frame (s/split-lines (if (sh/file-p su-path) (read-file su-path) "")) label))
                          (t 0)))

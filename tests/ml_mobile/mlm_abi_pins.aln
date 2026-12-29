@@ -7,8 +7,8 @@
 (module mlm_abi_pins
   (import str :as s)
   (import ml_mobile.ampk_defs :as ad)
-  (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-text row-count step-probe-text shader-records
-          pool-probe-text)
+  (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-text row-count step-probe-text
+          shader-records pool-probe-text leaf-probe-text)
 
   ;; One compiled probe. target is "host", "a64", "ios", "macos", "armv7" or "wasm32" and lang "c" or "c++". The status
   ;; codes are defined only in ampk.h and ampk_numerics.h includes ../ampk.h, so order names which header is first:
@@ -374,6 +374,10 @@
           (FnTypes (list "ampk_open_ledger_set") "int64_t (*)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t)")
           (FnTypes (list "ampk_open_parse_u64") "int64_t (*)(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t)")))
 
+  ;; The leaf of ampk_scalar_s.als that C calls outside the tier tables. A narrower count would still link on every target.
+  (def- leaf-rows () -> (list Row)
+    (list (FnTypes (list "ampk_zero_f32") "void (*)(float *, size_t)")))
+
   ;; Exact types of the header functions that ampk_open_host_s.als names for calls as plain words, and of the public ones
   ;; that ampk_open_api_s.als defines with plain words. Nothing else would notice a change. adapter-rows has the other two
   ;; public ones.
@@ -615,7 +619,7 @@
         (let* ((c (equal (probe-lang p) "c"))
                (words (append (format-consts) (runtime-consts) (if c (append (file-consts) (if (fx= w 8) (metal-consts) nil)) nil)))
                (consts (const-rows (s/split-ws (string-join words " "))
-                         (append (if (equal (probe-target p) "host") (posix-rows) nil) (wire-rows) (type-rows) (open-rows) (adapter-rows)
+                         (append (if (equal (probe-target p) "host") (posix-rows) nil) (wire-rows) (type-rows) (open-rows) (leaf-rows) (adapter-rows)
                                  (fn-rows (probe-lang p)) (bound-rows) (if wasm (wasm-rows) nil)
                                  (if c (cons (MaxAlign "ampk_xxh64_state" 8) (append (file-rows (probe-target p)) (if wasm nil (metal-rows)))) nil) status)))
                (common (struct-rows (append (if c (append (attn-structs) (bridge-structs w) (file-structs)) nil) (fixed-structs))
@@ -729,6 +733,10 @@
   (def step-probe-text ((abis (list str))) -> str
     (if (null abis) (bytes-concat (render (step-rows) "c" nil nil))
       (cat "#include \"" (car abis) "\"\n" (step-probe-text (cdr abis)))))
+
+  ;; The same for the scalar leaf and the header that build_scalar.aln writes from its definition.
+  (def leaf-probe-text ((abi str)) -> str
+    (cat "#include \"" abi "\"\n" (bytes-concat (render (leaf-rows) "c" nil nil))))
 
   ;; The source text of a probe. records is the text of shader-records.
   (def probe-text ((p Probe) (records str) (negate bool)) -> str !fs-ro

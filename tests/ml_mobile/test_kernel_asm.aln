@@ -389,6 +389,11 @@
           ((map-get wrappers (car tails)) (bad-zero-tails (cdr tails) wrappers))
           (t 1)))
 
+  ;; The targets of a wrapper's outlined zero-fill tail: the C library call and the shared leaf, which wrappers may
+  ;; call directly. bad-zero-tails still requires every incoming edge to be a wrapper tail branch.
+  (def- zero-tail-target-p ((tgt str) (apple bool)) -> bool
+    (or (equal tgt (if apple "bzero" "memset")) (equal tgt "ampk_zero_f32")))
+
   ;; Charge local entries to their owner too. An edge from another function cannot inherit a wrapper's rights.
   (def- scan-stack-calls ((lines (list str)) (chk-i8 bool) (apple bool) (cur-sec str) (sec-fn (map str str))
                           (lvl i64) (caller str) (owners (map str str)) (external (map str bool))
@@ -416,7 +421,7 @@
                          (put wrappers owner (and (fx= lvl 1) (equal m "b") (get-or wrappers owner t)))
                          wrappers))
              (fn (asm-symbol caller apple))
-             (zero-tail (and call-p (fx= lvl 0) (equal m "b") (equal tgt (if apple "bzero" "memset"))
+             (zero-tail (and call-p (fx= lvl 0) (equal m "b") (zero-tail-target-p tgt apple)
                              (equal (get-or owners caller "") caller) (not (has external caller))
                              (s/starts-with fn "OUTLINED_FUNCTION_")
                              (s/digits-p (sub fn (len "OUTLINED_FUNCTION_") (len fn)))))
@@ -562,6 +567,21 @@
         (progn (print "[PASS] i8mm stack audit: 25 negative outline/alias/subsection/multi-label controls rejected") 0)
         (progn (print-err "[FAIL] i8mm stack audit: wrong outlined branch permissions") 1))))
 
+  ;; A wrapper or single may call the shared zero-fill leaf directly or through an outlined tail, like memset. Cores,
+  ;; helpers and bare leaves may not, a tail still needs a wrapper-only incoming edge, and no lookalike name passes.
+  (def- zero-leaf-tail-canary () -> i64 !io
+    (let* ((tail (list "b OUTLINED_FUNCTION_0" "OUTLINED_FUNCTION_0:" "mov x0, x8" "b ampk_zero_f32"))
+           (mac (list "b _OUTLINED_FUNCTION_0" "_OUTLINED_FUNCTION_0:" "b _ampk_zero_f32"))
+           (direct (list "bl ampk_zero_f32"))
+           (alias (list "b OUTLINED_FUNCTION_0" "OUTLINED_FUNCTION_0:" "b ampk_zero_f32.1")))
+      (if (and (fx= (count-asm-stack-bad direct t nil 1) 0) (fx= (count-asm-stack-bad direct t nil 2) 0)
+               (fx= (count-asm-stack-bad tail t nil 1) 0) (fx= (count-asm-stack-bad mac t t 1) 0)
+               (fx= (count-asm-stack-bad direct t nil 3) 1) (fx= (count-asm-stack-bad direct t nil 0) 1)
+               (fx= (count-asm-stack-bad (append tail (list "helper:" "b OUTLINED_FUNCTION_0")) t nil 1) 1)
+               (fx= (count-asm-stack-bad alias t nil 1) 1))
+        (progn (print "[PASS] i8mm stack audit: wrappers and their outlined tails may call the shared zero-fill leaf") 0)
+        (progn (print-err "[FAIL] i8mm stack audit: wrong permissions for the shared zero-fill leaf") 1))))
+
   ;; A helper (cloned or direct) must be locally defined, not global or unresolved. Its own calls remain leaf-level.
   (def stack-call-canary () -> i64 !io
     (let* ((calls (list "bl i8mm_pack_a8_256_8t.1" "b i8mm_q4k_term.23" "bl i8mm_q4k_term"))
@@ -569,7 +589,7 @@
            (missing (list "bl i8mm_q4k_term.1" "i8mm_q4k_term.2:" "ret"))
            (bad (list "bl i8mm_q4k_term." "bl i8mm_q4k_term.1.2" "bl i8mm_q4k_term.1x" "bl __stack_chk_fail.1"
                       "bl i8mm_dot_q6_k_4r_core.1" "b ampk_dot_q4_0_l2_a8_32_i8mm.2" "bl other.1")))
-      (fx+ (stack-tail-canary)
+      (fx+ (fx+ (stack-tail-canary) (zero-leaf-tail-canary))
            (if (and (fx= (count-asm-stack-bad good t nil 3) 0) (fx= (count-asm-stack-bad bad t nil 3) (len bad))
                     (fx= (count-asm-stack-bad good t nil 0) (len calls))
                     (fx= (count-asm-stack-bad missing t nil 3) 1)

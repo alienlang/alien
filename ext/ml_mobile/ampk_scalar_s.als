@@ -387,3 +387,11 @@
 (def ampk_dot_q6_k_mt_a8_256_scalar
     ((h (ptr u8)) (hs usize) (q (ptr u8)) (qs usize) (a (ptr u64)) (m usize) (n usize) (out (ptr f32 mut))) -> usize
   (return (call-leaf scalar_k_mt h hs q qs a m n out 1)))
+
+;; Zero the outputs of an empty reduction, for every tier. n counts floats at the native width. If n is 0, out may be null.
+(def ampk_zero_f32 ((out (ptr f32 mut)) (n usize)) -> void
+  (let ((i usize 0))
+    (while (u< i n)
+      (ptr-put-f32! out i 0.0)
+      (set! i (+ i 1))))
+  (return))
