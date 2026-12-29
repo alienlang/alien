@@ -55,6 +55,7 @@
 (import devtools.par_check :as par)
 (import pre_push.coauthor :as coa)
 (import pre_push.docs_layout :as dl)
+(import pre_push.fn_size :as fz)
 (import pre_push.playground :as pg)
 (import pre_push.workload_pins :as wp)
 ;; Lowercases ASCII uppercase bytes 'A'..'Z' in s in O(N) using !strbuf.
@@ -2078,7 +2079,7 @@
                      (e00 (if (eq layout 'bad) (cons "invalid non-directory entry at src/air, src/air/rt, or src/air/rt/x64_tmpl" e00a) e00a))
                      (e0 (if (and (contains-str-p all-paths "README.md") (not allow-readme))
                            (cons "direct README.md edit/deletion blocked (route via alien docs or set ALIEN_ALLOW_README=1 for update-bench-docs)" e00)
-                           e00)) (e1 (check-blob-paths-loop "" check-paths modes blobs layout e0))
+                           e00)) (e1 (fz/fn-size-errs "HEAD" "" tr-sha nil (tmpl-shards-flat) (tmpl-shards-nested) (check-blob-paths-loop "" check-paths modes blobs layout e0)))
                      (e2 (run-freeze-gate (split-nul (at r-st 1)) (split-nul (at r-rw 1)) blobs e1))
                      (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats e2))
                      (e4 (run-batched-fmt-check "" (drop-pure-moves tr-sha (list "--staged") (filter-fmt-aln check-paths layout nil) del-paths base-layout) blobs e3)) (bud "bench/perf_guard/budgets.json")
@@ -2128,7 +2129,7 @@
                        (e00 (if (eq layout 'bad) (cons "invalid non-directory entry at src/air, src/air/rt, or src/air/rt/x64_tmpl" e00a) e00a))
                        (e0 (if (and (contains-str-p all-paths "README.md") (not allow-readme))
                              (cons "direct README.md edit/deletion blocked (route via alien docs or set ALIEN_ALLOW_README=1 for update-bench-docs)" e00)
-                             e00)) (e1 (check-blob-paths-loop head-sha check-paths modes blobs layout e0))
+                             e00)) (e1 (fz/fn-size-errs (if pr base0 mb-sha) head-sha trusted-sha pr (tmpl-shards-flat) (tmpl-shards-nested) (check-blob-paths-loop head-sha check-paths modes blobs layout e0)))
                        (e2 (run-freeze-gate (split-nul (at r-st 1)) (split-nul (at r-rw 1)) blobs e1))
                        (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats (check-tier1-list head-sha del-paths all-paths e2)))
                        (pol-r (load-protected-policy trusted-sha head-sha)) (pol (at pol-r 1)) (e3b (cond ((equal (at pol-r 0) "error")
@@ -2955,11 +2956,11 @@
       (if (or (not (fx= (at has-lib 0) 0)) (fx= (len run-bin) 0)) f0
         (let* ((td (sh/mktemp-dir "prepush-legacy-st-")) (tf (cat td "/a.tar"))
                (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/perf_guard_verdict.aln" "tools/scripts/pre_push/coauthor.aln"
-                       "tools/scripts/pre_push/docs_layout.aln" "tools/scripts/pre_push/playground.aln" "tools/scripts/pre_push/workload_pins.aln") ""))
+                       "tools/scripts/pre_push/docs_layout.aln" "tools/scripts/pre_push/fn_size.aln" "tools/scripts/pre_push/playground.aln" "tools/scripts/pre_push/workload_pins.aln") ""))
                (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") (vec 1 "" "")))
                (rr (if (fx= (at rx 0) 0) (sh/exec-cmd (list "env" "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST=1" run-bin "--lib-dir" (cat td "/lib") (cat td "/tools/scripts/check_pre_push.aln") "--self-test") "") (vec 1 "" "")))
                (_rm (sh/rm-rf td)))
-          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict} + pre_push/{coauthor,docs_layout,playground,workload_pins}, no perf_guard/) passes --self-test" f0)))))))
+          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict} + pre_push/{coauthor,docs_layout,fn_size,playground,workload_pins}, no perf_guard/) passes --self-test (it takes HEAD, so commit a new module of the gate first)" f0)))))))
 ;; CLI entry point
 ;; True when Git confirms the cwd is the repo root. The gates read root-relative paths, so elsewhere (or under `diff.relative`) they would miss changes.
 (def- at-repo-root-p () -> bool (!exec !try)

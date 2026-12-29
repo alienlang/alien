@@ -1,0 +1,240 @@
+;;; tools/scripts/pre_push/fn_size.aln -- Refuses a change that turns the size lint of Phase 0 red, such as a function over 150 lines.
+;;;
+;;; `build/alien-test --only 0` runs that lint over src/, tools/ and lib/, but only in CI. Here the same code, lib/devtools/size_lint.aln,
+;;; judges the whole result of a commit, a push or a pull request (its merge into the base) against the whole tree before it. Each side is
+;;; checked with its own ratchet, and each file by the limit of the folder where it is.
+;;; - A long function is old when the tree before has one of the same name that is at least as long, in any file, and as often. So a
+;;;   function may move, and a file may move, swap or split. An entry of tools/size_ratchet.sexp, a symlink and a pair `x.als` and
+;;;   `x.aln` are old in the same way, by their name without the folder. Everything else is old at the same path only.
+;;; - New are also: an entry that is left behind, one waiver too many, and a folder named like a source.
+;;; - A file with the same text on both sides, no entry and no waiver adds the same to both. So only the other files are read, and the
+;;;   shards of the x86-64 template when one side has the whole generated set and the other does not.
+;;; - A finding is old when one of these has it, at any path: for a commit HEAD, the merged commit or the trusted ref, for a push the fork points or
+;;;   the trusted ref. When the trusted ref already holds the pushed commit, only the base counts. A pull request that Git can not merge
+;;;   is judged alone, against its fork points and the base.
+;;; - A long function that gets another name is new, because only the name and the length tell which one it is.
+;;; Not seen here:
+;;; - A new long function with the name of another one that the same change deletes or shortens. The number of long ones does not grow.
+;;; - In a shallow clone Git may miss a fork point, and then an old finding of the topic counts as new.
+(module pre_push.fn_size
+  (import devtools.size_lint :as sl)
+  (import sh :as sh)
+  (import str :as s)
+  (export fn-size-errs)
+
+  (def- ratchet () -> str "tools/size_ratchet.sexp")
+  (def- tops () -> (list str) (list "--" "src" "tools" "lib"))
+  (def- waiver () -> str "lint:allow-long-fn")
+  (def- git ((args (list str)) (input str)) -> (vec any) !exec (sh/exec-cmd (append (list "git" "-c" "core.hooksPath=/dev/null") args) input))
+  ;; What Git prints for `args`, or "" when it fails.
+  (def- git-out ((args (list str))) -> str !exec (let ((r (git args ""))) (if (fx= (at r 0) 0) (at r 1) "")))
+  (def- first-line ((txt str)) -> str (let ((ls (s/split-lines txt))) (if (null ls) "" (s/trim (car ls)))))
+
+  ;; ---- Files of a tree ----
+
+  ;; `MODE ID` of each file below the three folders in the tree or commit `rev`, or nil when Git fails.
+  (def- tree ((rev str)) -> any !exec
+    (let ((r (git (append (list "ls-tree" "-r" "-z" rev) (tops)) ""))) (if (fx= (at r 0) 0) (tree-rows (s/split-char (at r 1) 0) (make-map)) nil)))
+  ;; Each row is `MODE TYPE ID<tab>PATH`.
+  (def- tree-rows ((rows (list str)) (m any)) -> any
+    (if (null rows) m
+      (let* ((x (car rows)) (tab (s/index-of x "\t")))
+        (tree-rows (cdr rows) (if (fx< tab 0) m (let ((ws (s/split-char (sub x 0 tab) 32))) (put m (sub x (fx+ tab 1) (len x)) (cat (car ws) " " (nth 2 ws)))))))))
+  (def- entry ((t0 any) (p str)) -> str (get-or t0 p ""))
+  (def- link-p ((t0 any) (p str)) -> bool (s/starts-with (entry t0 p) "120000 "))
+  (def- id-of ((t0 any) (p str)) -> str (let ((e (entry t0 p))) (sub e (fx+ (s/index-of e " ") 1) (len e))))
+
+  (def- source-name-p ((p str)) -> bool (or (s/ends-with p ".aln") (s/ends-with p ".als")))
+
+  ;; Paths in this tree that a generator writes, which Phase 0 passes over: the shards in `flat` or `nested`, if all of one set are there. Any
+  ;; file in the folder of `nested` rules out `flat`.
+  (def- generated ((t0 any) (flat (list str)) (nested (list str))) -> any
+    (let* ((dir (sh/dirname (car nested))) (xs (if (any-below-p t0 (cat dir "/")) nested flat))) (if (all-files-p t0 xs) (add-all xs (make-map)) (make-map))))
+  (def- any-below-p ((t0 any) (dir str)) -> bool (map-fold (lambda ((a bool) (p str) (e str)) -> bool (or a (s/starts-with p dir))) nil t0))
+  (def- all-files-p ((t0 any) (ps (list str))) -> bool (or (null ps) (and (s/starts-with (entry t0 (car ps)) "100") (all-files-p t0 (cdr ps)))))
+  ;; `ps` and the paths that only one of the two sets has.
+  (def- add-changed-state ((ps (list str)) (ga any) (gb any)) -> (list str)
+    (let ((only (lambda ((m any) (n any) (acc (list str))) -> (list str) (map-fold (lambda ((a (list str)) (p str) (v bool)) -> (list str) (if (or (has n p) (member p a)) a (cons p a))) acc m))))
+      (only ga gb (only gb ga ps))))
+
+  ;; True for a path that Phase 0 looks at in this tree, whose generated files are `gen`.
+  (def- policy-p ((t0 any) (p str) (gen any)) -> bool
+    (and (source-name-p p) (s/starts-with (entry t0 p) "100") (not (has gen p))))
+
+  ;; Paths that the trees a and b do not have with the same mode and ID.
+  (def- changed ((a any) (b any)) -> (list str)
+    (map-fold (lambda ((acc (list str)) (p str) (e str)) -> (list str) (if (has b p) acc (cons p acc)))
+      (map-fold (lambda ((acc (list str)) (p str) (e str)) -> (list str) (if (equal e (entry a p)) acc (cons p acc))) nil b) a))
+
+  ;; Text of each blob in `ids`, by its ID. Git prints `ID blob SIZE`, the text and a line feed for each.
+  (def- blobs ((ids (list str))) -> any !exec
+    (if (null ids) (make-map) (let ((r (git (list "cat-file" "--batch") (cat (string-join ids "\n") "\n")))) (if (fx= (at r 0) 0) (blob-rows (at r 1) 0 (make-map)) nil))))
+  (def- blob-rows ((txt str) (i i64) (m any)) -> any
+    (if (fx>= i (len txt)) m
+      (let* ((e (string-find txt "\n" i)) (ws (if (fx< e 0) nil (s/split-char (sub txt i e) 32))))
+        (if (not (fx= (length ws) 3)) nil
+          (let ((from (fx+ e 1)) (n (digits (nth 2 ws) 0 0))) (blob-rows txt (fx+ (fx+ from n) 1) (put m (car ws) (sub txt from (fx+ from n)))))))))
+  ;; Number at the start of `x[i..)`, added to the digits before it.
+  (def- digits ((x str) (i i64) (n i64)) -> i64 (if (and (fx< i (len x)) (digit-p x i)) (digits x (fx+ i 1) (fx+ (fx* n 10) (fx- (at x i) 48))) n))
+  (def- digit-p ((x str) (i i64)) -> bool (and (fx>= (at x i) 48) (fx<= (at x i) 57)))
+
+  ;; `(path . text)` of each path that Phase 0 looks at, in order of the paths, or an error text. The order decides which of two equal findings an old
+  ;; one excuses, so it must be the same against every commit.
+  (def- sources ((t0 any) (ps (list str)) (gen any)) -> any !exec
+    (let* ((use (keep-policy t0 (s/sort-strings ps) gen nil)) (texts (blobs (ids-of t0 use nil)))) (if (null texts) "cannot read the files with git cat-file" (join-texts t0 use texts nil))))
+  (def- keep-policy ((t0 any) (ps (list str)) (gen any) (acc (list str))) -> (list str)
+    (if (null ps) acc (keep-policy t0 (cdr ps) gen (if (policy-p t0 (car ps) gen) (cons (car ps) acc) acc))))
+  (def- ids-of ((t0 any) (ps (list str)) (acc (list str))) -> (list str) (if (null ps) acc (ids-of t0 (cdr ps) (cons (id-of t0 (car ps)) acc))))
+  (def- join-texts ((t0 any) (ps (list str)) (texts any) (acc (list any))) -> (list any)
+    (if (null ps) acc (join-texts t0 (cdr ps) texts (cons (cons (car ps) (get-or texts (id-of t0 (car ps)) "")) acc))))
+
+  ;; ---- Findings ----
+
+  ;; A finding is #(key number text). One of the tree before excuses one with the same key and no larger number. In the key of a lint error a `#`
+  ;; stands for the size, which is the number, and there is no line number.
+  (def- finding ((e str) (srcs (list any))) -> (vec any)
+    (let* ((x (without-line e srcs)) (i (s/index-of x " LOC ")) (j (if (fx>= i 0) i (s/index-of x (cat " `;; " (waiver) "` waivers exceed")))) (from (number-start x j)) (long (s/index-of x " LOC exceeds the 150-LOC fn cap")))
+      (vec (cond ((fx>= from j) x) ((fx>= long 0) (cat "function " (quoted-name (sub x 0 from)))) (t (cat (sub x 0 from) "#" (sub x j (len x))))) (if (fx< from j) (digits x from 0) 0) e)))
+  ;; The name at the end of `PATH SCOPE "NAME": `. A scope may have quotes too.
+  (def- quoted-name ((x str)) -> str (let* ((y (sub x 0 (s/last-index-of x "\""))) (i (s/last-index-of y "\""))) (sub y (fx+ i 1) (len y))))
+  (def- number-start ((x str) (i i64)) -> i64 (if (and (fx> i 0) (digit-p x (fx- i 1))) (number-start x (fx- i 1)) i))
+  ;; The error e without the line number behind its path, or the one of the scanner at its end.
+  (def- without-line ((e str) (srcs (list any))) -> str
+    (cond ((null srcs) (let ((i (s/index-of e " near line "))) (if (fx< i 0) e (sub e 0 i))))
+          ((s/starts-with e (cat (car (car srcs)) ":"))
+           (let* ((n (fx+ (len (car (car srcs))) 1)) (k (skip-digits e n))) (if (fx> k n) (cat (sub e 0 (fx- n 1)) (sub e k (len e))) (without-line e nil))))
+          (t (without-line e (cdr srcs)))))
+  (def- skip-digits ((x str) (i i64)) -> i64 (if (and (fx< i (len x)) (digit-p x i)) (skip-digits x (fx+ i 1)) i))
+
+  ;; Findings of the lint errors `es`, before `acc`.
+  (def- findings ((es (list str)) (srcs (list any)) (acc (list any))) -> (list any) (if (null es) acc (cons (finding (car es) srcs) (findings (cdr es) srcs acc))))
+
+  ;; The findings `fs` that no finding of `old` excuses. Each one there excuses one here, the closest first. The ones that are in both with
+  ;; the same path and line are out of the way before that, so that a copy is named and not its original.
+  (def- not-in ((fs (list any)) (old (list any))) -> (list any) (let ((r (drop-same fs old nil))) (excuse (car r) (cdr r) nil)))
+  (def- drop-same ((fs (list any)) (old (list any)) (acc (list any))) -> (pair (list any) (list any))
+    (if (null fs) (cons (reverse acc) old)
+      (let ((m (same (car fs) old))) (if (null m) (drop-same (cdr fs) old (cons (car fs) acc)) (drop-same (cdr fs) (without m old nil) acc)))))
+  (def- same ((f (vec any)) (old (list any))) -> any (cond ((null old) nil) ((and (equal (at (car old) 2) (at f 2)) (fx>= (at (car old) 1) (at f 1))) (car old)) (t (same f (cdr old)))))
+  (def- excuse ((fs (list any)) (old (list any)) (acc (list any))) -> (list any)
+    (if (null fs) (reverse acc)
+      (let ((m (closest (car fs) old nil))) (if (null m) (excuse (cdr fs) old (cons (car fs) acc)) (excuse (cdr fs) (without m old nil) acc)))))
+  (def- closest ((f (vec any)) (old (list any)) (best any)) -> any
+    (if (null old) best
+      (let ((o (car old))) (closest f (cdr old) (if (and (equal (at o 0) (at f 0)) (fx>= (at o 1) (at f 1)) (or (null best) (fx< (at o 1) (at best 1)))) o best)))))
+  (def- without ((x (vec any)) (xs (list any)) (acc (list any))) -> (list any)
+    (cond ((null xs) (reverse acc)) ((eq (car xs) x) (append (reverse acc) (cdr xs))) (t (without x (cdr xs) (cons (car xs) acc)))))
+
+  ;; ---- The size ratchet ----
+
+  ;; The rules of a tree without a ratchet file.
+  (def- no-entries () -> str "(size-ratchet (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150)) (max-waivers 0) (files) (funcs))")
+  ;; Ceiling of each entry of the lint state `st` by its path, scope and name, and the limit for waivers. Empty when the ratchet can not be read.
+  (def- ceilings ((st any)) -> any
+    (if (stringp st) (make-map)
+      (put (map-fold (lambda ((m any) (k str) (v any)) -> any (put m k v)) (get st "fmap") (get st "fnmap")) "(max-waivers)" (get st "max-waivers"))))
+  ;; Each entry as a finding, whose number is its ceiling.
+  (def- entries ((c any)) -> (list any)
+    (map-fold (lambda ((acc (list any)) (k str) (v any)) -> (list any)
+        (cons (vec (cat "entry " (base-name (sub k (fx+ (s/last-index-of k "\t") 1) (len k)))) v (cat (ratchet) ": " (s/replace-all k "\t" " ") " is new or higher than before: it admits no new entries, and its limits only go down")) acc)) nil c))
+  (def- base-name ((p str)) -> str (sub p (fx+ (s/last-index-of p "/") 1) (len p)))
+  ;; Path of each entry in c, added to m.
+  (def- entry-paths ((c any) (m any)) -> any
+    (map-fold (lambda ((acc any) (k str) (v any)) -> any (let ((i (s/index-of k "\t"))) (if (equal k "(max-waivers)") acc (put acc (if (fx< i 0) k (sub k 0 i)) t)))) m c))
+
+  ;; ---- One tree against another ----
+
+  ;; Files with a waiver in the tree `rev`, added to m.
+  (def- waived ((rev str) (m any)) -> any !exec
+    (add-cut (s/split-char (git-out (append (list "grep" "-l" "-z" "-F" (waiver) rev) (tops))) 0) (fx+ (len rev) 1) m))
+  (def- add-cut ((xs (list str)) (cut i64) (m any)) -> any (if (null xs) m (add-cut (cdr xs) cut (if (fx<= (len (car xs)) cut) m (put m (sub (car xs) cut (len (car xs))) t)))))
+  (def- waiver-in-p ((srcs (list any))) -> bool (and (pairp srcs) (or (s/contains (cdr (car srcs)) (waiver)) (waiver-in-p (cdr srcs)))))
+
+  (def- add-all ((ps (list str)) (m any)) -> any (if (null ps) m (add-all (cdr ps) (put m (car ps) t))))
+  ;; Folder of p that is named like a source, or "". Phase 0 stops on it.
+  (def- source-folder ((p str) (from i64)) -> str
+    (let ((i (string-find p "/" from))) (cond ((fx< i 0) "") ((source-name-p (sub p 0 i)) (sub p 0 (fx+ i 1))) (t (source-folder p (fx+ i 1))))))
+
+  ;; Findings for what Phase 0 stops on among the paths `ps` of a tree: a symlink, a folder named like a source and a source in both
+  ;; forms, once for both. The gate refuses a submodule anyway. `other` is the tree on the other side.
+  (def- bad-paths ((ps (list str)) (t0 any) (gen any) (other any) (acc (list any))) -> (list any)
+    (if (null ps) acc
+      (let* ((p (car ps)) (e (entry t0 p)) (src (source-name-p p)) (stem (if src (sub p 0 (fx- (len p) 4)) p)) (als (s/ends-with p ".als")) (twin (if src (cat stem (if als ".aln" ".als")) "")) (dir (source-folder p 0))
+             (bad (lambda ((what str) (text str)) -> (list any) (bad-paths (cdr ps) t0 gen other (cons (vec what 0 text) acc)))))
+        (cond ((equal e "") (bad-paths (cdr ps) t0 gen other acc))
+              ((link-p t0 p) (funcall bad (cat "link " (base-name p)) (cat p " is a symlink, which Phase 0 forbids in src/, tools/ and lib/")))
+              ((and (not (equal dir "")) (not (any-below-p other dir))) (funcall bad (cat "folder " dir) (cat dir " is a folder named like a source, on which Phase 0 stops")))
+              ;; The .als stands for both when it is changed.
+              ((and src (policy-p t0 p gen) (policy-p t0 twin gen) (or als (equal (entry t0 twin) (entry other twin))))
+               (funcall bad (cat "both " (base-name stem)) (cat "both " stem ".aln and " stem ".als exist, Phase 0 wants one of them")))
+              (t (bad-paths (cdr ps) t0 gen other acc))))))
+
+  ;; The findings of the tree `b` of `head` that the commit `rev` does not have. `shards` has the two sets of generated shards.
+  (def- new-against ((rev str) (head str) (b any) (gb any) (shards (pair (list str) (list str)))) -> (list any) !exec
+    (let* ((a (tree rev)) (ga (if (null a) (make-map) (generated a (car shards) (cdr shards)))) (ps (if (null a) nil (add-changed-state (changed a b) ga gb))))
+      (cond
+        ((null a) (failed (cat "cannot read the files of " rev)))
+        ((null ps) nil)
+        (t
+         (let* ((two (blobs (append (if (has a (ratchet)) (list (id-of a (ratchet))) nil) (if (has b (ratchet)) (list (id-of b (ratchet))) nil))))
+                (ra (get-or two (id-of a (ratchet)) (no-entries))) (rb (get-or two (id-of b (ratchet)) (no-entries))) (la (sl/xat-sl-check ra nil)) (ca (ceilings la)) (cb (ceilings (sl/xat-sl-check rb nil)))
+                (m0 (entry-paths ca (entry-paths cb (add-all ps (make-map))))) (s0 (sources b (map-keys m0) gb))
+                (more (and (not (stringp s0)) (or (waiver-in-p s0) (< (get-or cb "(max-waivers)" 0) (get-or ca "(max-waivers)" 0)))))
+                (m1 (if more (waived rev (waived head m0)) m0)) (sb (if more (sources b (map-keys m1) gb) s0)))
+           (if (stringp sb) (failed sb)
+             (let ((now (findings (sl/xat-sl-errs (sl/xat-sl-check rb sb)) sb (bad-paths ps b gb a nil))))
+               ;; The tree before only excuses, so it is not read when there is nothing to excuse.
+               (if (and (null now) (equal ra rb)) nil
+                 (let ((sa (sources a (map-keys m1) ga)))
+                   (if (stringp sa) (failed sa)
+                     (append (if (stringp la) nil (not-in (entries cb) (entries ca)))
+                       (not-in now (findings (sl/xat-sl-errs (sl/xat-sl-check ra sa)) sa (bad-paths ps a ga b nil))))))))))))))
+
+  ;; An error that no commit excuses.
+  (def- failed ((e str)) -> (list any) (list (vec e 0 e)))
+
+  ;; What is new against every commit of `revs`. The commits can have the same old finding at different paths, so not the texts are compared but how
+  ;; many of a kind are new, and the commit with the fewest counts.
+  (def- new-against-all ((revs (list str)) (head str) (b any) (gb any) (shards (pair (list str) (list str))) (acc (list any))) -> (list any) !exec
+    (if (or (null revs) (null acc)) acc
+      (let ((xs (new-against (car revs) head b gb shards))) (new-against-all (cdr revs) head b gb shards (append (fewer acc xs t) (fewer xs acc nil))))))
+  ;; The findings of xs of every kind that has fewer in xs than in ys, or as many when `same`.
+  (def- fewer ((xs (list any)) (ys (list any)) (same bool)) -> (list any)
+    (let* ((nx (kinds xs (make-map))) (ny (kinds ys (make-map))) (keep (lambda ((f (vec any))) -> bool (let ((d (fx- (get nx (at f 0)) (get-or ny (at f 0) 0)))) (or (fx< d 0) (and same (fx= d 0)))))))
+      (keep-if keep xs nil)))
+  (def- kinds ((fs (list any)) (m any)) -> any (if (null fs) m (let ((k (at (car fs) 0))) (kinds (cdr fs) (put m k (fx+ (get-or m k 0) 1))))))
+  (def- keep-if ((f any) (xs (list any)) (acc (list any))) -> (list any) (if (null xs) (reverse acc) (keep-if f (cdr xs) (if (f (car xs)) (cons (car xs) acc) acc))))
+  (def- commit-of ((rev str)) -> str !exec (first-line (git-out (list "rev-parse" "--verify" "--quiet" (cat rev "^{commit}")))))
+  ;; Every fork point of two commits, more than one after merges in both directions. None when they have no history in common.
+  (def- forks ((x str) (y str)) -> (list str) !exec (drop-empty (s/split-lines (git-out (list "merge-base" "--all" x y)))))
+  (def- ratchet-in-p ((revs (list str))) -> bool !exec
+    (and (pairp revs) (or (not (equal (git-out (list "ls-tree" (car revs) "--" (ratchet))) "")) (ratchet-in-p (cdr revs)))))
+
+  ;; Checks the commit that the index would make (`head` is ""), the pushed commit `head`, or for a pull request its merge into `base`. `flat` and `nested`
+  ;; are the paths of the generated shards in both layouts. Adds what is new to `errs`, but no file cap that `errs` has. A merge has its own caps.
+  (def fn-size-errs ((base str) (head str) (trusted str) (pr bool) (flat (list str)) (nested (list str)) (errs (list str))) -> (list str) !exec
+    (let* ((merged (if pr (first-line (git-out (list "merge-tree" "--write-tree" "--no-messages" base head))) "")) (tip (cond ((not (equal merged "")) merged) ((equal head "") (first-line (git-out (list "write-tree")))) (t head)))
+           (errs (if (equal merged "") errs (without-caps errs nil))) (b (if (equal tip "") nil (tree tip)))
+           (shards (cons flat nested)) (gb (if (null b) (make-map) (generated b flat nested)))
+           ;; Commits that this one comes from. A tree without a history in common with main, such as gh-pages, is compared with its own base.
+           (own (cond ((equal head "") (drop-empty (list (commit-of "HEAD") (commit-of "MERGE_HEAD")))) ((not (equal merged "")) (list base))
+                      (t (let ((fs (forks (if pr base trusted) head))) (if (or (null fs) (member head fs)) (if (null (forks base head)) nil (list base)) fs)))))
+           (revs (cond (pr (if (member base own) own (append own (list base)))) ((and (pairp own) (not (equal head "")) (member base own) (member head (forks trusted head))) own)
+                       (t (append own (drop-empty (list (commit-of trusted))))))))
+      (cond ((null b) (cons "size limit of Phase 0: cannot read the files (fail-closed)" errs))
+            ((and (not (has b (ratchet))) (ratchet-in-p own)) (cons (cat "size limit of Phase 0: " (ratchet) " must not be deleted, Phase 0 reads it") errs))
+            ((null revs) errs)
+            (t (tagged (new-against-all (cdr revs) tip b gb shards (new-against (car revs) tip b gb shards)) errs errs)))))
+  (def- drop-empty ((xs (list str))) -> (list str) (cond ((null xs) nil) ((equal (car xs) "") (drop-empty (cdr xs))) (t (cons (car xs) (drop-empty (cdr xs))))))
+  ;; Adds each of `xs` to errs. The gate has its own check of the file caps, which sees the changed files of a topic but no merge and no ratchet.
+  (def- tagged ((xs (list any)) (old (list str)) (errs (list str))) -> (list str)
+    (cond ((null xs) errs) ((and (s/contains (at (car xs) 2) "-LOC file cap") (cap-known-p (at (car xs) 2) old)) (tagged (cdr xs) old errs))
+          (t (tagged (cdr xs) old (cons (cat "size limit of Phase 0: " (at (car xs) 2)) errs)))))
+  (def- cap-known-p ((x str) (old (list str))) -> bool (and (pairp old) (or (let ((p (capped-path (car old)))) (and (not (equal p "")) (s/starts-with x (cat p ": ")))) (cap-known-p x (cdr old)))))
+  ;; Path in an error of the gate's own check of the file caps, or "".
+  (def- capped-path ((e str)) -> str
+    (let* ((k "file LOC cap exceeded: ") (j (s/last-index-of e " has "))) (if (and (s/starts-with e k) (fx> j (len k))) (sub e (len k) j) "")))
+  ;; errs without those of the caps that Phase 0 has too.
+  (def- without-caps ((errs (list str)) (acc (list str))) -> (list str)
+    (if (null errs) (reverse acc) (let ((p (capped-path (car errs)))) (without-caps (cdr errs) (if (and (source-name-p p) (in-tops-p p (cdr (tops)))) acc (cons (car errs) acc))))))
+  (def- in-tops-p ((p str) (ds (list str))) -> bool (and (pairp ds) (or (s/starts-with p (cat (car ds) "/")) (in-tops-p p (cdr ds))))))

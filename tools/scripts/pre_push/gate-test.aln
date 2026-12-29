@@ -102,7 +102,7 @@
 ;; the gate reads. `old` is the same tree without the helpers, as an earlier main would be. m1 splits big/.
 (def- history ((root str)) -> str
   (cat "g init -q -b work .; g config user.name T; g config user.email 1+t@users.noreply.github.com; mkdir -p lib/devtools tools/scripts; cp '" root "'/lib/*.aln lib/; "
-       "cp '" root "/lib/devtools/ci_coverage.aln' '" root "/lib/devtools/mod_path.aln' '" root "/lib/devtools/par_check.aln' lib/devtools/; "
+       "cp '" root "/lib/devtools/ci_coverage.aln' '" root "/lib/devtools/mod_path.aln' '" root "/lib/devtools/par_check.aln' '" root "/lib/devtools/size_lint.aln' lib/devtools/; "
        "mkdir -p bench/perf_guard bench/verify tools/scripts/perf_guard tests/browser; cp '" root "/bench/perf_guard/budgets.json' bench/perf_guard/; cp '" root "/tools/scripts/perf_guard/catalog.aln' tools/scripts/perf_guard/; "
        "echo '(def xa-cli-main () -> i64 0)' > tools/scripts/sync-doc-links.aln; echo '; stub' > bench/verify/stub.txt; "
        "for s in tools/os_lean_extract.aln tools/os_unified_extract.aln tools/os_whole_audit.aln tests/browser/check_browser_extraction.aln; do echo '; stub' > \"$s\"; done; "
@@ -434,6 +434,115 @@
       ;; Without a common commit there is no fork point. The index has the same files as the pushed commit here and must not stand in for it.
       (vec "a branch with a history of its own is checked against the trusted ref" (cat setup "g checkout -q --orphan own; ci o; g tag -f own0; put B; ci a") (over "own0" "w") 1 say)
       (vec "a check of what has landed still sees it" (cat red "g checkout -q --detach red") (over "w" "red") 1 say))))
+
+;; The function limit of Phase 0. `long NAME N` prints a function of N lines, `z N` writes one into lib/z.aln. The tag `red` is a main with 151 lines.
+(def- fn-size-cases () -> (list any)
+  (let* ((fns "f=lib/z.aln; long() { echo \"(def $1 () -> i64\"; seq 3 $2 | sed 's/^/  ;; /'; echo '  1)'; }; z() { long long $1 > $f; }; ")
+         (setup (cat fns "new m0; ")) (red (cat setup "z 151; ci r; g tag -f red; "))
+         (rules (lambda ((waivers str) (entry str)) -> str (cat "echo '(size-ratchet (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150)) (max-waivers " waivers ") (files) (funcs" entry "))' > tools/size_ratchet.sexp; ")))
+         (e151 " (\"lib/z.aln\" top \"long\" 151)") (ruled (cat setup (funcall rules "0" e151) "z 151; ci r; g tag -f red; ")) (new-entry "is new or higher than before: it admits no new entries")
+         (files (lambda ((entry str)) -> str (cat "echo '(size-ratchet (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150)) (max-waivers 0) (files" entry ") (funcs))' > tools/size_ratchet.sexp; ")))
+         (lines "n() { echo '(def g () -> i64 1)'; seq 2 $1 | sed 's/^/;; /'; }; ") (shards "tmpl() { mkdir -p src; for s in \"$@\"; do long f 151 > src/xa_air_rt_x64_tmpl_$s.aln; done; }; ")
+         (waived "w() { echo ';; lint:allow-long-fn table'; long $1 151; }; ")
+         (over (lambda ((n str)) -> str (cat "[FAIL] size limit of Phase 0: lib/z.aln:1 top \"long\": " n " LOC exceeds the 150-LOC fn cap")))
+         (at-tip (lambda ((base str) (tr str)) -> (list str) (list "--base" base "--head" "HEAD" "--trusted-ref" tr "--skip-review-trailer"))))
+    (list
+      (vec "a push that deletes the module of this check fails" "new m0; g rm -q tools/scripts/pre_push/fn_size.aln; ci \"d\n\n$three\"" (to-main "m0") 1 "forbidden deletion of tools/scripts/pre_push/fn_size.aln")
+      (vec "so does one that deletes the scanner" "new m0; g rm -q lib/devtools/size_lint.aln; ci \"d\n\n$three\"" (to-main "m0") 1 "forbidden deletion of lib/devtools/size_lint.aln")
+      (vec "a function of 150 lines passes" (cat setup "z 150; ci a") (topic "m0") 0 "0 violations")
+      (vec "one of 151 lines fails with file, name and length" (cat setup "z 151; ci a") (topic "m0") 1 (over "151"))
+      (vec "it fails when staged" "g reset -q --soft HEAD^" (staged "m0") 1 (over "151"))
+      (vec "the staged text counts, not the file" (cat setup "z 150; g add -A; z 151") (staged "m0") 0 "0 violations")
+      (vec "and the pushed one" (cat setup "z 151; ci a; z 150") (topic "m0") 1 (over "151"))
+      (vec "one in a module of a .als file fails" (cat setup "{ echo '(module z'; echo '  (export long)'; long long 151 | sed 's/^/  /; $s/$/)/'; } > lib/z.als; ci a") (topic "m0") 1 "lib/z.als:3 (mod \"z\") \"long\": 151 LOC")
+      (vec "one below tests/ passes" (cat setup "mkdir -p tests; long long 151 > tests/z.aln; ci a; g tag -f tested") (topic "m0") 0 "0 violations")
+      (vec "it fails when it moves to lib/" (cat fns "g mv tests/z.aln $f; ci b") (topic "tested") 1 (over "151"))
+      (vec "a deleted one passes" (cat red "g rm -q $f; ci a") (topic "red") 0 "0 violations")
+      (vec "a shard that the generator writes passes" (cat setup "mkdir src; for s in core data num pal par sb sys; do long f 151 > src/xa_air_rt_x64_tmpl_$s.aln; done; ci a") (topic "m0") 0 "0 violations")
+      ;; Two changes of one line each, harmless alone, make it too long together.
+      (vec "a merge that makes it too long fails" (cat setup "z 149; ci b; g tag -f fork; sed -i '2i\\  ;; top' $f; ci t; g tag -f top; g checkout -q --detach fork; sed -i '$i\\  ;; end' $f; ci e; g tag -f end; g merge -q --no-ff -m m top") (topic "end") 1 (over "151"))
+      (vec "so does a pull request whose merge does" "g checkout -q --detach top" (to-pr "end" (skip)) 1 (over "151"))
+      (vec "its own text alone passes" "true" (topic "fork") 0 "0 violations")
+      ;; What main has already is not the fault of the next change, as long as it does not grow.
+      (vec "another change in a file that is red on main passes" (cat red "{ echo '(def g () -> i64 2)'; echo; } | cat - $f > n; mv n $f; ci a") (topic "red") 0 "0 violations")
+      (vec "it may not grow by a line" (cat red "z 152; ci a") (topic "red") 1 (over "152"))
+      (vec "a merge of a red main, pushed over the old topic, passes" (cat red "g checkout -q --detach m0; echo x > a/n.txt; ci a; g tag -f old; g merge -q --no-ff -m m red") (at-tip "old" "red") 0 "0 violations")
+      (vec "and a commit of that merge" "g checkout -q --detach old; g merge -q --no-ff --no-commit red" (staged "m0") 0 "0 violations")
+      (vec "and a topic that made the same mistake as main" (cat red "g checkout -q --detach m0; z 151; ci a; echo '(def g () -> i64 2)' >> $f; ci b") (topic "red") 0 "0 violations")
+      (vec "and a topic from it after main was repaired" (cat red "z 150; ci fix; g tag -f fixed; g checkout -q --detach red; echo '(def g () -> i64 2)' >> $f; ci a") (topic "fixed") 0 "0 violations")
+      (vec "a check of what has landed still sees it" "g checkout -q --detach red" (at-tip "m0" "red") 1 (over "151"))
+      (vec "a smaller one that is still too long passes" (cat setup "z 200; ci r; g tag -f red; z 180; ci a") (topic "red") 0 "0 violations")
+      (vec "a second one of the same name and length does not" (cat red "long long 151 >> $f; ci a") (topic "red") 1 "top \"long\": 151 LOC exceeds")
+      ;; A file that main has already may get another name, also one with a space. A function that comes from elsewhere is new.
+      (vec "a red file may move" (cat red "mkdir lib/n; g mv $f lib/n/z.aln; ci a") (topic "red") 0 "0 violations")
+      (vec "but not grow on the way" (cat fns "g checkout -q --detach red; mkdir lib/n; g rm -q --cached $f; rm $f; long long 160 > lib/n/z.aln; ci a") (topic "red") 1 "lib/n/z.aln:1 top \"long\": 160 LOC")
+      (vec "a line above it in a path with a space passes" (cat setup "long long 151 > 'lib/a z.aln'; ci r; g tag -f red; sed -i '1i\\;; top' 'lib/a z.aln'; ci a") (topic "red") 0 "0 violations")
+      (vec "so does one above a text that the scanner can not read" (cat setup "echo '(def f () -> i64 1' > $f; ci r; g tag -f red; sed -i '1i\\;; top' $f; ci a") (topic "red") 1 "alien-fmt" "size limit of Phase 0")
+      ;; A pull request counts with what its merge changes, not with its own files.
+      (vec "a pull request into a file that main has moved fails" (cat setup "z 149; ci b; g tag -f fork; g checkout -q --detach fork; mkdir lib/n; g mv $f lib/n/z.aln; sed -i '2i\\  ;; top' lib/n/z.aln; ci m; g tag -f moved; g checkout -q --detach fork; sed -i '$i\\  ;; end' $f; ci t")
+           (to-pr "moved" (skip)) 1 "lib/n/z.aln:1 top \"long\": 151 LOC")
+      (vec "one from a red fork passes when main has moved and repaired the file" (cat setup "{ echo '(def g () -> i64 2)'; echo; long long 151; } > $f; ci b; g tag -f fork; mkdir lib/n; g mv $f lib/n/z.aln; sed -i 20d lib/n/z.aln; ci m; g tag -f moved; g checkout -q --detach fork; sed -i '1s/2/3/' $f; ci t")
+           (to-pr "moved" (skip)) 0 "0 violations")
+      (vec "one that Git can not merge is not blamed for its fork point" (cat red "echo 1 > a/n.txt; ci f; g tag -f fork; z 150; echo 2 > a/n.txt; ci m; g tag -f fixed; g checkout -q --detach fork; echo 3 > a/n.txt; ci t") (to-pr "fixed" (skip)) 1 "does not merge" "size limit of Phase 0")
+      ;; The other rules of Phase 0, against the whole tree.
+      (vec "an entry in the size ratchet excuses it" (cat ruled "echo '(def g () -> i64 2)' >> $f; ci a") (topic "red") 0 "0 violations")
+      (vec "but not beyond its ceiling" (cat ruled "z 152; ci a") (topic "red") 1 "152 LOC exceeds its tools/size_ratchet.sexp ceiling 151")
+      (vec "a new entry excuses nothing" (cat setup (funcall rules "0" "") "ci r; g tag -f red; " (funcall rules "0" e151) "z 151; ci a") (topic "red") 1 new-entry)
+      (vec "nor does a higher one" (cat ruled (funcall rules "0" " (\"lib/z.aln\" top \"long\" 152)") "z 152; ci a") (topic "red") 1 new-entry)
+      (vec "an entry that goes too early fails" (cat ruled (funcall rules "0" "") "ci a") (topic "red") 1 (over "151"))
+      (vec "one that stays behind fails" (cat ruled "g rm -q $f; ci a") (topic "red") 1 "stale tools/size_ratchet.sexp (funcs ...) entry")
+      (vec "one that goes with its file passes" (cat ruled (funcall rules "0" "") "g rm -q $f; ci a") (topic "red") 0 "0 violations")
+      (vec "one that moves with its file passes" (cat ruled "mkdir lib/n; g mv $f lib/n/z.aln; sed -i 's#lib/z#lib/n/z#' tools/size_ratchet.sexp; ci a") (topic "red") 0 "0 violations")
+      (vec "the ratchet can not be deleted" (cat ruled "g rm -q tools/size_ratchet.sexp; ci b") (topic "red") 1 "tools/size_ratchet.sexp must not be deleted")
+      (vec "one waiver of one passes" (cat setup waived (funcall rules "1" "") "ci r; g tag -f one; w one > lib/w.aln; ci a; g tag -f red") (topic "one") 0 "0 violations")
+      (vec "a second one in another file fails" (cat fns waived "g checkout -q --detach red; w two > lib/v.aln; ci b") (topic "red") 1 "2 `;; lint:allow-long-fn` waivers exceed (max-waivers 1)")
+      (vec "so does a lower limit" (cat fns "g checkout -q --detach red; " (funcall rules "0" "") "ci b") (topic "red") 1 "1 `;; lint:allow-long-fn` waivers exceed (max-waivers 0)")
+      (vec "a waiver fails while the ratchet allows none" (cat setup waived "w one > $f; ci a") (topic "m0") 1 "waivers exceed (max-waivers 0)")
+      (vec "x.als beside x.aln fails" (cat setup "z 9; ci r; g tag -f red; echo '(def g () -> i64 1)' > lib/z.als; ci a") (topic "red") 1 "both lib/z.aln and lib/z.als exist")
+      (vec "in the other order too" (cat setup "echo '(def g () -> i64 1)' > lib/z.als; ci r; g tag -f red; z 9; ci a") (topic "red") 1 "both lib/z.aln and lib/z.als exist")
+      (vec "a symlink fails" (cat setup "ln -s ../a/x.aln lib/l.aln; ci a") (topic "m0") 1 "lib/l.aln is a symlink")
+      (vec "one that only moves passes" (cat setup "ln -s ../a/x.aln lib/l.aln; ci r; g tag -f red; mkdir lib/n; g mv lib/l.aln lib/n/l.aln; ci a") (topic "red") 1 "symlink forbidden" "size limit of Phase 0")
+      (vec "a folder named like a source fails" (cat setup "mkdir lib/n.aln; echo x > lib/n.aln/x.txt; ci a; g tag -f red") (topic "m0") 1 "lib/n.aln/ is a folder named like a source")
+      (vec "one more file in it passes" (cat fns "echo y > lib/n.aln/y.txt; ci b") (topic "red") 0 "0 violations")
+      ;; Whether a shard is generated depends on the whole set in the same tree.
+      (vec "a set of shards that loses one is read again" (cat setup shards "tmpl core data num pal par sb sys; ci r; g tag -f red; g rm -q src/xa_air_rt_x64_tmpl_core.aln; ci a") (topic "red") 1 "src/xa_air_rt_x64_tmpl_num.aln:1 top \"f\": 151 LOC")
+      (vec "a short .als beside a generated .aln passes" (cat fns "g checkout -q --detach red; echo '(def g () -> i64 1)' > src/xa_air_rt_x64_tmpl_num.als; ci a") (topic "red") 0 "0 violations")
+      (vec "a pull request that completes the set passes" (cat setup shards "tmpl core data num; ci t; g tag -f three; g checkout -q --detach m0; tmpl pal par sb sys; ci m; g tag -f four; g checkout -q --detach three") (to-pr "four" (skip)) 0 "0 violations")
+      ;; File caps of a whole result. The gate's own check sees only the changed files of a topic.
+      (vec "a pull request whose merge passes a file cap fails" (cat setup lines "n 1999 > $f; ci b; g tag -f fork; sed -i '1i\\;; top' $f; ci t; g tag -f top; g checkout -q --detach fork; echo ';; end' >> $f; ci e; g tag -f end; g checkout -q --detach top") (to-pr "end" (skip)) 1 "lib/z.aln: 2001 LOC exceeds the 2000-LOC file cap")
+      (vec "so does a (files ...) entry that goes too early" (cat setup lines (funcall files " (\"lib/z.aln\" 2100)") "n 2050 > $f; ci r; g tag -f red; " (funcall files "") "ci a") (topic "red") 1 "lib/z.aln: 2050 LOC exceeds the 2000-LOC file cap")
+      (vec "a cap that both checks see is one violation" (cat setup lines "n 2001 > $f; ci a") (topic "m0") 1 "1 violation(s)" "size limit of Phase 0")
+      ;; Long functions are compared by name, so it does not matter which file they are in, or whether Git sees a move.
+      (vec "two red files that swap names pass" (cat red "long other 160 > lib/y.aln; ci s; g tag -f red; mv $f t; mv lib/y.aln $f; mv t lib/y.aln; ci a") (topic "red") 0 "0 violations")
+      (vec "their entries may swap with them" (cat setup "z 151; long other 160 > lib/y.aln; " (funcall rules "0" " (\"lib/z.aln\" top \"long\" 151) (\"lib/y.aln\" top \"other\" 160)") "ci r; g tag -f red; mv $f t; mv lib/y.aln $f; mv t lib/y.aln; "
+             (funcall rules "0" " (\"lib/y.aln\" top \"long\" 151) (\"lib/z.aln\" top \"other\" 160)") "ci a") (topic "red") 0 "0 violations")
+      (vec "a copy of a red file does not" (cat red "cp $f lib/y.aln; ci a") (topic "red") 1 "lib/y.aln:1 top \"long\": 151 LOC")
+      (vec "nor does one of a file that changes, which stays as it was" (cat red "cp $f lib/y.aln; echo '(def g () -> i64 2)' >> $f; ci a") (topic "red") 1 "lib/y.aln:1 top \"long\": 151 LOC" "lib/z.aln:1 top")
+      (vec "changed moves over the rename limit of the user pass" (cat setup "g config diff.renameLimit 1; for i in 1 2 3; do long long$i 151 > lib/q$i.aln; done; ci r; g tag -f red; mkdir lib/n; for i in 1 2 3; do g mv lib/q$i.aln lib/n/r$i.aln; sed -i '1i\\;; top' lib/n/r$i.aln; done; ci a") (topic "red") 0 "0 violations")
+      (vec "a red file that moves and leaves a short one behind passes" (cat red "mkdir lib/n; g mv $f lib/n/z.aln; z 9; ci a") (topic "red") 0 "0 violations")
+      (vec "so does one that moves in two parts" (cat red "long other 160 >> $f; ci s; g tag -f red; g rm -q $f; mkdir lib/n; long long 151 > lib/n/a.aln; long other 160 > lib/n/b.aln; ci a") (topic "red") 0 "0 violations")
+      (vec "and two that take each other's names while one changes" (cat red "long other 160 > lib/y.aln; ci s; g tag -f red; mv $f t; mv lib/y.aln $f; mv t lib/y.aln; sed -i '1i\\;; top' $f; ci a") (topic "red") 0 "0 violations")
+      (vec "a longer one of the same name elsewhere excuses only one" (cat setup "z 200; ci r; g tag -f red; g rm -q $f; long long 160 > lib/a.aln; long long 170 > lib/b.aln; ci a") (topic "red") 1 "1 violation(s)")
+      (vec "a pair that moves passes" (cat setup "z 9; echo '(def g () -> i64 1)' > lib/z.als; ci r; g tag -f red; mkdir lib/n; g mv $f lib/z.als lib/n/; ci a") (topic "red") 0 "0 violations")
+      (vec "a new pair is named once" (cat setup "z 9; echo '(def g () -> i64 1)' > lib/z.als; ci a") (topic "m0") 1 "1 violation(s)")
+      (vec "a file announced with git add -N is not in the commit" (cat setup "z 9; ci r; g tag -f red; echo '(def g () -> i64 1)' > lib/z.als; g add -N lib/z.als; echo x > a/n.txt; g add a/n.txt") (staged "red") 0 "0 violations")
+      (vec "each folder has its own file cap" (cat setup lines "mkdir -p tools; n 2001 > tools/c.aln; ci r; g tag -f red; g mv tools/c.aln lib/c.aln; ci a") (topic "red") 1 "file LOC cap exceeded: lib/c.aln has 2001 lines")
+      (vec "also when main makes the file longer that a pull request moves" (cat setup lines "mkdir -p tools; n 1999 > tools/c.aln; ci b; g tag -f fork; { n 1999; echo ';; a'; echo ';; b'; } > tools/c.aln; ci m; g tag -f grown; g checkout -q --detach fork; g mv tools/c.aln lib/c.aln; ci t")
+           (to-pr "grown" (skip)) 1 "size limit of Phase 0: lib/c.aln: 2001 LOC exceeds the 2000-LOC file cap")
+      (vec "a pull request is not blamed for a cap that its merge keeps" (cat setup lines "n 2001 > $f; ci r; g tag -f fork; sed -i 5d $f; ci m; g tag -f cut; g checkout -q --detach fork; sed -i '1999s/^/;/' $f; ci t") (to-pr "cut" (skip)) 0 "0 violations")
+      ;; Main moves a red file, and a topic from before that has it still at the old path. How many there are counts, not where they are.
+      (vec "a second one on a topic from before main moved the first fails when staged" (cat red "g mv $f lib/n.aln; ci m; g tag -f moved; g checkout -q --detach red; long long 151 > lib/a.aln; g add -A") (staged "moved") 1 "lib/a.aln:1 top \"long\": 151 LOC")
+      (vec "and when pushed" "g commit -q -m t" (topic "moved") 1 "1 violation(s)")
+      (vec "also when its file comes after the first by name" (cat fns "g checkout -q --detach red; long long 151 > lib/zz.aln; g add -A") (staged "moved") 1 "lib/zz.aln:1 top \"long\": 151 LOC")
+      (vec "and pushed" "g commit -q -m t" (topic "moved") 1 "1 violation(s)")
+      (vec "another change on such a topic passes" (cat fns "g checkout -q --detach red; echo '(def g () -> i64 2)' >> $f; ci t; g tag -f stale") (topic "moved") 0 "0 violations")
+      (vec "and the commit that merges the move" "g merge -q --no-ff --no-commit moved" (staged "moved") 0 "0 violations")
+      (vec "a merge that keeps one from each side does not" (cat fns "g checkout -q -f --detach m0; long long 151 > lib/a.aln; ci t; g merge -q --no-ff --no-commit moved") (staged "moved") 1 "1 violation(s)")
+      (vec "a ratchet that is repaired passes with its entries" (cat setup "z 151; echo '(size-ratchet' > tools/size_ratchet.sexp; ci r; g tag -f red; " (funcall rules "0" e151) "ci a") (topic "red") 0 "0 violations")
+      ;; Other histories. After merges in both directions there are two fork points, and the old finding is in one of them.
+      (vec "an old finding of either fork point passes" (cat red "g checkout -q --detach m0; echo y > a/n.txt; ci y; g tag -f y; g merge -q --no-ff -m m1 red; z 150; ci fix; g tag -f fixed; g checkout -q --detach red; g merge -q --no-ff -m m2 y; echo '(def g () -> i64 2)' >> $f; ci t") (topic "fixed") 0 "0 violations")
+      (vec "a first commit without the code is not blamed for the ratchet" (cat ruled "g checkout -q --orphan pages; g rm -rfq .; echo hi > index.html; g add -A") (staged "red") 1 "cannot resolve HEAD" "size limit of Phase 0")
+      (vec "nor is a push to such a branch" "ci p; g tag -f p1; echo ho > index.html; ci q" (at-tip "p1" "red") 0 "0 violations"))))
 
 ;; Pull requests: `--pr` compares the merged result and leaves the review check to its own flags.
 (def- pr-cases () -> (list any)
@@ -1135,10 +1244,11 @@
     (vec "settings" 10 (settings-cases))
     (vec "workload-pins" 45 (pin-cases root))
     (vec "docs" 12 (docs-cases))
+    (vec "function-size" 82 (fn-size-cases))
     (vec "tradeoff" 4 (tradeoff-cases))
     (vec "ci-gate" 17 (gate-cases))
     (vec "launcher" 3 (launch-cases))))
-(def- group-count () -> i64 18)
+(def- group-count () -> i64 19)
 
 ;; One helper check: #(name script arguments phrase). It must exit with 0 and print the phrase.
 (def- helpers () -> (list any)
