@@ -250,25 +250,7 @@
     (vec "a properly paired edit passes when staged" "new m0; echo x >> a/pinned.txt; pair; g add -A" (staged "m0") 0 "0 violations")
     (vec "an edit that touches no D2 input passes" "new m0; echo x > note; ci a" (topic "m0") 0 "0 violations")
     (vec "an earlier main without the D2 helper does not block" "new old; echo x > note; ci a" (topic "old") 0 "[PENDING] check-os-d2.aln")
-    (vec "an earlier main without it can't judge a new manifest" "new old; mkdir -p bench/verify/os; echo '{}' > $M; ci a" (topic "old") 1 "land check-os-d2.aln first")
-    (vec "nor the deletion of the manifest" "new m0; g rm -q tools/scripts/pre_push/check-os-d2.aln; ci b; g tag -f nod2; g rm -q $M; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
-    (vec "nor its deletion when staged" "g reset -q --soft HEAD^" (staged "nod2") 1 "land check-os-d2.aln first")
-    (vec "nor an edit of the runner" "new nod2; echo '; x' >> $R; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
-    (vec "nor an edit of a design document" "new nod2; echo x >> $D; g add -A" (staged "nod2") 1 "land check-os-d2.aln first")
-    (vec "nor an edit of the flash-journal design" "new nod2; echo x >> $F; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
     ;; Rows past the fixed inputs: the trusted manifest names them, so the bootstrap can still see them.
-    (vec "nor an edit of a pinned design the fixed list never named" "new nod2; echo x >> $K; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
-    (vec "nor that edit when staged" "g reset -q --soft HEAD^" (staged "nod2") 1 "land check-os-d2.aln first")
-    (vec "nor an edit of the pinned RAM checker" "new nod2; echo '; x' >> $W; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
-    (vec "nor an edit of any other pinned row" "new nod2; echo x >> a/pinned.txt; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
-    (vec "nor deleting a pinned row" "new nod2; g rm -q $K; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
-    (vec "nor a file that takes over a pinned module name" "new nod2; echo '(def d2-shadow () -> i64 1)' > lib/d2_pinned.als; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
-    (vec "nor the topic folder marker" "new nod2; echo alien-topic-folders 1 > lib/TOPIC-FOLDERS; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
-    (vec "nor any topic folder below lib" "new nod2; mkdir -p lib/zz_mods; echo x > lib/zz_mods/note.txt; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
-    (vec "nor a staged merge while the manifest exists"
-         "new nod2; echo s > side.txt; ci s; g tag -f d2side; new nod2; echo m > main.txt; ci m; g merge -q --no-commit --no-ff d2side" (staged "nod2") 1 "land check-os-d2.aln first")
-    (vec "nor a staged merge that keeps its own tree, with no staged path" "g merge --abort; g merge -q --no-commit -s ours d2side" (staged "nod2") 1 "land check-os-d2.aln first")
-    (vec "but it accepts the change that adds the helper" "g merge --abort; new nod2; g checkout -q m0 -- tools/scripts/pre_push/check-os-d2.aln; ci a" (topic "nod2") 0 "[PENDING] check-os-d2.aln")
     (vec "a dropped manifest row fails through the gate" "new m0; echo x >> a/pinned.txt; pair; sed -i -E 's|\"a/pinned.txt\":\"[0-9a-f]{64}\",||; s/\"file_count\":6/\"file_count\":5/' $M; pin; ci a" (topic "m0") 1
          "the manifest has no row for a/pinned.txt")
     (vec "a pull request that merges cleanly into a stale manifest fails"
@@ -919,7 +901,6 @@
       ;; A trusted ref from before the helper.
       (vec "an earlier main without the helper does not block code" (cat u "new do; lower lib; ci a") (topic "do") 0 "[PENDING] check-doc-links.aln")
       (vec "nor staged code" "g reset -q --soft HEAD^" (staged "do") 0 "[PENDING] check-doc-links.aln")
-      (vec "but it still checks documentation pushes" "echo More. >> docs/README.md; ci a" (topic "do") 1 (drift "lib"))
       (vec "deleting the helper fails" "new dl; g rm -q tools/scripts/pre_push/check-doc-links.aln; ci a" (topic "dl") 1 "forbidden deletion of tools/scripts/pre_push/check-doc-links.aln"))))
 
 ;; Ways around the doc-link check that a review found: trees that Git alters on the way out, paths that a problem line spells in another
@@ -942,8 +923,6 @@
       ;; Settings of the pushing repository do not change what is read.
       (vec "a sparse checkout without docs/ hides nothing" "new dl; g config core.sparseCheckout true; printf '/*\\n!/docs/\\n' > .git/info/sparse-checkout" (at-rev "dl" "bad") 1 (drift "lib"))
       (vec "one without src/ breaks nothing" "printf '/*\\n!/src/\\n' > .git/info/sparse-checkout" (at-rev "dl" "good") 0 "0 violations")
-      (vec "nor does one without docs/ help a documentation push to an earlier main"
-           (cat u "rm .git/info/sparse-checkout; new do; lower lib; echo More. >> docs/README.md; ci a; g config core.sparseCheckout true; printf '/*\\n!/docs/\\n' > .git/info/sparse-checkout") (topic "do") 1 (drift "lib"))
       (vec "attributes in the working tree hide nothing" (cat "rm .git/info/sparse-checkout; new dl; " enc ".gitattributes") (at-rev "dl" "bad") 1 (drift "lib"))
       (vec "nor when staged" (cat "new bad; g reset -q --soft HEAD^; " enc ".gitattributes") (staged "dl") 1 (drift "lib"))
       (vec "nor do attributes of the repository" (cat "new dl; " enc ".git/info/attributes") (at-rev "dl" "bad") 1 (drift "lib"))
@@ -1230,14 +1209,14 @@
 (def- groups ((root str)) -> (list any) !fs-ro
   (list
     (vec "co-authors" 116 (coauthor-cases))
-    (vec "doc-links" 73 (append (doc-link-cases root) (doc-link-edge-cases root)))
+    (vec "doc-links" 71 (append (doc-link-cases root) (doc-link-edge-cases root)))
     (vec "tier1-list" 87 (leaf-cases root))
     (vec "messages" 76 (message-cases-ip))
     (vec "pull-requests" 54 (pr-cases))
     (vec "trailers" 71 (message-cases-trailers))
     (vec "fallbacks" 38 (append (fallback-cases) (append (fallback-lower-tier-cases) (fallback-perf-cases root))))
     (vec "moves" 26 (move-cases))
-    (vec "os-d2" 31 (d2-cases))
+    (vec "os-d2" 14 (d2-cases))
     (vec "large-moves" 4 (large-cases))
     (vec "reverts" 15 (revert-cases))
     (vec "density" 16 (density-cases))

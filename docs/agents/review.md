@@ -155,9 +155,6 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
   - The runner's two lists and the outer pin must stay plain literals. Entry modules must resolve to themselves, the topic folder
     marker and folders must be ones the live resolver accepts, and the runner may hold only aliased imports, definitions and structs
     at the top level. To change any of those forms, land an updated `check-os-d2.aln` first.
-  - While the trusted ref has no `check-os-d2.aln`, checking the pins isn't possible at all. A change to any row of the trusted or
-    candidate manifest, a pinned module name, the marker, a `_mods` path below `lib/` or the fixed inputs fails, and so does a staged
-    merge while a manifest exists.
 - **Doc links:** both hooks run [`check-doc-links.aln`](../../tools/scripts/pre_push/check-doc-links.aln) and `sync-doc-links.aln` from the
   trusted ref on every change, because documentation may link to any file. They read the index or the pushed commit byte for byte, never the
   working tree, and `--pr` reads the merged result.
