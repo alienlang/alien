@@ -1,5 +1,5 @@
 ;;; tests/ml_mobile/msl/rt_msl_qual.aln -- Run the shipped GPU qualification against an emulated GPU.
-;;; ampk_metal.m runs the same loop on a real device: ampk_mtl_qual_next checks the finished dispatch against its
+;;; ampk_metal_host_s.als runs the same loop on a real device: ampk_mtl_qual_next checks the finished dispatch against its
 ;;; CPU reference and prepares the next one. The caller supplies gpu, which runs one kernel on the emulator from
 ;;; (cfg kernel slab weights aux args gx gy tx). The pipeline name and buffers come from the packet, as in mtl_encode.
 
@@ -40,7 +40,7 @@
           ((equal (car names) name) i)
           (t (kernel-index name (cdr names) (fx+ i 1)))))
 
-  ;; Resolve a pipeline to the emulator's kernel number through the function name that ampk_metal.m looks up.
+  ;; Resolve a pipeline to the emulator's kernel number through the function name that ampk_metal_host_s.als looks up.
   (def- kernel-of ((pipe i64)) -> i64 !ffi
     (let* ((buf (mc/c-calloc 32)) (ok (fx= (x-pipe-name buf 32 pipe) 1)) (raw (ffi-read-str buf 32)))
       (mc/c-free buf)

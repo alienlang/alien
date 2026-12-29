@@ -76,7 +76,7 @@ included.
 
 ## 7. The Executor
 
-- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{cpu,fenv,ops_text,run,pool,tok,wasm}.c`, `ampk_tier_{neon,i8mm,wasm}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
+- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{cpu,fenv,ops_text,run,pool,tok,wasm}.c`, `ampk_tier_{neon,i8mm,wasm}.c`, `ampk_apple.m`; internal headers in `ext/ml_mobile/include/`.
   - `ampk_tier_neon.c` builds the NEON and DotProd tiers, and `ampk_tier_wasm.c` the SIMD128 and Relaxed-SIMD tiers. The ISA flags of each object select its tier.
   - `ampk_wasm.c` also has the WASI preview1 adapter, which imports `fd_filestat_get` and `fd_pread`. Link a browser module
     with `--gc-sections` and an explicit export list that leaves out `ampk_wasi_*`. `wasm-ld` then drops the adapter and
@@ -84,9 +84,11 @@ included.
     instantiate unless the host supplies both.
   - Metal is opt-in at link time. `libampk.a` holds no Objective-C or Metal object, and its weak stubs report the
     backend as unsupported. `ext/ml_mobile/metal/build_metal.aln` builds `ampk_metal_s.o`, which holds the Metal qualification
-    probes, the STEP scheduler, the bridge that sequences the SDK calls of `ampk_metal.m` and the shader emitted from `lib/ml_mobile/metal_kernels_gpu.aln`. It also builds the
-    scalar and math leaves with the link signatures that `ampk_metal_s.o` imports. A Metal app links these three objects,
-    `ampk_metal.m`, `ampk_apple.m` and the Metal and Foundation frameworks ahead of `libampk.a`.
+    probes, the STEP scheduler, the bridge that picks every call of the Metal SDK and the shader emitted from
+    `lib/ml_mobile/metal_kernels_gpu.aln`. It also builds the scalar and math leaves with the link signatures that
+    `ampk_metal_s.o` imports, and `ampk_metal_host_s.o`, which turns the choices of the bridge into calls of the
+    Objective-C runtime. Alien-S cannot call through a pointer, so a loop in `ampk_pool.c` makes those calls. A Metal app
+    links these four objects, `ampk_apple.m` and the Metal and Foundation frameworks ahead of `libampk.a`.
   - 11 zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
     relocations on native ELF, with permitted internal branch/function-index relocations on Mach-O and Wasm32).
     Every symbol is hidden except the seven C entry points of the validators:

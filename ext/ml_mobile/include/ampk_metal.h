@@ -6,7 +6,6 @@
 #include "ampk.h"
 #include "ampk_math.h"
 
-enum { AMPK_MTL_BUF_WSPAN = 1, AMPK_MTL_BUF_AUXSPAN = 2, AMPK_MTL_BUF_ARGS = 3 };
 /* 64-byte control block in Region 0 of slab (buffer 0); status set via atomic CAS from 0. */
 typedef struct { uint32_t status, argmax_idx; float argmax_val; uint32_t reserved[13]; } ampk_mtl_gpu_ctrl;
 /* 144-byte POD op argument block passed at buffer(3) for every STEP kernel and argmax. */
@@ -29,7 +28,6 @@ _Static_assert(sizeof(ampk_mtl_gpu_ctrl) == 64u && sizeof(ampk_mtl_op_args) == 1
 /* The rejection reasons that C names. ampk_metal_s.als lists all of them. */
 enum { AMPK_MTL_OK = 0, AMPK_MTL_REJ_FOOTPRINT = 27, AMPK_MTL_REJ_DEVICE_BIND = 30 };
 #define AMPK_MTL_COMPILE_TAG "safe-precise-nocontract"
-enum { AMPK_MTL_FAMILY_APPLE1 = 1001, AMPK_MTL_FAMILY_APPLE8 = 1008 };
 enum { AMPK_MTL_CMD_ERR_STEP = 1, AMPK_MTL_CMD_ERR_SAMPLE = 2 };
 typedef struct { uint8_t input_daz, tininess_rule, compare_daz, daz_sign, ftz_sign, pad[3]; } ampk_metal_ftz_params;
 typedef struct { uint32_t max_P, max_dispatches, max_bindings_per_cmd, max_grid_x; uint64_t max_scratch_bytes; uint32_t max_spans; uint64_t max_wrapped_bytes; uint32_t max_pipelines, max_vocab; } ampk_metal_envelope;
@@ -57,20 +55,7 @@ AMPK_INTERNAL void ampk_metal_test_set_env_hook(const ampk_metal_test_env *env),
 AMPK_INTERNAL int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj, ampk_err *e),
     ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal), ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token);
 AMPK_INTERNAL void ampk_metal_close(ampk_model *m);
-AMPK_INTERNAL int64_t ampk_metal_msl_copy(uint8_t *dst, int64_t capacity);
-/* One dispatch, then the record of one open, STEP, sample or close: MetalPacket and MetalRun in ampk_metal_s.als, which also
- * lists the operations. A context takes AMPK_MTL_HOST_BYTES and one word for each weight span. */
-typedef struct { ampk_mtl_op_args args; uint32_t pipe, gx, gy, tx, weights, aux; } ampk_mtl_packet;
-typedef struct {
-    uint64_t pc, a, b, c, d, got, got2, model, host, qe, shader, shader_len, packet, made, valid, plan, contract, hash_ok;
-    uint64_t pos, rows, flags, token, reason, created, maps[3], state[11];
-} ampk_mtl_run;
-enum { AMPK_MTL_HOST_BYTES = 1288, AMPK_MTL_RUN_CLOSE = 27, AMPK_MTL_RUN_COMMAND = 40, AMPK_MTL_CMD_TERMINAL = 1, AMPK_MTL_CMD_SAMPLE = 4, AMPK_MTL_CMD_FAULT = 8 };
-AMPK_INTERNAL int64_t
-    ampk_mtl_bridge_next(AMPK_RW, AMPK_RW, AMPK_RW, int64_t), ampk_mtl_pipe_name(AMPK_RW, int64_t), ampk_mtl_match(const char *, const char *, int64_t, int64_t),
-    ampk_mtl_qual_next(AMPK_RO, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, int64_t),
-    ampk_mtl_init_check_bufs(AMPK_RO, AMPK_RW, int64_t, int64_t), ampk_mtl_e3_fp_over_limit(int64_t, int64_t, int64_t, int64_t);
-AMPK_INTERNAL void ampk_mtl_close(ampk_model *);
+AMPK_INTERNAL int64_t ampk_mtl_e3_fp_over_limit(int64_t, int64_t, int64_t, int64_t);
 #ifdef __cplusplus
 }
 #endif

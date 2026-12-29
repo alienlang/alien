@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
-;;; Build the Alien objects that a Metal-enabled Apple app links besides ampk_metal.m, ampk_apple.m and libampk.a.
+;;; Build the Alien objects that a Metal-enabled Apple app links besides ampk_apple.m and libampk.a.
 ;;; libampk.a itself stays free of Metal: without these objects its weak stubs report the backend as unsupported.
-;;; Usage: build_metal.aln TARGET MINOS DIR, for example aarch64-apple-ios 15.0 build/metal. It writes ampk_metal_s.o
-;;; and the scalar and math leaves with the link signatures that ampk_metal_s.o imports. Link all three ahead of
-;;; libampk.a, with -framework Metal -framework Foundation.
+;;; Usage: build_metal.aln TARGET MINOS DIR, for example aarch64-apple-ios 15.0 build/metal. It writes ampk_metal_s.o,
+;;; the scalar and math leaves with the link signatures that it imports, and ampk_metal_host_s.o, which calls the SDK. Link
+;;; all four ahead of libampk.a, with -framework Metal -framework Foundation.
 (import sh :as sh)
 (import devtools.ml_mobile_metal :as shader)
 
@@ -16,5 +16,6 @@
              (result (shader/build-object target minos (cat dir "/ampk_metal.metal") (cat dir "/ampk_metal_s.o"))))
         (print (at result 1))
         (if (fx= (at result 0) 0)
-          (progn (shader/build-linked-scalar target minos dir) (shader/build-linked-math target minos dir) 0)
+          (progn (shader/build-linked-scalar target minos dir) (shader/build-linked-math target minos dir)
+                 (shader/build-host target minos dir nil) 0)
           (progn (print-err (at result 2)) (at result 0)))))))

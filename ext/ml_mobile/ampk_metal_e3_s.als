@@ -1,4 +1,4 @@
-;;; Portable footprint leaf of ampk_metal.m.
+;;; Portable footprint leaf of the Metal backend.
 
 (struct-layout M3U16 (v u16))
 (struct-layout M3U32 (v u32))

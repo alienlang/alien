@@ -221,72 +221,59 @@
       (fx+ (audit-apple-object objcopy "aarch64-apple-ios" "15.0" dir expected)
            (audit-apple-object objcopy "aarch64-apple-darwin" "14.0" dir expected)))))
 
-;; The body of the mtl_encode function in ampk_metal.m, or "" when the file no longer has it.
-(def- encode-source () -> str !fs-ro
-  (let* ((src (read-file "ext/ml_mobile/ampk_metal.m"))
-         (from (string-find src "static void mtl_encode(" 0))
-         (to (if (fx< from 0) -1 (string-find src "\n}\n" from))))
-    (if (fx< to 0) "" (sub src from (fx+ to 3)))))
+;; Every symbol that ampk_metal_host_s.o imports: Metal and the Objective-C runtime, libc, the version check of the Clang
+;; runtime, the functions of libampk.a, ampk_apple.m and ampk_metal_s.o, and the loop that makes the calls.
+(def- host-call-imports () -> (list str)
+  (s/split-ws (cat "_MTLCreateSystemDefaultDevice ___isPlatformVersionAtLeast _ampk_apple_phys_footprint _ampk_fenv_enter _ampk_fenv_leave "
+                   "_ampk_metal_calls _ampk_metal_fill_stats _ampk_metal_msl_copy _ampk_metal_open_lock _ampk_metal_open_unlock "
+                   "_ampk_metal_plan_eligible _ampk_metal_qual_entry_valid _ampk_metal_test_consume_cmd_err "
+                   "_ampk_metal_test_get_live_device_mock _ampk_metal_test_get_max_buf_hook _ampk_metal_test_has_footprint_hook "
+                   "_ampk_metal_test_measure_footprint _ampk_metal_test_notify_create _ampk_metal_test_skip_msl_hash _ampk_mtl_bridge_next "
+                   "_ampk_mtl_close _ampk_mtl_e3_fp_over_limit _ampk_mtl_init_check_bufs _ampk_mtl_match _ampk_mtl_pipe_name "
+                   "_ampk_mtl_qual_next _ampk_xxh64_final _ampk_xxh64_init _ampk_xxh64_update _calloc _free _objc_autoreleasePoolPop "
+                   "_objc_autoreleasePoolPush _objc_getClass _objc_msgSend _objc_release _sel_registerName "
+                   "_xa_leafsig_ampk_metal_calls_9fd382f40bb27037")))
 
-;; A recorder for each message that mtl_encode sends. The GNU runtime ABI looks a method up by selector name, so no
-;; Apple SDK is needed. The packets have distinct grid sizes, and the second one binds no weights.
-(def- encode-driver ((encode str)) -> str
-  (cat "#include \"ampk_rt_internal.h\"\n#include <stdio.h>\n#include <string.h>\ntypedef unsigned long NSUInteger;\n"
-       "typedef struct { NSUInteger width, height, depth; } MTLSize;\n@protocol MTLBuffer\n@end\n"
-       "@protocol MTLComputePipelineState\n@end\n@protocol MTLComputeCommandEncoder\n"
-       "- (void)setComputePipelineState:(id<MTLComputePipelineState>)p;\n"
-       "- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i;\n"
-       "- (void)setBytes:(const void *)b length:(NSUInteger)n atIndex:(NSUInteger)i;\n"
-       "- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t;\n@end\n"
-       "static MTLSize MTLSizeMake(NSUInteger x, NSUInteger y, NSUInteger z) { return (MTLSize){x, y, z}; }\n"
-       "#define PTR(w) ((void *)(uintptr_t)(w))\n" encode
-       "static char out[512]; static const void *args; static char objs[12];\n"
-       "#define SAY(...) snprintf(out + strlen(out), sizeof(out) - strlen(out), __VA_ARGS__)\n"
-       "static int at(id p) { return (int)((char *)(__bridge void *)p - objs); }\n"
-       "static void on_pipe(id s, SEL c, id p) { (void)s; (void)c; SAY(\"P%d \", at(p)); }\n"
-       "static void on_buf(id s, SEL c, id b, NSUInteger o, NSUInteger i) { (void)s; (void)c; SAY(\"B%d+%lu@%lu \", at(b), o, i); }\n"
-       "static void on_bytes(id s, SEL c, const void *b, NSUInteger n, NSUInteger i) { (void)s; (void)c; SAY(\"A%d:%lu@%lu \", b == args, n, i); }\n"
-       "static void on_run(id s, SEL c, MTLSize g, MTLSize t) { (void)s; (void)c;\n"
-       "  SAY(\"D%lu,%lu,%lu/%lu,%lu,%lu\\n\", g.width, g.height, g.depth, t.width, t.height, t.depth); }\n"
-       "void __objc_exec_class(void *module) { (void)module; }\n"
-       "void *objc_msg_lookup(id s, SEL c) { const char *n = *(const char *const *)(const void *)c; (void)s;\n"
-       "  return !strcmp(n, \"setComputePipelineState:\") ? (void *)on_pipe : !strcmp(n, \"setBuffer:offset:atIndex:\") ? (void *)on_buf\n"
-       "       : !strcmp(n, \"setBytes:length:atIndex:\") ? (void *)on_bytes : (void *)on_run; }\n"
-       "int main(void) { uint64_t pipes[12], bufs[3];\n"
-       "  ampk_mtl_packet p = {.pipe = 5, .gx = 7, .gy = 3, .tx = 64, .weights = 2, .aux = 1};\n"
-       "  ampk_mtl_packet q = {.pipe = 11, .gx = 2, .gy = 33, .tx = 128, .weights = UINT32_MAX, .aux = UINT32_MAX};\n"
-       "  for (int i = 0; i < 12; i++) pipes[i] = (uintptr_t)&objs[i];\n"
-       "  for (int i = 0; i < 3; i++) bufs[i] = (uintptr_t)&objs[i];\n"
-       "  args = &p.args; mtl_encode(pipes, (id)(void *)objs, bufs, &p);\n"
-       "  args = &q.args; mtl_encode(pipes, (id)(void *)objs, bufs, &q);\n"
-       "  fputs(out, stdout); return 0; }\n"))
+;; The last words of the nm -m lines with or without mark, sorted.
+(def- marked-symbols ((lines (list str)) (mark str) (want bool) (acc (list str))) -> (list str)
+  (cond ((null lines) (s/sort-strings acc))
+        ((or (equal (s/trim (car lines)) "") (not (equal (s/contains (car lines) mark) want))) (marked-symbols (cdr lines) mark want acc))
+        (t (marked-symbols (cdr lines) mark want (cons (car (reverse (s/split-ws (car lines)))) acc)))))
 
-;; Compile the shipping mtl_encode for this host and check every value that it hands to Metal, including the height of
-;; the threadgroup grid. A batch of more than 32 rows needs a height above 1.
-(def- check-encode ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cc (tc/find-llvm-bin "MLM_CLANG" "clang")) (encode (encode-source))
-        (src (cat dir "/encode.m")) (bin (cat dir "/encode"))
-        (want "P5 B2+0@1 B1+0@2 A1:144@3 D7,3,1/64,1,1\nP11 A1:144@3 D2,33,1/128,1,1\n"))
-    (cond
-      ((equal encode "") (print-err "[FAIL] metal encode: mtl_encode not found in ampk_metal.m") 1)
-      ((or (null cc) (not (equal (car (tc/host-os-arch)) "Linux")))
-       (tc/skip "metal encode: needs clang and a Linux host"))
-      (t (write-file src (encode-driver encode))
-         (let* ((c (sh/exec-cmd (list cc "-x" "objective-c" "-fobjc-runtime=gcc" "-std=gnu11" "-O1" "-Wall" "-Wextra" "-Werror"
-                                      "-Wno-objc-root-class" "-Iext/ml_mobile" "-Iext/ml_mobile/include" src "-o" bin) ""))
-                (r (if (fx= (at c 0) 0) (sh/exec-cmd (list bin) "") c)))
-           (if (and (fx= (at r 0) 0) (equal (at r 1) want))
-             (progn (print "[PASS] metal encode: pipeline, bindings and both threadgroup dimensions reach Metal") 0)
-             (progn (print-err (cat "[FAIL] metal encode: got " (at r 1) (at r 2))) 1)))))))
+;; Check the imports, the exports, which stay private to the app, and the platform of the Metal calls for one Apple target.
+;; first is the platform number and the first version of that system that can turn off MSL contraction.
+(def- audit-host-calls ((tgt str) (minos str) (platform str) (first str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (od (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump")) (wd (cat dir "/host-" tgt)))
+    (if (or (null nm) (null od)) (tc/skip (cat "metal calls " tgt ": llvm-nm or llvm-objdump not found"))
+      (let* ((_ (sh/mkdir-p wd)) (obj (shader/build-host tgt minos wd nil)) (r (sh/exec-cmd (list nm "-m" obj) ""))
+             (h (sh/exec-cmd (list od "--macho" "--private-headers" obj) "")) (lines (s/split-lines (at r 1)))
+             (exports (marked-symbols (keep-external lines) "(undefined)" nil nil)))
+        (if (and (fx= (at r 0) 0) (fx= (at h 0) 0) (s/contains (at h 1) (cat "platform " platform "\n")) (s/contains (at h 1) (cat "minos " minos "\n"))
+                 (s/contains (read-file (cat wd "/ampk_metal_host_s.als")) (cat "(const-table apple-platform (array u8 2) (" first "))\n"))
+                 (equal (marked-symbols lines "(undefined)" t nil) (s/sort-strings (host-call-imports)))
+                 (equal exports (marked-symbols lines "private external" t nil))
+                 (equal (list "_ampk_metal_close" "_ampk_metal_exec_step" "_ampk_metal_init" "_ampk_metal_sample_argmax" "_ampk_metal_step")
+                        (without-signatures exports)))
+          (progn (print (cat "[PASS] metal calls " tgt " " minos ": 38 imports, five private exports and the platform")) 0)
+          (progn (print-err (cat "[FAIL] metal calls " tgt ": " (at r 1) (at r 2) (at h 1))) 1))))))
+
+;; names without the link signatures of the exports.
+(def- without-signatures ((names (list str))) -> (list str)
+  (cond ((null names) nil) ((s/starts-with (car names) "_xa_leafsig_") (without-signatures (cdr names)))
+        (t (cons (car names) (without-signatures (cdr names))))))
+
+;; The nm -m lines of symbols that other objects can see.
+(def- keep-external ((lines (list str))) -> (list str)
+  (cond ((null lines) nil) ((s/contains (car lines) "non-external") (keep-external (cdr lines))) (t (cons (car lines) (keep-external (cdr lines))))))
 
 ;; Run build_metal.aln as an app build does, into a directory that does not exist yet.
 (def- check-build-metal ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((top (cat dir "/build-metal")) (out (cat top "/new/dir")) (_ (sh/rm-rf top))
          (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/metal/build_metal.aln" "aarch64-apple-ios" "15.0" out) ""))
          (missing (if (fx= (at r 0) 0)
-                    (non-objects out (list "ampk_metal_s.o" "scalar_linked.o" "math_linked.o")) (list (at r 2)))))
+                    (non-objects out (list "ampk_metal_s.o" "ampk_metal_host_s.o" "scalar_linked.o" "math_linked.o")) (list (at r 2)))))
     (if (null missing)
-      (progn (print "[PASS] metal build script: creates its directory and writes three arm64 Mach-O objects") 0)
+      (progn (print "[PASS] metal build script: creates its directory and writes four arm64 Mach-O objects") 0)
       (progn (print-err (cat "[FAIL] metal build script: " (string-join missing " "))) 1))))
 
 ;; The names in dir that are not arm64 Mach-O relocatable objects.
@@ -892,7 +879,9 @@
                          (progn (print-err "[FAIL] metal msl: conditional expression or else binding") 1))
                         ((not (emit-arities-ok?))
                          (progn (print-err "[FAIL] metal msl: malformed form accepted") 1))
-                        (t (fx+ (audit-apple-objects dir kpath) (fx+ (check-encode dir) (check-build-metal dir)))))))
+                        (t (fx+ (fx+ (audit-apple-objects dir kpath) (check-build-metal dir))
+                                (fx+ (audit-host-calls "aarch64-apple-ios" "15.0" "ios" "2 18" dir)
+                                     (audit-host-calls "aarch64-apple-darwin" "14.0" "macos" "1 15" dir)))))))
          (if (or (fx> (tc/fails-of f0) 0) (not (check-instrumenter))
                  (not (check-shader-mutants d-cc (read-file kpath) (shader-mutants)))
                  (not (fx= (lower-both cl kpath k-cl ftz-cl) 0))

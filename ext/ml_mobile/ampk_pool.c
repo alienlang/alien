@@ -127,6 +127,19 @@ AMPK_INTERNAL __attribute__((no_sanitize("undefined"))) int64_t ampk_open_run(in
         rc = ((call_fn *)(uintptr_t)s[0])(s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11]);
     return s[0];
 }
+#if defined(__APPLE__) || defined(AMPK_METAL_CALLS)
+/* The same loop for ampk_metal_host_s.als. Only Metal apps link that module, so it passes the address of its step function. ampk_mtl_qual_next takes
+ * all 15 words. */
+__attribute__((visibility("hidden"))) const char ampk_metal_calls_abi
+    __asm__(POOL_ASM_PREFIX "xa_leafsig_ampk_metal_calls_9fd382f40bb27037") = 0;
+typedef int64_t metal_fn(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+AMPK_INTERNAL int64_t ampk_metal_calls(int64_t *, int64_t, int64_t (*)(int64_t *, int64_t, int64_t));
+AMPK_INTERNAL __attribute__((no_sanitize("undefined"))) int64_t ampk_metal_calls(int64_t *s, int64_t n, int64_t (*step)(int64_t *, int64_t, int64_t)) {
+    for (int64_t rc = 0; step(s, n, rc);)
+        rc = ((metal_fn *)(uintptr_t)s[0])(s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]);
+    return s[0];
+}
+#endif
 
 AMPK_INTERNAL int64_t ampk_pool_host(int64_t base, int64_t op, int64_t a, int64_t b, int64_t c, int64_t d) {
     if (op == 6) return ((ampk_par_task_fn)(uintptr_t)a)((void *)(uintptr_t)b, c, (uint32_t)d, (uint64_t)d >> 32);

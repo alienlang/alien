@@ -1469,7 +1469,8 @@ Typed Alien-S `.als` files under `ext/ml_mobile/`:
   [`ampk_tok_e9_s.als`](../ext/ml_mobile/leaves/ampk_tok_e9_s.als) (`tok_native.o`: tokenizer validation, trie and BPE),
   and [`ampk_metal_e3_s.als`](../ext/ml_mobile/ampk_metal_e3_s.als) (`metal_e3_native.o`: portable footprint
   check). Apple builds compile [`ampk_metal_s.o`](../ext/ml_mobile/metal/ampk_metal_s.als) with the Metal
-  qualification probes, STEP scheduler, SDK call sequence and shader payload emitted from [Metal IR](ml_mobile/metal_kernels_gpu.aln).
+  qualification probes, STEP scheduler, SDK call sequence and shader payload emitted from [Metal IR](ml_mobile/metal_kernels_gpu.aln),
+  and [`ampk_metal_host_s.o`](../ext/ml_mobile/metal/ampk_metal_host_s.als), which makes those SDK calls.
 
 Run `make test-ml-mobile` and `make verify-ml-mobile` for the strict compiles, bit-exact kernel/runtime/packer/speech/vision suites, build audits, and Lean 4 verification gate.
 

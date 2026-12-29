@@ -33,7 +33,9 @@
               (c "clang" cl "ios" "ampk.h" nil) (c "clang" cl "ios" "ampk_numerics.h" nil)
               (c "clang" cl "macos" "ampk.h" nil) (c "clang" cl "macos" "ampk_numerics.h" nil)
               (c "clang" wcl "wasm32" "ampk.h" nil) (c "clang" wcl "wasm32" "ampk_numerics.h" nil))
-        (if (equal (car (tc/host-os-arch)) "Darwin") (list (c "clang" (if (equal (ios-sdk) "") nil cl) "iOS" "os" nil)) nil)
+        (if (equal (car (tc/host-os-arch)) "Darwin") (let ((ios (if (equal (ios-sdk) "") nil cl)))
+                                                      (list (c "clang" ios "iOS" "os" nil) (c "clang" ios "iOS" "sdk" nil)
+                                                            (c "clang" cl "Darwin" "sdk" nil))) nil)
         (if cxx
           (list (make-job "clang++" (sh/which "clang++") (ap/make-probe "host" "c++" "ampk.h" nil))
                 (make-job "g++" (real-gnu "g++") (ap/make-probe "host" "c++" "ampk.h" nil)))
@@ -79,6 +81,10 @@
     (append
       (if (equal (ap/probe-lang p) "c++") (list "-std=c++17" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include") (tc/base-flags))
       (cond
+        ;; The setters of the compile options need these versions.
+        ((equal (ap/probe-order p) "sdk")
+         (append (list "-x" "objective-c" "-fno-objc-arc")
+                 (if (equal (ap/probe-target p) "iOS") (list "--target=arm64-apple-ios18.0" "-isysroot" (ios-sdk)) (list "--target=arm64-apple-macos15.0"))))
         ((equal (ap/probe-target p) "iOS") (list "--target=arm64-apple-ios15.0" "-isysroot" (ios-sdk)))
         ((equal (ap/probe-order p) "os") (list "-D_DEFAULT_SOURCE"))
         ((equal (ap/probe-target p) "a64")
@@ -439,13 +445,16 @@
     (let ((at (string-find src "\n(struct-layout " i)))
       (if (fx< at 0) nil (cons (form-text src (fx+ at 1) (fx+ at 1) 0) (layout-forms src (fx+ at 1))))))
 
-  ;; The Metal records that ampk_metal_s.als mirrors: the layout, its C type, and the fields as name or name=path. The
-  ;; compiler lowers a layout's name to lower case.
+  ;; The Metal records that ampk_metal_s.als and ampk_metal_host_s.als mirror: the layout, the type that it mirrors, and the
+  ;; fields as name or name=path. The first two are the records that these modules share. The compiler lowers a layout's name
+  ;; to lower case.
   (def- bridge-structs () -> (list (list str))
-    (list (list "metalrun" "ampk_mtl_run"
+    (list (list "hostrun" "metalrun"
                 (cat "pc a b c d got got2 model host qe shader shader_len packet made valid plan contract hash_ok pos rows "
-                     "flags token reason created maps"))
-          (list "metalpacket" "ampk_mtl_packet" "args pipe gx gy tx weights aux")
+                     "flags token reason created state[0]=maps[0] state[2]=maps[2]"))
+          (list "hostpacket" "metalpacket" "args pipe gx gy tx weights aux")
+          (list "hostmodel" "ampk_model" "slab=slab_base slab_len=slab_size ctx=metal_ctx stats=metal_stats")
+          (list "hostentry" "ampk_metal_qual_entry" "hash=msl_hash tag=compile_opts_tag env")
           (list "m3opargs" "ampk_mtl_op_args"
                 (cat "status_off in0_off in1_off out_off wq_off ws_off aux_off kv_base_off kv_side_stride kv_head_stride "
                      "in0_stride in1_stride out_stride op flags n_rows pos dim0 dim1 dim2 dt layout kv_row_bytes f0_bits=f0"))
@@ -466,36 +475,35 @@
       (let* ((f (car fields)) (eq (s/index-of f "=")) (name (if (< eq 0) f (sub f 0 eq))) (path (if (< eq 0) f (sub f (+ eq 1) (len f)))))
         (cons (cat "SAME(" ty ", " name ", " c ", " path ");\n") (bridge-fields (cdr fields) ty c)))))
 
-  ;; The rows of every mirrored record: its size, then its fields.
+  ;; The rows of every mirrored record: its size, then its fields. The numbers are those that
+  ;; ampk_metal_host_s.als spells: the bytes of a context without its spans, of a qualification state, and of the records
+  ;; of a command and of an open.
   (def- bridge-rows ((records (list (list str)))) -> (list str)
     (if (null records)
-      (list "CHECK(sizeof(metalhost) == AMPK_MTL_HOST_BYTES);\n" "CHECK(offsetof(mtl_work, scratch) == sizeof(metalpacket));\n"
-            "CHECK(offsetof(mtl_work, x) == 448);\n")
+      (list "CHECK(sizeof(metalhost) == 1288);\n" "CHECK(offsetof(hostwork, x) == sizeof(metalpacket) + 280);\n"
+            "CHECK(sizeof(((hostwork *)0)->env) == sizeof(ampk_fenv_saved));\n" "CHECK(sizeof(((hostwork *)0)->hash) == sizeof(ampk_xxh64_state));\n"
+            "CHECK(sizeof(((hostwork *)0)->shader) == AMPK_METAL_MSL_LEN);\n"
+            "CHECK(offsetof(hostcall, grid) == 192 && sizeof(hostcall) == 272 && sizeof(hostcall) + sizeof(hostrun) == 576);\n"
+            "CHECK(576 + sizeof(hostwork) <= 22272);\n")
       (let* ((r (car records)) (ty (car r)) (c (cadr r)))
         (cons (cat "CHECK(sizeof(" ty ") == sizeof(" c "));\n")
               (append (bridge-fields (s/split-ws (nth 2 r)) ty c) (bridge-rows (cdr records)))))))
 
-  ;; The qualification state of ampk_metal.m and its layout assertion. No SDK header is here to compile the whole file.
-  (def- work-lines ((lines (list str))) -> (list str)
-    (cond ((null lines) nil)
-          ((or (s/ends-with (car lines) "} mtl_work;") (s/starts-with (car lines) "_Static_assert(")) (cons (car lines) (work-lines (cdr lines))))
-          (t (work-lines (cdr lines)))))
-
-  ;; Compare the layouts of ampk_metal_s.als, as the compiler lays them out for tgt, with the C records that ampk_metal.m
-  ;; hands over. Negated, every row must fail.
+  ;; Compare the layouts of the two Metal modules, as the compiler lays them out for tgt, with each other and with the C
+  ;; records of the runtime. Negated, every row must fail.
   (def- check-bridge ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((label (cat "abi pins metal bridge " c-target)) (stem (cat dir "/metal_bridge_" c-target)))
       (if (null cc)
         (tc/skip (cat label ": clang not found"))
         (let* ((forms (append (layout-forms (read-file "ext/ml_mobile/metal/ampk_metal_helpers.als") 0)
-                              (layout-forms (read-file "ext/ml_mobile/metal/ampk_metal_s.als") 0)))
+                              (layout-forms (read-file "ext/ml_mobile/metal/ampk_metal_s.als") 0)
+                              (layout-forms (read-file "ext/ml_mobile/metal/ampk_metal_host_s.als") 0)))
                (rows (bridge-rows (bridge-structs)))
                (_ (write-file (cat stem ".als") (cat (string-join forms "\n") "\n(def metal_bridge_layouts () -> i64 (return 0))\n")))
                (_1 (write-file (cat stem ".c")
                      (cat "#include \"ampk_rt_internal.h\"\n#include \"" stem ".h\"\n#ifndef WANT\n#define WANT\n#endif\n"
                           "#define CHECK(E) _Static_assert(WANT(E), #E)\n"
                           "#define SAME(S, F, T, C) CHECK(offsetof(S, F) == offsetof(T, C) && sizeof(((S *)0)->F) == sizeof(((T *)0)->C))\n"
-                          (string-join (work-lines (s/split-lines (read-file "ext/ml_mobile/ampk_metal.m"))) "\n") "\n"
                           (string-join rows ""))))
                (b (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--target" tgt "--file" (cat stem ".als")
                                      "--emit-header" (cat stem ".h") "--emit-struct-defs" "--out-obj" (cat stem ".o")) ""))
@@ -508,7 +516,7 @@
             ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] " label ": " (at r 1) (at r 2))) 1)
             ((not (fx= failed (len rows)))
              (print-err (cat "[FAIL] " label ": the negated probe fails " (str failed) " of " (str (len rows)) " rows")) 1)
-            (t (print (cat "[PASS] " label ": " (str failed) " layout rows of ampk_metal_s.als match the headers")) 0))))))
+            (t (print (cat "[PASS] " label ": " (str failed) " layout rows of the Metal modules match")) 0))))))
 
   ;; Prove that an exported macOS SDKROOT cannot reach the iOS probe. Clang ignores a root that does not exist, so point
   ;; it at a real directory with a macOS SDK's name, and require that it breaks a run that keeps it.

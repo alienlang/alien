@@ -11,7 +11,8 @@
 
   ;; One compiled probe. target is "host", "a64", "ios", "macos" or "wasm32" and lang "c" or "c++". Two headers define the status codes
   ;; and the first one included wins, so order names it: "ampk.h" states every row, "ampk_numerics.h" the status rows.
-  ;; The order "os" states the values and functions of the operating system that target names, "Linux", "Darwin" or "iOS".
+  ;; The order "os" states the values and functions of the operating system that target names, "Linux", "Darwin" or "iOS",
+  ;; and "sdk" those of Metal and the Objective-C runtime on the last two.
   ;; jni adds the rows that need jni.h.
   (struct Probe (target str) (lang str) (order str) (jni bool))
 
@@ -182,12 +183,9 @@
   ;; Metal constants that ampk_metal_meta_s.als and ampk_metal_s.als spell as numbers.
   (def- metal-consts () -> (list str)
     (list "AMPK_MTL_OK 0 AMPK_MTL_REJ_FOOTPRINT 27 AMPK_MTL_REJ_DEVICE_BIND 30 AMPK_METAL_MSL_LEN 19986"
-          "AMPK_MTL_FAMILY_APPLE1 1001 AMPK_MTL_FAMILY_APPLE8 1008 AMPK_MTL_CMD_ERR_STEP 1 AMPK_MTL_CMD_ERR_SAMPLE 2"
-          "AMPK_MTL_BUF_WSPAN 1 AMPK_MTL_BUF_AUXSPAN 2 AMPK_MTL_BUF_ARGS 3 AMPK_MTL_RUN_CLOSE 27 AMPK_MTL_RUN_COMMAND 40"
-          "AMPK_MTL_CMD_TERMINAL 1 AMPK_MTL_CMD_SAMPLE 4 AMPK_MTL_CMD_FAULT 8 AMPK_MTL_HOST_BYTES 1288"))
+          "AMPK_MTL_CMD_ERR_STEP 1 AMPK_MTL_CMD_ERR_SAMPLE 2"))
 
-  ;; Metal qualification, plan-demand and test-override layouts of the 64-bit hosts, then the packet and the bridge
-  ;; record that ampk_metal_s.als shares with ampk_metal.m.
+  ;; Metal qualification, plan-demand and test-override layouts of the 64-bit hosts.
   (def- metal-structs () -> (list (pair str str))
     (list (cons "ampk_metal_ftz_params" "8 input_daz 0 1 tininess_rule 1 1 compare_daz 2 1 daz_sign 3 1 ftz_sign 4 1")
           (cons "ampk_metal_envelope"
@@ -200,11 +198,6 @@
                 (cat "120 device_model_prefix 0 8 gpu_family 8 8 os_build 16 8 msl_hash 24 8 compile_opts_tag 32 8 "
                      "allowance_bytes 40 8 profile 48 4 highest_apple_gpu_family 52 4 mtl_device_name 56 8 ftz 64 8 "
                      "env 72 48"))
-          (cons "ampk_mtl_packet" "168 args 0 144 pipe 144 4 gx 148 4 gy 152 4 tx 156 4 weights 160 4 aux 164 4")
-          (cons "ampk_mtl_run"
-                (cat "304 pc 0 8 a 8 8 b 16 8 c 24 8 d 32 8 got 40 8 got2 48 8 model 56 8 host 64 8 qe 72 8 shader 80 8 "
-                     "shader_len 88 8 packet 96 8 made 104 8 valid 112 8 plan 120 8 contract 128 8 hash_ok 136 8 pos 144 8 "
-                     "rows 152 8 flags 160 8 token 168 8 reason 176 8 created 184 8 maps 192 24 state 216 88"))
           (cons "ampk_metal_open_stats"
                 (cat "104 active 0 4 profile 4 4 fallback_reason 8 4 object_created 12 4 residual_bytes 16 8 "
                      "gpu_family 32 32 os_build 64 32 allowance_bytes 96 8"))
@@ -358,7 +351,63 @@
           (FieldTypes "ampk_reader" (list "read_seq") "int (*)(void *, uint8_t *, size_t, size_t *)")
           (FieldTypes "ampk_reader" (list "size") "int (*)(void *, uint64_t *)")))
 
-  ;; Exact types of the C library functions that the native open calls with ten words, in basic types: a typedef such as
+  ;; The same for the runtime functions that ampk_metal_host_s.als calls, besides those of open-rows.
+  (def- metal-rows () -> (list Row)
+    (list (FnTypes (list "ampk_metal_open_lock" "ampk_metal_open_unlock" "ampk_metal_test_notify_create") "void (*)(void)")
+          (FnTypes (list "ampk_metal_test_skip_msl_hash" "ampk_metal_test_has_footprint_hook") "int (*)(void)")
+          (FnTypes (list "ampk_metal_test_get_max_buf_hook") "uint64_t (*)(void)")
+          (FnTypes (list "ampk_metal_test_consume_cmd_err") "int (*)(uint32_t)")
+          (FnTypes (list "ampk_metal_test_measure_footprint") "int (*)(uint64_t *)")
+          (FnTypes (list "ampk_metal_test_get_live_device_mock") "int (*)(uint32_t *, const char **)")
+          (FnTypes (list "ampk_metal_qual_entry_valid") "int (*)(const ampk_metal_qual_entry *)")
+          (FnTypes (list "ampk_metal_plan_eligible")
+                   "int (*)(const ampk_model *, const ampk_metal_envelope *, ampk_metal_plan_demand *, uint32_t *)")
+          (FnTypes (list "ampk_mtl_e3_fp_over_limit") "int64_t (*)(int64_t, int64_t, int64_t, int64_t)")
+          (FnTypes (list "ampk_xxh64_init") "void (*)(ampk_xxh64_state *)")
+          (FnTypes (list "ampk_xxh64_update") "void (*)(ampk_xxh64_state *, const uint8_t *, size_t)")
+          (FnTypes (list "ampk_xxh64_final") "uint64_t (*)(const ampk_xxh64_state *)")
+          (FnTypes (list "ampk_fenv_enter") "void (*)(ampk_fenv_saved *)")
+          (FnTypes (list "ampk_fenv_leave") "void (*)(const ampk_fenv_saved *)")))
+
+  ;; The messages that ampk_metal_host_s.als sends, whose selectors are only text there: a receiver, the message and the
+  ;; type of its result. An argument of the wrong type stops the probe.
+  (def- sdk-messages () -> (list Row)
+    (let ((dev "id<MTLDevice>") (pipe "id<MTLComputePipelineState>") (buf "id<MTLBuffer>") (enc "id<MTLComputeCommandEncoder>")
+          (cmd "id<MTLCommandBuffer>") (opts "MTLCompileOptions *")
+          (msg (lambda ((to str) (what str) (ty str)) -> Row (CallType (cat "[(" to ")0 " what "]") ty))))
+      (list (msg dev "supportsFamily:MTLGPUFamilyApple9" "BOOL") (msg dev "name" "NSString *") (msg "NSString *" "UTF8String" "const char *")
+            (msg dev "maxBufferLength" "unsigned long")
+            (CallType "[[NSString alloc] initWithBytes:(const void *)0 length:0ul encoding:4ul]" "NSString *")
+            (CallType "[[MTLCompileOptions alloc] init]" opts)
+            (msg opts "setMathMode:MTLMathModeSafe" "void")
+            (msg opts "setMathFloatingPointFunctions:MTLMathFloatingPointFunctionsPrecise" "void")
+            (msg dev "newLibraryWithSource:(NSString *)0 options:(MTLCompileOptions *)0 error:(NSError **)0" "id<MTLLibrary>")
+            (msg dev "newCommandQueue" "id<MTLCommandQueue>") (CallType "[NSString stringWithUTF8String:(const char *)0]" "NSString *")
+            (msg "id<MTLLibrary>" "newFunctionWithName:(NSString *)0" "id<MTLFunction>")
+            (msg dev "newComputePipelineStateWithFunction:(id<MTLFunction>)0 error:(NSError **)0" pipe)
+            (msg pipe "threadExecutionWidth" "unsigned long") (msg pipe "maxTotalThreadsPerThreadgroup" "unsigned long")
+            (msg dev "newBufferWithBytesNoCopy:(void *)0 length:0ul options:MTLResourceStorageModeShared deallocator:(void (^)(void *, unsigned long))0" buf)
+            (msg dev "newBufferWithLength:0ul options:MTLResourceStorageModeShared" buf) (msg buf "contents" "void *")
+            (msg "id<MTLCommandQueue>" "commandBuffer" cmd) (msg cmd "computeCommandEncoder" enc)
+            (msg enc "setComputePipelineState:(id<MTLComputePipelineState>)0" "void")
+            (msg enc "setBuffer:(id<MTLBuffer>)0 offset:0ul atIndex:0ul" "void")
+            (msg enc "setBytes:(const void *)0 length:0ul atIndex:0ul" "void")
+            (msg enc "dispatchThreadgroups:(MTLSize){0} threadsPerThreadgroup:(MTLSize){0}" "void")
+            (msg enc "endEncoding" "void") (msg cmd "commit" "void") (msg cmd "waitUntilCompleted" "void")
+            (msg cmd "status" "MTLCommandBufferStatus") (msg cmd "error" "NSError *"))))
+
+  ;; Those messages, the C functions of the SDK, the constants and the one struct, which is over the 16 bytes that arm64
+  ;; still passes in registers. Only a Mac has these headers.
+  (def- sdk-rows () -> (list Row)
+    (append
+      (const-rows (s/split-ws (cat "NSUTF8StringEncoding 4 MTLGPUFamilyApple1 1001 MTLGPUFamilyApple9 1009 MTLMathModeSafe 0 "
+                                   "MTLMathFloatingPointFunctionsPrecise 1 MTLResourceStorageModeShared 0 "
+                                   "MTLCommandBufferStatusCompleted 4")) nil)
+      (list (Size "MTLSize" 24) (Size "MTLCommandBufferStatus" 8) (Size "BOOL" 1) (CallType "MTLCreateSystemDefaultDevice()" "id<MTLDevice>")
+            (FnTypes (list "sel_registerName") "SEL (*)(const char *)") (CallType "objc_getClass((const char *)0)" "id"))
+      (sdk-messages)))
+
+  ;; Exact types of the C library functions that the native open and the Metal backend call with plain words, in basic types: a typedef such as
   ;; off_t could change under the call. off is off_t, and errno-fn the function behind errno.
   (def- libc-rows ((off str) (errno-fn str)) -> (list Row)
     (list (FnTypes (list "open") "int (*)(const char *, int, ...)") (FnTypes (list "fcntl") "int (*)(int, int, ...)")
@@ -367,6 +416,7 @@
           (FnTypes (list "pread") (cat "long (*)(int, void *, unsigned long, " off ")"))
           (FnTypes (list "mmap") (cat "void *(*)(void *, unsigned long, int, int, int, " off ")"))
           (FnTypes (list "munmap") "int (*)(void *, unsigned long)")
+          (FnTypes (list "calloc") "void *(*)(unsigned long, unsigned long)") (FnTypes (list "free") "void (*)(void *)")
           (FnTypes (list "memset") "void *(*)(void *, int, unsigned long)") (CallType (cat errno-fn "()") "int *")))
 
   ;; The functions of ampk_open_linux_s.als, or of the two Apple siblings. Only iOS has the process allowance.
@@ -463,9 +513,10 @@
       (cond
         ((equal (probe-order p) "ampk_numerics.h") status)
         ((equal (probe-order p) "os") (os-rows (probe-target p)))
+        ((equal (probe-order p) "sdk") (sdk-rows))
         (t
         (let* ((consts (const-rows (s/split-ws (string-join (append (format-consts) (append (metal-consts) (runtime-consts))) " "))
-                                   (append (if (equal (probe-target p) "host") (posix-rows) nil) (append (wire-rows) (append (type-rows) (append (open-rows) (step-rows) (adapter-rows) (append (fn-rows (probe-lang p)) (append (bound-rows) status))))))))
+                                   (append (if (equal (probe-target p) "host") (posix-rows) nil) (append (wire-rows) (append (type-rows) (append (open-rows) (metal-rows) (step-rows) (adapter-rows) (append (fn-rows (probe-lang p)) (append (bound-rows) status))))))))
                (common (struct-rows (append (if (equal (probe-lang p) "c") (attn-structs) nil) (fixed-structs))
                                     (tier-rows (s/split-ws (tier-slots)) 0 (if wasm 4 8)
                                                (cons (PointerBits (if wasm 32 64)) (cons (Size "uintptr_t" (if wasm 4 8)) consts)))))
@@ -525,8 +576,9 @@
   (def- headers ((p Probe)) -> (list str)
     (cond
       ((equal (probe-order p) "ampk_numerics.h") (includes (list "ampk_numerics.h")))
+      ((equal (probe-order p) "sdk") (includes (list "Foundation/Foundation.h" "Metal/Metal.h" "objc/runtime.h")))
       ((equal (probe-order p) "os")
-       (includes (append (list "errno.h" "fcntl.h" "pthread.h" "string.h" "sys/mman.h" "sys/stat.h" "unistd.h")
+       (includes (append (list "errno.h" "fcntl.h" "pthread.h" "stdlib.h" "string.h" "sys/mman.h" "sys/stat.h" "unistd.h")
                          (if (equal (probe-target p) "Linux") nil (list "mach/mach.h" "os/lock.h"))
                          (if (equal (probe-target p) "iOS") (list "os/proc.h") nil))))
       (t
