@@ -1,0 +1,40 @@
+;;; Spatial studio common helpers.
+
+(module spatial_studio_mods.spatial_common
+  (export dft-mag2-loop f64-ge f64-le fabs64 fin64? i2f need peak-idx-loop sum-f64-vec)
+  (import ml.math_pure :as mp)
+
+  ;; Abort with diagnostic message if ok is false.
+  (def need ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "spatial_studio_test: " msg))))
+
+  ;; Convert i64 to f64 cleanly.
+  (def i2f ((n i64)) -> f64 (at (f64-vec-make 1 n) 0))
+
+  ;; Find index of peak magnitude sample in f64-vec v.
+  (def peak-idx-loop ((v f64-vec) (i i64) (n i64) (bi i64) (bm f64)) -> i64
+    (if (fx>= i n) bi
+      (let* ((x (at v i)) (a (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (if (f64> a bm) (peak-idx-loop v (fx+ i 1) n i a) (peak-idx-loop v (fx+ i 1) n bi bm)))))
+
+  ;; Compute squared DFT magnitude of f64-vec v at frequency freq-hz / sr.
+  (def dft-mag2-loop ((v f64-vec) (i i64) (n i64) (w f64) (re f64) (im f64)) -> f64
+    (if (fx>= i n)
+      (f64+ (f64* re re) (f64* im im))
+      (let* ((x (at v i)) (ang (f64* w (i2f i))))
+        (dft-mag2-loop v (fx+ i 1) n w (f64+ re (f64* x (mp/cos ang))) (f64- im (f64* x (mp/sin ang)))))))
+
+  ;; Sum all samples of `v` for DC-gain verification.
+  (def sum-f64-vec ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc (sum-f64-vec v (fx+ i 1) n (f64+ acc (at v i)))))
+
+  ;; Absolute value in f64.
+  (def fabs64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Ordered comparisons also reject NaN.
+  (def f64-le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  (def f64-ge ((a f64) (b f64)) -> bool (f64-le b a))
+
+  ;; True when `x` is finite.
+  (def fin64? ((x f64)) -> bool (f64= (f64- x x) 0.0)))

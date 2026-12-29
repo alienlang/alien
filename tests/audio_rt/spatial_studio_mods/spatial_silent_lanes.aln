@@ -1,0 +1,58 @@
+;;; Spatial studio silent lanes helpers.
+
+(module spatial_studio_mods.spatial_silent_lanes
+  (export test-silent-lanes)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_spatial :as nsp)
+  (import audio_rt.nodes_studio :as nst)
+  (import audio_rt_ref_helpers :only (region))
+  (import spatial_studio_mods.spatial_common :only (need))
+  (import spatial_studio_mods.spatial_signals :only (block-in lcg samples st-ok))
+
+  ;; ---- Silent vector lanes ----
+
+  ;; State of `p` after `n` blocks of `len` frames of signal class `cls`.
+  (def- signal-state ((p sc/Program) (chans i64) (cls i64) (len i64) (n i64) (st sc/SchedState) (s i64)) -> sc/SchedState
+    (if (fx<= n 0) st
+      (signal-state p chans cls len (fx- n 1) (sc/schedout-state (sc/sched-process p st (block-in chans cls len s nil) len)) (lcg s))))
+
+  ;; True when elements `i, i + step, ..` below `end` of region `rn` are zero for each `i` in `is`.
+  (def- silent-p ((st sc/SchedState) (rn str) (is (list i64)) (step i64) (end i64)) -> bool
+    (or (null is) (and (zeros-p (region st rn) (car is) step end) (silent-p st rn (cdr is) step end))))
+
+  ;; True when elements `i, i + step, ..` below `end` of `v` are zero.
+  (def- zeros-p ((v f64-vec) (i i64) (step i64) (end i64)) -> bool
+    (or (fx>= i end) (and (f64= (f64-vec-ref v i) 0.0) (zeros-p v (fx+ i step) step end))))
+
+  ;; Vector lanes that no output uses must hold zeros. Otherwise they compute on real signal, and can raise an exception in a
+  ;; host that enables floating-point traps.
+  (def test-silent-lanes () -> i64 !io
+    (let* ((go (lambda ((p sc/Program) (chans i64) (len i64)) -> sc/SchedState
+                 (signal-state p chans 0 len 5 (st-ok (sc/sched-init p (sc/sched-empty p) 48000)) 4242)))
+           (hp (nsp/binaural-hrtf-program 48000 4 2 t))
+           (h0 (st-ok (sc/sched-table-set hp (st-ok (sc/sched-init hp (sc/sched-empty hp) 48000)) 0 (samples 0 0 4224 77 nil))))
+           (h (signal-state hp 1 0 128 5 h0 4242))
+           (m (go (nsp/pitch-shift-program 48000 1 t) 1 256))
+           (sp (nsp/pitch-shift-program 48000 2 t))
+           (s (go sp 2 256))
+           ;; Exact anti-phase takes another path out of the FFT. Energy near Nyquist mirrors into the pad bins.
+           (a (signal-state sp -2 7 256 6 (st-ok (sc/sched-param-set sp (st-ok (sc/sched-init sp (sc/sched-empty sp) 48000)) 0 1.37)) 4242))
+           (c (go (nst/multiband-comp3-program 48000 t) 2 128)))
+      ;; HRTF: bins 129..131 of both delay-line slots.
+      (need (and (silent-p h "fdl_r" (list 257 258 259 261 262 263) 264 264) (silent-p h "fdl_m" (list 257 258 259 261 262 263) 264 264))
+            "HRTF delay-line pad lanes carry signal")
+      ;; Pitch shift: bins 513..515.
+      (need (and (silent-p m "mag_0" (list 513) 1 516) (silent-p m "phi_0" (list 513) 1 516) (silent-p s "mag_0" (list 513) 1 516)
+                 (silent-p s "mag_1" (list 513) 1 516))
+            "pitch shift pad bins carry signal")
+      (need (and (silent-p a "mag_0" (list 513) 1 516) (silent-p a "mag_1" (list 513) 1 516) (silent-p a "phi_0" (list 513) 1 516)
+                 (silent-p a "phi_1" (list 513) 1 516))
+            "pitch shift pad bins carry signal in anti-phase")
+      (need (and (f64> (f64-vec-ref (region a "mag_0") 512) 1.0) (f64> (f64-vec-ref (region a "mag_1") 512) 1.0))
+            "pitch shift lost the Nyquist bin in anti-phase")
+      ;; Compressor: all-pass lanes 2 and 3, and band lane 3.
+      (need (and (silent-p c "xover_st" (list 34 35) 4 40) (silent-p c "comp_dl_l" (list 3) 4 64) (silent-p c "comp_dl_r" (list 3) 4 64)
+                 (silent-p c "comp_st" (list 3) 4 4))
+            "multiband compressor spare lanes carry signal")
+      (print "  [OK] unused vector lanes hold zeros: HRTF delay line, pitch shift bins, crossover all-pass, compressor bands")
+      0)))

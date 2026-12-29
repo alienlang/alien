@@ -1,0 +1,63 @@
+;;; Spatial studio compressor helpers.
+
+(module spatial_studio_mods.spatial_compressor
+  (export test-comp3-equivalence)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.nodes_dyn :as ndyn)
+  (import audio_rt.fft_common :as fc)
+  (import spatial_studio_mods.spatial_common :only (need))
+  (import spatial_studio_mods.spatial_pins :only (hash-of make-Run plan-128))
+
+  ;; Fifteen compressor parameters, five per band, wide enough to reach every clamp.
+  (def- comp3-params ((i i64) (acc (list sc/ParamSpec))) -> (list sc/ParamSpec)
+    (if (fx>= i 15) (reverse acc)
+      (let ((mk (lambda ((lo f64) (hi f64) (df f64)) -> sc/ParamSpec (sc/make-paramspec i (cat "p" (str i)) "g_params" i lo hi df t 0.0))))
+        (comp3-params (fx+ i 1)
+          (cons (case (fxmod i 5) (0 (mk 0.001 1.0 0.2)) (1 (mk 1.0 100.0 4.0)) (2 (mk 0.0 0.9999 0.7)) (3 (mk 0.0 0.9999 0.9)) (else (mk 0.1 16.0 1.5))) acc)))))
+
+  ;; Three-band compressor and sum over inputs `lo_l lo_r mid_l mid_r hi_l hi_r`: `lower-comp3-sum` when `vec-p` (its unused
+  ;; lane carries `hi_r`, which must not leak), else three `lower-comp` steps and a guarded `(lo + mid) + hi` step.
+  (def- comp3-program ((vec-p bool) (fused bool)) -> sc/Program
+    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (ks (ir/KState)) (names (list "a" "b" "c"))
+           (in4 (lambda ((c i64)) -> ir/Expr
+                  (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (ir/XIn 5)) (ir/XIn c)) (ir/XIn (fx+ c 2))) (ir/XIn (fx+ c 4)))))
+           (reg (lambda ((nm str) (el ir/Elem) (n i64) (own str)) -> ir/Region (ir/make-region nm el n 16 ks own)))
+           (band (lambda ((b i64)) -> ir/Step
+                   (let ((n (nth b names)))
+                     (ir/make-step n (ir/SKFrame) 2 2
+                       (ndyn/lower-comp fused (cat "st_" n) (list (cat "l_" n) (cat "r_" n)) 2 16 (fx* 5 b) (fx+ (fx* 5 b) 1) (fx+ (fx* 5 b) 2) (fx+ (fx* 5 b) 3) (fx+ (fx* 5 b) 4))))))
+           (bregs (lambda ((n str)) -> (list ir/Region) (list (reg (cat "st_" n) (ir/EF32) 4 n) (reg (cat "l_" n) (ir/EF32) 32 n) (reg (cat "r_" n) (ir/EF32) 32 n))))
+           (sum (lambda ((c i64)) -> ir/Stmt
+                  (ir/SOut c (fc/safe-f (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XIn c) (ir/XIn (fx+ c 2))) (ir/XIn (fx+ c 4)))))))
+           (ins (list (sc/WireIn 0) (sc/WireIn 1) (sc/WireIn 2) (sc/WireIn 3) (sc/WireIn 4) (sc/WireIn 5)))
+           (outs (lambda ((s i64)) -> (list sc/Wire) (list (sc/WireOut s 0) (sc/WireOut s 1))))
+           (build (lambda ((regs (list ir/Region)) (dls (list sc/DelaySpec)) (steps (list ir/Step)) (wires (list (list sc/Wire))) (o (list sc/Wire))) -> sc/Program
+                    (sc/program-build
+                      (ir/make-kernel "comp3_probe" 128 6 2 (list 48000) 6 16 8 fused 1048576
+                        (cons (ir/make-region "g_params" (ir/EF32) 16 16 (ir/KParam) "") regs) steps)
+                      16 (comp3-params 0 nil) nil nil dls wires o nil nil nil))))
+      (if vec-p
+        (build (list (reg "st" (ir/EF32) 8 "v") (reg "dl" (ir/EF32) 64 "v") (reg "dr" (ir/EF32) 64 "v") (reg "wp" (ir/EI32) 4 "v")) nil
+               (list (ir/make-step "v" (ir/SKFrame) 6 2 (ndyn/lower-comp3-sum fused (in4 0) (in4 1) "st" "dl" "dr" "wp" 4 0)))
+               (list ins) (outs 0))
+        (build (append (bregs "a") (append (bregs "b") (bregs "c")))
+               (list (sc/make-delayspec "l_a" "a") (sc/make-delayspec "r_a" "a") (sc/make-delayspec "l_b" "b") (sc/make-delayspec "r_b" "b")
+                     (sc/make-delayspec "l_c" "c") (sc/make-delayspec "r_c" "c"))
+               (list (band 0) (band 1) (band 2) (ir/make-step "sum" (ir/SKFrame) 6 2 (list (sum 0) (sum 1))))
+               (list (list (sc/WireIn 0) (sc/WireIn 1)) (list (sc/WireIn 2) (sc/WireIn 3)) (list (sc/WireIn 4) (sc/WireIn 5))
+                     (append (outs 0) (append (outs 1) (outs 2))))
+               (outs 3)))))
+
+  ;; `lower-comp3-sum` must equal three `lower-comp` bands plus their sum bit for bit, in both profiles, across all signal
+  ;; classes, block sizes, and mid-block changes of every parameter kind (including out-of-range and NaN values).
+  (def test-comp3-equivalence () -> i64 !io
+    (let* ((evs (list (cons 0 0.01) (cons 6 1.0) (cons 12 0.0) (cons 3 0.0) (cons 9 12.0) (cons 11 400.0) (cons 5 (fe/nan-c)) (cons 10 0.9)
+                      (cons 1 2.5) (cons 14 0.1) (cons 7 0.9999) (cons 8 0.5) (cons 13 -3.0)))
+           (r (make-Run (append (plan-128) (append (plan-128) (plan-128))) evs))
+           (chk (lambda ((f bool)) -> bool (= (hash-of (comp3-program t f) 6 0 r) (hash-of (comp3-program nil f) 6 0 r)))))
+      (need (chk t) "lower-comp3-sum differs from three lower-comp bands (fused)")
+      (need (chk nil) "lower-comp3-sum differs from three lower-comp bands (unfused)")
+      (print "  [OK] lower-comp3-sum is bit-identical to three lower-comp bands plus their guarded sum (fused + unfused)")
+      0)))

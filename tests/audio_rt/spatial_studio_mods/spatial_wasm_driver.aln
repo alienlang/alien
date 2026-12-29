@@ -1,0 +1,33 @@
+;;; Spatial studio wasm driver adapter.
+
+(module spatial_studio_mods.spatial_wasm_driver
+  (export wasm-driver)
+
+  ;; Thin Wasm ABI adapter for the same binary workload; all input and output checks live in Alien.
+  (def wasm-driver () -> str
+    (string-join
+      (list "import fs from 'node:fs';"
+            "const [wasm, input, output] = process.argv.slice(2);"
+            "const bytes = fs.readFileSync(input);"
+            "const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);"
+            "let off = 0;"
+            "const u32 = () => { const v = d.getUint32(off, true); off += 4; return v; };"
+            "const f64 = () => { const v = d.getFloat64(off, true); off += 8; return v; };"
+            "const take = (n) => { const v = bytes.subarray(off, off+n); off += n; return v; };"
+            "const check = (op, rc) => { if (rc !== 0) throw new Error(op + ': ' + rc); };"
+            "const e = (await WebAssembly.instantiate(fs.readFileSync(wasm))).instance.exports;"
+            "const mem = new Uint8Array(e.memory.buffer), chunks = [];"
+            "const rate = u32(), ni = u32(), no = u32(), nt = u32(), atlas = take(4*nt);"
+            "while (off < bytes.length) {"
+            "  check('init', e.init(rate));"
+            "  if (nt) { mem.set(atlas, e.table_stage_offset(0)); check('table_commit', e.table_commit(0, nt)); }"
+            "  for (let k = u32(); k > 0; --k) {"
+            "    const n = u32();"
+            "    for (let j = u32(); j > 0; --j) check('param_set', e.param_set(u32(), f64()));"
+            "    for (let c = 0; c < ni; ++c) mem.set(take(4*n), e.io_in_offset(c));"
+            "    check('process', e.process(n));"
+            "    for (let c = 0; c < no; ++c) { const p = e.io_out_offset(c); chunks.push(mem.slice(p, p+4*n)); }"
+            "  }"
+            "}"
+            "fs.writeFileSync(output, Buffer.concat(chunks));")
+      "\n")))

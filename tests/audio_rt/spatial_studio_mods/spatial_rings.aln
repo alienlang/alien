@@ -1,0 +1,126 @@
+;;; Spatial studio rings helpers.
+
+(module spatial_studio_mods.spatial_rings
+  (export moving-delay-case ring-matrix test-chorus-rate-capacity test-pv-core-chans)
+  (import spatial_studio_mods.spatial_trace :as trace)
+  (import sh :as sh)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_spatial :as nsp)
+  (import audio_rt.nodes_studio :as nst)
+  (import ml.math_pure :as mp)
+  (import audio_rt_ref_helpers :only (region start-ok setp poke poke-ints first-sample channel near-abs))
+  (import spatial_studio_mods.spatial_common :only (need))
+  (import spatial_studio_mods.spatial_quality_common :only (series stereo))
+
+  ;; True when the exported phase-vocoder core refuses `chans` channels with the public diagnostic.
+  (def- pv-core-refuses ((chans i64)) -> bool !try
+    (let ((r (xa-try (lambda () (nsp/emit-pv-spectral-core chans t)))))
+      (and (eq (at r 0) 'err) (equal (at r 1) "audio_rt.nodes_spatial: pitch-shift chans must be 1 or 2"))))
+
+  ;; The phase-vocoder core builds for 1 and 2 channels only.
+  (def test-pv-core-chans () -> bool !try
+    (need (and (pv-core-refuses 0) (pv-core-refuses 3) (not (pv-core-refuses 1)) (not (pv-core-refuses 2)))
+          "PV core must refuse channel counts other than 1 and 2"))
+
+  ;; Missing delay regions are failures, not unchecked list accesses.
+  (def- delay-count ((rs (list ir/Region)) (name str)) -> i64
+    (cond ((null rs) 0)
+          ((equal (ir/region-name (car rs)) name) (ir/region-count (car rs)))
+          (t (delay-count (cdr rs) name))))
+
+  ;; At 96 kHz a 30 ms delay plus 15 ms depth must echo past the old 4096-sample ring.
+  (def test-chorus-rate-capacity () -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((p (nst/chorus-program 96000 nil))
+           (regions (ir/kernel-regions (sc/program-kernel p))))
+      (need (and (fx= (delay-count regions "dl_l") 8192) (fx= (delay-count regions "dl_r") 8192))
+            "96 kHz chorus must retain the full 45 ms stereo delay span")
+      (sh/with-temp-dir "adsp_chorus_96k"
+        (lambda ((dir str)) -> bool
+          (let* ((driver (trace/build-driver dir "x86-64-linux"))
+                 (bin (trace/native-kernel dir driver "c11" p))
+                 (params (list (cons 0 0.05) (cons 1 15.0) (cons 2 30.0) (cons 3 0.0) (cons 4 1.0)))
+                 (bs (series 35 (lambda ((b i64)) -> trace/Block
+                       (trace/make-Block 128 (if (fx= b 0) params nil)
+                         (stereo (series 128 (lambda ((i i64)) -> f64
+                                   (if (and (fx= b 0) (fx= i 0)) 1.0 0.0)) nil)))) nil))
+                 (os (trace/trace-outputs (trace/trace-native dir (list bin) "plain" p 96000 nil (list bs)) bs 0)))
+            ;; The right LFO starts at cos(0)=1; 0.05 Hz moves the echo by less than 0.2 frame.
+            (need (and (f64= (f64-vec-ref (cdr (nth 31 os)) 127) 0.0)
+                       (f64> (f64-vec-ref (cdr (nth 33 os)) 96) 0.8)
+                       (f64= (f64-vec-ref (cdr (nth 33 os)) 97) 0.0))
+                  "96 kHz chorus impulse must echo at frame 4320, not wrap or clamp at 4095"))))))
+
+  ;; Verify a seeded integer-delay tap, its stereo separation, and the cursor and write at the ring boundary.
+  (def- ring-case ((sr i64) (fused bool) (chorus bool) (cursor i64)) -> bool
+    (let* ((p (if chorus (nst/chorus-program sr fused) (nst/flanger-program sr fused)))
+           (cap (if chorus (if (fx= sr 96000) 8192 4096) 2048))
+           (delay-ms (if (fx= sr 44100) 10.0 1.0))
+           (delay (case sr (44100 441) (48000 48) (else 96)))
+           (wp (case cursor (0 0) (1 (fx+ (fx/ cap 2) delay)) (else (fx- cap 1))))
+           (tap (fxand (fx- wp delay) (fx- cap 1)))
+           (st (poke-ints
+                 (poke (poke (setp p (start-ok p sr)
+                               (list (cons 0 0.05) (cons 1 0.0) (cons 2 delay-ms) (cons 3 0.0) (cons 4 1.0)))
+                             "dl_l" tap (list 0.25))
+                       "dl_r" tap (list -0.5)) "mod_wp" 0 (list wp)))
+           (out (sc/sched-process p st (list (list 0.125) (list -0.25)) 1))
+           (next (sc/schedout-state out)))
+      (and
+        (null (sc/program-violations p))
+        (fx= (sc/schedout-status out) (sc/ADSP-OK))
+        (f64= (first-sample out 0) 0.25) (f64= (first-sample out 1) -0.5)
+        (fx= (len (region next "dl_l")) cap) (fx= (len (region next "dl_r")) cap)
+        (f64= (at (region next "mod_wp") 0) (f64 (fxand (fx+ wp 1) (fx- cap 1))))
+        (f64= (at (region next "dl_l") wp) 0.125) (f64= (at (region next "dl_r") wp) -0.25))))
+
+  ;; Exercise each supported sample rate and both arithmetic profiles at zero, half-ring and wraparound cursors.
+  (def ring-matrix ((rates (list i64))) -> bool
+    (or (null rates)
+        (and
+          (ring-case (car rates) nil t 0) (ring-case (car rates) nil t 1) (ring-case (car rates) nil t 2)
+          (ring-case (car rates) t t 0) (ring-case (car rates) t t 1) (ring-case (car rates) t t 2)
+          (ring-case (car rates) nil nil 0) (ring-case (car rates) nil nil 1) (ring-case (car rates) nil nil 2)
+          (ring-case (car rates) t nil 0) (ring-case (car rates) t nil 1) (ring-case (car rates) t nil 2)
+          (ring-matrix (cdr rates)))))
+
+  ;; Closed-form phase at frame i for a 10 Hz oscillator starting at 0.5 radians.
+  (def- moving-delay-phase ((sr i64) (i i64)) -> f64
+    (f64+ 0.5 (f64/ (f64* 62.831853071795865 (f64 i)) (f64 sr))))
+
+  ;; On a linear ramp, fractional-delay output is the ramp evaluated at the fractional read position.
+  ;; All taps in this 16-frame block read seeded history before cursor 512.
+  (def- moving-delay-channel ((samples (list f64)) (ring f64-vec) (sr i64) (left bool) (i i64)) -> bool
+    (or (null samples)
+        (let* ((phase (moving-delay-phase sr i))
+               (lfo (if left (mp/sin phase) (mp/cos phase)))
+               (delay (f64* (f64+ 2.0 lfo) (f64/ (f64 sr) 1000.0)))
+               (read-pos (f64- (f64 (fx+ 512 i)) delay))
+               (wet (f64* read-pos (if left 0.001953125 -0.0009765625)))
+               (dry (if left 0.125 -0.25)))
+          (and (near-abs (car samples) (f64+ (f64* 0.25 dry) (f64* 0.75 wet)) 0.00001)
+               (near-abs (at ring (fx+ 512 i)) (f64+ dry (f64* 0.5 wet)) 0.00001)
+               (moving-delay-channel (cdr samples) ring sr left (fx+ i 1))))))
+
+  ;; The f64 trigonometric reference checks moving quadrature taps, stereo feedback writes and the phase step.
+  (def moving-delay-case ((sr i64) (fused bool) (chorus bool)) -> bool
+    (let* ((p (if chorus (nst/chorus-program sr fused) (nst/flanger-program sr fused)))
+           (params (list (cons 0 10.0) (cons 1 1.0) (cons 2 2.0) (cons 3 0.5) (cons 4 0.75)))
+           (ramp (lambda ((scale f64)) -> (list f64)
+                   (series 512 (lambda ((i i64)) -> f64 (f64* scale (f64 i))) nil)))
+           (st (poke-ints
+                 (poke (poke (poke (setp p (start-ok p sr) params) "lfo_st" 0 (list 0.5))
+                             "dl_l" 0 (funcall ramp 0.001953125))
+                       "dl_r" 0 (funcall ramp -0.0009765625))
+                 "mod_wp" 0 (list 512)))
+           (inputs (list (series 16 (lambda ((_ i64)) -> f64 0.125) nil)
+                         (series 16 (lambda ((_ i64)) -> f64 -0.25) nil)))
+           (out (sc/sched-process p st inputs 16))
+           (next (sc/schedout-state out))
+           (l (channel out 0)) (r (channel out 1)))
+      (need (and (fx= (sc/schedout-status out) (sc/ADSP-OK)) (fx= (len l) 16) (fx= (len r) 16)
+                 (moving-delay-channel l (region next "dl_l") sr t 0)
+                 (moving-delay-channel r (region next "dl_r") sr nil 0)
+                 (near-abs (at (region next "lfo_st") 0) (moving-delay-phase sr 16) 0.000001))
+            (cat (if chorus "chorus" "flanger") " moving delay or feedback at " (str sr)
+                 " Hz (" (if fused "fused" "unfused") ")")))))

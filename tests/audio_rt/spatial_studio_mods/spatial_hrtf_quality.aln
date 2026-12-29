@@ -1,0 +1,78 @@
+;;; Spatial studio hrtf quality helpers.
+
+(module spatial_studio_mods.spatial_hrtf_quality
+  (export check-hrtf check-lr4 check-modulated)
+  (import spatial_studio_mods.spatial_trace :as trace)
+  (import result :as res)
+  (import ml.math_pure :as mp)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.hrtf_synth :as hs)
+  (import spatial_studio_mods.spatial_common :only (f64-ge f64-le fabs64 i2f need))
+  (import spatial_studio_mods.spatial_quality_common :only (StudioRun all-p bounded-stereo distance drop l2 map-list omega play series stereo stereo-energy tone tone-f32))
+  (import spatial_studio_mods.spatial_signals :only (fb))
+
+  ;; Measure the slot tie, impulse reproduction, signed zero and the 64-frame interrupted transition.
+  (def check-hrtf ((run StudioRun)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((z (series 128 (lambda ((i i64)) -> f64 0.0) nil))
+           (imp (lambda ((at i64)) -> (list f64) (series 128 (lambda ((i i64)) -> f64 (if (fx= i at) 1.0 0.0)) nil)))
+           (init (lambda ((v f64)) -> trace/Block (trace/make-Block 128 (list (cons 0 v)) (list z))))
+           (tap (lambda ((at i64)) -> trace/Block (trace/make-Block 128 nil (list (funcall imp at)))))
+           (tail (trace/make-Block 128 nil (list z)))
+           (a (list (funcall init (fb 1056964607)) (funcall tap 16) tail))
+           (b (list (funcall init (fb 1056964608)) (funcall tap 16) tail))
+           (c (list (funcall tap 0) tail))
+           (nz (trace/make-Block 128 nil (list (series 128 (lambda ((i i64)) -> f64 (fb 2147483648)) nil))))
+           (hot (series 64 (lambda ((i i64)) -> f64 16.0) nil))
+           (d (list nz nz (trace/make-Block 64 (list (cons 0 6.0)) (list hot))
+                          (trace/make-Block 64 (list (cons 0 18.0)) (list hot))))
+           (sweep (series 8 (lambda ((i i64)) -> trace/Block
+                     (trace/make-Block 128 (list (cons 0 (i2f (fx* i 3)))) (list (tone-f32 i 128 0.4 0.11)))) nil))
+           (out (play run (list a b c d)))
+           (os (trace/trace-outputs out (append a b c d) 0))
+           (u (nth 2 os)) (v (nth 5 os))
+           (hrir (res/ok-val (hs/synth-hrir 0.0 0.0 1.0 48000 128)))
+           (ir-out (nth 7 os))
+           (left (l2 (car ir-out) (car hrir) 0 0.0 0.0))
+           (right (l2 (cdr ir-out) (cdr hrir) 0 0.0 0.0))
+           (seam (drop os 10)))
+      (need (f64-ge (f64+ (distance (car u) (car v) 0 0.0) (distance (cdr u) (cdr v) 0 0.0)) 1e-4) "HRTF half-way values selected the same direction")
+      (need (f64-le (f64+ (car left) (car right)) (f64* 4e-10 (f64+ (f64+ (cdr left) (cdr right)) 1e-18)))
+            "HRTF relative L2 error exceeds 2e-5")
+      (need (and (all-p (lambda ((x f64)) -> bool (fx= (fe/f32-bits x) 0))
+                       (series 128 (lambda ((i i64)) -> f64 (at (car (nth 9 os)) i)) nil))
+                 (all-p (lambda ((x f64)) -> bool (fx= (fe/f32-bits x) 0))
+                       (series 128 (lambda ((i i64)) -> f64 (at (cdr (nth 9 os)) i)) nil)))
+            "HRTF negative silence did not produce +0.0")
+      (need (all-p (lambda ((lr (pair f64-vec f64-vec))) -> bool (bounded-stereo lr 1024.0)) seam)
+            "HRTF 64-frame seam or maximum input exceeded the pointwise bound")
+      (need (all-p (lambda ((lr (pair f64-vec f64-vec))) -> bool (bounded-stereo lr 3.4028234663852886e38))
+                 (trace/trace-outputs (play run (list sweep)) sweep 0))
+            "HRTF direction sweep produced non-finite output")
+      0))
+
+  ;; Measure the LR4 sum at five exact-cycle frequencies with gain reduction bypassed.
+  (def check-lr4 ((run StudioRun)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((bypass (map-list (lambda ((i i64)) -> (pair i64 f64) (cons i 1.0)) (list 0 1 4 5 6 9 10 11 14 15))))
+      (map-list (lambda ((hz f64)) -> bool
+             (let* ((bs (series 100 (lambda ((b i64)) -> trace/Block
+                                      (trace/make-Block 128 (if (fx= b 0) bypass nil) (stereo (tone b 128 0.25 (omega hz))))) nil))
+                    (out (drop (trace/trace-outputs (play run (list bs)) bs 0) 25))
+                    (ratio (f64/ (stereo-energy out 0.0) 600.0))
+                    (db (fabs64 (f64* 4.342944819032518 (mp/log ratio)))))
+               (need (f64-le db 0.05) (cat "LR4 flatness at " (str hz) " Hz: " (str db) " dB"))))
+           (list 100.0 250.0 800.0 2500.0 8000.0)))
+    0)
+
+  ;; Check the wet/dry effect outputs under the original modulation tone and reverb pulse.
+  (def check-modulated ((run StudioRun) (verb bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((bs (series (if verb 16 8) (lambda ((b i64)) -> trace/Block
+                      (trace/make-Block 128 nil
+                        (if verb
+                          (stereo (series 128 (lambda ((i i64)) -> f64 (if (and (fx= b 0) (fx< i 16)) 0.8 0.0)) nil))
+                          (list (tone b 128 0.4 0.09)
+                                (series 128 (lambda ((i i64)) -> f64 (f64* 0.4 (mp/cos (f64* 0.11 (i2f (fx+ (fx* b 128) i)))))) nil))))) nil))
+           (os (trace/trace-outputs (play run (list bs)) bs 0)))
+      (need (and (f64-ge (stereo-energy os 0.0) 1e-3)
+                 (all-p (lambda ((lr (pair f64-vec f64-vec))) -> bool (bounded-stereo lr 3.4028234663852886e38)) os))
+            "studio effect produced silence or non-finite output")
+      0)))
