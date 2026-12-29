@@ -862,22 +862,23 @@
         nil)))
 
   ;; Check a flat group loop and its once-per-group ordered accumulator updates.
-  (def- scan-vg-stmts ((k ir/Kernel) (vn str) (n i64) (acc-nms (list str)) (ss (list ir/Stmt))
-                       (slots (list VgSlot)) (seen (list str))) -> (? (pair (list VgSlot) (list str)))
+  (def- scan-vg-stmts ((k ir/Kernel) (vn str) (n i64) (acc-nms (list str)) (hnms (list str))
+                       (ss (list ir/Stmt)) (slots (list VgSlot)) (seen (list str)))
+      -> (? (pair (list VgSlot) (list str)))
     (if (null ss) (cons slots seen)
       (let ((tail (cdr ss)))
         (match (car ss)
           ((ir/SLet nm _ e)
-           (if (or (member nm acc-nms) (equal nm vn)) nil
+           (if (or (member nm acc-nms) (equal nm vn) (member nm hnms)) nil
              (let ((r (scan-linear-expr k vn n acc-nms nil nil e slots)))
-               (if (car r) (scan-vg-stmts k vn n acc-nms tail (cdr r) seen) nil))))
+               (if (car r) (scan-vg-stmts k vn n acc-nms hnms tail (cdr r) seen) nil))))
           ((ir/SStore ty rn idx v)
            (if-some (next (scan-linear-store k vn n acc-nms nil nil ty rn idx v slots))
-             (scan-vg-stmts k vn n acc-nms tail next seen) nil))
+             (scan-vg-stmts k vn n acc-nms hnms tail next seen) nil))
           ((ir/SSet nm (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar a1) delta))
            (if (and (equal a1 nm) (member nm acc-nms) (null (member nm seen)))
              (let ((r (scan-linear-expr k vn n acc-nms nil nil delta slots)))
-               (if (car r) (scan-vg-stmts k vn n acc-nms tail (cdr r) (cons nm seen)) nil)) nil))
+               (if (car r) (scan-vg-stmts k vn n acc-nms hnms tail (cdr r) (cons nm seen)) nil)) nil))
           (_ nil)))))
 
   ;; Build `vg`-scoped promotion map, pre-loads, and post-stores for `VgSlot`s.
@@ -977,7 +978,7 @@
                     (hnms (slet-names hoist nil))
                     (touts (parse-tail-outs (cdr rest) 0 co (append anms hnms) nil)))
                (if (null touts) nil
-                 (let ((sr (scan-vg-stmts k vn n anms lbody nil nil)))
+                 (let ((sr (scan-vg-stmts k vn n anms hnms lbody nil nil)))
                    (if (or (null sr) (not (fx= (len (cdr sr)) (len accs))))
                      nil
                      (let* ((slots (car sr))
@@ -986,7 +987,7 @@
                             (pmap (car vp))
                             (vpre (car (cdr vp)))
                             (vpost (cdr (cdr vp)))
-                            (sp (split-vg-body k vn pmap accs hnms nil lbody nil nil)))
+                            (sp (split-vg-body k vn pmap accs hnms hnms lbody nil nil)))
                        (make-SForInterPlan vn n accs (append (car sp) vpre) (cdr sp) vpost touts))))))))
           (_ nil)))))
 
