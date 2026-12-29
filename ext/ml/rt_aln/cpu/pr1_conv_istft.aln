@@ -1,0 +1,2805 @@
+;;; ext/ml/rt_aln/cpu/pr1_conv_istft.aln -- Pure-Alien PR1 CPU convolution and iSTFT verbs
+;;;
+;;; The module implements the eight PR1 families directly on the frozen rt_iface
+;;; tensor table. It keeps the legacy wire forms from the C specification and
+;;; accepts the wider forms below, so new callers never need a second spelling
+;;; for grouped convolution, grouped-query attention, or arbitrary-size iSTFT.
+;;;
+;;; Wire protocol (arguments follow the verb; a handler returns (ok . handle)
+;;; or (err . RtErr), tensor references are plain handles or h:<handle>, and an
+;;; optional tensor is none or 0):
+;;;   CPU_CONV1D[_FWD] x w bias? B Cin Lin Cout K stride pad groups [dilation]
+;;;   CPU_CONV2D[_FWD] x w bias? B Cin Hin Win Cout Kh Kw sh sw ph pw [dh dw groups]
+;;;   CPU_CONV_TRANSPOSE2D[_FWD] x w bias? B Cin Hin Win Cout Kh Kw ph pw
+;;;                              [sh sw out_pad_h out_pad_w dh dw groups]
+;;;   CPU_PAD1D|CPU_PAD_1D x outer n pad_l pad_r mode [value]
+;;;   CPU_PAD2D|CPU_PAD_2D x outer h w pad_h pad_w mode [value]
+;;;                        | x outer h w pad_t pad_b pad_l pad_r mode [value]
+;;;   CPU_ROPE[_INTERLEAVED] x cos sin outer seq half_d cos_outer_stride [mode]
+;;;   CPU_SDPA q k v BH Sq Sk D causal scale
+;;;                  | q k v bias? B Hq Hkv Sq Sk D Dv causal scale
+;;;   CPU_SDPA_BIAS_FWD q k v bias BH Sq Sk D causal scale bias_bh bias_sq bias_sk
+;;;   CPU_PATCH_EMBED x w bias? B Cin Hin Win Cout Ph Pw [sh sw ph pw]
+;;;   CPU_ISTFT[_F64] re im window n_fft hop center out_len
+;;;
+;;; CPU_SDPA_FWD is not registered here because cpu_fused owns that verb, so
+;;; the two modules can share a registry without a duplicate name. Padding
+;;; modes are 0/constant, 1/reflect, and 2/replicate; the legacy is_reflect
+;;; flag is the first two. RoPE modes are 0/interleaved and 1/half (also
+;;; neox). A scale is a decimal token or the 16-hex-digit f64 bit pattern
+;;; the existing plan wire emits. Convolutions keep the legacy f32 contract
+;;; matched to the C kernels mode for mode: the sparse kernel, the
+;;; depthwise edges and scalar tail, and the transposed scatter round each
+;;; product to f32 before its sum, while the dense kernels and the
+;;; depthwise block-interior accumulate with a fused f32 multiply-add,
+;;; each in its C tap order, and a transposed sum runs in increasing input
+;;; order. The bias joins last, so a sum that cancels in f32 or overflows
+;;; f32 on the way does exactly that here and never borrows f64 range.
+;;; The fused steps here are f32 fma rounded once per tap, which is the
+;;; rounding of C's AVX-512 build. A C build without AVX-512 rounds those
+;;; products first, so results on such a build can differ by one rounding;
+;;; parity claims compare against the AVX-512 build.
+;;; Padding copies every dtype byte for byte. RoPE, attention, and
+;;; patch embedding accept f32 and f64, and their f32 forms round at the same
+;;; places as C, while iSTFT is f64 only. Attention is
+;;; bottom-right causal, which means query i sees
+;;; clamp(i + 1 + Sk - Sq, 0, Sk) keys.
+;;;
+;;; Convolution cost follows the taps that land on real input. Each output
+;;; position first clamps its tap interval to the active range, and a
+;;; transposed axis also solves the stride congruence, so a huge kernel over
+;;; one sample does not turn into a kernel-squared scan. One scan of each
+;;; output channel's weights keeps the other half of that contract: a padded
+;;; tap is 0.0 * w in C, so a non-finite weight anywhere outside the active
+;;; rectangle still makes the element NaN. An empty output returns before
+;;; any of those loops, however large its outer dimensions are.
+;;;
+;;; The iSTFT follows the C extended-range path. A frame whose spectrum spans
+;;; 448 binary orders is transformed one magnitude band at a time, each
+;;; sample sums in 64 exponent bands 52 orders apart, and its window energy
+;;; carries its own scale, taken from the largest window tap covering that
+;;; sample. Bands live one output block at a time, so the scratch stays
+;;; bounded by the block and the FFT rather than by the signal.
+;;;
+;;; Every derived shape goes through a division-before-multiplication check
+;;; against the frozen safe-integer cap before any fx* can wrap, including
+;;; derived dimensions that an empty batch would otherwise mask. Scalars must
+;;; be finite and consume their whole token. Handlers also recheck the poison
+;;; gate, and scratch is freed on every path while outputs are allocated only
+;;; after validation (iSTFT synthesizes in scratch before it allocates).
+;;;
+;;; Cost note (current): every kernel below is scalar constant-cost per live
+;;; tap, product, sample, or frame -- one fused or rounded step, one FFT
+;;; butterfly, or one overlap-add at a time -- with no SIMD width, threading,
+;;; or cache tiling like C. A dense tap walk visits the full kernel like C
+;;; (padded taps as 0.0 * w), and the planner only selects dense when live
+;;; work is within a factor of the full work, so dense cost still follows
+;;; live work up to that factor. Values and error codes are bit-exact for
+;;; convolutions, padding, and RoPE; NaN sign and payload may be quietened
+;;; to a canonical QNaN by the hardware and differ from C, so only NaN-ness
+;;; matches. Attention and iSTFT round within about 2e-7 relative
+;;; of C on non-cancelled rows and about 2e-5 on cancelled rows (where the
+;;; max subtraction and the softmax denominator cancel), so wall time per
+;;; element is higher than C by the vector and parallel factor, and timing
+;;; comparisons are asymptotic only.
+
+(module cpu.pr1_conv_istft
+  (import cpu.rt_iface :as rt)
+  (import ml.math_pure :as mp)
+  (export register-pr1-verbs!)
+
+  ;; Geometry for a grouped 1D convolution, with its tensor pointers attached.
+  (struct Conv1
+    (b i64) (cin i64) (lin i64) (cout i64) (k i64) (stride i64) (pad i64)
+    (groups i64) (dil i64) (lout i64) (cin-g i64)
+    (x i64) (w i64) (bias i64) (y i64) (sep i64))
+
+  ;; Geometry shared by 2D convolution, transposed convolution, and patch embedding.
+  (struct Conv2
+    (b i64) (cin i64) (hin i64) (win i64) (cout i64) (kh i64) (kw i64)
+    (sh i64) (sw i64) (ph i64) (pw i64) (dh i64) (dw i64) (groups i64)
+    (hout i64) (wout i64) (cin-g i64) (dt i64)
+    (x i64) (w i64) (bias i64) (y i64) (sep i64) (plain i64))
+
+  ;; Inputs for rotary embedding; mode 0 interleaves pairs and mode 1 rotates halves.
+  (struct Rope
+    (outer i64) (seq i64) (half i64) (stride i64) (mode i64) (dt i64)
+    (x i64) (cos i64) (sin i64) (y i64))
+
+  ;; Attention geometry, broadcast bias strides, and row scratch in one place.
+  ;; probs is a full 64-bit heap pointer from rt-host-alloc!, so it is a
+  ;; boxed int and never a 61-bit fixnum that would truncate 0xb400... tags.
+  (struct Attn
+    (b i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64) (dv i64)
+    (causal i64) (scale f64) (dt i64)
+    (q i64) (k i64) (v i64) (bias i64) (y i64) (probs int)
+    (bias-b i64) (bias-h i64) (bias-sq i64) (bias-sk i64))
+
+  ;; The taps of one output position that land on real input, as the
+  ;; arithmetic progression lo, lo + step, ... below hi. A forward axis has
+  ;; step 1, and a transposed axis gets its step from the stride congruence.
+  ;; An empty progression has lo >= hi, which is how an all-padding output
+  ;; and a position the stride skips both read.
+  (struct Taps
+    (lo i64) (hi i64) (step i64))
+
+  ;; Where one output channel's non-finite weights sit: the smallest
+  ;; rectangle (or interval, for a filter one row high) holding them all.
+  ;; A whi of -1 means the channel is finite. The box is enough to answer
+  ;; the only question padding asks, because every non-finite weight lies
+  ;; inside an active rectangle exactly when the box does.
+  (struct NfBox
+    (hlo i64) (hhi i64) (wlo i64) (whi i64))
+
+  ;; One transposed axis's stride congruence, solved once for the whole call:
+  ;; g is gcd(dilation, stride), step is stride / g, and inv inverts
+  ;; dilation / g modulo step. A step of 1 needs no inverse.
+  (struct Cong
+    (g i64) (step i64) (inv i64))
+
+  ;; One iSTFT call: spectrum, window geometry, synthesis buffers, and FFT
+  ;; work. The window energy env holds one scaled sum of squares per output
+  ;; sample and exps the exponent it was scaled by, while bands holds the
+  ;; current block's 64 exponent bands per sample. The six synthesis
+  ;; buffers are offsets of one rt-host-alloc! block and stay as boxed
+  ;; int so a tagged 0xb400... base never truncates.
+  (struct Istft
+    (n i64) (hop i64) (bins i64) (frames i64) (raw i64) (trim i64) (eff i64)
+    (center i64) (win-n i64) (win-pad i64) (fft-m i64) (block i64)
+    (re i64) (im i64) (win i64) (env int) (exps int) (bands int)
+    (frame-re int) (frame-im int) (work int)
+    (wmax f64) (int-lo i64) (int-hi i64) (extreme bool))
+
+  ;; The largest integer the frozen argument parser accepts, reused as the geometry cap.
+  (def- safe-i64 () -> i64 1152921504606846975)
+
+  ;; True when a result pair carries an error, so handlers can return it unchanged.
+  (def- err? ((r (pair sym any))) -> bool (eq (car r) 'err))
+
+  ;; Builds the parse error the legacy verbs used for bad arity and bad numbers.
+  (def- parse-err ((msg str)) -> (pair sym any) (rt/err-val "ERR_PARSE" msg))
+
+  ;; Builds a dtype error without repeating the wire code at each check.
+  (def- dtype-err ((msg str)) -> (pair sym any) (rt/err-val "ERR_DTYPE" msg))
+
+  ;; Builds an invalid-geometry error without repeating the wire code at each check.
+  (def- arg-err ((msg str)) -> (pair sym any) (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; Returns argument i, or the empty string when a validated index is somehow absent.
+  (def- nth-s ((args (list str)) (i i64)) -> str
+    (cond ((null args) "") ((fx<= i 0) (car args)) (t (nth-s (cdr args) (fx- i 1)))))
+
+  ;; Returns integer i from a parsed geometry list, defaulting absent tails to zero.
+  (def- nth-i ((xs (list i64)) (i i64)) -> i64
+    (cond ((null xs) 0) ((fx<= i 0) (car xs)) (t (nth-i (cdr xs) (fx- i 1)))))
+
+  ;; Parses integers in [i, end) and reports the verb's own message on the first bad token.
+  (def- ints-loop ((args (list str)) (i i64) (end i64) (bad str) (acc (list i64))) -> (pair sym any)
+    (if (fx>= i end)
+      (rt/ok-val (reverse acc))
+      (let ((r (rt/arg-i64 args i "integer")))
+        (if (err? r) (parse-err bad) (ints-loop args (fx+ i 1) end bad (cons (cdr r) acc))))))
+
+  ;; Parses count integers starting at start, after a handler has checked the arity.
+  (def- ints-from ((args (list str)) (start i64) (count i64) (bad str)) -> (pair sym any)
+    (ints-loop args start (fx+ start count) bad (list)))
+
+  ;; Strips the h: prefix from a tensor handle and leaves every other token alone.
+  (def- handle-token ((s str)) -> str
+    (if (and (fx> (len s) 2) (fx= (byte s 0) 104) (fx= (byte s 1) 58)) (sub s 2 (len s)) s))
+
+  ;; Resolves a required tensor reference through the frozen tensor table.
+  ;; Like the C rt_cfo_ref, it then refuses a CUDA tensor and a non-empty
+  ;; tensor with a null host pointer, so no kernel below can dereference
+  ;; device memory or a missing buffer. An empty tensor may have no buffer.
+  ;; A freed or never-live handle is ERR_STALE_HANDLE here, as C reports a
+  ;; failed rt_lookup_handle that way, rather than the table's raw
+  ;; ERR_NOT_FOUND.
+  (def- ref-at ((st rt/RtState) (args (list str)) (i i64)) -> (pair sym any) !ffi
+    (let ((r (rt/arg-i64 (list (handle-token (nth-s args i))) 0 "handle")))
+      (if (err? r)
+        (parse-err "bad tensor reference")
+        (let ((s (rt/rt-tensor-get st (cdr r))))
+          (cond ((err? s)
+                 (if (equal (rt/rterr-code (cdr s)) "ERR_NOT_FOUND")
+                   (rt/err-val "ERR_STALE_HANDLE" (rt/rterr-msg (cdr s)))
+                   s))
+                ((rt/tensorslot-is-cuda (cdr s))
+                 (arg-err "CPU fused op requires host tensors"))
+                ((and (fx> (rt/tensorslot-numel (cdr s)) 0)
+                      (fx= (rt/tensorslot-host-ptr (cdr s)) 0))
+                 (arg-err "tensor has no host buffer"))
+                (t s))))))
+
+  ;; Resolves an optional tensor, where none and 0 both mean that no tensor was supplied.
+  (def- opt-ref-at ((st rt/RtState) (args (list str)) (i i64)) -> (pair sym any) !ffi
+    (let ((s (nth-s args i)))
+      (if (or (equal s "none") (equal s "0")) (rt/ok-val nil) (ref-at st args i))))
+
+  ;; Advances past a run of decimal digits for the strict float-token check.
+  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (scan-digits s (fx+ i 1) n)
+      i))
+
+  ;; True for a complete decimal float token, so trailing garbage cannot reach the parser.
+  (def- decimal? ((s str)) -> bool
+    (let* ((n (len s))
+           (i (if (and (fx> n 0) (or (fx= (byte s 0) 43) (fx= (byte s 0) 45))) 1 0))
+           (a (scan-digits s i n))
+           (dot (and (fx< a n) (fx= (byte s a) 46)))
+           (j (if dot (scan-digits s (fx+ a 1) n) a))
+           (digits (or (fx> a i) (and dot (fx> j (fx+ a 1)))))
+           (k (if (and (fx< j n) (or (fx= (byte s j) 101) (fx= (byte s j) 69)))
+                (let* ((e0 (fx+ j 1))
+                       (e1 (if (and (fx< e0 n) (or (fx= (byte s e0) 43) (fx= (byte s e0) 45)))
+                             (fx+ e0 1)
+                             e0))
+                       (e2 (scan-digits s e1 n)))
+                  (if (fx> e2 e1) e2 -1))
+                j)))
+      (and digits (fx= k n))))
+
+  ;; Value of one hex digit, or -1 when the byte is not a hex digit.
+  (def- hex-digit ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+          ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+          ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+          (t -1)))
+
+  ;; Reads a hex bit pattern as an exact integer, returning -1 on a bad digit.
+  (def- hex-loop ((s str) (i i64) (n i64) (acc int)) -> int
+    (if (fx>= i n)
+      acc
+      (let ((d (hex-digit (byte s i))))
+        (if (fx< d 0) -1 (hex-loop s (fx+ i 1) n (+ (* acc 16) d))))))
+
+  ;; True for finite f64 values; NaN and both infinities fail the self-difference.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Parses one finite scalar: a complete decimal token through the frozen
+  ;; C-locale parser (which rejects overflow to infinity), or exactly 16 hex
+  ;; digits of f64 bits. NaN, infinities, signs on bit patterns, and trailing
+  ;; garbage in either spelling are parse errors, never values a kernel sees.
+  (def- float-at ((args (list str)) (i i64)) -> (pair sym any) !ffi
+    (let* ((s (nth-s args i)) (n (len s)))
+      (cond
+        ((and (fx>= n 2) (fx= (byte s 0) 48) (or (fx= (byte s 1) 120) (fx= (byte s 1) 88)))
+         (if (not (fx= n 18))
+           (parse-err "bad float argument")
+           (let ((bits (hex-loop s 2 n 0)))
+             (if (or (< bits 0) (not (finite? (bits->f64 bits))))
+               (parse-err "bad float argument")
+               (rt/ok-val (bits->f64 bits))))))
+        ((decimal? s) (rt/arg-f64 (list s) 0 "float"))
+        (t (parse-err "bad float argument")))))
+
+  ;; Adds non-negative geometry values, returning -1 instead of wrapping past the cap.
+  (def- add-ok ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0) (fx> a (fx- (safe-i64) b))) -1 (fx+ a b)))
+
+  ;; Multiplies non-negative geometry values, returning -1 instead of wrapping.
+  (def- mul-ok ((a i64) (b i64)) -> i64
+    (cond ((or (fx< a 0) (fx< b 0)) -1)
+          ((or (fx= a 0) (fx= b 0)) 0)
+          ((fx> b (fx/ (safe-i64) a)) -1)
+          (t (fx* a b))))
+
+  ;; Checked product of a dimension list; an overflow anywhere makes the product -1.
+  (def- prod-loop ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (prod-loop (cdr xs) (mul-ok acc (car xs)))))
+
+  ;; Checked product of a dimension list, used against real tensor sizes.
+  (def- prod ((xs (list i64))) -> i64 (prod-loop xs 1))
+
+  ;; True for the floating dtypes these CPU kernels compute in.
+  (def- float-dt? ((dt i64)) -> bool (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64))))
+
+  ;; Dtype of a resolved slot, kept short because validation reads it often.
+  (def- dt-of ((slot any)) -> i64 (rt/tensorslot-dtype slot))
+
+  ;; Element count of a resolved slot.
+  (def- numel-of ((slot any)) -> i64 (rt/tensorslot-numel slot))
+
+  ;; Host pointer of an optional slot, with zero standing for an absent tensor.
+  (def- opt-ptr ((slot any)) -> i64 (if (null slot) 0 (rt/tensorslot-host-ptr slot)))
+
+  ;; True when an optional slot is absent or has exactly the expected dtype.
+  (def- opt-dt-ok? ((slot any) (dt i64)) -> bool (or (null slot) (fx= (dt-of slot) dt)))
+
+  ;; True when an optional slot is absent or holds exactly n elements.
+  (def- opt-numel-ok? ((slot any) (n i64)) -> bool (or (null slot) (fx= (numel-of slot) n)))
+
+  ;; Reads element i as f64, widening f32 exactly.
+  (def- ld ((dt i64) (p i64) (i i64)) -> f64 !ffi
+    (if (fx= dt (rt/DT-F32)) (ffi-read-f32 p (fx* i 4)) (ffi-read-f64 p (fx* i 8))))
+
+  ;; Writes element i, rounding once when the destination is f32.
+  (def- st! ((dt i64) (p i64) (i i64) (v f64)) -> i64 !ffi
+    (progn
+      (if (fx= dt (rt/DT-F32)) (ffi-write-f32 p (fx* i 4) v) (ffi-write-f64 p (fx* i 8) v))
+      0))
+
+  ;; Rounds x to the storage dtype, which only does anything for f32. A f32
+  ;; value travels as the f64 that equals it everywhere below, so this is
+  ;; the exact C float rounding, subnormals and overflow included.
+  (def- round-dt ((dt i64) (x f64)) -> f64
+    (if (fx= dt (rt/DT-F32)) (f32-bits->f64 (f64->f32-bits x)) x))
+
+  ;; acc + a * b in the storage dtype. The f32 arm is one fused multiply-add
+  ;; rounded once to f32, which is the accumulation the C dense convolution,
+  ;; attention dot lanes, and probability axpy all use; the sparse
+  ;; convolution instead rounds the product first (mac-step). It matters at
+  ;; the edges: 1e8 + 1 is 1e8 here, and 1e20 * 1e20 is an infinity the next
+  ;; tap can turn into NaN, where an f64 sum would hand back a clean number.
+  (def- mul-add ((dt i64) (acc f64) (a f64) (b f64)) -> f64
+    (if (fx= dt (rt/DT-F32)) (f32-fma a b acc) (f64+ acc (f64* a b))))
+
+  ;; One addition in the storage dtype, for biases and dot-product trees.
+  (def- add-dt ((dt i64) (a f64) (b f64)) -> f64 (round-dt dt (f64+ a b)))
+
+  ;; A quiet NaN, for a padded tap that met a non-finite weight.
+  (def- a-nan () -> f64 (bits->f64 9221120237041090560))
+
+  ;; Absolute value that leaves NaN detectable through finite? checks.
+  (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Exact 2^e for e in [-1074, 1023], built from the exponent field so a
+  ;; scale factor never carries a rounding of its own.
+  (def- pow2i ((e i64)) -> f64
+    (if (fx>= e -1022)
+      (bits->f64 (u64-shl (fx+ e 1023) 52))
+      (f64* (bits->f64 (u64-shl (fx+ e 1075) 52)) 2.220446049250313e-16)))
+
+  ;; Narrows a u64 already masked or shifted into fixnum range to an i64.
+  (defmacro u64->fx (v) `(let ((v# ,v)) (if (fixnump v#) v# 0)))
+
+  ;; Biased exponent field of a finite f64: 0 marks zero and the subnormals.
+  (def- exp-field ((x f64)) -> i64
+    (let ((hi (u64->fx (u64-shr (f64->bits x) 32))))
+      (fxand (fxshr hi 20) 2047)))
+
+  ;; Exponent e with |x| in [2^e, 2^(e+1)) for a nonzero finite x, and 0 for
+  ;; zero. A subnormal first scales up by 2^64, which lands it in the
+  ;; normal range without losing a bit.
+  (def- f64-exp ((x f64)) -> i64
+    (cond ((f64= x 0.0) 0)
+          ((fx> (exp-field x) 0) (fx- (exp-field x) 1023))
+          (t (fx- (fx- (exp-field (f64* x (pow2i 64))) 1023) 64))))
+
+  ;; Signed mantissa of a finite x, with |mantissa| in [1, 2) unless x is
+  ;; zero. Multiplying it back by 2^(f64-exp x) returns x exactly.
+  (def- f64-mant ((x f64)) -> f64
+    (cond ((f64= x 0.0) 0.0)
+          ((fx> (exp-field x) 0) (f64* x (pow2i (fx- 1023 (exp-field x)))))
+          (t (let ((y (f64* x (pow2i 64))))
+               (f64* y (pow2i (fx- 1023 (exp-field y))))))))
+
+  ;; Convolution output size along one axis, or -1 for geometry that cannot run.
+  (def- conv-out ((n i64) (k i64) (stride i64) (pad i64) (dil i64)) -> i64
+    (if (or (fx<= n 0) (fx<= k 0) (fx<= stride 0) (fx< pad 0) (fx<= dil 0))
+      -1
+      (let* ((eff (add-ok (mul-ok dil (fx- k 1)) 1))
+             (span (add-ok n (mul-ok 2 pad))))
+        (if (or (fx< eff 0) (fx< span 0) (fx< span eff)) -1 (fx+ (fx/ (fx- span eff) stride) 1)))))
+
+  ;; Transposed-convolution output size along one axis, or -1 when it is not positive.
+  (def- conv-t-out ((n i64) (k i64) (stride i64) (pad i64) (out-pad i64) (dil i64)) -> i64
+    (if (or (fx<= n 0) (fx<= k 0) (fx<= stride 0) (fx< pad 0) (fx< out-pad 0) (fx<= dil 0)
+            (fx>= out-pad (if (fx> stride dil) stride dil)))
+      -1
+      (let* ((eff (add-ok (mul-ok dil (fx- k 1)) 1))
+             (span (add-ok (add-ok (mul-ok (fx- n 1) stride) out-pad) eff))
+             (twice (mul-ok 2 pad)))
+        (if (or (fx< span 0) (fx< twice 0) (fx<= span twice)) -1 (fx- span twice)))))
+
+  ;; True when groups divide both channel counts, which covers dense and depthwise too.
+  (def- groups-ok? ((cin i64) (cout i64) (groups i64)) -> bool
+    (and (fx> cin 0) (fx> cout 0) (fx> groups 0)
+         (fx= (fxmod cin groups) 0) (fx= (fxmod cout groups) 0)))
+
+  ;; ------------------------------------------------------------------
+  ;; Active tap ranges, so cost follows the taps that land on real input
+  ;; ------------------------------------------------------------------
+
+  ;; Ceiling of a / d for a positive d. fx/ already floors, so negating
+  ;; twice needs no addition that a huge dilation could overflow.
+  (def- ceil-div ((a i64) (d i64)) -> i64 (fx- 0 (fx/ (fx- 0 a) d)))
+
+  ;; x held inside [lo, hi], where the caller has ordered the ends.
+  (def- clamp-i ((x i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
+
+  ;; The forward taps of one output position: tap t reads base + t * dil,
+  ;; so the taps inside [0, n) are one interval, and dilation only narrows
+  ;; it. This is the whole sparse-geometry fix for the forward kernels. A
+  ;; kernel of 16384 over one padded sample leaves one active tap per
+  ;; output instead of 16384 visits that mostly read padding.
+  (def- forward-taps ((n i64) (k i64) (base i64) (dil i64)) -> Taps
+    (let* ((lo (clamp-i (ceil-div (fx- 0 base) dil) 0 k))
+           (hi (clamp-i (ceil-div (fx- n base) dil) lo k)))
+      (make-taps lo hi 1)))
+
+  ;; Widens a fixnum to the exact int tower, for mode predicates whose
+  ;; products leave the fixnum range. The + 0 keeps the result int even
+  ;; when the operand already is.
+  (def- widen ((x i64)) -> int (+ x 0))
+
+  ;; Small of two geometry values.
+  (def- mn-i ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Live taps of one forward axis summed over every output, in exact
+  ;; integers, for dilation one: a port of pr1_act_taps_1d, with the
+  ;; 128-bit (lo, hi) pair kept as one int. Every quotient below is of
+  ;; non-negative values, and each triangular product is divided after
+  ;; multiplication, so it stays exact.
+  (def- act1d-unit ((n i64) (k i64) (st i64) (pad i64) (out i64)) -> int
+    (let* ((lp (fx+ n pad))
+           (l0 (if (fx>= pad k) (fx+ (fx/ (fx- pad k) st) 1) 0))
+           (r0 (fx+ (fx/ (fx- lp 1) st) 1))
+           (l (if (fx> l0 0) l0 0))
+           (r (if (fx< r0 out) r0 out)))
+      (if (fx>= l r)
+        0
+        (let* ((oa (fx+ (fx/ pad st) 1))
+               (la (if (fx< l oa) oa l))
+               (ob (if (fx> lp k) (fx+ (fx/ (fx- (fx- lp k) 1) st) 1) 0))
+               (rb (if (fx< r ob) r ob))
+               (lc (if (fx< l ob) ob l))
+               (na (fx- r la))
+               (s2a (+ (widen (fx- (fx* la st) pad))
+                       (widen (fx- (fx* (fx- r 1) st) pad))))
+               (alo (if (fx< la r)
+                        (* (if (fx= (fxand na 1) 1) (/ s2a 2) s2a)
+                           (widen (if (fx= (fxand na 1) 1) na (fx/ na 2))))
+                        0))
+               (nb (fx- rb l))
+               (s2b (+ (widen (fx+ (fx- (fx* l st) pad) k))
+                       (widen (fx+ (fx- (fx* (fx- rb 1) st) pad) k))))
+               (blo (+ (if (fx< l rb)
+                            (* (if (fx= (fxand nb 1) 1) (/ s2b 2) s2b)
+                               (widen (if (fx= (fxand nb 1) 1) nb (fx/ nb 2))))
+                            0)
+                       (if (fx< lc r) (* (widen (fx- r lc)) (widen n)) 0)))
+               (diff (- blo alo)))
+          (if (< diff 0) 0 diff)))))
+
+  ;; Live taps of one dilated axis, enumerated: the closed form above is
+  ;; dilation one only, and a dilated call enumerates its outputs for its
+  ;; convolution anyway.
+  (def- act-loop ((n i64) (k i64) (st i64) (pad i64) (dil i64) (out i64) (o i64) (acc int))
+      -> int
+    (if (fx>= o out)
+      acc
+      (let ((t (forward-taps n k (fx- (fx* o st) pad) dil)))
+        (act-loop n k st pad dil out (fx+ o 1)
+                  (+ acc (widen (fx- (taps-hi t) (taps-lo t))))))))
+
+  ;; Live taps of one forward axis over every output, exactly.
+  (def- act-1d ((n i64) (k i64) (st i64) (pad i64) (dil i64) (out i64)) -> int
+    (cond ((fx<= out 0) 0)
+          ((fx= dil 1) (act1d-unit n k st pad out))
+          (t (act-loop n k st pad dil out 0 0))))
+
+  ;; True when the C planner selects the sparse forward kernel of one
+  ;; axis: sixteen times the live taps under the dense work. An all
+  ;; padding axis draws the sparse kernel too, which the same test covers.
+  (def- sparse-1d? ((n i64) (k i64) (st i64) (pad i64) (dil i64) (out i64)) -> bool
+    (< (* 16 (act-1d n k st pad dil out)) (* (widen out) (widen k))))
+
+  ;; True when the C planner selects the sparse 2D kernel, which is the
+  ;; joint test over both axes.
+  (def- sparse-2d? ((hin i64) (kh i64) (sh i64) (ph i64) (dh i64) (hout i64)
+                   (win i64) (kw i64) (sw i64) (pw i64) (dw i64) (wout i64)) -> bool
+    (< (* 16 (* (act-1d hin kh sh ph dh hout) (act-1d win kw sw pw dw wout)))
+       (* (* (widen hout) (widen wout)) (* (widen kh) (widen kw)))))
+
+  ;; True when C scatters a transposed convolution instead of flipping
+  ;; its weights: twice the reachable input window below the dense work.
+  ;; This is the exact unsigned comparison the C planner in
+  ;; rt_cpu_pr1_leaves.aln makes (use_c2i is set when 2*sin*ka < sout*k2),
+  ;; so the scatter and the flipped forward convolution never exchange
+  ;; rounding modes here.
+  (def- col2im? ((hin i64) (win i64) (kh i64) (kw i64) (hout i64) (wout i64)) -> bool
+    (let ((sin (* (widen hin) (widen win)))
+          (ka (* (widen (mn-i kh hout)) (widen (mn-i kw wout))))
+          (r (* (* (widen hout) (widen wout)) (* (widen kh) (widen kw)))))
+      (< (* 2 (* sin ka)) r)))
+
+  ;; True when the flipped forward convolution of a transposed call takes
+  ;; the sparse kernel, so the flipped pads stand in for the original ones.
+  (def- flipped-sparse? ((hin i64) (win i64) (kh i64) (kw i64)
+                         (ph i64) (pw i64) (hout i64) (wout i64)) -> bool
+    (sparse-2d? hin kh 1 (fx- (fx- kh 1) ph) 1 hout
+                win kw 1 (fx- (fx- kw 1) pw) 1 wout))
+
+  ;; True when a depthwise output's chain rounds each product before its
+  ;; sum: the edges, every strided output, a shorter-than-sixteen interior,
+  ;; and the interior tail past the last full AVX block. A late 16-wide
+  ;; interior block fuses its products instead.
+  (def- dw-sep? ((lin i64) (k i64) (stride i64) (pad i64) (lout i64) (o i64)) -> bool
+    (let* ((olo (if (fx= pad 0) 0 (fx+ (fx/ (fx- pad 1) stride) 1)))
+           (ohi (if (fx< (fx+ lin pad) k) 0 (fx+ (fx/ (fx- (fx+ lin pad) k) stride) 1)))
+           (olo (clamp-i olo 0 lout))
+           (ohi (clamp-i ohi olo lout)))
+      (not (and (fx= stride 1) (fx>= o olo)
+                (fx< o (fx+ olo (fx* 16 (fx/ (fx- ohi olo) 16))))))))
+
+  ;; True on a depthwise edge outside [olo, ohi): C starts such a sum from
+  ;; +0.0, while the whole interior, block or scalar tail, starts from its
+  ;; first product.
+  (def- dw-edge? ((lin i64) (k i64) (stride i64) (pad i64) (lout i64) (o i64)) -> bool
+    (let* ((olo (if (fx= pad 0) 0 (fx+ (fx/ (fx- pad 1) stride) 1)))
+           (ohi (if (fx< (fx+ lin pad) k) 0 (fx+ (fx/ (fx- (fx+ lin pad) k) stride) 1)))
+           (olo (clamp-i olo 0 lout))
+           (ohi (clamp-i ohi olo lout)))
+      (or (fx< o olo) (fx>= o ohi))))
+
+  ;; One accumulation step in the storage dtype: fused when sep is nil,
+  ;; the sparse kernel's rounded product plus sum when it is set. An f64
+  ;; step is the same either way, so a padded f64 call never branches.
+  (def- mac-step ((dt i64) (sep bool) (acc f64) (a f64) (b f64)) -> f64
+    (if sep
+      (add-dt dt acc (round-dt dt (f64* a b)))
+      (mul-add dt acc a b)))
+
+  ;; First product of a sum, rounded once in the storage dtype. Sums start
+  ;; here and not from +0.0, so a first product of -0.0 keeps its sign.
+  (def- mac-first ((dt i64) (a f64) (b f64)) -> f64
+    (round-dt dt (f64* a b)))
+
+  ;; Largest member of a tap progression, the start of the input order
+  ;; walk for transposed convolutions. An empty progression has hi <= lo.
+  (def- taps-last ((t Taps)) -> i64
+    (if (fx<= (taps-hi t) (taps-lo t))
+      (fx- (taps-lo t) 1)
+      (fx+ (taps-lo t)
+           (fx* (fx/ (fx- (fx- (taps-hi t) (taps-lo t)) 1) (taps-step t))
+                (taps-step t)))))
+
+  ;; Euclid's algorithm on non-negative fixnums.
+  (def- gcd-i ((a i64) (b i64)) -> i64 (if (fx= b 0) a (gcd-i b (fxmod a b))))
+
+  ;; Bezout coefficients (x . y) with a * x + b * y = gcd(a, b), in exact
+  ;; integers because a stride near the safe-integer cap makes the products
+  ;; wider than a fixnum. The depth is the Euclidean one, which is small.
+  (def- egcd ((a int) (b int)) -> (pair int int)
+    (if (= b 0)
+      (cons 1 0)
+      (let ((r (egcd b (mod a b))))
+        (cons (cdr r) (- (car r) (* (/ a b) (cdr r)))))))
+
+  ;; Narrows an exact integer already proven to sit in the fixnum range.
+  (def- int->fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Solves one transposed axis's stride congruence for the whole call, so
+  ;; each output position only has to reduce its own offset.
+  (def- axis-cong ((dil i64) (stride i64)) -> Cong
+    (let* ((g (gcd-i dil stride)) (step (fx/ stride g)))
+      (make-cong g step
+                 (if (fx= step 1) 0 (int->fx (mod (car (egcd (fx/ dil g) step)) step))))))
+
+  ;; The transposed taps of one output position. Tap t reads input
+  ;; (o + pad - t * dil) / stride, so two conditions have to hold at once:
+  ;; the quotient lies inside [0, n), which gives an interval, and the
+  ;; division is exact, which is the congruence t * dil = o + pad modulo
+  ;; stride. Clamping to the interval alone is not enough, because a stride
+  ;; of 16384 over one sample leaves an interval that wide with at most one
+  ;; tap in it that the stride actually reaches. Solving the congruence
+  ;; turns the interval into the progression of taps that land, and a
+  ;; position with no solution is empty rather than a scan that finds
+  ;; nothing.
+  (def- transposed-taps ((n i64) (k i64) (o i64) (pad i64) (dil i64) (stride i64) (c Cong)) -> Taps
+    ;; Division-first overflow check for stride*n: for strides above 2^59
+    ;; the product can wrap a fixnum (safe-i64 is 2^60-1). When it would
+    ;; overflow, the interval start is clamped to 0, which is the correct
+    ;; answer because stride*n is then far larger than any output offset.
+    (let* ((stride-n
+             (cond
+               ((fx= n 0) 0)
+               ((fx> stride (fx/ (safe-i64) n)) (safe-i64))
+               (t (fx* stride n))))
+           (num (fx+ o pad))
+           (lo0 (clamp-i (ceil-div (fx- num (fx- stride-n 1)) dil) 0 k))
+           (hi (clamp-i (fx+ (fx/ num dil) 1) lo0 k)))
+      (cond
+        ((not (fx= (fxmod num (cong-g c)) 0)) (make-taps hi hi (cong-step c)))
+        ((fx= (cong-step c) 1) (make-taps lo0 hi 1))
+        (t
+         ;; The residue class the congruence wants, then the first member
+         ;; of it at or past the interval's start. fxmod is non-negative,
+         ;; so the offset forward needs no case split.
+         (let* ((step (cong-step c))
+                (r (int->fx (mod (* (fxmod (fx/ num (cong-g c)) step) (cong-inv c)) step)))
+                (lo (fx+ lo0 (fxmod (fx- r lo0) step))))
+           (make-taps lo hi step))))))
+
+  ;; True when a channel's non-finite box escapes the active rectangle, so
+  ;; some padded tap holds a non-finite weight and C's 0.0 * w makes the
+  ;; element NaN. An all-padding output escapes whenever a box exists,
+  ;; which falls out of the same comparisons.
+  (def- nf-outside? ((box NfBox) (th Taps) (tw Taps)) -> bool
+    (and (fx>= (nfbox-whi box) 0)
+         (or (fx< (nfbox-hlo box) (taps-lo th)) (fx>= (nfbox-hhi box) (taps-hi th))
+             (fx< (nfbox-wlo box) (taps-lo tw)) (fx>= (nfbox-whi box) (taps-hi tw)))))
+
+  ;; ------------------------------------------------------------------
+  ;; Grouped 1D convolution
+  ;; ------------------------------------------------------------------
+
+  ;; Bounds the non-finite taps of one output channel, scanning its weights
+  ;; once for the whole call. The scan is what lets the kernel below clamp
+  ;; to active taps without losing C's padded 0.0 * w.
+  (def- conv1-nf ((c Conv1) (co i64) (i i64) (lo i64) (hi i64)) -> NfBox !ffi
+    (if (fx>= i (fx* (conv1-cin-g c) (conv1-k c)))
+      (make-nfbox 0 0 lo hi)
+      (let ((tap (fxmod i (conv1-k c))))
+        (if (finite? (ld (rt/DT-F32) (conv1-w c) (fx+ (fx* co (fx* (conv1-cin-g c) (conv1-k c))) i)))
+          (conv1-nf c co (fx+ i 1) lo hi)
+          (conv1-nf c co (fx+ i 1)
+                    (if (or (fx< hi 0) (fx< tap lo)) tap lo)
+                    (if (fx> tap hi) tap hi))))))
+
+  ;; Sums one output element over its group's input channels and the taps
+  ;; that land on real input, in the C kernel's order. The dense kernel
+  ;; fuses each product into the sum, while the sparse kernel and a
+  ;; depthwise edge round each product first; sep carries that per-output
+  ;; choice. The sparse and depthwise walks never visit a padded tap, and
+  ;; the channel's non-finite box has already decided whether one of them
+  ;; would have made the element NaN; the dense walk below visits them.
+  (def- conv1-taps ((c Conv1) (b i64) (co i64) (o i64) (tp Taps) (ci i64) (tap i64) (sep bool)
+                    (has bool) (acc f64)) -> f64 !ffi
+    (cond
+      ((fx>= ci (conv1-cin-g c)) (if has acc 0.0))
+      ((fx>= tap (taps-hi tp)) (conv1-taps c b co o tp (fx+ ci 1) (taps-lo tp) sep has acc))
+      (t
+       (let* ((a (ld (rt/DT-F32) (conv1-x c)
+                     (fx+ (fx* (fx+ (fx* b (conv1-cin c))
+                                     (fx+ (fx* (fx/ co (fx/ (conv1-cout c) (conv1-groups c)))
+                                               (conv1-cin-g c)) ci))
+                                 (conv1-lin c))
+                     (fx+ (fx- (fx* o (conv1-stride c)) (conv1-pad c))
+                          (fx* tap (conv1-dil c))))))
+              (v (ld (rt/DT-F32) (conv1-w c)
+                     (fx+ (fx* (fx+ (fx* co (conv1-cin-g c)) ci) (conv1-k c)) tap))))
+         (conv1-taps c b co o tp ci (fx+ tap 1) sep t
+                     (if has (mac-step (rt/DT-F32) sep acc a v) (mac-first (rt/DT-F32) a v)))))))
+
+  ;; Sums one dense 1D element over the full kernel in C order, padded taps
+  ;; included as 0.0 * w. Folding them keeps a tiny negative product that
+  ;; underflows to -0.0 followed by a padded +0.0 at +0.0, exactly as the
+  ;; dense im2col plus GEMM path does. The planner only selects dense when
+  ;; live work is within a factor of the full work, so this walk costs at
+  ;; most that factor over the live walk above. It starts from +0.0 and
+  ;; fuses every product, like the dense kernel.
+  (def- conv1-taps-dense ((c Conv1) (b i64) (co i64) (o i64) (ci i64) (tap i64) (acc f64))
+      -> f64 !ffi
+    (cond
+      ((fx>= ci (conv1-cin-g c)) acc)
+      ((fx>= tap (conv1-k c)) (conv1-taps-dense c b co o (fx+ ci 1) 0 acc))
+      (t
+       (let* ((ix (fx+ (fx- (fx* o (conv1-stride c)) (conv1-pad c))
+                      (fx* tap (conv1-dil c))))
+              (a (if (and (fx>= ix 0) (fx< ix (conv1-lin c)))
+                     (ld (rt/DT-F32) (conv1-x c)
+                         (fx+ (fx* (fx+ (fx* b (conv1-cin c))
+                                         (fx+ (fx* (fx/ co (fx/ (conv1-cout c) (conv1-groups c)))
+                                                   (conv1-cin-g c)) ci))
+                                     (conv1-lin c))
+                         ix))
+                     0.0))
+              (v (ld (rt/DT-F32) (conv1-w c)
+                     (fx+ (fx* (fx+ (fx* co (conv1-cin-g c)) ci) (conv1-k c)) tap))))
+         (conv1-taps-dense c b co o ci (fx+ tap 1)
+                           (f32-fma a v acc))))))
+
+  ;; One finished element: NaN when a non-finite weight only touched
+  ;; padding, and otherwise the f32 tap sum with the bias added last, as C
+  ;; adds it. Starting from the bias instead would let a large tap and the
+  ;; bias cancel before a small tap arrives, which is a different number.
+  ;; The depthwise interior starts from its first product while every other
+  ;; path starts from +0.0, and the depthwise and sparse paths add a bias
+  ;; even when the call supplied none, so that +0.0 flips a -0.0 sum. A
+  ;; sparse element with no live tap computes +0.0 + bias, matching C's
+  ;; column rule (an empty column is +0.0 + bias, so -0.0 becomes +0.0),
+  ;; while a transposed row empty keeps the bias verbatim elsewhere.
+  (def- conv1-elem ((c Conv1) (box NfBox) (b i64) (co i64) (o i64)) -> f64 !ffi
+    (let ((t (forward-taps (conv1-lin c) (conv1-k c)
+                           (fx- (fx* o (conv1-stride c)) (conv1-pad c)) (conv1-dil c))))
+      (if (nf-outside? box (make-taps 0 1 1) t)
+        (a-nan)
+        (let* ((is-dw (and (fx= (conv1-groups c) (conv1-cin c))
+                           (fx= (conv1-cout c) (conv1-cin c))))
+               (dense (and (not is-dw) (fx= (conv1-sep c) 0)))
+               (first (and is-dw (not (dw-edge? (conv1-lin c) (conv1-k c)
+                                               (conv1-stride c) (conv1-pad c)
+                                               (conv1-lout c) o))))
+               (sum (cond (dense (conv1-taps-dense c b co o 0 0 0.0))
+                          ((and (not is-dw) (fx= (conv1-sep c) 1)
+                                (fx<= (taps-hi t) (taps-lo t)))
+                           0.0)
+                          (t (conv1-taps c b co o t 0 (taps-lo t)
+                                (if is-dw
+                                  (dw-sep? (conv1-lin c) (conv1-k c) (conv1-stride c)
+                                           (conv1-pad c) (conv1-lout c) o)
+                                  (fx= (conv1-sep c) 1))
+                                (not first) 0.0))))
+               (always (or is-dw (fx= (conv1-sep c) 1))))
+          (cond ((and (not is-dw) (fx= (conv1-sep c) 1)
+                      (fx<= (taps-hi t) (taps-lo t)))
+                 ;; Column empty: +0.0 + bias, so -0.0 becomes +0.0.
+                 (add-dt (rt/DT-F32) 0.0
+                         (if (fx= (conv1-bias c) 0) 0.0
+                             (ld (rt/DT-F32) (conv1-bias c) co))))
+                (always (add-dt (rt/DT-F32) sum
+                                (if (fx= (conv1-bias c) 0) 0.0
+                                    (ld (rt/DT-F32) (conv1-bias c) co))))
+                ((fx= (conv1-bias c) 0) sum)
+                (t (add-dt (rt/DT-F32) sum (ld (rt/DT-F32) (conv1-bias c) co))))))))
+
+  ;; Writes one output row of one channel.
+  (def- conv1-row! ((c Conv1) (box NfBox) (b i64) (co i64) (o i64)) -> i64 !ffi
+    (if (fx>= o (conv1-lout c))
+      0
+      (progn
+        (st! (rt/DT-F32) (conv1-y c)
+             (fx+ (fx* (fx+ (fx* b (conv1-cout c)) co) (conv1-lout c)) o)
+             (conv1-elem c box b co o))
+        (conv1-row! c box b co (fx+ o 1)))))
+
+  ;; Writes every batch row of one channel, under the one weight scan that
+  ;; channel needed.
+  (def- conv1-chan! ((c Conv1) (box NfBox) (co i64) (b i64)) -> i64 !ffi
+    (if (fx>= b (conv1-b c))
+      0
+      (progn (conv1-row! c box b co 0) (conv1-chan! c box co (fx+ b 1)))))
+
+  ;; Walks the output channels, scanning each one's weights once. An empty
+  ;; batch returns before the first scan, because its weights can be
+  ;; enormous when nothing will read them.
+  (def- conv1-all! ((c Conv1) (co i64)) -> i64 !ffi
+    (cond ((or (fx= (conv1-b c) 0) (fx>= co (conv1-cout c))) 0)
+          (t (progn (conv1-chan! c (conv1-nf c co 0 0 -1) co 0)
+                    (conv1-all! c (fx+ co 1))))))
+
+  ;; Validates and runs the legacy or dilated CPU_CONV1D wire form.
+  (def- conv1d-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((nargs (length args)))
+      (if (not (or (fx= nargs 11) (fx= nargs 12)))
+        (parse-err "CPU_CONV1D_FWD expects x w bias_opt B Cin Lin Cout K stride pad groups [dilation]")
+        (let* ((rx (ref-at st args 0)) (rw (ref-at st args 1)) (rb (opt-ref-at st args 2))
+               (rv (ints-from args 3 (fx- nargs 3) "bad CPU_CONV1D_FWD args")))
+          (cond ((err? rx) rx) ((err? rw) rw) ((err? rb) rb) ((err? rv) rv)
+                ((not (and (fx= (dt-of (cdr rx)) (rt/DT-F32)) (fx= (dt-of (cdr rw)) (rt/DT-F32))
+                           (opt-dt-ok? (cdr rb) (rt/DT-F32))))
+                 (dtype-err "CPU_CONV1D_FWD requires f32 slots"))
+                (t
+                 (let* ((v (cdr rv)) (b (nth-i v 0)) (cin (nth-i v 1)) (lin (nth-i v 2))
+                        (cout (nth-i v 3)) (k (nth-i v 4)) (stride (nth-i v 5)) (pad (nth-i v 6))
+                        (groups (nth-i v 7)) (dil (if (fx= nargs 12) (nth-i v 8) 1))
+                        (lout (conv-out lin k stride pad dil))
+                        (cin-g (if (fx> groups 0) (fx/ cin groups) 0)))
+                   (if (not (and (fx>= b 0) (groups-ok? cin cout groups) (fx> lout 0)
+                                 (fx= (numel-of (cdr rx)) (prod (list b cin lin)))
+                                 (fx= (numel-of (cdr rw)) (prod (list cout cin-g k)))
+                                 (opt-numel-ok? (cdr rb) cout)
+                                 (fx>= (prod (list b cout lout)) 0)))
+                     (arg-err "invalid CPU_CONV1D_FWD geometry")
+                     (let ((ro (rt/rt-tensor-alloc! st (rt/DT-F32) (list b cout lout) nil)))
+                       (if (err? ro)
+                         ro
+                         (let ((out (cdr ro)))
+                           (conv1-all! (make-conv1 b cin lin cout k stride pad groups dil lout cin-g
+                                                   (rt/tensorslot-host-ptr (cdr rx))
+                                                   (rt/tensorslot-host-ptr (cdr rw))
+                                                   (opt-ptr (cdr rb))
+                                                   (rt/tensorslot-host-ptr out)
+                                                   ;; The depthwise and dense kernels fuse;
+                                                   ;; only a sparse call rounds products. A grouped
+                                                   ;; call follows the same test as G single
+                                                   ;; calls, each with its own planner pick.
+                                                   (if (fx= b 0)
+                                                     0
+                                                     (if (sparse-1d? lin k stride pad dil lout)
+                                                       1
+                                                       0)))
+                                       0)
+                           (rt/ok-val (rt/tensorslot-handle out)))))))))))))
+
+  ;; ------------------------------------------------------------------
+  ;; 2D convolution and patch embedding
+  ;; ------------------------------------------------------------------
+
+  ;; Boxes the non-finite taps of one output channel, scanning its weights
+  ;; once for the whole call, in whichever dtype the call carries.
+  (def- conv2-nf ((c Conv2) (co i64) (i i64) (hlo i64) (hhi i64) (wlo i64) (whi i64))
+      -> NfBox !ffi
+    (if (fx>= i (fx* (conv2-cin-g c) (fx* (conv2-kh c) (conv2-kw c))))
+      (make-nfbox hlo hhi wlo whi)
+      (let* ((kh (fxmod (fx/ i (conv2-kw c)) (conv2-kh c))) (kw (fxmod i (conv2-kw c))))
+        (if (finite? (ld (conv2-dt c) (conv2-w c)
+                         (fx+ (fx* co (fx* (conv2-cin-g c) (fx* (conv2-kh c) (conv2-kw c)))) i)))
+          (conv2-nf c co (fx+ i 1) hlo hhi wlo whi)
+          (conv2-nf c co (fx+ i 1)
+                    (if (or (fx< whi 0) (fx< kh hlo)) kh hlo)
+                    (if (fx> kh hhi) kh hhi)
+                    (if (or (fx< whi 0) (fx< kw wlo)) kw wlo)
+                    (if (fx> kw whi) kw whi))))))
+
+  ;; Sums one grouped 2D output element over the active tap rectangle, in
+  ;; the C kernel's order and in the storage dtype. The dense kernel fuses
+  ;; each product into the sum while the sparse kernel rounds each product
+  ;; first; sep carries that choice. The sparse walk never visits a padded
+  ;; tap, so a kernel far larger than its input costs the overlap and not
+  ;; the kernel, while the channel's non-finite box still decides whether
+  ;; a padded 0.0 * w made the element NaN; the dense walk visits them.
+  (def- conv2-taps ((c Conv2) (b i64) (co i64) (oh i64) (ow i64) (th Taps) (tw Taps)
+                    (ci i64) (kh i64) (kw i64) (has bool) (acc f64)) -> f64 !ffi
+    (cond
+      ((fx>= ci (conv2-cin-g c)) (if has acc 0.0))
+      ((fx>= kh (taps-hi th)) (conv2-taps c b co oh ow th tw (fx+ ci 1) (taps-lo th) (taps-lo tw) has acc))
+      ((fx>= kw (taps-hi tw)) (conv2-taps c b co oh ow th tw ci (fx+ kh 1) (taps-lo tw) has acc))
+      (t
+       (let* ((group (fx/ co (fx/ (conv2-cout c) (conv2-groups c))))
+              (chan (fx+ (fx* group (conv2-cin-g c)) ci))
+              (ih (fx+ (fx- (fx* oh (conv2-sh c)) (conv2-ph c)) (fx* kh (conv2-dh c))))
+              (iw (fx+ (fx- (fx* ow (conv2-sw c)) (conv2-pw c)) (fx* kw (conv2-dw c))))
+              (a (ld (conv2-dt c) (conv2-x c)
+                     (fx+ (fx* (fx+ (fx* (fx+ (fx* b (conv2-cin c)) chan)
+                                         (conv2-hin c)) ih)
+                               (conv2-win c)) iw)))
+              (v (ld (conv2-dt c) (conv2-w c)
+                     (fx+ (fx* (fx+ (fx* (fx+ (fx* co (conv2-cin-g c)) ci)
+                                         (conv2-kh c)) kh)
+                               (conv2-kw c)) kw))))
+         (conv2-taps c b co oh ow th tw ci kh (fx+ kw 1) t
+                     (if has (mac-step (conv2-dt c) (fx= (conv2-sep c) 1) acc a v)
+                       (mac-first (conv2-dt c) a v)))))))
+
+  ;; Sums one dense 2D element over the full kernel in C order, padded taps
+  ;; included as 0.0 * w. Folding them keeps a tiny negative product that
+  ;; underflows to -0.0 followed by a padded +0.0 at +0.0, exactly as the
+  ;; dense im2col plus GEMM path does. The planner only selects dense when
+  ;; live work is within a factor of the full work, so this walk costs at
+  ;; most that factor over the live walk above. It starts from +0.0 and
+  ;; fuses every product in the storage dtype, like the dense kernel.
+  (def- conv2-taps-dense ((c Conv2) (b i64) (co i64) (oh i64) (ow i64)
+                          (ci i64) (kh i64) (kw i64) (acc f64)) -> f64 !ffi
+    (cond
+      ((fx>= ci (conv2-cin-g c)) acc)
+      ((fx>= kh (conv2-kh c)) (conv2-taps-dense c b co oh ow (fx+ ci 1) 0 0 acc))
+      ((fx>= kw (conv2-kw c)) (conv2-taps-dense c b co oh ow ci (fx+ kh 1) 0 acc))
+      (t
+       (let* ((group (fx/ co (fx/ (conv2-cout c) (conv2-groups c))))
+              (chan (fx+ (fx* group (conv2-cin-g c)) ci))
+              (ih (fx+ (fx- (fx* oh (conv2-sh c)) (conv2-ph c)) (fx* kh (conv2-dh c))))
+              (iw (fx+ (fx- (fx* ow (conv2-sw c)) (conv2-pw c)) (fx* kw (conv2-dw c))))
+              (a (if (and (fx>= ih 0) (fx< ih (conv2-hin c))
+                          (fx>= iw 0) (fx< iw (conv2-win c)))
+                     (ld (conv2-dt c) (conv2-x c)
+                         (fx+ (fx* (fx+ (fx* (fx+ (fx* b (conv2-cin c)) chan)
+                                             (conv2-hin c)) ih)
+                                   (conv2-win c)) iw))
+                     0.0))
+              (v (ld (conv2-dt c) (conv2-w c)
+                     (fx+ (fx* (fx+ (fx* (fx+ (fx* co (conv2-cin-g c)) ci)
+                                         (conv2-kh c)) kh)
+                               (conv2-kw c)) kw))))
+         (conv2-taps-dense c b co oh ow ci kh (fx+ kw 1)
+                           (mul-add (conv2-dt c) acc a v))))))
+
+  ;; Bias of one output channel, or zero when the call supplied no bias.
+  (def- channel-bias ((c Conv2) (co i64)) -> f64 !ffi
+    (if (fx= (conv2-bias c) 0) 0.0 (ld (conv2-dt c) (conv2-bias c) co)))
+
+  ;; One finished 2D element, with the bias added last in the storage
+  ;; dtype. Each axis clamps on its own geometry, so swapping the dilations
+  ;; really does swap the answer. The dense path walks the full kernel
+  ;; (padded taps included), so an empty interval still costs its padded
+  ;; zeros and a -0.0 dense sum folds the same way C folds it. The sparse
+  ;; path keeps its live overlap walk instead; a sparse row empty (no
+  ;; vertical taps) takes the bias verbatim, as C fills such a row, so a
+  ;; -0.0 bias keeps its sign, while a sparse column empty (vertical taps
+  ;; present, no horizontal taps) computes +0.0 + bias, matching C which
+  ;; adds the empty column sum to the bias. Every 2D path starts from
+  ;; +0.0, and the sparse path adds a bias even when the call supplied
+  ;; none. A grouped call equals G single calls bit for bit, so it follows
+  ;; the same dense or sparse pick and walk as one single call would.
+  (def- conv2-elem ((c Conv2) (box NfBox) (b i64) (co i64) (oh i64) (ow i64)) -> f64 !ffi
+    (let* ((th (forward-taps (conv2-hin c) (conv2-kh c)
+                             (fx- (fx* oh (conv2-sh c)) (conv2-ph c)) (conv2-dh c)))
+           (tw (forward-taps (conv2-win c) (conv2-kw c)
+                             (fx- (fx* ow (conv2-sw c)) (conv2-pw c)) (conv2-dw c)))
+           (th-empty (fx<= (taps-hi th) (taps-lo th)))
+           (tw-empty (fx<= (taps-hi tw) (taps-lo tw))))
+      (cond
+        ((nf-outside? box th tw) (a-nan))
+        ;; Row empty (no vertical taps) keeps the bias verbatim, so -0.0
+        ;; stays -0.0. Only the sparse kernel fills such a row that way; a
+        ;; dense call adds up the row's padded zeros in the dense arm below.
+        ((and (fx= (conv2-sep c) 1) th-empty)
+         (channel-bias c co))
+        ;; Column empty (vertical taps present, no horizontal taps)
+        ;; computes +0.0 + bias, so -0.0 becomes +0.0, exactly as C does.
+        ((and (fx= (conv2-sep c) 1) tw-empty)
+         (add-dt (conv2-dt c) 0.0 (channel-bias c co)))
+        ((fx= (conv2-sep c) 0)
+         (let ((sum (conv2-taps-dense c b co oh ow 0 0 0 0.0)))
+           (if (fx= (conv2-bias c) 0) sum
+               (add-dt (conv2-dt c) sum (channel-bias c co)))))
+        (t (add-dt (conv2-dt c)
+                   (conv2-taps c b co oh ow th tw 0 (taps-lo th) (taps-lo tw) t 0.0)
+                   (channel-bias c co))))))
+
+  ;; Writes one convolution plane in channel-major order.
+  (def- conv2-plane! ((c Conv2) (box NfBox) (b i64) (co i64) (oh i64) (ow i64)) -> i64 !ffi
+    (cond ((fx>= oh (conv2-hout c)) 0)
+          ((fx>= ow (conv2-wout c)) (conv2-plane! c box b co (fx+ oh 1) 0))
+          (t (progn
+               (st! (conv2-dt c) (conv2-y c)
+                    (fx+ (fx* (fx+ (fx* (fx+ (fx* b (conv2-cout c)) co) (conv2-hout c)) oh)
+                                   (conv2-wout c)) ow)
+                    (conv2-elem c box b co oh ow))
+               (conv2-plane! c box b co oh (fx+ ow 1))))))
+
+  ;; Writes every batch plane of one channel, under its one weight scan.
+  (def- conv2-chan! ((c Conv2) (box NfBox) (co i64) (b i64)) -> i64 !ffi
+    (if (fx>= b (conv2-b c))
+      0
+      (progn (conv2-plane! c box b co 0 0) (conv2-chan! c box co (fx+ b 1)))))
+
+  ;; Walks the output channels of a 2D convolution. An empty batch returns
+  ;; before any weight scan.
+  (def- conv2-all! ((c Conv2) (co i64)) -> i64 !ffi
+    (cond ((or (fx= (conv2-b c) 0) (fx>= co (conv2-cout c))) 0)
+          (t (progn (conv2-chan! c (conv2-nf c co 0 0 0 0 -1) co 0)
+                    (conv2-all! c (fx+ co 1))))))
+
+  ;; Writes one channel of the patch tokens. The tokens stay token-major in
+  ;; memory, which is what a ViT block consumes, even though the loop runs
+  ;; channel by channel so each channel scans its weights only once.
+  (def- patch-chan! ((c Conv2) (box NfBox) (co i64) (b i64) (oh i64) (ow i64)) -> i64 !ffi
+    (cond ((fx>= b (conv2-b c)) 0)
+          ((fx>= oh (conv2-hout c)) (patch-chan! c box co (fx+ b 1) 0 0))
+          ((fx>= ow (conv2-wout c)) (patch-chan! c box co b (fx+ oh 1) 0))
+          (t (progn
+               (st! (conv2-dt c) (conv2-y c)
+                    (fx+ (fx* (fx+ (fx* (fx+ (fx* b (conv2-hout c)) oh) (conv2-wout c)) ow)
+                                   (conv2-cout c)) co)
+                    (conv2-elem c box b co oh ow))
+               (patch-chan! c box co b oh (fx+ ow 1))))))
+
+  ;; Walks the patch channels, with the same empty-batch return.
+  (def- patch-all! ((c Conv2) (co i64)) -> i64 !ffi
+    (cond ((or (fx= (conv2-b c) 0) (fx>= co (conv2-cout c))) 0)
+          (t (progn (patch-chan! c (conv2-nf c co 0 0 0 0 -1) co 0 0 0)
+                    (patch-all! c (fx+ co 1))))))
+
+  ;; Allocates the output and runs a validated 2D geometry as convolution or tokens.
+  (def- run-conv2 ((st rt/RtState) (x any) (w any) (bias any) (v (list i64))
+                   (hout i64) (wout i64) (tokens bool)) -> (pair sym any) !ffi
+    (let* ((b (nth-i v 0))
+           (cout (nth-i v 4))
+           ;; The patch handler has already proved this product fits; mul-ok
+           ;; keeps even an unvalidated call from wrapping a dimension.
+           (shape (if tokens (list b (mul-ok hout wout) cout) (list b cout hout wout)))
+           ;; The sparse kernel rounds each product first. A grouped
+           ;; call follows the same test as G single calls, each with
+           ;; its own planner pick, and patch tokens follow the same
+           ;; test as convolution.
+           (sep
+             (cond
+               ((fx= b 0) 0)
+               ((sparse-2d? (nth-i v 2) (nth-i v 5) (nth-i v 7) (nth-i v 9)
+                             (nth-i v 11) hout
+                             (nth-i v 3) (nth-i v 6) (nth-i v 8) (nth-i v 10)
+                             (nth-i v 12) wout)
+                1)
+               (t 0)))
+           (ro (rt/rt-tensor-alloc! st (dt-of x) shape nil)))
+      (if (err? ro)
+        ro
+        (let* ((out (cdr ro))
+               (c (make-conv2 b (nth-i v 1) (nth-i v 2) (nth-i v 3) cout (nth-i v 5) (nth-i v 6)
+                              (nth-i v 7) (nth-i v 8) (nth-i v 9) (nth-i v 10)
+                              (nth-i v 11) (nth-i v 12) (nth-i v 13) hout wout
+                              (fx/ (nth-i v 1) (nth-i v 13)) (dt-of x)
+                              (rt/tensorslot-host-ptr x) (rt/tensorslot-host-ptr w)
+                              (opt-ptr bias) (rt/tensorslot-host-ptr out) sep 1)))
+          (if tokens (patch-all! c 0) (conv2-all! c 0))
+          (rt/ok-val (rt/tensorslot-handle out))))))
+
+  ;; Checks a normalized (B Cin Hin Win Cout Kh Kw sh sw ph pw dh dw groups) geometry.
+  (def- conv2-geometry-ok? ((x any) (w any) (bias any) (v (list i64)) (hout i64) (wout i64)) -> bool
+    (let* ((b (nth-i v 0)) (cin (nth-i v 1)) (cout (nth-i v 4)) (groups (nth-i v 13))
+           (cin-g (if (fx> groups 0) (fx/ cin groups) 0)))
+      (and (fx>= b 0) (groups-ok? cin cout groups) (fx> hout 0) (fx> wout 0)
+           (fx= (numel-of x) (prod (list b cin (nth-i v 2) (nth-i v 3))))
+           (fx= (numel-of w) (prod (list cout cin-g (nth-i v 5) (nth-i v 6))))
+           (opt-numel-ok? bias cout)
+           (fx>= (prod (list b cout hout wout)) 0))))
+
+  ;; Validates and runs CPU_CONV2D, including dilation and groups in the wide form.
+  (def- conv2d-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((nargs (length args)))
+      (if (not (or (fx= nargs 14) (fx= nargs 17)))
+        (parse-err "CPU_CONV2D_FWD expects x w bias_opt B Cin Hin Win Cout Kh Kw sh sw ph pw [dh dw groups]")
+        (let* ((rx (ref-at st args 0)) (rw (ref-at st args 1)) (rb (opt-ref-at st args 2))
+               (rv (ints-from args 3 (fx- nargs 3) "bad CPU_CONV2D_FWD args")))
+          (cond ((err? rx) rx) ((err? rw) rw) ((err? rb) rb) ((err? rv) rv)
+                ((not (and (fx= (dt-of (cdr rx)) (rt/DT-F32)) (fx= (dt-of (cdr rw)) (rt/DT-F32))
+                           (opt-dt-ok? (cdr rb) (rt/DT-F32))))
+                 (dtype-err "CPU_CONV2D_FWD requires f32 slots"))
+                (t
+                 (let* ((raw (cdr rv))
+                        (v (if (fx= nargs 17) raw (append raw (list 1 1 1))))
+                        (hout (conv-out (nth-i v 2) (nth-i v 5) (nth-i v 7) (nth-i v 9) (nth-i v 11)))
+                        (wout (conv-out (nth-i v 3) (nth-i v 6) (nth-i v 8) (nth-i v 10) (nth-i v 12))))
+                   (if (conv2-geometry-ok? (cdr rx) (cdr rw) (cdr rb) v hout wout)
+                     (run-conv2 st (cdr rx) (cdr rw) (cdr rb) v hout wout nil)
+                     (arg-err "invalid conv2d spatial dimensions")))))))))
+
+  ;; Validates and runs a ViT patch projection into (B, patches, Cout) tokens.
+  (def- patch-embed-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((nargs (length args)))
+      (if (not (or (fx= nargs 10) (fx= nargs 14)))
+        (parse-err "CPU_PATCH_EMBED expects x w bias_opt B Cin Hin Win Cout Ph Pw [sh sw ph pw]")
+        (let* ((rx (ref-at st args 0)) (rw (ref-at st args 1)) (rb (opt-ref-at st args 2))
+               (rv (ints-from args 3 (fx- nargs 3) "bad CPU_PATCH_EMBED args")))
+          (cond ((err? rx) rx) ((err? rw) rw) ((err? rb) rb) ((err? rv) rv)
+                ((not (and (float-dt? (dt-of (cdr rx))) (fx= (dt-of (cdr rw)) (dt-of (cdr rx)))
+                           (opt-dt-ok? (cdr rb) (dt-of (cdr rx)))))
+                 (dtype-err "CPU_PATCH_EMBED requires matching f32/f64 slots"))
+                (t
+                 (let* ((raw (cdr rv))
+                        (tail (if (fx= nargs 14)
+                                (list (nth-i raw 7) (nth-i raw 8) (nth-i raw 9) (nth-i raw 10) 1 1 1)
+                                (list (nth-i raw 5) (nth-i raw 6) 0 0 1 1 1)))
+                        (v (append (list (nth-i raw 0) (nth-i raw 1) (nth-i raw 2) (nth-i raw 3)
+                                         (nth-i raw 4) (nth-i raw 5) (nth-i raw 6))
+                                   tail))
+                        (hout (conv-out (nth-i v 2) (nth-i v 5) (nth-i v 7) (nth-i v 9) 1))
+                        (wout (conv-out (nth-i v 3) (nth-i v 6) (nth-i v 8) (nth-i v 10) 1)))
+                   ;; The token count is a real dimension even for an empty
+                   ;; batch, whose zero product would mask its overflow.
+                   (if (and (fx>= (mul-ok hout wout) 0)
+                            (conv2-geometry-ok? (cdr rx) (cdr rw) (cdr rb) v hout wout))
+                     (run-conv2 st (cdr rx) (cdr rw) (cdr rb) v hout wout t)
+                     (arg-err "invalid CPU_PATCH_EMBED geometry")))))))))
+
+  ;; ------------------------------------------------------------------
+  ;; Transposed 2D convolution, gathered one output element at a time
+  ;; ------------------------------------------------------------------
+
+  ;; Sums one transposed output element over its group's input channels and
+  ;; the tap progressions that actually land on it, in increasing input
+  ;; order: the progressions are walked from their largest member down, so
+  ;; the input square is crossed the way the C scatter crosses it, and the
+  ;; flipped forward kernel sums the same pairs in the same order. No
+  ;; per-element non-finite box is needed here, because the C scatter never
+  ;; multiplies a tap that misses: zero padding times a non-finite weight
+  ;; is NaN in the forward form only, which is exactly why the scatter runs
+  ;; for that group when it holds one (conv-t-sep scans the channel's own
+  ;; group so the fallback happens there). esep rounds each product first
+  ;; when C runs a sparse flipped convolution or the scatter; the scatter
+  ;; rounds products too, while the dense flip fuses them.
+  (def- conv-t-taps ((c Conv2) (b i64) (co i64) (oh i64) (ow i64) (th Taps) (tw Taps)
+                     (ci i64) (kh i64) (kw i64) (has bool) (acc f64) (esep i64)) -> f64 !ffi
+    (cond
+      ((fx>= ci (conv2-cin-g c)) (if has acc 0.0))
+      ((or (fx>= kh (taps-hi th)) (fx>= kw (taps-hi tw)))
+       (conv-t-taps c b co oh ow th tw (fx+ ci 1) (taps-last th) (taps-last tw) has acc esep))
+      ((fx< kh (taps-lo th))
+       (conv-t-taps c b co oh ow th tw (fx+ ci 1) (taps-last th) (taps-last tw) has acc esep))
+      ((fx< kw (taps-lo tw))
+       (conv-t-taps c b co oh ow th tw ci (fx- kh (taps-step th)) (taps-last tw) has acc esep))
+      (t
+       (let* ((a (ld (conv2-dt c) (conv2-x c)
+                     (fx+ (fx* (fx+ (fx* (fx+ (fx* b (conv2-cin c))
+                                             (fx+ (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
+                                                       (conv2-cin-g c)) ci))
+                                         (conv2-hin c))
+                                     (fx/ (fx- (fx+ oh (conv2-ph c)) (fx* kh (conv2-dh c)))
+                                          (conv2-sh c)))
+                               (conv2-win c))
+                     (fx/ (fx- (fx+ ow (conv2-pw c)) (fx* kw (conv2-dw c))) (conv2-sw c)))))
+              (v (ld (conv2-dt c) (conv2-w c)
+                     (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
+                                                         (conv2-cin-g c)) ci)
+                                                     (fx/ (conv2-cout c) (conv2-groups c)))
+                                         (fx- co (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
+                                                     (fx/ (conv2-cout c) (conv2-groups c)))))
+                                     (conv2-kh c)) kh)
+                               (conv2-kw c)) kw))))
+         (conv-t-taps c b co oh ow th tw ci kh (fx- kw (taps-step tw)) t
+                      (if has (mac-step (conv2-dt c) (fx> esep 0) acc a v)
+                        (mac-first (conv2-dt c) a v)) esep)))))
+
+  ;; Sums one dense transposed element over only the taps that land, in
+  ;; the flipped forward order (channels ascending, kernel rows and
+  ;; columns descending here). Non-landing taps are never read or
+  ;; multiplied: the walk steps by the stride congruence (kh by sh and
+  ;; kw by sw), so a 1x16 kernel with stride 8 visits exactly the two
+  ;; taps that reach real input, and a non-finite weight that never lands
+  ;; cannot make the element NaN. It starts from +0.0 and fuses every
+  ;; product, like the dense kernel, keeping a tiny negative product that
+  ;; underflows to -0.0 followed by a padded +0.0 at +0.0.
+  (def- conv-t-taps-dense ((c Conv2) (b i64) (co i64) (oh i64) (ow i64)
+                           (th Taps) (tw Taps) (ci i64) (kh i64) (kw i64)
+                           (acc f64)) -> f64 !ffi
+    (cond
+      ((fx>= ci (conv2-cin-g c)) acc)
+      ((or (fx>= kh (taps-hi th)) (fx>= kw (taps-hi tw)))
+       (conv-t-taps-dense c b co oh ow th tw (fx+ ci 1) (taps-last th) (taps-last tw) acc))
+      ((fx< kh (taps-lo th))
+       (conv-t-taps-dense c b co oh ow th tw (fx+ ci 1) (taps-last th) (taps-last tw) acc))
+      ((fx< kw (taps-lo tw))
+       (conv-t-taps-dense c b co oh ow th tw ci (fx- kh (taps-step th)) (taps-last tw) acc))
+      (t
+       (let* ((a (ld (conv2-dt c) (conv2-x c)
+                     (fx+ (fx* (fx+ (fx* (fx+ (fx* b (conv2-cin c))
+                                             (fx+ (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
+                                                       (conv2-cin-g c)) ci))
+                                         (conv2-hin c))
+                                     (fx/ (fx- (fx+ oh (conv2-ph c)) (fx* kh (conv2-dh c)))
+                                          (conv2-sh c)))
+                           (conv2-win c))
+                     (fx/ (fx- (fx+ ow (conv2-pw c)) (fx* kw (conv2-dw c))) (conv2-sw c)))))
+              (v (ld (conv2-dt c) (conv2-w c)
+                     (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
+                                                         (conv2-cin-g c)) ci)
+                                                     (fx/ (conv2-cout c) (conv2-groups c)))
+                                         (fx- co (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
+                                                     (fx/ (conv2-cout c) (conv2-groups c)))))
+                                     (conv2-kh c)) kh)
+                               (conv2-kw c)) kw))))
+         (conv-t-taps-dense c b co oh ow th tw ci kh (fx- kw (taps-step tw))
+                            (mul-add (conv2-dt c) acc a v))))))
+
+  ;; True for a plain transposed call (stride and dilation one on both
+  ;; axes), which adds padded taps. A strided or dilated call visits only
+  ;; landing taps.
+  (def- plain-t? ((c Conv2)) -> bool
+    (and (fx= (conv2-sh c) 1) (fx= (conv2-sw c) 1)
+         (fx= (conv2-dh c) 1) (fx= (conv2-dw c) 1)))
+
+  ;; Sums one plain dense transposed element over the full kernel in
+  ;; descending order, padded taps included as 0.0 * w. Only a plain call
+  ;; takes this walk, because C dense flipped convolution adds padding
+  ;; that way and a tiny negative product that underflows to -0.0 folds
+  ;; to +0.0 against a padded +0.0. A strided call uses the landing walk.
+  (def- conv-t-taps-dense-full ((c Conv2) (b i64) (co i64) (oh i64) (ow i64)
+                                (ci i64) (kh i64) (kw i64)
+                                (acc f64)) -> f64 !ffi
+    (cond
+      ((fx>= ci (conv2-cin-g c)) acc)
+      ((fx< kh 0) (conv-t-taps-dense-full c b co oh ow (fx+ ci 1) (fx- (conv2-kh c) 1) (fx- (conv2-kw c) 1) acc))
+      ((fx< kw 0) (conv-t-taps-dense-full c b co oh ow ci (fx- kh 1) (fx- (conv2-kw c) 1) acc))
+      (t
+       (let* ((ih (fx/ (fx- (fx+ oh (conv2-ph c)) (fx* kh (conv2-dh c)))
+                      (conv2-sh c)))
+              (iw (fx/ (fx- (fx+ ow (conv2-pw c)) (fx* kw (conv2-dw c)))
+                      (conv2-sw c)))
+              (a (if (and (fx>= ih 0) (fx< ih (conv2-hin c))
+                          (fx>= iw 0) (fx< iw (conv2-win c)))
+                     (ld (conv2-dt c) (conv2-x c)
+                         (fx+ (fx* (fx+ (fx* (fx+ (fx* b (conv2-cin c))
+                                                 (fx+ (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
+                                                           (conv2-cin-g c)) ci))
+                                             (conv2-hin c)) ih)
+                                   (conv2-win c)) iw))
+                     0.0))
+              (v (ld (conv2-dt c) (conv2-w c)
+                     (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
+                                                         (conv2-cin-g c)) ci)
+                                                     (fx/ (conv2-cout c) (conv2-groups c)))
+                                         (fx- co (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
+                                                     (fx/ (conv2-cout c) (conv2-groups c)))))
+                                     (conv2-kh c)) kh)
+                               (conv2-kw c)) kw))))
+         (conv-t-taps-dense-full c b co oh ow ci kh (fx- kw 1)
+                            (mul-add (conv2-dt c) acc a v))))))
+
+  ;; Writes one transposed output row, solving the width progression for
+  ;; each column under the height progression the row already shares. A
+  ;; 1x1 input under a 128x128 kernel now costs one tap per output, where
+  ;; gathering every tap of every output cost the kernel to the fourth.
+  (def- conv-t-row! ((c Conv2) (cw Cong) (b i64) (co i64) (esep i64) (oh i64) (th Taps) (ow i64))
+      -> i64 !ffi
+    (if (fx>= ow (conv2-wout c))
+      0
+      (let ((tw (transposed-taps (conv2-win c) (conv2-kw c) ow (conv2-pw c)
+                                 (conv2-dw c) (conv2-sw c) cw)))
+        (st! (conv2-dt c) (conv2-y c)
+             (fx+ (fx* (fx+ (fx* (fx+ (fx* b (conv2-cout c)) co) (conv2-hout c)) oh)
+                            (conv2-wout c)) ow)
+             (cond ((or (fx<= (taps-hi th) (taps-lo th))
+                        (fx<= (taps-hi tw) (taps-lo tw)))
+                    ;; No landing tap, so skip the Cin loop. The dense
+                    ;; padded sum is +0.0, so this matches C and keeps a
+                    ;; strided call linear in Cin.
+                    (if (fx= (conv2-bias c) 0) 0.0
+                        (add-dt (conv2-dt c) 0.0 (channel-bias c co))))
+                   ((fx= esep 0)
+                    (let ((sum (if (plain-t? c)
+                                 (conv-t-taps-dense-full c b co oh ow 0 (fx- (conv2-kh c) 1) (fx- (conv2-kw c) 1) 0.0)
+                                 (conv-t-taps-dense c b co oh ow th tw 0 (taps-last th) (taps-last tw) 0.0))))
+                      (if (fx= (conv2-bias c) 0) sum
+                          (add-dt (conv2-dt c) sum (channel-bias c co)))))
+                   (t (let ((sum (conv-t-taps c b co oh ow th tw 0 (taps-last th) (taps-last tw) t 0.0 esep)))
+                      (cond ((fx= esep 2)
+                             (add-dt (conv2-dt c) sum (channel-bias c co)))
+                            ((fx= (conv2-bias c) 0) sum)
+                            (t (add-dt (conv2-dt c) sum (channel-bias c co))))))))
+        (conv-t-row! c cw b co esep oh th (fx+ ow 1)))))
+
+  ;; Writes one transposed output plane in channel-major order.
+  (def- conv-t-plane! ((c Conv2) (ch Cong) (cw Cong) (b i64) (co i64) (esep i64) (oh i64)) -> i64 !ffi
+    (if (fx>= oh (conv2-hout c))
+      0
+      (progn
+        (conv-t-row! c cw b co esep oh
+                     (transposed-taps (conv2-hin c) (conv2-kh c) oh (conv2-ph c)
+                                      (conv2-dh c) (conv2-sh c) ch)
+                     0)
+        (conv-t-plane! c ch cw b co esep (fx+ oh 1)))))
+
+  ;; Walks every group, output channel and batch, under the one pair of stride
+  ;; congruences the call solved up front. The transposed pick is read once
+  ;; per group, because a grouped call equals G single calls and
+  ;; the non-finite fallback keys on the channel's own group.
+  (def- conv-t-batches! ((c Conv2) (ch Cong) (cw Cong) (b i64) (co i64) (esep i64)) -> i64 !ffi
+    (cond ((fx>= b (conv2-b c)) 0)
+          (t (progn (conv-t-plane! c ch cw b co esep 0)
+                    (conv-t-batches! c ch cw (fx+ b 1) co esep)))))
+
+  ;; Walks one group's output channels, running every batch under the group's one pick.
+  (def- conv-t-group-cos! ((c Conv2) (ch Cong) (cw Cong) (co i64) (end i64) (esep i64)) -> i64 !ffi
+    (cond ((fx>= co end) 0)
+          (t (progn (conv-t-batches! c ch cw 0 co esep)
+                    (conv-t-group-cos! c ch cw (fx+ co 1) end esep)))))
+
+  ;; Walks every group outside the channels and batches, scanning each group's
+  ;; weight slice once. An empty batch returns before any weight scan.
+  (def- conv-t-all! ((c Conv2) (ch Cong) (cw Cong) (g i64)) -> i64 !ffi
+    (cond ((or (fx= (conv2-b c) 0) (fx>= g (conv2-groups c))) 0)
+          (t (let ((cout-g (fx/ (conv2-cout c) (conv2-groups c))))
+               (progn (conv-t-group-cos! c ch cw (fx* g cout-g)
+                                         (fx+ (fx* g cout-g) cout-g) (conv-t-sep c g))
+                      (conv-t-all! c ch cw (fx+ g 1)))))))
+
+  ;; Runs a transposed convolution, solving its two stride congruences once
+  ;; and skipping even that when the batch is empty.
+  (def- conv-t-run! ((c Conv2)) -> i64 !ffi
+    (if (fx= (conv2-b c) 0)
+      0
+      (conv-t-all! c (axis-cong (conv2-dh c) (conv2-sh c))
+                   (axis-cong (conv2-dw c) (conv2-sw c)) 0)))
+
+  ;; True when any f32 weight in the index range [i, n) at w is non-finite.
+  ;; The fallback below keys on one group's slice of the weights, not only
+  ;; those a given output reaches, so a non-finite weight in one group is
+  ;; what that group sees and nothing else.
+  (def- any-nf? ((w i64) (i i64) (n i64)) -> bool !ffi
+    (cond ((fx>= i n) nil)
+          ((finite? (ffi-read-f32 w (fx* i 4))) (any-nf? w (fx+ i 1) n))
+          (t t)))
+
+  ;; True when any weight of group g is non-finite. Group g holds the
+  ;; cin-g input channels and cout-g output channels of the group, so the
+  ;; slice is one contiguous block of the weight tensor.
+  (def- group-nf? ((c Conv2) (g i64)) -> bool !ffi
+    (let* ((cin-g (conv2-cin-g c))
+           (cout-g (fx/ (conv2-cout c) (conv2-groups c)))
+           (k2 (fx* (conv2-kh c) (conv2-kw c)))
+           (per (fx* (fx* cin-g cout-g) k2))
+           (start (fx* g per)))
+      (if (fx< start 0)
+        t
+        (any-nf? (conv2-w c) start (fx+ start per)))))
+
+  ;; The transposed pick (1 scatter, 2 sparse flip, 0 dense flip) for one
+  ;; group. The handler stored only the geometry parts, because a
+  ;; grouped call equals G single calls: the non-finite fallback runs the
+  ;; scatter for the channel's own group alone, so a non-finite weight in
+  ;; group 0 neither changes nor slows down group 1 and beyond. The scatter
+  ;; rule still comes first, so a channel that already scatters is never
+  ;; scanned. A wider form has no C flipped kernel, so the fallback never
+  ;; applies there: only a plain call (plain is 1) scans its groups.
+  (def- conv-t-sep ((c Conv2) (g i64)) -> i64 !ffi
+    (let ((base (conv2-sep c)))
+      (cond
+        ((fx= base 1) 1)
+        ((and (fx= (conv2-plain c) 1)
+              (or (fx> (fx- (fx- (conv2-kh c) 1) (conv2-ph c)) 0)
+                  (fx> (fx- (fx- (conv2-kw c) 1) (conv2-pw c)) 0))
+              (group-nf? c g))
+         1)
+        (t base))))
+
+  ;; Validates and runs CPU_CONV_TRANSPOSE2D; the legacy form has stride 1.
+  (def- conv-transpose2d-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((nargs (length args)))
+      (if (not (or (fx= nargs 12) (fx= nargs 19)))
+        (parse-err "CPU_CONV_TRANSPOSE2D_FWD expects x w bias_opt B Cin Hin Win Cout Kh Kw ph pw [sh sw out_pad_h out_pad_w dh dw groups]")
+        (let* ((rx (ref-at st args 0)) (rw (ref-at st args 1)) (rb (opt-ref-at st args 2))
+               (rv (ints-from args 3 (fx- nargs 3) "bad CPU_CONV_TRANSPOSE2D_FWD args")))
+          (cond ((err? rx) rx) ((err? rw) rw) ((err? rb) rb) ((err? rv) rv)
+                ((not (and (fx= (dt-of (cdr rx)) (rt/DT-F32)) (fx= (dt-of (cdr rw)) (rt/DT-F32))
+                           (opt-dt-ok? (cdr rb) (rt/DT-F32))))
+                 (dtype-err "CPU_CONV_TRANSPOSE2D_FWD requires f32 slots"))
+                (t
+                 (let* ((raw (cdr rv))
+                        (v (if (fx= nargs 19)
+                             (list (nth-i raw 0) (nth-i raw 1) (nth-i raw 2) (nth-i raw 3)
+                                   (nth-i raw 4) (nth-i raw 5) (nth-i raw 6) (nth-i raw 9)
+                                   (nth-i raw 10) (nth-i raw 7) (nth-i raw 8) (nth-i raw 13)
+                                   (nth-i raw 14) (nth-i raw 15))
+                             (list (nth-i raw 0) (nth-i raw 1) (nth-i raw 2) (nth-i raw 3)
+                                   (nth-i raw 4) (nth-i raw 5) (nth-i raw 6) 1 1
+                                   (nth-i raw 7) (nth-i raw 8) 1 1 1)))
+                        (oph (if (fx= nargs 19) (nth-i raw 11) 0))
+                        (opw (if (fx= nargs 19) (nth-i raw 12) 0))
+                        (hout (conv-t-out (nth-i v 2) (nth-i v 5) (nth-i v 7) (nth-i v 9) oph (nth-i v 11)))
+                        (wout (conv-t-out (nth-i v 3) (nth-i v 6) (nth-i v 8) (nth-i v 10) opw (nth-i v 12)))
+                        (b (nth-i v 0)) (cin (nth-i v 1)) (cout (nth-i v 4)) (groups (nth-i v 13))
+                        (cout-g (if (fx> groups 0) (fx/ cout groups) 0)))
+                   (if (not (and (fx>= b 0) (groups-ok? cin cout groups) (fx> hout 0) (fx> wout 0)
+                                 (fx= (numel-of (cdr rx)) (prod (list b cin (nth-i v 2) (nth-i v 3))))
+                                 (fx= (numel-of (cdr rw)) (prod (list cin cout-g (nth-i v 5) (nth-i v 6))))
+                                 (opt-numel-ok? (cdr rb) cout)
+                                 (fx>= (prod (list b cout hout wout)) 0)))
+                     (arg-err "CPU_CONV_TRANSPOSE2D_FWD shape mismatch")
+                     (let ((ro (rt/rt-tensor-alloc! st (rt/DT-F32) (list b cout hout wout) nil)))
+                       (if (err? ro)
+                         ro
+                         (let ((out (cdr ro)))
+                           (conv-t-run! (make-conv2 b cin (nth-i v 2) (nth-i v 3) cout
+                                                    (nth-i v 5) (nth-i v 6) (nth-i v 7) (nth-i v 8)
+                                                    (nth-i v 9) (nth-i v 10) (nth-i v 11) (nth-i v 12)
+                                                    groups hout wout (fx/ cin groups) (rt/DT-F32)
+                                                    (rt/tensorslot-host-ptr (cdr rx))
+                                                    (rt/tensorslot-host-ptr (cdr rw))
+                                                    (opt-ptr (cdr rb))
+                                                    (rt/tensorslot-host-ptr out)
+                                                    ;; The scatter and a sparse
+                                                    ;; flipped convolution round products;
+                                                    ;; the dense flip fuses. A wider
+                                                    ;; form has no C kernel, so it fuses.
+                                                    ;; A grouped plain call equals
+                                                    ;; G single calls, each with its
+                                                    ;; own planner pick, so this
+                                                    ;; stored pick covers the
+                                                    ;; geometry parts alone. The
+                                                    ;; scatter covers the whole call;
+                                                    ;; the per-group non-finite
+                                                    ;; fallback (0.0 * w in the
+                                                    ;; forward form is NaN) runs per
+                                                    ;; group in conv-t-sep,
+                                                    ;; so one group's non-finite
+                                                    ;; weight never reaches another
+                                                    ;; group.
+                                                    (if (or (fx= b 0)
+                                                            (not (fx= (nth-i v 7) 1))
+                                                            (not (fx= (nth-i v 8) 1))
+                                                            (not (fx= (nth-i v 11) 1))
+                                                            (not (fx= (nth-i v 12) 1))
+                                                            (not (fx= oph 0))
+                                                            (not (fx= opw 0)))
+                                                      0
+                                                      ;; The scatter rule comes first, as in the C planner:
+                                                      ;; when it already selects the scatter, the whole filter
+                                                      ;; is never scanned for a non-finite weight.
+                                                      (if (col2im? (nth-i v 2) (nth-i v 3)
+                                                                   (nth-i v 5) (nth-i v 6) hout wout)
+                                                          1
+                                                          (if (flipped-sparse? (nth-i v 2) (nth-i v 3)
+                                                                               (nth-i v 5) (nth-i v 6)
+                                                                               (nth-i v 9) (nth-i v 10) hout wout)
+                                                            2
+                                                            0)))
+                                                    ;; Last field: 1 when this is a plain call, where the
+                                                    ;; C flipped kernel exists and the per-group non-finite
+                                                    ;; fallback applies; 0 for a wider form, which fuses.
+                                                    (if (or (fx= b 0)
+                                                            (not (fx= (nth-i v 7) 1))
+                                                            (not (fx= (nth-i v 8) 1))
+                                                            (not (fx= (nth-i v 11) 1))
+                                                            (not (fx= (nth-i v 12) 1))
+                                                            (not (fx= oph 0))
+                                                            (not (fx= opw 0)))
+                                                      0
+                                                      1)))
+                           (rt/ok-val (rt/tensorslot-handle out)))))))))))))
+
+  ;; ------------------------------------------------------------------
+  ;; Padding in constant, reflect, and replicate modes
+  ;; ------------------------------------------------------------------
+
+  ;; Parses a padding mode from the legacy flag values or a readable name.
+  (def- pad-mode ((args (list str)) (i i64)) -> i64
+    (let ((s (nth-s args i)))
+      (cond ((or (equal s "0") (equal s "constant")) 0)
+            ((or (equal s "1") (equal s "reflect")) 1)
+            ((or (equal s "2") (equal s "replicate")) 2)
+            (t -1))))
+
+  ;; Maps an output coordinate to an input one; -1 asks for the constant value.
+  (def- pad-pos ((pos i64) (n i64) (mode i64)) -> i64
+    (cond ((and (fx>= pos 0) (fx< pos n)) pos)
+          ((fx= mode 0) -1)
+          ((fx= mode 2) (if (fx< pos 0) 0 (fx- n 1)))
+          ((fx< pos 0) (fx- 0 pos))
+          (t (fx- (fx- (fx* 2 n) 2) pos))))
+
+  ;; True when padding along one axis is valid, empty axes included, as in
+  ;; the C planner. Constant padding needs no input at all, so an empty axis
+  ;; grows to its two pads; reflect cannot reach the far edge and replicate
+  ;; needs an edge, but both accept an empty axis they leave empty.
+  (def- pad-axis-ok? ((n i64) (lo i64) (hi i64) (mode i64)) -> bool
+    (and (fx>= n 0) (fx>= lo 0) (fx>= hi 0) (fx>= (add-ok (add-ok n lo) hi) 0)
+         (cond ((fx= mode 0) t)
+               ((fx= mode 1) (or (and (fx= lo 0) (fx= hi 0)) (and (fx< lo n) (fx< hi n))))
+               (t (or (fx> n 0) (and (fx= lo 0) (fx= hi 0)))))))
+
+  ;; Copies n bytes between two buffers, which is how padding moves an
+  ;; element of any dtype without reinterpreting it.
+  (def- pad-bytes! ((y i64) (yo i64) (x i64) (xo i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (ffi-write-u8 y (fx+ yo i) (ffi-read-u8 x (fx+ xo i)))
+             (pad-bytes! y yo x xo (fx+ i 1) n))))
+
+  ;; Copies one element byte for byte, so a 64-bit integer past 2^53, a
+  ;; NaN payload, and every f16 or bf16 pattern survive exactly.
+  (def- pad-copy! ((dt i64) (y i64) (yi i64) (x i64) (xi i64)) -> i64 !ffi
+    (let ((es (rt/dtype-size dt)))
+      (pad-bytes! y (fx* yi es) x (fx* xi es) 0 es)))
+
+  ;; Rounds a finite f64 once, ties to even, into a 16-bit float format
+  ;; with mbits of fraction, minimum exponent emin, and infinity encoding
+  ;; inf. The parser already refused NaN and both infinities.
+  (def- f64->half ((x f64) (mbits i64) (emin i64) (inf i64)) -> i64
+    (let* ((hi (u64->fx (u64-shr (f64->bits x) 32)))
+           (sign (fxshl (fxshr hi 31) 15))
+           (e (fx- (fxand (fxshr hi 20) 2047) 1023))
+           (ex (if (fx< e emin) emin e))
+           (scaled (f64* (fabs x) (pow2i (fx- mbits ex))))
+           (r (f64->int (f64- (f64+ scaled 4503599627370496.0) 4503599627370496.0)))
+           (bits (fx+ r (fxshl (fx- ex emin) mbits))))
+      (fxor sign (if (fx> bits inf) inf bits))))
+
+  ;; Truncates a finite constant toward zero into [lo, hi], given as both
+  ;; floats and integers so the wide ends do not round past themselves.
+  (def- saturate ((x f64) (flo f64) (fhi f64) (lo int) (hi int)) -> int
+    (cond ((not (f64< x fhi)) hi)
+          ((not (f64> x flo)) lo)
+          ((f64< x 9223372036854775808.0) (f64->int x))
+          (t (+ (f64->int (f64- x 9223372036854775808.0)) 9223372036854775808))))
+
+  ;; Writes the constant into one element of any dtype: floats round once,
+  ;; integers truncate and saturate, and a bool keeps only whether the
+  ;; constant was zero. The legacy zero constant is zero bytes in every
+  ;; dtype, which matches the memset the C kernel uses.
+  (def- pad-const! ((dt i64) (p i64) (i i64) (v f64)) -> i64 !ffi
+    (let ((o (fx* i (rt/dtype-size dt))))
+      (progn
+        (cond ((fx= dt (rt/DT-F32)) (ffi-write-f32 p o v))
+              ((fx= dt (rt/DT-F64)) (ffi-write-f64 p o v))
+              ((fx= dt (rt/DT-BF16)) (ffi-write-u16 p o (f64->half v 7 -126 32640)))
+              ((fx= dt (rt/DT-F16)) (ffi-write-u16 p o (f64->half v 10 -14 31744)))
+              ((fx= dt (rt/DT-I64))
+               (ffi-write-i64 p o (saturate v -9223372036854775808.0 9223372036854775808.0
+                                            -9223372036854775808 9223372036854775807)))
+              ((fx= dt (rt/DT-U64))
+               (ffi-write-u64 p o (saturate v 0.0 18446744073709551616.0 0 18446744073709551615)))
+              ((fx= dt (rt/DT-I32))
+               (ffi-write-i32 p o (saturate v -2147483648.0 2147483647.0 -2147483648 2147483647)))
+              ((fx= dt (rt/DT-U32))
+               (ffi-write-i32 p o (saturate v 0.0 4294967295.0 0 4294967295)))
+              ((fx= dt (rt/DT-U8)) (ffi-write-u8 p o (saturate v 0.0 255.0 0 255)))
+              (t (ffi-write-u8 p o (if (f64= v 0.0) 0 1))))
+        0)))
+
+  ;; Optional constant value at i, defaulting to zero when the call omits it.
+  (def- value-or-zero ((args (list str)) (i i64)) -> (pair sym any) !ffi
+    (if (fx< i (length args)) (float-at args i) (rt/ok-val 0.0)))
+
+  ;; Copies padded rows for the 1D form, one mapped coordinate at a time.
+  (def- pad1-all! ((dt i64) (x i64) (y i64) (outer i64) (n i64) (lo i64) (on i64)
+                   (mode i64) (value f64) (row i64) (o i64)) -> i64 !ffi
+    (cond ((fx>= row outer) 0)
+          ((fx>= o on) (pad1-all! dt x y outer n lo on mode value (fx+ row 1) 0))
+          (t (let ((pos (pad-pos (fx- o lo) n mode)))
+               (if (fx< pos 0)
+                 (pad-const! dt y (fx+ (fx* row on) o) value)
+                 (pad-copy! dt y (fx+ (fx* row on) o) x (fx+ (fx* row n) pos)))
+               (pad1-all! dt x y outer n lo on mode value row (fx+ o 1))))))
+
+  ;; Validates and runs CPU_PAD1D with an optional constant value.
+  (def- pad1d-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((nargs (length args)))
+      (if (not (or (fx= nargs 6) (fx= nargs 7)))
+        (parse-err "CPU_PAD_1D expects x outer n pad_l pad_r is_reflect")
+        (let* ((rx (ref-at st args 0))
+               (rv (ints-from args 1 4 "bad CPU_PAD_1D args"))
+               (rvalue (value-or-zero args 6))
+               (mode (pad-mode args 5)))
+          (cond ((err? rx) rx) ((err? rv) rv) ((err? rvalue) rvalue)
+                ((fx< mode 0) (parse-err "bad CPU_PAD_1D args"))
+                ((fx< (rt/dtype-size (dt-of (cdr rx))) 0) (dtype-err "CPU_PAD_1D dtype"))
+                (t
+                 (let* ((v (cdr rv)) (outer (nth-i v 0)) (n (nth-i v 1))
+                        (lo (nth-i v 2)) (hi (nth-i v 3))
+                        (on (add-ok (add-ok n lo) hi)))
+                   (if (not (and (fx>= outer 0) (pad-axis-ok? n lo hi mode)
+                                 (fx= (numel-of (cdr rx)) (prod (list outer n)))
+                                 (fx>= (prod (list outer on)) 0)))
+                     (arg-err "invalid CPU_PAD_1D geometry")
+                     (let ((ro (rt/rt-tensor-alloc! st (dt-of (cdr rx)) (list outer on) nil)))
+                       (if (err? ro)
+                         ro
+                         (let ((out (cdr ro)))
+                           ;; Everything has been validated, and an empty
+                           ;; output is finished: an outer size of 10^17
+                           ;; around an empty row must not become a loop
+                           ;; over rows that hold nothing, as in C, where
+                           ;; the pad returns on an out_el of zero.
+                           (if (fx= (numel-of out) 0)
+                             0
+                             (pad1-all! (dt-of (cdr rx)) (rt/tensorslot-host-ptr (cdr rx))
+                                      (rt/tensorslot-host-ptr out) outer n lo on mode
+                                      (cdr rvalue) 0 0))
+                           (rt/ok-val (rt/tensorslot-handle out)))))))))))))
+
+  ;; Copies padded planes; each axis maps independently, including the corners.
+  (def- pad2-all! ((dt i64) (x i64) (y i64) (outer i64) (h i64) (w i64)
+                   (pt i64) (pl i64) (oh i64) (ow i64) (mode i64) (value f64)
+                   (plane i64) (o i64)) -> i64 !ffi
+    (cond ((fx>= plane outer) 0)
+          ((fx>= o (fx* oh ow))
+           (pad2-all! dt x y outer h w pt pl oh ow mode value (fx+ plane 1) 0))
+          (t (let* ((sh (pad-pos (fx- (fx/ o ow) pt) h mode))
+                    (sw (pad-pos (fx- (fxmod o ow) pl) w mode)))
+               (if (or (fx< sh 0) (fx< sw 0))
+                 (pad-const! dt y (fx+ (fx* plane (fx* oh ow)) o) value)
+                 (pad-copy! dt y (fx+ (fx* plane (fx* oh ow)) o)
+                            x (fx+ (fx* (fx+ (fx* plane h) sh) w) sw)))
+               (pad2-all! dt x y outer h w pt pl oh ow mode value plane (fx+ o 1))))))
+
+  ;; Validates and runs CPU_PAD2D in its symmetric or four-sided form.
+  (def- pad2d-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((nargs (length args)))
+      (if (not (or (fx= nargs 7) (fx= nargs 8) (fx= nargs 9) (fx= nargs 10)))
+        (parse-err "CPU_PAD_2D expects x outer h w pad_h pad_w is_reflect")
+        (let* ((four (fx>= nargs 9))
+               (rx (ref-at st args 0))
+               (rv (ints-from args 1 (if four 7 5) "bad CPU_PAD_2D args"))
+               (rvalue (value-or-zero args (if four 9 7)))
+               (mode (pad-mode args (if four 8 6))))
+          (cond ((err? rx) rx) ((err? rv) rv) ((err? rvalue) rvalue)
+                ((fx< mode 0) (parse-err "bad CPU_PAD_2D args"))
+                ((fx< (rt/dtype-size (dt-of (cdr rx))) 0) (dtype-err "CPU_PAD_2D dtype"))
+                (t
+                 (let* ((v (cdr rv)) (outer (nth-i v 0)) (h (nth-i v 1)) (w (nth-i v 2))
+                        (pt (nth-i v 3)) (pb (if four (nth-i v 4) (nth-i v 3)))
+                        (pl (if four (nth-i v 5) (nth-i v 4)))
+                        (pr (if four (nth-i v 6) (nth-i v 4)))
+                        (oh (add-ok (add-ok h pt) pb)) (ow (add-ok (add-ok w pl) pr)))
+                   (if (not (and (fx>= outer 0) (pad-axis-ok? h pt pb mode)
+                                 (pad-axis-ok? w pl pr mode)
+                                 (fx= (numel-of (cdr rx)) (prod (list outer h w)))
+                                 (fx>= (prod (list outer oh ow)) 0)))
+                     (arg-err "invalid CPU_PAD_2D geometry")
+                     (let ((ro (rt/rt-tensor-alloc! st (dt-of (cdr rx)) (list outer oh ow) nil)))
+                       (if (err? ro)
+                         ro
+                         (let ((out (cdr ro)))
+                           ;; The same empty return as the 1D form, for an
+                           ;; outer size of 10^17 around an empty plane.
+                           (if (fx= (numel-of out) 0)
+                             0
+                             (pad2-all! (dt-of (cdr rx)) (rt/tensorslot-host-ptr (cdr rx))
+                                      (rt/tensorslot-host-ptr out) outer h w pt pl oh ow mode
+                                      (cdr rvalue) 0 0))
+                           (rt/ok-val (rt/tensorslot-handle out)))))))))))))
+
+  ;; ------------------------------------------------------------------
+  ;; Rotary embedding, interleaved or half-rotated
+  ;; ------------------------------------------------------------------
+
+  ;; Rotates the pairs in one row; the mode only changes where each pair lives.
+  (def- rope-row! ((r Rope) (row i64) (j i64)) -> i64 !ffi
+    (if (fx>= j (rope-half r))
+      0
+      (let* ((half (rope-half r))
+             (base (fx* row (fx* 2 half)))
+             (cbase (fx+ (fx* (fx/ row (rope-seq r)) (rope-stride r))
+                         (fx* (fxmod row (rope-seq r)) half)))
+             (ia (if (fx= (rope-mode r) 0) (fx* 2 j) j))
+             (ib (if (fx= (rope-mode r) 0) (fx+ (fx* 2 j) 1) (fx+ j half)))
+             (a (ld (rope-dt r) (rope-x r) (fx+ base ia)))
+             (b (ld (rope-dt r) (rope-x r) (fx+ base ib)))
+             (cv (ld (rope-dt r) (rope-cos r) (fx+ cbase j)))
+             (sv (ld (rope-dt r) (rope-sin r) (fx+ cbase j))))
+        ;; The C rotation multiplies first and adds second, with no
+        ;; contraction, so a f32 pair rounds each product before the sum.
+        ;; Fusing them, or keeping both in f64, would be a different float.
+        (st! (rope-dt r) (rope-y r) (fx+ base ia)
+             (round-dt (rope-dt r)
+                       (f64- (round-dt (rope-dt r) (f64* a cv))
+                             (round-dt (rope-dt r) (f64* b sv)))))
+        (st! (rope-dt r) (rope-y r) (fx+ base ib)
+             (round-dt (rope-dt r)
+                       (f64+ (round-dt (rope-dt r) (f64* a sv))
+                             (round-dt (rope-dt r) (f64* b cv)))))
+        (rope-row! r row (fx+ j 1)))))
+
+  ;; Walks every (outer, sequence) row of a rotary embedding.
+  (def- rope-all! ((r Rope) (row i64)) -> i64 !ffi
+    (if (fx>= row (fx* (rope-outer r) (rope-seq r)))
+      0
+      (progn (rope-row! r row 0) (rope-all! r (fx+ row 1)))))
+
+  ;; Parses the rotary layout name or flag, with interleaved as the legacy default.
+  (def- parse-rope-mode ((args (list str))) -> i64
+    (if (fx= (length args) 7)
+      0
+      (let ((s (nth-s args 7)))
+        (cond ((or (equal s "0") (equal s "interleaved")) 0)
+              ((or (equal s "1") (equal s "half") (equal s "neox") (equal s "half-rotated")) 1)
+              (t -1)))))
+
+  ;; Validates and runs CPU_ROPE for f32 and f64 in either pair layout.
+  (def- rope-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((nargs (length args)))
+      (if (not (or (fx= nargs 7) (fx= nargs 8)))
+        (parse-err "CPU_ROPE_INTERLEAVED expects x cos sin outer seq half_d cos_outer_stride [mode]")
+        (let* ((rx (ref-at st args 0)) (rc (ref-at st args 1)) (rs (ref-at st args 2))
+               (rv (ints-from args 3 4 "bad CPU_ROPE_INTERLEAVED args"))
+               (mode (parse-rope-mode args)))
+          (cond ((err? rx) rx) ((err? rc) rc) ((err? rs) rs) ((err? rv) rv)
+                ((fx< mode 0) (parse-err "bad CPU_ROPE_INTERLEAVED args"))
+                ((not (and (float-dt? (dt-of (cdr rx))) (fx= (dt-of (cdr rc)) (dt-of (cdr rx)))
+                           (fx= (dt-of (cdr rs)) (dt-of (cdr rx)))))
+                 (dtype-err "CPU_ROPE_INTERLEAVED requires matching f32/f64 slots"))
+                (t
+                 (let* ((v (cdr rv)) (outer (nth-i v 0)) (seq (nth-i v 1))
+                        (half (nth-i v 2)) (stride (nth-i v 3))
+                        (table (prod (list seq half))) (width (mul-ok 2 half))
+                        ;; The last entry a kernel reads, as a length. C
+                        ;; asks only that both tables reach it, so a caller
+                        ;; may hand over a longer table it also uses for a
+                        ;; longer sequence; an empty outer or sequence reads
+                        ;; nothing and needs nothing. Alien extension: C
+                        ;; requires the full table, so this longer-table
+                        ;; allowance is a wider contract than C accepts.
+                        (need (if (or (fx<= outer 0) (fx<= seq 0))
+                                0
+                                (add-ok (mul-ok (fx- outer 1) stride) table))))
+                   ;; Width and table are checked on their own: an empty outer
+                   ;; count makes the tensor products zero, which would mask
+                   ;; both an unrepresentable 2*half_d and a stride that is
+                   ;; only "big enough" against the -1 overflow sentinel.
+                   (if (not (and (fx>= outer 0) (fx>= seq 0) (fx> half 0) (fx> width 0)
+                                 (fx>= stride 0) (fx>= table 0) (fx>= need 0)
+                                 (or (fx= stride 0) (fx>= stride table))
+                                 (fx= (numel-of (cdr rx)) (prod (list outer seq width)))
+                                 (fx>= (numel-of (cdr rc)) need)
+                                 (fx>= (numel-of (cdr rs)) need)))
+                     (arg-err "invalid CPU_ROPE_INTERLEAVED geometry")
+                     (let ((ro (rt/rt-tensor-alloc! st (dt-of (cdr rx))
+                                                    (list outer seq width) nil)))
+                       (if (err? ro)
+                         ro
+                         (let ((out (cdr ro)))
+                           (rope-all! (make-rope outer seq half stride mode (dt-of (cdr rx))
+                                                 (rt/tensorslot-host-ptr (cdr rx))
+                                                 (rt/tensorslot-host-ptr (cdr rc))
+                                                 (rt/tensorslot-host-ptr (cdr rs))
+                                                 (rt/tensorslot-host-ptr out))
+                                      0)
+                           (rt/ok-val (rt/tensorslot-handle out)))))))))))))
+
+  ;; ------------------------------------------------------------------
+  ;; Scaled dot-product attention, with GQA head broadcast
+  ;; ------------------------------------------------------------------
+
+  ;; The f64 dot product, which C sums in row order.
+  (def- attn-dot-f64 ((a Attn) (qbase i64) (kbase i64) (i i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i (attn-d a))
+      acc
+      (attn-dot-f64 a qbase kbase (fx+ i 1)
+                    (f64+ acc (f64* (ld (attn-dt a) (attn-q a) (fx+ qbase i))
+                                    (ld (attn-dt a) (attn-k a) (fx+ kbase i)))))))
+
+  ;; One fused multiply-add of an attention dot lane, in f32.
+  (def- attn-dot-step ((a Attn) (qbase i64) (kbase i64) (i i64) (acc f64)) -> f64 !ffi
+    (f32-fma (ld (attn-dt a) (attn-q a) (fx+ qbase i))
+             (ld (attn-dt a) (attn-k a) (fx+ kbase i)) acc))
+
+  ;; The first of the C dot product's two f32 chains, for one of its 16
+  ;; lanes: this lane's element of every 32-wide step, then of every masked
+  ;; 16-wide tail step, which is where a tail of 17 to 31 puts its second
+  ;; half back into this chain rather than the other one.
+  (def- attn-dot-a0 ((a Attn) (qbase i64) (kbase i64) (lane i64) (j i64) (acc f64)) -> f64 !ffi
+    (cond ((fx<= (fx+ j 32) (attn-d a))
+           (attn-dot-a0 a qbase kbase lane (fx+ j 32)
+                        (attn-dot-step a qbase kbase (fx+ j lane) acc)))
+          ((fx< j (attn-d a))
+           (attn-dot-a0 a qbase kbase lane (fx+ j 16)
+                        (if (fx< (fx+ j lane) (attn-d a))
+                          (attn-dot-step a qbase kbase (fx+ j lane) acc)
+                          acc)))
+          (t acc)))
+
+  ;; The second chain, which only ever sees the back half of a 32-wide step.
+  (def- attn-dot-a1 ((a Attn) (qbase i64) (kbase i64) (lane i64) (j i64) (acc f64)) -> f64 !ffi
+    (if (fx<= (fx+ j 32) (attn-d a))
+      (attn-dot-a1 a qbase kbase lane (fx+ j 32)
+                   (attn-dot-step a qbase kbase (fx+ (fx+ j 16) lane) acc))
+      acc))
+
+  ;; One finished dot lane, its two chains added in f32 as C adds them.
+  (def- attn-dot-lane ((a Attn) (qbase i64) (kbase i64) (lane i64)) -> f64 !ffi
+    (round-dt (rt/DT-F32)
+              (f64+ (attn-dot-a0 a qbase kbase lane 0 0.0)
+                    (attn-dot-a1 a qbase kbase lane 0 0.0))))
+
+  ;; One level of the C horizontal sum: lane i plus the lane span above it.
+  (def- attn-dot-pair ((a Attn) (qbase i64) (kbase i64) (i i64) (span i64)) -> f64 !ffi
+    (if (fx= span 8)
+      (round-dt (rt/DT-F32) (f64+ (attn-dot-lane a qbase kbase i)
+                                  (attn-dot-lane a qbase kbase (fx+ i 8))))
+      (round-dt (rt/DT-F32) (f64+ (attn-dot-pair a qbase kbase i 8)
+                                  (attn-dot-pair a qbase kbase (fx+ i 4) 8)))))
+
+  ;; One fused chain in rising d, as C sums the packed 6x64 scores: the
+  ;; first product rounded once, then one fma per remaining lane.
+  (def- attn-dot-seq ((a Attn) (qbase i64) (kbase i64) (i i64) (acc f64))
+      -> f64 !ffi
+    (if (fx>= i (attn-d a))
+      acc
+      (attn-dot-seq a qbase kbase (fx+ i 1)
+                    (f32-fma (ld (attn-dt a) (attn-q a) (fx+ qbase i))
+                             (ld (attn-dt a) (attn-k a) (fx+ kbase i))
+                             acc))))
+
+  ;; Dot product of one query and key row in the storage dtype. The f32 arm
+  ;; keeps the C AVX-512 build's own reduction, two fused chains over 16
+  ;; lanes and then a fixed pairing tree, because the order is part of the
+  ;; answer once the accumulator is f32: a dot of 1e8, 1, and -1e8 is 0 here
+  ;; and 1 in f64, and one whose first product overflows f32 is NaN rather
+  ;; than the finite difference f64 would have found. When C takes the
+  ;; packed 6x64 path (Sk >= 64 with D <= 128 and Sk <= 4096, AVX-512
+  ;; present) each key is summed as one fused chain in rising d instead,
+  ;; so that order is kept there and only there.
+  (def- attn-dot ((a Attn) (qbase i64) (kbase i64)) -> f64 !ffi
+    (cond ((not (fx= (attn-dt a) (rt/DT-F32))) (attn-dot-f64 a qbase kbase 0 0.0))
+          ((and (fx>= (attn-sk a) 64) (fx<= (attn-d a) 128) (fx<= (attn-sk a) 4096))
+           (if (fx<= (attn-d a) 0)
+             0.0
+             (let ((first (round-dt (rt/DT-F32)
+                                   (f64* (ld (attn-dt a) (attn-q a) qbase)
+                                         (ld (attn-dt a) (attn-k a) kbase)))))
+               (attn-dot-seq a qbase kbase 1 first))))
+          (t (round-dt (rt/DT-F32)
+                (f64+ (round-dt (rt/DT-F32) (f64+ (attn-dot-pair a qbase kbase 0 4)
+                                                  (attn-dot-pair a qbase kbase 2 4)))
+                      (round-dt (rt/DT-F32) (f64+ (attn-dot-pair a qbase kbase 1 4)
+                                                  (attn-dot-pair a qbase kbase 3 4))))))))
+
+  ;; Number of keys a query can see; causal alignment is bottom-right.
+  (def- attn-nkeys ((a Attn) (i i64)) -> i64
+    (if (fx= (attn-causal a) 0)
+      (attn-sk a)
+      (let ((n (fx+ (fx+ i 1) (fx- (attn-sk a) (attn-sq a)))))
+        (cond ((fx< n 0) 0) ((fx> n (attn-sk a)) (attn-sk a)) (t n)))))
+
+  ;; Writes one row of biased scores and returns their max, or NaN if any score is.
+  (def- attn-scores! ((a Attn) (b i64) (h i64) (i i64) (jn i64) (j i64) (m f64)) -> f64 !ffi
+    (if (fx>= j jn)
+      m
+      (let* ((hk (fx/ h (fx/ (attn-hq a) (attn-hkv a))))
+             (qbase (fx* (fx+ (fx* (fx+ (fx* b (attn-hq a)) h) (attn-sq a)) i) (attn-d a)))
+             (kbase (fx* (fx+ (fx* (fx+ (fx* b (attn-hkv a)) hk) (attn-sk a)) j) (attn-d a)))
+             (bias (if (fx= (attn-bias a) 0)
+                     0.0
+                     (ld (attn-dt a) (attn-bias a)
+                         (fx+ (fx+ (fx+ (fx* b (attn-bias-b a)) (fx* h (attn-bias-h a)))
+                                   (fx* i (attn-bias-sq a)))
+                              (fx* j (attn-bias-sk a))))))
+             ;; C scales and then adds the bias, with no contraction,
+             ;; and a f32 score rounds at both of those places.
+             (score (add-dt (attn-dt a)
+                            (round-dt (attn-dt a) (f64* (attn-dot a qbase kbase) (attn-scale a)))
+                            bias)))
+        (ffi-write-f64 (attn-probs a) (fx* j 8) score)
+        (attn-scores! a b h i jn (fx+ j 1)
+                      (cond ((not (f64= score score)) score)
+                            ((f64> score m) score)
+                            (t m))))))
+
+  ;; Replaces scores with unnormalized exponentials and returns their f64
+  ;; sum, which is the one place the C f32 row widens. The probabilities
+  ;; themselves stay f32: the shifted score rounds, a shift past -104
+  ;; flushes to zero as the C exponential flushes it, and the exponential
+  ;; rounds again.
+  (def- attn-exp! ((a Attn) (jn i64) (j i64) (m f64) (sum f64)) -> f64 !ffi
+    (if (fx>= j jn)
+      sum
+      (let* ((d (round-dt (attn-dt a) (f64- (ffi-read-f64 (attn-probs a) (fx* j 8)) m)))
+             (p (if (and (fx= (attn-dt a) (rt/DT-F32)) (f64< d -104.0))
+                  0.0
+                  (round-dt (attn-dt a) (mp/exp d)))))
+        (ffi-write-f64 (attn-probs a) (fx* j 8) p)
+        (attn-exp! a jn (fx+ j 1) m (f64+ sum p)))))
+
+  ;; Scales the exponentials into probabilities in place, by the reciprocal
+  ;; the C kernel forms, rounded to the storage dtype before it multiplies
+  ;; anything. Normalizing before the weighted sum is what keeps
+  ;; large values finite: two 1e308 values overflow as a raw sum, but half
+  ;; of each does not.
+  (def- attn-normalize! ((a Attn) (jn i64) (j i64) (inv f64)) -> i64 !ffi
+    (if (fx>= j jn)
+      0
+      (progn (ffi-write-f64 (attn-probs a) (fx* j 8)
+                            (round-dt (attn-dt a) (f64* (ffi-read-f64 (attn-probs a) (fx* j 8)) inv)))
+             (attn-normalize! a jn (fx+ j 1) inv))))
+
+  ;; One value a query row can see, following the GQA head broadcast.
+  (def- attn-v-at ((a Attn) (b i64) (h i64) (j i64) (col i64)) -> f64 !ffi
+    (let ((hk (fx/ h (fx/ (attn-hq a) (attn-hkv a)))))
+      (ld (attn-dt a) (attn-v a)
+          (fx+ (fx* (fx+ (fx* (fx+ (fx* b (attn-hkv a)) hk) (attn-sk a)) j)
+                         (attn-dv a)) col))))
+
+  ;; Weighted sum for one output column over the normalized probabilities,
+  ;; accumulated in the storage dtype in ascending key order, which is the
+  ;; C axpy chain. No probability is skipped, even a zero one, because the
+  ;; C kernel multiplies it through and 0.0 * NaN or 0.0 * Inf has to stay
+  ;; visible.
+  (def- attn-column ((a Attn) (b i64) (h i64) (jn i64) (j i64) (col i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j jn)
+      acc
+      (attn-column a b h jn (fx+ j 1) col
+                   (mul-add (attn-dt a) acc (ffi-read-f64 (attn-probs a) (fx* j 8))
+                            (attn-v-at a b h j col)))))
+
+  ;; True when every visible value in one column is finite.
+  (def- attn-col-finite? ((a Attn) (b i64) (h i64) (jn i64) (j i64) (col i64)) -> bool !ffi
+    (or (fx>= j jn)
+        (and (finite? (attn-v-at a b h j col)) (attn-col-finite? a b h jn (fx+ j 1) col))))
+
+  ;; Smallest visible value in one column, which holds only finite values.
+  (def- attn-col-min ((a Attn) (b i64) (h i64) (jn i64) (j i64) (col i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j jn)
+      acc
+      (let ((v (attn-v-at a b h j col)))
+        (attn-col-min a b h jn (fx+ j 1) col (if (f64< v acc) v acc)))))
+
+  ;; Largest visible value in one column, which holds only finite values.
+  (def- attn-col-max ((a Attn) (b i64) (h i64) (jn i64) (j i64) (col i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j jn)
+      acc
+      (let ((v (attn-v-at a b h j col)))
+        (attn-col-max a b h jn (fx+ j 1) col (if (f64> v acc) v acc)))))
+
+  ;; Weighted sum of one column around a reference, sum_j p_j (v_j - ref).
+  (def- attn-col-shifted ((a Attn) (b i64) (h i64) (jn i64) (j i64) (col i64)
+                          (ref f64) (acc f64)) -> f64 !ffi
+    (if (fx>= j jn)
+      acc
+      (attn-col-shifted a b h jn (fx+ j 1) col ref
+                        (f64+ acc (f64* (ffi-read-f64 (attn-probs a) (fx* j 8))
+                                        (f64- (attn-v-at a b h j col) ref))))))
+
+  ;; The C rt_cfo_sdpa_fix_col slow path for a column whose fast sum left
+  ;; the finite range even though every visible value is finite, which can
+  ;; happen when the rounded probabilities sum just past 1. It recomputes
+  ;; the sum around ref = (vmin + vmax) / 2, where no difference overflows,
+  ;; then clamps into [vmin, vmax] because a convex combination cannot
+  ;; leave that range. A column holding a real NaN or Inf keeps the fast
+  ;; result, so finiteness comes first.
+  (def- attn-fix-col ((a Attn) (b i64) (h i64) (jn i64) (col i64) (fast f64)) -> f64 !ffi
+    (if (not (attn-col-finite? a b h jn 0 col))
+      fast
+      (let* ((vmin (attn-col-min a b h jn 0 col (bits->f64 9218868437227405312)))
+             (vmax (attn-col-max a b h jn 0 col (bits->f64 18442240474082181120)))
+             (ref (f64+ (f64* 0.5 vmin) (f64* 0.5 vmax)))
+             (r0 (f64+ ref (attn-col-shifted a b h jn 0 col ref 0.0)))
+             (r (if (f64= r0 r0) r0 ref)))
+        (cond ((f64< r vmin) vmin) ((f64> r vmax) vmax) (t r)))))
+
+  ;; Fills one output row with a constant, for masked-out and non-finite rows.
+  (def- attn-fill! ((a Attn) (base i64) (col i64) (value f64)) -> i64 !ffi
+    (if (fx>= col (attn-dv a))
+      0
+      (progn (st! (attn-dt a) (attn-y a) (fx+ base col) value)
+             (attn-fill! a base (fx+ col 1) value))))
+
+  ;; Writes one output row from the normalized row probabilities, repairing
+  ;; any column whose fast sum came out non-finite. The sum already carries
+  ;; the storage dtype's rounding, so a f32 column that overflowed is
+  ;; visibly infinite here, just as it is in the C accumulator.
+  (def- attn-out! ((a Attn) (b i64) (h i64) (base i64) (jn i64) (col i64)) -> i64 !ffi
+    (if (fx>= col (attn-dv a))
+      0
+      (let ((fast (attn-column a b h jn 0 col 0.0)))
+        (st! (attn-dt a) (attn-y a) (fx+ base col)
+             (if (finite? fast) fast (attn-fix-col a b h jn col fast)))
+        (attn-out! a b h base jn (fx+ col 1)))))
+
+  ;; Runs one query row, keeping the legacy rules for NaN and all-minus-infinity.
+  (def- attn-row! ((a Attn) (b i64) (h i64) (i i64)) -> i64 !ffi
+    (let* ((jn (attn-nkeys a i))
+           (base (fx* (fx+ (fx* (fx+ (fx* b (attn-hq a)) h) (attn-sq a)) i) (attn-dv a))))
+      (if (fx= jn 0)
+        (attn-fill! a base 0 0.0)
+        (let ((m (attn-scores! a b h i jn 0 (bits->f64 18442240474082181120))))
+          (cond ((not (f64= m m)) (attn-fill! a base 0 m))
+                ((f64= m (bits->f64 18442240474082181120)) (attn-fill! a base 0 0.0))
+                ((not (finite? m)) (attn-fill! a base 0 (bits->f64 9221120237041090560)))
+                (t (progn
+                     (attn-normalize! a jn 0 (round-dt (attn-dt a) (f64/ 1.0 (attn-exp! a jn 0 m 0.0))))
+                     (attn-out! a b h base jn 0))))))))
+
+  ;; Walks every batch, query head, and query row.
+  (def- attn-all! ((a Attn) (b i64) (h i64) (i i64)) -> i64 !ffi
+    (cond ((fx>= b (attn-b a)) 0)
+          ((fx>= h (attn-hq a)) (attn-all! a (fx+ b 1) 0 0))
+          ((fx>= i (attn-sq a)) (attn-all! a b (fx+ h 1) 0))
+          (t (progn (attn-row! a b h i) (attn-all! a b h (fx+ i 1))))))
+
+  ;; True when the shared attention geometry and scale can run at all. An
+  ;; empty key set runs, as in C, because every query row of an Sk = 0 call
+  ;; sees nothing and comes out zero. So does any finite scale, and the
+  ;; arithmetic then says what it does: a zero scale leaves the bias alone
+  ;; only while the dot products it multiplies are finite, since 0.0 times
+  ;; an infinity or a NaN is still NaN, and a negative scale does not simply
+  ;; reverse a row that carries a bias. A non-finite scale never reaches this
+  ;; check at all, because the parser refuses the token.
+  (def- attn-geometry-ok? ((b i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64) (dv i64)
+                           (causal i64) (scale f64)) -> bool
+    (and (fx>= b 0) (fx> hq 0) (fx> hkv 0) (fx= (fxmod hq hkv) 0)
+         (fx> sq 0) (fx>= sk 0) (fx> d 0) (fx> dv 0)
+         (or (fx= causal 0) (fx= causal 1)) (finite? scale)))
+
+  ;; Allocates the output, then row scratch, runs attention, and frees the
+  ;; scratch. An empty batch returns its empty output before any scratch
+  ;; exists, because Sk can be enormous when nothing will read it.
+  (def- run-attn ((st rt/RtState) (q any) (k any) (v any) (bias any)
+                  (g (list i64)) (scale f64) (strides (list i64))) -> (pair sym any) !ffi
+    (let* ((b (nth-i g 0)) (hq (nth-i g 1)) (sq (nth-i g 3)) (sk (nth-i g 4))
+           (dv (nth-i g 6)) (ro (rt/rt-tensor-alloc! st (dt-of q) (list b hq sq dv) nil)))
+      (cond ((err? ro) ro)
+            ((fx= b 0) (rt/ok-val (rt/tensorslot-handle (cdr ro))))
+            (t
+             (let ((rscratch (rt/rt-host-alloc! st (mul-ok sk 8))))
+               (if (err? rscratch)
+                 (progn (rt/rt-tensor-free! st (rt/tensorslot-handle (cdr ro))) rscratch)
+                 (let ((out (cdr ro)))
+                   (attn-all! (make-attn b hq (nth-i g 2) sq sk (nth-i g 5) dv (nth-i g 7)
+                                         ;; C narrows the scale to float for a
+                                         ;; f32 call, so a finite scale past
+                                         ;; the f32 range is an infinity there.
+                                         (round-dt (dt-of q) scale) (dt-of q)
+                                         (rt/tensorslot-host-ptr q) (rt/tensorslot-host-ptr k)
+                                         (rt/tensorslot-host-ptr v) (opt-ptr bias)
+                                         (rt/tensorslot-host-ptr out) (cdr rscratch)
+                                         (nth-i strides 0) (nth-i strides 1)
+                                         (nth-i strides 2) (nth-i strides 3))
+                              0 0 0)
+                   (rt/rt-host-free! st (cdr rscratch))
+                   (rt/ok-val (rt/tensorslot-handle out)))))))))
+
+  ;; True when q, k, and v have the sizes a (B Hq Hkv Sq Sk D Dv causal) call claims.
+  (def- attn-slots-ok? ((q any) (k any) (v any) (g (list i64))) -> bool
+    (and (fx= (numel-of q) (prod (list (nth-i g 0) (nth-i g 1) (nth-i g 3) (nth-i g 5))))
+         (fx= (numel-of k) (prod (list (nth-i g 0) (nth-i g 2) (nth-i g 4) (nth-i g 5))))
+         (fx= (numel-of v) (prod (list (nth-i g 0) (nth-i g 2) (nth-i g 4) (nth-i g 6))))
+         (fx>= (prod (list (nth-i g 0) (nth-i g 1) (nth-i g 3) (nth-i g 6))) 0)))
+
+  ;; Broadcast strides for a shape right-aligned against (B, Hq, Sq, Sk), or nil.
+  (def- bias-shape-strides ((shape (list i64)) (g (list i64))) -> any
+    (let* ((padded (cond ((fx<= (length shape) 0) (list 1 1 1 1))
+                         ((fx= (length shape) 1) (cons 1 (cons 1 (cons 1 shape))))
+                         ((fx= (length shape) 2) (cons 1 (cons 1 shape)))
+                         ((fx= (length shape) 3) (cons 1 shape))
+                         ((fx= (length shape) 4) shape)
+                         (t (list -1 -1 -1 -1))))
+           (target (list (nth-i g 0) (nth-i g 1) (nth-i g 3) (nth-i g 4)))
+           (fits (and (or (fx= (nth-i padded 0) 1) (fx= (nth-i padded 0) (nth-i target 0)))
+                      (or (fx= (nth-i padded 1) 1) (fx= (nth-i padded 1) (nth-i target 1)))
+                      (or (fx= (nth-i padded 2) 1) (fx= (nth-i padded 2) (nth-i target 2)))
+                      (or (fx= (nth-i padded 3) 1) (fx= (nth-i padded 3) (nth-i target 3))))))
+      (if (not fits)
+        nil
+        (list (if (fx= (nth-i padded 0) 1) 0 (prod (list (nth-i padded 1) (nth-i padded 2) (nth-i padded 3))))
+              (if (fx= (nth-i padded 1) 1) 0 (prod (list (nth-i padded 2) (nth-i padded 3))))
+              (if (fx= (nth-i padded 2) 1) 0 (nth-i padded 3))
+              (if (fx= (nth-i padded 3) 1) 0 1)))))
+
+  ;; Bias strides from the slot shape, with flat (Sq, Sk) style sizes as a
+  ;; fallback for a 1-D bias only. A bias that carries a real shape has
+  ;; already said what its axes mean, so a (5, 3) bias must not pass as
+  ;; (3, 5) just because the element counts agree.
+  (def- bias-strides ((bias any) (g (list i64))) -> any
+    (if (null bias)
+      (list 0 0 0 0)
+      (let* ((from-shape (bias-shape-strides (rt/tensorslot-shape bias) g))
+             (n (numel-of bias)) (b (nth-i g 0)) (hq (nth-i g 1))
+             (sq (nth-i g 3)) (sk (nth-i g 4)))
+        (cond ((not (null from-shape)) from-shape)
+              ((not (fx= (length (rt/tensorslot-shape bias)) 1)) nil)
+              ;; mul-ok, not fx*: an empty batch makes n and every product
+              ;; containing it zero, however large Sq and Sk are.
+              ((fx= n (prod (list b hq sq sk))) (list (prod (list hq sq sk)) (mul-ok sq sk) sk 1))
+              ((fx= n (prod (list b sq sk))) (list (mul-ok sq sk) 0 sk 1))
+              ((fx= n (prod (list sq sk))) (list 0 0 sk 1))
+              ((fx= n sk) (list 0 0 0 1))
+              ((fx= n 1) (list 0 0 0 0))
+              (t nil)))))
+
+  ;; True when no stride is the -1 overflow sentinel (or otherwise negative):
+  ;; broadcast strides come from checked products, but a sentinel must refuse
+  ;; the call rather than walk backward through the bias tensor.
+  (def- strides-ok? ((s (list i64))) -> bool
+    (and (fx>= (nth-i s 0) 0) (fx>= (nth-i s 1) 0)
+         (fx>= (nth-i s 2) 0) (fx>= (nth-i s 3) 0)))
+
+  ;; Runs the plain SDPA form and the wider GQA form with an optional bias.
+  (def- sdpa-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((nargs (length args)))
+      (if (not (or (fx= nargs 9) (fx= nargs 13)))
+        (parse-err "CPU_SDPA expects q k v BH Sq Sk D causal scale, or q k v bias_opt B Hq Hkv Sq Sk D Dv causal scale")
+        (let* ((wide (fx= nargs 13))
+               (rq (ref-at st args 0)) (rk (ref-at st args 1)) (rv (ref-at st args 2))
+               (rb (if wide (opt-ref-at st args 3) (rt/ok-val nil)))
+               (rints (ints-from args (if wide 4 3) (if wide 8 5) "bad CPU_SDPA args"))
+               (rscale (float-at args (fx- nargs 1))))
+          (cond ((err? rq) rq) ((err? rk) rk) ((err? rv) rv) ((err? rb) rb)
+                ((err? rints) rints) ((err? rscale) rscale)
+                ((not (and (float-dt? (dt-of (cdr rq))) (fx= (dt-of (cdr rk)) (dt-of (cdr rq)))
+                           (fx= (dt-of (cdr rv)) (dt-of (cdr rq)))
+                           (opt-dt-ok? (cdr rb) (dt-of (cdr rq)))))
+                 (dtype-err "CPU_SDPA requires matching f32/f64 slots"))
+                (t
+                 (let* ((raw (cdr rints))
+                        (g (if wide
+                             raw
+                             (list (nth-i raw 0) 1 1 (nth-i raw 1) (nth-i raw 2)
+                                   (nth-i raw 3) (nth-i raw 3) (nth-i raw 4))))
+                        (strides (bias-strides (cdr rb) g)))
+                   (if (not (and (attn-geometry-ok? (nth-i g 0) (nth-i g 1) (nth-i g 2)
+                                                    (nth-i g 3) (nth-i g 4) (nth-i g 5)
+                                                    (nth-i g 6) (nth-i g 7) (cdr rscale))
+                                 (attn-slots-ok? (cdr rq) (cdr rk) (cdr rv) g)
+                                 (not (null strides)) (strides-ok? strides)))
+                     (arg-err "invalid CPU_SDPA geometry")
+                     (run-attn st (cdr rq) (cdr rk) (cdr rv) (cdr rb) g (cdr rscale) strides)))))))))
+
+  ;; True when legacy bias strides stay inside the bias tensor and never go backward.
+  (def- bias-strides-ok? ((bias any) (bh i64) (sq i64) (sk i64) (s (list i64))) -> bool
+    (let ((top (add-ok (add-ok (mul-ok (if (fx> bh 0) (fx- bh 1) 0) (nth-i s 0))
+                               (mul-ok (if (fx> sq 0) (fx- sq 1) 0) (nth-i s 2)))
+                       (mul-ok (if (fx> sk 0) (fx- sk 1) 0) (nth-i s 3)))))
+      ;; The top index must at least be representable for an empty batch or
+      ;; an empty key set too, but neither one reads the bias, so neither
+      ;; needs the bias to be that long.
+      (and (fx>= (nth-i s 0) 0) (fx>= (nth-i s 2) 0) (fx>= (nth-i s 3) 0) (fx>= top 0)
+           (or (fx= bh 0) (fx= sk 0) (fx< top (numel-of bias))))))
+
+  ;; Runs the exact legacy biased SDPA form, whose bias strides come from the planner.
+  (def- sdpa-bias-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 13))
+      (parse-err "CPU_SDPA_BIAS_FWD expects q k v bias BH Sq Sk D causal scale b_bh_st b_sq_st b_sk_st")
+      (let* ((rq (ref-at st args 0)) (rk (ref-at st args 1))
+             (rv (ref-at st args 2)) (rb (ref-at st args 3))
+             (rints (ints-from args 4 5 "bad CPU_SDPA_BIAS_FWD args"))
+             (rstrides (ints-from args 10 3 "bad CPU_SDPA_BIAS_FWD args"))
+             (rscale (float-at args 9)))
+        (cond ((err? rq) rq) ((err? rk) rk) ((err? rv) rv) ((err? rb) rb)
+              ((err? rints) rints) ((err? rstrides) rstrides) ((err? rscale) rscale)
+              ((not (and (float-dt? (dt-of (cdr rq))) (fx= (dt-of (cdr rk)) (dt-of (cdr rq)))
+                         (fx= (dt-of (cdr rv)) (dt-of (cdr rq)))
+                         (fx= (dt-of (cdr rb)) (dt-of (cdr rq)))))
+               (dtype-err "CPU_SDPA_BIAS_FWD requires matching f32/f64 slots"))
+              (t
+               (let* ((raw (cdr rints)) (bs (cdr rstrides))
+                      (g (list (nth-i raw 0) 1 1 (nth-i raw 1) (nth-i raw 2)
+                               (nth-i raw 3) (nth-i raw 3) (nth-i raw 4)))
+                      (strides (list (nth-i bs 0) 0 (nth-i bs 1) (nth-i bs 2))))
+                 (if (not (and (attn-geometry-ok? (nth-i g 0) 1 1 (nth-i g 3) (nth-i g 4)
+                                                  (nth-i g 5) (nth-i g 6) (nth-i g 7) (cdr rscale))
+                               (attn-slots-ok? (cdr rq) (cdr rk) (cdr rv) g)
+                               (bias-strides-ok? (cdr rb) (nth-i g 0) (nth-i g 3) (nth-i g 4) strides)))
+                   (arg-err "invalid CPU_SDPA_BIAS_FWD geometry")
+                   (run-attn st (cdr rq) (cdr rk) (cdr rv) (cdr rb) g (cdr rscale) strides))))))))
+
+  ;; ------------------------------------------------------------------
+  ;; FFT: iterative radix-2, with Bluestein for every other size
+  ;; ------------------------------------------------------------------
+
+  ;; Reads one f64 from an FFT buffer.
+  (def- fd ((p int) (i i64)) -> f64 !ffi (ffi-read-f64 p (fx* i 8)))
+
+  ;; Writes one f64 into an FFT buffer.
+  (def- fd! ((p int) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f64 p (fx* i 8) v) 0))
+
+  ;; True for positive powers of two.
+  (def- pow2? ((n i64)) -> bool (and (fx> n 0) (fx= (fxand n (fx- n 1)) 0)))
+
+  ;; Logarithm base two of a power of two.
+  (def- log2-loop ((n i64) (acc i64)) -> i64
+    (if (fx<= n 1) acc (log2-loop (fxshr n 1) (fx+ acc 1))))
+
+  ;; Reverses the low bits of i, which is where radix-2 wants each input.
+  (def- rev-bits ((i i64) (bits i64) (acc i64)) -> i64
+    (if (fx<= bits 0)
+      acc
+      (rev-bits (fxshr i 1) (fx- bits 1) (fx+ (fxshl acc 1) (fxand i 1)))))
+
+  ;; Permutes a complex buffer into bit-reversed order, swapping each pair once.
+  (def- fft-reverse! ((re int) (im int) (n i64) (bits i64) (i i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((j (rev-bits i bits 0)))
+        (if (fx> j i)
+          (let* ((a (fd re i)) (b (fd im i)))
+            (fd! re i (fd re j)) (fd! im i (fd im j)) (fd! re j a) (fd! im j b) 0)
+          0)
+        (fft-reverse! re im n bits (fx+ i 1)))))
+
+  ;; Applies one twiddle factor to the butterflies in every block of a stage.
+  (def- fft-blocks! ((re int) (im int) (n i64) (span i64) (k i64)
+                     (wr f64) (wi f64) (base i64)) -> i64 !ffi
+    (if (fx>= base n)
+      0
+      (let* ((i (fx+ base k)) (j (fx+ i (fxshr span 1)))
+             (ar (fd re i)) (ai (fd im i)) (br (fd re j)) (bi (fd im j))
+             (cr (f64- (f64* br wr) (f64* bi wi)))
+             (ci (f64+ (f64* br wi) (f64* bi wr))))
+        (fd! re i (f64+ ar cr)) (fd! im i (f64+ ai ci))
+        (fd! re j (f64- ar cr)) (fd! im j (f64- ai ci))
+        (fft-blocks! re im n span k wr wi (fx+ base span)))))
+
+  ;; Computes each twiddle of a stage once, directly from its angle for accuracy.
+  (def- fft-stage! ((re int) (im int) (n i64) (span i64) (sign f64) (k i64)) -> i64 !ffi
+    (if (fx>= k (fxshr span 1))
+      (if (fx>= span n) 0 (fft-stage! re im n (fxshl span 1) sign 0))
+      (let ((angle (f64* sign (f64/ (f64* 6.283185307179586 (f64 k)) (f64 span)))))
+        (fft-blocks! re im n span k (mp/cos angle) (mp/sin angle) 0)
+        (fft-stage! re im n span sign (fx+ k 1)))))
+
+  ;; Unscaled radix-2 FFT in place; sign is -1 forward and +1 inverse.
+  (def- fft2! ((re int) (im int) (n i64) (sign f64)) -> i64 !ffi
+    (progn
+      (fft-reverse! re im n (log2-loop n 0) 0)
+      (if (fx> n 1) (fft-stage! re im n 2 sign 0) 0)))
+
+  ;; Smallest power of two that holds a linear convolution of length need.
+  (def- next-pow2 ((need i64) (m i64)) -> i64
+    (if (fx>= m need) m (next-pow2 need (fxshl m 1))))
+
+  ;; Zeroes count f64 values of shared FFT work before a frame reuses it.
+  (def- zero! ((p int) (i i64) (count i64)) -> i64 !ffi
+    (if (fx>= i count) 0 (progn (fd! p i 0.0) (zero! p (fx+ i 1) count))))
+
+  ;; Bluestein chirp angle with the square reduced modulo 2n, keeping it small.
+  (def- chirp-angle ((i i64) (n i64) (sign f64)) -> f64
+    (f64* sign (f64/ (f64* 3.141592653589793 (f64 (fxmod (fx* i i) (fx* 2 n)))) (f64 n))))
+
+  ;; Fills the chirped input sequence of a Bluestein convolution.
+  (def- bluestein-in! ((re int) (im int) (are int) (aim int) (n i64) (sign f64) (i i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let* ((angle (chirp-angle i n sign)) (cr (mp/cos angle)) (ci (mp/sin angle))
+             (xr (fd re i)) (xi (fd im i)))
+        (fd! are i (f64- (f64* xr cr) (f64* xi ci)))
+        (fd! aim i (f64+ (f64* xr ci) (f64* xi cr)))
+        (bluestein-in! re im are aim n sign (fx+ i 1)))))
+
+  ;; Fills the symmetric chirp kernel, mirrored so circular convolution works.
+  (def- bluestein-kernel! ((bre int) (bim int) (n i64) (m i64) (sign f64) (i i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let* ((angle (chirp-angle i n (f64- 0.0 sign)))
+             (cr (mp/cos angle)) (ci (mp/sin angle)))
+        (fd! bre i cr) (fd! bim i ci)
+        (if (fx> i 0)
+          (progn (fd! bre (fx- m i) cr) (fd! bim (fx- m i) ci) 0)
+          0)
+        (bluestein-kernel! bre bim n m sign (fx+ i 1)))))
+
+  ;; Pointwise complex product after the two forward transforms.
+  (def- complex-mul! ((are int) (aim int) (bre int) (bim int) (m i64) (i i64)) -> i64 !ffi
+    (if (fx>= i m)
+      0
+      (let* ((ar (fd are i)) (ai (fd aim i)) (br (fd bre i)) (bi (fd bim i)))
+        (fd! are i (f64- (f64* ar br) (f64* ai bi)))
+        (fd! aim i (f64+ (f64* ar bi) (f64* ai br)))
+        (complex-mul! are aim bre bim m (fx+ i 1)))))
+
+  ;; Applies the output chirp and the convolution scale to the first n values.
+  (def- bluestein-out! ((re int) (im int) (are int) (aim int) (n i64) (m i64)
+                        (sign f64) (i i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let* ((angle (chirp-angle i n sign)) (cr (mp/cos angle)) (ci (mp/sin angle))
+             (xr (f64/ (fd are i) (f64 m))) (xi (f64/ (fd aim i) (f64 m))))
+        (fd! re i (f64- (f64* xr cr) (f64* xi ci)))
+        (fd! im i (f64+ (f64* xr ci) (f64* xi cr)))
+        (bluestein-out! re im are aim n m sign (fx+ i 1)))))
+
+  ;; Unscaled FFT of arbitrary size n through a power-of-two convolution.
+  (def- fft-bluestein! ((re int) (im int) (n i64) (m i64) (work int) (sign f64)) -> i64 !ffi
+    (let* ((are work) (aim (+ work (fx* m 8)))
+           (bre (+ work (fx* m 16))) (bim (+ work (fx* m 24))))
+      (zero! work 0 (fx* 4 m))
+      (bluestein-in! re im are aim n sign 0)
+      (bluestein-kernel! bre bim n m sign 0)
+      (fft2! are aim m -1.0)
+      (fft2! bre bim m -1.0)
+      (complex-mul! are aim bre bim m 0)
+      (fft2! are aim m 1.0)
+      (bluestein-out! re im are aim n m sign 0)))
+
+  ;; ------------------------------------------------------------------
+  ;; Inverse STFT in f64
+  ;; ------------------------------------------------------------------
+
+  ;; Largest window magnitude, or -1 when the window holds a non-finite
+  ;; value. The handler asks this before it looks at the spectrum, as C
+  ;; scans the window first, so a call that carries both faults reports the
+  ;; window.
+  (def- window-peak ((win int) (n i64) (i i64) (peak f64)) -> f64 !ffi
+    (if (fx>= i n)
+      peak
+      (let ((w (fd win i)))
+        (if (finite? w)
+          (window-peak win n (fx+ i 1) (if (f64> (fabs w) peak) (fabs w) peak))
+          -1.0))))
+
+  ;; Smallest nonzero window magnitude, the ratio partner of window-peak in
+  ;; C's extended-path test (wmax / wmin > 1e100). Zero state means absent.
+  (def- window-min ((win int) (n i64) (i i64) (mn f64)) -> f64 !ffi
+    (if (fx>= i n)
+      mn
+      (let ((w (fabs (fd win i))))
+        (window-min win n (fx+ i 1)
+                    (cond ((f64= w 0.0) mn)
+                          ((f64= mn 0.0) w)
+                          ((f64< w mn) w)
+                          (t mn))))))
+
+  ;; Copies n f64 values from scratch to a fresh tensor, byte for byte.
+  (def- copy-f64! ((dst int) (src int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (fd! dst i (fd src i)) (copy-f64! dst src (fx+ i 1) n))))
+
+  ;; True when every spectrum value is finite, DC and Nyquist included.
+  (def- spectrum-ok? ((re int) (im int) (n i64) (i i64)) -> bool !ffi
+    (or (fx>= i n)
+        (and (finite? (fd re i)) (finite? (fd im i)) (spectrum-ok? re im n (fx+ i 1)))))
+
+  ;; Window value at frame position i, raw and centered in n_fft. Nothing
+  ;; scales the whole window by its peak any more, because that one shared
+  ;; scale is what erased a tap of 1 beside a tap of 1e308.
+  (def- istft-window ((c Istft) (i i64)) -> f64 !ffi
+    (let ((j (fx- i (istft-win-pad c))))
+      (if (or (fx< j 0) (fx>= j (istft-win-n c))) 0.0 (fd (istft-win c) j))))
+
+  ;; Scales a mantissa down by 2^diff, where diff is never positive. A term
+  ;; more than 1074 binary orders under the one it joins cannot change an
+  ;; f64 sum, so it becomes zero rather than an unrepresentable factor.
+  (def- scale-down ((x f64) (diff i64)) -> f64
+    (if (fx< diff -1074) 0.0 (f64* x (pow2i diff))))
+
+  ;; Applies 2^e in representable steps. Only the true result decides
+  ;; whether this overflows, because no intermediate is wider than the
+  ;; steps the exponent still owes.
+  (def- apply-exp ((x f64) (e i64)) -> f64
+    (cond ((f64= x 0.0) 0.0)
+          ((fx> e 512) (apply-exp (f64* x (pow2i 512)) (fx- e 512)))
+          ((fx< e -512) (apply-exp (f64* x (pow2i -512)) (fx+ e 512)))
+          (t (f64* x (pow2i e)))))
+
+  ;; First frame that can reach a raw position, held inside the frame list.
+  (def- istft-cover-lo ((c Istft) (pos i64)) -> i64
+    (clamp-i (ceil-div (fx+ (fx- pos (istft-n c)) 1) (istft-hop c)) 0 (fx- (istft-frames c) 1)))
+
+  ;; Last frame that can reach a raw position, on the same terms.
+  (def- istft-cover-hi ((c Istft) (pos i64)) -> i64
+    (clamp-i (fx/ pos (istft-hop c)) 0 (fx- (istft-frames c) 1)))
+
+  ;; Largest window magnitude covering one raw position. That tap, and not
+  ;; the window as a whole, sets the sample's energy scale in C, whose peak
+  ;; tables answer exactly this question.
+  (def- istft-cover-peak ((c Istft) (pos i64) (f i64) (last i64) (peak f64)) -> f64 !ffi
+    (if (fx> f last)
+      peak
+      (let ((w (fabs (istft-window c (fx- pos (fx* f (istft-hop c)))))))
+        (istft-cover-peak c pos (fx+ f 1) last (if (f64> w peak) w peak)))))
+
+  ;; Squared unit tap at one window index, for the ordered energy sums.
+  (def- istft-unit-e ((c Istft) (tap i64)) -> f64 !ffi
+    (let ((u (f64/ (istft-window c tap) (istft-wmax c))))
+      (f64* u u)))
+
+  ;; Squared covering tap scaled by the sample exponent, through its mantissa.
+  (def- istft-energy-e ((c Istft) (tap i64) (ew i64)) -> f64 !ffi
+    (let ((w (istft-window c tap)))
+      (if (f64= w 0.0)
+        0.0
+        (let ((v (scale-down (f64-mant w) (fx- (f64-exp w) ew))))
+          (f64* v v)))))
+
+  ;; Ascending unit-tap sum, the C prefix order from lo to hi.
+  (def- istft-sum-asc-unit ((c Istft) (lo i64) (hi i64) (hop i64) (acc f64)) -> f64 !ffi
+    (if (fx> lo hi)
+      acc
+      (istft-sum-asc-unit c (fx+ lo hop) hi hop
+                          (f64+ acc (istft-unit-e c lo)))))
+
+  ;; Descending unit-tap sum, the C suffix order from hi to lo.
+  (def- istft-sum-desc-unit ((c Istft) (hi i64) (lo i64) (hop i64) (acc f64)) -> f64 !ffi
+    (if (fx< hi lo)
+      acc
+      (istft-sum-desc-unit c (fx- hi hop) lo hop
+                           (f64+ acc (istft-unit-e c hi)))))
+
+  ;; Ascending scaled-tap sum, the C prefix order from lo to hi.
+  (def- istft-sum-asc-energy ((c Istft) (lo i64) (hi i64) (hop i64) (ew i64) (acc f64)) -> f64 !ffi
+    (if (fx> lo hi)
+      acc
+      (istft-sum-asc-energy c (fx+ lo hop) hi hop ew
+                            (f64+ acc (istft-energy-e c lo ew)))))
+
+  ;; Descending scaled-tap sum, the C suffix order from hi to lo.
+  (def- istft-sum-desc-energy ((c Istft) (hi i64) (lo i64) (hop i64) (ew i64) (acc f64)) -> f64 !ffi
+    (if (fx< hi lo)
+      acc
+      (istft-sum-desc-energy c (fx- hi hop) lo hop ew
+                             (f64+ acc (istft-energy-e c hi ew)))))
+
+  ;; Sum of squared covering taps, each one first scaled by 2^-ew through
+  ;; its own mantissa. The largest tap lands in [1, 2), so its square is at
+  ;; least 1 and no sum here can overflow or lose the tap that matters: a
+  ;; sample covered by 1e308 and by 1 keeps an energy near 1 at exponent
+  ;; 1023, while its neighbor covered only by 1 keeps an energy of 1 at
+  ;; exponent 0. Squaring raw taps would overflow the first sample and
+  ;; squaring peak-scaled taps would underflow the second one to zero. Taps
+  ;; add in C's prefix, suffix, periodic order, so the rounding matches.
+  (def- istft-energy-sum ((c Istft) (pos i64) (ew i64)) -> f64 !ffi
+    (let* ((fl (istft-cover-lo c pos)) (fh (istft-cover-hi c pos))
+           (lo (fx- pos (fx* fh (istft-hop c))))
+           (hi (fx- pos (fx* fl (istft-hop c))))
+           (hop (istft-hop c)) (n (istft-n c)) (nf (istft-frames c)))
+      (cond ((fx< lo hop) (istft-sum-asc-energy c lo hi hop ew 0.0))
+            ((fx>= hi (fx- n hop)) (istft-sum-desc-energy c hi lo hop ew 0.0))
+            (t (let* ((r (fxmod (fx/ lo hop) nf)))
+                 (if (fx= r 0)
+                   (istft-sum-asc-energy c lo hi hop ew 0.0)
+                   (let ((b (fx+ lo (fx* (fx- nf r) hop))))
+                     (if (fx> b hi)
+                       (istft-sum-asc-energy c lo hi hop ew 0.0)
+                       (f64+ (istft-sum-desc-energy c (fx- b hop) lo hop ew 0.0)
+                             (istft-sum-asc-energy c b hi hop ew 0.0))))))))))
+
+  ;; Sum of squared unit-window taps (w / wmax)^2 over the frames covering
+  ;; one position, as the C energy tables form them from the window scaled
+  ;; to peak 1. The C NOLA check multiplies the root of this sum by wmax,
+  ;; so its rounding is a division, a square, a root, and a multiply. A
+  ;; periodic interior position reads the suffix table alone, highest tap
+  ;; down, while the edges and a periodic edge read the prefix, suffix, and
+  ;; split periodic tables in C order, so the rounding matches.
+  (def- istft-unit-sum ((c Istft) (pos i64)) -> f64 !ffi
+    (let* ((fl (istft-cover-lo c pos)) (fh (istft-cover-hi c pos))
+           (lo (fx- pos (fx* fh (istft-hop c))))
+           (hi (fx- pos (fx* fl (istft-hop c))))
+           (hop (istft-hop c)) (n (istft-n c)) (nf (istft-frames c)))
+      (cond ((and (fx>= pos (istft-int-lo c)) (fx< pos (istft-int-hi c)))
+             (istft-sum-desc-unit c hi lo hop 0.0))
+            ((fx< lo hop) (istft-sum-asc-unit c lo hi hop 0.0))
+            ((fx>= hi (fx- n hop)) (istft-sum-desc-unit c hi lo hop 0.0))
+            (t (let* ((r (fxmod (fx/ lo hop) nf)))
+                 (if (fx= r 0)
+                   (istft-sum-asc-unit c lo hi hop 0.0)
+                   (let ((b (fx+ lo (fx* (fx- nf r) hop))))
+                     (if (fx> b hi)
+                       (istft-sum-asc-unit c lo hi hop 0.0)
+                       (f64+ (istft-sum-desc-unit c (fx- b hop) lo hop 0.0)
+                             (istft-sum-asc-unit c b hi hop 0.0))))))))))
+
+  ;; True when one position has enough window energy, by C's absolute check
+  ;; on the true envelope rather than on a scaled copy of it. The periodic
+  ;; interior [int-lo, int-hi) uses the same strict test as C's wrap=1 span
+  ;; and never the endpoint allowance; only the left and right edges carry
+  ;; it, except on the extended pass, where C allows a zero endpoint at
+  ;; either end of the whole span. An extreme window keeps the per-sample
+  ;; scale test, as C's extended pass does, so a tap of 1 beside 1e308 is
+  ;; still true energy.
+  (def- istft-nola-ok? ((c Istft) (pos i64) (env f64) (ew i64) (unit f64)) -> bool
+    (let ((mag (if (istft-extreme c)
+                 (apply-exp (f64sqrt env) ew)
+                 (f64* (f64sqrt unit) (istft-wmax c)))))
+      (or
+        (and (or (istft-extreme c) (f64> unit 0.0)) (f64> env 0.0) (f64> mag 3.1622776601683795e-6))
+        (and (fx= (istft-center c) 0)
+          (f64= env 0.0)
+          (or (istft-extreme c)
+            (fx< pos (istft-int-lo c))
+            (fx>= pos (istft-int-hi c)))
+          (or (fx= pos 0) (fx= pos (fx- (istft-raw c) 1)))))))
+
+  ;; Fills the energy and its exponent for every output sample, stopping at
+  ;; the first position the windows do not cover well enough. This runs
+  ;; before the spectrum is checked, as the C setup does, and its cost is
+  ;; the overlap-add's own cost: each sample visits the frames covering it.
+  (def- istft-energy! ((c Istft) (i i64)) -> i64 !ffi
+    (if (fx>= i (istft-eff c))
+      0
+      (let* ((pos (fx+ (istft-trim c) i))
+             (lo (istft-cover-lo c pos)) (hi (istft-cover-hi c pos))
+             (peak (istft-cover-peak c pos lo hi 0.0))
+             (ew (if (f64= peak 0.0) 0 (f64-exp peak)))
+             (env (if (f64= peak 0.0) 0.0 (istft-energy-sum c pos ew)))
+             (unit (istft-unit-sum c pos)))
+        (if (not (istft-nola-ok? c pos env ew unit))
+          1
+          (progn (fd! (istft-env c) i env)
+                 (ffi-write-i64 (istft-exps c) (fx* i 8) ew)
+                 (istft-energy! c (fx+ i 1)))))))
+
+  ;; Folds one bin magnitude into a frame scan of (largest . smallest
+  ;; nonzero), where a zero smallest means nothing nonzero has been seen.
+  (def- istft-scan-one ((v f64) (scan (pair f64 f64))) -> (pair f64 f64)
+    (let ((a (fabs v)))
+      (cons (if (f64> a (car scan)) a (car scan))
+            (if (and (f64> a 0.0) (or (f64= (cdr scan) 0.0) (f64< a (cdr scan))))
+              a
+              (cdr scan)))))
+
+  ;; Largest and smallest nonzero bin magnitudes in one frame. Their spread
+  ;; decides whether one transform can hold the frame, the way the C frame
+  ;; scan decides it.
+  (def- istft-frame-scan ((c Istft) (frame i64) (k i64) (scan (pair f64 f64)))
+      -> (pair f64 f64) !ffi
+    (if (fx>= k (istft-bins c))
+      scan
+      (let ((i (fx+ (fx* frame (istft-bins c)) k)))
+        (istft-frame-scan c frame (fx+ k 1)
+                          (istft-scan-one (fd (istft-im c) i)
+                                          (istft-scan-one (fd (istft-re c) i) scan))))))
+
+  ;; Largest bin magnitude still below 2^hi in one frame, which is the next
+  ;; magnitude band the C masker would peel off the spectrum.
+  (def- istft-band-peak ((c Istft) (frame i64) (k i64) (hi i64) (peak f64)) -> f64 !ffi
+    (if (fx>= k (istft-bins c))
+      peak
+      (let* ((i (fx+ (fx* frame (istft-bins c)) k))
+             (r (fabs (fd (istft-re c) i))) (m (fabs (fd (istft-im c) i)))
+             (a (if (and (f64> r 0.0) (fx< (f64-exp r) hi) (f64> r peak)) r peak)))
+        (istft-band-peak c frame (fx+ k 1) hi
+                         (if (and (f64> m 0.0) (fx< (f64-exp m) hi) (f64> m a)) m a)))))
+
+  ;; Binary exponent a band is scaled down by before its inverse FFT, the
+  ;; way the C extended-range path forms its input scale per band. Scaling
+  ;; by a power of two is exact, and it puts the largest bin under 1, so the
+  ;; transform's own growth (a Bluestein convolution cubes its size) cannot
+  ;; overflow a spectrum near 1e308 or underflow a tiny one either. The
+  ;; clamp only keeps the scale factor itself representable, and the terms
+  ;; below carry the clamped exponent the transform really used.
+  (def- istft-band-exp ((peak f64)) -> i64
+    (let ((e (fx+ (f64-exp peak) 1)))
+      (cond ((fx> e 1024) 1024) ((fx< e -1000) -1000) (t e))))
+
+  ;; One spectrum value when its magnitude belongs to the band [2^lo, 2^hi),
+  ;; and zero when another band of the frame owns it.
+  (def- istft-band-val ((v f64) (lo i64) (hi i64)) -> f64
+    (if (or (f64= v 0.0) (fx< (f64-exp (fabs v)) lo) (fx>= (f64-exp (fabs v)) hi)) 0.0 v))
+
+  ;; Expands one magnitude band of a half-spectrum to conjugate symmetry at
+  ;; the band's scale; DC and Nyquist stay real.
+  (def- istft-frame! ((c Istft) (frame i64) (s-in f64) (lo i64) (hi i64) (k i64)) -> i64 !ffi
+    (if (fx>= k (istft-n c))
+      0
+      (let* ((n (istft-n c)) (bins (istft-bins c))
+             (src (if (fx< k bins) k (fx- n k)))
+             (sign (if (fx< k bins) 1.0 -1.0))
+             (edge (or (fx= k 0) (and (fx= (fxand n 1) 0) (fx= k (fxshr n 1))))))
+        (fd! (istft-frame-re c) k
+             (f64* s-in (istft-band-val (fd (istft-re c) (fx+ (fx* frame bins) src)) lo hi)))
+        (fd! (istft-frame-im c) k
+             (if edge
+               0.0
+               (f64* sign (f64* s-in (istft-band-val (fd (istft-im c) (fx+ (fx* frame bins) src))
+                                                     lo hi)))))
+        (istft-frame! c frame s-in lo hi (fx+ k 1)))))
+
+  ;; Adds one windowed frame sample into the exponent band holding it, as
+  ;; the C extended-range add does: 64 bands per sample, 52 binary orders
+  ;; each, counted from 2^-1144 after the sample's own energy scale comes
+  ;; out. Separate bands are the whole point. One shared mantissa per sample
+  ;; rounds a unit frame away the moment a 1e308 frame is standing on it, so
+  ;; frames of 1e308, 1, and -1e308 would cancel to zero instead of to the
+  ;; small frame that is really there, while bands keep all three until the
+  ;; fold at the end. A term under the lowest band cannot reach even the
+  ;; smallest subnormal after the energy division, however many frames
+  ;; overlap, so it drops rather than pretending to fit.
+  (def- istft-band-add! ((c Istft) (i i64) (row i64) (w f64) (x f64) (e-scale i64)) -> i64 !ffi
+    (if (or (f64= (fd (istft-env c) i) 0.0) (f64= w 0.0) (f64= x 0.0))
+      0
+      (let ((term (f64* x (f64-mant w))))
+        (if (f64= term 0.0)
+          0
+          (let ((e (fx+ (fx- (fx+ e-scale (f64-exp w))
+                             (fx* 2 (ffi-read-i64-fx (istft-exps c) (fx* i 8))))
+                        (f64-exp term))))
+            (if (fx< e -1144)
+              0
+              (let* ((b (clamp-i (fx/ (fx+ e 1144) 52) 0 63))
+                     (at (fx+ (fx* row 64) b)))
+                (fd! (istft-bands c) at
+                     (f64+ (fd (istft-bands c) at)
+                           (apply-exp (f64-mant term) (fx- e (fx- (fx* 52 b) 1144)))))
+                0)))))))
+
+  ;; Overlap-adds the part of one transformed band that lands in the current
+  ;; output block, clamped to that block so a frame at the edge costs the
+  ;; samples it contributes and not its whole length.
+  (def- istft-ola! ((c Istft) (frame i64) (e-scale i64) (b0 i64) (j i64) (j1 i64)) -> i64 !ffi
+    (if (fx>= j j1)
+      0
+      (let ((i (fx- (fx+ (fx* frame (istft-hop c)) j) (istft-trim c))))
+        (istft-band-add! c i (fx- i b0) (istft-window c j)
+                         (f64/ (fd (istft-frame-re c) j) (f64 (istft-n c))) e-scale)
+        (istft-ola! c frame e-scale b0 (fx+ j 1) j1))))
+
+  ;; Transforms one magnitude band of a frame and overlap-adds its share of
+  ;; the current block.
+  (def- istft-transform! ((c Istft) (frame i64) (lo i64) (hi i64) (e-scale i64)
+                          (b0 i64) (blen i64)) -> i64 !ffi
+    (let* ((start (fx* frame (istft-hop c)))
+           (j0 (clamp-i (fx- (fx+ (istft-trim c) b0) start) 0 (istft-n c)))
+           (j1 (clamp-i (fx- (fx+ (fx+ (istft-trim c) b0) blen) start) j0 (istft-n c))))
+      (istft-frame! c frame (pow2i (fx- 0 e-scale)) lo hi 0)
+      (if (pow2? (istft-n c))
+        (fft2! (istft-frame-re c) (istft-frame-im c) (istft-n c) 1.0)
+        (fft-bluestein! (istft-frame-re c) (istft-frame-im c) (istft-n c)
+                        (istft-fft-m c) (istft-work c) 1.0))
+      (istft-ola! c frame e-scale b0 j0 j1)))
+
+  ;; Transforms a frame band by band from the top, peeling 448 binary orders
+  ;; at a time when the frame is too wide for one transform and taking it
+  ;; whole when it is not. Bands below the last thing the masker found stop
+  ;; the loop, so a frame with a gap in its spectrum does not pay for the
+  ;; empty orders inside the gap.
+  (def- istft-frame-bands! ((c Istft) (frame i64) (hi i64) (multi bool) (b0 i64) (blen i64))
+      -> i64 !ffi
+    (let ((peak (istft-band-peak c frame 0 hi 0.0)))
+      (if (f64= peak 0.0)
+        0
+        (let ((lo (if multi (fx- (f64-exp peak) 448) -10000)))
+          (istft-transform! c frame lo hi (istft-band-exp peak) b0 blen)
+          (if multi (istft-frame-bands! c frame lo multi b0 blen) 0)))))
+
+  ;; Runs one frame into the current block, skipping a silent frame outright
+  ;; and splitting one whose spectrum spans 448 binary orders, which is the
+  ;; width C refuses to put through a single transform.
+  (def- istft-one-frame! ((c Istft) (frame i64) (b0 i64) (blen i64)) -> i64 !ffi
+    (let ((scan (istft-frame-scan c frame 0 (cons 0.0 0.0))))
+      (if (f64= (car scan) 0.0)
+        0
+        (istft-frame-bands! c frame 1024
+                            (and (f64> (cdr scan) 0.0)
+                                 (fx>= (fx- (f64-exp (car scan)) (f64-exp (cdr scan))) 448))
+                            b0 blen))))
+
+  ;; Runs the frames covering one output block.
+  (def- istft-frames! ((c Istft) (f i64) (last i64) (b0 i64) (blen i64)) -> i64 !ffi
+    (if (fx> f last)
+      0
+      (progn (istft-one-frame! c f b0 blen) (istft-frames! c (fx+ f 1) last b0 blen))))
+
+  ;; Folds one sample's bands from the top into (mantissa . exponent),
+  ;; renormalizing after every addition. Aligning each pair on the larger
+  ;; exponent keeps the fold honest when cancellation at the top hands the
+  ;; answer to a band far below it, which is exactly the case the bands
+  ;; exist for.
+  (def- istft-fold ((c Istft) (row i64) (b i64) (m f64) (e i64)) -> (pair f64 i64) !ffi
+    (if (fx< b 0)
+      (cons m e)
+      (let ((v (fd (istft-bands c) (fx+ (fx* row 64) b))))
+        (if (f64= v 0.0)
+          (istft-fold c row (fx- b 1) m e)
+          (let ((ve (fx+ (fx- (fx* 52 b) 1144) (f64-exp v))))
+            (if (f64= m 0.0)
+              (istft-fold c row (fx- b 1) (f64-mant v) ve)
+              (let* ((top (if (fx> ve e) ve e))
+                     (sum (f64+ (scale-down m (fx- e top))
+                                (scale-down (f64-mant v) (fx- ve top)))))
+                (if (f64= sum 0.0)
+                  (istft-fold c row (fx- b 1) 0.0 0)
+                  (istft-fold c row (fx- b 1) (f64-mant sum) (fx+ top (f64-exp sum)))))))))))
+
+  ;; One reconstructed sample: the folded bands divided by the sample's own
+  ;; scaled energy, with the exponents applied at the end. A zero envelope
+  ;; only reaches this at an allowed endpoint, where C writes 0.0.
+  (def- istft-sample ((c Istft) (b0 i64) (j i64)) -> f64 !ffi
+    (let ((env (fd (istft-env c) (fx+ b0 j))))
+      (if (f64= env 0.0)
+        0.0
+        (let ((r (istft-fold c j 63 0.0 0)))
+          (if (f64= (car r) 0.0) 0.0 (apply-exp (f64/ (car r) env) (cdr r)))))))
+
+  ;; Copies one finished block into the output, returning 2 at the first
+  ;; sample that really is past the f64 range.
+  (def- istft-copy! ((c Istft) (y int) (b0 i64) (j i64) (blen i64)) -> i64 !ffi
+    (if (fx>= j blen)
+      0
+      (let ((v (istft-sample c b0 j)))
+        (if (not (finite? v))
+          2
+          (progn (fd! y (fx+ b0 j) v) (istft-copy! c y b0 (fx+ j 1) blen))))))
+
+  ;; Synthesizes the signal block by block. A block is at least one frame
+  ;; long, so re-transforming the frames that straddle a boundary costs a
+  ;; bounded factor, and in return the 64 bands per sample never have to
+  ;; cover the whole signal at once the way a naive port of the C scratch
+  ;; layout would.
+  (def- istft-blocks! ((c Istft) (y int) (b0 i64)) -> i64 !ffi
+    (if (fx>= b0 (istft-eff c))
+      0
+      (let* ((blen (if (fx< (fx- (istft-eff c) b0) (istft-block c))
+                     (fx- (istft-eff c) b0)
+                     (istft-block c)))
+             (lo (istft-cover-lo c (fx+ (istft-trim c) b0)))
+             (hi (istft-cover-hi c (fx- (fx+ (fx+ (istft-trim c) b0) blen) 1))))
+        (zero! (istft-bands c) 0 (fx* blen 64))
+        (istft-frames! c lo hi b0 blen)
+        (let ((status (istft-copy! c y b0 0 blen)))
+          (if (fx= status 0) (istft-blocks! c y (fx+ b0 blen)) status)))))
+
+  ;; Runs synthesis over one scratch allocation that every path frees. The
+  ;; window energy comes first, so a NOLA gap never allocates an output; the
+  ;; synthesis lands in scratch first, so an overflowing sample returns
+  ;; before any output tensor (and its handle) exists at all. A winning
+  ;; synthesis is copied into the tensor the caller then receives.
+  (def- run-istft ((st rt/RtState) (re any) (im any) (win any) (g (list i64))) -> (pair sym any) !ffi
+    (let* ((n (nth-i g 0))
+           (eff (nth-i g 6))
+           (m (if (pow2? n) 0 (next-pow2 (fx- (fx* 2 n) 1) 1)))
+           ;; One block of bands, a frame long at least and 8192 samples
+           ;; otherwise, and never longer than the output itself.
+           (block
+             (cond
+               ((fx< eff (if (fx> n 8192) n 8192)) eff)
+               ((fx> n 8192) n)
+               (t 8192)))
+           ;; Energy and its exponent per output sample, the block's bands,
+           ;; the frame and any Bluestein work, and the synthesized samples.
+           (doubles (add-ok (add-ok (add-ok (mul-ok 2 eff) (mul-ok 64 block)) eff)
+                            (add-ok (mul-ok 2 n) (mul-ok 4 m))))
+           (bytes (mul-ok doubles 8)))
+      (if (fx< bytes 0)
+        (rt/err-val "ERR_OOM" "CPU_ISTFT_F64 scratch OOM")
+        (let ((rscratch (rt/rt-host-alloc! st bytes)))
+          (if (err? rscratch)
+            rscratch
+            (let* ((base (cdr rscratch))
+                   (bands (+ base (fx* eff 16)))
+                   (frame (+ bands (fx* block 512)))
+                   (outscratch (+ frame (fx* (fx+ (fx* 2 n) (fx* 4 m)) 8)))
+                   (winp (rt/tensorslot-host-ptr win))
+                   (wmax (window-peak winp (numel-of win) 0 0.0))
+                   (wmin (window-min winp (numel-of win) 0 0.0))
+                   (span (nth-i g 4))
+                   (int-lo (clamp-i (fx- n (nth-i g 1)) (nth-i g 5) (fx+ (nth-i g 5) eff)))
+                   (int-hi (clamp-i (fx- span n) int-lo (fx+ (nth-i g 5) eff)))
+                   (c (make-istft n (nth-i g 1) (nth-i g 2) (nth-i g 3) (nth-i g 4)
+                                  (nth-i g 5) eff (nth-i g 7) (numel-of win)
+                                  (fxshr (fx- n (numel-of win)) 1) m block
+                                  (rt/tensorslot-host-ptr re) (rt/tensorslot-host-ptr im)
+                                  winp base (+ base (fx* eff 8))
+                                  bands frame (+ frame (fx* n 8)) (+ frame (fx* n 16))
+                                  wmax int-lo int-hi
+                                  (and (f64> wmin 0.0)
+                                       (or (f64> wmax 1.0e150)
+                                           (f64< wmax 1.0e-150)
+                                           (f64< wmin 2.2250738585072014e-308)
+                                           (fx>= (fx- (f64-exp wmax) (f64-exp wmin)) 334)
+                                           (f64> (f64/ wmax wmin) 1.0e100))))))
+              (cond
+                ((fx= (istft-energy! c 0) 1)
+                 (progn (rt/rt-host-free! st base) (arg-err "CPU_ISTFT_F64 NOLA violated")))
+                ((not (spectrum-ok? (istft-re c) (istft-im c) (numel-of re) 0))
+                 (progn (rt/rt-host-free! st base)
+                        (arg-err "CPU_ISTFT_F64 non-finite spectrum")))
+                (t
+                 (let ((status (istft-blocks! c outscratch 0)))
+                   (if (fx= status 2)
+                     (progn (rt/rt-host-free! st base) (arg-err "CPU_ISTFT_F64 output overflow"))
+                     (let ((ro (rt/rt-tensor-alloc! st (rt/DT-F64) (list eff) nil)))
+                       (if (err? ro)
+                         (progn (rt/rt-host-free! st base) ro)
+                         (let ((out (cdr ro)))
+                           (copy-f64! (rt/tensorslot-host-ptr out) outscratch 0 eff)
+                           (rt/rt-host-free! st base)
+                           (rt/ok-val (rt/tensorslot-handle out)))))))))))))))
+
+  ;; Validates and runs CPU_ISTFT_F64 for any n_fft in the legacy size range.
+  (def- istft-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 7))
+      (parse-err "CPU_ISTFT_F64 expects re im win n_fft hop center out_len")
+      (let* ((rre (ref-at st args 0)) (rim (ref-at st args 1)) (rwin (ref-at st args 2))
+             (rv (ints-from args 3 4 "bad CPU_ISTFT_F64 args")))
+        (cond ((err? rre) rre) ((err? rim) rim) ((err? rwin) rwin) ((err? rv) rv)
+              ((not (and (fx= (dt-of (cdr rre)) (rt/DT-F64)) (fx= (dt-of (cdr rim)) (rt/DT-F64))
+                         (fx= (dt-of (cdr rwin)) (rt/DT-F64))))
+               (dtype-err "CPU_ISTFT_F64 requires f64 slots"))
+              (t
+               (let* ((v (cdr rv)) (n (nth-i v 0)) (hop (nth-i v 1))
+                      (center (nth-i v 2)) (out-len (nth-i v 3))
+                      (bins (if (fx> n 0) (fx+ (fxshr n 1) 1) 0))
+                      (frames (if (fx> bins 0) (fx/ (numel-of (cdr rre)) bins) 0))
+                      (raw (add-ok n (mul-ok (if (fx> frames 0) (fx- frames 1) 0) hop)))
+                      (trim (if (fx= center 1) (fxshr n 1) 0))
+                      (eff (if (fx> out-len 0) out-len (fx- raw (fx* 2 trim))))
+                      (win-n (numel-of (cdr rwin))))
+                 (cond
+                   ((not (and (fx>= n 2) (fx<= n 65536) (fx>= hop 1) (fx<= hop n)
+                              (or (fx= center 0) (fx= center 1)) (fx>= out-len 0)
+                              (fx> frames 0) (fx= (fxmod (numel-of (cdr rre)) bins) 0)
+                              (fx= (numel-of (cdr rim)) (numel-of (cdr rre)))
+                              (fx>= win-n 1) (fx<= win-n n) (fx> raw 0)
+                              ;; Subtract, never add: a huge centered out_len
+                              ;; makes add-ok return -1, which compares as
+                              ;; comfortably inside the span and would let
+                              ;; the envelope check read past its scratch.
+                              ;; The limit itself is the span left after the
+                              ;; leading trim, so an explicit out_len may run
+                              ;; past the default length and up to the end.
+                              (fx>= eff 1) (fx<= eff (fx- raw trim))))
+                    (arg-err "invalid CPU_ISTFT_F64 parameters"))
+                   (t
+                    ;; The window first, as in C, so a bad window is what a
+                    ;; call with a NaN spectrum too gets told about.
+                    (let ((wmax (window-peak (rt/tensorslot-host-ptr (cdr rwin)) win-n 0 0.0)))
+                      (cond ((f64< wmax 0.0) (arg-err "CPU_ISTFT_F64 non-finite window"))
+                            ((f64= wmax 0.0) (arg-err "CPU_ISTFT_F64 zero window energy"))
+                            (t (run-istft st (cdr rre) (cdr rim) (cdr rwin)
+                                          (list n hop bins frames raw trim eff center)))))))))))))
+
+  ;; The poison gate again, at the handler: verb-dispatch already refuses
+  ;; every verb but exact SHUTDOWN on a poisoned session, and no PR1 verb is
+  ;; SHUTDOWN, so this only matters if a future dispatcher forgets. It is the
+  ;; same wire error either way, and it runs before any argument is touched.
+  (def- guarded ((handler any)) -> any (!ffi !dyn)
+    (lambda (st args)
+      (if (rt/rt-poisoned? st)
+        (rt/err-val "ERR_SESSION_POISONED" "session poisoned")
+        (handler st args))))
+
+  ;; Registers two spellings of one guarded handler, returning the registry.
+  (def- register2 ((reg rt/VerbRegistry) (a str) (b str) (handler any)) -> rt/VerbRegistry (!ffi !dyn)
+    (let ((h (guarded handler)))
+      (rt/verb-register! (rt/verb-register! reg a h) b h)))
+
+  ;; Registers every PR1 verb on reg and returns it. CPU_SDPA_FWD stays out
+  ;; on purpose: cpu_fused owns it, and the registry refuses a duplicate, so
+  ;; claiming it here would stop the two modules from co-registering.
+  (def register-pr1-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((r1 (register2 reg "CPU_CONV1D" "CPU_CONV1D_FWD" conv1d-handler))
+           (r2 (register2 r1 "CPU_CONV2D" "CPU_CONV2D_FWD" conv2d-handler))
+           (r3 (register2 r2 "CPU_CONV_TRANSPOSE2D" "CPU_CONV_TRANSPOSE2D_FWD"
+                          conv-transpose2d-handler))
+           (r4 (register2 r3 "CPU_PAD1D" "CPU_PAD_1D" pad1d-handler))
+           (r5 (register2 r4 "CPU_PAD2D" "CPU_PAD_2D" pad2d-handler))
+           (r6 (register2 r5 "CPU_ROPE" "CPU_ROPE_INTERLEAVED" rope-handler))
+           (r7 (rt/verb-register! r6 "CPU_SDPA" (guarded sdpa-handler)))
+           (r8 (rt/verb-register! r7 "CPU_SDPA_BIAS_FWD" (guarded sdpa-bias-handler)))
+           (r9 (rt/verb-register! r8 "CPU_PATCH_EMBED" (guarded patch-embed-handler))))
+      (register2 r9 "CPU_ISTFT_F64" "CPU_ISTFT" istft-handler))))
