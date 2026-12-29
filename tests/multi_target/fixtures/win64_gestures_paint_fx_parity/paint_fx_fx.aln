@@ -37,6 +37,12 @@
 (def- mkbuf-tight ((n i64) (fill i64)) -> !u8-vec
   (u8-vec-make n fill))
 
+;; Distinct 32-byte chunk 0..31 for bulk-copy prefix tests (clen 8/12 < 32).
+(def- chunk32-go ((sb !strbuf) (i i64)) -> str
+  (if (fx>= i 32) (strbuf-to-str sb) (chunk32-go (strbuf-push-byte! sb i) (fx+ i 1))))
+
+(def- chunk32 () -> str (chunk32-go (strbuf-new 32) 0))
+
 ;; Dump entire allocation as hex.
 (def- dump ((v u8-vec)) -> str (u8-hex v))
 
@@ -98,6 +104,12 @@
     (emit "p.grad-lin" (gradlin-row))
     (emit "p.shadow" (shadow-row))
     (emit "p.rrectaa" (rrectaa-row))
+    (emit "p.bulk-prefix" (bulk-prefix-row))
+    (emit "p.last-row" (last-row-row))
+    (emit "p.rad4" (rad4-row))
+    (emit "p.exact-buf" (exact-buf-row))
+    (emit "p.vline-green" (vline-green-row))
+    (emit "p.shadow-clip" (shadow-clip-row))
     (print "complete")
     0))
 
@@ -481,3 +493,54 @@
          ((b7 !u8-vec) (mkbuf (TNEED) 200))
          ((b8 !u8-vec) (fx/paint-rounded-rect-aa! b7 (TW) (TH) (fullclip) 0 0 6 4 2 4278190208 16711808)) ((b9 !u8-vec) (mkbuf (TNEED) 0)) ((b10 !u8-vec) (fx/paint-rounded-rect-aa! b9 (TW) (TH) (fullclip) 0 0 6 4 2 4278190080 16711935)))
     (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10))))
+
+(def- bulk-prefix-row () -> str
+  (let* ((ch (chunk32))
+         ((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/bulk-copy-chunks! b1 0 20 ch 8))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/bulk-copy-chunks! b3 0 16 ch 8))
+         ((b5 !u8-vec) (mkbuf-tight 24 0))
+         ((b6 !u8-vec) (fx/bulk-copy-chunks! b5 0 24 ch 8))
+         ((b7 !u8-vec) (mkbuf-tight 12 0))
+         ((b8 !u8-vec) (fx/bulk-copy-chunks! b7 0 12 ch 12))
+         ((b9 !u8-vec) (mkbuf (TNEED) 0))
+         ((b10 !u8-vec) (fx/bulk-copy-chunks! b9 76 20 ch 8))
+         ((b11 !u8-vec) (mkbuf (TNEED) 7))
+         ((b12 !u8-vec) (fx/bulk-copy-chunks! b11 0 0 ch 8)))
+    (cat (dump b2) "|" (dump b4) "|" (dump b6) "|" (dump b8) "|" (dump b10) "|" (dump b12))))
+
+(def- last-row-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/fill-rect-rows! b1 (TW) 0 4 1 3 0 0 255 255))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/fill-rect-rows! b3 (TW) 3 4 0 6 0 255 0 255)))
+    (cat (dump b2) "|" (dump b4))))
+
+(def- rad4-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf 256 0))
+         ((b2 !u8-vec) (fx/paint-rounded-rect-aa! b1 8 8 (r/clip-full 8 8) 0 0 8 8 4 4278190335 0))
+         ((b3 !u8-vec) (mkbuf 256 200))
+         ((b4 !u8-vec) (fx/paint-rounded-rect-aa! b3 8 8 (r/clip-full 8 8) 0 0 8 8 4 4278190208 0)))
+    (cat (dump b2) "|" (dump b4))))
+
+(def- exact-buf-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf-tight (TNEED) 0))
+         ((b2 !u8-vec) (fx/fill-full-buf-opaque! b1 (TW) (TH) 4278190335))
+         ((b3 !u8-vec) (mkbuf-tight (TNEED) 0))
+         ((b4 !u8-vec) (fx/fill-rect-buf! b3 (TW) (TH) (fullclip) 1 1 4 3 4278190335)))
+    (cat (dump b2) "|" (dump b4))))
+
+(def- vline-green-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/fill-vline-opaque! b1 16 8 8 10 20 30))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/fill-vline-opaque! b3 16 8 3 10 20 30)))
+    (cat (dump b2) "|" (dump b4))))
+
+(def- shadow-clip-row () -> str
+  (let* (((b1 !u8-vec) (mkbuf (TNEED) 0))
+         ((b2 !u8-vec) (fx/paint-box-shadow! b1 (TW) (TH) (r/clip-rect 2 1 5 4) 1 1 4 3 0 0 0 0 0 4278190335))
+         ((b3 !u8-vec) (mkbuf (TNEED) 0))
+         ((b4 !u8-vec) (fx/paint-box-shadow! b3 (TW) (TH) (r/clip-rect 0 0 4 4) 1 1 4 3 0 1 1 0 0 4278190335)))
+    (cat (dump b2) "|" (dump b4))))

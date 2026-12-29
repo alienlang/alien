@@ -115,6 +115,8 @@
     (emit "g.lock" (lock-row))
     (emit "g.order" (order-row))
     (emit "g.accessors" (accessors-row))
+    (emit "g.contact0" (contact0-row))
+    (emit "g.momentum-last" (momentum-last-row))
     (print "complete")
     0))
 
@@ -346,3 +348,14 @@
       (if (g/gesturestate-p (g/gesture-init 1)) "1" "0") ","
       (if (g/gesturestep-p (g/gesture-cancel-all (g/gesture-init 1) 100)) "1" "0") ","
       (if (g/edgezonepolicy-p (g/gesture-policy-mobile)) "1" "0"))))
+
+(def- contact0-row () -> str
+  (let* ((a (g/gesture-step-touch (g/gesture-init 1) (tf 1 0 100 100 (g/TOUCH-DOWN) 100 1)))
+         (b (g/gesture-step-touch (g/gesturestep-state a) (tf 2 0 100 100 (g/TOUCH-UP) 110 1)))
+         (c (g/gesture-step-touch (g/gesture-init 1) (tf 1 0 100 200 (g/TOUCH-DOWN) 100 1))))
+    (cat (step-s b) "|" (step-s c))))
+
+(def- momentum-last-row () -> str
+  (let* ((fs (fling-state))
+         (m (g/gesture-momentum-tick fs 16 120)))
+    (step-s m)))

@@ -48,10 +48,12 @@
   (def- rgba-span ((rw i64) (rgba i64)) -> str
     (make-rgba-span rw (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255) (fxand rgba 255)))
   ;; Bulk-fill contiguous byte range [off, off + rem) in 1 `u8-vec-copy-str-2d` call + tail slice (bounds-checked at entry).
+  ;; The 2D source is sliced to exactly `clen` so each row writes `clen` bytes; the full chunk would overrun
+  ;; past [off, off + rem) whenever `clen` is shorter than the chunk.
   (def bulk-copy-chunks! ((buf !u8-vec) (off i64) (rem i64) (chunk str) (clen i64)) -> !u8-vec (let ((blen (u8-vec-len buf)))
       (if (or (fx< off 0) (fx<= rem 0) (fx<= clen 0) (fx> clen (len chunk)) (fx> off blen) (fx> rem (fx- blen off))) buf
         (let* ((q (lim/lim-fxd rem clen)) (tail (fx- rem (fx* q clen)))
-               ((b1 !u8-vec) (if (fx> q 0) (u8-vec-copy-str-2d buf off clen q chunk) buf)))
+               ((b1 !u8-vec) (if (fx> q 0) (u8-vec-copy-str-2d buf off clen q (sub chunk 0 clen)) buf)))
           (if (fx> tail 0) (u8-vec-copy-str b1 (fx+ off (fx* q clen)) (sub chunk 0 tail)) b1)))))
   ;; True when dimensions (w, h) are positive and buf holds at least w * h * 4 RGBA bytes.
   (defmacro buf-bad? (buf w h) `(or (fx<= ,w 0) (fx<= ,h 0) (fx> ,w 16384) (fx> ,h 16384)
