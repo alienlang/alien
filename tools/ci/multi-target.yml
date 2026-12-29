@@ -486,6 +486,55 @@ jobs:
     needs: [bootstrap-and-crossbuild]
     timeout-minutes: 45
     steps:
+      # Runs beside the checkout, which takes at least as long. The step "Install host tools" waits for it and fails when it failed.
+      - name: Start the package install
+        shell: bash
+        run: |
+          set -euo pipefail
+          pk=$RUNNER_TEMP/pkgs
+          mkdir "$pk"
+          # needrestart would restart services in the middle of the checkout, in some runs the network. And dpkg need not wait for
+          # the disk after each file, because this machine is thrown away.
+          sudo rm -f /etc/apt/apt.conf.d/99needrestart
+          echo force-unsafe-io | sudo tee /etc/dpkg/dpkg.cfg.d/ci-unsafe-io > /dev/null
+          # A process group of its own for the install, so that the waiting step can end it.
+          set -m
+          {
+            flock 9
+            {
+              # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+              # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+              # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+              get() {
+                local o=$1; shift
+                sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+                  -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+              }
+              copy_sources() {
+                sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+                  sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                    -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+              }
+              apt_install() {
+                local d=/var/lib/apt/ci-main o='' known=''
+                if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+                  echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+                  o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+                  if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                    echo 'apt: that failed too, using the original sources without a time limit'
+                    o=''
+                    [ -n "$known" ] || sudo apt-get update -qq
+                  fi
+                fi
+                sudo apt-get $o install -y -qq "$@"
+              }
+              apt_install build-essential bubblewrap clang lld llvm qemu-user strace unzip xz-utils zstd \
+                gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+              : > "$pk/ok"
+            } > "$pk/log" 2>&1 < /dev/null &
+            echo $! > "$pk/pid"
+          } 9> "$pk/lock"
+
       # Full history is 2 GB, almost all of it old file versions. A push to main starts from a copy that an earlier push to
       # main saved this week and fetches only what is newer. The clone is as complete as a new one, so every test that reads
       # history works as before.
@@ -643,34 +692,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
-          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
-          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
-          get() {
-            local o=$1; shift
-            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
-              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
-          }
-          copy_sources() {
-            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
-              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
-                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
-          }
-          apt_install() {
-            local d=/var/lib/apt/ci-main o='' known=''
-            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
-              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
-              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
-              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
-                echo 'apt: that failed too, using the original sources without a time limit'
-                o=''
-                [ -n "$known" ] || sudo apt-get update -qq
-              fi
-            fi
-            sudo apt-get $o install -y -qq "$@"
-          }
-          apt_install build-essential bubblewrap clang lld llvm qemu-user strace unzip xz-utils zstd \
-            gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          # The step "Start the package install" holds the lock until its install has ended, in whatever way.
+          # A mirror that stays silent through all tries must not hold the job until its own limit.
+          pk=$RUNNER_TEMP/pkgs why=
+          need='build-essential bubblewrap clang lld llvm qemu-user strace unzip xz-utils zstd gcc-aarch64-linux-gnu libc6-dev-arm64-cross'
+          flock -w 900 "$pk/lock" true || why='never started, or had not ended after 15 minutes'
+          cat "$pk/log" || :
+          # The install must have come to its end, and dpkg must have every package: some are in the image anyway.
+          have=$(dpkg-query -W -f '${db:Status-Status}\n' $need | sort -u) || have=
+          { [ -e "$pk/ok" ] && [ "$have" = installed ]; } || why=${why:-failed}
+          if [ -n "$why" ]; then
+            echo "FAIL: the package install $why, see above" >&2
+            # Some steps run after a failure too, and nothing may go on beside them. sudo puts what it starts into other groups.
+            tree() { for p; do echo "$p"; tree $(pgrep -P "$p"); done; }
+            pid=$(cat "$pk/pid") || exit 1
+            ids=$(tree $(pgrep -g "$pid"))
+            [ -z "$ids" ] || sudo kill -KILL $ids || :
+            exit 1
+          fi
           ./tools/scripts/setup-deps.sh --check || true
           command -v qemu-aarch64
           command -v clang
@@ -894,8 +933,62 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3]
     steps:
+      # Runs beside the checkout, which takes at least as long. The step "Install host tools" waits for it and fails when it failed.
+      - name: Start the package install
+        shell: bash
+        run: |
+          set -euo pipefail
+          pk=$RUNNER_TEMP/pkgs
+          mkdir "$pk"
+          # needrestart would restart services in the middle of the checkout, in some runs the network. And dpkg need not wait for
+          # the disk after each file, because this machine is thrown away.
+          sudo rm -f /etc/apt/apt.conf.d/99needrestart
+          echo force-unsafe-io | sudo tee /etc/dpkg/dpkg.cfg.d/ci-unsafe-io > /dev/null
+          # A process group of its own for the install, so that the waiting step can end it.
+          set -m
+          {
+            flock 9
+            {
+              # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+              # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+              # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+              get() {
+                local o=$1; shift
+                sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+                  -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+              }
+              copy_sources() {
+                sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+                  sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                    -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+              }
+              apt_install() {
+                local d=/var/lib/apt/ci-main o='' known=''
+                if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+                  echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+                  o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+                  if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                    echo 'apt: that failed too, using the original sources without a time limit'
+                    o=''
+                    [ -n "$known" ] || sudo apt-get update -qq
+                  fi
+                fi
+                sudo apt-get $o install -y -qq "$@"
+              }
+              apt_install build-essential bubblewrap clang lld llvm qemu-user strace unzip xz-utils zstd \
+                gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+              : > "$pk/ok"
+            } > "$pk/log" 2>&1 < /dev/null &
+            echo $! > "$pk/pid"
+          } 9> "$pk/lock"
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # End a fetch that stays below 100 bytes/s for 120 s; the action makes up to three tries. A packing server sends only
+        # 5 bytes every 5 s, so the time must cover its packing too: a whole healthy fetch of one commit took at most 45 s.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 120
         with:
           persist-credentials: false
 
@@ -914,34 +1007,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
-          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
-          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
-          get() {
-            local o=$1; shift
-            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
-              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
-          }
-          copy_sources() {
-            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
-              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
-                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
-          }
-          apt_install() {
-            local d=/var/lib/apt/ci-main o='' known=''
-            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
-              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
-              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
-              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
-                echo 'apt: that failed too, using the original sources without a time limit'
-                o=''
-                [ -n "$known" ] || sudo apt-get update -qq
-              fi
-            fi
-            sudo apt-get $o install -y -qq "$@"
-          }
-          apt_install build-essential bubblewrap clang lld llvm qemu-user strace unzip xz-utils zstd \
-            gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          # The step "Start the package install" holds the lock until its install has ended, in whatever way.
+          # A mirror that stays silent through all tries must not hold the job until its own limit.
+          pk=$RUNNER_TEMP/pkgs why=
+          need='build-essential bubblewrap clang lld llvm qemu-user strace unzip xz-utils zstd gcc-aarch64-linux-gnu libc6-dev-arm64-cross'
+          flock -w 900 "$pk/lock" true || why='never started, or had not ended after 15 minutes'
+          cat "$pk/log" || :
+          # The install must have come to its end, and dpkg must have every package: some are in the image anyway.
+          have=$(dpkg-query -W -f '${db:Status-Status}\n' $need | sort -u) || have=
+          { [ -e "$pk/ok" ] && [ "$have" = installed ]; } || why=${why:-failed}
+          if [ -n "$why" ]; then
+            echo "FAIL: the package install $why, see above" >&2
+            # Some steps run after a failure too, and nothing may go on beside them. sudo puts what it starts into other groups.
+            tree() { for p; do echo "$p"; tree $(pgrep -P "$p"); done; }
+            pid=$(cat "$pk/pid") || exit 1
+            ids=$(tree $(pgrep -g "$pid"))
+            [ -z "$ids" ] || sudo kill -KILL $ids || :
+            exit 1
+          fi
           ./tools/scripts/setup-deps.sh --check || true
           command -v qemu-aarch64
           command -v clang
@@ -1254,6 +1337,54 @@ jobs:
     env:
       DEBUGINFOD_URLS: ""
     steps:
+      # Runs beside the checkout, which takes at least as long. The step "Install host tools" waits for it and fails when it failed.
+      - name: Start the package install
+        shell: bash
+        run: |
+          set -euo pipefail
+          pk=$RUNNER_TEMP/pkgs
+          mkdir "$pk"
+          # needrestart would restart services in the middle of the checkout, in some runs the network. And dpkg need not wait for
+          # the disk after each file, because this machine is thrown away.
+          sudo rm -f /etc/apt/apt.conf.d/99needrestart
+          echo force-unsafe-io | sudo tee /etc/dpkg/dpkg.cfg.d/ci-unsafe-io > /dev/null
+          # A process group of its own for the install, so that the waiting step can end it.
+          set -m
+          {
+            flock 9
+            {
+              # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+              # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+              # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+              get() {
+                local o=$1; shift
+                sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+                  -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+              }
+              copy_sources() {
+                sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+                  sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                    -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+              }
+              apt_install() {
+                local d=/var/lib/apt/ci-main o='' known=''
+                if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+                  echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+                  o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+                  if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                    echo 'apt: that failed too, using the original sources without a time limit'
+                    o=''
+                    [ -n "$known" ] || sudo apt-get update -qq
+                  fi
+                fi
+                sudo apt-get $o install -y -qq "$@"
+              }
+              apt_install build-essential util-linux valgrind zstd
+              : > "$pk/ok"
+            } > "$pk/log" 2>&1 < /dev/null &
+            echo $! > "$pk/pid"
+          } 9> "$pk/lock"
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # End a fetch that stays below 100 bytes/s for 120 s; the action makes up to three tries. A packing server sends only
@@ -1265,34 +1396,27 @@ jobs:
           persist-credentials: false
 
       - name: Install host tools
+        shell: bash
         run: |
-          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
-          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
-          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
-          get() {
-            local o=$1; shift
-            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
-              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
-          }
-          copy_sources() {
-            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
-              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
-                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
-          }
-          apt_install() {
-            local d=/var/lib/apt/ci-main o='' known=''
-            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
-              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
-              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
-              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
-                echo 'apt: that failed too, using the original sources without a time limit'
-                o=''
-                [ -n "$known" ] || sudo apt-get update -qq
-              fi
-            fi
-            sudo apt-get $o install -y -qq "$@"
-          }
-          apt_install build-essential util-linux valgrind zstd
+          set -euo pipefail
+          # The step "Start the package install" holds the lock until its install has ended, in whatever way.
+          # A mirror that stays silent through all tries must not hold the job until its own limit.
+          pk=$RUNNER_TEMP/pkgs why=
+          need='build-essential util-linux valgrind zstd'
+          flock -w 900 "$pk/lock" true || why='never started, or had not ended after 15 minutes'
+          cat "$pk/log" || :
+          # The install must have come to its end, and dpkg must have every package: some are in the image anyway.
+          have=$(dpkg-query -W -f '${db:Status-Status}\n' $need | sort -u) || have=
+          { [ -e "$pk/ok" ] && [ "$have" = installed ]; } || why=${why:-failed}
+          if [ -n "$why" ]; then
+            echo "FAIL: the package install $why, see above" >&2
+            # Some steps run after a failure too, and nothing may go on beside them. sudo puts what it starts into other groups.
+            tree() { for p; do echo "$p"; tree $(pgrep -P "$p"); done; }
+            pid=$(cat "$pk/pid") || exit 1
+            ids=$(tree $(pgrep -g "$pid"))
+            [ -z "$ids" ] || sudo kill -KILL $ids || :
+            exit 1
+          fi
 
       - name: Download Linux x86-64 toolchain
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1346,6 +1470,55 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     steps:
+      # Runs beside the checkout, which takes at least as long. The step "Install host tools" waits for it and fails when it failed.
+      - name: Start the package install
+        shell: bash
+        run: |
+          set -euo pipefail
+          pk=$RUNNER_TEMP/pkgs
+          mkdir "$pk"
+          # needrestart would restart services in the middle of the checkout, in some runs the network. And dpkg need not wait for
+          # the disk after each file, because this machine is thrown away.
+          sudo rm -f /etc/apt/apt.conf.d/99needrestart
+          echo force-unsafe-io | sudo tee /etc/dpkg/dpkg.cfg.d/ci-unsafe-io > /dev/null
+          # A process group of its own for the install, so that the waiting step can end it.
+          set -m
+          {
+            flock 9
+            {
+              # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+              # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+              # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+              get() {
+                local o=$1; shift
+                sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+                  -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+              }
+              copy_sources() {
+                sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+                  sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                    -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+              }
+              apt_install() {
+                local d=/var/lib/apt/ci-main o='' known=''
+                if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+                  echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+                  o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+                  if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                    echo 'apt: that failed too, using the original sources without a time limit'
+                    o=''
+                    [ -n "$known" ] || sudo apt-get update -qq
+                  fi
+                fi
+                sudo apt-get $o install -y -qq "$@"
+              }
+              apt_install build-essential bzip2 clang gcc-aarch64-linux-gnu iproute2 \
+                libc6-dev-arm64-cross lld llvm python3 qemu-user strace unzip valgrind xz-utils zstd
+              : > "$pk/ok"
+            } > "$pk/log" 2>&1 < /dev/null &
+            echo $! > "$pk/pid"
+          } 9> "$pk/lock"
+
       # Full history is 2 GB, almost all of it old file versions. A push to main starts from a copy that an earlier push to
       # main saved this week and fetches only what is newer. The clone is as complete as a new one, so every test that reads
       # history works as before.
@@ -1449,6 +1622,11 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # End a fetch that stays below 100 bytes/s for 600 s; the action makes up to three tries. A packing server sends only
+        # 5 bytes every 5 s, so the time must cover its packing too: a whole healthy full clone took at most 285 s.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 600
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -1468,13 +1646,26 @@ jobs:
 
       - name: Install host tools
         shell: bash
-        env:
-          ALIEN_LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential bzip2 clang gcc-aarch64-linux-gnu iproute2 \
-            libc6-dev-arm64-cross lld llvm python3 qemu-user strace unzip valgrind xz-utils zstd
+          # The step "Start the package install" holds the lock until its install has ended, in whatever way.
+          # A mirror that stays silent through all tries must not hold the job until its own limit.
+          pk=$RUNNER_TEMP/pkgs why=
+          need='build-essential bzip2 clang gcc-aarch64-linux-gnu iproute2 libc6-dev-arm64-cross lld llvm python3 qemu-user strace unzip valgrind xz-utils zstd'
+          flock -w 900 "$pk/lock" true || why='never started, or had not ended after 15 minutes'
+          cat "$pk/log" || :
+          # The install must have come to its end, and dpkg must have every package: some are in the image anyway.
+          have=$(dpkg-query -W -f '${db:Status-Status}\n' $need | sort -u) || have=
+          { [ -e "$pk/ok" ] && [ "$have" = installed ]; } || why=${why:-failed}
+          if [ -n "$why" ]; then
+            echo "FAIL: the package install $why, see above" >&2
+            # Some steps run after a failure too, and nothing may go on beside them. sudo puts what it starts into other groups.
+            tree() { for p; do echo "$p"; tree $(pgrep -P "$p"); done; }
+            pid=$(cat "$pk/pid") || exit 1
+            ids=$(tree $(pgrep -g "$pid"))
+            [ -z "$ids" ] || sudo kill -KILL $ids || :
+            exit 1
+          fi
           if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
@@ -1504,7 +1695,7 @@ jobs:
           fi
           if [ "${{ matrix.shard }}" = "12" ]; then
             if [ ! -x "$HOME/.elan/bin/lean" ] || ! "$HOME/.elan/bin/lean" --version | grep -Fq 'version 4.36.0'; then
-              ./tools/scripts/setup-deps.sh --core
+              ALIEN_LEAN_TOOLCHAIN=leanprover/lean4:v4.36.0 ./tools/scripts/setup-deps.sh --core
               "$HOME/.elan/bin/elan" default leanprover/lean4:v4.36.0
             fi
             echo "$HOME/.elan/bin" >> "$GITHUB_PATH"

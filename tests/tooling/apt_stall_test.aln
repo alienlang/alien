@@ -1,13 +1,16 @@
 #!/usr/bin/env alien-run
 ;;; tests/tooling/apt_stall_test.aln -- The package steps of the CI workflow survive a stalled mirror
 ;;;
-;;; Nine jobs of .github/workflows/multi-target.yml and all four of lean-verify.yml carry the same shell functions around
+;;; Ten jobs of .github/workflows/multi-target.yml and all four of lean-verify.yml carry the same shell functions around
 ;;; `apt_install`. The test checks that each copy is the reviewed text, by its digest, that no step may end before it but the
 ;;; cold one after the reviewed probe and lean-summary in its reviewed checks, that its call can fail the step, and that no
 ;;; other job calls apt itself. The cases then show that the text does what it should, with a stand-in for sudo that plays apt-get against the
 ;;; regional mirror and the main archive and counts seconds instead of waiting. What it knows about apt was measured with the
 ;;; real one: apt asks a silent archive again until it answers, a plain `update` that gets no answer ends with 0 and one
 ;;; that gets errors with 100, and an `update` drops the index of an archive that the sources no longer name.
+;;;
+;;; Four of the jobs run the install in the background, beside their checkout, and wait for it in a later step. The test runs both
+;;; steps of each with stand-ins for sudo, flock and dpkg-query: a failed, killed, stalled or missing install must stop the job.
 ;;; Usage: ./tests/tooling/apt_stall_test.aln
 
 (import crypto :as crypto)
@@ -21,14 +24,14 @@
 ;; Jobs that carry the functions, in the order of the workflow.
 (def- copy-jobs () -> (list str)
   (list "docs-fast" "cold-bootstrap-x64" "core-and-mt" "linux-mt-suites" "linux-acr" "linux-acr-a64" "linux-perf-guard-opt-hot"
-        "linux-aarch64" "win64-stock-crossbuild"))
+        "linux-domain-suites" "linux-aarch64" "win64-stock-crossbuild"))
 
 ;; The same for lean-verify.yml: every job that it has.
 (def- lean-copy-jobs () -> (list str) (list "bootstrap-lean-tools" "cold-bootstrap-lean" "lean-verify" "lean-summary"))
 
 ;; Jobs that may call apt-get directly, because a digest of their whole text is pinned elsewhere.
 (def- plain-jobs () -> (list str)
-  (list "bootstrap-and-crossbuild" "arm-host-crossbuild" "linux-domain-suites" "lean-provenance-gate" "ci-summary"))
+  (list "bootstrap-and-crossbuild" "arm-host-crossbuild" "lean-provenance-gate" "ci-summary"))
 
 ;; The stand-in for sudo. AZURE and MAIN hold the second from which the archive answers, then the seconds for the index and
 ;; for the packages. There `x` is an error at once and `s` one silent connection. A fourth word is the second from which the
@@ -235,6 +238,173 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
         ((and (equal tail "") (ends-script-p x)) (problems rest job jobs "quit" bad))
         (t (problems rest job jobs tail bad))))))
 
+;; ---- Installs beside the checkout. The text of both steps is pinned: with the whole job for linux-domain-suites and
+;; linux-mt-suites, and as the start of the job for the others (start-pins in tools/ci/ci_required.aln). Here they only run.
+
+;; Jobs with an install beside their checkout.
+(def- side-jobs () -> (list str) (list "core-and-mt" "linux-mt-suites" "linux-perf-guard-opt-hot" "linux-domain-suites"))
+
+;; Lines that ls start with, without their indentation, up to the first that starts with stop, or with the line stop itself when it is
+;; the end of a script. Each ends with a line feed.
+(def- lines-to ((ls (list str)) (stop str) (acc (list str))) -> str
+  (cond
+    ((or (null ls) (and (equal stop "      - ") (s/starts-with (car ls) stop))) (string-join (reverse acc) ""))
+    ((equal (car ls) stop) (string-join (reverse (cons (cat (dedent stop 10) "\n") acc)) ""))
+    (t (lines-to (cdr ls) stop (cons (cat (dedent (car ls) 10) "\n") acc)))))
+
+;; Script of the first step of the job in yml whose name starts with name, up to stop.
+(def- script-of ((yml str) (job str) (name str) (stop str)) -> str
+  (let* ((i (string-find yml (cat "\n  " job ":\n") 0)) (j (string-find yml (cat "      - name: " name) i)) (k (string-find yml "        run: |\n" j)))
+    (if (or (fx< i 0) (fx< j i) (fx< k j)) (error (cat job ": no step `" name "`")) (lines-to (s/split-lines (sub yml (fx+ k 15) (len yml))) stop nil))))
+
+;; No outcome depends on how fast the machine is, unless a step takes many seconds: the loops below wait for a file, with a limit only so
+;; that a fault ends them. The install goes on when the waiting step has come to its lock, and what hangs does so until the lab ends it.
+
+;; The stand-in for sudo here. The last apt-get call waits for `waits`, or 5 s when the start waits itself, and then ends as MODE says. It
+;; notes the packages in `done`, and in `apt` the program that goes on in a session of its own. Like the real one, it does not keep the
+;; lock open.
+(def- side-sudo () -> str
+  "#!/usr/bin/env bash
+exec 9>&-
+[ \"$1\" != tee ] || exec cat
+[ \"$1\" != kill ] || { shift; kill \"$@\"; exit; }
+case \" $* \" in *' apt-get '*'install -y -qq '*) ;; *) exit 0 ;; esac
+hang() { setsid bash -c 'for i in $(seq 90); do [ -d \"$RUNNER_TEMP\" ] || exit; sleep 1; done' & echo $! > \"$RUNNER_TEMP/apt\"; }
+if [ $MODE = stall ]; then echo 'E: no such package'; hang; : > \"$RUNNER_TEMP/hangs\"; wait; exit; fi
+for i in $(seq 100); do [ ! -e \"$RUNNER_TEMP/waits\" ] || break; sleep 0.05; done
+case $MODE in
+  fail*) echo 'E: no such package'; exit 100 ;;
+  kill*) hang; kill -9 $PPID; wait; exit ;;
+esac
+while [ \"$1\" != install ]; do shift; done
+for p; do case $p in install|-*) ;; *) echo \"$p\" ;; esac; done > \"$RUNNER_TEMP/done\"
+")
+
+;; The stand-in for flock. A call without the path of the lock is that of the start and goes to the real one. The other is that of the
+;; waiting step: its limit must be `-w 900`, or `limit` is noted, whatever the case. It tells the install when that step is at its lock,
+;; and notes in `free` when the lock is not held although the install still runs. With `stall` it gives up at once, as after 900 s.
+(def- side-flock () -> str
+  "#!/usr/bin/env bash
+real() { PATH=${PATH#*:} flock \"$@\"; }
+lock=$RUNNER_TEMP/pkgs/lock
+case \" $* \" in *\" $lock \"*) ;; *) real \"$@\"; exit ;; esac
+[ \"$1 $2\" = '-w 900' ] || : > \"$RUNNER_TEMP/limit\"
+if [ $MODE = stall ]; then
+  for i in $(seq 600); do [ ! -e \"$RUNNER_TEMP/hangs\" ] || break; sleep 0.05; done
+  real -n \"$lock\" true; exit
+fi
+case $MODE in good|part) ! real -n \"$lock\" true || [ -e \"$RUNNER_TEMP/done\" ] || : > \"$RUNNER_TEMP/free\" ;; esac
+: > \"$RUNNER_TEMP/waits\"
+real \"$@\"
+")
+
+;; The stand-in for dpkg-query. It knows the packages of the install, and all with a MODE that ends with -had, but zstd not whole with `part`.
+(def- side-dpkg () -> str
+  "#!/usr/bin/env bash
+[ \"$1 $2 $3\" = '-W -f ${db:Status-Status}\\n' ] || exit 2
+shift 3
+printf '%s\\n' \"$@\" > \"$RUNNER_TEMP/asked\"
+for p; do
+  if [ \"$MODE $p\" = 'part zstd' ]; then echo half-configured
+  elif [ \"${MODE%-had}\" != \"$MODE\" ] || grep -qxF -- \"$p\" \"$RUNNER_TEMP/done\"; then echo installed; else echo not-installed; fi
+done
+")
+
+;; Runs the two steps like the runner and prints: exit code of the start, whether the install was still running then, exit code of
+;; the wait, whether the install had ended then, whether its output was shown, whether the wait gave up, and what went wrong: the lock
+;; was free too early, the wait has another limit than 900 s, something of the install is left after 2 s, or the step asked for other packages.
+(def- side-lab () -> str
+  "mkdir \"$RUNNER_TEMP\"; a=0; b=0; early=beside; end=whole; said=
+[ $MODE = none ] || bash \"$START\" > /dev/null 2>&1 || a=$?
+[ ! -e \"$RUNNER_TEMP/done\" ] || early=before
+bash \"$WAIT\" > \"$RUNNER_TEMP/out\" 2>&1 || b=$?
+[ -e \"$RUNNER_TEMP/done\" ] || end=missing
+! grep -q 'E: no such package' \"$RUNNER_TEMP/out\" || said=' shown'
+! grep -q 'had not ended after' \"$RUNNER_TEMP/out\" || said=\"$said, gave up\"
+[ ! -e \"$RUNNER_TEMP/free\" ] || said=\"$said, lock free\"
+[ ! -e \"$RUNNER_TEMP/limit\" ] || said=\"$said, other limit\"
+if [ -e \"$RUNNER_TEMP/apt\" ]; then
+  apt=$(cat \"$RUNNER_TEMP/apt\")
+  for i in $(seq 40); do kill -0 $apt 2> /dev/null || break; sleep 0.05; done
+  ! kill -9 $apt 2> /dev/null || said=\"$said, left it\"
+fi
+[ $end = missing ] || cmp -s <(sort \"$RUNNER_TEMP/done\") <(sort \"$RUNNER_TEMP/asked\") || said=\"$said, other packages\"
+echo \"$a $early $b $end$said\"
+")
+
+;; Rows are (name mode wanted). With -had, all packages are in the image already.
+(def- side-cases () -> (list (list str))
+  (list (list "install beside the next steps" "good" "0 beside 0 whole") (list "failed install" "fail" "0 beside 1 missing shown")
+        (list "failed install of what is there" "fail-had" "0 beside 1 missing shown") (list "killed install" "kill" "0 beside 1 missing")
+        (list "killed shell of an install that goes on, of what is there" "kill-had" "0 beside 1 missing")
+        (list "install never started" "none" "0 beside 1 missing, gave up") (list "stalled install" "stall" "0 beside 1 missing shown, gave up")
+        (list "a package that is not whole" "part" "0 beside 1 whole")))
+
+;; Faults of the scripts. Rows are (name mode old new): the case with that mode must report it.
+(def- side-faults () -> (list (list str))
+  (list (list "the install does not hold the lock" "good" "  flock 9\n" "") (list "the end of the install is not checked" "fail-had" "[ -e \"$pk/ok\" ]" "true")
+        (list "the state of the packages is not checked" "part" "[ \"$have\" = installed ]" "true") (list "the wait has no limit" "stall" " -w 900 " " ")
+        (list "the install goes on after the limit" "stall" "sudo kill" "true") (list "a killed shell leaves its install" "kill-had" "sudo kill" "true")
+        (list "what sudo started goes on after the limit" "stall" "; tree $(pgrep -P \"$p\")" "") (list "the install has no group of its own" "stall" "set -m\n" "")
+        (list "the output is not shown" "fail" "cat \"$pk/log\"" "true") (list "the start waits itself" "good" "/dev/null &\n" "/dev/null\n")
+        (list "the wait asks for fewer packages" "good" "need='build-essential " "need='")))
+
+;; The same for the limit of the wait, in every job.
+(def- limit-faults () -> (list (list str))
+  (list (list "a wait of 60 s" "good" " -w 900 " " -w 60 ") (list "a wait of 9000 s" "good" " -w 900 " " -w 9000 ")))
+
+;; A job for sh/run-parallel: #((name wanted kind) argv env cwd limit).
+(type SideJob (tuple (list str) (list str) (? (list (pair str str))) (? str) (? i64)))
+
+;; The job that runs the scripts a and b with mode, in the folder k of dir. kind is "" for a case, "fault" for a change of the scripts
+;; and "same" for a change that changes nothing.
+(def- side-job ((dir str) (k str) (label (list str)) (mode str) (a str) (b str)) -> SideJob (!fs !exec)
+  (let ((d (cat dir "/" k)))
+    (sh/mkdir-p d) (write-file (cat d "/start") a) (write-file (cat d "/wait") b)
+    (vec label (list "env" (cat "PATH=" dir "/side:/usr/bin:/bin") (cat "RUNNER_TEMP=" d "/temp") (cat "START=" d "/start") (cat "WAIT=" d "/wait") (cat "MODE=" mode)
+                     "bash" "-c" (side-lab)) nil nil 60)))
+(def- wanted ((rows (list (list str))) (mode str)) -> str (if (equal (nth 1 (car rows)) mode) (nth 2 (car rows)) (wanted (cdr rows) mode)))
+(def- case-jobs ((dir str) (job str) (a str) (b str) (rows (list (list str)))) -> (list SideJob) (!fs !exec)
+  (if (null rows) nil
+    (let ((row (car rows)))
+      (cons (side-job dir (cat job "." (nth 1 row)) (list (cat (car row) " (" job ")") (nth 2 row) "") (nth 1 row) a b) (case-jobs dir job a b (cdr rows))))))
+(def- fault-jobs ((dir str) (job str) (a str) (b str) (rows (list (list str)))) -> (list SideJob) (!fs !exec)
+  (if (null rows) nil
+    (let* ((row (car rows)) (a1 (s/replace-all a (nth 2 row) (nth 3 row))) (b1 (s/replace-all b (nth 2 row) (nth 3 row))) (same (and (equal a a1) (equal b b1))))
+      (cons (side-job dir (cat job ".fault." (car row)) (list (cat (car row) " (" job ")") (wanted (side-cases) (nth 1 row)) (if same "same" "fault")) (nth 1 row) a1 b1)
+            (fault-jobs dir job a b (cdr rows))))))
+
+;; Every case and the faults of the limit with the scripts of each of jobs, and the other faults with those of the last one.
+(def- all-jobs ((dir str) (yml str) (jobs (list str))) -> (list SideJob) (!fs !exec)
+  (if (null jobs) nil
+    (let ((a (script-of yml (car jobs) "Start the package install" "      - ")) (b (script-of yml (car jobs) "Install host tools" "          fi")))
+      (append (append (case-jobs dir (car jobs) a b (side-cases)) (fault-jobs dir (car jobs) a b (limit-faults)))
+              (if (null (cdr jobs)) (fault-jobs dir (car jobs) a b (side-faults)) (all-jobs dir yml (cdr jobs)))))))
+
+;; Number of results that are wrong: a case with another outcome than the wanted one, or a fault with the same.
+(def- side-fails ((rs (list (tuple (list str) i64 str str i64))) (fails i64)) -> i64 !io
+  (if (null rs) fails
+    (let* ((r (car rs)) (l (at r 0)) (got (s/trim (cat (at r 2) (at r 3)))) (case (equal (nth 2 l) "")) (same (equal got (nth 1 l)))
+           (ok (if case same (and (equal (nth 2 l) "fault") (not same)))))
+      (if ok (print (cat "[OK] " (if case "" "reported: ") (car l) ": " got))
+        (print-err (cat "[FAIL] " (car l) ": got `" got "`, " (if case "want" "as without the fault") " `" (nth 1 l) "`")))
+      (side-fails (cdr rs) (if ok fails (fx+ fails 1))))))
+
+;; Run all cases and faults side by side. Number of failures.
+(def- check-side ((yml str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (or (null (sh/which "flock")) (null (sh/which "pgrep")) (null (sh/which "setsid")))
+    (progn (print "[SKIP] installs beside the checkout: flock, pgrep or setsid not found") 0)
+    (sh/with-temp-dir "apt-side"
+      (lambda (dir)
+        (sh/mkdir-p (cat dir "/side"))
+        (write-file (cat dir "/side/sudo") (side-sudo))
+        (write-file (cat dir "/side/dpkg-query") (side-dpkg))
+        (write-file (cat dir "/side/flock") (side-flock))
+        (sh/chmod "755" (cat dir "/side/flock"))
+        (sh/chmod "755" (cat dir "/side/sudo"))
+        (sh/chmod "755" (cat dir "/side/dpkg-query"))
+        (side-fails (sh/run-parallel 16 (all-jobs dir yml (side-jobs))) 0)))))
+
 ;; Changed workflows. Rows are (name workflow bad): only those with bad may have a problem.
 (def- workflows ((yml str)) -> (list any)
   (let* ((zstd "          apt_install zstd\n") (head "        run: |\n          # Same text") (i (string-find yml "# Same text" 0)) (j (string-find yml "make -j" i))
@@ -316,7 +486,7 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
           (check-faults dir text (faults) 0)
           (progn (print-err (cat "[FAIL] " miss)) 1))))))
 
-(def xa-cli-main () -> i64 (!io !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((yml (read-file ".github/workflows/multi-target.yml")) (lean (read-file ".github/workflows/lean-verify.yml"))
          (bad (append (problems (s/split-lines yml) "" (copy-jobs) "" nil) (problems (s/split-lines lean) "" (lean-copy-jobs) "" nil))))
     (cond
@@ -327,4 +497,4 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
               (text (car (take-copy (s/split-lines (sub yml (fx- i indent) (len yml))) indent nil))))
          (if (fx= (fx+ (check-workflows lean (lean-copy-jobs) (lean-workflows lean)
                          (check-workflows yml (copy-jobs) (append (workflows yml) (exit-rows yml "each step" "        run: |\n          # Same text" (hidden-exits))) 0))
-                       (check-text text)) 0) (progn (print "APT_STALL_PASSED") 0) 1))))))
+                       (fx+ (check-text text) (check-side yml))) 0) (progn (print "APT_STALL_PASSED") 0) 1))))))
