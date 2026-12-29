@@ -8390,6 +8390,8 @@
       (rat run-caps-a64 "audio_regress" "tests/stdlib/media/audio_regress_test.aln" "io,try")
       (ra run-true-peak-live-modes "audio 6M-sample float WAV decode TRUE_PEAK_LIVE <= 128 MiB" "tests/stdlib/media/audio_mem_test.aln" strict
         "AUDIO_MEM_OK" 134217728 (o1 o2 o2gc))
+      (ra run-true-peak-live-modes "audio FLAC encoder keeps eight analysis windows, TRUE_PEAK_LIVE <= 28 MiB" "tests/stdlib/media/audio_enc_mem_test.aln" strict
+        "AUDIO_ENC_MEM_OK" 29360128 (o1 o2 o2gc))
       (ra run-modes "audio_r57 FLAC sync scan stops at the decoder limits" "tests/stdlib/media/audio_r57_regress_test.aln"
         ("--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "audio_r57" "tests/stdlib/media/audio_r57_regress_test.aln" "io,try")

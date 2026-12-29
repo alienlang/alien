@@ -1,0 +1,24 @@
+;;; tests/stdlib/media/audio_enc_mem_test.aln -- Heap bound for the analysis windows a FLAC encoder run keeps: a stream of
+;;; 600 different block sizes needs 600 windows of 8 bytes per sample, 15.8 MB in all and as much as the samples, but only
+;;; the last eight built may stay live. The limit does not change the encoded bytes, so only this test sees it.
+;;; Run: alien -O2 --strict-types --caps none --lib-dir lib --file tests/stdlib/media/audio_enc_mem_test.aln --run main --gc-stats
+
+(import result :as res)
+(import audio_pcm :as pcm)
+(import flac_enc :as fe)
+
+;; Fills v[i ..) with quiet noise, so that every block needs its window.
+(def- noise ((v !i64-vec) (i i64) (st i64)) -> i64-vec
+  (if (fx>= i (len v)) v
+    (let ((s (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))) (noise (i64-vec-set v i (fx- (fxand (fxshr s 12) 63) 32)) (fx+ i 1) s))))
+
+;; The k block sizes from bs up.
+(def- sizes ((bs i64) (k i64)) -> (list i64)
+  (if (fx= k 0) nil (cons bs (sizes (fx+ bs 1) (fx- k 1)))))
+
+;; Encodes one block of each size from 3000 to 3599, 1979700 samples.
+(def main () -> str
+  (let ((o (fe/with-metadata-md5 (fe/with-blocksizes (fe/enc-level 5) (sizes 3000 600)) nil)))
+    (match (fe/flac-encode-opts (pcm/make-pcm 44100 1 16 16 1979700 nil (noise (i64-vec-make 1979700 0) 0 1) (pcm/empty-f64) 0) o)
+      ((res/Ok f) (if (fx> (len f) 1000000) "AUDIO_ENC_MEM_OK" "FAIL: stream too short"))
+      ((res/Err e) (cat "FAIL: " e)))))

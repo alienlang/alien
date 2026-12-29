@@ -1,0 +1,82 @@
+;;; tests/stdlib/media/audio_regress/enc_golden_mods/streams.aln -- FLAC encoder checksums at every chunk length, channel
+;;; extraction, and the analysis windows of variable block sizes and short last blocks.
+
+(module audio_regress.enc_golden_mods.streams
+  (export check-flac-enc-streams)
+  (import result :as res)
+  (import flac_crc :as fc)
+  (import audio_pcm :as pcm)
+  (import flac :as flac)
+  (import flac_enc :as fe)
+  (import audio_regress.fixtures :only (fails))
+  (import audio_regress.enc_golden_mods.checks :only (enc-fill))
+
+  ;; n frames of ch channels of signal kind at amplitude 2^amp.
+  (def- sig ((kind i64) (amp i64) (rate i64) (ch i64) (bits i64) (n i64)) -> pcm/Pcm
+    (pcm/make-pcm rate ch bits (pcm/container-of bits) n nil (enc-fill (i64-vec-make (fx* n ch) 0) 0 (fx* n ch) kind amp bits 0) (pcm/empty-f64) 0))
+
+  ;; The encoded stream when it decodes back to p, else "". The decoder checks both CRCs of each frame with its own tables.
+  (def- enc-back ((p pcm/Pcm) (o fe/FlacEncOpts)) -> str
+    (match (fe/flac-encode-opts p o)
+      ((res/Err _) "")
+      ((res/Ok f) (match (flac/flac-decode f) ((res/Ok q) (if (pcm/pcm-equal p q) f "")) ((res/Err _) "")))))
+
+  ;; The first n in [n, stop) whose frame of raw samples does not decode back, or 0. Raw frames give a chunk of every length.
+  (def- raw-bad ((ch i64) (bits i64) (n i64) (stop i64)) -> i64
+    (cond ((fx>= n stop) 0)
+          ((equal (enc-back (sig 0 (fx- bits 1) 44100 ch bits n) (fe/with-subframes (fe/enc-level 0) 1)) "") n)
+          (t (raw-bad ch bits (fx+ n 1) stop))))
+
+  ;; The first channel count in [ch, 8] with a stream of n to n + 3 frames that does not decode back, or 0.
+  (def- channels-bad ((ch i64) (n i64) (k i64)) -> i64
+    (cond ((fx> ch 8) 0) ((fx> k 3) (channels-bad (fx+ ch 1) n 0))
+          ((equal (enc-back (sig 0 9 48000 ch 16 (fx+ n k)) (fe/with-blocksize (fe/enc-level 2) 64)) "") ch)
+          (t (channels-bad ch n (fx+ k 1)))))
+
+  ;; The sample rates of rs, one for each way to code a rate in the frame header, that do not decode back.
+  (def- rates-bad ((rs (list i64))) -> str
+    (if (null rs) ""
+      (cat (if (equal (enc-back (sig 0 9 (car rs) 2 16 300) (fe/enc-level 0)) "") (cat " " (str (car rs))) "") (rates-bad (cdr rs)))))
+
+  ;; v with 5 in every even place from i: a constant first channel.
+  (def- flat-first ((v !i64-vec) (i i64)) -> i64-vec
+    (if (fx>= i (len v)) v (flat-first (i64-vec-set v i 5) (fx+ i 2))))
+
+  ;; True when a frame decodes back whose first subframe is constant and ends inside a byte, so that the second one makes the
+  ;; window while bits are pending.
+  (def- late-window-ok () -> bool
+    (let ((p (pcm/make-pcm 44100 2 12 16 200 nil (flat-first (enc-fill (i64-vec-make 400 0) 0 400 8 10 12 0) 0) (pcm/empty-f64) 0)))
+      (not (equal (enc-back p (fe/with-stereo (fe/enc-level 5) 0)) ""))))
+
+  ;; Digests of streams at level 5 with these block sizes, as (digest kind amp channels bits frames sizes...), taken before
+  ;; the encoder kept windows from one block to the next.
+  (def- window-rows () -> (list (pair str (list i64)))
+    (list (cons "ff4f4e62" (list 8 14 1 16 3000 64 100 64 333 100)) (cons "b76e5f63" (list 8 14 2 16 6000 16 24 40 72 136 264 520 99 77 55 200))
+          (cons "22d1bdbf" (list 8 20 6 24 1500 256 1024)) (cons "9c979cab" (list 8 14 2 16 5000 700)) (cons "7e00d333" (list 8 22 1 24 4000 2000 150 151 152 2001))
+          (cons "7dfa2274" (list 2 0 8 16 700 4096)) (cons "9d2e9583" (list 4 11 2 16 4600 128 32 33 34 35 36 37 38 39 40 32))))
+
+  ;; First 8 hex digits of the MD5 of the stream of row, or "rt" when it does not decode back.
+  (def- window-digest ((r (list i64)) (sizes (list i64))) -> str
+    (let* ((o (fe/enc-level 5))
+           (f (enc-back (sig (nth 0 r) (nth 1 r) 44100 (nth 2 r) (nth 3 r) (nth 4 r))
+                        (if (null (cdr sizes)) (fe/with-blocksize o (car sizes)) (fe/with-blocksizes o sizes)))))
+      (if (equal f "") "rt" (sub (fc/hex-of (fc/md5 f)) 0 8))))
+
+  ;; The rows whose digest differs from the expected one.
+  (def- windows-bad ((xs (list (pair str (list i64)))) (acc str)) -> str
+    (if (null xs) acc
+      (let* ((r (cdr (car xs))) (d (window-digest r (cdr (cdr (cdr (cdr (cdr r))))))))
+        (windows-bad (cdr xs) (if (equal d (car (car xs))) acc (cat acc " " (str r) "=" d))))))
+
+  ;; Raw frames of every length around the chunk size where the CRC changes method, with and without a last partial byte and
+  ;; a second chunk, then every channel count, header form and window order.
+  (def check-flac-enc-streams () -> str
+    (let ((r8 (raw-bad 1 8 1 460)) (r12 (raw-bad 2 12 1 330)) (r5 (raw-bad 3 5 290 420)) (chs (channels-bad 1 125 0))
+          (rates (rates-bad (list 44100 12345 255000 655350 1048575))) (wins (windows-bad (window-rows) "")))
+      (fails (list (cons (fx= r8 0) (cat "8-bit raw frame of " (str r8) " samples")) (cons (fx= r12 0) (cat "12-bit stereo raw frame of " (str r12) " samples"))
+                   (cons (fx= r5 0) (cat "5-bit raw frame of " (str r5) " samples")) (cons (fx= chs 0) (cat "stream of " (str chs) " channels"))
+                   (cons (equal rates "") (cat "sample rates" rates))
+                   (cons (not (equal (enc-back (sig 0 5 44100 1 16 34000) (fe/with-blocksize (fe/enc-level 0) 16)) "")) "stream of 2125 frames")
+                   (cons (late-window-ok) "window made after a constant subframe")
+                   (cons (equal wins "") (cat "encoded bytes changed:" wins))))))
+)

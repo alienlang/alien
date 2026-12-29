@@ -24,7 +24,6 @@
 
   (import result :as res)
   (import audio_pcm :as pcm)
-  (import flac_crc :as fc)
   (import flac_meta :as fm)
   (import flac_lpc :as lpc)
 
@@ -127,8 +126,9 @@
   ;; A subframe is written into one zero-filled u8-vec sized from its plan, whose bit count is an upper bound. A bit
   ;; position bp names the next bit, and every bit from bp on is zero, so a run of zeros only moves bp.
 
-  ;; Pending output: finished chunks (newest first) and up to 7 pending bits, right-aligned.
-  (struct BitW (chunks (list str)) (acc i64) (an i64))
+  ;; Pending output: finished chunks (newest first) and up to 7 pending bits, right-aligned. rem and par are the CRC-16
+  ;; state of the chunks (see crc-step); wins holds the analysis windows made so far, newest first, as (size . window).
+  (struct BitW (chunks (list str)) (acc i64) (an i64) (rem i64) (par i64) (wins (list (pair i64 f64-vec))))
 
   ;; Zero-call inline u64-to-fixnum conversion when mask < 2^60 proves the value fits in a 61-bit fixnum.
   (defmacro u64-fx (x mask)
@@ -159,6 +159,69 @@
   ;; Branch-free zigzag fold in unboxed u64: (r << 1) ^ (r >> 63).
   (defmacro u64-fold (r)
     `(let ((r# ,r)) (u64-xor (u64-shl r# 1) (u64-sar r# 63))))
+
+  ;; Checksums
+  ;; The CRC-16 polynomial is (x + 1) * q with q = x^15 + x + 1, so the bytes written so far are kept as rem, a value of up
+  ;; to 22 bits that equals them modulo q, and par, whose bit count has their parity (the value modulo x + 1). Squaring
+  ;; q repeatedly gives sparse powers: x^30 = x^2 + 1, x^64 = x^8 + x^4 and x^960 = x^64 + 1. The last one moves a whole word
+  ;; 14 and 15 words ahead with two xors, so no table is needed.
+
+  ;; v below 2^36 modulo q, down to 22 bits (15 bits for v below 2^29).
+  (defmacro crc-mod (v) `(let* ((v# ,v) (h# (fxshr v# 15))) (fxxor (fxand v# 32767) (fxxor h# (fxshl h# 1)))))
+
+  ;; rem after one more byte b.
+  (defmacro crc-step (rem b) `(crc-mod (fxxor (fxshl ,rem 8) ,b)))
+
+  ;; The two halves of an unboxed word xored into a fixnum of the same parity.
+  (defmacro half-xor (x) `(let ((x# ,x)) (u64-fx (u64-xor x# (u64-shr x# 32)) 4294967295)))
+
+  ;; CRC-16 state (rem par) after s[i ..), a big-endian word at a time while they last.
+  (def- crc-words ((s str) (i i64) (rem i64) (par i64)) -> (values i64 i64)
+    (cond
+      ((fx<= (fx+ i 8) (len s))
+       (let* ((w (u64-bswap (bytes-u64-at s i))) (h (u64-fx (u64-shr w 30) 17179869183)))
+         (crc-words s (fx+ i 8)
+                    (crc-mod (fxxor (fxxor (u64-fx w 1073741823) (fxxor h (fxshl h 2))) (fxxor (fxshl rem 8) (fxshl rem 4))))
+                    (fxxor par (half-xor w)))))
+      ((fx>= i (len s)) (values rem par))
+      (t (let ((b (byte s i))) (crc-words s (fx+ i 1) (crc-step rem b) (fxxor par b))))))
+
+  ;; Folds the whole 120-byte blocks of s from byte i into the 15 words of y, which stand for the bytes so far. A block moves
+  ;; them 15 words ahead: x^960 = x^64 + 1 adds to each word the one after it, and the first word, which would leave y, goes
+  ;; to the last two. k is the next word of y to replace, five per step; par collects the parity of s.
+  (def- crc-fold ((y !u8-vec) (s str) (i i64) (k i64) (par i64)) -> (values i64 i64)
+    (cond
+      ((fx< k 120)
+       (let* ((a (bytes-u64-at s (fx+ i k))) (b (bytes-u64-at s (fx+ i (fx+ k 8)))) (c (bytes-u64-at s (fx+ i (fx+ k 16))))
+              (d (bytes-u64-at s (fx+ i (fx+ k 24)))) (e (bytes-u64-at s (fx+ i (fx+ k 32))))
+              (y1 (u8-vec-u64-at y (fx+ k 8))) (y2 (u8-vec-u64-at y (fx+ k 16))) (y3 (u8-vec-u64-at y (fx+ k 24)))
+              (y4 (u8-vec-u64-at y (fx+ k 32))) (y5 (u8-vec-u64-at y (fx+ k 40)))
+              ((o0 !u8-vec) (u8-vec-set-u64 y k (u64-xor a (u64-xor (u8-vec-u64-at y k) y1))))
+              ((o1 !u8-vec) (u8-vec-set-u64 o0 (fx+ k 8) (u64-xor b (u64-xor y1 y2))))
+              ((o2 !u8-vec) (u8-vec-set-u64 o1 (fx+ k 16) (u64-xor c (u64-xor y2 y3))))
+              ((o3 !u8-vec) (u8-vec-set-u64 o2 (fx+ k 24) (u64-xor d (u64-xor y3 y4)))))
+         (crc-fold (u8-vec-set-u64 o3 (fx+ k 32) (u64-xor e (u64-xor y4 y5))) s i (fx+ k 40)
+                   (fxxor par (half-xor (u64-xor (u64-xor a b) (u64-xor c (u64-xor d e))))))))
+      ((fx<= (fx+ i 240) (len s))
+       (crc-fold (u8-vec-set-u64 y 112 (u64-xor (u8-vec-u64-at y 112) (u8-vec-u64-at y 0))) s (fx+ i 120) 0 par))
+      (t (bind (r _p) (crc-words (bytes-from-tvec y 0 120) 0 0 0) (crc-words s (fx+ i 120) r par)))))
+
+  ;; CRC-16 state after the chunk s. The blocks of a long chunk are folded onto 15 words, with rem as the word before them;
+  ;; word 16 of y stays 0.
+  (def- crc-chunk ((s str) (rem i64) (par i64)) -> (values i64 i64)
+    (if (fx< (len s) 240) (crc-words s 0 rem par)
+      (crc-fold (u8-vec-set-u64 (u8-vec-make 128 0) 112 (u64-bswap rem)) s 0 0 par)))
+
+  ;; The CRC-16 of a state: rem * x^16 modulo q, plus q when the parity differs.
+  (def- crc-value ((rem i64) (par i64)) -> i64
+    (let ((r (crc-mod (fxxor (fxshl rem 2) (fxshl rem 1)))))
+      (if (fx= (fxand (fx+ (i64-popcnt r) (i64-popcnt par)) 1) 0) r (fxxor r 32771))))
+
+  ;; CRC-8 of s[i ..) from c (polynomial x^8 + x^2 + x + 1).
+  (def- crc8-from ((s str) (i i64) (c i64)) -> i64
+    (if (fx>= i (len s)) c
+      (let* ((x (fxxor c (byte s i))) (p (fxxor x (fxxor (fxshl x 1) (fxshl x 2)))) (h (fxshr p 8)))
+        (crc8-from s (fx+ i 1) (fxxor (fxand p 255) (fxxor h (fxxor (fxshl h 1) (fxshl h 2))))))))
 
   ;; Small integer helpers
 
@@ -709,18 +772,30 @@
            ((o2 !u8-vec) (if (fx> w 0) (put o1 (fx- b1 1) 1 1) o1))
            ((o3 !u8-vec) (if (null px) (put-body o2 b1 pl x0 res0 bs) (put-body o2 b1 pl px res0 bs)))
            (bp (fxshr (saved o3) 20)) (wp (fxshr bp 3)) (n (fxand bp 7))
-           (acc (fxshr (u8-vec-ref o3 wp) (fx- 8 n))))
-      (make-bitw (cons (bytes-from-tvec o3 0 wp) (bitw-chunks b)) acc n)))
+           (acc (fxshr (u8-vec-ref o3 wp) (fx- 8 n))) (s (bytes-from-tvec o3 0 wp)))
+      (bind (rem par) (crc-chunk s (bitw-rem b) (bitw-par b))
+        (make-bitw (cons s (bitw-chunks b)) acc n rem par (bitw-wins b)))))
 
   ;; Frames
 
-  ;; Per-stream encoder context: options resolved for this stream, Tukey window, and prebuilt CRC-8 table.
+  ;; Per-stream encoder context: options resolved for this stream and the Tukey window of the main block size.
   (struct EncCtx (pmax i64) (max-lpc i64) (precision i64) (escape bool) (subframes i64) (stereo i64)
-                 (win f64-vec) (win-bs i64) (tb8 i64-vec))
+                 (win f64-vec) (win-bs i64))
 
-  ;; The analysis window for block size bs (cached for the main block size).
-  (def- window-for ((o EncCtx) (bs i64)) -> f64-vec
-    (if (fx= bs (encctx-win-bs o)) (encctx-win o) (lpc/tukey bs 0.5)))
+  ;; The window of size bs in ws, or an empty vector.
+  (def- find-window ((ws (list (pair i64 f64-vec))) (bs i64)) -> f64-vec
+    (cond ((null ws) (f64-vec-make 0 0.0)) ((fx= (car (car ws)) bs) (cdr (car ws))) (t (find-window (cdr ws) bs))))
+
+  ;; The first k windows of ws.
+  (def- first-windows ((ws (list (pair i64 f64-vec))) (k i64)) -> (list (pair i64 f64-vec))
+    (if (or (fx= k 0) (null ws)) nil (cons (car ws) (first-windows (cdr ws) (fx- k 1)))))
+
+  ;; b with the window of block size bs among its windows. It is computed at most once per frame, and the last eight windows
+  ;; built carry over to later frames, because a window costs as much as encoding its block. Using one does not renew it.
+  (def- with-window ((b BitW) (bs i64)) -> BitW
+    (if (fx> (len (find-window (bitw-wins b) bs)) 0) b
+      (make-bitw (bitw-chunks b) (bitw-acc b) (bitw-an b) (bitw-rem b) (bitw-par b)
+                 (cons (cons bs (lpc/tukey bs 0.5)) (first-windows (bitw-wins b) 7)))))
 
   ;; Tail scalar stereo extraction with fused signed bps-bit range check; writes 1 to out[bs] if any sample overflows. Scalar tail for stereo extraction with fused bps-bit signed range check (out #0 -> zero PWF).
   (def- extract2-chk-tail ((out !i64-vec) (v i64-vec) (i i64) (bs i64) (base i64) (bps i64) (ovf int)) -> !i64-vec
@@ -746,33 +821,24 @@
              ((o2 !i64-vec) (i64-vec-set o1 (fx+ i 2) x2)))
         (extract2-chk (i64-vec-set o2 (fx+ i 3) x3) v (fx+ i 4) bs base bps ov1))))
 
-  ;; Tail scalar stereo extraction without range check (used on non-stereo fallback paths already checked upfront).
-  (def- extract2-tail ((v i64-vec) (out !i64-vec) (i i64) (bs i64) (base i64)) -> !i64-vec
-    (if (fx>= i bs) out
-      (extract2-tail v (i64-vec-set out i (u64->i64 (u64 (i64-vec-ref v (fx+ base (fxshl i 1)))))) (fx+ i 1) bs base)))
-
-  ;; 4x-unrolled stereo extraction from interleaved v starting at base with stride 2 in unboxed u64.
-  (def- extract2 ((v i64-vec) (out !i64-vec) (i i64) (bs4 i64) (bs i64) (base i64)) -> !i64-vec
-    (if (fx> i bs4)
-      (extract2-tail v out i bs base)
-      (let* ((p (fx+ base (fxshl i 1)))
-             ((o0 !i64-vec) (i64-vec-set out i (u64->i64 (u64 (i64-vec-ref v p)))))
-             ((o1 !i64-vec) (i64-vec-set o0 (fx+ i 1) (u64->i64 (u64 (i64-vec-ref v (fx+ p 2))))))
-             ((o2 !i64-vec) (i64-vec-set o1 (fx+ i 2) (u64->i64 (u64 (i64-vec-ref v (fx+ p 4)))))))
-        (extract2 v (i64-vec-set o2 (fx+ i 3) (u64->i64 (u64 (i64-vec-ref v (fx+ p 6))))) (fx+ i 4) bs4 bs base))))
-
   ;; Copies v[base + i] into out[i] for i in [i, bs).
   (def- extract1 ((out !i64-vec) (v i64-vec) (i i64) (bs i64) (base i64)) -> !i64-vec
-    (if (fx>= i bs) out (extract1 (i64-vec-set out i (u64->i64 (u64-or 0 (i64-vec-ref v (fx+ base i))))) v (fx+ i 1) bs base)))
+    (if (fx>= i bs) out (extract1 (i64-vec-set out i (i64-vec-ref v (fx+ base i))) v (fx+ i 1) bs base)))
 
-  ;; Extracts channel ch of frames [start, start + bs) of interleaved samples v in unboxed u64.
-  (def- extract ((v i64-vec) (out !i64-vec) (i i64) (bs i64) (start i64) (ch i64) (nch i64)) -> !i64-vec
+  ;; Copies every nch-th sample of v from p into out[i .. bs), four at a time while they last.
+  (def- extract-n ((out !i64-vec) (v i64-vec) (i i64) (bs i64) (p i64) (nch i64)) -> !i64-vec
     (cond
-      ((fx= nch 1) (extract1 out v i bs start))
-      ((fx= nch 2) (extract2 v out i (fx- bs 4) bs (fx+ (fxshl start 1) ch)))
+      ((fx<= (fx+ i 4) bs)
+       (let* ((p1 (fx+ p nch)) (p2 (fx+ p1 nch)) (p3 (fx+ p2 nch))
+              ((o0 !i64-vec) (i64-vec-set out i (i64-vec-ref v p))) ((o1 !i64-vec) (i64-vec-set o0 (fx+ i 1) (i64-vec-ref v p1)))
+              ((o2 !i64-vec) (i64-vec-set o1 (fx+ i 2) (i64-vec-ref v p2))))
+         (extract-n (i64-vec-set o2 (fx+ i 3) (i64-vec-ref v p3)) v (fx+ i 4) bs (fx+ p3 nch) nch)))
       ((fx>= i bs) out)
-      (t (extract v (i64-vec-set out i (u64->i64 (u64 (i64-vec-ref v (fx+ (fx* (fx+ start i) nch) ch)))))
-                  (fx+ i 1) bs start ch nch))))
+      (t (extract-n (i64-vec-set out i (i64-vec-ref v p)) v (fx+ i 1) bs (fx+ p nch) nch))))
+
+  ;; Extracts channel ch of the bs frames of interleaved samples v at start.
+  (def- extract ((v i64-vec) (out !i64-vec) (bs i64) (start i64) (ch i64) (nch i64)) -> !i64-vec
+    (if (fx= nch 1) (extract1 out v 0 bs start) (extract-n out v 0 bs (fx+ (fx* start nch) ch) nch)))
 
   ;; Computes side channel (l - r) into out[0 .. bs) in unboxed u64.
   (def- combine-side ((l &i64-vec) (r &i64-vec) (out !i64-vec) (i i64) (bs i64)) -> !i64-vec
@@ -831,8 +897,8 @@
   (def- push-cont ((sb !strbuf) (v i64) (k i64)) -> !strbuf
     (if (fx< k 0) sb (push-cont (strbuf-push-byte! sb (fxor 128 (fxand (fxshr v (fx* 6 k)) 63))) v (fx- k 1))))
 
-  ;; The frame header bytes, CRC-8 included using prebuilt tb8 (zero per-frame crc8-table rebuilds).
-  (def- frame-header ((bs i64) (rate i64) (assign i64) (bps i64) (num i64) (variable bool) (tb8 i64-vec)) -> str
+  ;; The frame header bytes, CRC-8 included.
+  (def- frame-header ((bs i64) (rate i64) (assign i64) (bps i64) (num i64) (variable bool)) -> str
     (let* ((bc (bs-code bs)) (rc (rate-code rate))
            ((s0 !strbuf) (strbuf-new 16))
            ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s0 255) (if variable 249 248)))
@@ -846,7 +912,7 @@
                                ((fx= rc 14) (strbuf-push-byte! (strbuf-push-byte! s4 (fxshr (fx/ rate 10) 8)) (fxand (fx/ rate 10) 255)))
                                (t s4)))
            (h (strbuf-to-str s5)))
-      (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new 17) h) (fc/crc8-with tb8 h 0 (len h))))))
+      (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new 17) h) (crc8-from h 0 0)))))
 
   ;; Shared pre-LPC subframe analysis: computes wasted bits, optional shifted x, and returns (values mode w sbps xown) where mode is 0=CONSTANT, 1=VERBATIM, 2=FIXED-only, 3=LPC-first.
   (def- prep-subframe ((x0 &i64-vec) (bs i64) (bps i64) (o EncCtx)) -> (values i64 i64 i64 (? i64-vec))
@@ -909,35 +975,17 @@
                  best0)))
       (write-subframe b pl x0 res1 bs)))
 
-  ;; Continues running slicing-by-16 CRC-16 over a list of byte chunks (zero copy).
-  (def- crc16-chunks ((tb16 i32-vec) (cs (list str)) (c i64)) -> i64
-    (if (null cs) c
-      (let ((s (car cs)))
-        (crc16-chunks tb16 (cdr cs) (fc/crc16-update16 tb16 c s 0 (len s))))))
+  ;; A frame's first BitW: its header, with the windows ws of earlier frames.
+  (def- start-frame ((h str) (ws (list (pair i64 f64-vec)))) -> BitW
+    (bind (rem par) (crc-words h 0 0 0) (make-bitw (list h) 0 0 rem par ws)))
 
-  ;; CRC-16 of s[i .. n) from c, half a byte per table lookup; tb[v] is the CRC-16 of the four bits v.
-  (def- crc16-nibbles ((tb i64-vec) (s str) (i i64) (n i64) (c i64)) -> i64
-    (if (fx>= i n) c
-      (let* ((b (byte s i)) (d (fxxor (fxand (fxshl c 4) 65535) (i64-vec-ref tb (fxxor (fxshr c 12) (fxshr b 4))))))
-        (crc16-nibbles tb s (fx+ i 1) n (fxxor (fxand (fxshl d 4) 65535) (i64-vec-ref tb (fxxor (fxshr d 12) (fxand b 15))))))))
-
-  ;; CRC-16 of a short string with a 16-entry table.
-  (def- crc16-short ((s str)) -> i64
-    (crc16-nibbles (i64-vec-from-list (list 0 32773 32783 10 32795 30 20 32785 32819 54 60 32825 40 32813 32807 34)) s 0 (len s) 0))
-
-  ;; The CRC-16 table for a layout of ch-channel frames of bits-bit samples. It is empty for a single frame of at most
-  ;; 1200 bytes of samples: filling 4096 entries takes longer than such a frame, so finish-frame uses crc16-short.
-  (def- crc16-table-for ((lay (list (list i64))) (ch i64) (bits i64)) -> i32-vec
-    (if (or (null lay) (and (null (cdr lay)) (fx<= (fx* (fx* ch bits) (car (cdr (car lay)))) 9600))) (i32-vec-make 0 0) (fc/crc16-table16)))
-
-  ;; Finalizes a frame's BitW into bytes with trailing CRC-16 in a single bytes-concat (no double copy of body).
-  (def- finish-frame ((b1 BitW) (tb16 i32-vec)) -> str
-    (let* ((an (bitw-an b1))
-           (last (if (fx= an 0) "" (bytes-byte (fxshl (bitw-acc b1) (fx- 8 an)))))
-           (cs (reverse (cons last (bitw-chunks b1))))
-           (crc (if (fx= (len tb16) 0) (crc16-short (bytes-concat cs)) (crc16-chunks tb16 cs 0)))
-           (tail (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (fxshr crc 8)) (fxand crc 255)))))
-      (bytes-concat (append cs (list tail)))))
+  ;; Finalizes a frame's BitW into bytes: the last partial byte, then the CRC-16.
+  (def- finish-frame ((b BitW)) -> str
+    (let* ((an (bitw-an b)) (last (fxshl (bitw-acc b) (fx- 8 an))) (rem (bitw-rem b)) (par (bitw-par b))
+           (crc (if (fx= an 0) (crc-value rem par) (crc-value (crc-step rem last) (fxxor par last))))
+           ((sb !strbuf) (if (fx= an 0) (strbuf-new 3) (strbuf-push-byte! (strbuf-new 3) last))))
+      (bytes-concat (reverse (cons (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! sb (fxshr crc 8)) (fxand crc 255)))
+                                   (bitw-chunks b))))))
 
   ;; Thin scratch-threading wrapper: calls prep-subframe, window-into-pcm, solve-lpc-q (lag-dot-w8), lpc-residual-into (reusing xpk-in scratch for pre-packed SWAR), and finish-lpc-subframe while keeping (resbuf, xpkbuf, ybuf) affine.
   (defmacro enc-subframe-scratch (b-in x0 bs bps o fo res-in xpk-in y-in b-out res-out xpk-out y-out body)
@@ -963,11 +1011,12 @@
                ,body))))))
 
   ;; Standalone subframe emitter (used for partial tail frames, mono, > 2 channels, and variable-blocksize streams).
-  (def- emit-subframe-fresh ((b BitW) (x0 &i64-vec) (bs i64) (bps i64) (o EncCtx) (fo i64)) -> BitW
+  (def- emit-subframe-fresh ((b0 BitW) (x0 &i64-vec) (bs i64) (bps i64) (o EncCtx) (fo i64)) -> BitW
     (bind (mode w sbps xown) (prep-subframe x0 bs bps o)
       (if (not (fx= mode 3))
-        (write-simple-subframe b mode w sbps xown x0 x0 bs o fo)
-        (let* ((win (window-for o bs))
+        (write-simple-subframe b0 mode w sbps xown x0 x0 bs o fo)
+        (let* ((main (fx= bs (encctx-win-bs o))) (b (if main b0 (with-window b0 bs)))
+               (win (if main (encctx-win o) (find-window (bitw-wins b) bs)))
                ((y0 !f64-vec) (if (null xown) (lpc/window-into-pcm x0 win (f64-vec-make bs 0.0) bs)
                                 (lpc/window-into-pcm xown win (f64-vec-make bs 0.0) bs))))
           (bind (ord sh prec cf) (solve-lpc-q y0 bs sbps o)
@@ -982,12 +1031,14 @@
                       (i64-vec-make 0 0))))
               (finish-lpc-subframe b x0 res1 bs w sbps xown o fo ord sh prec cf)))))))
 
-  ;; Standalone frame encoder for partial tail frames, mono, > 2 channels, and variable-blocksize streams.
-  (def- encode-frame-fresh ((p pcm/Pcm) (o EncCtx) (start i64) (bs i64) (num i64) (variable bool) (tb16 i32-vec)) -> str
+  ;; Standalone frame encoder for partial tail frames, mono, > 2 channels, and variable-blocksize streams; ws holds windows
+  ;; of earlier frames and the result those to keep.
+  (def- encode-frame-fresh ((p pcm/Pcm) (o EncCtx) (start i64) (bs i64) (num i64) (variable bool)
+                            (ws (list (pair i64 f64-vec)))) -> BitW
     (let* ((nch (pcm/pcm-channels p)) (bps (pcm/pcm-bits p)) (v (pcm/pcm-samples p))
            (stereo (and (fx= nch 2) (not (fx= (encctx-stereo o) 0)) (fx< bps 32)))
-           (l (extract v (i64-vec-make bs 0) 0 bs start 0 nch))
-           (r (if (fx>= nch 2) (extract v (i64-vec-make bs 0) 0 bs start 1 nch) l))
+           (l (extract v (i64-vec-make bs 0) bs start 0 nch))
+           (r (if (fx>= nch 2) (extract v (i64-vec-make bs 0) bs start 1 nch) l))
            (use-lpc (and (fx= (encctx-subframes o) 0) (fx> (encctx-max-lpc o) 0) (fx>= bs 3)))
            (pk (cond
                  ((not stereo) (list (fx- nch 1) -1 -1))
@@ -996,28 +1047,26 @@
                  (t (pick-stereo (encctx-stereo o) l r (combine l r (i64-vec-make bs 0) bs nil)
                                  (combine l r (i64-vec-make bs 0) bs t) bs))))
            (assign (car pk)) (o0 (car (cdr pk))) (o1 (car (cdr (cdr pk))))
-           (h (frame-header bs (pcm/pcm-rate p) assign bps num variable (encctx-tb8 o)))
-           (b0 (make-bitw (list h) 0 0))
-           (b1 (case assign
-                 ((8) (let* ((s (combine l r (i64-vec-make bs 0) bs nil))
-                             (b2 (emit-subframe-fresh b0 l bs bps o o0)))
-                        (emit-subframe-fresh b2 s bs (fx+ bps 1) o o1)))
-                 ((9) (let* ((s (combine l r (i64-vec-make bs 0) bs nil))
-                             (b2 (emit-subframe-fresh b0 s bs (fx+ bps 1) o o0)))
-                        (emit-subframe-fresh b2 r bs bps o o1)))
-                 ((10) (let* ((m (combine l r (i64-vec-make bs 0) bs t))
-                              (s (combine l r (i64-vec-make bs 0) bs nil))
-                              (b2 (emit-subframe-fresh b0 m bs bps o o0)))
-                         (emit-subframe-fresh b2 s bs (fx+ bps 1) o o1)))
-                 (else (write-channels b0 p o start bs 0 l r o0 o1)))))
-      (finish-frame b1 tb16)))
+           (b0 (start-frame (frame-header bs (pcm/pcm-rate p) assign bps num variable) ws)))
+      (case assign
+        ((8) (let* ((s (combine l r (i64-vec-make bs 0) bs nil))
+                    (b2 (emit-subframe-fresh b0 l bs bps o o0)))
+               (emit-subframe-fresh b2 s bs (fx+ bps 1) o o1)))
+        ((9) (let* ((s (combine l r (i64-vec-make bs 0) bs nil))
+                    (b2 (emit-subframe-fresh b0 s bs (fx+ bps 1) o o0)))
+               (emit-subframe-fresh b2 r bs bps o o1)))
+        ((10) (let* ((m (combine l r (i64-vec-make bs 0) bs t))
+                     (s (combine l r (i64-vec-make bs 0) bs nil))
+                     (b2 (emit-subframe-fresh b0 m bs bps o o0)))
+                (emit-subframe-fresh b2 s bs (fx+ bps 1) o o1)))
+        (else (write-channels b0 p o start bs 0 l r o0 o1)))))
 
   ;; Writes independent channels ch.. of a frame (channels 0 and 1 reuse the extracted blocks).
   (def- write-channels ((b BitW) (p pcm/Pcm) (o EncCtx) (start i64) (bs i64) (ch i64) (l i64-vec) (r i64-vec) (o0 i64) (o1 i64)) -> BitW
     (let ((nch (pcm/pcm-channels p)) (bps (pcm/pcm-bits p)))
       (if (fx>= ch nch) b
         (let ((x (cond ((fx= ch 0) l) ((fx= ch 1) r)
-                       (t (extract (pcm/pcm-samples p) (i64-vec-make bs 0) 0 bs start ch nch)))))
+                       (t (extract (pcm/pcm-samples p) (i64-vec-make bs 0) bs start ch nch)))))
           (write-channels (emit-subframe-fresh b x bs bps o (cond ((fx= ch 0) o0) ((fx= ch 1) o1) (t -1)))
                           p o start bs (fx+ ch 1) l r o0 o1)))))
 
@@ -1068,7 +1117,7 @@
   ;; phase == 0: extracts & range-checks frame (l1, r1), chooses stereo assignment, and reorders buffers into (lbuf, rbuf)
   ;;   passing meta = (bp0 | (bp1 << 8) | ((o0 + 1) << 16) | ((o1 + 1) << 24)) to phase == 1.
   ;; phase == 1: encodes the two channels (lbuf at bp0, rbuf at bp1) using enc-subframe-scratch only twice (compact Wasm32).
-  (def- encode-run-stereo ((p pcm/Pcm) (variable bool) (cx EncCtx) (tb i32-vec) (run (list (list i64))) (acc (list EncFrame))
+  (def- encode-run-stereo ((p pcm/Pcm) (variable bool) (cx EncCtx) (run (list (list i64))) (acc (list EncFrame))
                            (phase i64) (bcur BitW) (meta i64)
                            (lbuf !i64-vec) (rbuf !i64-vec) (sbuf !i64-vec) (mbuf !i64-vec)
                            (resbuf !i64-vec) (ybuf !f64-vec)) -> (list EncFrame)
@@ -1079,8 +1128,8 @@
               (o0 (fx- (fxand (fxshr meta 16) 255) 1)) (o1 (fx- (fxand (fxshr meta 24) 255) 1)))
          (enc-subframe-scratch bcur lbuf bs bp0 cx o0 resbuf sbuf ybuf b1 res1 xp1 y1
            (enc-subframe-scratch b1 rbuf bs bp1 cx o1 res1 xp1 y1 b2 res2 xp2 y2
-             (encode-run-stereo p variable cx tb (cdr run)
-                                (cons (make-encframe (finish-frame b2 tb) start bs) acc)
+             (encode-run-stereo p variable cx (cdr run)
+                                (cons (make-encframe (finish-frame b2) start bs) acc)
                                 0 bcur 0 lbuf rbuf xp2 mbuf res2 y2)))))
       ((null run) (reverse acc))
       (t
@@ -1089,9 +1138,9 @@
          (if (not (fx= bs (encctx-win-bs cx)))
            (if (not (slice-in-range? v (fxshl start 1) (fxshl (fx+ start bs) 1) bps))
              (list (make-encframe "" 0 -1))
-             (encode-run-stereo p variable cx tb (cdr run)
-                                (cons (make-encframe (encode-frame-fresh p cx start bs num variable tb) start bs) acc)
-                                0 bcur 0 lbuf rbuf sbuf mbuf resbuf ybuf))
+             (let ((b1 (encode-frame-fresh p cx start bs num variable (bitw-wins bcur))))
+               (encode-run-stereo p variable cx (cdr run) (cons (make-encframe (finish-frame b1) start bs) acc)
+                                  0 (make-bitw nil 0 0 0 0 (bitw-wins b1)) 0 lbuf rbuf sbuf mbuf resbuf ybuf)))
            (let* (((l1 !i64-vec) (extract2-chk lbuf v 0 bs (fxshl start 1) bps 0))
                   ((r1 !i64-vec) (extract2-chk rbuf v 0 bs (fx+ (fxshl start 1) 1) bps 0)))
              (if (or (not (fx= (i64-vec-ref l1 bs) 0)) (not (fx= (i64-vec-ref r1 bs) 0)))
@@ -1110,35 +1159,37 @@
                       ((s2 !i64-vec) (if (and (not do-pick) (or (fx= assign 8) (fx= assign 9) (fx= assign 10)))
                                        (combine-side l1 r1 s1 0 bs) s1))
                       ((m2 !i64-vec) (if (and (not do-pick) (fx= assign 10)) (combine-mid l1 r1 m1 0 bs) m1))
-                      (b0 (make-bitw (list (frame-header bs (pcm/pcm-rate p) assign bps num variable (encctx-tb8 cx))) 0 0))
+                      (b0 (start-frame (frame-header bs (pcm/pcm-rate p) assign bps num variable) (bitw-wins bcur)))
                       (om (fxor (fxshl (fx+ o0 1) 16) (fxshl (fx+ o1 1) 24))))
                  (case assign
-                   ((8) (encode-run-stereo p variable cx tb run acc 1 b0 (fxor bps (fxor (fxshl (fx+ bps 1) 8) om))
+                   ((8) (encode-run-stereo p variable cx run acc 1 b0 (fxor bps (fxor (fxshl (fx+ bps 1) 8) om))
                                            l1 s2 r1 m2 resbuf ybuf))
-                   ((9) (encode-run-stereo p variable cx tb run acc 1 b0 (fxor (fx+ bps 1) (fxor (fxshl bps 8) om))
+                   ((9) (encode-run-stereo p variable cx run acc 1 b0 (fxor (fx+ bps 1) (fxor (fxshl bps 8) om))
                                            s2 r1 l1 m2 resbuf ybuf))
-                   ((10) (encode-run-stereo p variable cx tb run acc 1 b0 (fxor bps (fxor (fxshl (fx+ bps 1) 8) om))
+                   ((10) (encode-run-stereo p variable cx run acc 1 b0 (fxor bps (fxor (fxshl (fx+ bps 1) 8) om))
                                             m2 s2 l1 r1 resbuf ybuf))
-                   (else (encode-run-stereo p variable cx tb run acc 1 b0 (fxor bps (fxor (fxshl bps 8) om))
+                   (else (encode-run-stereo p variable cx run acc 1 b0 (fxor bps (fxor (fxshl bps 8) om))
                                             l1 r1 s2 m2 resbuf ybuf)))))))))))
 
-  ;; Generic frame loop for non-stereo runs (checks range on each frame slice).
-  (def- encode-run-any ((p pcm/Pcm) (variable bool) (cx EncCtx) (tb i32-vec) (run (list (list i64))) (acc (list EncFrame))) -> (list EncFrame)
+  ;; Generic frame loop for non-stereo runs (checks range on each frame slice); ws holds the windows made so far.
+  (def- encode-run-any ((p pcm/Pcm) (variable bool) (cx EncCtx) (run (list (list i64))) (ws (list (pair i64 f64-vec)))
+                        (acc (list EncFrame))) -> (list EncFrame)
     (if (null run) (reverse acc)
       (let* ((f (car run)) (start (car f)) (bs (car (cdr f))) (num (car (cdr (cdr f))))
              (nch (pcm/pcm-channels p)))
         (if (not (slice-in-range? (pcm/pcm-samples p) (fx* start nch) (fx* (fx+ start bs) nch) (pcm/pcm-bits p)))
           (list (make-encframe "" 0 -1))
-          (encode-run-any p variable cx tb (cdr run) (cons (make-encframe (encode-frame-fresh p cx start bs num variable tb) start bs) acc))))))
+          (let ((b (encode-frame-fresh p cx start bs num variable ws)))
+            (encode-run-any p variable cx (cdr run) (bitw-wins b) (cons (make-encframe (finish-frame b) start bs) acc)))))))
 
   ;; Encodes the frames of a layout run, allocating one reusable set of per-run scratch buffers for stereo streams (lbuf/rbuf have length wbs + 1 so slot wbs carries the fused range-check overflow flag).
-  (def- encode-run ((p pcm/Pcm) (variable bool) (cx EncCtx) (tb i32-vec) (run (list (list i64))) (acc (list EncFrame))) -> (list EncFrame)
+  (def- encode-run ((p pcm/Pcm) (variable bool) (cx EncCtx) (run (list (list i64)))) -> (list EncFrame)
     (if (and (fx= (pcm/pcm-channels p) 2) (fx> (encctx-win-bs cx) 0))
       (let ((wbs (encctx-win-bs cx)))
-        (encode-run-stereo p variable cx tb run acc 0 (make-bitw nil 0 0) 0
+        (encode-run-stereo p variable cx run nil 0 (make-bitw nil 0 0 0 0 nil) 0
                            (i64-vec-make (fx+ wbs 1) 0) (i64-vec-make (fx+ wbs 1) 0) (i64-vec-make (fx+ wbs 1) 0) (i64-vec-make (fx+ wbs 1) 0)
                            (i64-vec-make wbs 0) (f64-vec-make wbs 0.0)))
-      (encode-run-any p variable cx tb run acc)))
+      (encode-run-any p variable cx run nil nil)))
 
   ;; Splits a layout into k runs of nearly equal frame counts.
   (def- split-layout ((xs (list (list i64))) (per i64) (cur (list (list i64))) (n i64) (acc (list (list (list i64)))))
@@ -1163,12 +1214,12 @@
     (let* ((variable (variable-stream-p o)) (lay (layout o variable (pcm/pcm-frames p) 0 0 nil))
            (th (clamp-threads (flacencopts-threads o))) (md5 (flacencopts-md5 o)))
       (if (or (fx<= th 1) (fx< (len lay) (fx* 2 th)))
-        (make-encpart (encode-run p variable cx (crc16-table-for lay (pcm/pcm-channels p) (pcm/pcm-bits p)) lay nil) (if md5 (pcm/pcm-md5 p) ""))
+        (make-encpart (encode-run p variable cx lay) (if md5 (pcm/pcm-md5 p) ""))
         (let* ((runs (split-layout lay (fx+ (fx/ (len lay) (fx* 2 th)) 1) nil 0 nil))
                (jobs (apply vec (if md5 (cons nil runs) runs)))
                (parts (pmap-vec (lambda ((r (list (list i64)))) -> EncPart
                                   (if (null r) (make-encpart nil (pcm/pcm-md5 p))
-                                    (make-encpart (encode-run p variable cx (fc/crc16-table16) r nil) "")))
+                                    (make-encpart (encode-run p variable cx r) "")))
                                 jobs)))
           (make-encpart (join-parts parts (fx- (len parts) 1) nil) (parts-md5 parts 0))))))
 
@@ -1251,7 +1302,7 @@
     (let* ((bs (flacencopts-blocksize o)) (main (and (null (flacencopts-blocksizes o)) (fx>= total bs)))
            (w (if (and (fx> (flacencopts-max-lpc-order o) 0) main) (lpc/tukey bs 0.5) (f64-vec-from-list nil))))
       (make-encctx (flacencopts-max-porder o) (flacencopts-max-lpc-order o) (flacencopts-precision o) (flacencopts-escape o)
-                   (flacencopts-subframes o) (flacencopts-stereo o) w (if main bs -1) (fc/crc8-table))))
+                   (flacencopts-subframes o) (flacencopts-stereo o) w (if main bs -1))))
 
   ;; Encodes the frames only (no fLaC marker or metadata), for tests and streaming callers.
   (def encode-frames-only ((p pcm/Pcm) (o FlacEncOpts)) -> (res/Result str str)
@@ -1344,7 +1395,7 @@
         ((fx>= lo hi) (cons "" (i64-vec-make 0 0)))
         (t
          (with-arena
-           (let ((fs (encode-run p variable cx (fc/crc16-table16) (par-slice-layout fvec lo (fx- hi 1) nil) nil)))
+           (let ((fs (encode-run p variable cx (par-slice-layout fvec lo (fx- hi 1) nil))))
              (if (frames-range-err? fs)
                (cons "" (i64-vec-make 1 -1))
                (cons (strbuf-to-str (push-frames (strbuf-new (fx+ 16 (frames-bytes fs 0))) fs))
