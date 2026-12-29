@@ -8,10 +8,12 @@
   (import db_mobile.codec :as cd)
   (import db_mobile.engine :as en)
   (import db_mobile.sql_migrate :as sm)
-  (import step.sql_migrate_fixtures :only (expect col local-table put-row commit-ops mk-seeded-engine as-int need-ok
-                                           create query-rows-p sql-error-p sql-counts-p sql-errors-p))
+  (import step.sql_migrate_fixtures :only (expect col local-table put-row commit-ops mk-seeded-engine
+                                           as-int need-ok create query-rows-p sql-error-p sql-count-p sql-counts-p
+                                           sql-errors-p error-code-p))
+  (import step.sql_migrate_plans :only (one-step add-column))
   (export g3-sql-hardening g5-sql-dos-and-finite g6-sql-repeated-order-key g7-group-key-distinctness
-          g8-where-op-masks)
+          g8-where-op-masks g9-mutation-gaps)
 
   ;;; Group 3: Audit regressions (length-prefixed GROUP BY keys, i61 overflow, WHERE op, trailing ';', mixed '*').
   (def g3-sql-hardening () -> bool
@@ -180,4 +182,56 @@
               (cons "<" (list 1))
               (cons "<=" (list 1 2))
               (cons ">" (list 3))
-              (cons ">=" (list 2 3)))))))
+              (cons ">=" (list 2 3))))))
+
+  ;; Single-site faults that survived every group above. Each pair puts a valid control beside the damaged or
+  ;; boundary case and asserts the exact row set or error code.
+  (def g9-mutation-gaps () -> bool
+    (let* ((snap (en/engine-pub-snap (mk-seeded-engine)))
+           (bigs (list (vec (dbt/DbInt 1152921504606846974)) (vec (dbt/DbInt 1))))
+           (null-first (list (vec (dbt/DbNull)) (vec (dbt/DbInt 5))))
+           (preds-256 (cat (repeat-sql-tok "id >= 1" " AND " 255 t (strbuf-new 8192)) " AND id = 2"))
+           (preds-257 (cat (repeat-sql-tok "id >= 1" " AND " 256 t (strbuf-new 8192)) " AND id = 2")))
+      (and
+        ;; LIMIT 0 returns no row while LIMIT 1 returns the first row in scan order.
+        (query-rows-p snap "SELECT id FROM users ORDER BY id ASC LIMIT 1" rows
+          (equal rows (list (vec (dbt/DbInt 1)))))
+        (query-rows-p snap "SELECT id FROM users LIMIT 0" rows (null rows))
+        ;; COUNT(*) counts every row while COUNT(col) skips NULL values, even in column 0.
+        (equal (vec-ref (sm/sqlgrouprow-aggs
+                  (car (sm/group-rows-multi null-first nil (list (sm/SqlAggCount -1))))) 0)
+               (dbt/DbInt 2))
+        (equal (vec-ref (sm/sqlgrouprow-aggs
+                  (car (sm/group-rows-multi null-first nil (list (sm/SqlAggCount 0))))) 0)
+               (dbt/DbInt 1))
+        ;; ASC order is stable, so tied regions keep scan order; DESC id is the plain control.
+        (query-rows-p snap "SELECT id FROM users ORDER BY id DESC" rows
+          (equal rows (list (vec (dbt/DbInt 3)) (vec (dbt/DbInt 2)) (vec (dbt/DbInt 1)))))
+        (query-rows-p snap "SELECT id, region FROM users ORDER BY region ASC" rows
+          (equal rows (list (vec (dbt/DbInt 3) (dbt/DbText "eu"))
+                            (vec (dbt/DbInt 1) (dbt/DbText "us"))
+                            (vec (dbt/DbInt 2) (dbt/DbText "us")))))
+        ;; A SUM landing exactly on the i61 maximum stays an integer instead of promoting to a real.
+        (equal (vec-ref (sm/sqlgrouprow-aggs
+                  (car (sm/group-rows-multi (list (vec (dbt/DbInt 1)) (vec (dbt/DbInt 2)))
+                                             nil (list (sm/SqlAggSum 0))))) 0)
+               (dbt/DbInt 3))
+        (equal (vec-ref (sm/sqlgrouprow-aggs (car (sm/group-rows-multi bigs nil (list (sm/SqlAggSum 0))))) 0)
+               (dbt/DbInt 1152921504606846975))
+        ;; Keywords are case-insensitive, so the fully lowercase form returns the same rows.
+        (query-rows-p snap "SELECT id, region FROM users WHERE tier = 'pro' ORDER BY id DESC LIMIT 2" rows
+          (equal rows (list (vec (dbt/DbInt 3) (dbt/DbText "eu")) (vec (dbt/DbInt 1) (dbt/DbText "us")))))
+        (query-rows-p snap "select id, region from users where tier = 'pro' order by id desc limit 2" rows
+          (equal rows (list (vec (dbt/DbInt 3) (dbt/DbText "eu")) (vec (dbt/DbInt 1) (dbt/DbText "us")))))
+        ;; An aggregate in ORDER BY matches its SELECT label case-insensitively.
+        (query-rows-p snap "SELECT COUNT(*), users.region FROM users GROUP BY users.region ORDER BY COUNT(*) DESC" rows
+          (equal rows (list (vec (dbt/DbInt 2) (dbt/DbText "us")) (vec (dbt/DbInt 1) (dbt/DbText "eu")))))
+        (query-rows-p snap "SELECT COUNT(*), users.region FROM users GROUP BY users.region ORDER BY count(*) DESC" rows
+          (equal rows (list (vec (dbt/DbInt 2) (dbt/DbText "us")) (vec (dbt/DbInt 1) (dbt/DbText "eu")))))
+        ;; Exactly 256 AND predicates fit (including the 256th) while 257 exceed the fail-closed cap.
+        (query-rows-p snap (cat "SELECT id FROM users WHERE " preds-256) rows
+          (equal rows (list (vec (dbt/DbInt 2)))))
+        (sql-error-p snap (cat "SELECT id FROM users WHERE " preds-257) 1000 4)
+        ;; A version-0 step is a bad plan while a version-1 step validates.
+        (expect (res/Ok t) (sm/migrate-validate-plan (one-step 1 "v1" (add-column 1 "note" 4))) t)
+        (error-code-p 1 (sm/migrate-validate-plan (one-step 0 "v0" (add-column 1 "note" 4))) sm/mig-err-code)))))

@@ -20,7 +20,7 @@
                                         reject-skipped-column-mismatch reject-unready-fence))
 (import step.sql_migrate_joins :only (g2-sql-join-groupby g4-sql-join-lit-regress))
 (import step.sql_migrate_limits :only (g3-sql-hardening g5-sql-dos-and-finite g6-sql-repeated-order-key
-                                       g7-group-key-distinctness g8-where-op-masks))
+                                       g7-group-key-distinctness g8-where-op-masks g9-mutation-gaps))
 
 ;; Name the failed check in the error, so a regression points at its rule.
 (def- chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
@@ -109,4 +109,5 @@
     ((not (g8-where-op-masks)) 22)
     ((not (and (repeated-version) (resumed-upper-bound) (sum-at-i61-min) (sql-limit-and-join)))
      24)
+    ((not (g9-mutation-gaps)) 30)
     (t (migration-resume-tests))))

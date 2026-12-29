@@ -98,8 +98,23 @@
       (not (h/hybrid-current-p (query) other))
       (null (h/hybrid-merge (query) other nil (list row) 1)))))
 
+;; A ticket built from dynamically concatenated strings is still current: equality is by value, not identity.
+(def- cat-ticket () -> bool
+  (let* ((dyn (h/make-hybridquery 7 (cat "f" "ir") (cat "no" "tes") 0))
+         (row (hit "x" 1)) (page (h/hybrid-merge (query) dyn nil (list row) 1)))
+    (and (same (merge-page nil (list row) 1) (list row) (list row))
+         (h/hybrid-current-p (query) dyn) (same page (list row) (list row)))))
+
+;; An older page (cursor below the active page) is stale too; inequality is not equality.
+(def- low-cursor () -> bool
+  (let* ((row (hit "x" 1)) (old (h/make-hybridquery 7 "fir" "notes" -1)))
+    (and (h/hybrid-current-p (query) (query))
+         (not (h/hybrid-current-p (query) old))
+         (null (h/hybrid-merge (query) old nil (list row) 1)))))
+
 ;; Pure suite entry used by the native and wasm32 directory runners.
 (def main () -> i64
   (cond ((not (tickets)) 1) ((not (precedence)) 2) ((not (shadow)) 3)
         ((not (typed-rows)) 4) ((not (stress)) 5) ((not (truthy)) 6)
-        ((not (protected)) 7) ((not (overflow)) 8) ((not (case-ticket)) 9) (t 0)))
+        ((not (protected)) 7) ((not (overflow)) 8) ((not (case-ticket)) 9)
+        ((not (cat-ticket)) 10) ((not (low-cursor)) 11) (t 0)))
