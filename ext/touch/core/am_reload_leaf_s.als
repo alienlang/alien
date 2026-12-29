@@ -22,10 +22,7 @@
 ;; Parse the base's section extents before hashing it or reading any AMDP body.
 (def am_reload_s_base ((blob (slice u8)) (layout (ptr u32 mut))) -> i64
   (let ((n i64 (len blob)))
-    (if (< n 80) (return -22))
-    (if (> n 4194304) (return -22))
-    (if (or (!= (load-u64 blob 0) 5423385921) (!= (load-u32 blob 8) n))
-      (return -22))
+    (if (or (< n 80) (> n 4194304) (!= (load-u64 blob 0) 5423385921) (!= (load-u32 blob 8) n)) (return -22))
     (let* ((end i64 (- n 32))
            (counts i64 (load-u64 blob 24))
            (nc i64 (bit-and counts 4294967295))
@@ -72,10 +69,10 @@
 ;; its count come from am_reload_s_base. The C caller supplies a zeroed offset table.
 (def am_reload_s_patch_words ((patch (slice u8)) (pos i64) (fns (slice u8)) (count i64)
                              (base_words i64) (offsets (ptr u32 mut))) -> i64
-  (let ((end i64 (len patch)) (p i64 pos) (i i64 0) (words i64 base_words))
-    (while (< i count)
-      (if (< end 12) (return -1))
-      (if (u> p (- end 12)) (return -1))
+  (let ((end i64 (len patch)) (p i64 pos) (words i64 base_words))
+    (while (> count 0)
+      (set! count (- count 1))
+      (if (or (< end 12) (u> p (- end 12))) (return -1))
       (let* ((sig i64 (load-u64 patch p)) (idx i64 (bit-and sig 65535))
              (arity i64 (bit-and (shr sig 16) 65535)) (local_word i64 (shr sig 32))
              (wc i64 (load-u32 patch (+ p 8)))
@@ -87,8 +84,7 @@
         (ptr-put-u32! offsets idx (bit-and p 4194303))
         (let* ((span i64 (load-u64 fns fe)) (base_wc i64 (- (shr span 32) (bit-and span 4294967295))))
           (set! words (+ words (- wc base_wc))))
-        (set! p next))
-      (set! i (+ i 1)))
+        (set! p next)))
     ;; Positive spans bound the new-only sum too, once each replacement is counted once.
     (return (if (or (!= p end) (u> (- words 1) 524287)) -1 words))))
 
@@ -96,13 +92,11 @@
 (def am_reload_s_consts ((entries (slice u8)) (out_strs i64)) -> i64
   (let ((p i64 0) (last i64 (- (len entries) 12)))
     (while (<= p last)
-      (let ((tag i64 (load-u32 entries p)) (v i64 (load-u64 entries (+ p 4))))
-        ;; A 32-bit read folds the three reserved zero bytes into the tag check.
-        (if (= tag 1)
-          (let ((sign i64 (sar v 58)))
-            (if (u> (+ sign 1) 1) (return -1)))
-          (if (not (or (and (= tag 2) (u< v out_strs)) (and (= tag 3) (u<= v 2))))
-            (return -1))))
+      (slice-sub entry entries p 12)
+      ;; A 32-bit read folds the three reserved zero bytes into the tag check.
+      (let* ((tag i64 (load-u32 entry 0)) (v i64 (load-u64 entry 4)) (sign i64 (sar v 58)))
+        (if (not (or (and (= tag 1) (not (u> (+ sign 1) 1))) (and (= tag 2) (u< v out_strs)) (and (= tag 3) (u<= v 2))))
+          (return -1)))
       (set! p (+ p 12)))
     (return 0)))
 
@@ -133,10 +127,11 @@
 (def am_reload_s_schema_hex ((out (ptr u8 mut)) (hash i64)) -> i64
   (let ((i i64 0))
     (while (< i 16)
-      (let ((n i64 (bit-and (shr hash (- 60 (* i 4))) 15)))
+      (let ((n i64 (shr hash 60)))
         (ptr-put-u8! out i (+ n (if (< n 10) 48 87))))
-      (set! i (+ i 1))))
-  (return 16))
+      (set! hash (shl hash 4))
+      (set! i (+ i 1)))
+    (return i)))
 
 ;; Return the advertised AMBC size. The socket preflight admits a bare header;
 ;; request verification also requires the exact body length and reads its sequence.
@@ -153,9 +148,10 @@
 ;; Apply the RFC 2104 inner or outer pad in place. The second pass changes
 ;; the inner pad into the outer one using their XOR, 0x6a.
 (def am_reload_s_hmac_pad ((pad (slice u8 mut)) (outer i64)) -> i64
+  (slice-sub key pad 0 64)
   (let ((i i64 0) (mask i64 (if (= outer 0) 0x3636363636363636 0x6a6a6a6a6a6a6a6a)))
     (while (< i 64)
-      (put-u64! pad i (bit-xor (load-u64 pad i) mask))
+      (put-u64! key i (bit-xor (load-u64 key i) mask))
       (set! i (+ i 8))))
   (return 0))
 
@@ -171,13 +167,14 @@
 ;; Write the common HMAC input prefix in wire order. The client appends SHA-256(AMBC).
 (def am_reload_s_mac_prefix ((msg (slice u8 mut)) (host (slice u8)) (client (slice u8))
                              (seq i64) (word i64) (reply i64)) -> i64
+  (slice-sub prefix msg 0 60)
   ;; Two little-endian ASCII words, with no terminating NUL.
-  (put-u64! msg 0 4706063996240612673)
-  (put-u64! msg 8 (if (= reply 0) 3555078743959743812 3555078722485235012))
-  (slice-memcpy! msg 16 host 0 16)
-  (slice-memcpy! msg 32 client 0 16)
-  (put-u64! msg 48 seq)
-  (put-u32! msg 56 (bit-and word 4294967295))
+  (put-u64! prefix 0 4706063996240612673)
+  (put-u64! prefix 8 (if (= reply 0) 3555078743959743812 3555078722485235012))
+  (slice-memcpy! prefix 16 host 0 16)
+  (slice-memcpy! prefix 32 client 0 16)
+  (put-u64! prefix 48 seq)
+  (put-u32! prefix 56 (bit-and word 4294967295))
   (return 0))
 
 ;; Compare all 32 digest bytes before exposing a sequence error. Only a valid,
@@ -197,24 +194,25 @@
 ;; An absent batch uses bytes=0. A required INSETS pair shares a sequence and time.
 (def am_reload_s_viewport ((profile i64) (flags i64) (tree i64) (bytes i64) (evflags i64)
                            (count i64) (kinds i64) (first i64) (second i64) (coherent i64)) -> i64
-  (let* ((insets i64 (bit-and flags 0x40000000))
+  (let* ((insets i64 (bit-and flags 0x40000000)) (inset-kind i64 (shl 1 13))
          (wave-pair i64 (if (and (!= insets 0) (= profile 1)) 1 0)))
-    (if (= bytes 0) (return (if (and (!= wave-pair 0) (= tree 0)) -1 0)))
-    (let ((inset-kind i64 (shl 1 13)))
-      (if (or (u> evflags 1) (!= (bit-and kinds (bit-not (bit-or (shl 1 1) inset-kind))) 0)) (return -1))
-      (if (and (= wave-pair 0) (= (bit-and kinds inset-kind) 0)) (return 0)))
-    (return (if (and (!= insets 0) (or (= profile 1) (= profile 2)) (= count 2)
-                     (= first 1) (= second 13) (!= coherent 0)) 1 -1))))
+    (if (= bytes 0) (return (if (= tree 0) (- 0 wave-pair) 0)))
+    (if (and (u<= evflags 1) (= (bit-and kinds (bit-not (bit-or (shl 1 1) inset-kind))) 0))
+      (progn
+        (if (= (bit-or wave-pair (bit-and kinds inset-kind)) 0) (return 0))
+        (if (and (!= insets 0) (u<= (- profile 1) 1) (= count 2) (= first 1) (= second 13) (!= coherent 0))
+          (return 1))))
+    (return -1)))
 
 ;; Check checkpoint and turn bounds before the caller can form any tape slice.
 (def am_reload_s_tape_valid ((snap i64) (snap_cap i64) (desc i64) (desc_cap i64) (used i64) (cap i64)
                              (count i64) (limit i64) (off (ptr u32)) (sizes (ptr u32))) -> i64
-  (if (or (= snap 0) (u> snap snap_cap) (= desc 0) (u> desc desc_cap) (u> count limit) (u> used cap)) (return 0))
-  (let ((i i64 0))
-    (while (< i count)
-      (let ((p i64 (ptr-load-u32 off i)))
-        (if (or (u> p cap) (u> (ptr-load-u32 sizes i) (- cap p))) (return 0)))
-      (set! i (+ i 1))))
+  ;; A zero length wraps to the largest unsigned value, so it fails its capacity check too.
+  (if (or (u>= (- snap 1) snap_cap) (u>= (- desc 1) desc_cap) (u> count limit) (u> used cap)) (return 0))
+  (while (> count 0)
+    (set! count (- count 1))
+    (let ((p i64 (ptr-load-u32 off count)))
+      (if (or (u> p cap) (u> (ptr-load-u32 sizes count) (- cap p))) (return 0))))
   (return 1))
 
 ;; Admit only complete records and update the two native scalar tape cursors last.
@@ -223,7 +221,8 @@
   (if (or (slice-null? dst) (slice-null? ev) (<= (len ev) 0) (> (len ev) (len dst))) (return -1))
   (let ((i i64 (ptr-load-u32 count 0)) (p i64 (ptr-load-u32 used 0)))
     (if (or (u>= i limit) (u> (+ p (len ev)) (len dst))) (return -9))
-    (slice-memmove! dst p ev 0 (len ev))
+    (slice-sub to dst p (len ev))
+    (slice-memmove! to 0 ev 0 (len ev))
     (ptr-put-u32! off i p)
     (ptr-put-u32! sizes i (bit-and (len ev) 4294967295))
     (ptr-put-u32! used 0 (bit-and (+ p (len ev)) 4294967295))
@@ -234,10 +233,20 @@
 ;; enough: descriptor bytes must match too. -10 is deferred until after encoding.
 (def am_reload_s_mode ((old (slice u8)) (next (slice u8)) (same_hash i64) (flags i64) (migrate i64)) -> i64
   (if (!= (bit-and flags 4) 0) (return 3))
-  (if (and (!= same_hash 0) (= (len old) (len next)) (= (slice-memcmp old 0 next 0 (len old)) 0)) (return 0))
-  (if (!= migrate 0) (return 2))
-  (if (!= (bit-and flags 0x80000000) 0) (return 3))
-  (return (if (!= (bit-and flags 2) 0) 1 -10)))
+  (if (and (!= same_hash 0) (= (len old) (len next)))
+    (let ((n i64 (len next)))
+      ;; A forged negative length must trap, never match.
+      (if (< n 0) (return (at old n)))
+      (while (> n 0)
+        (if (> n 7)
+          (progn
+            (if (!= (load-u64 old (- n 8)) (load-u64 next (- n 8))) (break))
+            (set! n (- n 8)))
+          (progn
+            (if (!= (at old (- n 1)) (at next (- n 1))) (break))
+            (set! n (- n 1)))))
+      (if (<= n 0) (return 0))))
+  (return (cond ((!= migrate 0) 2) ((!= (bit-and flags 0x80000000) 0) 3) ((!= (bit-and flags 2) 0) 1) (t -10))))
 
 ;; Keep the argument error ahead of exhaustion, and never stage a wrapping epoch.
 (def am_reload_s_admit ((valid i64) (view i64) (code i64)) -> i64
@@ -245,4 +254,4 @@
 
 ;; The old tree is comparable only for unchanged or structurally migrated State.
 (def am_reload_s_full_reset ((flags i64) (tree i64) (forced i64) (viewport_len i64) (mode i64)) -> i64
-  (return (if (or (= (bit-and flags 1) 0) (= tree 0) (!= forced 0) (!= viewport_len 0) (> mode 1)) 1 0)))
+  (return (if (and (!= (bit-and flags 1) 0) (!= tree 0) (= (bit-or forced viewport_len) 0) (<= mode 1)) 0 1)))

@@ -404,14 +404,14 @@
 (def- run-case ((w int) (g int)) -> int !ffi
   (let ((c (gen-case w))) (run w g (car c) (car (cdr c)) (car (cdr (cdr c))) (word w 1) (room) 9999)))
 
-;; Types T0 { a: T1 } ... T(n-1) { a: i59 }, and a matching old tree or default built from the inside out.
-(def- chain-types ((w int) (i i64) (n i64)) -> i64 !ffi
+;; Types T0 { a: T1 } ... T(n-1) { a: leaf }, and a matching old tree or default built from the inside out.
+(def- chain-types ((w int) (i i64) (n i64) (leaf (list i64))) -> i64 !ffi
   (if (= i n) (word w 2)
     (progn
       (ffi-write-i32 w (+ 64 (* 4 i)) (word w 2))
       (put8 w 6) (put-name w "a" 0) (put16 w 1) (put-name w "a" 0)
-      (if (= i (- n 1)) (put8 w 2) (progn (put8 w 8) (put16 w (+ i 1))))
-      (chain-types w (+ i 1) n))))
+      (if (= i (- n 1)) (put-all w leaf) (progn (put8 w 8) (put16 w (+ i 1))))
+      (chain-types w (+ i 1) n leaf))))
 (def- chain-old ((w int) (n i64) (v int)) -> int !ffi
   (if (= n 0) v
     (chain-old w (- n 1) (node w 6 (list (str-of w "a") (vec-of w (list (pair-of w (str-of w "a") v))))))))
@@ -421,12 +421,21 @@
 ;; Status and counters of an `n`-type chain, with a nil or a full default: its i59 sits at depth n + 1, and 64 is the
 ;; last level.
 (def- chain ((w int) (g int) (n i64) (full bool)) -> str !ffi
+  (chain-run w g n (list 2) t full))
+;; The same with a nil default for each of the types nil, bool, i59 and list as the last field, which the innermost old
+;; struct lacks. The default built for that struct must obey the depth limit too.
+(def- chain-missing ((w int) (g int) (n i64)) -> (list str) !ffi
+  (list (chain-run w g n (list 0) nil nil) (chain-run w g n (list 1) nil nil)
+        (chain-run w g n (list 2) nil nil) (chain-run w g n (list 4 2) nil nil)))
+(def- chain-run ((w int) (g int) (n i64) (leaf (list i64)) (kept bool) (full bool)) -> str !ffi
   (progn
     (word! w 1 0) (word! w 2 0) (word! w 3 n)
     (put16 w n)
-    (let ((root (chain-types w 0 n)))
+    (let ((root (chain-types w 0 n leaf)))
       (put8 w 8) (put16 w 0)
-      (let* ((old (chain-old w n (node w 2 (list 56)))) (dv (if full (chain-default w n 8) 1)))
+      (let* ((old (if kept (chain-old w n (node w 2 (list 56)))
+                    (chain-old w (- n 1) (node w 6 (list (str-of w "a") (vec-of w nil))))))
+             (dv (if full (chain-default w n 8) 1)))
         (ffi-memcpy (ffi-ptr-add w 24576) (arena w) (word w 1))
         (let ((rc (run w g root old dv (word w 1) (room) 1048576)))
           (cat (str rc) " " (str (ffi-read-i64 w 536)) " " (str (ffi-read-i64 w 544))))))))
@@ -627,6 +636,8 @@
                                           "0 3 0 e7d377")) 5)
       ((differs (list (chain w g 63 nil) (chain w g 64 nil) (chain w g 63 t) (chain w g 64 t))
                 (list "0 1 0" "-9 0 0" "0 1 0" "-9 0 0")) 2)
+      ((differs (chain-missing w g 63) (list "0 0 1" "0 0 1" "0 0 1" "0 0 1")) 2)
+      ((differs (chain-missing w g 64) (list "-9 0 0" "-9 0 0" "-9 0 0" "-9 0 0")) 2)
       ((differs (list (nested w g 63 nil nil) (nested w g 64 nil nil) (nested w g 64 nil t)
                       (nested w g 64 (list 5 2) nil))
                 (list "-1 9999" "-9 9999" "-9 9999" "-9 9999")) 2)
