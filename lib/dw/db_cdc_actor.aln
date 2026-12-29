@@ -220,23 +220,28 @@
         (push-tx dst tx)
         (cons dst (HtapErrMsg (or (refusal dst) ""))))))
 
-  ;; What events do to a table in which column c holds the row key in every row (ok), and which has rows already unless empty is set.
+  ;; What a transaction leaves: ok says whether column c holds the row key in every row. why names a change that would end up wrong in the files.
   (struct RowKeys (ok bool) (why (? str)))
-  ;; why names a change that would end up wrong in the files, for which only the values of column c count: a delete by row key where column c can
-  ;; hold something else, and a row with another value than its row key where all have had it so far. That one replaces a row with this value, or
-  ;; it is a changed row whose old one stays. A table that starts with such rows takes them, since they can't be told from others.
-  (def- tx-row-keys ((events (list dwb/DwCdcEvent)) (c i64) (ok bool) (empty bool)) -> RowKeys
-    (if (null events) (make-rowkeys ok nil)
+  ;; The first event of events that is a delete by row key (dels), or a row whose column c doesn't hold its row key, as a text, or nil.
+  (def- first-event ((events (list dwb/DwCdcEvent)) (c i64) (dels bool)) -> (? str)
+    (if (null events) nil
       (match (dwb/dwcdcevent-op (car events))
         ((dwb/CdcPutRow k r)
-         (let ((same (and (fx< c (pvec-len r)) (match (pvec-ref r c) ((s/DwValI64 x) (= x k)) (_ nil)))))
-           (if (and ok (not same) (not empty))
-             (make-rowkeys ok (cat "the row with row key " (str k) " has the key value " (s/dw-val-to-str (pvec-ref r c)) ", while all rows so far have their row key there"))
-             (tx-row-keys (cdr events) c (and ok same) empty))))
-        ((dwb/CdcDelRow k)
-         (if ok (tx-row-keys (cdr events) c ok empty)
-           (make-rowkeys ok (cat "delete of the row with row key " (str k) ", but the key column doesn't hold the row key in every row"))))
-        (_ (tx-row-keys (cdr events) c ok empty)))))
+         (let ((v (if (fx< c (pvec-len r)) (pvec-ref r c) (s/DwValNull))))
+           (if (or dels (match v ((s/DwValI64 x) (= x k)) (_ nil))) (first-event (cdr events) c dels)
+             (cat "the row with row key " (str k) " has the key value " (s/dw-val-to-str v)))))
+        ((dwb/CdcDelRow k) (if dels (cat "delete of the row with row key " (str k)) (first-event (cdr events) c dels)))
+        (_ (first-event (cdr events) c dels)))))
+  ;; Judge the whole transaction events for a table in which column c holds the row key in every row (ok), or that has no rows (empty). Events are
+  ;; applied by their seq and can come in any order, so no event is judged by those before it. A delete by row key is right only where all rows,
+  ;; also those of this transaction, have their row key in column c. In a table with such rows another one would replace a row with its value, or it
+  ;; is a changed row whose old one stays. A table that starts with other rows takes them, since they can't be told from others.
+  (def- tx-row-keys ((events (list dwb/DwCdcEvent)) (c i64) (ok bool) (empty bool)) -> RowKeys
+    (let ((odd (first-event events c nil)) (del (first-event events c t)))
+      (cond
+        ((and ok (not empty) (not (null odd))) (make-rowkeys ok (cat (or odd "") ", while all rows so far have their row key there")))
+        ((and (not (null del)) (not (and ok (null odd)))) (make-rowkeys ok (cat (or del "") ", but the key column doesn't hold the row key in every row")))
+        (t (make-rowkeys (and ok (null odd)) nil)))))
 
   ;; Apply tx, ignoring idempotent duplicates and rolling back on auto-flush failure.
   (def- push-tx ((dst HtapDurableSt) (tx dwb/DwCdcTx)) -> (pair HtapDurableSt DwHtapReply) (!fs !fs-ro !io !try)
