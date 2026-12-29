@@ -3,12 +3,15 @@
   (import touch.layout_build :as layout-build)
   (import sh :as sh)
   (import valgrind_support :as vgs)
-  (import str :as s)
+  (import str :as s :only (starts-with ends-with contains trim split-char join-nonempty))
   (import san_probe :as sp)
   (export core-srcs java-srcs run run-to-line valgrind audit-no-reload audit-object cross-loop find-clang ios-asan ios-asan-to-line
           layout-leaf-build core-leaf-objs anim-obj core-link core-rel-link release-srcs aot-only-srcs
           jni-core-link jni-core-rel-link ios-adapter find-java-bin parent-dir c11-warning-gate ubsan-valgrind
-          build-aln-obj find-clang-tool dbm-host-alien-target)
+          build-aln-obj find-clang-tool dbm-host-alien-target
+          resolve-host-cc resolve-clang resolve-llvm-tool resolve-lld
+          resolve-host-cc-with resolve-clang-with resolve-llvm-tool-with
+          compiler-search-dirs compiler-child-path find-clang-with)
 
   ;; Keep the C11 kernel list explicit so unrelated files cannot enter a gate.
   (def core-srcs () -> (list str)
@@ -119,76 +122,296 @@
                            (append flags (list "-c" src "-o" obj))))))
         (cross-loop label target define pic (cdr sources) dir (+ index 1) f))))
 
-  ;; Scan whether base[6..] uses only ASCII digits or dots, so clang-17 and clang-21.1 pass while
-  ;; clang++, clang-format, clang-tidy and clang-cl fail on their non-digit/dots tail.
-  (def- clang-version-tail-p ((base str) (i i64)) -> bool
-    (if (not (< i (len base)))
-      t
-      (let ((b (at base i)))
-        (if (or (and (not (< b 48)) (not (> b 57))) (= b 46))
-          (clang-version-tail-p base (+ i 1))
-          nil))))
+  ;; Keep only absolute, non-traversing search directories; empty PATH entries never mean CWD.
+  (def- compiler-dirs ((dirs (list str))) -> (list str)
+    (if (null dirs) nil
+      (let ((d (car dirs)))
+        (if (and (s/starts-with d "/") (not (s/contains d "\n"))
+                 (not (s/contains (cat d "/") "/./")) (not (s/contains (cat d "/") "/../")))
+          (cons d (compiler-dirs (cdr dirs))) (compiler-dirs (cdr dirs))))))
 
-  ;; True iff base is exactly clang or clang- plus digits/dots (clang-17, clang-21.1); rejects
-  ;; clang++, clang-format, clang-tidy, clang-cl, trailing-dot forms (clang-21.) and a gcc basename
-  ;; such as /opt/clang/bin/gcc.
-  (def- clang-driver-base-p ((base str)) -> bool
+  ;; Compute sh/which's system, HOME and absolute PATH order. Explicit roots also permit isolated callers.
+  (def compiler-search-dirs ((system (list str)) (home str) (path str)) -> (list str)
+    (append (compiler-dirs system)
+      (if (and (s/starts-with home "/") (not (equal home "/")))
+        (compiler-dirs (list (cat home "/.local/bin") (cat home "/.local/lean4/bin")
+                            (cat home "/.elan/bin") (cat home "/.cargo/bin"))) nil)
+      (compiler-dirs (s/split-char path ":"))))
+
+  ;; Resolve a bare tool by safe search, refusing options before any command lookup.
+  (def- compiler-tool ((name str) (dirs (list str))) -> (? str) (!exec !fs-ro)
     (cond
-      ((equal base "clang") t)
-      ((s/starts-with base "clang-")
-       (and (> (len base) 6) (not (s/ends-with base ".")) (clang-version-tail-p base 6)))
-      (t nil)))
+      ((or (equal name "") (s/starts-with name "-") (s/contains name "\n")) nil)
+      ((s/contains name "/")
+       (let ((p (if (s/starts-with name "/") name (cat (or (sh/cwd) ".") "/" name))))
+         (if (sh/safe-exe-p p) p nil)))
+      ((null dirs) nil)
+      (t (let ((p (cat (car dirs) "/" name)))
+           (if (sh/safe-exe-p p) p (compiler-tool name (cdr dirs)))))))
 
-  ;; True iff exe is a real Clang driver: its own predefined-macro dump exits 0 and carries the line
-  ;; `#define __clang__ 1` on its own line, which rejects gcc-backed clang symlinks (whose --version
-  ;; banner reads `clang (GCC) ...` yet define __GNUC__ without __clang__) and spoof wrappers that
-  ;; merely print the word clang. The newline anchors force an exact line match, so a comment
-  ;; carrying the text cannot pass.
-  (def- clang-version-p ((exe str)) -> bool !exec
-    (let* ((r (sh/exec-cmd (list exe "-dM" "-E" "-x" "c" "-") "")) (out (at r 1)))
-      (and (= (at r 0) 0)
-           (or (s/contains out "\n#define __clang__ 1\n")
-               (s/starts-with out "#define __clang__ 1\n")))))
+  ;; Parse quotes and backslash escapes as argv, never shell expansion or evaluation. Malformed input is absent.
+  (def- compiler-word-loop ((raw str) (i i64) (quote i64) (escape bool) (started bool)
+                           (chars (list str)) (words (list str))) -> (? (list str))
+    (if (>= i (len raw))
+      (if (or escape (not (= quote 0))) nil
+        (reverse (if started (cons (bytes-concat (reverse chars)) words) words)))
+      (let ((c (at raw i)) (ch (sub raw i (+ i 1))))
+        (cond
+          (escape (compiler-word-loop raw (+ i 1) quote nil t (cons ch chars) words))
+          ((and (= c 92) (not (= quote 39)))
+           (compiler-word-loop raw (+ i 1) quote t t chars words))
+          ((not (= quote 0))
+           (if (= c quote) (compiler-word-loop raw (+ i 1) 0 nil t chars words)
+             (compiler-word-loop raw (+ i 1) quote nil t (cons ch chars) words)))
+          ((or (= c 34) (= c 39)) (compiler-word-loop raw (+ i 1) c nil t chars words))
+          ((or (= c 32) (= c 9) (= c 10) (= c 11) (= c 12) (= c 13))
+           (compiler-word-loop raw (+ i 1) 0 nil nil nil
+             (if started (cons (bytes-concat (reverse chars)) words) words)))
+          (t (compiler-word-loop raw (+ i 1) 0 nil t (cons ch chars) words))))))
 
-  ;; Basename of cc: the substring after the last slash, or cc itself when no slash is present.
-  (def- clang-basename ((cc str)) -> str
-    (if (equal cc "")
-      ""
-      (let ((idx (last-slash cc (- (len cc) 1))))
-        (if (< idx 0) cc (sub cc (+ idx 1) (len cc))))))
+  ;; Only known launchers may introduce another executable. A driver operand is never another driver.
+  (def- compiler-launcher-p ((name str)) -> bool
+    (or (equal name "env") (equal name "nice") (equal name "ccache")
+        (equal name "sccache") (equal name "distcc")))
 
-  ;; Resolve $CC only as a real Clang C driver: basename clang/clang-<digits/dots>, the resolved
-  ;; executable exists (safe-exe-p for a path, sh/which for a bare name), and the macro dump proves
-  ;; clang. A $CC with a clang-driver basename that fails those checks (clang-99 missing, or
-  ;; "clang -m32" with arguments) stays nil like any non-clang $CC (gcc, /usr/bin/cc), so gates
-  ;; [SKIP] cleanly instead of failing on hosts where no clang exists at all.
-  (def- find-clang-via-cc () -> (? str) (!exec !fs-ro)
-    (let* ((cc (sh/getenv-or "CC" "")) (base (clang-basename cc)))
-      (if (clang-driver-base-p base)
-        (if-some (exe (if (s/contains cc "/") (if (sh/safe-exe-p cc) cc nil) (sh/which cc)))
-          (if (clang-version-p exe) exe nil)
-          nil)
-        nil)))
+  ;; Split launcher options from the command. Unknown options or env PATH changes are not safe to normalize.
+  (def- compiler-launch-options ((name str) (xs (list str)) (prefix (list str)) (options bool))
+    -> (? (pair (list str) (list str)))
+    (if (null xs) nil
+      (let ((x (car xs)))
+        (cond
+          ((and options (equal x "--")) (compiler-launch-options name (cdr xs) (cons x prefix) nil))
+          ((and options (equal name "env") (or (equal x "-u") (equal x "--unset")))
+           (if (or (null (cdr xs)) (equal (cadr xs) "PATH")) nil
+             (compiler-launch-options name (cddr xs) (cons (cadr xs) (cons x prefix)) t)))
+          ((and (equal name "env") (> (string-find x "=" 0) 0) (not (s/starts-with x "-")))
+           (if (s/starts-with x "PATH=") nil (compiler-launch-options name (cdr xs) (cons x prefix) nil)))
+          ((and options (equal name "nice") (or (equal x "-n") (equal x "--adjustment")))
+           (if (null (cdr xs)) nil
+             (compiler-launch-options name (cddr xs) (cons (cadr xs) (cons x prefix)) t)))
+          ((and options
+               (or (and (equal name "env")
+                        (or (equal x "-i") (equal x "--ignore-environment")
+                            (and (s/starts-with x "--unset=") (not (equal x "--unset=PATH")))))
+                   (and (equal name "nice") (s/starts-with x "--adjustment="))))
+           (compiler-launch-options name (cdr xs) (cons x prefix) t))
+          ((s/starts-with x "-") nil)
+          (t (cons (reverse prefix) xs))))))
 
-  ;; Return in order $CLANG, else a real Clang C compiler in $CC, else a real Clang C compiler
-  ;; named clang on PATH, or nil.
-  ;; Used as a preflight probe so every clang-dependent gate transparently prints [SKIP] on hosts
-  ;; where no C compiler is installed instead of appearing as a compilation failure. Work through
-  ;; the resolved value and never exec a bare "clang": a clang named only by $CLANG/$CC is absent
-  ;; from PATH, so bare "clang" fails 127 where the resolved path would build.
-  ;; $CLANG is operator-asserted and only gets an existence check; a value that fails it is an error, so a
-  ;; typo can't turn into a skip. $CC and the PATH fallback must each prove clang via the macro dump,
-  ;; so a gcc-backed clang on either source yields nil and [SKIP]s cleanly.
+  ;; Normalize only known launcher operands; preserve opaque argv and subcommands such as `zig cc`.
+  (def- compiler-launch-tail ((exe str) (xs (list str)) (dirs (list str))) -> (list str) (!exec !fs-ro)
+    (let ((name (sh/basename exe)))
+      (if (compiler-launcher-p name)
+        (if-some (parts (compiler-launch-options name xs nil t))
+          (if-some (next (compiler-tool (cadr parts) dirs))
+            (append (car parts) (cons next (compiler-launch-tail next (cddr parts) dirs))) xs)
+          xs)
+        xs)))
+
+  ;; A literal executable path (including spaces) wins before argv parsing; no driver basename allowlist is used.
+  (def- compiler-command ((raw str) (dirs (list str))) -> (? (list str)) (!exec !fs-ro)
+    (if-some (literal (compiler-tool raw dirs)) (list literal)
+      (let ((words (compiler-word-loop raw 0 0 nil nil nil nil)))
+        (if (null words) nil
+          (if-some (exe (compiler-tool (car words) dirs))
+            (cons exe (compiler-launch-tail exe (cdr words) dirs)) nil)))))
+
+  ;; Locate the normalized driver and its operands without treating trailing paths as executables.
+  (def- compiler-driver-args ((argv (list str))) -> (? (list str))
+    (if (null argv) nil
+      (let ((name (sh/basename (car argv))))
+        (if (not (compiler-launcher-p name)) argv
+          (if-some (parts (compiler-launch-options name (cdr argv) nil t))
+            (if (s/starts-with (cadr parts) "/") (compiler-driver-args (cdr parts)) nil) nil)))))
+
+  ;; Preserve unrelated PATH order, drop unsafe empty/relative entries, and append the compiler dir, never shadow it.
+  (def compiler-child-path ((argv (list str)) (path str)) -> str
+    (let ((driver (compiler-driver-args argv)))
+      (s/join-nonempty
+        (append (compiler-dirs (s/split-char path ":"))
+          (if (null driver) nil (list (parent-dir (car driver))))) ":")))
+
+  ;; Bound every actual driver probe to 60 seconds when timeout/gtimeout is available; keep its own diagnostics.
+  (def- compiler-exec ((argv (list str)) (path str)) -> (tuple i64 str str) (!exec !fs-ro)
+    (let* ((to (sh/find-timeout))
+           (cmd (if (null to) argv (append (list to "-k" "2" "--" "60") argv))))
+      (sh/exec-env (list (cons "PATH" path)) cmd "")))
+
+  ;; Require an exact macro line, not a banner, comment or substring.
+  (def- compiler-macro-p ((out str) (macro str)) -> bool
+    (s/contains (cat "\n" out "\n") (cat "\n#define " macro " 1\n")))
+
+  ;; Check only the driver basename, not directories, launcher options or driver flags.
+  (def- compiler-cxx-p ((driver str)) -> bool
+    (s/contains (sh/basename driver) "++"))
+
+  ;; Confirm that the exact command can preprocess in C mode; retain its failure diagnostics.
+  (def- compiler-c-problem ((argv (list str)) (path str) (clang-only bool)) -> str (!exec !fs-ro)
+    (let* ((r (compiler-exec (append argv (list "-dM" "-E" "-x" "c" "/dev/null")) path))
+           (rc (at r 0)) (out (at r 1)) (err (at r 2)))
+      (cond
+        ((= rc 124) (cat "probe timed out after 60s (rc=124): " err))
+        ((not (= rc 0)) (cat "probe exited rc=" (str rc) ": " err))
+        ((not (compiler-macro-p out (if clang-only "__clang__" "__STDC__")))
+         (cat (if clang-only "not Clang" "not a C compiler") " (rc=0): " err))
+        (t ""))))
+
+  ;; Clang++ and g++ can default to C on stdin. Use a real .c file without any host language override.
+  (def- compiler-cxx-problem ((argv (list str)) (path str) (driver str)) -> str (!exec !fs-ro)
+    (cond
+      ((compiler-cxx-p driver) "C++ driver is not a Clang C driver (rc=0)")
+      (t
+       (let ((dir (sh/mktemp-dir "touch-clang-probe")))
+         (if (null dir) "C++ probe could not create a private temporary directory"
+           (unwind-protect
+             (let* ((src (cat dir "/probe.c")) (create (sh/exec-cmd (list "touch" "--" src) "")))
+               (if (not (= (at create 0) 0)) (cat "C++ probe could not create probe.c: " (at create 2))
+                 (let* ((c (compiler-exec (append argv (list "-dM" "-E" src)) path)) (rc (at c 0)))
+                   (cond
+                     ((= rc 124) (cat "C++ probe timed out after 60s (rc=124): " (at c 2)))
+                     ((not (= rc 0)) (cat "C++ probe exited rc=" (str rc) ": " (at c 2)))
+                     ((s/contains (cat "\n" (at c 1)) "\n#define __cplusplus ") "C++ driver is not a Clang C driver (rc=0)")
+                     ((not (compiler-macro-p (at c 1) "__clang__")) "not Clang in unforced language probe (rc=0)")
+                     (t "")))))
+             (if (sh/rm-rf dir) nil (error "C++ probe could not remove its temporary directory"))))))))
+
+  ;; Allow only -B, --sysroot, --gcc-toolchain, -fuse-ld, --config and --driver-mode (joined or separate).
+  ;; Discard every other host flag/operand, including target, resource-dir, ld-path, gcc-install-dir and isysroot.
+  (def- compiler-cross-tail ((xs (list str))) -> (list str)
+    (if (null xs) nil
+      (let ((x (car xs)))
+        (cond
+          ((or (equal x "-B") (equal x "--sysroot") (equal x "--gcc-toolchain")
+               (equal x "-fuse-ld") (equal x "--config") (equal x "--driver-mode"))
+           (if (null (cdr xs)) nil (cons x (cons (cadr xs) (compiler-cross-tail (cddr xs))))))
+          ((or (s/starts-with x "-B") (s/starts-with x "--sysroot=") (s/starts-with x "--gcc-toolchain=")
+               (s/starts-with x "-fuse-ld=") (s/starts-with x "--config=") (s/starts-with x "--driver-mode="))
+           (cons x (compiler-cross-tail (cdr xs))))
+          ((or (equal x "-x") (equal x "-I") (equal x "-D") (equal x "-U") (equal x "-L")
+               (equal x "-o") (equal x "-include") (equal x "-imacros") (equal x "-isystem")
+               (equal x "-Xclang") (equal x "-Xpreprocessor") (equal x "-Xlinker")
+               (equal x "-target") (equal x "--target"))
+           (if (null (cdr xs)) nil (compiler-cross-tail (cddr xs))))
+          (t (compiler-cross-tail (cdr xs)))))))
+
+  ;; Replace the tail after the driver (or a driver's required subcommand), keeping the launcher prefix intact.
+  (def- compiler-replace-tail ((argv (list str)) (n i64) (replacement (list str))) -> (list str)
+    (if (= n 0) replacement (cons (car argv) (compiler-replace-tail (cdr argv) (- n 1) replacement))))
+
+  ;; Keep `zig cc` as a unit; `cc` is not a standalone executable in that invocation.
+  (def- compiler-cross ((argv (list str)) (driver (list str))) -> (list str)
+    (let ((tail (if (and (equal (sh/basename (car driver)) "zig") (not (null (cdr driver)))
+                         (equal (cadr driver) "cc"))
+                  (cddr driver) (cdr driver))))
+      (compiler-replace-tail argv (- (len argv) (len tail)) (compiler-cross-tail tail))))
+
+  ;; Prove the full input and the actual shortened argv before returning it, without a forced language for the C++ check.
+  (def- compiler-checked-cross ((argv (list str)) (path str)) -> (pair str (? (list str))) (!exec !fs-ro)
+    (if-some (driver (compiler-driver-args argv))
+      (let* ((cross (compiler-cross argv driver))
+             (full-problem (compiler-c-problem argv path t))
+             (problem (cond
+                        ((not (equal full-problem "")) full-problem)
+                        ((equal argv cross) "")
+                        (t (compiler-c-problem cross path t)))))
+        (if (equal problem "") (cons (compiler-cxx-problem cross path (car driver)) cross)
+          (cons problem nil)))
+      (cons "cannot identify compiler after launcher" nil)))
+
+  ;; An explicit setting fails closed with the setting, actual argv and its own reason, rather than becoming a skip.
+  (def- compiler-explicit ((key str) (raw str) (dirs (list str)) (path str) (clang-only bool) (cross-only bool))
+    -> (list str) (!exec !fs-ro)
+    (let ((argv (compiler-command raw dirs)))
+      (if (null argv) (error (cat key "=" raw ": missing or unsafe executable / malformed argv (rc=127)"))
+        (let* ((proof (if clang-only (compiler-checked-cross argv path) (cons (compiler-c-problem argv path nil) nil)))
+               (problem (car proof)))
+          (if (equal problem "") (if cross-only (cdr proof) argv)
+            (error (cat key "=" raw " [" (s/join-nonempty argv " ") "]: " problem)))))))
+
+  ;; Walk past missing, broken, directory and GCC-backed candidates instead of stopping at the first clang hit.
+  (def- compiler-discover ((name str) (dirs (list str)) (path str) (clang-only bool))
+    -> (? (list str)) (!exec !fs-ro)
+    (if (null dirs) nil
+      (let* ((p (cat (car dirs) "/" name)) (argv (list p)))
+        (if (and (sh/safe-exe-p p)
+                 (equal (if clang-only (car (compiler-checked-cross argv path)) (compiler-c-problem argv path nil)) ""))
+          (list p) (compiler-discover name (cdr dirs) path clang-only)))))
+
+  ;; Scoped host resolver: CC keeps all flags and may be GCC, Clang or a C++-named driver that supports -x c.
+  ;; A nonblank unusable CC is an error (including bogus flags); fallback is CLANG, clang, cc, then gcc.
+  (def resolve-host-cc-with ((cc str) (clang str) (dirs (list str)) (path str))
+    -> (? (list str)) (!exec !fs-ro)
+    (cond
+      ((not (equal (s/trim cc) "")) (compiler-explicit "CC" cc dirs path nil nil))
+      ((not (equal (s/trim clang) "")) (compiler-explicit "CLANG" clang dirs path t nil))
+      (t (or (compiler-discover "clang" dirs path nil)
+             (compiler-discover "cc" dirs path nil) (compiler-discover "gcc" dirs path nil)))))
+
+  ;; Scoped Clang resolver: asserted CLANG wins; unusable/non-Clang CC is only a hint, never an error.
+  ;; Full-command macro proof precedes host-flag stripping; only Clang-only legs should skip on nil.
+  (def resolve-clang-with ((cc str) (clang str) (dirs (list str)) (path str))
+    -> (? (list str)) (!exec !fs-ro)
+    (if (not (equal (s/trim clang) ""))
+      (compiler-explicit "CLANG" clang dirs path t t)
+      (let* ((argv (compiler-command cc dirs)) (proof (compiler-checked-cross argv path)))
+        (if (equal (car proof) "") (cdr proof) (compiler-discover "clang" dirs path t)))))
+
+  ;; Canonical environment host answer. Callers append build flags to this argv, never reduce it to argv[0].
+  (def resolve-host-cc () -> (? (list str)) (!exec !fs-ro)
+    (let ((path (sh/getenv-or "PATH" "")))
+      (resolve-host-cc-with (sh/getenv-or "CC" "") (sh/getenv-or "CLANG" "")
+        (compiler-search-dirs (list "/usr/bin" "/bin" "/usr/local/bin") (sh/getenv-or "HOME" "") path)
+        (compiler-child-path nil path))))
+
+  ;; Canonical environment Clang C answer: normalized launcher argv with host flags removed, or nil for a clean skip.
+  (def resolve-clang () -> (? (list str)) (!exec !fs-ro)
+    (let ((path (sh/getenv-or "PATH" "")))
+      (resolve-clang-with (sh/getenv-or "CC" "") (sh/getenv-or "CLANG" "")
+        (compiler-search-dirs (list "/usr/bin" "/bin" "/usr/local/bin") (sh/getenv-or "HOME" "") path)
+        (compiler-child-path nil path))))
+
+  ;; Query the full driver argv (including -B), then search beside the actual compiler, never its launcher.
+  (def resolve-llvm-tool-with ((argv (list str)) (tool str) (dirs (list str)) (path str))
+    -> (? str) (!exec !fs-ro)
+    (if (or (null argv) (equal tool "") (s/starts-with tool "-") (s/contains tool "/")) nil
+      (let* ((r (compiler-exec (append argv (list (cat "--print-prog-name=" tool))) path))
+             (p (if (= (at r 0) 0) (s/trim (at r 1)) ""))
+             (driver (compiler-driver-args argv))
+             (search (if (null driver) dirs (cons (parent-dir (resolve-symlink (car driver))) dirs))))
+        (if (s/starts-with p "/") (compiler-tool p dirs)
+          (or (compiler-tool p search) (compiler-tool tool search))))))
+
+  ;; Resolve any LLVM sibling tool using the canonical environment's search order and safe child PATH.
+  (def resolve-llvm-tool ((argv (list str)) (tool str)) -> (? str) (!exec !fs-ro)
+    (let ((path (sh/getenv-or "PATH" "")))
+      (resolve-llvm-tool-with argv tool
+        (compiler-search-dirs (list "/usr/bin" "/bin" "/usr/local/bin") (sh/getenv-or "HOME" "") path)
+        (compiler-child-path argv path))))
+
+  ;; ld.lld is optional: callers skip only the leg requiring it when this answer is nil.
+  (def resolve-lld ((argv (list str))) -> (? str) (!exec !fs-ro)
+    (resolve-llvm-tool argv "ld.lld"))
+
+  ;; Legacy callers need a proved bare driver: a launcher-dependent CC is a hint, but asserted CLANG must error.
+  ;; Retry discovery after an unusable CC reduction; nil means no usable single-path Clang in any search directory.
+  (def find-clang-with ((cc str) (clang str) (dirs (list str)) (path str)) -> (? str) (!exec !fs-ro)
+    (let* ((argv (resolve-clang-with cc clang dirs path)) (driver (compiler-driver-args argv))
+           (bare (if (null driver) nil (list (car driver))))
+           (problem (cond ((null bare) "cannot identify single-path Clang driver")
+                          ((equal argv bare) "")
+                          (t (car (compiler-checked-cross bare path))))))
+      (cond
+        ((equal problem "") (car bare))
+        ((not (equal (s/trim clang) ""))
+         (error (cat "CLANG=" clang " [" (s/join-nonempty bare " ") "]: single-path Clang required: " problem)))
+        (t (let ((found (compiler-discover "clang" dirs path t))) (if (null found) nil (car found)))))))
+
+  ;; Use the canonical system/HOME/PATH order for the legacy single-path API, without discarding discovery fallback.
   (def find-clang () -> (? str) (!exec !fs-ro)
-    (let ((v (sh/getenv-or "CLANG" "")))
-      (if (equal v "")
-        (if-some (cc-hit (find-clang-via-cc)) cc-hit
-          (if-some (path-hit (sh/which "clang"))
-            (if (clang-version-p path-hit) path-hit nil)
-            nil))
-        (if-some (hit (if (s/contains v "/") (if (sh/safe-exe-p v) v nil) (sh/which v)))
-          hit
-          (error (cat "CLANG is not a usable compiler: " v))))))
+    (let ((path (sh/getenv-or "PATH" "")))
+      (find-clang-with (sh/getenv-or "CC" "") (sh/getenv-or "CLANG" "")
+        (compiler-search-dirs (list "/usr/bin" "/bin" "/usr/local/bin") (sh/getenv-or "HOME" "") path)
+        (compiler-child-path nil path))))
 
   ;; Keep the sanitizer preflight and the real build on the same instrumentation.
   (def- asan-flags () -> (list str)
@@ -379,14 +602,16 @@
       ((= (at path i) 47) i)
       (t (last-slash path (- i 1)))))
 
-  ;; Every core, iOS and Android C11 translation unit as (source extra-flag...).
-  ;; The JNI bridge uses its compile-only shim so no JDK is needed.
+  ;; C11 translation units of the warning gate as (source extra-flag...): every
+  ;; core, iOS and Android source plus the N-API benchmark addon (the JNI bridge
+  ;; through its compile-only shim so no JDK is needed).
   (def- warning-units () -> (list (list str))
     (list (list "ext/touch/core/am_reload.c")
           (list "ext/touch/core/am_runtime.c")
           (list "ext/touch/ios/am_ios_reconciler.c")
           (list "tests/touch/touch_test_abi.c" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_IOS"
                 "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX")
+          (list "bench/touch/am_napi_addon.c")
           (list "ext/touch/android/am_jni_bridge.c" "-DALIEN_TOUCH_ANDROID_SHIM")))
 
   ;; Compile every warning unit with one compiler in one build mode; returns failures.
@@ -442,14 +667,9 @@
       (list "build/alien" "--target" (dbm-host-alien-target) "--lib-dir" "lib" "--strict-types"
             "--caps" caps "-O2" "--file" src "--out-obj" obj)))
 
-  ;; Resolve a Clang-bundled linker tool name via --print-prog-name plus PATH lookup.
+  ;; Backwards-compatible single-path LLVM tool lookup delegates to the canonical full-argv resolver.
   (def find-clang-tool ((clang str) (tool str)) -> (? str) (!fs-ro !exec)
-    (let* ((r (sh/exec-cmd (list clang (cat "--print-prog-name=" tool)) ""))
-           (p (if (= (at r 0) 0) (s/trim (at r 1)) "")))
-      (cond
-        ((and (not (equal p "")) (sh/file-p p)) p)
-        ((not (equal p "")) (sh/sys-which p))
-        (t (sh/sys-which tool)))))
+    (resolve-llvm-tool (list clang) tool))
 
   ;; Resolve the Alien --target triple for the current host OS and architecture.
   (def dbm-host-alien-target () -> str !exec

@@ -603,10 +603,12 @@
 ;; examples/touch, tests/touch, bench/touch, and bench/touch/workloads
 ;; so alien-fmt --check enforces formatting on the full surface (Neon L1).
 (def- all-mobile-aln-files () -> (list str) !fs-ro
+  (append (module-paths (pure-touch-modules)) (aot-parity-files) (cli-wave1a-files)
+          (mobile-unit-files) (mobile-leaf-files) (mobile-host-files) (mobile-c11-files) (mobile-bench-files)))
 
-  (append
-    (append (module-paths (pure-touch-modules)) (append (aot-parity-files) (cli-wave1a-files)))
-    (list
+;; Keep the unit and SDK formatting inputs ordered, separate from native leaf and host inputs.
+(def- mobile-unit-files () -> (list str)
+  (list
       "examples/touch/alienpic.aln"
       "examples/touch/counter.aln"
       "examples/touch/emit_aot.aln"
@@ -640,6 +642,7 @@
       "tests/touch/test_touch_dev_push_web.aln"
       "tests/touch/test_touch_devtools_http.aln"
       "tests/touch/unit/test_phase0_contracts.aln"
+      "tests/touch/unit/test_touch_compiler_resolver.aln"
       "tests/touch/unit/test_phase1_diff_fuzz.aln"
       "tests/touch/unit/test_dev_watch.aln"
       "tests/touch/unit/test_wave1a_alien.aln"
@@ -706,7 +709,11 @@
       "tests/touch/unit/android_sdk/guard_cases.als"
       "tests/touch/unit/android_sdk/layout_cases.aln"
       "tests/touch/unit/android_sdk/am_touch_jni_test_hooks.aln"
-      "tests/touch/unit/android_sdk/jni_probe_state.aln"
+      "tests/touch/unit/android_sdk/jni_probe_state.aln"))
+
+;; Continue the SDK inputs and list the native leaf drivers without changing formatting coverage.
+(def- mobile-leaf-files () -> (list str)
+  (list
       "tests/touch/unit/android_sdk/java_source.aln"
       "tests/touch/unit/android_sdk/java_rows.aln"
       "tests/touch/unit/android_sdk/java_style_syntax.aln"
@@ -806,7 +813,11 @@
       "tests/touch/leaf_s/pure_drivers/shared_caller.als"
       "tests/touch/leaf_s/pure_drivers/native/a64_look.als"
       "tests/touch/leaf_s/pure_drivers/native/a64_pages.als"
-      "tests/touch/leaf_s/pure_drivers/native/a64_process.als"
+      "tests/touch/leaf_s/pure_drivers/native/a64_process.als"))
+
+;; Keep the remaining leaf and host formatting inputs in their original deterministic order.
+(def- mobile-host-files () -> (list str)
+  (list
       "tests/touch/leaf_s/pure_drivers/native/a64_tagged.als"
       "tests/touch/leaf_s/pure_drivers/native/tagged_driver.aln"
       "tests/touch/leaf_s/pure_drivers/native/codec_host.aln"
@@ -945,7 +956,11 @@
     "tests/touch/c11/ios_smoke_mods/support.aln"
     "tests/touch/c11/ios_smoke_mods/apps.aln"
     "tests/touch/c11/ios_smoke_mods/crafted.aln"
-    "tests/touch/c11/ios_smoke_mods/indexed.aln"
+    "tests/touch/c11/ios_smoke_mods/indexed.aln"))
+
+;; Group the iOS mock and C11 contract formatting inputs to bound the declarative list size.
+(def- mobile-c11-files () -> (list str)
+  (list
     "tests/touch/c11/ios_smoke_mods/replay.aln"
     "tests/touch/c11/ios_smoke_mods/callbacks.aln"
     "tests/touch/c11/ios_smoke_mods/slabs.aln"
@@ -1045,7 +1060,11 @@
       "tests/touch/c11/wave1b_part2.aln"
       "tests/touch/c11/wave1b_part3.aln"
       "tests/touch/c11/wave1b_part4.aln"
-      "tests/touch/c11/phase1_fuzz_gen.aln"
+      "tests/touch/c11/phase1_fuzz_gen.aln"))
+
+;; Finish the C11 inputs and include benchmark sources under the same formatting gate.
+(def- mobile-bench-files () -> (list str)
+  (list
       "tests/touch/c11/test_compact_slab.aln"
       "tests/touch/c11/test_adversarial_fuzz.aln"
       "tests/touch/c11/test_ui_v1_core.aln"
@@ -1181,7 +1200,7 @@
       "bench/touch/workloads/w4_bump10k.aln"
       "bench/touch/compile/pulse_feed_bench.aln"
       "bench/touch/workloads/w5_chat60.aln"
-      "examples/touch/emit_arm64.aln")))
+      "examples/touch/emit_arm64.aln"))
 
 ;; Enforce formatting and isolation from the default compiler/runtime surface.
 (def- hygiene ((dir str)) -> i64 (!io !exec !fs-ro)
@@ -2343,8 +2362,8 @@
          (fpkg (android-leaf-part "packaging")))
     (+ fhttp fnat fpkg)))
 
-;; Print the SDK child's own verdict, including skips, without adding a generic PASS.
-(def- run-sdk-shard ((label str) (argv (list str))) -> i64 (!io !exec)
+;; Print the child's own verdict, including skips, without adding a generic PASS.
+(def- run-reported-shard ((label str) (argv (list str))) -> i64 (!io !exec)
   (print (cat "\n=== " label " ==="))
   (let ((r (sh/exec-cmd argv "")))
     (if (> (len (at r 1)) 0) (print (at r 1)) nil)
@@ -2352,21 +2371,28 @@
     (if (= (at r 0) 0) 0
       (progn (print-err (cat "[FAIL] " label " (rc=" (str (at r 0)) ")")) 1))))
 
-;; Shard 7 (private scratch): native Android SDK leaves, ABI audits and mutants, and the Wasm bridge.
+;; Use the same resolver matrix and fault checks for the dedicated flag and the full Touch suite.
+(def- run-compiler-resolver () -> i64 (!io !exec)
+  (run-reported-shard "Canonical Touch host and Clang compiler resolver"
+    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch"
+          "tests/touch/unit/test_touch_compiler_resolver.aln")))
+
+;; Shard 7 (private scratch): compiler resolution, native Android SDK leaves and mutants, and the Wasm bridge.
 (def- run-shard-7 () -> i64 (!io !exec)
-  (let* ((fsdk (run-sdk-shard "Android SDK pure leaves, object audits and mutants"
+  (let* ((fresolver (run-compiler-resolver))
+         (fsdk (run-reported-shard "Android SDK pure leaves, object audits and mutants"
                  (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                        "tests/touch/unit/test_android_sdk_pure.aln" "--full" "--mutants")))
          (fw (run "Wasm bridge differential parity, object audits and mutations"
                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/web" "tests/touch/leaf_s/test_wasm_bridge.aln"))))
-    (+ fsdk fw)))
+    (+ fresolver fsdk fw)))
 
 ;; Shard 10 (private scratch): the JVM part of the Android host leaf suite, which builds its own two input objects.
 (def- run-shard-10 () -> i64 (!io !exec) (android-leaf-part "jvm"))
 
 ;; Shard 9 (private scratch): SDK JVM and layout leaves keep independent build inputs; layout balances shard 8.
 (def- run-shard-9 () -> i64 (!io !exec)
-  (let* ((fsdk (run-sdk-shard "Android SDK live JVM, JNI checker and exact-exit mutants"
+  (let* ((fsdk (run-reported-shard "Android SDK live JVM, JNI checker and exact-exit mutants"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch"
                       "tests/touch/unit/test_android_sdk_jvm.aln" "--build" "--mutants")))
          (f7e (run "am_layout flex and wrap placement Typed Alien-S leaf suite"
@@ -2598,6 +2624,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
   (let ((args (cdr (sys-argv))))
     (cond
+      ((equal args (list "--compiler-resolver")) (run-compiler-resolver))
       ((and (= (len args) 3) (equal (car args) "--shard"))
        (let* ((k (car (cdr args)))
               (root (car (cdr (cdr args))))
