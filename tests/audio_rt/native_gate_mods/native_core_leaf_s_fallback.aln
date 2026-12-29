@@ -1,6 +1,6 @@
 ;;; Real non-COFF Windows gate compilation with a thin host OS shim and single-site faults.
 
-(module native.gate.native_core_leaf_s_fallback
+(module native_gate_mods.native_core_leaf_s_fallback
   (import sh :as sh)
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool))
