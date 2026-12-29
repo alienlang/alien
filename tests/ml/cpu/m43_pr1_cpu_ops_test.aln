@@ -12,6 +12,7 @@
 (import ml.autograd :as ag)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
+(import ml.cabi_harness :as ch)
 (import ml.exec_rt :as ex)
 (import ml.graph :as gr)
 (import ml_cpu_pure_helpers :only (dv-to-list))
@@ -132,77 +133,29 @@
       cand
       (error (cat "m43_pr1_cpu_ops_test: required libalien_ml_rt.so not found in " cand " (build via make ml-runtime)")))))
 
-;; Minimal C shim: fork() + foreign DLPack deleter callback, PROT_NONE guard page, DLPack struct import, test hooks.
-(def- m43-cabi-shim-src () -> str
-  (string-join
-    (list
-      "#define _DEFAULT_SOURCE"
-      "#define _POSIX_C_SOURCE 200809L"
-      "#include <stddef.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <string.h>"
-      "#include <sys/mman.h>"
-      "#include <sys/wait.h>"
-      "#include <unistd.h>"
-      "#include \"rt_dlpack.h\""
-      "_Static_assert(sizeof(RtDlPtrArg) == 24 && offsetof(RtDlPtrArg, dev_ptr) == 0 &&"
-      "               offsetof(RtDlPtrArg, numel) == 8 && offsetof(RtDlPtrArg, dtype) == 16 &&"
-      "               offsetof(RtDlPtrArg, flags) == 20, \"RtDlPtrArg ABI mismatch\");"
-      "_Static_assert(sizeof(RtFfiTensorView) == 64 && offsetof(RtFfiTensorView, read_only) == 56,"
-      "               \"RtFfiTensorView ABI mismatch\");"
-      "static volatile int g_m43_del_calls = 0;"
-      "static void m43_fork_del_cb(RtDLManagedTensor *self) { (void)self; g_m43_del_calls++; }"
-      "int32_t m43_test_fork_foreign_deleter(void) {"
-      "  g_m43_del_calls = 0;"
-      "  RtFfiState *st = alien_ml_ffi_create(\"cpu\", 2); if (!st) return 1;"
-      "  float buf[16] = {1.0f}; int64_t sh[1] = {16}, sr[1] = {1};"
-      "  RtDLManagedTensor mt; memset(&mt, 0, sizeof(mt));"
-      "  mt.dl_tensor.data = buf; mt.dl_tensor.device.device_type = 1; mt.dl_tensor.ndim = 1;"
-      "  mt.dl_tensor.dtype.code = 2; mt.dl_tensor.dtype.bits = 32; mt.dl_tensor.dtype.lanes = 1;"
-      "  mt.dl_tensor.shape = sh; mt.dl_tensor.strides = sr; mt.deleter = m43_fork_del_cb;"
-      "  uint64_t h = 0; if (alien_ml_dlpack_from_dlpack(st, &mt, 1, &h) != RT_FFI_OK) return 2;"
-      "  fflush(stdout); pid_t pid = fork(); if (pid < 0) return 3;"
-      "  if (pid == 0) {"
-      "    RtFfiState *c = alien_ml_ffi_create(\"cpu\", 1);"
-      "    int ok = (c != NULL && g_m43_del_calls == 0);"
-      "    if (c) (void)alien_ml_ffi_destroy(c);"
-      "    _exit((ok && g_m43_del_calls == 0) ? 0 : 77);"
-      "  }"
-      "  int status = 0; if (waitpid(pid, &status, 0) != pid) return 4;"
-      "  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || g_m43_del_calls != 0) return 5;"
-      "  if (alien_ml_ffi_free(st, h) != RT_FFI_OK || g_m43_del_calls != 1) return 6;"
-      "  return alien_ml_ffi_destroy(st) == RT_FFI_OK ? 0 : 7;"
-      "}"
-      "void *m43_guard_alloc(uint64_t xbytes, void **out_base, uint64_t *out_len) {"
-      "  long ps = sysconf(_SC_PAGESIZE); if (ps < 4096) return NULL;"
-      "  size_t dp = ((size_t)xbytes + (size_t)ps - 1u) / (size_t)ps;"
-      "  size_t ml = (dp + 1u) * (size_t)ps;"
-      "  uint8_t *b = (uint8_t *)mmap(NULL, ml, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);"
-      "  if (b == MAP_FAILED) return NULL;"
-      "  if (mprotect(b + dp * (size_t)ps, (size_t)ps, PROT_NONE) != 0) { munmap(b, ml); return NULL; }"
-      "  *out_base = b; *out_len = (uint64_t)ml; return (void *)(b + dp * (size_t)ps - (size_t)xbytes);"
-      "}"
-      "void m43_guard_free(void *base, uint64_t ml) { if (base) munmap(base, (size_t)ml); }"
-      "int32_t m43_dlpack_import_f32(RtFfiState *st, void *data, int32_t ndim, int64_t *sh, int64_t *sr, int32_t tk, uint64_t *oh) {"
-      "  RtDLManagedTensor mt; memset(&mt, 0, sizeof(mt));"
-      "  mt.dl_tensor.data = data; mt.dl_tensor.device.device_type = 1; mt.dl_tensor.ndim = ndim;"
-      "  mt.dl_tensor.dtype.code = 2; mt.dl_tensor.dtype.bits = 32; mt.dl_tensor.dtype.lanes = 1;"
-      "  mt.dl_tensor.shape = sh; mt.dl_tensor.strides = sr;"
-      "  return alien_ml_dlpack_from_dlpack(st, &mt, tk, oh);"
-      "}"
-      "#ifdef ALIEN_ML_RT_TEST_HOOKS"
-      "extern size_t alien_ml_test_qd_scratch_cap(RtFfiState *handle);"
-      "extern size_t g_rt_st_test_fail_after_bytes;"
-      "int32_t m43_hooks_enabled(void) { return 1; }"
-      "uint64_t m43_qd_scratch_cap(RtFfiState *st) { return (uint64_t)alien_ml_test_qd_scratch_cap(st); }"
-      "void m43_set_st_fail_after(uint64_t n) { g_rt_st_test_fail_after_bytes = (size_t)n; }"
-      "#else"
-      "int32_t m43_hooks_enabled(void) { return 0; }"
-      "uint64_t m43_qd_scratch_cap(RtFfiState *st) { (void)st; return 0u; }"
-      "void m43_set_st_fail_after(uint64_t n) { (void)n; }"
-      "#endif")
-    "\n"))
+;; Runs argv unless the step before it, whose result is prev, failed.
+(def- then! ((prev (vec any)) (argv (list str))) -> (vec any) !exec (if (fx= (at prev 0) 0) (sh/exec-cmd argv "") prev))
+
+;; Builds tests/ml/ffi/m43_pr1_cpu_ops_cabi_test.aln against the layouts of rt_dlpack.h and returns its objects, which the
+;; plain and the hook-enabled runtime are linked with. A header that cannot be read is a failure.
+(def- build-cabi! ((cc (list str)) (tmp str)) -> (list str) (!fs !fs-ro !exec)
+  (let* ((alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "build/alien")))
+         (run (if (sh/exec-p "build/alien-run") "build/alien-run" (or (sh/which "alien-run") "build/alien-run")))
+         (target (ch/host-target)) (cabi-o (sh/path-join tmp "m43_cabi.o")) (state-o (sh/path-join tmp "m43_state.o"))
+         (hr (sh/exec-cmd (append (list run "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/w31_pure_drivers"
+                                        "tests/ml/ffi/runtime_probe/bind_header.aln" (sh/path-join tmp "w50_c.aln")
+                                        "ext/ml/rt_dlpack.h" "RtDlPtrArg,RtFfiTensorView,RtDLManagedTensor"
+                                        "PROT_NONE,PROT_READ,PROT_WRITE,MAP_PRIVATE,MAP_ANONYMOUS,_SC_PAGESIZE,RTLD_NOW")
+                                  cc
+                                  (list "-std=c11" "-D_DEFAULT_SOURCE" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-include"
+                                        "sys/mman.h" "-include" "unistd.h" "-include" "dlfcn.h")) ""))
+         (sr (then! hr (list alien "--target" target "-O2" "--verify-ir" "--allow-static-mut" "--file"
+                             "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als" "--out-obj" state-o)))
+         (ar (then! sr (list alien "--target" target "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir"
+                             "tests/ml/runtime_leaves" "--lib-dir" tmp "--file"
+                             "tests/ml/ffi/m43_pr1_cpu_ops_cabi_test.aln" "--out-obj" cabi-o))))
+    (if (fx= (at ar 0) 0) (list cabi-o state-o)
+      (progn (sh/rm-rf tmp) (error (cat "m43 C-ABI driver build failed: " (at ar 1) "\n" (at ar 2)))))))
 
 ;; Runs Valgrind Memcheck on compiled Pure-Alien binary bin when valgrind is present ([SKIP] if absent).
 (def- run-m43-valgrind! ((bin str) (tmp str)) -> bool (!io !fs-ro !exec)
@@ -218,32 +171,26 @@
           (progn (print "  [PASS] valgrind Memcheck m43_pr1_cpu_ops_cabi (0 errors, 0 definite/indirect leaks)") t)
           (error (cat "m43 Valgrind failed (rc=" (str rc) "): " (at r 1) "\n" (at r 2))))))))
 
-;; Builds and runs hook-enabled m43 binary (-DALIEN_ML_RT_TEST_HOOKS) verifying scratch-trim and atomic rollback.
-(def- run-m43-hooks! ((cc str) (lib-dir str) (tmp str) (shim-c str) (cabi-o str)) -> bool (!io !fs !fs-ro !exec)
+;; Links the driver objects objs with a hook-enabled runtime (-DALIEN_ML_RT_TEST_HOOKS) and runs it, which
+;; checks that scratch buffers are trimmed and that a failed read is rolled back.
+(def- run-m43-hooks! ((cc (list str)) (lib-dir str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((hso (sh/path-join tmp "libalien_ml_rt_hooks.so"))
-         (hshim-o (sh/path-join tmp "m43_shim_hooks.o"))
          (hbin (sh/path-join tmp "m43_c_test_hooks"))
          (ar (if (sh/exec-p "build/alien-run") "build/alien-run" (or (sh/which "alien-run") "build/alien-run")))
          (lr (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp) ""))
          (w2f (if (fx= (at lr 0) 0) (rb/w2-leaf-flags "." tmp) nil))
          (bso (if (fx= (at lr 0) 0)
-                (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-DNDEBUG" "-DALIEN_ML_RT_TEST_HOOKS"
+                (sh/exec-cmd (append cc (list "-std=c11" "-O1" "-DNDEBUG" "-DALIEN_ML_RT_TEST_HOOKS"
                                            "-Iext/ml" (cat "-I" lib-dir) "-fPIC" "-shared" "-fvisibility=hidden"
                                            "ext/ml/alien_ml_rt_lib.c"
                                            (sh/path-join tmp "rt_dlpack_leaves.o")
                                            (sh/path-join tmp "rt_dw_stream_leaves.o"))
                                      w2f (list "-o" hso "-pthread" "-ldl" "-lm")) "")
                 lr))
-         (bsh (if (fx= (at bso 0) 0)
-                (sh/exec-cmd (list cc "-std=c11" "-O2" "-DNDEBUG" "-DALIEN_ML_RT_TEST_HOOKS"
-                                   "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-c" shim-c "-o" hshim-o) "")
-                bso))
-         (bln (if (and (fx= (at bso 0) 0) (fx= (at bsh 0) 0))
-                (sh/exec-cmd (list cc "-O2" cabi-o hshim-o
-                                   (cat "-L" tmp) "-l:libalien_ml_rt_hooks.so" (cat "-Wl,-rpath," tmp)
-                                   "-pthread" "-ldl" "-lm" "-o" hbin) "")
-                bsh)))
-    (if (not (and (fx= (at lr 0) 0) (fx= (at bso 0) 0) (fx= (at bsh 0) 0) (fx= (at bln 0) 0)))
+         (bln (then! bso (append cc (list "-O2") objs
+                                 (list (cat "-L" tmp) "-l:libalien_ml_rt_hooks.so" (cat "-Wl,-rpath," tmp)
+                                       "-pthread" "-ldl" "-lm" "-o" hbin)))))
+    (if (not (fx= (at bln 0) 0))
       (error (cat "m43 hook-enabled build failed: " (at bln 1) "\n" (at bln 2)))
       (let* ((rr (sh/exec-cmd (list hbin "--hooks-only") ""))
              (rrc (at rr 0))
@@ -253,30 +200,18 @@
           (error (cat "m43 hook-enabled test failed (rc=" (str rrc) "): " out "\n" (at rr 2))))))))
 
 ;; Builds and runs Pure-Alien tests/ml/ffi/m43_pr1_cpu_ops_cabi_test.aln against libalien_ml_rt.so + Valgrind + hooks.
-(def- test-c-ffi-suite! () -> bool (!io !fs !fs-ro !exec)
-  (let ((cc (cond ((sh/which "gcc") "gcc") ((sh/which "cc") "cc") ((sh/which "clang") "clang") (t nil))))
+(def- test-c-ffi-suite! () -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cc (ch/cc-command)))
     (if (null cc)
       (progn (print "[SKIP] m43_pr1_cpu_ops_c_test: C compiler not found") t)
-      (let* ((alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "build/alien")))
-             (lib-dir (resolve-rt-lib-dir))
+      (let* ((lib-dir (resolve-rt-lib-dir))
              (tmp (sh/mktemp-dir "m43_c_test"))
-             (shim-c (sh/path-join tmp "m43_shim.c"))
-             (shim-o (sh/path-join tmp "m43_shim.o"))
-             (cabi-o (sh/path-join tmp "m43_cabi.o"))
              (bin (sh/path-join tmp "m43_c_test"))
-             (_ws (write-file shim-c (m43-cabi-shim-src)))
-             (sr (sh/exec-cmd (list cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra" "-Werror"
-                                    "-Iext/ml" "-c" shim-c "-o" shim-o) ""))
-             (ar (if (fx= (at sr 0) 0)
-                   (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file"
-                                      "tests/ml/ffi/m43_pr1_cpu_ops_cabi_test.aln" "--out-obj" cabi-o) "")
-                   sr))
-             (lr (if (and (fx= (at sr 0) 0) (fx= (at ar 0) 0))
-                   (sh/exec-cmd (list cc "-O2" cabi-o shim-o
-                                      (cat "-L" lib-dir) "-lalien_ml_rt" (cat "-Wl,-rpath," lib-dir)
-                                      "-pthread" "-ldl" "-lm" "-o" bin) "")
-                   ar)))
-        (if (not (and (fx= (at sr 0) 0) (fx= (at ar 0) 0) (fx= (at lr 0) 0)))
+             (objs (build-cabi! cc tmp))
+             (lr (sh/exec-cmd (append cc (list "-O2") objs
+                                      (list (cat "-L" lib-dir) "-lalien_ml_rt" (cat "-Wl,-rpath," lib-dir)
+                                            "-pthread" "-ldl" "-lm" "-o" bin)) "")))
+        (if (not (fx= (at lr 0) 0))
           (progn (sh/rm-rf tmp) (error (cat "m43 C-ABI build failed: " (at lr 1) "\n" (at lr 2))))
           (let* ((rr (sh/exec-cmd (list bin tmp) ""))
                  (rrc (at rr 0))
@@ -286,7 +221,7 @@
               (progn (sh/rm-rf tmp) (error (cat "m43 C-ABI test failed (rc=" (str rrc) "): " out "\n" err)))
               (progn
                 (print (s/rstrip-nl out))
-                (run-m43-hooks! cc lib-dir tmp shim-c cabi-o)
+                (run-m43-hooks! cc lib-dir tmp objs)
                 (run-m43-valgrind! bin tmp)
                 (sh/rm-rf tmp)
                 t))))))))

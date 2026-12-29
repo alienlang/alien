@@ -1,0 +1,16 @@
+;;; Writes module w50_c for a public C header, so that a driver takes no offset, size or constant from anywhere else.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/ffi --lib-dir tests/ml/w31_pure_drivers bind_header.aln <output file>
+;;;        <header> <records> <constants> <compiler command> ...
+;;; Names are separated by commas.
+
+(import str :as s)
+(import runtime_probe.c_module :as c)
+
+;; The names in a comma-separated list.
+(def- names ((x str)) -> (list str) (if (equal x "") nil (s/split-str x ",")))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((av (cdr (sys-argv))))
+    (c/write-header-module! (nth 0 av) (cddr (cddr av)) (nth 1 av) (names (nth 2 av)) (names (nth 3 av)))
+    0))

@@ -1,0 +1,38 @@
+;;; What the PTX hygiene suite and extract_run.aln have in common: the C sources that embed PTX, how each is compiled, and
+;;; the file through which the suite passes them on.
+
+(module ptx_extract.units
+  (import str :as s)
+  (export Unit unit-source unit-arrays make-unit runtime-source compile-argv link-flags units-text parse-units)
+
+  ;; A C source and the file-scope char arrays in it. runtime-source also has the generators of the decode variants.
+  (struct Unit (source str) (arrays (list str)))
+
+  ;; The daemon, whose include closure is one unit.
+  (def runtime-source () -> str "ext/ml/alien_ml_rt.c")
+
+  ;; Headers that come before source. A header outside the include closure of the daemon must compile on its own, but the
+  ;; generated ones in ptx-dir are only ever included after the C library's headers.
+  (def- before ((source str) (ptx-dir str)) -> (list str)
+    (if (s/starts-with source (cat ptx-dir "/")) (list "-include" "stddef.h") nil))
+
+  ;; Command that compiles source as a unit of its own. No array may be dropped because C code does not use it. step tells what
+  ;; to make: -c and the output, or -E and -dM for a list of the macros. leaf-defs are the -D and -I flags of the leaf objects.
+  (def compile-argv ((cc (list str)) (source str) (step (list str)) (ptx-dir str) (leaf-defs (list str))) -> (list str)
+    (append cc
+      (append (list "-std=c11" "-O0" "-fkeep-static-consts" "-gdwarf-4" "-fno-eliminate-unused-debug-types"
+                    "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml" "-Dmain=alien_ml_rt_disabled_main")
+              (append leaf-defs (append (before source ptx-dir) (append (list "-x" "c" source) step))))))
+
+  ;; Libraries that every unit is linked with.
+  (def link-flags () -> (list str) (list "-lm" "-ldl" "-lpthread"))
+
+  ;; One line for each unit: its source and arrays.
+  (def units-text ((us (list Unit))) -> str
+    (if (null us) "" (cat (string-join (cons (unit-source (car us)) (unit-arrays (car us))) " ") "\n" (units-text (cdr us)))))
+
+  ;; The units in lines.
+  (def parse-units ((lines (list str))) -> (list Unit)
+    (cond ((null lines) nil)
+          ((equal (car lines) "") (parse-units (cdr lines)))
+          (t (let ((ws (s/split-str (car lines) " "))) (cons (make-unit (car ws) (cdr ws)) (parse-units (cdr lines))))))))

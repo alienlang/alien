@@ -1,0 +1,102 @@
+;;; Writes what an Alien driver needs to reach C code that has no public interface: the module w50_c, whose rows c_struct.aln
+;;; reads, and the table of addresses that addresses.aln serves.
+;;;
+;;; Layouts, constants and function types come from the DWARF 4 of the compiled C source (c_bindings.aln). Static functions and
+;;; variables are found by their address in the symbol table of the finished driver, so no tool has to rename symbols. A call
+;;; through an address takes at most 16 arguments, so functions with more need the global symbols w50_name that expose! of
+;;; driver_build.aln makes. A name that is missing, or that two symbols share, is an error.
+;;; Needs --lib-dir tests/ml/ffi and --lib-dir tests/ml/w31_pure_drivers.
+
+(module runtime_probe.c_module
+  (import sh :as sh)
+  (import str :as s)
+  (import dwarf_reader :as d)
+  (import c_macros :as m)
+  (import cuda_leaves.w50_pure_drivers.c_bindings :as b)
+  (export must-run! write-header-module! write-runtime-module! write-addresses! leaf-flags)
+
+  ;; Runs argv and returns its output. Any status but 0 is an error, with what the program had to say about it.
+  (def must-run! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1)
+        (error (cat what " failed (rc=" (str (at r 0)) "): " (if (equal (at r 2) "") (at r 1) (at r 2)))))))
+
+  ;; Text of module w50_c.
+  (def- module-text ((x d/Dwarf) (ms (map str str)) (structs (list str)) (constants (list str)) (fns (list str)) (fn-text str))
+       -> str !try
+    (cat "(module w50_c\n" (if (s/contains fn-text "(address ") "(import runtime_probe.addresses :only (address))\n" "")
+         "(export struct-rows constant-rows " (string-join fns " ") ")\n"
+         "(def struct-rows () -> any '" (str (b/struct-rows x structs)) ")\n"
+         "(def constant-rows () -> any '" (str (b/constant-rows x ms constants)) ")\n" fn-text ")\n"))
+
+  ;; The names of typed parameters, or with n = 1 their types.
+  (def- column ((ps (list any)) (n i64)) -> (list str)
+    (if (null ps) nil (cons (str (nth n (car ps))) (column (cdr ps) n))))
+
+  ;; The bindings of c_bindings.aln with each extern symbol replaced by a call through the address of the function. forms has
+  ;; (extern-c name symbol params -> result) and (def name params !ffi (extern args ...)) in turn.
+  (def- by-address ((forms (list any))) -> str
+    (if (null forms) ""
+      (let* ((ext (car forms)) (df (nth 1 forms)) (nm (str (nth 1 df))))
+        (cat "(def " nm " " (str (nth 2 df)) " !ffi (call-c-fn (c-fn (" (string-join (column (nth 3 ext) 1) " ") ") -> "
+             (str (nth 5 ext)) ") (address \"" nm "\") " (string-join (strs (cdr (nth 4 df))) " ") "))\n"
+             (by-address (cddr forms))))))
+  ;; xs as text.
+  (def- strs ((xs (list any))) -> (list str) (if (null xs) nil (cons (str (car xs)) (strs (cdr xs)))))
+
+  ;; Writes module w50_c for the records and constants of a C header to path. cc is a compiler command with the flags the
+  ;; header needs. The header is compiled on its own, into an image with final debug information.
+  (def write-header-module! ((path str) (cc (list str)) (header str) (structs (list str)) (constants (list str)))
+       -> nil (!fs !fs-ro !exec !try)
+    (let* ((image (cat path ".image")) (darwin (s/contains (must-run! "uname" (list "uname" "-s")) "Darwin"))
+           (src (list "-x" "c" header)) (listing (append cc (cons "-E" (cons "-dM" src)))))
+      (must-run! (cat "compile " header)
+        (append cc (append (list "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-fPIC")
+                           (append (if darwin (list "-c") (list "-shared" "-nostdlib")) (append src (list "-o" image))))))
+      (write-file path
+        (module-text (d/dwarf-new (d/load-image image)) (macros (must-run! "preprocessor" listing)) structs constants nil ""))
+      nil))
+
+  ;; The macros in a listing of the preprocessor.
+  (def- macros ((listing str)) -> (map str str) (m/read-macros (s/split-lines listing) (map)))
+
+  ;; Flags of leaf objects for the compiler, -D and -I, or with objects true the object files among them.
+  (def leaf-flags ((flags (list str)) (objects bool)) -> (list str)
+    (cond ((null flags) nil)
+          ((equal (s/ends-with (car flags) ".o") objects) (cons (car flags) (leaf-flags (cdr flags) objects)))
+          (t (leaf-flags (cdr flags) objects))))
+
+  ;; Writes module w50_c for runtime object obj to path. The unit that defines the first record also has the functions fns,
+  ;; which are called through their address, or with exposed true as w50_name.
+  ;; An ELF object is linked first, because its debug information has no final offsets; link are the objects it needs, and
+  ;; what else is missing does not matter because that image never runs. listing is the preprocessor's list of macros.
+  (def write-runtime-module! ((path str) (cc (list str)) (target str) (obj str) (link (list str)) (listing str)
+                              (structs (list str)) (constants (list str)) (fns (list str)) (exposed bool))
+       -> nil (!fs !fs-ro !exec !try)
+    (let ((image (if (s/contains target "darwin") obj (cat obj ".linked"))))
+      (if (equal image obj) nil
+        (must-run! "link for debug information"
+          (append cc (cons obj (append link (list "-nostdlib" "-Wl,--unresolved-symbols=ignore-all" "-o" image))))))
+      (let* ((x (d/dwarf-new (d/load-image image))) (bound (b/fns-source x (car structs) (s/starts-with target "x86-64") fns)))
+        (write-file path (module-text x (macros listing) structs constants fns (if exposed bound (by-address (parse-lisp bound))))))
+      nil))
+
+  ;; Symbol nm of the program exe.
+  (def- mark-of ((exe str) (syms (map str d/Mark)) (nm str)) -> d/Mark
+    (or (map-get-or syms nm nil) (error (cat exe " has no symbol " nm ", or several"))))
+
+  ;; Entries (address, offset of the name, and kind 1, which stands for an address) of the sorted names, then the names.
+  (def- encode ((exe str) (syms (map str d/Mark)) (ks (list str)) (at-s i64) (ents (list str)) (pool (list str))) -> str
+    (if (null ks) (cat (string-join (reverse ents) "") (string-join (reverse pool) ""))
+      (encode exe syms (cdr ks) (fx+ at-s (fx+ (len (car ks)) 1))
+              (cons (cat (bytes-u64 (d/mark-value (mark-of exe syms (car ks)))) (bytes-u32 at-s) (bytes-u32 1)) ents)
+              (cons (cat (car ks) (bytes-byte 0)) pool))))
+
+  ;; Writes the addresses of the symbols names of program exe next to it, where addresses.aln looks, in the format of
+  ;; w31_pure_drivers/c_bridge.als: count, address of bridge_k, entries sorted by name, and the names. Returns all symbols.
+  (def write-addresses! ((exe str) (names (list str))) -> (map str d/Mark) (!fs !fs-ro)
+    (let* ((syms (d/image-syms (d/load-image exe))) (ks (s/sort-strings names)) (n (len ks)))
+      (write-file (cat exe ".addresses")
+        (cat (bytes-u64 n) (bytes-u64 (d/mark-value (mark-of exe syms "bridge_k")))
+             (encode exe syms ks (fx+ 16 (fx* 16 n)) nil nil)))
+      syms)))

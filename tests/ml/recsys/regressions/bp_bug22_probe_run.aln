@@ -1,0 +1,48 @@
+;;; Builds bp_bug22_probe.aln with the unmodified daemon source ext/ml/alien_ml_rt.c, and runs it, also under Memcheck.
+;;; m13_bp_bug22_recsys_test.aln starts this script, because it needs more module folders than that suite is run with.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/ffi --lib-dir tests/ml/w31_pure_drivers bp_bug22_probe_run.aln
+;;;        <directory> <optimization flag> <C compiler command> ...
+
+(import sh :as sh)
+(import ml.runtime_build :as rb)
+(import cuda_leaves.w50_pure_drivers.driver_build :as db)
+(import runtime_probe.c_module :as c)
+
+;; Records of the runtime that the probe fills or reads. The first one names the unit that has the functions.
+(def- records () -> (list str) '("RtState" "struct RtCublasLt" "RtTbeFastBwdArgs"))
+
+;; Enumerators and macros.
+(def- constants () -> (list str) '("DT_F32" "DT_I64" "DT_BF16" "RT_LT_NONE" "RT_LT_BGRADB" "RT_MAX_SLOTS"))
+
+;; Static functions that it calls.
+(def- functions () -> (list str)
+  '("rt_make_handle" "rt_lookup_handle" "rt_cublaslt_try_dispatch" "rt_try_ext_dispatch" "rt_tbe_fast_fwd" "rt_tbe_fast_bwd"
+    "rt_cuda_op_tbe_bwd_adagrad" "rt_op_hstu_attn_fwd" "rt_pool_destroy" "rt_hstu_scratch_free" "rt_free_slot_idx"
+    "rt_host_pool_drain"))
+
+;; The last line of a complete run, which pins the number of checks.
+(def- want () -> str "C_PROBE_OK checks=50")
+
+;; Builds the probe in directory dir with compiler cc and optimization flag opt, and runs it.
+(def- run! ((dir str) (opt str) (cc (list str))) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((w2 (rb/w2-leaf-flags "." dir)) (objs (c/leaf-flags w2 t)) (obj (sh/path-join dir "runtime.o"))
+         (macros (sh/path-join dir "macros.h"))
+         (flags (append (db/whole-functions cc) (list opt "-gdwarf-4" "-fno-eliminate-unused-debug-types")))
+         (argv (lambda ((step (list str)) (out str)) -> (list str)
+                 (db/runtime-argv "ext/ml/alien_ml_rt.c" cc flags (c/leaf-flags w2 nil) step out))))
+    (c/must-run! "compile the runtime" (argv (list "-c") obj))
+    (c/must-run! "preprocessor" (argv (list "-E" "-dM") macros))
+    (c/write-runtime-module! (sh/path-join dir "w50_c.aln") cc (db/target!) obj objs (read-file macros) (records) (constants)
+      (functions) t)
+    (let ((exe (car (db/build-driver! dir cc "tests/ml/recsys/regressions/bp_bug22_probe.aln" nil
+                      (cons (db/expose! obj (functions)) objs) (list (list "run"))))))
+      (print (db/run-driver! exe (want)))
+      (if (db/memcheck-driver! dir exe (want)) (print "[OK] Memcheck: no error, no block left")
+        (print "[SKIP] Memcheck: valgrind not found")))
+    nil))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((av (cdr (sys-argv))) (missing (db/missing-tool)))
+    (if (null missing) (run! (nth 0 av) (nth 1 av) (cddr av)) (print (cat "[SKIP] C runtime probe: " missing)))
+    0))

@@ -20,6 +20,7 @@
 (import fs_safe :as fs-safe)
 (import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
+(import ptx_extract.units :as px)
 
 ;; Assert cond-val is truthy, raising a formatted error otherwise.
 (def- assert-true ((name str) (cond-val any)) -> bool
@@ -180,21 +181,27 @@
                                                                     (list "RT_A_PTX"))))
                             0)
                         'ok)))
-  (assert-true "standalone extractor includes its header before any libc header"
-               (let ((src (build-standalone-dumper-c-src "rt_x_ptx.h" (list "RT_A_PTX"))))
-                 (and (fx= (string-find src "#include \"rt_x_ptx.h\"\n" 0) 0)
-                      (fx> (string-find src "#include <stdio.h>" 0) 0))))
-  (assert-true "runtime extractor includes only alien_ml_rt.c"
-               (let ((incs (local-includes-lines (s/split-lines (build-dumper-c-src nil)) nil)))
-                 (and (fx= (length incs) 1) (equal (car incs) "alien_ml_rt.c"))))
-  (assert-true "PTX extractors link libm, libdl and pthread and enable generated PTX overlays"
-               (let ((cmd (extractor-cc-cmd "cc" "x.c" "x" "ptxdir" (list "-DALIEN_ML_HAVE_W2D_LEAVES"))))
+  (assert-true "a unit compiles as C on its own, and only a generated header gets <stddef.h> first"
+               (let ((cmd (lambda ((source str)) -> str
+                            (string-join (px/compile-argv (list "cc") source (list "-c") "ptxdir" nil) " "))))
+                 (and (s/ends-with (cmd "ptxdir/x_ptx.h") " -include stddef.h -x c ptxdir/x_ptx.h -c")
+                      (not (s/contains (cmd "ext/ml/rt_x_ptx.h") "-include"))
+                      (not (s/contains (cmd (px/runtime-source)) "-include")))))
+  (assert-true "units are linked with libm, libdl and pthread and compiled with generated PTX overlays"
+               (let ((cmd (px/compile-argv (list "cc") "x.h" (list "-c") "ptxdir" (list "-DALIEN_ML_HAVE_W2D_LEAVES")))
+                     (libs (px/link-flags)))
                  (and (not (null (member "-DALIEN_ML_HAVE_GENERATED_PTX" cmd)))
                       (not (null (member "-DALIEN_ML_HAVE_W2D_LEAVES" cmd)))
                       (not (null (member "-Iptxdir" cmd)))
-                      (not (null (member "-lm" cmd)))
-                      (not (null (member "-ldl" cmd)))
-                      (not (null (member "-lpthread" cmd))))))
+                      (not (null (member "-lm" libs)))
+                      (not (null (member "-ldl" libs)))
+                      (not (null (member "-lpthread" libs))))))
+  (assert-true "unit list survives its file"
+               (let ((us (px/parse-units
+                           (s/split-lines
+                             (px/units-text (list (px/make-unit "a.c" (list "A" "B")) (px/make-unit "b.h" nil)))))))
+                 (and (fx= (len us) 2) (equal (px/unit-source (car us)) "a.c") (equal (px/unit-arrays (car us)) (list "A" "B"))
+                      (equal (px/unit-source (nth 1 us)) "b.h") (null (px/unit-arrays (nth 1 us))))))
   (let* ((entries (mp/package-files "lib/ml"))
          (cnt (scan-ml-hygiene-loop "lib/ml" entries 0)))
     (assert-true "lib/ml has >= 75 .aln modules" (fx>= cnt 75))
@@ -336,140 +343,29 @@
     t
     (check-unique-groups (cdr groups) (check-unique-syms (car (car groups)) (cdr (car groups)) seen))))
 
-;; Format C11 dump_if_ptx(...) calls for every discovered file-scope static const char array.
-(def- format-dump-calls ((syms (list str)) (acc (list str))) -> str
-  (if (null syms)
-    (string-join (reverse acc) "\n")
-    (let ((sym (car syms)))
-      (format-dump-calls (cdr syms)
-                         (cons (cat "  dump_if_ptx(d, \"" sym "\", " sym ");") acc)))))
+;; Units of the header groups in dir.
+(def- group-units ((dir str) (groups (list (pair str (list str))))) -> (list px/Unit)
+  (if (null groups) nil
+    (cons (px/make-unit (sh/path-join dir (car (car groups))) (cdr (car groups))) (group-units dir (cdr groups)))))
 
-;; Return the C11 helper that dumps every paged-attention and KV-quant decode variant. A variant that is packed,
-;; missing or lacks its named entry fails the extraction.
-(def- decode-variants-c-src () -> str
-  (cat "static void dump_variant(const char *d, const char *kname, const char *ptx) {\n"
-       "  char entry[128];\n"
-       "  snprintf(entry, sizeof(entry), \".entry %s(\", kname);\n"
-       "  if (!ptx || !strstr(ptx, \".version\") || !strstr(ptx, \".target\") || !strstr(ptx, entry)) {\n"
-       "    fprintf(stderr, \"decode variant %s is not raw PTX with that entry\\n\", kname);\n"
-       "    exit(3);\n"
-       "  }\n"
-       "  dump_if_ptx(d, kname, ptx);\n"
-       "}\n\n"
-       "static void dump_decode_variants(const char *d) {\n"
-       "  int Ds[2] = {64, 128}, GCs[4] = {1, 2, 4, 8};\n"
-       "  for (int bf16 = 0; bf16 <= 1; ++bf16) {\n"
-       "    for (int di = 0; di < 2; ++di) {\n"
-       "      for (int gi = 0; gi < 4; ++gi) {\n"
-       "        int D = Ds[di], GC = GCs[gi];\n"
-       "        if (!bf16 && D == 128 && GC == 8) continue;\n"
-       "        RtPaBuf buf = { NULL, 0, 0, false };\n"
-       "        bool ok = (bf16 && GC == 8) ? rt_pa_gen_decode_mma_ptx(&buf, D, true)\n"
-       "                                    : rt_pa_gen_decode_ptx(&buf, bf16, D, GC, true);\n"
-       "        if (!ok) { fprintf(stderr, \"pa gen failed\\n\"); exit(2); }\n"
-       "        char kname[96];\n"
-       "        rt_pa_kernel_name(kname, sizeof(kname), bf16, D, GC);\n"
-       "        dump_variant(d, kname, buf.p);\n"
-       "        free(buf.p);\n"
-       "      }\n"
-       "    }\n"
-       "  }\n"
-       "  int seen[RT_KVQ_NVAR] = {0}, dumped = 0;\n"
-       "  for (int fp8 = 0; fp8 < 2; ++fp8)\n"
-       "    for (int bf16 = 0; bf16 < 2; ++bf16)\n"
-       "      for (int sc_f16 = 0; sc_f16 < 2; ++sc_f16)\n"
-       "        for (int di = 0; di < 2; ++di)\n"
-       "          for (int gi = 0; gi < 4; ++gi) {\n"
-       "            int D = Ds[di], GC = GCs[gi];\n"
-       "            if (!bf16 && D == 128 && GC == 8) continue;\n"
-       "            int v = rt_kvq_variant_idx(fp8, bf16, sc_f16, D, GC);\n"
-       "            if (v < 0 || v >= RT_KVQ_NVAR || seen[v]++) continue;\n"
-       "            char kname[96];\n"
-       "            rt_kvq_kernel_name(kname, sizeof(kname), fp8, bf16, sc_f16, D, GC);\n"
-       "            dump_variant(d, kname, RT_KVQ_DEC_PTX[v]);\n"
-       "            ++dumped;\n"
-       "          }\n"
-       "  if (dumped != 36) { fprintf(stderr, \"%d of 36 kvq decode variants dumped\\n\", dumped); exit(3); }\n"
-       "}\n\n"))
-
-;; Return the C11 compile-and-link command shared by every PTX extractor, so the runtime and
-;; standalone extractors always link the same libm, libdl and pthread set and see generated PTX overlays.
-(def- extractor-cc-cmd ((cc str) (c-path str) (bin-path str) (ptx-dir str) (w2f (list str))) -> (list str)
-  (append (list cc "-std=c11" "-O0" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml" c-path)
-          (append w2f (list "-o" bin-path "-lm" "-ldl" "-lpthread"))))
-
-;; Build the C11 extractor source that includes only ext/ml/alien_ml_rt.c and writes every embedded
-;; and generated PTX module of its include closure; standalone headers get their own extractors.
-(def- build-dumper-c-src ((syms (list str))) -> str
-  (cat "#define main alien_ml_rt_disabled_main\n"
-       "#include \"alien_ml_rt.c\"\n"
-       "#undef main\n\n"
-       "static void dump_if_ptx(const char *dir, const char *name, const char *ptx) {\n"
-       (dump-if-ptx-body-c-src)
-       (decode-variants-c-src)
-       "int main(int argc, char **argv) {\n"
-       "  if (argc < 2) return 2;\n"
-       "  const char *d = argv[1];\n"
-       (format-dump-calls syms nil) "\n"
-       "  dump_decode_variants(d);\n"
-       "  return 0;\n"
-       "}\n"))
-
-;; Filter non-empty trimmed lines from dump_ptx stdout into the dumped PTX module name list.
+;; Filter the non-empty trimmed lines of the extractor output into the list of extracted PTX module names.
 (def- parse-dumped-names ((lines (list str)) (acc (list str))) -> (list str)
   (if (null lines)
     (reverse acc)
     (let ((nm (s/trim (car lines))))
       (parse-dumped-names (cdr lines) (if (fx> (len nm) 0) (cons nm acc) acc)))))
 
-;; Return the body of the C11 dump_if_ptx helper after its signature line; it writes one array to
-;; <dir>/<name>.ptx when the array is a PTX module. Both extractor kinds share it.
-(def- dump-if-ptx-body-c-src () -> str
-  (cat "  if (!ptx || !strstr(ptx, \".version\") || !strstr(ptx, \".target\")) return;\n"
-       "  char path[512];\n"
-       "  snprintf(path, sizeof(path), \"%s/%s.ptx\", dir, name);\n"
-       "  FILE *f = fopen(path, \"wb\");\n"
-       "  if (!f) { fprintf(stderr, \"fopen failed: %s\\n\", path); exit(1); }\n"
-       "  fwrite(ptx, 1, strlen(ptx), f);\n"
-       "  fclose(f);\n"
-       "  printf(\"%s\\n\", name);\n"
-       "}\n\n"))
-
-;; Build the C11 extractor for one standalone header, which must compile on its own. The header comes
-;; first so its own feature-test macros (such as `_GNU_SOURCE`) apply before any libc header.
-(def- build-standalone-dumper-c-src ((header str) (syms (list str))) -> str
-  (cat "#include \"" header "\"\n"
-       "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n"
-       "static void dump_if_ptx(const char *dir, const char *name, const char *ptx) {\n"
-       (dump-if-ptx-body-c-src)
-       "int main(int argc, char **argv) {\n"
-       "  if (argc < 2) return 2;\n"
-       "  const char *d = argv[1];\n"
-       (format-dump-calls syms nil) "\n"
-       "  return 0;\n"
-       "}\n"))
-
-;; Compile and run one extractor per standalone header group in td, returning all dumped module names.
-;; pre is prepended to each extractor (generated overlay headers are only ever included after the runtime's
-;; libc headers, so they get <stddef.h> first; static standalone headers must be fully self-contained: "").
-(def- dump-standalone-groups ((cc str) (td str) (ptx-dir str) (w2f (list str)) (pre str) (groups (list (pair str (list str))))
-                              (acc (list str))) -> (list str) (!fs !exec !try)
-  (if (null groups)
-    acc
-    (let* ((header (car (car groups)))
-           (stem (sub header 0 (fx- (len header) 2)))
-           (c-path (sh/path-join td (cat "dump_" stem ".c")))
-           (bin-path (sh/path-join td (cat "dump_" stem)))
-           (_w (sh/write-atomic c-path (cat pre (build-standalone-dumper-c-src header (cdr (car groups)))) 384))
-           (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path ptx-dir w2f) "")))
-      (if (not (fx= (at comp 0) 0))
-        (error (cat "C11 standalone dumper compile failed for " header " (headers outside the "
-                    "alien_ml_rt.c include closure must be self-contained): " (at comp 2)))
-        (let ((run (sh/exec-cmd (list bin-path td) "")))
-          (if (not (fx= (at run 0) 0))
-            (error (cat "standalone dumper execution failed for " header ": " (at run 2)))
-            (dump-standalone-groups cc td ptx-dir w2f pre (cdr groups)
-                                    (append acc (parse-dumped-names (s/split-lines (at run 1)) nil)))))))))
+;; Compiles units us with cc and writes each PTX module that they embed or generate to td. Returns the module names.
+;; extract_run.aln does the work in a program of its own, whose modules are not on the search path of this suite.
+(def- extract-ptx ((cc (list str)) (td str) (ptx-dir str) (w2f (list str)) (us (list px/Unit))) -> (list str) (!fs !exec)
+  (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" (or (sh/which "alien-run") "build/alien-run")))
+         (list-path (sh/path-join td "ptx_units")) (_w (write-file list-path (px/units-text us)))
+         (run (sh/exec-cmd (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/gpu" "--lib-dir" "tests/ml/ffi"
+                                         "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/gpu/ptx_extract/extract_run.aln"
+                                         td ptx-dir list-path)
+                                   cc (list "--") w2f) "")))
+    (if (fx= (at run 0) 0) (parse-dumped-names (s/split-lines (at run 1)) nil)
+      (error (cat "PTX extraction failed: " (at run 1) (at run 2))))))
 
 ;; Count `.visible .entry` (or bare `.entry`) kernel declarations in PTX text.
 (def- count-ptx-entries ((lines (list str)) (acc i64)) -> i64
@@ -530,10 +426,6 @@
       ((not (null (sh/which "ptxas"))) (sh/which "ptxas"))
       ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
       (t nil))))
-
-;; Locate a C11 compiler (cc, gcc, or clang).
-(def- find-cc-exe () -> (? str) (!fs-ro !exec)
-  (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
 
 ;; Extract the three-digit Blackwell-class `.target sm_1NN[a|f]` token (sm_100a, sm_100f, sm_103a, sm_120, ...) or "" when absent.
 (def- blackwell-target ((txt str)) -> str
@@ -946,7 +838,7 @@
          (cands (discover-char-array-syms-loop "ext/ml" (reachable-entries entries reach nil) nil))
          (standalone (standalone-array-groups "ext/ml" entries reach nil))
          (_u (check-unique-groups standalone cands))
-         (cc (find-cc-exe)))
+         (cc (ch/cc-command)))
     (if (null cc)
       (progn
         (print (cat "[SKIP] gate2_builtin_ptx: C11 compiler not found (scanned " (str (length cands)) " arrays)"))
@@ -965,34 +857,23 @@
                            (_ug (check-unique-groups (append standalone gen-groups) cands))
                            (_nc (assert-true "discovered >= 30 file-scope static const char candidates (reachable ext/ml arrays + generated overlay arrays)"
                                              (fx>= (fx+ (length cands) (count-group-syms gen-groups 0)) 30)))
-                           (c-path (sh/path-join td "dump_ptx.c"))
-                           (bin-path (sh/path-join td "dump_ptx"))
-                           (_w (sh/write-atomic c-path (build-dumper-c-src cands) 384))
-                           (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path ptx-dir w2f) "")))
-                      (if (not (fx= (at comp 0) 0))
-                        (error (cat "C11 dump_ptx compile failed: " (at comp 2)))
-                        nil)
-                      (let ((run (sh/exec-cmd (list bin-path td) "")))
-                        (if (not (fx= (at run 0) 0))
-                          (error (cat "dump_ptx execution failed: " (at run 2)))
-                          nil)
-                        (let* ((dumped (append (parse-dumped-names (s/split-lines (at run 1)) nil)
-                                               (dump-standalone-groups cc td ptx-dir w2f "" standalone nil)
-                                               (dump-standalone-groups cc td ptx-dir w2f "#include <stddef.h>\n" gen-groups nil)))
-                               (n-mods (length dumped))
-                               (ptxas (find-ptxas-exe))
-                               (info (collect-ptx-jobs td dumped 0 nil))
-                               (tot-k (car info))
-                               (jobs (cdr info)))
-                          (assert-true "extracted >= 80 PTX modules/variants" (fx>= n-mods 80))
-                          (assert-true "built-in PTX total kernels >= 440" (fx>= tot-k 440))
-                          (verify-vec-align-guards td)
-                          (if (null ptxas)
-                            (print (cat "[SKIP] gate2_builtin_ptx: ptxas not found (extracted "
-                                        (str n-mods) " modules / " (str tot-k) " kernels)"))
-                            (print (gate2-ptxas-summary (verify-ptxas-jobs ptxas td jobs)
-                                                        (length jobs) n-mods tot-k)))
-                          t))))))
+                           (dumped (extract-ptx cc td ptx-dir w2f
+                                                (cons (px/make-unit (px/runtime-source) cands)
+                                                      (append (group-units "ext/ml" standalone) (group-units ptx-dir gen-groups)))))
+                           (n-mods (length dumped))
+                           (ptxas (find-ptxas-exe))
+                           (info (collect-ptx-jobs td dumped 0 nil))
+                           (tot-k (car info))
+                           (jobs (cdr info)))
+                      (assert-true "extracted >= 80 PTX modules/variants" (fx>= n-mods 80))
+                      (assert-true "built-in PTX total kernels >= 440" (fx>= tot-k 440))
+                      (verify-vec-align-guards td)
+                      (if (null ptxas)
+                        (print (cat "[SKIP] gate2_builtin_ptx: ptxas not found (extracted "
+                                    (str n-mods) " modules / " (str tot-k) " kernels)"))
+                        (print (gate2-ptxas-summary (verify-ptxas-jobs ptxas td jobs)
+                                                    (length jobs) n-mods tot-k)))
+                      t))))
              (_rm (sh/rm-rf td)))
         (if (eq (at r 0) 'ok)
           (at r 1)
