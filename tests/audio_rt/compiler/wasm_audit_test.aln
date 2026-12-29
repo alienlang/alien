@@ -327,7 +327,7 @@
          (neg-rejects bq nil m-sel-same "exceeds target region bounds"))))
 
 ;; Copy instruction list `xs` into vector `v` starting at index `i`.
-(def- fill-insns ((xs (list wd/WInsn)) (v (vec wd/WInsn)) (i i64)) -> (vec wd/WInsn)
+(def- fill-insns ((xs (list wd/WInsn)) (v (!vec wd/WInsn)) (i i64)) -> (vec wd/WInsn)
   (if (null xs) v (fill-insns (cdr xs) (vec-set v i (car xs)) (fx+ i 1))))
 
 ;; Convert a list of decoded instructions into a vector for direct flow-audit checks.
@@ -766,6 +766,35 @@
       ((wd/WiMemGrow) "forbidden 'memory.grow' instruction") ((wd/WiAtomicOther 30) "forbidden atomic sub-opcode 30")
       ((wd/WiUnknown 6) "unknown or disallowed opcode byte 6"))))
 
+;; Prepend `k` copies of the instructions `unit` to `acc`.
+(def- rep-body ((k i64) (unit (list wd/WInsn)) (acc (list wd/WInsn))) -> (list wd/WInsn)
+  (if (fx<= k 0) acc (rep-body (fx- k 1) unit (append unit acc))))
+
+;; The walk must take constant stack for every kind of instruction. Native code runs any tail call in constant stack,
+;; so wasm_oracle_test.aln also runs this file as Wasm32 without tail calls, where only a self call is a loop.
+(def- test-flow-long-bodies ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((w (addr p wml "st0")) (cons-at (fx+ (wl/wasmmemlayout-slab-base wml) (lay/HDR-CONS-OFF))) (k 5000)
+         ;; `head` leaves the operand that the first copy of `unit` needs.
+         (long (lambda ((head (list wd/WInsn)) (unit (list wd/WInsn))) -> bool
+                 (flow-is p wml t "process" (append head (rep-body k unit nil)) nil))))
+    (and
+      (bool-cases long
+        (nil (append (w-block) (w-end))) (nil (append (w-get 0) (w-set 1))) ((w-get 0) (list (wd/WiLocalTee 1)))
+        ((w-get 0) (w-op 69)) ((w-get 0) (list (wd/WiSimdOp 77))) ((w-get 0) (list (wd/WiSimdLane 24 0)))
+        ((w-get 0) (list (wd/WiTruncSat 0))) (nil (list (wd/WiNop)))
+        (nil (append (w-get 0) (w-get 0) (w-get 0) (list (wd/WiSelect) (wd/WiDrop))))
+        (nil (append (w-con w) (w-load 2 0 4))) (nil (append (w-con w) (list (wd/WiSimdLoad 4 0) (wd/WiDrop))))
+        (nil (append (w-con 0) (w-atomic 2 cons-at)))
+        (nil (w-put w)) (nil (append (w-con w) (list (wd/WiSimdConst) (wd/WiSimdStore 4 0))))
+        (nil (append (w-con 0) (w-con 0) (list (wd/WiAtomicStore 2 cons-at)))))
+      ;; Refused instructions, by kind and by local index, each add one message.
+      (fx= (len (waf/flowres-errs (flow-of p wml nil "process"
+                  (rep-body k (append (w-get 4) (w-set 4) (list (wd/WiLocalTee 4) (wd/WiMemSize))) nil))))
+           (fx* 4 k))
+      ;; So does each instruction after the closing `end`: the `k` copies here, and the two that `flow-of` appends.
+      (fx= (len (waf/flowres-errs (flow-of p wml nil "process" (append (w-end) (rep-body k (list (wd/WiNop)) nil)))))
+           (fx+ k 2)))))
+
 ;; Pointers with a region: extent, atomicity, entry permissions and host staging.
 (def- test-flow-pointers ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
   (let* ((ring (w-ptr (addr p wml (sc/program-ring p)))) (mb (w-ptr (wl/wasmmemlayout-mailbox-off wml)))
@@ -1128,6 +1157,7 @@
         (test-flow-transfer rp wml)
         (test-flow-opcodes rp wml)
         (test-flow-refused-insns rp wml)
+        (test-flow-long-bodies rp wml)
         (test-flow-pointers rp wml)
         (test-flow-bounds rp wml)
         (test-flow-unknown rp wml)

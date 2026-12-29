@@ -832,39 +832,30 @@
       ((wd/WiUnknown b) (cat "unknown or disallowed opcode byte " (str b)))
       (_ "unsupported instruction")))
 
-  ;; Check the load at `i` and continue. Only an exact scalar read of `param_meta[id].dst` has a known result.
-  (def- run-load ((c FlowCtx) (v (vec wd/WInsn)) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt)
-                  (is-at bool) (al i64) (off i64) (w i64)) -> FSt
-    (let ((av (peek-val astk)))
-      (run-flow c v (fx+ i 1) n
-        (cons (if (and (fx= off 0) (fx= w 4) (not is-at) (param-meta-p av c)) (AParamDst) (AOth)) (cdr astk))
-        lps (check-mem-op c nil is-at al off w av st))))
+  ;; The step helpers below return the next stack, provenance or audit state and never call `run-flow` back: Wasm32
+  ;; without tail calls turns only a self call into a loop, so a mutual walk would take a frame per instruction.
 
-  ;; Check the store at `i`, whose address lies below the value, and continue.
-  (def- run-store ((c FlowCtx) (v (vec wd/WInsn)) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt)
-                   (is-at bool) (al i64) (off i64) (w i64)) -> FSt
-    (let ((below (cdr astk)))
-      (run-flow c v (fx+ i 1) n (cdr below) lps (check-mem-op c t is-at al off w (peek-val below) st))))
+  ;; Stack after a load. Only an exact scalar read of `param_meta[id].dst` has a known result.
+  (def- load-stk ((c FlowCtx) (astk (list AVal)) (is-at bool) (off i64) (w i64)) -> (list AVal)
+    (cons (if (and (fx= off 0) (fx= w 4) (not is-at) (param-meta-p (peek-val astk) c)) (AParamDst) (AOth)) (cdr astk)))
 
-  ;; Replace the `np` operands of the instruction at `i` by one unknown value and continue; zero operands reject it.
-  (def- run-pure ((c FlowCtx) (v (vec wd/WInsn)) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt) (np i64)) -> FSt
-    (if (fx= np 0) (skip-bad c v i n astk lps st)
-      (run-flow c v (fx+ i 1) n (cons (AOth) (popk astk np)) lps st)))
+  ;; Stack after replacing `np` operands by one unknown value; zero operands reject the instruction.
+  (def- pure-stk ((astk (list AVal)) (np i64)) -> (list AVal)
+    (if (fx= np 0) astk (cons (AOth) (popk astk np))))
 
-  ;; Write the top value to local `k` and continue with the stack `rest`.
-  (def- run-set ((c FlowCtx) (v (vec wd/WInsn)) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt)
-                 (k i64) (rest (list AVal))) -> FSt
-    (if (or (fx< k 0) (fx>= k (flowctx-tot-locs c))) (skip-bad c v i n astk lps st)
-      (run-flow c v (fx+ i 1) n rest
-                (if (fst-dead st) lps (lp-set lps k (peek-val astk) i (flowctx-tabs c) n)) st)))
+  ;; Report `ins` when its operand count `np` is zero.
+  (def- pure-st ((c FlowCtx) (ins wd/WInsn) (np i64) (st FSt)) -> FSt
+    (if (fx= np 0) (bad-insn c ins st) st))
 
-  ;; Apply the control instruction at `i` and continue with the stack and provenance it returns.
-  (def- run-ctrl ((c FlowCtx) (v (vec wd/WInsn)) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt)) -> FSt
-    (let ((s (step-ctrl c v i n (at v i) astk lps st))) (run-flow c v (fx+ i 1) n (fst-astk s) (fst-lprov s) s)))
+  ;; Record a rejected instruction, which leaves the stack and provenance unchanged.
+  (def- bad-insn ((c FlowCtx) (ins wd/WInsn) (st FSt)) -> FSt (add-err c st (insn-error ins)))
 
-  ;; Report a rejected instruction and continue after it with the state unchanged.
-  (def- skip-bad ((c FlowCtx) (v (vec wd/WInsn)) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt)) -> FSt
-    (run-flow c v (fx+ i 1) n astk lps (add-err c st (insn-error (at v i)))))
+  ;; True when local index `k` is out of range.
+  (def- bad-local-p ((c FlowCtx) (k i64)) -> bool (or (fx< k 0) (fx>= k (flowctx-tot-locs c))))
+
+  ;; Provenance after writing the top value to local `k` at `i`; unreachable writes change nothing.
+  (def- set-lps ((c FlowCtx) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt) (k i64)) -> LPState
+    (if (fst-dead st) lps (lp-set lps k (peek-val astk) i (flowctx-tabs c) n)))
 
   ;; Walk `v[i..n)`, threading the abstract stack, local provenance and the rarely changing audit state `st`.
   ;; Instructions that only move values never rebuild `st`; control steps return the new stack and provenance in it.
@@ -880,23 +871,35 @@
        (let ((ins (at v i)) (i1 (fx+ i 1)))
          (match ins
            ((wd/WiLocalGet k)
-            (if (or (fx< k 0) (fx>= k (flowctx-tot-locs c))) (skip-bad c v i n astk lps st)
+            (if (bad-local-p c k) (run-flow c v i1 n astk lps (bad-insn c ins st))
               (run-flow c v i1 n (cons (lp-get lps k) astk) lps st)))
            ((wd/WiI32Const _ u) (run-flow c v i1 n (cons (AConst u) astk) lps st))
            ((wd/WiOp op)
             (let ((np (core-op-pops op)) (pa (cdr astk)))
               (if (fx= np 2) (run-flow c v i1 n (cons (eval-core c op (peek-val pa) (peek-val astk)) (cdr pa)) lps st)
-                (run-pure c v i n astk lps st np))))
-           ((wd/WiLocalSet k) (run-set c v i n astk lps st k (cdr astk)))
-           ((wd/WiLocalTee k) (run-set c v i n astk lps st k astk))
-           ((wd/WiSimdOp sub) (run-pure c v i n astk lps st (simd-op-pops sub)))
-           ((wd/WiSimdLane sub lane) (run-pure c v i n astk lps st (lane-op-pops sub lane)))
-           ((wd/WiMemLoad _ al off w) (run-load c v i n astk lps st nil al off w))
-           ((wd/WiMemStore _ al off w) (run-store c v i n astk lps st nil al off w))
-           ((wd/WiSimdLoad al off) (run-load c v i n astk lps st nil al off 16))
-           ((wd/WiSimdStore al off) (run-store c v i n astk lps st nil al off 16))
-           ((wd/WiAtomicLoad al off) (run-load c v i n astk lps st t al off 4))
-           ((wd/WiAtomicStore al off) (run-store c v i n astk lps st t al off 4))
+                (run-flow c v i1 n (pure-stk astk np) lps (pure-st c ins np st)))))
+           ((wd/WiLocalSet k)
+            (if (bad-local-p c k) (run-flow c v i1 n astk lps (bad-insn c ins st))
+              (run-flow c v i1 n (cdr astk) (set-lps c i n astk lps st k) st)))
+           ((wd/WiLocalTee k)
+            (if (bad-local-p c k) (run-flow c v i1 n astk lps (bad-insn c ins st))
+              (run-flow c v i1 n astk (set-lps c i n astk lps st k) st)))
+           ((wd/WiSimdOp sub)
+            (let ((np (simd-op-pops sub))) (run-flow c v i1 n (pure-stk astk np) lps (pure-st c ins np st))))
+           ((wd/WiSimdLane sub lane)
+            (let ((np (lane-op-pops sub lane))) (run-flow c v i1 n (pure-stk astk np) lps (pure-st c ins np st))))
+           ((wd/WiMemLoad _ al off w)
+            (run-flow c v i1 n (load-stk c astk nil off w) lps (check-mem-op c nil nil al off w (peek-val astk) st)))
+           ((wd/WiMemStore _ al off w)
+            (let ((below (cdr astk))) (run-flow c v i1 n (cdr below) lps (check-mem-op c t nil al off w (peek-val below) st))))
+           ((wd/WiSimdLoad al off)
+            (run-flow c v i1 n (load-stk c astk nil off 16) lps (check-mem-op c nil nil al off 16 (peek-val astk) st)))
+           ((wd/WiSimdStore al off)
+            (let ((below (cdr astk))) (run-flow c v i1 n (cdr below) lps (check-mem-op c t nil al off 16 (peek-val below) st))))
+           ((wd/WiAtomicLoad al off)
+            (run-flow c v i1 n (load-stk c astk t off 4) lps (check-mem-op c nil t al off 4 (peek-val astk) st)))
+           ((wd/WiAtomicStore al off)
+            (let ((below (cdr astk))) (run-flow c v i1 n (cdr below) lps (check-mem-op c t t al off 4 (peek-val below) st))))
            ((or (wd/WiF32Const _) (wd/WiI64Const _) (wd/WiSimdConst) (wd/WiF64Const _))
             (run-flow c v i1 n (cons (AOth) astk) lps st))
            ((wd/WiSelect)
@@ -904,10 +907,11 @@
               (run-flow c v i1 n (cons (merge-select-val (peek-val p2) (peek-val p1) (flowctx-bases c)) (cdr p2)) lps st)))
            ((wd/WiDrop) (run-flow c v i1 n (cdr astk) lps st))
            ((wd/WiNop) (run-flow c v i1 n astk lps st))
-           ((wd/WiTruncSat sub) (run-pure c v i n astk lps st (if (or (fx= sub 0) (fx= sub 2)) 1 0)))
+           ((wd/WiTruncSat sub)
+            (let ((np (if (or (fx= sub 0) (fx= sub 2)) 1 0))) (run-flow c v i1 n (pure-stk astk np) lps (pure-st c ins np st))))
            ((or (wd/WiEnd) (wd/WiBrIf _) (wd/WiIf _) (wd/WiBr _) (wd/WiBlock _) (wd/WiLoop _) (wd/WiElse) (wd/WiReturn))
-            (run-ctrl c v i n astk lps st))
-           (_ (skip-bad c v i n astk lps st)))))))
+            (let ((s (step-ctrl c v i n ins astk lps st))) (run-flow c v i1 n (fst-astk s) (fst-lprov s) s)))
+           (_ (run-flow c v i1 n astk lps (bad-insn c ins st))))))))
 
   ;; Test one accumulated observation without unpacking any records.
   (def- seen-p ((seen i64) (mask i64)) -> bool (not (fx= (fxand seen mask) 0)))
