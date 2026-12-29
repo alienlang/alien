@@ -1,0 +1,108 @@
+;;; tests/web/desktop_fs_sync_e2e_mods/e4e5.aln -- E2E 4 clock/handle and E2E 5/5b fence checks for the desktop FS sync suite.
+
+(module desktop_fs_sync_e2e_mods.e4e5
+  (export verify-e4 verify-e5 verify-e5b)
+  (import sjson :as j)
+  (import sh :as sh)
+  (import web_test_helpers :as h)
+  (import desktop_fs_sync_e2e_mods.checks :only (check-boot-unlock-logs check-all-eq fb-app-retired-p fb-rect-rgb-changed-p))
+
+
+  ;; Assert E2E 4 (clock-rewind, schemas, handles, tile jobs, watchdog lock, detached fb repaint, degraded_ro, pagehide, framed_ro).
+  (def verify-e4 ((r (map str any)) (dump-dir str)) -> bool (!io !fs-ro)
+    (let ((codes (j/jget-vec r "codes" (vec)))
+          (gap-pre (read-file (sh/path-join dump-dir "e4_gap_pre.rgba")))
+          (gap-post (read-file (sh/path-join dump-dir "e4_gap_post.rgba")))
+          (det-pre (read-file (sh/path-join dump-dir "e4_det_pre.rgba")))
+          (det-post (read-file (sh/path-join dump-dir "e4_det_post.rgba"))))
+      (check-boot-unlock-logs r)
+      (h/chk-bools r (list "tickOk" "r0Ok" "d1Null" "d2Null" "fwOk" "detL" "detDelivNull" "droMutNull" "preDelNull"
+                           "unrDelNull" "shimRowsNull" "shimLocked" "shimAfsNull" "frBoot" "fqDelNull") nil "e4")
+      (h/chk-strs r (list (cons "krPerm" "ERR_PERM") (cons "drCode" "ERR_STALE") (cons "tj1" "OK") (cons "tj2" "OK")
+                          (cons "dec1" "OK") (cons "dec1Dup" "ERR_STALE") (cons "dec2" "ERR_STALE") (cons "tBadSl" "ERR_STALE")
+                          (cons "tBadObj" "ERR_STALE") (cons "nfeBad" "ERR_STALE") (cons "gapCode" "ERR_STATE")
+                          (cons "detHand" "lock") (cons "droPhase" "degraded_ro") (cons "postGapCode" "ERR_STATE")
+                          (cons "phPhase" "persist_uncertain")) "e4")
+      (h/chk-ints r (list (cons "res1" 16384) (cons "res2" 32768) (cons "retCnt" 0) (cons "retRes" 0) (cons "detLock" 3)) "e4")
+      (h/chk-rejs r (list (cons "drReplay" "kernel read returned -2") (cons "droCr" "ERR_IO")
+                          (cons "unrRead" "kernel read returned -2") (cons "frRest" "ERR_STATE")) "e4")
+      (h/chk (and (fx= (len codes) 12) (check-all-eq codes "ERR_ARG" 0)
+                  (fx> (j/jget-int r "hid" 0) 0) (fx< (j/jget-int r "tinyRc" 0) -4)
+                  (fx> (j/jget-int r "jid1" 0) 0) (fx> (j/jget-int r "jid2" 0) 0)
+                  (fx>= (j/jget-int r "rowsLen" 0) 4) (fx>= (j/jget-int r "preRows" 0) 4)
+                  (not (equal gap-pre gap-post)) (not (fx= (j/jget-int r "lockStAfterGap" 1) 1))
+                  (fb-app-retired-p det-pre det-post)
+                  (h/jbool-true r "droQOk") (h/jbool-true r "droQRowsIsArr") (fx>= (j/jget-int r "droQRowsLen" 0) 4)
+                  (h/jbool-false r "fqOk")) "e4 extra")
+      (print "[PASS] Node E2E 4: clock-rewind isolation, required schemas, destination + live-kernel delivery fence, sticky resize-safe ERR_STALE handles, live tile/flow prechecks, real watchdog-lock fence, pagehide latch, framed_ro")
+      t))
+
+  ;; Assert all 4 pinned non-corrupt anti-rollback entries rejected with their exact code and exactly 1 mount call.
+  (def- check-anti-rb ((xs (vec any)) (exps (vec str)) (i i64)) -> bool
+    (cond
+      ((and (fx= i 0) (not (fx= (len xs) (len exps)))) (error (cat "anti-rollback count mismatch: " (str (len xs)))))
+      ((fx>= i (len exps)) t)
+      (t (let ((e (at xs i)) (exp (at exps i)))
+           (h/chk (and (equal (j/jget-str e "code" "") exp) (h/rejected-with (j/jget-map e "res" (map)) exp)
+                       (fx= (j/jget-int e "calls" 0) 1)) (cat "anti-rollback " exp))
+           (check-anti-rb xs exps (fx+ i 1))))))
+
+  ;; Assert E2E 5 (fence double write, recovery gating, Web Lock, backend identity, anti-rollback).
+  (def verify-e5 ((r5 (map str any))) -> bool !io
+    (let ((ex-len (j/jget-int r5 "exLen" 0)))
+      (check-boot-unlock-logs r5)
+      (h/chk-bools r5 (list "revOk" "sp0Rev" "poisoned" "healthyPresent" "discAfterExp" "filesGone") (list "q1Fail") "e5")
+      (h/chk-strs r5 (list (cons "poisPhase" "persist_uncertain") (cons "sc1" "corrupt") (cons "sc2" "corrupt")) "e5")
+      (h/chk-rejs r5 (list (cons "injSave" "injected save failure") (cons "poisMut" "persistence uncertain")
+                           (cons "poisDirty" "persistence uncertain") (cons "dg0" "ERR_RIGHTS")
+                           (cons "dg1" "ERR_RIGHTS") (cons "dg2" "ERR_RIGHTS") (cons "dgHealthy" "ERR_STATE")
+                           (cons "discBeforeExp" "offline export required") (cons "lkNull" "ERR_BUSY")
+                           (cons "lkBusy" "ERR_BUSY") (cons "noRam" "ERR_NOSYS") (cons "emptyUuid" "ERR_CAS")
+                           (cons "scZero" "ERR_CORRUPT") (cons "partDel" "ERR_IO: partial")
+                           (cons "legSave" "ERR_SIZE") (cons "legLoad" "ERR_SIZE")
+                           (cons "idbAb" "abort") (cons "idbBadWg" "ERR_CORRUPT")) "e5")
+      (h/chk (and (fx> ex-len 0) (h/jvec-has-int (j/jget-vec r5 "exCandLens" (vec)) ex-len 0)
+                  (check-anti-rb (j/jget-vec r5 "antiRb" (vec)) (vec "ERR_STATE" "ERR_LIMIT" "ERR_ARG" "ERR_IO") 0)) "e5 extra")
+      t))
+
+  ;; Assert E2E 5b (pagehide during save, close races, live Files New, quarantine overlay & recovery UI controls).
+  (def verify-e5b ((r5b (map str any)) (dump-dir str)) -> bool (!io !fs-ro)
+    (let ((rel-names (j/jget-vec r5b "relNames" (vec)))
+          (wg0 (j/jget-int r5b "wg0" 0)) (wg1 (j/jget-int r5b "wg1" 0))
+          (wg2 (j/jget-int r5b "wg2" 0)) (wg-rel (j/jget-int r5b "wgRel" 0))
+          (fb-lock (read-file (sh/path-join dump-dir "e5b_lock.rgba")))
+          (fb-unl (read-file (sh/path-join dump-dir "e5b_unl.rgba")))
+          (fb-q1 (read-file (sh/path-join dump-dir "e5b_q1.rgba")))
+          (fb-q2 (read-file (sh/path-join dump-dir "e5b_q2.rgba")))
+          (rec-saved (read-file (sh/path-join dump-dir "e5b_saved.bin")))
+          (rec-del (read-file (sh/path-join dump-dir "e5b_del.bin"))))
+      (check-boot-unlock-logs r5b)
+      (h/chk-bools r5b
+        (list "phIntent" "noteOk" "arm" "qArmed" "rvResOk" "rvOpRevoked" "fwN" "kbdH" "kbdOk" "ptrOk" "puInt" "clrInt" "opInt"
+              "lockRecompOk" "launchFilesOk" "puSameOk" "qpSameOk" "qRec1OkVal" "qRec1Strip" "qRec2OkVal" "qRec2Strip"
+              "expIQ" "discIQ" "iqGone" "ndOk" "ndHid1" "ndDis1" "ndHidUntr" "ndConfHidAfter" "nsHid" "afPendHid" "afPendDis"
+              "afFalseHid" "afFalseDis" "tInitDiscHid" "tInitConfHid" "tPendHid" "tEv0" "tEv1" "tLastExpNull" "tMemRecNull")
+        (list "noteDirty" "qRv" "ndConfHid1" "ndHidTr" "ndDisTr" "nsOk" "afFalseOk" "tInitExpHid" "tUnlHid") "e5b")
+      (h/chk-strs r5b
+        (list (cons "tileRv" "ERR_STALE") (cons "restPhase" "awaiting_restore") (cons "puPh" "persist_uncertain")
+              (cons "clrPh" "persist_uncertain") (cons "puSamePhase" "persist_uncertain") (cons "qpSamePhase" "quarantined_ro")
+              (cons "km2Phase" "quarantined_ro") (cons "stIQPhase" "quarantined_ro") (cons "iqReason" "quarantined")
+              (cons "ndAct" "export-quarantine") (cons "tEv0Act" "export-quarantine") (cons "tEv1Act" "discard-quarantine")) "e5b")
+      (h/chk-ints r5b (list (cons "fSaves" 1) (cons "destW" 0) (cons "tDelLen" 1) (cons "tShaLen" 64)) "e5b")
+      (h/chk-rejs r5b (list (cons "phMut" "ERR_STATE") (cons "fMut" "ERR_STATE") (cons "restCl" "ERR_STATE")
+                            (cons "puInOp" "ERR_STATE") (cons "clrRace" "ERR_STATE") (cons "opRace" "ERR_STATE")
+                            (cons "memTamp" "ERR_CAS")) "e5b")
+      (h/chk (and (fx> wg1 wg0) (fx> wg2 wg1) (fx>= wg-rel wg2)
+                  (h/jvec-has (j/jget-vec r5b "kbdNames" (vec)) "kbd_live.txt" 0)
+                  (h/jvec-has (j/jget-vec r5b "ptrNames" (vec)) "ptr_live.txt" 0)
+                  (h/jvec-has rel-names "kbd_live.txt" 0) (h/jvec-has rel-names "ptr_live.txt" 0)
+                  (fb-app-retired-p fb-unl fb-q1) (fb-rect-rgb-changed-p fb-lock fb-q1)
+                  (has r5b "qUnl") (or (j/json-null-p (get r5b "qUnl")) (h/jbool-false r5b "qUnl"))
+                  (fb-app-retired-p fb-unl fb-q2) (fb-rect-rgb-changed-p fb-lock fb-q2)
+                  (fx= (j/jget-int r5b "expIQRawLen" -1) (j/jget-int r5b "memRecBytesLen" -2))
+                  (equal rec-del rec-saved)
+                  (fx= (j/jget-int r5b "tLastExpLen" -1) (j/jget-int r5b "savedRecLen" -2))) "e5b extra")
+      (print "[PASS] Node E2E 5b: pagehide during save, close-between-fence-writes/restore, live Files New (kbd+ptr+reload), host recovery controls & Memory/IDB export identity")
+      (print "[PASS] Node E2E 5: automatic fence double write vs slot loss, fail-stop writer queue, gesture-gated export-before-discard, Web Lock ERR_BUSY, exact-UUID CAS, sidecar conflict, partial delete, legacy oversize, IDB onabort")
+      t))
+)

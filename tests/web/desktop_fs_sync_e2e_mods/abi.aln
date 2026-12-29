@@ -1,0 +1,132 @@
+;;; tests/web/desktop_fs_sync_e2e_mods/abi.aln -- Wasm ABI parsing, I/O and static checks for the desktop FS sync suite.
+
+(module desktop_fs_sync_e2e_mods.abi
+  (export WasmAbi make-wasmabi wasmabi-imports wasmabi-memories wasmabi-exports wasmabi-sigs test-abi-allowlist check-track4-static)
+  (import sh :as sh)
+  (import str :as s)
+  (import web_test_helpers :as h)
+
+
+  ;; Parsed Wasm binary ABI summary: import count, memories list, sorted export descriptors, and function sig map.
+  (struct WasmAbi (imports i64) (memories (list (pair i64 i64))) (exports (list str)) (sigs (map str str)))
+
+  ;; Map Wasm valtype byte to canonical name.
+  (def- valtype-name ((c i64)) -> str
+    (cond ((fx= c 127) "i32") ((fx= c 126) "i64") ((fx= c 125) "f32") ((fx= c 124) "f64") (t "?")))
+
+  ;; Map Wasm export kind byte to canonical name.
+  (def- export-kind-name ((c i64)) -> str
+    (cond ((fx= c 0) "function") ((fx= c 1) "table") ((fx= c 2) "memory") ((fx= c 3) "global") (t "?")))
+
+  ;; Read n valtype bytes into comma-separated string; returns (str . next-p).
+  (def- read-valtypes ((b str) (p i64) (rem i64) (first bool) (sb !strbuf)) -> (pair str i64)
+    (if (fx<= rem 0) (cons (strbuf-to-str sb) p)
+      (let ((nm (valtype-name (byte b p))))
+        (read-valtypes b (fx+ p 1) (fx- rem 1) nil
+          (if first (strbuf-push-str! sb nm) (strbuf-push-str! (strbuf-push-str! sb ",") nm))))))
+
+  ;; Parse n type entries from Section 1 into an O(1)-indexed map from type index to signature string.
+  (def- parse-types ((b str) (p i64) (idx i64) (rem i64) (acc (map i64 str))) -> (map i64 str)
+    (if (fx<= rem 0) acc
+      (let* ((np (h/read-uleb b (fx+ p 1))) (ps (read-valtypes b (cdr np) (car np) t (strbuf-new 32)))
+             (nr (h/read-uleb b (cdr ps))) (rs (read-valtypes b (cdr nr) (car nr) t (strbuf-new 16))))
+        (parse-types b (cdr rs) (fx+ idx 1) (fx- rem 1) (put acc idx (cat "(" (car ps) ")->(" (car rs) ")"))))))
+
+  ;; Parse n function type indices from Section 3 into an O(1)-indexed map.
+  (def- parse-funcs ((b str) (p i64) (idx i64) (rem i64) (acc (map i64 i64))) -> (map i64 i64)
+    (if (fx<= rem 0) acc
+      (let ((ti (h/read-uleb b p))) (parse-funcs b (cdr ti) (fx+ idx 1) (fx- rem 1) (put acc idx (car ti))))))
+
+  ;; Parse n memory limit entries from Section 5 as (min . max) pairs (-1 when unbounded).
+  (def- parse-mems ((b str) (p i64) (rem i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx<= rem 0) (reverse acc)
+      (let* ((fl (byte b p)) (mn (h/read-uleb b (fx+ p 1))))
+        (if (fx= (fxand fl 1) 1)
+          (let ((mx (h/read-uleb b (cdr mn)))) (parse-mems b (cdr mx) (fx- rem 1) (cons (cons (car mn) (car mx)) acc)))
+          (parse-mems b (cdr mn) (fx- rem 1) (cons (cons (car mn) -1) acc))))))
+
+  ;; Parse n export entries from Section 7 in O(E) using O(1)-indexed type/func maps.
+  (def- parse-exports ((b str) (p i64) (rem i64) (imps i64) (types (map i64 str)) (funcs (map i64 i64))
+                       (exps (list str)) (sigs (map str str))) -> (pair (list str) (map str str))
+    (if (fx<= rem 0) (cons (s/sort-strings exps) sigs)
+      (let* ((nl (h/read-uleb b p)) (nm (sub b (cdr nl) (fx+ (cdr nl) (car nl))))
+             (kp (fx+ (cdr nl) (car nl))) (kd (byte b kp)) (ip (h/read-uleb b (fx+ kp 1)))
+             (sigs2 (if (fx= kd 0)
+                      (let* ((fi (fx- (car ip) imps)) (_ (h/chk (has funcs fi) (cat "export func index oob: " nm)))
+                             (ti (get funcs fi)) (_ (h/chk (has types ti) (cat "export type index oob: " nm))))
+                        (put sigs nm (get types ti)))
+                      sigs)))
+        (parse-exports b (cdr ip) (fx- rem 1) imps types funcs (cons (cat nm ":" (export-kind-name kd)) exps) sigs2))))
+
+  ;; Walk Wasm binary sections and accumulate WasmAbi metadata.
+  (def- walk-wasm-abi ((b str) (p i64) (n i64) (imps i64) (types (map i64 str)) (funcs (map i64 i64))
+                       (mems (list (pair i64 i64))) (exps (list str)) (sigs (map str str))) -> WasmAbi
+    (if (fx>= p n) (make-wasmabi imps mems exps sigs)
+      (let* ((id (byte b p)) (szp (h/read-uleb b (fx+ p 1))) (body (cdr szp)) (end (fx+ body (car szp))))
+        (cond
+          ((fx= id 1) (let ((cnt (h/read-uleb b body))) (walk-wasm-abi b end n imps (parse-types b (cdr cnt) 0 (car cnt) (map)) funcs mems exps sigs)))
+          ((fx= id 2) (walk-wasm-abi b end n (car (h/read-uleb b body)) types funcs mems exps sigs))
+          ((fx= id 3) (let ((cnt (h/read-uleb b body))) (walk-wasm-abi b end n imps types (parse-funcs b (cdr cnt) 0 (car cnt) (map)) mems exps sigs)))
+          ((fx= id 5) (let ((cnt (h/read-uleb b body))) (walk-wasm-abi b end n imps types funcs (parse-mems b (cdr cnt) (car cnt) nil) exps sigs)))
+          ((fx= id 7) (let* ((cnt (h/read-uleb b body)) (pe (parse-exports b (cdr cnt) (car cnt) imps types funcs nil sigs)))
+                        (walk-wasm-abi b end n imps types funcs mems (car pe) (cdr pe))))
+          (t (walk-wasm-abi b end n imps types funcs mems exps sigs))))))
+
+  ;; Verify every pinned export function signature matches the parsed Wasm signature map.
+  (def- check-sigs ((got (map str str)) (exps (list (pair str str)))) -> bool
+    (if (null exps) t
+      (let ((k (car (car exps))) (want (cdr (car exps))))
+        (h/chk-eq-s (get-or got k "") want (cat "export sig drift for " k))
+        (check-sigs got (cdr exps)))))
+
+  ;; E2E 1: Verify zero-import alien_os_desktop.wasm ABI allowlist, pinned signatures, memory 128..4096, and byte ceiling.
+  (def test-abi-allowlist ((wasm-path str)) -> bool (!io !fs-ro)
+    (let* ((raw (read-file wasm-path))
+           (_ (h/chk (h/wasm-magic-ok-p raw) "invalid Wasm header"))
+           (abi (walk-wasm-abi raw 8 (len raw) 0 (map) (map) nil nil (map)))
+           (want-exps (s/sort-strings
+                        (list "memory:memory" "os_k_boot:function" "os_k_exec:function" "os_k_read:function"
+                              "alien_wasm_alloc:function" "alien_wasm_free:function" "alien_wasm_reset:function"
+                              "alien_abi_version:function" "alien_last_error:function" "alien_wasm_gc_stress:function"
+                              "alien_wasm_gc_stress_count:function" "alien_out_ptr:function" "alien_out_len:function"
+                              "alien_out_reset:function" "alien_exit_code:function" "alien_lib_init:function"
+                              "alien_lib_thread_detach:function" "alien_lib_thread_trim:function"
+                              "alien_gc_stats:function" "alien_lib_shutdown:function")))
+           (want-sigs (list (cons "os_k_boot" "(i64,i64,i32,i64,i32,i64)->(i64)") (cons "os_k_exec" "(i32,i64)->(i64)")
+                            (cons "os_k_read" "(i64,i32,i64)->(i64)") (cons "alien_wasm_alloc" "(i32)->(i32)")
+                            (cons "alien_wasm_free" "(i32,i32)->()") (cons "alien_wasm_reset" "()->()")
+                            (cons "alien_abi_version" "()->(i32)") (cons "alien_last_error" "()->(i32)")
+                            (cons "alien_wasm_gc_stress" "(i32)->()") (cons "alien_wasm_gc_stress_count" "()->(i64)")
+                            (cons "alien_out_ptr" "()->(i32)") (cons "alien_out_len" "()->(i32)")
+                            (cons "alien_out_reset" "()->()") (cons "alien_exit_code" "()->(i32)")
+                            (cons "alien_lib_init" "()->(i32)") (cons "alien_lib_thread_detach" "()->(i32)")
+                            (cons "alien_lib_thread_trim" "()->(i64)") (cons "alien_gc_stats" "(i32)->(i32)")
+                            (cons "alien_lib_shutdown" "()->(i32)"))))
+      (h/chk-eq-i (wasmabi-imports abi) 0 "desktop kernel must have 0 Wasm imports")
+      (h/chk (equal (wasmabi-exports abi) want-exps) "exact 20-export ABI allowlist mismatch")
+      (check-sigs (wasmabi-sigs abi) want-sigs)
+      (h/chk-eq-i (len (wasmabi-memories abi)) 1 "exactly one defined memory")
+      (let ((m0 (car (wasmabi-memories abi))))
+        (h/chk (and (fx= (car m0) 128) (fx= (cdr m0) 4096)) "memory must be 128..4096 pages"))
+      (h/chk (fx<= (len raw) 1800000) "raw kernel bytes ceiling <= 1,800,000 B")
+      (print (cat "[PASS] Node E2E 1: Wasm ABI (0 imports, 20 exports + pinned signatures, memory 128..4096 pages, " (str (len raw)) " B raw)"))
+      t))
+
+  ;; Count newline bytes (0x0A) in s so (1 + count-lf) matches JS s.split('\n').length exactly.
+  (def- count-lf ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc (count-lf s (fx+ i 1) (if (fx= (byte s i) 10) (fx+ acc 1) acc))))
+
+  ;; Verify Track 4 JS modules satisfy exact JS-split LOC cap (<= 245) and zero DOM/eval sinks.
+  (def check-track4-static ((root str)) -> bool !fs-ro
+    (let* ((br (read-file (sh/path-join root "examples/alien_os/desktop/web/desktop_fs_sync_bridge.mjs")))
+           (ui (read-file (sh/path-join root "examples/alien_os/desktop/web/desktop_fs_lab_ui.mjs")))
+           (br-lines (fx+ 1 (count-lf br 0 0)))
+           (chk1 (lambda ((nm str) (src str)) -> bool
+                   (h/chk (not (or (s/contains src ".innerHTML") (s/contains src ".outerHTML")
+                                   (s/contains src ".insertAdjacentHTML") (s/contains src "document.write")
+                                   (h/has-eval-call src 0) (h/has-new-function src 0 t)))
+                          (cat "forbidden DOM/eval sink in " nm)))))
+      (h/chk (fx<= br-lines 245) (cat "desktop_fs_sync_bridge.mjs LOC " (str br-lines) " > 245"))
+      (funcall chk1 "desktop_fs_sync_bridge.mjs" br)
+      (funcall chk1 "desktop_fs_lab_ui.mjs" ui)))
+)

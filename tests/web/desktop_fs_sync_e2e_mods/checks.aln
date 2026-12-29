@@ -1,0 +1,66 @@
+;;; tests/web/desktop_fs_sync_e2e_mods/checks.aln -- Boot/unlock, tick and framebuffer checks for the desktop FS sync suite.
+
+(module desktop_fs_sync_e2e_mods.checks
+  (export check-boot-unlock-logs check-all-true check-ticks-ok check-all-eq fb-app-retired-p fb-rect-rgb-changed-p vec-has-i)
+  (import sjson :as j)
+  (import web_test_helpers :as h)
+
+
+  ;; Verify every boot entry in bootLog succeeded in live/awaiting_restore mode.
+  (def- check-boots-ok ((xs (vec any)) (i i64)) -> bool
+    (if (fx>= i (len xs)) t
+      (let ((b (at xs i)))
+        (h/chk (and (h/jbool-true b "ok") (equal (j/jget-str b "fs_mode" "") "live")
+                    (equal (j/jget-str b "mount_phase" "") "awaiting_restore")) (cat "bootLog #" (str i)))
+        (check-boots-ok xs (fx+ i 1)))))
+
+  ;; Verify every unlock entry in unlockLog returned lock_state == 1.
+  (def- check-unlocks-ok ((xs (vec any)) (i i64)) -> bool
+    (if (fx>= i (len xs)) t
+      (progn (h/chk-eq-i (int (at xs i)) 1 (cat "unlockLog #" (str i))) (check-unlocks-ok xs (fx+ i 1)))))
+
+  ;; Verify both bootLog (non-empty) and unlockLog invariants on a shim op result.
+  (def check-boot-unlock-logs ((r (map str any))) -> bool
+    (let ((bl (j/jget-vec r "bootLog" (vec))) (ul (j/jget-vec r "unlockLog" (vec))))
+      (h/chk (fx> (len bl) 0) "expected at least one recorded bootLive call")
+      (check-boots-ok bl 0)
+      (check-unlocks-ok ul 0)))
+
+  ;; Verify every entry in JSON vector xs is strictly JSON boolean true.
+  (def check-all-true ((xs (vec any)) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) t) ((eq (at xs i) '__sjson_true) (check-all-true xs (fx+ i 1))) (t nil)))
+
+  ;; Verify every watchdog tick result in tickRes has strict boolean ok=true and locked=false.
+  (def check-ticks-ok ((xs (vec any)) (i i64)) -> bool
+    (if (fx>= i (len xs)) t
+      (let ((t1 (at xs i)))
+        (if (and (h/jbool-true t1 "ok") (h/jbool-false t1 "locked")) (check-ticks-ok xs (fx+ i 1)) nil))))
+
+  ;; Assert every code in JSON string vector equals want.
+  (def check-all-eq ((xs (vec any)) (want str) (i i64)) -> bool
+    (if (fx>= i (len xs)) t
+      (progn (h/chk-eq-s (str (at xs i)) want (cat "code[" (str i) "]")) (check-all-eq xs want (fx+ i 1)))))
+
+  ;; Count RGB-equal pixels in one row x=20..491 of two 512x300 RGBA framebuffers.
+  (def- fb-rgb-same-row ((a str) (b str) (y i64) (x i64) (acc i64)) -> i64
+    (if (fx>= x 492) acc
+      (let* ((o (fx* (fx+ (fx* y 512) x) 4))
+             (eq-px (and (fx= (byte a o) (byte b o)) (fx= (byte a (fx+ o 1)) (byte b (fx+ o 1))) (fx= (byte a (fx+ o 2)) (byte b (fx+ o 2))))))
+        (fb-rgb-same-row a b y (fx+ x 1) (if eq-px (fx+ acc 1) acc)))))
+
+  ;; Count RGB-equal pixels across viewport rect x=20..491, y=40..279 (113,280 total pixels).
+  (def- fb-rgb-same-rect ((a str) (b str) (y i64) (acc i64)) -> i64
+    (if (fx>= y 280) acc (fb-rgb-same-rect a b (fx+ y 1) (fb-rgb-same-row a b y 20 acc))))
+
+  ;; True when < 15% of app-viewport RGB pixels (x=20..491, y=40..279) survived between framebuffers a and b.
+  (def fb-app-retired-p ((a str) (b str)) -> bool
+    (and (fx= (len a) 614400) (fx= (len b) 614400) (fx< (fx* (fb-rgb-same-rect a b 40 0) 100) (fx* 113280 15))))
+
+  ;; True when at least one RGB pixel inside x=20..491, y=40..279 differs between framebuffers a and b.
+  (def fb-rect-rgb-changed-p ((a str) (b str)) -> bool
+    (and (fx= (len a) 614400) (fx= (len b) 614400) (fx< (fb-rgb-same-rect a b 40 0) 113280)))
+
+  ;; True when integer x occurs in xs from index i.
+  (def vec-has-i ((xs (vec any)) (x i64) (i i64)) -> bool
+    (and (fx< i (len xs)) (or (equal (at xs i) x) (vec-has-i xs x (fx+ i 1)))))
+)
