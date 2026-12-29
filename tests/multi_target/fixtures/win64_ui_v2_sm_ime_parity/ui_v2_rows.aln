@@ -1,0 +1,446 @@
+(import os.ui_v2_sm :as v2)
+(import observe :as obs)
+
+;; Argument positions for os-ui-v2-wm-geom-ok: 0 fbw, 1 fbh, 2 strip, 3 title, 4 dock, 5 oldx, 6
+;; oldy, 7 x, 8 y, 9 w, 10 h, 11 tcb, 12 right, 13 secure, 14 locked, 15 quar.
+(def- geom-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (v2/os-ui-v2-wm-geom-ok (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a)))))))
+
+;; A passing geom case; rows edit copies of it.
+(def- geom-base () -> (list i64) (list 1280 800 32 28 48 100 100 100 100 500 400 1 0 0 0 0))
+
+;; Argument positions for os-ui-v2-wm-snap-rect-ok: 0 fbw, 1 fbh, 2 strip, 3 title, 4 dock, 5 mode,
+;; 6 rx, 7 ry, 8 rw, 9 rh.
+(def- snap-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (v2/os-ui-v2-wm-snap-rect-ok (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a)))))))
+
+;; A passing snap case; rows edit copies of it.
+(def- snap-base () -> (list i64) (list 1280 800 32 28 48 1 4 64 634 684))
+
+;; Argument positions for os-ui-v2-wm-grab-live-ok: 0 active, 1 gseq, 2 eseq, 3 retired, 4
+;; retired_contact, 5 gptr, 6 eptr, 7 gbtn, 8 ebtn, 9 gsid, 10 lsid, 11 ggen, 12 lgen, 13 gdep, 14
+;; ldep, 15 gfgen, 16 lfgen, 17 secure, 18 locked, 19 quar.
+(def- grab-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (v2/os-ui-v2-wm-grab-live-ok (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a) (nth 18 a) (nth 19 a)))))))
+
+;; A passing grab case; rows edit copies of it.
+(def- grab-base () -> (list i64) (list 1 10 10 9 0 1 1 0 0 5 5 2 2 3 3 7
+    7 0 0 0))
+
+;; Argument positions for os-ui-v2-clip-write-ok: 0 unlocked, 1 secure, 2 framed, 3 quar, 4 holder,
+;; 5 dom, 6 gen, 7 fdom, 8 fgen, 9 gesture, 10 payload, 11 surf, 12 hwm, 13 fhwm, 14 sinks, 15
+;; ceil.
+(def- write-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (v2/os-ui-v2-clip-write-ok (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a)))))))
+
+;; A passing write case; rows edit copies of it.
+(def- write-base () -> (list i64) (list 1 0 0 0 3 4 1 4 1 1 128 1 2 1 6 6))
+
+;; Argument positions for os-ui-v2-clip-grant-mint-ok: 0 unlocked, 1 secure, 2 framed, 3 quar, 4
+;; tcb, 5 occupied, 6 unconfirm, 7 activation, 8 root18, 9 receipt, 10 pseq, 11 lseq, 12 psrc, 13
+;; lsrc, 14 psrcgen, 15 lsrcgen, 16 pdst, 17 ldst, 18 pdstgen, 19 ldstgen, 20 pfep, 21 lfep, 22
+;; pdep, 23 ldep, 24 psess, 25 lsess, 26 now.
+(def- mint-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (v2/os-ui-v2-clip-grant-mint-ok (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a) (nth 18 a) (nth 19 a) (nth 20 a)
+      (nth 21 a) (nth 22 a) (nth 23 a) (nth 24 a) (nth 25 a) (nth 26 a)))))))
+
+;; A passing mint case; rows edit copies of it.
+(def- mint-base () -> (list i64) (list 1 1 0 0 1 1 0 1 1 1 10 10 4 4 1 1
+    5 5 2 2 3 3 4 4 9 9 1000))
+
+;; Argument positions for os-ui-v2-clip-read-ok: 0 unlocked, 1 secure, 2 framed, 3 quar, 4 holder,
+;; 5 dom, 6 gen, 7 fdom, 8 fgen, 9 mode, 10 localocc, 11 ownerdom, 12 ownergen, 13 clipocc, 14 src,
+;; 15 clipseq, 16 present, 17 used, 18 gboot, 19 lboot, 20 gseq, 21 gsrc, 22 gdst, 23 gdstgen, 24
+;; gfocus, 25 lfocus, 26 gdisp, 27 ldisp, 28 gsess, 29 lsess, 30 issued, 31 deadline, 32 now, 33
+;; srchwm, 34 srcfhwm, 35 eff, 36 dsthwm, 37 dstfhwm, 38 ceil.
+(def- read-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (v2/os-ui-v2-clip-read-ok (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a) (nth 18 a) (nth 19 a) (nth 20 a)
+      (nth 21 a) (nth 22 a) (nth 23 a) (nth 24 a) (nth 25 a) (nth 26 a) (nth 27 a)
+      (nth 28 a) (nth 29 a) (nth 30 a) (nth 31 a) (nth 32 a) (nth 33 a) (nth 34 a)
+      (nth 35 a) (nth 36 a) (nth 37 a) (nth 38 a)))))))
+
+;; A passing read case; rows edit copies of it.
+(def- read-local () -> (list i64) (list 1 0 0 0 3 5 2 5 2 0 1 5 2 0 0 0
+    0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+    0 0 0 0 0 0 0))
+
+;; A passing read case; rows edit copies of it.
+(def- read-grant () -> (list i64) (list 1 0 0 0 3 5 2 5 2 1 0 0 0 1 4 10
+    1 0 7 7 10 4 5 2 3 3 4 4 9 9 1000 16000
+    5000 2 1 6 1 0 2))
+
+;; Argument positions for os-ui-v2-install-ceiling-ok: 0 unlocked, 1 framed, 2 quar, 3 slot, 4
+;; trust, 5 sig, 6 pub, 7 thr, 8 n, 9 anchor, 10 manifest, 11 wasm, 12 fixture, 13 tc1, 14 svn, 15
+;; floor, 16 same, 17 holder, 18 media, 19 consent, 20 cam, 21 mic, 22 ui, 23 fs, 24 net, 25 ipc,
+;; 26 ks, 27 res, 28 surfaces, 29 frame, 30 sinks, 31 dom, 32 update, 33 oldlive, 34 collision, 35
+;; allowed, 36 confusable.
+(def- ceiling-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (v2/os-ui-v2-install-ceiling-ok (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a) (nth 18 a) (nth 19 a) (nth 20 a)
+      (nth 21 a) (nth 22 a) (nth 23 a) (nth 24 a) (nth 25 a) (nth 26 a) (nth 27 a)
+      (nth 28 a) (nth 29 a) (nth 30 a) (nth 31 a) (nth 32 a) (nth 33 a) (nth 34 a)
+      (nth 35 a) (nth 36 a)))))))
+
+;; A passing ceiling case; rows edit copies of it.
+(def- ceiling-base () -> (list i64) (list 1 0 0 1 2 1 0 2 2 1 1 1 1 1 2 1
+    0 3 0 0 0 0 1 0 0 0 0 0 2 4096000 2 64
+    0 0 0 1 0))
+
+;; Argument positions for os-ui-v2-install-commit-ok: 0 unlocked, 1 framed, 2 quar, 3 slot, 4
+;; root18, 5 receipt, 6 activation, 7 sop, 8 rop, 9 sdom, 10 rdom, 11 digest, 12 ssess, 13 lsess,
+;; 14 floor, 15 svn, 16 same, 17 update, 18 rowupd, 19 oldlive.
+(def- commit-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (v2/os-ui-v2-install-commit-ok (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a) (nth 18 a) (nth 19 a)))))))
+
+;; A passing commit case; rows edit copies of it.
+(def- commit-base () -> (list i64) (list 1 0 0 2 1 1 1 77 77 64 64 1 5 5 1 2
+    0 0 0 0))
+
+;; Argument positions for os-ui-v2-hw-media-acquire-ok: 0 unlocked, 1 framed, 2 quar, 3 slot, 4
+;; seqlock, 5 pvalid, 6 pboot, 7 lboot, 8 psensor, 9 rsensor, 10 psess, 11 lsess, 12 psessep, 13
+;; lsessep, 14 pdispep, 15 ldispep, 16 prev, 17 lrev, 18 ppower, 19 lpower, 20 now, 21 expires, 22
+;; view.
+(def- acquire-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (v2/os-ui-v2-hw-media-acquire-ok (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a) (nth 18 a) (nth 19 a) (nth 20 a)
+      (nth 21 a) (nth 22 a)))))))
+
+;; A passing acquire case; rows edit copies of it.
+(def- acquire-base () -> (list i64) (list 1 0 0 0 1 1 1 1 3 3 2 2 3 3 4 4
+    5 5 6 6 100 200 1))
+
+;; Argument positions for os-ui-v2-hw-media-pending-ok: 0 unlocked, 1 framed, 2 quar, 3 slot, 4
+;; reqep, 5 liveep, 6 seqlock, 7 pvalid, 8 pboot, 9 lboot, 10 psensor, 11 rsensor, 12 psess, 13
+;; lsess, 14 psessep, 15 lsessep, 16 pdispep, 17 ldispep, 18 prev, 19 lrev, 20 ppower, 21 lpower,
+;; 22 now, 23 expires, 24 view.
+(def- pending-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (v2/os-ui-v2-hw-media-pending-ok (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a) (nth 18 a) (nth 19 a) (nth 20 a)
+      (nth 21 a) (nth 22 a) (nth 23 a) (nth 24 a)))))))
+
+;; A passing pending case; rows edit copies of it.
+(def- pending-base () -> (list i64) (list 1 0 0 1 8 8 1 1 1 1 3 3 2 2 3 3
+    4 4 5 5 6 6 100 200 1))
+
+;; Argument positions for os-ui-v2-hw-media-active-ok: 0 unlocked, 1 framed, 2 quar, 3 slot, 4
+;; reqep, 5 liveep, 6 seqlock, 7 pvalid, 8 pboot, 9 lboot, 10 psensor, 11 rsensor, 12 psess, 13
+;; lsess, 14 psessep, 15 lsessep, 16 pdispep, 17 ldispep, 18 prev, 19 lrev, 20 ppower, 21 lpower,
+;; 22 now, 23 expires, 24 view.
+(def- active-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (v2/os-ui-v2-hw-media-active-ok (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a) (nth 18 a) (nth 19 a) (nth 20 a)
+      (nth 21 a) (nth 22 a) (nth 23 a) (nth 24 a)))))))
+
+;; A passing active case; rows edit copies of it.
+(def- active-base () -> (list i64) (list 1 0 0 2 8 8 1 1 1 1 3 3 2 2 3 3
+    4 4 5 5 6 6 100 200 1))
+
+;; Argument positions for os-ui-v2-hw-media-retire-complete-ok: 0 slot, 1 settled, 2 tracks, 3
+;; ended, 4 worklet, 5 drained, 6 ctx, 7 closed, 8 failed, 9 now, 10 deadline.
+(def- retire-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (v2/os-ui-v2-hw-media-retire-complete-ok (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a)))))))
+
+;; A passing retire case; rows edit copies of it.
+(def- retire-base () -> (list i64) (list 3 1 1 1 1 1 1 1 0 500 1000))
+
+;; Show the clipboard domain gate for one holder and domain.
+(def- eligible-row ((tag str) (holder i64) (dom i64)) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit (v2/os-ui-v2-clip-eligible-dom-p holder dom))))))
+
+;; Pin the exported constants the decision roots rely on.
+(def- constants-rows () -> nil !io
+  (print (cat "constants-wm=" (obs/ints (list (v2/V2-MAX-ID) (v2/V2-WM-MIN-W) (v2/V2-WM-MIN-H)
+      (v2/V2-WM-SNAP-MIN-W) (v2/V2-WM-SNAP-MIN-WORK-H) (v2/V2-WM-SNAP-NONE)
+      (v2/V2-WM-SNAP-LEFT) (v2/V2-WM-SNAP-RIGHT) (v2/V2-WM-SNAP-MAX)))))
+  (print (cat "constants-clip=" (obs/ints (list (v2/V2-CLIP-MAX-LEN) (v2/V2-CLIP-MODE-LOCAL) (v2/V2-CLIP-MODE-GRANT)
+      (v2/V2-CLIP-GRANT-TTL-MS)))))
+  (print (cat "constants-store=" (obs/ints (list (v2/V2-INSTALL-SLOT-IDLE) (v2/V2-INSTALL-SLOT-VERIFYING) (v2/V2-INSTALL-SLOT-CONSENT-PENDING)
+      (v2/V2-INSTALL-SLOT-COMMITTING) (v2/V2-STORE-DOM-MIN) (v2/V2-STORE-DOM-MAX)
+      (v2/V2-STORE-MAX-SURFACES) (v2/V2-STORE-MAX-FRAME-BYTES)))))
+  (print (cat "constants-slot=" (obs/ints (list (v2/V2-SLOT-IDLE) (v2/V2-SLOT-PENDING) (v2/V2-SLOT-ACTIVE)
+      (v2/V2-SLOT-RETIRING) (v2/V2-SLOT-PERMANENTLY-HELD))))))
+
+;; Geometry, snap rectangles and pointer grabs. A refusal changes only what its named check needs,
+;; holding the rest of a passing base in place.
+(def- wm-rows () -> nil !io
+  (geom-row "geom-base" (geom-base))
+  (geom-row "geom-width-319" (obs/edit (geom-base) (list 9 319)))
+  (geom-row "geom-width-320" (obs/edit (geom-base) (list 9 320)))
+  (geom-row "geom-height-119" (obs/edit (geom-base) (list 10 119)))
+  (geom-row "geom-height-120" (obs/edit (geom-base) (list 10 120)))
+  (geom-row "geom-minimum-size" (obs/edit (geom-base) (list 9 320 10 120)))
+  (geom-row "geom-right-edge-exact" (obs/edit (geom-base) (list 7 780)))
+  (geom-row "geom-right-edge-over" (obs/edit (geom-base) (list 7 781)))
+  (geom-row "geom-top-59" (obs/edit (geom-base) (list 8 59)))
+  (geom-row "geom-top-60" (obs/edit (geom-base) (list 8 60)))
+  (geom-row "geom-bottom-exact" (obs/edit (geom-base) (list 8 352)))
+  (geom-row "geom-bottom-over" (obs/edit (geom-base) (list 8 353)))
+  (geom-row "geom-fbw-16385" (obs/edit (geom-base) (list 0 16385)))
+  (geom-row "geom-fbh-16385" (obs/edit (geom-base) (list 1 16385)))
+  (geom-row "geom-oldx-16385" (obs/edit (geom-base) (list 5 16385)))
+  (geom-row "geom-oldy-16385" (obs/edit (geom-base) (list 6 16385)))
+  (geom-row "geom-secure-1" (obs/edit (geom-base) (list 13 1)))
+  (geom-row "geom-locked-1" (obs/edit (geom-base) (list 14 1)))
+  (geom-row "geom-quarantined-1" (obs/edit (geom-base) (list 15 1)))
+  (geom-row "geom-tcb-2" (obs/edit (geom-base) (list 11 2 12 1)))
+  (geom-row "geom-right-flag-2" (obs/edit (geom-base) (list 12 2)))
+  (geom-row "geom-app-resize" (obs/edit (geom-base) (list 11 0 12 1)))
+  (geom-row "geom-app-no-right" (obs/edit (geom-base) (list 11 0)))
+  (geom-row "geom-app-moved-x" (obs/edit (geom-base) (list 11 0 12 1 7 101)))
+  (geom-row "geom-app-moved-y" (obs/edit (geom-base) (list 11 0 12 1 8 101)))
+  (snap-row "snap-left" (snap-base))
+  (snap-row "snap-right" (obs/edit (snap-base) (list 5 2 6 642)))
+  (snap-row "snap-max" (obs/edit (snap-base) (list 5 3 6 0 7 60 8 1280 9 692)))
+  (snap-row "snap-rx-3" (obs/edit (snap-base) (list 6 3)))
+  (snap-row "snap-rx-5" (obs/edit (snap-base) (list 6 5)))
+  (snap-row "snap-ry-63" (obs/edit (snap-base) (list 7 63)))
+  (snap-row "snap-ry-65" (obs/edit (snap-base) (list 7 65)))
+  (snap-row "snap-rw-633" (obs/edit (snap-base) (list 8 633)))
+  (snap-row "snap-rw-635" (obs/edit (snap-base) (list 8 635)))
+  (snap-row "snap-rh-683" (obs/edit (snap-base) (list 9 683)))
+  (snap-row "snap-rh-685" (obs/edit (snap-base) (list 9 685)))
+  (snap-row "snap-mode-0" (obs/edit (snap-base) (list 5 0 6 0 7 60 8 1280 9 692)))
+  (snap-row "snap-mode-4" (obs/edit (snap-base) (list 5 4 6 0 7 60 8 1280 9 692)))
+  (snap-row "snap-width-651-narrow" (obs/edit (snap-base) (list 0 651 6 0 7 60 8 651 9 692)))
+  (snap-row "snap-width-652-left" (obs/edit (snap-base) (list 0 652 8 320)))
+  (snap-row "snap-work-127-narrow" (obs/edit (snap-base) (list 1 235 6 0 7 60 8 1280 9 127)))
+  (snap-row "snap-work-128-left" (obs/edit (snap-base) (list 1 236 9 120)))
+  (snap-row "snap-width-319" (obs/edit (snap-base) (list 0 319 6 0 7 60 8 319 9 692)))
+  (snap-row "snap-width-320" (obs/edit (snap-base) (list 0 320 6 0 7 60 8 320 9 692)))
+  (snap-row "snap-work-119" (obs/edit (snap-base) (list 1 227 6 0 7 60 8 1280 9 119)))
+  (snap-row "snap-work-120" (obs/edit (snap-base) (list 1 228 6 0 7 60 8 1280 9 120)))
+  (snap-row "snap-odd-right" (obs/edit (snap-base) (list 0 1281 5 2 6 642 8 635)))
+  (grab-row "grab-base" (grab-base))
+  (grab-row "grab-retired-equal" (obs/edit (grab-base) (list 3 10)))
+  (grab-row "grab-retired-above" (obs/edit (grab-base) (list 3 11)))
+  (grab-row "grab-retired-0" (obs/edit (grab-base) (list 3 0)))
+  (grab-row "grab-button-4" (obs/edit (grab-base) (list 7 4 8 4)))
+  (grab-row "grab-inactive" (obs/edit (grab-base) (list 0 0)))
+  (grab-row "grab-contact-retired" (obs/edit (grab-base) (list 4 1)))
+  (grab-row "grab-secure-1" (obs/edit (grab-base) (list 17 1)))
+  (grab-row "grab-seq-mismatch" (obs/edit (grab-base) (list 2 11)))
+  (grab-row "grab-pointer-mismatch" (obs/edit (grab-base) (list 6 2)))
+  (grab-row "grab-button-mismatch" (obs/edit (grab-base) (list 8 1)))
+  (grab-row "grab-sid-mismatch" (obs/edit (grab-base) (list 10 6)))
+  (grab-row "grab-gen-mismatch" (obs/edit (grab-base) (list 12 3)))
+  (grab-row "grab-dep-mismatch" (obs/edit (grab-base) (list 14 4)))
+  (grab-row "grab-fence-mismatch" (obs/edit (grab-base) (list 16 8)))
+  (grab-row "grab-seq-ceiling" (obs/edit (grab-base) (list 1 4503599627370495 2 4503599627370495 3 4503599627370494)))
+  (grab-row "grab-fence-0" (obs/edit (grab-base) (list 15 0 16 0)))
+  (grab-row "grab-fence-ceiling" (obs/edit (grab-base) (list 15 4503599627370495 16 4503599627370495))))
+
+;; Clipboard domain, write, grant mint and read gates, on the same single-change footing.
+(def- clip-rows () -> nil !io
+  (eligible-row "eligible-holder-2-dom-4" 2 4)
+  (eligible-row "eligible-holder-3-dom-4" 3 4)
+  (eligible-row "eligible-holder-4-dom-4" 4 4)
+  (eligible-row "eligible-holder-3-dom-2" 3 2)
+  (eligible-row "eligible-holder-3-dom-3" 3 3)
+  (eligible-row "eligible-holder-3-dom-5" 3 5)
+  (eligible-row "eligible-holder-3-dom-6" 3 6)
+  (eligible-row "eligible-holder-3-dom-7" 3 7)
+  (write-row "write-base" (write-base))
+  (write-row "write-payload-0" (obs/edit (write-base) (list 10 0)))
+  (write-row "write-payload-1" (obs/edit (write-base) (list 10 1)))
+  (write-row "write-payload-2" (obs/edit (write-base) (list 10 2)))
+  (write-row "write-payload-4095" (obs/edit (write-base) (list 10 4095)))
+  (write-row "write-payload-4096" (obs/edit (write-base) (list 10 4096)))
+  (write-row "write-payload-4097" (obs/edit (write-base) (list 10 4097)))
+  (write-row "write-locked" (obs/edit (write-base) (list 0 0)))
+  (write-row "write-secure-1" (obs/edit (write-base) (list 1 1)))
+  (write-row "write-gesture-0" (obs/edit (write-base) (list 9 0)))
+  (write-row "write-surface-0" (obs/edit (write-base) (list 11 0)))
+  (write-row "write-focus-dom" (obs/edit (write-base) (list 7 5)))
+  (write-row "write-focus-gen" (obs/edit (write-base) (list 8 2)))
+  (write-row "write-holder-2" (obs/edit (write-base) (list 4 2)))
+  (write-row "write-dom-7" (obs/edit (write-base) (list 5 7 7 7)))
+  (write-row "write-hwm-3" (obs/edit (write-base) (list 12 3)))
+  (write-row "write-fhwm-2" (obs/edit (write-base) (list 13 2)))
+  (write-row "write-hwm-negative" (obs/edit (write-base) (list 12 -1)))
+  (write-row "write-fhwm-negative" (obs/edit (write-base) (list 13 -1)))
+  (write-row "write-sinks-2" (obs/edit (write-base) (list 14 2)))
+  (write-row "write-sinks-4" (obs/edit (write-base) (list 14 4)))
+  (write-row "write-ceil-2" (obs/edit (write-base) (list 15 2)))
+  (write-row "write-sinks-7" (obs/edit (write-base) (list 14 7)))
+  (write-row "write-sinks-63" (obs/edit (write-base) (list 14 63 15 63)))
+  (write-row "write-sinks-70" (obs/edit (write-base) (list 14 70)))
+  (write-row "write-ceil-70" (obs/edit (write-base) (list 15 70)))
+  (mint-row "mint-base" (mint-base))
+  (mint-row "mint-now-ceiling" (obs/edit (mint-base) (list 26 4503599627355495)))
+  (mint-row "mint-now-over" (obs/edit (mint-base) (list 26 4503599627355496)))
+  (mint-row "mint-now-0" (obs/edit (mint-base) (list 26 0)))
+  (mint-row "mint-fep-ceiling-minus-1" (obs/edit (mint-base) (list 20 4503599627370494 21 4503599627370494)))
+  (mint-row "mint-fep-ceiling" (obs/edit (mint-base) (list 20 4503599627370495 21 4503599627370495)))
+  (mint-row "mint-secure-0" (obs/edit (mint-base) (list 1 0)))
+  (mint-row "mint-empty" (obs/edit (mint-base) (list 5 0)))
+  (mint-row "mint-receipt-0" (obs/edit (mint-base) (list 9 0)))
+  (mint-row "mint-unconfirmable" (obs/edit (mint-base) (list 6 1)))
+  (mint-row "mint-seq-mismatch" (obs/edit (mint-base) (list 11 11)))
+  (mint-row "mint-src-mismatch" (obs/edit (mint-base) (list 13 5)))
+  (mint-row "mint-dst-mismatch" (obs/edit (mint-base) (list 17 6)))
+  (mint-row "mint-fep-mismatch" (obs/edit (mint-base) (list 21 4)))
+  (mint-row "mint-session-mismatch" (obs/edit (mint-base) (list 25 10)))
+  (mint-row "mint-src-7" (obs/edit (mint-base) (list 12 7 13 7)))
+  (mint-row "mint-session-0" (obs/edit (mint-base) (list 24 0 25 0)))
+  (read-row "read-local" (read-local))
+  (read-row "read-local-empty" (obs/edit (read-local) (list 10 0)))
+  (read-row "read-local-owner-dom" (obs/edit (read-local) (list 11 6)))
+  (read-row "read-local-owner-gen" (obs/edit (read-local) (list 12 3)))
+  (read-row "read-mode-2" (obs/edit (read-local) (list 9 2)))
+  (read-row "read-mode-negative" (obs/edit (read-local) (list 9 -1)))
+  (read-row "read-grant" (read-grant))
+  (read-row "read-grant-ttl-over" (obs/edit (read-grant) (list 31 16001)))
+  (read-row "read-grant-now-issued" (obs/edit (read-grant) (list 32 1000)))
+  (read-row "read-grant-now-early" (obs/edit (read-grant) (list 32 999)))
+  (read-row "read-grant-now-deadline" (obs/edit (read-grant) (list 32 16000)))
+  (read-row "read-grant-now-late" (obs/edit (read-grant) (list 32 16001)))
+  (read-row "read-grant-used" (obs/edit (read-grant) (list 17 1)))
+  (read-row "read-grant-absent" (obs/edit (read-grant) (list 16 0)))
+  (read-row "read-grant-empty" (obs/edit (read-grant) (list 13 0)))
+  (read-row "read-grant-seq" (obs/edit (read-grant) (list 20 11)))
+  (read-row "read-grant-src" (obs/edit (read-grant) (list 21 5)))
+  (read-row "read-grant-dst" (obs/edit (read-grant) (list 22 6)))
+  (read-row "read-grant-dst-gen" (obs/edit (read-grant) (list 23 3)))
+  (read-row "read-grant-boot" (obs/edit (read-grant) (list 19 8)))
+  (read-row "read-grant-focus-ep" (obs/edit (read-grant) (list 25 4)))
+  (read-row "read-grant-display-ep" (obs/edit (read-grant) (list 27 5)))
+  (read-row "read-grant-session" (obs/edit (read-grant) (list 29 10)))
+  (read-row "read-src-hwm-3" (obs/edit (read-grant) (list 33 3)))
+  (read-row "read-src-fhwm-2" (obs/edit (read-grant) (list 34 2)))
+  (read-row "read-eff-2" (obs/edit (read-grant) (list 35 2)))
+  (read-row "read-ceil-4" (obs/edit (read-grant) (list 38 4)))
+  (read-row "read-dst-hwm-5" (obs/edit (read-grant) (list 36 5)))
+  (read-row "read-dst-fhwm-5" (obs/edit (read-grant) (list 37 5)))
+  (read-row "read-src-7" (obs/edit (read-grant) (list 14 7 21 7))))
+
+;; Install ceiling and commit gates.
+(def- store-rows () -> nil !io
+  (ceiling-row "ceiling-base" (ceiling-base))
+  (ceiling-row "ceiling-n-below" (obs/edit (ceiling-base) (list 8 1)))
+  (ceiling-row "ceiling-svn-equal-changed" (obs/edit (ceiling-base) (list 14 1)))
+  (ceiling-row "ceiling-svn-equal-same" (obs/edit (ceiling-base) (list 14 1 16 1)))
+  (ceiling-row "ceiling-svn-65535" (obs/edit (ceiling-base) (list 14 65535)))
+  (ceiling-row "ceiling-svn-65536" (obs/edit (ceiling-base) (list 14 65536)))
+  (ceiling-row "ceiling-svn-0" (obs/edit (ceiling-base) (list 14 0 15 0 16 1)))
+  (ceiling-row "ceiling-surfaces-0" (obs/edit (ceiling-base) (list 28 0)))
+  (ceiling-row "ceiling-surfaces-1" (obs/edit (ceiling-base) (list 28 1)))
+  (ceiling-row "ceiling-surfaces-3" (obs/edit (ceiling-base) (list 28 3)))
+  (ceiling-row "ceiling-frame-0" (obs/edit (ceiling-base) (list 29 0)))
+  (ceiling-row "ceiling-frame-1" (obs/edit (ceiling-base) (list 29 1)))
+  (ceiling-row "ceiling-frame-4096001" (obs/edit (ceiling-base) (list 29 4096001)))
+  (ceiling-row "ceiling-dom-63" (obs/edit (ceiling-base) (list 31 63)))
+  (ceiling-row "ceiling-dom-99" (obs/edit (ceiling-base) (list 31 99)))
+  (ceiling-row "ceiling-dom-100" (obs/edit (ceiling-base) (list 31 100)))
+  (ceiling-row "ceiling-update-live" (obs/edit (ceiling-base) (list 32 1 33 1)))
+  (ceiling-row "ceiling-update-retired" (obs/edit (ceiling-base) (list 32 1)))
+  (ceiling-row "ceiling-fresh-live" (obs/edit (ceiling-base) (list 33 1)))
+  (ceiling-row "ceiling-slot-2" (obs/edit (ceiling-base) (list 3 2)))
+  (ceiling-row "ceiling-trust-1" (obs/edit (ceiling-base) (list 4 1)))
+  (ceiling-row "ceiling-sig-0" (obs/edit (ceiling-base) (list 5 0)))
+  (ceiling-row "ceiling-pub-1" (obs/edit (ceiling-base) (list 6 1)))
+  (ceiling-row "ceiling-media-1" (obs/edit (ceiling-base) (list 18 1)))
+  (ceiling-row "ceiling-ui-0" (obs/edit (ceiling-base) (list 22 0)))
+  (ceiling-row "ceiling-ui-2" (obs/edit (ceiling-base) (list 22 2)))
+  (ceiling-row "ceiling-fs-1" (obs/edit (ceiling-base) (list 23 1)))
+  (ceiling-row "ceiling-sinks-3" (obs/edit (ceiling-base) (list 30 3)))
+  (ceiling-row "ceiling-name-refused" (obs/edit (ceiling-base) (list 35 0)))
+  (ceiling-row "ceiling-name-confusable" (obs/edit (ceiling-base) (list 36 1)))
+  (ceiling-row "ceiling-collision" (obs/edit (ceiling-base) (list 34 1)))
+  (ceiling-row "ceiling-same-2" (obs/edit (ceiling-base) (list 16 2)))
+  (ceiling-row "ceiling-update-2" (obs/edit (ceiling-base) (list 32 2)))
+  (ceiling-row "ceiling-oldlive-2" (obs/edit (ceiling-base) (list 33 2)))
+  (commit-row "commit-base" (commit-base))
+  (commit-row "commit-slot-1" (obs/edit (commit-base) (list 3 1)))
+  (commit-row "commit-op-mismatch" (obs/edit (commit-base) (list 8 78)))
+  (commit-row "commit-dom-mismatch" (obs/edit (commit-base) (list 10 65)))
+  (commit-row "commit-session-mismatch" (obs/edit (commit-base) (list 13 6)))
+  (commit-row "commit-svn-equal-changed" (obs/edit (commit-base) (list 15 1)))
+  (commit-row "commit-svn-equal-same" (obs/edit (commit-base) (list 15 1 16 1)))
+  (commit-row "commit-update-unmarked" (obs/edit (commit-base) (list 17 1)))
+  (commit-row "commit-update-marked" (obs/edit (commit-base) (list 17 1 18 1)))
+  (commit-row "commit-update-live" (obs/edit (commit-base) (list 17 1 18 1 19 1)))
+  (commit-row "commit-dom-99" (obs/edit (commit-base) (list 9 99 10 99)))
+  (commit-row "commit-digest-0" (obs/edit (commit-base) (list 11 0))))
+
+;; Media permit lifecycle and retirement gates.
+(def- media-rows () -> nil !io
+  (acquire-row "acquire-base" (acquire-base))
+  (acquire-row "acquire-now-199" (obs/edit (acquire-base) (list 20 199)))
+  (acquire-row "acquire-now-200" (obs/edit (acquire-base) (list 20 200)))
+  (acquire-row "acquire-now-201" (obs/edit (acquire-base) (list 20 201)))
+  (acquire-row "acquire-now-0" (obs/edit (acquire-base) (list 20 0)))
+  (acquire-row "acquire-ceiling" (obs/edit (acquire-base) (list 20 4503599627370494 21 4503599627370495)))
+  (acquire-row "acquire-sensor-4" (obs/edit (acquire-base) (list 8 4 9 4)))
+  (acquire-row "acquire-sensor-5" (obs/edit (acquire-base) (list 8 5 9 5)))
+  (acquire-row "acquire-sensor-2" (obs/edit (acquire-base) (list 8 2 9 2)))
+  (acquire-row "acquire-sensor-mismatch" (obs/edit (acquire-base) (list 8 4)))
+  (acquire-row "acquire-view-0" (obs/edit (acquire-base) (list 22 0)))
+  (acquire-row "acquire-slot-1" (obs/edit (acquire-base) (list 3 1)))
+  (acquire-row "acquire-seqlock-0" (obs/edit (acquire-base) (list 4 0)))
+  (acquire-row "acquire-permit-0" (obs/edit (acquire-base) (list 5 0)))
+  (acquire-row "acquire-boot-mismatch" (obs/edit (acquire-base) (list 7 2)))
+  (acquire-row "acquire-session-mismatch" (obs/edit (acquire-base) (list 11 3)))
+  (acquire-row "acquire-rev-mismatch" (obs/edit (acquire-base) (list 17 6)))
+  (acquire-row "acquire-power-mismatch" (obs/edit (acquire-base) (list 19 7)))
+  (pending-row "pending-base" (pending-base))
+  (pending-row "pending-epoch-mismatch" (obs/edit (pending-base) (list 5 9)))
+  (pending-row "pending-slot-2" (obs/edit (pending-base) (list 3 2)))
+  (pending-row "pending-expired" (obs/edit (pending-base) (list 22 200)))
+  (active-row "active-base" (active-base))
+  (active-row "active-epoch-mismatch" (obs/edit (active-base) (list 5 9)))
+  (active-row "active-slot-3" (obs/edit (active-base) (list 3 3)))
+  (active-row "active-display-mismatch" (obs/edit (active-base) (list 17 5)))
+  (retire-row "retire-base" (retire-base))
+  (retire-row "retire-now-999" (obs/edit (retire-base) (list 9 999)))
+  (retire-row "retire-now-1000" (obs/edit (retire-base) (list 9 1000)))
+  (retire-row "retire-now-1001" (obs/edit (retire-base) (list 9 1001)))
+  (retire-row "retire-no-tracks" (obs/edit (retire-base) (list 2 0 3 0)))
+  (retire-row "retire-tracks-live" (obs/edit (retire-base) (list 3 0)))
+  (retire-row "retire-worklet-live" (obs/edit (retire-base) (list 5 0)))
+  (retire-row "retire-ctx-open" (obs/edit (retire-base) (list 7 0)))
+  (retire-row "retire-failed" (obs/edit (retire-base) (list 8 1)))
+  (retire-row "retire-unsettled" (obs/edit (retire-base) (list 1 0)))
+  (retire-row "retire-slot-2" (obs/edit (retire-base) (list 0 2)))
+  (retire-row "retire-slot-4" (obs/edit (retire-base) (list 0 4)))
+  (retire-row "retire-tracks-2" (obs/edit (retire-base) (list 2 2)))
+  (retire-row "retire-ended-2" (obs/edit (retire-base) (list 2 0 3 2)))
+  (retire-row "retire-now-0" (obs/edit (retire-base) (list 9 0 10 0))))
+
+(def xa-cli-main () -> i64 !io
+  (constants-rows)
+  (wm-rows)
+  (clip-rows)
+  (store-rows)
+  (media-rows)
+  (print "complete")
+  0)
