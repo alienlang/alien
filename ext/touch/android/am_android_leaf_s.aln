@@ -101,7 +101,7 @@
 
 ;; Profile admission (0=legacy, 1=wave3, 2=ui): kind 0 view, 1 i32 prop, 2 str prop; mirrors gen_proto_ids.
 (def am_and_s_admit ((profile i64) (kind i64) (v i64)) -> i64
-  (if (or (< profile 0) (> profile 2) (< kind 0) (> kind 2)) (return 0))
+  (if (or (u> profile 2) (u> kind 2)) (return 0))
   (if (= kind 0) (return (if (and (>= v 0) (< v (if (= profile 2) 13 12))) 1 0)))
   (let ((lo i64 100) (hi i64 109))
     (if (= kind 1) (progn (set! lo 1) (set! hi 32)))
@@ -117,18 +117,18 @@
 ;; Headless text measurement with Java int32 semantics; returns w | (h << 32) in Q4.
 (def am_and_s_measure ((font_q4 i64) (max_w i64) (max_lines i64) (cps i64)) -> i64
   (let* ((fs i64 (if (> font_q4 0) font_q4 224))
-         (cw0 i64 (sdiv (call-leaf am_and_s_w32 (* fs 3)) 5))
-         (lh0 i64 (sdiv (call-leaf am_and_s_w32 (* fs 5)) 4))
+         (cw0 i64 (sdiv (sar (shl (* fs 3) 32) 32) 5))
+         (lh0 i64 (sdiv (sar (shl (* fs 5) 32) 32) 4))
          (cw i64 (if (> cw0 16) cw0 16))
          (lh i64 (if (> lh0 16) lh0 16))
-         (raw_w i64 (call-leaf am_and_s_w32 (* cps cw)))
+         (raw_w i64 (sar (shl (* cps cw) 32) 32))
          (wraps i64 (if (and (> max_w 0) (> raw_w max_w)) 1 0))
          (per0 i64 (sdiv max_w cw))
          (per i64 (if (> per0 1) per0 1))
          (w i64 (if (= wraps 1) max_w raw_w))
-         (lines i64 (if (= wraps 1) (sdiv (call-leaf am_and_s_w32 (- (+ cps per) 1)) per) 1)))
+         (lines i64 (if (= wraps 1) (sdiv (sar (shl (- (+ cps per) 1) 32) 32) per) 1)))
     (if (and (> max_lines 0) (> lines max_lines)) (set! lines max_lines))
-    (let ((h i64 (call-leaf am_and_s_w32 (* lines lh))))
+    (let ((h i64 (sar (shl (* lines lh) 32) 32)))
       (if (> w 536870911) (set! w 536870911))
       (if (> h 536870911) (set! h 536870911))
       (return (bit-or (bit-and w 0xffffffff) (shl h 32))))))
@@ -145,11 +145,12 @@
 
 ;; 1 iff a SWIPE record (dx, dy, direction, elapsed ms) satisfies the Wave 3 swipe thresholds.
 (def am_and_s_swipe_ok ((dx i64) (dy i64) (dir i64) (elapsed i64)) -> i64
-  (if (or (< dir 1) (> dir 4) (< elapsed 1) (> elapsed 500)) (return 0))
-  (if (or (= (call-leaf am_and_s_in_q4 dx) 0) (= (call-leaf am_and_s_in_q4 dy) 0)) (return 0))
+  (if (or (u> (- dir 1) 3) (u> (- elapsed 1) 499)
+          (u> (bit-or (+ dx 536870912) (+ dy 536870912)) 1073741823)) (return 0))
   (let* ((ax i64 (if (< dx 0) (neg dx) dx)) (ay i64 (if (< dy 0) (neg dy) dy))
-         (a i64 (if (> ax ay) ax ay)) (b i64 (if (> ax ay) ay ax)))
-    (return (if (and (>= a 768) (>= a (shl b 1)) (= (call-leaf am_and_s_swipe_dir dx dy) dir)) 1 0))))
+         (a i64 (if (> ax ay) ax ay)) (b i64 (if (> ax ay) ay ax))
+         (d i64 (if (> ax ay) (+ 2 (sar dx 63)) (+ 4 (sar dy 63)))))
+    (return (if (and (>= a 768) (>= a (shl b 1)) (= d dir)) 1 0))))
 
 ;; Round-half-away-from-zero signed division num / den for den > 0 (the Android px <-> Q4 rounding rule).
 (def am_and_s_round_div ((num i64) (den i64)) -> i64
@@ -160,14 +161,14 @@
 ;; Android px <-> Q4 projection at scale_q4 in [16, 128]. to_px 0: px -> Q4, 1: Q4 -> px. Returns the
 ;; projected value, or 1 << 40 | reason (1 scale, 2 input product overflow/envelope, 3 result range).
 (def am_and_s_px_q4 ((v i64) (scale i64) (to_px i64)) -> i64
-  (let ((err i64 (shl 1 40)))
+  (let ((err i64 0x10000000000))
     (if (or (< scale 16) (> scale 128)) (return (bit-or err 1)))
     (if (= to_px 0)
       (progn
         (if (or (> v 36028797018963967) (< v -36028797018963967)) (return (bit-or err 2)))
         (let ((q i64 (call-leaf am_and_s_round_div (* v 256) scale)))
-          (return (if (= (call-leaf am_and_s_in_q4 q) 1) q (bit-or err 3))))))
-    (if (= (call-leaf am_and_s_in_q4 v) 0) (return (bit-or err 2)))
+          (return (if (u<= (+ q 536870912) 1073741823) q (bit-or err 3))))))
+    (if (u> (+ v 536870912) 1073741823) (return (bit-or err 2)))
     (let ((p i64 (call-leaf am_and_s_round_div (* v scale) 256)))
       (return (if (and (>= p -2147483648) (<= p 2147483647)) p (bit-or err 3))))))
 
@@ -193,7 +194,7 @@
 (def am_and_s_pt_q4 ((b i64) (mode i64)) -> i64
   (let ((r i64 (call-leaf am_and_s_q4_round b)) (err i64 (shl 1 40)) (sgn i64 (if (< b 0) 1 0))
         (zero i64 (if (= (bit-and b 0x7fffffffffffffff) 0) 1 0)))
-    (if (or (< r 0) (< mode 0) (> mode 2)) (return (bit-or err 1)))
+    (if (or (< r 0) (u> mode 2)) (return (bit-or err 1)))
     (if (= mode 2) (return (if (or (= sgn 1) (= zero 1)) (bit-or err 1) (call-leaf am_and_s_clamp r 16 128))))
     (if (and (= mode 0) (= sgn 1) (= zero 0)) (return (bit-or err 1)))
     (if (> r (if (= mode 0) 536870911 536870912)) (return (bit-or err 2)))
@@ -205,7 +206,7 @@
 ;; non-positive container, -2 negative coordinate, -3 bottom inset taller than the container.
 (def am_and_s_ime ((l i64) (top i64) (r i64) (b i64) (cw i64) (ch i64) (mode i64)) -> i64
   (if (or (<= cw 0) (<= ch 0)) (return -1))
-  (if (or (< l 0) (< top 0) (< r 0) (< b 0)) (return -2))
+  (if (< (bit-or (bit-or l top) (bit-or r b)) 0) (return -2))
   (if (= mode 0)
     (return (if (or (<= b top) (<= r l) (!= l 0) (!= r cw) (!= b ch)) 0 (- b top))))
   (if (= b 0) (return 0))
@@ -217,9 +218,9 @@
 ;; >= 16,384 Q4 saturates to 1,024 before any multiply, so no i64 frame can overflow.
 (def am_and_s_img_side ((w i64) (h i64) (scale i64) (sw i64) (sh i64) (mode i64)) -> i64
   (if (or (<= w 0) (<= h 0)) (return 0))
-  (let* ((sc i64 (call-leaf am_and_s_clamp scale 16 128)) (m i64 (if (> w h) w h))
+  (let* ((sc i64 (if (< scale 16) 16 (if (> scale 128) 128 scale))) (m i64 (if (> w h) w h))
          (d i64 (if (>= m 16384) 1024 (sdiv (+ (* m sc) 255) 256)))
-         (side i64 (call-leaf am_and_s_clamp d 1 1024))
+         (side i64 (if (< d 1) 1 (if (> d 1024) 1024 d)))
          (src i64 (if (> sw sh) sw sh)))
     (if (= mode 0) (return side))
     (if (<= src 0) (return 0))
@@ -227,15 +228,14 @@
 
 ;; 1 iff a decoded source of w x h px fits the 4,096 px axis and 16 Mi pixel caps.
 (def am_and_s_img_src_ok ((w i64) (h i64)) -> i64
-  (return (if (and (> w 0) (> h 0) (<= w 4096) (<= h 4096) (<= (* w h) 16777216)) 1 0)))
+  (return (if (and (u<= (- w 1) 4095) (u<= (- h 1) 4095) (<= (* w h) 16777216)) 1 0)))
 
 ;; Live LazyList geometry check: rejects (-1) a window of rows * item_h Q4 wider than 2,097,152 px at scale, else
 ;; returns the live logical surface base, or -2 when restore_y leaves the viewport outside the surface/window.
 (def am_and_s_lazy_check ((rows i64) (item_h i64) (scale i64) (origin i64) (content_h i64) (frame_h i64)
                           (restore_y i64)) -> i64
   (let ((span i64 (* rows item_h)))
-    (if (or (< rows 0) (< item_h 0) (> rows 16777216) (> item_h 65536) (< scale 0) (> scale 128)
-            (> (* span scale) 536870912)) (return -1))
+    (if (or (u> rows 16777216) (u> item_h 65536) (u> scale 128) (> (* span scale) 536870912)) (return -1))
     (let* ((base i64 (call-leaf am_and_s_lazy_base origin span content_h scale))
            (s_phys i64 (shl (call-leaf am_and_s_lazy_span scale) 1))
            (ok i64 (call-leaf am_and_s_lazy_covered restore_y content_h frame_h base s_phys origin span)))
@@ -245,7 +245,7 @@
 ;; 0 when role / traits are invalid, else role | heading << 4 | selected << 5 | hidden << 6 | named << 7 (a hidden node
 ;; or a role the kind cannot take (TEXT_FIELD, TOGGLE) resolves to role 0, NATURAL).
 (def am_and_s_a11y ((kind i64) (role i64) (traits i64)) -> i64
-  (if (or (< role 0) (> role 6) (!= (bit-and traits -8) 0)) (return 0))
+  (if (or (u> role 6) (!= (bit-and traits -8) 0)) (return 0))
   (if (!= (bit-and traits 4) 0) (return 64))
   (let ((r i64 (if (or (= kind 6) (= kind 10)) 0 role)))
     (return (bit-or (bit-or r 128) (bit-or (if (or (!= (bit-and traits 1) 0) (= r 3)) 16 0)
@@ -267,7 +267,7 @@
     (if (and (!= (bit-and f 128) 0) (or (and (!= kind 8) (!= kind 9)) (= (bit-and f 256) 0))) (return 6))
     (if (= (bit-and f 1536) 512) (return 7))
     (if (!= (bit-and traits -8) 0) (return 8))
-    (if (and (!= (bit-and f 2048) 0) (or (< role 0) (> role 6) (and (> role 0) (or (= kind 6) (= kind 10)))))
+    (if (and (!= (bit-and f 2048) 0) (or (u> role 6) (and (> role 0) (or (= kind 6) (= kind 10)))))
       (return 9))
     (return 0)))
 
@@ -279,11 +279,11 @@
   (let ((i32 i64 (if (or (= prop 11) (and (>= prop 18) (<= prop 22))) 1 0))
         (s i64 (if (or (= prop 102) (= prop 103) (= prop 104) (= prop 106) (= prop 107)) 1 0))
         (img i64 (if (or (= prop 18) (= prop 19) (= prop 102) (= prop 106) (= prop 107)) 1 0)))
-    (if (or (< mode 0) (> mode 2) (and (= mode 0) (= i32 0)) (and (= mode 1) (= s 0)) (= (+ i32 s) 0)) (return 0))
+    (if (or (u> mode 2) (and (= mode 0) (= i32 0)) (and (= mode 1) (= s 0)) (= (+ i32 s) 0)) (return 0))
     (if (and (< mode 2) (= img 1) (!= kind 7)) (return (bit-or (shl 1 40) 1)))
     (if (and (= mode 0) (= prop 20) (!= kind 8) (!= kind 9)) (return (bit-or (shl 1 40) 2)))
-    (let ((v i64 (if (= mode 0) val (if (= i32 1) (call-leaf am_and_s_prop_default prop) 0))))
-      (return (bit-or (shl 1 32) (bit-and v 0xffffffff))))))
+    (let ((v i64 (if (= mode 0) val (if (= prop 11) 1 0))))
+      (return (bit-or 0x100000000 (bit-and v 0xffffffff))))))
 
 ;; Viewport turn plan (AlienTouchHost.sendViewport / sendViewportAndInsets): with a committed view (epoch > 0) a scale
 ;; change (cscale != scale) or an invalidated text measurement requests a reset (bit 0), because mounted views then hold
@@ -296,14 +296,14 @@
   (let* ((live i64 (if (> epoch 0) 1 0))
          (sc i64 (if (and (= live 1) (!= cscale scale)) 1 0))
          (g i64 (if (and (= mode 1) (= sc 1) (<= gen cgen)) (+ gen 1) gen)))
-    (if (or (< g 0) (>= g 4294967040)) (return -1))
+    (if (u>= g 4294967040) (return -1))
     (return (bit-or (shl g 1) (if (and (= live 1) (or (= sc 1) (and (!= mode 0) (!= gen cgen)))) 1 0)))))
 
 ;; StepResponse receipt-count gate: consumed c, text-rev tr and scroll-ack sa counts (each in [0, 1,024], sum <= 1,024)
 ;; must fit an int[] receipt buffer of rlen words (2c + 2tr + 3sa; rlen < 0 = no buffer). Returns 0, or 1 bad count,
 ;; 2 bad sum or truncated buffer.
 (def am_and_s_rcpt ((c i64) (tr i64) (sa i64) (rlen i64)) -> i64
-  (if (or (< c 0) (> c 1024) (< tr 0) (> tr 1024) (< sa 0) (> sa 1024)) (return 1))
+  (if (or (u> c 1024) (u> tr 1024) (u> sa 1024)) (return 1))
   (if (or (> (+ c (+ tr sa)) 1024) (and (>= rlen 0) (> (+ (shl (+ c tr) 1) (* sa 3)) rlen))) (return 2))
   (return 0))
 
@@ -325,20 +325,20 @@
   (let ((st i64 (call-leaf am_and_s_w32 st0)) (env i64 (if (or (!= mg want) (> hg want)) 1 0)))
     (if (= ph 0)
       (return (cond ((!= st 1) (call-leaf am_and_s_tv 1 st))
-                    ((= env 1) (call-leaf am_and_s_tv 3 -15))
-                    ((or (< x 0) (>= x 16)) (call-leaf am_and_s_tv 3 -1))
+                    ((= env 1) 0x3fffffff1)
+                    ((or (< x 0) (>= x 16)) 0x3ffffffff)
                     (t 0))))
     (if (= ph 1)
       (return (cond ((= x -5) (call-leaf am_and_s_tv 3 -15))
                     ((< x 0) (call-leaf am_and_s_tv 7 x))
-                    ((> x 512) (call-leaf am_and_s_tv 7 -1))
+                    ((> x 512) 0x7ffffffff)
                     (t 0))))
     (if (= ph 2)
-      (return (cond ((!= cr 0) (call-leaf am_and_s_tv 3 0)) ((> hg want) (call-leaf am_and_s_tv 3 -15)) (t 0))))
+      (return (cond ((!= cr 0) (call-leaf am_and_s_tv 3 0)) ((> hg want) 0x3fffffff1) (t 0))))
     (if (= ph 3) (return (if (< st 0) (call-leaf am_and_s_tv 3 st) 0)))
     (if (= ph 4)
-      (return (cond ((!= st 2) (call-leaf am_and_s_tv 1 st)) ((= env 1) (call-leaf am_and_s_tv 3 -15)) (t 0))))
-    (return (call-leaf am_and_s_tv 1 -1))))
+      (return (cond ((!= st 2) (call-leaf am_and_s_tv 1 st)) ((= env 1) 0x3fffffff1) (t 0))))
+    (return 0x1ffffffff)))
 
 ;; Commit code-epoch transition (AlienTouchHost.finishTransactionScratch) to code epoch ce from the active epoch prev,
 ;; given the deep-link FIFO mounted bit and the committed view epoch ve: 1 = first mounted commit (ce > 0, not yet
@@ -434,7 +434,7 @@
 ;; take fail closed to INVALID (-1) with no other action.
 (def am_and_s_settle ((fl i64) (st0 i64) (ve i64) (origin i64) (ck i64) (cx i64) (x i64)) -> i64
   (let ((k i64 (bit-and fl 255)) (st i64 (call-leaf am_and_s_w32 st0)) (live i64 (if (= ve origin) 1 0)))
-    (if (= (call-leaf am_and_s_settle_ok k fl) 0) (return (call-leaf am_and_s_tv 1024 -1)))
+    (if (= (call-leaf am_and_s_settle_ok k fl) 0) (return 0x400ffffffff))
     (if (= k 4)
       (return (call-leaf am_and_s_tv (bit-or 1024 (call-leaf am_and_s_settle_text fl st live ck cx x))
                          (if (and (!= (bit-and fl 1024) 0) (= st 0)) -102 st))))
@@ -462,7 +462,7 @@
 ;; on scroll views. Native kind state: empty 0, same 1, different 2. High word: valid 1024, write 1, Wave 3
 ;; candidate 2, reject 256. Low word: staged int or error (1/2 Wave 3, 3 text unset, 4/5 native kind/config).
 (def am_and_s_stage ((mode i64) (profile i64) (kind i64) (prop i64) (val i64) (prior i64) (native i64)) -> i64
-  (let ((skip i64 (shl 1024 32)) (v i64 (if (= mode 0) val 0)))
+  (let ((skip i64 0x40000000000) (v i64 (if (= mode 0) val 0)))
     (if (or (< mode 0) (> mode 2) (< profile 0) (> profile 2)) (return skip))
     (if (and (= kind 6) (or (= prop 13) (= prop 16) (= prop 100)))
       (return (if (= mode 2) (call-leaf am_and_s_tv 1280 3) (call-leaf am_and_s_tv 1025 v))))
@@ -477,9 +477,9 @@
         (if (= prop 21) (return (call-leaf am_and_s_tv 1025 v)))
         (if (and (= mode 1) (= prop 108))
           (progn
-            (if (or (!= kind 12) (!= (bit-and native -2) 0)) (return (call-leaf am_and_s_tv 1280 4)))
-            (if (= native 0) (return (call-leaf am_and_s_tv 1025 0)))))
-        (if (and (= mode 1) (= prop 109) (!= kind 12)) (return (call-leaf am_and_s_tv 1280 5)))))
+            (if (or (!= kind 12) (!= (bit-and native -2) 0)) (return 0x50000000004))
+            (if (= native 0) (return 0x40100000000))))
+        (if (and (= mode 1) (= prop 109) (!= kind 12)) (return 0x50000000005))))
     (return skip)))
 
 ;; Structural admission on the Pass-1 overlay. Old flags: exists/main/present/child (1/2/4/8), live roots:
@@ -522,7 +522,7 @@
   (if (= op 8) (return (call-leaf am_and_s_measure a b c d)))
   (if (= op 9) (return (call-leaf am_and_s_swipe_dir a b)))
   (if (= op 10) (return (call-leaf am_and_s_swipe_ok a b c d)))
-  (if (= op 11) (return (if (and (>= a 1024) (<= a 536870911)) 1 0)))
+  (if (= op 11) (return (if (u<= (- a 1024) 536869887) 1 0)))
   (if (= op 12) (return (call-leaf am_and_s_admit a b c)))
   (if (= op 13) (return (call-leaf am_and_s_px_q4 a b c)))
   (if (= op 14) (return (call-leaf am_and_s_ime a b c d e f g)))
@@ -594,7 +594,7 @@
     (if (or (slice-null? s) (<= n 0) (> n max_len)) (return 0))
     (while (< i n)
       (let ((c i64 (at s i)))
-        (if (not (or (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57)) (= c 46) (= c 95) (= c 45))) (return 0)))
+        (if (and (u> (- c 97) 25) (u> (- c 48) 9) (!= c 46) (!= c 95) (!= c 45)) (return 0)))
       (set! i (+ i 1)))
     (return 1)))
 
@@ -686,7 +686,7 @@
 ;; length or malformed slice, 3 magic, 4 version, 5 flags, 6 op_count, 7 FULL_RESET freshness, 8 incremental
 ;; freshness, 9 tape too small). Reads only b.
 (def am_and_s_ambp_chk ((b (slice u8)) (n i64) (scale i64) (cve i64) (cfs i64) (tc i64)) -> i64
-  (if (= (call-leaf am_and_s_ok b) 0) (return -2))
+  (if (or (< (len b) 0) (and (slice-null? b) (> (len b) 0))) (return -2))
   (if (u> (- scale 16) 112) (return -1))
   (if (or (< n 20) (> n 4194304) (< (len b) 20) (> (len b) n)) (return -2))
   (if (!= (load-u32 b 0) 0x50424d41) (return -3))
@@ -705,7 +705,7 @@
 ;; op_count] and returns op_count, or a negative reason (as am_and_s_ambp_chk). Every header field is read before
 ;; the first tape write, so a direct caller's tape may alias or overlap b.
 (def am_and_s_ambp_hdr ((b (slice u8)) (tape (slice u8 mut)) (n i64) (scale i64) (cve i64) (cfs i64)) -> i64
-  (if (= (call-leaf am_and_s_ok tape) 0) (return -2))
+  (if (or (< (len tape) 0) (and (slice-null? tape) (> (len tape) 0))) (return -2))
   (let ((cnt i64 (call-leaf am_and_s_ambp_chk b n scale cve cfs (len tape))))
     (if (< cnt 0) (return cnt))
     ;; Highest offsets first: one bounds check per region then covers the lower words.
@@ -720,7 +720,7 @@
 ;; pos | (tw << 32) on success or a negative reason (10 truncated, 12 CREATE, 13/14/15 PRESENT_STACK).
 (def am_and_s_ambp_tree ((b (slice u8)) (tape (slice u8 mut)) (pos i64) (tw i64) (op i64) (profile i64)) -> i64
   (if (= (call-leaf both-ok b tape) 0) (return -10))
-  (let ((rem i64 (- (len b) pos)) (need i64 0) (nw i64 1) (small i64 0) (node i64 0) (end i64 0) (k i64 0))
+  (let ((rem i64 (- (len b) pos)) (need i64 0) (nw i64 1) (small i64 0) (node i64 0) (w1 i64 0) (end i64 0) (k i64 0))
     (if (= op 3)
       (progn
         (if (< rem 1) (return -10))
@@ -749,10 +749,11 @@
             (set! small (at p 4))
             (if (or (= node 0) (= (call-leaf am_and_s_admit profile 0 small) 0)) (return -12))))
         (set! end (+ pos need))
-        (if (>= need 8) (set! nw 2))))
+        (if (>= need 8)
+          (progn (set! nw 2) (set! w1 (if (= op 4) (load-u32 p 4) (load-u64 p 4)))))))
     (slice-sub o tape (shl tw 3) (shl nw 3))
     (put-u64! o 0 (bit-or op (bit-or (shl small 8) (shl node 32))))
-    (if (= nw 2) (put-u64! o 8 (if (= op 4) (load-u32 b (+ pos 4)) (load-u64 b (+ pos 4)))))
+    (if (= nw 2) (put-u64! o 8 w1))
     (return (bit-or end (shl (+ tw nw) 32)))))
 
 ;; Decode prop/event ops 8..11; returns pos | (tw << 32) or a negative reason (10 truncated,
@@ -878,8 +879,7 @@
 (def am_and_s_gesture ((s (slice u8)) (out (slice u8 mut)) (lp i64) (sw i64) (rf i64) (axis i64)
                        (scroll_y i64) (opts i64)) -> i64
   (if (or (= (call-leaf both-ok s out) 0) (< (len s) 0) (< (len out) 48)) (return -1))
-  (put-u64! out 0 3) (put-u64! out 8 0) (put-u64! out 16 0)
-  (put-u64! out 24 0) (put-u64! out 32 0) (put-u64! out 40 0)
+  (let ((z i64 8)) (put-u64! out 0 3) (while (< z 48) (put-u64! out z 0) (set! z (+ z 8))))
   (if (or (< (len s) 32) (!= (bit-and opts 2) 0)) (return 3))
   (let ((o i64 0) (up i64 0) (prev i64 (load-u64 s 16)) (ptr0 i64 (bit-and (load-u64 s 24) 0xffffffff)))
     (while (<= o (- (len s) 32))
@@ -920,7 +920,7 @@
 ;; -3 version / count, -4 token / round, -5 env gen, -6 r too small, -7 recs too small. Reads only q.
 (def am_and_s_ammq_chk ((q (slice u8)) (n i64) (token i64) (round i64) (want_gen i64) (host_gen i64) (rc i64)
                         (cc i64)) -> i64
-  (if (or (= (call-leaf am_and_s_ok q) 0) (< n 24) (< (len q) 24)) (return -1))
+  (if (or (< (len q) 24) (slice-null? q) (< n 24)) (return -1))
   (if (!= (load-u32 q 0) 0x514d4d41) (return -2))
   (let ((cnt i64 (load-u32 q 20)))
     (if (or (!= (load-u16 q 4) 1) (> cnt 512)) (return -3))
@@ -984,7 +984,9 @@
   (if (or (slice-null? s) (< (len s) 4) (< i 0) (> i (- (len s) 4))) (return -1))
   (let ((v i64 0) (k i64 0))
     (while (< k 4)
-      (let ((h i64 (call-leaf am_and_s_hex (at s (+ i k)))))
+      (let* ((c i64 (at s (+ i k)))
+             (h i64 (cond ((u<= (- c 48) 9) (- c 48)) ((u<= (- c 97) 5) (- c 87))
+                          ((u<= (- c 65) 5) (- c 55)) (t -1))))
         (if (< h 0) (return -1))
         (set! v (bit-or (shl v 4) h)))
       (set! k (+ k 1)))
@@ -1049,7 +1051,7 @@
 
 ;; Index of the first non-JSON-whitespace byte at or after i.
 (def am_and_s_ws ((s (slice u8)) (i i64)) -> i64
-  (if (= (call-leaf am_and_s_ok s) 0) (return -1))
+  (if (or (< (len s) 0) (and (slice-null? s) (> (len s) 0))) (return -1))
   (let ((p i64 i))
     (while (and (>= p 0) (< p (len s)))
       (let ((c i64 (at s p))) (if (not (or (= c 32) (= c 9) (= c 10) (= c 13))) (return p)))
@@ -1074,12 +1076,15 @@
     (while (< i n)
       (let ((c i64 (at s i)))
         (if (= c 37)
-          (progn
-            (if (or (>= (+ i 2) n) (< (call-leaf am_and_s_hex (at s (+ i 1))) 0)
-                    (< (call-leaf am_and_s_hex (at s (+ i 2))) 0))
-              (return 0))
-            (set! i (+ i 2)))
-          (if (= (call-leaf am_and_s_url_rest c) 0) (return 0))))
+          (let ((k i64 0))
+            (if (>= (+ i 2) n) (return 0))
+            (while (< k 2)
+              (set! i (+ i 1))
+              (set! c (at s i))
+              (if (and (u> (- c 48) 9) (u> (- c 97) 5) (u> (- c 65) 5)) (return 0))
+              (set! k (+ k 1))))
+          (if (or (u> c 127) (= (bit-and (shr (if (< c 64) 0xafffffda00000000 0x47fffffe87ffffff) c) 1) 0))
+            (return 0))))
       (set! i (+ i 1)))
     (return 1)))
 
@@ -1097,7 +1102,7 @@
 ;; Decodes values into dst and writes out = [title_off, title_len, text_off, text_len, url_off, url_len]
 ;; (-1 when absent). Rejects duplicate/unknown keys, over-cap lengths and bad URLs; returns 0 or -26.
 (def am_and_s_svc_json ((s (slice u8)) (dst (slice u8 mut)) (out (slice u8 mut)) (svc i64)) -> i64
-  (if (or (= (call-leaf all-ok s dst out) 0) (< (len out) 48) (< svc 1) (> svc 3)) (return -26))
+  (if (or (= (call-leaf all-ok s dst out) 0) (< (len out) 48) (u> (- svc 1) 2)) (return -26))
   (let ((n i64 (len s))
         (i i64 0)
         (at i64 0)
@@ -1156,7 +1161,7 @@
 ;; Streaming path grammar step over chunk s from state st (0 = start; bit 2 saw the leading '/', bits 0-1 segment
 ;; length saturated at 3, bit 3 segment is dots-only, bit 4 saw a segment byte). Returns the next state or -1.
 (def am_and_s_path_step ((s (slice u8)) (st i64) (dots i64)) -> i64
-  (if (or (= (call-leaf am_and_s_ok s) 0) (< st 0) (> st 31)) (return -1))
+  (if (or (< (len s) 0) (and (slice-null? s) (> (len s) 0)) (u> st 31)) (return -1))
   (let ((i i64 0)
         (q i64 st))
     (while (< i (len s))
@@ -1166,7 +1171,7 @@
           ((= (bit-and q 4) 0) (progn (if (!= c 47) (return -1)) (set! q 12)))
           ((= c 47)
            (progn
-             (if (or (= sl 0) (= (call-leaf am_and_s_dot_seg q dots) 1)) (return -1))
+             (if (or (= sl 0) (and (= dots 1) (!= (bit-and q 8) 0) (<= sl 2))) (return -1))
              (set! q (bit-or 12 (bit-and q 16)))))
           (t
            (progn
@@ -1178,14 +1183,13 @@
 
 ;; 1 iff path state st closes a valid path: "/" alone, or a last segment that is non-empty and not "."/"..".
 (def am_and_s_path_end ((st i64) (dots i64)) -> i64
-  (if (or (< st 0) (> st 31) (= (bit-and st 4) 0)) (return 0))
+  (if (or (u> st 31) (= (bit-and st 4) 0)) (return 0))
   (if (= (bit-and st 3) 0) (return (if (= (bit-and st 16) 0) 1 0)))
   (return (if (= (call-leaf am_and_s_dot_seg st dots) 1) 0 1)))
 
 ;; 1 iff s[off..off+n) is "/" or "/seg(/seg)*" over [A-Za-z0-9_-] (plus '.' and no "."/".." when dots = 1).
 (def am_and_s_path_ok ((s (slice u8)) (off i64) (n i64) (dots i64)) -> i64
-  (if (= (call-leaf am_and_s_ok s) 0) (return 0))
-  (if (or (< off 0) (< n 1) (> off (- (len s) n))) (return 0))
+  (if (or (< (len s) 0) (and (slice-null? s) (> (len s) 0)) (< off 0) (< n 1) (> off (- (len s) n))) (return 0))
   (slice-sub p s off n)
   (return (call-leaf am_and_s_path_end (call-leaf am_and_s_path_step p 0 dots) dots)))
 
@@ -1199,8 +1203,10 @@
       (set! c (if (= i n) 46 (at h i)))
       (if (= c 46)
         (let ((ll i64 (- i ls)))
-          (if (or (u> (- ll 1) 62) (= (call-leaf am_and_s_lower_alnum (at h ls)) 0)
-                  (= (call-leaf am_and_s_lower_alnum (at h (- i 1))) 0)) (return 0))
+          (if (u> (- ll 1) 62) (return 0))
+          (let ((c0 i64 (at h ls)) (c1 i64 (at h (- i 1))))
+            (if (or (and (u> (- c0 97) 25) (u> (- c0 48) 9))
+                    (and (u> (- c1 97) 25) (u> (- c1 48) 9))) (return 0)))
           (set! last ls) (set! ls (+ i 1)))
         (if (and (u> (- c 97) 25) (u> (- c 48) 9) (!= c 45)) (return 0)))
       (set! i (+ i 1)))
@@ -1257,7 +1263,7 @@
 ;; byte index of the path's leading '/'), 7 a11y role (am_and_s_role), 8 ASCII id [a-z0-9._-]{1,2048}. Returns 1 (or
 ;; the split index / role code) when valid, else 0.
 (def am_and_s_uri ((s (slice u8)) (mode i64)) -> i64
-  (if (or (< mode 0) (> mode 8) (= (call-leaf am_and_s_ok s) 0)) (return 0))
+  (if (or (u> mode 8) (< (len s) 0) (and (slice-null? s) (> (len s) 0))) (return 0))
   (let ((n i64 (len s)))
     (if (= mode 0) (return (call-leaf am_and_s_asset_ok s 0 n)))
     (if (= mode 7) (return (call-leaf am_and_s_role s)))
@@ -1332,8 +1338,7 @@
 ;; gen, job bytes, job encoded bytes, job gen, wait gen, LRU prev, LRU next]. LRU links hold slot + 1 (0 = none)
 ;; and chain exactly the CACHED slots oldest-access-first. 1 iff lg is such a ledger.
 (def am_and_s_img_ok ((lg (slice u8))) -> i64
-  (if (= (call-leaf am_and_s_ok lg) 0) (return 0))
-  (return (if (= (len lg) 13120) 1 0)))
+  (return (if (and (not (slice-null? lg)) (= (len lg) 13120)) 1 0)))
 
 ;; Lowest set bit index in non-zero 64-bit word x (6-step O(1) binary search).
 (def am_and_s_ctz64 ((x i64)) -> i64
@@ -1341,7 +1346,7 @@
 
 ;; Update slot s's occupancy bit in header words 13..15 (byte offsets 104, 112, 120) in O(1).
 (def am_and_s_img_occ ((lg (slice u8 mut)) (s i64) (occ i64)) -> i64
-  (if (or (slice-null? lg) (!= (len lg) 13120) (< s 0) (>= s 130)) (return -1))
+  (if (or (slice-null? lg) (!= (len lg) 13120) (u> s 129)) (return -1))
   (let* ((wo i64 (+ 104 (shl (shr s 6) 3)))
          (bit i64 (shl 1 (bit-and s 63)))
          (cur i64 (load-u64 lg wo)))
@@ -1358,27 +1363,23 @@
 ;; Unlink slot s from the doubly linked LRU list in O(1); a slot not on the list is left unchanged. Returns 0, or
 ;; -1 on a bad ledger or slot.
 (def am_and_s_img_unlink ((lg (slice u8 mut)) (s i64)) -> i64
-  (if (or (slice-null? lg) (!= (len lg) 13120) (< s 0) (>= s 130)) (return -1))
-  (let* ((o i64 (shl (+ 210 (* s 11)) 3)) (p i64 (- (load-u64 lg (+ o 72)) 1)) (n i64 (- (load-u64 lg (+ o 80)) 1)))
+  (if (or (slice-null? lg) (!= (len lg) 13120) (u> s 129)) (return -1))
+  (let* ((o i64 (+ 1680 (* s 88))) (p i64 (- (load-u64 lg (+ o 72)) 1)) (n i64 (- (load-u64 lg (+ o 80)) 1)))
     (if (u> n 129) (set! n -1))
-    (if (u<= p 129) (put-u64! lg (shl (+ 220 (* p 11)) 3) (+ n 1))
-      (progn
-        (if (!= (load-u64 lg 88) (+ s 1)) (return 0))
-        (set! p -1)
-        (put-u64! lg 88 (+ n 1))))
-    (put-u64! lg (if (< n 0) 96 (shl (+ 219 (* n 11)) 3)) (+ p 1))
-    (put-u64! lg (+ o 72) 0)
-    (put-u64! lg (+ o 80) 0)
+    (if (u<= p 129) (put-u64! lg (+ 1760 (* p 88)) (+ n 1))
+      (progn (if (!= (load-u64 lg 88) (+ s 1)) (return 0)) (set! p -1) (put-u64! lg 88 (+ n 1))))
+    (put-u64! lg (if (< n 0) 96 (+ 1752 (* n 88))) (+ p 1))
+    (put-u64! lg (+ o 72) 0) (put-u64! lg (+ o 80) 0)
     (return 0)))
 
 ;; Move slot s to the most-recent (tail) end of the LRU list in O(1) and stamp it with the next access clock
 ;; value. Returns 0, or -1 on a bad ledger or slot.
 (def am_and_s_img_mru ((lg (slice u8 mut)) (s i64)) -> i64
   (if (or (< (call-leaf am_and_s_img_unlink lg s) 0) (!= (len lg) 13120) (u> s 129)) (return -1))
-  (let ((o i64 (shl (+ 210 (* s 11)) 3)) (tl i64 (- (load-u64 lg 96) 1)))
+  (let ((o i64 (+ 1680 (* s 88))) (tl i64 (- (load-u64 lg 96) 1)))
     (if (u> tl 129) (set! tl -1))
     (put-u64! lg (+ o 72) (+ tl 1))
-    (put-u64! lg (if (< tl 0) 88 (shl (+ 220 (* tl 11)) 3)) (+ s 1))
+    (put-u64! lg (if (< tl 0) 88 (+ 1760 (* tl 88))) (+ s 1))
     (put-u64! lg 96 (+ s 1))
     (put-u64! lg 16 (+ (load-u64 lg 16) 1))
     (put-u64! lg (+ o 24) (load-u64 lg 16))
@@ -1397,8 +1398,8 @@
 ;; Clear role bits mask of slot s, keeping the cached / in-flight / waiting counts and the LRU list in step, and
 ;; report s (once) when it loses CACHED or its last role. Returns 0, or -1 on a bad ledger or slot.
 (def am_and_s_img_clear ((lg (slice u8 mut)) (s i64) (mask i64)) -> i64
-  (if (or (slice-null? lg) (!= (len lg) 13120) (< s 0) (>= s 130)) (return -1))
-  (let* ((o i64 (shl (+ 210 (* s 11)) 3)) (r i64 (load-u64 lg o)) (gone i64 (bit-and r mask))
+  (if (or (slice-null? lg) (!= (len lg) 13120) (u> s 129)) (return -1))
+  (let* ((o i64 (+ 1680 (* s 88))) (r i64 (load-u64 lg o)) (gone i64 (bit-and r mask))
          (left i64 (bit-and r (bit-not mask))))
     (put-u64! lg o left)
     (if (= left 0) (call-leaf am_and_s_img_occ lg s 0))
@@ -1411,8 +1412,8 @@
 
 ;; Release slot s's cached entry: frees its decoded bytes (floored at 0), counts one release and clears CACHED.
 (def am_and_s_img_uncache ((lg (slice u8 mut)) (s i64)) -> i64
-  (if (or (slice-null? lg) (!= (len lg) 13120) (< s 0) (>= s 130)) (return -1))
-  (let ((d i64 (- (load-u64 lg 0) (load-u64 lg (shl (+ 211 (* s 11)) 3)))))
+  (if (or (slice-null? lg) (!= (len lg) 13120) (u> s 129)) (return -1))
+  (let ((d i64 (- (load-u64 lg 0) (load-u64 lg (+ 1688 (* s 88))))))
     (put-u64! lg 0 (if (< d 0) 0 d))
     (put-u64! lg 32 (+ (load-u64 lg 32) 1))
     (return (call-leaf am_and_s_img_clear lg s 1))))
@@ -1429,7 +1430,7 @@
   (if (or (slice-null? lg) (!= (len lg) 13120)) (return 0))
   (let ((s i64 (- (load-u64 lg 88) 1)) (k i64 0) (ok i64 (call-leaf am_and_s_img_fits lg need_px need_slot)))
     (while (and (u<= s 129) (< k 130) (= ok 0))
-      (let* ((o i64 (shl (+ 210 (* s 11)) 3)) (nx i64 (- (load-u64 lg (+ o 80)) 1)))
+      (let* ((o i64 (+ 1680 (* s 88))) (nx i64 (- (load-u64 lg (+ o 80)) 1)))
         (if (and (!= (bit-and (load-u64 lg o) 1) 0) (= (load-u64 lg (+ o 16)) 0))
           (progn
             (call-leaf am_and_s_img_uncache lg s)
@@ -1441,8 +1442,8 @@
 ;; Admit an in-flight decode job (px decoded / enc encoded bytes, request generation gen) for slot s under the
 ;; 2-job, 16 MiB decoded, 8 MiB encoded and 4 MiB per-request caps, evicting LRU entries to fit; 1 iff admitted.
 (def am_and_s_img_reserve ((lg (slice u8 mut)) (s i64) (px i64) (enc i64) (gen i64)) -> i64
-  (if (or (slice-null? lg) (!= (len lg) 13120) (< s 0) (>= s 130)) (return 0))
-  (let ((o i64 (shl (+ 210 (* s 11)) 3)))
+  (if (or (slice-null? lg) (!= (len lg) 13120) (u> s 129)) (return 0))
+  (let ((o i64 (+ 1680 (* s 88))))
     (if (or (!= (load-u64 lg 48) 0) (<= px 0) (> px 16777216) (< enc 0) (> enc 4194304)
             (!= (bit-and (load-u64 lg o) 2) 0) (>= (load-u64 lg 40) 2) (> (+ (load-u64 lg 8) enc) 8388608))
       (return 0))
@@ -1457,7 +1458,7 @@
 ;; Retire slot s's in-flight job. commit = 1 caches its decoded bytes (replacing an existing entry and keeping its
 ;; pins) unless the job was cancelled or the ledger is torn down; returns 1 iff committed.
 (def am_and_s_img_release ((lg (slice u8 mut)) (s i64) (commit i64)) -> i64
-  (if (or (slice-null? lg) (!= (len lg) 13120) (< s 0) (>= s 130)) (return 0))
+  (if (or (slice-null? lg) (!= (len lg) 13120) (u> s 129)) (return 0))
   (let* ((o i64 (shl (+ 210 (* s 11)) 3)) (r i64 (load-u64 lg o)) (jpx i64 (load-u64 lg (+ o 40)))
          (e i64 (- (load-u64 lg 8) (load-u64 lg (+ o 48))))
          (keep i64 (if (and (= commit 1) (= (bit-and r 4) 0) (= (load-u64 lg 48) 0)) 1 0)))
@@ -1481,8 +1482,8 @@
 ;; Per-slot ops: 3 TOUCH (move to the LRU tail), 4 PIN (a = 1 pin + touch, 0 unpin), 5 CANCEL (a = 1 cancel,
 ;; 0 uncancel raising the job generation to b), 6 DROP (release an unpinned cached entry); 1 on success.
 (def am_and_s_img_slot ((lg (slice u8 mut)) (op i64) (s i64) (a i64) (b i64)) -> i64
-  (if (or (slice-null? lg) (!= (len lg) 13120) (< s 0) (>= s 130)) (return 0))
-  (let* ((o i64 (shl (+ 210 (* s 11)) 3)) (r i64 (load-u64 lg o)) (down i64 (load-u64 lg 48))
+  (if (or (slice-null? lg) (!= (len lg) 13120) (u> s 129)) (return 0))
+  (let* ((o i64 (+ 1680 (* s 88))) (r i64 (load-u64 lg o)) (down i64 (load-u64 lg 48))
          (pins i64 (load-u64 lg (+ o 16))))
     (if (= op 5)
       (progn
@@ -1507,7 +1508,7 @@
 ;; succeeds unchanged; <= 64 queued) or 8 UNWAIT it (order preserved; a WAITING bit with no queue entry fails
 ;; without touching the queue); 1 on success.
 (def am_and_s_img_wait ((lg (slice u8 mut)) (op i64) (s i64) (gen i64)) -> i64
-  (if (or (slice-null? lg) (!= (len lg) 13120) (< s 0) (>= s 130)) (return 0))
+  (if (or (slice-null? lg) (!= (len lg) 13120) (u> s 129)) (return 0))
   (let ((r i64 (load-u64 lg (shl (+ 210 (* s 11)) 3))) (n i64 (load-u64 lg 72)) (i i64 0))
     (if (or (< n 0) (> n 64)) (return 0))
     (if (= op 8)
@@ -1528,10 +1529,8 @@
         (if (<= (load-u64 lg (shl (+ 218 (* q 11)) 3)) gen) (break))
         (put-u64! lg (shl (+ 16 i) 3) q)
         (set! i (- i 1))))
-    (put-u64! lg (shl (+ 16 i) 3) s)
-    (put-u64! lg 72 (+ n 1))
-    (put-u64! lg (shl (+ 210 (* s 11)) 3) (bit-or r 8))
-    (put-u64! lg (shl (+ 218 (* s 11)) 3) gen)
+    (put-u64! lg (shl (+ 16 i) 3) s) (put-u64! lg 72 (+ n 1))
+    (put-u64! lg (shl (+ 210 (* s 11)) 3) (bit-or r 8)) (put-u64! lg (shl (+ 218 (* s 11)) 3) gen)
     (return 1)))
 
 ;; 9 PURGE: dequeue every waiting slot, then release every unpinned cached entry, whose policy generation != keep
@@ -1541,12 +1540,12 @@
   (let ((s i64 0) (removed i64 0) (n i64 (load-u64 lg 72)) (i i64 0) (w i64 0))
     (while (and (>= n 0) (<= n 64) (< i n))
       (let ((q i64 (load-u64 lg (shl (+ 16 i) 3))))
-        (if (and (>= q 0) (< q 130) (!= (load-u64 lg (shl (+ 214 (* q 11)) 3)) keep))
+        (if (and (>= q 0) (< q 130) (!= (load-u64 lg (+ 1712 (* q 88))) keep))
           (call-leaf am_and_s_img_clear lg q 8)
           (progn (put-u64! lg (shl (+ 16 w) 3) q) (set! w (+ w 1)))))
       (set! i (+ i 1)))
     (while (< s 130)
-      (let ((o i64 (shl (+ 210 (* s 11)) 3)))
+      (let ((o i64 (+ 1680 (* s 88))))
         (if (and (!= (bit-and (load-u64 lg o) 1) 0) (= (load-u64 lg (+ o 16)) 0) (!= (load-u64 lg (+ o 32)) keep))
           (progn (call-leaf am_and_s_img_uncache lg s) (set! removed (+ removed 1)))))
       (set! s (+ s 1)))
@@ -1555,18 +1554,13 @@
 ;; 10 TEARDOWN: count every cached and in-flight slot as released, clear every role, the queue and all budgets
 ;; (reporting each live slot) and latch torn-down; returns the released count (0 when already torn down).
 (def am_and_s_img_teardown ((lg (slice u8 mut))) -> i64
-  (if (or (slice-null? lg) (!= (len lg) 13120)) (return 0))
-  (if (!= (load-u64 lg 48) 0) (return 0))
+  (if (or (slice-null? lg) (!= (len lg) 13120) (!= (load-u64 lg 48) 0)) (return 0))
   (let ((released i64 (+ (load-u64 lg 56) (load-u64 lg 64))) (s i64 0))
-    (put-u64! lg 48 1)
-    (put-u64! lg 32 (+ (load-u64 lg 32) released))
-    (while (< s 130)
-      (if (!= (load-u64 lg (shl (+ 210 (* s 11)) 3)) 0) (call-leaf am_and_s_img_clear lg s 15))
-      (set! s (+ s 1)))
+    (put-u64! lg 48 1) (put-u64! lg 32 (+ (load-u64 lg 32) released))
+    (while (< s 130) (if (!= (load-u64 lg (+ 1680 (* s 88))) 0) (call-leaf am_and_s_img_clear lg s 15)) (set! s (+ s 1)))
     (put-u64! lg 0 0) (put-u64! lg 8 0) (put-u64! lg 40 0)
     (put-u64! lg 104 0) (put-u64! lg 112 0) (put-u64! lg 120 0)
-    (put-u64! lg 56 0) (put-u64! lg 64 0) (put-u64! lg 72 0)
-    (put-u64! lg 88 0) (put-u64! lg 96 0)
+    (put-u64! lg 56 0) (put-u64! lg 64 0) (put-u64! lg 72 0) (put-u64! lg 88 0) (put-u64! lg 96 0)
     (return released)))
 
 ;; 11 LRU: list every cached slot oldest-access-first in the report list by one O(n) head-to-tail walk of the LRU
@@ -1577,7 +1571,7 @@
     (while (and (u<= s 129) (< n 130))
       (put-u64! lg (shl (+ 80 n) 3) s)
       (set! n (+ n 1))
-      (set! s (- (load-u64 lg (shl (+ 220 (* s 11)) 3)) 1)))
+      (set! s (- (load-u64 lg (+ 1760 (* s 88))) 1)))
     (put-u64! lg 80 n)
     (return n)))
 
@@ -1589,9 +1583,9 @@
     (if (= w 0) (progn (set! w (bit-not (load-u64 lg 112))) (set! s 64)))
     (if (= w 0) (progn (set! w (bit-and (bit-not (load-u64 lg 120)) 3)) (set! s 128)))
     (if (= w 0) (return 0))
-    (set! s (+ s (call-leaf am_and_s_ctz64 w)))
+    (set! s (+ s (ctz (bit-or w (shl 1 63)))))
     (if (u> s 129) (return 0))
-    (let ((o i64 (shl (+ 210 (* s 11)) 3)))
+    (let ((o i64 (+ 1680 (* s 88))))
       (while (< k 11) (put-u64! lg (+ o (shl k 3)) 0) (set! k (+ k 1)))
       (put-u64! lg (+ o 32) gen)
       (return (+ s 1)))))
@@ -1600,14 +1594,14 @@
 ;; operands a / b / c, keeps the occupancy bitmap in sync, and reports s when it held no role before or after (a
 ;; slot that lost its last role was already reported by am_and_s_img_clear). Returns the op result, or -1 on error.
 (def am_and_s_img ((lg (slice u8 mut)) (op i64) (s i64) (a i64) (b i64) (c i64)) -> i64
-  (if (or (slice-null? lg) (!= (len lg) 13120) (< op 0) (> op 11)) (return -1))
-  (if (and (>= op 1) (<= op 8) (or (< s 0) (>= s 130))) (return -1))
+  (if (or (slice-null? lg) (!= (len lg) 13120) (u> op 11)) (return -1))
+  (if (and (>= op 1) (<= op 8) (u> s 129)) (return -1))
   (put-u64! lg 80 0)
   (if (= op 0) (return (call-leaf am_and_s_img_alloc lg a)))
   (if (= op 9) (return (call-leaf am_and_s_img_purge lg a)))
   (if (= op 10) (return (call-leaf am_and_s_img_teardown lg)))
   (if (= op 11) (return (call-leaf am_and_s_img_lru lg)))
-  (let* ((r i64 0) (o i64 (shl (+ 210 (* s 11)) 3)) (r0 i64 (load-u64 lg o)))
+  (let* ((r i64 0) (o i64 (+ 1680 (* s 88))) (r0 i64 (load-u64 lg o)))
     (cond ((= op 1) (set! r (call-leaf am_and_s_img_reserve lg s a b c)))
           ((= op 2) (set! r (call-leaf am_and_s_img_release lg s a)))
           ((<= op 6) (set! r (call-leaf am_and_s_img_slot lg op s a b)))
@@ -1632,9 +1626,14 @@
 ;; 1 iff the 9-word insets env at e[o] (8 geometry words then measure_env_gen) is valid: am_and_s_geom_ok and a gen in
 ;; [1, 0xFFFFFF00) (AlienInsetsTracker.isValidEnv).
 (def am_and_s_env_ok ((e (slice u8)) (o i64)) -> i64
-  (if (= (call-leaf am_and_s_geom_ok e o) 0) (return 0))
-  (if (> o (- (len e) 72)) (return 0))
-  (return (if (u< (- (load-u64 e (+ o 64)) 1) 0xfffffeff) 1 0)))
+  (if (or (< (len e) 0) (slice-null? e) (< o 0) (> o (- (len e) 72))) (return 0))
+  (slice-sub g e o 72)
+  (if (or (u> (- (load-u64 g 0) 16) 112) (u>= (- (load-u64 g 64) 1) 0xfffffeff)) (return 0))
+  (let ((k i64 8))
+    (while (< k 64)
+      (if (u> (load-u64 g k) 536870911) (return 0))
+      (set! k (+ k 8)))
+    (return 1)))
 
 ;; 1 iff the 8 geometry words at a[ao] and b[bo] are equal (0 when either 64-byte region is out of bounds).
 (def am_and_s_geom_eq ((a (slice u8)) (ao i64) (b (slice u8)) (bo i64)) -> i64
@@ -1668,8 +1667,7 @@
 ;; measure_env_gen) and word 9 its presence, words 10..18 / 19 the pending env / presence, 20 next_gen, 21 the forced
 ;; generation bump latch. 1 iff st is such a state.
 (def am_and_s_ins_ok ((st (slice u8))) -> i64
-  (if (= (call-leaf am_and_s_ok st) 0) (return 0))
-  (return (if (= (len st) 176) 1 0)))
+  (return (if (and (not (slice-null? st)) (= (len st) 176)) 1 0)))
 
 ;; Copy the 10-word env + presence block at st[from] to st[to] (from / to in {0, 80}: disjoint blocks).
 (def am_and_s_ins_copy ((st (slice u8 mut)) (from i64) (to i64)) -> i64
@@ -1690,7 +1688,7 @@
   (let ((g0 i64 (load-u64 a 0)) (g1 i64 (load-u64 a 8)) (g2 i64 (load-u64 a 16)) (g3 i64 (load-u64 a 24))
         (g4 i64 (load-u64 a 32)) (g5 i64 (load-u64 a 40)) (g6 i64 (load-u64 a 48)) (g7 i64 (load-u64 a 56))
         (gen i64 (load-u64 st 160)))
-    (if (or (<= gen 0) (>= gen 0xffffff00)) (return -1))
+    (if (u>= (- gen 1) 0xfffffeff) (return -1))
     (put-u64! st 80 g0) (put-u64! st 88 g1) (put-u64! st 96 g2) (put-u64! st 104 g3)
     (put-u64! st 112 g4) (put-u64! st 120 g5) (put-u64! st 128 g6) (put-u64! st 136 g7)
     (put-u64! st 144 gen) (put-u64! st 152 1)
@@ -1755,7 +1753,7 @@
 ;; Insets tracker dispatcher (op codes in AlienInsetsTracker.INS_*): 0 SET_PENDING (a = 8 geometry words), 1 BUMP,
 ;; 2 SYNC_MIN (v = min gen), 3 COMMIT, 4 CHECK (a = 9-word staged env), 5 PUBLISH (a = staged env, v = keep invalidation).
 (def am_and_s_ins ((a (slice u8)) (st (slice u8 mut)) (op i64) (v i64)) -> i64
-  (if (or (= (call-leaf am_and_s_ok a) 0) (= (call-leaf am_and_s_ins_ok st) 0)) (return -1))
+  (if (or (< (len a) 0) (and (slice-null? a) (> (len a) 0)) (slice-null? st) (!= (len st) 176)) (return -1))
   (if (= op 0) (return (call-leaf am_and_s_ins_set a st)))
   (if (= op 1) (return (call-leaf am_and_s_ins_bump st)))
   (if (= op 2) (return (call-leaf am_and_s_ins_sync st v)))
@@ -1775,20 +1773,20 @@
 
 ;; Slot at FIFO position i (ring-indexed from head in word 9 bits 16..19, masked to the 16-slot range).
 (def am_and_s_dl_at ((lg (slice u8)) (i i64)) -> i64
-  (if (or (= (call-leaf am_and_s_dl_ok lg) 0) (!= (len lg) 600) (< i 0) (>= i 16)) (return 0))
+  (if (or (slice-null? lg) (!= (len lg) 600) (u> (load-u64 lg 0) 16) (u> i 15)) (return 0))
   (return (bit-and (load-u64 lg (shl (+ 27 (bit-and (+ (shr (load-u64 lg 72) 16) i) 15)) 3)) 15)))
 
 ;; 0 ENQUEUE (v = 1 iff the route passed its grammar): the new ingress id (stamped with the committed epoch once
 ;; mounted, else -1; its slot reported), or 0 with word 11 = drop reason (0 torn down, 1 invalid route, 2 FIFO full),
 ;; each drop counted, or -1 (lg untouched) if nextIngressId is nonpositive/exhausted. Never negative after a write.
 (def am_and_s_dl_enq ((lg (slice u8 mut)) (ok i64)) -> i64
-  (if (or (= (call-leaf am_and_s_dl_ok lg) 0) (!= (len lg) 600)) (return 0))
+  (if (or (slice-null? lg) (!= (len lg) 600) (u> (load-u64 lg 0) 16)) (return 0))
   (let* ((n i64 (load-u64 lg 0))
          (mh i64 (load-u64 lg 72))
          (id i64 (load-u64 lg 16))
          (free i64 (bit-and (bit-not mh) 65535))
          (why i64 (cond ((!= (load-u64 lg 64) 0) 48) ((= ok 0) 40) ((or (>= n 16) (= free 0)) 24) (t 0))))
-    (if (and (= why 0) (or (<= id 0) (= id 9223372036854775807))) (return -1))
+    (if (and (= why 0) (u>= (- id 1) 9223372036854775806)) (return -1))
     (put-u64! lg 80 0)
     (if (!= why 0)
       (progn
@@ -1816,13 +1814,10 @@
 ;; once torn down): keeps entries stamped e, restamps unresolved ones and drops (counts and reports, in FIFO order)
 ;; every stale one in one O(n) in-place ring compaction (w <= i guarantees zero overwrite).
 (def am_and_s_dl_adv ((lg (slice u8 mut)) (e i64)) -> i64
-  (if (or (= (call-leaf am_and_s_dl_ok lg) 0) (!= (len lg) 600)) (return -3))
-  (let ((down i64 (load-u64 lg 64)) (n i64 (load-u64 lg 0)) (h i64 (shr (load-u64 lg 72) 16))
-        (i i64 0) (w i64 0) (rep i64 0))
-    (if (= down 0)
-      (progn
-        (if (<= e 0) (return -1))
-        (if (and (> (load-u64 lg 8) 0) (< e (load-u64 lg 8))) (return -2))))
+  (if (or (slice-null? lg) (!= (len lg) 600) (u> (load-u64 lg 0) 16)) (return -3))
+  (let ((down i64 (load-u64 lg 64)) (n i64 (load-u64 lg 0)) (ce i64 (load-u64 lg 8))
+        (h i64 (shr (load-u64 lg 72) 16)) (i i64 0) (w i64 0) (rep i64 0))
+    (if (= down 0) (progn (if (<= e 0) (return -1)) (if (and (> ce 0) (< e ce)) (return -2))))
     (put-u64! lg 80 0)
     (if (!= down 0) (return 0))
     (put-u64! lg 8 e)
@@ -1845,19 +1840,18 @@
 ;; 1 MOUNT at code epoch e: the first mount validates e like ADVANCE, latches mounted and stamps every unresolved
 ;; entry with e; a later mount at a new epoch is an ADVANCE. Returns 0, or -1 / -2 (lg untouched) on a bad epoch.
 (def am_and_s_dl_mount ((lg (slice u8 mut)) (e i64)) -> i64
-  (if (or (= (call-leaf am_and_s_dl_ok lg) 0) (!= (len lg) 600)) (return -3))
-  (let ((down i64 (load-u64 lg 64)) (up i64 (load-u64 lg 56)) (n i64 (load-u64 lg 0)) (i i64 0))
+  (if (or (slice-null? lg) (!= (len lg) 600) (u> (load-u64 lg 0) 16)) (return -3))
+  (let ((down i64 (load-u64 lg 64)) (up i64 (load-u64 lg 56)) (n i64 (load-u64 lg 0)) (ce i64 (load-u64 lg 8))
+        (h i64 (shr (load-u64 lg 72) 16)) (i i64 0))
     (if (= down 0)
-      (if (!= up 0) (if (!= e (load-u64 lg 8)) (return (call-leaf am_and_s_dl_adv lg e)))
-        (progn
-          (if (<= e 0) (return -1))
-          (if (and (> (load-u64 lg 8) 0) (< e (load-u64 lg 8))) (return -2)))))
+      (if (!= up 0) (if (!= e ce) (return (call-leaf am_and_s_dl_adv lg e)))
+        (progn (if (<= e 0) (return -1)) (if (and (> ce 0) (< e ce)) (return -2)))))
     (put-u64! lg 80 0)
     (if (!= (bit-or down up) 0) (return 0))
-    (put-u64! lg 56 1)
-    (put-u64! lg 8 e)
+    (put-u64! lg 56 1) (put-u64! lg 8 e)
     (while (< i n)
-      (let ((eo i64 (shl (+ 59 (bit-and (call-leaf am_and_s_dl_at lg i) 15)) 3)))
+      (let* ((s i64 (bit-and (load-u64 lg (shl (+ 27 (bit-and (+ h i) 15)) 3)) 15))
+             (eo i64 (shl (+ 59 s) 3)))
         (if (= (load-u64 lg eo) -1) (put-u64! lg eo e)))
       (set! i (+ i 1)))
     (return 0)))
@@ -1865,9 +1859,10 @@
 ;; 4 POP the head iff its ingress id is id in O(1) (advances ring head in word 9 bits 16..19); returns its slot,
 ;; else -1 (also when torn down or empty, lg untouched).
 (def am_and_s_dl_pop ((lg (slice u8 mut)) (id i64)) -> i64
-  (if (or (= (call-leaf am_and_s_dl_ok lg) 0) (!= (len lg) 600)) (return -1))
+  (if (or (slice-null? lg) (!= (len lg) 600) (u> (load-u64 lg 0) 16)) (return -1))
   (if (or (!= (load-u64 lg 64) 0) (= (load-u64 lg 0) 0)) (return -1))
-  (let ((s i64 (bit-and (call-leaf am_and_s_dl_at lg 0) 15)) (mh i64 (load-u64 lg 72)))
+  (let* ((mh i64 (load-u64 lg 72))
+         (s i64 (bit-and (load-u64 lg (shl (+ 27 (bit-and (shr mh 16) 15)) 3)) 15)))
     (if (!= (load-u64 lg (shl (+ 43 s) 3)) id) (return -1))
     (put-u64! lg 0 (- (load-u64 lg 0) 1))
     (put-u64! lg 72 (bit-or (bit-and (bit-and mh 65535) (bit-not (shl 1 s))) (bit-and (+ (bit-and mh 0xf0000) 65536) 0xf0000)))
@@ -1878,14 +1873,15 @@
 ;; the FIFO, clears mounted; returns the dropped count, 0 when already torn down). Every negative result leaves lg
 ;; byte-identical, so the JNI wrapper's JNI_ABORT release never drops a mutation.
 (def am_and_s_dl ((lg (slice u8 mut)) (op i64) (v i64)) -> i64
-  (if (or (= (call-leaf am_and_s_dl_ok lg) 0) (!= (len lg) 600)) (return -3))
+  (if (or (slice-null? lg) (!= (len lg) 600) (u> (load-u64 lg 0) 16)) (return -3))
   (if (= op 0) (return (call-leaf am_and_s_dl_enq lg v)))
   (if (= op 1) (return (call-leaf am_and_s_dl_mount lg v)))
   (if (= op 2) (return (call-leaf am_and_s_dl_adv lg v)))
   (if (= op 4) (return (call-leaf am_and_s_dl_pop lg v)))
   (let ((n i64 (load-u64 lg 0)) (down i64 (load-u64 lg 64)))
     (if (= op 3)
-      (let ((s i64 (bit-and (call-leaf am_and_s_dl_at lg 0) 15)) (ce i64 (load-u64 lg 8)))
+      (let ((s i64 (bit-and (load-u64 lg (shl (+ 27 (bit-and (shr (load-u64 lg 72) 16) 15)) 3)) 15))
+            (ce i64 (load-u64 lg 8)))
         (return (if (and (= down 0) (!= (load-u64 lg 56) 0) (!= n 0) (= (load-u64 lg (shl (+ 59 s) 3)) ce) (> ce 0))
                   s -1))))
     (if (!= op 5) (return -3))
@@ -1897,7 +1893,7 @@
 ;; 1 byte '?'), continuing state st = bytes (< 2^61) | pending high surrogate << 62 and stopping right after the unit
 ;; that takes the count past lim (AmProtocol.countUtf8Seg). Returns the new state, or -1 on bad operands.
 (def am_and_s_u16 ((s (slice u8)) (st i64) (lim0 i64)) -> i64
-  (if (or (= (call-leaf am_and_s_ok s) 0) (< (bit-or (len s) (bit-or st lim0)) 0) (!= (bit-and (len s) 1) 0)
+  (if (or (< (bit-or (len s) (bit-or st lim0)) 0) (and (slice-null? s) (> (len s) 0)) (!= (bit-and (len s) 1) 0)
           (> (bit-and st 0x3fffffffffffffff) 0x1fffffffffffffff)) (return -1))
   (let ((n i64 (len s)) (i i64 0) (pend i64 (shr st 62)) (b i64 (bit-and st 0x3fffffffffffffff))
         (lim i64 (if (> lim0 0x1fffffffffffffff) 0x1fffffffffffffff lim0)))
@@ -2058,7 +2054,8 @@
 ;; bad operands or another op. Op 18 returns INT32_MIN + wb when the tape is too small, with wb in words.
 (def am_and_s_plan ((op i64) (h (slice u8)) (alen i64) (bc i64) (cc i64) (out (slice u8 mut)) (s0 i64) (s1 i64)
                     (s2 i64) (s3 i64)) -> i64
-  (if (or (= (call-leaf am_and_s_ok h) 0) (slice-null? out) (< (len out) 24) (< alen (len h)) (< bc 0) (< cc 0))
+  (if (or (< (len h) 0) (and (slice-null? h) (> (len h) 0)) (slice-null? out) (< (len out) 24) (< alen (len h))
+          (< bc 0) (< cc 0))
     (return -1))
   (let ((k i64 0)
         (wb i64 bc)
