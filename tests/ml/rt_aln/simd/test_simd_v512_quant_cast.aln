@@ -505,6 +505,7 @@
                          (fs fs (list (api-quant api) (api-pack4 api) (api-dequant api) (api-i4 api))))
                        (self self (cdr ns))))))) (nulls nulls (list 0 32)))
     (must! (fx= (call3 (api-q8 api) q x 17) -1) "Q8 nonmultiple")
+    (must! (fx= (call3 (api-q8 api) q x 16) -1) "Q8 nonmultiple 16")
     (must! (fx= (call3 (api-amax api) x x 16) -1) "absmax overlap")
     (must! (fx= (call3 (api-q8 api) x x 32) -1) "Q8 overlap")
     (let ((loop (lambda (self fs)
