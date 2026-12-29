@@ -1924,7 +1924,7 @@
                    0))
             (req (list "verify-acr" "verify-ml" "verify-crypto" "verify-mvc"
                        "verify-domains" "verify-browser-render" "verify-os" "verify-os-extract" "verify-alien-s-extract" "verify-alienboot" "verify-alienhal" "verify-os-ui" "verify-audio-rt" "verify-ml-mobile" "verify-zstd" "verify-provenance")))
-       (check-verify-req-targets req padded dup)))
+       (check-verify-req-targets (append (mutant-targets (lean-mutant-suites)) req) padded dup)))
     (t (check-verify-prereqs (cdr lines)))))
 
 ;; The recipe lines that follow the target line `name:` in the Makefile lines, joined (empty when absent or when the
@@ -2039,6 +2039,32 @@
        (progn
          (print-err "[FAIL] Makefile verify-audio-rt: the recipe must be exactly the pinned fail-closed runner recipe")
          1)))))
+
+;; The Lean mutant suites that `make verify` must run, as pairs of target and arguments of alien-run. In the test suites that
+;; also start them a missing Lean is a skip.
+(def- lean-mutant-suites () -> (list (pair str str))
+  (list (cons "verify-db-mutants" "--lib-dir bench/verify tests/db/db_lean_mutants_test.aln")
+        (cons "verify-db-mobile-mutants" "--lib-dir bench/verify --lib-dir tests/db tests/db_mobile/db_mobile_lean_mutants_suite.aln")
+        (cons "verify-media-mutants" "--lib-dir bench/verify tests/media/media_lean_mutants_test.aln")
+        (cons "verify-game-mutants" "tests/game/game_lean_mutants_test.aln")
+        (cons "verify-touch-mutants" "tests/touch/touch_lean_mutants_test.aln")
+        (cons "verify-touch-kit-mutants" "tests/touch_kit/touch_kit_lean_mutants_test.aln")))
+
+;; The targets of suites.
+(def- mutant-targets ((suites (list (pair str str)))) -> (list str)
+  (if (null suites) nil (cons (car (car suites)) (mutant-targets (cdr suites)))))
+
+;; Verify that each target of suites runs its whole suite and fails without Lean: exactly one rule names it, no variable or
+;; eval does, and its recipe is exactly the pinned one. `check-audio-rt-recipe` checks what holds for all recipes.
+(def- check-mutant-recipes ((lines (list str)) (suites (list (pair str str))) (fails i64)) -> i64 !io
+  (if (null suites) fails
+    (let* ((target (car (car suites)))
+           (want (cat " \t@set -eu; PATH=\"$(TOOL_PATH)\" build/alien-run --lib-dir lib " (cdr (car suites))
+                      " --require-lean --jobs \"$(MUTANT_JOBS)\""))
+           (ok (and (equal (recipe-of lines target) want) (fx= (target-rule-count lines target 0) 1)
+                    (not (mk-indirect-target-ref-p lines target)))))
+      (if ok nil (print-err (cat "[FAIL] Makefile " target ": it needs exactly one rule, with this recipe:" want)))
+      (check-mutant-recipes lines (cdr suites) (if ok fails (fx+ fails 1))))))
 
 ;; Verify that `make verify-ml-mobile` really runs the ml_mobile Lean manifest gate fail-closed over all 10 files:
 ;; no `.RECIPEPREFIX`, no indirect variable/eval rule naming the target, one definition of `TOOL_PATH`, exactly one rule naming the target, and its recipe matches the pinned fail-closed recipe.
@@ -2952,7 +2978,7 @@
              (f7 (check-all-lean-wiring root mk-code f6a))
              (f8 (fx+ f7 (fx+ (check-verify-prereqs (s/split-lines mk))
                               (fx+ (check-audio-rt-recipe (s/split-lines mk))
-                                   (check-ml-mobile-recipe (s/split-lines mk))))))
+                                   (check-mutant-recipes (s/split-lines mk) (lean-mutant-suites) (check-ml-mobile-recipe (s/split-lines mk)))))))
              (f9 (fx+ (fx+ f8 (check-multicore-tests root))
                       (fx+ (fx+ (report-diags "Makefile cache macros" (mcm/diags (s/split-lines mk))) (check-multicore-recipe (s/split-lines mk)))
                            (check-win64-host root (fx+ (check-ci-parity root) (check-windows-bench root)))))))

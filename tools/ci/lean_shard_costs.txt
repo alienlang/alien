@@ -113,4 +113,10 @@ target verify-vlm 260 1 estimate
 target verify-dw-gpu 260 1 estimate
 target verify-typed-support 260 1 estimate
 target verify-typed-pilot 260 1 estimate
+target verify-db-mutants 970 1 estimate
+target verify-db-mobile-mutants 1210 1 estimate
+target verify-media-mutants 300 1 estimate
+target verify-game-mutants 170 1 estimate
+target verify-touch-mutants 270 1 estimate
+target verify-touch-kit-mutants 200 1 estimate
 target verify-provenance 990 1 estimate

@@ -6,11 +6,11 @@
 #   cp tools/ci/lean-verify.yml .github/workflows/lean-verify.yml
 #
 # Fail-closed release-gate contract:
-#   - Code-changing PRs, `v*` release tags, and `push: [main]` run `lean-provenance-gate`
-#     (`--provenance-ratchet` + `make check-lean-extraction`) inside `Multi-Target CI` (docs-only commits
-#     route to `docs-fast`); while GitHub queue-depth-1 may coalesce pending `main` runs without cancelling
-#     an in-progress `main` run, `lean-provenance-gate` compares directly against the newest green
-#     `multi-target.yml` `push` ancestor on `main` (fail-closed once any green run exists).
+#   - Code-changing PRs, `v*` release tags and every push to `main`, docs-only ones too, run `lean-provenance-gate`
+#     (`--provenance-ratchet` + `make check-lean-extraction`) inside `Multi-Target CI`. Only a docs-only pull request takes
+#     `docs-fast` instead. While GitHub queue-depth-1 may coalesce pending `main` runs without cancelling an in-progress
+#     `main` run, `lean-provenance-gate` compares directly against the newest green `multi-target.yml` `push` ancestor on
+#     `main` (fail-closed once any green run exists).
 #   - This workflow runs the full 30-shard Lean 4.36.0 verification suite (`max-parallel: 6`) on a 4h schedule
 #     on `main`, `v*` release tags, proof-touching PRs, and manual `workflow_dispatch`,
 #     alongside an independent cold Stage-0 bootstrap (`cold-bootstrap-lean`). It pins one immutable ancestor

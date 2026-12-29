@@ -975,6 +975,9 @@ the approved recovery process.
   `make verify-ml-mobile`, `make verify-diffusion`, `make verify-os-whole-access`, `make verify-alienvault`,
   `make verify-otel`, `make verify-train`, `make verify-vlm`, `make verify-dw-gpu`,
   `make verify-typed-support`, `make verify-typed-pilot`, `make verify-provenance`
+- **Live semantic mutants of the extracted database, media, game and Touch proofs, always with Lean:** `make verify-db-mutants`,
+  `make verify-db-mobile-mutants`, `make verify-media-mutants`, `make verify-game-mutants`, `make verify-touch-mutants`,
+  `make verify-touch-kit-mutants`
 - **AlienOS `unified_x64` Extracted-Code Refinement Proofs:**
   - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedUnified`, `UnifiedRefinementProofs`)
   - **Files:** 2
