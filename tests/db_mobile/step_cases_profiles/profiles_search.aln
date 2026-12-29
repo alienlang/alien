@@ -24,6 +24,30 @@
            (fx= (fx/list-int (cdr en) 0) (fx/list-int (cdr m1) 1)) (fx= (fx/list-sublen (cdr en) 2) 1)
            (fx= (fx/list-sublen (cdr q) 2) 2))))
 
+  ;; Reopening an older segment at the same index-gen must invalidate the query cache so the stale answer is not reused.
+  (def- reopen-cache-invalid-ok ((st sstep/SearchState) (seg-a pr/Mv)) -> bool
+    (let* ((ax (sc/mv-as-list seg-a))
+           (reop-req (lambda ((gen i64) (xs (vec pr/Mv))) -> wire/Request
+                       (wire/request (pr/OP-MAINTAIN)
+                         (pr/MvList (vec (pr/MvInt 14) (pr/MvInt 1) (pr/MvInt gen)
+                                         (vec-ref xs 1) (vec-ref xs 2))))))
+           (w (car (fx/s-call st (wire/write-op (wire/note-insert 4 "alpine lake" 70)))))
+           (p (car (fx/s-call w (wire/persisted 2))))
+           (fl (fx/s-call p (wire/maintain (list 11 1))))
+           (mg (fx/s-call (car fl) (wire/request (pr/OP-MAINTAIN) (sc/i64-list-to-mv (list 12 1 100)))))
+           (en-b (fx/s-call (car mg) (wire/maintain (list 13 1))))
+           (bx (sc/mv-as-list (pr/msg-body (cdr en-b)))))
+      (and (wire/ok (cdr en-b)) (not (null ax)) (not (null bx))
+           (let* ((rb (fx/s-call (car en-b) (reop-req 1 bx)))
+                  (q-warm (fx/s-call (car rb) (search "alp" 10 nil)))
+                  (q-b (fx/s-call (car q-warm) (search "alpi" 10 nil)))
+                  (ra (fx/s-call (car q-b) (reop-req 1 ax)))
+                  (q-a (fx/s-call (car ra) (search "alpi" 10 nil))))
+             (and (wire/ok (cdr rb)) (fx/check-count "reopen-b warm" (cdr q-b) 2 2)
+                  (fx/list-bool (cdr q-b) 3)
+                  (wire/ok (cdr ra)) (fx/check-count "reopen-a fresh" (cdr q-a) 2 1)
+                  (not (fx/list-bool (cdr q-a) 3)))))))
+
   ;; Verify step_search: quiescent gate rejects register while write staged, auto-sync on publish, BM25 + cache + ADMF.
   (def test-search-profile () -> bool
     (let* ((s0 (sstep/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES)))
@@ -49,6 +73,7 @@
            (gone (fx/s-call (car q3) (wire/maintain (list 15 1)))))
       (and (fx/chk "idle merge keeps the cache"
                 (and (wire/ok (cdr mg0)) (fx= (fx/list-int (cdr mg0) 0) 0) (wire/ok (cdr q2b)) (fx/list-bool (cdr q2b) 3)))
+           (fx/chk "reopen invalidates stale query cache" (reopen-cache-invalid-ok (car reop) (pr/msg-body (cdr en0))))
            (fx/chk "merge step stores the merged index" (merge-step-ok (car reop) mg-req))
            (fx/check-status "nonq-rej" (cdr r-nonq) (sc/status-from-eng (en/EngInvalidState)))
            (fx/check-int "reg-ok" (cdr r-reg) 0 3) (fx/check-count "q1" (cdr q1) 2 2)

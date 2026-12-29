@@ -4,6 +4,8 @@
   (import result :as res)
   (import db.types :as dbt)
   (import db_mobile.proto :as pr)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.log :as lg)
   (import db_mobile.segment :as sg)
   (import db_mobile.recover :as rc)
   (import db_mobile.engine :as en)
@@ -114,6 +116,21 @@
                             (cons "seg-1-1.adms" admf) (cons "seg-1-2.adms" admd))
                       (enc-man (man-with-segs m (append (sg/manifest-segs m) ents))) (bytes-at 8 ck) (run-code ck))))
 
+  ;; Reopen search-fix after a post-cut delete of row 1: replay-table-search must apply the tombstone so row 1 disappears.
+  (def- search-post-cut-delete-ok ((f Files)) -> bool
+    (let* ((segs (files-segs f))
+           (del-pay (ok-str (cd/admw-encode (list (cd/OpDel 1 1)))))
+           (del-fr (ok-str (lg/adml-frame-encode "CUTSALT2" (lg/ADML-OP-WRITE) 3 del-pay)))
+           (log2 (cat (files-log f) del-fr))
+           (oe (->> (reopen (files-man f) t 2 2 nil (append (map-list car segs) (list "log-2.adml")))
+                    (step (cons (pr/OP-OPEN-DEFS) (mvl (mvl 1 1 (sdef-fields) t 2 t))))
+                    (script (append (seg-ops segs)
+                                    (list (ld "log-2.adml" log2 t) (end-op 3 "MATSALT3") (pub-op 3))))))
+           (q-alpha (step (cons (pr/OP-SEARCH) (mvl 1 "alpha" 10 nil nil)) oe))
+           (ah (sc/mv-as-list (item 2 (run-body q-alpha))))
+           (q-quant (search-count 1 q-alpha)))
+      (and (ok-run-p oe) (ok-run-p q-alpha) (not (null ah)) (fx= (vec-len ah) 0) (ok-run-p q-quant))))
+
   ;; Test 7e-a (C1 + H2): Persisted Search/Full deferred writable open, stats/poll normalization, writes, ckpt.
   (def check-search-full-deferred-7e () -> i64
     (let* ((f (search-fix)) (segs (files-segs f))
@@ -140,7 +157,8 @@
            (fx= (sc/mv-as-bool-tag (item 4 st-core)) 0)
            (ok-run-p poll) (fx= (sc/mv-as-bool-tag (item 2 (run-body poll))) 0))
         (4 (ok-run-p sq1)) (5 (ok-run-p mat)) (6 (ok-run-p sq2))
-        (7 (ok-run-p ck2) (fx= (en/engine-manifest-gen (eng-of ck2)) 4)))))
+        (7 (ok-run-p ck2) (fx= (en/engine-manifest-gen (eng-of ck2)) 4))
+        (8 (search-post-cut-delete-ok f)))))
 
   ;; True iff the sync replica of r accepts a local upsert of row pk at time ts.
   (def- replica-writable-p ((pk i64) (txt str) (ts i64) (r Run)) -> bool
