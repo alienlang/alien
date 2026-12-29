@@ -4063,20 +4063,20 @@
         (list prlimit "--nproc=1:1" bin "--gc-size" "65536" "--call" "main-capped")
         (list (cons "ALIEN_POOL_MAX_WORKERS" "8")) "\"PARQUET_CAPPED_OK\"" tally))))
 
-;; Runs the pyarrow oracle at -O2: PASS on PARQUET_ORACLE_OK; without Python or pyarrow only its [SKIP] lines are
-;; printed and nothing is counted; anything else is a FAIL.
+;; Runs the pyarrow oracle once at -O2: PASS on PARQUET_ORACLE_OK; without Python or pyarrow only its [SKIP] lines
+;; are printed and nothing is counted; anything else is a FAIL.
 (def run-parquet-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/stdlib/formats/parquet/parquet_oracle_test.aln" "--run" "main"))
          (res (sh/exec-in-dir repo-dir nil argv ""))
-         (out (cat (at res 1) (at res 2))))
-    (if (and (fx= (at res 0) 0) (s/contains out "PARQUET_ORACLE_SKIP"))
+         (out (cat (at res 1) (at res 2)))
+         (desc "parquet_oracle pyarrow differential corpus and writer files -O2"))
+    (if (and (fx= (at res 0) 0) (s/contains out "PARQUET_ORACLE_SKIP") (not (s/contains out "PARQUET_ORACLE_OK")))
       (progn (print-skips (skip-lines out)) tally)
-      (run-marker-check repo-dir "parquet_oracle pyarrow differential corpus and writer files -O2" argv nil
-        "PARQUET_ORACLE_OK" tally))))
+      (check-exec-result desc res "PARQUET_ORACLE_OK" nil tally))))
 
 ;; Runs the remaining (mode . env) pypdf/fpdf2 oracle entries, threading the row's shared-binary cache: PASS
 ;; on PDF_ORACLE_OK; without Python or its packages only the [SKIP] lines are printed and nothing is counted;
-;; anything else is a FAIL. As before, an entry that isn't skipped runs twice, once to probe and once to count.
+;; anything else is a FAIL. Each entry runs exactly once.
 (def- run-pdf-oracle-in ((repo-dir str) (alien str) entries tmp cache (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (if (null entries)
     tally
@@ -4088,10 +4088,9 @@
            (out (cat (at res 1) (at res 2))))
       (if (and (fx= (at res 0) 0) (s/contains out "PDF_ORACLE_SKIP"))
         (progn (print-skips (skip-lines out)) (run-pdf-oracle-in repo-dir alien (cdr entries) tmp (cdr ex) tally))
-        (let ((ex2 (mode-exec repo-dir alien file (list "--strict-types") tmp mode "main" nil env (cdr ex))))
-          (run-pdf-oracle-in repo-dir alien (cdr entries) tmp (cdr ex2)
-            (check-exec-result (cat "pdf_oracle pypdf/fpdf2 both directions " (mode-label mode)) (car ex2)
-                               "PDF_ORACLE_OK" nil tally)))))))
+        (run-pdf-oracle-in repo-dir alien (cdr entries) tmp (cdr ex)
+          (check-exec-result (cat "pdf_oracle pypdf/fpdf2 both directions " (mode-label mode)) res
+                             "PDF_ORACLE_OK" nil tally))))))
 
 ;; Runs the pypdf/fpdf2 oracle at -O1, -O2 (PDF_ORACLE_KEEP=keep keeps its corpus) and -O2 GC64K, with the
 ;; -O2 binary shared by the plain and GC64K runs.
@@ -5968,10 +5967,10 @@
   (with-mode-dir modes (list "--strict-types") nil
     (lambda (tmp) (run-git-oracle-modes-in repo-dir alien modes tmp nil tally))))
 
-;; Probe a host-tool oracle once at -O2 and, unless it reports skip-marker, count it at -O2, -O1, -O1 GC64K
-;; and -O2 GC64K in that order. The probe and every counted run share one binary per optimization level, so
-;; the oracle program still runs exactly as often as it did when each run compiled it again. Returns the new
-;; tally, or nil when the probe skipped and the caller shouldn't run its AArch64 leg either.
+;; Run a host-tool oracle once at -O2 and, unless it reports skip-marker, count it at -O2, -O1, -O1 GC64K
+;; and -O2 GC64K in that order. The first run and every counted run share one binary per optimization level,
+;; so the oracle program runs exactly once per mode. Returns the new tally, or nil when the first run skipped
+;; and the caller should not run its AArch64 leg either.
 (def- run-probed-oracle-modes (repo-dir alien file extra label skip-marker marker tally) (!io !fs-ro !exec !try)
   (with-mode-dir (list 'o2 'o1 'o1gc 'o2gc) extra nil
     (lambda (tmp)
@@ -5980,7 +5979,8 @@
              (out (cat (at res 1) (at res 2))))
         (if (and (fx= (at res 0) 0) (s/contains out skip-marker))
           (progn (print-skips (skip-lines out)) nil)
-          (run-modes-call-in repo-dir alien label file extra "main" nil marker (list 'o2 'o1 'o1gc 'o2gc) tmp (cdr ex) tally))))))
+          (let ((t1 (check-exec-result (cat label " -O2") res marker nil tally)))
+            (run-modes-call-in repo-dir alien label file extra "main" nil marker (list 'o1 'o1gc 'o2gc) tmp (cdr ex) t1)))))))
 
 ;; Runs the pyarrow oracle: probes once at -O2 (without Python or pyarrow only its [SKIP] lines are printed and
 ;; nothing is counted), then every other mode and AArch64 -O2 under qemu-aarch64 ([SKIP] without it).
@@ -5998,15 +5998,16 @@
               (run-marker-check repo-dir "arrow_ipc_oracle pyarrow differential aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil "ARROW_ORACLE_OK" t3)
               t3)))))))
 
-;; Runs the live NumPy differential oracle for num.fft and num.linalg at -O2 ([SKIP] uncounted if numpy is absent).
+;; Runs the live NumPy differential oracle once for num.fft and num.linalg at -O2 ([SKIP] uncounted if numpy
+;; is absent).
 (def run-linalg-fft-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/stdlib/math/linalg_fft_oracle_test.aln" "--run" "main"))
          (res (sh/exec-in-dir repo-dir nil argv ""))
-         (out (cat (at res 1) (at res 2))))
-    (if (and (fx= (at res 0) 0) (s/contains out "LINALG_FFT_ORACLE_SKIP"))
+         (out (cat (at res 1) (at res 2)))
+         (desc "linalg_fft_oracle live NumPy FFT + dense linalg differential -O2"))
+    (if (and (fx= (at res 0) 0) (s/contains out "LINALG_FFT_ORACLE_SKIP") (not (s/contains out "LINALG_FFT_ORACLE_OK")))
       (progn (print-skips (skip-lines out)) tally)
-      (run-marker-check repo-dir "linalg_fft_oracle live NumPy FFT + dense linalg differential -O2"
-        argv nil "LINALG_FFT_ORACLE_OK" tally))))
+      (check-exec-result desc res "LINALG_FFT_ORACLE_OK" nil tally))))
 
 ;; Runs a compiled pure oracle under a deadline and checks the whole stdout transcript.
 (def- transcript-hash ((repo-dir str) (argv (list str))) -> str !exec
@@ -6129,18 +6130,25 @@
            (cons (car tally) (fx+ (cdr tally) 1))))))))
 
 ;; Builds file strict -O2 as tmp-dir/bin-name and requires marker from its call-fn entry pinned to CPU 0 and to CPUs
-;; 0-7 with taskset (build-desc, desc1 and desc8 name the checks), or prints skip without taskset or CPUs 0-7.
+;; 0-7 with taskset (build-desc, desc1 and desc8 name the checks), or prints skip without taskset or CPUs 0-7. The
+;; graph_comm caller reuses the community-oracle build of the same file and flags in tmp-dir when present, so the
+;; suite pays for one -O2 compile instead of two; otherwise it builds as before.
 (def- run-core-parity ((repo-dir str) (alien str) (tmp-dir str) (bin-name str) (file str) (call-fn str) (marker str)
                        (skip str) (build-desc str) (desc1 str) (desc8 str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((ts (sh/which "taskset")) (bin (sh/path-join tmp-dir bin-name))
+         (reuse (sh/path-join tmp-dir "graph-analytics-quality"))
+         (stamp (cat reuse ".ok"))
          (eight (and (not (null ts)) (fx= (at (sh/exec-in-dir repo-dir nil (list ts "-c" "0-7" "true") "") 0) 0))))
     (if (not eight)
       (progn (print skip) tally)
-      (->> tally
-        (run-marker-check repo-dir build-desc
-          (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin) nil nil)
-        (run-marker-check repo-dir desc1 (list ts "-c" "0" bin "--call" call-fn) nil marker)
-        (run-marker-check repo-dir desc8 (list ts "-c" "0-7" bin "--call" call-fn) nil marker)))))
+      (let ((t1 (if (and (equal file "tests/stdlib/data/graph_comm_test.aln") (sh/file-p reuse) (sh/file-p stamp)
+                       (sh/cp-file reuse bin))
+                  (check-exec-result build-desc (vec 0 "" "") nil nil tally)
+                  (run-marker-check repo-dir build-desc
+                    (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin) nil nil tally))))
+        (->> t1
+          (run-marker-check repo-dir desc1 (list ts "-c" "0" bin "--call" call-fn) nil marker)
+          (run-marker-check repo-dir desc8 (list ts "-c" "0-7" bin "--call" call-fn) nil marker))))))
 
 ;; Runs the pure-Alien exact rational and high-precision decimal numerical reference oracle for stats.core.
 (def run-stats-oracle (repo-dir alien tmp-dir tally) (!io !fs !exec)
@@ -6186,8 +6194,8 @@
     (run-bin-trap-list repo-dir bin name cases t1)))
 
 ;; Runs the remaining native modes of a host-tool differential oracle, threading the row's shared-binary
-;; cache and passing its [SKIP] lines through uncounted when the output carries skip-marker. An entry that
-;; isn't skipped still runs twice, once to probe and once to count.
+;; cache and passing its [SKIP] lines through uncounted when the output carries skip-marker. Each mode runs
+;; exactly once.
 (def- run-skippable-oracle-in ((repo-dir str) (alien str) (file str) (desc str) (skip-marker str) (marker str)
                                modes tmp cache (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (if (null modes)
@@ -6199,9 +6207,8 @@
       (if (and (fx= (at res 0) 0) (s/contains out skip-marker))
         (progn (print-skips (skip-lines out))
                (run-skippable-oracle-in repo-dir alien file desc skip-marker marker (cdr modes) tmp (cdr ex) tally))
-        (let ((ex2 (mode-exec repo-dir alien file nil tmp mode "main" nil nil (cdr ex))))
-          (run-skippable-oracle-in repo-dir alien file desc skip-marker marker (cdr modes) tmp (cdr ex2)
-            (check-exec-result (cat desc " " (mode-label mode)) (car ex2) marker nil tally)))))))
+        (run-skippable-oracle-in repo-dir alien file desc skip-marker marker (cdr modes) tmp (cdr ex)
+          (check-exec-result (cat desc " " (mode-label mode)) res marker nil tally))))))
 
 ;; Runs a host-tool differential oracle's main in each of modes and then on AArch64 -O2 under qemu-aarch64,
 ;; sharing one native binary per optimization level; name labels the AArch64 binary and checks.
@@ -6221,7 +6228,7 @@
                  (out (cat (at res 1) (at res 2))))
             (if (and (fx= (at res 0) 0) (s/contains out skip-marker))
               (progn (print-skips (skip-lines out)) t1)
-              (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil marker t1))))))))
+              (check-exec-result (cat name " aarch64 -O2 (qemu-aarch64)") res marker nil t1))))))))
 
 ;; Generates the audio oracle corpus once with the reference tools, then checks it in every mode; [SKIP] lines pass through.
 (def run-audio-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -6307,7 +6314,7 @@
     (run-ttf-checked-real-font repo-dir alien tmp-dir)))
 
 ;; Runs the remaining (mode . entry) gif_oracle entries, threading the row's shared-binary cache and passing
-;; [SKIP] through uncounted when go is absent. An entry that isn't skipped still runs twice.
+;; [SKIP] through uncounted when go is absent. Each entry runs exactly once.
 (def- run-gif-oracle-in ((repo-dir str) (alien str) entries tmp cache (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (if (null entries)
     tally
@@ -6319,14 +6326,13 @@
            (out (cat (at res 1) (at res 2))))
       (if (and (fx= (at res 0) 0) (s/contains out "GIF_ORACLE_SKIP"))
         (progn (print-skips (skip-lines out)) (run-gif-oracle-in repo-dir alien (cdr entries) tmp (cdr ex) tally))
-        (let ((ex2 (mode-exec repo-dir alien file nil tmp mode entry nil nil (cdr ex))))
-          (run-gif-oracle-in repo-dir alien (cdr entries) tmp (cdr ex2)
-            (check-exec-result (cat "gif_oracle live Go image/gif (" entry ") " (mode-label mode)) (car ex2)
-                               "GIF_ORACLE_OK" nil tally)))))))
+        (run-gif-oracle-in repo-dir alien (cdr entries) tmp (cdr ex)
+          (check-exec-result (cat "gif_oracle live Go image/gif (" entry ") " (mode-label mode)) res
+                             "GIF_ORACLE_OK" nil tally))))))
 
 ;; Runs tests/stdlib/media/gif_oracle_test.aln as main at -O2 and main-fast at -O1 and -O2 GC64K. Each entry
-;; builds through the CLI once, since the xa-cli-main guard depends on the name being run, and its probe and
-;; counted runs share that binary.
+;; builds through the CLI once, since the xa-cli-main guard depends on the name being run, and its counted run
+;; uses that binary.
 (def- run-gif-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
   (with-mode-dir (list 'o2 'o1 'o2gc) nil nil
     (lambda (tmp)
@@ -6348,8 +6354,7 @@
                  (out (cat (at res 1) (at res 2))))
             (if (and (fx= (at res 0) 0) (s/contains out "GIF_ORACLE_SKIP"))
               (progn (print-skips (skip-lines out)) t1)
-              (run-marker-check repo-dir "gif_oracle aarch64 -O2 (qemu-aarch64)"
-                (list qemu bin "--call" "main-fast") nil "GIF_ORACLE_OK" t1))))))))
+              (check-exec-result "gif_oracle aarch64 -O2 (qemu-aarch64)" res "GIF_ORACLE_OK" nil t1))))))))
 
 ;; Reads ALLOC_BYTES of one tests/stdlib/media/gif_webp_test.aln allocation case run alone under --gc-stats, or -1 unless the case
 ;; exits 0 with its marker.
@@ -6633,14 +6638,15 @@
     (cat "dsp_a64_" fn) (cat file " build aarch64 -O2") (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" caps) file
     (cat file " " fn " aarch64 -O2 (qemu-aarch64)") fn marker tally))
 
-;; Runs the live scipy.signal oracle at -O2, passing its [SKIP] through uncounted when scipy is unavailable.
+;; Runs the live scipy.signal oracle once at -O2, passing its [SKIP] through uncounted when scipy is unavailable.
 (def- run-dsp-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/stdlib/media/dsp_oracle_test.aln" "--run" "main"))
          (res (sh/exec-in-dir repo-dir nil argv ""))
-         (out (cat (at res 1) (at res 2))))
-    (if (and (fx= (at res 0) 0) (s/contains out "DSP_ORACLE_SKIP"))
+         (out (cat (at res 1) (at res 2)))
+         (desc "dsp_oracle live scipy.signal/numpy differential -O2"))
+    (if (and (fx= (at res 0) 0) (s/contains out "DSP_ORACLE_SKIP") (not (s/contains out "DSP_ORACLE_OK")))
       (progn (print-skips (skip-lines out)) tally)
-      (run-marker-check repo-dir "dsp_oracle live scipy.signal/numpy differential -O2" argv nil "DSP_ORACLE_OK" tally))))
+      (check-exec-result desc res "DSP_ORACLE_OK" nil tally))))
 
 ;; The bench/html5 C baseline built with -fsanitize=address,undefined and run on all three workloads (parse, 200
 ;; queries, sanitize) over a freshly generated fixture with leak detection on; [SKIP] when no compiler links a
@@ -6765,13 +6771,24 @@
                        "process.exit(rc);")))
           (run-marker-check repo-dir label (list bun "-e" js wout) nil marker tally))))))
 
-;; Runs the planted community oracle even on hosts without CPU affinity tools.
-(def- run-graph-analytics-quality ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let ((bin (sh/path-join tmp-dir "graph-analytics-quality")))
-    (->> tally
-      (run-marker-check repo-dir "graph analytics community oracle build"
-        (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/data/graph_comm_test.aln" "--bin" bin) nil nil)
-      (run-marker-check repo-dir "graph analytics planted and Karate community oracles" (list bin "--call" "main-quality") nil "GRAPH_QUALITY_OK"))))
+;; Runs the planted community oracle even on hosts without CPU affinity tools. The build goes to a temp path and
+;; is published as the final binary with a stamp only when the compiler exited 0 and left a binary, so a
+;; partial or failed build never reaches run-core-parity.
+(def- run-graph-analytics-quality ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "graph-analytics-quality"))
+         (tmpb (cat bin "-tmp"))
+         (stamp (cat bin ".ok"))
+         (_pre (sh/exec-cmd (list "rm" "-f" tmpb bin stamp) ""))
+         (res (sh/exec-in-dir repo-dir nil
+                (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+                      "tests/stdlib/data/graph_comm_test.aln" "--bin" tmpb) ""))
+         (built (and (fx= (at res 0) 0) (sh/file-p tmpb)))
+         (_ (if built (if (sh/cp-file tmpb bin) (write-file stamp "ok\n")
+                       (progn (sh/exec-cmd (list "rm" "-f" bin stamp) "") nil)) nil))
+         (_rc (if built nil (sh/exec-cmd (list "rm" "-f" tmpb bin stamp) "")))
+         (_rd (if built (sh/exec-cmd (list "rm" "-f" tmpb) "") nil)))
+    (run-marker-check repo-dir "graph analytics planted and Karate community oracles" (list bin "--call" "main-quality")
+      nil "GRAPH_QUALITY_OK" (check-exec-result "graph analytics community oracle build" res nil nil tally))))
 
 ;; Runs check-par-digest under ALIEN_POOL_MAX_WORKERS=1,4,8,16 and requires exact bit-identical SHA-256 across all 4 pools.
 (def- run-graph-par-workers-parity ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
