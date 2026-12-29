@@ -240,7 +240,8 @@
 ;;;         bomb gates and the pyarrow differential oracle in every mode and on AArch64 ([SKIP] without python3 +
 ;;;         pyarrow; Python from ALIEN_PYTHON_BIN or PATH).
 ;;;   fft      num.fft zero-caps strict compile, pure FFT/IFFT/RFFT/Bluestein/2D-FFT/Convolve/Windows/STFT suite (-O1/-O2/GC64K, AArch64 under qemu), and live NumPy differential oracle ([SKIP] without numpy).
-;;;   linalg   num.linalg and num.linalg_decomp zero-caps strict compiles, and pure GEMM/LU/Cholesky/QR/Sym-Eig/SVD suite (-O1/-O2/GC64K, AArch64 under qemu).
+;;;   linalg   num.linalg and num.linalg_decomp zero-caps strict compiles, and pure GEMM/LU/Cholesky/QR/Sym-Eig/SVD suite (-O1/-O2/GC64K, AArch64 under qemu),
+;;;            plus SVD stack depth in compact Wasm32 without tail calls.
 ;;;   autodiff Strict forward, hyper-dual and reverse derivative oracles, LM convergence and SHA-256 parity, plus 54,000 edge cases at -O2/GC64K.
 ;;;   ann      ann.ann, ann.ann_hnsw, ann.ann_pq zero-caps strict compiles, exact/HNSW/PQ/IVF-PQ recall oracles, SHA-256 parity across -O1/-O2/GC64K/AArch64, 60,000 hostile/wide-int fuzz trials at -O2/GC64K, R74 regressions (f64-sound exact L2 certificate vs brute force, PQ centroid range, f64-sound PQ/IVF-PQ nearest-centroid certificates for far points, exact AHN1 slab round trip, stamped duplicate-edge checks; all modes + AArch64) and the full-degree AHN1 decode timing guard (tests/stdlib/data/ann_dos_time.aln, -O1/-O2).
 ;;;   stats    stats / num.optim strict pure suites (R83 tail/scale and R85 beta-ppf/t-test scale regressions included), the Wave-T22 ported-library suite, AArch64 -O2, and the pure-Alien exact rational and high-precision decimal numerical reference oracle (tests/data/stats_exact_reference.aln).
@@ -8134,7 +8135,8 @@
         (alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/num/linalg_decomp.aln" "--bin" (tmp "linalg_decomp_core")) nil
         nil)
       (ra run-modes "linalg --strict-types --caps none" "tests/stdlib/math/linalg_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-pure-a64 "linalg" "tests/stdlib/math/linalg_test.aln")))
+      (rat run-pure-a64 "linalg" "tests/stdlib/math/linalg_test.aln")
+      (rat run-wasm32-compact-exact-line "linalg_wasm" "tests/stdlib/math/linalg_wasm_test.aln" ("--strict-types" "--caps" "io") "LINALG_WASM_OK")))
     ;; Strict module builds, exact transcript parity, and a bounded edge corpus in both -O2 modes.
     (sec "autodiff" '((rat run-pdf-compiles ("num.autodiff_rules" "num.autodiff" "num.autodiff_rev" "num.autodiff_vec" "num.nlsq_linear" "num.nlsq"))
       (ra run-modes "autodiff analytic and solver oracles" "tests/stdlib/math/autodiff_test.aln" strict "ALL_TESTS_PASSED" all)

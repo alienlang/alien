@@ -352,8 +352,7 @@
   (if (fx>= i (f64-vec-len s)) acc (count-above s tol (fx+ i 1) (if (f64> (f64-vec-ref s i) tol) (fx+ acc 1) acc))))
 
 ;; Checks mat-rank, mat-rank-tol and mat-cond of a against the full svd's singular values bit for bit (exact under
-;; the power-of-two prescaling for normal-range data); mat-rank and mat-cond take the singular-values-only SVD path,
-;; while mat-rank-tol itself calls the full svd.
+;; the power-of-two prescaling for normal-range data); all three take the singular-values-only SVD path.
 (def- rank-cond-matches-svd ((a la/Matrix) (label str)) -> bool
   (let* ((s (la/svdresult-s (ok-svd (la/svd a) label)))
          (k (f64-vec-len s))
@@ -1500,6 +1499,228 @@
       (check-solve-columns a (la/matrix-data eye) (la/matrix-data (ok-m (la/mat-inv a) "mat-inv")) 0 n n)
       (test-solve-columns (cdr shapes)))))
 
+;; Compares exact bits of two buffers from lane i on, including the sign of zero.
+(def- same-bits? ((a f64-vec) (b f64-vec) (i i64)) -> bool
+  (if (fx>= i (f64-vec-len a)) (fx= (f64-vec-len a) (f64-vec-len b))
+    (and (u64= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i))) (same-bits? a b (fx+ i 1)))))
+
+;; Product of rows t of columns j and i of u with the factor of column i negated.
+(def- ref-chol-term ((u &f64-vec) (i i64) (j i64) (n i64) (t0 i64)) -> f64
+  (f64* (f64-vec-ref u (fx+ (fx* t0 n) j)) (f64- 0.0 (f64-vec-ref u (fx+ (fx* t0 n) i)))))
+
+;; Subtracts the finished rows t < i from entry (i, j) of the upper Cholesky factor u in the documented rounding order:
+;; whole blocks of 8 as two chains of 4, then the rows of its own block one by one. A zero factor keeps a -0.0 entry only
+;; where the kernel skips it (panel rows) or multiplies by the plain factor (full diagonal blocks).
+(def- ref-chol-sum ((u &f64-vec) (i i64) (j i64) (n i64) (t0 i64) (v f64)) -> f64
+  (let ((ib (fxand i -8)))
+    (cond
+      ((fx>= t0 i) v)
+      ((fx< t0 ib)
+       (let ((c0 (f64+ (f64+ v (ref-chol-term u i j n t0)) (ref-chol-term u i j n (fx+ t0 1))))
+             (c1 (f64+ (ref-chol-term u i j n (fx+ t0 4)) (ref-chol-term u i j n (fx+ t0 5)))))
+         (ref-chol-sum u i j n (fx+ t0 8)
+           (f64+ (f64+ (f64+ c0 (ref-chol-term u i j n (fx+ t0 2))) (ref-chol-term u i j n (fx+ t0 3)))
+                 (f64+ (f64+ c1 (ref-chol-term u i j n (fx+ t0 6))) (ref-chol-term u i j n (fx+ t0 7)))))))
+      (t
+       (let* ((x (f64-vec-ref u (fx+ (fx* t0 n) j))) (c (f64-vec-ref u (fx+ (fx* t0 n) i))) (add (f64+ v (ref-chol-term u i j n t0))))
+         (ref-chol-sum u i j n (fx+ t0 1)
+           (cond
+             ((and (fx< j (fx+ ib 8)) (fx<= (fx+ ib 8) n)) (f64- v (f64* c x)))
+             ((and (fx>= j (fx+ ib 8)) (f64= c 0.0) (or (fx< (fx- i ib) 4) (fx>= (fx- t0 ib) 4))) v)
+             (t add))))))))
+
+;; Fills the upper factor u row by row, one entry at a time.
+(def- ref-chol ((a f64-vec) (u !f64-vec) (i i64) (j i64) (n i64)) -> f64-vec
+  (cond
+    ((fx>= i n) u)
+    ((fx>= j n) (ref-chol a u (fx+ i 1) (fx+ i 1) n))
+    (t
+     (let* ((v (ref-chol-sum u i j n 0 (f64-vec-ref a (fx+ (fx* i n) j))))
+            (x (if (fx= i j) (f64sqrt v) (f64* v (f64/ 1.0 (f64-vec-ref u (fx+ (fx* i n) i)))))))
+       (ref-chol a (f64-vec-set u (fx+ (fx* i n) j) x) i (fx+ j 1) n)))))
+
+;; Symmetric diagonally dominant matrix whose other entries are 1, -1, 0.5, 0.0 or -0.0.
+(def- signed-zero-spd ((d !f64-vec) (i i64) (n i64) (seed i64)) -> la/Matrix
+  (if (fx>= i (fx* n n)) (ok-m (la/mat-new n n d) "signed-zero SPD")
+    (let* ((r (fx/ i n)) (c (fxmod i n)) (lo (if (fx< r c) r c)) (hi (fx- (fx+ r c) lo))
+           (k (fxmod (fx+ seed (fx+ (fx* lo 37) (fx* hi (fx+ hi 11)))) 7)))
+      (signed-zero-spd
+        (f64-vec-set d i (cond ((fx= r c) (f64 (fx+ n 2))) ((fx= k 0) 1.0) ((fx= k 1) -1.0) ((fx= k 2) 0.5) ((fx< k 5) -0.0) (t 0.0)))
+        (fx+ i 1) n seed))))
+
+;; Requires chol of a to carry the exact bits of the reference.
+(def- check-chol-bits ((a la/Matrix) (n i64)) -> bool
+  (assert-true (same-bits? (la/matrix-data (ok-m (la/mat-transpose (ok-m (la/chol a) "chol bits")) "chol bits transpose"))
+                 (ref-chol (la/matrix-data a) (f64-vec-make (fx* n n) 0.0) 0 0 n) 0)
+    (cat "chol bits n=" (str n))))
+
+;; Runs check-chol-bits for every order n up to lim on 7 signed-zero patterns and on dense input. This pins the final block of
+;; 1..7 rows, orders under 8 that have no slab and the panel write-back. A zero last pivot and a factor entry that overflows, and
+;; turns the pivot into a NaN for n > 2, are rejected in either kind of block.
+(def- test-chol-bits ((n i64) (lim i64) (seed i64)) -> bool
+  (cond
+    ((fx> n lim) t)
+    ((fx< seed 7)
+     (check-chol-bits (signed-zero-spd (f64-vec-make (fx* n n) 0.0) 0 n seed) n)
+     (test-chol-bits n lim (fx+ seed 1)))
+    (t
+     (let* ((eye (f64-vec-scale (la/matrix-data (ok-m (la/mat-eye n) "eye")) 1.0)) (e2 (fx* n n)) (r (if (fx< n 3) 0 (fx- n 3))))
+       (check-chol-bits (make-spd n (fx+ n 7300)) n)
+       (assert-err (la/chol (ok-m (la/mat-new n n (f64-vec-set eye (fx- (fx* n n) 1) 0.0)) "singular")) (cat "chol zero pivot n=" (str n)))
+       (if (fx> n 1)
+         (assert-err (la/chol (ok-m (la/mat-new n n
+                       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set eye (fx* r (fx+ n 1)) 1.0e-300) (fx- (fx* (fx+ r 1) n) 1) 1.0e200)
+                                      (fx+ (fx- e2 n) r) 1.0e200) (fx- e2 1) 1.0e300)) "overflow")) (cat "chol overflow n=" (str n))) t)
+       (test-chol-bits (fx+ n 1) lim 0)))))
+
+;; Checks thin QR of every shape m x n from the two lists: orthonormal Q, exactly zero lower triangle of R, and Q*R = A.
+;; The sizes straddle the 8-row and 12-row tiles and the 32-column panel, on both sides of the single-panel path.
+(def- test-qr-shapes ((ms (list i64)) (ns (list i64)) (all-ns (list i64))) -> bool
+  (cond
+    ((null ms) t)
+    ((null ns) (test-qr-shapes (cdr ms) all-ns all-ns))
+    (t
+     (let* ((m (car ms)) (n (car ns)) (k (if (fx< m n) m n)) (a (gen-mat m n (fx+ (fx* m 97) n))) (f (ok-qr (la/qr a) "qr shapes"))
+            (q (la/qrfactor-q f)) (rd (la/matrix-data (la/qrfactor-r f))) (eye (ok-m (la/mat-eye k) "eye"))
+            (qtq (ok-m (la/mat-mul (ok-m (la/mat-transpose q) "Qt") q) "QtQ")) (label (cat (str m) "x" (str n))))
+       (assert-true (f64< (rel-fro-err (ok-m (la/mat-mul q (la/qrfactor-r f)) "QR") a a) 1.0e-14) (cat "qr shapes A " label))
+       (assert-true (f64< (rel-fro-err qtq eye eye) 1.0e-14) (cat "qr shapes QtQ " label))
+       (assert-true (lower-zero? rd 0 k n) (cat "qr shapes R " label))
+       (test-qr-shapes ms (cdr ns) all-ns)))))
+
+;; True when every lane of the k x n buffer d below the diagonal is 0.0.
+(def- lower-zero? ((d f64-vec) (i i64) (k i64) (n i64)) -> bool
+  (or (fx>= i (fx* k n))
+      (and (or (fx<= (fx/ i n) (fxmod i n)) (f64= (f64-vec-ref d i) 0.0)) (lower-zero? d (fx+ i 1) k n))))
+
+;; c*a + k*b with the second product fused, lane by lane into a fresh vector.
+(def- ref-rot ((a f64-vec) (b f64-vec) (d !f64-vec) (i i64) (c f64) (k f64)) -> f64-vec
+  (if (fx>= i (f64-vec-len a)) d
+    (ref-rot a b (f64-vec-set d i (f64-fma k (f64-vec-ref b i) (f64* c (f64-vec-ref a i)))) (fx+ i 1) c k)))
+
+;; Textbook cyclic one-sided Jacobi on column vectors w and v without cached norms or in-place updates. A sweep ends at
+;; p = n - 1, and the first sweep without a rotation ends the iteration.
+(def- ref-jacobi ((w (vec f64-vec)) (v (vec f64-vec)) (p i64) (q i64) (n i64) (rot bool)) -> (pair (vec f64-vec) (vec f64-vec))
+  (cond
+    ((fx>= p (fx- n 1)) (if rot (ref-jacobi w v 0 1 n nil) (cons w v)))
+    ((fx>= q n) (ref-jacobi w v (fx+ p 1) (fx+ p 2) n rot))
+    (t
+     (let* ((wp (vec-ref w p)) (wq (vec-ref w q)) (app (f64-vec-dot wp wp)) (aqq (f64-vec-dot wq wq)) (apq (f64-vec-dot wp wq)))
+       (if (not (f64> (rm/f64-abs apq) (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))
+         (ref-jacobi w v p (fx+ q 1) n rot)
+         (let* ((tau (f64/ (f64- aqq app) (f64* 2.0 apq))) (h (lc/f64-hypot 1.0 tau))
+                (tn (if (f64< tau 0.0) (f64/ -1.0 (f64- h tau)) (f64/ 1.0 (f64+ tau h))))
+                (c (f64/ 1.0 (lc/f64-hypot 1.0 tn))) (s (f64* c tn)) (ns (f64- 0.0 s)) (vp (vec-ref v p)) (vq (vec-ref v q))
+                (turn (lambda ((a f64-vec) (b f64-vec) (k f64)) -> f64-vec (ref-rot a b (f64-vec-make (f64-vec-len a) 0.0) 0 c k))))
+           (ref-jacobi (vec-set (vec-set w p (turn wp wq ns)) q (turn wq wp s))
+             (vec-set (vec-set v p (turn vp vq ns)) q (turn vq vp s)) p (fx+ q 1) n t)))))))
+
+;; Finds the column of w with the largest norm in [j, n), first one on a tie.
+(def- ref-max-col ((w (vec f64-vec)) (j i64) (n i64) (best i64)) -> i64
+  (if (fx>= j n) best
+    (ref-max-col w (fx+ j 1) n (if (f64> (vec-norm2 (vec-ref w j)) (vec-norm2 (vec-ref w best))) j best))))
+
+;; Compares singular triplet i of sv with the i-th largest column of w and its v, exact to the bit, for i in [i, n).
+(def- ref-svd-same? ((sv la/SvdResult) (w (vec f64-vec)) (v (vec f64-vec)) (i i64) (n i64)) -> bool
+  (or (fx>= i n)
+      (let* ((k (ref-max-col w (fx+ i 1) n i)) (wk (vec-ref w k)) (vk (vec-ref v k)) (sk (vec-norm2 wk)) (m (f64-vec-len wk)))
+        (and (u64= (f64->bits sk) (f64->bits (f64-vec-ref (la/svdresult-s sv) i)))
+             (same-bits? vk (vec-sub (la/matrix-data (la/svdresult-vt sv)) (fx* i n) (fx* (fx+ i 1) n)) 0)
+             (same-bits? (f64-vec-scale wk (f64/ 1.0 sk)) (column-of (la/matrix-data (la/svdresult-u sv)) i n (f64-vec-make m 0.0) 0 m) 0)
+             (ref-svd-same? sv (vec-set (vec-set w k (vec-ref w i)) i wk) (vec-set (vec-set v k (vec-ref v i)) i vk) (fx+ i 1) n)))))
+
+;; Requires svd of m x n input (n <= m <= 2n, so no QR step) to carry the exact bits of the reference, and mat-cond and
+;; mat-rank-tol to agree with it: a tolerance equal to a singular value excludes exactly that value and the smaller ones.
+(def- check-svd-bits ((a la/Matrix)) -> bool
+  (let* ((n (la/matrix-cols a)) (label (cat (str (la/matrix-rows a)) "x" (str n)))
+         (sv (ok-svd (la/svd a) "svd bits")) (s (la/svdresult-s sv)) (mid (fx/ n 2)) (eye (ok-m (la/mat-eye n) "eye"))
+         (wv (ref-jacobi (lc/mat-to-cols a) (lc/mat-to-cols eye) 0 1 n nil)))
+    (assert-true (ref-svd-same? sv (car wv) (cdr wv) 0 n) (cat "svd bits " label))
+    (assert-true (f64= (ok-f (la/mat-cond a) "cond") (f64/ (f64-vec-ref s 0) (f64-vec-ref s (fx- n 1)))) (cat "cond bits " label))
+    (assert-true (fx= (ok-i (la/mat-rank-tol a (f64-vec-ref s mid)) "rank-tol") mid) (cat "rank-tol at a singular value " label))))
+
+;; Runs check-svd-bits on random matrices of the given shapes.
+(def- test-svd-bits ((shapes (list (list i64)))) -> bool
+  (if (null shapes) t
+    (let ((m (car (car shapes))) (n (nth 1 (car shapes))))
+      (check-svd-bits (gen-mat m n (fx+ (fx* m 53) n)))
+      (test-svd-bits (cdr shapes)))))
+
+;; Diagonal 33, 34, .. of order n with ones beside the diagonal in the 2 x 2 blocks that start at rows p, p + step, .. < end.
+(def- few-pairs ((n i64) (p i64) (end i64) (step i64)) -> la/Matrix
+  (ok-m (la/mat-new n n (few-pairs-fill (f64-vec-make (fx* n n) 0.0) 0 n p end step)) "few pairs"))
+(def- few-pairs-fill ((d !f64-vec) (i i64) (n i64) (p i64) (end i64) (step i64)) -> f64-vec
+  (cond
+    ((fx< i n) (few-pairs-fill (f64-vec-set d (fx* i (fx+ n 1)) (f64 (fx+ 33 i))) (fx+ i 1) n p end step))
+    ((fx>= p end) d)
+    (t (few-pairs-fill (f64-vec-set (f64-vec-set d (fx+ (fx* p n) (fx+ p 1)) 1.0) (fx+ (fx* (fx+ p 1) n) p) 1.0) i n (fx+ p step) end step))))
+
+;; Runs check-svd-bits for every order in ns on matrices where no pair, only the first, only the last or every other pair rotates,
+;; so that a pivot column is stored after its first and only rotation or never copied at all.
+(def- test-svd-few-rotations ((ns (list i64))) -> bool
+  (if (null ns) t
+    (let ((n (car ns)))
+      (check-svd-bits (few-pairs n 0 0 1))
+      (check-svd-bits (few-pairs n 0 1 1))
+      (check-svd-bits (few-pairs n (fx- n 2) (fx- n 1) 1))
+      (check-svd-bits (few-pairs n 0 (fx- n 1) 2))
+      (test-svd-few-rotations (cdr ns)))))
+
+;; Singular values that only overflow when the prescale is undone must fail alike with and without the vectors, and
+;; columns of zeros or of underflowing squares must leave the private pivot column untouched or rotate it correctly.
+(def- test-svd-edges () -> bool
+  (let* ((big (ok-m (la/mat-new 2 2 (f64-vec-make 4 1.5e308)) "big")) (msg "linalg: singular value overflow in svd")
+         (z (ok-m (la/mat-new 4 3 (f64-vec-from-list (list 0.0 3.0 0.0 0.0 0.0 0.0 0.0 4.0 0.0 0.0 0.0 0.0))) "zero columns"))
+         (tiny (ok-m (la/mat-new 2 2 (f64-vec-from-list (list 1.0 1.0e-170 0.0 1.0e-170))) "tiny column"))
+         (st (la/svdresult-s (ok-svd (la/svd tiny) "tiny svd")))
+         ;; The product of columns 0 and 1 underflows although they enclose 45 degrees.
+         (low (ok-m (la/mat-new 3 3 (f64-vec-from-list (list 1.0e-200 1.0e-139 0.0 1.0e-200 0.0 0.0 0.0 0.0 1.0))) "underflowing product"))
+         (sl (la/svdresult-s (ok-svd (la/svd low) "underflowing product svd"))) (sz (ok-svd (la/svd z) "zero-column svd"))
+         (us (ok-m (la/mat-mul (la/svdresult-u sz) (make-diag-loop (la/svdresult-s sz) (f64-vec-make 9 0.0) 0 3)) "U*S")))
+    (match (la/svd big) ((r/Err e) (assert-true (equal e msg) e)) ((r/Ok _) (error "linalg_test FAIL (expected svd overflow)")))
+    (match (la/mat-rank-tol big 1.0) ((r/Err e) (assert-true (equal e msg) e)) ((r/Ok _) (error "linalg_test FAIL (expected rank-tol overflow)")))
+    (assert-true (fx= (ok-i (la/mat-rank z) "rank of zero columns") 1) "rank of zero columns")
+    (assert-true (f64= (f64-vec-ref (la/svdresult-s sz) 0) 5.0) "norm of the only nonzero column")
+    (assert-true (f64< (rel-fro-err (ok-m (la/mat-mul us (la/svdresult-vt sz)) "USVt") z z) 1.0e-15) "zero-column svd reconstructs")
+    (assert-true (and (f64= (f64-vec-ref st 0) 1.0) (f64< (rm/f64-abs (f64- (f64-vec-ref st 1) 1.0e-170)) 1.0e-184)) "tiny column keeps relative accuracy")
+    (assert-true (f64< (rm/f64-abs (f64- (f64/ (f64-vec-ref sl 2) 1.0e-200) 1.0)) 1.0e-14) "underflowing product is rotated")))
+
+;; Fills a 5x8 vector row-major with ((z*(z+11147) mod 16777213)-8388606)/4194304, z = 141+1438737*i+924071*(j mod 3).
+(def- fill-58 ((d !f64-vec) (idx i64)) -> f64-vec
+  (if (fx>= idx 40)
+    d
+    (let* ((i (fx/ idx 8)) (j (fxmod idx 8)) (z (fx+ 141 (fx+ (fx* 1438737 i) (fx* 924071 (fxmod j 3)))))
+           (v (f64/ (f64 (fx- (fxmod (fx* z (fx+ z 11147)) 16777213) 8388606)) 4194304.0)))
+      (fill-58 (f64-vec-set d idx v) (fx+ idx 1)))))
+
+;; Fault guards: exact Cholesky error text and tiny pivot, exact Jacobi 1e-280 thresholds (app from below, aqq on both sides, column
+;; norm from below) and sweep cap, exact rank-tol at 0.
+(def- test-fault-guards () -> bool
+  (let* ((neg (ok-m (la/mat-from-lists (list (list -1.0))) "chol neg"))
+         (tiny (ok-m (la/mat-from-lists (list (list 1.0e-320))) "chol tiny"))
+         (b (ok-m (la/mat-from-lists (list (list 1.0 0.0 0.0) (list 0.0 3.0e-126 9.0e-126) (list 0.0 5.0e-126 13.0e-126))) "aqq fast"))
+         (sb (la/svdresult-s (ok-svd (la/svd b) "aqq fast svd")))
+         (lo (ok-m (la/mat-from-lists (list (list 1.0 0.0 0.0) (list 0.0 1.0e-145 1.0e-135) (list 0.0 1.0e-145 3.0e-135))) "app scaled"))
+         (sl (la/svdresult-s (ok-svd (la/svd lo) "app scaled svd")))
+         ;; A column whose largest lane is the first one, and a rank 3 matrix that still rotates after 60 sweeps.
+         (fst (ok-m (la/mat-from-lists (list (list 3.0e-150 0.0) (list 0.0 1.0))) "first lane"))
+         (cap (ok-m (la/mat-from-lists (list (list 1.0 1.0 1.0 1.0) (list 2.0 0.25 0.5 2.0) (list 1.0 1.0 1.0 3.0) (list 1.0 1.0 1.0 1.0))) "sweep cap"))
+         (a58 (ok-m (la/mat-new 5 8 (fill-58 (f64-vec-make 40 0.0) 0)) "5x8"))
+         (sv58 (ok-svd (la/svd a58) "5x8 svd")) (s58 (la/svdresult-s sv58)) (u58 (la/matrix-data (la/svdresult-u sv58))))
+    (match (la/chol neg) ((r/Err e) (assert-true (equal e "linalg: matrix is not symmetric positive definite") e)) ((r/Ok _) (error "linalg_test FAIL (expected chol neg Err)")))
+    (assert-true (u64= (f64->bits (ok-f (la/mat-get (ok-m (la/chol tiny) "chol tiny factor") 0 0) "chol tiny get")) 2213095440444558963) "chol 1e-320 factor bits")
+    (assert-true (u64= (f64->bits (f64-vec-ref sb 2)) 2715348519898056081) "aqq 1e-280 fast-path s[2] bits")
+    (assert-true (u64= (f64->bits (f64-vec-ref sl 2)) 2434553606446450994) "app 1e-290 scaled-path s[2] bits")
+    (assert-true (f64= (f64-vec-ref (la/svdresult-s (ok-svd (la/svd fst) "first lane svd")) 1) 3.0e-150) "tiny column with its maximum in lane 0")
+    (assert-true (u64= (f64->bits (f64-vec-ref (la/svdresult-s (ok-svd (la/svd cap) "sweep cap svd")) 3)) 1) "s[3] after exactly 60 sweeps")
+    (assert-true (u64= (f64->bits (f64-vec-ref s58 3)) 2) "5x8 s[3] bits")
+    (assert-true (u64= (f64->bits (f64-vec-ref u58 3)) 13819182885118436851) "5x8 U col3 row0 bits")
+    (assert-true (u64= (f64->bits (f64-vec-ref u58 8)) 4599647597792761499) "5x8 U col3 row1 bits")
+    (assert-true (u64= (f64->bits (f64-vec-ref u58 13)) 13823217968934829224) "5x8 U col3 row2 bits")
+    (assert-true (u64= (f64->bits (f64-vec-ref u58 18)) 13826253200779489599) "5x8 U col3 row3 bits")
+    (assert-true (u64= (f64->bits (f64-vec-ref u58 23)) 4604320719332569010) "5x8 U col3 row4 bits")
+    (assert-true (fx= (ok-i (la/mat-rank-tol tiny 0.0) "rank-tol tiny") 1) "rank-tol 1e-320 tol 0 == 1")))
+
 ;; Runs all num.linalg tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -1517,12 +1738,20 @@
                           (list 33 8) (list 40 48) (list 41 65) (list 60 47) (list 65 64) (list 74 48) (list 74 112) (list 106 64)))
     (test-blocked-lu-boundaries)
     (test-chol)
+    (test-chol-bits 1 26 0)
     (test-qr)
+    (let ((sizes (list 1 2 3 4 7 8 9 11 12 13 31 32 33 40 65))) (test-qr-shapes sizes sizes sizes))
+    (test-qr-shapes (list 300) (list 270 330) (list 270 330))
     (test-householder-unit-scale)
     (test-sym-eig)
     (test-sym-eig-graded-and-subnormal)
     (test-steqr-direct-guards-and-overflow)
     (test-svd-rank-cond)
+    (test-svd-bits (list (list 1 1) (list 2 1) (list 2 2) (list 3 2) (list 3 3) (list 5 4) (list 8 8) (list 9 5) (list 13 9) (list 17 16) (list 34 20) (list 33 33)))
+    (check-svd-bits (ok-m (la/mat-from-lists (list (list 2.0 1.0) (list 1.0 2.0))) "columns of equal norm"))
+    (test-svd-few-rotations (list 2 3 4 5 8 11))
+    (test-svd-edges)
+    (test-fault-guards)
     (test-rank-cond-svd-oracle)
     (test-hostile)
     (test-review-regressions)
