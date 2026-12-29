@@ -7,7 +7,7 @@
   (import direct_files :as df)
   (import direct_core_kit :only (buf outp out lend wipe small rnd one-of b01 same))
   (import leaf_driver_reply_fixtures :only (name))
-  (export check-paths check-names check-headers)
+  (export check-paths check-names check-headers check-leaf-limits)
 
   (extern-c c-engname "adm_s_eng_name" ((mode i64) (s c-ptr) (n i64) (d c-ptr) (dn i64)) -> i64)
   (extern-c c-fmtlog "adm_s_fmt_log_name" ((seq i64) (d c-ptr) (n i64)) -> i64)
@@ -22,6 +22,102 @@
   (extern-c c-hex "adm_s_hex16_encode" ((r c-ptr) (rn i64) (d c-ptr) (dn i64) (pre i64)) -> i64)
   (extern-c c-pair "adm_s_admn_fast_pair_decide" ((g c-ptr) (gn i64) (o c-ptr) (on i64) (has i64)) -> i64)
   (extern-c c-sealhdr "adm_s_adme_log_hdr_valid" ((h c-ptr) (n i64) (crc i64)) -> i64)
+  (extern-c c-adms "adm_s_validate_adms_hdr" ((h c-ptr) (n i64) (kind i64) (fmt i64) (sz i64) (out c-ptr)) -> i64)
+  (extern-c c-ptr-table "adm_s_ptr_table_op" ((p c-ptr) (n i64) (v i64) (mode i64)) -> i64)
+  (extern-c c-admq "adm_s_admq_policy" ((prof i64) (p c-ptr) (n i64) (crc i64) (out c-ptr)) -> i64)
+
+  ;; One ADMS header from its raw kind word, payload and expected file length, including the payload word it writes.
+  ;; A bad kind is refused before that write, while a bad length still reports the payload it read.
+  (def- adms-case ((m int) (label str) (ver i64) (word i64) (kind i64) (pay i64) (exp-len i64) (want (list int)))
+        -> i64 !ffi
+    (let ((p (buf m 1)))
+      (wipe p 10)
+      (ffi-write-bytes p 4 "ADMS")
+      (ffi-write-i32 p 4 ver)
+      (ffi-write-i32 p 8 word)
+      (ffi-write-i64 p 64 pay)
+      (ffi-write-i64 (outp m) 0 77)
+      (let ((rc (c-adms p 80 kind ver exp-len (outp m)))) (same m label want (list rc (out m 0)) ""))))
+
+  ;; The expected length must equal the length the payload implies, in both versions and at the payload ceiling.
+  ;; Each reserved byte behind the kind is refused on its own, and an oversize kind can't match that raw word.
+  (def- check-adms-kind ((m int)) -> i64 !ffi
+    (adms-case m "valid ADMS kind" 1 2 2 24 108 '(0 24))
+    (adms-case m "ADMS v1 expected length one too large" 1 2 2 24 109 '(-1 24))
+    (adms-case m "ADMS v1 expected length one too small" 1 2 2 24 107 '(-1 24))
+    (adms-case m "ADMS reserved byte 9" 1 258 2 24 108 '(-1 77))
+    (adms-case m "ADMS reserved byte 10" 1 65538 2 24 108 '(-1 77))
+    (adms-case m "ADMS reserved byte 11" 1 16777218 2 24 108 '(-1 77))
+    (adms-case m "oversize ADMS kind with matching raw word" 1 258 258 24 108 '(-1 77))
+    (adms-case m "valid ADMS v2 header" 2 2 2 24 128 '(1 24))
+    (adms-case m "ADMS v2 expected length one too large" 2 2 2 24 129 '(-1 24))
+    (adms-case m "ADMS v2 expected length one too small" 2 2 2 24 127 '(-1 24))
+    (adms-case m "maximum ADMS v1 payload" 1 2 2 67108864 67108948 '(0 67108864))
+    (adms-case m "maximum ADMS v2 payload" 2 2 2 67108864 67113060 '(1024 67108864)))
+
+  ;; One pointer-table operation on two whole slots and a partial tail, which the scan must leave alone.
+  (def- pointer-table-case ((m int) (label str) (val i64) (mode i64) (want (list int))) -> i64 !ffi
+    (let ((p (buf m 1)))
+      (ffi-write-i64 p 0 41)
+      (ffi-write-i64 p 8 0)
+      (ffi-write-i64 p 16 55)
+      (let ((rc (c-ptr-table p 17 val mode)))
+        (same m label want (list rc (ffi-read-i64 p 0) (ffi-read-i64 p 8) (ffi-read-i64 p 16)) ""))))
+
+  ;; An invalid mode leaves the slots untouched in either direction. Insertion writes its value into the first empty
+  ;; slot, and removing a stored value writes zero over it rather than only reporting where it stood.
+  (def- check-pointer-table ((m int)) -> i64 !ffi
+    (pointer-table-case m "invalid pointer-table mode" 41 3 '(-1 41 0 55))
+    (pointer-table-case m "negative pointer-table mode" 41 -1 '(-1 41 0 55))
+    (pointer-table-case m "insert pointer-table value" 66 1 '(1 41 66 55))
+    (pointer-table-case m "remove pointer-table value" 41 2 '(0 0 0 55))
+    (pointer-table-case m "remove zero pointer-table value" 0 2 '(1 41 0 55))
+    (pointer-table-case m "insert zero pointer-table value" 0 1 '(1 41 0 55)))
+
+  ;; A valid ADMQ frame of n bytes holding op. The caller passes the checksum, so the stored one can stay a constant.
+  (def- admq-frame ((m int) (n i64) (op i64)) -> int !ffi
+    (let ((p (buf m 1)))
+      (wipe p 8)
+      (ffi-write-bytes p 4 "ADMQ")
+      (ffi-write-i32 p 4 1)
+      (ffi-write-i32 p 8 n)
+      (ffi-write-i32 p 12 op)
+      (ffi-write-i32 p (fx- n 4) 12345)
+      p))
+
+  ;; The policy mask and operation for one request that carries no maintenance action.
+  (def- admq-operation ((m int) (op i64) (want i64)) -> i64 !ffi
+    (ffi-write-i64 (outp m) 0 99)
+    (let ((rc (c-admq 0 (admq-frame m 21 op) 21 12345 (outp m))))
+      (same m (cat "ADMQ operation " (str op)) (list want op) (list rc (out m 0)) "")))
+
+  ;; The policy mask for one maintenance action under profile prof, in a frame long enough to carry the action.
+  (def- admq-action ((m int) (prof i64) (act i64) (want i64)) -> i64 !ffi
+    (let ((p (admq-frame m 34 70)))
+      (ffi-write-u8 p 16 7)
+      (ffi-write-i32 p 17 1)
+      (ffi-write-u8 p 21 3)
+      (ffi-write-i32 p 22 act)
+      (ffi-write-i64 (outp m) 0 99)
+      (let ((rc (c-admq prof p 34 12345 (outp m))))
+        (same m (cat "ADMQ action " (str act) " profile " (str prof)) (list want 70) (list rc (out m 0)) ""))))
+
+  ;; Every operation and action range at both ends and one step outside them, where 8 alone means a valid request
+  ;; outside the range. Higher operation ranges come first, since a signed lower bound would admit the ones below it.
+  (def- check-admq-ranges ((m int)) -> i64 !ffi
+    (admq-operation m 63 8) (admq-operation m 64 9) (admq-operation m 69 9) (admq-operation m 70 8)
+    (admq-operation m 47 8) (admq-operation m 48 9) (admq-operation m 51 9) (admq-operation m 52 8)
+    (admq-operation m 0 8) (admq-operation m 1 9) (admq-operation m 6 9) (admq-operation m 7 8)
+    (admq-action m 2 9 8) (admq-action m 2 10 12) (admq-action m 2 13 8) (admq-action m 2 15 12)
+    (admq-action m 2 16 8)
+    (admq-action m 3 19 8) (admq-action m 3 20 14) (admq-action m 3 25 8) (admq-action m 3 27 14)
+    (admq-action m 3 28 8))
+
+  ;; Check ABI boundaries shared by the native storage and recovery leaves.
+  (def check-leaf-limits ((m int)) -> i64 !ffi
+    (check-adms-kind m)
+    (check-pointer-table m)
+    (check-admq-ranges m))
 
   ;; ---- Files ----
 

@@ -6,14 +6,48 @@
   (import direct_host :as dh)
   (import direct_reply :as rp)
   (import direct_open :as op)
-  (import direct_core_kit :only (buf vp lend words wipe small rnd one-of b01 same))
-  (export hostile-log check-scan check-recovery)
+  (import direct_core_kit :only (buf vp lend words wipe small rnd one-of b01 same out outp))
+  (export hostile-log check-scan check-recovery check-candidate-limits)
 
   (extern-c c-scan "adm_s_susp_log_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
   (extern-c c-cand "adm_s_suspect_log_next_cand" ((b c-ptr) (n i64) (off i64) (out c-ptr)) -> i64)
   (extern-c c-defer "adm_s_open_can_defer" ((flags i64) (v c-ptr)) -> i64)
   (extern-c c-window "adm_s_seal_pack_unseal_log_req" ((l c-ptr) (ln i64) (cnt i64) (v c-ptr) (out c-ptr) (on i64)) ->
     i64)
+
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+
+  ;; Check the structural result before any CRC filtering, including the output words on rejection.
+  ;; Large frames get their own zeroed allocation: the 1 MiB driver buffers cannot hold a 3.6 MB
+  ;; maximum frame, and reusing them would leave spurious candidates behind the rejected offset.
+  (def- candidate-limit ((m int) (label str) (lsn int) (plen i64) (op i64) (want i64)) -> i64 !ffi
+    (let ((large (fx> plen 1024))
+          (p (if (fx> plen 1024) (c-calloc (fx+ 64 plen) 1) (buf m 1)))
+          (n (fx+ 60 plen)))
+      (if (not large) (wipe p 8))
+      (ffi-write-i32 p 36 plen)
+      (ffi-write-i32 p 40 op)
+      (ffi-write-i64 p 44 lsn)
+      (ffi-write-i32 p 52 71)
+      (ffi-write-i32 p (fx+ 56 plen) 72)
+      (words (outp m) '(11 22 33 44 55) 0)
+      (let ((rc (c-cand p n 36 (outp m))))
+        (same m label
+              (if (fx= want 1) (list 1 36 plen 71 72 55) '(0 11 22 33 44 55))
+              (list rc (out m 0) (out m 1) (out m 2) (out m 3) (out m 4)) ""))))
+
+  ;; LSN, payload and operation ceilings are inclusive. An empty log holds only the offset at 36, so a frame with
+  ;; an operation outside 1 to 5 cannot hand the scan a different candidate behind it.
+  (def check-candidate-limits ((m int)) -> i64 !ffi
+    (candidate-limit m "maximum frame payload and LSN" 1152921504606846975 3669992 5 1)
+    (candidate-limit m "oversize frame payload" 1152921504606846975 3669993 5 0)
+    (candidate-limit m "zero frame LSN" 0 0 5 0)
+    (candidate-limit m "oversize frame LSN" 1152921504606846976 0 5 0)
+    (candidate-limit m "first frame operation" 1 0 1 1)
+    (candidate-limit m "zero frame operation" 1 0 0 0)
+    (candidate-limit m "negative frame operation" 1 0 -1 0)
+    (candidate-limit m "frame operation six" 1 0 6 0)
+    (candidate-limit m "frame operation seven" 1 0 7 0))
 
   ;; ---- Recovery policy ----
 
