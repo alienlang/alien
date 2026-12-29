@@ -12,6 +12,7 @@
           ancestry-step row-push seq-name destroy-actions retire name-dir-plan pinned-fd rows-copy scan name-class
           list-rows delete-plan errno-status comp-next boot-ok intent-active intent-name boot-take fault
           handle-state ed-verdict man-plan log-step log-plan pick ascend read-stat vec-stat reg-stat record
+          io-seed identity-matches open-pins log-route marker-rec boot-len
           legacy-classify legacy-log-eq legacy-next-comp legacy-boot-op legacy-fast-slot legacy-handle-guard
           legacy-classify-state legacy-op-guard legacy-log-update legacy-policy)
 
@@ -59,6 +60,12 @@
   (extern-c x-vec-stat "adm_sp_s_vec_stat" ((a i64) (b i64) (c i64) (d i64)) -> i64)
   (extern-c x-reg-stat "adm_sp_s_reg_stat" ((a i64) (b i64) (c i64) (d i64) (e c-ptr)) -> i64)
   (extern-c x-record "adm_sp_s_record" ((a c-ptr) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+  (extern-c x-io-seed "adm_sp_s_io_seed" ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64)) -> i64)
+  (extern-c x-identity "adm_sp_s_identity_matches" ((a c-ptr) (b i64) (c i64) (d i64)) -> i64)
+  (extern-c x-open-pins "adm_sp_s_open_pins" ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64)) -> i64)
+  (extern-c x-log-route "adm_sp_s_log_route" ((a i64) (b i64)) -> i64)
+  (extern-c x-marker-rec "adm_sp_s_marker_rec" ((a c-ptr) (b i64) (c i64) (d i64) (e i64) (f i64) (g c-ptr) (h i64) (i c-ptr) (j i64)) -> i64)
+  (extern-c x-boot-len "adm_sp_s_boot_len" ((a c-ptr) (b i64) (c i64) (d i64)) -> i64)
   (extern-c o-classify "adm_s_ed_scan_classify_name" ((a c-ptr) (b i64)) -> i64)
   (extern-c o-log-eq "adm_s_log_name_eq" ((a c-ptr) (b i64) (c i64)) -> i64)
   (extern-c o-next-comp "adm_s_path_next_comp" ((a c-ptr) (b i64) (c i64) (d c-ptr)) -> i64)
@@ -104,6 +111,12 @@
   (def vec-stat ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-vec-stat a b c d))
   (def reg-stat ((a int) (b int) (c int) (d int) (e int)) -> i64 !ffi (x-reg-stat a b c d e))
   (def record ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-record a b c d e f))
+  (def io-seed ((a int) (b int) (c int) (d int) (e int)) -> i64 !ffi (x-io-seed a b c d e))
+  (def identity-matches ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-identity a b c d))
+  (def open-pins ((a int) (b int) (c int) (d int) (e int)) -> i64 !ffi (x-open-pins a b c d e))
+  (def log-route ((a int) (b int)) -> i64 !ffi (x-log-route a b))
+  (def marker-rec ((a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int) (i int) (j int)) -> i64 !ffi (x-marker-rec a b c d e f g h i j))
+  (def boot-len ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-boot-len a b c d))
 
   ;; The retired oracle leaves the bridge still compares against, linked from the core and store leaf objects.
   (def legacy-classify ((a int) (b int)) -> i64 !ffi (o-classify a b))

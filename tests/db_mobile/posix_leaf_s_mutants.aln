@@ -2,7 +2,7 @@
 (module posix_leaf_s_mutants
   (export h-leaf-mutants h-c-mutants n-leaf-mutants n-c-mutants f-leaf-mutants f-c-mutants io-leaf-mutants
           pick-mutants pick-c-mutants path-mutants path-c-mutants flow-leaf-mutants flow-c-mutants
-          file-leaf-mutants file-c-mutants)
+          file-leaf-mutants file-c-mutants flow-posix-mutants file-posix-mutants open-posix-mutants)
   ;; Check every literal in a concatenated replacement, including the proper-list tail.
   (def- mutant-strings ((xs any)) -> bool
     (cond ((null xs) t) ((not (pairp xs)) nil)
@@ -118,7 +118,6 @@
        ": op == FLOW_DESTROY ? ADM_OK : open_and_run(&f, op, create" "527")
       ("a failed pass keeps going" "p < end && st == ADM_OK; p++" "p < end; p++" "522")
       ("delete ignores the prepared flag" "h->writable, h->mutation_prepared);" "h->writable, 1);" "531")
-      ("a poisoned handle passes the guard" "w[3] |= h->poisoned |" "w[3] |= 0 |" "540")
       ("write_file skips its guard"
        "(!buf && len) || !adm_s_check_io_span(off, len)) return ADM_ERR_BAD_ARG;\n    return run_io"
        "(!buf && len)) return ADM_ERR_BAD_ARG;\n    return run_io" "534")
@@ -168,8 +167,8 @@
   ;; Adapter arguments and cleanup under injected stat, read, close and free-space failures.
   (def path-c-mutants () -> (list (vec any))
     (mutant-table
-      ("stage absent" "sizeof(ids), stage, d" "sizeof(ids), false, d" "819")
-      ("short walk input" "sizeof(ids), stage, d" "sizeof(ids) - 1, stage, d" "334")
+      ("stage absent" "RW_BYTES(ids), stage, d" "RW_BYTES(ids), false, d" "819")
+      ("short walk input" "RW_BYTES(ids), stage, d" "(uint8_t *)ids, sizeof(ids) - 1, stage, d" "334")
       ("leak ancestor" "if (cur != pfd) close(cur);" "" "337")
       ("unknown edition allowed" "if (!known) return ADM_ERR_BAD_ARG;" "if (!known) return ADM_OK;" "336")
       ("engine has no space" "st.st_size, max, cap, size," "st.st_size, max, size ? 0 : cap, size," "724")
@@ -203,9 +202,8 @@
        "782")
       ("read-only append" "h->poisoned, h->writable);" "h->poisoned, 1);" "783")
       ("failed write not poisoned" "if (h) h->poisoned = true;" "" "786")
-      ("skip inode recheck" "(uint64_t)st.st_ino != ed.ed_ino" "false" "803")
       ("reuse unverified fd" "else if (pick & 128)" "else if (false)" "804")
-      ("admission reads a short edition" "(const uint8_t *)&ed, sizeof(ed), opts->read"
+      ("admission reads a short edition" "RO_BYTES(ed), opts->read"
        "(const uint8_t *)&ed, 943, opts->read" "592")))
   ;; Wave 13S leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
   ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).
@@ -276,15 +274,15 @@
       ("a writable open is not recorded" "p->m[k][0] = (fd >= 0) ? 5 : 1;" "p->m[k][0] = 1;" "451")
       ("every failed open reads as absent" "p->m[k][0] = (errno == ENOENT) ? 2 : 0;" "p->m[k][0] = 2;" "602")
       ("an absent manifest reads as an error" "p->m[k][0] = (errno == ENOENT) ? 2 : 0;" "p->m[k][0] = 0;" "602")
-      ("a dir reads as a regular manifest" "sizeof(p->m[k]), S_ISREG(st.st_mode)," "sizeof(p->m[k]), 1," "602")
-      ("the manifest size is assumed" "st.st_size, st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
-       "65536, st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec" "451")
-      ("the link count is assumed" "st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
-       "1, st.st_mtim.tv_sec, st.st_mtim.tv_nsec" "602")
-      ("mtime seconds ignored" "st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
-       "st.st_nlink, 0, st.st_mtim.tv_nsec" "603")
-      ("mtime nanoseconds ignored" "st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
-       "st.st_nlink, st.st_mtim.tv_sec, 0" "603")
+      ("a dir reads as a regular manifest" "RW_BYTES(p->m[k]), S_ISREG(st.st_mode)," "RW_BYTES(p->m[k]), 1," "602")
+      ("the manifest size is assumed" "S_ISREG(st.st_mode), st.st_size, st.st_nlink,"
+       "S_ISREG(st.st_mode), 65536, st.st_nlink," "451")
+      ("the link count is assumed" "S_ISREG(st.st_mode), st.st_size, st.st_nlink,"
+       "S_ISREG(st.st_mode), st.st_size, 1," "602")
+      ("mtime seconds ignored" "st.st_mtim.tv_sec, st.st_mtim.tv_nsec);"
+       "0, st.st_mtim.tv_nsec);" "603")
+      ("mtime nanoseconds ignored" "st.st_mtim.tv_sec, st.st_mtim.tv_nsec);"
+       "st.st_mtim.tv_sec, 0);" "603")
       ("the fast pair waits for manifest.1" "(mp.plan & 1) != 0" "(mp.plan & 3) == 3" "622")
       ("both pins follow manifest.0" "(mp.plan & (4 << k))" "(mp.plan & 4)" "624")
       ("manifest.0 is always read first" "int win = (p->plan & 2) != 0, oth" "int win = 0, oth" "624")
@@ -293,8 +291,6 @@
       ("an armed fault trusts the scan" "if (ADM_FAST_SCAN && h && store->faults.fail_op == ADM_FAULT_NONE)"
        "if (ADM_FAST_SCAN && h)" "630")
       ("an overflowing append is written" "if (pos < 0) return ADM_ERR_BAD_ARG;" "" "647")
-      ("an append is never recorded" "idx, frame ? 1 : 3, n, lsn" "idx, frame ? 0 : 3, n, lsn" "472")
-      ("a flush is never recorded" "idx, frame ? 1 : 3, n, lsn" "idx, frame ? 1 : 2, n, lsn" "646")
       ("the flush target reads as 0" "if (out) *out = (uint64_t)pos;" "if (out) *out = 0;" "646")
       ("rotation leaks old pin" "adm_store_handle_set_active_log(h, off);" "h->active_log_seq = off;" "764")
       ("delete retains ledger" "if (seq) (void)adm_s_log_ledger_op" "if (!seq) (void)adm_s_log_ledger_op" "767")
@@ -502,13 +498,13 @@
       ("prepare ignores its plan" "run_flow(&f, FLOW_PREPARE, pm)" "run_flow(&f, FLOW_PREPARE, 0)"
        "store case 0 word 29 got @open.after_creation_barrier want f:container")
       ("a failed stabilization only degrades"
-       "AdmStatus st = adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), 2 + (run_flow(&f, FLOW_PREPARE, pm) != ADM_OK));"
+       "AdmStatus st = adm_sp_s_handle_state(RW_BYTES(*h), 2 + (run_flow(&f, FLOW_PREPARE, pm) != ADM_OK));"
        (cat "int64_t phase = 2 + (run_flow(&f, FLOW_PREPARE, pm) != ADM_OK);"
             " bool unstable = h->was_unstable; h->was_unstable = false;"
-            " AdmStatus st = adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), phase); h->was_unstable = unstable;")
+            " AdmStatus st = adm_sp_s_handle_state(RW_BYTES(*h), phase); h->was_unstable = unstable;")
        "store case 31 word 0 got -9:284:--/0:11457341 want -7:284:--/0:9320584")
-      ("a refused admission continues" "    if (rc) return (AdmStatus)rc;\n    if (h->writable &&"
-       "    if (h->writable &&" "store case 2 word 4 got -7:332:D-/-9:9192338 want -7:332:D-/-800:13237898")
+      ("a refused admission continues" "    if (rc) return (AdmStatus)rc;\n    int64_t w[7] = {0};"
+       "    int64_t w[7] = {0};" "store case 2 word 4 got -7:332:D-/-9:9192338 want -7:332:D-/-800:13237898")
       ("require_writable is dropped" "opts->require_writable, cls, quar);" "0, cls, quar);"
        "store case 90 word 0 got -9:348:--/-9: want -800:348:--/-9:")
       ("S7 destroys without a preflight" "open_and_run(&f, FLOW_DESTROY, FLOW_PREFLIGHT)"
@@ -536,15 +532,6 @@
        "flush_dir_fd(s, f->fd[op == 4 ? 0 : 1], arg" "store case 0 word 22 got f:name want f:root")
       ("genesis written as zeros" "{ c->genesis," "{ NULL,"
        "store case 0 word 5 got w:ed1/genesis.adms@0+64=315690 want w:ed1/genesis.adms@0+64=2072901")
-      ("the class written as the mode" "AdmCreationRec rec = { .mode = f->mode, .cls = f->cls,"
-       "AdmCreationRec rec = { .mode = f->mode, .cls = f->mode,"
-       "store case 0 word 0 got 0:284:--/-600: want 0:284:--/0:")
-      ("creation record swaps mode and class" "AdmCreationRec rec = { .mode = f->mode, .cls = f->cls,"
-       "AdmCreationRec rec = { .mode = f->cls, .cls = f->mode,"
-       "store case 0 word 0 got 0:284:--/-600: want 0:284:--/0:")
-      ("intent record swaps mode and class" "AdmDestroyRec rec = { .mode = f->mode, .cls = f->cls };"
-       "AdmDestroyRec rec = { .mode = f->cls, .cls = f->mode };"
-       "store case 50 word 3 got w:ed1/.destroying@0+36=3786269 want w:ed1/.destroying@0+36=12602520")
       ("S4 creates with mode and class swapped" "dur_mode, dur_class, heap_budget, files };"
        "dur_class, dur_mode, heap_budget, files };" "store case 0 word 0 got 0:284:--/-600: want 0:284:--/0:")
       ("preparation swaps mode and class" "h->dur_mode, h->dur_class,\n" "h->dur_class, h->dur_mode,\n"
@@ -802,22 +789,6 @@
     (mutant-table
       ("a pin is not used" "rc = 16;" "rc = 0;"
        "store case 5 word 11 got o0nbc:ed#13/log-1.adml#25 want f:log-1.adml#22")
-      ("a hit looks unused" "rc |= sl->used << 1 |" "rc |= 0 << 1 |"
-       "store case 2 word 1 got a256:ed#13/seg-17-0.adms want f:seg-1-0.adms#25")
-      ("a dirty slot looks clean" "sl->dirty << 2 | sl->writable" "0 << 2 | sl->writable"
-       "store case 2 word 1 got c:seg-1-0.adms#25 want f:seg-1-0.adms#25")
-      ("a writable slot looks read-only" "sl->dirty << 2 | sl->writable << 3;" "sl->dirty << 2;"
-       "store case 0 word 6 got o2nbc:ed#13/seg-1-0.adms#26 want w:seg-1-0.adms#25@3+32=10392242")
-      ("a poisoned handle looks sound" "w[3] |= h->poisoned |" "w[3] |= 0 |"
-       "store case 15 word 1 got a256:ed#13/seg-2-0.adms want =-13:pd-01L1#14293839")
-      ("no handle is durable" "(h->dur_mode != ADM_DUR_MODE_NONE) << 1 | h->dir" "0 << 1 | h->dir"
-       "store case 0 word 8 got =0:-d-01L1#6981130 want f:seg-1-0.adms#25")
-      ("the edition dir looks clean" "h->dir_dirty << 2" "0 << 2"
-       "store case 0 word 9 got =0:-d-01L1#12947963 want F:ed#13")
-      ("a read-only handle looks writable" "!h->writable << 6" "0 << 6"
-       "store case 16 word 1 got a256:ed#13/seg-2-0.adms want =-9:-d-01L1#14293839")
-      ("early flushes are never consumed" "(h->early_flushed != NULL) << 7" "0 << 7"
-       "store case 2 word 8 got f:seg-2-0.adms#26 want F:ed#13")
       ("the victim flush is dropped" "case 3: rc = flush_fd_kind(s, fd, h->cache[w[2]].name, false, NULL); break;"
        "case 3: break;" "store case 2 word 1 got c:seg-1-0.adms#25 want f:seg-1-0.adms#25")
       ("the victim flush names the new file" "case 3: rc = flush_fd_kind(s, fd, h->cache[w[2]].name,"
@@ -895,32 +866,16 @@
        "store case 0 word 5 got =0:-d-01-1#16111410 want =0:-d-01L1#14293839")
       ("a request has no case" "case 12: rc = flush_dir_fd(s, h->ed_fd, \"edition-dir-dirty\", NULL); break;\n" ""
        "store case 0 word 9 got o0nbc:ed#13/.write-failed want F:ed#13")
-      ("a read-only open pins" "h->writable ? IO_PIN : IO_UNPIN" "IO_PIN"
-       "store case 18 word 27 got o2nbc:ed#26/manifest.0#33 want =0:------0#1076491")
-      ("the scan mask is lost" "IO_UNPIN, -1, 0, saw << 8 }" "IO_UNPIN, -1, 0, 0 }"
-       "store case 0 word 1 got a256:?/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
-      ("the first log has sequence 2" "saw << 8 }, NULL, 0, 1);" "saw << 8 }, NULL, 0, 2);"
+      ("the first log has sequence 2" "return run_io(h, \"\", w, NULL, 0, 1);" "return run_io(h, \"\", w, NULL, 0, 2);"
        "store case 0 word 5 got =0:-d-01L2#14026258 want =0:-d-01L1#14293839")
       ("a write never creates" "create ? IO_CREATE : IO_WRITE" "IO_WRITE"
        "store case 0 word 1 got o2nbc:ed#13/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
       ("every write may create" "create ? IO_CREATE : IO_WRITE" "IO_CREATE"
        "store case 13 word 5 got a256:ed#13/seg-1-0.adms want o2nbc:ed#13/seg-1-0.adms")
-      ("an append counts as a flush" "frame ? IO_ADMIT : IO_ADMIT_FLUSH" "IO_ADMIT_FLUSH"
-       "store case 6 word 1 got o2nbc:ed#13/log-2.adml#26 want a256:ed#13/log-2.adml")
-      ("a flush counts as an append" "frame ? IO_ADMIT : IO_ADMIT_FLUSH" "IO_ADMIT"
-       "store case 6 word 11 got a256:ed#13/log-1.adml want o2nbc:ed#13/log-1.adml#27")
       ("the log plan is lost" "h->active_log_fd, 0, 0, plan };" "h->active_log_fd };"
        "store case 6 word 1 got s:log-1.adml#22 want a256:ed#13/log-2.adml")
       ("the row of an admitted log is lost" "if (idx < 0) idx = w[2];" "if (idx < 0) idx = 0;"
        "store case 6 word 6 got w:log-2.adml#26@100+64=9882541 want w:log-2.adml#26@67+64=9882541")
-      ("a transient log descriptor stays open" "plan ? IO_SYNC_CLOSE : IO_SYNC" "IO_SYNC"
-       "store case 6 word 14 got =74:---01L2#3484885 want c:log-1.adml#27")
-      ("a flush closes the pinned log" "plan ? IO_SYNC_CLOSE : IO_SYNC" "IO_SYNC_CLOSE"
-       "store case 5 word 6 got c:log-1.adml#22 want =74:---01L1#1995304")
-      ("an append is never recorded" "idx, frame ? 1 : 3, n, lsn" "idx, frame ? 0 : 3, n, lsn"
-       "store case 5 word 2 got =0:---01L1#6504861 want =0:---01L1#12072071")
-      ("a flush is never recorded" "idx, frame ? 1 : 3, n, lsn" "idx, frame ? 1 : 2, n, lsn"
-       "store case 5 word 6 got =74:---01L1#11352939 want =74:---01L1#1995304")
       ("both slots write manifest.0" "{ IO_SLOT0 + k }" "{ IO_SLOT0 }"
        "store case 9 word 5 got w:manifest.0#20@0+65536=1910659 want w:manifest.1#21@0+65536=1910659")
       ("a slot is written under the wrong name" "run_io(h, ed_files[3 + k]," "run_io(h, ed_files[4 - k],"
@@ -978,4 +933,62 @@
        "store case 1 word 3 got =-16:---01L1#6491056 want =16795:---01L1#6491056")))
 
   ;; All adapter mutants of the file operations.
-  (def file-c-mutants () -> (list (vec any)) (append (file-request-mutants) (file-entry-mutants))))
+  (def file-c-mutants () -> (list (vec any)) (append (file-request-mutants) (file-entry-mutants)))
+
+  ;; POSIX planners exercised by the full edition protocol replay and its exact first mismatch.
+  (def flow-posix-mutants () -> (list (vec any))
+    (mutant-table
+      ("the class written as the mode" "(put! rec 1 cls)" "(put! rec 1 (if (= destroy 0) mode cls))"
+       "store case 0 word 0 got 0:284:--/-600: want 0:284:--/0:")
+      ("creation record swaps mode and class" "(put! rec 0 mode)\n    (put! rec 1 cls)" "(put! rec 0 (if (= destroy 0) cls mode))\n    (put! rec 1 (if (= destroy 0) mode cls))"
+       "store case 0 word 0 got 0:284:--/-600: want 0:284:--/0:")
+      ("intent record swaps mode and class" "(put! rec 0 mode)\n    (put! rec 1 cls)" "(put! rec 0 (if (!= destroy 0) cls mode))\n    (put! rec 1 (if (!= destroy 0) mode cls))"
+       "store case 50 word 3 got w:ed1/.destroying@0+36=3786269 want w:ed1/.destroying@0+36=12602520")))
+
+  ;; POSIX file admission and log routing exercised by the full file I/O replay.
+  (def file-posix-mutants () -> (list (vec any))
+    (mutant-table
+      ("a hit looks unused" "(shl (at h b) 1)" "0"
+       "store case 2 word 1 got a256:ed#13/seg-17-0.adms want f:seg-1-0.adms#25")
+      ("a dirty slot looks clean" "(shl (at h (+ b 9)) 2)" "0"
+       "store case 2 word 1 got c:seg-1-0.adms#25 want f:seg-1-0.adms#25")
+      ("a writable slot looks read-only" "(shl (at h (+ b 8)) 3)" "0"
+       "store case 0 word 6 got o2nbc:ed#13/seg-1-0.adms#26 want w:seg-1-0.adms#25@3+32=10392242")
+      ("a poisoned handle looks sound" "(set! bits (bit-or bits (at h 417)))" "(set! bits bits)"
+       "store case 15 word 1 got a256:ed#13/seg-2-0.adms want =-13:pd-01L1#14293839")
+      ("no handle is durable" "(if (!= (at h 387) 0) (set! bits (bit-or bits 2)))" ""
+       "store case 0 word 8 got =0:-d-01L1#6981130 want f:seg-1-0.adms#25")
+      ("the edition dir looks clean" "(shl (at h 418) 2)" "0"
+       "store case 0 word 9 got =0:-d-01L1#12947963 want F:ed#13")
+      ("a read-only handle looks writable" "(if (= (at h 400) 0) (set! bits (bit-or bits 64)))" ""
+       "store case 16 word 1 got a256:ed#13/seg-2-0.adms want =-9:-d-01L1#14293839")
+      ("early flushes are never consumed" "(if (!= (load-u64 h 1896) 0) (set! bits (bit-or bits 128)))" ""
+       "store case 2 word 8 got f:seg-2-0.adms#26 want F:ed#13")
+      ("a read-only open pins" "(if (!= wr 0) 12 11)" "12"
+       "store case 18 word 27 got o2nbc:ed#26/manifest.0#33 want =0:------0#1076491")
+      ("the scan mask is lost" "(put-u64! w 24 (shl saw 8))" "(put-u64! w 24 0)"
+       "store case 0 word 1 got a256:?/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
+      ("an append counts as a flush" "(if (!= app 0) 5 10)" "10"
+       "store case 6 word 1 got o2nbc:ed#13/log-2.adml#26 want a256:ed#13/log-2.adml")
+      ("a flush counts as an append" "(if (!= app 0) 5 10)" "5"
+       "store case 6 word 11 got a256:ed#13/log-1.adml want o2nbc:ed#13/log-1.adml#27")
+      ("a transient log descriptor stays open" "(if (!= plan 0) 9 8)" "8"
+       "store case 6 word 14 got =74:---01L2#3484885 want c:log-1.adml#27")
+      ("a flush closes the pinned log" "(if (!= plan 0) 9 8)" "9"
+       "store case 5 word 6 got c:log-1.adml#22 want =74:---01L1#1995304")
+      ("an append is never recorded" "(if (!= app 0) 1 3)" "(if (!= app 0) 0 3)"
+       "store case 5 word 2 got =0:---01L1#6504861 want =0:---01L1#12072071")
+      ("a flush is never recorded" "(if (!= app 0) 1 3)" "(if (!= app 0) 1 2)"
+       "store case 5 word 6 got =74:---01L1#11352939 want =74:---01L1#1995304")))
+
+  ;; These planners are also exercised by the slim whitebox's real directory and handle checks.
+  (def open-posix-mutants () -> (list (vec any))
+    (mutant-table
+      ("mode 2 boot reads as known" "(< (len boot) 0) (= mode 2) (and (!= mode 1) (= known 0))"
+       "(< (len boot) 0) (and (!= mode 1) (= known 0))" "305")
+      ("invalid override boot accepted" "(= (call-leaf adm_sp_s_boot_ok id) 0)"
+       "(= n 0)" "304")
+      ("a poisoned handle passes the guard" "(set! bits (bit-or bits (at h 417)))" "(set! bits bits)" "540")
+      ("skip inode recheck" "(= ino (load-u64 ed 936))" "(= ino ino)" "803")
+      ("an append is never recorded" "(if (!= app 0) 1 3)" "(if (!= app 0) 0 3)" "472")
+      ("a flush is never recorded" "(if (!= app 0) 1 3)" "(if (!= app 0) 1 2)" "646"))))

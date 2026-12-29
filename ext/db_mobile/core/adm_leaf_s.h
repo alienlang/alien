@@ -52,6 +52,12 @@ int64_t adm_sp_s_record(uint8_t *ed_base, int64_t ed_len, int64_t k, int64_t rs,
 int64_t adm_sp_s_read_bound(int64_t reg, int64_t sz, int64_t max, int64_t cap, uint64_t *size, uint8_t *got_base, int64_t got_len);
 int64_t adm_sp_s_man_stat(uint8_t *row_base, int64_t row_len, int64_t reg, int64_t sz, int64_t links, int64_t secs, int64_t nsecs);
 int64_t adm_sp_s_record_decoder(int64_t k, int64_t rs, int64_t n, int64_t slot);
+int64_t adm_sp_s_io_seed(const uint8_t *h_base, int64_t h_len, uint8_t *w_base, int64_t w_len, int64_t rc);
+int64_t adm_sp_s_identity_matches(const uint8_t *ed_base, int64_t ed_len, int64_t dev, int64_t ino);
+int64_t adm_sp_s_open_pins(const uint8_t *h_base, int64_t h_len, uint8_t *w_base, int64_t w_len, int64_t saw);
+int64_t adm_sp_s_log_route(int64_t app, int64_t plan);
+int64_t adm_sp_s_marker_rec(uint8_t *rec_base, int64_t rec_len, int64_t destroy, int64_t mode, int64_t cls, int64_t budget, const uint8_t *id_base, int64_t id_len, const uint8_t *name_base, int64_t name_len);
+int64_t adm_sp_s_boot_len(const uint8_t *boot_base, int64_t boot_len, int64_t mode, int64_t known);
 
 /* Core leaves with no production C caller; drivers bind them with extern-c. */
 int64_t adm_s_copy_cstr(uint8_t *dst_base, int64_t dst_len, int64_t off, int64_t max_ch, const uint8_t *src_base, int64_t src_len);

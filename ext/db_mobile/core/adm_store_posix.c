@@ -155,9 +155,14 @@ __attribute__((constructor)) static void adm_apple_cpu(void) {
 #endif
 #endif
 
+/* Typed Alien-S slice arguments pair a pointer with its byte length. */
+#define RO_BYTES(obj) (const uint8_t *)&(obj), (int64_t)sizeof(obj)
+#define RW_BYTES(obj) (uint8_t *)&(obj), (int64_t)sizeof(obj)
+#define RO_CSTR(s) (const uint8_t *)(s), (int64_t)strlen(s)
+
 /* Fault injection and descriptor-relative POSIX I/O. */
 
-static bool fault_should_fail(AdmStore *store, AdmFaultOp op, const char *name, int *out_err) {
+static __attribute__((noinline)) bool fault_should_fail(AdmStore *store, AdmFaultOp op, const char *name, int *out_err) {
     if (!store || store->faults.fail_op != op) return false;
     AdmFaultHooks *f = &store->faults;
     int err = adm_sp_s_fault((uint32_t *)&f->fail_countdown, (const uint8_t *)name, (const uint8_t *)f->fail_match_name, f->fail_errno);
@@ -189,16 +194,12 @@ static __attribute__((noinline)) int64_t name_class(const char *n) {
     return n ? adm_sp_s_name_class((const uint8_t *)n, strnlen(n, 33)) : 0;
 }
 
-static void emit_step(AdmStore *store, const char *step_tag, const char *enc_name, const char *ed_id) {
-    if (store != NULL && store->faults.step_hook != NULL) store->faults.step_hook(store->faults.step_hook_ctx, step_tag, enc_name, ed_id);
-}
-
 /* Platform errno values in adm_sp_s_errno_status slot order; the per-site policy (sites 0..19) lives in the leaf. */
 static const int32_t k_errnos[17] = { ENOENT, ENOSPC, EDQUOT, ELOOP, ENOTDIR, EISDIR, ENXIO, EINVAL, ENOMEM,
                                       EAGAIN, EWOULDBLOCK, EOPNOTSUPP, ENOLCK, EEXIST, ESPIPE, EBADF, EROFS };
 
 static __attribute__((noinline)) AdmStatus errno_status(int64_t site, int err) {
-    return (AdmStatus)adm_sp_s_errno_status(site, err, (const uint8_t *)k_errnos, (int64_t)sizeof(k_errnos));
+    return (AdmStatus)adm_sp_s_errno_status(site, err, RO_BYTES(k_errnos));
 }
 
 static inline int set_err(int *out_err, int e) { if (out_err != NULL) *out_err = e; return -1; }
@@ -241,7 +242,7 @@ static const uint64_t k_off_cur = UINT64_MAX; /* read at the descriptor's own of
 enum { RANDOM_SOURCE = -2 }; /* Linux getrandom uses the same partial read and EINTR loop. */
 
 /* Read at off or the current offset. Return 0 full, 1 short (EOF), -1 error (count untouched). */
-static int pread_all(int fd, uint8_t *buf, size_t len, uint64_t off, size_t *out_read, int *out_err) {
+static __attribute__((noinline)) int pread_all(int fd, uint8_t *buf, size_t len, uint64_t off, size_t *out_read, int *out_err) {
     if (off != k_off_cur && !adm_s_check_io_span(off, len)) return set_err(out_err, EOVERFLOW);
     size_t done = 0;
     while (done < len) {
@@ -258,7 +259,7 @@ static int pread_all(int fd, uint8_t *buf, size_t len, uint64_t off, size_t *out
     return done != len;
 }
 
-static int flush_fd_kind(AdmStore *store, int fd, const char *name, bool is_dir, int *out_err) {
+static __attribute__((noinline)) int flush_fd_kind(AdmStore *store, int fd, const char *name, bool is_dir, int *out_err) {
     if (store != NULL) { if (is_dir) store->faults.flush_dir_count++; else store->faults.flush_file_count++; }
     int rc;
     if (fault_should_fail(store, is_dir ? ADM_FAULT_DIR_FLUSH : ADM_FAULT_FILE_FLUSH, name, out_err)) return -1;
@@ -306,12 +307,11 @@ static int safe_unlinkat(AdmStore *store, int dirfd, const char *name, bool want
 /* Effective boot id (the override in mode 1, unknown in mode 2, else the cached boot), borrowed in place: *out and
  * its length, or NULL and -1 when the boot is unknown (an unterminated or invalid override reads as unknown). */
 static int64_t eff_boot(const AdmStore *store, const uint8_t **out) {
-    const char *src = (store->faults.override_boot_mode == 1) ? store->faults.override_boot_id : store->boot_id;
-    int64_t sl = (int64_t)strnlen(src, ADM_MAX_BOOT_BYTES + 1u);
-    bool ok = (store->faults.override_boot_mode == 1) ? adm_sp_s_boot_ok((const uint8_t *)src, sl) != 0
-            : ((store->faults.override_boot_mode != 2) && store->boot_known);
-    *out = ok ? (const uint8_t *)src : NULL;
-    return ok ? sl : -1;
+    int mode = store->faults.override_boot_mode;
+    const char *src = mode == 1 ? store->faults.override_boot_id : store->boot_id;
+    int64_t n = adm_sp_s_boot_len((const uint8_t *)src, ADM_MAX_BOOT_BYTES + 1u, mode, store->boot_known);
+    *out = n < 0 ? NULL : (const uint8_t *)src;
+    return n;
 }
 
 /* Initialization, CSPRNG, boot identity and durability class detection. */
@@ -340,8 +340,8 @@ AdmStatus adm_store_init(AdmStore *store, const char *root_path, const char *con
     memset(store, 0, sizeof(*store));
     memcpy(store->root_path, root_path, rlen + 1u);
     if (clen > 0u) memcpy(store->container_path, container_path, clen + 1u);
-    if (adm_s_path_norm_and_contain((uint8_t *)store->root_path, (int64_t)sizeof(store->root_path), (int64_t)rlen,
-                                    (uint8_t *)store->container_path, (int64_t)sizeof(store->container_path), (int64_t)clen) == 0) {
+    if (adm_s_path_norm_and_contain(RW_BYTES(store->root_path), (int64_t)rlen,
+                                    RW_BYTES(store->container_path), (int64_t)clen) == 0) {
         memset(store, 0, sizeof(*store));
         return ADM_ERR_BAD_ARG;
     }
@@ -375,7 +375,7 @@ __attribute__((noinline)) void adm_store_release_slot_buf(AdmStore *store, uint8
     free(buf);
 }
 
-void adm_store_reset_faults(AdmStore *store) {
+__attribute__((noinline)) void adm_store_reset_faults(AdmStore *store) {
     if (store) store->faults = (AdmFaultHooks){ .override_class = -1, .override_free_space = -1 };
 }
 
@@ -467,16 +467,14 @@ _Static_assert(H_AT(poisoned, 417, bool *) && H_AT(dir_dirty, 418, bool *) && H_
 _Static_assert(ADM_MAX_INPROC_LOCKS == 128u && EIO == 5 && ADM_FAULT_NONE == 0, "POSIX lock and fault constants");
 
 void adm_store_quar_mark(AdmQuarEntry *tab, bool *overflow, const char *enc_name, const char *ed_id) {
-    if (tab == NULL || overflow == NULL || *overflow || enc_name == NULL || enc_name[0] == '\0' || ed_id == NULL || ed_id[0] == '\0') return;
-    if (adm_s_quar_mark((uint8_t *)tab, (int64_t)(ADM_QUAR_CAP * sizeof(AdmQuarEntry)),
-                        (const uint8_t *)enc_name, (int64_t)strlen(enc_name), (const uint8_t *)ed_id, (int64_t)strlen(ed_id)) != 0) *overflow = true;
+    if (tab && overflow && !*overflow && enc_name && *enc_name && ed_id && *ed_id &&
+        adm_s_quar_mark((uint8_t *)tab, ADM_QUAR_CAP * sizeof(*tab), RO_CSTR(enc_name), RO_CSTR(ed_id))) *overflow = true;
 }
 
 bool adm_store_quar_has(const AdmQuarEntry *tab, bool overflow, const char *enc_name, const char *ed_id) {
     if (overflow || tab == NULL) return true;
-    if (enc_name == NULL || (ed_id != NULL && ed_id[0] == '\0')) return false;
-    return adm_s_quar_has((const uint8_t *)tab, (int64_t)(ADM_QUAR_CAP * sizeof(AdmQuarEntry)),
-                          (const uint8_t *)enc_name, (int64_t)strlen(enc_name), (const uint8_t *)ed_id, ed_id ? (int64_t)strlen(ed_id) : 0) != 0;
+    return enc_name && (!ed_id || *ed_id) && adm_s_quar_has((const uint8_t *)tab, ADM_QUAR_CAP * sizeof(*tab),
+                                                             RO_CSTR(enc_name), (const uint8_t *)ed_id, ed_id ? strlen(ed_id) : 0);
 }
 
 /* Locked registry op on table k (0 = data, 1 = intent, 2 = unmap); NULL store/name/id reads as quarantined. */
@@ -500,8 +498,7 @@ bool adm_store_is_unmap_quarantined(AdmStore *s, const char *n, const char *e) {
 /* Section 6.3 in-process name lock under store->mu: mode 0 = acquire, 1 = release. */
 static AdmStatus inproc_lock_op(AdmStore *store, const char *enc_name, int64_t mode) {
     pthread_mutex_lock(&store->mu);
-    AdmStatus st = (AdmStatus)adm_s_inproc_lock_op((uint8_t *)store->locks, (int64_t)sizeof(store->locks),
-                                                   (const uint8_t *)enc_name, (int64_t)strlen(enc_name), mode);
+    AdmStatus st = adm_s_inproc_lock_op(RW_BYTES(store->locks), RO_CSTR(enc_name), mode);
     pthread_mutex_unlock(&store->mu);
     return st;
 }
@@ -511,17 +508,16 @@ static AdmStatus inproc_lock_op(AdmStore *store, const char *enc_name, int64_t m
 typedef enum ReadState { READ_ABSENT = 0, READ_OK = 1, READ_UNREADABLE = 2 } ReadState;
 
 enum { READ_SHORT_PROBE = -1, READ_EXACT = 1 };
-_Static_assert(sizeof(size_t) == sizeof(uint64_t), "bounded-read output ABI");
 
 static AdmStatus read_bounded(int fd, uint8_t *buf, size_t cap, uint64_t max, uint64_t *size, size_t *got) {
     int err = 0;
     size_t n = 0, more = 0;
     int rc = cap >= 64 && max >= cap ? pread_all(fd, buf, cap, 0, &n, &err) : 0;
     if (rc < 0) return errno_status(18, err);
-    if (rc && n) return adm_sp_s_read_bound(READ_SHORT_PROBE, n, 0, 0, size, (uint8_t *)got, sizeof(*got));
+    if (rc && n) return adm_sp_s_read_bound(READ_SHORT_PROBE, n, 0, 0, size, RW_BYTES(*got));
     struct stat st;
     if (fstat(fd, &st)) return ADM_ERR_IO;
-    int plan = adm_sp_s_read_bound(S_ISREG(st.st_mode), st.st_size, max, cap, size, (uint8_t *)got, sizeof(*got));
+    int plan = adm_sp_s_read_bound(S_ISREG(st.st_mode), st.st_size, max, cap, size, RW_BYTES(*got));
     if (plan <= 0) return (AdmStatus)plan;
     if (plan == READ_EXACT) return pread_all(fd, buf, *size, 0, got, NULL) < 0 ? ADM_ERR_IO : ADM_OK;
     uint8_t extra;
@@ -589,7 +585,7 @@ static void record_intent_quarantine(AdmStore *store, int ed_fd, const char *enc
     const uint8_t *b = NULL;
     char fname[ADM_MAX_BOOT_BYTES + 32]; /* zero-GC Alien-S name: ".intent-failed-" + the boot id or "unknown" */
     int64_t bl = eff_boot(store, &b);
-    int fd = (adm_sp_s_intent_name((uint8_t *)fname, (int64_t)sizeof(fname), b, bl) > 0)
+    int fd = (adm_sp_s_intent_name(RW_BYTES(fname), b, bl) > 0)
              ? open_nf(ed_fd, fname, O_CREAT | O_WRONLY | O_NONBLOCK) : -1;
     if (fd >= 0) { close(fd); (void)flush_dir_fd(NULL, ed_fd, fname, NULL); }
 }
@@ -635,7 +631,7 @@ static int walk_dir_entries(int dirfd, bool rewind_first, AdmDirVisitFn fn, void
         errno = 0;
         struct dirent *de = readdir(dir);
         if (!de) { rc = errno ? -1 : 0; break; }
-        rc = fn((const uint8_t *)de->d_name, strlen(de->d_name), ctx);
+        rc = fn(RO_CSTR(de->d_name), ctx);
     } while (!rc);
     closedir(dir);
 #endif
@@ -672,7 +668,7 @@ static int ed_scan_visit(const uint8_t *nm, size_t n, void *ctx) {
     c->st[4] = adm_s_ed_scan_classify_name(nm, n);
     c->st[5] = adm_sp_s_scan(nm, n, c->st[4], c->lazy);
     if (c->st[5] < 0) return 0;
-    if (adm_s_ed_scan_step(nm, n, (uint8_t *)c->h->cached_eng_files, sizeof(c->h->cached_eng_files), c->st))
+    if (adm_s_ed_scan_step(nm, n, RW_BYTES(c->h->cached_eng_files), c->st))
         memcpy(c->best_row_seg, nm, n + 1);
     return 0;
 }
@@ -692,8 +688,8 @@ static void open_manifest_pref_fd(int ed_fd, int k, bool want_rw, EdManPref *p) 
     struct stat st;
     if (fd < 0) p->m[k][0] = (errno == ENOENT) ? 2 : 0;
     else if (fstat(fd, &st) == 0)
-        adm_sp_s_man_stat((uint8_t *)p->m[k], sizeof(p->m[k]), S_ISREG(st.st_mode),
-                          st.st_size, st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+        adm_sp_s_man_stat(RW_BYTES(p->m[k]), S_ISREG(st.st_mode), st.st_size, st.st_nlink,
+                          st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
 }
 
 /* Prefetch the manifests seen by the scan (scan bits sm 5, 6) and the lazy-v2 segment into p and h. */
@@ -701,7 +697,7 @@ static void ed_prefetch_manifest_and_seg(int ed_fd, uint32_t sm, bool want_rw_ma
                                          AdmStoreHandle *h, EdManPref *p) {
     for (int k = 0; k < 2; k++)
         if ((sm & (32u << k)) != 0u) open_manifest_pref_fd(ed_fd, k, want_rw_man, p);
-    p->plan = adm_sp_s_man_plan((const uint8_t *)p->m, (int64_t)sizeof(p->m));
+    p->plan = adm_sp_s_man_plan(RO_BYTES(p->m));
     /* Lazy-v2 premap of best_row_seg; a cold segment (or no premap attempt at all) also prefetches the manifests. */
     uint64_t ssz = 0;
     int sfd = *best_row_seg ? open_reg_in_ed(ed_fd, best_row_seg, O_RDONLY, 7, &ssz, NULL) : -1;
@@ -758,7 +754,7 @@ static bool inspect_record(AdmStore *s, int fd, const char *enc, AdmEdClass *ed,
     else if (dec == 1) rc = adm_admk_decode(b, n, ed->ed_id, enc, &ed->created_rec);
     else if (dec == 2) rc = adm_admt_decode(b, n, ed->ed_id, enc, &ed->stable_rec);
     else if (dec >= 3) rc = adm_admn_slot_header(b, n, dec == 3 ? &ed->slot0_hdr : &ed->slot1_hdr);
-    int plan = adm_sp_s_record((uint8_t *)ed, sizeof(*ed), k, rs, n, rc == ADM_OK);
+    int plan = adm_sp_s_record(RW_BYTES(*ed), k, rs, n, rc == ADM_OK);
     if (slot && h && plan) {
         bool first = k == 3 || k == 5;
         *(first ? &h->cached_m0 : &h->cached_m1) = slot;
@@ -789,7 +785,7 @@ static void ed_settle_state(AdmStore *store, int ed_fd, const char *ed_dir, uint
     }
     if (fault_should_fail(store, ADM_FAULT_READDIR, ed_dir, NULL) ||
         (scan && walk_dir_entries(ed_fd, true, ev_use_visit, &out->evidence_of_use) < 0)) unr = true;
-    out->state = (AdmEdStateKind)adm_sp_s_ed_verdict((uint8_t *)out, (int64_t)sizeof(*out), lk, lsz, scan, unr);
+    out->state = (AdmEdStateKind)adm_sp_s_ed_verdict(RW_BYTES(*out), lk, lsz, scan, unr);
 }
 
 /* Identity is optional for a sole edition. A reopened directory must never inherit stale identity. */
@@ -872,7 +868,7 @@ static AdmStatus ancestry_flush(AdmStore *store, uint8_t cls) {
     char cur[sizeof(store->root_path)];
     const uint8_t *rp = (const uint8_t *)store->root_path, *cp = (const uint8_t *)store->container_path;
     int64_t rl = strlen(store->root_path), cl = strlen(store->container_path), n = -1;
-    for (int depth = 0; (n = adm_sp_s_ancestry_step((uint8_t *)cur, sizeof(cur), n, rp, rl, cp, cl)) > 0; depth++)
+    for (int depth = 0; (n = adm_sp_s_ancestry_step(RW_BYTES(cur), n, rp, rl, cp, cl)) > 0; depth++)
         if (depth >= 32 || flush_named(store, AT_FDCWD, cur, true) < 0) return ADM_ERR_PERSIST_FAILED;
     if (n < 0) return ADM_ERR_PERSIST_FAILED;
     pthread_mutex_lock(&store->mu);
@@ -945,7 +941,7 @@ static AdmStatus walk_components_nofollow(int cur_fd, const char *rel, bool crea
     for (;;) {
         struct stat st;
         if (fstat(cur_fd, &st) || !S_ISDIR(st.st_mode)) return close_result(cur_fd, ADM_ERR_CORRUPT);
-        pos = adm_sp_s_comp_next((uint8_t *)comp, sizeof(comp), (const uint8_t *)rel, n, pos);
+        pos = adm_sp_s_comp_next(RW_BYTES(comp), (const uint8_t *)rel, n, pos);
         if (pos < 0) return close_result(cur_fd, ADM_ERR_BAD_ARG); /* dot or oversized component */
         if (!pos) break;
         int next_fd = open_dir_nf(cur_fd, comp);
@@ -962,7 +958,7 @@ static AdmStatus walk_components_nofollow(int cur_fd, const char *rel, bool crea
 static AdmStatus open_root_dir_nofollow(const AdmStore *store, bool create_missing, int *out_fd) {
     const char *root = store->root_path, *cont = store->container_path;
     int64_t rp[3] = {0};
-    int64_t pk = adm_s_root_dir_plan((const uint8_t *)root, strlen(root), (const uint8_t *)cont, strlen(cont), rp);
+    int64_t pk = adm_s_root_dir_plan(RO_CSTR(root), RO_CSTR(cont), rp);
     if (pk < 0) return ADM_ERR_BAD_ARG;
     if (rp[1] && !create_missing) {
         *out_fd = open(root, O_RDONLY | O_DIRECTORY | (rp[2] ? O_NOFOLLOW : 0) | O_CLOEXEC);
@@ -1001,20 +997,15 @@ _Static_assert(sizeof(k_flow_names) == 25 * sizeof(*k_flow_names), "ed_flow_rows
 
 /* Encode and create a .created, .stable or .destroying marker with the write_new_file result. */
 static int write_ed_marker(const EdFlow *f, const char *file) {
+    union { AdmCreationRec create; AdmDestroyRec destroy; } rec = {0};
     uint8_t buf[512];
     size_t len = 0;
-    AdmStatus st;
-    if (file[1] == 'd') {
-        AdmDestroyRec rec = { .mode = f->mode, .cls = f->cls };
-        strcpy(rec.ed_id, f->dir + 3);
-        strcpy(rec.enc_name, f->name);
-        st = adm_admd_encode(&rec, buf, sizeof(buf), &len);
-    } else {
-        AdmCreationRec rec = { .mode = f->mode, .cls = f->cls, .heap_budget = f->budget };
-        strcpy(rec.ed_id, f->dir + 3);
-        strcpy(rec.enc_name, f->name);
-        st = (file[1] == 's' ? adm_admt_encode : adm_admk_encode)(&rec, buf, sizeof(buf), &len);
-    }
+    bool destroy = file[1] == 'd';
+    int64_t plan = adm_sp_s_marker_rec(RW_BYTES(rec), destroy, f->mode, f->cls, f->budget,
+                                       (const uint8_t *)f->dir + 3, 17, (const uint8_t *)f->name, strlen(f->name) + 1);
+    if (plan) return (AdmStatus)plan;
+    AdmStatus st = destroy ? adm_admd_encode(&rec.destroy, buf, sizeof(buf), &len)
+                           : (file[1] == 's' ? adm_admt_encode : adm_admk_encode)(&rec.create, buf, sizeof(buf), &len);
     return st ? (int)st : write_new_file(f->s, f->fd[0], file, buf, len, f->mode != ADM_DUR_MODE_NONE);
 }
 
@@ -1029,7 +1020,7 @@ static __attribute__((noinline)) AdmStatus run_flow(EdFlow *f, int64_t kind, int
         const char *arg = k_flow_names[a];
         rc = 0;
         switch (op) {
-        case 1: emit_step(s, arg, f->name, id); break;
+        case 1: if (s && s->faults.step_hook) s->faults.step_hook(s->faults.step_hook_ctx, arg, f->name, id); break;
         case 2: rc = ancestry_flush(s, f->cls); break;
         case 3: rc = flush_named(s, f->fd[0], arg, false); break;
         case 4: case 5: case 6: rc = flush_dir_fd(s, f->fd[op - 4], arg, NULL); break;
@@ -1056,7 +1047,7 @@ static __attribute__((noinline)) AdmStatus run_flow(EdFlow *f, int64_t kind, int
 }
 
 /* Run a protocol on f->dir inside the open name dir. Only a destruction accepts an edition that is already gone. */
-static AdmStatus open_and_run(EdFlow *f, int64_t kind, int64_t flags) {
+static __attribute__((noinline)) AdmStatus open_and_run(EdFlow *f, int64_t kind, int64_t flags) {
     f->fd[0] = open_dir_nf(f->fd[1], f->dir);
     if (f->fd[0] < 0) return kind == FLOW_DESTROY ? errno_status(15, errno) : ADM_ERR_PERSIST_FAILED;
     AdmStatus st = run_flow(f, kind, flags);
@@ -1068,13 +1059,13 @@ static AdmStatus open_and_run(EdFlow *f, int64_t kind, int64_t flags) {
 static void handle_init(AdmStoreHandle *h, AdmStore *store) {
     memset(h, 0, sizeof(*h));
     h->store = store;
-    (void)adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), 1);
+    (void)adm_sp_s_handle_state(RW_BYTES(*h), 1);
 }
 
 /* Name-dir scope of S4 create, S7 open, and S9 destroy: name lock + root/name dir fds (enc_name: caller storage). */
 typedef struct { AdmStore *store; char *enc_name; int root_fd, name_fd; bool lock_held; } AdmNameDirScope;
 /* Release s on every path: close the name and root dir fds, then drop the in-process name lock. */
-static inline void name_dir_scope_close(AdmNameDirScope *s) {
+static __attribute__((noinline)) void name_dir_scope_close(AdmNameDirScope *s) {
     close_fd_p(&s->name_fd);
     close_fd_p(&s->root_fd);
     if (s->lock_held && s->store != NULL) (void)inproc_lock_op(s->store, s->enc_name, 1);
@@ -1159,7 +1150,7 @@ static void handle_drop_products(AdmStoreHandle *h) {
     adm_store_handle_discard_premmap(h);
     adm_store_release_slot_buf(h->store, h->cached_m0);
     adm_store_release_slot_buf(h->store, h->cached_m1);
-    (void)adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), 5);
+    (void)adm_sp_s_handle_state(RW_BYTES(*h), 5);
     close_fd_p(&h->ed_fd);
 }
 
@@ -1196,12 +1187,11 @@ static bool early_flush(AdmStoreHandle *h, const char *fname, bool rec) {
     if (rec && h->early_flushed == NULL) h->early_flushed = calloc(ADM_EARLY_FLUSH_CAP, sizeof(*h->early_flushed));
     if (h->early_flushed == NULL) return false;
     return adm_s_early_flush_op((uint8_t *)h->early_flushed, ADM_EARLY_FLUSH_CAP * sizeof(*h->early_flushed),
-                                (const uint8_t *)fname, strlen(fname), rec ? ++h->early_seq : 0, !rec);
+                                RO_CSTR(fname), rec ? ++h->early_seq : 0, !rec);
 }
 
 /* Kinds of adm_s_file_step in adm_store_leaf_s.aln. */
-enum { IO_GET, IO_WRITE, IO_CREATE, IO_FLUSH, IO_CLOSE, IO_ADMIT, IO_SLOT0, IO_SYNC = 8, IO_SYNC_CLOSE, IO_ADMIT_FLUSH,
-       IO_UNPIN, IO_PIN };
+enum { IO_GET, IO_WRITE, IO_CREATE, IO_FLUSH, IO_CLOSE, IO_ADMIT, IO_SLOT0, IO_SYNC_CLOSE = 9, IO_UNPIN = 11, IO_PIN };
 
 /* Run one file operation. The leaf owns the order, the cache slots, the manifest pins and the failure policy. The
  * caller sets the kind, descriptor, log plan and scan mask in w[0], w[1], w[4] and w[3]. The leaf's header lists every
@@ -1216,14 +1206,10 @@ static int run_io(AdmStoreHandle *h, const char *name, int64_t w[7], const uint8
     if (pin >= 0) {
         w[1] = pin;
         rc = 16;
-    } else if (w[0] <= IO_ADMIT) {
-        rc = adm_s_lru_cache_op((const uint8_t *)h->cache, sizeof(h->cache), nm, n, 0, &w[2]);
-        const AdmCacheSlot *sl = &h->cache[w[2]];
-        if (rc >= 0) rc |= sl->used << 1 | sl->dirty << 2 | sl->writable << 3;
-    }
-    w[3] |= h->poisoned | (h->dur_mode != ADM_DUR_MODE_NONE) << 1 | h->dir_dirty << 2 | !h->writable << 6 |
-            (h->early_flushed != NULL) << 7;
-    while ((op = (int)adm_s_file_step((uint8_t *)h, sizeof(*h), nm, n, (uint8_t *)w, 7 * sizeof(*w), rc)) > 0) {
+    } else if (w[0] <= IO_ADMIT)
+        rc = adm_s_lru_cache_op(RO_BYTES(h->cache), nm, n, 0, &w[2]);
+    rc = adm_sp_s_io_seed(RO_BYTES(*h), (uint8_t *)w, 7 * sizeof(*w), rc);
+    while ((op = (int)adm_s_file_step(RW_BYTES(*h), nm, n, (uint8_t *)w, 7 * sizeof(*w), rc)) > 0) {
         int fd = (int)w[1];
         struct stat st;
         rc = 0;
@@ -1247,7 +1233,7 @@ static int run_io(AdmStoreHandle *h, const char *name, int64_t w[7], const uint8
         case 11: rc = flush_fd_kind(s, fd, name, false, NULL); break;
         case 12: rc = flush_dir_fd(s, h->ed_fd, "edition-dir-dirty", NULL); break;
         case 13: record_data_quarantine(s, h->ed_fd, h->enc_name, h->ed_id); break;
-        case 14: rc = adm_s_log_ledger_op((uint8_t *)h->logs, sizeof(h->logs), off, h->active_log_seq, w[5], 1); break;
+        case 14: rc = adm_s_log_ledger_op(RW_BYTES(h->logs), off, h->active_log_seq, w[5], 1); break;
         case 15: adm_store_handle_set_active_log(h, off); h->active_log_fd = fd; break;
         default: rc = ADM_ERR_PERSIST_FAILED; /* a request without a case here must not pass */
         }
@@ -1269,7 +1255,7 @@ static AdmStatus open_locked_edition(AdmStoreHandle *h, const AdmStoreOpenOpts *
     const char *dir = dirs[pick & 63];
     if (adm_store_is_unmap_quarantined(s, name, ed.ed_id)) return ADM_ERR_IO;
     int64_t ev[3] = {0};
-    int64_t rc = adm_s_open_ed_eval((const uint8_t *)&ed, sizeof(ed), 0, NULL, ev);
+    int64_t rc = adm_s_open_ed_eval(RO_BYTES(ed), 0, NULL, ev);
     if (rc == 1) { /* A destroying edition was already closed by the classifier. */
         EdFlow f = { s, name, dir, { -1, h->name_fd, h->root_fd }, ed.destroy_rec.mode, ed.destroy_rec.cls, 0, NULL };
         AdmStatus st = open_and_run(&f, FLOW_DESTROY, FLOW_PREFLIGHT);
@@ -1279,7 +1265,7 @@ static AdmStatus open_locked_edition(AdmStoreHandle *h, const AdmStoreOpenOpts *
     if (pick & 64) {
         struct stat st;
         if (fstatat(h->name_fd, dir, &st, AT_SYMLINK_NOFOLLOW) || !S_ISDIR(st.st_mode) ||
-            (uint64_t)st.st_dev != ed.ed_dev || (uint64_t)st.st_ino != ed.ed_ino) return ADM_ERR_PERSIST_FAILED;
+            !adm_sp_s_identity_matches(RO_BYTES(ed), st.st_dev, st.st_ino)) return ADM_ERR_PERSIST_FAILED;
     } else if (pick & 128) {
         handle_drop_products(h);
         h->ed_fd = open_dir_nf(h->name_fd, dir);
@@ -1290,14 +1276,14 @@ static AdmStatus open_locked_edition(AdmStoreHandle *h, const AdmStoreOpenOpts *
     int cls = ed.created_rec.mode != ADM_DUR_MODE_NONE ? adm_store_detect_class(s) : 0;
     bool quar = adm_store_is_data_quarantined(s, name, ed.ed_id) || ((saw & 8) &&
                 check_disk_write_failed(s, h->ed_fd, name, ed.ed_id, &h->had_diff_boot_wf));
-    rc = adm_s_open_adopt((uint8_t *)h, sizeof(*h), (const uint8_t *)&ed, sizeof(ed), opts->read_only_requested,
-                          opts->require_writable, cls, quar);
+    rc = adm_s_open_adopt(RW_BYTES(*h), RO_BYTES(ed), opts->read_only_requested, opts->require_writable, cls, quar);
     if (rc) return (AdmStatus)rc;
-    if (h->writable && (saw & 16)) {
+    int64_t w[7] = {0};
+    if (adm_sp_s_open_pins(RO_BYTES(*h), RW_BYTES(w), saw)) {
         int fd = open_dir_nf(h->ed_fd, "vec_staging");
         if (fd >= 0) (void)close_result(fd, delete_edition_contents_except_depth(s, fd, NULL, false));
     }
-    return run_io(h, "", (int64_t[7]){ h->writable ? IO_PIN : IO_UNPIN, -1, 0, saw << 8 }, NULL, 0, 1);
+    return run_io(h, "", w, NULL, 0, 1);
 }
 
 AdmStatus adm_store_open_edition_v2(AdmStore *store, const char *raw_name, const AdmStoreOpenOpts *opts,
@@ -1324,13 +1310,13 @@ AdmStatus adm_store_open_edition(AdmStore *store, const char *raw_name, const Ad
 /* Section 5.2 step 6: run creation barrier, stabilize .stable, clean different-boot .write-failed & garbage. */
 AdmStatus adm_store_handle_prepare_mutation(AdmStoreHandle *h) {
     if (h == NULL || h->store == NULL) return ADM_ERR_BAD_ARG;
-    int64_t pm = adm_s_prepare_plan((const uint8_t *)h, sizeof(*h), h->store->faults.fail_op != ADM_FAULT_NONE);
+    int64_t pm = adm_s_prepare_plan(RO_BYTES(*h), h->store->faults.fail_op != ADM_FAULT_NONE);
     if (pm <= 0) return (AdmStatus)pm;
     char dir[ADM_EDITION_DIR_BYTES + 1] = "ed-";
     strcpy(dir + 3, h->ed_id);
     EdFlow f = { h->store, h->enc_name, dir, { h->ed_fd, h->name_fd, h->root_fd }, h->dur_mode, h->dur_class,
                  h->heap_budget, NULL };
-    AdmStatus st = adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), 2 + (run_flow(&f, FLOW_PREPARE, pm) != ADM_OK));
+    AdmStatus st = adm_sp_s_handle_state(RW_BYTES(*h), 2 + (run_flow(&f, FLOW_PREPARE, pm) != ADM_OK));
     if (st != ADM_OK) return st;
     bool diff_boot = false; /* pm bit 8: drop a .write-failed proven to come from a different boot */
     if ((pm & 8) != 0 && !check_disk_write_failed(h->store, h->ed_fd, h->enc_name, h->ed_id, &diff_boot) && diff_boot)
@@ -1418,9 +1404,7 @@ AdmStatus adm_store_handle_take_premmap(AdmStoreHandle *h, const char *name, uin
     if (adaptive) *adaptive = false;
     if (!h) return ADM_ERR_BAD_ARG;
     int64_t pv[] = { h->premmap_base != NULL, h->premmap_len, n, kind };
-    const char *old = h->premmap_name;
-    bool take = name && base && len && adm_s_store_handle_guard(1, (const uint8_t *)old, strlen(old),
-                                                               (const uint8_t *)name, strlen(name), pv);
+    bool take = name && base && len && adm_s_store_handle_guard(1, RO_CSTR(h->premmap_name), RO_CSTR(name), pv);
     if (take) {
         *base = h->premmap_base;
         *len = h->premmap_len;
@@ -1453,23 +1437,23 @@ _Static_assert(sizeof(AdmLogLedger) == 40u && AT(AdmLogLedger, active, 0, bool *
  * append to the pinned log finds its row and writes without a step of the leaf. */
 static AdmStatus log_io(AdmStoreHandle *h, uint64_t seq, const uint8_t *frame, size_t n, uint64_t lsn, uint64_t *out) {
     if (!h) return ADM_ERR_BAD_ARG;
-    uint8_t *logs = (uint8_t *)h->logs;
     int64_t plan = adm_sp_s_log_plan(seq, h->active_log_fd < 0 ? 0 : h->active_log_seq, frame != NULL, lsn, n,
                                      h->poisoned, h->writable);
     if (plan < 0) return (AdmStatus)plan;
     char name[64];
-    (void)adm_s_fmt_log_name(seq, (uint8_t *)name, sizeof(name));
-    int64_t w[7] = { frame ? IO_ADMIT : IO_ADMIT_FLUSH, h->active_log_fd, 0, 0, plan };
-    int64_t idx = plan ? -1 : adm_s_log_ledger_op(logs, sizeof(h->logs), seq, 0, 0, 0);
+    (void)adm_s_fmt_log_name(seq, RW_BYTES(name));
+    int64_t route = adm_sp_s_log_route(frame != NULL, plan);
+    int64_t w[7] = { route & 15, h->active_log_fd, 0, 0, plan };
+    int64_t idx = plan ? -1 : adm_s_log_ledger_op(RW_BYTES(h->logs), seq, 0, 0, 0);
     AdmStatus st = idx < 0 ? run_io(h, name, w, NULL, 0, seq) : ADM_OK;
     if (st != ADM_OK) return st;
     if (idx < 0) idx = w[2];
-    int64_t pos = frame ? adm_sp_s_log_step(logs, sizeof(h->logs), idx, 0, n, lsn) : 0;
+    int64_t pos = frame ? adm_sp_s_log_step(RW_BYTES(h->logs), idx, 0, n, lsn) : 0;
     if (pos < 0) return ADM_ERR_BAD_ARG;
     st = frame ? write_all(h->store, h, (int)w[1], name, frame, n, pos)
-               : run_io(h, name, (int64_t[7]){ plan ? IO_SYNC_CLOSE : IO_SYNC, w[1] }, NULL, 0, 0);
+               : run_io(h, name, (int64_t[7]){ (route >> 4) & 15, w[1] }, NULL, 0, 0);
     if (st != ADM_OK) return st;
-    pos = adm_sp_s_log_step(logs, sizeof(h->logs), idx, frame ? 1 : 3, n, lsn); /* the new end or the flushed LSN */
+    pos = adm_sp_s_log_step(RW_BYTES(h->logs), idx, route >> 8, n, lsn); /* the new end or the flushed LSN */
     if (out) *out = (uint64_t)pos;
     return ADM_OK;
 }
@@ -1510,7 +1494,7 @@ AdmStatus adm_store_handle_delete_file(AdmStoreHandle *h, const char *fname) {
                                   h->poisoned, h->writable, h->mutation_prepared);
     if (seq < 0) return (AdmStatus)seq;
     (void)run_io(h, fname, (int64_t[7]){ IO_CLOSE }, NULL, 0, 0);
-    if (seq) (void)adm_s_log_ledger_op((uint8_t *)h->logs, sizeof(h->logs), seq, 0, 0, 2);
+    if (seq) (void)adm_s_log_ledger_op(RW_BYTES(h->logs), seq, 0, 0, 2);
     int st = safe_unlinkat(h->store, h->ed_fd, fname, false);
     return st < 0 ? (AdmStatus)st : ADM_OK;
 }
@@ -1519,8 +1503,7 @@ AdmStatus adm_store_handle_list_engine_files(AdmStoreHandle *h, char names[][64]
     if (!h || !out_count || (!names && cap)) return ADM_ERR_BAD_ARG;
     int64_t rows_len = cap > INT64_MAX / sizeof(*names) ? INT64_MAX : cap * sizeof(*names);
     int64_t cr = !h->cached_eng_valid ? -1 : /* A failed one-shot handoff rescans the directory. */
-        adm_sp_s_rows_copy((uint8_t *)names, rows_len, (const uint8_t *)h->cached_eng_files,
-                           sizeof(h->cached_eng_files), h->cached_eng_cnt, sizeof(*names));
+        adm_sp_s_rows_copy((uint8_t *)names, rows_len, RO_BYTES(h->cached_eng_files), h->cached_eng_cnt, sizeof(*names));
     h->cached_eng_valid = false;
     ListRowsCtx ctx = { (uint8_t *)names, NULL, rows_len, (cr > 0) ? (int32_t)cr : 0, sizeof(*names) };
     int rc = (cr >= 0) ? 0 : walk_dir_entries(h->ed_fd, true, list_rows_visit, &ctx);
@@ -1531,19 +1514,19 @@ AdmStatus adm_store_handle_list_engine_files(AdmStoreHandle *h, char names[][64]
 uint32_t adm_store_handle_open_fd_count(const AdmStoreHandle *h) {
     if (h == NULL) return 0u;
     int64_t fds[6] = { h->root_fd, h->name_fd, h->ed_fd, h->m0_fd, h->m1_fd, h->active_log_fd };
-    return (uint32_t)adm_s_store_handle_guard(0, (const uint8_t *)h->cache, (int64_t)sizeof(h->cache), NULL, 0, fds);
+    return (uint32_t)adm_s_store_handle_guard(0, RO_BYTES(h->cache), NULL, 0, fds);
 }
 
 void adm_store_handle_close(AdmStoreHandle *h) {
     if (h == NULL) return;
     for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++)
         if (h->cache[i].used) close(h->cache[i].fd);
-    close_result(adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), 0), 0);
+    close_result(adm_sp_s_handle_state(RW_BYTES(*h), 0), 0);
     handle_drop_products(h);
     free(h->early_flushed);
     AdmNameDirScope nd = { h->store, h->enc_name, h->root_fd, h->name_fd, h->lock_held };
     name_dir_scope_close(&nd);
-    (void)adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), 4);
+    (void)adm_sp_s_handle_state(RW_BYTES(*h), 4);
 }
 
 /* S9 destruction (section 5.3). */
@@ -1564,7 +1547,11 @@ _Static_assert(sizeof(AdmEdClass) == 944 && ED_AT(state, 0) && ED_AT(has_destroy
                ADM_ED_UNSTABLE == 4 && ADM_ED_CORRUPT == 5 && ADM_ED_GARBAGE == 6 && ADM_MMAP_FLAG_RANDOM == 0x0200 &&
                ADM_ERR_DURABILITY_UNAVAILABLE == -8 && sizeof(void *) == 8u && sizeof(long) == 8u &&
                AT(AdmSlotHeader, generation, 0, uint64_t *) && AT(AdmSlotHeader, heap_budget, 16, int64_t *) &&
-               AT(AdmCreationRec, heap_budget, 8, uint64_t *),
+               AT(AdmCreationRec, heap_budget, 8, uint64_t *) &&
+               sizeof(AdmCreationRec) == 280 && AT(AdmCreationRec, mode, 0, uint8_t *) && AT(AdmCreationRec, cls, 1, uint8_t *) &&
+               AT(AdmCreationRec, ed_id, 16, char (*)[17]) && AT(AdmCreationRec, enc_name, 33, char (*)[241]) &&
+               sizeof(AdmDestroyRec) == 260 && AT(AdmDestroyRec, mode, 0, uint8_t *) && AT(AdmDestroyRec, cls, 1, uint8_t *) &&
+               AT(AdmDestroyRec, ed_id, 2, char (*)[17]) && AT(AdmDestroyRec, enc_name, 19, char (*)[241]),
                "AdmEdClass & store_leaf_s constants + LP64 signedness");
 _Static_assert(sizeof(AdmStoreHandle) == 4736 && H_AT(ed_id, 370, char (*)[17]) && H_AT(dur_mode, 387, uint8_t *) &&
                H_AT(dur_class, 388, uint8_t *) && H_AT(heap_budget, 392, uint64_t *) &&
@@ -1597,7 +1584,7 @@ static AdmStatus retire_editions(AdmNameDirScope *nd, EdBatch *b, bool create) {
     for (size_t i = 0; i < n; i++) {
         AdmEdClass *r = &b->rows[i];
         st = adm_store_classify_edition(store, fd, name, b->dirs[i], r);
-        if (st == ADM_OK && create) st = (AdmStatus)adm_s_create_check_editions((const uint8_t *)r, sizeof(*r), 1);
+        if (st == ADM_OK && create) st = (AdmStatus)adm_s_create_check_editions(RO_BYTES(*r), 1);
         if (st != ADM_OK) return st;
     }
     uint8_t mc[128] = {0}, act[64], ops[128];
@@ -1651,7 +1638,7 @@ static AdmStatus vec_check_parent_outside_managed(const AdmStoreHandle *h, int p
     uint64_t ids[6] = { cached ? h->ed_dev : st.st_dev, cached ? h->ed_ino : st.st_ino,
                         stage ? vs.st_dev : 0, stage ? vs.st_ino : 0 };
     for (int d = 0, cur = pfd; ; d++) { /* The caller retains pfd. */
-        int step = fstat(cur, &st) ? -1 : adm_sp_s_ascend((uint8_t *)ids, sizeof(ids), stage, d, st.st_dev, st.st_ino);
+        int step = fstat(cur, &st) ? -1 : adm_sp_s_ascend(RW_BYTES(ids), stage, d, st.st_dev, st.st_ino);
         int next = step > 0 ? openat(cur, "..", O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;
         if (cur != pfd) close(cur);
         if (next < 0) return step == 0 ? ADM_OK : ADM_ERR_BAD_ARG;
@@ -1666,7 +1653,7 @@ AdmStatus adm_store_vec_split_and_check_parent(const AdmStoreHandle *h, const ch
     if (!h || !path || !path[0] || !out_parent_fd || !out_leaf || leaf_cap < 4u) return ADM_ERR_BAD_ARG;
     *out_parent_fd = -1; out_leaf[0] = '\0';
     int64_t pv[4] = {0};
-    if (adm_s_path_split_parent((const uint8_t *)path, (int64_t)strlen(path), (int64_t)leaf_cap, pv) == 0) return ADM_ERR_BAD_ARG;
+    if (adm_s_path_split_parent(RO_CSTR(path), (int64_t)leaf_cap, pv) == 0) return ADM_ERR_BAD_ARG;
     if ((uint64_t)reserve_fds + adm_store_handle_open_fd_count(h) > 23) return ADM_ERR_CAPACITY_EXCEEDED;
     char *pdir = pv[0] == 2 ? strndup(path, (size_t)pv[1]) : NULL;
     const char *dir = pv[0] == 2 ? pdir : (pv[0] == 0) ? "." : "/";

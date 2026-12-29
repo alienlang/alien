@@ -509,13 +509,10 @@
   ;; Wave 12Z C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
   ;; exact first failure line the slim whitebox driver must print for it).
   (def z-c-mutants () -> (list (vec any))
-    (list (vec "unknown boot keeps its pointer" "*out = ok ? (const uint8_t *)src : NULL;"
+    (list (vec "unknown boot keeps its pointer" "*out = n < 0 ? NULL : (const uint8_t *)src;"
                "*out = (const uint8_t *)src;" "304")
-          (vec "mode 2 boot reads as known" "((store->faults.override_boot_mode != 2) && store->boot_known)"
-               "store->boot_known" "305")
-          (vec "invalid override boot accepted" "adm_sp_s_boot_ok((const uint8_t *)src, sl) != 0" "sl > 0" "304")
-          (vec "known boot named as unknown" "(int64_t)sizeof(fname), b, bl) > 0)"
-               "(int64_t)sizeof(fname), NULL, bl) > 0)" "306")
+          (vec "known boot named as unknown" "RW_BYTES(fname), b, bl) > 0)"
+               "RW_BYTES(fname), NULL, bl) > 0)" "306")
           (vec ".write-failed records an unknown boot"
                "rec.boot_known = adm_store_boot_id(store, rec.boot_id, sizeof(rec.boot_id));" "rec.boot_known = false;"
                "310")

@@ -1,0 +1,411 @@
+;;; Direct checks for the six POSIX planners moved to Typed Alien-S (io_seed,
+;;; identity_matches, open_pins, log_route, marker_rec, boot_len). Each leaf gets
+;;; direct unit, NULL, short-buffer, exact-last-good, first-bad and overflow rows.
+;;; This module runs last in the hosted bridge so earlier mismatch indices keep
+;;; their pinned first-failure lines for the mutant gates.
+
+(module posix_pure_drivers.bridge_six
+  (export run-six)
+  (import posix_pure_drivers.driver_support :as d)
+
+  ;; ---- log_route: pure integer routing, no slices ----
+
+  ;; One route case: app and plan map to admit, sync and commit fields.
+  (def- route-case ((st int) (app int) (plan int) (want int) (id i64)) -> i64 (!io !ffi)
+    (d/eq st "posix log_route" id (d/log-route app plan) want))
+
+  (def- run-log-route ((st int)) -> i64 (!io !ffi)
+    ;; Direct unit: the four (app, plan) cells.
+    (route-case st 0 0 906 0)
+    (route-case st 1 0 389 1)
+    (route-case st 0 1 922 2)
+    (route-case st 1 1 405 3)
+    ;; Nonzero app and plan values route like 1 (NULL and short-buffer are N/A:
+    ;; this leaf takes no slices, so there is nothing to be NULL or short).
+    (route-case st 2 0 389 4)
+    (route-case st 0 -1 922 5)
+    (route-case st -1 -1 405 6)
+    ;; Exact-last-good and first-bad on the 0 versus nonzero boundary.
+    (route-case st 0 0 906 7)
+    (route-case st 1 0 389 8)
+    ;; Overflow: 64-bit extremes still route as nonzero.
+    (route-case st 9223372036854775807 0 389 9)
+    (route-case st -9223372036854775808 0 389 10)
+    (route-case st 0 9223372036854775807 922 11)
+    (route-case st 0 -9223372036854775808 922 12)
+    (route-case st 9223372036854775807 9223372036854775807 405 13))
+
+  ;; ---- identity_matches: rechecked directory identity ----
+
+  ;; One identity case over a fresh 944-byte row.
+  (def- ident-case ((st int) (dev int) (ino int) (ed-dev int) (ed-ino int) (want int) (id i64)) -> i64 (!io !ffi)
+    (let ((ed (d/buf 944)))
+      (d/fill ed 0 944)
+      (ffi-write-u64 ed 928 ed-dev)
+      (ffi-write-u64 ed 936 ed-ino)
+      (d/eq st "posix identity" id (d/identity-matches ed 944 dev ino) want)
+      (d/free ed)))
+
+  (def- run-identity ((st int)) -> i64 (!io !ffi)
+    ;; Direct unit: match, dev mismatch, ino mismatch, both mismatch.
+    (ident-case st 7 11 7 11 1 0)
+    (ident-case st 8 11 7 11 0 1)
+    (ident-case st 7 12 7 11 0 2)
+    (ident-case st 8 12 7 11 0 3)
+    ;; High bits are significant (dev 1 versus 1 + 2^32).
+    (ident-case st 1 5 4294967297 5 0 4)
+    (ident-case st 4294967297 5 4294967297 5 1 5)
+    ;; NULL and short-buffer.
+    (d/eq st "posix identity" 6 (d/identity-matches 0 944 7 11) 0)
+    (let ((ed (d/buf 944)))
+      (d/fill ed 0 944)
+      (ffi-write-u64 ed 928 7)
+      (ffi-write-u64 ed 936 11)
+      (d/eq st "posix identity" 7 (d/identity-matches ed 943 7 11) 0)
+      (d/eq st "posix identity" 8 (d/identity-matches ed -1 7 11) 0)
+      ;; Exact-last-good (944) and first-bad (943).
+      (d/eq st "posix identity" 9 (d/identity-matches ed 944 7 11) 1)
+      (d/free ed))
+    ;; Overflow lengths still read the same two words when the pointer is valid.
+    (let ((ed (d/buf 944)))
+      (d/fill ed 0 944)
+      (ffi-write-u64 ed 928 7)
+      (ffi-write-u64 ed 936 11)
+      (d/eq st "posix identity" 10 (d/identity-matches ed 9223372036854775807 7 11) 1)
+      (d/eq st "posix identity" 11 (d/identity-matches ed 9223372036854775807 8 11) 0)
+      (d/free ed)))
+
+  ;; ---- open_pins: pinned file I/O setup ----
+
+  ;; One open-pins case: writable flag, saw mask, expected return and w[0].
+  (def- pins-case ((st int) (wr int) (saw int) (want int) (want-w0 int) (id i64)) -> i64 (!io !ffi)
+    (let ((h (d/buf 4736)) (w (d/buf 56)))
+      (d/fill h 0 4736)
+      (d/fill w 0 56)
+      (ffi-write-u8 h 400 wr)
+      (let ((got (d/open-pins h 4736 w 56 saw)))
+        (d/eq st "posix open_pins" id got want)
+        (d/eq st "posix open_pins w0" id (d/word w 0) want-w0)
+        (d/eq st "posix open_pins w1" id (d/word w 1) -1)
+        (d/eq st "posix open_pins w3" id (d/word w 3) (* saw 256)))
+      (d/free-all (list h w))))
+
+  (def- run-open-pins ((st int)) -> i64 (!io !ffi)
+    ;; Direct unit: read-only versus writable, saw with and without bit 16.
+    (pins-case st 0 0 0 11 0)
+    (pins-case st 1 0 0 12 1)
+    (pins-case st 0 16 0 11 2)
+    (pins-case st 1 16 1 12 3)
+    (pins-case st 1 17 1 12 4)
+    (pins-case st 1 32 0 12 5)
+    ;; NULL, short-buffer, negative lengths: refuse with 0 and leave w alone.
+    (let ((h (d/buf 4736)) (w (d/buf 56)))
+      (d/fill h 0 4736)
+      (ffi-write-u8 h 400 1)
+      (d/fill-a5 w 56)
+      (let ((exp (d/buf 56)))
+        (d/fill-a5 exp 56)
+        (d/eq st "posix open_pins" 6 (d/open-pins 0 4736 w 56 16) 0)
+        (d/eq st "posix open_pins bytes" 6 (d/same w exp 56) 1)
+        (d/eq st "posix open_pins" 7 (d/open-pins h 4736 0 56 16) 0)
+        (d/eq st "posix open_pins bytes" 7 (d/same w exp 56) 1)
+        (d/eq st "posix open_pins" 8 (d/open-pins h 4735 w 56 16) 0)
+        (d/eq st "posix open_pins bytes" 8 (d/same w exp 56) 1)
+        (d/eq st "posix open_pins" 9 (d/open-pins h 4736 w 55 16) 0)
+        (d/eq st "posix open_pins bytes" 9 (d/same w exp 56) 1)
+        (d/eq st "posix open_pins" 10 (d/open-pins h -1 w 56 16) 0)
+        (d/eq st "posix open_pins bytes" 10 (d/same w exp 56) 1)
+        (d/eq st "posix open_pins" 15 (d/open-pins h 4736 w -1 16) 0)
+        (d/eq st "posix open_pins bytes" 15 (d/same w exp 56) 1)
+        ;; Exact-last-good (4736 and 56) still admits.
+        (d/fill w 0 56)
+        (d/eq st "posix open_pins" 11 (d/open-pins h 4736 w 56 16) 1)
+        (d/eq st "posix open_pins w0" 11 (d/word w 0) 12)
+        (d/free-all (list h w exp))))
+    ;; Overflow saw: -1 carries bit 16, large masks shift without wrapping the check.
+    (pins-case st 1 -1 1 12 12)
+    (pins-case st 0 -1 0 11 13)
+    (pins-case st 1 36028797018963967 1 12 14))
+
+  ;; ---- io_seed: file-step lookup seed ----
+
+  ;; Zeroed handle and word vector, then the caller sets the interesting bytes.
+  (def- seed-buffers () -> (vec any) (!io !ffi)
+    (let ((h (d/buf 4736)) (w (d/buf 56)))
+      (d/fill h 0 4736)
+      (d/fill w 0 56)
+      (vec h w)))
+
+  ;; One seed case with explicit handle bytes and word setup. Returns nothing;
+  ;; the caller names the expected return and w[3] bits.
+  (def- seed-case ((st int) (poison int) (dmode int) (dirty int) (wr int) (early int)
+                   (w0 int) (slot int) (w3 int) (rc int)
+                   (used int) (cdirty int) (cwr int)
+                   (want-r int) (want-bits int) (id i64)) -> i64 (!io !ffi)
+    (let* ((b (seed-buffers)) (h (at b 0)) (w (at b 1)))
+      (ffi-write-u8 h 417 poison)
+      (ffi-write-u8 h 387 dmode)
+      (ffi-write-u8 h 418 dirty)
+      (ffi-write-u8 h 400 wr)
+      (if (= early 0) 0 (ffi-write-u64 h 1896 1))
+      (d/set-word w 0 w0)
+      (d/set-word w 2 slot)
+      (d/set-word w 3 w3)
+      ;; Seed the would-be cache address for slot -1 and slot 16 as well as real slots.
+      ;; A dropped or relaxed slot bound then folds nonzero sentinel bytes and fails,
+      ;; instead of reading zeros and passing by accident.
+      (let ((sb (+ 480 (* 88 slot))))
+        (if (and (>= slot -1) (<= slot 16))
+          (progn (ffi-write-u8 h sb used)
+                 (ffi-write-u8 h (+ sb 9) cdirty)
+                 (ffi-write-u8 h (+ sb 8) cwr))
+          0))
+      (let ((got (d/io-seed h 4736 w 56 rc)))
+        (d/eq st "posix io_seed" id got want-r)
+        (d/eq st "posix io_seed bits" id (d/word w 3) want-bits))
+      (d/free-all (list h w))))
+
+  (def- run-io-seed ((st int)) -> i64 (!io !ffi)
+    ;; Direct unit: read-only handle seeds bit 64, no cache bits on a clean slot.
+    (seed-case st 0 0 0 0 0 0 0 0 0 0 0 0 0 64 0)
+    ;; Poisoned, durable, dirty, early-flushed bits accumulate.
+    (seed-case st 1 0 0 0 0 0 0 0 0 0 0 0 0 65 1)
+    (seed-case st 0 1 0 0 0 0 0 0 0 0 0 0 0 66 2)
+    (seed-case st 0 0 1 0 0 0 0 0 0 0 0 0 0 68 3)
+    (seed-case st 0 0 0 1 0 0 0 0 0 0 0 0 0 0 4)
+    (seed-case st 0 0 0 0 1 0 0 0 0 0 0 0 0 192 5)
+    (seed-case st 1 1 1 0 1 0 0 7 0 0 0 0 0 199 6)
+    ;; Cache slot bits: used, dirty and writable widen the return.
+    (seed-case st 0 0 0 0 0 0 0 0 0 1 0 0 2 64 7)
+    (seed-case st 0 0 0 0 0 0 0 0 0 1 1 1 14 64 8)
+    ;; Caller bits are preserved (OR, not overwrite).
+    (seed-case st 0 0 0 0 0 0 0 256 0 0 0 0 0 320 9)
+    ;; First-bad bounds skip the cache fold, but every row seeds nonzero bytes at the
+    ;; address the fold would read. Relaxing w0 to 6, rc to 17 or slot to 17 (or
+    ;; deleting a clause) therefore changes the return. Slot 16 would read h[1888],
+    ;; h[1897] and h[1896]; those sentinels overlap lru_clock and the nonzero
+    ;; early-flushed pointer, so the preserved w[3] bits are 64 + 128, not 64 alone.
+    (seed-case st 0 0 0 0 0 6 0 0 0 1 1 1 0 64 10)
+    (seed-case st 0 0 0 0 0 0 0 0 16 1 1 1 16 64 11)
+    (seed-case st 0 0 0 0 0 0 16 0 0 1 1 1 0 192 12)
+    ;; Exact-last-good bounds still fold, one bound at a time. Tightening w0 to 4,
+    ;; rc to 15 (as u< 15) or slot to 15 (as u< 15) changes each matching return.
+    ;; The rc row needs care, because rc 15 already has bits 1..3 set and boolean
+    ;; cache bytes would fold invisibly. Its used byte is therefore 8, which the
+    ;; leaf shifts to bit 4; the leaf takes bytes and does not assume C booleans.
+    (seed-case st 0 0 0 0 0 5 0 0 0 1 1 1 14 64 21)
+    (seed-case st 0 0 0 0 0 0 0 0 15 8 1 1 31 64 22)
+    (seed-case st 0 0 0 0 0 0 15 0 0 1 1 1 14 64 23)
+    ;; Negative kind, rc and slot are huge unsigned values, so none of them folds.
+    ;; Slot -1 would read h[392], h[401] and h[400]; the last sentinel is the
+    ;; writable byte, which is why this row has no read-only bit in w[3].
+    (seed-case st 0 0 0 0 0 -1 0 0 0 1 1 1 0 64 24)
+    (seed-case st 0 0 0 0 0 0 0 0 -1 1 1 1 -1 64 25)
+    (seed-case st 0 0 0 0 0 0 -1 0 0 1 1 1 0 0 26)
+    ;; NULL, short-buffer, negative lengths: -1 with w untouched.
+    (let* ((b (seed-buffers)) (h (at b 0)) (w (at b 1)) (exp (d/buf 56)))
+      (d/fill-a5 w 56)
+      (d/fill-a5 exp 56)
+      (d/eq st "posix io_seed" 13 (d/io-seed 0 4736 w 56 0) -1)
+      (d/eq st "posix io_seed bytes" 13 (d/same w exp 56) 1)
+      (d/eq st "posix io_seed" 14 (d/io-seed h 4736 0 56 0) -1)
+      (d/eq st "posix io_seed bytes" 14 (d/same w exp 56) 1)
+      (d/eq st "posix io_seed" 15 (d/io-seed h 4735 w 56 0) -1)
+      (d/eq st "posix io_seed bytes" 15 (d/same w exp 56) 1)
+      (d/eq st "posix io_seed" 16 (d/io-seed h 4736 w 55 0) -1)
+      (d/eq st "posix io_seed bytes" 16 (d/same w exp 56) 1)
+      (d/eq st "posix io_seed" 17 (d/io-seed h -1 w 56 0) -1)
+      (d/eq st "posix io_seed bytes" 17 (d/same w exp 56) 1)
+      ;; Exact-last-good (4736 and 56) still seeds.
+      (d/fill h 0 4736)
+      (d/fill w 0 56)
+      (d/eq st "posix io_seed" 18 (d/io-seed h 4736 w 56 0) 0)
+      (d/eq st "posix io_seed bits" 18 (d/word w 3) 64)
+      (d/free-all (list h w exp)))
+    ;; Overflow lengths with a valid pointer still seed from the same bytes.
+    (let* ((b (seed-buffers)) (h (at b 0)) (w (at b 1)))
+      (ffi-write-u8 h 400 0)
+      (d/eq st "posix io_seed" 19 (d/io-seed h 9223372036854775807 w 56 0) 0)
+      (d/eq st "posix io_seed bits" 19 (d/word w 3) 64)
+      (d/eq st "posix io_seed" 20 (d/io-seed h 4736 w 9223372036854775807 0) 0)
+      (d/eq st "posix io_seed bits" 20 (d/word w 3) 64)
+      (d/free-all (list h w))))
+
+  ;; ---- marker_rec: creation and destruction record bodies ----
+
+  ;; 16-hex id (17 bytes with NUL) shared by the marker cases.
+  (def- marker-id () -> int (!io !ffi) (d/bytes "0123456789abcdef"))
+
+  ;; One creation case: exact 280-byte record, budget published at offset 8.
+  (def- marker-create ((st int) (mode int) (cls int) (budget int) (nm str) (id i64)) -> i64 (!io !ffi)
+    (let ((rec (d/buf 280)) (iid (marker-id)) (n (d/bytes nm)))
+      (d/fill-a5 rec 280)
+      (let ((got (d/marker-rec rec 280 0 mode cls budget iid 17 n (fx+ (len nm) 1))))
+        (d/eq st "posix marker_rec" id got 0)
+        (d/eq st "posix marker_rec mode" id (ffi-read-u8 rec 0) mode)
+        (d/eq st "posix marker_rec cls" id (ffi-read-u8 rec 1) cls)
+        (d/eq st "posix marker_rec budget" id (ffi-read-u64 rec 8) budget)
+        (d/eq st "posix marker_rec id" id (d/same (+ rec 16) iid 17) 1)
+        (d/eq st "posix marker_rec name" id (d/same (+ rec 33) n (fx+ (len nm) 1)) 1))
+      (d/free-all (list rec iid n))))
+
+  ;; One destruction case: exact 260-byte record, no budget write.
+  (def- marker-destroy ((st int) (mode int) (cls int) (nm str) (id i64)) -> i64 (!io !ffi)
+    (let ((rec (d/buf 260)) (iid (marker-id)) (n (d/bytes nm)))
+      (d/fill-a5 rec 260)
+      (let ((got (d/marker-rec rec 260 1 mode cls 999 iid 17 n (fx+ (len nm) 1))))
+        (d/eq st "posix marker_rec" id got 0)
+        (d/eq st "posix marker_rec mode" id (ffi-read-u8 rec 0) mode)
+        (d/eq st "posix marker_rec cls" id (ffi-read-u8 rec 1) cls)
+        ;; Offset 8 is id[6] ('6' = 54) for destruction: the budget (999) is ignored.
+        (d/eq st "posix marker_rec nobudget" id (ffi-read-u8 rec 8) 54)
+        (d/eq st "posix marker_rec id" id (d/same (+ rec 2) iid 17) 1)
+        (d/eq st "posix marker_rec name" id (d/same (+ rec 19) n (fx+ (len nm) 1)) 1))
+      (d/free-all (list rec iid n))))
+
+  (def- run-marker ((st int)) -> i64 (!io !ffi)
+    ;; Direct unit: 280-byte creation with budget, 260-byte destruction without.
+    (marker-create st 1 2 12345678 "hello" 0)
+    (marker-destroy st 3 4 "world" 1)
+    ;; A 280-byte destruction buffer also passes.
+    (let ((rec (d/buf 280)) (iid (marker-id)) (n (d/bytes "hello")))
+      (d/fill-a5 rec 280)
+      (d/eq st "posix marker_rec" 2 (d/marker-rec rec 280 7 1 2 0 iid 17 n 6) 0)
+      (d/eq st "posix marker_rec mode" 2 (ffi-read-u8 rec 0) 1)
+      (d/free-all (list rec iid n)))
+    ;; NULL slices refuse without touching the record.
+    (let ((rec (d/buf 280)) (iid (marker-id)) (n (d/bytes "hello")) (exp (d/buf 280)))
+      (d/fill-a5 rec 280)
+      (d/fill-a5 exp 280)
+      (d/eq st "posix marker_rec" 3 (d/marker-rec 0 280 0 1 2 0 iid 17 n 6) -1)
+      (d/eq st "posix marker_rec bytes" 3 (d/same rec exp 280) 1)
+      (d/eq st "posix marker_rec" 4 (d/marker-rec rec 280 0 1 2 0 0 17 n 6) -1)
+      (d/eq st "posix marker_rec" 5 (d/marker-rec rec 280 0 1 2 0 iid 17 0 6) -1)
+      (d/eq st "posix marker_rec bytes" 5 (d/same rec exp 280) 1)
+      (d/free-all (list rec iid n exp)))
+    ;; Short-buffer: 279 refuses creation, 259 refuses destruction.
+    (let ((rec (d/buf 280)) (iid (marker-id)) (n (d/bytes "hello")) (exp (d/buf 280)))
+      (d/fill-a5 rec 280)
+      (d/fill-a5 exp 280)
+      (d/eq st "posix marker_rec" 6 (d/marker-rec rec 279 0 1 2 0 iid 17 n 6) -1)
+      (d/eq st "posix marker_rec bytes" 6 (d/same rec exp 280) 1)
+      (d/free-all (list rec iid n exp)))
+    (let ((rec (d/buf 260)) (iid (marker-id)) (n (d/bytes "hello")) (exp (d/buf 260)))
+      (d/fill-a5 rec 260)
+      (d/fill-a5 exp 260)
+      (d/eq st "posix marker_rec" 7 (d/marker-rec rec 259 1 1 2 0 iid 17 n 6) -1)
+      (d/eq st "posix marker_rec bytes" 7 (d/same rec exp 260) 1)
+      ;; Exact-last-good: 280 for creation, 260 for destruction.
+      (d/eq st "posix marker_rec" 8 (d/marker-rec rec 260 1 1 2 0 iid 17 n 6) 0)
+      (d/free-all (list rec iid n exp)))
+    ;; A 260-byte creation buffer still refuses (needs 280).
+    (let ((rec (d/buf 260)) (iid (marker-id)) (n (d/bytes "hello")))
+      (d/fill-a5 rec 260)
+      (d/eq st "posix marker_rec" 9 (d/marker-rec rec 260 0 1 2 0 iid 17 n 6) -1)
+      (d/free-all (list rec iid n)))
+    ;; First-bad and overflow on id, name, mode and cls.
+    (let ((rec (d/buf 280)) (iid (marker-id)) (n (d/bytes "hello")) (exp (d/buf 280)))
+      (d/fill-a5 rec 280)
+      (d/fill-a5 exp 280)
+      (d/eq st "posix marker_rec" 10 (d/marker-rec rec 280 0 1 2 0 iid 16 n 6) -1)
+      (d/eq st "posix marker_rec" 11 (d/marker-rec rec 280 0 1 2 0 iid 18 n 6) -1)
+      (d/eq st "posix marker_rec" 12 (d/marker-rec rec 280 0 256 2 0 iid 17 n 6) -1)
+      (d/eq st "posix marker_rec" 13 (d/marker-rec rec 280 0 1 256 0 iid 17 n 6) -1)
+      (d/eq st "posix marker_rec" 14 (d/marker-rec rec 280 0 -1 2 0 iid 17 n 6) -1)
+      (d/eq st "posix marker_rec bytes" 14 (d/same rec exp 280) 1)
+      ;; Negative class and lengths refuse too; the record stays at its noise fill.
+      (d/eq st "posix marker_rec" 18 (d/marker-rec rec 280 0 1 -1 0 iid 17 n 6) -1)
+      (d/eq st "posix marker_rec" 19 (d/marker-rec rec 280 0 1 2 0 iid -1 n 6) -1)
+      (d/eq st "posix marker_rec" 20 (d/marker-rec rec 280 0 1 2 0 iid 17 n -1) -1)
+      (d/eq st "posix marker_rec" 21 (d/marker-rec rec -1 0 1 2 0 iid 17 n 6) -1)
+      (d/eq st "posix marker_rec bytes" 21 (d/same rec exp 280) 1)
+      (d/free-all (list rec iid n exp)))
+    ;; Exact-last-good mode and class: 255 is a byte, while 256 above refused.
+    (marker-create st 255 255 7 "hello" 17)
+    (let ((rec (d/buf 280)) (iid (marker-id)) (bignm (d/buf 242)) (exp (d/buf 280)))
+      (d/fill bignm 97 242)
+      (ffi-write-u8 bignm 240 0)
+      (d/fill-a5 rec 280)
+      (d/fill-a5 exp 280)
+      ;; 241-byte name (240 chars plus NUL) is the exact-last-good; 242 refuses.
+      ;; Refill the record before the refused call, so the byte check proves that
+      ;; the refusal itself left all 280 bytes untouched.
+      (d/eq st "posix marker_rec" 15 (d/marker-rec rec 280 0 1 2 0 iid 17 bignm 241) 0)
+      (d/fill-a5 rec 280)
+      (d/eq st "posix marker_rec" 16 (d/marker-rec rec 280 0 1 2 0 iid 17 bignm 242) -1)
+      (d/eq st "posix marker_rec bytes" 16 (d/same rec exp 280) 1)
+      (d/free-all (list rec iid bignm exp)))
+    ;; A 241-byte name in a 260-byte destruction record writes byte 259, the exact
+    ;; end of AdmDestroyRec. The NUL there replaces the noise fill.
+    (let ((rec (d/buf 260)) (iid (marker-id)) (bignm (d/buf 241)))
+      (d/fill bignm 97 241)
+      (ffi-write-u8 bignm 240 0)
+      (d/fill-a5 rec 260)
+      (d/eq st "posix marker_rec" 22 (d/marker-rec rec 260 1 1 2 0 iid 17 bignm 241) 0)
+      (d/eq st "posix marker_rec end" 22 (ffi-read-u8 rec 259) 0)
+      (d/eq st "posix marker_rec name" 22 (d/same (+ rec 19) bignm 241) 1)
+      (d/free-all (list rec iid bignm))))
+
+  ;; ---- boot_len: borrowed boot id measurement ----
+
+  (def- run-boot-len ((st int)) -> i64 (!io !ffi)
+    ;; Direct unit: measured length, unknown modes refuse.
+    (let ((b (d/bytes "abc")))
+      (d/eq st "posix boot_len" 0 (d/boot-len b 4 0 1) 3)
+      (d/eq st "posix boot_len" 1 (d/boot-len b 4 0 0) -1)
+      (d/eq st "posix boot_len" 2 (d/boot-len b 4 2 1) -1)
+      (d/eq st "posix boot_len" 3 (d/boot-len b 4 2 0) -1)
+      (d/free b))
+    ;; Mode 1 validates through boot_ok.
+    (let ((good (d/bytes "bootA")) (badm (d/bytes ".")))
+      (d/eq st "posix boot_len" 4 (d/boot-len good 6 1 0) 5)
+      (d/eq st "posix boot_len" 5 (d/boot-len badm 2 1 1) -1)
+      (d/free-all (list good badm)))
+    ;; NULL boot never dereferences: (NULL, 129, 0, 1) is -1.
+    (d/eq st "posix boot_len" 6 (d/boot-len 0 129 0 1) -1)
+    (d/eq st "posix boot_len" 7 (d/boot-len 0 0 1 1) -1)
+    (d/eq st "posix boot_len" 8 (d/boot-len 0 0 2 0) -1)
+    ;; Negative and extreme lengths refuse without reading.
+    (let ((b (d/bytes "abc")))
+      (d/eq st "posix boot_len" 9 (d/boot-len b -1 0 1) -1)
+      (d/eq st "posix boot_len" 10 (d/boot-len b -9223372036854775808 0 1) -1)
+      ;; Exact-last-good and first-bad around the 128-byte boot id ceiling (mode 1).
+      (d/free b))
+    (let ((b128 (d/buf 129)) (b129 (d/buf 130)))
+      (d/fill b128 97 128)
+      (ffi-write-u8 b128 128 0)
+      (d/fill b129 97 129)
+      (ffi-write-u8 b129 129 0)
+      (d/eq st "posix boot_len" 11 (d/boot-len b128 129 1 1) 128)
+      (d/eq st "posix boot_len" 12 (d/boot-len b129 130 1 1) -1)
+      (d/eq st "posix boot_len" 13 (d/boot-len b128 129 0 1) 128)
+      ;; The same 129 nonzero bytes with no NUL inside the slice are an
+      ;; unterminated override, not a 128-byte id that the scan clipped.
+      (d/eq st "posix boot_len" 17 (d/boot-len b129 129 1 1) -1)
+      (d/free-all (list b128 b129)))
+    ;; A non-NULL empty slice is known-but-empty outside mode 1, while mode 1
+    ;; rejects it through the one-byte minimum. A one-byte id is the last good
+    ;; case on that minimum, and an unterminated mode 0 slice stops exactly at
+    ;; its length even though the allocation behind it holds more nonzero bytes.
+    (let ((b (d/bytes "abc")) (one (d/bytes "a")) (raw (d/buf 8)))
+      (d/fill raw 97 8)
+      (d/eq st "posix boot_len" 18 (d/boot-len b 0 0 1) 0)
+      (d/eq st "posix boot_len" 19 (d/boot-len b 0 1 1) -1)
+      (d/eq st "posix boot_len" 20 (d/boot-len one 2 1 1) 1)
+      (d/eq st "posix boot_len" 21 (d/boot-len raw 4 0 1) 4)
+      (d/free-all (list b one raw)))
+    ;; Overflow mode and known values follow the same two-clause policy.
+    (let ((b (d/bytes "abc")))
+      (d/eq st "posix boot_len" 14 (d/boot-len b 4 3 1) 3)
+      (d/eq st "posix boot_len" 15 (d/boot-len b 4 -1 0) -1)
+      (d/eq st "posix boot_len" 16 (d/boot-len b 9223372036854775807 0 1) 3)
+      (d/free b)))
+
+  ;; All six planners, last in the bridge order.
+  (def run-six ((st int)) -> i64 (!io !ffi)
+    (run-log-route st)
+    (run-identity st)
+    (run-open-pins st)
+    (run-io-seed st)
+    (run-marker st)
+    (run-boot-len st)))
