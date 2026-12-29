@@ -8,6 +8,7 @@
 ;;; [FAIL] lines are read here and not by the runner.
 
 (import common.mlm_suite_pool :as pool)
+(import common.mlm_supervise :as sup)
 (import proc_group :as pg)
 (import result :as res)
 (import sh :as sh)
@@ -224,11 +225,33 @@
   (verdict "lost supervisor" "a worker without its supervisor fails and is ended"
            (car (pool-run "orphan" dir nil 1 (list "orphan") (list "[FAIL] demo lost supervisor: " "tally fails=1 skips=0")))))
 
+;; Prompt child statuses, even 124/137, survive supervision unchanged; private scratch and both streams are preserved.
+(def- supervision-problems ((guard (list str)) (dir str) (codes (list i64))) -> (list str) (!io !fs !fs-ro !exec !try)
+  (if (null codes) nil
+    (let* ((_m (sh/mkdir-p dir)) (code (car codes))
+           (argv (list "/bin/sh" "-c"
+                       "[ -d \"$MLM_SUPERVISED_DIR\" ] && [ \"$TMPDIR\" = \"$MLM_SUPERVISED_DIR\" ] || exit 99; printf 'out\\n'; printf 'err\\n' >&2; exit \"$1\""
+                       "supervised" (str code)))
+           (r (sh/exec-env (list (cons "MLM_SUPERVISED_DIR" "stale")) (sup/wrap guard (cat dir "/private.XXXXXXXX") argv) "")))
+      (append (need (and (pairp guard) (fx= (at r 0) code) (equal (at r 1) "out\n") (equal (at r 2) "err\n"))
+                    (cat "supervised prompt exit: want rc=" (str code) " stdout=out stderr=err, got rc=" (str (at r 0))
+                         " stdout=" (at r 1) " stderr=" (at r 2)))
+              (leftovers (list dir) 0) (supervision-problems guard dir (cdr codes))))))
+
+;; Missing host facilities skip only supervision; a missing guard on a capable host is a regression.
+(def- check-supervision ((dir str)) -> (list str) (!io !fs !fs-ro !exec !try)
+  (let ((guard (sup/guard "")))
+    (if (pairp guard) (supervision-problems guard dir (list 0 7 124 137))
+      (let ((why (sup/unavailable-reason)))
+        (if (equal why "") (list "supervision guard unavailable with all prerequisites present")
+          (progn (print (cat "[SKIP] suite_pool supervision: " why "; nested pools still checked")) nil))))))
+
 ;; A pool inside a worker ends before that worker is stopped, so its own names reach the output. A deadline that would
 ;; outlive the suite or leaves no worker a second, and an unreadable outer deadline, are refused.
 (def- case-nested ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (verdict "nested pools" "the inner pool ends first and reports its own workers, bad deadlines are refused"
-           (append (car (pool-run "nested" (cat dir "/nested") nil 1 (hung-files)
+  (verdict "nested pools and supervision" "available supervision preserves prompt statuses and streams; inner pools end first, bad deadlines are refused"
+           (append (check-supervision (cat dir "/supervised"))
+                   (car (pool-run "nested" (cat dir "/nested") nil 1 (hung-files)
                                   (list "[FAIL] demo hung plain: timeout after" "[FAIL] demo hung without SIGTERM: timeout after"
                                         "[FAIL] demo hung grandchild: timeout after" "tally fails=3 skips=2")))
                    (need (fx= (pool/max-deadline-ms) 1740000) "the longest deadline is not 1740000 ms")
@@ -525,7 +548,11 @@
               "tally fails=1 skips=1")
         (list "two failures" "echo '[FAIL] x'; echo '[FAIL] y'; echo '@@mlm-worker-done w skips=0 fails=2'; exit 1" "tally fails=2 skips=0")
         (list "all verdicts" "echo '[INFO] stdout diagnostic'; echo '[INFO] stderr diagnostic' >&2; echo '[PASS] x'; echo '[PASS-WITH-SKIPS] y' >&2; echo '[SKIP] z' >&2; echo '@@mlm-worker-done w skips=1 fails=0'"
-              "tally fails=0 skips=1")))
+              "tally fails=0 skips=1")
+        (list "one second worker" "echo '[PASS] x'; echo '@@mlm-worker-done w skips=0 fails=0'" "tally fails=0 skips=0")
+        (list "subsecond worker" "touch \"$1/ran\"" "limit below one second for worker w")
+        (list "negative worker limit" "touch \"$1/ran\"" "limit below one second for worker w")
+        (list "nonadjacent duplicate id" "touch \"$1/ran\"; echo '[PASS] x'; echo '@@mlm-worker-done w skips=0 fails=0'" "duplicate worker id w")))
 
 ;; Complete results of a worker that must report the checks of audit-wants: name, script, text. All but the last are refused.
 (def- audit-rows () -> (list (list str))
@@ -551,8 +578,12 @@
 (def- run-row ((name str) (scratch str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((script (cadr (row name (append (fault-table) (other-rows) (audit-rows)))))
          (id (cond ((equal name "path as id") "../w") ((equal name "slash in id") "a/b") ((equal name "dot in id") "a.b") (t "w")))
-         (w (shell-worker id "worker" script (list scratch) 0))
-         (make (lambda ((root str)) -> (list pool/Worker) (if (equal name "same id twice") (list w w) (list w))))
+         (limit (cond ((equal name "one second worker") 1000) ((equal name "subsecond worker") 999)
+                      ((equal name "negative worker limit") -1) (t 0)))
+         (w (shell-worker id "worker" script (list scratch) limit))
+         (make (lambda ((root str)) -> (list pool/Worker)
+                 (cond ((equal name "same id twice") (list w w))
+                       ((equal name "nonadjacent duplicate id") (list w (quick "b") w)) (t (list w)))))
          (r (if (has-row name (audit-rows))
               (pool/run-checked-pool "demo" scratch 2 30000 300 make
                                      (lambda ((_w pool/Worker) (lines (list str))) -> str (pool/check-problem (audit-wants) lines)))
@@ -572,14 +603,59 @@
       (append (need (and (fx= (at r 1) rc) (s/contains out (nth 2 (at r 0)))) (cat name ": exit " (str (at r 1)) " with " (s/trim out)))
               (row-problems (cdr rs) rc)))))
 
+;; Exact output and tallies at boundaries the ordinary fault rows only check by substring.
+(def- report-boundaries () -> (list (list str))
+  (list (list "declared failures" "[SKIP] a out\ntally fails=3 skips=2\n" "[FAIL] a bad\n[SKIP] a err\n")
+        (list "wide tally" "[FAIL] many\ntally fails=9999999999999 skips=0\n" "detail\n")
+        (list "duplicate tally" "[PASS] a\n[PASS] a\ntally fails=1 skips=0\n" "[FAIL] demo worker a: has 2 results (rc=0)\n")
+        (list "three unknown ids" "[PASS] a\n[PASS] c\n[PASS] d\n[PASS] e\ntally fails=3 skips=0\n"
+              "[FAIL] demo: unexpected result for worker id ")
+        (list "interleaved streams" "[PASS] a out\n[SKIP] b out\ntally fails=0 skips=2\n" "[SKIP] a err\n[PASS] b err\n")))
+
+;; Synthetic outcomes call the real reporter, without scheduling or timing, in deliberately reversed arrival order.
+(def- run-report-boundary ((name str)) -> i64 !io
+  (let* ((ok (lambda ((id str)) -> pool/Outcome
+               (pool/make-outcome id 0 "" (cat "[PASS] " id "\n@@mlm-worker-done " id " skips=0 fails=0\n") "")))
+         (os (cond
+               ((equal name "declared failures")
+                (list (pool/make-outcome "a" 1 "" "[SKIP] a out\n@@mlm-worker-done a skips=2 fails=3\n" "[FAIL] a bad\n[SKIP] a err\n")))
+               ((equal name "wide tally")
+                (list (pool/make-outcome "a" 1 "" "[FAIL] many\n@@mlm-worker-done a skips=0 fails=9999999999999\n" "detail\n")))
+               ((equal name "duplicate tally") (list (ok "a") (ok "a")))
+               ((equal name "three unknown ids") (list (ok "a") (ok "c") (ok "d") (ok "e")))
+               ((equal name "interleaved streams")
+                (list (pool/make-outcome "b" 0 "" "[SKIP] b out\n@@mlm-worker-done b skips=1 fails=0\n" "[PASS] b err\n")
+                      (pool/make-outcome "a" 0 "" "[PASS] a out\n@@mlm-worker-done a skips=1 fails=0\n" "[SKIP] a err\n")))
+               (t (error (cat "unknown report boundary " name)))))
+         (ws (if (equal name "interleaved streams")
+               (list (shell-worker "a" "worker a" "" nil 0) (shell-worker "b" "worker b" "" nil 0))
+               (list (shell-worker "a" "worker a" "" nil 0))))
+         (r (pool/report "demo" ws os)))
+    (print (cat "tally fails=" (str (car r)) " skips=" (str (cdr r))))
+    (if (fx= (car r) 0) 0 1)))
+
+;; Compare stdout byte-for-byte, allowing extra unknown-ID diagnostic lines only on stderr.
+(def- report-boundary-problems ((rows (list (list str)))) -> (list str) (!io !exec)
+  (if (null rows) nil
+    (let* ((q (car rows)) (r (sh/exec-cmd (list (car (sys-argv)) "--report-boundary" (car q)) ""))
+           (want (if (equal (car q) "interleaved streams") 0 1))
+           (err-ok (if (equal (car q) "three unknown ids") (s/contains (at r 2) (nth 2 q)) (equal (at r 2) (nth 2 q)))))
+      (append (need (and (fx= (at r 0) want) (equal (at r 1) (cadr q)) err-ok)
+                    (cat (car q) ": want rc=" (str want) " stdout=" (cadr q) " stderr=" (nth 2 q)
+                         ", got rc=" (str (at r 0)) " stdout=" (at r 1) " stderr=" (at r 2)))
+              (report-boundary-problems (cdr rows))))))
+
 ;; Every fault that could turn a failure into a pass is refused, and correct results are counted as they are.
 (def- case-results ((dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((_m (sh/mkdir-p dir)) (n (+ (len (fault-table)) (len (list-faults)) (len (audit-rows)) -1)) (rows (other-rows)) (audits (audit-rows))
          (run (lambda ((mode str) (table (list (list str))) (rc i64)) (row-problems (sh/run-parallel 4 (row-specs mode dir table)) rc))))
     (verdict "refused results" (cat (str n) " faults in output, records and result lists end with exit 1, ordinary failures are counted")
-             (append (run "--row" (fault-table) 1) (run "--list" (list-faults) 1) (run "--row" (list (nth 0 rows) (nth 1 rows) (nth 2 rows) (nth 3 rows) (nth 4 rows) (nth 5 rows)) 1)
+             (append (report-boundary-problems (report-boundaries)) (run "--row" (fault-table) 1) (run "--list" (list-faults) 1)
+                     (run "--row" (list (nth 0 rows) (nth 1 rows) (nth 2 rows) (nth 3 rows) (nth 4 rows) (nth 5 rows)) 1)
                      (run "--row" (list (nth 0 audits) (nth 1 audits) (nth 2 audits) (nth 3 audits)) 1)
-                     (run "--row" (list (nth 6 rows) (nth 4 audits)) 0) (run "--list" (list (list "correct results" "" "tally fails=0 skips=0")) 0)
+                     (run "--row" (list (nth 6 rows) (nth 7 rows) (nth 4 audits)) 0)
+                     (run "--row" (list (nth 8 rows) (nth 9 rows) (nth 10 rows)) 1)
+                     (run "--list" (list (list "correct results" "" "tally fails=0 skips=0")) 0)
                      (leftovers (list dir) 0)))))
 
 ;; ---- Job budget ----
@@ -632,7 +708,7 @@
 
 ;; Shares at the edges: budget, workers, share. No more than 64 workers run at once, and nobody gets less than one job.
 (def- edge-shares () -> (list (list i64))
-  (list (list 640 63 10) (list 640 64 10) (list 640 65 10) (list 640 99 10) (list 640 5000 10) (list 64 65 1) (list 128 1000 2)
+  (list (list 126 63 2) (list 126 64 1) (list 126 65 1) (list 127 64 1) (list 128 64 2) (list 640 63 10) (list 640 64 10) (list 640 65 10) (list 640 99 10) (list 640 5000 10) (list 64 65 1) (list 128 1000 2)
         (list 9999 1 9999) (list 7 0 7) (list 1 1 1) (list 0 5 1) (list 0 0 1) (list -1 5 1) (list -640 100 1) (list 5 -1 5)))
 
 ;; Problems of edge-shares.
@@ -676,14 +752,25 @@
   (if (null names) nil
     (cons (vec (car names) (list (car (sys-argv)) "--case" (car names) (cat dir "/" (car names))) nil nil 300) (case-specs (cdr names) dir))))
 
+;; Count each visible skipped sub-check, including a skip followed by a passing case verdict.
+(def- count-skips ((lines (list str)) (n i64)) -> i64
+  (if (null lines) n
+    (count-skips (cdr lines) (if (s/starts-with (car lines) "[SKIP] suite_pool ") (fx+ n 1) n))))
+
+;; The final stdout line must report a passing case or one of the two whole-case skips, not a skipped sub-check.
+(def- case-verdict-p ((name str) (last-line str)) -> bool
+  (or (s/starts-with last-line "[PASS] suite_pool ")
+      (and (equal name "no-setsid") (s/starts-with last-line "[SKIP] suite_pool no setsid: "))
+      (and (equal name "cleanup") (s/starts-with last-line "[SKIP] suite_pool cleanup failure: "))))
+
 ;; Print the cases and return (failures . skips). A case that ends without its verdict is a failure.
 (def- fold-cases ((rs (list (vec any))) (fails i64) (skips i64)) -> (pair i64 i64) !io
   (if (null rs) (cons fails skips)
-    (let* ((r (car rs)) (out (s/rstrip-nl (at r 2))) (err (s/rstrip-nl (at r 3))) (skip (s/starts-with out "[SKIP] suite_pool ")))
+    (let* ((r (car rs)) (out (s/rstrip-nl (at r 2))) (err (s/rstrip-nl (at r 3))) (lines (s/split-lines out)))
       (if (equal out "") nil (print out))
       (if (equal err "") nil (print-err err))
-      (if (and (fx= (at r 1) 0) (or skip (s/starts-with out "[PASS] suite_pool ")))
-        (fold-cases (cdr rs) fails (if skip (fx+ skips 1) skips))
+      (if (and (fx= (at r 1) 0) (case-verdict-p (at r 0) (or (car (reverse lines)) "")))
+        (fold-cases (cdr rs) fails (fx+ skips (count-skips (append lines (s/split-lines err)) 0)))
         (progn (print-err (cat "[FAIL] suite_pool case " (at r 0) ": exit " (str (at r 1)))) (fold-cases (cdr rs) (fx+ fails 1) skips))))))
 
 ;; Run every case below a fresh part of the scratch directory.
@@ -699,7 +786,7 @@
                      (lambda ((dir str)) (fold-cases (sh/run-parallel (car parsed) (case-specs (cases) dir)) 0 0)))))
            (cond
              ((fx> (car r) 0) (print-err (cat "[FAIL] suite_pool: " (str (car r)) " cases failed")) 1)
-             ((fx> (cdr r) 0) (print (cat "[PASS-WITH-SKIPS] suite_pool: " (str (cdr r)) " skipped cases above are NOT verified")) 0)
+             ((fx> (cdr r) 0) (print (cat "[PASS-WITH-SKIPS] suite_pool: " (str (cdr r)) " skipped checks above are NOT verified")) 0)
              (t (print (cat "[PASS] suite_pool: all " (str (len (cases))) " cases passed")) 0))))))))
 
 ;; Run the whole test, or the part of it that a parent process of the test asks for.
@@ -711,6 +798,7 @@
       ((equal mode "--exec") (run-kind (nth 2 rest) (nth 3 rest) (nth 4 rest)))
       ((equal mode "--row") (run-row (car rest) (cadr rest)))
       ((equal mode "--list") (run-list-fault (car rest)))
+      ((equal mode "--report-boundary") (run-report-boundary (car rest)))
       ((equal mode "--parse-jobs") (run-jobs rest))
       ((equal mode "--no-setsid")
        (if (and (null (pg/resolve-system-setsid)) (not (fx= 0 (at (sh/exec-cmd (list "/bin/sh" "-c" "command -v setsid") "") 0)))) 0 1))

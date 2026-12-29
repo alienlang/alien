@@ -16,7 +16,7 @@
 (module common.mlm_supervise
   (import sh :as sh)
   (import str :as s)
-  (export guard wrap private-dir)
+  (export guard wrap private-dir unavailable-reason)
 
   ;; Arguments: SELF and CALLER as pid:start-time, an ORPHAN directory or "", the path of each of tools, a mktemp
   ;; TEMPLATE, then the command.
@@ -106,30 +106,37 @@
            (or (and (fx= (len row) 4) (equal (list (nth 0 row) (nth 1 row) (nth 2 row)) want))
                (lists-row-p (cdr lines) want)))))
 
-  ;; The first ps in dirs that works and that no other user could replace, or nil.
-  (def- ps-in ((dirs (list str)) (stat str)) -> (? str) (!fs-ro !exec)
-    (if (null dirs) nil
-      (let ((path (cat (car dirs) "/ps")))
-        (if (and (sh/safe-exe-p path) (ps-works-p path stat)) path (ps-in (cdr dirs) stat)))))
+  ;; The first safe ps in dirs that works, or why neither the system nor PATH supplied one.
+  (def- ps-in ((dirs (list str)) (stat str) (seen bool)) -> (pair (? str) str) (!fs-ro !exec)
+    (if (null dirs) (cons nil (if seen "ps does not support pid,ppid,sid,stat columns" "ps not found"))
+      (let* ((path (cat (car dirs) "/ps")) (safe (sh/safe-exe-p path)))
+        (if (and safe (ps-works-p path stat)) (cons path "") (ps-in (cdr dirs) stat (or seen safe))))))
 
-  ;; The system ps when it works, else one from PATH that does, or nil. A nil leaves the host unsupervised: a watchdog
-  ;; with a ps that fails would find no workers to stop.
-  (def- find-ps () -> (? str) (!fs-ro !exec)
+  ;; Prefer the system ps when it works, then look for a compatible ps in PATH.
+  (def- find-ps () -> (pair (? str) str) (!fs-ro !exec)
     (let ((system (sh/sys-which "ps")) (stat (read-file "/proc/self/stat")))
-      (if (and (stringp system) (ps-works-p system stat)) system
-        (ps-in (s/split-char (sh/getenv-or "PATH" "") ":") stat))))
+      (if (and (stringp system) (ps-works-p system stat)) (cons system "")
+        (ps-in (s/split-char (sh/getenv-or "PATH" "") ":") stat (stringp system)))))
 
-  ;; The path of each tool, or nil when one is missing. The watchdog runs these paths, because PATH may lack a tool that
-  ;; the search finds in a system directory.
-  (def- tool-paths ((names (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
-    (if (null names) (reverse acc)
-      (let ((path (if (equal (car names) "ps") (find-ps) (sh/sys-which (car names)))))
-        (if (null path) nil (tool-paths (cdr names) (cons path acc))))))
+  ;; Collect the watchdog's absolute tool paths, or the first missing prerequisite. Tool lookup itself needs env.
+  (def- tool-paths ((names (list str)) (acc (list str))) -> (pair (list str) str) (!fs-ro !exec)
+    (if (null names) (cons (reverse acc) "")
+      (let* ((name (car names)) (found (if (equal name "ps") (find-ps) (cons (sh/sys-which name) (cat name " not found"))))
+             (path (car found)))
+        (if (stringp path) (tool-paths (cdr names) (cons path acc))
+          (cons nil (if (null (sh/sys-which "env")) "env not found" (cdr found)))))))
+
+  ;; Take the same host inventory for watchdog setup and skip diagnostics.
+  (def- host-tools () -> (pair (list str) str) (!fs-ro !exec)
+    (if (sh/file-p "/proc/self/stat") (tool-paths (tools) nil) (cons nil "/proc/self/stat not found")))
+
+  ;; The actual host prerequisite that prevents supervision, or an empty string on a capable host.
+  (def unavailable-reason () -> str (!fs-ro !exec) (cdr (host-tools)))
 
   ;; Identify this process and its launcher for the watchdogs of the commands it starts, or return nil where the host has
   ;; no /proc or lacks one of tools. A signal can stop just the alien-run launcher, so its death counts as this script's.
   (def guard ((orphan str)) -> (list str) (!fs-ro !exec !try)
-    (let ((paths (if (sh/file-p "/proc/self/stat") (tool-paths (tools) nil) nil)))
+    (let ((paths (car (host-tools))))
       (if (null paths)
         nil
         (let* ((stat (read-file "/proc/self/stat"))
