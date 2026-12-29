@@ -2,20 +2,56 @@
 ;;; tests/touch/ios_sdk/test_ios_sdk_app.aln -- Runs the shipped modules of the UIKit SDK app on Linux against uikit_double.aln.
 ;;;
 ;;; - Every case compares the whole trace of an app run: classes, launch, loading, timers, scroll offsets, report, leaks.
-;;; - Each mutant changes one shipped source and must change the trace of its case.
+;;; - Each mutant changes one shipped source. Its run must end normally and change the trace of its case.
+;;; - Compiles, links and runs go through one pool, a phase at a time. Every app has files of its own, and reports keep list order.
+;;; - $CLANG, else $CC, names the linker driver of the runs. ld64.lld and llvm-ar beside it come before those on PATH.
 ;;; - The arm64 iOS objects are compiled, and linked when ld64.lld is installed. They never run here: a real UIKit, its
 ;;;   timing and the arm64 calls need sim_smoke.aln on a Mac.
 
 (import sh :as sh)
 (import str :as s)
 
-;; Return command output or raise with the diagnostic.
-(def- command ((argv (list str))) -> str !exec
-  (let ((r (sh/exec-cmd argv "")))
-    (if (= (at r 0) 0) (at r 1) (error (cat (car argv) " failed: " (at r 1) (at r 2))))))
+;; A command for sh/run-parallel: label, words, environment, folder and time limit in seconds.
+(type Job (tuple str (list str) (? (list (pair str str))) (? str) i64))
+;; What a job did: label, status, output, errors and milliseconds.
+(type Done (tuple str i64 str str i64))
+;; A job in the current folder and environment.
+(def- job ((label str) (secs i64) (argv (list str))) -> Job (vec label argv nil nil secs))
+;; One compile.
+(def- alien ((label str) (args (list str))) -> Job (job label 120 (cons "build/alien" args)))
 
-;; One compile with a time limit.
-(def- alien ((args (list str))) -> str !exec (command (append (list "timeout" "120" "build/alien") args)))
+;; True if there is one result for each job, in the same order.
+(def- answered ((jobs (list Job)) (rs (list Done))) -> bool
+  (if (or (null jobs) (null rs)) (and (null jobs) (null rs))
+    (and (equal (at (car jobs) 0) (at (car rs) 0)) (answered (cdr jobs) (cdr rs)))))
+
+;; Results of independent jobs, in list order. The pool has at most 16 workers.
+(def- run-jobs ((jobs (list Job))) -> (list Done) (!io !fs-ro !exec !actors !try)
+  (let (((rs (list Done)) (sh/run-parallel (sh/nproc) jobs))) (if (answered jobs rs) rs (error "the pool lost the result of a job"))))
+
+;; Report on the jobs that failed.
+(def- failures ((rs (list Done))) -> str
+  (if (null rs) ""
+    (let ((r (car rs)))
+      (cat (if (= (at r 1) 0) "" (cat "\n" (at r 0) " failed with status " (str (at r 1)) ": " (at r 2) (at r 3))) (failures (cdr rs))))))
+
+;; Runs build steps. Raises with every diagnostic if one fails.
+(def- build ((jobs (list Job))) -> (list Done) (!io !fs-ro !exec !actors !try)
+  (let* ((rs (run-jobs jobs)) (bad (failures rs))) (if (equal bad "") rs (error bad))))
+
+;; The compiler that a variable names, with any arguments in $CC, or nil if unset. A value that names none is an error, not a skip.
+(def- named-cc ((var str)) -> (list str) (!fs-ro !exec)
+  (let* ((v (sh/getenv-or var "")) (argv (cond ((equal v "") nil) ((equal var "CC") (s/split-ws v)) (t (list v)))))
+    (if (null argv) nil
+      (let ((hit (if (s/contains (car argv) "/") (if (sh/safe-exe-p (car argv)) (car argv) nil) (sh/which (car argv)))))
+        (if (null hit) (error (cat var " is not a usable compiler: " v)) (cons hit (cdr argv)))))))
+;; The linker driver: the compiler in $CLANG or $CC, else Clang or GCC from PATH.
+(def- find-cc () -> (list str) (!fs-ro !exec)
+  (let ((path (or (sh/which "clang") (sh/which "gcc")))) (or (named-cc "CLANG") (named-cc "CC") (if (null path) nil (list path)))))
+
+;; An LLVM tool from the folder of the compiler, else from PATH.
+(def- tool ((cc str) (name str)) -> (? str) (!fs-ro !exec)
+  (let ((near (cat (sh/dirname cc) "/" name))) (if (sh/safe-exe-p near) near (sh/which name))))
 
 ;; Flags of a hosted app object, and of the iOS builds.
 (def- app-flags () -> (list str) (list "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi,try" "--lib-dir" "lib" "-O2"))
@@ -27,38 +63,64 @@
        "double_slab_compact,--defsym=am_uikit_host_ops=double_get,--defsym=AM_SLAB_MAX=double_slab_max,--defsym=UIContentSizeCategoryDidChangeNotification="
        "double_size_category,--defsym=" unused "=double_get"))
 
-;; Builds the objects that every run shares.
-(def- build-shared ((tmp str)) -> i64 !exec
-  (let ((leaf (lambda ((flags (list str)) (file str) (out str)) -> str
-                (alien (append (list "--alien-s" "--target" "x86-64-linux" "-O2") (append flags (list "--file" file "--out-obj" (cat tmp "/" out))))))))
-    (leaf (list "--allow-static-mut") "tests/touch/ios_sdk/double_data.als" "data.o")
-    (leaf (list "--allow-extern-c") "ext/touch/ios/sdk/sdk_symbols.als" "symbols.o")
-    (leaf (list "--allow-extern-c") "ext/touch/ios/sdk/sdk_sim_symbols.als" "sim-symbols.o")
-    (leaf (list "--allow-fp-simd" "--verify-ir") "ext/touch/ios/am_uikit_leaf_s.aln" "leaf.o")
-    (leaf (list "--verify-ir") "ext/touch/ios/am_uikit_node_index.als" "node.o")
-    (alien (list "--caps" "ffi,io" "--lib-dir" "lib" "-O2" "--file" "tests/touch/ios_sdk/uikit_double.aln" "--out-obj" (cat tmp "/double.o")))
-    0))
+;; Compiles of the objects that every run shares.
+(def- shared-jobs ((tmp str)) -> (list Job)
+  (let ((leaf (lambda ((flags (list str)) (file str) (out str)) -> Job
+                (alien file (append (list "--alien-s" "--target" "x86-64-linux" "-O2") (append flags (list "--file" file "--out-obj" (cat tmp "/" out))))))))
+    (list
+      (leaf (list "--allow-static-mut") "tests/touch/ios_sdk/double_data.als" "data.o")
+      (leaf (list "--allow-extern-c") "ext/touch/ios/sdk/sdk_symbols.als" "symbols.o")
+      (leaf (list "--allow-extern-c") "ext/touch/ios/sdk/sdk_sim_symbols.als" "sim-symbols.o")
+      (leaf (list "--allow-fp-simd" "--verify-ir") "ext/touch/ios/am_uikit_leaf_s.aln" "leaf.o")
+      (leaf (list "--verify-ir") "ext/touch/ios/am_uikit_node_index.als" "node.o")
+      (alien "uikit_double.aln" (list "--caps" "ffi,io" "--lib-dir" "lib" "-O2" "--file" "tests/touch/ios_sdk/uikit_double.aln" "--out-obj" (cat tmp "/double.o"))))))
 
-;; Compiles an app root with its modules from sdk and links it with the double.
-(def- build-app ((cc str) (tmp str) (sdk str) (root str) (exe str)) -> str !exec
-  (let ((o (lambda ((n str)) -> str (cat tmp "/" n))) (probe (s/contains root "sdk_probe"))
-        (apic (s/contains root "alienpic_")) (clean (s/contains root "clean_aot_uikit_main")))
-    (alien (append (app-flags)
-             (append (if apic (list "--lib-dir" (sh/dirname root)) nil)
-               (list "--lib-dir" sdk "--file" root "--out-obj" (cat exe ".o")))))
-    (command (list "timeout" "60" cc (o "double.o") (o "data.o") (cat exe ".o") (o "symbols.o") (o "sim-symbols.o") (o "leaf.o") (o "node.o")
-                   (cat (names (if probe "am_touch_sdk_main" "sdk_probe"))
-                        (cond (apic ",--defsym=am_touch_sdk_main=alienpic_ios_main")
-                              (clean (cat ",--defsym=am_touch_sdk_main=am_clean_aot_uikit_main"
-                                          ",--defsym=app_get_vtable=alien_touch_aot_get_vtable"))
-                              (t "")))
-                   "-lpthread" "-lm" "-o" exe))
-    exe))
+;; An app: its name in reports, its root, the folders with the SDK and AlienPic sources, and its executable.
+(struct App (label str) (root str) (sdk str) (apic str) (exe str))
+;; The shipped SDK sources, and those of AlienPic.
+(def- sdk-dir () -> str "ext/touch/ios/sdk")
+(def- apic-dir () -> str "examples/alienpic/ios/AlienPicApp")
+;; True for an AlienPic root.
+(def- apic-p ((root str)) -> bool (s/starts-with root "alienpic_"))
 
-;; Trace of a run. A run that crashes or hangs leaves its status in the trace.
-(def- trace ((exe str) (scenario str) (args str)) -> str !exec
-  (let ((r (sh/exec-cmd (list "timeout" "30" "env" (cat "DOUBLE_CASE=" scenario) (cat "DOUBLE_ARGS= app " args " ") exe) "")))
-    (cat (at r 1) (if (= (at r 0) 0) "" (cat "status " (str (at r 0)) "\n")))))
+;; The apps that the cases run, from the shipped sources.
+(def- apps ((tmp str) (roots (list str))) -> (list App)
+  (if (null roots) nil
+    (cons (make-App (car roots) (car roots) (sdk-dir) (apic-dir) (cat tmp "/" (car roots))) (apps tmp (cdr roots)))))
+;; Every root that a case names.
+(def- roots () -> (list str)
+  (list "app_main" "app_aot" "sim_projection" "app_reset" "sdk_probe" "alienpic_main" "alienpic_aot" "clean_aot_uikit_main"))
+
+;; Folder of the root of an app.
+(def- root-dir ((a App)) -> str
+  (let ((root (App-root a)))
+    (cond ((or (equal root "sdk_probe") (equal root "app_reset")) "tests/touch/ios_sdk") ((equal root "clean_aot_uikit_main") "bench/touch")
+          ((apic-p root) (App-apic a)) (t (App-sdk a)))))
+
+;; Compiles an app root with its modules.
+(def- compile-jobs ((as (list App))) -> (list Job)
+  (if (null as) nil
+    (let ((a (car as)))
+      (cons (alien (cat (App-label a) " compile")
+              (append (app-flags)
+                (append (if (apic-p (App-root a)) (list "--lib-dir" (App-apic a)) nil)
+                  (list "--lib-dir" (App-sdk a) "--file" (cat (root-dir a) "/" (App-root a) ".aln") "--out-obj" (cat (App-exe a) ".o")))))
+            (compile-jobs (cdr as))))))
+
+;; Links app objects with the double.
+(def- link-jobs ((cc (list str)) (tmp str) (as (list App))) -> (list Job)
+  (if (null as) nil
+    (let* ((a (car as)) (root (App-root a)) (exe (App-exe a)) (o (lambda ((n str)) -> str (cat tmp "/" n))))
+      (cons (job (cat (App-label a) " link") 60
+              (append cc
+                (list (o "double.o") (o "data.o") (cat exe ".o") (o "symbols.o") (o "sim-symbols.o") (o "leaf.o") (o "node.o")
+                      (cat (names (if (equal root "sdk_probe") "am_touch_sdk_main" "sdk_probe"))
+                           (cond ((apic-p root) ",--defsym=am_touch_sdk_main=alienpic_ios_main")
+                                 ((equal root "clean_aot_uikit_main")
+                                  (cat ",--defsym=am_touch_sdk_main=am_clean_aot_uikit_main" ",--defsym=app_get_vtable=alien_touch_aot_get_vtable"))
+                                 (t "")))
+                      "-lpthread" "-lm" "-o" exe)))
+            (link-jobs cc tmp (cdr as))))))
 
 ;; ---- Expected traces ----
 
@@ -210,18 +272,30 @@
     (make-Case "clean AOT UIKit null module" "clean_aot_uikit_main" "null-aot" ""
       (clean-aot-run (list "launch returned 0" "window property missing" "hostVC property missing")))))
 
-;; Path of a root in the sources at sdk or AlienPicApp.
-(def- root-file ((sdk str) (root str)) -> str
-  (cat (if (or (equal root "sdk_probe") (equal root "app_reset")) "tests/touch/ios_sdk" sdk) "/" root ".aln"))
+;; Runs the app of a case.
+(def- case-job ((c Case) (exe str)) -> Job
+  (job (Case-name c) 30 (list "env" (cat "DOUBLE_CASE=" (Case-scenario c)) (cat "DOUBLE_ARGS= app " (Case-args c) " ") exe)))
+;; The runs of the shipped apps, in the order of the cases.
+(def- case-jobs ((tmp str) (cs (list Case))) -> (list Job)
+  (if (null cs) nil (cons (case-job (car cs) (cat tmp "/" (Case-root (car cs)))) (case-jobs tmp (cdr cs)))))
 
-;; Runs the cases and returns the number that differ.
-(def- run-cases ((tmp str) (cs (list Case)) (failed i64)) -> i64 (!exec !io)
+;; True if a run ended by itself, with status 0 and no error output.
+(def- ended ((r Done)) -> bool (and (= (at r 1) 0) (equal (at r 3) "")))
+
+;; Trace of a run. A run that crashes, hangs or never starts leaves its status and errors in the trace.
+(def- trace ((r Done)) -> str (cat (at r 2) (if (ended r) "" (cat "status " (str (at r 1)) " " (at r 3) "\n"))))
+
+;; Reports the cases and returns the number that differ.
+(def- check-cases ((cs (list Case)) (rs (list Done)) (failed i64)) -> i64 !io
   (if (null cs) failed
-    (let* ((c (car cs)) (got (trace (cat tmp "/" (Case-root c)) (Case-scenario c) (Case-args c))) (ok (equal got (Case-want c))))
+    (let* ((c (car cs)) (got (trace (car rs))) (ok (equal got (Case-want c))))
       (print (if ok (cat "[OK] " (Case-name c)) (cat "[FAIL] " (Case-name c) "\n--- got\n" got "--- want\n" (Case-want c))))
-      (run-cases tmp (cdr cs) (if ok failed (+ failed 1))))))
+      (check-cases (cdr cs) (cdr rs) (if ok failed (+ failed 1))))))
 
 ;; ---- Mutants ----
+
+;; Unchanged copies of both source folders. They must keep the trace, so a mutant is caught for its change and not for its folder.
+(def- controls () -> (list (vec str)) (list (vec "feed" "app_scene.aln" "" "") (vec "alienpic bundle" "alienpic_launch.aln" "" "")))
 
 ;; Case, file, old text and new text.
 (def- mutants () -> (list (vec str))
@@ -289,32 +363,52 @@
 (def- case-named ((name str) (cs (list Case))) -> Case
   (cond ((null cs) (error (cat "no case " name))) ((equal (Case-name (car cs)) name) (car cs)) (t (case-named name (cdr cs)))))
 
-;; Builds the changed source in a copy of the sdk (and AlienPicApp) folder; t if the trace of the case changed too.
-(def- killed ((cc str) (tmp str) (m (vec str))) -> bool (!exec !fs !fs-ro !try)
-  (let* ((dir (cat tmp "/mutant")) (c (case-named (at m 0) (cases)))
-         (apic (s/starts-with (Case-root c) "alienpic_"))
-         (file (cat dir "/" (at m 1))))
-    (command (list "rm" "-rf" dir))
-    (command (list "cp" "-R" (if apic "examples/alienpic/ios/AlienPicApp" "ext/touch/ios/sdk") dir))
-    (let ((old (read-file file)))
-      (if (not (s/contains old (at m 2))) (error (cat "mutant text not found in " (at m 1) ": " (at m 2))) nil)
-      (sh/write-atomic file (s/replace-all old (at m 2) (at m 3)) 420))
-    (build-app cc tmp (if apic "ext/touch/ios/sdk" dir) (root-file dir (Case-root c)) (cat tmp "/mutant-app"))
-    (not (equal (trace (cat tmp "/mutant-app") (Case-scenario c) (Case-args c)) (Case-want c)))))
+;; The text with its only `old` replaced.
+(def- planted ((text str) (m (vec str))) -> str
+  (let* ((old (at m 2)) (i (s/index-of text old)))
+    (cond ((equal old "") text)
+          ((or (< i 0) (>= (string-find text old (+ i 1)) 0)) (error (cat "mutant text must occur once in " (at m 1) ": " old)))
+          (t (cat (sub text 0 i) (at m 3) (sub text (+ i (len old)) (len text)))))))
 
-;; Returns the number of mutants that live.
-(def- run-mutants ((cc str) (tmp str) (ms (list (vec str))) (alive i64)) -> i64 (!exec !fs !fs-ro !io !try)
-  (if (null ms) alive
-    (let* ((m (car ms)) (dead (killed cc tmp m)))
-      (if dead nil (print (cat "[FAIL] mutant survives case " (at m 0) ": " (at m 2) " -> " (at m 3))))
-      (run-mutants cc tmp (cdr ms) (if dead alive (+ alive 1))))))
+;; Writes each mutant to a copy of the SDK or AlienPicApp folder that no other mutant uses, and returns their apps.
+(def- mutant-apps ((tmp str) (ms (list (vec str))) (i i64)) -> (list App) (!exec !fs !fs-ro !try)
+  (if (null ms) nil
+    (let* ((m (car ms)) (root (Case-root (case-named (at m 0) (cases)))) (dir (cat tmp "/mutant-" (str i))) (file (cat dir "/" (at m 1))))
+      (if (sh/copy-tree (if (apic-p root) (apic-dir) (sdk-dir)) dir) nil (error (cat "cannot copy the sources to " dir)))
+      (sh/write-atomic file (planted (read-file file) m) 420)
+      (cons (make-App (cat "mutant " (str i) " of " (at m 0)) root (if (apic-p root) (sdk-dir) dir) dir (cat dir "/app"))
+            (mutant-apps tmp (cdr ms) (+ i 1))))))
+;; The run of each mutant, on its own case.
+(def- mutant-jobs ((ms (list (vec str))) (as (list App))) -> (list Job)
+  (if (null ms) nil (cons (case-job (case-named (at (car ms) 0) (cases)) (App-exe (car as))) (mutant-jobs (cdr ms) (cdr as)))))
+
+;; Reports each control that changed its trace, and each mutant that did not end by itself or kept its trace. Returns their number.
+(def- check-mutants ((ms (list (vec str))) (rs (list Done)) (bad i64)) -> i64 !io
+  (if (null ms) bad
+    (let* ((m (car ms)) (r (car rs)) (same (equal (trace r) (Case-want (case-named (at m 0) (cases)))))
+           (why (cond ((equal (at m 2) "") (if same "" "an unchanged copy of the sources changes")) ((not (ended r)) "mutant run fails instead of changing")
+                      (same "mutant survives") (t ""))))
+      (if (equal why "") nil
+        (print (cat "[FAIL] " why " case " (at m 0) ": " (at m 2) " -> " (at m 3) (if (ended r) "" (cat " (status " (str (at r 1)) ") " (at r 3))))))
+      (check-mutants (cdr ms) (cdr rs) (if (equal why "") bad (+ bad 1))))))
 
 ;; ---- What the port assumes about the C host ----
 
-;; True if the names occur in this order in the text.
-(def- in-order ((text str) (names (list str))) -> bool
-  (or (null names)
-      (let ((i (s/index-of text (car names)))) (and (not (null i)) (>= i 0) (in-order (sub text i (len text)) (cdr names))))))
+;; C text without its block comments.
+(def- uncomment ((text str)) -> str
+  (let* ((i (s/index-of text "/*")) (j (if (< i 0) -1 (string-find text "*/" i))))
+    (if (< j 0) text (cat (sub text 0 i) (uncomment (sub text (+ j 2) (len text)))))))
+
+;; Names of the function pointers in a list of fields. Any other field stays whole, since it takes a slot too.
+(def- slots ((fields (list str))) -> (list str)
+  (if (null fields) nil
+    (let* ((f (s/trim (car fields))) (end (s/index-of f ")")))
+      (cond ((equal f "") (slots (cdr fields)))
+            (t (cons (if (and (s/starts-with f "int (*") (> end 6)) (sub f 6 end) f) (slots (cdr fields))))))))
+;; The slots of AMUIKitOps in its header.
+(def- host-slots ((h str)) -> (list str)
+  (let* ((end (s/index-of h "} AMUIKitOps;")) (head (sub h 0 (if (< end 0) 0 end))) (start (s/last-index-of head "{")))
+    (if (< start 0) nil (slots (s/split-char (uncomment (sub head (+ start 1) (len head))) ";")))))
 
 ;; The first n words of a text; everything but letters, digits and _ separates words.
 (def- words ((text str) (at i64) (from i64) (n i64)) -> (list str)
@@ -342,9 +436,10 @@
          (yml (read-file "examples/alienpic/ios/project.yml"))
          (ok (and (goes-on c (list "W_COUNT" "144")) (not (null at-host))
                   (goes-on (sub c at-host (len c)) (list "struct" "AmIosHost" "_Alignas" "8" "uint32_t" "w" "W_COUNT" "AmApp" "app" "uint32_t" "profile" "AMUIKitOps" "ops"))
-                  (in-order h (list "reset_all" "create_view" "destroy_view" "set_root" "insert_child" "remove_child" "move_child" "set_frame"
-                                    "set_prop_i32" "set_prop_str" "unset_prop" "bind_tap" "measure_text" "bind_event" "present_stack"
-                                    "list_window" "scroll_to" "AMUIKitOps"))
+                  (equal (host-slots h)
+                         (list "reset_all" "create_view" "destroy_view" "set_root" "insert_child" "remove_child" "move_child" "set_frame"
+                               "set_prop_i32" "set_prop_str" "unset_prop" "bind_tap" "measure_text" "bind_event" "present_stack"
+                               "list_window" "scroll_to"))
                   (s/contains (read-file "ext/touch/ios/sdk/Info.plist") "<string>AMSceneDelegate</string>")
                   (s/contains swift "@objc(AlienPicNativeBridge)\npublic final class AlienPicNativeBridge: NSObject")
                   (s/contains swift "@MainActor @objc public static func register(on hostController: AMUIKitViewController)")
@@ -362,85 +457,117 @@
 
 ;; ---- iOS objects ----
 
-;; Compiles the SDK and AlienPic app roots for a target and links each one at its own entry point.
-(def- ios-objects ((tmp str) (target str) (platform str) (ld (? str))) -> i64 (!exec !io)
-  (let ((out (lambda ((n str)) -> str (cat tmp "/" n "-" target))))
-    (alien (append (list "--alien-s" "--hidden" "--allow-extern-c" "-O2") (append (ios-flags target) (list "--file" "ext/touch/ios/sdk/sdk_symbols.als" "--out-obj" (out "symbols.o")))))
-    (alien (append (list "--alien-s" "--hidden" "--allow-extern-c" "-O2") (append (ios-flags target) (list "--file" "ext/touch/ios/sdk/sdk_sim_symbols.als" "--out-obj" (out "sim-symbols.o")))))
-    (command (list "timeout" "60" "build/alien-run" "--lib-dir" "lib" "examples/touch/emit_arm64.aln"
-                   "examples/alienpic/alienpic.aln" (out "module.o") "alien_touch_aot"
-                   (if (equal platform "ios") "ios" "ios-sim") "ui-v1"))
-    (let ((one (lambda ((root str)) -> str
-                 (alien (append (app-flags) (append (ios-flags target) (list "--file" (cat "ext/touch/ios/sdk/" root ".aln") "--out-obj" (out root)))))
-                 (if (null ld) ""
-                   (command (append (list "timeout" "60" ld "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-undefined" "dynamic_lookup"
-                                          "-dead_strip" "-e" "_am_touch_sdk_main" "-o" (cat (out root) ".app") (out root) (out "symbols.o"))
-                                    (if (equal root "sim_projection") (list (out "sim-symbols.o")) nil))))))
-          (apic (lambda ((root str)) -> str
-                  (alien (append (app-flags)
-                           (append (list "--lib-dir" "ext/touch/ios/sdk" "--lib-dir" "examples/alienpic/ios/AlienPicApp")
-                             (append (ios-flags target) (list "--file" (cat "examples/alienpic/ios/AlienPicApp/" root ".aln") "--out-obj" (out root))))))
-                  (if (null ld) ""
-                    (command (append (list "timeout" "60" ld "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-undefined" "dynamic_lookup"
-                                           "-dead_strip" "-e" "_alienpic_ios_main" "-o" (cat (out root) ".app") (out root) (out "symbols.o"))
-                                     (if (equal root "alienpic_aot") (list (out "module.o")) nil)))))))
-      (one "app_main") (one "app_aot") (one "sim_projection") (apic "alienpic_main") (apic "alienpic_aot"))
-    (print (cat "[OK] " target " objects" (if (null ld) "" " and entry point link")))
-    (if (null ld) 0 (from-library ld tmp target platform (out "app_main") (out "symbols.o")))))
+;; A target, its name for the linker, its name for emit_arm64.aln, and the folder for its files.
+(struct Ios (target str) (platform str) (os str) (dir str))
+;; The device and the simulator.
+(def- ios ((tmp str)) -> (list Ios)
+  (list (make-Ios "aarch64-apple-ios" "ios" "ios" (cat tmp "/ios")) (make-Ios "aarch64-apple-ios-sim" "ios-simulator" "ios-sim" (cat tmp "/ios-sim"))))
 
-;; Links the app against a static library with a stand-in for AMUIKitHost.m. The linker must take the file in.
-(def- from-library ((ld str) (tmp str) (target str) (platform str) (app str) (symbols str)) -> i64 (!exec !io)
-  (let ((ar (sh/which "llvm-ar")) (member (cat tmp "/AMUIKitHost.o")) (lib (cat tmp "/host-" target ".a")))
-    (if (null ar) (progn (print "[SKIP] iOS static library link: llvm-ar not found") 0)
-      (let ((_o (alien (append (list "--alien-s" "-O2") (append (ios-flags target) (list "--file" "tests/touch/ios_sdk/host_member.als" "--out-obj" member)))))
-            (_a (command (list "timeout" "60" ar "rcs" lib member))))
-        (if (s/contains (command (list "timeout" "60" ld "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-undefined" "dynamic_lookup" "-why_load"
-                                       "-e" "_am_touch_sdk_main" "-o" (cat app "-lib.app") app symbols lib)) "AMUIKitHost.o")
-          (progn (print (cat "[OK] " target " link takes the host from a static library")) 0)
-          (error "the static library link leaves the UIKit host out"))))))
+;; Compiles of the SDK and AlienPic app roots, the AlienPic module, the C symbols and a stand-in for AMUIKitHost.m.
+(def- ios-jobs ((p Ios)) -> (list Job)
+  (let* ((flags (ios-flags (Ios-target p))) (o (lambda ((n str)) -> str (cat (Ios-dir p) "/" n)))
+         (one (lambda ((n str) (args (list str)) (dir str) (file str)) -> Job
+                (alien (cat (Ios-target p) " " file) (append args (append flags (list "--file" (cat dir "/" file) "--out-obj" (o n)))))))
+         (leaf (list "--alien-s" "--hidden" "--allow-extern-c" "-O2"))
+         (apic (append (app-flags) (list "--lib-dir" (sdk-dir) "--lib-dir" (apic-dir)))))
+    (list
+      (job (cat (Ios-target p) " AlienPic module") 120
+        (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_arm64.aln" "examples/alienpic/alienpic.aln" (o "module.o")
+              "alien_touch_aot" (Ios-os p) "ui-v1"))
+      (one "symbols.o" leaf (sdk-dir) "sdk_symbols.als") (one "sim-symbols.o" leaf (sdk-dir) "sdk_sim_symbols.als")
+      (one "app_main" (app-flags) (sdk-dir) "app_main.aln") (one "app_aot" (app-flags) (sdk-dir) "app_aot.aln")
+      (one "sim_projection" (app-flags) (sdk-dir) "sim_projection.aln")
+      (one "alienpic_main" apic (apic-dir) "alienpic_main.aln") (one "alienpic_aot" apic (apic-dir) "alienpic_aot.aln")
+      (one "AMUIKitHost.o" (list "--alien-s" "-O2") "tests/touch/ios_sdk" "host_member.als"))))
 
-;; Cross-link the benchmark's entry from an archive against a real Direct ARM64 module, without an Apple SDK.
-(def- clean-aot-ios ((tmp str) (ld (? str))) -> i64 (!exec !fs-ro !io)
-  (let* ((ar (sh/which "llvm-ar")) (o (lambda ((n str)) -> str (cat tmp "/clean-aot-" n)))
-         (flags (ios-flags "aarch64-apple-ios")) (entry (o "entry.o")) (sdk (o "symbols.o"))
-         (host (o "host.o")) (module (o "module.o")) (lib (o "uikit.a")))
-    (alien (append flags (app-flags) (list "--function-sections" "--lib-dir" "ext/touch/ios/sdk"
-                       "--file" "bench/touch/clean_aot_uikit_main.aln" "--out-obj" entry)))
-    (if (or (null ld) (null ar))
-      (print (cat "[SKIP] clean AOT UIKit archive link: " (if (null ld) "ld64.lld" "llvm-ar") " not found"))
-      (progn
-        (alien (append flags (list "--allow-extern-c" "--hidden" "-Os" "--file" "ext/touch/ios/sdk/sdk_symbols.als" "--out-obj" sdk)))
-        (alien (append flags (list "--file" "tests/touch/ios_sdk/host_member.als" "--out-obj" host)))
-        (command (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_arm64.aln"
-                       "bench/touch/workloads/w5_chat60.aln" module "app" "ios" "wave3"))
-        (command (list ar "rcs" lib entry sdk host))
-        (let ((out (command (list ld "-arch" "arm64" "-platform_version" "ios" "17.0" "17.0" "-undefined" "dynamic_lookup"
-                                  "-dead_strip" "-why_load" "-e" "_am_clean_aot_uikit_main" "-u" "_am_uikit_host_ops"
-                                  "-o" (o "app") module lib))))
-          (if (and (s/contains out "_am_clean_aot_uikit_main forced load")
-                   (s/contains out "_am_sdk_s_msg_send forced load")
-                   (s/contains out "_am_uikit_host_ops forced load"))
-            (print "[OK] clean AOT UIKit archive link takes entry, symbols and host")
-            (error (cat "clean AOT UIKit archive members missing: " out))))))
-    0))
+;; One arm64 link of `args` at an entry point.
+(def- ld-job ((label str) (ld str) (platform str) (entry str) (out str) (args (list str))) -> Job
+  (job label 60 (append (list ld "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-undefined" "dynamic_lookup" "-e" entry "-o" out) args)))
 
-(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
-  (let ((cc (or (sh/which "clang") (sh/which "gcc"))) (ld (sh/which "ld64.lld")))
+;; Links each app root at its own entry point, and archives the stand-in for the host.
+(def- ios-links ((p Ios) (ld str) (ar (? str))) -> (list Job)
+  (let* ((o (lambda ((n str)) -> str (cat (Ios-dir p) "/" n)))
+         (link (lambda ((root str) (entry str) (more (list str))) -> Job
+                 (ld-job (cat (Ios-target p) " " root " link") ld (Ios-platform p) entry (o (cat root ".app"))
+                         (append (list "-dead_strip" (o root) (o "symbols.o")) more)))))
+    (append (if (null ar) nil (list (job "llvm-ar" 60 (list ar "rcs" (o "host.a") (o "AMUIKitHost.o")))))
+      (list (link "app_main" "_am_touch_sdk_main" nil) (link "app_aot" "_am_touch_sdk_main" nil)
+            (link "sim_projection" "_am_touch_sdk_main" (list (o "sim-symbols.o")))
+            (link "alienpic_main" "_alienpic_ios_main" nil) (link "alienpic_aot" "_alienpic_ios_main" (list (o "module.o")))))))
+
+;; Links the app against a static library with the stand-in. The linker must take the file in.
+(def- library-link ((p Ios) (ld str)) -> Job
+  (let ((o (lambda ((n str)) -> str (cat (Ios-dir p) "/" n))))
+    (ld-job (cat (Ios-target p) " static library link") ld (Ios-platform p) "_am_touch_sdk_main" (o "app_main-lib.app")
+            (list "-why_load" (o "app_main") (o "symbols.o") (o "host.a")))))
+
+;; The benchmark's entry, the symbols, a host and a real Direct ARM64 module, for a link without an Apple SDK.
+(def- clean-aot-jobs ((tmp str)) -> (list Job)
+  (let ((o (lambda ((n str)) -> str (cat tmp "/clean-aot-" n))) (flags (ios-flags "aarch64-apple-ios")))
+    (list
+      (job "clean AOT module" 120
+        (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_arm64.aln" "bench/touch/workloads/w5_chat60.aln" (o "module.o") "app" "ios" "wave3"))
+      (alien "clean AOT entry" (append flags (append (app-flags) (list "--function-sections" "--lib-dir" (sdk-dir)
+                                 "--file" "bench/touch/clean_aot_uikit_main.aln" "--out-obj" (o "entry.o")))))
+      (alien "clean AOT symbols" (append flags (list "--allow-extern-c" "--hidden" "-Os" "--file" "ext/touch/ios/sdk/sdk_symbols.als" "--out-obj" (o "symbols.o"))))
+      (alien "clean AOT host" (append flags (list "--file" "tests/touch/ios_sdk/host_member.als" "--out-obj" (o "host.o")))))))
+;; Puts all but the module in one archive.
+(def- clean-aot-archive ((tmp str) (ar str)) -> Job
+  (let ((o (lambda ((n str)) -> str (cat tmp "/clean-aot-" n)))) (job "llvm-ar" 60 (list ar "rcs" (o "uikit.a") (o "entry.o") (o "symbols.o") (o "host.o")))))
+;; Links the module with that archive at the entry of the benchmark.
+(def- clean-aot-link ((tmp str) (ld str)) -> Job
+  (let ((o (lambda ((n str)) -> str (cat tmp "/clean-aot-" n))))
+    (ld-job "clean AOT UIKit archive link" ld "ios" "_am_clean_aot_uikit_main" (o "app")
+            (list "-dead_strip" "-why_load" "-u" "_am_uikit_host_ops" (o "module.o") (o "uikit.a")))))
+
+;; Raises unless the linker reports each of these.
+(def- loads ((r Done) (names (list str))) -> i64
+  (cond ((null names) 0) ((s/contains (at r 2) (car names)) (loads r (cdr names)))
+        (t (error (cat (at r 0) " leaves out " (car names) ": " (at r 2))))))
+
+;; Reports the objects and links of the iOS targets; rs holds their library links.
+(def- report-ios ((ps (list Ios)) (ld (? str)) (rs (list Done))) -> i64 !io
+  (if (null ps) 0
+    (let ((target (Ios-target (car ps))))
+      (print (cat "[OK] " target " objects" (if (null ld) "" " and entry point link")))
+      (cond ((null ld) nil) ((null rs) (print "[SKIP] iOS static library link: llvm-ar not found"))
+            (t (loads (car rs) (list "AMUIKitHost.o")) (print (cat "[OK] " target " link takes the host from a static library"))))
+      (report-ios (cdr ps) ld (if (null rs) nil (cdr rs))))))
+
+;; Builds and links everything. Returns 0 once the arm64 parts are reported.
+(def- build-all ((cc (list str)) (tmp str) (as (list App))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ld (tool (car cc) "ld64.lld")) (ar (tool (car cc) "llvm-ar")) (ps (ios tmp)) (dev (car ps)) (sim (cadr ps)))
+    (sh/mkdir-p (Ios-dir dev)) (sh/mkdir-p (Ios-dir sim))
+    (build (append (ios-jobs dev) (append (ios-jobs sim) (append (clean-aot-jobs tmp) (append (shared-jobs tmp) (compile-jobs as))))))
+    (build (append (if (null ld) nil (append (ios-links dev ld ar) (append (ios-links sim ld ar) (if (null ar) nil (list (clean-aot-archive tmp ar))))))
+                   (link-jobs cc tmp as)))
+    (let ((rs (if (or (null ld) (null ar)) nil (build (list (clean-aot-link tmp ld) (library-link dev ld) (library-link sim ld))))))
+      (report-ios ps ld (if (null rs) nil (cdr rs)))
+      (if (null rs) (print (cat "[SKIP] clean AOT UIKit archive link: " (if (null ld) "ld64.lld" "llvm-ar") " not found"))
+        (progn (loads (car rs) (list "_am_clean_aot_uikit_main forced load" "_am_sdk_s_msg_send forced load" "_am_uikit_host_ops forced load"))
+               (print "[OK] clean AOT UIKit archive link takes entry, symbols and host")))
+      (if (null ld) (print "[SKIP] iOS entry point link: ld64.lld not found") nil)
+      0)))
+
+;; The results after the first n.
+(def- drop ((n i64) (rs (list Done))) -> (list Done) (if (= n 0) rs (drop (- n 1) (cdr rs))))
+
+;; Runs every case, control and mutant, and returns the number of failures.
+(def- run-all ((tmp str) (ms (list (vec str))) (as (list App))) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((n (len (cases))) (rs (run-jobs (append (case-jobs tmp (cases)) (mutant-jobs ms as)))))
+    (+ (check-cases (cases) rs 0) (check-mutants ms (drop n rs) 0))))
+
+;; Builds, runs and reports everything. The status is 0 if nothing failed.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((cc (find-cc)))
     (if (null cc) (progn (print "[SKIP] iOS SDK app double: clang or gcc not found") 0)
       (sh/with-temp-dir "ios-sdk-app"
         (lambda ((tmp str)) -> i64
-          (build-shared tmp)
-          (let ((app (lambda ((root str)) -> str (build-app cc tmp "ext/touch/ios/sdk" (root-file "ext/touch/ios/sdk" root) (cat tmp "/" root))))
-                (apic (lambda ((root str)) -> str (build-app cc tmp "ext/touch/ios/sdk" (root-file "examples/alienpic/ios/AlienPicApp" root) (cat tmp "/" root)))))
-            (app "app_main") (app "app_aot") (app "sim_projection") (app "app_reset") (app "sdk_probe") (apic "alienpic_main") (apic "alienpic_aot"))
-          (build-app cc tmp "ext/touch/ios/sdk" "bench/touch/clean_aot_uikit_main.aln" (cat tmp "/clean_aot_uikit_main"))
-          (ios-objects tmp "aarch64-apple-ios" "ios" ld)
-          (ios-objects tmp "aarch64-apple-ios-sim" "ios-simulator" ld)
-          (clean-aot-ios tmp ld)
-          (if (null ld) (print "[SKIP] iOS entry point link: ld64.lld not found") nil)
-          (let ((failed (+ (pins) (+ (run-cases tmp (cases) 0) (run-mutants cc tmp (mutants) 0)))))
-            (print "[SKIP] live UIKit run: needs a Mac with Xcode (ext/touch/ios/sdk/sim_smoke.aln)")
-            (print (if (= failed 0)
-                     (cat "[PASS-WITH-SKIPS] test_ios_sdk_app (" (str (len (cases))) " runs, " (str (len (mutants))) " mutants killed)")
-                     (cat "[FAIL] test_ios_sdk_app: " (str failed))))
-            (if (= failed 0) 0 1)))))))
+          (let* ((ms (append (controls) (mutants))) (as (mutant-apps tmp ms 0)))
+            (build-all cc tmp (append (apps tmp (roots)) as))
+            (let ((failed (+ (pins) (run-all tmp ms as))))
+              (print "[SKIP] live UIKit run: needs a Mac with Xcode (ext/touch/ios/sdk/sim_smoke.aln)")
+              (print (if (= failed 0)
+                       (cat "[PASS-WITH-SKIPS] test_ios_sdk_app (" (str (len (cases))) " runs, " (str (len (mutants))) " mutants killed)")
+                       (cat "[FAIL] test_ios_sdk_app: " (str failed))))
+              (if (= failed 0) 0 1))))))))
