@@ -55,8 +55,15 @@
           (or exe "."))
         (error (cdr r))))))
 
-(def- join-handles ((hs (list str)) (acc str)) -> str
-  (if (null hs) acc (join-handles (cdr hs) (if (equal acc "") (car hs) (cat acc " " (car hs))))))
+(def- join-handles-sb ((sb !strbuf) (hs (list str)) (first bool)) -> str
+  (cond
+    ((null hs) (strbuf-to-str sb))
+    (first (join-handles-sb (strbuf-push-str! sb (car hs)) (cdr hs) nil))
+    (t
+     (join-handles-sb (strbuf-push-str! (strbuf-push-str! sb " ") (car hs)) (cdr hs) nil))))
+
+(def- join-handles ((hs (list str))) -> str
+  (join-handles-sb (strbuf-new (fx* (length hs) 24)) hs t))
 (def- alloc-many ((fd i64) (i i64) (n i64) (acc (list str))) -> (list str) (!net !try)
   (if (fx>= i n) (reverse acc) (alloc-many fd (fx+ i 1) n (cons (ok-tok (cat "alloc " (str i)) (rpc fd (cat "V1 " (str i) " ALLOC f32 1")) 2) acc))))
 
@@ -471,19 +478,37 @@
           h))
       (reap-fail ph))))
 
-;; Two daemons never share handles (H2).
+;; Two daemons never share handles.
 (def- isolation-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
   (let ((h1 (first-handle exe)) (h2 (first-handle exe)))
     (check "isolation differ" (not (equal h1 h2)))
     (check "isolation nonzero" (and (not (equal h1 "1")) (not (equal h2 "1"))))
     t))
 
+
+;; Replace old with new inside src, failing loudly unless old appears exactly once.
+(def- replace-once ((label str) (src str) (old str) (new str)) -> str
+  (let ((i (s/index-of src old)))
+    (check (cat label " missing") (fx>= i 0))
+    (check (cat label " duplicate") (fx< (string-find src old (fx+ i (len old))) 0))
+    (s/replace-all src old new)))
+
+;; Match the wire error status and exact error-code field ("ERR <id> <rc> <code> ...").
+(def- expect-err-code ((label str) (line str) (req-id str) (code str)) -> bool
+  (let ((toks (s/split-ws (s/trim (s/rstrip-nl line)))))
+    (check label
+      (and (fx>= (len toks) 4)
+           (equal (nth 0 toks) "ERR")
+           (equal (nth 1 toks) req-id)
+           (equal (nth 3 toks) code)))))
+
 ;; One pipelined ALLOC batch: write n lines at once, drain n replies (OK or ERR_OOM both consume a handle).
-(def- pipe-alloc-batch ((fd i64) (n i64) (id i64)) -> bool (!net !try)
-  (let* ((batch (build-alloc-batch n id))
-         (w (xa-try (lambda () (unix-write-bounded fd batch 30000)))))
-    (check "pipe write" (and (eq (at w 0) 'ok) (not (null (at w 1)))))
-    (pipe-drain fd n 0)))
+(def- build-alloc-loop ((sb !strbuf) (i i64) (n i64) (id i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (build-alloc-loop (strbuf-push-str! sb (cat "V1 " (str id) " ALLOC f32 0\n")) (fx+ i 1) n id)))
+
+(def- build-alloc-batch ((n i64) (id i64)) -> str
+  (build-alloc-loop (strbuf-new (fx* n 26)) 0 n id))
 
 (def- pipe-drain ((fd i64) (n i64) (i i64)) -> bool (!net !try)
   (if (fx>= i n) t
@@ -491,69 +516,152 @@
       (check "pipe drain" (eq (at r 0) 'ok))
       (pipe-drain fd n (fx+ i 1)))))
 
-(def- build-alloc-batch ((n i64) (id i64)) -> str
-  (build-alloc-loop (strbuf-new (fx* n 26)) 0 n id))
+(def- pipe-alloc-batch ((fd i64) (n i64) (id i64)) -> bool (!net !try)
+  (let* ((batch (build-alloc-batch n id))
+         (w (xa-try (lambda () (unix-write-bounded fd batch 30000)))))
+    (check "pipe write" (and (eq (at w 0) 'ok) (not (null (at w 1)))))
+    (pipe-drain fd n 0)))
 
-(def- build-alloc-loop ((sb !strbuf) (i i64) (n i64) (id i64)) -> str
-  (if (fx>= i n) (strbuf-to-str sb)
-    (build-alloc-loop (strbuf-push-str! sb (cat "V1 " (str id) " ALLOC f32 0\n")) (fx+ i 1) n id)))
+;; Build a real UDS daemon with handle block size lowered from 16,777,216 to 128 in a scratch
+;; overlay, then run two live daemons end to end past the first block boundary over real UDS.
+;; Exercises seed-handles!, daemon startup into guard-serve, block rollover, and cross-daemon
+;; ERR_STALE_HANDLE in both directions without millions of RPCs.
+(def- wrap-rollover-check () -> bool (!exec !try !net !fs !fs-ro)
+  (sh/with-temp-dir (cat "p3-wire-" (str (test-pid)) "-wrap")
+    (lambda ((dir str))
+      (let* ((cpu-dir (sh/path-join dir "cpu"))
+             (wire-dir (sh/path-join dir "wire"))
+             (rt-out (sh/path-join cpu-dir "rt_iface.aln"))
+             (cli-out (sh/path-join wire-dir "cli_entry.aln"))
+             (bin-out (sh/path-join dir "alien-ml-rt-wrap"))
+             (rt-src (read-file "ext/ml/rt_aln/cpu/rt_iface.aln"))
+             (cli-src (read-file "ext/ml/rt_aln/wire/cli_entry.aln")))
+        (check "wrap mkdir cpu" (sh/mkdir-p cpu-dir))
+        (check "wrap mkdir wire" (sh/mkdir-p wire-dir))
+        (check "wrap read rt_iface" (stringp rt-src))
+        (check "wrap read cli_entry" (stringp cli-src))
+        (let* ((rt1 (replace-once "wrap HANDLE-BLOCK-SIZE" (or rt-src "")
+                      "(def- HANDLE-BLOCK-SIZE () -> i64 16777216)"
+                      "(def- HANDLE-BLOCK-SIZE () -> i64 128)"))
+               (rt2 (replace-once "wrap alloc-handle! step" rt1
+                      "(if (fx< (fx+ end 16777216) 576460752303423488) end 0)"
+                      "(if (fx< (fx+ end 128) 576460752303423488) end 0)"))
+               (cli1 (replace-once "wrap seed-handles! end" (or cli-src "")
+                       "(ffi-write-i64 rawst 112 (+ base 16777216))"
+                       "(ffi-write-i64 rawst 112 (+ base 128))")))
+          (write-file rt-out rt2)
+          (write-file cli-out cli1)
+          (let ((br (sh/exec-cmd
+                      (list "./build/alien" "-O1" "--caps" "all"
+                            "--lib-dir" dir "--lib-dir" "lib"
+                            "--lib-dir" "ext/ml/rt_aln" "--lib-dir" "ext/ml/rt_aln/submods"
+                            "--file" cli-out "--link-exe" bin-out
+                            "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m") "")))
+            (check (cat "wrap daemon build: " (str (at br 1)) " " (str (at br 2))) (fx= (at br 0) 0))
+            (let* ((spqA (spawn-daemon bin-out)) (phA (car spqA)) (partsA (cdr spqA)))
+              (unwind-protect
+                (let* ((spqB (spawn-daemon bin-out)) (phB (car spqB)) (partsB (cdr spqB)))
+                  (unwind-protect
+                    (let* ((fdA (connect-sock (nth 1 partsA))) (fdB (connect-sock (nth 1 partsB)))
+                           (hA0 (ok-tok "wrap base A" (rpc fdA "V1 1 ALLOC f32 0") 2))
+                           (hA0-int (parse-handle-int hA0))
+                           (hB0 (ok-tok "wrap base B" (rpc fdB "V1 10 ALLOC f32 0") 2))
+                           (hB0-int (parse-handle-int hB0)))
+                      (check "wrap base A huge" (fx> hA0-int 1000000))
+                      (check "wrap base B huge" (fx> hB0-int 1000000))
+                      (check "wrap bases differ" (not (= hA0-int hB0-int)))
+                      (pipe-alloc-batch fdA 128 1)
+                      (expect-line "wrap free A" (rpc fdA (cat "V1 2 FREE " hA0)) "OK 2")
+                      (let* ((hWrapA (ok-tok "wrap handle A" (rpc fdA "V1 3 ALLOC f32 0") 2))
+                             (hWrapA-int (parse-handle-int hWrapA)))
+                        (check "wrap huge" (fx> hWrapA-int 1000000))
+                        (check "wrap not small" (not (equal hWrapA "1")))
+                        (check "wrap A continuous" (= hWrapA-int (+ hA0-int 129)))
+                        (pipe-alloc-batch fdB 128 10)
+                        (expect-line "wrap free B" (rpc fdB (cat "V1 11 FREE " hB0)) "OK 11")
+                        (let* ((hWrapB (ok-tok "wrap handle B" (rpc fdB "V1 12 ALLOC f32 0") 2))
+                               (hWrapB-int (parse-handle-int hWrapB)))
+                          (check "wrap huge B" (fx> hWrapB-int 1000000))
+                          (check "wrap B continuous" (= hWrapB-int (+ hB0-int 129)))
+                          (check "wrap differ" (not (= hWrapA-int hWrapB-int)))
+                          (check "wrap strings differ" (not (equal hWrapA hWrapB)))
+                          ;; rt_iface.aln only tests whether the +176 mark is positive (> 0); later blocks continue
+                          ;; from each daemon's distinct random base, so rolled handles stay unique across daemons.
+                          ;; Confirm each owner accepts its own rolled-over handle before checking cross-daemon refusal.
+                          (check "wrap owner A accepts hWrapA" (equal (ok-tok "wrap owner A" (rpc fdA (cat "V1 4 GET " hWrapA)) 2) hWrapA))
+                          (check "wrap owner B accepts hWrapB" (equal (ok-tok "wrap owner B" (rpc fdB (cat "V1 14 GET " hWrapB)) 2) hWrapB))
+                          (expect-err-code "wrap cross stale" (rpc fdB (cat "V1 5 GET " hWrapA)) "5" "ERR_STALE_HANDLE")
+                          (expect-err-code "base cross stale" (rpc fdB (cat "V1 6 GET " hA0)) "6" "ERR_STALE_HANDLE")
+                          (expect-err-code "wrap cross stale rev" (rpc fdA (cat "V1 13 GET " hWrapB)) "13" "ERR_STALE_HANDLE")))
+                      (expect-line "wrap bye A" (rpc fdA "V1 99 SHUTDOWN") "OK 99 BYE")
+                      (expect-line "wrap bye B" (rpc fdB "V1 99 SHUTDOWN") "OK 99 BYE")
+                      (unix-close fdA) (unix-close fdB)
+                      (let ((wA (xa-try (lambda () (proc-wait phA)))) (wB (xa-try (lambda () (proc-wait phB)))))
+                        (check "wrap exit A" (and (eq (at wA 0) 'ok) (fx= (at wA 1) 0)))
+                        (check "wrap exit B" (and (eq (at wB 0) 'ok) (fx= (at wB 1) 0)))
+                        t))
+                    (reap-fail phB)))
+                (reap-fail phA)))))))))
 
-;; Advance handle counter past the 16,777,216 block. Each pipelined ALLOC consumes a handle
-;; (live or table-full error); after the wrap the next live handle proves the +176 tag (huge, never 1).
-(def- wrap-handles ((fd i64) (left i64)) -> bool (!net !try)
-  (if (fx<= left 0) t
-    (let ((batch (if (fx> left 1000) 1000 left)))
-      (progn (pipe-alloc-batch fd batch 1) (wrap-handles fd (fx- left batch))))))
-
-;; Daemon A handle must fail GET on daemon B, and post-wrap handles prove the +176 tag.
+;; Two concurrent daemons must never accept each other's handles over UDS and must hand out
+;; distinct seeded handles (> 1000000, never small sequential 1). Post-rollover continuity from
+;; cli_entry's seed-handles! (+176 mark) through guard-serve is pinned by wrap-rollover-check;
+;; allocator internals are covered separately by tests/ml/rt_aln/cpu/test_cpu_rt_iface.aln.
 (def- cross-handle-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
-  (let* ((spqA (spawn-daemon exe)) (phA (car spqA)) (partsA (cdr spqA)) (spqB (spawn-daemon exe)) (phB (car spqB)) (partsB (cdr spqB)))
+  (let* ((spqA (spawn-daemon exe)) (phA (car spqA)) (partsA (cdr spqA)))
     (unwind-protect
-      (let* ((fdA (connect-sock (nth 1 partsA))) (fdB (connect-sock (nth 1 partsB)))
-             (hA0 (ok-tok "cross base" (rpc fdA "V1 1 ALLOC f32 0") 2))
-             (hA0-int (parse-handle-int hA0)))
-        (check "cross base huge" (fx> hA0-int 1000000))
-        (check "cross base nonzero" (not (fx= hA0-int 1)))
-        ;; Advance past the block: 16,777,217 total handles (1 already, 16,777,216 more).
-        (wrap-handles fdA 16777216)
-        ;; Free one live handle so the next ALLOC is the post-wrap handle.
-        (expect-line "wrap free" (rpc fdA (cat "V1 2 FREE " hA0)) "OK 2")
-        (let* ((hWrap (ok-tok "wrap handle" (rpc fdA "V1 3 ALLOC f32 0") 2))
-              (hWrap-int (parse-handle-int hWrap)))
-          (check "wrap huge" (fx> hWrap-int 1000000))
-          (check "wrap not small" (not (equal hWrap "1")))
-          ;; Wrap B as well: post-wrap handles must differ (tag at +176), never collide.
-          (let* ((hB0 (ok-tok "cross base B" (rpc fdB "V1 10 ALLOC f32 0") 2))
+      (let* ((spqB (spawn-daemon exe)) (phB (car spqB)) (partsB (cdr spqB)))
+        (unwind-protect
+          (let* ((fdA (connect-sock (nth 1 partsA))) (fdB (connect-sock (nth 1 partsB)))
+                 (hA0 (ok-tok "cross base A" (rpc fdA "V1 1 ALLOC f32 0") 2))
+                 (hA0-int (parse-handle-int hA0))
+                 (hB0 (ok-tok "cross base B" (rpc fdB "V1 10 ALLOC f32 0") 2))
                  (hB0-int (parse-handle-int hB0)))
+            (check "cross base A huge" (fx> hA0-int 1000000))
+            (check "cross base A nonzero" (not (fx= hA0-int 1)))
             (check "cross base B huge" (fx> hB0-int 1000000))
+            (check "cross base B nonzero" (not (fx= hB0-int 1)))
             (check "cross bases differ" (not (= hA0-int hB0-int)))
-            (wrap-handles fdB 16777216)
-            (expect-line "wrap free B" (rpc fdB (cat "V1 11 FREE " hB0)) "OK 11")
-            (let* ((hWrapB (ok-tok "wrap handle B" (rpc fdB "V1 12 ALLOC f32 0") 2))
-                   (hWrapB-int (parse-handle-int hWrapB)))
-              (check "wrap huge B" (fx> hWrapB-int 1000000))
-              (check "wrap differ" (not (= hWrap-int hWrapB-int)))
-              (check "wrap strings differ" (not (equal hWrap hWrapB)))
-              (let ((res (rpc fdB (cat "V1 5 GET " hWrap))))
-                (check "wrap cross stale" (s/contains (s/rstrip-nl res) "ERR_STALE_HANDLE")))
-              (let ((res0 (rpc fdB (cat "V1 6 GET " hA0))))
-                (check "base cross stale" (s/contains (s/rstrip-nl res0) "ERR_STALE_HANDLE")))
-              (let ((res1 (rpc fdA (cat "V1 13 GET " hWrapB))))
-                (check "wrap cross stale rev" (s/contains (s/rstrip-nl res1) "ERR_STALE_HANDLE"))))))
-        (expect-line "cross bye A" (rpc fdA "V1 99 SHUTDOWN") "OK 99 BYE")
-        (expect-line "cross bye B" (rpc fdB "V1 99 SHUTDOWN") "OK 99 BYE")
-        (unix-close fdA) (unix-close fdB)
-        (let ((wA (xa-try (lambda () (proc-wait phA)))) (wB (xa-try (lambda () (proc-wait phB)))))
-          (check "cross exit A" (and (eq (at wA 0) 'ok) (fx= (at wA 1) 0)))
-          (check "cross exit B" (and (eq (at wB 0) 'ok) (fx= (at wB 1) 0)))
-          t))
-      (progn (reap-fail phA) (reap-fail phB)))))
+            (check "cross base strings differ" (not (equal hA0 hB0)))
+            ;; Confirm owners accept their own live handles, then verify cross-daemon ERR_STALE_HANDLE.
+            (check "base A owner accepts hA0" (equal (ok-tok "cross owner A0" (rpc fdA (cat "V1 20 GET " hA0)) 2) hA0))
+            (check "base B owner accepts hB0" (equal (ok-tok "cross owner B0" (rpc fdB (cat "V1 21 GET " hB0)) 2) hB0))
+            (expect-err-code "base A cross stale on B" (rpc fdB (cat "V1 5 GET " hA0)) "5" "ERR_STALE_HANDLE")
+            (expect-err-code "base B cross stale on A" (rpc fdA (cat "V1 6 GET " hB0)) "6" "ERR_STALE_HANDLE")
+            ;; Free and re-allocate on both daemons: fresh handles remain huge and distinct.
+            (expect-line "cross free A" (rpc fdA (cat "V1 2 FREE " hA0)) "OK 2")
+            (expect-line "cross free B" (rpc fdB (cat "V1 11 FREE " hB0)) "OK 11")
+            (let* ((hA1 (ok-tok "cross next A" (rpc fdA "V1 3 ALLOC f32 0") 2))
+                   (hA1-int (parse-handle-int hA1))
+                   (hB1 (ok-tok "cross next B" (rpc fdB "V1 12 ALLOC f32 0") 2))
+                   (hB1-int (parse-handle-int hB1)))
+              (check "cross next A huge" (fx> hA1-int 1000000))
+              (check "cross next B huge" (fx> hB1-int 1000000))
+              (check "cross next A advances" (not (= hA1-int hA0-int)))
+              (check "cross next B advances" (not (= hB1-int hB0-int)))
+              (check "cross next differ" (not (= hA1-int hB1-int)))
+              (check "next A owner accepts hA1" (equal (ok-tok "cross owner A1" (rpc fdA (cat "V1 22 GET " hA1)) 2) hA1))
+              (check "next B owner accepts hB1" (equal (ok-tok "cross owner B1" (rpc fdB (cat "V1 23 GET " hB1)) 2) hB1))
+              (expect-err-code "next A cross stale on B" (rpc fdB (cat "V1 7 GET " hA1)) "7" "ERR_STALE_HANDLE")
+              (expect-err-code "next B cross stale on A" (rpc fdA (cat "V1 13 GET " hB1)) "13" "ERR_STALE_HANDLE")
+              (expect-line "cross free A1" (rpc fdA (cat "V1 4 FREE " hA1)) "OK 4")
+              (expect-line "cross free B1" (rpc fdB (cat "V1 14 FREE " hB1)) "OK 14"))
+            (expect-line "cross bye A" (rpc fdA "V1 99 SHUTDOWN") "OK 99 BYE")
+            (expect-line "cross bye B" (rpc fdB "V1 99 SHUTDOWN") "OK 99 BYE")
+            (unix-close fdA) (unix-close fdB)
+            (let ((wA (xa-try (lambda () (proc-wait phA)))) (wB (xa-try (lambda () (proc-wait phB)))))
+              (check "cross exit A" (and (eq (at wA 0) 'ok) (fx= (at wA 1) 0)))
+              (check "cross exit B" (and (eq (at wB 0) 'ok) (fx= (at wB 1) 0)))
+              t))
+          (reap-fail phB)))
+      (reap-fail phA))))
+
 ;; Spawn without reading READY (for concurrent starts).
 (def- spawn-only ((exe str)) -> any (!exec !try)
   (let ((sp (xa-try (lambda () (proc-spawn-pgrp (list exe "--backend" "cpu"))))))
     (if (not (eq (at sp 0) 'ok)) (error "parallel spawn failed") (at sp 1))))
 
-;; Read READY concurrently-spawned daemon; failure means bind/listen failed or swept (ml-1).
+;; Read READY concurrently-spawned daemon; failure means bind/listen failed or swept.
 (def- read-ready-parts ((ph any)) -> (list str) (!exec !try)
   (let ((rl (xa-try (lambda () (proc-read-line ph)))))
     (if (or (not (eq (at rl 0) 'ok)) (null (at rl 1)))
@@ -617,7 +725,7 @@
 (def- prefix-dot-check ((exe str)) -> bool (!fs !fs-ro !exec !try !net)
   (let ((res (sh/mktemp-dir (cat "alien-ml-rt-results-" (str (test-pid)))))) (check "prefix res" (stringp res)) (let ((sock (cat (or res "") "/rt.sock")) (lock (cat (or res "") "/.lock"))) (write-file sock "junk") (write-file lock "") (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq))) (unwind-protect (let ((live (nth 1 parts))) (check "prefix kept" (not (null (sys-lstat (or res ""))))) (let ((fd (connect-sock live))) (expect-line "prefix ping" (rpc fd "V1 1 PING") "OK 1 PONG") (expect-line "prefix bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE") (unix-close fd)) (let ((w (xa-try (lambda () (proc-wait ph))))) (check "prefix exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0))) t)) (reap-fail ph)))) (sh/rm-rf (or res ""))))
 
-;; Socket path over sun_path exits 1 and removes the session dir (M3).
+;; Socket path over sun_path exits 1 and removes the session dir.
 (def- long-path-check ((exe str)) -> bool (!exec !try !fs !fs-ro)
   (let ((tmp (pid-dir "long")))
     (check "long tmpdir" (stringp tmp))
@@ -635,7 +743,7 @@
               t))))
       (sh/rm-rf (or tmp "")))))
 
-;; TMPDIR length gate: exact 70-char TMPDIR serves, overlong fails (PID-based, L2).
+;; TMPDIR length gate: exact 70-char TMPDIR serves, overlong fails (PID-based).
 (def- tmpdir-long-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
   (let* ((pfx (cat "/tmp/p3-wire-" (str (test-pid)) "-")) (t70 (cat pfx (s/repeat "a" (fx- 70 (len pfx))))))
     (check "t70 len" (fx= (len t70) 70))
@@ -674,7 +782,7 @@
       (check "space exit1" (fx= (at w 1) 1))
       t)))
 
-;; Verify TBE_FWD returns a valid handle via the CPU dispatcher (H3).
+;; Verify TBE_FWD returns a valid handle via the CPU dispatcher.
 (def- tbe-fwd-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
   (let* ((spq (spawn-daemon exe))
          (ph (car spq))
@@ -700,7 +808,7 @@
           t))
       (reap-fail ph))))
 
-;; Checkpoint with 300 tensors exercises the lifted CKPT_SAVE cap (M5).
+;; Checkpoint with 300 tensors exercises the lifted CKPT_SAVE cap.
 (def- ckpt300-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
   (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq)))
     (unwind-protect
@@ -709,7 +817,7 @@
         (check "300 path" (stringp path))
         (let ((hs (alloc-many fd 0 300 nil)))
           (check "300 count alloc" (fx= (length hs) 300))
-          (let ((s (join-handles hs "")))
+          (let ((s (join-handles hs)))
             (check "300 save" (s/starts-with (s/rstrip-nl (rpc fd (cat "V1 20 CKPT_SAVE " (or path "") " 1 0 m0 " s))) "OK "))
             (let ((load (rpc fd (cat "V1 21 CKPT_LOAD " (or path "")))))
               (check "300 load" (s/starts-with (s/rstrip-nl load) "OK "))
@@ -730,10 +838,13 @@
       (reap-fail ph))))
 
 ;; First n handles of hs, preserving order.
-(def- take-n ((hs (list str)) (n i64) (acc (list str))) -> (list str)
-  (if (or (null hs) (fx>= (length acc) n)) (reverse acc) (take-n (cdr hs) n (cons (car hs) acc))))
+(def- take-n-acc ((hs (list str)) (n i64) (acc (list str))) -> (list str)
+  (if (or (null hs) (fx<= n 0)) (reverse acc) (take-n-acc (cdr hs) (fx- n 1) (cons (car hs) acc))))
 
-;; CKPT_SAVE exact token cap: 4096 tokens PASS, 4097 tokens FAIL (L1).
+(def- take-n ((hs (list str)) (n i64)) -> (list str)
+  (take-n-acc hs n nil))
+
+;; CKPT_SAVE exact token cap: 4096 tokens PASS, 4097 tokens FAIL.
 (def- ckpt-cap-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
   (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq)))
     (unwind-protect
@@ -741,9 +852,9 @@
         (check "cap path" (stringp cap-path))
         (let ((hs (alloc-many fd 0 4090 nil)))
           (check "cap allocs" (fx= (length hs) 4090))
-          (let ((hs4089 (take-n hs 4089 nil)))
-            (check "cap 4096 pass" (s/starts-with (s/rstrip-nl (rpc fd (cat "V1 30 CKPT_SAVE " (or cap-path "") " 1 0 m0 " (join-handles hs4089 "")))) "OK "))
-            (expect-line "cap 4097 fail" (rpc fd (cat "V1 31 CKPT_SAVE " (or cap-path "") " 1 0 m0 " (join-handles hs ""))) "ERR 31 0 ERR_PARSE too many command tokens")))
+          (let ((hs4089 (take-n hs 4089)))
+            (check "cap 4096 pass" (s/starts-with (s/rstrip-nl (rpc fd (cat "V1 30 CKPT_SAVE " (or cap-path "") " 1 0 m0 " (join-handles hs4089)))) "OK "))
+            (expect-line "cap 4097 fail" (rpc fd (cat "V1 31 CKPT_SAVE " (or cap-path "") " 1 0 m0 " (join-handles hs))) "ERR 31 0 ERR_PARSE too many command tokens")))
         (sys-unlink (or cap-path ""))
         (expect-line "cap bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
         (unix-close fd)
@@ -791,6 +902,7 @@
           (busy-sweep-check exe)
           (isolation-check exe)
           (cross-handle-check exe)
+          (wrap-rollover-check)
           (lock-rename-check exe)
           (no-lock-check exe)
           (prefix-dot-check exe)
