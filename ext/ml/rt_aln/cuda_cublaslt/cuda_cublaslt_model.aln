@@ -93,8 +93,8 @@
   ;; Defaults normalize leading dimensions and disable TF32 for non-F32.
   (def packed-key ((x LtKey)) -> LtKey
     (make-LtKey (LtKey-m x) (LtKey-n x) (LtKey-k x) (LtKey-ta x) (LtKey-tb x)
-      (if (= (LtKey-lda x) 0) (if (= (LtKey-ta x) 1) (LtKey-m x) (LtKey-k x)) (LtKey-lda x))
-      (if (= (LtKey-ldb x) 0) (if (= (LtKey-tb x) 1) (LtKey-k x) (LtKey-n x)) (LtKey-ldb x))
+      (if (= (LtKey-lda x) 0) (if (not (= (LtKey-ta x) 0)) (LtKey-m x) (LtKey-k x)) (LtKey-lda x))
+      (if (= (LtKey-ldb x) 0) (if (not (= (LtKey-tb x) 0)) (LtKey-k x) (LtKey-n x)) (LtKey-ldb x))
       (if (= (LtKey-ldc x) 0) (LtKey-n x) (LtKey-ldc x)) (LtKey-dtype x) (LtKey-ep x)
       (if (= (LtKey-dtype x) 0) (LtKey-tf32 x) 0) (LtKey-acc x)))
   ;; Key identity includes every geometry, epilogue, math-mode, and beta field.
@@ -110,8 +110,8 @@
         (or (= (LtKey-ta x) 0) (= (LtKey-ta x) 1)) (or (= (LtKey-tb x) 0) (= (LtKey-tb x) 1))
         (or (= (LtKey-acc x) 0) (= (LtKey-acc x) 1)) (or (= (LtKey-tf32 x) 0) (= (LtKey-tf32 x) 1))
         (or (= (LtKey-dtype x) 0) (= (LtKey-dtype x) 7) (= (LtKey-dtype x) 8)) (ep-valid? (LtKey-ep x))
-        (>= (LtKey-lda x) (if (= (LtKey-ta x) 1) (LtKey-m x) (LtKey-k x)))
-        (>= (LtKey-ldb x) (if (= (LtKey-tb x) 1) (LtKey-k x) (LtKey-n x)))
+        (>= (LtKey-lda x) (if (not (= (LtKey-ta x) 0)) (LtKey-m x) (LtKey-k x)))
+        (>= (LtKey-ldb x) (if (not (= (LtKey-tb x) 0)) (LtKey-k x) (LtKey-n x)))
         (>= (LtKey-ldc x) (LtKey-n x))
         (<= (LtKey-lda x) 2147483647) (<= (LtKey-ldb x) 2147483647) (<= (LtKey-ldc x) 2147483647))))
   ;; The last row's live columns determine the accessible element extent.
@@ -119,8 +119,8 @@
   ;; Return A, B, D touched element extents in row-major storage.
   (def operand-elems ((key LtKey)) -> (list int)
     (let* ((x (packed-key key)) (m (LtKey-m x)) (n (LtKey-n x)) (k (LtKey-k x)))
-      (list (matrix-elems (if (= (LtKey-ta x) 1) k m) (if (= (LtKey-ta x) 1) m k) (LtKey-lda x))
-        (matrix-elems (if (= (LtKey-tb x) 1) n k) (if (= (LtKey-tb x) 1) k n) (LtKey-ldb x))
+      (list (matrix-elems (if (not (= (LtKey-ta x) 0)) k m) (if (not (= (LtKey-ta x) 0)) m k) (LtKey-lda x))
+        (matrix-elems (if (not (= (LtKey-tb x) 0)) n k) (if (not (= (LtKey-tb x) 0)) k n) (LtKey-ldb x))
         (matrix-elems m n (LtKey-ldc x)))))
   ;; Complete tensor validation with caller-chosen pointer alignment (256 for cuBLASLt, 1 for natural dtype fallback).
   (def operands-valid-aligned? ((key LtKey) (a Tensor) (b Tensor) (c (? Tensor)) (d Tensor)
@@ -136,7 +136,7 @@
           (or (= (Tensor-ptr c) (Tensor-ptr d)) (disjoint? d db c db))))
         (if (ep-bias? ep) (and bias (tensor-fits? bias dt (/ bi eb) align)) (null bias))
         (if (> au 0) (and aux (tensor-fits? aux adt (/ au (dtype-bytes adt)) align)) (null aux))
-        (or (not (and (= ep 256) (= (LtKey-tb x) 1))) (<= (* (LtKey-k x) (LtKey-n x) eb) 68719476736))
+        (or (not (and (= ep 256) (not (= (LtKey-tb x) 0)))) (<= (* (LtKey-k x) (LtKey-n x) eb) 68719476736))
         (or (not (and (= ep 512) (= (LtKey-ta x) 0))) (<= (* (LtKey-m x) (LtKey-k x) eb) 68719476736))
         (disjoint? d db a ab) (disjoint? d db b bb)
         (or (null bias) (disjoint? d db bias bi)) (or (null aux) (disjoint? d db aux au))
@@ -152,10 +152,10 @@
   (def descriptor-plan ((key LtKey) (bias (? Tensor)) (aux (? Tensor))) -> DescPlan
     (let* ((x (packed-key key)) (m (LtKey-m x)) (n (LtKey-n x)) (k (LtKey-k x))
            (ep (LtKey-ep x)) (dt (cond ((= (LtKey-dtype x) 0) 0) ((= (LtKey-dtype x) 7) 2) (t 14)))
-           (stage (cond ((and (= ep 256) (= (LtKey-tb x) 1)) 1)
+           (stage (cond ((and (= ep 256) (not (= (LtKey-tb x) 0))) 1)
                         ((and (= ep 512) (= (LtKey-ta x) 0)) 2) (t 0)))
-           (t1 (if (and (= (LtKey-tb x) 1) (not (= stage 1))) 1 0))
-           (t2 (if (or (= (LtKey-ta x) 1) (= stage 2)) 1 0))
+           (t1 (if (and (not (= (LtKey-tb x) 0)) (not (= stage 1))) 1 0))
+           (t2 (if (or (not (= (LtKey-ta x) 0)) (= stage 2)) 1 0))
            (ld (aux-ld ep n))
            (attrs (append (list (make-Attr 3 4 t1) (make-Attr 4 4 t2) (make-Attr 7 4 (native-ep ep)))
              (append (if aux (list (make-Attr 12 8 ld)) nil)
@@ -175,5 +175,5 @@
              ("gelu" . 32) ("gelu_bias" . 36) ("relu_aux_bias" . 134) ("gelu_aux_bias" . 164)
              ("drelu_bgrad" . 152) ("dgelu_bgrad" . 208) ("bgradb" . 256) ("bgrada" . 512)
              ("silu" . 65537) ("silu_bias" . 65540)))))
-      (cons (if kv (cdr kv) 0) (if tf 1 0))))
+      (cons (if kv (cdr kv) 0) (if (and tf kv) 1 0))))
 )

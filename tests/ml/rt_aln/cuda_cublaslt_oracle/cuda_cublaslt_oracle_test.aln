@@ -1,0 +1,261 @@
+;;; C-oracle differential for cuda_cublaslt against shipped C leaves.
+;;; [C] rows are ground truth from a disposable -O2 harness linked against
+;;; the real shipped leaves rt_cublaslt_leaves.o rt_cublaslt_fp8_leaves.o
+;;; (harness deleted before commit). Only
+;;; direct leaf calls keep [C]: lt_as_ep_info for native/forward/bias/bgrad/
+;;; silu bits, lt_as_parse_epilogue, lt_as_pack_key and lt_as_desc_geom plus
+;;; lt_as_transpose_bytes for packed and descriptor geometry,
+;;; lt_as_resolve_view_off for aligned views, fp8_as_dtype_info for fp8
+;;; bytes and cu dtypes. [H] rows are C header rules (RtLtEpilogue enum and
+;;; rt_dtype_size). [A] rows are Alien-only contracts: operand elems and pad
+;;; correspond to lt_as_cgraph_scratch_layout and fp8 plan to fp8_as_plan_gemm.
+;;; Alien tensor-view enforces 256-byte view alignment while the leaf
+;;; allows off1, and Alien range-valid allows the u64 exact-end sentinel
+;;; while the leaf dev_overlap rejects it, so those two rows are [A].
+(import cuda_cublaslt :as rt)
+(import cuda_cublaslt_model :as m)
+(import cuda_cublaslt_cache :as c)
+(import cuda_cublaslt_fp8 :as f)
+
+;; Same boxed handle fixtures as the strict driver test.
+(def stream-a () -> int 4611686018427387920)
+(def stream-b () -> int 9223372036854775840)
+(def capture-id () -> int 9223372036854775815)
+(def ptr-a () -> int 4611686018427453440)
+(def ptr-b () -> int 9223372036854906880)
+(def ptr-d () -> int 9223372036854972416)
+(def ptr-x () -> int 9223372036855037952)
+(def ptr-y () -> int 9223372036855103488)
+(def ptr-z () -> int 9223372036855169024)
+
+(def- check ((name str) (ok bool)) -> i64
+  (if ok 1 (error (cat "oracle assertion failed: " name))))
+
+;; Standard and padded keys reused across descriptor rows.
+(def std-key () -> m/LtKey (m/make-LtKey 16 32 16 0 1 0 0 0 0 1 0 0))
+(def pad-key () -> m/LtKey (m/make-LtKey 13 23 11 1 0 19 29 31 8 164 0 0))
+(def tensor ((p int) (dt int) (n int)) -> m/Tensor
+  (m/make-Tensor (+ p 7) p n (* n (m/dtype-bytes dt)) dt nil))
+
+;; [H] header enum plus [C] ep_info bits and [A] Alien aux rules.
+(def- ep-checks () -> i64
+  (+ (check "[H] ep-valid 1" (m/ep-valid? 1))
+     (check "[H] ep-valid 65540" (m/ep-valid? 65540))
+     (check "[H] ep-valid 0 rejected" (not (m/ep-valid? 0)))
+     (check "[H] ep-valid 3 rejected" (not (m/ep-valid? 3)))
+     (check "[C] native 65537->1" (= (m/native-ep 65537) 1))
+     (check "[C] native 65540->4" (= (m/native-ep 65540) 4))
+     (check "[C] native 134->134" (= (m/native-ep 134) 134))
+     (check "[C] fwd 1" (m/ep-forward? 1))
+     (check "[C] fwd 36" (m/ep-forward? 36))
+     (check "[C] fwd 134 rejected" (not (m/ep-forward? 134)))
+     (check "[C] bias 4" (m/ep-bias? 4))
+     (check "[C] bias 65540" (m/ep-bias? 65540))
+     (check "[C] bias 1 rejected" (not (m/ep-bias? 1)))
+     (check "[C] bgrad 256" (m/ep-bgrad? 256))
+     (check "[C] bgrad 512" (m/ep-bgrad? 512))
+     (check "[C] bgrad 1 rejected" (not (m/ep-bgrad? 1)))
+     (check "[C] silu 65537" (m/ep-silu? 65537))
+     (check "[C] silu 1 rejected" (not (m/ep-silu? 1)))
+     (check "[A] aux-out 134" (m/ep-aux-out? 134))
+     (check "[A] aux-out 1 rejected" (not (m/ep-aux-out? 1)))
+     (check "[A] aux-ld relu 129->256" (= (m/aux-ld 134 129) 256))
+     (check "[A] aux-ld gelu 33->40" (= (m/aux-ld 164 33) 40))
+     (check "[A] aux-bytes relu 256" (= (m/aux-bytes (m/LtKey-with-ep (std-key) 134)) 256))
+     (check "[A] aux-bytes gelu 2048" (= (m/aux-bytes (m/LtKey-with-ep (std-key) 164)) 2048))))
+
+;; [C] parse-ep from lt_as_parse_epilogue harness.
+(def- parse-checks () -> i64
+  (+ (check "[C] parse none" (equal (m/parse-ep "none") '(1 . 0)))
+     (check "[C] parse relu_bias" (equal (m/parse-ep "relu_bias") '(6 . 0)))
+     (check "[C] parse gelu_bias_tf32" (equal (m/parse-ep "gelu_bias_tf32") '(36 . 1)))
+     (check "[C] parse silu" (equal (m/parse-ep "silu") '(65537 . 0)))
+     (check "[C] parse bgradb_tf32" (equal (m/parse-ep "bgradb_tf32") '(256 . 1)))
+     (check "[C] parse bogus" (equal (m/parse-ep "bogus") '(0 . 0)))
+     (check "[C] parse bogus_tf32 cleared" (equal (m/parse-ep "bogus_tf32") '(0 . 0)))
+     (check "[C] parse empty" (equal (m/parse-ep "") '(0 . 0)))
+     (check "[C] parse relu_tf33" (equal (m/parse-ep "relu_tf33") '(0 . 0)))
+     (check "[C] parse relu_aux_bias" (equal (m/parse-ep "relu_aux_bias") '(134 . 0)))
+     (check "[C] parse dgelu_bgrad" (equal (m/parse-ep "dgelu_bgrad") '(208 . 0)))))
+
+;; [C] descriptor geometry from lt_as_desc_geom harness.
+(def- desc-checks () -> i64
+  (let* ((g (m/descriptor-plan (std-key) nil nil))
+         (ls (m/DescPlan-layouts g)))
+    (+ (check "[C] desc std compute 68" (= (m/DescPlan-compute g) 68))
+       (check "[C] desc std cu 0" (= (m/Layout-dtype (nth 0 ls)) 0))
+       (check "[C] desc std first 16x32" (and (= (m/Layout-rows (nth 0 ls)) 16)
+           (= (m/Layout-cols (nth 0 ls)) 32)))
+       (check "[C] desc std ld 16" (= (m/Layout-ld (nth 0 ls)) 16))
+       (check "[C] desc tf32 77" (= (m/DescPlan-compute
+         (m/descriptor-plan (m/LtKey-with-tf32 (std-key) 1) nil nil)) 77))
+       (check "[C] desc half tf32 suppressed"
+         (= (m/DescPlan-compute
+           (m/descriptor-plan (m/LtKey-with-dtype (m/LtKey-with-tf32 (std-key) 1) 7) nil nil)) 68))
+       (check "[C] desc BGRADA stage 2" (= (m/DescPlan-stage
+         (m/descriptor-plan (m/make-LtKey 13 23 11 0 0 19 29 31 7 512 0 0) nil nil)) 2))
+       (check "[C] desc BGRADA bytes 286" (= (m/DescPlan-stage-bytes
+         (m/descriptor-plan (m/make-LtKey 13 23 11 0 0 19 29 31 7 512 0 0) nil nil)) 286))
+       (check "[C] desc BGRADB stage 1" (= (m/DescPlan-stage
+         (m/descriptor-plan (m/make-LtKey 13 23 11 1 1 19 29 31 7 256 0 0) nil nil)) 1))
+       (check "[C] desc BGRADB bytes 506" (= (m/DescPlan-stage-bytes
+         (m/descriptor-plan (m/make-LtKey 13 23 11 1 1 19 29 31 7 256 0 0) nil nil)) 506))
+       (check "[C] desc tb=2 stage 1 matches C" (= (m/DescPlan-stage
+         (m/descriptor-plan (m/make-LtKey 13 23 11 1 2 19 29 31 7 256 0 0) nil nil)) 1))
+       (check "[C] desc ta=2 t2 matches C" (= (m/Attr-value (nth 1
+         (m/DescPlan-attrs (m/descriptor-plan (m/make-LtKey 13 23 11 2 0 19 29 31 7 512 0 0) nil nil)))) 1))
+       (check "[C] packed tb=2 ldb" (= (m/LtKey-ldb (m/packed-key (m/make-LtKey 16 32 16 0 2 0 0 0 0 1 0 0))) 16))
+       (check "[C] packed ta=2 lda" (= (m/LtKey-lda (m/packed-key (m/make-LtKey 16 32 16 2 0 0 0 0 0 1 0 0))) 16))
+       (check "[A] operand elems std" (equal (m/operand-elems (std-key)) '(256 512 512)))
+       (check "[C] tensor-view +64" (let ((x (m/tensor-view (tensor (ptr-b) 0 128) 64)))
+         (and x (= (m/Tensor-ptr x) (+ (ptr-b) 256)))))
+       (check "[A] tensor-view off1 rejected" (null (m/tensor-view (tensor (ptr-b) 0 128) 1)))
+       (check "[A] range exact end" (m/range-valid? 18446744073709551360 256))
+       (check "[A] range wrap rejected" (not (m/range-valid? 18446744073709551360 257)))
+       (check "[H] dtype-bytes fp8 1" (= (m/dtype-bytes 9) 1))
+       (check "[H] dtype-bytes f32 4" (= (m/dtype-bytes 0) 4)))))
+
+;; Non-square M13 N23 K11 transpose coverage for every nonzero site.
+(def- transpose-checks () -> i64
+  (let* ((g22 (m/descriptor-plan (m/make-LtKey 13 23 11 2 2 0 0 0 0 1 0 0) nil nil))
+         (g20 (m/descriptor-plan (m/make-LtKey 13 23 11 2 0 0 0 0 0 1 0 0) nil nil))
+         (g02 (m/descriptor-plan (m/make-LtKey 13 23 11 0 2 0 0 0 0 1 0 0) nil nil))
+         (s256 (m/descriptor-plan (m/make-LtKey 13 23 11 2 2 0 0 0 7 256 0 0) nil nil))
+         (s512 (m/descriptor-plan (m/make-LtKey 13 23 11 2 2 0 0 0 7 512 0 0) nil nil)))
+    (+ (check "[C] packed t22 lda 13" (= (m/LtKey-lda (m/packed-key (m/make-LtKey 13 23 11 2 2 0 0 0 0 1 0 0))) 13))
+       (check "[C] packed t22 ldb 11" (= (m/LtKey-ldb (m/packed-key (m/make-LtKey 13 23 11 2 2 0 0 0 0 1 0 0))) 11))
+       (check "[C] packed t20 lda 13" (= (m/LtKey-lda (m/packed-key (m/make-LtKey 13 23 11 2 0 0 0 0 0 1 0 0))) 13))
+       (check "[C] packed t20 ldb 23" (= (m/LtKey-ldb (m/packed-key (m/make-LtKey 13 23 11 2 0 0 0 0 0 1 0 0))) 23))
+       (check "[C] packed t02 lda 11" (= (m/LtKey-lda (m/packed-key (m/make-LtKey 13 23 11 0 2 0 0 0 0 1 0 0))) 11))
+       (check "[C] packed t02 ldb 11" (= (m/LtKey-ldb (m/packed-key (m/make-LtKey 13 23 11 0 2 0 0 0 0 1 0 0))) 11))
+       (check "[A] operand pad t22" (equal (m/operand-elems (m/make-LtKey 13 23 11 2 2 19 29 31 0 1 0 0)) '(203 649 395)))
+       (check "[A] operand pad t20" (equal (m/operand-elems (m/make-LtKey 13 23 11 2 0 19 29 31 0 1 0 0)) '(203 313 395)))
+       (check "[A] operand pad t02" (equal (m/operand-elems (m/make-LtKey 13 23 11 0 2 19 29 31 0 1 0 0)) '(239 649 395)))
+       (check "[C] desc t22 t1 t2" (and (= (m/Attr-value (nth 0 (m/DescPlan-attrs g22))) 1)
+           (= (m/Attr-value (nth 1 (m/DescPlan-attrs g22))) 1)))
+       (check "[C] desc t22 first 11x23" (and (= (m/Layout-rows (nth 0 (m/DescPlan-layouts g22))) 11)
+           (= (m/Layout-cols (nth 0 (m/DescPlan-layouts g22))) 23)))
+       (check "[C] desc t20 t1 t2" (and (= (m/Attr-value (nth 0 (m/DescPlan-attrs g20))) 0)
+           (= (m/Attr-value (nth 1 (m/DescPlan-attrs g20))) 1)))
+       (check "[C] desc t02 t1 t2" (and (= (m/Attr-value (nth 0 (m/DescPlan-attrs g02))) 1)
+           (= (m/Attr-value (nth 1 (m/DescPlan-attrs g02))) 0)))
+       (check "[C] desc t22 s256 stage" (and (= (m/DescPlan-stage s256) 1)
+           (= (m/DescPlan-stage-bytes s256) 506)))
+       (check "[C] desc t22 s256 flags" (and (= (m/Attr-value (nth 0 (m/DescPlan-attrs s256))) 0)
+           (= (m/Attr-value (nth 1 (m/DescPlan-attrs s256))) 1)))
+       (check "[C] desc t22 s512 no stage" (= (m/DescPlan-stage s512) 0))
+       (check "[A] key-valid ta1 lda12 rejected" (not (m/key-valid? (m/make-LtKey 13 23 11 1 0 12 0 0 0 1 0 0))))
+       (check "[A] key-valid ta0 lda12 accepted" (m/key-valid? (m/make-LtKey 13 23 11 0 0 12 0 0 0 1 0 0)))
+       (check "[A] key-valid tb1 ldb20 accepted" (m/key-valid? (m/make-LtKey 13 23 11 0 1 0 20 0 0 1 0 0)))
+       (check "[A] key-valid tb0 ldb20 rejected" (not (m/key-valid? (m/make-LtKey 13 23 11 0 0 0 20 0 0 1 0 0))))
+       (check "[A] key-valid ta2 rejected" (not (m/key-valid? (m/make-LtKey 13 23 11 2 2 13 11 23 0 1 0 0)))))))
+
+;; [A] Alien cache model (no direct leaf call).
+(def- cache-checks () -> i64
+  (let* ((a (c/make-Algorithm '(42 0 0 0 0 0 4611686018427387904 18446744073709551615) 4096 0 1.0))
+         (b (c/make-Algorithm '(43 0 0 0 0 0 0 0) 0 0 1.0))
+         (bad (c/make-Algorithm '(9 0 0 0 0 0 0 0) 0 7 1.0))
+         (sel (c/select-heuristics (list bad a b) 3 33554432)))
+    (+ (check "[A] select picks 42" (let ((x (c/Choice-selected sel)))
+         (and x (= (car (c/Algorithm-words x)) 42))))
+       (check "[A] select key 42 vs 43" (let ((x (c/Choice-selected sel)))
+         (and x (not (equal (c/Algorithm-words x) (c/Algorithm-words b))))))
+       (check "[A] select no-ws 43" (let ((x (c/Choice-no-ws sel)))
+         (and x (= (car (c/Algorithm-words x)) 43))))
+       (check "[A] select det mirrors selected" (let ((x (c/Choice-det sel)) (y (c/Choice-selected sel)))
+         (and x y (equal (c/Algorithm-words x) (c/Algorithm-words y)))))
+       (check "[A] select invalid state skipped" (c/Choice-valid sel))
+       (check "[A] select count clamp negative" (not (c/Choice-valid (c/select-heuristics (list a) -1 100))))
+       (check "[A] launch fallback zero ws" (let ((x (c/launch-algorithm sel t 0)))
+         (and x (= (car (c/Algorithm-words x)) 43))))
+       (check "[A] launch fits private" (let ((x (c/launch-algorithm sel nil 4096)))
+         (and x (= (car (c/Algorithm-words x)) 42))))
+       (check "[A] reject falls back to no-ws" (let ((y (c/reject-algorithm sel a)))
+         (and (c/Choice-valid y) (= (c/Choice-op y) 0)
+              (let ((x (c/Choice-selected y)))
+                (and x (= (car (c/Algorithm-words x)) 43)
+                     (= (c/Algorithm-workspace x) 0)
+                     (not (equal (c/Algorithm-words x) (c/Algorithm-words a)))))
+              (let ((z (c/Choice-no-ws y)))
+                (and z (= (car (c/Algorithm-words z)) 43)
+                     (= (c/Algorithm-workspace z) 0)))
+              (let ((d (c/Choice-det y)))
+                (and d (= (car (c/Algorithm-words d)) 43)
+                     (= (c/Algorithm-workspace d) 0)))
+              (let ((l1 (c/launch-algorithm y nil 0)) (l2 (c/launch-algorithm y t 0))
+                    (l3 (c/launch-algorithm y nil 4096)) (l4 (c/launch-algorithm y t 4096)))
+                (and l1 l2 l3 l4 (= (car (c/Algorithm-words l1)) 43)
+                     (= (car (c/Algorithm-words l2)) 43)
+                     (= (car (c/Algorithm-words l3)) 43)
+                     (= (car (c/Algorithm-words l4)) 43)))))))))
+
+;; [C] FP8 dtype/cu from fp8_as_dtype_info, [A] capabilities.
+(def- fp8-checks () -> i64
+  (+ (check "[C] fp8-bytes e4m3 1" (= (f/fp8-bytes 0) 1))
+     (check "[C] fp8-bytes bf16 2" (= (f/fp8-bytes 2) 2))
+     (check "[C] fp8-bytes f32 4" (= (f/fp8-bytes 4) 4))
+     (check "[C] fp8-cu e4m3 28" (= (f/fp8-cu 0) 28))
+     (check "[C] fp8-cu e5m2 29" (= (f/fp8-cu 1) 29))
+     (check "[C] fp8-cu bf16 14" (= (f/fp8-cu 2) 14))
+     (check "[C] fp8-cu fp16 2" (= (f/fp8-cu 3) 2))
+     (check "[C] fp8-cu f32 0" (= (f/fp8-cu 4) 0))
+     (check "[A] caps 8,9,120900" (equal (f/fp8-capabilities 8 9 120900 nil) '(t . t)))
+     (check "[A] caps 8,8 rejected" (equal (f/fp8-capabilities 8 8 120900 nil) '(nil)))
+     (check "[A] caps force fallback" (equal (f/fp8-capabilities 8 9 120900 t) '(nil)))
+     (check "[A] caps version gate" (equal (f/fp8-capabilities 8 9 120899 nil) '(t)))))
+
+;; Mixed FP8 request used by Alien plan rows.
+(def mixed () -> f/Fp8Request
+  (f/make-Fp8Request 16 32 16 nil t 0 1 2 2 0 1 t 1.5 0.0
+    (tensor (ptr-a) 9 256) (tensor (ptr-b) 9 512) nil (tensor (ptr-d) 8 512) nil
+    (list (tensor (ptr-x) 0 16) (tensor (ptr-y) 0 32) nil nil) nil nil))
+
+;; [A] FP8 plan rows (Alien planning decisions).
+(def- fp8-plan-checks () -> i64
+  (let ((p (f/fp8-plan (mixed) t t)))
+    (+ (check "[A] fp8 plan exists" (not (null p)))
+      (check "[A] fp8 direct" (and p (f/Fp8Plan-direct p)))
+      (check "[A] fp8 path 0" (and p (= (f/Fp8Plan-path p) 0)))
+      (check "[A] fp8 scratch direct 0" (and p (= (f/Fp8Plan-scratch p) 0)))
+      (check "[A] fp8 key ad 28 bd 29" (and p (= (f/Fp8Key-ad (f/Fp8Plan-key p)) 28)
+        (= (f/Fp8Key-bd (f/Fp8Plan-key p)) 29)))
+      (check "[A] fp8 reject e5m2x2" (not (f/fp8-validate (f/Fp8Request-with-ad (mixed) 1))))
+      (check "[A] fp8 reject beta needs c" (not (f/fp8-validate (f/Fp8Request-with-beta (mixed) 1.0))))
+      (check "[A] fp8 validate mixed" (f/fp8-validate (mixed)))
+      (check "[A] fp8 wire dims" (eq (f/fp8-wire-error 'ERR_INVALID_ARG 'fp8-dimensions) 'BAD_SHAPE))
+      (check "[A] fp8 wire dtype" (eq (f/fp8-wire-error 'ERR_INVALID_ARG 'fp8-e5m2-pair) 'BAD_DTYPE))
+      (check "[A] fp8 qgemm buffers"
+        (let* ((o (m/Tensor-with-nbytes (tensor (ptr-d) 0 512) 2564))
+               (b (f/qgemm-buffers o 16 32 32)))
+          (and b (= (nth 1 b) (+ (ptr-d) 2048)) (= (nth 2 b) (+ (ptr-d) 2560)))))
+      (check "[A] fp8 key id stable" (and p (equal (f/fp8-key-id (f/Fp8Plan-key p))
+        (str '(fp8 16 32 16 28 29 14 14 4294967295 1 0 1 (t t nil nil nil nil)))))))))
+
+;; [A] Alien-only session precedence (no C ground truth, mock contract).
+(struct Mock (trace (list any)) (capture (map int int)))
+(def mk () -> Mock (make-Mock nil (map)))
+(impl (rt/CublasLtDriver Mock !pure)
+  (def driver-call ((d Mock) (op sym) (xs (list any))) -> (pair Mock rt/DriverReply)
+    (cons (Mock-with-trace d (cons (cons op xs) (Mock-trace d))) (rt/make-DriverReply 0 nil))))
+
+(def- session-checks () -> i64
+  (let ((s (rt/session-new 2)))
+    (+ (check "[A] session fresh" (and (= (rt/Session-poison s) 0) (not (rt/Session-closed s))))
+     (check "[A] invalid arity refused" (eq (rt/Outcome-error
+      (rt/boundary-call (rt/session-new 2) (mk) 'destroy nil)) 'ERR_INVALID_ARG))
+     (check "[A] invalid handle refused" (eq (rt/Outcome-error
+      (rt/boundary-call (rt/session-new 2) (mk) 'destroy '(0))) 'ERR_INVALID_ARG))
+     (check "[A] session cache cap 2" (= (c/AlgoCache-capacity (rt/Session-cache s)) 2))
+     (check "[A] session default cap 256" (= (c/AlgoCache-capacity (rt/Session-cache (rt/session-new 0))) 256))
+     (check "[A] fatal 700" (rt/cuda-fatal? 700))
+     (check "[A] fatal 1 rejected" (not (rt/cuda-fatal? 1)))
+     (check "[A] lt fatal 13" (rt/lt-fatal? 13))
+     (check "[A] lt fatal 7 rejected" (not (rt/lt-fatal? 7)))
+     (check "[A] workspace key" (equal (rt/workspace-key 7 0 'workspace) (str '(7 0 workspace)))))))
+
+;; Byte-identical stdout entry for alien-run and --link-exe.
+(def xa-cli-main () -> int !io
+  (let ((n (+ (ep-checks) (parse-checks) (desc-checks) (transpose-checks) (cache-checks) (fp8-checks) (fp8-plan-checks) (session-checks))))
+    (progn (print (cat "cuBLASLt oracle: " (str n) " checks passed")) 0)))
+
+(def main () -> int !io (xa-cli-main))
