@@ -511,7 +511,13 @@
          (q (car (vv/gen-f32s 64 0.5 23 nil))) (k (car (vv/gen-mat 70 64 0.5 29 nil))) (v (car (vv/gen-mat 70 64 0.5 31
              nil)))
          (sc (rn/f32-bits (rn/r32 0.17677669529663687)))
-         (pr (rs/ref-full-attn (list q) k v 2 2 32 (rn/f32-from-bits sc))))
+         (pr (rs/ref-full-attn (list q) k v 2 2 32 (rn/f32-from-bits sc)))
+         ;; Adversarial boundaries: 1x1 norm, whole-image patch (ps == s), and a NaN pool mean.
+         (rgb1 (vv/det-rgb 1 1 3 99)) (img1 (rv/ref-image-norm 7 1 rgb1)) (img1c (rv/ref-image-norm 8 1 rgb1))
+         (w8 (car (vv/gen-mat 32 192 0.25 7 nil))) (pe8 (rv/ref-patch-embed img 8 8 1 w8 b))
+         (nanrows (list (cons (vv/qnan) (rep-f 31 1.0)) (rep-f 32 0.0)))
+         ;; 33-channel NaN pool mean: NaN sits in channel 32, the scalar tail past the 32-channel SIMD body.
+         (nanrows33 (list (append (rep-f 32 1.0) (list (vv/qnan))) (rep-f 33 0.0))))
     (list (cat "IMAGE_NORM 7 8\n" (cat (vv/bytes->hex rgb) (cat "\n" (vv/f32s->hex img nil))))
           (cat "IMAGE_NORM 8 8\n" (cat (vv/bytes->hex rgb) (cat "\n" (vv/f32s->hex img8 nil))))
           (bytes-concat (list "PATCH_EMBED 8 4 4 32 1 0\n" (vv/f32s->hex img nil) "\n" (vv/mat->hex w) "\n"
@@ -535,7 +541,13 @@
           (pool-boundary-case 64)
           (pool-boundary-case 65)
           (pool-boundary-case 128)
-          (pool-nonuniform-128-case))))
+          (pool-nonuniform-128-case)
+          (cat "IMAGE_NORM 7 1\n" (cat (vv/bytes->hex rgb1) (cat "\n" (vv/f32s->hex img1 nil))))
+          (cat "IMAGE_NORM 8 1\n" (cat (vv/bytes->hex rgb1) (cat "\n" (vv/f32s->hex img1c nil))))
+          (bytes-concat (list "PATCH_EMBED 8 8 1 32 1 0\n" (vv/f32s->hex img nil) "\n" (vv/mat->hex w8) "\n"
+              (vv/f32s->hex b nil) "\n" (vv/mat->hex (cdr pe8))))
+          (bytes-concat (list "POOL 1 2 1 32 5 0\n" (vv/mat->hex nanrows)))
+          (bytes-concat (list "POOL 1 2 1 33 5 0\n" (vv/mat->hex nanrows33))))))
 
 ;; n copies of x.
 (def- rep-f ((n i64) (x f64)) -> (list f64) (if (fx<= n 0) nil (cons x (rep-f (fx- n 1) x))))
