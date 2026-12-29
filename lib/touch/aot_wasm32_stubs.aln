@@ -22,7 +22,7 @@
           build-local-vec-push-fn build-local-vec-set-fn build-local-mk-struct-fn
           build-local-struct-tag-of-fn build-local-struct-pred-fn
           build-local-str-byte-len-fn build-local-str-eq-fn build-local-str-cat-fn
-          build-local-str-from-int-fn build-local-const-str-fn
+          build-local-str-from-int-fn build-local-const-str-fn build-local-const-str-fn2
           build-local-mk-effect-fn build-local-mk-effect-ic-fn build-local-freeze-fn build-local-enter-fn
           build-local-tail-fuel-fn build-local-chk-fx2-fn build-local-eq-i32-fn build-local-add-i-fn build-local-arith-fn build-local-arith-fn2
           build-local-str-slice-fn build-local-str-codepoints-fn build-local-vec-get-k-fn)
@@ -332,19 +332,18 @@
     (let* (((s0 !strbuf) (emit-unbox-i64! (opu! (emit-ret-chk-fx1! (strbuf-new 40) fn-trap 0) (we/OP-GLOBAL-GET) 3) 0)))
       (wrap-fn (bytes-byte 0) (strbuf-to-str (op! (opu! (opu! s0 (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-from-int) (we/OP-END))))))
 
-  ;; Resolve the cache slot only for the code arena captured by this module's init.
+  ;; Resolve the cache slot only for the code arena captured by this module's init (`global 2`, sentinel 1 when unset).
   ;; Param 0 = cidx. Locals: 1=desc_p, 2=slot_p (or 0 for uncached calls), 3=val (i64).
   (def- literal-cache-read! ((sb !strbuf) (cache-off i64)) -> !strbuf
     (let* (((s1 !strbuf) (opu! (op! (ops! (mem! (opu! (opu! sb (we/OP-BLOCK) 64) (we/OP-GLOBAL-GET) 3) (we/OP-I32-LOAD) 2 40)
                                           (we/OP-I32-CONST) 4) (we/OP-I32-NE)) (we/OP-BR-IF) 0))
-           ((s2 !strbuf) (opu! (op! (opu! s1 (we/OP-GLOBAL-GET) 2) (we/OP-I32-EQZ)) (we/OP-BR-IF) 0))
-           ((s3 !strbuf) (opu! (op! (opu! (mem! (opu! s2 (we/OP-GLOBAL-GET) 3) (we/OP-I32-LOAD) 2 20)
+           ((s3 !strbuf) (opu! (op! (opu! (mem! (opu! s1 (we/OP-GLOBAL-GET) 3) (we/OP-I32-LOAD) 2 20)
                                           (we/OP-GLOBAL-GET) 2) (we/OP-I32-NE)) (we/OP-BR-IF) 0))
            ((s4 !strbuf) (opu! (op! (op! (ops! (opu! (opu! s3 (we/OP-GLOBAL-GET) 0) (we/OP-LOCAL-GET) 0)
                                                (we/OP-I32-CONST) 3) (we/OP-I32-SHL)) (we/OP-I32-ADD)) (we/OP-LOCAL-TEE) 2))
-           ((s5 !strbuf) (opu! (op! (op! (opu! (mem! s4 (we/OP-I64-LOAD) 3 cache-off) (we/OP-LOCAL-TEE) 3)
-                                         (we/OP-I64-EQZ)) (we/OP-I32-EQZ)) (we/OP-IF) 64)))
-      (op! (op! (op! (opu! s5 (we/OP-LOCAL-GET) 3) (we/OP-RETURN)) (we/OP-END)) (we/OP-END))))
+           ((s5 !strbuf) (opu! (op! (opu! (mem! s4 (we/OP-I64-LOAD) 3 cache-off) (we/OP-LOCAL-TEE) 3)
+                                    (we/OP-I64-EQZ)) (we/OP-BR-IF) 0)))
+      (op! (op! (opu! s5 (we/OP-LOCAL-GET) 3) (we/OP-RETURN)) (we/OP-END))))
 
   ;; Cache only a successful result, and only on the matching-context path.
   (def- literal-cache-write! ((sb !strbuf) (off i64)) -> !strbuf
@@ -353,24 +352,47 @@
                                      (we/OP-LOCAL-GET) 3) (we/OP-I64-STORE) 3 off)))
       (opu! (op! (op! s2 (we/OP-END)) (we/OP-END)) (we/OP-LOCAL-GET) 3)))
 
-  ;; Decode a compact u16 offset-table descriptor (len = off[cidx+1] - off[cidx]);
-  ;; __w_const_str(cidx:i32) -> i64 (reads cur_ctx=global 3, cur_err=global 4).
-  (def build-local-const-str-fn ((fn-const-str i64) (desc-off i64) (cache-off i64)) -> str
+  ;; Cold-miss decode for SoA-transposed offset planes when max string length <= 255:
+  ;; `lo_u8[0..n]` at `desc-off`, `hi_u8[0..n-1]` at `hi-off`, `len = (lo[cidx+1] - lo[cidx]) & 255`.
+  (def- const-str-soa! ((s0 !strbuf) (fn-const-str i64) (desc-off i64) (hi-off i64) (lo-loc i64)) -> !strbuf
+    (let* (((s1 !strbuf) (opu! (opu! (opu! (op! (opu! (opu! s0 (we/OP-GLOBAL-GET) 0) (we/OP-LOCAL-GET) 0) (we/OP-I32-ADD))
+                                           (we/OP-LOCAL-SET) 1) (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0))
+           ((s2 !strbuf) (opu! (mem! (opu! (opu! s1 (we/OP-GLOBAL-GET) 0) (we/OP-LOCAL-GET) 1)
+                                     (we/OP-I32-LOAD8-U) 0 desc-off) (we/OP-LOCAL-TEE) lo-loc))
+           ((s3 !strbuf) (op! (op! (op! (ops! (mem! (opu! s2 (we/OP-LOCAL-GET) 1) (we/OP-I32-LOAD8-U) 0 hi-off)
+                                              (we/OP-I32-CONST) 8) (we/OP-I32-SHL)) (we/OP-I32-OR)) (we/OP-I32-ADD)))
+           ((s4 !strbuf) (op! (ops! (op! (opu! (mem! (opu! s3 (we/OP-LOCAL-GET) 1) (we/OP-I32-LOAD8-U) 0 (fx+ desc-off 1))
+                                               (we/OP-LOCAL-GET) lo-loc) (we/OP-I32-SUB))
+                                    (we/OP-I32-CONST) 255) (we/OP-I32-AND))))
+      (opu! (opu! s4 (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-const-str)))
+
+  ;; Cold-miss decode for full u16 cumulative offset table (len = off[cidx+1] - off[cidx]).
+  (def- const-str-u16! ((s0 !strbuf) (fn-const-str i64) (desc-off i64) (off-loc i64)) -> !strbuf
+    (let* (((s1 !strbuf) (opu! (opu! (opu! (op! (op! (ops! (opu! (opu! s0 (we/OP-GLOBAL-GET) 0) (we/OP-LOCAL-GET) 0)
+                                                           (we/OP-I32-CONST) 1) (we/OP-I32-SHL)) (we/OP-I32-ADD))
+                                           (we/OP-LOCAL-SET) 1) (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0))
+           ((s2 !strbuf) (op! (opu! (mem! (opu! (opu! s1 (we/OP-GLOBAL-GET) 0) (we/OP-LOCAL-GET) 1)
+                                          (we/OP-I32-LOAD16-U) 1 desc-off) (we/OP-LOCAL-TEE) off-loc) (we/OP-I32-ADD))))
+      (opu! (opu! (op! (opu! (mem! (opu! s2 (we/OP-LOCAL-GET) 1) (we/OP-I32-LOAD16-U) 1 (fx+ desc-off 2))
+                             (we/OP-LOCAL-GET) off-loc) (we/OP-I32-SUB)) (we/OP-GLOBAL-GET) 4)
+            (we/OP-CALL) fn-const-str)))
+
+  ;; Decode pooled string literal `cidx` from the byte planes when `len-off`, the offset of the high plane, is >= 0,
+  ;; else from the u16 cumulative offsets; __w_const_str(cidx:i32) -> i64.
+  (def build-local-const-str-fn2 ((fn-const-str i64) (desc-off i64) (len-off i64) (cache-off i64)) -> str
     (let* ((locs (if (fx< cache-off 0) (locs1 2 (we/VAL-I32))
                    (cat (we/u32-leb 3) (we/u32-leb 2) (bytes-byte (we/VAL-I32))
                         (we/u32-leb 1) (bytes-byte (we/VAL-I64)) (we/u32-leb 1) (bytes-byte (we/VAL-I32)))))
            (off-loc (if (fx< cache-off 0) 2 4))
-           ((s0 !strbuf) (if (fx< cache-off 0) (strbuf-new 64) (literal-cache-read! (strbuf-new 160) cache-off)))
-           ((s1 !strbuf) (opu! (opu! (opu! (op! (op! (ops! (opu! (opu! s0 (we/OP-GLOBAL-GET) 0) (we/OP-LOCAL-GET) 0)
-                                                           (we/OP-I32-CONST) 1) (we/OP-I32-SHL)) (we/OP-I32-ADD))
-                                           (we/OP-LOCAL-SET) 1) (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0))
-           ((s2 !strbuf) (op! (opu! (mem! (opu! (opu! s1 (we/OP-GLOBAL-GET) 0) (we/OP-LOCAL-GET) 1)
-                                          (we/OP-I32-LOAD16-U) 1 desc-off) (we/OP-LOCAL-TEE) off-loc) (we/OP-I32-ADD)))
-           ((s3 !strbuf) (opu! (opu! (op! (opu! (mem! (opu! s2 (we/OP-LOCAL-GET) 1) (we/OP-I32-LOAD16-U) 1 (fx+ desc-off 2))
-                                                (we/OP-LOCAL-GET) off-loc) (we/OP-I32-SUB)) (we/OP-GLOBAL-GET) 4)
-                               (we/OP-CALL) fn-const-str))
+           ((s0 !strbuf) (if (fx< cache-off 0) (strbuf-new 80) (literal-cache-read! (strbuf-new 192) cache-off)))
+           ((s3 !strbuf) (if (fx>= len-off 0)
+                           (const-str-soa! s0 fn-const-str desc-off len-off off-loc)
+                           (const-str-u16! s0 fn-const-str desc-off off-loc)))
            ((s4 !strbuf) (if (fx< cache-off 0) s3 (literal-cache-write! s3 cache-off))))
       (wrap-fn locs (strbuf-to-str (op! s4 (we/OP-END))))))
+
+  (def build-local-const-str-fn ((fn-const-str i64) (desc-off i64) (cache-off i64)) -> str
+    (build-local-const-str-fn2 fn-const-str desc-off -1 cache-off))
 
   ;; Compact function entry prologue helper __w_enter() -> i32 (0=ok, 1=trapped).
   ;; Delegates fuel check to __w_tail_fuel when fn-fuel >= 0; checks/updates ctx->depth (offset 44).
