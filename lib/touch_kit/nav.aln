@@ -48,41 +48,41 @@
   (def present-top ((st PresentStack)) -> (res/Option NavPresentEntry)
     (let ((es (presentstack-entries st))) (if (null es) (res/None) (res/Some (car es)))))
 
-  ;; Check whether any entry in es already carries screen-id sid.
-  (def- has-screen-id? ((es (list NavPresentEntry)) (sid i64)) -> bool
-    (cond ((null es) nil) ((fx= (navpresententry-screen-id (car es)) sid) t) (t (has-screen-id? (cdr es) sid))))
+  ;; Single-pass depth + duplicate screen-id check packing dup flag into bit 30 (zero alloc).
+  (def- check-es ((es (list NavPresentEntry)) (sid i64) (d i64) (dup i64)) -> i64
+    (if (null es) (fxor d dup)
+      (check-es (cdr es) sid (fx+ d 1) (if (fx= (navpresententry-screen-id (car es)) sid) 1073741824 dup))))
 
   ;; Push a presentation entry enforcing monotonic u32 IDs, depth < 8, no duplicates, and z-order via kernel.
-  (def- push-checked ((st PresentStack) (kind i64) (route-tag str)
-                      (param-id i64) (title str) (detent i64)) -> (res/Result PresentStack PresentErr)
-    (let* ((sid (presentstack-next-screen-id st)) (es (presentstack-entries st)) (depth (len es))
-           (top-k (if (null es) 0 (navpresententry-pres-kind (car es)))) (dup (has-screen-id? es sid))
-           (det-ok (or (fx= detent (p/AM-SHEET-DETENT-LARGE)) (fx= detent (p/AM-SHEET-DETENT-MEDIUM))
-                       (fx= detent (p/AM-SHEET-DETENT-MEDIUM-AND-LARGE)))))
-      (cond
-        ((not (k/present-id-valid? sid)) (res/Err (PresentIdExhausted)))
-        ((not det-ok) (res/Err (PresentInvalidDetent)))
-        ((not (or (fx= kind (p/AM-PRES-NAV)) (fx= kind (p/AM-PRES-SHEET)) (fx= kind (p/AM-PRES-ALERT))))
-         (res/Err (PresentInvalidKind)))
-        ((fx>= depth (p/AM-MAX-PRESENT-DEPTH)) (res/Err (PresentDepthExceeded)))
-        (dup (res/Err (PresentDuplicateScreenId)))
-        ((not (k/present-can-push? depth top-k kind dup)) (res/Err (PresentZOrderDenied)))
-        (t (res/Ok (make-presentstack (cons (make-navpresententry sid kind route-tag param-id title detent) es)
-                                      (fx+ sid 1) (fx+ (presentstack-stack-rev st) 1)))))))
+  (def- push-checked-raw ((es (list NavPresentEntry)) (sid i64) (rev i64) (kind i64) (route-tag str)
+                          (param-id i64) (title str) (detent i64)) -> (res/Result PresentStack PresentErr)
+    (cond
+      ((not (k/present-id-valid? sid)) (res/Err (PresentIdExhausted)))
+      ((not (or (fx= detent (p/AM-SHEET-DETENT-LARGE)) (fx= detent (p/AM-SHEET-DETENT-MEDIUM))
+                (fx= detent (p/AM-SHEET-DETENT-MEDIUM-AND-LARGE)))) (res/Err (PresentInvalidDetent)))
+      ((not (or (fx= kind (p/AM-PRES-NAV)) (fx= kind (p/AM-PRES-SHEET)) (fx= kind (p/AM-PRES-ALERT))))
+       (res/Err (PresentInvalidKind)))
+      (t (let* ((dd (if (null es) 0 (check-es es sid 0 0))) (depth (fxand dd 1073741823))
+                (dup (fx>= dd 1073741824)) (top-k (if (null es) 0 (navpresententry-pres-kind (car es)))))
+           (cond ((fx>= depth (p/AM-MAX-PRESENT-DEPTH)) (res/Err (PresentDepthExceeded)))
+                 (dup (res/Err (PresentDuplicateScreenId)))
+                 ((not (k/present-can-push? depth top-k kind dup)) (res/Err (PresentZOrderDenied)))
+                 (t (res/Ok (make-presentstack (cons (make-navpresententry sid kind route-tag param-id title detent) es)
+                                               (fx+ sid 1) (fx+ rev 1)))))))))
 
   ;; Push a navigation screen (AM_PRES_NAV) onto the presentation stack.
   (def present-push-nav ((st PresentStack) (route-tag str) (param-id i64) (title str)) -> (res/Result PresentStack PresentErr)
-    (push-checked st (p/AM-PRES-NAV) route-tag param-id title (p/AM-SHEET-DETENT-LARGE)))
-
+    (push-checked-raw (presentstack-entries st) (presentstack-next-screen-id st) (presentstack-stack-rev st)
+                      (p/AM-PRES-NAV) route-tag param-id title (p/AM-SHEET-DETENT-LARGE)))
   ;; Push a modal sheet (AM_PRES_SHEET) with explicit detent onto the presentation stack.
   (def present-push-sheet ((st PresentStack) (route-tag str) (param-id i64) (title str) (detent i64))
       -> (res/Result PresentStack PresentErr)
-    (push-checked st (p/AM-PRES-SHEET) route-tag param-id title detent))
-
+    (push-checked-raw (presentstack-entries st) (presentstack-next-screen-id st) (presentstack-stack-rev st)
+                      (p/AM-PRES-SHEET) route-tag param-id title detent))
   ;; Push an alert dialog (AM_PRES_ALERT) onto the presentation stack.
   (def present-push-alert ((st PresentStack) (route-tag str) (param-id i64) (title str)) -> (res/Result PresentStack PresentErr)
-    (push-checked st (p/AM-PRES-ALERT) route-tag param-id title (p/AM-SHEET-DETENT-LARGE)))
-
+    (push-checked-raw (presentstack-entries st) (presentstack-next-screen-id st) (presentstack-stack-rev st)
+                      (p/AM-PRES-ALERT) route-tag param-id title (p/AM-SHEET-DETENT-LARGE)))
   ;; Pop the top presentation entry only when its screen-id matches expected-screen-id.
   (def present-pop-by-id ((st PresentStack) (expected-screen-id i64)) -> (res/Result PresentStack PresentErr)
     (let ((es (presentstack-entries st)))
@@ -96,8 +96,8 @@
                             (title str) (detent i64)) -> (res/Result PresentStack PresentErr)
     (let ((es (presentstack-entries st)))
       (if (null es) (res/Err (PresentEmptyStack))
-        (push-checked (make-presentstack (cdr es) (presentstack-next-screen-id st) (presentstack-stack-rev st))
-                      kind route-tag param-id title detent))))
+        (push-checked-raw (cdr es) (presentstack-next-screen-id st) (presentstack-stack-rev st)
+                          kind route-tag param-id title detent))))
 
   ;; Empty the stack in O(1): kernel/present-pop-to-root-depth is always zero, so no depth walk is needed.
   (def present-pop-to-root ((st PresentStack)) -> PresentStack
@@ -177,11 +177,11 @@
         ((fx= (byte s (fx- n 1)) 47) (res/None))
         (t (split-route-loop s 1 n pat? nil)))))
 
-  ;; Precompute per-segment precedence rank list (literal=3 > :id=2 > :slug=1).
+  ;; Precompute per-segment precedence rank list (literal=3 > :id=2 > :slug=1) without string equal.
   (def- pat-ranks ((segs (list str)) (acc (list i64))) -> (list i64)
     (if (null segs) (reverse acc)
       (let ((seg (car segs)))
-        (pat-ranks (cdr segs) (cons (cond ((equal seg ":id") 2) ((equal seg ":slug") 1) (t 3)) acc)))))
+        (pat-ranks (cdr segs) (cons (if (fx= (byte seg 0) 58) (if (fx= (len seg) 3) 2 1) 3) acc)))))
 
   ;; Compare two equal-length precedence rank lists lexicographically (literal=3 > :id=2 > :slug=1).
   (def- ranks-gt? ((a (list i64)) (b (list i64))) -> bool
@@ -217,29 +217,29 @@
     (if (fx> (len patterns) 32) (res/Err (DlTooManyPatterns))
       (build-router-loop patterns (map) (map))))
 
-  ;; Match pre-validated pattern segments against core-validated path segments.
-  (def- match-segs ((psegs (list str)) (rsegs (list str)) (pid i64) (slug str)) -> (res/Option (pair i64 str))
+  ;; Match pre-validated pattern segments using precomputed ranks (3=lit, 2=:id, 1=:slug), returning RouteMatch directly.
+  (def- match-segs ((psegs (list str)) (ranks (list i64)) (rsegs (list str)) (tag str) (pid i64) (slug str)) -> (? RouteMatch)
     (cond
-      ((and (null psegs) (null rsegs)) (res/Some (cons pid slug)))
-      ((or (null psegs) (null rsegs)) (res/None))
-      (t (let ((ps (car psegs)) (rs (car rsegs)))
+      ((and (null psegs) (null rsegs)) (make-routematch tag pid slug))
+      ((or (null psegs) (null rsegs)) nil)
+      (t (let ((rk (car ranks)) (rs (car rsegs)))
            (cond
-             ((equal ps ":id")
+             ((fx= rk 3)
+              (if (equal (car psegs) rs) (match-segs (cdr psegs) (cdr ranks) (cdr rsegs) tag pid slug) nil))
+             ((fx= rk 2)
               (let ((v (k/deep-link-parse-pos-id rs)))
-                (if (fx< v 1) (res/None) (match-segs (cdr psegs) (cdr rsegs) v slug))))
-             ((equal ps ":slug")
-              (if (or (fx= (len rs) 0) (fx> (len rs) 128)) (res/None)
-                (match-segs (cdr psegs) (cdr rsegs) pid rs)))
-             ((equal ps rs) (match-segs (cdr psegs) (cdr rsegs) pid slug))
-             (t (res/None)))))))
+                (if (fx< v 1) nil (match-segs (cdr psegs) (cdr ranks) (cdr rsegs) tag v slug))))
+             (t
+              (if (or (fx= (len rs) 0) (fx> (len rs) 128))
+                nil
+                (match-segs (cdr psegs) (cdr ranks) (cdr rsegs) tag pid rs))))))))
 
   ;; Scan pre-sorted bucket for segment count k; first match is guaranteed highest precedence.
   (def- match-bucket ((rs (list CompiledRoute)) (rsegs (list str))) -> (res/Result RouteMatch DeepLinkErr)
     (if (null rs) (res/Err (DlNoMatch))
-      (let ((cr (car rs)))
-        (match (match-segs (compiledroute-segs cr) rsegs 0 "")
-          ((res/None) (match-bucket (cdr rs) rsegs))
-          ((res/Some pr) (res/Ok (make-routematch (compiledroute-route-tag cr) (car pr) (cdr pr))))))))
+      (let* ((cr (car rs))
+             (rm (match-segs (compiledroute-segs cr) (compiledroute-ranks cr) rsegs (compiledroute-route-tag cr) 0 "")))
+        (if (null rm) (match-bucket (cdr rs) rsegs) (res/Ok rm)))))
 
   ;; Match raw core-grammar deep-link path against a pre-compiled DeepLinkRouter in O(|path|).
   (def deep-link-router-match ((router DeepLinkRouter) (path str)) -> (res/Result RouteMatch DeepLinkErr)

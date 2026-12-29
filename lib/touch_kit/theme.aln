@@ -83,23 +83,23 @@
       (k/rgba-pack 226 232 240 255) (k/rgba-pack 147 197 253 255) (k/rgba-pack 0 0 0 255)
       (k/rgba-pack 252 165 165 255) (k/rgba-pack 0 0 0 255) (k/rgba-pack 226 232 240 255)))
 
-  ;; Verify token pairs at AA (1168 Q8) or AAA (1808 Q8) with the proved kernel contrast helper. The
-  ;; fg/bg pair runs first, so an early failure reads no other token; the alpha AND is masked to 8 bits.
+  ;; Verify token pairs at AA (1168 Q8) or AAA (1808 Q8) reusing shared luminances and a zero-alloc ASCII LUT.
+  ;; The fg/bg pair runs first, so an early failure reads no other token; the alpha AND is masked to 8 bits.
   (def theme-contrast-ok? ((th ThemeTokens)) -> bool
-    (let ((fg (themetokens-fg th)) (bg (themetokens-bg th)) (fl (if (themetokens-high-contrast th) 1808 1168)))
-      (and (fx>= (k/wcag-contrast-q8 fg bg) fl)
-           (let ((sf (themetokens-surface th)) (cd (themetokens-card th)) (ch (themetokens-chip th))
-                 (mu (themetokens-fg-muted th)) (ac (themetokens-accent th)) (af (themetokens-accent-fg th))
-                 (dg (themetokens-danger th)) (df (themetokens-danger-fg th)))
-             (and (fx= (fxand (fxand (fxand (fxand fg bg) (fxand sf cd))
-                                     (fxand (fxand (fxand ch mu) (fxand ac af)) (fxand dg df))) 255) 255)
-                  (fx>= (k/wcag-contrast-q8 fg sf) fl)
-                  (fx>= (k/wcag-contrast-q8 fg cd) fl)
-                  (fx>= (k/wcag-contrast-q8 fg ch) fl)
-                  (fx>= (k/wcag-contrast-q8 mu bg) fl)
-                  (fx>= (k/wcag-contrast-q8 mu cd) fl)
-                  (fx>= (k/wcag-contrast-q8 af ac) fl)
-                  (fx>= (k/wcag-contrast-q8 df dg) fl))))))
+    (let ((fg (themetokens-fg th)) (bg (themetokens-bg th)) (fl (if (themetokens-high-contrast th) 113 73))
+          (lut "000D00X00l00@10S10g10;20O20c20730K30a30840P40i40D50_50<60[60:70[70>80b80G90m90U:0>;0i;0U<0C=02>0c>0U?0H@0=A04B0lB0fC0bD0_E0]F0]G0_H0cI0hJ0nK07M0AN0MO0ZP0jQ0:S0MT0bU08W0PX0iY0E[0b\\0A^0b_0Ea0jb0Pd08f0bg0Ni0<k0ll0^n0Q01G21>418613810:10<11>14@19B1@D1JF1UH1bJ11M1CO1VQ1kS1CV1\\X18[1V]16`1Wb1<e1bg1Jj14m1ao1P22@52482i:2`=2Z@2UC2SF2TI2VL2[O2aR2kU26Y2D\\2S_2fb2:f2Qi2jl2E03b33B73d:3I>30B3YE3EI32M3cP3UT3JX3B\\3;`37d36h37l3:04@44H84S<4`@4oD4AI4UM4lQ4EV4aZ4?_4`c4Ch4il4Q15<65i:5Y?5KD5@I57N51S5nW5m\\5na52g59l5B16N66];6n@6AF6XK60Q6LV6j[6Ka6nf6Tl6=27h77V=7GC7:I70O7iT7dZ7b`7cf7gl7m28698A?8OE8`K84R8KX8d^8@e8_k8@29e89L?96F9bL9RS9DZ99a91h9kn9i5:i<:lC:2K:;R:FY:U`:fg::o:Q6;k=;GE;gL;IT;o[;Wc;Bk;03<a:<UB<LJ<ER<BZ<Ab<Dj<I2=Q:=]B=kJ=<S=P[=gc=Al=^4>>=>aE>GN>0W>\\_>Kh>=1?2:?jB?eK?cT?d]?hf?oo?00"))
+      (and (fx= (fxand (fxand fg bg) 255) 255)
+           (let ((lfg (lum-t fg lut)) (lbg (lum-t bg lut)))
+             (and (pair-ok? lfg lbg fl)
+                  (let ((sf (themetokens-surface th)) (cd (themetokens-card th)) (ch (themetokens-chip th))
+                        (mu (themetokens-fg-muted th)) (ac (themetokens-accent th)) (af (themetokens-accent-fg th))
+                        (dg (themetokens-danger th)) (df (themetokens-danger-fg th)))
+                    (and (fx= (fxand (fxand (fxand sf cd) (fxand (fxand ch mu) (fxand ac af))) (fxand (fxand dg df) 255)) 255)
+                         (let ((lcd (lum-t cd lut)) (lmu (lum-t mu lut)))
+                           (and (pair-ok? lfg (lum-t sf lut) fl) (pair-ok? lfg lcd fl) (pair-ok? lfg (lum-t ch lut) fl)
+                                (pair-ok? lmu lbg fl) (pair-ok? lmu lcd fl)
+                                (pair-ok? (lum-t af lut) (lum-t ac lut) fl) (pair-ok? (lum-t df lut) (lum-t dg lut) fl))))))))))
+
 
   ;; Shared single-allocation Style, VNode, and sorted Prop/EventBind constructors (1 copy each at -Os).
   (def kit-style ((w i64) (h i64) (mn i64) (gap i64) (pv i64) (ph i64) (ai i64) (jc i64)) -> ui/Style
@@ -170,4 +170,10 @@
   (def kit-text-body ((key i64) (th ThemeTokens) (text str)) -> ui/VNode
     (styled-text key text (themetokens-fg th) (themetokens-font-body-q4 th) 400))
   (def kit-text-caption ((key i64) (th ThemeTokens) (text str)) -> ui/VNode
-    (styled-text key text (themetokens-fg-muted th) (themetokens-font-caption-q4 th) 500)))
+    (styled-text key text (themetokens-fg-muted th) (themetokens-font-caption-q4 th) 500))
+  ;; Decode 3x6-bit ASCII sRGB LUT entry (+48, 2 pad bytes) to Q16 linear luminance (zero alloc).
+  (def- srgb-lin-fast ((c i64) (lut str)) -> i64 (let ((u (fx- (bytes-u32-at lut (fx+ (fxshl c 1) c)) 3158064))) (fxor (fxand u 63) (fxor (fxand (fxshr u 2) 4032) (fxand (fxshr u 4) 61440)))))
+  ;; Compute WCAG denominator term 20*lum+65535 using exact div-5000 magic mul (0..327675000, 55-bit max).
+  (def- lum-t ((c i64) (lut str)) -> i64 (let ((lr (srgb-lin-fast (fxand (fxshr c 24) 255) lut)) (lg (srgb-lin-fast (fxand (fxshr c 16) 255) lut)) (lb (srgb-lin-fast (fxand (fxshr c 8) 255) lut))) (fx+ (fx* 20 (fxshr (fx* (fx+ (fx+ (fx* 1063 lr) (fx* 3576 lg)) (fx* 361 lb)) 109951163) 39)) 65535)))
+  ;; Division-free exact WCAG Q8 threshold test (256/16=16, AA 1168/16=73, AAA 1808/16=113).
+  (def- pair-ok? ((ta i64) (tb i64) (fl i64)) -> bool (if (fx>= ta tb) (fx>= (fxshl ta 4) (fx* fl tb)) (fx>= (fxshl tb 4) (fx* fl ta)))))
