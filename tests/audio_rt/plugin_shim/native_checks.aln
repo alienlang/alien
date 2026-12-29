@@ -30,7 +30,7 @@
                                ""))
                (rc (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
                                       "--target" tgt
-                                      "--file" (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
+                                      "--file" (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.als")
                                       "--out-obj" (sh/path-join tmp "adsp_native_core_leaf_s.o")
                                       "--emit-header" (sh/path-join tmp "adsp_native_core_leaf_s.h"))
                                 "")))

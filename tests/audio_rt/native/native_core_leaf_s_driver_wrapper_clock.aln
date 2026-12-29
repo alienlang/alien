@@ -6,12 +6,41 @@
   ;; Bracket the public clock with POSIX's own samples and run the integrations.
   (def driver-wrapper-main () -> (list any)
     '((extern-c c-clock "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
+      (extern-c gate-close "adsp_gate_close_and_wait" ((g c-ptr) (ns u64)) -> i32)
+      (extern-c prod-init "adsp_producer_gate_init" ((g c-ptr)) -> void)
+      (extern-c prod-leave "adsp_producer_leave" ((g c-ptr)) -> void)
+      (extern-c prod-resume "adsp_producer_resume" ((g c-ptr)) -> void)
+      (extern-c prod-pause "adsp_producer_pause_and_wait" ((g c-ptr) (ns u64)) -> i32)
       (extern-c monotonic "adsp_monotonic_ns" () -> i64)
 
       ;; Read the host's 64-bit timespec through the independent POSIX ABI.
       (def- clock-sample ((clock i64) (ts int)) -> int !ffi
         (check (= (c-clock clock ts) 0) "clock_gettime" 0)
         (+ (* (ffi-read-i64 ts 0) 1000000000) (ffi-read-i64 ts 8)))
+
+      ;; Check request publication, zero-timeout quiescence and preservation of unrelated bits.
+      (def- wrapper-gates () -> i64 !ffi
+        (let ((g (aligned 12)) (pg (aligned 4)))
+          (prod-init pg)
+          (check (= (ffi-read-u32 pg 0) 0) "producer init" 0)
+          (ffi-write-i32 pg 0 131)
+          (prod-leave pg)
+          (check (= (ffi-read-u32 pg 0) 130) "producer release" 0)
+          (prod-resume pg)
+          (check (= (ffi-read-u32 pg 0) 128) "producer resume" 0)
+          (check (and (= (prod-pause pg 0) 1) (= (ffi-read-u32 pg 0) 130)) "producer pause" 0)
+          (ffi-write-i32 pg 0 129)
+          (check (and (= (prod-pause pg 0) 0) (= (ffi-read-u32 pg 0) 131)) "producer busy pause" 0)
+          (ffi-write-i32 g 0 5)
+          (ffi-write-i32 g 4 1)
+          (ffi-write-i32 g 8 1)
+          (check (and (= (gate-close g 0) 0) (= (ffi-read-u32 g 0) 7)) "gate busy close" 0)
+          (ffi-write-i32 g 0 4)
+          (check (and (= (gate-close g 0) 1) (= (ffi-read-u32 g 0) 6)
+                      (= (ffi-read-u32 g 4) 1) (= (ffi-read-u32 g 8) 1)) "gate idle close" 0)
+          (check (and (= (gate-close 0 0) 0) (= (prod-pause 0 0) 0)) "null gates" 0)
+          (prod-init 0) (prod-leave 0) (prod-resume 0)
+          (c-free pg) (c-free g) 0))
 
       ;; Every wrapper sample must fall between two direct reads of the same clock.
       (def- wrapper-clock ((clock i64) (ts int)) -> i64 !ffi
@@ -21,7 +50,7 @@
 
       ;; Reuse one fixture after destroy returns the rack to an uninitialized state.
       (def wrapper-main ((clock i64)) -> i64 (!io !ffi)
-        (wrapper-fifo)
+        (wrapper-fifo) (wrapper-gates)
         (let* ((r (aligned 496)) (in (aligned 4096)) (out (aligned 4096))
                (ip (aligned 16)) (op (aligned 16)) (event (aligned 24))
                (v (vtable)) (ts (aligned 16)))

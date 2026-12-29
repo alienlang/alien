@@ -128,7 +128,7 @@
                                     (append tail (list "--emit-header" (core-path c (cat "adsp_" name "_leaf_s.h"))))))))
       (and (leaf "ext/audio_rt/native/adsp_shim_leaf_s.aln" "shim" fp (list "--emit-leaf-sigs"))
            (leaf "lib/audio_rt/adsp_native_leaf_s.aln" "native" nil nil)
-           (leaf "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "native_core" fp nil)
+           (leaf "ext/audio_rt/native/adsp_native_core_leaf_s.als" "native_core" fp nil)
            (compile-driver root target (cat (core-stem c) "_core_leaf_driver.aln") (core-obj c "driver"))
            (build-guards cc target (core-leaves c) (core-obj c "driver-guard"))
            (compile-driver root target (cat (core-stem c) "_core_adapter_driver.aln") (core-obj c "adapter"))

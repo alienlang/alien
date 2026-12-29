@@ -125,7 +125,7 @@ given without a file name refer to the `.c` file of the pair:
     hot-swap rack (`struct adsp_swap_rack`, `496` bytes), `f32` smoothstep crossfade loop, 32-bit CAS state machine,
     64-bit relaxed atomic telemetry, indirect calls through `vt.process` / `vt.param_set` / `vt.ring_push_n`, and
     a dependency on the core leaves in
-    [`ext/audio_rt/native/adsp_native_core_leaf_s.aln`](../../../ext/audio_rt/native/adsp_native_core_leaf_s.aln),
+    [`ext/audio_rt/native/adsp_native_core_leaf_s.als`](../../../ext/audio_rt/native/adsp_native_core_leaf_s.als),
     which own the crossfade blend and the real-time entry state machine. The rack no longer has an optional
     shim-leaf configuration or a GNU inline assembly fallback, because those leaves aren't optional anymore.
   - Each of those headers ends with the `ADSP_WIN32_INLINE_LEAVES` inline C copies of the leaves its C file calls, and the CLAP and
@@ -1388,7 +1388,7 @@ module is added to all `COMPILER_MODULES` / `IR_VERIFY_MODULES` mirrors.
     policy formats of Section 7.2, `extern-c`, Win64 variadic duplication,
     `call-fn-ptr`, `leaf-addr`, over-aligned slots, typed `c-fn` fields and initializers, `atomic-fetch-or-u64!`, and
     pointer atomics.
-  - Build `adsp_shim_leaf_s.aln` and `adsp_native_core_leaf_s.aln` for Windows. The rack takes its blend and state machine from the core leaves, and the shims beside it use the shim leaves.
+  - Build `adsp_shim_leaf_s.aln` and `adsp_native_core_leaf_s.als` for Windows. The rack takes its blend and state machine from the core leaves, and the shims beside it use the shim leaves.
   - Convert the Windows builds of `adsp_fifo`, `adsp_gate`, `adsp_swap_rack`, and `adsp_clap_adapter`. The CRT formatting
     wrapper `adsp_clap_fmt.c` stays in C (Section 5.2).
   - After the native gate passes with both linkers, delete the inline `_WIN32` leaf copies from the shim headers and stop

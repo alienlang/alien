@@ -280,7 +280,7 @@ build/alien --alien-s --hidden -O2 --verify-ir --target <target> \
   --file lib/audio_rt/adsp_native_leaf_s.aln \
   --out-obj <out>/adsp_native_leaf_s.o --emit-header <out>/adsp_native_leaf_s.h
 build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
-  --file ext/audio_rt/native/adsp_native_core_leaf_s.aln \
+  --file ext/audio_rt/native/adsp_native_core_leaf_s.als \
   --out-obj <out>/adsp_native_core_leaf_s.o --emit-header <out>/adsp_native_core_leaf_s.h
 # Include --emit-leaf-sigs when linking the Android or CoreAudio core or duplex leaf with the shared shim leaf.
 build/alien --alien-s --hidden --allow-fp-simd --emit-leaf-sigs -O2 --verify-ir --target <target> \
@@ -413,28 +413,29 @@ timings are development measurements of a test tool.
 
 - **Lock-free callback gate, SPSC FIFOs & hot-swap rack
   (`ext/audio_rt/native/adsp_{gate,fifo,swap_rack}.{h,c}` + `lib/audio_rt/adsp_native_leaf_s.aln` +
-  [`adsp_native_core_leaf_s.aln`](../ext/audio_rt/native/adsp_native_core_leaf_s.aln))**:
+  [`adsp_native_core_leaf_s.als`](../ext/audio_rt/native/adsp_native_core_leaf_s.als))**:
   single-word atomic `B | C | GAP` gate guaranteeing zero slab access after close-and-wait, single-producer
   pause/resume handshake, cache-line-padded SPSC audio FIFOs, and dual-slot lock-free hot-swap rack (`C11` &
-  `C++17`). The core leaves own FIFO occupancy, clock conversion, stats extremes,
-  producer admission, slot reuse, abort, event fanout, the real-time entry state machine, and the
-  smoothstep crossfade blend, each with its original C11 memory order, so C keeps the vtable calls,
-  allocation, OS calls, and the atomics beside them. On POSIX/mobile targets, embedders link
-  `adsp_native_leaf_s.o` and `adsp_native_core_leaf_s.o` with the headers the same compiles generate,
-  as shown above (0 UND, hidden visibility for 0 PLT `JUMP_SLOT` entries in shared plugins), and a
-  ThreadSanitizer build compiles the core module with `--tsan-atomics` instead. `_WIN32` uses the
-  temporary inline leaf copies in the shim headers unless `ADSP_USE_WIN64_COFF_OBJ` is defined. The FIFO
-  sample copies stay in C as ordinary `memcpy`, because a race detector has to see them: the core suite
-  relaxes each half of the `wr_idx` pairing in turn, the producer's release store and the consumer's
-  acquire load in pop, and requires ThreadSanitizer to flag the samples both times. Those negative tests
-  don't cover `rd_idx`, whose reuse direction `duplex_shim_test` exercises instead, running a producer
-  thread against a popping driver under ThreadSanitizer without a planted fault. Interleaved medians
-  of fifteen trials on x86-64 (the container ignored the affinity request,
-  which the benchmark verified from the effective mask, so these aren't pinned timings) put a wrapped
-  512-frame stereo push and pop at parity with the old C under both compilers, 1.01x and 1.00x the old
-  time with GCC `-O2` (69.0 and 59.7 ns against 68.6 and 59.6 ns) and 0.99x and 1.00x with Clang `-O2`
-  (64.9 and 61.3 ns against 65.8 and 61.5 ns), and 2,048-frame copies land the same way. The blend was
-  measured the same way, in fifteen interleaved unpinned rounds per size against the old C loop verbatim,
+  `C++17`). The core leaves own FIFO occupancy and publication, clock conversion, stats extremes,
+  producer admission and updates, gate wait steps, slot reuse, abort, event fanout, the real-time
+  entry state machine, and the smoothstep crossfade blend. C handles vtable calls, allocation and
+  OS waits. On POSIX/mobile targets, link `adsp_native_leaf_s.o` and `adsp_native_core_leaf_s.o`
+  with their generated headers as shown above (0 UND, hidden visibility for 0 PLT `JUMP_SLOT`
+  entries in shared plugins). For ThreadSanitizer, build the core module with `--tsan-atomics`.
+  Windows uses the C fallback unless `ADSP_USE_WIN64_COFF_OBJ` is defined.
+
+  The FIFO plan leaf acquires the peer index and computes up to two contiguous spans. C copies
+  the samples with `memcpy`, which lets AddressSanitizer and ThreadSanitizer see every byte. A
+  null pop destination discards the spans. The commit leaf then publishes the new owner index
+  with a release store. Tests relax the index ordering in each direction and move publication
+  before the copy, and require ThreadSanitizer to report races on the samples. ABI tests compare
+  the FIFO, stats, producer gate and vtable layouts against both generated leaf headers.
+
+  A 512-frame stereo push plus pop took 1.015x to 1.037x the time of the previous C copy path
+  with Clang 21 `-O2` on x86-64. Across 21 interleaved, unpinned trials per ring offset, medians
+  were 99.8 vs 97.1 ns without wrapping, 100.5 vs 96.9 ns with an even split, and 115.6 vs
+  113.9 ns with a 13-frame first span. The blend comparison used fifteen interleaved unpinned
+  rounds per size against the old C loop verbatim,
   post-fade assembly barrier and all, with channels on a 512-float stride. Weights are computed once in
   v128 registers for all channels instead of once per frame in scalar C, and the remainder under sixteen
   frames gets the same treatment, so short callbacks aren't a special slow case. A stereo crossfade takes

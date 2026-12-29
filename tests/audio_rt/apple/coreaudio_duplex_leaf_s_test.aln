@@ -205,7 +205,7 @@
          (builds (list (cons "header" (alien-s-cmd root (append (list "--verify-ir" "--hidden" "-O2") (ca-duplex-flags)) target src (sh/path-join dir "header.o")
                                                               (list "--emit-header" (sh/path-join dir "adsp_coreaudio_duplex_leaf_s.h"))))
                        (cons "native" (funcall dep-argv "lib/audio_rt/adsp_native_leaf_s.aln" "native.o" "adsp_native_leaf_s.h"))
-                       (cons "native-core" (funcall dep-argv "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "native-core.o" "adsp_native_core_leaf_s.h"))
+                       (cons "native-core" (funcall dep-argv "ext/audio_rt/native/adsp_native_core_leaf_s.als" "native-core.o" "adsp_native_core_leaf_s.h"))
                        (cons "shell_main" shell-argv))))
     (pool-check (lambda ((b (pair str (list str)))) -> SubJob (job (car b) (cdr b) nil))
                 (lambda ((b (pair str (list str))) (r Out)) -> i64 (check-build (cdr b) r))
