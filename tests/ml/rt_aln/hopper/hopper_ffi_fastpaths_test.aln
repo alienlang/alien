@@ -1582,7 +1582,8 @@
       (code-is "HSTU causal attention"
                (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'mode 3 'lse 0))) 0)
       (code-is "softmax causal attention"
-               (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'mode 1))) 0))))
+               (w/hopper-ffi-wgmma-jagged-attn-fwd! (world nil) (attnd (map 'mode 1))) 0)
+      (same "largest handle fits" (h/hopper-ffi-handles-p (list 18446744073709551615)) t))))
 
 ;; Runs every table. A failed check ends the program with an error.
 (def xa-cli-main () -> i64 (!io !try !actors)

@@ -322,6 +322,19 @@
                    (payload (call ctx (cdr r) "rt_sm90_ggemm_smem" nil))
                    (payload (call ctx (cdr r) "rt_fb_attn_smem"
                                   (list "0" "128")))))
+         (sizes (list
+                   (payload (call ctx (cdr r) "rt_sm90_dim_idx" (list "64")))
+                   (payload (call ctx (cdr r) "rt_sm90_dim_idx" (list "128")))
+                   (payload (call ctx (cdr r) "rt_sm90_dim_idx" (list "256")))
+                   (payload (call ctx (cdr r) "rt_sm90_dim_idx" (list "100")))
+                   (payload (call ctx (cdr r) "rt_sm90_dim_idx" (list "0")))
+                   (payload (call ctx (cdr r) "rt_sm90_dim_idx" (list "320")))
+                   (payload (call ctx (cdr r) "rt_sm90_attn_smem" (list "0" "64")))
+                   (payload (call ctx (cdr r) "rt_sm90_attn_smem" (list "1" "128")))
+                   (payload (call ctx (cdr r) "rt_sm90_attn_smem" (list "0" "192")))
+                   (payload (call ctx (cdr r) "rt_sm90_attn_smem" (list "0" "256")))
+                   (payload (call ctx (cdr r) "rt_fb_attn_smem" (list "1" "64")))
+                   (payload (call ctx (cdr r) "rt_fb_attn_smem" (list "0" "64")))))
          (buf80 (mock-buf)) (ctx80 (mock-ctx buf80))
          (_80 (progn (put-slot! buf80 0 8) (put-slot! buf80 1 0) 0))
          (r80 (call ctx80 (c/hopper-state-new) "rt_cuda_sm90a_wgmma_init" nil))
@@ -344,6 +357,7 @@
             (has (c/sm90-fns ws) "alien_fb_grouped_gemm_e4m3_f32_sm_89")
             (c/hsoc-ready (c/sm90-hsoc ws))
             (equal sizing (list "2" "230400" "148480" "27648"))
+            (equal sizes (list "0" "1" "3" "-1" "-1" "-1" "33792" "148480" "99328" "132096" "8192" "14336"))
             (equal (payload r80) "1")
             (not (c/sm90-has-sm90a (c/hstate-sm90 (cdr r80))))
             (not (c/sm90-has-sm89 (c/hstate-sm90 (cdr r80))))
@@ -486,6 +500,10 @@
          (ctx-leg (make-mock buf (c/hsnap-with-env (mock-snap)
                                    (map "ALIEN_ML_DISABLE_HSOC_GG" "1"))))
          (legacy (call ctx-leg (cdr fp8) "rt_cuda_sm90a_grouped_gemm" args))
+         (legacy-k12 (call ctx-leg (cdr fp8) "rt_cuda_sm90a_grouped_gemm"
+                    (list "0" "0" "0" (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) "5" "384" "12" "512" "1.5" "0.5" "2")))
+         (odd-w (call ctx-leg (cdr fp8) "rt_cuda_sm90a_grouped_gemm"
+                    (list "1" "0" "0" (p 1) (str (+ 33554432 8)) (p 3) (p 4) (p 5) (p 6) "5" "384" "256" "512" "1.5" "0.5" "2")))
          (fb (call ctx (cdr legacy) "rt_cuda_sm90a_grouped_gemm"
                    (list "0" "2" "0" (str (+ 16777216 2)) (p 2) (p 3) "0"
                          "0" (p 6) "5" "384" "256" "512" "1.5" "0.5" "1")))
@@ -501,7 +519,10 @@
                      (list (p 1) (p 2) (p 3) (p 4) (p 5) "2112" "8256" "2176" "0.5")))
          (small (call ctx (cdr wide) "rt_cuda_sm90a_dense_fp8_gemm"
                       (list (p 1) (p 2) (p 3) (p 4) (p 5) "1024" "2048"
-                            "2048" "1.0"))))
+                            "2048" "1.0")))
+         ;; X, W and K * 1 byte are multiples of 16 but not of 32: still TMA.
+         (exact (call ctx-leg (cdr fp8) "rt_cuda_sm90a_grouped_gemm"
+                    (list "1" "0" "0" (str (+ 16777216 16)) (str (+ 33554432 16)) (p 3) (p 4) (p 5) (p 6) "5" "384" "272" "512" "1.5" "0.5" "2"))))
     (all-p
       (list (equal (payload hsoc) "0")
             (launch-is buf "alien_hopper_ggemm_bf16_c1"
@@ -510,6 +531,12 @@
             (fx= (slot buf 8033) 3)
             (equal (payload fp8) "0")
             (equal (payload legacy) "0")
+            (equal (payload legacy-k12) "0")
+            (equal (payload odd-w) "0")
+            (launch-is buf "alien_fb_grouped_gemm_e4m3_bf16_sm_89"
+                       "264,1,1 256,1,1 0: P1 P2+8 P3 P4 P5 P6 5L 384L 256L 512L 1.5 0.5 2 0")
+            (launch-is buf "alien_fb_grouped_gemm_bf16_bf16_sm_89"
+                       "264,1,1 256,1,1 0: P1 P2 P3 P4 P5 P6 5L 384L 12L 512L 1.5 0.5 2 0")
             (launch-is buf "alien_sm90a_grouped_gemm_bf16_bf16"
                        "132,1,1 384,1,1 148480: @8007 @8008 P3 P4 P5 P6 5L 384L 256L 512L 1.5 0.5 2 0")
             (equal (payload fb) "0")
@@ -517,7 +544,21 @@
                        "264,1,1 256,1,1 0: P1+2 P2 P3 0 0 P6 5L 384L 256L 512L 1.5 0.5 1 0")
             (equal (payload zero) "0") (equal (payload bad) "1")
             (equal (payload dense) "0") (equal (payload wide) "0")
-            (equal (payload small) "-1")))))
+            (equal (payload small) "-1")
+            (equal (payload exact) "0")
+            (launch-is buf "alien_sm90a_grouped_gemm_e4m3_bf16"
+                       "132,1,1 384,1,1 148480: @8015 @8016 P3 P4 P5 P6 5L 384L 272L 512L 1.5 0.5 2 0")))))
+
+;; xs with item i replaced by "0".
+(def- zero-at ((i i64) (xs (list str))) -> (list str) (if (fx= i 0) (cons "0" (cdr xs)) (cons (car xs) (zero-at (fx- i 1) (cdr xs)))))
+
+;; Replies of the cluster launch below with each of its nine grid, block and cluster extents from i on set to zero in turn.
+(def- cluster-zeros ((ctx Mock) (st c/HState) (i i64)) -> (list any) !ffi
+  (if (fx= i 9) nil
+    (cons (payload (call ctx st "hopper_wgmma_cluster_launch"
+                         (append (cons "alien_sm90a_grouped_gemm_bf16_bf16" (zero-at i '("8" "3" "5" "384" "7" "9" "2" "3" "4")))
+                                 '("148480" "77" "tmap:8001" "ptr:16777216" "i32:4" "f32:1.5"))))
+          (cluster-zeros ctx st (fx+ i 1)))))
 
 ;; Direct microkernel verbs, RMSNorm, capture deferral, and cluster launch.
 (def- test-hsoc () -> bool !ffi
@@ -561,6 +602,7 @@
             (equal (payload bf16) "0") (equal (payload fp8) "0")
             (equal (payload gg) "0") (equal (payload four-d) "0")
             (equal (payload dense) "0") (equal (payload cluster) "0")
+            (equal (cluster-zeros ctx (cdr cluster) 0) '("-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1"))
             (launch-is buf "alien_sm90a_grouped_gemm_bf16_bf16"
                        "8,3,5 384,7,9 cluster 2,3,4 148480: @8001 P1 4 1.5")
             (equal (payload clear) "0")
@@ -581,12 +623,22 @@
                     "rt_hopper_soc_res_rmsnorm_bf16"
                     (list (p 1) (p 2) (p 3) (p 4) (p 5) "2" "4096" "0.001"
                           "1" "256")))
+         (tiny (call (make-mock buf (c/hsnap-with-capturing (mock-snap) t)) (cdr ok)
+                    "rt_hopper_soc_res_rmsnorm_bf16"
+                    (list (p 1) (p 2) (p 3) (p 4) (p 5) "2" "4096" "0.001"
+                          "1" "10")))
+         (no-room (call (make-mock buf (c/hsnap-with-capturing (mock-snap) t)) (cdr ok)
+                    "rt_hopper_soc_res_rmsnorm_bf16"
+                    (list (p 1) (p 2) (p 3) (p 4) (p 5) "2" "4096" "0.001"
+                          "1" "0")))
          (small (call ctx (cdr ok) "rt_hopper_soc_res_rmsnorm_bf16"
                       (list (p 1) (p 2) (p 3) (p 4) (p 5) "2" "1024"
                             "0.001" "0" "256"))))
     (all-p
       (list (equal (payload bad)
                    "-1 1 ERR_CUDA hopper_soc residual_rmsnorm launch failed: 5")
+            (equal (payload tiny) "-1 1 ERR_CUDA hopper_so")
+            (equal (payload no-room) "-1 1 ERR_CUDA")
             (equal (payload small) "0 0 -")))))
 
 ;; Driver shim caching, error flavors, TMA, allocation, graphs, and sync.
