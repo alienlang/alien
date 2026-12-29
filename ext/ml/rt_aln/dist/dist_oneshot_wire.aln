@@ -1,0 +1,99 @@
+;;; String-token wire for DIST_ONESHOT, DIST_TWOSHOT and DIST_TS_CAP.
+;;; The graph engine already owns integer dist_oneshot/dist_twoshot/dist_ts_cap
+;;; verbs; this layer owns only the C token grammar and the PG-info reply text,
+;;; so dg_wire and dist_oneshot_graph stay untouched.
+
+(module dist_oneshot_wire
+  (import dist_oneshot_plan :as p)
+  (export wire-token-int wire-token-id wire-verb-id wire-config
+    wire-transport-name wire-pg-info)
+
+  ;; Accumulate decimal digits, refusing a uint64 overflow and non-digits.
+  (def- wire-digits ((token str) (i i64) (n i64) (limit int) (acc int)) -> (? int)
+    (if (= i n) acc
+      (let* ((d (- (byte token i) 48)) (next (+ (* acc 10) d)))
+        (if (and (>= d 0) (<= d 9) (<= next limit))
+          (wire-digits token (+ i 1) n limit next)
+          nil))))
+
+  ;; Skip leading ASCII whitespace (9..13, 32) exactly like C strtoll.
+  (def- ws-skip ((token str) (i i64) (n i64)) -> i64
+    (if (>= i n) i
+      (let ((b (byte token i)))
+        (if (or (= b 32) (and (>= b 9) (<= b 13)))
+          (ws-skip token (+ i 1) n) i))))
+
+  ;; C signed-decimal token in [lo, hi] (os_as_parse_i64_bound / w3 parity):
+  ;; leading whitespace, optional +/-, at least one digit, then [lo, hi].
+  (def wire-token-int ((token str) (lo int) (hi int)) -> (? int)
+    (let* ((n (len token)) (i (ws-skip token 0 n)))
+      (if (>= i n) nil
+        (let* ((neg (= (byte token i) 45))
+               (j (if (or neg (= (byte token i) 43)) (+ i 1) i)))
+          (if (>= j n) nil
+            (let ((x (wire-digits token j n (if neg (- 0 lo) hi) 0)))
+              (if x (let ((v (if neg (- 0 x) x)))
+                      (if (and (>= v lo) (<= v hi)) v nil)) nil)))))))
+
+  ;; Strict group id in [lo, hi] (w8c_c_parse_i64_tok): optional '-' + digits
+  ;; only, with no leading whitespace and no '+' (unlike wire-token-int).
+  ;; C parses the process-group id with this tok form while byte counts use the
+  ;; loose os_as_parse_i64_bound form, so only the id is strict here.
+  (def wire-token-id ((token str) (lo int) (hi int)) -> (? int)
+    (let* ((n (len token)))
+      (if (<= n 0) nil
+        (let* ((neg (= (byte token 0) 45))
+               (j (if neg 1 0)))
+          (if (>= j n) nil
+            (let ((x (wire-digits token j n (if neg (- 0 lo) hi) 0)))
+              (if x (let ((v (if neg (- 0 x) x)))
+                      (if (and (>= v lo) (<= v hi)) v nil)) nil)))))))
+
+  ;; 3 is one-shot, 2 is two-shot, 1 is TS cap; negative is the kind with bad arity.
+  (def wire-verb-id ((verb str) (args (vec str))) -> int
+    (cond
+      ((equal verb "DIST_TS_CAP") (if (= (len args) 1) 1 -1))
+      ((equal verb "DIST_TWOSHOT") (if (= (len args) 2) 2 -2))
+      ((equal verb "DIST_ONESHOT") (if (or (= (len args) 2) (= (len args) 3)) 3 -3))
+      (t 0)))
+
+  ;; Parse the three verbs to [cmd args] for dist_oneshot_graph execute, or nil.
+  (def wire-config ((verb str) (args (vec str))) -> (? vec)
+    (let ((vid (wire-verb-id verb args)))
+      (cond
+        ((<= vid 0) nil)
+        ((= vid 1)
+         (let ((cap (wire-token-int (at args 0) 0 32)))
+           (if cap (vec 'dist_ts_cap (vec cap)) nil)))
+        ((= vid 2)
+         ;; Group id is strict (w8c_c_parse_i64_tok); bytes stay loose.
+         (let* ((pg (wire-token-id (at args 0) -2147483648 2147483647))
+                (bytes (wire-token-int (at args 1) -1 1048577)))
+           (if (and pg bytes) (vec 'dist_twoshot (vec pg bytes)) nil)))
+        ((= vid 3)
+         ;; Group id is strict (w8c_c_parse_i64_tok); bytes stay loose.
+         (let* ((pg (wire-token-id (at args 0) -2147483648 2147483647))
+                (bytes (wire-token-int (at args 1) -1 9223372036854775807)))
+           (cond
+             ((not (and pg bytes)) nil)
+             ((= (len args) 2) (vec 'dist_oneshot (vec pg bytes)))
+             (t
+              (let ((mask (p/plan-parse-mask (at args 2))))
+                (if (= mask 0) nil (vec 'dist_oneshot (vec pg bytes (at args 2)))))))))
+        (t nil))))
+
+  ;; C rt_os_tname: 1 host, 2 p2p, 4 multimem, anything else none.
+  (def wire-transport-name ((transport int)) -> str
+    (cond
+      ((= transport 1) "host")
+      ((= transport 2) "p2p")
+      ((= transport 4) "multimem")
+      (t "none")))
+
+  ;; C rt_os_pg_info reply text without the leading space try-dispatch strips.
+  (def wire-pg-info ((ready int) (bytes int) (cfg int) (tmask int) (transport int)
+                     (reason str) (two int) (mc int)) -> str
+    (cat "oneshot=" (str ready) " oneshot_bytes=" (str bytes) " oneshot_req=" (str cfg)
+      " oneshot_tmask=" (str tmask) " oneshot_transport="
+      (if (= ready 0) "none" (wire-transport-name transport))
+      " oneshot_reason=" reason " twoshot_bytes=" (str two) " mc_bytes=" (str mc))))

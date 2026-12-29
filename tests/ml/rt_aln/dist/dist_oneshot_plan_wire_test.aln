@@ -1,0 +1,580 @@
+#!/usr/bin/env alien-run
+;;; Runner: alien-run
+;; C-oracle parity for the one-shot host planner and DIST_ONESHOT wire tokens.
+;; Every expected value below is recomputed from ext/ml/rt_dist_oneshot.h leaves.
+(import dist_oneshot_plan :as p)
+(import dist_oneshot_wire :as w)
+(import dist_oneshot_graph :as g)
+(import dist_oneshot_graph_state :as s)
+(import str :as st)
+
+;; Strict driver: any call is counted and denied, so config verbs prove zero I/O.
+(struct NoMock (t int))
+
+(impl (s/DistOneshotGraphDriver NoMock !pure)
+  (def driver-call ((m NoMock) (cookie map) (op sym) (args vec)) -> s/DriverReply
+    (let* ((c (map-put cookie 'calls (+ 1 (map-get-or cookie 'calls 0))))
+           (c (map-put c 'trace (cons (cons op args) (map-get-or c 'trace nil)))))
+      (s/make-DriverReply -90 nil c))))
+
+;; Fixed stream identity above the signed-i64 limit, as in the engine suite.
+(def- stream-id () -> int 9223372036854775850)
+;; Communicator identity above the signed-i64 limit.
+(def- comm () -> int 4611686018427388500)
+
+;; Count an evaluated list of checks without widening individual results.
+(def- count-results ((xs (list i64)) (n i64)) -> i64
+  (if (null xs) n (count-results (cdr xs) (fx+ n (car xs)))))
+
+;; Each form is evaluated once; on failure the assertion prints its exact label.
+(defmacro count-checks (&rest forms)
+  `(count-results (list ,@forms) 0))
+
+;; All assertions give a named failure for mutation tests.
+(def- check ((name str) (good bool)) -> i64 !io
+  (if good 1 (error (cat "CHECK FAILED: " name))))
+
+(def- no-mock () -> (dyn (s/DistOneshotGraphDriver !pure))
+  (pack-dyn (s/DistOneshotGraphDriver !pure) (make-NoMock 1)))
+
+;; Engine execution through the no-call driver.
+(def- step ((st s/Engine) (op sym) (a vec)) -> s/Step
+  (g/execute (no-mock) st op a))
+
+(def- calls ((st s/Engine)) -> int
+  (map-get-or (s/engine-cookie st) 'calls 0))
+
+;; Attach one live group with no channel; configure verbs never call the driver.
+(def- attached () -> s/Engine
+  (let ((st (s/open-engine (stream-id) (make-map) nil 1000)))
+    (if st
+      (let ((r (step st 'group_attach (vec 0 (comm) 0 (vec 10 11 12) t 99 65536 7 0 3000))))
+        (if (= 0 (s/step-rc r)) (s/step-state r) (error "attach failed")))
+      (error "open failed"))))
+
+;; Apply a wire config to the engine, expecting the engine Step.
+(def- apply-wire ((st s/Engine) (verb str) (args (vec str))) -> s/Step
+  (let ((cfg (w/wire-config verb args)))
+    (if cfg
+      (step st (at cfg 0) (at cfg 1))
+      (s/make-Step st (s/invalid) nil))))
+
+;; String-verb front end on the engine, mirroring C rt_os_try_dispatch.
+(def- exec-wire ((st s/Engine) (verb str) (args (vec str))) -> s/Step
+  (g/execute-wire (no-mock) st verb args))
+
+(def- parse-checks () -> i64 !io
+  (count-checks
+    (check "mask empty is all" (= 7 (p/plan-parse-mask "")))
+    (check "mask auto is all" (= 7 (p/plan-parse-mask "auto")))
+    (check "mask auto sym is all" (= 7 (p/plan-parse-mask 'auto)))
+    (check "mask host" (= 1 (p/plan-parse-mask "host")))
+    (check "mask p2p" (= 2 (p/plan-parse-mask "p2p")))
+    (check "mask multimem" (= 4 (p/plan-parse-mask "multimem")))
+    (check "mask upper auto is none" (= 0 (p/plan-parse-mask "AUTO")))
+    (check "mask truncated p2p is none" (= 0 (p/plan-parse-mask "p2")))
+    (check "mask truncated multimem is none" (= 0 (p/plan-parse-mask "multime")))
+    (check "mask unknown is none" (= 0 (p/plan-parse-mask "bogus")))
+    (check "mask nil follows empty" (= 7 (p/plan-parse-mask nil)))
+    (check "token zero" (= 0 (w/wire-token-int "0" -1 32)))
+    (check "token minus one" (= -1 (w/wire-token-int "-1" -1 32)))
+    (check "token leading zeros" (= 7 (w/wire-token-int "007" 0 32)))
+    (check "token over hi refused" (null (w/wire-token-int "33" 0 32)))
+    (check "token below lo refused" (null (w/wire-token-int "-1" 0 32)))
+    ;; Group ids are strict (w8c_c_parse_i64_tok): '+' and leading whitespace
+    ;; refuse as ids, while the loose value parser still accepts them below.
+    (check "id plus zero refused" (null (w/wire-token-id "+0" -2147483648 2147483647)))
+    (check "token lone minus refused" (null (w/wire-token-int "-" -2147483648 2147483647)))
+    (check "token empty refused" (null (w/wire-token-int "" -2147483648 2147483647)))
+    (check "id lone minus refused" (null (w/wire-token-id "-" -2147483648 2147483647)))
+    (check "id empty refused" (null (w/wire-token-id "" -2147483648 2147483647)))
+    (check "id leading space refused" (null (w/wire-token-id " 0" -2147483648 2147483647)))
+    (check "token i32 top refused" (null (w/wire-token-int "2147483648" -2147483648 2147483647)))
+    (check "token i32 bottom refused" (null (w/wire-token-int "-2147483649" -2147483648 2147483647)))
+    (check "verb ts cap" (= 1 (w/wire-verb-id "DIST_TS_CAP" (vec "12"))))
+    (check "verb twoshot" (= 2 (w/wire-verb-id "DIST_TWOSHOT" (vec "0" "1"))))
+    (check "verb oneshot two" (= 3 (w/wire-verb-id "DIST_ONESHOT" (vec "0" "1"))))
+    (check "verb oneshot three" (= 3 (w/wire-verb-id "DIST_ONESHOT" (vec "0" "1" "host"))))
+    (check "verb ts cap arity refused" (= -1 (w/wire-verb-id "DIST_TS_CAP" (vec "1" "2"))))
+    (check "verb twoshot arity refused" (= -2 (w/wire-verb-id "DIST_TWOSHOT" (vec "0"))))
+    (check "verb oneshot arity refused" (= -3 (w/wire-verb-id "DIST_ONESHOT" (vec "0"))))
+    (check "verb unknown is zero" (= 0 (w/wire-verb-id "DIST_OTHER" (vec))))))
+
+(def- mm-checks () -> i64 !io
+  (count-checks
+    (check "mm oracle vector" (equal (p/plan-mm-probe-caps 0 1 10 1 1 64 1 1 0 7 65536)
+      (vec 1 1 1 7 524288)))
+    (check "mm disabled clears bit and hides handles" (equal (p/plan-mm-probe-caps 1 1 10 1 1 64 1 1 0 7 65536)
+      (vec 0 0 0 3 65536)))
+    (check "mm minor major refused" (equal (p/plan-mm-probe-caps 0 1 9 1 1 64 1 1 0 7 65536)
+      (vec 0 0 0 3 65536)))
+    (check "mm few sms refused" (equal (p/plan-mm-probe-caps 0 1 10 1 1 32 1 1 0 7 65536)
+      (vec 0 0 0 3 65536)))
+    (check "mm no host handle refused" (equal (p/plan-mm-probe-caps 0 1 10 1 1 64 0 0 0 7 65536)
+      (vec 0 0 0 3 65536)))
+    (check "mm explicit env keeps bytes" (equal (p/plan-mm-probe-caps 0 1 10 1 1 64 1 0 1 7 123)
+      (vec 1 1 0 7 123)))
+    (check "mm no bit keeps bytes" (equal (p/plan-mm-probe-caps 0 1 10 1 1 64 1 0 0 3 123)
+      (vec 1 1 0 3 123)))
+    (check "mm posix only" (equal (p/plan-mm-probe-caps 0 1 10 1 1 64 1 0 0 7 65536)
+      (vec 1 1 0 7 524288)))))
+
+(def- cfg-checks () -> i64 !io
+  (count-checks
+    (check "cfg override keeps explicit size" (= 262144 (p/plan-cfg-bytes 1 1 4 524288 0 1 1 262144 1)))
+    (check "cfg override clamps to limit" (= 1048576 (p/plan-cfg-bytes 1 1 4 65536 0 7 1 2097152 7)))
+    (check "cfg override zero disables" (= 0 (p/plan-cfg-bytes 1 1 4 65536 0 7 1 0 7)))
+    (check "cfg no override keeps env" (= 524288 (p/plan-cfg-bytes 1 1 4 524288 0 7 0 -1 -1)))
+    (check "cfg no override mask ignored" (= 524288 (p/plan-cfg-bytes 1 1 4 524288 0 3 0 -1 -1)))
+    (check "cfg override follow with clear bit cuts" (= 65536 (p/plan-cfg-bytes 1 1 4 524288 0 1 1 -1 0)))
+    (check "cfg follow nonzero mask cuts" (= 65536 (p/plan-cfg-bytes 1 1 4 524288 0 1 1 -1 1)))
+    (check "cfg override follow with bit keeps" (= 524288 (p/plan-cfg-bytes 1 1 4 524288 0 1 1 -1 4)))
+    (check "cfg override follow under cut keeps" (= 65536 (p/plan-cfg-bytes 1 1 4 65536 0 1 1 -1 0)))
+    (check "cfg override follow at cut plus one" (= 65536 (p/plan-cfg-bytes 1 1 4 65537 0 1 1 -1 0)))
+    (check "cfg explicit env skips cut" (= 524288 (p/plan-cfg-bytes 1 1 4 524288 1 1 1 -1 0)))
+    (check "cfg disabled is zero" (= 0 (p/plan-cfg-bytes 0 1 4 65536 0 7 1 65536 7)))
+    (check "cfg nccl off is zero" (= 0 (p/plan-cfg-bytes 1 0 4 65536 0 7 1 65536 7)))
+    (check "cfg world one is zero" (= 0 (p/plan-cfg-bytes 1 1 1 65536 0 7 1 65536 7)))
+    (check "cfg world nine is zero" (= 0 (p/plan-cfg-bytes 1 1 9 65536 0 7 1 65536 7)))
+    (check "req-mask and" (= 5 (p/plan-req-mask 1 7 1 5)))
+    (check "req-mask follow env" (= 7 (p/plan-req-mask 1 7 1 -1)))
+    (check "req-mask no override env" (= 7 (p/plan-req-mask 1 7 0 5)))
+    (check "req-mask disabled zero" (= 0 (p/plan-req-mask 0 7 1 5)))
+    (check "req-mask zero and" (= 0 (p/plan-req-mask 1 7 1 0)))))
+
+(def- two-checks () -> i64 !io
+  (count-checks
+    (check "two default w3" (= 32768 (p/plan-req-two 65536 1 1 3 0 -1 0 0)))
+    (check "two default w6" (= 16384 (p/plan-req-two 65536 1 1 6 0 -1 0 0)))
+    (check "two default w8" (= 4096 (p/plan-req-two 65536 1 1 8 0 -1 0 0)))
+    (check "two default w4" (= 32768 (p/plan-req-two 65536 1 1 4 0 -1 0 0)))
+    (check "two override" (= 999 (p/plan-req-two 65536 1 1 3 1 999 0 0)))
+    (check "two override clamps" (= 1048577 (p/plan-req-two 65536 1 1 3 1 2097152 0 0)))
+    (check "two env set" (= 777 (p/plan-req-two 65536 1 1 3 0 -1 1 777)))
+    (check "two zero req disables" (= 0 (p/plan-req-two 0 1 1 3 1 999 0 0)))
+    (check "two clear bit disables" (= 0 (p/plan-req-two 65536 0 1 3 1 999 0 0)))
+    (check "two no module disables" (= 0 (p/plan-req-two 65536 1 0 3 1 999 0 0)))
+    (check "two world two disables" (= 0 (p/plan-req-two 65536 1 1 2 1 999 0 0)))
+    (check "engine default adopt" (= 65536 (p/plan-engine-default 0 65536 0 0 0)))
+    (check "engine default clamp" (= 1048576 (p/plan-engine-default 0 2097152 0 0 0)))
+    (check "engine default env refuses" (= -1 (p/plan-engine-default 0 65536 1 0 0)))
+    (check "engine default override refuses" (= -1 (p/plan-engine-default 0 65536 0 1 0)))
+    (check "engine default tried refuses" (= -1 (p/plan-engine-default 0 65536 0 0 1)))
+    (check "engine default zero refuses" (= -1 (p/plan-engine-default 0 0 0 0 0)))
+    (check "engine default pg refuses" (= -1 (p/plan-engine-default 16 65536 0 0 0)))
+    (check "fallback host multimem cut" (= 65536 (p/plan-fallback-bytes 1 4 131072)))
+    (check "fallback multimem keeps" (= 131072 (p/plan-fallback-bytes 4 4 131072)))
+    (check "fallback no bit keeps" (= 131072 (p/plan-fallback-bytes 1 1 131072)))
+    (check "fallback under cut keeps" (= 32768 (p/plan-fallback-bytes 1 4 32768)))
+    (check "fallback at cut keeps" (= 65536 (p/plan-fallback-bytes 1 4 65536)))
+    (check "fallback at cut plus one" (= 65536 (p/plan-fallback-bytes 1 4 65537)))))
+
+(def- blocks-checks () -> i64 !io
+  (count-checks
+    (check "align zero" (= 0 (p/plan-align-sz 0 256)))
+    (check "align one" (= 256 (p/plan-align-sz 1 256)))
+    (check "align exact" (= 256 (p/plan-align-sz 256 256)))
+    (check "align next" (= 512 (p/plan-align-sz 257 256)))
+    (check "align gran one" (= 100 (p/plan-align-sz 100 1)))
+    (check "align gran zero" (= 100 (p/plan-align-sz 100 0)))
+    (check "align gran two" (= 4 (p/plan-align-sz 3 2)))
+    (check "align negative n refuses" (= -1 (p/plan-align-sz -1 256)))
+    (check "align negative g refuses" (= -1 (p/plan-align-sz 100 -1)))
+    (check "align 4096" (= 8192 (p/plan-align-sz 4097 4096)))
+    (check "blocks zero" (= 1 (p/plan-blocks 1 0)))
+    (check "blocks mm edge one" (= 1 (p/plan-blocks 4 16384)))
+    (check "blocks mm edge four" (= 4 (p/plan-blocks 4 16385)))
+    (check "blocks mm edge four top" (= 4 (p/plan-blocks 4 65536)))
+    (check "blocks mm sixteen" (= 16 (p/plan-blocks 4 65537)))
+    (check "blocks mm sixteen top" (= 16 (p/plan-blocks 4 262144)))
+    (check "blocks mm max" (= 32 (p/plan-blocks 4 262145)))
+    (check "blocks mm negative is max" (= 32 (p/plan-blocks 4 -1)))
+    (check "blocks host 4095" (= 1 (p/plan-blocks 1 4095)))
+    (check "blocks host two" (= 2 (p/plan-blocks 1 8192)))
+    (check "blocks host cap" (= 16 (p/plan-blocks 1 1048576)))
+    (check "blocks p2p under cap" (= 8 (p/plan-blocks 2 32768)))
+    (check "blocks p2p one below cut" (= 8 (p/plan-blocks 2 65535)))
+    (check "blocks p2p at cap" (= 16 (p/plan-blocks 2 65536)))
+    (check "blocks p2p max" (= 32 (p/plan-blocks 2 1048576)))
+    (check "blocks host negative is cap" (= 16 (p/plan-blocks 1 -1)))
+    (check "blocks p2p negative is cap" (= 32 (p/plan-blocks 2 -1)))
+    (check "ts zero" (= 1 (p/plan-ts-blocks 0 0)))
+    (check "ts one" (= 1 (p/plan-ts-blocks 16384 0)))
+    (check "ts two" (= 2 (p/plan-ts-blocks 32768 0)))
+    (check "ts cap" (= 32 (p/plan-ts-blocks 1048576 0)))
+    (check "ts explicit cap" (= 4 (p/plan-ts-blocks 1048576 4)))
+    (check "ts negative is cap" (= 32 (p/plan-ts-blocks -1 0)))))
+
+(def- eligible-checks () -> i64 !io
+  (let* ((a 4611686018427392000) (b 4611686018427392000))
+    (count-checks
+      (check "eligible nominal" (p/plan-eligible 1 1 1048576 65536 0 0 a b))
+      (check "eligible not ready" (null (p/plan-eligible 0 1 1048576 65536 0 0 a b)))
+      (check "eligible zero bytes" (null (p/plan-eligible 1 1 1048576 0 0 0 a b)))
+      (check "eligible over channel" (null (p/plan-eligible 1 1 65536 65537 0 0 a b)))
+      (check "eligible at channel" (p/plan-eligible 1 1 65536 65536 0 0 a b))
+      (check "eligible dtype two refused" (null (p/plan-eligible 1 1 1048576 1024 2 0 a b)))
+      (check "eligible dtype eight ok" (p/plan-eligible 1 1 1048576 1024 8 0 a b))
+      (check "eligible dtype nine refused" (null (p/plan-eligible 1 1 1048576 1024 9 0 a b)))
+      (check "eligible redop one refused" (null (p/plan-eligible 1 1 1048576 1024 0 1 a b)))
+      (check "eligible redop two ok" (p/plan-eligible 1 2 1048576 1024 0 2 a b))
+      (check "eligible multimem max refused" (null (p/plan-eligible 1 4 1048576 1024 0 2 a b)))
+      (check "eligible multimem sum ok" (p/plan-eligible 1 4 1048576 1024 0 0 a b))
+      (check "eligible in misaligned" (null (p/plan-eligible 1 1 1048576 1024 0 0 (+ a 1) b)))
+      (check "eligible out misaligned" (null (p/plan-eligible 1 1 1048576 1024 0 0 a (+ b 15))))
+      (check "eligible negative bytes refused" (null (p/plan-eligible 1 1 1048576 -1 0 0 a b)))
+      (check "twoshot nominal" (p/plan-twoshot 1 1 1048576 32768 4 8192 1 32768))
+      (check "twoshot not ready" (null (p/plan-twoshot 0 1 1048576 32768 4 8192 1 32768)))
+      (check "twoshot wrong transport" (null (p/plan-twoshot 1 2 1048576 32768 4 8192 1 32768)))
+      (check "twoshot world two" (null (p/plan-twoshot 1 1 1048576 32768 2 8192 1 32768)))
+      (check "twoshot zero cslot" (null (p/plan-twoshot 1 1 1048576 32768 4 0 1 32768)))
+      (check "twoshot unloaded" (null (p/plan-twoshot 1 1 1048576 32768 4 8192 0 32768)))
+      (check "twoshot zero two" (null (p/plan-twoshot 1 1 1048576 32768 4 8192 1 0)))
+      (check "twoshot under two" (null (p/plan-twoshot 1 1 1048576 16384 4 8192 1 32768)))
+      (check "twoshot misaligned" (null (p/plan-twoshot 1 1 1048576 32769 4 8192 1 32768)))
+      (check "twoshot over channel" (null (p/plan-twoshot 1 1 32768 65536 4 8192 1 32768)))
+      (check "twoshot chunk capacity" (null (p/plan-twoshot 1 1 1048576 65536 4 8192 1 32768)))
+      (check "twoshot small chunk" (null (p/plan-twoshot 1 1 1048576 32768 3 4096 1 32768)))
+      (check "twoshot exact capacity" (p/plan-twoshot 1 1 1048576 32768 4 8192 1 32768))
+      (check "tmo default" (= 61000000000 (p/plan-tmo-ns 0 0)))
+      (check "tmo dg" (= 6000000000 (p/plan-tmo-ns 5000 0)))
+      (check "tmo launch fallback" (= 6000000000 (p/plan-tmo-ns 0 5000)))
+      (check "tmo clamp" (= 2592001000000000 (p/plan-tmo-ns 9999999999 0)))
+      (check "tmo negatives default" (= 61000000000 (p/plan-tmo-ns -1 -1)))
+      (check "why graph off" (= 0 (p/plan-pg-info-why 0 1 1)))
+      (check "why no bytes" (= 1 (p/plan-pg-info-why 1 0 1)))
+      (check "why no mask" (= 2 (p/plan-pg-info-why 1 1 0)))
+      (check "why pending" (= 3 (p/plan-pg-info-why 1 1 1)))
+      (check "after nominal" (p/plan-after-needed 0 0 1 1 1 65536 7 4 0 0))
+      (check "after aborted" (null (p/plan-after-needed 0 1 1 1 1 65536 7 4 0 0)))
+      (check "after no comm" (null (p/plan-after-needed 0 0 0 1 1 65536 7 4 0 0)))
+      (check "after op twenty" (null (p/plan-after-needed 0 0 1 20 1 65536 7 4 0 0)))
+      (check "after op twenty-one" (null (p/plan-after-needed 0 0 1 21 1 65536 7 4 0 0)))
+      (check "after op twenty-two" (null (p/plan-after-needed 0 0 1 22 1 65536 7 4 0 0)))
+      (check "after graph off" (null (p/plan-after-needed 0 0 1 1 0 65536 7 4 0 0)))
+      (check "after no bytes" (null (p/plan-after-needed 0 0 1 1 1 0 7 4 0 0)))
+      (check "after no mask" (null (p/plan-after-needed 0 0 1 1 1 65536 0 4 0 0)))
+      (check "after world one" (null (p/plan-after-needed 0 0 1 1 1 65536 7 1 0 0)))
+      (check "after capturing" (null (p/plan-after-needed 0 0 1 1 1 65536 7 4 1 0)))
+      (check "after tried" (null (p/plan-after-needed 0 0 1 1 1 65536 7 4 0 1)))
+      (check "after pg sixteen" (null (p/plan-after-needed 16 0 1 1 1 65536 7 4 0 0))))))
+
+(def- wire-checks () -> i64 !io
+  (count-checks
+    (check "wire ts cap" (equal (w/wire-config "DIST_TS_CAP" (vec "12")) (vec 'dist_ts_cap (vec 12))))
+    (check "wire ts cap zero" (equal (w/wire-config "DIST_TS_CAP" (vec "0")) (vec 'dist_ts_cap (vec 0))))
+    (check "wire ts cap top" (equal (w/wire-config "DIST_TS_CAP" (vec "32")) (vec 'dist_ts_cap (vec 32))))
+    (check "wire ts cap over refused" (null (w/wire-config "DIST_TS_CAP" (vec "33"))))
+    (check "wire ts cap negative refused" (null (w/wire-config "DIST_TS_CAP" (vec "-1"))))
+    (check "wire twoshot" (equal (w/wire-config "DIST_TWOSHOT" (vec "0" "65536")) (vec 'dist_twoshot (vec 0 65536))))
+    (check "wire twoshot follow" (equal (w/wire-config "DIST_TWOSHOT" (vec "0" "-1")) (vec 'dist_twoshot (vec 0 -1))))
+    (check "wire twoshot top" (equal (w/wire-config "DIST_TWOSHOT" (vec "0" "1048577"))
+      (vec 'dist_twoshot (vec 0 1048577))))
+    (check "wire twoshot over refused" (null (w/wire-config "DIST_TWOSHOT" (vec "0" "1048578"))))
+    (check "wire oneshot follow" (equal (w/wire-config "DIST_ONESHOT" (vec "0" "-1")) (vec 'dist_oneshot (vec 0 -1))))
+    (check "wire oneshot host" (equal (w/wire-config "DIST_ONESHOT" (vec "0" "65536" "host"))
+      (vec 'dist_oneshot (vec 0 65536 "host"))))
+    (check "wire oneshot auto" (equal (w/wire-config "DIST_ONESHOT" (vec "0" "65536" "auto"))
+      (vec 'dist_oneshot (vec 0 65536 "auto"))))
+    (check "wire oneshot p2p" (equal (w/wire-config "DIST_ONESHOT" (vec "0" "65536" "p2p"))
+      (vec 'dist_oneshot (vec 0 65536 "p2p"))))
+    (check "wire oneshot multimem" (equal (w/wire-config "DIST_ONESHOT" (vec "0" "65536" "multimem"))
+      (vec 'dist_oneshot (vec 0 65536 "multimem"))))
+    (check "wire oneshot bad mask refused" (null (w/wire-config "DIST_ONESHOT" (vec "0" "65536" "bogus"))))
+    (check "wire oneshot frozen mask refused" (null (w/wire-config "DIST_ONESHOT" (vec "0" "65536" "AUTO"))))
+    (check "wire oneshot wide accepted" (equal (w/wire-config "DIST_ONESHOT" (vec "0" "9999999999"))
+      (vec 'dist_oneshot (vec 0 9999999999))))
+    (check "wire bad pg refused" (null (w/wire-config "DIST_TWOSHOT" (vec "x" "1"))))
+    (check "wire pg i32 top" (equal (w/wire-config "DIST_TWOSHOT" (vec "2147483647" "1"))
+      (vec (quote dist_twoshot) (vec 2147483647 1))))
+    (check "wire pg i32 over refused" (null (w/wire-config "DIST_TWOSHOT" (vec "2147483648" "1"))))
+    (check "wire oneshot max" (equal (w/wire-config "DIST_ONESHOT" (vec "0" "9223372036854775807"))
+      (vec (quote dist_oneshot) (vec 0 9223372036854775807))))
+    (check "wire oneshot max over refused" (null (w/wire-config "DIST_ONESHOT" (vec "0" "9223372036854775808"))))
+    (check "wire missing arg refused" (null (w/wire-config "DIST_ONESHOT" (vec "0"))))
+    (check "wire extra arg refused" (null (w/wire-config "DIST_TS_CAP" (vec "1" "2"))))
+    (check "wire unknown verb refused" (null (w/wire-config "DIST_OTHER" (vec "0"))))
+    (check "wire unknown lowercase refused" (null (w/wire-config "dist_oneshot" (vec "0" "1"))))
+    (check "transport host" (equal "host" (w/wire-transport-name 1)))
+    (check "transport p2p" (equal "p2p" (w/wire-transport-name 2)))
+    (check "transport multimem" (equal "multimem" (w/wire-transport-name 4)))
+    (check "transport none" (equal "none" (w/wire-transport-name 0)))
+    (check "pg info ready" (equal (w/wire-pg-info 1 65536 65536 7 1 "none" 32768 0)
+      (cat "oneshot=1 oneshot_bytes=65536 oneshot_req=65536 oneshot_tmask=7 "
+        "oneshot_transport=host oneshot_reason=none twoshot_bytes=32768 mc_bytes=0")))
+    (check "pg info not ready hides transport" (equal (w/wire-pg-info 0 0 65536 7 1 "pending" 0 0)
+      (cat "oneshot=0 oneshot_bytes=0 oneshot_req=65536 oneshot_tmask=7 "
+        "oneshot_transport=none oneshot_reason=pending twoshot_bytes=0 mc_bytes=0")))
+    (check "pg info multimem" (equal (w/wire-pg-info 1 524288 524288 7 4 "none" 0 1048576)
+      (cat "oneshot=1 oneshot_bytes=524288 oneshot_req=524288 oneshot_tmask=7 "
+        "oneshot_transport=multimem oneshot_reason=none twoshot_bytes=0 mc_bytes=1048576")))))
+
+(def- engine-checks () -> i64 !io
+  (let* ((st (attached))
+         (cap (apply-wire st "DIST_TS_CAP" (vec "12")))
+         (cap2 (s/step-state cap))
+         (one (apply-wire cap2 "DIST_ONESHOT" (vec "0" "65536" "host")))
+         (one2 (s/step-state one))
+         (two (apply-wire one2 "DIST_TWOSHOT" (vec "0" "32768")))
+         (poisoned (s/step-state (s/poison st 911)))
+         (refused (apply-wire poisoned "DIST_ONESHOT" (vec "0" "-1")))
+         (dead (apply-wire st "DIST_ONESHOT" (vec "9" "-1"))))
+    (count-checks
+      (check "engine ts cap applied without driver"
+        (and (= 0 (s/step-rc cap)) (= 12 (s/engine-cap cap2)) (= 0 (calls cap2))))
+      (check "engine oneshot applied without driver" (and (= 0 (s/step-rc one)) (= 0 (calls one2))))
+      (check "engine twoshot applied without driver" (and (= 0 (s/step-rc two)) (= 0 (calls (s/step-state two)))))
+      (check "poisoned wire stays poisoned"
+        (and (= (s/poisoned) (s/step-rc refused)) (= 911 (s/engine-cause (s/step-state refused)))
+        (= 0 (calls (s/step-state refused)))))
+      (check "dead group wire is stale" (= (s/stale) (s/step-rc dead))))))
+
+;; C token grammar (w3_parse_i64_bound) oracle rows: whitespace, sign, junk, overflow.
+(def- token-checks () -> i64 !io
+  (count-checks
+    (check "tok leading spaces" (= 12 (w/wire-token-int "  12" 0 32)))
+    (check "tok space minus" (= -12 (w/wire-token-int "  -12" -2147483648 2147483647)))
+    (check "tok space plus" (= 12 (w/wire-token-int " +12" 0 32)))
+    (check "tok plus zero" (= 0 (w/wire-token-int "+0" 0 32)))
+    (check "tok minus zero" (= 0 (w/wire-token-int "-0" -2147483648 2147483647)))
+    (check "tok all spaces refused" (null (w/wire-token-int "  " 0 32)))
+    (check "tok lone plus refused" (null (w/wire-token-int "+" 0 32)))
+    (check "tok junk suffix refused" (null (w/wire-token-int "1x" 0 32)))
+    (check "tok trailing space refused" (null (w/wire-token-int "1 " 0 32)))
+    (check "tok sign space refused" (null (w/wire-token-int "- 1" 0 32)))
+    (check "tok double minus refused" (null (w/wire-token-int "--1" 0 32)))
+    (check "tok double plus refused" (null (w/wire-token-int "++1" 0 32)))
+    (check "tok hex refused" (null (w/wire-token-int "0x10" 0 32)))
+    (check "tok decimal refused" (null (w/wire-token-int "1.0" 0 32)))
+    (check "tok long zeros" (= 7 (w/wire-token-int "0000000000000000000000000000007" 0 32)))
+    (check "tok neg zeros" (= -12 (w/wire-token-int "-00012" -2147483648 2147483647)))
+    (check "tok huge overflow refused"
+      (null (w/wire-token-int "999999999999999999999999999" 0 9223372036854775807)))
+    (check "tok i64 max"
+      (= 9223372036854775807 (w/wire-token-int "9223372036854775807" -9223372036854775808 9223372036854775807)))
+    (check "tok i64 max over refused"
+      (null (w/wire-token-int "9223372036854775808" -9223372036854775808 9223372036854775807)))
+    (check "tok i64 min"
+      (= -9223372036854775808 (w/wire-token-int "-9223372036854775808" -9223372036854775808 9223372036854775807)))
+    (check "tok i64 min under refused"
+      (null (w/wire-token-int "-9223372036854775809" -9223372036854775808 9223372036854775807)))
+    (check "tok space i64 max"
+      (= 9223372036854775807 (w/wire-token-int " 9223372036854775807" 0 9223372036854775807)))
+    (check "tok plus i64 max"
+      (= 9223372036854775807 (w/wire-token-int "+9223372036854775807" 0 9223372036854775807)))
+    (check "tok space i64 min"
+      (= -9223372036854775808 (w/wire-token-int "  -9223372036854775808" -9223372036854775808 9223372036854775807)))
+    (check "tok twoshot over refused" (null (w/wire-token-int "1048578" -1 1048577)))
+    (check "tok oneshot over refused" (null (w/wire-token-int "9223372036854775808" -1 9223372036854775807)))))
+
+;; Request-mask bit parity (M1): full 64-bit AND, no sign guards on env.
+(def- mask-checks () -> i64 !io
+  (count-checks
+    (check "req-mask high bits" (= 12 (p/plan-req-mask 1 15 1 12)))
+    (check "req-mask env neg and" (= 5 (p/plan-req-mask 1 -1 1 5)))
+    (check "req-mask env neg raw" (= -1 (p/plan-req-mask 1 -1 0 5)))
+    (check "req-mask disabled zero" (= 0 (p/plan-req-mask 0 15 1 12)))
+    (check "req-mask ovr nonzero and" (= 5 (p/plan-req-mask 1 7 2 5)))
+    (check "req-mask req neg follows env" (= 7 (p/plan-req-mask 1 7 1 -2)))
+    (check "req-mask bit3 zero" (= 0 (p/plan-req-mask 1 7 1 8)))
+    (check "req-mask i64min and" (= -2 (p/plan-req-mask 1 -2 1 -9223372036854775808)))
+    (check "req-mask bit3 kept" (= 9 (p/plan-req-mask 1 9 1 15)))))
+
+;; Unsigned sizes (H3): negative words act as huge u64 counts, never as one block.
+(def- unsigned-checks () -> i64 !io
+  (let* ((a 4611686018427392000) (b 4611686018427392000))
+    (count-checks
+      (check "align neg gran huge" (= -8 (p/plan-align-sz 8 -8)))
+      (check "align neg one gran" (= -1 (p/plan-align-sz 1 -1)))
+      (check "align i64max two" (= -9223372036854775808 (p/plan-align-sz 9223372036854775807 2)))
+      (check "align i64max four" (= -9223372036854775808 (p/plan-align-sz 9223372036854775807 4)))
+      (check "blocks host max cap" (= 16 (p/plan-blocks 1 9223372036854775807)))
+      (check "ts max cap" (= 32 (p/plan-ts-blocks 9223372036854775807 0)))
+      (check "ts neg small cap" (= 4 (p/plan-ts-blocks -1 4)))
+      (check "eligible max chan ok" (p/plan-eligible 1 1 -1 1048576 0 0 a b))
+      (check "twoshot max chan ok" (p/plan-twoshot 1 1 -1 32768 4 8192 1 32768)))))
+
+;; Bounds and transport coherence between wire-config and execute (H1, C parity).
+(def- coherence-checks () -> i64 !io
+  (let* ((st (attached))
+         (empty (apply-wire st "DIST_ONESHOT" (vec "0" "65536" "")))
+         (wide (apply-wire st "DIST_ONESHOT" (vec "0" "9999999999")))
+         (maxb (apply-wire st "DIST_ONESHOT" (vec "0" "9223372036854775807")))
+         (two-top (exec-wire st "DIST_TWOSHOT" (vec "0" "1048577")))
+         (two-over (exec-wire st "DIST_TWOSHOT" (vec "0" "1048578")))
+         (poisoned (s/step-state (s/poison st 911)))
+         (poisoned-wire (exec-wire poisoned "DIST_ONESHOT" (vec "0" "-1"))))
+    (count-checks
+      (check "wire empty transport is all"
+        (equal (w/wire-config "DIST_ONESHOT" (vec "0" "65536" "")) (vec 'dist_oneshot (vec 0 65536 ""))))
+      (check "engine empty transport ok" (= 0 (s/step-rc empty)))
+      (check "engine oneshot wide ok" (= 0 (s/step-rc wide)))
+      (check "engine oneshot max ok" (= 0 (s/step-rc maxb)))
+      (check "wire twoshot top ok" (= 0 (s/step-rc two-top)))
+      (check "wire twoshot over invalid" (= (s/invalid) (s/step-rc two-over)))
+      (check "wire poisoned stays poisoned" (= (s/poisoned) (s/step-rc poisoned-wire))))))
+
+;; String front end applies each verb without driver calls (M3 wiring).
+(def- wire-engine-checks () -> i64 !io
+  (let* ((st (attached))
+         (cap (exec-wire st "DIST_TS_CAP" (vec "12")))
+         (one (exec-wire (s/step-state cap) "DIST_ONESHOT" (vec "0" "65536" "host")))
+         (one2 (s/step-state one))
+         (two (exec-wire one2 "DIST_TWOSHOT" (vec "0" "32768")))
+         (bad (exec-wire st "DIST_ONESHOT" (vec "0" "65536" "bogus")))
+         (unknown (exec-wire st "DIST_OTHER" (vec "0"))))
+    (count-checks
+      (check "wire ts cap applied" (and (= 0 (s/step-rc cap)) (= 12 (s/engine-cap (s/step-state cap)))))
+      (check "wire oneshot applied" (= 0 (s/step-rc one)))
+      (check "wire twoshot applied" (= 0 (s/step-rc two)))
+      (check "wire bogus transport refused" (= (s/invalid) (s/step-rc bad)))
+      (check "wire unknown verb refused" (= (s/invalid) (s/step-rc unknown))))))
+
+;; Every reviewer boundary on both sides of its limit (R3 M3 checklist, plus M1/M2).
+(def- boundary-checks () -> i64 !io
+  (let* ((a 4611686018427392000) (b 4611686018427392000)
+         (vt12 (st/hex-to-bytes "0b3132")) (ff12 (st/hex-to-bytes "0c3132"))
+         (vt0 (st/hex-to-bytes "0b30")) (ff0 (st/hex-to-bytes "0c30"))
+         (bs12 (st/hex-to-bytes "083132")) (so12 (st/hex-to-bytes "0e3132"))
+         (base (attached))
+         (poisoned (s/step-state (s/poison base 911)))
+         (poison-bad (exec-wire poisoned "DIST_OTHER" (vec "x")))
+         (poison-bad2 (exec-wire poisoned "DIST_ONESHOT" (vec "x" "y")))
+         (neg-two (step base 'dist_oneshot (vec 0 -2)))
+         (maxb (step base 'dist_oneshot (vec 0 9223372036854775807)))
+         (bad-tr (step base 'dist_oneshot (vec 0 65536 "bogus")))
+         (two-top (step base 'dist_twoshot (vec 0 1048577)))
+         (two-over (step base 'dist_twoshot (vec 0 1048578)))
+         (two-neg (step base 'dist_twoshot (vec 0 -2))))
+    (count-checks
+      (check "b eligible in aligned" (p/plan-eligible 1 1 1048576 1024 0 0 a b))
+      (check "b eligible in misaligned one"
+        (null (p/plan-eligible 1 1 1048576 1024 0 0 (+ a 1) b)))
+      (check "b eligible in misaligned eight"
+        (null (p/plan-eligible 1 1 1048576 1024 0 0 (+ a 8) b)))
+      (check "b eligible out aligned" (p/plan-eligible 1 1 1048576 1024 0 0 a b))
+      (check "b eligible out misaligned one"
+        (null (p/plan-eligible 1 1 1048576 1024 0 0 a (+ b 1))))
+      (check "b eligible out misaligned eight"
+        (null (p/plan-eligible 1 1 1048576 1024 0 0 a (+ b 8))))
+      (check "b twoshot size aligned"
+        (p/plan-twoshot 1 1 1048576 32768 4 8192 1 32768))
+      (check "b twoshot size misaligned one"
+        (null (p/plan-twoshot 1 1 1048576 32769 4 8192 1 32768)))
+      (check "b twoshot size misaligned eight"
+        (null (p/plan-twoshot 1 1 1048576 32776 4 8192 1 32768)))
+      (check "b twoshot world eight"
+        (p/plan-twoshot 1 1 1048576 32768 8 8192 1 32768))
+      (check "b twoshot world nine"
+        (null (p/plan-twoshot 1 1 1048576 32768 9 8192 1 32768)))
+      (check "b twoshot slot exact"
+        (p/plan-twoshot 1 1 1048576 32768 4 8192 1 32768))
+      (check "b twoshot slot short"
+        (null (p/plan-twoshot 1 1 1048576 32768 4 8191 1 32768)))
+      (check "b twoshot bytes past slot"
+        (null (p/plan-twoshot 1 1 1048576 32784 4 8192 1 32768)))
+      (check "b twoshot slot limit"
+        (null (p/plan-twoshot 1 1 -1 16 4 1073741840 1 1)))
+      (check "b twoshot 1g pass"
+        (p/plan-twoshot 1 1 -1 1073741824 8 134217728 1 1))
+      (check "b twoshot over 1 GiB"
+        (null (p/plan-twoshot 1 1 -1 1073741840 8 134217744 1 1)))
+      (check "b mm multicast missing" (equal (p/plan-mm-probe-caps 0 1 10 0 1 64 1 1 0 7 65536)
+        (vec 0 0 0 3 65536)))
+      (check "b mm vmm missing" (equal (p/plan-mm-probe-caps 0 1 10 1 0 64 1 1 0 7 65536)
+        (vec 0 0 0 3 65536)))
+      (check "b mm symbol missing" (equal (p/plan-mm-probe-caps 0 0 10 1 1 64 1 1 0 7 65536)
+        (vec 0 0 0 3 65536)))
+      (check "b mm fabric only" (equal (p/plan-mm-probe-caps 0 1 10 1 1 64 0 1 0 7 65536)
+        (vec 1 0 1 7 524288)))
+      (check "b mm sms 63" (equal (p/plan-mm-probe-caps 0 1 10 1 1 63 1 1 0 7 65536)
+        (vec 0 0 0 3 65536)))
+      (check "b mm sms 64" (equal (p/plan-mm-probe-caps 0 1 10 1 1 64 1 1 0 7 65536)
+        (vec 1 1 1 7 524288)))
+      (check "b mm sms 65" (equal (p/plan-mm-probe-caps 0 1 10 1 1 65 1 1 0 7 65536)
+        (vec 1 1 1 7 524288)))
+      (check "b cfg world seven" (= 65536 (p/plan-cfg-bytes 1 1 7 65536 0 7 0 -1 -1)))
+      (check "b cfg world eight" (= 65536 (p/plan-cfg-bytes 1 1 8 65536 0 7 0 -1 -1)))
+      (check "b cfg world nine" (= 0 (p/plan-cfg-bytes 1 1 9 65536 0 7 0 -1 -1)))
+      (check "b two world seven" (= 16384 (p/plan-req-two 65536 1 1 7 0 -1 0 0)))
+      (check "b two world eight" (= 4096 (p/plan-req-two 65536 1 1 8 0 -1 0 0)))
+      (check "b after world two" (p/plan-after-needed 0 0 1 1 1 65536 7 2 0 0))
+      (check "b after world eight" (p/plan-after-needed 0 0 1 1 1 65536 7 8 0 0))
+      (check "b after world nine" (null (p/plan-after-needed 0 0 1 1 1 65536 7 9 0 0)))
+      (check "b after pg minus one" (null (p/plan-after-needed -1 0 1 1 1 65536 7 4 0 0)))
+      (check "b engine default pg minus one" (= -1 (p/plan-engine-default -1 65536 0 0 0)))
+      (check "b engine default pg zero" (= 65536 (p/plan-engine-default 0 65536 0 0 0)))
+      (check "b engine default pg fourteen" (= 65536 (p/plan-engine-default 14 65536 0 0 0)))
+      (check "b engine default pg fifteen" (= 65536 (p/plan-engine-default 15 65536 0 0 0)))
+      (check "b engine default pg sixteen" (= -1 (p/plan-engine-default 16 65536 0 0 0)))
+      (check "b tok colon loose refused"
+        (null (w/wire-token-int ":" -2147483648 2147483647)))
+      (check "b id colon refused"
+        (null (w/wire-token-id ":" -2147483648 2147483647)))
+      (check "b tok minus two twoshot refused"
+        (null (w/wire-token-int "-2" -1 1048577)))
+      (check "b tok minus two oneshot refused"
+        (null (w/wire-token-int "-2" -1 9223372036854775807)))
+      (check "b tok tab" (equal 12 (w/wire-token-int "\t12" 0 32)))
+      (check "b tok lf" (equal 12 (w/wire-token-int "\n12" 0 32)))
+      (check "b tok vt" (equal 12 (w/wire-token-int vt12 0 32)))
+      (check "b tok ff" (equal 12 (w/wire-token-int ff12 0 32)))
+      (check "b tok cr" (equal 12 (w/wire-token-int "\r12" 0 32)))
+      (check "b tok bs refused" (null (w/wire-token-int bs12 0 32)))
+      (check "b tok so refused" (null (w/wire-token-int so12 0 32)))
+      (check "b id tab refused" (null (w/wire-token-id "\t0" -2147483648 2147483647)))
+      (check "b id lf refused" (null (w/wire-token-id "\n0" -2147483648 2147483647)))
+      (check "b id vt refused" (null (w/wire-token-id vt0 -2147483648 2147483647)))
+      (check "b id ff refused" (null (w/wire-token-id ff0 -2147483648 2147483647)))
+      (check "b id cr refused" (null (w/wire-token-id "\r0" -2147483648 2147483647)))
+      (check "b tok minus zero lo zero" (= 0 (w/wire-token-int "-0" 0 32)))
+      (check "b id minus zero" (= 0 (w/wire-token-id "-0" -2147483648 2147483647)))
+      (check "b wire oneshot plus group refused"
+        (null (w/wire-config "DIST_ONESHOT" (vec "+0" "65536"))))
+      (check "b wire oneshot space group refused"
+        (null (w/wire-config "DIST_ONESHOT" (vec " 0" "65536"))))
+      (check "b wire twoshot plus group refused"
+        (null (w/wire-config "DIST_TWOSHOT" (vec "+0" "65536"))))
+      (check "b wire twoshot space group refused"
+        (null (w/wire-config "DIST_TWOSHOT" (vec " 0" "65536"))))
+      (check "b wire oneshot tab group refused"
+        (null (w/wire-config "DIST_ONESHOT" (vec "\t0" "65536"))))
+      (check "b wire value plus ok"
+        (equal (w/wire-config "DIST_ONESHOT" (vec "0" "+65536"))
+          (vec 'dist_oneshot (vec 0 65536))))
+      (check "b wire value space ok"
+        (equal (w/wire-config "DIST_ONESHOT" (vec "0" " 65536"))
+          (vec 'dist_oneshot (vec 0 65536))))
+      (check "b wire twoshot value plus ok"
+        (equal (w/wire-config "DIST_TWOSHOT" (vec "0" "+65536"))
+          (vec 'dist_twoshot (vec 0 65536))))
+      (check "b wire twoshot value space ok"
+        (equal (w/wire-config "DIST_TWOSHOT" (vec "0" " 65536"))
+          (vec 'dist_twoshot (vec 0 65536))))
+      (check "b wire group minus zero ok"
+        (equal (w/wire-config "DIST_ONESHOT" (vec "-0" "65536"))
+          (vec 'dist_oneshot (vec 0 65536))))
+      (check "b wire oneshot minus group refused"
+        (null (w/wire-config "DIST_ONESHOT" (vec "-" "65536"))))
+      (check "b wire oneshot empty group refused"
+        (null (w/wire-config "DIST_ONESHOT" (vec "" "65536"))))
+      (check "b wire size minus two refused"
+        (null (w/wire-config "DIST_ONESHOT" (vec "0" "-2"))))
+      (check "b wire twoshot minus two refused"
+        (null (w/wire-config "DIST_TWOSHOT" (vec "0" "-2"))))
+      (check "b exec oneshot minus two refused" (= (s/invalid) (s/step-rc neg-two)))
+      (check "b exec oneshot max ok" (= 0 (s/step-rc maxb)))
+      (check "b exec bad transport refused" (= (s/invalid) (s/step-rc bad-tr)))
+      (check "b exec twoshot top ok" (= 0 (s/step-rc two-top)))
+      (check "b exec twoshot over refused" (= (s/invalid) (s/step-rc two-over)))
+      (check "b exec twoshot minus two refused" (= (s/invalid) (s/step-rc two-neg)))
+      (check "b poison bad word" (= (s/poisoned) (s/step-rc poison-bad)))
+      (check "b poison bad tokens" (= (s/poisoned) (s/step-rc poison-bad2))))))
+
+;; Standalone discovery and direct ELF builds share the same check entry.
+(def xa-cli-main () !io
+  (let ((n (count-checks (parse-checks) (mm-checks) (cfg-checks) (two-checks)
+             (blocks-checks) (eligible-checks) (wire-checks) (engine-checks)
+             (token-checks) (mask-checks) (unsigned-checks) (coherence-checks)
+             (wire-engine-checks) (boundary-checks))))
+    (print (cat "[PASS] dist_oneshot_plan_wire: " (str n) " checks"))))
