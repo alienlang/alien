@@ -6,6 +6,7 @@
 
 (import result :as res)
 (import tls13_checked :as t13)
+(import checked_tables.rows :only (wrong-row wrong-bytes wrong-check all-texts from around behind rep slots? yes))
 
 (def- u8-from-list-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
   (if (null xs) out (u8-from-list-loop (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
@@ -225,6 +226,213 @@
          (fx= (t13/tls13-validate-handshake ku2 0 5) -5) (fx= (t13/tls13-validate-handshake ku-len2 0 6) -4)
          (fx= (t13/tls13-validate-handshake unk 0 4) -2) (not (t13/tls13-valid-handshake? ku0 -2 1)))))
 
+;; Limits and edges. The answers come from RFC 8446, RFC 6066 and RFC 7301 and, where a row says so, from the module's
+;; own rules. A message that is well formed counts as valid here: which extensions have to come together (RFC 8446, 9.2)
+;; and how long the key of a group is are not checked by the module.
+
+;; One record.
+(def- edge-one-record () -> str
+  (wrong-row
+    (list
+      (vec "an encrypted record is never empty" (list 23 3 3 0 0) -4)
+      (vec "the module takes an encrypted record of one byte, too short for any real tag" (list 23 3 3 0 1 9) 6))
+    (lambda ((b u8-vec) (s i64)) -> i64 (from s (t13/tls13-validate-record b s (u8-vec-len b))))))
+
+;; Server_name.
+(def- edge-server-name () -> str
+  (wrong-row
+    (list
+      (vec "the longest DNS name, four labels in 253 bytes"
+        (append (list 1 0 0 0 253)
+          (rep 97 63 (cons 46 (rep 97 63 (cons 46 (rep 97 63 (cons 46 (rep 97 61 nil))))))))
+        1)
+      (vec "the module takes up to 255 bytes and does not look at labels"
+        (append (list 1 2 0 0 255) (rep 97 255 nil))
+        1)
+      (vec "the module refuses 256 bytes" (append (list 1 3 0 1 0) (rep 97 256 nil)) 0)
+      (vec "the list is announced longer than its only entry" (list 0 10 0 0 2 97 98) 0))
+    (lambda ((b u8-vec) (s i64)) -> i64 (yes (t13/tls13-validate-sni b s (u8-vec-len b))))))
+
+;; ALPN.
+(def- edge-alpn () -> str
+  (wrong-row
+    (list
+      (vec "a protocol name has at least one byte" (list 0 1 0) 0)
+      (vec "the protocol list is not empty" (list 0 0) 0)
+      (vec "one name of one byte" (list 0 2 1 104) 1))
+    (lambda ((b u8-vec) (s i64)) -> i64 (yes (t13/tls13-validate-alpn b s (u8-vec-len b))))))
+
+;; Supported_versions of a ClientHello.
+(def- edge-supported-versions-of-a-clienthello () -> str
+  (wrong-row
+    (list
+      (vec "a version list has an even length" (list 3 3 4 0) 0)
+      (vec "one version" (list 2 3 4) 1))
+    (lambda ((b u8-vec) (s i64)) -> i64 (yes (t13/tls13-validate-supported-versions b s (u8-vec-len b) 1)))))
+
+;; Key_share of a ClientHello.
+(def- edge-key-share-of-a-clienthello () -> str
+  (wrong-row
+    (list
+      (vec "a key exchange has at least one byte" (list 0 4 0 29 0 0) 0)
+      (vec "a key exchange of one byte, for a GREASE group" (list 0 5 10 10 0 1 42) 1))
+    (lambda ((b u8-vec) (s i64)) -> i64 (yes (t13/tls13-validate-key-share b s (u8-vec-len b) 1)))))
+
+;; Pre_shared_key of a ClientHello.
+(def- edge-pre-shared-key-of-a-clienthello () -> str
+  (wrong-row
+    (list
+      (vec "two identities and two binders"
+        (append (list 0 14 0 1 105 0 0 0 0 0 1 106 0 0 0 0 0 66 32) (rep 0 32 (append (list 32) (rep 0 32 nil))))
+        1)
+      (vec "the binder list ends where the extension ends"
+        (append (list 0 14 0 1 105 0 0 0 0 0 1 106 0 0 0 0 0 33 32) (rep 0 32 (append (list 32) (rep 0 32 nil))))
+        0)
+      (vec "an identity has at least one byte"
+        (append (list 0 13 0 1 105) (rep 0 11 (append (list 66 32) (rep 0 32 (append (list 32) (rep 0 32 nil))))))
+        0)
+      (vec "a binder has at least 32 bytes"
+        (append (list 0 14 0 1 105 0 0 0 0 0 1 106 0 0 0 0 0 65 32) (rep 0 32 (append (list 31) (rep 0 31 nil))))
+        0))
+    (lambda ((b u8-vec) (s i64)) -> i64 (yes (t13/tls13-validate-psk b s (u8-vec-len b) 1)))))
+
+;; Extensions of a ClientHello.
+(def- edge-extensions-of-a-clienthello () -> str
+  (wrong-row
+    (list
+      (vec "pre_shared_key is the last extension"
+        (append (list 0 41 0 44 0 7 0 1 65 0 0 0 0 0 33 32) (rep 0 33 (list 43 0 3 2 3 4)))
+        -7)
+      (vec "pre_shared_key after supported_versions"
+        (append (list 0 43 0 3 2 3 4 0 41 0 44 0 7 0 1 65 0 0 0 0 0 33 32) (rep 0 32 nil))
+        55))
+    (lambda ((b u8-vec) (s i64)) -> i64 (from s (t13/tls13-validate-extensions b s (u8-vec-len b) 1)))))
+
+;; Whole handshake messages. A signature, a certificate or a ticket of one byte only stands for a longer one: these rows
+;; test lengths, not whether such a value makes sense.
+(def- edge-whole-handshake-messages () -> str
+  (wrong-row
+    (list
+      (vec "a ClientHello with one cipher suite"
+        (append (list 1 0 0 61 3 3) (rep 0 34 (list 2 19 1 1 0 0 18 0 43 0 3 2 3 4 0 51 0 7 0 5 10 10 0 1 42)))
+        1)
+      (vec "early_data in a ticket" (list 4 0 0 23 0 0 14 16 1 2 3 4 1 9 0 1 65 0 8 0 42 0 4 0 0 4 0) 1)
+      (vec "server_name in a ticket" (list 4 0 0 19 0 0 14 16 1 2 3 4 1 9 0 1 65 0 4 0 0 0 0) 0)
+      (vec "the lengths around a signature, here of one byte" (list 15 0 0 5 4 3 0 1 42) 1)
+      (vec "nothing follows a signature" (list 15 0 0 6 4 3 0 1 42 43) 0)
+      (vec "cipher suites have two bytes each"
+        (append (list 1 0 0 62 3 3) (rep 0 34 (list 3 19 1 19 1 0 0 18 0 43 0 3 2 3 4 0 51 0 7 0 5 10 10 0 1 42)))
+        0)
+      (vec "a ClientHello has at least 8 bytes of extensions"
+        (append (list 1 0 0 50 3 3) (rep 0 34 (list 2 19 1 1 0 0 7 0 43 0 3 2 3 4)))
+        0)
+      (vec "nothing follows the key share list"
+        (append (list 1 0 0 66 3 3)
+          (rep 0 34 (list 2 19 1 1 0 0 23 0 43 0 3 2 3 4 0 51 0 12 0 5 10 10 0 1 42 0 23 0 1 43)))
+        0)
+      (vec "a ticket of one byte" (list 4 0 0 15 0 0 14 16 1 2 3 4 1 9 0 1 65 0 0) 1)
+      (vec "a ticket has at least one byte" (list 4 0 0 14 0 0 14 16 1 2 3 4 1 9 0 0 0 0) 0)
+      (vec "nothing follows the encrypted extensions" (list 8 0 0 11 0 0 0 16 0 5 0 3 2 104 50) 0)
+      (vec "the lengths around two certificates, here of one byte each"
+        (list 11 0 0 16 0 0 0 12 0 0 1 99 0 0 0 0 1 99 0 0) 1)
+      (vec "nothing follows the certificate list" (list 11 0 0 16 0 0 0 6 0 0 1 99 0 0 0 0 1 99 0 0) 0))
+    (lambda ((b u8-vec) (s i64)) -> i64 (valid-handshake b s))))
+
+;; 1 when a handshake message starts at s and ends with the buffer.
+(def- valid-handshake ((b u8-vec) (s i64)) -> i64 (yes (t13/tls13-valid-handshake? b s (fx- (u8-vec-len b) s))))
+
+;; Handshake messages of 64 KB, built as buffers. The rows test lengths only: the cipher suites are all 0 but the first.
+(def- edge-largest-handshake-messages () -> str
+  (all-texts
+    (list
+      (edge-handshake "a ClientHello with room for 32767 cipher suites"
+        (around (append (list 1 1 0 57 3 3) (rep 0 33 (list 255 254))) 0 65534
+          (list 1 0 0 18 0 43 0 3 2 3 4 0 51 0 7 0 5 10 10 0 1 42))
+        1)
+      (edge-handshake "65535 bytes of extensions in a ClientHello"
+        (around (append (list 1 1 0 42 3 3) (rep 0 34 (list 2 19 1 1 0 255 255 250 250 255 233))) 0 65514
+          (list 43 0 3 2 3 4 0 51 0 7 0 5 10 10 0 1 42))
+        1)
+      (edge-handshake "65534 bytes of ticket extensions"
+        (around (list 4 1 0 13 0 0 14 16 1 2 3 4 1 9 0 1 65 255 254 250 250 255 250) 0 65530 nil)
+        1)
+      (edge-handshake "65535 bytes of ticket extensions are too many"
+        (around (list 4 1 0 14 0 0 14 16 1 2 3 4 1 9 0 1 65 255 255 250 250 255 251) 0 65531 nil)
+        0))))
+
+;; One handshake message.
+(def- edge-handshake ((rule str) (b u8-vec) (want i64)) -> str
+  (wrong-bytes rule b want (lambda ((v u8-vec) (s i64)) -> i64 (valid-handshake v s))))
+
+;; Where a ClientHello ends, or its error.
+(def- edge-ends-of-a-clienthello () -> str
+  (wrong-row
+    (list
+      (vec "a ClientHello ends behind its extensions"
+        (append (list 1 0 0 61 3 3) (rep 0 34 (list 2 19 1 1 0 0 18 0 43 0 3 2 3 4 0 51 0 7 0 5 10 10 0 1 42)))
+        65)
+      (vec "two unknown extensions of 4 bytes are long enough, but supported_versions is missing"
+        (append (list 1 0 0 51 3 3) (rep 0 34 (list 2 19 1 1 0 0 8 250 250 0 0 234 234 0 0)))
+        -7))
+    (lambda ((b u8-vec) (s i64)) -> i64 (from s (t13/tls13-validate-handshake b s (u8-vec-len b))))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "the module takes the bytes 33 to 126 in a host name, so no space and no DEL"
+        (and (not (t13/tls13-hostname-byte? 32)) (t13/tls13-hostname-byte? 33) (t13/tls13-hostname-byte? 126)
+             (not (t13/tls13-hostname-byte? 127))))
+      (cons "a record stream starts at its offset"
+        (fx= (t13/tls13-validate-record-stream (behind 10 (list 20 3 3 0 1 1 23 3 3 0 1 9)) 10 22) 22))
+      (cons "a record stream as yes or no starts at its offset and ends with its length"
+        (let ((b (behind 10 (list 20 3 3 0 1 1 23 3 3 0 1 9))))
+          (and (t13/tls13-valid-records? b 10 12) (t13/tls13-valid-records? b 10 6)
+               (not (t13/tls13-valid-records? b 10 11)) (not (t13/tls13-valid-records? b 9 12)))))
+      (cons "signature algorithms start at their offset"
+        (t13/tls13-validate-sig-algs (behind 10 (list 0 2 4 3)) 10 14))
+      (cons "a message starts at its offset, with a scratch buffer, too"
+        (fx= (t13/tls13-seen-rc
+               (t13/tls13-validate-handshake-into (behind 10 (list 24 0 0 1 0)) 10 15 (t13/tls13-seen-make)))
+             15))
+      (cons "the module refuses a stream without a record" (fx= (t13/tls13-validate-record-stream (u8-vec-make 6 0) 0 0) -1))
+      (cons "EncryptedExtensions carry no supported_versions"
+        (not (t13/tls13-validate-supported-versions (u8-from-list (list 3 4)) 0 2 4)))
+      (cons "a HelloRetryRequest carries no pre_shared_key"
+        (not (t13/tls13-validate-psk (u8-from-list (list 0 29)) 0 2 3)))
+      (cons "an extension body ends inside the buffer"
+        (not (t13/tls13-validate-ext-body (u8-vec-make 4 0) 106 0 5 4)))
+      (cons "a HelloRetryRequest needs supported_versions"
+        (fx= (t13/tls13-validate-extensions (u8-vec-make 1 0) 0 0 3) -7))
+      (cons "EncryptedExtensions may be empty" (fx= (t13/tls13-validate-extensions (u8-vec-make 1 0) 0 0 4) 0))
+      (cons "a short scratch buffer is refused"
+        (fx= (t13/tls13-seen-rc (t13/tls13-validate-extensions-into (u8-vec-make 1 0) 0 0 4 (i64-vec-make 2186 0)))
+          -1))
+      (cons "a message ends inside the buffer"
+        (fx= (t13/tls13-validate-handshake (u8-from-list (list 20 0 0 0)) 0 128) -1))
+      (cons "a message longer than its span is cut off"
+        (fx= (t13/tls13-validate-handshake (u8-from-list (list 1 0 0 1)) 0 4) -1))
+      (cons "a body length has 24 bits"
+        (and (res/ok-p (t13/tls13-encode-hs-hdr-checked 1 16777215))
+             (res/err-p (t13/tls13-encode-hs-hdr-checked 1 16777216))))
+      (cons "the scratch buffer has 2187 zero words"
+        (let (((v !i64-vec) (t13/tls13-seen-make))) (and (fx= (i64-vec-len v) 2187) (slots? v 0 0))))
+      (cons "clearing reaches the last word"
+        (let (((v !i64-vec) (t13/tls13-seen-clear (i64-vec-make 2187 7)))) (slots? v 0 0)))
+      (cons "a short scratch buffer counts as seen"
+        (let (((v !i64-vec) (i64-vec-make 700 0))) (t13/tls13-seen-has? v 211)))
+      (cons "a scratch buffer that is one word short counts as seen"
+        (let (((v !i64-vec) (i64-vec-make 2186 0))) (t13/tls13-seen-has? v 211))))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts
+    (list (edge-one-record) (edge-server-name) (edge-alpn) (edge-supported-versions-of-a-clienthello)
+          (edge-key-share-of-a-clienthello) (edge-pre-shared-key-of-a-clienthello)
+          (edge-extensions-of-a-clienthello) (edge-whole-handshake-messages)
+          (edge-largest-handshake-messages)
+          (edge-ends-of-a-clienthello) (edge-checks))))
+
 ;; Test 4: Canonical Result-returning encoders & validator roundtrips.
 (def- test-encoders () -> bool
   (let* ((r-ok (t13/tls13-encode-record-hdr-checked 23 771 16640))
@@ -250,4 +458,5 @@
     ((not (test-early-data)) (error "tls13_checked_test: early_data failed"))
     ((not (test-handshakes)) (error "tls13_checked_test: handshakes failed"))
     ((not (test-encoders)) (error "tls13_checked_test: encoders failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "tls13_checked_test: " (wrong-edge))))
     (t "TLS13_CHECKED_OK ALL_TESTS_PASSED")))
