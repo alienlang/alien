@@ -2,6 +2,7 @@
 (import result :as res)
 (import dsp.sample_helpers :only (vector-power fir-at ref-soft sample-vector))
 (import ml.math_pure :as mp)
+(import audio_rt.f32_exact :as fe)
 (import audio_rt.sched :as sc)
 (import audio_rt.graph :as gr)
 (import audio_rt.lower :as lw)
@@ -11,7 +12,7 @@
 (import audio_rt.nodes_reverb :as nrv)
 (import audio_rt.nodes_spectral :as nsc)
 (import audio_rt.nodes_spatial :as nsp)
-(import audio_rt_ref_helpers :only (noise-list f64v start near-abs setp collect played gap at0))
+(import audio_rt_ref_helpers :only (noise-list f64v start near-abs setp collect played gap at0 poke))
 (import audio_rt_test_helpers :only (first-fail fabs))
 (type Params (list (pair i64 f64)))
 ;; Apply the same parameter values before each block.
@@ -206,6 +207,39 @@
          (a (outputs (kw2/w3-synth64 t) 48000 2 (constant-params (shifted 0 128 voice)) nil n)) (b (outputs (nrv/w5-freeverb-program t) 48000 2 (constant-params (shifted 0 0 room)) (list (half a 0) (half a 1)) n)) (bl (half b 0)) (br (half b 1)) (g (capped 0.3 0.98 bl br 0 0.0 0 (gains n)))
          (all (outputs (nrv/w10a-music-chain-program t) 48000 2 (constant-params (append (shifted 0 128 voice) (append (shifted 0 134 room) (shifted 0 140 lim)))) nil n)))
     (and (both all (under g bl) (under g br) 0.00001) (f64> (gap (half all 0) (half all 1) 0 0.0) 0.05))))
+;; Round only the fixture's host storage, leaving all reference equations in f64.
+(def- rounds ((xs (list f64))) -> (list f64)
+  (if (null xs) nil (cons (fe/f32-round (car xs)) (rounds (cdr xs)))))
+;; The evaluator requires a canonical f32 host image, including NaNs.
+(def- poke32 ((st sc/SchedState) (name str) (i i64) (xs (list f64))) -> sc/SchedState
+  (poke st name i (rounds xs)))
+;; Clamp the host image independently; a NaN uses the documented default.
+(def- bounded ((x f64) (lo f64) (hi f64) (fallback f64)) -> f64
+  (cond ((not (f64= x x)) fallback) ((f64< x lo) lo) ((f64> x hi) hi) (t x)))
+;; Each parameter is exercised below, above and outside its finite domain without the setter pre-clamping it.
+(def- mod-boundary ((p sc/Program) (id i64) (raw f64)) -> bool
+  (let* ((n 2048) (l (hum n 0)) (r (hum n 1)) (defaults (list 0.8 3.0 12.0 0.2 0.5))
+         (low (list 0.05 0.0 1.0 -0.9 0.0)) (high (list 10.0 15.0 30.0 0.9 1.0))
+         (value (bounded raw (nth id low) (nth id high) (nth id defaults)))
+         (knob (lambda ((k i64)) -> f64 (if (fx= k id) value (nth k defaults))))
+         (hz (funcall knob 0)) (depth (funcall knob 1)) (delay (funcall knob 2)) (fb (funcall knob 3)) (mix (funcall knob 4))
+         (st (poke32 (poke32 (start p 48000) "g_params" 0 defaults) "g_params" id (list raw)))
+         (out (collect p st (list l r) 0 (fx/ n 128) (f64-vec-make (fx* n 2) 0.0)))
+         (side (lambda ((x f64-vec) (c i64)) -> f64-vec
+           (let ((wet (echo x (lambda ((i i64)) -> f64 (larger 1.0 (swing 48000 hz depth delay c i)))
+                            (lambda ((i i64)) -> f64 fb) 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0))))
+             (sample-vector n (lambda ((i i64)) -> f64
+               (f64+ (f64* mix (f64-vec-ref wet i)) (f64* (f64- 1.0 mix) (f64-vec-ref x i)))))))))
+    (both out (funcall side l 0) (funcall side r 1) 0.0002)))
+;; The bounds come from the effect's units: Hz, milliseconds, feedback magnitude and convex mix.
+(def- mod-boundaries ((p sc/Program) (id i64)) -> bool
+  (or (fx= id 5)
+      (and (mod-boundary p id -100.0) (mod-boundary p id 100.0)
+           (mod-boundary p id (f64/ 0.0 0.0)) (mod-boundaries p (fx+ id 1)))))
+;; Both arithmetic profiles must follow the same independently evaluated fractional-delay recurrence.
+(def- t-mod-boundaries () -> bool
+  (and (mod-boundaries (nst/chorus-program 48000 t) 0)
+       (mod-boundaries (nst/chorus-program 48000 nil) 0)))
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (and (t-levels t) (t-levels nil) (t-nodes t) (t-nodes nil)) (and (t-bank t) (t-bank nil)) (and (t-dynamics t) (t-dynamics nil)) (t-modulated) (and (t-multiband t) (t-multiband nil)) (and (t-convolution t) (t-convolution nil)) (t-shifter) (t-chain) (and (t-modulated-settings t) (t-modulated-settings nil))) 1))
+  (first-fail (list (t-mod-boundaries) (and (t-levels t) (t-levels nil) (t-nodes t) (t-nodes nil)) (and (t-bank t) (t-bank nil)) (and (t-dynamics t) (t-dynamics nil)) (t-modulated) (and (t-multiband t) (t-multiband nil)) (and (t-convolution t) (t-convolution nil)) (t-shifter) (t-chain) (and (t-modulated-settings t) (t-modulated-settings nil))) 1))

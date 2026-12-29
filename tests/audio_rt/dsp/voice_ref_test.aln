@@ -1,5 +1,6 @@
 ;;; Scalar-reference test suite. Each group runs fused and unfused profiles and reports the first failing group.
 (import ml.math_pure :as mp)
+(import audio_rt.f32_exact :as fe)
 (import dsp.sample_helpers :only (vec-samples drop-n Sig sig keep impulse))
 (import audio_rt.ir :as ir)
 (import audio_rt.eval :as ev)
@@ -7,7 +8,7 @@
 (import audio_rt.nodes_reverb :as nrv)
 (import audio_rt.nodes_ns_bands :as nb)
 (import audio_rt.nodes_aec :as aec)
-(import audio_rt_ref_helpers :only (poke poke-ints noise-list f64v region start run-block played out-chan near-abs setp at0))
+(import audio_rt_ref_helpers :only (first-sample poke poke-ints noise-list f64v region start run-block played out-chan near-abs setp at0))
 (import audio_rt_test_helpers :only (first-fail rep-f fabs))
 ;; Numbers i..i+n-1 of x.
 (def- combs ((m Sig) (k i64) (i i64) (ds (list i64)) (in f64) (fb f64) (d f64) (acc f64)) -> (pair f64 Sig)
@@ -150,5 +151,44 @@
                (or (not turn) (fx>= k 60) (not (moved st st1)) (trimmed st1 (fx+ q 1)))
         (aec-run p st1 (fx+ k 1) (cdr own) (drop-n (car fr) 88) (if turn (fxor turns (fxshl 1 (fx+ q 1))) turns))))))
 (def- t-aec () -> bool (let ((p (aec/w9-aec-program 16000 t))) (aec-run p (start p 16000) 0 2 (rep-f 40 0.0 nil) 0)))
+;; Round only the fixture's host storage, leaving all reference equations in f64.
+(def- rounds ((xs (list f64))) -> (list f64)
+  (if (null xs) nil (cons (fe/f32-round (car xs)) (rounds (cdr xs)))))
+;; The evaluator requires a canonical f32 host image, including NaNs.
+(def- poke32 ((st sc/SchedState) (name str) (i i64) (xs (list f64))) -> sc/SchedState
+  (poke st name i (rounds xs)))
+;; The finite host parameter interval is [0, 1]; NaNs use the documented effect default.
+(def- bounded ((x f64) (fallback f64)) -> f64
+  (cond ((not (f64= x x)) fallback) ((f64< x 0.0) 0.0) ((f64> x 1.0) 1.0) (t x)))
+;; Constant comb histories give sums 1 and 2. Four empty allpasses reverse sign four times.
+;; Damping updates 0.375 memory from taps 0.125/0.25, and feedback writes mono + (0.7 + 0.28 * room) * memory.
+(def- room-boundary ((p sc/Program) (rate i64) (id i64) (raw f64)) -> bool
+  (let* ((defs (list 0.5 0.5 0.33 0.4 1.0)) (base (list 0.8 0.3 0.5 0.25 0.6))
+         (get (lambda ((k i64)) -> f64 (if (fx= id k) (bounded raw (nth k defs)) (nth k base))))
+         (room (funcall get 0)) (damp (funcall get 1)) (wet (funcall get 2)) (dry (funcall get 3)) (width (funcall get 4))
+         (lp (f64+ (f64* (f64* 0.4 damp) 0.375) (f64* (f64- 1.0 (f64* 0.4 damp)) 0.125)))
+         (rp (f64+ (f64* (f64* 0.4 damp) 0.375) (f64* (f64- 1.0 (f64* 0.4 damp)) 0.25)))
+         (fb (f64+ 0.7 (f64* 0.28 room))) (w1 (f64* (f64* 3.0 wet) (f64+ 0.5 (f64* 0.5 width))))
+         (w2 (f64* (f64* 3.0 wet) (f64* 0.5 (f64- 1.0 width))))
+         (st0 (poke32 (poke32 (start p rate) "g_params" 0 base) "fv_st" 0 (rep-f 16 0.375 nil)))
+         (st1 (poke32 (poke32 st0 "fv_cl03" 0 (rep-f 8192 0.125 nil)) "fv_cl47" 0 (rep-f 8192 0.125 nil)))
+         (st2 (poke32 (poke32 st1 "fv_cr03" 0 (rep-f 8192 0.25 nil)) "fv_cr47" 0 (rep-f 8192 0.25 nil)))
+         (o (run-block p (poke32 st2 "g_params" id (list raw)) (list (list 0.25) (list -0.125)) 1))
+         (st (sc/schedout-state o)))
+    (and (near-abs (first-sample o 0) (f64+ (f64+ w1 (f64* 2.0 w2)) (f64* 0.5 dry)) 0.000002)
+         (near-abs (first-sample o 1) (f64- (f64+ (f64* 2.0 w1) w2) (f64* 0.25 dry)) 0.000002)
+         (near-abs (f64-vec-ref (region st "fv_st") 0) lp 0.0000001)
+         (near-abs (f64-vec-ref (region st "fv_st") 8) rp 0.0000001)
+         (near-abs (f64-vec-ref (region st "fv_cl03") 0) (f64+ 0.001875 (f64* fb lp)) 0.0000001)
+         (near-abs (f64-vec-ref (region st "fv_cr03") 0) (f64+ 0.001875 (f64* fb rp)) 0.0000001))))
+;; Exercise every bound and NaN fallback independently, avoiding parameter-setter normalization.
+(def- room-boundaries ((p sc/Program) (rate i64) (id i64)) -> bool
+  (or (fx= id 5)
+      (and (room-boundary p rate id -2.0) (room-boundary p rate id 2.0)
+           (room-boundary p rate id (f64/ 0.0 0.0)) (room-boundaries p rate (fx+ id 1)))))
+;; Both supported room rates and arithmetic profiles obey the same scalar equations.
+(def- t-room-boundaries () -> bool
+  (and (room-boundaries (nrv/w5-freeverb-program-rate 44100 t) 44100 0)
+       (room-boundaries (nrv/w5-freeverb-program-rate 48000 nil) 48000 0)))
 ;; Entry point: 0 when every group passes.
-(def main () -> i64 (first-fail (list (t-reverb) (and (t-bands t) (t-bands nil)) (t-aec) (t-reverb-settings)) 1))
+(def main () -> i64 (first-fail (list (t-room-boundaries) (t-reverb) (and (t-bands t) (t-bands nil)) (t-aec) (t-reverb-settings)) 1))
