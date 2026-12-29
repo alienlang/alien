@@ -70,6 +70,8 @@
       ((res/Err _) (if (null f) 1 0))
       ((res/Ok x)
        (if (and (not (null f)) (slices-ok (toc/opuspacket-frames x) (found-sizes f) (found-start f)) (fx= (toc/opuspacket-padding x) (found-pad f))
+                (eq (toc/opuspacket-vbr x)
+                    (case (fxmod (byte p 0) 4) (2 t) (3 (fx>= (byte p 1) 128)) (else nil)))
                 (fx= (toc/opuspacket-total-payload x) (total (found-sizes f) 0))
                 (fx= (toc/opuspacket-total-samples-48k x) (fx* (len (found-sizes f)) (fx* 24 (i64-vec-ref ds (fx/ (byte p 0) 8))))) (fx<= (toc/opuspacket-total-samples-48k x) 5760)) 2 0)))))
 ;; A packet with the bytes hdr, then n bytes 7.
@@ -207,5 +209,69 @@
             (and (fx= (f64-vec-len pcm) 0) (equal c c1) (equal d d1)
                  (fx= (f64-vec-len sp) 0) (equal s s1) (equal d d2)
                  (equal b "") (equal e e1) (equal se0 se1) (equal r r1))))))))
+;; Find the sole matching row in RFC 6716 Table 2, or -1 for a missing combination.
+(def- config-row ((key str) (d i64) (ds i64-vec) (cfg i64)) -> i64
+  (cond ((fx= cfg 32) -1)
+        ((and (equal (label cfg) key) (fx= (i64-vec-ref ds cfg) d)) cfg)
+        (t (config-row key d ds (fx+ cfg 1)))))
+;; Exercise both the valid rows and the holes in the mode/bandwidth/duration cross product.
+(def- config-durations ((mode toc/OpusMode) (bw toc/OpusBw) (key str) (ds i64-vec) (xs (list i64))) -> bool
+  (or (null xs)
+      (let ((want (config-row key (car xs) ds 0)))
+        (and (match (toc/opus-config-for mode bw (car xs))
+               ((res/Ok cfg) (fx= cfg want))
+               ((res/Err _) (fx= want -1)))
+             (config-durations mode bw key ds (cdr xs))))))
+;; The labels are supplied by the fixture so the inverse check also covers invalid bandwidths.
+(def- config-bandwidths ((mode toc/OpusMode) (name str) (ds i64-vec) (bws (list (pair toc/OpusBw str)))) -> bool
+  (or (null bws)
+      (let ((b (car bws)))
+        (and (config-durations mode (car b) (cat name " " (cdr b)) ds (list 0 5 10 20 40 80 120 240))
+             (config-bandwidths mode name ds (cdr bws))))))
+;; Check all three encoding modes against the independent Table 2 reader.
+(def- t-config-inverse () -> bool
+  (let ((ds (durations))
+        (bws (list (cons (toc/BwNb) "nb") (cons (toc/BwMb) "mb") (cons (toc/BwWb) "wb")
+                   (cons (toc/BwSwb) "swb") (cons (toc/BwFb) "fb"))))
+    (and (config-bandwidths (toc/ModeSilk) "silk" ds bws)
+         (config-bandwidths (toc/ModeHybrid) "hybrid" ds bws)
+         (config-bandwidths (toc/ModeCelt) "celt" ds bws))))
+;; Compare the writer directly with the framing bytes, including payload order and zero padding.
+(def- writes-packet ((cfg i64) (frames (list str)) (pad i64) (force bool) (want str)) -> bool
+  (match (toc/opus-packet-serialize-opts cfg t frames pad force)
+    ((res/Ok p) (equal p want))
+    ((res/Err _) nil)))
+;; A one-frame CBR packet, forced code 3 and its short and continued padding encodings.
+(def- t-packet-writer () -> bool
+  (let ((a (list "a")) (ab (list "a" "bc")) (empty (list "")))
+    (and (writes-packet 28 a 0 nil (cat (packet (list 228) 0) "a"))
+         (writes-packet 28 (list "a" "b") 0 nil (cat (packet (list 229) 0) "ab"))
+         (writes-packet 28 ab 0 nil (cat (packet (list 230 1) 0) "abc"))
+         (writes-packet 28 a 0 t (cat (packet (list 231 1) 0) "a"))
+         (writes-packet 28 ab 1 nil (cat (packet (list 231 194 1 1) 0) "abc" (bytes-of 1 0)))
+         (writes-packet 28 empty 254 nil (cat (packet (list 231 65 254) 0) (bytes-of 254 0)))
+         (writes-packet 28 a 255 nil (cat (packet (list 231 65 255 1) 0) "a" (bytes-of 255 0)))
+         (writes-packet 28 a 509 nil (cat (packet (list 231 65 255 255 1) 0) "a" (bytes-of 509 0))))))
+;; A variable-size packet must retain its VBR flag even if every frame has length zero.
+(def- t-packet-vbr () -> bool
+  (let ((ds (durations)))
+    (and (fx= (agree (packet (list 230 0) 0) ds) 2)
+         (fx= (agree (packet (list 231 131 0 0) 0) ds) 2)
+         (fx= (agree (packet (list 231 3) 0) ds) 2))))
+;; Fill a packet with the maximum frame count and full frame payloads.
+(def- full-frames ((n i64) (frame str) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (full-frames (fx- n 1) frame (cons frame acc))))
+;; The duration and byte ceilings are inclusive. Negative padding is refused.
+(def- t-writer-limits () -> bool
+  (let ((frames (full-frames 48 (bytes-of 1275 7) nil)))
+    (and (writes-packet 28 frames 237 nil (cat (packet (list 231 112 237) 61200) (bytes-of 237 0)))
+         (match (toc/opus-packet-serialize-opts 28 t frames 238 nil) ((res/Err _) t) ((res/Ok _) nil))
+         (match (toc/opus-packet-serialize-opts 28 t (list "a") -1 nil) ((res/Err _) t) ((res/Ok _) nil)))))
 ;; Entry point: 0 when every group passes.
-(def main () -> i64 (first-fail (list (toc-ok 0 (durations)) (t-packets) (t-ogg) (t-ogg-refusals) (t-codec-refusals)) 1))
+(def main () -> i64
+  (cond
+    ((not (t-config-inverse)) (error "[FAIL] Opus TOC inverse disagrees with RFC 6716 Table 2"))
+    ((not (t-packet-writer)) (error "[FAIL] Opus serializer framing bytes"))
+    ((not (t-writer-limits)) (error "[FAIL] Opus serializer limits"))
+    ((not (t-packet-vbr)) (error "[FAIL] Opus packet parser VBR flag"))
+    (t (first-fail (list (toc-ok 0 (durations)) (t-packets) (t-ogg) (t-ogg-refusals) (t-codec-refusals)) 1))))

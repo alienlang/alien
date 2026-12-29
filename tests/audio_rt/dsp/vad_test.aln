@@ -91,6 +91,87 @@
               (= (pcm-at sl 6) 2) (= (pcm-at sl 7) -2)
               (= (pcm-at sl 8) 0) (= (pcm-at sl 9) 0)
               (= (pcm-at sl 10) 0) (= (pcm-at sl 11) 0)))))))
+;; Integer division rounded toward negative infinity, as in the signed Q13 arithmetic shifts.
+(def- floor-quotient ((x i64) (d i64)) -> i64
+  (if (fx< x 0) (fx- 0 (fx/ (fx- (fx- d 1) x) d)) (fx/ x d)))
+;; Reduce to the signed PCM16 interval.
+(def- wrap-pcm ((x i64)) -> i64
+  (fx- (fxand (fx+ x 32768) 65535) 32768))
+;; Reference result of a two-branch all-pass, including the feedback for the next block.
+(struct Down2 (samples (list i64)) (even-mem i64) (odd-mem i64))
+;; WebRTC's Q13 downsampler uses two first-order all-pass sections at half the input rate.
+(def- down2 ((xs (list i64)) (even-mem i64) (odd-mem i64) (ys (list i64))) -> Down2
+  (if (null xs) (make-down2 (reverse ys) even-mem odd-mem)
+    (let* ((even (car xs)) (odd (car (cdr xs)))
+           (a (wrap-pcm (fx+ (floor-quotient even-mem 2) (floor-quotient (fx* even 5243) 16384))))
+           (b (wrap-pcm (fx+ (floor-quotient odd-mem 2) (floor-quotient (fx* odd 1392) 16384)))))
+      (down2 (cdr (cdr xs)) (fx- even (floor-quotient (fx* a 5243) 4096))
+             (fx- odd (floor-quotient (fx* b 1392) 4096)) (cons (wrap-pcm (fx+ a b)) ys)))))
+;; Full-width PCM values give each phase distinct positive and negative samples.
+(def- pcm-fixture ((i i64) (seed i64) (xs (list i64))) -> (list i64)
+  (if (fx= i 320) (reverse xs)
+    (pcm-fixture (fx+ i 1) seed (cons (fx- (fxmod (fx+ seed (fx* i 13799)) 65536) 32768) xs))))
+;; Convert exactly representable PCM values to the scheduler's normalized inputs.
+(def- pcm-as-floats ((xs (list i64))) -> (list f64)
+  (if (null xs) nil (cons (f64/ (f64 (car xs)) 32768.0) (pcm-as-floats (cdr xs)))))
+;; Compare every intermediate and final sample with its integer reference.
+(def- pcm-matches ((v f64-vec) (xs (list i64)) (i i64)) -> bool
+  (if (null xs) (fx= i (f64-vec-len v))
+    (and (f64= (f64-vec-ref v i) (f64 (car xs))) (pcm-matches v (cdr xs) (fx+ i 1)))))
+;; Both resampling stages preserve their own feedback across the 10 ms block boundary.
+(def- vad-downsample-blocks ((p sc/Program) (st sc/SchedState) (wb Down2) (nb Down2) (seeds (list i64))) -> bool
+  (or (null seeds)
+      (let* ((xs (pcm-fixture 0 (car seeds) nil))
+             (w (down2 xs (down2-even-mem wb) (down2-odd-mem wb) nil))
+             (n (down2 (down2-samples w) (down2-even-mem nb) (down2-odd-mem nb) nil))
+             (o (mono p st (pcm-as-floats xs) 320))
+             (s (sc/schedout-state o)))
+        (and (fx= (sc/schedout-status o) 0)
+             (pcm-matches (region s "vad_wb") (down2-samples w) 0)
+             (pcm-matches (region s "vad_nb") (down2-samples n) 0)
+             (pcm-matches (region s "vad_ds")
+                (list (down2-even-mem n) (down2-odd-mem n) (down2-even-mem w) (down2-odd-mem w)) 0)
+             (vad-downsample-blocks p s w n (cdr seeds))))))
+;; The 32 kHz path cascades two 2:1 stages with separate memories.
+(def- t-vad-downsampling () -> bool
+  (let ((p (nvad/w7-vad-program 32000 0 t)) (zero (make-down2 nil 0 0)))
+    (vad-downsample-blocks p (start p 32000) zero zero (list 27183 60917))))
+;; Seed the speech run counter to exercise the sixth and seventh consecutive voiced frames.
+(def- voiced-hangover ((p sc/Program) (s sc/SchedState) (prior i64) (want i64)) -> bool
+  (let* ((o (mono p (poke-ints s "vad_meta" 2 (list prior)) (speech-block 8000 0 80) 80))
+         (m (region (sc/schedout-state o) "vad_meta")))
+    (and (fx= (sc/schedout-status o) 0) (f64= (first-sample o 0) 1.0)
+         (f64= (f64-vec-ref m 1) (f64 want)) (f64= (f64-vec-ref m 2) 6.0))))
+;; WebRTC 10 ms hangover counts for quality mode and aggressive mode.
+(def- t-vad-hangover-transition () -> bool
+  (let* ((p0 (nvad/w7-vad-program 8000 0 t)) (s0 (start p0 8000))
+         (p2 (nvad/w7-vad-program 8000 2 t)) (s2 (start p2 8000)))
+    (and (voiced-hangover p0 s0 5 8) (voiced-hangover p0 s0 6 14)
+         (voiced-hangover p2 s2 5 6) (voiced-hangover p2 s2 6 9))))
+;; Direct Q-format arithmetic for the reset cache, using the fixture's GMM standard deviations.
+(def- reset-cache-ok ((st sc/SchedState) (prefix str) (sigmas (list i64)) (div-scale i64)) -> bool
+  (let ((inv (region st (cat "vad_" prefix "is")))
+        (sq (region st (cat "vad_" prefix "is2")))
+        (rec (region st (cat "vad_" prefix "rec"))))
+    (reset-cache-values inv sq rec sigmas div-scale 0)))
+;; Check each component without deriving its nominal standard deviation from initialized state.
+(def- reset-cache-values ((inv f64-vec) (sq f64-vec) (rec f64-vec) (xs (list i64)) (div-scale i64) (i i64)) -> bool
+  (or (null xs)
+      (let* ((sd (car xs)) (q (fx/ (fx+ 262144 sd) (fx* 2 sd))) (q8 (fx/ q 4))
+             (rcp (+ 1 (/ (- 4294967296 (mod 4294967296 (* sd div-scale))) (* sd div-scale)))))
+        (and (f64= (f64-vec-ref inv i) (f64 q))
+             (f64= (f64-vec-ref sq i) (f64 (fx/ (fx* q8 q8) 4)))
+             (f64= (f64-vec-ref rec i) (f64 rcp))
+             (reset-cache-values inv sq rec (cdr xs) div-scale (fx+ i 1))))))
+;; kNoiseDataStds and kSpeechDataStds from WebRTC vad_core.c, indexed by component then band.
+(def- t-vad-reset-cache () -> bool
+  (let ((s (start (nvad/w7-vad-program 8000 0 t) 8000)))
+    (and (reset-cache-ok s "n" (list 378 1064 493 582 688 593 474 697 475 688 421 455) 1)
+         (reset-cache-ok s "s" (list 555 505 567 524 585 1231 509 828 492 1540 1079 850) 10))))
 ;; Main entry point.
 (def main () -> i64
-  (first-fail (list (t-vad-backends) (t-vad-functional) (t-vad-features-and-hangover 0) (t-vad-pcm-boundaries)) 1))
+  (cond
+    ((not (t-vad-downsampling)) (error "[FAIL] VAD Q13 downsampling and state"))
+    ((not (t-vad-hangover-transition)) (error "[FAIL] VAD voiced hangover transition"))
+    ((not (t-vad-reset-cache)) (error "[FAIL] VAD reset Gaussian reciprocals"))
+    (t (first-fail (list (t-vad-backends) (t-vad-functional) (t-vad-features-and-hangover 0) (t-vad-pcm-boundaries)) 1))))
