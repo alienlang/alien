@@ -2,7 +2,7 @@
 ;;; relocation audits on hosts without Apple tools (not a suite itself).
 
 (module apple.macho_audit
-  (export macho-undefined macho-exports macho-leaf-audit)
+  (export macho-undefined macho-exports macho-leaf-audit macho-linked-leaf-audit)
 
   (import str :as s)
 
@@ -65,32 +65,51 @@
     (names-with (symbols (read-object path)) 15 15 nil))
 
   ;; First problem in one section's relocations, or "". A leaf may only branch (BRANCH26) or address
-  ;; a constant (PAGE21, PAGEOFF12), always through a symbol the same object defines.
-  (def- reloc-fault ((b str) (off i64) (left i64) (rows (list (vec any)))) -> str
+  ;; a constant (PAGE21, PAGEOFF12), always through a symbol the same object defines or a branch to an import.
+  (def- reloc-fault ((b str) (off i64) (left i64) (rows (list (vec any))) (imports (list str))) -> str
     (if (<= left 0) ""
       (let* ((w (u32-at b (+ off 4))) (idx (fxand w 16777215)) (kind (fxshr w 28)))
         (cond ((not (and (>= kind 2) (<= kind 4))) (cat "relocation type " (str kind)))
               ((= (fxand w 134217728) 0) "section-relative relocation")
               ((>= idx (len rows)) "relocation symbol out of range")
-              ((not (= (fxand (at (nth idx rows) 1) 14) 14)) (cat "relocation to undefined " (at (nth idx rows) 0)))
-              (t (reloc-fault b (+ off 8) (- left 1) rows))))))
+              ((not (or (= (fxand (at (nth idx rows) 1) 14) 14) (and (= kind 2) (member (at (nth idx rows) 0) imports))))
+               (cat "relocation to undefined " (at (nth idx rows) 0)))
+              (t (reloc-fault b (+ off 8) (- left 1) rows imports))))))
 
   ;; First problem in the relocations of `left` sections whose headers start at `off`, or "".
-  (def- section-faults ((b str) (off i64) (left i64) (rows (list (vec any))) (seen i64)) -> str
+  (def- section-faults ((b str) (off i64) (left i64) (rows (list (vec any))) (imports (list str)) (seen i64)) -> str
     (if (<= left 0) (if (> seen 0) "" "no relocations found")
-      (let* ((n (u32-at b (+ off 60))) (fault (reloc-fault b (u32-at b (+ off 56)) n rows)))
-        (if (equal fault "") (section-faults b (+ off 80) (- left 1) rows (+ seen n)) fault))))
+      (let* ((n (u32-at b (+ off 60))) (fault (reloc-fault b (u32-at b (+ off 56)) n rows imports)))
+        (if (equal fault "") (section-faults b (+ off 80) (- left 1) rows imports (+ seen n)) fault))))
 
   ;; Audit a linked-in leaf object: no undefined symbols, exactly the private-external names `want` in
   ;; any order, and only local-symbol relocations. Returns "" or the first problem.
-  (def macho-leaf-audit ((path str) (want (list str))) -> str !fs-ro
+  (def macho-leaf-audit ((path str) (want (list str))) -> str !fs-ro (audit-with path want nil))
+
+  ;; The same audit for a leaf object that imports leaves: everything undefined must be a symbol that the
+  ;; object at `provider` exports, and only a branch may reach it.
+  (def macho-linked-leaf-audit ((path str) (want (list str)) (provider str)) -> str !fs-ro
+    (audit-with path want (macho-exports provider)))
+
+  ;; First of `names` missing from `known`, or nil.
+  (def- first-unknown ((names (list str)) (known (list str))) -> (? str)
+    (cond ((null names) nil) ((member (car names) known) (first-unknown (cdr names) known)) (t (car names))))
+
+  ;; `names` in order, less those in `skip`.
+  (def- without ((names (list str)) (skip (list str)) (acc (list str))) -> (list str)
+    (cond ((null names) (reverse acc))
+          ((member (car names) skip) (without (cdr names) skip acc))
+          (t (without (cdr names) skip (cons (car names) acc)))))
+
+  ;; Audit the object at `path` with `imports` as the only undefined symbols it may have.
+  (def- audit-with ((path str) (want (list str)) (imports (list str))) -> str !fs-ro
     (let* ((b (read-object path))
            (rows (symbols b))
-           (und (names-with rows 14 0 nil))
-           (ext (names-with rows 1 1 nil))
+           (und (first-unknown (names-with rows 14 0 nil) imports))
+           (ext (without (names-with rows 1 1 nil) (names-with rows 15 1 nil) nil))
            (hidden (names-with rows 255 31 nil))
            (seg (find-cmd b (LC-SEGMENT-64) 32 (u32-at b 16))))
-      (cond ((not (null und)) (cat "undefined symbol " (car und)))
+      (cond (und (cat "undefined symbol " und))
             ((not (equal (s/sort-strings ext) (s/sort-strings want))) (cat "exports are " (str (s/sort-strings ext))))
             ((not (= (len hidden) (len ext))) "export without private-external visibility")
-            (t (section-faults b (+ seg 72) (u32-at b (+ seg 64)) rows 0))))))
+            (t (section-faults b (+ seg 72) (u32-at b (+ seg 64)) rows imports 0))))))

@@ -1,6 +1,6 @@
 (module native.native_shim_test_compile
   (export build-objects)
-  (import audio_rt_host_helpers :only (find-tool compile-aa-duplex-leaf))
+  (import audio_rt_host_helpers :only (ca-duplex-leaf ca-duplex-flags find-tool compile-aa-duplex-leaf))
   (import sh :as sh)
   (import audio_rt_pool_helpers :only (Job all-passed pool-by-label))
   (import native.native_shim_test_support :only (fail run-out))
@@ -33,7 +33,6 @@
           (atomics "tests/audio_rt/bridges/audio_bridge_atomic_s.aln")
           (atomic-flags (list "--alien-s" "--hidden" "--allow-static-mut"))
           (core "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
-          (ca "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln")
           (fp "--allow-fp-simd"))
       (append
         (list
@@ -48,8 +47,8 @@
           (driver "bridges/native_timestamp_driver.aln" "fp_leaf_parity.o")
           (leaf "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
           (leaf "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln" "adsp_coreaudio_core_leaf_s" nil)
-          (leaf ca "adsp_coreaudio_duplex_leaf_s" nil)
-          (leaf ca "adsp_coreaudio_duplex_leaf_s_tsan" (list "--tsan-atomics"))
+          (leaf (ca-duplex-leaf) "adsp_coreaudio_duplex_leaf_s" (ca-duplex-flags))
+          (leaf (ca-duplex-leaf) "adsp_coreaudio_duplex_leaf_s_tsan" (cons "--tsan-atomics" (ca-duplex-flags)))
           (leaf core "adsp_native_core_leaf_s" (list fp))
           (leaf core "adsp_native_core_leaf_s_tsan" (list fp "--tsan-atomics"))
           (driver "bridges/native_host_policy_driver.aln" "host_policy_unit.o"))
