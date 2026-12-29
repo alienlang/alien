@@ -295,11 +295,11 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
 - **`DurableWalBuffered` (Tier 1)**
   - **Mechanism**: persistent open `O_APPEND` WAL fd (`fd-write-append`; one `pwrite` per commit, falling back to `append-file` when it is `ENOSYS`, as on the Apple PAL).
   - **Writer Lock**: `<dir>/LOCK` (`LOCK_EX | LOCK_NB`; kept unlocked where `flock` is `ENOSYS`, as on the Apple PAL).
-  - **Recovery**: survives process crash, below the limit of checkpoints ([known problem](#known-problem-checkpoints-above-64-mib-dbstorage)); no per-txn `fdatasync`.
+  - **Recovery**: survives process crash; no per-txn `fdatasync`.
 - **`DurableTier2Sync` (Tier 2)**
   - **Mechanism**: persistent open WAL fd + one real `fd-fdatasync` per commit + `fd-fsync-dir` on epoch roll; the WAL extent grows in 256 KiB `fd-fallocate-keep-size` chunks so EOF always equals the logical WAL end.
   - **Writer Lock**: `<dir>/LOCK` (`LOCK_EX | LOCK_NB`).
-  - **Recovery**: crash & power-loss durable; opening again after a crash in the middle of a WAL write needs a checkpoint ([known problem](#known-problem-checkpoints-above-64-mib-dbstorage)).
+  - **Recovery**: crash & power-loss durable.
 
 ### Opening, Transacting, Group Commit & Fencing
 
@@ -329,39 +329,60 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
 - **Epoch pairing**: `MANIFEST` (`64B` `ADBM v1`, atomically renamed after `fdatasync` + `fd-fsync-dir`) points to immutable `ckpt.<E>.adbc` + `wal.<E>.adbw`.
 - **Compact & multi-op WAL frames**: Single-op transactions write one self-contained `WAL-F-SINGLE-OP` frame (`107 B` for a 4-int row, header CRC32C + payload CRC32C); multi-op transactions write non-interleaved `BEGIN`/`OP`/`COMMIT` frames.
 - **Torn tail vs mid-log corruption**:
-  - `disk-db-open-mode` automatically discards an incomplete EOF tail and rolls epoch `E -> E+1` cleanly, if the checkpoint has at most 64 MiB ([known problem](#known-problem-checkpoints-above-64-mib-dbstorage)); any mid-log CRC or FSM violation fails closed (`DbErrCorruptWal`).
-  - For offline disaster recovery, `(wal/wal-salvage base-snap epoch raw-wal)` recovers the longest valid committed prefix before corruption. `base-snap` is the snapshot of the checkpoint of the same epoch, and `raw-wal` comes from `read-file`, which reads at most 256 MiB. It doesn't help when the header of the WAL is damaged (`corrupt-wal@0`).
+  - `disk-db-open-mode` automatically discards an incomplete EOF tail. It then writes a checkpoint and rolls epoch `E -> E+1`, so this open takes as long as a checkpoint and needs disk space for a second copy of the database. If that fails, so does the open. Any mid-log CRC or FSM violation fails closed (`DbErrCorruptWal`), and so do 32 or more bytes at the end that are neither zeros nor the start of a frame that was cut off, because they could be a damaged commit.
+  - For offline disaster recovery, `(wal/wal-salvage base-snap epoch raw-wal)` recovers the longest valid committed prefix before corruption. It takes the WAL as one string, so at most 64 MiB.
+- **Checkpoints**: `disk-db-checkpoint` writes all rows to `ckpt.<E+1>.adbc` piece by piece, each time 4 MiB or more are waiting, so the file may be larger than the 64 MiB of one string (which 1.6 million rows with 10 bytes of text fill). An older version opens a checkpoint of up to 256 MiB and refuses a larger one with an error.
+  - A checkpoint needs disk space for a second copy of the database. If it fails before `MANIFEST` is renamed, it returns an error, the database goes on at epoch `E`, and the new files are removed; one that can't be removed stays and does no harm.
+  - If the rename reports an error but has happened, the database goes on at epoch `E+1`. If it isn't clear whether it has happened, or a step after it fails, all files stay and the returned handle is fenced: open the database again.
+- **Size of a database**: all rows are in memory, and the heap of a program holds at most 8 GiB, with the garbage that isn't collected yet. **Give a row limit**: the fourth argument of `disk-db-create` and the second of `disk-db-open-mode`. A write past it is refused with `mem-limit`; `0` means no limit. Without one, commits can succeed until the database is too large to be opened again.
+  - Measured with one `i64` column: 28 million rows (a checkpoint of 756 MB) opened and took a checkpoint, with a peak of 16 GB of memory. With 31 million the database opened, but the checkpoint failed with `Out of memory`. A database filled to 30.5 million rows, the last 1.5 million of them in the WAL, didn't open again, and neither did one with 32.5 million in the checkpoint. Larger rows reach the limit earlier. 14 million rows had a peak of 8 GB.
+  - After `Out of memory` the program can't go on with the database: start it again.
+- **WAL size**: a WAL holds at most 256 MiB. After that every commit is refused with nothing written, until `disk-db-checkpoint` succeeds. To let commits do that, pass a number of WAL bytes as the last argument of `disk-db-create` (the third of `disk-db-open-mode`), for example `67108864`. `0` means never.
+  - If such an automatic checkpoint fails, the commit is still durable. `disk-db-ckpt-failed-p` and `disk-db-last-ckpt-err` report it, and the next commit tries again.
 
-### Known problem: checkpoints above 64 MiB (`db.storage`)
+### Known problem: checkpoints above 64 MiB (`WalDb`, `db.pitr`, AlienMVC)
 
-A checkpoint of `db.storage` is built as one string, and a string can't be longer than 67,108,864 bytes. That is the
-limit for the whole checkpoint: headers, table descriptions, the encoded rows of all tables, and the checksum. Past it
-no checkpoint works any more. Writing goes on until the next write would take the WAL past 256 MiB (the single-node
-server stops at 16 MiB). When a checkpoint fails for this reason, `disk-db-ckpt-failed-p` shows it only for an
-automatic one; `disk-db-checkpoint` returns the error itself. After a crash, a kill or a power failure in the middle
-of a WAL write, so with an incomplete end of the WAL, such a database doesn't open again: `range: checkpoint encode
-failed: String length limit exceeded (limit 67108864 bytes)`. With a complete WAL it still opens. This also concerns
-the single-node server, the nodes of `ALNR` and Raft, and `WalDb`.
+`db.storage` writes a checkpoint in pieces. `WalDb`, the backups of `db.pitr` and the database of AlienMVC
+(`mvc.migrate`) still build it as one string, and a string can't be longer than 67,108,864 bytes. That is the limit for
+the whole checkpoint: headers, table descriptions, the encoded rows of all tables, and the checksum.
 - The limit comes early with small rows, because each row has a fixed part. For a table `(id i64, v text)` that is 32
   bytes. The largest amount of text that still takes a checkpoint:
   - 10 bytes in each row: 15.2 MiB (1.6 million rows)
   - 100 bytes: 48.5 MiB
   - 1,000 bytes: 62.0 MiB
   - 1 MiB: 63 rows
-- Stay far below, and look at the size of the current `ckpt.<E>.adbc`: it is the encoded size. A checkpoint that
-  worked says nothing about the next write. If one has failed and the database is still open, delete rows until a
-  checkpoint works again. That needs room in the WAL: past the limits above a delete is refused too, and only the way
-  below is left.
-- If it doesn't open, or takes no more deletes: stop everything that uses it, and copy the directory with `MANIFEST`,
-  `ckpt.<E>.adbc` and `wal.<E>.adbw`. `(wal/wal-db-recover dir)` on the copy returns a snapshot and changes no file.
-  Write its rows into two or more smaller databases. Don't cut the WAL by hand: a wrong place drops transactions
-  without an error.
-- The snapshot has the state of the checkpoint and every complete transaction up to the incomplete end of the WAL. It
-  can't tell which of them were acknowledged. A transaction whose sync failed (`uncertain-write`) can be in it. The
+- **`WalDb` and AlienMVC**: past the limit no checkpoint works any more. After a crash, a kill or a power failure in the
+  middle of a WAL write, so with an incomplete end of the WAL, the database doesn't open again: `range: checkpoint encode
+  failed: String length limit exceeded (limit 67108864 bytes)`. With a complete WAL it still opens.
+  - The files have the format of `db.storage`. Stop everything that uses the database, copy its directory, and open it
+    once with `disk-db-open-mode` of `db.storage` and `DurableTier2Sync`. That drops the incomplete end and starts a new
+    epoch, and then the database opens again as before, if its checkpoint is not above 256 MiB. The limit stays for later checkpoints of `WalDb` and AlienMVC.
+  - `disk-db-checkpoint` works on such a directory too, but then stay with `db.storage`: `WalDb` and AlienMVC read a
+    checkpoint of up to 256 MiB and can't open the directory with a larger one.
+  - Don't cut the WAL by hand: a wrong place drops transactions without an error.
+- **`db.pitr`**: `pitr-backup-online` raises `String length limit exceeded (limit 67108864 bytes)` for a database past the
+  limit instead of returning an error, so such a database can't be backed up this way, and `pitr-restore-to-dir` can't write one.
+- An opened database has the state of the checkpoint and every complete transaction up to the incomplete end of the WAL.
+  It can't tell which of them were acknowledged. A transaction whose sync failed (`uncertain-write`) can be in it. The
   last acknowledged one can be missing if its final bytes are zero, because that looks like a crash in the middle of
   the write. With `DurableWalBuffered`, acknowledged writes can be missing after a crash of the system or a power
   failure, and with `WalSyncBuffered` also after the process alone was killed.
-- This works with a whole WAL and with an incomplete end, not after damage of another kind (`corrupt-wal`).
+- None of this helps after damage of another kind (`corrupt-wal`).
+
+### Known problem: a failed sync and a new open (`db.storage`)
+
+After a failed `fdatasync` or `fsync`, Linux can take pages for written that never reached the disk. When the sync of a
+commit fails, or that of the directory after `MANIFEST` was renamed, the handle is fenced, but the next
+`disk-db-open-mode` reads these pages from memory and believes them, and later syncs skip them. Commits acknowledged
+after that can be lost in a power failure, or the database doesn't open any more. The same holds for a database that was
+last written with `DurableWalBuffered` and is then opened with `DurableTier2Sync`: its files were never synced. This was
+shown in a model of the disk, not on a failing device.
+- A sync that fails in a checkpoint before `MANIFEST` is renamed does no harm: the new files are dropped, and the handle
+  stays usable.
+- An open with an incomplete end of the WAL is not affected, because it writes and syncs all files anew.
+- After an error that fenced the handle, and at the change to `DurableTier2Sync`, call `disk-db-checkpoint` directly after the
+  open and before the first commit. It writes and syncs all files anew. Only when it returns a handle for which
+  `diskdb-fenced-p` is false, commits are safe. If it fails, don't commit; free space or mend the cause, and open again.
 
 ### Known problem: archiving after a restore (`db.pitr`)
 
@@ -430,7 +451,7 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
 
 ### 3-Tier `WalWriter` Durability (`db.wal`)
 
-`WalDb` has the limit of checkpoints too ([known problem](#known-problem-checkpoints-above-64-mib-dbstorage)). `wal-writer-open` takes one `WalSyncMode`, so every handle states exactly what a commit acknowledgement means:
+`WalDb` can't take a checkpoint above 64 MiB ([known problem](#known-problem-checkpoints-above-64-mib-waldb-dbpitr-alienmvc)). `wal-writer-open` takes one `WalSyncMode`, so every handle states exactly what a commit acknowledgement means:
 - **`WalSyncUnbuffered`**: one positional `pwrite` per commit. Survives `SIGKILL` (the bytes are in the OS page cache); comparable to LevelDB 1.23 `sync=false`.
 - **`WalSyncBuffered`** (opt-in): a 32 KiB userspace buffer flushed when full, on a `sync=true` override, and on `wal-writer-flush`, checkpoint and close. Up to 32 KiB of acknowledged commits can be lost on `SIGKILL`.
 - **`WalSyncAlways`**: `pwrite` + `fdatasync` per commit, power-loss durable; comparable to LevelDB 1.23 `sync=true`.

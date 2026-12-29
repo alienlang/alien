@@ -231,8 +231,8 @@ System table IDs `1..9` are reserved (`1` `_mvc_migrations`, `2` `_mvc_seq`, `3`
 
 ### Known problem: more than 64 MiB of rows (`mvc.migrate`)
 
-`mvc.migrate` has the same limit for checkpoints as
-[`db.storage`](db.md#known-problem-checkpoints-above-64-mib-dbstorage), with worse results. It concerns every app with a `db-dir`, in both durable modes, once all tables
+`mvc.migrate` still builds a checkpoint as one string of [at most 64
+MiB](db.md#known-problem-checkpoints-above-64-mib-waldb-dbpitr-alienmvc). `db.storage` doesn't any more. It concerns every app with a `db-dir`, in both durable modes, once all tables
 together, with the system tables, take more than 67,108,864 encoded bytes. No error is reported. Commits are still
 acknowledged, but no checkpoint is written any more, so the WAL grows without a limit. Then:
 - Every commit tries the whole checkpoint again. In a test with rows of 200 bytes, a commit of one row went from 4 ms to
@@ -728,7 +728,7 @@ The emitted file flattens `Post`, `PostChangeset`, `TouchBeforeOutcome`, `FieldE
 
 - **Pure-Alien Offline-First Desktop Host ([`lib/mvc/shell_mods/desktop.aln`](../lib/mvc/shell_mods/desktop.aln) + [`lib/mvc/shell_mods/display.aln`](../lib/mvc/shell_mods/display.aln))**:
   - Runs over **one authoritative `DiskDb` root** (`disk-db-open-mode` 4-arg + empty-dir-only `disk-db-create` + atomic `disk-db-exec-txn-checked` with reserved sync metadata table `65500`).
-  - Lays out `defui-view` trees via `AM_PROFILE_UI_V1`, validates via `browser.paint/compositor-validate-display-list` (`HIT-ACTION` bounds-checked everywhere), caches full-frame RGBA/PNG pixels via built-in SHA-256 `mvc-display-frame-fingerprint` (unconditionally refreshing hit bindings), and closes with checkpoint + fence + FD checks. The checkpoint fails above 64 MiB ([known problem](db.md#known-problem-checkpoints-above-64-mib-dbstorage)).
+  - Lays out `defui-view` trees via `AM_PROFILE_UI_V1`, validates via `browser.paint/compositor-validate-display-list` (`HIT-ACTION` bounds-checked everywhere), caches full-frame RGBA/PNG pixels via built-in SHA-256 `mvc-display-frame-fingerprint` (unconditionally refreshing hit bindings), and closes with checkpoint + fence + FD checks. The checkpoint fails above 64 MiB ([known problem](db.md#known-problem-checkpoints-above-64-mib-waldb-dbpitr-alienmvc)).
 - **Pure-Alien `AMBP v1` Desktop Host ([`lib/touch/host_mods/desktop_host.aln`](../lib/touch/host_mods/desktop_host.aln))**:
   - Zero-dependency pure Alien (`--caps none --strict-types`) host driving [`lib/touch/runtime_mods/app.aln`](../lib/touch/runtime_mods/app.aln) (`AM_PROFILE_UI_V1`) with the full 4-phase commit/recovery protocol (shadow validation, pre-reserved `AMEF` FIFO, pre-swap input quarantine gate, bounded recovery resets).
   - Includes a headless RGBA/PPM rasterizer fixture verified by [`tests/touch/unit/test_desktop_host.aln`](../tests/touch/unit/test_desktop_host.aln).
