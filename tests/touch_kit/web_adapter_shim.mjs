@@ -79,7 +79,7 @@ async function showcase(dir) {
   const { exports: core } = (await WebAssembly.instantiate(fs.readFileSync(path.join(dir, "alien_touch_core.wasm")), { app })).instance;
   const mkG = (m, v) => new WebAssembly.Global({ value: "i32", mutable: m }, v);
   appEx = (await WebAssembly.instantiate(fs.readFileSync(path.join(dir, "showcase.aot.wasm")), { env: { ...core, rodata_base: mkG(false, core.am_wasm_rodata_base()), aot_sp: mkG(true, core.am_wasm_argstack_base()) } })).instance.exports;
-  const initRc = core.am_wasm_init(2, 37, 2), outPtr = core.am_wasm_out_ptr() >>> 0, regRc = core.am_wasm_register_aot();
+  const initRc = core.am_wasm_init(2,37,2,.25), outPtr=core.am_wasm_out_ptr()>>>0, regRc = core.am_wasm_register_aot();
   const measurer = new TextMeasurer({ segmenter: null, ctx: { font: "14px sans-serif", measureText(s) { const m = /(\d+(?:\.\d+)?)px/.exec(this.font); return { width: String(s).length * (m ? parseFloat(m[1]) : 14) * 0.56 }; } } });
   let committed = { nodes: new Map(), root: 0, stack: [] }, ledger = amGest.EMPTY_LEDGER, epoch = 0, frame = 0;
   const out = () => { const v = new DataView(core.memory.buffer, outPtr, 32); return { flags: v.getUint32(4, true), token: v.getBigUint64(8, true), ptr: v.getUint32(16, true), len: v.getUint32(20, true) }; };

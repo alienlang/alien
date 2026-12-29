@@ -913,41 +913,133 @@
       (t j))))
 
 ;; Keep local and alias identifiers in export lists; ignore comments, keywords and quoted module paths.
-(def- js-export-list ((s0 str) (i i64) (n i64) (raw (map str bool)) (cnt i64)) -> (vec any)
+;; Stop on ';' or statement-starting JS keywords (unless immediately after 'as') so unclosed lists cannot poison the index.
+(def- js-export-list ((s0 str) (i i64) (n i64) (after-as? bool) (raw (map str bool)) (cnt i64)) -> (vec any)
   (let ((j (skip-js-layout s0 i n)))
     (cond
       ((fx>= j n) (vec j raw cnt))
       ((fx= (byte s0 j) 125) (vec (fx+ j 1) raw cnt))
+      ((fx= (byte s0 j) 59) (vec j raw cnt))
       ((or (fx= (byte s0 j) 34) (fx= (byte s0 j) 39))
        (let* ((e (skip-quoted s0 (fx+ j 1) n (byte s0 j)))
               (nm (if (and (fx<= e n) (fx> e (fx+ j 1))) (sub s0 (fx+ j 1) (fx- e 1)) ""))
               (r (add-raw-sym nm raw cnt)))
-         (js-export-list s0 e n (car r) (cdr r))))
+         (js-export-list s0 e n nil (car r) (cdr r))))
       ((id-start? (byte s0 j))
-       (let* ((p (read-c-id s0 j n j)) (nm (car p))
-              (r (if (member-str? nm (list "as" "type" "default")) (cons raw cnt) (add-raw-sym nm raw cnt))))
-         (js-export-list s0 (cdr p) n (car r) (cdr r))))
-      (t (js-export-list s0 (fx+ j 1) n raw cnt)))))
+       (let* ((p (read-c-id s0 j n j)) (nm (car p)))
+         (cond
+           ((and (not after-as?) (member-str? nm (list "const" "let" "var" "function" "export" "return")))
+            (vec j raw cnt))
+           (after-as?
+            (let ((r (if (member-str? nm (list "as" "type" "default" "const" "let" "var" "function" "export" "return"))
+                       (cons raw cnt) (add-raw-sym nm raw cnt))))
+              (js-export-list s0 (cdr p) n nil (car r) (cdr r))))
+           ((equal nm "as") (js-export-list s0 (cdr p) n t raw cnt))
+           (t
+            (let ((r (if (member-str? nm (list "type" "default")) (cons raw cnt) (add-raw-sym nm raw cnt))))
+              (js-export-list s0 (cdr p) n nil (car r) (cdr r)))))))
+      (t (js-export-list s0 (fx+ j 1) n (if (fx= (byte s0 j) 44) nil after-as?) raw cnt)))))
+
+;; Advance past a JS regex literal starting just after opening '/'; stop at newline or EOF.
+(def- skip-js-regex ((s0 str) (i i64) (n i64) (in-class bool)) -> i64
+  (if (fx>= i n) n
+    (let ((b (byte s0 i)))
+      (cond
+        ((or (fx= b 10) (fx= b 13)) i)
+        ((fx= b 92) (if (and (fx< (fx+ i 1) n) (not (or (fx= (byte s0 (fx+ i 1)) 10) (fx= (byte s0 (fx+ i 1)) 13))))
+                      (skip-js-regex s0 (fx+ i 2) n in-class)
+                      (fx+ i 1)))
+        (in-class (skip-js-regex s0 (fx+ i 1) n (not (fx= b 93))))
+        ((fx= b 91) (skip-js-regex s0 (fx+ i 1) n t))
+        ((fx= b 47) (fx+ i 1))
+        (t (skip-js-regex s0 (fx+ i 1) n nil))))))
+
+;; Keywords after which a '/' starts a regex literal rather than division.
+(def- js-regex-prefix-kw? ((tok str)) -> bool
+  (member-str? tok (list "return" "throw" "case" "typeof" "void" "delete" "in" "instanceof"
+                         "of" "new" "yield" "await" "else" "do")))
+
+;; True iff byte b leaves the JS scanner in a position where '/' starts a regex literal.
+;; Closing brace '}' is excluded so object-literal division ({x:1}/b) is never read as a regex.
+(def- js-regex-start-char? ((b i64)) -> bool
+  (or (fx= b 40) (fx= b 91) (fx= b 123) (fx= b 44) (fx= b 59)
+      (fx= b 58) (fx= b 63) (fx= b 61) (fx= b 33) (fx= b 38) (fx= b 124)
+      (fx= b 94) (fx= b 126) (fx= b 43) (fx= b 45) (fx= b 42) (fx= b 37)
+      (fx= b 60) (fx= b 62) (fx= b 47)))
+
+;; True iff s0 at i starts postfix/prefix '++' or '--' so a following '/' is division.
+(def- js-inc-dec? ((s0 str) (i i64) (n i64) (b i64)) -> bool
+  (and (fx< (fx+ i 1) n)
+       (or (and (fx= b 43) (fx= (byte s0 (fx+ i 1)) 43))
+           (and (fx= b 45) (fx= (byte s0 (fx+ i 1)) 45)))))
+
+;; Advance past a JS template literal starting just after opening backtick.
+;; depths tracks nesting: 0 means template text, d > 0 means brace depth inside ${...}.
+(def- skip-js-template-loop ((s0 str) (i i64) (n i64) (depths (list i64))
+                             (can-regex? bool) (after-dot? bool)) -> i64
+  (if (or (fx>= i n) (null depths)) (if (fx>= i n) n i)
+    (let ((d (car depths)) (rest (cdr depths)))
+      (if (fx= d 0)
+        (let ((b (byte s0 i)))
+          (cond
+            ((fx= b 92) (skip-js-template-loop s0 (fx+ i 2) n depths nil nil))
+            ((fx= b 96)
+             (if (null rest) (fx+ i 1)
+               (skip-js-template-loop s0 (fx+ i 1) n rest nil nil)))
+            ((and (fx= b 36) (fx< (fx+ i 1) n) (fx= (byte s0 (fx+ i 1)) 123))
+             (skip-js-template-loop s0 (fx+ i 2) n (cons 1 depths) t nil))
+            (t (skip-js-template-loop s0 (fx+ i 1) n depths nil nil))))
+        (let ((j (skip-js-layout s0 i n)))
+          (if (fx>= j n) n
+            (let ((b (byte s0 j)))
+              (cond
+                ((js-inc-dec? s0 j n b) (skip-js-template-loop s0 (fx+ j 2) n depths nil nil))
+                ((and can-regex? (fx= b 47))
+                 (skip-js-template-loop s0 (skip-js-regex s0 (fx+ j 1) n nil) n depths nil nil))
+                ((or (fx= b 34) (fx= b 39))
+                 (skip-js-template-loop s0 (skip-quoted s0 (fx+ j 1) n b) n depths nil nil))
+                ((fx= b 96) (skip-js-template-loop s0 (fx+ j 1) n (cons 0 depths) nil nil))
+                ((fx= b 123) (skip-js-template-loop s0 (fx+ j 1) n (cons (fx+ d 1) rest) t nil))
+                ((fx= b 125)
+                 (if (fx= d 1)
+                   (skip-js-template-loop s0 (fx+ j 1) n rest nil nil)
+                   (skip-js-template-loop s0 (fx+ j 1) n (cons (fx- d 1) rest) nil nil)))
+                ((fx= b 46) (skip-js-template-loop s0 (fx+ j 1) n depths nil t))
+                ((c-id-char? b)
+                 (let* ((p (read-c-id s0 j n j))
+                        (cr (and (not after-dot?) (js-regex-prefix-kw? (car p)))))
+                   (skip-js-template-loop s0 (cdr p) n depths cr nil)))
+                (t (skip-js-template-loop s0 (fx+ j 1) n depths (js-regex-start-char? b) nil))))))))))
+
+;; Advance past a JS template literal starting just after opening backtick.
+(def- skip-js-template ((s0 str) (i i64) (n i64)) -> i64
+  (skip-js-template-loop s0 i n (list 0) nil nil))
 
 ;; Words that can follow 'export default' or a declaration keyword without naming anything.
 (def- js-reserved? ((w str)) -> bool
   (member-str? w (list "" "null" "true" "false" "new" "extends" "implements" "typeof" "void" "await" "this" "enum")))
 
 ;; Skip an initializer or type up to a ',', ';' or closing bracket at depth 0, or the next declaration without a ';'.
-(def- skip-js-expr ((s0 str) (i i64) (n i64) (depth i64)) -> i64
+;; Tracks regex/division and dot context and recurses into nested template literals.
+(def- skip-js-expr ((s0 str) (i i64) (n i64) (depth i64) (can-regex? bool) (after-dot? bool)) -> i64
   (let ((j (skip-js-layout s0 i n)))
     (if (fx>= j n) n
       (let ((b (byte s0 j)))
         (cond
-          ((or (fx= b 34) (fx= b 39) (fx= b 96)) (skip-js-expr s0 (skip-quoted s0 (fx+ j 1) n b) n depth))
-          ((or (fx= b 40) (fx= b 91) (fx= b 123)) (skip-js-expr s0 (fx+ j 1) n (fx+ depth 1)))
-          ((or (fx= b 41) (fx= b 93) (fx= b 125)) (if (fx= depth 0) j (skip-js-expr s0 (fx+ j 1) n (fx- depth 1))))
+          ((js-inc-dec? s0 j n b) (skip-js-expr s0 (fx+ j 2) n depth nil nil))
+          ((and can-regex? (fx= b 47)) (skip-js-expr s0 (skip-js-regex s0 (fx+ j 1) n nil) n depth nil nil))
+          ((or (fx= b 34) (fx= b 39)) (skip-js-expr s0 (skip-quoted s0 (fx+ j 1) n b) n depth nil nil))
+          ((fx= b 96) (skip-js-expr s0 (skip-js-template s0 (fx+ j 1) n) n depth nil nil))
+          ((or (fx= b 40) (fx= b 91) (fx= b 123)) (skip-js-expr s0 (fx+ j 1) n (fx+ depth 1) t nil))
+          ((or (fx= b 41) (fx= b 93) (fx= b 125))
+           (if (fx= depth 0) j (skip-js-expr s0 (fx+ j 1) n (fx- depth 1) nil nil)))
           ((and (fx= depth 0) (or (fx= b 44) (fx= b 59))) j)
+          ((fx= b 46) (skip-js-expr s0 (fx+ j 1) n depth nil t))
           ((c-id-char? b)
            (let ((p (read-c-id s0 j n j)))
-             (if (and (fx= depth 0) (member-str? (car p) (list "export" "const" "let" "var"))) j
-               (skip-js-expr s0 (cdr p) n depth))))
-          (t (skip-js-expr s0 (fx+ j 1) n depth)))))))
+             (if (and (fx= depth 0) (not after-dot?) (member-str? (car p) (list "export" "const" "let" "var"))) j
+               (skip-js-expr s0 (cdr p) n depth (and (not after-dot?) (js-regex-prefix-kw? (car p))) nil))))
+          (t (skip-js-expr s0 (fx+ j 1) n depth (js-regex-start-char? b) nil)))))))
 
 ;; Add every name bound by a declarator list or destructuring pattern. A property key before ':' in a pattern is not
 ;; bound, and default values are skipped. depth counts the open patterns; the list ends at ';' or the next declaration.
@@ -958,7 +1050,7 @@
       ((or (fx= b 125) (fx= b 93))
        (if (fx= depth 0) (vec j raw cnt) (js-bindings s0 (fx+ j 1) n (fx- depth 1) raw cnt)))
       ((or (fx= b 44) (fx= b 46)) (js-bindings s0 (fx+ j 1) n depth raw cnt))
-      ((or (fx= b 61) (and (fx= b 58) (fx= depth 0))) (js-bindings s0 (skip-js-expr s0 (fx+ j 1) n 0) n depth raw cnt))
+      ((or (fx= b 61) (and (fx= b 58) (fx= depth 0))) (js-bindings s0 (skip-js-expr s0 (fx+ j 1) n 0 t nil) n depth raw cnt))
       ((id-start? b)
        (let* ((p (read-c-id s0 j n j)) (k (skip-js-layout s0 (cdr p) n)) (c (if (fx< k n) (byte s0 k) 59)))
          (cond
@@ -975,7 +1067,7 @@
   (let ((j (skip-js-layout s0 i n)))
     (cond
       ((fx>= j n) (vec j raw cnt))
-      ((fx= (byte s0 j) 123) (if default? (vec j raw cnt) (js-export-list s0 (fx+ j 1) n raw cnt)))
+      ((fx= (byte s0 j) 123) (if default? (vec j raw cnt) (js-export-list s0 (fx+ j 1) n nil raw cnt)))
       ((fx= (byte s0 j) 42)
        (let* ((k (skip-js-layout s0 (fx+ j 1) n)) (p (read-c-id s0 k n k)))
          (if (equal (car p) "as")
@@ -989,7 +1081,7 @@
            ((equal kw "type")
             (let ((k (skip-js-layout s0 (cdr p) n)))
               (if (and (fx< k n) (fx= (byte s0 k) 123))
-                (js-export-list s0 (fx+ k 1) n raw cnt)
+                (js-export-list s0 (fx+ k 1) n nil raw cnt)
                 (let* ((q (read-c-id s0 k n k)) (r (add-raw-sym (car q) raw cnt)))
                   (vec (cdr q) (car r) (cdr r))))))
            ((member-str? kw (list "default" "async" "declare" "abstract"))
@@ -1008,27 +1100,42 @@
               (vec (cdr p) (car r) (cdr r))))
            (t (vec (cdr p) raw cnt))))))))
 
-;; Extract exported JS/MJS/TS names without treating comments or string literals as declarations.
-(def- extract-js-syms ((s0 str) (i i64) (n i64) (raw (map str bool)) (cnt i64)) -> (pair (map str bool) i64)
+;; Extract exported JS/MJS/TS names while skipping comments, strings, templates, and regex literals.
+(def- extract-js-syms-loop ((s0 str) (i i64) (n i64) (can-regex? bool) (after-dot? bool)
+                            (raw (map str bool)) (cnt i64))
+    -> (pair (map str bool) i64)
   (if (fx>= i n)
     (cons raw cnt)
     (let ((b (byte s0 i)))
       (cond
+        ((ascii-ws? b) (extract-js-syms-loop s0 (fx+ i 1) n can-regex? after-dot? raw cnt))
         ((and (fx< (fx+ i 1) n) (fx= b 47) (fx= (byte s0 (fx+ i 1)) 47))
-         (extract-js-syms s0 (skip-line-comment s0 (fx+ i 2) n) n raw cnt))
+         (extract-js-syms-loop s0 (skip-line-comment s0 (fx+ i 2) n) n can-regex? after-dot? raw cnt))
         ((and (fx< (fx+ i 1) n) (fx= b 47) (fx= (byte s0 (fx+ i 1)) 42))
-         (extract-js-syms s0 (skip-block-comment s0 (fx+ i 2) n) n raw cnt))
-        ((or (fx= b 34) (fx= b 39) (fx= b 96))
-         (extract-js-syms s0 (skip-quoted s0 (fx+ i 1) n b) n raw cnt))
+         (extract-js-syms-loop s0 (skip-block-comment s0 (fx+ i 2) n) n can-regex? after-dot? raw cnt))
+        ((js-inc-dec? s0 i n b)
+         (extract-js-syms-loop s0 (fx+ i 2) n nil nil raw cnt))
+        ((and can-regex? (fx= b 47))
+         (extract-js-syms-loop s0 (skip-js-regex s0 (fx+ i 1) n nil) n nil nil raw cnt))
+        ((or (fx= b 34) (fx= b 39))
+         (extract-js-syms-loop s0 (skip-quoted s0 (fx+ i 1) n b) n nil nil raw cnt))
+        ((fx= b 96)
+         (extract-js-syms-loop s0 (skip-js-template s0 (fx+ i 1) n) n nil nil raw cnt))
+        ((fx= b 46)
+         (extract-js-syms-loop s0 (fx+ i 1) n nil t raw cnt))
         ((c-id-char? b)
          (let* ((p0 (read-c-id s0 i n i))
                 (tok (car p0))
                 (ni (cdr p0)))
-           (if (equal tok "export")
+           (if (and (not after-dot?) (equal tok "export"))
              (let ((r (js-export s0 ni n nil raw cnt)))
-               (extract-js-syms s0 (if (fx> (at r 0) ni) (at r 0) ni) n (at r 1) (at r 2)))
-             (extract-js-syms s0 ni n raw cnt))))
-        (t (extract-js-syms s0 (fx+ i 1) n raw cnt))))))
+               (extract-js-syms-loop s0 (if (fx> (at r 0) ni) (at r 0) ni) n nil nil (at r 1) (at r 2)))
+             (extract-js-syms-loop s0 ni n (and (not after-dot?) (js-regex-prefix-kw? tok)) nil raw cnt))))
+        (t (extract-js-syms-loop s0 (fx+ i 1) n (js-regex-start-char? b) nil raw cnt))))))
+
+;; Extract exported JS/MJS/TS names without treating comments, strings, templates, or regex literals as declarations.
+(def- extract-js-syms ((s0 str) (i i64) (n i64) (raw (map str bool)) (cnt i64)) -> (pair (map str bool) i64)
+  (extract-js-syms-loop s0 i n t nil raw cnt))
 
 ;; Scan forward to the next ';' or end, extracting ALL_CAPS constants assigned with '=' at top-level commas.
 (def- extract-java-consts ((s0 str) (i i64) (n i64) (depth i64) (raw (map str bool)) (cnt i64))
@@ -1412,6 +1519,10 @@
                                    (chk (fx= (at head 0) 0) "cannot resolve Kit HEAD"))))
     (index-kit-refs refs2 (map) seed)))
 
+;; Deduplicate lowercased Alien export names so the floor counts unique exports across snapshots.
+(def- unique-exports-map ((exps (list str)) (m (map str bool))) -> (map str bool)
+  (if (null exps) m (unique-exports-map (cdr exps) (put m (string-downcase (car exps)) t))))
+
 ;; Build and self-check the union TouchKit index against base-sha.
 (def- build-and-verify-tk-index ((base-sha str)) -> (vec any) (!io !fs !fs-ro !exec !try)
   (let* ((r-find (sh/exec-cmd (list "find" "lib/touch_kit" "ext/touch_kit" "-type" "f" "-print0") ""))
@@ -1439,15 +1550,17 @@
          (acnt (len act-aln))
          (ecnt (len act-ext))
          (tot-act (fx+ acnt ecnt))
+         (uniq-exps (unique-exports-map exps (map)))
+         (exp-cnt (len uniq-exps))
          (f-cov (verify-all-exports-covered exps act-aln exc-map 0))
          (f-min (fx+ (chk (fx>= tot-act 500)
                           (cat "self-check failed: expected >=500 TouchKit symbols, got " (str tot-act)))
-                     (fx+ (chk (fx>= (length exps) 500)
-                               (cat "self-check failed: expected >=500 Alien exports, got " (str (length exps))))
+                     (fx+ (chk (fx>= exp-cnt 500)
+                               (cat "self-check failed: expected >=500 unique Alien exports, got " (str exp-cnt)))
                           (chk (and (fx>= lcnt 1000) (fx>= (len wins) 1000))
                                (cat "self-check failed: expected >=1000 distinctive lines and windows, got " (str lcnt) "/" (str (len wins)))))))
          (_ (print (cat "TouchKit index: active_syms=" (str tot-act) " aln_syms=" (str acnt)
-                        " raw_aln=" (str acnt-raw) " exports=" (str (length exps))
+                        " raw_aln=" (str acnt-raw) " exports=" (str exp-cnt) " raw_exports=" (str (length exps))
                         " ext_syms=" (str ecnt) " raw_ext=" (str ecnt-raw)
                         " exceptions=" (str (fx+ (length excs) (length ext-excs)))
                         " distinctive_lines=" (str lcnt) " windows=" (str (len wins))
@@ -1696,8 +1809,8 @@
            (pf (scan-payload-for-tk-leak (cat "changed protected path " p) p "" idx))
            (old (get-or renames p ""))
            (ps (if (equal old "") (list p) (list old p)))
-           (r-diff (sh/exec-cmd (append (list "git" "diff" "--unified=0" "--no-ext-diff" "--no-textconv"
-                                             "--no-color" "-M" base-sha "--") ps) ""))
+           (r-diff (sh/exec-cmd (append (list "git" "-c" "diff.interHunkContext=0" "diff" "--unified=0"
+                                             "--no-ext-diff" "--no-textconv" "--no-color" "-M" base-sha "--") ps) ""))
            (f-rc (chk (fx= (at r-diff 0) 0) (cat "git diff failed for " p ": " (at r-diff 2))))
            (raw-diff (at r-diff 1))
            (f-nul (chk (fx< (bytes-find-byte raw-diff 0 0) 0)
@@ -1914,19 +2027,23 @@
 
 ;; Run fixture Git commands with local identities; never inherit a caller's Git directory/index or hook settings.
 (def- fixture-git ((dir str) (args (list str))) -> (vec any) !exec
-  (sh/exec-in-dir dir (fixture-env)
+  (sh/exec-in-dir dir (fixture-env dir)
     (append (list "git" "-c" "user.name=Test Author" "-c" "user.email=test@example.org") args) ""))
 
-;; Keep synthetic Git state independent of outer hooks, object replacement, user config and ambient indexes.
-(def- fixture-env () -> (list (pair str (? str)))
-  (list (cons "GIT_DIR" nil) (cons "GIT_WORK_TREE" nil) (cons "GIT_INDEX_FILE" nil)
-        (cons "GIT_COMMON_DIR" nil) (cons "GIT_CONFIG_PARAMETERS" nil) (cons "GIT_CONFIG_COUNT" nil)
-        (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_NOSYSTEM" "1")))
+;; Keep synthetic Git state independent of outer hooks, object replacement, user config, ambient indexes and parent repos.
+(def- fixture-env ((dir str)) -> (list (pair str (? str))) !exec
+  (let* ((abs (or (sh/realpath dir) dir))
+         (ceil (sh/dirname abs)))
+    (list (cons "GIT_DIR" nil) (cons "GIT_WORK_TREE" nil) (cons "GIT_INDEX_FILE" nil)
+          (cons "GIT_COMMON_DIR" nil) (cons "GIT_OBJECT_DIRECTORY" nil)
+          (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil) (cons "GIT_CEILING_DIRECTORIES" ceil)
+          (cons "GIT_CONFIG_PARAMETERS" nil) (cons "GIT_CONFIG_COUNT" nil)
+          (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_NOSYSTEM" "1"))))
 
 ;; Check child status AND diagnostic, so an unrelated setup/index failure never counts as rejecting a leak.
 (def- expect-fixture ((dir str) (base str) (label str) (symbol str)) -> i64 (!io !fs-ro !exec)
   (let* ((exe (sh/realpath (car (sys-argv))))
-         (r (sh/exec-in-dir dir (fixture-env) (list exe "--fixture-probe" "--base" base) ""))
+         (r (sh/exec-in-dir dir (fixture-env dir) (list exe "--fixture-probe" "--base" base) ""))
          (ok (if (equal symbol "") (fx= (at r 0) 0)
                (and (fx> (at r 0) 0) (s/contains (at r 2) symbol)))))
     (progn
@@ -1955,16 +2072,45 @@
                    "export default function* gen() {}\n"
                    "export default localValue; export type Alias = string;\n"
                    "// export { decoy };\nconst s = 'export { fake }'; export default () => 1;\n"
-                   "export default { objectKey: 1 }; export default null; export { q as 'quotedAlias' };"))
+                   "export default { objectKey: 1 }; export default null; export { q as 'quotedAlias' };\n"
+                   "const rq1 = raw.replace(/\"/g, \"\");\nexport function afterQuoteRegex() {}\n"
+                   "const rq2 = raw.replace(/[\"'/]/g, '');\nexport const afterClassRegex = 1;\n"
+                   "const dv = a / b; const dq = \"x\";\nexport function afterDiv() {}\n"
+                   "export { okUnclosed,\nconst kwConst = 1;\nlet kwLet = 2;\nvar kwVar = 3;\n"
+                   "function kwFn() {}\nreturn kwRet;\nexport function afterUnclosed() {}\n"
+                   "export { default, const, let, var, function, export, return };\n"
+                   "export { xr as return, yl as let, zf as function, ya as Name, kept };\n"
+                   "const rowsHtml = (xs) => `<ul>${xs.map((x) => `<li>${x}</li>`).join(\"\")}</ul>`;\n"
+                   "export function rowSettle() {}\n"
+                   "const tplA = `${b ? `<b>${b}</b>` : \"\"}</div>`;\nexport function afterTplA() {}\n"
+                   "const tplU = `${b ? `${a}/${b}` : a}/x`;\nexport function afterTplU() {}\n"
+                   "const tplR = `${s.replace(/[`}\"']/g, \"\")}`;\nexport function afterTplR() {}\n"
+                   "i++ / b; const s1 = \"x/y\"; export function afterIncr() {}\n"
+                   "i-- / b; const s2 = \"x/y\"; export function afterDecr() {}\n"
+                   "o.in / 2; const s3 = \"x/y\"; export function afterProp() {}\n"
+                   "const d = {x:1}/b; const s4 = \"x/y\"; export function afterBraceDiv() {}\n"
+                   "export default w / 2; const s5 = \"x/y\"; export function afterDefaultDiv() {}\n"
+                   "export const esc = (s) => s.replace(/\"/g, \"&quot;\"); export function afterEsc() {}\n"
+                   "export const tplC = (xs) => `<ul>${xs.map((x) => `<li>${x}</li>`).join(\"\")}</ul>`;\n"
+                   "export function afterTplConst() {}"))
          (r (extract-js-syms src 0 (len src) (map) 0)) (m (car r))
-         (idx (vec (map) m (map) (map) (map) 0)))
-    (+ (chk (all-names-present? (list "a" "b" "x" "y" "z" "Foo" "Bar" "Baz" "ns" "foo" "gen" "localValue" "Alias" "q" "quotedAlias") m)
-            "export aliases/defaults/type/namespace names missing")
-       (chk (all-names-rejected? (list "a" "b" "x" "z" "Foo" "Bar" "ns" "foo" "gen" "localValue" "Alias" "quotedAlias") idx)
+         (idx (vec (map) m (map) (map) (map) 0))
+         (want (list "a" "b" "x" "y" "z" "Foo" "Bar" "Baz" "ns" "foo" "gen" "localValue" "Alias" "q"
+                     "quotedAlias" "afterQuoteRegex" "afterClassRegex" "afterDiv" "okUnclosed" "afterUnclosed"
+                     "xr" "yl" "zf" "ya" "Name" "kept" "rowSettle" "afterTplA" "afterTplU" "afterTplR"
+                     "afterIncr" "afterDecr" "afterProp" "afterBraceDiv" "afterDefaultDiv"
+                     "esc" "afterEsc" "tplC" "afterTplConst")))
+    (+ (chk (all-names-present? want m)
+            "export aliases/defaults/type/namespace/template/division/regex/post-unclosed names missing")
+       (chk (all-names-rejected? want idx)
             "an extracted JS/TS export leaked into core")
        (chk (not (or (map-has m "as") (map-has m "type") (map-has m "default")
                      (map-has m "decoy") (map-has m "fake") (map-has m "mod")
-                     (map-has m "objectKey") (map-has m "null")))
+                     (map-has m "objectKey") (map-has m "null")
+                     (map-has m "const") (map-has m "let") (map-has m "var")
+                     (map-has m "function") (map-has m "export") (map-has m "return")
+                     (map-has m "kwConst") (map-has m "kwLet") (map-has m "kwVar")
+                     (map-has m "kwFn") (map-has m "kwRet")))
             "export extractor indexed a keyword/comment/string"))))
 
 ;; Declarator lists, destructuring, abstract classes and const enums bind every name; keywords, keys and defaults do not.
@@ -2103,6 +2249,9 @@
                      (_ (write-file other "// post-move bookkeeping\n"))
                      (_ (commit-fixture dir "post-move bookkeeping"))
                      (baseline-symbol (expect-fixture dir base "baseline-only Kit symbol after two commits" "historyFixtureStep"))
+                     (_ (write-file core "export function callLegacy() { return historyFixtureStep; }\n"))
+                     (symbol-only (expect-fixture dir base "baseline-only Kit symbol check (distinct from copied lines)"
+                                                  "contains TouchKit symbol 'historyFixtureStep'"))
                      (_ (reset-fixture dir base)) (_ (write-file kit ""))
                      (_ (write-file core (rename-fixture-identifiers fn 0 (map) (strbuf-new 2048))))
                      (_ (commit-fixture dir "move Kit code with all identifiers renamed"))
@@ -2118,7 +2267,7 @@
                      (braces (expect-fixture dir base "export { a as b } leak" "symbol 'b'"))
                      (_ (reset-fixture dir base)) (_ (write-file core "const copied = c;\n"))
                      (types (expect-fixture dir base "multiline commented TS type alias leak" "symbol 'c'")))
-                (+ legal spaces spaces-commit tabs second moved working committed reexport deleted baseline-symbol baseline-window
+                (+ legal spaces spaces-commit tabs second moved working committed reexport deleted baseline-symbol symbol-only baseline-window
                    candidate-symbol candidate-window braces types))))))))
 
 ;; Keep Typed Alien-S leaves, layouts, constants and C aliases covered, including private declarations.
