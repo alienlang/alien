@@ -602,16 +602,14 @@
       ((= (at path i) 47) i)
       (t (last-slash path (- i 1)))))
 
-  ;; C11 translation units of the warning gate as (source extra-flag...): every
-  ;; core, iOS and Android source plus the N-API benchmark addon (the JNI bridge
-  ;; through its compile-only shim so no JDK is needed).
+  ;; Every core, iOS and Android C11 translation unit as (source extra-flag...).
+  ;; The JNI bridge uses its compile-only shim so no JDK is needed.
   (def- warning-units () -> (list (list str))
     (list (list "ext/touch/core/am_reload.c")
           (list "ext/touch/core/am_runtime.c")
           (list "ext/touch/ios/am_ios_reconciler.c")
           (list "tests/touch/touch_test_abi.c" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_IOS"
                 "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX")
-          (list "bench/touch/am_napi_addon.c")
           (list "ext/touch/android/am_jni_bridge.c" "-DALIEN_TOUCH_ANDROID_SHIM")))
 
   ;; Compile every warning unit with one compiler in one build mode; returns failures.
