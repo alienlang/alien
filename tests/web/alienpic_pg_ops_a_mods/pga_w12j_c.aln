@@ -1,0 +1,157 @@
+;;; tests/web/alienpic_pg_ops_a_mods/pga_w12j_c.aln -- Node.js W12J part C (rpcCopy, live host, feed push)
+;;; for tests/web/alienpic_pg_ops_a.aln.
+
+(module alienpic_pg_ops_a_mods.pga_w12j_c
+  (export w12j-js-c)
+
+  (import alienpic_pg_ops_a_mods.pga_js :only (js-block js-fake-dom))
+
+  ;; Node.js W12J part C1: rpcCopy toJSON/views/sparse, live comments/upload, effect 4 clamp, framed apply_tab.
+  (def- w12j-js-c1 () -> str
+    (js-block
+      ;; (d0) & (d0b) rpcCopy own toJSON, views, cycles, BigInt, sparse arrays
+      "const rj = (v) => js(br.rpcCopy(v));"
+      "let tjGets = 0;"
+      "const tjObj = defGet({ a: 1 }, 'toJSON', () => (tjGets++, () => 0));"
+      (throws "br.rpcCopy(tjObj)" "unsafe")
+      (eqs ("tjGets" "1") ("rj({ toJSON: 'x', n: [1] })" "'{\"toJSON\":\"x\",\"n\":[1]}'"))
+      "const cy = { a: 1 }, shv = { n: 1 };"
+      "cy.self = cy;"
+      "const badRpc = [{ toJSON: new Uint8Array(1) }, { toJSON: new DataView(new ArrayBuffer(1)) },"
+      "  { a: [{ toJSON: new Uint8Array(1) }] }, [{ v: new Float32Array(1) }], cy, { x: { toJSON: [cy] } },"
+      "  { b: [1n] }, { toJSON: 2n }];"
+      (for-throws "bad" "badRpc" "br.rpcCopy(bad)" "unsafe")
+      (eq "rj({ a: shv, b: [shv, shv] })" "'{\"a\":{\"n\":1},\"b\":[{\"n\":1},{\"n\":1}]}'")
+      (for-deq "v" "[new Uint8Array(1), new DataView(new ArrayBuffer(1)), 3n, cy, [{ x: 1n }]]"
+               "[rj(ownTj({ a: 1 }, v)), rj(ownTj([1], v, true)), rj(ownTj([1], v))]" "['{\"a\":1}', '[1]', '[1]']")
+      "for (const o of [{}, [], { a: [] }]) assert.equal(rj(ownTj(o, o)), js(o));"
+      "const tjGet = (o) => Object.defineProperty(o, 'toJSON', { get() { tjGets++; return new Uint8Array(1); } });"
+      (deq "[rj(tjGet({ a: 1 })), rj(tjGet([1])), tjGets]" "['{\"a\":1}', '[1]', 3]")
+      (throws "br.rpcCopy(ownTj({ a: 1 }, () => 9))" "unsafe")
+      (eq "rj(ownTj([2], 'x', true))" "'[2]'")
+      "let protoReads = 0, sp = null;"
+      "Object.defineProperty(Array.prototype, 0, { configurable: true, get() { protoReads++; return new Uint8Array(1); } });"
+      "try { sp = br.rpcCopy([, 2]); } finally { delete Array.prototype[0]; }"
+      (deq "[protoReads, Object.hasOwn(sp, 0), js(sp)]" "[0, true, '[null,2]']")
+      ;; (d) & (e) live_comments & live_upload_reply
+      "const malformed = { ok: false, error: 'Malformed comments reply', kids: [] };"
+      (for-deq "bad" "[{ comments: 42 }, { comments: {} }, { comments: 'x' }, {}]"
+               "br.pgCoreCall('live_comments', { body: js(bad) })" "malformed")
+      (eq "br.pgCoreCall('live_comments', { body: '{\"comments\":[]}' }).kids.length" "1")
+      "const up = (status, body) => br.pgCoreCall('live_upload_reply', { status, body });"
+      (deq "up(201, '{\"id\":26,\"tx_id\":40}')"
+           "{ ok: true, text: 'Committed post #26 at AlienDB tx=#40!', ev: [5000000, 26, 40, 'Uploaded #26 (tx=#40)'] }")
+      (for-deq "body" "['nope', '{\"id\":\"26\",\"tx_id\":40}', '[26]']"
+               "up(201, body)" "{ ok: true, text: `Upload reply malformed (201): ${body}` }")
+      (deq "up(413, 'too big')" "{ ok: true, text: 'Upload failed (413): too big' }")
+      ;; (f) real live host effect 4 UTF-8 code-point clamp
+      "const lh = await imp('playground_live_host.mjs'), vmWasm = fs.readFileSync(d + '/alien_touch_vm_dev.wasm');"
+      "const fe = () => ({ style: {}, dataset: {}, appendChild() {}, replaceChildren() {}, setAttribute() {} });"
+      "const mkVm = async () => (await WebAssembly.instantiate(vmWasm, {})).instance;"
+      "const boom = 'a' + '\\u{1F600}'.repeat(40), done = [];"
+      "const host = lh.createLiveAlienPicHost({ vmInstance: await mkVm(), mount: fe(),"
+      "  engine: { request: async () => { throw new Error(boom); }, getMediaUrl: () => null },"
+      "  win: { navigator: {} }, doc: { createElement: fe }, measurer: {} });"
+      "await host.effects[4]('POST /api/posts/3/like', { complete: (c, m) => done.push([c, m]) });"
+      (deq "done" "[[-1, 'a' + '\\u{1F600}'.repeat(29)]]")
+      (ok "Buffer.byteLength(done[0][1]) <= 120 && !done[0][1].includes('\\uFFFD')")
+      "host.destroy();"
+      ;; (g) real playground_app apply_tab framed lockout
+      "const app = await imp('playground_app.mjs'), reqs = [];"
+      (raw (js-fake-dom))
+      "const ctx = { doc, win: {}, $, framed: true, presets: {}, files: { ui: 'U0', aql: 'A0' }, tabRev: { ui: 0, aql: 0 },"
+      "  applyChain: Promise.resolve(), ui: { setStatus: (k, m) => st.push([k, m]), syncBtns() {}, renderTableInto() {} },"
+      "  engine: { request: async (o) => (reqs.push(o.body), { status: 200, body: '{\"ok\":true}', ms: 1, txId: 2 }) },"
+      "  osHost: { vfsWrite: () => { throw new Error('framed VFS write'); } } };"
+      "const tabs = app.createEditorAndTabs(ctx);"
+      "await tabs.applyActiveTab('(def x 1)', 'ui');"
+      (deq "st.at(-1)" "['err', 'Framed read-only preview: code edits and live reloads are disabled inside an iframe.']")
+      (eq "ctx.files.ui" "'U0'")
+      "await tabs.applyActiveTab('(query :from posts)', 'aql');"
+      (eqs ("ctx.files.aql" "'(query :from posts)'") ("st.at(-1)[0]" "'ok'"))
+      (deq "reqs" "['{\"aql\":\"(query :from posts)\"}']")))
+
+  ;; Node.js W12J part C2: real live host feed push allowlist, fallback, denials, and 8 MiB budget.
+  (def- w12j-js-c2 () -> str
+    (js-block
+      ;; (h) & (h2) real live host pushFeedToVm allowlist, fallback, denials, 8 MiB budget
+      "const mkFeedHost = async (withDb) => {"
+      "  let body = '', rank = null, db = 0;"
+      "  const evs = [], wires = [];"
+      "  const opts = { vmInstance: await mkVm(), mount: fe(),"
+      "    engine: { request: async () => ({ status: 200, body, txId: 1 }), getMediaUrl: () => null },"
+      "    onRankFeed: async () => rank, win: { navigator: {} }, doc: { createElement: fe }, measurer: {} };"
+      "  if (withDb) opts.onCheckDbRead = () => (db++, { ok: true });"
+      "  const h = lh.createLiveAlienPicHost(opts);"
+      "  h.registry.view('alienpic.sync_bridge').create('sync', { emitEvent: (...a) => evs.push(a) });"
+      "  await new Promise((r) => setTimeout(r, 0));"
+      "  const run = async (b, rk, rankMode = 'engagement') => {"
+      "    [body, rank, db] = [b, rk, 0];"
+      "    evs.length = 0;"
+      "    wires.length = 0;"
+      "    if (withDb) JSON.stringify = (...a) => wires[wires.push(js(...a)) - 1];"
+      "    try {"
+      "      const r = await h.pushFeedToVm(undefined, { rankMode });"
+      "      return withDb ? [r.status, r.applied, r.body, evs.splice(0), db] : [r.status, r.applied, r.body, evs.splice(0)];"
+      "    } finally { if (withDb) JSON.stringify = js; }"
+      "  };"
+      "  return { h, run, wires };"
+      "};"
+      "const { h: fh, run: push } = await mkFeedHost(false);"
+      "const post = { id: 7, caption: 'hi', world: 'Europa', likes: 1 };"
+      "const good = js({ posts: [post], total: 1, tx_id: 3 }), unranked = await push(good, null), vc = () => ({ ok: true });"
+      (deq "unranked.slice(0, 3)" "[200, true, good]")
+      (ok "unranked[3].length > 0")
+      "const mlp = [{ ...post, caption: 'ML Ranked' }], sc = { 7: 1 };"
+      "const ranked = await push(good, { posts: mlp, scores: sc, validateCommit: vc });"
+      (ok "ranked[0] === 200 && js(ranked[3]).includes('ML Ranked')")
+      (ndeq "ranked" "unranked")
+      "const tj = Object.assign(new Uint8Array(2), { toJSON: () => [1, 2] });"
+      "const hide = { ...mlp[0], blob: new Uint8Array(2), toJSON: () => mlp[0] };"
+      "const scHide = { 7: 1, v: new DataView(new ArrayBuffer(1)), toJSON: () => sc };"
+      "const cyc = [{ ...mlp[0] }];"
+      "cyc[0].self = cyc;"
+      "const h2Rank = (n) => ({ posts: [{ ...post, caption: 'ML Ranked' + 'x'.repeat(n) }], scores: sc, validateCommit: vc });"
+      "const h2Proj = (o) => Buffer.byteLength(js({ posts: o.posts, scores: o.scores, hasVal: true }));"
+      "const h2Big = h2Rank(8388607 - h2Proj(h2Rank(0)));"
+      (eq "h2Proj(h2Big)" "8388607")
+      (push-unr
+        "{ posts: 'nope', scores: {}, extra: new Uint8Array(4), validateCommit: vc }"
+        "{ posts: { 0: post }, blob: new Uint8Array(2) }"
+        "{ posts: new Uint8Array([7]), scores: { 7: 1 } }"
+        "{ posts: [post], scores: new Float32Array([0.5]), validateCommit: vc }"
+        "{ posts: [post], scores: { 7: 1n }, validateCommit: vc }"
+        "{ posts: [{ ...mlp[0], blob: new Uint8Array(2) }], scores: sc, validateCommit: vc }"
+        "{ posts: mlp, scores: { 7: 1, x: { v: new DataView(new ArrayBuffer(1)) } }, validateCommit: vc }"
+        "{ posts: [hide], scores: sc, validateCommit: vc }"
+        "{ posts: mlp, scores: scHide, validateCommit: vc }"
+        "{ posts: cyc, scores: sc, validateCommit: vc }"
+        "h2Big")
+      "for (const blob of [tj, Buffer.from([1, 2])]) {"
+      (push-unr
+        "{ posts: [{ ...mlp[0], blob }], scores: sc, validateCommit: vc }"
+        "{ posts: mlp, scores: { 7: 1, blob }, validateCommit: vc }")
+      "}"
+      (push-den
+        "{ denied: true, error: 'ERR_CAP_DENIED', scores: new Float32Array(1) }"
+        "{ denied: true, error: 'ERR_CAP_DENIED', get posts() { throw new Error('boom'); } }"
+        "{ denied: true, get error() { throw new Error('boom'); }, posts: mlp, scores: sc }"
+        "{ denied: true, error: new Uint8Array(1) }"
+        "Object.assign(() => {}, { denied: 'policy' })"
+        "Object.assign(() => ({}), { denied: 1, error: 'ERR_CAP_DENIED', posts: mlp, scores: sc })")
+      "for (const denied of [1, 'policy']) {"
+      (push-den "{ denied, error: 'ERR_CAP_DENIED', posts: mlp, scores: sc }" "{ denied, posts: mlp }")
+      "}"
+      "const shared = { n: 1 }, shr = await push(good, { posts: mlp, scores: { 7: 1, a: shared, b: shared }, validateCommit: vc });"
+      (ok "shr[0] === 200 && js(shr[3]).includes('ML Ranked')")
+      "for (const bad of ['{\"posts\":{}}', '{}', '{\"posts\":5}', '[1]', 'null', 'not json', ''])"
+      (deq "await push(bad, null)" "[502, false, 'Malformed feed reply', []]")
+      "const h2Mib = await push(good, h2Rank(1 << 20));"
+      (ok "h2Mib[0] === 200 && h2Mib[1] === true && js(h2Mib[3]).includes('ML Ranked')")
+      (deqs
+        ("await push(good, { denied: true, error: 'E'.repeat(9 << 20) })" "[403, false, 'E'.repeat(1024), []]")
+        ("await push(good, { denied: 1, error: '\\u20ac'.repeat(3 << 20), posts: mlp })" "[403, false, '\\u20ac'.repeat(341), []]"))))
+
+  ;; Node.js W12J part C: rpcCopy toJSON/views/sparse, live comments/upload, effect 4 clamp, framed apply_tab, feed push.
+  (def w12j-js-c () -> str (cat (w12j-js-c1) (w12j-js-c2)))
+)

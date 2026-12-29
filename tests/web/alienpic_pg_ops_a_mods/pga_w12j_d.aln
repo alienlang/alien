@@ -1,0 +1,145 @@
+;;; tests/web/alienpic_pg_ops_a_mods/pga_w12j_d.aln -- Node.js W12J part D (rpcCopy DAGs, AlienDW tags, delayed Wasm)
+;;; for tests/web/alienpic_pg_ops_a.aln.
+
+(module alienpic_pg_ops_a_mods.pga_w12j_d
+  (export w12j-js-d)
+
+  (import alienpic_pg_ops_a_mods.pga_js :only (js-block))
+
+  ;; Node.js W12J part D1: rpcCopy DAGs and budget, AlienDW ASCII tags, and per-type projection.
+  (def- w12j-js-d1 () -> str
+    (js-block
+      ;; (i), (i2), (i3) toJSON deletion, nested DAGs, O(V+E) 8 MiB byte budget
+      "const swap = (o, k) => defGet(o, k, () => (delete o.toJSON, 1));"
+      "for (const [o, want] of [[swap([0], 0), '[1]'], [swap({}, 'a'), '{\"a\":1}']]) {"
+      "  o.toJSON = new DataView(new ArrayBuffer(1));"
+      (eq "rj(o)" "want")
+      "}"
+      "let leafReads = 0, dag = defGet({}, 'v', () => ++leafReads);"
+      "for (let i = 0; i < 16; i++) dag = ownTj([dag], dag);"
+      (ok "leafReads <= 32 && js(br.rpcCopy(dag)) === '['.repeat(16) + '{\"v\":1}' + ']'.repeat(16)" "String(leafReads)")
+      "dag[0][0] = dag;"
+      (throws "br.rpcCopy(dag)" "unsafe")
+      "const sdag = { s: 'x'.repeat(16) }, small = { a: sdag, b: [sdag, sdag, null, true, 1.5] };"
+      (eq "rj(small)" "js(small)")
+      "let bReads = 0, bdag = defGet({}, 'v', () => (bReads++, 'abcd')), strCalls = 0;"
+      "for (let i = 0; i < 21; i++) bdag = { l: bdag, r: bdag };"
+      "JSON.stringify = (...a) => (strCalls++, js(...a));"
+      "try { assert.throws(() => br.pgCoreCall('live_comments', { body: bdag }), /exceed 8 MiB/); } finally { JSON.stringify = js; }"
+      (deq "[bReads, strCalls]" "[1, 0]")
+      (eq "br.rpcCopy({ s: 'x'.repeat(7 << 20) }).s.length" "7 << 20")
+      (throws "br.rpcCopy(['x'.repeat((8 << 20) - 1)])" "/exceed 8 MiB/")
+      ;; (j), (k), (k2) ASCII op/field tags & per-type projection on WH and ML
+      "const eu = '\\u20AC'.repeat(64);"
+      "const [ea, ear, ebr] = await capSent(async () => {"
+      "  const a = await stg(wh, 60, 'u', { op: eu, meta: { field: eu }, bytes: one() }), ar = await rel(wh, 61, 'u');"
+      "  await stg(wh, 62, 'v', { op: 'STAGE_TABLE', meta: { field: eu }, bytes: one() });"
+      "  return [a, ar, await rel(wh, 63, 'v')];"
+      "});"
+      (deq "[ea.ok, ear.error, ebr.error]" "[true, 'Unsupported staged op ', 'Invalid catalog field ']")
+      (ok "whReqs().length === 4 && whReqs().every((o) => Buffer.byteLength(o) < 250)" "String(sent)")
+      "await capSent(async () => {"
+      "  await wh(64, 'SUMMARY_FAST', { xid: 'x'.repeat(100000), n: 5, workerGen: 9, aql: huge });"
+      "  await wh(65, 'LOAD_CATALOG', { xid: 'x'.repeat(100000), workerGen: 9, resetEpoch: 9, catalogRev: 9, catalog: { users_dim_b64: 'AAAA' } });"
+      "});"
+      (deq "whReqs().map((o) => Object.keys(JSON.parse(o).msg).join())" "['type', 'type,resetEpoch,catalogRev']")
+      (ok "Buffer.byteLength(whReqs()[0]) < 200" "whReqs()[0]")
+      "const t32 = 'A'.repeat(32), x100 = 'x'.repeat(100000), mlReqs = () => sent.filter((o) => o.includes('mlw_step'));"
+      "const [m32, r32, wx, mx] = await capSent(async () => {"
+      "  const m = await stg(wh, 66, t32, { op: t32, meta: { field: t32 }, bytes: one() }), r = await rel(wh, 67, t32);"
+      "  const w = [], mm = [];"
+      "  for (const type of ['STAGE_TRANSFER', 'IPC_RELEASE', 'IPC_DISCARD'])"
+      "    w.push(await wh(68, type, { xid: x100, op: t32, meta: { field: t32 }, bytes: one() }));"
+      "  for (const xid of [x100, t32]) {"
+      "    mm.push(await stg(ml, 69, xid, { op: x100, bytes: one() }));"
+      "    mm.push(await dis(ml, 70, xid));"
+      "  }"
+      "  return [m, r, w, mm];"
+      "});"
+      "const mlKeys = () => mlReqs().map((o) => Object.keys(JSON.parse(o).msg).join());"
+      (deqs
+        ("[m32.ok, m32.xid, r32.error]" "[true, t32, 'Unsupported staged op ' + t32]")
+        ("wx.map((r) => [r.ok, r.error])" "[[false, 'Missing transfer xid'], [false, 'Unknown staged transfer '], [true, undefined]]")
+        ("mx.map((r) => [r.ok, r.xid])" "[[false, undefined], [true, ''], [true, t32], [true, t32]]")
+        ("mlKeys()" "['type,xid,op', 'type,xid', 'type,xid,op', 'type,xid']"))
+      (ok "whReqs().length === 5 && mlReqs().length === 4" "String(sent).slice(0, 400)")
+      (ok "[...whReqs(), ...mlReqs()].every((o) => Buffer.byteLength(o) < 250)" "String(sent).slice(0, 2000)")
+      "await capSent(() => ml(71, 'GET_PACK', { op: x100 }));"
+      "const gpm = mlReqs().map((o) => [o.includes('xxx'), JSON.parse(o).msg]);"
+      (ok "gpm.length > 0 && gpm.every(([l, m]) => !l && !('op' in m) && Buffer.byteLength(js(m)) < 200)" "js(gpm).slice(0, 400)")
+      (deq "mlKeys()" "gpm.map(() => 'type')")
+      "let opReads = 0, xidReads = 0;"
+      "const gpk = (await ml(72, 'GET_PACK')).pack_b64;"
+      "const gpo = defGet({ id: 73, type: 'GET_PACK' }, 'op', () => { opReads++; throw new Error('boom'); });"
+      "const gpx = defGet({ id: 74, type: 'GET_PACK' }, 'xid', () => { xidReads++; throw new Error('boom'); });"
+      "const gpr = await ml(gpo), gxr = await ml(gpx);"
+      (deqs
+        ("[gpr.ok, gpr.error, gpr.pack_b64, opReads]" "[true, undefined, gpk, 0]")
+        ("[gxr.ok, gxr.error, gxr.pack_b64, xidReads]" "[true, undefined, gpk, 0]"))
+      (ok "gpk.length > 0")))
+
+  ;; Node.js W12J part D2: non-array ranked posts and delayed core Wasm loading.
+  (def- w12j-js-d2 () -> str
+    (js-block
+      ;; (l) & (l2) non-array ranked posts never copied or getter-probed
+      "let traps = 0;"
+      "const counting = new Proxy({}, { get: (_, t) => (...a) => (traps++, Reflect[t](...a)) });"
+      "const wide = new Proxy(Object.fromEntries(Array.from({ length: 1000 }, (_, i) => ['k' + i, i])), counting);"
+      (push-unr "{ posts: 'x'.repeat(8 << 20), scores: sc, validateCommit: vc }")
+      (deq "[await push(good, { posts: wide, scores: sc, validateCommit: vc }), traps]" "[unranked, 0]")
+      "const gets = { posts: 0, rest: 0 };"
+      "for (const bad of ['bad', {}]) {"
+      "  const spy = { get posts() { gets.posts++; return bad; }, get scores() { gets.rest++; return sc; }, get validateCommit() { gets.rest++; return vc; } };"
+      (push-unr "spy")
+      "}"
+      (deq "gets" "{ posts: 2, rest: 0 }")
+      "fh.destroy();"
+      ;; (m) delayed playground_core.wasm load: sync onmessage registration + FIFO queue + error reply resilience
+      "const { tmpdir } = await import('node:os'), tmpE = fs.mkdtempSync(tmpdir() + '/w12j-early-');"
+      "const rtU = pathToFileURL(d + '/playground_wasm_rt.mjs').href, brU = pathToFileURL(d + '/playground_core_bridge.mjs').href;"
+      "let openCore = null; globalThis.coreGate = new Promise((r) => { openCore = r; });"
+      "const outE = [], ce = console.error, errs = [];"
+      "try {"
+      "  fs.writeFileSync(tmpE + '/playground_core_bridge.mjs', `await globalThis.coreGate;\\nexport * from '${brU}';`);"
+      "  globalThis.self = { postMessage: (m) => outE.push(m) };"
+      "  const load = async (f) => {"
+      "    fs.writeFileSync(tmpE + '/' + f, fs.readFileSync(d + '/' + f, 'utf8').replace('./playground_wasm_rt.mjs', rtU));"
+      "    let timer = null;"
+      "    const got = await Promise.race([import(pathToFileURL(tmpE + '/' + f).href), new Promise((r) => { timer = setTimeout(r, 2000, 'stalled'); })]);"
+      "    clearTimeout(timer);"
+      "    assert.notEqual(got, 'stalled', f + ': worker body stalled behind the core Wasm');"
+      "    const h = self.onmessage; return (data) => h({ data });"
+      "  };"
+      "  const whE = await load('playground_wh_worker.mjs'), llmE = await load('playground_llm_worker.mjs'), mlE = await load('playground_ml_worker.mjs');"
+      "  const whW = bin('alienpic_warehouse.wasm'), mlW = bin('alienpic_ml.wasm');"
+      "  const done = ["
+      "    whE({ id: 1, type: 'INIT', workerGen: 7, resetEpoch: 1, catalogRev: 0, wasmBytes: whW }),"
+      "    whE({ id: 2, type: 'LOAD_CATALOG', resetEpoch: 1, catalogRev: 1, catalog: cat }),"
+      "    llmE({ id: 3, type: 'INIT', wasmBytes: lw, packBytes: lp, packB64: b64(lp) }),"
+      "    llmE({ id: 4, type: 'EVAL_LOGITS', tokenIds: [85, 58] }),"
+      "    mlE({ id: 5, type: 'INIT', wasmBytes: mlW, packB64: b64(rec), bootId: 7, workerGen: 7 }),"
+      "    mlE({ id: 6, type: 'GET_PACK' })];"
+      "  await new Promise((r) => setTimeout(r, 50));"
+      (eq "outE.length" "0")
+      "  openCore();"
+      "  await Promise.all(done);"
+      "  const ids = outE.map((r) => r.id), byId = (i) => outE.find((r) => r.id === i), fifo = (a, b) => ids.indexOf(a) < ids.indexOf(b);"
+      (deqs
+        ("[1, 2, 3, 4, 5, 6].map((i) => byId(i).ok)" "[true, true, true, true, true, true]")
+        ("[byId(1).workerGen, byId(2).data.engagement_rows, byId(3).data.vocab_size, byId(4).data.positions, byId(5).workerGen, byId(6).pack_b64]"
+         "[7, 1500, 477, 2, 7, b64(rec)]"))
+      (ok "fifo(1, 2) && fifo(3, 4) && fifo(5, 6)" "String(ids)")
+      "  console.error = (e) => errs.push(String(e)); outE.length = 0;"
+      "  await Promise.all([whE({ id: 7, type: 'QUERY_AQL', aql: 1n }), whE({ id: 8, type: 'SUMMARY_FAST' }),"
+      "    llmE({ id: 9, type: 'NOPE', llmGenId: 1n }), llmE({ id: 10, type: 'EVAL_LOGITS', tokenIds: [85] }),"
+      "    llmE({ id: 11, type: 'GENERATE', llmGenId: 1n, prompt: 'hi' }), llmE({ id: 12, type: 'NOPE' })]);"
+      "  const wantRows = [[7, false, undefined, 'Unsafe JSON RPC params'], [8, true, undefined, ''],"
+      "    [9, false, undefined, 'Unknown LLM message: NOPE'], [10, true, undefined, ''],"
+      "    [11, false, 0, 'Unsafe JSON RPC params'], [12, false, undefined, 'Unknown LLM message: NOPE']];"
+      (deq "outE.map((r) => [r.id, r.ok, r.llmGenId, r.error]).sort((a, b) => a[0] - b[0])" "wantRows")
+      (eqs ("outE.find((r) => r.id === 11).status" "'error'") ("errs.length" "0"))
+      "} finally { console.error = ce; fs.rmSync(tmpE, { recursive: true, force: true }); }"))
+
+  ;; Node.js W12J part D: rpcCopy DAGs/budget, AlienDW ASCII tags & per-type projection, non-array posts, delayed core Wasm.
+  (def w12j-js-d () -> str (cat (w12j-js-d1) (w12j-js-d2)))
+)

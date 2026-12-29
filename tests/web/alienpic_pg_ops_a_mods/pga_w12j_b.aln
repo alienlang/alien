@@ -1,0 +1,125 @@
+;;; tests/web/alienpic_pg_ops_a_mods/pga_w12j_b.aln -- Node.js W12J part B (AlienDW worker)
+;;; for tests/web/alienpic_pg_ops_a.aln.
+
+(module alienpic_pg_ops_a_mods.pga_w12j_b
+  (export w12j-js-b)
+
+  (import alienpic_pg_ops_a_mods.pga_js :only (js-block))
+
+  ;; Node.js W12J part B: AlienDW worker (fences, staging, failed re-INIT, O(1) stage/discard, FIFO INITs, scalar projection).
+  (def w12j-js-b () -> str
+    (js-block
+      ;; (c) AlienDW worker fences, staging, stripe allowlist
+      "const wh = await worker('playground_wh_worker.mjs'), whH = self.onmessage, fences = (r) => [r.workerGen, r.resetEpoch, r.catalogRev];"
+      "const cat = { users_dim_b64: b64(pk('users_dim_200')), account_events_b64: b64(pk('account_events_500')),"
+      "  engagement_events_b64: b64(pk('engagement_events_1500')) };"
+      (eq "(await wh(1, 'SUMMARY_FAST')).error" "'Warehouse Wasm not initialized'")
+      "const wi = await wh(2, 'INIT', { workerGen: 3, resetEpoch: 1, catalogRev: 0, wasmBytes: bin('alienpic_warehouse.wasm') });"
+      "const lc = await wh(3, 'LOAD_CATALOG', { resetEpoch: 1, catalogRev: 1, catalog: cat });"
+      "const lbadc = await wh(4, 'LOAD_CATALOG', { resetEpoch: 9, catalogRev: 9, catalog: { users_dim_b64: 'AAAA' } });"
+      (deqs
+        ("[wi.ok, ...fences(wi)]" "[true, 3, 1, 0]")
+        ("[lc.ok, lc.error, lc.data.engagement_rows, ...fences(lc)]" "[true, '', 1500, 3, 1, 1]")
+        ("[lbadc.ok, lbadc.error !== '', ...fences(lbadc)]" "[false, true, 3, 1, 1]"))
+      (eqs
+        ("(await wh(5, 'SUMMARY_FAST')).data.engagement_rows" "1500")
+        ("(await wh(6, 'QUERY_AQL', { aql: '(query :from engagement_events :limit 2)' })).data.rows.length" "2")
+        ("(await wh(7, 'EXTRACT_ML_SPLIT', { maxTrain: 5, maxVal: 3 })).data.val.length" "3"))
+      (match "(await wh(8, 'ENCODE_DELTA')).error" "/table must be/")
+      (deq "err(await wh(9, 'STAGE_TRANSFER', { bytes: one() }))" "[false, 'Missing transfer xid', 0]")
+      "const ud = pk('users_dim_200'), eng15 = pk('engagement_events_1500');"
+      (eq "(await stg(wh, 10, 'a', { op: 'VALIDATE_IMPORT', bytes: ud })).byteLength" "ud.length")
+      "const vr = await rel(wh, 11, 'a');"
+      (deq "[vr.ok, vr.xid, vr.data.table]" "[true, 'a', 'users_dim']")
+      (eq "(await rel(wh, 12, 'a')).error" "'Unknown staged transfer a'")
+      "await stg(wh, 13, 'b', { op: 'STAGE_TABLE', meta: { field: 'evil_b64' }, bytes: one() });"
+      (eq "(await rel(wh, 14, 'b')).error" "'Invalid catalog field evil_b64'")
+      "await stg(wh, 15, 'c', { op: 'STAGE_TABLE', meta: { field: 'engagement_events_b64', resetEpoch: 4, catalogRev: 7 }, bytes: eng15 });"
+      "const tb = await rel(wh, 16, 'c');"
+      (deq "[tb.ok, tb.xid, ...fences(tb)]" "[true, 'c', 3, 4, 7]")
+      "await stg(wh, 17, 'd', { bytes: one() });"
+      (eqs ("(await dis(wh, 18, 'd')).ok" "true") ("(await rel(wh, 19, 'd')).error" "'Unknown staged transfer d'"))
+      "reads = 0;"
+      "const wd = await dis(wh, 21, 'p', { bytes: counted(ud) });"
+      (deqs ("[wd.ok, wd.xid, reads]" "[true, 'p', 0]") ("err(await wh(20, 'NOPE'))" "[false, 'Unknown WH message: NOPE', 0]"))
+      ;; (c2) failed re-INIT invalidation across ML & WH
+      "const mlInit = (id, packB64) => ml(id, 'INIT', { wasmBytes: bin('alienpic_ml.wasm'), packB64, bootId: id, workerGen: id });"
+      "const cfg = async (id) => (await ml(id, 'CHECK_CONFIG', { modelSrc: '' })).error;"
+      "const cfgErr = 'model.aln must define a top-level (ml-model (:arch ...) ...) form';"
+      (deqs
+        ("[(await mlInit(40, b64(rec))).ok, await cfg(41)]" "[true, cfgErr]")
+        ("[(await mlInit(42, 'AQI=')).ok, await cfg(43)]" "[false, 'ML Wasm not initialized']"))
+      (eqs ("await gp(47)" "'ML worker not initialized'") ("(await wh(22, 'SUMMARY_FAST')).data.engagement_rows" "1500"))
+      "const whInit = (id, wasmBytes) => wh(id, 'INIT', { workerGen: id, resetEpoch: 2, catalogRev: 0, wasmBytes });"
+      "const sum = (id) => wh(id, 'SUMMARY_FAST');"
+      (deq "[(await whInit(23, new Uint8Array([0, 97, 115, 109]))).ok, (await sum(24)).error]" "[false, 'Warehouse Wasm not initialized']")
+      "const wre = await whInit(25, bin('alienpic_warehouse.wasm'));"
+      (deq "[wre.ok, wre.workerGen, (await sum(26)).data.engagement_rows]" "[true, 25, 0]")
+      ;; (c3) O(1) stage/discard: throwing extra getter & 50 KB pad never cross
+      (eq "(await mlInit(44, b64(rec))).ok" "true")
+      "const boomy = (o) => defGet(o, 'extra', () => { throw new Error('spread'); });"
+      "const bigMeta = () => boomy({ field: 'users_dim_b64', resetEpoch: 6, catalogRev: 9, pad: '~'.repeat(50000) });"
+      "const [ms, md, ws, wsd, wr] = await capSent(async () => {"
+      "  const a = await ml(boomy({ id: 45, type: 'STAGE_TRANSFER', xid: 'g', op: 'VALIDATE_PACK', bytes: rec }));"
+      "  const b = await ml(boomy({ id: 46, type: 'IPC_DISCARD', xid: 'g' }));"
+      "  const c = await wh(boomy({ id: 27, type: 'STAGE_TRANSFER', xid: 'g', op: 'STAGE_TABLE', meta: bigMeta(), bytes: one() }));"
+      "  const d0 = await wh(boomy({ id: 28, type: 'IPC_DISCARD', xid: 'g' }));"
+      "  await stg(wh, 30, 'h', { op: 'STAGE_TABLE', meta: bigMeta(), bytes: ud });"
+      "  return [a, b, c, d0, await rel(wh, 31, 'h')];"
+      "});"
+      (deqs
+        ("[ms.ok, md.ok, ws.ok, ws.byteLength, wsd.ok, wsd.xid]" "[true, true, true, 1, true, 'g']")
+        ("[wr.ok, wr.xid, ...fences(wr)]" "[true, 'h', 25, 6, 9]"))
+      "const leak = (o) => o.includes('aPack') || o.includes('\"extra\"') || o.includes('~~~~');"
+      (ok "sent.length > 5 && !sent.some(leak)" "String(sent)")
+      (ok "sent.slice(0, 6).every((o) => o.length < 300)" "String(sent)")
+      (eq "(await rel(wh, 29, 'g')).error" "'Unknown staged transfer g'")
+      ;; (c3b) ML INIT drops active pack before fallible begin step
+      "const oldPack = b64(rec).slice(0, 96);"
+      (eq "(await ml(48, 'GET_PACK')).pack_b64" "b64(rec)")
+      "const ij = await ml(49, 'INIT', { wasmBytes: bin('alienpic_ml.wasm'), packB64: b64(rec), bootId: one(), workerGen: 49 });"
+      (deq "[ij.ok, ij.error]" "[false, 'Unsafe JSON RPC params']")
+      "const gj = await capSent(() => ml(50, 'GET_PACK'));"
+      (deq "[gj.ok, gj.error, gj.pack_b64]" "[false, 'ML worker not initialized', undefined]")
+      (ok "sent.length > 0 && !sent.some((o) => o.includes(oldPack))" "String(sent).slice(0, 400)")
+      ;; (c4) WH INIT invalidates caller before fallible work + FIFO concurrency
+      "const lc2 = await wh(32, 'LOAD_CATALOG', { resetEpoch: 2, catalogRev: 3, catalog: cat });"
+      (deq "[lc2.ok, (await sum(33)).data.engagement_rows]" "[true, 1500]")
+      "JSON.stringify = () => { throw new Error('bridge down'); };"
+      "const junk = await wh(34, 'INIT', { workerGen: 34, wasmBytes: bin('alienpic_warehouse.wasm') });"
+      "JSON.stringify = js;"
+      (deq "[junk.ok, junk.error, junk.workerGen]" "[false, 'bridge down', 25]")
+      (eq "(await sum(35)).error" "'Warehouse Wasm not initialized'")
+      "out.length = 0;"
+      "const initMsg = (id, wasmBytes) => ({ data: { id, type: 'INIT', workerGen: id, wasmBytes } });"
+      "await Promise.all([whH(initMsg(36, bin('alienpic_warehouse.wasm'))), whH(initMsg(37, one()))]);"
+      "const [r36, r37] = [36, 37].map((i) => out.find((r) => r.id === i));"
+      (deq "[r36.ok, r36.workerGen, r37.ok, r37.workerGen, out.map((r) => r.id)]" "[true, 36, false, 37, [36, 37]]")
+      (eqs
+        ("(await sum(38)).error" "'Warehouse Wasm not initialized'")
+        ("(await whInit(39, bin('alienpic_warehouse.wasm'))).ok" "true")
+        ("(await sum(40)).data.engagement_rows" "0"))
+      ;; (c5) & (c6) scalar msg projection + consumed releases
+      "const huge = { pad: '~'.repeat(100000) }, whReqs = () => sent.filter((o) => o.includes('\"whw_step\"'));"
+      "const [hs, hr, ho, hor] = await capSent(async () => ["
+      "  await stg(wh, 41, 'm', { op: 'STAGE_TABLE', resetEpoch: huge, meta: { field: 'users_dim_b64', resetEpoch: huge, catalogRev: 5 }, bytes: ud }),"
+      "  await rel(wh, 42, 'm', { resetEpoch: huge, unused: 1n }),"
+      "  await stg(wh, 43, 'o', { op: huge, meta: { field: huge.pad }, bytes: one() }),"
+      "  await rel(wh, 44, 'o', { catalogRev: huge })]);"
+      (deq "[hs.ok, hr.ok, hr.xid, ...fences(hr), ho.ok, hor.error]" "[true, true, 'm', 39, 0, 5, true, 'Unsupported staged op ']")
+      (ok "whReqs().length === 4 && whReqs().every((o) => o.length < 400 && !o.includes('~~'))" "String(sent)")
+      "await stg(wh, 45, 'n', { op: 'VALIDATE_IMPORT', bytes: ud });"
+      "const rb = await rel(wh, 46, 'n', { unused: 10n });"
+      (deq "[rb.ok, rb.xid, rb.data.table]" "[true, 'n', 'users_dim']")
+      (eqs ("(await rel(wh, 47, 'n')).error" "'Unknown staged transfer n'") ("(await mlInit(51, b64(rec))).ok" "true"))
+      "await stg(ml, 52, 'n', { op: 'VALIDATE_PACK', bytes: rec });"
+      "const mrb = await rel(ml, 53, 'n', { unused: 10n });"
+      (deq "[mrb.ok, mrb.xid, mrb.data.ok]" "[true, 'n', true]")
+      (eq "(await rel(ml, 54, 'n')).error" "'Unknown staged transfer n'")
+      "await stg(wh, 48, 'q', { op: 'VALIDATE_IMPORT', bytes: ud });"
+      "JSON.stringify = () => { throw new Error('bridge down'); };"
+      "const rf = await rel(wh, 49, 'q');"
+      "JSON.stringify = js;"
+      (deq "[rf.ok, rf.error]" "[false, 'bridge down']")
+      (eq "(await rel(wh, 50, 'q')).error" "'Unknown staged transfer q'")))
+)

@@ -1,0 +1,111 @@
+;;; tests/web/alienpic_pg_ops_a_mods/pga_w12j_a.aln -- Node.js W12J part A (prelude, ML and LLM workers)
+;;; for tests/web/alienpic_pg_ops_a.aln.
+
+(module alienpic_pg_ops_a_mods.pga_w12j_a
+  (export w12j-js-a)
+
+  (import alienpic_pg_ops_a_mods.pga_js :only (js-block))
+
+  ;; Node.js W12J part A: prelude + real ML and LLM workers (staging admission, routing, prompt framing, replies).
+  (def w12j-js-a () -> str
+    (js-block
+      "import assert from 'node:assert/strict';"
+      "import fs from 'node:fs';"
+      "import { pathToFileURL } from 'node:url';"
+      "const d = process.argv[1], imp = (f) => import(pathToFileURL(d + '/' + f).href);"
+      "const man = JSON.parse(fs.readFileSync(d + '/packs/manifest.json', 'utf8'));"
+      "const pk = (k) => new Uint8Array(fs.readFileSync(d + '/packs/' + man.packs[k].file));"
+      "const b64 = (u) => Buffer.from(u).toString('base64'), bin = (f) => new Uint8Array(fs.readFileSync(d + '/' + f));"
+      "const out = [], js = JSON.stringify, sent = [];"
+      "const defGet = (o, k, get) => Object.defineProperty(o, k, { enumerable: true, get });"
+      "const ownTj = (o, value, enumerable = false) => Object.defineProperty(o, 'toJSON', { value, enumerable });"
+      "const capSent = async (fn) => {"
+      "  sent.length = 0;"
+      "  JSON.stringify = (...a) => sent[sent.push(js(...a)) - 1];"
+      "  try { return await fn(); } finally { JSON.stringify = js; }"
+      "};"
+      "globalThis.self = { postMessage: (m) => out.push(m) };"
+      "const worker = async (f) => {"
+      "  await imp(f);"
+      "  const h = self.onmessage;"
+      "  return async (a, type, o) => {"
+      "    out.length = 0;"
+      "    await h({ data: typeof a === 'object' ? a : { id: a, type, ...o } });"
+      "    return out[0];"
+      "  };"
+      "};"
+      "const stg = (w, id, xid, o) => w(id, 'STAGE_TRANSFER', { xid, ...o });"
+      "const rel = (w, id, xid, o) => w(id, 'IPC_RELEASE', { xid, ...o });"
+      "const dis = (w, id, xid, o) => w(id, 'IPC_DISCARD', { xid, ...o });"
+      "const err = (r) => [r.ok, r.error, r.ms];"
+      ;; (a) ML worker: STAGE_TRANSFER admission, O(1) staging, counted proxy, INIT error recovery
+      "const ml = await worker('playground_ml_worker.mjs'), one = () => new Uint8Array([1]);"
+      (deq "err(await stg(ml, 1, 'a', { bytes: one() }))" "[false, 'ML worker not initialized', 0]")
+      "const gp = async (id) => (await ml(id, 'GET_PACK')).error;"
+      (eq "await gp(0)" "'ML worker not initialized'")
+      "const rec = pk('recsys_pretrained');"
+      "const mi = await ml(2, 'INIT', { wasmBytes: bin('alienpic_ml.wasm'), packB64: b64(rec), bootId: 2, workerGen: 1 });"
+      (eq "mi.ok" "true")
+      "const [big, bigDis] = await capSent(async () => [await stg(ml, 20, 'big', { op: 'VALIDATE_PACK', bytes: rec }), await dis(ml, 21, 'big')]);"
+      (deq "[big.ok, big.byteLength, big.modelGen, bigDis.ok]" "[true, rec.length, mi.modelGen, true]")
+      (ok "sent.length === 2 && sent.every((o) => o.length < 200 && !o.includes('aPack'))" "String(sent)")
+      (eqs
+        ("(await ml(22, 'GET_PACK')).pack_b64" "b64(rec)")
+        ("(await rel(ml, 23, 'big')).error" "'Unknown staged transfer big'")
+        ("(await stg(ml, 4, 'a', { bytes: new Uint8Array(0) })).error" "'Empty or detached transfer buffer'"))
+      "const miss = await ml(3, 'STAGE_TRANSFER', { bytes: one() });"
+      (deq "[...err(miss), miss.xid]" "[false, 'Missing transfer xid', 0, undefined]")
+      "const stgA = await stg(ml, 5, 'a', { op: 'VALIDATE_PACK', bytes: rec }), relA = await rel(ml, 6, 'a');"
+      (deqs ("[stgA.ok, stgA.xid, stgA.byteLength]" "[true, 'a', rec.length]") ("[relA.ok, relA.xid, relA.data.ok]" "[true, 'a', true]"))
+      (eq "(await stg(ml, 7, 'b', { bytes: one() })).ok" "true")
+      "const disB = await dis(ml, 8, 'b');"
+      (deq "[disB.ok, disB.xid]" "[true, 'b']")
+      (eq "(await rel(ml, 9, 'b')).error" "'Unknown staged transfer b'")
+      "let reads = 0;"
+      "const counted = (u) => new Proxy(Array.from(u), { get: (o, k) => (typeof k === 'string' && /^\\d+$/.test(k) && reads++, o[k]) });"
+      "const bad = { bad: new Uint8Array(4) };"
+      "const pd = await dis(ml, 30, 'p', { op: bad, bytes: counted(rec) });"
+      (deq "[pd.ok, pd.xid, reads]" "[true, 'p', 0]")
+      "const od = await dis(ml, 31, { toString() { throw new Error('coerced'); } });"
+      (deq "[od.ok, od.xid]" "[true, '']")
+      "const ps = await stg(ml, 32, 'p', { op: 'VALIDATE_PACK', bytes: counted(rec) });"
+      (deq "[ps.ok, ps.byteLength, reads]" "[true, rec.length, rec.length]")
+      "const pr = await rel(ml, 33, 'p');"
+      (deq "[pr.ok, pr.data.ok, reads]" "[true, true, rec.length]")
+      "const po = await stg(ml, 34, 'q', { op: bad, bytes: one() });"
+      (deq "[po.ok, (await dis(ml, 35, 'q')).ok]" "[true, true]")
+      "const ib = await ml(10, 'INIT_BEGIN', { bootId: 9, workerGen: 9 });"
+      "const mb = await ml(11, 'INIT', { wasmBytes: new Uint8Array([0, 97, 115, 109]), bootId: 4, workerGen: 5 });"
+      (deqs ("[ib.error, ib.bootId, ib.workerGen]" "['Unknown ML message: INIT_BEGIN', 2, 1]") ("[mb.ok, mb.workerGen]" "[false, 5]"))
+      (eqs ("(await stg(ml, 12, 'c', { bytes: one() })).error" "'ML worker not initialized'") ("await gp(13)" "'ML worker not initialized'"))
+      ;; (b) & (b2) LLM worker: routing, prompt framing + Unicode trim, tool parse, eval logits
+      "const llm = await worker('playground_llm_worker.mjs'), lw = bin('alienpic_llm.wasm'), lp = pk('alienpic_agent_llm_q8');"
+      "const pre = await llm(1, 'GENERATE', { llmGenId: 7, prompt: 'hi' });"
+      (deqs
+        ("[pre.ok, pre.status, pre.llmGenId, pre.error]" "[false, 'error', 7, 'LLM Wasm not initialized']")
+        ("err(await llm(2, 'NOPE'))" "[false, 'Unknown LLM message: NOPE', 0]"))
+      (eq "(await llm(3, 'INIT', { wasmBytes: lw })).data" "null")
+      "const lbad = await llm(4, 'INIT', { wasmBytes: lw, packBytes: new Uint8Array([1, 2]), packB64: 'AQI=' });"
+      (eq "lbad.ok" "false")
+      (match "lbad.error" "/alnm/")
+      "const li = await llm(5, 'INIT', { wasmBytes: lw, packBytes: lp, packB64: b64(lp) });"
+      (deqs ("[li.ok, li.data.vocab_size]" "[true, 477]") ("(await llm(6, 'INIT', { wasmBytes: lw })).data" "li.data"))
+      "const rt = await imp('playground_wasm_rt.mjs');"
+      "const raw = rt.createStatelessWasmCaller({ module: await rt.compileWasmModule(lw), label: 'llm' });"
+      "const enc = (o) => new TextEncoder().encode(js({ pack_b64: b64(lp), ...o }));"
+      "const direct = (o) => raw.callJson('llm_generate', enc(o), { initCap: 131072 });"
+      "const g = await llm(7, 'GENERATE', {"
+      "  llmGenId: 2 ** 32 + 3, prompt: '  show me the top posts \\n', maxNewTokens: 99, temperature: 0, jsonGrammar: true });"
+      "const want = direct({ prompt: 'U: show me the top posts\\nA: ', max_new_tokens: 48, temperature: 0, seed: 7, json_grammar: true });"
+      (deqs
+        ("[g.ok, g.llmGenId, g.status, g.text, g.gen_tokens, g.prompt_tokens]" "[true, 3, want.status, want.text, want.gen_tokens, want.prompt_tokens]")
+        ("g.parsedTool" "want.status === 'complete' ? JSON.parse(want.text.trim()) : null"))
+      (ok "typeof g.ms === 'number' && g.tok_per_sec >= 0")
+      "const br = await imp('playground_core_bridge.mjs'), unsafe = /Unsafe JSON RPC params/;"
+      "const frame = (prompt) => br.pgCoreCall('llmw_step', { msg: { type: 'GENERATE', prompt } }).call.req.prompt;"
+      "for (const p of ['\\u00a0U: hi\\nA: \\u00a0', '\\u3000\\ufeff U: hi\\nA: \\u2028', ' U: hi\\nA: ']) assert.equal(frame(p), p.trim());"
+      "const ev = await llm(8, 'EVAL_LOGITS', { tokenIds: [85, 58] });"
+      (deqs
+        ("[frame('\\u00a0 hi \\u205f'), frame('\\u00a0\\u20ac\\u00a0'), frame('\\u00a0\\u00a0')]" "['U: hi\\nA: ', 'U: \\u20ac\\nA: ', 'U: \\nA: ']")
+        ("[ev.ok, ev.error, ev.data.positions]" "[true, '', 2]"))))
+)

@@ -1,0 +1,47 @@
+;;; tests/web/alienpic_pg_ops_a_mods/pga_init.aln -- shared Playground initialization steps
+;;; for tests/web/alienpic_pg_ops_a.aln.
+
+(module alienpic_pg_ops_a_mods.pga_init
+  (export build-pg-init)
+
+  (import sh :as sh)
+  (import web_bridge :as b)
+  (import alienpic_pg_ops_a_mods.pga_step_helpers :only (flat-steps mk-engine r))
+  (import alienpic_pg_ops_a_mods.pga_step_macros :only (jcat rp))
+  (import alienpic_pg_ops_a_mods.pga_step_table :only (step-table))
+
+  ;; Build shared init steps loading playground modules, Wasm binaries, packs, and shared engine/callers.
+  (def build-pg-init ((dist str) (root str) (cmds (vec any))) -> (list any)
+    (flat-steps (list
+      (step-table imps dist
+        ("pe" "playground_engine.mjs") ("ped" "playground_editor.mjs") ("pa" "playground_app.mjs")
+        ("dc" "am_web_dev_client.mjs") ("atw" "alien_touch_web.mjs") ("pp" "playground_packs.mjs")
+        ("pwh" "playground_wh_client.mjs") ("pos" "playground_os_host.mjs") ("poui" "playground_os_ui.mjs")
+        ("pwrt" "playground_wasm_rt.mjs") ("psh" "playground_share.mjs"))
+      (step-table reads dist
+        ("vmBytes" "alien_touch_vm_dev.wasm" "bin") ("compBytes" "alien_touch_compiler.wasm" "bin")
+        ("backBytes" "alienpic_backend.wasm" "bin") ("osWasmBytes" "alien_os.wasm" "bin")
+        ("initAmbc" "alienpic_live.ambc" "bin") ("uiSrc" "alienpic_live.aln" "utf8")
+        ("backendSrc" "backend_default.aln" "utf8") ("modelDefaultSrc" "model_default.aln" "utf8")
+        ("manifest" "packs/manifest.json" "json"))
+      (step-table reads root ("sealedBytes" "tests/web/alienpic_data/alienpic_ml_sealed_test.alndw" "bin"))
+      (step-table reads dist ("whWasmBin" "alienpic_warehouse.wasm" "bin") ("llmWasmBin" "alienpic_llm.wasm" "bin"))
+      (list
+        (b/s-let "packBytes" (b/jmap nil))
+        (b/s-each "_pe" (b/jentries (rp "manifest" "packs"))
+          (list (b/s-read "_pb" (jcat (sh/path-join dist "packs") "/" (rp "_pe" 1 "file")) "bin")
+                (b/s-set "packBytes" (rp "_pe" 0) (r "_pb")))))
+      (step-table b64s nil
+        ("uB64" "users_dim_200") ("a500B64" "account_events_500") ("e1500B64" "engagement_events_1500")
+        ("a10kB64" "account_events_10k") ("e40kB64" "engagement_events_40k")
+        ("recB64" "recsys_pretrained") ("llmB64" "alienpic_agent_llm_q8"))
+      (list
+        (b/s-call "sharedStore" (list "pe" "createKvStorage") (list (b/jt))) ; the real storage layer, in memory
+        (b/s-mk "fenv" "fake_env" (b/jmap nil))
+        (b/s-let "doc" (rp "fenv" "doc")) (b/s-let "win" (rp "fenv" "win")) (b/s-let "mount" (rp "fenv" "mount")))
+      (mk-engine "engine" (list (cons "onNetwork" (b/jfn nil nil (b/jundef)))))
+      (step-table callers dist
+        ("whCall" "alienpic_warehouse.wasm") ("mlCall" "alienpic_ml.wasm") ("llmCall" "alienpic_llm.wasm"))
+      (list (b/s-let "lastFunnel" (b/jvec)))
+      (step-table cmds cmds "cCore" "cWh" "cMl" "cOs" "cHd"))))
+)

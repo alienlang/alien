@@ -1,0 +1,64 @@
+;;; tests/web/alienpic_pg_ops_a_mods/pga_step_macros.aln -- hygienic, fail-closed compile-time step macros
+;;; for tests/web/alienpic_pg_ops_a.aln.
+
+(module alienpic_pg_ops_a_mods.pga_step_macros
+  (export jarr jcat jobj outs-spec ropt rp)
+
+  (import web_bridge :as b)
+
+  ;;; ============================================================================
+  ;;; Section 0: Hygienic, Fail-Closed Compile-Time Macros
+  ;;; ============================================================================
+
+  ;; Build a web_bridge JSON object `(b/jmap (list (cons k v) ...))`; fail-closed on empty or odd args.
+  (defmacro jobj (&rest kvs)
+    (let ((build (lambda (loop xs acc)
+                   (cond
+                     ((null xs) (reverse acc))
+                     ((null (cdr xs)) (error "jobj: odd key-value count"))
+                     (t (loop loop (cdr (cdr xs)) (cons (list 'cons (car xs) (car (cdr xs))) acc)))))))
+      (if (null kvs) (error "jobj: empty key-value list") `(b/jmap (list ,@(build build kvs nil))))))
+
+  ;; Non-empty shorthands for web_bridge path, optional path, array, and string-concat expressions.
+  (defmacro rp (&rest xs) (if (null xs) (error "rp: empty path") `(b/rp (list ,@xs))))
+  (defmacro ropt (&rest xs) (if (null xs) (error "ropt: empty path") `(b/ropt (list ,@xs))))
+  (defmacro jarr (&rest xs) (if (null xs) (error "jarr: empty list") `(b/jlist (list ,@xs))))
+  (defmacro jcat (&rest xs) (if (null xs) (error "jcat: empty list") `(b/jcat (list ,@xs))))
+
+  ;; Declarative `(b/s-outs (list ...))` table macro; fail-closed on empty list, unknown tag, or bad arity.
+  ;; Tags: (id v...) | (ok (k v)...) | (st (k v)...) | (p k o f...) | (or-s k o f...) | (or-v k o f...) | (kv k e).
+  (defmacro outs-spec (&rest rows)
+    (let* ((pairs (lambda (loop xs fld acc)
+                    (if (null xs) acc
+                      (let ((r (car xs)))
+                        (if (and (pairp r) (fx= (len r) 2))
+                          (loop loop (cdr xs) fld
+                            (cons (list 'cons (car r) (list 'b/rp (list 'list (car (cdr r)) fld))) acc))
+                          (error "outs-spec: pair row expects (key var)"))))))
+           (ids (lambda (loop xs acc)
+                  (if (null xs) acc
+                    (loop loop (cdr xs) (cons (list 'cons (car xs) (list 'b/r (car xs))) acc)))))
+           (compile (lambda (loop rs acc)
+                      (if (null rs) (reverse acc)
+                        (let* ((row (car rs))
+                               (tag (if (pairp row) (car row) nil))
+                               (a (if (pairp row) (cdr row) nil))
+                               (n (if (pairp row) (len a) 0)))
+                          (cond
+                            ((and (eq tag 'id) (fx>= n 1)) (loop loop (cdr rs) (ids ids a acc)))
+                            ((and (eq tag 'ok) (fx>= n 1)) (loop loop (cdr rs) (pairs pairs a "ok" acc)))
+                            ((and (eq tag 'st) (fx>= n 1)) (loop loop (cdr rs) (pairs pairs a "status" acc)))
+                            ((and (eq tag 'p) (fx>= n 2))
+                             (loop loop (cdr rs) (cons (list 'cons (car a) (list 'b/rp (cons 'list (cdr a)))) acc)))
+                            ((and (eq tag 'or-s) (fx>= n 2))
+                             (loop loop (cdr rs)
+                               (cons (list 'cons (car a) (list 'b/jor (list 'list (list 'b/rp (cons 'list (cdr a))) ""))) acc)))
+                            ((and (eq tag 'or-v) (fx>= n 2))
+                             (loop loop (cdr rs)
+                               (cons (list 'cons (car a)
+                                       (list 'b/jor (list 'list (list 'b/rp (cons 'list (cdr a))) (list 'b/jvec)))) acc)))
+                            ((and (eq tag 'kv) (fx= n 2))
+                             (loop loop (cdr rs) (cons (list 'cons (car a) (car (cdr a))) acc)))
+                            (t (error "outs-spec: unknown tag or bad arity"))))))))
+      (if (null rows) (error "outs-spec: empty row list") `(b/s-outs (list ,@(compile compile rows nil))))))
+)
