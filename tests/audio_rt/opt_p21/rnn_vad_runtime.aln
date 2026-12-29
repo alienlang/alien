@@ -1,0 +1,84 @@
+;;; Silence, non-finite and overdrive runtime checks for rnn_vad_test.aln.
+
+(module opt_p21.rnn_vad_runtime
+  (export t-w7-runtime t-w10b-runtime t-overdrive)
+  (import ml.math_pure :as mp)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_rnn_vad :as nrv)
+  (import audio_rt_test_helpers :only (rep-f take-n))
+  (import dsp.sample_helpers :only (all-finite drop-n sample-list finite-p finite-in-range-p))
+  (import audio_rt_ref_helpers :only (start mono first-sample repeat-block process-trace))
+
+  ;; A 240-sample voiced-like harmonic block.
+  (def- voiced-240 () -> (list f64)
+    (sample-list 0 240 (lambda ((i i64)) -> f64
+      (let ((t0 (f64/ (f64 i) 24000.0)))
+        (f64+ (f64* 0.15 (mp/sin (f64* 6.2831853 (f64* 180.0 t0))))
+              (f64* 0.10 (mp/sin (f64* 6.2831853 (f64* 540.0 t0)))))))))
+
+  ;; The speech probability must be finite and in [0, 1].
+  (def- probability-p ((x f64)) -> bool (finite-in-range-p x 0.0 1.0))
+
+  ;; Advance the scheduler through one block split after frame 128.
+  (def- split-block ((p sc/Program) (st sc/SchedState) (xs (list f64)) (n i64)) -> sc/SchedState
+    (let ((o (mono p st (take-n xs 128 nil) 128)))
+      (sc/schedout-state (mono p (sc/schedout-state o) (drop-n xs 128) (fx- n 128)))))
+
+  ;; Read the first sample from channel c of block k.
+  (def- trace-sample ((blocks (list (list (list f64)))) (k i64) (c i64)) -> f64
+    (car (nth c (nth k blocks))))
+
+  ;; W7 silence, non-finite resilience and split determinism with 128/112 frames.
+  (def t-w7-runtime () -> bool
+    (let* ((p (nrv/w7-rnn-vad-program 24000 t))
+           (s0 (start p 24000))
+           (z (list (rep-f 240 0.0 nil)))
+           (v (list (voiced-240)))
+           (bad (cons (f64/ 0.0 0.0) (cons (f64/ 1.0 0.0) (rep-f 238 0.05 nil))))
+           (ys (process-trace p s0 (list z v (list bad) z z z) 240 nil))
+           (split (split-block p (split-block p s0 (car z) 240) (car v) 240))
+           (p-split (first-sample (mono p split (take-n bad 128 nil) 128) 0))
+           (p-voi (trace-sample ys 2 0)))
+      (and (f64= (trace-sample ys 0 0) 0.0) (f64= (trace-sample ys 1 0) 0.0)
+           (probability-p p-voi) (probability-p (trace-sample ys 3 0))
+           (f64= (trace-sample ys 5 0) 0.0)
+           (f64= p-voi p-split))))
+
+  ;; W7 and W10b at 16 kHz, including malformed audio and W10b split determinism with 128/32 frames.
+  (def t-w10b-runtime () -> bool
+    (let* ((p7 (nrv/w7-rnn-vad-program 16000 t))
+           (inf (f64/ 1.0 0.0))
+           (bad (cons (f64/ 0.0 0.0) (cons inf (cons (f64- 0.0 inf) (rep-f 157 0.04 nil)))))
+           (z (list (rep-f 160 0.0 nil)))
+           (st7 (repeat-block p7 (start p7 16000) (list bad) 160 1))
+           (q7 (first-sample (sc/sched-process p7 st7 z 160) 0))
+           (p10 (nrv/w10b-full-program 16000 t))
+           (s10 (start p10 16000))
+           (v (take-n (voiced-240) 160 nil))
+           (ys (process-trace p10 s10 (list (list v) (list bad) z (list v)) 160 nil))
+           (split (mono p10 (split-block p10 s10 v 160) (take-n bad 128 nil) 128)))
+      (and (probability-p q7)
+           (finite-p (trace-sample ys 3 0))
+           (probability-p (trace-sample ys 3 1))
+           (f64= (trace-sample ys 1 0) (first-sample split 0)))))
+
+  ;; A 160-sample alternating overdrive block.
+  (def- overdrive-160 ((amp f64)) -> (list f64)
+    (sample-list 0 160 (lambda ((i i64)) -> f64
+      (if (fx= (fxand i 1) 0) amp (f64- 0.0 amp)))))
+
+  ;; Overdrive across 10.0, 1e16 and 1e35 must leave the audio and probabilities finite.
+  (def t-overdrive () -> bool
+    (let* ((p7 (nrv/w7-rnn-vad-program 16000 t))
+           (p10 (nrv/w10b-full-program 16000 t))
+           (z (list (rep-f 160 0.0 nil)))
+           (blocks (list (list (overdrive-160 10.0)) (list (overdrive-160 1.0e16))
+                         (list (overdrive-160 1.0e35)) z))
+           (a (process-trace p7 (start p7 16000) (append blocks (list z z)) 160 nil))
+           (b (cdr (process-trace p10 (start p10 16000) blocks 160 nil))))
+      (and (probability-p (trace-sample a 1 0)) (probability-p (trace-sample a 2 0))
+           (probability-p (trace-sample a 3 0)) (f64= (trace-sample a 5 0) 0.0)
+           (all-finite (car (nth 0 b))) (all-finite (car (nth 1 b))) (all-finite (car (nth 2 b)))
+           (probability-p (trace-sample b 0 1)) (probability-p (trace-sample b 1 1))
+           (probability-p (trace-sample b 2 1)))))
+)

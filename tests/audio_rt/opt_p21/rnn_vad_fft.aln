@@ -1,0 +1,95 @@
+;;; 480-point real FFT checks and shared IR/3-backend gates for rnn_vad_test.aln.
+
+(module opt_p21.rnn_vad_fft
+  (export check-ir check-3be t-fft480)
+  (import result :as res)
+  (import ml.math_pure :as mp)
+  (import audio_rt.check :as ck)
+  (import audio_rt.bounds :as bn)
+  (import audio_rt.guards :as gd)
+  (import audio_rt.work :as wk)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_rnn_vad_fft :as rvfft)
+  (import audio_rt.cert :as cert)
+  (import audio_rt.cert_emit :as ce)
+  (import audio_rt_test_helpers :only (rep-f))
+  (import compiler.backend_helpers :only (emits-c11 check-wasm-and-a64))
+  (import dsp.sample_helpers :only (sample-list))
+  (import audio_rt_ref_helpers :only (start mono channel f64v))
+
+  ;; True when `p` passes `check`, `bounds`, `guards`, `work`, and `program-violations`.
+  (def check-ir ((p sc/Program)) -> bool
+    (let ((k (sc/program-kernel p)))
+      (and (null (ck/kernel-check-violations k))
+           (null (bn/kernel-bounds-violations k))
+           (null (gd/guard-violations k nil))
+           (null (wk/ceiling-violations k (sc/sched-template-costs p)))
+           (null (sc/program-violations p)))))
+
+  ;; True when `(pf, pu)` pass all IR verifiers, C11, audited Wasm32, audited AArch64 ELF + Mach-O,
+  ;; and profile-qualified (`_fused`/`_unfused`) Lean 4 certificate emission with zero source-rule violations.
+  (def check-3be ((pf sc/Program) (pu sc/Program)) -> bool
+    (and (check-ir pf)
+         (check-ir pu)
+         (emits-c11 pf)
+         (emits-c11 pu)
+         (check-wasm-and-a64 pf pu)
+         (match (ce/cert-for-program-profile pf) ((res/Ok s) (null (cert/cert-source-violations s))) (_ nil))
+         (match (ce/cert-for-program-profile pu) ((res/Ok s) (null (cert/cert-source-violations s))) (_ nil))))
+
+  ;; Generate the FloatS16-scale reference signal for the 480-point FFT.
+  (def- fft-test-sig () -> (list f64)
+    (sample-list 0 480 (lambda ((i i64)) -> f64
+      (let ((fi (f64 i)))
+        (f64+ (f64* 4500.0 (mp/sin (f64* 0.173 fi)))
+              (f64+ (f64* 3100.0 (mp/cos (f64* 0.791 fi)))
+                    (f64* 1800.0 (mp/sin (f64* 2.13 fi)))))))))
+
+  ;; Exact `f64` DFT bin `k` (`Re . Im`) of 480-sample vector `xs`.
+  (def- dft480-bin ((xs f64-vec) (k i64) (n i64) (sr f64) (sm f64)) -> (pair f64 f64)
+    (if (fx>= n 480) (cons sr sm)
+      (let* ((ang (f64/ (f64* -6.2831853071795864769 (f64 (fx* k n))) 480.0))
+             (x (f64-vec-ref xs n)))
+        (dft480-bin xs k (fx+ n 1) (f64+ sr (f64* x (mp/cos ang))) (f64+ sm (f64* x (mp/sin ang)))))))
+
+  ;; Compute `(err2 . ref2)` between PFFFT-ordered `got[0..479]` and exact `f64` DFT across all bins `k = 0..239`.
+  (def- fft480-l2-loop ((xs f64-vec) (got f64-vec) (zero-nyq bool) (k i64) (err2 f64) (ref2 f64)) -> (pair f64 f64)
+    (if (fx>= k 240)
+      (let* ((nyq (if zero-nyq 0.0 (car (dft480-bin xs 240 0 0.0 0.0))))
+             (d (f64- (f64-vec-ref got 1) nyq)))
+        (cons (f64+ err2 (f64* d d)) (f64+ ref2 (f64* nyq nyq))))
+      (let* ((b (dft480-bin xs k 0 0.0 0.0))
+             (rr (car b)) (rm (cdr b)))
+        (if (fx= k 0)
+          (let ((d (f64- (f64-vec-ref got 0) rr)))
+            (fft480-l2-loop xs got zero-nyq 1 (f64+ err2 (f64* d d)) (f64+ ref2 (f64* rr rr))))
+          (let* ((dr (f64- (f64-vec-ref got (fxshl k 1)) rr))
+                 (dm (f64- (f64-vec-ref got (fx+ (fxshl k 1) 1)) rm)))
+            (fft480-l2-loop xs got zero-nyq (fx+ k 1)
+                            (f64+ err2 (f64+ (f64* dr dr) (f64* dm dm)))
+                            (f64+ ref2 (f64+ (f64* rr rr) (f64* rm rm)))))))))
+
+  ;; Run `fft480-test-program` on `sig` and verify rel L2 error `< 1e-5` (plus exact `0.0` Nyquist when `zero-nyq`).
+  (def- check-fft480-one ((sig (list f64)) (sv f64-vec) (fused bool) (zero-nyq bool)) -> bool
+    (let* ((p (rvfft/fft480-test-program fused zero-nyq))
+           (s0 (start p 24000))
+           (z (rep-f 480 0.0 nil))
+           (o0 (mono p s0 sig 480))
+           (o1 (mono p (sc/schedout-state o0) z 480))
+           (gv (f64v (channel o1 0)))
+           (lr (fft480-l2-loop sv gv zero-nyq 0 0.0 0.0))
+           (rel2 (f64/ (car lr) (f64+ (cdr lr) 1.0e-30))))
+      (and (check-ir p)
+           (if zero-nyq (f64= (f64-vec-ref gv 1) 0.0) t)
+           (f64< rel2 1.0e-10))))
+
+  ;; 1. 480-pt real FFT accuracy (`< 1e-5` rel L2 vs `f64` DFT) on both `fused` and `unfused` + 3-backend audit.
+  (def t-fft480 () -> bool
+    (let* ((sig (fft-test-sig))
+           (sv (f64v sig)))
+      (and (check-fft480-one sig sv t nil)
+           (check-fft480-one sig sv nil nil)
+           (check-fft480-one sig sv t t)
+           (check-fft480-one sig sv nil t)
+           (check-3be (rvfft/fft480-test-program t t) (rvfft/fft480-test-program nil t)))))
+)

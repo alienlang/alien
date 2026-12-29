@@ -1,0 +1,147 @@
+;;; Upstream stages, kernel feeding and scoring for rnnoise_ref_driver.aln.
+
+(module rnnoise_ref_frames
+  (export run-kernels run-frames report)
+  (import audio_rt.f32_exact :as fe)
+  (import rnnoise_ref_bufs :only (Bufs bufs-noisy bufs-clean bufs-out-c bufs-out-a bufs-ports bufs-slab-t bufs-slab-u bufs-st bufs-x bufs-hp bufs-mem bufs-coef bufs-spec bufs-pitch bufs-ex bufs-ep bufs-exp bufs-feat bufs-g bufs-lastg bufs-gf bufs-vad ld st! stat add! peak! scale-to scale-bins smooth-gains))
+
+  (extern-c c-lrintf "lrintf" ((x f32)) -> i64)
+  (extern-c c-log10 "log10" ((x f64)) -> f64)
+  (extern-c trace-process "adsp_rnnoise_trace_process" ((slab c-ptr) (ins c-ptr) (outs c-ptr) (n u32)) -> i32)
+  (extern-c w8b-process "adsp_w8b_u_process" ((slab c-ptr) (ins c-ptr) (outs c-ptr) (n u32)) -> i32)
+  (extern-c rn-size "rnnoise_get_size" () -> i32)
+  (extern-c rn-biquad "biquad" ((y c-ptr) (mem c-ptr) (x c-ptr) (b c-ptr) (a c-ptr) (n i32)) -> void)
+  (extern-c rn-features "compute_frame_features" ((st c-ptr) (spec c-ptr) (pitch c-ptr) (ex c-ptr) (ep c-ptr) (exp c-ptr) (features c-ptr) (in c-ptr)) -> i32)
+  (extern-c rn-infer "compute_rnn" ((rnn c-ptr) (gains c-ptr) (vad c-ptr) (features c-ptr)) -> void)
+  (extern-c rn-pitch-filter "pitch_filter" ((spec c-ptr) (pitch c-ptr) (ex c-ptr) (ep c-ptr) (exp c-ptr) (g c-ptr)) -> void)
+  (extern-c rn-interp-gain "interp_band_gain" ((gf c-ptr) (g c-ptr)) -> void)
+  (extern-c rn-synthesis "frame_synthesis" ((st c-ptr) (out c-ptr) (spec c-ptr)) -> void)
+
+  ;; Frame, corpus, trig and `memid` dimensions used by the driver.
+  (def- MEMID () -> i64 2624)
+
+  (def- rnn-of ((st int)) -> int !ffi (ffi-ptr-add st (fx- (rn-size) 32)))
+
+  ;; Run upstream's stages on frame `f` and return its silence flag.
+  (def- run-upstream ((b Bufs) (f i64)) -> i64 !ffi
+    (let ((st (bufs-st b)) (x (bufs-x b)) (hp (bufs-hp b)) (spec (bufs-spec b)) (pitch (bufs-pitch b))
+          (ex (bufs-ex b)) (ep (bufs-ep b)) (exp (bufs-exp b)) (g (bufs-g b)) (gf (bufs-gf b)))
+      (scale-to x (ffi-ptr-add (bufs-noisy b) (fx* 4 (fx* f 480))) 32768.0 0 480)
+      (ffi-memset g 0 88)
+      (ffi-memset gf 0 1924)
+      (st! gf 0 1.0)
+      (st! (bufs-vad b) 0 0.0)
+      (rn-biquad hp (bufs-mem b) x (ffi-ptr-add (bufs-coef b) 8) (bufs-coef b) 480)
+      (let ((silent (rn-features st spec pitch ex ep exp (bufs-feat b) hp)))
+        (if (fx= silent 0)
+          (progn (rn-infer (rnn-of st) g (bufs-vad b) (bufs-feat b))
+                 (rn-pitch-filter spec pitch ex ep exp g)
+                 (smooth-gains g (bufs-lastg b) 0)
+                 (rn-interp-gain gf g)
+                 (scale-bins spec gf 0))
+          0)
+        (rn-synthesis st x spec)
+        (scale-to (ffi-ptr-add (bufs-out-c b) (fx* 4 (fx* f 480))) x (f64/ 1.0 32768.0) 0 480)
+        silent)))
+
+  ;; Feed input frame `f` to both kernels. Their one-frame latency makes them report on frame `f - 1`.
+  (def run-kernels ((b Bufs) (f i64)) -> i64 !ffi
+    (let ((ports (bufs-ports b)))
+      (ffi-write-ptr ports 0 (ffi-ptr-add (bufs-noisy b) (fx* 4 (fx* f 480))))
+      (if (and (fx= (trace-process (bufs-slab-t b) ports (ffi-ptr-add ports 8) 480) 0)
+               (fx= (w8b-process (bufs-slab-u b) ports (ffi-ptr-add ports 24) 480) 0))
+        0 (error (cat "rnnoise_ref_driver: kernel process failed at frame " (str f))))))
+
+  ;; Output buffer `k` of the kernels: 0 fused audio, 1 trace, 2 unfused audio.
+  (def- port ((b Bufs) (k i64)) -> int !ffi (ffi-read-ptr (bufs-ports b) (fx+ 8 (fx* k 8))))
+
+  ;; Keep the fused audio of frame `f` and add both kernels' error energy against upstream.
+  (def- score-audio ((b Bufs) (f i64) (i i64)) -> i64 !ffi
+    (if (fx= i 480) 0
+      (let* ((k (fx+ (fx* f 480) i)) (r (ld (bufs-out-c b) k)) (a (ld (port b 0) i))
+             (df (f64- a r)) (du (f64- (ld (port b 2) i) r)))
+        (st! (bufs-out-a b) k a)
+        (add! b 3 (f64* r r))
+        (add! b 4 (f64* df df))
+        (add! b 5 (f64* du du))
+        (score-audio b f (fx+ i 1)))))
+
+  ;; Largest magnitude of the 22 band energies, at least `acc`.
+  (def- max-abs ((p int) (i i64) (acc f64)) -> f64 !ffi
+    (if (fx= i 22) acc (let ((v (fe/f-abs (ld p i)))) (max-abs p (fx+ i 1) (if (f64> v acc) v acc)))))
+
+  ;; Raise the band-energy statistic to the largest relative error of trace slots 0 to 21.
+  (def- score-energy ((b Bufs) (top f64) (i i64)) -> i64 !ffi
+    (if (fx= i 22) 0
+      (let ((e (ld (bufs-ex b) i)))
+        (peak! b 0 (f64/ (fe/f-abs (f64- (ld (port b 1) i) e)) (f64+ (f64+ (fe/f-abs e) (f64* 1e-3 top)) 1e-3)))
+        (score-energy b top (fx+ i 1)))))
+
+  ;; Raise statistic `k` to the largest absolute difference of `n` trace slots from `off` up against `ref`.
+  (def- score-abs ((b Bufs) (k i64) (off i64) (ref int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (progn (peak! b k (fe/f-abs (f64- (ld (port b 1) (fx+ off i)) (ld ref i)))) (score-abs b k off ref (fx+ i 1) n))))
+
+  ;; Voice decision of a VAD probability. A NaN is not voiced.
+  (def- voiced ((p f64)) -> bool (or (f64> p 0.5) (f64= p 0.5)))
+
+  ;; Compare every frame from `f` up: audio, band energies, silence flag and cepstral index, features, gains and VAD.
+  ;; With `nan-vad`, both VAD values are replaced by a NaN first.
+  (def run-frames ((b Bufs) (f i64) (nan-vad bool)) -> i64 !ffi
+    (if (fx= f 600) 0
+      (let ((silent (run-upstream b f)))
+        (run-kernels b (fx+ f 1))
+        (if nan-vad (let ((nan (f64/ 0.0 0.0))) (st! (bufs-vad b) 0 nan) (st! (port b 1) 86 nan)) 0)
+        (score-audio b f 0)
+        (score-energy b (max-abs (bufs-ex b) 0 1e-6) 0)
+        (let* ((tr (port b 1)) (silent-a (c-lrintf (ld tr 87)))
+               (voiced-c (voiced (ld (bufs-vad b) 0))) (voiced-a (voiced (ld tr 86))))
+          (if (and (fx= silent-a silent) (fx= (c-lrintf (ld tr 88)) (ffi-read-i32 (bufs-st b) (MEMID)))) 0 (add! b 9 1.0))
+          (if (and (fx= silent 0) (fx= silent-a 0))
+            (progn (score-abs b 1 22 (bufs-feat b) 0 42) (score-abs b 2 64 (bufs-g b) 0 22))
+            0)
+          (cond ((and voiced-c voiced-a) (add! b 6 1.0)) (voiced-a (add! b 7 1.0)) (voiced-c (add! b 8 1.0)) (t 0)))
+        (run-frames b (fx+ f 1) nan-vad))))
+
+  ;; `10 log10` of a power ratio, floored at 1e-12.
+  (def- db ((num f64) (den f64)) -> f64 !ffi (f64* 10.0 (c-log10 (f64/ (f64+ num 1e-12) (f64+ den 1e-12)))))
+
+  ;; Inner product, and the energy of `est - alpha * ref`, over `n` samples.
+  (def- dot ((a int) (b int) (i i64) (n i64) (acc f64)) -> f64 !ffi
+    (if (fx= i n) acc (dot a b (fx+ i 1) n (f64+ acc (f64* (ld a i) (ld b i))))))
+
+  (def- residual ((ref int) (est int) (alpha f64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+    (if (fx= i n) acc
+      (let ((e (f64- (ld est i) (f64* alpha (ld ref i))))) (residual ref est alpha (fx+ i 1) n (f64+ acc (f64* e e))))))
+
+  ;; Scale-invariant SDR in dB over the 0 dB noisy speech, frames 360 to 477, of `est` delayed by `lag` frames.
+  (def- si-sdr ((b Bufs) (est int) (lag i64)) -> f64 !ffi
+    (let* ((cnt (fx* 118 480)) (ref (ffi-ptr-add (bufs-clean b) (fx* 4 (fx* 360 480))))
+           (x (ffi-ptr-add est (fx* 4 (fx* (fx+ 360 lag) 480))))
+           (e (dot ref ref 0 cnt 0.0)) (alpha (f64/ (dot ref x 0 cnt 0.0) (f64+ e 1e-12))))
+      (db (f64* (f64* alpha alpha) e) (residual ref x alpha 0 cnt 0.0))))
+
+  ;; Print one failed limit. Limits are written as what must hold, so a NaN fails them.
+  (def- limit ((ok bool) (what str) (got f64) (want str)) -> i64 !io
+    (if ok 0 (progn (print-err (cat "[FAIL] " what " " (str got) ", want " want)) 1)))
+
+  ;; Print the measurements and return the number of violated limits.
+  (def report ((b Bufs)) -> i64 (!io !ffi)
+    (let* ((snr-f (db (stat b 3) (stat b 4))) (snr-u (db (stat b 3) (stat b 5)))
+           (tp2 (f64* 2.0 (stat b 6)))
+           (f1 (f64/ tp2 (f64+ (f64+ (f64+ tp2 (stat b 7)) (stat b 8)) 1e-12)))
+           (sdr-in (si-sdr b (bufs-noisy b) 0)) (sdr-c (si-sdr b (bufs-out-c b) 1)) (sdr-a (si-sdr b (bufs-out-a b) 1))
+           (diff (fe/f-abs (f64- sdr-a sdr-c)))
+           (up-to (lambda ((x f64) (hi f64)) -> bool (or (f64< x hi) (f64= x hi)))))
+      (print (cat "PARITY ex_rel=" (str (stat b 0)) " feat_max=" (str (stat b 1)) " g_max=" (str (stat b 2))
+                  " snr_f=" (str snr-f) "dB snr_u=" (str snr-u) "dB f1=" (str f1) " state_err=" (str (f64->int (stat b 9)))
+                  " sdr_in=" (str sdr-in) " sdr_c=" (str sdr-c) " sdr_a=" (str sdr-a) " sdr_diff=" (str diff) "dB"))
+      (fx+ (fx+ (fx+ (limit (up-to (stat b 0) 1e-4) "Ex rel err" (stat b 0) "<= 1e-4")
+                     (limit (up-to (stat b 1) 2e-3) "feature max err" (stat b 1) "<= 2e-3"))
+                (fx+ (limit (up-to (stat b 2) 5e-3) "gain max err" (stat b 2) "<= 5e-3")
+                     (limit (up-to 45.0 snr-f) "fused SNR" snr-f ">= 45 dB")))
+           (fx+ (fx+ (limit (up-to 45.0 snr-u) "unfused SNR" snr-u ">= 45 dB")
+                     (limit (up-to 0.99 f1) "VAD F1" f1 ">= 0.99"))
+                (fx+ (limit (f64= (stat b 9) 0.0) "silence or memid mismatches" (stat b 9) "0")
+                     (limit (up-to diff 0.15) "SI-SDR difference" diff "<= 0.15 dB"))))))
+)

@@ -7,97 +7,13 @@
 ;;;   4. `w10b-full-program` (`16/32/48 kHz`, `fused` + `unfused`) passes all checks & 3-backend audits.
 ;;;   5. `w7-rnn-vad-program` silence, NaN/`+/-Inf` resilience, and irregular 128/112 split determinism via `sched`.
 ;;; Pure (`--strict-types --caps none -O2`). Returns 0 on pass, else 1-based failing group index.
-(import result :as res)
+;;; Implementation lives by topic under tests/audio_rt/opt_p21/rnn_vad_*.aln; this file keeps the original entry point.
 (import ml.math_pure :as mp)
-(import audio_rt.check :as ck)
-(import audio_rt.bounds :as bn)
-(import audio_rt.guards :as gd)
-(import audio_rt.work :as wk)
-(import audio_rt.sched :as sc)
-(import audio_rt.nodes_rnn_vad_fft :as rvfft)
 (import audio_rt.nodes_rnn_vad :as nrv)
-(import audio_rt.cert :as cert)
-(import audio_rt.cert_emit :as ce)
-(import audio_rt_test_helpers :only (first-fail rep-f fabs take-n))
-(import compiler.backend_helpers :only (emits-c11 check-wasm-and-a64))
-(import dsp.sample_helpers :only (all-finite drop-n sample-list finite-p finite-in-range-p))
-(import audio_rt_ref_helpers :only (start mono channel first-sample repeat-block process-trace f64v profile-cases))
-
-;; True when `p` passes `check`, `bounds`, `guards`, `work`, and `program-violations`.
-(def- check-ir ((p sc/Program)) -> bool
-  (let ((k (sc/program-kernel p)))
-    (and (null (ck/kernel-check-violations k))
-         (null (bn/kernel-bounds-violations k))
-         (null (gd/guard-violations k nil))
-         (null (wk/ceiling-violations k (sc/sched-template-costs p)))
-         (null (sc/program-violations p)))))
-
-;; True when `(pf, pu)` pass all IR verifiers, C11, audited Wasm32, audited AArch64 ELF + Mach-O,
-;; and profile-qualified (`_fused`/`_unfused`) Lean 4 certificate emission with zero source-rule violations.
-(def- check-3be ((pf sc/Program) (pu sc/Program)) -> bool
-  (and (check-ir pf)
-       (check-ir pu)
-       (emits-c11 pf)
-       (emits-c11 pu)
-       (check-wasm-and-a64 pf pu)
-       (match (ce/cert-for-program-profile pf) ((res/Ok s) (null (cert/cert-source-violations s))) (_ nil))
-       (match (ce/cert-for-program-profile pu) ((res/Ok s) (null (cert/cert-source-violations s))) (_ nil))))
-
-;; Generate the FloatS16-scale reference signal for the 480-point FFT.
-(def- fft-test-sig () -> (list f64)
-  (sample-list 0 480 (lambda ((i i64)) -> f64
-    (let ((fi (f64 i)))
-      (f64+ (f64* 4500.0 (mp/sin (f64* 0.173 fi)))
-            (f64+ (f64* 3100.0 (mp/cos (f64* 0.791 fi)))
-                  (f64* 1800.0 (mp/sin (f64* 2.13 fi)))))))))
-
-;; Exact `f64` DFT bin `k` (`Re . Im`) of 480-sample vector `xs`.
-(def- dft480-bin ((xs f64-vec) (k i64) (n i64) (sr f64) (sm f64)) -> (pair f64 f64)
-  (if (fx>= n 480) (cons sr sm)
-    (let* ((ang (f64/ (f64* -6.2831853071795864769 (f64 (fx* k n))) 480.0))
-           (x (f64-vec-ref xs n)))
-      (dft480-bin xs k (fx+ n 1) (f64+ sr (f64* x (mp/cos ang))) (f64+ sm (f64* x (mp/sin ang)))))))
-
-;; Compute `(err2 . ref2)` between PFFFT-ordered `got[0..479]` and exact `f64` DFT across all bins `k = 0..239`.
-(def- fft480-l2-loop ((xs f64-vec) (got f64-vec) (zero-nyq bool) (k i64) (err2 f64) (ref2 f64)) -> (pair f64 f64)
-  (if (fx>= k 240)
-    (let* ((nyq (if zero-nyq 0.0 (car (dft480-bin xs 240 0 0.0 0.0))))
-           (d (f64- (f64-vec-ref got 1) nyq)))
-      (cons (f64+ err2 (f64* d d)) (f64+ ref2 (f64* nyq nyq))))
-    (let* ((b (dft480-bin xs k 0 0.0 0.0))
-           (rr (car b)) (rm (cdr b)))
-      (if (fx= k 0)
-        (let ((d (f64- (f64-vec-ref got 0) rr)))
-          (fft480-l2-loop xs got zero-nyq 1 (f64+ err2 (f64* d d)) (f64+ ref2 (f64* rr rr))))
-        (let* ((dr (f64- (f64-vec-ref got (fxshl k 1)) rr))
-               (dm (f64- (f64-vec-ref got (fx+ (fxshl k 1) 1)) rm)))
-          (fft480-l2-loop xs got zero-nyq (fx+ k 1)
-                          (f64+ err2 (f64+ (f64* dr dr) (f64* dm dm)))
-                          (f64+ ref2 (f64+ (f64* rr rr) (f64* rm rm)))))))))
-
-;; Run `fft480-test-program` on `sig` and verify rel L2 error `< 1e-5` (plus exact `0.0` Nyquist when `zero-nyq`).
-(def- check-fft480-one ((sig (list f64)) (sv f64-vec) (fused bool) (zero-nyq bool)) -> bool
-  (let* ((p (rvfft/fft480-test-program fused zero-nyq))
-         (s0 (start p 24000))
-         (z (rep-f 480 0.0 nil))
-         (o0 (mono p s0 sig 480))
-         (o1 (mono p (sc/schedout-state o0) z 480))
-         (gv (f64v (channel o1 0)))
-         (lr (fft480-l2-loop sv gv zero-nyq 0 0.0 0.0))
-         (rel2 (f64/ (car lr) (f64+ (cdr lr) 1.0e-30))))
-    (and (check-ir p)
-         (if zero-nyq (f64= (f64-vec-ref gv 1) 0.0) t)
-         (f64< rel2 1.0e-10))))
-
-;; 1. 480-pt real FFT accuracy (`< 1e-5` rel L2 vs `f64` DFT) on both `fused` and `unfused` + 3-backend audit.
-(def- t-fft480 () -> bool
-  (let* ((sig (fft-test-sig))
-         (sv (f64v sig)))
-    (and (check-fft480-one sig sv t nil)
-         (check-fft480-one sig sv nil nil)
-         (check-fft480-one sig sv t t)
-         (check-fft480-one sig sv nil t)
-         (check-3be (rvfft/fft480-test-program t t) (rvfft/fft480-test-program nil t)))))
+(import audio_rt_test_helpers :only (first-fail fabs))
+(import audio_rt_ref_helpers :only (start mono channel f64v profile-cases))
+(import opt_p21.rnn_vad_fft :only (check-ir check-3be t-fft480))
+(import opt_p21.rnn_vad_runtime :only (t-w7-runtime t-w10b-runtime t-overdrive))
 
 ;; Exact `tanh(x)` in f64 for accuracy check.
 (def- f64-tanh ((x f64)) -> f64
@@ -151,79 +67,6 @@
 ;; 4. `W10b_full` passes IR checks + C11 + audited Wasm32 + audited AArch64 across 16/32/48 kHz.
 (def- t-w10b-full-backends () -> bool
   (profile-cases (list 16000 32000 48000) nrv/w10b-full-program check-3be))
-
-;; A 240-sample voiced-like harmonic block.
-(def- voiced-240 () -> (list f64)
-  (sample-list 0 240 (lambda ((i i64)) -> f64
-    (let ((t0 (f64/ (f64 i) 24000.0)))
-      (f64+ (f64* 0.15 (mp/sin (f64* 6.2831853 (f64* 180.0 t0))))
-            (f64* 0.10 (mp/sin (f64* 6.2831853 (f64* 540.0 t0)))))))))
-
-;; The speech probability must be finite and in [0, 1].
-(def- probability-p ((x f64)) -> bool (finite-in-range-p x 0.0 1.0))
-
-;; Advance the scheduler through one block split after frame 128.
-(def- split-block ((p sc/Program) (st sc/SchedState) (xs (list f64)) (n i64)) -> sc/SchedState
-  (let ((o (mono p st (take-n xs 128 nil) 128)))
-    (sc/schedout-state (mono p (sc/schedout-state o) (drop-n xs 128) (fx- n 128)))))
-
-;; Read the first sample from channel c of block k.
-(def- trace-sample ((blocks (list (list (list f64)))) (k i64) (c i64)) -> f64
-  (car (nth c (nth k blocks))))
-
-;; W7 silence, non-finite resilience and split determinism with 128/112 frames.
-(def- t-w7-runtime () -> bool
-  (let* ((p (nrv/w7-rnn-vad-program 24000 t))
-         (s0 (start p 24000))
-         (z (list (rep-f 240 0.0 nil)))
-         (v (list (voiced-240)))
-         (bad (cons (f64/ 0.0 0.0) (cons (f64/ 1.0 0.0) (rep-f 238 0.05 nil))))
-         (ys (process-trace p s0 (list z v (list bad) z z z) 240 nil))
-         (split (split-block p (split-block p s0 (car z) 240) (car v) 240))
-         (p-split (first-sample (mono p split (take-n bad 128 nil) 128) 0))
-         (p-voi (trace-sample ys 2 0)))
-    (and (f64= (trace-sample ys 0 0) 0.0) (f64= (trace-sample ys 1 0) 0.0)
-         (probability-p p-voi) (probability-p (trace-sample ys 3 0))
-         (f64= (trace-sample ys 5 0) 0.0)
-         (f64= p-voi p-split))))
-
-;; W7 and W10b at 16 kHz, including malformed audio and W10b split determinism with 128/32 frames.
-(def- t-w10b-runtime () -> bool
-  (let* ((p7 (nrv/w7-rnn-vad-program 16000 t))
-         (inf (f64/ 1.0 0.0))
-         (bad (cons (f64/ 0.0 0.0) (cons inf (cons (f64- 0.0 inf) (rep-f 157 0.04 nil)))))
-         (z (list (rep-f 160 0.0 nil)))
-         (st7 (repeat-block p7 (start p7 16000) (list bad) 160 1))
-         (q7 (first-sample (sc/sched-process p7 st7 z 160) 0))
-         (p10 (nrv/w10b-full-program 16000 t))
-         (s10 (start p10 16000))
-         (v (take-n (voiced-240) 160 nil))
-         (ys (process-trace p10 s10 (list (list v) (list bad) z (list v)) 160 nil))
-         (split (mono p10 (split-block p10 s10 v 160) (take-n bad 128 nil) 128)))
-    (and (probability-p q7)
-         (finite-p (trace-sample ys 3 0))
-         (probability-p (trace-sample ys 3 1))
-         (f64= (trace-sample ys 1 0) (first-sample split 0)))))
-
-;; A 160-sample alternating overdrive block.
-(def- overdrive-160 ((amp f64)) -> (list f64)
-  (sample-list 0 160 (lambda ((i i64)) -> f64
-    (if (fx= (fxand i 1) 0) amp (f64- 0.0 amp)))))
-
-;; Overdrive across 10.0, 1e16 and 1e35 must leave the audio and probabilities finite.
-(def- t-overdrive () -> bool
-  (let* ((p7 (nrv/w7-rnn-vad-program 16000 t))
-         (p10 (nrv/w10b-full-program 16000 t))
-         (z (list (rep-f 160 0.0 nil)))
-         (blocks (list (list (overdrive-160 10.0)) (list (overdrive-160 1.0e16))
-                       (list (overdrive-160 1.0e35)) z))
-         (a (process-trace p7 (start p7 16000) (append blocks (list z z)) 160 nil))
-         (b (cdr (process-trace p10 (start p10 16000) blocks 160 nil))))
-    (and (probability-p (trace-sample a 1 0)) (probability-p (trace-sample a 2 0))
-         (probability-p (trace-sample a 3 0)) (f64= (trace-sample a 5 0) 0.0)
-         (all-finite (car (nth 0 b))) (all-finite (car (nth 1 b))) (all-finite (car (nth 2 b)))
-         (probability-p (trace-sample b 0 1)) (probability-p (trace-sample b 1 1))
-         (probability-p (trace-sample b 2 1)))))
 
 ;; Main entry point.
 (def main () -> i64
