@@ -980,7 +980,7 @@
                           (any-line-starts-with (s/split-lines out) want)
                           (fx>= (s/index-of out want) 0)))))))
     (if ok
-      (print (cat "[PASS] " (at r 0) " (" (str (at r 4)) " ms)"))
+      (progn (print (cat "[PASS] " (at r 0) " (" (str (at r 4)) " ms)")) (echo-skips (s/split-lines out) 0))
       (let ((ls (s/split-lines (cat out "\n" (at r 3)))))
         (print (cat "[FAIL] " (at r 0) " (rc=" (str (at r 1))
                    (rc-timeout-label (at r 1))

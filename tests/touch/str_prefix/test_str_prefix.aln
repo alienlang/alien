@@ -30,11 +30,16 @@
 (def- exec ((argv (list str))) -> (pair i64 str) !exec
   (let ((r (sh/exec-timeout 300 nil argv nil))) (cons (at r 0) (cat (at r 1) (at r 2)))))
 
+;; Repeat each skipped check of a child that passed, so that the caller's log names it.
+(def- echo-skips ((lines (list str))) -> i64 !io
+  (cond ((null lines) 0)
+        (t (if (s/starts-with (car lines) "[SKIP]") (print (car lines)) nil) (echo-skips (cdr lines)))))
+
 ;; Run every command until one fails.
 (def- all-ok ((what str) (cmds (list (list str)))) -> bool (!io !exec)
   (or (null cmds)
       (let ((r (exec (car cmds))))
-        (if (= (car r) 0) (all-ok what (cdr cmds))
+        (if (= (car r) 0) (progn (echo-skips (s/split-lines (cdr r))) (all-ok what (cdr cmds)))
           (progn (print (cat "[FAIL] " what ": " (string-join (car cmds) " ") "\n" (cdr r))) nil)))))
 
 ;; Write the bytecode and direct ARM64 object; C11 compiler output is compiled from memory later.
@@ -139,8 +144,15 @@
 
 ;; Check the live C layout and test every byte against the shipped layout flag operations.
 (def- check-header-and-flags ((clang str)) -> i64 (!io !exec)
-  (must-pass "header and layout flags"
-    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/str_prefix/str_prefix_header.aln" clang)))
+  (let ((r (exec (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/str_prefix/str_prefix_header.aln" clang))))
+    (echo-skips (s/split-lines (cdr r)))
+    (if (and (= (car r) 0) (s/contains (cdr r) " header facts and shipped layout flags: all 256 bytes")) (ok "header and layout flags")
+      (fail (cat "header and layout flags:\n" (cdr r))))))
+
+;; The optional tools that this host lacks. Each prints its [SKIP] line where it is needed.
+(def- missing () -> (list str) (!fs-ro !exec)
+  (append (if (sh/which "valgrind") nil (list "valgrind")) (if (sh/which "gcc") nil (list "gcc"))
+          (if (sh/which "ld.lld") nil (list "ld.lld")) (if (sh/find-qemu-aarch64) nil (list "qemu-aarch64"))))
 
 ;; The verifier as it was before both operators: six string operations and their arities.
 (def- old-verifier ((text str)) -> str !try (swap (swap text "(if (= op 27) 8 17)" "(if (= op 27) 6 17)") "0xe7a5" "0x7a5"))
@@ -240,5 +252,6 @@
                        (+ (check-host clang dir htgt)
                           (if (or (null lld) (null qemu)) (progn (print "[SKIP] direct ARM64: ld.lld or qemu-aarch64 not found") 0)
                             (check-a64 clang lld qemu dir))))))
-         (print (if (= fails 0) "[PASS] test_str_prefix" (cat "[FAIL] test_str_prefix: " (str fails) " failure(s)")))
+         (print (if (= fails 0) (if (null (missing)) "[PASS] test_str_prefix"
+                                  (cat "[PASS-WITH-SKIPS] test_str_prefix, not found: " (string-join (missing) ", "))) (cat "[FAIL] test_str_prefix: " (str fails) " failure(s)")))
          (if (= fails 0) 0 1))))))

@@ -73,21 +73,29 @@
                        (same-pin "stat.st_size" 48 (if sz (car sz) nil)))
                     (progn (print "[SKIP] Linux ABI stat offsets: only x86-64 is pinned") 0))))))))
 
-(def- header-pins ((cc str) (dir str)) -> i64 (!io !exec !fs-ro)
+;; Only the macros can be read without debug info.
+(def- macro-rows ((expanded (map str str)) (rows (list (pair str i64)))) -> (list (pair str i64))
+  (cond ((null rows) nil)
+        ((h/macro? expanded (car (car rows))) (cons (car rows) (macro-rows expanded (cdr rows))))
+        (t (macro-rows expanded (cdr rows)))))
+
+(def- header-pins ((cc h/Compiler) (dir str)) -> i64 (!io !exec !fs-ro)
   (let* ((flags (list "-D_GNU_SOURCE" "-include" "sys/socket.h" "-include" "netinet/in.h" "-include" "netinet/tcp.h"
                       "-include" "poll.h" "-include" "time.h" "-include" "errno.h" "-include" "signal.h"
                       "-include" "fcntl.h" "-include" "stddef.h" "-include" "sys/stat.h" "-include" "pthread.h"))
-         (info (dw/read-info (h/compile-info cc t flags (cat dir "/posix-header-pins") nil)))
+         (text (h/compile-info cc flags (cat dir "/posix-header-pins") nil)) (info (dw/read-info (or text "")))
          (rows (constant-rows))
-         (expanded (h/expanded-macros cc flags (probe/each (lambda ((r (pair str i64))) -> str (car r)) rows)))
-         (bad (+ (check-constants info expanded rows)
+         (expanded (h/expanded-macros (h/compiler-path cc) flags (probe/each (lambda ((r (pair str i64))) -> str (car r)) rows)))
+         (rows (if (null text) (macro-rows expanded rows) rows))
+         (bad (if (null text) (check-constants info expanded rows) (+ (check-constants info expanded rows)
                  (same-pin "pthread_t" 8 (dw/byte-size info (dw/named info "typedef" "pthread_t") 8))
                  (check-record info "sockaddr_in" 16 (list (cons "sin_family" 0) (cons "sin_port" 2) (cons "sin_addr" 4)))
                  (check-record info "linger" 8 (list (cons "l_linger" 4)))
                  (check-record info "timespec" 16 (list (cons "tv_nsec" 8)))
                  (check-record info "pollfd" 8 (list (cons "events" 4) (cons "revents" 6)))
-                 (stat-pins info))))
-    (if (= bad 0) (print "PASS Linux socket constants and layouts against system headers") nil)
+                 (stat-pins info)))))
+    (if (= bad 0) (print (if (null text) (cat "PASS " (str (len rows)) " Linux socket macros against system headers")
+                           "PASS Linux socket constants and layouts against system headers")) nil)
     bad))
 
 ;; Compile the test caller independently of the object whose faults it must detect.
@@ -122,10 +130,10 @@
             (progn (print (cat "CAUGHT " name ": " expected)) 0)
             (progn (print-err (cat "SURVIVED " name " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) 1)))))))
 
-;; Live Valgrind runs complement the deterministic missing-join result check.
-(def- valgrind ((bin str)) -> i64 (!io !exec !fs-ro)
-  (let ((vg (sh/which "valgrind")))
-    (if (null vg) (progn (print "[SKIP] POSIX/thread Valgrind: valgrind not found") 77)
+;; Live Valgrind runs complement the deterministic missing-join result check. A host without it has nothing to count.
+(def- valgrind ((vg (? str)) (bin str)) -> i64 (!io !exec !fs-ro)
+  (let ((vg (or vg "")))
+    (if (equal vg "") 0
       (let* ((argv (vgs/valgrind-argv vg (sh/dirname bin) (list "--error-exitcode=97" "--leak-check=full" bin)))
              (r (sh/exec-timeout 60 nil argv ""))
              (v (vec (at r 0) (at r 1) (at r 2))))
@@ -138,44 +146,67 @@
     ((equal (sh/basename (car paths)) name) (car paths))
     (t (object-named (cdr paths) name))))
 
+;; A skipped part is not a failure, and the last line may not hide it.
+(def- verdict ((bad i64) (skips (list str))) -> (pair i64 str)
+  (cond ((not (= bad 0)) (cons 1 (cat "[FAIL] POSIX_FAULTS: " (str bad) " failed checks")))
+        ((null skips) (cons 0 "PASS_POSIX_FAULTS 5/5"))
+        (t (cons 0 (cat "[PASS-WITH-SKIPS] POSIX_FAULTS 5/5, NOT verified: " (string-join skips ", "))))))
+
+;; Announce each missing tool once and name the part that needs it.
+(def- skipped ((tool str) (found (? str)) (part str)) -> (list str) !io
+  (if (null found) (progn (print (cat "[SKIP] " part ": " tool " not found")) (list part)) nil))
+
 ;; Pin, cross-compile, run controls, then require each of the five injected faults to be caught.
-(def- run-all ((cc str) (dir str)) -> i64 (!io !exec !fs-ro !fs-rw !fs)
+(def- run-all ((path str) (dir str)) -> i64 (!io !exec !fs-ro !fs-rw !fs)
   (let* ((modes '("pthread" "posix"))
+         (c (h/look-up path))
+         (cc path)
+         (vg (sh/which "valgrind"))
+         (skips (append (skipped "valgrind" vg "POSIX/thread Valgrind")
+                        (skipped "llvm-dwarfdump" (h/compiler-dumper c) "Linux socket layouts and enumerators")))
          (objs (abi/objects modes "x86-64-linux" dir))
          (apple (abi/objects (cons "release" modes) "aarch64-apple-darwin" dir))
-         (pobj (object-named objs "posix.o")) (tobj (object-named objs "thread.o"))
-         (psrc (cat (sh/dirname pobj) "/posix.als")) (tsrc (cat (sh/dirname tobj) "/thread.als"))
-         (_ (object-named apple "posix.o")) (_ (object-named apple "thread.o"))
+         (pobj (object-named objs "posix.o"))
+         (tobj (object-named objs "thread.o"))
+         (psrc (cat (sh/dirname pobj) "/posix.als"))
+         (tsrc (cat (sh/dirname tobj) "/thread.als"))
+         (_ (object-named apple "posix.o"))
+         (_ (object-named apple "thread.o"))
          (_ (print "PASS Linux and Apple POSIX/thread object compilation and IR verification"))
-         (ptest (cat dir "/posix-test.o")) (ttest (cat dir "/thread-test.o"))
+         (ptest (cat dir "/posix-test.o"))
+         (ttest (cat dir "/thread-test.o"))
          (stub (cat dir "/thread-stub.o"))
-         (p (+ (header-pins cc dir)
+         (p (+ (header-pins c dir)
                (caller (list "--caps" "ffi,io,fs-ro" "--file" "tests/touch/c11/posix_tests/test_posix_abi.aln") ptest)
                (caller (list "--caps" "ffi,io" "--file" "tests/touch/c11/posix_tests/test_thread_abi.aln") ttest)
                (check "Delayed worker boundary" (leaf "tests/touch/c11/posix_tests/thread_stub.als" stub)))))
-    (if (not (= p 0)) 1
+    (if (not (= p 0))
+      1
       (let* ((pr (check "Live Linux socket contracts" (link-run cc pobj ptest nil (cat dir "/posix-test"))))
              (tr (check "Live delayed worker join" (link-run cc tobj ttest (list stub) (cat dir "/thread-test")))))
-        (if (not (= (+ pr tr) 0)) 1
-          (let ((bad (+
-                 (valgrind (cat dir "/posix-test")) (valgrind (cat dir "/thread-test"))
-                 (fault cc dir "wrong-option" psrc "(def- tp-rcvbuf () -> i32 (return 8))"
-                   "(def- tp-rcvbuf () -> i32 (return 7))" ptest nil "FAIL SO_RCVBUF option value")
-                 (fault cc dir "missing-close" psrc "(progn (p-close fd) (return -1))"
-                   "(return -1)" ptest nil "FAIL failed connect closes descriptor")
-                 (fault cc dir "wrong-byte-order" psrc
-                   "(field-put! TestSockaddr port a (call-leaf tp-swap16 port))"
-                   "(field-put! TestSockaddr port a (bit-and port 65535))" ptest nil "FAIL dial network byte order and accept")
-                 (fault cc dir "no-join" tsrc "(t-join thread 0)" "0"
-                   ttest (list stub) "FAIL delayed worker must join before copying results")
-                 (fault cc dir "ignored-errno" psrc "(return (ptr-load-i32 (tp-errno-address) 0))"
-                   "(return 0)" ptest nil "FAIL errno propagated"))))
-            (if (= bad 0) (progn (print "PASS_POSIX_FAULTS 5/5") 0) 1)))))))
+        (if (not (= (+ pr tr) 0))
+          1
+          (let* ((bad (+
+                  (valgrind vg (cat dir "/posix-test")) (valgrind vg (cat dir "/thread-test"))
+                  (fault cc dir "wrong-option" psrc "(def- tp-rcvbuf () -> i32 (return 8))"
+                    "(def- tp-rcvbuf () -> i32 (return 7))" ptest nil "FAIL SO_RCVBUF option value")
+                  (fault cc dir "missing-close" psrc "(progn (p-close fd) (return -1))"
+                    "(return -1)" ptest nil "FAIL failed connect closes descriptor")
+                  (fault cc dir "wrong-byte-order" psrc
+                    "(field-put! TestSockaddr port a (call-leaf tp-swap16 port))"
+                    "(field-put! TestSockaddr port a (bit-and port 65535))" ptest nil "FAIL dial network byte order and accept")
+                  (fault cc dir "no-join" tsrc "(t-join thread 0)" "0"
+                    ttest (list stub) "FAIL delayed worker must join before copying results")
+                  (fault cc dir "ignored-errno" psrc "(return (ptr-load-i32 (tp-errno-address) 0))"
+                    "(return 0)" ptest nil "FAIL errno propagated")))
+                 (v (verdict bad skips)))
+            (print (cdr v))
+            (car v)))))))
 
 ;; The runner is Linux-only; Apple compilation is explicitly not an Apple runtime test.
-(def xa-cli-main () -> i64 (!io !exec !fs-ro !fs-rw !fs)
-  (let* ((_ (abi/start-at-root "test_posix_faults.aln")) (args (cdr (sys-argv))) (dir (if (= (len args) 1) (car args) "/tmp/touch-posix-tests"))
-         (cc (sh/which "clang")))
-    (if (or (null cc) (not (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Linux")))
-      (progn (print "[SKIP] Linux POSIX fault suite: requires Linux and clang") 77)
-      (progn (sh/mkdir-p dir) (run-all cc dir)))))
+(def xa-cli-main () -> i64 (!io !exec !fs-ro !fs-rw !fs !try)
+  (let* ((_ (abi/start-at-root "test_posix_faults.aln")) (args (cdr (sys-argv))) (cc (sh/which "clang")))
+    (cond ((or (null cc) (not (equal (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)) "Linux x86_64")))
+           (print "[SKIP] Linux POSIX fault suite: requires x86-64 Linux and clang") 77)
+          ((= (len args) 1) (sh/mkdir-p (car args)) (run-all cc (car args)))
+          (t (sh/with-temp-dir "touch-posix-faults" (lambda ((dir str)) -> i64 (run-all cc dir)))))))

@@ -108,11 +108,9 @@
                    (list "-Dstatic=" "-Dinline=" "-Iext/touch/core"
                          "-include" "am_aot_rt.h" "-include" "am_arena.h" "-include" "am_mem.h"
                          "-x" "c" "-c" "/dev/null" "-o" raw))))
-         (tool (if (= c1 0) (find-clang-tool clang "llvm-objcopy") nil))
-         (tool (if (null tool) (sh/sys-which "llvm-objcopy") tool))
-         (tool (if (null tool) (sh/sys-which "objcopy") tool)))
+         (tool (if (= c1 0) (find-objcopy clang) nil)))
     (cond ((not (= c1 0)) nil)
-          ((null tool) (progn (print-err "[FAIL] Phase 0 C helpers: llvm-objcopy not found") nil))
+          ((null tool) (progn (print-err "[FAIL] Phase 0 C helpers: the caller has to look for objcopy") nil))
           (t (let ((c2 (run (cat "Phase 0 C helpers prefix (" tag ")")
                           (list tool "--prefix-symbols=c_" raw pref))))
                (cond ((not (= c2 0)) nil)
@@ -141,7 +139,7 @@
 (def- phase0 ((dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((alien-bin (cat dir "/phase0-alien"))
          (c-bin (cat dir "/phase0-c"))
-         (clang-opt (find-clang))
+         (clang-opt (find-clang)) (cc (or clang-opt "")) (c? (and (not (equal cc "")) (not (null (find-objcopy cc)))))
          (f1 (run "Phase 0 Alien contract compile"
                (list "build/alien" "--lib-dir" "lib" "--strict-types"
                      "--caps" "io" "--file"
@@ -150,25 +148,25 @@
                (run "Phase 0 Alien contracts" (list alien-bin "--call" "main"))
                1))
          (p0-o (cat dir "/phase0_c.o"))
-         (f3a (if (null clang-opt)
+         (f3a (if (not c?)
                 0
                 (build-aln-obj "Phase 0 C11 contracts" "tests/touch/c11/test_phase0_c.aln" "ffi,io" p0-o)))
          (auth (cat dir "/phase0-auth.o"))
          (stub (cat dir "/phase0-stub.o"))
-         (fc (if (or (null clang-opt) (not (= f3a 0))) 0 (build-phase0-auth "-O2" auth stub)))
+         (fc (if (or (not c?) (not (= f3a 0))) 0 (build-phase0-auth "-O2" auth stub)))
          (facts (if (null clang-opt) 0
                   (run "Phase 0 header ABI assertions"
                     (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/c11/touch_abi_check.aln" "--facts" clang-opt))))
          (f3 (cond
-               ((null clang-opt) (progn (print "[SKIP] Phase 0 C11 contracts: clang not found") 0))
+               ((not c?) (progn (print (cat "[SKIP] Phase 0 C11 contracts: " (if (null clang-opt) "clang" "llvm-objcopy or objcopy") " not found")) facts))
                ((not (= (+ f3a fc facts) 0)) 1)
-               (t (let ((h (build-c-helpers clang-opt dir nil)))
+               (t (let ((h (build-c-helpers cc dir nil)))
                     (cond ((null h) 1)
                           (t (run "Phase 0 C11 contract compile"
-                               (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" p0-o auth stub h)
+                               (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" p0-o auth stub h)
                                        (test-abi dir '("phase0")) (list "-o" c-bin)))))))))
          (f4 (cond
-               ((null clang-opt) 0)
+               ((not c?) 0)
                ((= f3 0) (run "Phase 0 C11 contracts" (list c-bin)))
                (t 1)))
          ;; Run the same cases with the bridge compiled freestanding (-ffreestanding makes __STDC_HOSTED__ 0, and
@@ -177,17 +175,17 @@
          ;; am_arena_alloc_obj_uninit.
          (free-bin (cat dir "/phase0-c-free"))
          (f8 (cond
-               ((null clang-opt) 0)
+               ((not c?) 0)
                ((not (= (+ f3a fc) 0)) 1)
-               (t (let ((hf (build-c-helpers clang-opt dir t)))
+               (t (let ((hf (build-c-helpers cc dir t)))
                     (cond ((null hf) 1)
                           (t (run "Phase 0 C11 freestanding contract compile"
-                               (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                               (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                              "-ffreestanding" "-fno-builtin"
                                              p0-o auth stub hf)
                                        (test-abi dir '("phase0")) (list "-o" free-bin)))))))))
          (f9 (cond
-               ((null clang-opt) 0)
+               ((not c?) 0)
                ((= f8 0) (run "Phase 0 C11 contracts (freestanding byte loop)" (list free-bin)))
                (t 1)))
          (f5 (run "Phase 0 protocol codegen drift check"
@@ -1371,8 +1369,8 @@
 ;; Link -Os archives into apps that own strong functions named like the shared helpers. The helper
 ;; contracts and the compact-slab suite (`slab-o`, `args`) must still get the engine's own copies.
 (def- app-symbol-gate ((dir str) (cc str) (srcs (list str)) (slab-o str) (args (list str))) -> i64 (!io !exec !fs !fs-ro)
-  (if (or (null (sh/sys-which "ar")) (null (sh/sys-which "nm")))
-    (progn (print "[SKIP] Size-build archive with app-owned helper names: ar or nm not found") 0)
+  (if (or (null (sh/sys-which "ar")) (null (sh/sys-which "nm")) (null (find-objcopy cc)))
+    (progn (print "[SKIP] Size-build archive with app-owned helper names: ar, nm or objcopy not found") 0)
     (let* ((pre (cat dir "/app-names-"))
            (app (cat pre "leaf.o"))
            (p0-o (cat pre "phase0.o"))
@@ -2328,12 +2326,12 @@
 (def- port-fault-suite ((dir str)) -> i64 (!io !exec !fs-ro)
   (let ((cc (find-clang)))
     (if (and (equal (dbm-host-alien-target) "x86-64-linux") cc
-             (sh/which "valgrind") (sh/which "unshare") (sh/which "ld.lld") (sh/find-qemu-aarch64))
-      (if (= (at (sh/exec-cmd (list "unshare" "--user" "--map-current-user" "--pid" "--fork" "--kill-child" "--" "true") "") 0) 0)
+             (sh/which "valgrind") (find-objcopy cc) (sh/which "ld.lld") (sh/find-qemu-aarch64))
+      (if (pid-namespace)
         (run "Phase 0 and animation adapter faults"
           (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/abi_s/test_ports.aln" dir cc))
         (progn (print "[SKIP] Phase 0 and animation adapter faults: PID namespace unavailable") 0))
-      (progn (print "[SKIP] Phase 0 and animation adapter faults: requires x86-64 Linux, Clang, Valgrind, QEMU and ld.lld") 0))))
+      (progn (print "[SKIP] Phase 0 and animation adapter faults: requires x86-64 Linux, Clang, Valgrind, objcopy, QEMU and ld.lld") 0))))
 
 ;; Shard 1 (disjoint scratch root/phase0, cli, kotlin_turn_runner): Phase 0, Wave 1C, CLI, web bundler, Kotlin & host sources.
 (def- run-shard-1 ((root str)) -> i64 (!io !fs !fs-ro !exec !try)

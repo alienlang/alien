@@ -13,7 +13,7 @@
           build-aln-obj find-clang-tool dbm-host-alien-target
           resolve-host-cc resolve-clang resolve-llvm-tool resolve-lld
           resolve-host-cc-with resolve-clang-with resolve-llvm-tool-with
-          compiler-search-dirs compiler-child-path find-clang-with)
+          compiler-search-dirs compiler-child-path find-clang-with pid-namespace find-objcopy)
 
   ;; Keep the C11 kernel list explicit so unrelated files cannot enter a gate.
   (def core-srcs () -> (list str)
@@ -69,6 +69,11 @@
                   "--show-leak-kinds=all" "-q"))
           argv))
       (progn (print (cat "[SKIP] " label ": valgrind not found")) 0)))
+
+  ;; The command prefix that runs a damaged program in its own PID namespace, or nil where the host forbids or lacks that.
+  (def pid-namespace () -> (? (list str)) !exec
+    (let ((argv (list "unshare" "--user" "--map-current-user" "--pid" "--fork" "--kill-child" "--")))
+      (if (= (at (sh/exec-cmd (append argv (list "true")) "") 0) 0) argv nil)))
 
   ;; Reject release artifacts containing any hot-reload entrypoint.
   (def audit-no-reload ((label str) (bin str) (dynamic bool)) -> i64 (!io !exec)
@@ -753,6 +758,10 @@
   ;; Backwards-compatible single-path LLVM tool lookup delegates to the canonical full-argv resolver.
   (def find-clang-tool ((clang str) (tool str)) -> (? str) (!fs-ro !exec)
     (resolve-llvm-tool (list clang) tool))
+
+  ;; An objcopy that can rename symbols: beside Clang, LLVM's, then the one of binutils.
+  (def find-objcopy ((clang str)) -> (? str) (!fs-ro !exec)
+    (or (find-clang-tool clang "llvm-objcopy") (sh/which "llvm-objcopy") (sh/which "objcopy")))
 
   ;; Resolve the Alien --target triple for the current host OS and architecture.
   (def dbm-host-alien-target () -> str !exec
