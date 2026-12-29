@@ -459,7 +459,7 @@
                        "[PASS] text-ops: GEMM tails, bias, bounds and aliases, ")
             (mlm-check t0 "rt_kernel_unit (sample)"
                        (list (art wd t0 "ampk_rt_kernel_unit") "--sample" (cat rdir "/sampler_vectors.txt"))
-                       "[PASS] sampler oracle: 76 vectors bit-exact with ref_sample.aln")
+                       "[PASS] sampler oracle: 78 vectors bit-exact with ref_sample.aln")
             (mlm-check t0 "rt_runtime_alien (e2e llama 4t)"
                        (list (art wd t0 "ampk_rt_runtime_alien") "--e2e" (cat rdir "/synth_llama.ampk") "4" "0" "path")
                        "[PASS] e2e")
@@ -898,7 +898,7 @@
           (vg-check vg "ml_mobile rt_kernel_unit (text-ops)" 300 "[PASS] text-ops: GEMM tails, bias, bounds and aliases, "
                     (list (art wd trap "ampk_rt_kernel_unit") "--text-ops"))
           (vg-check vg "ml_mobile rt_kernel_unit (sample)" 300
-                    "[PASS] sampler oracle: 76 vectors bit-exact with ref_sample.aln"
+                    "[PASS] sampler oracle: 78 vectors bit-exact with ref_sample.aln"
                     (list (art wd trap "ampk_rt_kernel_unit") "--sample" (cat wd "/mlm-runtime/sampler_vectors.txt")))
           (vg-check-kinds vg "definite,indirect,possible" "ml_mobile rt_runtime_alien (e2e llama reader)" 300
                           "[PASS] e2e reader t=2 w=0"

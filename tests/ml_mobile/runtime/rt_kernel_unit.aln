@@ -819,6 +819,8 @@
 (extern-c c-exec-step "ampk_exec_step" ((m c-ptr) (pos u32) (n u32) (terminal i32)) -> i32)
 (extern-c c-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
 (extern-c c-store-kv-row "ampk_store_kv_row" ((m c-ptr) (src c-ptr) (dst c-ptr) (hd u32) (fmt u32)) -> i32)
+(extern-c c-tx-kv-row "ampk_tx_kv_row" ((src c-ptr) (dst c-ptr) (n i64) (fmt i64)) -> i64)
+(extern-c c-expdiff-row "ampk_expdiff_row_f32" ((sc c-ptr) (m f32) (n i64)) -> i64)
 
 ;; A hand-made model: one 64 KiB buffer, 128 KiB of weights and just the sections that the text operators read.
 (struct TextModel (m int) (plan int) (mem int) (tensors int) (meta int) (r2 int) (weights int) (scratch int) (rec int))
@@ -1253,6 +1255,66 @@
       (free-all (list src dst))
       ok)))
 
+;; Adversarial KV and exp boundaries: Q8_0 Inf and last good finite, F16 overflow and last good finite, F16 shift cap and rounding turn, AMPK exp clamp sides and exp infinity guard.
+;; F16 KV row with bits in lane 0 gives want in the first u16, or false.
+(def- f16-first-ok ((bits i64) (want i64)) -> bool (!ffi)
+  (let ((src (xalloc 256)) (dst (xalloc 128)))
+    (progn
+      (fill-x-f32 src 0 64 3)
+      (ffi-write-i32 src 0 bits)
+      (fill-words dst 0 32 7)
+      (let ((ok (and (fx= (c-tx-kv-row src dst 64 1) 0) (fx= (ffi-read-u16 dst 0) want))))
+        (free-all (list src dst))
+        ok))))
+
+;; Q8_0 KV row with bits in lane off returns want, or false.
+(def- q8-row-rc-ok ((off i64) (bits i64) (want i64)) -> bool (!ffi)
+  (let ((src (xalloc 256)) (dst (xalloc 128)))
+    (progn
+      (fill-x-f32 src 0 64 3)
+      (ffi-write-i32 src (fx* off 4) bits)
+      (let ((ok (fx= (c-tx-kv-row src dst 64 8) want)))
+        (free-all (list src dst))
+        ok))))
+
+;; F16 KV row with bits in lane 0 returns want, or false.
+(def- f16-row-rc-ok ((bits i64) (want i64)) -> bool (!ffi)
+  (let ((src (xalloc 256)) (dst (xalloc 128)))
+    (progn
+      (fill-x-f32 src 0 64 3)
+      (ffi-write-i32 src 0 bits)
+      (let ((ok (fx= (c-tx-kv-row src dst 64 1) want)))
+        (free-all (list src dst))
+        ok))))
+
+;; All eight KV and F16 boundary cases, each with its own failure line so no dropped result stays silent.
+(def- kv-boundary-ok ((_t TextModel)) -> bool (!io !ffi)
+  (and (text-check (q8-row-rc-ok 10 2139095040 5) "KV Q8 Inf in lane 10 rejects with 5")
+       (text-check (f16-row-rc-ok 1199566848 5) "KV F16 overflow 0x477ff000 rejects with 5")
+       (text-check (f16-first-ok 847249409 0) "KV F16 subnormal 0x32800001 rounds to zero")
+       ;; 0x1f000000 shifts past the cap, so it rounds to zero; 0x477fefff is the last finite F16; 0x33000000 and 0x33000001 straddle the rounding turn; 0x7f7fffff is the last good finite Q8 input.
+       (text-check (f16-first-ok 520093696 0) "KV F16 shift cap 0x1f000000 rounds to zero")
+       (text-check (f16-first-ok 1199566847 31743) "KV F16 last finite 0x477fefff gives 0x7bff")
+       (text-check (f16-first-ok 855638016 0) "KV F16 rounding turn 0x33000000 gives 0")
+       (text-check (f16-first-ok 855638017 1) "KV F16 rounding turn 0x33000001 gives 1")
+       (text-check (q8-row-rc-ok 0 2139095039 17) "KV Q8 last finite 0x7f7fffff returns 17")))
+
+;; Exp row with first score bits gives want bits, or false.
+(def- exp-first-ok ((bits i64) (want i64)) -> bool (!ffi)
+  (let ((sc (xalloc 16)))
+    (progn
+      (ffi-write-i32 sc 0 bits)
+      (ffi-write-i32 sc 4 1065353216)
+      (ffi-write-i32 sc 8 1065353216)
+      (ffi-write-i32 sc 12 1065353216)
+      (let ((ok (and (fx= (c-expdiff-row sc 0.0 4) 0) (fx= (ffi-read-u32 sc 0) want))))
+        (free-all (list sc))
+        ok))))
+
+;; Exp differences at the AMPK exp clamp and just above it, as well as at the largest finite value and +Inf, give zero, tiny, infinity and zero.
+(def- expdiff-ok () -> bool (!ffi)
+  (and (exp-first-ok 3268407732 0) (exp-first-ok 3268407731 1) (exp-first-ok 2139095039 2139095040) (exp-first-ok 2139095040 0)))
+
 ;; Only a terminal run computes LOGITS.
 (def- terminal-ok ((t TextModel)) -> bool (!ffi)
   (let* ((w (TextModel-weights t)) (r2 (TextModel-r2 t)) (out (ffi-ptr-add r2 4096)))
@@ -1356,6 +1418,8 @@
                   (text-check (all-halves-ok t 2) "attention over two rows changes a binary16 value")
                   (guarded-ok t 63) (guarded-ok t 64) (guarded-ok t 65)
                   (text-check (store-ok t) "KV rows of an unsupported type")
+                  (text-check (kv-boundary-ok t) "KV and F16 boundaries")
+                  (text-check (expdiff-ok) "exp clamp boundary")
                   (text-check (terminal-ok t) "LOGITS outside a terminal run")
                   (text-check (reject-ok t) "quantized LOGITS after a rejected input")
                   (text-check (fusion-ok t) "MATMUL fusion"))))
