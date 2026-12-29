@@ -1,0 +1,467 @@
+;;; Pure zero-GC RFC 3629 strict UTF-8 wire validator, scalar/UTF-16/ASCII inspector,
+;;; single-codepoint decoder, and canonical WHATWG Encoding Standard U+FFFD sanitizer
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, zero imports, non-mutual DAG
+;;; self-tail-recursive loops, Wasm32 `--wasm-no-tail-call` safe).
+;;;
+;;; Validator flags (bits 0..3; any bit outside 0..15 or negative returns -1):
+;;; - `FLAG_NONE` (0): strict RFC 3629 syntax only.
+;;; - `FLAG_FORBID_NUL` (1): reject U+0000 with -9.
+;;; - `FLAG_FORBID_BOM` (2): reject leading UTF-8 BOM (EF BB BF) at `start` with -10.
+;;; - `FLAG_FORBID_CTRL` (4): reject C0 controls except HT/LF/CR (0x09/0x0A/0x0D),
+;;;   DEL (0x7F), and C1 controls (U+0080..U+009F) with -11 (U+0000 reports -9 when
+;;;   `FLAG_FORBID_NUL` is also set).
+;;; - `FLAG_FORBID_NONCHAR` (8): reject Unicode noncharacters U+FDD0..U+FDEF and
+;;;   U+xxFFFE/U+xxFFFF across planes 0..16 with -11.
+;;;
+;;; Sanitizer flags (bit 0; any bit outside 0..1 or negative returns -1):
+;;; - `SAN_FLAG_STRIP_BOM` (1): strip a single leading UTF-8 BOM (EF BB BF) at `sp`.
+;;;
+;;; Error codes (-1..-11; `utf8-valid?` iff `rc == 0`):
+;;; -1 bad args/bounds/flags or short meta (< 10 slots); when `len >= 10`, all 10 slots
+;;;    are reset to `[0 0 0 0 0 -1 0 flags -1 -1]`; when `len < 10`, `meta` is left
+;;;    completely untouched (check `utf8-meta-rc`, not raw slot 8)
+;;; -2 unexpected continuation byte (0x80..0xBF)
+;;; -3 invalid lead byte (0xC0, 0xC1, 0xF5..0xFF)
+;;; -4 overlong encoding (0xE0 + 0x80..0x9F or 0xF0 + 0x80..0x8F)
+;;; -5 UTF-16 surrogate (0xED + 0xA0..0xBF)
+;;; -6 codepoint above U+10FFFF (0xF4 + 0x90..0xBF)
+;;; -7 truncated sequence at `end` (checked after any already-invalid prefix byte)
+;;; -8 bad continuation byte mid-sequence
+;;; -9 forbidden NUL (U+0000) under `FLAG_FORBID_NUL`
+;;; -10 forbidden leading BOM (EF BB BF) under `FLAG_FORBID_BOM`
+;;; -11 forbidden control character or Unicode noncharacter
+;;;
+;;; 10-slot reusable `!i64-vec` metadata layout:
+;;; [0] valid prefix byte length before first error (`end - start` on success)
+;;; [1] scalar (codepoint) count in valid prefix
+;;; [2] UTF-16 code unit count in valid prefix (2 per supplementary >= U+10000)
+;;; [3] ASCII-only flag (1 iff every byte in valid prefix is 0x00..0x7F; 1 if empty)
+;;; [4] leading-BOM flag (1 iff `buf[start..start+3)` is EF BB BF)
+;;; [5] max codepoint seen in valid prefix (-1 if no scalar decoded)
+;;; [6] 4-byte sequence count (scalars >= U+10000) in valid prefix
+;;; [7] flags passed by caller
+;;; [8] error code (0 on success, -1..-11 on first left-to-right failure)
+;;; [9] exact absolute error offset (start of failing sequence; -1 on success or -1)
+;;;
+;;; Zero-GC / library choice:
+;;; - `utf8-validate` (and `utf8-valid?`) allocates a fresh 10-slot meta vector via
+;;;   `utf8-meta-new`; use `utf8-validate-into` with a reused buffer for zero-alloc paths.
+;;; - Pick `utf8_checked` for strict zero-GC validation, exact error codes/offsets,
+;;;   policy flags, and WHATWG U+FFFD sanitization; pick `unicode_utf8` for much faster
+;;;   bulk plain-text validation when metadata and policy checks are not needed.
+;;;
+;;; Zero-alloc single-codepoint decoder (`utf8-decode-at`): returns unboxed packed
+;;; `(cp << 3) | byte_len` (>= 0) on valid UTF-8 or negative error code (-1..-8).
+;;; Use `utf8-decode-cp` / `utf8-decode-len` to extract `(codepoint, byte-len)` or
+;;; `(err-code, 0)` with zero heap allocation.
+;;;
+;;; Sanitizer (`utf8-sanitize-wire-size`, `utf8-sanitize-into`): replaces each maximal
+;;; subpart of an ill-formed subsequence (Unicode Ch. 3.9 / WHATWG Encoding 4.2) with
+;;; exact 3-byte U+FFFD (EF BF BD), leaves valid UTF-8 unchanged, checks exact-fit
+;;; destination room, and returns `out` completely untouched on any bounds/flag/room
+;;; error.
+(module utf8_checked
+  (export FLAG_NONE FLAG_FORBID_NUL FLAG_FORBID_BOM FLAG_FORBID_CTRL FLAG_FORBID_NONCHAR
+          SAN_FLAG_STRIP_BOM
+          utf8-meta-new utf8-meta-rc
+          utf8-validate-into utf8-validate utf8-valid?
+          utf8-decode-at utf8-decode-cp utf8-decode-len
+          utf8-sanitize-wire-size utf8-sanitize-into
+          utf8-err-msg)
+
+  ;; ==========================================================================
+  ;; 1. Policy Flags & Bounded Primitives
+  ;; ==========================================================================
+
+  ;; Default policy: strict RFC 3629 validation with no extra restrictions.
+  (def FLAG_NONE () -> i64 0)
+
+  ;; Reject U+0000 (NUL) with error code -9.
+  (def FLAG_FORBID_NUL () -> i64 1)
+
+  ;; Reject a leading UTF-8 BOM (EF BB BF) at `start` with error code -10.
+  (def FLAG_FORBID_BOM () -> i64 2)
+
+  ;; Reject C0 controls (except HT/LF/CR), DEL (0x7F), and C1 controls (U+0080..U+009F) with -11.
+  (def FLAG_FORBID_CTRL () -> i64 4)
+
+  ;; Reject Unicode noncharacters (U+FDD0..U+FDEF, U+xxFFFE, U+xxFFFF) with -11.
+  (def FLAG_FORBID_NONCHAR () -> i64 8)
+
+  ;; Sanitizer flag: strip a single leading UTF-8 BOM (EF BB BF) at `sp`.
+  (def SAN_FLAG_STRIP_BOM () -> i64 1)
+
+  ;; True when policy bit `bit` is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (not (fx= (fxand flags bit) 0)))
+
+  ;; True iff `[start..end)` is a valid subrange of a buffer of length `n`.
+  (def- check-bounds ((n i64) (start i64) (end i64)) -> bool
+    (and (>= n 0) (>= start 0) (<= start end) (<= end n)))
+
+  ;; True iff byte `b` is a valid UTF-8 continuation byte (0x80..0xBF).
+  (def- cont? ((b i64)) -> bool
+    (and (>= b 128) (<= b 191)))
+
+  ;; Safe single-byte read returning 0 when `i` is out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store leaving `out` unchanged when `wp` or `b` is out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe metadata slot write leaving `m` unchanged when `i` is out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; True iff `buf[pos..end)` begins with the 3-byte UTF-8 BOM EF BB BF.
+  (def- bom-at? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (>= pos 0)
+         (<= pos end)
+         (>= (- end pos) 3)
+         (= (get-u8 buf pos) 239)
+         (= (get-u8 buf (+ pos 1)) 187)
+         (= (get-u8 buf (+ pos 2)) 191)))
+
+  ;; ==========================================================================
+  ;; 2. Reusable 10-Slot Metadata Helpers
+  ;; ==========================================================================
+
+  ;; Allocate a fresh 10-slot metadata vector initialized to -1.
+  (def utf8-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Return validation status from `meta[8]` (0 on ok, -1..-11 on error; -1 if len < 10).
+  (def utf8-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (i64-vec-ref meta 8)))
+
+  ;; Write all 10 metadata slots into `meta` (no-op when `len < 10`).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+        5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+
+  ;; Reset all 10 metadata slots for a bad-args/bounds refusal (-1).
+  (def- meta-bad-args ((meta !i64-vec) (flags i64)) -> !i64-vec
+    (meta-write meta 0 0 0 0 0 -1 0 flags -1 -1))
+
+  ;; ==========================================================================
+  ;; 3. RFC 3629 Strict Decoder Leaf (Shared by Validator & Single-CP Decoder)
+  ;; ==========================================================================
+
+  ;; Decode a 2-byte UTF-8 sequence starting with `b` in 0xC2..0xDF at `pos`.
+  (def- decode-2 ((buf &u8-vec) (pos i64) (end i64) (b i64)) -> i64
+    (if (>= (+ pos 1) end)
+      -7
+      (let ((c1 (get-u8 buf (+ pos 1))))
+        (if (not (cont? c1))
+          -8
+          (fxor (fxshl (fxor (fxshl (fxand b 31) 6) (fxand c1 63)) 3) 2)))))
+
+  ;; Decode a 3-byte UTF-8 sequence starting with `b` in 0xE0..0xEF at `pos`.
+  ;; Checks `c1` before truncation of `c2` so overlong E0 80..9F and surrogate ED A0..BF
+  ;; report their exact error codes even when short at `end`.
+  (def- decode-3 ((buf &u8-vec) (pos i64) (end i64) (b i64)) -> i64
+    (if (>= (+ pos 1) end)
+      -7
+      (let ((c1 (get-u8 buf (+ pos 1))))
+        (cond
+          ((and (= b 224) (>= c1 128) (<= c1 159)) -4)
+          ((and (= b 237) (>= c1 160) (<= c1 191)) -5)
+          ((not (cont? c1)) -8)
+          ((>= (+ pos 2) end) -7)
+          (t
+           (let ((c2 (get-u8 buf (+ pos 2))))
+             (if (not (cont? c2))
+               -8
+               (fxor (fxshl (fxor (fxor (fxshl (fxand b 15) 12) (fxshl (fxand c1 63) 6))
+                                  (fxand c2 63)) 3) 3))))))))
+
+  ;; Decode a 4-byte UTF-8 sequence starting with `b` in 0xF0..0xF4 at `pos`.
+  ;; Checks `c1` before truncation of `c2`/`c3` so overlong F0 80..8F and >U+10FFFF
+  ;; F4 90..BF report their exact error codes even when short at `end`.
+  (def- decode-4 ((buf &u8-vec) (pos i64) (end i64) (b i64)) -> i64
+    (if (>= (+ pos 1) end)
+      -7
+      (let ((c1 (get-u8 buf (+ pos 1))))
+        (cond
+          ((and (= b 240) (>= c1 128) (<= c1 143)) -4)
+          ((and (= b 244) (>= c1 144) (<= c1 191)) -6)
+          ((not (cont? c1)) -8)
+          ((>= (+ pos 2) end) -7)
+          (t
+           (let ((c2 (get-u8 buf (+ pos 2))))
+             (cond
+               ((not (cont? c2)) -8)
+               ((>= (+ pos 3) end) -7)
+               (t
+                (let ((c3 (get-u8 buf (+ pos 3))))
+                  (if (not (cont? c3))
+                    -8
+                    (fxor (fxshl (fxor (fxor (fxshl (fxand b 7) 18) (fxshl (fxand c1 63) 12))
+                                       (fxor (fxshl (fxand c2 63) 6) (fxand c3 63))) 3) 4)))))))))))
+
+  ;; Internal strict RFC 3629 UTF-8 decoder leaf at `buf[pos..end)`.
+  ;; Returns packed `(codepoint << 3) | byte_len` (>= 0) on success, or error -1..-8.
+  (def- decode-step ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (< end 0) (>= pos end) (> end (u8-vec-len buf)))
+      -1
+      (let ((b (get-u8 buf pos)))
+        (cond
+          ((< b 128) (fxor (fxshl b 3) 1))
+          ((< b 192) -2)
+          ((< b 194) -3)
+          ((< b 224) (decode-2 buf pos end b))
+          ((< b 240) (decode-3 buf pos end b))
+          ((< b 245) (decode-4 buf pos end b))
+          (t -3)))))
+
+  ;; Decode one strict RFC 3629 UTF-8 scalar at `buf[pos..end)`.
+  ;; Returns packed `(codepoint << 3) | byte_len` (>= 0) on success, or error -1..-8.
+  (def utf8-decode-at ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (decode-step buf pos end))
+
+  ;; Extract scalar codepoint (0..0x10FFFF) from `utf8-decode-at`, or negative error code.
+  (def utf8-decode-cp ((decoded i64)) -> i64
+    (if (>= decoded 0) (fxshr decoded 3) decoded))
+
+  ;; Extract consumed byte length (1..4) from `utf8-decode-at`, or 0 on error.
+  (def utf8-decode-len ((decoded i64)) -> i64
+    (if (>= decoded 0) (fxand decoded 7) 0))
+
+  ;; ==========================================================================
+  ;; 4. Policy Checks & Fast ASCII-Scanning Validator
+  ;; ==========================================================================
+
+  ;; True iff scalar `cp` is a forbidden C0/DEL/C1 control (excluding HT/LF/CR).
+  (def- ctrl-forbidden? ((cp i64)) -> bool
+    (or (and (>= cp 0) (<= cp 31) (not (= cp 9)) (not (= cp 10)) (not (= cp 13)))
+        (= cp 127)
+        (and (>= cp 128) (<= cp 159))))
+
+  ;; True iff scalar `cp` is a Unicode noncharacter (U+FDD0..U+FDEF or U+xxFFFE/U+xxFFFF).
+  (def- nonchar-forbidden? ((cp i64)) -> bool
+    (or (and (>= cp 64976) (<= cp 65007))
+        (= (fxand cp 65534) 65534)))
+
+  ;; Check scalar policy flags; returns 0 if allowed, -9 (NUL), or -11 (ctrl/nonchar).
+  (def- policy-check ((cp i64) (flags i64)) -> i64
+    (cond
+      ((and (= cp 0) (flag-set? flags 1)) -9)
+      ((and (flag-set? flags 4) (ctrl-forbidden? cp)) -11)
+      ((and (flag-set? flags 8) (nonchar-forbidden? cp)) -11)
+      (t 0)))
+
+  ;; Fast self-tail-recursive ASCII span skipper used once `max-cp >= 127` and no
+  ;; NUL/CTRL flags are active; stops at `end` or the first byte >= 128.
+  (def- ascii-skip-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= rem 0) (>= i end)) i)
+      ((>= (get-u8 buf i) 128) i)
+      (t (ascii-skip-loop buf (+ i 1) end (- rem 1)))))
+
+  ;; Single self-tail-recursive RFC 3629 validator and inspector loop over `buf[i..end)`.
+  ;; Populates all 10 metadata slots on both completion and first left-to-right failure.
+  (def- validate-loop ((buf &u8-vec) (start i64) (i i64) (end i64) (flags i64)
+                       (scalars i64) (utf16 i64) (ascii i64) (bom i64)
+                       (max-cp i64) (n4 i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end)
+       (meta-write meta (- end start) scalars utf16 ascii bom max-cp n4 flags 0 -1))
+      ((<= rem 0)
+       (meta-write meta (- i start) scalars utf16 ascii bom max-cp n4 flags -1 -1))
+      (t
+       (let ((b (get-u8 buf i)))
+         (if (< b 128)
+           (if (and (= (fxand flags 5) 0) (>= max-cp 127))
+             (let* ((j (ascii-skip-loop buf (+ i 1) end (- end (+ i 1))))
+                    (cnt (- j i)))
+               (validate-loop buf start j end flags
+                              (+ scalars cnt) (+ utf16 cnt) ascii bom max-cp n4 meta (- rem cnt)))
+             (let ((prc (policy-check b flags)))
+               (if (< prc 0)
+                 (meta-write meta (- i start) scalars utf16 ascii bom max-cp n4 flags prc i)
+                 (validate-loop buf start (+ i 1) end flags
+                                (+ scalars 1) (+ utf16 1) ascii bom
+                                (if (> b max-cp) b max-cp) n4 meta (- rem 1)))))
+           (let ((d (decode-step buf i end)))
+             (if (< d 0)
+               (meta-write meta (- i start) scalars utf16 ascii bom max-cp n4 flags d i)
+               (let* ((cp (fxshr d 3))
+                      (w (fxand d 7))
+                      (prc (policy-check cp flags)))
+                 (if (< prc 0)
+                   (meta-write meta (- i start) scalars utf16 ascii bom max-cp n4 flags prc i)
+                   (let ((supp (>= cp 65536)))
+                     (validate-loop buf start (+ i w) end flags
+                                    (+ scalars 1) (+ utf16 (if supp 2 1)) 0 bom
+                                    (if (> cp max-cp) cp max-cp)
+                                    (if supp (+ n4 1) n4)
+                                    meta (- rem 1))))))))))))
+
+  ;; Zero-alloc strict RFC 3629 UTF-8 validator populating reusable 10-slot `meta`.
+  ;; Bad bounds, unknown flag bits, or short `meta` (< 10 slots) fail closed with -1.
+  (def utf8-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) meta)
+      ((or (not (check-bounds (u8-vec-len buf) start end))
+           (< flags 0)
+           (> flags 15))
+       (meta-bad-args meta flags))
+      (t
+       (let ((bom (if (bom-at? buf start end) 1 0)))
+         (if (and (= bom 1) (flag-set? flags 2))
+           (meta-write meta 0 0 0 1 1 -1 0 flags -10 start)
+           (validate-loop buf start start end flags 0 0 1 bom -1 0 meta (- end start)))))))
+
+  ;; Convenience strict RFC 3629 validator returning 0 on valid UTF-8 or -1..-11 on error.
+  (def utf8-validate ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (utf8-meta-rc (utf8-validate-into buf start end flags (utf8-meta-new))))
+
+  ;; Convenience boolean predicate returning true iff `buf[start..end)` is valid under `flags`.
+  (def utf8-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> bool
+    (= (utf8-validate buf start end flags) 0))
+
+  ;; ==========================================================================
+  ;; 5. Canonical WHATWG Maximal-Subpart U+FFFD Sanitizer
+  ;; ==========================================================================
+
+  ;; Single-pass classifier for `buf[pos..end)` given non-ASCII lead byte `b = buf[pos]`.
+  ;; Returns positive `2..4` for a valid RFC 3629 UTF-8 sequence length, or negative
+  ;; `-1..-3` (`-subpart_len`) for the maximal ill-formed subpart under Unicode Ch. 3.9 /
+  ;; WHATWG Encoding Standard 4.2. Keeps `sanitize-emit-loop` flat for PWF ownership.
+  (def- classify-seq ((buf &u8-vec) (pos i64) (end i64) (b i64)) -> i64
+    (cond
+      ((or (< b 194) (>= b 245) (>= (+ pos 1) end)) -1)
+      ((< b 224) (if (cont? (get-u8 buf (+ pos 1))) 2 -1))
+      (t
+       (let* ((c1 (get-u8 buf (+ pos 1)))
+              (b3 (< b 240))
+              (lo (cond ((= b 224) 160) ((= b 240) 144) (t 128)))
+              (hi (cond ((= b 237) 159) ((= b 244) 143) (t 191))))
+         (cond
+           ((or (< c1 lo) (> c1 hi)) -1)
+           ((>= (+ pos 2) end) -2)
+           ((not (cont? (get-u8 buf (+ pos 2)))) -2)
+           (b3 3)
+           ((>= (+ pos 3) end) -3)
+           ((cont? (get-u8 buf (+ pos 3))) 4)
+           (t -3))))))
+
+  ;; Self-tail-recursive exact output byte counter for WHATWG U+FFFD sanitization.
+  (def- sanitize-size-loop ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) acc)
+      ((<= rem 0) -1)
+      (t
+       (let ((b (get-u8 buf i)))
+         (if (< b 128)
+           (if (> acc 1152921504606846974)
+             -1
+             (sanitize-size-loop buf (+ i 1) end (+ acc 1) (- rem 1)))
+           (let ((s (classify-seq buf i end b)))
+             (cond
+               ((> s 0)
+                (if (> acc (- 1152921504606846975 s))
+                  -1
+                  (sanitize-size-loop buf (+ i s) end (+ acc s) (- rem 1))))
+               ((> acc 1152921504606846972) -1)
+               (t
+                (sanitize-size-loop buf (- i s) end (+ acc 3) (- rem 1))))))))))
+
+  ;; Exact output byte length of `utf8-sanitize-into` for `src[sp..end)`, or -1 on bad args/flags.
+  (def utf8-sanitize-wire-size ((src &u8-vec) (sp i64) (end i64) (flags i64)) -> i64
+    (if (or (not (check-bounds (u8-vec-len src) sp end)) (< flags 0) (> flags 1))
+      -1
+      (let ((start (if (and (flag-set? flags 1) (bom-at? src sp end)) (+ sp 3) sp)))
+        (sanitize-size-loop src start end 0 (- end start)))))
+
+  ;; Write the 3-byte UTF-8 encoding of U+FFFD (EF BF BD) at `out[wp..wp+3)`.
+  (def- put-fffd ((out !u8-vec) (wp i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 out wp 239) (+ wp 1) 191) (+ wp 2) 189))
+
+  ;; Copy `w` (`1..4`) raw bytes from `src[i..i+w)` to `out[wp..wp+w)`.
+  (def- copy-seq ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (w i64)) -> !u8-vec
+    (cond
+      ((= w 1) (put-u8 out wp (get-u8 src i)))
+      ((= w 2) (put-u8 (put-u8 out wp (get-u8 src i)) (+ wp 1) (get-u8 src (+ i 1))))
+      ((= w 3)
+       (put-u8 (put-u8 (put-u8 out wp (get-u8 src i))
+                       (+ wp 1) (get-u8 src (+ i 1)))
+               (+ wp 2) (get-u8 src (+ i 2))))
+      (t
+       (put-u8 (put-u8 (put-u8 (put-u8 out wp (get-u8 src i))
+                               (+ wp 1) (get-u8 src (+ i 1)))
+                       (+ wp 2) (get-u8 src (+ i 2)))
+               (+ wp 3) (get-u8 src (+ i 3))))))
+
+  ;; Self-tail-recursive WHATWG U+FFFD sanitizer emitter over pre-checked exact-fit span.
+  (def- sanitize-emit-loop ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (end i64)
+                            (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= rem 0) (>= i end)) out)
+      (t
+       (let ((b (get-u8 src i)))
+         (if (< b 128)
+           (sanitize-emit-loop (put-u8 out wp b) (+ wp 1) src (+ i 1) end (- rem 1))
+           (let ((s (classify-seq src i end b)))
+             (if (> s 0)
+               (sanitize-emit-loop (copy-seq out wp src i s) (+ wp s) src (+ i s) end (- rem 1))
+               (sanitize-emit-loop (put-fffd out wp) (+ wp 3) src (- i s) end (- rem 1)))))))))
+
+  ;; Emit canonical WHATWG maximal-subpart U+FFFD sanitized UTF-8 from `src[sp..end)`
+  ;; into `out` at `wp`. Validates `wp`, `src` bounds, flags, and room before scanning
+  ;; or writing; returns `out` completely untouched on any error.
+  (def utf8-sanitize-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (end i64)
+                           (flags i64)) -> !u8-vec
+    (let ((dlen (u8-vec-len out)))
+      (cond
+        ((or (< wp 0) (> wp dlen)
+             (not (check-bounds (u8-vec-len src) sp end))
+             (< flags 0) (> flags 1))
+         out)
+        (t
+         (let* ((start (if (and (flag-set? flags 1) (bom-at? src sp end)) (+ sp 3) sp))
+                (room (- dlen wp)))
+           (if (> (- end start) room)
+             out
+             (let ((sz (sanitize-size-loop src start end 0 (- end start))))
+               (if (or (< sz 0) (> sz room))
+                 out
+                 (sanitize-emit-loop out wp src start end (- end start))))))))))
+
+  ;; ==========================================================================
+  ;; 6. Diagnostics
+  ;; ==========================================================================
+
+  ;; Human-readable diagnostic string for validation error codes 0 and -1..-11.
+  (def utf8-err-msg ((code i64)) -> str
+    (case code
+      (0 "ok")
+      (-1 "utf8_checked: invalid bounds, args, flags, or short meta")
+      (-2 "utf8_checked: unexpected continuation byte")
+      (-3 "utf8_checked: invalid lead byte")
+      (-4 "utf8_checked: overlong encoding")
+      (-5 "utf8_checked: UTF-16 surrogate codepoint")
+      (-6 "utf8_checked: codepoint above U+10FFFF")
+      (-7 "utf8_checked: truncated UTF-8 sequence")
+      (-8 "utf8_checked: bad continuation byte mid-sequence")
+      (-9 "utf8_checked: forbidden NUL byte")
+      (-10 "utf8_checked: forbidden leading UTF-8 BOM")
+      (-11 "utf8_checked: forbidden control character or noncharacter")
+      (else "utf8_checked: unknown validation error"))))
