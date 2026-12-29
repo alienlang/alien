@@ -638,6 +638,116 @@
               (equal (pvec-ref blooms 0) (want 0))
               (equal (pvec-ref blooms 1) (want 1))))))))
 
+;; True when f64 lanes d[i..n) equal (f64 vals[i]) lane by lane (i64->f64 is never NaN, so f64= is exact).
+(def- f64-lanes-eq-p ((d f64-vec) (vals i64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (f64= (f64-vec-ref d i) (f64 (i64-vec-ref vals i))) (f64-lanes-eq-p d vals (fx+ i 1) n))))
+
+;; True when some validity lane of v[0..n) is 0 (NULL).
+(def- has-null-p ((v i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((fx= (i64-vec-ref v i) 0) t)
+    (t (has-null-p v (fx+ i 1) n))))
+
+;; Ascending pks 1..n for single-column ColSegments (pk values are unchecked on that path).
+(def- iota-pks ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (iota-pks (i64-vec-set v i (fx+ i 1)) (fx+ i 1) n)))
+
+;; True when a 1-column F64 stripe over vals/valid packs exact lanes with the reference bitmap.
+(def- f64-stripe-exact-p ((vals i64-vec) (valid i64-vec)) -> bool
+  (let* ((n (i64-vec-len vals))
+         (cols (pvec-push (pvec-empty) (dws/make-dwcoldef "v" (dws/DwF64) nil)))
+         (sc (dws/make-dwschema "s" cols (pvec-empty) 0))
+         (seg (dbst/make-colsegment "u" 1 1 1 (iota-pks (i64-vec-make n 0) 0 n) vals valid)))
+    (match (br/db-colseg->dw-stripe sc seg)
+      ((res/Err _) nil)
+      ((res/Ok st)
+       (match (pvec-ref (dwc/dwchunk-cols (pvec-ref (dwc/dwstripe-chunks st) 0)) 0)
+         ((dwc/ChunkF64 d b)
+          (and (f64-lanes-eq-p d vals 0 n)
+               (if (has-null-p valid 0 n)
+                 (and (not (null b))
+                      (lanes-eq-p b (ref-bitmap valid 0 n (i64-vec-make (dwc/dw-valid-words n) 0)) 0))
+                 (null b))))
+         (_ nil))))))
+
+;; True when a 2-column (I64 pk, F64 val) stripe packs both lanes exactly.
+(def- f64-pk-stripe-exact-p ((pks i64-vec) (vals i64-vec) (valid i64-vec)) -> bool
+  (let* ((n (i64-vec-len vals))
+         (cols (pvec-push (pvec-push (pvec-empty) (dws/make-dwcoldef "id" (dws/DwI64) nil))
+                           (dws/make-dwcoldef "v" (dws/DwF64) nil)))
+         (sc (dws/make-dwschema "s" cols (pvec-push (pvec-empty) 0) 0))
+         (seg (dbst/make-colsegment "u" 1 1 1 pks vals valid)))
+    (match (br/db-colseg->dw-stripe sc seg)
+      ((res/Err _) nil)
+      ((res/Ok st)
+       (let ((cs (dwc/dwchunk-cols (pvec-ref (dwc/dwstripe-chunks st) 0))))
+         (and (match (pvec-ref cs 0) ((dwc/ChunkI64 d _) (lanes-eq-p d pks 0)) (_ nil))
+              (match (pvec-ref cs 1) ((dwc/ChunkF64 d _) (f64-lanes-eq-p d vals 0 n)) (_ nil))))))))
+
+;; Direct F64 packing through wrap-colseg-chunk: exact lanes, bitmaps, counts, edges and error strings.
+(def- test-colseg-f64-pack () -> bool !io
+  (let* ((e64 (pattern-loop (i64-vec-make 64 0) 3 0 64))
+         (zeros (pattern-loop (i64-vec-make 64 0) 2 0 64))
+         (valid-all (validity-loop (i64-vec-make 64 0) 0 0 64))
+         (valid-some (validity-loop (i64-vec-make 64 0) 1 0 64))
+         (valid-none (validity-loop (i64-vec-make 64 0) 2 0 64))
+         (valid-last (validity-loop (i64-vec-make 64 0) 3 0 64))
+         (edges (i64-vec-from-list (list 0 1 -1 9007199254740992 9007199254740993 -9007199254740993
+                                          1152921504606846975 -1152921504606846976 42)))
+         (edges-valid (validity-loop (i64-vec-make 9 0) 0 0 9))
+         (big-n 5000)
+         (big-vals (pattern-loop (i64-vec-make big-n 0) 3 0 big-n))
+         (big-valid (validity-loop (i64-vec-make big-n 0) 1 0 big-n))
+         (big-pks (iota-pks (i64-vec-make big-n 0) 0 big-n))
+         (huge (pattern-loop (i64-vec-make 20000 0) 3 0 20000))
+         (huge-valid (validity-loop (i64-vec-make 20000 0) 0 0 20000))
+         (c1 (chk "f64-pack-empty" (f64-stripe-exact-p (i64-vec-make 0 0) (i64-vec-make 0 0))))
+         (c2 (chk "f64-pack-single" (f64-stripe-exact-p (i64-vec-from-list (list 42)) (i64-vec-from-list (list 1)))))
+         (c3 (chk "f64-pack-single-neg" (f64-stripe-exact-p (i64-vec-from-list (list -7)) (i64-vec-from-list (list 1)))))
+         (c4 (chk "f64-pack-single-zero" (f64-stripe-exact-p (i64-vec-from-list (list 0)) (i64-vec-from-list (list 1)))))
+         (c5 (chk "f64-pack-mixed-8" (f64-stripe-exact-p (pattern-loop (i64-vec-make 8 0) 3 0 8)
+                                                           (validity-loop (i64-vec-make 8 0) 0 0 8))))
+         (c6 (chk "f64-pack-asc-64" (f64-stripe-exact-p (pattern-loop (i64-vec-make 64 0) 0 0 64) valid-all)))
+         (c7 (chk "f64-pack-zeros-64" (f64-stripe-exact-p zeros valid-all)))
+         (c8 (chk "f64-pack-extremes" (f64-stripe-exact-p (pattern-loop (i64-vec-make 8 0) 6 0 8)
+                                                           (validity-loop (i64-vec-make 8 0) 0 0 8))))
+         (c9 (chk "f64-pack-round-edges" (f64-stripe-exact-p edges edges-valid)))
+         (c10 (chk "f64-pack-5k-nulls" (f64-stripe-exact-p big-vals big-valid)))
+         (c11 (chk "f64-pack-5k-valid" (f64-stripe-exact-p big-vals (validity-loop (i64-vec-make big-n 0) 0 0 big-n))))
+         (c12 (chk "f64-pack-5k-all-null" (f64-stripe-exact-p big-vals (validity-loop (i64-vec-make big-n 0) 2 0 big-n))))
+         (c13 (chk "f64-pack-last-null" (f64-stripe-exact-p e64 valid-last)))
+         (c14 (chk "f64-pack-20k" (f64-stripe-exact-p huge huge-valid)))
+         (c15 (chk "f64-pack-pk-2col" (f64-pk-stripe-exact-p big-pks big-vals big-valid)))
+         (c16 (chk "f64-pack-i64-untouched"
+                    (let* ((cols (pvec-push (pvec-empty) (dws/make-dwcoldef "v" (dws/DwI64) nil)))
+                          (sc (dws/make-dwschema "s" cols (pvec-empty) 0))
+                          (seg (dbst/make-colsegment "u" 1 1 1
+                                 (iota-pks (i64-vec-make 64 0) 0 64) e64 valid-some)))
+                      (match (br/db-colseg->dw-stripe sc seg)
+                        ((res/Ok st)
+                         (match (pvec-ref (dwc/dwchunk-cols (pvec-ref (dwc/dwstripe-chunks st) 0)) 0)
+                           ((dwc/ChunkI64 d _) (lanes-eq-p d e64 0))
+                           (_ nil)))
+                        (_ nil)))))
+         (c17 (chk "f64-pack-length-mismatch-err"
+                    (match (br/db-colseg->dw-stripe
+                             (dws/make-dwschema "s" (pvec-push (pvec-empty) (dws/make-dwcoldef "v" (dws/DwF64) nil)) (pvec-empty) 0)
+                             (dbst/make-colsegment "u" 1 1 1 (i64-vec-from-list (list 1 2)) (i64-vec-from-list (list 1)) (i64-vec-from-list (list 1 1))))
+                      ((res/Err e) (equal (dws/dw-err-msg e) "invalid-arg: ColSegment pks/i64s/valid length mismatch"))
+                      (_ nil))))
+         (c18 (chk "f64-pack-3col-schema-err"
+                    (match (br/db-colseg->dw-stripe
+                             (dws/make-dwschema "s"
+                               (pvec-push (pvec-push (pvec-push (pvec-empty) (dws/make-dwcoldef "a" (dws/DwF64) nil))
+                                 (dws/make-dwcoldef "b" (dws/DwF64) nil)) (dws/make-dwcoldef "c" (dws/DwF64) nil))
+                               (pvec-empty) 0)
+                             (dbst/make-colsegment "u" 1 1 1 (i64-vec-from-list (list 1)) (i64-vec-from-list (list 1)) (i64-vec-from-list (list 1))))
+                      ((res/Err e) (equal (dws/dw-err-msg e) "invalid-arg: db-colseg->dw-stripe requires a 1- or 2-column DwSchema"))
+                      (_ nil)))))
+    (and c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18)))
+
 ;; snap with a fresh ColSegment on each column of cs.
 (def- with-col-segments ((snap dbst/DbSnap) (cs (list i64))) -> dbst/DbSnap
   (if (null cs) snap (with-col-segments (res/result-unwrap-or (dbst/db-ensure-col-segment snap 1 (car cs)) snap) (cdr cs))))
@@ -1020,6 +1130,7 @@
                  (test-suppression-filter)
                  (test-acr-htap-actor)
                  (test-acr-htap-stale-reply-isolation)
-                 (test-forged-colseg-pk-idx))))
+                 (test-forged-colseg-pk-idx)
+                 (test-colseg-f64-pack))))
     (tk/finish! ok "[PASS] dw_bridge_test: all AlienDB <-> AlienDW & ACR HTAP checks passed" "dw_bridge_test"))
 )
