@@ -18,6 +18,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import ml.num :as num)
 (import ml.bin_codec :as bc)
 (import ml.shape :as sh_m)
@@ -529,51 +530,26 @@
     (assert-ok (cat "rt-stop " label) (rt/rt-stop sess))
     t))
 
-;; Compiles and runs a standalone C probe verifying mock_libcublas.c alpha=0.0 NaN/Inf short-circuit.
-(def- test-mock-cublas-alpha-zero! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec)
+;; Runs argv, which must end with status 0, and returns its output.
+(def- must! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (assert-eq (cat what ": " (at r 1) (at r 2)) 0 (at r 0))
+    (at r 1)))
+
+;; Compiles ext/ml/mock_libcublas.c and runs cublas_alpha_zero_driver.aln on it, natively and under Memcheck.
+(def- test-mock-cublas-alpha-zero! ((tmpdir str)) -> bool (!io !fs-ro !exec !try)
   (print "[5/6] Testing mock_libcublas.c BLAS alpha=0.0 NaN/Inf short-circuit...")
-  (let* ((probe-c (sh/path-join tmpdir "test_cublas_alpha0.c"))
-         (probe-bin (sh/path-join tmpdir "test_cublas_alpha0"))
-         (fs-o (sh/path-join tmpdir "mock_libcublas_fs.o"))
-         (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
-         (_rf (assert-eq (cat "build mock_libcublas_fs.o: " (at rf 2)) 0 (at rf 0)))
-         (src (cat "#include \"ext/ml/mock_libcublas.c\"\n"
-                   "#include <assert.h>\n"
-                   "#include <math.h>\n"
-                   "#include <stdint.h>\n"
-                   "int main(void) {\n"
-                   "  cublasHandle_t h = NULL;\n"
-                   "  assert(cublasCreate_v2(&h) == CUBLAS_STATUS_SUCCESS);\n"
-                   "  float Af[4] = {NAN, INFINITY, -INFINITY, 1.0f};\n"
-                   "  float Bf[4] = {INFINITY, NAN, 2.0f, 3.0f};\n"
-                   "  float Cf[4] = {NAN, INFINITY, 5.0f, -6.0f};\n"
-                   "  float a0 = 0.0f, b0 = 0.0f, b2 = 2.0f;\n"
-                   "  assert(cublasSgemm_v2(h, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 2, &a0, Af, 2, Bf, 2, &b0, Cf, 2) == CUBLAS_STATUS_SUCCESS);\n"
-                   "  for (int i = 0; i < 4; ++i) assert(Cf[i] == 0.0f);\n"
-                   "  Cf[0] = 3.0f; Cf[1] = -4.0f; Cf[2] = 5.0f; Cf[3] = 6.0f;\n"
-                   "  assert(cublasSgemm_v2(h, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 2, &a0, Af, 2, Bf, 2, &b2, Cf, 2) == CUBLAS_STATUS_SUCCESS);\n"
-                   "  assert(Cf[0] == 6.0f && Cf[1] == -8.0f && Cf[2] == 10.0f && Cf[3] == 12.0f);\n"
-                   "  double Ad[4] = {NAN, INFINITY, 1.0, 2.0};\n"
-                   "  double Bd[4] = {INFINITY, NAN, 3.0, 4.0};\n"
-                   "  double Cd[4] = {NAN, 2.0, 3.0, 4.0};\n"
-                   "  double da0 = 0.0, db0 = 0.0;\n"
-                   "  assert(cublasDgemm_v2(h, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 2, &da0, Ad, 2, Bd, 2, &db0, Cd, 2) == CUBLAS_STATUS_SUCCESS);\n"
-                   "  for (int i = 0; i < 4; ++i) assert(Cd[i] == 0.0);\n"
-                   "  uint16_t Ah[4] = {0x7e00u, 0x7c00u, 0x3c00u, 0x3c00u};\n"
-                   "  uint16_t Bh[4] = {0x7c00u, 0x7e00u, 0x3c00u, 0x3c00u};\n"
-                   "  uint16_t Ch[4] = {0x7e00u, 0x7c00u, 0x3c00u, 0x3c00u};\n"
-                   "  assert(cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 2, &a0, Ah, CUDA_R_16F, 2, Bh, CUDA_R_16F, 2, &b0, Ch, CUDA_R_16F, 2, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS);\n"
-                   "  for (int i = 0; i < 4; ++i) assert(Ch[i] == 0u);\n"
-                   "  assert(cublasDestroy_v2(h) == CUBLAS_STATUS_SUCCESS);\n"
-                   "  return 0;\n"
-                   "}\n"))
-         (_w (write-file probe-c src))
-         (cc (sh/exec-cmd (list "gcc" "-std=c11" "-O2" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Werror"
-                                probe-c fs-o "-o" probe-bin "-lm") "")))
-    (assert-eq (cat "compile cublas alpha0 probe: " (at cc 2)) 0 (at cc 0))
-    (let ((run (sh/exec-cmd (list probe-bin) "")))
-      (assert-eq "run cublas alpha0 probe" 0 (at run 0))))
+  (let ((mock-o (sh/path-join tmpdir "mock_libcublas.o")) (leaves "tests/ml/runtime_leaves"))
+    (must! "build mock_libcublas_fs.o"
+      (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmpdir "--leaf" "mock_libcublas_fs"))
+    (must! "compile mock_libcublas.c"
+      (append (or (ch/cc-command) (error "FAIL: no C compiler"))
+              (list "-std=c11" "-O2" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Werror" "-c" "ext/ml/mock_libcublas.c" "-o" mock-o)))
+    (print (s/trim (must! "run cublas alpha0 driver"
+      (list "./build/alien-run" "--lib-dir" "lib" "tests/ml/core/w51_pure_drivers/native_driver.aln"
+            "tests/ml/core/regressions/cublas_alpha_zero_driver.aln" "--dir" tmpdir "--want" "CUBLAS_ALPHA_ZERO_PASSED checks=21"
+            "--root" leaves "--leaf" (sh/path-join leaves "w18_pure_drivers/driver_state.als")
+            "--link" mock-o "--link" (sh/path-join tmpdir "mock_libcublas_fs.o") "--tool" "memcheck")))))
   t)
 
 ;; Compiles alien_ml_rt.c with ASan+UBSan and TSan and executes the full runtime regression suite on both.

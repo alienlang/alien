@@ -4,8 +4,9 @@
 ;;; Usage: native_driver.aln DRIVER.aln --dir DIR --want LINE [--root LIBDIR]... [--link ARG]... [--arg ARG]...
 ;;;                          [--leaf FILE.als[:IMPORT:WORDS,...]]... [--tool memcheck|helgrind]...
 ;;; The driver's last output line must be LINE. Prints its [SKIP] lines and a [PASS] or [SKIP] line per tool. ALIEN_BIN
-;;; replaces build/alien.
+;;; replaces build/alien, and CC the C compiler that links.
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 (import valgrind_support :as vgs)
@@ -64,14 +65,15 @@
     (append (build-leaf! alien target dir (car specs)) (build-leaves! alien target dir (cdr specs)))))
 
 ;; Compiles and links the driver and returns the program.
-(def- build! ((p Plan) (target str)) -> str (!fs-ro !exec)
+(def- build! ((p Plan) (target str)) -> str (!fs-ro !exec !try)
   (let* ((alien (sh/getenv-or "ALIEN_BIN" "build/alien")) (dir (value-of p "--dir")) (src (plan-driver p))
          (exe (sh/path-join dir (sh/basename (sub src 0 (fx- (len src) 4))))) (obj (cat exe ".o"))
-         (roots (root-flags (values-of p "--root"))))
+         (roots (root-flags (values-of p "--root")))
+         (cc (or (ch/cc-command) (error "native_driver: no C compiler (cc, gcc or clang) found"))))
     (must-run! (cat "compile " src)
       (append (list alien "--target" target "-O2" "--lib-dir" "lib") (append roots (list "--file" src "--out-obj" obj))))
     (must-run! (cat "link " src)
-      (append (list (str (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))) "-rdynamic" obj)
+      (append cc (list (if (s/contains target "darwin") "-Wl,-export_dynamic" "-rdynamic") obj)
               (append (build-leaves! alien target dir (values-of p "--leaf"))
                       (append (values-of p "--link") (list "-o" exe "-pthread" "-ldl" "-lm")))))
     exe))
@@ -108,7 +110,7 @@
            (check-tools! p argv (cdr tools)))))))
 
 ;; Builds and runs the driver of the command line. Refuses a host that has no native Alien target.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
   (let* ((av (cdr (sys-argv))) (p (make-plan (car av) (parse (cdr av) (map))))
          (uname (s/trim (must-run! "uname" (list "uname" "-sm"))))
          (target (or (host-target uname) (error (cat "native_driver: no native Alien objects on " uname))))

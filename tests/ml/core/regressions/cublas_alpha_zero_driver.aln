@@ -1,0 +1,55 @@
+;;; Products with alpha = 0 on ext/ml/mock_libcublas.c, for m8_bug_swarm_r1_test.aln: BLAS must not read A and B then, so
+;;; their NaN and infinities never reach C. With beta = 0 it must not read C either.
+;;;
+;;; The enumerators are CUBLAS_OP_N = 0, CUDA_R_16F = 2 and CUBLAS_COMPUTE_32F = 68, which mock_libcublas.c asserts, and
+;;; CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99, which it ignores.
+
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c create "cublasCreate_v2" ((out c-ptr)) -> i32)
+(extern-c destroy "cublasDestroy_v2" ((h c-ptr)) -> i32)
+(extern-c sgemm "cublasSgemm_v2"
+  ((h c-ptr) (op-a i32) (op-b i32) (m i32) (n i32) (inner i32) (alpha c-ptr) (a c-ptr) (lda i32) (b c-ptr) (ldb i32)
+   (beta c-ptr) (c c-ptr) (ldc i32)) -> i32)
+(extern-c dgemm "cublasDgemm_v2"
+  ((h c-ptr) (op-a i32) (op-b i32) (m i32) (n i32) (inner i32) (alpha c-ptr) (a c-ptr) (lda i32) (b c-ptr) (ldb i32)
+   (beta c-ptr) (c c-ptr) (ldc i32)) -> i32)
+(extern-c gemm-ex "cublasGemmEx"
+  ((h c-ptr) (op-a i32) (op-b i32) (m i32) (n i32) (inner i32) (alpha c-ptr) (a c-ptr) (type-a i32) (lda i32)
+   (b c-ptr) (type-b i32) (ldb i32) (beta c-ptr) (c c-ptr) (type-c i32) (ldc i32) (compute i32) (algo i32)) -> i32)
+
+;; Whether read gives exactly want for elements i on. A NaN equals nothing.
+(def- holds? ((read (fn (i64) f64 !ffi)) (want (list f64)) (i i64)) -> bool !ffi
+  (or (null want) (and (f64= (read i) (car want)) (holds? read (cdr want) (fx+ i 1)))))
+(def- f32s? ((p int) (want (list f64))) -> bool !ffi (holds? (lambda ((i i64)) -> f64 (ffi-read-f32 p (fx* 4 i))) want 0))
+(def- f64s? ((p int) (want (list f64))) -> bool !ffi (holds? (lambda ((i i64)) -> f64 (ffi-read-f64 p (fx* 8 i))) want 0))
+
+;; 2 by 2 products of infinities and NaN in f32, f64 and f16. The bytes fill are in the handle's cell before.
+(def- check-products! ((fill i64)) -> bool !ffi
+  (let* ((inf (k/inf)) (nan (k/nan)) (-inf (f64- 0.0 inf)) (zeros (list 0.0 0.0 0.0 0.0)) (cell (k/dirty 8 fill))
+         (zero (k/f32s (list 0.0))) (two (k/f32s (list 2.0))) (zero64 (k/f64s (list 0.0))))
+    (k/chk! "create" (and (fx= (create cell) 0) (not (k/filled? cell fill 0 8)) (not (= (ffi-read-ptr cell 0) 0))))
+    (let ((h (ffi-read-ptr cell 0)) (a (k/f32s (list nan inf -inf 1.0))) (b (k/f32s (list inf nan 2.0 3.0)))
+          (c (k/f32s (list nan inf 5.0 -6.0))))
+      (k/chk! "Sgemm status, beta = 0" (fx= (sgemm h 0 0 2 2 2 zero a 2 b 2 zero c 2) 0))
+      (k/chk! "Sgemm, beta = 0" (f32s? c zeros))
+      (let ((c2 (k/f32s (list 3.0 -4.0 5.0 6.0))))
+        (k/chk! "Sgemm status, beta = 2" (fx= (sgemm h 0 0 2 2 2 zero a 2 b 2 two c2 2) 0))
+        (k/chk! "Sgemm, beta = 2" (f32s? c2 (list 6.0 -8.0 10.0 12.0))))
+      (let ((ad (k/f64s (list nan inf 1.0 2.0))) (bd (k/f64s (list inf nan 3.0 4.0))) (cd (k/f64s (list nan 2.0 3.0 4.0))))
+        (k/chk! "Dgemm status" (fx= (dgemm h 0 0 2 2 2 zero64 ad 2 bd 2 zero64 cd 2) 0))
+        (k/chk! "Dgemm" (f64s? cd zeros)))
+      ;; Each word is two halves, the first one low: 0x7e00 is NaN, 0x7c00 infinity and 0x3c00 one.
+      (let* ((halves (lambda ((lo i64) (hi i64)) -> i64 (fxor lo (fxshl hi 16)))) (ones (halves 15360 15360))
+             (ah (k/u32s (list (halves 32256 31744) ones))) (bh (k/u32s (list (halves 31744 32256) ones)))
+             (ch (k/u32s (list (halves 32256 31744) ones))))
+        (k/chk! "GemmEx status" (fx= (gemm-ex h 0 0 2 2 2 zero ah 2 2 bh 2 2 zero ch 2 2 68 99) 0))
+        (k/chk! "GemmEx" (k/filled? ch 0 0 8)))
+      (k/chk! "destroy" (fx= (destroy h) 0)))))
+
+(def main () -> i64 (!io !ffi)
+  (k/scope (check-products! 165))
+  (k/scope (check-products! 218))
+  (k/chk! "all blocks freed" (fx= (k/live-blocks) 0))
+  (print (cat "CUBLAS_ALPHA_ZERO_PASSED checks=" (str (k/checks))))
+  0)

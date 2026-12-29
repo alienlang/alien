@@ -10,12 +10,14 @@
 ;;;   (f) rocm_lt_cache 256-entry LRU, 16-stream workspace LRU + pinned capture WS, and 256B HipPool
 ;;;   (g) rocm_kernels Wave64 static_assert, all 20 kernel declarations, anti-WAR sync, NaN/-Inf, hipRTC flags
 ;;;   (h) Freestanding Typed Alien-S rocm_leaves.aln ELF64 .o (--strict-unpriv, 0 relocs, 0 UND symbols)
+;;;   (i) FlashAttention causal flag, second-launch failure and every HIP call, on the Alien HIP stand-in in rocm_drivers/
 
 (import rocm_abi :as rabi)
 (import rocm_fp8 :as rfp8)
 (import rocm_loans :as rloan)
 (import rocm_lt_cache :as rlt)
 (import rocm_kernels :as rk)
+(import ml.cabi_harness :as ch)
 (import ml_gpu_pure_helpers :only (has?))
 
 ;; Records 0 on pass or prints [FAIL] msg to stderr and returns 1.
@@ -803,100 +805,72 @@
           (at tr 1)
           (check nil (cat "verify-leaves-obj raised: " (str (at tr 1)))))))))
 
-;; Probes standard system paths for cc, returning its path or nil if unavailable.
-(def- find-cc () -> (? str) !fs-ro
-  (cond
-    ((not (null (sys-lstat "/usr/bin/cc"))) "/usr/bin/cc")
-    ((not (null (sys-lstat "/usr/bin/gcc"))) "/usr/bin/gcc")
-    ((not (null (sys-lstat "/usr/bin/clang"))) "/usr/bin/clang")
-    (t nil)))
+;; Runs argv and returns its output; any status but 0 is an error.
+(def- must! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
 
-;; Runs mocked C-ABI + Alien API regressions for FlashAttention causal bounds and 2nd-launch failure in tdir.
-(def- run-flash-mock-probe ((cc-bin str) (mk-bin str) (tdir str)) -> i64 (!io !exec !fs-ro)
-  (let* ((sh-cmd
-           (cat "set -eu; "
-                "mkdir -p '" tdir "/sdk/lib' '" tdir "/b'; "
-                "cat > '" tdir "/mock.c' <<'EOF'\n"
-                "#include <string.h>\n"
-                "#include <stdlib.h>\n"
-                "int g_launches = 0; int g_fail_at = 0;\n"
-                "int mock_launch_count(void){return g_launches;}\n"
-                "int hipInit(unsigned f){(void)f;return 0;}\n"
-                "int hipRuntimeGetVersion(int *v){*v=70051831;return 0;}\n"
-                "int hiprtcVersion(int *a,int *b){*a=9;*b=0;return 0;}\n"
-                "int hipGetDeviceCount(int *c){*c=1;return 0;}\n"
-                "int hipGetDevice(int *d){*d=0;return 0;}\n"
-                "int hipSetDevice(int d){(void)d;return 0;}\n"
-                "int hipGetDevicePropertiesR0600(void *p,int d){(void)d;memset(p,0,1472);*(int*)((char*)p+308)=64;strcpy((char*)p+1160,\"gfx942\");return 0;}\n"
-                "int hipStreamIsCapturing(void *s,int *st){(void)s;*st=0;return 0;}\n"
-                "int hipModuleLoadData(void **m,const void *i){*m=(void*)1;(void)i;return 0;}\n"
-                "int hipModuleUnload(void *m){(void)m;return 0;}\n"
-                "int hipModuleGetFunction(void **f,void *m,const char *n){*f=(void*)1;(void)m;(void)n;return 0;}\n"
-                "int hipFuncGetAttribute(int *v,int a,void *f){*v=0;(void)a;(void)f;return 0;}\n"
-                "int hipModuleLaunchKernel(void *f,unsigned gx,unsigned gy,unsigned gz,unsigned bx,unsigned by,unsigned bz,unsigned sm,void *st,void **kp,void **ex){"
-                "(void)f;(void)gx;(void)gy;(void)gz;(void)bx;(void)by;(void)bz;(void)sm;(void)st;(void)kp;(void)ex;"
-                "g_launches++; if(g_fail_at>0 && g_launches==g_fail_at) return 1; return 0;}\n"
-                "int hiprtcCreateProgram(void **p,const char *s,const char *n,int h,const char **a,const char **b){*p=(void*)1;(void)s;(void)n;(void)h;(void)a;(void)b;return 0;}\n"
-                "int hiprtcCompileProgram(void *p,int n,const char **o){(void)p;(void)n;(void)o;return 0;}\n"
-                "int hiprtcGetCodeSize(void *p,unsigned long *s){(void)p;*s=16;return 0;}\n"
-                "int hiprtcGetCode(void *p,char *c){(void)p;memset(c,0,16);return 0;}\n"
-                "int hiprtcDestroyProgram(void **p){(void)p;return 0;}\n"
-                "EOF\n"
-                "'" cc-bin "' -shared -fPIC '" tdir "/mock.c' -o '" tdir "/sdk/lib/libamdhip64.so'; "
-                "ln -sf libamdhip64.so '" tdir "/sdk/lib/libhiprtc.so'; "
-                "'" mk-bin "' -s -C ext/ml/rocm CC='" cc-bin "' BUILD_DIR='" tdir "/b' ROCM_ROOT='" tdir "/sdk' lib; "
-                "cat > '" tdir "/probe.aln' <<'EOF'\n"
-                "(import rocm_c_abi :as cabi)\n"
-                "(extern-c get-launch-count \"mock_launch_count\" () -> i32)\n"
-                "(def xa-cli-main () -> i64 (!ffi)\n"
-                "  (let ((r1 (cabi/rocm-embed-flash-varlen-bf16 1048576 2097152 3145728 1024 4194304 1024 5242880 16 6291456 2 2 8 8 64 0.125 4294967296 0))\n"
-                "        (r2 (cabi/rocm-embed-flash-varlen-bf16 1048576 2097152 3145728 1024 4194304 1024 5242880 16 6291456 2 2 8 8 64 0.125 -1 0))\n"
-                "        (r3 (cabi/rocm-embed-flash-varlen-bf16 1048576 2097152 3145728 1024 4194304 1024 5242880 16 6291456 2 2 8 8 64 0.125 2 0)))\n"
-                "    (if (and (fx= r1 -1) (fx= r2 -1) (fx= r3 -1) (fx= (get-launch-count) 0)) 0 1)))\n"
-                "EOF\n"
-                "./build/alien --lib-dir lib --lib-dir ext/ml/rocm --out-obj '" tdir "/probe.o' --file '" tdir "/probe.aln'; "
-                "'" cc-bin "' '" tdir "/probe.o' -L'" tdir "/sdk/lib' -Wl,-rpath,'" tdir "/sdk/lib' -lamdhip64 -lhiprtc -lpthread -o '" tdir "/probe'; "
-                "'" tdir "/probe'; "
-                "cat > '" tdir "/cprobe.c' <<'EOF'\n"
-                "#include <stdint.h>\n"
-                "extern int g_launches, g_fail_at;\n"
-                "extern int alien_embed_hip_flash_varlen_bf16(void*,void*,void*,int64_t,void*,int64_t,void*,int64_t,void*,int,int,int,int,int,int,void*);\n"
-                "int main(void){\n"
-                "  int r_bad = alien_embed_hip_flash_varlen_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,1024,(void*)0x400000,1024,(void*)0x500000,16,(void*)0x600000,2,2,8,8,64,2,0);\n"
-                "  if (r_bad != -1 || g_launches != 0) return 10;\n"
-                "  int r_neg = alien_embed_hip_flash_varlen_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,1024,(void*)0x400000,1024,(void*)0x500000,16,(void*)0x600000,2,2,8,8,64,-1,0);\n"
-                "  if (r_neg != -1 || g_launches != 0) return 13;\n"
-                "  g_fail_at = 2;\n"
-                "  int r_p = alien_embed_hip_flash_varlen_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,1024,(void*)0x400000,1024,(void*)0x500000,16,(void*)0x600000,2,2,8,8,64,1,0);\n"
-                "  if (r_p != -2 || g_launches != 2) return 11;\n"
-                "  g_fail_at = 0;\n"
-                "  int r_ok = alien_embed_hip_flash_varlen_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,1024,(void*)0x400000,1024,(void*)0x500000,16,(void*)0x600000,2,2,8,8,64,1,0);\n"
-                "  return (r_ok == 0 && g_launches == 4) ? 0 : 12;\n"
-                "}\n"
-                "EOF\n"
-                "'" cc-bin "' '" tdir "/cprobe.c' -L'" tdir "/b' -L'" tdir "/sdk/lib' -Wl,-rpath,'" tdir "/b:" tdir "/sdk/lib' -lalien_rocm_rt -lamdhip64 -lhiprtc -o '" tdir "/cprobe'; "
-                "'" tdir "/cprobe'"))
-         (res (sys-exec (list "/bin/sh" "-c" sh-cmd) "")))
-    (check (fx= (at res 0) 0)
-           (cat "FlashAttention causal/2nd-launch-failure mock probe failed (rc=" (str (at res 0)) "): " (at res 2)))))
+;; The functions of ROCm that rocm_drivers/libhip.als defines.
+(def- standin-names () -> (list str)
+  (list "hipInit" "hipRuntimeGetVersion" "hipGetDeviceCount" "hipGetDevice" "hipSetDevice" "hipGetDevicePropertiesR0600"
+        "hipStreamIsCapturing" "hipDevicePrimaryCtxReset" "hipModuleLoadData" "hipModuleUnload" "hipModuleGetFunction"
+        "hipFuncGetAttribute" "hipModuleLaunchKernel" "hiprtcVersion" "hiprtcCreateProgram" "hiprtcCompileProgram"
+        "hiprtcGetCodeSize" "hiprtcGetCode" "hiprtcDestroyProgram"))
 
-;; (i) Verifies causal in {0,1} rejection (incl. 2^32) and 2nd-launch failure recovery via mock HIP when cc+make exist.
+;; Options of objcopy that give the symbols of these functions, which are in lower case, their C names.
+(def- rename-args ((names (list str))) -> (list str)
+  (if (null names) nil (cons (cat "--redefine-sym=" (string-downcase (car names)) "=" (car names)) (rename-args (cdr names)))))
+;; Options of objcopy that make these functions global.
+(def- globalize-args ((names (list str))) -> (list str)
+  (if (null names) nil (cons (cat "--globalize-symbol=" (car names)) (globalize-args (cdr names)))))
+
+;; The objcopy command, or nil.
+(def- objcopy-command () -> (list str) (!fs-ro !exec !try) (ch/compiler-command "OBJCOPY" (list "objcopy" "llvm-objcopy")))
+
+;; Builds the HIP stand-in of rocm_drivers/libhip.als as libamdhip64.so and libhiprtc.so in dir/lib.
+(def- build-standin! ((cc (list str)) (objcopy (list str)) (dir str)) -> str !exec
+  (let ((obj (cat dir "/libhip.o")) (so (cat dir "/lib/libamdhip64.so")))
+    (must! "mkdir" (list "mkdir" (cat dir "/lib")))
+    (must! "compile the HIP stand-in"
+      (list "build/alien" "--target" (ch/host-target) "-O2" "--allow-static-mut" "--verify-ir"
+            "--file" "tests/ml/gpu/rocm_drivers/libhip.als" "--out-obj" obj))
+    ;; Two runs, because llvm-objcopy looks up the names to make global before it renames.
+    (must! "rename the HIP functions" (append objcopy (rename-args (standin-names)) (list obj)))
+    (must! "export the HIP functions" (append objcopy (globalize-args (standin-names)) (list obj)))
+    (must! "link the HIP stand-in" (append cc (list "-shared" "-Wl,-z,defs" "-Wl,-z,noexecstack" obj "-o" so)))
+    (must! "name the hipRTC stand-in" (list "ln" "-sf" "libamdhip64.so" (cat dir "/lib/libhiprtc.so")))
+    so))
+
+;; Runs a driver of rocm_drivers on the stand-in, with more options for native_driver.aln. Its last line must be want.
+(def- run-flash-driver! ((dir str) (name str) (want str) (opts (list str))) -> str !exec
+  (must! name
+    (append (list "build/alien-run" "--lib-dir" "lib" "tests/ml/core/w51_pure_drivers/native_driver.aln"
+                  (cat "tests/ml/gpu/rocm_drivers/" name ".aln") "--dir" dir "--want" want
+                  "--root" "ext/ml/rocm" "--root" "tests/ml/gpu" "--root" "tests/ml/runtime_leaves"
+                  "--leaf" "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als")
+            opts (list "--link" (cat dir "/lib/libamdhip64.so") "--link" (cat "-Wl,-rpath," dir "/lib")))))
+
+;; Runs FlashAttention on the HIP stand-in, through its Alien function and through the C ABI of libalien_rocm_rt.so.
+(def- run-flash-drivers! ((cc (list str)) (objcopy (list str)) (mk-bin str) (dir str)) -> i64 (!io !exec)
+  (build-standin! cc objcopy dir)
+  (print (rstrip-nl (run-flash-driver! dir "flash_alien_driver" "FLASH_ALIEN_DRIVER_PASSED checks=128" (list "--tool" "memcheck"))))
+  (must! "make -C ext/ml/rocm lib"
+    (list mk-bin "-s" "-C" "ext/ml/rocm" (cat "CC=" (string-join cc " ")) (cat "BUILD_DIR=" dir "/b") (cat "ROCM_ROOT=" dir) "lib"))
+  (run-flash-driver! dir "flash_abi_driver" "FLASH_ABI_DRIVER_PASSED checks=11"
+                     (list "--link" (cat dir "/b/libalien_rocm_rt.so") "--link" (cat "-Wl,-rpath," dir "/b")))
+  0)
+
+;; (i) Verifies that causal must be 0 or 1 (2^32 is not 0) and that a failed second launch surfaces, on a HIP stand-in.
 (def- test-flash-partial-and-causal () -> i64 (!io !exec !fs-ro !try)
-  (let ((cc-bin (find-cc))
+  (let ((cc (ch/cc-command))
+        (objcopy (objcopy-command))
         (mk-bin (find-make)))
-    (cond
-      ((or (null cc-bin) (null mk-bin))
-       (progn (print "[SKIP] FlashAttention causal/2nd-launch mock probe: cc or make not found") 0))
-      (t
-       (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alien-rocm-cabi-XXXXXX") ""))
-              (tdir (rstrip-nl (at mk 1))))
-         (if (or (not (fx= (at mk 0) 0)) (fx= (len tdir) 0))
-           (check nil "mktemp -d failed for FlashAttention mock probe")
-           (let* ((tr (xa-try (lambda () (run-flash-mock-probe cc-bin mk-bin tdir))))
-                  (_rm (sys-exec (list "rm" "-rf" "--" tdir) "")))
-             (if (eq (at tr 0) 'ok)
-               (at tr 1)
-               (check nil (cat "run-flash-mock-probe raised: " (str (at tr 1))))))))))))
+    (if (or (null cc) (null objcopy) (null mk-bin))
+      (progn (print "[SKIP] FlashAttention on the HIP stand-in: cc, objcopy or make not found") 0)
+      (let* ((dir (rstrip-nl (must! "mktemp" (list "mktemp" "-d" "/tmp/alien-rocm-cabi-XXXXXX"))))
+             (tr (xa-try (lambda () (run-flash-drivers! cc objcopy mk-bin dir))))
+             (_rm (sys-exec (list "rm" "-rf" "--" dir) "")))
+        (check (eq (at tr 0) 'ok) (cat "FlashAttention on the HIP stand-in: " (str (at tr 1))))))))
 
 ;; CLI entrypoint running all Pure-Alien ROCm 7.0 CPU checks and printing M35_ROCM_PURE_ALN_OK on pass.
 (def xa-cli-main () -> i64 (!io !exec !fs-ro !try)

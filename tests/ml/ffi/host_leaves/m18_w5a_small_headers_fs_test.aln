@@ -14,13 +14,15 @@
 ;;;   Gate 3:  Direct Pure-Alien C-ABI driver exercising all 12 exported functions across all 3 leaves,
 ;;;            including hostile direct C-ABI fuzzing (negative slice lengths, INT64_MAX/INT64_MIN,
 ;;;            Metal signed I32/I64 bounds & invalid kind, DW INVALID-before-LIMIT) with 0 SIGILL traps.
-;;;   Gate 4:  Clang -fsanitize=undefined -fsanitize-trap=undefined host parity + boundary/overflow
-;;;            probe against real retained Wave 5A header ext/ml/rt_metal_ops.h.
+;;;   Gate 4:  -fsanitize=undefined -fsanitize-trap=undefined host parity + boundary/overflow checks of the inline functions
+;;;            in the real retained Wave 5A header ext/ml/rt_metal_ops.h (w5a_metal_header_driver.aln, no C source).
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
 (import ml_ffi_test_helpers :only (find-tool))
+(import w36_pure_drivers.driver_build :as db)
 
 ;; Returns true on macOS/Darwin hosts.
 (def- darwin-p () -> bool (!exec)
@@ -37,10 +39,8 @@
         "ext/ml/rt_ffi_dw.h"))
 
 ;; Gate 1a: Checks one header fails closed via #error when -DALIEN_ML_HAVE_W5A_LEAVES is unset.
-(def- check-hdr-fail-closed! ((cc str) (tmp str) (hdr str)) -> bool (!io !fs !exec)
-  (let* ((probe (sh/path-join tmp "fail_closed_probe.c"))
-         (_w (write-file probe (cat "#include \"" hdr "\"\n")))
-         (r (sh/exec-cmd (list cc "-std=c11" "-I." "-Iext/ml" "-E" probe "-o" "/dev/null") ""))
+(def- check-hdr-fail-closed! ((cc (list str)) (hdr str)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd (append cc (list "-std=c11" "-I." "-Iext/ml" "-E" "-include" hdr "-x" "c" "/dev/null" "-o" "/dev/null")) ""))
          (rc (at r 0))
          (err (cat (at r 1) (at r 2))))
     (if (and (not (fx= rc 0)) (s/contains err "requires -DALIEN_ML_HAVE_W5A_LEAVES"))
@@ -50,11 +50,11 @@
         nil))))
 
 ;; Runs Gate 1a over all 6 retained headers.
-(def- check-all-hdrs-fail-closed! ((cc str) (tmp str) (hs (list str))) -> bool (!io !fs !exec)
+(def- check-all-hdrs-fail-closed! ((cc (list str)) (hs (list str))) -> bool (!io !exec)
   (cond
     ((null hs) t)
-    ((check-hdr-fail-closed! cc tmp (car hs))
-     (check-all-hdrs-fail-closed! cc tmp (cdr hs)))
+    ((check-hdr-fail-closed! cc (car hs))
+     (check-all-hdrs-fail-closed! cc (cdr hs)))
     (t nil)))
 
 ;; Gate 1b: Verifies runtime_build.aln build-w5a-leaves fails closed ('err) when any W5A leaf source is missing.
@@ -351,7 +351,7 @@
 
 ;; Builds a fresh self-contained libalien_ml_rt_test.{so,dylib} inside tmp using the exact Makefile
 ;; Linux (--exclude-libs) / Darwin (-unexported_symbol) leaf hiding flags, then audits 0 leaked symbols.
-(def- build-and-audit-private-rt-lib! ((ar str) (al str) (cc str) (tmp str)
+(def- build-and-audit-private-rt-lib! ((ar str) (al str) (cc (list str)) (tmp str)
                                        (w5a-objs (list str)) (all-syms (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((r-rt (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                   "--repo" "." "--alien" al "--out-dir" tmp) ""))
@@ -402,13 +402,13 @@
               (leaf-objs (append (list dl-o dw-o) (append w2-objs w5a-objs)))
               (r-lnk (if (darwin-p)
                        (let* ((mtl-o (sh/path-join tmp "rt_metal_ops.o"))
-                              (rm (sh/exec-cmd (list cc "-O1" "-ffp-contract=off" "-fno-fast-math"
+                              (rm (sh/exec-cmd (append cc (list "-O1" "-ffp-contract=off" "-fno-fast-math"
                                                      "-Wall" "-Wextra" "-Werror" "-fobjc-arc" "-fPIC"
                                                      "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_NO_GEN_MSL=1"
-                                                     "-c" "ext/ml/rt_metal_ops.m" "-o" mtl-o) "")))
+                                                     "-c" "ext/ml/rt_metal_ops.m" "-o" mtl-o)) "")))
                          (if (not (fx= (at rm 0) 0))
                            rm
-                           (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
+                           (sh/exec-cmd (append cc (list "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
                                                       "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_W5A_LEAVES"
                                                       "-DALIEN_ML_NO_GEN_MSL=1")
                                                 w2-defs
@@ -421,7 +421,7 @@
                               (ra (sh/exec-cmd (append (list "ar" "rcs" arc) leaf-objs) "")))
                          (if (not (fx= (at ra 0) 0))
                            ra
-                           (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
+                           (sh/exec-cmd (append cc (list "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
                                                       "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_W5A_LEAVES")
                                                 w2-defs
                                                 (list "-fPIC" "-shared" "-fvisibility=hidden"
@@ -480,7 +480,7 @@
 
 ;; Gate 2: Self-contained audit of all 3 W5A leaf objects (ELF64 + Mach-O 64, 0 UND, exact 12+5+5=22 names
 ;; and hidden visibility) plus fresh private libalien_ml_rt_test.{so,dylib} zero-leak verification.
-(def- run-symbol-audit! ((ar str) (al str) (cp str) (vf str) (cc str) (tmp str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec)
+(def- run-symbol-audit! ((ar str) (al str) (cp str) (vf str) (cc (list str)) (tmp str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec)
   (let* ((cp-o (sh/path-join tmp "w5a_cuda_plan_leaves.o"))
          (ld-o (sh/path-join tmp "w5a_llama3_dist_leaves.o"))
          (md-o (sh/path-join tmp "w5a_metal_dw_recsys_leaves.o"))
@@ -725,61 +725,43 @@
       "(def main () -> i64 (!io !ffi) (test-cp!) (test-ld!) (test-md!) 0)")
     "\n"))
 
-;; Gate 4: Clang trapping-UBSan host parity probe against real retained header ext/ml/rt_metal_ops.h.
-(def- ubsan-parity-probe-src () -> str
-  (string-join
-    (list
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <string.h>"
-      "#include \"ext/ml/rt_metal_ops.h\""
-      "int main(void) {"
-      "  _Alignas(8) uint8_t raw[32]; memset(raw, 0, sizeof(raw));"
-      "  int64_t v64 = 7; memcpy(raw + 1, &v64, 8);"
-      "  if (!rt_metal_embed_ids_ok(raw + 1, 1, 8, RT_METAL_ID_I64)) return 1;"
-      "  if (rt_metal_embed_ids_ok(raw + 1, 1, 7, RT_METAL_ID_I64)) return 2;"
-      "  int64_t neg64 = -1; memcpy(raw + 1, &neg64, 8);"
-      "  if (rt_metal_embed_ids_ok(raw + 1, 1, 8, RT_METAL_ID_I64)) return 3;"
-      "  int32_t neg32 = -1; memcpy(raw + 1, &neg32, 4);"
-      "  if (rt_metal_embed_ids_ok(raw + 1, 1, 3000000000u, RT_METAL_ID_I32)) return 4;"
-      "  RtMetalCopy3D c = {2, 3, 4, 0, 12, 4, 0, 12, 4};"
-      "  if (rt_metal_copy3d_check(&c, 24, 24) != RT_METAL_OK) return 5;"
-      "  c.src_s0 = UINT64_MAX;"
-      "  if (rt_metal_copy3d_check(&c, 24, 24) != RT_METAL_ERR_OVERFLOW) return 6;"
-      "  if (rt_metal_sdpa_auto_split(UINT64_MAX, 1) != 1u) return 7;"
-      "  if (rt_metal_sdpa_auto_split(UINT64_MAX, 0) != 4u) return 8;"
-      "  puts(\"[PASS] Gate 4: Clang trapping-UBSan host parity (ext/ml/rt_metal_ops.h)\");"
-      "  return 0;"
-      "}")
-    "\n"))
-
-;; Runs Gate 3 (Pure-Alien C-ABI driver) and Gate 4 (Clang trapping-UBSan host parity probe).
-(def- run-cabi-and-ubsan! ((al str) (cc str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+;; Gate 3: builds the Pure-Alien C-ABI driver, links it with the leaf objects objs and runs it.
+(def- run-cabi-driver! ((al str) (cc (list str)) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((drv-aln (sh/path-join tmp "w5a_drv.aln"))
          (drv-o (sh/path-join tmp "w5a_drv.o"))
          (drv-exe (sh/path-join tmp "w5a_drv"))
          (_w1 (write-file drv-aln (cat (cabi-driver-part1) "\n" (cabi-driver-part2) "\n" (cabi-driver-part3) "\n")))
-         (r1 (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) ""))
+         (r1 (sh/exec-cmd (list al "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) ""))
          (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (append (list cc drv-o) objs (list "-o" drv-exe "-lm" "-lpthread")) "")
+               (sh/exec-cmd (append cc (list drv-o) objs (list "-o" drv-exe "-lm" "-lpthread")) "")
                r1))
          (r3 (if (fx= (at r2 0) 0) (sh/exec-cmd (list drv-exe) "") r2)))
     (if (fx> (len (at r3 1)) 0) (print (s/trim-right (at r3 1))) nil)
-    (if (not (fx= (at r3 0) 0))
-      (progn (print-err (cat "[FAIL] Gate 3 Pure-Alien C-ABI driver: " (at r3 2))) nil)
-      (let* ((clang (or (sh/which "clang") cc))
-             (psrc (sh/path-join tmp "ubsan_parity.c"))
-             (pbin (sh/path-join tmp "ubsan_parity"))
-             (_w2 (write-file psrc (ubsan-parity-probe-src)))
-             (rc1 (sh/exec-cmd (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                             "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                             "-DALIEN_ML_HAVE_W5A_LEAVES" "-I." "-Iext/ml" psrc)
-                                       objs (list "-o" pbin "-lm")) ""))
-             (rc2 (if (fx= (at rc1 0) 0) (sh/exec-cmd (list pbin) "") rc1)))
-        (if (fx> (len (at rc2 1)) 0) (print (s/trim-right (at rc2 1))) nil)
-        (if (fx= (at rc2 0) 0)
-          t
-          (progn (print-err (cat "[FAIL] Gate 4 UBSan parity probe: " (at rc2 2))) nil))))))
+    (if (fx= (at r3 0) 0)
+      t
+      (progn (print-err (cat "[FAIL] Gate 3 Pure-Alien C-ABI driver: " (at r3 2))) nil))))
+
+;; "--link" before each of xs, for native_driver.aln.
+(def- link-args ((xs (list str))) -> (list str) (if (null xs) nil (cons "--link" (cons (car xs) (link-args (cdr xs))))))
+
+;; Gate 4: compiles the retained header ext/ml/rt_metal_ops.h with trapping UBSan, and runs its inline functions from
+;; w5a_metal_header_driver.aln on the leaf objects objs, natively and under Memcheck.
+(def- run-ubsan-header! ((ar str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((leaves "tests/ml/runtime_leaves")
+         (hdr-o (db/header-object! (ch/ubsan-cc-command)
+                  (append (ch/ubsan-trap-flags)
+                    (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_W5A_LEAVES" "-I." "-Iext/ml"))
+                  (list "ext/ml/rt_metal_ops.h")
+                  (list "rt_metal_embed_ids_ok" "rt_metal_copy3d_check" "rt_metal_sdpa_auto_split")
+                  (sh/path-join tmp "rt_metal_ops_ubsan.o")))
+         (r (sh/exec-cmd (append (list ar "--lib-dir" "lib" "tests/ml/core/w51_pure_drivers/native_driver.aln"
+                                       "tests/ml/ffi/host_leaves/w5a_metal_header_driver.aln" "--dir" tmp
+                                       "--want" "W5A_METAL_HEADER_PASSED checks=9" "--tool" "memcheck" "--root" leaves
+                                       "--leaf" (sh/path-join leaves "w18_pure_drivers/driver_state.als"))
+                                 (link-args (cons hdr-o objs))) "")))
+    (if (fx= (at r 0) 0)
+      (progn (print (cat (s/trim (at r 1)) "\n[PASS] Gate 4: trapping-UBSan host parity (ext/ml/rt_metal_ops.h)")) t)
+      (progn (print-err (cat "[FAIL] Gate 4 UBSan header driver: " (at r 1) (at r 2))) nil))))
 
 ;; Main test runner: executes Gates 1a/1b/1c, 2, 3, and 4 inside an exception-safe temporary directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -787,21 +769,22 @@
         (al (find-tool "alien"))
         (cp (find-tool "alien-compiler"))
         (vf (find-tool "alien-ir-verify"))
-        (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+        (cc (ch/cc-command)))
     (if (null cc)
       (progn (print-err "[FAIL] m18_w5a_small_headers_fs_test: no C compiler (cc/gcc/clang) found") 1)
       (sh/with-temp-dir
         "m18_w5a_fs_"
         (lambda (tmp)
-          (let* ((g1a (if (check-all-hdrs-fail-closed! (str cc) tmp (w5a-retained-headers))
+          (let* ((g1a (if (check-all-hdrs-fail-closed! cc (w5a-retained-headers))
                         (progn
                           (print "[PASS] Gate 1a: all 6 retained Wave 5A headers fail closed with #error without -DALIEN_ML_HAVE_W5A_LEAVES")
                           t)
                         nil))
                  (g1b (if g1a (check-runtime-build-fail-closed! tmp) nil))
                  (g1c (if g1b (check-cache-and-symlink-tmpdir! tmp) nil))
-                 (g2 (if g1c (run-symbol-audit! ar al cp vf (str cc) tmp) (cons nil nil)))
-                 (g34 (if (car g2) (run-cabi-and-ubsan! al (str cc) tmp (cdr g2)) nil)))
-            (if g34
+                 (g2 (if g1c (run-symbol-audit! ar al cp vf cc tmp) (cons nil nil)))
+                 (g3 (if (car g2) (run-cabi-driver! al cc tmp (cdr g2)) nil))
+                 (g4 (if g3 (run-ubsan-header! ar tmp (cdr g2)) nil)))
+            (if g4
               (progn (print "M18_W5A_SMALL_HEADERS_FS_PASSED") 0)
               1)))))))

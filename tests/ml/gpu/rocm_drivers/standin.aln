@@ -1,0 +1,185 @@
+;;; The stand-in of libhip.als for a driver: its log as text, its controls, and checks of what it refuses.
+
+(module rocm_drivers.standin
+  (import w18_pure_drivers.driver_kit :as k)
+  (export rows trace kernels launches fail! tag! launched? check-needs-init! check-handles! check-reset!)
+
+  (extern-c c-rows "hip_standin_rows" () -> i64)
+  (extern-c c-log "hip_standin_log" ((row i64) (i i64)) -> u64)
+  (extern-c c-name "hip_standin_name" ((row i64) (i i64)) -> i64)
+  (extern-c c-launch "hip_standin_launch" ((i i64)) -> u64)
+  (extern-c c-launches "hip_standin_launches" () -> i64)
+  (extern-c c-fail "hip_standin_fail" ((n i64)) -> i64)
+  (extern-c c-tag "hip_standin_tag" ((v i64)) -> i64)
+  (extern-c hip-init "hipInit" ((flags u32)) -> i32)
+  (extern-c hip-count "hipGetDeviceCount" ((n c-ptr)) -> i32)
+  (extern-c hip-set-device "hipSetDevice" ((d i32)) -> i32)
+  (extern-c hip-properties "hipGetDevicePropertiesR0600" ((p c-ptr) (d i32)) -> i32)
+  (extern-c rtc-version "hiprtcVersion" ((major c-ptr) (minor c-ptr)) -> i32)
+  (extern-c rtc-create "hiprtcCreateProgram"
+    ((out c-ptr) (source c-ptr) (name c-ptr) (n i32) (headers c-ptr) (includes c-ptr)) -> i32)
+  (extern-c rtc-compile "hiprtcCompileProgram" ((p c-ptr) (n i32) (options c-ptr)) -> i32)
+  (extern-c rtc-code-size "hiprtcGetCodeSize" ((p c-ptr) (size c-ptr)) -> i32)
+  (extern-c rtc-code "hiprtcGetCode" ((p c-ptr) (code c-ptr)) -> i32)
+  (extern-c rtc-destroy "hiprtcDestroyProgram" ((p c-ptr)) -> i32)
+  (extern-c hip-load "hipModuleLoadData" ((out c-ptr) (code c-ptr)) -> i32)
+  (extern-c hip-unload "hipModuleUnload" ((m c-ptr)) -> i32)
+  (extern-c hip-function "hipModuleGetFunction" ((out c-ptr) (m c-ptr) (name c-ptr)) -> i32)
+  (extern-c hip-attribute "hipFuncGetAttribute" ((v c-ptr) (attribute i32) (f c-ptr)) -> i32)
+  (extern-c hip-launch "hipModuleLaunchKernel"
+    ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32) (s c-ptr) (params c-ptr) (extra c-ptr)) -> i32)
+  (extern-c hip-reset "hipDevicePrimaryCtxReset" ((d i32)) -> i32)
+
+  ;; The calls by their number in the log.
+  (def- call-names () -> (list str)
+    (list "hipInit" "hipRuntimeGetVersion" "hipGetDeviceCount" "hipGetDevice" "hipSetDevice" "hipGetDevicePropertiesR0600"
+          "hipStreamIsCapturing" "hipDevicePrimaryCtxReset" "hiprtcVersion" "hiprtcCreateProgram" "hiprtcCompileProgram"
+          "hiprtcGetCodeSize" "hiprtcGetCode" "hiprtcDestroyProgram" "hipModuleLoadData" "hipModuleUnload"
+          "hipModuleGetFunction" "hipFuncGetAttribute" "hipModuleLaunchKernel"))
+
+  ;; Calls so far, refused or not. The log holds no more than 1024.
+  (def rows () -> i64 !ffi (let ((n (c-rows))) (if (fx> n 1024) (error "the log of the stand-in is full") n)))
+  ;; Row of the call that made handle h, without its tag.
+  (def- maker ((h int)) -> int (/ (- (mod h 72057594037927936) 65536) 16))
+  ;; A call as "NAME ROW=STATUS": the row that made the handle it took, unless it took none, and its status, unless it is 0.
+  (def- entry ((row i64)) -> str !ffi
+    (let ((h (c-log row 1)) (status (c-log row 3)))
+      (cat (nth (c-log row 0) (call-names)) (if (= h 0) "" (cat " " (str (maker h)))) (if (= status 0) "" (cat "=" (str status))))))
+  ;; The calls since row from, one a line.
+  (def trace ((from i64)) -> str !ffi (trace-from from (rows)))
+  (def- trace-from ((row i64) (end i64)) -> str !ffi
+    (if (fx>= row end) "" (cat (entry row) "\n" (trace-from (fx+ row 1) end))))
+
+  ;; Name of the kernel that the call in that row returned.
+  (def- kernel ((row i64) (i i64)) -> str !ffi
+    (let ((c (c-name row i))) (if (fx= c 0) "" (cat (bytes-byte c) (kernel row (fx+ i 1))))))
+  ;; Names of the kernels that the calls in these rows returned.
+  (def kernels ((made (list i64))) -> (list str) !ffi (if (null made) nil (cons (kernel (car made) 0) (kernels (cdr made)))))
+
+  (def launches () -> i64 !ffi (c-launches))
+  ;; Fails launch n of all with status 1, or none for 0.
+  (def fail! ((n i64)) -> i64 !ffi (c-fail n))
+  ;; Gives all handles the top byte v.
+  (def tag! ((v i64)) -> i64 !ffi (c-tag v))
+
+  ;; Whether the last launch was of the kernel from that row, with these seven sizes, and parameters that are each
+  ;; (bits value). Only the low half of the word counts for one of 32 bits.
+  (def launched? ((row i64) (sizes (list i64)) (params (list (list int)))) -> bool !ffi
+    (and (= (c-launch 0) row) (sizes? sizes 1) (params? params 8)))
+  (def- sizes? ((want (list i64)) (i i64)) -> bool !ffi
+    (if (null want) (fx= i 8) (and (= (c-launch i) (car want)) (sizes? (cdr want) (fx+ i 1)))))
+  (def- params? ((want (list (list int))) (i i64)) -> bool !ffi
+    (or (null want)
+        (let ((v (c-launch i)) (bits (nth 0 (car want))))
+          (and (= (if (= bits 32) (k/low32 v) v) (nth 1 (car want))) (params? (cdr want) (fx+ i 1))))))
+
+  ;; Runs call, which must return want and add one row to the log with that status.
+  (defmacro answers! (what want call)
+    `(let* ((row# (rows)) (rc# ,call))
+       (k/chk! (cat ,what ": status " (str rc#)) (and (fx= rc# ,want) (fx= (rows) (fx+ row# 1)) (= (c-log row# 3) ,want)))))
+
+  ;; h with another top byte.
+  (def- retagged ((h int) (tag i64)) -> int (+ (mod h 72057594037927936) (* tag 72057594037927936)))
+  (def- create ((cell int)) -> i64 !ffi (rtc-create cell (k/cstr "source") (k/cstr "name") 0 0 0))
+  (def- look-up ((cell int) (m int) (name str)) -> i64 !ffi (hip-function cell m (k/cstr name)))
+  ;; A kernel for launches, and its parameters: 8, 4, 4, 4 and 8 bytes. Memcheck finds a read past the last pointer, and
+  ;; since each parameter of 4 bytes is the second half of its block, one of 8 bytes there.
+  (def- kernel-name () -> str "alien_embed_hip_validate_cu_seqlens")
+  (def- kernel-params () -> int !ffi (k/i64s (list (k/i64s (list -2)) (half -3) (half 4) (half -5) (k/i64s (list 6)))))
+  (def- half ((v i64)) -> int !ffi (+ (k/i32s (list -1 v)) 4))
+  ;; Status of a launch of kernel f with blocks of bx threads and the parameters at params.
+  (def- start ((f int) (bx i64) (params int)) -> i64 !ffi (hip-launch f 1 1 1 bx 1 1 0 0 params 0))
+
+  ;; Until hipInit, the calls that need it fail, and none looks at address 1 or at handle h.
+  (def check-needs-init! ((h int)) -> bool !ffi
+    (answers! "device count without hipInit" 3 (hip-count 1))
+    (answers! "device without hipInit" 3 (hip-set-device 0))
+    (answers! "properties without hipInit" 3 (hip-properties 1 0))
+    (answers! "reset without hipInit" 3 (hip-reset 0))
+    (answers! "program without hipInit" 2 (rtc-create 1 1 1 0 0 0))
+    (answers! "compile without hipInit" 4 (rtc-compile h 1 1))
+    (answers! "size of the code without hipInit" 4 (rtc-code-size h 1))
+    (answers! "code without hipInit" 4 (rtc-code h 1))
+    (answers! "end program without hipInit" 4 (rtc-destroy 1))
+    (answers! "module without hipInit" 3 (hip-load 1 1))
+    (answers! "end module without hipInit" 3 (hip-unload h))
+    (answers! "kernel without hipInit" 3 (hip-function 1 h 1))
+    (answers! "attribute without hipInit" 3 (hip-attribute 1 3 h))
+    (answers! "launch without hipInit" 3 (start h 64 1))
+    (answers! "hipInit with a flag" 1 (hip-init 1))
+    (answers! "device count after hipInit failed" 3 (hip-count 1)))
+
+  ;; Handles of a program, module and kernel with the top byte tag work, and only until their object is gone.
+  (def check-handles! ((tag i64)) -> bool !ffi
+    (tag! tag)
+    (k/scope
+      (let* ((cell (k/dirty 8 165)) (code (k/dirty 16 218)) (params (kernel-params)) (other (if (fx= tag 0) 180 0)))
+        (answers! "hipInit" 0 (hip-init 0))
+        (answers! "version without a place for the major number" 3 (rtc-version 0 cell))
+        (k/chk! "refused version call stores nothing" (= (ffi-read-ptr cell 0) 11936128518282651045))
+        (answers! "program" 0 (create cell))
+        (let ((p (ffi-read-ptr cell 0)))
+          (k/chk! "program has the tag and is no low address" (and (= (/ p 72057594037927936) tag) (>= (retagged p 0) 65536)))
+          (answers! "code" 0 (rtc-code p code))
+          (each-bad! p other (lambda ((h int)) -> i64 (rtc-compile h 1 params)) 4)
+          (answers! "compile without options" 0 (rtc-compile p 0 0))
+          (answers! "compile with an option at a null address" 3 (rtc-compile p 1 0))
+          (answers! "compile with -1 options" 3 (rtc-compile p -1 params))
+          (answers! "end program" 0 (rtc-destroy cell))
+          (answers! "end program twice" 4 (rtc-destroy cell))
+          (answers! "code of a dead program" 4 (rtc-code p code)))
+        (answers! "zeros as code" 200 (hip-load cell (k/zbuf 16)))
+        (answers! "module" 0 (hip-load cell code))
+        (let ((m (ffi-read-ptr cell 0)))
+          (each-bad! m other (lambda ((h int)) -> i64 (look-up cell h (kernel-name))) 400)
+          (answers! "kernel without a name" 500 (look-up cell m ""))
+          (answers! "kernel that the module doesn't have" 500 (look-up cell m (cat (kernel-name) "2")))
+          (k/chk! "refused kernels have no name" (equal (kernels (list (fx- (rows) 2) (fx- (rows) 1))) (list "" "")))
+          (answers! "kernel" 0 (look-up cell m (kernel-name)))
+          (let ((f (ffi-read-ptr cell 0)) (row (fx- (rows) 1)))
+            (each-bad! f other (lambda ((h int)) -> i64 (start h 64 params)) 400)
+            (answers! "module as kernel" 400 (start m 64 params))
+            (answers! "block without threads" 1 (start f 0 params))
+            (answers! "block of 1025 threads" 1 (start f 1025 params))
+            ;; 536838145 * 536903681 * 64 is 64 modulo 2^64.
+            (answers! "block whose threads overflow" 1 (hip-launch f 1 1 1 536838145 536903681 64 0 0 params 0))
+            (answers! "no parameters" 1 (start f 64 0))
+            (answers! "null address of a parameter" 1 (start f 64 (k/zbuf 40)))
+            (answers! "launch" 0 (start f 64 params))
+            (k/chk! "launch of the kernel"
+              (launched? row (list 1 1 1 64 1 1 0)
+                (list (list 64 18446744073709551614) (list 64 4294967293) (list 64 4) (list 64 4294967291) (list 64 6) (list 64 0))))
+            (answers! "end module" 0 (hip-unload m))
+            (answers! "end module twice" 400 (hip-unload m))
+            (answers! "attribute of a dead kernel" 400 (hip-attribute cell 3 f))
+            (answers! "launch of a dead kernel" 400 (start f 64 params)))))))
+  ;; Tries call with a handle like h but for its top byte, and with one like h but for its lowest bit.
+  (def- each-bad! ((h int) (other i64) (call (fn (int) i64 !ffi)) (want i64)) -> bool !ffi
+    (answers! "handle with another top byte" want (call (retagged h other)))
+    (answers! "handle with a low bit" want (call (+ h 1))))
+
+  ;; A reset ends all objects and settings, but keeps the log.
+  (def check-reset! () -> bool !ffi
+    (tag! 180)
+    (fail! 1)
+    (k/scope
+      (let* ((cell (k/dirty 8 218)) (code (k/dirty 16 165)))
+        (answers! "hipInit" 0 (hip-init 0))
+        (answers! "program" 0 (create cell))
+        (answers! "code" 0 (rtc-code (ffi-read-ptr cell 0) code))
+        (answers! "reset of a device that doesn't exist" 101 (hip-reset 1))
+        (answers! "module" 0 (hip-load cell code))
+        (let ((m (ffi-read-ptr cell 0)))
+          (answers! "kernel" 0 (look-up cell m (kernel-name)))
+          (answers! "launch" 0 (start (ffi-read-ptr cell 0) 64 (kernel-params)))
+          (answers! "reset" 0 (hip-reset 0))
+          (k/chk! "name and launch after the reset"
+            (and (equal (kernels (list (fx- (rows) 3))) (list "")) (launched? 0 (list 0 0 0 0 0 0 0) (list (list 64 0)))))
+          (check-needs-init! m)
+          (answers! "hipInit after the reset" 0 (hip-init 0))
+          (answers! "module after the reset" 400 (hip-unload m))
+          (answers! "module after the reset without its tag" 400 (hip-unload (retagged m 0))))
+        (k/chk! "launches after the reset" (fx= (launches) 0))
+        (answers! "module" 0 (hip-load cell code))
+        (answers! "kernel" 0 (look-up cell (ffi-read-ptr cell 0) (kernel-name)))
+        (answers! "a launch no longer fails" 0 (start (ffi-read-ptr cell 0) 64 (kernel-params)))))))
