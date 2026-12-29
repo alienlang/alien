@@ -1,0 +1,262 @@
+;;; Exercise chart CLI and JSON boundaries through the compiled production generator.
+
+(module bench_protocol.adversarial
+  (import bench_fx.mlm_bench_fx_base :as fb)
+  (import bench_protocol.fixtures :as fxs)
+  (import sh :as sh)
+  (import sjson :as sj)
+  (import str :as s)
+  (export check-adversarial)
+
+  ;; Require the exact refusal shape, not merely an error-looking tag with ok=true.
+  (def- check-refusals ((outs (vec any)) (cases (list (vec any))) (i i64)) -> i64 !io
+    (if (null cases) 0
+      (let* ((c (car cases)) (o (at outs i)))
+        (fx+ (fb/check-true (cat "adv-" (at c 0))
+               (and (has o "ok") (not (sj/jget-bool o "ok" t))
+                    (equal (sj/jget-str o "tag" "") "err")
+                    (equal (sj/jget-str o "detail" "") (at c 2)))
+               (cat "wrong refusal: " (sj/encode o)))
+             (check-refusals outs (cdr cases) (fx+ i 1))))))
+
+  ;; Extract declarative payloads without interpreting or duplicating the production dispatcher.
+  (def- case-specs ((cases (list (vec any)))) -> (list any)
+    (if (null cases) nil (cons (at (car cases) 1) (case-specs (cdr cases)))))
+
+  ;; Mixed items retain count and order. Omit cohorts from unknown-op refusals: it falls back to replay.
+  (def- check-dispatch ((gen str) (dir str)) -> i64 (!io !fs !exec)
+    (let* ((cases (list
+             (vec "unknown-kind" (fxs/jobj! "kind" "nope") "unknown fixture kind nope")
+             (vec "missing-kind" (map) "unknown fixture kind ")
+             (vec "kind-type" (fxs/jobj! "kind" 7) "unknown fixture kind ")
+             (vec "unknown-jcs-op" (fxs/jobj! "kind" "jcs" "op" "nope") "unknown jcs op nope")
+             (vec "unknown-exec-op" (fxs/jobj! "kind" "exec_hash" "op" "nope") "unknown exec_hash op nope")
+             (vec "unknown-quality-op" (fxs/jobj! "kind" "quality" "op" "nope") "unknown quality op nope")
+             (vec "unknown-screens-op" (fxs/jobj! "kind" "screens" "op" "nope") "unknown screens op nope")
+             (vec "batch-int" 7 "batch item must be object")
+             (vec "batch-null" (fb/jn) "batch item must be object")
+             (vec "batch-array" (vec) "batch item must be object")
+             (vec "batch-string" "row" "batch item must be object")
+             (vec "batch-bool" (fb/jt) "batch item must be object")))
+           (specs (case-specs cases))
+           (control (fxs/jobj! "kind" "jcs" "value" "control"))
+           (outs (fb/run-eval-batch gen dir "adversarial_dispatch" (append specs (list control)))))
+      (if (not (fx= (len outs) (fx+ (len cases) 1)))
+        (fb/check-true "adv-batch-cardinality" nil "batch lost or duplicated an item")
+        (fx+ (check-refusals outs cases 0)
+             (fb/check-true "adv-batch-valid-tail"
+               (and (sj/jget-bool (at outs (len cases)) "ok" nil)
+                    (equal (sj/jget-str (at outs (len cases)) "encoded" "") "\"control\""))
+               "valid item after refused items was not evaluated")))))
+
+  ;; Every invalid flag or missing argument must exit 2 without entering any work mode.
+  (def- check-cli-loop ((gen str) (cases (list (vec any)))) -> i64 (!io !exec)
+    (if (null cases) 0
+      (let* ((c (car cases)) (r (sh/exec-cmd (cons gen (at c 1)) "")))
+        (fx+ (fb/check-true (cat "adv-cli-" (at c 0))
+               (and (fx= (at r 0) 2) (equal (at r 1) "")
+                    (s/starts-with (at r 2) "usage: gen_charts.aln "))
+               (cat "expected usage rc=2: " (sj/encode r)))
+             (check-cli-loop gen (cdr cases))))))
+
+  ;; Raw malformed JSON and non-array batch roots must fail before any item evaluation.
+  (def- check-json-loop ((gen str) (dir str) (cases (list (vec any)))) -> i64 (!io !fs !exec)
+    (if (null cases) 0
+      (let* ((c (car cases)) (path (sh/path-join dir (cat (at c 0) ".json")))
+             (_ (write-file path (at c 1)))
+             (r (sh/exec-cmd (list gen "--eval-batch" path) "")))
+        (fx+ (fb/check-true (cat "adv-json-" (at c 0))
+               (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) (at c 2)))
+               (cat "expected JSON refusal: " (sj/encode r)))
+             (check-json-loop gen dir (cdr cases))))))
+
+  ;; Valid raw v12 observations pass; unsupported schema and published v12 claims fail.
+  (def- check-schema-loop ((gen str) (dir str) (cases (list (vec any)))) -> i64 (!io !fs !exec)
+    (if (null cases) 0
+      (let* ((c (car cases))
+             (_ (fxs/write-json (sh/path-join dir "results_linux.json") (at c 1)))
+             (r (sh/exec-cmd (list gen "--check-dir" dir) "")))
+        (fx+ (fb/check-true (cat "adv-schema-" (at c 0))
+               (and (fx= (at r 0) (at c 2))
+                    (if (fx= (at c 2) 0) (s/contains (at r 1) "raw observations only")
+                      (s/contains (at r 2) (at c 3))))
+               (cat "wrong schema outcome: " (sj/encode r)))
+             (check-schema-loop gen dir (cdr cases))))))
+
+  ;; A real publishable v13 fixture makes all five required models objects mandatory.
+  (def- check-pins ((gen str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((dir (sh/path-join scratch "adversarial_pins"))
+           (_ (fxs/stage-real-e2e-dir gen dir 1.0 nil nil nil nil nil nil))
+           (models (fb/base-models-pins))
+           (control (sh/exec-cmd (list gen "--check-dir" dir) ""))
+           (fails (fx+ (fb/check-true "adv-pins-valid-control" (fx= (at control 0) 0) (at control 2))
+                    (check-pins-loop gen dir models
+                      (list "workload_pins" "kv_capacity_pins" "comparator_runtime_params"
+                            "sanity_nll_caps" "freshness_pins")))))
+      (fxs/write-json (sh/path-join dir "models.json") models)
+      fails))
+
+  ;; Test both absence and wrong type; each refusal must name the exact required field.
+  (def- check-pins-loop ((gen str) (dir str) (models (map str any)) (keys (list str)))
+      -> i64 (!io !fs !exec)
+    (if (null keys) 0
+      (let* ((k (car keys)) (path (sh/path-join dir "models.json"))
+             (_ (fxs/write-json path (del models k)))
+             (missing (sh/exec-cmd (list gen "--check-dir" dir) ""))
+             (_ (fxs/write-json path (put models k (vec))))
+             (wrong (sh/exec-cmd (list gen "--check-dir" dir) ""))
+             (why (cat "missing required ampk-bench-v13 pin object: " k)))
+        (fxs/checks!
+          (:true (cat "adv-pins-missing-" k) (and (fx= (at missing 0) 1) (s/contains (at missing 2) why))
+            (cat "missing field not refused: " (sj/encode missing)))
+          (:true (cat "adv-pins-type-" k) (and (fx= (at wrong 0) 1) (s/contains (at wrong 2) why))
+            (cat "wrong field type not refused: " (sj/encode wrong)))
+          (:expr (check-pins-loop gen dir models (cdr keys)))))))
+
+  ;; Keep non-title inputs fixed while varying the name and requested theme.
+  (def- svg-specs ((spec (map str any)) (cases (list (vec any)))) -> (list any)
+    (if (null cases) nil
+      (let* ((c (car cases)) (named (fxs/jput-in! spec ("results" "device" "name") (at c 1))))
+        (cons (if (at c 4) (put named "dark" (fb/jt)) named)
+              (svg-specs spec (cdr cases))))))
+
+  ;; Verify escaping in both themes, including literal entity-like and empty device names.
+  (def- check-svg ((gen str) (dir str)) -> i64 (!io !fs !exec)
+    (let* ((payload "A<&>\"'Z") (escaped "A&lt;&amp;&gt;&quot;&#39;Z")
+           (v (fxs/jobj! "metric" payload "verdict" "win" "win_ratio" 1.2
+                "win_band" (vec 1.1 1.3) "val_a" 10.0 "val_c" 12.0 "unit" payload))
+           (doc (fxs/jobj! "device" (fxs/jobj! "chip" payload) "verdicts" (vec v)))
+           (spec (fxs/jobj! "kind" "svg" "platform" payload "source" payload "results" doc))
+           (cases (list (vec "light" payload escaped "#1f2328" nil)
+                        (vec "dark" payload escaped "#e6edf3" t)
+                        (vec "pre-escaped-title" "A &lt; B &amp; C" "A &amp;lt; B &amp;amp; C" "#1f2328" nil)
+                        (vec "empty-title" "" "" "#1f2328" nil)))
+           (outs (fb/run-eval-batch gen dir "adversarial_svg" (svg-specs spec cases))))
+      (if (fx= (len outs) (len cases)) (check-svg-loop outs cases escaped payload 0)
+        (fb/check-true "adv-svg-cardinality" nil "expected one SVG per title/theme case"))))
+
+  ;; Check the card heading itself: exact title content and a theme-specific foreground fill.
+  (def- check-svg-title ((svg str) (title str) (fill str)) -> bool
+    (let* ((start (string-find svg "<text " 0))
+           (end (if (fx< start 0) -1 (bytes-find-byte svg start 62))))
+      (and (fx>= end 0)
+           (s/contains (sub svg start end) (cat " fill=\"" fill "\""))
+           (s/starts-with (sub svg (fx+ end 1) (len svg)) (cat title "</text>")))))
+
+  ;; Exact escaped title, subtitle, source, metric and unit catch text and attribute injection.
+  (def- check-svg-loop ((outs (vec any)) (cases (list (vec any))) (escaped str) (raw str) (i i64)) -> i64 !io
+    (if (null cases) 0
+      (let* ((c (car cases)) (o (at outs i)) (svg (sj/jget-str o "svg" ""))
+             (title (cat "Alien-ML Mobile: " (at c 2))))
+        (fx+ (fb/check-true (cat "adv-svg-escape-" (at c 0))
+               (and (sj/jget-bool o "ok" nil) (not (s/contains svg raw))
+                    (s/contains svg (cat "aria-label=\"" title "\""))
+                    (check-svg-title svg title (at c 3))
+                    (s/contains svg (cat ">" escaped " (" escaped ") - ampk-bench-v13</text>"))
+                    (s/contains svg (cat ">Source: " escaped "</text>"))
+                    (s/contains svg (cat ">" escaped "</text>"))
+                    (s/contains svg (cat ">AMPK: 10.00 " escaped "</text>"))
+                    (s/contains svg (cat ">Ref: 12.00 " escaped "</text>")))
+               (cat "wrong SVG escaping or title fill: " (sj/encode o)))
+             (check-svg-loop outs (cdr cases) escaped raw (fx+ i 1))))))
+
+  ;; Build a valid warm TTFT pair, then vary only its observations or metric selector.
+  (def- timing-spec ((obs (vec any)) (metric str)) -> (map str any)
+    (let* ((a (put (fb/base-decode-row "adv_a" "ampk-cpu" "matched" "linux6" "cpu" "copy" "offline" 10 100000000 0)
+                  "ttft_warm_ms" obs))
+           (c (fxs/jput! (fb/base-decode-row "adv_c" "llama.cpp" "matched" "linux6" "cpu" "copy" "off" 10 120000000 0)
+                "matched_to_row_id" "adv_a" "ttft_warm_ms" (fb/v-rep-f64 10 120.0))))
+      (fxs/jobj! "kind" "screens" "op" "verdict"
+        "metric" metric "models" (fb/base-models-pins)
+        "arow" (fxs/jput-in! a ("timed_faults" metric) (get (get a "timed_faults") "ttft_warm"))
+        "crow" (fxs/jput-in! c ("timed_faults" metric) (get (get c "timed_faults") "ttft_warm")))))
+
+  ;; Turn the observation cases into real generator fixtures.
+  (def- timing-specs ((cases (list (vec any)))) -> (list any)
+    (if (null cases) nil
+      (cons (timing-spec (at (car cases) 1) (at (car cases) 2)) (timing-specs (cdr cases)))))
+
+  ;; A negative/zero/string/null/out-of-count latency cannot hide among valid samples.
+  (def- check-timing ((gen str) (dir str)) -> i64 (!io !fs !exec)
+    (let* (((good (vec any)) (vec 100.0 102.0 104.0 106.0 108.0 101.0 103.0 105.0 107.0 109.0))
+           (_ (fxs/write-json (sh/path-join dir "numeric_inputs.json") (timing-spec good "ttft_warm")))
+           (cases (list (vec "latency-negative" (put good 0 -1.0) "ttft_warm" "step2: non-positive/non-finite observation")
+                        (vec "latency-zero" (put good 0 0.0) "ttft_warm" "step2: non-positive/non-finite observation")
+                        (vec "latency-string" (put good 0 "NaN") "ttft_warm" "expected finite f64 element")
+                        (vec "latency-null" (put good 0 (fb/jn)) "ttft_warm" "expected finite f64 element")
+                        (vec "latency-count" (vec 100.0) "ttft_warm" "ttft_warm_ms length != R")
+                        (vec "metric-unknown" good "nope" "unsupported metric nope")))
+           (specs (timing-specs cases))
+           (outs (fb/run-eval-batch gen dir "adversarial_timing"
+                   (cons (timing-spec good "ttft_warm") specs)))
+           (o (at outs 0)) (band (sj/jget-vec o "win_band" (vec))))
+      (fxs/checks!
+        (:true "adv-percentile-bounds"
+          (and (equal (sj/jget-str o "verdict" "") "win") (fx= (sj/jget-int o "ci_k" -1) 2)
+               (fx= (len band) 2)
+               (f64< (f64- (at band 0) (f64/ 120.0 108.0)) 0.0000001)
+               (f64> (f64- (at band 0) (f64/ 120.0 108.0)) -0.0000001)
+               (f64< (f64- (at band 1) (f64/ 120.0 101.0)) 0.0000001)
+               (f64> (f64- (at band 1) (f64/ 120.0 101.0)) -0.0000001)
+               (not (f64> (at band 0) (at band 1))))
+          (cat "wrong order-statistic band: " (sj/encode o)))
+        (:expr (check-timing-loop outs cases 1)))))
+
+  ;; Require the negative outcome to come from observation/metric validation, not an earlier gate.
+  (def- check-timing-loop ((outs (vec any)) (cases (list (vec any))) (i i64)) -> i64 !io
+    (if (null cases) 0
+      (let* ((c (car cases)) (o (at outs i)) (expected (at c 3)))
+        (fx+ (fb/check-true (cat "adv-" (at c 0))
+               (and (equal (sj/jget-str o "verdict" "") "insufficient")
+                    (equal (sj/jget-str o "reason" "") expected))
+               (cat "expected insufficient with reason " expected ": " (sj/encode o)))
+             (check-timing-loop outs (cdr cases) (fx+ i 1))))))
+
+  ;; Run the independent numeric probe against real production modules with strict types.
+  (def- check-numeric ((probe str) (dir str)) -> i64 (!io !exec)
+    (let* ((bin (sh/path-join dir "numeric_probe"))
+           (b (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" "bench/ml_mobile"
+                  "--strict-types" "--caps" "io,fs-ro" "--file" probe "--bin" bin) "")))
+      (if (not (fx= (at b 0) 0)) (fb/check-true "adv-numeric-build" nil (at b 2))
+        (let ((r (sh/exec-cmd (list bin (sh/path-join dir "numeric_inputs.json")) "")))
+          (if (fx= (at r 0) 0)
+            (fb/check-true "adv-numeric-marker" (equal (at r 1) "[PASS] chart numeric boundaries\n") (at r 2))
+            (progn (print-err (at r 2)) (fb/check-true "adv-numeric-probe" nil "numeric probe failed")))))))
+
+  ;; Keep all files suite-owned; an aggregate marker is emitted only after every check passes.
+  (def check-adversarial ((gen str) (scratch str) (probe str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((dir (sh/path-join scratch "adversarial")) (_ (sh/mkdir-p dir))
+           (raw (fxs/jobj! "schema" "ampk-bench-v12" "rows" (vec) "verdicts" (vec) "headline_cohorts" (vec)))
+           (_ (fxs/write-json (sh/path-join dir "corpus.json") (fb/mk-verified-corpus 4 4 4)))
+           (_ (fxs/write-json (sh/path-join dir "models.json") (fb/base-models-pins)))
+           (tot (fxs/checks!
+             (:expr (check-dispatch gen dir))
+             (:expr (check-cli-loop gen (list
+               (vec "unknown" (list "--repo-only" "--bogus"))
+               (vec "unknown-bare" (list "--bogus"))
+               (vec "positional" (list "--repo-only" "unexpected"))
+               (vec "root-missing" (list "--repo-only" "--root"))
+               (vec "batch-missing" (list "--repo-only" "--eval-batch"))
+               (vec "dir-missing" (list "--repo-only" "--check-dir"))
+               (vec "history-missing" (list "--repo-only" "--verify-git-history")))))
+             (:expr (check-json-loop gen dir (list
+               (vec "truncated" "[" "[FAIL] batch json:")
+               (vec "trailing" "[]true" "[FAIL] batch json:")
+               (vec "nan" "[NaN]" "[FAIL] batch json:")
+               (vec "inf" "[Infinity]" "[FAIL] batch json:")
+               (vec "object" "{}" "[FAIL] batch file must be JSON array")
+               (vec "null" "null" "[FAIL] batch file must be JSON array")
+               (vec "number" "1" "[FAIL] batch file must be JSON array"))))
+             (:expr (check-schema-loop gen dir (list
+               (vec "raw-control" raw 0 "")
+               (vec "unsupported" (put raw "schema" "ampk-bench-v14") 1 "unsupported schema")
+               (vec "missing" (del raw "schema") 1 "unsupported schema")
+               (vec "type" (put raw "schema" 13) 1 "unsupported schema")
+               (vec "v12-verdict" (put raw "verdicts" (vec (map))) 1 "must contain zero verdicts/headlines")
+               (vec "v12-headline" (put raw "headline_cohorts" (vec (map))) 1 "must contain zero verdicts/headlines"))))
+             (:expr (check-pins gen scratch))
+             (:expr (check-svg gen dir))
+             (:expr (check-timing gen dir))
+             (:expr (check-numeric probe dir)))))
+      (if (fx= tot 0) (print "[PASS] bench_protocol adversarial chart boundaries: dispatch, JSON, CLI, schema, SVG, latency and statistics") nil)
+      tot)))

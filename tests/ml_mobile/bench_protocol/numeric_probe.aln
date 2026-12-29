@@ -1,0 +1,61 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/ml_mobile
+;;; Check median-f64-list on finite inputs and pass NaN and both infinity signs to
+;;; finite-f64?, jf64-val, jcs-encode, obj-f64-arr and eval-verdict-steps.
+
+(import bench_jcs :as bj)
+(import result :as res)
+(import bench_quality :as bq)
+(import bench_screens :as bs)
+
+;; Name each failure so mutations cannot hide behind an aggregate exit status.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] adv-numeric-" name)) 1)))
+
+;; Reject nonfinite values both at the predicate and typed JSON field boundaries.
+(def- refused? ((x f64)) -> bool
+  (and (not (bj/finite-f64? x))
+       (match (bj/jf64-val (bj/JF64 x)) ((res/None) t) ((res/Some _) nil))
+       (match (bj/jcs-encode (bj/JF64 x)) ((res/Err _) t) ((res/Ok _) nil))
+       (match (bj/obj-f64-arr (map "latency" (bj/JArr (vec (bj/JF64 x)))) "latency")
+         ((res/Err _) t) ((res/Ok _) nil))))
+
+;; Pass nonfinite latency through the real verdict evaluator, not a shadow validator.
+(def- latency-refused? ((spec bj/JObjMap) (x f64)) -> bool
+  (let* ((a (res/option-unwrap-or (bj/obj-obj spec "arow") (map)))
+         (c (res/option-unwrap-or (bj/obj-obj spec "crow") (map)))
+         (models (res/option-unwrap-or (bj/obj-obj spec "models") (map)))
+         (obs (vec-make 10 (bj/JF64 100.0)))
+         (row (put a "ttft_warm_ms" (bj/JArr (put obs 0 (bj/JF64 x)))))
+         (q (bq/make-qualoutcome "pass" "" "" (res/None) (res/None) (res/None) (res/None) (res/None)))
+         (out (bs/eval-verdict-steps row c "ttft_warm" (map) models t q (map) nil)))
+    (and (equal (bs/verdictresult-verdict out) "insufficient")
+         (equal (bs/verdictresult-reason out) "expected finite f64 element"))))
+
+;; Require a caller fixture argument before exercising nonfinite latency values.
+(def- check-latencies ((nan f64) (inf f64) (ninf f64)) -> i64 (!io !fs-ro)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) (check "latency-fixture-argument" nil)
+      (match (bj/parse-jval (read-file (car args)))
+        ((res/Err _) (check "latency-fixture-json" nil))
+        ((res/Ok v)
+         (match (bj/jobj-val v)
+           ((res/None) (check "latency-fixture-object" nil))
+           ((res/Some spec)
+            (fx+ (check "nan-latency-refusal" (latency-refused? spec nan))
+              (fx+ (check "inf-latency-refusal" (latency-refused? spec inf))
+                   (check "negative-inf-latency-refusal" (latency-refused? spec ninf)))))))))))
+
+;; Exact medians of finite, nonuniform lists catch midpoint and unsorted-input substitutions.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let* ((even (bj/median-f64-list (list 109.0 100.0 107.0 102.0 105.0 104.0 103.0 106.0 101.0 108.0)))
+         (odd (bj/median-f64-list (list 9.0 1.0 5.0)))
+         (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))
+         (fails (fx+ (check "median-even" (f64= even 104.5))
+                 (fx+ (check "median-odd" (f64= odd 5.0))
+                 (fx+ (check "nan-refusal" (refused? nan))
+                 (fx+ (check "inf-refusal" (refused? inf))
+                 (fx+ (check "negative-inf-refusal" (refused? ninf))
+                      (check "finite-control" (and (bj/finite-f64? 0.0) (bj/finite-f64? -1.0)
+                                                  (bj/finite-f64? 1.0))))))))))
+    (if (fx= (fx+ fails (check-latencies nan inf ninf)) 0)
+      (progn (print "[PASS] chart numeric boundaries") 0) 1)))
