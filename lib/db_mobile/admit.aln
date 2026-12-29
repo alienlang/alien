@@ -306,10 +306,10 @@
                (cond
                  ((fx< need 0) (res/Err (AdmitStorageFull)))
                  ((fx<= need room) (res/Ok (fx- room need)))
-                 ;; A failed fit has need >= avail and a positive shortfall before the checked sum.
-                 (t (let* ((avail (_cu/max-i64 0 room))
+                 ;; A failed fit has need > room and positive shortfall; when room >= 0, deficit = 0 so sf = need - room.
+                 (t (let* ((avail (if (fx< room 0) 0 room))
                            (deficit (if (fx< room 0) (fx- 0 room) 0))
-                           (sf (add-u60 (fx- need avail) deficit)))
+                           (sf (if (fx< room 0) (add-u60 need deficit) (fx- need room))))
                       (if (if (fx< sf 0) (storageledger-has-more-obsolete sl) (can-reclaim-p sl avail deficit sf))
                         (res/Err (AdmitMaintenanceRequired))
                         (res/Err (AdmitStorageFull))))))))))))
