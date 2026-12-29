@@ -732,11 +732,33 @@
         (bytes-concat (list "MEL_LOG " (str (len powers)) " 8 3 0\n"
                             (mat->hex powers nil) "\n" (mat->hex filters nil) "\n" (mat->hex (cdr out) nil))))))
 
+  ;; Repeat v n times.
+  (def- rep-i ((n i64) (v i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (rep-i (fx- n 1) v (cons v acc))))
+
+  ;; Adversarial LOGIT_RULES/GRAMMAR cases: an exact timestamp-vs-text prefer tie, the 128-language
+  ;; cap edge, an empty language list, and all-negative eligible ranges.
+  (def- build-sample-whisper-adv-cases () -> (list str)
+    (let* ((w64 (rs/make-whispermeta 64 nil 40 41 46 47 32 48 0 0 nil 0 t nil 10 nil nil))
+           (tie-base (car (gen-f32s 64 0.02 9570 nil)))
+           (tie-lg (fill-range-f (fill-range-f tie-base 0 40 41 (rn/r32 1.0) nil) 0 63 64 (rn/r32 1.0) nil))
+           (w64mu0 (rs/make-whispermeta 64 t 40 41 46 47 32 48 45 44 nil 0 t nil 10 nil nil))
+           (langs128 (append (rep-i 127 42 nil) (list 43)))
+           (w64mu128 (rs/make-whispermeta 64 t 40 41 46 47 32 48 45 44 nil 0 t nil 10 langs128 nil))
+           (w64n0 (rs/make-whispermeta 64 nil 40 41 46 47 32 48 0 0 nil 0 nil nil 10 nil nil))
+           (bk-lg (fill-range-f (fill-range-f (fill-range-f (zero-row 64 nil) 0 0 41 (rn/r32 -5.0) nil) 0 41 48
+                                              (rn/r32 -50.0) nil) 0 48 49 (rn/r32 -0.1) nil))
+           (bk-lg2 (fill-range-f bk-lg 0 49 64 (rn/r32 -50.0) nil)))
+      (list (fmt-lr-case w64 (list 41 50 5 63) tie-lg)
+            (fmt-gram-case w64mu128 (list 41 43 45))
+            (fmt-gram-case w64mu0 (list 41 0 45))
+            (fmt-lr-case w64n0 (list 41) bk-lg2))))
+
   ;; Write all differential op cases to path; returns total case count.
   (def emit-diff-vectors ((path str)) -> i64 !fs
     (let* ((cases (append (build-elem-cases) (append (build-dsp-cases) (build-split-cases) (append (build-attn-cases)
         (build-whisper-rule-cases) (append (build-elem-boundaries) (build-mel-edges)
-          (build-whisper-boundaries) (build-edge-cases))))))
+          (build-whisper-boundaries) (build-edge-cases) (build-sample-whisper-adv-cases))))))
            (body (cat "COUNT " (cat (str (len cases)) (cat "\n" (cat (string-join cases "\n") "\n"))))))
       (write-file path body)
       (len cases))))
