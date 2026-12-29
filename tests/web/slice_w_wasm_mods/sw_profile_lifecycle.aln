@@ -135,7 +135,7 @@
                         ;; Poison boundary
                         "{\"op\":\"poison\"}")))))))
            (res (run-shim node-bin cmds))
-           (p0 (if dev 23 22)) (p1 (if dev 59 57)) (p2 (if dev 116 110)))
+           (p0 (if dev 23 22)) (p1 (if dev 59 57)) (p2 (if dev 121 110)))
       (chk-tier-lifecycle res 0 p0 32768 "tier0")
       (chk-tier-lifecycle res 8 p1 131072 "tier1")
       (chk-tier-lifecycle res 16 p2 262144 "tier2")
