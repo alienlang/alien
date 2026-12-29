@@ -1,0 +1,350 @@
+;;; ULID strict wire, exact word, caller-bound, atomic emitter and ordering suite.
+;;; --strict-types --caps none; also --check-contracts at -O1/-O2. No external
+;;; reference dependency: fixtures include official text/binary pairs; all bits
+;;; and adjacent alphabet digits are checked independently of round trips.
+(import ulid_checked :as uc)
+
+;; Fail loudly while keeping the successful path allocation-free.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name ": " (str got) " != " (str want)))))
+;; Exact word comparison does not box or narrow signed i64-vec lanes.
+(defmacro word! (name got want)
+  `(if (u64= ,got ,want) 0 (error (cat "FAIL word " ,name))))
+;; Boolean assertion for byte, metadata and ordering invariants.
+(def- ok! ((name str) (yes bool)) -> i64
+  (if yes 0 (error (cat "FAIL " name))))
+;; Convert fixture text to bytes outside allocation probes.
+(def- text-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (< i 0) out (text-loop s (- i 1) (u8-vec-set out i (byte s i)))))
+;; Fresh fixture bytes.
+(def- text ((s str)) -> !u8-vec
+  (text-loop s (- (len s) 1) (u8-vec-make (len s) 0)))
+;; Equal slices, independent of the production comparator.
+(def- same? ((a &u8-vec) (ap i64) (b &u8-vec) (bp i64) (n i64)) -> bool
+  (if (<= n 0) t
+    (and (= (u8-vec-ref a ap) (u8-vec-ref b bp)) (same? a (+ ap 1) b (+ bp 1) (- n 1)))))
+;; Every byte in a canary range is preserved.
+(def- canary? ((v &u8-vec) (i i64) (end i64)) -> bool
+  (if (>= i end) t (and (= (u8-vec-ref v i) 170) (canary? v (+ i 1) end))))
+;; Independent ASCII slice ordering, including both equality and reverse order.
+(def- ascii-cmp ((a &u8-vec) (ap i64) (b &u8-vec) (bp i64) (n i64)) -> i64
+  (if (<= n 0) 0
+    (let ((x (u8-vec-ref a ap)) (y (u8-vec-ref b bp)))
+      (cond ((< x y) -1) ((> x y) 1) (t (ascii-cmp a (+ ap 1) b (+ bp 1) (- n 1)))))))
+;; Check all eight data slots are reset after a mid-scan refusal.
+(def- reset-loop ((m &i64-vec) (i i64)) -> i64
+  (if (>= i 8) 0 (progn (word! "reset" (i64-vec-ref m i) -1) (reset-loop m (+ i 1)))))
+;; Check a prefixed error, meta reuse, absolute offset, and both byte destinations.
+(def- refusal ((wire str) (flags i64) (rc i64) (off i64)) -> i64
+  (let* ((buf (text (cat "@@@" wire "!"))) (end (+ 3 (len wire)))
+         ((m0 !i64-vec) (uc/ulid-validate-into (text "7ZZZZZZZZZZZZZZZZZZZZZZZZZ") 0 26 0 (i64-vec-make 11 77)))
+         ((m !i64-vec) (uc/ulid-validate-into buf 3 end flags m0)))
+    (progn (eq! "failure rc" (uc/ulid-meta-rc m) rc)
+           (eq! "scalar parity" (uc/ulid-validate buf 3 end flags) rc)
+           (eq! "failure offset" (i64-vec-ref m 9) off)
+           (ok! "failure predicate" (not (uc/ulid-valid? buf 3 end flags)))
+           (reset-loop m 0) (eq! "extra meta canary" (i64-vec-ref m 10) 77)
+           (let* (((out !u8-vec) (uc/ulid-parse-bytes-into (u8-vec-make 23 170) 3 buf 3 end flags))
+                  ((norm !u8-vec) (uc/ulid-emit-canonical-into (u8-vec-make 33 170) 3 buf 3 end flags)))
+             (progn (ok! "parse atomic refusal" (canary? out 0 23))
+                    (ok! "canonical atomic refusal" (canary? norm 0 33)))) 0)))
+
+;; NIL/MAX and the official ULID text vector, including exact signed word bits.
+(def- fixtures () -> i64
+  (let* ((nil-wire (text "00000000000000000000000000"))
+         (max-wire (text "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"))
+         (spec-wire (text "01ARZ3NDEKTSV4RRFFQ69G5FAV"))
+         ((m0 !i64-vec) (uc/ulid-validate-into nil-wire 0 26 0 (uc/ulid-meta-new))))
+    (progn (eq! "NIL rc" (uc/ulid-meta-rc m0) 0)
+      (word! "NIL timestamp" (i64-vec-ref m0 0) 0)
+      (word! "NIL hi" (i64-vec-ref m0 1) 0) (word! "NIL lo" (i64-vec-ref m0 2) 0)
+      (eq! "NIL flag" (i64-vec-ref m0 5) 1) (eq! "NIL not MAX" (i64-vec-ref m0 6) 0)
+      (eq! "NIL canonical" (i64-vec-ref m0 7) 1) (eq! "NIL end" (i64-vec-ref m0 9) 26)
+      (let (((m1 !i64-vec) (uc/ulid-validate-into max-wire 0 26 0 m0)))
+        (progn (eq! "MAX timestamp" (i64-vec-ref m1 0) 281474976710655)
+          (word! "MAX hi" (i64-vec-ref m1 1) -1) (word! "MAX lo" (i64-vec-ref m1 2) -1)
+          (eq! "MAX rand hi" (i64-vec-ref m1 3) 65535) (word! "MAX rand lo" (i64-vec-ref m1 4) -1)
+          (eq! "MAX not NIL" (i64-vec-ref m1 5) 0) (eq! "MAX flag" (i64-vec-ref m1 6) 1)
+          (let* (((m2 !i64-vec) (uc/ulid-validate-into spec-wire 0 26 0 m1))
+                 ((b !u8-vec) (uc/ulid-parse-bytes-into (u8-vec-make 16 0) 0 spec-wire 0 26 0)))
+            (progn (eq! "official timestamp" (i64-vec-ref m2 0) 1469922850259)
+              (word! "official hi64" (i64-vec-ref m2 1) 96332863914628726)
+              (word! "official lo64" (i64-vec-ref m2 2) 5503943799937875291)
+              (eq! "official high entropy" (i64-vec-ref m2 3) 54902)
+              (word! "official low entropy" (i64-vec-ref m2 4) 5503943799937875291)
+              (eq! "official not NIL" (i64-vec-ref m2 5) 0) (eq! "official not MAX" (i64-vec-ref m2 6) 0)
+              ;; Independent binary fixture 01563e3ab5d3d6764c61efb99302bd5b.
+              (ok! "official binary" (same? b 0 (hex-bytes "01563e3ab5d3d6764c61efb99302bd5b" 0 (u8-vec-make 16 0)) 0 16))
+              (let (((m3 !i64-vec) (uc/ulid-inspect-bytes-into b 0 16 m2)))
+                (progn (eq! "inspect timestamp" (i64-vec-ref m3 0) 1469922850259)
+                  (word! "inspect hi64" (i64-vec-ref m3 1) 96332863914628726)
+                  (word! "inspect lo64" (i64-vec-ref m3 2) 5503943799937875291)
+                  (eq! "inspect canonical" (i64-vec-ref m3 7) 1) 0))))))
+      (eq! "flags lowercase" (uc/FLAG_ALLOW_LOWERCASE) 1)
+      (eq! "flags aliases" (uc/FLAG_ALLOW_AMBIGUOUS_IL_O) 2)
+      (eq! "flags hyphens" (uc/FLAG_ALLOW_HYPHENS) 4)
+      (eq! "wire size" (uc/ulid-wire-size) 26) 0)))
+
+;; Independent lowercase hex nibble oracle for a fixed published binary fixture.
+(def- hex-nibble ((b i64)) -> i64 (if (<= b 57) (- b 48) (- b 87)))
+;; Independent lowercase hex fixture decoder (not a Base32 round trip).
+(def- hex-bytes ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (>= i 16) out
+    (hex-bytes s (+ i 1) (u8-vec-set out i
+      (+ (* (hex-nibble (byte s (* i 2))) 16) (hex-nibble (byte s (+ (* i 2) 1))))))))
+;; Independent linear alphabet lookup used only by the exhaustive test oracle.
+(def- ref-digit ((ch i64) (i i64)) -> i64
+  (cond ((>= i 32) -1) ((= ch (byte "0123456789ABCDEFGHJKMNPQRSTVWXYZ" i)) i)
+    (t (ref-digit ch (+ i 1)))))
+
+;; Every error code, earliest failure, excessive/missing digits and all flags.
+(def- errors () -> i64
+  (progn
+    (refusal "00000000000000000000000000" 8 -1 -1)
+    (refusal "" 0 -2 3) (refusal "0000000000000000000000000" 0 -2 28)
+    (refusal "000000000000000000000000000" 0 -2 29)
+    (refusal "80000000000000000000000000" 0 -4 3)
+    (refusal "Z0000000000000000000000000" 0 -4 3)
+    (refusal "z0000000000000000000000000" 1 -4 3)
+    (refusal "I0000000000000000000000000" 0 -3 3)
+    (refusal "0000000000000000000000000L" 0 -3 28)
+    (refusal "0000000000000000000000000O" 0 -3 28)
+    (refusal "0000000000000000000000000U" 7 -3 28)
+    (refusal "0000000000000000000000000u" 7 -3 28)
+    (refusal "0000000000000000000000000a" 0 -3 28)
+    (refusal "00000-000000000000000000000" 0 -3 8)
+    (refusal "8000000000000000000000000U" 7 -4 3)
+    (refusal "U000000000000000000000000Z" 7 -3 3)
+    (refusal "00000000000000000000000000U" 7 -3 29)
+    (refusal "000000000000000000000000000U" 7 -2 29)
+    (refusal "---" 4 -2 6)
+    (refusal "--8U000000000000000000000000" 7 -4 5)
+    (refusal "00000000000000000000000000" -1 -1 -1)
+    (refusal "00000000000000000000000000" 1152921504606846975 -1 -1)
+    (ok! "ok text" (equal (uc/ulid-err-msg 0) "ok"))
+    (ok! "bounds text" (equal (uc/ulid-err-msg -1) "bad bounds, flags, or short meta"))
+    (ok! "length text" (equal (uc/ulid-err-msg -2) "wrong ULID length"))
+    (ok! "character text" (equal (uc/ulid-err-msg -3) "invalid Crockford character"))
+    (ok! "error text" (equal (uc/ulid-err-msg -4) "ULID timestamp overflow"))
+    (ok! "unknown text" (equal (uc/ulid-err-msg 5) "unknown ulid_checked error")) 0))
+
+;; Exhaust all byte values at every digit, using an independent alphabet oracle.
+(def- byte-sweep ((pos i64) (b i64) (flags i64) (out !u8-vec)) -> i64
+  (cond ((>= pos 26) 0) ((>= b 256) (byte-sweep (+ pos 1) 0 flags (u8-vec-set out pos 48)))
+    (t (let* ((ch (if (and (= (fxand flags 1) 1) (>= b 97) (<= b 122)) (- b 32) b))
+              (idx (ref-digit ch 0))
+              (alias (and (= (fxand flags 2) 2) (or (= b 73) (= b 76) (= b 79) (= b 105) (= b 108) (= b 111))))
+              (v (if alias (if (or (= b 79) (= b 111)) 0 1) idx))
+              ((wire !u8-vec) (u8-vec-set out pos b))
+              (rc (uc/ulid-validate wire 0 26 flags))
+              (want (cond ((and (= b 45) (= (fxand flags 4) 4)) -2)
+                          ((< v 0) -3) ((and (= pos 0) (> v 7)) -4) (t 0))))
+         (progn (eq! "exhaust byte" rc want)
+                (byte-sweep pos (+ b 1) flags wire))))))
+;; Each flag combination changes only its documented byte classes.
+(def- flag-sweep ((flags i64)) -> i64
+  (if (> flags 7) 0 (progn (byte-sweep 0 0 flags (text "00000000000000000000000000")) (flag-sweep (+ flags 1)))))
+
+;; Permissive spelling normalizes identically and marks metadata noncanonical.
+(def- normalization () -> i64
+  (let* ((src (text "@@--o1arz3ndek-tsv4rrffq69g5fav--!!")) (end (- (u8-vec-len src) 2))
+         ((m !i64-vec) (uc/ulid-validate-into src 2 end 7 (uc/ulid-meta-new)))
+         ((out !u8-vec) (uc/ulid-emit-canonical-into (u8-vec-make 31 170) 2 src 2 end 7))
+         ((b !u8-vec) (uc/ulid-parse-bytes-into (u8-vec-make 20 170) 2 src 2 end 7)))
+    (progn (eq! "normal rc" (uc/ulid-meta-rc m) 0) (eq! "normal timestamp" (i64-vec-ref m 0) 1469922850259)
+      (eq! "normal canonical" (i64-vec-ref m 7) 0)
+      (ok! "canonical bytes" (same? out 2 (text "01ARZ3NDEKTSV4RRFFQ69G5FAV") 0 26))
+      (ok! "normal prefix" (canary? out 0 2)) (ok! "normal suffix" (canary? out 28 31))
+      (ok! "parse prefix" (canary? b 0 2)) (ok! "parse suffix" (canary? b 18 20))
+      (let (((m2 !i64-vec) (uc/ulid-validate-into out 2 28 0 m)))
+        (progn (eq! "canonical reuse" (i64-vec-ref m2 7) 1) (eq! "canonical end" (i64-vec-ref m2 9) 28)))
+      (let (((lower !i64-vec) (uc/ulid-validate-into (text "01arz3ndektsv4rrffq69g5fav") 0 26 1 (uc/ulid-meta-new))))
+        (eq! "lowercase is noncanonical" (i64-vec-ref lower 7) 0))
+      (let (((alias !i64-vec) (uc/ulid-validate-into (text "O0000000000000000000000000") 0 26 2 (uc/ulid-meta-new))))
+        (eq! "alias is noncanonical" (i64-vec-ref alias 7) 0))
+      (let (((hyphen !i64-vec) (uc/ulid-validate-into (text "01ARZ3NDEK-TSV4RRFFQ69G5FAV") 0 27 4 (uc/ulid-meta-new))))
+        (progn (eq! "uppercase hyphen rc" (uc/ulid-meta-rc hyphen) 0)
+          (eq! "uppercase hyphen is noncanonical" (i64-vec-ref hyphen 7) 0)))
+      (ok! "alias first I" (uc/ulid-valid? (text "I0000000000000000000000000") 0 26 2))
+      (ok! "alias first l" (uc/ulid-valid? (text "l0000000000000000000000000") 0 26 2))
+      (ok! "alias first o" (uc/ulid-valid? (text "o0000000000000000000000000") 0 26 2)) 0)))
+
+;; Arbitrary byte corpus, nonzero sp/wp, binary/text/parts idempotence.
+(def- roundtrip ((src &u8-vec) (sp i64)) -> i64
+  (let* (((wire !u8-vec) (uc/ulid-emit-from-bytes-into (u8-vec-make 31 170) 3 src sp))
+         ((b !u8-vec) (uc/ulid-parse-bytes-into (u8-vec-make 23 170) 4 wire 3 29 0))
+         ((m !i64-vec) (uc/ulid-inspect-bytes-into src sp (+ sp 16) (uc/ulid-meta-new)))
+         ((p !u8-vec) (uc/ulid-emit-from-parts-into (u8-vec-make 26 170) 0
+                         (i64-vec-ref m 0) (i64-vec-ref m 3) (i64-vec-ref m 4)))
+         ((m2 !i64-vec) (uc/ulid-validate-into p 0 26 0 m)))
+    (progn (eq! "roundtrip rc" (uc/ulid-meta-rc m2) 0)
+      (ok! "roundtrip bytes" (same? src sp b 4 16)) (ok! "parts idempotence" (same? wire 3 p 0 26))
+      (ok! "wire prefix" (canary? wire 0 3)) (ok! "wire suffix" (canary? wire 29 31))
+      (ok! "binary prefix" (canary? b 0 4)) (ok! "binary suffix" (canary? b 20 23))
+      (let (((wire2 !u8-vec) (uc/ulid-emit-canonical-into (u8-vec-make 26 0) 0 p 0 26 0)))
+        (ok! "canonical idempotence" (same? p 0 wire2 0 26))) 0)))
+;; Generate deterministic byte values without matching the codec algorithm.
+(def- corpus-bytes ((out !u8-vec) (seed i64) (i i64)) -> !u8-vec
+  (if (>= i 16) out (corpus-bytes (u8-vec-set out (+ i 2) (fxand (+ (* seed 97) (* i 173)) 255)) seed (+ i 1))))
+;; Check a range spanning every possible byte, including high-bit-set words.
+(def- corpus ((seed i64)) -> i64
+  (if (>= seed 256) 0
+    (progn (roundtrip (corpus-bytes (u8-vec-make 20 170) seed 0) 2) (corpus (+ seed 1)))))
+;; Every one-hot bit has an independent timestamp/entropy and Base32 oracle.
+(def- bit-sweep ((bit i64)) -> i64
+  (if (>= bit 128) 0
+    (let* ((j (fx/ bit 8)) (b (fxshl 1 (- 7 (fxmod bit 8))))
+           (digit (fx/ (+ bit 2) 5)) (v (fxshl 1 (- 4 (fxmod (+ bit 2) 5))))
+           ((src !u8-vec) (u8-vec-set (u8-vec-make 16 0) j b))
+           ((wire !u8-vec) (uc/ulid-emit-from-bytes-into (u8-vec-make 26 0) 0 src 0))
+           ((want !u8-vec) (u8-vec-set (text "00000000000000000000000000") digit
+                                     (byte "0123456789ABCDEFGHJKMNPQRSTVWXYZ" v)))
+           ((m !i64-vec) (uc/ulid-validate-into wire 0 26 0 (uc/ulid-meta-new))))
+      (progn (ok! "one-hot digit oracle" (same? wire 0 want 0 26))
+        (eq! "one-hot timestamp" (i64-vec-ref m 0) (if (< bit 48) (fxshl 1 (- 47 bit)) 0))
+        (eq! "one-hot randhi" (i64-vec-ref m 3) (if (and (>= bit 48) (< bit 64)) (fxshl 1 (- 63 bit)) 0))
+        (word! "one-hot low" (i64-vec-ref m 4) (if (>= bit 64) (u64-shl 1 (- 127 bit)) 0))
+        (roundtrip src 0) (bit-sweep (+ bit 1))))))
+
+;; Each 32-bit limb alone disproves NIL or MAX, through both metadata readers.
+(def- single-word-flags ((word i64)) -> i64
+  (if (>= word 4) 0
+    (let* ((offset (+ (* word 4) 3))
+           ((non-nil !u8-vec) (u8-vec-set (u8-vec-make 16 0) offset 1))
+           ((non-max !u8-vec) (u8-vec-set (u8-vec-make 16 255) offset 254))
+           ((nil-meta !i64-vec) (uc/ulid-inspect-bytes-into non-nil 0 16 (uc/ulid-meta-new)))
+           ((max-meta !i64-vec) (uc/ulid-inspect-bytes-into non-max 0 16 (uc/ulid-meta-new)))
+           ((nil-wire !u8-vec) (uc/ulid-emit-from-bytes-into (u8-vec-make 26 0) 0 non-nil 0))
+           ((max-wire !u8-vec) (uc/ulid-emit-from-bytes-into (u8-vec-make 26 0) 0 non-max 0)))
+      (progn (eq! "single-word inspect NIL rc" (uc/ulid-meta-rc nil-meta) 0)
+        (eq! "single-word inspect MAX rc" (uc/ulid-meta-rc max-meta) 0)
+        (eq! "single-word inspect not NIL" (i64-vec-ref nil-meta 5) 0)
+        (eq! "single-word inspect not MAX" (i64-vec-ref max-meta 6) 0)
+        (let (((n !i64-vec) (uc/ulid-validate-into nil-wire 0 26 0 nil-meta))
+              ((m !i64-vec) (uc/ulid-validate-into max-wire 0 26 0 max-meta)))
+          (progn (eq! "single-word text NIL rc" (uc/ulid-meta-rc n) 0)
+            (eq! "single-word text MAX rc" (uc/ulid-meta-rc m) 0)
+            (eq! "single-word text not NIL" (i64-vec-ref n 5) 0)
+            (eq! "single-word text not MAX" (i64-vec-ref m 6) 0)))
+        (single-word-flags (+ word 1))))))
+
+;; Adjacent canonical digits exhaust ordering boundaries at every position.
+(def- order-sweep ((pos i64) (v i64)) -> i64
+  (let ((limit (if (= pos 0) 7 31)))
+    (cond ((>= pos 26) 0) ((>= v limit) (order-sweep (+ pos 1) 0))
+      (t (let* (((a !u8-vec) (u8-vec-set (text "00000000000000000000000000") pos
+                                      (byte "0123456789ABCDEFGHJKMNPQRSTVWXYZ" v)))
+                ((b !u8-vec) (u8-vec-set (text "00000000000000000000000000") pos
+                                      (byte "0123456789ABCDEFGHJKMNPQRSTVWXYZ" (+ v 1))))
+                ((ab !u8-vec) (uc/ulid-parse-bytes-into (u8-vec-make 20 170) 2 a 0 26 0))
+                ((bb !u8-vec) (uc/ulid-parse-bytes-into (u8-vec-make 22 170) 3 b 0 26 0)))
+           (progn (eq! "order forward" (uc/ulid-compare-bytes ab 2 18 bb 3 19) (ascii-cmp a 0 b 0 26))
+             (eq! "order reverse" (uc/ulid-compare-bytes bb 3 19 ab 2 18) 1)
+             (eq! "order equal" (uc/ulid-compare-bytes ab 2 18 ab 2 18) 0)
+             (order-sweep pos (+ v 1))))))))
+
+;; Caller bounds at signed fixnum extremes, exact-fit room and unchanged outputs.
+(def- bad-bounds ((start i64) (end i64) (wp i64)) -> i64
+  (let* ((wire (text "00000000000000000000000000"))
+         ((m !i64-vec) (uc/ulid-validate-into wire start end 0 (uc/ulid-meta-new)))
+         ((out !u8-vec) (uc/ulid-parse-bytes-into (u8-vec-make 32 170) wp wire start end 0))
+         ((norm !u8-vec) (uc/ulid-emit-canonical-into (u8-vec-make 32 170) wp wire start end 0)))
+    (progn (eq! "bad bound rc" (uc/ulid-meta-rc m) -1) (eq! "bad bound offset" (i64-vec-ref m 9) -1)
+      (reset-loop m 0) (ok! "bad parse destination" (canary? out 0 32))
+      (ok! "bad canonical destination" (canary? norm 0 32)) 0)))
+;; Every short metadata length remains untouched and is refused on both readers.
+(def- short-meta ((n i64)) -> i64
+  (if (>= n 10) 0
+    (let* (((m !i64-vec) (uc/ulid-validate-into (text "00000000000000000000000000") 0 26 0 (i64-vec-make n 77)))
+           ((m2 !i64-vec) (uc/ulid-inspect-bytes-into (u8-vec-make 16 0) 0 16 m)))
+      (progn (eq! "short rc" (uc/ulid-meta-rc m2) -1)
+        (if (> n 0) (eq! "short untouched" (i64-vec-ref m2 (- n 1)) 77) 0)
+        (let* (((old !i64-vec) (i64-vec-make n 0))
+               ((old2 !i64-vec) (uc/ulid-validate-into (text "00000000000000000000000000") 0 26 0 old))
+               ((old3 !i64-vec) (uc/ulid-inspect-bytes-into (u8-vec-make 16 0) 0 16 old2)))
+          (progn (eq! "short old zero rc" (uc/ulid-meta-rc old3) -1)
+            (if (> n 0) (eq! "short old zero untouched" (i64-vec-ref old3 (- n 1)) 0) 0)))
+        (short-meta (+ n 1))))))
+;; Refuse both sides of the status range, even with otherwise full metadata.
+(def- invalid-meta-rc () -> i64
+  (let (((positive !i64-vec) (i64-vec-set (uc/ulid-meta-new) 8 1))
+        ((negative !i64-vec) (i64-vec-set (uc/ulid-meta-new) 8 -5)))
+    (progn (eq! "positive meta rc refused" (uc/ulid-meta-rc positive) -1)
+      (eq! "negative meta rc refused" (uc/ulid-meta-rc negative) -1) 0)))
+;; Parts error bounds and exact-fit output for both signed and unsigned low words.
+(def- part-refusal ((ts i64) (rh i64) (rl int) (wp i64)) -> i64
+  (ok! "parts atomic refusal" (canary? (uc/ulid-emit-from-parts-into (u8-vec-make 28 170) wp ts rh rl) 0 28)))
+;; All public entry points reject bad caller spans without partial writes.
+(def- bounds-and-fit () -> i64
+  (let ((wire (text "00000000000000000000000000")) (bin (u8-vec-make 16 0)))
+    (progn (bad-bounds -1 26 3) (bad-bounds 20 19 3) (bad-bounds 0 27 3)
+      (bad-bounds -1152921504606846976 26 -1152921504606846976)
+      (bad-bounds 1152921504606846975 1152921504606846975 1152921504606846975)
+      (short-meta 0) (invalid-meta-rc)
+      (ok! "parse exact-fit" (same? (uc/ulid-parse-bytes-into (u8-vec-make 16 170) 0 wire 0 26 0) 0 bin 0 16))
+      (ok! "binary emit exact-fit" (same? (uc/ulid-emit-from-bytes-into (u8-vec-make 26 170) 0 bin 0) 0 wire 0 26))
+      (ok! "normalize exact-fit" (same? (uc/ulid-emit-canonical-into (u8-vec-make 26 170) 0 wire 0 26 0) 0 wire 0 26))
+      (ok! "parse small" (canary? (uc/ulid-parse-bytes-into (u8-vec-make 18 170) 3 wire 0 26 0) 0 18))
+      (ok! "parse negative wp" (canary? (uc/ulid-parse-bytes-into (u8-vec-make 18 170) -1 wire 0 26 0) 0 18))
+      (ok! "parse max wp" (canary? (uc/ulid-parse-bytes-into (u8-vec-make 18 170) 1152921504606846975 wire 0 26 0) 0 18))
+      (ok! "canonical small" (canary? (uc/ulid-emit-canonical-into (u8-vec-make 28 170) 3 wire 0 26 0) 0 28))
+      (ok! "binary small" (canary? (uc/ulid-emit-from-bytes-into (u8-vec-make 28 170) 3 bin 0) 0 28))
+      (ok! "binary negative sp" (canary? (uc/ulid-emit-from-bytes-into (u8-vec-make 28 170) 1 bin -1) 0 28))
+      (ok! "binary positive sp" (canary? (uc/ulid-emit-from-bytes-into (u8-vec-make 28 170) 1 bin 1) 0 28))
+      (ok! "binary max sp" (canary? (uc/ulid-emit-from-bytes-into (u8-vec-make 28 170) 1 bin 1152921504606846975) 0 28))
+      (ok! "binary negative wp" (canary? (uc/ulid-emit-from-bytes-into (u8-vec-make 28 170) -1 bin 0) 0 28))
+      (eq! "compare bad start" (uc/ulid-compare-bytes bin -1 15 bin 0 16) -2)
+      (eq! "compare short" (uc/ulid-compare-bytes bin 0 15 bin 0 16) -2)
+      (eq! "compare bad right" (uc/ulid-compare-bytes bin 0 16 bin 0 17) -2)
+      (eq! "compare second negative start" (uc/ulid-compare-bytes bin 0 16 bin -1 15) -2)
+      (eq! "compare second reversed span" (uc/ulid-compare-bytes bin 0 16 bin 16 15) -2)
+      (let (((m !i64-vec) (uc/ulid-inspect-bytes-into bin 0 15 (uc/ulid-meta-new))))
+        (progn (eq! "inspect short" (uc/ulid-meta-rc m) -2) (eq! "inspect short offset" (i64-vec-ref m 9) 15) (reset-loop m 0)
+          (let (((m2 !i64-vec) (uc/ulid-inspect-bytes-into bin -1 15 m)))
+            (progn (eq! "inspect invalid bounds" (uc/ulid-meta-rc m2) -1) (eq! "inspect invalid offset" (i64-vec-ref m2 9) -1) (reset-loop m2 0)))))
+      (part-refusal -1 0 0 1) (part-refusal 281474976710656 0 0 1)
+      (part-refusal 0 -1 0 1) (part-refusal 0 65536 0 1)
+      (part-refusal 0 0 -9223372036854775809 1) (part-refusal 0 0 18446744073709551616 1)
+      (part-refusal 0 0 0 -1) (part-refusal 0 0 0 3) (part-refusal 0 0 0 1152921504606846975)
+      (ok! "parts NIL fit" (same? (uc/ulid-emit-from-parts-into (u8-vec-make 26 170) 0 0 0 0) 0 wire 0 26))
+      (ok! "parts MAX fit unsigned" (same? (uc/ulid-emit-from-parts-into (u8-vec-make 26 170) 0 281474976710655 65535 18446744073709551615)
+                                         0 (text "7ZZZZZZZZZZZZZZZZZZZZZZZZZ") 0 26))
+      (ok! "parts MAX fit signed" (same? (uc/ulid-emit-from-parts-into (u8-vec-make 26 170) 0 281474976710655 65535 -1)
+                                       0 (text "7ZZZZZZZZZZZZZZZZZZZZZZZZZ") 0 26))
+      (let* (((w !u8-vec) (uc/ulid-emit-from-parts-into (u8-vec-make 26 0) 0 1469918176385 0 0))
+             ((m !i64-vec) (uc/ulid-validate-into w 0 26 0 (uc/ulid-meta-new))))
+        (eq! "separate requested timestamp" (i64-vec-ref m 0) 1469918176385)) 0)))
+
+;; Probe all reusable APIs on high-bit-set data plus bad input and meta recovery.
+(def- probe-loop ((n i64) (good &u8-vec) (bad &u8-vec) (raw &u8-vec) (low-word int)
+                  (meta !i64-vec) (bytes !u8-vec) (wire !u8-vec)) -> i64
+  (if (<= n 0) 0
+    (let* (((m0 !i64-vec) (uc/ulid-validate-into good 0 26 0 meta))
+           ((b0 !u8-vec) (uc/ulid-parse-bytes-into bytes 2 good 0 26 0))
+           ((w0 !u8-vec) (uc/ulid-emit-from-bytes-into wire 2 raw 2))
+           ((w1 !u8-vec) (uc/ulid-emit-canonical-into w0 2 good 0 26 0))
+           ((w2 !u8-vec) (uc/ulid-emit-from-parts-into w1 2 (i64-vec-ref m0 0) 54902 low-word))
+           ((m1 !i64-vec) (uc/ulid-inspect-bytes-into b0 2 18 m0))
+           ((m2 !i64-vec) (uc/ulid-validate-into bad 0 26 0 m1)))
+      (progn (eq! "probe invalid" (uc/ulid-meta-rc m2) -3)
+        (eq! "probe compare" (uc/ulid-compare-bytes raw 2 18 b0 2 18) 0)
+        (eq! "probe scalar" (uc/ulid-validate good 0 26 0) 0)
+        (ok! "probe predicate" (uc/ulid-valid? good 0 26 0))
+        (probe-loop (- n 1) good bad raw low-word m2 b0 w2)))))
+;; Identical setup at n=0 and n=20000 makes ALLOC_BYTES delta exact evidence.
+;; Both decoded words are outside fixnum range; the exact parts scalar is setup-only.
+(def gc-probe ((n i64)) -> i64
+  (let* ((good (text "4ZZZZZZZZZTSV4RRFFQ69G5FAV")) (bad (text "0000000000000000000000000U"))
+         (raw (uc/ulid-parse-bytes-into (u8-vec-make 20 255) 2 good 0 26 0))
+         (low-word (int "5503943799937875291")) ((meta !i64-vec) (uc/ulid-meta-new))
+         ((bytes !u8-vec) (u8-vec-make 20 170)) ((wire !u8-vec) (u8-vec-make 30 170)))
+    (probe-loop n good bad raw low-word meta bytes wire)))
+;; Warm setup-only allocation baseline.
+(def gc-probe-0 () -> i64 (gc-probe 0))
+;; Twenty thousand iterations, including every reusable public API.
+(def gc-probe-20000 () -> i64 (gc-probe 20000))
+;; Exact success marker is shared by native and cross-target runners.
+(def main () -> str
+  (progn (fixtures) (errors) (flag-sweep 0) (normalization) (bounds-and-fit)
+         (single-word-flags 0) (corpus 0) (bit-sweep 0) (order-sweep 0 0) (eq! "reuse" (gc-probe 100) 0))
+  "ULID_CHECKED_OK ALL_TESTS_PASSED")
