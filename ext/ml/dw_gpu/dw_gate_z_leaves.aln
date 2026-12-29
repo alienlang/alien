@@ -1,10 +1,8 @@
 ;;; ext/ml/dw_gpu/dw_gate_z_leaves.aln -- Freestanding Typed Alien-S policy leaves for the Gate Z preload interposer.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (zero undefined symbols, --verify-ir). All accounting
 ;;; lives here: the armed host/CUDA counters, the first-eight caller log, the CUPTI buffer pool, driver
-;;; callback and MEMORY2 record classification, and fail-closed flush/drop error accounting. The C file keeps
-;;; only what the dynamic linker requires: LD_PRELOAD symbol overrides, RTLD_NEXT resolution, dladdr, thread-local
-;;; re-entry flags, and CUPTI callback signatures (Typed Alien-S has no extern-fn, call-indirect, or leaf-addr,
-;;; and its Local-Exec TLS cannot link into a shared object).
+;;; callback and MEMORY2 record classification, and fail-closed flush/drop error accounting. The shipped
+;;; copy is ext/ml/rt_aln/engines/engine_dw_gpu_gate.als, and dw_gate_z_preload.als holds the hooks around it.
 
 ;; Returns the Typed Alien-S module forms implementing the Gate Z state machine over a 256-byte state slice.
 ;; State words (u64): [0] armed, [1] host allocs, [2] CUDA allocs, [3] CUPTI on, [4] CUPTI ok, [5] CUPTI

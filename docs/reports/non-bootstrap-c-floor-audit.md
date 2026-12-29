@@ -228,9 +228,9 @@ Description: --allow-syscall / POSIX/Linux/Mach/Win32/pthread/mmap/driver FFI ca
      249 LOC | ML & GPU | ext_ml_root_c          | ext/ml/alien_recsys_e2e.c | signals=[syscall/os/threading]
      246 LOC | Mobile   | ext_db_mobile_ch_sh    | ext/db_mobile/core/adm_core.h | signals=[extern_fn/call_indirect,syscall/os/threading]
      232 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/native/adsp_gate.h | signals=[extern_fn/call_indirect,syscall/os/threading,host_sdk_objc_jni]
-     230 LOC | ML & GPU | ext_ml_diffusion       | ext/ml/diffusion/ad_malloc_interpose.c | signals=[extern_fn/call_indirect,bss/data_static(4),syscall/os/threading,arch_boot_asm_mmio]
+     230 LOC | ML & GPU | ext_ml_diffusion       | ext/ml/diffusion/ad_malloc_interpose.c (deleted after this inventory; see ext/ml/diffusion/ad_malloc_interpose.als)
      225 LOC | ML & GPU | ext_ml_root_c          | ext/ml/rt_cuda_hopper_soc.c | signals=[syscall/os/threading,cuda_driver_ffi]
-     210 LOC | ML & GPU | ext_ml_dw_gpu          | ext/ml/dw_gpu/dw_gate_z_preload.c | signals=[extern_fn/call_indirect,bss/data_static(13),syscall/os/threading]
+     210 LOC | ML & GPU | ext_ml_dw_gpu          | ext/ml/dw_gpu/dw_gate_z_preload.c (deleted after this inventory; see ext/ml/dw_gpu/dw_gate_z_preload.als)
      202 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/android/adsp_aaudio.h | signals=[extern_fn/call_indirect,syscall/os/threading]
      166 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/android/adsp_aaudio_duplex.h | signals=[extern_fn/call_indirect,syscall/os/threading]
      165 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/android/adsp_aaudio_host.c | signals=[syscall/os/threading]
@@ -404,7 +404,7 @@ SECTION 3: IRREDUCIBLE EXEMPT C FILES (44 FILES, 19,648 LOC)
       56 LOC | exempt:tests_interop_oracle    | tests/multi_target/android/dl_host.c
       51 LOC | exempt:tests_interop_oracle    | tests/multi_target/android/acr_lib_host.c
       50 LOC | exempt:tests_interop_oracle    | tests/multi_target/acr_lib_mobile/rbuf_host.c
-      49 LOC | exempt:tests_interop_oracle    | tests/crypto/fixtures/chacha_leaf_probe.c
+      49 LOC | exempt:tests_interop_oracle    | tests/crypto/fixtures/chacha_leaf_probe.c (deleted after this inventory; see tests/crypto/fixtures/chacha_leaf_probe_main.als)
       49 LOC | exempt:tests_interop_oracle    | tests/media/sdk_c_test.c
       49 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/leaf_cabi/host_odd.c
       48 LOC | exempt:tests_interop_oracle    | tests/db/fixtures/embed_c_abi_bridge.c

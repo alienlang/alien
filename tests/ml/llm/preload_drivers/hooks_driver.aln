@@ -1,0 +1,303 @@
+;;; Calls every function that a preload library hooks, and prints what the library counted and forwarded.
+;;; preload_hooks_test.aln runs it with the library preloaded: hooks_driver MODE. Results that depend on the machine, such
+;;; as addresses, are only printed as true or false.
+
+(import str :as s)
+
+(extern-c dl-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c dl-open "dlopen" ((lib c-str) (flags i32)) -> c-ptr)
+(extern-c call6 "drv_call" ((fn c-ptr) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
+(extern-c errno-at "__errno_location" () -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memalign "posix_memalign" ((out c-ptr) (align u64) (n u64)) -> i32)
+(extern-c c-realloc "realloc" ((p c-ptr) (n u64)) -> c-ptr)
+(extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c cuda-get "cuda_get" ((i i32)) -> i64)
+(extern-c cuda-words "cuda_words" () -> c-ptr)
+(extern-c threads "si_run_threads" ((n i32) (fn c-ptr)) -> i64)
+
+;; Address that the program gets for name, which is the preloaded one if there is any.
+(def- fn-of ((name str)) -> int !ffi
+  (let ((p (dl-sym 0 name))) (if (= p 0) (error (cat "no function " name)) p)))
+(def- pad6 ((as (list int)) (i i64)) -> int (if (fx>= i (len as)) 0 (nth i as)))
+(def- call ((name str) (as (list int))) -> int !ffi
+  (call6 (fn-of name) (pad6 as 0) (pad6 as 1) (pad6 as 2) (pad6 as 3) (pad6 as 4) (pad6 as 5)))
+;; Low half of a result, as a C int.
+(def- as-int ((v int)) -> int (let ((w (mod v 4294967296))) (if (>= w 2147483648) (- w 4294967296) w)))
+(def- set-errno! ((v i64)) -> nil !ffi (progn (ffi-write-i32 (errno-at) 0 v) nil))
+(def- errno () -> i64 !ffi (ffi-read-i32 (errno-at) 0))
+(def- say ((xs any)) -> nil !io (print (format-sexp xs)))
+
+;; ---- host functions ----
+
+;; What a call returned: 0, -1, "ok" for a usable address with the alignment it asked for, or the number itself.
+(def- shape ((r int) (align int) (n int)) -> any !ffi
+  (cond ((= align 0) (as-int r))
+        ((= r 0) 0)
+        ((= r -1) -1)
+        ((not (= (mod r align) 0)) "misaligned")
+        (t (progn (if (= n 0) nil (progn (ffi-write-u8 r 0 90) (ffi-write-u8 r (int (- n 1)) 91))) "ok"))))
+;; Host calls: name, arguments, alignment of the address it returns (0 for a status), and bytes to touch. "p" stands for
+;; a block of 40 bytes that starts with 77.
+(def- host-calls () -> (list (vec any))
+  (list (vec "malloc" (list 100) 16 100) (vec "malloc" (list 0) 16 0) (vec "malloc" (list 9223372036854775000) 16 0)
+        (vec "calloc" (list 7 9) 16 63) (vec "calloc" (list 4611686018427387904 8) 16 0)
+        (vec "realloc" (list 0 24) 16 24) (vec "realloc" (list "p" 200) 16 200)
+        (vec "posix_memalign" (list "out" 64 128) 0 0) (vec "posix_memalign" (list "out" 3 128) 0 0)
+        (vec "aligned_alloc" (list 32 96) 32 96)
+        (vec "memalign" (list 64 80) 64 80) (vec "valloc" (list 50) 4096 50) (vec "pvalloc" (list 50) 4096 4096)
+        (vec "mmap" (list 0 8192 3 34 -1 0) 4096 8192) (vec "mmap" (list 0 0 3 34 -1 0) 4096 0)
+        (vec "mmap" (list 0 4096 3 2 -1 0) 4096 0) (vec "sbrk" (list 0) 1 0)))
+(def- argument ((x any) (scratch int)) -> int !ffi
+  (cond ((equal x "out") scratch) ((equal x "p") (let ((p (c-malloc 40))) (progn (ffi-write-u8 p 0 77) p))) (t x)))
+(def- arguments ((xs (list any)) (scratch int)) -> (list int) !ffi
+  (if (null xs) nil (cons (argument (car xs) scratch) (arguments (cdr xs) scratch))))
+;; Makes call c while arm has opened the library's window, closes it, and prints the result, errno and the counts.
+(def- host-call ((c (vec any)) (scratch int) (arm (fn (bool) any !ffi)) (counts (fn () any !ffi))) -> nil (!io !ffi)
+  (let ((as (arguments (at c 1) scratch)) (name (str (at c 0))))
+    (funcall arm t)
+    (set-errno! 555)
+    (let* ((r (call name as)) (e (errno)) (moved (and (equal name "realloc") (equal (nth 0 (at c 1)) "p")))
+           (kept (if moved (ffi-read-u8 r 0) 77)))
+      (funcall arm nil)
+      (say (list name (at c 1) '-> (shape r (at c 2) (at c 3)) 'errno e 'kept kept 'counts (funcall counts))))))
+(def- host-calls! ((cs (list (vec any))) (scratch int) (arm (fn (bool) any !ffi)) (counts (fn () any !ffi)) (skip (list str)))
+    -> nil (!io !ffi)
+  (cond ((null cs) nil)
+        ((member (str (at (car cs) 0)) skip) (host-calls! (cdr cs) scratch arm counts skip))
+        (t (progn (host-call (car cs) scratch arm counts) (host-calls! (cdr cs) scratch arm counts skip)))))
+
+;; The first 64 words at p.
+(def- page ((p int)) -> (list int) !ffi (ffi-words p 0 64))
+;; Bytes in a page of this host, which mmap wants an offset to be a multiple of. 30 is _SC_PAGESIZE on Linux.
+(def- page-size () -> i64 !ffi (let ((n (c-sysconf 30))) (if (fx> n 0) n (error "no page size"))))
+;; Maps n bytes of the file fd from offset on, or fails, so that nobody reads at MAP_FAILED.
+(def- map-file ((fd i64) (n i64) (offset i64)) -> int !ffi
+  (let* ((p (call "mmap" (list 0 n 1 2 fd offset))) (e (errno)))
+    (if (= p -1) (error (cat "mmap of " (str n) " bytes at offset " (str offset) " failed, errno " (str e))) p)))
+;; Maps 2 pages of this program, and then the second one alone, which is the only sixth argument of a host function that
+;; matters. Prints whether both show the same bytes and whether those differ from the first page. The transcript says 4096
+;; for an offset of one page, whatever the size of a page is on this host.
+(def- map-offset! () -> nil (!io !ffi)
+  (let* ((size (page-size)) (fd (c-open "/proc/self/exe" 0)) (both (map-file fd (fx* 2 size) 0)) (second (map-file fd size size)))
+    (c-close fd)
+    (say (list 'mmap 'offset 4096 'same (equal (page (+ both size)) (page second))
+               'moved (not (equal (page both) (page second)))))))
+;; Host calls for a library that found no real function. None of them can use a block.
+(def- missing-calls () -> (list (vec any))
+  (list (vec "malloc" (list 100) 16 0) (vec "calloc" (list 7 9) 16 0) (vec "realloc" (list 0 24) 16 0)
+        (vec "posix_memalign" (list "out" 64 128) 0 0) (vec "aligned_alloc" (list 32 96) 32 0) (vec "memalign" (list 64 80) 64 0)
+        (vec "valloc" (list 50) 4096 0) (vec "pvalloc" (list 50) 4096 0) (vec "mmap" (list 0 4096 3 34 -1 0) 4096 0)
+        (vec "sbrk" (list 0) 4096 0)))
+
+;; ---- CUDA functions ----
+
+;; Hooked functions in the order of the stand-in's list.
+(def- cuda-names () -> (list str)
+  (list "cudaMalloc" "cudaMallocAsync" "cudaHostAlloc" "cudaMallocHost" "cudaHostRegister" "cudaMallocManaged" "cudaMallocPitch"
+        "cuMemAlloc_v2" "cuMemAllocAsync" "cuMemAllocHost_v2" "cuMemHostAlloc" "cuMemHostRegister_v2" "cuMemAllocManaged"
+        "cuMemAllocPitch_v2" "cuMemCreate" "cuMemMap" "cuMemAddressReserve" "cuModuleLoadData" "cuModuleLoadDataEx"))
+(def- arrived ((i i64)) -> (list int) !ffi (if (fx> i 7) nil (cons (cuda-get i) (arrived (fx+ i 1)))))
+;; Calls each function with 6 distinct arguments, which is more than it has, and prints the result, what arrived and the
+;; counts.
+(def- cuda-calls! ((ns (list str)) (counts (fn () any !ffi))) -> nil (!io !ffi)
+  (if (null ns) nil
+    (let ((r (call (car ns) (list 1311768467463790321 22 33 -44 55 66))))
+      (say (list (car ns) '-> (as-int r) 'calls (cuda-get 0) 'function (cuda-get 1) 'got (arrived 2) 'counts (funcall counts)))
+      (cuda-calls! (cdr ns) counts))))
+
+;; ---- modes ----
+
+;; True if n is the count of `want` calls and at most 2 more for each of the 8 threads, which starting one may cost.
+(def- about ((n int) (want int)) -> bool (and (>= n want) (<= n (+ want 16))))
+
+(def- ctl ((name str) (a int)) -> int !ffi (call name (list a)))
+(def- ad-hits ((i i64)) -> (list int) !ffi (if (fx> i 7) nil (cons (ctl "ad_host_alloc_guard_hits" i) (ad-hits (fx+ i 1)))))
+(def- ad-arm ((on bool)) -> int !ffi (if on (ctl "ad_host_alloc_guard_reset_and_arm" 0) (ctl "ad_host_alloc_guard_disarm" 0)))
+(def- ad ((scratch int)) -> nil (!io !ffi)
+  (say (list 'before (ad-hits 0)))
+  (call "malloc" (list 10))
+  (say (list 'disarmed (ad-hits 0)))
+  (host-calls! (host-calls) scratch ad-arm (lambda () (ad-hits 0)) (list "memalign" "valloc" "pvalloc"))
+  (map-offset!)
+  (ad-arm t)
+  (say (list 'threads 'failures (threads 8 0)))
+  (ad-arm nil)
+  (let* ((h (ad-hits 0)) (all (nth 7 h)))
+    (say (list 'malloc (nth 0 h) 'calloc (about (nth 1 h) 8000) 'realloc (nth 2 h) 'all (about all 24000)))
+    (call "malloc" (list 10))
+    (say (list 'disarmed (equal h (ad-hits 0)) 'negative (= (ctl "ad_host_alloc_guard_hits" -1) all)))))
+
+;; A hooked function that the real malloc calls isn't counted, neither on this thread's first call nor later.
+(def- ad-nested () -> nil (!io !ffi)
+  (ad-arm t)
+  (c-free (c-malloc 40))
+  (say (list 'malloc (ad-hits 0)))
+  (c-free (c-malloc 50))
+  (c-free (c-calloc 1 8))
+  (say (list 'both (ad-hits 0)))
+  (ad-arm nil))
+
+(def- dw-counts () -> any !ffi (list (ctl "ag_gatez_host_allocs" 0) (ctl "ag_gatez_cuda_allocs" 0) 'size (ctl "ag_gatez_host_size" 0)))
+(def- dw-arm ((on bool)) -> int !ffi (ctl "ag_gatez_arm" (if on 1 0)))
+;; File name of logged caller i, without its directory.
+(def- dw-so ((i i64)) -> str !ffi
+  (let* ((path (str (ffi-read-cstr (ctl "ag_gatez_host_caller_so" i) 4096))) (k (s/last-index-of path "/"))) (sub path (fx+ k 1) (len path))))
+(def- dw-log ((i i64) (n i64)) -> (list any) !ffi
+  (if (fx>= i n) nil
+    (cons (list i (not (= (ctl "ag_gatez_host_caller" i) 0)) (ctl "ag_gatez_host_size" i) (dw-so i)) (dw-log (fx+ i 1) n))))
+(def- mallocs ((n i64)) -> nil !ffi (if (fx= n 0) nil (progn (c-malloc (fx+ n 1000)) (mallocs (fx- n 1)))))
+(def- dw ((scratch int)) -> nil (!io !ffi)
+  (say (list 'before (dw-counts)))
+  (host-calls! (host-calls) scratch dw-arm dw-counts (list "sbrk"))
+  (map-offset!)
+  (dw-arm t)
+  (cuda-calls! (cuda-names) dw-counts)
+  (dw-arm nil)
+  (call "cudaMalloc" (list 1 2))
+  (say (list 'disarmed (dw-counts)))
+  (dw-arm t)
+  (mallocs 10)
+  (dw-arm nil)
+  (say (list 'log (dw-counts) (dw-log -1 10)))
+  (dw-arm t)
+  (say (list 'threads 'failures (threads 8 0)))
+  (dw-arm nil)
+  (say (list 'counted (about (ctl "ag_gatez_host_allocs" 0) 24000) (ctl "ag_gatez_cuda_allocs" 0))))
+
+(def- cupti-counts () -> any !ffi
+  (list 'callbacks (ctl "ag_gatez_cupti_cbs" 0) 'records (ctl "ag_gatez_cupti_mem2" 0) 'errors (ctl "ag_gatez_cupti_errs" 0)))
+;; Opens and closes the CUPTI window and prints the counts.
+(def- window ((what any)) -> nil (!io !ffi)
+  (ctl "ag_gatez_cupti_arm" 1)
+  (let ((open (cupti-counts))) (progn (ctl "ag_gatez_cupti_arm" 0) (say (list what 'open open 'closed (cupti-counts))))))
+(def- inject ((on int) (flush int) (drop int) (n int)) -> nil (!io !ffi)
+  (call "ag_gatez_cupti_inject_rc" (list on flush drop n))
+  (window (list 'injected on flush drop n)))
+(def- dw-inject () -> nil (!io !ffi)
+  (say (list 'init (as-int (ctl "ag_gatez_cupti_init" 0))))
+  (window 'without)
+  (inject 1 0 0 0) (inject 1 1 0 0) (inject 1 -5 0 0) (inject 1 0 1 7) (inject 1 0 0 3) (inject 1 2 -3 4) (inject 0 9 9 9))
+
+(def- cupti-get ((i i64)) -> int !ffi (ctl "cupti_get" i))
+(def- cupti-set! ((i i64) (v int)) -> int !ffi (call "cupti_set" (list i v)))
+(def- cupti-log ((i i64)) -> (list int) !ffi (if (fx> i 13) nil (cons (cupti-get i) (cupti-log (fx+ i 1)))))
+;; Reports every driver call id of the list, and prints the counter after each.
+(def- fire ((domain int) (site int) (ids (list int))) -> (list int) !ffi
+  (if (null ids) nil
+    (progn (call "cupti_fire" (list domain (car ids) site)) (cons (ctl "ag_gatez_cupti_cbs" 0) (fire domain site (cdr ids))))))
+;; Asks for n buffers and prints the distance of each from the first, its size and its limit.
+(def- requests ((n i64) (base int)) -> (list any) !ffi
+  (if (fx= n 0) nil
+    (let* ((b (call "cupti_request" nil)) (b0 (if (= base 0) b base)))
+      (cons (list (if (= b 0) "none" (- b b0)) (cupti-get 25) (cupti-get 26)) (requests (fx- n 1) b0)))))
+(def- failing-steps ((i i64)) -> nil (!io !ffi)
+  (if (fx> i 4) nil
+    (progn (cupti-set! 0 i) (say (list 'step i 'init (as-int (ctl "ag_gatez_cupti_init" 0)) 'calls (cupti-log 8))) (failing-steps (fx+ i 1)))))
+;; Opens the stand-in with RTLD_NOW and RTLD_GLOBAL first, so that the functions which control it are found.
+(def- dw-cupti () -> nil (!io !ffi)
+  (if (= (dl-open "libcupti.so" 258) 0) (error "no stand-in CUPTI") nil)
+  (failing-steps 1)
+  (cupti-set! 0 0)
+  (say (list 'init (as-int (ctl "ag_gatez_cupti_init" 0)) 'again (as-int (ctl "ag_gatez_cupti_init" 0)) 'calls (cupti-log 8)))
+  (cupti-set! 5 12)
+  (window 'empty)
+  (ctl "ag_gatez_cupti_arm" 1)
+  (cupti-set! 4 6)
+  (say (list 'enter (fire 1 0 (list 243 598 294 549 19 20 21 0 18 242)) 'exit (fire 1 1 (list 243 598)) 'domain (fire 2 0 (list 243))
+             'no-data (fire 1 -1 (list 243))))
+  (ctl "ag_gatez_cupti_arm" 0)
+  (say (list 'flushed (cupti-counts) 'closed (fire 1 0 (list 243)) 'calls (cupti-log 8)))
+  (window 'before-open)
+  (cupti-set! 5 3) (window 'bad-status) (cupti-set! 5 12)
+  (cupti-set! 1 4) (window 'flush-fails) (cupti-set! 1 0)
+  (cupti-set! 2 6) (cupti-set! 3 9) (window 'drop-fails)
+  (cupti-set! 2 0) (window 'dropped) (cupti-set! 3 0) (cupti-set! 4 0)
+  (ctl "ag_gatez_cupti_arm" 1)
+  (let ((all (requests 6 0)))
+    (say (list 'requests all 'then (cupti-counts)))
+    (call "cupti_complete" (list 12345 0))
+    (say (list 'foreign (cupti-counts) (requests 1 1)))))
+
+(def- vlm-counts ((scratch int)) -> any !ffi
+  (let ((total (call "vlm_gate_z_counts" (list scratch (+ scratch 8) (+ scratch 16)))))
+    (call "vlm_gate_z_hook_counts" (list (+ scratch 24)))
+    (cons total (ffi-words scratch 0 11))))
+(def- ffi-words ((p int) (i i64) (n i64)) -> (list int) !ffi (if (fx>= i n) nil (cons (ffi-read-i64 p (fx* i 8)) (ffi-words p (fx+ i 1) n))))
+(def- vlm-hooked () -> (list str)
+  (list "cudaMalloc" "cudaMallocAsync" "cudaMallocManaged" "cudaHostAlloc" "cudaMallocHost" "cuMemAlloc_v2" "cuMemCreate" "cuMemMap"))
+(def- pick ((ns (list str))) -> (list str)
+  (cond ((null ns) nil) ((member (car ns) (vlm-hooked)) (cons (car ns) (pick (cdr ns)))) (t (pick (cdr ns)))))
+(def- vlm ((scratch int)) -> nil (!io !ffi)
+  (say (list 'before (vlm-counts scratch)))
+  (ctl "vlm_gate_z_arm" 1)
+  (cuda-calls! (pick (cuda-names)) (lambda () (vlm-counts scratch)))
+  (ctl "vlm_gate_z_arm" 0)
+  (cuda-calls! (pick (cuda-names)) (lambda () (vlm-counts scratch)))
+  (ctl "vlm_gate_z_hook_counts" 0)
+  (say (list 'nulls (call "vlm_gate_z_counts" (list 0 0 0)) (call "vlm_gate_z_counts" (list 0 scratch 0))))
+  (ctl "vlm_gate_z_arm" -7)
+  (call "cuMemMap" (list 1))
+  (say (list 'rearmed (vlm-counts scratch)))
+  (ctl "vlm_gate_z_arm" 1)
+  (threads 8 (fn-of "cudaMalloc"))
+  (say (list 'threads (vlm-counts scratch))))
+(def- vlm-missing ((scratch int)) -> nil (!io !ffi)
+  (ctl "vlm_gate_z_arm" 1)
+  (cuda-calls! (pick (cuda-names)) (lambda () (vlm-counts scratch))))
+
+;; ---- lookups ----
+
+;; What the stand-in dlsym logs: word 31 counts lookups, and the next ones hold what happened during them.
+(def- dl-get ((i i64)) -> int !ffi (call "dl_get" (list i)))
+(def- dl-log ((i i64) (end i64)) -> (list int) !ffi (if (fx>= i end) nil (cons (dl-get i) (dl-log (fx+ i 1) end))))
+;; Allocates for the first time, which looks up real functions with a dlsym that allocates and changes errno.
+(def- ad-lookup ((scratch int)) -> nil (!io !ffi)
+  (let ((before (dl-get 31)))
+    (set-errno! 555)
+    (let* ((p (c-malloc 40)) (e (errno)) (q (c-calloc 2 8)) (z (if (= q 0) -1 (ffi-read-i64 q 0))) (rc (c-memalign scratch 64 64)) (e2 (errno)))
+      (say (list 'malloc (not (= p 0)) 'errno e 'calloc (not (= q 0)) z 'posix_memalign rc e2 'lookups before (dl-get 31)
+                 'inside (dl-log 32 45) (dl-log 46 49)))
+      ;; Word 45 is a block that the lookup took from the pool.
+      (let ((moved (c-realloc (dl-get 45) 64)))
+        (say (list 'realloc (not (= moved (dl-get 45))) (ffi-read-i64 moved 0)))
+        (c-free moved))
+      (c-free (dl-get 45))
+      (c-free q)
+      (c-free p))))
+;; The same for the DW-GPU gate, which looks up one function at a time. Only the calls of this program count.
+(def- dw-lookup () -> nil (!io !ffi)
+  (let ((before (dl-get 31)))
+    (dw-arm t)
+    (set-errno! 555)
+    (let* ((p (c-malloc 40)) (e (errno)) (log (dl-log 32 42)) (counts (dw-counts)))
+      (set-errno! 555)
+      (let* ((q (c-calloc 2 8)) (e2 (errno)))
+        (dw-arm nil)
+        (say (list 'malloc (not (= p 0)) 'errno e 'inside log 'counts counts))
+        (say (list 'calloc (not (= q 0)) (ffi-read-i64 q 0) 'errno e2 'inside (dl-log 32 42) 'lookups before (dl-get 31) 'counts (dw-counts)))
+        (c-free q)
+        (c-free p)))))
+;; Every hook without a real function fails like the function that it replaces.
+(def- ad-missing ((scratch int)) -> nil (!io !ffi)
+  (host-calls! (missing-calls) scratch ad-arm (lambda () (ad-hits 0)) (list "memalign" "valloc" "pvalloc"))
+  (c-free scratch))
+(def- dw-missing ((scratch int)) -> nil (!io !ffi)
+  (host-calls! (missing-calls) scratch dw-arm dw-counts (list "sbrk"))
+  (dw-arm t)
+  (cuda-calls! (cuda-names) dw-counts))
+
+(def xa-cli-main () -> i64 (!io !ffi)
+  ;; Words 8 to 30 of the stand-in, so that nothing is allocated before a mode starts.
+  (let ((mode (at (sys-argv) 1)) (scratch (+ (cuda-words) 64)))
+    (cond ((equal mode "ad") (ad scratch)) ((equal mode "ad-nested") (ad-nested)) ((equal mode "ad-missing") (ad-missing scratch))
+          ((equal mode "ad-lookup") (ad-lookup scratch)) ((equal mode "dw") (dw scratch)) ((equal mode "dw-inject") (dw-inject))
+          ((equal mode "dw-cupti") (dw-cupti)) ((equal mode "dw-missing") (dw-missing scratch)) ((equal mode "dw-lookup") (dw-lookup))
+          ((equal mode "vlm") (vlm scratch)) ((equal mode "vlm-missing") (vlm-missing scratch))
+          (t (error (cat "hooks_driver: no mode " mode))))
+    (print (cat "DONE " mode))
+    0))

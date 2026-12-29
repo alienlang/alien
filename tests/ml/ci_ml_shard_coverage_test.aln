@@ -998,6 +998,8 @@
     ;; 4. test-ml-dw-gpu -> m38_dw_gpu_cuda_pure_aln_test.aln.
     (chk! "test-ml-dw-gpu executes m38_dw_gpu_cuda_pure_aln_test.aln"
           (cmds-have-alien-run-p dw-cmds (list "tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln")))
+    (chk! "test-ml-dw-gpu executes preload_hooks_test.aln"
+          (cmds-have-alien-run-p dw-cmds (list "tests/ml/llm/preload_hooks_test.aln")))
     ;; 5. test-moe -> ext/ml/moe test-moe -> m39_moe_cuda_pure_aln_test.aln.
     (chk! "test-moe invokes ext/ml/moe test-moe"
           (cmds-have-submake-p moe-cmds "ext/ml/moe" "test-moe"))

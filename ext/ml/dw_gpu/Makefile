@@ -173,13 +173,11 @@ build/test_dw_gpu_live: test_dw_gpu_live.aln build/libalien_dw_gpu_cuda.so build
 live-test: build/test_dw_gpu_live
 	LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" ./build/test_dw_gpu_live
 
-build/dw_gate_z.o: $(GATE_ALS) Makefile $(ALIEN_DEP) $(VERIFIER_DEP) $(GATE_TOOL_STAMP)
+build/libdw_gate_z_preload.so: dw_gate_z_preload.als $(GATE_ALS) build_gate_z.aln $(ALIEN_LIB_DIR)/devtools_mods/abi_thunks.aln \
+    Makefile $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(GATE_TOOL_STAMP)
 	@mkdir -p build
-	"$(ALIEN)" -O2 --hidden --verify-ir --ir-verify-bin "$(VERIFIER_DEP)" --file "$(GATE_ALS)" --out-obj "$@"
-
-build/libdw_gate_z_preload.so: dw_gate_z_preload.c build/dw_gate_z.o
-	@mkdir -p build
-	$(CC) -O2 -shared -fPIC dw_gate_z_preload.c build/dw_gate_z.o -ldl -o "$@"
+	cd ../../.. && ALIEN="$(abspath $(ALIEN_DEP))" CC="$(CC)" "$(abspath $(ALIEN_RUN_DEP))" --lib-dir lib \
+	  ext/ml/dw_gpu/build_gate_z.aln "$(CURDIR)/$@"
 
 gate-z-kernel-test: build/libdw_gate_z_preload.so
 	"$(ALIEN)" -O2 --lib-dir "$(ALIEN_LIB_DIR)" --file ../../../tests/ml/rt_aln/engines/p3_dw_gpu_gate_z_test.aln \

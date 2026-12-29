@@ -121,7 +121,6 @@
 ;; under Memcheck.
 (def- verify-dso ((alien str) (cc str) (nm str) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec !try)
   (let* ((eng-o (sh/path-join dir "dw_engine.o")) (gz-so (sh/path-join dir "libdw_gate_z_preload.so"))
-         (gz-lv (sh/path-join dir "dw_gate_z.o"))
          (so-p (sh/path-join dir "libalien_dw_gpu_cuda.so")) (leaf-o (sh/path-join dir "c9d_leaves.o")))
     (eb/must-run! "compile c9d_leaves.o"
       (list alien "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" (host-target)
@@ -138,11 +137,9 @@
             "-Wl,--version-script=ext/ml/dw_gpu/dw_exports.map" eng-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
             "-ldw_mock_drv" "-lpthread" "-ldl" "-lm" "-o" so-p))
     (check-exports nm so-p)
-    (eb/must-run! "build dw_gate_z.o"
-      (list alien "--target" (host-target) "-O2" "--hidden" "--verify-ir" "--file"
-            "ext/ml/rt_aln/engines/engine_dw_gpu_gate.als" "--out-obj" gz-lv))
     (eb/must-run! "build libdw_gate_z_preload.so"
-      (list cc "-O2" "-shared" "-fPIC" "ext/ml/dw_gpu/dw_gate_z_preload.c" gz-lv "-ldl" "-o" gz-so))
+      (list "env" (cat "ALIEN=" alien) (cat "CC=" cc) (cat "NM=" nm) "build/alien-run" "--lib-dir" "lib"
+            "ext/ml/dw_gpu/build_gate_z.aln" gz-so))
     (run-abi-driver alien cc nm dir leaf-o gz-so)))
 
 ;; Requires exactly 46 exported dw_* functions, NODELETE and no CUDA runtime library.

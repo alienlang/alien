@@ -69,14 +69,14 @@ multimodal LLM prefill, and CUDA-Graph paged KV-cache decode in BF16) and `SigLI
   (Pure-Alien PTX `--caps none`, 41-kernel `ptxas -O3` zero-spill, and mock-driver C11 ABI suite), and
   [`bench/verify/vlm/check_gate_z.aln`](../../bench/verify/vlm/check_gate_z.aln) (eight Alien pthreads
   against the ThreadSanitizer-instrumented interposer, plus NULL-next `rc=3` fail-closed checks, for
-  [`bench/ml/vlm/gate_z_preload.c`](../../bench/ml/vlm/gate_z_preload.c)).
+  [`bench/ml/vlm/gate_z_preload.als`](../../bench/ml/vlm/gate_z_preload.als)).
   Wired into `make verify-vlm` and `make verify`.
   - **Sanitizer edges in the host gates:** The Alien FFI driver, library object, engine, Gate Z
     workers and mock next library carry no C sanitizer instrumentation, and it doesn't help that
-    the C++ CUDA mocks are built without any either. `gate_z_preload.c` keeps its own instrumentation
-    in both Gate Z binaries, which is why ThreadSanitizer can still judge its atomics while the exact
-    counts judge the threads. The FFI binary gets less, since only the AddressSanitizer runtime's
-    intercepts of `malloc`, `free` and `memset` are active there and UndefinedBehaviorSanitizer has
+    the C++ CUDA mocks are built without any either. `gate_z_preload.als` reports its atomics to
+    ThreadSanitizer in the first Gate Z binary, while the exact counts judge the threads. In the second
+    one it is not instrumented and checks its own bounds. The FFI binary gets less, since only the
+    AddressSanitizer runtime's intercepts of `malloc`, `free` and `memset` are active there and UndefinedBehaviorSanitizer has
     no emitted checks to run. Exact-size 48-byte and 200-byte struct buffers make those intercepts
     count, because the engine clears both structs through libc `memset`, although a plain Alien
     field store past an end would still slip through. Neither gate plants callee-saved register
@@ -84,7 +84,7 @@ multimodal LLM prefill, and CUDA-Graph paged KV-cache decode in BF16) and `SigLI
 - **Gate S (Register Spills):** `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads` across every kernel on both `sm_80` and `sm_90a`.
 - **Gate M (`compute-sanitizer` 4-Tool Suite):** `memcheck = 0`, `racecheck = 0`, `initcheck = 0`, `synccheck = 0` errors on Pure-Alien `libalien_vlm_cuda.so` (live NVIDIA A100 certification) as well as historical Wave 2 real `Qwen2.5-VL-7B-Instruct` and `SigLIP-SO400M-Patch14-384` runs.
 - **Gate Z (Zero Steady-State Interposed CUDA Allocations):** `LD_PRELOAD` interposer
-  (`bench/ml/vlm/gate_z_preload.c`) intercepts 8 explicit runtime and driver allocation entry points
+  (`bench/ml/vlm/gate_z_preload.als`) intercepts 8 explicit runtime and driver allocation entry points
   (`cudaMalloc`, `cudaMallocAsync`, `cudaMallocManaged`, `cudaHostAlloc`, `cudaMallocHost`, `cuMemAlloc_v2`,
   `cuMemCreate`, and `cuMemMap`), verifying zero steady-state allocations (`dev=0, pin=0, drv=0`) plus
   positive-control firing on Pure-Alien `libalien_vlm_cuda.so` (and historical Wave 2

@@ -1,7 +1,7 @@
 ;;; check_gate_z_mock_next.aln -- The eight "next" symbols behind the Gate Z interposer.
 ;;;
 ;;; run_vlm_host_gates.aln builds this as its own shared library and links the multithreaded
-;;; test against it, so dlsym(RTLD_NEXT, ...) inside bench/ml/vlm/gate_z_preload.c resolves
+;;; test against it, so dlsym(RTLD_NEXT, ...) inside bench/ml/vlm/gate_z_preload.als resolves
 ;;; here the way it would resolve into a real CUDA library on a GPU host. Each symbol keeps the
 ;;; runtime or driver signature and hands back the same recognizable value, which is all the
 ;;; interposer needs in order to count, forward and return.

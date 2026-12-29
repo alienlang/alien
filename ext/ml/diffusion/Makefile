@@ -101,29 +101,30 @@ $(HOST_BUILD_DIR)/diff_cli_host: $(HOST_BUILD_DIR)/diff_cli_host.o $(HOST_BUILD_
 	$(CC) -O2 $(HOST_BUILD_DIR)/diff_cli_host.o $(HOST_BUILD_DIR)/test_ffi_stub.o -lm -lpthread -o $@
 
 # Freestanding Typed Alien-S halves of the allocation audit: ad_interpose.o is the policy of the LD_PRELOAD interposer
-# (arm/hit counters, atomic init, CAS bootstrap carve), ad_cupti.o the callback classification of the CUPTI gate.
+# (arm/hit counters, atomic init, CAS bootstrap carve) for its boundary suite, ad_cupti.o the callback classification of
+# the CUPTI gate.
 $(HOST_BUILD_DIR)/ad_%.o: $(ALS_DIR)/engine_diffusion_%.als Makefile $(ALIEN_DEP) $(VERIFIER_DEP) $(ALS_TOOL_STAMP) | $(HOST_BUILD_DIR)
 	"$(ALIEN)" -O2 --hidden --verify-ir --ir-verify-bin "$(VERIFIER_DEP)" --file "$<" --out-obj "$@"
 
-$(HOST_BUILD_DIR)/libad_malloc_interpose.so: ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose.o | $(HOST_BUILD_DIR)
-	$(CC) -O2 -Wall -Wextra -shared -fPIC ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose.o -ldl -o $@
+# The preload library: the allocator hooks of ad_malloc_interpose.als over that policy, linked without any C.
+AD_ROOT        := $(abspath ../../..)
+AD_HOOK_SRCS   := ad_malloc_interpose.als $(ALS_DIR)/engine_diffusion_interpose.als build_interpose.aln \
+                  $(ALIEN_LIB)/devtools_mods/abi_thunks.aln
+AD_HOOK_DEPS   := $(AD_HOOK_SRCS) Makefile $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(ALS_TOOL_STAMP)
+AD_HOOK_BUILD   = cd "$(AD_ROOT)" && ALIEN="$(abspath $(ALIEN_DEP))" CC="$(CC)" "$(abspath $(ALIEN_RUN_DEP))" --lib-dir lib \
+                  ext/ml/diffusion/build_interpose.aln "$(HOST_ABS)/$(notdir $@)"
+
+$(HOST_BUILD_DIR)/libad_malloc_interpose.so: $(AD_HOOK_DEPS) | $(HOST_BUILD_DIR)
+	$(AD_HOOK_BUILD)
 
 # Unit-test copy of the interposer: libc symbols and guard API renamed so the real wrappers can be driven white-box.
-AD_UT_RENAMES := -Dmalloc=ad_ut_malloc -Dcalloc=ad_ut_calloc -Drealloc=ad_ut_realloc -Dfree=ad_ut_free \
-  -Dposix_memalign=ad_ut_posix_memalign -Daligned_alloc=ad_ut_aligned_alloc -Dmmap=ad_ut_mmap -Dsbrk=ad_ut_sbrk \
-  -Dad_host_alloc_guard_reset_and_arm=ad_ut_reset_and_arm -Dad_host_alloc_guard_disarm=ad_ut_disarm \
-  -Dad_host_alloc_guard_hits=ad_ut_hits
-
-$(HOST_BUILD_DIR)/libad_interpose_ut.so: ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose.o | $(HOST_BUILD_DIR)
-	$(CC) -O2 -Wall -Wextra -shared -fPIC -DAD_INTERPOSE_UT $(AD_UT_RENAMES) ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose.o -ldl -o $@
+$(HOST_BUILD_DIR)/libad_interpose_ut.so: $(AD_HOOK_DEPS) | $(HOST_BUILD_DIR)
+	$(AD_HOOK_BUILD) ad_ut_ ad_ia_ut_
 
 # Second copy named libcuda.mock.so (all exports renamed ad_mk_*): its basename matches the "libcuda.*" caller filter, so
 # malloc(64) issued from inside it must record 0 hits while the same call from the libad_interpose_ut.so copy records 1.
-AD_MK_RENAMES := $(subst ad_ut_,ad_mk_,$(AD_UT_RENAMES)) -Dad_ia_ut_state=ad_mk_state -Dad_ia_ut_pool=ad_mk_pool \
-  -Dad_ia_ut_tls_hook=ad_mk_tls_hook -Dad_ia_ut_is_driver_lib=ad_mk_is_driver_lib -Dad_ia_ut_malloc_here=ad_mk_malloc_here
-
-$(HOST_BUILD_DIR)/libcuda.mock.so: ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose.o | $(HOST_BUILD_DIR)
-	$(CC) -O2 -Wall -Wextra -shared -fPIC -DAD_INTERPOSE_UT $(AD_MK_RENAMES) ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose.o -ldl -o $@
+$(HOST_BUILD_DIR)/libcuda.mock.so: $(AD_HOOK_DEPS) | $(HOST_BUILD_DIR)
+	$(AD_HOOK_BUILD) ad_mk_ ad_mk_
 
 # Production-path probe DSOs (generated, zero tracked C): each calls the REAL malloc/free, so under
 # LD_PRELOAD=libad_malloc_interpose.so the production wrappers and guard counters see the call. libcuda.probe.so matches the

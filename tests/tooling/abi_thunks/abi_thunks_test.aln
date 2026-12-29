@@ -1,0 +1,257 @@
+#!/usr/bin/env alien-run
+;;; tests/tooling/abi_thunks_test.aln -- Machine code, ELF layout and limits of lib/devtools_mods/abi_thunks.aln.
+;;;
+;;; On x86-64 and AArch64: every byte of each maker's thunk and of a trap, every symbol, relocation and section of an object,
+;;; and what readelf and objdump make of it. Then an error for each argument that the instructions can't hold.
+;;; tests/ml/llm/preload_hooks_test.aln runs the thunks.
+;;; Usage: ./tests/tooling/abi_thunks_test.aln
+
+(import abi_thunks :as th)
+(import elf :as elf)
+(import result :as r)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Prints one [PASS] or [FAIL] line and returns 0 or 1.
+(def- check ((label str) (ok bool) (detail str)) -> i64 !io
+  (if ok (progn (print (cat "[PASS] " label)) 0)
+    (progn (print-err (cat "[FAIL] " label ": " detail)) 1)))
+
+;; ---- machine code ----
+
+;; Hexadecimal of the 64-byte rows that hold strings, which are in hexadecimal too.
+(def- rows-hex ((strings (list str))) -> str
+  (if (null strings) "" (cat (car strings) (zeros-hex (fx- 64 (fx/ (len (car strings)) 2))) (rows-hex (cdr strings)))))
+(def- zeros-hex ((n i64)) -> str (if (fx= n 0) "" (cat "00" (zeros-hex (fx- n 1)))))
+;; "one", an empty string and "three".
+(def- name-rows () -> str (rows-hex (list "6f6e65" "" "7468726565")))
+
+;; Thunks of each maker, with all their code for x86-64 and AArch64 in hexadecimal. Relocated fields are zero.
+(def- cases () -> (list (tuple th/Thunk str str))
+  (list
+    (vec (th/hook "hook_0" "leaf" 0) "4883ec086a00ff742410e8000000004883c418c3" "e6031eaa070080d200000014")
+    (vec (th/hook "hook_127" "leaf" 127) "4883ec086a7fff742410e8000000004883c418c3" "e6031eaae70f80d200000014")
+    (vec (th/jump "jump" "leaf" t) "e900000000" "00000014")
+    (vec (th/wrap "wrap" "leaf" 6) "4883ec08e8000000004883c408c3" "fd7bbfa9fd03009100000094fd7bc1a8c0035fd6")
+    (vec (th/call "call") "4889f84889f74889d64889ca4c89c14d89c84c8b4c2408ffe0"
+      "f00300aae00301aae10302aae20303aae30304aae40305aae50306aa00021fd6")
+    (vec (th/addr "addr" "leaf" nil) "488b0500000000c3" "00000090000040f9c0035fd6")
+    (vec (th/tls "tls" 40 nil) "64488b04250000000048030500000000c3" "41d03bd500000090000040f92000008bc0035fd6")
+    (vec (th/tls "tls_1" 1 t) "64488b04250000000048030500000000c3" "41d03bd500000090000040f92000008bc0035fd6")
+    (vec (th/names "names" (list "one" "" "three")) (cat "4889f848c1e006488d15040000004801d0c3" (name-rows))
+      (cat "610000102018008bc0035fd6" (name-rows)))
+    (vec (th/start "start" "leaf") "4889e74883e4f0be3e000000e800000000f4" "e0030091e11680d200000094000020d4")
+    (vec (th/leaf-call "leaf_call") "4889f84889f7ffe0" "fc7bbfa9fc0302aae90300aae00301aa20013fd6fc7bc1a8c0035fd6")
+    (vec (th/cpuid "cpuid") "5389f889f10fa289c848c1e3204809d85bc3" "000080d2c0035fd6")
+    (vec (th/xgetbv "xgetbv") "31c90f01d048c1e2204809d0c3" "000080d2c0035fd6")))
+(def- thunks-of ((cs (list (tuple th/Thunk str str)))) -> (list th/Thunk) (if (null cs) nil (cons (at (car cs) 0) (thunks-of (cdr cs)))))
+(def- names () -> (list str) (list "hook_0" "hook_127" "jump" "wrap" "call" "addr" "tls" "tls_1" "names" "start" "leaf_call" "cpuid" "xgetbv"))
+(def- symbol-of ((syms (vec elf/ElfSym)) (name str) (i i64)) -> (? elf/ElfSym)
+  (cond ((fx>= i (len syms)) nil) ((equal (elf/elfsym-name (at syms i)) name) (at syms i)) (t (symbol-of syms name (fx+ i 1)))))
+(def- opt-str ((o (r/Option str))) -> str (match o ((r/Some v) v) ((r/None) "")))
+;; A symbol value or size as an index, which it is in an object.
+(def- offset ((v int)) -> i64 (if (fixnump v) v 0))
+;; The function name has exactly the code want: its symbol's size counts, so no byte may be missing or left over.
+(def- code-check ((text str) (syms (vec elf/ElfSym)) (name str) (want str) (label str)) -> i64 !io
+  (let* ((y (symbol-of syms name 0)) (off (if (null y) 0 (offset (elf/elfsym-value y)))) (size (if (null y) 0 (offset (elf/elfsym-size y))))
+         (got (if (fx<= (fx+ off size) (len text)) (s/bytes-to-hex (substring text off (fx+ off size))) "code outside .text")))
+    (check (cat label " " name) (and (not (null y)) (equal got want)) (cat "want " want " got " got))))
+(def- code-checks ((text str) (syms (vec elf/ElfSym)) (cs (list (tuple th/Thunk str str))) (ns (list str)) (arm bool) (label str)) -> i64 !io
+  (if (null cs) (code-check text syms "xa_leafsig_x" (if arm "000020d4" "0f0b") label)
+    (fx+ (code-check text syms (car ns) (str (at (car cs) (if arm 2 1))) label) (code-checks text syms (cdr cs) (cdr ns) arm label))))
+
+;; All of .text: the thunks and the trap, each at a multiple of 16 with zeros before it.
+(def- want-text ((cs (list (tuple th/Thunk str str))) (arm bool)) -> str
+  (if (null cs) (if arm "000020d4" "0f0b")
+    (let ((code (str (at (car cs) (if arm 2 1)))))
+      (cat code (zeros-hex (fxand (fx- 0 (fx/ (len code) 2)) 15)) (want-text (cdr cs) arm)))))
+
+;; ---- symbols and relocations ----
+
+;; Everything in a symbol table entry: name, type, binding, visibility, section, offset and size. Section 3 is .tbss.
+(def- symbols-of ((syms (vec elf/ElfSym)) (i i64)) -> (list str)
+  (if (fx>= i (len syms)) nil
+    (let ((y (at syms i)))
+      (cons (cat (elf/elfsym-name y) " " (elf/elf-sym-type-name (elf/elfsym-type y)) " " (elf/elf-sym-bind-name (elf/elfsym-bind y)) " "
+              (elf/elf-sym-vis-name (elf/elfsym-other y)) " " (str (elf/elfsym-shndx y)) " " (str (elf/elfsym-value y)) " " (str (elf/elfsym-size y)))
+        (symbols-of syms (fx+ i 1))))))
+;; The functions: name, visibility, and offset and size on x86-64 and on AArch64.
+(def- functions () -> (list (tuple str str str str))
+  (list (vec "hook_0" "DEFAULT" "0 20" "0 12") (vec "hook_127" "DEFAULT" "32 20" "16 12") (vec "jump" "DEFAULT" "64 5" "32 4")
+        (vec "wrap" "DEFAULT" "80 14" "48 20") (vec "call" "HIDDEN" "96 25" "80 32") (vec "addr" "HIDDEN" "128 8" "112 12")
+        (vec "tls" "HIDDEN" "144 17" "128 20") (vec "tls_1" "DEFAULT" "176 17" "160 20")
+        (vec "names" "HIDDEN" "208 210" "192 204") (vec "start" "DEFAULT" "432 18" "400 16")
+        (vec "leaf_call" "HIDDEN" "464 8" "416 28") (vec "cpuid" "HIDDEN" "480 18" "448 8")
+        (vec "xgetbv" "HIDDEN" "512 13" "464 8") (vec "xa_leafsig_x" "HIDDEN" "528 2" "480 4")))
+(def- function-lines ((fs (list (tuple str str str str))) (arm bool)) -> (list str)
+  (if (null fs) nil
+    (let ((f (car fs))) (cons (cat (at f 0) " FUNC GLOBAL " (at f 1) " 1 " (if arm (at f 3) (at f 2))) (function-lines (cdr fs) arm)))))
+(def- want-symbols ((arm bool)) -> (list str)
+  (append (list " NOTYPE LOCAL DEFAULT 0 0 0" "tls.block TLS LOCAL DEFAULT 3 0 48" "tls_1.block TLS LOCAL DEFAULT 3 48 16")
+    (append (function-lines (functions) arm)
+      (list "leaf NOTYPE GLOBAL DEFAULT 0 0 0"))))
+
+;; Everything in a relocation: section, offset, type, symbol and addend.
+(def- relocations-of ((rs (vec elf/ElfRela)) (i i64)) -> (list str)
+  (if (fx>= i (len rs)) nil
+    (let ((r (at rs i)))
+      (cons (cat (elf/elfrela-section r) " " (str (elf/elfrela-offset r)) " " (str (elf/elfrela-type r)) " " (elf/elfrela-sym-name r) " "
+              (str (elf/elfrela-addend r)))
+        (relocations-of rs (fx+ i 1))))))
+;; Types of x86-64: 4 PLT32, 9 GOTPCREL, 22 GOTTPOFF. Types of AArch64: 282 JUMP26, 283 CALL26, 311 ADR_GOT_PAGE,
+;; 312 LD64_GOT_LO12_NC, 541 TLSIE_ADR_GOTTPREL_PAGE21, 542 TLSIE_LD64_GOTTPREL_LO12_NC.
+(def- want-relocations ((arm bool)) -> (list str)
+  (if arm
+    (list ".rela.text 8 282 leaf 0" ".rela.text 24 282 leaf 0" ".rela.text 32 282 leaf 0" ".rela.text 56 283 leaf 0"
+          ".rela.text 112 311 leaf 0" ".rela.text 116 312 leaf 0" ".rela.text 132 541 tls.block 0"
+          ".rela.text 136 542 tls.block 0" ".rela.text 164 541 tls_1.block 0" ".rela.text 168 542 tls_1.block 0"
+          ".rela.text 408 283 leaf 0")
+    (list ".rela.text 11 4 leaf -4" ".rela.text 43 4 leaf -4" ".rela.text 65 4 leaf -4" ".rela.text 85 4 leaf -4"
+          ".rela.text 131 9 leaf -4" ".rela.text 156 22 tls.block -4" ".rela.text 188 22 tls_1.block -4"
+          ".rela.text 445 4 leaf -4")))
+
+;; Compares two lists of lines and shows the first difference.
+(def- lines-check ((label str) (want (list str)) (got (list str))) -> i64 !io (check label (equal want got) (first-diff want got)))
+(def- first-diff ((want (list str)) (got (list str))) -> str
+  (cond ((and (null want) (null got)) "") ((null want) (cat "unexpected " (car got))) ((null got) (cat "missing " (car want)))
+        ((equal (car want) (car got)) (first-diff (cdr want) (cdr got))) (t (cat "want " (car want) ", got " (car got)))))
+
+;; ---- sections ----
+
+(def- section-names ((hs (vec elf/ElfShdr)) (i i64)) -> (list str)
+  (if (fx>= i (len hs)) nil (cons (elf/elfshdr-name (at hs i)) (section-names hs (fx+ i 1)))))
+;; Each header without its name and offset: type, flags, size, link, info, alignment and entry size.
+(def- headers-of ((hs (vec elf/ElfShdr)) (i i64)) -> (list str)
+  (if (fx>= i (len hs)) nil
+    (let ((h (at hs i)))
+      (cons (cat (elf/elf-shtype-name (elf/elfshdr-type h)) " " (str (elf/elfshdr-flags h)) " " (str (elf/elfshdr-size h)) " "
+              (str (elf/elfshdr-link h)) " " (str (elf/elfshdr-info h)) " " (str (elf/elfshdr-addralign h)) " " (str (elf/elfshdr-entsize h)))
+        (headers-of hs (fx+ i 1))))))
+(def- want-headers ((arm bool)) -> (list str)
+  (list "NULL 0 0 0 0 0 0" (if arm "PROGBITS 6 484 0 0 16 0" "PROGBITS 6 530 0 0 16 0")
+        (if arm "RELA 64 264 5 1 8 24" "RELA 64 192 5 1 8 24") "NOBITS 1027 64 0 0 16 0" "PROGBITS 0 0 0 0 1 0"
+        "SYMTAB 0 432 6 3 8 24" "STRTAB 0 122 0 0 1 0" "STRTAB 0 66 0 0 1 0"))
+;; The object has its usual sections by name, its table of names starts with an empty one, and section 0 has that one.
+(def- section-checks ((obj str) (file elf/ElfFile) (label str)) -> i64 !io
+  (let* ((hs (elf/elffile-shdrs file))
+         (got (section-names hs 0))
+         (shoff (bytes-u32-at obj 40))
+         (table (opt-str (elf/elf-section-bytes obj file ".shstrtab"))))
+    (fx+
+      (check (cat label " section names")
+        (equal got (list "" ".text" ".rela.text" ".tbss" ".note.GNU-stack" ".symtab" ".strtab" ".shstrtab")) (format-sexp got))
+      (fx+
+        (check
+          (cat label " table of section names starts with an empty one")
+          (and (fx> (len table) 7)
+            (fx= (byte table 0) 0)
+            (equal (substring table 1 7) (cat ".text" (bytes-byte 0))))
+          (s/bytes-to-hex table))
+        (check (cat label " section 0 has no name") (fx= (bytes-u32-at obj shoff) 0) (str (bytes-u32-at obj shoff)))))))
+
+;; What readelf and objdump say about the object. An objdump may know only its own machine.
+(def- tool-checks ((dir str) (obj str) (label str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((file (sh/path-join dir (cat label ".o"))) (readelf (sh/which "readelf"))
+        (objdump (or (sh/which (if (equal label "aarch64-linux") "aarch64-linux-gnu-objdump" "x86_64-linux-gnu-objdump")) (sh/which "objdump"))))
+    (write-file file obj)
+    (fx+ (if (null readelf) (progn (print (cat "[SKIP] " label " readelf -S: readelf not found")) 0)
+           (let ((out (str (at (sh/exec-timeout 60 nil (list readelf "-SW" file) "") 1))))
+             (check (cat label " readelf -S names .text") (s/contains out "] .text             PROGBITS") out)))
+         (if (null objdump) (progn (print (cat "[SKIP] " label " objdump -j .text: objdump not found")) 0)
+           (let* ((x (sh/exec-timeout 60 nil (list objdump "-d" "-j" ".text" file) "")) (out (str (at x 1))))
+             (if (s/contains (cat out (at x 2)) "UNKNOWN!") (progn (print (cat "[SKIP] " label " objdump -j .text: objdump knows another machine")) 0)
+               (check (cat label " objdump -j .text shows every thunk") (shown? out (names)) (cat out (at x 2)))))))))
+(def- shown? ((text str) (ns (list str))) -> bool
+  (or (null ns) (and (s/contains text (cat "<" (car ns) ">:")) (shown? text (cdr ns)))))
+
+(def- object-checks ((dir str) (target str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((obj (th/object target (thunks-of (cases)) (list "xa_leafsig_x"))))
+    (match (elf/elf-parse obj)
+      ((r/Err why) (check (cat target " object") nil why))
+      ((r/Ok file)
+       (let ((arm (equal target "aarch64-linux")) (syms (elf/elffile-symtab file)) (head (elf/elffile-ehdr file))
+             (text (opt-str (elf/elf-section-bytes obj file ".text"))))
+         (+ (check (cat target " ELF type and machine")
+              (and (fx= (elf/elfehdr-type head) 1) (fx= (elf/elfehdr-machine head) (if arm 183 62)))
+              (cat (str (elf/elfehdr-type head)) " " (str (elf/elfehdr-machine head))))
+            (section-checks obj file target)
+            (lines-check (cat target " section headers") (want-headers arm) (headers-of (elf/elffile-shdrs file) 0))
+            (lines-check (cat target " symbols") (want-symbols arm) (symbols-of syms 0))
+            (lines-check (cat target " relocations") (want-relocations arm) (relocations-of (elf/elffile-relas file) 0))
+            (code-checks text syms (cases) (names) arm (if arm "AArch64" "x86-64"))
+            (check (cat target " .text with the bytes between thunks") (equal (s/bytes-to-hex text) (want-text (cases) arm)) (s/bytes-to-hex text))
+            (tool-checks dir obj target)))))))
+
+;; ---- limits ----
+
+(def- many ((n i64)) -> (list str) (if (fx= n 0) nil (cons (cat "f" (str n)) (many (fx- n 1)))))
+(def- text-of ((n i64)) -> str (if (fx= n 0) "" (cat "x" (text-of (fx- n 1)))))
+(def- zero () -> str (cat "a" (bytes-byte 0) "b"))
+;; Runs f, which must fail with an error that holds why.
+(def- refused ((label str) (why str) (f (fn () any))) -> i64 (!io !try)
+  (let ((x (xa-try f)))
+    (if (eq (at x 0) 'ok) (check (cat "refused: " label) nil "no error")
+      (check (cat "refused: " label) (s/contains (str (at x 1)) why) (str (at x 1))))))
+(def- accepted ((label str) (f (fn () any))) -> i64 (!io !try)
+  (let ((x (xa-try f))) (check (cat "accepted: " label) (eq (at x 0) 'ok) (str (at x 1)))))
+(def- limit-checks () -> i64 (!io !try)
+  (let ((index "a hook index must be 0 to 127")
+        (size "the size of a tls block must be 1 to 65536")
+        (args "the number of arguments of a wrap must be 0 to 6")
+        (name "not a symbol name")
+        (text "not a string of at most 63 bytes"))
+    (+
+      (refused "hook with index 128" index (lambda () (th/hook "f" "g" 128)))
+      (refused "hook with index 200" index (lambda () (th/hook "f" "g" 200)))
+      (refused "hook with index 65536" index (lambda () (th/hook "f" "g" 65536)))
+      (refused "hook with index -1" index (lambda () (th/hook "f" "g" -1)))
+      (accepted "128 hooks" (lambda () (th/hooks "g" (many 128))))
+      (refused "129 hooks" index (lambda () (th/hooks "g" (many 129))))
+      (refused "tls of 0 bytes" size (lambda () (th/tls "f" 0 nil)))
+      (refused "tls of -1 bytes" size (lambda () (th/tls "f" -1 nil)))
+      (refused "tls of -16 bytes" size (lambda () (th/tls "f" -16 nil)))
+      (refused "tls of 65537 bytes" size (lambda () (th/tls "f" 65537 nil)))
+      (accepted "tls of 1 and 65536 bytes" (lambda () (list (th/tls "f" 1 nil) (th/tls "g" 65536 t))))
+      (refused "wrap of 7 arguments" args (lambda () (th/wrap "f" "g" 7)))
+      (refused "wrap of -1 arguments" args (lambda () (th/wrap "f" "g" -1)))
+      (accepted "wrap of 0 arguments" (lambda () (th/wrap "f" "g" 0)))
+      (refused "a string of 64 bytes" text (lambda () (th/names "f" (list "ok" (text-of 64)))))
+      (refused "a string with a zero byte" text (lambda () (th/names "f" (list (zero)))))
+      (refused "no strings" "names needs a string" (lambda () (th/names "f" nil)))
+      (accepted "a string of 63 bytes" (lambda () (th/names "f" (list (text-of 63)))))
+      (refused "an empty hook name" name (lambda () (th/hook "" "g" 0)))
+      (refused "an empty hook target" name (lambda () (th/hook "f" "" 0)))
+      (refused "a hook name with a zero byte" name (lambda () (th/hook (zero) "g" 0)))
+      (refused "an empty name in hooks" name (lambda () (th/hooks "g" (list "f" ""))))
+      (refused "an empty jump name" name (lambda () (th/jump "" "g" t)))
+      (refused "an empty jump target" name (lambda () (th/jump "f" "" t)))
+      (refused "a name with a zero byte in jumps" name (lambda () (th/jumps "p" (list (zero)))))
+      (refused "an empty wrap name" name (lambda () (th/wrap "" "g" 1)))
+      (refused "an empty wrap target" name (lambda () (th/wrap "f" "" 1)))
+      (refused "an empty call name" name (lambda () (th/call "")))
+      (refused "an empty addr name" name (lambda () (th/addr "" "g" t)))
+      (refused "an empty addr symbol" name (lambda () (th/addr "f" "" t)))
+      (refused "an empty tls name" name (lambda () (th/tls "" 8 nil)))
+      (refused "an empty names name" name (lambda () (th/names "" (list "x"))))
+      (refused "an empty start name" name (lambda () (th/start "" "g")))
+      (refused "an empty start target" name (lambda () (th/start "f" "")))
+      (refused "an empty leaf-call name" name (lambda () (th/leaf-call "")))
+      (refused "an empty cpuid name" name (lambda () (th/cpuid "")))
+      (refused "an empty xgetbv name" name (lambda () (th/xgetbv "")))
+      (refused "two thunks of one name" "defined twice: f" (lambda () (th/object "x86-64-linux" (list (th/call "f") (th/cpuid "f")) nil)))
+      (refused "an empty signature mark" name (lambda () (th/object "x86-64-linux" nil (list ""))))
+      (refused "a target without thunks" "no ELF thunks for target aarch64-apple-darwin"
+        (lambda () (th/object "aarch64-apple-darwin" (list (th/call "f")) nil)))
+      (refused "leaves without a source" "leaves needs a source file" (lambda () (th/leaves nil nil)))
+      (check "targets with thunks"
+        (and (th/target? "x86-64-linux")
+          (th/target? "aarch64-linux")
+          (not (th/target? "FreeBSD amd64")))
+        ""))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((fails (sh/with-temp-dir "abi_thunks_test"
+                 (lambda ((dir str)) -> i64
+                   (fx+ (limit-checks) (fx+ (object-checks dir "x86-64-linux") (object-checks dir "aarch64-linux")))))))
+    (tk/finish! (fx= fails 0) "[PASS] abi_thunks_test" (cat (str fails) " check(s) failed"))))

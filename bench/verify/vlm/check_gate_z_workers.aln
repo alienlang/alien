@@ -1,4 +1,4 @@
-;;; check_gate_z_workers.aln -- Pthreads that stress bench/ml/vlm/gate_z_preload.c.
+;;; check_gate_z_workers.aln -- Pthreads that stress bench/ml/vlm/gate_z_preload.als.
 ;;;
 ;;; run_vlm_host_gates.aln builds this as a --lib object with its own lifecycle prefix, because
 ;;; library callbacks attach to foreign pthreads while standalone callbacks fail closed there.

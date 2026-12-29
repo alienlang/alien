@@ -1,0 +1,32 @@
+#!/usr/bin/env alien-run
+;;; Builds the Gate Z preload library of gate_z_preload.als. Run it from the repository root:
+;;;   build/alien-run --lib-dir lib bench/ml/vlm/build_gate_z.aln OUT [tsan]
+;;; OUT is a shared object, or one relocatable object to link into a program if it ends in .o. Its soname is its file
+;;; name. With tsan, ThreadSanitizer sees every atomic access; the verifier refuses its calls, so only the build without
+;;; it checks the machine code. ALIEN and CC name the tools.
+
+(import abi_thunks :as th)
+(import sh :as sh)
+(import str :as s)
+
+;; Hooked functions in the order of their counts.
+(def- hooked () -> (list str)
+  (list "cudaMalloc" "cudaMallocAsync" "cudaMallocManaged" "cudaHostAlloc" "cudaMallocHost" "cuMemAlloc_v2" "cuMemCreate" "cuMemMap"))
+
+(def- thunks () -> (list th/Thunk)
+  (append (th/hooks "vlm_hook" (hooked))
+    (list (th/jump "vlm_gate_z_arm" "vlm_s_arm" t) (th/jump "vlm_gate_z_hook_counts" "vlm_s_hook_counts" t)
+          (th/jump "vlm_gate_z_counts" "vlm_s_counts" t) (th/call "vlm_call") (th/names "vlm_name" (hooked)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv))) (out (if (null args) (error "usage: build_gate_z.aln OUT [tsan]") (car args)))
+         (tsan (and (fx= (len args) 2) (equal (cadr args) "tsan"))))
+    (sh/with-temp-dir "vlm_gate_z"
+      (lambda ((dir str)) -> i64
+        (th/build! (sh/getenv-or "ALIEN" "build/alien") (sh/getenv-or "CC" "cc") (th/target) dir out
+          (list (th/leaves (list "bench/ml/vlm/gate_z_preload.als")
+                  (list (if tsan "--tsan-atomics" "--verify-ir") "--allow-static-mut" "--allow-extern-leaf"
+                        "dlsym:2,vlm_call:7,vlm_name:1")))
+          (thunks)
+          (if (s/ends-with out ".o") (list "-r" "-nostdlib") (cons (cat "-Wl,-soname," (sh/basename out)) (th/shared))))
+        0))))

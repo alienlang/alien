@@ -326,8 +326,8 @@
 (def- build-interposer ((alien str) (cc str) (dir str)) -> str (!io !exec)
   (let ((so (sh/path-join dir "libad_malloc_interpose.so"))
         (kernel (audit-kernel! alien dir "interpose")))
-    (cb/step! "link interpose so"
-      (list cc "-O2" "-shared" "-fPIC" "ext/ml/diffusion/ad_malloc_interpose.c" kernel "-ldl" "-o" so))
+    (cb/step! "build interpose so"
+      (list "env" (cat "ALIEN=" alien) (cat "CC=" cc) "build/alien-run" "--lib-dir" "lib" "ext/ml/diffusion/build_interpose.aln" so))
     (let ((syms (cb/step! "nm" (list "nm" "-D" "--defined-only" so))))
       (check! (cat "interposer exports zero ad_ia_* leaf symbols: " syms)
               (and (not (has? syms "ad_ia_")) (has? syms "ad_host_alloc_guard_hits"))))
