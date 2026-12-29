@@ -3,7 +3,7 @@
 ;;; start needs. A page that finds these files only by running the module before them cannot pass.
 
 (module page_start_mods.browser_start
-  (export find-browser check-start check-one-layout)
+  (export find-browser check-start check-one-layout check-waiting)
   (import sh :as sh)
   (import str :as s)
   (import sjson :as j)
@@ -48,7 +48,7 @@
       (b/s-defer "ran")
       (b/s-call0 (list "cp" "execFile")
         (list browser
-              (b/jlist (list "--headless" "--disable-gpu" "--no-sandbox" "--window-size=500,900" (cat "--user-data-dir=" prof) "--virtual-time-budget=10000"
+              (b/jlist (list "--headless" "--disable-gpu" "--no-sandbox" "--window-size=500,900" (cat "--user-data-dir=" prof) "--virtual-time-budget=15000"
                              "--dump-dom" (b/jcat (list (b/rp (list "srv" "baseUrl")) "/"))))
               (b/jmap (list (cons "timeout" 60000) (cons "maxBuffer" 67108864)))
               (b/jfn (list "e" "o") (list (b/s-resolve "ran" (b/jlist (list (b/sstr (b/r "e")) (b/r "o"))))) (b/jundef))))
@@ -73,8 +73,8 @@
           (print (cat "[PASS] " label ": all " (str (len files)) " files of the start are requested at once and used"))
           t))))
 
-  ;; Runs before the page's modules. Notes on the root element the width in the first event of every turn that starts with a
-  ;; viewport (kind 1, width at 24 of the record after the header).
+  ;; Runs before the page's modules. Notes on the root element whether the device shell was there when the core came, and the
+  ;; width in the first event of every turn that starts with a viewport (kind 1, width at 24 of the record after the header).
   ;; A shell that moves to its width is a word between them: the app would be laid out for a width on the way.
   ;; A phone lays the page out when a script reads innerWidth; here the probe sees to that.
   (def- probe-js () -> str
@@ -82,21 +82,77 @@
          "const w=innerWidth;Object.defineProperty(window,'innerWidth',{get:()=>document.body.offsetWidth&&w});"
          "addEventListener('transitionrun',e=>{if(e.propertyName==='width')D.sizes+='moves ';});"
          "WebAssembly.instantiate=async(b,i)=>{const r=await I(b,i),x=r.instance.exports;if(!x.am_wasm_step)return r;"
-         "D.wide=innerWidth*16+' ';"
+         "D.shell=!!document.getElementById('ap-stage');D.wide=innerWidth*16+' ';"
          "return{instance:{exports:{...x,am_wasm_step:(n)=>{const v=new DataView(x.memory.buffer,x.am_wasm_buf_ptr(1),n);"
          "if(v.getUint8(20)===1)D.sizes+=v.getUint32(44,true)+' ';return x.am_wasm_step(n);}}}};};"))
 
-  ;; AlienPic in dir lays the app out once at its start, for the full width of a phone.
-  (def check-one-layout ((node str) (root str) (browser str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  ;; A reply of the server, and those for files that are not there.
+  (def- reply ((status i64) (ct str) (body str)) -> any (b/jmap (list (cons "status" status) (cons "ct" ct) (cons "body" body))))
+  (def- lost-routes ((paths (list str))) -> (list any)
+    (if (null paths) nil (cons (cons (car paths) (reply 404 "text/plain" "")) (lost-routes (cdr paths)))))
+
+  ;; Start AlienPic in dir with the script js before its own modules, and without the files called lost. Returns the document.
+  (def- probed-dom ((node str) (root str) (browser str) (dir str) (js str) (lost (list str)) (label str)) -> str (!io !fs !fs-ro !exec !try)
     (sh/with-temp-dir "page-start"
-      (lambda ((prof str)) -> bool
+      (lambda ((prof str)) -> str
         (let* ((html (s/replace-all (read-file (sh/path-join dir "index.html")) "<title>" "<script src=\"/probe.js\"></script><title>"))
-               (route (lambda ((ct str) (body str)) -> any (b/jmap (list (cons "ct" ct) (cons "body" body)))))
-               (routes (b/jmap (list (cons "/" (funcall route "text/html" html)) (cons "/probe.js" (funcall route "text/javascript" (probe-js))))))
-               (r (b/run-steps (list node) root (append (server-steps dir routes "" nil) (visit-steps browser prof)) "one layout"))
-               (dom (j/jget-str r "dom" "")) (wide (h/extract-between dom "data-wide=\"" "\"")))
-          (h/chk-eq-s (j/jget-str r "err" "") "null" "one layout: browser")
-          (h/chk (fx> (len wide) 0) "one layout: the core did not start")
-          (h/chk-eq-s (h/extract-between dom "data-sizes=\"" "\"") wide "one layout: widths of the viewport turns")
-          (print "[PASS] AlienPic page start: the app is laid out once")
-          t)))))
+               (routes (b/jmap (cons (cons "/" (reply 200 "text/html" html)) (cons (cons "/probe.js" (reply 200 "text/javascript" js)) (lost-routes lost)))))
+               (r (b/run-steps (list node) root (append (server-steps dir routes "" nil) (visit-steps browser prof)) label)))
+          (h/chk-eq-s (j/jget-str r "err" "") "null" (cat label ": browser"))
+          (j/jget-str r "dom" "")))))
+
+  ;; The value that a probe noted under name.
+  (def- noted ((dom str) (name str)) -> str (h/extract-between dom (cat "data-" name "=\"") "\""))
+
+  ;; AlienPic in dir shows its device shell before the core is there, and lays the app out once, for the full width of a phone.
+  (def check-one-layout ((node str) (root str) (browser str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((dom (probed-dom node root browser dir (probe-js) nil "one layout")) (wide (noted dom "wide")))
+      (h/chk (fx> (len wide) 0) "one layout: the core did not start")
+      (h/chk-eq-s (noted dom "sizes") wide "one layout: widths of the viewport turns")
+      (h/chk-eq-s (noted dom "shell") "true" "one layout: device shell before the core")
+      (print "[PASS] AlienPic page start: the shell comes before the core, and the app is laid out once")
+      t))
+
+  ;; Holds the core back for hold ms. Notes after 0.5, 2, 11 and 14 s what a user sees: the role and the text of the message, a
+  ;; link to the page itself in brackets, and whether the mode buttons can be used. early runs after 0.2 s.
+  ;; The clock of the page runs ahead of the real one, and only the main thread holds it: so the core is compiled there, and the
+  ;; animations are set to the time of each note.
+  (def- waiting-js ((hold i64) (early str)) -> str
+    (cat "const D=document.documentElement.dataset,$=(s)=>document.querySelector(s);"
+         "const held=new Promise(r=>setTimeout(r," (str hold) "));"
+         "WebAssembly.instantiate=async(b,i)=>{await held;return{instance:new WebAssembly.Instance(new WebAssembly.Module(b),i)};};"
+         "const seen=(e)=>!!e&&getComputedStyle(e).visibility==='visible',text=(e)=>e.href===location.href?'['+e.textContent+']':e.textContent;"
+         "const look=()=>{const p=$('#ap-w');return[p?p.getAttribute('role')+':':'started',...[...p?.children||[]].filter(seen).map(text),"
+         "$('.ap-bar')?.inert===false?'with buttons':'no buttons'].join(' ');};"
+         "for(const t of[500,2000,11000,14000])setTimeout(()=>{for(const a of document.getAnimations())a.currentTime=t;D['at'+t]=look();D.mode=$('#ap-stage')?.dataset.amPlatform;},t);"
+         "setTimeout(()=>{" early "},200);"))
+
+  ;; Without the file called file of the release folder gen, the page shows want after ms milliseconds.
+  (def- check-lost ((node str) (root str) (browser str) (dir str) (gen str) (file str) (ms str) (want str)) -> bool (!io !fs !fs-ro !exec !try)
+    (h/chk-eq-s (noted (probed-dom node root browser dir (waiting-js 0 "") (list (cat gen file)) file) (cat "at" ms)) want (cat "missing " file)))
+
+  ;; The page starts in the mode want when the script early runs on a phone before the core is there.
+  (def- check-mode ((node str) (root str) (browser str) (dir str) (early str) (want str) (label str)) -> bool (!io !fs !fs-ro !exec !try)
+    (h/chk-eq-s (noted (probed-dom node root browser dir (waiting-js 1000 early) nil label) "mode") want (cat "mode, " label)))
+
+  ;; What the page shows while it waits for the core and when a file of the start is missing (gen is the folder of the
+  ;; release), and which mode it starts in when the size changes before the core is there.
+  (def check-waiting ((node str) (root str) (browser str) (dir str) (gen str)) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((slow (probed-dom node root browser dir (waiting-js 12000 "") nil "slow core"))
+           (stopped "alert: This app stopped. [Reload to retry.] no buttons")
+           (wide "Object.defineProperty(window,'innerWidth',{value:800});dispatchEvent(new Event('resize'));"))
+      (h/chk-eq-s (noted slow "at500") "status: no buttons" "slow core, 0.5 s")
+      (h/chk-eq-s (noted slow "at2000") "status: Waiting for AlienPic. no buttons" "slow core, 2 s")
+      (h/chk-eq-s (noted slow "at11000") "status: Waiting for AlienPic. [Reload to retry.] no buttons" "slow core, 11 s")
+      (h/chk-eq-s (noted slow "at14000") "started with buttons" "slow core, 14 s")
+      (print "[PASS] AlienPic page start: a slow load says so after a moment, and the mode buttons come with the app")
+      (check-lost node root browser dir gen "alien_touch_core.wasm" "500" stopped)
+      (check-lost node root browser dir gen "alienpic.aot.wasm" "500" stopped)
+      (check-lost node root browser dir gen "alienpic_web.mjs" "11000" "status: Waiting for AlienPic. [Reload to retry.] no buttons")
+      (print "[PASS] AlienPic page start: a missing core, app or entry module leaves a sentence and a link to try again")
+      (check-mode node root browser dir "" "full" "no change")
+      (check-mode node root browser dir wide "ios" "rotation during the start")
+      (check-mode node root browser dir (cat "$('[data-os=android]').click();" wide) "android" "choice of the user, then a rotation")
+      (print "[PASS] AlienPic page start: a rotation chooses the mode again, but not over a choice of the user")
+      t))
+)

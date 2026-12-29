@@ -106,16 +106,12 @@ export async function attachAlienPicDb(opts = {}) {
   saveWal();
 
   const findDbNode = () => {
-    const nodes = host.rec?.committed?.nodes;
-    for (const [id, r] of (nodes && host.rec.els) || []) {
-      const node = nodes.get(id);
-      if (node?.s?.[108] === "alienpic.db_bridge") return { id, el: r.el, node };
-    }
+    for (const [id, node] of host.rec?.committed.nodes || [])
+      if (node.s?.[108] === "alienpic.db_bridge") return { id, el: host.rec.els.get(id)?.el, node };
   };
 
   const updateEl = () => {
-    const el = findDbNode()?.el;
-    if (!el) return;
+    const el = findDbNode()?.el; if (!el) return;
     Object.assign(el.style, { padding: "0 12px", display: "flex", alignItems: "center", fontSize: "11px",
       fontWeight: "600", color: "#2dd4bf" });
     el.textContent = cur.label;

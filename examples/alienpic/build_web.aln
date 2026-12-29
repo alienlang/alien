@@ -69,18 +69,19 @@
          "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">"
          "<meta name=\"theme-color\" content=\"#0b1120\">"
          "<meta name=\"alien-gen\" content=\"" gen "\">"
-         "<meta name=\"alienpic-core-wasm\" content=\"" base "alien_touch_core.wasm\">"
-         "<meta name=\"alienpic-app-wasm\" content=\"" base "alienpic.aot.wasm\">"
          "<meta name=\"alienpic-assets\" content=\"./media/" mgen "/\">"
          "<title>AlienPic</title>"
          ;; Ask for all files of the start together: else the glue is read first, then its import, and then both Wasm modules.
+         ;; The glue takes the addresses of the core and of the app from these two links, in this order.
          "<link rel=\"modulepreload\" href=\"" base "alien_touch_web.mjs\">"
          "<link rel=\"preload\" as=\"fetch\" crossorigin href=\"" base "alien_touch_core.wasm\">"
          "<link rel=\"preload\" as=\"fetch\" crossorigin href=\"" base "alienpic.aot.wasm\">"
          "<link rel=\"manifest\" href=\"./manifest.webmanifest\">"
          "<link rel=\"stylesheet\" href=\"" base "styles.css\">"
          "<script type=\"module\" src=\"" base "alienpic_web.mjs\"></script>"
-         "</head><body><div id=\"app\"></div>"
+         ;; styles.css shows the text after 1 s and the link after 10 s, also when no script runs. The first tree of the app
+         ;; replaces both, and the glue makes them an alert when the load failed.
+         "</head><body><div id=\"app\"><p id=\"ap-w\" role=\"status\"><span>Waiting for AlienPic.</span> <a href=\"\">Reload to retry.</a></p></div>"
          "<noscript>AlienPic needs JavaScript and WebAssembly.</noscript>"
          "</body></html>\n")))
 
@@ -128,7 +129,8 @@
 
 ;; Strip unreachable dev-client branch from static production alienpic_web.mjs (build_web never ships am_web_dev_client.mjs).
 (def- strip-dev-branch ((src str)) -> str
-  (let* ((needle "if (d.getElementById(\"aw-dev-cfg\")) Q(location.search).get(\"dev\") === \"1\" && (await import(\"./am_web_dev_client.mjs\")).connectDevClient({ host: h, win: w });\nelse if (navigator.serviceWorker) {")
+  (let* ((needle (cat "if (d.getElementById(\"aw-dev-cfg\")) /[?&]dev=1(&|$)/.test(location.search) && "
+                      "(await import(\"./am_web_dev_client.mjs\")).connectDevClient({ host: h, win: w });\nelse if (navigator.serviceWorker) {"))
          (pos (s/index-of src needle)))
     (if (< pos 0) src
       (cat (sub src 0 pos) "if (navigator.serviceWorker) {"
