@@ -86,6 +86,8 @@
                   (gate "NFC of 1.15 MiB mixed NFD text (recomposition)" d 0 90000000)
                   (gate "NFD of 1 MiB mixed text" m 1 30000000)
                   (gate "NFKC of 1 MiB mixed text" m 2 20000000)
+                  (gate "NFKC of 1.15 MiB mixed NFD text (recomposition)" d 2 90000000)
+                  (gate "NFKD of 1 MiB mixed text" m 3 90000000)
                   (gate "nfc? of 1 MiB mixed text" m 7 10000000)
                   (gate "case-fold of 1 MiB mixed text" m 4 15000000)
                   (gate "to-lower of 1 MiB mixed text" m 5 15000000)
@@ -155,6 +157,11 @@
          (ligatures (rep (u (list 65018)) 3000000)))
     (and (timed "NFC of a + 2M alternating marks (canonical reordering)"
                 (lambda () -> bool (match (uc/nfc marks) ((res/Ok s) (equal s sorted)) (_ nil))) 2000000000)
+         (timed "NFKC of a + 2M alternating marks and NFKD of the sorted run and one disordered mark"
+                (lambda () -> bool
+                  (and (match (uc/nfkc marks) ((res/Ok s) (equal s sorted)) (_ nil))
+                       (ok-len? (uc/nfkd (cat sorted (u (list 790)))) (fx+ (len sorted) 3) (u (list 97 790)))))
+                4000000000)
          (timed "NFD of 4M U+0344 (one 8M-mark segment)"
                 (lambda () -> bool (ok-len? (uc/nfd nonstarters) 16000000 (u (list 776 769)))) 5000000000)
          (timed "grapheme-count of a 1M-emoji ZWJ chain (one cluster)"
@@ -209,6 +216,28 @@
   (let ((s (cat (rep "a" 67108860) (u (list 44033)) (bytes-byte 255))))
     (equal (uc/nfkd s) (res/Err "unicode: invalid UTF-8 at byte 67108863"))))
 
+;; FDFA expands from 3 to 33 bytes. Exercise the direct-write room margin on either side of the byte cap,
+;; including an already-copied prefix and a malformed byte that must win over a pending expansion error. The wide cases
+;; expand first and then reach or pass the cap by the one byte of a full-width letter; passing it wins over a later bad byte.
+(def- compat-room-ok? () -> bool
+  (let* ((prefix (rep "a" 67108784)) (fdfa (u (list 65018))) (ff (bytes-byte 255))
+         (exact (cat prefix (rep "a" 47) fdfa))
+         (overflow (cat exact "a"))
+         (invalid (cat prefix (rep "a" 76) fdfa ff))
+         (copied (cat (u (list 64257)) prefix (rep "a" 45) fdfa))
+         (inside (cat prefix (rep "a" 60) fdfa "z"))
+         (wide (cat fdfa prefix (rep "a" 46) (u (list 65313)))))
+    (and (ok-len? (uc/nfkd exact) 67108864 "a") (ok-len? (uc/nfkc exact) 67108864 "a")
+         (limit-err? (uc/nfkd overflow)) (limit-err? (uc/nfkc overflow))
+         (ok-len? (uc/nfkc copied) 67108864 "fi")
+         (limit-err? (uc/nfkd inside)) (limit-err? (uc/nfkc inside))
+         (match (uc/nfkc wide) ((res/Ok s) (and (fx= (len s) 67108864) (fx= (byte s 67108863) 65))) (_ nil))
+         (match (uc/nfkd wide) ((res/Ok s) (and (fx= (len s) 67108864) (fx= (byte s 67108863) 65))) (_ nil))
+         (limit-err? (uc/nfkc (cat wide (u (list 65314))))) (limit-err? (uc/nfkd (cat wide (u (list 65314)))))
+         (limit-err? (uc/nfkc (cat wide (u (list 65314)) " z" ff))) (limit-err? (uc/nfkd (cat wide (u (list 65314)) " z" ff)))
+         (equal (uc/nfkd invalid) (res/Err "unicode: invalid UTF-8 at byte 67108863"))
+         (equal (uc/nfkc invalid) (res/Err "unicode: invalid UTF-8 at byte 67108863")))))
+
 ;; Runs the throughput and hostile-input gates.
 (def main () -> str !io
   (let* ((m (mixed))
@@ -216,4 +245,4 @@
          (a (rep "The quick brown fox jumps over the lazy dog. " 23302))
          (fast (throughput? m d a))
          (safe (hostile?)))
-    (if (and fast safe (nfkd-limit-error-order?)) "UNICODE_SCALE_OK" "FAIL unicode scale or hostile-input gate")))
+    (if (and fast safe (nfkd-limit-error-order?) (compat-room-ok?)) "UNICODE_SCALE_OK" "FAIL unicode scale or hostile-input gate")))
