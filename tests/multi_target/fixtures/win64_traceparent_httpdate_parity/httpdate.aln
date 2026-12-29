@@ -1,0 +1,201 @@
+;;; http_date_checked vectors: RFC 9110 dates, calendar helpers, pivots and emitters.
+(import http_date_checked :as h)
+(import w :as w)
+
+;; Constants and calendar helpers.
+(def- consts () -> str
+  (cat
+    (w/check "consts" (cat (str (h/FLAG-NONE)) "," (str (h/FLAG-ALLOW-OWS)) "," (str (h/FLAG-ALLOW-OBS-DATE)) "," (str (h/FLAG-SKIP-WEEKDAY-CHECK)) "," (str (h/FLAG-ALLOW-LEAP-SECOND)) "," (str (h/KIND-IMF)) "," (str (h/KIND-RFC850)) "," (str (h/KIND-ASCTIME)) "," (str (h/IMF-FIXDATE-LEN)) "," (str (h/MAX-DATE-LEN)) "," (str (h/MAX-UNIX-SEC)) "," (str (h/DEFAULT-PIVOT-YEAR)))
+      "0,1,2,4,8,1,2,3,29,33,253402300799,1970")
+    (w/check "leap-2000" (if (h/http-date-leap-year? 2000) "t" "nil") "t")
+    (w/check "leap-1900" (if (h/http-date-leap-year? 1900) "t" "nil") "nil")
+    (w/check "leap-2024" (if (h/http-date-leap-year? 2024) "t" "nil") "t")
+    (w/check "leap-2023" (if (h/http-date-leap-year? 2023) "t" "nil") "nil")
+    (w/check "leap-0" (if (h/http-date-leap-year? 0) "t" "nil") "nil")
+    (w/check "leap-10000" (if (h/http-date-leap-year? 10000) "t" "nil") "nil")))
+
+;; Days in month.
+(def- days () -> str
+  (cat
+    (w/check "dim-feb-leap" (str (h/http-date-days-in-month 2000 2)) "29")
+    (w/check "dim-feb-plain" (str (h/http-date-days-in-month 1900 2)) "28")
+    (w/check "dim-apr" (str (h/http-date-days-in-month 2024 4)) "30")
+    (w/check "dim-jan" (str (h/http-date-days-in-month 2023 1)) "31")
+    (w/check "dim-bad-month" (str (h/http-date-days-in-month 2024 13)) "-1")
+    (w/check "dim-bad-year" (str (h/http-date-days-in-month 0 1)) "-1")))
+
+;; Direct status forms.
+(def- direct ((b u8-vec) (st i64) (en i64) (fl i64) (ml i64)) -> str
+  (cat (str (h/http-date-validate b st en fl ml))
+       "|" (if (h/http-date-valid? b st en fl ml) "t" "nil")))
+
+;; All three formats, OWS, leap second, skipped weekday, two pivots.
+;; Pivot 2000 with year 70 gives 2070 while the default 1970 window gives
+;; 1970, so the pivot row proves the window matters.
+(def- ok () -> str
+  (let* ((a (w/octets "Sun, 06 Nov 1994 08:49:37 GMT"))
+         (b (w/octets "Sunday, 06-Nov-94 08:49:37 GMT"))
+         (c (w/octets "Sun Nov  6 08:49:37 1994"))
+         (d (w/octets "\t Sun, 06 Nov 1994 08:49:37 GMT "))
+         (e (w/octets "Sun, 06 Nov 1994 23:59:60 GMT"))
+         (f (w/octets "Mon, 06 Nov 1994 08:49:37 GMT"))
+         (g (w/octets "Thursday, 06-Nov-70 08:49:37 GMT"))
+         (h2 (w/octets "Saturday, 06-Nov-94 08:49:37 GMT")))
+    (cat
+      (w/check "hd-a-meta" (w/fields (h/http-date-validate-into a 0 29 0 33 (h/http-date-meta-new)) 12)
+        "[0,-1,1,784111777,1994,11,6,8,49,37,0,0]")
+      (w/check "hd-a-direct" (direct a 0 29 0 33) "0|t")
+      (w/check "hd-b-meta" (w/fields (h/http-date-validate-into b 0 30 2 33 (h/http-date-meta-new)) 12)
+        "[0,-1,2,784111777,1994,11,6,8,49,37,0,2]")
+      (w/check "hd-c-meta" (w/fields (h/http-date-validate-into c 0 24 2 33 (h/http-date-meta-new)) 12)
+        "[0,-1,3,784111777,1994,11,6,8,49,37,0,2]")
+      (w/check "hd-d-meta" (w/fields (h/http-date-validate-into d 0 32 1 33 (h/http-date-meta-new)) 12)
+        "[0,-1,1,784111777,1994,11,6,8,49,37,0,1]")
+      (w/check "hd-e-meta" (w/fields (h/http-date-validate-into e 0 29 8 33 (h/http-date-meta-new)) 12)
+        "[0,-1,1,784166400,1994,11,6,23,59,60,0,8]")
+      (w/check "hd-f-meta" (w/fields (h/http-date-validate-into f 0 29 4 33 (h/http-date-meta-new)) 12)
+        "[0,-1,1,784111777,1994,11,6,8,49,37,0,4]")
+      (w/check "hd-g-meta" (w/fields (h/http-date-validate-with-pivot-into g 0 32 2 33 2000 (h/http-date-meta-new)) 12)
+        "[0,-1,2,3182489377,2070,11,6,8,49,37,4,2]")
+      (w/check "hd-h-meta" (w/fields (h/http-date-validate-with-pivot-into h2 0 32 2 33 2025 (h/http-date-meta-new)) 12)
+        "[0,-1,2,3939871777,2094,11,6,8,49,37,6,2]")
+      (w/check "hd-1970-meta" (w/fields (h/http-date-validate-into (w/octets "Thu, 01 Jan 1970 00:00:00 GMT") 0 29 0 33 (h/http-date-meta-new)) 12)
+        "[0,-1,1,0,1970,1,1,0,0,0,4,0]")
+      (w/check "hd-9999-meta" (w/fields (h/http-date-validate-into (w/octets "Fri, 31 Dec 9999 23:59:59 GMT") 0 29 0 33 (h/http-date-meta-new)) 12)
+        "[0,-1,1,253402300799,9999,12,31,23,59,59,5,0]"))))
+
+;; Refusals: each breaks exactly one rule.
+(def- ref () -> str
+  (let* ((wd (w/octets "Mon, 06 Nov 1994 08:49:37 GMT"))
+         (bwd (w/octets "Xyz, 06 Nov 1994 08:49:37 GMT"))
+         (bm (w/octets "Sun, 06 Xxx 1994 08:49:37 GMT"))
+         (bd (w/octets "Sun, 32 Nov 1994 08:49:37 GMT"))
+         (feb (w/octets "Wed, 29 Feb 2023 08:49:37 GMT"))
+         (bh (w/octets "Sun, 06 Nov 1994 24:49:37 GMT"))
+         (bm2 (w/octets "Sun, 06 Nov 1994 08:60:37 GMT"))
+         (bs (w/octets "Sun, 06 Nov 1994 08:49:61 GMT"))
+         (gmt (w/octets "Sun, 06 Nov 1994 08:49:37 XYZ"))
+         (sep (w/octets "Sun; 06 Nov 1994 08:49:37 GMT"))
+         (obs (w/octets "Sunday, 06-Nov-94 08:49:37 GMT"))
+         (ows (w/octets " Sun, 06 Nov 1994 08:49:37 GMT"))
+         (cut (w/octets "Sun, 06 Nov 1994 08:49:37 GM"))
+         (extra (w/octets "Sun, 06 Nov 1994 08:49:37 GMTX"))
+         (leap0 (w/octets "Sun, 06 Nov 1994 23:59:60 GMT"))
+         (leap1 (w/octets "Sun, 06 Nov 1994 12:00:60 GMT"))
+         (y69 (w/octets "Thu, 06 Nov 1969 08:49:37 GMT"))
+         (a06 (w/octets "Sun Nov 06 08:49:37 1994")))
+    (cat
+      (w/check "hd-ref-weekday" (w/fields (h/http-date-validate-into wd 0 29 0 33 (h/http-date-meta-new)) 12) "[-12,0,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-badwd" (w/fields (h/http-date-validate-into bwd 0 29 0 33 (h/http-date-meta-new)) 12) "[-7,0,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-month" (w/fields (h/http-date-validate-into bm 0 29 0 33 (h/http-date-meta-new)) 12) "[-9,8,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-day" (w/fields (h/http-date-validate-into bd 0 29 0 33 (h/http-date-meta-new)) 12) "[-9,5,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-feb29" (w/fields (h/http-date-validate-into feb 0 29 0 33 (h/http-date-meta-new)) 12) "[-9,5,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-hour" (w/fields (h/http-date-validate-into bh 0 29 0 33 (h/http-date-meta-new)) 12) "[-10,17,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-min" (w/fields (h/http-date-validate-into bm2 0 29 0 33 (h/http-date-meta-new)) 12) "[-10,20,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-sec" (w/fields (h/http-date-validate-into bs 0 29 0 33 (h/http-date-meta-new)) 12) "[-10,23,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-gmt" (w/fields (h/http-date-validate-into gmt 0 29 0 33 (h/http-date-meta-new)) 12) "[-11,26,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-sep" (w/fields (h/http-date-validate-into sep 0 29 0 33 (h/http-date-meta-new)) 12) "[-8,3,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-obs" (w/fields (h/http-date-validate-into obs 0 30 0 33 (h/http-date-meta-new)) 12) "[-5,3,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-ows" (w/fields (h/http-date-validate-into ows 0 30 0 33 (h/http-date-meta-new)) 12) "[-4,0,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-cut" (w/fields (h/http-date-validate-into cut 0 28 0 33 (h/http-date-meta-new)) 12) "[-6,28,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-extra" (w/fields (h/http-date-validate-into extra 0 30 0 33 (h/http-date-meta-new)) 12) "[-13,29,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-leap0" (w/fields (h/http-date-validate-into leap0 0 29 0 33 (h/http-date-meta-new)) 12) "[-14,23,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-leap1" (w/fields (h/http-date-validate-into leap1 0 29 8 33 (h/http-date-meta-new)) 12) "[-14,23,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-y69" (w/fields (h/http-date-validate-into y69 0 29 0 33 (h/http-date-meta-new)) 12) "[-9,12,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-a06" (w/fields (h/http-date-validate-into a06 0 24 2 33 (h/http-date-meta-new)) 12) "[-9,8,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]"))))
+
+;; Limits: each isolates one limit argument.
+(def- limits () -> str
+  (let* ((a (w/octets "Sun, 06 Nov 1994 08:49:37 GMT")))
+    (cat
+      (w/check "hd-ref-maxlen" (w/fields (h/http-date-validate-into a 0 29 0 10 (h/http-date-meta-new)) 12) "[-2,10,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-empty" (w/fields (h/http-date-validate-into a 10 10 0 33 (h/http-date-meta-new)) 12) "[-3,10,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-flags" (w/fields (h/http-date-validate-into a 0 29 16 33 (h/http-date-meta-new)) 12) "[-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-pivot-lo" (w/fields (h/http-date-validate-with-pivot-into a 0 29 0 33 1969 (h/http-date-meta-new)) 12) "[-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+      (w/check "hd-ref-pivot-hi" (w/fields (h/http-date-validate-with-pivot-into a 0 29 0 33 9901 (h/http-date-meta-new)) 12) "[-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]"))))
+
+;; Untouched-destination check for a refused Unix emit: the whole buffer stays put.
+(def- kept-seg ((bad !u8-vec)) -> !u8-vec (h/http-date-emit-imf-from-unix-into bad 5 (fx- 0 1)))
+
+;; Emitters: full bytes, digests, checks. Each successful emit keeps every
+;; sentinel byte in front of and behind its span; each refused emit leaves
+;; its whole destination untouched.
+(def- emit () -> str
+  (let* ((r850 (w/octets "Sunday, 06-Nov-94 08:49:37 GMT"))
+         (asc (w/octets "Sun Nov  6 08:49:37 1994"))
+         (leap (w/octets "Sun, 06 Nov 1994 23:59:60 GMT"))
+         (skip (w/octets "Mon, 06 Nov 1994 08:49:37 GMT"))
+         ((d0 !u8-vec) (u8-vec-make 40 171))
+         ((o0 !u8-vec) (h/http-date-emit-imf-from-unix-into d0 5 0))
+         ((d1 !u8-vec) (u8-vec-make 40 171))
+         ((o1 !u8-vec) (h/http-date-emit-imf-from-unix-into d1 6 253402300799))
+         ((d2 !u8-vec) (u8-vec-make 40 171))
+         ((o2 !u8-vec) (h/http-date-emit-imf-from-unix-into d2 7 784111777))
+         ((dc !u8-vec) (u8-vec-make 40 171))
+         ((oc !u8-vec) (h/http-date-emit-canonical-into dc 4 r850 0 30 2 33))
+         ((dl !u8-vec) (u8-vec-make 40 171))
+         ((ol !u8-vec) (h/http-date-emit-canonical-into dl 3 leap 0 29 8 33))
+         ((bad !u8-vec) (u8-vec-make 40 171))
+         ((kept !u8-vec) (kept-seg bad))
+         ((dbad2 !u8-vec) (u8-vec-make 40 171))
+         ((kept2 !u8-vec) (h/http-date-emit-canonical-into dbad2 4 skip 0 29 0 33))
+         ((dshort !u8-vec) (u8-vec-make 33 171))
+         ((oshort !u8-vec) (h/http-date-emit-imf-from-unix-into dshort 5 0))
+         ((dshort2 !u8-vec) (u8-vec-make 33 171))
+         ((oshort2 !u8-vec) (h/http-date-emit-canonical-into dshort2 5 r850 0 30 2 33)))
+    (cat
+      (w/check "hd-imf-o0" (cat (str (u8-vec-len o0)) ":" (w/hexspan o0 5 29) ":" (w/fnv o0 5 29))
+        "40:5468752c203031204a616e20313937302030303a30303a303020474d54:fc0a3fa1")
+      (w/check "hd-imf-o0-sentinel" (cat (str (u8-vec-len o0)) ":" (w/hexspan o0 0 5) ":" (w/hexspan o0 34 6))
+        "40:ababababab:abababababab")
+      (w/check "hd-imf-o1" (cat (str (u8-vec-len o1)) ":" (w/hexspan o1 6 29) ":" (w/fnv o1 6 29))
+        "40:4672692c2033312044656320393939392032333a35393a353920474d54:8e9682bf")
+      (w/check "hd-imf-o1-sentinel" (cat (str (u8-vec-len o1)) ":" (w/hexspan o1 0 6) ":" (w/hexspan o1 35 5))
+        "40:abababababab:ababababab")
+      (w/check "hd-imf-o2" (cat (str (u8-vec-len o2)) ":" (w/hexspan o2 7 29) ":" (w/fnv o2 7 29))
+        "40:53756e2c203036204e6f7620313939342030383a34393a333720474d54:d7376d04")
+      (w/check "hd-imf-o2-sentinel" (cat (str (u8-vec-len o2)) ":" (w/hexspan o2 0 7) ":" (w/hexspan o2 36 4))
+        "40:ababababababab:abababab")
+      (w/check "hd-imf-checks" (cat (str (h/http-date-emit-imf-check 0 40 5)) "," (str (h/http-date-emit-imf-check 784111777 40 11)) "," (str (h/http-date-emit-imf-check (fx- 0 1) 40 5)) "," (str (h/http-date-emit-imf-check 253402300800 40 5)) "," (str (h/http-date-emit-imf-check 0 33 5))) "29,29,-1,-1,-1")
+      (w/check "hd-short-checks" (cat (str (h/http-date-emit-imf-check 0 33 5)) "," (str (h/http-date-emit-imf-check 784111777 33 5)) "," (str (h/http-date-emit-canonical-check r850 0 30 2 33 33 5))) "-1,-1,-1")
+      (w/check "hd-imf-short-untouched" (cat (str (u8-vec-len oshort)) ":" (w/hexspan oshort 0 33))
+        "33:ababababababababababababababababababababababababababababababababab")
+      (w/check "hd-canon-short-untouched" (cat (str (u8-vec-len oshort2)) ":" (w/hexspan oshort2 0 33))
+        "33:ababababababababababababababababababababababababababababababababab")
+      (w/check "hd-imf-untouched" (cat (str (u8-vec-len kept)) ":" (w/hexspan kept 0 40))
+        "40:abababababababababababababababababababababababababababababababababababababababab")
+      (w/check "hd-canon-r850" (cat (str (u8-vec-len oc)) ":" (w/hexspan oc 4 29) ":" (w/fnv oc 4 29))
+        "40:53756e2c203036204e6f7620313939342030383a34393a333720474d54:d7376d04")
+      (w/check "hd-canon-r850-sentinel" (cat (str (u8-vec-len oc)) ":" (w/hexspan oc 0 4) ":" (w/hexspan oc 33 7))
+        "40:abababab:ababababababab")
+      (w/check "hd-canon-leap" (cat (str (u8-vec-len ol)) ":" (w/hexspan ol 3 29) ":" (w/fnv ol 3 29))
+        "40:4d6f6e2c203037204e6f7620313939342030303a30303a303020474d54:f4e31fd8")
+      (w/check "hd-canon-leap-sentinel" (cat (str (u8-vec-len ol)) ":" (w/hexspan ol 0 3) ":" (w/hexspan ol 32 8))
+        "40:ababab:abababababababab")
+      (w/check "hd-canon-untouched" (cat (str (u8-vec-len kept2)) ":" (w/hexspan kept2 0 40))
+        "40:abababababababababababababababababababababababababababababababababababababababab")
+      (w/check "hd-canon-checks" (cat (str (h/http-date-emit-canonical-check r850 0 30 2 33 40 4)) "," (str (h/http-date-emit-canonical-check skip 0 29 0 33 40 4)) "," (str (h/http-date-emit-canonical-check asc 0 24 0 33 40 4)) "," (str (h/http-date-emit-canonical-check r850 0 30 2 33 32 4))) "29,-12,-5,-1"))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (consts) (days) (ok) (ref) (limits) (emit) (accessors))))
+
+;; Accessors called here: rc, err-off, format-kind, unix-sec, year, month,
+;; day, hour, minute, second, weekday and flags-seen on success; rc, err-off
+;; and unix-sec on error; rc and unix-sec on short metadata; messages for -2
+;; through -14.
+(def- accessors () -> str
+  (let* ((a (w/octets "Sun, 06 Nov 1994 08:49:37 GMT"))
+         (bad (w/octets "Mon, 06 Nov 1994 08:49:37 GMT"))
+         ((m !i64-vec) (h/http-date-validate-into a 0 29 0 33 (h/http-date-meta-new)))
+         ((mbad !i64-vec) (h/http-date-validate-into bad 0 29 0 33 (h/http-date-meta-new)))
+         ((short !i64-vec) (i64-vec-make 5 -7))
+         ((mshort !i64-vec) (h/http-date-validate-into a 0 29 0 33 short)))
+    (cat
+      (w/check "acc-ok" (cat (str (h/http-date-meta-rc m)) "," (str (h/http-date-meta-err-off m)) "," (str (h/http-date-meta-format-kind m)) "," (str (h/http-date-meta-unix-sec m)) "," (str (h/http-date-meta-year m)) "," (str (h/http-date-meta-month m)) "," (str (h/http-date-meta-day m)) "," (str (h/http-date-meta-hour m)) "," (str (h/http-date-meta-minute m)) "," (str (h/http-date-meta-second m)) "," (str (h/http-date-meta-weekday m)) "," (str (h/http-date-meta-flags-seen m)))
+        "0,-1,1,784111777,1994,11,6,8,49,37,0,0")
+      (w/check "acc-bad" (cat (str (h/http-date-meta-rc mbad)) "," (str (h/http-date-meta-err-off mbad)) "," (str (h/http-date-meta-unix-sec mbad)))
+        "-12,0,-1")
+      (w/check "acc-short" (cat (str (h/http-date-meta-rc mshort)) "," (str (h/http-date-meta-unix-sec mshort)) "," (w/fields mshort 5))
+        "-1,-1,[-7,-7,-7,-7,-7]")
+      (w/check "msgs" (cat (h/http-date-err-msg (fx- 0 2)) "|" (h/http-date-err-msg (fx- 0 3)) "|" (h/http-date-err-msg (fx- 0 4)) "|" (h/http-date-err-msg (fx- 0 5)) "|" (h/http-date-err-msg (fx- 0 6)) "|" (h/http-date-err-msg (fx- 0 7)) "|" (h/http-date-err-msg (fx- 0 8)) "|" (h/http-date-err-msg (fx- 0 9)) "|" (h/http-date-err-msg (fx- 0 10)) "|" (h/http-date-err-msg (fx- 0 11)) "|" (h/http-date-err-msg (fx- 0 12)) "|" (h/http-date-err-msg (fx- 0 13)) "|" (h/http-date-err-msg (fx- 0 14)))
+        "http_date_checked: value is longer than max-len|http_date_checked: empty value|http_date_checked: whitespace around the date is not allowed|http_date_checked: obsolete RFC 850 or asctime format is not allowed|http_date_checked: date is cut short|http_date_checked: bad weekday name|http_date_checked: bad separator|http_date_checked: bad day, month or year|http_date_checked: bad hour, minute or second|http_date_checked: time zone is not GMT|http_date_checked: weekday does not match the date|http_date_checked: extra bytes after the date|http_date_checked: leap second is not allowed here"))))

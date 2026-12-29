@@ -1,0 +1,194 @@
+;;; traceparent_checked vectors: W3C traceparent and tracestate validation,
+;;; canonical emission, iterator and lookup. Validator rows print all meta
+;;; slots; emitter rows print full bytes in hex plus FNV-1 32 digests.
+(import traceparent_checked :as t)
+(import str :as s)
+(import w :as w)
+
+;; Constants and error messages.
+(def- consts () -> str
+  (cat
+    (w/check "consts" (cat (str (t/FLAG-NONE)) "," (str (t/FLAG-ALLOW-OWS)) "," (str (t/FLAG-ALLOW-FUTURE-VERSION)) "," (str (t/FLAG-ALLOW-UPPER-HEX)) "," (str (t/FLAG-ALLOW-EMPTY-ELEMENTS)) "," (str (t/TRACE-MAX-LEN)) "," (str (t/TRACE-MAX-MEMBERS)) "," (str (t/TRACEPARENT-LEN)))
+      "0,1,2,4,8,32767,32,55")
+    (w/check "err-msg-ok" (t/trace-err-msg 0) "ok")
+    (w/check "err-msg-badargs" (t/trace-err-msg -1) "bad arguments, bounds, flags, limits or short metadata")
+    (w/check "err-msg-unknown" (t/trace-err-msg -99) "unknown traceparent_checked error")))
+
+;; Project the three direct status forms of one traceparent field.
+(def- tp-direct ((b u8-vec) (st i64) (en i64) (fl i64) (ml i64)) -> str
+  (cat (str (t/traceparent-validate b st en fl ml))
+       "|" (if (t/traceparent-valid? b st en fl ml) "t" "nil")
+       "|" (str (t/traceparent-emit-canonical-check b st en fl ml 64 5))))
+
+;; Shared valid traceparent bytes for bounds refusals.
+(def- a-bytes () -> u8-vec (w/octets "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+
+;; W3C example, future version, OWS, uppercase and flags variants.
+(def- tp-ok () -> str
+  (let* ((a (w/octets "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+         (fut (w/octets "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-extendedsuffix!"))
+         (ows (w/octets " \t00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 \t"))
+         (up (w/octets "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-0A"))
+         (za (w/octets "00-11112222333344445555666677778888-1111222233334444-00"))
+         (zb (w/octets "00-aaaabbbbccccddddaaaabbbbccccdddd-bbccaadd11223344-02")))
+    (cat
+      (w/check "tp-a-meta" (w/fields (t/traceparent-validate-into a 0 55 0 55 (t/trace-meta-new)) 12)
+        "[0,-1,0,3,36,1,1,-1,-1,55,0,0]")
+      (w/check "tp-a-direct" (tp-direct a 0 55 0 55) "0|t|55")
+      (w/check "tp-future-meta" (w/fields (t/traceparent-validate-into fut 0 71 2 100 (t/trace-meta-new)) 12)
+        "[0,-1,1,3,36,3,1,-1,-1,55,2,0]")
+      (w/check "tp-ows-meta" (w/fields (t/traceparent-validate-into ows 0 59 1 100 (t/trace-meta-new)) 12)
+        "[0,-1,0,5,38,1,1,-1,-1,55,1,0]")
+      (w/check "tp-upper-meta" (w/fields (t/traceparent-validate-into up 0 55 4 55 (t/trace-meta-new)) 12)
+        "[0,-1,0,3,36,10,0,-1,-1,55,4,0]")
+      (w/check "tp-flags00-meta" (w/fields (t/traceparent-validate-into za 0 55 0 55 (t/trace-meta-new)) 12)
+        "[0,-1,0,3,36,0,0,-1,-1,55,0,0]")
+      (w/check "tp-flags02-meta" (w/fields (t/traceparent-validate-into zb 0 55 0 55 (t/trace-meta-new)) 12)
+        "[0,-1,0,3,36,2,0,-1,-1,55,0,0]"))))
+
+;; Traceparent refusals: each input breaks exactly one rule, all else valid.
+(def- tp-ref () -> str
+  (let* ((ff (w/octets "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+         (short (w/octets "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0"))
+         (extra (w/octets "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01X"))
+         (tidz (w/octets "00-00000000000000000000000000000000-00f067aa0ba902b7-01"))
+         (tidg (w/octets "00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01"))
+         (pidz (w/octets "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"))
+         (flgg (w/octets "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0g"))
+         (dash (w/octets "00/4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+         (vhex (w/octets "0g-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+         (ows (w/octets " 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+         (fut (w/octets "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+         (up (w/octets "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01")))
+    (cat
+      (w/check "tp-ref-ff" (w/fields (t/traceparent-validate-into ff 0 55 2 100 (t/trace-meta-new)) 12) "[-5,0,-1,-1,-1,-1,-1,-1,-1,-1,-1,7]")
+      (w/check "tp-ref-short" (w/fields (t/traceparent-validate-into short 0 54 0 100 (t/trace-meta-new)) 12) "[-10,54,-1,-1,-1,-1,-1,-1,-1,-1,-1,15]")
+      (w/check "tp-ref-extra" (w/fields (t/traceparent-validate-into extra 0 56 0 100 (t/trace-meta-new)) 12) "[-10,55,-1,-1,-1,-1,-1,-1,-1,-1,-1,16]")
+      (w/check "tp-ref-tidz" (w/fields (t/traceparent-validate-into tidz 0 55 0 55 (t/trace-meta-new)) 12) "[-7,3,-1,-1,-1,-1,-1,-1,-1,-1,-1,11]")
+      (w/check "tp-ref-tidg" (w/fields (t/traceparent-validate-into tidg 0 55 0 55 (t/trace-meta-new)) 12) "[-7,34,-1,-1,-1,-1,-1,-1,-1,-1,-1,10]")
+      (w/check "tp-ref-pidz" (w/fields (t/traceparent-validate-into pidz 0 55 0 55 (t/trace-meta-new)) 12) "[-8,36,-1,-1,-1,-1,-1,-1,-1,-1,-1,13]")
+      (w/check "tp-ref-flag" (w/fields (t/traceparent-validate-into flgg 0 55 0 55 (t/trace-meta-new)) 12) "[-9,54,-1,-1,-1,-1,-1,-1,-1,-1,-1,14]")
+      (w/check "tp-ref-dash" (w/fields (t/traceparent-validate-into dash 0 55 0 55 (t/trace-meta-new)) 12) "[-6,2,-1,-1,-1,-1,-1,-1,-1,-1,-1,9]")
+      (w/check "tp-ref-vhex" (w/fields (t/traceparent-validate-into vhex 0 55 0 55 (t/trace-meta-new)) 12) "[-5,1,-1,-1,-1,-1,-1,-1,-1,-1,-1,6]")
+      (w/check "tp-ref-ows" (w/fields (t/traceparent-validate-into ows 0 56 0 100 (t/trace-meta-new)) 12) "[-4,0,-1,-1,-1,-1,-1,-1,-1,-1,-1,5]")
+      (w/check "tp-ref-future" (w/fields (t/traceparent-validate-into fut 0 55 0 55 (t/trace-meta-new)) 12) "[-5,0,-1,-1,-1,-1,-1,-1,-1,-1,-1,8]")
+      (w/check "tp-ref-upper" (w/fields (t/traceparent-validate-into up 0 55 0 55 (t/trace-meta-new)) 12) "[-7,4,-1,-1,-1,-1,-1,-1,-1,-1,-1,10]")
+      (w/check "tp-ref-maxlen" (w/fields (t/traceparent-validate-into (a-bytes) 0 55 0 10 (t/trace-meta-new)) 12) "[-3,0,-1,-1,-1,-1,-1,-1,-1,-1,-1,3]")
+      (w/check "tp-ref-empty" (w/fields (t/traceparent-validate-into (a-bytes) 10 10 0 55 (t/trace-meta-new)) 12) "[-2,10,-1,-1,-1,-1,-1,-1,-1,-1,-1,2]")
+      (w/check "tp-ref-flags" (w/fields (t/traceparent-validate-into (a-bytes) 0 55 16 55 (t/trace-meta-new)) 12) "[-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,1]")
+      (w/check "tp-ref-bounds" (w/fields (t/traceparent-validate-into (a-bytes) 20 10 0 55 (t/trace-meta-new)) 12) "[-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,1]"))))
+
+;; Tracestate: all meta slots, tenants, values and OWS variants.
+(def- ts-ok () -> str
+  (let* ((a (w/octets "congo=t61rcWkgMzE,rojo=00f067aa0ba902b7"))
+         (ten (w/octets "abcd1234@efgh=xyz,plain=abc"))
+         (sp (w/octets "k= hello world"))
+         (empt (w/octets "a=1,,b=2,"))
+         (ows (w/octets " congo=t61rcWkgMzE , rojo=00f067aa0ba902b7 ")))
+    (cat
+      (w/check "ts-a-meta" (w/fields (t/tracestate-validate-into a 0 39 0 100 32 (t/trace-meta-new)) 12)
+        "[0,-1,-1,-1,-1,-1,-1,2,0,39,0,0]")
+      (w/check "ts-a-direct" (cat (str (t/tracestate-validate a 0 39 0 100 32)) "|" (if (t/tracestate-valid? a 0 39 0 100 32) "t" "nil") "|" (str (t/tracestate-canonical-size a 0 39 0 100 32)))
+        "0|t|39")
+      (w/check "ts-tenant-meta" (w/fields (t/tracestate-validate-into ten 0 27 0 100 32 (t/trace-meta-new)) 12)
+        "[0,-1,-1,-1,-1,-1,-1,2,1,27,0,0]")
+      (w/check "ts-sp-meta" (w/fields (t/tracestate-validate-into sp 0 14 0 100 32 (t/trace-meta-new)) 12)
+        "[0,-1,-1,-1,-1,-1,-1,1,0,14,0,0]")
+      (w/check "ts-empty-meta" (w/fields (t/tracestate-validate-into empt 0 9 8 100 32 (t/trace-meta-new)) 12)
+        "[0,-1,-1,-1,-1,-1,-1,2,0,7,8,0]")
+      (w/check "ts-ows-meta" (w/fields (t/tracestate-validate-into ows 0 43 1 100 32 (t/trace-meta-new)) 12)
+        "[0,-1,-1,-1,-1,-1,-1,2,0,39,1,0]"))))
+
+;; Tracestate refusals: each breaks exactly one rule.
+(def- ts-ref () -> str
+  (let* ((dup (w/octets "a=1,a=2"))
+         (e0 (w/octets "a=1,,b=2"))
+         (bk (w/octets "1abc=val"))
+         (neq (w/octets "abcd"))
+         (ev (w/octets "k="))
+         (tsp (w/octets "k=value "))
+         (eqv (w/octets "k=a=b"))
+         (two (w/octets "a=1,b=2"))
+         (empty (w/octets "")))
+    (cat
+      (w/check "ts-ref-dup" (w/fields (t/tracestate-validate-into dup 0 7 0 100 32 (t/trace-meta-new)) 12) "[-14,4,-1,-1,-1,-1,-1,-1,-1,-1,-1,28]")
+      (w/check "ts-ref-emptymem" (w/fields (t/tracestate-validate-into e0 0 8 0 100 32 (t/trace-meta-new)) 12) "[-11,4,-1,-1,-1,-1,-1,-1,-1,-1,-1,18]")
+      (w/check "ts-ref-keyfirst" (w/fields (t/tracestate-validate-into bk 0 8 0 100 32 (t/trace-meta-new)) 12) "[-12,0,-1,-1,-1,-1,-1,-1,-1,-1,-1,19]")
+      (w/check "ts-ref-noeq" (w/fields (t/tracestate-validate-into neq 0 4 0 100 32 (t/trace-meta-new)) 12) "[-12,4,-1,-1,-1,-1,-1,-1,-1,-1,-1,22]")
+      (w/check "ts-ref-emptyval" (w/fields (t/tracestate-validate-into ev 0 2 0 100 32 (t/trace-meta-new)) 12) "[-13,2,-1,-1,-1,-1,-1,-1,-1,-1,-1,24]")
+      (w/check "ts-ref-trailsp" (w/fields (t/tracestate-validate-into tsp 0 8 0 100 32 (t/trace-meta-new)) 12) "[-13,7,-1,-1,-1,-1,-1,-1,-1,-1,-1,27]")
+      (w/check "ts-ref-eqval" (w/fields (t/tracestate-validate-into eqv 0 5 0 100 32 (t/trace-meta-new)) 12) "[-13,3,-1,-1,-1,-1,-1,-1,-1,-1,-1,25]")
+      (w/check "ts-ref-toomany" (w/fields (t/tracestate-validate-into two 0 7 0 100 1 (t/trace-meta-new)) 12) "[-3,4,-1,-1,-1,-1,-1,-1,-1,-1,-1,4]")
+      (w/check "ts-ref-maxlen" (w/fields (t/tracestate-validate-into two 0 7 0 5 32 (t/trace-meta-new)) 12) "[-3,0,-1,-1,-1,-1,-1,-1,-1,-1,-1,3]")
+      (w/check "ts-ref-empty" (w/fields (t/tracestate-validate-into empty 0 0 0 100 32 (t/trace-meta-new)) 12) "[-2,0,-1,-1,-1,-1,-1,-1,-1,-1,-1,2]"))))
+
+;; Canonical emit, iterator and lookup with full bytes and digests.
+;; Each successful emit keeps every sentinel byte outside its span; each
+;; refused emit leaves its whole destination untouched.
+(def- emit () -> str
+  (let* ((a (w/octets "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+         (fut (w/octets "02-AAAABBBBCCCCDDDDaaaabbbbccccdddd-1122334455667788-03-suffix"))
+         (ts (w/octets "congo=t61rcWkgMzE,rojo=00f067aa0ba902b7"))
+         ((dst !u8-vec) (u8-vec-make 80 171))
+         ((o1 !u8-vec) (t/traceparent-emit-canonical-into a 0 55 0 55 dst 5))
+         ((dst2 !u8-vec) (u8-vec-make 80 171))
+         ((o2 !u8-vec) (t/traceparent-emit-canonical-into fut 0 62 6 100 dst2 9))
+         ((dts !u8-vec) (u8-vec-make 80 171))
+         ((o3 !u8-vec) (t/tracestate-emit-canonical-into ts 0 39 0 100 32 39 dts 7))
+         ((dsmall !u8-vec) (u8-vec-make 60 171))
+         ((osmall !u8-vec) (t/traceparent-emit-canonical-into a 0 55 0 55 dsmall 6))
+         ((dtsbad !u8-vec) (u8-vec-make 80 171))
+         ((obad !u8-vec) (t/tracestate-emit-canonical-into ts 0 39 0 100 32 38 dtsbad 7))
+         ((m1 !i64-vec) (t/tracestate-next-member-into ts 0 39 0 0 (t/tracestate-member-new)))
+         ((m2 !i64-vec) (t/tracestate-next-member-into ts 0 39 (i64-vec-ref m1 5) 0 (t/tracestate-member-new)))
+         ((m3 !i64-vec) (t/tracestate-next-member-into ts 0 39 (i64-vec-ref m2 5) 0 (t/tracestate-member-new)))
+         ((lk !i64-vec) (t/tracestate-lookup-into ts 0 39 0 (w/octets "rojo") 0 4 (t/tracestate-member-new)))
+         ((miss !i64-vec) (t/tracestate-lookup-into ts 0 39 0 (w/octets "zz") 0 2 (t/tracestate-member-new))))
+    (cat
+      (w/check "tp-emit-hex" (cat (str (u8-vec-len o1)) ":" (w/hexspan o1 5 55) ":" (w/fnv o1 5 55))
+        "80:30302d34626639326633353737623334646136613363653932396430653065343733362d303066303637616130626139303262372d3031:1406ca12")
+      (w/check "tp-emit-future-hex" (cat (str (u8-vec-len o2)) ":" (w/hexspan o2 9 55) ":" (w/fnv o2 9 55)) "80:30302d61616161626262626363636364646464616161616262626263636363646464642d313132323333343435353636373738382d3031:7340fc45")
+      (w/check "tp-emit-check-sentinel" (cat (str (u8-vec-len o1)) ":" (w/hexspan o1 0 5) ":" (w/hexspan o1 60 20))
+        "80:ababababab:abababababababababababababababababababab")
+      (w/check "tp-emit-future-sentinel" (cat (str (u8-vec-len o2)) ":" (w/hexspan o2 0 9) ":" (w/hexspan o2 64 16))
+        "80:ababababababababab:abababababababababababababababab")
+      (w/check "tp-emit-small" (str (t/traceparent-emit-canonical-check a 0 55 0 55 55 10)) "-3")
+      (w/check "tp-emit-small-untouched" (cat (str (u8-vec-len osmall)) ":" (w/hexspan osmall 0 60))
+        "60:abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab")
+      (w/check "ts-emit-hex" (cat (str (u8-vec-len o3)) ":" (w/hexspan o3 7 39) ":" (w/fnv o3 7 39)) "80:636f6e676f3d7436317263576b674d7a452c726f6a6f3d30306630363761613062613930326237:0da806d2")
+      (w/check "ts-emit-sentinel" (cat (str (u8-vec-len o3)) ":" (w/hexspan o3 0 7) ":" (w/hexspan o3 46 34))
+        "80:ababababababab:abababababababababababababababababababababababababababababababababab")
+      (w/check "ts-emit-check" (str (t/tracestate-emit-canonical-check ts 0 39 0 100 32 39 80 7)) "39")
+      (w/check "ts-emit-wrongsize" (str (t/tracestate-emit-canonical-check ts 0 39 0 100 32 38 80 7)) "-1")
+      (w/check "ts-emit-wrongsize-untouched" (cat (str (u8-vec-len obad)) ":" (w/hexspan obad 0 80))
+        "80:abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab")
+      (w/check "ts-next1" (w/members m1) "[0,5,6,11,0,17,0]")
+      (w/check "ts-next2" (w/members m2) "[18,4,23,16,0,39,0]")
+      (w/check "ts-next-end" (w/members m3) "[-1,-1,-1,-1,-1,39,1]")
+      (w/check "ts-lookup" (w/members lk) "[18,4,23,16,0,39,0]")
+      (w/check "ts-lookup-miss" (w/members miss) "[-1,-1,-1,-1,-1,39,1]"))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (consts) (tp-ok) (tp-ref) (ts-ok) (ts-ref) (emit) (accessors))))
+
+;; Accessors called here: rc, err-off, version, trace-id-off, parent-id-off,
+;; trace-flags, sampled, random, member-count, tenant-count, canon-len,
+;; flags-seen and err-kind on success; rc, err-off, version and err-kind on
+;; error; rc, version and err-kind on short metadata; messages for 0, -1,
+;; -2 through -14 and unknown -99.
+(def- accessors () -> str
+  (let* ((a (w/octets "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+         (bad (w/octets "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+         (m (t/traceparent-validate-into a 0 55 0 55 (t/trace-meta-new)))
+         (mbad (t/traceparent-validate-into bad 0 55 2 100 (t/trace-meta-new)))
+         ((short !i64-vec) (i64-vec-make 5 -7))
+         ((mshort !i64-vec) (t/traceparent-validate-into a 0 55 0 55 short)))
+    (cat
+      (w/check "acc-ok" (cat (str (t/trace-meta-rc m)) "," (str (t/trace-meta-err-off m)) "," (str (t/trace-meta-version m)) "," (str (t/trace-meta-trace-id-off m)) "," (str (t/trace-meta-parent-id-off m)) "," (str (t/trace-meta-trace-flags m)) "," (str (t/trace-meta-sampled m)) "," (str (t/trace-meta-random m)) "," (str (t/trace-meta-member-count m)) "," (str (t/trace-meta-tenant-count m)) "," (str (t/trace-meta-canon-len m)) "," (str (t/trace-meta-flags-seen m)) "," (str (t/trace-meta-err-kind m)))
+        "0,-1,0,3,36,1,1,0,-1,-1,55,0,0")
+      (w/check "acc-bad" (cat (str (t/trace-meta-rc mbad)) "," (str (t/trace-meta-err-off mbad)) "," (str (t/trace-meta-version mbad)) "," (str (t/trace-meta-err-kind mbad)))
+        "-5,0,-1,7")
+      (w/check "acc-short" (cat (str (t/trace-meta-rc mshort)) "," (str (t/trace-meta-version mshort)) "," (str (t/trace-meta-err-kind mshort)) "," (w/fields mshort 5))
+        "-1,-1,-1,[-7,-7,-7,-7,-7]")
+      (w/check "msgs" (cat (t/trace-err-msg (fx- 0 2)) "|" (t/trace-err-msg (fx- 0 3)) "|" (t/trace-err-msg (fx- 0 4)) "|" (t/trace-err-msg (fx- 0 5)) "|" (t/trace-err-msg (fx- 0 6)) "|" (t/trace-err-msg (fx- 0 7)) "|" (t/trace-err-msg (fx- 0 8)) "|" (t/trace-err-msg (fx- 0 9)) "|" (t/trace-err-msg (fx- 0 10)) "|" (t/trace-err-msg (fx- 0 11)) "|" (t/trace-err-msg (fx- 0 12)) "|" (t/trace-err-msg (fx- 0 13)) "|" (t/trace-err-msg (fx- 0 14)))
+        "empty field|max-len, max-members or destination room exceeded|optional whitespace is not allowed|invalid or unsupported version|expected '-'|invalid trace-id|invalid parent-id|invalid trace-flags|wrong traceparent length or suffix|empty tracestate member|invalid tracestate key|invalid tracestate value|duplicate tracestate key"))))
