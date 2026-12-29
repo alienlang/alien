@@ -1,9 +1,9 @@
-;;; ext/ml/rt_aln/cpu/simd/simd_v256_ml.als -- v256 (AVX2 + FMA3 + F16C) ML kernels
+;;; ext/ml/rt_aln/cpu/simd/v256/simd_v256_ml.als -- v256 (AVX2 + FMA3 + F16C) ML kernels
 ;;;
 ;;; Freestanding Typed Alien-S: no heap, no libc. CPU dispatch reads the (cpu-has-avx2-fma)
 ;;; flag word set once by v256_ml_init from CPUID/XGETBV (AVX2, FMA, F16C with YMM state).
 ;;; Build with
-;;;   build/alien --file ext/ml/rt_aln/cpu/simd/simd_v256_ml.als --target x86-64-linux -O2 --allow-fp-simd --verify-ir --out-obj simd_v256_ml.o
+;;;   build/alien --file ext/ml/rt_aln/cpu/simd/v256/simd_v256_ml.als --target x86-64-linux -O2 --allow-fp-simd --verify-ir --out-obj simd_v256_ml.o
 ;;; Dispatch: every kernel takes its v256 (cpu-has-avx2-fma) path when the CPU has AVX2, FMA
 ;;; and F16C with YMM state saved, and the work is wide enough. GEMM with m < 4 or n < 16
 ;;; runs scalar at any K (any size), RMSNorm with n < 8 runs scalar, and conversions with

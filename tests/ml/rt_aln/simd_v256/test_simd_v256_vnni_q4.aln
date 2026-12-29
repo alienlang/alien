@@ -514,7 +514,7 @@
     (tp/cpu-pool-destroy! p1) (tp/cpu-pool-destroy! p8) (unguard g)))
 
 ;; Relative to the repo root, like other freestanding ML fixtures.
-(def- kernel () -> str "ext/ml/rt_aln/cpu/simd/simd_v256_vnni_q4.als")
+(def- kernel () -> str "ext/ml/rt_aln/cpu/simd/v256/simd_v256_vnni_q4.als")
 
 ;; Fail closed if the compiler or linker fails. The kernel has no imports.
 (def- step! ((argv (list str))) -> str (!exec !fs-ro)

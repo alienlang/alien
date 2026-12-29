@@ -1,6 +1,6 @@
 ;;; Linux x86-64 parity, guards, live FP traps and timing for the freestanding v128 vision module.
 ;;; Run from the repo root after building this Pure-Alien host:
-;;;   build/alien --file tests/ml/rt_aln/simd/test_simd_v128_vision.aln --lib-dir lib -Os \
+;;;   build/alien --file tests/ml/rt_aln/simd_v128/test_simd_v128_vision.aln --lib-dir lib -Os \
 ;;;     --link-exe /tmp/test-v128-vision --link-lib m --link-lib dl
 ;;; ALIEN_NO_SIMD=1 selects the scalar sibling. ALIEN_V128_VISION_BENCH=1 and
 ;;; ALIEN_V128_VISION_FAULTS=1 opt into timing and mutation testing respectively.
@@ -647,8 +647,8 @@
     0))
 
 ;; Locate source files relative to the invocation directory (the repository root).
-(def- kernel-source () -> str "ext/ml/rt_aln/cpu/simd/simd_v128_vision.als")
-(def- host-source () -> str "tests/ml/rt_aln/simd/test_simd_v128_vision.aln")
+(def- kernel-source () -> str "ext/ml/rt_aln/cpu/simd/v128/simd_v128_vision.als")
+(def- host-source () -> str "tests/ml/rt_aln/simd_v128/test_simd_v128_vision.aln")
 
 ;; Check the selected object, and run genuine hardware trap controls in a fresh exec.
 (def- selected! ((stem str) (wide i64) (opt str) (exe str)) -> i64 (!exec !ffi !io)

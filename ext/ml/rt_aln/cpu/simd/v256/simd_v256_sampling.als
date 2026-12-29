@@ -1,7 +1,7 @@
-;;; ext/ml/rt_aln/cpu/simd/simd_v256_sampling.als -- AVX2+FMA3 8-lane LLM decoding and logits kernels
+;;; ext/ml/rt_aln/cpu/simd/v256/simd_v256_sampling.als -- AVX2+FMA3 8-lane LLM decoding and logits kernels
 ;;;
 ;;; Freestanding Typed Alien-S: no allocation, no libc and no undefined symbols. Build with:
-;;;   build/alien --alien-s --file ext/ml/rt_aln/cpu/simd/simd_v256_sampling.als --target x86-64-linux -O2 \
+;;;   build/alien --alien-s --file ext/ml/rt_aln/cpu/simd/v256/simd_v256_sampling.als --target x86-64-linux -O2 \
 ;;;     --allow-fp-simd --verify-ir --out-obj simd_v256_sampling.o
 ;;; or --target x86-64-none. --out-obj is required because the module owns one compiler-owned CPU feature word.
 ;;; Call `v256_sampling_init` once at startup before the first dispatch (passing nonzero forces the scalar arm);

@@ -1,4 +1,4 @@
-;;; tests/ml/rt_aln/simd/test_simd_v256_vision.aln -- Accuracy, safety and speed of cpu/simd/simd_v256_vision.als
+;;; tests/ml/rt_aln/simd_v256/test_simd_v256_vision.aln -- Accuracy, safety and speed of cpu/simd/v256/simd_v256_vision.als
 ;;;
 ;;; Compiles the Typed Alien-S kernels at -O1 and -O2 with --verify-ir for x86-64-linux and x86-64-none, and loads three
 ;;; libraries into this process: both levels with the normal CPU check, and -O2 again after setting ALIEN_NO_AVX2=1,
@@ -69,7 +69,7 @@
 (def- build! ((alien str) (cc (list str)) (level str) (so str)) -> i64 (!fs-ro !exec)
   (let ((obj (cat so ".o")))
     (step! (cat "compile " level)
-           (list alien "--file" "ext/ml/rt_aln/cpu/simd/simd_v256_vision.als" "--target" "x86-64-linux" level "--allow-fp-simd"
+           (list alien "--file" "ext/ml/rt_aln/cpu/simd/v256/simd_v256_vision.als" "--target" "x86-64-linux" level "--allow-fp-simd"
                  "--verify-ir" "--out-obj" obj))
     (step! (cat "link " level) (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)))))
 
@@ -81,7 +81,7 @@
 ;; undefined symbol is the weak environ of the CPU check.
 (def- build-none! ((alien str) (obj str)) -> i64 (!io !exec !fs-ro)
   (step! "compile x86-64-none"
-         (list alien "--file" "ext/ml/rt_aln/cpu/simd/simd_v256_vision.als" "--target" "x86-64-none" "-O2" "--allow-fp-simd"
+         (list alien "--file" "ext/ml/rt_aln/cpu/simd/v256/simd_v256_vision.als" "--target" "x86-64-none" "-O2" "--allow-fp-simd"
                "--verify-ir" "--out-obj" obj))
   (let ((nm (sh/which "nm")))
     (if (null nm)
@@ -152,7 +152,7 @@
 ;; (horizontal blend, weighted vertical blend, weight-0 row copy). Each mark sits inside its block loop, not at
 ;; function entry, so a leaf that never runs its vector blocks leaves its bit clear.
 (def- build-witnessed! ((alien str) (cc (list str)) (dir str) (so str)) -> i64 (!io !exec !fs !fs-ro)
-  (let* ((src (read-file "ext/ml/rt_aln/cpu/simd/simd_v256_vision.als"))
+  (let* ((src (read-file "ext/ml/rt_aln/cpu/simd/v256/simd_v256_vision.als"))
          (s1 (s/replace-all src
                  "(v256-storeu-f32 ws (+ o i) (v256-add-f32 (v256-mul-f32 (v256-loadu-f32 ws (+ n i)) (v256-loadu-f32 ws (+ (* 3 n) i))) (v256-mul-f32 (v256-loadu-f32 ws (+ (* 2 n) i)) (v256-loadu-f32 ws (+ (* 4 n) i)))))"
                  "(v256-storeu-f32 ws (+ o i) (v256-add-f32 (v256-mul-f32 (v256-loadu-f32 ws (+ n i)) (v256-loadu-f32 ws (+ (* 3 n) i))) (v256-mul-f32 (v256-loadu-f32 ws (+ (* 2 n) i)) (v256-loadu-f32 ws (+ (* 4 n) i)))))\n      (static-atomic-store! test-blend-h-bit 1)"))
@@ -2226,7 +2226,7 @@
       (check-all! (list a1 a2 a3))
       (if (equal (sh/getenv "ALIEN_V256_FAULTS") "0")
         (print "planted faults off (ALIEN_V256_FAULTS=0)")
-        (let ((src (read-file "ext/ml/rt_aln/cpu/simd/simd_v256_vision.als")))
+        (let ((src (read-file "ext/ml/rt_aln/cpu/simd/v256/simd_v256_vision.als")))
           (must! (fx= (c-setenv "ALIEN_V256_BASE_SO" sc 1) 0) "setenv base")
           (must! (fx= (fault-sweep! alien cc dir src (faults) seen off 0) (len (faults))) "fault sweep count mismatch")
           (let ((skipped (fault-skipped-count (faults) seen off)))

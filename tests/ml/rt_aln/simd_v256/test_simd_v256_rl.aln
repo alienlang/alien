@@ -1038,7 +1038,7 @@
 ;; Select the host tools before any build or native call.
 (def main () -> i64 (!io !fs !exec !ffi !try !actors !dyn)
   (let ((cc (list (or (sh/which (sh/getenv-or "LD" "ld")) "ld"))) (alien (sh/getenv-or "ALIEN" "build/alien"))
-        (src (sh/getenv-or "ALIEN_V256_RL_SRC" "ext/ml/rt_aln/cpu/simd/simd_v256_rl.als")))
+        (src (sh/getenv-or "ALIEN_V256_RL_SRC" "ext/ml/rt_aln/cpu/simd/v256/simd_v256_rl.als")))
     (cond
       ((not (s/starts-with (ch/host-target) "x86-64-linux")) (print "[SKIP] simd_v256_rl: requires x86-64 Linux") 0)
       ((not (sh/exec-p (car cc))) (error "simd_v256_rl: linker not found"))

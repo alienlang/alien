@@ -508,7 +508,7 @@
     (if (= (at r 0) 0) 0 (must! nil (cat (str args) ": " (at r 1) (at r 2))))))
 
 ;; Project-relative source path for both the real build and the mutation driver.
-(def- kernel-path () -> str "ext/ml/rt_aln/cpu/simd/simd_v256_layout.als")
+(def- kernel-path () -> str "ext/ml/rt_aln/cpu/simd/v256/simd_v256_layout.als")
 
 ;; Build the actual freestanding source, with no C shim or static-mut permission.
 (def- object! ((alien str) (verifier str) (source str) (obj str) (opt str)) -> i64 (!fs-ro !exec)

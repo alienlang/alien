@@ -1,4 +1,4 @@
-;;; tests/ml/rt_aln/simd/test_simd_v256_pool.aln -- Accuracy, safety and speed of cpu/simd/simd_v256_pool.als
+;;; tests/ml/rt_aln/simd_v256/test_simd_v256_pool.aln -- Accuracy, safety and speed of cpu/simd/v256/simd_v256_pool.als
 ;;;
 ;;; Runs the Typed Alien-S kernels at -O1, -O2 and -Os with --verify-ir on x86-64-linux, two library copies
 ;;; per level on both dispatch paths (AVX2 + FMA3 wide, and scalar fallback forced with ALIEN_NO_AVX2=1),
@@ -69,7 +69,7 @@
   (if ok 0 (error (cat "test_simd_v256_pool: " what))))
 
 ;; Path of the kernel source from the repository root.
-(def- src-path () -> str "ext/ml/rt_aln/cpu/simd/simd_v256_pool.als")
+(def- src-path () -> str "ext/ml/rt_aln/cpu/simd/v256/simd_v256_pool.als")
 
 ;; Runs a build step under a 60-second timeout and stops with its output if it fails.
 (def- step! ((label str) (argv (list str))) -> i64 (!exec !fs-ro)

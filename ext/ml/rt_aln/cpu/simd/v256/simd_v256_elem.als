@@ -1,7 +1,7 @@
-;;; ext/ml/rt_aln/cpu/simd/simd_v256_elem.als -- AVX2+FMA3 (f32x8) elementwise and fused RMSNorm kernels
+;;; ext/ml/rt_aln/cpu/simd/v256/simd_v256_elem.als -- AVX2+FMA3 (f32x8) elementwise and fused RMSNorm kernels
 ;;;
 ;;; Freestanding Typed Alien-S: zero heap, zero libc. Build with:
-;;;   build/alien --file ext/ml/rt_aln/cpu/simd/simd_v256_elem.als --target x86-64-linux -O2 --allow-fp-simd \
+;;;   build/alien --file ext/ml/rt_aln/cpu/simd/v256/simd_v256_elem.als --target x86-64-linux -O2 --allow-fp-simd \
 ;;;     --verify-ir --out-obj simd_v256_elem.o
 ;;; Also verifies on --target x86-64-none. Must pass WITHOUT --allow-static-mut (no shipped static state).
 ;;;

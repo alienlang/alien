@@ -3,7 +3,7 @@
 ;;; Auto-discovered by tests/ml/run_ml_tests.aln rt_aln.
 ;;; Build from the repository root with:
 ;;;   build/alien -Os --lib-dir lib --lib-dir ext/ml/rt_aln --file \
-;;;     tests/ml/rt_aln/simd/test_simd_v256_kmeans.aln --link-exe /tmp/test-v256 \
+;;;     tests/ml/rt_aln/simd_v256/test_simd_v256_kmeans.aln --link-exe /tmp/test-v256 \
 ;;;     --link-lib dl --link-lib pthread --link-lib m
 ;;; By default the suite checks both dispatch arms at all three optimization
 ;;; levels when AVX2 is available. A non-empty ALIEN_NO_AVX2 forces scalar;
@@ -1390,4 +1390,4 @@
         ((not (and (sh/exec-p alien) (sh/exec-p verify) (stringp ld) (stringp nm)))
          (print "[SKIP-SUITE] simd_v256_kmeans: compiler, verifier, ld or nm not found") 0)
         (t (sh/with-temp-dir "v256-kmeans" (lambda ((dir str)) -> i64
-             (suite (make-tools alien verify ld nm "ext/ml/rt_aln/cpu/simd/simd_v256_kmeans.als") dir))))))))
+             (suite (make-tools alien verify ld nm "ext/ml/rt_aln/cpu/simd/v256/simd_v256_kmeans.als") dir))))))))

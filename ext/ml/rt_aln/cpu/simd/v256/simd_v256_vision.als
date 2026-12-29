@@ -1,10 +1,10 @@
-;;; ext/ml/rt_aln/cpu/simd/simd_v256_vision.als -- AVX2+FMA3 vision kernels of the Pure-Alien CPU runtime
+;;; ext/ml/rt_aln/cpu/simd/v256/simd_v256_vision.als -- AVX2+FMA3 vision kernels of the Pure-Alien CPU runtime
 ;;;
 ;;; Bilinear resize, ViT patchify and unpatchify, and fused ImageNet normalize over planar images.
 ;;; Freestanding Typed Alien-S: no allocation, no libc, and zero undefined symbols (`nm -u` is empty). The CPU check needs no environ; a C caller passes getenv("ALIEN_NO_AVX2") as off to v256_vision_init.
 ;;; The independent .als CPUID probe used by the parity suite never reads /proc/cpuinfo and never calls the kernel under test.
 ;;; Build with
-;;;   build/alien --file ext/ml/rt_aln/cpu/simd/simd_v256_vision.als --target x86-64-linux -O2 --allow-fp-simd --verify-ir \
+;;;   build/alien --file ext/ml/rt_aln/cpu/simd/v256/simd_v256_vision.als --target x86-64-linux -O2 --allow-fp-simd --verify-ir \
 ;;;     --out-obj simd_v256_vision.o
 ;;;
 ;;; Each kernel runs eight f32 lanes when (cpu-has-avx2-fma) holds and scalar code otherwise, except the u8 to f32

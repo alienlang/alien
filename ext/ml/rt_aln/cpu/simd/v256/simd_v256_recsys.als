@@ -1,7 +1,7 @@
-;;; ext/ml/rt_aln/cpu/simd/simd_v256_recsys.als -- AVX2+FMA3 (f32x8) RecSys and feature-prep kernels
+;;; ext/ml/rt_aln/cpu/simd/v256/simd_v256_recsys.als -- AVX2+FMA3 (f32x8) RecSys and feature-prep kernels
 ;;;
 ;;; Freestanding Typed Alien-S: zero heap, zero libc (only a weak environment pointer for CPU dispatch). Build with:
-;;;   build/alien --file ext/ml/rt_aln/cpu/simd/simd_v256_recsys.als --target x86-64-linux -O2 --allow-fp-simd \
+;;;   build/alien --file ext/ml/rt_aln/cpu/simd/v256/simd_v256_recsys.als --target x86-64-linux -O2 --allow-fp-simd \
 ;;;     --verify-ir --out-obj simd_v256_recsys.o
 ;;;
 ;;; Runtime dispatch: every public kernel validates all arguments first, checks (cpu-has-avx2-fma) ONCE per

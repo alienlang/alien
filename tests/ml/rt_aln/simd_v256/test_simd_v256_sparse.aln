@@ -714,7 +714,7 @@
       (print (cat "[PASS] " label ": CSR, argmax, softmax stats, Q8, BF16, FP16, guard pages and range checks"))
       wide)))
 ;; The shipped kernel path, relative to the repository root as in run_ml_tests.aln.
-(def- kernel-src () -> str "ext/ml/rt_aln/cpu/simd/simd_v256_sparse.als")
+(def- kernel-src () -> str "ext/ml/rt_aln/cpu/simd/v256/simd_v256_sparse.als")
 
 ;; Run both default build variants when no prebuilt object was supplied.
 (def- verify-builds! ((alien str) (ld str) (dir str) (off bool) (zero bool) (memcheck bool)) -> i64

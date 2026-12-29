@@ -1,7 +1,7 @@
 ;;; Pure-Alien native tests of simd_v128_tbe.als: independent numerical references, dual-end guard pages,
 ;;; validation before writes, live FP traps with positive controls, and optional mutation and timing gates.
 ;;; Build and run from the repository root on x86-64 Linux:
-;;;   build/alien -Os --lib-dir lib --file tests/ml/rt_aln/simd/test_simd_v128_tbe.aln \
+;;;   build/alien -Os --lib-dir lib --file tests/ml/rt_aln/simd_v128/test_simd_v128_tbe.aln \
 ;;;     --link-exe /tmp/test_simd_v128_tbe --link-lib m --link-lib dl
 ;;;   /tmp/test_simd_v128_tbe
 ;;; ALIEN_NO_SIMD=1 selects the scalar path via the kernel's by-value dispatch mode.
@@ -39,7 +39,7 @@
   (if ok 0 (error (cat "test_simd_v128_tbe: " what))))
 
 ;; Path of the kernel source from the repository root.
-(def- src-path () -> str "ext/ml/rt_aln/cpu/simd/simd_v128_tbe.als")
+(def- src-path () -> str "ext/ml/rt_aln/cpu/simd/v128/simd_v128_tbe.als")
 
 ;; Runs a build step and stops with its output if it fails.
 (def- step! ((label str) (argv (list str))) -> i64 !exec

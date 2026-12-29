@@ -1,13 +1,13 @@
-;;; ext/ml/rt_aln/cpu/simd/simd_v256_pool.als -- v256 (AVX2 + FMA3) pooling, bilinear resize, channel normalize
+;;; ext/ml/rt_aln/cpu/simd/v256/simd_v256_pool.als -- v256 (AVX2 + FMA3) pooling, bilinear resize, channel normalize
 ;;;
 ;;; Freestanding Typed Alien-S: no heap, no libc, no shipped static or atomic state except one 8-byte
 ;;; compiler-owned word (xa_cpu_avx2_fma in .bss) written once by v256_pool_init through cpu-features-init!.
 ;;; The kernel never reads the environment; the host reads ALIEN_NO_AVX2 and passes the switch value to
 ;;; v256_pool_init. Zero undefined symbols: nm -u is empty. Build with
-;;;   build/alien --file ext/ml/rt_aln/cpu/simd/simd_v256_pool.als --target x86-64-linux -O2 --allow-fp-simd \
+;;;   build/alien --file ext/ml/rt_aln/cpu/simd/v256/simd_v256_pool.als --target x86-64-linux -O2 --allow-fp-simd \
 ;;;     --verify-ir --out-obj simd_v256_pool.als.o
 ;;; It also builds at -O1 and -Os on x86-64-linux and x86-64-none without --allow-static-mut. Verifying that
-;;; is the job of tests/ml/rt_aln/simd/test_simd_v256_pool.aln, which links the object with -Wl,-z,defs.
+;;; is the job of tests/ml/rt_aln/simd_v256/test_simd_v256_pool.aln, which links the object with -Wl,-z,defs.
 ;;; Verified object sizes (measured from the build; the suite prints every size it builds): -O1 19808
 ;;; bytes, -O2 20936 bytes, -Os 19016 bytes on x86-64-linux, identical on x86-64-none, with nm -u empty.
 ;;;
