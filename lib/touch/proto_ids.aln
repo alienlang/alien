@@ -26,6 +26,9 @@
           AM-SHEET-TOP-MARGIN-Q4 AM-NATIVE-KIND-MAX-BYTES AM-NATIVE-CONFIG-MAX-BYTES
           AM-NATIVE-CONFIG-AGG-WIDGET AM-NATIVE-CONFIG-AGG-LARGE
           AM-NATIVE-EVENT-STR-MAX AM-NATIVE-EFF-SVC-MAX AM-NATIVE-EFF-BODY-MAX
+          AM-FRAME-ARENA-BYTES AM-PATCH-BUF-BYTES AM-EFFECT-BUF-BYTES AM-STATE-NURSERY-BYTES
+          AM-TREE-SNAPSHOT-BYTES AM-OLD-GEN-BYTES AM-EVENT-BUF-MAX-BYTES AM-BC-MAX-BYTES AM-STR-MAX-BYTES
+          AM-MAX-FUEL-INSTR AM-MAX-WORK-UNITS AM-AMST-MAX-DEPTH AM-AMST-MAX-NODES AM-AMST-MAX-BYTES
           AM-MAX-PATCH-OPS AM-MAX-EVENTS-PER-BATCH AM-MAX-EFFECTS-LIVE
           AM-MAX-MEASURE-BATCH AM-MAX-MEASURE-FRAME AM-ROLLOVER-LIMIT
           AM-MAGIC-AMBP AM-MAGIC-AMEV AM-MAGIC-AMEF AM-MAGIC-AMMQ AM-MAGIC-AMMR
@@ -106,7 +109,7 @@
           am-lazy-is-viewport-covered
           utf8-codepoints ascii-id-valid? bytes-have-nul?)
 
-  ;; Status and error codes (matching AmStatus in am_protocol.h).
+  ;; Status and error codes of the frozen wire contract.
   (def AM-OK () -> i64 0)
   (def AM-STATUS-MEASURE-PENDING () -> i64 1)
   (def AM-STATUS-PATCH-PENDING () -> i64 2)
@@ -180,6 +183,20 @@
   (def AM-NATIVE-EVENT-STR-MAX () -> i64 4096)
   (def AM-NATIVE-EFF-SVC-MAX () -> i64 64)
   (def AM-NATIVE-EFF-BODY-MAX () -> i64 8192)
+  (def AM-FRAME-ARENA-BYTES () -> i64 4194304)
+  (def AM-PATCH-BUF-BYTES () -> i64 4194304)
+  (def AM-EFFECT-BUF-BYTES () -> i64 262144)
+  (def AM-STATE-NURSERY-BYTES () -> i64 4194304)
+  (def AM-TREE-SNAPSHOT-BYTES () -> i64 6291456)
+  (def AM-OLD-GEN-BYTES () -> i64 16777216)
+  (def AM-EVENT-BUF-MAX-BYTES () -> i64 1048576)
+  (def AM-BC-MAX-BYTES () -> i64 4194304)
+  (def AM-STR-MAX-BYTES () -> i64 65535)
+  (def AM-MAX-FUEL-INSTR () -> i64 500000)
+  (def AM-MAX-WORK-UNITS () -> i64 1000000)
+  (def AM-AMST-MAX-DEPTH () -> i64 64)
+  (def AM-AMST-MAX-NODES () -> i64 100000)
+  (def AM-AMST-MAX-BYTES () -> i64 4194304)
   (def AM-MAX-PATCH-OPS () -> i64 65536)
   (def AM-MAX-EVENTS-PER-BATCH () -> i64 1024)
   (def AM-MAX-EFFECTS-LIVE () -> i64 256)
@@ -532,7 +549,7 @@
   (def am-prop-is-str ((prop-id i64)) -> bool
     (and (>= prop-id 100) (<= prop-id 105)))
 
-  ;; Normative scalar prop defaults matching am_prop_i32_default in am_protocol.h.
+  ;; Normative scalar property defaults for every frozen profile.
   (def am-prop-i32-default ((prop-id i64)) -> i64
     (cond
       ((= prop-id 2) 255)

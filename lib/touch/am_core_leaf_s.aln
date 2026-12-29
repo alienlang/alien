@@ -58,7 +58,7 @@
    0x200000000 0x700000000 0xff000000010 0x3fffffffe0000000 0x3fffffffe0000000 0x2d00ffffe980 0x271000000000
    0x300000000 0x200000000 0x400000000 0x400000000 0x100000000))
 
-;; Normative i32 property value range check matching am_prop_i32_valid in am_protocol.h (prop_id 1..32).
+;; Normative i32 property value range check matching touch.proto_ids (prop_id 1..32).
 (def am_core_s_prop_i32_valid ((prop_id i64) (val i64)) -> i64
   (if (u> (- prop_id 1) 31) (return 0))
   (let ((r i64 (table-ref PropRange (- prop_id 1))))

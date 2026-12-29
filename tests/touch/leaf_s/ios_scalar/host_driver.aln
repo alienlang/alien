@@ -22,13 +22,6 @@
             "--strict-types" "--caps" "ffi,io,actors,try" "-O2"
             "--file" (sh/path-join root "tests/touch/leaf_s/ios_scalar/ios_parity_driver.aln") "--out-obj" obj) ""))
 
-  ;; Compile addressable definitions directly from the freestanding protocol header without emitted C or objcopy.
-  (def- header-object ((cc str) (root str) (obj str)) -> (tuple i64 str str) !exec
-    (sh/exec-cmd
-      (list cc "-ffreestanding" "-DAM_NO_HOST_ALLOC" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-            "-x" "c" "-Dstatic=" "-Dinline=" "-ffunction-sections" "-c"
-            (sh/path-join root "ext/touch/core/am_protocol.h") "-o" obj) ""))
-
   ;; Do not wrap allocators in the sanitizer runtime itself.
   (def- wraps ((linux bool) (oom bool)) -> (list str)
     (cond (oom (list "-Wl,--gc-sections,--wrap=calloc,--wrap=realloc,--wrap=am_ambp_next_op_profile"
@@ -42,7 +35,6 @@
     (let* ((linux (not (equal (host-target) "aarch64-apple-darwin")))
            (oom (and linux (null san)))
            (ios (sh/path-join root "ext/touch/ios"))
-           (protocol (cat bin "-protocol.o"))
            (objects (append (abi/objects (list "ios") (host-target) wd) (host-objs root wd t)
                             (list obj (mock-lib-obj root wd)) (ensure-core-leaves root wd t)))
            (sources (prefix-paths root (mock-host-srcs)))
@@ -50,16 +42,14 @@
       (write-file driver (cat "(import ios_receipt_cases :as rc)\n"
         (if oom "(import ios_oom :as oom)\n(def main () -> i64 (!io !ffi) (if (= (len (sys-argv)) 1) (rc/run) (oom/run)))\n"
           "(def main () -> i64 (!io !ffi) (rc/run))\n")))
-      (let* ((r (header-object cc root protocol))
-             (c (if (not (= (at r 0) 0)) r
-                  (compile-driver root driver drv
-                    (list "--lib-dir" (sh/path-join root "tests/touch/c11")
-                          "--lib-dir" (sh/path-join root "tests/touch/leaf_s/ios_scalar"))))))
+      (let ((c (compile-driver root driver drv
+                 (list "--lib-dir" (sh/path-join root "tests/touch/c11")
+                       "--lib-dir" (sh/path-join root "tests/touch/leaf_s/ios_scalar")))))
         (if (not (= (at c 0) 0)) c
           (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffunction-sections"
                                      "-fdata-sections" (cat "-I" ios)
                                      (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" wd))
-                               san (wraps linux oom) (list drv protocol) sources objects (list "-lpthread" "-lm" "-o" bin)) "")))))
+                               san (wraps linux oom) (list drv) sources objects (list "-lpthread" "-lm" "-o" bin)) "")))))
 
   ;; Run the same OOM driver under Memcheck so failed-patch cleanup is observable.
   (def run-oom-check ((bin str)) -> i64 (!io !exec !fs-ro)

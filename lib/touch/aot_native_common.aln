@@ -28,26 +28,26 @@
           swift-reserved? kotlin-reserved? escape-swift-str escape-kotlin-str
           bytes-to-u8-csv bytes-to-hex-str u64-le-from-bytes u64-le-hex-str fn-peak-slots)
   ;; ---------------------------------------------------------------------------
-  ;; Runtime, wire, and admission constants verified against C headers in Wave 2
+  ;; Runtime, wire, and admission constants from touch.proto_ids
   ;; ---------------------------------------------------------------------------
-  ;; Maximum AMEF effect buffer size under AM_SLAB_MAX (am_protocol.h:317).
-  (def AM-EFFECT-BUF-BYTES () -> i64 262144)
-  ;; Maximum tree snapshot bytes under AM_SLAB_MAX (am_protocol.h:319).
-  (def AM-TREE-SNAPSHOT-BYTES () -> i64 6291456)
-  ;; Maximum AMBP patch buffer bytes under AM_SLAB_MAX (am_protocol.h:316).
-  (def AM-PATCH-BUF-BYTES () -> i64 4194304)
-  ;; Maximum wire/literal string byte length (am_protocol.h:323).
-  (def AM-STR-MAX-BYTES () -> i64 65535)
-  ;; Maximum per-turn instruction fuel budget (am_protocol.h:330).
-  (def AM-MAX-FUEL-INSTR () -> i64 500000)
-  ;; Maximum per-turn work units budget (am_protocol.h:331).
-  (def AM-MAX-WORK-UNITS () -> i64 1000000)
-  ;; Maximum AMST v1 nesting depth (am_protocol.h:334).
-  (def AM-AMST-MAX-DEPTH () -> i64 64)
-  ;; Maximum AMST v1 visited/decoded nodes (am_protocol.h:335).
-  (def AM-AMST-MAX-NODES () -> i64 100000)
-  ;; Maximum AMST v1 encoded byte length (am_protocol.h:336).
-  (def AM-AMST-MAX-BYTES () -> i64 4194304)
+  ;; Maximum AMEF effect buffer size under AM_SLAB_MAX.
+  (def AM-EFFECT-BUF-BYTES () -> i64 (p/AM-EFFECT-BUF-BYTES))
+  ;; Maximum tree snapshot bytes under AM_SLAB_MAX.
+  (def AM-TREE-SNAPSHOT-BYTES () -> i64 (p/AM-TREE-SNAPSHOT-BYTES))
+  ;; Maximum AMBP patch buffer bytes under AM_SLAB_MAX.
+  (def AM-PATCH-BUF-BYTES () -> i64 (p/AM-PATCH-BUF-BYTES))
+  ;; Maximum wire/literal string byte length.
+  (def AM-STR-MAX-BYTES () -> i64 (p/AM-STR-MAX-BYTES))
+  ;; Maximum per-turn instruction fuel budget.
+  (def AM-MAX-FUEL-INSTR () -> i64 (p/AM-MAX-FUEL-INSTR))
+  ;; Maximum per-turn work units budget.
+  (def AM-MAX-WORK-UNITS () -> i64 (p/AM-MAX-WORK-UNITS))
+  ;; Maximum AMST v1 nesting depth.
+  (def AM-AMST-MAX-DEPTH () -> i64 (p/AM-AMST-MAX-DEPTH))
+  ;; Maximum AMST v1 visited/decoded nodes.
+  (def AM-AMST-MAX-NODES () -> i64 (p/AM-AMST-MAX-NODES))
+  ;; Maximum AMST v1 encoded byte length.
+  (def AM-AMST-MAX-BYTES () -> i64 (p/AM-AMST-MAX-BYTES))
   ;; Maximum live pending async effects (am_runtime.h:61).
   (def AM-PENDING-ASYNC-MAX () -> i64 256)
   ;; Reserved runtime struct type ID for Event (am_runtime.h).
@@ -74,10 +74,10 @@
   (def AM-BC-MAX-LOCALS () -> i64 64)
   ;; Maximum function parameter arity (am_runtime.h).
   (def AM-BC-MAX-ARITY () -> i64 16)
-  ;; Epoch/revision rollover guard limit 0xFFFFFF00 (am_protocol.h).
-  (def AM-ROLLOVER-LIMIT () -> i64 4294967040)
-  ;; Maximum patch operations per frame (am_protocol.h).
-  (def AM-MAX-PATCH-OPS () -> i64 65536)
+  ;; Epoch/revision rollover guard limit 0xFFFFFF00.
+  (def AM-ROLLOVER-LIMIT () -> i64 (p/AM-ROLLOVER-LIMIT))
+  ;; Maximum patch operations per frame.
+  (def AM-MAX-PATCH-OPS () -> i64 (p/AM-MAX-PATCH-OPS))
   ;; Native emitter peak simultaneously-live temporary/local slot ceiling.
   (def AM-NATIVE-PEAK-SLOTS () -> i64 256)
   ;; Direct-MIR validator AST recursion depth ceiling.
