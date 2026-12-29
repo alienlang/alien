@@ -1,0 +1,302 @@
+;;; Pure RFC 9110/2045 media-type wire validation and canonical emission. Zero imports.
+;;; All -into APIs return the affine destination, allocate nothing, and use unboxed i64.
+;;; Scalar -check helpers return -1 on bad callers/short destinations, else status/new wp.
+;;; Callers must preflight invalid bounds before reading an unchanged metadata buffer.
+;;; Validation accepts exactly type/subtype *( OWS ";" OWS name "=" value ), not outer OWS.
+;;; Stricter than RFC 9110 section 5.6.6 and lib/http/mime.aln: empty parameters
+;;; (a/b; or a/b;;x=1) are refused. Boundary values are syntax-only: empty and
+;;; >70-byte boundaries pass within caller budgets, not RFC 2046 multipart checks.
+;;; Tokens are RFC 9110 tchar+, with type/subtype/name limited to 127 bytes (RFC 6838).
+;;; Names use RFC 9110 tokens, wider than the restricted names in RFC 6838 section 4.2.
+;;; Quoted values allow HTAB/SP/VCHAR/obs-text and quoted-pair, never other CTLs or DEL.
+;;; max-len and max-param-val-len count raw wire bytes (value quotes excluded).
+;;; max-params is 0..64. Zero-scratch duplicate checking rescans accepted prefixes:
+;;; O(p*n), quadratic in parameter count p for fixed name/value lengths, linear
+;;; in scanned value length per rescan (n is wire length). Bound max-len for untrusted input.
+;;; Errors: -1 caller bounds/limits/short meta; -2 max-len; -3 type; -4 slash;
+;;; -5 subtype; -6 separator; -7 name; -8 equals; -9 value; -10 quote/escape;
+;;; -11 forbidden control; -12 token length; -13 parameter count; -14 value length;
+;;; -15 duplicate name. Emitter -check helpers return -1 on refusal, else absolute new wp.
+;;; First failure wins in wire order, including budgets; artificial EOF is -2.
+;;; Meta (12 slots): type start/end [0,1], subtype start/end [2,3], count [4],
+;;; charset raw body start/end [5,6], boundary raw body start/end [7,8], status [9],
+;;; absolute error offset [10] (-1 on success), consumed bytes [11]. Quotes excluded,
+;;; escapes retained. mime-param-wire-size and mime-emit-param-into take a decoded
+;;; parameter value, not an escaped wire body: unescape quoted-pairs in slots 5..8
+;;; before re-emitting, or backslashes will be escaped again and change the value.
+;;; Plain/unquoted spans need no decoding. Writers do not track earlier names;
+;;; avoiding case-insensitive duplicate parameter names is the caller's responsibility.
+;;; Every wire refusal resets all fields to -1 except status/offset.
+;;; Invalid caller arguments return -1 with meta untouched; larger meta tails untouched.
+;;; Convenience mime-validate/mime-valid? allocate one meta; reuse -into for zero GC.
+(module mime_checked
+  (export mime-meta-new mime-meta-rc mime-validate-into mime-validate mime-valid?
+          mime-validate-check mime-type-wire-size mime-emit-type-check mime-emit-type-into
+          mime-param-wire-size mime-emit-param-check mime-emit-param-into)
+
+  ;; Bounds use subtraction only after order checks, avoiding overflow even for hostile i64.
+  (def- bounds? ((n i64) (sp i64) (ep i64)) -> bool
+    (and (fx>= sp 0) (fx<= sp ep) (fx<= ep n)))
+
+  ;; Destination spans never compute wp+size until the exact fit has been proved.
+  (def- fits? ((n i64) (wp i64) (size i64)) -> bool
+    (and (fx>= wp 0) (fx<= wp n) (fx>= size 0) (fx<= size (fx- n wp))))
+
+  ;; Safe byte access also prevents contract-check traps at EOF in malformed input.
+  (def- at-byte ((b &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len b))) (u8-vec-ref b i) -1))
+
+  ;; ASCII-only lowercase preserves every non-letter byte.
+  (def- lower ((c i64)) -> i64
+    (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+
+  ;; RFC 9110 tchar excludes every separator and non-ASCII byte.
+  (def- tchar? ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+        (and (fx>= c 48) (fx<= c 57))
+        (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37) (fx= c 38) (fx= c 39)
+        (fx= c 42) (fx= c 43) (fx= c 45) (fx= c 46) (fx= c 94) (fx= c 95)
+        (fx= c 96) (fx= c 124) (fx= c 126)))
+
+  ;; HTAB is the sole permitted control in OWS and RFC quoted text.
+  (def- ows? ((c i64)) -> bool (or (fx= c 32) (fx= c 9)))
+
+  ;; Quoted-pair and qdtext share this class after quote/backslash dispatch.
+  (def- text? ((c i64)) -> bool
+    (or (fx= c 9) (and (fx>= c 32) (fx<= c 255) (not (fx= c 127)))))
+
+  ;; Forbidden header control, distinguished at the first offending byte.
+  (def- control? ((c i64)) -> bool
+    (or (and (fx>= c 0) (fx< c 32) (not (fx= c 9))) (fx= c 127)))
+
+  ;; Stop at the first non-token byte, or the 128th byte for bounded identifiers.
+  (def- token-end ((b &u8-vec) (i i64) (ep i64) (sp i64) (cap i64)) -> i64
+    (requires (fx>= i sp))
+    (decreases (fx- ep i))
+    (if (and (fx< i ep) (tchar? (at-byte b i)) (fx<= (fx- i sp) cap))
+      (token-end b (fx+ i 1) ep sp cap) i))
+
+  ;; Skip only OWS, never CR/LF or whitespace around the slash/equals.
+  (def- skip-ows ((b &u8-vec) (i i64) (ep i64)) -> i64
+    (decreases (fx- ep i))
+    (if (and (fx< i ep) (ows? (at-byte b i))) (skip-ows b (fx+ i 1) ep) i))
+
+  ;; Compare two known identifier spans case-insensitively without allocating strings.
+  (def- same-name? ((b &u8-vec) (a i64) (z i64) (p i64) (q i64)) -> bool
+    (decreases (fx- z a))
+    (and (fx= (fx- z a) (fx- q p))
+         (or (fx= a z) (and (fx= (lower (at-byte b a)) (lower (at-byte b p)))
+                            (same-name? b (fx+ a 1) z (fx+ p 1) q)))))
+
+  ;; Compare a name to a ROM string, with no temporary substring.
+  (def- named? ((b &u8-vec) (a i64) (z i64) (s str) (i i64)) -> bool
+    (decreases (fx- z a))
+    (and (fx= (fx- z a) (fx- (len s) i))
+         (or (fx= a z) (and (fx= (lower (at-byte b a)) (byte s i))
+                            (named? b (fx+ a 1) z s (fx+ i 1))))))
+
+  ;; Scan a quoted body; returned offset is closing quote or exact first failure.
+  (def- quote-end ((b &u8-vec) (i i64) (ep i64) (sp i64) (cap i64)) -> (values i64 i64)
+    (decreases (fx- ep i))
+    (cond
+      ((fx>= i ep) (values -10 i))
+      ((fx= (at-byte b i) 34) (values 0 i))
+      ((fx>= (fx- i sp) cap) (values -14 i))
+      ((not (text? (at-byte b i))) (values -11 i))
+      ((fx= (at-byte b i) 92)
+       (cond
+         ((fx<= (fx- ep i) 1) (values -10 ep))
+         ((fx>= (fx- (fx+ i 1) sp) cap) (values -14 (fx+ i 1)))
+         ((not (text? (at-byte b (fx+ i 1)))) (values -11 (fx+ i 1)))
+         (t (quote-end b (fx+ i 2) ep sp cap))))
+      (t (quote-end b (fx+ i 1) ep sp cap))))
+
+  ;; Previously accepted values can be skipped with the same quote scanner.
+  (def- past-value ((b &u8-vec) (i i64) (ep i64)) -> i64
+    (if (fx= (at-byte b i) 34)
+      (bind ((rc i64) (q i64)) (quote-end b (fx+ i 1) ep (fx+ i 1) (fx- ep i))
+        (if (fx= rc 0) (fx+ q 1) ep))
+      (token-end b i ep i (fx- ep i))))
+
+  ;; At most 64 previous names are rescanned; quoted semicolons never become separators.
+  (def- duplicate? ((b &u8-vec) (i i64) (stop i64) (a i64) (z i64)) -> bool
+    (decreases (fx- stop i))
+    (let ((p (skip-ows b i stop)))
+      (if (fx>= p stop) nil
+        (let* ((ns (skip-ows b (fx+ p 1) stop))
+               (ne (token-end b ns stop ns 127)))
+          (or (same-name? b a z ns ne)
+              (duplicate? b (past-value b (fx+ ne 1) stop) stop a z))))))
+
+  ;; Allocate the reusable buffer once, outside hot call loops.
+  (def mime-meta-new () -> !i64-vec (i64-vec-make 12 -1))
+
+  ;; Borrow status safely; invalid caller buffers have no usable status slot.
+  (def mime-meta-rc ((m &i64-vec)) -> i64
+    (if (fx< (i64-vec-len m) 12) -1 (i64-vec-ref m 9)))
+
+  ;; Reset exactly twelve slots, preserving caller canaries beyond the metadata.
+  (def- reset-meta ((m !i64-vec) (i i64)) -> !i64-vec
+    (decreases (fx- 12 i))
+    (if (fx>= i 12) m (reset-meta (i64-vec-set m i -1) (fx+ i 1))))
+
+  ;; Refusals discard all partial fields. The total-length cap is an artificial EOF.
+  (def- fail ((m !i64-vec) (rc i64) (off i64) (ep i64) (full i64)) -> !i64-vec
+    (let* ((code (if (and (fx>= off ep) (fx< ep full)) -2 rc))
+           ((clean !i64-vec) (reset-meta m 0)))
+      (i64-vec-set (i64-vec-set clean 9 code) 10 off)))
+
+  ;; Classify syntax/control failures at the currently expected byte, not a future pre-scan.
+  (def- expected-error ((b &u8-vec) (i i64) (ep i64) (rc i64)) -> i64
+    (if (and (fx< i ep) (control? (at-byte b i))) -11 rc))
+
+  ;; Commit one validated parameter and optional raw charset/boundary body spans.
+  (def- param-meta ((b &u8-vec) (m !i64-vec) (a i64) (z i64) (vs i64) (ve i64)) -> !i64-vec
+    (let (((m1 !i64-vec) (i64-vec-set m 4 (fx+ (i64-vec-ref m 4) 1))))
+      (cond ((named? b a z "charset" 0) (i64-vec-set (i64-vec-set m1 5 vs) 6 ve))
+            ((named? b a z "boundary" 0) (i64-vec-set (i64-vec-set m1 7 vs) 8 ve))
+            (t m1))))
+
+  ;; Parse parameters left to right. Only accepted prefixes enter duplicate checking.
+  (def- params ((b &u8-vec) (i i64) (ep i64) (full i64) (start i64)
+                (max-params i64) (max-val i64) (m !i64-vec)) -> !i64-vec
+    (decreases (fx- ep i))
+    (let ((p (skip-ows b i ep)))
+      (cond
+        ((fx>= p ep)
+         (cond ((fx< ep full) (fail m -2 ep ep full))
+               ((not (fx= i ep)) (fail m -6 i ep full))
+               (t (i64-vec-set (i64-vec-set m 9 0) 11 (fx- full start)))))
+        ((not (fx= (at-byte b p) 59)) (fail m (expected-error b p ep -6) p ep full))
+        (t
+         (let* ((ns (skip-ows b (fx+ p 1) ep)) (ne (token-end b ns ep ns 127)))
+           (cond
+             ((fx= ns ne) (fail m (expected-error b ns ep -7) ns ep full))
+             ((fx>= (i64-vec-ref m 4) max-params) (fail m -13 ns ep full))
+             ((fx> (fx- ne ns) 127) (fail m -12 (fx+ ns 127) ep full))
+             ((and (fx= ne ep) (fx< ep full)) (fail m -2 ep ep full))
+             ((duplicate? b (i64-vec-ref m 3) p ns ne) (fail m -15 ns ep full))
+             ((or (fx>= ne ep) (not (fx= (at-byte b ne) 61)))
+              (fail m (expected-error b ne ep -8) ne ep full))
+             (t
+              (let ((v (fx+ ne 1)))
+                (if (and (fx< v ep) (fx= (at-byte b v) 34))
+                  (bind ((rc i64) (q i64)) (quote-end b (fx+ v 1) ep (fx+ v 1) max-val)
+                    (if (not (fx= rc 0)) (fail m rc q ep full)
+                      (params b (fx+ q 1) ep full start max-params max-val
+                        (param-meta b m ns ne (fx+ v 1) q))))
+                  (let ((ve (token-end b v ep v max-val)))
+                    (cond
+                      ((fx= ve v) (fail m (expected-error b v ep -9) v ep full))
+                      ((fx> (fx- ve v) max-val) (fail m -14 (fx+ v max-val) ep full))
+                      (t (params b ve ep full start max-params max-val (param-meta b m ns ne v ve))))))))))))))
+
+  ;; Scalar preflight distinguishes invalid callers without consuming or touching meta.
+  (def mime-validate-check ((b &u8-vec) (start i64) (end i64) (max-len i64)
+                           (max-params i64) (max-param-val-len i64) (meta &i64-vec)) -> i64
+    (if (or (not (bounds? (u8-vec-len b) start end)) (fx< (i64-vec-len meta) 12)
+            (fx< max-len 0) (fx< max-params 0) (fx> max-params 64) (fx< max-param-val-len 0)) -1 0))
+
+  ;; Validate caller bounds before consuming/resetting meta, then scan at most max-len bytes.
+  (def mime-validate-into ((b &u8-vec) (start i64) (end i64) (max-len i64)
+                          (max-params i64) (max-param-val-len i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx= (mime-validate-check b start end max-len max-params max-param-val-len meta) -1)
+      meta
+      (let* ((ep (if (fx< max-len (fx- end start)) (fx+ start max-len) end))
+             ((m !i64-vec) (reset-meta meta 0)) (te (token-end b start ep start 127)))
+        (cond
+          ((fx= te start) (fail m (expected-error b start ep -3) start ep end))
+          ((fx> (fx- te start) 127) (fail m -12 (fx+ start 127) ep end))
+          ((or (fx>= te ep) (not (fx= (at-byte b te) 47))) (fail m (expected-error b te ep -4) te ep end))
+          (t
+           (let* ((ss (fx+ te 1)) (se (token-end b ss ep ss 127)))
+             (cond
+               ((fx= ss se) (fail m (expected-error b ss ep -5) ss ep end))
+               ((fx> (fx- se ss) 127) (fail m -12 (fx+ ss 127) ep end))
+               (t (params b se ep end start max-params max-param-val-len
+                    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 start) 1 te) 2 ss) 3 se) 4 0))))))))))
+
+  ;; Convenience numeric status, allocating a single twelve-slot buffer.
+  (def mime-validate ((b &u8-vec) (start i64) (end i64) (max-len i64)
+                     (max-params i64) (max-param-val-len i64)) -> i64
+    (let (((m !i64-vec) (mime-meta-new)))
+      (if (fx= (mime-validate-check b start end max-len max-params max-param-val-len m) -1) -1
+        (mime-meta-rc (mime-validate-into b start end max-len max-params max-param-val-len m)))))
+
+  ;; Convenience boolean; only status zero means a fully accepted span.
+  (def mime-valid? ((b &u8-vec) (start i64) (end i64) (max-len i64)
+                    (max-params i64) (max-param-val-len i64)) -> bool
+    (fx= (mime-validate b start end max-len max-params max-param-val-len) 0))
+
+  ;; Nonempty bounded identifiers are checked completely before any destination store.
+  (def- identifier? ((b &u8-vec) (sp i64) (ep i64)) -> bool
+    (and (bounds? (u8-vec-len b) sp ep) (fx> ep sp) (fx<= (fx- ep sp) 127)
+         (fx= (token-end b sp ep sp 127) ep)))
+
+  ;; Exact type/subtype size; source slices are independent and may have nonzero starts.
+  (def mime-type-wire-size ((src &u8-vec) (ts i64) (te i64) (ss i64) (se i64)) -> i64
+    (if (and (identifier? src ts te) (identifier? src ss se)) (fx+ 1 (fx+ (fx- te ts) (fx- se ss))) -1))
+
+  ;; Copy a prevalidated span with optional canonical ASCII lowercase, no allocation.
+  (def- copy-span ((src &u8-vec) (i i64) (ep i64) (out !u8-vec) (wp i64) (lc bool)) -> !u8-vec
+    (decreases (fx- ep i))
+    (if (fx>= i ep) out
+      (copy-span src (fx+ i 1) ep (u8-vec-set out wp (if lc (lower (at-byte src i)) (at-byte src i))) (fx+ wp 1) lc)))
+
+  ;; Scalar checked new wp, or -1; borrows both buffers without writing.
+  (def mime-emit-type-check ((src &u8-vec) (ts i64) (te i64) (ss i64) (se i64)
+                           (out &u8-vec) (wp i64)) -> i64
+    (let ((n (mime-type-wire-size src ts te ss se)))
+      (if (fits? (u8-vec-len out) wp n) (fx+ wp n) -1)))
+
+  ;; Atomic type emitter: no store occurs on bad source, bad wp, or insufficient space.
+  (def mime-emit-type-into ((src &u8-vec) (ts i64) (te i64) (ss i64) (se i64)
+                          (out !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx< (mime-emit-type-check src ts te ss se out wp) 0) out
+      (let* ((slash (fx+ wp (fx- te ts)))
+             ((o !u8-vec) (u8-vec-set (copy-span src ts te out wp t) slash 47)))
+        (copy-span src ss se o (fx+ slash 1) t))))
+
+  ;; Validate decoded parameter value and count escapes using subtraction-before-addition.
+  (def- body-size ((src &u8-vec) (i i64) (ep i64) (acc i64)) -> i64
+    (decreases (fx- ep i))
+    (cond ((fx>= i ep) acc)
+          ((not (text? (at-byte src i))) -1)
+          (t (let ((step (if (or (fx= (at-byte src i) 34) (fx= (at-byte src i) 92)) 2 1)))
+               (if (fx> acc (fx- 1152921504606846975 step)) -1
+                 (body-size src (fx+ i 1) ep (fx+ acc step)))))))
+
+  ;; Exact canonical '; name=value' size for a decoded value; unescape quoted wire spans first.
+  (def mime-param-wire-size ((src &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64)) -> i64
+    (if (or (not (identifier? src ns ne)) (not (bounds? (u8-vec-len src) vs ve))) -1
+      (let* ((tok (and (fx> ve vs) (fx= (token-end src vs ve vs (fx- ve vs)) ve)))
+             (base (fx+ 3 (fx- ne ns)))
+             (vsize (body-size src vs ve (if tok 0 2))))
+        (if (or (fx< vsize 0) (fx> vsize (fx- 1152921504606846975 base))) -1 (fx+ base vsize)))))
+
+  ;; Escape DQUOTE/backslash in a prevalidated decoded value, preserving its byte case.
+  (def- escape-body ((src &u8-vec) (i i64) (ep i64) (out !u8-vec) (wp i64)) -> !u8-vec
+    (decreases (fx- ep i))
+    (if (fx>= i ep) (u8-vec-set out wp 34)
+      (let ((b (at-byte src i)))
+        (if (or (fx= b 34) (fx= b 92))
+          (escape-body src (fx+ i 1) ep (u8-vec-set (u8-vec-set out wp 92) (fx+ wp 1) b) (fx+ wp 2))
+          (escape-body src (fx+ i 1) ep (u8-vec-set out wp b) (fx+ wp 1))))))
+
+  ;; Scalar checked parameter new wp, or -1, with exact-fit and no writes.
+  (def mime-emit-param-check ((src &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64)
+                            (out &u8-vec) (wp i64)) -> i64
+    (let ((n (mime-param-wire-size src ns ne vs ve)))
+      (if (fits? (u8-vec-len out) wp n) (fx+ wp n) -1)))
+
+  ;; Atomic emitter takes a decoded value (unescape quoted wire spans first), with separator.
+  ;; It contains parameter injection; avoiding duplicate names remains the caller's job.
+  (def mime-emit-param-into ((src &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64)
+                           (out !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx< (mime-emit-param-check src ns ne vs ve out wp) 0) out
+      (let* ((eqp (fx+ (fx+ wp 2) (fx- ne ns))) (vp (fx+ eqp 1))
+             ((o !u8-vec) (u8-vec-set (copy-span src ns ne (u8-vec-set (u8-vec-set out wp 59) (fx+ wp 1) 32) (fx+ wp 2) t) eqp 61)))
+        (if (and (fx> ve vs) (fx= (token-end src vs ve vs (fx- ve vs)) ve))
+          (copy-span src vs ve o vp nil)
+          (escape-body src vs ve (u8-vec-set o vp 34) (fx+ vp 1))))))
+)

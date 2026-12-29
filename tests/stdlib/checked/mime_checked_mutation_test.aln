@@ -1,0 +1,89 @@
+#!/usr/bin/env alien-run
+;;; Compile planted MIME faults only in an isolated --lib-dir copy. Every kill must
+;;; compile successfully and fail the real suite with a named assertion or bounds trap.
+(import sh :as sh)
+
+;; Production-only targets, each an exact unique expression, never a shadow implementation.
+(def- faults () -> (list (list str))
+  (list
+    (list "negative-start" "(and (fx>= sp 0) (fx<= sp ep) (fx<= ep n))" "(and (fx<= sp ep) (fx<= ep n))")
+    (list "source-end" "(fx<= sp ep) (fx<= ep n)" "(fx<= sp ep)")
+    (list "source-order" "(fx>= sp 0) (fx<= sp ep)" "(fx>= sp 0)")
+    (list "negative-wp" "(and (fx>= wp 0) (fx<= wp n)" "(and (fx<= wp n)")
+    (list "short-dst" "(fx<= size (fx- n wp))" "t")
+    (list "exact-fit" "(fx<= size (fx- n wp))" "(fx< size (fx- n wp))")
+    (list "lowercase" "(fx+ c 32) c" "c c")
+    (list "slash-token" "(fx= c 33) (fx= c 35)" "(fx= c 47) (fx= c 33) (fx= c 35)")
+    (list "tab-ows" "(or (fx= c 32) (fx= c 9))" "(fx= c 32)")
+    (list "nul-text" "(or (fx= c 9) (and (fx>= c 32)" "(or (fx= c 0) (fx= c 9) (and (fx>= c 32)")
+    (list "del-text" "(fx<= c 255) (not (fx= c 127))" "(fx<= c 255)")
+    (list "control-status" "(control? (at-byte b i))) -11 rc" "(control? (at-byte b i))) -9 rc")
+    (list "quote-close" "((fx= (at-byte b i) 34) (values 0 i))" "((fx= (at-byte b i) 39) (values 0 i))")
+    (list "quoted-value-budget" "((fx>= (fx- i sp) cap) (values -14 i))" "((fx> (fx- i sp) cap) (values -14 i))")
+    (list "quoted-control" "((not (text? (at-byte b i))) (values -11 i))" "((not (text? (at-byte b i))) (values -10 i))")
+    (list "escaped-control" "(values -11 (fx+ i 1))" "(values -10 (fx+ i 1))")
+    (list "escaped-budget" "(fx>= (fx- (fx+ i 1) sp) cap)" "(fx> (fx- (fx+ i 1) sp) cap)")
+    (list "quote-unclosed" "((fx>= i ep) (values -10 i))" "((fx>= i ep) (values 0 (fx- i 1)))")
+    (list "duplicate-case" "(lower (at-byte b a)) (lower (at-byte b p))" "(at-byte b a) (at-byte b p)")
+    (list "reset-slot8" "(fx>= i 12) m" "(fx>= i 8) m")
+    (list "refusal-reset" "(reset-meta m 0)" "m")
+    (list "absolute-offset" "10 off" "10 0")
+    (list "charset-span" "m1 5 vs" "m1 5 ve")
+    (list "boundary-span" "m1 7 vs" "m1 7 ve")
+    (list "parameter-count" "(fx+ (i64-vec-ref m 4) 1)" "(i64-vec-ref m 4)")
+    (list "parameter-limit" "(fx>= (i64-vec-ref m 4) max-params)" "(fx> (i64-vec-ref m 4) max-params)")
+    (list "duplicate-disabled" "(duplicate? b (i64-vec-ref m 3) p ns ne)" "nil")
+    (list "name-length" "(fx> (fx- ne ns) 127)" "(fx> (fx- ne ns) 128)")
+    (list "type-length" "(fx> (fx- te start) 127)" "(fx> (fx- te start) 128)")
+    (list "subtype-length" "(fx> (fx- se ss) 127)" "(fx> (fx- se ss) 128)")
+    (list "equals" "(not (fx= (at-byte b ne) 61))" "(not (fx= (at-byte b ne) 58))")
+    (list "separator" "(not (fx= (at-byte b p) 59))" "(not (fx= (at-byte b p) 44))")
+    (list "value-length" "(fx> (fx- ve v) max-val)" "(fx> (fx- ve v) (fx+ max-val 1))")
+    (list "total-budget" "(fx< max-len (fx- end start))" "nil")
+    (list "meta-size" "(fx< (i64-vec-len meta) 12)" "(fx< (i64-vec-len meta) 11)")
+    (list "emit-body-control" "((not (text? (at-byte src i))) -1)" "((not (text? (at-byte src i))) 0)")
+    (list "escape-byte" "(u8-vec-set out wp 92)" "(u8-vec-set out wp 47)")
+    (list "emit-quote-close" "(fx>= i ep) (u8-vec-set out wp 34)" "(fx>= i ep) (u8-vec-set out wp 39)")))
+
+;; Exact one-site substitution; fail closed on stale or ambiguous mutation targets.
+(def- changed ((source str) (old str) (new str)) -> str
+  (let ((p (string-find source old 0)))
+    (if (or (fx< p 0) (fx>= (string-find source old (fx+ p 1)) 0))
+      (error (cat "MIME_MUTATION_TARGET " old))
+      (cat (sub source 0 p) new (sub source (fx+ p (len old)) (len source))))))
+
+;; Build a real suite with only the scratch library search root, never the production root.
+(def- compile-suite ((alien str) (root str) (bin str)) -> i64 (!exec !try)
+  (let ((r (sh/exec-timeout 60 nil
+             (list alien "--no-cache" "-O2" "--strict-types" "--caps" "none" "--lib-dir" root
+                   "--file" "tests/stdlib/checked/mime_checked_test.aln" "--bin" bin) "")))
+    (if (fx= (at r 0) 0) 0 (error (cat "MIME_MUTATION_COMPILE " (at r 1) (at r 2))))))
+
+;; A kill requires successful compilation and a caller assertion or checked bounds trap.
+(def- kill-loop ((alien str) (root str) (source str) (xs (list (list str))) (n i64)) -> i64 (!io !fs !exec !try)
+  (if (null xs) n
+    (let* ((f (car xs)) (name (car f)) (bin (sh/path-join root (cat "mutant-" name))))
+      (write-file (sh/path-join root "checked_mods/mime_checked.aln") (changed source (cadr f) (car (cddr f))))
+      (compile-suite alien root bin)
+      (let* ((r (sh/exec-timeout 20 nil (list bin "--call" "main") "")) (out (cat (at r 1) (at r 2))))
+        (if (and (not (fx= (at r 0) 0)) (or (fx>= (string-find out "MIME_ASSERT" 0) 0)
+                    (fx>= (string-find out "Index out of bounds" 0) 0)))
+          (progn (print (cat "[KILL] mime_checked " name)) (kill-loop alien root source (cdr xs) (fx+ n 1)))
+          (error (cat "MIME_MUTATION_SURVIVED " name " " out)))))))
+
+;; Scratch copy is unique, automatically removed, and baseline acceptance is mandatory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv))) (alien (if (null args) "build/alien" (car args)))
+         (source (read-file "lib/checked_mods/mime_checked.aln")))
+    (sh/with-temp-dir "mime-checked-mutants"
+      (lambda ((root str)) -> i64
+        (let ((r (sh/exec-timeout 30 nil (list "cp" "-a" "lib/." root) "")))
+          (if (not (fx= (at r 0) 0)) (error "MIME_MUTATION_COPY") 0))
+        (let ((bin (sh/path-join root "baseline")))
+          (compile-suite alien root bin)
+          (let ((r (sh/exec-timeout 20 nil (list bin "--call" "main") "")))
+            (if (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "MIME_CHECKED_OK ALL_TESTS_PASSED" 0) 0))
+              0 (error "MIME_MUTATION_BASELINE"))))
+        (let ((n (kill-loop alien root source (faults) 0)))
+          (if (fx< n 25) (error "MIME_MUTATION_INSUFFICIENT")
+            (progn (print (cat "MIME_MUTATIONS_OK killed=" (str n))) 0)))))))

@@ -401,6 +401,9 @@
 ;;;   ulid_checked strict Crockford ULID validator, exact timestamp/entropy inspector and canonical binary codec;
 ;;;         every native mode, --check-contracts at -O1/-O2, AArch64, compact Wasm32,
 ;;;         exact 0 B allocation delta across 20k calls, and 57 production mutants at each of -O1/-O2.
+;;;   mime_checked Strict zero-GC RFC 2045/6838/9110 Media-Type validator and canonical emitter,
+;;;         native/GC64K, -O1/-O2 --check-contracts, AArch64, compact Wasm32, 0 B reuse delta,
+;;;         and 38 isolated scratch --lib-dir mutation kills.
 ;;;   xml_checked xml_checked XML 1.0 well-formedness and resource-limit validator and canonical escaping
 ;;;         encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under
 ;;;         qemu-aarch64, and Wasm32 compact), plus the scaling of its duplicate-attribute check.
@@ -2001,6 +2004,7 @@
     ((equal name "pdf_checked") '(("329" "gc-probe-warm") ("3290329" "gc-probe-hot")))
     ((equal name "jpeg_checked") '(("146" "probe-zero-alloc-1") ("146000" "probe-zero-alloc-1000")))
     ((equal name "cidr_checked") '(("0" "gc-probe" "--args" "(1)") ("0" "gc-probe" "--args" "(9999)") ("0" "gc-probe-loop")))
+    ((equal name "mime_checked") '(("\"MIME_GC_OK\"" "gc-probe-0") ("\"MIME_GC_OK\"" "gc-probe-10000") ("0" "gc-probe" "--args" "(0)")))
     ((equal name "ulid_checked") '(("0" "gc-probe-0") ("0" "gc-probe-20000") ("0" "gc-probe" "--args" "(0)")))
     ((equal name "glob_checked") '(("1" "gc-probe" "--args" "(1)") ("9999" "gc-probe" "--args" "(9999)")))
     ((equal name "uuid_checked") '(("\"UUID_GC_OK\"" "gc-probe-0") ("\"UUID_GC_OK\"" "gc-probe-10000") ("0" "gc-probe" "--args" "(0)")))
@@ -4152,6 +4156,35 @@
     (run-modes repo-dir alien "semver_checked timed early-reject guard" "tests/stdlib/checked/semver_checked_time_test.aln"
       (list "--strict-types" "--caps" "io") "SEMVER_CHECKED_TIME_OK" (list 'o2))
     (run-semver-checked-alloc repo-dir alien tmp-dir)))
+
+;; Check exact zero allocation over 10000 warm MIME calls, including error paths and both emitters.
+(def- run-mime-alloc ((bin str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((r0 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-0") ""))
+         (r1 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-10000") ""))
+         (s0 (cat (at r0 1) (at r0 2))) (s1 (cat (at r1 1) (at r1 2)))
+         (a0 (stat-figure s0 "ALLOC_BYTES=")) (a1 (stat-figure s1 "ALLOC_BYTES="))
+         (ok (and (fx= (at r0 0) 0) (fx= (at r1 0) 0) (s/contains s0 "MIME_GC_OK")
+                  (s/contains s1 "MIME_GC_OK") (fx> a0 0) (fx= a0 a1))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") "mime_checked 10000-call GC64K allocation delta: "
+                (str (fx- a1 a0)) " B (" (str a0) " vs " (str a1) ")"))
+    (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
+
+;; Full MIME codec matrix, explicit hostile caller contracts, live allocation and planted faults.
+(def- run-mime-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
+  (let* ((file "tests/stdlib/checked/mime_checked_test.aln") (marker "MIME_CHECKED_OK ALL_TESTS_PASSED")
+         (bin (sh/path-join tmp-dir "mime_checked_alloc"))
+         (ran (->> tally
+                (run-opt-fallback-check repo-dir alien "mime_checked module -O2 zero fallback" "lib/checked_mods/mime_checked.aln" nil)
+                (run-checked-codec repo-dir alien tmp-dir "mime_checked" file marker)
+                (run-modes repo-dir alien "mime_checked --check-contracts -O1/-O2" file
+                  (list "--strict-types" "--caps" "none" "--check-contracts") marker (list 'o1 'o2))
+                (run-marker-check repo-dir "mime_checked allocation probe build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin) nil nil)))
+         (allocated (if (sh/file-p bin) (run-mime-alloc bin ran) ran)))
+    (run-marker-check repo-dir "mime_checked 38 scratch --lib-dir mutation kills"
+      (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib"
+            "tests/stdlib/checked/mime_checked_mutation_test.aln" alien)
+      nil "MIME_MUTATIONS_OK" allocated)))
 
 ;; Section sqlite_checked: SQLite3 header and Page-1 B-tree anti-CVE checked codec across -O1/-O2/GC64K,
 ;; -O2 --fail-on-opt-fallback, AArch64 QEMU, and Wasm32 compact.
@@ -7049,6 +7082,7 @@
     (sec "json_checked" '((rat run-checked-codec "json_checked" "tests/stdlib/checked/json_checked_test.aln" "JSON_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section ini_checked: strict INI / .env conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "ini_checked" '((rat run-checked-codec "ini_checked" "tests/stdlib/checked/ini_checked_test.aln" "INI_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "mime_checked" run-mime-checked)
     ;; ULID strict bounds, exact words, canonical codec, allocation and scratch production mutations.
     (sec "ulid_checked" '((rat run-checked-codec "ulid_checked" "tests/stdlib/checked/ulid_checked_test.aln" "ULID_CHECKED_OK ALL_TESTS_PASSED")
       (ra run-modes "ulid_checked --check-contracts" "tests/stdlib/checked/ulid_checked_test.aln"
@@ -7636,7 +7670,7 @@
            (list "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "peg"
+    "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "sexp_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
@@ -7731,7 +7765,7 @@
    (append (media-sections)
            (list "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
 
 ;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,
@@ -8380,7 +8414,7 @@
     (cond
       ((or (null split) (not (valid-sections-in-idx-p sections idx (fx= cid 0))))
        (progn
-         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|semver_checked|http1|base64|csv|template|glob|cbor|xml|cidr|cidr_checked|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|url_checked|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|uuid_checked|ulid_checked|json_pointer_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|utf8_checked|sexp_checked|glob_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa|rfc3339_checked] ..."))
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|semver_checked|http1|base64|csv|template|glob|cbor|xml|cidr|cidr_checked|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|mime_checked|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|url_checked|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|uuid_checked|ulid_checked|json_pointer_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|utf8_checked|sexp_checked|glob_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa|rfc3339_checked] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn

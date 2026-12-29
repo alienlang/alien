@@ -1,0 +1,537 @@
+;;; RFC 9110/2045/6838 MIME checked wire regression, parity and allocation suite.
+;;; Run under --caps none --strict-types, all native modes and --check-contracts.
+(import mime_checked :as mc)
+(import http.mime :as mime)
+(import result :as res)
+
+;; Thread affine metadata in let, since bind disallows unique binders.
+(defmacro with-meta (bindings call &rest body)
+  (let* ((rc (car (car bindings))) (m (car (cadr bindings)))
+         (args (append (reverse (cdr (reverse (cdr call)))) (list 'mime-test-meta))))
+    `(let* (((mime-test-meta !i64-vec) ,(car (reverse call)))
+            (mime-test-pre ,(cons 'mc/mime-validate-check args))
+            ((,m !i64-vec) ,(cons 'mc/mime-validate-into args))
+            (,rc (if (fx< mime-test-pre 0) -1 (mc/mime-meta-rc ,m)))) ,@body)))
+
+;; Borrow-check before consuming an emitter destination, keeping ownership.
+(defmacro with-emit (bindings call &rest body)
+  (let* ((rc (car (car bindings))) (out (car (cadr bindings))) (rev (reverse (cdr call)))
+         (args (append (reverse (cddr rev)) (list 'mime-test-out (car rev))))
+         (check-name (if (or (eq (car call) 'mc/mime-emit-type-into) (eq (car call) 'mime_checked/mime-emit-type-into)) 'mc/mime-emit-type-check 'mc/mime-emit-param-check)))
+    `(let* (((mime-test-out !u8-vec) ,(cadr rev))
+            (,rc ,(cons check-name args)) ((,out !u8-vec) ,(cons (car call) args))) ,@body)))
+
+;; Report a named mismatch without allocating on a successful assertion.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat "MIME_ASSERT " name " got=" (str got) " want=" (str want)))))
+
+;; Boolean assertion used for independent oracle and canary checks.
+(def- yes! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "MIME_ASSERT " name))))
+
+;; Copy fixture bytes into a fresh caller-owned buffer.
+(def- copy-str ((s str) (i i64) (b !u8-vec)) -> !u8-vec
+  (if (fx>= i (len s)) b (copy-str s (fx+ i 1) (u8-vec-set b i (byte s i)))))
+
+;; Fixture adapter; allocations remain outside all reusable probes.
+(def- bytes ((s str)) -> !u8-vec (copy-str s 0 (u8-vec-make (len s) 0)))
+
+;; Read the exact emitter slice into a string for independent parity.
+(def- text ((b &u8-vec) (i i64) (end i64) (o !strbuf)) -> str
+  (if (fx>= i end) (strbuf-to-str o) (text b (fx+ i 1) end (strbuf-push-byte! o (u8-vec-ref b i)))))
+
+;; Check a whole destination or metadata tail against a canary byte.
+(def- canary? ((b &u8-vec) (i i64) (end i64)) -> bool
+  (or (fx>= i end) (and (fx= (u8-vec-ref b i) 165) (canary? b (fx+ i 1) end))))
+
+;; All failed wire fields must reset, with no stale partial parse on refusal.
+(def- reset? ((m &i64-vec) (i i64)) -> bool
+  (or (fx= i 9) (and (fx= (i64-vec-ref m i) -1) (reset? m (fx+ i 1)))))
+
+;; Every error fixture runs at nonzero start, with a dirty 12-slot meta and tail canaries.
+(def- case! ((s str) (cap i64) (pc i64) (vc i64) (want i64) (off i64)) -> i64
+  (let* ((b (bytes (cat "BAD" s "\r\n"))) (end (fx+ 3 (len s))))
+    (with-meta ((rc i64) (m i64-vec)) (mc/mime-validate-into b 3 end cap pc vc (i64-vec-make 14 165))
+      (eq! s rc want)
+      (eq! "status" (mc/mime-meta-rc m) want)
+      (eq! "tail12" (i64-vec-ref m 12) 165)
+      (eq! "tail13" (i64-vec-ref m 13) 165)
+      (if (fx< want 0)
+        (progn (eq! "offset" (i64-vec-ref m 10) (fx+ off 3))
+               (yes! "full-reset" (reset? m 0)) (eq! "consumed-reset" (i64-vec-ref m 11) -1))
+        (progn (eq! "success-offset" (i64-vec-ref m 10) -1)
+               (eq! "consumed" (i64-vec-ref m 11) (len s)))))))
+
+;; Default-budget success fixture.
+(def- good! ((s str)) -> i64 (case! s 65536 64 65536 0 -1))
+
+;; Default-budget error fixture, checking exact left-to-right error location.
+(def- bad! ((s str) (rc i64) (off i64)) -> i64 (case! s 65536 64 65536 rc off))
+
+;; Build boundary-length identifiers without a giant embedded constant.
+(def- repeat-a ((n i64) (o !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str o) (repeat-a (fx- n 1) (strbuf-push-byte! o 97))))
+
+;; Valid grammar, OWS positions, quoted-pairs, empty quotes and extraction fixtures.
+(def- grammar () -> i64
+  (good! "text/plain")
+  (good! "TEXT/PLAIN; CHARSET=UTF-8; boundary=abc")
+  (good! "application/vnd.example+json; x=one \t; y=two")
+  (good! "text/plain \t; \tx=one")
+  (good! "text/plain;x=\"\"")
+  (good! "text/plain;x=\"a ; = b\"")
+  (good! "text/plain;x=\"a\\\"b\\\\c\"")
+  (good! "text/plain;x=\"a\tb\"")
+  (good! (cat "text/plain;x=\"" (bytes-byte 128) (bytes-byte 255) "\""))
+  (bad! "" -3 0)
+  (bad! "/plain" -3 0)
+  (bad! " text/plain" -3 0)
+  (bad! "text" -4 4)
+  (bad! "text /plain" -4 4)
+  (bad! "text/ plain" -5 5)
+  (bad! "text/" -5 5)
+  (bad! "text//plain" -5 5)
+  (bad! "text/plain " -6 10)
+  (bad! "text/plain,x=y" -6 10)
+  (bad! "text/plain x=y" -6 11)
+  (bad! "text/plain;" -7 11)
+  (bad! "text/plain; \t" -7 13)
+  (bad! "text/plain;;x=y" -7 11)
+  (bad! "text/plain;=x" -7 11)
+  (bad! "text/plain;x" -8 12)
+  (bad! "text/plain;x =y" -8 12)
+  (bad! "text/plain;x=" -9 13)
+  (bad! "text/plain;x= y" -9 13)
+  (bad! "text/plain;x=;y=z" -9 13)
+  (bad! "text/plain;x=\"unclosed" -10 22)
+  (bad! "text/plain;x=\"a\\" -10 16)
+  (bad! "text/plain;x=\"a\"b" -6 16)
+  (bad! "text/plain;x=\"a\";" -7 17)
+  (bad! "text/plain;x=y;X=z" -15 15)
+  (bad! "text/plain;x=\"a;b=1\";X=z" -15 21)
+  (bad! "text/plain;CHARSET=x;charset=y" -15 21)
+  (bad! "text/plain\r\nX: evil" -11 10)
+  (bad! "text/plain;x=\"a\r\nb\"" -11 15)
+  (bad! "text/plain;x=\"a\\\nb\"" -11 16)
+  (bad! (cat "text/plain;x=y" (bytes-byte 0)) -11 14)
+  (bad! (cat "text/plain;x=\"" (bytes-byte 0) "\"") -11 14)
+  (bad! "text /plain\r\n" -4 4)
+  0)
+
+;; Duplicate scanning must reach later names and skip long quoted bodies without prefix aliases.
+(def- duplicates () -> i64
+  (bad! "a/b; a=1; b=2; B=3" -15 15)
+  (good! "a/b; x=1; xy=2")
+  (good! "a/b; xy=1; x=2")
+  (bad! "a/b; q=\"123456\"; q=2" -15 17)
+  (bad! "a/b; q=\"123456\"; x=1; X=2" -15 22)
+  (bad! "a/b;z=1;Z=2" -15 8)
+  (good! "a/b;^=1;~=2")
+  (bad! "a/b;a=1;b=2;c=3;C=4" -15 16)
+  (bad! "a/b; q=\"123456;y=1\"; x=1; X=2" -15 26)
+  (bad! "a/b; q=123456789; x=1; X=2" -15 23)
+  (with-meta ((rc i64) (m i64-vec))
+    (mc/mime-validate-into (bytes ";x=1a/b;x=2") 4 11 100 2 10 (mc/mime-meta-new))
+    (eq! "duplicate-before-start" rc 0)
+    (eq! "slice-param-count" (i64-vec-ref m 4) 1)
+    (eq! "slice-consumed" (i64-vec-ref m 11) 7))
+  0)
+
+;; Only complete charset/boundary names may fill either optional raw-body span.
+(def- isolated! ((s str)) -> i64
+  (with-meta ((rc i64) (m i64-vec))
+    (mc/mime-validate-into (bytes s) 0 (len s) 100 2 10 (mc/mime-meta-new))
+    (eq! "isolated-valid" rc 0)
+    (eq! "isolated-count" (i64-vec-ref m 4) 1)
+    (eq! s (i64-vec-ref m 5) -1) (eq! s (i64-vec-ref m 6) -1)
+    (eq! s (i64-vec-ref m 7) -1) (eq! s (i64-vec-ref m 8) -1)))
+
+;; Prefixes, equal-length nonmatches and suffixes cannot alias reserved metadata names.
+(def- isolation () -> i64
+  (isolated! "a/b; c=1") (isolated! "a/b; char=1")
+  (isolated! "a/b; charset2=1") (isolated! "a/b; cabcdef=1")
+  (isolated! "a/b; b=1") (isolated! "a/b; bound=1") (isolated! "a/b; boundary2=1")
+  (good! "a/b;boundary=\"\"")
+  (good! (cat "a/b;boundary=" (repeat-a 71 (strbuf-new 71))))
+  0)
+
+;; A non-NUL byte after an explicit slice end must not satisfy missing grammar.
+(def- cut! ((s str) (end i64) (want i64) (off i64)) -> i64
+  (let* ((b (bytes (cat "BAD" s "\r\n"))) (ep (fx+ 3 end)))
+    (yes! "cut-non-nul" (fx> (u8-vec-ref b ep) 0))
+    (with-meta ((rc i64) (m i64-vec)) (mc/mime-validate-into b 3 ep 100 2 10 (i64-vec-make 14 165))
+      (eq! s rc want) (eq! "cut-status" (mc/mime-meta-rc m) want)
+      (eq! "cut-offset" (i64-vec-ref m 10) (fx+ 3 off))
+      (yes! "cut-reset" (reset? m 0)) (eq! "cut-consumed-reset" (i64-vec-ref m 11) -1)
+      (eq! "cut-tail12" (i64-vec-ref m 12) 165) (eq! "cut-tail13" (i64-vec-ref m 13) 165))))
+
+;; Syntax bytes immediately beyond an explicit end cannot affect tokens, quotes or separators.
+(def- behind-end! ((suffix str)) -> i64
+  (let ((b (bytes (cat "BADa/b" suffix))))
+    (with-meta ((rc i64) (m i64-vec)) (mc/mime-validate-into b 3 6 100 2 10 (mc/mime-meta-new))
+      (eq! "behind-end" rc 0) (eq! "behind-subtype-end" (i64-vec-ref m 3) 6)
+      (eq! "behind-count" (i64-vec-ref m 4) 0) (eq! "behind-consumed" (i64-vec-ref m 11) 3)))
+  (let* ((s "a/b;boundary=\"v\"") (end (fx+ 3 (len s))) (b (bytes (cat "BAD" s suffix))))
+    (with-meta ((rc i64) (m i64-vec)) (mc/mime-validate-into b 3 end 100 2 10 (mc/mime-meta-new))
+      (eq! "behind-quote" rc 0) (eq! "behind-quote-count" (i64-vec-ref m 4) 1)
+      (eq! "behind-quote-end" (i64-vec-ref m 8) (fx- end 1)))))
+
+;; Exact status checks distinguish accepted tchars, forbidden CTLs/DEL and legal OWS HTAB.
+(def- exact-classes () -> i64
+  (good! "Z/b") (good! "a/Z") (good! "a/b;Z=v")
+  (good! "^/b") (good! "a/^") (good! "a/b;^=v")
+  (cut! "a/b" 1 -4 1) (cut! "a/b;x=y" 5 -8 5)
+  (cut! "a/b;x=\"y\"" 6 -9 6) (cut! "a/b; x=1" 4 -7 4)
+  (bad! (cat "a/b" (bytes-byte 1)) -11 3)
+  (bad! "a/bZ/" -6 4) (bad! "a/b^/" -6 4)
+  (bad! "a/b;Z" -8 5) (bad! "a/b;^" -8 5)
+  (bad! (cat (bytes-byte 31) "/b") -11 0)
+  (bad! (cat "a/" (bytes-byte 31)) -11 2)
+  (bad! (cat "a/b;" (bytes-byte 31) "=v") -11 4)
+  (bad! (cat "a" (bytes-byte 31) "/b") -11 1)
+  (bad! (cat "a/b;x" (bytes-byte 31) "=v") -11 5)
+  (bad! (cat "a/b" (bytes-byte 31)) -11 3)
+  (bad! (cat (bytes-byte 127) "/b") -11 0)
+  (bad! (cat "a/" (bytes-byte 127)) -11 2)
+  (bad! (cat "a/b;" (bytes-byte 127) "=v") -11 4)
+  (bad! (cat "a" (bytes-byte 127) "/b") -11 1)
+  (bad! (cat "a/b;x" (bytes-byte 127) "=v") -11 5)
+  (bad! (cat "a/b" (bytes-byte 127)) -11 3)
+  (bad! "\t/b" -3 0) (bad! "a/\t" -5 2) (bad! "a/b;\t=v" -7 5)
+  (bad! "a\t/b" -4 1) (bad! "a/b;x\t=v" -8 5) (bad! "a/b\t" -6 3)
+  (behind-end! ";") (behind-end! "/") (behind-end! "=")
+  (behind-end! "\"") (behind-end! " ")
+  0)
+
+;; Inclusive identifier limits, per-value raw budgets, and total budget precedence.
+(def- limits () -> i64
+  (let* ((a127 (repeat-a 127 (strbuf-new 127))) (a128 (cat a127 "a")))
+    (good! (cat a127 "/" a127))
+    (good! (cat "a/b;" a127 "=v"))
+    (bad! (cat a128 "/b") -12 127)
+    (bad! (cat "a/" a128) -12 129)
+    (bad! (cat "a/b;" a128 "=v") -12 131)
+    (case! (cat "a/b;" a128 "=v") 65536 0 65536 -13 4))
+  (case! "a/b" 3 0 0 0 -1)
+  (case! "a/b" 2 0 0 -2 2)
+  (case! "a/b" 0 0 0 -2 0)
+  (case! "a /b" 2 0 0 -4 1)
+  (case! "a/b;x=one" 9 1 3 0 -1)
+  (case! "a/b;x=one" 8 1 3 -2 8)
+  (case! "a/b;x=one" 9 0 3 -13 4)
+  (case! "a/b;x=one" 9 1 2 -14 8)
+  (case! "a/b;x=one" 9 1 0 -14 6)
+  (case! "a/b;x=\"\"" 8 1 0 0 -1)
+  (case! "a/b;x=\"a\"" 9 1 1 0 -1)
+  (case! "a/b;x=\"ab\"" 10 1 1 -14 8)
+  (case! "a/b;x=\"\\a\"" 10 1 2 0 -1)
+  (case! "a/b;x=\"\\a\"" 10 1 1 -14 8)
+  (case! "a/b;x=\"\\a\"" 8 1 2 -2 8)
+  (case! "a/b;x=\"ab\"" 8 1 2 -2 8)
+  (case! "a/b;x=y;z=w" 11 1 3 -13 8)
+  (case! "a/b;x=y;xZ=w" 9 2 3 -2 9)
+  (case! "a/b;x=y;x=w" 9 2 3 -2 9)
+  0)
+
+;; Canary-checked invalid bounds must return -1 without touching a single meta slot.
+(def- invalid! ((sp i64) (ep i64) (cap i64) (pc i64) (vc i64) (ml i64)) -> i64
+  (with-meta ((rc i64) (m i64-vec)) (mc/mime-validate-into (bytes "a/b") sp ep cap pc vc (i64-vec-make ml 165))
+    (eq! "invalid-args" rc -1)
+    (eq! "invalid-untouched" (i64-vec-ref m 0) 165)
+    (eq! "invalid-last" (i64-vec-ref m (fx- ml 1)) 165)))
+
+;; Allocating wrappers must reject all three invalid-bound classes, not hide them as success.
+(def- wrapper-bad! ((sp i64) (ep i64)) -> i64
+  (let ((b (bytes "a/b")))
+    (eq! "wrapper-bounds-status" (mc/mime-validate b sp ep 100 2 10) -1)
+    (yes! "wrapper-bounds-bool" (not (mc/mime-valid? b sp ep 100 2 10)))))
+
+;; Reuse the same buffer across acceptance, wire refusal, invalid bounds, and acceptance.
+(def- metadata () -> i64
+  (wrapper-bad! -1 3) (wrapper-bad! 0 4) (wrapper-bad! 2 1)
+  (invalid! -1 3 100 1 10 12)
+  (invalid! 0 4 100 1 10 12)
+  (invalid! 2 1 100 1 10 12)
+  (invalid! 0 3 -1 1 10 12)
+  (invalid! 0 3 100 -1 10 12)
+  (invalid! 0 3 100 65 10 12)
+  (invalid! 0 3 100 1 -1 12)
+  (invalid! 0 3 100 1 10 11)
+  (invalid! -1152921504606846976 3 100 1 10 12)
+  (invalid! 0 1152921504606846975 100 1 10 12)
+  (eq! "zero-meta-status" (mc/mime-meta-rc (i64-vec-make 0 0)) -1)
+  (eq! "ten-meta-status" (mc/mime-meta-rc (i64-vec-make 10 165)) -1)
+  (eq! "eleven-meta-status" (mc/mime-meta-rc (i64-vec-make 11 165)) -1)
+  (eq! "wrapper-wire-error" (mc/mime-validate (bytes "a/b;z=1;Z=2") 0 11 100 2 10) -15)
+  (with-meta ((rc i64) (m i64-vec)) (mc/mime-validate-into (bytes "a/b") 0 3 10 0 0 (mc/mime-meta-new))
+    (eq! "initial" rc 0)
+    (with-meta ((r2 i64) (m2 i64-vec))
+      (mc/mime-validate-into (bytes "XXTEXT/PLAIN; CHARSET=\"UTF-8\"; Boundary=abYY") 2 42 100 2 10 m)
+      (eq! "extract" r2 0)
+      (eq! "type-start" (i64-vec-ref m2 0) 2)
+      (eq! "type-end" (i64-vec-ref m2 1) 6)
+      (eq! "sub-start" (i64-vec-ref m2 2) 7)
+      (eq! "sub-end" (i64-vec-ref m2 3) 12)
+      (eq! "count" (i64-vec-ref m2 4) 2)
+      (eq! "charset-start" (i64-vec-ref m2 5) 23)
+      (eq! "charset-end" (i64-vec-ref m2 6) 28)
+      (eq! "boundary-start" (i64-vec-ref m2 7) 40)
+      (eq! "boundary-end" (i64-vec-ref m2 8) 42)
+      (with-meta ((r3 i64) (m3 i64-vec)) (mc/mime-validate-into (bytes "a/b;x=y;x=z") 0 11 100 2 10 m2)
+        (eq! "mid-refusal" r3 -15)
+        (yes! "mid-reset" (reset? m3 0))
+        (with-meta ((r4 i64) (m4 i64-vec)) (mc/mime-validate-into (bytes "a/b") -1 3 100 2 10 m3)
+          (eq! "invalid-reuse" r4 -1)
+          (eq! "invalid-preserves-error" (mc/mime-meta-rc m4) -15)
+          (with-meta ((r5 i64) (m5 i64-vec)) (mc/mime-validate-into (bytes "a/b") 0 3 100 2 10 m4)
+            (eq! "reuse-ok" r5 0)
+            (eq! "reuse-no-charset" (i64-vec-ref m5 5) -1)
+            (eq! "reuse-no-boundary" (i64-vec-ref m5 7) -1)
+            (eq! "reuse-count" (i64-vec-ref m5 4) 0))))))
+  0)
+
+;; Independent membership oracle for all 256 byte values, separate from production predicates.
+(def- oracle-token? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+      (fx>= (bytes-find-byte "!#$%&'*+-.^_`|~" 0 b) 0)))
+
+;; Exhaust all byte classes in every token role and quoted-pair/text role.
+(def- classes ((i i64)) -> i64
+  (if (fx>= i 256) 0
+    (let* ((s (bytes-byte i)) (tok (oracle-token? i))
+           (qok (or (fx= i 9) (and (fx>= i 32) (not (fx= i 127)))))
+           (ts (bytes (cat s "/b"))) (ss (bytes (cat "a/" s))) (ns (bytes (cat "a/b;" s "=v")))
+           (vs (bytes (cat "a/b;x=" s))) (qs (bytes (cat "a/b;x=\"\\" s "\""))))
+      (yes! "class-type" (equal (mc/mime-valid? ts 0 3 100 1 10) tok))
+      (yes! "class-subtype" (equal (mc/mime-valid? ss 0 3 100 1 10) tok))
+      (yes! "class-name" (equal (mc/mime-valid? ns 0 7 100 1 10) tok))
+      (yes! "class-value" (equal (mc/mime-valid? vs 0 7 100 1 10) tok))
+      (yes! "class-pair" (equal (mc/mime-valid? qs 0 10 100 1 10) qok))
+      (if (or (fx= i 34) (fx= i 92)) 0
+        (let ((qb (bytes (cat "a/b;x=\"" s "\""))))
+          (yes! "class-qdtext" (equal (mc/mime-valid? qb 0 9 100 1 10) qok))))
+      (classes (fx+ i 1)))))
+
+;; Check exact-fit, nonzero wp, canaries, and an independent high-level parser round trip.
+(def- emit! ((name str) (value str) (want str)) -> i64
+  (let* ((src (bytes (cat "XX" name value "YY"))) (ne (fx+ 2 (len name))) (ve (fx+ ne (len value)))
+         (n (mc/mime-param-wire-size src 2 ne ne ve)))
+    (eq! "param-size" n (len want))
+    (with-emit ((wp i64) (o u8-vec)) (mc/mime-emit-param-into src 2 ne ne ve (u8-vec-make (fx+ n 4) 165) 2)
+      (eq! "param-wp" wp (fx+ n 2))
+      (yes! "param-prefix" (canary? o 0 2))
+      (yes! "param-suffix" (canary? o wp (u8-vec-len o)))
+      (yes! "param-text" (equal (text o 2 wp (strbuf-new n)) want))
+      (good! (cat "a/b" (text o 2 wp (strbuf-new n))))
+      (match (mime/media-type-parse (cat "a/b" want))
+        ((res/Err e) (error (cat "MIME_ASSERT emit-parity " e)))
+        ((res/Ok mt)
+         (match (mime/media-type-param mt name)
+           ((res/None) (error "MIME_ASSERT missing-param"))
+           ((res/Some v) (yes! "decoded-value" (equal v value)))))))
+    (with-emit ((wp i64) (o u8-vec)) (mc/mime-emit-param-into src 2 ne ne ve (u8-vec-make (fx+ n 2) 165) 2)
+      (eq! "exact-fit" wp (fx+ n 2)))
+    (with-emit ((wp i64) (o u8-vec)) (mc/mime-emit-param-into src 2 ne ne ve (u8-vec-make (fx+ n 1) 165) 2)
+      (eq! "short-fit" wp -1) (yes! "short-untouched" (canary? o 0 (u8-vec-len o))))))
+
+;; Every invalid source/destination path in both emitters must leave all bytes untouched.
+(def- emit-bad! ((src str) (ns i64) (ne i64) (vs i64) (ve i64) (wp i64)) -> i64
+  (let ((b (bytes src)))
+    (with-emit ((rc i64) (o u8-vec)) (mc/mime-emit-param-into b ns ne vs ve (u8-vec-make 64 165) wp)
+      (eq! "param-refuse" rc -1) (yes! "param-atomic" (canary? o 0 64)))
+    (with-emit ((rc i64) (o u8-vec)) (mc/mime-emit-type-into b ns ne vs ve (u8-vec-make 64 165) wp)
+      (eq! "type-refuse" rc -1) (yes! "type-atomic" (canary? o 0 64)))))
+
+;; Large destinations isolate the 127-byte identifier rule from destination-room refusals.
+(def- emit-length! ((n i64) (accept bool)) -> i64
+  (let* ((a (repeat-a n (strbuf-new n))) (src (bytes (cat "XX" a "vYY")))
+         (ne (fx+ 2 n)) (ve (fx+ ne 1)))
+    (eq! "length-param-size" (mc/mime-param-wire-size src 2 ne ne ve) (if accept (fx+ n 4) -1))
+    (eq! "length-type-size" (mc/mime-type-wire-size src 2 ne ne ve) (if accept (fx+ n 2) -1))
+    (eq! "length-subtype-size" (mc/mime-type-wire-size src ne ve 2 ne) (if accept (fx+ n 2) -1))
+    (with-emit ((wp i64) (o u8-vec)) (mc/mime-emit-param-into src 2 ne ne ve (u8-vec-make 300 165) 2)
+      (eq! "length-param-wp" wp (if accept (fx+ n 6) -1))
+      (if accept
+        (progn (yes! "length-param-wire" (equal (text o 2 wp (strbuf-new 140)) (cat "; " a "=v")))
+               (yes! "length-param-tail" (canary? o wp 300)) (yes! "length-param-prefix" (canary? o 0 2)))
+        (yes! "length-param-atomic" (canary? o 0 300))))
+    (with-emit ((wp i64) (o u8-vec)) (mc/mime-emit-type-into src 2 ne ne ve (u8-vec-make 300 165) 2)
+      (eq! "length-type-wp" wp (if accept (fx+ n 4) -1))
+      (if accept
+        (progn (yes! "length-type-wire" (equal (text o 2 wp (strbuf-new 140)) (cat a "/v")))
+               (yes! "length-type-tail" (canary? o wp 300)) (yes! "length-type-prefix" (canary? o 0 2)))
+        (yes! "length-type-atomic" (canary? o 0 300))))
+    (with-emit ((wp i64) (o u8-vec)) (mc/mime-emit-type-into src ne ve 2 ne (u8-vec-make 300 165) 2)
+      (eq! "length-subtype-wp" wp (if accept (fx+ n 4) -1))
+      (if accept
+        (progn (yes! "length-subtype-wire" (equal (text o 2 wp (strbuf-new 140)) (cat "v/" a)))
+               (yes! "length-subtype-tail" (canary? o wp 300)) (yes! "length-subtype-prefix" (canary? o 0 2)))
+        (yes! "length-subtype-atomic" (canary? o 0 300))))))
+
+;; Header and parameter injection must be rejected or safely contained in quotes.
+(def- emitters () -> i64
+  (emit! "CHARSET" "UTF-8" "; charset=UTF-8")
+  (emit! "Boundary" "" "; boundary=\"\"")
+  (emit! "X" "a b" "; x=\"a b\"")
+  (emit! "Q" "v" "; q=v")
+  (emit! "X" "a;b=c" "; x=\"a;b=c\"")
+  (emit! "X" "a\"b\\c" "; x=\"a\\\"b\\\\c\"")
+  (emit! "X" "\t" "; x=\"\t\"")
+  (emit! "X" (cat (bytes-byte 128) (bytes-byte 255)) (cat "; x=\"" (bytes-byte 128) (bytes-byte 255) "\""))
+  (emit-bad! "Xv" -1 1 1 2 0)
+  (emit-bad! "Xv" 0 0 1 2 0)
+  (emit-bad! "Xv" 1 0 1 2 0)
+  (emit-bad! "Xv" 0 1 1 3 0)
+  (emit-bad! "Xv" 0 1 -1 2 0)
+  (emit-bad! "Xv" 0 1 2 1 0)
+  (emit-bad! "Xv" 0 1 1 2 -1)
+  (emit-bad! "Xv" 0 1 1 2 65)
+  (emit-bad! "Xv" 0 1 1 2 1152921504606846975)
+  (emit-bad! "X;v" 0 2 2 3 0)
+  (emit-bad! "XX;v" 2 3 3 4 2)
+  (emit-bad! "XXX\r" 2 3 3 4 2)
+  (emit-bad! "XXXv" 2 3 3 5 2)
+  (emit-length! 127 t) (emit-length! 128 nil)
+  (emit-bad! "X\r\n" 0 1 1 3 0)
+  (emit-bad! (cat "X" (bytes-byte 0)) 0 1 1 2 0)
+  (emit-bad! (cat "X" (bytes-byte 127)) 0 1 1 2 0)
+  (emit-bad! (cat (repeat-a 128 (strbuf-new 128)) "v") 0 128 128 129 0)
+  (let ((src (bytes "XXTEXTPLAINYY")))
+    (eq! "type-size" (mc/mime-type-wire-size src 2 6 6 11) 10)
+    (with-emit ((wp i64) (o u8-vec)) (mc/mime-emit-type-into src 2 6 6 11 (u8-vec-make 14 165) 2)
+      (eq! "type-wp" wp 12)
+      (yes! "type-wire" (equal (text o 2 wp (strbuf-new 10)) "text/plain"))
+      (yes! "type-prefix" (canary? o 0 2)) (yes! "type-suffix" (canary? o 12 14)))
+    (with-emit ((wp i64) (o u8-vec)) (mc/mime-emit-type-into src 2 6 6 11 (u8-vec-make 12 165) 2)
+      (eq! "type-exact" wp 12))
+    (with-emit ((wp i64) (o u8-vec)) (mc/mime-emit-type-into src 2 6 6 11 (u8-vec-make 11 165) 2)
+      (eq! "type-short" wp -1) (yes! "type-short-atomic" (canary? o 0 11))))
+  0)
+
+;; Independent parser confirms the decoded meaning of the exact emitted media-type span.
+(def- decoded! ((wire str) (name str) (want str)) -> i64
+  (match (mime/media-type-parse wire)
+    ((res/Err e) (error (cat "MIME_ASSERT roundtrip-parse " e)))
+    ((res/Ok mt)
+     (match (mime/media-type-param mt name)
+       ((res/None) (error "MIME_ASSERT roundtrip-missing"))
+       ((res/Some v) (yes! "roundtrip-decoded" (equal v want)))))))
+
+;; Read plain spans directly; escaped wire spans instead encode their literal backslashes again.
+(def- raw-roundtrip! ((s str) (slot i64) (ns i64) (ne i64) (want str) (value str)) -> i64
+  (let ((src (bytes s)))
+    (with-meta ((rc i64) (m i64-vec)) (mc/mime-validate-into src 0 (len s) 100 2 20 (mc/mime-meta-new))
+      (eq! "roundtrip-read" rc 0)
+      (let* ((vs (i64-vec-ref m slot)) (ve (i64-vec-ref m (fx+ slot 1)))
+             (n (mc/mime-param-wire-size src ns ne vs ve)))
+        (eq! "roundtrip-size" n (fx- (len want) 3))
+        (with-emit ((wp i64) (o u8-vec))
+          (mc/mime-emit-type-into src (i64-vec-ref m 0) (i64-vec-ref m 1)
+            (i64-vec-ref m 2) (i64-vec-ref m 3) (u8-vec-make (len want) 165) 0)
+          (eq! "roundtrip-type-wp" wp 3)
+          (with-emit ((end i64) (out u8-vec)) (mc/mime-emit-param-into src ns ne vs ve o wp)
+            (eq! "roundtrip-end" end (len want))
+            (let ((wire (text out 0 end (strbuf-new end))))
+              (yes! "roundtrip-wire" (equal wire want))
+              (decoded! wire (text src ns ne (strbuf-new 8)) value)
+              (good! wire))))))))
+
+;; Caller-side decoding by the independent reader restores the original escaped value on writing.
+(def- decoded-roundtrip () -> i64
+  (let* ((s "a/b; boundary=\"x\\\"y\"") (src (bytes s)))
+    (with-meta ((rc i64) (m i64-vec)) (mc/mime-validate-into src 0 (len s) 100 2 20 (mc/mime-meta-new))
+      (eq! "escaped-read" rc 0)
+      (yes! "escaped-raw-slot" (equal (text src (i64-vec-ref m 7) (i64-vec-ref m 8) (strbuf-new 8)) "x\\\"y"))
+      (match (mime/media-type-parse s)
+        ((res/Err e) (error (cat "MIME_ASSERT decode-source " e)))
+        ((res/Ok mt)
+         (match (mime/media-type-param mt "boundary")
+           ((res/None) (error "MIME_ASSERT decode-missing"))
+           ((res/Some value)
+            (yes! "source-decoded" (equal value "x\"y"))
+            (let* ((b (bytes (cat "boundary" value))) (n (mc/mime-param-wire-size b 0 8 8 (u8-vec-len b))))
+              (eq! "decoded-param-size" n (fx- (len s) 3))
+              (with-emit ((wp i64) (o u8-vec))
+                (mc/mime-emit-type-into src (i64-vec-ref m 0) (i64-vec-ref m 1)
+                  (i64-vec-ref m 2) (i64-vec-ref m 3) (u8-vec-make (len s) 165) 0)
+                (with-emit ((end i64) (out u8-vec)) (mc/mime-emit-param-into b 0 8 8 (u8-vec-len b) o wp)
+                  (eq! "decoded-roundtrip-end" end (len s))
+                  (let ((wire (text out 0 end (strbuf-new end))))
+                    (yes! "decoded-roundtrip-wire" (equal wire s))
+                    (decoded! wire "boundary" value) (good! wire)))))))))))
+  0)
+
+;; Both optional slot pairs support plain round trips; escaped bodies require prior decoding.
+(def- roundtrips () -> i64
+  (raw-roundtrip! "a/b; charset=UTF-8" 5 5 12 "a/b; charset=UTF-8" "UTF-8")
+  (raw-roundtrip! "a/b; boundary=abc" 7 5 13 "a/b; boundary=abc" "abc")
+  (raw-roundtrip! "a/b; boundary=\"x y\"" 7 5 13 "a/b; boundary=\"x y\"" "x y")
+  (raw-roundtrip! "a/b; boundary=\"x\\\"y\"" 7 5 13 "a/b; boundary=\"x\\\\\\\"y\"" "x\\\"y")
+  (decoded-roundtrip)
+  0)
+
+;; Differential agreement for the shared strict subset, without weakening stricter policies.
+(def- parity! ((s str) (accept bool)) -> i64
+  (let ((b (bytes s)))
+    (yes! "checked-parity" (equal (mc/mime-valid? b 0 (len s) 16384 64 16384) accept))
+    (match (mime/media-type-parse s)
+      ((res/Ok v) (yes! "stdlib-accept" accept))
+      ((res/Err e) (yes! "stdlib-refuse" (not accept))))))
+
+;; The high-level toolkit deliberately permits outer OWS, empty parameters and 256-byte tokens.
+(def- parity () -> i64
+  (parity! "Application/JSON;Charset=\"UTF-8\"" t)
+  (parity! "multipart/form-data;boundary=abc" t)
+  (parity! "a/b;x=\"a\\\"b\\\\c\";y=z" t)
+  (parity! "a/b;x=y;X=z" nil)
+  (parity! "a /b" nil)
+  (parity! "a/b;x=" nil)
+  (parity! "a/b;x=\"a\r\nb\"" nil)
+  (parity! "a/b;x=\"unterminated" nil)
+  0)
+
+;; Reuse both destinations through valid, wire-error, caller-error and quoted emission paths.
+(def- probe ((a &u8-vec) (bad &u8-vec) (src &u8-vec) (m !i64-vec) (o !u8-vec) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (with-meta ((r1 i64) (m1 i64-vec)) (mc/mime-validate-into a 0 (u8-vec-len a) 100 64 100 m)
+      (with-meta ((r2 i64) (m2 i64-vec)) (mc/mime-validate-into bad 0 (u8-vec-len bad) 100 64 100 m1)
+        (with-meta ((r3 i64) (m3 i64-vec)) (mc/mime-validate-into a -1 3 100 64 100 m2)
+          (with-emit ((w1 i64) (o1 u8-vec)) (mc/mime-emit-type-into src 0 1 1 2 o 1)
+            (with-emit ((w2 i64) (o2 u8-vec)) (mc/mime-emit-param-into src 2 3 3 6 o1 w1)
+              (with-emit ((w3 i64) (o3 u8-vec)) (mc/mime-emit-param-into src 2 3 3 6 o2 -1)
+                (probe a bad src m3 o3 (fx- n 1)
+                  (fx+ acc (if (and (fx= r1 0) (fx= r2 -15) (fx= r3 -1) (fx= w1 4) (fx= w2 14) (fx= w3 -1)) 1 0)))))))))))
+
+;; Same-width CLI counts 10000 and 20000 must have identical ALLOC_BYTES.
+(def gc-probe ((n i64)) -> i64
+  (probe (bytes "a/b;charset=\"utf-8\";boundary=abc") (bytes "a/b;x=y;X=z") (bytes "abXa\"b")
+         (mc/mime-meta-new) (u8-vec-make 64 165) n 0))
+
+;; Zero-argument allocation probes remove CLI integer parsing/output allocation differences.
+(def gc-probe-0 () -> str
+  (eq! "probe0" (gc-probe 0) 0) "MIME_GC_OK")
+
+;; Exactly 10000 calls reuse validator and emitter destinations with no fresh allocations.
+(def gc-probe-10000 () -> str
+  (eq! "probe10000" (gc-probe 10000) 10000) "MIME_GC_OK")
+
+;; Generate unique bounded names to exercise the exact 64-parameter hard ceiling.
+(def- many-params ((i i64) (o !strbuf)) -> str
+  (if (fx>= i 64) (strbuf-to-str o)
+    (many-params (fx+ i 1) (strbuf-push-str! o (cat ";p" (str i) "=v")))))
+
+;; Full ceiling acceptance and case-insensitive duplicate detection at the last position.
+(def- ceiling () -> i64
+  (let ((s (many-params 0 (strbuf-push-str! (strbuf-new 512) "a/b"))))
+    (good! s)
+    (case! s 65536 63 65536 -13 (fx- (len s) 5))
+    (case! (cat s ";P0=v") 65536 64 65536 -13 (fx+ (len s) 1))
+    (case! (cat s ";P0=v") 65536 63 65536 -13 (fx- (len s) 5)))
+  0)
+
+;; Suite entrypoint returns a single exact marker, with named errors for mutation kills.
+(def main () -> str
+  (grammar) (duplicates) (isolation) (exact-classes) (limits) (metadata)
+  (classes 0) (emitters) (roundtrips) (parity) (ceiling)
+  (eq! "zero-gc-reuse" (gc-probe 10000) 10000)
+  "MIME_CHECKED_OK ALL_TESTS_PASSED")
