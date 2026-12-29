@@ -355,6 +355,19 @@
     st5))
 
 ;; Shapes no path may take, kinds no leaf may be, and one message for everything unreachable.
+;; n segments of seg x-bytes joined by '/', for exact total-length paths.
+(def- segs-loop ((n i64) (seg i64) (acc str)) -> str
+  (if (fx<= n 0) acc (segs-loop (fx- n 1) seg (if (equal acc "") (xs seg) (cat acc "/" (xs seg))))))
+
+(def- segs ((n i64) (seg i64)) -> str (segs-loop n seg ""))
+
+(def- slashes-loop ((n i64) (chunk str) (acc str)) -> str
+  (cond ((fx<= n 0) acc)
+        ((fx= (fxand n 1) 1) (slashes-loop (fx/ n 2) (cat chunk chunk) (cat acc chunk)))
+        (t (slashes-loop (fx/ n 2) (cat chunk chunk) acc))))
+
+(def- slashes ((n i64)) -> str (slashes-loop n "/" ""))
+
 (def- test-shapes ((st0 i64) (f Fix)) -> i64 (!io !ffi)
   (let* ((pol (plain f))
          (st1 (chk st0 (not (or (reads? pol "") (reads? pol "/") (reads? pol ".")
@@ -384,9 +397,34 @@
                             (not (reads-once (pg/path-guard-policy "" "" "" "") "real.txt"))
                             (equal (readtext-once (pg/path-guard-policy "" "" "" "") (cat (Fix-tmp f) "/t.txt"))
                                    "slash tmp\n"))
-                   "a policy refusal names the argument, and no session still leaves /tmp")))
+                   "a policy refusal names the argument, and no session still leaves /tmp"))
+         (real-abs (sp f "real.txt"))
+         (abs4095 (cat (slashes (fx- 4095 (len real-abs))) real-abs))
+         (abs4096 (cat (slashes (fx- 4096 (len real-abs))) real-abs))
+         (st5 (chk st4 (and (equal (read-err pol (xs 256)) (policy-err))
+                            (equal (read-err pol (segs 17 240)) (policy-err))
+                            (equal (read-err pol (cat (xs 256) "/x.txt")) (policy-err))
+                            (fx= (len abs4095) 4095)
+                            (reads? pol abs4095)
+                            (fx= (len abs4096) 4096)
+                            (equal (read-err pol abs4096) (policy-err))
+                            (equal (read-err pol (xs 255)) walk)
+                            (equal (read-err pol (cat (xs 255) "/x.txt")) walk)
+                            (equal (read-err pol (segs 16 255)) walk))
+                   "exact 256-byte leaf, 4096-byte segmented path, 256-byte directory and absolute 4096-byte real path are policy refusals, 4095-byte real path reads and 255-byte boundaries reach the walk"))
+         (st6
+           (chk st5
+             (let* ((env4096 (cat (p f "allowed") ":" (xs (fx- 4096 (fx+ (len (p f "allowed")) 1)))))
+                    (pol4096 (policy f "" env4096 ""))
+                    (ok (and (fx= (len env4096) 4096)
+                             (equal (read-err pol4096 (p f "allowed/a.txt")) (policy-err))
+                             (reads? pol4096 real-abs)
+                             (reads-once (policy f "" (cat (p f "allowed") ":" (xs (fx- 4095 (fx+ (len (p f "allowed")) 1)))) "") (p f "allowed/a.txt")))))
+               (pg/path-guard-policy-close! pol4096)
+               ok)
+             "a roots variable of exactly 4096 bytes is ignored whole while implicit roots stay active")))
     (pg/path-guard-policy-close! pol)
-    st4))
+    st6))
 
 ;; A roots variable of n dummy absolute entries, then the allowed tree.
 (def- dummy-roots ((f Fix) (n i64) (i i64) (acc str)) -> str
@@ -1211,7 +1249,6 @@
     (chk st0 (and warm ran (fx>= before 1000) (fx>= after 1000)
                   (fx< delta 16384) (equal usable "session\n"))
          "20,000 open and close cycles keep RSS flat")))
-
 
 ;; Removes a tree bottom-up without following its links, since unlink takes links and FIFOs alike.
 (def- remove-tree ((path str)) -> bool (!ffi !fs-ro)
