@@ -1,0 +1,38 @@
+;;; tests/web/w8_brotli_pure_mods/brotli_fixtures.aln -- labelled check, hex and repeat helpers, and the shared sample payload.
+
+(module w8_brotli_pure_mods.brotli_fixtures
+  (export chk hx rep-str sample-plain sample-br)
+
+  ;; Fail immediately with a descriptive label on any assertion failure.
+  (def chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+  ;; Decode one ASCII hex nibble (0..15).
+  (def- hex-nib ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          (t 0)))
+
+  ;; Decode lowercase hex string s into raw bytes.
+  (def- hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((hi (hex-nib (byte s i))) (lo (hex-nib (byte s (fx+ i 1)))))
+        (hex-loop s (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo))))))
+
+  ;; Convert lowercase hex fixture string into raw byte string.
+  (def hx ((s str)) -> str (hex-loop s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+
+  ;; Repeat string s k times into a flat string.
+  (def- rep-str-loop ((s str) (k i64) (sb !strbuf)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (rep-str-loop s (fx- k 1) (strbuf-push-str! sb s))))
+
+  ;; Repeat string s k times.
+  (def rep-str ((s str) (k i64)) -> str (rep-str-loop s k (strbuf-new (fx* (len s) k))))
+
+  ;; Reference-encoded 1,740-byte payload for static and request br tests.
+  (def sample-plain () -> str
+    (rep-str "AlienWeb Wave 8 pure RFC 7932 Brotli static and request body compression test payload! " 20))
+
+  ;; Reference-encoded q=11 Brotli bytes of sample-plain.
+  (def sample-br () -> str
+    (hx (cat "17cb0620c4f296ea7da804446cd61599edc36f3fccbe800d38705a029c701a0006e76163ecbc40e8"
+             "792ab20aefc16b0d4d54d0d95b4548dea1bc632af8271415e0dacab0c077fe2a7f914006"))))

@@ -1,0 +1,34 @@
+;;; tests/web/w8_brotli_pure_mods/brotli_ref_qualities.aln -- reference-encoded prose at qualities 0, 5 and 11.
+
+(module w8_brotli_pure_mods.brotli_ref_qualities
+  (export test-ref-qualities)
+  (import crypto :as c)
+  (import brotli :as br)
+  (import w8_brotli_pure_mods.brotli_fixtures :only (chk hx sample-plain sample-br))
+
+  ;; Verify reference-encoded English prose at qualities 0, 5, and 11 (dictionary, transforms, context modes, block switch).
+  (def test-ref-qualities ((d br/BrotliDict)) -> bool
+    (let* ((sha "c09dd0b76135c78d1a0ccee33ba8f2dc330fa30e9215f82e2080d49e53a71465")
+           (q0 (hx (cat "83bf030080aaaaaaeaffee9713839d05ccee0e667671f0c3cd0f1735553553715355315751dbfcff"
+                        "aefaf7dc5bdd33aacbdb18ee8a170b0b0b1b1bab7a99511d7cf8f06330188ce34c56d56030180c06"
+                        "8339d419918ad2281c16da49f69ee0cfd72778fc76b62ba62267c62c17be7bda1472f8821a3ca2f9"
+                        "df70b2b4f80456b0c2c046a3ca16efbc44d600f5b9fa6c3d4eae015652920cc7b6b264536e9c529c"
+                        "22f2ea51832798ec0832133813aa10662984936b20cc451261ba0992094609ac045309596a8bdef1"
+                        "011b8dead05ccdd81b84e2e7a109b56efaec3a7f99b445df5a495d33be22dbb5efccd8778e8ff1f1"
+                        "29f36f47ba01")))
+           (q5 (hx (cat "137f0700c4c853afd05f3917c00815246b7ec7b6dcf1db013e90fedaafad5a41fc52208115166160"
+                        "1610a537ccf331432ea42fc9c3e65b989dcf40e08b72f5f5006fbfffc03837fd7f708c3249b4815b"
+                        "b6c097c17700ba04dd1bd88a805530edb03ca3cf020cc803272d70bfb92332eeec02e61370401f94"
+                        "a1cf6bf09470e178872b5a3acfb5b8354d5d54eaace8f6dbfabf922edf6af219")))
+           (q11 (hx (cat "137f07008cd3a5f6b115e2d2870acfdc56aa877918fb894c05d9812ebc0fffb9e3ec19e6feeba0ad"
+                         "d516e445d009079690a437ccf3614852b4d1fc38a4beb85c1f70cc0b2bc7e6ffd0353822542ebdac"
+                         "108c6f4dd2ed8625b9d570ed101b18dd206705a9ed3aa6a0188189de9ea080372c984f282b20dc2f"
+                         "c0e532d5575685db27fa2b8919"))))
+      (and (chk "prose q0" (match (br/brotli-decompress-limits d q0 4096 16777216)
+                             ((br/BrotliOk o) (and (fx= (len o) 1920) (equal (c/sha256-hex o) sha))) (_ nil)))
+           (chk "prose q5" (match (br/brotli-decompress-limits d q5 4096 16777216)
+                             ((br/BrotliOk o) (and (fx= (len o) 1920) (equal (c/sha256-hex o) sha))) (_ nil)))
+           (chk "prose q11" (match (br/brotli-decompress-limits d q11 4096 16777216)
+                              ((br/BrotliOk o) (and (fx= (len o) 1920) (equal (c/sha256-hex o) sha))) (_ nil)))
+           (chk "sample q11" (match (br/brotli-decompress-limits d (sample-br) 2048 16777216)
+                               ((br/BrotliOk o) (equal o (sample-plain))) (_ nil)))))))

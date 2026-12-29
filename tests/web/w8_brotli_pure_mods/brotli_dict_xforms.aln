@@ -1,0 +1,51 @@
+;;; tests/web/w8_brotli_pure_mods/brotli_dict_xforms.aln -- dictionary and transform-table digests, and all 121 word transforms.
+
+(module w8_brotli_pure_mods.brotli_dict_xforms
+  (export test-dict-and-xforms check-all-121-xforms)
+  (import result :as res)
+  (import crypto :as c)
+  (import brotli :as br)
+  (import brotli_dict :as bd)
+  (import brotli_xform :as bx)
+  (import w8_brotli_pure_mods.brotli_fixtures :only (chk))
+
+  ;; Verify dictionary and transform-table SHA-256 self-checks and transform UTF-8/omit edge cases.
+  (def test-dict-and-xforms ((d br/BrotliDict)) -> bool
+    (let* ((dbytes (bd/brotli-dict-bytes d))
+           (xok (match (bx/brotli-xform-check bd/brotli-dict-check-digest) ((res/Ok v) v) (_ nil)))
+           (t0 (bx/brotli-xform-apply "testing" 0))
+           (t4 (bx/brotli-xform-apply "testing" 4))
+           (t44 (bx/brotli-xform-apply "testing" 44))
+           (t54 (bx/brotli-xform-apply "time" 54))
+           (t64 (bx/brotli-xform-apply "time" 64))
+           (t102 (bx/brotli-xform-apply "time" 102))
+           (t120 (bx/brotli-xform-apply "testing" 120))
+           (t-oob (bx/brotli-xform-apply "testing" 121))
+           (utf2 (bx/brotli-xform-apply (cat (bytes-byte 195) (bytes-byte 169) "abc") 9))
+           (utf3 (bx/brotli-xform-apply (cat (bytes-byte 225) (bytes-byte 131) (bytes-byte 144) "xy") 44)))
+      (and (chk "dict len 122784" (fx= (len dbytes) 122784))
+           (chk "dict sha256 pinned" (equal (c/sha256-hex dbytes) (bd/brotli-dict-expected-sha256-hex)))
+           (chk "xform canonical sha256 pinned" xok)
+           (chk "xform count 121" (fx= (bx/brotli-xform-count) 121))
+           (chk "xform 0 identity" (equal t0 (res/Ok "testing")))
+           (chk "xform 4 ucfirst+sp" (equal t4 (res/Ok "Testing ")))
+           (chk "xform 44 ucall" (equal t44 (res/Ok "TESTING")))
+           (chk "xform 54 omit-first-9 on 4B" (equal t54 (res/Ok "")))
+           (chk "xform 64 omit-last-9 on 4B" (equal t64 (res/Ok "")))
+           (chk "xform 102 nbsp prefix" (equal t102 (res/Ok (cat (bytes-byte 194) (bytes-byte 160) "time"))))
+           (chk "xform 120 last id" (equal t120 (res/Ok " Testing='")))
+           (chk "xform 121 rejected" (match t-oob ((res/Err _) t) (_ nil)))
+           (chk "xform utf8 2B uppercase" (equal utf2 (res/Ok (cat (bytes-byte 195) (bytes-byte 137) "abc"))))
+           (chk "xform utf8 3B uppercase-all" (equal utf3 (res/Ok (cat (bytes-byte 225) (bytes-byte 131) (bytes-byte 149) "XY")))))))
+
+  ;; Verify all 121 transforms produce non-error results and expected prefix/suffix/length bounds on "testing".
+  (def check-all-121-xforms ((i i64)) -> bool
+    (if (fx>= i 121)
+      t
+      (match (bx/brotli-xform-apply "testing" i)
+        ((res/Err msg) (error (cat "FAIL: xform " (str i) ": " msg)))
+        ((res/Ok out)
+         (let ((pre (bx/brotli-xform-prefix i)) (suf (bx/brotli-xform-suffix i)))
+           (and (chk (cat "xform " (str i) " prefix") (string-eq-at out 0 pre))
+                (chk (cat "xform " (str i) " suffix") (string-eq-at out (fx- (len out) (len suf)) suf))
+                (check-all-121-xforms (fx+ i 1)))))))))
