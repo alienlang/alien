@@ -686,6 +686,19 @@
          (no-rcf (check "TMPDIR hostile timeout rcf cleanup" (fx= (len (sys-readdir hostile)) 0)))
          (_del (fd-unlinkat -100 script 0)))
     (total (list timed clean no-temps no-rcf))))
+;; Verifies HostKernelDriver kld-blob-peek reads the file without unlinking it, leaving kld-blob able to consume it.
+(def- host-peek-blob-test ((dir str) (bid int)) -> i64 (!io !fs !fs-ro !exec !ffi !try)
+  (let* ((p (cat dir "/peek_blob.ptx")) (_w (write-file p ".entry peek_k(){}"))
+         (d0 (h/host-kernel-driver-add-blob (h/host-kernel-driver) bid p))
+         (pk (k/kld-blob-peek d0 bid)) (pb (car pk))
+         (still-there (not (equal (fd-fstatat -100 p 1) -2)))
+         (tk (k/kld-blob (cdr pk) bid)) (tb (car tk))
+         (gone (equal (fd-fstatat -100 p 1) -2)))
+    (total (list
+      (check "host kld-blob-peek returns bytes without deleting file"
+             (and (fx= (k/kernelblob-status pb) 0) (equal (k/kernelblob-bytes pb) ".entry peek_k(){}") still-there))
+      (check "host kld-blob consumes file after peek"
+             (and (fx= (k/kernelblob-status tb) 0) (equal (k/kernelblob-bytes tb) ".entry peek_k(){}") gone))))))
 ;; Runs all real gates and reports an exact assertion count to the portable test.
 (def main () -> i64 (!io !fs !fs-ro !exec !ffi !try)
   (let* ((dir (sh/getenv-or "ALIEN_KERNEL_TEST_DIR" "")) (compiler (sh/getenv-or "ALIEN_BIN" ""))
@@ -702,7 +715,7 @@
            (lock-test cfg) (sidecar-hash-test cfg) (private-copy-test cfg)
            (remaining-deadline-test dir cfg) (group-kill-test dir cfg) (inplace-swap-test cfg) (exit-kill-test dir cfg)
            (symlink-toolchain-test dir cfg) (fd-leak-test cfg) (final-rc-test) (rcf-cleanup-test dir cfg) (inner-trap-test) (tmpdir-quoting-test dir compiler)
-           (timeout-test dir cfg) (h1-test cfg) (h2-test cfg) (m1-test) (m2-test cfg) (l1-test cfg) (thread-tests dir compiler cfg))))
+           (timeout-test dir cfg) (h1-test cfg) (h2-test cfg) (m1-test) (m2-test cfg) (l1-test cfg) (host-peek-blob-test dir 77) (thread-tests dir compiler cfg))))
          (stress-before (fd-count))
          ;; 8 full cycles plus fast cached cycles avoid 1,100 toolchain rehashes.
          (full (cycles (car seed) cfg (k/kernel-table-empty) 0 8))

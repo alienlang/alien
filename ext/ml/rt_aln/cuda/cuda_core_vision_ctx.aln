@@ -11,7 +11,8 @@
 ;;;     unload-module module                      fn-attr fn attribute value -> rc (nil when unsupported)
 ;;;     launch fn gx gy gz bx by bz shared params -> rc, 0 also counts the launch
 ;;;     memset ptr width count value -> rc, or nil when the driver has no async fill (widths 1, 2, 4; the value may be left
-;;;     out and is 0 then)    take-blob number -> its bytes (it is gone afterwards), nil for an unknown one, or fault
+;;;     out and is 0 then)    peek-blob number -> its bytes without removing it, nil for an unknown one, or fault
+;;;     take-blob number -> its bytes (it is gone afterwards), nil for an unknown one, or fault
 ;;;     fn-smem fn -> static shared bytes or nil    wrote handles (their contents changed through a direct API)
 ;;;     c-load name text -> (handle . parameters) or fault, c-launch handle grid arguments -> error flag or fault: a kernel in
 ;;;     C, which only the host can compile and run; parameters is -1 when unknown
@@ -109,7 +110,7 @@
       ((sync launch memset upload copy timer-start fn-attr lt-bind lt-bind-scaled lt-bind-raw lt-transpose lt-matmul blas-gemm w4-pack dense-fp8) 999)
       ((load-module get-fn lt-create lt-create-scaled lt-create-raw lt-candidates) (cons 999 nil))
       (download (cons 999 ""))
-      ((slot-new c-load c-launch retain read-file write-file take-blob lt-init lt-workspace lt-scratch fp8-scratch fast-op narrow-gemm silu-ready silu aux-ensure aux-fork aux-use aux-join st-prepare st-upload)
+      ((slot-new c-load c-launch retain read-file write-file peek-blob take-blob lt-init lt-workspace lt-scratch fp8-scratch fast-op narrow-gemm silu-ready silu aux-ensure aux-fork aux-use aux-join st-prepare st-upload)
         (cons "ERR_SESSION_POISONED" "session is poisoned"))
       (clock-ns 4611686018427387904)
       (else nil)))

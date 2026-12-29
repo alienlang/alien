@@ -217,6 +217,12 @@
       (if (null (cdr fds)) (del (hostkerneldriver-arities d) entry) (hostkerneldriver-arities d))))
   ;; The host binds all native effects through the same engine trait.
   (impl (k/KernelLoadDriver HostKernelDriver (!fs !fs-ro !exec !ffi !try))
+    ;; Read a blob without unlinking it (used to verify an O(1) warm PTX dedup hit during capture).
+    (def kld-blob-peek ((d HostKernelDriver) (id int)) -> (pair k/KernelBlob HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (let ((path (get (hostkerneldriver-blobs d) id)))
+        (if (null path) (cons (k/make-kernelblob 1 "") d)
+          (let ((bytes (kernel-host-read-regular path 16777216)))
+            (cons (if (null bytes) (k/make-kernelblob 2 "") (k/make-kernelblob 0 bytes)) d)))))
     ;; Consume and unlink a blob on every outcome, including oversize/special-file refusal.
     (def kld-blob ((d HostKernelDriver) (id int)) -> (pair k/KernelBlob HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
       (let ((path (get (hostkerneldriver-blobs d) id)))
@@ -374,6 +380,9 @@
       (cons (k/make-ptxmodule 0 0 -1 "CPU host driver has no CUDA context") d))
     ;; No GPU preparation is available here.
     (def kld-ptx-prepare-smem ((d HostKernelDriver) (entry int) (dyn i64)) -> (pair bool HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
+      (cons nil d))
+    ;; CPU host driver has no CUDA device shared-memory attributes.
+    (def kld-ptx-smem-fits-default ((d HostKernelDriver) (entry int) (dyn i64)) -> (pair bool HostKernelDriver) (!fs !fs-ro !exec !ffi !try)
       (cons nil d))
     ;; No CUDA module is owned by this driver.
     (def kld-ptx-unload ((d HostKernelDriver) (handle int)) -> (pair bool HostKernelDriver) (!fs !fs-ro !exec !ffi !try)

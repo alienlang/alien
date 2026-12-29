@@ -57,11 +57,18 @@
 (def- take ((xs (list str)) (n i64)) -> (list str) (if (fx= n 0) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
 ;; The mock implements native state transitions instead of returning unconditional success.
 (impl (k/KernelLoadDriver Mock)
+  ;; Non-destructive blob peek for capture-time warm dedup check.
+  (def kld-blob-peek ((d Mock) (id int)) -> (pair k/KernelBlob Mock)
+    (let ((bytes (get (mock-blobs d) id)))
+      (cons (cond ((null bytes) (k/make-kernelblob 1 ""))
+                  ((eq (mock-fault d) 'blob) (k/make-kernelblob 2 ""))
+                  (t (k/make-kernelblob 0 bytes))) d)))
   ;; Blob consumption also happens on read failure.
   (def kld-blob ((d Mock) (id int)) -> (pair k/KernelBlob Mock)
     (let* ((d1 (note d "blob")) (bytes (get (mock-blobs d) id)))
       (cons (cond ((null bytes) (k/make-kernelblob 1 ""))
-                  ((eq (mock-fault d) 'blob) (k/make-kernelblob 2 ""))
+                  ((or (eq (mock-fault d) 'blob) (eq (mock-fault d) 'consume-fail)) (k/make-kernelblob 2 ""))
+                  ((eq (mock-fault d) 'consume-swap) (k/make-kernelblob 0 "// swapped"))
                   (t (k/make-kernelblob 0 bytes))) (mock-with-blobs d1 (del (mock-blobs d1) id)))))
   ;; Fingerprinting is required even on dedup hits.
   (def kld-fingerprint ((d Mock) (c k/KernelLoadConfig)) -> (pair str Mock)
@@ -157,6 +164,13 @@
   (def kld-ptx-prepare-smem ((d Mock) (entry int) (dyn i64)) -> (pair bool Mock)
     (let ((valid (eq (get (mock-live d) (- entry 10)) 'ptx)))
       (cons (and valid (not (eq (mock-fault d) 'smem))) (if valid (note d "smem") (bad d)))))
+  ;; Read-only check against real static smem + device default cap (zero cuFuncSetAttribute).
+  (def kld-ptx-smem-fits-default ((d Mock) (entry int) (dyn i64)) -> (pair bool Mock)
+    (let* ((valid (eq (get (mock-live d) (- entry 10)) 'ptx))
+           (st (if (eq (mock-fault d) 'static4) 4 0))
+           (cap (if (eq (mock-fault d) 'cap32k) 32768 49152)))
+      (cons (and valid (not (eq (mock-fault d) 'static-unk)) (fx>= dyn 0) (fx<= (fx+ st dyn) cap))
+            (if valid d (bad d)))))
   ;; Wrong-kind and double unloads are strict violations.
   (def kld-ptx-unload ((d Mock) (h int)) -> (pair bool Mock)
     (if (eq (get (mock-live d) h) 'ptx)
@@ -217,7 +231,40 @@
         (k/make-kernelrequest "ptx" "k" 1 1 1 0 0 nil 7) "ptx")) "ERR_CAPTURE"))
       (check "bytes c11 refusal" (equal (code (k/kernel-load-bytes (mock) (cfg) (cpu)
         (k/kernel-table-empty) (k/make-kernelrequest "c11" "k" 1 1 1 0 0 nil 7) "code")) "ERR_UNSUPPORTED"))
-      (check "policy preserves blobs" (and (fx= (calls (driver gpu) "blob") 0) (has (mock-blobs (driver cap)) 7)))))))
+      (check "policy preserves blobs" (and (fx= (calls (driver gpu) "blob") 0) (has (mock-blobs (driver cap)) 7)))
+      (let* ((cuda-s (k/make-kernelsession 2 "cuda" nil nil t))
+             (cap-s (k/make-kernelsession 2 "cuda" nil t t))
+             (loaded (k/kernel-load (blob (mock) 11 ".entry k(){}") (cfg) cuda-s (k/kernel-table-empty) (args "ptx" "k" "11")))
+             (warm (k/kernel-load (blob (driver loaded) 12 ".entry k(){}") (cfg) cap-s (table loaded) (args "ptx" "k" "12")))
+             (warm-def (k/kernel-load (blob (driver warm) 16 ".entry k(){}") (cfg) cap-s (table warm) (append (args "ptx" "k" "16") (list "DYN_SMEM=1024"))))
+             (warm-b (k/kernel-load-bytes (driver warm-def) (cfg) cap-s (table warm-def) (k/make-kernelrequest "ptx" "k" 32 1 1 0 1024 nil 12) ".entry k(){}"))
+             (smem-b (k/kernel-load-bytes (driver warm-def) (cfg) cap-s (table warm-def) (k/make-kernelrequest "ptx" "k" 32 1 1 0 65536 nil 12) ".entry k(){}"))
+             (smem-cap (k/kernel-load (blob (driver warm-def) 13 ".entry k(){}") (cfg) cap-s (table warm-def) (append (args "ptx" "k" "13") (list "DYN_SMEM=65536"))))
+             ;; H1: 4B static .shared + DYN_SMEM=49152 = 49156 > 49152 needs opt-in -> refused keeping blob (exact FLASH d64 shape)!
+             (st4-cap (k/kernel-load (mock-with-fault (blob (driver warm-def) 17 ".entry k(){}") 'static4) (cfg) cap-s (table warm-def) (append (args "ptx" "k" "17") (list "DYN_SMEM=49152"))))
+             ;; H1: device default cap 32768 rejects DYN_SMEM=40000 keeping blob!
+             (c32-cap (k/kernel-load (mock-with-fault (blob (driver warm-def) 18 ".entry k(){}") 'cap32k) (cfg) cap-s (table warm-def) (append (args "ptx" "k" "18") (list "DYN_SMEM=40000"))))
+             ;; M1: consuming kld-blob failure or byte-swap after good peek returns ERR_CAPTURE and does not retain ref!
+             (cfail (k/kernel-load (mock-with-fault (blob (driver warm-def) 19 ".entry k(){}") 'consume-fail) (cfg) cap-s (table warm-def) (args "ptx" "k" "19")))
+             (cswap (k/kernel-load (mock-with-fault (blob (driver warm-def) 20 ".entry k(){}") 'consume-swap) (cfg) cap-s (table warm-def) (args "ptx" "k" "20")))
+             (refs0 (get-or (k/kerneltable-refs (table warm-def)) (k/kernelloadoutcome-kid loaded) 0))
+             (diff-cap (k/kernel-load (blob (driver warm-def) 15 ".entry k(){ /* diff */ }") (cfg) cap-s (table warm-def) (args "ptx" "k" "15")))
+             (diff-post (k/kernel-load (driver diff-cap) (cfg) cuda-s (table diff-cap) (args "ptx" "k" "15")))
+             (cold-cap (k/kernel-load (blob (driver warm-def) 14 ".entry cold(){}") (cfg) cap-s (table warm-def) (args "ptx" "cold" "14"))))
+        (total (list
+          (check "warm PTX capture hit wire" (and (equal (code warm) "ok") (fx= (k/kernelloadoutcome-kid warm) (k/kernelloadoutcome-kid loaded)) (not (has (mock-blobs (driver warm)) 12))))
+          (check "warm PTX capture default smem 1024 accepted" (and (equal (code warm-def) "ok") (fx= (k/kernelloadoutcome-kid warm-def) (k/kernelloadoutcome-kid loaded)) (not (has (mock-blobs (driver warm-def)) 16))))
+          (check "warm PTX capture hit bytes" (and (equal (code warm-b) "ok") (fx= (k/kernelloadoutcome-kid warm-b) (k/kernelloadoutcome-kid loaded))))
+          (check "warm PTX capture higher dyn_smem bytes refused" (equal (code smem-b) "ERR_CAPTURE"))
+          (check "warm PTX capture higher dyn_smem refused keeping blob" (and (equal (code smem-cap) "ERR_CAPTURE") (has (mock-blobs (driver smem-cap)) 13)))
+          (check "warm PTX capture 4B static + 49152 dyn refused keeping blob" (and (equal (code st4-cap) "ERR_CAPTURE") (has (mock-blobs (driver st4-cap)) 17)))
+          (check "warm PTX capture respects device default smem cap keeping blob" (and (equal (code c32-cap) "ERR_CAPTURE") (has (mock-blobs (driver c32-cap)) 18)))
+          (check "warm PTX capture consume fail returns ERR_CAPTURE without ref leak"
+                 (and (equal (code cfail) "ERR_CAPTURE") (fx= (get-or (k/kerneltable-refs (table cfail)) (k/kernelloadoutcome-kid loaded) 0) refs0)))
+          (check "warm PTX capture consume byte-swap returns ERR_CAPTURE without ref leak"
+                 (and (equal (code cswap) "ERR_CAPTURE") (fx= (get-or (k/kerneltable-refs (table cswap)) (k/kernelloadoutcome-kid loaded) 0) refs0)))
+          (check "same-name different PTX capture refused keeping blob for retry" (and (equal (code diff-cap) "ERR_CAPTURE") (has (mock-blobs (driver diff-cap)) 15) (equal (code diff-post) "ok")))
+          (check "cold PTX capture refused keeping blob" (and (equal (code cold-cap) "ERR_CAPTURE") (has (mock-blobs (driver cold-cap)) 14))))))))))
 ;; Each malformed source is refused by wire and bytes before any compile/dlopen/arity call.
 (def- invalid-source ((s str)) -> i64
   (let* ((r (k/make-kernelrequest "aln" "kernel" 32 1 1 0 0 nil 7))

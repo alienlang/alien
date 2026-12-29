@@ -953,7 +953,7 @@
       (dense-check (cat label " at byte " (str i) ", got " (str actual)) (fx= actual (car expected)))
       (dense-check-half-bits label raw (cdr expected) (fx+ i 2)))))
 
-;; Compares f32 round-trips bit-for-bit with A100 PyTorch for signed zeros, q/sNaNs, infinities, overflow, subnormals and ties.
+;; Compares f32 round-trips bit-for-bit with CPU-parity CR9-W1 CUDA CAST (signed zeros, payload-preserving q/sNaNs, infinities, overflow, subnormals and RNE ties).
 (def- dense-half-casts (sess) (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((input-bits '(0 2147483648 2139095040 4286578688 2143289344 2139095041 4290847557 4286653253
                        1199562752 1199563008 1199566592 1199566848 1343554297 925353388 864082265 71362
@@ -964,17 +964,17 @@
          (f16-back (dense-ok "f16 to f32" (rt/rt-cast sess 'f32 f16)))
          (bf16-back (dense-ok "bf16 to f32" (rt/rt-cast sess 'f32 bf16))))
     (dense-check-half-bits "f16 intermediate" (dense-ok "download f16" (rt/rt-download-bytes sess f16))
-      '(0 32768 31744 64512 32767 32767 32767 32767 31743 31743 31743 31744
+      '(0 32768 31744 64512 32256 32256 65033 65033 31743 31743 31743 31744
         31744 168 1 0 31744 15360 15362 15364 15372 0 32768 0) 0)
     (dense-check-half-bits "bf16 intermediate" (dense-ok "download bf16" (rt/rt-download-bytes sess bf16))
-      '(0 32768 32640 65408 32767 32767 32767 32767 18304 18304 18304 18304
+      '(0 32768 32640 65408 32704 32704 65473 65473 18304 18304 18304 18304
         20501 14120 13185 1 32639 16256 16256 16256 16258 13056 45824 0) 0)
     (dense-check "f16 round-trip bits" (equal (dense-ok "download f16 round-trip" (rt/rt-download-bytes sess f16-back))
-      (dense-f32-bytes '(0 2147483648 2139095040 4286578688 2147483647 2147483647 2147483647 2147483647
+      (dense-f32-bytes '(0 2147483648 2139095040 4286578688 2143289344 2143289344 4290846720 4290846720
                          1199562752 1199562752 1199562752 2139095040 2139095040 925368320 864026624 0
                          2139095040 1065353216 1065369600 1065385984 1065451520 0 2147483648 0))))
     (dense-check "bf16 round-trip bits" (equal (dense-ok "download bf16 round-trip" (rt/rt-download-bytes sess bf16-back))
-      (dense-f32-bytes '(0 2147483648 2139095040 4286578688 2147418112 2147418112 2147418112 2147418112
+      (dense-f32-bytes '(0 2147483648 2139095040 4286578688 2143289344 2143289344 4290838528 4290838528
                          1199570944 1199570944 1199570944 1199570944 1343553536 925368320 864092160 65536
                          2139029504 1065353216 1065353216 1065353216 1065484288 855638016 3003121664 0))))))
 

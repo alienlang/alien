@@ -478,6 +478,13 @@
     (let ((values (must "download attention output" (rt/rt-download-bf16 sess out))))
       (check! "SV_ATTN ignores a tile beyond the supplied block table"
               (all-true (lmap (lambda (i) (f64= (at values i) 1.0)) (range 0 64)))))
+    ;; Tile with valid block-table row (seq=0 < bt_rows=1) and tok0=0 covering token 0 (inside out[0..63])
+    ;; plus OOB token 1 (n=2 > q_toks=1): guard skips the tile so out[0..63] remains 1.0 instead of attention output.
+    (x!! sess (jn (list "SV_SET_I32" tile "1,0,2,0,0")))
+    (x!! sess (jn (list "SV_ATTN" "bf16" q k v 0 0 blocks 1 tile pos 1 1 64 0.125 1 1 1 ws sem out)))
+    (let ((values2 (must "download attention output (q_toks)" (rt/rt-download-bf16 sess out))))
+      (check! "SV_ATTN ignores a tile exceeding q_toks without reading Q or modifying out[0..63]"
+              (all-true (lmap (lambda (i) (f64= (at values2 i) 1.0)) (range 0 64)))))
     (l3/l3-free-all! sess (list q q-pad out k v blocks tile pos ws sem))))
 
 ;; Index of the largest element (first on ties).

@@ -254,7 +254,16 @@
       (fn-attr (cons (e 'attr-rc 0) (note u (cat "T " x " " (str y) " " (str (nth 2 a))))))
       (launch (cons (if (member (e 'fail-launch nil) (list x "*")) 400 0) (note (if (e 'launch-loses nil) (host-put u '((poisoned . t))) u) (cat "L " x (texts num (take-n (cdr a) 7)) (texts (lambda (c) (cell u c)) (nth 8 a))))))
       (memset (cons (e 'memset-rc 0) (note u (cat "S " (str y) " " (place u x) " " (str (if (null (cdr (cdr (cdr a)))) 0 (nth 3 a))) " " (str (nth 2 a))))))
-      (take-blob (cons (let ((n (if (numberp x) x (p/parse-u64 x)))) (if (and (e 'blobs nil) n (> n 0) (<= n (length (kernel-texts)))) (nth (- n 1) (kernel-texts)) nil)) u))
+      (peek-blob (let* ((n (if (numberp x) x (p/parse-u64 x))) (bm (e 'blob-map nil)))
+                   (cons (cond (bm (get-or bm n nil))
+                               ((and (e 'blobs nil) n (> n 0) (<= n (length (kernel-texts)))) (nth (- n 1) (kernel-texts)))
+                               (t nil)) u)))
+      (take-blob (let* ((n (if (numberp x) x (p/parse-u64 x))) (bm (e 'blob-map nil)))
+                   (cond
+                     ((e 'take-blob-fail nil) (cons (cons "ERR_IO" "take-blob failed") u))
+                     ((e 'take-blob-swap nil) (cons (e 'take-blob-swap nil) (if bm (host-put u (list (cons 'blob-map (del bm n)))) u)))
+                     (bm (cons (get-or bm n nil) (host-put u (list (cons 'blob-map (del bm n))))))
+                     (t (cons (if (and (e 'blobs nil) n (> n 0) (<= n (length (kernel-texts)))) (nth (- n 1) (kernel-texts)) nil) u)))))
       (fn-smem (cons (e 'static-smem 0) u))
       (c-load (cons (if (e 'c-fault nil) (e 'c-fault nil) (cons x (e 'c-params -1))) (mark u (cat "c-load " x))))
       (c-launch (cons (e 'c-flag 0) (note u (cat "c-launch " (str x) (texts num y) " " (str (length (nth 2 a)))))))
@@ -762,10 +771,34 @@
          (no-fn (go '((fail-fn . "k")) '("KERNEL_LOAD ptx k 1 1 1 0 0 1"))) (no-attr (go '((attr-rc . 5)) '("KERNEL_LOAD ptx k 1 1 1 0 0 1 DYN_SMEM=60000"))) (no-c (go '((c-fault . ("ERR_COMPILE" . "C11 kernel compile failed"))) '("KERNEL_LOAD c11 f 1 1 1 0 0 1"))) (flag (go '((c-flag . 3)) '("KERNEL_LOAD c11 f 1 1 1 0 0 1" "KERNEL_LAUNCH 1 1 1 1 1 1 1 1 0")))
          (lost (go '((launch-loses . t) (fail-launch . "*")) '("KERNEL_LOAD ptx k 1 1 1 0 0 4" "KERNEL_LAUNCH 1 1 1 1 1 1 1 0 0"))))
     (bind (_b c) (run-rows "kernels" (kernel-session) (kernel-rows) t nil)
-      (append (expect "C kernel" (equal (car ok) '("OK 1" "OK 0" "ERR ERR_INVALID_ARG kernel f takes 1 args, launch supplied 0" "ERR ERR_INVALID_ARG backend mismatch between kernel and arg 0" "ERR ERR_INVALID_ARG grid block count overflow or exceeds limit" "ERR ERR_UNSUPPORTED dynamic smem=8 requires PTX kernel" "OK")) ok)
-        (expect "missing entry point" (equal no-fn '(("ERR ERR_COMPILE cuModuleGetFunction(k) failed: 500") ("unload user" "load user"))) no-fn) (expect "refused shared memory" (equal no-attr '(("ERR ERR_UNSUPPORTED cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES=60000) failed: 5") ("unload user" "load user"))) no-attr)
-        (expect "C compiler fault" (equal (car no-c) '("ERR ERR_COMPILE C11 kernel compile failed")) no-c) (expect "error flag" (equal (car flag) '("OK 1" "OK 3")) flag) (expect "lost session wins" (equal (car lost) '("OK 1" "ERR ERR_SESSION_POISONED CUDA launch/sync failed: 400")) lost)
-        (expect "kernels unloaded" (= (count-lines (host-trace (v/cuda-core-vision-user (v/cuda-core-vision-shutdown! c))) "unload user") 11) nil)))))
+      (let* ((ptx-a (nth 3 (kernel-texts))) (ptx-b (cat ptx-a "\n// alt"))
+             (bm (put (put (put (put (put (map) 1 ptx-a) 2 ptx-a) 3 ptx-b) 4 ptx-a) 5 ptx-a)))
+        (bind (wc c-w) (replies-of (settings (kernel-session) (list (cons 'blob-map bm))) '("KERNEL_LOAD ptx k 1 1 1 0 0 1") nil)
+          (bind (wc-cap c-c) (replies-of (settings c-w '((capturing . t)))
+                              '("KERNEL_LOAD ptx k 1 1 1 0 0 2"
+                                "KERNEL_LOAD ptx k 1 1 1 0 0 5 DYN_SMEM=1024"
+                                "KERNEL_LOAD ptx k 1 1 1 0 0 3"
+                                "KERNEL_LOAD ptx k 1 1 1 0 0 4 DYN_SMEM=60000"
+                                "KERNEL_LOAD ptx cold_k 1 1 1 0 0 3") nil)
+            ;; M1: if consuming take-blob fails or returns swapped bytes after a good peek, answer ERR_CAPTURE.
+            (bind (wc-fail _c) (replies-of (settings c-w '((capturing . t) (take-blob-fail . t))) '("KERNEL_LOAD ptx k 1 1 1 0 0 2") nil)
+              (bind (wc-swap _c) (replies-of (settings c-w '((capturing . t) (take-blob-swap . "// swapped"))) '("KERNEL_LOAD ptx k 1 1 1 0 0 2") nil)
+                ;; After capture ends: consumed blobs 2 & 5 are gone; refused blobs 3 (different PTX) and 4 (opt-in smem) survive!
+                (bind (wc-post _c) (replies-of (settings c-c '((capturing . nil)))
+                                    '("KERNEL_LOAD ptx k 1 1 1 0 0 2"
+                                      "KERNEL_LOAD ptx k 1 1 1 0 0 3"
+                                      "KERNEL_LOAD ptx k 1 1 1 0 0 4 DYN_SMEM=60000") nil)
+                  (append (expect "C kernel" (equal (car ok) '("OK 1" "OK 0" "ERR ERR_INVALID_ARG kernel f takes 1 args, launch supplied 0" "ERR ERR_INVALID_ARG backend mismatch between kernel and arg 0" "ERR ERR_INVALID_ARG grid block count overflow or exceeds limit" "ERR ERR_UNSUPPORTED dynamic smem=8 requires PTX kernel" "OK")) ok)
+                    (expect "PTX capture warm hit vs cold/diff/smem/consume-fault & blob retention"
+                      (and (equal wc '("OK 1"))
+                           (equal wc-cap '("OK 1" "OK 1" "ERR ERR_CAPTURE cannot load PTX during capture" "ERR ERR_CAPTURE cannot load PTX during capture" "ERR ERR_CAPTURE cannot load PTX during capture"))
+                           (equal wc-fail '("ERR ERR_CAPTURE cannot load PTX during capture"))
+                           (equal wc-swap '("ERR ERR_CAPTURE cannot load PTX during capture"))
+                           (equal wc-post '("ERR ERR_INVALID_ARG unknown code blob_id" "OK 2" "OK 1")))
+                      (list wc-cap wc-fail wc-swap wc-post))
+                    (expect "missing entry point" (equal no-fn '(("ERR ERR_COMPILE cuModuleGetFunction(k) failed: 500") ("unload user" "load user"))) no-fn) (expect "refused shared memory" (equal no-attr '(("ERR ERR_UNSUPPORTED cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES=60000) failed: 5") ("unload user" "load user"))) no-attr)
+                    (expect "C compiler fault" (equal (car no-c) '("ERR ERR_COMPILE C11 kernel compile failed")) no-c) (expect "error flag" (equal (car flag) '("OK 1" "OK 3")) flag) (expect "lost session wins" (equal (car lost) '("OK 1" "ERR ERR_SESSION_POISONED CUDA launch/sync failed: 400")) lost)
+                    (expect "kernels unloaded" (= (count-lines (host-trace (v/cuda-core-vision-user (v/cuda-core-vision-shutdown! c))) "unload user") 11) nil)))))))))))
 ;; Replies of calls ss in order, and the last session with its trace.
 (def- replies-of ((c (x/Ctx Host)) (ss (list any)) (acc (list any))) -> (values any (x/Ctx Host))
   (if (null ss) (values (reverse acc) c) (let* ((w (words (car ss) 0 0 nil)) (u (v/cuda-core-vision-user c))) (bind (r c) (run-call c (car w) (each (lambda (a) (resolve u a)) (cdr w))) (replies-of c (cdr ss) (cons (reply-text r) acc))))))

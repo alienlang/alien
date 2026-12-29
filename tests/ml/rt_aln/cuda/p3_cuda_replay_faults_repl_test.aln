@@ -598,7 +598,7 @@
     (let* ((x (car a)) (payload (if (eq op 'launch) (cons (entry m x) (cons 83 (cdr a))) a))
            (rc (record! m op payload)))
       (cons (case op
-              (take-blob (if (= x 9) (user-ptx) nil))
+              ((peek-blob take-blob) (if (= x 9) (user-ptx) nil))
               (load-module (if (= rc 0) (cons 0 (acquire! m 'module x)) (cons rc 0)))
               (get-fn (if (= rc 0) (cons 0 (bind-fn! m x (cadr a))) (cons rc 0)))
               (fn-smem 0) (fn-attr (entry m x) rc)

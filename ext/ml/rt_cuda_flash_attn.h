@@ -200,7 +200,8 @@ RT_NOINLINE static bool rt_cuda_flash_load(RtState *st, char *errcode, char *err
     CUresult (*set_attr)(CUfunction, int, int) = rt_fa_get_set_attr(st);
     for (int d = 0; d < 3; ++d) {
         int bytes = rt_cuda_flash_f32_smem(dims[d]);
-        if (bytes <= 49152) continue;
+        /* flash_fwd_f32_d64 has 4 B static .shared (f32_flg_64) + 49,152 B dynamic = 49,156 B > 48 KiB default. */
+        if (bytes < 49152) continue;
         r = set_attr ? set_attr(f[1 + 4 * d], 8, bytes) : (CUresult)801;
         if (r != CUDA_SUCCESS) {
             snprintf(errbuf, errsz, "cuFuncSetAttribute(flash_fwd_f32_d%d, %d B shared) failed: %d", dims[d], bytes, r);

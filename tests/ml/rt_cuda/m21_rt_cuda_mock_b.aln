@@ -140,7 +140,45 @@
       (let ((kid (rpc-ok-int st (cat base "32768") rb)))
         (check! (> kid 0) "Sol M1 wire KERNEL_LOAD with DYN_SMEM=32768 opts in cleanly")
         (check! (and (= (kern-static rt kid) 32768) (= (kern-cfg rt kid 0) 32768))
-                "Sol M1 wire DYN_SMEM=32768 records 32K static and caches 32K dynamic"))))
+                "Sol M1 wire DYN_SMEM=32768 records 32K static and caches 32K dynamic")
+        ;; Warm PTX dedup hit during CUDA Graph capture succeeds; cold or higher DYN_SMEM fails with ERR_CAPTURE without unlinking blob.
+        (let* ((wb1 (blob-alloc! cx 512 (ptx-src "8.0" "r167_wire_dyn_k") "warm cap hit blob" "write warm cap hit blob"))
+               (wb2 (blob-alloc! cx 512 (ptx-src "8.0" "r167_wire_dyn_k") "warm cap smem blob" "write warm cap smem blob"))
+               (cb1 (blob-alloc! cx 512 (ptx-src "8.0" "r167_cold_cap_k") "cold cap blob" "write cold cap blob")))
+          ;; Capture 1: warm hits (wire + dlpack) keep capture live and finish cleanly.
+          (check! (rpc-ok? st "V1 1 CGRAPH_BEGIN" rb) "capture-dedup CGRAPH_BEGIN succeeds")
+          (check! (= (rpc-ok-int st (cat "V1 1 KERNEL_LOAD ptx r167_wire_dyn_k 32 1 1 0 0 " (str wb1) " DYN_SMEM=32768") rb) kid)
+                  "warm PTX KERNEL_LOAD dedup hit during capture returns cached kid")
+          (let ((dl-warm (dlp-load-ptx st "r167_wire_dyn_k" 32 1 1 32768 (ptx-src "8.0" "r167_wire_dyn_k"))))
+            (check! (and (= (car dl-warm) 0) (= (cdr dl-warm) kid)) "dlp_load_ptx warm dedup hit succeeds during capture"))
+          (check! (rpc-ok? st (launch-line kid (mockcx-ha cx) "smem=32768") rb)
+                  "captured KERNEL_LAUNCH of warm-deduped kid succeeds")
+          (let ((gid (rpc-ok-int st "V1 1 CGRAPH_END" rb)))
+            (check! (>= gid 0) "capture-dedup CGRAPH_END succeeds")
+            (check! (rpc-ok? st (cat "V1 1 CGRAPH_FREE " (str gid)) rb) "capture-dedup CGRAPH_FREE succeeds"))
+          ;; Capture 2: warm PTX with higher DYN_SMEM fails with ERR_CAPTURE (aborts capture, keeps blob).
+          (check! (rpc-ok? st "V1 1 CGRAPH_BEGIN" rb) "capture-smem CGRAPH_BEGIN succeeds")
+          (check! (rpc-err? st (cat "V1 1 KERNEL_LOAD ptx r167_wire_dyn_k 32 1 1 0 0 " (str wb2) " DYN_SMEM=65536") rb "ERR_CAPTURE")
+                  "warm PTX with higher DYN_SMEM during capture fails closed with ERR_CAPTURE")
+          ;; Capture 3: cold wire PTX load fails with ERR_CAPTURE (aborts capture, keeps blob).
+          (check! (rpc-ok? st "V1 1 CGRAPH_BEGIN" rb) "capture-cold CGRAPH_BEGIN succeeds")
+          (check! (rpc-err? st (cat "V1 1 KERNEL_LOAD ptx r167_cold_cap_k 32 1 1 0 0 " (str cb1)) rb "ERR_CAPTURE")
+                  "cold PTX KERNEL_LOAD during capture fails closed with ERR_CAPTURE")
+          ;; Capture 4: cold dlpack load_ptx returns RT_FFI_E_UNSUPPORTED (-9) with ERR_CAPTURE.
+          (check! (rpc-ok? st "V1 1 CGRAPH_BEGIN" rb) "capture-dlp-cold CGRAPH_BEGIN succeeds")
+          (let ((dl-cold (dlp-load-ptx st "r167_cold_cap_k" 32 1 1 0 (ptx-src "8.0" "r167_cold_cap_k"))))
+            (check! (= (car dl-cold) -9) "dlp_load_ptx cold load returns RT_FFI_E_UNSUPPORTED (-9) during capture"))
+          (check! (rpc-err? st "V1 1 CGRAPH_END" rb "ERR_INVALID_ARG") "failed dlp_load_ptx aborted capture")
+          ;; Capture 5: 128-byte name during live capture preserves ERR_CAPTURE (-9) precedence over ERR_INVALID (-5).
+          (check! (rpc-ok? st "V1 1 CGRAPH_BEGIN" rb) "capture-dlp-long CGRAPH_BEGIN succeeds")
+          (let ((dl-long (dlp-load-ptx st (s/repeat "a" 128) 32 1 1 0 (ptx-src "8.0" "r167_wire_dyn_k"))))
+            (check! (= (car dl-long) -9) "dlp_load_ptx 128-byte name returns RT_FFI_E_UNSUPPORTED (-9) ERR_CAPTURE during capture"))
+          (check! (rpc-err? st "V1 1 CGRAPH_END" rb "ERR_INVALID_ARG") "oversize-name dlp_load_ptx aborted capture")
+          ;; Rejected capture blobs were not unlinked and succeed once capture ends.
+          (check! (= (rpc-ok-int st (cat "V1 1 KERNEL_LOAD ptx r167_wire_dyn_k 32 1 1 0 0 " (str wb2) " DYN_SMEM=32768") rb) kid)
+                  "rejected warm smem blob survived capture without unlink")
+          (check! (> (rpc-ok-int st (cat "V1 1 KERNEL_LOAD ptx r167_cold_cap_k 32 1 1 0 0 " (str cb1)) rb) 0)
+                  "rejected cold capture blob survived capture without unlink")))))
 
   ;; Counts live kernel slots 1..RT_MAX_KERNELS-1.
   (def- live-kernels ((rt int) (i i64) (n i64) (acc i64)) -> i64 (!io !ffi)

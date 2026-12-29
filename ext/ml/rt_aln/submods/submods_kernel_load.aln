@@ -29,10 +29,10 @@
           kernelloaderror-message KernelLoadOutcome kernelloadoutcome-ok kernelloadoutcome-kid
           kernelloadoutcome-code kernelloadoutcome-message kernelloadoutcome-table
           kernelloadoutcome-driver KernelLoadDriver
-          kld-blob kld-fingerprint kld-lock kld-unlock kld-cache-verified kld-temp-token
+          kld-blob kld-blob-peek kld-fingerprint kld-lock kld-unlock kld-cache-verified kld-temp-token
           kld-path-exists kld-write-exclusive kld-run kld-file-sha kld-rename kld-unlink
           kld-dlopen kld-dlsym kld-dlclose kld-call-arity kld-ptx-load
-          kld-ptx-prepare-smem kld-ptx-unload
+          kld-ptx-prepare-smem kld-ptx-smem-fits-default kld-ptx-unload
           parse-kernel-load kernel-load kernel-load-bytes kernel-free kernel-table-close
           kernel-load-reply kernel-load-wire-reply kernel-cache-key kernel-source-error)
 
@@ -70,6 +70,7 @@
   ;; run must enforce seconds and kill/reap the entire compiler process group on expiry.
   (trait (KernelLoadDriver a !e)
     (kld-blob ((d a) (id int)) -> (pair KernelBlob a) !e)
+    (kld-blob-peek ((d a) (id int)) -> (pair KernelBlob a) !e)
     (kld-fingerprint ((d a) (cfg KernelLoadConfig)) -> (pair str a) !e)
     (kld-lock ((d a) (path str)) -> (pair int a) !e)
     (kld-unlock ((d a) (token int)) -> (pair bool a) !e)
@@ -87,6 +88,7 @@
     (kld-call-arity ((d a) (entry int)) -> (pair i64 a) !e)
     (kld-ptx-load ((d a) (name str) (bytes str) (dyn i64)) -> (pair PtxModule a) !e)
     (kld-ptx-prepare-smem ((d a) (entry int) (dyn i64)) -> (pair bool a) !e)
+    (kld-ptx-smem-fits-default ((d a) (entry int) (dyn i64)) -> (pair bool a) !e)
     (kld-ptx-unload ((d a) (handle int)) -> (pair bool a) !e))
 
   ;; Safe defaults; the host refreshes the real fingerprint on every load, including hits.
@@ -442,6 +444,25 @@
   ;; Alias conversion preserves order and exact values.
   (def- alias-strings ((xs (list (pair i64 i64)))) -> (list str)
     (if (null xs) nil (cons (cat (str (car (car xs))) ":" (str (cdr (car xs)))) (alias-strings (cdr xs)))))
+  ;; During capture, allows an O(1) exact already-loaded PTX dedup hit needing no driver opt-in
+  ;; (dyn==0, already enabled, or driver confirms real static_smem + dyn fits the device default); fails closed with ERR_CAPTURE otherwise.
+  (def- (capture-ptx-hit a !e :where (KernelLoadDriver a !e))
+    ((d a) (c KernelLoadConfig) (s KernelSession) (table KernelTable) (r KernelRequest) (bytes str)) -> (KernelLoadOutcome a) !e
+    (let ((g2 (gate c (kernelsession-with-capturing s nil) r)))
+      (if (or (not (null g2)) (fx= (len bytes) 0) (fx> (len bytes) 16777216) (fx>= (bytes-find-byte bytes 0 0) 0))
+        (failed "ERR_CAPTURE" "cannot load PTX during capture" table d)
+        (let* ((sha (s/bytes-to-hex (sha256 bytes))) (ident (identity r sha ""))
+               (id (get (kerneltable-index table) ident))
+               (k (if (null id) nil (kernel-table-find table id)))
+               (dyn (kernelrequest-dyn-smem r)))
+          (cond
+            ((null k) (failed "ERR_CAPTURE" "cannot load PTX during capture" table d))
+            ((or (fx= dyn 0) (fx<= dyn (loadedkernel-dyn-smem k)))
+             (succeeded (loadedkernel-id k) (retain table (loadedkernel-id k)) d))
+            (t (let ((fit (kld-ptx-smem-fits-default d (loadedkernel-entry k) dyn)))
+                 (if (car fit)
+                   (succeeded (loadedkernel-id k) (retain table (loadedkernel-id k)) (cdr fit))
+                   (failed "ERR_CAPTURE" "cannot load PTX during capture" table (cdr fit))))))))))
   ;; Common validation dispatch used by both bytes and blob loads.
   (def (kernel-load-bytes a !e :where (KernelLoadDriver a !e))
     ((d a) (c KernelLoadConfig) (s KernelSession) (table KernelTable) (r KernelRequest) (bytes str)) -> (KernelLoadOutcome a) !e
@@ -451,8 +472,10 @@
       (t (let* ((args (request-args r)) (parsed (parse-kernel-load args)))
         (if (eq (car parsed) 'err) (parse-failed d c s table args (cdr parsed))
           (let ((g (gate c s r)))
-            (if (not (null g)) (failed (kernelloaderror-code g) (kernelloaderror-message g) table d)
-              (validated-load d c table r bytes))))))))
+            (cond
+              ((null g) (validated-load d c table r bytes))
+              ((equal (kernelloaderror-code g) "ERR_CAPTURE") (capture-ptx-hit d c s table r bytes))
+              (t (failed (kernelloaderror-code g) (kernelloaderror-message g) table d)))))))))
   ;; Full size and ABI validation precedes fingerprinting and all cached/dedup returns.
   (def- (validated-load a !e :where (KernelLoadDriver a !e)) ((d a) (c KernelLoadConfig) (table KernelTable) (r KernelRequest) (bytes str)) -> (KernelLoadOutcome a) !e
     (let* ((aln (equal (kernelrequest-kind r) "aln"))
@@ -506,11 +529,25 @@
       (t (let ((p (parse-kernel-load args)))
         (if (eq (car p) 'err) (parse-failed d c s table args (cdr p))
           (let* ((r (cdr p)) (g (gate c s r)))
-            (if (not (null g)) (failed (kernelloaderror-code g) (kernelloaderror-message g) table d)
-              (let* ((b (kld-blob d (kernelrequest-blob-id r))) (blob (car b)))
-                (cond ((fx= (kernelblob-status blob) 1) (failed "ERR_INVALID_ARG" "unknown code blob_id" table (cdr b)))
-                      ((not (fx= (kernelblob-status blob) 0)) (failed "ERR_IO" "failed to read code blob" table (cdr b)))
-                      (t (kernel-load-bytes (cdr b) c s table r (kernelblob-bytes blob))))))))))))
+            (cond
+              ((and (not (null g)) (equal (kernelloaderror-code g) "ERR_CAPTURE")
+                    (null (gate c (kernelsession-with-capturing s nil) r))
+                    (fx> (len (kerneltable-kernels table)) 0))
+               (let* ((b (kld-blob-peek d (kernelrequest-blob-id r))) (blob (car b)))
+                 (if (not (fx= (kernelblob-status blob) 0))
+                   (failed "ERR_CAPTURE" "cannot load PTX during capture" table (cdr b))
+                   (let ((hit (capture-ptx-hit (cdr b) c s table r (kernelblob-bytes blob))))
+                     (if (not (kernelloadoutcome-ok hit)) hit
+                       (let* ((consumed (kld-blob (kernelloadoutcome-driver hit) (kernelrequest-blob-id r)))
+                              (cb (car consumed)))
+                         (if (and (fx= (kernelblob-status cb) 0) (equal (kernelblob-bytes cb) (kernelblob-bytes blob)))
+                           (succeeded (kernelloadoutcome-kid hit) (kernelloadoutcome-table hit) (cdr consumed))
+                           (failed "ERR_CAPTURE" "cannot load PTX during capture" table (cdr consumed)))))))))
+              ((not (null g)) (failed (kernelloaderror-code g) (kernelloaderror-message g) table d))
+              (t (let* ((b (kld-blob d (kernelrequest-blob-id r))) (blob (car b)))
+                   (cond ((fx= (kernelblob-status blob) 1) (failed "ERR_INVALID_ARG" "unknown code blob_id" table (cdr b)))
+                         ((not (fx= (kernelblob-status blob) 0)) (failed "ERR_IO" "failed to read code blob" table (cdr b)))
+                         (t (kernel-load-bytes (cdr b) c s table r (kernelblob-bytes blob)))))))))))))
   ;; Free decrements refcounts; only the final generation-exact owner may unload.
   ;; A busy shutdown keeps the table/driver ownership intact for a later retry.
   (def (kernel-free a !e :where (KernelLoadDriver a !e))
