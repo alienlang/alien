@@ -130,6 +130,56 @@
                (extract-hashes-loop s query? (HWObj off ph top? 0 n) stk arr? out)
                (extract-hashes-loop s query? (HWArr off ph (hash-mix-byte ph 91) top? 0 n) stk t out))))))))
 
+  ;; Query-only hash extraction reusing HashW's bool slot as inside-array?. Returns (flag . hashes), where flag is
+  ;; 0 = no array, 1 = array without a multi-member container inside an array, 2 = has such a container.
+  (def- extract-qhashes-loop ((s str) (w HashW) (stk (list HashW)) (arr? bool) (wide? bool) (acc (list i64))) -> (pair i64 (list i64))
+    (match w
+      ((HWObj off ph in-arr i cnt)
+        (if (fx>= i cnt)
+          (if (null stk)
+            (cons
+              (cond
+                (wide? 2)
+                (arr? 1)
+                (t 0))
+              acc)
+            (extract-qhashes-loop s (car stk) (cdr stk) arr? wide? acc))
+          (let* ((eptr (fx+ (fx+ off 9) (fxshl i 3))) (koff (fx+ off (bytes-u32-at s eptr)))
+                 (voff (fx+ off (bytes-u32-at s (fx+ eptr 4)))) (klen (bytes-u32-at s koff))
+                 (kph (hash-mix-slice s (fx+ koff 4) (fx+ (fx+ koff 4) klen)
+                        (hash-mix-u32 (hash-mix-byte ph 46) klen))))
+            (extract-qhashes-loop s (HWNode voff kph in-arr) (cons (HWObj off ph in-arr (fx+ i 1) cnt) stk) arr? wide? acc))))
+      ((HWArr off ph aph in-arr i cnt)
+        (if (fx>= i cnt)
+          (if (null stk)
+            (cons
+              (cond
+                (wide? 2)
+                (arr? 1)
+                (t 0))
+              acc)
+            (extract-qhashes-loop s (car stk) (cdr stk) arr? wide? acc))
+          (let ((eoff (fx+ off (bytes-u32-at s (fx+ (fx+ off 9) (fxshl i 2))))))
+            (extract-qhashes-loop s (HWNode eoff aph t) (cons (HWArr off ph aph in-arr (fx+ i 1) cnt) stk) arr? wide? acc))))
+      ((HWNode off ph in-arr)
+        (let ((tag (byte s off)))
+          (if (fx< tag 6)
+            (let ((out (cons (scalar-leaf-hash s off ph) acc)))
+              (if (null stk)
+                (cons
+                  (cond
+                    (wide? 2)
+                    (arr? 1)
+                    (t 0))
+                  out)
+                (extract-qhashes-loop s (car stk) (cdr stk) arr? wide? out)))
+            (let* ((n (bytes-u32-at s (fx+ off 5)))
+                   (out (if (fx= n 0) (cons (hash-nz (hash-mix-byte ph (fx+ tag 247))) acc) acc))
+                   (w2 (if (and (fx> n 1) in-arr) t wide?)))
+              (if (fx= tag 7)
+                (extract-qhashes-loop s (HWObj off ph in-arr 0 n) stk arr? w2 out)
+                (extract-qhashes-loop s (HWArr off ph (hash-mix-byte ph 91) in-arr 0 n) stk t w2 out))))))))
+
   ;; Index every container type, requiring type postings only for leafless query branches (O(1) stack).
   (def- extract-hashes ((s str) (off i64) (ph i64) (top? bool) (query? bool) (acc (list i64))) -> (list i64)
     (cdr (extract-hashes-loop s query? (HWNode off ph top?) nil nil acc)))
@@ -600,13 +650,14 @@
 
   ;; Candidates for a top-level scalar needle: equal scalar roots plus arrays holding it at the top level.
   (def- gin-scalar-cands ((gin JsonbGinIdx) (ns str)) -> (list i64)
-    (merge-doc-ids (gin-key-docs gin (scalar-leaf-hash ns (AJNB-ROOT) 2166136261))
-                   (gin-key-docs gin (scalar-leaf-hash ns (AJNB-ROOT) (hash-mix-byte 2166136261 91)))
-                   nil))
+    (let ((xs (gin-key-docs gin (scalar-leaf-hash ns (AJNB-ROOT) 2166136261)))
+          (ys (gin-key-docs gin (scalar-leaf-hash ns (AJNB-ROOT) (hash-mix-byte 2166136261 91)))))
+      (cond ((null ys) xs) ((null xs) ys) (t (merge-doc-ids xs ys nil)))))
 
-  ;; Extract doc_ids from posting slice posts[i..end) in ascending order.
+  ;; Prepend the doc IDs of posts[i..end) to acc in ascending order, reading the slice from its end.
   (def- slice-to-doc-list ((posts i32-vec) (i i64) (end i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i end) (reverse acc) (slice-to-doc-list posts (fx+ i 1) end (cons (i32-vec-ref posts i) acc))))
+    (if (fx>= i end) acc
+      (let ((j (fx- end 1))) (slice-to-doc-list posts i j (cons (i32-vec-ref posts j) acc)))))
 
   ;; Deduplicate an i64 list (hashes or kid IDs) in O(m) time and O(1) stack using affine in-place map.
   (def- dedup-i64s ((xs (list i64)) (seen (!map i64 bool)) (acc (list i64))) -> (list i64)
@@ -667,11 +718,65 @@
         ((and (fx>= id 0) (fx< id (len docs))) (at docs id))
         (t nil))))
 
-  ;; Reject all hash collisions and matches spread across different array elements.
-  (def- verify-gin-cands ((gin JsonbGinIdx) (cands (list i64)) (needle jb/Jsonb) (acc (list i64))) -> (list i64)
+  ;; Decide candidate id: with trust, a document that was not edited matches. Object needles (walk) try the byte-exact
+  ;; object walk before the full check, which rejects hash collisions and matches spread across array elements.
+  (def- cand-ok? ((gin JsonbGinIdx) (needle jb/Jsonb) (walk bool) (trust bool) (id i64)) -> bool
+    (or (and trust (not (has (jsonbginidx-edits gin) id)))
+        (let ((doc (gin-doc gin id)))
+          (and doc
+               (or (and walk (object-leaves-match? (jb/jsonb-raw doc) (AJNB-ROOT) (jb/jsonb-raw needle) (AJNB-ROOT)))
+                   (jb/jsonb-contains? doc needle))))))
+
+  ;; Keep the matching candidates in order.
+  (def- verify-gin-cands ((gin JsonbGinIdx) (cands (list i64)) (needle jb/Jsonb) (walk bool) (trust bool) (acc (list i64))) -> (list i64)
     (if (null cands) (reverse acc)
-      (let* ((id (car cands)) (doc (gin-doc gin id)))
-        (verify-gin-cands gin (cdr cands) needle (if (and doc (jb/jsonb-contains? doc needle)) (cons id acc) acc)))))
+      (verify-gin-cands gin (cdr cands) needle walk trust
+        (if (cand-ok? gin needle walk trust (car cands)) (cons (car cands) acc) acc))))
+
+  ;; Push the child offsets of container node off as work items: offset << 1 | inside-array bit.
+  (def- push-kid-items ((s str) (off i64) (i i64) (cnt i64) (sh i64) (in i64) (work (list i64))) -> (list i64)
+    (if (fx>= i cnt) work
+      (let ((kid (fx+ off (bytes-u32-at s (fx+ (fx+ off (if (fx= sh 2) 9 13)) (fxshl i sh))))))
+        (push-kid-items s off (fx+ i 1) cnt sh in (cons (fxor (fxshl kid 1) in) work)))))
+
+  ;; True when no array element of the needle holds two leaves, so its keys alone decide containment. Two leaves of one
+  ;; element could otherwise come from two different elements of the document. NaN never matches, so it fails too.
+  (def- one-leaf-elems? ((s str) (work (list i64))) -> bool
+    (if (null work) t
+      (let* ((x (car work)) (off (fxshr x 1)) (in (fxand x 1)) (tag (byte s off)))
+        (if (fx< tag 6)
+          (and (or (not (fx= tag 4)) (let ((f (bytes-f64-at s (fx+ off 1)))) (f64= f f))) (one-leaf-elems? s (cdr work)))
+          (let ((n (bytes-u32-at s (fx+ off 5))) (arr (fx= tag 6)))
+            (and (or (fx= in 0) (fx<= n 1))
+                 (one-leaf-elems? s (push-kid-items s off 0 n (if arr 2 3) (if arr 1 in) (cdr work)))))))))
+
+  ;; True when base postings have exact keys and no hash collision, so that posting membership can prove a match.
+  (def- gin-provable? ((gin JsonbGinIdx)) -> bool
+    (and (fx> (len (jsonbginidx-key-off gin)) 0) (not (jsonbginidx-has-collision gin))))
+
+  ;; True when each (hash . key) in es is byte-equal to the only base key with that hash. Needs gin-provable?.
+  (def- keys-exact? ((gin JsonbGinIdx) (es (list (pair i64 str)))) -> bool
+    (if (null es) t
+      (let* ((h (car (car es))) (ks (cdr (car es))) (koff (jsonbginidx-key-off gin)) (mask (jsonbginidx-ht-mask gin))
+             (kids (gin-probe-all-kids (jsonbginidx-ht-hash gin) (jsonbginidx-ht-kid gin) mask h (fxand h mask) nil)))
+        (and kids
+             (let ((a (i32-vec-ref koff (car kids))))
+               (and (fx= (fx- (i32-vec-ref koff (fx+ (car kids) 1)) a) (len ks)) (string-eq-at (jsonbginidx-key-slab gin) a ks)))
+             (keys-exact? gin (cdr es))))))
+
+  ;; True when a base document in every posting of the needle always contains it. Like the exact object path, this relies
+  ;; on the sorted object keys that jsonb-parse and jsonb-from-raw guarantee.
+  (def- needle-exact? ((gin JsonbGinIdx) (raw str)) -> bool
+    (and (gin-provable? gin) (one-leaf-elems? raw (list (fxshl (AJNB-ROOT) 1)))
+         (bind ((es (list (pair i64 str))) (ok bool) (_u i64)) (extract-entries raw (AJNB-ROOT) 2166136261 "" t nil 0)
+           (and ok (keys-exact? gin es)))))
+
+  ;; Verify the documents ids found in every posting. The exactness proof costs about as much as two full checks, so
+  ;; only longer lists try it. walk is true for a needle without arrays.
+  (def- settle-cands ((gin JsonbGinIdx) (needle jb/Jsonb) (walk bool) (ids (list i64))) -> (list i64)
+    (if (null ids) nil
+      (let ((trust (and (nth 2 ids) (needle-exact? gin (jb/jsonb-raw needle)))))
+        (if (and trust (not (jsonbginidx-has-edits gin))) ids (verify-gin-cands gin ids needle walk trust nil)))))
 
   ;; Compare raw scalar payloads without allocating an extracted JSONB node.
   (def- leaf-bytes-eq? ((a str) (ai i64) (b str) (bi i64) (n i64)) -> bool
@@ -758,10 +863,11 @@
                 (mi (om-merge-find a ao i ac b bs (fx+ bs (bytes-u32-at b bk)))))
            (if (fx< mi 0)
              nil
-             (let ((ae (fx+ (fx+ ao 9) (fxshl mi 3))))
-               (obj-leaves-loop a b
-                 (OMNode (fx+ ao (bytes-u32-at a (fx+ ae 4))) (fx+ bo (bytes-u32-at b (fx+ be 4))))
-                 (cons (OMMerge ao bo (fx+ mi 1) ac (fx+ j 1) bc) stk)))))))
+             (let* ((ae (fx+ (fx+ ao 9) (fxshl mi 3))) (av (fx+ ao (bytes-u32-at a (fx+ ae 4))))
+                    (bv (fx+ bo (bytes-u32-at b (fx+ be 4)))) (next (OMMerge ao bo (fx+ mi 1) ac (fx+ j 1) bc)))
+               (if (fx< (byte b bv) 6)
+                 (and (scalar-node-eq? a av b bv) (obj-leaves-loop a b next stk))
+                 (obj-leaves-loop a b (OMNode av bv) (cons next stk))))))))
       ((OMNode ai bi)
        (let ((tag (byte b bi)))
          (cond
@@ -778,35 +884,24 @@
   ;; Exact containment check for pure-object/scalar needles directly on sorted object directories (O(1) stack).
   (def- object-leaves-match? ((a str) (ai i64) (b str) (bi i64)) -> bool (obj-leaves-loop a b (OMNode ai bi) nil))
 
-  ;; Accept a byte-exact proof only on object paths; confirm structural/array needles with the oracle.
-  (def- verify-object-candidate? ((doc jb/Jsonb) (needle jb/Jsonb)) -> bool
-    (let ((raw (jb/jsonb-raw needle)))
-      (or (and (fx= (byte raw (AJNB-ROOT)) 7)
-               (object-leaves-match? (jb/jsonb-raw doc) (AJNB-ROOT) raw (AJNB-ROOT)))
-          (jb/jsonb-contains? doc needle))))
-
-  ;; @opt-hot Intersect postings via monotonic backward galloping cursors and verify exact containment.
-  (def- verify-slice-loop ((gin JsonbGinIdx) (needle jb/Jsonb) (posts i32-vec) (i i64) (start i64)
-                           (sps (vec i32-vec)) (starts i32-vec) (his !i32-vec) (m i64) (j i64) (id i64) (acc (list i64))) -> (list i64)
+  ;; @opt-hot Intersect postings via monotonic backward galloping cursors, collecting the documents in all of them.
+  (def- verify-slice-loop ((posts i32-vec) (i i64) (start i64) (sps (vec i32-vec)) (starts i32-vec) (his !i32-vec)
+                           (m i64) (j i64) (id i64) (acc (list i64))) -> (list i64)
     (cond
       ((fx< j 0)
        (if (fx< i start) acc
          (let ((cid (i32-vec-ref posts i)))
            (if (fx= m 0)
-             (let ((doc (gin-doc gin cid)))
-               (verify-slice-loop gin needle posts (fx- i 1) start sps starts his m -1 0
-                 (if (and doc (verify-object-candidate? doc needle)) (cons cid acc) acc)))
-             (verify-slice-loop gin needle posts i start sps starts his m 0 cid acc)))))
+             (verify-slice-loop posts (fx- i 1) start sps starts his m -1 0 (cons cid acc))
+             (verify-slice-loop posts i start sps starts his m 0 cid acc)))))
       ((fx< j m)
        (let* ((spj (vec-ref sps j)) (r (gin-hit-le spj (i32-vec-ref starts j) (i32-vec-ref his j) id)))
          (cond
-           ((fx>= r 0) (verify-slice-loop gin needle posts i start sps starts (i32-vec-set his j r) m (fx+ j 1) id acc))
+           ((fx>= r 0) (verify-slice-loop posts i start sps starts (i32-vec-set his j r) m (fx+ j 1) id acc))
            ((fx= r -1) acc)
            (t (let* ((nhi (fx- -2 r)) (ni (gin-seek-le posts start i (i32-vec-ref spj (fx- nhi 1)))))
-                (verify-slice-loop gin needle posts ni start sps starts (i32-vec-set his j nhi) m -1 0 acc))))))
-      (t (let ((doc (gin-doc gin id)))
-           (verify-slice-loop gin needle posts (fx- i 1) start sps starts his m -1 0
-             (if (and doc (verify-object-candidate? doc needle)) (cons id acc) acc))))))
+                (verify-slice-loop posts ni start sps starts (i32-vec-set his j nhi) m -1 0 acc))))))
+      (t (verify-slice-loop posts (fx- i 1) start sps starts his m -1 0 (cons id acc)))))
 
   ;; Direct zero-allocation intersection for tiny drivers (<= 4 docs) on edited/general GIN slices.
   (def- verify-slice-tiny-ok? ((id i64) (slices (list GinSlice))) -> bool
@@ -815,15 +910,13 @@
         (and (fx>= (gin-hit-le (ginslice-posts sl) (ginslice-start sl) (ginslice-end sl) id) 0)
              (verify-slice-tiny-ok? id (cdr slices))))))
 
-  ;; Intersect tiny driver (<= 4 docs) directly over slices without packing or O(m log m) sorting.
-  (def- verify-slice-tiny ((gin JsonbGinIdx) (needle jb/Jsonb) (posts i32-vec) (i i64) (start i64)
+  ;; Intersect tiny driver (<= 4 docs) directly over slices without packing or O(m log m) sorting, checking each match.
+  (def- verify-slice-tiny ((gin JsonbGinIdx) (needle jb/Jsonb) (walk bool) (posts i32-vec) (i i64) (start i64)
                            (slices (list GinSlice)) (acc (list i64))) -> (list i64)
     (if (fx< i start) acc
       (let ((id (i32-vec-ref posts i)))
-        (verify-slice-tiny gin needle posts (fx- i 1) start slices
-          (if (and (verify-slice-tiny-ok? id slices)
-                   (let ((doc (gin-doc gin id))) (and doc (verify-object-candidate? doc needle))))
-            (cons id acc) acc)))))
+        (verify-slice-tiny gin needle walk posts (fx- i 1) start slices
+          (if (and (verify-slice-tiny-ok? id slices) (cand-ok? gin needle walk nil id)) (cons id acc) acc)))))
 
   ;; True when GinSlice list xs already has non-decreasing posting lengths (skips O(m log m) sort on equal/sorted lists).
   (def- gslice-nondec? ((xs (list GinSlice)) (prev i64)) -> bool (if (null xs) t (let ((n (slice-length (car xs)))) (and (fx>= n prev) (gslice-nondec? (cdr xs) n)))))
@@ -835,23 +928,21 @@
   ;; Pack GinSlice end offsets directly into mutable cursor vector his.
   (def- pack-gslice-his ((xs (list GinSlice)) (i i64) (his !i32-vec)) -> !i32-vec (if (null xs) his (pack-gslice-his (cdr xs) (fx+ i 1) (i32-vec-set his i (ginslice-end (car xs))))))
 
-  ;; Intersect postings and verify exact containment while traversing the smallest posting directly.
-  (def- verify-slice ((gin JsonbGinIdx) (needle jb/Jsonb) (posts i32-vec) (i i64) (start i64)
-                      (slices (list GinSlice)) (acc (list i64))) -> (list i64)
+  ;; Intersect postings while traversing the smallest posting directly.
+  (def- verify-slice ((posts i32-vec) (i i64) (start i64) (slices (list GinSlice)) (acc (list i64))) -> (list i64)
     (let ((m (len slices)))
       (cond
-        ((fx= m 0) (verify-slice-loop gin needle posts i start (vec) (i32-vec-make 0 0) (i32-vec-make 0 0) 0 -1 0 acc))
-        ((fx<= (fx- (fx+ i 1) start) 4) (verify-slice-tiny gin needle posts i start slices acc))
+        ((fx= m 0) (verify-slice-loop posts i start (vec) (i32-vec-make 0 0) (i32-vec-make 0 0) 0 -1 0 acc))
         ((or (fx<= m 1) (gslice-nondec? slices 0))
          (let* ((meta (pack-gslice-direct slices 0 (vec-make m posts) (i32-vec-make m 0)))
                 ((his !i32-vec) (pack-gslice-his slices 0 (i32-vec-make m 0))))
-           (verify-slice-loop gin needle posts i start (car meta) (cdr meta) his m -1 0 acc)))
+           (verify-slice-loop posts i start (car meta) (cdr meta) his m -1 0 acc)))
         (t (let* ((raw (pack-gslice-raw slices 0 (vec-make m posts) (i32-vec-make m 0) (i32-vec-make m 0) (i32-vec-make m 0)))
                   (rsps (at raw 0)) (rst (at raw 1)) (rhi (at raw 2)) (rlens (at raw 3))
                   (ord (gin-sort-by-len rlens (gin-iota (i32-vec-make m 0) 0 m) (i32-vec-make m 0) 1 m))
                   (meta (perm-gslice-meta ord rsps rst 0 m (vec-make m posts) (i32-vec-make m 0)))
                   ((his !i32-vec) (perm-i32 ord rhi 0 m (i32-vec-make m 0))))
-             (verify-slice-loop gin needle posts i start (car meta) (cdr meta) his m -1 0 acc))))))
+             (verify-slice-loop posts i start (car meta) (cdr meta) his m -1 0 acc))))))
 
   ;; Match one length-prefixed object key segment at ks[pos..kslen) against raw at koff; returns next pos or -1.
   (def- key-match-seg ((ks str) (pos i64) (kslen i64) (raw str) (koff i64)) -> i64
@@ -916,7 +1007,8 @@
         (t (gin-probe-exact gin h (fxand (fx+ slot 1) (jsonbginidx-ht-mask gin)) raw pk12 pmore voff)))))
 
   ;; Fold one resolved kid into the bit-packed driver state (bkl, k12, more). bkl = (best-kid + 1) | (min(best-len,
-  ;; 2^28-1) << 28); -1 means miss, 0 means empty. k12 = (k1 + 1) | ((k2 + 1) << 28) | (has-array << 56).
+  ;; 2^28-1) << 28); -1 means miss, 0 means empty. k12 = (k1 + 1) | ((k2 + 1) << 28) | (has-array << 56) | (some
+  ;; container inside an array has several members << 57), which fails the exactness proof of needle-exact?.
   (def- probe-fold-kid ((poff i32-vec) (kid i64) (bkl i64) (k12 i64) (more (list i64)))
       -> (values i64 i64 (list i64))
     (if (fx< kid 0)
@@ -928,7 +1020,7 @@
           (let ((plen (fx- (i32-vec-ref poff (fx+ kid 1)) (i32-vec-ref poff kid))))
             (if (fx= plen 0)
               (values -1 k12 nil)
-              (let ((clen (if (fx> plen 268435455) 268435455 plen)) (arr-bit (fxand k12 72057594037927936)))
+              (let ((clen (if (fx> plen 268435455) 268435455 plen)) (arr-bit (fxand k12 216172782113783808)))
                 (cond
                   ((fx< bk 0) (values (fxor (fx+ kid 1) (fxshl clen 28)) k12 more))
                   ((fx< clen (fxshr bkl 28))
@@ -952,39 +1044,52 @@
                   (gin-probe (jsonbginidx-ht-hash gin) (jsonbginidx-ht-kid gin) mask h (fxand h mask)))))
       (probe-fold-kid (jsonbginidx-post-off gin) kid bkl k12 more)))
 
-  ;; Work item for O(1)-stack GIN hash probing on Wasm32 --wasm-no-tail-call.
+  ;; Work item for O(1)-stack GIN hash probing on Wasm32 --wasm-no-tail-call. pk12 is -1 for every node inside an array,
+  ;; where hashes alone resolve the keys and the key path is not needed. PWObj always has a member i < cnt to probe.
   (data ProbeW
     (PWNode (off i64) (ph i64) (pk12 i64) (pmore (list i64)))
     (PWObj (off i64) (ph i64) (pk12 i64) (pmore (list i64)) (i i64) (cnt i64))
     (PWArr (off i64) (aph i64) (i i64) (cnt i64)))
+
+  ;; Probe the leading scalar elements of an array in one loop and return the index of the first container.
+  (def- probe-arr-leaves ((gin JsonbGinIdx) (s str) (off i64) (aph i64) (i i64) (cnt i64) (bkl i64) (k12 i64) (more (list i64)))
+      -> (values i64 i64 (list i64) i64)
+    (if (or (fx>= i cnt) (fx< bkl 0)) (values bkl k12 more i)
+      (let ((eoff (fx+ off (bytes-u32-at s (fx+ (fx+ off 9) (fxshl i 2))))))
+        (if (fx< (byte s eoff) 6)
+          (bind ((nbkl i64) (nk12 i64) (nm (list i64))) (probe-leaf gin s eoff (scalar-leaf-hash s eoff aph) 0 nil bkl k12 more)
+            (probe-arr-leaves gin s off aph (fx+ i 1) cnt nbkl nk12 nm))
+          (values bkl k12 more i)))))
 
   ;; Strictly self-tail-recursive GIN probe loop over needle AST.
   (def- probe-hashes-loop ((gin JsonbGinIdx) (s str) (w ProbeW) (stk (list ProbeW))
                            (bkl i64) (k12 i64) (more (list i64))) -> (values i64 i64 (list i64))
     (match w
       ((PWObj off ph pk12 pmore i cnt)
-       (if (fx>= i cnt)
-         (if (null stk) (values bkl k12 more) (probe-hashes-loop gin s (car stk) (cdr stk) bkl k12 more))
-         (let* ((eptr (fx+ (fx+ off 9) (fxshl i 3))) (koff (fx+ off (bytes-u32-at s eptr)))
-                (voff (fx+ off (bytes-u32-at s (fx+ eptr 4)))) (klen (bytes-u32-at s koff))
-                (kph (hash-mix-slice s (fx+ koff 4) (fx+ (fx+ koff 4) klen)
-                       (hash-mix-u32 (hash-mix-byte ph 46) klen)))
-                (npk12 (cond
-                         ((fx= (fxand pk12 268435455) 0) (fx+ koff 1))
-                         ((fx= (fxshr pk12 28) 0) (fxor pk12 (fxshl (fx+ koff 1) 28)))
-                         (t pk12)))
-                (nmore (if (fx> (fxshr pk12 28) 0) (cons koff pmore) pmore))
-                (next (PWObj off ph pk12 pmore (fx+ i 1) cnt)))
-           (if (fx< (byte s voff) 6)
-             (bind ((nbkl i64) (nk12 i64) (nm (list i64)))
-                 (probe-leaf gin s voff (scalar-leaf-hash s voff kph) npk12 nmore bkl k12 more)
-               (if (fx< nbkl 0) (values nbkl nk12 nil) (probe-hashes-loop gin s next stk nbkl nk12 nm)))
-             (probe-hashes-loop gin s (PWNode voff kph npk12 nmore) (cons next stk) bkl k12 more)))))
+       (let* ((eptr (fx+ (fx+ off 9) (fxshl i 3))) (koff (fx+ off (bytes-u32-at s eptr)))
+              (voff (fx+ off (bytes-u32-at s (fx+ eptr 4)))) (klen (bytes-u32-at s koff)) (i (fx+ i 1))
+              (kph (hash-mix-slice s (fx+ koff 4) (fx+ (fx+ koff 4) klen)
+                     (hash-mix-u32 (hash-mix-byte ph 46) klen)))
+              (npk12 (cond
+                       ((fx= (fxand pk12 268435455) 0) (fx+ koff 1))
+                       ((fx= (fxshr pk12 28) 0) (fxor pk12 (fxshl (fx+ koff 1) 28)))
+                       (t pk12)))
+              (nmore (if (fx> (fxshr pk12 28) 0) (cons koff pmore) pmore)))
+         (if (fx< (byte s voff) 6)
+           (bind ((nbkl i64) (nk12 i64) (nm (list i64)))
+               (probe-leaf gin s voff (scalar-leaf-hash s voff kph) npk12 nmore bkl k12 more)
+             (cond
+               ((fx< nbkl 0) (values nbkl nk12 nil))
+               ((fx< i cnt) (probe-hashes-loop gin s (PWObj off ph pk12 pmore i cnt) stk nbkl nk12 nm))
+               ((null stk) (values nbkl nk12 nm))
+               (t (probe-hashes-loop gin s (car stk) (cdr stk) nbkl nk12 nm))))
+           (probe-hashes-loop gin s (PWNode voff kph npk12 nmore)
+             (if (fx< i cnt) (cons (PWObj off ph pk12 pmore i cnt) stk) stk) bkl k12 more))))
       ((PWArr off aph i cnt)
        (if (fx>= i cnt)
          (if (null stk) (values bkl k12 more) (probe-hashes-loop gin s (car stk) (cdr stk) bkl k12 more))
          (let ((eoff (fx+ off (bytes-u32-at s (fx+ (fx+ off 9) (fxshl i 2))))))
-           (probe-hashes-loop gin s (PWNode eoff aph 0 nil) (cons (PWArr off aph (fx+ i 1) cnt) stk) bkl k12 more))))
+           (probe-hashes-loop gin s (PWNode eoff aph -1 nil) (cons (PWArr off aph (fx+ i 1) cnt) stk) bkl k12 more))))
       ((PWNode off ph pk12 pmore)
        (let ((tag (byte s off)))
          (if (fx< tag 6)
@@ -993,7 +1098,7 @@
              (if (or (fx< nbkl 0) (null stk))
                (values nbkl nk12 (if (fx< nbkl 0) nil nm))
                (probe-hashes-loop gin s (car stk) (cdr stk) nbkl nk12 nm)))
-           (let ((n (bytes-u32-at s (fx+ off 5))))
+           (let* ((n (bytes-u32-at s (fx+ off 5))) (k12 (if (and (fx> n 1) (fx< pk12 0)) (fxor k12 144115188075855872) k12)))
              (if (fx= tag 7)
                (if (fx= n 0)
                  (bind ((nbkl i64) (nk12 i64) (nm (list i64)))
@@ -1013,7 +1118,13 @@
                         (if (or (fx< nbkl 0) (null stk))
                           (values nbkl nk12 (if (fx< nbkl 0) nil nm))
                           (probe-hashes-loop gin s (car stk) (cdr stk) nbkl nk12 nm)))))
-                   (t (probe-hashes-loop gin s (PWArr off (hash-mix-byte ph 91) 0 n) stk bkl ak12 more)))))))))))
+                   (t
+                    (let ((aph (hash-mix-byte ph 91)))
+                      (if (fx>= (byte s (fx+ off (bytes-u32-at s (fx+ off 9)))) 6)
+                        (probe-hashes-loop gin s (PWArr off aph 0 n) stk bkl ak12 more)
+                        (bind ((nbkl i64) (nk12 i64) (nm (list i64)) (i i64)) (probe-arr-leaves gin s off aph 0 n bkl ak12 more)
+                          (if (fx< nbkl 0) (values nbkl nk12 nil)
+                            (probe-hashes-loop gin s (PWArr off aph i n) stk nbkl nk12 nm)))))))))))))))
 
   ;; Walk needle node at off in O(1) stack, probing base table directly; pure-object leaves verify exact canonical keys.
   (def- probe-hashes ((gin JsonbGinIdx) (s str) (off i64) (ph i64)
@@ -1119,14 +1230,39 @@
 
   ;; General collision- and edit-safe containment path using hash-based posting slices and exact doc recheck.
   (def- gin-contains-general ((gin JsonbGinIdx) (needle jb/Jsonb) (raw str)) -> (list i64)
-    (let* ((hp (extract-hashes-loop raw t (HWNode (AJNB-ROOT) 2166136261 t) nil nil nil)) (hs0 (cdr hp))
-           (hs (if (and (car hp) (fx> (len hs0) 16)) (dedup-i64s hs0 (make-map) nil) hs0))
+    (let* ((hp (extract-qhashes-loop raw (HWNode (AJNB-ROOT) 2166136261 nil) nil nil nil nil)) (hs0 (cdr hp))
+           (fl (car hp)) (arr? (fx> fl 0))
+           (hs (if (and arr? (fx> (len hs0) 16)) (dedup-i64s hs0 (make-map) nil) hs0))
            (first (if (null hs) nil (gin-slice gin (car hs))))
            (slices (if first (resolve-gin-slices gin (cdr hs) first nil) nil)))
       (if (null slices) nil
-        (let ((sl (car slices)))
-          (verify-slice gin needle (ginslice-posts sl) (fx- (ginslice-end sl) 1)
-            (ginslice-start sl) (cdr slices) nil)))))
+        (let* ((sl (car slices)) (walk (not arr?)) (posts (ginslice-posts sl)) (start (ginslice-start sl))
+               (last (fx- (ginslice-end sl) 1)))
+          (if (fx< (fx- last start) 4)
+            (verify-slice-tiny gin needle walk posts last start (cdr slices) nil)
+            (let ((cands (verify-slice posts last start (cdr slices) nil)))
+              (if (fx= fl 2) (verify-gin-cands gin cands needle nil nil nil)
+                (settle-cands gin needle walk cands))))))))
+
+  ;; Intersect base posts[bstart..bend) with the postings of four or more needle keys, shortest first. Checks the
+  ;; documents here only when k12 says that an exactness proof must fail.
+  (def- intersect-base-kids ((gin JsonbGinIdx) (needle jb/Jsonb) (bstart i64) (bend i64) (k12 i64) (kids (list i64))) -> (list i64)
+    (let* ((all (if (and (fx>= k12 72057594037927936) (fx> (len kids) 16)) (dedup-i64s kids (make-map) nil) kids))
+           (m (len all)) (collect (fx< k12 144115188075855872)) (docs (jsonbginidx-docs gin))
+           (posts (jsonbginidx-postings gin)) (poff (jsonbginidx-post-off gin)))
+      (if (or (fx<= m 1) (kids-nondec? poff all 0))
+        (let ((starts (fill-kid-off poff all 0 0 (i32-vec-make m 0)))
+              ((his !i32-vec) (fill-kid-off poff all 0 1 (i32-vec-make m 0))))
+          (intersect-base-multi docs needle collect posts (fx- bend 1) bstart starts his m -1 0 nil))
+        (let* ((pk (pack-kids-raw poff all 0 (i32-vec-make m 0) (i32-vec-make m 0)))
+               (ks (car pk)) (lens (cdr pk))
+               (ord (gin-sort-by-len lens (gin-iota (i32-vec-make m 0) 0 m) (i32-vec-make m 0) 1 m))
+               (starts (fill-sorted-kid-off poff ks ord 0 m 0 (i32-vec-make m 0)))
+               ((his !i32-vec) (fill-sorted-kid-off poff ks ord 0 m 1 (i32-vec-make m 0))))
+          (intersect-base-multi docs needle collect posts (fx- bend 1) bstart starts his m -1 0 nil)))))
+
+  ;; Longest driver posting whose documents are checked while intersecting; a longer one collects its candidates first.
+  (def- GIN-INLINE-MAX () -> i64 2)
 
   ;; Return exact containment matches in ascending ID order.
   (def jsonb-gin-contains ((gin JsonbGinIdx) (needle jb/Jsonb)) -> (list i64)
@@ -1135,9 +1271,9 @@
         nil
         (let ((rtag (byte raw (AJNB-ROOT))))
           (cond
-            ((fx< rtag 6) (verify-gin-cands gin (gin-scalar-cands gin raw) needle nil))
-            ((and (not (jsonbginidx-has-overrides gin)) (not (jsonbginidx-has-edits gin))
-                  (fx> (len (jsonbginidx-key-off gin)) 0)
+            ((fx< rtag 6) (verify-gin-cands gin (gin-scalar-cands gin raw) needle nil nil nil))
+            ((and (not (jsonbginidx-has-edits gin))
+                  (fx> (i32-vec-len (jsonbginidx-key-off gin)) 0)
                   (fx< (len raw) 268435455)
                   (or (fx= rtag 7) (not (jsonbginidx-has-collision gin))))
              (let ((poff (jsonbginidx-post-off gin)) (init-k12 (if (fx= rtag 7) 0 72057594037927936)))
@@ -1148,60 +1284,64 @@
                    ((fx<= bkl 0) nil)
                    (t
                     (let* ((bk (fx- (fxand bkl 268435455) 1)) (k1 (fx- (fxand k12 268435455) 1))
-                           (k2 (fx- (fxand (fxshr k12 28) 268435455) 1)) (pure-obj (fx< k12 72057594037927936))
-                           (bstart (i32-vec-ref poff bk)) (bend (i32-vec-ref poff (fx+ bk 1)))
-                           (posts (jsonbginidx-postings gin)))
-                      (if (null more)
-                        (let* ((ra1 (if (fx>= k1 0) (i32-vec-ref poff k1) -1)) (rb1 (if (fx>= k1 0) (i32-vec-ref poff (fx+ k1 1)) -1))
-                               (ra2 (if (fx>= k2 0) (i32-vec-ref poff k2) -1)) (rb2 (if (fx>= k2 0) (i32-vec-ref poff (fx+ k2 1)) -1))
-                               (sw (and (fx>= ra1 0) (fx>= ra2 0) (fx< (fx- rb2 ra2) (fx- rb1 ra1)))))
-                          (if pure-obj
-                            (intersect-exact-23 posts (fx- bend 1) bstart (if sw ra2 ra1) (if sw rb2 rb1) (if sw ra1 ra2) (if sw rb1 rb2) nil)
-                            (verify-array-23 (jsonbginidx-docs gin) needle posts (fx- bend 1) bstart (if sw ra2 ra1) (if sw rb2 rb1) (if sw ra1 ra2) (if sw rb1 rb2) nil)))
-                        (let ((raw-all (cons k1 (cons k2 more))))
-                          (if (fx<= (fx- bend bstart) 4)
-                            (intersect-base-tiny (jsonbginidx-docs gin) needle pure-obj posts poff (fx- bend 1) bstart raw-all nil)
-                            (let* ((all (if (and (not pure-obj) (fx> (len raw-all) 16)) (dedup-i64s raw-all (make-map) nil) raw-all))
-                                   (m (len all)))
-                              (if (or (fx<= m 1) (kids-nondec? poff all 0))
-                                (let ((starts (fill-kid-off poff all 0 0 (i32-vec-make m 0)))
-                                      ((his !i32-vec) (fill-kid-off poff all 0 1 (i32-vec-make m 0))))
-                                  (intersect-base-multi (jsonbginidx-docs gin) needle pure-obj posts (fx- bend 1) bstart starts his m -1 0 nil))
-                                (let* ((pk (pack-kids-raw poff all 0 (i32-vec-make m 0) (i32-vec-make m 0)))
-                                       (ks (car pk)) (lens (cdr pk))
-                                       (ord (gin-sort-by-len lens (gin-iota (i32-vec-make m 0) 0 m) (i32-vec-make m 0) 1 m))
-                                       (starts (fill-sorted-kid-off poff ks ord 0 m 0 (i32-vec-make m 0)))
-                                       ((his !i32-vec) (fill-sorted-kid-off poff ks ord 0 m 1 (i32-vec-make m 0))))
-                                  (intersect-base-multi (jsonbginidx-docs gin) needle pure-obj posts (fx- bend 1) bstart starts his m -1 0 nil)))))))))))))
+                           (k2 (fx- (fxand (fxshr k12 28) 268435455) 1)) (bstart (i32-vec-ref poff bk)) (bend (i32-vec-ref poff (fx+ bk 1)))
+                           (pure-obj (fx< k12 72057594037927936)) (posts (jsonbginidx-postings gin)))
+                      (cond
+                        ((null more)
+                         (let* ((ra1 (if (fx>= k1 0) (i32-vec-ref poff k1) -1)) (rb1 (if (fx>= k1 0) (i32-vec-ref poff (fx+ k1 1)) -1))
+                                (ra2 (if (fx>= k2 0) (i32-vec-ref poff k2) -1)) (rb2 (if (fx>= k2 0) (i32-vec-ref poff (fx+ k2 1)) -1))
+                                (sw (and (fx>= ra1 0) (fx>= ra2 0) (fx< (fx- rb2 ra2) (fx- rb1 ra1))))
+                                (s1 (if sw ra2 ra1)) (e1 (if sw rb2 rb1)) (s2 (if sw ra1 ra2)) (e2 (if sw rb1 rb2)))
+                           (cond
+                             (pure-obj (intersect-exact-23 posts (fx- bend 1) bstart s1 e1 s2 e2 nil))
+                             ((or (fx<= (fx- bend bstart) (GIN-INLINE-MAX)) (fx>= k12 144115188075855872))
+                              (verify-array-23 (jsonbginidx-docs gin) needle posts (fx- bend 1) bstart s1 e1 s2 e2 nil))
+                             (t (settle-cands gin needle nil (intersect-exact-23 posts (fx- bend 1) bstart s1 e1 s2 e2 nil))))))
+                        ((fx<= (fx- bend bstart) 4)
+                         (intersect-base-tiny (jsonbginidx-docs gin) needle pure-obj posts poff (fx- bend 1) bstart (cons k1 (cons k2 more)) nil))
+                        (t (let ((ids (intersect-base-kids gin needle bstart bend k12 (cons k1 (cons k2 more)))))
+                             (if (or pure-obj (fx>= k12 144115188075855872)) ids (settle-cands gin needle nil ids)))))))))))
             (t (gin-contains-general gin needle raw)))))))
 
-  ;; Verify exact key existence on hash candidates.
-  (def- filter-has-key ((gin JsonbGinIdx) (cands (list i64)) (key str) (acc (list i64))) -> (list i64)
+  ;; Verify key existence on hash candidates; trust accepts documents that were not edited.
+  (def- filter-has-key ((gin JsonbGinIdx) (cands (list i64)) (key str) (trust bool) (acc (list i64))) -> (list i64)
     (if (null cands) (reverse acc)
-      (let* ((id (car cands)) (doc (gin-doc gin id)))
-        (filter-has-key gin (cdr cands) key (if (and doc (jb/jsonb-has-key? doc key)) (cons id acc) acc)))))
+      (let ((id (car cands)))
+        (filter-has-key gin (cdr cands) key trust
+          (if (or (and trust (not (has (jsonbginidx-edits gin) id)))
+                  (let ((doc (gin-doc gin id))) (and doc (jb/jsonb-has-key? doc key))))
+            (cons id acc) acc)))))
+
+  ;; Canonical key of a top-level existence posting: byte 46, length, key bytes, byte 255.
+  (def- exist-key ((key str)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new (fx+ (len key) 6))) ((sb1 !strbuf) (strbuf-push-byte! sb0 46))
+           ((sb2 !strbuf) (strbuf-push-u32! sb1 (len key))) ((sb3 !strbuf) (strbuf-push-str! sb2 key)))
+      (strbuf-to-str (strbuf-push-byte! sb3 255))))
 
   ;; Return exact top-level key existence matches in ascending ID order.
   (def jsonb-gin-has-key ((gin JsonbGinIdx) (key str)) -> (list i64)
     (let* ((kph (hash-mix-slice key 0 (len key) (hash-mix-u32 (hash-mix-byte 2166136261 46) (len key))))
-           (kh (hash-nz (hash-mix-byte kph 255))))
-      (filter-has-key gin (gin-key-docs gin kh) key nil)))
+           (kh (hash-nz (hash-mix-byte kph 255))) (ids (gin-key-docs gin kh)))
+      (if (null ids) nil
+        (let ((trust (and (nth 2 ids) (gin-provable? gin) (keys-exact? gin (list (cons kh (exist-key key)))))))
+          (if (and trust (not (jsonbginidx-has-edits gin))) ids (filter-has-key gin ids key trust nil))))))
 
-  ;; Copy a posting range into a new list without disturbing the shared base or old snapshot.
-  (def- copy-posts ((src i32-vec) (i i64) (end i64) (out !i32-vec) (j i64)) -> !i32-vec
-    (if (fx= i end) out (copy-posts src (fx+ i 1) end (i32-vec-set out j (at src i)) (fx+ j 1))))
+  ;; Copy src[i..end) to out from lane i + d, with typed lane reads so that the loop vectorizes.
+  (def- copy-posts ((src i32-vec) (i i64) (end i64) (out !i32-vec) (d i64)) -> !i32-vec
+    (if (fx>= i end) out (copy-posts src (fx+ i 1) end (i32-vec-set out (fx+ i d) (i32-vec-ref src i)) d)))
 
   ;; Insert or delete one ID in a packed posting, preserving order and uniqueness.
   (def- edit-slice ((sl GinSlice) (id i64) (adding bool)) -> i32-vec
-    (let* ((src (ginslice-posts sl)) (start (ginslice-start sl)) (end (ginslice-end sl))
-           (p (gin-bsearch src start end id)) (present (and (fx< p end) (fx= (at src p) id))))
+    (let* ((src (ginslice-posts sl)) (start (ginslice-start sl)) (end (ginslice-end sl)) (n (slice-length sl))
+           (p (gin-bsearch src start end id)) (present (and (fx< p end) (fx= (i32-vec-ref src p) id))) (d (fx- 0 start)))
       (cond
-        ((or (and present adding) (and (not present) (not adding))) (copy-posts src start end (i32-vec-make (slice-length sl) 0) 0))
-        (t (let* ((n (fx+ (slice-length sl) (if adding 1 -1)))
-                  (j (fx- p start)) ((out !i32-vec) (copy-posts src start p (i32-vec-make n 0) 0)))
-             (if adding
-               (copy-posts src p end (i32-vec-set out j id) (fx+ j 1))
-               (copy-posts src (fx+ p 1) end out j)))))))
+        ((and adding (not present))
+         (let (((out !i32-vec) (copy-posts src start p (i32-vec-make (fx+ n 1) id) d)))
+           (copy-posts src p end out (fx+ d 1))))
+        ((and present (not adding))
+         (let (((out !i32-vec) (copy-posts src start p (i32-vec-make (fx- n 1) 0) d)))
+           (copy-posts src (fx+ p 1) end out (fx- d 1))))
+        (t (copy-posts src start end (i32-vec-make n 0) d)))))
 
   ;; Gather unique postings so repeated array elements only change a posting once per edit.
   (def- hash-set ((hs (list i64)) (acc (map i64 bool))) -> (map i64 bool)

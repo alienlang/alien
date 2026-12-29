@@ -911,7 +911,8 @@ Cross-shard transactions run as `ALNR` 2PC with durable decisions and `da/dist-a
 
 ### Opt-In JSONB GIN & Covering Tuples (`db.jsonb_gin`)
 
-- **Containment**: `jsonb-gin-build` indexes leaf path / value and container-type postings over a `(vec Jsonb)`; `jsonb-gin-contains` intersects sorted postings and confirms with exact `jsonb-contains?`, so matches on different elements of one array never combine into a false result. `jsonb-gin-has-key` answers key existence.
+- **Containment**: `jsonb-gin-build` indexes leaf path / value and container-type postings over a `(vec Jsonb)`; `jsonb-gin-contains` intersects sorted postings, and `jsonb-gin-has-key` answers key existence. A match is confirmed against the document (`jsonb-contains?`, `jsonb-has-key?`) unless the postings prove it. A proof needs exact index keys (`jsonb-gin-exact-p`), a document not edited since the build, and no array element with several members in the needle, so matches on different elements of one array never combine into a false result.
+- **Valid documents only**: documents must come from `jsonb-parse` or `jsonb-from-raw`, which guarantee sorted object keys. `make-jsonb` checks nothing, and an index over invalid documents can return wrong matches.
 - **Persistence**: `jsonb-gin-put` and `jsonb-gin-del` return new snapshots that share the base and copy only the affected posting lists.
 - **Covering tuples (`JsonbMultiExprIdx`)**: `jsonb-multi-expr-idx-build` (or `jsonb-gin-add-composite-path`) keys documents by a tuple of paths such as `(city, role, active)`; `jsonb-multi-expr-idx-lookup` encodes from JSONB, and `jsonb-multi-expr-idx-lookup-key` takes a prepared key from `jsonb-multi-expr-idx-key` (with numeric canonicalization so `1` and `1.0` match).
 - Covered by `tests/db/storage/w12_wal_gin_test.aln`, Lean section 30, and 600 chaos-swarm trials; benchmarked in [section 11](internals/db-internals.md#fast-kv-wal-relational-wal--opt-in-jsonb-containment).

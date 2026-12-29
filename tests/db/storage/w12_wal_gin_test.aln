@@ -613,6 +613,202 @@
          (_5 (check (null (gin/jsonb-gin-has-key idx "missing-key")) "wide-prefix has-key miss mismatch")))
     0))
 
+;; Documents for the posting-proof tests: scalar arrays, split and joined array elements, single-member chains, wide
+;; second elements, equal numbers in both encodings, empty containers and top-level arrays.
+(def- proof-doc ((i i64)) -> str
+  (let ((n (str (fxmod i 3))) (m (str (fxmod i 2))))
+    (case (fxmod i 10)
+      (0 (cat "{\"tags\":[\"x\",\"y" n "\"],\"s\":" n ",\"p\":1,\"q\":1,\"r\":1}"))
+      (1 (cat "{\"tags\":[\"y" n "\",\"x\",\"x\"],\"s\":" n ".0,\"o\":{\"a\":" m ",\"b\":[]}}"))
+      (2 "{\"items\":[{\"k\":\"x\",\"v\":1},{\"k\":\"y\",\"v\":2}],\"p\":1,\"q\":1,\"r\":1}")
+      (3 "{\"items\":[{\"k\":\"x\",\"v\":2},{\"k\":\"y\",\"v\":1}],\"p\":1,\"q\":1,\"r\":1}")
+      (4 (cat "{\"deep\":[{\"m\":{\"a\":1,\"b\":" m "}},{\"m\":{\"a\":2,\"b\":1}}],\"items\":[]}"))
+      (5 (cat "[\"x\",\"tags\",{\"k\":" n "}]"))
+      (6 "{\"mix\":[7,{\"k\":1},{\"k\":2,\"v\":3},[]],\"tags\":\"x\",\"o\":{\"a\":{},\"b\":[{}]}}")
+      (7 (cat "{\"mix\":[7.0,{\"k\":2},{\"k\":1,\"v\":3},[[1,2],[3]]],\"o\":{\"a\":" m "}}"))
+      (8 (cat "{\"tags\":[\"" (if (fx< i 30) "x" "y1") "\"],\"items\":[{\"k\":\"x\"},{\"v\":1}],\"s\":\"" n "\"}"))
+      (else (cat "{\"nest\":[[1," n "],[2,3]],\"tags\":[],\"p\":1,\"q\":1,\"set\":[" (if (fx= i 9) "1" "9") (if (fx= i 19) "," ",2,")
+                 (if (fx= i 29) "8" "3") (if (fx= i 39) "" ",4") (if (fx= i 49) "]}" ",5]}"))))))
+
+;; Needles that a posting proof accepts, needles it must refuse, and needles without any match.
+(def- proof-needles () -> (list str)
+  (list "{\"tags\":[\"x\"]}" "{\"tags\":[\"x\",\"y1\"]}" "{\"tags\":[\"x\",\"x\"],\"s\":1}" "{\"tags\":[]}" "{\"tags\":\"x\"}" "[\"x\"]"
+        "[\"x\",\"tags\"]" "[{\"k\":1}]" "[]" "{\"items\":[{\"k\":\"x\"}]}" "{\"items\":[{\"k\":\"x\"},{\"v\":1}]}"
+        "{\"items\":[{\"k\":\"x\",\"v\":1}]}" "{\"items\":[{\"k\":\"y\",\"v\":1}],\"p\":1}"
+        "{\"items\":[{\"k\":\"x\",\"v\":2}],\"p\":1,\"q\":1,\"r\":1}" "{\"items\":[{\"k\":\"x\"}],\"p\":1,\"q\":1,\"r\":1}"
+        "{\"items\":[{\"k\":\"x\"},{\"k\":\"y\"},{\"v\":1}],\"p\":1,\"q\":1.0}" "{\"items\":[{}]}" "{\"items\":[]}"
+        "{\"deep\":[{\"m\":{\"a\":1}}]}" "{\"deep\":[{\"m\":{\"a\":1,\"b\":1}}]}" "{\"deep\":[{\"m\":{\"a\":2,\"b\":0}}]}"
+        "{\"deep\":[{\"m\":{}}]}" "{\"mix\":[7]}" "{\"mix\":[7,{\"k\":1}]}" "{\"mix\":[{\"k\":2,\"v\":3}]}"
+        "{\"mix\":[{\"k\":1},{\"k\":2,\"v\":3}]}" "{\"mix\":[7,{\"k\":1,\"v\":3}]}" "{\"mix\":[7,{\"k\":1},{\"k\":2,\"v\":3}]}" "{\"mix\":[[]]}" "{\"mix\":[[[1,2]]]}" "{\"mix\":[[[1,3]]]}"
+        "{\"nest\":[[1]]}" "{\"nest\":[[1,2]]}" "{\"nest\":[[1,3]]}" "{\"nest\":[[1],[2],[3]]}" "{\"nest\":[1]}"
+        "{\"o\":{\"b\":[]}}" "{\"o\":{\"b\":[{}]}}" "{\"o\":{\"a\":1}}" "{\"o\":{\"a\":0.0,\"b\":[]}}" "{\"o\":{\"a\":1,\"b\":[]}}"
+        "{\"set\":[1,2,3,4,5]}" "{\"set\":[2,3,4,5]}" "{\"set\":[2,3,4,9,5]}" "{\"p\":1,\"q\":1}" "{\"p\":1,\"q\":2}" "{\"s\":1}" "{\"s\":\"1\"}" "{\"tags\":[\"zz\"]}" "\"x\"" "{}"
+        ;; An element with two leaves behind elements with one, at each depth, before and after other members.
+        "{\"items\":[{\"k\":\"x\"},{\"k\":\"y\",\"v\":1}]}" "{\"items\":[{\"k\":\"x\"},{\"v\":2},{\"k\":\"x\",\"v\":2},{\"k\":\"y\"}],\"p\":1,\"q\":1,\"r\":1}"
+        "{\"mix\":[7,{\"k\":1},{\"k\":2},{\"k\":1,\"v\":3},{\"v\":3}]}" "{\"deep\":[{\"m\":{\"a\":1}},{\"m\":{\"a\":2}},{\"m\":{\"a\":2,\"b\":0}}]}"
+        "{\"nest\":[[1],[2],[1,3]]}" "{\"nest\":[[1],[3],[3,2]],\"p\":1}" "{\"nest\":[[1],[2]],\"p\":1,\"q\":1,\"set\":[5,3]}"
+        "{\"o\":{\"a\":{},\"b\":[{}]},\"mix\":[[],{\"k\":1},{\"v\":3,\"k\":1}]}" "{\"items\":[{\"k\":\"x\"},{\"k\":\"y\"}],\"p\":1,\"q\":2}" "[\"x\",{\"k\":1}]"))
+
+;; Compare the index with a scan of the live documents for each needle, and add up the matches.
+(def- proof-scan ((idx gin/JsonbGinIdx) (docs (map i64 jb/Jsonb)) (qs (list str)) (hits i64)) -> i64
+  (if (null qs) hits
+    (let* ((q (json (car qs))) (want (oracle docs (map-keys docs) q nil))
+           (_ (check (equal (gin/jsonb-gin-contains idx q) want) (cat "GIN proof mismatch for " (car qs)))))
+      (proof-scan idx docs (cdr qs) (fx+ hits (len want))))))
+
+;; Scan the live documents with the key-existence oracle.
+(def- key-oracle ((docs (map i64 jb/Jsonb)) (ids (list i64)) (key str) (acc (list i64))) -> (list i64)
+  (if (null ids) (reverse acc)
+    (key-oracle docs (cdr ids) key (if (jb/jsonb-has-key? (get docs (car ids)) key) (cons (car ids) acc) acc))))
+
+;; Compare key existence with the same scan.
+(def- proof-keys ((idx gin/JsonbGinIdx) (docs (map i64 jb/Jsonb)) (ks (list str))) -> i64
+  (if (null ks) 0
+    (let ((_ (check (equal (gin/jsonb-gin-has-key idx (car ks)) (key-oracle docs (map-keys docs) (car ks) nil))
+               (cat "GIN has-key mismatch for " (car ks)))))
+      (proof-keys idx docs (cdr ks)))))
+
+;; Check every needle and key against one index state and its documents.
+(def- proof-check ((idx gin/JsonbGinIdx) (docs (map i64 jb/Jsonb))) -> i64
+  (let ((_ (proof-keys idx docs (list "x" "tags" "s" "items" "p" "o" "k" "" "absent")))) (proof-scan idx docs (proof-needles) 0)))
+
+;; Parse proof documents i..n-1 into the index and map used by the oracle.
+(def- proof-docs ((i i64) (n i64) (acc (map i64 jb/Jsonb))) -> (map i64 jb/Jsonb)
+  (if (fx= i n) acc (proof-docs (fx+ i 1) n (put acc i (json (proof-doc i))))))
+
+;; Apply edits at the front, middle and end of the postings, checking both the new index and the old snapshot.
+(def- proof-edits ((idx gin/JsonbGinIdx) (docs (map i64 jb/Jsonb)) (steps (list (pair i64 i64)))) -> i64
+  (if (null steps) 0
+    (let* ((id (car (car steps))) (src (cdr (car steps))) (d (json (proof-doc (if (fx< src 0) 0 src))))
+           (next (if (fx< src 0) (gin/jsonb-gin-del idx id) (gin/jsonb-gin-put idx id d)))
+           (live (if (fx< src 0) (del docs id) (put docs id d))) (_ (proof-check next live)) (_old (proof-check idx docs)))
+      (proof-edits next live (cdr steps)))))
+
+;; List the documents of ids 0..n-1 in order, the base document vector of an index.
+(def- proof-list ((docs (map i64 jb/Jsonb)) (i i64) (acc (list jb/Jsonb))) -> (list jb/Jsonb)
+  (if (fx< i 0) acc (proof-list docs (fx- i 1) (cons (get docs i) acc))))
+
+;; Posting membership may replace the document check only for exact keys, one leaf per array element and documents
+;; without an edit. Sizes 1 to 60 cross the limits of 2 and 4 candidates; the second index matches keys by hash only.
+(def- gin-proof-tests ((sizes (list i64))) -> i64
+  (if (null sizes) 0
+    (let* ((n (car sizes)) (docs (proof-docs 0 n (map))) (idx (gin/jsonb-gin-build (apply vec (proof-list docs (fx- n 1) nil))))
+           (hits (proof-check idx docs)) (_n (check (or (fx< n 60) (fx> hits 400)) "GIN proof needles match too little"))
+           (_e (proof-edits idx docs (list (cons 0 2) (cons (fx- n 1) -1) (cons (fx+ n 3) 0) (cons (fx+ n 1) 8) (cons (fx/ n 2) 1)
+                                           (cons 0 -1) (cons (fx/ n 2) -1) (cons 0 0) (cons (fx+ n 3) 3))))
+           (long (json (cat "{\"tags\":[\"x\"],\"t\":\"" (repeat-str "0123456789" 500 (strbuf-new 5000)) "\"}")))
+           (hdocs (put docs n long)) (hidx (gin/jsonb-gin-build (apply vec (proof-list hdocs n nil))))
+           (_h (check (not (gin/jsonb-gin-exact-p hidx)) "a 5000-byte string kept exact GIN keys")) (_q (proof-check hidx hdocs)))
+      (gin-proof-tests (cdr sizes)))))
+
+;; Documents that differ from each other in one member, a different one for each id modulo 5.
+(def- probe-doc ((i i64)) -> str
+  (let ((v (lambda ((k i64)) -> str (if (fx= (fxmod i 5) k) "2" "1"))))
+    (cat "{\"a\":" (v 0) ",\"b\":" (v 1) ",\"c\":" (v 2) ",\"d\":" (v 3) ",\"e\":[{\"k\":1},{\"v\":1}],\"o\":{\"q\":{\"r\":1}},\"x\":1,\"z\":" (v 4) "}")))
+
+;; Every member of a needle must narrow the result: before and after nested containers, and with four or more keys.
+(def- gin-probe-tests ((i i64) (docs (map i64 jb/Jsonb))) -> i64
+  (if (fx< i 20) (gin-probe-tests (fx+ i 1) (put docs i (json (probe-doc i))))
+    (let ((hits (proof-scan (gin/jsonb-gin-build (apply vec (proof-list docs 19 nil))) docs
+                  (list "{\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":[{\"k\":1}]}" "{\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":[{\"k\":1}],\"z\":1}"
+                        "{\"o\":{\"q\":{\"r\":1}},\"z\":1}" "{\"o\":{\"q\":{\"r\":1}},\"x\":1,\"z\":1}" "{\"b\":1,\"o\":{\"q\":{\"r\":1}},\"z\":1}"
+                        "{\"e\":[{\"k\":1}],\"z\":1}" "{\"a\":1,\"e\":[{\"k\":1},{\"v\":1}],\"o\":{\"q\":{\"r\":1}},\"z\":1}") 0)))
+      (check (fx= hits 76) "GIN probe needles match the wrong number of documents"))))
+
+;; Integers 2^56 apart share a leaf hash, so the object walk must reject candidates by value, in and after nested objects.
+(def- gin-walk-tests () -> i64
+  (let* ((a (json "{\"b\":5,\"n\":1,\"o\":{\"x\":5},\"z\":1}")) (b (json "{\"b\":5,\"n\":72057594037927937,\"o\":{\"x\":5},\"z\":72057594037927937}"))
+         (idx (gin/jsonb-gin-build (vec a b a b a b a b a b))) (even (list 0 2 4 6 8)) (odd (list 1 3 5 7 9))
+         (ed (gin/jsonb-gin-put (gin/jsonb-gin-put idx 0 b) 1 a)) (swapped (list 1 2 4 6 8)))
+    (fx+ (fx+ (fx+ (expect-gin ed (json "{\"n\":1}") swapped) (expect-gin ed (json "{\"b\":5,\"n\":1}") swapped))
+              (fx+ (expect-gin ed (json "{\"o\":{\"x\":5},\"z\":1}") swapped)
+                   (expect-gin ed (json "{\"b\":5,\"n\":72057594037927937}") (list 0 3 5 7 9))))
+         (fx+ (expect-gin idx (json "{\"b\":5,\"z\":1}") even) (expect-gin idx (json "{\"b\":5,\"z\":72057594037927937}") odd)))))
+
+;; Needle keys whose hash equals the hash of another indexed key ('kIwFaaPa' and 'kIKFaa49') must not pass as exact, and
+;; NaN in a forged document or needle never matches.
+(def- gin-proof-trap-tests () -> i64
+  (let* ((one (json "{\"kIwFaaPa\":[1],\"p\":1,\"q\":1,\"r\":1,\"z\":1}")) (docs (vec one one one one one one)) (idx (gin/jsonb-gin-build docs))
+         (_x (check (gin/jsonb-gin-exact-p idx) "collision fixture lost its exact keys"))
+         (six (list 0 1 2 3 4 5))
+         (_1 (expect-gin idx (json "{\"kIwFaaPa\":[1]}") six)) (_2 (expect-gin idx (json "{\"kIKFaa49\":[1]}") nil))
+         (_3 (expect-gin idx (json "{\"z\":1,\"kIKFaa49\":[]}") nil))
+         (_3b (expect-gin idx (json "{\"kIKFaa49\":[1],\"p\":1,\"q\":1,\"r\":1,\"z\":1}") nil))
+         (_4 (check (equal (gin/jsonb-gin-has-key idx "kIwFaaPa") six) "has-key lost a posting"))
+         (_5 (check (null (gin/jsonb-gin-has-key idx "kIKFaa49")) "has-key trusted a hash collision"))
+         (ed (gin/jsonb-gin-put idx 2 (json "{\"kIKFaa49\":[1]}")))
+         (_6 (expect-gin ed (json "{\"kIwFaaPa\":[1]}") (list 0 1 3 4 5))) (_7 (expect-gin ed (json "{\"kIKFaa49\":[1]}") (list 2)))
+         (_8 (check (equal (gin/jsonb-gin-has-key ed "kIwFaaPa") (list 0 1 3 4 5)) "edited has-key trusted an edited document"))
+         (_9 (check (equal (gin/jsonb-gin-has-key ed "kIKFaa49") (list 2)) "edited has-key trusted a hash collision"))
+         (raw (jb/jsonb-raw (json "{\"f\":[1.5]}"))) (at0 (fx- (len raw) 8))
+         (nan (jb/make-jsonb (cat (sub raw 0 at0) (bytes-u64 9221120237041090560)))) (nidx (gin/jsonb-gin-build (vec nan nan nan nan)))
+         (_10 (expect-gin nidx nan nil)) (_11 (expect-gin nidx (json "{\"f\":[]}") (list 0 1 2 3))))
+    0))
+
+;; Build a JSON array containing n copies of elem separated by commas.
+(def- repeat-elem ((elem str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (repeat-elem elem (fx- n 1) (strbuf-push-str! sb elem))))
+
+;; Repeat a GIN containment lookup k times and return the summed match count.
+(def- repeat-gin-q ((idx gin/JsonbGinIdx) (q jb/Jsonb) (k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (repeat-gin-q idx q (fx- k 1) (fx+ acc (len (gin/jsonb-gin-contains idx q))))))
+
+;; Entry point invoked in a child process with --gc-stats to measure allocations for an unprovable wide needle without
+;; a clock. mode is "fresh-obj", "edited-obj", "fresh-arr", or "edited-arr"; nd is matching docs (2 or 5).
+(def gin-wide-alloc-probe ((mode str) (nd-s str) (k-s str)) -> i64
+  (let* ((nd (int nd-s)) (k (int k-s)) (is-arr (or (equal mode "fresh-arr") (equal mode "edited-arr")))
+         (edited (or (equal mode "edited-obj") (equal mode "edited-arr")))
+         (doc (json (if is-arr "[{\"a\":1},{\"n\":[1]},{\"n\":[2]}]"
+                      "[{\"a\":1},{\"a\":{\"b\":2}},{\"a\":{\"c\":2}}]")))
+         (other (json "{\"zz\":1}"))
+         (docs (vec (if (fx> nd 0) doc other) (if (fx> nd 1) doc other) (if (fx> nd 2) doc other)
+                    (if (fx> nd 3) doc other) (if (fx> nd 4) doc other) other))
+         (g0 (gin/jsonb-gin-build docs))
+         (g (if edited (gin/jsonb-gin-put g0 10 (json "{\"zz\":2}")) g0))
+         (wide (if is-arr "{\"n\":[1,2]}" "{\"a\":{\"b\":2,\"c\":2}}"))
+         (q (json (cat "[{\"a\":1}," wide (repeat-elem ",{\"a\":1}" 512 (strbuf-new 4096)) "]")))
+         (hits (repeat-gin-q g q k 0)))
+    (check (fx= hits 0) "wide decoy needle matched a document")))
+
+;; Parse ALLOC_BYTES=<digits> from --gc-stats output text, or return -1 when absent.
+(def- parse-alloc-bytes ((txt str)) -> i64
+  (let ((pos (string-find txt "ALLOC_BYTES=" 0)))
+    (if (fx< pos 0) -1 (parse-alloc-digits txt (fx+ pos 12) 0))))
+
+;; Accumulate decimal digits starting at i until the first non-digit or end of string.
+(def- parse-alloc-digits ((txt str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len txt)) acc
+    (let ((b (byte txt i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-alloc-digits txt (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48)))
+        acc))))
+
+;; Measure ALLOC_BYTES for one gin-wide-alloc-probe invocation using --gc-stats on exe.
+(def- probe-alloc-bytes ((exe str) (mode str) (nd str) (k str)) -> i64 !exec
+  (let* ((args (cat "(\"" mode "\" \"" nd "\" \"" k "\")"))
+         (r (sys-exec (list exe "--gc-stats" "--call" "gin-wide-alloc-probe" "--args" args) ""))
+         (bytes (parse-alloc-bytes (cat (at r 1) (at r 2)))))
+    (if (and (fx= (at r 0) 0) (fx>= bytes 0)) bytes
+      (error (cat "gin-wide-alloc-probe failed for " mode " nd=" nd " k=" k)))))
+
+;; Fail without a clock if a wide-element needle triggers the exactness proof worklist on fresh or edited indexes.
+;; With the note present, 5 matching candidates vs 2 differ only by the 3 extra containment checks (~111-150 KB over
+;; 20 queries); with the note lost, push-kid-items adds ~500 KB for the 512 trailing elements (~610-650 KB total).
+(def- gin-lost-note-mode ((exe str) (mode str)) -> i64 !exec
+  (let* ((b5 (fx- (probe-alloc-bytes exe mode "5" "20") (probe-alloc-bytes exe mode "5" "0")))
+         (b2 (fx- (probe-alloc-bytes exe mode "2" "20") (probe-alloc-bytes exe mode "2" "0")))
+         (diff (fx- b5 b2)))
+    (check (fx< diff 250000) (cat "GIN wide-element note lost for " mode ": extra alloc " (str diff) " bytes"))))
+
+;; Check both nested-object and nested-array wide elements on fresh and edited indexes.
+(def- gin-lost-note-tests ((exe str)) -> i64 !exec
+  (let* ((_1 (gin-lost-note-mode exe "fresh-obj"))
+         (_2 (gin-lost-note-mode exe "edited-obj"))
+         (_3 (gin-lost-note-mode exe "fresh-arr"))
+         (_4 (gin-lost-note-mode exe "edited-arr")))
+    0))
+
 ;; Regression entrypoint that checks the opt-in index without performing disk I/O.
 (def gin-only () -> i64
   (let* ((a (doc 3)) (b (doc 7)) (c (doc 10)) (idx (gin/jsonb-gin-build (vec a b c)))
@@ -620,7 +816,8 @@
          (_e (gin-edge-tests)) (_d (gin-deep-tests)) (_c (gin-composite-tests))
          (_k (gin-composite-key-tests)) (_n (gin-composite-number-tests)) (_dr (gin-driver-tests))
          (_adv (gin-exact-adversarial-tests)) (_col (gin-hash-collision-tests))
-         (_wide (gin-wide-prefix-fallback-test)))
+         (_wide (gin-wide-prefix-fallback-test)) (_proof (gin-proof-tests (list 1 3 7 12 29 60))) (_trap (gin-proof-trap-tests))
+         (_walk (gin-walk-tests)) (_probe (gin-probe-tests 0 (map))))
     (mutate idx docs 0)))
 
 ;; Use a private directory and clean it even when the disk suite fails an assertion.
@@ -636,5 +833,7 @@
       ((res/Ok _)
        (let* ((_cleanup (check (fx= (at rm 0) 0) "test directory cleanup failed"))
               (n (gin-only)) (_v (check (fx= n 500) "GIN count mismatch"))
+              (exe (sys-readlink "/proc/self/exe"))
+              (_ln (gin-lost-note-tests exe))
               (_p (print "PASS: fast WAL SIGKILL, create faults, lifecycle, locking, CRC recovery, checkpoint, sync; 500 GIN oracle edits")))
          0)))))
