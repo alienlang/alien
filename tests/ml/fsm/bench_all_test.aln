@@ -144,16 +144,20 @@
   (let ((p (string-find s sub-s i)))
     (if (fx< p 0) acc (count-substr-go s sub-s (fx+ p (len sub-s)) (fx+ acc 1)))))
 
+;; Path of the python3 that PATH selects, or "". sh/which looks in the system directories before PATH.
+(def- path-python () -> str !exec
+  (if (has-tool-p "python3")
+    (let* ((p0 (tool! (list "/bin/sh" "-c" "command -v python3")))
+           (pn (len p0)))
+      (if (and (fx> pn 0) (fx= (byte p0 (fx- pn 1)) 10)) (sub p0 0 (fx- pn 1)) p0))
+    ""))
+
 ;; Preflight optional host tools ONCE at startup without hard-failing when missing (AGENTS.md:22).
 (def- preflight-tools ((repo str) (tmp str)) -> ToolCaps (!fs !exec)
   (let* ((has-to (has-tool-p "timeout"))
          (has-cc (has-tool-p "cc"))
          (has-py (has-tool-p "python3"))
-         (py-bin (if has-py
-                   (let* ((p0 (tool! (list "/bin/sh" "-c" "command -v python3")))
-                          (pn (len p0)))
-                     (if (and (fx> pn 0) (fx= (byte p0 (fx- pn 1)) 10)) (sub p0 0 (fx- pn 1)) p0))
-                   ""))
+         (py-bin (path-python))
          (is-root (root-user-p))
          (has-sp (has-tool-p "setpriv"))
          (has-st (has-tool-p "strace"))
@@ -1546,7 +1550,8 @@
 
 ;; ---- Build Artifacts & Run Full Suite ----
 
-(def- build-and-run ((repo str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+;; adapter-skips counts the CPython adapter checks that already printed [SKIP].
+(def- build-and-run ((repo str) (tmp str) (adapter-skips i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((tools (preflight-tools repo tmp))
          (py-bin (toolcaps-py-bin tools))
          (alien (core/join-path-clean repo "build/alien"))
@@ -1597,7 +1602,7 @@
         (if (fx> miss-core 0)
           (progn
             (print (cat "[PASSED_WITH_SKIPS] ML_FSM_BENCH_ALL_PASSED_WITH_SKIPS: "
-                        (str miss-core) " optional tool(s) missing"))
+                        (str (fx+ miss-core adapter-skips)) " optional tool(s) missing"))
             0)
           (progn
             (tool! (list "cc" "-O2" ffi-o "-ldl" "-lpthread" "-lm" "-o" helper-bin))
@@ -1624,16 +1629,165 @@
                    (_g6 (test-closed-stdio ctx))
                    (s7 (test-fsize-and-fake-proc ctx g1-out))
                    (s8 (test-faults-timeout-and-ondemand ctx))
-                   (total-skips (fx+ s4 (fx+ s5 (fx+ s7 s8)))))
+                   (total-skips (fx+ adapter-skips (fx+ s4 (fx+ s5 (fx+ s7 s8))))))
               (if (fx= total-skips 0)
                 (print "[PASS] bench_all_test: ALL 9 groups passed (0 skips)")
                 (print (cat "[PASSED_WITH_SKIPS] ML_FSM_BENCH_ALL_PASSED_WITH_SKIPS: "
                             (str total-skips) " check(s) skipped")))
               0)))))))
 
+;; ---- CPython Adapter ----
+
+;; Report one adapter check that this host cannot run, and count it.
+(def- adapter-skip ((why str)) -> i64 !io
+  (print (cat "[SKIP] CPython adapter: " why))
+  1)
+
+;; Build the adapter with build_py.aln. The comma in dir checks that no path is split into linker options.
+(def- build-py ((repo str) (dir str) (cc str) (fsm str) (python str)) -> ExecRes !exec
+  (build-py-in repo (sh/getenv-or "PATH" "") (list dir cc fsm python)))
+
+;; Run build_py.aln with these arguments and this PATH.
+(def- build-py-in ((repo str) (path str) (args StrList)) -> ExecRes !exec
+  (sh/exec-env (list (cons "PATH" path))
+               (append (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib")
+                             (cat repo "/bench/ml/fsm/build_py.aln"))
+                       args)
+               ""))
+
+;; Wrap the FSM object in the strict int32_t stand-in, under the library's public names.
+(def- strict-fsm! ((repo str) (dir str) (target str) (cc str) (objcopy str) (fsm str)) -> str !exec
+  (let ((raw (cat dir "/strict-raw.o")) (checks (cat dir "/strict-checks.o"))
+        (real (cat dir "/real-fsm.o")) (out (cat dir "/strict-fsm.o")))
+    (tool! (list (cat repo "/build/alien") "--target" target "-O2"
+                 "--file" (cat repo "/tests/ml/fsm/canonical_int32_fsm.als") "--out-obj" raw "--verify-ir"
+                 "--allow-extern-leaf" "real_fill_bitmask:3:gpr,real_accept_token:2:gpr,real_rollback:2:gpr"))
+    (tool! (list objcopy "--redefine-sym" "checked-fill=alien_fsm_fill_bitmask"
+                 "--redefine-sym" "checked-accept=alien_fsm_accept_token"
+                 "--redefine-sym" "checked-rollback=alien_fsm_rollback" raw checks))
+    (tool! (list objcopy "--redefine-sym" "alien_fsm_fill_bitmask=real_fill_bitmask"
+                 "--redefine-sym" "alien_fsm_accept_token=real_accept_token"
+                 "--redefine-sym" "alien_fsm_rollback=real_rollback" fsm real))
+    (tool! (list cc "-r" "-nostdlib" checks real "-o" out))
+    out))
+
+;; Link the driver against one adapter build and run every case through libpython.
+;; It uses Python's own loader, because that Python may be built for another glibc than cc's. The adapter is linked
+;; with -z now, so the loader still reports each of its undefined symbols.
+(def- run-py-driver! ((dir str) (cc str) (driver str) (libpython str) (loader str)) -> bool !exec
+  (let ((exe (cat dir "/driver")))
+    (tool! (list cc driver (cat dir "/_alien_fsm_py.so") libpython "-Xlinker" "-rpath" "-Xlinker" dir
+                 "-Xlinker" "-rpath" "-Xlinker" (sh/dirname libpython) "-Xlinker" "--dynamic-linker" "-Xlinker" loader
+                 "-Wl,--allow-shlib-undefined" "-lpthread" "-ldl" "-lm" "-o" exe))
+    (chk (equal (tool! (list exe)) "CPYTHON_ADAPTER_PASS: init=1 arity=18 edge=30 random=3000 live=5097\n")
+         "real CPython adapter case counts and return/exception parity")))
+
+;; Third columns of `nm` output, one per line and in nm's name order.
+(def- nm-names ((lines StrList) (acc str)) -> str
+  (if (null lines) acc
+    (let ((words (s/split-ws (car lines))))
+      (nm-names (cdr lines) (if (fx= (len words) 3) (cat acc (nth 2 words) "\n") acc)))))
+
+;; Export exactly the module entry and the FSM library's own public symbols, as the C adapter did.
+(def- check-py-exports ((nm str) (ext str) (fsm str)) -> bool !exec
+  (let ((got (nm-names (s/split-lines (tool! (list nm "-D" "--defined-only" ext))) ""))
+        (want (nm-names (s/split-lines (tool! (list nm "-g" "--defined-only" fsm))) "")))
+    (chk (fx> (string-find want "alien_fsm_fill_bitmask\n" 0) 0) "FSM library symbols listed")
+    (chk (or (equal got (cat want "PyInit__alien_fsm_py\n")) (equal got (cat "PyInit__alien_fsm_py\n" want)))
+         (cat "adapter exports only public symbols, got:\n" got))))
+
+;; Keep the linker's default layout: no writable code, read-only relocations and an unwind table index.
+(def- check-py-layout ((readelf (? str)) (ext str)) -> i64 (!io !exec)
+  (if (null readelf) (adapter-skip "ELF layout: readelf or llvm-readelf not found")
+    (let ((out (tool! (list (str readelf) "-lW" ext))))
+      (chk (and (fx< (string-find out " RWE " 0) 0) (fx> (string-find out " R E " 0) 0)) "separate code and data segments")
+      (chk (fx> (string-find out "GNU_RELRO" 0) 0) "RELRO segment")
+      (chk (fx> (string-find out "GNU_EH_FRAME" 0) 0) "unwind table index")
+      0)))
+
+;; A free-threaded Python is an error and a missing compiler is a visible skip; neither leaves an extension.
+;; With a free-threaded python3 first in PATH, the default is refused and an explicit Python still builds.
+(def- check-py-refusals ((repo str) (tmp str) (fsm str) (python str)) -> bool (!fs !fs-ro !exec)
+  (let* ((ft-dir (cat tmp "/ft")) (fake (cat ft-dir "/python3")) (dir (cat tmp "/refused")) (named (cat tmp "/named"))
+         (ft-path (cat ft-dir ":" (sh/getenv-or "PATH" ""))))
+    (tool! (list "mkdir" "-p" ft-dir))
+    (write-file fake "#!/bin/sh\necho 1 32\n")
+    (tool! (list "chmod" "755" fake))
+    (let ((ft (build-py repo dir "cc" fsm fake)) (no-cc (build-py repo dir "no-such-cc" fsm python))
+          (first (build-py-in repo ft-path (list dir "cc" fsm))) (explicit (build-py-in repo ft-path (list named "cc" fsm python))))
+      (chk (and (fx= (at ft 0) 1) (fx>= (string-find (at ft 2) "free-threaded" 0) 0)) "free-threaded Python refused")
+      (chk (and (fx= (at first 0) 1) (fx>= (string-find (at first 2) (cat fake " is a free-threaded") 0) 0))
+           "free-threaded python3 first in PATH refused")
+      (chk (and (fx= (at explicit 0) 0) (sh/exists-p (cat named "/_alien_fsm_py.so")))
+           "explicit Python builds with a free-threaded python3 first in PATH")
+      (chk (and (fx= (at no-cc 0) 0) (equal (at no-cc 1) "[SKIP] CPython adapter: no-such-cc not found\n"))
+           "missing compiler skips the adapter build")
+      (chk (not (sh/exists-p (cat dir "/_alien_fsm_py.so"))) "refused builds write no extension"))))
+
+;; Run the no-GC adapter through real CPython, then again over the strict int32_t stand-in. Return the skip count.
+(def- run-cpython-adapter ((repo str) (tmp str) (target str) (cc str) (python str) (libpython str) (loader str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir (cat tmp "/cpython,adapter"))
+         (strict-dir (cat tmp "/strict,adapter"))
+         (fsm-src (cat repo "/ext/ml/fsm"))
+         (fsm (cat dir "/alien_fsm.o"))
+         (driver (cat dir "/driver.o")))
+    (tool! (list "mkdir" "-p" dir))
+    ;; Use the library's own flags. -g adds unwind tables, so a link that drops their index is visible.
+    (tool! (append (list (cat repo "/build/alien") "--target" target "--lib-dir" fsm-src "--lib" "--strict-c-abi"
+                         "--strict-types" "--caps" "ffi" "--verify-ir" "-O2" "-g"
+                         "--file" (cat fsm-src "/fsm_matcher.aln") "--out-obj" fsm)
+                   (if (equal target "x86-64-linux") (list "--lib-tc=r15") nil)))
+    (let ((built (build-py repo dir cc fsm python)))
+      (chk (fx= (at built 0) 0) (cat "build_py.aln:\n" (at built 1) (at built 2)))
+      (if (fx>= (string-find (at built 1) "[SKIP]" 0) 0)
+        (progn (print (s/trim (at built 1))) 1)
+        (let ((ext (cat dir "/_alien_fsm_py.so"))
+              (nm (str (or (sh/which "nm") (sh/which "llvm-nm"))))
+              (objcopy (str (or (sh/which "objcopy") (sh/which "llvm-objcopy")))))
+          (tool! (list (cat repo "/build/alien") "--lib-dir" (cat repo "/ext/ml/fsm/tests")
+                       "--file" (cat repo "/tests/ml/fsm/cpython_adapter_driver.aln")
+                       "--target" target "--out-obj" driver "--verify-ir"))
+          (run-py-driver! dir cc driver libpython loader)
+          (tool! (list "mkdir" "-p" strict-dir))
+          (let ((strict (build-py repo strict-dir cc (strict-fsm! repo strict-dir target cc objcopy fsm) python)))
+            (chk (fx= (at strict 0) 0) (cat "build_py.aln over the strict stand-in:\n" (at strict 1) (at strict 2))))
+          (run-py-driver! strict-dir cc driver libpython loader)
+          (check-py-exports nm ext fsm)
+          (check-py-refusals repo tmp fsm python)
+          (let ((skips (check-py-layout (or (sh/which "readelf") (sh/which "llvm-readelf")) ext)))
+            (print "[PASS] CPython adapter: 2 x 8,146 init, arity, edge, random and live matcher checks, exports, and refusals")
+            skips))))))
+
+;; Check the host, the tools and the Python build before the adapter test. Return the skip count.
+;; Each question runs only after the earlier ones pass: other hosts have no /proc, and a static Python has no loader.
+(def- test-cpython-adapter ((repo str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((host (s/trim (tool! (list "uname" "-sm"))))
+         (target (cond ((equal host "Linux x86_64") "x86-64-linux")
+                       ((equal host "Linux aarch64") "aarch64-linux") (t "")))
+         (cc (sh/which "cc"))
+         (python (let ((p (path-python))) (if (equal p "") (sh/which "python3") p))))
+    (cond
+      ((equal target "") (adapter-skip (cat "needs an x86-64 or AArch64 Linux host with ELF tools, found " host)))
+      ((null cc) (adapter-skip "cc not found"))
+      ((null python) (adapter-skip "python3 not found"))
+      (t
+        (let* ((info (s/split-lines
+                       (tool! (list (str python) "-I" "-c"
+                                    "import sysconfig as s; v = s.get_config_var; print(int(bool(v('Py_GIL_DISABLED'))), f\"{v('LIBDIR')}/libpython{v('LDVERSION')}.so\", sep='\\n')"))))
+               (libpython (nth 1 info)))
+          (cond
+            ((equal (car info) "1") (adapter-skip (cat (str python) " is free-threaded; the adapter needs a build with the GIL")))
+            ((not (sh/file-p libpython)) (adapter-skip (cat libpython " not found")))
+            (t
+              (let ((loader (s/trim (tool! (list (str python) "-I" "-c"
+                                                 "try: maps = list(open('/proc/self/maps'))\nexcept OSError: maps = []\nprint(next((l.split()[-1] for l in maps if l.rpartition('/')[2].startswith('ld-')), ''))")))))
+                (if (sh/file-p loader)
+                  (run-cpython-adapter repo tmp target (str cc) (str python) libpython loader)
+                  (adapter-skip (cat "/proc/self/maps names no usable ld-* loader for " (str python) "; it may be statically linked")))))))))))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((repo (find-repo))
          (tmp (make-test-tmp)))
     (unwind-protect
-      (build-and-run repo tmp)
+      (build-and-run repo tmp (test-cpython-adapter repo tmp))
       (sh/exec-cmd (list "rm" "-rf" "--" tmp) ""))))
