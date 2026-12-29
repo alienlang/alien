@@ -128,13 +128,17 @@
   (def- defs-op () -> rr/Op (cons (pr/OP-OPEN-DEFS) (mvl (mvl 1 1 (sdef-fields) t 2 t))))
   (def- index-op () -> rr/Op (maint-op (mvl 10 1 1 (sdef-fields) t 2 t)))
 
-  ;; Open the files fs with manifest man and the log nm, and publish generation gen.
-  (def- open-files ((man str) (fs FileList) (nm str) (log str) (defs bool) (gen i64))
-      -> rr/Run
+  ;; Open the files fs with manifest man and the log nm. The reply has the manifest of generation gen and the header of the
+  ;; next log, whose salt must differ from those of the logs that stay.
+  (def- open-end ((man str) (fs FileList) (nm str) (log str) (defs bool) (gen i64) (salt str)) -> rr/Run
     (script (append (if defs (list (defs-op)) nil)
                     (append (ro/seg-ops (listed (ro/dec-man "open" man) t fs))
-                            (list (ld nm log t) (end-op gen "OPENSALT") (pub-op gen))))
+                            (list (ld nm log t) (end-op gen salt))))
             (ro/reopen man t 2 2 nil (append (names fs) (list nm)))))
+  ;; That open, with generation gen published.
+  (def- open-files ((man str) (fs FileList) (nm str) (log str) (defs bool) (gen i64))
+      -> rr/Run
+    (step (pub-op gen) (open-end man fs nm log defs gen "OPENSALT")))
 
   ;; The hits in the wire list xs from index i on.
   (def- wire-hits ((xs (vec pr/Mv)) (i i64)) -> Hits
@@ -353,10 +357,37 @@
         (let lm (ro/dec-man "local-ckpt" (or lmb "")))
         (is 1878 (len (sg/manifest-structs lm)) 1))))
 
+  ;; Writes that a log holds after the cut of the listed segments, which have rows 1 and 2. Some rows go from the
+  ;; segments: one, then both with a new row after them, then both with row 1 inserted again.
+  (def- replays () -> (list Round)
+    (let* ((both (list (del-row 1) (del-row 2))) (three (put-doc 3 "quantum gamma" 70))
+           (again (put-doc 1 "quantum quantum zeta" 10)))
+      (list (make-Round (list (del-row 1)) (list (put-doc 2 "quantum beta mobile" 90)) (list 2))
+            (make-Round (append both (list three)) (list three) (list 3))
+            (make-Round (append both (list again)) (list again) (list 1)))))
+
+  ;; Commit each round of rs on its own after the open e of the segments fs, then open again with its log. The search must
+  ;; give the rows and score bits of the live session, which are those of a database that never had the deleted rows.
+  (def- replays-code ((rs (list Round)) (fs FileList) (e rr/Run)) -> i64
+    (if (null rs) 0
+      (let* ((x (car rs)) (want (fresh-hits (Round-live x)))
+             (w (commit-rows (Round-writes x) 3 (step (pub-op 3) e)))
+             (o (open-files (bytes-at 3 e) fs "log-3.adml" (cat (bytes-at 5 e) (frames w)) t 4)))
+        (steps
+          (is 1880 (run-code w) 0 1881 (map-list car want) (Round-keys x) 1882 (hits w) want)
+          (is 1883 (run-code o) 0 1884 (hits o) want)
+          (run (replays-code (cdr rs) fs e))))))
+
+  ;; An open that loads the index from listed segments must also apply the deletes of the log to it.
+  (def- replayed-deletes-code () -> i64
+    (let* ((f (search-fix)) (fs (ro/files-segs f)))
+      (replays-code (replays) fs (open-end (ro/files-man f) fs "log-2.adml" (ro/files-log f) t 3 "LOG3SALT"))))
+
   ;; Group 18: the manifest of every checkpoint opens again, search never finds a deleted row, and the
   ;; storage ledger counts only files that the host is told to delete.
   (def g18-checkpoint-over-listed-segs () -> i64
     (steps (run (moved-cut-code t)) (run (moved-cut-code nil)) (run (same-cut-code))
+           (run (replayed-deletes-code))
            ;; Drop the index, or register it again with another definition version.
            (run (orphaned-segs-code (maint-op (mvl 15 1))))
            (run (orphaned-segs-code (maint-op (mvl 10 1 2 (sdef-fields) t 2 t))))
