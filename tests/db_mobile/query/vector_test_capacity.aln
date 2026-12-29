@@ -99,33 +99,34 @@
                  (and (fx= (len hs) 1) (fx= (vc/vechit-pk (car hs)) pk)
                       (f64= (vc/vechit-score (car hs)) 0.0))))))))
 
-  ;; At dim 4096 the first shard takes 63 vectors, and both tombstones disappear across the partial promotion. Return
-  ;; the checked segment, or "" on failure. Recovery reads only the segment, so the source sidecars die here.
+  ;; At dim 4096 the first shard takes 63 vectors, and both tombstones disappear across the partial promotion. Its scan
+  ;; stops right at live row 65, which must stay in the delta along with row 67 beyond the second tombstone. Return the
+  ;; checked segment, or "" on failure. Recovery reads only the segment, so the source sidecars die here.
   (def- max-dim-partial-segment () -> str
     (let ((lanes (vec-make 4096 0.25)))
-      (match (vc/vec-sidecar-new (vc/MetricL2) 4096 4435200)
+      (match (vc/vec-sidecar-new (vc/MetricL2) 4096 4502400)
         ((res/Err _) "")
         ((res/Ok s0)
-         (match (insert-rows 1 66 s0
+         (match (insert-rows 1 67 s0
                   (lambda ((s vc/VecSidecar) (i i64)) -> (res/Result vc/VecSidecar vc/VecErr)
                     (with-arena (put-initial s i (vec-set lanes 0 (f64 i))))))
            ((res/Err _) "")
            ((res/Ok s1)
-            (let* ((sp (vc/vec-promote-delta (vc/vec-delete (vc/vec-delete s1 2) 65)))
+            (let* ((sp (vc/vec-promote-delta (vc/vec-delete (vc/vec-delete s1 2) 66)))
                    (raw (vc/vec-seg-encode sp)))
-              (if (and (fx= (vc/vec-sidecar-shard-count sp) 1) (fx= (vc/vec-sidecar-delta-count sp) 1)
-                       (fx= (vc/vec-sidecar-live-count sp) 64)
-                       (fx= (vc/vec-sidecar-est-bytes sp) 4300800)
-                       (seg-crc-exact-p raw) (not (null (get-vec-ok sp 66)))
-                       (null (get-vec-ok sp 2)) (null (get-vec-ok sp 65)))
+              (if (and (fx= (vc/vec-sidecar-shard-count sp) 1) (fx= (vc/vec-sidecar-delta-count sp) 2)
+                       (fx= (vc/vec-sidecar-live-count sp) 65)
+                       (fx= (vc/vec-sidecar-est-bytes sp) 4368000)
+                       (seg-crc-exact-p raw) (not (null (get-vec-ok sp 65)))
+                       (not (null (get-vec-ok sp 67))) (null (get-vec-ok sp 2)) (null (get-vec-ok sp 66)))
                 raw ""))))))))
 
-  ;; Recover the 64 live vectors into two shards. The arena ends after the last check of the recovered sidecar.
+  ;; Recover the 65 live vectors into two shards. The arena ends after the last check of the recovered sidecar.
   (def- max-dim-partial-promote-p () -> bool
     (with-ok ((dec (vc/vec-seg-decode (max-dim-partial-segment))))
       (with-arena
-        (with-ok ((sr (vc/vec-sidecar-from-entries (car dec) (cadr dec) 4300800 (cddr dec))))
-          (and (fx= (vc/vec-sidecar-shard-count sr) 2) (fx= (vc/vec-sidecar-live-count sr) 64))))))
+        (with-ok ((sr (vc/vec-sidecar-from-entries (car dec) (cadr dec) 4368000 (cddr dec))))
+          (and (fx= (vc/vec-sidecar-shard-count sr) 2) (fx= (vc/vec-sidecar-live-count sr) 65))))))
 
   ;; Dim 4096 has an odd shard capacity of 63, so its promotion threshold rounds down
   ;; to 31. Row 32 crosses it.

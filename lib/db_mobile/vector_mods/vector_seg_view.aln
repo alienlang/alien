@@ -460,7 +460,7 @@
       nil
       (ord-deleted-unchecked view ov-bm u)))
 
-  ;; Toggle overlay tombstone bit `u` persistently. The deletion path only calls this for live rows.
+  ;; Set overlay tombstone bit `u` persistently. The deletion path only calls this for live rows.
   (def vseg-ov-set ((ov-bm u8-vec) (u i64)) -> u8-vec
     (let ((bi (fxshr u 3))
           (n (u8-vec-len ov-bm)))
