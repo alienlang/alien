@@ -12,7 +12,7 @@
   (import sync_fixtures :as f)
   (export TBLS peer strict-peer wide-peer far-pt row1 row2 put1 put2 del1 del2 put-range put-later put-wide table-of
           cell gran err-code hdr ask status items clock clock-is retry-kind count-retries children pks64 tombs
-          replicas-roots-eq-p)
+          replicas-roots-eq-p replica-new-err ro-upsert-err)
 
   ;; ---------------------------------------------------------------------------
   ;; Replicas, local writes and stored rows
@@ -62,6 +62,14 @@
 
   ;; Error code of a call, 0 when it succeeds.
   (def (err-code a) ((r (res/Result a sy/SyncErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (sy/sync-err-code e))))
+
+  ;; Error code of a new replica with this id (0 is below the first valid id).
+  (def replica-new-err ((rid i64)) -> i64
+    (err-code (sy/sync-replica-new rid (TBLS) nil nil (rg/HLC-DEFAULT-MAX-SKEW-MS))))
+
+  ;; Error code of a cell write to a replica that was just made read-only.
+  (def ro-upsert-err ((r sy/SyncReplica)) -> i64
+    (err-code (sy/sync-local-upsert-cell r 1 (row1 1 "ro" 1.0) 5100)))
 
   ;; ---------------------------------------------------------------------------
   ;; Responder: requests and what they answer
