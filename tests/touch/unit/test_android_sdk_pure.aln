@@ -919,22 +919,25 @@
                ,@(statements cases (* g 65536))
                (return (ptr-load-i64 count 0)))))))))
 
-;; Calls of every group from g on, at 8 KiB each. The final group also owns the merge buffers.
-(def- group-calls ((g i64) (count i64)) -> any
-  (if (= g count) nil
-    (cons `(set! bad (+ bad (call-leaf ,(symbol (cat "group" (str g))) (+ m ,(* g 8192))))) (group-calls (+ g 1) count))))
+;; Calls of every group in [g, hi), at 8 KiB each. The final group also owns the merge buffers.
+(def- group-calls ((g i64) (hi i64)) -> any
+  (if (>= g hi) nil
+    (cons `(set! bad (+ bad (call-leaf ,(symbol (cat "group" (str g))) (+ m ,(* g 8192))))) (group-calls (+ g 1) hi))))
 
-;; The leaf of each group.
-(def- group-leaves ((gs (list (pair str any))) (g i64)) -> any
-  (if (null gs) nil (cons (group-leaf g (cdr (car gs))) (group-leaves (cdr gs) (+ g 1)))))
+;; The leaf of each group in [lo, hi), keeping global group index g for diagnostic decoding.
+(def- group-leaves ((gs (list (pair str any))) (g i64) (lo i64) (hi i64)) -> any
+  (cond ((or (null gs) (>= g hi)) nil)
+        ((< g lo) (group-leaves (cdr gs) (+ g 1) lo hi))
+        (t (cons (group-leaf g (cdr (car gs))) (group-leaves (cdr gs) (+ g 1) lo hi)))))
 
 ;; The entry allocates scratch plus two guard pages, and exits with the first boundary failure code.
-(def- program ((a64 bool) (full bool) (page i64)) -> any
+(def- program-range ((a64 bool) (full bool) (page i64) (lo i64) (hi i64)) -> any
   (let* ((trap (if a64 "a64-svc0" "x64-syscall0")) (sys (symbol trap)) (brk (if a64 214 12))
-         (protect (if a64 226 10)) (quit (if a64 93 60)) (gs (groups)) (size (+ (* 8192 (len gs)) (* 3 4099 8))))
+         (protect (if a64 226 10)) (quit (if a64 93 60)) (gs (groups))
+         (end-g (if (< hi 0) (len gs) hi)) (size (+ (* 8192 (len gs)) (* 3 4099 8))))
     (append (append (helpers trap (if a64 64 1) (if full 1 4093))
               (append (xform/transform-helpers) (append (layout/layout-helpers) (append (viewport/viewport-helpers) (streams/state-helpers)))))
-      (append (group-leaves gs 0)
+      (append (group-leaves gs 0 lo end-g)
         `((def sdk_pure_main () -> i64
             (let* ((m i64 (bit-and (+ (,sys ,brk 0 0 0 0) 15) -16))
                    (base i64 (bit-and (+ m ,(+ size (- page 1))) ,(- 0 page)))
@@ -946,16 +949,12 @@
               (let ((guard i64 (call-leaf sdk_guard_cases first second)))
                 (if (!= guard 0) (return (,sys ,quit guard 0 0 0))))
               (call-leaf clear_scratch m ,(/ size 8))
-              ,@(group-calls 0 (len gs))
+              ,@(group-calls lo end-g)
               (return (,sys ,quit (if (= bad 0) 0 1) 0 0 0)))))))))
 
 ;; Print a failure and return 1, or return 0 when ok holds.
 (def- expect ((ok bool) (what str)) -> i64 !io
   (if ok 0 (progn (print-err (cat "[FAIL] test_android_sdk_pure: " what)) 1)))
-
-;; Run a command and return 1 with its output when it fails.
-(def- run ((what str) (argv (list str))) -> i64 (!io !exec)
-  (let ((r (sh/exec-cmd argv ""))) (expect (= (at r 0) 0) (cat what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2)))))
 
 ;; The little-endian word at i as hexadecimal digits.
 (def- word-hex ((x str) (i i64) (k i64) (acc str)) -> str
@@ -981,23 +980,34 @@
       (+ bad (expect (or (s/contains cases (cat "(sdk " (car names) " "))
                          (s/contains cases (cat "(checks " (car names) " "))) (cat "no case calls " (car names)))))))
 
-;; Build a freestanding probe with the same flags for the baseline and each mutant.
-(def- compile-cases ((file str) (exe str) (a64 bool)) -> (? str) (!io !fs !exec)
-  (if (= 0 (run "leaf cases do not build"
-            (list "build/alien" "--target" (if a64 "aarch64-none" "x86-64-none") "-O2" "--allow-fp-simd" "--allow-syscall"
-                  "--file" file "--out-elf" exe "--entry" "sdk_pure_main")))
-    (progn (sh/chmod "+x" exe) exe) nil))
+(type PureJob (tuple str (list str) (? (list (pair str str))) (? str) (? i64)))
+(type PureResult (tuple str i64 str str i64))
 
-;; Compile and run the same cases over a sampled or exhaustive f32 domain.
-(def- build-cases ((dir str) (src str) (a64 bool) (full bool)) -> (? str) (!io !fs !fs-ro !exec)
-  (let* ((file (cat dir (if full "/full.als" "/cases.als"))) (exe (cat dir (if full "/full" "/cases")))
-         (pg (sh/exec-cmd (list "getconf" "PAGESIZE") "")) (page (or (s/parse-int-strict (s/trim (at pg 1))) 0)))
-    (if (not (and (= (at pg 0) 0) (>= page 4096) (= (fxand page (- page 1)) 0)))
-      (progn (print-err "[FAIL] Android SDK guard pages: getconf PAGESIZE failed") nil)
-      (progn
-        (write-file file (cat src "\n" (read-file "tests/touch/unit/android_sdk/guard_cases.als") "\n"
-                              (string-join (map-str (program a64 full page)) "\n") "\n"))
-        (compile-cases file exe a64)))))
+;; Bound parallel worker count to visible CPUs within sh/run-parallel's 1..16 pool cap.
+(def- workers () -> i64 (!fs-ro !exec)
+  (let ((n (sh/nproc))) (cond ((< n 1) 1) ((> n 16) 16) (t n))))
+
+;; Index completed sh/run-parallel results by job label for deterministic ordered checks.
+(def- index-results ((rs (list PureResult)) (acc (map str PureResult))) -> (map str PureResult)
+  (if (null rs) acc (index-results (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+
+;; Extract #(rc stdout stderr) from a completed PureResult.
+(def- res-exec ((r PureResult)) -> (vec any)
+  (vec (at r 1) (at r 2) (at r 3)))
+
+;; Report build output when a parallel compile job exits non-zero.
+(def- expect-built ((r PureResult) (what str)) -> i64 !io
+  (expect (= (at r 1) 0) (cat what " (rc=" (str (at r 1)) "):\n" (at r 2) (at r 3))))
+
+;; Argv to compile a freestanding probe with the same flags for baseline, full and mutant binaries.
+(def- compile-cases-argv ((file str) (exe str) (a64 bool)) -> (list str)
+  (list "build/alien" "--target" (if a64 "aarch64-none" "x86-64-none") "-O2" "--allow-fp-simd" "--allow-syscall"
+        "--file" file "--out-elf" exe "--entry" "sdk_pure_main"))
+
+;; Emit a freestanding Alien-S probe source for the sampled or sharded exhaustive f32 domain.
+(def- write-cases-src ((file str) (src str) (guard str) (a64 bool) (full bool) (page i64) (lo i64) (hi i64)) -> str !fs
+  (write-file file (cat src "\n" guard "\n" (string-join (map-str (program-range a64 full page lo hi)) "\n") "\n"))
+  file)
 
 ;; Require zero exit and byte-exact output. Decode assertion records on failure.
 (def- check-case-exit ((r (vec any)) (name str)) -> i64 !io
@@ -1005,33 +1015,19 @@
      (expect (and (= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) ""))
              (cat name " stopped with rc=" (str (at r 0)) "\n" (at r 2)))))
 
-;; Run the sampled corpus under Memcheck, then exhaust the 32-bit rounding domain natively.
-(def- full-cases ((dir str) (src str) (a64 bool) (exe str)) -> (vec i64) (!io !fs !fs-ro !exec)
-  (let* ((vg (sh/which "valgrind"))
-         (mem (if (null vg) (progn (print "[SKIP] Android SDK Memcheck: valgrind not found") 0)
-                (let ((bad (check-case-exit
-                             (sh/exec-timeout 120 nil
-                               (vgs/valgrind-argv (str vg) dir
-                                 (list "-q" "--error-exitcode=97" "--leak-check=full" exe)) "") "Memcheck")))
+;; Report Memcheck and exhaustive 2^32 f32_round + full stream results in exact baseline order.
+(def- report-full-cases ((vg (? str)) (w1 (map str PureResult)) (w2 (map str PureResult))) -> (vec i64) !io
+  (let* ((mem (if (null vg) (progn (print "[SKIP] Android SDK Memcheck: valgrind not found") 0)
+                (let ((bad (check-case-exit (res-exec (get w2 "memcheck")) "Memcheck")))
                   (if (= bad 0) (print "[OK] Android SDK Memcheck: 0 errors, 0 leaks") nil)
                   bad)))
-         (full-exe (build-cases dir src a64 t))
-         (bad (if (null full-exe) 1
-                (check-case-exit (sh/exec-timeout 240 nil (list (str full-exe)) "") "exhaustive f32 cases"))))
+         (fbuild (+ (expect-built (get w1 "full-a") "leaf cases do not build")
+                    (expect-built (get w1 "full-b") "leaf cases do not build")))
+         (bad (if (> fbuild 0) 1
+                (+ (check-case-exit (res-exec (get w2 "full-run-a")) "exhaustive f32 cases")
+                   (check-case-exit (res-exec (get w2 "full-run-b")) "exhaustive f32 cases")))))
     (if (= bad 0) (print "[OK] Android SDK: exhaustive 2^32 f32_round sweep") nil)
     (vec (+ mem bad) (if (null vg) 1 0))))
-
-;; Build and run the shipped leaves on the native Linux host. Return failures, skips, and baseline-ran.
-(def- check-leaves ((dir str) (src str) (names (list str)) (full bool)) -> (vec i64) (!io !fs !fs-ro !exec)
-  (let* ((os (sh/exec-cmd (list "uname" "-sm") "")) (a64 (s/contains (at os 1) "aarch64"))
-         (gaps (check-covered names (str (groups)) 0)))
-    (if (not (s/starts-with (at os 1) "Linux"))
-      (progn (print "[SKIP] test_android_sdk_pure: leaf cases: Linux not found") (vec gaps 1 0))
-      (let ((exe (build-cases dir src a64 nil)))
-        (if (null exe) (vec (+ gaps 1) 0 0)
-          (let* ((bad (check-case-exit (sh/exec-timeout 60 nil (list (str exe)) "") "leaf cases"))
-                 (extra (if (and full (= bad 0)) (full-cases dir src a64 (str exe)) (vec 0 0))))
-            (vec (+ gaps bad (at extra 0)) (at extra 1) 1)))))))
 
 ;; The text of each form.
 (def- map-str ((forms any)) -> (list str)
@@ -1048,21 +1044,32 @@
          (sha (digest/sha256-hex (cat (string-join lines "\n") "\n"))))
     (equal sha "cfd74ec90687affbabf687b46a199ec61dc8339d89aa2e61221b83bd85d14546")))
 
-;; Build and verify each shipping object. All must emit the same header and retain the existing public ABI.
-(def- check-objects ((dir str) (names (list str)) (targets (list (list str))) (header str) (bad i64) (skips i64))
-  -> (vec i64) (!io !fs-ro !exec)
+;; Build parallel compile specs for each shipping target object with isolated subdirectories.
+(def- object-jobs ((dir str) (targets (list (list str)))) -> (list PureJob) (!fs !exec)
+  (if (null targets) nil
+    (let* ((tgt (car (car targets))) (odir (cat dir "/obj-" tgt))
+           (h (cat odir "/am_sdk_leaf_s.h")) (obj (cat odir "/" tgt ".o")))
+      (sh/mkdir-p odir)
+      (cons (vec (cat "obj:" tgt)
+                 (append (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                               "--file" "ext/touch/android/sdk/am_sdk_leaf_s.aln" "--emit-header" h
+                               "--out-obj" obj "--target")
+                         (car targets))
+                 nil nil nil)
+            (object-jobs dir (cdr targets))))))
+
+;; Verify each shipping object in manifest order: identical headers and preserved public ABI.
+(def- verify-objects ((dir str) (names (list str)) (targets (list (list str))) (w1 (map str PureResult))
+                      (header str) (bad i64) (skips i64)) -> (vec i64) (!io !fs-ro !exec)
   (if (null targets) (vec bad skips)
-    (let* ((h (cat dir "/am_sdk_leaf_s.h")) (tgt (car (car targets))) (obj (cat dir "/" tgt ".o"))
-           (built (run (cat tgt " object")
-                    (append (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
-                                  "--file" "ext/touch/android/sdk/am_sdk_leaf_s.aln" "--emit-header" h
-                                  "--out-obj" obj "--target")
-                            (car targets))))
+    (let* ((tgt (car (car targets))) (odir (cat dir "/obj-" tgt))
+           (h (cat odir "/am_sdk_leaf_s.h")) (obj (cat odir "/" tgt ".o"))
+           (built (expect-built (get w1 (cat "obj:" tgt)) (cat tgt " object")))
            (txt (if (= built 0) (read-file h) ""))
            (a64 (s/starts-with tgt "aarch64")) (abi (if (= built 0) (audit/audit-object obj names a64) -1)))
       (if (or (= abi 0) (= abi 2))
         (print (cat "[OK] Android SDK " tgt ": ELF64, 56 hidden, 0 UND" (if (and a64 (= abi 0)) ", no x18/x28" ""))) nil)
-      (check-objects dir names (cdr targets) txt
+      (verify-objects dir names (cdr targets) w1 txt
         (+ bad built (expect (>= abi 0) (cat tgt " object audit"))
            (expect (or (equal header "") (equal header txt)) (cat tgt " header differs"))
            (expect (same-prototypes txt) (cat tgt " C ABI prototypes differ from the reference")))
@@ -1078,44 +1085,147 @@
 (def- fault-names ((rows (list (vec str)))) -> (list str)
   (if (null rows) nil (cons (at (car rows) 0) (fault-names (cdr rows)))))
 
-;; Exit 1 plus an assertion record is a kill. A crash, timeout or build failure is not.
-(def- replay-faults ((dir str) (src str) (rows (list (vec str))) (a64 bool)) -> i64 (!io !fs !fs-ro !exec)
-  (if (null rows) 0
+;; Stage each single-site fault into its own scratch directory and build parallel compile specs.
+(def- stage-faults ((dir str) (src str) (rows (list (vec str))) (a64 bool) (idx i64)
+                    (staged (list (pair str (? str)))) (jobs (list PureJob)))
+  -> (pair (list (pair str (? str))) (list PureJob)) (!fs !exec)
+  (if (null rows) (cons (reverse staged) (reverse jobs))
     (let* ((row (car rows)) (name (at row 0)) (mutated (faults/plant-fault src row))
-           (file (cat dir "/mutant.als"))
-           (exe (if mutated (progn (write-file file mutated) (compile-cases file (cat dir "/mutant") a64)) nil))
-           (r (if exe (sh/exec-timeout 60 nil (list (str exe)) "") (vec -1 "" ""))))
-      (if (and (= (at r 0) 1) (>= (len (at r 1)) 24) (= (mod (len (at r 1)) 24) 0) (equal (at r 2) ""))
-        (progn (print (cat "[OK] SDK non-JNI mutant killed: " name)) (replay-faults dir src (cdr rows) a64))
-        (expect nil (cat "SDK non-JNI mutant survived or drifted: " name " (rc=" (str (at r 0)) ")"))))))
+           (mdir (cat dir "/mutant-" (str idx))) (mfile (cat mdir "/mutant.als")) (mexe (cat mdir "/mutant")))
+      (if (null mutated)
+        (stage-faults dir src (cdr rows) a64 (+ idx 1) (cons (cons name nil) staged) jobs)
+        (progn
+          (sh/mkdir-p mdir)
+          (write-file mfile (str mutated))
+          (stage-faults dir src (cdr rows) a64 (+ idx 1) (cons (cons name mexe) staged)
+            (cons (vec (cat "mc:" name) (compile-cases-argv mfile mexe a64) nil nil nil) jobs)))))))
 
-;; Reject duplicate or stale rows, and do not replay faults on a skipped baseline.
-(def- check-faults ((dir str) (names (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((rows (faults/non-jni-faults)) (jni (read-file "ext/touch/android/am_touch_jni_sdk.aln"))
-         (want (non-jni names jni)) (got (fault-names rows))
-         (a64 (equal (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)) "aarch64")))
-    (if (not (and (= (len want) 22) (= (len got) 22) (equal (s/sort-strings want) (s/sort-strings got))))
-      (expect nil "SDK non-JNI mutation roster does not match the shipped JNI boundary")
-      (let ((bad (replay-faults dir (read-file (cat dir "/cases.als")) rows a64)))
-        (if (= bad 0) (print "[OK] Android SDK: 22/22 non-JNI leaf faults killed") nil)
-        bad))))
+;; Build parallel execution specs for every mutant binary whose compile job succeeded.
+(def- fault-run-jobs ((staged (list (pair str (? str)))) (w2 (map str PureResult))) -> (list PureJob) (!fs !exec)
+  (if (null staged) nil
+    (let* ((entry (car staged)) (name (car entry)) (mexe (cdr entry))
+           (rest (fault-run-jobs (cdr staged) w2)))
+      (if (and (not (null mexe)) (= (at (get w2 (cat "mc:" name)) 1) 0))
+        (progn (sh/chmod "+x" (str mexe))
+               (cons (vec (cat "mr:" name) (list (str mexe)) nil nil 60) rest))
+        rest))))
+
+;; Exit 1 plus an assertion record is a kill. A crash, timeout or build failure is not.
+(def- verify-faults ((staged (list (pair str (? str)))) (w2 (map str PureResult)) (w3 (map str PureResult))) -> i64 !io
+  (if (null staged) 0
+    (let* ((entry (car staged)) (name (car entry)) (mexe (cdr entry)))
+      (cond
+        ((null mexe)
+         (+ (expect nil (cat "SDK non-JNI mutant survived or drifted: " name " (rc=-1)"))
+            (verify-faults (cdr staged) w2 w3)))
+        ((not (= (at (get w2 (cat "mc:" name)) 1) 0))
+         (+ (expect-built (get w2 (cat "mc:" name)) "leaf cases do not build")
+            (expect nil (cat "SDK non-JNI mutant survived or drifted: " name " (rc=-1)"))
+            (verify-faults (cdr staged) w2 w3)))
+        (t
+         (let ((r (get w3 (cat "mr:" name))))
+           (if (and (= (at r 1) 1) (>= (len (at r 2)) 24) (= (mod (len (at r 2)) 24) 0) (equal (at r 3) ""))
+             (progn (print (cat "[OK] SDK non-JNI mutant killed: " name))
+                    (verify-faults (cdr staged) w2 w3))
+             (+ (expect nil (cat "SDK non-JNI mutant survived or drifted: " name " (rc=" (str (at r 1)) ")"))
+                (verify-faults (cdr staged) w2 w3)))))))))
+
+;; Execute full sweeps, Memcheck, object audits, and 22 non-JNI mutants in parallel once baseline cases pass.
+(def- run-linux-waves ((dir str) (names (list str)) (targets (list (list str))) (a64 bool) (full bool)
+                       (mutants bool) (w1 (map str PureResult)) (gaps i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (> (expect-built (get w1 "cases") "leaf cases do not build") 0)
+    (progn (verify-objects dir names targets w1 "" 0 0) 1)
+    (let* ((cases-exe (cat dir "/cases"))
+           (_ (sh/chmod "+x" cases-exe))
+           (base-bad (check-case-exit (sh/exec-timeout 60 nil (list cases-exe) "") "leaf cases")))
+      (if (> base-bad 0)
+        (progn (verify-objects dir names targets w1 "" 0 0) 1)
+        (let* ((vg (if full (sh/which "valgrind") nil))
+               (full-a-ok (and full (= (at (get w1 "full-a") 1) 0)))
+               (full-b-ok (and full (= (at (get w1 "full-b") 1) 0)))
+               (full-a-exe (cat dir "/full-a"))
+               (full-b-exe (cat dir "/full-b"))
+               (_ (if full-a-ok (sh/chmod "+x" full-a-exe) nil))
+               (_ (if full-b-ok (sh/chmod "+x" full-b-exe) nil))
+               (rows (if mutants (faults/non-jni-faults) nil))
+               (jni (if mutants (read-file "ext/touch/android/am_touch_jni_sdk.aln") ""))
+               (want (if mutants (non-jni names jni) nil))
+               (got (if mutants (fault-names rows) nil))
+               (roster-ok (and mutants (= (len want) 22) (= (len got) 22)
+                               (equal (s/sort-strings want) (s/sort-strings got))))
+               (plan (if (and mutants roster-ok (= gaps 0))
+                       (stage-faults dir (read-file (cat dir "/cases.als")) rows a64 0 nil nil)
+                       (cons nil nil)))
+               (w2-head (append (if (and full (not (null vg)))
+                                  (list (vec "memcheck"
+                                             (vgs/valgrind-argv (str vg) dir
+                                               (list "-q" "--error-exitcode=97" "--leak-check=full" cases-exe))
+                                             nil nil 120))
+                                  nil)
+                                (append (if full-a-ok (list (vec "full-run-a" (list full-a-exe) nil nil 240)) nil)
+                                        (if full-b-ok (list (vec "full-run-b" (list full-b-exe) nil nil 240)) nil))))
+               (w2 (index-results (sh/run-parallel (workers) (append w2-head (cdr plan))) (map)))
+               (extra (if full (report-full-cases vg w1 w2) (vec 0 0)))
+               (objs (verify-objects dir names targets w1 "" 0 0))
+               (cases-total (+ gaps (at extra 0)))
+               (w3 (if (and mutants roster-ok (= cases-total 0))
+                     (index-results (sh/run-parallel (workers) (fault-run-jobs (car plan) w2)) (map))
+                     (map)))
+               (fault-bad (cond ((or (not mutants) (> cases-total 0)) 0)
+                                ((not roster-ok)
+                                 (expect nil "SDK non-JNI mutation roster does not match the shipped JNI boundary"))
+                                (t (let ((fb (verify-faults (car plan) w2 w3)))
+                                     (if (= fb 0) (print "[OK] Android SDK: 22/22 non-JNI leaf faults killed") nil)
+                                     fb)))))
+          (if (= (+ cases-total (at objs 0) fault-bad) 0)
+            (progn (print (if (= (+ (at extra 1) (at objs 1)) 0)
+                            "[PASS] test_android_sdk_pure"
+                            "[PASS-WITH-SKIPS] test_android_sdk_pure"))
+                   0)
+            1))))))
 
 ;; Every check in one scratch folder. Returns the number of failures.
-(def- run-all ((dir str) (full bool)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-all ((dir str) (full bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((src (read-file "ext/touch/android/sdk/am_sdk_leaf_s.aln"))
-         (mutants (member "--mutants" (cdr (sys-argv))))
+         (mutants (not (null (member "--mutants" (cdr (sys-argv))))))
          (names (leaf-names (cdr (s/split-str src "\n(def am_sdk_s_"))))
-         (cases (check-leaves dir src names full))
-         (objs (check-objects dir names
-                 (list (list "x86-64-linux") (list "aarch64-linux") (list "aarch64-linux-android" "--android-api" "28")
-                       (list "x86-64-linux-android" "--android-api" "28")) "" 0 0))
-         (bad (if (and mutants (= (at cases 0) 0) (= (at cases 2) 1)) (check-faults dir names) 0)))
-    (if (= (+ (at cases 0) (at objs 0) bad) 0)
-      (progn (print (if (= (+ (at cases 1) (at objs 1)) 0) "[PASS] test_android_sdk_pure" "[PASS-WITH-SKIPS] test_android_sdk_pure")) 0)
-      1)))
+         (targets (list (list "x86-64-linux") (list "aarch64-linux")
+                        (list "aarch64-linux-android" "--android-api" "28")
+                        (list "x86-64-linux-android" "--android-api" "28")))
+         (os (sh/exec-cmd (list "uname" "-sm") ""))
+         (linux (s/starts-with (at os 1) "Linux"))
+         (a64 (s/contains (at os 1) "aarch64"))
+         (gaps (check-covered names (str (groups)) 0))
+         (pg (if linux (sh/exec-cmd (list "getconf" "PAGESIZE") "") (vec -1 "" "")))
+         (page (if linux (or (s/parse-int-strict (s/trim (at pg 1))) 0) 0))
+         (page-ok (and linux (= (at pg 0) 0) (>= page 4096) (= (fxand page (- page 1)) 0)))
+         (guard (if page-ok (read-file "tests/touch/unit/android_sdk/guard_cases.als") ""))
+         (cjobs (if page-ok
+                  (let ((cfile (write-cases-src (cat dir "/cases.als") src guard a64 nil page 0 -1)))
+                    (cons (vec "cases" (compile-cases-argv cfile (cat dir "/cases") a64) nil nil nil)
+                          (if full
+                            (let ((fa (write-cases-src (cat dir "/full-a.als") src guard a64 t page 0 9))
+                                  (fb (write-cases-src (cat dir "/full-b.als") src guard a64 t page 9 -1)))
+                              (list (vec "full-a" (compile-cases-argv fa (cat dir "/full-a") a64) nil nil nil)
+                                    (vec "full-b" (compile-cases-argv fb (cat dir "/full-b") a64) nil nil nil)))
+                            nil)))
+                  nil))
+         (w1 (index-results (sh/run-parallel (workers) (append cjobs (object-jobs dir targets))) (map))))
+    (cond
+      ((not linux)
+       (print "[SKIP] test_android_sdk_pure: leaf cases: Linux not found")
+       (let ((objs (verify-objects dir names targets w1 "" 0 0)))
+         (if (= (+ gaps (at objs 0)) 0)
+           (progn (print "[PASS-WITH-SKIPS] test_android_sdk_pure") 0)
+           1)))
+      ((not page-ok)
+       (print-err "[FAIL] Android SDK guard pages: getconf PAGESIZE failed")
+       (verify-objects dir names targets w1 "" 0 0)
+       1)
+      (t (run-linux-waves dir names targets a64 full mutants w1 gaps)))))
 
 ;; Entry point, from the root of the checkout.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (if (or (null args) (equal args (list "--full")) (equal args (list "--mutants"))
             (equal args (list "--full" "--mutants")))

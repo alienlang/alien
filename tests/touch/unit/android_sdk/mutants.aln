@@ -2,8 +2,10 @@
   (import sh :as sh)
   (import str :as s)
   (import android_sdk.decoration :as deco)
+  (import android_sdk.jni_build :as jni)
+  (import android_sdk.java_source :only (let-ok!))
   (import android_sdk.java_style_syntax :only (mutant-specs))
-  (export check-style-mutants check-draw-mutants)
+  (export check-style-mutants check-draw-mutants stage-replay finish-replay)
 
   ;; Separate stale dispatch, rejected scratch, incorrect interpolation and stale callback failures.
   (def- frame-specs () -> (list (vec str))
@@ -136,44 +138,74 @@
       (host "startFeedbackScale(rec, 0.94f" "startFeedbackScale(rec, 0.95f" "79")
       (host "rec.textField.rev, 3, 0, handlerId" "rec.textField.rev, 3, 1, handlerId" "80")))
 
-  (type MutantJob (tuple (vec str) (list str) (? (list (pair str str))) (? str) i64))
-  (type MutantResult (tuple (vec str) i64 str str i64))
-  (type StylePlan (tuple (list MutantJob) (list MutantJob) (list MutantJob)))
+  (type ParJob (tuple str (list str) (? (list (pair str str))) (? str) (? i64)))
+  (type ParResult (tuple str i64 str str i64))
+  (type TaggedJob (pair (vec str) ParJob))
+  (type StylePlan (tuple (? str) (list TaggedJob) (list TaggedJob) (list TaggedJob)))
+  (type DrawPlan (tuple (? (pair i64 str)) (list TaggedJob) (list TaggedJob)))
+  (type StatePlan (tuple (? str) (list ParJob) (list ParJob) (list ParJob)))
+  (type ReplayBundle (tuple (list ParJob) DrawPlan StylePlan StatePlan))
+
+  ;; Index parallel subprocess results by job label for deterministic ordered verification.
+  (def- index-par ((rs (list ParResult)) (acc (map str ParResult))) -> (map str ParResult)
+    (if (null rs) acc (index-par (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+
+  ;; Extract plain ParJob specs from a list of tagged mutant jobs.
+  (def- untag-jobs ((xs (list TaggedJob))) -> (list ParJob)
+    (if (null xs) nil (cons (cdr (car xs)) (untag-jobs (cdr xs)))))
+
+  ;; Check whether every tagged job in xs exited with status 0 in result map rm.
+  (def- all-tagged-ok ((xs (list TaggedJob)) (rm (map str ParResult))) -> bool
+    (if (null xs) t
+      (let ((lbl (at (cdr (car xs)) 0)))
+        (and (has rm lbl) (= (at (get rm lbl) 1) 0) (all-tagged-ok (cdr xs) rm)))))
+
+  ;; Collect probe ParJobs for every draw control whose compile job succeeded.
+  (def- ready-draw-probes ((cs (list TaggedJob)) (ps (list TaggedJob)) (rm (map str ParResult))) -> (list ParJob)
+    (if (or (null cs) (null ps)) nil
+      (let ((clbl (at (cdr (car cs)) 0))
+            (rest (ready-draw-probes (cdr cs) (cdr ps) rm)))
+        (if (and (has rm clbl) (= (at (get rm clbl) 1) 0))
+          (cons (cdr (car ps)) rest)
+          rest))))
 
   ;; A new class directory takes precedence over the unmodified baseline classes.
   (def- host-argv ((javac str) (cls str) (dir str) (file str)) -> (list str)
     (list javac "-J-Xmx128m" "-J-XX:ActiveProcessorCount=2" "-J-XX:TieredStopAtLevel=1" "-J-XX:+UseSerialGC"
-          "-proc:none" "-cp" cls "-d" dir file))
-
-  ;; Run the draw mutant's host compile immediately; style compiles use the same args in the worker pool.
-  (def- style-host ((javac str) (cls str) (dir str) (src str) (name str)) -> i64 (!io !fs !exec)
-    (sh/mkdir-p dir)
-    (let* ((file (sh/path-join dir name)) (_ (write-file file src)) (r (sh/exec-cmd (host-argv javac cls dir file) "")))
-      (if (= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] SDK host build: " (at r 1) (at r 2))) -1))))
+          "-proc:none" "-d" dir "-cp" cls file))
 
   ;; Every mutant runs in a fresh, bounded JVM with JNI diagnostics enabled.
   (def- probe-argv ((java str) (cls str) (so str) (mode str)) -> (list str)
     (list java "-Xmx128m" "-XX:ActiveProcessorCount=2" "-XX:TieredStopAtLevel=1" "-XX:+UseSerialGC" "-Xcheck:jni"
           (cat "-Dalien.sdk.leaf.lib=" so) "-cp" cls "com.alien.touch.sdk.SdkLeafJvmRunner" mode))
 
-  ;; Require exact exit and marker; signals, timeouts and unexpected diagnostics are not kills.
-  (def- probe-matches ((mode str) (code str) (rc i64) (out str) (err str)) -> bool !io
+  ;; Pure predicate checking exact exit code and stdout marker without side effects.
+  (def- probe-ok-p ((mode str) (code str) (rc i64) (out str) (err str)) -> bool
     (let* ((want (cat (if (equal mode "draw") "DRAW " "STYLE ") code "\n"))
            ;; JDK 8's launcher can emit this exact line before main, even for a no-op class.
            (jdk8 (cat "WARNING in native method: JNI call made without checking exceptions when required to from "
                       "CallStaticObjectMethod\n" want)))
-      (if (and (= rc (int code)) (or (equal out want) (equal out jdk8)) (equal err "")) t
-        (progn (print-err (cat "[FAIL] SDK " mode " expected " code ", got " (str rc) "\n" out err)) nil))))
+      (and (= rc (int code)) (or (equal out want) (equal out jdk8)) (equal err ""))))
 
-  ;; Baselines and ordered draw checks use the same exact-exit rule as parallel style checks.
+  ;; Require exact exit and marker; signals, timeouts and unexpected diagnostics are not kills.
+  (def- probe-matches ((mode str) (code str) (rc i64) (out str) (err str)) -> bool !io
+    (if (probe-ok-p mode code rc out err) t
+      (progn (print-err (cat "[FAIL] SDK " mode " expected " code ", got " (str rc) "\n" out err)) nil)))
+
+  ;; Baselines and standalone checks use the same exact-exit rule as parallel batch checks.
   (def- jvm-probe-run ((java str) (cls str) (so str) (mode str) (code str)) -> bool (!io !exec)
     (let ((r (sys-exec (probe-argv java cls so mode) "")))
       (probe-matches mode code (car r) (cadr r) (nth 2 r))))
 
-  ;; Plan distinct input/output paths per mutation; validate source edits before scheduling any jobs.
+  ;; Keep the source and javac output names paired for each host mutant family.
+  (def- style-files () -> (vec str)
+    (vec "AndroidViewBackend.java" "AndroidViewChromeStyle.java" "AndroidViewTypes.java"))
+
+  ;; Plan distinct input/output paths per style mutation without emitting diagnostics before baseline gates.
   (def- style-plan ((wd str) (cls str) (so str) (tools (vec str)) (sources (vec str)) (compile (list str))
-                    (link (list str)) (specs (list (vec str))) (n i64) (plan StylePlan)) -> (? StylePlan) (!io !fs !exec)
-    (if (null specs) (vec (reverse (at plan 0)) (reverse (at plan 1)) (reverse (at plan 2)))
+                    (link (list str)) (specs (list (vec str))) (n i64)
+                    (cs (list TaggedJob)) (ls (list TaggedJob)) (ps (list TaggedJob))) -> StylePlan (!fs !exec)
+    (if (null specs) (vec nil (reverse cs) (reverse ls) (reverse ps))
       (let* ((m (car specs)) (kind (at m 0)) (native (equal kind "leaf"))
              (idx (cond ((equal kind "chrome") 1) ((equal kind "types") 2) (t 0)))
              (src (at sources (if native 3 idx))) (needle (at m 1))
@@ -182,101 +214,47 @@
              (obj (sh/path-join dir "leaf.o")) (lib (if native (cat dir ".so") so))
              (cp (if native cls (cat dir ":" cls))))
         (if (not (= (len (s/split-str src needle)) 2))
-          (progn (print-err (cat "[FAIL] SDK style mutation drift: " needle)) nil)
-          (progn (sh/mkdir-p dir) (write-file file (s/replace-all src needle (at m 2)))
+          (vec (cat "[FAIL] SDK style mutation drift: " needle) nil nil nil)
+          (progn
+            (sh/mkdir-p dir)
+            (write-file file (s/replace-all src needle (at m 2)))
             (style-plan wd cls so tools sources compile link (cdr specs) (+ n 1)
-              (vec (cons (vec m (if native (append compile (list "--file" file "--out-obj" obj))
-                                    (host-argv (at tools 1) cls dir file)) nil nil 90) (at plan 0))
-                   (if native (cons (vec m (append link (list obj "-o" lib)) nil nil 30) (at plan 1)) (at plan 1))
-                   (cons (vec m (probe-argv (at tools 0) cp lib "style") nil nil 30) (at plan 2)))))))))
+              (cons (cons m (vec (cat "sc:" (str n))
+                                 (if native (append compile (list "--file" file "--out-obj" obj))
+                                   (host-argv (at tools 1) cls dir file))
+                                 nil nil 90))
+                    cs)
+              (if native
+                (cons (cons m (vec (cat "sl:" (str n)) (append link (list obj "-o" lib)) nil nil 30)) ls)
+                ls)
+              (cons (cons m (vec (cat "sp:" (str n)) (probe-argv (at tools 0) cp lib "style") nil nil 30))
+                    ps)))))))
 
-  ;; Report every failing job in manifest order; only a successful exact-exit replay counts as a kill.
-  (def- verify-jobs ((rs (list MutantResult)) (phase str) (bad i64)) -> i64 !io
-    (if (null rs) bad
-      (let* ((r (car rs)) (m (at r 0)) (rc (at r 1)) (out (at r 2)) (err (at r 3))
+  ;; Report every failing style job in manifest order; only a successful exact-exit replay counts as a kill.
+  (def- verify-style-jobs ((xs (list TaggedJob)) (rm (map str ParResult)) (phase str) (bad i64)) -> i64 !io
+    (if (null xs) bad
+      (let* ((item (car xs)) (m (car item)) (r (get rm (at (cdr item) 0)))
+             (rc (at r 1)) (out (at r 2)) (err (at r 3))
              (probe (equal phase "style"))
              (ok (if probe (probe-matches phase (at m 3) rc out err) (= rc 0))))
         (cond ((not ok) (print-err (cat "[FAIL] SDK " phase " mutant: " (at m 1) " (rc=" (str rc) ")\n" out err)))
               (probe (print (cat "[OK] SDK " (at m 0) " mutant killed: " (at m 1) " (exit " (at m 3) ")"))))
-        (verify-jobs (cdr rs) phase (+ bad (if ok 0 1))))))
+        (verify-style-jobs (cdr xs) rm phase (+ bad (if ok 0 1))))))
 
-  ;; Run the disjoint style mutants in bounded phases, reusing the immutable baseline objects and classes.
-  (def- run-style-plan ((plan StylePlan)) -> i64 (!io !fs-ro !exec !actors !try)
-    (cond ((not (and (= (len (at plan 0)) 268) (= (len (at plan 1)) 109) (= (len (at plan 2)) 268)))
+  ;; Verify pre-executed style compile, link and probe maps in exact manifest order.
+  (def- verify-style-plan ((plan StylePlan) (cm (map str ParResult)) (lm (map str ParResult))
+                           (pm (map str ParResult))) -> i64 !io
+    (cond ((not (null (at plan 0))) (print-err (str (at plan 0))) -1)
+          ((not (and (= (len (at plan 1)) 268) (= (len (at plan 2)) 109) (= (len (at plan 3)) 268)))
            (print-err "[FAIL] SDK style mutation manifest: expected 109 native + 159 Java mutants") -1)
-          ((not (= 0 (verify-jobs (sh/run-parallel 4 (at plan 0)) "compile" 0))) -1)
-          ((not (= 0 (verify-jobs (sh/run-parallel 4 (at plan 1)) "link" 0))) -1)
-          ((not (= 0 (verify-jobs (sh/run-parallel 4 (at plan 2)) "style" 0))) -1)
+          ((not (= 0 (verify-style-jobs (at plan 1) cm "compile" 0))) -1)
+          ((not (= 0 (verify-style-jobs (at plan 2) lm "link" 0))) -1)
+          ((not (= 0 (verify-style-jobs (at plan 3) pm "style" 0))) -1)
           (t (print "[OK] SDK style: 109 native + 159 Java exact-exit mutants killed") 0)))
 
-  ;; Keep the source and javac output names paired for each host mutant family.
-  (def- style-files () -> (vec str)
-    (vec "AndroidViewBackend.java" "AndroidViewChromeStyle.java" "AndroidViewTypes.java"))
-
-  ;; Drive faults through the draw probe in fresh JVMs so they cannot shadow unrelated SDK mutants.
-  (def- draw-mutants ((java str) (javac str) (wd str) (cls str) (so str) (dir str)
-                       (specs (list (vec str))) (n i64)) -> i64 (!io !fs !fs-ro !exec)
-    (if (null specs)
-      (if (= n 24)
-        (progn (print "[OK] Android draw: 24 exact-exit negative controls") 0)
-        (progn (print-err (cat "[FAIL] Android draw mutation manifest: " (str n) " controls")) -1))
-      (let* ((m (car specs))
-             (name (at m 0))
-             (src-dir (if (equal name "ViewGroup.java") (sh/path-join wd "stubs/android/view") dir))
-             (src (read-file (sh/path-join src-dir name)))
-             (out (sh/path-join wd (cat "draw-" (str n))))
-             (needle (at m 1)))
-        (if (and (= (len (s/split-str src needle)) 2)
-                 (= (style-host javac cls out (s/replace-all src needle (at m 2)) name) 0)
-                 (jvm-probe-run java (cat out ":" cls) so "draw" (at m 3)))
-          (draw-mutants java javac wd cls so dir (cdr specs) (+ n 1))
-          (progn (print-err (cat "[FAIL] Android draw negative control: " needle)) -1)))))
-
-  ;; Require distinct failures for the feedback and clip invariants, including framebuffer work in a pulse.
-  (def check-draw-mutants ((root str) (wd str) (java str) (javac str) (cls str) (so str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((dir (sh/path-join root "ext/touch/android/sdk/java/com/alien/touch/sdk"))
-           (chrome "AndroidViewChromeStyle.java")
-           (layout "AlienLayoutViewGroup.java")
-           (modal "AndroidViewModalPresenter.java")
-           (backend "AndroidViewBackend.java")
-           (feedback-start "va.setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f));"))
-      (if (jvm-probe-run java cls so "draw" "0")
-        (draw-mutants java javac wd cls so dir
-          (list
-            (vec chrome "        if (!animatorsEnabled(rec.view)) return;" "" "101")
-            (vec "AndroidViewBackend.java" "rec.view != v || !v.isAttachedToWindow()" "rec.view != v" "105")
-            (vec chrome "if (!animatorsEnabled(rec.view)) return;"
-              "if (!rec.view.isAttachedToWindow() || !animatorsEnabled(rec.view)) return;" "106")
-            (vec modal "&& animatorsEnabled(rootContainer)\n                        && TextMeasureCache.xformOp"
-              "&& ValueAnimator.areAnimatorsEnabled()\n                        && TextMeasureCache.xformOp" "109")
-            (vec modal "&& animatorsEnabled(rootContainer)) {\n                    sheetScroll.setTranslationY"
-              "&& sheetScroll.isAttachedToWindow() && animatorsEnabled(rootContainer)) {\n                    sheetScroll.setTranslationY"
-              "107")
-            (vec backend "AndroidViewChromeStyle.animatorsEnabled(v) ? 2 : 0"
-              "android.animation.ValueAnimator.areAnimatorsEnabled() ? 2 : 0" "124")
-            (vec layout "&& getAlpha() == 1f && " "&& " "118") (vec layout "child.getAlpha() == 1f && " "" "119")
-            (vec layout "&& getMatrix().isIdentity() && " "&& " "120") (vec layout " && !hasTransientState()" "" "121")
-            (vec backend "rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, targetA != 1f);\n                        AlienLayoutViewGroup.refreshRoundedClips(v);"
-              "rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, targetA != 1f);" "122")
-            (vec "ViewGroup.java" "    for (View v : kids) if (v.hasTransientState()) return true;" "" "125")
-            (vec layout "node = ((View) node).getParent()"
-              "node = node == view ? view.getParent() : null" "126")
-            (vec layout "!isFocused() && " "" "116")
-            (vec layout "super.onFocusChanged(gain, direction, old);\n        refreshRoundedClip();"
-              "super.onFocusChanged(gain, direction, old);" "116")
-            (vec chrome "rec.transformAnimator.cancel();" "" "104")
-            (vec chrome feedback-start (cat feedback-start " va.addUpdateListener(a -> v.requestLayout());") "103")
-            (vec chrome feedback-start (cat feedback-start " va.addUpdateListener(a -> v.draw(null));") "103")
-            (vec layout "if (getClipToOutline() == elide) setClipToOutline(!elide);" "" "110")
-            (vec layout "getBackground() == null && " "" "111") (vec layout "getForeground() == null && " "" "112")
-            (vec layout "getZ() == 0f && child.getZ() == 0f" "true" "113") (vec layout "child.getMatrix().isIdentity() && " "" "115")
-            (vec layout "&& ((RoundRectOutlineProvider) child.getOutlineProvider()).radius >= parent.radius" "" "112"))
-          0)
-        -1)))
-
-  ;; Reject a failing baseline before trying either family of single-site production mutants.
-  (def check-style-mutants ((root str) (wd str) (java str) (javac str) (cls str) (so str) (target str)
-                            (link (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  ;; Build the 268-entry style mutation plan from the shipped SDK Java and native leaf sources.
+  (def- build-style-plan ((root str) (wd str) (java str) (javac str) (cls str) (so str)
+                          (target str) (link (list str))) -> StylePlan (!fs !fs-ro !exec)
     (let* ((sdk (sh/path-join root "ext/touch/android/sdk"))
            (leaf (read-file (sh/path-join sdk "am_sdk_leaf_s.aln")))
            (dir (sh/path-join sdk "java/com/alien/touch/sdk"))
@@ -285,10 +263,161 @@
                          (read-file (sh/path-join dir (at names 1)))
                          (read-file (sh/path-join dir (at names 2))) leaf))
            (compile (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "--target"
-                          target "-O2")))
-      (if (jvm-probe-run java cls so "style" "0")
-        (let* ((specs (append (deco/decoration-specs)
-                        (append (motion-specs) (append (frame-specs) (append (pool-specs) (append (walk-specs) (style-specs)))))))
-               (plan (style-plan wd cls so (vec java javac) sources compile link specs 0 (vec nil nil nil))))
-          (if (null plan) -1 (run-style-plan plan)))
-        -1))))
+                          target "-O2"))
+           (specs (append (deco/decoration-specs)
+                    (append (motion-specs) (append (frame-specs) (append (pool-specs) (append (walk-specs) (style-specs))))))))
+      (style-plan wd cls so (vec java javac) sources compile link specs 0 nil nil nil)))
+
+  ;; Manifest of 24 exact-exit draw negative controls covering animator, focus, transient and clip gates.
+  (def- draw-specs () -> (list (vec str))
+    (let ((chrome "AndroidViewChromeStyle.java")
+          (layout "AlienLayoutViewGroup.java")
+          (modal "AndroidViewModalPresenter.java")
+          (backend "AndroidViewBackend.java")
+          (feedback-start "va.setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f));"))
+      (list
+        (vec chrome "        if (!animatorsEnabled(rec.view)) return;" "" "101")
+        (vec "AndroidViewBackend.java" "rec.view != v || !v.isAttachedToWindow()" "rec.view != v" "105")
+        (vec chrome "if (!animatorsEnabled(rec.view)) return;"
+          "if (!rec.view.isAttachedToWindow() || !animatorsEnabled(rec.view)) return;" "106")
+        (vec modal "&& animatorsEnabled(rootContainer)\n                        && TextMeasureCache.xformOp"
+          "&& ValueAnimator.areAnimatorsEnabled()\n                        && TextMeasureCache.xformOp" "109")
+        (vec modal "&& animatorsEnabled(rootContainer)) {\n                    sheetScroll.setTranslationY"
+          "&& sheetScroll.isAttachedToWindow() && animatorsEnabled(rootContainer)) {\n                    sheetScroll.setTranslationY"
+          "107")
+        (vec backend "AndroidViewChromeStyle.animatorsEnabled(v) ? 2 : 0"
+          "android.animation.ValueAnimator.areAnimatorsEnabled() ? 2 : 0" "124")
+        (vec layout "&& getAlpha() == 1f && " "&& " "118") (vec layout "child.getAlpha() == 1f && " "" "119")
+        (vec layout "&& getMatrix().isIdentity() && " "&& " "120") (vec layout " && !hasTransientState()" "" "121")
+        (vec backend "rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, targetA != 1f);\n                        AlienLayoutViewGroup.refreshRoundedClips(v);"
+          "rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, targetA != 1f);" "122")
+        (vec "ViewGroup.java" "    for (View v : kids) if (v.hasTransientState()) return true;" "" "125")
+        (vec layout "node = ((View) node).getParent()"
+          "node = node == view ? view.getParent() : null" "126")
+        (vec layout "!isFocused() && " "" "116")
+        (vec layout "super.onFocusChanged(gain, direction, old);\n        refreshRoundedClip();"
+          "super.onFocusChanged(gain, direction, old);" "116")
+        (vec chrome "rec.transformAnimator.cancel();" "" "104")
+        (vec chrome feedback-start (cat feedback-start " va.addUpdateListener(a -> v.requestLayout());") "103")
+        (vec chrome feedback-start (cat feedback-start " va.addUpdateListener(a -> v.draw(null));") "103")
+        (vec layout "if (getClipToOutline() == elide) setClipToOutline(!elide);" "" "110")
+        (vec layout "getBackground() == null && " "" "111") (vec layout "getForeground() == null && " "" "112")
+        (vec layout "getZ() == 0f && child.getZ() == 0f" "true" "113") (vec layout "child.getMatrix().isIdentity() && " "" "115")
+        (vec layout "&& ((RoundRectOutlineProvider) child.getOutlineProvider()).radius >= parent.radius" "" "112"))))
+
+  ;; Stage isolated source files and compile/probe specs for all 24 draw negative controls.
+  (def- stage-draw-plan ((java str) (javac str) (wd str) (cls str) (so str) (dir str)
+                         (specs (list (vec str))) (n i64) (cs (list TaggedJob)) (ps (list TaggedJob)))
+    -> DrawPlan (!fs !fs-ro !exec)
+    (if (null specs) (vec nil (reverse cs) (reverse ps))
+      (let* ((m (car specs)) (name (at m 0)) (needle (at m 1))
+             (src-dir (if (equal name "ViewGroup.java") (sh/path-join wd "stubs/android/view") dir))
+             (src (read-file (sh/path-join src-dir name)))
+             (out (sh/path-join wd (cat "draw-" (str n))))
+             (file (sh/path-join out name)))
+        (if (not (= (len (s/split-str src needle)) 2))
+          (vec (cons n needle) (reverse cs) (reverse ps))
+          (progn
+            (sh/mkdir-p out)
+            (write-file file (s/replace-all src needle (at m 2)))
+            (stage-draw-plan java javac wd cls so dir (cdr specs) (+ n 1)
+              (cons (cons m (vec (cat "dc:" (str n)) (host-argv javac cls out file) nil nil 90)) cs)
+              (cons (cons m (vec (cat "dp:" (str n)) (probe-argv java (cat out ":" cls) so "draw") nil nil 30)) ps)))))))
+
+  ;; Verify draw negative controls in manifest order, stopping at the first compile, drift or probe failure.
+  (def- verify-draw-jobs ((cs (list TaggedJob)) (ps (list TaggedJob)) (drift (? (pair i64 str)))
+                          (cm (map str ParResult)) (pm (map str ParResult)) (n i64)) -> i64 !io
+    (cond
+      ((and (not (null drift)) (= n (car drift)))
+       (print-err (cat "[FAIL] Android draw negative control: " (cdr drift))) -1)
+      ((null cs)
+       (if (= n 24)
+         (progn (print "[OK] Android draw: 24 exact-exit negative controls") 0)
+         (progn (print-err (cat "[FAIL] Android draw mutation manifest: " (str n) " controls")) -1)))
+      (t
+       (let* ((m (car (car cs))) (needle (at m 1))
+              (cr (get cm (at (cdr (car cs)) 0))))
+         (if (not (= (at cr 1) 0))
+           (progn (print-err (cat "[FAIL] SDK host build: " (at cr 2) (at cr 3)))
+                  (print-err (cat "[FAIL] Android draw negative control: " needle))
+                  -1)
+           (let ((pr (get pm (at (cdr (car ps)) 0))))
+             (if (probe-matches "draw" (at m 3) (at pr 1) (at pr 2) (at pr 3))
+               (verify-draw-jobs (cdr cs) (cdr ps) drift cm pm (+ n 1))
+               (progn (print-err (cat "[FAIL] Android draw negative control: " needle)) -1))))))))
+
+  ;; Stage draw, style, and JNI state mutants so their compiles overlap with the baseline JVM suite.
+  (def stage-replay ((root str) (wd str) (jni-dir str) (java str) (javac str) (cls str) (so str)
+                     (target str) (link (list str))) -> ReplayBundle (!fs !fs-ro !exec)
+    (let* ((dir (sh/path-join root "ext/touch/android/sdk/java/com/alien/touch/sdk"))
+           (dplan (stage-draw-plan java javac wd cls so dir (draw-specs) 0 nil nil))
+           (splan (build-style-plan root wd java javac cls so target link))
+           (jplan (jni/stage-state-mutant root wd jni-dir java cls link))
+           (dbase (vec "draw-base" (probe-argv java cls so "draw") nil nil 30))
+           (sbase (vec "style-base" (probe-argv java cls so "style") nil nil 30))
+           (p2 (cons dbase (cons sbase
+                 (append (untag-jobs (at dplan 1))
+                         (append (untag-jobs (at splan 1)) (at jplan 1)))))))
+      (vec p2 dplan splan jplan)))
+
+  ;; Link compiled native mutants, run all mutant JVM probes in parallel, and verify in strict suite order.
+  (def finish-replay ((rb ReplayBundle) (cm (map str ParResult))) -> i64 (!io !fs-ro !exec !actors !try)
+    (let* ((w (jni/workers))
+           (dplan (at rb 1)) (splan (at rb 2)) (jplan (at rb 3))
+           (db (get cm "draw-base"))
+           (sb (get cm "style-base"))
+           (draw-base-ok (probe-ok-p "draw" "0" (at db 1) (at db 2) (at db 3)))
+           (style-base-ok (probe-ok-p "style" "0" (at sb 1) (at sb 2) (at sb 3)))
+           (style-c-ok (and style-base-ok (null (at splan 0)) (= (len (at splan 1)) 268)
+                            (= (len (at splan 2)) 109) (= (len (at splan 3)) 268)
+                            (all-tagged-ok (at splan 1) cm)))
+           (state-c-ok (and (null (at jplan 0))
+                            (= (at (get cm "state:clean-c") 1) 0)
+                            (= (at (get cm "state:mut-c") 1) 0)))
+           (link-jobs (append (if style-c-ok (untag-jobs (at splan 2)) nil)
+                              (if state-c-ok (at jplan 2) nil)))
+           (lm (index-par (if (null link-jobs) nil (sh/run-parallel w link-jobs)) (map)))
+           (style-ready (and style-c-ok (all-tagged-ok (at splan 2) lm)))
+           (state-ready (and state-c-ok
+                             (= (at (get lm "state:clean-l") 1) 0)
+                             (= (at (get lm "state:mut-l") 1) 0)))
+           (probe-jobs (append (if draw-base-ok (ready-draw-probes (at dplan 1) (at dplan 2) cm) nil)
+                               (append (if style-ready (untag-jobs (at splan 3)) nil)
+                                       (if state-ready (at jplan 3) nil))))
+           (pm (index-par (if (null probe-jobs) nil (sh/run-parallel w probe-jobs)) (map))))
+      (let-ok! ((_ (if (probe-matches "draw" "0" (at db 1) (at db 2) (at db 3))
+                     (verify-draw-jobs (at dplan 1) (at dplan 2) (at dplan 0) cm pm 0)
+                     -1))
+                (_ (if (probe-matches "style" "0" (at sb 1) (at sb 2) (at sb 3))
+                     (verify-style-plan splan cm lm pm)
+                     -1))
+                (_ (jni/verify-state-mutant jplan cm lm pm)))
+        0)))
+
+  ;; Require distinct failures for the feedback and clip invariants, including framebuffer work in a pulse.
+  (def check-draw-mutants ((root str) (wd str) (java str) (javac str) (cls str) (so str))
+    -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (if (not (jvm-probe-run java cls so "draw" "0")) -1
+      (let* ((w (jni/workers))
+             (dir (sh/path-join root "ext/touch/android/sdk/java/com/alien/touch/sdk"))
+             (dplan (stage-draw-plan java javac wd cls so dir (draw-specs) 0 nil nil))
+             (cm (index-par (sh/run-parallel w (untag-jobs (at dplan 1))) (map)))
+             (pjobs (ready-draw-probes (at dplan 1) (at dplan 2) cm))
+             (pm (index-par (if (null pjobs) nil (sh/run-parallel w pjobs)) (map))))
+        (verify-draw-jobs (at dplan 1) (at dplan 2) (at dplan 0) cm pm 0))))
+
+  ;; Reject a failing baseline before trying either family of single-site production mutants.
+  (def check-style-mutants ((root str) (wd str) (java str) (javac str) (cls str) (so str) (target str)
+                            (link (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (if (not (jvm-probe-run java cls so "style" "0")) -1
+      (let* ((w (jni/workers))
+             (splan (build-style-plan root wd java javac cls so target link)))
+        (if (or (not (null (at splan 0)))
+                (not (and (= (len (at splan 1)) 268) (= (len (at splan 2)) 109) (= (len (at splan 3)) 268))))
+          (verify-style-plan splan (map) (map) (map))
+          (let* ((cm (index-par (sh/run-parallel w (untag-jobs (at splan 1))) (map)))
+                 (c-ok (all-tagged-ok (at splan 1) cm))
+                 (lm (if c-ok (index-par (sh/run-parallel w (untag-jobs (at splan 2))) (map)) (map)))
+                 (l-ok (and c-ok (all-tagged-ok (at splan 2) lm)))
+                 (pm (if l-ok (index-par (sh/run-parallel w (untag-jobs (at splan 3))) (map)) (map))))
+            (verify-style-plan splan cm lm pm)))))))
