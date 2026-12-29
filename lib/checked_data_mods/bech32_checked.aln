@@ -1,0 +1,541 @@
+;;; Pure, zero-GC BIP-173 Bech32 and BIP-350 Bech32m text validator, SegWit address checker, decoder and canonical
+;;; encoder (`--caps none --strict-types --fail-on-opt-fallback`, no imports, one self-tail loop per pass).
+;;;
+;;; Text is `hrp 1 data`, split at the LAST `1`: an HRP of 1..83 bytes in 33..126, then data characters from
+;;; `qpzry9x8gf2tvdw0s3jn54khce6mua7l`, of which the last 6 are the checksum. Letters are all lowercase or all
+;;; uppercase, HRP included. The payload is the data without the checksum, 5 bits per character. Flags:
+;;;   1 ALLOW-BECH32    accept checksum constant 1
+;;;   2 ALLOW-BECH32M   accept checksum constant 0x2bc830a3; with neither bit 1 nor bit 2 the flags are -1
+;;;   4 ALLOW-LONG      the length limit is `max-len`; without this flag it is the smaller of `max-len` and 90
+;;;   8 LOWERCASE-ONLY  refuse uppercase letters
+;;;  16 REQUIRE-SEGWIT  the payload is a witness version 0..16 and a program of 2..40 bytes (20 or 32 for version 0);
+;;;                     version 0 needs Bech32 and versions 1..16 need Bech32m
+;;; Any other bit is -1, and so is a `max-len` under 8, since no text is that short. The HRP is not compared with any
+;;; network name: slots 0 and 1 locate it for the caller, who must check for `bc` or `tb` itself.
+;;;
+;;; Error codes (`bech32-valid?` iff 0). The checks run in this order, each one from left to right, and the first
+;;; failure wins: lengths (-2, -3), bytes (-4..-9, -12), checksum (-10, -11), SegWit rules (-13..-16).
+;;;   code                                                                       absolute offset in slot 9
+;;;   -1 bad bounds, flags or `max-len`, negative `wp` or size, short meta       -1
+;;;   -2 longer than the limit, reported without reading any byte                first byte over the limit
+;;;   -3 shorter than 8                                                          `end`
+;;;   -4 no `1`                                                                  `end`
+;;;   -5 HRP empty or over 83 bytes                                              the `1`, or HRP byte 84
+;;;   -6 HRP byte outside 33..126                                                that byte
+;;;   -7 fewer than 6 data characters                                            `end`
+;;;   -8 data character not in the alphabet, or a symbol over 31 to encode       that character
+;;;   -9 both letter cases                                                       first letter of the second case
+;;;  -10 checksum matches neither variant                                        first checksum character
+;;;  -11 checksum variant not allowed by the flags                               first checksum character
+;;;  -12 uppercase letter under LOWERCASE-ONLY                                   that letter
+;;;  -13 witness version missing or over 16                                      first data character
+;;;  -14 checksum variant wrong for the witness version                          first data character
+;;;  -15 5 or more padding bits, or a nonzero one                                last payload character
+;;;  -16 witness program length not allowed                                      first checksum character
+;;;  -17 destination too small, from the `-check` functions only
+;;;
+;;; Meta (10 slots, one reusable `!i64-vec`): [0] HRP start, [1] HRP end (the `1`), [2] data start, [3] payload
+;;; characters, [4] variant 1 BECH32 or 2 BECH32M, [5] 1 if the letters are uppercase, [6] witness version, or -1
+;;; without REQUIRE-SEGWIT, [7] bytes held (the witness program with REQUIRE-SEGWIT, else the whole payload, or -1 if
+;;; its padding is not strict), [8] error code or 0, [9] error offset or -1. Every call rewrites all ten; on error
+;;; slots 0..7 are -1. A buffer under 10 slots is left as it is, and `bech32-meta-rc` reports -1 for it.
+;;;
+;;; `-into` functions leave `out` untouched on any error. Call the matching `-check` first to learn the code or the
+;;; number of bytes that will be written. The encoders take the same flags and write lowercase text that the
+;;; validator accepts under them.
+;;;
+;;; Only `bech32-meta-new` allocates. Every other call allocates 0 bytes at `-O1`, `-O2` and `-Os`, provided that a
+;;; buffer passed to an `-into` function was made in the same `with-arena` body, or that no arena is open. Do not write
+;;; `(with-arena (bech32-decode-bytes-into out ...))` for an `out` made outside: the first write in the arena copies the
+;;; whole buffer, and the result is copied out again on exit, so a call costs memory and time in proportion to the
+;;; buffer, not the text. Call the `-into` function without an arena, or make the buffers and use the result inside one.
+;;; Running time depends on the data, so do not use this module for secret keys; `lib/bech32.aln` is for those.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module bech32_checked
+  (export FLAG-ALLOW-BECH32 FLAG-ALLOW-BECH32M FLAG-ALLOW-LONG FLAG-LOWERCASE-ONLY FLAG-REQUIRE-SEGWIT
+          VARIANT-BECH32 VARIANT-BECH32M CASE-LOWER CASE-UPPER BECH32-MAX-LEN
+          bech32-meta-new bech32-meta-rc bech32-err-msg bech32-validate-into bech32-validate bech32-valid?
+          bech32-decode-5bit-check bech32-decode-5bit-into
+          bech32-decode-bytes-size bech32-decode-bytes-check bech32-decode-bytes-into
+          bech32-5bit-count bech32-encoded-size bech32-encode-5bit-check bech32-encode-5bit-into
+          bech32-encode-bytes-check bech32-encode-bytes-into bech32-encode-segwit-check bech32-encode-segwit-into)
+
+  ;; ============================================================================
+  ;; 1. Flags and constants
+  ;; ============================================================================
+
+  ;; Accept BIP-173 checksums; the encoders write one.
+  (def FLAG-ALLOW-BECH32 () -> i64 1)
+  ;; Accept BIP-350 checksums; the encoders write one.
+  (def FLAG-ALLOW-BECH32M () -> i64 2)
+  ;; Let `max-len` go over 90.
+  (def FLAG-ALLOW-LONG () -> i64 4)
+  ;; Refuse uppercase letters. The encoders always write lowercase, so it changes nothing there.
+  (def FLAG-LOWERCASE-ONLY () -> i64 8)
+  ;; Apply the SegWit address rules; validator, decoders and `bech32-encode-segwit-*` only.
+  (def FLAG-REQUIRE-SEGWIT () -> i64 16)
+  ;; Slot 4 for a BIP-173 checksum.
+  (def VARIANT-BECH32 () -> i64 1)
+  ;; Slot 4 for a BIP-350 checksum.
+  (def VARIANT-BECH32M () -> i64 2)
+  ;; Slot 5 for text without uppercase letters.
+  (def CASE-LOWER () -> i64 0)
+  ;; Slot 5 for uppercase text.
+  (def CASE-UPPER () -> i64 1)
+  ;; Longest text that BIP-173 and BIP-350 allow.
+  (def BECH32-MAX-LEN () -> i64 90)
+
+  ;; True iff `x` has the single bit `bit` set.
+  (def- bit? ((x i64) (bit i64)) -> bool
+    (not (= (fxand x bit) 0)))
+
+  ;; True iff `flags` holds only known bits and allows a variant, and `max-len` leaves room for some text.
+  (def- limits-ok? ((flags i64) (max-len i64)) -> bool
+    (and (fx>= flags 0) (fx<= flags 31) (bit? flags 3) (fx>= max-len 8)))
+
+  ;; Length limit in force.
+  (def- length-cap ((flags i64) (max-len i64)) -> i64
+    (if (or (bit? flags 4) (fx< max-len 90)) max-len 90))
+
+  ;; Checksum constant of a variant.
+  (def- residue ((variant i64)) -> i64
+    (if (= variant 1) 1 734539939))
+
+  ;; ============================================================================
+  ;; 2. Bounds, byte access and the metadata buffer
+  ;; ============================================================================
+
+  ;; True iff `[start .. end)` is a valid subrange of a buffer of length `n`.
+  (def- check-bounds ((n i64) (start i64) (end i64)) -> bool
+    (and (fx>= start 0) (fx<= start end) (fx<= end n)))
+
+  ;; True iff neither `out-len` nor `wp` is negative. The `-check` functions test this before they read any input.
+  (def- dest-ok? ((out-len i64) (wp i64)) -> bool
+    (and (fx>= out-len 0) (fx>= wp 0)))
+
+  ;; `size` if that many bytes fit at `wp` in a buffer of `out-len`, a negative `size` as it is, else -17. The
+  ;; subtraction cannot overflow, since the caller has checked `dest-ok?`.
+  (def- check-room ((out-len i64) (wp i64) (size i64)) -> i64
+    (if (or (fx< size 0) (fx<= size (fx- out-len wp))) size -17))
+
+  ;; Byte `i`, or 0 when out of bounds. `alien-lean --typed` needs the plain `<` and `>=` here and in `put-u8`.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Store byte `b` at `i`; out-of-range arguments change nothing.
+  (def- put-u8 ((out !u8-vec) (i i64) (b i64)) -> !u8-vec
+    (if (and (>= i 0) (< i (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out i b) out))
+
+  ;; Store `v` in slot `i`; an out-of-range slot changes nothing.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Fresh 10-slot metadata buffer, all -1 (reads as an error until it is filled).
+  (def bech32-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Result code held in `meta`: 0 or a negative error (-1 for a short buffer or an impossible code). A foreign slot
+  ;; can hold a full 64-bit word, and binding one allocates 32 bytes, so the raw slot is range checked as a `u64` first.
+  (def bech32-meta-rc ((meta &i64-vec)) -> i64
+    (cond
+      ((fx< (i64-vec-len meta) 10) -1)
+      ((u64<= (u64- 0 (i64-vec-ref meta 8)) 16) (i64-vec-ref meta 8))
+      (t -1)))
+
+  ;; Record error `rc` at offset `off` and set slots 0..7 to -1.
+  (def- meta-fail ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (let* (((m1 !i64-vec) (put-i64 (put-i64 (put-i64 (put-i64 meta 0 -1) 1 -1) 2 -1) 3 -1))
+           ((m2 !i64-vec) (put-i64 (put-i64 (put-i64 (put-i64 m1 4 -1) 5 -1) 6 -1) 7 -1)))
+      (put-i64 (put-i64 m2 8 rc) 9 off)))
+
+  ;; ============================================================================
+  ;; 3. Characters and the BCH checksum
+  ;; ============================================================================
+
+  ;; Value 0..31 of a data character in either case, or -1. Setting bit 5 folds letters and keeps digits, and no
+  ;; other byte from 48 up lands on either. Each word holds up to ten characters in a row, from `0`, `a`, `k` and `u`.
+  (def- char-val ((b i64)) -> i64
+    (let ((c (fxor b 32)))
+      (cond ((fx< b 48) -1)
+            ((fx< c 58) (unpack 110476408660733968 48 c))
+            ((fx< c 97) -1)
+            ((fx< c 107) (unpack 342379754449113118 97 c))
+            ((fx< c 117) (unpack 220975519776229399 107 c))
+            ((fx< c 123) (unpack 3307008861 117 c))
+            (t -1))))
+
+  ;; Value of character `c` from the packed word `w`, whose first character is `lo`: 6 bits each from the low end,
+  ;; which hold the value plus 1, or 0 for a character that is not in the alphabet.
+  (def- unpack ((w i64) (lo i64) (c i64)) -> i64
+    (fx- (fxand (fxshr w (fx* (fx- c lo) 6)) 63) 1))
+
+  ;; Character for the value `v` in 0..31, in the order `qpzry9x8 gf2tvdw0 s3jn54kh ce6mua7l`. Only the encoders use
+  ;; it. A direct case beats packed words when the payload repeats, and loses to them on random bytes.
+  (def- val-char ((v i64)) -> i64
+    (case v
+      (0 113) (1 112) (2 122) (3 114) (4 121) (5 57) (6 120) (7 56)
+      (8 103) (9 102) (10 50) (11 116) (12 118) (13 100) (14 119) (15 48)
+      (16 115) (17 51) (18 106) (19 110) (20 53) (21 52) (22 107) (23 104)
+      (24 99) (25 101) (26 54) (27 109) (28 117) (29 97) (30 55)
+      (else 108)))
+
+  ;; ASCII lowercase of `b`.
+  (def- fold-case ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; `gen` if bit `i` of `top` is set, else 0.
+  (def- pick ((top i64) (i i64) (gen i64)) -> i64
+    (fxand (fx- 0 (fxand (fxshr top i) 1)) gen))
+
+  ;; Feed one 5-bit value to the 30-bit BIP-173 checksum state.
+  (def- poly-step ((chk i64) (v i64)) -> i64
+    (let ((top (fxshr chk 25)))
+      (fxxor (fxxor (fxxor (fxshl (fxand chk 33554431) 5) v) (fxxor (pick top 0 996825010) (pick top 1 642813549)))
+             (fxxor (fxxor (pick top 2 513874426) (pick top 3 1027748829)) (pick top 4 705979059)))))
+
+  ;; Feed `src[p..end)`: as HRP high bits (`mode` 0), HRP low bits (1) or data characters (2).
+  (def- poly-loop ((src &u8-vec) (p i64) (end i64) (mode i64) (chk i64)) -> i64
+    (decreases (- end p))
+    (if (fx>= p end) chk
+      (let ((b (get-u8 src p)))
+        (poly-loop src (fx+ p 1) end mode
+          (poly-step chk (case mode (0 (fxshr (fold-case b) 5)) (1 (fxand b 31)) (else (char-val b))))))))
+
+  ;; Checksum state after the expanded HRP `src[start..end)`.
+  (def- poly-hrp ((src &u8-vec) (start i64) (end i64)) -> i64
+    (poly-loop src start end 1 (poly-step (poly-loop src start end 0 1) 0)))
+
+  ;; ============================================================================
+  ;; 4. Scanner. A valid text gives `sep * 4`, plus 2 for Bech32m and 1 for uppercase, where `sep` is the index of
+  ;;    the separator. An invalid one gives `-(offset * 32 + n)` for error code `-n`.
+  ;; ============================================================================
+
+  ;; Pack error `-n` at `off` (buffer lengths keep this far below 2^60).
+  (def- fault ((off i64) (n i64)) -> i64
+    (fx- 0 (fx+ (fx* off 32) n)))
+
+  ;; Error code of a scan result, or 0.
+  (def- scan-rc ((r i64)) -> i64
+    (if (fx< r 0) (fx- 0 (mod (fx- 0 r) 32)) 0))
+
+  ;; Index of the last `1` in `src[start..p]`, or -1.
+  (def- last-sep ((src &u8-vec) (p i64) (start i64)) -> i64
+    (decreases (+ (- p start) 1))
+    (cond ((fx< p start) -1)
+          ((= (get-u8 src p) 49) p)
+          (t (last-sep src (fx- p 1) start))))
+
+  ;; Error number for a byte `b` before the separator (`hrp` 1) or after it (0), at `n` bytes from the start of the
+  ;; text, or 0. Letter case is not looked at here.
+  (def- byte-fault ((b i64) (hrp i64) (n i64)) -> i64
+    (cond ((= hrp 0) (if (fx< (char-val b) 0) 8 0))
+          ((fx>= n 83) 5)
+          ((or (fx< b 33) (fx> b 126)) 6)
+          (t 0)))
+
+  ;; Scan `src[p..end)` with the separator at `sep`, or at -1 when there is none and all bytes count as HRP except
+  ;; for its length. `seen` is the letter case so far: 0 no letter, 1 lowercase, 2 uppercase. Returns the final
+  ;; `seen`, or a fault.
+  (def- scan-bytes ((src &u8-vec) (p i64) (start i64) (end i64) (sep i64) (flags i64) (seen i64)) -> i64
+    (decreases (- end p))
+    (cond
+      ((fx>= p end) seen)
+      ((= p sep) (scan-bytes src (fx+ p 1) start end sep flags seen))
+      (t
+       (let* ((b (get-u8 src p))
+              (kind (cond ((and (fx>= b 65) (fx<= b 90)) 2) ((and (fx>= b 97) (fx<= b 122)) 1) (t 0)))
+              (bad (byte-fault b (if (or (fx< sep 0) (fx< p sep)) 1 0) (if (fx< sep 0) 0 (fx- p start)))))
+         (cond
+           ((fx> bad 0) (fault p bad))
+           ((and (= kind 2) (bit? flags 8)) (fault p 12))
+           ;; The other case is 3 less this one. A general `+` here would link the integer runtime.
+           ((= kind (fx- 3 seen)) (fault p 9))
+           (t (scan-bytes src (fx+ p 1) start end sep flags (if (= seen 0) kind seen))))))))
+
+  ;; Bytes held in the data characters `src[p..q)`, `p <= q`, or -15 if the leftover bits are not strict padding.
+  (def- payload-bytes ((src &u8-vec) (p i64) (q i64)) -> i64
+    (let* ((n (fx* (fx- q p) 5)) (extra (mod n 8)))
+      (cond ((fx> extra 4) -15)
+            ;; There are leftover bits only if there is a last character, and it holds all of them.
+            ((bit? (char-val (get-u8 src (fx- q 1))) (fx- (fxshl 1 extra) 1)) -15)
+            (t (/ n 8)))))
+
+  ;; SegWit rules for the payload `src[d..q)` of a text with checksum `variant`: `ok` or a fault.
+  (def- check-segwit ((src &u8-vec) (d i64) (q i64) (variant i64) (ok i64)) -> i64
+    (let ((ver (if (fx< d q) (char-val (get-u8 src d)) 31)))
+      (cond
+        ((fx> ver 16) (fault d 13))
+        ((not (= variant (segwit-variant ver))) (fault d 14))
+        (t
+         (let ((n (payload-bytes src (fx+ d 1) q)))
+           (cond ((fx< n 0) (fault (fx- q 1) 15))
+                 ((not (program-ok? ver n)) (fault q 16))
+                 (t ok)))))))
+
+  ;; Checksum variant that BIP-350 requires for witness version `ver`.
+  (def- segwit-variant ((ver i64)) -> i64
+    (if (= ver 0) 1 2))
+
+  ;; True iff version `ver` may have a program of `n` bytes (BIP-141).
+  (def- program-ok? ((ver i64) (n i64)) -> bool
+    (if (= ver 0) (or (= n 20) (= n 32)) (and (fx>= n 2) (fx<= n 40))))
+
+  ;; Checksum and SegWit rules for text whose bytes are fine; `upper` is 0 or 1.
+  (def- check-sum ((src &u8-vec) (start i64) (end i64) (sep i64) (flags i64) (upper i64)) -> i64
+    (let* ((chk (poly-loop src (fx+ sep 1) end 2 (poly-hrp src start sep)))
+           (variant (cond ((= chk 1) 1) ((= chk 734539939) 2) (t 0)))
+           (ok (fx+ (fx+ (fx* sep 4) (fx* (fx- variant 1) 2)) upper)))
+      (cond
+        ((= variant 0) (fault (fx- end 6) 10))
+        ((not (bit? flags variant)) (fault (fx- end 6) 11))
+        ((bit? flags 16) (check-segwit src (fx+ sep 1) (fx- end 6) variant ok))
+        (t ok))))
+
+  ;; Checked entry to the scanner: its result, or -1 for bad arguments. No scan result is -1, since the smallest
+  ;; fault is 2.
+  (def- scan-text ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> i64
+    ;; The bounds come first: `end - start` can overflow, and allocate, for a span that is not in the buffer.
+    (if (not (and (limits-ok? flags max-len) (check-bounds (u8-vec-len src) start end))) -1
+      (let ((n (fx- end start)) (cap (length-cap flags max-len)))
+        (cond
+          ((fx> n cap) (fault (fx+ start cap) 2))
+          ((fx< n 8) (fault end 3))
+          (t
+           (let* ((sep (last-sep src (fx- end 1) start))
+                  (seen (if (= sep start) (fault start 5) (scan-bytes src start start end sep flags 0))))
+             (cond
+               ((fx< seen 0) seen)
+               ((fx< sep 0) (fault end 4))
+               ((fx< (fx- end sep) 7) (fault end 7))
+               (t (check-sum src start end sep flags (/ seen 2))))))))))
+
+  ;; ============================================================================
+  ;; 5. Validators
+  ;; ============================================================================
+
+  ;; Bytes held in the payload of a valid text with scan result `r`, or -15; see slot 7.
+  (def- held-bytes ((src &u8-vec) (end i64) (flags i64) (r i64)) -> i64
+    (payload-bytes src (fx+ (/ r 4) (if (bit? flags 16) 2 1)) (fx- end 6)))
+
+  ;; Fill all ten slots from the scan result `r` of a valid text.
+  (def- meta-ok ((meta !i64-vec) (src &u8-vec) (start i64) (end i64) (flags i64) (r i64)) -> !i64-vec
+    (let* ((sep (/ r 4)) (d (fx+ sep 1)) (n (held-bytes src end flags r))
+           ((m1 !i64-vec) (put-i64 (put-i64 (put-i64 (put-i64 meta 0 start) 1 sep) 2 d) 3 (fx- (fx- end 6) d)))
+           ((m2 !i64-vec) (put-i64 (put-i64 m1 4 (if (bit? r 2) 2 1)) 5 (mod r 2)))
+           ((m3 !i64-vec) (put-i64 m2 6 (if (bit? flags 16) (char-val (get-u8 src d)) -1))))
+      (put-i64 (put-i64 (put-i64 m3 7 (if (fx< n 0) -1 n)) 8 0) 9 -1)))
+
+  ;; Validate `src[start..end)` and fill the ten slots of `meta`. Allocates nothing.
+  (def bech32-validate-into ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 10) meta
+      (let ((r (scan-text src start end flags max-len)))
+        (cond
+          ((fx>= r 0) (meta-ok meta src start end flags r))
+          ((= r -1) (meta-fail meta -1 -1))
+          (t (meta-fail meta (scan-rc r) (/ (fx- 0 r) 32)))))))
+
+  ;; Result code only: 0 or -1..-16. Allocates nothing.
+  (def bech32-validate ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> i64
+    (scan-rc (scan-text src start end flags max-len)))
+
+  ;; True iff `src[start..end)` is Bech32 or Bech32m text accepted under `flags` and `max-len`.
+  (def bech32-valid? ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> bool
+    (fx>= (scan-text src start end flags max-len) 0))
+
+  ;; ============================================================================
+  ;; 6. Decoders
+  ;; ============================================================================
+
+  ;; Bytes that `bech32-decode-5bit-into` will write at `wp` in a buffer of `out-len`, one per payload character, or
+  ;; why it will not: -1 for a bad argument, then the text error, then -17.
+  (def bech32-decode-5bit-check ((out-len i64) (wp i64) (src &u8-vec) (start i64) (end i64)
+                                 (flags i64) (max-len i64)) -> i64
+    (if (not (dest-ok? out-len wp)) -1
+      (let ((r (scan-text src start end flags max-len)))
+        (check-room out-len wp (if (fx< r 0) (scan-rc r) (fx- (fx- end 7) (/ r 4)))))))
+
+  ;; Write the values of the data characters `src[p..end)` to `out` at `wp`.
+  (def- values-loop ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (end i64)) -> !u8-vec
+    (decreases (- end p))
+    (if (fx>= p end) out
+      (values-loop (put-u8 out wp (char-val (get-u8 src p))) (fx+ wp 1) src (fx+ p 1) end)))
+
+  ;; Write the payload to `out[wp..)` as values 0..31, a witness version included, or leave `out` untouched on error.
+  (def bech32-decode-5bit-into ((out !u8-vec) (wp i64) (src &u8-vec) (start i64) (end i64)
+                                (flags i64) (max-len i64)) -> !u8-vec
+    (let ((n (bech32-decode-5bit-check (u8-vec-len out) wp src start end flags max-len)))
+      (if (fx< n 0) out (values-loop out wp src (fx- (fx- end 6) n) (fx- end 6)))))
+
+  ;; Bytes held in the payload, without the witness version under REQUIRE-SEGWIT, or the text error. Padding that is
+  ;; not strict is -15 with or without REQUIRE-SEGWIT.
+  (def bech32-decode-bytes-size ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> i64
+    (let ((r (scan-text src start end flags max-len)))
+      (if (fx< r 0) (scan-rc r) (held-bytes src end flags r))))
+
+  ;; Bytes that `bech32-decode-bytes-into` will write at `wp` in a buffer of `out-len`, or why it will not: -1 for a
+  ;; bad argument, then the text error, then -17.
+  (def bech32-decode-bytes-check ((out-len i64) (wp i64) (src &u8-vec) (start i64) (end i64)
+                                  (flags i64) (max-len i64)) -> i64
+    (if (not (dest-ok? out-len wp)) -1
+      (check-room out-len wp (bech32-decode-bytes-size src start end flags max-len))))
+
+  ;; Pack the data characters `src[p..end)` into bytes at `wp`. The low `bits` (0..7) bits of `acc` are pending.
+  (def- pack-loop ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (end i64) (acc i64) (bits i64)) -> !u8-vec
+    (decreases (- end p))
+    (if (fx>= p end) out
+      (let ((a (fxor (fxshl (fxand acc 127) 5) (char-val (get-u8 src p)))))
+        (if (fx< bits 3)
+          (pack-loop out wp src (fx+ p 1) end a (fx+ bits 5))
+          (pack-loop (put-u8 out wp (fxand (fxshr a (fx- bits 3)) 255)) (fx+ wp 1) src (fx+ p 1) end a (fx- bits 3))))))
+
+  ;; Write the bytes counted by `bech32-decode-bytes-size` to `out[wp..)`, or leave `out` untouched on error.
+  (def bech32-decode-bytes-into ((out !u8-vec) (wp i64) (src &u8-vec) (start i64) (end i64)
+                                 (flags i64) (max-len i64)) -> !u8-vec
+    (if (fx< (bech32-decode-bytes-check (u8-vec-len out) wp src start end flags max-len) 0) out
+      (let ((d (fx+ (last-sep src (fx- end 1) start) 1)))
+        (pack-loop out wp src (if (bit? flags 16) (fx+ d 1) d) (fx- end 6) 0 0))))
+
+  ;; ============================================================================
+  ;; 7. Canonical encoders
+  ;; ============================================================================
+
+  ;; 5-bit symbols that hold `n` bytes, or -1 if `n` is negative or `8n + 4` is over the i64 maximum 2^60 - 1.
+  (def bech32-5bit-count ((n i64)) -> i64
+    (if (or (fx< n 0) (fx> n 144115188075855871)) -1 (/ (fx+ (fx* n 8) 4) 5)))
+
+  ;; Exact text length for an HRP of `hrp-len` bytes and `n` payload symbols, or -1 for a bad argument, -2 over the
+  ;; length limit, -5 for a bad HRP length.
+  (def bech32-encoded-size ((hrp-len i64) (n i64) (flags i64) (max-len i64)) -> i64
+    (cond
+      ((or (fx< hrp-len 0) (fx< n 0) (not (limits-ok? flags max-len))) -1)
+      ((fx> n (fx- (fx- (length-cap flags max-len) 7) hrp-len)) -2)
+      ((or (= hrp-len 0) (fx> hrp-len 83)) -5)
+      (t (fx+ (fx+ hrp-len 7) n))))
+
+  ;; `bech32-encoded-size` for the HRP `hrp[hs..he)`, or the first error in its bytes. Uppercase is folded, not
+  ;; refused, but both cases at once are -9.
+  (def- hrp-size ((hrp &u8-vec) (hs i64) (he i64) (n i64) (flags i64) (max-len i64)) -> i64
+    (let ((size (bech32-encoded-size (fx- he hs) n flags max-len)))
+      (if (fx< size 0) size
+        (let ((seen (scan-bytes hrp hs hs he he 0 0)))
+          (if (fx< seen 0) (scan-rc seen) size)))))
+
+  ;; True iff both spans fit their buffers.
+  (def- spans-ok? ((hrp &u8-vec) (hs i64) (he i64) (src &u8-vec) (sp i64) (se i64)) -> bool
+    (and (check-bounds (u8-vec-len hrp) hs he) (check-bounds (u8-vec-len src) sp se)))
+
+  ;; True iff `flags` names exactly one variant and does not ask for the SegWit rules.
+  (def- one-variant? ((flags i64)) -> bool
+    (and (not (= (fxand flags 3) 3)) (not (bit? flags 16))))
+
+  ;; True iff every byte of `src[p..end)` is a 5-bit value.
+  (def- symbols-ok? ((src &u8-vec) (p i64) (end i64)) -> bool
+    (decreases (- end p))
+    (cond ((fx>= p end) t)
+          ((fx> (get-u8 src p) 31) nil)
+          (t (symbols-ok? src (fx+ p 1) end))))
+
+  ;; Write the HRP `hrp[p..he)` in lowercase to `out` at `wp`, then the separator.
+  (def- put-hrp ((out !u8-vec) (wp i64) (hrp &u8-vec) (p i64) (he i64)) -> !u8-vec
+    (decreases (- he p))
+    (if (fx>= p he) (put-u8 out wp 49)
+      (put-hrp (put-u8 out wp (fold-case (get-u8 hrp p))) (fx+ wp 1) hrp (fx+ p 1) he)))
+
+  ;; Feed `k` zero values, which makes room for the checksum.
+  (def- poly-pad ((chk i64) (k i64)) -> i64
+    (decreases k)
+    (if (fx<= k 0) chk (poly-pad (poly-step chk 0) (fx- k 1))))
+
+  ;; Write the checksum characters for the low `5k` bits of `sum` to `out` at `wp`.
+  (def- put-sum ((out !u8-vec) (wp i64) (sum i64) (k i64)) -> !u8-vec
+    (decreases k)
+    (if (fx<= k 0) out
+      (put-sum (put-u8 out wp (val-char (fxand (fxshr sum (fx* 5 (fx- k 1))) 31))) (fx+ wp 1) sum (fx- k 1))))
+
+  ;; Write the checksum that ends a text in state `chk` to `out` at `wp`.
+  (def- finish ((out !u8-vec) (wp i64) (chk i64) (variant i64)) -> !u8-vec
+    (put-sum out wp (fxxor (poly-pad chk 6) (residue variant)) 6))
+
+  ;; Write `src[p..end)`, `width` (5 or 8) bits per byte, as data characters at `wp`, zero-padded, then the checksum.
+  ;; The low `bits` bits of `acc` are pending.
+  (def- put-data ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (end i64) (width i64)
+                  (acc i64) (bits i64) (chk i64) (variant i64)) -> !u8-vec
+    (decreases (+ (* 20 (- end p)) (* 2 bits)))
+    (cond
+      ((fx>= bits 5)
+       (let ((v (fxand (fxshr acc (fx- bits 5)) 31)))
+         (put-data (put-u8 out wp (val-char v)) (fx+ wp 1) src p end width acc (fx- bits 5) (poly-step chk v) variant)))
+      ((fx< p end)
+       (put-data out wp src (fx+ p 1) end width (fxor (fxshl (fxand acc 15) width) (get-u8 src p)) (fx+ bits width)
+         chk variant))
+      ((fx> bits 0)
+       (let ((v (fxand (fxshl acc (fx- 5 bits)) 31)))
+         (finish (put-u8 out wp (val-char v)) (fx+ wp 1) (poly-step chk v) variant)))
+      (t (finish out wp chk variant))))
+
+  ;; Write a whole text whose arguments are already checked. `acc` and `bits` are as in `put-data`.
+  (def- put-text ((out !u8-vec) (wp i64) (hrp &u8-vec) (hs i64) (he i64) (src &u8-vec) (sp i64) (se i64) (width i64)
+                  (acc i64) (bits i64) (variant i64)) -> !u8-vec
+    (put-data (put-hrp out wp hrp hs he) (fx+ wp (fx+ (fx- he hs) 1)) src sp se width acc bits (poly-hrp hrp hs he)
+      variant))
+
+  ;; Bytes that `bech32-encode-5bit-into` will write at `wp` in a buffer of `out-len`, or why it will not: -1 for a
+  ;; bad argument, then -2, -5, -6 or -9 for the HRP, -8 for a symbol over 31, then -17.
+  (def bech32-encode-5bit-check ((out-len i64) (wp i64) (hrp &u8-vec) (hs i64) (he i64)
+                                 (src &u8-vec) (sp i64) (se i64) (flags i64) (max-len i64)) -> i64
+    (if (not (and (dest-ok? out-len wp) (one-variant? flags) (spans-ok? hrp hs he src sp se))) -1
+      (let ((size (hrp-size hrp hs he (fx- se sp) flags max-len)))
+        (check-room out-len wp (if (or (fx< size 0) (symbols-ok? src sp se)) size -8)))))
+
+  ;; Encode the HRP `hrp[hs..he)` and the symbols `src[sp..se)`, one 0..31 per byte, to `out[wp..)`, or leave `out`
+  ;; untouched on any error. `flags` names the one variant to write.
+  (def bech32-encode-5bit-into ((out !u8-vec) (wp i64) (hrp &u8-vec) (hs i64) (he i64)
+                                (src &u8-vec) (sp i64) (se i64) (flags i64) (max-len i64)) -> !u8-vec
+    (if (fx< (bech32-encode-5bit-check (u8-vec-len out) wp hrp hs he src sp se flags max-len) 0) out
+      (put-text out wp hrp hs he src sp se 5 0 0 (fxand flags 3))))
+
+  ;; Bytes that `bech32-encode-bytes-into` will write at `wp` in a buffer of `out-len`, or why it will not: -1 for a
+  ;; bad argument, then -2, -5, -6 or -9 for the HRP, then -17.
+  (def bech32-encode-bytes-check ((out-len i64) (wp i64) (hrp &u8-vec) (hs i64) (he i64)
+                                  (src &u8-vec) (sp i64) (se i64) (flags i64) (max-len i64)) -> i64
+    (if (not (and (dest-ok? out-len wp) (one-variant? flags) (spans-ok? hrp hs he src sp se))) -1
+      (check-room out-len wp (hrp-size hrp hs he (bech32-5bit-count (fx- se sp)) flags max-len))))
+
+  ;; Encode the HRP `hrp[hs..he)` and the bytes `src[sp..se)` to `out[wp..)`, or leave `out` untouched on any error.
+  ;; `flags` names the one variant to write.
+  (def bech32-encode-bytes-into ((out !u8-vec) (wp i64) (hrp &u8-vec) (hs i64) (he i64)
+                                 (src &u8-vec) (sp i64) (se i64) (flags i64) (max-len i64)) -> !u8-vec
+    (if (fx< (bech32-encode-bytes-check (u8-vec-len out) wp hrp hs he src sp se flags max-len) 0) out
+      (put-text out wp hrp hs he src sp se 8 0 0 (fxand flags 3))))
+
+  ;; Bytes that `bech32-encode-segwit-into` will write at `wp` in a buffer of `out-len`, or why it will not: -1 for a
+  ;; bad argument, then -2, -5, -6 or -9 for the HRP, -13 for the version, -11 if `flags` does not allow the variant
+  ;; that the version needs, -16 for the program length, then -17.
+  (def bech32-encode-segwit-check ((out-len i64) (wp i64) (hrp &u8-vec) (hs i64) (he i64) (ver i64)
+                                   (src &u8-vec) (sp i64) (se i64) (flags i64) (max-len i64)) -> i64
+    (if (not (and (dest-ok? out-len wp) (spans-ok? hrp hs he src sp se))) -1
+      (let ((size (hrp-size hrp hs he (fx+ (bech32-5bit-count (fx- se sp)) 1) flags max-len)))
+        (check-room out-len wp
+          (cond ((fx< size 0) size)
+                ((or (fx< ver 0) (fx> ver 16)) -13)
+                ((not (bit? flags (segwit-variant ver))) -11)
+                ((not (program-ok? ver (fx- se sp))) -16)
+                (t size))))))
+
+  ;; Encode the SegWit address with HRP `hrp[hs..he)`, witness version `ver` and program `src[sp..se)` to
+  ;; `out[wp..)`, or leave `out` untouched on any error. The version picks the variant.
+  (def bech32-encode-segwit-into ((out !u8-vec) (wp i64) (hrp &u8-vec) (hs i64) (he i64) (ver i64)
+                                  (src &u8-vec) (sp i64) (se i64) (flags i64) (max-len i64)) -> !u8-vec
+    (if (fx< (bech32-encode-segwit-check (u8-vec-len out) wp hrp hs he ver src sp se flags max-len) 0) out
+      (put-text out wp hrp hs he src sp se 8 ver 5 (segwit-variant ver))))
+
+  ;; Short description of a result code.
+  (def bech32-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok") (-1 "bad bounds, flags, size or metadata buffer") (-2 "text too long") (-3 "text too short")
+      (-4 "no separator") (-5 "bad HRP length") (-6 "bad HRP byte") (-7 "data part shorter than the checksum")
+      (-8 "not a data character or 5-bit value") (-9 "mixed letter case") (-10 "wrong checksum")
+      (-11 "checksum variant not allowed") (-12 "uppercase letter not allowed") (-13 "bad witness version")
+      (-14 "wrong checksum variant for the witness version") (-15 "bad padding bits")
+      (-16 "bad witness program length") (-17 "destination too small") (else "unknown bech32_checked error"))))

@@ -1,0 +1,96 @@
+;;; Cost of early refusals in lib/checked_data_mods/bech32_checked.aln. A text over the length limit, an HRP over 83
+;;; bytes, and a negative destination size or position are refused before any input byte is read.
+;;; - `main` times 100 rounds over 1 MiB inputs that are otherwise valid. One scan of them takes milliseconds, so a
+;;;   check that runs after a scan is far over the limit of 25 ms for all rounds, and one before it far under.
+;;; - `unread` makes the same calls once with short inputs. tests/run_pkg_test.aln traces it and requires that the
+;;;   module's byte reader is never called, which also covers a scan of a short HRP. `reads` shows that the trace
+;;;   counts reads.
+;;; Runs under `--caps io` for the clock; the pure suite is bech32_checked_test.aln.
+(import bech32_checked :as k)
+(import best_within :only (best-within))
+
+;; Rounds that share the limit.
+(def- ROUNDS () -> i64 100)
+;; Limit for all rounds together: 25 ms.
+(def- LIMIT-NS () -> i64 25000000)
+
+;; Destination for calls that must not write: 8 canary bytes.
+(def- canary () -> !u8-vec
+  (u8-vec-make 8 170))
+
+;; Bech32 text of `n` characters with HRP `a` and a payload of zeros, written by the module itself.
+(def- long-text ((n i64)) -> u8-vec
+  (k/bech32-encode-5bit-into (u8-vec-make n 170) 0 (u8-vec-make 1 97) 0 1 (u8-vec-make (fx- n 8) 0) 0 (fx- n 8) 5 n))
+
+;; 0 if `ok`, else 1.
+(def- miss ((ok bool)) -> i64
+  (if ok 0 1))
+
+;; Wrong results among the calls on a text `s` of `n` characters over the limit `cap` under `flags`.
+(def- over-text ((s u8-vec) (n i64) (flags i64) (cap i64)) -> i64
+  (miss (and (fx= (k/bech32-validate s 0 n flags cap) -2)
+             (not (k/bech32-valid? s 0 n flags cap))
+             (fx= (k/bech32-meta-rc (k/bech32-validate-into s 0 n flags cap (k/bech32-meta-new))) -2)
+             (fx= (k/bech32-decode-bytes-size s 0 n flags cap) -2)
+             (fx= (k/bech32-decode-5bit-check n 0 s 0 n flags cap) -2)
+             (fx= (k/bech32-decode-bytes-check n 0 s 0 n flags cap) -2)
+             (fx= (u8-vec-ref (k/bech32-decode-5bit-into (canary) 0 s 0 n flags cap) 0) 170)
+             (fx= (u8-vec-ref (k/bech32-decode-bytes-into (canary) 0 s 0 n flags cap) 0) 170))))
+
+;; Wrong results among the encoders, which must return `rc` for the HRP `h[0..hn)` and the payload `p[0..pn)`.
+(def- over-parts ((h u8-vec) (hn i64) (p u8-vec) (pn i64) (flags i64) (cap i64) (rc i64)) -> i64
+  (miss (and (fx= (k/bech32-encode-5bit-check 9 0 h 0 hn p 0 pn flags cap) rc)
+             (fx= (k/bech32-encode-bytes-check 9 0 h 0 hn p 0 pn flags cap) rc)
+             (fx= (k/bech32-encode-segwit-check 9 0 h 0 hn 1 p 0 pn (fx+ flags 1) cap) rc)
+             (fx= (u8-vec-ref (k/bech32-encode-5bit-into (canary) 0 h 0 hn p 0 pn flags cap) 0) 170)
+             (fx= (u8-vec-ref (k/bech32-encode-bytes-into (canary) 0 h 0 hn p 0 pn flags cap) 0) 170)
+             (fx= (u8-vec-ref (k/bech32-encode-segwit-into (canary) 0 h 0 hn 1 p 0 pn (fx+ flags 1) cap) 0) 170))))
+
+;; Wrong results among the checks for a destination of `size` bytes at `wp`, one of them negative. In `main` the text `s`
+;; of `n` characters is valid, and `h` and `p` encode to at most `n`, so a scan would find nothing else to refuse.
+(def- bad-dest ((s u8-vec) (h u8-vec) (p u8-vec) (n i64) (size i64) (wp i64)) -> i64
+  (let ((hn (if (fx< n 200) 1 83)))
+    (miss (and (fx= (k/bech32-decode-5bit-check size wp s 0 n 5 n) -1)
+               (fx= (k/bech32-decode-bytes-check size wp s 0 n 5 n) -1)
+               (fx= (k/bech32-encode-5bit-check size wp h 0 hn p 0 (fx- n 90) 5 n) -1)
+               (fx= (k/bech32-encode-bytes-check size wp h 0 hn p 0 (fx/ n 2) 5 n) -1)
+               (fx= (k/bech32-encode-segwit-check size wp h 0 hn 1 p 0 20 7 n) -1)
+               (fx= (k/bech32-encode-segwit-check size wp h 0 hn 1 p 0 (fx/ n 2) 7 n) -1)))))
+
+;; The same for the functions that write, at position -1.
+(def- bad-write ((s u8-vec) (h u8-vec) (p u8-vec) (n i64)) -> i64
+  (miss (and (fx= (u8-vec-ref (k/bech32-decode-5bit-into (canary) -1 s 0 n 5 n) 0) 170)
+             (fx= (u8-vec-ref (k/bech32-decode-bytes-into (canary) -1 s 0 n 5 n) 0) 170)
+             (fx= (u8-vec-ref (k/bech32-encode-5bit-into (canary) -1 h 0 1 p 0 (fx- n 90) 5 n) 0) 170)
+             (fx= (u8-vec-ref (k/bech32-encode-bytes-into (canary) -1 h 0 1 p 0 (fx/ n 2) 5 n) 0) 170)
+             (fx= (u8-vec-ref (k/bech32-encode-segwit-into (canary) -1 h 0 1 1 p 0 20 7 n) 0) 170))))
+
+;; Wrong results in `rounds` rounds of every refusal, over a text `s`, HRP bytes `h` and payload `p` of `n` bytes each.
+(def- refuse ((s u8-vec) (h u8-vec) (p u8-vec) (n i64) (rounds i64) (wrong i64)) -> i64
+  (if (fx<= rounds 0) wrong
+    (let* ((a (fx+ (over-text s n 1 90) (over-text s n 5 (fx- n 1))))
+           (b (fx+ (over-parts h 1 p n 2 90 -2) (over-parts h 1 p n 6 n -2)))
+           (c (fx+ (over-parts h n p 0 2 90 -2) (over-parts h n p 0 6 (fx+ n 9) -5)))
+           (d (fx+ (fx+ (bad-dest s h p n n -1) (bad-dest s h p n -1 0)) (bad-write s h p n))))
+      (refuse s h p n (fx- rounds 1) (fx+ wrong (fx+ (fx+ a b) (fx+ c d)))))))
+
+;; One round over inputs of 120 bytes, for the trace.
+(def unread () -> str
+  (let ((wrong (refuse (u8-vec-make 120 97) (u8-vec-make 120 97) (u8-vec-make 120 0) 120 1 0)))
+    (if (fx= wrong 0) "BECH32_REFUSED_UNREAD" (error (cat "FAIL refusals: " (str wrong) " wrong")))))
+
+;; A text of 7 bytes is too short and is not read; one of 8 without a `1` is read twice, by each of two passes.
+(def reads () -> str
+  (if (and (fx= (k/bech32-validate (u8-vec-make 7 97) 0 7 1 90) -3) (fx= (k/bech32-validate (u8-vec-make 8 97) 0 8 1 90) -4))
+    "BECH32_READ" (error "FAIL reads")))
+
+;; Time all rounds over 1 MiB inputs, again only when over the limit. The input text must be valid at its full length.
+(def main () -> str !io
+  (let* ((n 1048576) (s (long-text n)) (h (u8-vec-make n 97)) (p (u8-vec-make n 0))
+         (valid (fx= (k/bech32-validate s 0 n 5 n) 0))
+         (check (lambda () (fx= (refuse s h p n (ROUNDS) 0) 0)))
+         (t0 (sys-time-ns)) (ok (funcall check)) (once (fx- (sys-time-ns) t0)))
+    (if (not (and valid ok)) (error "FAIL refusals of 1 MiB inputs: wrong result")
+      (let ((ns (best-within once (LIMIT-NS) check)))
+        (if (fx< ns (LIMIT-NS)) (cat "BECH32_CHECKED_TIME_OK " (str ns) " ns")
+          (error (cat "FAIL refusals of 1 MiB inputs took " (str ns) " ns, limit " (str (LIMIT-NS)) " ns")))))))
