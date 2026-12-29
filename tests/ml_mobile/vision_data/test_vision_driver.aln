@@ -1,0 +1,143 @@
+;;; Node and Bun driver for the vision Wasm suite.
+
+(module vision_data.test_vision_driver
+  (export driver-js)
+
+  ;; The driver script below is written verbatim; it drives the browser loader over the vision modules.
+  ;; Node/Bun driver: browser loader imageEmbed on the full simd128, standalone vision and relaxed modules (parity,
+  ;; Uint8ClampedArray input, invalid arguments refused before the ingress buffer is written, closed instances), WASI
+  ;; fd ingress on the WASI module, UNSUPPORTED from a text-only module and from a non-vision model ahead of argument
+  ;; checks, and 0 memory.grow after open.
+  (def driver-js () -> str
+    (bytes-concat
+      (list "import fs from 'node:fs'; import path from 'node:path'; import { createRequire } from 'node:module';\n"
+            "const req = createRequire(import.meta.url);\n"
+            (cat "const [ld, simdP, relP, wasiP, textP, visP, visRelP, visWasiP, sigP,"
+                 " clipP, vadP, sigFa, clipFa, sigFe, clipFe, clipFf] ="
+                 " process.argv.slice(2);\n")
+            "const A = req(path.resolve(ld)); const rd = (p) => new Uint8Array(fs.readFileSync(p));\n"
+            "const CEIL = 256 * 1024 * 1024;\n"
+            "function fail(m) { console.error('[FAIL] wasm_vision: ' + m); process.exit(1); }\n"
+            "function detRgb(w, h, stride, seed) { const u = new Uint8Array(h * stride); let s = seed >>> 0;\n"
+            (cat "  for (let y = 0; y < h; y++) for (let x = 0; x < stride; x++) { if (x <"
+                 " 3 * w) { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; u[y * stride +"
+                 " x] = s >>> 24; } else u[y * stride + x] = 0xee; }\n")
+            "  return u; }\n"
+            (cat "function fnv(f32) { const u = new Uint32Array(f32.buffer, f32.byteOffset,"
+                 " f32.length); let h = 14695981039346656037n;\n")
+            (cat "  for (let i = 0; i < u.length; i++) h = ((h ^ BigInt(u[i])) *"
+                 " 1099511628211n) & ((1n << 64n) - 1n); return h.toString(16).padStart(16,"
+                 " '0'); }\n")
+            "const imgA = detRgb(97, 61, 296, 1);\n"
+            "const imgE = detRgb(2048, 2048, 6147, 5);\n"
+            "function code(f) { try { f(); } catch (e) { return e.code; } return 0; }\n"
+            (cat "function badArgs(rt, tier) { const ing ="
+                 " rt.e.ampk_wasm_image_ingress(rt._ctl + 264) >>> 0; const span = 3 * 2049"
+                 " + 64;\n")
+            (cat "  const snap = () => Buffer.from(new Uint8Array(rt.e.memory.buffer, ing,"
+                 " span)).toString('hex'); const before = snap();\n")
+            "  const junk = new Uint8Array(6 * 4100).fill(0x5a);\n"
+            (cat "  const bad = [[100, 1, 1, 3], [[1, 2, 3], 1, 1, 3], [junk, 4294967297,"
+                 " 1, 3], [junk, 1.9, 1, 3], [junk, 1, 2, 4294967299],\n")
+            (cat "    [new Uint8Array(1048580).fill(0x5a), 1, 2, 1048577], [junk, 2049, 1,"
+                 " 6147], [junk, 1, 2049, 3], [junk, 0, 1, 3], [junk, -1, 1, 3],\n")
+            (cat "    [junk, NaN, 1, 3], [junk, '1', 1, 3], [junk, 1, 1, 2], [junk, 1, 1,"
+                 " 3.5], [new Uint8Array(5).fill(0x5a), 1, 2, 3]];\n")
+            (cat "  bad.forEach((a, i) => { const c = code(() => rt.imageEmbed(...a)); if"
+                 " (c !== 1) fail(tier + ' bad imageEmbed case ' + i + ' code ' + c);\n")
+            (cat "    if (snap() !== before) fail(tier + ' bad imageEmbed case ' + i + '"
+                 " wrote the ingress buffer'); }); return bad.length; }\n")
+            "let nBad = 0;\n"
+            (cat "async function browser(bytes, tier, withVad) { const rt = await"
+                 " A.instantiate({ [tier]: bytes, simd128: bytes }, { forceModule: tier,"
+                 " memoryCeiling: CEIL });\n")
+            (cat "  if (code(() => rt.imageEmbed(imgA, 97, 61, 296)) !== 1) fail(tier + '"
+                 " imageEmbed before open must fail ARG');\n")
+            (cat "  for (const [p, want, wantE] of [[sigP, sigFa, sigFe], [clipP, clipFa,"
+                 " clipFe]]) { await rt.open(rd(p), { memoryCeiling: CEIL }); const m0 ="
+                 " rt.memoryBytes();\n")
+            (cat "    const e1 = rt.imageEmbed(imgA, 97, 61, 296); const e2 ="
+                 " rt.imageEmbed(new Uint8ClampedArray(imgA), 97, 61, 296);\n")
+            "    if (fnv(e1) !== want || fnv(e2) !== want) fail(tier + ' parity ' + fnv(e1) + ' != ' + want);\n"
+            "    nBad = badArgs(rt, tier);\n"
+            (cat "    const eE = rt.imageEmbed(imgE, 2048, 2048, 6147); if (fnv(eE) !=="
+                 " wantE) fail(tier + ' 2048x2048 parity ' + fnv(eE) + ' != ' + wantE);\n")
+            (cat "    let bigOk = false; try { rt.imageEmbed(new Uint8Array(3 * 2049),"
+                 " 2049, 1, 6147); } catch (e) { bigOk = e.code === 1; } if (!bigOk)"
+                 " fail('input above max_input must fail ARG');\n")
+            (cat "    let argOk = false; try { rt.imageEmbed(imgA, 97, 61, 290); } catch"
+                 " (e) { argOk = e.code === 1; } if (!argOk) fail('short stride must fail"
+                 " ARG');\n")
+            "    if (rt.memoryBytes() !== m0) fail(tier + ' memory.grow after open'); rt.close();\n"
+            (cat "    if (code(() => rt.imageEmbed(imgA, 97, 61, 296)) !== 1) fail(tier + '"
+                 " imageEmbed after close must fail ARG'); }\n")
+            "  if (withVad) { await rt.open(rd(vadP), { memoryCeiling: CEIL });\n"
+            (cat "    if (code(() => rt.imageEmbed(imgA, 97, 61, 296)) !== 4 || code(() =>"
+                 " rt.imageEmbed(100, 0, 1, 3)) !== 4) fail('non-vision model must fail"
+                 " UNSUPPORTED before argument checks');\n")
+            "    rt.close(); } }\n"
+            "await browser(rd(simdP), 'simd128', true);\n"
+            "await browser(rd(visP), 'simd128', false);\n"
+            "let relMsg = 'relaxed skipped (engine lacks relaxed SIMD)';\n"
+            (cat "if (A.detectWasmTier() === 'relaxed') { await browser(rd(relP),"
+                 " 'relaxed', true); await browser(rd(visRelP), 'relaxed', false); relMsg ="
+                 " 'relaxed+vision-relaxed'; } else console.log('[SKIP] wasm_vision"
+                 " relaxed: engine lacks WebAssembly relaxed SIMD');\n")
+            (cat "{ const rt = await A.instantiate({ simd128: rd(textP) }, { forceModule:"
+                 " 'simd128', memoryCeiling: CEIL }); await rt.open(rd(sigP), {"
+                 " memoryCeiling: CEIL });\n")
+            (cat "  if (code(() => rt.imageEmbed(imgA, 97, 61, 296)) !== 4 || code(() =>"
+                 " rt.imageEmbed(100, 0, 0, 0)) !== 4) fail('text-only module must fail"
+                 " UNSUPPORTED'); rt.close(); }\n")
+            "for (const wpW of [wasiP, visWasiP]) { const fds = new Map(); let mem = null;\n"
+            "  const imp = { wasi_snapshot_preview1: {\n"
+            (cat "    fd_filestat_get: (fd, b) => { const d = fds.get(fd); if (!d) return"
+                 " 8; const dv = new DataView(mem.buffer); new Uint8Array(mem.buffer, b,"
+                 " 64).fill(0); dv.setUint8(b + 16, 4); dv.setBigUint64(b + 32,"
+                 " BigInt(d.length), true); return 0; },\n")
+            (cat "    fd_pread: (fd, iov, n, off, np) => { const d = fds.get(fd); if (!d)"
+                 " return 8; const dv = new DataView(mem.buffer); let o = Number(off), tot"
+                 " = 0;\n")
+            (cat "      for (let i = 0; i < n; i++) { const bp = dv.getUint32(iov + 8 * i,"
+                 " true), bl = dv.getUint32(iov + 8 * i + 4, true); const a = Math.max(0,"
+                 " Math.min(bl, d.length - o));\n")
+            (cat "        if (a > 0) new Uint8Array(mem.buffer, bp, a).set(d.subarray(o, o"
+                 " + a)); o += a; tot += a; } dv.setUint32(np, tot, true); return 0; } }"
+                 " };\n")
+            (cat "  const rt = await A.instantiate({ simd128: rd(wpW) }, { forceModule:"
+                 " 'simd128', memoryCeiling: CEIL, imports: imp }); mem = rt.e.memory;\n")
+            "  const e = rt.e, ctl = rt._ctl, ep = ctl + 64, mp = ctl + 228;\n"
+            (cat "  function rgbFile(src, w, h, st) { const f = new Uint8Array(16 + w * h *"
+                 " 3); f.set(new TextEncoder().encode('AMPKRGB8'), 0); new"
+                 " DataView(f.buffer).setUint32(8, w, true); new"
+                 " DataView(f.buffer).setUint32(12, h, true);\n")
+            "    for (let y = 0; y < h; y++) f.set(src.subarray(y * st, y * st + 3 * w), 16 + y * 3 * w); return f; }\n"
+            (cat "  function wasiEmbed(m, fd, w, h) { const wp = ctl + 260, hp = ctl + 264;"
+                 " if (e.ampk_wasi_load_image_rgb8(fd, m, wp, hp, ep) !== 0) fail('WASI"
+                 " RGB8 load: ' + rt._errMsg());\n")
+            "    const cp = ctl + 268, ing = e.ampk_wasm_image_ingress(cp), op = ctl + 256, dp = ctl + 272;\n"
+            (cat "    if (e.ampk_image_embed(m, ing, w * h * 3, w, h, 3 * w, op, dp, ep)"
+                 " !== 0) fail('WASI embed: ' + rt._errMsg());\n")
+            (cat "    const dv = rt._dv(); return new Float32Array(e.memory.buffer,"
+                 " dv.getUint32(op, true), dv.getInt32(dp, true)).slice(); }\n")
+            (cat "  fds.set(4, rgbFile(imgA, 97, 61, 296)); fds.set(5, rgbFile(detRgb(4096,"
+                 " 4096, 12288, 6), 4096, 4096, 12288));\n")
+            (cat "  fds.set(6, rd(sigP)); if (e.ampk_wasi_open_fd(6, rt._writeOpts({},"
+                 " CEIL), mp, ep) !== 0) fail('WASI SigLIP open: ' + rt._errMsg());\n")
+            "  const ms = rt._dv().getUint32(mp, true), ms0 = rt.memoryBytes();\n"
+            (cat "  if (fnv(wasiEmbed(ms, 4, 97, 61)) !== sigFa || rt.memoryBytes() !=="
+                 " ms0) fail('WASI SigLIP parity/grow'); e.ampk_close(ms);\n")
+            (cat "  fds.set(3, rd(clipP)); if (e.ampk_wasi_open_fd(3, rt._writeOpts({"
+                 " maxInput: 4096 }, CEIL), mp, ep) !== 0) fail('WASI open: ' +"
+                 " rt._errMsg());\n")
+            "  const m = rt._dv().getUint32(mp, true), m0 = rt.memoryBytes();\n"
+            "  if (fnv(wasiEmbed(m, 4, 97, 61)) !== clipFa) fail('WASI CLIP parity');\n"
+            "  if (fnv(wasiEmbed(m, 5, 4096, 4096)) !== clipFf) fail('WASI 4096x4096 parity');\n"
+            "  if (rt.memoryBytes() !== m0) fail('WASI memory.grow after open'); e.ampk_close(m); }\n"
+            (cat "console.log('[PASS] wasm_vision full simd128 + standalone vision simd128"
+                 " + ' + relMsg + ' + wasi SigLIP/CLIP bit-exact (97x61, 2048x2048 default"
+                 " and 4096x4096 opt-in max_input), ' + nBad + ' invalid imageEmbed calls"
+                 " -> ARG with the ingress buffer untouched, closed -> ARG, text-only and"
+                 " non-vision UNSUPPORTED first, 0 memory.grow after open');\n"))))
+
+)

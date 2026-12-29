@@ -149,7 +149,8 @@
      (list (list "suite_pool hung workers") (list "suite_pool pool deadline") (list "suite_pool lost supervisor")
            (list "suite_pool nested pools") (list "suite_pool parent signals") (list "suite_pool hostile tmpdir")
            (list "suite_pool no setsid") (list "suite_pool cleanup failure") (list "suite_pool long output")
-           (list "suite_pool group records") (list "suite_pool refused results") (list "suite_pool job budget") (list "suite_pool:")))
+           (list "suite_pool group records") (list "suite_pool refused results") (list "suite_pool job budget")
+           (list "suite_pool checked paths") (list "suite_pool:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
@@ -773,7 +774,7 @@
 
 ;; The scripts that take --jobs and divide it among workers of their own.
 (def- takes-jobs ((id str)) -> bool
-  (pairp (member id (list "abi" "kernels" "mobile" "runtime" "w7_kernels" "builds" "speech" "format" "plan"))))
+  (pairp (member id (list "abi" "kernels" "mobile" "runtime" "w7_kernels" "builds" "speech" "format" "plan" "vision"))))
 
 ;; The job spec of one suite: a child script through build/alien-run, or this binary with --suite. Each runs in its own
 ;; session, so a time limit or a signal to this runner also stops the workers that the suite started.
@@ -787,7 +788,7 @@
                    (append prefix (if (or (takes-jobs id) (equal id "metal_emu"))
                                     (list "--jobs" (str jobs) dir) (list dir)))))))
     (vec id (sup/wrap guard (cat dir ".tmp.XXXXXX") argv)
-         (if (member id (list "tokenizer" "bench_protocol" "builds" "metal_emu" "speech"))
+         (if (member id (list "tokenizer" "bench_protocol" "builds" "metal_emu" "speech" "vision"))
            (list (cons "MLM_TEST_JOBS" (str jobs))) nil) nil 1800)))
 
 ;; The job specs of every suite, in submission order. The first suite that takes --jobs also gets the extra workers.
