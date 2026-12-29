@@ -10,7 +10,7 @@
 ;;;    version 1 ADSM or ADRG chunk field that stops one byte before its valid payload.
 ;;; 5. Wire-bytes parity: exact ADMC byte lengths of a RowRegDeleted tombstone (26 B,
 ;;;    L727 F1), AnsRetry (15 B), and SyncGotAbsent (9 B) against sync-resp-wire-bytes.
-;;; 6. Fingerprint-tree inner invariants: child depth strictly above parent, child
+;;; 6. Fingerprint-tree inner invariants: child depth strictly deeper than parent, child
 ;;;    prefix inside parent, and low 60 bits of the inner XOR digest.
 ;;; 7. ADGP replay and ADSM size cap: zero group id, trailing byte, version two,
 ;;;    confirm at the exact durable frontier, and exact 3,670,000-byte ADSM limit.
@@ -449,6 +449,15 @@
          (f/chk "ADSM of 3,670,001 bytes is rejected"
                 (equal over (sp/adgp-encode 0))))))
 
+;; Named helpers for non-exported SyncMergeResult, SyncPass, and FrontierItem fields
+;; (layout pinned to lib/db_mobile/sync.aln: tag at slot 0).
+(def- merge-clock-skew-diag-p ((mr sy/SyncMergeResult)) -> bool (funcall vec-ref mr 3))
+(def- pass-with-req-seq ((p sy/SyncPass) (seq i64) (out (? sy/SyncReq))) -> sy/SyncPass
+  (funcall vec-set (funcall vec-set p 3 seq) 11 out))
+(def- pass-with-depth16-frontier ((p sy/SyncPass) (pref ft/Prefix) (sum ft/FpSummary) (req sy/SyncReq)) -> sy/SyncPass
+  (let ((fi (funcall vec-set (funcall vec-set (car (funcall vec-ref p 9)) 2 pref) 3 sum)))
+    (pass-with-req-seq (funcall vec-set (funcall vec-set p 8 nil) 9 (list fi)) 1 req)))
+
 ;; Group 8: codec column-id zero and 10,000-row AnsPushOk/AnsRows round-trips, plus
 ;; depth-16 AnsKeys too-many, req-seq ceiling, exact pt+max-skew HLC receive boundary,
 ;; and idempotent sync-confirm-group.
@@ -482,11 +491,7 @@
                          5000)
                   ((sy/PassSendReq p _ _ _) p)
                   (_ (error "FAIL: no active pass"))))
-         (fi16 (funcall vec-set (funcall vec-set (car (funcall vec-ref p-act 9)) 2 pref16) 3 sum16))
-         (p16 (funcall vec-set (funcall vec-set (funcall vec-set (funcall vec-set p-act 3 1)
-                                                                 8 nil)
-                                                 9 (list fi16))
-                               11 k-req))
+         (p16 (pass-with-depth16-frontier p-act pref16 sum16 k-req))
          (k-bad (sy/sync-pass-on-resp r p16 "p"
                   (sy/make-syncresp hdr (sy/RespOk) (list (sy/AnsKeys 1 pref16 t nil))) 5000))
          (k-good (sy/sync-pass-on-resp r p16 "p"
@@ -494,8 +499,8 @@
                      (list (sy/AnsKeys 1 pref16 nil
                                        (list (ft/make-leafentry mk 1 (ft/fpsummary-xor sum16)))))) 5000))
          (u60 (dbt/DB-U60-MAX))
-         (p-ok (funcall vec-set (funcall vec-set p0 3 (fx- u60 1)) 11 nil))
-         (p-max (funcall vec-set (funcall vec-set p0 3 u60) 11 nil))
+         (p-ok (pass-with-req-seq p0 (fx- u60 1) nil))
+         (p-max (pass-with-req-seq p0 u60 nil))
          (r-ok (f/must "resume u60-1" (sy/sync-pass-resume r p-ok 5)))
          (r-max (f/must "resume u60" (sy/sync-pass-resume r p-max 5)))
          (fresh (f/must "fresh" (sy/sync-replica-new 57892 (TBLS) nil nil 60000)))
@@ -504,7 +509,7 @@
                   (sy/sync-replica-merge-rows r-lim 2 (list (f/gran-dead 1 (rg/make-regver (fxshl 65000 16) 7777))) 5000)))
          (mr-past (f/must "merge past lim"
                     (sy/sync-replica-merge-rows r-lim 2 (list (f/gran-dead 1 (rg/make-regver (fxshl 65001 16) 7777))) 5000))))
-    (and (f/chk "column id 1 encodes cleanly" (res/ok-p (enc-req cr-ok)))
+    (and (f/chk "column id 2 encodes cleanly" (res/ok-p (enc-req cr-ok)))
          (f/want "column id 0 is rejected with AdmcBadRow (code 8)" 8
                  (match (enc-req cr-zero) ((res/Err e) (syc/admc-err-code e)) ((res/Ok _) 0)))
          (f/chk "AnsPushOk 10,000 round-trips cleanly"
@@ -525,11 +530,11 @@
          (f/want "incoming row at exact pt+max-skew updates HLC" 65000
                  (rg/hlc-ms (sy/syncreplica-hlc (sy/syncmergeresult-replica mr-at))))
          (f/chk "incoming row at exact pt+max-skew is not quarantined"
-                (not (funcall vec-ref mr-at 3)))
+                (not (merge-clock-skew-diag-p mr-at)))
          (f/want "incoming row 1 ms past pt+max-skew leaves HLC at 0" 0
                  (rg/hlc-ms (sy/syncreplica-hlc (sy/syncmergeresult-replica mr-past))))
          (f/chk "incoming row 1 ms past pt+max-skew sets clock-skew diag"
-                (funcall vec-ref mr-past 3))
+                (merge-clock-skew-diag-p mr-past))
          (f/chk "sync-confirm-group on BindConfirmed replica is idempotent"
                 (equal (f/must "re-confirm" (sy/sync-confirm-group r-lim)) r-lim))
          (f/want "sync-confirm-group on BindUnbound replica fails with SyncNotBound" 2
