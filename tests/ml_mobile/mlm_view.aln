@@ -209,7 +209,10 @@
           (cons "(bit-or off sw)" "sw") (cons "(bit-or off sw)" "off") (cons "(!= n total)" "(< n 0)")
           (cons "(!= st size)" "(< st 0)") (cons "(!= w size)" "(< w 0)") (cons "(shr fg 32)" "1")
           (cons "(!= (* first size) off)" "(< off 0)") (cons "(u> first total)" "(< first 0)")
-          (cons "(u> n (- total first))" "(< n 0)") (cons "(u> n (- total first))" "(u>= n (- total first))")))
+          (cons "(u> n (- total first))" "(< n 0)") (cons "(u> n (- total first))" "(u>= n (- total first))")
+          (cons "(total i64 (* (* (shr de 32) (bit-and fg 0xffffffff)) (shr fg 32)))"
+                "(total i64 (bit-and (* (* (shr de 32) (bit-and fg 0xffffffff)) (shr fg 32)) 0xffffffff))")
+          (cons "(u> first total)" "(u>= first total)")))
 
   ;; Off-by-one, high-bit, wrap, final-row, and phase changes, all applied to the actual shipped definitions.
   (def- row-mutations () -> (list (pair str str))
@@ -235,6 +238,7 @@
           (cons "0x1892" "0x892") (cons "0x2996" "0x2992") (cons "0x644" "0x244") (cons "0x28" "0x20")
           (cons "(u>= (- role 1) 13)" "(> role 13)") (cons "(u>= (- role 1) 13)" "(= role 0)")
           (cons "(bit-and pair 0xffffffff)" "(bit-and pair 65535)") (cons "(>= buf nb)" "(> buf nb)")
+          (cons "(u>= (- role 1) 13)" "(u>= (- (bit-and role 0x7fffffff) 1) 13)")
           (cons "(= (bit-and want (shl 1 role)) 0)" "(< role 0)")
           (cons "(!= (bit-and seen (shl 1 role)) 0)" "(< role 0)")
           (cons "(!= (bit-and (at bound idx) mask) 0)" "(< role 0)")
@@ -305,7 +309,86 @@
           (cons "(u< (- first 0xeda0) 32)" "(u< (- first 0xeda1) 31)")
           (cons "(u< (- first 0xf080) 16)" "(u< (- first 0xf080) 15)")
           (cons "(u< (- first 0xf490) 48)" "(u< (- first 0xf491) 47)")
-          (cons "(shr (at s off) 6)" "(shr (at s off) 7)")))
+          (cons "(shr (at s off) 6)" "(shr (at s off) 7)")
+          (cons "(if (<= key 2)\n" "(if (= key 1)\n")
+          (cons "(set! off (+ off 4))))))" "(set! off (+ off 8))))))")
+          (cons "(mask i64 (shl 1 key))" "(mask i64 (bit-and (shl 1 key) 0xffff))")
+          (cons "(u< (- first 0xf490) 48)" "(u< (- first 0xf490) 47)")))
+
+  ;; Extend the existing strict FFI oracle with literal boundary expectations. Keeping the definitions as
+  ;; forms lets the same generated entry use its unaligned allocations, independent packer and tensor checker.
+  (def- adversarial-defs () -> (list any)
+    '((def- adversarial-tails () -> bool !ffi
+        (let ((raw (alloc 129)))
+          (if (= raw 0) (error "tail boundary allocation failed") nil)
+          (let* ((p (ffi-ptr-add raw 1))
+                 (same (cat (ad/le32 2) (ad/le32 16) (ad/le32 28) (ad/le32 0)
+                            (ad/le32 16) (ad/le32 4294967295) (ad/le32 4)))
+                 (alias (cat (ad/le32 2) (ad/le32 3) (ad/le32 28) (ad/le32 4)
+                             (ad/le32 4) (ad/le32 28) (ad/le32 4) (ad/le32 0)))
+                 (ok (and
+                       ;; Key 2 is UTF-8 too, even with no vocabulary. The final scalar ends at EOF.
+                       (tail-case p (tail-entry 2 "a") 0 1 0)
+                       (tail-case p (tail-entry 2 (fixture-bytes "f48fbfbf" 0 "")) 0 1 0)
+                       (tail-case p (tail-entry 2 (fixture-bytes "e282" 0 "")) 256 1 7)
+                       (tail-case p (tail-entry 2 (fixture-bytes "eda080" 0 "")) 256 1 7)
+                       ;; The upper continuation neighbor is still outside Unicode, not a valid scalar.
+                       (tail-case p (tail-entry 1 (fixture-bytes "f4bf8080" 0 "")) 256 1 7)
+                       (tail-case p (tail-entry 1 (fixture-bytes "f490bfbf" 0 "")) 256 1 7)
+                       ;; Every token must be checked, not just the first or every other word.
+                       (tail-case p (tail-entry 3 (cat (ad/le32 0) (ad/le32 255))) 256 1 0)
+                       (tail-case p (tail-entry 3 (cat (ad/le32 0) (ad/le32 256))) 256 1 9)
+                       (tail-case p (tail-entry 4 (cat (ad/le32 255) (ad/le32 4294967295))) 256 1 9)
+                       (tail-case p (tail-entry 3 (cat (ad/le32 0) (ad/le32 1) (ad/le32 256))) 256 1 9)
+                       (tail-case p (tail-entry 4 (ad/le32 0)) 1 1 0)
+                       (tail-case p (tail-entry 4 (ad/le32 1)) 1 1 9)
+                       (tail-case p (tail-entry 4 "") 0 1 8)
+                       ;; Key 16 occupies bit 16, and duplicate priority beats a bad second span.
+                       (tail-case p same 256 2 5)
+                       ;; Distinct keys may share a payload; the tail is not an ownership partition.
+                       (tail-case p alias 1 1 0)
+                       (tail-case p (cat (ad/le32 1) (ad/le32 2) (ad/le32 16) (ad/le32 0)) 0 1 0))))
+            (release raw)
+            ok)))
+      (def- adversarial-records () -> bool !ffi
+        (let ((a (alloc 65)) (b (alloc 33)))
+          (if (or (= a 0) (= b 0)) (error "tensor boundary allocation failed") nil)
+          (let* ((p (ffi-ptr-add a 1)) (v (ffi-ptr-add b 1))
+                 (ok (and
+                       ;; A 3-D tensor can have 2^32 rows without allocating its weight payload.
+                       (storage p (entry 8 0 3 32 65536 65536 1 146028888064 0))
+                       (view p v (ad/le64 146028888030) 34 34 1 t)
+                       (view p v (ad/le64 146028888030) 34 34 2 nil)
+                       (view p v (ad/le64 146028888031) 34 34 1 nil)
+                       ;; Empty suffixes are valid leaf geometry, but nonempty views at EOF are not.
+                       (view p v (ad/le64 146028888064) 34 34 0 t)
+                       (view p v (ad/le64 146028888064) 34 34 1 nil)
+                       (view p v (ad/le64 146028888098) 34 34 0 nil)
+                       (storage p (entry 0 0 2 1 3 1 1 12 0))
+                       (view p v (ad/le64 12) 4 4 0 t)
+                       (view p v (ad/le64 12) 4 4 1 nil)
+                       (view p v (ad/le64 16) 4 4 0 nil)
+                       ;; Full u32 stride and rows approach the cap before adding the offset.
+                       (fx= (end-at 0 4294967295 1 65537) 281474976645121)
+                       (fx= (end-at 65534 4294967295 1 65537) 281474976710655)
+                       (fx= (end-at 65535 4294967295 1 65537) -1))))
+            (release b)
+            (release a)
+            ok)))))
+
+  ;; Print top-level forms independently so they remain definitions, not one enclosing list.
+  (def- oracle-forms ((forms (list any))) -> str
+    (if (null forms) "" (cat (str (car forms)) "\n" (oracle-forms (cdr forms)))))
+
+  ;; Only the test entry is extended; the production validators and pinned oracle helpers are read unchanged.
+  (def- adversarial-entry ((dir str) (entry str)) -> str (!fs !fs-ro)
+    (let* ((src (tc/mutate-source (read-file entry) "(tail-limits) (scratch-limits)"
+                                 "(tail-limits) (adversarial-tails) (adversarial-records) (scratch-limits)"))
+           (out (cat dir "/adversarial_view.aln")))
+      (if (null src) (error "view boundary entry must apply exactly once")
+        (progn
+          (write-file out (cat src "\n" (oracle-forms (adversarial-defs))))
+          out))))
 
   ;; Compile dependencies from source in the test directory. Never reuse a developer's oleans.
   (def- whitespace-lean ((dir str) (lean str) (name str) (source str)) -> str (!fs !fs-ro !exec)
@@ -414,7 +497,7 @@
                (scan (scanner target (cat dir "/scanner.o") nil))
                (rt (cat dir "/oracle.o")) (bin (cat dir "/oracle")))
           (checked (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
-                         "--target" target "--file" entry "--out-obj" rt))
+                         "--target" target "--file" (adversarial-entry dir entry) "--out-obj" rt))
           (checked (append (list cc rt obj scan "-o" bin "-lm") (tc/host-link-libs)))
           (if (not (equal (s/trim (checked (list bin))) "view oracle passed")) (error "view oracle failed") nil)
           (let* ((guards (list (cons "(> nb 1024)) 8" "(>= nb 1024)) 8") (cons "(shr buf 3)" "(shr buf 4)")
@@ -431,6 +514,6 @@
                                 (memory-mutations)
                                 (kill cc dir (fx/companions cc hosted dir) (list fix expected) 0 "ampk_view_plan"
                                       (plan-mutations) direct)) 0)))
-            (print (cat "[PASS] plan view: 100000 row pairs, 10000 tensor cases, META tail and tokenizer argument boundary cases"
+            (print (cat "[PASS] plan view: 100000 row pairs, 10000 tensor cases, 29 adversarial META/tensor/room boundaries, META tail and tokenizer argument boundary cases"
                         (if full (cat ", " (str kills) " mutants killed") ""))))
           (fx+ sk (if full (whitespace dir bin) 0)))))))

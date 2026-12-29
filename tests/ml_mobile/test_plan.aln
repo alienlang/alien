@@ -253,6 +253,11 @@
           (fx/fc (fx/fx-plan p ts pl (fx/p16 mp r0 0)) "ROLE_ENTRY" "role 0")
           (fx/fc (fx/fx-plan p ts pl (fx/p16 mp r0 14)) "ROLE_ENTRY" "role 14")
           (fx/fc (fx/fx-plan p ts pl (fx/p16 mp (fx+ r0 2) 1)) "ROLE_ENTRY" "role reserved")
+          ;; The entire u32 role word must be checked before shifting or indexing the ownership bitmap.
+          (fx/fcw (fx/fx-plan p ts pl (fx/p32 mp r0 2147483649)) "ROLE_ENTRY" 0 "TOKENS_IN with reserved bit 31")
+          (fx/fcw (fx/fx-plan p ts pl (fx/p32 mp r0 4294967295)) "ROLE_ENTRY" 0 "all role and reserved bits set")
+          (fx/fcw (fx/fx-plan p ts pl (fx/p32 mp (fx+ r0 4) 2147483648)) "ROLE_ENTRY" 0 "role buffer with bit 31 set")
+          (fx/fcw (fx/fx-plan p ts pl (fx/p32 mp (fx+ r0 4) 4294967295)) "ROLE_ENTRY" 0 "role buffer at u32 maximum")
           (fx/fc (fx/fx-plan p ts pl (fx/p32 mp (fx+ r0 4) 5)) "ROLE_ENTRY" "role buffer 5 of 5")
           (fx/fc (fx/fx-plan p ts pl (fx/p16 mp r0 2)) "ROLE_SET" "PCM_IN in a text package")
           (fx/fc (fx/fx-plan p ts pl (fx/p16 mp (fx+ r0 24) 8)) "ROLE_SET" "ENCODER_KV in a text package")
