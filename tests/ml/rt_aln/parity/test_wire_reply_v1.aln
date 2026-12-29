@@ -290,6 +290,8 @@
     (same! tally "code of 63 bytes" (parsed (v1/format-v1-err 1 0 longest "m")) (list nil 1 0 longest "m"))
     (same! tally "code of 64 bytes" (v1/format-v1-err 1 0 (cat longest "E") "m") "ERR 1 0 ERR_INTERNAL m\n")
     (same! tally "parsed code of 64 bytes" (parsed (cat "ERR 1 0 " longest "E m\n")) nil))
+  (same! tally "code with digits" (v1/format-v1-err 1 0 "E1" "m") "ERR 1 0 E1 m\n")
+  (same! tally "parsed code with digits" (parsed "ERR 1 0 E1 m\n") (list nil 1 0 "E1" "m"))
   ;; The C daemon formats errors into 1024 bytes and keeps the newline when it cuts.
   (let ((long (v1/format-v1-err 1 0 "ERR_IO" (s/repeat "m" 5000))))
     (check! tally (and (fx= (len long) 1023) (one-line? long 0)) "long message is cut to 1023 bytes"))

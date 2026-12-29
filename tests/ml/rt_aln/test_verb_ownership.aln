@@ -446,6 +446,10 @@
       (let ((old (run-shapes! st buf 8 (shape-cases) 0)) (new (run-shapes! st buf 10 (shape-cases) 0)))
         (bad-ranks! st buf 8)
         (bad-ranks! st buf 10)
+        (describe! buf 9 (quote u8) (list 2 3) nil)
+        ;; Another message would mean that the version was accepted and the descriptor refused.
+        (check! (equal (outcome (dl/dlpack-import-native! st buf 9 nil)) "ERR_INVALID_ARG: expected a DLPack descriptor and version 8 or 10")
+                "DLPack version 9 is refused")
         (empty-exports! reg st (list (list 0 (BIG) 2) (list (BIG) 0 2) (list 0 (BIG) (BIG) (BIG))))
         (check! (fx= (ffi-read-i64-fx (rt/rtstate-raw st) 8) live) "a DLPack case left a tensor slot behind")
         (fx+ old new))
