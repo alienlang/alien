@@ -316,6 +316,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   through the sandbox a second time, because their helpers used `vec` and `string-join`, which the host evaluator does not
   have, and because a whole wave had the 64 MiB allocation allowance of one sandbox batch. A wave may now allocate 256
   MiB there, and each form in it at most 64 MiB.
+- **Long numbers in JSON:** `jsonb-parse` of `db.jsonb` took 3 s for an integer of 4 MiB of digits. It now takes 11 ms.
+  Results are the same.
 - The AlienDB guide warns that an older handle of a `db.storage` database must
   [never be used again](db.md#known-problem-older-handles-arent-refused-dbstorage): it can remove acknowledged commits
   without an error.

@@ -570,14 +570,16 @@
 
   ;; Encode an integer token too long for the fixnum fast path as an exact Tag 3 node when it fits a signed
   ;; 64-bit integer (18-19 digit ids), or "" when it does not (the caller then falls back to the nearest f64).
-  ;; The value may be a BigInt, so it only ever reaches builtins, never an i64-typed parameter.
+  ;; The value may be a BigInt, so it only ever reaches builtins, never an i64-typed parameter. A token has no leading
+  ;; zeros: one of more than 20 bytes can't fit, and turning millions of digits into a BigInt takes seconds.
   (def- wide-int-node ((tok str)) -> str
-    (let ((v (int tok)))
-      (if (and (>= v (int "-9223372036854775808")) (<= v (int "9223372036854775807")))
-        (let* (((sb0 !strbuf) (strbuf-new 9)) ((sb1 !strbuf) (strbuf-push-byte! sb0 (TAG-I64)))
-               ((sb2 !strbuf) (strbuf-push-u64! sb1 v)))
-          (strbuf-to-str sb2))
-        "")))
+    (if (fx> (len tok) 20) ""
+      (let ((v (int tok)))
+        (if (and (>= v (int "-9223372036854775808")) (<= v (int "9223372036854775807")))
+          (let* (((sb0 !strbuf) (strbuf-new 9)) ((sb1 !strbuf) (strbuf-push-byte! sb0 (TAG-I64)))
+                 ((sb2 !strbuf) (strbuf-push-u64! sb1 v)))
+            (strbuf-to-str sb2))
+          ""))))
 
   ;; Parse a JSON finite f64 token into a Tag 4 node.
   (def- f64-num-node ((tok str) (en i64)) -> (res/Result (pair str i64) dbt/DbErr)

@@ -611,6 +611,17 @@
 (def- r70-json ((s str)) -> str
   (match (jb/jsonb-parse s) ((res/Ok j) (jb/jsonb-to-json j)) ((res/Err _e) "ERR")))
 
+;; True when every integer of ts is read as the same number with a fraction of zero.
+(def- floats-p ((ts (list str))) -> bool
+  (or (null ts) (and (not (equal (r70-json (car ts)) "ERR")) (equal (r70-json (car ts)) (r70-json (cat (car ts) ".0"))) (floats-p (cdr ts)))))
+
+;; True when an integer of 4 MiB takes less than 100 times as long as a fraction of that size. It was 300 times when all
+;; digits became a BigInt first; both are too large for a number.
+(def- long-number-p () -> bool !io
+  (let* ((d (r70-dbl "7" 22)) (t0 (sys-time-ns)) (a (r70-json (cat d ".5"))) (t1 (sys-time-ns)) (b (r70-json d)) (t2 (sys-time-ns)))
+    (and (equal a "ERR") (equal b "ERR") (fx< (fx- t2 t1) (fx* 100 (fx- t1 t0))))))
+(def- r70-dbl ((s str) (n i64)) -> str (if (fx<= n 0) s (r70-dbl (cat s s) (fx- n 1))))
+
 ;; True when Jsonb j survives its own binary validator.
 (def- r70-rt? ((j jb/Jsonb)) -> bool
   (match (jb/jsonb-from-u8-vec (jb/jsonb-to-u8-vec j)) ((res/Ok _x) t) ((res/Err _e) nil)))
@@ -647,6 +658,8 @@
        (check "r70-i64-max-exact" (equal (r70-json "9223372036854775807") "9223372036854775807"))
        (check "r70-i64-min-exact" (equal (r70-json "-9223372036854775808") "-9223372036854775808"))
        (check "r70-2p63-still-parses" (not (equal (r70-json "9223372036854775808") "ERR")))
+       (check "beyond-i64-is-the-float" (floats-p (list "9223372036854775808" "-9223372036854775809" "12345678901234567890" "-12345678901234567890" "123456789012345678901")))
+       (check "millions-of-digits-cost-as-much-as-a-fraction" (long-number-p))
        (check "r70-big-ids-distinct" (not (jb/jsonb-contains? (at docs 0) (at docs 1))))
        (check "r70-big-id-gin" (equal (jg/jsonb-gin-contains gin q-id) (list 0)))
        (check "r70-bigint-from-u8" (res/ok-p big))
