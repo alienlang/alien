@@ -1,0 +1,185 @@
+;;; tests/audio_rt/c11_oracle_test_mods/st_launcher.aln -- st_launcher checks for c11_oracle_test.aln.
+
+(module c11_oracle_test_mods.st_launcher
+  (export st-entry-size st-slots st-emit-entry check-oracle-lines find-repo-root)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.obj_common :only (push-zeros!))
+  (import audio_rt.a64_enc :as a64)
+  (import compiler.oracle_helpers :only (oracle-symbols))
+  (import compiler.oracle_helpers :as oh)
+  (import c11_oracle_test_mods.audits_a :only (oracle-kernels))
+  (import c11_oracle_test_mods.audits_b :only (A64Branch A64Fault A64Fpcr A64Fpsr A64Label A64Part A64Words))
+  (import c11_oracle_test_mods.negatives :only (find-root-up))
+
+  ;; Reserve one page in the static linker for the entry instructions and the kernel pointer table.
+  (def st-entry-size () -> i64 4096)
+
+  ;; Slots within each group of 8 command indices, matching oracle_a64_start_s.aln.
+  (def st-slots () -> (list str)
+    (list "slab_bytes" "init" "prefault" "param_set" "table_set" "bank_set" "ring_push_n" "process"))
+
+  ;; Register-to-register move, including SP.
+  (def- st-mov ((rd i64) (rn i64)) -> i64 (a64/enc-add-imm 1 rd rn 0 0))
+
+  ;; Materialize a low 32-bit static image address. The two words keep branch layout constant.
+  (def- st-addr ((rd i64) (value i64)) -> (list i64)
+    (if (or (fx< value 0) (fx> value 4294967295)) (error "AArch64 oracle address outside low 4 GiB")
+      (list (a64/enc-movz 1 rd (fxand value 65535) 0)
+            (a64/enc-movk 1 rd (fxshr value 16) 1))))
+
+  ;; BLR x9 (0xD63F0120). Only the test launcher needs an indirect branch, so the kernel encoder has no BLR API.
+  (def- st-call-x9 () -> i64 3594453280)
+
+  ;; Look up an entry the launcher references, failing closed when the link doesn't define it.
+  (def- st-symbol ((gm (map str i64)) (name str)) -> i64
+    (or (map-get gm name) (error (cat "AArch64 entry missing symbol: " name))))
+
+  ;; Call one linked symbol through x9.
+  (def- st-call ((gm (map str i64)) (name str)) -> (list i64)
+    (append (st-addr 9 (st-symbol gm name)) (list (st-call-x9))))
+
+  ;; Zero all 12 command words, including the observations a hostile call hasn't made yet.
+  (def- st-clear-cmd ((i i64)) -> (list i64)
+    (if (fx= i 12) nil
+      (cons (a64/enc-str-imm 1 (a64/REG-ZR) (a64/REG-SP) (fx* 8 i)) (st-clear-cmd (fx+ i 1)))))
+
+  ;; Compare the opcode in x23 with `n`, branching as `cc` says to `target`.
+  (def- st-op-branch ((n i64) (cc i64) (target str)) -> (list A64Part)
+    (list (A64Words (list (a64/enc-subs-imm 1 (a64/REG-ZR) 23 n 0)))
+          (A64Branch (lambda ((d i64)) -> i64 (a64/enc-bcond cc d)) target)))
+
+  ;; Check the kernel index and load its x0..x3 and d0 arguments from the command.
+  (def- st-kernel ((table i64)) -> (list A64Part)
+    (let ((sp (a64/REG-SP)))
+      (list (A64Words (list (a64/enc-ldr-imm 1 12 sp 8) (a64/enc-subs-imm 1 (a64/REG-ZR) 12 72 0)))
+            (A64Branch (lambda ((d i64)) -> i64 (a64/enc-bcond (a64/CC-CS) d)) "exit")
+            (A64Words (append (st-addr 9 table)
+                              (list (a64/enc-lsl-imm 1 12 12 3) (a64/enc-ldr-reg 1 9 9 12)
+                                    (a64/enc-ldp-off 0 1 sp 16) (a64/enc-ldp-off 2 3 sp 32)
+                                    (a64/enc-ldr-fp-imm 8 0 sp 48) (st-call-x9)))))))
+
+  ;; Keep a kernel result's low 32 bits in `rd`, which is all the driver compares.
+  (def- st-result ((rd i64)) -> i64 (a64/enc-orr-reg 0 rd (a64/REG-ZR) 0))
+
+  ;; AAPCS64 passes the 24 B wrapper state indirectly through x8 on entry or x0 on exit.
+  (def- st-wrapper ((gm (map str i64)) (reg i64) (name str)) -> (list i64)
+    (cons (a64/enc-add-imm 1 reg (a64/REG-SP) 96 0) (st-call gm name)))
+
+  ;; Capture the requested FP register, optionally flip bit 0, then store it in the driver command.
+  (def- st-observe ((gm (map str i64)) (name str) (off i64) (bad bool)) -> (list i64)
+    (append (st-call gm name) (st-flip bad) (list (a64/enc-str-imm 1 0 (a64/REG-SP) off))))
+
+  ;; Install FZ, DN and RTZ with sticky IOC/OFC, record the state, and enter the FP wrapper.
+  (def- st-hostile-enter ((gm (map str i64))) -> (list i64)
+    (append (st-call gm "adsp_a64_read_fpcr") (list (st-mov 24 0))
+              (st-call gm "adsp_a64_read_fpsr") (list (st-mov 25 0) (a64/enc-movz 1 11 960 1)
+                                                      (a64/enc-orr-reg 1 0 24 11))
+              (st-call gm "adsp_a64_write_fpcr") (list (a64/enc-movz 1 0 17 0))
+              (st-call gm "adsp_a64_write_fpsr")
+              (st-observe gm "adsp_a64_read_fpcr" 72 nil)
+              (st-observe gm "adsp_a64_read_fpsr" 88 nil)
+              (st-wrapper gm 8 "adsp_a64_fp_enter")))
+
+  ;; Flip bit 0 of x0 for a planted fault, or leave the observation alone.
+  (def- st-flip ((bad bool)) -> (list i64)
+    (if bad (list (a64/enc-movz 1 11 1 0) (a64/enc-eor-reg 1 0 0 11)) nil))
+
+  ;; Leave the wrapper, record what it restored in cmd[8] and cmd[10], and restore the caller's state.
+  (def- st-hostile-leave ((gm (map str i64)) (fault A64Fault)) -> (list i64)
+    (append (st-wrapper gm 0 "adsp_a64_fp_leave")
+            (st-observe gm "adsp_a64_read_fpcr" 64 (equal fault (A64Fpcr)))
+            (st-observe gm "adsp_a64_read_fpsr" 80 (equal fault (A64Fpsr)))
+            (list (st-mov 0 24)) (st-call gm "adsp_a64_write_fpcr")
+            (list (st-mov 0 25)) (st-call gm "adsp_a64_write_fpsr") (list (st-mov 22 26))))
+
+  ;; Dispatch mmap (2), raw call (3), hostile FP call (4) or wrapped call (5).
+  (def- st-launcher ((gm (map str i64)) (table i64) (fault A64Fault)) -> (list A64Part)
+    (let ((sp (a64/REG-SP)) (zr (a64/REG-ZR)))
+      (append
+        (list (A64Words (append (list (a64/enc-sub-imm 1 sp sp 128 0)) (st-clear-cmd 0)
+                                (list (a64/enc-movz 1 0 4 1)) (st-call gm "a64_start_mmap")))
+              (A64Branch (lambda ((d i64)) -> i64 (a64/enc-cbz 1 0 d)) "exit")
+              (A64Words (list (st-mov 19 0) (st-mov 20 0) (a64/enc-movz 1 21 4 1) (a64/enc-movz 1 22 0 0)))
+              (A64Label "step")
+              (A64Words (append (list (a64/enc-str-imm 1 19 sp 0) (a64/enc-str-imm 1 22 sp 56)
+                                      (st-mov 0 19) (a64/enc-movz 1 1 4 1) (st-mov 2 20)
+                                      (st-mov 3 21) (st-mov 4 sp))
+                                (st-call gm "a64_start_step") (list (st-mov 23 0)))))
+        (st-op-branch 2 (a64/CC-EQ) "allocate")
+        (st-op-branch 3 (a64/CC-EQ) "raw")
+        (st-op-branch 4 (a64/CC-EQ) "hostile")
+        (st-op-branch 5 (a64/CC-NE) "exit")
+        (list (A64Words (st-wrapper gm 8 "adsp_a64_fp_enter")))
+        (st-kernel table)
+        (list (A64Words (append (list (st-result 26)) (st-wrapper gm 0 "adsp_a64_fp_leave") (list (st-mov 22 26))))
+              (A64Branch a64/enc-b "step")
+              (A64Label "raw"))
+        (st-kernel table)
+        (list (A64Words (list (st-result 22)))
+              (A64Branch a64/enc-b "step")
+              (A64Label "hostile")
+              (A64Words (st-hostile-enter gm)))
+        (st-kernel table)
+        (list (A64Words (cons (st-result 26) (st-hostile-leave gm fault)))
+              (A64Branch a64/enc-b "step")
+              (A64Label "allocate")
+              (A64Words (append (list (a64/enc-ldr-imm 0 21 sp 8) (st-mov 0 21))
+                                (st-call gm "a64_start_mmap")
+                                (list (st-mov 20 0) (st-mov 22 0) (a64/enc-subs-imm 1 zr 0 0 0)
+                                      (a64/enc-csel 1 21 zr 21 (a64/CC-EQ)))))
+              (A64Branch a64/enc-b "step")
+              (A64Label "exit")
+              (A64Words (append (list (a64/enc-movz 1 0 1 0)) (st-call gm "a64_start_exit")))
+              (A64Branch a64/enc-b "exit")))))
+
+  ;; Collect local labels in instruction words for PC-relative branches.
+  (def- st-labels ((parts (list A64Part)) (at-word i64) (found (map str i64))) -> (map str i64)
+    (if (null parts) found
+      (match (car parts)
+        ((A64Words ops) (st-labels (cdr parts) (fx+ at-word (len ops)) found))
+        ((A64Label name) (st-labels (cdr parts) at-word (map-put found name at-word)))
+        ((A64Branch _ _) (st-labels (cdr parts) (fx+ at-word 1) found)))))
+
+  ;; Encode the executable part, resolving each branch against the label map.
+  (def- st-emit-code ((parts (list A64Part)) (at-word i64) (loc (map str i64)) (out !strbuf)) -> !strbuf
+    (if (null parts) out
+      (match (car parts)
+        ((A64Words ops) (st-emit-code (cdr parts) (fx+ at-word (len ops)) loc (a64/emit-insns! out ops)))
+        ((A64Label _) (st-emit-code (cdr parts) at-word loc out))
+        ((A64Branch encode target)
+         (let ((dest (map-get loc target)))
+           (if (null dest) (error (cat "unknown AArch64 entry label: " target))
+             (st-emit-code (cdr parts) (fx+ at-word 1) loc
+                           (a64/emit-u32! out (encode (fx- dest at-word))))))))))
+
+  ;; Place the instructions at the ELF entry address and the pointer table at the end of the page.
+  (def st-emit-entry ((base i64) (gm (map str i64)) (fault A64Fault)) -> (res/Result str str)
+    (let* ((fns (oh/list-map (lambda ((name str)) -> i64 (st-symbol gm name)) (oracle-symbols (oracle-kernels) (st-slots))))
+           (table-off (fx- (st-entry-size) (fx* 8 (len fns))))
+           (parts (st-launcher gm (fx+ base table-off) fault))
+           ((code !strbuf) (st-emit-code parts 0 (st-labels parts 0 (map)) (strbuf-new (st-entry-size))))
+           (gap (fx- table-off (strbuf-len code))))
+      (if (fx< gap 0) (res/Err "AArch64 launcher overlaps its pointer table")
+        (res/Ok (strbuf-to-str (oh/pack-offsets! fns (push-zeros! code gap)))))))
+
+  ;; Verify that stdout lines from an oracle binary match every expected line bit for bit.
+  (def check-oracle-lines ((label str) (out str) (expected (list str))) -> str
+    (check-exp-loop label (s/split-lines out) expected))
+
+  ;; Check each expected line occurs verbatim in `lines`.
+  (def- check-exp-loop ((label str) (lines (list str)) (exp (list str))) -> str
+    (cond
+      ((null exp) "")
+      ((not (null (member (car exp) lines))) (check-exp-loop label lines (cdr exp)))
+      (t (cat label ": mismatch for " (sub (car exp) 0 (if (fx< (len (car exp)) 24) (len (car exp)) 24))
+              "\n  expected: " (car exp) "\n  got lines: " (s/trim (string-join lines " | "))))))
+
+  ;; Locate repo root from ALIEN_AUDIO_RT_ROOT or cwd.
+  (def find-repo-root () -> str (!fs-ro !exec)
+    (let ((env-r (or (sh/getenv "ALIEN_AUDIO_RT_ROOT") "")))
+      (if (and (not (equal env-r "")) (sh/file-p (sh/path-join env-r "ext/audio_rt/adsp_abi.h")))
+        env-r
+        (find-root-up (or (sh/cwd) "")))))
+)

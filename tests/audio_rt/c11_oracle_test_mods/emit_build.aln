@@ -1,0 +1,118 @@
+;;; tests/audio_rt/c11_oracle_test_mods/emit_build.aln -- emit_build checks for c11_oracle_test.aln.
+
+(module c11_oracle_test_mods.emit_build
+  (export compute-expected layout-values sub-vals replace-once emit-to-dir)
+  (import result :as res)
+  (import audio_rt_test_helpers :only (hex32))
+  (import audio_rt_ref_helpers :only (section-events))
+  (import sh :as sh)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.emit_c11 :as c11)
+  (import compiler.oracle_helpers :as oh)
+  (import c11_oracle_test_mods.programs :only (compute-w1-expected hex-f32 hex-f64 hex-i16 hex-i32 hex-i64 make-t256 persistent-regions run-gain-case start stereo stereo-split xf-fb-program))
+
+  ;; Compute expected reference lines (GM_F, GM_U, OPS_OUT, OPS_PERSIST, W1_GM, W1_BQ8, W2_SVF16, W1_DLY).
+  (def compute-expected ((pf sc/Program) (pu sc/Program) (po sc/Program)) -> (list str)
+    (let* ((in0 (list (fe/f32-of-bits 1065353217) (fe/f32-of-bits 2141266757) (fe/f32-of-bits 2147483648) (fe/f32-of-bits 1)))
+           (in1 (list 0.25 -0.5 1.0 -2.0))
+           (in2 (list (fe/f32-of-bits 2147483649) 0.0 (fe/f32-of-bits 2147483648) 0.0))
+           (in3 (list 0.5 0.25 -0.75 1.25))
+           (rf (run-gain-case pf (list in0 in1 in2 in3)))
+           (ru (run-gain-case pu (list in0 in1 in2 in3)))
+           (l-gmf (stereo "GM_F" rf))
+           (l-gmu (stereo "GM_U" ru))
+           ;; Full-ops 2-call scenario (12 + 4 frames) matching both oracle drivers.
+           (so0 (start po))
+           (so1 (cdr (sc/sched-table-set po (cdr (sc/sched-table-set po so0 0 (list 0.25 0.5 0.75 1.0))) 1 (make-t256 0 nil))))
+           (so2 (cdr (sc/sched-bank-set po so1 0 (list 0.5 0.25 -0.125 0.1 -0.2))))
+           (so3 (sc/schedstate-with-pos (sc/schedstate-with-cons (sc/schedstate-with-prod so2 4294967293) 4294967293) 4294967293))
+           (b1 (list (sc/make-event 1 0 1 4294967294 0 0.5)
+                     (sc/make-event 2 1 0 4294967295 3 0.0)
+                     (sc/make-event 1 2 0 4294967295 0 1.5)
+                     (sc/make-event 1 2 2 4294967295 0 0.25)))
+           (so4a (cdr (sc/sched-ring-push-n po so3 b1)))
+           ;; Poke 1 corrupt slot at prod (tests drain malformed skip).
+           (so4b (sc/schedstate-with-prod
+                   (sc/schedstate-with-ring so4a
+                     (vec-set (sc/schedstate-ring so4a) (fxand (sc/schedstate-prod so4a) 31)
+                              (sc/make-event 99 9 0 0 0 0.0)))
+                   (fxand (fx+ (sc/schedstate-prod so4a) 1) 4294967295)))
+           (b2 (section-events 0 0 4294967292 (list 1.0 0.0 0.0 0.0 1.5)))
+           (b3 (section-events 0 0 6 (list 0.75 0.125 -0.0625 -0.1 0.2)))
+           (so4 (cdr (sc/sched-ring-push-n po (cdr (sc/sched-ring-push-n po so4b b2)) b3)))
+           (oin0a (list (fe/f32-of-bits 1065353217) (fe/f32-of-bits 2141192193) (fe/f32-of-bits 2139095040) (fe/f32-of-bits 2147483648)
+                        (fe/f32-of-bits 1) 0.5 -1.25 2.0 -0.75 0.125 3.5 -0.25))
+           (oin1a (list (fe/f32-of-bits 2147483649) 1.0 -1.0 (fe/f32-of-bits 2147483648)
+                        0.25 -0.5 0.75 -1.5 1.0 -0.25 0.5 2.0))
+           (oin0b (list 1.0 -0.5 0.25 -0.125))
+           (oin1b (list -0.25 0.75 -1.0 0.5))
+           (ro1 (sc/sched-process po so4 (list oin0a oin1a) 12))
+           (ro2 (sc/sched-process po (sc/schedout-state ro1) (list oin0b oin1b) 4))
+           (stf (sc/schedout-state ro2))
+           (sl (sc/schedstate-slab stf))
+           (sc-reg (ir/kernel-find-region (sc/program-kernel po) (sc/program-sched po)))
+           (sc-cnt (if (null sc-reg) 1 (ir/region-count sc-reg)))
+           (l-out (stereo-split "OPS_OUT" ro1 ro2))
+           (l-per (cat "OPS_PERSIST"
+                       (persistent-regions sl
+                         (list (vec "st_f32" 4 hex-f32) (vec "st_f64" 2 hex-f64)
+                               (vec "st_i32" 4 hex-i32) (vec "st_i64" 2 hex-i64)
+                               (vec "st_i16" 8 hex-i16) (vec "dl" 4 hex-f32)
+                               (vec "blk_sum" 1 hex-f32) (vec "ctl_cnt" 1 hex-i32)
+                               (vec "pr" 2 hex-f32) (vec "pr64" 1 hex-f64)
+                               (vec "tb" 6 hex-f32) (vec "ba" 5 hex-f32)
+                               (vec "bt" 5 hex-f32) (vec "bp" 5 hex-f32)
+                               (vec "bs" 5 hex-f32) (vec "_adsp_blk_1_0" 4 hex-f32)
+                               (vec (sc/program-stats po) 5 hex-i64) (vec (sc/program-sched po) sc-cnt hex-i32)))
+                       " " (hex32 (sc/schedstate-prod stf))
+                       " " (hex32 (sc/schedstate-cons stf))
+                       " " (hex32 (sc/schedstate-pos stf)))))
+      (append (list l-gmf l-gmu l-out l-per) (compute-w1-expected))))
+
+  ;; Keep the driver layout order fixed. AArch64 uses the 20 words beginning at index 4.
+  (def layout-values ((pf sc/Program) (po sc/Program)) -> (list i64)
+    (let* ((lf (sc/program-layout pf))
+           (sc-reg (ir/kernel-find-region (sc/program-kernel po) (sc/program-sched po)))
+           (sc-cnt (if (null sc-reg) 1 (ir/region-count sc-reg)))
+           (bq (kw1/w1-biquad8 t))
+           (xf (xf-fb-program)))
+      (append
+        (list (lay/layout-hash lf) (lay/layout-slab-bytes lf) (lay/layout-slab-align lf)
+              (oh/region-offset pf (sc/program-stats pf)) (oh/region-offset po (sc/program-ring po)))
+        (oh/region-offsets po '("st_f32" "st_f64" "st_i32" "st_i64" "st_i16" "dl" "blk_sum" "ctl_cnt"
+                                "pr" "pr64" "tb" "ba" "bt" "bp" "bs" "_adsp_blk_1_0"))
+        (list (oh/region-offset po (sc/program-stats po)) (oh/region-offset po (sc/program-sched po)) sc-cnt)
+        (oh/region-offsets bq '("st_bq8" "xf_bq8" "hist_bq8" "bk_0_act" "bk_0_tgt" "bk_0_pnd"))
+        (list (oh/region-offset bq (sc/program-sched bq)) (oh/region-offset xf "dl_dl_0")
+              (oh/region-offset xf (sc/program-sched xf)) (oh/region-offset (kw1/w2-svf16 t) "st_svf16")))))
+
+  ;; Take `n` layout values after skipping `skip` of them.
+  (def sub-vals ((xs (list i64)) (skip i64) (n i64)) -> (list i64)
+    (cond ((null xs) nil)
+          ((fx> skip 0) (sub-vals (cdr xs) (fx- skip 1) n))
+          ((fx= n 0) nil)
+          (t (cons (car xs) (sub-vals (cdr xs) 0 (fx- n 1))))))
+
+  ;; Replace the first occurrence of `old` in `text`, or return "" when it doesn't occur.
+  (def replace-once ((text str) (old str) (new str)) -> str
+    (let ((i (string-find text old 0)))
+      (if (fx< i 0) "" (cat (sub text 0 i) new (sub text (fx+ i (len old)) (len text))))))
+
+  ;; Emit a Program's C11 source and header into `dir/<name>.{c,h}`.
+  (def emit-to-dir ((p sc/Program) (dir str)) -> str !fs
+    (let ((nm (ir/kernel-name (sc/program-kernel p))))
+      (match (c11/emit-c11 p)
+        ((res/Err m) m)
+        ((res/Ok src)
+         (match (c11/emit-c11-header p)
+           ((res/Err m) m)
+           ((res/Ok hdr)
+            (if (equal src "") (cat "emit-c11 returned empty C for " nm)
+              (progn (write-file (sh/path-join dir (cat nm ".c")) src)
+                     (write-file (sh/path-join dir (cat nm ".h")) hdr)
+                     ""))))))))
+)

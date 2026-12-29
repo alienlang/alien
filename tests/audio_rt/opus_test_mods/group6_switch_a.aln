@@ -1,0 +1,184 @@
+;;; tests/audio_rt/opus_test_mods/group6_switch_a.aln -- group6_switch_a checks for opus_test.aln.
+
+(module opus_test_mods.group6_switch_a
+  (export celt-packets check-celt-silence check-switches refuses-switch switch-digest check-switch-detours make-switchstep)
+  (import result :as res)
+  (import crypto :as cr)
+  (import audio_rt.opus_toc :as toc)
+  (import audio_rt.opus_rc :as rc)
+  (import audio_rt.opus_celt_enc :as cenc)
+  (import audio_rt.opus :as opus)
+  (import opus_test_mods.support :only (check-opus-digest err-is-p ok-let rep-list))
+  (import opus_test_mods.group6_enc_a :only (fill-const-f64 fill-sine-440))
+  (import opus_test_mods.group6_levels_a :only (energies gen-level-pcm))
+
+  ;; Encode the PCM `blocks` of `nsam` frames in order and return the packets, or nil on an error.
+  (def celt-packets ((enc opus/OpusEncoder) (blocks (list f64-vec)) (nsam i64) (acc (list str))) -> (list str)
+    (if (null blocks)
+      (reverse acc)
+      (ok-let ((ep (opus/opus-encode-packet enc (car blocks) nsam)))
+        (celt-packets (opus/opusencodedpacket-encoder ep) (cdr blocks) nsam (cons (opus/opusencodedpacket-bytes ep) acc)))))
+
+  ;; Decode `pkts` in order. True when every packet starts with the silence flag and every sample is exactly 0.
+  (def- silent-stream-p ((dec opus/OpusDecoder) (pkts (list str))) -> bool
+    (if (null pkts)
+      t
+      (ok-let ((dp (opus/opus-decode-packet dec (car pkts))))
+        (let ((v (opus/opusdecodedpacket-samples dp)))
+          (bind (e _b _d) (energies v v 0 (f64-vec-len v) 0.0 0.0 0.0)
+            (and (fx= (byte (car pkts) 1) 255) (fx= (byte (car pkts) 2) 254) (f64= e 0.0)
+                 (silent-stream-p (opus/opusdecodedpacket-decoder dp) (cdr pkts))))))))
+
+  ;; A CELT stream that starts with digital silence decodes to exact silence.
+  (def- check-celt-silence-case ((bw toc/OpusBw) (ch i64) (nsam i64) (br i64)) -> bool
+    (let ((z (f64-vec-make (fx* nsam ch) 0.0)))
+      (ok-let ((enc (opus/opus-encoder-new ch (toc/ModeCelt) bw br))
+               (dec (opus/opus-decoder-new ch)))
+        (let ((pkts (celt-packets enc (list z z z) nsam nil)))
+          (and (fx= (length pkts) 3) (silent-stream-p dec pkts))))))
+
+  ;; Digest of fullband CELT packets `from..` for the PCM `blocks` of `nsam` frames.
+  (def- celt-digest ((ch i64) (nsam i64) (br i64) (blocks (list f64-vec)) (from i64)) -> str
+    (match (opus/opus-encoder-new ch (toc/ModeCelt) (toc/BwFb) br)
+      ((res/Err _) "")
+      ((res/Ok enc) (cr/sha256-hex (bytes-concat (drop-packets (celt-packets enc blocks nsam nil) from))))))
+
+  ;; Copy the right channel of stereo `src` into the silent block `dst`.
+  (def- copy-right ((dst !f64-vec) (src f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (f64-vec-len src)) dst (copy-right (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 2))))
+
+  ;; `pkts` without the first `n`.
+  (def- drop-packets ((pkts (list str)) (n i64)) -> (list str)
+    (if (or (fx<= n 0) (null pkts)) pkts (drop-packets (cdr pkts) (fx- n 1))))
+
+  ;; Bits that `celt-encode-with-ec` writes for `n` samples of silence into a fresh range coder: 1 when it refuses, 16 with the flag.
+  (def- silence-bits ((n i64) (lm i64) (nb-bytes i64) (start i64)) -> i64
+    (bind (_st enc) (cenc/celt-encode-with-ec (cenc/celt-enc-new 1) (f64-vec-make n 0.0) lm nb-bytes start 21 (rc/ec-enc-init 40))
+      (rc/ec-enc-tell enc)))
+
+  ;; Leading silence is exact, and the CELT packets below keep the bytes they had before the silence flag: short and long silence
+  ;; after sound (long enough for the energies to reach their floor), loud and quiet sound after leading silence, an almost silent
+  ;; start, and starts with sound only in the second half, in the right channel or in the first or very last sample.
+  (def check-celt-silence () -> bool
+    (let ((z (f64-vec-make 960 0.0))
+          (s (fill-sine-440 (f64-vec-make 960 0.0) 0 960 0.45))
+          (quiet (fill-sine-440 (f64-vec-make 960 0.0) 0 960 0.0009))
+          (tiny (f64-vec-set (f64-vec-make 960 0.0) 959 1e-9))
+          (right (copy-right (f64-vec-make 1920 0.0) (fill-sine-440 (f64-vec-make 1920 0.0) 0 1920 0.45) 1))
+          (first (f64-vec-set (f64-vec-make 960 0.0) 0 0.5))
+          (last-right (f64-vec-set (f64-vec-make 1920 0.0) 1919 0.5))
+          (late (fill-sine-440 (f64-vec-make 1920 0.0) 960 1920 0.45)))
+      (and (fx= (silence-bits 480 2 40 0) 16)
+           ;; Bad `lm`, bad `nb-bytes` and short input are refused, and only a frame from band 0 on has the flag.
+           (fx= (silence-bits 1920 4 40 0) 1) (fx= (silence-bits 480 -1 40 0) 1)
+           (fx= (silence-bits 480 2 1 0) 1) (fx= (silence-bits 480 2 1276 0) 1)
+           (fx= (silence-bits 479 2 40 0) 1)
+           (fx> (silence-bits 480 2 40 17) 16)
+           (equal (celt-digest 1 960 64000 (list (fill-const-f64 (f64-vec-make 960 0.0) 0 960 (bits->f64 (u64-shl 1 63))) z) 0)
+                  (celt-digest 1 960 64000 (list z z) 0))
+           (check-celt-silence-case (toc/BwFb) 1 120 6000) (check-celt-silence-case (toc/BwFb) 2 240 32000)
+           (check-celt-silence-case (toc/BwNb) 2 480 6000) (check-celt-silence-case (toc/BwWb) 1 960 16000)
+           ;; Hybrid packets have no silence flag, because SILK symbols come first.
+           (check-opus-digest 1 (toc/ModeHybrid) (toc/BwFb) 48000 z "4f1d9d820d025ef304821b1369da46139f4dbab09e466348cb080eb326660cd2")
+           (equal (celt-digest 1 960 64000 (list s z z z) 0) "1896659152d42490484cae414827ec801a2bd61dc30e0e73c9ee9a5d1019a6e3")
+           (equal (celt-digest 1 480 6000 (cons s (rep-list 45 z nil)) 0) "164b94a1edec07343ad3ac724d5cfd36bbd612d10eef5f6c2e287dedb017303c")
+           (equal (celt-digest 1 960 64000 (list z z s s) 2) "faa51ae3ac43961ae94e15e33723192d1cf27d17eacc79721e66acc2e53b114d")
+           (equal (celt-digest 1 960 12000 (list z z quiet quiet) 2) "d26aea3c8ef1581c1f160edd574f12396b6d11749e6bd77d60e0e3161a041be5")
+           (equal (celt-digest 1 960 64000 (list tiny z) 0) "eb5cf12bd2f4b43f86cee8f19d98fb462fa1e3a4ec24b1a777a16045ad7613d8")
+           (equal (celt-digest 2 960 64000 (list late) 0) "7f296ec5b3c58420161eec2373b1012715e8bdf00a511206bffff3294a1f31a6")
+           (equal (celt-digest 2 960 64000 (list right) 0) "845bfbfef0fd66b3a1fc6820afd2493b44ce62092a9d8907495fe7cf718283b7") (equal (celt-digest 1 960 64000 (list first) 0) "e6c8640b9e53620657dc629a473b215ba21561c402d3dd286a2074d204d851f2")
+           (equal (celt-digest 2 960 64000 (list last-right) 0) "1d884dde277a94a8a1cf92ddeb7b92fc9150ae0a4938227e2b8b47cbdf977354"))))
+
+  ;; One part of a stream with changing settings: three frames of `nsam`, each with at most `max-err` times the input energy as error.
+  (struct SwitchStep
+    (mode toc/OpusMode)
+    (bw toc/OpusBw)
+    (rate i64)
+    (nsam i64)
+    (max-err f64))
+
+  ;; Encode and decode `n` frames of the test chord from frame `at` on and check the error of each against the input `delay` samples
+  ;; earlier. Returns the encoder and decoder after them, or nil.
+  (def- switch-frames ((enc opus/OpusEncoder) (dec opus/OpusDecoder) (ch i64) (st SwitchStep) (at i64) (delay i64) (n i64))
+    -> (? (pair opus/OpusEncoder opus/OpusDecoder))
+    (if (fx= n 0)
+      (cons enc dec)
+      (let* ((nsam (switchstep-nsam st)) (tot (fx* nsam ch)))
+        (ok-let ((ep (opus/opus-encode-packet enc (gen-level-pcm nsam ch 3 at 0 (f64-vec-make tot 0.0)) nsam))
+                 (dp (opus/opus-decode-packet dec (opus/opusencodedpacket-bytes ep))))
+          (bind (e-in _out e-diff)
+            (energies (gen-level-pcm nsam ch 3 (fx- at delay) 0 (f64-vec-make tot 0.0)) (opus/opusdecodedpacket-samples dp)
+                      0 tot 0.0 0.0 0.0)
+            (if (or (and (fx> at 1000) (f64> e-diff (f64* (switchstep-max-err st) e-in)))
+                    ;; CELT packets fill their bitrate.
+                    (and (equal (toc/mode-name (switchstep-mode st)) "celt")
+                         (not (fx= (len (opus/opusencodedpacket-bytes ep)) (fx+ 1 (fx/ (fx* (switchstep-rate st) nsam) 384000))))))
+              nil
+              (switch-frames (opus/opusencodedpacket-encoder ep) (opus/opusdecodedpacket-decoder dp) ch st (fx+ at nsam) delay
+                             (fx- n 1))))))))
+
+  ;; Run all `steps` in one stream from frame `at` on. The delay must stay `delay`.
+  (def- switch-steps ((enc opus/OpusEncoder) (dec opus/OpusDecoder) (ch i64) (steps (list SwitchStep)) (at i64) (delay i64)) -> bool
+    (if (null steps)
+      (fx= (opus/opus-encoder-delay (opus/opus-encoder-reset enc)) delay)
+      (let ((st (car steps)))
+        (ok-let ((e1 (opus/opus-encoder-switch enc (switchstep-mode st) (switchstep-bw st) (switchstep-rate st))))
+          (let ((r (switch-frames e1 dec ch st at delay 3)))
+            (if (or (null r) (not (fx= (opus/opus-encoder-delay e1) delay)))
+              nil
+              (switch-steps (car r) (cdr r) ch (cdr steps) (fx+ at (fx* 3 (switchstep-nsam st))) delay)))))))
+
+  ;; Start a stream with the first step and run all of them.
+  (def check-switches ((ch i64) (delay i64) (steps (list SwitchStep))) -> bool
+    (let ((st (car steps)))
+      (ok-let ((enc (opus/opus-encoder-new ch (switchstep-mode st) (switchstep-bw st) (switchstep-rate st)))
+               (dec (opus/opus-decoder-new ch)))
+        (switch-steps enc dec ch steps 0 delay))))
+
+  ;; True when a stream refuses to change from one setting to the other, with exactly `want`.
+  (def refuses-switch ((m0 toc/OpusMode) (b0 toc/OpusBw) (m1 toc/OpusMode) (b1 toc/OpusBw) (rate i64) (want str)) -> bool
+    (ok-let ((enc (opus/opus-encoder-new 1 m0 b0 24000)))
+      (err-is-p (opus/opus-encoder-switch enc m1 b1 rate) want)))
+
+  ;; Encode three blocks of test signal `kind` for each step from frame `at` on and return all packets, or nil on an error.
+  (def- switch-packets ((enc opus/OpusEncoder) (ch i64) (kind i64) (steps (list SwitchStep)) (at i64) (k i64) (acc (list str))) -> (list str)
+    (cond
+      ((null steps) (reverse acc))
+      ((fx= k 3) (switch-packets enc ch kind (cdr steps) at 0 acc))
+      (t
+       (let* ((st (car steps)) (nsam (switchstep-nsam st)))
+         (ok-let ((e1 (if (fx= k 0) (opus/opus-encoder-switch enc (switchstep-mode st) (switchstep-bw st) (switchstep-rate st)) (res/Ok enc)))
+                  (ep (opus/opus-encode-packet e1 (gen-level-pcm nsam ch kind at 0 (f64-vec-make (fx* nsam ch) 0.0)) nsam)))
+           (switch-packets (opus/opusencodedpacket-encoder ep) ch kind steps (fx+ at nsam) (fx+ k 1)
+                           (cons (opus/opusencodedpacket-bytes ep) acc)))))))
+
+  ;; Digest of the packets of a stream that goes through `steps`.
+  (def switch-digest ((ch i64) (kind i64) (steps (list SwitchStep))) -> str
+    (let ((st (car steps)))
+      (match (opus/opus-encoder-new ch (switchstep-mode st) (switchstep-bw st) (switchstep-rate st))
+        ((res/Err _) "")
+        ((res/Ok enc) (cr/sha256-hex (bytes-concat (switch-packets enc ch kind steps 0 0 nil)))))))
+
+  ;; Packets for the 20 ms PCM `blocks` after a change of `enc` to another setting and back, or nil on an error.
+  (def- detour-packets ((enc opus/OpusEncoder) (mode toc/OpusMode) (bw toc/OpusBw) (blocks (list f64-vec))) -> (list str)
+    (ok-let ((away (opus/opus-encoder-switch enc mode bw 24000))
+             (back (opus/opus-encoder-switch away (opus/opusencoder-mode enc) (opus/opusencoder-bw enc) (opus/opusencoder-bitrate enc))))
+      (celt-packets back blocks 960 nil)))
+
+  ;; True when a stream in one setting keeps its bytes although it changes to the other and back between two packets.
+  (def- no-trace-p ((ch i64) (m0 toc/OpusMode) (b0 toc/OpusBw) (m1 toc/OpusMode) (b1 toc/OpusBw)) -> bool
+    (let ((pcm (gen-level-pcm 960 ch 3 0 0 (f64-vec-make (fx* 960 ch) 0.0))))
+      (ok-let ((enc (opus/opus-encoder-new ch m0 b0 64000))
+               (ep (opus/opus-encode-packet enc pcm 960)))
+        (let* ((e1 (opus/opusencodedpacket-encoder ep))
+               (want (celt-packets e1 (list pcm pcm) 960 nil)))
+          (and (fx= (length want) 2)
+               (equal (bytes-concat want) (bytes-concat (detour-packets e1 m1 b1 (list pcm pcm)))))))))
+
+  ;; Settings that no packet had leave no trace in the stream, because decoders never saw them.
+  (def check-switch-detours () -> bool
+    (let ((s (toc/ModeSilk)) (h (toc/ModeHybrid)) (c (toc/ModeCelt)))
+      (and (no-trace-p 1 c (toc/BwFb) c (toc/BwNb)) (no-trace-p 2 c (toc/BwFb) c (toc/BwWb))
+           (no-trace-p 2 h (toc/BwFb) h (toc/BwSwb)) (no-trace-p 1 h (toc/BwFb) s (toc/BwWb))
+           (no-trace-p 2 s (toc/BwWb) h (toc/BwFb)))))
+)

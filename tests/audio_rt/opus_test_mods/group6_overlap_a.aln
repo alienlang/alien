@@ -1,0 +1,126 @@
+;;; tests/audio_rt/opus_test_mods/group6_overlap_a.aln -- group6_overlap_a checks for opus_test.aln.
+
+(module opus_test_mods.group6_overlap_a
+  (export check-attacks check-silk-packet-hashes check-rc-and-decoder-bounds)
+  (import audio_rt.opus_toc :as toc)
+  (import audio_rt.opus_rc :as rc)
+  (import audio_rt.opus_celt_tables :as ct)
+  (import audio_rt.opus_silk_enc :as senc)
+  (import audio_rt.opus_silk_dec :as sdec)
+  (import audio_rt.opus_celt_enc :as cenc)
+  (import audio_rt.opus_celt_dec :as cdec)
+  (import audio_rt.opus :as opus)
+  (import opus_test_mods.support :only (check-opus-digest check-silk-digest mk-bytes noise-at ok-let test-pcm))
+  (import opus_test_mods.group6_enc_a :only (fill-const-f64 fill-sine-440))
+  (import opus_test_mods.group6_switch_a :only (celt-packets check-switches make-switchstep))
+  (import opus_test_mods.group6_attack_a :only (check-attack check-attack-detector short-block-digits))
+  (import opus_test_mods.group6_attack_b :only (check-low-rate-peaks))
+  (import opus_test_mods.group6_tone_a :only (check-plain-allocation check-tiny-packets check-tone-bursts))
+  (import opus_test_mods.group6_tone_b :only (check-tone-gate check-tone-limits))
+
+  ;; Fill a 20 ms mono block from sample `off` on with noise at 0.05 in the first packet, then 0.001 for 120 samples and 0.11 after that.
+  (def- fill-overlap ((v !f64-vec) (off i64) (i i64)) -> f64-vec
+    (if (fx>= i (f64-vec-len v))
+      v
+      (let ((k (fx+ off i)))
+        (fill-overlap (f64-vec-set v i (f64* (cond ((fx< k 960) 0.05) ((fx< k 1080) 0.001) (t 0.11)) (noise-at k))) off (fx+ i 1)))))
+
+  ;; The mono overlap sound in the right channel of a stereo block, with the left channel silent.
+  (def- fill-overlap-right ((v !f64-vec) (src f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (f64-vec-len src))
+      v
+      (fill-overlap-right (f64-vec-set v (fx+ (fx* i 2) 1) (f64-vec-ref src i)) src (fx+ i 1))))
+
+  ;; The overlap from the packet before counts in the mean an attack has to beat, in each channel on its own. Noise that dips for 2.5 ms
+  ;; and comes back at twice its old level isn't an attack, even though the quiet block alone would make it look like one: zeroing the
+  ;; overlap flips `00` to `01` in mono, and zeroing only the right channel's overlap does the same when the sound is only there.
+  (def- check-overlap-energy () -> bool
+    (let ((a (fill-overlap (f64-vec-make 960 0.0) 0 0))
+          (b (fill-overlap (f64-vec-make 960 0.0) 960 0)))
+      (ok-let ((mono (opus/opus-encoder-new 1 (toc/ModeCelt) (toc/BwFb) 64000))
+               (stereo (opus/opus-encoder-new 2 (toc/ModeCelt) (toc/BwFb) 128000)))
+        (and (equal (short-block-digits (celt-packets mono (list a b) 960 nil) "") "00")
+             (equal (short-block-digits (celt-packets stereo (list (fill-overlap-right (f64-vec-make 1920 0.0) a 0)
+                                                                    (fill-overlap-right (f64-vec-make 1920 0.0) b 0)) 960 nil) "")
+                    "00")))))
+
+  ;; Attacks keep their place in CELT and Hybrid packets, ordinary sound keeps its bit allocation, and a steady chord is coded with full frequency resolution.
+  (def check-attacks () -> bool
+    (and (check-attack-detector) (check-low-rate-peaks) (check-tone-bursts) (check-tiny-packets) (check-plain-allocation) (check-tone-gate) (check-tone-limits) (check-overlap-energy)
+         (check-attack (toc/ModeCelt) 1 960 64000) (check-attack (toc/ModeCelt) 2 480 96000) (check-attack (toc/ModeHybrid) 1 960 64000)
+         (check-attack (toc/ModeHybrid) 2 960 128000) (check-attack (toc/ModeHybrid) 1 480 96000)
+         (check-switches 1 120 (list (make-switchstep (toc/ModeCelt) (toc/BwFb) 64000 960 0.006)))))
+
+  ;; Verify pinned bit-exact SILK & Opus WB/NB/Hybrid packet SHA-256 digests match reference encoder.
+  (def check-silk-packet-hashes () -> bool
+    (let ((p0 (fill-const-f64 (f64-vec-make 960 0.0) 0 960 0.0))
+          (p01 (fill-const-f64 (f64-vec-make 960 0.0) 0 960 0.01))
+          (pm01 (fill-const-f64 (f64-vec-make 960 0.0) 0 960 -0.01))
+          (p25 (fill-const-f64 (f64-vec-make 960 0.0) 0 960 0.25))
+          (p50 (fill-const-f64 (f64-vec-make 960 0.0) 0 960 0.5))
+          (psin (fill-sine-440 (f64-vec-make 960 0.0) 0 960 0.45))
+          (gp1 (test-pcm 960 1))
+          (gp2 (test-pcm 960 2)))
+      (and (check-silk-digest 16 p0 32 "9bf1cf568339ba9ddc4251ed852aed1ce1ee8e720c03ffadc37dacfafbbc5a37")
+           (check-silk-digest 16 p01 32 "f6081255d30623e5f3084ec9c11f34db91ce89ca23ddafdef26eb85736958a4f")
+           (check-silk-digest 16 pm01 32 "cb474dbaa58ec4948818808eadb2b61859539fb140a03ff138bee3c3d4f39691")
+           (check-silk-digest 16 p25 32 "abe99e765ac04d02c20084686b62e9c840b73ac11042c07ab006b1e2e4384d9e")
+           (check-silk-digest 16 p50 32 "7699d6aec32e7d4143b0a3e89cbe7a8902217f5e8e2a19b6a94638af45407185")
+           (check-silk-digest 16 psin 32 "d3dbb65d0d84060fcea69964fb0bd54cc4a756750b39f79122e553f3aa55d28f")
+           (check-silk-digest 8 psin 16 "58fdef5b6ff50a9491107422fe71cb223f279592cce4da5463f3f04d7e70c5e6")
+           (check-opus-digest 1 (toc/ModeSilk) (toc/BwWb) 24000 psin
+                              "5e063168dc5d5c0068e475d7f01f74d3a68c02a804a586277e7dbb319ce19cf7")
+           (check-opus-digest 1 (toc/ModeSilk) (toc/BwNb) 16000 psin
+                              "55a6819307a9d96ef7a3a6e7f7b23361aebba290996edfcb3619e2437976daeb")
+           (check-opus-digest 1 (toc/ModeHybrid) (toc/BwFb) 48000 psin
+                              "6116b826001990c2c1b6dfd63820c4f2c1e151038d13c9b2f3173a92e1d9fa73")
+           (check-opus-digest 1 (toc/ModeHybrid) (toc/BwFb) 48000 gp1
+                              "a3e386284c322437ce5bad7981e11b91ac2e2d16094843d6fd390a8671c7c7e9")
+           (check-opus-digest 2 (toc/ModeHybrid) (toc/BwFb) 64000 gp2
+                              "9699fcd74ef36f5eaf7a83622328eaabfa1605d93aa3c9297cd6da55480eb69c"))))
+
+  ;; Verify range-coder ICDF/tell-frac/patch bounds and CELT/SILK decoder entrypoint validation fail closed.
+  (def check-rc-and-decoder-bounds () -> bool
+    (let* ((ff (mk-bytes 4 255))
+           (unterm (i64-vec-from-list (list 128 64)))
+           (good-icdf (i64-vec-from-list (list 128 0)))
+           (d-unterm (bind (_s d1) (rc/ec-dec-icdf (rc/ec-dec-init ff) unterm 0 8) (rc/ecdec-error d1)))
+           (d-neg-idx (bind (_s d1) (rc/ec-dec-icdf (rc/ec-dec-init ff) good-icdf -1 8) (rc/ecdec-error d1)))
+           (d-oob-idx (bind (_s d1) (rc/ec-dec-icdf (rc/ec-dec-init ff) good-icdf 9 8) (rc/ecdec-error d1)))
+           (d-bad-ftb (bind (_s d1) (rc/ec-dec-icdf (rc/ec-dec-init ff) good-icdf 0 31) (rc/ecdec-error d1)))
+           (d-zero-rng (rc/ec-dec-update (rc/ec-dec-init (mk-bytes 2 0)) 1 1 2))
+           (tf-zero (rc/ec-dec-tell-frac d-zero-rng))
+           (e-patch0 (rc/ecenc-error (rc/ec-enc-patch-initial-bits (rc/ec-enc-init 16) 1 0)))
+           (e-patch9 (rc/ecenc-error (rc/ec-enc-patch-initial-bits (rc/ec-enc-init 16) 1 9)))
+           (e-icdf-oob (rc/ecenc-error (rc/ec-enc-icdf (rc/ec-enc-init 16) 5 good-icdf 0 8)))
+           (e-uint-bad (rc/ecenc-error (rc/ec-enc-uint (rc/ec-enc-init 16) 3 2)))
+           (b8 (bytes-concat (list (bytes-byte 18) (bytes-byte 52) (bytes-byte 86) (bytes-byte 120)
+                                   (bytes-byte 154) (bytes-byte 188) (bytes-byte 222) (bytes-byte 240))))
+           (b16 (cat b8 (bytes-concat (list (bytes-byte 17) (bytes-byte 34) (bytes-byte 51) (bytes-byte 68)
+                                            (bytes-byte 85) (bytes-byte 102) (bytes-byte 119) (bytes-byte 136)))))
+           (c-bad-lm (bind (p _s _d) (cdec/celt-decode-frame (cdec/celt-dec-new 1) (rc/ec-dec-init "abcd") 4 5 0 21 1 nil) (f64-vec-len p)))
+           (c-bad-end (bind (p _s _d) (cdec/celt-decode-frame (cdec/celt-dec-new 1) (rc/ec-dec-init "abcd") 4 2 0 25 1 nil) (f64-vec-len p)))
+           (c-eq-band (bind (p _s _d) (cdec/celt-decode-frame (cdec/celt-dec-new 1) (rc/ec-dec-init b8) 8 0 0 0 1 nil) (f64-vec-len p)))
+           (c-eq-hyb (bind (p _s _d) (cdec/celt-decode-frame (cdec/celt-dec-new 1) (rc/ec-dec-init b8) 8 2 17 17 1 nil) (f64-vec-len p)))
+           (c-b19-21 (bind (p _s _d) (cdec/celt-decode-frame (cdec/celt-dec-new 2) (rc/ec-dec-init b16) 16 2 19 21 2 nil) (f64-vec-len p)))
+           (c-b20-21 (bind (p _s _d) (cdec/celt-decode-frame (cdec/celt-dec-new 2) (rc/ec-dec-init b16) 16 2 20 21 2 nil) (f64-vec-len p)))
+           (s-bad-fs (bind (p _s _d) (sdec/silk-decode-packet-frame (sdec/silk-dec-new 1) (rc/ec-dec-init "abcd") 0 40 1 nil) (f64-vec-len p)))
+           (s-bad-dur (bind (p _s _d) (sdec/silk-decode-packet-frame (sdec/silk-dec-new 1) (rc/ec-dec-init "abcd") 16 -20 1 nil) (f64-vec-len p)))
+           (ce-short (bind (b _s) (cenc/celt-encode-frame (cenc/celt-enc-new 1) (f64-vec-make 4 0.0) 0 16 21) (len b)))
+           (ce-bad-lm (bind (b _s) (cenc/celt-encode-frame (cenc/celt-enc-new 1) (f64-vec-make 960 0.0) 4 16 21) (len b)))
+           (ce-eq (bind (_s e1) (cenc/celt-encode-with-ec (cenc/celt-enc-new 1) (f64-vec-make 480 0.0) 2 16 17 17 (rc/ec-enc-init 16)) (rc/ec-enc-tell e1)))
+           (se-short (bind (b _s) (senc/silk-encode-frame (senc/silk-enc-new 1 16) (f64-vec-make 4 0.0) 40 32) (len b)))
+           (se-bad-dur (bind (b _s) (senc/silk-encode-frame (senc/silk-enc-new 1 16) (f64-vec-make 960 0.0) 15 32) (len b)))
+           (dp-bad (bind (yv yy _d) (ct/celt-decode-pulses 0 1 (rc/ec-dec-init "abcd")) (fx+ (i64-vec-len yv) yy)))
+           (ep-bad (rc/ec-enc-tell (ct/celt-encode-pulses (i64-vec-make 1 0) 4 2 (rc/ec-enc-init 16))))
+           (rot-bad (f64-vec-len (ct/celt-exp-rotation (f64-vec-make 8 1.0) 0 8 1 0 1 1))))
+      (and d-unterm d-neg-idx d-oob-idx d-bad-ftb
+           (fx= tf-zero (fxshl (rc/ec-dec-tell d-zero-rng) 3))
+           e-patch0 e-patch9 e-icdf-oob e-uint-bad
+           (fx= c-bad-lm 0) (fx= c-bad-end 0) (fx= c-eq-band 0) (fx= c-eq-hyb 0)
+           (fx= c-b19-21 960) (fx= c-b20-21 960)
+           (fx= s-bad-fs 0) (fx= s-bad-dur 0)
+           (fx= ce-short 0) (fx= ce-bad-lm 0) (fx= ce-eq 1)
+           (fx= se-short 0) (fx= se-bad-dur 0)
+           (fx= dp-bad 0) (fx= ep-bad 1) (fx= rot-bad 8))))
+)

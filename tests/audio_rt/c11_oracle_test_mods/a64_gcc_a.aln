@@ -1,0 +1,193 @@
+;;; tests/audio_rt/c11_oracle_test_mods/a64_gcc_a.aln -- a64_gcc_a checks for c11_oracle_test.aln.
+
+(module c11_oracle_test_mods.a64_gcc_a
+  (export run-a64-qemu gcc-werror-kernels gcc-contract-check asm-body-check gcc-freestanding-specs gcc-compile-error)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt_pool_helpers :only (SubJob SubRes job pool-results))
+  (import compiler.oracle_helpers :only (oracle-symbols))
+  (import compiler.oracle_helpers :as oh)
+  (import c11_oracle_test_mods.oracle_support :only (first-error))
+  (import c11_oracle_test_mods.programs :only (start))
+  (import c11_oracle_test_mods.emit_build :only (emit-to-dir replace-once))
+  (import c11_oracle_test_mods.audits_a :only (freestanding-argv oracle-kernels))
+  (import c11_oracle_test_mods.audits_b :only (A64Clean A64Fault A64Fpcr A64Fpsr find-qemu))
+  (import c11_oracle_test_mods.st_launcher :only (check-oracle-lines st-emit-entry st-entry-size st-slots))
+  (import c11_oracle_test_mods.headers_x64 :only (kernel-files))
+
+  ;; Read the exact audited objects in kernel order.
+  (def- read-kernels ((paths (list str))) -> (list str) !fs-ro
+    (if (null paths) nil (cons (read-file (car paths)) (read-kernels (cdr paths)))))
+
+  ;; Link the wrapper and the Alien oracle with the audited kernels, then run them under qemu.
+  (def- link-run-start ((qemu str) (dir str) (tag str) (o-fp str) (o-s str) (kernels (list str))
+                        (fault A64Fault))
+      -> (tuple i64 str str) (!fs !fs-ro !exec)
+    (oh/run-a64-oracle qemu (sh/path-join dir (cat "oracle_a64_" tag)) "/bin/chmod" "AArch64 static ELF link failed: "
+      (cons (read-file o-fp) (cons (read-file o-s) kernels)) (st-entry-size)
+             (append '("a64_start_mmap" "a64_start_step" "a64_start_exit"
+                       "adsp_a64_fp_enter" "adsp_a64_fp_leave" "adsp_a64_read_fpcr" "adsp_a64_read_fpsr"
+                       "adsp_a64_write_fpcr" "adsp_a64_write_fpsr")
+                     (oracle-symbols (oracle-kernels) (st-slots)))
+             (lambda ((base i64) (symbols (map str i64))) -> (res/Result str str) (st-emit-entry base symbols fault))))
+
+  ;; Require FPCR/FPSR faults to exit at the first hostile call, with driver exit 19.
+  (def- start-fault ((qemu str) (dir str) (kernels (list str)) (o-fp str) (o-s str)
+                     (tag str) (fault A64Fault)) -> str (!fs !fs-ro !exec)
+    (let ((rr (link-run-start qemu dir tag o-fp o-s kernels fault)))
+      (if (and (fx= (at rr 0) 19) (s/contains (at rr 1) "A64_FAIL"))
+        ""
+        (cat "planted fault " tag " wasn't killed at exit 19 (exit " (str (at rr 0)) "): "
+             (at rr 1) (at rr 2)))))
+
+  ;; Run the audited AArch64 objects under QEMU with the real FP wrapper and both FP faults.
+  (def run-a64-qemu ((clang str) (root str) (dir str) (expected (list str))) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let ((qemu (find-qemu)))
+      (if (equal qemu "")
+        (progn (print "[SKIP] AArch64 C11 live differential check: qemu-aarch64 not found") "")
+        (let* ((o-fp (sh/path-join dir "q_fp.o"))
+               (o-st-s (sh/path-join dir "q_start_s.o"))
+               (kernels (read-kernels (kernel-files dir "_a64_gnu.o")))
+               (blob (cat "a64_start_offs=" (sh/path-join dir "a64_start_offs.bin")))
+               (fp-spec (vec "fp"
+                             (freestanding-argv clang "aarch64-linux-gnu"
+                                                (list "-ffixed-x18" "-Dstatic=" "-Dinline="
+                                                      (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                                      "-include" "adsp_fp_a64.h" "-x" "c")
+                                                "/dev/null" o-fp)
+                             nil nil nil))
+               (st-spec (job "start" (oh/a64-driver-argv root "oracle_a64_start_s.aln" blob o-st-s) nil))
+               (built (pool-results (list fp-spec st-spec))))
+          (first-error
+            (cond ((null built) "clang pool failed for qemu builds")
+                  ((not (fx= (at (car built) 1) 0)) (cat "clang failed for aarch64-linux-gnu: " (at (car built) 3)))
+                  (t ""))
+            (if (null built) ""
+              (if (not (fx= (at (nth 1 built) 1) 0))
+                (cat "oracle_a64_start_s.aln build failed: " (at (nth 1 built) 2) (at (nth 1 built) 3)) ""))
+            (let ((rr (link-run-start qemu dir "bin" o-fp o-st-s kernels (A64Clean))))
+              (if (fx= (at rr 0) 0) (check-oracle-lines "qemu-aarch64" (at rr 1) expected)
+                (cat "qemu-aarch64 run failed (exit " (str (at rr 0)) "): " (at rr 1) (at rr 2))))
+            (start-fault qemu dir kernels o-fp o-st-s "bad_fpcr" (A64Fpcr))
+            (start-fault qemu dir kernels o-fp o-st-s "bad_fpsr" (A64Fpsr)))))))
+
+  ;; True when GCC assembly text `s` holds a fused multiply-add of any x86-64 or AArch64 form.
+  (def- has-fused-p ((s str)) -> bool
+    (or (s/contains s "fmadd") (s/contains s "fmsub") (s/contains s "fnmadd") (s/contains s "fnmsub")
+        (s/contains s "\tfmla\t") (s/contains s "\tfmls\t")))
+
+  ;; One pool spec compiling `src` with GCC and `flags` under -Wall -Wextra -Werror, writing `obj`; the ISO and
+  ;; GNU builds write distinct objects so they never race on one path. Id is src.
+  (def- gcc-werror-spec ((gcc str) (flags (list str)) (src str) (obj str)) -> SubJob !exec
+    (vec src (append (cons gcc flags) (list "-Wall" "-Wextra" "-Werror" "-c" src "-o" obj))
+         nil nil nil))
+
+  ;; Source path of program `p` under `dir`, as both the emit and the compile steps name it.
+  (def- kernel-src ((dir str) (p sc/Program)) -> str
+    (sh/path-join dir (cat (ir/kernel-name (sc/program-kernel p)) ".c")))
+
+  ;; Emit every program in order, or the first emit error, exactly as the serial loop reported it.
+  (def- emit-all ((ps (list sc/Program)) (dir str)) -> str !fs
+    (if (null ps) ""
+        (first-error (emit-to-dir (car ps) dir) (emit-all (cdr ps) dir))))
+
+  ;; Pool specs for the ISO and GNU compile of every program, in the serial loop's order: per program the -O2 ISO
+  ;; build comes before the -O3 GNU build, so the first -Werror failure reported is the serial loop's -O2 failure.
+  (def- gcc-werror-specs ((gcc str) (fma (list str)) (dir str) (ps (list sc/Program))) -> (list SubJob) !exec
+    (if (null ps) nil
+        (cons (gcc-werror-spec gcc (list "-std=c11" "-O2") (kernel-src dir (car ps)) (cat (kernel-src dir (car ps)) "_iso.o"))
+              (cons (gcc-werror-spec gcc (append (list "-std=gnu11" "-O3") fma) (kernel-src dir (car ps)) (cat (kernel-src dir (car ps)) "_gnu.o"))
+                    (gcc-werror-specs gcc fma dir (cdr ps))))))
+
+  ;; The first gcc -Werror failure among pooled results in spec order, or "" when every build passed.
+  (def- gcc-werror-errors ((rs (list SubRes))) -> str
+    (cond ((null rs) "")
+          ((fx= (at (car rs) 1) 0) (gcc-werror-errors (cdr rs)))
+          (t (cat "gcc -Werror failed for " (at (car rs) 0) ": " (at (car rs) 3)))))
+
+  ;; Emit each program to `dir` and compile it with GCC under -Werror in ISO and GNU modes; "" on pass.
+  (def gcc-werror-kernels ((gcc str) (fma (list str)) (dir str) (ps (list sc/Program))) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let ((e (emit-all ps dir)))
+      (if (not (equal e "")) e
+          (let ((rs (pool-results (gcc-werror-specs gcc fma dir ps))))
+            (if (null rs) "gcc pool failed" (gcc-werror-errors rs))))))
+
+  ;; One pool spec compiling C file `file` to assembly with contraction requested; id is the file path.
+  (def- gcc-fast-spec ((gcc str) (fma (list str)) (file str)) -> SubJob !exec
+    (vec file (append (list gcc "-std=gnu11" "-O2" "-ffp-contract=fast" "-w")
+                      (append fma (list "-S" file "-o" "-")))
+         nil nil nil))
+
+  ;; Pooled result as the old (error . assembly) pair: the same "gcc -S failed: " text on failure.
+  (def- gcc-asm-of ((r SubRes)) -> (pair str str)
+    (if (fx= (at r 1) 0) (cons "" (at r 2)) (cons (cat "gcc -S failed: " (at r 3)) "")))
+
+  ;; Check pragma-protected unfused code, the control with the pragma removed, and explicit FMA.
+  (def gcc-contract-check ((gcc str) (fma (list str)) (dir str)) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let* ((src (read-file (sh/path-join dir "adsp_gm_u.c")))
+           (bare (replace-once src "\"fp-contract=off\", " ""))
+           (cf (sh/path-join dir "contract-f.c")) (cb (sh/path-join dir "contract-b.c")) (cu (sh/path-join dir "contract-u.c"))
+           (_f (write-file cf (read-file (sh/path-join dir "adsp_gm_f.c"))))
+           (_b (write-file cb bare))
+           (_u (write-file cu src))
+           (rs (pool-results (list (gcc-fast-spec gcc fma cu) (gcc-fast-spec gcc fma cb) (gcc-fast-spec gcc fma cf)))))
+      (if (null rs) "gcc pool failed"
+        (let* ((good (gcc-asm-of (car rs))) (bad (gcc-asm-of (nth 1 rs))) (fused (gcc-asm-of (nth 2 rs))))
+          (cond
+            ((equal bare "") "adsp_gm_u.c has no GCC fp-contract=off option")
+            ((not (equal (car good) "")) (car good))
+            ((not (equal (car bad) "")) (car bad))
+            ((not (equal (car fused) "")) (car fused))
+            ((has-fused-p (cdr good)) "GCC fused adsp_gm_u despite the emitted fp-contract=off option")
+            ((not (has-fused-p (cdr bad))) "control: GCC did not fuse adsp_gm_u with fp-contract=off removed")
+            ((not (has-fused-p (cdr fused))) "GCC emitted no fused multiply-add for adsp_gm_f")
+            (t ""))))))
+
+  ;; Count the instruction lines in GCC assembly `lines`: they start with a tab, and directives with a tab and a dot.
+  (def- asm-insn-count ((lines (list str)) (n i64)) -> i64
+    (cond ((null lines) n)
+          ((and (s/starts-with (car lines) "\t") (not (s/starts-with (car lines) "\t."))) (asm-insn-count (cdr lines) (fx+ n 1)))
+          (t (asm-insn-count (cdr lines) n))))
+
+  ;; Require an exported body with at least 16 instructions before its .size directive.
+  (def asm-body-check ((text str) (fn str)) -> str
+    (let* ((label (cat "\n" fn ":\n"))
+           (start (s/index-of text label))
+           (rest (if (fx< start 0) "" (sub text (fx+ start (len label)) (len text))))
+           (end (s/index-of rest (cat "\t.size\t" fn ","))))
+      (cond
+        ((equal text "") "the assembly is empty")
+        ((not (or (s/contains text (cat "\t.globl\t" fn "\n")) (s/contains text (cat "\t.global\t" fn "\n"))))
+         (cat fn " is not exported"))
+        ((or (fx< start 0) (fx< end 0)) (cat fn " has no label or no .size"))
+        ((fx< (asm-insn-count (s/split-lines (sub rest 0 end)) 0) 16) (cat fn " has an empty or stub body"))
+        (t ""))))
+
+  ;; One pool spec for one opt: mode "S" compiles src to assembly, mode "C" compiles the assembly to object.
+  ;; One output pair per compiler and level, so a run that writes nothing cannot pass on an earlier level's files.
+  (def- gcc-freestanding-spec ((gcc str) (src str) (opt str) (mode str)) -> SubJob !exec
+    (let* ((out (cat src "." (sh/basename gcc) opt))
+           (asm (cat out ".s")) (obj (cat out ".o")))
+      (vec (cat gcc " " opt " " src)
+           (if (equal mode "S")
+               ;; Release flags, in release order: GCC's -fno-fast-math turns math errno back on, then sqrtf.
+               (list gcc "-std=c11" opt "-Wall" "-Wextra" "-Werror" "-ffreestanding" "-fno-builtin"
+                     "-fno-fast-math" "-fno-math-errno" "-fno-stack-protector" "-S" src "-o" asm)
+               (list gcc "-c" asm "-o" obj))
+           nil nil nil)))
+
+  ;; Pool specs for every opt in one mode, ids in opt order.
+  (def gcc-freestanding-specs ((gcc str) (src str) (opts (list str)) (mode str)) -> (list SubJob) !exec
+    (if (null opts) nil
+        (cons (gcc-freestanding-spec gcc src (car opts) mode)
+              (gcc-freestanding-specs gcc src (cdr opts) mode))))
+
+  ;; The first compile failure among pooled results for opts in order, or "" when every build passed.
+  (def gcc-compile-error ((gcc str) (src str) (opts (list str)) (rs (list SubRes))) -> str
+    (cond ((null opts) "")
+          ((fx= (at (car rs) 1) 0) (gcc-compile-error gcc src (cdr opts) (cdr rs)))
+          (t (cat "freestanding compile failed for " (cat gcc " " (car opts) " " src) ": " (at (car rs) 3)))))
+)

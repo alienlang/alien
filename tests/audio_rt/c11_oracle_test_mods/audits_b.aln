@@ -1,0 +1,210 @@
+;;; tests/audio_rt/c11_oracle_test_mods/audits_b.aln -- audits_b checks for c11_oracle_test.aln.
+
+(module c11_oracle_test_mods.audits_b
+  (export Tools audit-object find-tool-ok find-qemu A64Fault A64Part A64Branch A64Clean A64Fpcr A64Fpsr A64Label A64Words make-tools tools-nm tools-od-elf tools-od-macho tools-readelf AuditTgt make-audittgt audittgt-tag audittgt-triple audittgt-extra audittgt-is-elf audittgt-is-a64 audit-kernels)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
+  (import c11_oracle_test_mods.oracle_support :only (first-error))
+  (import c11_oracle_test_mods.audits_a :only (audit-a64-disasm audit-elf-sections audit-macho-object audit-macho-with check-abi-symbols disasm-of freestanding-argv))
+
+  ;; Reject WEAK and GLOBAL DEFAULT and require 18 distinct GLOBAL HIDDEN functions.
+  (def- audit-elf-syms ((lines (list str)) (obj str) (prefix str) (hids (list str)) (addrs (list str))) -> str
+    (if (null lines)
+      (check-abi-symbols obj prefix "GLOBAL HIDDEN" hids addrs)
+      (let ((toks (s/split-ws (car lines))))
+        ;; Symbol row: Num: Value Size Type Bind Vis Ndx Name (8 tokens).
+        (if (or (fx< (len toks) 8) (not (s/ends-with (nth 0 toks) ":")))
+          (audit-elf-syms (cdr lines) obj prefix hids addrs)
+          (let ((val (nth 1 toks)) (ty (nth 3 toks)) (bind (nth 4 toks)) (vis (nth 5 toks))
+                (ndx (nth 6 toks)) (nm (nth 7 toks)))
+            (cond
+              ((equal bind "WEAK") (cat "forbidden WEAK symbol " nm " in " obj))
+              ((and (equal bind "GLOBAL") (not (equal ndx "UND")))
+               (cond ((not (equal vis "HIDDEN")) (cat "GLOBAL DEFAULT/non-HIDDEN symbol " nm " in " obj))
+                     ((not (equal ty "FUNC")) (cat "non-FUNC GLOBAL HIDDEN symbol " nm " in " obj))
+                     (t (audit-elf-syms (cdr lines) obj prefix (cons nm hids) (cons val addrs)))))
+              (t (audit-elf-syms (cdr lines) obj prefix hids addrs))))))))
+
+  ;; Audit tools bundle resolved by preflight.
+  (struct Tools (nm str) (readelf str) (od-elf str) (od-macho str))
+
+  ;; Audit one freestanding object against section 6.5 (ELF or Mach-O).
+  (def audit-object ((obj str) (prefix str) (is-elf bool) (is-a64 bool) (tls Tools)) -> str (!fs-ro !exec)
+    (if (not is-elf) (audit-macho-object obj prefix (tools-od-macho tls))
+      (first-error
+        (audit-undefined obj (tools-nm tls))
+        (audit-readelf obj prefix (tools-readelf tls))
+        (if is-a64 (audit-a64-disasm obj (tools-od-elf tls)) ""))))
+
+  ;; Report one nm invocation's verdict: failure, undefined symbols, or "".
+  (def- undefined-of ((obj str) (r (tuple i64 str str))) -> str
+    (let ((und (s/trim (at r 1))))
+      (cond ((not (fx= (at r 0) 0)) (cat "nm failed on " obj ": " (at r 2)))
+            ((not (equal und "")) (cat "undefined symbols in " obj ": " und))
+            (t ""))))
+
+  ;; Require nm to succeed and report no undefined symbols.
+  (def- audit-undefined ((obj str) (nm str)) -> str !exec
+    (if (equal nm "") "" (undefined-of obj (sh/exec-cmd (list nm "-u" obj) ""))))
+
+  ;; Audit readelf's symbol and section data separately.
+  (def- audit-readelf ((obj str) (prefix str) (readelf str)) -> str !exec
+    (if (equal readelf "") ""
+      (first-error
+        (audit-readelf-dump obj readelf "-sW" (lambda ((lines (list str))) -> str (audit-elf-syms lines obj prefix nil nil)))
+        (audit-readelf-dump obj readelf "-SW" (lambda ((lines (list str))) -> str (audit-elf-sections lines obj nil))))))
+
+  ;; Report a tool failure before inspecting the dump.
+  (def- dump-of ((obj str) (flag str) (check (fn ((list str)) str)) (r (tuple i64 str str))) -> str
+    (if (fx= (at r 0) 0) (check (s/split-lines (at r 1))) (cat "readelf " flag " failed on " obj)))
+
+  (def- audit-readelf-dump ((obj str) (readelf str) (flag str) (check (fn ((list str)) str))) -> str !exec
+    (dump-of obj flag check (sh/exec-cmd (list readelf flag obj) "")))
+
+  ;; Find the first executable tool from `cands` that passes `probe-obj` with `args`.
+  (def find-tool-ok ((cands (list str)) (args (list str))) -> str (!fs-ro !exec)
+    (if (null cands) ""
+      (let* ((p (if (s/starts-with (car cands) "/") (car cands) (or (sh/which (car cands)) "")))
+             (ok (and (not (equal p "")) (fx= (at (sh/exec-cmd (cons p args) "") 0) 0))))
+        (if ok p (find-tool-ok (cdr cands) args)))))
+
+  ;; Locate qemu-aarch64 (or qemu-aarch64-static) on PATH, or in $HOME/bin only when sh/safe-exe-p accepts it.
+  (def find-qemu () -> str (!fs-ro !exec)
+    (or (sh/find-qemu-aarch64)
+      (let* ((home (or (sh/getenv "HOME") ""))
+             (path (if (equal home "") "" (sh/path-join home "bin/qemu-aarch64"))))
+        (if (sh/safe-exe-p path) path ""))))
+
+  ;; ---- Freestanding AArch64 entry, encoded with Alien's instruction encoders ----
+  ;; The launcher supplies address/length pairs to Typed Alien-S, calls the audited kernels
+  ;; indirectly, and runs the real adsp_fp_a64.h wrapper around hostile and wrapped calls. The
+  ;; typed driver owns syscalls, oracle state, output and every verdict about the raw observations.
+
+  (data A64Fault (A64Clean) (A64Fpcr) (A64Fpsr))
+
+  (data A64Part (A64Words (ops (list i64))) (A64Label (name str)) (A64Branch (encode (fn (i64) i64)) (target str)))
+
+  ;; Target descriptor for section 6.5 release object audits.
+  (struct AuditTgt (tag str) (triple str) (extra (list str)) (is-elf bool) (is-a64 bool))
+
+  ;; One pooled build spec for one target of one kernel: id is the target tag, argv is the exact serial argv.
+  (def- target-build-spec ((clang str) (src str) (t0 AuditTgt) (dir str) (prefix str)) -> SubJob !exec
+    (vec (audittgt-tag t0)
+         (freestanding-argv clang (audittgt-triple t0) (audittgt-extra t0) src
+                                    (sh/path-join dir (cat prefix "_" (audittgt-tag t0) ".o")))
+         nil nil nil))
+
+  ;; Pool specs for every target of `prefix.c`; objects land at `dir/<prefix>_<tag>.o`, ids in target order.
+  (def- target-build-specs ((clang str) (src str) (targets (list AuditTgt)) (dir str) (prefix str)) -> (list SubJob) !exec
+    (if (null targets) nil
+        (cons (target-build-spec clang src (car targets) dir prefix)
+              (target-build-specs clang src (cdr targets) dir prefix))))
+
+  ;; Normalize one pooled result to the serial (rc, stdout, stderr) shape the pure parsers take.
+  (def- norm-res ((r SubRes)) -> (tuple i64 str str) (vec (at r 1) (at r 2) (at r 3)))
+
+  ;; One pooled spec for one audit tool call on `obj` (exact serial argv), id is the object path.
+  (def- audit-spec ((argv (list str)) (obj str)) -> SubJob (vec obj argv nil nil nil))
+
+  ;; Every audit tool spec of one object, in parse order; absent tools contribute nothing, as the serial checks did.
+  (def- audit-specs-obj ((obj str) (is-elf bool) (is-a64 bool) (tls Tools)) -> (list SubJob) !exec
+    (if (not is-elf)
+      (if (equal (tools-od-macho tls) "") nil
+        (list (audit-spec (list (tools-od-macho tls) "-d" obj) obj)))
+      (append (if (equal (tools-nm tls) "") nil
+                (list (audit-spec (list (tools-nm tls) "-u" obj) obj)))
+              (if (equal (tools-readelf tls) "") nil
+                (list (audit-spec (list (tools-readelf tls) "-sW" obj) obj)
+                      (audit-spec (list (tools-readelf tls) "-SW" obj) obj)))
+              (if (and is-a64 (not (equal (tools-od-elf tls) "")))
+                (list (audit-spec (list (tools-od-elf tls) "-d" obj) obj)) nil))))
+
+  ;; Pool specs for every kernel in `ks` over `targets`, ids in order (kernel-major).
+  (def- kernel-build-specs ((clang str) (dir str) (ks (list str)) (targets (list AuditTgt))) -> (list SubJob) !exec
+    (if (null ks) nil
+      (append (target-build-specs clang (sh/path-join dir (cat (car ks) ".c")) targets dir (car ks))
+              (kernel-build-specs clang dir (cdr ks) targets))))
+
+  ;; Pool specs for every audit tool of every kernel over `targets`, in the same order as the parse phase consumes.
+  (def- audit-specs ((dir str) (ks (list str)) (targets (list AuditTgt)) (tls Tools)) -> (list SubJob) !exec
+    (if (null ks) nil
+      (append (audit-specs-targets dir (car ks) targets tls)
+              (audit-specs dir (cdr ks) targets tls))))
+
+  ;; Pool specs for every target of one kernel, in target order.
+  (def- audit-specs-targets ((dir str) (prefix str) (targets (list AuditTgt)) (tls Tools)) -> (list SubJob) !exec
+    (if (null targets) nil
+      (let ((t0 (car targets)))
+        (append (audit-specs-obj (sh/path-join dir (cat prefix "_" (audittgt-tag t0) ".o"))
+                                (audittgt-is-elf t0) (audittgt-is-a64 t0) tls)
+                (audit-specs-targets dir prefix (cdr targets) tls)))))
+
+  ;; Audit one pooled object, consuming its tool results in spec order; returns (error . remaining).
+  (def- audit-object-of ((obj str) (prefix str) (is-elf bool) (is-a64 bool) (tls Tools) (rs (list SubRes)))
+      -> (pair str (list SubRes)) (!fs-ro !exec)
+    (if (not is-elf)
+      (let* ((odm (tools-od-macho tls))
+             (disasm (if (equal odm "") "" (disasm-of obj (norm-res (car rs)))))
+             (rest (if (equal odm "") rs (cdr rs))))
+        (cons (audit-macho-with obj prefix disasm) rest))
+      (let* ((nm (tools-nm tls)) (re (tools-readelf tls)) (ode (tools-od-elf tls))
+             (r1 (if (equal nm "") nil (norm-res (car rs))))
+             (rs1 (if (equal nm "") rs (cdr rs)))
+             (r2 (if (equal re "") nil (norm-res (car rs1))))
+             (rs2 (if (equal re "") rs1 (cdr rs1)))
+             (r3 (if (equal re "") nil (norm-res (car rs2))))
+             (rs3 (if (equal re "") rs2 (cdr rs2)))
+             (want-disasm (and is-a64 (not (equal ode ""))))
+             (r4 (if want-disasm (norm-res (car rs3)) nil))
+             (rest (if want-disasm (cdr rs3) rs3)))
+        (cons (first-error
+                (if (null r1) "" (undefined-of obj r1))
+                (if (null r2) "" (dump-of obj "-sW" (lambda ((lines (list str))) -> str (audit-elf-syms lines obj prefix nil nil)) r2))
+                (if (null r3) "" (dump-of obj "-SW" (lambda ((lines (list str))) -> str (audit-elf-sections lines obj nil)) r3))
+                (if (null r4) "" (disasm-of obj r4)))
+              rest))))
+
+  ;; Audit each pooled build in target order from the pooled tool results, stopping at the first error.
+  (def- audit-targets-of ((dir str) (prefix str) (targets (list AuditTgt)) (tls Tools) (brs (list SubRes)) (ars (list SubRes)))
+      -> (pair str (list SubRes)) (!fs-ro !exec)
+    (if (null targets)
+      (cons "" ars)
+      (let* ((t0 (car targets))
+             (obj (sh/path-join dir (cat prefix "_" (audittgt-tag t0) ".o")))
+             (r (car brs))
+             (build (if (fx= (at r 1) 0) "" (cat "clang failed for " (audittgt-triple t0) ": " (at r 3)))))
+        (if (not (equal build ""))
+          (cons build ars)
+          (let ((ae (audit-object-of obj prefix (audittgt-is-elf t0) (audittgt-is-a64 t0) tls ars)))
+            (if (not (equal (car ae) ""))
+              (cons (car ae) (cdr ae))
+              (audit-targets-of dir prefix (cdr targets) tls (cdr brs) (cdr ae))))))))
+
+  ;; Audit every kernel in `ks` from the pooled builds and tool results, in kernel order, stopping at the first error.
+  (def- audit-kernels-of ((dir str) (ks (list str)) (targets (list AuditTgt)) (tls Tools) (brs (list SubRes)) (ars (list SubRes)))
+      -> str (!fs-ro !exec)
+    (if (null ks) ""
+      (let ((kr (audit-targets-of dir (car ks) targets tls (take-results brs (len targets)) ars)))
+        (if (not (equal (car kr) "")) (car kr)
+          (audit-kernels-of dir (cdr ks) targets tls (drop-results brs (len targets)) (cdr kr))))))
+
+  ;; Take the first `n` results.
+  (def- take-results ((rs (list SubRes)) (n i64)) -> (list SubRes)
+    (if (or (null rs) (fx<= n 0)) nil (cons (car rs) (take-results (cdr rs) (fx- n 1)))))
+
+  ;; Drop the first `n` results.
+  (def- drop-results ((rs (list SubRes)) (n i64)) -> (list SubRes)
+    (if (or (null rs) (fx<= n 0)) rs (drop-results (cdr rs) (fx- n 1))))
+
+  ;; Build every kernel across all 7 freestanding targets in one pool, run every audit tool in one pool, then audit
+  ;; each object in kernel and target order and report the first build or audit error, exactly as the serial loop did.
+  (def audit-kernels ((clang str) (dir str) (ks (list str)) (targets (list AuditTgt)) (tls Tools)) -> str (!io !fs-ro !exec !actors !try)
+    (let ((brs (pool-results (kernel-build-specs clang dir ks targets))))
+      (if (null brs)
+        "clang pool failed for audit kernels"
+        (let* ((as (audit-specs dir ks targets tls))
+               (ars (pool-results as)))
+          (if (and (null ars) (not (null as))) "clang pool failed for audit tools"
+              (audit-kernels-of dir ks targets tls brs ars))))))
+)

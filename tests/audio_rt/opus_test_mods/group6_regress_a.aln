@@ -1,0 +1,189 @@
+;;; tests/audio_rt/opus_test_mods/group6_regress_a.aln -- group6_regress_a checks for opus_test.aln.
+
+(module opus_test_mods.group6_regress_a
+  (export nlsf2a-parity-ok hybrid-to-silk-silence-ok check-fp-slice check-fp dec-hex next-hex PKT-CELT5 PKT-CELT10 PKT-HYB-P4 PKT-HYB-S2C PKT-SWB0 PKT-MWB40 PKT-M2S-SWB check-opus-mode-transition-parity check-opus-silk-parity-pins slice-energy)
+  (import result :as res)
+  (import audio_rt.opus_toc :as toc)
+  (import audio_rt.opus_silk_tables :as st)
+  (import audio_rt.opus_silk_exact :as sx)
+  (import audio_rt.opus :as opus)
+  (import opus_test_mods.support :only (max-abs-f64 must-str near-f64 ok-let))
+
+  ;; Return true iff `a[i..n)` equals `b[i..n)` elementwise.
+  (def- i64-vec-eq ((a i64-vec) (b i64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (and (fx= (i64-vec-ref a i) (i64-vec-ref b i)) (i64-vec-eq a b (fx+ i 1) n))))
+
+  ;; Return true iff `silk-nlsf2a`, `silk-nlsf2a-fast`, and `silk-nlsf2a-exact` agree bit-for-bit on `v` of order `d`.
+  (def nlsf2a-parity-ok ((tbl st/SilkTables) (v i64-vec) (d i64)) -> bool
+    (let ((as (st/silk-nlsf2a v d))
+          (af (st/silk-nlsf2a-fast tbl v d))
+          (ae (sx/silk-nlsf2a-exact v d)))
+      (and (i64-vec-eq as af 0 d) (i64-vec-eq as ae 0 d))))
+
+  ;; Verify Hybrid -> SILK transition uses a true `[0xFF, 0xFF]` CELT silence fade instead of garbage bytes.
+  (def hybrid-to-silk-silence-ok () -> bool
+    (ok-let ((d0 (opus/opus-decoder-new 1)))
+      (let* ((h-body (bytes-concat (list (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4))))
+             (hyb-pkt (must-str (toc/opus-packet-serialize 12 nil (list h-body))))
+             (silk-pkt (must-str (toc/opus-packet-serialize 8 nil (list (bytes-byte 0))))))
+        (ok-let ((dp1 (opus/opus-decode-packet d0 hyb-pkt))
+                 (dp2 (opus/opus-decode-packet (opus/opusdecodedpacket-decoder dp1) silk-pkt)))
+          (f64< (max-abs-f64 (opus/opusdecodedpacket-samples dp2) 0 120 0.0) 0.01)))))
+
+  ;; Decode one hex nibble (`0..15`), returning `0` on invalid input.
+  (def- hex-nib ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t 0)))
+
+  ;; Decode an even-length lowercase hex string into raw bytes.
+  (def- hex-bytes-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= (fx+ i 1) n)
+      (strbuf-to-str sb)
+      (let ((v (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))
+        (hex-bytes-loop s (fx+ i 2) n (strbuf-push-byte! sb v)))))
+
+  ;; Decode hex string `s` into a raw byte string.
+  (def- hex->bytes ((s str)) -> str
+    (hex-bytes-loop s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+
+  ;; Compute deterministic sample fingerprints `(sum, weighted-sum, energy)` over `v[off..off+n)`.
+  (def- pcm-fp-loop ((v f64-vec) (off i64) (i i64) (n i64) (s1 f64) (s2 f64) (en f64)) -> (values f64 f64 f64)
+    (if (fx>= i n)
+      (values s1 s2 en)
+      (let* ((x (f64-vec-ref v (fx+ off i)))
+             (w (f64 (fx- (fxmod i 7) 3))))
+        (pcm-fp-loop v off (fx+ i 1) n (f64+ s1 x) (f64+ s2 (f64* x w)) (f64+ en (f64* x x))))))
+
+  ;; Verify decoded PCM slice `v[off..off+m)` of `dp` matches pinned `(s1, s2, en, x10, x150)` within `tol`.
+  (def check-fp-slice ((dp opus/OpusDecodedPacket) (off i64) (m i64) (w-s1 f64) (w-s2 f64) (w-en f64)
+                        (w-10 f64) (w-150 f64) (tol f64)) -> bool
+    (let ((v (opus/opusdecodedpacket-samples dp)))
+      (if (or (fx< m 151) (fx> (fx+ off m) (f64-vec-len v)))
+        nil
+        (bind (s1 s2 en) (pcm-fp-loop v off 0 m 0.0 0.0 0.0)
+          (and (near-f64 s1 w-s1 tol)
+               (near-f64 s2 w-s2 tol)
+               (near-f64 en w-en tol)
+               (near-f64 (f64-vec-ref v (fx+ off 10)) w-10 tol)
+               (near-f64 (f64-vec-ref v (fx+ off 150)) w-150 tol))))))
+
+  ;; Verify all decoded PCM of `dp` matches pinned `(s1, s2, en, x10, x150)` within `tol`.
+  (def check-fp ((dp opus/OpusDecodedPacket) (w-s1 f64) (w-s2 f64) (w-en f64) (w-10 f64) (w-150 f64) (tol f64)) -> bool
+    (check-fp-slice dp 0 (f64-vec-len (opus/opusdecodedpacket-samples dp)) w-s1 w-s2 w-en w-10 w-150 tol))
+
+  ;; Decode the hex packets `hxs` in order from `dec` and return the last result, or the first error.
+  (def dec-hex ((dec opus/OpusDecoder) (hxs (list str))) -> (res/Result opus/OpusDecodedPacket str)
+    (match (opus/opus-decode-packet dec (hex->bytes (car hxs)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok dp) (if (null (cdr hxs)) (res/Ok dp) (dec-hex (opus/opusdecodedpacket-decoder dp) (cdr hxs))))))
+
+  ;; `dec-hex` that goes on from the decoder state after `dp`.
+  (def next-hex ((dp opus/OpusDecodedPacket) (hxs (list str))) -> (res/Result opus/OpusDecodedPacket str)
+    (dec-hex (opus/opusdecodedpacket-decoder dp) hxs))
+
+  ;; Packets that several decoder parity checks share.
+  (def PKT-CELT5 () -> str "ec77fdfc8352b6458d92d198e508a03333af303a")
+
+  (def PKT-CELT10 () -> str "f4c7452ac799a54d4846897ccbbbe4274e245253510d435156bca4a732742a8b11601b905b82d05c03c47416e93379f8ed0402aeeaa0e963be516b0e5c")
+
+  (def PKT-HYB-P4 () -> str "74a94296eb01e8619e6c6155e8ec3fbe89a3d0dc2a44af2bc630059607a73a82039a66839bb7835c06b1234cfbe95e3d2ab547e1dd751436c99dd4a6d6f33100c74856e1ecc50166116672eb8fad1e18a3a8fb15516d9f5bd0c1")
+
+  (def PKT-HYB-S2C () -> str "74a94296eb01e96d565b09d6eedbcb8a4193bb56499a8b3dee418583a89503693b4bc1867b056a8b3073d5dfcb9cbaaf7e0da85a25f16c26eaf06e4b06f48e820da3d9d198e2ecdf735b4be8b8a212fbe4b6f08b8e679ca86071929e10e74093b3f17f89e7bcd1ed299edf818eadfeb1f70ed30dfb886ba118c4724d662ccc1addad4e493053bead9e6143ae21cfea90dd54f116500506bb")
+
+  (def PKT-SWB0 () -> str "4ca8017ce038ec6c6aed0160a73276373c7eccece52542b6571e2b252f70b072fca396d7b8b433ca70d4b4d0ebed0506ac6596950d6615d41120c7ce385296879b7edb20")
+
+  (def PKT-MWB40 () -> str "50d2e870f3fe4bd68029a1d4680554dee921a95b145940431fbe0122673280977ff58b48e3b4d6024fae08280e69d1c477991535d11b8acba34b2e8131467f18e00dbaccb0facc32ea991c5cc946ca")
+
+  (def PKT-M2S-SWB () -> str "6ca91ea97f0e0fcf67fbd06c0bfb3a4a2409aa4233b0dd6f18d1ec6cd8aa56858f0c5dbb47b7b221fb58c5d6c8a8c71cb884a5ad4ca8fb8273de341aeff9111682d34878241054")
+
+  ;; Verify CELT<->Hybrid transitions, no-reset celt_to_silk, Hybrid->SILK silence fade with redundancy, and eff-red bounds.
+  (def check-opus-mode-transition-parity () -> bool
+    (let ((hyb-c2s "74a93f28104dc1f3c28d1fc5177591a786e5ad9a15ab6c42344c03d6415b6731e806500051d6591be4fc3457e86ef22c0f7ff54e407ef936ae788607d6642d2160f629f95a3e43af53d20f4ffb609986e9557573a75602d4a9edd272c5d3a8e3a4432f291f2a9096e1e533e4a500e9d9703ddfb876710a16c7d9890d8f750fbd827b5003ed2d508d59caba44c1ad42a41a5c")
+          (hyb-next "74a9432e4de95f547ab667b4f468e3090dcc3a76075d1a9838ef0b02b1d61367afd14426bd6b01f74ea7f5922ba5901ed21ae39325aa6926ae34b7fcdaf0c7bb9bf5993b0138b78a28f14f775ff953555a9e10e74093b79c")
+          (celt-after "f4dbe112e7ac6c110614675f535cb85412cf25e9d47d159f3136d46e1f72eea8384e5fd91cf147be6e7620013fc94e00402f4b65f4f17eaeaffa18950b93a1896d4a513c005b8052fbe606e5924a82af8b9ab74745a74716830cb7e7c4b3f77f8c3f2ecf1624fba840f0f243668039d96bd8d9d6e3a225c5ba")
+          (tr2-f0 "7ca48ba926267ecc9622b2bc28af872433aeb6d16dc68b77b9b740c2adb3853c022184348f4c5658190ca26b844475be7f89f57800f5cfe6e0d0e70dcc63ab3682bcbecdbda4c0c98abd24e1728617c2894332372f1095c4eb2e9d4f23d1e0a5d2f5c91c6dc163eb9e7ae02732b610339824614f")
+          (tr2-f1 "7ca48c9d1f3c9488cf220e6af4d2527096840ed24c775f02598138bd1b2f35b40e23fc63246ee9c686d794e885244f92019733cc43cd3020814265229d15330a41e9d7d4b413d10b207eed113516d3e86f0ab53d2f6e78f9e2fa3120d430ee88d90b025b226085f6e550b19bee80ad91e9c833121a9e05d6fb44a553cf0e1c95b8f3ac7cd50f6c0759d49e9df0b2e5d35974746d067aab34fe")
+          (tr2-f2 "4ca48d255d683b945068b585b7ca31a1ad4a09dae733146cad1f54e18ca6b326397b5146d69e683436d26ee0ff6dc8a1f225be0c0379fa228a1c461ce85ec3a3ab3b0f4e59f2226cb15f51d1ed0a9ca474d5e64bd2e2cea3c3ba5f625e5eba6b27b802cc69c2f678862bf735999ee7cac6e806170d05a00bdfee257c9a80fc3cbe8065e36956d72a50b2c744d565871ac5e9190d9d5186b5130249b8bd5cf9d971dd4ed247a089b887098191a82f")
+          (tr2-f3 "bcc3c12511140cbc53b013a2f59bb03fafc76dabf4e24da9081aef6d9fa25c750885fffffcdb2f9d3df60d4b6a6cb96b4073f508a665bd9ff4bf58307864ae691d5a8241032ebbbc34cb6981b02e28eb4d14aafe9be240b6ca12057bd3dfb3093b3ee4bf048e18e690497b90aa1f1b971a83191ddb06a3578fecb186849e92b04dfe4c61470468dbb5fb2c01334d4c631f50d6268f1788a6fbda216aa5")
+          (tr2-f4 "4ca48bfbd1a589902ea866bf4c4033ddba38b232329ece50054b73d90daa0f3b9146f5dd4bf87c20918f940aaf39d1a9c97ddab00e0a55d8703a3c266c815b96f59688077dc6768f8acc0ed21a5ce20ee4b0e4c66bcc1cfed151963e7781e9f254000f2002c59165003f781c4c344bd4d4ecdec5350b5efee47b6dcc5e5842cac141f799a3163612246ca0c540021fa9028488c0eb442afe3051627cfb754b970385f75ff0790c40756088aa5bf90a2a45f0f7b604e402dcd19cffde4ba49856")
+          (tr2-f5 "4ca48c87d22d6c0f594f4c96068cc8855b5b688d4bdfe21b65a00f5d1d82a76b307f629704660180550a47ea954dcfbc7e5d4601391bdcce1237f00ef038cbfcecb6e3f46aef08ec0b0aa66a4771367d6437325d8063902881113ffee22fd7992f38aa69a367e58f8307369be07a653c9fb6a2f5a2b96da50aa0c9a72dbdd3a52f8c2253d7163e5391590d8bd9")
+          (eq0 "70b2b26665aef2efb632858ce6281b97e80d643e0321945f788163e8eb654e2640080893c52e886ac5af8501c7f51f5f5c8b7eb7e5ee90dc02cdd46705da7cc8"))
+      (ok-let ((d0 (opus/opus-decoder-new 2))
+               (a2 (dec-hex d0 (list (PKT-CELT10) hyb-c2s)))
+               (a3 (next-hex a2 (list hyb-next)))
+               (b2 (dec-hex d0 (list (PKT-HYB-P4) (PKT-HYB-S2C))))
+               (b3 (next-hex b2 (list celt-after)))
+               (f1 (dec-hex d0 (list hyb-c2s)))
+               (f2 (next-hex f1 (list hyb-next)))
+               (h2 (dec-hex d0 (list (PKT-HYB-P4) hyb-c2s)))
+               (h3 (next-hex h2 (list hyb-next)))
+               (m2 (dec-hex d0 (list tr2-f0 tr2-f1 tr2-f2)))
+               (m4 (next-hex m2 (list tr2-f3 tr2-f4)))
+               (_m5 (next-hex m4 (list tr2-f5)))
+               (g1 (dec-hex d0 (list tr2-f5 hyb-c2s)))
+               (p2 (dec-hex d0 (list tr2-f1 tr2-f2 hyb-c2s)))
+               (u1 (dec-hex d0 (list tr2-f4 hyb-c2s)))
+               (v1 (dec-hex d0 (list hyb-c2s (PKT-CELT10))))
+               (e0 (dec-hex d0 (list eq0)))
+               (e1 (dec-hex d0 (list (sub eq0 0 126)))))
+        (and (check-fp a2 -11.491358535 0.014099563 17.573267809 -0.126743749 -0.076625086 0.0001)
+             (check-fp a3 -15.230544847 0.281171652 32.148261769 -0.297496736 0.256587684 0.0001)
+             (check-fp b2 -7.747977788 0.369356233 11.190477616 -0.131293088 -0.124392413 0.0001)
+             (check-fp b3 -12.497795829 1.517246386 38.665724794 -0.242489129 0.325451076 0.0001)
+             ;; No reset.
+             (check-fp f1 -7.289655667 -0.309501562 14.053894192 -0.000033352 0.003931036 0.0001)
+             (check-fp f2 -15.230546498 0.281108871 32.148262437 -0.297497809 0.256587327 0.0001)
+             (check-fp h2 -7.587179904 -0.291029603 14.314911867 -0.000111789 0.004411848 0.0001)
+             (check-fp h3 -15.963914402 0.279827128 31.845666000 -0.297772467 0.252772629 0.0001)
+             ;; Mixed modes.
+             (check-fp m2 -1.952278174 -1.240020153 81.193154592 -0.015888631 -0.093376778 0.0001)
+             (check-fp m4 -0.046349753 -0.581728626 77.218089606 0.024037264 -0.076716788 0.0001)
+             ;; Guards.
+             (check-fp g1 -36.553860422 -1.134346021 99.705956662 -0.126483947 -0.625082195 0.0001)
+             (check-fp p2 -16.149834428 -0.749634675 22.505759424 0.076851174 0.014429033 0.0001)
+             (check-fp u1 -21.206661727 -1.189155752 62.033805801 -0.065540351 -0.474569529 0.0001)
+             (check-fp-slice v1 480 480 -0.246434468 0.208386406 1.432728654 -0.022681545 -0.053174280 0.0001)
+             ;; Redundancy bounds.
+             (check-fp e0 -1.760952934 -0.041930172 3.349591643 0.000000000 -0.006958008 0.0001)
+             (check-fp e1 -0.339250640 0.207075790 3.694468845 0.000000714 -0.006356548 0.00001)))))
+
+  ;; Verify SILK redundancy tell/byte-count boundaries, rate+channel mono->stereo resampler copy,
+  ;; `silk-ms-to-lr` `silk_SMULBB` 16-bit wrap, and `silk-nlsf-stabilize` 20-iter fallback sort.
+  (def check-opus-silk-parity-pins () -> bool
+    (let ((silk-bnd "00b1111bea74ce3c7103e946de3a5c")
+          (silk-t1 "00b86a92eb2cacb7e9eed882313a5c7193")
+          (real-s2c "4301aebebe0769cddcced0b9778f5e78641edea5ec9f82846c85fbfa1e30")
+          (m2s-nb "08833f61a7104864f56a41390e483914db6098f87b7843b280")
+          (ap-0 "37410ada0a9f05145eb3f0edfff7c5aa51e1bca9f73c1339c476d699697d3ca5c03efe436e32047b9d2b8d993f6a1d42846dafc7a554345ae01062750d12591ca98091924cbe26f740f99b0bf39ed12ec0f1b4ccde2765be6d8b69a24b003c2942b4ba53ef1a5525b218d320e56e00000000000000000000")
+          (ap-1 "3741009ab9f5bd8c81f45aade6a58839e42168b03b30dad2c530740dfe68b317888ff8795efe09fc4596f7849db637f55ef0b17330c43cd75bc965527d85b2c957e34fecf9aa8ae28c655bd7877993cfae44b648e25a3d9c58a7e4d1fe300c2e71a77b7e97fee120424834341f0d3a110c6f499206d7e2a0")
+          (s16-rnd "4cee6f33a40140149710bfb1056e78c837ea5a0cbded8a2a243543fc67216e7aa136")
+          (nlsf-in (i64-vec-from-list (list 31000 29000 27000 25000 23000 21000 19000 17000
+                                            15000 13000 11000 9000 7000 5000 3000 500)))
+          (nlsf-want (i64-vec-from-list (list 1752 3379 5191 7095 9046 11028 13014 15009
+                                              17005 20876 20887 22753 24505 27481 27521 28989))))
+      (ok-let ((d1 (opus/opus-decoder-new 1))
+               (d2 (opus/opus-decoder-new 2))
+               (r1 (dec-hex d1 (list silk-bnd)))
+               (r2 (dec-hex d1 (list silk-t1)))
+               (r3 (dec-hex d1 (list real-s2c)))
+               (s1 (dec-hex d2 (list m2s-nb (PKT-M2S-SWB))))
+               (m1 (dec-hex d2 (list ap-0 ap-1)))
+               (m2 (dec-hex d2 (list s16-rnd))))
+        (and (check-fp r1 5.391199768 0.017754736 9.757127199 0.000000000 0.123596191 0.0001)
+             (check-fp r2 3.359792593 -0.004708500 2.578190409 0.000000000 0.006866455 0.0001)
+             (check-fp r3 23.544616699 0.389068604 26.234597022 0.000000000 -0.033630371 0.0001)
+             (check-fp s1 14.520787153 0.294992078 76.651034861 0.000006935 -0.151565999 0.0001)
+             (check-fp m1 39.986297607 -1.096282959 623.430115332 0.608886719 0.002838135 0.0001)
+             (check-fp m2 383.936767578 0.820159912 724.254618080 0.000000000 -0.030273438 0.0001)
+             (i64-vec-eq (st/silk-nlsf-stabilize nlsf-in (st/silk-nlsf-dmin-wb-q15) 16) nlsf-want 0 16)))))
+
+  ;; Sum squared samples over `v[i..n)`.
+  (def slice-energy ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (let ((x (f64-vec-ref v i))) (slice-energy v (fx+ i 1) n (f64+ acc (f64* x x))))))
+)

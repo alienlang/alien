@@ -1,0 +1,81 @@
+;;; tests/audio_rt/opus_test_mods/group1_toc.aln -- group1_toc checks for opus_test.aln.
+
+(module opus_test_mods.group1_toc
+  (export test-group-1-toc)
+  (import result :as res)
+  (import audio_rt.opus_toc :as toc)
+  (import opus_test_mods.support :only (mk-bytes ok-let rep-list))
+
+  ;; ===========================================================================
+  ;; Group 1: RFC 6716 TOC & Framing Ceilings
+  ;; ===========================================================================
+
+  ;; Verify all 32 TOC configs `0..31` map cleanly to valid mode/bandwidth/duration/samples.
+  (def- check-all-configs ((cfg i64)) -> bool
+    (if (fx>= cfg 32)
+      t
+      (let* ((t0 (toc/opus-toc-parse (toc/opus-toc-byte cfg nil 0)))
+             (t1 (toc/opus-toc-parse (toc/opus-toc-byte cfg t 3)))
+             (dur (toc/opustoc-dur-half-ms t0))
+             (ok-cfg (ok-let ((c2 (toc/opus-config-for (toc/opustoc-mode t0) (toc/opustoc-bw t0) dur)))
+                       (fx= c2 cfg))))
+        (and ok-cfg
+             (not (toc/opustoc-stereo t0))
+             (toc/opustoc-stereo t1)
+             (fx= (toc/opustoc-code t0) 0)
+             (fx= (toc/opustoc-code t1) 3)
+             (fx= (toc/opustoc-frame-samples-48k t0) (fx* dur 24))
+             (check-all-configs (fx+ cfg 1))))))
+
+  ;; Round-trip serialize + parse check for one packet shape.
+  (def- rt-pkt-ok ((cfg i64) (st bool) (frames (list str)) (pad i64) (fc3 bool)) -> bool
+    (ok-let ((pkt (toc/opus-packet-serialize-opts cfg st frames pad fc3))
+             (p (toc/opus-packet-parse pkt)))
+      (and (fx= (toc/opustoc-config (toc/opuspacket-toc p)) cfg)
+           (equal (toc/opustoc-stereo (toc/opuspacket-toc p)) st)
+           (fx= (len (toc/opuspacket-frames p)) (len frames))
+           (fx= (toc/opuspacket-padding p) pad))))
+
+  ;; Test TOC configs, codes 0/1/2/3 CBR/VBR + padding, and all hard RFC 6716 / Phase 3 caps.
+  (def test-group-1-toc () -> bool
+    (let* ((f10 (mk-bytes 10 65))
+           (f300 (mk-bytes 300 66))
+           (f1275 (mk-bytes 1275 67))
+           (f1276 (mk-bytes 1276 68))
+           ;; 48 frames of 2.5 ms (cfg 28, dur=5): 48 * 5 = 240 half-ms = 120 ms, 48 * 1275 = 61200 B!
+           (max48 (rep-list 48 f1275 nil))
+           ;; 7 frames of 20 ms (cfg 31, dur=40): 7 * 40 = 280 > 240 -> MUST REJECT!
+           (over-dur (rep-list 7 f10 nil))
+           ;; 49 frames of 2.5 ms -> MUST REJECT!
+           (over-cnt (rep-list 49 f10 nil))
+           ;; Raw packet > 61440 B -> MUST REJECT!
+           (huge-pkt (mk-bytes 61441 0))
+           ;; Code 1 odd payload length -> MUST REJECT!
+           (odd-c1 (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (toc/opus-toc-byte 31 nil 1))) (mk-bytes 5 1)))
+           ;; Code 3 frame count 0 -> MUST REJECT!
+           (c3-zero (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (toc/opus-toc-byte 31 nil 3)) 0)))
+           ;; Code 3 truncated padding -> MUST REJECT!
+           (c3-tpad (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3)
+                                                                                            (toc/opus-toc-byte 31 nil 3))
+                                                                         65) 255))))
+      (and (check-all-configs 0)
+           (rt-pkt-ok 31 nil (list f10) 0 nil)
+           (rt-pkt-ok 31 t (list f300 f300) 0 nil)
+           (rt-pkt-ok 28 nil (list f10 f300) 0 nil)
+           (rt-pkt-ok 31 t (list f10 f300 f1275) 0 nil)
+           (rt-pkt-ok 28 nil (list f10 f10 f10) 1 nil)
+           (rt-pkt-ok 28 nil (list f10 f10 f10) 254 nil)
+           (rt-pkt-ok 28 nil (list f10 f10 f10) 255 nil)
+           (rt-pkt-ok 28 nil (list f10 f10 f10) 508 nil)
+           (rt-pkt-ok 28 nil (list f10 f10 f10) 509 nil)
+           (rt-pkt-ok 28 t max48 0 nil)
+           (res/err-p (toc/opus-packet-parse ""))
+           (res/err-p (toc/opus-packet-parse huge-pkt))
+           (res/err-p (toc/opus-packet-parse odd-c1))
+           (res/err-p (toc/opus-packet-parse c3-zero))
+           (res/err-p (toc/opus-packet-parse c3-tpad))
+           (res/err-p (toc/opus-packet-serialize 31 nil (list f1276)))
+           (res/err-p (toc/opus-packet-serialize 31 nil over-dur))
+           (res/err-p (toc/opus-packet-serialize 28 nil over-cnt))
+           (res/err-p (toc/opus-packet-serialize-opts 28 t max48 300 nil)))))
+)

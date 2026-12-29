@@ -1,0 +1,54 @@
+;;; tests/audio_rt/opus_test_mods/group2_rc.aln -- group2_rc checks for opus_test.aln.
+
+(module opus_test_mods.group2_rc
+  (export test-group-2-rc)
+  (import audio_rt.opus_rc :as rc)
+
+  ;; ===========================================================================
+  ;; Group 2: RFC 6716 Range Coder Pure Self-Tests (incl. Tight `ec_enc_done`)
+  ;; ===========================================================================
+
+  ;; Test range coder round-trip, Laplace, patch-initial-bits, shrink, tight CBR shared-byte OR, and overflow.
+  (def test-group-2-rc () -> bool
+    (let* ((icdf (i64-vec-from-list (list 200 120 40 0)))
+           (e0 (rc/ec-enc-init 32))
+           (e1 (rc/ec-enc-bit-logp e0 1 1))
+           (e2 (rc/ec-enc-bit-logp e1 0 3))
+           (e3 (rc/ec-enc-icdf e2 2 icdf 0 8))
+           (e4 (rc/ec-enc-uint e3 12345 65536))
+           (e5 (rc/ec-enc-bits e4 29 5))
+           (e6 (rc/ec-encode e5 3 7 19)))
+      (bind (lv e7) (rc/ec-laplace-encode e6 -4 12800 4096)
+        (let ((e8 (rc/ec-enc-shrink e7 24)))
+          (bind (buf ef) (rc/ec-enc-done e8)
+            (let ((d0 (rc/ec-dec-init buf)))
+              (bind (b1 d1) (rc/ec-dec-bit-logp d0 1)
+                (bind (b2 d2) (rc/ec-dec-bit-logp d1 3)
+                  (bind (s3 d3) (rc/ec-dec-icdf d2 icdf 0 8)
+                    (bind (u4 d4) (rc/ec-dec-uint d3 65536)
+                      (bind (r5 d5) (rc/ec-dec-bits d4 5)
+                        (bind (f6 d6a) (rc/ec-decode d5 19)
+                          (let ((d6 (rc/ec-dec-update d6a 3 7 19)))
+                            (bind (lv-dec d7) (rc/ec-laplace-decode d6 12800 4096)
+                              ;; Overflow check: 2-byte storage with 30 bits -> must set `error = t`.
+                              (let* ((eo0 (rc/ec-enc-init 2))
+                                     (eo1 (rc/ec-enc-bits (rc/ec-enc-uint eo0 1000 2000) 255 8))
+                                     (eo2 (rc/ec-enc-bits eo1 255 8)))
+                                (bind (_ob eof) (rc/ec-enc-done eo2)
+                                  ;; Patch initial bits check: encode 000 then patch to 101 (5).
+                                  (let* ((ep0 (rc/ec-enc-bit-logp (rc/ec-enc-bit-logp (rc/ec-enc-bit-logp (rc/ec-enc-init 8) 0 1) 0 1) 0 1))
+                                         (ep1 (rc/ec-enc-patch-initial-bits ep0 5 3)))
+                                    (bind (pbuf epf) (rc/ec-enc-done ep1)
+                                      (let ((dp0 (rc/ec-dec-init pbuf)))
+                                        (bind (pb0 dp1) (rc/ec-dec-bit-logp dp0 1)
+                                          (bind (pb1 dp2) (rc/ec-dec-bit-logp dp1 1)
+                                            (bind (pb2 _dp3) (rc/ec-dec-bit-logp dp2 1)
+                                              (and (not (rc/ecenc-error ef))
+                                                   (fx= (len buf) 24)
+                                                   (fx= b1 1) (fx= b2 0) (fx= s3 2) (fx= u4 12345) (fx= r5 29)
+                                                   (fx>= f6 3) (fx< f6 7) (fx= lv -4) (fx= lv-dec -4)
+                                                   (not (rc/ecdec-error d7))
+                                                   (rc/ecenc-error eof)
+                                                   (not (rc/ecenc-error epf))
+                                                   (fx= pb0 1) (fx= pb1 0) (fx= pb2 1))))))))))))))))))))))))
+)

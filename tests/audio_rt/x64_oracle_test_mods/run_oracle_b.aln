@@ -1,0 +1,215 @@
+;;; tests/audio_rt/x64_oracle_test_mods/run_oracle_b.aln -- run_oracle_b checks for x64_oracle_test.aln.
+
+(module x64_oracle_test_mods.run_oracle_b
+  (export run-oracle)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.kernels_w2 :as kw2)
+  (import audio_rt.kernels_w4 :as kw4)
+  (import audio_rt.kernels_w5 :as kw5)
+  (import audio_rt.nodes_vad :as nvad)
+  (import audio_rt.nodes_ns :as nns)
+  (import audio_rt.nodes_rnn_vad :as nrnn)
+  (import audio_rt.nodes_spatial :as nsp)
+  (import audio_rt.nodes_studio :as nst)
+  (import audio_rt.x64_enc :as enc)
+  (import audio_rt.emit_x64_ops :as ops)
+  (import audio_rt.emit_x64_fold :as fold)
+  (import audio_rt.emit_x64_vec :as vec)
+  (import audio_rt.emit_x64 :as ex64)
+  (import audio_rt.emit_c11 :as c11)
+  (import audio_rt.x64_audit :as au)
+  (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
+  (import audio_rt_host_helpers :only (repo-root))
+  (import audio_rt_oracle_programs :only (r1-sound-program xf-safe-program))
+  (import x64_oracle_test_mods.programs_r1 :only (x64-m1-program x64-r1b-program))
+  (import x64_oracle_test_mods.r1_steps_b :only (check-r2-unit-tests elf-has-vinsertf128-p x64-r1b-sec-program x64-r1c-program))
+  (import x64_oracle_test_mods.driver :only (write-x64-obj x64-bif-program x64-ops-program))
+  (import x64_oracle_test_mods.expected_a :only (build-phase2-expected build-x64-driver rename-prog))
+  (import x64_oracle_test_mods.expected_b :only (x64-gowners-ev-program))
+  (import x64_oracle_test_mods.run_oracle_a :only (build-disp-race-objs build-expected-lines check-emit-a64-parity check-gnu-as check-lines check-readelf compile-sse2))
+
+  ;; Compile baseline-SSE2 C11 fallback `.o`, audit with `audit-x64-c11-elf`, and test combined `ld -r` + `objcopy`.
+  (def- build-and-audit-fallback ((p-gm sc/Program) (dir str) (cc str) (root str)) -> (? str) (!io !fs !exec)
+    (let* ((p-c11 (rename-prog p-gm "adsp_w1_gain_mix_c11"))
+           (p-x64 (rename-prog p-gm "adsp_w1_gain_mix_x64"))
+           (c-src (match (c11/emit-c11 p-c11) ((res/Ok s) s) ((res/Err m) (error m))))
+           (c-path (cat dir "/gm_c11.c"))
+           (o-c11 (cat dir "/gm_c11.o"))
+           (o-x64 (cat dir "/gm_x64.o"))
+           (o-wrap (cat dir "/gm_wrap.o"))
+           (o-disp (cat dir "/gm_disp.o"))
+           (o-comb (cat dir "/gm_comb.o"))
+           (_ (write-file c-path c-src))
+           (rc (compile-sse2 cc root c-path o-c11)))
+      (if (not (fx= (at rc 0) 0))
+        (progn (print (cat "C11_SSE2_COMPILE_FAIL: " (at rc 2))) nil)
+        (let* ((e-k (au/audit-x64-c11-elf p-c11 (read-file o-c11) (au/C11-MODE-KERNEL) "adsp_w1_gain_mix_c11"))
+               (w-bs (match (ex64/emit-x64-fallback-wrapper-elf p-gm) ((res/Ok bs) bs) ((res/Err m) (error m))))
+               (d-bs (match (ex64/emit-x64-dispatcher-elf p-gm) ((res/Ok bs) bs) ((res/Err m) (error m))))
+               (x-bs (match (ex64/emit-x64-elf p-x64) ((res/Ok bs) bs) ((res/Err m) (error m))))
+               (_ (write-file o-wrap w-bs))
+               (_ (write-file o-disp d-bs))
+               (_ (write-file o-x64 x-bs)))
+          (if (not (null e-k))
+            (progn (print (cat "C11_SSE2_AUDIT_FAIL: " (car e-k))) nil)
+            ;; Also test combined `ld -r` + `objcopy --localize-symbol` audit if `ld` & `objcopy` exist!
+            (let ((ld-bin (sh/which "ld")) (oc-bin (sh/which "objcopy")))
+              (if (and (not (null ld-bin)) (not (null oc-bin)))
+                (let* ((r-ld (sh/exec-cmd (list ld-bin "-r" o-disp o-x64 o-c11 "-o" o-comb) ""))
+                       (r-oc (sh/exec-cmd (list oc-bin "-w" "-L" "adsp_w1_gain_mix_x64_*" "-L" "adsp_w1_gain_mix_c11_*" o-comb) ""))
+                       (e-cb (if (and (fx= (at r-ld 0) 0) (fx= (at r-oc 0) 0))
+                               (au/audit-x64-c11-elf p-gm (read-file o-comb) (au/C11-MODE-COMBINED) "adsp_w1_gain_mix")
+                               (list "ld -r / objcopy failed"))))
+                  (if (not (null e-cb))
+                    (progn (print (cat "COMBINED_AUDIT_FAIL: " (car e-cb))) nil)
+                    o-wrap))
+                o-wrap)))))))
+
+  ;; Emit the renamed C11 source for `p` as `tag` into `dir`, as PIE-compatible input for the live driver.
+  (def- emit-rnn-c11-src ((p sc/Program) (cnm str) (tag str) (dir str)) -> str !fs
+    (let ((cp (cat dir "/" tag ".c")))
+      (progn (write-file cp (match (c11/emit-c11 (rename-prog p cnm)) ((res/Ok s) s) ((res/Err m) (error m)))) cp)))
+
+  ;; One pooled spec for one renamed C11 compile (exact serial argv), id is `tag`.
+  (def- rnn-spec ((cc str) (root str) (tag str) (dir str)) -> SubJob !exec
+    (vec tag
+         (list cc "-c" "-O2" "-std=c11" "-march=x86-64-v3" "-mfma" "-mavx2" "-fPIE"
+               "-fno-fast-math" "-fno-math-errno" "-ffp-contract=off"
+               (cat "-I" root "/ext/audio_rt") (cat dir "/" tag ".c") "-o" (cat dir "/" tag ".o"))
+         nil nil nil))
+
+  ;; Report every pooled RNN compile failure with the serial message, or "" when every compile passed.
+  (def- rnn-pool-error ((tags (list str)) (rs (list SubRes))) -> str
+    (cond ((null tags) "")
+          ((fx= (at (car rs) 1) 0) (rnn-pool-error (cdr tags) (cdr rs)))
+          (t (let ((rest (rnn-pool-error (cdr tags) (cdr rs)))
+                   (msg (cat "RNN_C11_FAIL " (car tags) ": " (at (car rs) 3))))
+               (if (equal rest "") msg (cat msg "\n" rest))))))
+
+  ;; Emit direct x86-64 `.o` for `features-trace`, emit the C11 fused reference sources in order, then compile them in one pool.
+  (def- build-rnn-c11-objs ((p-rv7 sc/Program) (p-w10 sc/Program) (dir str) (cc str) (root str)) -> (? (list str)) (!io !fs !exec !actors !try)
+    (let* ((p-tr (nrnn/features-trace-program t))
+           (o-tr (write-x64-obj p-tr dir))
+           (_a (emit-rnn-c11-src p-rv7 "adsp_c11_w7_rnn_vad_16k" "c_rv7" dir))
+           (_b (emit-rnn-c11-src p-w10 "adsp_c11_w10b_full_16k" "c_w10" dir))
+           (_c (emit-rnn-c11-src p-tr "adsp_c11_rv_trace_f" "c_tr" dir))
+           (rs (pool-results (list (rnn-spec cc root "c_rv7" dir) (rnn-spec cc root "c_w10" dir) (rnn-spec cc root "c_tr" dir)))))
+      (cond
+        ((null rs) (progn (print "RNN_C11_FAIL build pool failed") nil))
+        (t (let ((e (rnn-pool-error (list "c_rv7" "c_w10" "c_tr") rs)))
+             (if (equal e "") (list o-tr (cat dir "/c_rv7.o") (cat dir "/c_w10.o") (cat dir "/c_tr.o"))
+               (progn (print e) nil)))))))
+
+  ;; Check each vectorization decision for the indexed step, including all five LUT guard negatives.
+  (def- widen-matches ((p sc/Program) (i i64) (want (list bool))) -> bool
+    (or (null want)
+        (and (equal (not (null (vec/step-try-widen-vec8 (nth i (ir/kernel-steps (sc/program-kernel p)))))) (car want))
+             (widen-matches p (fx+ i 1) (cdr want)))))
+
+  ;; Emit one object for each scheduled program while keeping linker input order.
+  (def- write-x64-objs ((ps (list sc/Program)) (dir str)) -> (list str) !fs
+    (if (null ps) nil (cons (write-x64-obj (car ps) dir) (write-x64-objs (cdr ps) dir))))
+
+  ;; Run full live x86-64 oracle suite inside an isolated temp directory.
+  (def run-oracle ((dir str)) -> i64 (!io !fs !exec !actors !try)
+    (let ((cc (or (sh/which "gcc") (sh/which "clang")))
+          (root (repo-root)))
+      (cond
+        ((null cc) (progn (print "[SKIP] x64_oracle: gcc/clang not found") 0))
+        ((not (check-gnu-as dir)) 1)
+        (t
+         (let* ((p-bq (kw1/w1-biquad8 t))
+                (p-sv (kw1/w2-svf16 t))
+                (p-sy (kw2/w3-synth64 t))
+                (p-fv (kw4/w5-freeverb t))
+                (p-cl (kw2/w6-comp-lim t))
+                (p-v7 (nvad/w7-vad-program 16000 1 t))
+                (p-v8 (nns/w8-ns-program 16000 1 t))
+                (p-v9 (kw5/w9-aec 16000 t))
+                (p-r7 (nrnn/w7-rnn-vad-program 16000 t))
+                (p-10 (nrnn/w10b-full-program 16000 t))
+                (p-hr (nsp/binaural-hrtf-program 48000 24 1 t))
+                (p-pv (nsp/pitch-shift-program 48000 2 t))
+                (p-mb (nst/multiband-comp3-program 48000 t))
+                (p-ch (nst/chorus-program 48000 t))
+                (p-fl (nst/flanger-program 48000 t))
+                (p-ops (x64-ops-program))
+                (p-bif (x64-bif-program))
+                (p-m1 (x64-m1-program))
+                (p-r1b (x64-r1b-program))
+                (p-sec (x64-r1b-sec-program))
+                (p-r1c (x64-r1c-program))
+                (p-r1s (r1-sound-program t))
+                (p-xfs (xf-safe-program t))
+                (p-go (x64-gowners-ev-program))
+                (regressions (list p-m1 p-r1b p-sec p-r1c p-r1s p-xfs p-go))
+                (widen-ok (and (widen-matches p-r1b 0 (list t))
+                               (widen-matches p-sec 1 (list nil t nil))
+                               (widen-matches p-r1c 2 (list nil nil nil nil nil))))
+                (r1b-elf (match (ex64/emit-x64-elf p-r1b) ((res/Ok bs) bs) ((res/Err m) (error m))))
+                (vins-ok (elf-has-vinsertf128-p r1b-elf))
+                (ib-test0 (map-put (map-put (map) (ops/sum-ib-key "j" "kv") (cons 0 31))
+                                   (ops/sum-ib-key "a" "b") (cons 0 7)))
+                (ib-test1 (fold/ib-prune-sums-for ib-test0 "kv"))
+                (ib-ok (and (not (equal (ops/sum-ib-key "i" "k+p") (ops/sum-ib-key "i+k" "p")))
+                            (null (map-get ib-test1 (ops/sum-ib-key "j" "kv")))
+                            (not (null (map-get ib-test1 (ops/sum-ib-key "a" "b"))))
+                            (check-r2-unit-tests)))
+                ;; Direct test of `fold/emit-clamp-gpr-bd` with inverted `lo=10 > hi=5` on `bd=[3,3]`:
+                ;; MUST emit identical bytes to unelided `ops/emit-clamp-gpr` (neither lo nor hi skipped -> returns 5, not 10)!
+                (clamp-ok (equal (car (enc/buf-finish (fold/emit-clamp-gpr-bd (enc/buf-new) 6 6 10 5 (cons 3 3)) 0))
+                                 (car (enc/buf-finish (ops/emit-clamp-gpr (enc/buf-new) 6 6 10 5) 0))))
+                (p-gm (kw1/w1-gain-mix t))
+                (early-objs (write-x64-objs (list p-bq p-sv p-sy p-fv p-cl p-v7 p-v8 p-v9) dir))
+                (o-p2 (write-x64-objs (list p-r7 p-10 p-hr p-pv p-mb p-ch p-fl) dir))
+                (direct-objs (append early-objs (write-x64-objs (cons p-ops (cons p-bif regressions)) dir)))
+                (o-wrap (build-and-audit-fallback p-gm dir cc root))
+                (o-race (build-disp-race-objs p-gm dir cc root))
+                (o-rnn (build-rnn-c11-objs p-r7 p-10 dir cc root)))
+           (cond
+             ((not widen-ok) (progn (print "R1B_WIDEN_ASSERT_FAIL") 9))
+             ((not vins-ok) (progn (print "R1B_VINSERTF128_ASSERT_FAIL") 10))
+             ((not ib-ok) (progn (print "R1C_IB_SUM_ASSERT_FAIL") 11))
+             ((not clamp-ok) (progn (print "R1C_INV_CLAMP_ASSERT_FAIL") 12))
+             ((or (null o-wrap) (null o-race) (null o-rnn)) 2)
+             ((not (check-emit-a64-parity (list p-bq p-sv p-sy p-cl p-ops p-bif))) 8)
+             (t
+              ;; Compile the C11 AVX2 biquad8 comparator strictly for timing comparison, with
+              ;; `-fPIE` for the same reason as the RNN comparators above.
+              (let* ((p-cbq (rename-prog p-bq "adsp_c11_biquad8"))
+                     (cbq-c (cat dir "/cbq.c"))
+                     (cbq-o (cat dir "/cbq.o"))
+                     (_ (write-file cbq-c (match (c11/emit-c11 p-cbq) ((res/Ok x) x) ((res/Err m) (error m)))))
+                     (r-cbq (sh/exec-cmd (list cc "-c" "-O2" "-std=c11" "-march=x86-64-v3" "-mfma" "-mavx2" "-fPIE"
+                                               (cat "-I" root "/ext/audio_rt") cbq-c "-o" cbq-o) ""))
+                     (drv-objs (build-x64-driver p-bq p-ops p-go dir cc root))
+                     (drv-bin (cat dir "/oracle_bin"))
+                     (r-lnk (if (null drv-objs)
+                              (vec -1 "" "Alien driver build failed")
+                              (sh/exec-cmd
+                                (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIE" "-pie"
+                                              (cat "-I" root "/ext/audio_rt"))
+                                        direct-objs (list o-wrap (cat dir "/gm_c11.o") cbq-o)
+                                        drv-objs o-p2 o-race o-rnn (list "-lpthread" "-lm" "-o" drv-bin)) ""))))
+                (cond
+                  ((not (fx= (at r-cbq 0) 0)) (progn (print (at r-cbq 2)) 3))
+                  ((not (fx= (at r-lnk 0) 0)) (progn (print (cat "LINK_FAIL: " (at r-lnk 2))) 4))
+                  ((not (check-readelf drv-bin)) (progn (print "READELF_FAIL") 5))
+                  (t
+                   (let* ((run (sh/exec-cmd (list drv-bin) ""))
+                          (p2-lines (build-phase2-expected p-r7 p-10 p-hr p-pv p-mb p-ch p-fl))
+                          (want (build-expected-lines p-bq p-sv p-sy p-fv p-cl p-v7 p-v8 p-v9 p2-lines p-ops p-bif p-gm regressions))
+                          (got (s/split-lines (s/trim (at run 1)))))
+                     (if (not (equal (at run 2) "")) (print (at run 2)) nil)
+                     (cond
+                       ((fx= (at run 0) 99) (progn (print "[SKIP] x64_oracle: host CPU lacks AVX2/FMA") 0))
+                       ((not (fx= (at run 0) 0))
+                        (progn (print (cat "ORACLE_EXIT=" (str (at run 0)))) 6))
+                       ((check-lines want got) 0)
+                       (t 7)))))))))))))
+)

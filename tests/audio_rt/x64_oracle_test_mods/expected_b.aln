@@ -1,0 +1,84 @@
+;;; tests/audio_rt/x64_oracle_test_mods/expected_b.aln -- expected_b checks for x64_oracle_test.aln.
+
+(module x64_oracle_test_mods.expected_b
+  (export x64-gowners-ev-program first-output-samples)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt_host_helpers :only (fmt-f32-line))
+  (import compiler.oracle_helpers :as oh)
+  (import x64_oracle_test_mods.expr :only (as-f32 as-i32 i32c iadd output-wires))
+  (import x64_oracle_test_mods.expected_a :only (accum gpr-nested-frame gpr-offsets gpr-outer-loop offset-var))
+
+  ;; Control version uses r15 and has a different live-register budget.
+  (def- gpr-nested-control ((name str) (region str) (exit-p bool)) -> ir/Step
+    (let ((i32 (ir/TI32)))
+      (ir/make-step name (ir/SKControl 4) 0 0
+        (list (ir/SLet "acc" i32 (i32c 5)) (ir/SLet "g1" i32 (i32c 11))
+              (ir/SLet "g2" i32 (offset-var "g1" 2)) (ir/SLet "g3" i32 (offset-var "g1" 3))
+              (ir/SLet "d" i32 (offset-var "g1" 4)) (ir/SLet "g4" i32 (iadd (ir/XVar "d") (ir/XVar "g1")))
+              (gpr-outer-loop exit-p (iadd (ir/XVar "g1") (iadd (ir/XVar "g2") (ir/XVar "g3"))))
+              (ir/SStore i32 region (ir/IConst 0) (iadd (ir/XVar "acc") (ir/XVar "g4")))))))
+
+  ;; Drive copy aliasing and destination coalescing with the same loop and different live values.
+  (def- gpr-control-pair () -> (list ir/Step)
+    (let* ((i32 (ir/TI32)) (g0 (ir/XVar "g0")) (g4 (ir/XVar "g4")) (acc (ir/XVar "acc"))
+           (sum (iadd (iadd g0 (ir/XVar "g1")) (iadd (ir/XVar "g2") (iadd (ir/XVar "g3") g4))))
+           (loop (list (ir/SLet "acc" i32 (i32c 0)) (ir/SFor "i" 7 (list (accum sum))))))
+      (list
+        (ir/make-step "c0" (ir/SKControl 4) 0 0
+          (append (list (ir/SLet "g0" i32 (i32c 13))) (gpr-offsets "g0" 1 4)
+                  (list (ir/SLet "a4" i32 g4)) loop
+                  (list (ir/SStore i32 "gc0" (ir/IConst 0) (iadd acc (iadd (ir/XVar "a4") g4))))))
+        (ir/make-step "c1" (ir/SKControl 4) 0 0
+          (append (list (ir/SLet "g0" i32 (i32c 0)) (ir/SLet "g1" i32 (i32c 21))) (gpr-offsets "g1" 2 4)
+                  (list (ir/SLet "tmp" i32 (offset-var "g1" 9)) (ir/SSet "g0" (ir/XVar "tmp"))) loop
+                  (list (ir/SStore i32 "gc1" (ir/IConst 0) acc)))))))
+
+  ;; Assign each frame case its original tree, preserving aliases and loop-exit comparisons.
+  (def- gpr-frame-cases () -> (list ir/Step)
+    (let* ((i32 (ir/TI32)) (x (ir/SLet "x" (ir/TF32) (ir/XIn 0))) (acc (ir/XVar "acc"))
+           (g0 (ir/XVar "g0")) (g1 (ir/XVar "g1")) (g2 (ir/XVar "g2")) (g3 (ir/XVar "g3"))
+           (sum01 (iadd g0 g1)) (sum23 (iadd g2 g3)) (sum123 (iadd g1 sum23))
+           (zero (ir/SLet "acc" i32 (i32c 0)))
+           (input-plus (lambda ((n i64)) -> ir/Expr (iadd (as-i32 (ir/XVar "x")) (i32c n))))
+           (alias (lambda ((n i64)) -> (list ir/Stmt)
+              (append (list x (ir/SLet "g0" i32 (input-plus n))) (gpr-offsets "g0" 1 3))))
+           (coalesce (lambda ((n i64) (delta i64)) -> (list ir/Stmt)
+              (append (list x (ir/SLet "g0" i32 (i32c 0)) (ir/SLet "g1" i32 (input-plus n)))
+                      (gpr-offsets "g1" 2 3)
+                      (list (ir/SLet "tmp" i32 (offset-var "g1" delta)) (ir/SSet "g0" (ir/XVar "tmp")) zero)))))
+      (list
+        (ir/make-step "n0" (ir/SKFrame) 1 1
+          (append (alias 10)
+            (list (ir/SLet "a0" i32 g0) zero (ir/SFor "i" 9 (list (accum (iadd sum01 sum23))))
+                  (ir/SLet "tot" i32 (iadd (iadd acc (ir/XVar "a0")) g0)) (ir/SOut 0 (as-f32 (ir/XVar "tot"))))))
+        (ir/make-step "n1" (ir/SKFrame) 1 1
+          (append (coalesce 20 5) (list (ir/SFor "i" 9 (list (accum (iadd sum01 sum23)))) (ir/SOut 0 (as-f32 acc)))))
+        (ir/make-step "n2" (ir/SKFrame) 1 1
+          (append (alias 5)
+            (list (ir/SLet "a1" i32 g1) zero
+                  (ir/SLoopExit "i" 9 (ir/XICmp (ir/ILeS) i32 g1 (ir/XIdx (ir/IVar "i")))
+                    (list (ir/SFor "j" 2 (list (accum sum01)))))
+                  (ir/SLet "tot" i32 (iadd (iadd acc (ir/XVar "a1")) sum123)) (ir/SOut 0 (as-f32 (ir/XVar "tot"))))))
+        (ir/make-step "n3" (ir/SKFrame) 1 1
+          (append (coalesce 30 7) (list (ir/SFor "i" 9 (list (accum sum123))) (ir/SOut 0 (as-f32 (iadd acc g0)))))))))
+
+  ;; Live x86-64 GPR eviction oracle: aliasing, coalescing, nested and early-exit loops, and r15 in control steps.
+  (def x64-gowners-ev-program () -> sc/Program
+    (let* ((steps (append (gpr-frame-cases) (list (gpr-nested-frame "n4" nil) (gpr-nested-frame "n5" t))
+                          (gpr-control-pair) (list (gpr-nested-control "c2" "gc2" nil) (gpr-nested-control "c3" "gc3" t))))
+           (regs (oh/list-map (lambda ((i i64)) -> ir/Region
+                   (ir/make-region (cat "gc" (str i)) (ir/EI32) 1 16 (ir/KState) (cat "c" (str i)))) '(0 1 2 3)))
+           (k (ir/make-kernel "adsp_gowners_ev" 16 1 6 (list 48000) 4 4 4 t 65536 regs steps))
+           (input (list (sc/WireIn 0))))
+      (sc/program-build k 0 nil nil nil nil (list input input input input input input nil nil nil nil)
+        (output-wires 6 t nil) nil nil nil)))
+
+  ;; Format one sample from each of the required output channels.
+  (def first-output-samples ((tag str) (outs (list (list f64))) (n i64)) -> str
+    (fmt-f32-line tag (oh/list-map (lambda ((i i64)) -> f64 (car (nth i outs))) (indices n nil))))
+
+  ;; Build the explicitly requested ascending channel indices.
+  (def- indices ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx= n 0) acc (indices (fx- n 1) (cons (fx- n 1) acc))))
+)

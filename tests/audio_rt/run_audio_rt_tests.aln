@@ -208,7 +208,8 @@
     (!io !fs !fs-ro !exec !actors !try)
   (let* ((listing (tt/suites (sh/path-join root "tests/audio_rt") (lambda ((p str)) -> bool (s/ends-with p "_test.aln"))
                                                         ;; Helper module folders imported by audio_rt suites and drivers (no *_test.aln allowed).
-                            (list "bench_wasm_runner_mods" "bridges" "native_shim_mods" "opt_p21" "plugin_shim" "runner_mods" "web") nil))
+                            (list "bench_wasm_runner_mods" "bridges" "c11_oracle_test_mods" "native_shim_mods" "opt_p21" "opus_test_mods"
+                                  "plugin_shim" "runner_mods" "web" "x64_oracle_test_mods") nil))
          (orphans (unlisted (car listing) nil))
          (gone (missing root (append (suites) (support-files)) nil)))
     (cond

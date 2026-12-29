@@ -1,0 +1,64 @@
+;;; tests/audio_rt/opus_test_mods/group6_tone_b.aln -- group6_tone_b checks for opus_test.aln.
+
+(module opus_test_mods.group6_tone_b
+  (export check-tone-gate check-tone-limits)
+  (import audio_rt.opus_toc :as toc)
+  (import audio_rt.opus :as opus)
+  (import opus_test_mods.support :only (ok-let))
+  (import opus_test_mods.group6_tone_a :only (fill-tone-guard new-stream-stats tone-guard-flags tone-guard-sound))
+
+  ;; True when `nf` CELT packets of 20 ms of a tone-guard sound have no sample over `limit`, and error energy of at most `max-err` times the
+  ;; input from packet `skip` on.
+  (def- check-tone-guard ((kind i64) (ch i64) (br i64) (skip i64) (nf i64) (limit f64) (max-err f64)) -> bool
+    (bind (peak e-in e-diff _out)
+      (new-stream-stats (toc/ModeCelt) ch 960 br
+                        (lambda ((off i64)) -> f64-vec (fill-tone-guard (f64-vec-make (fx* 960 ch) 0.0) kind ch off 0)) skip nf)
+      (and (f64< peak limit) (f64< e-diff (f64* max-err e-in)))))
+
+  ;; The tone check reads the louder channel, needs a band to carry real energy, and doesn't stop above twice the bit floor.
+  ;; - The voice and 12.1 kHz beep give 17.8 dB at 48.0 kbit/s in mono and 18.1 at 48.4. Stopping the check at twice the floor kept the
+  ;;   first number and dropped the second one to 12.8 dB, so both sides of the line are pinned here.
+  ;; - The 15.3 kHz burst in the right channel alone stays long at 64 kbit/s in stereo, with 8.2 dB and a peak of 1.04. Reading the left
+  ;;   channel's bins instead finds no tone there, gives the burst short blocks, and leaves -2.7 dB with a peak of 6.0.
+  ;; - The partials keep their short blocks at 32 kbit/s in mono. No band both carries over 1/8 of the energy and looks like a tone, and
+  ;;   the weak 18 kHz partial sits alone in its band. Without the 1/8 rule that partial vetoes the whole attack.
+  (def check-tone-gate () -> bool
+    (and (check-tone-guard 0 1 48000 0 8 0.65 0.025) (check-tone-guard 0 1 48400 0 8 0.65 0.025)
+         (equal (tone-guard-flags 1 2 960 64000 4) "0000") (check-tone-guard 1 2 64000 0 8 1.15 0.2)
+         (equal (tone-guard-flags 2 1 960 32000 4) "0100")
+         ;; Band 13 itself counts, so a burst inside it stays long.
+         (equal (tone-guard-flags 7 1 960 64000 4) "0000") (check-tone-guard 7 1 64000 0 8 1.0 0.032)))
+
+  ;; Error energy of mono tone-guard stream `out` against `tone-guard-sound` `kind` for input samples `k` in `[lo, hi)`, aligned by `delay`.
+  (def- tone-guard-window-err ((out f64-vec) (kind i64) (delay i64) (k i64) (hi i64) (acc f64)) -> f64
+    (if (fx>= k hi)
+      acc
+      (let ((d (f64- (f64-vec-ref out (fx+ k delay)) (tone-guard-sound kind k 0))))
+        (tone-guard-window-err out kind delay (fx+ k 1) hi (f64+ acc (f64* d d))))))
+
+  ;; True when `kind` 5 (noise hit at sample 3650 over a quiet 12.1 kHz tone, mono 96 kbit/s) stays below `limit` in peak, `max-err` in
+  ;; whole-stream error energy, and `early-err` in the 240-sample pre-echo window ending 192 samples before the hit (`-30.5 dB` today;
+  ;; `0.302` is `-29.0 dB` RMS).
+  (def- check-tone-limit-preecho ((limit f64) (max-err f64) (early-err f64)) -> bool
+    (bind (peak e-in e-diff out)
+      (new-stream-stats (toc/ModeCelt) 1 960 96000
+                        (lambda ((off i64)) -> f64-vec (fill-tone-guard (f64-vec-make 960 0.0) 5 1 off 0)) 0 8)
+      (ok-let ((enc (opus/opus-encoder-new 1 (toc/ModeCelt) (toc/BwFb) 96000)))
+        (let ((early (tone-guard-window-err out 5 (opus/opus-encoder-delay enc) 3218 3458 0.0)))
+          (and (f64< peak limit) (f64< e-diff (f64* max-err e-in)) (f64< early early-err))))))
+
+  ;; The tone check has two known limits, and these cases pin them at today's values so neither can regress silently.
+  ;; - The shape check (`tone-shape-p`, threshold 0.65; raising it to 0.85 restores the base values) misses repeated mid-band alert beeps
+  ;;   over speech, even though 4.35 kHz already lies in band 13, so they can still trigger short blocks. The committed cases here are
+  ;;   milder than the review recordings: 4.35 kHz beeps in stereo at 160 kbit/s give 28.0 dB here (review: 31.75 to 28.45 dB), and
+  ;;   5.2 kHz beeps in mono at 48.4 kbit/s reach a peak of 0.72 here (review: 0.683 to 0.885 on an input peak of 0.602).
+  ;; - A quiet steady high-band tone can also veto a real hit. The committed case uses a decaying noise hit (not the percussion
+  ;;   recording): on its own it gets short blocks (`00010000`), but over a 12.1 kHz tone at amplitude 0.025 in mono at 96 kbit/s it
+  ;;   doesn't. Its 240-sample early pre-echo window (ending 192 samples before the hit) measures -30.5 dB RMS here (bound -29.0 dB);
+  ;;   review measured the percussion recording staying near the old encoder at -32.2 dB against -33.8, instead of about -60 dB.
+  (def check-tone-limits () -> bool
+    (and (equal (tone-guard-flags 3 2 960 160000 16) "0100100100100100") (check-tone-guard 3 2 160000 2 50 0.56 0.002)
+         (equal (tone-guard-flags 4 1 960 48400 16) "0001001001000000") (check-tone-guard 4 1 48400 2 50 0.76 0.055)
+         (equal (tone-guard-flags 5 1 960 96000 8) "00000000") (equal (tone-guard-flags 6 1 960 96000 8) "00010000")
+         (check-tone-limit-preecho 0.5 0.3 0.302)))
+)

@@ -1,0 +1,53 @@
+;;; tests/audio_rt/opus_test_mods/group6_switch_b.aln -- group6_switch_b checks for opus_test.aln.
+
+(module opus_test_mods.group6_switch_b
+  (export check-encoder-switch)
+  (import audio_rt.opus_toc :as toc)
+  (import opus_test_mods.group6_switch_a :only (check-switch-detours check-switches make-switchstep refuses-switch switch-digest))
+
+  ;; Packets of streams with changing settings, pinned: every kind of change in mono or stereo, and bitrates of each voice bandwidth.
+  (def- check-switch-digests () -> bool
+    (let ((s (toc/ModeSilk)) (h (toc/ModeHybrid)) (c (toc/ModeCelt)))
+      (and (equal (switch-digest 1 3 (list (make-switchstep s (toc/BwWb) 32000 960 0.0) (make-switchstep h (toc/BwFb) 64000 960 0.0)
+                                         (make-switchstep s (toc/BwWb) 16000 480 0.0) (make-switchstep h (toc/BwSwb) 48000 960 0.0)))
+                  "4253d84b7f6dab4d1697aacdae1fc08765af92aa37234f576f154f44b8b2d71c")
+           (equal (switch-digest 2 3 (list (make-switchstep h (toc/BwFb) 96000 960 0.0) (make-switchstep s (toc/BwWb) 40000 960 0.0)
+                                         (make-switchstep h (toc/BwSwb) 80000 480 0.0) (make-switchstep h (toc/BwFb) 96000 960 0.0)))
+                  "2d76a8f4bc6500c621b36c6fe5ec2dae0649129e43ab1c0c4ed9b91cb56972af")
+           (equal (switch-digest 2 4 (list (make-switchstep c (toc/BwFb) 128000 960 0.0) (make-switchstep c (toc/BwSwb) 96000 960 0.0)
+                                         (make-switchstep c (toc/BwFb) 128000 960 0.0) (make-switchstep c (toc/BwNb) 48000 480 0.0)
+                                         (make-switchstep c (toc/BwFb) 128000 960 0.0) (make-switchstep c (toc/BwFb) 32000 240 0.0)))
+                  "871599084313580f37d3fa2b996de1ec0460bd11a225af4f1a2b6c86fd8c6d89")
+           (equal (switch-digest 1 3 (list (make-switchstep s (toc/BwNb) 12000 960 0.0) (make-switchstep s (toc/BwNb) 24000 480 0.0)))
+                  "fd304afaa2d901fd3d37eda302ee6bb5ac41ed857f3c4cc502a154482100a4fe")
+           (equal (switch-digest 2 3 (list (make-switchstep s (toc/BwMb) 40000 960 0.0) (make-switchstep s (toc/BwMb) 20000 960 0.0)))
+                  "1686212a088dc0167bc964820a13f5fc990499ff781827f414fe9978e095ceab"))))
+
+  ;; Settings change inside a stream without a jump in time or a click: wideband voice and Hybrid in both directions, from either start,
+  ;; bandwidth of Hybrid and CELT, frame size and bitrate. Voice loses the 10 kHz tone (9 percent of the energy). Other changes are refused.
+  (def check-encoder-switch () -> bool
+    (let ((s (toc/ModeSilk)) (h (toc/ModeHybrid)) (c (toc/ModeCelt)))
+      (and (check-switches 1 312 (list (make-switchstep s (toc/BwWb) 32000 960 0.1) (make-switchstep h (toc/BwFb) 64000 960 0.006)
+                                       (make-switchstep s (toc/BwWb) 20000 480 0.1) (make-switchstep h (toc/BwSwb) 48000 480 0.012)
+                                       (make-switchstep h (toc/BwFb) 80000 960 0.002)))
+           (check-switches 2 312 (list (make-switchstep s (toc/BwWb) 40000 960 0.1) (make-switchstep h (toc/BwFb) 96000 960 0.0092)
+                                       (make-switchstep s (toc/BwWb) 32000 480 0.1) (make-switchstep h (toc/BwSwb) 80000 480 0.016)
+                                       (make-switchstep h (toc/BwFb) 128000 960 0.003)))
+           (check-switches 1 120 (list (make-switchstep h (toc/BwFb) 64000 960 0.002) (make-switchstep s (toc/BwWb) 32000 480 0.1)
+                                       (make-switchstep h (toc/BwFb) 64000 480 0.019) (make-switchstep h (toc/BwSwb) 48000 960 0.002)))
+           (check-switches 1 120 (list (make-switchstep c (toc/BwFb) 96000 960 0.004) (make-switchstep c (toc/BwFb) 32000 960 0.25)
+                                       (make-switchstep c (toc/BwNb) 32000 480 0.1) (make-switchstep c (toc/BwFb) 96000 240 0.045)
+                                       (make-switchstep c (toc/BwWb) 64000 960 0.1)))
+           (refuses-switch s (toc/BwWb) c (toc/BwFb) 64000 "opus: a stream can't change from silk wb to celt fb. Start a new stream.")
+           (refuses-switch c (toc/BwFb) h (toc/BwFb) 64000 "opus: a stream can't change from celt fb to hybrid fb. Start a new stream.")
+           (refuses-switch h (toc/BwFb) c (toc/BwFb) 64000 "opus: a stream can't change from hybrid fb to celt fb. Start a new stream.")
+           (refuses-switch s (toc/BwNb) s (toc/BwWb) 24000 "opus: a stream can't change from silk nb to silk wb. Start a new stream.")
+           (refuses-switch h (toc/BwFb) s (toc/BwMb) 24000 "opus: a stream can't change from hybrid fb to silk mb. Start a new stream.")
+           (refuses-switch s (toc/BwMb) h (toc/BwSwb) 48000 "opus: a stream can't change from silk mb to hybrid swb. Start a new stream.")
+           (refuses-switch h (toc/BwFb) h (toc/BwWb) 48000 "opus: the mode doesn't have this bandwidth")
+           (refuses-switch c (toc/BwFb) c (toc/BwFb) 5999 "opus: bitrate out of 6000..510000 bps")
+           (refuses-switch c (toc/BwFb) c (toc/BwFb) 510001 "opus: bitrate out of 6000..510000 bps")
+           (not (refuses-switch c (toc/BwFb) c (toc/BwFb) 6000 "opus: bitrate out of 6000..510000 bps"))
+           (not (refuses-switch c (toc/BwFb) c (toc/BwFb) 510000 "opus: bitrate out of 6000..510000 bps"))
+           (check-switch-detours) (check-switch-digests))))
+)

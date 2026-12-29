@@ -1,0 +1,156 @@
+;;; tests/audio_rt/opus_test_mods/group6_regress_b.aln -- group6_regress_b checks for opus_test.aln.
+
+(module opus_test_mods.group6_regress_b
+  (export check-opus-plc-transition-pins check-opus-boundary-pins check-opus-silk-switch-parity)
+  (import result :as res)
+  (import audio_rt.opus :as opus)
+  (import opus_test_mods.support :only (near-f64 ok-let))
+  (import opus_test_mods.group6_regress_a :only (check-fp check-fp-slice dec-hex next-hex PKT-CELT10 PKT-CELT5 PKT-HYB-P4 PKT-HYB-S2C PKT-M2S-SWB PKT-MWB40 PKT-SWB0 slice-energy))
+
+  ;; Energy of the first `n` samples of `dp`.
+  (def- head-energy ((dp opus/OpusDecodedPacket) (n i64)) -> f64
+    (slice-energy (opus/opusdecodedpacket-samples dp) 0 n 0.0))
+
+  ;; True when sample 10 of `a` and of `b` differ by `1e-5` or more.
+  (def- x10-differs-p ((a opus/OpusDecodedPacket) (b opus/OpusDecodedPacket)) -> bool
+    (not (near-f64 (f64-vec-ref (opus/opusdecodedpacket-samples a) 10) (f64-vec-ref (opus/opusdecodedpacket-samples b) 10) 1e-5)))
+
+  ;; True when `dp` holds `nsam` stereo frames and leaves its decoder in `mode`.
+  (def- stereo-mode-p ((dp opus/OpusDecodedPacket) (nsam i64) (mode i64)) -> bool
+    (and (fx= (opus/opusdecodedpacket-frames dp) nsam)
+         (fx= (f64-vec-len (opus/opusdecodedpacket-samples dp)) (fx* 2 nsam))
+         (fx= (opus/opusdecoder-last-mode (opus/opusdecodedpacket-decoder dp)) mode)))
+
+  ;; Conceal `nsam` frames after `dp`.
+  (def- next-plc ((dp opus/OpusDecodedPacket) (nsam i64)) -> (res/Result opus/OpusDecodedPacket str)
+    (opus/opus-decode-plc (opus/opusdecodedpacket-decoder dp) nsam))
+
+  ;; Verify redundancy-less PLC crossfades (non-normative self-consistency checks), 1-byte/DTX concealment,
+  ;; `prev_redundancy` PLC, 2.5/5 ms SILK PLC, 20 ms chunked PLC, and libopus-verified sanity failure reset (`se1`).
+  (def check-opus-plc-transition-pins () -> bool
+    (let ((celt25 "e47cb5c16fd4a4b47ea83148a8be93cb15e9df107a9340dfd0c6cf097f72ce65c1072c925b5ff4ea155900b92915f1b9")
+          (eq1 "70b2b26665aef2efb632858ce6281b97e80d643e0321945f788163e8eb654e2640080893c52e886ac5af8501c7f51f5f5c8b7eb7e5ee90dc02cdd46705da7c")
+          (code3-1b "7b830101000000")
+          (dtx-0b "18"))
+      (ok-let ((d2 (opus/opus-decoder-new 2))
+               (sc0 (dec-hex d2 (list (PKT-SWB0))))
+               (cf1 (dec-hex d2 (list (PKT-CELT10))))
+               (hf0 (dec-hex d2 (list (PKT-HYB-P4))))
+               (sc1 (next-hex sc0 (list (PKT-CELT10))))
+               (sc25 (next-hex sc0 (list celt25)))
+               (cf25 (dec-hex d2 (list celt25)))
+               (hc25 (next-hex hf0 (list celt25)))
+               (cs0 (next-hex cf1 (list (PKT-SWB0))))
+               (ch0 (next-hex cf1 (list (PKT-HYB-P4))))
+               (se1 (next-hex sc0 (list eq1)))
+               (z1b (dec-hex d2 (list code3-1b)))
+               (h1b (next-hex hf0 (list code3-1b)))
+               (s0b (next-hex sc0 (list dtx-0b)))
+               (pr0 (next-hex hf0 (list (PKT-HYB-S2C))))
+               (pr-plc (next-plc pr0 960))
+               (s120 (next-plc sc0 120))
+               (s240 (next-plc sc0 240))
+               (c240 (next-plc cf1 240))
+               (c480 (next-plc cf1 480))
+               (c2880 (next-plc cf1 2880)))
+        (and ;; Non-normative self-consistency pin: SILK -> CELT >=5ms head 120 frames = SILK PLC zeros, [120..240) faded.
+             (f64= (head-energy sc1 240) 0.0)
+             (f64> (head-energy cf1 240) 1e-4)
+             ;; Non-normative self-consistency pin: SILK/Hybrid -> CELT 2.5ms (nsam=120 < 240 smooth ramp, lm=0 PLC chunk).
+             (f64< (head-energy sc25 240) (head-energy cf25 240))
+             (f64> (head-energy sc25 240) 0.0)
+             (check-fp hc25 4.789351234 0.358684484 12.515148375 -0.000069801 0.429800710 0.0001)
+             ;; CELT -> SILK and CELT -> Hybrid crossfade from CELT PLC
+             (f64> (head-energy cs0 240) 1e-4)
+             (x10-differs-p cs0 sc0)
+             (f64> (head-energy ch0 240) 1e-4)
+             (x10-differs-p ch0 hf0)
+             ;; SILK -> red-bad Hybrid triggers celt-dec-reset (bg-log-e = 0.0) + CELT PLC
+             (check-fp se1 1.422529180 0.556410442 5.008102057 -0.106353045 0.066855125 0.00001)
+             ;; Non-normative self-consistency pins: flen==1 (code-3 60ms) & flen==0 (DTX) concealed without corrupting SILK.
+             (stereo-mode-p z1b 2880 0)
+             (f64= (head-energy z1b 5760) 0.0)
+             (stereo-mode-p h1b 2880 2)
+             (stereo-mode-p s0b 2880 1)
+             (f64= (head-energy s0b 5760) 0.0)
+             ;; PLC after prev-redundancy switches to CELT PLC (mode 3), and 120/240 PLC after SILK stays SILK (mode 1)
+             (stereo-mode-p pr-plc 960 3)
+             (f64> (head-energy pr-plc 1920) 1e-6)
+             (stereo-mode-p s120 120 1)
+             (stereo-mode-p s240 240 1)
+             (stereo-mode-p c240 240 3)
+             (stereo-mode-p c480 480 3)
+             ;; Non-normative self-consistency pin for 60 ms (3x20 ms chunked) CELT noise PLC.
+             (stereo-mode-p c2880 2880 3)
+             (check-fp c2880 -10.646312277 0.331807738 3.072942916 -0.097702645 -0.045983703 0.0001)
+             (res/err-p (opus/opus-decode-plc d2 300))))))
+
+  ;; Verify exact Hybrid redundancy-flag tell boundaries (`tell+37 == 8*len` and `tell+36 == 8*len`),
+  ;; 2-byte frame decode vs 1-byte concealment, mono 40ms SILK on stereo decoder (`prev-ch == 1` vs `2`),
+  ;; exact +32768 SILK stereo `w0` predictor delta wrap, and 5ms/10ms transition crossfade geometry.
+  (def check-opus-boundary-pins () -> bool
+    (let ((hyb-eq37 "7007c948e6d5315d2a4f0e")
+          (hyb-eq36 "70043292f272bcc084da0d7f70562bb0317fcf4ec4fc5064")
+          (pkt-2b "6cafff")
+          (w0-p1 "0ca0a06690e254b11c96ff6800000000000000000000000000")
+          (w0-p2 "0cac8703d02a824f48f58da800000000000000000000000000"))
+      (ok-let ((d1 (opus/opus-decoder-new 1))
+               (d2 (opus/opus-decoder-new 2))
+               (h37 (dec-hex d1 (list hyb-eq37)))
+               (h36 (dec-hex d1 (list hyb-eq36)))
+               (f2b (dec-hex d1 (list (PKT-M2S-SWB) pkt-2b)))
+               (m1 (dec-hex d2 (list (PKT-MWB40) (PKT-MWB40))))
+               (w1 (dec-hex d2 (list w0-p1 w0-p2)))
+               (t5b (dec-hex d2 (list (PKT-HYB-P4) (PKT-CELT5))))
+               (t10b (dec-hex d2 (list (PKT-CELT10) (PKT-SWB0)))))
+        (and (check-fp h37 0.000091556 0.000030531 0.000000008 0.000000000 0.000000002 0.000001)
+             (check-fp h36 0.214422088 0.140424764 0.104299975 -0.000173152 0.017969931 0.0001)
+             (check-fp f2b -37.321441650 -9.558746338 700.484424475 -0.011230469 -1.000000000 0.0001)
+             (check-fp m1 -17.983764648 -0.681884766 26.685731485 0.123199463 -0.045989990 0.0001)
+             (check-fp w1 -142.296295166 -0.575256348 522.519738779 -0.003112793 -0.391876221 0.0001)
+             ;; Non-normative transition crossfade geometry self-consistency pins (5ms and 10ms).
+             (check-fp t5b 1.521229411 0.018887982 0.019311685 -0.000075901 0.000041635 0.0001)
+             (check-fp t10b -39.395432483 0.381454174 12.620142481 -0.097815739 -0.045515946 0.0001)))))
+
+  ;; Verify SILK mono<->stereo channel switching, rate-change guard, and mid-only side reset preserving ch1 resampler.
+  (def check-opus-silk-switch-parity () -> bool
+    (let ((swb1 "4ca800659833f8c9ee77a4a0e7139ba5f52bfca107cd20d0f9dd471050c3a0dc8cc972423bbb834de1b2b1f1baa2f40c5f4e6f24a0")
+          (swb2 "4ca80068d681bf22345d2290e41c00c2c4365f5409958e79f0b0335f36b063c1ab4c8807e4d0d583699a6715ee848adc5bb6dbcbc631cb94")
+          (mnb "08a5d0a717086c991b961e31d0993866146854675e15b710c93d4d5b2c4e4ef7a0439d60")
+          (snb "0ca801d9f5406cfc4f725e6179f519fb88f464ae8724a1aa7519bbac170cee6d4fb8c8f018c689e89fae841ed2b1e89592fde6ec3480")
+          (pan0 "4cafa7ab5278e82c23a7a18c6e9f69816967c47bd4ba6a785db3cb644041fb73285ce371bab6b8455fdb36d4c6d0bc35be6c63262c8e1e5825c98ec120da97d7e90561fb7acd9f7503e237823544bc73ab8f1b247cd3629ebbd2c06b0d9112933b6837263d971b8ebe7e8720")
+          (pan1 "4cafaf04084c9432b5d4c76d23c52d0ecef895aba9216993692b36a1e8a103750015c792beed62365d63abcd9958eb05dcb4bbef96e10403488812e84ea8da59fa4712b9a6d74ed8001d8940345c92cd145fe38995f771bb21ada38558d9b180f7cce3708a79bfcf70")
+          (quiet-st "4ca7ff88674b18ee0487bd21b8fe79b97b925c2785cb96632a474d3916423f771d00ef4cc7af1ab6dd4ef899aa5e9fca24cf63c1cbde7d0050eb6a0232392f3bb9ddc635a54e8e8a272d60")
+          (loud-st "4cac4701087b11be3757deb79d7c739a62980b24efee5f153981219423c08d95d38cc6d55e04400759b8a28b03dc4edaa5cc21cf96b4f55fb3186ef83ac6a75d778cb66edea0b4e651f94a59a932a2d752ac5058657893d2b5cfc219e5d1124adefff8b94cc588210ef29ae6e1")
+          (mo6-0 "7488660654c3c332826021008f63b5190ee44ef66fbde3fbde5f44a7571cdcad17440122ba62")
+          (mo6-1 "74886c9e10832968bbfdd6bbfbe8858adee18f1d4a94a7faf38725f14935d18121bf07d0663d4a263023ff")
+          (mo6-2 "74a863ca29c784abf70b9b11440a92bbc16dd800861207bc0e8c604e5dd8fb9aaf3a339dd50f285fa984d275635f99"))
+      (ok-let ((d0 (opus/opus-decoder-new 2))
+               (a2 (dec-hex d0 (list (PKT-SWB0) swb1 (PKT-MWB40))))
+               (a3 (next-hex a2 (list swb2)))
+               (a4 (next-hex a3 (list mnb)))
+               (a5 (next-hex a4 (list snb)))
+               (b1 (dec-hex d0 (list (PKT-SWB0) snb)))
+               (p1 (dec-hex d0 (list pan0 pan1)))
+               (p3 (next-hex p1 (list (PKT-MWB40) swb2)))
+               (l1 (dec-hex d0 (list loud-st loud-st)))
+               (l2 (next-hex l1 (list mo6-1)))
+               (l3 (next-hex l2 (list quiet-st)))
+               (l5 (next-hex l2 (list swb2)))
+               (l4 (next-hex l1 (list (PKT-MWB40))))
+               (m1 (next-hex p1 (list mo6-1 mo6-2)))
+               (e2 (dec-hex d0 (list mo6-0 mo6-1 mo6-2))))
+        (and (check-fp-slice a2 0 1920 -26.564727783 -0.248657227 15.630450723 0.193878174 -0.085998535 0.0001)
+             (check-fp-slice a2 1920 1920 -43.971679688 0.042236328 22.899285320 -0.064971924 -0.003906250 0.0001)
+             (check-fp a3 -28.844818115 -0.656311035 33.909476642 0.204193115 -0.081298828 0.0001)
+             (check-fp a4 -5.196044922 0.106811523 26.835951261 0.000000000 0.060455322 0.0001)
+             (check-fp a5 -11.356384277 0.571075439 86.070247661 -0.120635986 -0.065155029 0.0001)
+             (check-fp b1 10.091552734 0.100891113 54.269108199 0.000000000 0.090148926 0.0001)
+             ;; Mid-only frames.
+             (check-fp p3 9.466583252 -0.620697021 91.222928517 0.275207520 -0.099609375 0.0001)
+             (check-fp m1 -15.671050218 0.154792357 4.091331963 -0.030194884 -0.002388521 0.0001)
+             (check-fp l3 24.394433829 0.085797224 1.626905957 -0.007617642 0.044687718 0.0001)
+             (check-fp l5 25.173639166 0.043591432 1.761081530 -0.007617642 0.036264867 0.0001)
+             (check-fp-slice l4 1920 1920 -18.036926270 0.028503418 13.229676897 -0.035369873 -0.116424561 0.0001)
+             (check-fp e2 -1.133006869 0.020793619 0.325181837 -0.001022484 -0.007872313 0.0001)))))
+)

@@ -1,0 +1,188 @@
+;;; tests/audio_rt/opus_test_mods/group4_ogg.aln -- group4_ogg checks for opus_test.aln.
+
+(module opus_test_mods.group4_ogg
+  (export test-group-4-ogg)
+  (import result :as res)
+  (import audio_rt.opus_toc :as toc)
+  (import audio_rt.opus_ogg :as ogg)
+  (import audio_rt.opus :as opus)
+  (import opus_test_mods.support :only (err-is-p finite-energy-p mk-bytes must-str ok-let rep-list test-pcm))
+
+  ;; ===========================================================================
+  ;; Group 4: RFC 7845 Ogg Opus Mux/Demux & State-Transition Mutants
+  ;; ===========================================================================
+
+  ;; Build a raw custom Ogg page with arbitrary lacing vector for state-transition mutant testing.
+  (def- build-raw-ogg-page ((tb i64-vec) (flags i64) (gran i64) (serial i64) (seq i64)
+                            (laces (list i64)) (body str)) -> str
+    (let* ((nsegs (len laces))
+           (plen (fx+ (fx+ 27 nsegs) (len body)))
+           (glo (if (fx< gran 0) 4294967295 (fxand gran 4294967295)))
+           (ghi (if (fx< gran 0) 4294967295 (fxand (fxshr gran 32) 4294967295)))
+           ((s0 !strbuf) (strbuf-push-str! (strbuf-new plen) "OggS"))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s0 0) flags))
+           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 glo) ghi))
+           ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 serial) seq))
+           ((s4 !strbuf) (strbuf-push-byte! (strbuf-push-u32! s3 0) nsegs))
+           ((s5 !strbuf) (push-byte-list s4 laces))
+           (raw0 (strbuf-to-str (strbuf-push-str! s5 body)))
+           (crc (ogg/ogg-crc32-page tb raw0 0 plen)))
+      (bytes-patch-u32 raw0 22 crc)))
+
+  ;; Push a list of bytes onto `sb`.
+  (def- push-byte-list ((sb !strbuf) (xs (list i64))) -> !strbuf
+    (if (null xs) sb (push-byte-list (strbuf-push-byte! sb (car xs)) (cdr xs))))
+
+  ;; Test valid Ogg Opus round-trip + every required RFC 7845 state-transition mutant.
+  (def test-group-4-ogg () -> bool
+    (let* ((tb (ogg/ogg-crc32-table))
+           (hd-ok (must-str (ogg/ogg-build-opus-head 2 312 48000 0)))
+           ;; Minor-version OpusHead: version = 0x05 (major 0, minor 5), 32 bytes total (valid per RFC 7845!).
+           (hd-minor (cat (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new 9) "OpusHead") 5))
+                          (cat (sub hd-ok 9 19) (mk-bytes 13 0))))
+           ;; Major-version 1 OpusHead (version = 0x10) -> MUST REJECT!
+           (hd-bad-ver (cat (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new 9) "OpusHead") 16))
+                            (sub hd-ok 9 19)))
+           ;; Mapping family 1 -> MUST REJECT!
+           (hd-fam1 (cat (sub hd-ok 0 18) (bytes-byte 1)))
+           (tg-ok (ogg/ogg-build-opus-tags "AlienOpus" (list "TITLE=Test")))
+           (dummy-pkt (must-str (toc/opus-packet-serialize 31 t (list (mk-bytes 40 0)))))
+           (p0 (must-str (ogg/ogg-build-page tb 2 0 42 0 (list hd-ok))))
+           (p1 (must-str (ogg/ogg-build-page tb 0 0 42 1 (list tg-ok))))
+           (p2-eos (must-str (ogg/ogg-build-page tb 4 960 42 2 (list dummy-pkt))))
+           ;; Valid multi-page audio continuation: page 2 ends with 255 lace and granule == -1, page 3 completes!
+           (p2-cont (build-raw-ogg-page tb 0 -1 42 2 (list 255) (mk-bytes 255 0)))
+           (p3-fin (build-raw-ogg-page tb 5 960 42 3 (list 10) (mk-bytes 10 0)))
+           ;; Mutant: granule == -1 on page completing an audio packet -> MUST REJECT!
+           (p2-bad-gm1 (must-str (ogg/ogg-build-page tb 4 -1 42 2 (list dummy-pkt))))
+           ;; Mutant: OpusHead page with granule == 1 -> MUST REJECT!
+           (p0-bad-g (must-str (ogg/ogg-build-page tb 2 1 42 0 (list hd-ok))))
+           ;; Mutant: OpusTags page with granule == 10 -> MUST REJECT!
+           (p1-bad-g (must-str (ogg/ogg-build-page tb 0 10 42 1 (list tg-ok))))
+           ;; Mutant: bad CRC on page 2 -> MUST REJECT!
+           (p2-bad-crc (bytes-patch-u32 p2-eos 22 (fxxor (bytes-u32-at p2-eos 22) 1)))
+           ;; Mutant: chained stream (second BOS after EOS) -> MUST REJECT!
+           (p3-chain (must-str (ogg/ogg-build-page tb 2 0 99 0 (list hd-ok))))
+           ;; Mutant: mismatched serial on page 2 -> MUST REJECT!
+           (p2-bad-ser (must-str (ogg/ogg-build-page tb 4 960 99 2 (list dummy-pkt))))
+           ;; Mutant: oversized OpusTags (> 262144 B via 5 pages of 65025 B) -> MUST REJECT pre-append!
+           (tg-big-seg (mk-bytes 65025 65))
+           (l255 (rep-list 255 255 nil))
+           (pt1 (build-raw-ogg-page tb 0 -1 42 1 l255 tg-big-seg))
+           (pt2 (build-raw-ogg-page tb 1 -1 42 2 l255 tg-big-seg))
+           (pt3 (build-raw-ogg-page tb 1 -1 42 3 l255 tg-big-seg))
+           (pt4 (build-raw-ogg-page tb 1 -1 42 4 l255 tg-big-seg))
+           (pt5 (build-raw-ogg-page tb 1 0 42 5 (list 1025) (mk-bytes 10 65)))
+           ;; Hostile 884-byte Ogg Opus DTX bomb (255 x 5760-sample packets, eos-granule=0 -> 0 kept frames, zero big alloc)
+           ;; plus forged short CRC-32 table fail-closed checks.
+           (dtx-pkt (cat (bytes-byte 95) (bytes-byte 2)))
+           (p2-dtx (must-str (ogg/ogg-build-page tb 4 0 42 2 (rep-list 255 dtx-pkt nil))))
+           (dtx-zero-ok
+             (ok-let ((out (opus/opus-decode-ogg (cat p0 (cat p1 p2-dtx)))))
+               (and (fx= (opus/opusoggaudio-frames out) 0) (fx= (f64-vec-len (opus/opusoggaudio-samples out)) 0))))
+           (short-tb (i64-vec-make 0 0))
+           (forged-crc-ok
+             (and (fx= (ogg/ogg-crc32 short-tb "abcd" 0 4) 0)
+                  (fx= (ogg/ogg-crc32-page short-tb p0 0 (len p0)) 0)
+                  (res/err-p (ogg/ogg-build-page short-tb 0 0 1 0 (list "a")))))
+           ;; Full encode -> decode Ogg Opus round-trip (2500 frames with pre-skip & EOS end-trimming!).
+           (ogg-rt-ok
+             (ok-let ((e0 (opus/opus-encoder-new 1 (toc/ModeCelt) (toc/BwFb) 64000))
+                      (raw (opus/opus-encode-ogg e0 (test-pcm 2500 1) 2500 12345 "AlienOpus"))
+                      (out (opus/opus-decode-ogg raw)))
+               (and (fx= (opus/opusoggaudio-frames out) 2500)
+                    (fx= (opus/opusoggaudio-channels out) 1)
+                    (finite-energy-p (opus/opusoggaudio-samples out) 0 2500 0.0 10.0)))))
+      (and ogg-rt-ok
+           dtx-zero-ok
+           forged-crc-ok
+           ;; Valid minor-version OpusHead (32 bytes, ver=0x05) accepted.
+           (ok-let ((h (ogg/ogg-parse-opus-head hd-minor))) (fx= (ogg/opushead-version h) 5))
+           ;; Major v1 & family!=0 & >128 B OpusHead rejected.
+           (res/err-p (ogg/ogg-parse-opus-head hd-bad-ver))
+           (res/err-p (ogg/ogg-parse-opus-head hd-fam1))
+           (res/err-p (ogg/ogg-parse-opus-head (cat hd-ok (mk-bytes 115 0))))
+           ;; Valid multi-page continuation with granule == -1 accepted!
+           (ok-let ((s (ogg/ogg-demux-opus (cat p0 (cat p1 (cat p2-cont p3-fin)))))) (fx= (ogg/oggopusstream-total-packets s) 1))
+           ;; All negative state-transition mutants rejected fail-closed!
+           (res/err-p (ogg/ogg-demux-opus (cat p0 (cat p1 p2-bad-gm1))))
+           (res/err-p (ogg/ogg-demux-opus (cat p0-bad-g (cat p1 p2-eos))))
+           (res/err-p (ogg/ogg-demux-opus (cat p0 (cat p1-bad-g p2-eos))))
+           (res/err-p (ogg/ogg-demux-opus (cat p0 (cat p1 p2-bad-crc))))
+           (res/err-p (ogg/ogg-demux-opus (cat p0 (cat p1 (cat p2-eos p3-chain)))))
+           (res/err-p (ogg/ogg-demux-opus (cat p0 (cat p1 p2-bad-ser))))
+           (res/err-p (ogg/ogg-demux-opus (cat p0 (cat pt1 (cat pt2 (cat pt3 (cat pt4 pt5)))))))
+           (res/err-p (ogg/ogg-trim-bounds (fx+ (ogg/AUDIO-RT-MAX-FRAMES) 1) 0 -1))
+           ;; Granule >= 2^59 and oversized vendor (> 65008 B) rejected fail-closed before allocation.
+           (res/err-p (ogg/ogg-build-page tb 4 576460752303423488 1 2 (list dummy-pkt)))
+           (res/ok-p (ogg/ogg-mux-opus 1 120 48000 0 1 (mk-bytes 65008 65) (list dummy-pkt) -1))
+           (err-is-p (ogg/ogg-mux-opus 1 120 48000 0 1 (mk-bytes 65009 65) (list dummy-pkt) -1)
+                     "opus_ogg: vendor string exceeds single Ogg page")
+           (res/err-p (ogg/ogg-mux-opus 1 120 48000 0 1 (mk-bytes 65010 65) (list dummy-pkt) -1))
+           (res/err-p (ogg/ogg-mux-opus 1 120 48000 0 1 "v" (list dummy-pkt) 576460752303357952))
+           (ogg-zero-comp-granule-ok tb p0 p1)
+           (ogg-output-gain-ok)
+           (ogg-encode-max-frames-ok))))
+
+  ;; Verify RFC 3533/7845 granule == -1 enforcement on audio pages completing zero packets (continued or empty).
+  (def- ogg-zero-comp-granule-ok ((tb i64-vec) (p0 str) (p1 str)) -> bool
+    (let* ((err-msg "opus_ogg: granule must be -1 on audio page completing no packets")
+           (p2-cont-bad (build-raw-ogg-page tb 0 960 42 2 (list 255) (mk-bytes 255 0)))
+           (p3-cont-fin (build-raw-ogg-page tb 5 1920 42 3 (list 10) (mk-bytes 10 0)))
+           (p2-empty-bad (build-raw-ogg-page tb 0 480 42 2 nil ""))
+           (p2-empty-eos-bad (build-raw-ogg-page tb 4 480 42 2 nil ""))
+           (p3-eos (build-raw-ogg-page tb 4 960 42 3 (list 4) (cat (bytes-byte 248) "abc"))))
+      (and (err-is-p (ogg/ogg-demux-opus (cat p0 (cat p1 (cat p2-cont-bad p3-cont-fin)))) err-msg)
+           (err-is-p (ogg/ogg-demux-opus (cat p0 (cat p1 (cat p2-empty-bad p3-eos)))) err-msg)
+           (err-is-p (ogg/ogg-demux-opus (cat p0 (cat p1 p2-empty-eos-bad))) err-msg))))
+
+  ;; Verify all lanes of scaled vector `b` equal `a * factor` within tolerance `tol`.
+  (def- vec-scaled-match-p ((a f64-vec) (b f64-vec) (factor f64) (tol f64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((diff (f64- (f64-vec-ref b i) (f64* (f64-vec-ref a i) factor)))
+             (ad (if (f64< diff 0.0) (f64- 0.0 diff) diff)))
+        (if (f64> ad tol) nil (vec-scaled-match-p a b factor tol (fx+ i 1) n)))))
+
+  ;; Decode one muxed Ogg Opus stream with the given `output_gain`, returning its samples or an empty vector.
+  (def- ogg-decode-gain-samples ((pkt str) (gain i64)) -> f64-vec
+    (match (ogg/ogg-mux-opus 1 120 48000 gain 1 "v" (list pkt pkt) 960)
+      ((res/Err _) (f64-vec-make 0 0.0))
+      ((res/Ok raw)
+       (match (opus/opus-decode-ogg raw)
+         ((res/Err _) (f64-vec-make 0 0.0))
+         ((res/Ok out) (opus/opusoggaudio-samples out))))))
+
+  ;; Verify opus-decode-ogg applies RFC 7845 Section 5.1 OpusHead output_gain = 10^(gain / 5120) for +6 dB and -6 dB.
+  (def- ogg-output-gain-ok () -> bool
+    (ok-let ((enc (opus/opus-encoder-new 1 (toc/ModeCelt) (toc/BwFb) 64000))
+             (ep (opus/opus-encode-packet enc (test-pcm 960 1) 960)))
+      (let* ((pkt (opus/opusencodedpacket-bytes ep))
+             (s0 (ogg-decode-gain-samples pkt 0))
+             (sp (ogg-decode-gain-samples pkt 1536))
+             (sn (ogg-decode-gain-samples pkt -1536)))
+        (and (fx= (f64-vec-len s0) 960)
+             (fx= (f64-vec-len sp) 960)
+             (fx= (f64-vec-len sn) 960)
+             (finite-energy-p s0 0 960 0.0 10.0)
+             (vec-scaled-match-p s0 sp 1.9952623149688795 1.0e-12 0 960)
+             (vec-scaled-match-p s0 sn 0.5011872336272722 1.0e-12 0 960)))))
+
+  ;; Verify opus-encode-ogg enforces tot-fr <= AUDIO-RT-MAX-FRAMES - pre-skip across CELT/Hybrid/SILK so streams decode cleanly.
+  (def- ogg-encode-max-frames-ok () -> bool
+    (let ((pcm1 (f64-vec-make 1 0.0))
+          (cap (ogg/AUDIO-RT-MAX-FRAMES))
+          (err-cap "opus: Ogg encode frame count out of 1..(AUDIO-RT-MAX-FRAMES - pre-skip)")
+          (err-buf "opus: PCM buffer shorter than tot_fr * channels"))
+      (and (ogg-encode-cap-mode-ok (toc/ModeCelt) (toc/BwFb) 120 cap pcm1 err-cap err-buf)
+           (ogg-encode-cap-mode-ok (toc/ModeHybrid) (toc/BwFb) 120 cap pcm1 err-cap err-buf)
+           (ogg-encode-cap-mode-ok (toc/ModeSilk) (toc/BwNb) 307 cap pcm1 err-cap err-buf)
+           (ogg-encode-cap-mode-ok (toc/ModeSilk) (toc/BwWb) 312 cap pcm1 err-cap err-buf))))
+
+  ;; Verify exact boundary (cap - pre-skip) passes frame-count check and (cap - pre-skip + 1) fails closed.
+  (def- ogg-encode-cap-mode-ok ((mode toc/OpusMode) (bw toc/OpusBw) (ps i64) (cap i64)
+                                (pcm1 f64-vec) (err-cap str) (err-buf str)) -> bool
+    (ok-let ((enc (opus/opus-encoder-new 1 mode bw 32000)))
+      (let ((max-fr (fx- cap ps)))
+        (and (err-is-p (opus/opus-encode-ogg enc pcm1 (fx+ max-fr 1) 1 "v") err-cap)
+             (err-is-p (opus/opus-encode-ogg enc pcm1 max-fr 1 "v") err-buf)))))
+)

@@ -1,0 +1,186 @@
+;;; tests/audio_rt/opus_test_mods/group6_levels_a.aln -- group6_levels_a checks for opus_test.aln.
+
+(module opus_test_mods.group6_levels_a
+  (export check-loud-fits check-celt-tight-payload check-ogg-packet-error gen-level-pcm energies check-silk-levels chirp-roundtrip copy-chunk chirp-corr chirp-lag chirps-late-p stream-late-p)
+  (import result :as res)
+  (import ml.math_pure :as mp)
+  (import audio_rt.opus_toc :as toc)
+  (import audio_rt.opus_celt_enc :as cenc)
+  (import audio_rt.opus :as opus)
+  (import opus_test_mods.support :only (err-is-p iabs-diff ok-let test-pcm))
+
+  ;; Encode the loud chords for `n` frames of 10 ms after a silent one. True when every packet fits.
+  (def check-loud-fits ((mode toc/OpusMode) (bw toc/OpusBw) (ch i64) (rate i64) (n i64)) -> bool
+    (ok-let ((enc (opus/opus-encoder-new ch mode bw rate))
+             (warm (opus/opus-encode-packet enc (f64-vec-make (fx* 480 ch) 0.0) 480)))
+      (loud-fits-loop (opus/opusencodedpacket-encoder warm) (test-pcm 480 ch) n)))
+
+  ;; Encode `pcm` `n` times in one stream.
+  (def- loud-fits-loop ((enc opus/OpusEncoder) (pcm f64-vec) (n i64)) -> bool
+    (if (fx= n 0)
+      t
+      (ok-let ((ep (opus/opus-encode-packet enc pcm 480)))
+        (loud-fits-loop (opus/opusencodedpacket-encoder ep) pcm (fx- n 1)))))
+
+  ;; A 2.5 ms fullband CELT frame fits at the eight-byte minimum through both entry points.
+  (def check-celt-tight-payload () -> bool
+    (let ((pcm (test-pcm 120 1)))
+      (bind (frame _next) (cenc/celt-encode-frame (cenc/celt-enc-new 1) pcm 0 8 21)
+        (ok-let ((st (opus/opus-encoder-new 1 (toc/ModeCelt) (toc/BwFb) 6000))
+                 (ep (opus/opus-encode-packet st pcm 120)))
+          (let ((pkt (opus/opusencodedpacket-bytes ep)))
+            (and (fx= (len pkt) 9) (equal frame (sub pkt 1 9))))))))
+
+  ;; Return a packet error to the Ogg caller instead of muxing a partial stream. The first packet is good, the second isn't finite.
+  (def check-ogg-packet-error () -> bool
+    (ok-let ((st (opus/opus-encoder-new 1 (toc/ModeSilk) (toc/BwWb) 24000)))
+      (err-is-p (opus/opus-encode-ogg st (f64-vec-set (f64-vec-make 2880 0.0) 1000 (bits->f64 9221120237041090560)) 2880 1 "test")
+                "opus: input PCM contains non-finite sample")))
+
+  ;; Fill `n` frames of a test signal that starts at frame `off` (silence before 0): a slowly pulsing voice-like chord (`0`), a chord
+  ;; with a 10 kHz tone (`1`), a 10 ms double chirp every 2293 frames from 432 on (`2`) or `1` with another phase of the high tone in
+  ;; the right channel (`3`), or quiet white noise that differs between the channels (`4`). The chirps are the same in both.
+  (def gen-level-pcm ((n i64) (ch i64) (kind i64) (off i64) (i i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i (fx* n ch))
+      dst
+      (let* ((k (fx+ off (fx/ i ch)))
+             (p (f64 k))
+             (ph (if (fx= (fxmod i ch) 0) 0.0 0.35))
+             (u (if (fx< k 432) 480 (fxmod (fx- k 432) 2293)))
+             (x (cond
+                  ((fx< k 0) 0.0)
+                  ((fx= kind 0)
+                   (f64* (f64+ 0.54 (f64* 0.45 (mp/sin (f64* p 0.00095))))
+                         (f64+ (f64* 0.09 (mp/sin (f64+ ph (f64* p 0.01832595714594))))
+                               (f64+ (f64* 0.06 (mp/sin (f64+ ph (f64* p 0.05497787143782))))
+                                     (f64* 0.025 (mp/sin (f64* p 0.12828170002158)))))))
+                  ((or (fx= kind 1) (fx= kind 3))
+                   (f64+ (f64* 0.12 (mp/sin (f64+ ph (f64* p 0.05759586531581))))
+                         (f64+ (f64* 0.04 (mp/sin (f64* p 0.21598449493430)))
+                               (f64* 0.04 (mp/sin (f64+ (if (fx= kind 3) (f64* 4.0 ph) 0.0) (f64* p 1.33517687777566)))))))
+                  ((fx= kind 4)
+                   (let* ((a (fxmod (fx+ (fx* k 7919) (fx+ 17 (fx* 4001 (fxmod i ch)))) 65521)) (b (fxmod (fx* a a) 65521)))
+                     (f64* 0.005 (f64- (f64/ (f64 (fxmod (fx+ (fx* b a) k) 65521)) 32760.0) 1.0))))
+                  ((fx>= u 480) 0.0)
+                  (t
+                   (let* ((t (f64 u)) (w (mp/sin (f64* 0.006544984694978736 (f64+ t 0.5)))))
+                     (f64* (f64* 0.35 (f64* w w))
+                           (f64+ (mp/cos (f64* t (f64+ 0.06544984694978735 (f64* t 0.0004090615434361712))))
+                                 (mp/cos (f64* t (f64+ 0.5235987755982988 (f64* t 0.000449967697779788)))))))))))
+        (gen-level-pcm n ch kind off (fx+ i 1) (f64-vec-set dst i x)))))
+
+  ;; Energy of `a[0..n)`, of `b[0..n)` and of their difference.
+  (def energies ((a f64-vec) (b f64-vec) (i i64) (n i64) (ea f64) (eb f64) (ed f64)) -> (values f64 f64 f64)
+    (if (fx>= i n)
+      (values ea eb ed)
+      (let* ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)) (d (f64- x y)))
+        (energies a b (fx+ i 1) n (f64+ ea (f64* x x)) (f64+ eb (f64* y y)) (f64+ ed (f64* d d))))))
+
+  ;; Encode and decode frames `[f..nf)` and compare each with the input `delay` samples earlier. No frame may be over twice as loud as that
+  ;; input and over half as loud as the frame before it. None may be refused, and in the end the error energy is at
+  ;; most `max-err` times the input energy.
+  (def- level-loop ((enc opus/OpusEncoder) (dec opus/OpusDecoder) (ch i64) (nsam i64) (kind i64) (delay i64) (f i64) (nf i64)
+                    (e-prev f64) (e-sig f64) (e-err f64) (max-err f64)) -> bool
+    (if (fx>= f nf)
+      (not (f64> e-err (f64* max-err e-sig)))
+      (let ((n (fx* nsam ch)) (at (fx* f nsam)))
+        (ok-let ((ep (opus/opus-encode-packet enc (gen-level-pcm nsam ch kind at 0 (f64-vec-make n 0.0)) nsam))
+                 (dp (opus/opus-decode-packet dec (opus/opusencodedpacket-bytes ep))))
+          (bind (e-in e-out e-diff)
+            (energies (gen-level-pcm nsam ch kind (fx- at delay) 0 (f64-vec-make n 0.0)) (opus/opusdecodedpacket-samples dp)
+                      0 n 0.0 0.0 0.0)
+            (and (or (f64< e-out (f64+ 0.001 (f64* 4.0 e-in))) (f64< (f64* 4.0 e-out) e-prev))
+                 (level-loop (opus/opusencodedpacket-encoder ep) (opus/opusdecodedpacket-decoder dp) ch nsam kind delay (fx+ f 1) nf
+                             e-out (f64+ e-sig e-in) (f64+ e-err e-diff) max-err)))))))
+
+  ;; Run `level-loop` over `nf` frames of one SILK or Hybrid setting.
+  (def- check-level ((mode toc/OpusMode) (bw toc/OpusBw) (ch i64) (nsam i64) (br i64) (kind i64) (nf i64) (max-err f64)) -> bool
+    (ok-let ((enc (opus/opus-encoder-new ch mode bw br))
+             (dec (opus/opus-decoder-new ch)))
+      (level-loop enc dec ch nsam kind (opus/opus-encoder-delay enc) 0 nf 0.0 0.0 0.0 max-err)))
+
+  ;; Accepted SILK and Hybrid frames never decode far louder than their input: frames without a fitting gain in mono and in either stereo
+  ;; channel, quiet frames after a loud burst, a side channel that comes back, and high rates where pulses would reach their limit.
+  (def check-silk-levels () -> bool
+    (and (check-level (toc/ModeHybrid) (toc/BwFb) 2 480 8000 0 6 2.0)
+         (check-level (toc/ModeHybrid) (toc/BwFb) 1 960 6000 1 40 1.3)
+         (check-level (toc/ModeSilk) (toc/BwMb) 2 480 7000 0 66 2.0)
+         (check-level (toc/ModeSilk) (toc/BwWb) 2 480 8000 1 6 2.0)
+         (check-level (toc/ModeSilk) (toc/BwWb) 2 960 11000 0 6 2.0)
+         (check-level (toc/ModeSilk) (toc/BwMb) 2 960 13000 1 40 0.13)
+         (check-level (toc/ModeSilk) (toc/BwMb) 2 960 12000 2 4 2.0)
+         (check-level (toc/ModeSilk) (toc/BwMb) 1 960 8000 2 38 2.0)
+         (check-level (toc/ModeSilk) (toc/BwWb) 2 480 6000 2 80 2.0)
+         (check-level (toc/ModeSilk) (toc/BwWb) 1 480 10000 2 80 2.0)
+         (check-level (toc/ModeSilk) (toc/BwWb) 1 960 48000 2 6 0.315)
+         (check-level (toc/ModeSilk) (toc/BwWb) 1 960 128000 2 6 0.39)))
+
+  ;; Sample `i` of a 480-sample chirp from `f0` to `f1` Hz under a sin^2 window, or 0 outside.
+  (def- chirp-at ((i i64) (f0 f64) (f1 f64)) -> f64
+    (if (or (fx< i 0) (fx>= i 480))
+      0.0
+      (let* ((t (f64 i)) (w (mp/sin (f64* 0.006544984694978736 (f64+ t 0.5)))))
+        (f64* (f64* 0.3 (f64* w w))
+              (mp/cos (f64* (f64* t 0.0001308996938995747) (f64+ f0 (f64* (f64- f1 f0) (f64/ t 960.0)))))))))
+
+  ;; Start frame of the chirps in channel `c`.
+  (def- chirp-start ((c i64)) -> i64 (if (fx= c 0) 1111 1637))
+
+  ;; Fill `n` frames from frame `off` on with a low and a high chirp that start together in each channel, later in the right one.
+  (def- fill-chirps ((v !f64-vec) (n i64) (ch i64) (off i64) (i i64) (lo0 f64) (lo1 f64) (hi0 f64) (hi1 f64)) -> f64-vec
+    (if (fx>= i (fx* n ch))
+      v
+      (let ((k (fx- (fx+ off (fx/ i ch)) (chirp-start (fxmod i ch)))))
+        (fill-chirps (f64-vec-set v i (f64+ (chirp-at k lo0 lo1) (chirp-at k hi0 hi1))) n ch off (fx+ i 1) lo0 lo1 hi0 hi1))))
+
+  ;; Encode and decode frames `[f..nf)` of the two chirps and append the output to `out`.
+  (def chirp-roundtrip ((enc opus/OpusEncoder) (dec opus/OpusDecoder) (ch i64) (nsam i64) (f i64) (nf i64)
+                         (lo0 f64) (lo1 f64) (hi0 f64) (hi1 f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= f nf)
+      out
+      (let* ((n (fx* nsam ch)) (at (fx* f n)))
+        (match (opus/opus-encode-packet enc (fill-chirps (f64-vec-make n 0.0) nsam ch (fx* f nsam) 0 lo0 lo1 hi0 hi1) nsam)
+          ((res/Err _) (f64-vec-make 0 0.0))
+          ((res/Ok ep)
+           (match (opus/opus-decode-packet dec (opus/opusencodedpacket-bytes ep))
+             ((res/Err _) (f64-vec-make 0 0.0))
+             ((res/Ok dp)
+              (chirp-roundtrip (opus/opusencodedpacket-encoder ep) (opus/opusdecodedpacket-decoder dp) ch nsam (fx+ f 1) nf
+                               lo0 lo1 hi0 hi1 (copy-chunk out at (opus/opusdecodedpacket-samples dp) 0 n)))))))))
+
+  ;; Copy `src[i..n)` to `dst[at + i..]`.
+  (def copy-chunk ((dst !f64-vec) (at i64) (src f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (copy-chunk (f64-vec-set dst (fx+ at i) (f64-vec-ref src i)) at src (fx+ i 1) n)))
+
+  ;; Correlation of channel `c` of `out` with the chirp `f0..f1` that is `lag` samples late.
+  (def chirp-corr ((out f64-vec) (ch i64) (c i64) (lag i64) (i i64) (f0 f64) (f1 f64) (acc f64)) -> f64
+    (if (fx>= i 480)
+      acc
+      (chirp-corr out ch c lag (fx+ i 1) f0 f1
+                  (f64+ acc (f64* (chirp-at i f0 f1) (f64-vec-ref out (fx+ (fx* (fx+ (fx+ (chirp-start c) lag) i) ch) c)))))))
+
+  ;; Lag in `[lag..350]` with the largest correlation in channel `c`.
+  (def chirp-lag ((out f64-vec) (ch i64) (c i64) (lag i64) (f0 f64) (f1 f64) (best i64) (top f64)) -> i64
+    (if (fx> lag 350)
+      best
+      (let ((r (chirp-corr out ch c lag 0 f0 f1 0.0)))
+        (if (f64> r top)
+          (chirp-lag out ch c (fx+ lag 1) f0 f1 lag r)
+          (chirp-lag out ch c (fx+ lag 1) f0 f1 best top)))))
+
+  ;; True when both chirps of every channel from `c` on are `want` samples late, give or take 1.
+  (def chirps-late-p ((out f64-vec) (ch i64) (c i64) (want i64) (lo0 f64) (lo1 f64) (hi0 f64) (hi1 f64)) -> bool
+    (or (fx>= c ch)
+        (and (fx<= (iabs-diff (chirp-lag out ch c 0 lo0 lo1 -9 0.0) want) 1)
+             (fx<= (iabs-diff (chirp-lag out ch c 0 hi0 hi1 -9 0.0) want) 1)
+             (chirps-late-p out ch (fx+ c 1) want lo0 lo1 hi0 hi1))))
+
+  ;; True when both chirps in a stream of `enc` come out `want` samples late, give or take 1, and `opus-encoder-delay` says so.
+  (def stream-late-p ((enc opus/OpusEncoder) (ch i64) (nsam i64) (want i64) (lo0 f64) (lo1 f64) (hi0 f64) (hi1 f64)) -> bool
+    (ok-let ((dec (opus/opus-decoder-new ch)))
+      (let ((out (chirp-roundtrip enc dec ch nsam 0 (fx/ 2880 nsam) lo0 lo1 hi0 hi1 (f64-vec-make (fx* 2880 ch) 0.0))))
+        (and (fx= (f64-vec-len out) (fx* 2880 ch))
+             (fx= (opus/opus-encoder-delay enc) want)
+             (fx= (opus/opus-encoder-delay (opus/opus-encoder-reset enc)) want)
+             (chirps-late-p out ch 0 want lo0 lo1 hi0 hi1)))))
+)

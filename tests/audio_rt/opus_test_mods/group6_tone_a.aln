@@ -1,0 +1,183 @@
+;;; tests/audio_rt/opus_test_mods/group6_tone_a.aln -- group6_tone_a checks for opus_test.aln.
+
+(module opus_test_mods.group6_tone_a
+  (export new-stream-stats check-tone-bursts check-tiny-packets check-plain-allocation tone-guard-sound fill-tone-guard tone-guard-flags)
+  (import result :as res)
+  (import ml.math_pure :as mp)
+  (import audio_rt.opus_toc :as toc)
+  (import audio_rt.opus :as opus)
+  (import opus_test_mods.support :only (max-abs-f64 noise-at))
+  (import opus_test_mods.group6_levels_a :only (copy-chunk energies))
+  (import opus_test_mods.group6_switch_a :only (celt-packets))
+  (import opus_test_mods.group6_attack_a :only (short-block-digits))
+
+  ;; Fill the interleaved `v` from frame `off` on with a tone of 1 kHz at the level `lo` and one of 17 kHz at `hi`. It starts at frame 0.
+  (def- fill-two-tones ((v !f64-vec) (ch i64) (off i64) (i i64) (lo f64) (f f64) (hi f64)) -> f64-vec
+    (if (fx>= i (f64-vec-len v))
+      v
+      (let* ((k (fx+ off (fx/ i ch))) (t (f64* (f64 k) 1.3089969389957471e-4)))
+        (fill-two-tones (f64-vec-set v i (if (fx< k 0) 0.0 (f64+ (f64* lo (mp/sin (f64* 1000.0 t))) (f64* hi (mp/sin (f64* f t))))))
+                        ch off (fx+ i 1) lo f hi))))
+
+  ;; Encode and decode `nf` frames of `make-pcm` (a function of the frame time) and return the loudest output sample, and from frame `skip` on the
+  ;; energy of the input and of the error. Every output sample goes into `out`.
+  (def- stream-stats ((enc opus/OpusEncoder) (dec opus/OpusDecoder) (ch i64) (nsam i64) (make-pcm (fn (i64) f64-vec)) (skip i64) (f i64) (nf i64)
+                      (peak f64) (e-in f64) (e-diff f64) (out !f64-vec)) -> (values f64 f64 f64 f64-vec)
+    (if (fx>= f nf)
+      (values peak e-in e-diff out)
+      (let ((n (fx* nsam ch)))
+        (match (opus/opus-encode-packet enc (make-pcm (fx* f nsam)) nsam)
+          ((res/Err _) (values 99.0 0.0 1.0 out))
+          ((res/Ok ep)
+           (match (opus/opus-decode-packet dec (opus/opusencodedpacket-bytes ep))
+             ((res/Err _) (values 99.0 0.0 1.0 out))
+             ((res/Ok dp)
+              (let ((v (opus/opusdecodedpacket-samples dp)))
+                (bind (a _b d) (energies (make-pcm (fx- (fx* f nsam) (opus/opus-encoder-delay enc))) v 0 n 0.0 0.0 0.0)
+                  (stream-stats (opus/opusencodedpacket-encoder ep) (opus/opusdecodedpacket-decoder dp) ch nsam make-pcm skip (fx+ f 1) nf
+                                (max-abs-f64 v 0 n peak) (if (fx< f skip) 0.0 (f64+ e-in a)) (if (fx< f skip) 0.0 (f64+ e-diff d))
+                                (copy-chunk out (fx* f n) v 0 n)))))))))))
+
+  ;; `stream-stats` of a new fullband stream.
+  (def new-stream-stats ((mode toc/OpusMode) (ch i64) (nsam i64) (br i64) (make-pcm (fn (i64) f64-vec)) (skip i64) (nf i64))
+    -> (values f64 f64 f64 f64-vec)
+    (let ((none (f64-vec-make 0 0.0)))
+      (match (opus/opus-encoder-new ch mode (toc/BwFb) br)
+        ((res/Err _) (values 99.0 0.0 1.0 none))
+        ((res/Ok enc)
+         (match (opus/opus-decoder-new ch)
+           ((res/Err _) (values 99.0 0.0 1.0 none))
+           ((res/Ok dec) (stream-stats enc dec ch nsam make-pcm skip 0 nf 0.0 0.0 0.0 (f64-vec-make (fx* (fx* nf nsam) ch) 0.0))))))))
+
+  ;; A tone of `hz` at the level 0.8 that lasts from sample 1080 to 2040 or, when `short`, for 300 samples: 8 fullband CELT packets in stereo with
+  ;; 20 ms have no sample over `limit`, and error energy of at most `max-err` times the tone.
+  (def- check-tone-burst ((br i64) (hz f64) (short bool) (limit f64) (max-err f64)) -> bool
+    (let ((make-pcm (lambda ((off i64)) -> f64-vec (fill-burst (f64-vec-make 1920 0.0) off 0 hz (if short 1380 2040)))))
+      (bind (peak e-in e-diff _out) (new-stream-stats (toc/ModeCelt) 2 960 br make-pcm 0 8)
+        (and (f64< peak limit) (f64< e-diff (f64* max-err e-in))))))
+
+  ;; Fill the stereo block `v` from frame `off` on with a tone of `hz` at the level 0.8 from frame 1080 up to `end`.
+  (def- fill-burst ((v !f64-vec) (off i64) (i i64) (hz f64) (end i64)) -> f64-vec
+    (if (fx>= i (f64-vec-len v))
+      v
+      (let ((k (fx+ off (fx/ i 2))))
+        (fill-burst (f64-vec-set v i (if (or (fx< k 1080) (fx>= k end)) 0.0 (f64* 0.8 (mp/sin (f64* (f64* hz 1.3089969389957471e-4) (f64 k))))))
+                    off (fx+ i 1) hz end))))
+
+  ;; High tones that start and stop don't come out far louder at the lowest bitrates with short blocks (48.4 kbit/s in stereo) and above.
+  ;; A long block keeps a tone at every rate, because it needs pulses in every short block. Their signal-to-noise ratios are 11.7, 12.4, 7.7, 17.0, 17.0
+  ;; and 20.9 dB. The short 15.3 kHz tone is the weakest, and it was -3.8 dB with a peak of 2.8 before this change.
+  (def check-tone-bursts () -> bool
+    (and (check-tone-burst 48400 8000.0 nil 1.0 0.1) (check-tone-burst 64000 15300.0 nil 1.0 0.1)
+         (check-tone-burst 64000 15300.0 t 1.05 0.22) (check-tone-burst 64000 8000.0 nil 1.0 0.1)
+         (check-tone-burst 96000 15300.0 nil 1.0 0.1) (check-tone-burst 128000 12200.0 nil 1.0 0.1)))
+
+  ;; Packets of 5 ms with 80 bits for each channel have no room for the pulses of a high tone (level 0.2), but its level stays bounded.
+  (def check-tiny-packets () -> bool
+    (bind (peak _in _diff _out)
+      (new-stream-stats (toc/ModeCelt) 2 240 32000
+                        (lambda ((off i64)) -> f64-vec (fill-two-tones (f64-vec-make 480 0.0) 2 off 0 0.0 17000.0 0.2)) 0 60)
+      (f64< peak 0.8)))
+
+  ;; Sample `k` of a tone of `hz` at the level `amp`.
+  (def- tone-at ((k i64) (hz f64) (amp f64)) -> f64
+    (f64* amp (mp/sin (f64* (f64* hz 1.3089969389957471e-4) (f64 k)))))
+
+  ;; Sample `k` of channel `c` of a slowly pulsing, voice-like sound with a low fundamental and two harmonics.
+  (def- voice-at ((k i64) (c i64)) -> f64
+    (let* ((p (f64 k)) (ph (if (fx= c 0) 0.0 0.35)))
+      (f64* (f64+ 0.54 (f64* 0.45 (mp/sin (f64* p 0.00095))))
+            (f64+ (f64* 0.18 (mp/sin (f64+ ph (f64* p 0.01832595714594))))
+                  (f64+ (f64* 0.12 (mp/sin (f64+ ph (f64* p 0.05497787143782))))
+                        (f64* 0.05 (mp/sin (f64* p 0.12828170002158))))))))
+
+  ;; Sample `k` of channel `c` of a stream that guards the plain bit allocation: an ordinary chord with harmonics (`0`), a higher
+  ;; chord (`1`), a steady 9.6 kHz tone on the border between bands 17 and 18 (`2`), and a voice with a 9.6 kHz beep in
+  ;; the middle 100 ms of each 200 ms (`3`). Silence comes before sample 0.
+  (def- allocation-sound ((kind i64) (k i64) (c i64)) -> f64
+    (if (fx< k 0)
+      0.0
+      (case kind
+        (0 (f64+ (tone-at k 330.0 0.2)
+                 (f64+ (tone-at k 415.0 0.17)
+                       (f64+ (tone-at k 494.0 0.17)
+                             (f64+ (tone-at k 659.0 0.13)
+                                   (f64+ (tone-at k 988.0 0.1)
+                                         (f64+ (tone-at k 1976.0 0.08) (f64+ (tone-at k 3951.0 0.1) (tone-at k 7902.0 0.06)))))))))
+        (1 (f64+ (tone-at k 1046.0 0.15)
+                 (f64+ (tone-at k 1318.0 0.13)
+                       (f64+ (tone-at k 1568.0 0.13)
+                             (f64+ (tone-at k 2093.0 0.1) (f64+ (tone-at k 4186.0 0.12) (tone-at k 6272.0 0.08)))))))
+        (2 (tone-at k 9600.0 0.2))
+        (else (f64+ (voice-at k c)
+                    (if (and (fx>= (fxmod k 9600) 2400) (fx< (fxmod k 9600) 7200)) (tone-at k 9600.0 0.3) 0.0))))))
+
+  ;; Fill the interleaved block `v` with `allocation-sound` from frame `off` on.
+  (def- fill-allocation ((v !f64-vec) (kind i64) (ch i64) (off i64) (i i64)) -> f64-vec
+    (if (fx>= i (f64-vec-len v))
+      v
+      (fill-allocation (f64-vec-set v i (allocation-sound kind (fx+ off (fx/ i ch)) (fxmod i ch))) kind ch off (fx+ i 1))))
+
+  ;; True when a stream of `nf` frames has no sample over `limit`, and error energy of at most `max-err` times the input from the third frame on.
+  (def- check-allocation ((mode toc/OpusMode) (kind i64) (ch i64) (nsam i64) (br i64) (nf i64) (limit f64) (max-err f64)) -> bool
+    (bind (peak e-in e-diff _out)
+      (new-stream-stats mode ch nsam br
+                        (lambda ((off i64)) -> f64-vec (fill-allocation (f64-vec-make (fx* nsam ch) 0.0) kind ch off 0)) 2 nf)
+      (and (f64< peak limit) (f64< e-diff (f64* max-err e-in)))))
+
+  ;; Short blocks must not move bits away from ordinary sound. Giving a high band a large boost of the packet's bits did just that, even when
+  ;; the sound had no attack. Each limit below sits 1 to 2 dB under the signal-to-noise ratio without a boost, which matches the encoder
+  ;; before this change exactly in every case here. A boost missed those ratios by 2.8 to 16.7 dB, and it turned the 9.6 kHz cases into noise
+  ;; with peaks of 0.64 and 0.89.
+  ;; - Chords in CELT: 8.5 dB in mono at 16 kbit/s and 20 ms, then 16.7 and 16.1 dB in stereo at 48 kbit/s with 20 ms and 64 with 10 ms.
+  ;;   A boost gave 5.0, 14.0 and 12.9 dB.
+  ;; - The 9.6 kHz tone in stereo hybrid packets at 24 kbit/s and 20 ms has 15.7 dB and a peak of 0.27. A boost gave -0.9 dB.
+  ;; - The voice and 9.6 kHz beep in mono hybrid packets at 32 kbit/s and 10 ms have 12.2 dB and a peak of 0.60. A boost gave 0.8 dB.
+  (def check-plain-allocation () -> bool
+    (let ((c (toc/ModeCelt)) (h (toc/ModeHybrid)))
+      (and (check-allocation c 0 1 960 16000 30 1.05 0.18) (check-allocation c 1 2 960 48000 30 0.8 0.027)
+           (check-allocation c 1 2 480 64000 60 0.82 0.031) (check-allocation h 2 2 960 24000 30 0.35 0.04)
+           (check-allocation h 3 1 480 32000 60 0.7 0.09))))
+
+  ;; The partials from `i` on of 12 equal ones from 4.2 to 11.2 kHz, with a weak partial at 18 kHz.
+  (def- partials-at ((k i64) (i i64)) -> f64
+    (if (fx>= i 12)
+      (tone-at k 18000.0 0.02)
+      (f64+ (tone-at k (f64+ 4200.0 (f64* 636.3636363636364 (f64 i))) 0.06) (partials-at k (fx+ i 1)))))
+
+  ;; Sample `k` of channel `c` of a sound for the tone check: a quiet voice with a 12.1 kHz beep from sample 1080 to 2040 (`0`), the same
+  ;; kind of burst at 15.3 kHz in the right channel only, with the left one silent (`1`), an attack of the partials at sample 1080 (`2`),
+  ;; a voice with a 4.35 kHz beep for 25 ms of each 62.5 ms (`3`), the same voice with a 5.2 kHz beep for 13 ms (`4`), a decaying noise
+  ;; hit at sample 3650 over a quiet steady 12.1 kHz tone (`5`) or on its own (`6`), and a burst inside band 13 at 4.4 kHz (`7`).
+  (def tone-guard-sound ((kind i64) (k i64) (c i64)) -> f64
+    (if (fx< k 0)
+      0.0
+      (case kind
+        (0 (f64+ (f64* 0.19 (voice-at k c)) (if (and (fx>= k 1080) (fx< k 2040)) (tone-at k 12100.0 0.5) 0.0)))
+        (1 (if (and (fx= c 1) (fx>= k 1080) (fx< k 2040)) (tone-at k 15300.0 0.8) 0.0))
+        (2 (if (fx< k 1080) 0.0 (partials-at k 0)))
+        (3 (f64+ (voice-at k c) (if (fx< (fxmod (fx+ k 1800) 3000) 1200) (tone-at k 4350.0 0.25) 0.0)))
+        (4 (f64+ (voice-at k c) (if (fx< (fxmod (fx+ k 2520) 3000) 624) (tone-at k 5200.0 0.4) 0.0)))
+        (7 (if (and (fx>= k 1080) (fx< k 2040)) (tone-at k 4400.0 0.8) 0.0))
+        (else
+         (f64+ (if (fx= kind 5) (tone-at k 12100.0 0.025) 0.0)
+               (if (fx>= k 3650) (f64* 0.4 (f64* (noise-at k) (mp/exp (f64* (f64 (fx- k 3650)) -0.0005)))) 0.0))))))
+
+  ;; Fill the interleaved block `v` with `tone-guard-sound` from frame `off` on.
+  (def fill-tone-guard ((v !f64-vec) (kind i64) (ch i64) (off i64) (i i64)) -> f64-vec
+    (if (fx>= i (f64-vec-len v))
+      v
+      (fill-tone-guard (f64-vec-set v i (tone-guard-sound kind (fx+ off (fx/ i ch)) (fxmod i ch))) kind ch off (fx+ i 1))))
+
+  ;; The first `n` blocks of `nsam` frames of a tone-guard sound, from block `f` on.
+  (def- tone-guard-blocks ((kind i64) (ch i64) (nsam i64) (f i64) (n i64)) -> (list f64-vec)
+    (if (fx>= f n)
+      nil
+      (cons (fill-tone-guard (f64-vec-make (fx* nsam ch) 0.0) kind ch (fx* f nsam) 0) (tone-guard-blocks kind ch nsam (fx+ f 1) n))))
+
+  ;; `short-block-digits` for the first `n` CELT packets of a tone-guard sound.
+  (def tone-guard-flags ((kind i64) (ch i64) (nsam i64) (br i64) (n i64)) -> str
+    (match (opus/opus-encoder-new ch (toc/ModeCelt) (toc/BwFb) br)
+      ((res/Err _) "")
+      ((res/Ok enc) (short-block-digits (celt-packets enc (tone-guard-blocks kind ch nsam 0 n) nsam nil) ""))))
+)
