@@ -1183,7 +1183,7 @@
     (print "  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_tls_mods/acr_qos.aln enabled (with --acr)")
     (print "  --acr-workers <N>         ACR worker thread count 1..256 (sets ALIEN_ACR_WORKERS=<N>)")
     (print "  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
-    (print "  --target <triple>         Target OS/arch (default: package target, macOS arm64 on Apple Silicon, else x86-64-linux)")
+    (print "  --target <triple>         Target OS/arch (default: host target on Linux arm64/macOS arm64, else x86-64-linux)")
     (print "                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
     (print "                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos, arm64-apple-macos),")
     (print "                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),")

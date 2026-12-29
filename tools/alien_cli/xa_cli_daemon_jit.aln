@@ -764,21 +764,49 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
           ((fx= (xac-output-mode-count o1) 0) (put o1 "darwin-tmp-link" t))
           (t o1))))))
 
-;; A packaged Linux CLI follows its own ELF machine, not uname (which may describe a QEMU host).
-;; Use the normal repeatable root representation so existing validation and precedence still apply.
-(def- xac-host-opts ((parsed xac-Opts) (dir str)) -> xac-Opts (!fs-ro !exec !try)
+;; Apply host defaults for a parsed CLI option map given directory `dir` and ELF machine `self-emach` (183 = AArch64).
+;; A Linux AArch64 CLI binary always defaults to aarch64-linux when no --target is given (not uname, which may describe
+;; a QEMU host, and not only when packaged in bin/); packaged prefix (bin/ + sibling VERSION) still governs default lib-dir.
+(def xac-host-opts-for-emach ((parsed xac-Opts) (dir str) (self-emach i64)) -> xac-Opts (!fs-ro !exec !try)
   (let* ((opts (xac-host-darwin-opts (xac-als-opts parsed)))
          (source (xac-source-build-p opts))
          (modules (and (or (get opts "file") (get opts "jit-aln")) (not (get opts "lib-dir"))
                        (not (get opts "fmt")) (not (get opts "alien-s")) (not (xac-freestanding-target-p opts))))
          (auto-target (and (or source (get opts "jit-aln")) (not (get opts "target"))))
-         (prefix (if (or modules auto-target) (xac-package-prefix dir) nil)))
-    (if (null prefix)
-      opts
-      (let ((o (if modules (put opts "lib-dir" (xac-lib-dir-add nil (xac-path-join prefix "lib"))) opts)))
-        (if (and auto-target (fx= (car (xac-jit-inspect-bin "/proc/self/exe")) 183))
-          (put o "target" "aarch64-linux")
-          o)))))
+         (prefix (if modules (xac-package-prefix dir) nil))
+         (o (if (and modules (not (null prefix)))
+              (put opts "lib-dir" (xac-lib-dir-add nil (xac-path-join prefix "lib")))
+              opts)))
+    (if (and auto-target (fx= self-emach 183))
+      (put o "target" "aarch64-linux")
+      o)))
+
+;; Resolve host defaults using /proc/self/exe's ELF machine when an automatic Linux target may apply.
+(def- xac-host-opts ((parsed xac-Opts) (dir str)) -> xac-Opts (!fs-ro !exec !try)
+  (let* ((need-emach (and (null (get parsed "target"))
+                          (or (xac-source-build-p (xac-als-opts parsed)) (not (null (get parsed "jit-aln"))))))
+         (emach (if need-emach (car (xac-jit-inspect-bin "/proc/self/exe")) 0)))
+    (xac-host-opts-for-emach parsed dir emach)))
+
+;; Self-test helper verifying xac-host-opts-for-emach across unpackaged/packaged dirs and ELF machines 183 vs 62.
+(def xac-host-opts-emach-selftest ((pkg-bin str) (plain-dir str)) -> bool (!fs-ro !exec !try)
+  (let* ((p-bin (put (put (make-map) "file" "a.aln") "bin" "out"))
+         (p-jit (put (make-map) "jit-aln" "a.aln"))
+         (p-exp (put p-bin "target" "x86-64-linux"))
+         (o-u183 (xac-host-opts-for-emach p-bin plain-dir 183))
+         (o-j183 (xac-host-opts-for-emach p-jit plain-dir 183))
+         (o-e183 (xac-host-opts-for-emach p-exp plain-dir 183))
+         (o-u62 (xac-host-opts-for-emach p-bin plain-dir 62))
+         (o-p183 (xac-host-opts-for-emach p-bin pkg-bin 183))
+         (p-libs (xac-lib-dirs o-p183)))
+    (and (equal (get o-u183 "target") "aarch64-linux")
+      (null (get o-u183 "lib-dir"))
+      (equal (get o-j183 "target") "aarch64-linux")
+      (equal (get o-e183 "target") "x86-64-linux")
+      (null (get o-u62 "target"))
+      (equal (get o-p183 "target") "aarch64-linux")
+      (not (null p-libs))
+      (equal (car p-libs) (xac-path-join (xac-dirname pkg-bin) "lib")))))
 
 ;; Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
 ;; `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
