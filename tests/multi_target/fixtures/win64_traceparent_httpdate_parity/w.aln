@@ -1,0 +1,55 @@
+;;; Shared helpers for the traceparent and HTTP-date parity fixtures.
+(module w
+  (import str :as s)
+  (export check octets hexspan fnv fields members finish)
+
+  ;; One transcript line with the computed value. A mismatch keeps both values.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name " = " got "\n") (cat "wrong " name ": got " got ", expected " want "\n")))
+
+  ;; Copy a raw byte string into a typed byte vector without text conversion.
+  (def octets ((b str)) -> u8-vec (u8-vec-copy-str (u8-vec-make (len b) 0) 0 b))
+
+  ;; Two-character lowercase hex of one byte, via the str module.
+  (def- byte-hex ((b i64)) -> str (s/bytes-to-hex (bytes-byte b)))
+
+  ;; Hex of bytes v[i..i+left) in order via a forward loop over a list.
+  (def- hex-loop ((v &u8-vec) (i i64) (left i64) (acc (list str))) -> str
+    (if (fx<= left 0) (join-rev acc "")
+      (hex-loop v (fx+ i 1) (fx- left 1) (cons (byte-hex (u8-vec-ref v i)) acc))))
+
+  ;; Prepend each hex piece of xs in turn onto acc, restoring forward order.
+  (def- join-rev ((xs (list str)) (acc str)) -> str
+    (if (null xs) acc (join-rev (cdr xs) (cat (car xs) acc))))
+
+  ;; Hex of v[start..start+n).
+  (def hexspan ((v &u8-vec) (start i64) (n i64)) -> str (hex-loop v start n nil))
+
+  ;; FNV-1 32-bit hash over v[start..start+n) as eight lowercase hex digits.
+  ;; Multiply comes before xor, matching the checked digests in these fixtures.
+  (def- fnv-loop ((v &u8-vec) (i i64) (left i64) (h i64)) -> i64
+    (if (fx<= left 0) h
+      (fnv-loop v (fx+ i 1) (fx- left 1) (fxand (fxxor (fx* h 16777619) (u8-vec-ref v i)) 4294967295))))
+
+  ;; FNV-1 32 digest of the span, rendered as hex bytes for parity.
+  (def fnv ((v &u8-vec) (start i64) (n i64)) -> str
+    (let ((h (fnv-loop v start n 2166136261)))
+      (cat (byte-hex (fxshr h 24)) (byte-hex (fxand (fxshr h 16) 255))
+           (byte-hex (fxand (fxshr h 8) 255)) (byte-hex (fxand h 255)))))
+
+  ;; Bracketed list of the first n meta slots.
+  (def- fields-loop ((m &i64-vec) (i i64) (n i64) (acc str)) -> str
+    (if (fx>= i n) (cat acc "]")
+      (fields-loop m (fx+ i 1) n (cat acc (if (fx= i 0) "[" ",") (str (i64-vec-ref m i))))))
+
+  ;; All header slots in wire order, including status.
+  (def fields ((m &i64-vec) (n i64)) -> str (fields-loop m 0 n ""))
+
+  ;; All seven iterator slots in wire order.
+  (def members ((m &i64-vec)) -> str (fields-loop m 0 7 ""))
+
+  ;; Print the transcript. Only one without a wrong line gets the marker.
+  (def finish ((text str)) -> i64 (!io !exec)
+    (write-stdout text)
+    (if (or (s/starts-with text "wrong ") (s/contains text "\nwrong ")) (error "a known answer differs")
+      (progn (write-stdout "complete\n") 0))))
