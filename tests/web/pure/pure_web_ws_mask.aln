@@ -1,0 +1,87 @@
+;;; tests/web/pure/pure_web_ws_mask.aln -- pure_web_ws_mask helper for pure_web_test.
+;;; Covers web.ws u64 masking fast paths (8-byte words, 32-bit word, tail bytes)
+;;; at every boundary length with multiple keys and patterns, plus exact error strings.
+
+(module pure_web_ws_mask
+  (export test-ws-mask-u64)
+  (import result :as res)
+  (import web.ws :as ws)
+  (import web_unit_helpers :only (chk))
+
+  ;; Reference slow mask matching pre-u64 logic (4-byte words then shifting tail).
+  (def- ref-loop ((s str) (end i64) (k i64) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i end) (strbuf-to-str sb)
+      (ref-loop s end (fxshr k 8) (fx+ i 1)
+        (strbuf-push-byte! sb (fxxor (byte s i) (fxand k 255))))))
+  ;; Reference 4-byte word loop then byte tail (bit-exact pre-optimization behavior).
+  (def- ref-words ((s str) (end i64) (k i64) (i i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let ((w (fxxor (bytes-u32-at s i) k)))
+         (ref-words s end k (fx+ i 4)
+           (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand w 255))
+             (fxand (fxshr w 8) 255)) (fxand (fxshr w 16) 255)) (fxshr w 24)))))
+      ((fx< i end) (ref-loop s end k i sb))
+      (t (strbuf-to-str sb))))
+  ;; Reference mask of s[off..off+n) with key at ksrc[koff..] (phase 0 at off).
+  (def- ref-mask ((s str) (off i64) (n i64) (ksrc str) (koff i64)) -> str
+    (ref-words s (fx+ off n) (bytes-u32-at ksrc koff) off (strbuf-new n)))
+
+  ;; Build deterministic payload of n bytes from seed (covers zeros, FF, and pseudo-random).
+  (def- mk-loop ((sb !strbuf) (i i64) (n i64) (seed i64)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (mk-loop (strbuf-push-byte! sb (fxand (fx+ (fx* i 1103515245) (fx* seed 7919)) 255)) (fx+ i 1) n seed)))
+  ;; Make payload of length n with seed.
+  (def- mk ((n i64) (seed i64)) -> str (mk-loop (strbuf-new n) 0 n seed))
+
+  ;; Check one masked encode at length n with key and seed (reference bytes + roundtrip).
+  (def- chk-one ((n i64) (mask str) (seed i64)) -> bool
+    (let* ((payload (mk n seed))
+           (r (ws/ws-encode-masked-frame t 2 mask payload)))
+      (match r
+        ((res/Err _) nil)
+        ((res/Ok enc)
+         (let* ((ref (ref-mask payload 0 n mask 0))
+                (tail (sub enc (fx- (len enc) n) (len enc)))
+                (dec (ws/ws-decode-frame enc t 67108864)))
+           (match dec
+             ((ws/WsFrame f _) (and (equal tail ref) (equal (ws/wsframedata-payload f) payload)))
+             (_ nil)))))))
+
+  ;; Check all keys and seeds at one length n.
+  (def- chk-len ((n i64) (keys (vec str)) (ki i64) (seeds (vec i64)) (si i64)) -> bool
+    (cond
+      ((fx>= ki (vec-len keys)) t)
+      ((fx>= si (vec-len seeds)) (chk-len n keys (fx+ ki 1) seeds 0))
+      ((chk-one n (at keys ki) (at seeds si)) (chk-len n keys ki seeds (fx+ si 1)))
+      (t nil)))
+
+  ;; Check every boundary length in lens with all keys and seeds.
+  (def- chk-lens ((lens (vec i64)) (li i64) (keys (vec str)) (seeds (vec i64))) -> bool
+    (if (fx>= li (vec-len lens)) t
+      (and (chk-len (at lens li) keys 0 seeds 0) (chk-lens lens (fx+ li 1) keys seeds))))
+
+  ;; Exact preserved error strings for malformed masked encodes.
+  (def- chk-errors () -> bool
+    (let* ((e1 (ws/ws-encode-masked-frame t 2 "ABC" "hi"))
+           (e2 (ws/ws-encode-masked-frame t 9 "ABCD" (mk 126 1)))
+           (e3 (ws/ws-encode-masked-frame t 2 "ABCD" (mk 10 1)))
+           (m1 (match e1 ((res/Err m) m) ((res/Ok _) "NOERR")))
+           (m2 (match e2 ((res/Err m) m) ((res/Ok _) "NOERR"))))
+      (and (equal m1 "ws: mask-key must be exactly 4 bytes")
+           (equal m2 "ws: control frame payload exceeds 125 bytes")
+           ;; Control 1-byte close and small valid encodes still behave.
+           (match e3 ((res/Ok _) t) ((res/Err _) nil)))))
+
+  ;; U64 masking regression: tail (0..9), words (8..65), headers (125..128), large (1k, 64k).
+  (def test-ws-mask-u64 () -> bool
+    (let* ((keys (vec "ABCD"
+                      (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0))))
+                      (cat (bytes-byte 255) (cat (bytes-byte 255) (cat (bytes-byte 255) (bytes-byte 255))))
+                      "wxyz"))
+           (seeds (vec 0 1 42 12345))
+           (lens (vec 0 1 2 3 4 5 6 7 8 9 10 15 16 17 31 32 33 55 56 57 63 64 65 71 72 73
+                      120 121 125 126 127 128 129 200 1000 4096 65536)))
+      (and (chk (cat "ws-mask-u64-lens") (chk-lens lens 0 keys seeds))
+           (chk (cat "ws-mask-u64-errors") (chk-errors)))))
+)

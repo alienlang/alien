@@ -23,6 +23,7 @@
 (import pure_web_db_stream :only (test-db-bulk-and-json-stream test-db-apply-delta-o1-stack mk-overlap-rowpack))
 (import pure_web_sse_bounds :only (test-sse-line-framing test-sse-event-size-boundary test-64mib-codec-bounds test-ipv6-lit-validation))
 (import pure_web_json_idplan :only (test-html-never-sentinels test-json-valid-p-parity test-id-table-plan-security-and-parity))
+(import pure_web_ws_mask :only (test-ws-mask-u64))
 ;; Test struct for db.rowpack/defrowpack compiled decoder and streaming JSON serializer.
 (struct RpItem (id i64) (title str) (secret str) (active bool))
 (rp/defrowpack RpItem (id i64 :expose) (title str :expose) (secret str) (active bool :expose))
@@ -173,6 +174,7 @@
            (test-sse-line-framing)
            (test-sse-event-size-boundary)
            (test-64mib-codec-bounds)
-           (test-ipv6-lit-validation))
+           (test-ipv6-lit-validation)
+           (test-ws-mask-u64))
     42
     1))
