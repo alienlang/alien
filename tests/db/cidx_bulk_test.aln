@@ -1,0 +1,382 @@
+;;; tests/db/cidx_bulk_test.aln -- Differential tests for db.cidx bulk builds (merge sort + balanced tree)
+;;; Run with: build/alien --strict-types --caps none --lib-dir lib [-O1|-O2|--gc-size 65536] --file tests/db/cidx_bulk_test.aln --run main
+;;; main runs every case named here, and any build that should succeed fails the suite if it errors.
+;;; 1. Builds equal per-row puts builds in tree entries (key and pk, in order), key map and counts on empty,
+;;;    singleton, threshold (63/64/65 rows), random, sorted, reverse, duplicate-pk (changed and exact repeats),
+;;;    NULL, negative-int, real (0.0, -0.0, inf, NaN), bool, text (empty, escapes, unicode, variable length,
+;;;    980-byte varied, escapes late in long fields, one 4096-byte key among short keys), bytes, mixed-type,
+;;;    multi-column, single-column,
+;;;    no-column and out-of-range-column shapes, plus non-empty bases and puts/deletes after a bulk build.
+;;; 2. Full scans with and without limits, seeks, prefix scans and range scans agree with the puts build.
+;;; 3. UNIQUE builds succeed when they should (NULL tuples included); a violation fails with the exact puts error.
+;;; 4. An independent insertion-sort oracle confirms bulk tree order and balanced shape; a negative control
+;;;    proves the comparison is live.
+;;; 5. The encoder itself matches independently computed expected bytes for text and bytes fields at
+;;;    lengths 15/16/17/18/40/1000, with byte 0x00, 0x01 and 0x02 each first, early and late, with no
+;;;    escapes, and in every mixed order past byte 16, where the bounded search takes over.
+;;;    Seeks keep 20 "a" apart from the same text plus a special byte.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.btree :as bt)
+(import db.cidx :as cx)
+
+;; Stop with the case name unless ok holds.
+(def- need ((name str) (ok bool)) -> i64 (if ok 1 (error (cat "cidx_bulk mismatch: " name))))
+
+;; One row with (id, indexed value, score int, small negative int).
+(def- mkrow ((id i64) (v dbt/DbVal) (n i64)) -> dbt/DbRow
+  (dbt/make-dbrow id (vec (dbt/DbInt id) v (dbt/DbInt n) (dbt/DbInt (fx- 0 (fxmod id 7))))))
+
+;; Rows start..start+n-1 from per-index value and number functions, in that order.
+(def- rows-loop ((vf (fn (i64) dbt/DbVal)) (vn (fn (i64) i64)) (i i64) (end i64) (acc (list dbt/DbRow)))
+    -> (list dbt/DbRow)
+  (if (fx>= i end) (reverse acc) (rows-loop vf vn (fx+ i 1) end (cons (mkrow i (vf i) (vn i)) acc))))
+(def- rows-of ((vf (fn (i64) dbt/DbVal)) (vn (fn (i64) i64)) (start i64) (n i64)) -> (list dbt/DbRow)
+  (rows-loop vf vn start (fx+ start n) nil))
+
+;; Per-row puts reference, keeping the first error exactly as a caller would see it.
+(def- puts-result ((cx0 cx/Cidx) (rows (list dbt/DbRow))) -> (res/Result cx/Cidx dbt/DbErr)
+  (if (null rows) (res/Ok cx0)
+    (match (cx/cidx-put cx0 (car rows))
+      ((res/Ok c2) (puts-result c2 (cdr rows)))
+      ((res/Err e) (res/Err e)))))
+
+;; Per-row puts reference for builds that must succeed.
+(def- puts-build ((cx0 cx/Cidx) (rows (list dbt/DbRow))) -> cx/Cidx
+  (match (puts-result cx0 rows) ((res/Ok c) c) ((res/Err e) (error (cat "puts reference failed: " (dbt/db-err-msg e))))))
+
+;; Byte-wise string compare: -1, 0, or 1 (independent of library comparators).
+(def- str-cmp ((a str) (i i64) (b str) (j i64)) -> i64
+  (let ((na (len a)) (nb (len b)))
+    (cond ((and (fx>= i na) (fx>= j nb)) 0)
+          ((fx>= i na) -1)
+          ((fx>= j nb) 1)
+          ((fx< (byte a i) (byte b j)) -1)
+          ((fx> (byte a i) (byte b j)) 1)
+          (t (str-cmp a (fx+ i 1) b (fx+ j 1))))))
+
+;; Insertion sort of (key . pk) pairs by key bytes (independent oracle for bulk order).
+(def- isort-insert ((kv (pair str i64)) (xs (list (pair str i64)))) -> (list (pair str i64))
+  (cond
+    ((null xs) (list kv))
+    ((fx<= (str-cmp (car kv) 0 (car (car xs)) 0) 0) (cons kv xs))
+    (t (cons (car xs) (isort-insert kv (cdr xs))))))
+(def- isort-pairs ((xs (list (pair str i64))) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (null xs) acc (isort-pairs (cdr xs) (isort-insert (car xs) acc))))
+
+;; Sorted (key . pk) pairs via the independent insertion sort. Callers pass unique pks.
+(def- oracle-pairs ((rows (list dbt/DbRow)) (cis (list i64)) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (null rows) (isort-pairs acc nil)
+    (let* ((row (car rows)) (pk (dbt/dbrow-pk row))
+           (ck (cat (cx/cidx-encode-prefix (cx/cidx-row-vals row cis)) (cx/cidx-enc-one (dbt/DbInt pk)))))
+      (oracle-pairs (cdr rows) cis (cons (cons ck pk) acc)))))
+
+;; OrdKey list from sorted pairs.
+(def- oracle-ordkeys ((ps (list (pair str i64))) (acc (list bt/OrdKey))) -> (list bt/OrdKey)
+  (if (null ps) (reverse acc)
+    (oracle-ordkeys (cdr ps) (cons (bt/make-ordkey (dbt/DbText (car (car ps))) (cdr (car ps))) acc))))
+
+;; Every pk in rows, plus one pk that no case indexes.
+(def- pks-of ((rows (list dbt/DbRow)) (acc (list i64))) -> (list i64)
+  (if (null rows) (cons 999999 acc) (pks-of (cdr rows) (cons (dbt/dbrow-pk (car rows)) acc))))
+
+;; Key maps agree on every pk (nil-punned lookups).
+(def- maps-equal ((a cx/Cidx) (b cx/Cidx) (pks (list i64))) -> bool
+  (if (null pks) t
+    (let ((ka (cx/cidx-key-of a (car pks))) (kb (cx/cidx-key-of b (car pks))))
+      (and (if (null ka) (null kb) (and (not (null kb)) (equal ka kb)))
+           (maps-equal a b (cdr pks))))))
+
+;; Scans and probes agree. The empty prefix walks the whole tree, so its limits cover every shape;
+;; the "eng" and int probes bite on the cases that carry those values.
+(def- probes-equal ((a cx/Cidx) (b cx/Cidx)) -> bool
+  (and
+    (equal (cx/cidx-prefix-scan a nil -1) (cx/cidx-prefix-scan b nil -1))
+    (equal (cx/cidx-prefix-scan a nil 0) (cx/cidx-prefix-scan b nil 0))
+    (equal (cx/cidx-prefix-scan a nil 1) (cx/cidx-prefix-scan b nil 1))
+    (equal (cx/cidx-prefix-scan a nil 10) (cx/cidx-prefix-scan b nil 10))
+    (equal (cx/cidx-seek a (list (dbt/DbText "eng"))) (cx/cidx-seek b (list (dbt/DbText "eng"))))
+    (equal (cx/cidx-prefix-scan a (list (dbt/DbText "eng")) 10) (cx/cidx-prefix-scan b (list (dbt/DbText "eng")) 10))
+    (equal (cx/cidx-range-scan a (list (dbt/DbText "eng")) (dbt/DbInt 0) (dbt/DbInt 50000) 100)
+           (cx/cidx-range-scan b (list (dbt/DbText "eng")) (dbt/DbInt 0) (dbt/DbInt 50000) 100))
+    (equal (cx/cidx-range-scan a (list (dbt/DbText "eng")) (dbt/DbInt 0) (dbt/DbInt 50000) -1)
+           (cx/cidx-range-scan b (list (dbt/DbText "eng")) (dbt/DbInt 0) (dbt/DbInt 50000) -1))
+    (equal (cx/cidx-range-scan-desc a (list (dbt/DbText "eng")) (dbt/DbInt 0) (dbt/DbInt 99999) 50)
+           (cx/cidx-range-scan-desc b (list (dbt/DbText "eng")) (dbt/DbInt 0) (dbt/DbInt 99999) 50))
+    (equal (cx/cidx-range-scan a nil (dbt/DbInt -100000) (dbt/DbInt 100000) -1)
+           (cx/cidx-range-scan b nil (dbt/DbInt -100000) (dbt/DbInt 100000) -1))
+    (equal (cx/cidx-range-scan-desc a nil (dbt/DbNull) (dbt/DbBytes (bytes-byte 255)) 37)
+           (cx/cidx-range-scan-desc b nil (dbt/DbNull) (dbt/DbBytes (bytes-byte 255)) 37))))
+
+;; Compare two built indexes completely: count, tree entries in order, key map and probes.
+(def- cmp-indexes ((name str) (a cx/Cidx) (b cx/Cidx) (rows (list dbt/DbRow))) -> i64
+  (fx+ (need (cat name ": count") (fx= (cx/cidx-count a) (cx/cidx-count b)))
+    (fx+ (need (cat name ": tree entries") (equal (bt/ord-to-list (cx/cidx-tree a)) (bt/ord-to-list (cx/cidx-tree b))))
+      (fx+ (need (cat name ": key map") (maps-equal a b (pks-of rows nil)))
+        (need (cat name ": probes") (probes-equal a b))))))
+
+;; Differential build case: library build vs per-row puts reference over rows.
+(def- diff-build ((name str) (rows (list dbt/DbRow)) (cols (list i64)) (unique bool)) -> i64
+  (match (cx/cidx-build (cx/cidx-create "t" 1 cols unique) rows)
+    ((res/Ok b) (cmp-indexes name b (puts-build (cx/cidx-create "t" 1 cols unique) rows) rows))
+    ((res/Err e) (error (cat (cat name ": build failed: ") (dbt/db-err-msg e))))))
+(def- diff-case ((name str) (rows (list dbt/DbRow)) (cols (list i64))) -> i64
+  (diff-build name rows cols nil))
+
+;; String doubling helper for long fixtures.
+(def- rep ((s str) (n i64)) -> str
+  (cond ((fx<= n 0) "")
+        ((fx= n 1) s)
+        (t (let* ((h (rep s (fx/ n 2))) (d (cat h h)))
+             (if (fx= (fxmod n 2) 0) d (cat d s))))))
+
+;; Deterministic varied text of n bytes, so neighbouring rows share no long prefix by construction.
+(def- long-text ((seed i64) (j i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= j n) (strbuf-to-str out)
+    (let ((x (fxand (fx+ (fx* seed 1664525) 1013904223) 2147483647)))
+      (long-text x (fx+ j 1) n (strbuf-push-byte! out (fx+ 97 (fxmod (fxshr x 8) 26)))))))
+
+;; Value and score shapes for the cases in main.
+(def- v-eng ((i i64)) -> dbt/DbVal (dbt/DbText "eng"))
+(def- v-changed ((i i64)) -> dbt/DbVal (dbt/DbText (cat "moved-" (str (fxmod i 13)))))
+(def- v-null ((i i64)) -> dbt/DbVal (if (fx= (fxmod i 4) 0) (dbt/DbNull) (dbt/DbInt (fx- i 100))))
+(def- v-neg ((i i64)) -> dbt/DbVal (dbt/DbInt (fx- 0 (fx+ 1 (fxmod (fx* i 7919) 100000)))))
+(def- v-real ((i i64)) -> dbt/DbVal
+  (dbt/DbReal (cond ((fx= (fxmod i 8) 0) 0.0)
+                    ((fx= (fxmod i 8) 1) -0.0)
+                    ((fx= (fxmod i 8) 2) (f64/ 1.0 0.0))
+                    ((fx= (fxmod i 8) 3) (f64/ -1.0 0.0))
+                    ((fx= (fxmod i 8) 4) (f64/ 0.0 0.0))
+                    ((fx= (fxmod i 8) 5) -2.25)
+                    ((fx= (fxmod i 8) 6) 1.5)
+                    (t (f64 (fx- i 100))))))
+(def- v-bool ((i i64)) -> dbt/DbVal (dbt/DbBool (fx= (fxmod i 3) 0)))
+(def- v-varlen ((i i64)) -> dbt/DbVal
+  (dbt/DbText (cond ((fx= (fxmod i 5) 0) "B") ((fx= (fxmod i 5) 1) "AA") ((fx= (fxmod i 5) 2) "a")
+                    ((fx= (fxmod i 5) 3) "aa") (t (cat "k" (str (fxmod i 1000)))))))
+(def- v-hostile ((i i64)) -> dbt/DbVal
+  (dbt/DbText (cond ((fx= (fxmod i 6) 0) (cat "a" (cat (bytes-byte 0) "b")))
+                    ((fx= (fxmod i 6) 1) (cat (bytes-byte 1) (cat (bytes-byte 2) "z")))
+                    ((fx= (fxmod i 6) 2) "")
+                    ((fx= (fxmod i 6) 3) (rep "department-0123456789-" 8))
+                    ((fx= (fxmod i 6) 4) (cat "caf" (cat (bytes-byte 195) (bytes-byte 169))))
+                    (t (cat (bytes-byte 255) (bytes-byte 254))))))
+(def- v-bytes ((i i64)) -> dbt/DbVal
+  (dbt/DbBytes (cond ((fx= (fxmod i 4) 0) (cat (bytes-byte 0) (bytes-byte (fxmod i 251))))
+                     ((fx= (fxmod i 4) 1) "")
+                     ((fx= (fxmod i 4) 2) (rep (bytes-byte 255) (fx+ 1 (fxmod i 40))))
+                     (t (cat "b" (str (fxmod (fx* i 37) 5000)))))))
+(def- v-esclong ((i i64)) -> dbt/DbVal
+  (dbt/DbText (cat (rep "a" (fx+ 16 (fxmod i 97))) (cat (bytes-byte (fxmod i 3)) (str i)))))
+(def- v-long ((i i64)) -> dbt/DbVal (dbt/DbText (long-text (fx+ i 1) 0 980 (strbuf-new 980))))
+(def- v-mixed ((i i64)) -> dbt/DbVal
+  (cond ((fx= (fxmod i 6) 0) (dbt/DbNull))
+        ((fx= (fxmod i 6) 1) (dbt/DbBool (fx= (fxmod i 12) 1)))
+        ((fx= (fxmod i 6) 2) (dbt/DbInt (fx- 50 i)))
+        ((fx= (fxmod i 6) 3) (dbt/DbReal (f64 (fx- 100 i))))
+        ((fx= (fxmod i 6) 4) (dbt/DbText (cat "t" (str (fxmod i 29)))))
+        (t (dbt/DbBytes (cat (bytes-byte 0) (str i))))))
+(def- n-rand ((i i64)) -> i64 (fxmod (fx* i 7919) 100000))
+(def- n-asc ((i i64)) -> i64 i)
+(def- n-desc ((i i64)) -> i64 (fx- 20000 i))
+(def- n-seven ((i i64)) -> i64 7)
+
+;; Duplicate pks: exact repeats come before, between and after the other rows, and pks 0..49
+;; also move to new keys. Repeats only at the end wouldn't prove that deduplication removes them.
+(def- dup-rows () -> (list dbt/DbRow)
+  (let ((over (rows-of v-changed n-desc 0 50)))
+    (append (rows-of v-eng n-rand 100 50)
+      (append (rows-of v-eng n-rand 0 200)
+        (append (rows-of v-eng n-rand 150 50) (append over over))))))
+
+;; One 4096-byte key among 200 short keys. There is no length cliff to fall back from.
+(def- one-huge-rows () -> (list dbt/DbRow)
+  (append (rows-of v-eng n-rand 0 200)
+          (list (mkrow 200 (dbt/DbText (long-text 7 0 4096 (strbuf-new 4096))) 1))))
+
+;; UNIQUE violation: the library build and the puts reference return the same exact error.
+(def- unique-violation-case () -> i64
+  (let* ((rows (rows-of v-eng n-seven 0 100))
+         (e1 (match (cx/cidx-build (cx/cidx-create "u" 1 (list 1 2) t) rows)
+               ((res/Ok _) "ok") ((res/Err e) (dbt/db-err-msg e))))
+         (e2 (match (puts-result (cx/cidx-create "u" 1 (list 1 2) t) rows)
+               ((res/Ok _) "ok") ((res/Err e) (dbt/db-err-msg e)))))
+    (fx+ (need "unique violation: exact error" (equal e1 "constraint: UNIQUE composite index violation: u"))
+         (need "unique violation: puts parity" (equal e1 e2)))))
+
+;; A non-empty base keeps puts semantics exactly, including pks that move and pks that stay.
+(def- nonempty-case () -> i64
+  (let* ((base-rows (rows-of v-eng n-rand 0 100))
+         (rows (append (rows-of v-changed n-asc 50 50) (rows-of v-eng n-rand 100 200)))
+         (base (puts-build (cx/cidx-create "t" 1 (list 1 2) nil) base-rows)))
+    (match (cx/cidx-build base rows)
+      ((res/Ok b) (cmp-indexes "nonempty" b (puts-build base rows) (append base-rows rows)))
+      ((res/Err e) (error (cat "nonempty: build failed: " (dbt/db-err-msg e)))))))
+
+;; Puts and deletes after a bulk build behave as they do after a puts build.
+(def- must-ok ((r (res/Result cx/Cidx dbt/DbErr))) -> cx/Cidx
+  (match r ((res/Ok c) c) ((res/Err e) (error (cat "after-bulk failed: " (dbt/db-err-msg e))))))
+(def- after-ops ((c cx/Cidx)) -> cx/Cidx
+  (must-ok (cx/cidx-put
+             (must-ok (cx/cidx-put
+                        (cx/cidx-del (cx/cidx-del (must-ok (cx/cidx-put c (mkrow 5 (dbt/DbText "eng") 1))) 6) 424242)
+                        (mkrow 6 (dbt/DbText "back") 2)))
+             (mkrow 5000 (dbt/DbNull) 3))))
+(def- after-bulk-case () -> i64
+  (let ((rows (rows-of v-eng n-rand 0 200)))
+    (match (cx/cidx-build (cx/cidx-create "t" 1 (list 1 2) nil) rows)
+      ((res/Ok b)
+       (cmp-indexes "after-bulk" (after-ops b)
+         (after-ops (puts-build (cx/cidx-create "t" 1 (list 1 2) nil) rows))
+         (cons (mkrow 5000 (dbt/DbNull) 3) rows)))
+      ((res/Err e) (error (cat "after-bulk: build failed: " (dbt/db-err-msg e)))))))
+
+;; Negative control: the comparison reports a real difference.
+(def- negative-control () -> i64
+  (let* ((rows (rows-of v-eng n-rand 0 100))
+         (a (puts-build (cx/cidx-create "t" 1 (list 1 2) nil) rows))
+         (b (puts-build (cx/cidx-create "t" 1 (list 1 2) nil) (cons (mkrow 99999 (dbt/DbText "zzz") 1) rows))))
+    (need "negative-control-live"
+      (and (not (equal (bt/ord-to-list (cx/cidx-tree a)) (bt/ord-to-list (cx/cidx-tree b))))
+           (not (fx= (cx/cidx-count a) (cx/cidx-count b)))))))
+
+;; Oracle check: bulk tree entries match the independent insertion sort, and the whole tree
+;; matches a balanced append of those entries, which pins the fast bulk path. A sort or
+;; shape defect cannot hide behind a puts-shaped tree here.
+(def- oracle-case ((name str) (rows (list dbt/DbRow)) (cols (list i64))) -> i64
+  (match (cx/cidx-build (cx/cidx-create "t" 1 cols nil) rows)
+    ((res/Ok b)
+     (let ((wkeys (oracle-ordkeys (oracle-pairs rows cols nil) nil)))
+       (fx+ (need (cat name ": oracle entries") (equal (bt/ord-to-list (cx/cidx-tree b)) wkeys))
+         (need (cat name ": balanced shape")
+           (equal (cx/cidx-tree b) (bt/ord-append-asc (bt/ord-empty) wkeys))))))
+    ((res/Err e) (error (cat (cat name ": build failed: ") (dbt/db-err-msg e))))))
+
+
+;; Expected escaping, computed one byte at a time without touching the library encoder.
+;; The differential cases above can't catch an encoder fault, because their reference uses it too.
+(def- esc-want-loop ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str out)
+    (let ((c (byte s i)))
+      (esc-want-loop s (fx+ i 1)
+        (if (fx<= c 2) (strbuf-push-byte! (strbuf-push-byte! out 2) (fx+ c 1)) (strbuf-push-byte! out c))))))
+
+;; Check one field as both text (tag "4") and bytes (tag "5") against the expected bytes.
+(def- esc-check ((name str) (s str)) -> i64
+  (let ((want (esc-want-loop s 0 (strbuf-new (fx+ (len s) 8)))))
+    (fx+ (need (cat name ": text encoding") (equal (cx/cidx-enc-one (dbt/DbText s)) (cat "4" want)))
+         (need (cat name ": bytes encoding") (equal (cx/cidx-enc-one (dbt/DbBytes s)) (cat "5" want))))))
+
+;; A field of n plain bytes with byte b at position pos.
+(def- esc-field ((n i64) (pos i64) (b i64)) -> str
+  (cat (rep "a" pos) (cat (bytes-byte b) (rep "b" (fx- (fx- n pos) 1)))))
+
+;; Byte b as the only special byte, at the start, early, just past the fast-path threshold, and last.
+(def- esc-pos-loop ((n i64) (b i64) (ps (list i64)) (acc i64)) -> i64
+  (if (null ps) acc
+    (esc-pos-loop n b (cdr ps)
+      (fx+ acc (esc-check (cat "escape len " (cat (str n) (cat " byte " (cat (str b) (cat " at " (str (car ps)))))))
+                          (esc-field n (car ps) b))))))
+(def- esc-byte-loop ((n i64) (b i64) (acc i64)) -> i64
+  (if (fx> b 2) acc
+    (esc-byte-loop n (fx+ b 1)
+      (esc-pos-loop n b (list 0 1 5 (if (fx> n 17) 17 (fx- n 1)) (fx- n 1)) acc))))
+(def- esc-len-loop ((ns (list i64)) (acc i64)) -> i64
+  (if (null ns) acc
+    (esc-len-loop (cdr ns)
+      (esc-byte-loop (car ns) 0 (fx+ acc (esc-check (cat "escape clean len " (str (car ns))) (rep "a" (car ns))))))))
+
+;; A 1000-byte field with special bytes x, y and z at positions 20, 50 and 500. Every special
+;; byte sits past the manual peel, so the bounded searches, not that peel, have to find them.
+(def- esc-mixed ((x i64) (y i64) (z i64)) -> str
+  (cat (rep "a" 20) (cat (bytes-byte x)
+    (cat (rep "a" 29) (cat (bytes-byte y)
+      (cat (rep "a" 449) (cat (bytes-byte z) (rep "a" 499))))))))
+
+;; Adjacent special bytes x, y and z after 20 plain bytes, with plain bytes after them too.
+(def- esc-adjacent ((x i64) (y i64) (z i64)) -> str
+  (cat (rep "a" 20) (cat (bytes-byte x) (cat (bytes-byte y) (cat (bytes-byte z) (rep "a" 20))))))
+(def- esc-list-loop ((xs (list str)) (acc i64)) -> i64
+  (if (null xs) acc (esc-list-loop (cdr xs) (fx+ acc (esc-check "escape mixed" (car xs))))))
+
+;; Every order of the three special bytes, spread out and adjacent, plus repeated specials.
+;; A search that bounds itself at the wrong earlier hit gets several of these orders wrong.
+(def- esc-mixed-case () -> i64
+  (esc-list-loop
+    (list (esc-mixed 0 1 2) (esc-mixed 0 2 1) (esc-mixed 1 0 2)
+          (esc-mixed 1 2 0) (esc-mixed 2 0 1) (esc-mixed 2 1 0)
+          (esc-adjacent 0 1 2) (esc-adjacent 0 2 1) (esc-adjacent 1 0 2)
+          (esc-adjacent 1 2 0) (esc-adjacent 2 0 1) (esc-adjacent 2 1 0)
+          (cat (rep "a" 30) (cat (rep (bytes-byte 1) 10) (rep "a" 30)))
+          (cat (rep "a" 500) (cat (bytes-byte 1) (rep "a" 500))))
+    0))
+
+;; A seek for 20 "a" must not return rows whose text continues with a special byte. Byte 0x01
+;; is also the field separator, so losing its escape would merge that row into the prefix.
+(def- esc-seek-case () -> i64
+  (let* ((a20 (rep "a" 20))
+         (rows (append
+                 (list (mkrow 1 (dbt/DbText a20) 1)
+                       (mkrow 2 (dbt/DbText (cat a20 (bytes-byte 0))) 1)
+                       (mkrow 3 (dbt/DbText (cat a20 (bytes-byte 1))) 1)
+                       (mkrow 4 (dbt/DbText (cat a20 (bytes-byte 2))) 1)
+                       (mkrow 5 (dbt/DbText (cat a20 "b")) 1))
+                 (rows-of v-eng n-rand 100 200))))
+    (match (cx/cidx-build (cx/cidx-create "t" 1 (list 1) nil) rows)
+      ((res/Ok c)
+       (total (list (need "escape seek plain" (equal (cx/cidx-seek c (list (dbt/DbText a20))) (list 1)))
+                    (need "escape seek 0x00" (equal (cx/cidx-seek c (list (dbt/DbText (cat a20 (bytes-byte 0))))) (list 2)))
+                    (need "escape seek 0x01" (equal (cx/cidx-seek c (list (dbt/DbText (cat a20 (bytes-byte 1))))) (list 3)))
+                    (need "escape seek 0x02" (equal (cx/cidx-seek c (list (dbt/DbText (cat a20 (bytes-byte 2))))) (list 4)))
+                    (need "escape prefix plain" (equal (cx/cidx-prefix-scan c (list (dbt/DbText a20)) 10) (list 1)))
+                    (need "escape range plain"
+                      (equal (cx/cidx-range-scan c nil (dbt/DbText a20) (dbt/DbText a20) -1) (list 1))))
+              0))
+      ((res/Err e) (error (cat "escape seek: build failed: " (dbt/db-err-msg e)))))))
+
+;; Sum case results, so a dropped case changes the total main checks.
+(def- total ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
+
+(def main () -> i64
+  (let ((n (total
+             (list
+               (diff-case "empty" nil (list 1 2))
+               (diff-case "one" (rows-of v-eng n-rand 0 1) (list 1 2))
+               (diff-case "63" (rows-of v-eng n-rand 0 63) (list 1 2))
+               (diff-case "64" (rows-of v-eng n-rand 0 64) (list 1 2))
+               (diff-case "65" (rows-of v-eng n-rand 0 65) (list 1 2))
+               (diff-case "rand200" (rows-of v-eng n-rand 0 200) (list 1 2))
+               (diff-case "sorted200" (rows-of v-eng n-asc 0 200) (list 1 2))
+               (diff-case "reverse200" (rows-of v-eng n-desc 0 200) (list 1 2))
+               (diff-case "dup-pk" (dup-rows) (list 1 2))
+               (diff-case "null" (rows-of v-null n-rand 0 200) (list 1 2))
+               (diff-case "negative" (rows-of v-neg n-rand 0 200) (list 1 2))
+               (diff-case "real" (rows-of v-real n-rand 0 200) (list 1 2))
+               (diff-case "bool" (rows-of v-bool n-rand 0 200) (list 1 2))
+               (diff-case "varlen" (rows-of v-varlen n-asc 0 200) (list 1 2))
+               (diff-case "hostile" (rows-of v-hostile n-asc 0 200) (list 1 2))
+               (diff-case "bytes" (rows-of v-bytes n-rand 0 200) (list 1 2))
+               (diff-case "mixed" (rows-of v-mixed n-rand 0 200) (list 1 2))
+               (diff-case "escape-long" (rows-of v-esclong n-asc 0 200) (list 1 2))
+               (diff-case "long980" (rows-of v-long n-asc 0 200) (list 1 2))
+               (diff-case "one-huge" (one-huge-rows) (list 1 2))
+               (diff-case "multi-col" (rows-of v-mixed n-rand 0 200) (list 1 2 3 0))
+               (diff-case "single-col" (rows-of v-eng n-rand 0 200) (list 2))
+               (diff-case "no-col" (rows-of v-eng n-rand 0 200) nil)
+               (diff-case "out-of-range" (rows-of v-eng n-rand 0 200) (list 1 99 -1))
+               (diff-build "unique-ok" (rows-of v-eng n-asc 0 200) (list 1 2) t)
+               (diff-build "unique-null-ok" (rows-of v-null n-seven 0 200) (list 1) t)
+               (unique-violation-case)
+               (nonempty-case)
+               (after-bulk-case)
+               (oracle-case "oracle200" (rows-of v-eng n-rand 0 200) (list 1 2))
+               (oracle-case "oracle-varlen" (rows-of v-varlen n-asc 0 200) (list 1 2))
+               (oracle-case "oracle-long" (rows-of v-long n-asc 0 130) (list 1 2))
+               (negative-control)
+               (esc-len-loop (list 15 16 17 18 40 1000) 0)
+               (esc-mixed-case)
+               (esc-seek-case))
+             0)))
+    (if (fx= n 347) 0 1)))
