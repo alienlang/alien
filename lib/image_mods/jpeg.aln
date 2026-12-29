@@ -1709,12 +1709,14 @@
                          ((res/Err e) (r5-fail st0 rw2 e))
                          ((res/Ok pr) (prog-scaled-r5-hdr data n end (car pr) lim eff-s (cdr pr) r5)))))))))))))
 
-  ;; Body of the scaled decoders below.
+  ;; Body of the scaled decoders below. Without the SIMD IDCT only 1/8 can decode here, so 1/2 and 1/4 hand over at once: a header walk would
+  ;; build and charge every Huffman table before SOF2 only for the next decoder to do so again.
   (def- try-prog-scaled ((data str) (eff-s i64) (lim img/ImageLimits) (max-work i64) (r5 i64)) -> (res/Result (pair (vec img/Image) i64) str)
     (cond
       ((or (not (or (fx= eff-s 2) (fx= eff-s 4) (fx= eff-s 8))) (fx< (img/imagelimits-max-bytes lim) 393216) (not (soi-ok? data)))
        (res/Ok (cons (vec) max-work)))
       ((fx< max-work 2) (jerr "jpeg: work budget exceeded"))
+      ((not (or (fx= eff-s 8) (and (fx= r5 1) (jcr5/prog-idct-r5-hw-ok?)))) (res/Ok (cons (vec) max-work)))
       (t
        (match (prog-scaled-r5-hdr data (len data) 2 (init-st) lim eff-s (fx- max-work 2) r5)
          ((res/Err e) (jerr e))
