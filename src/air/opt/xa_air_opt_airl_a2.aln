@@ -2604,14 +2604,6 @@
         (xa-air-ipa-svnm-x64-seed (cdr fns) rt-m clean-m deps-al)
         (xa-air-ipa-svnm-x64-seed (cdr fns) rt-m (put clean-m nm t)
           (if (null ds) deps-al (cons (cons nm ds) deps-al)))))))
-;; GFP prune of callee-clean functions that cannot leave a non-zero `gs:[224]` MV marker.
-(def- xa-air-ipa-svnm-x64-prune (al clean-m keep chg)
-  (if (null al) (if chg (xa-air-ipa-svnm-x64-prune keep clean-m nil nil) clean-m)
-    (let ((nm (car (car al))) (ds (cdr (car al))))
-      (cond
-        ((not (has clean-m nm)) (xa-air-ipa-svnm-x64-prune (cdr al) clean-m keep chg))
-        ((xa-air-pwf-ro-cs-in-p ds clean-m) (xa-air-ipa-svnm-x64-prune (cdr al) clean-m (cons (car al) keep) chg))
-        (t (xa-air-ipa-svnm-x64-prune (cdr al) (del clean-m nm) keep t))))))
 ;; Promote `"sv-nomv-a64"` functions into x86-64 `"sv-nomv"` `ok-m` when every transitive callee is single-value
 ;; clean (so the function can never leave a non-zero `gs:[224]` marker and has zero MV callers).
 (def xa-air-ipa-svnm-x64-clean (fns a64-m ok-m)
@@ -2628,9 +2620,10 @@
     ((equal (car attrs) "sv-nomv-a64") (xa-air-ipa-svnm-upgrade-attrs (cdr attrs) acc))
     (t (xa-air-ipa-svnm-upgrade-attrs (cdr attrs) (cons (car attrs) acc)))))
 ;; Compute the greatest-fixpoint map of functions whose transitive call graph never writes a non-zero `gs:[224]`.
+;; Reuse the x64 reverse-call worklist so one rejected leaf cannot trigger repeated scans of a long chain.
 (def xa-air-ipa-svnm-x64-clean-map (fns)
   (let ((sd (xa-air-ipa-svnm-x64-seed fns (xa-air-ipa-svnm-x64-rt-map) (map) nil)))
-    (xa-air-ipa-svnm-x64-prune (cdr sd) (car sd) nil nil)))
+    (xa-be-x64-sv-fixpoint (cdr sd) (car sd))))
 ;; Post-PTW pass upgrading `"sv-nomv-a64"` functions (incl. freshly expanded `nogc` `__pwf` twins) to `"sv-nomv"`
 ;; once their transitive call graph is proven single-value clean.
 (def xa-air-ipa-svnm-promote-x64 (fns)
