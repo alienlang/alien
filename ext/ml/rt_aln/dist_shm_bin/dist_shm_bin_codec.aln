@@ -153,7 +153,7 @@
   ;; Mirrors w4d_shm_fmt_ok_u64. A zero or negative cap yields no bytes.
   (def fmt-ok-u64 ((h int) (cap int)) -> str
     (if (<= cap 0) ""
-      (let ((full (cat "OK " (str h) "\n")))
+      (let ((full (cat "OK " (str (u64 h)) "\n")))
         (if (> (len full) cap) (sub full 0 (index cap)) full))))
   ;; Appends the capture-abort note only when it fits whole.
   ;; Mirrors w4d_shm_append_cap_note.
