@@ -1,0 +1,307 @@
+;;; tests/ml/rt_aln/hopper_oracle/sp24_oracle_test.aln -- Differential parity
+;;; suite for 2:4 structured sparse (SP24_*) planning against expected values
+;;; mirroring w4e_as_sp24_plan_op (rt_w4e_cuda_ops_leaves.aln behind
+;;; ext/ml/rt_cuda_sparse24.h). This suite runs Pure-Alien code over a mock
+;;; driver and never invokes the C leaf directly.
+;;;
+;;; Layer checked by each error group:
+;;;   Mirrored planner error classes (w4e_as_sp24_plan_op): dtype mismatch
+;;;     (-1), invalid dims or size overflow (-2), slot too small (-3), and
+;;;     16B alignment (-4). Output aliasing (-5) and grid overflow (-6) are
+;;;     planner classes not exercised here.
+;;;   Pre-planner dispatch layer (returns before the planner runs):
+;;;     codec/gemm arity parse errors (ERR_PARSE) and warmup capture refusal
+;;;     (ERR_INVALID_ARG).
+;;;
+;;; Run: ./build/alien-run --lib-dir lib \
+;;;   --lib-dir ext/ml/rt_aln/cuda_moe \
+;;;   tests/ml/rt_aln/hopper_oracle/sp24_oracle_test.aln
+
+(import cuda_moe_ctx :as c)
+(import cuda_moe_serving :as s)
+
+;; Mutable mock state in a single actor-held map.
+(def- cell-loop ((v any)) -> any (!actors)
+  (recv-match
+    ((list 'get from) (send from v) (cell-loop v))
+    ((list 'put from nv) (send from t) (cell-loop nv))))
+
+;; Reads the whole mock map.
+(def- mstate ((cell any)) -> any (!actors)
+  (send cell (list 'get (self))) (recv-match (x x)))
+
+;; Replaces the whole mock map.
+(def- mstate-put ((cell any) (v any)) -> any (!actors)
+  (send cell (list 'put (self) v)) (recv-match (x x)))
+
+;; Reads one mock field.
+(def- mf ((cell any) (k sym)) -> any (!actors) (get (mstate cell) k))
+
+;; Writes one mock field.
+(def- mf-put ((cell any) (k sym) (v any)) -> any (!actors)
+  (mstate-put cell (put (mstate cell) k v)))
+
+;; Appends one recorded driver call and returns it.
+(def- mlog ((cell any) (entry any)) -> any (!actors)
+  (mf-put cell 'log (append (mf cell 'log) (list entry))) entry)
+
+;; Returns recorded calls whose tag matches, in call order.
+(def- logs ((cell any) (tag sym)) -> any (!actors)
+  (filter-tag tag (mf cell 'log)))
+
+;; Filters a recorded call list by tag.
+(def- filter-tag (tag xs)
+  (cond ((null xs) nil)
+        ((eq (car (car xs)) tag) (cons (car xs) (filter-tag tag (cdr xs))))
+        (t (filter-tag tag (cdr xs)))))
+
+;; Latest call with one tag.
+(def- last-log ((cell any) (tag sym)) -> any (!actors)
+  (let ((xs (logs cell tag))) (nth (- (len xs) 1) xs)))
+
+;; Fails with a named message when a check doesn't hold.
+(def- check (name ok) (if ok t (error (cat "CHECK FAILED: " name))))
+
+;; Fails with both values when a structural comparison differs.
+(def- check-eq (name want got)
+  (if (equal want got)
+    t
+    (error (cat "CHECK FAILED: " name ": want " (format-sexp want)
+                " got " (format-sexp got)))))
+
+;; Checks an error result's exact code and message.
+(def- check-err (name code msg r)
+  (check (cat name " is error") (eq (car r) 'err))
+  (check-eq (cat name " code") code (c/rterr-code (cdr r)))
+  (check-eq (cat name " message") msg (c/rterr-msg (cdr r))))
+
+;; Installs one tensor and returns its handle.
+(def- add-tensor ((cell any) (h any) (dt any) (numel any) (ptr any)) -> any (!actors)
+  (mf-put cell 'tensors
+          (put (mf cell 'tensors) h
+               (c/make-slot h dt numel (* numel (if (or (= dt 8) (= dt 7)) 2 4))
+                            (list numel) t 0 ptr nil)))
+  h)
+
+;; Fresh mock session with one device personality.
+(def- new-cell () -> any (!actors)
+  (spawn (lambda ()
+           (cell-loop (map 'log nil 'tensors (map) 'state nil 'fns (map)
+                           'props (list 9 0 108 76800) 'capturing nil
+                           'next-ptr 4611686018428436480 'fn-base 6000)))
+         nil))
+
+;; One mock operation, strict about unknown names and handle 0.
+(def- mock-op ((cell any) (op sym) (args any)) -> any (!actors !dyn)
+  (cond
+    ((eq op 'rt-is-cuda) t)
+    ((eq op 'rt-cuda-loaded) t)
+    ((eq op 'rt-poisoned?) nil)
+    ((eq op 'rt-capturing) (mf cell 'capturing))
+    ((eq op 'rt-is-mock) nil)
+    ((eq op 'rt-device-props) (mf cell 'props))
+    ((eq op 'rt-stream) 7)
+    ((eq op 'state-get)
+     (let ((hit (assoc (nth 0 args) (mf cell 'state))))
+       (if hit (cdr hit) (nth 1 args))))
+    ((eq op 'state-put!)
+     (mf-put cell 'state
+             (cons (cons (nth 0 args) (nth 1 args))
+                   (del-entry (nth 0 args) (mf cell 'state))))
+     (c/ok-result nil))
+    ((eq op 'rt-tensor-get)
+     (if (= (nth 0 args) 0) (error "mock: lookup of handle 0")
+         (get (mf cell 'tensors) (nth 0 args))))
+    ((eq op 'ptx-get-fn!)
+     (let ((id (+ (mf cell 'fn-base) (len (mf cell 'fns)))))
+       (mf-put cell 'fns (put (mf cell 'fns) id (nth 1 args)))
+       (mlog cell (list 'get-fn (nth 0 args) (nth 1 args)))
+       (c/ok-result id)))
+    ((eq op 'ptx-set-fn-attr!)
+     (mlog cell (list 'set-attr (nth 0 args) (nth 1 args) (nth 2 args)))
+     (c/ok-result nil))
+    ((eq op 'launch-ptx!)
+     (mlog cell (list 'launch (get (mf cell 'fns) (nth 0 args))
+                      (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args)
+                      (nth 5 args) (nth 6 args) (nth 7 args) (nth 8 args)
+                      (nth 9 args)))
+     (c/ok-result nil))
+    ((eq op 'rt-ws-acquire!)
+     (let ((ptr (mf cell 'next-ptr)) (bytes (nth 1 args)))
+       (mf-put cell 'next-ptr (+ ptr (c/round-up bytes 256) 256))
+       (mlog cell (list 'ws (nth 0 args) bytes ptr))
+       (c/ok-result ptr)))
+    ((eq op 'rt-ws-release!)
+     (mlog cell (list 'ws-free (nth 0 args) (nth 1 args) (nth 2 args)))
+     (c/ok-result nil))
+    ((eq op 'stream-sync!) (mlog cell (list 'sync)) (c/ok-result nil))
+    ((eq op 'capture-slots!) (c/ok-result nil))
+    (t (error (cat "sp24 mock: unknown operation " (str op))))))
+
+;; Entries of an association list without one key.
+(def- del-entry (key kvs)
+  (cond ((null kvs) nil)
+        ((eq (car (car kvs)) key) (del-entry key (cdr kvs)))
+        (t (cons (car kvs) (del-entry key (cdr kvs))))))
+
+;; Mock session state as a trait value with one immutable shared map.
+(struct MockSt (cell any))
+
+;; Builds the mock runtime value for one cell.
+(def- mock-rt ((cell any)) -> MockSt (make-mockst cell))
+
+;; Trait implementation: the mock answers every operation itself.
+(impl (c/MoeDriver MockSt (!actors !dyn))
+  (def moe-op ((x MockSt) (op sym) (args any)) -> any (!actors !dyn)
+    (mock-op (mockst-cell x) op args))
+  (def moe-has ((x MockSt) (op sym)) -> bool t))
+
+;; Dispatches one verb on one session.
+(def- run-verb ((cell any) (verb any) (args any)) -> any (!actors !dyn)
+  (s/sp24-dispatch (mock-rt cell) verb args))
+
+;; Launch record as (name gx gy gz bx smem) text.
+(def- launch-text ((l any)) -> any
+  (cat (nth 1 l) " gx=" (str (nth 2 l)) " gy=" (str (nth 3 l))
+       " gz=" (str (nth 4 l)) " bx=" (str (nth 5 l))
+       " smem=" (str (nth 8 l))))
+
+;; Codec parity: prune/decompress grids and one-rule refusals.
+(def- test-sp24-codec () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (add-tensor cell 21 8 8192 4294967296)
+    (add-tensor cell 22 8 4096 8589934592)
+    (add-tensor cell 23 3 512 12884901888)
+    (check-eq "prune ok" (c/ok-result "")
+              (run-verb cell "SP24_PRUNE_COMPRESS"
+                        (list "21" "22" "23" "128" "64")))
+    ;; Gxc: (64 * (64/16) + 255) / 256 == 1.
+    (check-eq "prune launch"
+              "sp24_prune_compress_bf16 gx=1 gy=1 gz=1 bx=256 smem=0"
+              (launch-text (last-log cell 'launch)))
+    (add-tensor cell 24 8 8192 17179869184)
+    (check-eq "decomp ok" (c/ok-result "")
+              (run-verb cell "SP24_DECOMPRESS"
+                        (list "22" "23" "24" "128" "64")))
+    (check-eq "decomp launch"
+              "sp24_decompress_bf16 gx=1 gy=1 gz=1 bx=256 smem=0"
+              (launch-text (last-log cell 'launch)))
+    ;; Refusal rows: K=0 triggers k < 32 (and would yield a zero grid);
+    ;; K=33 triggers only the mod-32 rule.
+    (check-err "prune n0" "ERR_INVALID_ARG" "SP24 invalid dims or size overflow"
+               (run-verb cell "SP24_PRUNE_COMPRESS"
+                         (list "21" "22" "23" "0" "64")))
+    (check-err "prune k0" "ERR_INVALID_ARG" "SP24 invalid dims or size overflow"
+               (run-verb cell "SP24_PRUNE_COMPRESS"
+                         (list "21" "22" "23" "128" "0")))
+    (check-err "prune k33" "ERR_INVALID_ARG" "SP24 invalid dims or size overflow"
+               (run-verb cell "SP24_PRUNE_COMPRESS"
+                         (list "21" "22" "23" "128" "33")))
+    (add-tensor cell 25 8 100 21474836480)
+    (check-err "prune small" "ERR_INVALID_ARG" "SP24 slot too small"
+               (run-verb cell "SP24_PRUNE_COMPRESS"
+                         (list "25" "22" "23" "128" "64")))
+    (add-tensor cell 26 8 8192 4294967297)
+    (check-err "prune misalign" "ERR_INVALID_ARG" "SP24 requires 16B alignment"
+               (run-verb cell "SP24_PRUNE_COMPRESS"
+                         (list "26" "22" "23" "128" "64")))
+    (check-err "prune arity" "ERR_PARSE"
+               "SP24 codec op expects 3 slots and N K"
+               (run-verb cell "SP24_PRUNE_COMPRESS" (list "21" "22")))))
+
+;; GEMM tile and split-K parity against the shipped planner.
+(def- test-sp24-gemm () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (add-tensor cell 31 8 4096 4294967296)
+    (add-tensor cell 32 8 4096 8589934592)
+    (add-tensor cell 33 3 512 12884901888)
+    (add-tensor cell 34 8 8192 17179869184)
+    ;; General tile: kind 0 with 38400 smem; gx=(128+63)/64, gy=(64+63)/64.
+    (check-eq "gemm ok" (c/ok-result "")
+              (run-verb cell "SP24_GEMM_BF16"
+                        (list "31" "32" "33" "34" "64" "128" "64")))
+    (check-eq "gemm general"
+              "sp24_gemm_bf16_64x64_gen gx=2 gy=1 gz=1 bx=128 smem=38400"
+              (launch-text (last-log cell 'launch)))
+    ;; Split-K: skinny output with SPLIT_K v=1,3 skipped, kind 3.
+    (add-tensor cell 41 7 65536 21474836480)
+    (add-tensor cell 42 7 131072 25769803776)
+    (add-tensor cell 43 3 17408 30064771072)
+    (add-tensor cell 44 7 16384 34359738368)
+    (check-eq "gemm split-k ok" (c/ok-result "")
+              (run-verb cell "SP24_GEMM_FP16"
+                        (list "41" "42" "43" "44" "64" "256" "1024")))
+    (check-eq "gemm split-k launch"
+              "sp24_gemm_fp16_128x64_sk gx=2 gy=1 gz=4 bx=128 smem=52224"
+              (launch-text (nth (- (len (logs cell 'launch)) 2)
+                                (logs cell 'launch))))
+    (check-eq "gemm split-k reduce"
+              "sp24_sk_reduce_fp16 gx=16 gy=1 gz=1 bx=256 smem=0"
+              (launch-text (last-log cell 'launch)))
+    ;; Big tile keeps the 128x128 smem when the device grants it.
+    (add-tensor cell 51 8 4194304 42949672960)
+    (add-tensor cell 52 8 2097152 51539607552)
+    (add-tensor cell 53 3 262144 60129542144)
+    (add-tensor cell 54 8 4194304 68719476736)
+    (check-eq "gemm big ok" (c/ok-result "")
+              (run-verb cell "SP24_GEMM_BF16"
+                        (list "51" "52" "53" "54" "2048" "2048" "2048")))
+    (check-eq "gemm big launch"
+              "sp24_gemm_bf16_128x128 gx=16 gy=16 gz=1 bx=128 smem=76800"
+              (launch-text (last-log cell 'launch)))
+    ;; Mid tile: M=256, N=128, K=64 takes the 128x64 tile (kind 1) with
+    ;; 52224 smem; gx is the N grid (128/128) and gy the M grid (256/64).
+    (add-tensor cell 61 8 16384 8162773760)
+    (add-tensor cell 62 8 4096 8589934592)
+    (add-tensor cell 63 3 512 12884901888)
+    (add-tensor cell 64 8 32768 17179869184)
+    (check-eq "gemm 128x64 ok" (c/ok-result "")
+              (run-verb cell "SP24_GEMM_BF16"
+                        (list "61" "62" "63" "64" "256" "128" "64")))
+    (check-eq "gemm 128x64 launch"
+              "sp24_gemm_bf16_128x64 gx=1 gy=4 gz=1 bx=128 smem=52224"
+              (launch-text (last-log cell 'launch)))
+    ;; Below the 128x64 tile minimum (M=128 < 256): falls back to 64x64_gen.
+    (check-eq "gemm 128x64 min-m ok" (c/ok-result "")
+              (run-verb cell "SP24_GEMM_BF16"
+                        (list "61" "62" "63" "64" "128" "128" "64")))
+    (check-eq "gemm 128x64 min-m launch"
+              "sp24_gemm_bf16_64x64_gen gx=2 gy=2 gz=1 bx=128 smem=38400"
+              (launch-text (last-log cell 'launch)))
+    ;; Warmup capture refusal on a fresh session that never warmed the
+    ;; module: an invalid-argument, not a parse error.
+    (let ((ccell (new-cell)))
+      (add-tensor ccell 31 8 4096 4294967296)
+      (add-tensor ccell 32 8 4096 8589934592)
+      (add-tensor ccell 33 3 512 12884901888)
+      (add-tensor ccell 34 8 8192 17179869184)
+      (mf-put ccell 'capturing t)
+      (check-err "gemm capture" "ERR_INVALID_ARG"
+                 "SP24 module must be warmed up once before CUDA Graph capture"
+                 (run-verb ccell "SP24_GEMM_BF16"
+                           (list "31" "32" "33" "34" "64" "128" "64"))))
+    ;; Arity refusal.
+    (check-err "gemm arity" "ERR_PARSE"
+               "SP24_GEMM_{BF16,FP16} expects x w_comp w_meta y M N K"
+               (run-verb cell "SP24_GEMM_BF16" (list "31" "32" "33" "34" "64")))
+    (check-err "gemm bad dims" "ERR_INVALID_ARG" "SP24 invalid dims or size overflow"
+               (run-verb cell "SP24_GEMM_BF16"
+                         (list "31" "32" "33" "34" "0" "128" "64")))
+    (check-err "gemm bad dtype" "ERR_INVALID_ARG" "SP24 dtype mismatch"
+               (run-verb cell "SP24_GEMM_FP16"
+                         (list "31" "32" "33" "34" "64" "128" "64")))
+    (add-tensor cell 35 8 100 70000000000)
+    (check-err "gemm small" "ERR_INVALID_ARG" "SP24 slot too small"
+               (run-verb cell "SP24_GEMM_BF16"
+                         (list "35" "32" "33" "34" "64" "128" "64")))
+    (add-tensor cell 36 8 4096 70000000001)
+    (check-err "gemm misalign" "ERR_INVALID_ARG" "SP24 requires 16B alignment"
+               (run-verb cell "SP24_GEMM_BF16"
+                         (list "36" "32" "33" "34" "64" "128" "64")))))
+
+;; Runs every SP24 oracle parity suite and reports one clear result.
+(def xa-cli-main () -> i64 (!actors !dyn !io)
+  (test-sp24-codec)
+  (test-sp24-gemm)
+  (print "PASS sp24_oracle_test (codec, gemm, split-k, one-rule refusals)")
+  0)

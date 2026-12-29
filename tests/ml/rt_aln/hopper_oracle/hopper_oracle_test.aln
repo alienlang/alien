@@ -1,0 +1,962 @@
+;;; tests/ml/rt_aln/hopper_oracle/hopper_oracle_test.aln -- Differential parity
+;;; suite for ext/ml/rt_aln/hopper/ against expected values mirroring the
+;;; shipped C leaves. Negative rows isolate individual validation rules where
+;;; possible (e.g. ring-zero combines two zero-count handles).
+;;;
+;;; Shipped C leaves whose behavior the mirrored reference rows check (this
+;;; suite runs Pure-Alien code over a mock driver and never invokes C leaves):
+;;;   ext/ml/kernels/rt_core_mods/rt_dist_hostred_8gpu_leaves.aln
+;;;     (s8_as_plan_op, s8_as_moe_validate) behind ext/ml/rt_cuda_8gpu_scale.h
+;;;   ext/ml/kernels/rt_wave_mods/rt_w8d_nccl_tp_ep_leaves_c.aln
+;;;     (w8d_s8_parse_dispatch) for wire token parsing
+;;;   ext/ml/kernels/rt_cuda_mods/rt_hopper_soc_leaves.aln
+;;;     (hsoc_fs_plan_rms) behind ext/ml/rt_cuda_hopper_soc.c
+;;;   ext/ml/kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln
+;;;     (w4e_as_sp24_plan_op) behind ext/ml/rt_cuda_sparse24.h (covered in
+;;;     companion sp24_oracle_test.aln)
+;;;
+;;; Layer checked by each row group:
+;;;   Mirrored C-leaf rules: s8-plan grids/refusals, wire parse refusals,
+;;;     float tokens (C strtof for aux_grad in rt_cuda_8gpu_scale.h),
+;;;     hsoc-rms eligibility/decline rules, and MoE refusal rules.
+;;;   Alien port and mock-dispatch layer: prepare-ok, hsoc-rms return code 1
+;;;     on accepted rows (the C leaf returns plan kind 2), launch records,
+;;;     payloads, event counts, and wait/done schedules in ring and MoE rows.
+;;;
+;;; Run: ./build/alien-run --lib-dir lib \
+;;;   --lib-dir ext/ml/rt_aln/hopper \
+;;;   tests/ml/rt_aln/hopper_oracle/hopper_oracle_test.aln
+
+(import hopper_blackwell :as hb)
+(import hopper_blackwell_ctx :as hc)
+(import hopper_float :as hf)
+(import hopper_wgmma_ctx :as c)
+(import hopper_wgmma_tma :as w)
+
+;; Fails with a named message when a check doesn't hold.
+(def- check (name cond-val)
+  (if cond-val t (error (cat "CHECK FAILED: " name))))
+
+;; Fails with both values when a structural comparison differs.
+(def- check-eq (name want got)
+  (if (equal want got)
+    t
+    (error (cat "CHECK FAILED: " name ": want " (format-sexp want)
+                " got " (format-sexp got)))))
+
+;; Actor cell holding the mock's mutable state in one immutable map.
+(def- cell-loop ((v any)) -> any (!actors)
+  (recv-match
+    ((list 'get from) (send from v) (cell-loop v))
+    ((list 'put from nv) (send from t) (cell-loop nv))))
+
+;; Reads the whole mock state map.
+(def- mstate ((cell any)) -> any (!actors)
+  (send cell (list 'get (self))) (recv-match (x x)))
+
+;; Replaces the whole mock state map.
+(def- mstate-put ((cell any) (v any)) -> any (!actors)
+  (send cell (list 'put (self) v)) (recv-match (x x)))
+
+;; Reads one mock field.
+(def- mf ((cell any) (k sym)) -> any (!actors) (get (mstate cell) k))
+
+;; Writes one mock field.
+(def- mf-put ((cell any) (k sym) (v any)) -> any (!actors)
+  (mstate-put cell (put (mstate cell) k v)))
+
+;; Appends one recorded driver or collective call.
+(def- mlog ((cell any) (entry any)) -> any (!actors)
+  (mf-put cell 'log (append (mf cell 'log) (list entry))))
+
+;; Returns recorded calls whose tag matches, in call order.
+(def- logs ((cell any) (tag sym)) -> any (!actors !dyn)
+  (filter-tag tag (mf cell 'log)))
+
+;; Filters a recorded call list by tag.
+(def- filter-tag (tag xs)
+  (cond ((null xs) nil)
+        ((eq (car (car xs)) tag) (cons (car xs) (filter-tag tag (cdr xs))))
+        (t (filter-tag tag (cdr xs)))))
+
+;; Returns the last recorded call with a tag.
+(def- last-log ((cell any) (tag sym)) -> any (!actors !dyn)
+  (let ((xs (logs cell tag))) (nth (- (len xs) 1) xs)))
+
+;; Tells whether a string appears in a list.
+(def- member-str (s xs)
+  (and (not (null xs)) (or (equal s (car xs)) (member-str s (cdr xs)))))
+
+;; Byte size for a dtype code in mock allocations.
+(def- dt-size (dt) (cond ((or (= dt 0) (= dt 2)) 4) ((or (= dt 7) (= dt 8)) 2) (t 1)))
+
+;; Installs one CUDA tensor in the mock.
+(def- add-tensor ((cell any) (h any) (dt any) (numel any) (ptr any)) -> any (!actors)
+  (mf-put cell 'tensors
+          (put (mf cell 'tensors) h
+               (hc/make-tensorslot h dt numel (* numel (dt-size dt)) (list numel)
+                                   t 0 ptr nil))))
+
+;; Allocates a fresh aligned mock tensor and returns its handle.
+(def- alloc-tensor ((cell any) (dt any) (numel any)) -> any (!actors)
+  (let ((h (mf cell 'next-handle)))
+    (mf-put cell 'next-handle (+ h 1))
+    (add-tensor cell h dt numel (* h 1048576))
+    (mlog cell (list 'alloc h dt numel))
+    h))
+
+;; Installs a process group.
+(def- add-group ((cell any) (id any) (rank any) (world any)) -> any (!actors)
+  (mf-put cell 'groups
+          (put (mf cell 'groups) id (hc/make-hbgroup id rank world t 9000))))
+
+;; Builds fresh mock state: a real Blackwell device unless a test says otherwise.
+(def- new-cell () -> any (!actors)
+  (spawn (lambda ()
+           (cell-loop
+             (map 'log nil 'tensors (map) 'groups (map) 'env (map) 'bag (map)
+                  'cuda t 'loaded t 'mock nil 'capturing nil 'stuck nil 'ctx 1
+                  'poisoned nil 'det nil 'cc 10 'sms 152 'max-smem 232448
+                  'next-handle 1000 'next-mod 500 'next-fn 7000 'fns (map)
+                  'missing-syms nil 'missing-fns nil 'missing-ptx nil
+                  'load-rc 0 'launch-rc 0 'tmap-fails 0 'nccl t 'nccl-rc 0
+                  'events (map) 'count-queue nil 'launches 0 'attr-fails nil
+                  'finish-err nil 'memcpy-rc 0 'poison-at nil)))
+         nil))
+
+;; Merges callback maps, with later maps winning.
+(def- merge-maps (a b)
+  (let ((ks (map-keys b))) (merge-go a b ks)))
+
+;; Folds one callback map into another.
+(def- merge-go (a b ks)
+  (if (null ks) a (merge-go (put a (car ks) (get b (car ks))) b (cdr ks))))
+
+;; Returns a result or a configured error for stream and MoE helper calls.
+(def- mok (v) (cons 'ok v))
+
+;; State, tensor, group, and environment callbacks.
+(def- mock-state ((cell any)) -> any (!actors !dyn)
+  (map
+    'rt-is-cuda (lambda () (mf cell 'cuda))
+    'cu-loaded? (lambda () (mf cell 'loaded))
+    'cu-mock? (lambda () (mf cell 'mock))
+    'cu-capturing? (lambda () (mf cell 'capturing))
+    'cu-capture-stuck? (lambda () (mf cell 'stuck))
+    'cu-ctx (lambda () (mf cell 'ctx))
+    'rt-stream (lambda () 5)
+    'rt-poisoned? (lambda () (mf cell 'poisoned))
+    'deterministic? (lambda () (mf cell 'det))
+    'env (lambda (name) (get (mf cell 'env) name))
+    'state-get (lambda (k) (get (mf cell 'bag) k))
+    'state-put! (lambda (k v) (mf-put cell 'bag (put (mf cell 'bag) k v)))
+    'device-attr (lambda (a)
+                   (mlog cell (list 'device-attr a))
+                   (mok (cond ((= a 75) (mf cell 'cc)) ((= a 16) (mf cell 'sms)) (t 0))))
+    'max-smem-optin (lambda () (mf cell 'max-smem))
+    'cuda-launches++! (lambda () (mf-put cell 'launches (+ (mf cell 'launches) 1)))
+    'cgraph-mark-failed! (lambda () (mlog cell (list 'cgraph-failed)))
+    'defer-stuck-handle! (lambda (h) (mlog cell (list 'defer h)))
+    'cu-sync (lambda () (mlog cell (list 'sync)) 0)
+    'rt-tensor-get (lambda (h) (get (mf cell 'tensors) h))
+    'dist-get-group (lambda (id)
+                      (let ((g (get (mf cell 'groups) id)))
+                        (if g (mok g)
+                            (cons 'err (hc/make-rterr "ERR_INVALID_ARG" "no such group")))))
+    'p2p-group (lambda (id)
+                 (let ((g (get (mf cell 'groups) id)))
+                   (if g (mok g)
+                       (cons 'err (hc/make-rterr "ERR_INVALID_ARG" "no such group")))))))
+
+;; Loads a mock module, honoring a configured driver failure.
+(def- mock-load ((cell any) (k any)) -> any (!actors !dyn)
+  (mlog cell (list 'load k))
+  (if (not (= (mf cell 'load-rc) 0))
+    (cons 'err (mf cell 'load-rc))
+    (let ((m (mf cell 'next-mod)))
+      (mf-put cell 'next-mod (+ m 1)) (mok m))))
+
+;; Resolves a mock kernel by name and remembers the name for launch checks.
+(def- mock-get-fn ((cell any) (mod any) (name any)) -> any (!actors)
+  (nonzero mod "function lookup")
+  (mlog cell (list 'get-fn mod name))
+  (if (member-str name (mf cell 'missing-fns))
+    (cons 'err 500)
+    (let ((f (mf cell 'next-fn)))
+      (mf-put cell 'next-fn (+ f 1))
+      (mf-put cell 'fns (put (mf cell 'fns) f name))
+      (mok f))))
+
+;; Encodes a tensor map, failing a configured number of times first.
+(def- mock-tmap ((cell any) (plan any)) -> any (!actors)
+  (mlog cell (list 'tmap plan))
+  (if (> (mf cell 'tmap-fails) 0)
+    (progn (mf-put cell 'tmap-fails (- (mf cell 'tmap-fails) 1)) (cons 'err 700))
+    (mok (list 'tm plan))))
+
+;; Gives a handle back, or raises for 0, which no driver object has.
+(def- nonzero (h what)
+  (if (or (null h) (= h 0)) (error (cat "mock: " what " of handle 0")) h))
+
+;; Name of the kernel behind a handle. A handle that the mock did not give out raises.
+(def- kernel-of ((cell any) (fn any)) -> any (!actors)
+  (let ((name (get (mf cell 'fns) fn)))
+    (if name name (error (cat "mock: unknown kernel handle " (str fn))))))
+
+;; CUDA driver callbacks, including clustered launches and events.
+(def- mock-driver ((cell any)) -> any (!actors !dyn)
+  (map
+    'ptx-built? (lambda (k) (not (member-str k (mf cell 'missing-ptx))))
+    'cu-module-load (lambda (k) (mock-load cell k))
+    'cu-module-get-fn (lambda (mod name) (mock-get-fn cell mod name))
+    'cu-module-unload (lambda (m) (nonzero m "module unload") (mlog cell (list 'unload m)) 0)
+    'cu-sym? (lambda (n) (not (member-str n (mf cell 'missing-syms))))
+    'cu-func-set-attr (lambda (fn attr v)
+                        (kernel-of cell fn)
+                        (mlog cell (list 'set-attr (get (mf cell 'fns) fn) attr v))
+                        (if (member-str (get (mf cell 'fns) fn) (mf cell 'attr-fails)) 1 0))
+    'cu-tensor-map-encode (lambda (plan) (mock-tmap cell plan))
+    'launch-ptx! (lambda (fn gx gy gz bx by bz smem stream args)
+                   (mlog cell (list 'launch (kernel-of cell fn) gx gy gz bx by bz
+                                    smem stream args))
+                   (mf cell 'launch-rc))
+    'launch-ptx-ex! (lambda (fn gx gy gz bx by bz smem stream attrs args)
+                      (mlog cell (list 'launch-ex (kernel-of cell fn) gx gy gz
+                                       bx by bz smem stream attrs args))
+                      (mf cell 'launch-rc))
+    'cu-memcpy-dtod-async (lambda (dst src n stream)
+                            (mlog cell (list 'memcpy dst src n stream))
+                            (mf cell 'memcpy-rc))
+    'cu-event-create (lambda (flags)
+                       (let ((e (+ 8000 (len (logs cell 'event-create)))))
+                         (mlog cell (list 'event-create flags e)) (mok e)))
+    'cu-event-destroy (lambda (e) (nonzero e "event destroy") (mlog cell (list 'event-destroy e)) 0)
+    'cu-event-record (lambda (e stream) (nonzero e "event record") (mlog cell (list 'event-record e stream)) 0)))
+
+;; Stream, event-pool, and collective callbacks.
+(def- mock-streams ((cell any)) -> any (!actors !dyn)
+  (map
+    'streams-ensure (lambda () (mlog cell (list 'streams-ensure)) (mok t))
+    'streams-check-event-opt (lambda (eid what)
+                               (mlog cell (list 'check-event eid what)) (mok t))
+    'streams-ensure-lane (lambda (pg) (mlog cell (list 'lane pg)) (mok 77))
+    'streams-wait-event-on (lambda (stream eid)
+                             (mlog cell (list 'wait-event stream eid)) (mok t))
+    'streams-comm-seq++! (lambda (pg) (mlog cell (list 'comm-seq pg)))
+    'streams-lane-mark! (lambda (pg) (mlog cell (list 'lane-mark pg)))
+    'streams-note-group-op! (lambda (pg) (mlog cell (list 'note-op pg)))
+    'streams-record-done-on-lane (lambda (pg eid)
+                                   (mlog cell (list 'record-done pg eid)) (mok t))
+    'streams-lane-audit (lambda (pg rec) (mlog cell (list 'audit pg rec)) (mok t))
+    'fx-audit-prepare (lambda (pg) (mlog cell (list 'audit-prepare pg)) (mok t))
+    'streams-wait-bounded (lambda (pg what) (mlog cell (list 'wait-bounded pg what)) (mok t))
+    'event-used? (lambda (eid) (not (null (get (mf cell 'events) eid))))
+    'event-handle (lambda (eid) (get (mf cell 'events) eid))
+    'event-bind! (lambda (eid ev) (mf-put cell 'events (put (mf cell 'events) eid ev)))
+    'event-unbind! (lambda (eid)
+                     (let ((old (get (mf cell 'events) eid)))
+                       (mf-put cell 'events (del (mf cell 'events) eid)) old))
+    'event-mark-recorded! (lambda (eid dep) (mlog cell (list 'event-marked eid dep)))
+    'stream-dep (lambda (stream) 42)
+    'nccl-loaded? (lambda () (mf cell 'nccl))
+    'nccl-p2p-resolve! (lambda () (mlog cell (list 'p2p-resolve)))
+    'nccl-p2p-sym? (lambda (n) (not (member-str n (mf cell 'missing-syms))))
+    'nccl-group-start (lambda () (mlog cell (list 'group-start)) 0)
+    'nccl-group-end (lambda () (mlog cell (list 'group-end)) 0)
+    'nccl-send (lambda (ptr n dt peer comm stream)
+                 (mlog cell (list 'send ptr n dt peer comm stream)) (mf cell 'nccl-rc))
+    'nccl-recv (lambda (ptr n dt peer comm stream)
+                 (mlog cell (list 'recv ptr n dt peer comm stream)) (mf cell 'nccl-rc))
+    'nccl-abort-comm! (lambda (pg)
+                        (if (eq (mf cell 'poison-at) 'nccl-abort-comm!) (mf-put cell 'poisoned t) nil)
+                        (mlog cell (list 'abort pg)))
+    'dist-abort-group-consistent! (lambda (pg) (mlog cell (list 'abort-consistent pg)))
+    'nccl-alltoall (lambda (pg seq sh rh)
+                     (mlog cell (list 'alltoall pg seq sh rh)) (mok t))
+    'nccl-alltoall-async (lambda (pg sh rh wait done)
+                           (mlog cell (list 'alltoall-async pg sh rh wait done)) (mok t))
+    'dist-allgather-into (lambda (pg seq send gathered)
+                           (mlog cell (list 'allgather pg seq send gathered)) (mok t))))
+
+;; Allocates n mock handles.
+(def- alloc-many ((cell any) (n any) (acc any)) -> any (!actors)
+  (if (= n 0) (reverse acc)
+      (alloc-many cell (- n 1) (cons (alloc-tensor cell 2 16) acc))))
+
+;; Pops the next configured gathered-count readback.
+(def- mock-counts ((cell any) (ptr any) (n any) (what any)) -> any (!actors)
+  (mlog cell (list 'count-readback ptr n what))
+  (let ((q (mf cell 'count-queue)))
+    (mf-put cell 'count-queue (cdr q)) (mok (car q))))
+
+;; MoE layer callbacks; every EP-N decision still comes from the module.
+(def- mock-moe ((cell any)) -> any (!actors !dyn)
+  (map
+    'moe-alloc (lambda (dt n) (mok (alloc-tensor cell dt n)))
+    'moe-drop! (lambda (h)
+                 (nonzero h "drop")
+                 (mlog cell (list 'drop h))
+                 (mf-put cell 'tensors (del (mf cell 'tensors) h)))
+    'moe-zero (lambda (ptr n)
+                (if (eq (mf cell 'poison-at) 'moe-zero) (mf-put cell 'poisoned t) nil)
+                (mlog cell (list 'zero ptr n)) (mok t))
+    'moe-ep-copy (lambda (dst src n) (mlog cell (list 'ep-copy dst src n)) (mok t))
+    'host-to-slot (lambda (h xs) (mlog cell (list 'host-to-slot h xs)) (mok t))
+    'moe-count-readback (lambda (ptr n what) (mock-counts cell ptr n what))
+    'moe-copy-spans (lambda (spans) (mlog cell (list 'spans spans)) (mok t))
+    'moe-route (lambda (h tok exp topk)
+                 (mlog cell (list 'route h tok exp topk)) (mok (alloc-many cell 7 nil)))
+    'moe-permute (lambda (x route tok topk dim)
+                   (mlog cell (list 'permute x tok topk dim))
+                   (mok (alloc-tensor cell 0 (* (* tok topk) dim))))
+    'moe-grouped (lambda (dt gin rows exp dim hid)
+                   (mlog cell (list 'grouped dt gin rows exp dim hid))
+                   (mok (alloc-tensor cell dt (* rows dim))))
+    'moe-experts (lambda (dt x gate down y offs rows local dim hid)
+                   (mlog cell (list 'experts dt offs rows local dim hid)) (mok t))
+    'moe-combine (lambda (h route weights tok topk dim)
+                   (mlog cell (list 'combine h weights tok topk dim))
+                   (mok (alloc-tensor cell 0 (* tok dim))))
+    'moe-unperm-bwd (lambda (uin tok topk dim)
+                      (mlog cell (list 'unperm-bwd uin tok topk dim))
+                      (mok (list (alloc-tensor cell 0 (* (* tok topk) dim))
+                                 (alloc-tensor cell 0 (* tok topk)))))
+    'moe-router-bwd (lambda (rin tok exp topk aux)
+                      (mlog cell (list 'router-bwd rin tok exp topk aux))
+                      (mok (alloc-tensor cell 0 (* tok exp))))
+    'moe-grouped-bwd (lambda (dt bin rows exp dim hid)
+                       (mlog cell (list 'grouped-bwd dt bin rows exp dim hid))
+                       (let ((wts (hc/tensorslot-numel (get (mf cell 'tensors) (nth 3 bin)))))
+                         (mok (list (alloc-tensor cell dt (* rows dim))
+                                    (alloc-tensor cell dt wts)
+                                    (alloc-tensor cell dt (/ wts 2))))))
+    'moe-layer-forward (lambda (dt ins shape)
+                         (mlog cell (list 'layer-forward dt ins shape))
+                         (mok (alloc-tensor cell dt (* (nth 0 shape) (nth 3 shape)))))
+    'moe-finish (lambda (r)
+                  (if (mf cell 'finish-err)
+                      (cons 'err (hc/make-rterr "ERR_SESSION_POISONED" "session is poisoned"))
+                      r))))
+
+;; Runs one session operation from the mock's callback table, or raises when it has none of that name.
+(def- mock-op ((ops any) (op sym) (args any)) -> any (!actors !dyn)
+  (cond
+    ((eq op 'has-op?) (has ops (car args)))
+    ((has ops op) (apply (get ops op) args))
+    (t (error (cat "mock: unknown operation " (str op))))))
+
+;; Binds every callback of one mock cell behind a single operation function.
+(def- mock-ctx ((cell any)) -> (hc/HbCtx (!actors !dyn)) (!actors !dyn)
+  (let ((ops (merge-maps (merge-maps (mock-state cell) (mock-driver cell))
+                         (merge-maps (mock-streams cell) (mock-moe cell)))))
+    (lambda ((op sym) (args (list any))) -> any (mock-op ops op args))))
+
+;; Dispatches one verb with string arguments.
+(def- run-verb ((cell any) (verb any) (args any)) -> any (!actors !dyn)
+  (hb/hopper-blackwell-try-dispatch (mock-ctx cell) verb args))
+
+;; Checks an error result's exact code and message.
+(def- check-err (name code msg r)
+  (check (cat name " is error") (eq (car r) 'err))
+  (check-eq (cat name " code") code (hc/rterr-code (cdr r)))
+  (check-eq (cat name " message") msg (hc/rterr-msg (cdr r))))
+
+;; ---------------------------------------------------------------------------
+;; Differential helpers: expected values are C ground truth (compiled leaves).
+;; ---------------------------------------------------------------------------
+
+;; TensorSlot literal for plan-level calls (exact ints, no mock needed).
+(def- pslot ((h any) (dt any) (numel any) (nbytes any) (ptr any))
+  (hc/make-tensorslot h dt numel nbytes (list numel) t 0 ptr nil))
+
+;; Compares a plan map against (rc fn gx bx cnt dw empty) ground truth.
+(def- check-plan ((name any) (plan any) (want any)) -> any (!dyn)
+  (check-eq (cat name " rc") (nth 0 want) (get plan 'rc))
+  (if (= (nth 0 want) 0)
+      (progn
+        (check-eq (cat name " fn") (nth 1 want) (get plan 'fn))
+        (check-eq (cat name " gx") (nth 2 want) (get plan 'gx))
+        (check-eq (cat name " bx") (nth 3 want) (get plan 'bx))
+        (check-eq (cat name " cnt") (nth 4 want) (get plan 'cnt))
+        (check-eq (cat name " dw") (nth 5 want) (get plan 'dw))
+        (check-eq (cat name " empty") (nth 6 want) (get plan 'empty)))
+      t))
+
+;; Minimal context for plan calls: only has-op? is consulted (slot spans).
+(def- plan-ctx (op args)
+  (cond ((eq op 'has-op?) nil)
+        (t nil)))
+
+;; Scale8 plan parity, ground truth from the shipped s8_as_plan_op leaves.
+(def- test-s8-plans () -> any (!dyn)
+  (let ((ctx plan-ctx))
+    ;; SCALE8_ADD_INPLACE: vector route, empty, caps, and one-rule refusals.
+    (check-plan "add-f32-n1000"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 1000 4000 4294971392)) (list 1000))
+      (list 0 6 1 256 250 nil nil))
+    (check-plan "add-f32-n0"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 1000 4000 4294971392)) (list 0))
+      (list 0 nil nil nil nil nil t))
+    (check-plan "add-f32-n1"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 1000 4000 4294971392)) (list 1))
+      (list 0 3 1 256 1 nil nil))
+    (check-plan "add-f32-n4"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 1000 4000 4294971392)) (list 4))
+      (list 0 6 1 256 1 nil nil))
+    (check-plan "add-f32-n5"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 1000 4000 4294971392)) (list 5))
+      (list 0 3 1 256 5 nil nil))
+    (check-plan "add-f32-n256"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 1000 4000 4294971392)) (list 256))
+      (list 0 6 1 256 64 nil nil))
+    (check-plan "add-f32-n257"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 1000 4000 4294971392)) (list 257))
+      (list 0 3 2 256 257 nil nil))
+    (check-plan "add-capped-grid"
+      (hc/s8-plan-add ctx (list (pslot 101 0 17000000 68000000 4294967296)
+                                (pslot 102 0 17000000 68000000 8589934592))
+                      (list 16842752))
+      (list 0 6 16448 256 4210688 nil nil))
+    ;; Beyond 65535 blocks the grid pins at the cap.
+    (check-plan "add-pinned-grid"
+      (hc/s8-plan-add ctx (list (pslot 101 0 67108868 268435472 4294967312)
+                                (pslot 102 0 67108868 268435472 8589934592))
+                      (list 67108868))
+      (list 0 6 65535 256 16777217 nil nil))
+    (check-plan "add-neg"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 1000 4000 4294971392)) (list -1))
+      (list -2 nil nil nil nil nil nil))
+    (check-plan "add-negmin"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 1000 4000 4294971392))
+                      (list -9223372036854775808))
+      (list -2 nil nil nil nil nil nil))
+    (check-plan "add-maxpos"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 1000 4000 4294971392))
+                      (list 9223372036854775807))
+      (list -2 nil nil nil nil nil nil))
+    (check-plan "add-bf16-n1000"
+      (hc/s8-plan-add ctx (list (pslot 101 8 1000 2000 4294967296)
+                                (pslot 102 8 1000 2000 4294971392)) (list 1000))
+      (list 0 4 4 256 1000 nil nil))
+    (check-plan "add-misalign"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967298)
+                                (pslot 102 0 1000 4000 4294971396)) (list 1000))
+      (list -2 nil nil nil nil nil nil))
+    (let ((s1 (hc/make-tensorslot 101 0 1000 4000 (list 1000) nil 0 4294967296 nil)))
+      (check-plan "add-host"
+        (hc/s8-plan-add ctx (list s1 (pslot 102 0 1000 4000 4294971392)) (list 10))
+        (list -2 nil nil nil nil nil nil)))
+    (check-plan "add-dtmix"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 8 1000 2000 4294971392)) (list 10))
+      (list -2 nil nil nil nil nil nil))
+    (check-plan "add-dt9map"
+      (hc/s8-plan-add ctx (list (pslot 101 9 100 100 4294967296)
+                                (pslot 102 9 100 100 4294971392)) (list 10))
+      (list -2 nil nil nil nil nil nil))
+    (check-plan "add-smallnumel"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 1000 4000 4294971392)) (list 2000))
+      (list -2 nil nil nil nil nil nil))
+    ;; Overlap refusals: same handle and true range overlap are both -3.
+    (check-plan "add-samesid"
+      (hc/s8-plan-add ctx (list (pslot 77 0 1000 4000 4294967296)
+                                (pslot 77 0 1000 4000 4294971392)) (list 10))
+      (list -3 nil nil nil nil nil nil))
+    (check-plan "add-overlap-range"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 1000 4000 4294969344)) (list 10))
+      (list -3 nil nil nil nil nil nil))
+    ;; Adjacent spans (end == start) are not overlap.
+    (check-plan "add-adjacent"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 1000 4000 4294971296)) (list 10))
+      (list 0 3 1 256 10 nil nil))
+    ;; dev-ptr is an exact int, so the genuine unsigned bit-63 address
+    ;; (2^63) is representable and must plan like any aligned pointer.
+    (check-plan "add-bit63ptr"
+      (hc/s8-plan-add ctx (list (pslot 101 0 1000 4000 9223372036854775808)
+                                (pslot 102 0 1000 4000 4294971392)) (list 10))
+      (list 0 3 1 256 10 nil nil))
+    (check-plan "add-negnumel"
+      (hc/s8-plan-add ctx (list (pslot 101 0 -5 4000 4294967296)
+                                (pslot 102 0 1000 4000 4294971392)) (list 10))
+      (list -2 nil nil nil nil nil nil))
+    ;; RING_ATTN_MERGE: f32 inner, bf16 paths, vector route, refusals.
+    (check-plan "merge-100x50"
+      (hc/s8-plan-merge ctx (list (pslot 101 0 10000 40000 4294967296)
+                                  (pslot 102 0 1000 4000 8589934592)
+                                  (pslot 103 8 10000 20000 12884901888)
+                                  (pslot 104 0 1000 4000 17179869184))
+                        (list 100 50))
+      (list 0 1 100 64 nil nil nil))
+    (check-plan "merge-d32"
+      (hc/s8-plan-merge ctx (list (pslot 101 0 10000 40000 4294967296)
+                                  (pslot 102 0 1000 4000 8589934592)
+                                  (pslot 103 8 10000 20000 12884901888)
+                                  (pslot 104 0 1000 4000 17179869184))
+                        (list 10 32))
+      (list 0 7 3 128 nil nil nil))
+    (check-plan "merge-d33"
+      (hc/s8-plan-merge ctx (list (pslot 101 0 10000 40000 4294967296)
+                                  (pslot 102 0 1000 4000 8589934592)
+                                  (pslot 103 8 10000 20000 12884901888)
+                                  (pslot 104 0 1000 4000 17179869184))
+                        (list 10 33))
+      (list 0 1 10 64 nil nil nil))
+    (check-plan "merge-d65"
+      (hc/s8-plan-merge ctx (list (pslot 101 0 10000 40000 4294967296)
+                                  (pslot 102 0 1000 4000 8589934592)
+                                  (pslot 103 8 10000 20000 12884901888)
+                                  (pslot 104 0 1000 4000 17179869184))
+                        (list 10 65))
+      (list 0 1 10 128 nil nil nil))
+    (check-plan "merge-rows0"
+      (hc/s8-plan-merge ctx (list (pslot 101 0 10000 40000 4294967296)
+                                  (pslot 102 0 1000 4000 8589934592)
+                                  (pslot 103 8 10000 20000 12884901888)
+                                  (pslot 104 0 1000 4000 17179869184))
+                        (list 0 50))
+      (list -4 nil nil nil nil nil nil))
+    (check-plan "merge-d0"
+      (hc/s8-plan-merge ctx (list (pslot 101 0 10000 40000 4294967296)
+                                  (pslot 102 0 1000 4000 8589934592)
+                                  (pslot 103 8 10000 20000 12884901888)
+                                  (pslot 104 0 1000 4000 17179869184))
+                        (list 10 0))
+      (list -4 nil nil nil nil nil nil))
+    (check-plan "merge-overflow"
+      (hc/s8-plan-merge ctx (list (pslot 101 0 10000 40000 4294967296)
+                                  (pslot 102 0 1000 4000 8589934592)
+                                  (pslot 103 8 10000 20000 12884901888)
+                                  (pslot 104 0 1000 4000 17179869184))
+                        (list 4000000000 4000000000))
+      (list -2 nil nil nil nil nil nil))
+    (check-plan "merge-v4-3x4"
+      (hc/s8-plan-merge ctx (list (pslot 101 0 10000 40000 4294967312)
+                                  (pslot 102 0 1000 4000 8589934592)
+                                  (pslot 103 8 10000 40000 12884901896)
+                                  (pslot 104 0 1000 4000 17179869184))
+                        (list 3 4))
+      (list 0 7 1 128 nil nil nil))
+    (check-plan "merge-v4-d5"
+      (hc/s8-plan-merge ctx (list (pslot 101 0 10000 40000 4294967312)
+                                  (pslot 102 0 1000 4000 8589934592)
+                                  (pslot 103 8 10000 40000 12884901896)
+                                  (pslot 104 0 1000 4000 17179869184))
+                        (list 3 5))
+      (list 0 1 3 32 nil nil nil))
+    ;; RING_ATTN_LSE_TO_NORM: bf16 token is validated, then sent as zero.
+    (check-plan "lse-100"
+      (hc/s8-plan-lse ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 2000 8000 4294971392)) (list 100 0))
+      (list 0 2 1 256 nil nil nil))
+    (check-plan "lse-bf16tok1"
+      (hc/s8-plan-lse ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 2000 8000 4294971392)) (list 100 1))
+      (list 0 2 1 256 nil nil nil))
+    (check-plan "lse-bf16tok2"
+      (hc/s8-plan-lse ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 2000 8000 4294971392)) (list 100 2))
+      (list -4 nil nil nil nil nil nil))
+    (check-plan "lse-rows0"
+      (hc/s8-plan-lse ctx (list (pslot 101 0 1000 4000 4294967296)
+                                (pslot 102 0 2000 8000 4294971392)) (list 0 0))
+      (list -4 nil nil nil nil nil nil))
+    (check-plan "lse-misalign1"
+      (hc/s8-plan-lse ctx (list (pslot 101 0 1000 4000 4294967297)
+                                (pslot 102 0 2000 8000 4294971392)) (list 100 0))
+      (list -2 nil nil nil nil nil nil))
+    (check-plan "lse-small"
+      (hc/s8-plan-lse ctx (list (pslot 101 0 50 200 4294967296)
+                                (pslot 102 0 2000 8000 4294971392)) (list 100 0))
+      (list -2 nil nil nil nil nil nil))
+    ;; RING_ATTN_SLICE_SEQ: one-rule refusals and word-level geometry.
+    (check-plan "slice-ok"
+      (hc/s8-plan-slice ctx (list (pslot 101 0 100000 400000 4294967296)
+                                  (pslot 102 0 100000 400000 8589934592))
+                        (list 2 100 50 10 5 20 32))
+      (list 0 5 5 256 nil 32 nil))
+    (check-plan "slice-cntgt"
+      (hc/s8-plan-slice ctx (list (pslot 101 0 100000 400000 4294967296)
+                                  (pslot 102 0 100000 400000 8589934592))
+                        (list 2 100 50 10 5 101 32))
+      (list -4 nil nil nil nil nil nil))
+    (check-plan "slice-soffbad"
+      (hc/s8-plan-slice ctx (list (pslot 101 0 100000 400000 4294967296)
+                                  (pslot 102 0 100000 400000 8589934592))
+                        (list 2 100 50 90 5 20 32))
+      (list -4 nil nil nil nil nil nil))
+    (check-plan "slice-dtypemix"
+      (hc/s8-plan-slice ctx (list (pslot 101 0 100000 400000 4294967296)
+                                  (pslot 102 8 100000 200000 8589934592))
+                        (list 2 100 50 10 5 20 32))
+      (list -2 nil nil nil nil nil nil))
+    (check-plan "slice-dt8odd"
+      (hc/s8-plan-slice ctx (list (pslot 101 8 1000000 2000000 4294967296)
+                                  (pslot 102 8 1000000 2000000 8589934592))
+                        (list 2 100 50 10 5 20 33))
+      (list -2 nil nil nil nil nil nil))
+    (check-plan "slice-dtype1"
+      (hc/s8-plan-slice ctx (list (pslot 101 1 1000000 1000000 4294967296)
+                                  (pslot 102 1 1000000 1000000 8589934592))
+                        (list 2 100 50 10 5 20 64))
+      (list 0 5 20 256 nil 128 nil))))
+
+;; Wire token parsing parity against the shipped w8d_s8_parse_dispatch
+;; leaves. C arity is header + args; Alien arity is args alone.
+(def- test-parse () -> any (!actors !dyn)
+  (check-eq "u64 empty is refused" nil (hc/arg-u64 ""))
+  (check-eq "u64 zero" 0 (hc/arg-u64 "0"))
+  (check-eq "u64 max" 18446744073709551615 (hc/arg-u64 "18446744073709551615"))
+  (check-eq "u64 overflow is refused" nil (hc/arg-u64 "18446744073709551616"))
+  (check-eq "u64 neg is refused" nil (hc/arg-u64 "-1"))
+  (check-eq "u64 plus is refused" nil (hc/arg-u64 "+1"))
+  (check-eq "u64 leadzero" 10 (hc/arg-u64 "0010"))
+  (check-eq "i64 neg" -5 (hc/arg-i64 "-5"))
+  (check-eq "i64 negmin" -9223372036854775808 (hc/arg-i64 "-9223372036854775808"))
+  (check-eq "i64 negovf is refused" nil (hc/arg-i64 "-9223372036854775809"))
+  (check-eq "i64 maxpos" 9223372036854775807 (hc/arg-i64 "9223372036854775807"))
+  (check-eq "i64 posovf is refused" nil (hc/arg-i64 "9223372036854775808"))
+  (check-eq "i64 plus is refused" nil (hc/arg-i64 "+5"))
+  (check-eq "i32 max" 2147483647 (hc/arg-i32 "2147483647"))
+  (check-eq "i32 ovf is refused" nil (hc/arg-i32 "2147483648"))
+  (check-eq "i32 negmin" -2147483648 (hc/arg-i32 "-2147483648"))
+  (check-eq "i32 negovf is refused" nil (hc/arg-i32 "-2147483649"))
+  (check-eq "env zero" 1 (hc/env-code "0"))
+  (check-eq "env one" 2 (hc/env-code "1"))
+  (check-eq "env junk" 0 (hc/env-code "x"))
+  (let ((cell (new-cell)))
+    (check-err "prepare extra" "ERR_PARSE"
+               "SCALE8_PREPARE: invalid argument count or format"
+               (run-verb cell "SCALE8_PREPARE" (list "x")))
+    (check-eq "prepare ok" (cons 'ok "")
+              (run-verb cell "SCALE8_PREPARE" nil))
+    (check-err "merge short" "ERR_PARSE"
+               "RING_ATTN_MERGE: invalid argument count or format"
+               (run-verb cell "RING_ATTN_MERGE"
+                         (list "101" "102" "103" "104" "100")))
+    (check-err "merge plus" "ERR_PARSE"
+               "RING_ATTN_MERGE: invalid argument count or format"
+               (run-verb cell "RING_ATTN_MERGE"
+                         (list "101" "102" "103" "104" "+1" "50")))
+    (check-err "merge negh" "ERR_PARSE"
+               "RING_ATTN_MERGE: invalid argument count or format"
+               (run-verb cell "RING_ATTN_MERGE"
+                         (list "-1" "102" "103" "104" "10" "50")))))
+
+;; Float token parity against C strtof, including the leading-whitespace fix.
+(def- test-float () -> any (!dyn)
+  (check-eq "aux plain" 5.0 (hc/parse-aux-grad "5"))
+  (check-eq "aux negzero" -0.0 (hc/parse-aux-grad "-0.0"))
+  (check-eq "aux hex" 8.0 (hc/parse-aux-grad "0x1p3"))
+  (check-eq "aux dot5" 0.5 (hc/parse-aux-grad ".5"))
+  (check-eq "aux 1dot" 1.0 (hc/parse-aux-grad "1."))
+  ;; Leading C whitespace is skipped by strtof; the port must match.
+  (check-eq "aux space" 5.0 (hc/parse-aux-grad " 5"))
+  (check-eq "aux space2" 0.25 (hc/parse-aux-grad " 0.25"))
+  (check-eq "aux tab" 5.0 (hc/parse-aux-grad (cat (bytes-byte 9) "5")))
+  (check-eq "aux nl" 7.0 (hc/parse-aux-grad (cat (bytes-byte 10) "7")))
+  (check-eq "aux vt" 8.0 (hc/parse-aux-grad (cat (bytes-byte 11) "8")))
+  (check-eq "aux ff" 9.0 (hc/parse-aux-grad (cat (bytes-byte 12) "9")))
+  (check-eq "aux cr" 1.0 (hc/parse-aux-grad (cat (bytes-byte 13) "1")))
+  (check-eq "aux space sign" 5.0 (hc/parse-aux-grad " +5"))
+  (check-eq "aux space neg" -3.25 (hc/parse-aux-grad "  -3.25"))
+  ;; Non-whitespace leading bytes refuse: BS(8), SO(14), FS(28), GS(29),
+  ;; RS(30), US(31), NEL(0x85) and NBSP(0xA0) are not C whitespace, so
+  ;; strtof converts nothing (end == start).
+  (check-eq "aux bs" nil (hc/parse-aux-grad (cat (bytes-byte 8) "5")))
+  (check-eq "aux so" nil (hc/parse-aux-grad (cat (bytes-byte 14) "5")))
+  (check-eq "aux fs" nil (hc/parse-aux-grad (cat (bytes-byte 28) "5")))
+  (check-eq "aux gs" nil (hc/parse-aux-grad (cat (bytes-byte 29) "5")))
+  (check-eq "aux rs" nil (hc/parse-aux-grad (cat (bytes-byte 30) "5")))
+  (check-eq "aux us" nil (hc/parse-aux-grad (cat (bytes-byte 31) "5")))
+  (check-eq "aux nel" nil (hc/parse-aux-grad (cat (bytes-byte 133) "5")))
+  (check-eq "aux nbsp" nil (hc/parse-aux-grad (cat (bytes-byte 160) "5")))
+  ;; Whitespace after the sign converts nothing: strtof backs up to the sign.
+  (check-eq "aux plus space" nil (hc/parse-aux-grad "+ 5"))
+  (check-eq "aux minus space" nil (hc/parse-aux-grad "- 5"))
+  ;; Whitespace-only tokens convert nothing.
+  (check-eq "aux spaces" nil (hc/parse-aux-grad "   "))
+  (check-eq "aux ws only" nil (hc/parse-aux-grad (cat (bytes-byte 9) (bytes-byte 10))))
+  ;; Whitespace before inf/nan parses the name in C, then !isfinite refuses;
+  ;; the port refuses the token outright, so both give nil (identical).
+  (check-eq "aux space inf" nil (hc/parse-aux-grad " inf"))
+  (check-eq "aux vt nan" nil (hc/parse-aux-grad (cat (bytes-byte 11) "nan")))
+  ;; Whitespace before a hex float is accepted by both. VT and FF are the
+  ;; wire-reachable whitespace: the wire splits on space/tab only, so a
+  ;; token can carry VT/FF (skipped by strtof) but never a tab.
+  (check-eq "aux vt hex" 8.0 (hc/parse-aux-grad (cat (bytes-byte 11) "0x1p3")))
+  (check-eq "aux vt hex-ap0" 10.0
+            (hc/parse-aux-grad (cat (bytes-byte 11) "0xap0")))
+  (check-eq "aux ff hex" 3.0 (hc/parse-aux-grad (cat (bytes-byte 12) "0x1.8p+1")))
+  ;; Trailing junk and non-finite values refuse on both sides.
+  (check-eq "aux trail" nil (hc/parse-aux-grad "5 "))
+  (check-eq "aux inf" nil (hc/parse-aux-grad "inf"))
+  (check-eq "aux neginf" nil (hc/parse-aux-grad "-inf"))
+  (check-eq "aux nan" nil (hc/parse-aux-grad "nan"))
+  (check-eq "aux huge" nil (hc/parse-aux-grad "1e999"))
+  (check-eq "aux empty" nil (hc/parse-aux-grad ""))
+  (check-eq "aux junk" nil (hc/parse-aux-grad "xyz"))
+  (check-eq "aux token-ok" t (hf/float-token-ok "1e5"))
+  (check-eq "aux token-nan" nil (hf/float-token-ok "nan")))
+
+;; Ring exchange errors and success paths, per the shipped s8 op5 planner.
+(def- test-ring-boundary () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (add-group cell 5 1 4)
+    (add-tensor cell 41 0 100 4294967296)
+    (add-tensor cell 42 0 100 8589934592)
+    ;; One valid pair: commit lat skipped, grouped send/recv recorded.
+    (check-eq "ring one pair ok" (cons 'ok "")
+              (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                        (list "5" "0" "1" "2" "-1" "1" "41" "42")))
+    (check "ring sent once" (= (len (logs cell 'send)) 1))
+    (check "ring recved once" (= (len (logs cell 'recv)) 1))
+    ;; A bf16 pair goes out with the NCCL bf16 datatype, proving the map.
+    (add-tensor cell 43 8 50 12884901888)
+    (add-tensor cell 44 8 50 17179869184)
+    (add-tensor cell 45 0 100 21474836480)
+    (add-tensor cell 46 0 100 25769803776)
+    (add-tensor cell 47 0 100 30064771072)
+    (add-tensor cell 48 0 100 34359738368)
+    (add-tensor cell 49 0 100 38654705664)
+    (add-tensor cell 50 0 100 42949672960)
+    (check-eq "ring bf16 ok" (cons 'ok "")
+              (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                        (list "5" "0" "1" "2" "-1" "1" "43" "44")))
+    (check-eq "ring bf16 ndt" 9 (nth 3 (last-log cell 'send)))
+    ;; Zero pairs and five pairs are count refusals.
+    (check-err "ring zero" "ERR_PARSE"
+               "NCCL_RING_EXCHANGE_ASYNC: invalid argument count or format"
+               (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                         (list "5" "0" "1" "2" "-1" "0" "41" "42")))
+    ;; Five pairs with all ten handles present: only the 1..4 count rule fires.
+    (check-err "ring five" "ERR_PARSE"
+               "NCCL_RING_EXCHANGE_ASYNC: invalid argument count or format"
+               (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                         (list "5" "0" "1" "2" "-1" "5"
+                               "41" "42" "43" "44" "45" "46" "47" "48" "49" "50")))
+    ;; Recv peer outside the group is an invalid-argument refusal.
+    (check-err "ring peer" "ERR_INVALID_ARG"
+               "NCCL_RING_EXCHANGE_ASYNC invalid peer, dtype, aliasing, or overflow"
+               (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                         (list "5" "0" "4" "2" "-1" "1" "41" "42")))
+    ;; Stale handle.
+    (check-err "ring stale" "ERR_STALE_HANDLE" "stale handle in NCCL_RING_EXCHANGE_ASYNC"
+               (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                         (list "5" "0" "1" "2" "-1" "1" "41" "99")))))
+
+;; Installs MoE inputs for tokens=4, experts=4, topk=2, dim=8, hidden=4.
+(def- moe-tensors ((cell any) (weights any)) -> any (!actors)
+  (add-tensor cell 21 0 32 1048576)
+  (add-tensor cell 22 0 16 2097152)
+  (add-tensor cell 23 0 weights 3145728)
+  (add-tensor cell 24 0 (/ weights 2) 4194304)
+  (add-tensor cell 25 0 32 5242880))
+
+;; Builds one gathered count row with its five-field header.
+(def- map-list-t ((f any) (xs any)) -> any (!dyn)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list-t f (cdr xs)))))
+
+(def- range-to-t (n i acc) (if (>= i n) (reverse acc) (range-to-t n (+ i 1) (cons i acc))))
+
+(def- count-row ((counts any)) -> any (!dyn !actors)
+  (append (list 4 8 4 2 0) counts
+          (map-list-t (lambda (i) 0) (range-to-t (- 128 (len counts)) 0 nil))))
+
+;; Queues one two-rank count readback.
+(def- queue-counts ((cell any) (a any) (b any)) -> any (!dyn !actors)
+  (mf-put cell 'count-queue
+          (append (mf cell 'count-queue)
+                  (list (append (count-row a) (count-row b))))))
+
+;; Splits a handle payload on single spaces.
+(def- split-space (s) (split-go s 0 0 nil))
+
+(def- split-go (s lo i acc)
+  (cond ((>= i (len s)) (reverse (cons (sub s lo i) acc)))
+        ((= (byte s i) 32) (split-go s (+ i 1) (+ i 1) (cons (sub s lo i) acc)))
+        (t (split-go s lo (+ i 1) acc))))
+
+;; Tells whether a payload holds n distinct nonzero handles.
+(def- payload-handles (r n)
+  (and (eq (car r) 'ok) (> (len (cdr r)) 0)
+       (= (len (split-space (cdr r))) n)
+       (not (member-str "0" (split-space (cdr r))))))
+
+;; MoE boundary parity: one-rule refusals, aux_grad, counts, overlap counts.
+(def- test-moe-boundary () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (moe-tensors cell 128) (add-group cell 2 0 2)
+    ;; Stale input handle.
+    (check-err "moe stale" "ERR_STALE_HANDLE" "stale MoE tensor handle"
+               (run-verb cell "MOE_EP_N_FORWARD"
+                         (list "2" "0" "99" "22" "23" "24" "4" "4" "2" "8" "4")))
+    ;; Shape with experts not divisible by world (exp 5, world 2). The
+    ;; logits slot on its own handle is sized tok*exp (20) so only the
+    ;; exp%world rule fires. Handle 22 stays at 16 for the next row.
+    (add-tensor cell 26 0 20 10485760)
+    (check-err "moe shape" "ERR_INVALID_ARG"
+               "invalid MoE EP-N shape, dtype, or slot size"
+               (run-verb cell "MOE_EP_N_FORWARD"
+                         (list "2" "0" "21" "26" "23" "24" "4" "5" "2" "8" "4")))
+    ;; Top-k larger than experts refuses in validation. Logits on handle
+    ;; 22 are sized 16, so only the topk > exp rule fires.
+    (check-err "moe topk" "ERR_INVALID_ARG"
+               "invalid MoE EP-N shape, dtype, or slot size"
+               (run-verb cell "MOE_EP_N_FORWARD"
+                         (list "2" "0" "21" "22" "23" "24" "4" "4" "5" "8" "4")))
+    ;; Top-k above the engine bound (9 > 8) with experts 16 refuses alone.
+    (add-tensor cell 31 0 64 6291456)
+    (add-tensor cell 32 0 512 7340032)
+    (add-tensor cell 33 0 256 8388608)
+    (check-err "moe topk bound" "ERR_INVALID_ARG"
+               "invalid MoE EP-N shape, dtype, or slot size"
+               (run-verb cell "MOE_EP_N_FORWARD"
+                         (list "2" "0" "21" "31" "32" "33" "4" "16" "9" "8" "4")))
+    ;; A non-finite aux_grad is refused by the direct float parse.
+    (check-err "moe aux" "ERR_PARSE" "MOE_EP_N_FWD_BWD: invalid aux_grad"
+               (run-verb cell "MOE_EP_N_FWD_BWD"
+                         (list "2" "0" "21" "22" "23" "24" "25"
+                               "4" "4" "2" "8" "4" "inf" "0"))))
+  (let ((cell (new-cell)))
+    (moe-tensors cell 128) (add-group cell 2 0 2)
+    (queue-counts cell (list 2 2 2 2) (list 2 2 2 2))
+    ;; Two-rank forward commits with the same seqs as the C pipeline.
+    (let ((r (run-verb cell "MOE_EP_N_FORWARD"
+                       (list "2" "10" "21" "22" "23" "24" "4" "4" "2" "8" "4"))))
+      (check "ep forward payload" (payload-handles r 1))
+      (check-eq "allgather seq" 10 (nth 2 (last-log cell 'allgather)))
+      (check-eq "alltoall seqs" (list 11 12)
+                (map-list-t (lambda (x) (nth 2 x)) (logs cell 'alltoall)))))
+  (let ((cell (new-cell)))
+    (moe-tensors cell 128) (add-group cell 2 0 2)
+    (queue-counts cell (list 1 1 1 1) (list 1 1 1 1))
+    (queue-counts cell (list 1 1 1 1) (list 1 1 1 1))
+    ;; Overlap with tokens 4 splits into two chunks of two.
+    (let ((r (run-verb cell "MOE_EP_N_FWD_BWD"
+                       (list "2" "30" "21" "22" "23" "24" "25"
+                             "4" "4" "2" "8" "4" "0.5" "1"))))
+      (check "overlap payload" (payload-handles r 5))
+      (check-eq "async exchanges" 8 (len (logs cell 'alltoall-async)))
+      ;; The C schedule waits on evs[0] (chunk 0) / evs[2] (chunk 1) and
+      ;; signals evs[1], evs[3], evs[4], evs[5]; pin every (wait, done) pair
+      ;; so swapping wait and done fails.
+      (check-eq "async wait/done"
+        (list (list 1 2) (list 3 4) (list 1 5) (list 3 6)
+              (list 1 2) (list 3 4) (list 1 5) (list 3 6))
+        (map-list-t (lambda (x) (list (nth 4 x) (nth 5 x)))
+                    (logs cell 'alltoall-async)))
+      (check-eq "six events" 6 (len (logs cell 'event-create)))
+      (check-eq "events freed" 6 (len (logs cell 'event-destroy)))))
+  ;; A whitespace-prefixed aux_grad dispatches: the exact 0.5 must reach the
+  ;; router (C strtof skips the VT, then parses 0.5).
+  (let ((cell (new-cell)))
+    (moe-tensors cell 128) (add-group cell 2 0 2)
+    (queue-counts cell (list 1 1 1 1) (list 1 1 1 1))
+    (queue-counts cell (list 1 1 1 1) (list 1 1 1 1))
+    (let ((r (run-verb cell "MOE_EP_N_FWD_BWD"
+                       (list "2" "30" "21" "22" "23" "24" "25"
+                             "4" "4" "2" "8" "4"
+                             (cat (bytes-byte 11) "0.5") "1"))))
+      (check "vt aux payload" (payload-handles r 5))
+      (check-eq "vt aux reaches router" 0.5
+                (nth 5 (last-log cell 'router-bwd))))))
+
+;; ---------------------------------------------------------------------------
+;; HSOC residual-RMSNorm parity against hsoc_fs_plan_rms.
+;; ---------------------------------------------------------------------------
+
+;; Actor-free mock for RMS eligibility checks (decline before launch).
+(def- hsoc-mock () -> any
+  (lambda ((op sym) (args (list any))) -> any
+    (cond
+      ((eq op 'snapshot)
+       (c/make-hsnap t nil nil nil nil t t 0 7 (map) 1 t t t t t t))
+      ((eq op 'device-attr) (cons 0 (cond ((= (nth 1 args) 75) 9) (t 0))))
+      ((eq op 'module-load) (cons 0 5000))
+      ((eq op 'module-get-fn) (cons 0 6000))
+      ((eq op 'ptx-source) "ptx")
+      ((eq op 'module-unload) 0)
+      ((eq op 'defer-handle) 0)
+      ((eq op 'dlopen) 1)
+      ((eq op 'dlclose) 0)
+      ((eq op 'dlsym) 1)
+      ((eq op 'func-set-attr) 0)
+      ((eq op 'launch) 0)
+      (t (error (cat "hsoc mock: unknown operation " (str op)))))))
+
+;; RMS eligibility: each negative row breaks exactly one rule (the leaf
+;; requires 2048 <= D <= 8192 with D a multiple of 8, and a finite
+;; non-negative eps; the accepted boundary launches on the general path).
+(def- test-hsoc-rms () -> any (!dyn)
+  (let* ((ctx (hsoc-mock))
+         (ws0 (c/sm90-with-rms (c/sm90-new) (c/rms-new)))
+         (px 4294967296) (pr 8589934592) (pw 12884901888)
+         (pxs 17179869184) (py 21474836480)
+         ;; The eligibility arm declines before any load for bad shapes.
+         (r-m0 (w/rt-hopper-soc-res-rmsnorm-bf16 ctx ws0 px pr pw pxs py 0
+                                                 8192 0.00001 nil 0))
+         ;; Below the D minimum (2040 < 2048), still a multiple of 8.
+         (r-d2040 (w/rt-hopper-soc-res-rmsnorm-bf16 ctx ws0 px pr pw pxs py 32
+                                                     2040 0.00001 nil 0))
+         ;; In range but not a multiple of 8 (2052 = 2048 + 4).
+         (r-d2052 (w/rt-hopper-soc-res-rmsnorm-bf16 ctx ws0 px pr pw pxs py 32
+                                                     2052 0.00001 nil 0))
+         ;; Above the D maximum (8200 > 8192), still a multiple of 8.
+         (r-d8200 (w/rt-hopper-soc-res-rmsnorm-bf16 ctx ws0 px pr pw pxs py 32
+                                                     8200 0.00001 nil 0))
+         ;; A negative eps breaks only the finite-and-nonneg rule.
+         (r-eps (w/rt-hopper-soc-res-rmsnorm-bf16 ctx ws0 px pr pw pxs py 32
+                                                   8192 -1.0 nil 0))
+         ;; Non-finite eps breaks only the finiteness rule with 0 launches.
+         (r-eps-inf (w/rt-hopper-soc-res-rmsnorm-bf16 ctx ws0 px pr pw pxs py 32
+                                                       8192 (f64 "inf") nil 0))
+         (r-eps-nan (w/rt-hopper-soc-res-rmsnorm-bf16 ctx ws0 px pr pw pxs py 32
+                                                       8192 (f64 "nan") nil 0))
+         ;; Boundary accepted: D=2048, M=32 reaches the launch (rc 1).
+         (r-ok (w/rt-hopper-soc-res-rmsnorm-bf16 ctx ws0 px pr pw pxs py 32
+                                                  2048 0.00001 nil 0))
+         (r-null (w/rt-hopper-soc-res-rmsnorm-bf16 ctx ws0 0 pr pw pxs py 32
+                                                   8192 0.00001 nil 0))
+         (r-mis (w/rt-hopper-soc-res-rmsnorm-bf16 ctx ws0 4294967297 pr pw pxs py
+                                                  32 8192 0.00001 nil 0))
+         (r-mis4 (w/rt-hopper-soc-res-rmsnorm-bf16 ctx ws0 4294967304 pr pw pxs py
+                                                   32 8192 0.00001 nil 0))
+         (r-pxsmis (w/rt-hopper-soc-res-rmsnorm-bf16 ctx ws0 px pr pw
+                                                     17179869185 py 32
+                                                     8192 0.00001 nil 0)))
+    (check-eq "rms m0 declines" 0 (w/rmsresult-rc (car r-m0)))
+    (check-eq "rms d2040 declines" 0 (w/rmsresult-rc (car r-d2040)))
+    (check-eq "rms d2052 declines" 0 (w/rmsresult-rc (car r-d2052)))
+    (check-eq "rms d8200 declines" 0 (w/rmsresult-rc (car r-d8200)))
+    (check-eq "rms eps declines" 0 (w/rmsresult-rc (car r-eps)))
+    (check-eq "rms eps-inf declines" 0 (w/rmsresult-rc (car r-eps-inf)))
+    (check-eq "rms eps-nan declines" 0 (w/rmsresult-rc (car r-eps-nan)))
+    (check-eq "rms d2048 accepts" 1 (w/rmsresult-rc (car r-ok)))
+    (check-eq "rms null declines" 0 (w/rmsresult-rc (car r-null)))
+    (check-eq "rms misalign declines" 0 (w/rmsresult-rc (car r-mis)))
+    (check-eq "rms misalign8 declines" 0 (w/rmsresult-rc (car r-mis4)))
+    (check-eq "rms pxs-misalign declines" 0 (w/rmsresult-rc (car r-pxsmis)))))
+
+;; Runs every differential oracle parity suite and reports one clear result.
+(def xa-cli-main () -> i64 (!actors !dyn !io)
+  (test-s8-plans)
+  (test-parse)
+  (test-float)
+  (test-ring-boundary)
+  (test-moe-boundary)
+  (test-hsoc-rms)
+  (print "PASS hopper_oracle_test (s8 plan, parse, float, ring, moe, hsoc rms)")
+  0)
