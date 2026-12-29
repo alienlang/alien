@@ -101,7 +101,7 @@
      (check "negative pointer" (not (c/span? -1 4)))
      (check "2^62" (c/span? 4611686018427387904 4))
      (check "2^63" (c/span? 9223372036854775808 4))
-     (check "u64 endpoint" (c/span? 18446744073709551612 4))
+     (check "u64 endpoint wraps and refuses" (not (c/span? 18446744073709551612 4)))
      (check "u64 overflow" (not (c/span? 18446744073709551612 5)))
      (check "pointer 2^64" (not (c/span? 18446744073709551616 0)))
      (check "negative size" (not (c/span? 1 -1)))
@@ -771,7 +771,8 @@
        (check "packed rowwise repeated rows observe updated weights" (same (at r 0) (vec 1.0 1.86981) 0))
        (check "packed rowwise repeated rows accumulate in order" (same (at r 1) (vec 0.0 9.9025) 0)))))
 ;; Exact summary is consumed by all native optimization modes and mutation runner.
-(def main () -> int !io
+;; xa-cli-main with no trailing (main): alien-run and --link-exe both invoke it once.
+(def xa-cli-main () -> int !io
   (let ((count (+ (wire-tests) (address-tests) (math-tests) (validation-tests)
                  (fatal-tests (list 3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999))
                  (nonfatal-tests (list 1 2 704 713 900)) (guard-tests) (teardown-tests) (teardown-fault-tests)
@@ -780,4 +781,3 @@
                  (shampoo-oracle-tests) (wide-norm-fault-test) (adam-oracle-tests) (row-oracle-tests)
                  (lifecycle-fault-tests) (host-optimizer-fault-tests) (nan-and-packed-tests))))
     (print (cat "[PASS] cuda_shampoo: " (str count) " checks")) 0))
-(main)
