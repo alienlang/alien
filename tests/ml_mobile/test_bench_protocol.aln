@@ -21,6 +21,7 @@
 (import bench_protocol.adversarial :as adv)
 (import bench_protocol.drivers :as drivers)
 (import bench_protocol.tools_adv :as tadv)
+(import bench_protocol.v13_charts_adv :as v13)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -53,6 +54,7 @@
                             "tests/ml_mobile/bench_protocol/adversarial.aln"
                             "tests/ml_mobile/bench_protocol/numeric_probe.aln"
                             "tests/ml_mobile/bench_protocol/tools_adv.aln"
+                            "tests/ml_mobile/bench_protocol/v13_charts_adv.aln"
                             "tests/ml_mobile/bench_fx/mlm_bench_fx_base.aln"
                             "tests/ml_mobile/bench_fx/mlm_bench_fx_cohorts.aln"
                             "tests/ml_mobile/bench_fx/mlm_bench_fx_pairing.aln"
@@ -117,7 +119,7 @@
 
 ;; One existing fixture group per worker, in the baseline reporting order.
 (def- worker-ids () -> (list str)
-  (list "disk" "history" "pairing" "quality" "cohorts" "screens" "adversarial" "tools"))
+  (list "disk" "history" "pairing" "quality" "cohorts" "screens" "adversarial" "tools" "v13charts"))
 
 ;; The parent predicts history skips using the same preflight as the history suite.
 (def- worker-markers ((id str)) -> (list str) (!fs-ro !exec)
@@ -133,6 +135,7 @@
     ((equal id "screens") "[PASS] bench_protocol paging, memory,")
     ((equal id "adversarial") "[PASS] bench_protocol adversarial chart boundaries:")
     ((equal id "tools") "[PASS] bench_protocol tools adversarial:")
+    ((equal id "v13charts") "[PASS] bench_protocol v13 charts:")
     (t (error "unknown bench_protocol worker")))))
 
 ;; Freeze all expectations before any worker executes.
@@ -204,6 +207,7 @@
            ((equal id "tools")
             (tadv/check-tools-adv scratch (input-of "size-report") (input-of "driver")
                                   (input-of "bench-os") (input-of "bench-mem") (input-of "unicode-gen")))
+           ((equal id "v13charts") (v13/check-v13-charts gen-bin scratch))
            (t (error "unknown bench_protocol worker")))))
     (print (cat "job tally " id " " (str fails) " checks " (str (len markers))
                 " skips " (str (planned-skips markers))))

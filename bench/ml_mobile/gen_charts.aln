@@ -383,14 +383,26 @@
                  "ckey" (bj/JStr (bc/cohortstate-ckey c)))))
       (cohorts-summary-jobj cohorts (cdr ord) (put acc id (bj/JObj m))))))
 
+;; Name the first field in `ks` that is present without being an object, or "" when every
+;; present field is one. A malformed fixture document can't pass as an empty document.
+(def- malformed-object-field ((spec bj/JObjMap) (ks (list str))) -> str
+  (cond
+    ((null ks) "")
+    ((and (not (bj/obj-null? spec (car ks)))
+          (match (bj/obj-obj spec (car ks)) ((res/None) t) (_ nil)))
+     (car ks))
+    (t (malformed-object-field spec (cdr ks)))))
+
 ;; Evaluate one "cohorts" fixture (full Domain 1 + Domain 2 replay or governing quality lookup).
 (def- eval-fx-cohorts ((spec bj/JObjMap) (files (map str str)) (def-corpus bj/JObjMap)) -> bj/JVal
   (let ((op (bj/obj-str spec "op" "replay"))
         (cdoc (res/option-unwrap-or (bj/obj-obj spec "cohorts") (map)))
         (rdoc (res/option-unwrap-or (bj/obj-obj spec "results") (map)))
         (corpus (res/option-unwrap-or (bj/obj-obj spec "corpus") def-corpus))
-        (models (res/option-unwrap-or (bj/obj-obj spec "models") (map))))
+        (models (res/option-unwrap-or (bj/obj-obj spec "models") (map)))
+        (bad (malformed-object-field spec (list "cohorts" "results" "corpus" "models"))))
     (cond
+      ((fx> (len bad) 0) (mk-res-obj nil "err" (cat "cohorts field must be an object: " bad)))
       ((equal op "gov_quality")
        (match (bc/lookup-governing-quality cdoc (bj/obj-str spec "qkey_hash" "") (to-i64 (bj/obj-int spec "max_idx" 999999)))
          ((res/Err e) (mk-res-obj nil "err" e))
@@ -417,15 +429,21 @@
 
 ;; Evaluate one "svg" fixture (render Light/Dark card and run pure per-role iPhone-13 SVG validator).
 (def- eval-fx-svg ((spec bj/JObjMap)) -> bj/JVal
-  (let* ((rdoc (res/option-unwrap-or (bj/obj-obj spec "results") (map)))
-         (dark (bj/obj-bool spec "dark" nil))
-         (svg (match (bj/obj-str-opt spec "raw_svg")
-                ((res/Some s) s)
-                ((res/None) (bv/render-card-from-results dark rdoc (bj/obj-str spec "platform" "mac")
-                                                         (bj/obj-str spec "source" "results_mac.json"))))))
-    (match (bv/validate-svg-card svg)
+  (let ((dark (bj/obj-bool spec "dark" nil)))
+    (match (match (bj/obj-str-opt spec "raw_svg")
+             ((res/Some raw) (res/Ok raw))
+             ((res/None)
+              (if (and (not (bj/obj-null? spec "results"))
+                       (match (bj/obj-obj spec "results") ((res/None) t) (_ nil)))
+                (res/Err "svg: results must be an object")
+                (bv/render-card-from-results dark (res/option-unwrap-or (bj/obj-obj spec "results") (map))
+                                             (bj/obj-str spec "platform" "mac")
+                                             (bj/obj-str spec "source" "results_mac.json")))))
       ((res/Err e) (mk-res-obj nil "err" e))
-      ((res/Ok _) (bj/JObj (put (put (map) "ok" (bj/JBool t)) "svg" (bj/JStr svg)))))))
+      ((res/Ok svg)
+       (match (bv/validate-svg-card svg)
+         ((res/Err e) (mk-res-obj nil "err" e))
+         ((res/Ok _) (bj/JObj (put (put (map) "ok" (bj/JBool t)) "svg" (bj/JStr svg)))))))))
 
 ;; Dispatch one fixture object in --eval-batch.
 (def- eval-one-fixture ((spec bj/JObjMap) (def-corpus bj/JObjMap)) -> bj/JVal !fs-ro

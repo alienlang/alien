@@ -988,12 +988,17 @@
   (def hash-elf-engine-manifest ((manifest JVal)) -> (res/Result str str)
     (match manifest
       ((JObj m)
-       (let* ((secs (match (obj-obj m "sections") ((res/Some s) (filter-elf-secs s (map-keys s) (map))) ((res/None) (map))))
-              (clean (put (put (put (put (map) "elf_header" (obj-get m "elf_header"))
-                                    "phdrs" (obj-get m "phdrs"))
-                               "sections" (JObj secs))
-                          "shaders" (obj-get m "shaders"))))
-         (jcs-sha256 (JObj clean))))
+       (match (obj-obj m "sections")
+         ;; Sections carry the executable bytes, so a missing or malformed map can't
+         ;; hash as though the binary simply had none.
+         ((res/None) (res/Err "elf-manifest: sections must be object"))
+         ((res/Some secs0)
+          (let* ((secs (filter-elf-secs secs0 (map-keys secs0) (map)))
+                 (clean (put (put (put (put (map) "elf_header" (obj-get m "elf_header"))
+                                       "phdrs" (obj-get m "phdrs"))
+                                  "sections" (JObj secs))
+                             "shaders" (obj-get m "shaders"))))
+            (jcs-sha256 (JObj clean))))))
       (_ (res/Err "elf-manifest: expected JSON object"))))
 
   ;; True when a path string ends with .pyc or .pyo.

@@ -363,7 +363,10 @@
                     (if (and (bj/obj-has bm "delegate_probes") (not (bj/obj-null? bm "delegate_probes")))
                       (match (bj/obj-arr bm "delegate_probes")
                         ((res/None) (res/Err "replay_bundle_file delegate_probes must be array"))
-                        ((res/Some dp) (res/Ok (cons (cons bc bm-mod) dp))))
+                        ((res/Some dp)
+                         (m/let-result (res/Ok res/Err)
+                           ((_ (check-object-elems "replay_bundle_file delegate_probes[]" dp 0 (len dp))))
+                           (res/Ok (cons (cons bc bm-mod) dp)))))
                       (res/Ok (cons (cons bc bm-mod) (vec)))))))))))))
 
   ;; Pass 2 over log entries: verify every non-repaired archive/sidecar hash, every intact quality_archived 37-field key,
@@ -1643,19 +1646,163 @@
                      (res/Err (cat "domain2: non-cohort verdicts[] entry diverges from Step 0..3 replay for " aid "/" crid)))))))))
         (_ (res/Err "domain2: verdicts[] element must be object")))))
 
+  ;; ---- Checked results and cohort-log document shapes ----
+  ;; Missing or null results claim arrays still mean an empty document. Every other malformed
+  ;; shape is an explicit error here, because the replay loops below would otherwise skip it
+  ;; and the chart writer would publish cards for a document it never actually checked.
+
+  ;; The four results arrays after their types, elements and row timings have been checked.
+  (struct ResultsArrays (rows bj/JArrVec) (verdicts bj/JArrVec) (headlines bj/JArrVec) (probes bj/JArrVec))
+
+  ;; Require every element of `arr` to be a JSON object, naming `label` in the error.
+  (def- check-object-elems ((label str) (arr bj/JArrVec) (i i64) (n i64)) -> (res/Result bool str)
+    (if (fx>= i n)
+      (res/Ok t)
+      (match (at arr i)
+        ((bj/JObj _) (check-object-elems label arr (fx+ i 1) n))
+        (_ (res/Err (cat label " element must be object"))))))
+
+  ;; Read the cohort log's events. A present log must carry an events array of objects, and
+  ;; the caller synthesizes that empty array itself when no log file exists at all.
+  (def- cohorts-events ((cohorts-doc bj/JObjMap)) -> (res/Result bj/JArrVec str)
+    (match (bj/obj-arr cohorts-doc "events")
+      ((res/None) (res/Err "cohorts log missing events array"))
+      ((res/Some evs)
+       (m/let-result (res/Ok res/Err)
+         ((_ (check-object-elems "cohorts log events[]" evs 0 (len evs))))
+         (res/Ok evs)))))
+
+  ;; Read one results array of objects. Only a missing or null field counts as empty.
+  (def- results-arr ((doc bj/JObjMap) (k str)) -> (res/Result bj/JArrVec str)
+    (match (bj/obj-arr doc k)
+      ((res/Some a)
+       (m/let-result (res/Ok res/Err)
+         ((_ (check-object-elems (cat "domain2: " k "[]") a 0 (len a))))
+         (res/Ok a)))
+      ((res/None)
+       (if (bj/obj-null? doc k)
+         (res/Ok (vec))
+         (res/Err (cat "ampk-bench-v13 field must be an array: " k))))))
+
+  ;; True when `k` names a measured latency observation that a verdict would read as samples.
+  (def- observation-ms-key? ((k str)) -> bool
+    (s-in? k (list "ttft_warm_ms" "ttft_open_empty_ms" "ttft_open_warm_ms" "image_embed_ms"
+                   "encoder_ms_per_window" "decoder_ms_per_token")))
+
+  ;; True when `k` carries a millisecond timing, whether a sample, a build time or a setting.
+  (def- timing-ms-key? ((k str)) -> bool
+    (or (bj/str-ends-with k "_ms") (bj/str-contains k "_ms_per_")))
+
+  ;; True when `v` is a finite timing number, positive for samples and non-negative otherwise.
+  ;; The JSON reader already refuses NaN and overflowed literals, and jf64-val closes the same
+  ;; hole for values a caller built in memory.
+  (def- timing-number? ((v bj/JVal) (positive bool)) -> bool
+    (match (bj/jf64-val v)
+      ((res/None) nil)
+      ((res/Some x) (if positive (f64> x 0.0) (bj/f64-ge? x 0.0)))))
+
+  ;; True when every element of a timing array is a timing number of the required sign.
+  (def- timing-elems? ((a bj/JArrVec) (i i64) (n i64) (positive bool)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((timing-number? (at a i) positive) (timing-elems? a (fx+ i 1) n positive))
+      (t nil)))
+
+  ;; Check one timing field. Samples must be a non-empty array of positive numbers just as the
+  ;; verdict screen requires, while a build time or setting may also be a lone non-negative
+  ;; number, because an unpaired row never reaches that screen.
+  (def- check-timing-field ((k str) (v bj/JVal)) -> (res/Result bool str)
+    (let ((samples (observation-ms-key? k)))
+      (match v
+        ((bj/JNull) (res/Ok t))
+        ((bj/JArr a)
+         (if (and (fx> (len a) 0) (timing-elems? a 0 (len a) samples))
+           (res/Ok t)
+           (res/Err (cat "domain2: rows[] field " k
+                         (if samples " must be a non-empty array of positive finite timing numbers"
+                           " must contain finite non-negative timing numbers")))))
+        (_ (if (and (not samples) (timing-number? v nil))
+             (res/Ok t)
+             (res/Err (cat "domain2: rows[] field " k
+                           (if samples " must be a non-empty array of positive finite timing numbers"
+                             " must be a finite non-negative timing number or array"))))))))
+
+  ;; Walk the keys of one row object, checking timing fields and recursing into everything else.
+  (def- check-row-timing-keys ((o bj/JObjMap) (ks (list str))) -> (res/Result bool str)
+    (if (null ks)
+      (res/Ok t)
+      (let ((k (car ks)))
+        (m/let-result (res/Ok res/Err)
+          ((_ (if (timing-ms-key? k) (check-timing-field k (get o k)) (check-row-timing-val (get o k)))))
+          (check-row-timing-keys o (cdr ks))))))
+
+  ;; Walk one row value so a bad vision or whisper timing can't hide inside a nested object.
+  (def- check-row-timing-val ((v bj/JVal)) -> (res/Result bool str)
+    (match v
+      ((bj/JObj o) (check-row-timing-keys o (map-keys o)))
+      ((bj/JArr a) (check-row-timing-elems a 0 (len a)))
+      (_ (res/Ok t))))
+
+  ;; Walk the elements of a nested row array, such as shader calibration runs.
+  (def- check-row-timing-elems ((a bj/JArrVec) (i i64) (n i64)) -> (res/Result bool str)
+    (if (fx>= i n)
+      (res/Ok t)
+      (m/let-result (res/Ok res/Err)
+        ((_ (check-row-timing-val (at a i))))
+        (check-row-timing-elems a (fx+ i 1) n))))
+
+  ;; Check the strings a results document publishes for its device and registry head. A malformed
+  ;; device would otherwise fall back to the platform name on the card without anyone noticing.
+  (def- check-results-scalars ((doc bj/JObjMap)) -> (res/Result bool str)
+    (let ((dev (bj/obj-obj doc "device")))
+      (cond
+        ((and (bj/obj-has doc "schema")
+              (not (equal (bj/obj-str doc "schema" "") "ampk-bench-v13")))
+         (res/Err "domain2: results schema must be ampk-bench-v13"))
+        ((and (not (bj/obj-null? doc "cohorts_registry_head_sha256"))
+              (match (bj/obj-str-opt doc "cohorts_registry_head_sha256") ((res/None) t) (_ nil)))
+         (res/Err "domain2: cohorts_registry_head_sha256 must be a string"))
+        ((bj/obj-null? doc "device") (res/Ok t))
+        ((match dev ((res/None) t) (_ nil)) (res/Err "ampk-bench-v13 field must be an object: device"))
+        (t (let ((d (res/option-unwrap-or dev (map))))
+             (cond
+               ((and (not (bj/obj-null? d "name"))
+                     (match (bj/obj-str-opt d "name") ((res/None) t) (_ nil)))
+                (res/Err "domain2: device.name must be a string"))
+               ((and (not (bj/obj-null? d "chip"))
+                     (match (bj/obj-str-opt d "chip") ((res/None) t) (_ nil)))
+                (res/Err "domain2: device.chip must be a string"))
+               (t (res/Ok t))))))))
+
+  ;; Validate a whole results document before Domain 2 trusts any part of it. The suffix-integer
+  ;; pass runs here as well as at the chart CLI, so a replayed batch can't bypass the rule that
+  ;; nanosecond and byte counts are canonical decimal strings.
+  (def- validate-results-doc ((doc bj/JObjMap)) -> (res/Result ResultsArrays str)
+    (m/let-result (res/Ok res/Err)
+      ((_ (check-results-scalars doc))
+       (_ (bj/validate-suffix-ints (bj/JObj doc)))
+       (rows (results-arr doc "rows"))
+       (_ (check-row-timing-elems rows 0 (len rows)))
+       (vs (results-arr doc "verdicts"))
+       (hcs (results-arr doc "headline_cohorts"))
+       (probes (results-arr doc "delegate_probes")))
+      (res/Ok (make-resultsarrays rows vs hcs probes))))
+
   ;; Find first quality_archived entry governing qkey-hash within e[0..max-idx] (inclusive for non-cohort verdicts!),
   ;; returning Ok quality_row_id or Err if missing or repaired.
   (def lookup-governing-quality ((cohorts-doc bj/JObjMap) (qkey-hash str) (max-idx i64)) -> (res/Result str str)
-    (let ((evs (res/option-unwrap-or (bj/obj-arr cohorts-doc "events") (vec))))
-      (match (br/lookup-gov-qrec evs qkey-hash max-idx)
-        ((res/Err e) (res/Err e))
-        ((res/Ok rec) (res/Ok (car rec))))))
+    (m/let-result (res/Ok res/Err)
+      ((evs (cohorts-events cohorts-doc))
+       (rec (br/lookup-gov-qrec evs qkey-hash max-idx)))
+      (res/Ok (car rec))))
 
   ;; Run complete Domain 1 + Domain 2 replay on cohorts_<platform>.json + results_<platform>.json + archive files.
   (def replay-cohorts-and-results ((cohorts-doc bj/JObjMap) (results-doc bj/JObjMap)
                                    (files (map str str)) (corpus bj/JObjMap) (models bj/JObjMap)
                                    (fresh-repair-check bool)) -> ReplayOut
-    (let ((evs (res/option-unwrap-or (bj/obj-arr cohorts-doc "events") (vec))))
+    (match (cohorts-events cohorts-doc)
+      ((res/Err e) (make-replayout nil e nil "" "" (map) nil (map) 0 nil nil))
+      ((res/Ok evs)
       (match (scan-chain-pass1 evs 0 (len evs) (res/None) files fresh-repair-check (map) (map))
         ((res/Err e) (make-replayout nil e nil "" "" (map) nil (map) 0 nil nil))
         ((res/Ok p1)
@@ -1669,15 +1816,19 @@
                   (make-replayout nil (logstate-d1-err st1) nil "" head-sha (logstate-cohorts st1)
                                   (logstate-order st1) (logstate-void-by-k st1) (logstate-void-total st1)
                                   (logstate-anomalies st1) nil)
-                  (finalize-domain2 st1 head-sha evs results-doc files corpus models))))))))))
+                  (finalize-domain2 st1 head-sha evs results-doc files corpus models)))))))))))
 
   ;; Run Domain 2 verification (registry head pin, row vs archive, complete headline_cohorts[], full Step 0..3 verdicts[]).
   (def- finalize-domain2 ((st LogState) (head-sha str) (evs bj/JArrVec) (results-doc bj/JObjMap)
                           (files (map str str)) (corpus bj/JObjMap) (models bj/JObjMap)) -> ReplayOut
-    (let* ((rows (res/option-unwrap-or (bj/obj-arr results-doc "rows") (vec)))
-           (vs (res/option-unwrap-or (bj/obj-arr results-doc "verdicts") (vec)))
-           (hcs (res/option-unwrap-or (bj/obj-arr results-doc "headline_cohorts") (vec)))
-           (res-probes (res/option-unwrap-or (bj/obj-arr results-doc "delegate_probes") (vec)))
+    (match (validate-results-doc results-doc)
+      ((res/Err e) (make-replayout t "" nil e head-sha (logstate-cohorts st) (logstate-order st)
+                                   (logstate-void-by-k st) (logstate-void-total st) (logstate-anomalies st) nil))
+      ((res/Ok arrs)
+    (let* ((rows (resultsarrays-rows arrs))
+           (vs (resultsarrays-verdicts arrs))
+           (hcs (resultsarrays-headlines arrs))
+           (res-probes (resultsarrays-probes arrs))
            (r-by-id (index-rows-by-id rows 0 (len rows) (map)))
            (cs-marked (mark-stale-pins-pass (logstate-cohorts st) (logstate-order st) files corpus models (map)))
            (sp-map (build-claim-stale-pass-map cs-marked (logstate-order st) corpus models (map)))
@@ -1697,4 +1848,5 @@
         ((res/Ok rvs) (make-replayout t "" t "" head-sha cs-pub (logstate-order st)
                                       (logstate-void-by-k st) (logstate-void-total st) (logstate-anomalies st) rvs))
         ((res/Err e) (make-replayout t "" nil e head-sha cs-pub (logstate-order st)
-                                     (logstate-void-by-k st) (logstate-void-total st) (logstate-anomalies st) nil))))))
+                                     (logstate-void-by-k st) (logstate-void-total st) (logstate-anomalies st) nil)))))))
+)

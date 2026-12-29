@@ -10,6 +10,7 @@
 (module bench_svg
   (import bench_jcs :as bj)
   (import result :as res)
+  (import macros :as m)
   (export SvgRow make-svgrow svgrow-title svgrow-arm-a svgrow-val-a svgrow-arm-c svgrow-val-c
           svgrow-unit svgrow-ratio svgrow-band-lo svgrow-band-hi svgrow-verdict
           xml-esc render-platform-card render-card-from-replayed render-card-from-results validate-svg-card)
@@ -210,13 +211,109 @@
           (replayed-to-svgrows (cdr vs) acc)
           (replayed-to-svgrows (cdr vs) (cons (verdict-obj-to-svgrow v) acc))))))
 
-  ;; Convert JArrVec of verdict objects into a list of JObjMaps.
-  (def- jarr-to-vlist ((vs bj/JArrVec) (i i64) (n i64) (acc (list bj/JObjMap))) -> (list bj/JObjMap)
+  ;; Convert JArrVec of verdict objects into a list of JObjMaps, refusing any other element.
+  (def- jarr-to-vlist ((vs bj/JArrVec) (i i64) (n i64) (acc (list bj/JObjMap)))
+    -> (res/Result (list bj/JObjMap) str)
     (if (fx>= i n)
-      (reverse acc)
+      (res/Ok (reverse acc))
       (match (at vs i)
         ((bj/JObj v) (jarr-to-vlist vs (fx+ i 1) n (cons v acc)))
-        (_ (jarr-to-vlist vs (fx+ i 1) n acc)))))
+        (_ (res/Err "svg: verdicts[] element must be object")))))
+
+  ;; True when a published ratio or bar value can be drawn as written. The two-decimal
+  ;; formatter converts through a 64-bit integer, so an absurd finite value is refused
+  ;; here instead of crashing the renderer.
+  (def- drawable-number? ((x f64)) -> bool
+    (and (bj/finite-f64? x) (f64> x 0.0) (bj/f64-le? x 1000000000000000.0)))
+
+  ;; Check one optional verdict number. Missing and null mean the verdict publishes
+  ;; none, and anything else must be a drawable number rather than a silent n/a.
+  (def- check-verdict-number ((v bj/JObjMap) (k str)) -> (res/Result bool str)
+    (cond
+      ((bj/obj-null? v k) (res/Ok t))
+      ((match (bj/obj-f64-opt v k)
+         ((res/Some x) (drawable-number? x))
+         ((res/None) nil))
+       (res/Ok t))
+      (t (res/Err (cat "svg: verdicts[] field " k " must be a positive finite number the card can draw")))))
+
+  ;; Check the verdict numbers named in `ks`.
+  (def- check-verdict-numbers ((v bj/JObjMap) (ks (list str))) -> (res/Result bool str)
+    (if (null ks)
+      (res/Ok t)
+      (m/let-result (res/Ok res/Err)
+        ((_ (check-verdict-number v (car ks))))
+        (check-verdict-numbers v (cdr ks)))))
+
+  ;; Check one optional order-statistic band. A present band holds exactly its two
+  ;; drawable bounds in order, so a third element can't be truncated away.
+  (def- check-verdict-band ((v bj/JObjMap) (k str)) -> (res/Result bool str)
+    (if (bj/obj-null? v k)
+      (res/Ok t)
+      (let ((bad (res/Err (cat "svg: verdicts[] field " k
+                               " must be [lo, hi] with 0 < lo <= hi in drawable numbers"))))
+        (match (bj/obj-arr v k)
+          ((res/None) bad)
+          ((res/Some a)
+           (if (not (fx= (len a) 2))
+             bad
+             (match (bj/jf64-val (at a 0))
+               ((res/None) bad)
+               ((res/Some lo)
+                (match (bj/jf64-val (at a 1))
+                  ((res/None) bad)
+                  ((res/Some hi)
+                   (if (and (drawable-number? lo) (drawable-number? hi) (bj/f64-le? lo hi))
+                     (res/Ok t)
+                     bad)))))))))))
+
+  ;; Check one optional verdict string, because a malformed metric or unit would
+  ;; otherwise be replaced by a plausible default on the published card.
+  (def- check-verdict-string ((v bj/JObjMap) (k str)) -> (res/Result bool str)
+    (if (or (bj/obj-null? v k)
+            (match (bj/obj-str-opt v k) ((res/Some _) t) ((res/None) nil)))
+      (res/Ok t)
+      (res/Err (cat "svg: verdicts[] field " k " must be a string"))))
+
+  ;; Check the verdict strings named in `ks`.
+  (def- check-verdict-strings ((v bj/JObjMap) (ks (list str))) -> (res/Result bool str)
+    (if (null ks)
+      (res/Ok t)
+      (m/let-result (res/Ok res/Err)
+        ((_ (check-verdict-string v (car ks))))
+        (check-verdict-strings v (cdr ks)))))
+
+  ;; Check every field the card reads from one verdict, including the verdict itself.
+  (def- check-svg-verdict ((v bj/JObjMap)) -> (res/Result bool str)
+    (m/let-result (res/Ok res/Err)
+      ((_ (check-verdict-strings v (list "metric" "verdict" "verdict_qualifier" "unit")))
+       (_ (check-verdict-numbers v (list "win_ratio" "loss_ratio" "unadjusted_ratio" "val_a" "val_c")))
+       (_ (check-verdict-band v "win_band"))
+       (_ (check-verdict-band v "loss_band")))
+      (let ((verd (bj/obj-str v "verdict" "insufficient")))
+        (if (or (equal verd "win") (equal verd "loss") (equal verd "tie") (equal verd "insufficient"))
+          (res/Ok t)
+          (res/Err (cat "svg: verdicts[] verdict must be win, loss, tie or insufficient: " verd))))))
+
+  ;; Check every verdict the card would draw.
+  (def- check-svg-verdicts ((vs (list bj/JObjMap))) -> (res/Result bool str)
+    (if (null vs)
+      (res/Ok t)
+      (m/let-result (res/Ok res/Err)
+        ((_ (check-svg-verdict (car vs))))
+        (check-svg-verdicts (cdr vs)))))
+
+  ;; Check the device the card names. A malformed device can't quietly become the
+  ;; platform name, although a document may still leave the device out entirely.
+  (def- check-svg-device ((doc bj/JObjMap)) -> (res/Result bool str)
+    (if (bj/obj-null? doc "device")
+      (res/Ok t)
+      (match (bj/obj-obj doc "device")
+        ((res/None) (res/Err "svg: device must be an object"))
+        ((res/Some d)
+         (m/let-result (res/Ok res/Err)
+           ((_ (check-verdict-string d "name")))
+           (check-verdict-string d "chip"))))))
 
   ;; Render Light or Dark 386-wide SVG card strictly from deterministically replayed verdicts (BP-02).
   (def render-card-from-replayed ((dark-p bool) (res-doc bj/JObjMap) (replayed (list bj/JObjMap))
@@ -230,10 +327,21 @@
       (render-platform-card dark-p title sub src-path rows)))
 
   ;; Render Light or Dark 386-wide SVG card from a results object (used by standalone svg fixtures).
-  (def render-card-from-results ((dark-p bool) (res-doc bj/JObjMap) (platform str) (src-path str)) -> str
-    (let* ((vs (match (bj/obj-arr res-doc "verdicts") ((res/Some a) a) ((res/None) (vec))))
-           (vlist (jarr-to-vlist vs 0 (len vs) nil)))
-      (render-card-from-replayed dark-p res-doc vlist platform src-path)))
+  ;; Only a missing or null verdicts field means an empty card. Every present verdict is
+  ;; checked before drawing, unlike the replayed path whose verdicts the checker built itself.
+  (def render-card-from-results ((dark-p bool) (res-doc bj/JObjMap) (platform str) (src-path str))
+    -> (res/Result str str)
+    (m/let-result (res/Ok res/Err)
+      ((_ (check-svg-device res-doc))
+       (vs (match (bj/obj-arr res-doc "verdicts")
+             ((res/Some a) (res/Ok a))
+             ((res/None)
+              (if (bj/obj-null? res-doc "verdicts")
+                (res/Ok (vec))
+                (res/Err "svg: verdicts must be an array")))))
+       (vlist (jarr-to-vlist vs 0 (len vs) nil))
+       (_ (check-svg-verdicts vlist)))
+      (res/Ok (render-card-from-replayed dark-p res-doc vlist platform src-path))))
 
   ;; ---- Pure SVG Validator (per-role iPhone 13 effective_px floors + badge width + order-statistic band + ASCII) ----
 
