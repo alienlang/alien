@@ -859,6 +859,9 @@
             (if (and (fx>= argc 0) (fx<= argc 1030))
               (xa-fev-prep-list args lex harity (cons (list 1 '__xa_b_funcall) kstk))
               nil)))
+         ((and (eq hd 'apply) (fx= (xa-fev-plen args 0) 2) (eq (car args) 'vec)
+               (not (has lex "vec")) (not (has harity "vec")))
+          (xa-fev-prep-list (cdr args) lex harity (cons (list 1 '__xa_fev_vec_from_list) kstk)))
          ((let ((argc (xa-fev-plen args 0))) (and (fx>= argc 0) (xa-fev-bi-arity-ok-p hn argc)))
           (xa-fev-prep-list args lex harity (cons (list 1 hd) kstk)))
          (t nil))))))
@@ -1129,11 +1132,32 @@
             (let ((mac-map (xa-fev-index-macros ready hset (map) 0)))
               (if (null mac-map) nil (cons fn-map mac-map)))))))))
 
-;; Build `(fn-map . mac-map)` for direct host macro evaluation when pre-pass, shadowing, frame bounds, and sandbox
-;; frontend typechecking all pass; returns `nil` to fall back seamlessly to sandbox JIT.
+(def- xa-fev-rt-codec-specs (names fn-map acc)
+  (if (null names) (reverse acc)
+    (xa-fev-rt-codec-specs (cdr names) fn-map (cons (get fn-map (car names)) acc))))
+
+;; Native packing is an optimization of this exact prepared program, not of any macro that happens to have the
+;; same name. Check the macro and its entire transitive helper set after shadow resolution and sandbox checks.
+;; An edited codec or a shadowed helper uses the ordinary evaluator instead.
+(def- xa-fev-rt-codec-digest (fn-map mspec)
+  (let* ((ks '(xa-air-rt-pack-vocab xa-air-rt-pack-plain-p xa-air-rt-pack-atom-text xa-air-rt-pack-chr xa-air-rt-pack-idx
+              xa-air-rt-pack-open xa-air-rt-pack-number xa-air-rt-pack-loop xa-air-rt-pack xa-air-rt-unpack-loop
+              xa-air-rt-pack-own-text xa-air-rt-pack-result xa-append-fast xa-list-len-go xa-list-len))
+         (program (cons mspec (xa-fev-rt-codec-specs ks fn-map nil))))
+    (if (xa-fev-tree-ok (list program) 8192 262144 32768) (xa-xif-sha256-hex (format-sexp program)) nil)))
+
+;; Build `(fn-map . mac-map)` only after the pre-pass, shadowing, frame bounds and sandbox frontend checks pass.
 (def xa-fev-build-env (ready helpers forms) !try
   (let ((env (xa-fev-build-env-raw ready helpers forms)))
-    (if (or (null env) (not (xa-fev-sb-tchk-ok-p ready helpers))) nil env)))
+    (cond
+      ((or (null env) (not (xa-fev-sb-tchk-ok-p ready helpers))) nil)
+      ((get (cdr env) "xa-air-rt-packed")
+       (let* ((m (cdr env)) (spec (get m "xa-air-rt-packed")))
+         (if (equal (xa-fev-rt-codec-digest (car env) spec) "6bbf01175065cc2bc9bd550c80dae2e89da42713f51d01ed9dd37c670c300aec")
+           (let ((body (vec (nth 3 spec) (car (nth 0 spec)))))
+             (cons (car env) (put m "xa-air-rt-packed" (list (nth 0 spec) (nth 1 spec) (nth 2 spec) body))))
+           env)))
+      (t env))))
 
 ;; True when `ty` is a non-compound scalar/map guard checked in O(1) without stack pushing.
 (def- xa-fev-simple-ty-p (ty) -> bool
@@ -1329,7 +1353,12 @@
                (let ((v (get st e)))
                  (if (or (not (null v)) (has st e)) (xa-fev-co v fn-map f1 mem depth kstk) nil)))
              (xa-fev-env-co e st fn-map f1 mem depth kstk))))
-        ((not (pairp e)) nil)
+        ((not (pairp e))
+         ;; Vector expressions only come from the authenticated runtime codec. Quoted user vectors are values.
+         (if (not (vecp e)) nil
+           (let ((r (xa-fev-rt-pack (list (cdr (assoc (at e 1) (cdr env)))) f1 mem)))
+             (if r (xa-fev-co (nth 1 r) fn-map (nth 2 r) (nth 3 r) depth kstk)
+               (xa-fev-eval (at e 0) env fn-map f1 mem depth kstk)))))
         (t
          (let ((hd (car e))
                (args (cdr e)))
@@ -1338,7 +1367,7 @@
              ((eq hd 'lambda)
               (let* ((el (car env)) (cm (fx+ 88 (fx* el (if (mapp (cdr env)) 64 48)))))
                 (if (fx<= mem cm) nil
-                  (xa-fev-co (vec '__fev_clo (car args) (nth 1 args) env (nth 2 args)) fn-map f1 (fx- mem cm) depth kstk))))
+                  (xa-fev-co (vec xa-fev-clo-tag (car args) (nth 1 args) env (nth 2 args)) fn-map f1 (fx- mem cm) depth kstk))))
              ((eq hd 'if)
               (if (fx<= mem 120) nil
                 (xa-fev-eval (car args) env fn-map f1 (fx- mem 120) depth
@@ -1723,6 +1752,37 @@
             (t nil)))
          (t (xa-fev-tree-ok rem (fx- lim 1) (fx- brem 32) (fx- frem 4))))))))
 
+;; Charge the sum of `xa-fev-map-upd-mem` over all inserts, including the shared vocabulary.
+(def- xa-fev-rt-pack-map-cost ((n i64)) -> i64 (fx* n (fx+ 4092 (fx* 4 n))))
+
+;; Upper bound how many distinct atoms the packer can insert without spending its allocation budget.
+(def- xa-fev-rt-pack-map-limit ((ok i64) (bad i64) (mem i64)) -> i64
+  (if (fx>= (fx+ ok 1) bad) ok
+    (let ((n (fxshr (fx+ ok bad) 1)))
+      (if (fx< (xa-fev-rt-pack-map-cost n) mem)
+        (xa-fev-rt-pack-map-limit n bad mem)
+        (xa-fev-rt-pack-map-limit ok n mem)))))
+
+;; Run the authenticated codec natively, with a bounded AST walk before invoking it and a limit before each HAMT insert.
+;; The linear debit covers both passes of the codec, worklists, reader text and packed output. Return nil for fallback.
+(def- xa-fev-rt-pack (args fuel mem)
+  (let* ((src (car args))
+         (forms (if (and (null (cdr args)) (pairp src) (eq (car src) 'quote) (pairp (cdr src))) (nth 1 src) nil)))
+    (if (not (pairp forms)) nil
+      (let* ((fc (if (fx< fuel 262144) fuel 262144))
+             (nc (if (fx< (fxshr mem 8) 16384) (fxshr mem 8) 16384))
+             (r (xa-fev-tree-ok (list forms) nc 524288 fc)))
+        (if (null r) nil
+          (let* ((n (fx- nc (at r 0))) (b (fx- 524288 (at r 1)))
+                 (f1 (fx- fuel (fx+ (fx* n 24) (fx* (fx- fc (at r 2)) 4))))
+                 (m1 (fx- mem (fx+ 4096 (fx+ (fx* n 192) (fx* b 6))))))
+            (if (or (fx<= f1 0) (fx<= m1 0)) nil
+              (let* ((voc (xa-air-rt-pack-vocab)) (nv (len voc)) (lim (xa-fev-rt-pack-map-limit 0 2630 m1)))
+                (if (fx< lim nv) nil
+                  (let ((p (xa-air-rt-pack-loop forms nil (xa-air-rt-pack-number voc 0 (map)) nv nil nil lim)))
+                    (if (null p) nil
+                      (list t (xa-air-rt-pack-result forms p) f1 (fx- m1 (xa-fev-rt-pack-map-cost (fx+ nv (len (car p)))))))))))))))))
+
 ;; Safe `member` using fuel-bounded equality over a proper list; returns `(list t sublist-or-nil rem-fuel)` or `nil`.
 (def- xa-fev-safe-member (x xs fuel)
   (cond
@@ -1901,8 +1961,20 @@
          (t nil))))
     (t nil)))
 
-;; True when `v` is an internal direct-host evaluator closure object `#(__fev_clo pnames body cenv argc)`.
-(def- xa-fev-clo-p (v) (and (vecp v) (fx= (vec-len v) 5) (eq (vec-ref v 0) '__fev_clo)))
+;; A private native function value seals interpreter closures, even when a macro can build its own vector.
+(def- xa-fev-clo-tag () nil)
+
+;; True when `v` is an internal direct-host evaluator closure object.
+(def- xa-fev-clo-p (v) (and (vecp v) (fx= (vec-len v) 5) (eq (vec-ref v 0) xa-fev-clo-tag)))
+
+;; Build a vector only from a bounded proper list, precharging two native passes and both the apply and vector buffers.
+(def- xa-fev-safe-vec-from-list (xs fuel mem)
+  (let* ((fc (fx/ fuel 3)) (mc (fx/ mem 32)) (cap (if (fx< fc mc) fc mc))
+         (n (xa-fev-plen-lim xs 0 (if (fx< cap 1024) cap 1024))))
+    (if (fx< n 0)
+      nil
+      (let ((f (fx- fuel (fx+ (fx* n 3) 2))) (m (fx- mem (fx+ (fx* n 32) 128))))
+        (if (and (fx> f 0) (fx> m 0)) (list t (apply vec xs) f m) nil)))))
 
 ;; Validate a proper list of strings for `bytes-concat` while charging fuel and summing byte lengths.
 (def- xa-fev-safe-bcat-scan (xs tot fuel mem)
@@ -2252,6 +2324,7 @@
 (def xa-fev-apply-bi-sym (hd args fuel mem)
   (cond
     ((or (fx<= fuel 1) (fx<= mem 0)) nil)
+    ((eq hd '__xa_fev_vec_from_list) (xa-fev-safe-vec-from-list (car args) fuel mem))
     ((or (eq hd 'cons) (eq hd '__xa_b_cons))
      (if (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))) (fx> mem 32))
        (list t (cons (car args) (car (cdr args))) (fx- fuel 3) (fx- mem 32))
