@@ -1,0 +1,805 @@
+;;; tests/ml/rt_aln/wire/p3_wire_cli_entry_uds_test.aln -- Pure Alien UDS daemon end to end.
+;;; Runner: alien-run
+;;; Builds ext/ml/rt_aln/wire/cli_entry.aln through builder.runtime_build_pure
+;;; so the real ELF audit must pass, spawns the daemon, reads the exact READY
+;;; line, connects over a real UNIX socket, runs PING, ALLOC, non-zero MATMUL,
+;;; GET, FREE, malformed, CR and unknown-verb checks, then SHUTDOWN and verifies
+;;; clean socket and directory removal. Covers signal exit, random handles,
+;;; teardown arity, listen cleanup, TMPDIR spaces, exact C error codes,
+;;; unported verbs, CPU flags, private build, split/joined framing, SIGPIPE
+;;; robustness, refused backends and 2-tensor ckpt.
+
+(import builder.runtime_build_pure :as rb)
+(import str :as s)
+(import sh :as sh)
+
+;; Decimal parser (also used for PID output).
+(def- parse-handle-loop ((x str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (parse-handle-loop x (fx+ i 1) n (+ (* acc 10) (fx- (byte x i) 48)))))
+
+(def- parse-handle-int ((s str)) -> i64
+  (parse-handle-loop s 0 (len s) 0))
+
+;; Test process id via parent shell (no FFI); stable across calls (parent PID).
+(def- test-pid () -> i64 (!exec !try)
+  (let ((r (sh/exec-cmd (list "sh" "-c" "echo $PPID") "")))
+    (if (and (fx= (at r 0) 0) (stringp (at r 1))) (parse-handle-int (s/trim (at r 1))) 1)))
+
+;; PID-based temp dir under /tmp; caller must rm -rf it (L2 ZERO leftovers).
+(def- pid-dir ((suffix str)) -> str (!exec !try)
+  (sh/mktemp-dir (cat "p3-wire-" (str (test-pid)) "-" suffix)))
+
+;; PID-based temp file path; caller must unlink it (L2 ZERO leftovers).
+(def- pid-file ((suffix str)) -> str (!exec !try)
+  (or (sh/mktemp-file nil (cat "p3-wire-" (str (test-pid)) "-" suffix)) "/tmp/p3-wire-fallback"))
+
+;; Raise with the failed check name.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "p3_wire_cli_entry_uds: " label))))
+
+;; Check exact reply text after trimming the trailing LF.
+(def- expect-line ((label str) (got str) (want str)) -> bool
+  (check label (equal (s/rstrip-nl got) want)))
+
+;; Build the daemon through the real Pure builder into a private temp dir.
+;; Never writes ext/ml/build/alien-ml-rt, so the C daemon stays untouched (M8).
+(def- build-daemon () (!fs !fs-ro !exec !try)
+  (let ((tmp (pid-dir "build")))
+    (check "build tmpdir" (stringp tmp))
+    (let* ((out (sh/path-join (or tmp "") "alien-ml-rt")) (r (rb/build-daemon out nil)))
+      (if (not (eq (car r) 'err))
+        (let ((exe (sh/realpath out)))
+          (check "build-daemon ok" (eq (car r) 'ok))
+          (check "build-daemon path" (stringp exe))
+          (check "build-daemon private" (s/starts-with (or exe "") (or tmp "")))
+          (or exe "."))
+        (error (cdr r))))))
+
+(def- join-handles ((hs (list str)) (acc str)) -> str
+  (if (null hs) acc (join-handles (cdr hs) (if (equal acc "") (car hs) (cat acc " " (car hs))))))
+(def- alloc-many ((fd i64) (i i64) (n i64) (acc (list str))) -> (list str) (!net !try)
+  (if (fx>= i n) (reverse acc) (alloc-many fd (fx+ i 1) n (cons (ok-tok (cat "alloc " (str i)) (rpc fd (cat "V1 " (str i) " ALLOC f32 1")) 2) acc))))
+
+;; Spawn the daemon on the CPU backend and read its READY handshake line.
+(def- spawn-daemon ((exe str)) (!exec !try)
+  (spawn-argv (list exe "--backend" "cpu")))
+
+;; Spawn the daemon with an explicit argv and return (proc . parts).
+(def- spawn-argv ((argv (list str))) (!exec !try)
+  (let ((sp (xa-try (lambda () (proc-spawn-pgrp argv)))))
+    (if (not (eq (at sp 0) 'ok))
+      (error (cat "proc-spawn failed: " (str (at sp 1))))
+      (let* ((ph (at sp 1))
+             (rl (xa-try (lambda () (proc-read-line ph)))))
+        (if (or (not (eq (at rl 0) 'ok)) (null (at rl 1)))
+          (error "failed to read READY line")
+          (let ((parts (s/split-ws (s/trim (at rl 1)))))
+            (check "READY parts" (fx= (len parts) 4))
+            (check "READY tag" (equal (nth 0 parts) "READY"))
+            (check "READY backend" (equal (nth 3 parts) "cpu"))
+            (cons ph parts)))))))
+
+;; Spawn via /usr/bin/env so tests can set daemon env vars.
+(def- spawn-env ((exe str) (envs (list str)) (args (list str))) (!exec !try)
+  (spawn-argv (append (list "/usr/bin/env") (append envs (cons exe args)))))
+
+;; Send one framed V1 line and read one reply line.
+(def- rpc ((fd i64) (msg str)) (!net !try)
+  (let ((w (xa-try (lambda () (unix-write-bounded fd (cat msg "\n") 30000)))))
+    (if (or (not (eq (at w 0) 'ok)) (null (at w 1)))
+      (error (cat "write failed: " (str (at w 1))))
+      (let ((r (xa-try (lambda () (unix-read-line-bounded fd 16777216 30000)))))
+        (if (or (not (eq (at r 0) 'ok)) (null (at r 1)))
+          (error (cat "read failed for " msg " : " (str (at r 1))))
+          (at r 1))))))
+
+;; Send raw bytes and read one reply line, for CR and NUL cases.
+(def- rpc-raw ((fd i64) (bytes str)) (!net !try)
+  (let ((w (xa-try (lambda () (unix-write-bounded fd bytes 30000)))))
+    (if (or (not (eq (at w 0) 'ok)) (null (at w 1)))
+      (error "raw write failed")
+      (let ((r (xa-try (lambda () (unix-read-line-bounded fd 16777216 30000)))))
+        (if (or (not (eq (at r 0) 'ok)) (null (at r 1)))
+          (error "raw read failed")
+          (at r 1))))))
+
+;; Connect over the daemon socket from the READY line.
+(def- connect-sock ((sock str)) (!net !try)
+  (let ((c (xa-try (lambda () (unix-connect sock)))))
+    (if (or (not (eq (at c 0) 'ok)) (null (at c 1)))
+      (error (cat "unix-connect failed: " (str (at c 1))))
+      (at c 1))))
+
+;; Parse an OK payload token at a position, or raise.
+(def- ok-tok ((label str) (line str) (idx i64)) -> str
+  (let ((toks (s/split-ws (s/trim (s/rstrip-nl line)))))
+    (check label (equal (nth 0 toks) "OK"))
+    (nth idx toks)))
+
+;; Send n consecutive ANN_PQ_CREATE flat l2 4 starts; each must reply OK with a token below 2^59.
+(def- ann-create-many ((fd i64) (i i64) (n i64) (ok bool)) -> bool (!net !try)
+  (if (fx>= i n)
+    ok
+    (let* ((h (ok-tok (cat "ann-create " (str i))
+                      (rpc fd (cat "V1 " (str (fx+ 200 i)) " ANN_PQ_CREATE flat l2 4")) 2))
+           (tok (fx- (parse-handle-int h) 576460752303423488)))
+      (ann-create-many fd (fx+ i 1) n
+                       (and ok (fx> tok 0) (fx< tok 576460752303423488))))))
+
+;; Decode the last four f32 values of a checkpoint file.
+(def- ckpt-vals ((data str)) -> (list f64)
+  (let ((len (len data)))
+    (list (f32-bits->f64 (bytes-u32-at data (fx- len 16)))
+          (f32-bits->f64 (bytes-u32-at data (fx- len 12)))
+          (f32-bits->f64 (bytes-u32-at data (fx- len 8)))
+          (f32-bits->f64 (bytes-u32-at data (fx- len 4))))))
+
+;; Check the four values are the matmul result, never the ADD result.
+(def- check-matmul-numerics ((label str) (data str)) -> bool
+  (progn
+    (check (cat label " length") (fx>= (len data) 16))
+    (let ((vals (ckpt-vals data)))
+      (check (cat label " v0") (f64= (nth 0 vals) 19.0))
+      (check (cat label " v1") (f64= (nth 1 vals) 22.0))
+      (check (cat label " v2") (f64= (nth 2 vals) 43.0))
+      (check (cat label " v3") (f64= (nth 3 vals) 50.0))
+      (check (cat label " not add") (not (f64= (nth 0 vals) 6.0)))
+      t)))
+
+;; Drive the full V1 session and return the socket and folder paths.
+(def- run-session ((fd i64) (sock str) (folder str)) -> bool (!net !try !fs !fs-ro !exec)
+  (progn
+    (expect-line "ping" (rpc fd "V1 1 PING") "OK 1 PONG")
+    (check "20 consecutive ANN_PQ_CREATE starts succeed"
+           (ann-create-many fd 0 20 t))
+    (expect-line "version" (rpc fd "V1 2 VERSION") "OK 2 1.0.0")
+    (let ((info (rpc fd "V1 3 INFO")))
+      (check "info backend" (s/starts-with (s/rstrip-nl info) "OK 3 backend=cpu"))
+      (check "info cpu" (s/contains (s/rstrip-nl info) "cpu=1"))
+      (check "info cuda" (s/contains (s/rstrip-nl info) "cuda=0"))
+      (check "info path" (s/contains (s/rstrip-nl info) folder)))
+    (let ((h0 (ok-tok "alloc" (rpc fd "V1 4 ALLOC f32 4") 2)))
+      (check "alloc random" (and (not (equal h0 "0")) (not (equal h0 "1"))))
+      (expect-line "get" (rpc fd (cat "V1 5 GET " h0)) (cat "OK 5 " h0 " 0 4 16"))
+      (let* ((ha (ok-tok "arange a" (rpc fd "V1 6 ARANGE f32 1 5") 2))
+             (hra (ok-tok "reshape a" (rpc fd (cat "V1 7 RESHAPE " ha " 2,2")) 2))
+             (hb (ok-tok "arange b" (rpc fd "V1 8 ARANGE f32 5 9") 2))
+             (hrb (ok-tok "reshape b" (rpc fd (cat "V1 9 RESHAPE " hb " 2,2")) 2))
+             (prod (ok-tok "matmul" (rpc fd (cat "V1 10 MATMUL " hra " " hrb)) 2)))
+        (expect-line "get product" (rpc fd (cat "V1 11 GET " prod)) (cat "OK 11 " prod " 0 4 16"))
+        (matmul-numeric-check fd prod 12)
+        (roundtrips fd 20)
+        (boundary fd 50)
+        (expect-line "free alloc" (rpc fd (cat "V1 60 FREE " h0)) "OK 60")
+        (expect-line "free a" (rpc fd (cat "V1 61 FREE " ha)) "OK 61")
+        (expect-line "free a reshaped" (rpc fd (cat "V1 62 FREE " hra)) "OK 62")
+        (expect-line "free b" (rpc fd (cat "V1 63 FREE " hb)) "OK 63")
+        (expect-line "free b reshaped" (rpc fd (cat "V1 64 FREE " hrb)) "OK 64")
+        (expect-line "free product" (rpc fd (cat "V1 65 FREE " prod)) "OK 65"))
+      (expect-line "free no arg" (rpc fd "V1 66 FREE") "ERR 66 0 ERR_PARSE FREE expects 1 handle")
+      (expect-line "free bad arg" (rpc fd "V1 67 FREE nope") "ERR 67 0 ERR_PARSE FREE expects 1 handle")
+      (expect-line "free max stale" (rpc fd "V1 68 FREE 18446744073709551615") "ERR 68 0 ERR_STALE_HANDLE stale handle")
+      (expect-line "get max stale" (rpc fd "V1 69 GET 18446744073709551615") "ERR 69 0 ERR_STALE_HANDLE stale handle")
+      (expect-line "alloc upper" (rpc fd "V1 70 ALLOC F32 4") "ERR 70 0 ERR_PARSE bad ALLOC args")
+      (expect-line "alloc arity" (rpc fd "V1 71 ALLOC f32") "ERR 71 0 ERR_PARSE bad ALLOC args")
+      (expect-line "alloc neg" (rpc fd "V1 72 ALLOC f32 -1") "ERR 72 0 ERR_PARSE bad ALLOC args")
+      (expect-line "alloc extra" (rpc fd "V1 73 ALLOC f32 2 2") "ERR 73 0 ERR_PARSE bad ALLOC args")
+      (expect-line "sync" (rpc fd "V1 74 SYNC") "OK 74")
+      (expect-line "unported slot" (rpc fd "V1 75 SLOT_INFO 1") "ERR 75 0 ERR_UNSUPPORTED SLOT_INFO not supported on CPU")
+      (expect-line "unported cuda vec bin" (rpc fd "V1 76 CUDA_VEC_BIN") "ERR 76 0 ERR_UNSUPPORTED CUDA_VEC_BIN not supported on CPU")
+      (expect-line "teardown extra" (rpc fd "V1 77 ST_TEARDOWN unexpected") "ERR 77 0 ERR_PARSE ST_TEARDOWN takes no args")
+      (expect-line "unknown verb" (rpc fd "V1 78 NO_SUCH_VERB x") "ERR 78 0 ERR_PARSE unknown verb")
+      (expect-line "unknown st verb" (rpc fd "V1 79 ST_NOPE") "ERR 79 0 ERR_PARSE unknown verb")
+      (expect-line "bad id hex" (rpc fd "V1 0x10 PING") "ERR 0 0 ERR_PARSE invalid req_id")
+      (expect-line "id overflow" (rpc fd "V1 18446744073709551616 PING") "ERR 0 0 ERR_PARSE invalid req_id")
+      (expect-line "malformed verb lower" (rpc fd "V1 80 ping") "ERR 80 0 ERR_PARSE malformed or overlong verb")
+      (expect-line "malformed verb underscore" (rpc fd "V1 81 PING_") "ERR 81 0 ERR_PARSE malformed or overlong verb")
+      (expect-line "vt rejected" (rpc-raw fd (cat "V1 82 PING" (bytes-byte 11) "x\n")) "ERR 82 0 ERR_PARSE malformed or overlong verb")
+      (expect-line "ff rejected" (rpc-raw fd (cat "V1 83 PING" (bytes-byte 12) "x\n")) "ERR 83 0 ERR_PARSE malformed or overlong verb")
+      (expect-line "cr rejected" (rpc-raw fd (cat "V1 84 PING" (bytes-byte 13) "\n")) "ERR 0 0 ERR_PARSE CR not allowed")
+      (expect-line "nul rejected" (rpc-raw fd (cat "V1 85 PING" (bytes-byte 0) "\n")) "ERR 0 0 ERR_PARSE NUL byte not allowed")
+      (split-joined-check fd)
+      t)))
+
+;; Save the matmul result via checkpoint and check its bytes.
+(def- matmul-numeric-check ((fd i64) (prod str) (base i64)) -> bool (!net !try !fs !fs-ro !exec)
+  (let ((path (pid-file "mm")))
+    (check "mm path" (stringp path))
+    (check "mm save" (s/starts-with (s/rstrip-nl (rpc fd (cat "V1 " (str base) " CKPT_SAVE " (or path "") " 7 1 m0 " prod))) "OK "))
+    (check-matmul-numerics "mm" (read-file (or path "")))
+    (sys-unlink (or path ""))
+    t))
+
+;; Live round trips for checkpoint, safetensors and GGUF families.
+(def- roundtrips ((fd i64) (base i64)) -> bool (!net !try !fs !fs-ro !exec)
+  (progn
+    (ckpt-roundtrip fd base)
+    (st-roundtrip fd (fx+ base 12))
+    (gguf-roundtrip fd (fx+ base 24))
+    t))
+
+;; Checkpoint save, verify, manifest and load round trip with two tensors (M9).
+(def- ckpt-roundtrip ((fd i64) (base i64)) -> bool (!net !try !fs !fs-ro !exec)
+  (let ((path (pid-file "ckpt")))
+    (check "ckpt path" (stringp path))
+    (let* ((fill1 (rpc fd (cat "V1 " (str (fx+ base 2)) " ARANGE f32 1 5")))
+           (h1 (ok-tok "ckpt arange1" fill1 2))
+           (fill2 (rpc fd (cat "V1 " (str (fx+ base 9)) " ARANGE f32 10 14")))
+           (h2 (ok-tok "ckpt arange2" fill2 2)))
+      (check "ckpt save2" (s/starts-with (s/rstrip-nl (rpc fd (cat "V1 " (str (fx+ base 3)) " CKPT_SAVE " (or path "") " 7 1 m0 " h1 " " h2))) "OK "))
+      (check "ckpt verify" (s/starts-with (s/rstrip-nl (rpc fd (cat "V1 " (str (fx+ base 4)) " CKPT_VERIFY " (or path "")))) "OK "))
+      (let ((manifest (rpc fd (cat "V1 " (str (fx+ base 5)) " CKPT_MANIFEST " (or path "")))))
+        (check "ckpt manifest" (s/starts-with (s/rstrip-nl manifest) "OK "))
+        (check "ckpt manifest version" (s/contains (s/rstrip-nl manifest) "version=1"))
+        (check "ckpt manifest step" (s/contains (s/rstrip-nl manifest) "step=7"))
+        (check "ckpt manifest 2t" (s/contains (s/rstrip-nl manifest) "tensors=2")))
+      (let ((loaded (rpc fd (cat "V1 " (str (fx+ base 6)) " CKPT_LOAD " (or path "")))))
+        (check "ckpt load" (s/starts-with (s/rstrip-nl loaded) "OK "))
+        (let ((toks (s/split-ws (s/trim (s/rstrip-nl loaded)))))
+          (check "ckpt load 2 handles" (fx= (len toks) 4))
+          (let ((nh1 (nth 2 toks)) (nh2 (nth 3 toks)))
+            (check "ckpt order differ" (not (equal nh1 nh2)))
+            (let ((vpath (pid-file "ckpt-order")))
+              (check "ckpt order path" (stringp vpath))
+              (check "ckpt order save" (s/starts-with (s/rstrip-nl (rpc fd (cat "V1 " (str (fx+ base 12)) " CKPT_SAVE " (or vpath "") " 7 1 m0 " nh1 " " nh2))) "OK "))
+              (let ((data (read-file (or vpath ""))))
+                (check "ckpt order len" (fx>= (len data) 32))
+                (check "ckpt order first" (f64= (f32-bits->f64 (bytes-u32-at data (fx- (len data) 32))) 1.0))
+                (check "ckpt order second" (f64= (f32-bits->f64 (bytes-u32-at data (fx- (len data) 16))) 10.0)))
+              (sys-unlink (or vpath "")))
+            (expect-line "ckpt loaded1 get" (rpc fd (cat "V1 " (str (fx+ base 7)) " GET " nh1)) (cat "OK " (str (fx+ base 7)) " " nh1 " 0 4 16"))
+            (expect-line "ckpt loaded1 free" (rpc fd (cat "V1 " (str (fx+ base 8)) " FREE " nh1)) (cat "OK " (str (fx+ base 8))))
+            (expect-line "ckpt loaded2 get" (rpc fd (cat "V1 " (str (fx+ base 10)) " GET " nh2)) (cat "OK " (str (fx+ base 10)) " " nh2 " 0 4 16"))
+            (expect-line "ckpt loaded2 free" (rpc fd (cat "V1 " (str (fx+ base 11)) " FREE " nh2)) (cat "OK " (str (fx+ base 11)))))))
+      (sys-unlink (or path ""))
+      t)))
+
+;; Safetensors save, open, list, info and load round trip.
+(def- st-roundtrip ((fd i64) (base i64)) -> bool (!net !try !fs !fs-ro !exec)
+  (let ((path (pid-file "st")))
+    (check "st path" (stringp path))
+    (let* ((alloc (rpc fd (cat "V1 " (str base) " ALLOC f32 4")))
+           (h (ok-tok "st alloc" alloc 2)))
+      (let ((begin (rpc fd (cat "V1 " (str (fx+ base 1)) " ST_SAVE_BEGIN " (or path "")))))
+        (check "st begin" (s/starts-with (s/rstrip-nl begin) "OK "))
+        (let ((wid (ok-tok "st wid" begin 2)))
+          (expect-line "st add" (rpc fd (cat "V1 " (str (fx+ base 2)) " ST_SAVE_ADD " wid " m " h)) (cat "OK " (str (fx+ base 2))))
+          (check "st commit" (s/starts-with (s/rstrip-nl (rpc fd (cat "V1 " (str (fx+ base 3)) " ST_SAVE_COMMIT " wid))) "OK ")))
+        (let ((open (rpc fd (cat "V1 " (str (fx+ base 4)) " ST_OPEN " (or path "")))))
+          (check "st open" (s/starts-with (s/rstrip-nl open) "OK "))
+          (let ((fid (ok-tok "st fid" open 2)))
+            (check "st list" (s/contains (s/rstrip-nl (rpc fd (cat "V1 " (str (fx+ base 5)) " ST_LIST " fid " 0 10"))) "m"))
+            (check "st info" (s/starts-with (s/rstrip-nl (rpc fd (cat "V1 " (str (fx+ base 6)) " ST_INFO " fid " m"))) "OK "))
+            (let ((load (rpc fd (cat "V1 " (str (fx+ base 7)) " ST_LOAD " fid " m f32"))))
+              (check "st load" (s/starts-with (s/rstrip-nl load) "OK "))
+              (let ((nh (ok-tok "st load h" load 2)))
+                (expect-line "st loaded free" (rpc fd (cat "V1 " (str (fx+ base 8)) " FREE " nh)) (cat "OK " (str (fx+ base 8))))))
+            (expect-line "st close" (rpc fd (cat "V1 " (str (fx+ base 9)) " ST_CLOSE " fid)) (cat "OK " (str (fx+ base 9)))))))
+      (sys-unlink (or path ""))
+      t)))
+
+;; GGUF save, open, list, info, load and close round trip.
+(def- gguf-roundtrip ((fd i64) (base i64)) -> bool (!net !try !fs !fs-ro !exec)
+  (let ((path (pid-file "gguf")))
+    (check "gguf path" (stringp path))
+    (let* ((alloc (rpc fd (cat "V1 " (str base) " ALLOC f32 4")))
+           (h (ok-tok "gguf alloc" alloc 2)))
+      (check "gguf save" (s/starts-with (s/rstrip-nl (rpc fd (cat "V1 " (str (fx+ base 1)) " GGUF_SAVE " (or path "") " w " h))) "OK "))
+      (let ((open (rpc fd (cat "V1 " (str (fx+ base 2)) " GGUF_OPEN " (or path "")))))
+        (check "gguf open" (s/starts-with (s/rstrip-nl open) "OK "))
+        (let ((gh (ok-tok "gguf handle" open 2)))
+          (check "gguf list" (s/contains (s/rstrip-nl (rpc fd (cat "V1 " (str (fx+ base 3)) " GGUF_LIST " gh))) "w"))
+          (check "gguf info" (s/contains (s/rstrip-nl (rpc fd (cat "V1 " (str (fx+ base 4)) " GGUF_INFO " gh " w"))) "nbytes="))
+          (let ((load (rpc fd (cat "V1 " (str (fx+ base 5)) " GGUF_LOAD " gh " w"))))
+            (check "gguf load" (s/starts-with (s/rstrip-nl load) "OK "))
+            (let ((nh (ok-tok "gguf load h" load 2)))
+              (expect-line "gguf loaded free" (rpc fd (cat "V1 " (str (fx+ base 6)) " FREE " nh)) (cat "OK " (str (fx+ base 6))))))
+          (expect-line "gguf close" (rpc fd (cat "V1 " (str (fx+ base 7)) " GGUF_CLOSE " gh)) (cat "OK " (str (fx+ base 7)) " 0")))
+      (sys-unlink (or path ""))
+      t))))
+
+;; Split line across two writes still yields one reply (M9: partial tail).
+(def- split-joined-check ((fd i64)) -> bool (!net !try)
+  (progn
+    (let ((w1 (xa-try (lambda () (unix-write-bounded fd "V1 910 PING" 30000)))))
+      (check "split write1" (and (eq (at w1 0) 'ok) (not (null (at w1 1)))))
+      (let ((w2 (xa-try (lambda () (unix-write-bounded fd "\n" 30000)))))
+        (check "split write2" (and (eq (at w2 0) 'ok) (not (null (at w2 1)))))
+        (let ((r (xa-try (lambda () (unix-read-line-bounded fd 16777216 30000)))))
+          (check "split read" (eq (at r 0) 'ok))
+          (expect-line "split ping" (at r 1) "OK 910 PONG"))))
+    (let ((w (xa-try (lambda () (unix-write-bounded fd "V1 911 PING\nV1 912 PING\n" 30000)))))
+      (check "joined write" (and (eq (at w 0) 'ok) (not (null (at w 1)))))
+      (let ((r1 (xa-try (lambda () (unix-read-line-bounded fd 16777216 30000)))))
+        (check "joined read1" (eq (at r1 0) 'ok))
+        (expect-line "joined ping1" (at r1 1) "OK 911 PONG"))
+      (let ((r2 (xa-try (lambda () (unix-read-line-bounded fd 16777216 30000)))))
+        (check "joined read2" (eq (at r2 0) 'ok))
+        (expect-line "joined ping2" (at r2 1) "OK 912 PONG")))
+    t))
+
+;; Abrupt disconnects must not kill the daemon (SIGPIPE ignored, M9).
+(def- sigpipe-check ((sock str)) -> bool (!net !try)
+  (progn
+    (sigpipe-once sock)
+    (sigpipe-once sock)
+    (sigpipe-once sock)
+    (let ((fd (connect-sock sock)))
+      (expect-line "after sigpipe" (rpc fd "V1 913 PING") "OK 913 PONG")
+      (unix-close fd))
+    t))
+
+;; One abrupt client: write once, close without reading.
+(def- sigpipe-once ((sock str)) -> bool (!net !try)
+  (let ((fd (connect-sock sock)))
+    (progn (xa-try (lambda () (unix-write-bounded fd "V1 1 PING\n" 30000)))
+           (unix-close fd)
+           t)))
+
+;; Long lines: above 1 KiB succeeds, exact cap succeeds.
+(def- boundary ((fd i64) (base i64)) -> bool (!net !try)
+  (progn
+    (expect-line "long 1k" (rpc fd (cat "V1 " (str base) " PING " (s/repeat "A" 2000))) (cat "OK " (str base) " PONG"))
+    (let ((prefix (cat "V1 " (str (fx+ base 1)) " PING ")))
+      (expect-line "long max" (rpc fd (cat prefix (s/repeat "B" (fx- 16777215 (len prefix))))) (cat "OK " (str (fx+ base 1)) " PONG")))
+    (expect-line "toks at cap" (rpc fd (cat "V1 " (str (fx+ base 2)) " PING " (s/repeat "B " 253))) (cat "OK " (str (fx+ base 2)) " PONG"))
+    (expect-line "toks over cap" (rpc fd (cat "V1 " (str (fx+ base 3)) " PING " (s/repeat "C " 297))) (cat "ERR " (str (fx+ base 3)) " 0 ERR_PARSE too many command tokens"))
+    t))
+
+;; Over cap line gets an error and the client is closed.
+(def- overcap-check ((sock str) (base i64)) -> bool (!net !try)
+  (let ((fd (connect-sock sock)))
+    (let ((prefix (cat "V1 " (str base) " PING ")))
+      (expect-line "over cap" (rpc fd (cat prefix (s/repeat "C" (fx- 16777216 (len prefix))))) "ERR 0 0 ERR_PARSE line exceeds max bytes"))
+    (unix-close fd)
+    t))
+
+;; Check the listening socket mode is exactly 0600.
+(def- check-sock-mode ((sock str)) -> bool (!fs-ro !try)
+  (let ((st (sys-lstat sock)))
+    (check "sock mode present" (not (null st)))
+    (check "sock mode 0600" (fx= (fxand (nth 2 st) 511) 384))
+    t))
+
+;; Reap the daemon on any failure so the runner never hangs.
+(def- reap-fail ((ph any)) -> bool (!exec !try)
+  (progn
+    (xa-try (lambda () (proc-kill-pgrp ph)))
+    (xa-try (lambda () (proc-wait ph)))
+    t))
+
+;; Spawn with argv, expect immediate refusal (no READY, non-zero exit, M9).
+(def- expect-refused ((exe str) (argv (list str))) -> bool (!exec !try)
+  (let ((sp (xa-try (lambda () (proc-spawn-pgrp (append (list exe) argv))))))
+    (check "refused spawn" (eq (at sp 0) 'ok))
+    (let* ((ph (at sp 1))
+           (w (xa-try (lambda () (proc-wait ph)))))
+      (check "refused wait" (eq (at w 0) 'ok))
+      (check "refused nonzero" (fx> (at w 1) 0))
+      t)))
+
+;; Spawn, PING and SHUTDOWN, expecting exit zero (env/flag cases, M7).
+(def- expect-serve ((exe str) (envs (list str)) (args (list str))) -> bool (!exec !try !net !fs !fs-ro)
+  (let* ((spq (spawn-env exe envs args))
+         (ph (car spq))
+         (parts (cdr spq)))
+    (unwind-protect
+      (let ((sock (nth 1 parts)) (folder (nth 2 parts)))
+        (let ((fd (connect-sock sock)))
+          (expect-line "serve ping" (rpc fd "V1 1 PING") "OK 1 PONG")
+          (expect-line "serve bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
+          (unix-close fd))
+        (let ((w (xa-try (lambda () (proc-wait ph)))))
+          (check "serve wait" (eq (at w 0) 'ok))
+          (check "serve exit" (fx= (at w 1) 0))
+          (check "serve cleaned sock" (null (sys-lstat sock)))
+          (check "serve cleaned dir" (null (sys-lstat folder)))
+          t))
+      (reap-fail ph))))
+
+;; Signal the daemon via a shell wrapper and expect exit zero + cleanup (H1).
+(def- expect-signal ((exe str) (sig str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((tmp (pid-dir "sig")))
+    (check "sig tmpdir" (stringp tmp))
+    (let* ((log (cat (or tmp "") "/sig.log"))
+           (cmd (cat "\"$1\" --backend cpu >\"$2\" 2>&1 & pid=$!\n"
+                     "n=0; while test $n -lt 100; do if grep -q '^READY ' \"$2\" 2>/dev/null; then break; fi; n=$((n+1)); sleep 0.05; done\n"
+                     "sock=$(awk '{print $2}' \"$2\"); folder=$(awk '{print $3}' \"$2\"); kill -" sig " \"$pid\"; wait \"$pid\"; rc=$?; "
+                     "test $rc -eq 0 || exit 11; test ! -e \"$sock\" || exit 12; test ! -e \"$folder\" || exit 13; exit 0"))
+           (r (sh/exec-cmd (list "timeout" "20" "sh" "-c" cmd "sh" exe log) "")))
+      (check (cat "signal " sig) (fx= (at r 0) 0))
+      (sh/rm-rf (or tmp ""))
+      t)))
+
+;; Dead alien-ml-rt.* dirs are swept via flock; live busy dirs stay (H1/H2/M6/L1/L2).
+(def- stale-sweep-check ((exe str)) -> bool (!fs !fs-ro !exec !try !net)
+  (let ((fake (sh/mktemp-dir (cat "alien-ml-rt." (str (test-pid))))))
+    (check "sweep fake" (stringp fake))
+    (let ((sock (cat (or fake "") "/rt.sock")) (lock (cat (or fake "") "/.lock")))
+      (write-file sock "junk")
+      (write-file lock "")
+      (check "sweep fake sock" (not (null (sys-lstat sock))))
+      (check "sweep fake lock" (not (null (sys-lstat lock))))
+      (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq)))
+        (unwind-protect
+          (let ((live-sock (nth 1 parts)))
+            (check "sweep removed" (null (sys-lstat (or fake ""))))
+            (let ((fd (connect-sock live-sock)))
+              (expect-line "sweep ping" (rpc fd "V1 1 PING") "OK 1 PONG")
+              (expect-line "sweep bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
+              (unix-close fd))
+            (let ((w (xa-try (lambda () (proc-wait ph)))))
+              (check "sweep exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+              t))
+          (reap-fail ph))))
+    (sh/rm-rf (or fake ""))))
+
+;; Busy live daemon is never swept by parallel starts (H1/H2).
+(def- busy-sweep-check ((exe str)) -> bool (!fs !fs-ro !exec !try !net)
+  (let* ((spqA (spawn-daemon exe)) (phA (car spqA)) (partsA (cdr spqA)))
+    (unwind-protect
+      (let ((fdA (connect-sock (nth 1 partsA))))
+        (expect-line "busy ping" (rpc fdA "V1 1 PING") "OK 1 PONG")
+        (let* ((spqB (spawn-daemon exe)) (phB (car spqB)) (partsB (cdr spqB)))
+          (let ((fdB (connect-sock (nth 1 partsB))))
+            (expect-line "parallel ping" (rpc fdB "V1 1 PING") "OK 1 PONG")
+            (expect-line "parallel bye" (rpc fdB "V1 99 SHUTDOWN") "OK 99 BYE")
+            (unix-close fdB))
+          (let ((wB (xa-try (lambda () (proc-wait phB)))))
+            (check "parallel exit" (and (eq (at wB 0) 'ok) (fx= (at wB 1) 0)))))
+        (check "busy folder kept" (not (null (sys-lstat (nth 2 partsA)))))
+        (expect-line "busy still alive" (rpc fdA "V1 2 PING") "OK 2 PONG")
+        (expect-line "busy bye" (rpc fdA "V1 99 SHUTDOWN") "OK 99 BYE")
+        (unix-close fdA)
+        (let ((wA (xa-try (lambda () (proc-wait phA)))))
+          (check "busy exit" (and (eq (at wA 0) 'ok) (fx= (at wA 1) 0)))
+          t))
+      (reap-fail phA))))
+
+;; First ALLOC handle of one fresh daemon.
+(def- first-handle ((exe str)) -> str (!exec !try !net !fs !fs-ro)
+  (let* ((spq (spawn-daemon exe))
+         (ph (car spq))
+        (parts (cdr spq)))
+    (unwind-protect
+      (let* ((fd (connect-sock (nth 1 parts)))
+             (h (ok-tok "first alloc" (rpc fd "V1 1 ALLOC f32 4") 2)))
+        (expect-line "first bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
+        (unix-close fd)
+        (let ((w (xa-try (lambda () (proc-wait ph)))))
+          (check "first exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+          h))
+      (reap-fail ph))))
+
+;; Two daemons never share handles (H2).
+(def- isolation-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+  (let ((h1 (first-handle exe)) (h2 (first-handle exe)))
+    (check "isolation differ" (not (equal h1 h2)))
+    (check "isolation nonzero" (and (not (equal h1 "1")) (not (equal h2 "1"))))
+    t))
+
+;; One pipelined ALLOC batch: write n lines at once, drain n replies (OK or ERR_OOM both consume a handle).
+(def- pipe-alloc-batch ((fd i64) (n i64) (id i64)) -> bool (!net !try)
+  (let* ((batch (build-alloc-batch n id))
+         (w (xa-try (lambda () (unix-write-bounded fd batch 30000)))))
+    (check "pipe write" (and (eq (at w 0) 'ok) (not (null (at w 1)))))
+    (pipe-drain fd n 0)))
+
+(def- pipe-drain ((fd i64) (n i64) (i i64)) -> bool (!net !try)
+  (if (fx>= i n) t
+    (let ((r (xa-try (lambda () (unix-read-line-bounded fd 16777216 30000)))))
+      (check "pipe drain" (eq (at r 0) 'ok))
+      (pipe-drain fd n (fx+ i 1)))))
+
+(def- build-alloc-batch ((n i64) (id i64)) -> str
+  (build-alloc-loop (strbuf-new (fx* n 26)) 0 n id))
+
+(def- build-alloc-loop ((sb !strbuf) (i i64) (n i64) (id i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (build-alloc-loop (strbuf-push-str! sb (cat "V1 " (str id) " ALLOC f32 0\n")) (fx+ i 1) n id)))
+
+;; Advance handle counter past the 16,777,216 block. Each pipelined ALLOC consumes a handle
+;; (live or table-full error); after the wrap the next live handle proves the +176 tag (huge, never 1).
+(def- wrap-handles ((fd i64) (left i64)) -> bool (!net !try)
+  (if (fx<= left 0) t
+    (let ((batch (if (fx> left 1000) 1000 left)))
+      (progn (pipe-alloc-batch fd batch 1) (wrap-handles fd (fx- left batch))))))
+
+;; Daemon A handle must fail GET on daemon B, and post-wrap handles prove the +176 tag.
+(def- cross-handle-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+  (let* ((spqA (spawn-daemon exe)) (phA (car spqA)) (partsA (cdr spqA)) (spqB (spawn-daemon exe)) (phB (car spqB)) (partsB (cdr spqB)))
+    (unwind-protect
+      (let* ((fdA (connect-sock (nth 1 partsA))) (fdB (connect-sock (nth 1 partsB)))
+             (hA0 (ok-tok "cross base" (rpc fdA "V1 1 ALLOC f32 0") 2))
+             (hA0-int (parse-handle-int hA0)))
+        (check "cross base huge" (fx> hA0-int 1000000))
+        (check "cross base nonzero" (not (fx= hA0-int 1)))
+        ;; Advance past the block: 16,777,217 total handles (1 already, 16,777,216 more).
+        (wrap-handles fdA 16777216)
+        ;; Free one live handle so the next ALLOC is the post-wrap handle.
+        (expect-line "wrap free" (rpc fdA (cat "V1 2 FREE " hA0)) "OK 2")
+        (let* ((hWrap (ok-tok "wrap handle" (rpc fdA "V1 3 ALLOC f32 0") 2))
+              (hWrap-int (parse-handle-int hWrap)))
+          (check "wrap huge" (fx> hWrap-int 1000000))
+          (check "wrap not small" (not (equal hWrap "1")))
+          ;; Wrap B as well: post-wrap handles must differ (tag at +176), never collide.
+          (let* ((hB0 (ok-tok "cross base B" (rpc fdB "V1 10 ALLOC f32 0") 2))
+                 (hB0-int (parse-handle-int hB0)))
+            (check "cross base B huge" (fx> hB0-int 1000000))
+            (check "cross bases differ" (not (= hA0-int hB0-int)))
+            (wrap-handles fdB 16777216)
+            (expect-line "wrap free B" (rpc fdB (cat "V1 11 FREE " hB0)) "OK 11")
+            (let* ((hWrapB (ok-tok "wrap handle B" (rpc fdB "V1 12 ALLOC f32 0") 2))
+                   (hWrapB-int (parse-handle-int hWrapB)))
+              (check "wrap huge B" (fx> hWrapB-int 1000000))
+              (check "wrap differ" (not (= hWrap-int hWrapB-int)))
+              (check "wrap strings differ" (not (equal hWrap hWrapB)))
+              (let ((res (rpc fdB (cat "V1 5 GET " hWrap))))
+                (check "wrap cross stale" (s/contains (s/rstrip-nl res) "ERR_STALE_HANDLE")))
+              (let ((res0 (rpc fdB (cat "V1 6 GET " hA0))))
+                (check "base cross stale" (s/contains (s/rstrip-nl res0) "ERR_STALE_HANDLE")))
+              (let ((res1 (rpc fdA (cat "V1 13 GET " hWrapB))))
+                (check "wrap cross stale rev" (s/contains (s/rstrip-nl res1) "ERR_STALE_HANDLE"))))))
+        (expect-line "cross bye A" (rpc fdA "V1 99 SHUTDOWN") "OK 99 BYE")
+        (expect-line "cross bye B" (rpc fdB "V1 99 SHUTDOWN") "OK 99 BYE")
+        (unix-close fdA) (unix-close fdB)
+        (let ((wA (xa-try (lambda () (proc-wait phA)))) (wB (xa-try (lambda () (proc-wait phB)))))
+          (check "cross exit A" (and (eq (at wA 0) 'ok) (fx= (at wA 1) 0)))
+          (check "cross exit B" (and (eq (at wB 0) 'ok) (fx= (at wB 1) 0)))
+          t))
+      (progn (reap-fail phA) (reap-fail phB)))))
+;; Spawn without reading READY (for concurrent starts).
+(def- spawn-only ((exe str)) -> any (!exec !try)
+  (let ((sp (xa-try (lambda () (proc-spawn-pgrp (list exe "--backend" "cpu"))))))
+    (if (not (eq (at sp 0) 'ok)) (error "parallel spawn failed") (at sp 1))))
+
+;; Read READY concurrently-spawned daemon; failure means bind/listen failed or swept (ml-1).
+(def- read-ready-parts ((ph any)) -> (list str) (!exec !try)
+  (let ((rl (xa-try (lambda () (proc-read-line ph)))))
+    (if (or (not (eq (at rl 0) 'ok)) (null (at rl 1)))
+      (error "parallel READY failed (bind/listen failed or swept)")
+      (let ((parts (s/split-ws (s/trim (at rl 1)))))
+        (check "parallel READY parts" (fx= (len parts) 4))
+        (check "parallel READY tag" (equal (nth 0 parts) "READY"))
+        (check "parallel READY backend" (equal (nth 3 parts) "cpu"))
+        parts))))
+
+;; One parallel daemon serve cycle.
+(def- parallel-serve ((ph any) (sock str) (folder str)) -> bool (!exec !try !net !fs !fs-ro)
+  (let ((fd (connect-sock sock)))
+    (expect-line "parallel ping" (rpc fd "V1 1 PING") "OK 1 PONG")
+    (expect-line "parallel bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
+    (unix-close fd)
+    (let ((w (xa-try (lambda () (proc-wait ph)))))
+      (check "parallel exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+      (check "parallel cleaned sock" (null (sys-lstat sock)))
+      (check "parallel cleaned dir" (null (sys-lstat folder)))
+      t)))
+
+;; Sleep via shell (no FFI); for staggered spawns.
+(def- test-sleep ((secs str)) -> bool (!exec !try)
+  (let ((r (sh/exec-cmd (list "timeout" "10" "sleep" secs) "")))
+    (check "test sleep" (fx= (at r 0) 0))
+    t))
+
+;; Staggered starts: all 4 staggered daemons must reach READY and serve without
+;; interfering with each other's startup sweep. Note: reversing lock-before-rename
+;; requires a pause before flock (for example a scheduler pause or injected delay)
+;; to trigger reliably.
+(def- parallel-one ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+  (let ((p0 (spawn-only exe)))
+    (test-sleep "0.2")
+    (let ((p1 (spawn-only exe)))
+      (test-sleep "1.2")
+      (let ((p2 (spawn-only exe)))
+        (test-sleep "1.2")
+        (let ((p3 (spawn-only exe)))
+          (unwind-protect
+            (let* ((a0 (read-ready-parts p0)) (a1 (read-ready-parts p1)) (a2 (read-ready-parts p2)) (a3 (read-ready-parts p3)))
+              (parallel-serve p0 (nth 1 a0) (nth 2 a0))
+              (parallel-serve p1 (nth 1 a1) (nth 2 a1))
+              (parallel-serve p2 (nth 1 a2) (nth 2 a2))
+              (parallel-serve p3 (nth 1 a3) (nth 2 a3))
+              t)
+            (progn (reap-fail p0) (reap-fail p1) (reap-fail p2) (reap-fail p3))))))))
+
+(def- parallel-loop ((exe str) (round i64)) -> bool (!exec !try !net !fs !fs-ro)
+  (if (fx>= round 3) t (progn (parallel-one exe) (parallel-loop exe (fx+ round 1)))))
+
+;; Staggered concurrent startup: 3 rounds of 4 staggered starts must all serve.
+;; Reversing lock-before-rename shows reliably only with a pause before flock.
+(def- lock-rename-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+  (parallel-loop exe 0))
+
+(def- no-lock-check ((exe str)) -> bool (!fs !fs-ro !exec !try !net)
+  (let ((fake (sh/mktemp-dir (cat "alien-ml-rt." (str (test-pid)))))) (check "no-lock fake" (stringp fake)) (let ((sock (cat (or fake "") "/rt.sock"))) (write-file sock "junk") (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq))) (unwind-protect (let ((live (nth 1 parts))) (check "no-lock kept" (not (null (sys-lstat (or fake ""))))) (let ((fd (connect-sock live))) (expect-line "no-lock ping" (rpc fd "V1 1 PING") "OK 1 PONG") (expect-line "no-lock bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE") (unix-close fd)) (let ((w (xa-try (lambda () (proc-wait ph))))) (check "no-lock exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0))) t)) (reap-fail ph)))) (sh/rm-rf (or fake ""))))
+;; alien-ml-rt-results (no dot) with a .lock file must stay; removing the dot check would delete it.
+(def- prefix-dot-check ((exe str)) -> bool (!fs !fs-ro !exec !try !net)
+  (let ((res (sh/mktemp-dir (cat "alien-ml-rt-results-" (str (test-pid)))))) (check "prefix res" (stringp res)) (let ((sock (cat (or res "") "/rt.sock")) (lock (cat (or res "") "/.lock"))) (write-file sock "junk") (write-file lock "") (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq))) (unwind-protect (let ((live (nth 1 parts))) (check "prefix kept" (not (null (sys-lstat (or res ""))))) (let ((fd (connect-sock live))) (expect-line "prefix ping" (rpc fd "V1 1 PING") "OK 1 PONG") (expect-line "prefix bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE") (unix-close fd)) (let ((w (xa-try (lambda () (proc-wait ph))))) (check "prefix exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0))) t)) (reap-fail ph)))) (sh/rm-rf (or res ""))))
+
+;; Socket path over sun_path exits 1 and removes the session dir (M3).
+(def- long-path-check ((exe str)) -> bool (!exec !try !fs !fs-ro)
+  (let ((tmp (pid-dir "long")))
+    (check "long tmpdir" (stringp tmp))
+    (unwind-protect
+      (let ((long (cat (or tmp "") "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
+        (check "long mkdir" (sh/mkdir-p long))
+        (let ((sp (xa-try (lambda () (proc-spawn-pgrp (list "/usr/bin/env" (cat "TMPDIR=" long) exe "--backend" "cpu"))))))
+          (check "long spawn" (eq (at sp 0) 'ok))
+          (let* ((ph (at sp 1))
+                 (w (xa-try (lambda () (proc-wait ph)))))
+            (check "long wait" (eq (at w 0) 'ok))
+            (check "long exit1" (fx= (at w 1) 1))
+            (let ((left (sys-readdir (or long ""))))
+              (check "long no leak" (or (null left) (fx= (length (or left nil)) 0)))
+              t))))
+      (sh/rm-rf (or tmp "")))))
+
+;; TMPDIR length gate: exact 70-char TMPDIR serves, overlong fails (PID-based, L2).
+(def- tmpdir-long-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+  (let* ((pfx (cat "/tmp/p3-wire-" (str (test-pid)) "-")) (t70 (cat pfx (s/repeat "a" (fx- 70 (len pfx))))))
+    (check "t70 len" (fx= (len t70) 70))
+    (let ((long70 t70))
+      (check "long70 mkdir" (sh/mkdir-p long70))
+      (check "long70 len" (fx= (len long70) 70))
+      (let* ((spq (spawn-env exe (list (cat "TMPDIR=" long70)) (list "--backend" "cpu"))) (ph (car spq)) (parts (cdr spq)))
+        (unwind-protect
+          (let ((fd (connect-sock (nth 1 parts))))
+            (expect-line "t70 ping" (rpc fd "V1 1 PING") "OK 1 PONG")
+            (expect-line "t70 bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
+            (unix-close fd)
+            (let ((w (xa-try (lambda () (proc-wait ph)))))
+              (check "t70 exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+              t))
+          (reap-fail ph))))
+    (sh/rm-rf (or t70 ""))
+    (let* ((pfx90 (cat "/tmp/p3-wire-" (str (test-pid)) "-t90-")) (t90 (cat pfx90 (s/repeat "b" (fx- 90 (len pfx90))))))
+      (check "t90 len" (fx= (len t90) 90))
+      (let ((long90 (cat (or t90 "") "/" (s/repeat "c" 70))))
+        (check "long90 mkdir" (sh/mkdir-p long90))
+      (check "long90 len" (fx>= (len long90) 90))
+        (let ((sp (xa-try (lambda () (proc-spawn-pgrp (list "/usr/bin/env" (cat "TMPDIR=" long90) exe "--backend" "cpu"))))))
+          (check "long90 spawn" (eq (at sp 0) 'ok))
+          (let* ((ph2 (at sp 1)) (w2 (xa-try (lambda () (proc-wait ph2)))))
+            (check "long90 wait" (eq (at w2 0) 'ok))
+            (check "long90 exit1" (fx= (at w2 1) 1))
+            t)))
+      (sh/rm-rf (or t90 "")))))
+(def- tmpdir-space-check ((exe str)) -> bool (!exec !try)
+  (let ((sp (xa-try (lambda () (proc-spawn-pgrp (list "/usr/bin/env" "TMPDIR=/tmp/has space" exe "--backend" "cpu"))))))
+    (check "space spawn" (eq (at sp 0) 'ok))
+    (let* ((ph (at sp 1))
+           (w (xa-try (lambda () (proc-wait ph)))))
+      (check "space wait" (eq (at w 0) 'ok))
+      (check "space exit1" (fx= (at w 1) 1))
+      t)))
+
+;; Verify TBE_FWD returns a valid handle via the CPU dispatcher (H3).
+(def- tbe-fwd-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+  (let* ((spq (spawn-daemon exe))
+         (ph (car spq))
+         (parts (cdr spq)))
+    (unwind-protect
+      (let ((fd (connect-sock (nth 1 parts))))
+        (let* ((w (ok-tok "tbe w" (rpc fd "V1 1 ALLOC f32 0") 2))
+               (ro (ok-tok "tbe ro" (rpc fd "V1 2 ALLOC i64 2") 2))
+               (ix (ok-tok "tbe ix" (rpc fd "V1 3 ALLOC i32 0") 2))
+               (bo (ok-tok "tbe bo" (rpc fd "V1 4 ALLOC i64 2") 2))
+               (h (ok-tok "tbe fwd" (rpc fd (cat "V1 5 TBE_FWD " w " " ro " " ix " " bo " none 0 1 1 0")) 2)))
+          (check "tbe handle" (and (stringp h) (not (equal h "")) (not (equal h "0"))))
+          (expect-line "tbe get" (rpc fd (cat "V1 6 GET " h)) (cat "OK 6 " h " 0 0 0"))
+          (expect-line "tbe free" (rpc fd (cat "V1 7 FREE " h)) "OK 7")
+          (expect-line "tbe free w" (rpc fd (cat "V1 8 FREE " w)) "OK 8")
+          (expect-line "tbe free ro" (rpc fd (cat "V1 9 FREE " ro)) "OK 9")
+          (expect-line "tbe free ix" (rpc fd (cat "V1 10 FREE " ix)) "OK 10")
+          (expect-line "tbe free bo" (rpc fd (cat "V1 11 FREE " bo)) "OK 11"))
+        (expect-line "tbe bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
+        (unix-close fd)
+        (let ((w (xa-try (lambda () (proc-wait ph)))))
+          (check "tbe exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+          t))
+      (reap-fail ph))))
+
+;; Checkpoint with 300 tensors exercises the lifted CKPT_SAVE cap (M5).
+(def- ckpt300-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+  (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq)))
+    (unwind-protect
+      (let* ((fd (connect-sock (nth 1 parts)))
+             (path (pid-file "300")))
+        (check "300 path" (stringp path))
+        (let ((hs (alloc-many fd 0 300 nil)))
+          (check "300 count alloc" (fx= (length hs) 300))
+          (let ((s (join-handles hs "")))
+            (check "300 save" (s/starts-with (s/rstrip-nl (rpc fd (cat "V1 20 CKPT_SAVE " (or path "") " 1 0 m0 " s))) "OK "))
+            (let ((load (rpc fd (cat "V1 21 CKPT_LOAD " (or path "")))))
+              (check "300 load" (s/starts-with (s/rstrip-nl load) "OK "))
+              (let ((toks (s/split-ws (s/trim (s/rstrip-nl load)))))
+                (check "300 count" (fx= (len toks) 302))
+                (let ((tk (nth 2 toks)))
+                  (expect-line "300 get" (rpc fd (cat "V1 22 GET " tk)) (cat "OK 22 " tk " 0 1 4"))
+                  (expect-line "300 free" (rpc fd (cat "V1 23 FREE " tk)) "OK 23"))
+                (let ((tk2 (nth 3 toks)))
+                  (expect-line "300 get2" (rpc fd (cat "V1 24 GET " tk2)) (cat "OK 24 " tk2 " 0 1 4"))
+                  (expect-line "300 free2" (rpc fd (cat "V1 25 FREE " tk2)) "OK 25"))))))
+        (sys-unlink (or path ""))
+        (expect-line "300 bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
+        (unix-close fd)
+        (let ((w (xa-try (lambda () (proc-wait ph)))))
+          (check "300 exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+          t))
+      (reap-fail ph))))
+
+;; First n handles of hs, preserving order.
+(def- take-n ((hs (list str)) (n i64) (acc (list str))) -> (list str)
+  (if (or (null hs) (fx>= (length acc) n)) (reverse acc) (take-n (cdr hs) n (cons (car hs) acc))))
+
+;; CKPT_SAVE exact token cap: 4096 tokens PASS, 4097 tokens FAIL (L1).
+(def- ckpt-cap-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+  (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq)))
+    (unwind-protect
+      (let* ((fd (connect-sock (nth 1 parts))) (cap-path (pid-file "cap")))
+        (check "cap path" (stringp cap-path))
+        (let ((hs (alloc-many fd 0 4090 nil)))
+          (check "cap allocs" (fx= (length hs) 4090))
+          (let ((hs4089 (take-n hs 4089 nil)))
+            (check "cap 4096 pass" (s/starts-with (s/rstrip-nl (rpc fd (cat "V1 30 CKPT_SAVE " (or cap-path "") " 1 0 m0 " (join-handles hs4089 "")))) "OK "))
+            (expect-line "cap 4097 fail" (rpc fd (cat "V1 31 CKPT_SAVE " (or cap-path "") " 1 0 m0 " (join-handles hs ""))) "ERR 31 0 ERR_PARSE too many command tokens")))
+        (sys-unlink (or cap-path ""))
+        (expect-line "cap bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
+        (unix-close fd)
+        (let ((w (xa-try (lambda () (proc-wait ph)))))
+          (check "cap exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+          t))
+      (reap-fail ph))))
+
+;; Entry point: build, spawn, dial, serve, reap and verify cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !net !try !ffi)
+  (let* ((exe (build-daemon)) (spq (spawn-daemon exe)) (ph (car spq))
+         (parts (cdr spq)) (sock (nth 1 parts)) (folder (nth 2 parts)))
+    (unwind-protect
+      (let ((sock-st (check-sock-mode sock)))
+        (check "folder exists" (not (null (sys-lstat folder))))
+        (let ((fd (connect-sock sock)))
+          (run-session fd sock folder)
+          (tbe-fwd-check exe)
+          (unix-close fd)
+          (sigpipe-check sock)
+          (let ((fd2 (connect-sock sock)))
+            (expect-line "second client ping" (rpc fd2 "V1 90 PING") "OK 90 PONG")
+            (unix-close fd2)
+            (let ((fd3 (connect-sock sock)))
+              (expect-line "eof ping" (rpc fd3 "V1 91 PING") "OK 91 PONG")
+              (unix-close fd3)
+              (overcap-check sock 92)
+              (let ((fd4 (connect-sock sock)))
+                (expect-line "after overcap" (rpc fd4 "V1 93 PING") "OK 93 PONG")
+                (expect-line "shutdown" (rpc fd4 "V1 99 SHUTDOWN") "OK 99 BYE")
+                (unix-close fd4)))))
+        (let ((w (xa-try (lambda () (proc-wait ph)))))
+          (check "proc-wait" (eq (at w 0) 'ok))
+          (check "exit zero" (fx= (at w 1) 0))
+          (check "socket cleaned" (null (sys-lstat sock)))
+          (check "folder cleaned" (null (sys-lstat folder)))
+          (expect-refused exe (list "--backend" "cuda"))
+          (expect-refused exe (list "--backend" "metal"))
+          (expect-refused exe (list "--backend" "vulkan"))
+          (expect-serve exe (list "ALIEN_ML_TF32=1") (list "--backend" "cpu" "--device" "1"))
+          (expect-serve exe (list "ALIEN_ML_CU_POOL_MAX_MB=zz" "ALIEN_ML_TF32=1") (list "--backend" "cpu"))
+          (expect-signal exe "TERM")
+          (expect-signal exe "INT")
+          (stale-sweep-check exe)
+          (busy-sweep-check exe)
+          (isolation-check exe)
+          (cross-handle-check exe)
+          (lock-rename-check exe)
+          (no-lock-check exe)
+          (prefix-dot-check exe)
+          (long-path-check exe)
+          (tmpdir-long-check exe)
+          (tmpdir-space-check exe)
+          (ckpt300-check exe)
+          (ckpt-cap-check exe)
+          (sh/rm-rf (sh/dirname exe))
+          (print "[PASS] p3_wire_cli_entry_uds: daemon over real UDS")
+          0))
+      (reap-fail ph))))
