@@ -1,0 +1,608 @@
+;;; RFC 6265 checked-cookie conformance, injection attacks, canaries, reuse,
+;;; exhaustive byte classifiers, differential HTTP parser and zero-GC probes.
+(import cookie_checked :as c)
+(import http.http1 :as http)
+(import result :as r)
+
+;; Turn a byte literal into a borrowable vector.
+(def- fill ((s str) (d !u8-vec) (i i64)) -> !u8-vec
+  (if (fx= i (len s)) d (fill s (u8-vec-set d i (byte s i)) (fx+ i 1))))
+
+;; Raw bytes, not a Unicode transcoding operation.
+(def- wire ((s str)) -> u8-vec (fill s (u8-vec-make (len s) 0) 0))
+
+;; Fail with exact context rather than returning a false success marker.
+(def- eqn ((label str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat label " got=" (str got) " want=" (str want)))))
+
+;; Predicate assertions share the exact failure discipline.
+(def- check ((label str) (ok bool)) -> i64 (if ok 0 (error label)))
+
+;; Check all metadata/destination canaries without allocating snapshots.
+(def- slots ((m &i64-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx= i e) (and (fx= (i64-vec-ref m i) v) (slots m (fx+ i 1) e v))))
+
+;; Byte canaries bracket nonzero write cursors and short destination refusals.
+(def- bytes ((b &u8-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx= i e) (and (fx= (u8-vec-ref b i) v) (bytes b (fx+ i 1) e v))))
+
+;; Compare a byte slice against exact canonical wire text.
+(def- match-wire ((b &u8-vec) (p i64) (s str) (i i64)) -> bool
+  (or (fx= i (len s)) (and (fx= (u8-vec-ref b (fx+ p i)) (byte s i)) (match-wire b p s (fx+ i 1)))))
+
+;; Every wire refusal is exercised at a nonzero source offset, including emitter
+;; preflight and all 12 metadata reset slots plus two untouched tail canaries.
+(def- refusal ((s str) (response bool) (pairs i64) (attrs i64) (limit i64) (rc i64) (off i64)) -> i64
+  (let* ((b (wire (cat "XX" s "\r\n"))) (e (fx+ 2 (len s)))
+         ((m !i64-vec) (i64-vec-make 14 99)))
+    (bind ((got i64) (meta i64-vec))
+      (if response (c/set-cookie-validate-into b 2 e attrs limit t m)
+        (c/cookie-validate-header-into b 2 e pairs limit m))
+      (progn
+        (eqn s got rc) (eqn "meta rc" (i64-vec-ref meta 0) rc)
+        (eqn "absolute offset" (i64-vec-ref meta 1) (fx+ 2 off))
+        (check "reset mid-refusal" (slots meta 2 12 0)) (check "meta tail canaries" (slots meta 12 14 99))
+        (if response
+          (let (((aff !u8-vec) (c/set-cookie-emit-buffer-into b 2 e attrs limit t (u8-vec-make 512 165) 3)))
+            (+ (check "affine response refusal untouched" (bytes aff 0 512 165))
+               (bind ((wr i64) (dst u8-vec)) (c/set-cookie-emit-into b 2 e attrs limit t (u8-vec-make 512 165) 3)
+                 (+ (eqn "invalid response emit" wr -1) (check "response refusal untouched" (bytes dst 0 512 165)))))) 0)))))
+
+;; Build a long LDH label/domain without confusing the UTF-8 string length.
+(def- repeat-a ((n i64)) -> str
+  (if (fx<= n 0) "" (cat "a" (repeat-a (fx- n 1)))))
+
+;; Label and total-length fences, exact budgets, strict-subset and name boundaries.
+(def- boundaries () -> i64
+  (let* ((l63 (repeat-a 63)) (d253 (cat l63 "." l63 "." l63 "." (repeat-a 61)))
+         (b (wire "a=b; c=d")))
+    (+ (response (cat "a=b; Domain=" l63) t t)
+       (response (cat "a=b; Domain=" l63 "a") t nil)
+       (response (cat "a=b; Domain=" d253) t t)
+       (response (cat "a=b; Domain=." d253) t t)
+       (response (cat "a=b; Domain=" d253 "a") t nil)
+       (refusal (cat "a=b; Domain=-" d253) t 0 4 512 -11 12)
+       (response "a=b; Max-Age=1000000000000000000" t t)
+       (check "exact pair/length budgets" (c/cookie-header-valid? b 0 8 2 8))
+       (check "empty refused" (not (c/cookie-header-valid? b 0 0 2 8)))
+       (check "zero-attr exact budget" (c/set-cookie-valid? (wire "a=b") 0 3 0 3 t))
+       (eqn "zero-attr exact size" (c/set-cookie-wire-size (wire "a=b") 0 3 0 3 t) 3)
+       (refusal "a=b" nil 0 0 3 -3 0)
+       (refusal "a=b" nil 1 0 0 -2 0)
+       (refusal "a=b; Secure" t 0 1 3 -2 3)
+       (refusal "a=b; Secure; HttpOnly" t 0 1 99 -8 13)
+       (refusal "a=b; Secure" t 0 4 10 -2 10)
+       (refusal "a=b" t 0 4 2 -2 2)
+       (refusal "=b" t 0 4 99 -4 0)
+       (refusal "a" t 0 4 99 -5 1)
+       (refusal "a=b\\" t 0 4 99 -6 3)
+       (refusal "a=b; Path=/\r\nX=x" t 0 4 99 -7 11)
+       (refusal "bad name=x; ok=xx" nil 3 0 4 -2 4)
+       (check "request OWS intentionally refused" (not (c/cookie-header-valid? (wire " a=b ") 0 5 4 5)))
+       (check "all tchar punctuation" (c/cookie-header-valid? (wire "!#$%&'*+-.^_`|~=x") 0 16 1 32)))))
+
+;; Standard-only policy errors, exact first error locations, and admission budgets.
+(def- errors () -> i64
+  (+
+    (refusal "a=b" nil 3 0 2 -2 2)
+    (refusal "a=b; c=d" nil 1 0 99 -3 5)
+    (refusal "=b" nil 3 0 99 -4 0)
+    (refusal "a" nil 3 0 99 -5 1)
+    (refusal "a=b\\" nil 3 0 99 -6 3)
+    (refusal "a=b;" nil 3 0 99 -7 4)
+    (refusal "a=b; " nil 3 0 99 -7 4)
+    (refusal "a=b; Secure" t 0 0 99 -8 5)
+    (refusal "a=b; Expires=nope" t 0 4 99 -9 13)
+    (refusal "a=b; Max-Age=+1" t 0 4 99 -10 13)
+    (refusal "a=b; Domain=-a" t 0 4 99 -11 12)
+    (refusal "a=b; Path=" t 0 4 99 -12 10)
+    (refusal "a=b; SameSite=bad" t 0 4 99 -13 14)
+    (refusal "__Host-a=b; Secure; Path=/; Domain=a" t 0 4 99 -14 36)
+    (refusal "__Host-a=b; Secure; Path=/x" t 0 4 99 -14 27)
+    (refusal "__Host-a=b; Path=/" t 0 4 99 -14 18)
+    (refusal "__Secure-a=b" t 0 4 99 -14 12)
+    (refusal "a=b; SameSite=None" t 0 4 99 -14 18)
+    (refusal "a=b; Partitioned" t 0 4 99 -14 16)
+    (refusal "a=b; secure=x" t 0 4 99 -7 11)
+    (refusal "a=b; HttpOnly=" t 0 4 99 -7 13)
+    (refusal "a=b; Secure; SECURE" t 0 4 99 -7 13)
+    (refusal "a=b; Domain=x; domain=y" t 0 4 99 -7 15)
+    (refusal "a=b; Path=/; Path=/x" t 0 4 99 -7 13)
+    (refusal "a=b; X-Test=x" t 0 4 99 -7 5)
+    (refusal "a=b;c=d" nil 3 0 99 -7 4)
+    (refusal "a=b;  c=d" nil 3 0 99 -4 5)
+    (refusal "a=b,c=d" nil 3 0 99 -6 3)
+    (refusal "a=\"b" nil 3 0 99 -6 4)
+    (refusal "a=\"b\"x" nil 3 0 99 -6 5)
+    (refusal "bad name=x; ok=\r\n" nil 3 0 99 -4 3)
+    (refusal "a=b; Max-Age=1x; Secure" t 0 4 99 -10 14)
+    (refusal "a;b" nil 3 0 99 -5 1)
+    (refusal "a=b; " t 0 4 99 -7 4)
+    (refusal "a=b; Secure; " t 0 4 99 -7 12)
+    (refusal "a=b; HttpOnly x" t 0 4 99 -7 13)
+    (refusal "a=b; Expires" t 0 4 99 -7 12)
+    (refusal "a=b; Max-Age" t 0 4 99 -7 12)
+    (refusal "a=b; Domain" t 0 4 99 -7 11)
+    (refusal "a=b; Path" t 0 4 99 -7 9)
+    (refusal "a=b; SameSite" t 0 4 99 -7 13)
+    (refusal "a=b; HttpOnly; HttpOnly" t 0 4 99 -7 15)
+    (refusal "a=b; Max-Age=1; max-age=2" t 0 4 99 -7 16)
+    (refusal "a=b; SameSite=Lax; SameSite=Lax" t 0 4 99 -7 19)
+    (refusal "a=b; Partitioned; Partitioned; Secure" t 0 4 99 -7 18)
+    (refusal "a=b; Expires=Wed, 09 Jun 2021 10:18:14 GMT; Expires=Wed, 09 Jun 2021 10:18:14 GMT" t 0 4 128 -7 44)))
+
+;; Validate successful response literals with both metadata and scalar emitter preflight.
+(def- response ((s str) (strict bool) (want bool)) -> i64
+  (let ((b (wire s)))
+    (+ (check (cat "response: " s) (equal (c/set-cookie-valid? b 0 (len s) 32 4096 strict) want))
+       (check "scalar preflight parity" (equal (fx>= (c/set-cookie-wire-size b 0 (len s) 32 4096 strict) 0) want))
+       (bind ((rc i64) (dst u8-vec))
+         (c/set-cookie-emit-into b 0 (len s) 32 4096 strict (u8-vec-make (fx+ (len s) 2) 165) 1)
+         (if want (eqn "accepted writer cursor" rc (fx+ (len s) 1))
+           (+ (eqn "refused writer cursor" rc -1) (check "refused writer bytes" (bytes dst 0 (u8-vec-len dst) 165)))))
+       (let (((dst !u8-vec) (c/set-cookie-emit-buffer-into b 0 (len s) 32 4096 strict
+                             (u8-vec-make (fx+ (len s) 2) 165) 1)))
+         (if want (eqn "affine accepted writer byte" (u8-vec-ref dst 1) (byte s 0))
+           (check "affine refused writer bytes" (bytes dst 0 (u8-vec-len dst) 165)))))))
+
+;; Many malformed standard attribute shapes and signed-i64 decimal boundaries.
+(def- responses ((xs (list str)) (want bool)) -> i64
+  (if (null xs) 0 (+ (response (car xs) t want) (responses (cdr xs) want))))
+
+;; Gregorian dates, strict LDH, policy ordering, and case-fold/prefix bypasses.
+(def- attributes () -> i64
+  (+ (responses (list
+       "a=" "a=\"\"" "a=b; Secure; HttpOnly; SameSite=None; Partitioned"
+       "a=b; sAmEsItE=nOnE; sEcUrE" "__Host-a=b; Path=/; Secure" "__Secure-a=b; Secure"
+       "__host-a=b; Path=/; Secure" "__secure-a=b; Secure" "__Host-=b; Path=/; Secure"
+       "__HOST-a=b; Path=/; Secure" "__SeCuRe-a=b; Secure"
+       "a=b; Domain=.a-b.example; Path=/hello world" "a=b; Domain=localhost"
+       "a=b; Max-Age=9223372036854775807" "a=b; Max-Age=-9223372036854775808"
+       "a=b; Max-Age=00001" "a=b; Max-Age=-0" "a=b; SameSite=Lax" "a=b; SameSite=STRICT"
+       "a=b; Expires=Wed, 09 Jun 2021 10:18:14 GMT"
+       "a=b; Expires=Thu, 29 Feb 2024 23:59:59 GMT"
+       "a=b; Expires=Mon, 01 Jan 1601 00:00:00 GMT") t)
+     (responses (list
+       "a=b; Max-Age=" "a=b; Max-Age=-" "a=b; Max-Age=1 2" "a=b; Max-Age=1.0"
+       "a=b; Max-Age=9223372036854775808" "a=b; Max-Age=-9223372036854775809"
+       "a=b; Max-Age=92233720368547758070"
+       "a=b; Domain=" "a=b; Domain=." "a=b; Domain=..x" "a=b; Domain=x."
+       "a=b; Domain=x..y" "a=b; Domain=x-" "a=b; Domain=x-.y" "a=b; Domain=x_y" "a=b; Domain=x:80"
+       "a=b; Domain=x/y" "a=b; Domain=x y" "a=b; Domain=\"x\""
+       "a=b; Domain=127.0.0.1" "a=b; Domain=999.999.999.999" "a=b; Domain=12345" "a=b; Domain=example.123"
+       "__host-a=b" "__secure-a=b" "__HOST-sid=x; Domain=evil.example; Path=/x"
+       "a=b; Securx" "a=b; HttpOnlx" "a=b; Max-Agx=0" "a=b; SameSitx=Lax"
+       "a=b; Partitionex; Secure" "a=b; Expirex=Wed, 09 Jun 2021 10:18:14 GMT"
+       "a=b; DomaiX=example.com" "a=b; PatX=/"
+       "a=b; SameSite=noneX" "a=b; SameSite=\"None\"" "a=b; SameSite="
+       "a=b; Partitioned=yes" "a=b; Securex" "__Host-a=b; Path=/; Domain=x; Secure"
+       "a=b; Expires=Wed, 31 Feb 2021 10:18:14 GMT"
+       "a=b; Expires=Thu, 29 Feb 1900 10:18:14 GMT"
+       "a=b; Expires=Wed, 09 Jun 2021 24:18:14 GMT"
+       "a=b; Expires=Wed, 09 Jun 2021 10:60:14 GMT"
+       "a=b; Expires=Wed, 09 Jun 2021 10:18:60 GMT"
+       "a=b; Expires=Tue, 09 Jun 2021 10:18:14 GMT"
+       "a=b; Expires=wed, 09 Jun 2021 10:18:14 GMT"
+       "a=b; Expires=Wed, 09 Xxx 2021 10:18:14 GMT"
+       "a=b; Expires=Wed, 09 Jun 2021 10:18:14 UTC"
+       "a=b; Expires=Wed, 09-Jun-2021 10:18:14 GMT"
+       "a=b; Expires=Wed, 00 Jun 2021 10:18:14 GMT"
+       "a=b; Expires=Wed, 09 Jun 1500 10:18:14 GMT"
+       "a=b; Expires=Wed, 09 Jun 2021 10:18:14 GMTx") nil)
+     (response "a=b; SameSite=None; Partitioned" nil t)
+     (response "a=b; Domain=127.0.0.1" nil t)
+     (response "a=b; Domain=x." nil nil)
+     (response "a=b; Domain=a.123b.example" t t) (response "a=b; Domain=sub.example.com" t t)
+     (response "a=b; Domain=a1.b; Path=/~" t t)))
+
+;; Independent RFC numeric ranges classify all 256 bytes, quoted and unquoted.
+(def- byte-corpus ((i i64)) -> i64
+  (if (fx>= i 256) 0
+    (let* ((b (u8-vec-from-list (list 97 61 i)))
+           (q (u8-vec-from-list (list 97 61 34 i 34)))
+           (ok (or (fx= i 33) (and (fx>= i 35) (fx<= i 43))
+                   (and (fx>= i 45) (fx<= i 58)) (and (fx>= i 60) (fx<= i 91))
+                   (and (fx>= i 93) (fx<= i 126)))))
+      (+ (check (cat "byte " (str i)) (equal (c/cookie-header-valid? b 0 3 1 3) ok))
+         (check "quoted byte" (equal (c/cookie-header-valid? q 0 5 1 5) ok))
+         (bind ((rc i64) (dst u8-vec)) (c/cookie-emit-pair-into b 0 1 2 3 nil (u8-vec-make 5 165) 1)
+           (if ok (+ (eqn "byte emit" rc 4) (eqn "leading canary" (u8-vec-ref dst 0) 165)
+                     (eqn "trailing canary" (u8-vec-ref dst 4) 165)
+                     (eqn "unquoted name" (u8-vec-ref dst 1) 97)
+                     (eqn "unquoted equals" (u8-vec-ref dst 2) 61)
+                     (eqn "unquoted value" (u8-vec-ref dst 3) i))
+             (+ (eqn "bad byte emit" rc -1) (check "bad byte untouched" (bytes dst 0 5 165)))))
+         (let (((dst !u8-vec) (c/cookie-emit-pair-buffer-into b 0 1 2 3 nil (u8-vec-make 5 165) 1)))
+           (if ok (eqn "affine unquoted value" (u8-vec-ref dst 3) i)
+             (check "affine bad byte untouched" (bytes dst 0 5 165))))
+         (byte-corpus (fx+ i 1))))))
+
+;; Independently classify every possible name byte using the RFC tchar set.
+(def- name-corpus ((i i64)) -> i64
+  (if (fx>= i 256) 0
+    (let* ((b (u8-vec-from-list (list i 61 120)))
+           (ok (or (and (fx>= i 65) (fx<= i 90)) (and (fx>= i 97) (fx<= i 122))
+                   (and (fx>= i 48) (fx<= i 57))
+                   (case i ((33 35 36 37 38 39 42 43 45 46 94 95 96 124 126) t) (else nil)))))
+      (+ (check "name byte" (equal (c/cookie-header-valid? b 0 3 1 3) ok))
+         (bind ((rc i64) (dst u8-vec)) (c/cookie-emit-pair-into b 0 1 2 3 nil (u8-vec-make 5 165) 1)
+           (if ok (eqn "name emit" rc 4)
+             (+ (eqn "name refusal" rc -1) (check "name canary" (bytes dst 0 5 165)))))
+         (name-corpus (fx+ i 1))))))
+
+;; CTLs, DEL and non-ASCII may never become Path or extension smuggling bytes.
+(def- injections ((i i64)) -> i64
+  (cond
+    ((fx>= i 256) 0)
+    ((or (fx< i 32) (fx>= i 127))
+     (+ (response (cat "a=b; Path=/" (bytes-byte i) "x") t nil)
+        (refusal (cat "a=b" (bytes-byte i)) t 0 4 99 -6 3)
+        (injections (fx+ i 1))))
+    (t (injections (fx+ i 1)))))
+
+;; Existing HTTP parser is deliberately more permissive about OWS/empty headers;
+;; compare shared strict fixtures, and explicitly assert the intended differences.
+(def- parity ((xs (list str))) -> i64
+  (if (null xs) 0
+    (let* ((s (car xs)) (b (wire s)) (old (http/http-parse-cookies s))
+           (accepted (match old ((r/Ok _) t) ((r/Err _) nil))))
+      (+ (check "HTTP strict-subset parity" (equal (c/cookie-header-valid? b 0 (len s) 32 4096) accepted))
+         (parity (cdr xs))))))
+
+;; Affine-return APIs preserve ownership across calls; status-return APIs use
+;; shared multi-value binders, as required by the language type system.
+(def- reuse () -> i64
+  (let* ((b (wire "XX__Host-a=\"v\"; Path=/; HttpOnly; SameSite=None; Partitioned; SecureYY"))
+         ((m !i64-vec) (c/set-cookie-meta-into b 2 (fx- (u8-vec-len b) 2) 5 128 t (c/cookie-meta-new))))
+    (progn (eqn "reuse initial rc" (i64-vec-ref m 0) 0) (eqn "pairs" (i64-vec-ref m 2) 1)
+      (eqn "attrs" (i64-vec-ref m 3) 5) (eqn "name start" (i64-vec-ref m 4) 2)
+      (eqn "name end" (i64-vec-ref m 5) 10) (eqn "value start" (i64-vec-ref m 6) 12)
+      (eqn "value end" (i64-vec-ref m 7) 13) (eqn "flags" (i64-vec-ref m 8) 95)
+      (eqn "quoted" (i64-vec-ref m 9) 1) (eqn "offset success" (i64-vec-ref m 1) -1)
+      (eqn "consumed" (i64-vec-ref m 10) (fx- (u8-vec-len b) 4))
+      (reuse-next m))))
+
+;; A successful request resets security/attrs and a subsequent refusal clears spans.
+(def- reuse-next ((m !i64-vec)) -> i64
+  (let* ((b (wire "a=b; c=d"))
+         ((m1 !i64-vec) (c/cookie-header-meta-into b 0 8 2 8 m)))
+    (progn (eqn "reuse request" (i64-vec-ref m1 0) 0) (eqn "reuse pairs" (i64-vec-ref m1 2) 2)
+      (eqn "reset attrs" (i64-vec-ref m1 3) 0) (eqn "reset flags" (i64-vec-ref m1 8) 0)
+      (reuse-bad m1))))
+
+;; Refuse in the middle of the second pair, not just the initial empty state.
+(def- reuse-bad ((m !i64-vec)) -> i64
+  (let* ((b (wire "a=b; c=\\"))
+         ((m1 !i64-vec) (c/cookie-header-meta-into b 0 8 2 8 m)))
+    (+ (eqn "reuse refusal" (i64-vec-ref m1 0) -6) (check "reuse reset" (slots m1 2 12 0)))))
+
+;; Bad caller arguments preserve every supplied slot, including short meta.
+(def- args-case ((s i64) (e i64) (p i64) (a i64) (l i64) (ml i64)) -> i64
+  (let ((b (wire "a=b")))
+    (+ (bind ((rc i64) (m i64-vec)) (c/cookie-validate-header-into b s e p l (i64-vec-make ml 99))
+         (+ (eqn "bad request args" rc -1) (check "bad args meta untouched" (slots m 0 ml 99))))
+       (bind ((rc i64) (m i64-vec)) (c/set-cookie-validate-into b s e a l t (i64-vec-make ml 99))
+         (+ (eqn "bad response args" rc -1) (check "bad args response untouched" (slots m 0 ml 99))))
+       (let (((m !i64-vec) (c/cookie-header-meta-into b s e p l (i64-vec-make ml 99))))
+         (check "affine request bad args untouched" (slots m 0 ml 99)))
+       (let (((m !i64-vec) (c/set-cookie-meta-into b s e a l t (i64-vec-make ml 99))))
+         (check "affine response bad args untouched" (slots m 0 ml 99))))))
+
+;; Response emitter argument refusals preserve nonzero-cursor canaries.
+(def- response-bad ((s i64) (e i64) (attrs i64) (limit i64) (wp i64)) -> i64
+  (let ((b (wire "XXa=bYY")))
+    (bind ((rc i64) (d u8-vec)) (c/set-cookie-emit-into b s e attrs limit t (u8-vec-make 16 165) wp)
+      (+ (eqn "response invalid args" rc -1) (check "response invalid args untouched" (bytes d 0 16 165))
+         (let (((aff !u8-vec) (c/set-cookie-emit-buffer-into b s e attrs limit t (u8-vec-make 16 165) wp)))
+           (check "affine response invalid args untouched" (bytes aff 0 16 165)))))))
+
+;; Destination and source extreme bounds must not reach contracts or arithmetic.
+(def- pair-bad ((ns i64) (ne i64) (vs i64) (ve i64) (wp i64) (size i64)) -> i64
+  (let ((b (wire "XXaVALUEYY")))
+    (bind ((rc i64) (d u8-vec)) (c/cookie-emit-pair-into b ns ne vs ve nil (u8-vec-make size 165) wp)
+      (+ (eqn "pair bad args" rc -1) (check "pair untouched" (bytes d 0 size 165))
+         (let (((aff !u8-vec) (c/cookie-emit-pair-buffer-into b ns ne vs ve nil (u8-vec-make size 165) wp)))
+           (check "affine pair bad args untouched" (bytes aff 0 size 165)))))))
+
+;; Exact-fit canonical emits and nonzero sp/wp canaries for both APIs.
+(def- emitters () -> i64
+  (let* ((b (wire "XXaVALUEYY")) (s "XXa=\"b\"; sEcUrE; hTtPoNlY; sAmEsItE=nOnE; pAtH=/YY")
+         (v (wire s)) (want "a=\"b\"; Secure; HttpOnly; SameSite=None; Path=/") (n (len want)))
+    (+ (eqn "pair size" (c/cookie-pair-wire-size b 2 3 3 8 t) 9)
+       (bind ((rc i64) (d u8-vec)) (c/cookie-emit-pair-into b 2 3 3 8 t (u8-vec-make 11 165) 2)
+         (+ (eqn "exact pair" rc 11) (check "pair prefix" (bytes d 0 2 165))
+            (check "quoted pair" (match-wire d 2 "a=\"VALUE\"" 0))))
+       (eqn "response size" (c/set-cookie-wire-size v 2 (fx- (len s) 2) 4 128 t) n)
+       (bind ((rc i64) (d u8-vec)) (c/set-cookie-emit-into v 2 (fx- (len s) 2) 4 128 t (u8-vec-make (fx+ n 5) 165) 3)
+         (+ (eqn "response cursor" rc (fx+ n 3)) (check "canonical" (match-wire d 3 want 0))
+            (check "response leading" (bytes d 0 3 165)) (check "response trailing" (bytes d (fx+ n 3) (fx+ n 5) 165))))
+       (bind ((rc i64) (d u8-vec)) (c/set-cookie-emit-into v 2 (fx- (len s) 2) 4 128 t (u8-vec-make n 165) 0)
+         (+ (eqn "exact response" rc n) (check "exact canonical" (match-wire d 0 want 0))))
+       (bind ((rc i64) (d u8-vec)) (c/set-cookie-emit-into v 2 (fx- (len s) 2) 4 128 t (u8-vec-make n 165) 1)
+         (+ (eqn "short response" rc -1) (check "short response untouched" (bytes d 0 n 165))))
+       (pair-bad -1 3 3 8 0 10) (pair-bad 2 99 3 8 0 10) (pair-bad 3 2 3 8 0 10)
+       (pair-bad 2 3 -1 8 0 10) (pair-bad 2 3 3 99 0 10) (pair-bad 2 3 8 3 0 10)
+       (pair-bad 2 3 -1 -1 0 10) (pair-bad 2 3 99 99 0 10)
+       (pair-bad 2 3 3 8 -1 10) (pair-bad 2 3 3 8 1152921504606846975 10)
+       (pair-bad 2 3 3 8 0 6) (pair-bad 2 2 3 8 0 10)
+       (response-bad -1 5 1 16 3) (response-bad 2 99 1 16 3) (response-bad 5 2 1 16 3)
+       (response-bad 2 5 -1 16 3) (response-bad 2 5 1 -1 3)
+       (response-bad 2 5 1 16 -1) (response-bad 2 5 1 16 1152921504606846975))))
+
+;; Both writer variants must produce every canonical attribute byte, not just size.
+(def- canonical ((src str) (want str)) -> i64
+  (let ((b (wire src)) (n (len want)))
+    (+ (bind ((rc i64) (d u8-vec)) (c/set-cookie-emit-into b 0 (len src) 8 512 t (u8-vec-make (fx+ n 2) 165) 1)
+         (+ (eqn "canonical cursor" rc (fx+ n 1)) (check "canonical exact bytes" (match-wire d 1 want 0))
+            (eqn "canonical prefix" (u8-vec-ref d 0) 165) (eqn "canonical suffix" (u8-vec-ref d (fx+ n 1)) 165)))
+       (let (((d !u8-vec) (c/set-cookie-emit-buffer-into b 0 (len src) 8 512 t (u8-vec-make (fx+ n 2) 165) 1)))
+         (check "affine canonical exact bytes" (match-wire d 1 want 0))))))
+
+;; Every ASCII prefix case enforces full policy even when strict is disabled.
+(def- prefix-cases ((xs (list str))) -> i64
+  (if (null xs) 0
+    (let* ((p (car xs)) (base (cat p "a=b")) (host (fx= (len p) 7)))
+      (+ (response base t nil) (response base nil nil)
+         (let* ((b (wire base))
+                ((m !i64-vec) (c/cookie-header-meta-into b 0 (len base) 1 99 (c/cookie-meta-new))))
+           (eqn "ASCII prefix metadata" (i64-vec-ref m 8) (if host 16 32)))
+         (response (cat base "; Path=/; Secure") t t)
+         (response (cat base "; Secure") t (not host))
+         (response (cat base "; Path=/x; Secure") nil (not host))
+         (response (cat base "; Domain=example.com; Path=/; Secure") nil (not host))
+         (prefix-cases (cdr xs))))))
+
+;; Exhaust all 16 Host and 64 Secure ASCII letter-case combinations.
+(def- prefix-variants ((s str) (i i64) (p str)) -> i64
+  (if (fx= i (len s)) (prefix-cases (list (cat "__" p "-")))
+    (let ((letter (sub s i (fx+ i 1))))
+      (+ (prefix-variants s (fx+ i 1) (cat p (bytes-byte (fx- (byte (string-downcase letter) 0) 32))))
+         (prefix-variants s (fx+ i 1) (cat p (string-downcase letter)))))))
+
+;; Exact tiny-buffer reviewer callers exercise both affine writer preflights.
+(def- affine-refusals () -> i64
+  (let ((b (wire "a=;")) (good (wire "a=b")) (bad (wire "a=b; Foo")))
+    (+ (let (((d !u8-vec) (c/cookie-emit-pair-buffer-into b 0 1 2 3 nil (u8-vec-make 4 165) 0)))
+         (check "affine pair invalid value" (bytes d 0 4 165)))
+       (let (((d !u8-vec) (c/cookie-emit-pair-buffer-into b 0 1 2 3 nil (u8-vec-make 2 165) 0)))
+         (check "affine pair invalid value short" (bytes d 0 2 165)))
+       (let (((d !u8-vec) (c/set-cookie-emit-buffer-into good 0 3 1 99 t (u8-vec-make 2 165) 0)))
+         (check "affine response capacity" (bytes d 0 2 165)))
+       (let (((d !u8-vec) (c/set-cookie-emit-buffer-into bad 0 8 1 99 t (u8-vec-make 9 165) 0)))
+         (check "affine response validity" (bytes d 0 9 165))))))
+
+;; Exact reviewer length cuts, significant Max-Age digits, metadata and casing.
+(def- review-regressions () -> i64
+  (+ (refusal "a=b; c=d" nil 4 0 5 -2 5)
+     (refusal "a=b; Secure" t 0 8 5 -2 5)
+     (refusal "a=b; SameSite=Lax" t 0 8 15 -2 15)
+     (refusal "a=b; SameSite=None" t 0 8 16 -2 16)
+     (refusal "a=b; Expires=Wed, 09 Jun 2021 10:18:14 GMT" t 0 8 20 -2 20)
+     (refusal "a=b; Expires=Wed, 09 Jun 2021 10:18:14 GMT" t 0 8 25 -2 25)
+     (refusal "a=b; Expires=Wed, 09 Jun 2021 10:18:14 GMT" t 0 8 41 -2 41)
+     (refusal "__Host-a=b; Path=/; Secure" t 0 8 18 -2 18)
+     (refusal "__Host-=b" t 0 8 99 -14 9)
+     (refusal "__Secure-=b" t 0 8 99 -14 11)
+     (response "__HostX=b" t t)
+     (refusal "a=b; Max-Age=-1" t 0 8 13 -2 13)
+     (refusal "a=b; Max-Age=-1" t 0 8 14 -2 14)
+     (response "a=b; Max-Age=00000000000000000000001" t t)
+     (response "a=b; Max-Age=9199999999999999999" t t)
+     (refusal "a=b; Max-Age=9300000000000000000" t 0 8 99 -10 31)
+     (refusal (cat "a=b; Domain=" (repeat-a 63) "." (repeat-a 63) "." (repeat-a 63) "." (repeat-a 62)) t 0 8 512 -11 265)
+     (canonical "a=b; sAmEsItE=lAx; mAx-AgE=0; hTtPoNlY; dOmAiN=sub.example.com; pArTiTiOnEd; sEcUrE; eXpIrEs=Wed, 09 Jun 2021 10:18:14 GMT; pAtH=/~"
+                "a=b; SameSite=Lax; Max-Age=0; HttpOnly; Domain=sub.example.com; Partitioned; Secure; Expires=Wed, 09 Jun 2021 10:18:14 GMT; Path=/~")
+     (canonical "a=b; sAmEsItE=sTrIcT" "a=b; SameSite=Strict")
+     (let* ((b (wire "a=\"b\"; __Host-c=d; e=f"))
+            ((m !i64-vec) (c/cookie-header-meta-into b 0 (u8-vec-len b) 3 99 (c/cookie-meta-new))))
+       (+ (eqn "three pairs" (i64-vec-ref m 2) 3) (eqn "first name start" (i64-vec-ref m 4) 0)
+          (eqn "first name end" (i64-vec-ref m 5) 1) (eqn "first val start" (i64-vec-ref m 6) 3)
+          (eqn "first val end" (i64-vec-ref m 7) 4) (eqn "first flags only" (i64-vec-ref m 8) 0)
+          (eqn "first quoted only" (i64-vec-ref m 9) 1)))
+     (let* ((b (wire "a=b; SameSite=Strict"))
+            ((m !i64-vec) (c/set-cookie-meta-into b 0 (u8-vec-len b) 1 99 t (c/cookie-meta-new))))
+       (eqn "Lax/Strict flag" (i64-vec-ref m 8) 4))))
+
+;; Gregorian calendar edges and exact error offsets from the final fault list.
+(def- date-regressions () -> i64
+  (+ (responses (list
+       "a=b; Expires=Tue, 29 Feb 2000 00:00:00 GMT"
+       "a=b; Expires=Fri, 31 Dec 9999 23:59:59 GMT"
+       "a=b; Expires=Sat, 31 May 2025 01:02:03 GMT"
+       "a=b; Expires=Wed, 01 Jan 2025 00:00:00 GMT"
+       "a=b; Expires=Sat, 01 Feb 2025 00:00:00 GMT"
+       "a=b; Expires=Sat, 01 Mar 2025 00:00:00 GMT"
+       "a=b; Expires=Tue, 01 Apr 2025 00:00:00 GMT"
+       "a=b; Expires=Thu, 01 May 2025 00:00:00 GMT"
+       "a=b; Expires=Sun, 01 Jun 2025 00:00:00 GMT"
+       "a=b; Expires=Tue, 01 Jul 2025 00:00:00 GMT"
+       "a=b; Expires=Fri, 01 Aug 2025 00:00:00 GMT"
+       "a=b; Expires=Mon, 01 Sep 2025 00:00:00 GMT"
+       "a=b; Expires=Wed, 01 Oct 2025 00:00:00 GMT"
+       "a=b; Expires=Sat, 01 Nov 2025 00:00:00 GMT"
+       "a=b; Expires=Mon, 01 Dec 2025 00:00:00 GMT") t)
+     (responses (list
+       "a=b; Expires=Sat, 29 Feb 2025 00:00:00 GMT"
+       "a=b; Expires=Sat, 01 Jan 1600 00:00:00 GMT"
+       "a=b; Expires=Sat, 31 Apr 2021 10:18:14 GMT"
+       "a=b; Expires=Wed, 09 Jun 2021 10X18:14 GMT"
+       "a=b; Expires=WedX 09 Jun 2021 10:18:14 GMT"
+       "a=b; Expires=Wed, 09 Jun 2021 10:18:14 GMX"
+       "a=b; Expires=Thu, 31 Apr 2025 00:00:00 GMT"
+       "a=b; Expires=Tue, 31 Jun 2025 00:00:00 GMT"
+       "a=b; Expires=Wed, 31 Sep 2025 00:00:00 GMT"
+       "a=b; Expires=Mon, 31 Nov 2025 00:00:00 GMT"
+       "a=b; Expires=Wed, 09 jun 2021 10:18:14 GMT"
+       "a=b; Expires=Wed, 09 Jun 2021 10:18:14 gMT"
+       "a=b; Expires=Wed, 09 Jun 2021 10:18:14 XMT"
+       "a=b; Expires=Wed, 09 Jun 2021 10:18:14 GXT"
+       "a=b; Expires=Wed, 09 Jun 2021 10:18:1: GMT"
+       "a=b; Expires=Wed. 09 Jun 2021 10:18:14 GMT"
+       "a=b; Expires=Wed, 09 Jun 2021_10:18:14 GMT"
+       "a=b; Expires=Wed, 09 Jun 2021 10:18:14_GMT") nil)
+     (refusal "a=b; Expires=Wed, 09 Jun 2021 10:18.14 GMT" t 0 8 99 -9 35)
+     (refusal "a=b; Expires=Wed, 09 Xxx 2021 10:18:14 GMT" t 0 8 99 -9 21)
+     (refusal "a=b; Expires=Thu, 31 Apr 2025 00:00:00 GMT" t 0 8 99 -9 18)
+     (refusal "a=b; Expires=Sun, 31 Dec 1600 23:59:59 GMT" t 0 8 99 -9 25)
+     (refusal "a=b; Expires=Wed, 09 Jun 2021 25:18:14 GMT" t 0 8 99 -9 30)
+     (refusal "a=b; Expires=Wed, 09 Jun 2021 10:61:14 GMT" t 0 8 99 -9 33)
+     (refusal "a=b; Expires=Wed, 09 Jun 2021 10:18:61 GMT" t 0 8 99 -9 36)
+     (refusal "a=b; Expires=Wed, 32 Xxx 2021 10:18:14 GMT" t 0 8 99 -9 18)
+     (refusal "a=b; Expires=Wed, 00 Xxx 2021 10:18:14 GMT" t 0 8 99 -9 18)))
+
+;; Each ordinary attribute contributes zero security bits, never Secure.
+(def- flag-case ((attr str) (flags i64)) -> i64
+  (let* ((s (cat "a=b; " attr)) (b (wire s))
+         ((m !i64-vec) (c/set-cookie-meta-into b 0 (len s) 8 512 nil (c/cookie-meta-new))))
+    (+ (eqn s (i64-vec-ref m 0) 0) (eqn "individual attr flags" (i64-vec-ref m 8) flags))))
+
+;; All scope witnesses check validator, size and both writer preflights.
+(def- scope-regressions () -> i64
+  (+ (responses (list "a=b; Path=admin/secret" "a=b; Path=\"/admin\"" "a=b; Path= "
+       "a=b; Path= /admin" "a=b; Path=/ " "a=b; Path=\t/admin" "a=b; Path=/\t"
+       "a=b; Domain=127.0.0.0x1" "a=b; Domain=0x7f000001" "a=b; Domain=0177.0.0.0x1"
+       "a=b; Domain=.127.0.0.1" "a=b; Domain=127.1" "a=b; Domain=127.0.1"
+       "a=b; Domain=2130706433" "a=b; Domain=017700000001" "a=b; Domain=0X7F000001"
+       "a=b; Domain=example.0x1" "a=b; Domain=.0x7f000001" "a=b; Domain=0xgarbage"
+       "a=b; Domain=example.0177" "a=b; Domain=[::1]" "a=b; Domain=::1") nil)
+     (refusal "a=b; Path=admin/secret" t 0 8 99 -12 10)
+     (refusal "a=b; Path=\"/admin\"" t 0 8 99 -12 10)
+     (refusal "a=b; Path= " t 0 8 99 -12 10)
+     (refusal "a=b; Path= /admin" t 0 8 99 -12 10)
+     (refusal "a=b; Path=/ " t 0 8 99 -12 11)
+     (response "a=b; Path=/admin/secret" t t)
+     (response "a=b; Domain=0xmail.example; Path=/hello world" t t)
+     (flag-case "Expires=Wed, 09 Jun 2021 10:18:14 GMT" 0)
+     (flag-case "Max-Age=5" 0) (flag-case "Domain=example.com" 0) (flag-case "Path=/" 0)
+     (flag-case "Secure" 1) (flag-case "HttpOnly" 2) (flag-case "SameSite=Lax" 4)
+     (flag-case "SameSite=Strict" 4) (flag-case "SameSite=None" 68) (flag-case "Partitioned" 8)
+     (response "a=b; Expires=Wed, 09 Jun 2021 10:18:14 GMT; SameSite=None" t nil)
+     (response "a=b; Max-Age=5; SameSite=None" t nil)
+     (response "a=b; Domain=example.com; SameSite=None" t nil)
+     (canonical "a=b; dOmAiN=.EXAMPLE.com; mAx-AgE=00005; pAtH=/A="
+                "a=b; Domain=.EXAMPLE.com; Max-Age=00005; Path=/A=")))
+
+;; Public predicate forwarding and minimal boundary values, at nonzero slices.
+(def- api-regressions () -> i64
+  (let ((b (wire "XXa=bYY")) (req (wire "a=b; c=d")) (pair (wire "abcdefghijkl")))
+    (+ (check "fresh metadata zero" (slots (c/cookie-meta-new) 0 12 0))
+       (refusal "" nil 4 0 99 -4 0) (refusal "" t 0 4 99 -4 0)
+       (refusal "a=b; c" nil 4 0 99 -5 6) (refusal "a=\"" nil 4 0 99 -6 3)
+       (refusal "a=b" t 0 4 0 -2 0)
+       (let (((m !i64-vec) (c/set-cookie-meta-into (wire "a=b") 0 3 4 0 t (c/cookie-meta-new))))
+         (+ (eqn "affine zero length rc" (i64-vec-ref m 0) -2) (eqn "affine zero length offset" (i64-vec-ref m 1) 0)))
+       (check "predicate pair budget" (not (c/cookie-header-valid? req 0 8 1 99)))
+       (check "predicate request length" (not (c/cookie-header-valid? b 2 5 4 2)))
+       (check "predicate request start" (c/cookie-header-valid? (wire "  a=b") 2 5 4 10))
+       (check "predicate attr budget" (not (c/set-cookie-valid? (wire "a=b; Secure") 0 11 0 99 t)))
+       (check "predicate response length" (not (c/set-cookie-valid? b 2 5 4 2 t)))
+       (check "predicate response start" (c/set-cookie-valid? (wire "  a=b") 2 5 4 10 t))
+       (eqn "relative size budget" (c/set-cookie-wire-size b 2 5 4 3 t) 3)
+       (let (((m !i64-vec) (c/set-cookie-meta-into b 2 5 4 3 t (c/cookie-meta-new))))
+         (+ (eqn "relative meta budget" (i64-vec-ref m 0) 0) (eqn "response consumed slice" (i64-vec-ref m 10) 3)))
+       (let (((m !i64-vec) (c/cookie-header-meta-into b 2 5 4 10 (c/cookie-meta-new))))
+         (eqn "request consumed slice" (i64-vec-ref m 10) 3))
+       (eqn "empty pair size" (c/cookie-pair-wire-size pair 0 1 1 1 nil) 2)
+       (eqn "long pair name size" (c/cookie-pair-wire-size pair 0 11 11 12 nil) 13)
+       (bind ((rc i64) (dst u8-vec)) (c/cookie-emit-pair-into pair 0 1 1 1 t (u8-vec-make 6 165) 1)
+         (+ (eqn "quoted empty cursor" rc 5) (check "quoted empty bytes" (match-wire dst 1 "a=\"\"" 0))
+            (eqn "quoted empty prefix" (u8-vec-ref dst 0) 165) (eqn "quoted empty suffix" (u8-vec-ref dst 5) 165)))
+       (let (((dst !u8-vec) (c/cookie-emit-pair-buffer-into pair 0 1 1 1 t (u8-vec-make 6 165) 1)))
+         (check "affine quoted empty bytes" (match-wire dst 1 "a=\"\"" 0)))
+       (refusal "a=b; Expires=Wed, 09 Jun 2021 10:18:14 GMT; Max-Age=00005; Domain=example.com; Path=/; Secure; HttpOnly; SameSite=None; Partitioned; Secure"
+                t 0 32 512 -7 133))))
+
+;; Every month's last day and all exact refusal offsets in the closed list.
+(def- closed-fault-regressions () -> i64
+  (+ (responses (list
+       "a=b; Expires=Fri, 31 Jan 2025 00:00:00 GMT" "a=b; Expires=Fri, 28 Feb 2025 00:00:00 GMT"
+       "a=b; Expires=Mon, 31 Mar 2025 00:00:00 GMT" "a=b; Expires=Wed, 30 Apr 2025 00:00:00 GMT"
+       "a=b; Expires=Sat, 31 May 2025 00:00:00 GMT" "a=b; Expires=Mon, 30 Jun 2025 00:00:00 GMT"
+       "a=b; Expires=Thu, 31 Jul 2025 00:00:00 GMT" "a=b; Expires=Sun, 31 Aug 2025 00:00:00 GMT"
+       "a=b; Expires=Tue, 30 Sep 2025 00:00:00 GMT" "a=b; Expires=Fri, 31 Oct 2025 00:00:00 GMT"
+       "a=b; Expires=Sun, 30 Nov 2025 00:00:00 GMT" "a=b; Expires=Wed, 31 Dec 2025 00:00:00 GMT"
+       "a=b; Domain=EXAMPLE.com" "a=b; Path=/x=" "a=b; Path=/A"
+       "a=b; Max-Age=-09223372036854775808") t)
+     (refusal "a=b; Expires=Fri, 30 Feb 2024 00:00:00 GMT" t 0 8 99 -9 18)
+     (refusal "a=b; Expires=Sun, 31 Apr 1600 00:00:00 GMT" t 0 8 99 -9 18)
+     (refusal "a=b; Expires=Tue, 09 Jun 2021 10:18:14 GMT" t 0 8 99 -9 13)
+     (refusal "a=b; Expires=Xxx, 09 Jun 2021 10:18:14 GMT" t 0 8 99 -9 13)
+     (refusal (cat "a=b; Domain=" (repeat-a 64)) t 0 8 512 -11 75)
+     (refusal "a=b; Domain=x..y" t 0 8 99 -11 14)
+     (refusal "a=b; Domain=x." t 0 8 99 -11 14) (refusal "a=b; Domain=x-" t 0 8 99 -11 14)
+     (refusal "a=b; Domain=example.123" t 0 8 99 -11 20)
+     (refusal "a=b; Domain=12345" t 0 8 99 -11 12)
+     (refusal "a=b; Max-Age=10000000000000000000" t 0 8 99 -10 32)
+     (refusal "a=b; Max-Age=92233720368547758070" t 0 8 99 -10 32)
+     (refusal "a=b; Max-Age=-" t 0 8 99 -10 14) (refusal "a=b; Max-Age=" t 0 8 99 -10 13)))
+
+;; Reuse unboxed u64-derived INT64_MAX: invalid bounds must preserve canaries.
+(def- spin-extreme ((n i64) (x int) (regenerate bool) (b &u8-vec) (m !i64-vec)) -> i64
+  (if (fx<= n 0) (if (slots m 0 14 99) 0 -1)
+    (let* ((hi (if regenerate (u64+ x 0) x))
+           ((m1 !i64-vec) (c/cookie-header-meta-into b hi 3 4 10 m))
+           ((m2 !i64-vec) (c/set-cookie-meta-into b 0 hi 4 10 t m1))
+           ((m3 !i64-vec) (c/cookie-header-meta-into b 0 3 hi 10 m2))
+           ((m4 !i64-vec) (c/set-cookie-meta-into b 0 3 4 hi t m3)))
+      (if (slots m4 0 14 99) (spin-extreme (fx- n 1) x regenerate b m4) -1))))
+
+;; Reusing a wide scalar prepared once isolates allocation inside the APIs.
+(def gc-extreme-probe ((n i64)) -> i64
+  (spin-extreme n (u64-shr (u64 18446744073709551615) 1) nil (wire "a=b") (i64-vec-make 14 99)))
+
+;; Separately measure caller-side boxing of a regenerated u64 word. This is
+;; deliberately not the reuse probe: its producer may allocate at the ABI.
+(def wide-producer-probe ((n i64)) -> i64
+  (spin-extreme n (u64-shr (u64 18446744073709551615) 1) t (wire "a=b") (i64-vec-make 14 99)))
+
+;; Replace each of the 29 IMF-fixdate bytes: punctuation, digits, names and GMT.
+(def- date-bytes ((i i64)) -> i64
+  (if (fx>= i 29) 0
+    (let* ((date "Wed, 09 Jun 2021 10:18:14 GMT")
+           (s (cat "a=b; Expires=" (sub date 0 i) "_" (sub date (fx+ i 1) 29))))
+      (+ (refusal s t 0 8 99 -9 (fx+ 13 i))
+         (if (fx= i 1)
+           (+ (refusal "a=b; Expires=W@d, 09 Jun 2021 10:18:14 GMT" t 0 8 99 -9 14)
+              (refusal "a=b; Expires=W[d, 09 Jun 2021 10:18:14 GMT" t 0 8 99 -9 14)
+              (refusal "a=b; Expires=W`d, 09 Jun 2021 10:18:14 GMT" t 0 8 99 -9 14)
+              (refusal "a=b; Expires=W{d, 09 Jun 2021 10:18:14 GMT" t 0 8 99 -9 14)) 0)
+         (date-bytes (fx+ i 1))))))
+
+;; Reuse all validator storage; no strings, lists, wrappers or diagnostics in loop.
+(def- spin ((n i64) (b &u8-vec) (m !i64-vec) (d !u8-vec)) -> i64
+  (if (fx<= n 0) (if (fx= (u8-vec-ref d 0) 165) 0 -1)
+    (let* (((next !i64-vec) (c/set-cookie-meta-into b 0 (u8-vec-len b) 4 128 t m))
+           ((out !u8-vec) (c/set-cookie-emit-buffer-into b 0 (u8-vec-len b) 4 128 t d 1))
+           ((pair !u8-vec) (c/cookie-emit-pair-buffer-into b 0 8 9 10 t out 1)))
+      (if (fx= (i64-vec-ref next 0) 0) (spin (fx- n 1) b next pair) -1))))
+
+;; Separate processes compare this allocation count at n=0 and n=20000.
+(def gc-probe ((n i64)) -> i64
+  (let ((b (wire "__Host-a=b; Path=/; Secure; SameSite=None; Partitioned")))
+    (spin n b (c/cookie-meta-new) (u8-vec-make 128 165))))
+
+;; Test both refusal and successful request reuse in an allocation-only process.
+(def- spin-refusal ((n i64) (b &u8-vec) (m !i64-vec)) -> i64
+  (if (fx<= n 0) 0
+    (let (((next !i64-vec) (c/cookie-header-meta-into b 0 (u8-vec-len b) 2 128 m)))
+      (if (fx= (i64-vec-ref next 0) -6) (spin-refusal (fx- n 1) b next) -1))))
+
+;; Repeated mid-refusal resets must also allocate zero bytes.
+(def gc-refusal-probe ((n i64)) -> i64
+  (let ((b (wire "a=b; c=\\"))) (spin-refusal n b (c/cookie-meta-new))))
+
+;; The execution runner requires the exact single success marker, with no skips.
+(def main () -> str
+  (progn
+    (errors) (attributes) (boundaries) (review-regressions) (date-regressions) (date-bytes 0)
+    (scope-regressions) (api-regressions) (closed-fault-regressions)
+    (eqn "unboxed INT64_MAX safety" (gc-extreme-probe 10) 0)
+    (prefix-cases (list "__HOST-" "__Host-" "__host-" "__SeCuRe-" "__secure-"))
+    (prefix-variants "Host" 0 "") (prefix-variants "Secure" 0 "") (affine-refusals)
+    (byte-corpus 0) (name-corpus 0) (injections 0) (reuse) (emitters)
+    (args-case -1 3 2 2 3 12) (args-case 0 4 2 2 3 12) (args-case 2 1 2 2 3 12)
+    (args-case 0 3 -1 -1 3 12) (args-case 0 3 2 2 -1 12) (args-case 0 3 2 2 3 11)
+    (args-case -1152921504606846976 3 2 2 3 12) (args-case 0 1152921504606846975 2 2 3 12)
+    (parity (list "a=b" "a=" "a=\"b\"; c=d" "a=b; c=d; x=y" "a=b\\" "a=b,c=d" "a=\"b" "=x" "abc"))
+    (eqn "zero alloc reuse" (gc-probe 2000) 0)
+    "COOKIE_CHECKED_OK ALL_TESTS_PASSED"))
