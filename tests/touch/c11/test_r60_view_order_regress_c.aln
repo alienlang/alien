@@ -4,7 +4,7 @@
 (import touch_ffi_core :as fc)
 (import touch_vnode_helper :as vh)
 
-;; Global state in touch_test_abi slots:
+;; Global state in the shared test ABI slots:
 ;; 4=g_case 5=g_frame 6=g_nscr 7=g_scr_buf(9*32B) 8=g_cfg(8192B)
 ;; 9=s_bad("\xff") 10=s_ok("ok") 11=s_a("a") 12=s_b("b") 13=s_t("t") 14=s_map("map.view")
 

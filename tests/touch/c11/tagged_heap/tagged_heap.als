@@ -71,5 +71,5 @@
     (call-leaf tagged_free p)
     (return q)))
 
-;; am_t_slots of ../../touch_test_abi.c, which needs a C library: the counters of the shared test modules.
+;; Freestanding tagged counters, separate from the hosted ABI's ordinary integer slots.
 (def am_t_slots () -> i64 (return (bit-or (static-get pool) (static-get tag))))

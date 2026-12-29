@@ -8,7 +8,7 @@
 (def- need! ((ok bool) (msg str)) -> bool (!io !ffi)
   (fc/require! ok (cat "test_ui_v1_core: " msg)))
 
-;; Shared TestDriver slots in touch_test_abi g_t_slots[4..13]:
+;; Shared TestDriver slots in the test ABI's slots[4..13]:
 ;; 4=mode 5=scrolls 6=prop_id 7=prop_val 8=focused_val 9=last_ev_kind
 ;; 10=last_f7_empty 11=last_ev_arg0 12=update_calls 13=pad
 (def- drv-reset! () -> i64 !ffi

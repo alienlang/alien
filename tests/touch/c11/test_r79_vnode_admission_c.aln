@@ -4,7 +4,7 @@
 (import touch_ffi_core :as fc)
 (import touch_vnode_helper :as vh)
 
-;; Global state in touch_test_abi slots: 4=g_case, 5=g_frame, 6=bad-byte-ptr("\xff"), 7=str-map-ptr.
+;; Global state in the shared test ABI slots: 4=g_case, 5=g_frame, 6=bad-byte-ptr("\xff"), 7=str-map-ptr.
 
 ;; Helper: construct a VNode with (w, h) style and optional lists.
 (def- mk-node ((ctx int) (err int) (kind i64) (key i64) (w i64) (h i64)
