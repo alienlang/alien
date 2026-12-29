@@ -1,0 +1,62 @@
+;;; tests/audio_rt/plugin_shim_test_mods/symbol_audit.aln -- symbol audit and Apple SDK probe for the plugin shim test.
+
+(module plugin_shim_test_mods.symbol_audit
+  (export audit-auv3-render-symbols probe-apple-auv3 run-off-linux)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (find-tool))
+  (import plugin_shim.native_checks :as native)
+
+  ;; Check whether `nm -u` output contains any forbidden RT/ObjC/heap/lock/atomic-libcall symbol.
+  (def- has-forbidden-sym-p ((nm-out str) (forb (list str))) -> (? str)
+    (cond
+      ((null forb) nil)
+      ((s/contains nm-out (car forb)) (car forb))
+      (t (has-forbidden-sym-p nm-out (cdr forb)))))
+
+
+  ;; Audit the undefined symbols of the compiled `adsp_auv3_render_c.c` (`nm -u`).
+  (def audit-auv3-render-symbols ((obj str)) -> i64 (!io !exec)
+    (if-some (nm (find-tool "nm"))
+      (let* ((nr (sh/exec-cmd (list nm "-u" obj) ""))
+             (forb (list "objc_msgSend" "objc_" "swift_" "malloc" "calloc" "realloc" "free"
+                         "pthread_" "__atomic_"))
+             (hit (has-forbidden-sym-p (at nr 1) forb)))
+        (cond
+          ((not (fx= (at nr 0) 0)) (progn (print-err (cat "[FAIL] nm -u:\n" (at nr 2))) 1))
+          ((not (null hit))
+           (progn (print-err (cat "[FAIL] adsp_auv3_render_c.o contains forbidden symbol: " hit "\n" (at nr 1))) 1))
+          (t (progn (print "[OK] plugin_shim_test (adsp_auv3_render_c.o symbol audit: zero ObjC/ARC/Swift/heap/lock/__atomic_*)") 0))))
+      (progn (print "[SKIP] plugin_shim_test (auv3 symbol audit): nm not found") 0)))
+
+
+  ;; Optional Apple SDK compile check for `ext/audio_rt/apple/adsp_auv3.m`.
+  (def probe-apple-auv3 ((root str)) -> i64 (!io !fs !exec !try)
+    (if-some (xc (find-tool "xcrun"))
+      (sh/with-temp-dir "adsp-auv3-objc-probe"
+        (lambda ((tmp str)) -> i64
+          (let* ((leaf (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir"
+                                          "--target" "aarch64-apple-darwin" "--minos" "14.0" "--hidden"
+                                          "--emit-header" (sh/path-join tmp "adsp_auv3_objc_leaf_s.h")
+                                          "--file" (sh/path-join root "ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln")
+                                          "--out-obj" (sh/path-join tmp "adsp_auv3_objc_leaf_s.o")) ""))
+                 (r (if (fx= (at leaf 0) 0)
+                      (sh/exec-cmd (list xc "clang" "-fobjc-arc" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                                         (cat "-I" tmp) (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                         (sh/path-join root "ext/audio_rt/apple/adsp_auv3.m")) "")
+                      leaf)))
+            (if (fx= (at r 0) 0)
+              (progn (print "[OK] plugin_shim_test (Apple SDK adsp_auv3.m)") 0)
+              (progn (print-err (cat "[FAIL] Apple SDK adsp_auv3.m:\n" (at r 2))) 1)))))
+      (progn (print "[SKIP] plugin_shim_test (Apple SDK adsp_auv3.m): xcrun not found") 0)))
+
+
+  ;; The checks that don't need an ELF host. The rest never ran on macOS: it starts by building the RT interposer, whose
+  ;; <malloc.h> and <sys/epoll.h> only Linux has, and links with `--no-as-needed`, which only an ELF linker takes. The CLAP
+  ;; plugin's tables also use ELF relocations (`extern-object` and `link-addr`).
+  (def run-off-linux ((root str)) -> i64 (!io !fs !exec !try)
+    (print (cat "[SKIP] plugin_shim_test (CLAP plugin, driver, AUv3, WASAPI and header checks): Linux only. They need the glibc"
+                " interposer, an ELF linker for --no-as-needed, and ELF relocations for the plugin's extern-object and link-addr tables"))
+    (fx+ (native/run-disasm-ret-selftest) (probe-apple-auv3 root)))
+)

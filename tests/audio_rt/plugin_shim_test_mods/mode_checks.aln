@@ -1,0 +1,46 @@
+;;; tests/audio_rt/plugin_shim_test_mods/mode_checks.aln -- mode result checks for the plugin shim test.
+
+(module plugin_shim_test_mods.mode_checks
+  (export check-atomic-batch check-mode check-plugin-fp check-valgrind)
+
+  (import bridges.leaf_abi_build :as probe)
+  (import audio_rt_pool_helpers :only (Done passed))
+  (import plugin_shim.native_checks :as native)
+  (import plugin_shim.plugin_shim_runner_jobs :only (clap-so driver-bin))
+
+  ;; Check both sanitizer builds' CLAP atomic lane and its Valgrind run.
+  (def check-atomic-batch ((done Done) (vg (? str))) -> i64 !io
+    (if (not (and (passed done "clap_atomic rt_interpose") (passed done "clap_atomic ubsan"))) 1
+      (progn
+        (print "[OK] plugin_shim_test (CLAP atomic multi-param note batching: rt_interpose + ubsan)")
+        (cond ((null vg) (print "[SKIP] plugin_shim_test (CLAP atomic multi-param note batching valgrind): valgrind not found") 0)
+              ((passed done "clap_atomic valgrind")
+               (print "[PASS] plugin_shim_test (CLAP atomic multi-param note batching valgrind: memcheck + leak-free)") 0)
+              (t 1)))))
+
+
+  ;; Check the guarded FP caller, linked with the real Win32 fallback under trapping UBSan, and its Valgrind run.
+  (def check-plugin-fp ((done Done) (bin str) (vg (? str))) -> i64 (!io !exec)
+    (if (not (passed done "plugin_fp_leaf")) 1
+      (progn
+        (probe/check-trap bin "plugin_fp_leaf")
+        (print "[OK] plugin_shim_test (plugin FP leaves and Win32 fallback: ubsan)")
+        (cond ((null vg) (print "[SKIP] plugin_shim_test (plugin FP leaves): valgrind not found") 0)
+              ((passed done "plugin_fp_leaf valgrind") (print "[OK] plugin_shim_test (plugin FP leaves: valgrind)") 0)
+              (t 1)))))
+
+
+  ;; Audit a mode's plugin and check its driver run.
+  (def check-mode ((done Done) (tmp str) (tag str)) -> i64 (!io !fs-ro !exec)
+    (cond ((not (fx= (native/audit-clap-so-relocs (clap-so tmp tag) tag) 0)) 1)
+          ((not (passed done (cat "run " tag))) 1)
+          (t (if (equal tag "ubsan_trap") (probe/check-trap (driver-bin tmp tag) "plugin_shim"))
+             (print (cat "[OK] plugin_shim_test (" tag ": CLAP + atomic note batching + AUv3 + WASAPI + plugin leaves/_WIN32 parity)")) 0)))
+
+
+  ;; Check the main driver's Valgrind run.
+  (def check-valgrind ((done Done) (vg (? str))) -> i64 !io
+    (cond ((null vg) (print "[SKIP] plugin_shim_test (valgrind): valgrind not found") 0)
+          ((passed done "valgrind") (print "[OK] plugin_shim_test (valgrind --fair-sched=yes memcheck + leak-free)") 0)
+          (t 1)))
+)
