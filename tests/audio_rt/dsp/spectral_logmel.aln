@@ -1,0 +1,69 @@
+;;; Wave 4 log-mel filterbank parity against an f64 reference.
+
+(module dsp.spectral_logmel
+  (import result :as res)
+  (import ml.math_pure :as mp)
+  (import num.fft :as fft)
+  (import num.dsp_spectral :as dsx)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_spectral :as nsp)
+  (import audio_rt.kernels_w4 :as kw4)
+  (import audio_rt_ref_helpers :only (start))
+  (import audio_rt_test_helpers :only (take-n))
+  (import dsp.sample_helpers :only (drop-n max-abs lists-max-err-of-vec vector-dot))
+  (import dsp.spectral_common :only (mk-sig check-all-backends run-mono-blocks))
+  (export t-logmel)
+
+  ;; Compute `f64` reference log-mel energies for one 512-sample frame matching `w4-logmel`.
+  (def- ref-logmel-frame ((frame f64-vec) (n-fft i64) (n-mels i64) (sr f64)) -> f64-vec
+    (let* ((fb (match (dsx/dsp-mel-filterbank sr n-fft n-mels 0.0 (f64* 0.5 sr) nil t)
+                 ((res/Ok f) f) (_ (error "mel fb"))))
+           (win (ref-hann 0 n-fft (f64-vec-make n-fft 0.0)))
+           (wx (f64-vec-mul frame win))
+           (cv0 (match (fft/complex-vec-from-real wx) ((res/Ok c) c) (_ (error "mel cv"))))
+           (cv (match (fft/fft cv0) ((res/Ok c) c) (_ (error "mel fft"))))
+           (n-bins (fx+ (fxshr n-fft 1) 1))
+           (pwr (ref-pwr (fft/complexvec-re cv) (fft/complexvec-im cv) 0 n-bins (f64-vec-make n-bins 0.0))))
+      (ref-mel-dot (dsx/dspframes-data fb) pwr 0 n-mels n-bins (f64-vec-make n-mels 0.0))))
+
+  ;; Periodic Hann window in `f64`.
+  (def- ref-hann ((i i64) (n i64) (v !f64-vec)) -> f64-vec
+    (if (fx>= i n) v
+      (ref-hann (fx+ i 1) n
+                (f64-vec-set v i (f64* 0.5 (f64- 1.0 (mp/cos (f64/ (f64* 6.2831853071795864769 (f64 i)) (f64 n)))))))))
+
+  ;; Magnitude-squared power spectrum `re^2 + im^2`.
+  (def- ref-pwr ((re f64-vec) (im f64-vec) (k i64) (nb i64) (v !f64-vec)) -> f64-vec
+    (if (fx>= k nb) v
+      (let ((r (f64-vec-ref re k)) (m (f64-vec-ref im k)))
+        (ref-pwr re im (fx+ k 1) nb (f64-vec-set v k (f64+ (f64* r r) (f64* m m)))))))
+
+  ;; Dot mel filterbank rows with `pwr` and take `ln(max(e, 1e-10))`.
+  (def- ref-mel-dot ((fb f64-vec) (pwr f64-vec) (m i64) (nm i64) (nb i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= m nm) out
+      (let* ((e (vector-dot fb (fx* m nb) pwr 0 0 nb 0.0))
+             (ec (if (f64< e 1.0e-10) 1.0e-10 e)))
+        (ref-mel-dot fb pwr (fx+ m 1) nm nb (f64-vec-set out m (mp/log ec))))))
+
+  ;; 4. Log-mel filterbank exact parity vs `lib/num/dsp_spectral.aln` + 3-backend audits.
+  (def t-logmel () -> bool
+    (let* ((pf (kw4/w4-logmel t))
+           (pu (kw4/w4-logmel nil))
+           (sig (mk-sig 640 0))
+           (st0 (start pf 16000))
+           ;; Feed 5 hops of 128 samples: after hop 3 (samples 0..511 loaded into hist), block 4 emits the 40 log-mel bands!
+           (ys (run-mono-blocks pf st0 sig 0 5 128 nil))
+           (got (take-n (drop-n ys 512) 40 nil))
+           (frame0 (mk-sig 512 0))
+           (ref (ref-logmel-frame frame0 512 40 16000.0))
+           (err (lists-max-err-of-vec got ref 0 0.0)))
+      (and (f64< err 5.0e-3)
+           ;; Non-power-of-two 10 ms hop (`hop = 160` @ 16 kHz, 40 mels): emits 40 bands once + 120 zeros (no repeats!).
+           (let* ((p160 (nsp/logmel-program 512 160 40 16000 0.0 8000.0 t))
+                  (s160 (start p160 16000))
+                  (sig800 (mk-sig 800 0))
+                  (y160 (run-mono-blocks p160 s160 sig800 0 5 160 nil))
+                  (tail120 (drop-n (drop-n y160 640) 40)))
+             (and (null (sc/program-violations p160))
+                  (f64= (max-abs tail120 0.0) 0.0)))
+           (check-all-backends pf pu 16000)))))

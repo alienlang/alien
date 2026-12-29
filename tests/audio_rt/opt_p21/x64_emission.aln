@@ -18,6 +18,8 @@
   (import audio_rt.kernels_w2 :as kw2)
   (import audio_rt.nodes_synth_p3 :as nsp3)
   (import opt_p21.fixtures :as fx)
+  (import opt_p21.x64_emission_exprs :only (mk-nested-clamp mk-nested-imask exponent-bits select-decrement mk-nested-bits-exp mk-shared-i32-clamp-dag mk-shared-iexpr-dag mk-fadd-chain))
+  (import opt_p21.x64_emission_peephole :only (mk-lut8-lane mk-pack4-vars floor4-spill-ok))
   (export test-x64-soc-passes test-x64-soc-audit-regressions test-x64-soc-peephole-and-o1-eq)
 
   ;; Regression test: proven-finite regions/delays, `expr-finite-p`/`expr-safe32-noop-p`, `IMask` reduction,
@@ -59,32 +61,6 @@
            (_5 (fx/need (and (fx<= (len w6-bs) 19000) (fx<= (len fm-bs) 42500) (fx<= (len wt-bs) 22000))
                      "W6/fm4/wt x86-64 ELF sizes must stay within optimized SoC budgets")))
       0))
-
-  ;; Build depth-`d` nested `FPmin(FPmax(base, 0.0), 1.0)` expression to verify linear O(|e|) fact traversal.
-  (def- mk-nested-clamp ((d i64) (base ir/Expr)) -> ir/Expr
-    (if (fx<= d 0) base
-      (let ((f32 (ir/TF32)))
-        (mk-nested-clamp (fx- d 1)
-          (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 base (ir/XF32 0)) (ir/XF32 1065353216))))))
-
-  ;; Build depth-`d` nested `IMask 8 (...)` chain to verify linear O(|ix|) simplification.
-  (def- mk-nested-imask ((d i64) (ix ir/IExpr)) -> ir/IExpr
-    (if (fx<= d 0) ix (mk-nested-imask (fx- d 1) (ir/IMask 8 ix))))
-
-  ;; Encode the biased integer exponent in the bits of an f32 expression.
-  (def- exponent-bits ((k ir/Expr)) -> ir/Expr
-    (let ((i32 (ir/TI32)))
-      (ir/XCvt (ir/BitsIF) i32 (ir/TF32) (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 k (ir/XInt i32 127)) (ir/XInt i32 23)))))
-
-  ;; Select k - 1 on the mask's true arm, with a fresh integer expression in each arm.
-  (def- select-decrement ((mask ir/Expr) (make-k (fn () ir/Expr))) -> ir/Expr
-    (let ((i32 (ir/TI32)))
-      (ir/XSelect i32 mask (ir/XIBin (ir/ISubW) i32 (funcall make-k) (ir/XInt i32 1)) (funcall make-k))))
-
-  ;; Build depth-`d` nested `BitsIF(((CvtFI32(g) + 127) << 23))` chain to verify linear O(|e|) `facts-cvt`.
-  (def- mk-nested-bits-exp ((d i64) (base ir/Expr)) -> ir/Expr
-    (if (fx<= d 0) base
-      (mk-nested-bits-exp (fx- d 1) (exponent-bits (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) base)))))
 
   ;; Verify SoC x86-64 soundness & complexity regressions: exponent/decrement Inf rejection, O(|e|) clamp & IMask, xf_state exclusion.
   (def test-x64-soc-audit-regressions () -> i64
@@ -143,74 +119,6 @@
            (_5 (fx/need (and (not (equal xf-st "")) (not (or (map-get fregs1 xf-st) nil)))
                      "crossfade target xf_state must be excluded from prog-finite-regions")))
       0))
-
-  ;; Build depth-`d` shared `i32` clamp DAG `min(max(prev, 0), 10)` (4^d paths if bit-eq is unbounded).
-  (def- mk-shared-i32-clamp-dag ((d i64) (base ir/Expr)) -> ir/Expr
-    (if (fx<= d 0) base
-      (let* ((i32 (ir/TI32))
-             (p (mk-shared-i32-clamp-dag (fx- d 1) base))
-             (lo (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 p (ir/XInt i32 0)) (ir/XInt i32 0) p)))
-        (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 10) lo) (ir/XInt i32 10) lo))))
-
-  ;; Build depth-`d` shared `IAdd(prev, prev)` `IExpr` DAG (2^d paths if `iexpr-bit-eq-p` lacked `eq` fast-path).
-  (def- mk-shared-iexpr-dag ((d i64) (base ir/IExpr)) -> ir/IExpr
-    (if (fx<= d 0) base (let ((p (mk-shared-iexpr-dag (fx- d 1) base))) (ir/IAdd p p))))
-
-  ;; Build linear `n`-step `FAdd` chain (`> 64` AST nodes for `n = 35`) to test >64-node uncapped `expr-bit-eq-p` fusion.
-  (def- mk-fadd-chain ((n i64) (acc ir/Expr)) -> ir/Expr
-    (if (fx<= n 0) acc (mk-fadd-chain (fx- n 1) (ir/XFBin (ir/FAdd) (ir/TF32) acc (ir/XF32 1065353216)))))
-
-  ;; Walk decoded x86-64 instructions returning `(last-store-width . last-store-disp)`.
-  (def- last-store-info ((bs str) (off i64) (n i64) (lw i64) (ld i64)) -> (pair i64 i64)
-    (if (fx>= off n) (cons lw ld)
-      (match (xdec/decode-one bs off n (xdec/MODE-DIRECT))
-        ((res/Err _) (cons -1 -1))
-        ((res/Ok ins)
-         (let ((nx (fx+ off (xdec/decinsn-len ins))))
-           (if (xdec/decinsn-mem-write ins)
-             (last-store-info bs nx n (xdec/decinsn-width ins) (xdec/decinsn-mem-disp ins))
-             (last-store-info bs nx n lw ld)))))))
-
-  ;; Build one scalar LUT lane for `try-emit-lut8` remat regression test.
-  (def- mk-lut8-lane ((ln i64)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
-          (s (cat "s" (str ln))) (ik (cat "i" (str ln))) (fk (cat "f" (str ln))) (v (cat "v" (str ln))))
-      (list
-        (ir/SLet s f32 (ir/XExtract v4 ln (ir/XVar "vs")))
-        (ir/SLet ik i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar s)))
-        (ir/SLet fk f32 (ir/XFBin (ir/FSub) f32 (ir/XVar s) (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar ik))))
-        (ir/SLet v f32 (ir/XLoad f32 "tbl" (ir/IMask 4 (ir/IVar ik)))))))
-
-  ;; Pack 4 `XVar` names into `TF32x4`.
-  (def- mk-pack4-vars ((a str) (b str) (c str) (d str)) -> ir/Expr
-    (let ((v4 (ir/TF32x4)))
-      (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (ir/XF32 0))
-        (ir/XVar a)) (ir/XVar b)) (ir/XVar c)) (ir/XVar d))))
-
-  ;; Build a 4-statement `try-emit-floor4` sequence naming its final fraction variable `rf-nm`.
-  (def- mk-floor4-stmts ((rf-nm str)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
-      (list
-        (ir/SLet "kt" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x")))
-        (ir/SLet "ktf" f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kt")))
-        (ir/SLet "kf" i32 (ir/XSelect i32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "x") (ir/XVar "ktf"))
-                            (ir/XIBin (ir/ISubW) i32 (ir/XVar "kt") (ir/XInt i32 1))
-                            (ir/XVar "kt")))
-        (ir/SLet rf-nm f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "x")
-                             (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kf")))))))
-
-  ;; Check the last spill's width and displacement and the fraction's unit-interval fact.
-  (def- floor4-spill-ok ((fraction str) (stride i64) (disp i64) (unit-expected bool)) -> bool
-    (let* ((ss (mk-floor4-stmts fraction))
-           (emit (xfold/try-emit-floor4 (xenc/buf-new) 160 stride t (xra/lp-new)
-                   (map-put (map) "x" (xra/make-locslot t 4 (ir/TF32))) (map)
-                   (map-put (map-put (map) "x" t) "__s14_x" t) ss 0 t 0 0 (xra/compute-last-use ss) (map))))
-      (if (null emit) nil
-        (let* ((bs (car (xenc/buf-finish (car emit) 0)))
-               (si (last-store-info bs 0 (len bs) 0 0))
-               (nn-out (car (cdr (cdr (cdr (cdr emit)))))))
-          (and (fx= (car si) 4) (fx= (cdr si) disp)
-               (eq (or (map-get nn-out (cat "__unit_" fraction)) nil) unit-expected))))))
 
   ;; Regression test: `try-emit-lut8` remat slab slot, `try-emit-floor4` 4B scalar spill width (stride 16 & prod stride 32),
   ;; depth-24 shared DAG precision & O(1) `eq` fast-path, and 74-node `denan` fusion (72 `vaddss`, not 216).

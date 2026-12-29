@@ -1,0 +1,34 @@
+;;; Test signals, block runners and backend checks shared by the Wave 4 spectral suites.
+
+(module dsp.spectral_common
+  (import ml.math_pure :as mp)
+  (import audio_rt.sched :as sc)
+  (import audio_rt_ref_helpers :only (channel mono))
+  (import compiler.backend_helpers :only (check-backends))
+  (import dsp.sample_helpers :only (sample-vector vec-samples))
+  (export mk-sig check-all-backends run-mono-blocks)
+
+  ;; Deterministic test waveform sample `x(i)` for channel `ch`.
+  (def- sig-at ((i i64) (ch i64)) -> f64
+    (let ((t0 (f64 i)))
+      (f64+ (f64* 0.45 (mp/sin (f64* t0 (if (fx= ch 0) 0.137 0.193))))
+            (f64* 0.25 (mp/cos (f64* t0 (if (fx= ch 0) 0.419 0.311)))))))
+
+  ;; Generate the reference signal for one channel.
+  (def mk-sig ((n i64) (ch i64)) -> f64-vec
+    (sample-vector n (lambda ((i i64)) -> f64 (sig-at i ch))))
+
+  ;; True when `p` passes `program-violations`, C11 emit, Wasm emit + `wasm_audit`, and AArch64 ELF/Mach-O + `a64_audit`.
+  (def check-all-backends ((p-fused sc/Program) (p-unfused sc/Program) (sr i64)) -> bool
+    (and (check-backends p-fused p-unfused)
+         (let ((o0 (sc/sched-init p-fused (sc/sched-empty p-fused) sr)))
+           (fx= (car o0) (sc/ADSP-OK)))))
+
+  ;; Feed `n-blks` hops of size `hop` from `v` through mono Program `p`, returning concatenated output list.
+  (def run-mono-blocks ((p sc/Program) (st sc/SchedState) (v f64-vec) (blk i64) (n-blks i64) (hop i64)
+                         (acc (list f64))) -> (list f64)
+    (if (fx>= blk n-blks)
+      acc
+      (let* ((xs (vec-samples v (fx* blk hop) (fx* (fx+ blk 1) hop)))
+             (o (mono p st xs hop)))
+        (run-mono-blocks p (sc/schedout-state o) v (fx+ blk 1) n-blks hop (append acc (channel o 0)))))))

@@ -1,0 +1,42 @@
+;;; Assertions on decoded host JSON values and event logs, used by web_worklet_checks.
+
+(module web.worklet_asserts
+  (export chk true-p false-p has-err-p int-vecs-eq-p log-idx ord3-p pairs-eq-p)
+
+  ;; Raise a descriptive error when ok is false.
+  (def chk ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "[FAIL] web_worklet: " msg))))
+
+  ;; Strict JSON true, so a truthy non-boolean from the host never passes.
+  (def true-p ((x any)) -> bool (eq x '__sjson_true))
+
+  ;; Strict JSON false, as above.
+  (def false-p ((x any)) -> bool (eq x '__sjson_false))
+
+  ;; True when `[type code]` messages `xs` hold an error with `code`.
+  (def has-err-p ((xs (vec any)) (code str) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) nil)
+          ((and (equal (str (at (at xs i) 0)) "error") (equal (str (at (at xs i) 1)) code)) t)
+          (t (has-err-p xs code (fx+ i 1)))))
+
+  ;; True when two JSON integer vectors match in length and in every element.
+  (def int-vecs-eq-p ((a (vec any)) (b (vec any)) (i i64)) -> bool
+    (and (fx= (len a) (len b))
+         (or (fx>= i (len a))
+             (and (fx= (int (at a i)) (int (at b i))) (int-vecs-eq-p a b (fx+ i 1))))))
+
+  ;; First index of event `x` in a host event log, or -1, matching `indexOf`.
+  (def log-idx ((xs (vec any)) (x str) (i i64)) -> i64
+    (cond ((fx>= i (len xs)) -1) ((equal (str (at xs i)) x) i) (t (log-idx xs x (fx+ i 1)))))
+
+  ;; True when events `a`, `b` and `c` all appear and first occur in that order in the log.
+  (def ord3-p ((xs (vec any)) (a str) (b str) (c str)) -> bool
+    (let ((ia (log-idx xs a 0)) (ib (log-idx xs b 0)) (ic (log-idx xs c 0)))
+      (and (fx>= ia 0) (fx< ia ib) (fx< ib ic))))
+
+  ;; Check that every [jsRc, natRc] pair in xs matches element-by-element.
+  (def pairs-eq-p ((xs (vec any)) (i i64)) -> bool
+    (cond
+      ((fx>= i (len xs)) t)
+      ((fx= (int (at (at xs i) 0)) (int (at (at xs i) 1))) (pairs-eq-p xs (fx+ i 1)))
+      (t nil))))

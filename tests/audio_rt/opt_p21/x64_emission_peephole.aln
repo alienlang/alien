@@ -1,0 +1,62 @@
+;;; LUT-lane and floor4 statement builders and the floor4 spill check for the P2-1 x86-64 peephole tests.
+
+(module opt_p21.x64_emission_peephole
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.x64_regalloc :as xra)
+  (import audio_rt.x64_enc :as xenc)
+  (import audio_rt.x64_dec :as xdec)
+  (import audio_rt.emit_x64_fold :as xfold)
+  (export mk-lut8-lane mk-pack4-vars floor4-spill-ok)
+
+  ;; Walk decoded x86-64 instructions returning `(last-store-width . last-store-disp)`.
+  (def- last-store-info ((bs str) (off i64) (n i64) (lw i64) (ld i64)) -> (pair i64 i64)
+    (if (fx>= off n) (cons lw ld)
+      (match (xdec/decode-one bs off n (xdec/MODE-DIRECT))
+        ((res/Err _) (cons -1 -1))
+        ((res/Ok ins)
+         (let ((nx (fx+ off (xdec/decinsn-len ins))))
+           (if (xdec/decinsn-mem-write ins)
+             (last-store-info bs nx n (xdec/decinsn-width ins) (xdec/decinsn-mem-disp ins))
+             (last-store-info bs nx n lw ld)))))))
+
+  ;; Build one scalar LUT lane for `try-emit-lut8` remat regression test.
+  (def mk-lut8-lane ((ln i64)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+          (s (cat "s" (str ln))) (ik (cat "i" (str ln))) (fk (cat "f" (str ln))) (v (cat "v" (str ln))))
+      (list
+        (ir/SLet s f32 (ir/XExtract v4 ln (ir/XVar "vs")))
+        (ir/SLet ik i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar s)))
+        (ir/SLet fk f32 (ir/XFBin (ir/FSub) f32 (ir/XVar s) (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar ik))))
+        (ir/SLet v f32 (ir/XLoad f32 "tbl" (ir/IMask 4 (ir/IVar ik)))))))
+
+  ;; Pack 4 `XVar` names into `TF32x4`.
+  (def mk-pack4-vars ((a str) (b str) (c str) (d str)) -> ir/Expr
+    (let ((v4 (ir/TF32x4)))
+      (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (ir/XF32 0))
+        (ir/XVar a)) (ir/XVar b)) (ir/XVar c)) (ir/XVar d))))
+
+  ;; Build a 4-statement `try-emit-floor4` sequence naming its final fraction variable `rf-nm`.
+  (def- mk-floor4-stmts ((rf-nm str)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+      (list
+        (ir/SLet "kt" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x")))
+        (ir/SLet "ktf" f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kt")))
+        (ir/SLet "kf" i32 (ir/XSelect i32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "x") (ir/XVar "ktf"))
+                            (ir/XIBin (ir/ISubW) i32 (ir/XVar "kt") (ir/XInt i32 1))
+                            (ir/XVar "kt")))
+        (ir/SLet rf-nm f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "x")
+                             (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kf")))))))
+
+  ;; Check the last spill's width and displacement and the fraction's unit-interval fact.
+  (def floor4-spill-ok ((fraction str) (stride i64) (disp i64) (unit-expected bool)) -> bool
+    (let* ((ss (mk-floor4-stmts fraction))
+           (emit (xfold/try-emit-floor4 (xenc/buf-new) 160 stride t (xra/lp-new)
+                   (map-put (map) "x" (xra/make-locslot t 4 (ir/TF32))) (map)
+                   (map-put (map-put (map) "x" t) "__s14_x" t) ss 0 t 0 0 (xra/compute-last-use ss) (map))))
+      (if (null emit) nil
+        (let* ((bs (car (xenc/buf-finish (car emit) 0)))
+               (si (last-store-info bs 0 (len bs) 0 0))
+               (nn-out (car (cdr (cdr (cdr (cdr emit)))))))
+          (and (fx= (car si) 4) (fx= (cdr si) disp)
+               (eq (or (map-get nn-out (cat "__unit_" fraction)) nil) unit-expected)))))))
