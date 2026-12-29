@@ -470,8 +470,8 @@
                    (equal (map-families (cdr (alloc-names)) "_v3020") (alloc-wants (cdr (alloc-names))))
                    (fx= (m/media-alloc-family "cuMemAlloc_v9") 16)
                    (equal (families '("malloc_v2" "cuMemAllocFake" "cuMemHostAllocFake" "cudaMallocAsyncX" "cuMemAlloc_v" "cuMemAlloc_v2x" "cuMemAlloc_2" "cuMemAlloc_x2" "cuMemAlloc_v/"
-                                              "cuMemAlloc_v:" "" "cu"))
-                          '(-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))))))))))
+                                              "cuMemAlloc_v:" "cuMemAlloc_" "" "cu"))
+                          '(-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))))))))))
 
 ;; Slot table corners: no table, a bad count or dtype, byte counts that would wrap 61 bits, and a slot retired twice.
 (def- table-checks () -> i64 !ffi

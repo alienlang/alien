@@ -1736,7 +1736,7 @@
               (list "13" "19" "ERR_NOT_FOUND -1"))
         ;; Every callback the shipped CUPTI gate audits, by the family it counts it under.
         (same "families of the shipped gate" (families (gate-table) nil) nil)
-        ;; Exact table: versioned _v2 and _v9 accepted, prefix inventions and _v: rejected, libc accepted.
+        ;; Exact table: versioned _v2 and _v9 accepted, prefix inventions, _v: and a bare trailing _ rejected, libc accepted.
         (same "exact allocator families"
               (list (d/diffusion-alloc-family "malloc") (d/diffusion-alloc-family "calloc")
                     (d/diffusion-alloc-family "realloc") (d/diffusion-alloc-family "posix_memalign")
@@ -1747,9 +1747,10 @@
                     (d/diffusion-alloc-family "cudaMallocFoo") (d/diffusion-alloc-family "cudaMallocAsyncX")
                     (d/diffusion-alloc-family "cuMemHostAllocFake") (d/diffusion-alloc-family "cuMemAlloc_v")
                     (d/diffusion-alloc-family "cuMemAlloc_v:") (d/diffusion-alloc-family "cudaMalloc_v:")
-                    (d/diffusion-alloc-family "malloc_v2") (d/diffusion-alloc-family "")
+                    (d/diffusion-alloc-family "cuMemAlloc_") (d/diffusion-alloc-family "malloc_v2")
+                    (d/diffusion-alloc-family "")
                     (d/diffusion-alloc-family "cu"))
-              '(0 1 2 3 4 5 6 10 10 16 16 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+              '(0 1 2 3 4 5 6 10 10 16 16 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
         (same "failed audit call" (answer (call (arm y 0 1 1) "DIFFUSION_CUPTI_SUBSCRIBE" nil)) "ERR_CUDA -5")
         (same "destroyed" (answer (call (car (call y "DIFFUSION_DESTROY" (list "1"))) "DIFFUSION_RUN_VAE" (list "1")))
               "ERR_NOT_FOUND -1")

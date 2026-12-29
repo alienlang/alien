@@ -18,7 +18,7 @@
 ;;; GEMM, CAST and INFO belong to the runtime. They aren't registered here, but submods-try-dispatch offers them to the
 ;;; session's Vulkan or Metal device, so the runtime should ask it before it runs its own.
 ;;;
-;;; Build with --lib-dir lib, ext/ml/kernels and ext/ml/rt_aln/submods, plus --link-lib dl.
+;;; Build with --lib-dir lib, ext/ml/kernels, ext/ml/rt_aln and ext/ml/rt_aln/submods, plus --link-lib dl.
 
 (module submods_registry
   (import str :only (sort-strings uniq-sorted))
