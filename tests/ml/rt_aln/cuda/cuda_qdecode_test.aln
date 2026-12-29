@@ -768,11 +768,65 @@
     (check! c "source row identity" (list (p/source-row 0 40 0) (p/source-row 17 40 0)) '(0 17))
     (check! c "source row permuted" (list (p/source-row 0 8 2) (p/source-row 1 8 2) (p/source-row 2 8 2) (p/source-row 3 8 2)) '(0 2 1 3))))
 
+;; File, planner, product and scratch limits at their last accepted values, with the
+;; exact refusal or the other result one step past each one.
+(def- exact-limits! ((c Ctx)) -> nil (!actors !net)
+  (let ((m (ctx-m c)))
+    (k/reset! m (map 'file (u8-vec-make 8 65) 'size 8))
+    (let* ((r (f/rt-qd-op-file-read m "/tmp/a" 0 "f32" 2)) (bytes (match r ((d/Done _h) (k/region-bytes m 1)) (_ nil))))
+      (k/reset! m (map))
+      (check! c "limit f32 is dtype code zero"
+        (list r bytes (f/rt-qd-op-file-read m "/tmp/a" 0 "zz" 2))
+        (list (d/Done 101) (u8-vec-make 8 65)
+              (d/Fail "BAD_ARGS" "FILE_READ needs a valid path, offset >= 0, dtype and numel >= 1"))))
+    (let ((x (p/plan-dims 4 1 1 2048 32 0 0 (p/slot-byte-limit)))
+          (y (p/plan-dims 4 1 1 2047 32 0 0 (p/slot-byte-limit))))
+      (check! c "limit quantization split at 65536 floats"
+        (list (p/plan-raw x) (p/plan-threads x) (p/plan-out x) (p/plan-raw y) (p/plan-threads y))
+        '(65536 16 69632 65504 1)))
+    ;; One Q4 row of 134217728 blocks packs into exactly 64 GiB of weights, and one
+    ;; more block pushes the weights 512 bytes past it. The verb compares the plan
+    ;; with the scale slot before it opens the file, so a slot that is far too small
+    ;; shows that the first plan was admitted without any large buffer existing.
+    (k/reset! m (map))
+    (let ((sc (k/add-slot! m 7 32 (u8-vec-make 128 0) t)))
+      (check! c "limit file pack weights of exactly 64 GiB"
+        (list (f/rt-qd-op-pack-file m "ggml_q4_0" "/tmp/w" 0 1 4294967296 0 sc)
+              (f/rt-qd-op-pack-file m "ggml_q4_0" "/tmp/w" 0 1 4294967328 0 sc) (k/tape m))
+        (list (d/Fail "BAD_SHAPE" "CPU_QD_PACK_FILE scale slot numel mismatch")
+              (d/Fail "OVERFLOW" "CPU_QD_PACK_FILE invalid args/shape/overflow") "-")))
+    ;; Eight rows split at 65536 activations and don't split below it. Seven rows
+    ;; don't split even at 65632 activations, which is what holds the row count itself.
+    (k/reset! m (map))
+    (let* ((wide (list (do-gemm m 1 8 16 8192 0) (k/tape m))))
+      (k/reset! m (map))
+      (let* ((short (list (do-gemm m 1 8 16 8160 0) (k/tape m))))
+        (k/reset! m (map))
+        (check! c "limit eight product rows split the activations"
+          (list wide short (list (do-gemm m 1 7 16 9376 0) (k/tape m)))
+          (list (list (d/Done 105) "poolinit=8 memalign(64,81920)=R4 free(0) run(quant,8) alloc(0,128)=R5 run(gemm,1) claim(1)=0 claim(1)=1")
+                (list (d/Done 105) "poolinit=8 memalign(64,81920)=R4 free(0) run(quant,1) alloc(0,128)=R5 run(gemm,1) claim(1)=0 claim(1)=1")
+                (list (d/Done 105) "poolinit=8 memalign(64,86016)=R4 free(0) run(quant,1) alloc(0,112)=R5 run(gemm,1) claim(1)=0 claim(1)=1")))))
+    (k/reset! m (map))
+    (k/session-set! m 'scratch (k/region-base (k/add-region! m (u8-vec-make 8 0) t)))
+    (k/session-set! m 'cap 33554433)
+    (o/rt-qd-scratch-trim m)
+    (let ((trimmed (list (d/session-scratch-cap (k/ask m 'state nil)) (k/live-regions m))))
+      (k/reset! m (map))
+      (k/session-set! m 'scratch (k/region-base (k/add-region! m (u8-vec-make 8 0) t)))
+      (k/session-set! m 'cap 33554432)
+      (o/rt-qd-scratch-trim m)
+      (check! c "limit scratch trim above 32 MiB"
+        (list trimmed (list (d/session-scratch-cap (k/ask m 'state nil)) (k/live-regions m)))
+        '((0 nil) (33554432 (1)))))
+    (check! c "limit signed word at 2^31"
+      (list (n/sign32 2147483648) (n/sign32 2147483647)) '(-2147483648 2147483647))))
+
 ;; Runs every check and prints how many passed.
 (def xa-cli-main () -> i64 (!io !actors !net !try)
   (let* ((c (make-ctx (k/new-mock) (spawn tally-loop (list 0)))) (fb (noise 1048576 41)))
     (oracle! c) (pures! c) (bounds! c) (contexts! c) (ranges! c (g/range-goldens)) (packs! c) (quantizes! c) (gemms! c) (gathers! c) (files! c fb) (pack-files! c fb) (pack-file-bads! c)
-    (scratches! c) (tiers! c (g/tier-goldens)) (guards! c) (first-product! c) (edges! c fb)
+    (exact-limits! c) (scratches! c) (tiers! c (g/tier-goldens)) (guards! c) (first-product! c) (edges! c fb)
     (send (ctx-tally c) (self))
     (let ((n (recv)))
       (k/ask (ctx-m c) 'stop nil)

@@ -499,6 +499,68 @@
     (send reader 'read)
     (check! m "host-read-exact-end" (recv-timeout 5000) (cons 'ok (list 'down reader 'error)))))
 
+;; Repeat one argument or byte block, so a limit fixture stays readable at its full width.
+(def- copies ((n i64) (x str)) -> (list str) (if (= n 0) nil (cons x (copies (- n 1) x))))
+(def- tiled ((n i64) (x str)) -> str (if (= n 0) "" (cat x (tiled (- n 1) x))))
+;; Published fields of a feature result. A refusal stays a diagnostic or nil, so the check itself reports it.
+(def- result-slot ((m Mock) (r any)) -> any (!actors !net)
+  (if (r/succeeded? r) (ask m 'slot (r/value r)) nil))
+(def- result-dtype ((m Mock) (r any)) -> any (!actors !net)
+  (let ((s (result-slot m r))) (if s (r/tensor-dtype s) nil)))
+(def- result-numel ((m Mock) (r any)) -> any (!actors !net)
+  (let ((s (result-slot m r))) (if s (r/tensor-numel s) nil)))
+(def- result-word ((m Mock) (r any) (i i64)) -> any (!actors !net)
+  (let ((s (result-slot m r))) (if s (r/read-word (r/rec-host-read m s) i) nil)))
+(def- result-hex ((m Mock) (r any)) -> str (!actors !net)
+  (let ((s (result-slot m r)))
+    (if s (hex-buffer (r/rec-host-read m s) 0 (strbuf-new 64)) (diagnostic r))))
+;; One CUDA interaction on fresh inputs, as its result or diagnostic beside the whole driver tape.
+(def- cuda-limit! ((m Mock) (dn i64) (d i64)) -> any (!actors !net)
+  (ask m 'reset (cuda-inputs dn 0 0 17 (map)))
+  (let ((r (i/interact-fwd m 30 31 1 0 d)))
+    (list (if (r/succeeded? r) r (diagnostic r)) (reverse (ask m 'field 'tape)))))
+
+;; Hash, dense, quantile, vocabulary and CUDA allocation limits at their last
+;; accepted values, with the exact refusal or the other route one step past each one.
+(def- exact-limits! ((m Mock)) -> any (!actors !net)
+  (let* ((s0 (host-entry (cons (map) (map)) 10 4 (raw64 '(7 7 7 7 7))))
+         (s1 (host-entry s0 11 4 (raw64 '(3 3 3 3 3))))
+         (s2 (host-entry s1 12 0 (floats32 '(1.0 2.0 4.0 8.0))))
+         (s3 (host-entry s2 13 1 (tiled 60 (floats64 '(0.0 -10.0 10.0 0.0 0.0 0.0 0.0 1.0)))))
+         (s4 (host-entry s3 14 0 (floats32 '(2.0))))
+         (rs (vec 10 11 12 13 14)))
+    (ask m 'reset (map 'slots (car s4) 'data (cdr s4)))
+    (let* ((hash (f/feature-exec m t rs "HASH_BUCKET" '("xxh64" "0" "9223372036854775807" "r:0")))
+           (dense (f/feature-exec m t rs "DENSE_TRANSFORM" (cons "r:3" (copies 60 "r:4"))))
+           (voc (f/feature-exec m t rs "VOCAB_BUILD" '("r:0" "r:1" "3")))
+           (voc2 (f/feature-exec m t rs "VOCAB_BUILD" '("r:0" "r:1" "4"))))
+      (check! m "limit buckets at the signed 64-bit end"
+        (list (r/succeeded? hash) (result-dtype m hash) (result-numel m hash)
+              (result-hex m hash)
+              (diagnostic (f/feature-exec m t rs "HASH_BUCKET" '("xxh64" "0" "9223372036854775808" "r:0"))))
+        (list t 4 5 (tiled 5 "55e4fd6a40cd7608") "ERR_INVALID_ARG:invalid hash dtype, offsets, shape or buckets"))
+      (check! m "limit 60 dense columns"
+        (list (result-numel m dense) (result-hex m dense)
+              (diagnostic (f/feature-exec m t rs "DENSE_TRANSFORM" (cons "r:3" (copies 61 "r:4")))))
+        (list 60 (tiled 60 "00000040") "ERR_PARSE:invalid feature preprocessing arguments"))
+      (check! m "limit quantile count equal to the samples"
+        (list (result-hex m (f/feature-exec m t rs "QUANTILE_BOUNDARIES" '("r:2" "4")))
+              (result-hex m (f/feature-exec m t rs "QUANTILE_BOUNDARIES" '("r:2" "5"))))
+        '("000000400000804000000041" "0000803f000000400000804000000041"))
+      (check! m "limit vocabulary count equal to the minimum"
+        (list (result-numel m voc) (result-word m voc 1)
+              (result-numel m voc2) (result-word m voc2 1))
+        '(34 1 4 0))))
+  (let ((small (cuda-limit! m 65 64)) (wide (cuda-limit! m 65 65)))
+    (check! m "limit CUDA allocation class of 256 bytes"
+      (list (car small) (nth 2 (cadr small)) (car wide) (nth 2 (cadr wide)))
+      (list (r/success 80) '("alloc:0,64,256" 55) (r/success 80) '("alloc:0,65,512" 55))))
+  (let ((full (cuda-limit! m 17179869184 17179869184)) (over (cuda-limit! m 17179869185 17179869185)))
+    (check! m "limit CUDA output of 64 GiB"
+      (list (car full) (nth 2 (cadr full)) over)
+      (list (r/success 80) '("alloc:0,17179869184,68719476736" 55)
+            (list "ERR_OOM:buffer byte size exceeds limit" '((capture 55) (load plan-recsys)))))))
+
 ;; Check the four actual verified PTX entries, not an embedded PTX approximation.
 (def- ptx-check! ((m Mock) (names (list str)) (ptx str)) -> any (!actors !net)
   (if (null names) nil
@@ -526,6 +588,7 @@
     (cuda-faults! m)
     (spans! m)
     (buffers! m)
+    (exact-limits! m)
     (let ((ptx (p/interaction-ptx)))
       (check! m "ptx-emitter-result" (car ptx) 'ok)
       (ptx-check! m '("alien_pr_interact_fwd" "alien_pr_interact_bwd" "alien_pr_interact_fwd_smem" "alien_pr_interact_bwd_smem") (cdr ptx)))

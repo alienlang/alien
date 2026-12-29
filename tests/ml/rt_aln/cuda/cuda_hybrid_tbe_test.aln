@@ -1016,9 +1016,72 @@
     (check "pinned slot 0 stays while evicting unpinned victim" (list 0 1)
       (list (pvec-ref (c/Batch-slots r4) 0) (pvec-ref (c/Batch-slots r4) 1)))))
 
+;; Geometry a create reply planned, or its error code when it refused the table.
+(def- config-fields ((r a/Reply)) -> any
+  (if (a/good? r)
+    (let ((c (a/Reply-value r)))
+      (list (a/Config-dim c) (a/Config-stride c) (a/Config-cap c) (a/Config-buckets c)
+            (a/Config-wbytes c) (a/Config-abytes c)))
+    (a/Reply-code r)))
+
+;; Sparse backing for the staging limit. Its extent check fails, so a prefetch that
+;; gets past staging stops before it reads any of the rows it planned to stage.
+(struct SparseDisk)
+(impl (io/HybridTbeStore SparseDisk)
+  (def store-call ((d SparseDisk) (op sym) (args (vec any))) -> (pair a/Reply SparseDisk)
+    (cons (cond ((eq op 'open) (a/ok (io/make-File (if (equal (at args 0) "w") 11 12) 1
+                                       (if (equal (at args 0) "w") 99 98) (at args 1) (at args 0))))
+                ((eq op 'extent) (a/err "ERR_IO" "mock backing was shortened"))
+                ((or (eq op 'close) (eq op 'fsync)) (a/ok nil))
+                (t (error "sparse backing reached row I/O"))) d)))
+;; Row IDs 0 to n - 1, built downward so the list comes out in order.
+(def- staged-ids ((n i64) (out (list i64))) -> (list i64)
+  (if (= n 0) out (staged-ids (fx- n 1) (cons (fx- n 1) out))))
+;; Prefetch every row of a sparse table, as the reply and the table statistics. The CPU
+;; runtime checks the staging size before it allocates, and allocates nothing for it.
+(def- staging-limit ((rows i64) (dim i64)) -> any
+  (let* ((r (advance (cmd (h/runtime-new (io/unavailable-driver) (make-SparseDisk) nil 0 0 0)
+                       "CREATE" (list rows dim rows "f32" "rw" "w" "a"))))
+         (p (cmd (host-ints r 9 (staged-ids rows nil)) "PREFETCH" '(2 9))))
+    (list (code p) (a/Reply-value (car p)) (unwrap (car (cmd (cdr p) "STATS" '(2)))))))
+
+;; Table geometry, staging, cache and dense limits at their last accepted
+;; values, with the exact refusal or the other result one step past each one.
+(def- exact-limit-checks () -> i64
+  (let* ((cfg (unwrap (a/parse-create #("4" "1" "2" "f32" "ram" "-" "-"))))
+         (last (c/prepare cfg (a/u32s '(3)) 4 1 (a/u32s '(0 1)) 4 2)))
+    (+ (check "limit table dimension of 4096" (list '(4096 16388 1 2 16384 4) "ERR_RANGE")
+         (list (config-fields (a/parse-create #("1" "4096" "1" "f32" "ram" "-" "-")))
+               (a/Reply-code (a/parse-create #("1" "4097" "1" "f32" "ram" "-" "-")))))
+       (check "limit cache of 1048576 rows" (list '(1 8 1048576 2097152 4194304 4194304) "ERR_RANGE")
+         (list (config-fields (a/parse-create #("1048576" "1" "1048576" "f32" "ram" "-" "-")))
+               (a/Reply-code (a/parse-create #("1048577" "1" "1048577" "f32" "ram" "-" "-")))))
+       (check "limit table weights of 64 GiB" (list '(4096 16388 1 2 68719476736 16777216) "ERR_RANGE")
+         (list (config-fields (a/parse-create #("4194304" "4096" "1" "f32" "ram" "-" "-")))
+               (a/Reply-code (a/parse-create #("4194305" "4096" "1" "f32" "ram" "-" "-")))))
+       ;; A staging request is misses times 4 plus the row stride, and the stride is a
+       ;; multiple of 4, so 268435457 is not a request any batch can make. These two
+       ;; prefetches ask for 16384 * 16384 = 268435456 bytes and 41605 * 6452 =
+       ;; 268435460 bytes, the closest pair the runtime can be asked for. The first
+       ;; grows the buffer and only then fails the backing extent check, which is why
+       ;; its statistics carry the staged bytes; the second is refused outright.
+       (check "limit batch staging of 256 MiB"
+         (list (list "ERR_IO" "mock backing was shortened"
+                 "hits=0 misses=0 hit_rate=0.000000000 evictions=0 dirty_writebacks=0 hbm_bytes=0 host_bytes=805830656")
+               (list "ERR_RANGE" "hybrid batch staging exceeds 256 MiB"
+                 "hits=0 misses=0 hit_rate=0.000000000 evictions=0 dirty_writebacks=0 hbm_bytes=0 host_bytes=538393728"))
+         (list (staging-limit 16384 4094) (staging-limit 41605 1611)))
+       (check "limit cache row at the table end" (list 3 "ERR_RANGE")
+         (list (pvec-ref (c/Batch-keys (unwrap last)) 0)
+               (a/Reply-code (c/prepare cfg (a/u32s '(4)) 4 1 (a/u32s '(0 1)) 4 2))))
+       (check "limit dense repeats of 1024" (list #(1 2 3 1 1 1 1024) "ERR_INVALID_ARG")
+         (list (let ((r (a/parse-dense #("1" "2" "3" "1" "1" "1" "1024"))))
+                 (if (a/good? r) (a/Reply-value r) (a/Reply-code r)))
+               (a/Reply-code (a/parse-dense #("1" "2" "3" "1" "1" "1" "1025"))))))))
+
 (def xa-cli-main () -> i64 (!ffi !fs !io !exec !try)
   (let* ((p (ffi-alloc-buf 8))
-         (n (+ (math-checks) (wire-checks) (cap-checks) (cache-slot0-checks) (cpu-workflow p) (gpu-checks p)
+         (n (+ (math-checks) (wire-checks) (cap-checks) (exact-limit-checks) (cache-slot0-checks) (cpu-workflow p) (gpu-checks p)
                (pin-checks p) (multi-bag-checks p) (bf16-checks p) (poison-checks p)
                (fsync-checks p 'fsync "weights") (fsync-checks p 'acc-fsync "accumulator")
                (gpu-pin-checks p) (gpu-flush-checks p) (deadline-checks p "SYNC") (deadline-checks p "FLUSH")
