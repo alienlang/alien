@@ -856,11 +856,117 @@
           (test (equal (cargo-text "0.0.3") ">=0.0.3 <0.0.4-0") "cargo zero caret")
           (test (equal (cargo-text "~0.2.3") ">=0.2.3 <0.3.0-0") "cargo zero tilde"))))
 
+;; Targeted regressions covering fast-path boundaries (packed -0, 524287/524288, Excl -0, lockstep cmp, big tail, and-row, budget).
+(def- w16-fast-path-tests () -> (list str)
+  (let* ((hi-zero (match (sv/reqset-hi (car (sv/semverreq-sets (rq "^1.2.3"))))
+                    ((sv/Excl v) v) (_ (pv "0.0.0"))))
+         (over-cap (cat "1.0.0 || " (th/rep-joined ">=0.0.0" 256 " "))))
+    (list
+      ;; F1: synthetic packed -0 bound exposes pre ("0") and formats cleanly.
+      (test (equal (sv/semver-pre hi-zero) (list "0")) "w16 packed -0 pre list")
+      (test (equal (sv/semver-format hi-zero) "2.0.0-0") "w16 packed -0 format")
+      ;; F2: 524287/524288 boundary in mk-zero-pre / try-fast-req.
+      (req-is "^524287.0.0" ">=524287.0.0 <524288.0.0-0")
+      (req-is "~524287.524287.0" ">=524287.524287.0 <524287.524288.0-0")
+      (req-is "^0.0.524287" ">=0.0.524287 <0.0.524288-0")
+      (req-is "^524288.0.0" ">=524288.0.0 <524289.0.0-0")
+      (sat "524288.0.0-0" "^524287.0.0" nil)
+      (sat "524287.9.9" "^524287.0.0" t)
+      ;; F3: try-fast-req cargo/npm bare, whitespace, newline rejection.
+      (test (equal (req-text "1.2.3") "=1.2.3") "w16 npm bare exact")
+      (test (equal (cargo-text "1.2.3") ">=1.2.3 <2.0.0-0") "w16 cargo bare caret")
+      (req-is "  ^0.0.3\t" ">=0.0.3 <0.0.4-0")
+      (req-is "1.2.3\n" "ERR")
+      (req-is ">= 524287.524287.524287" ">=524287.524287.524287")
+      ;; F4: Excl x.y.z-0 upper vs lower bound asymmetry.
+      (sat "1.2.3-0.0" ">1.2.3-0 <1.2.3" t)
+      (test (sv/semver-req-satisfiable? (rq ">1.2.3-0 <1.2.3")) "w16 excl -0 lower is satisfiable")
+      (sat "1.2.3-0" ">=1.2.0 <1.2.3-0" nil)
+      (test (equal (isect ">=1.2.0 <1.2.3-0" ">=1.2.3-alpha <=1.2.3") "<0.0.0-0") "w16 excl -0 upper blocks pre")
+      (test (equal (isect ">1.2.3-0 <1.2.3" ">=1.2.3-0 <=1.2.3-0.0") ">1.2.3-0 <=1.2.3-0.0") "w16 excl -0 lower intersects pre")
+      ;; F5: and-row early-exit tie inclusivity + untagged-set? subset shortcut.
+      (test (equal (isect "<=1.2.3" ">=1.2.3") "=1.2.3") "w16 inclusive tie not dropped")
+      (test (equal (isect "<1.2.3" ">=1.2.3") "<0.0.0-0") "w16 exclusive tie is empty")
+      (test (equal (isect ">=1.0.0 <2.0.0 || >=3.0.0 <4.0.0" ">=1.5.0-alpha <3.5.0") ">=1.5.0 <2.0.0 || >=3.0.0 <3.5.0") "w16 multi-set isect")
+      (test (equal (isect ">=1.0.0-rc <2.0.0" ">=1.0.0-alpha <2.0.0") ">=1.0.0-rc <2.0.0") "w16 pre-tagged left not subset-collapsed")
+      (test (equal (isect ">=1.0.0 <1.1.0-0 || >=1.2.0 <1.3.0-0" ">=0.5.0-rc <2.0.0-0") ">=1.0.0 <1.1.0-0 || >=1.2.0 <1.3.0-0") "w16 untagged subset shortcut")
+      ;; F6: cmp-pre-id lockstep numeric/alnum/+build boundaries (raw tails > 8 bytes bypass packed pre-key).
+      (test (fx< (sv/semver-cmp (pv "1.0.0-123456789") (pv "1.0.0-123456789a")) 0) "w16 raw num prefix < alnum")
+      (test (fx< (sv/semver-cmp (pv "1.0.0-1234567890") (pv "1.0.0-123456789-")) 0) "w16 raw num < hyphen-alnum")
+      (test (fx> (sv/semver-cmp (pv "1.0.0-123456789-") (pv "1.0.0-1234567890")) 0) "w16 raw hyphen-alnum > num")
+      (test (fx< (sv/semver-cmp (pv "1.0.0-123456789a") (pv "1.0.0-123456789b")) 0) "w16 raw shared num prefix alnum")
+      (test (fx< (sv/semver-cmp (pv "1.0.0-123456789") (pv "1.0.0-1234567890")) 0) "w16 raw shorter num < longer num")
+      (test (fx> (sv/semver-cmp (pv "1.0.0-1234567890") (pv "1.0.0-999999999")) 0) "w16 raw longer num > higher leading digit")
+      (test (fx> (sv/semver-cmp (pv "1.0.0-alpha-beta-gamma") (pv "1.0.0-alpha-beta-delta")) 0) "w16 raw shared alpha prefix")
+      (test (fx= (sv/semver-cmp (pv "1.0.0-123456789+z") (pv "1.0.0-123456789+a")) 0) "w16 raw build stops pre scan")
+      (test (fx< (sv/semver-cmp (pv "1.0.0-123456789+z") (pv "1.0.0-123456789a")) 0) "w16 raw build vs alnum suffix")
+      (test (fx< (sv/semver-cmp (pv "1.0.0-123456789+z") (pv "1.0.0-123456789.0")) 0) "w16 raw build vs dot suffix")
+      (test (fx< (sv/semver-cmp (pv "1.0.0-99999999999999999999") (pv "1.0.0-100000000000000000000")) 0) "w16 huge num len")
+      ;; F7: cmp-big-tail across major/minor/patch and packed/big boundary.
+      (test (fx< (sv/semver-cmp (pv "999999.0.0") (pv "1000000.0.0")) 0) "w16 big major len")
+      (test (fx< (sv/semver-cmp (pv "1000000.999999.0") (pv "1000000.1000000.0")) 0) "w16 big minor len")
+      (test (fx< (sv/semver-cmp (pv "1000000.1000000.9") (pv "1000000.1000000.10")) 0) "w16 big patch len")
+      (test (fx< (sv/semver-cmp (pv "524287.524287.524287") (pv "524288.0.0")) 0) "w16 packed vs big")
+      ;; F8: set-match? exact packed release bounds and pre-release bit 0.
+      (sat "1.2.3" ">1.2.3" nil)
+      (sat "1.2.3" ">=1.2.3" t)
+      (sat "1.2.3" "<1.2.3" nil)
+      (sat "1.2.3" "<=1.2.3" t)
+      (sat "1.2.3" "<1.2.3-0" nil)
+      (sat "1.2.3-0" ">=1.2.3" nil)
+      ;; F9: covered? with equal lower bound.
+      (req-is ">=1.0.0-rc <=1.0.0 || >=1.0.0-rc <2.0.0" ">=1.0.0-rc <2.0.0")
+      ;; F10: budget threading across || sets in parse-cmps + comparator-limit before syntax errors (M2).
+      (test (equal (req-text over-cap) "ERR") "w16 parse-cmps keeps remaining budget")
+      (test (match (sv/semver-req-parse (cat (th/rep-joined "*" 256 " ") " || v1.2.3"))
+              ((r/Err e) (fx>= (string-find e "too many comparators" 0) 0)) ((r/Ok _) nil))
+            "w16 256 * || v1.2.3 reports too many comparators")
+      (test (match (sv/semver-req-parse (cat (th/rep-joined "*" 256 " ") " || 01.2.3"))
+              ((r/Err e) (fx>= (string-find e "too many comparators" 0) 0)) ((r/Ok _) nil))
+            "w16 256 * || 01.2.3 reports too many comparators")
+      (test (match (sv/semver-req-parse (cat (th/rep-joined "*" 256 " ") " || 1.2.3 - v2.0.0"))
+              ((r/Err e) (fx>= (string-find e "leading v is not allowed" 0) 0)) ((r/Ok _) nil))
+            "w16 256 * || 1.2.3 - v2.0.0 reports leading v before comparator cap")
+      (test (match (sv/semver-req-parse (cat (th/rep-joined "*" 256 " ") " || 1.2.3 - 2.0.0"))
+              ((r/Err e) (fx>= (string-find e "too many comparators" 0) 0)) ((r/Ok _) nil))
+            "w16 256 * || 1.2.3 - 2.0.0 reports too many comparators")
+      ;; M1: <0.0.0 drops empty set in both npm and Cargo and intersects empty with *.
+      (req-is "<0.0.0" "<0.0.0-0")
+      (test (match (sv/semver-req-parse "<0.0.0")
+              ((r/Ok q) (null (sv/semverreq-sets q))) ((r/Err _) nil))
+            "w16 npm <0.0.0 has zero sets")
+      (test (match (sv/semver-req-parse-cargo "<0.0.0")
+              ((r/Ok q) (and (null (sv/semverreq-sets q)) (equal (sv/semver-req-format q) "<0.0.0-0")))
+              ((r/Err _) nil))
+            "w16 cargo <0.0.0 has zero sets")
+      (test (equal (isect "<0.0.0" "*") "<0.0.0-0") "w16 <0.0.0 intersect * is empty")
+      ;; M3: exact fault-killing boundary regressions.
+      (req-is "=0.0.524288" "=0.0.524288")
+      (test (fx= (sv/semver-cmp (pv "1.0.0-123456789a") (pv "1.0.0-2234567890")) 1)
+            "w16 raw alnum > numeric with higher leading digit")
+      (test (fx= (sv/semver-cmp (pv "1.0.0-a923456789") (pv "1.0.0-a1234567890")) 1)
+            "w16 raw shared letter prefix clears all-digits")
+      (req-is "<=1.2.3-0 || >=1.2.3" "<=1.2.3-0 || >=1.2.3")
+      (test (equal (isect "=1.2.3-0" ">=1.0.0 <3.0.0") "<0.0.0-0")
+            "w16 =1.2.3-0 intersect >=1.0.0 <3.0.0 is empty")
+      (test (match (sv/semver-req-intersect (rq (m3-long-sets 1 8 (th/rep-joined "a" 250 "") t nil))
+                                            (rq (m3-long-sets 1 8 (th/rep-joined "z" 250 "") nil nil)))
+              ((r/Err e) (fx>= (string-find e "4096 bytes" 0) 0)) ((r/Ok _) nil))
+            "w16 8-set 4160-byte intersection refused as too complex"))))
+
+;; Builds 8-set disjunctions for the 4096-byte canonical length cap test.
+(def- m3-long-sets ((i i64) (n i64) (pad str) (lo? bool) (acc (list str))) -> str
+  (if (fx> i n) (string-join (reverse acc) " || ")
+    (let ((s (if lo?
+               (cat ">=" (str i) ".0.0-" pad " <" (str i) ".0.0")
+               (cat ">=" (str i) ".0.0-0 <=" (str i) ".0.0-" pad))))
+      (m3-long-sets (fx+ i 1) n pad lo? (cons s acc)))))
+
 ;; Exercises every public surface without capabilities.
 (def main () -> str
   (let* ((checks (append (vector-tests) (order-tests) (desugar-tests) (reject-tests) (match-tests) (cargo-tests)
                          (algebra-tests) (resolver-tests) (budget-tests) (verify-tests) (huge-input-tests) (explanation-tests)
-                         (normalization-tests) (budget-ceiling-tests) (max-selection-cases)
+                         (normalization-tests) (budget-ceiling-tests) (max-selection-cases) (w16-fast-path-tests)
                          (list (test (test-empty-candidate-budget) "empty candidate respects pop budget")
                                (test (test-prerelease-length-limit) "bounded prerelease successors")
                                (test (test-final-candidate-budget) "final candidate respects step budget")
