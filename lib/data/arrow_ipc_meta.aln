@@ -359,16 +359,41 @@
   ;; body length and custom metadata.
   (struct Message (version i64) (kind i64) (header fb/Table) (body i64) (meta (list (pair str str))))
 
+  ;; Position of slot id of a table validated just before: 0 when absent, -1 when it leaves the table or is misaligned
+  ;; (the lookup rule of the fb getters, which check the whole table again on every call).
+  (def- slot ((t0 fb/Table) (id i64) (width i64)) -> i64
+    (let (((s str) (at t0 1)) ((lo i64) (at t0 2)) ((pos i64) (at t0 4)) ((vt i64) (at t0 5)) ((vl i64) (at t0 6)) ((tl i64) (at t0 7)))
+      (if (fx>= id (fxshr (fx- vl 4) 1)) 0
+        (let* ((off (bytes-u16-at s (fx+ vt (fx+ 4 (fxshl id 1))))) (p (fx+ pos off)))
+          (cond ((fx= off 0) 0)
+                ((or (fx< off 4) (fx> width (fx- tl off)) (not (fx= (fxand (fx- p lo) (fx- width 1)) 0))) -1)
+                (t p))))))
+
+  ;; The table that slot id of a table validated just before refers to, nil when absent or invalid.
+  (def- sub-table ((t0 fb/Table) (id i64)) -> (? fb/Table)
+    (let* (((s str) (at t0 1)) ((lo i64) (at t0 2)) ((hi i64) (at t0 3)) (p (slot t0 id 4)))
+      (if (fx<= p 0) nil
+        (let ((off (bytes-u32-at s p)))
+          (if (or (fx< off 4) (fx>= off (fx- hi p))) nil
+            (match (fb/table-at s lo hi (fx+ p off)) ((r/Ok x) x) (_ nil)))))))
+
+  ;; Slot position p, refused like the fb scalar getters do when it is -1.
+  (def- scalar-slot ((p i64)) -> (r/Result i64 str) (if (fx< p 0) (r/Err "fb: scalar field out of bounds") (r/Ok p)))
+
   ;; Decodes the Message table of a metadata block [lo, hi) of s; only V4 and V5 metadata are accepted.
   (def parse-message ((s str) (lo i64) (hi i64) (lim Limits)) -> (r/Result Message str)
-    (let-result ((t0 (fb/root s lo hi)) (v (fb/get-i16 t0 0 0)) (u (fb/get-union t0 1)) (body (fb/get-i64 t0 3 0))
-             (kvs (table-kv t0 4 (limits-metadata lim))))
-      (let ((h (cdr u)))
+    (let-result ((t0 (fb/root s lo hi)) (vp (scalar-slot (slot t0 0 2))) (u (fb/get-union t0 1)) (bp (scalar-slot (slot t0 3 8)))
+             (meta (if (fx= (slot t0 4 4) 0) (r/Ok nil) (custom-meta t0 (limits-metadata lim)))))
+      (let ((h (cdr u)) (v (if (fx= vp 0) 0 (bytes-u16-at s vp))) (body (if (fx= bp 0) 0 (u60-at s bp))))
         (cond ((or (fx< v 3) (fx> v 4)) (r/Err "arrow: unsupported metadata version"))
               ((null h) (r/Err "arrow: message without a header"))
-              ((not (and (fixnump body) (fx>= body 0))) (r/Err "arrow: invalid body length"))
-              ((or (fx< (car u) 1) (fx> (car u) 3)) (r/Err (cat "arrow: unsupported message type " (str (car u)))))
-              (t (r/Ok (make-message v (car u) h body (kv-items kvs))))))))
+              ((fx< body 0) (r/Err "arrow: invalid body length"))
+              ((fx> (car u) 3) (r/Err (cat "arrow: unsupported message type " (str (car u)))))
+              (t (r/Ok (make-message v (car u) h body meta)))))))
+
+  ;; The custom metadata of a Message.
+  (def- custom-meta ((t0 fb/Table) (bytes i64)) -> (r/Result (list (pair str str)) str)
+    (let-result ((x (table-kv t0 4 bytes))) (r/Ok (kv-items x))))
 
   ;; A RecordBatch header: rows, the FieldNode and Buffer struct vectors and the body codec (-1 none, 0 LZ4_FRAME,
   ;; 1 ZSTD).
@@ -388,8 +413,34 @@
               ((fx> codec 1) (r/Err "arrow: unsupported compression codec"))
               (t (r/Ok codec))))))
 
-  ;; Decodes a RecordBatch table; the row count must fit the rows limit.
+  ;; Unsigned byte slot id of a table validated just before: 0 when absent, 256 when it leaves the table.
+  (def- slot-u8 ((t0 fb/Table) (id i64)) -> i64
+    (let ((p (slot t0 id 1)) ((s str) (at t0 1))) (cond ((fx> p 0) (byte s p)) ((fx= p 0) 0) (t 256))))
+
+  ;; The codec of a RecordBatch table validated just before: -1 for none, -2 when batch-of has to look at it.
+  (def- codec-of ((t0 fb/Table)) -> i64
+    (if (fx= (slot t0 3 4) 0) -1
+      (let ((c (sub-table t0 3)))
+        (if (null c) -2
+          (let ((k (slot-u8 c 0))) (if (or (fx> k 1) (not (fx= (slot-u8 c 1) 0))) -2 k))))))
+
+  ;; Decodes a RecordBatch table; the row count must fit the rows limit. The first vector read validates the table for
+  ;; the direct reads after it; batch-of handles anything unusual and names every error. The self call never runs: it
+  ;; keeps -O2 from copying this function into its callers.
   (def parse-record-batch ((t0 fb/Table) (lim Limits)) -> (r/Result RbHeader str)
+    (match (fb/get-vector t0 1 16)
+      ((r/Ok nodes)
+       (match (fb/get-vector t0 2 16)
+         ((r/Ok bufs)
+          (let* ((s (fb/span-src nodes)) (np (slot t0 0 8)) (codec (codec-of t0)) (n (if (fx> np 0) (u60-at s np) np)))
+            (cond ((fx< (string-length s) 0) (parse-record-batch t0 lim))
+                  ((or (fx< n 0) (fx> n (limits-rows lim)) (fx< codec -1) (not (fx= (slot t0 4 4) 0))) (batch-of t0 lim))
+                  (t (r/Ok (make-rbheader n nodes bufs codec))))))
+         (_ (batch-of t0 lim))))
+      (_ (batch-of t0 lim))))
+
+  ;; Decodes any RecordBatch table.
+  (def- batch-of ((t0 fb/Table) (lim Limits)) -> (r/Result RbHeader str)
     (let-result ((n (fb/get-i64 t0 0 0)) (nodes (fb/get-vector t0 1 16)) (bufs (fb/get-vector t0 2 16)) (c (fb/get-table t0 3))
              (codec (parse-codec c)) (vc (fb/get-vector t0 4 8)))
       (cond ((not (and (fixnump n) (fx>= n 0))) (r/Err "arrow: invalid record batch length"))

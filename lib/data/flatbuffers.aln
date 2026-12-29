@@ -32,10 +32,10 @@
   (defmacro raw-i64 (x k) `(let (((n# i64) (at ,x ,k))) n#))
 
   ;; Monomorphic inline u16 load (avoids generic rt_bytes_u16_at call on raw slot loads).
-  (def- u16-at ((s str) (p i64)) -> i64 (bytes-u16-at s p))
+  (defmacro u16-at (s p) `(let (((x# str) ,s) ((q# i64) ,p)) (bytes-u16-at x# q#)))
 
   ;; Monomorphic inline u32 load (avoids generic rt_bytes_u32_at call on raw slot loads).
-  (def- u32-at ((s str) (p i64)) -> i64 (bytes-u32-at s p))
+  (defmacro u32-at (s p) `(let (((x# str) ,s) ((q# i64) ,p)) (bytes-u32-at x# q#)))
 
   ;; 60-bit field-integrity checksum over a Table's fields, string length, and header words at lo/pos/vt.
   (def- fb-tbl-chk ((s str) (lo i64) (hi i64) (pos i64) (vt i64) (vl i64) (tl i64) (w-pos i64) (w-vt i64)) -> i64

@@ -435,6 +435,46 @@
            (and (null db)
                 (fx= (len (car cb)) 0) (r/err-p (at (car (cdr cb)) 2)))))))
 
+;; Replaces slot i of a struct, as untrusted code could.
+(def- (forge-put a b) ((x a) (i i64) (v b)) -> a (let ((z (if (eq 0 1) (vec) x))) (put z i v)))
+
+;; Structurally loads column k of sc from header h over 32 zero body bytes: its null count, or the error.
+(def- load-nulls ((h m/RbHeader) (sc m/Schema) (k i64)) -> str
+  (let ((s (sub (th/rep (bytes-byte 0) 32) 0 32)))
+    (match (rd/load-batch-structural s 0 32 h sc (vec k) (rd/empty-dicts) (m/default-limits) 0 (map))
+      ((r/Ok b) (str (m/array-nulls (at (m/batch-columns (car b)) 0)))) ((r/Err e) e))))
+
+;; The record batch message with header table hdr read from behind the bytes pre.
+(def- message-behind ((pre str) (hdr fb/Fb) (meta (list (pair str str)))) -> (? m/Message)
+  (let ((s (cat pre (th/frame-body (m/message-fb 3 hdr 0 meta) ""))))
+    (match (rd/read-frame s (len pre) (len s) (m/default-limits)) ((r/Ok (rd/Framed msg _b _n)) msg) (_ nil))))
+
+;; The header of a batch of two int64 columns of 2 rows without nulls, read from behind pre.
+(def- header-behind ((pre str)) -> (? m/RbHeader)
+  (let ((msg (message-behind pre (m/record-batch-fb 2 (list (cons 2 0) (cons 2 0)) (list (cons 0 8) (cons 0 16) (cons 0 8) (cons 0 16)) -1) nil)))
+    (if (null msg) nil (match (m/parse-record-batch (m/message-header msg) (m/default-limits)) ((r/Ok h) h) (_ nil)))))
+
+;; p bytes, then the FieldNode (2 rows, 1 null).
+(def- bait ((p i64)) -> str (cat (sub (th/rep (bytes-byte 0) 256) 0 p) (bytes-u64 2) (bytes-u64 1)))
+
+;; The direct header and column paths keep the rules of the general ones: custom metadata is read, variadic buffers are
+;; refused, a leaf field with children counts them, and a forged FieldNode vector or one from another input never makes
+;; them read a node elsewhere (a bait sits where such a mistake would look for the node of column 1).
+(def- direct-paths? () -> bool
+  (let* ((leaf (th/nullable-field "x" (m/TInt 64 t) nil)) (two (m/make-schema (vec leaf leaf) nil)) (h0 (header-behind "")) (h1 (header-behind (bait 15))))
+    (if (or (null h0) (null h1)) nil
+      (let* ((v0 (m/rbheader-nodes h0)) (h2 (header-behind (bait (fb/vec-at v0 1)))) (msg (message-behind "" (m/record-batch-fb 0 nil nil -1) (list (cons "k" "v")))))
+        (and (equal (load-nulls h1 two 1) "0")
+             (equal (load-nulls (forge-put h1 2 (forge-put (m/rbheader-nodes h1) 7 1)) two 1) "arrow: invalid field node")
+             (not (null h2)) (equal (load-nulls (forge-put h2 2 v0) two 1) "0")
+             (equal (load-nulls h1 (m/make-schema (vec (th/nullable-field "p" (m/TInt 64 t) (list leaf))) nil) 0) "0")
+             (not (null msg)) (equal (m/message-meta msg) (list (cons "k" "v")))
+             (match (fb/finish (fb/table-obj (list (fb/i64-slot 0 1) (fb/ref-slot 4 (fb/vec-i64 (list 1))))))
+               ((r/Ok b) (match (fb/root b 0 (len b))
+                           ((r/Ok t0) (match (m/parse-record-batch t0 (m/default-limits)) ((r/Err e) (equal e "arrow: variadic buffers are not supported")) (_ nil)))
+                           (_ nil)))
+               (_ nil)))))))
+
 ;; Runs every crafted case, the truncation sweep and the mutation harness (args: iterations, seed, bound in ms).
 (def main () -> str (!io !fs-ro !try)
   (let* ((args (cli-args)) (n (if (pairp args) (int (car args)) 1500)) (seed (if (and (pairp args) (pairp (cdr args))) (int (car (cdr args))) 20261205))
@@ -442,6 +482,7 @@
     (cond
       ((not (timed "huge counts" (huge-counts?) (sys-time-ns) 200)) "FAIL: huge counts")
       ((not (timed "forged structs" (forged-structs?) (sys-time-ns) 200)) "FAIL: forged structs")
+      ((not (timed "direct paths" (direct-paths?) (sys-time-ns) 200)) "FAIL: direct paths")
       ((not (timed "offsets" (offsets?) (sys-time-ns) 200)) "FAIL: offsets")
       ((not (timed "dictionaries" (dictionaries?) (sys-time-ns) 200)) "FAIL: dictionaries")
       ((not (timed "bombs" (bombs?) (sys-time-ns) 1000)) "FAIL: decompression bombs")

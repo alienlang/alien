@@ -6,6 +6,7 @@
 (module data.arrow_ipc_read
   (import result :as r)
   (import data.arrow_ipc_meta :as m)
+  (import data.flatbuffers :as fb)
   (import data.arrow_ipc_lz4 :as z4)
   (import lz4 :as lz4)
   (import zstd :as zstd)
@@ -67,8 +68,19 @@
   ;; Buffers
   ;; ---------------------------------------------------------------------------
 
-  ;; One record batch body: the input, the body start and size, its header and the limits.
-  (struct Body (src str) (start i64) (size i64) (hdr m/RbHeader) (lim m/Limits))
+  ;; One record batch body: the input, the body start and size, its header and the limits. Then the header's source and
+  ;; the positions of its first FieldNode and Buffer, checked once for the whole walk, and a shared empty buffer.
+  (struct Body (src str) (start i64) (size i64) (hdr m/RbHeader) (lim m/Limits) (msrc str) (np i64) (bp i64) (none m/Buf))
+
+  ;; Position of the first element of a header vector v that shares its source s with the other one. Without it (forged
+  ;; headers), a position that leaves every element out of bounds, so the direct paths refer to node-at and buffer-at.
+  (def- first-at ((v fb/Span) (s str)) -> i64
+    (let ((p (if (eq (fb/span-src v) s) (fb/vec-at v 0) -1))) (if (fx< p 0) -1099511627776 p)))
+
+  ;; A body to walk.
+  (def- body-of ((s str) (start i64) (size i64) (h m/RbHeader) (lim m/Limits)) -> Body
+    (let* ((v (m/rbheader-buffers h)) (ms (fb/span-src v)))
+      (make-body s start size h lim ms (first-at (m/rbheader-nodes h) ms) (first-at v ms) (m/empty-buf))))
 
   ;; Loader position: next FieldNode and Buffer index, bytes materialized so far, buffers decompressed ahead of
   ;; time (by buffer index), mode (0 full validation, 1 planning, 2 structural-only), and planned jobs (newest first).
@@ -1471,6 +1483,56 @@
                (let-result ((o (take-buffer b (cdr v) t)) (d (take-buffer b (cdr o) t)))
                  (finish-array (m/make-array ty n nulls (car v) (car o) (car d) (vec) nil) (cdr d)))))))))
 
+  ;; Buffers of a field the direct paths below handle: 2 for dictionary indices or one data buffer, 3 for offsets and
+  ;; data, 0 for null fields and fields with children.
+  (def- flat-buffers ((f m/Field)) -> i64
+    (cond ((not (null (m/field-dict f))) 2)
+          ((fx> (len (m/field-children f)) 0) 0)
+          (t (match (m/field-type f)
+               ((m/TNull) 0)
+               (ty (case (layout-kind ty) ((0) 2) ((1) 3) (else 0)))))))
+
+  ;; Buffer i of the body when it needs no decompression here (see take-buffer), else nil. The caller checks i.
+  (def- flat-buffer ((b Body) (c Cur) (i i64) (read? bool)) -> (? m/Buf)
+    (let* ((s (body-msrc b)) (p (fx+ (body-bp b) (fxshl i 4))) (off (m/u60-at s p)) (n (m/u60-at s (fx+ p 8))))
+      (cond ((or (fx< off 0) (fx< n 0) (fx> n (fx- (body-size b) off)) (not (fx= (fxand off 7) 0))) nil)
+            ((or (not read?) (fx= n 0)) (body-none b))
+            (t (let ((x (if (fx= (len (cur-pre c)) 0) nil (get-or (cur-pre c) i nil))))
+                 (cond ((not (null x)) x)
+                       ((fx< (m/rbheader-codec (body-hdr b)) 0) (m/make-buf (body-src b) (fx+ (body-start b) off) n))
+                       (t nil)))))))
+
+  ;; The array of a field of k flat buffers whose node and buffers are valid and ready, else nil: load-field then
+  ;; decompresses what is missing or names the error.
+  (def- flat-array ((b Body) (f m/Field) (ds Dicts) (c Cur) (k i64)) -> (? m/Array)
+    (let* ((h (body-hdr b)) (s (body-msrc b)) (p (fx+ (body-np b) (fxshl (cur-node c) 4))) (i (cur-buf c))
+           (n (m/u60-at s p)) (nulls (m/u60-at s (fx+ p 8))) (de (m/field-dict f))
+           (d (if (null de) nil (get-or (dicts-table ds) (m/dictenc-id de) nil))))
+      (if (or (fx< nulls 0) (fx> nulls n) (fx> n (m/limits-rows (body-lim b))) (fx>= (cur-node c) (m/rbheader-node-count h))
+              (fx> (fx+ i k) (m/rbheader-buffer-count h)) (and (null d) (not (null de)))) nil
+        (let ((v (flat-buffer b c i (fx> nulls 0))) (x (flat-buffer b c (fx+ i 1) t))
+              (y (if (fx= k 3) (flat-buffer b c (fx+ i 2) t) (body-none b))))
+          (if (or (null v) (null x) (null y)) nil
+            (let ((a (m/make-array (m/field-type f) n nulls v x y (vec) d)))
+              (match (validate-array-core a nil (fx= (cur-mode c) 0)) ((r/Ok _v) a) (_ nil))))))))
+
+  ;; Plans the jobs of buffers i .. end - 1, buffer i only when read? is set; nil when one is invalid.
+  (def- flat-jobs ((b Body) (codec i64) (i i64) (end i64) (read? bool) (c Cur) (jobs (list (pair i64 Job)))) -> (? Cur)
+    (if (fx= i end) (make-cur (fx+ (cur-node c) 1) end (cur-used c) (cur-pre c) 1 jobs)
+      (let* ((s (body-msrc b)) (p (fx+ (body-bp b) (fxshl i 4))) (off (m/u60-at s p)) (n (m/u60-at s (fx+ p 8))))
+        (if (or (fx< off 0) (fx< n 0) (fx> n (fx- (body-size b) off)) (not (fx= (fxand off 7) 0))) nil
+          (flat-jobs b codec (fx+ i 1) end t c
+                     (if (or (not read?) (fx= n 0)) jobs
+                       (cons (cons i (make-job (body-src b) (fx+ (body-start b) off) n codec)) jobs)))))))
+
+  ;; The cursor after planning a field of k flat buffers in a compressed batch of rows rows, nil when load-field has to
+  ;; look at it.
+  (def- flat-plan ((b Body) (c Cur) (k i64) (rows i64)) -> (? Cur)
+    (let* ((h (body-hdr b)) (s (body-msrc b)) (p (fx+ (body-np b) (fxshl (cur-node c) 4))) (i (cur-buf c)) (nulls (m/u60-at s (fx+ p 8))))
+      (if (or (not (fx= (m/u60-at s p) rows)) (fx< nulls 0) (fx> nulls rows) (fx> rows (m/limits-rows (body-lim b)))
+              (fx>= (cur-node c) (m/rbheader-node-count h)) (fx> (fx+ i k) (m/rbheader-buffer-count h)) (fx< (m/rbheader-codec h) 0)) nil
+        (flat-jobs b (m/rbheader-codec h) i (fx+ i k) (fx> nulls 0) c (cur-jobs c)))))
+
   ;; Strictly self-tail-recursive field/array loader (O(1) Wasm32 stack under --wasm-no-tail-call).
   (def- load-loop ((b Body) (fs (vec m/Field)) (i i64) (ds Dicts) (c Cur)
                    (acc (list m/Array)) (stk (list LoadFrm))) -> (r/Result (pair (vec m/Array) Cur) str)
@@ -1519,10 +1581,17 @@
                    (let-result ((res (load-loop b (vec f) 0 ds c nil nil)))
                      (r/Ok (cons (at (car res) 0) (cdr res))))))))))))
 
+  ;; Loads the array of field f at the cursor, directly when its buffers are flat and ready.
+  (def- load-column ((b Body) (f m/Field) (ds Dicts) (c Cur)) -> (r/Result (pair m/Array Cur) str)
+    (let* ((k (flat-buffers f)) (a (if (fx= k 0) nil (flat-array b f ds c k))))
+      (if (null a) (load-field b f ds c) (r/Ok (cons a (skip c 1 k))))))
+
   ;; Sums nodes and buffers over a schema's fields.
   (def- totals ((fs (vec m/Field)) (i i64) (nodes i64) (bufs i64)) -> (pair i64 i64)
     (if (fx= i (len fs)) (cons nodes bufs)
-      (totals fs (fx+ i 1) (fx+ nodes (m/count-nodes (at fs i))) (fx+ bufs (m/count-buffers (at fs i))))))
+      (let* ((f (at fs i)) (k (flat-buffers f)))
+        (if (fx> k 0) (totals fs (fx+ i 1) (fx+ nodes 1) (fx+ bufs k))
+          (totals fs (fx+ i 1) (fx+ nodes (m/count-nodes f)) (fx+ bufs (m/count-buffers f)))))))
 
   ;; Total (nodes . buffers) expected in every RecordBatch of schema sc.
   (def schema-totals ((sc m/Schema)) -> (pair i64 i64)
@@ -1530,7 +1599,7 @@
 
   ;; Empty placeholder array used when pre-sizing flat column vectors.
   (def- dummy-array () -> m/Array
-    (m/make-array (m/TNull) 0 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec) nil))
+    (let ((e (m/empty-buf))) (m/make-array (m/TNull) 0 0 e e e (vec) nil)))
 
   ;; True when sel is the identity selection [0, 1, ..., n - 1].
   (def- identity-sel? ((sel (vec i64)) (i i64) (n i64)) -> bool
@@ -1542,10 +1611,15 @@
     (cond ((fx= i (len fs)) (r/Ok (cons out c)))
           ((and (not all?) (fx= (i32-vec-ref want i) 0))
            (load-top b fs want nil ds (skip c (m/count-nodes (at fs i)) (m/count-buffers (at fs i))) (fx+ i 1) out))
-          (t (let-result ((x (load-field b (at fs i) ds c)))
-               (if (not (fx= (m/array-length (car x)) (m/rbheader-length (body-hdr b))))
-                 (r/Err "arrow: column length differs from the batch length")
-                 (load-top b fs want all? ds (cdr x) (fx+ i 1) (vec-set out i (car x))))))))
+          (t (let* ((f (at fs i)) (rows (m/rbheader-length (body-hdr b))) (k (flat-buffers f)) (plan? (fx= (cur-mode c) 1))
+                    (c1 (if (and plan? (fx> k 0)) (flat-plan b c k rows) nil))
+                    (a (if (or plan? (fx= k 0)) nil (flat-array b f ds c k))))
+               (cond ((not (null c1)) (load-top b fs want all? ds c1 (fx+ i 1) out))
+                     ((and (not (null a)) (fx= (m/array-length a) rows))
+                      (load-top b fs want all? ds (skip c 1 k) (fx+ i 1) (vec-set out i a)))
+                     (t (let-result ((x (load-field b f ds c)))
+                          (if (not (fx= (m/array-length (car x)) rows)) (r/Err "arrow: column length differs from the batch length")
+                            (load-top b fs want all? ds (cdr x) (fx+ i 1) (vec-set out i (car x)))))))))))
 
   ;; Marks the selected fields in an affine i32-vec mask, refusing duplicates and indices out of range.
   (def- selection ((sel (vec i64)) (i i64) (want !i32-vec)) -> (r/Result i32-vec str)
@@ -1570,10 +1644,10 @@
         ((not (and (fx= (car tot) (m/rbheader-node-count h)) (fx= (cdr tot) (m/rbheader-buffer-count h))))
          (r/Err "arrow: record batch node or buffer count does not match the schema"))
         ((and (fx= (len sel) nf) (identity-sel? sel 0 nf))
-         (load-top (make-body s start size h lim) fs (i32-vec-make 0 0) t ds c 0 (vec-make nf (dummy-array))))
+         (load-top (body-of s start size h lim) fs (i32-vec-make 0 0) t ds c 0 (vec-make nf (dummy-array))))
         (t
          (let-result ((want (selection sel 0 (i32-vec-make nf 0)))
-                  (got (load-top (make-body s start size h lim) fs want nil ds c 0 (vec-make nf (dummy-array)))))
+                  (got (load-top (body-of s start size h lim) fs want nil ds c 0 (vec-make nf (dummy-array)))))
            (r/Ok (cons (columns-in sel (car got) 0 (vec-make (len sel) (dummy-array))) (cdr got))))))))
 
   ;; Loads the selected columns of a record batch with validation mode (0 full post-order, 2 structural).
@@ -1631,7 +1705,7 @@
             ((null f) (r/Err "arrow: dictionary id not in the schema"))
             ((not (and (fx= (m/count-nodes (value-field f)) (m/rbheader-node-count h)) (fx= (m/count-buffers (value-field f)) (m/rbheader-buffer-count h))))
              (r/Err "arrow: dictionary batch node or buffer count does not match its field"))
-            (t (let-result ((x (load-field (make-body s start size h lim) (value-field f) (empty-dicts) (start-cur 0 (map) 1))))
+            (t (let-result ((x (load-field (body-of s start size h lim) (value-field f) (empty-dicts) (start-cur 0 (map) 1))))
                  (r/Ok (reverse (cur-jobs (cdr x)))))))))
 
   ;; Applies one DictionaryBatch: decodes its single column with the value field (compressed buffers from pre or
@@ -1647,7 +1721,7 @@
                 ((null de) (r/Err "arrow: dictionary field without an encoding"))
                 ((and (m/dbheader-delta d) (null old)) (r/Err "arrow: delta dictionary without a base dictionary"))
                 ((and (not (m/dbheader-delta d)) (not (null old)) file?) (r/Err "arrow: dictionary replacement is not supported in IPC files"))
-                (t (let-result ((x (load-field (make-body s start size h lim) vf ds (start-cur used pre 0))))
+                (t (let-result ((x (load-column (body-of s start size h lim) vf ds (start-cur used pre 0))))
                      (let ((a (car x)))
                        (cond ((not (fx= (m/array-length a) (m/rbheader-length h))) (r/Err "arrow: dictionary length differs from its batch length"))
                              ((null old) (r/Ok (cons (make-dicts (put tbl id (m/make-dict id (m/dictenc-index de) (vec a) (m/array-length a)))) (cur-used (cdr x)))))
