@@ -511,8 +511,10 @@
      (msg-is 547 0 -9 "ERR_UNSUPPORTED ALDW target 2 storage")
      (msg-is 804 0 -4 "ERR_TOO_LARGE ALDW target 3 capacity")
      (msg-is 1317 0 -1 "ERR_INVALID_ARG duplicate ALDW target 5")
+     (msg-is 76833 0 -7 "ERR_STALE_HANDLE ALDW target 300")
      (check "message truncation" (equal (cdr (dw-session-ffi-msg 1 0 10)) "ERR_INVAL"))
      (check "message one byte" (equal (cdr (dw-session-ffi-msg 1 0 1)) ""))
+     (check "message zero cap" (and (fx= (car (dw-session-ffi-msg 1 0 0)) -1) (equal (cdr (dw-session-ffi-msg 1 0 0)) "") (fx= (car (dw-session-ffi-msg 1 0 -1)) -1) (equal (cdr (dw-session-ffi-msg 1 0 -1)) "")))
      (check "polling constants" (and (fx= (dw-ffi-again) 2) (fx= (dw-ffi-eof) 3) (fx= (dw-ffi-targets) 6)))
      (gate-loop 0)))
 
