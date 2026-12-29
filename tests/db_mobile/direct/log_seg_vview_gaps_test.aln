@@ -1,0 +1,243 @@
+;;; Paired boundary controls for log scans, verified row views and segment envelopes.
+;;; Pure: main returns zero, or the first failing group (1..25).
+(import result :as res)
+(import db_mobile.log :as lg)
+(import db_mobile.codec :as cd)
+(import db_mobile.segment :as sg)
+(import db_mobile.verified_view :as vv)
+
+;; Run each independent group, preserving its one-based failure number.
+(def- groups ((xs (list (fn () bool))) (n i64)) -> i64
+  (cond ((null xs) 0) (((car xs)) (groups (cdr xs) (fx+ n 1))) (t n)))
+
+;; Extract the exact segment error code, with zero reserved for success.
+(def- (code a) ((r (res/Result a sg/SegErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (sg/seg-err-code e))))
+
+;; Unwrap fixture bytes; a refused fixture becomes empty and fails its control.
+(def- (bytes e) ((r (res/Result str e))) -> str
+  (match r ((res/Ok s) s) ((res/Err _) "")))
+
+;; Construct an ordinary row header for a payload of n bytes.
+(def- hdr ((n i64)) -> sg/SegHeader
+  (sg/make-segheader 2 "0123456789abcdef0123456789abcdef" 1 0 0 0 n 1))
+
+;; Open an eagerly verified row view over independently supplied payload bytes.
+(def- eager ((pay str)) -> (? vv/VerifiedView)
+  (match (vv/vv-open-eager-any (ext-bytes-from-str (bytes (sg/adms-encode (hdr (len pay)) pay))) 2)
+    ((res/Ok pr) (cdr pr)) ((res/Err _) nil)))
+
+;; Exact successful value of a verified read, including clean metadata.
+(def- (read= a) ((r (vv/VblkResult (res/Result a cd/CodecErr))) (want a)) -> bool
+  (and (equal (vv/vblkresult-val r) (res/Ok want)) (not (vv/vblkresult-dirty r))
+       (null (vv/vblkresult-corrupt-id r))))
+
+;; Refusals of invalid read arguments must be clean, without blaming a segment.
+(def- (refused a) ((r (vv/VblkResult (res/Result a cd/CodecErr)))) -> bool
+  (and (res/err-p (vv/vblkresult-val r)) (not (vv/vblkresult-dirty r))
+       (null (vv/vblkresult-corrupt-id r))))
+
+;; A header and one whole empty transaction, with no optional tail bytes.
+(def- log-one ((first i64)) -> str
+  (cat (bytes (lg/adml-header-encode 1 "SALT0001" first))
+       (bytes (lg/adml-frame-encode "SALT0001" 1 first ""))))
+
+;; Classify whole-log bounds without discarding their exact error text.
+(def- log-error ((raw str) (first i64) (req i64) (end i64)) -> str
+  (match (lg/adml-scan raw 1 "SALT0001" first 0 req end t 1)
+    ((res/Err e) (lg/log-err-msg e)) ((res/Ok _) "")))
+
+;; Group 1: zero is a real closed bound; it cannot satisfy required LSN one.
+(def- g-log-zero-required () -> bool
+  (let ((raw (log-one 1)))
+    (and (equal (log-error raw 1 1 1) "")
+         (equal (log-error raw 1 1 0) "adml: bad bounds: end below the required LSN"))))
+
+;; Group 2: zero also lies below the empty-log floor when the first LSN is two.
+(def- g-log-zero-floor () -> bool
+  (let ((raw (log-one 2)))
+    (and (equal (log-error raw 2 0 1) "")
+         (equal (log-error raw 2 0 0) "adml: bad bounds: end before the first LSN"))))
+
+;; Group 3: after one whole frame, streaming pauses until EOF even past the required frontier.
+(def- g-log-pause () -> bool
+  (let* ((raw (log-one 1))
+         (chunk (lambda ((eof bool)) -> (res/Result (pair lg/Scan i64) lg/LogErr)
+                  (lg/adml-scan-chunk raw 0 1 "SALT0001" 1 0 0 0 -1 nil 1 eof))))
+    (and
+      (match (chunk nil)
+        ((res/Ok pr) (and (fx= (cdr pr) 0) (fx= (lg/scan-last-lsn (car pr)) 2)
+                          (fx= (lg/scan-end-offset (car pr)) 60)
+                          (fx= (len (lg/scan-frames (car pr))) 1) (not (lg/scan-tail-ended (car pr)))))
+        ((res/Err _) nil))
+      (match (chunk t)
+        ((res/Ok pr) (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 1)
+                          (fx= (lg/scan-end-offset (car pr)) 60)
+                          (fx= (len (lg/scan-frames (car pr))) 1) (not (lg/scan-tail-ended (car pr)))))
+        ((res/Err _) nil)))))
+
+;; Group 4: the chunk header validates a zero bound against a nonzero required LSN.
+(def- g-chunk-zero () -> bool
+  (let* ((raw (log-one 1))
+         (chunk (lambda ((end i64)) -> (res/Result (pair lg/Scan i64) lg/LogErr)
+                  (lg/adml-scan-chunk raw 0 1 "SALT0001" 1 0 0 1 end t 1 nil))))
+    (and (match (chunk 1) ((res/Ok pr) (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 1))) (_ nil))
+         (equal (match (chunk 0) ((res/Err e) (lg/log-err-msg e)) (_ "")) "adml: header mismatch"))))
+
+;; Group 5: a zero-width range accepts the exact payload ceiling and refuses ceiling plus one.
+(def- g-range-ceiling () -> bool
+  (let ((v (eager "ABCD")) (vc (vv/vv-cache-new 1)))
+    (and (not (null v)) (read= (vv/vv-ensure-range v vc 4 0) t)
+         (refused (vv/vv-ensure-range v vc 5 0)))))
+
+;; Group 6: negative offsets and lengths are refused beside exact zero controls.
+(def- g-range-sign () -> bool
+  (let ((v (eager "ABCD")) (vc (vv/vv-cache-new 1)))
+    (and (not (null v)) (read= (vv/vv-ensure-range v vc 0 0) t)
+         (refused (vv/vv-ensure-range v vc -1 0)) (refused (vv/vv-ensure-range v vc 0 -1)))))
+
+;; Group 7: unsigned-byte reads end at the payload boundary, never in the envelope trailer.
+(def- g-u8-end () -> bool
+  (let ((v (eager "ABCD")) (vc (vv/vv-cache-new 1)))
+    (and (not (null v)) (read= (vv/vv-u8-at v vc 3) 68) (refused (vv/vv-u8-at v vc 4)))))
+
+;; Group 8: ascending PK validation refuses a duplicate beside a strictly ascending control.
+(def- g-pk-order () -> bool
+  (let ((a (eager (cat (bytes-u64 7) (bytes-u64 8))))
+        (b (eager (cat (bytes-u64 7) (bytes-u64 7)))))
+    (and (not (null a)) (not (null b)) (vv/vv-scan-pks-strict-asc-eager a 0 2)
+         (not (vv/vv-scan-pks-strict-asc-eager b 0 2)))))
+
+;; Group 9: PK arrays accept an exact end and refuse a start one byte later.
+;; The PAD( prefix makes the first CRC trailer byte 0x08, so the shifted
+;; 8-byte read stays a canonical ascending single PK.
+(def- g-pk-array-end () -> bool
+  (let ((v (eager (cat "PAD(" (bytes-u64 7)))))
+    (and (not (null v)) (vv/vv-scan-pks-strict-asc-eager v 4 1)
+         (not (vv/vv-scan-pks-strict-asc-eager v 5 1)))))
+
+;; Group 10: the first PK must be canonical i61, even for a one-element array.
+(def- g-pk-canonical () -> bool
+  (let ((a (eager (bytes-u64 1152921504606846975)))
+        (b (eager (bytes-u64 1152921504606846976))))
+    (and (not (null a)) (not (null b)) (vv/vv-scan-pks-strict-asc-eager a 0 1)
+         (not (vv/vv-scan-pks-strict-asc-eager b 0 1)))))
+
+;; Group 11: the exact offset-array ceiling is accepted, and ceiling plus one is refused.
+;; The second offset 1835887981 (0x6D6D6D6D) repeats the first CRC trailer
+;; byte 0x6D, so the shifted 8-byte window still ends at the declared end.
+(def- g-offs-ceiling () -> bool
+  (let ((v (eager (cat "PAD!" (bytes-u32 12) (bytes-u32 1835887981)))))
+    (and (not (null v)) (vv/vv-scan-offs-mono-eager v 4 1 12 1835887981)
+         (not (vv/vv-scan-offs-mono-eager v 5 1 12 1835887981)))))
+
+;; Group 12: monotonic offsets allow equality and refuse descending offsets.
+(def- g-offs-order () -> bool
+  (let ((a (eager (cat (bytes-u32 12) (bytes-u32 13) (bytes-u32 14))))
+        (b (eager (cat (bytes-u32 12) (bytes-u32 11) (bytes-u32 14)))))
+    (and (not (null a)) (not (null b)) (vv/vv-scan-offs-mono-eager a 0 2 12 14)
+         (not (vv/vv-scan-offs-mono-eager b 0 2 12 14)))))
+
+;; Group 13: every offset is bounded by the declared end, even if the final offset returns to it.
+(def- g-offs-upper () -> bool
+  (let ((a (eager (cat (bytes-u32 12) (bytes-u32 14) (bytes-u32 14))))
+        (b (eager (cat (bytes-u32 12) (bytes-u32 15) (bytes-u32 14)))))
+    (and (not (null a)) (not (null b)) (vv/vv-scan-offs-mono-eager a 0 2 12 14)
+         (not (vv/vv-scan-offs-mono-eager b 0 2 12 14)))))
+
+;; Group 14: the last offset must equal the declared end, not merely stay below it.
+(def- g-offs-final () -> bool
+  (let ((v (eager (cat (bytes-u32 8) (bytes-u32 8)))))
+    (and (not (null v)) (vv/vv-scan-offs-mono-eager v 0 1 8 8)
+         (not (vv/vv-scan-offs-mono-eager v 0 1 8 9)))))
+
+;; Validate both search kinds, including clean empty searches at the exact array ceiling.
+(def- search-ok ((v vv/VerifiedView) (off i64) (n i64) (want bool)) -> bool
+  (let ((vc (vv/vv-cache-new 1)))
+    (bind (i ok _c dirty cid) (vv/vv-bsearch-exact-i61 v vc off n 7)
+      (bind (j ok2 _c2 dirty2 cid2) (vv/vv-bsearch-lower-i61 v vc off n 7)
+        (and (equal ok want) (equal ok2 want) (not dirty) (not dirty2) (null cid) (null cid2)
+             (if want (if (fx= n 0) (and (fx= i -1) (fx= j 0)) (and (fx= i 0) (fx= j 0))) t))))))
+
+;; Group 15: an empty search accepts pk-off == plen, refusing pk-off == plen + 1.
+(def- g-search-empty () -> bool
+  (let ((v (eager (bytes-u64 7))))
+    (and (not (null v)) (search-ok v 8 0 t) (search-ok v 9 0 nil))))
+
+;; Group 16: search-array lengths and starts cannot be negative.
+(def- g-search-sign () -> bool
+  (let ((v (eager (bytes-u64 7))))
+    (and (not (null v)) (search-ok v 0 1 t) (search-ok v -1 1 nil) (search-ok v 0 -1 nil))))
+
+;; Group 17: a search array accepts its exact last byte, refusing an overrun by one.
+;; Same PAD( prefix as group 9 keeps the shifted PK canonical, so the
+;; overrun search would report a clean hit/miss instead of a bounds refusal.
+(def- g-search-end () -> bool
+  (let ((v (eager (cat "PAD(" (bytes-u64 7)))))
+    (and (not (null v)) (search-ok v 4 1 t) (search-ok v 5 1 nil))))
+
+;; Check a fused row lookup, including the miss/error distinction and clean cache metadata.
+(def- row-ok ((v vv/VerifiedView) (offs i64) (ds i64) (de i64) (want bool)) -> bool
+  (bind (i a b ok _vc dirty cid) (vv/vv-lookup-row-span v (vv/vv-cache-new 1) 0 offs 1 ds de 7)
+    (and (equal ok want) (not dirty) (null cid)
+         (if want (and (fx= i 0) (fx= a ds) (fx= b de)) (and (fx= i -1) (fx= a 0) (fx= b 0))))))
+
+;; Group 18: fused offsets can end exactly at plen; one byte beyond is a clean refusal.
+(def- g-row-offs-end () -> bool
+  (let ((v (eager (cat (bytes-u64 7) (bytes-u32 16) (bytes-u32 16)))))
+    (and (not (null v)) (row-ok v 8 16 16 t) (row-ok v 9 17 17 nil))))
+
+;; Group 19: row data begins at the exact offset-array end, never one byte before it.
+(def- g-row-start () -> bool
+  (let ((a (eager (cat (bytes-u64 7) (bytes-u32 16) (bytes-u32 16))))
+        (b (eager (cat (bytes-u64 7) (bytes-u32 15) (bytes-u32 16)))))
+    (and (not (null a)) (not (null b)) (row-ok a 8 16 16 t) (row-ok b 8 15 16 nil))))
+
+;; Group 20: the declared data end accepts plen and refuses plen plus one, even on an empty row.
+(def- g-row-end () -> bool
+  (let ((v (eager (cat (bytes-u64 7) (bytes-u32 16) (bytes-u32 16)))))
+    (and (not (null v)) (row-ok v 8 16 16 t) (row-ok v 8 16 17 nil))))
+
+;; Group 21: header-only decode accepts exactly 80 bytes, refusing a 79-byte prefix.
+(def- g-header-size () -> bool
+  (let ((raw (bytes (sg/adms-encode (hdr 0) ""))))
+    (and (fx= (code (sg/adms-header-decode (sub raw 0 80))) 0)
+         (fx= (code (sg/adms-header-decode (sub raw 0 79))) 1))))
+
+;; Group 22: envelope-version inspection accepts an exact header and refuses a short one.
+(def- g-version-size () -> bool
+  (let ((raw (bytes (sg/adms-encode-v2 (hdr 0) ""))))
+    (and (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str (sub raw 0 80))) 2)
+         (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str (sub raw 0 79))) 0))))
+
+;; Group 23: a zero-payload v2 file has no block entries and exactly 100 envelope bytes.
+(def- g-v2-empty () -> bool
+  (let ((raw (bytes (sg/adms-encode-v2 (hdr 0) ""))))
+    (and (fx= (sg/adms-v2-file-len 0) 100) (fx= (len raw) 100)
+         (fx= (code (sg/adms-decode raw)) 0) (fx= (code (sg/adms-decode (cat raw "x"))) 1))))
+
+;; Group 24: v2 encoding accepts rows and refuses a valid v1 owned segment kind.
+(def- g-v2-kind () -> bool
+  (let ((h (sg/make-segheader 4 "0123456789abcdef0123456789abcdef" 1 1 1 0 0 1)))
+    (and (fx= (code (sg/adms-encode-v2 (hdr 0) "")) 0)
+         (fx= (code (sg/adms-encode h "")) 0) (fx= (code (sg/adms-encode-v2 h "")) 5))))
+
+;; Build a large boundary probe in one linear backreference fill, without payload CRC or copies.
+;; An invalid magic deliberately distinguishes reaching header validation from an early size refusal.
+(def- file-probe ((n i64)) -> str
+  (strbuf-to-str (strbuf-push-backref! (strbuf-push-str! (strbuf-new n) "x") 1 (fx- n 1))))
+
+;; Group 25: exact v2 file ceiling reaches header validation; ceiling plus one is refused by size.
+;; Separate calls let the collector release the first large probe before constructing the second.
+(def- g-file-ceiling () -> bool
+  (and (fx= (sg/ADMS-V2-MAX-FILE-BYTES) 67113060)
+       (fx= (code (sg/adms-decode (file-probe 67113060))) 2)
+       (fx= (code (sg/adms-decode (file-probe 67113061))) 1)))
+
+;; Run all boundary groups through the ordinary pure-suite entry point.
+(def main () -> i64
+  (groups (list g-log-zero-required g-log-zero-floor g-log-pause g-chunk-zero
+                g-range-ceiling g-range-sign g-u8-end g-pk-order g-pk-array-end g-pk-canonical
+                g-offs-ceiling g-offs-order g-offs-upper g-offs-final g-search-empty g-search-sign
+                g-search-end g-row-offs-end g-row-start g-row-end g-header-size g-version-size
+                g-v2-empty g-v2-kind g-file-ceiling) 1))
