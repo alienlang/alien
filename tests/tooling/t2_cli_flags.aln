@@ -4773,6 +4773,15 @@
        "if [ -z \"$left\" ]; then echo CLEAN; else echo \"LEFT kind=$kind tmp=$(ls \"$tmp\") procs=$(pgrep -f \"$tmp\" | tr '\\n' ' ')\"; fi\n"
        "wait $top 2>/dev/null; exit 0\n"))
 
+;; `--unit NAME` for the first n parallel units in the --list-units output, but not the runner's own self-test and the unit that
+;; the stand-in for QEMU fails.
+(def- a64-pool-units ((lines (list str)) (n i64) (acc (list str))) -> (list str)
+  (if (or (null lines) (fx= n 0)) (reverse acc)
+    (let* ((l (car lines)) (name (car (s/split-char (cat l " ") " "))))
+      (if (and (s/starts-with l "u") (s/ends-with l " parallel") (not (s/ends-with name "-selftest")) (not (s/ends-with name "-t12_links_supervisor")))
+        (a64-pool-units (cdr lines) (fx- n 1) (cons name (cons "--unit" acc)))
+        (a64-pool-units (cdr lines) n acc)))))
+
 ;; The AArch64 unit pool end to end with stub tools: repeated process-group SIGTERM leaves no units, unit
 ;; logs can't be overwritten by the summary when stdout is a regular file, a CFG-only pass exits 0, and a
 ;; failing unit still counts alongside a passing one.
@@ -4851,8 +4860,10 @@
            (_pw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" (sh/path-join dir "prero-work")) ""))
            (f8c (chk (and (fx= (at prero 0) 1) (s/contains (at prero 1) "PASS=3 FAIL=1"))
                      "AArch64 pool: a folder unwritable before its unit starts doesn't hide healthy results" f8b))
-           (wide (sh/exec-env env-base (append base (list "--jobs" "32" "--unit" "u001-t01_basic_ping_pong" "--unit" "u002-t01_basic_ping_pong" "--unit" "u006-t03_forced_budget1_stress" "--unit" "u008-t05_monitor_crash_isolation" "--unit" "u009-t06_first_class_bclos" "--unit" "u010-t07_multicore_mn_scale" "--unit" "u012-t10_pool_fsgsbase_churn" "--unit" "u013-t11_dirty_io_nonblocking" "--unit" "u015-t31_acr_shm_ring_dio" "--unit" "u017-t13_tcp_epoll_reactor" "--unit" "u018-t14_kill_during_io" "--unit" "u019-t15_acr_par_future" "--unit" "u020-t_pmap_adopted_capture" "--unit" "u021-t16_acr_http" "--unit" "u022-t17_acr_net_udp_dns_v6" "--unit" "u023-t18_acr_proc_readline" "--unit" "u024-t19_acr_bugs_regress" "--unit" "u025-t_bug_m4_acr_concurrency" "--unit" "u027-t20_acr_dist_nodes" "--unit" "u028-t21_acr_tls_https" "--unit" "u029-t22_acr_wave_t7_types" "--unit" "u030-t21_tc_lifetime_stress" "--unit" "u031-t24_acr_kill_handles_http_regress" "--unit" "u032-t25_reactor_dio_handoff" "--unit" "u033-t26_acr_strict_libs" "--unit" "u034-t27_recv_match_tco" "--unit" "u035-t28_acr_tls_ca_p256" "--unit" "u036-t_huntlib_supervisor" "--unit" "u037-t_huntlib_net_dns" "--unit" "u038-t_huntlib_http" "--unit" "u039-t_huntlib_tls" "--unit" "u040-t_hunta64_guard_frame" "--unit" "u041-t29_acr_ws_https" "--unit" "u042-t30_acr_dist_v2" "--unit" "u043-t_hunt2a_kill_io_hang" "--unit" "u044-t_hunt2a_kill_read_hang" "--unit" "u045-t_hunt2b_http_te_token" "--unit" "u046-t_hunt2b_tls_empty_ca" "--unit" "u047-t_hunt2b_tls_sni_crlf" "--unit" "u048-t_hunt2b_tls_san_ipv6_dns")) ""))
-           (f8d (chk (and (fx= (at wide 0) 0) (s/contains (at wide 1) "PASS=40 FAIL=0"))
+           ;; The numbers in the unit names move with every new unit, so take the names from the runner itself.
+           (wides (a64-pool-units (s/split-lines (at (sh/exec-env env-base (append base (list "--list-units")) "") 1)) 40 nil))
+           (wide (sh/exec-env env-base (append base (append (list "--jobs" "32") wides)) ""))
+           (f8d (chk (and (fx= (len wides) 80) (fx= (at wide 0) 0) (s/contains (at wide 1) "PASS=40 FAIL=0"))
                      "AArch64 pool: --jobs 32 finishes 40 stub units without hanging" f8c))
            (dollar (sh/exec-env env-base (append base (list "--work-dir" (sh/path-join dir "a64$test")) bins) ""))
            (f8e (chk (and (fx= (at dollar 0) 0) (s/contains (at dollar 1) "PASS=4 FAIL=0"))
