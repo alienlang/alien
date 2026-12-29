@@ -623,6 +623,8 @@
             (vec "deletes" (b/jvec))
             (vec "puts" (b/jvec))
             (vec "net" (b/jconstruct (b/r "Map") (b/jvec)))
+            (vec "http" (b/jconstruct (b/r "Map") (b/jvec)))
+            (vec "asked" (b/jvec))
             (vec "offline" (b/jf))
             (vec "clients" (b/jvec))
             (vec "updates" 0)
@@ -725,22 +727,32 @@
         (list "w")
         "fetch"
         (b/jalambda
-          (list "req")
+          (list "req" "o")
           (list
             (b/s-sync
               (list
                 (b/s-let "url" (b/jcond (b/jeq (b/jtypeof (b/r "req")) "string") (b/r "req") (b/rp (list "req" "url"))))
-                (b/s-if (b/rp (list "w" "offline")) (list (b/s-throw-val (b/jconstruct (b/r "TypeError") (b/jlist (list "offline"))))))
-                (b/s-let "body" (b/jinvoke (b/rp (list "w" "net")) "get" (b/jlist (list (b/r "url")))))))
+                ;; The HTTP cache answers unless the request forbids it; asked has the paths that went to the network.
+                ;; An entry of the cache has a body, maybe a type (ct), and maybe the step that fails: "fetch" or "body".
+                (b/s-let "hit" (b/jcond (b/jeq (b/ropt (list "o" "cache")) "no-store") (b/jundef) (b/jinvoke (b/rp (list "w" "http")) "get" (b/jlist (list (b/r "url"))))))
+                (b/s-if (b/jeq (b/ropt (list "hit" "fail")) "fetch") (list (b/s-throw-val (b/jconstruct (b/r "TypeError") (b/jlist (list "cache read"))))))
+                (b/s-let "body" (b/ropt (list "hit" "body")))
+                (b/s-if (b/jeq (b/r "body") (b/jundef))
+                  (list
+                    (b/s-if (b/rp (list "w" "offline")) (list (b/s-throw-val (b/jconstruct (b/r "TypeError") (b/jlist (list "offline"))))))
+                    (b/s-push (list "w" "asked") (b/jslice (b/r "url") (b/jlen (b/r "SCOPE")) (b/jundef)))
+                    (b/s-mut "body" (b/jinvoke (b/rp (list "w" "net")) "get" (b/jlist (list (b/r "url")))))))))
             (b/s-if
               (b/rp (list "w" "netHook"))
-              (list (b/s-await "awaited5446" (b/jinvoke (b/r "w") "netHook" (b/jlist (list (b/r "url"))))) (b/s-ignore (b/r "awaited5446")))))
+              (list (b/s-await "awaited5446" (b/jinvoke (b/r "w") "netHook" (b/jlist (list (b/r "url"))))) (b/s-ignore (b/r "awaited5446"))))
+            (b/s-if (b/jeq (b/ropt (list "hit" "fail")) "body")
+              (list (b/s-return (b/jobj (list (vec "ok" (b/jt)) (vec "arrayBuffer" (b/jthrow-fn "cache read" "TypeError"))))))))
           (b/jcond
             (b/jeq (b/r "body") (b/jundef))
             (b/jconstruct (b/r "Response") (b/jlist (list "" (b/jobj (list (vec "status" 404))))))
             (b/jconstruct
               (b/r "Response")
-              (b/jlist (list (b/r "body") (b/jobj (list (vec "headers" (b/jobj (list (vec "content-type" "text/plain"))))))))))))))
+              (b/jlist (list (b/r "body") (b/jobj (list (vec "headers" (b/jobj (list (vec "content-type" (b/jor (list (b/ropt (list "hit" "ct")) "text/plain"))))))))))))))))
 
   ;; Build worker sw world 3 for the browser boundary.
   (def- worker-sw-world-3 () -> any
@@ -934,6 +946,7 @@
                       (b/s-await "awaited6293" (b/jinvoke (b/r "w") "state" (b/jvec)))
                       (b/s-let "st" (b/r "awaited6293"))
                       (b/s-let "cacheEntries" (b/jmap nil))
+                      (b/s-let "types" (b/jmap nil)) ; of all cached files, by path
                       (b/s-each "item6299"
                         (b/jinvoke (b/rp (list "w" "stores")) "entries" (b/jvec))
                         (list
@@ -949,7 +962,8 @@
                               (b/s-let "u" (b/rp (list "destructure6303" 0)))
                               (b/s-let "resp" (b/rp (list "destructure6303" 1)))
                               (b/s-await "awaited6314" (b/jinvoke (b/jinvoke (b/r "resp") "clone" (b/jvec)) "text" (b/jvec)))
-                              (b/s-set (list "m") (b/jinvoke (b/r "u") "slice" (b/jlist (list (b/rp (list "SCOPE" "length"))))) (b/r "awaited6314"))))
+                              (b/s-set (list "m") (b/jinvoke (b/r "u") "slice" (b/jlist (list (b/rp (list "SCOPE" "length"))))) (b/r "awaited6314"))
+                              (b/s-set (list "types") (b/jslice (b/r "u") (b/jlen (b/r "SCOPE")) (b/jundef)) (b/jinvoke (b/rp (list "resp" "headers")) "get" (b/jlist (list "content-type"))))))
                           (b/s-set (list "cacheEntries") (b/r "k") (b/r "m"))))
                       (b/s-ignore
                         (b/jinvoke
@@ -962,9 +976,11 @@
                                   (vec "st" (b/r "st"))
                                   (vec "stores" (b/jarray-cat (list (b/jinvoke (b/rp (list "w" "stores")) "keys" (b/jvec)))))
                                   (vec "cacheEntries" (b/r "cacheEntries"))
+                                  (vec "types" (b/r "types"))
                                   (vec "updates" (b/rp (list "w" "updates")))
                                   (vec "deletes" (b/jarray-cat (list (b/rp (list "w" "deletes")))))
                                   (vec "puts" (b/jarray-cat (list (b/rp (list "w" "puts")))))
+                                  (vec "asked" (b/jarray-cat (list (b/rp (list "w" "asked")))))
                                   (vec "matchCalls" (b/jarray-cat (list (b/rp (list "w" "matchCalls")))))
                                   (vec "skipped"
                                     (b/jcond (b/rp (list "a" "id")) (b/jnot (b/jnot (b/rp (list "swMap" (b/rp (list "a" "id")) "ctx" "skipped")))) (b/jf)))
@@ -1111,11 +1127,12 @@
                                 (b/s-if2
                                   (b/jeq (b/rp (list "a" "k")) "net")
                                   (list
+                                    (b/s-let "http" (b/ropt (list "a" "http")))
                                     (b/s-ignore
                                       (b/jinvoke
-                                        (b/rp (list "w" "net"))
+                                        (b/jcond (b/r "http") (b/rp (list "w" "http")) (b/rp (list "w" "net")))
                                         "set"
-                                        (b/jlist (list (b/jadd (b/r "SCOPE") (b/rp (list "a" "rel"))) (b/rp (list "a" "body")))))))
+                                        (b/jlist (list (b/jadd (b/r "SCOPE") (b/rp (list "a" "rel"))) (b/jcond (b/r "http") (b/r "a") (b/rp (list "a" "body"))))))))
                                   (list
                                     (b/s-if2
                                       (b/jeq (b/rp (list "a" "k")) "del_cache")
@@ -1229,7 +1246,7 @@
                         (b/r "r")
                         (list
                           (b/s-await "awaited5740" (b/jinvoke (b/r "r") "text" (b/jvec)))
-                          (b/s-mut "awaited5734" (b/jlist (list (b/rp (list "r" "status")) (b/r "awaited5740")))))
+                          (b/s-mut "awaited5734" (b/jlist (list (b/rp (list "r" "status")) (b/r "awaited5740") (b/jinvoke (b/rp (list "r" "headers")) "get" (b/jlist (list "content-type")))))))
                         (list (b/s-mut "awaited5734" (b/jlist (list 0 ""))))))
                     (b/r "awaited5734")))
                 (b/s-let "rets" (b/jvec))))

@@ -136,7 +136,56 @@
         (progn (w/chk (and (has (j/jget-map (j/jget-map (at s12b 1) "st" (map)) "gen_cache" (map)) g1)
                            (not (has (j/jget-map (j/jget-map (at s12b 2) "st" (map)) "gen_cache" (map)) g1))) "sw12b") 1)) 0)))
 
-  ;; Run all 13 sw.js state-machine tests and return dynamic pass count.
+  ;; An install takes a file from the HTTP cache of the browser if its digest is right, else from the network. There an old
+  ;; index.html is in that cache, and app.mjs is good, damaged, or cannot be read: fetch or the read of the body rejects.
+  ;; Its cached type is wrong each time. Returns the pass count.
+  (def- run-sw-http-cache ((node-bin str)) -> i64 !exec
+    (let* ((g1 "aaaaaaaaaaa1") (app (cat "v/" g1 "/app.mjs")) (code (cat "export default \"" g1 "\";"))
+           (run (lambda ((entry str)) -> str
+                  (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-pub g1) ",{\"k\":\"net\",\"http\":true,\"rel\":\"index.html\",\"body\":\"old\"},"
+                       "{\"k\":\"net\",\"http\":true,\"ct\":\"text/plain\",\"rel\":" (j/encode app) "," entry "}," (sw-mk "a" g1)
+                       ",{\"k\":\"inst\",\"id\":\"a\"},{\"k\":\"snap\"}]}")))
+           (r (w/run-shim node-bin (list "{\"op\":\"sw_world\"}" (funcall run (cat "\"body\":" (j/encode code)))
+                                         "{\"op\":\"sw_world\"}" (funcall run "\"body\":\"damaged\"")
+                                         "{\"op\":\"sw_world\"}" (funcall run "\"fail\":\"fetch\"")
+                                         "{\"op\":\"sw_world\"}" (funcall run (cat "\"fail\":\"body\",\"body\":" (j/encode code))))))
+           (check (lambda ((i i64) (asked (list str)) (label str)) -> bool
+                    (let* ((rets (j/jget-vec (at r i) "rets" (vec))) (snap (at rets 1)) (types (j/jget-map snap "types" (map)))
+                           (name (j/jget-str (j/jget-map (j/jget-map snap "st" (map)) "gen_cache" (map)) g1 ""))
+                           (files (j/jget-map (j/jget-map snap "cacheEntries" (map)) name (map))))
+                      (w/chk-eq-s (str (at rets 0)) "ok" (cat label ": install"))
+                      (h/chk-svec (j/jget-vec snap "asked" (vec)) asked 0 (cat label ": files from the network"))
+                      (w/chk-eq-s (j/jget-str files app "") code (cat label ": app.mjs"))
+                      (w/chk (s/contains (j/jget-str files "index.html" "") g1) (cat label ": index.html"))
+                      (w/chk-eq-s (cat (j/jget-str types app "") " " (j/jget-str types "index.html" "")) "text/javascript text/html" (cat label ": types"))))))
+      (funcall check 1 (list "index.html") "sw13 HTTP cache")
+      (funcall check 3 (list "index.html" app) "sw14 damaged HTTP cache")
+      (funcall check 5 (list "index.html" app) "sw15 HTTP cache, fetch rejects")
+      (funcall check 7 (list "index.html" app) "sw16 HTTP cache, body rejects")
+      4))
+
+  ;; An older worker stored the files of a release with the type text/plain, which stops a module. A worker of the same
+  ;; release takes that cache over without the network, and a worker of the next release has a tab of the old one: both serve
+  ;; the files with their own types. Returns the pass count.
+  (def- run-sw-old-types ((node-bin str)) -> i64 !exec
+    (let* ((g1 "aaaaaaaaaaa1") (g2 "bbbbbbbbbbb2") (name (cat "alienpic-rel-" g1 "-1111111111111111")) (app (cat "v/" g1 "/app.mjs"))
+           (stage (lambda ((rel str) (body str)) -> str
+                    (cat "{\"k\":\"put_stage\",\"name\":" (j/encode name) ",\"rel\":" (j/encode rel) ",\"body\":" (j/encode body) "},")))
+           (r (at (w/run-shim node-bin (list "{\"op\":\"sw_world\"}"
+                (cat "{\"op\":\"sw_act\",\"acts\":[{\"k\":\"offline\",\"v\":true},{\"k\":\"put_state\",\"st\":{\"gen_cache\":{\"" g1 "\":" (j/encode name)
+                     "},\"activated_gens\":[\"" g1 "\"],\"pending_gen\":{},\"client_pin\":{}}},"
+                     (funcall stage "index.html" (cat "<html><meta name=\"alien-gen\" content=\"" g1 "\"><body>" g1 "</body></html>"))
+                     (funcall stage app (cat "export default \"" g1 "\";")) (sw-mk "a" g1) ",{\"k\":\"inst\",\"id\":\"a\"},{\"k\":\"nav\",\"id\":\"a\",\"cid\":\"t\"},"
+                     (sw-get "a" (cat "./" app) "t") "," (sw-mk "b" g2) "," (sw-get "b" (cat "./" app) "t") "]}"))) 1))
+           (rets (j/jget-vec r "rets" (vec)))
+           (got (lambda ((i i64)) -> str (cat (str (at (at rets i) 0)) " " (str (at (at rets i) 2))))))
+      (w/chk-eq-s (str (at rets 0)) "ok" "sw17 old types: install without the network")
+      (w/chk-eq-s (funcall got 1) "200 text/html" "sw17 old types: index.html")
+      (w/chk-eq-s (funcall got 2) "200 text/javascript" "sw17 old types: app.mjs")
+      (w/chk-eq-s (funcall got 3) "200 text/javascript" "sw17 old types: app.mjs from the next worker")
+      1))
+
+  ;; Run all 18 sw.js state-machine tests and return dynamic pass count.
   (def run-sw-tests ((node-bin str)) -> i64 !exec
-    (fx+ (run-sw-part-a node-bin) (run-sw-part-b node-bin)))
+    (w/t-sum (list (run-sw-part-a node-bin) (run-sw-part-b node-bin) (run-sw-http-cache node-bin) (run-sw-old-types node-bin)) 0))
 )
