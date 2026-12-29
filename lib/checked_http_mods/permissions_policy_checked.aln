@@ -1,0 +1,553 @@
+;;; Summary
+;;; Strict Permissions-Policy dictionary profile, RFC 8941 framing, zero imports.
+;;; feature = lowercase letter *(lowercase letter / digit / "-"); no parameters.
+;;; value = "*" / "self" / "(" [item *(1*SP item)] ")". item is "*", "self",
+;;; or a quoted serialized http/https origin. OWS (SP/HTAB) surrounds members and
+;;; commas, not "="; inner lists permit leading/trailing SP, never HTAB.
+;;; Origins use lowercase scheme, case-insensitive LDH DNS, strict dotted IPv4,
+;;; or bracketed IPv6, and decimal port 0..65535 without leading zeros. No path,
+;;; credentials, query, fragment, escapes, zones or IPvFuture. Default ports
+;;; compare by effective value. http never matches https, even at the same port.
+;;; IPv6 equality is textual, case-insensitive, not expanded-address equality.
+;;; Exact trie lookup has <=37 siblings per byte: O(N) validation/emission time,
+;;; O(N) caller scratch, O(1) stack. All recursion is directly self-tail only.
+;;; Last-wins emission drops earlier members, retains last occurrence order,
+;;; uses ", " and single list SP, and preserves serialized origin spelling.
+;;;
+;;; Example
+;;; For a=(self "https://x"), caller https://x is allowed; a=() denies everyone.
+;;; Validate once with pp-validate-into, require pp-meta-rc=0, then query many
+;;; features with pp-query-origin and emit with pp-emit-canonical-from-meta-into.
+;;;
+;;; Flags
+;;; 0 strict defaults; 1 allow empty header; 2 last-wins duplicates;
+;;; 4 allow quoted "*." DNS origins. Combine bits; all other bits are refused.
+;;; Wildcards match proper subdomains, never the base host, IPv4 or IPv6.
+;;;
+;;; Error Codes
+;;; -1 bounds/flags/limits/short workspace/window/incorrect size;
+;;; -2 max-len (absolute error offset = start + max-len); -3 max-directives;
+;;; -4 empty member; -5 feature; -6 missing "="; -7 allowlist/item;
+;;; -8 inner-list separator or unclosed list; -9 origin; -10 dictionary separator;
+;;; -11 duplicate feature; -12 destination room. Grant ONLY on query result 1.
+;;; Queries return 0 for BOTH absent and denied, -1 for malformed query origins
+;;; or feature spans, and negative validation errors for a refused header.
+;;;
+;;; Metadata Slots
+;;; 0..7: rc, absolute error offset (-1 on success/argument error), directives
+;;; (including duplicates), duplicates, quoted origins, canonical bytes, unique
+;;; features, trie nodes (including root). Failure clears counts. Tail is scratch.
+;;; Directive slots 0..9: key off/len, value off/len, list-item start/end (-1 for
+;;; bare), kind (1 *,2 self,3 list), item count, next pos, rc (0 item,1 exhausted).
+;;; Origin slots 0..9: item off/len (quotes excluded), kind (1 *,2 self,3 origin),
+;;; reserved 3..7 zero, next pos, rc. Use a directive's item span, or bare value
+;;; span. pos must be start or prior slot 8, including end+1 exhausted. Iterators
+;;; check bounds before reads, not duplicates/global limits. Short outputs stay
+;;; untouched. Foreign readers use raw u64< to avoid boxing corrupt i64 slots.
+;;;
+;;; Ownership / Zero-GC Reuse
+;;; !dst/!meta must be writable, uniquely owned in-place storage. No aliasing
+;;; source and destination. Every emit refusal leaves dst strictly untouched.
+;;; Workspace length >= 14 + 6*(end-start), after O(1) admission/max-len checks.
+;;; pp-meta-new allocates once; pp-validate-into RETURNS that workspace for reuse.
+;;; Only new trie nodes are initialized. Validation and both iterators allocate
+;;; 0 B at -O1/-O2/-Os with reused buffers. pp-query-origin and both
+;;; pp-emit-canonical-from-meta-* APIs borrow &i64-vec: 0 B, no revalidation.
+;;; Their metadata MUST come from pp-validate-into for the SAME b/start/end/flags.
+;;; Do not modify source, flags, spans or metadata between validation and use;
+;;; revalidate after changes. They are not validators of arbitrary foreign tries.
+;;; WARNING: metadata from another buffer/window/flags can give the wrong yes/no
+;;; for another header, fail to terminate with a shortened window, or make an
+;;; emitter write more bytes than announced. The borrowed APIs require provenance.
+;;; pp-allows-origin, pp-canonical-size and pp-emit-canonical-{check,into} are
+;;; convenience wrappers: they consume scratch and validate on EVERY call.
+;;; New-vector helpers allocate; allocate scratch/destination outside hot loops.
+;;;
+;;; Standards Departures
+;;; This is not the W3C effective policy algorithm: it does not apply per-feature
+;;; default allowlists (* or self) or parent-frame inheritance. Result 1 covers
+;;; this header ONLY; callers must apply other policy layers. Absent means 0.
+;;; Opaque "null" origins return -1 even for a=*. With flag 4, https://*.com and
+;;; https://*.co.uk are accepted: no public suffix list (PSL) check is performed.
+;;; Parameters such as ;report-to=x refuse the WHOLE header with -10. The whole
+;;; dictionary must pass validation before any query, including unused features.
+(module permissions_policy_checked
+  (export FLAG-NONE FLAG-ALLOW-EMPTY FLAG-LAST-WINS FLAG-ALLOW-WILDCARD
+          pp-meta-len pp-meta-new pp-directive-new pp-origin-new
+          pp-meta-rc pp-meta-err-off pp-meta-directive-count pp-meta-dup-count
+          pp-meta-origin-count pp-meta-canon-len pp-meta-unique-count pp-meta-node-count
+          pp-validate-into pp-next-directive-into pp-next-origin-into pp-allows-origin
+          pp-query-origin pp-emit-canonical-from-meta-check pp-emit-canonical-from-meta-into
+          pp-canonical-size pp-emit-canonical-check pp-emit-canonical-into pp-err-msg)
+
+  ;; Strict defaults.
+  (def FLAG-NONE () -> i64 0)
+  ;; Empty header is a valid empty dictionary.
+  (def FLAG-ALLOW-EMPTY () -> i64 1)
+  ;; Duplicate directives replace earlier values.
+  (def FLAG-LAST-WINS () -> i64 2)
+  ;; Permit quoted subdomain wildcard origins.
+  (def FLAG-ALLOW-WILDCARD () -> i64 4)
+  ;; Number of public metadata slots, excluding trie scratch.
+  (def pp-meta-len () -> i64 8)
+  ;; Allocate reusable scratch; invalid sizes produce only the public slots.
+  (def pp-meta-new ((max-len i64)) -> !i64-vec
+    (i64-vec-make (if (u64< max-len 192153584101141160) (fx+ 14 (fx* 6 max-len)) 8) -1))
+  ;; Reusable directive slots.
+  (def pp-directive-new () -> !i64-vec (i64-vec-make 10 -1))
+  ;; Reusable allowlist item slots.
+  (def pp-origin-new () -> !i64-vec (i64-vec-make 10 -1))
+
+  ;; Unboxed range guard on foreign storage.
+  (def- slot ((m &i64-vec) (i i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 8) (u64< (i64-vec-ref m i) 1152921504606846976))
+      (i64-vec-ref m i) -1))
+  ;; Status in 0 or -1..-12, never box a foreign 64-bit value.
+  (def pp-meta-rc ((m &i64-vec)) -> i64
+    (if (and (fx>= (i64-vec-len m) 8)
+             (or (u64< (i64-vec-ref m 0) 1) (u64< -13 (i64-vec-ref m 0))))
+      (i64-vec-ref m 0) -1))
+  ;; Absolute error offset, or -1.
+  (def pp-meta-err-off ((m &i64-vec)) -> i64 (slot m 1))
+  ;; Physical directives, including replaced directives.
+  (def pp-meta-directive-count ((m &i64-vec)) -> i64 (slot m 2))
+  ;; Number of replacement occurrences.
+  (def pp-meta-dup-count ((m &i64-vec)) -> i64 (slot m 3))
+  ;; Quoted origins, including replaced directives.
+  (def pp-meta-origin-count ((m &i64-vec)) -> i64 (slot m 4))
+  ;; Canonical byte count.
+  (def pp-meta-canon-len ((m &i64-vec)) -> i64 (slot m 5))
+  ;; Unique feature count.
+  (def pp-meta-unique-count ((m &i64-vec)) -> i64 (slot m 6))
+  ;; Trie nodes, including the root.
+  (def pp-meta-node-count ((m &i64-vec)) -> i64 (slot m 7))
+  ;; Write the public result without touching unused scratch.
+  (def- meta ((m !i64-vec) (rc i64) (off i64) (dc i64) (du i64) (oc i64)
+              (cn i64) (un i64) (nn i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 off) 2 dc) 3 du)
+      4 oc) 5 cn) 6 un) 7 nn))
+  ;; Clear counts on every refusal.
+  (def- fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec (meta m rc off 0 0 0 0 0 0))
+  ;; Nonnegative fixnum.
+  (def- size? ((n i64)) -> bool (u64< n 1152921504606846976))
+  ;; Safe slice before any subtraction or read.
+  (def- span? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (and (size? s) (size? e) (fx<= s e) (fx<= e (u8-vec-len b))))
+  ;; O(1) limits and max-len before scanning or sizing workspace.
+  (def- admit ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (md i64)) -> i64
+    (cond ((not (and (span? b s e) (u64< f 8) (size? ml) (size? md))) -1)
+      ((fx> (fx- e s) ml) -2) (t 0)))
+  ;; ASCII lowercase.
+  (def- lower ((c i64)) -> i64 (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+  ;; Lowercase letter.
+  (def- alpha? ((c i64)) -> bool (and (fx>= c 97) (fx<= c 122)))
+  ;; Decimal digit.
+  (def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+  ;; Feature continuation alphabet, intentionally excludes SFV '_' and '.'.
+  (def- key? ((c i64)) -> bool (or (alpha? c) (digit? c) (fx= c 45)))
+  ;; Optional whitespace outside lists.
+  (def- ows? ((c i64)) -> bool (or (fx= c 32) (fx= c 9)))
+  ;; Skip OWS or just SP in a checked slice.
+  (def- skip ((b &u8-vec) (i i64) (e i64) (tab bool)) -> i64
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (if (and (fx< i e) (if tab (ows? (u8-vec-ref b i)) (fx= (u8-vec-ref b i) 32)))
+      (skip b (fx+ i 1) e tab) i))
+  ;; Feature end.
+  (def- key-end ((b &u8-vec) (i i64) (e i64)) -> i64
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (if (and (fx< i e) (key? (u8-vec-ref b i))) (key-end b (fx+ i 1) e) i))
+  ;; Compare fixed text in a bounded slice.
+  (def- text? ((b &u8-vec) (s i64) (e i64) (x str) (i i64)) -> bool
+    (if (fx= i (len x)) t
+      (and (fx< (fx+ s i) e) (fx= (u8-vec-ref b (fx+ s i)) (byte x i))
+           (text? b s e x (fx+ i 1)))))
+  ;; Compare bounded equal-length byte spans, optionally case-insensitive.
+  (def- equal-span ((a &u8-vec) (i i64) (e i64) (b &u8-vec) (j i64) (ci bool)) -> bool
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (if (fx= i e) t
+      (and (fx= (if ci (lower (u8-vec-ref a i)) (u8-vec-ref a i))
+                (if ci (lower (u8-vec-ref b j)) (u8-vec-ref b j)))
+           (equal-span a (fx+ i 1) e b (fx+ j 1) ci))))
+
+  ;; Strict dotted IPv4 octet, -1 nondecimal, 256 invalid/leading zero.
+  (def- octet ((v i64) (n i64) (c i64)) -> i64
+    (cond ((or (fx< v 0) (not (digit? c))) -1) ((fx> v 255) 256)
+      (t (let ((x (fx+ (fx* v 10) (fx- c 48))))
+           (if (or (fx> x 255) (and (fx> n 0) (fx= v 0))) 256 x)))))
+  ;; DNS/IPv4 host end and validity. Numeric final labels require an IPv4 quad.
+  (def- host-loop ((b &u8-vec) (i i64) (e i64) (s i64) (n i64) (v i64) (q i64))
+                  -> (values i64 bool)
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (let ((c (if (fx< i e) (u8-vec-ref b i) 0)))
+      (cond
+        ((or (fx= i e) (fx= c 58) (fx= c 34))
+         (values i (and (fx> n 0) (not (fx= (u8-vec-ref b (fx- i 1)) 45))
+                        (or (fx< v 0) (and (fx<= v 255) (fx= q 3))))))
+        ((fx>= (fx- i s) 253) (values i nil))
+        ((fx= c 46)
+         (if (or (fx= n 0) (fx= (u8-vec-ref b (fx- i 1)) 45)) (values i nil)
+           (host-loop b (fx+ i 1) e s 0 0
+             (if (and (fx>= q 0) (fx>= v 0) (fx<= v 255)) (fx+ q 1) -1))))
+        ((or (fx>= n 63) (not (or (alpha? (lower c)) (digit? c) (and (fx= c 45) (fx> n 0)))))
+         (values i nil))
+        (t (host-loop b (fx+ i 1) e s (fx+ n 1) (octet v n c) q)))))
+  ;; IPv4 tail of IPv6; requires closing bracket.
+  (def- ip4-loop ((b &u8-vec) (i i64) (e i64) (q i64) (n i64) (v i64)) -> (values i64 bool)
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (let* ((c (if (fx< i e) (u8-vec-ref b i) 0)) (nv (octet v n c)))
+      (cond ((and (fx>= nv 0) (fx<= nv 255)) (ip4-loop b (fx+ i 1) e q (fx+ n 1) nv))
+        ((and (fx= c 46) (fx> n 0) (fx< q 3)) (ip4-loop b (fx+ i 1) e (fx+ q 1) 0 0))
+        ((and (fx= c 93) (fx> n 0) (fx= q 3)) (values (fx+ i 1) t)) (t (values i nil)))))
+  ;; Hex-encoded first IPv4 octet with sentinel 1.
+  (def- quad? ((w i64)) -> bool
+    (and (fx> w 1) (fx<= w 4693) (fx<= (fxand w 15) 9) (fx<= (fxand w 240) 144)
+         (not (fx= (fxshr w 4) 16)) (not (fx= (fxshr w 8) 16))))
+  ;; IPv6 groups: k=4*groups +2 compressed +1 pending colon, w sentinel hex group.
+  (def- ip6-loop ((b &u8-vec) (i i64) (e i64) (k i64) (w i64)) -> (values i64 bool)
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (let* ((c (if (fx< i e) (u8-vec-ref b i) 0)) (l (lower c)))
+      (cond
+        ((and (or (digit? c) (and (fx>= l 97) (fx<= l 102))) (fx< w 65536) (fx< k 30) (not (fx= k 1)))
+         (ip6-loop b (fx+ i 1) e (fxand k 30) (fx+ (fx* w 16) (fx- l (if (digit? c) 48 87)))))
+        ((and (fx= c 58) (if (fx> w 1) (fx< k 26) (fx= (fxand k 2) 0)))
+         (ip6-loop b (fx+ i 1) e (fx+ k (if (fx> w 1) 5 1)) 1))
+        ((and (fx= c 93) (if (fx= w 1) (fx= (fxand k 3) 2) (or (fx= k 28) (fx= (fxand k 2) 2))))
+         (values (fx+ i 1) t))
+        ((and (fx= c 46) (quad? w) (or (fx= k 24) (and (fx< k 24) (fx= (fxand k 2) 2))))
+         (ip4-loop b (fx+ i 1) e 1 0 0)) (t (values i nil)))))
+  ;; Decimal port ends at quote/end; 0 allowed, leading zeros refused.
+  (def- port-loop ((b &u8-vec) (i i64) (e i64) (s i64) (v i64)) -> (values i64 i64)
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (let ((c (if (fx< i e) (u8-vec-ref b i) 34)))
+      (cond ((or (fx= i e) (fx= c 34)) (values i (if (fx= i s) -1 v)))
+        ((or (not (digit? c)) (and (fx> i s) (fx= (u8-vec-ref b s) 48))) (values i -1))
+        (t (let ((x (fx+ (fx* v 10) (fx- c 48))))
+             (if (fx> x 65535) (values i -1) (port-loop b (fx+ i 1) e s x)))))))
+  ;; True only for all-numeric dotted hosts, which are IPv4 after host validation.
+  (def- numeric-host? ((b &u8-vec) (i i64) (e i64)) -> bool
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (if (fx= i e) t
+      (and (or (digit? (u8-vec-ref b i)) (fx= (u8-vec-ref b i) 46))
+           (numeric-host? b (fx+ i 1) e))))
+  ;; Origin end, host start/end, effective port, scheme length (7/8), wildcard bit.
+  ;; A fault returns port=-1 and the fault offset as end.
+  (def- origin ((b &u8-vec) (s i64) (e i64) (f i64)) -> (values i64 i64 i64 i64 i64 i64)
+    (let* ((sc (cond ((text? b s e "https://" 0) 8) ((text? b s e "http://" 0) 7) (t 0)))
+           (h (fx+ s sc)) (wild (and (fx< (fx+ h 1) e) (fx= (u8-vec-ref b h) 42)
+                                    (fx= (u8-vec-ref b (fx+ h 1)) 46)))
+           (hs (if wild (fx+ h 2) h)))
+      (if (or (fx= sc 0) (fx= hs e) (and wild (fx= (fxand f 4) 0))) (values s 0 0 -1 sc 0)
+        (bind (he ok) (if (fx= (u8-vec-ref b hs) 91) (ip6-loop b (fx+ hs 1) e 0 1)
+                         (host-loop b hs e hs 0 0 0))
+          (if (or (not ok) (and wild (or (fx= (u8-vec-ref b hs) 91)
+                     (numeric-host? b hs he)))) (values he hs he -1 sc 0)
+            (bind (oe pt) (if (and (fx< he e) (fx= (u8-vec-ref b he) 58))
+                            (port-loop b (fx+ he 1) e (fx+ he 1) 0)
+                            (values he (if (fx= sc 8) 443 80)))
+              (values oe hs he pt sc (if wild 1 0))))))))
+  ;; One item; end/kind, quoted-origin count. Fault uses negative kind.
+  (def- item ((b &u8-vec) (s i64) (e i64) (f i64)) -> (values i64 i64 i64)
+    (cond ((fx>= s e) (values e -7 0))
+      ((fx= (u8-vec-ref b s) 42) (values (fx+ s 1) 1 0))
+      ((text? b s e "self" 0) (values (fx+ s 4) 2 0))
+      ((fx= (u8-vec-ref b s) 34)
+       (bind (oe hs he pt sc wi) (origin b (fx+ s 1) e f)
+         (if (or (fx< pt 0) (fx>= oe e) (not (fx= (u8-vec-ref b oe) 34))) (values oe -9 0)
+           (values (fx+ oe 1) 3 1)))) (t (values s -7 0))))
+  ;; Inner-list end, canonical size, item count, origin count, status.
+  (def- list-loop ((b &u8-vec) (i i64) (e i64) (f i64) (cn i64) (n i64) (oc i64))
+                  -> (values i64 i64 i64 i64 i64)
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (let ((p (skip b i e nil)))
+      (cond ((fx>= p e) (values e 0 0 0 -8))
+        ((fx= (u8-vec-ref b p) 41) (values (fx+ p 1) cn n oc 0))
+        (t (bind (q k o) (item b p e f)
+             (cond ((fx< k 0) (values q 0 0 0 k))
+               ((and (fx< q e) (not (or (fx= (u8-vec-ref b q) 32) (fx= (u8-vec-ref b q) 41))))
+                (values q 0 0 0 -8))
+               (t (list-loop b q e f (fx+ cn (fx+ (fx- q p) (if (fx= n 0) 0 1)))
+                    (fx+ n 1) (fx+ oc o)))))))))
+  ;; Directive parse: value start/end, kind, item count, origins,
+  ;; canonical member size, comma/end offset, status.
+  (def- directive ((b &u8-vec) (p i64) (e i64) (f i64)) -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (let ((ke (key-end b p e)))
+      (cond
+        ((or (fx= p ke) (not (alpha? (u8-vec-ref b p)))) (values 0 0 0 0 0 0 p -5))
+        ((or (fx= ke e) (not (fx= (u8-vec-ref b ke) 61))) (values 0 0 0 0 0 0 ke -6))
+        (t
+         (let ((vs (fx+ ke 1)))
+           (bind (ve cn n oc rc)
+             (if (and (fx< vs e) (fx= (u8-vec-ref b vs) 40))
+               (list-loop b (fx+ vs 1) e f 2 0 0)
+               (bind (q k o) (item b vs e f)
+                 (values q
+                   (fx- q vs)
+                   1
+                   o
+                   (cond
+                     ((fx= k 3) -7)
+                     ((fx< k 0) k)
+                     (t 0)))))
+             (let ((q (if (fx< rc 0) ve (skip b ve e t))))
+               (values vs
+                 ve
+                 (cond
+                   ((and (fx< vs e) (fx= (u8-vec-ref b vs) 40)) 3)
+                   ((and (fx< vs e) (fx= (u8-vec-ref b vs) 42)) 1)
+                   (t 2))
+                 n
+                 oc
+                 (fx+ (fx+ (fx- ke p) 1) cn)
+                 q
+                 (cond
+                   ((fx< rc 0) rc)
+                   ((and (fx< q e) (not (fx= (u8-vec-ref b q) 44))) -10)
+                   (t 0))))))))))
+
+  ;; New trie node: byte, child, sibling, last directive start, canonical size, reserved.
+  (def- node ((m !i64-vec) (a i64) (c i64) (sib i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set m a c) (fx+ a 1) -1) (fx+ a 2) sib) (fx+ a 3) -1) (fx+ a 4) 0) (fx+ a 5) 0))
+  ;; At most 37 sibling visits, independent of input length.
+  (def- child ((m &i64-vec) (a i64) (c i64)) -> i64
+    (cond ((fx< a 0) -1) ((fx= (i64-vec-ref m a) c) a) (t (child m (i64-vec-ref m (fx+ a 2)) c))))
+  ;; Insert/find a feature; slots 6/7 hold terminal and next free node. Sibling
+  ;; search stays in this self-tail loop so no call kills the writable proof.
+  (def- insert ((m !i64-vec) (b &u8-vec) (i i64) (e i64) (a i64) (free i64) (seek i64)) -> !i64-vec
+    (requires (fx<= i e))
+    (cond
+      ((fx= i e) (i64-vec-set (i64-vec-set m 6 a) 7 free))
+      ((fx>= seek 0)
+       (if (fx= (i64-vec-ref m seek) (u8-vec-ref b i))
+         (let ((next (i64-vec-ref m (fx+ seek 1)))) (insert m b (fx+ i 1) e seek free next))
+         (let ((next (i64-vec-ref m (fx+ seek 2)))) (insert m b i e a free next))))
+      (t (let ((head (i64-vec-ref m (fx+ a 1))))
+           (insert (i64-vec-set (node m free (u8-vec-ref b i) head) (fx+ a 1) free)
+             b (fx+ i 1) e free (fx+ free 6) -1)))))
+  ;; Lookup in a freshly validated trie only, never foreign metadata.
+  (def- lookup ((m &i64-vec) (b &u8-vec) (i i64) (e i64) (a i64)) -> i64
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (cond ((fx< a 0) -1) ((fx= i e) a)
+      (t (lookup m b (fx+ i 1) e (child m (i64-vec-ref m (fx+ a 1)) (u8-vec-ref b i))))))
+  ;; Fold directives and update exact last-wins canonical length.
+  (def- validate-loop ((b &u8-vec) (pos i64) (e i64) (f i64) (md i64) (dc i64) (du i64)
+                       (oc i64) (cn i64) (un i64) (free i64) (m !i64-vec)) -> !i64-vec
+    (requires (fx<= pos e))
+    (decreases (fx- e pos))
+    (let ((p (skip b pos e t)))
+      (cond
+        ((or (fx= p e) (fx= (u8-vec-ref b p) 44))
+         (if (and (fx= dc 0) (fx= p e) (fx> (fxand f 1) 0)) (meta m 0 -1 0 0 0 0 0 1)
+           (fail m -4 p)))
+        ((fx>= dc md) (fail m -3 p))
+        (t
+         (bind (vs ve k n o sz q rc) (directive b p e f)
+           (if (fx< rc 0)
+             (fail m rc q)
+             (let* ((head (i64-vec-ref m 9)) ((m1 !i64-vec) (insert m b p (fx- vs 1) 8 free head))
+                    (a (i64-vec-ref m1 6))
+                    (next (i64-vec-ref m1 7))
+                    (prev (i64-vec-ref m1 (fx+ a 3)))
+                    (dup (fx>= prev 0))
+                    (cn1 (fx+ cn (fx- sz (if dup (i64-vec-ref m1 (fx+ a 4)) 0))))
+                    (cn2 (fx+ cn1 (if (or dup (fx= un 0)) 0 2))))
+               (if (and dup (fx= (fxand f 2) 0)) (fail m1 -11 p)
+                 (let (((m2 !i64-vec) (i64-vec-set (i64-vec-set m1 (fx+ a 3) p) (fx+ a 4) sz)))
+                   (if (fx= q e) (meta m2 0 -1 (fx+ dc 1) (fx+ du (if dup 1 0)) (fx+ oc o)
+                                   cn2 (fx+ un (if dup 0 1)) (fx/ (fx- next 8) 6))
+                     (validate-loop b (fx+ q 1) e f md (fx+ dc 1) (fx+ du (if dup 1 0))
+                       (fx+ oc o) cn2 (fx+ un (if dup 0 1)) next m2)))))))))))
+  ;; Admission before workspace sizing; vectors shorter than 8 remain untouched.
+  (def pp-validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64)
+                        (max-directives i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 8) m
+      (let ((rc (admit b s e f max-len max-directives)))
+        (cond ((fx< rc 0) (fail m rc (if (fx= rc -2) (fx+ s max-len) -1)))
+          ((or (fx< (i64-vec-len m) 14) (fx> (fx- e s) (fx/ (fx- (i64-vec-len m) 14) 6))) (fail m -1 -1))
+          (t (validate-loop b s e f max-directives 0 0 0 0 0 14 (node m 8 0 -1)))))))
+  ;; Validate and return the canonical size, using caller-owned scratch.
+  (def pp-canonical-size ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (md i64) (m !i64-vec)) -> i64
+    (let (((w !i64-vec) (pp-validate-into b s e f ml md m)))
+      (if (fx= (pp-meta-rc w) 0) (pp-meta-canon-len w) (pp-meta-rc w))))
+
+  ;; Write all ten iterator slots.
+  (def- iter ((o !i64-vec) (a i64) (al i64) (b i64) (bl i64) (c i64) (ce i64)
+              (k i64) (n i64) (next i64) (rc i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set o 0 a) 1 al)
+        2 b) 3 bl) 4 c) 5 ce) 6 k) 7 n) 8 next) 9 rc))
+  ;; Clear iterator spans on failure or exhaustion.
+  (def- none ((o !i64-vec) (next i64) (rc i64)) -> !i64-vec (iter o -1 0 -1 0 -1 -1 0 0 next rc))
+  ;; Check iterator window, flags and pos; end+1 is the exhausted sentinel.
+  (def- iter-args? ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64)) -> bool
+    (and (span? b s e) (u64< f 8) (size? pos) (fx>= pos s) (fx<= pos (fx+ e 1))))
+  ;; pos is only start or the previous result's slot 8, never an arbitrary interior byte.
+  (def pp-next-directive-into ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64) (out !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len out) 10) out)
+      ((not (iter-args? b s e pos f)) (none out -1 -1))
+      ((fx> pos e) (none out pos 1))
+      (t (let ((p (skip b pos e t)))
+           (cond ((or (fx= p e) (fx= (u8-vec-ref b p) 44))
+                  (if (and (fx= pos s) (fx= p e) (fx> (fxand f 1) 0)) (none out (fx+ e 1) 1) (none out p -4)))
+             (t (bind (vs ve k n oc cn q rc) (directive b p e f)
+                  (let ((next (if (fx= q e) (fx+ e 1) (skip b (fx+ q 1) e t))))
+                    (cond ((fx< rc 0) (none out q rc))
+                      ((and (fx< q e) (or (fx= next e) (fx= (u8-vec-ref b next) 44))) (none out next -4))
+                      (t (iter out p (fx- (fx- vs 1) p) vs (fx- ve vs) (if (fx= k 3) (fx+ vs 1) -1)
+                           (if (fx= k 3) (fx- ve 1) -1) k n next 0)))))))))))
+  ;; Iterate a directive's inner item span, or its bare value span. No parens in this window.
+  (def pp-next-origin-into ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64) (out !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len out) 10) out)
+      ((not (iter-args? b s e pos f)) (none out -1 -1))
+      ((fx> pos e) (none out pos 1))
+      (t (let ((p (skip b pos e nil)))
+           (if (fx= p e) (none out (fx+ e 1) 1)
+             (bind (q k oc) (item b p e f)
+               (cond ((fx< k 0) (none out q k))
+                 ((and (fx< q e) (not (fx= (u8-vec-ref b q) 32))) (none out q -8))
+                 (t (let ((next (skip b q e nil)))
+                      (iter out (if (fx= k 3) (fx+ p 1) p) (fx- (fx- q p) (if (fx= k 3) 2 0))
+                        k 0 0 0 0 0 (if (fx= next e) (fx+ e 1) next) 0))))))))))
+
+  ;; Effective serialized origin match. Wildcard applies only to the left side.
+  (def- origin-match ((a &u8-vec) (s i64) (e i64) (b &u8-vec) (bs i64) (be i64) (f i64)) -> bool
+    (bind (ae ah az ap asc aw) (origin a s e f)
+      (bind (qe bh bz bp bsc bw) (origin b bs be 0)
+        (and (fx= ae e) (fx= qe be) (fx>= ap 0) (fx= ap bp) (fx= asc bsc)
+          (if (fx= aw 0)
+            (and (fx= (fx- az ah) (fx- bz bh)) (equal-span a ah az b bh t))
+            (let ((off (fx- bz (fx- az ah))))
+              (and (fx> off bh) (fx= (u8-vec-ref b (fx- off 1)) 46)
+                   (equal-span a ah az b off t))))))))
+  ;; Evaluate every item after the whole dictionary has passed validation.
+  (def- allows-list ((b &u8-vec) (i i64) (e i64) (f i64) (caller &u8-vec) (cs i64) (ce i64)
+                     (own &u8-vec) (os i64) (oe i64)) -> i64
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (let ((p (skip b i e nil)))
+      (if (fx= p e) 0
+        (bind (q k oc) (item b p e f)
+          (cond ((fx= k 1) 1)
+            ((and (fx= k 2) (origin-match own os oe caller cs ce 0)) 1)
+            ((and (fx= k 3) (origin-match b (fx+ p 1) (fx- q 1) caller cs ce f)) 1)
+            (t (allows-list b q e f caller cs ce own os oe)))))))
+  ;; Return 1 allow, 0 deny/absent, negative parse error. feature, caller and own are
+  ;; exact bounded byte spans. Malformed queries return -1, even for '*' directives.
+  (def pp-allows-origin ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (md i64)
+                        (feature &u8-vec) (fs i64) (fe i64) (caller &u8-vec) (cs i64) (ce i64)
+                        (own &u8-vec) (os i64) (oe i64) (m !i64-vec)) -> i64
+    (let ((rc (admit b s e f ml md)))
+      (cond ((fx< rc 0) rc)
+        ((not (and (span? feature fs fe) (span? caller cs ce) (span? own os oe))) -1)
+        ((or (fx= fs fe) (not (alpha? (u8-vec-ref feature fs))) (not (fx= (key-end feature fs fe) fe))) -1)
+        (t (bind (cq ch cz cp csc cw) (origin caller cs ce 0)
+             (bind (oq oh oz op osc ow) (origin own os oe 0)
+               (if (or (fx< cp 0) (fx< op 0) (not (fx= cq ce)) (not (fx= oq oe))) -1
+                 (let (((w !i64-vec) (pp-validate-into b s e f ml md m)))
+                   (if (not (fx= (pp-meta-rc w) 0)) (pp-meta-rc w)
+                     (let ((a (lookup w feature fs fe 8)))
+                       (if (or (fx< a 0) (fx< (i64-vec-ref w (fx+ a 3)) 0)) 0
+                         (bind (vs ve k n oc cn q status) (directive b (i64-vec-ref w (fx+ a 3)) e f)
+                           (case k (1 1) (2 (if (origin-match own os oe caller cs ce 0) 1 0))
+                             (else (allows-list b (fx+ vs 1) (fx- ve 1) f caller cs ce own os oe)))))))))))))))
+
+  ;; Borrow metadata from validation of the identical immutable b/s/e/f. No header
+  ;; revalidation or allocation; return 1 allow, 0 denied/absent, negative refusal.
+  (def pp-query-origin ((b &u8-vec) (s i64) (e i64) (f i64)
+                       (feature &u8-vec) (fs i64) (fe i64) (caller &u8-vec) (cs i64) (ce i64)
+                       (own &u8-vec) (os i64) (oe i64) (m &i64-vec)) -> i64
+    (cond
+      ((not (and (span? b s e) (u64< f 8) (span? feature fs fe)
+                 (span? caller cs ce) (span? own os oe))) -1)
+      ((not (fx= (pp-meta-rc m) 0)) (pp-meta-rc m))
+      ((fx< (i64-vec-len m) 14) -1)
+      ((or (fx= fs fe) (not (alpha? (u8-vec-ref feature fs)))
+           (not (fx= (key-end feature fs fe) fe))) -1)
+      (t (bind (cq ch cz cp csc cw) (origin caller cs ce 0)
+           (bind (oq oh oz op osc ow) (origin own os oe 0)
+             (if (or (fx< cp 0) (fx< op 0) (not (fx= cq ce)) (not (fx= oq oe))) -1
+               (let ((a (lookup m feature fs fe 8)))
+                 (if (or (fx< a 0) (fx< (i64-vec-ref m (fx+ a 3)) 0)) 0
+                   (bind (vs ve k n oc cn q status) (directive b (i64-vec-ref m (fx+ a 3)) e f)
+                     (case k (1 1) (2 (if (origin-match own os oe caller cs ce 0) 1 0))
+                       (else (allows-list b (fx+ vs 1) (fx- ve 1) f caller cs ce own os oe))))))))))))
+
+  ;; Borrow validated metadata for the identical immutable b/s/e/f; O(1), 0 B.
+  ;; Return exact size or refusal, checking all room/size arguments before writes.
+  (def pp-emit-canonical-from-meta-check ((b &u8-vec) (s i64) (e i64) (f i64)
+                                        (sz i64) (dl i64) (wp i64) (m &i64-vec)) -> i64
+    (cond
+      ((not (and (span? b s e) (u64< f 8) (size? sz) (size? dl) (size? wp) (fx<= wp dl))) -1)
+      ((not (fx= (pp-meta-rc m) 0)) (pp-meta-rc m))
+      ((fx< (i64-vec-len m) 14) -1)
+      ((fx> sz (fx- dl wp)) -12)
+      ((not (fx= (pp-meta-canon-len m) sz)) -1)
+      (t sz)))
+
+  ;; O(1) window/size/room preflight, then whole-header validation into scratch.
+  (def- emit-validate ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (md i64)
+                       (sz i64) (dl i64) (wp i64) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len m) 8) m)
+      ((not (and (size? sz) (size? dl) (size? wp) (fx<= wp dl))) (fail m -1 -1))
+      (t (let ((rc (admit b s e f ml md)))
+           (cond ((fx< rc 0) (fail m rc (if (fx= rc -2) (fx+ s ml) -1)))
+             ((fx> sz (fx- dl wp)) (fail m -12 -1))
+             (t (let (((w !i64-vec) (pp-validate-into b s e f ml md m)))
+                  (if (and (fx= (pp-meta-rc w) 0) (not (fx= (pp-meta-canon-len w) sz))) (fail w -1 -1) w))))))))
+  ;; Exact size on success or negative code, with caller-owned scratch.
+  (def pp-emit-canonical-check ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (md i64)
+                               (sz i64) (dl i64) (wp i64) (m !i64-vec)) -> i64
+    (let (((w !i64-vec) (emit-validate b s e f ml md sz dl wp m)))
+      (if (fx= (pp-meta-rc w) 0) (pp-meta-canon-len w) (pp-meta-rc w))))
+  ;; Copy a preflighted byte span into unique destination.
+  (def- copy ((d !u8-vec) (wp i64) (b &u8-vec) (i i64) (e i64)) -> !u8-vec
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (if (fx= i e) d (copy (u8-vec-set d wp (u8-vec-ref b i)) (fx+ wp 1) b (fx+ i 1) e)))
+  ;; Emit canonical list items and their closing parenthesis.
+  (def- emit-items ((d !u8-vec) (wp i64) (b &u8-vec) (i i64) (e i64) (f i64) (first bool)) -> !u8-vec
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (let ((p (skip b i e nil)))
+      (if (fx= p e) (u8-vec-set d wp 41)
+        (bind (q k oc) (item b p e f)
+          (let* ((w (if first wp (fx+ wp 1))) ((d1 !u8-vec) (if first d (u8-vec-set d wp 32))))
+            (emit-items (copy d1 w b p q) (fx+ w (fx- q p)) b q e f nil))))))
+  ;; Emit only the last occurrence of each directive using the exact trie.
+  (def- emit-loop ((d !u8-vec) (wp i64) (b &u8-vec) (pos i64) (e i64) (f i64)
+                   (m &i64-vec) (first bool)) -> !u8-vec
+    (requires (fx<= pos e))
+    (decreases (fx- e pos))
+    (let ((p (skip b pos e t)))
+      (if (fx= p e)
+        d
+        (bind (vs ve k n oc cn q rc) (directive b p e f)
+          (let ((a (lookup m b p (fx- vs 1) 8)))
+            (if (not (fx= (i64-vec-ref m (fx+ a 3)) p))
+              (if (fx= q e) d (emit-loop d wp b (fx+ q 1) e f m first))
+              (let* ((w (if first wp (fx+ wp 2)))
+                     ((d1 !u8-vec) (if first d (u8-vec-set (u8-vec-set d wp 44) (fx+ wp 1) 32)))
+                     ((d2 !u8-vec) (copy d1 w b p vs))
+                     (vwp (fx+ w (fx- vs p)))
+                     ((d3 !u8-vec) (if (fx= k 3)
+                                  (emit-items (u8-vec-set d2 vwp 40) (fx+ vwp 1) b (fx+ vs 1) (fx- ve 1) f t)
+                                  (copy d2 vwp b vs ve)))
+                     (after (fx+ w cn)))
+                (if (fx= q e) d3 (emit-loop d3 after b (fx+ q 1) e f m nil)))))))))
+  ;; Complete preflight before the first write. dst never changes on any error.
+  (def pp-emit-canonical-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (md i64)
+                              (sz i64) (dst !u8-vec) (wp i64) (m !i64-vec)) -> !u8-vec
+    (let (((w !i64-vec) (emit-validate b s e f ml md sz (u8-vec-len dst) wp m)))
+      (if (fx= (pp-meta-rc w) 0) (emit-loop dst wp b s e f w t) dst)))
+  ;; Reuse validated metadata for the identical immutable b/s/e/f, with no header
+  ;; revalidation and 0 B allocation. Complete preflight keeps errors atomic.
+  (def pp-emit-canonical-from-meta-into ((b &u8-vec) (s i64) (e i64) (f i64)
+                                       (sz i64) (dst !u8-vec) (wp i64) (m &i64-vec)) -> !u8-vec
+    (if (fx>= (pp-emit-canonical-from-meta-check b s e f sz (u8-vec-len dst) wp m) 0)
+      (emit-loop dst wp b s e f m t) dst))
+  ;; Stable diagnostics for every error.
+  (def pp-err-msg ((rc i64)) -> str
+    (case rc (0 "pp: ok") (-1 "pp: arguments or workspace") (-2 "pp: max-len")
+      (-3 "pp: max-directives") (-4 "pp: empty member") (-5 "pp: feature")
+      (-6 "pp: equals expected") (-7 "pp: allowlist item") (-8 "pp: inner list")
+      (-9 "pp: serialized origin") (-10 "pp: comma expected") (-11 "pp: duplicate feature")
+      (-12 "pp: destination room") (else "pp: unknown status"))))
