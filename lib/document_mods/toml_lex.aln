@@ -53,6 +53,19 @@
            (u64-and (u64-not (u64+ tu--lo (swar8-u64 96)))
                     (u64+ (u64-xor tu--lo (swar8-u64 10)) 9187201950435737471))))))
 
+  ;; Bit 7 of lane k is set iff byte k of w is < 32 or DEL (unmasked). lo is w with bit 7 of every lane cleared.
+  (defmacro toml-ctl-raw (w lo)
+    `(u64-and (u64-not ,w) (u64-or (u64+ ,lo 72340172838076673) (u64-not (u64+ ,lo (swar8-u64 96))))))
+
+  ;; Clears the lanes of a toml-ctl-raw mask c that hold TAB, LF, or a CR when the same lane of nx, the word one byte later,
+  ;; holds LF (unmasked).
+  (defmacro toml-bad-crlf-raw (c lo nx)
+    `(let ((tc--n (u64-xor ,nx (swar8-u64 10))))
+       (u64-and (u64-and ,c (u64+ (u64-xor ,lo (swar8-u64 9)) 9187201950435737471))
+         (u64-and (u64+ (u64-xor ,lo (swar8-u64 10)) 9187201950435737471)
+           (u64-or (u64+ (u64-xor ,lo (swar8-u64 13)) 9187201950435737471)
+                   (u64-or tc--n (u64+ (u64-and tc--n 9187201950435737471) 9187201950435737471)))))))
+
   ;; Carry-free lane-exact 8B u64 check for either ASCII byte pattern p1 or p2 across all 256 byte values.
   (defmacro two-byte-u64 (w p1 p2)
     `(let* ((tb2--w ,w)
@@ -216,14 +229,13 @@
 
   ;; SIMD pre-scan verifying strict RFC 3629 UTF-8 and rejecting bare CR from start..n with exact earliest-error precedence.
   ;; Bounds UTF-8 scanning strictly to start..cr-err so an early bare CR never scans trailing bytes.
-  ;; Returns (values err-or-empty no-del?).
-  (def- validate-doc-bytes ((s str) (start i64) (n i64)) -> (values str bool)
+  (def- validate-doc-bytes ((s str) (start i64) (n i64)) -> str
     (let* ((cr-err (first-bare-cr s start n))
            (u-err (jscan/scan-utf8 s start cr-err)))
       (cond
-        ((fx< u-err cr-err) (values "toml: invalid UTF-8 sequence" nil))
-        ((fx< cr-err n) (values "toml: bare carriage return is not allowed" nil))
-        (t (values "" (fx< (bytes-find-byte-in s start n 127) 0))))))
+        ((fx< u-err cr-err) "toml: invalid UTF-8 sequence")
+        ((fx< cr-err n) "toml: bare carriage return is not allowed")
+        (t ""))))
 
   ;; Pure leaf scalar verifier for [i, lim) allowing bytes < hi-lim other than DEL (127) and controls except LF (10) / TAB (9).
   (def- scan-clean-lf-span ((s str) (i i64) (lim i64) (hi-lim i64)) -> i64
@@ -259,17 +271,36 @@
              (k (if (u64= (u64-and a3 9259542123273814144) 0) (fx+ i 32) (scan-clean-lf-span s i (fx+ i 32) 256))))
         (if (fx= k (fx+ i 32)) (scan-clean-utf8-swar s k n) k))))
 
+  ;; Returns t when s[i..n) has no DEL and no control byte except TAB, LF and the CR of a CRLF pair, passing every byte >= 128.
+  ;; Skips 16 bytes without control bytes at once, and compares others with the bytes one place later, so a pair may cross
+  ;; any word boundary.
+  (def- clean-crlf? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx< 16 (fx- n i))
+       (let* ((w0 (bytes-u64-at s i)) (l0 (u64-and w0 9187201950435737471)) (c0 (toml-ctl-raw w0 l0))
+              (w1 (bytes-u64-at s (fx+ i 8))) (l1 (u64-and w1 9187201950435737471)) (c1 (toml-ctl-raw w1 l1)))
+         (if (or (u64= (u64-and (u64-or c0 c1) 9259542123273814144) 0)
+                 (u64= (u64-and (u64-or (toml-bad-crlf-raw c0 l0 (bytes-u64-at s (fx+ i 1)))
+                                        (toml-bad-crlf-raw c1 l1 (bytes-u64-at s (fx+ i 9)))) 9259542123273814144) 0))
+           (clean-crlf? s (fx+ i 16) n) nil)))
+      ((fx>= i n) t)
+      ((fx= (byte s i) 13) (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10)) (clean-crlf? s (fx+ i 2) n) nil))
+      (t (if (fx> (scan-clean-lf-span s i (fx+ i 1) 256) i) (clean-crlf? s (fx+ i 1) n) nil))))
+
   ;; Fast document validation: 1-pass 32B u64 SWAR proves clean ASCII+LF+TAB; from the first other byte, one control-byte pass
-  ;; plus one UTF-8 pass proves clean UTF-8+LF+TAB, and only CR, DEL or control bytes need the exact error-ordered fallback.
-  ;; Returns (values err-or-empty no-del? clean-lf?), where clean-lf? also promises that no CR or other control byte occurs.
+  ;; (two when the document has CRLF line ends) plus one UTF-8 pass proves clean UTF-8, and only a bare CR, DEL or another
+  ;; control byte needs the exact error-ordered fallback.
+  ;; Returns (values err-or-empty lf? clean?). clean? promises that no DEL and no control byte except TAB, LF and the CR of
+  ;; CRLF pairs occurs, and lf? that the document is clean and has no CR at all.
   (def- validate-doc-fast ((s str) (n i64)) -> (values str bool bool)
     (let* ((hi (clamp-n s n))
            (k (scan-clean-lf-swar s 0 hi)))
-      (cond
-        ((fx= k hi) (values "" t t))
-        ((fx= (scan-clean-utf8-swar s k hi) hi)
-         (if (fx= (jscan/scan-utf8 s k hi) hi) (values "" t t) (values "toml: invalid UTF-8 sequence" t nil)))
-        (t (bind (err nd) (validate-doc-bytes s k hi) (values err nd nil))))))
+      (if (fx= k hi) (values "" t t)
+        (let* ((k2 (scan-clean-utf8-swar s k hi)) (lf? (fx= k2 hi)))
+          (cond
+            ((not (or lf? (clean-crlf? s k2 hi))) (values (validate-doc-bytes s k hi) nil nil))
+            ((fx= (jscan/scan-utf8 s k hi) hi) (values "" lf? t))
+            (t (values "toml: invalid UTF-8 sequence" nil nil)))))))
 
   ;; Appends valid Unicode scalar cp directly into sb as UTF-8 bytes (zero temporary strbuf/string allocation).
   (def- push-utf8-cp! ((sb !strbuf) (cp i64)) -> !strbuf
@@ -339,7 +370,7 @@
               (if (fx> (len err) 0) (values 0 err) (skip-array-ws s j hi)))
             (values p ""))))))
 
-  ;; Skips whitespace and clean-lf comments inside flat arrays; returns -1 if non-clean '#' needs control validation.
+  ;; Skips whitespace and comments of a clean document inside flat arrays; returns -1 if non-clean '#' needs control validation.
   (def- skip-arr-ws-fast ((s str) (i i64) (n i64) (clean? bool)) -> i64
     (let ((hi (clamp-n s n)) (lo (if (fx< i 0) 0 i)))
       (if (fx>= lo hi) hi
@@ -713,18 +744,17 @@
     (let ((hi (clamp-n s n)) (lo (if (fx< i 0) 0 i)))
       (if (fx>= lo hi) -1 (find-1byte-u64 s lo hi ch))))
 
-  ;; Consumes optional trailing horizontal ws/comment and newline after a clean-lf? value; returns next line start or -1.
+  ;; Consumes optional trailing horizontal ws/comment and one LF or CRLF after a value of a clean document; returns the next
+  ;; line start or -1.
   (def- fast-eol ((s str) (p4 i64) (n i64)) -> i64
     (let ((hi (clamp-n s n)))
       (cond
         ((fx< p4 0) -1)
         ((fx>= p4 hi) hi)
         ((fx= (byte s p4) 10) (fx+ p4 1))
-        (t (let ((p5 (skip-ws s p4 hi)))
-             (cond ((fx>= p5 hi) hi)
-                   ((fx= (byte s p5) 10) (fx+ p5 1))
-                   ((fx= (byte s p5) 35) (let ((nl (find-byte-swar s p5 hi 10))) (if (fx< nl 0) hi (fx+ nl 1))))
-                   (t -1)))))))
+        ((and (fx= (byte s p4) 13) (fx< (fx+ p4 1) hi) (fx= (byte s (fx+ p4 1)) 10)) (fx+ p4 2))
+        ((fx= (byte s p4) 35) (let ((nl (find-byte-swar s p4 hi 10))) (if (fx< nl 0) hi (fx+ nl 1))))
+        (t (let ((p5 (skip-ws s p4 hi))) (if (fx> p5 p4) (fast-eol s p5 hi) -1))))))
 
   ;; Finds the next '"', '\', or invalid control byte (< 32 except tab 9, or DEL 127) skipping validated UTF-8 >= 128.
   (def- scan-basic-stop ((s str) (i i64) (n i64) (no-del? bool)) -> i64
@@ -757,7 +787,7 @@
            ((fx> j i) (scan-basic-sb (strbuf-push-slice! sb s i j) s j n no-del?))
            (t (values nil "toml: unescaped control character in basic string" 0)))))))
 
-  ;; Entry for clean-lf? escaped basic string when caller already found first '\' at j after start (one-way call to scan-basic-sb).
+  ;; Entry for an escaped basic string of a clean document when caller already found first '\' at j after start (one-way call to scan-basic-sb).
   (def- parse-basic-escaped ((s str) (start i64) (j i64) (n i64)) -> (values bool str i64)
     (let ((hi (clamp-n s n)))
       (if (or (fx< start 0) (fx< j start) (fx>= j hi))
@@ -808,7 +838,7 @@
              i
              (scan-ml-basic-swar s (fx+ i 1) n))))))
 
-  ;; Finds next '"', '\', CR, or invalid control inside a multiline basic string (mode 2=clean-lf uses 16B SWAR skipping '\n').
+  ;; Finds next '"', '\', CR, or invalid control inside a multiline basic string (mode 2, no CR or control byte, uses 16B SWAR skipping '\n').
   (def- scan-ml-basic-stop ((s str) (i i64) (n i64) (mode i64)) -> i64
     (if (fx= mode 2)
       (find-2byte-u64 s i n 34 92)
@@ -915,7 +945,7 @@
       ((and (fx< (fx+ i 1) n) (fx= (byte s i) 13) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2))
       (t i)))
 
-  ;; Parses a multiline basic string starting at its opening """ (mode: 0=general, 1=no-del, 2=clean-lf).
+  ;; Parses a multiline basic string starting at its opening """ (mode: 2 when the document has lf? set, else 1).
   (def- parse-ml-basic-str ((s str) (i i64) (n i64) (mode i64)) -> (values bool str i64)
     (let* ((hi (clamp-n s n))
            (start (if (or (fx< i 0) (fx< (fx- hi i) 3)) hi (trim-leading-nl s (fx+ i 3) hi))))
@@ -1281,7 +1311,7 @@
             (scan-f64-frac-fast s dot-after hi acc ndig 0))
           (values ok (if (and (fx= ok 1) neg?) (f64* -1.0 v) v) ep)))))
 
-  ;; Ultra-fast single-pass single-line literal string parser when clean-lf? holds (16B SWAR, zero AVX vzeroupper).
+  ;; Ultra-fast single-pass single-line literal string parser for a clean document (16B SWAR, zero AVX vzeroupper).
   (def- parse-lit-clean ((s str) (i i64) (n i64)) -> (values bool str i64)
     (let ((hi (clamp-n s n)))
       (if (or (fx< i 0) (fx>= i hi))
@@ -1291,7 +1321,7 @@
             (values t (sub s start q) (fx+ q 1))
             (parse-literal-str s i hi))))))
 
-  ;; Ultra-fast multiline literal string loop when clean-lf? holds (16B u64 SWAR + inline 1/3-quote fast path, zero AVX vzeroupper).
+  ;; Ultra-fast multiline literal string loop when lf? holds (16B u64 SWAR + inline 1/3-quote fast path, zero AVX vzeroupper).
   (def- scan-ml-lit-clean-loop ((s str) (start i64) (i i64) (n i64)) -> (values bool str i64)
     (let ((qp (find-1byte-u64 s i n 39)))
       (if (fx< qp 0) (values nil "toml: unterminated multiline literal string" 0)
@@ -1301,7 +1331,7 @@
             ((fx> q 5) (values nil "toml: too many consecutive quotes in multiline literal string" 0))
             (t (values t (sub s start (fx+ qp (fx- q 3))) (fx+ qp q))))))))
 
-  ;; Public ultra-fast multiline literal string parser when clean-lf? holds.
+  ;; Public ultra-fast multiline literal string parser when lf? holds.
   (def- parse-ml-lit-clean ((s str) (i i64) (n i64)) -> (values bool str i64)
     (let* ((hi (clamp-n s n))
            (start
@@ -1560,7 +1590,7 @@
                (values (hdr-eol-fast s (fx+ j1 2) hi) (list (sub s p0 j1))))
               (t (values -1 nil)))
             (if (fx>= nx 0) (values (if is-aot 3 2) "" nx hp)
-              (parse-hdr-slow s p0 hi is-aot dlim (fx= (fxand md 1) 1))))))))
+              (parse-hdr-slow s p0 hi is-aot dlim (not (fx= (fxand md 4096) 0)))))))))
 
   ;; General fallback parser for [table] / [[aot]] headers with quoted keys, whitespace, comments, or >= 3 segments.
   (def- parse-hdr-slow ((s str) (p0 i64) (hi i64) (is-aot bool) (dlim i64) (no-del? bool)) -> (values i64 str i64 (list str))

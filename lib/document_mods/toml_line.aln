@@ -67,14 +67,15 @@
     (let ((b (if (fx< p n) (byte s p) 0)))
       (cond
         ((fx= b 10) (fx+ p 1))
+        ((and (fx= b 13) (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 10)) (fx+ p 2))
         ((and (fx= b 35) (not (fx= (fxand md 4096) 0))) (let ((nl (lx/find-byte-swar s p n 10))) (if (fx< nl 0) n (fx+ nl 1))))
         (t (bind (q err) (lx/expect-eol s p n) (if (fx> (len err) 0) -1 q))))))
-  ;; Helper skipping blank and `#`-comment lines inside clean-lf? input using 16B SWAR '\n' finder.
+  ;; Helper skipping blank and `#`-comment lines of a clean document using 16B SWAR '\n' finder.
   (def- fast-skip-blanks ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n
       (let ((b (byte s i)))
         (cond
-          ((fx= b 10) (fast-skip-blanks s (fx+ i 1) n))
+          ((or (fx= b 10) (fx= b 13)) (fast-skip-blanks s (fx+ i 1) n))
           ((fx= b 35)
            (let ((nl (lx/find-byte-swar s i n 10))) (if (fx< nl 0) n (fast-skip-blanks s (fx+ nl 1) n))))
           ((or (fx= b 32) (fx= b 9)) (fast-skip-blanks s (l-skip-ws s (fx+ i 1) n) n))
