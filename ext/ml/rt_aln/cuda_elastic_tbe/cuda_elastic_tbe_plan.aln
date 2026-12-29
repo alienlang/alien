@@ -1,0 +1,664 @@
+;;; ext/ml/rt_aln/cuda_elastic_tbe/cuda_elastic_tbe_plan.aln -- Pure-Alien launch, fill,
+;;; transfer, migration, and lifecycle planners for elastic fault-tolerant TBE.
+;;;
+;;; Replaces all planning and geometry validation logic of
+;;; ext/ml/rt_cuda_elastic_tbe.h with exact error-code parity, arbitrary-
+;;; precision int arithmetic (no 61-bit truncation), and explicit 0 / nil checks.
+;;;
+;;; Launch steps are plain maps: (fn, bx, gx, gy, gz, params).
+;;; Fill steps are plain maps: (ptr, val, n).
+;;; P2P ops are plain maps: (peer, is-send, ptr, cnt, dtype).
+
+(module cuda_elastic_tbe_plan
+  (import cuda_elastic_tbe_common :as c)
+
+  (export
+    ;; Step/op constructors
+    make-launch-step make-fill-step make-mig-op
+
+    ;; Argument and slot checks
+    nccl-pg-check snap-args-check apply-args-check
+    shard-args-check shard-slots-check ln-args-check
+    devbuf-plan dckpt-qop pinned-cap
+
+    ;; Lifecycle planners
+    lifecycle-ensure-mod lifecycle-dckpt-ensure lifecycle-teardown
+
+    ;; Launch verb planners
+    bag-geom-ok
+    plan-init-tables plan-scale-inplace plan-ln-res
+    plan-fwd plan-bwd-update plan-shard
+
+    ;; Distributed planners
+    plan-alltoallv plan-migrate)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Plain descriptor constructors
+  ;; ---------------------------------------------------------------------------
+
+  (def make-launch-step ((fn int) (bx int) (gx int) (gy int) (gz int) (params list)) -> map
+    (map 'fn fn 'bx bx 'gx gx 'gy gy 'gz gz 'params params))
+
+  (def make-fill-step ((ptr any) (val int) (n int)) -> map
+    (map 'ptr ptr 'val val 'n n))
+
+  (def make-mig-op ((peer int) (is-send bool) (ptr int) (cnt int) (dtype int)) -> map
+    (map 'peer peer 'is-send is-send 'ptr ptr 'cnt cnt 'dtype dtype))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Precondition and lifecycle planners
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns 0 (ok), -1 (capturing), -2 (no live cuda), -3 (bad nccl pg/world), -4 (no p2p syms).
+  (def nccl-pg-check ((is-capturing bool) (cu-live bool) (pg-is-nccl bool)
+                      (pg-has-comm bool) (nccl-loaded bool) (p2p-ok bool)
+                      (expect-w int) (world-size int)) -> int
+    (cond
+      (is-capturing -1)
+      ((not cu-live) -2)
+      ((or (not pg-is-nccl) (not pg-has-comm) (not nccl-loaded)
+           (and (> expect-w 0) (not (= world-size expect-w)))) -3)
+      ((not p2p-ok) -4)
+      (t 0)))
+
+  ;; 2-slot circular queue op (mode 0 = pop, mode 1 = push slot-val).
+  ;; Returns (result-code . (new-q-slots . (new-head . new-count))).
+  (def dckpt-qop ((mode int) (q-slots list) (q-head int) (q-count int) (slot-val int)) -> any
+    (cond
+      ((or (< (length q-slots) 2) (< q-head 0) (> q-head 1) (< q-count 0) (> q-count 2))
+       (cons -1 (cons q-slots (cons q-head q-count))))
+      ((= mode 0)
+       (if (<= q-count 0)
+         (cons -1 (cons q-slots (cons q-head q-count)))
+         (let ((sidx (nth (c/host-index q-head) q-slots)))
+           (cons sidx (cons q-slots (cons (mod (+ q-head 1) 2) (- q-count 1)))))))
+      ((or (not (= mode 1)) (>= q-count 2) (< slot-val 0) (> slot-val 1))
+       (cons -1 (cons q-slots (cons q-head q-count))))
+      (t
+       (let* ((pos (mod (+ q-head q-count) 2))
+              (ns (if (= pos 0)
+                    (list slot-val (nth 1 q-slots))
+                    (list (nth 0 q-slots) slot-val))))
+         (cons 1 (cons ns (cons q-head (+ q-count 1))))))))
+
+  ;; Minimum pinned capacity across both delta snapshot slots (0 if either absent).
+  (def pinned-cap ((has0 bool) (cap0 int) (has1 bool) (cap1 int)) -> int
+    (let ((a (if (and has0 (> cap0 0)) cap0 0))
+          (b (if (and has1 (> cap1 0)) cap1 0)))
+      (if (< a b) a b)))
+
+  ;; Returns 0 (ok), -1 (parse error), -2 (capturing).
+  (def snap-args-check ((ntoks int) (rank int) (world int) (max-dirty int)
+                        (d int) (n-dense int) (is-capturing bool)) -> int
+    (cond
+      ((or (< ntoks 15) (< rank 0) (< world 1) (>= rank world)
+           (< max-dirty 0) (<= d 0) (< n-dense 0) (> n-dense (c/rt-etbe-max-dense))
+           (not (= ntoks (+ 15 n-dense)))) -1)
+      (is-capturing -2)
+      (t 0)))
+
+  ;; Returns 0 (ok), -1 (parse error), -2 (capturing).
+  (def apply-args-check ((ntoks int) (d int) (apply-dense int)
+                         (n-dense int) (is-capturing bool)) -> int
+    (cond
+      ((or (< ntoks 12) (<= d 0) (and (not (= apply-dense 0)) (not (= apply-dense 1)))
+           (< n-dense 0) (> n-dense (c/rt-etbe-max-dense))
+           (not (= ntoks (+ 12 n-dense)))) -1)
+      (is-capturing -2)
+      (t 0)))
+
+  ;; Returns t (ok) or nil (parse error).
+  (def shard-args-check ((is-pack bool) (ntoks int) (b int) (d int)
+                         (f int) (foff int) (w int)) -> bool
+    (let ((want (if is-pack 14 13)))
+      (and (= ntoks want) (> b 0) (<= b 65535) (> d 0) (> f 0)
+           (>= foff 0) (>= w 1) (<= w (c/rt-etbe-max-world)))))
+
+  ;; Distinct CUDA BF16/F32 matching slots.
+  (def shard-slots-check ((s0 any) (s1 any) (same-handle bool)) -> bool
+    (and (not (null s0))
+         (not (null s1))
+         (c/etbeslot-cuda s0)
+         (c/etbeslot-cuda s1)
+         (not same-handle)
+         (= (c/etbeslot-dtype s0) (c/etbeslot-dtype s1))
+         (or (= (c/etbeslot-dtype s0) (c/dt-f32))
+             (= (c/etbeslot-dtype s0) (c/dt-bf16)))))
+
+  ;; Returns t (ok) or nil (parse error).
+  (def ln-args-check ((is-bwd bool) (ntoks int) (rows int) (d int) (eps-ok bool)) -> bool
+    (let ((want (if is-bwd 13 14)))
+      (and (= ntoks want) (> rows 0) (> d 0) (or is-bwd eps-ok))))
+
+  ;; Plans persistent devbuf growth: 0 already fits, -1 capturing, -2 zero/overflow, >0 aligned size.
+  (def devbuf-plan ((need int) (cap int) (has-ptr bool) (is-cap bool)) -> int
+    (cond
+      ((and has-ptr (>= need 0) (<= need cap)) 0)
+      (is-cap -1)
+      ((or (<= need 0) (> need (- (c/rt-etbe-i64-max) 255))) -2)
+      (t (c/up256 need))))
+
+  ;; mode 0 (ensure_mod): 0 reuse, 1 load, -1 no-cu, -2 wrong ctx, -3 capturing.
+  (def lifecycle-ensure-mod ((cu-live bool) (loaded-mod bool) (same-ctx bool)
+                             (capturing bool)) -> int
+    (cond
+      ((not cu-live) -1)
+      (loaded-mod (if same-ctx 0 -2))
+      (capturing -3)
+      (t 1)))
+
+  ;; mode 1 (dckpt_ensure): 0 reuse/resize, 1 first-init, -1 invalid arg/capturing, -2 missing syms.
+  (def lifecycle-dckpt-ensure ((capturing bool) (cu-live bool) (dckpt-init bool)
+                               (has-syms bool) (pinned-bytes int)) -> int
+    (cond
+      ((or (<= pinned-bytes 0) (> pinned-bytes (c/rt-etbe-delta-limit)) capturing) -1)
+      ((and (not dckpt-init) cu-live) (if has-syms 1 -2))
+      (t 0)))
+
+  ;; mode 2 (teardown): returns map (cu-ok cap-blk free-host-c free-host-cu defer-cu).
+  (def lifecycle-teardown ((has-st bool) (cu-live bool) (poisoned bool)
+                           (capturing bool) (cap-stuck bool)
+                           (pin-cu bool) (has-free-host bool)) -> map
+    (let* ((cap-blk (and has-st (or capturing cap-stuck)))
+           (cu-ok (and cu-live (not poisoned) (not cap-blk))))
+      (map 'cu-ok cu-ok
+           'cap-blk cap-blk
+           'free-host-c (not pin-cu)
+           'free-host-cu (and pin-cu cu-ok has-free-host)
+           'defer-cu (and pin-cu cap-blk))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Helper: operand check
+  ;; ---------------------------------------------------------------------------
+
+  (def- opnd-ok ((sl any) (dt int) (need int)) -> bool
+    (and (not (null sl))
+         (c/etbeslot-cuda sl)
+         (= (c/etbeslot-dtype sl) dt)
+         (>= (c/etbeslot-numel sl) need)))
+
+  ;; Validates shared bag geometry (bsz, tcnt, dim, out-f, out-f-off).
+  (def bag-geom-ok ((bsz int) (tcnt int) (dim int) (out-f int) (out-f-off int)) -> bool
+    (and (> bsz 0) (> tcnt 0) (> dim 0) (> out-f 0) (>= out-f-off 0)
+         (<= (+ out-f-off tcnt) out-f)
+         (<= (* bsz tcnt) (c/rt-etbe-u64-max))
+         (< (* bsz tcnt) (c/rt-etbe-i32-max))
+         (<= (* bsz out-f) 4294967295)
+         (c/mul3-ok bsz out-f dim)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Launch verb planners (return (ok . plan-map) or (err-code . nil))
+  ;; ---------------------------------------------------------------------------
+
+  ;; ETBE_INIT_TABLES: -1 dim, -2 slot, -3 bounds. Empty range launches nothing.
+  (def plan-init-tables ((sl any) (global-row-off int) (n-rows int) (dim int)
+                         (seed int) (scale f64)) -> any
+    (let ((meta (c/etbe-slot-meta sl)))
+      (cond
+        ((<= dim 0) (cons -1 nil))
+        ((and (not (= meta 2051)) (not (= meta 3))) (cons -2 nil))
+        ((or (< (c/etbeslot-numel sl) 0) (< n-rows 0)
+             (> (* n-rows dim) (c/rt-etbe-u64-max))
+             (> (* n-rows dim) (c/etbeslot-numel sl))) (cons -3 nil))
+        ((= n-rows 0)
+         (cons 'ok (map 'fills nil 'steps nil 'scratch-need 0)))
+        (t
+         (let* ((total (* n-rows dim))
+                (blks (/ (+ total 255) 256))
+                (gx (if (> blks 65535) 65535 blks))
+                (fn-idx (if (= meta 3) 1 0))
+                (step (make-launch-step fn-idx 256 gx 1 1
+                        (list (c/etbeslot-addr sl) global-row-off n-rows dim seed scale))))
+           (cons 'ok (map 'fills nil 'steps (list step) 'scratch-need 0)))))))
+
+  ;; ETBE_SCALE_INPLACE: -1 slot, -2 alignment. Empty tensor launches nothing.
+  (def plan-scale-inplace ((sl any) (scale f64)) -> any
+    (let ((meta (c/etbe-slot-meta sl)))
+      (cond
+        ((and (not (= meta 2051)) (not (= meta 3))) (cons -1 nil))
+        ((and (= meta 2051) (not (= (mod (c/etbeslot-addr sl) 16) 0))) (cons -2 nil))
+        ((<= (c/etbeslot-numel sl) 0)
+         (cons 'ok (map 'fills nil 'steps nil 'scratch-need 0)))
+        (t
+         (let* ((numel (c/etbeslot-numel sl))
+                (gx0 (/ (+ numel 255) 256))
+                (gx (if (> gx0 65535) 65535 gx0))
+                (fn-idx (if (= meta 3) 15 16))
+                (step (make-launch-step fn-idx 256 gx 1 1
+                        (list (c/etbeslot-addr sl) numel scale))))
+           (cons 'ok (map 'fills nil 'steps (list step) 'scratch-need 0)))))))
+
+  ;; ETBE_LN_RES_FWD and ETBE_LN_RES_BWD: -1 dims or eps, -2 slot or bounds.
+  ;; Fwd handles/slots: (x res gamma beta x_sum y mean rstd), res and x_sum optional (handle 0).
+  ;; Bwd handles/slots: (dy x_sum gamma mean rstd dx dgamma dbeta), dgamma and dbeta optional.
+  (def plan-ln-res ((is-bwd bool) (hs list) (slots list) (rows int) (d int) (eps f64)) -> any
+    (let* ((s0 (nth 0 slots))
+           (dt (if (null s0) -1 (c/etbeslot-dtype s0)))
+           (ne (* rows d)))
+      (cond
+        ((or (<= rows 0) (<= d 0) (> rows (c/rt-etbe-i32-max)) (> d (c/rt-etbe-i32-max)))
+         (cons -1 nil))
+        ((and (not is-bwd) (not (c/f64-pos-p eps))) (cons -1 nil))
+        ((or (and (not (= dt (c/dt-bf16))) (not (= dt (c/dt-f32))))
+             (not (opnd-ok s0 dt ne))
+             (not (opnd-ok (nth 5 slots) dt ne))
+             (not (opnd-ok (nth 2 slots) (c/dt-f32) d)))
+         (cons -2 nil))
+        ((not is-bwd)
+         (if (or (not (opnd-ok (nth 3 slots) (c/dt-f32) d))
+                 (not (opnd-ok (nth 6 slots) (c/dt-f32) rows))
+                 (not (opnd-ok (nth 7 slots) (c/dt-f32) rows))
+                 (and (not (= (nth 1 hs) 0)) (not (opnd-ok (nth 1 slots) dt ne)))
+                 (and (not (= (nth 4 hs) 0)) (not (opnd-ok (nth 4 slots) dt ne))))
+           (cons -2 nil)
+           (let* ((fn-idx (if (= dt (c/dt-bf16)) 17 18))
+                  (ptrs (map-slot-ptrs slots))
+                  (step (make-launch-step fn-idx 256 rows 1 1
+                          (append ptrs (list rows d eps)))))
+             (cons 'ok (map 'fills nil 'steps (list step) 'scratch-need 0)))))
+        (t
+         (if (or (not (opnd-ok (nth 1 slots) dt ne))
+                 (not (opnd-ok (nth 3 slots) (c/dt-f32) rows))
+                 (not (opnd-ok (nth 4 slots) (c/dt-f32) rows))
+                 (and (not (= (nth 6 hs) 0)) (not (opnd-ok (nth 6 slots) (c/dt-f32) d)))
+                 (and (not (= (nth 7 hs) 0)) (not (opnd-ok (nth 7 slots) (c/dt-f32) d))))
+           (cons -2 nil)
+           (let* ((fn-idx (if (= dt (c/dt-bf16)) 19 20))
+                  (ptrs (map-slot-ptrs slots))
+                  (f6 (if (not (= (nth 6 hs) 0))
+                        (list (make-fill-step (nth 6 ptrs) 0 d)) nil))
+                  (f7 (if (not (= (nth 7 hs) 0))
+                        (list (make-fill-step (nth 7 ptrs) 0 d)) nil))
+                  (step (make-launch-step fn-idx 256 rows 1 1
+                          (append ptrs (list rows d)))))
+             (cons 'ok (map 'fills (append f6 f7) 'steps (list step) 'scratch-need 0))))))))
+
+  (def- map-slot-ptrs ((slots list)) -> list
+    (if (null slots) nil
+      (cons (if (null (car slots)) 0 (c/etbeslot-addr (car slots)))
+            (map-slot-ptrs (cdr slots)))))
+
+  ;; ETBE_FWD: -1 geometry, -2 slot/dtype, -3 warp/alignment, -4 bounds.
+  ;; Planner order handles/slots: (tables, row_offs, indices, offsets, out, psw).
+  (def plan-fwd ((hs list) (slots list) (bsz int) (tcnt int) (dim int)
+                 (out-f int) (out-f-off int) (mode-mean int)) -> any
+    (let* ((s-tw (nth 0 slots))
+           (dt (if (null s-tw) -1 (c/etbeslot-dtype s-tw)))
+           (tw-n (if (null s-tw) -1 (c/etbeslot-numel s-tw)))
+           (s-ro (nth 1 slots))
+           (s-ix (nth 2 slots))
+           (ix-n (if (null s-ix) -1 (c/etbeslot-numel s-ix)))
+           (s-of (nth 3 slots))
+           (s-out (nth 4 slots))
+           (s-psw (nth 5 slots)))
+      (cond
+        ((or (< mode-mean 0) (> mode-mean 1)
+             (not (bag-geom-ok bsz tcnt dim out-f out-f-off))) (cons -1 nil))
+        ((or (and (not (= dt (c/dt-bf16))) (not (= dt (c/dt-f32))))
+             (not (opnd-ok s-tw dt 0))
+             (not (opnd-ok s-ro (c/dt-i64) 0))
+             (not (opnd-ok s-ix (c/dt-i32) 0))
+             (not (opnd-ok s-of (c/dt-i32) 0))
+             (not (opnd-ok s-out dt 0))
+             (and (not (= (nth 5 hs) 0)) (not (opnd-ok s-psw (c/dt-f32) ix-n))))
+         (cons -2 nil))
+        (t
+         (let* ((lg (c/warp-lg dt dim))
+                (n-bags (* bsz tcnt))
+                (tw-addr (c/etbeslot-addr s-tw))
+                (out-addr (c/etbeslot-addr s-out)))
+           (cond
+             ((or (< lg 0) (not (= (mod tw-addr 16) 0)) (not (= (mod out-addr 16) 0)))
+              (cons -3 nil))
+             ((or (< tw-n 0) (< ix-n 0) (> ix-n (c/rt-etbe-i32-max))
+                  (>= tw-n (* (c/rt-etbe-i32-max) dim))
+                  (< (c/etbeslot-numel s-ro) tcnt)
+                  (<= (c/etbeslot-numel s-of) n-bags)
+                  (< (c/etbeslot-numel s-out) (* (* bsz out-f) dim)))
+              (cons -4 nil))
+             (t
+              (let* ((total-rows (/ tw-n dim))
+                     (gpb (/ 256 (pow2-int lg)))
+                     (gx (/ (+ n-bags (- gpb 1)) gpb))
+                     (fn-idx (if (= dt (c/dt-bf16)) 2 3))
+                     (psw-addr (if (null s-psw) 0 (c/etbeslot-addr s-psw)))
+                     (step (make-launch-step fn-idx 256 gx 1 1
+                             (list tw-addr
+                                   (c/etbeslot-addr s-ro)
+                                   (c/etbeslot-addr s-ix)
+                                   (c/etbeslot-addr s-of)
+                                   psw-addr
+                                   out-addr
+                                   bsz tcnt dim out-f out-f-off mode-mean
+                                   total-rows ix-n lg))))
+                (cons 'ok (map 'fills nil 'steps (list step) 'scratch-need 0)))))))))
+
+  )
+
+  (def- pow2-int ((k int)) -> int
+    (if (<= k 0) 1 (* 2 (pow2-int (- k 1)))))
+
+  ;; Builds radix-sort passes (hist, scan, scatter) for 8 key bits per pass.
+  (def- build-radix-passes ((p int) (passes int) (k-off any) (v-off any)
+                            (k-other any) (v-other any) (off-h any)
+                            (ntiles int) (nnz int) (acc-steps list)) -> any
+    (if (>= p passes)
+      (cons (reverse acc-steps) (cons k-off v-off))
+      (let* ((sh (* p 8))
+             (s-hist (make-launch-step 5 256 ntiles 1 1 (list k-off off-h nnz sh)))
+             (s-scan (make-launch-step 6 256 1 1 1 (list off-h ntiles)))
+             (s-scat (make-launch-step 7 256 ntiles 1 1
+                       (list k-off v-off k-other v-other off-h nnz sh))))
+        (build-radix-passes (+ p 1) passes k-other v-other k-off v-off off-h
+                            ntiles nnz
+                            (cons s-scat (cons s-scan (cons s-hist acc-steps)))))))
+
+  ;; ETBE_BWD_UPDATE: -1 geometry, -2 hyperparameters, -3 slot/dtype, -4 warp/alignment, -5 bounds.
+  ;; Planner order handles/slots: (tables, row_acc, row_offs, indices, offsets, dout, psw, dirty_rows, dirty_cnt).
+  ;; When scratch-base is 0, scratch-relative pointer operands carry (scratch-offset-tag . off).
+  ;; After scratch allocation, resolve-bwd-scratch substitutes scratch-base + off.
+  (def plan-bwd-update ((hs list) (slots list) (bsz int) (tcnt int) (dim int)
+                        (out-f int) (out-f-off int) (mode-mean int) (opt-mode int)
+                        (lr f64) (eps f64) (wd f64)) -> any
+    (let* ((s-tw (nth 0 slots))
+           (s-ac (nth 1 slots))
+           (s-ro (nth 2 slots))
+           (s-ix (nth 3 slots))
+           (s-of (nth 4 slots))
+           (s-do (nth 5 slots))
+           (s-psw (nth 6 slots))
+           (s-dr (nth 7 slots))
+           (s-dc (nth 8 slots))
+           (h-psw (nth 6 hs))
+           (h-dr (nth 7 hs))
+           (h-dc (nth 8 hs))
+           (dt (if (null s-tw) -1 (c/etbeslot-dtype s-tw)))
+           (tw-n (if (null s-tw) -1 (c/etbeslot-numel s-tw)))
+           (ac-n (if (null s-ac) -1 (c/etbeslot-numel s-ac)))
+           (ix-n (if (null s-ix) -1 (c/etbeslot-numel s-ix))))
+      (cond
+        ((or (< mode-mean 0) (> mode-mean 1) (< opt-mode 0) (> opt-mode 1)
+             (not (bag-geom-ok bsz tcnt dim out-f out-f-off))) (cons -1 nil))
+        ((or (not (c/f64-nonneg-p lr)) (not (c/f64-nonneg-p eps)) (not (c/f64-finite-p wd)))
+         (cons -2 nil))
+        ((or (and (not (= dt (c/dt-bf16))) (not (= dt (c/dt-f32))))
+             (not (opnd-ok s-tw dt 0))
+             (not (opnd-ok s-ac (c/dt-f32) 0))
+             (not (opnd-ok s-ro (c/dt-i64) 0))
+             (not (opnd-ok s-ix (c/dt-i32) 0))
+             (not (opnd-ok s-of (c/dt-i32) 0))
+             (not (opnd-ok s-do dt 0))
+             (and (not (= h-psw 0)) (not (opnd-ok s-psw (c/dt-f32) ix-n)))
+             (and (not (= h-dr 0)) (not (opnd-ok s-dr (c/dt-i32) 0)))
+             (and (not (= h-dc 0)) (not (opnd-ok s-dc (c/dt-i32) 1))))
+         (cons -3 nil))
+        (t
+         (let* ((lg (c/warp-lg dt dim))
+                (rows (/ tw-n dim))
+                (tw-addr (c/etbeslot-addr s-tw))
+                (do-addr (c/etbeslot-addr s-do)))
+           (cond
+             ((or (< lg 0) (not (= (mod tw-addr 16) 0)) (not (= (mod do-addr 16) 0)))
+              (cons -4 nil))
+             ((or (< tw-n 0) (< ix-n 0) (> ix-n (c/rt-etbe-i32-max))
+                  (>= rows (c/rt-etbe-i32-max)) (< ac-n rows)
+                  (< (c/etbeslot-numel s-ro) tcnt)
+                  (<= (c/etbeslot-numel s-of) (* bsz tcnt))
+                  (< (c/etbeslot-numel s-do) (* (* bsz out-f) dim))
+                  (and (not (= h-dr 0)) (< (c/etbeslot-numel s-dr) ix-n)))
+              (cons -5 nil))
+             ((= ix-n 0)
+              (let ((fills (if (not (= h-dc 0))
+                             (list (make-fill-step (c/etbeslot-addr s-dc) 0 1))
+                             nil)))
+                (cons 'ok (map 'fills fills 'steps nil 'scratch-need 0 'needs-scratch-fix nil))))
+             (t
+              (let* ((nnz ix-n)
+                     (ntiles (/ (+ nnz 2047) 2048))
+                     (k-sz (c/up256 (* nnz 4)))
+                     (v-sz (c/up256 (* nnz 8)))
+                     (off-k0 (cons 'scratch-off 0))
+                     (off-k1 (cons 'scratch-off k-sz))
+                     (off-v0 (cons 'scratch-off (* k-sz 2)))
+                     (off-v1 (cons 'scratch-off (+ (* k-sz 2) v-sz)))
+                     (off-rs-n (+ (* k-sz 2) (* v-sz 2)))
+                     (off-rs (cons 'scratch-off off-rs-n))
+                     (off-h (cons 'scratch-off (+ off-rs-n k-sz)))
+                     (off-cn-n (+ (+ off-rs-n k-sz) (* ntiles 1024)))
+                     (cnt-p (if (not (= h-dc 0))
+                              (c/etbeslot-addr s-dc)
+                              (cons 'scratch-off off-cn-n)))
+                     (dr-p (if (not (= h-dr 0)) (c/etbeslot-addr s-dr) 0))
+                     (psw-p (if (not (= h-psw 0)) (c/etbeslot-addr s-psw) 0))
+                     (n-bags (* bsz tcnt))
+                     (bits (- 64 (c/clz64 rows)))
+                     (passes (if (= bits 0) 1 (/ (+ bits 7) 8)))
+                     (runs (if (< nnz rows) nnz rows))
+                     (gpb (/ 128 (pow2-int lg)))
+                     (ctas0 (/ (+ runs (- gpb 1)) gpb))
+                     (ctas (cond ((> ctas0 8192) 8192) ((= ctas0 0) 1) (t ctas0)))
+                     (fills (list
+                              (make-fill-step off-k0 4294967295 nnz)
+                              (make-fill-step off-v0 0 (* nnz 2))
+                              (make-fill-step cnt-p 0 1)))
+                     (emit-step (make-launch-step 4 256 (/ (+ n-bags 7) 8) 1 1
+                                  (list (c/etbeslot-addr s-ro)
+                                        (c/etbeslot-addr s-ix)
+                                        (c/etbeslot-addr s-of)
+                                        psw-p off-k0 off-v0
+                                        bsz tcnt out-f out-f-off mode-mean rows nnz)))
+                     (rs-res (build-radix-passes 0 passes off-k0 off-v0 off-k1 off-v1 off-h
+                                                 ntiles nnz nil))
+                     (rs-steps (car rs-res))
+                     (final-k (car (cdr rs-res)))
+                     (final-v (cdr (cdr rs-res)))
+                     (runs-step (make-launch-step 8 256 (/ (+ nnz 255) 256) 1 1
+                                  (list final-k off-rs dr-p cnt-p nnz rows)))
+                     (upd-fn (if (= dt (c/dt-bf16)) 9 10))
+                     (upd-step (make-launch-step upd-fn 128 ctas 1 1
+                                 (list tw-addr (c/etbeslot-addr s-ac) final-k final-v
+                                       off-rs cnt-p do-addr nnz dim opt-mode lr eps wd lg))))
+                (cons 'ok
+                  (map 'fills fills
+                       'steps (append (cons emit-step rs-steps) (list runs-step upd-step))
+                       'scratch-need (+ off-cn-n 256)
+                       'passes passes
+                       'needs-scratch-fix t)))))))))
+
+    ;; ETBE_SHARD_PACK_VAR and ETBE_SHARD_UNPACK_VAR:
+    ;; -1 dims, -2 alignment, -3 full tensor, -4 shard map, -5 grid.
+  )
+
+  (def plan-shard ((is-pack bool) (s0 any) (s1 any) (b-loc int) (d int)
+                   (f-tot int) (f-off int) (w int)
+                   (counts list) (offsets list) (peer-offs list) (scale f64)) -> any
+    (let* ((is-bf (= (c/etbeslot-dtype s0) (c/dt-bf16)))
+           (n0 (c/etbeslot-numel s0))
+           (n1 (c/etbeslot-numel s1))
+           (full-n (if is-pack n0 n1))
+           (peer-n (if is-pack n1 n0))
+           (vec-bf (and is-bf (= (mod d 8) 0))))
+      (cond
+        ((or (<= b-loc 0) (> b-loc 65535) (<= d 0) (<= f-tot 0) (< f-off 0)
+             (< w 1) (> w (c/rt-etbe-max-world)) (< full-n 0) (< peer-n 0))
+         (cons -1 nil))
+        ((and vec-bf (or (not (= (mod (c/etbeslot-addr s0) 16) 0))
+                         (not (= (mod (c/etbeslot-addr s1) 16) 0))))
+         (cons -2 nil))
+        ((or (not (c/mul3-ok b-loc f-tot d)) (< full-n (* (* b-loc f-tot) d)))
+         (cons -3 nil))
+        (t
+         (let ((chk (check-shard-map 0 w b-loc d f-tot f-off peer-n vec-bf
+                                     counts offsets peer-offs 0)))
+           (cond
+             ((< chk 0) (cons -4 nil))
+             ((= chk 0) (cons 'ok (map 'fills nil 'steps nil 'scratch-need 0)))
+             (t
+              (let* ((elems (if vec-bf (/ (* chk d) 8) (* chk d)))
+                     (gx (/ (+ elems 255) 256)))
+                (if (> gx (c/rt-etbe-i32-max))
+                  (cons -5 nil)
+                  (let* ((fn-idx (cond
+                                   ((and is-pack is-bf) 13)
+                                   (is-pack 14)
+                                   (is-bf 11)
+                                   (t 12)))
+                         (vm (map 'counts counts 'offsets offsets 'peer-offsets peer-offs))
+                         (base-p (list (c/etbeslot-addr s0) (c/etbeslot-addr s1)
+                                       vm b-loc d f-tot f-off))
+                         (params (if is-pack (append base-p (list scale)) base-p))
+                         (step (make-launch-step fn-idx 256 gx b-loc w params)))
+                    (cons 'ok (map 'fills nil 'steps (list step) 'scratch-need 0))))))))))))
+
+  (def- check-shard-map ((p int) (w int) (b-loc int) (d int) (f-tot int) (f-off int)
+                         (peer-n int) (vec-bf bool)
+                         (counts list) (offsets list) (peer-offs list)
+                         (max-tp int)) -> int
+    (if (>= p w)
+      max-tp
+      (let* ((tc (nth (c/host-index p) counts))
+             (fo (nth (c/host-index p) offsets))
+             (po (nth (c/host-index p) peer-offs))
+             (end (+ (+ f-off fo) tc)))
+        (if (or (> end f-tot)
+                (not (c/mul3-ok b-loc tc d))
+                (> (+ po (* (* b-loc tc) d)) (c/rt-etbe-u64-max))
+                (> (+ po (* (* b-loc tc) d)) peer-n)
+                (and vec-bf (not (= (mod po 8) 0))))
+          -1
+          (check-shard-map (+ p 1) w b-loc d f-tot f-off peer-n vec-bf
+                           counts offsets peer-offs
+                           (if (> tc max-tp) tc max-tp))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Distributed planners: ETBE_ALLTOALLV and ETBE_TABLE_MIGRATE_P2P
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns (ok . (self-map . ops-list)) or (err-code . nil).
+  ;; Error codes: -1000 bad slots, -(p+1) slice OOB, -100 self mismatch, -101 bad args, -102 byte offset overflow.
+  (def plan-alltoallv ((w int) (r int) (ok-flag bool) (s-in any) (s-out any)
+                       (scnts list) (soffs list) (rcnts list) (roffs list)) -> any
+    (cond
+      ((or (< w 1) (> w (c/rt-etbe-max-world)) (< r 0) (>= r w)
+           (null s-in) (null s-out) (not ok-flag))
+       (cons -1000 nil))
+      (t
+       (let* ((dt (c/etbeslot-dtype s-in))
+              (esz (c/dtype-size dt))
+              (meta-in (c/etbe-slot-meta s-in))
+              (meta-out (c/etbe-slot-meta s-out)))
+         (cond
+           ((or (= esz 0) (not (= meta-in meta-out)) (not (= (mod meta-in 256) 3)))
+            (cons -1000 nil))
+           ((or (< (c/etbeslot-numel s-in) 0) (< (c/etbeslot-numel s-out) 0))
+            (cons -101 nil))
+           (t
+            (let ((chk (a2a-check-slices 0 w r esz (c/etbeslot-numel s-in) (c/etbeslot-numel s-out)
+                                         scnts soffs rcnts roffs nil nil)))
+              (if (numberp chk)
+                (cons chk nil)
+                (let* ((big (car chk))
+                       (work (cdr chk))
+                       (r-sc (nth (c/host-index r) scnts))
+                       (r-rc (nth (c/host-index r) rcnts))
+                       (r-so (nth (c/host-index r) soffs))
+                       (r-ro (nth (c/host-index r) roffs)))
+                  (cond
+                    ((not (= r-sc r-rc)) (cons -100 nil))
+                    ((or big (> (* r-sc esz) (c/rt-etbe-u64-max))) (cons -102 nil))
+                    (t
+                     (let* ((self-bytes (* r-sc esz))
+                            (self-dst (+ (c/etbeslot-addr s-out) (* r-ro esz)))
+                            (self-src (+ (c/etbeslot-addr s-in) (* r-so esz))))
+                       (if (or (and (> self-bytes 0) (not (c/range-p self-dst self-bytes)))
+                               (and (> self-bytes 0) (not (c/range-p self-src self-bytes))))
+                         (cons -102 nil)
+                         (let ((ops (a2a-build-ring 1 w r dt esz
+                                                    (c/etbeslot-addr s-in) (c/etbeslot-addr s-out)
+                                                    scnts soffs rcnts roffs nil)))
+                           (cons 'ok
+                             (cons (map 'has-work work 'dst self-dst 'src self-src 'bytes self-bytes)
+                                   ops)))))))))))))))
+
+  )
+
+  (def- a2a-check-slices ((p int) (w int) (r int) (esz int) (in-n int) (out-n int)
+                          (scnts list) (soffs list) (rcnts list) (roffs list)
+                          (big bool) (work bool)) -> any
+    (if (>= p w)
+      (cons big work)
+      (let* ((sc (nth (c/host-index p) scnts)) (so (nth (c/host-index p) soffs))
+             (rc (nth (c/host-index p) rcnts)) (ro (nth (c/host-index p) roffs))
+             (se (+ so sc)) (re (+ ro rc)))
+        (if (or (> se (c/rt-etbe-u64-max)) (> se in-n)
+                (> re (c/rt-etbe-u64-max)) (> re out-n))
+          (- -1 p)
+          (let ((nbig (or big
+                          (and (or (= p r) (not (= sc 0))) (> (* so esz) (c/rt-etbe-u64-max)))
+                          (and (or (= p r) (not (= rc 0))) (> (* ro esz) (c/rt-etbe-u64-max)))))
+                (nwork (or work (not (= sc 0)) (not (= rc 0)))))
+            (a2a-check-slices (+ p 1) w r esz in-n out-n scnts soffs rcnts roffs nbig nwork))))))
+
+  (def- a2a-build-ring ((k int) (w int) (r int) (dt int) (esz int)
+                        (in-p int) (out-p int)
+                        (scnts list) (soffs list) (rcnts list) (roffs list)
+                        (acc list)) -> list
+    (if (>= k w)
+      (reverse acc)
+      (let* ((to (mod (+ r k) w))
+             (fr (mod (+ (- r k) w) w))
+             (sc (nth (c/host-index to) scnts))
+             (rc (nth (c/host-index fr) rcnts))
+             (a1 (if (not (= sc 0))
+                   (cons (make-mig-op to t (+ in-p (* (nth (c/host-index to) soffs) esz)) sc dt) acc)
+                   acc))
+             (a2 (if (not (= rc 0))
+                   (cons (make-mig-op fr nil (+ out-p (* (nth (c/host-index fr) roffs) esz)) rc dt) a1)
+                   a1)))
+        (a2a-build-ring (+ k 1) w r dt esz in-p out-p scnts soffs rcnts roffs a2))))
+
+  ;; Validates and filters ETBE_TABLE_MIGRATE_P2P ops (1..64).
+  ;; Each input item is a map: (sr dr eoff ecnt parse-err slot).
+  ;; Returns (ok . (tot-bytes . ops-out)) or (err-code . nil).
+  ;; Error codes: -(i+1) parse/rank error, -(1000+i+1) bad buffer/slice.
+  (def plan-migrate ((world int) (rank int) (ops-in list)) -> any
+    (let ((n-ops (length ops-in)))
+      (if (or (< n-ops 1) (> n-ops 64) (< world 1) (< rank 0) (>= rank world))
+        (cons -1 nil)
+        (migrate-loop 0 world rank ops-in 0 nil))))
+
+  (def- migrate-loop ((i int) (world int) (rank int) (ops list)
+                      (tot-b int) (acc list)) -> any
+    (if (null ops)
+      (cons 'ok (cons tot-b (reverse acc)))
+      (let* ((op (car ops))
+             (pe (get op 'parse-err))
+             (sr (get op 'sr))
+             (dr (get op 'dr))
+             (eoff (get op 'eoff))
+             (ecnt (get op 'ecnt))
+             (sl (get op 'slot)))
+        (cond
+          ((or (not (null pe)) (< sr 0) (>= sr world) (< dr 0) (>= dr world) (= sr dr))
+           (cons (- 0 (+ i 1)) nil))
+          ((or (= rank sr) (= rank dr))
+           (let* ((dt (if (null sl) -1 (c/etbeslot-dtype sl)))
+                  (esz (c/dtype-size dt))
+                  (num (if (null sl) -1 (c/etbeslot-numel sl)))
+                  (end (+ eoff ecnt)))
+             (cond
+               ((or (null sl) (not (c/etbeslot-cuda sl)) (not (c/nccl-dtype-ok dt))
+                    (= esz 0) (< num 0) (> end (c/rt-etbe-u64-max)) (> end num))
+                (cons (- -1000 (+ i 1)) nil))
+               ((= ecnt 0)
+                (migrate-loop (+ i 1) world rank (cdr ops) tot-b acc))
+               (t
+                (let* ((ptr (+ (c/etbeslot-addr sl) (* eoff esz)))
+                       (nb (* ecnt esz)))
+                  (if (not (c/range-p ptr nb))
+                    (cons (- -1000 (+ i 1)) nil)
+                    (migrate-loop (+ i 1) world rank (cdr ops) (+ tot-b nb)
+                                  (cons (make-mig-op (if (= rank sr) dr sr)
+                                                     (= rank sr) ptr ecnt dt)
+                                        acc))))))))
+          (t (migrate-loop (+ i 1) world rank (cdr ops) tot-b acc)))))))

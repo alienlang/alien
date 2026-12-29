@@ -1,0 +1,1027 @@
+;;; ext/ml/rt_aln/cuda/cuda_elastic_tbe_common.aln -- Pure-Alien driver boundary,
+;;; data types, wire parsers, path confinement, and poison/capture guards for
+;;; 8-GPU elastic fault-tolerant giant-TBE RecSys training.
+;;;
+;;; Replaces the boundary layer of ext/ml/rt_cuda_elastic_tbe.h without any
+;;; stored closures, without 61-bit handle truncation, and with direct access
+;;; to emit_elastic_tbe for all 25 kernel definitions and PTX generation.
+;;;
+;;; Every handle, device pointer, and byte size uses exact arbitrary-precision
+;;; int. Handle 0 and pointer 0 are refused before any driver call; spans must
+;;; satisfy 0 < addr and addr + nbytes <= 2^64 (allowing addresses >= 2^62 and
+;;; >= 2^63). POSIX fds use fd < 0 as absent.
+
+(module cuda_elastic_tbe_common
+  (import emit_elastic_tbe :as etbe)
+  (import ptx_emit_cabi :as cg)
+  (import str :as s)
+
+  (export
+    ;; Runtime limits and dtype constants
+    rt-etbe-max-world rt-etbe-max-dense rt-etbe-nfn
+    rt-etbe-u64-max rt-etbe-u64-mod rt-etbe-i64-max
+    rt-etbe-i32-max
+    rt-etbe-delta-magic rt-etbe-delta-version
+    rt-etbe-delta-limit rt-etbe-default-pin
+    dt-f32 dt-i32 dt-i64 dt-bf16
+
+    ;; Data structs and constructors (zero stored closures)
+    EtbeSlot make-etbeslot etbeslot-handle etbeslot-addr etbeslot-dtype
+    etbeslot-numel etbeslot-nbytes etbeslot-cuda
+    EtbeDense make-etbedense etbedense-flags etbedense-ptr etbedense-nbytes
+    EtbeDistGroup make-etbedistgroup etbedistgroup-id etbedistgroup-world
+    etbedistgroup-rank etbedistgroup-is-nccl etbedistgroup-comm
+    EtbeDeltaSlot make-etbedeltaslot etbedeltaslot-pref etbedeltaslot-hdr
+    etbedeltaslot-dense-sizes etbedeltaslot-max-dirty etbedeltaslot-pinned-cap
+    etbedeltaslot-pinned-buf etbedeltaslot-pinned-is-cu
+    etbedeltaslot-ev-d2h etbedeltaslot-ev-pending
+    EtbeSession make-etbesession etbesession-m
+    EtbeResult make-etberesult etberesult-session etberesult-driver
+    etberesult-value etberesult-err etberesult-payload
+
+    ;; Effect-polymorphic driver trait
+    ElasticTbeDriver etbe-call!
+
+    ;; Session helpers and result accessors
+    etbe-session-new sg sp etbe-result rs rd rv re rp
+    etbe-ok etbe-fail etbe-err-p etbe-err-code etbe-err-msg
+    etbe-cu-live-p etbe-empty-delta-slot etbe-register-slot etbe-register-slots
+    etbe-register-pg etbe-lookup-slot etbe-lookup-slots etbe-slot-meta
+
+    ;; Safety, arithmetic, poison, and capture primitives
+    fatal-cuda-p poison-session handle-p fd-valid-p range-p host-index
+    up16 up256 mul3-ok dtype-size nccl-dtype-ok warp-lg
+    f64-finite-p f64-pos-p f64-nonneg-p clz64
+
+    ;; Kernels and PTX (directly from emit_elastic_tbe)
+    etbe-kernel-names etbe-kernel-tags etbe-kernel-tag etbe-module-ptx-result
+
+    ;; Strict wire parsers and verb classifier
+    verb-id parse-u64 parse-i32 parse-f64 parse-csv parse-wire-args
+
+    ;; Path confinement matching rt_path_guard.h
+    rt-pg-msg-policy rt-pg-msg-deny rt-pg-msg-walk rt-pg-msg-replace
+    validate-path-lexical
+
+    ;; Single guarded driver boundary and cleanup/rollback helpers
+    etbe-boundary! etbe-cleanup-call! etbe-preserve-err etbe-capture-guard!
+    etbe-writer-call!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Narrow only bounded host buffer/list indices, never device addresses or handles.
+  (def host-index ((v int)) -> i64
+    (if (and (fixnump v) (>= v 0)) v (error "ETBE host index out of range")))
+
+  (def rt-etbe-max-world () -> int 16)
+  (def rt-etbe-max-dense () -> int 128)
+  (def rt-etbe-nfn () -> int 25)
+
+  (def rt-etbe-u64-max () -> int 18446744073709551615)
+  (def rt-etbe-u64-mod () -> int 18446744073709551616)
+  (def rt-etbe-i64-max () -> int 9223372036854775807)
+  (def rt-etbe-i32-max () -> int 2147483647)
+
+  ;; "ETBD0001" little-endian u64 = 0x3130303044425445
+  (def rt-etbe-delta-magic () -> int 3544385890602341445)
+  (def rt-etbe-delta-version () -> int 1)
+  (def rt-etbe-delta-limit () -> int 2147483648)
+  (def rt-etbe-default-pin () -> int 4194304)
+
+  (def dt-f32 () -> int 0)
+  (def dt-i32 () -> int 2)
+  (def dt-i64 () -> int 4)
+  (def dt-bf16 () -> int 8)
+
+  (def rt-pg-msg-policy () -> str
+    "path must be relative to the session dir or under an allowed root (session dir, /tmp, $TMPDIR, $ALIEN_ML_PATH_ROOTS), without '..'")
+  (def rt-pg-msg-walk () -> str
+    "path is not reachable under its root (missing, inaccessible, or crosses a symlink)")
+  (def rt-pg-msg-deny () -> str
+    "refusing a daemon-owned location (another session, the kernel cache) or a reserved/dot-file name")
+  (def rt-pg-msg-replace () -> str
+    "refusing to replace an existing non-regular, symlinked or foreign-owned file")
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure data structs (zero stored closures)
+  ;; ---------------------------------------------------------------------------
+
+  (struct EtbeSlot
+    (handle int)
+    (addr int)
+    (dtype int)
+    (numel int)
+    (nbytes int)
+    (cuda bool))
+
+  ;; flags: bit 0 present, bit 1 is_cuda, bit 2 parse_err
+  (struct EtbeDense
+    (flags int)
+    (ptr int)
+    (nbytes int))
+
+  (struct EtbeDistGroup
+    (id int)
+    (world int)
+    (rank int)
+    (is-nccl bool)
+    (comm int))
+
+  (struct EtbeDeltaSlot
+    (pref any)
+    (hdr any)
+    (dense-sizes list)
+    (max-dirty int)
+    (pinned-cap int)
+    (pinned-buf any)
+    (pinned-is-cu bool)
+    (ev-d2h int)
+    (ev-pending bool))
+
+  ;; All session state lives in plain maps and scalars.
+  (struct EtbeSession (m map))
+
+  (struct (EtbeResult d)
+    (session EtbeSession)
+    (driver d)
+    (value any)
+    (err any)
+    (payload str))
+
+  ;; Single effect-polymorphic driver trait covering CUDA, NCCL P2P, host path/IO, and clock.
+  ;; context-check is read-only: the embedding binds the session context before entry,
+  ;; and the driver verifies it without changing the current context on refused calls.
+  ;; etbe-call! returns (next-driver . (status . value)) where status is CUresult / ncclResult / 0 on OK.
+  ;; event-sync must return (rc . staged-map) with raw-dirty-cnt/rows-b/acc-b/w-b/dense-b.
+  ;; A plain cuEventSynchronize wrapper that returns only a status will fail WAIT.
+  ;; nccl-wait must return (rc . kind) with kind=(map 'cuda-fail t) for CUDA faults
+  ;; (poisons) or (map 'timeout t) for peer timeouts (ERR_DIST_TIMEOUT).
+  ;; path-resolve returns an opaque, non-nil path reference on success. The
+  ;; runtime stores it and passes it back without inspecting its shape, so
+  ;; only the driver that created it knows how to unwrap it.
+  (trait (ElasticTbeDriver d !e)
+    (etbe-call! ((driver d) (op sym) (args list)) -> (pair d any) !e))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Session, slot, and result helpers
+  ;; ---------------------------------------------------------------------------
+
+  (def etbe-empty-delta-slot () -> EtbeDeltaSlot
+    (make-etbedeltaslot nil nil nil 0 0 nil nil 0 nil))
+
+  ;; Creates a fresh ETBE session. owner-id must be > 0 to pass ownership validation.
+  ;; runtime-uid comes from the driver/runtime (OS getuid) for path daemon checks.
+  (def etbe-session-new ((owner-id int) (ctx int) (stream int) (session-dir str)
+                         (is-cuda bool) (cu-loaded bool) (is-mock bool)
+                         (nccl-loaded bool) (p2p-ok bool) (has-dckpt-syms bool)
+                         (extra-roots list) (tmpdir str) (runtime-uid int)) -> EtbeSession
+    (make-etbesession
+      (map
+        'owner-id owner-id
+        'request-owner-id owner-id
+        'ctx ctx
+        'mod-ctx 0
+        'stream stream
+        'is-cuda is-cuda
+        'cu-loaded cu-loaded
+        'is-mock is-mock
+        'nccl-loaded nccl-loaded
+        'p2p-ok p2p-ok
+        'has-dckpt-syms has-dckpt-syms
+        'loaded nil
+        'mod 0
+        'fns (map)
+        'scratch-ptr 0
+        'scratch-cap 0
+        'gather-ptr 0
+        'gather-cap 0
+        'dckpt-init nil
+        'has-host-alloc-syms nil
+        'copy-stream 0
+        'ev-compute 0
+        'dslot0 (etbe-empty-delta-slot)
+        'dslot1 (etbe-empty-delta-slot)
+        'next-slot 0
+        'q-slots (list 0 0)
+        'q-head 0
+        'q-count 0
+        'slot-busy0 nil
+        'slot-busy1 nil
+        'last-err ""
+        'total-snaps 0
+        'last-snap-ms 0.0
+        'last-disk-ms 0.0
+        'poison 0
+        'is-capturing nil
+        'capture-stuck nil
+        'async-dirty nil
+        'busy-streams (map)
+        'owning-streams (map stream t)
+        'lane-streams (map)
+        'events (map)
+        'cuda-launches 0
+        'comm-seq 0
+        'lane-seqs (map)
+        'pins (map)
+        'slots (map)
+        'pgs (map)
+        'session-dir session-dir
+        'tmpdir tmpdir
+        'extra-roots extra-roots
+        'allow-unsafe-paths nil
+        'uid runtime-uid
+        'tmp-seq 0
+        'deferred-handles nil)))
+
+  (def sg ((s EtbeSession) (k sym)) -> any (get (etbesession-m s) k))
+  (def sp ((s EtbeSession) (k sym) (v any)) -> EtbeSession (make-etbesession (put (etbesession-m s) k v)))
+
+  (def (etbe-result d) ((s EtbeSession) (driver d) (v any) (e any) (payload str)) -> (EtbeResult d)
+    (make-etberesult s driver v e payload))
+
+  (def (rs d) ((r (EtbeResult d))) -> EtbeSession (etberesult-session r))
+  (def (rd d) ((r (EtbeResult d))) -> d (etberesult-driver r))
+  (def (rv d) ((r (EtbeResult d))) -> any (etberesult-value r))
+  (def (re d) ((r (EtbeResult d))) -> any (etberesult-err r))
+  (def (rp d) ((r (EtbeResult d))) -> str (etberesult-payload r))
+
+  (def etbe-ok ((v any)) -> any (cons 'ok v))
+  (def etbe-fail ((code str) (msg str)) -> any (cons 'err (cons code msg)))
+  (def etbe-err-p ((v any)) -> bool (and (pairp v) (eq (car v) 'err)))
+  (def etbe-err-code ((e any)) -> str (if (etbe-err-p e) (car (cdr e)) ""))
+  (def etbe-err-msg ((e any)) -> str (if (etbe-err-p e) (cdr (cdr e)) ""))
+
+  ;; True when session drives a live (non-mock) CUDA context, matching rt_etbe_cu_live.
+  (def etbe-cu-live-p ((s EtbeSession)) -> bool
+    (and (not (null (sg s 'is-cuda)))
+         (not (null (sg s 'cu-loaded)))
+         (null (sg s 'is-mock))
+         (> (sg s 'ctx) 0)))
+
+  ;; Registers a validated tensor slot in the session map.
+  (def etbe-register-slot ((s EtbeSession) (sl EtbeSlot)) -> any
+    (let ((h (etbeslot-handle sl))
+          (es (dtype-size (etbeslot-dtype sl))))
+      (cond
+        ((not (handle-p h)) nil)
+        ((or (= es 0) (< (etbeslot-numel sl) 0) (> (etbeslot-numel sl) (rt-etbe-i64-max))
+             (not (= (etbeslot-nbytes sl) (* (etbeslot-numel sl) es)))) nil)
+        ((and (etbeslot-cuda sl) (> (etbeslot-nbytes sl) 0)
+              (not (range-p (etbeslot-addr sl) (etbeslot-nbytes sl)))) nil)
+        ((and (etbeslot-cuda sl) (= (etbeslot-nbytes sl) 0)
+              (not (handle-p (etbeslot-addr sl)))) nil)
+        (t (sp s 'slots (put (sg s 'slots) h sl))))))
+
+  (def etbe-register-slots ((s any) (xs list)) -> any
+    (if (or (null s) (null xs)) s
+      (etbe-register-slots (etbe-register-slot s (car xs)) (cdr xs))))
+
+  (def etbe-register-pg ((s EtbeSession) (pg EtbeDistGroup)) -> EtbeSession
+    (sp s 'pgs (put (sg s 'pgs) (etbedistgroup-id pg) pg)))
+
+  (def etbe-lookup-slot ((s EtbeSession) (h int)) -> any
+    (if (not (handle-p h)) nil (get (sg s 'slots) h)))
+
+  (def etbe-lookup-slots ((s EtbeSession) (hs list)) -> list
+    (if (null hs) nil
+      (cons (etbe-lookup-slot s (car hs)) (etbe-lookup-slots s (cdr hs)))))
+
+  ;; Packs slot descriptor meta bits: bit 0 present, bit 1 CUDA, dtype << 8.
+  (def etbe-slot-meta ((sl any)) -> int
+    (if (null sl) 0
+      (+ (if (etbeslot-cuda sl) 3 1) (* (etbeslot-dtype sl) 256))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Safety, fatal CUDA codes, poison, and exact 64-bit arithmetic
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sticky fatal CUDA codes (explicitly excluding 704 and 713).
+  (def fatal-cuda-p ((rc int)) -> bool
+    (not (null (member rc '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911)))))
+
+  ;; Poisons session and records first fatal code. Zero subsequent driver calls will be issued.
+  (def poison-session ((s EtbeSession) (rc int)) -> EtbeSession
+    (if (not (= (sg s 'poison) 0)) s
+      (sp s 'poison (if (= rc 0) 911 rc))))
+
+  ;; Refuses 0 and anything >= 2^64.
+  (def handle-p ((h int)) -> bool
+    (and (> h 0) (< h (rt-etbe-u64-mod))))
+
+  ;; POSIX file descriptors treat fd < 0 as absent (0 is a valid fd!).
+  (def fd-valid-p ((fd int)) -> bool (>= fd 0))
+
+  ;; Enforces 0 < addr and addr + nbytes <= 2^64 (accepts addresses >= 2^62 and >= 2^63).
+  (def range-p ((addr int) (nb int)) -> bool
+    (and (handle-p addr) (>= nb 0) (<= (+ addr nb) (rt-etbe-u64-mod))))
+
+  ;; pow2-int is used by the exact hex-float rounding below.
+  (def- pow2-int ((k int)) -> int
+    (cond
+      ((and (>= k 0) (<= k 60)) (int (fxshl 1 (host-index k))))
+      ((<= k 0) 1)
+      (t (* 2 (pow2-int (- k 1))))))
+
+  ;; Count leading zeros of unsigned 64-bit integer x.
+  (def clz64 ((x int)) -> int
+    (let ((u (mod x (rt-etbe-u64-mod))))
+      (if (= u 0) 64 (clz64-loop u 0))))
+  (def- clz64-loop ((u int) (n int)) -> int
+    (if (= u 0) (- 64 n) (clz64-loop (/ u 2) (+ n 1))))
+
+  ;; Rounds x up to 16-byte boundary; returns -1 on u64 overflow.
+  (def up16 ((x int)) -> int
+    (if (or (< x 0) (> x (- (rt-etbe-u64-mod) 16))) -1
+      (* (/ (+ x 15) 16) 16)))
+
+  ;; Rounds x up to 256-byte boundary; returns -1 on u64 overflow.
+  (def up256 ((x int)) -> int
+    (if (or (< x 0) (> x (- (rt-etbe-u64-mod) 256))) -1
+      (* (/ (+ x 255) 256) 256)))
+
+  ;; True iff unsigned a * b * c fits in 64 bits.
+  (def mul3-ok ((a int) (b int) (c int)) -> bool
+    (and (>= a 0) (>= b 0) (>= c 0)
+         (<= (* a b) (rt-etbe-u64-max))
+         (<= (* (* a b) c) (rt-etbe-u64-max))))
+
+  ;; Element byte size matching RtDtype (F32=0, F64=1, I32=2, I64=4, BF16=8, etc.).
+  (def dtype-size ((dt int)) -> int
+    (cond
+      ((or (= dt 0) (= dt 2) (= dt 3)) 4)
+      ((or (= dt 1) (= dt 4) (= dt 5)) 8)
+      ((or (= dt 7) (= dt 8)) 2)
+      ((or (= dt 6) (= dt 9)) 1)
+      (t 0)))
+
+  ;; True when dtype maps to an NCCL datatype (F32, F64, I32, I64, F16, BF16, U8, I8, U32, U64).
+  ;; BOOL=6 is refused for peer transfers, matching the C runtime.
+  (def nccl-dtype-ok ((dt int)) -> bool
+    (not (null (member dt '(0 1 2 3 4 5 7 8 9)))))
+
+  ;; Returns log2 sub-warp group size for BF16 (D in 32,64,128,256) or F32 (D in 16,32,64,128), else -1.
+  (def warp-lg ((dt int) (d int)) -> int
+    (cond
+      ((= dt 8) (cond ((= d 32) 2) ((= d 64) 3) ((= d 128) 4) ((= d 256) 5) (t -1)))
+      ((= dt 0) (cond ((= d 16) 2) ((= d 32) 3) ((= d 64) 4) ((= d 128) 5) (t -1)))
+      (t -1)))
+
+  (def f64-finite-p ((x f64)) -> bool
+    (let ((d (f64- x x))) (f64= d d)))
+
+  (def f64-pos-p ((x f64)) -> bool
+    (and (f64-finite-p x) (f64> x 0.0)))
+
+  (def f64-nonneg-p ((x f64)) -> bool
+    (and (f64-finite-p x) (not (f64< x 0.0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel names and PTX pulled directly from emit_elastic_tbe (all 25 kernels)
+  ;; ---------------------------------------------------------------------------
+
+  (def- extract-kernel-names ((ks list)) -> list
+    (if (null ks) nil
+      (cons (cg/cabikernel-name (car ks)) (extract-kernel-names (cdr ks)))))
+
+  (def etbe-kernel-names () -> list
+    (extract-kernel-names (etbe/elastic-tbe-kernels)))
+
+  ;; Kernel error tags matching k_etbe_tags in rt_cuda_elastic_tbe.h (indices 0..24).
+  (def etbe-kernel-tags () -> list
+    (list "INIT_TABLES" "INIT_TABLES" "FWD" "FWD"
+          "emit_pairs" "rs_hist" "rs_scan" "rs_scatter" "find_runs"
+          "bwd_update" "bwd_update"
+          "UNPACK_VAR" "UNPACK_VAR" "PACK_VAR" "PACK_VAR"
+          "SCALE_INPLACE" "SCALE_INPLACE"
+          "LN_RES_FWD" "LN_RES_FWD" "LN_RES_BWD" "LN_RES_BWD"
+          "gather_dirty" "gather_dirty" "scatter_dirty" "scatter_dirty"))
+
+  (def etbe-kernel-tag ((idx int)) -> str
+    (if (or (< idx 0) (>= idx (rt-etbe-nfn))) "UNKNOWN" (nth (host-index idx) (etbe-kernel-tags))))
+
+  ;; Compiles and verifies all 25 kernels via emit_elastic_tbe directly.
+  (def etbe-module-ptx-result () -> (pair sym any)
+    (etbe/emit-elastic-tbe-ptx-result))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Verb classifier and strict wire parsers
+  ;; ---------------------------------------------------------------------------
+
+  (def verb-id ((v any)) -> int
+    (cond
+      ((not (stringp v)) 0)
+      ((equal v "ETBE_PREPARE") 1)
+      ((equal v "ETBE_INIT_TABLES") 2)
+      ((equal v "ETBE_FWD") 3)
+      ((equal v "ETBE_BWD_UPDATE") 4)
+      ((equal v "ETBE_ALLTOALLV") 5)
+      ((equal v "ETBE_SCALE_INPLACE") 6)
+      ((equal v "ETBE_LN_RES_FWD") 7)
+      ((equal v "ETBE_LN_RES_BWD") 8)
+      ((equal v "ETBE_DELTA_CKPT_INIT") 9)
+      ((equal v "ETBE_DELTA_CKPT_SNAP") 10)
+      ((equal v "ETBE_DELTA_CKPT_WAIT") 11)
+      ((equal v "ETBE_DELTA_CKPT_APPLY") 12)
+      ((equal v "ETBE_TABLE_MIGRATE_P2P") 13)
+      ((equal v "ETBE_SHARD_PACK_VAR") 14)
+      ((equal v "ETBE_SHARD_UNPACK_VAR") 15)
+      (t 0)))
+
+  (def- parse-digits-limit ((tok str) (i i64) (n i64) (v int) (limit int)) -> any
+    (if (= i n) v
+      (let ((d (int (- (byte tok i) 48))))
+        (if (or (< d 0) (> d 9)) nil
+          (let ((nv (+ (* v 10) d)))
+            (if (> nv limit) nil (parse-digits-limit tok (+ i 1) n nv limit)))))))
+
+  ;; Strict unsigned 64-bit decimal parser (no sign, no whitespace, no trailing bytes).
+  (def parse-u64 ((tok any)) -> any
+    (if (or (not (stringp tok)) (= (len tok) 0)) nil
+      (parse-digits-limit tok 0 (len tok) 0 (rt-etbe-u64-max))))
+
+  ;; Strict signed 32-bit decimal parser (optional leading '-', no '+', no whitespace).
+  (def parse-i32 ((tok any)) -> any
+    (cond
+      ((or (not (stringp tok)) (= (len tok) 0)) nil)
+      ((= (byte tok 0) 45)
+       (if (= (len tok) 1) nil
+         (let ((v (parse-digits-limit tok 1 (len tok) 0 2147483648)))
+           (if (null v) nil (- 0 v)))))
+      (t (parse-digits-limit tok 0 (len tok) 0 (rt-etbe-i32-max)))))
+
+  ;; Finite strtod-compatible syntax: decimal or hexadecimal, optional sign and
+  ;; leading ASCII whitespace. Trailing bytes and non-finite values are rejected.
+  (def- scan-digits-idx ((tok str) (i i64) (n i64) (cnt i64)) -> (pair i64 i64)
+    (if (and (< i n) (>= (byte tok i) 48) (<= (byte tok i) 57))
+      (scan-digits-idx tok (+ i 1) n (+ cnt 1))
+      (cons i cnt)))
+
+  (def- valid-f64-str-p ((tok str)) -> bool
+    (let ((n (len tok)))
+      (if (= n 0)
+        nil
+        (let* ((i0 (if (or (= (byte tok 0) 43) (= (byte tok 0) 45)) 1 0))
+               (p1 (scan-digits-idx tok i0 n 0))
+               (i1 (car p1))
+               (c1 (cdr p1))
+               (has-dot (and (< i1 n) (= (byte tok i1) 46)))
+               (p2 (if has-dot (scan-digits-idx tok (+ i1 1) n 0) (cons i1 0)))
+               (i2 (car p2))
+               (c2 (cdr p2)))
+          (cond
+            ((= (+ c1 c2) 0) nil)
+            ((= i2 n) t)
+            (t
+             (let ((eb (byte tok i2)))
+               (if (not (or (= eb 101) (= eb 69))) nil
+                 (let* ((i3 (+ i2 1))
+                        (i4 (if (and (< i3 n) (or (= (byte tok i3) 43) (= (byte tok i3) 45)))
+                              (+ i3 1) i3))
+                        (p3 (scan-digits-idx tok i4 n 0)))
+                   (and (> (cdr p3) 0) (= (car p3) n)))))))))))
+
+  (def- skip-float-space ((tok str) (i i64)) -> i64
+    (if (and (< i (len tok)) (member (byte tok i) '(9 10 11 12 13 32)))
+      (skip-float-space tok (+ i 1)) i))
+
+  (def- hex-digit ((b i64)) -> i64
+    (cond ((and (>= b 48) (<= b 57)) (- b 48))
+          ((and (>= b 65) (<= b 70)) (- b 55))
+          ((and (>= b 97) (<= b 102)) (- b 87)) (t -1)))
+
+  (def- bit-length ((v int) (n int)) -> int
+    (if (= v 0) n (bit-length (/ v 2) (+ n 1))))
+
+  ;; Round an exact hexadecimal significand once, including subnormals and ties-to-even.
+  (def- binary-float ((mant int) (ex int) (neg bool)) -> any
+    (let* ((l (bit-length mant 0)) (top (+ (- l 1) ex))
+           (sign (if neg 9223372036854775808 0)))
+      (cond ((= mant 0) (bits->f64 sign))
+            ((> top 1023) nil)
+            ((< top -1075) (bits->f64 sign))
+            (t
+             (let* ((quant (if (< (- top 52) -1074) -1074 (- top 52)))
+                    (shift (- quant ex))
+                    (divisor (if (> shift 0) (pow2-int shift) 1))
+                    (whole (if (> shift 0) (/ mant divisor) (* mant (pow2-int (- 0 shift)))))
+                    (rem (if (> shift 0) (mod mant divisor) 0))
+                    (round-up (or (> (* rem 2) divisor)
+                                  (and (= (* rem 2) divisor) (= (mod whole 2) 1))))
+                    (rounded (+ whole (if round-up 1 0)))
+                    (carry (>= rounded 9007199254740992))
+                    (r (if carry (/ rounded 2) rounded))
+                    (q (+ quant (if carry 1 0)))
+                    (e (+ q 1075)))
+               (cond ((>= e 2047) nil)
+                     ((< r 4503599627370496) (bits->f64 (+ sign r)))
+                     (t (bits->f64 (+ sign (+ (* e 4503599627370496) (- r 4503599627370496)))))))))))
+
+  (def- hex-float-loop ((tok str) (i i64) (mant int) (nd i64) (frac int) (dot bool) (neg bool)) -> any
+    (if (= i (len tok))
+      (if (= nd 0) nil (binary-float mant (- 0 (* frac 4)) neg))
+      (let* ((b (byte tok i)) (digit (hex-digit b)))
+        (cond
+          ((>= digit 0) (hex-float-loop tok (+ i 1) (+ (* mant 16) digit)
+                          (+ nd 1) (+ frac (if dot 1 0)) dot neg))
+          ((and (= b 46) (not dot)) (hex-float-loop tok (+ i 1) mant nd frac t neg))
+          ((and (> nd 0) (or (= b 112) (= b 80)))
+           (let* ((start (+ i 1))
+                  (negative (and (< start (len tok)) (= (byte tok start) 45)))
+                  (signed (and (< start (len tok)) (or (= (byte tok start) 45) (= (byte tok start) 43))))
+                  (pos (+ start (if signed 1 0)))
+                  (exp (if (< pos (len tok)) (parse-digits-limit tok pos (len tok) 0 (rt-etbe-u64-max)) nil)))
+             (if (null exp) nil
+               (binary-float mant (- (if negative (- 0 exp) exp) (* frac 4)) neg))))
+          (t nil)))))
+
+  (def parse-f64 ((tok any)) -> any
+    (if (not (stringp tok))
+      nil
+      (let* ((start (skip-float-space tok 0))
+             (clean (sub tok start (len tok)))
+             (signed (and (> (len clean) 0) (member (byte clean 0) '(43 45))))
+             (pos (if signed 1 0))
+             (neg (and signed (= (byte clean 0) 45))))
+        (cond
+          ((and (> (len clean) (+ pos 1)) (= (byte clean pos) 48)
+                (member (byte clean (+ pos 1)) '(88 120)))
+           (hex-float-loop clean (+ pos 2) 0 0 0 nil neg))
+          ((not (valid-f64-str-p clean)) nil)
+          (t (let ((v (f64 clean))) (if (f64-finite-p v) v nil)))))))
+
+  ;; Strict unsigned decimal CSV parser (is-u32=t -> u32, nil -> u64). Returns list of ints or nil.
+  (def parse-csv ((csv any) (expect-n int) (is-u32 bool)) -> any
+    (if (or (not (stringp csv)) (<= (len csv) 0) (>= (len csv) 512)
+            (<= expect-n 0) (> expect-n 256))
+      nil
+      (let ((lim (if is-u32 4294967295 (rt-etbe-u64-max))))
+        (parse-csv-loop csv 0 (len csv) expect-n lim nil))))
+
+  (def- parse-csv-loop ((csv str) (pos i64) (slen i64) (rem int) (lim int) (acc list)) -> any
+    (cond
+      ((and (= pos slen) (= rem 0)) (reverse acc))
+      ((or (>= pos slen) (<= rem 0)) nil)
+      (t
+       (let ((r (parse-csv-seg csv pos slen 0 0 lim)))
+         (if (null r) nil
+           (let ((val (car r)) (next-pos (cdr r)))
+             (cond
+               ((= next-pos slen) (if (= rem 1) (reverse (cons val acc)) nil))
+               ((= (byte csv next-pos) 44)
+                (if (= (+ next-pos 1) slen)
+                    (if (= rem 1) (reverse (cons val acc)) nil)
+                  (parse-csv-loop csv (+ next-pos 1) slen (- rem 1) lim (cons val acc))))
+               (t nil))))))))
+
+  (def- parse-csv-seg ((csv str) (i i64) (slen i64) (cnt i64) (v int) (lim int)) -> any
+    (if (or (>= i slen) (= (byte csv i) 44))
+      (if (= cnt 0) nil (cons v i))
+      (let ((d (int (- (byte csv i) 48))))
+        (if (or (< d 0) (> d 9)) nil
+          (let ((nv (+ (* v 10) d)))
+            (if (> nv lim) nil (parse-csv-seg csv (+ i 1) slen (+ cnt 1) nv lim)))))))
+
+  (def- parse-toks-u64 ((toks list) (start int) (count int)) -> any
+    (if (= count 0) nil
+      (let ((v (parse-u64 (nth (host-index start) toks))))
+        (if (null v) nil
+          (let ((rest (parse-toks-u64 toks (+ start 1) (- count 1))))
+            (if (and (> count 1) (null rest)) nil (cons v rest)))))))
+
+  (def- parse-toks-i32 ((toks list) (start int) (count int)) -> any
+    (if (= count 0) nil
+      (let ((v (parse-i32 (nth (host-index start) toks))))
+        (if (null v) nil
+          (let ((rest (parse-toks-i32 toks (+ start 1) (- count 1))))
+            (if (and (> count 1) (null rest)) nil (cons v rest)))))))
+
+  (def- swap-pair-at ((xs list) (i int) (j int)) -> list
+    (let ((vi (nth (host-index i) xs)) (vj (nth (host-index j) xs)))
+      (set-at-list (set-at-list xs i vj) j vi)))
+
+  (def- set-at-list ((xs list) (idx int) (val any)) -> list
+    (cond
+      ((null xs) nil)
+      ((= idx 0) (cons val (cdr xs)))
+      (t (cons (car xs) (set-at-list (cdr xs) (- idx 1) val)))))
+
+  ;; Unified wire argument parser matching w7_etbe_parse_wire for vid 1..15.
+  ;; Returns (u . iv) where u is a list of ints (operand handles in planner order) and iv is a list of ints,
+  ;; or nil on ERR_PARSE.
+  (def parse-wire-args ((vid int) (toks list)) -> any
+    (let ((ntoks (length toks)))
+      (cond
+        ((= vid 1)
+         (cond ((= ntoks 3) (cons (list 0) nil))
+               ((= ntoks 4)
+                (let ((v (parse-u64 (nth 3 toks))))
+                  (if (null v) nil (cons (list v) nil))))
+               (t nil)))
+        ((= vid 2)
+         (if (not (= ntoks 9)) nil
+           (let ((u0 (parse-toks-u64 toks 3 3))
+                 (iv (parse-toks-i32 toks 6 1))
+                 (seed (parse-u64 (nth 7 toks))))
+             (if (or (null u0) (null iv) (<= (car iv) 0) (null seed)) nil
+               (cons (append u0 (list seed)) iv)))))
+        ((= vid 3)
+         (if (not (= ntoks 15)) nil
+           (let ((u0 (parse-toks-u64 toks 3 6))
+                 (iv (parse-toks-i32 toks 9 6)))
+             (if (or (null u0) (null iv)) nil
+               ;; Swap psw (idx 4) and out (idx 5) into planner order.
+               (cons (swap-pair-at u0 4 5) iv)))))
+        ((= vid 4)
+         (if (not (= ntoks 22)) nil
+           (let ((u0 (parse-toks-u64 toks 3 9))
+                 (iv (parse-toks-i32 toks 12 7)))
+             (if (or (null u0) (null iv)) nil
+               ;; Swap psw (idx 5) and dout (idx 6) into planner order.
+               (cons (swap-pair-at u0 5 6) iv)))))
+        ((= vid 5)
+         (if (not (= ntoks 13)) nil
+           (let ((pg (parse-toks-i32 toks 3 1))
+                 (u0 (parse-toks-u64 toks 4 2))
+                 (iv1 (parse-toks-i32 toks 6 3)))
+             (if (or (null pg) (null u0) (null iv1)) nil
+               (let ((w (nth 2 iv1)))
+                 (if (or (< w 1) (> w 16)) nil
+                   (cons u0 (append pg iv1))))))))
+        ((= vid 6)
+         (if (not (= ntoks 5)) nil
+           (let ((u0 (parse-toks-u64 toks 3 1)))
+             (if (null u0) nil (cons u0 nil)))))
+        ((or (= vid 7) (= vid 8))
+         (let ((want (if (= vid 8) 13 14)))
+           (if (not (= ntoks want)) nil
+             (let ((u0 (parse-toks-u64 toks 3 8))
+                   (iv (parse-toks-i32 toks 11 2)))
+               (if (or (null u0) (null iv)) nil (cons u0 iv))))))
+        ((= vid 9)
+         (if (not (= ntoks 4)) nil
+           (let ((u0 (parse-toks-u64 toks 3 1)))
+             (if (null u0) nil (cons u0 nil)))))
+        ((= vid 10)
+         (if (< ntoks 15) nil
+           (let ((step (parse-toks-u64 toks 4 1))
+                 (rw (parse-toks-i32 toks 5 2))
+                 (u1 (parse-toks-u64 toks 7 5))
+                 (iv2 (parse-toks-i32 toks 12 3)))
+             (if (or (null step) (null rw) (null u1) (null iv2)) nil
+               (cons (append step u1) (append rw iv2))))))
+        ((= vid 12)
+         (if (< ntoks 12) nil
+           (let ((u0 (parse-toks-u64 toks 4 5))
+                 (iv (parse-toks-i32 toks 9 3)))
+             (if (or (null u0) (null iv)) nil (cons u0 iv)))))
+        ((= vid 13)
+         (if (< ntoks 5) nil
+           (let ((iv (parse-toks-i32 toks 3 2)))
+             (if (null iv) nil
+               (let ((nops (nth 1 iv)))
+                 (if (or (< nops 1) (> nops 64) (not (= ntoks (+ 5 (* 5 nops))))) nil
+                   (cons nil iv)))))))
+        ((or (= vid 14) (= vid 15))
+         (let ((want (if (= vid 14) 14 13)))
+           (if (not (= ntoks want)) nil
+             (let ((u0 (parse-toks-u64 toks 3 2))
+                   (iv (parse-toks-i32 toks 5 5)))
+               (if (or (null u0) (null iv)) nil (cons u0 iv))))))
+        (t nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Path guard matching ext/ml/rt_path_guard.h lexical confinement
+  ;; ---------------------------------------------------------------------------
+
+  (def- has-nul-byte-p ((p str) (i i64) (n i64)) -> bool
+    (cond
+      ((>= i n) nil)
+      ((= (byte p i) 0) t)
+      (t (has-nul-byte-p p (+ i 1) n))))
+
+  (def- strip-trail-slash ((p str)) -> str
+    (let ((n (len p)))
+      (if (and (> n 1) (= (byte p (- n 1)) 47))
+        (strip-trail-slash (sub p 0 (- n 1)))
+        p)))
+
+  (def- collapse-slashes ((p str) (i i64) (n i64) (prev-slash bool) (acc list)) -> str
+    (if (>= i n)
+      (string-join (reverse acc) "")
+      (let ((b (byte p i)))
+        (if (and (= b 47) prev-slash)
+          (collapse-slashes p (+ i 1) n t acc)
+          (collapse-slashes p (+ i 1) n (= b 47) (cons (sub p i (+ i 1)) acc))))))
+
+  (def- split-path-comps ((p str) (i i64) (n i64) (start i64) (acc list)) -> list
+    (cond
+      ((>= i n)
+       (if (> i start) (reverse (cons (sub p start i) acc)) (reverse acc)))
+      ((= (byte p i) 47)
+       (if (> i start)
+         (split-path-comps p (+ i 1) n (+ i 1) (cons (sub p start i) acc))
+         (split-path-comps p (+ i 1) n (+ i 1) acc)))
+      (t (split-path-comps p (+ i 1) n start acc))))
+
+  (def- bad-comp-p ((comp str)) -> bool
+    (or (> (len comp) 255) (equal comp "..")))
+
+  (def- any-bad-comp-p ((cs list)) -> bool
+    (cond
+      ((null cs) nil)
+      ((bad-comp-p (car cs)) t)
+      (t (any-bad-comp-p (cdr cs)))))
+
+  (def- reserved-leaf-p ((leaf str) (for-write bool) (in-session bool)) -> bool
+    (and for-write
+      (or (s/starts-with leaf ".")
+          (and in-session
+            (or (member leaf '("rt.sock" "rpc.shm" "bulk-in.bin" "bulk-out.bin" "bulk-arena-in.bin" "bulk-arena-out.bin"))
+                (and (> (len leaf) 6) (s/starts-with leaf "b_") (s/ends-with leaf ".bin"))
+                (and (> (len leaf) 15) (s/starts-with leaf "bulk-ulbuf-") (s/ends-with leaf ".bin")))))))
+
+  (def- daemon-comp-p ((comp str) (uid int) (for-write bool)) -> bool
+    (or (s/starts-with comp ".alien-ml-init-")
+        (s/starts-with comp (cat "alien-ml-" (str uid) "-"))
+        (and for-write (s/starts-with comp "alien-ml-cache-"))))
+
+  (def- denied-path-p ((comps list) (uid int) (for-write bool)) -> bool
+    (and (pairp comps)
+         (or (daemon-comp-p (car comps) uid for-write)
+             (denied-path-p (cdr comps) uid for-write))))
+
+  (def- clean-path-comps ((comps list)) -> list
+    (cond ((null comps) nil) ((equal (car comps) ".") (clean-path-comps (cdr comps)))
+          (t (cons (car comps) (clean-path-comps (cdr comps))))))
+
+  (def- under-root-p ((norm str) (root str)) -> bool
+    (let ((r (strip-trail-slash root)))
+      (cond
+        ((= (len r) 0) nil)
+        ((equal r "/") (s/starts-with norm "/"))
+        (t (and (s/starts-with norm r)
+                (> (len norm) (len r))
+                (= (byte norm (len r)) 47))))))
+
+  (def- under-any-root-p ((norm str) (roots list)) -> bool
+    (cond
+      ((null roots) nil)
+      ((and (stringp (car roots)) (> (len (car roots)) 0)
+            (under-root-p norm (car roots))) t)
+      (t (under-any-root-p norm (cdr roots)))))
+
+  ;; Lexical confinement check matching rt_path_guard.h.
+  ;; Returns (ok . normalized-path) or (err code . msg).
+  (def validate-path-lexical ((s EtbeSession) (raw any) (for-write bool)) -> any
+    (cond
+      ((or (not (stringp raw)) (= (len raw) 0) (>= (len raw) 4096)
+           (has-nul-byte-p raw 0 (len raw))
+           (s/ends-with raw "/"))
+       (etbe-fail "ERR_INVALID_ARG" (rt-pg-msg-policy)))
+      ((not (null (sg s 'allow-unsafe-paths)))
+       (etbe-ok raw))
+      (t
+       (let* ((is-abs (= (byte raw 0) 47))
+              (base (collapse-slashes raw 0 (len raw) nil nil))
+              (original (split-path-comps base 0 (len base) 0 nil))
+              (comps (clean-path-comps original))
+              (norm (cat (if is-abs "/" "") (string-join comps "/"))))
+         (cond
+           ((or (null comps) (equal (car (reverse original)) ".") (equal (car (reverse original)) "..")) (etbe-fail "ERR_INVALID_ARG" (rt-pg-msg-policy)))
+           ((any-bad-comp-p comps)
+            (let ((has-dotdot (not (null (member ".." comps))))
+                  (has-dot (not (null (member "." comps)))))
+              (if (or has-dotdot has-dot)
+                (etbe-fail "ERR_INVALID_ARG" (rt-pg-msg-policy))
+                (etbe-fail "ERR_INVALID_ARG" (rt-pg-msg-deny)))))
+           ((and (not (under-root-p norm (sg s 'session-dir)))
+                 (denied-path-p (reverse (cdr (reverse comps))) (sg s 'uid) for-write))
+            (etbe-fail "ERR_INVALID_ARG" (rt-pg-msg-deny)))
+           ((reserved-leaf-p (car (reverse comps)) for-write
+                            (or (not is-abs) (under-root-p norm (sg s 'session-dir))))
+            (etbe-fail "ERR_INVALID_ARG" (rt-pg-msg-deny)))
+           ((not is-abs)
+            (let ((sd (sg s 'session-dir)))
+              (if (or (not (stringp sd)) (= (len sd) 0))
+                (etbe-fail "ERR_INVALID_ARG" (rt-pg-msg-policy))
+                (etbe-ok norm))))
+           (t
+            (let* ((td (sg s 'tmpdir))
+                   (roots (append
+                            (list (sg s 'session-dir) "/tmp"
+                                  (if (and (stringp td) (> (len td) 0) (not (equal td "/"))
+                                           (= (byte td 0) 47))
+                                    td ""))
+                            (sg s 'extra-roots))))
+              (if (under-any-root-p norm roots)
+                (etbe-ok norm)
+                (etbe-fail "ERR_INVALID_ARG" (rt-pg-msg-policy))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Single guarded driver boundary and rollback error preservation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate handles before even a context/capture query reaches the driver.
+  (def- driver-args-ok ((op sym) (args list)) -> bool
+    (cond
+      ((member op '(mod-get-fn mod-unload mem-free stream-sync stream-destroy
+                     event-record event-sync event-destroy stream-wait-event launch
+                     memset-d32-async memcpy-htod nccl-wait nccl-abort-comm))
+       (and (pairp args) (numberp (car args)) (handle-p (car args))))
+      ((eq op 'mem-alloc) (and (pairp args) (numberp (car args))
+                              (> (car args) 0) (<= (car args) (rt-etbe-i64-max))))
+      ((eq op 'memcpy-dtod-async)
+       (and (range-p (nth 0 args) (nth 2 args)) (range-p (nth 1 args) (nth 2 args))
+            (handle-p (nth 3 args))))
+      ((eq op 'memcpy-dtoh-async)
+       (and (not (null (nth 0 args))) (range-p (nth 2 args) (nth 3 args))
+            (handle-p (nth 4 args))))
+      ((member op '(nccl-send nccl-recv))
+       (and (range-p (nth 0 args) (* (nth 1 args) (dtype-size (nth 2 args))))
+            (handle-p (nth 4 args)) (handle-p (nth 5 args))))
+      ;; The path reference belongs to the driver, so the runtime only
+      ;; requires it to be present. It owns the other two arguments,
+      ;; though: the sequence must be a non-negative integer (numberp
+      ;; covers integers, bignums included, and refuses floats), and the
+      ;; payload must be a string of bytes.
+      ((eq op 'fs-write-atomic)
+       (and (not (null (nth 0 args))) (numberp (nth 1 args))
+            (>= (nth 1 args) 0) (stringp (nth 2 args))))
+      (t t)))
+
+  ;; True for NCCL ops: their codes never enter the CUDA fatal classifier.
+  (def- nccl-op-p ((op sym)) -> bool
+    (not (null (member op '(nccl-group-start nccl-send nccl-recv
+                            nccl-group-end nccl-abort-comm nccl-wait)))))
+  ;; Operations that must query live capture-state before running.
+  ;; event-sync is excluded: the delta writer syncs a pre-capture event on its
+  ;; own thread, so WAIT must still complete during CUDA Graph capture.
+  (def- capture-checked-op-p ((op sym)) -> bool
+    (not (null (member op '(mod-load mod-get-fn mod-unload mem-alloc mem-free
+                            stream-create stream-sync stream-destroy
+                            event-create event-destroy
+                            host-alloc host-free memcpy-htod
+                            nccl-group-start nccl-send nccl-recv nccl-group-end)))))
+
+  ;; Operations strictly forbidden when session is capturing or stuck.
+  (def- capture-forbidden-op-p ((op sym)) -> bool
+    (not (null (member op '(mod-load mod-get-fn mod-unload mem-alloc mem-free
+                            stream-create stream-sync stream-destroy
+                            event-create event-destroy
+                            host-alloc host-free memcpy-htod
+                            nccl-group-start nccl-send nccl-recv nccl-group-end)))))
+
+  ;; Preserves the FIRST error code; updates session poison if second error is fatal or 900 after async work.
+  (def etbe-preserve-err ((first-err any) (cleanup-err any)) -> any
+    (if (not (null first-err)) first-err cleanup-err))
+
+  ;; Invokes one driver operation through the safety boundary:
+  ;;   1. Check session ownership (> 0) and poison (only path-release runs after poison; writer uses raw!)
+  ;;   2. Check live driver capture-state + session capture flags before mutating/allocating/freeing/sync/teardown ops
+  ;;   3. Dispatch call, immediately poison on fatal CUDA code (never masking first fatal)
+  ;;   4. Track async-dirty on async launches/memsets/copies; clear on successful stream-sync of compute+copy streams.
+  ;; Capture refusals return a typed (capref . rc) value (rc is -1 for
+  ;; session flags, 906 for implicit capture, or the live driver state),
+  ;; never a string to substring-match. Callers decide recoverability from
+  ;; that typed value plus a wrote count, matching C recoverable capture.
+  (def (etbe-capture-guard! d !e :where (ElasticTbeDriver d !e))
+      ((s EtbeSession) (driver d) (op sym) (stream int)) -> (EtbeResult d) !e
+    (cond
+      ((and (not (= (sg s 'poison) 0)) (not (eq op 'path-release)))
+       (etbe-result s driver nil (etbe-fail "ERR_SESSION_POISONED" "CUDA session is poisoned") ""))
+      ((or (not (handle-p stream)) (not (handle-p (sg s 'ctx))))
+       (etbe-result s driver nil (etbe-fail "ERR_INVALID_ARG" "ETBE invalid context/stream handle") ""))
+      ;; Check the session capture flags before any driver query, matching
+      ;; C rt_cuda_stream_capture_state which returns capturing at once.
+      ((or (not (null (sg s 'is-capturing))) (not (null (sg s 'capture-stuck))))
+       (etbe-result s driver (cons 'capref -1) (etbe-fail "ERR_INVALID_ARG"
+         (cat (str op) " is not allowed during CUDA Graph capture")) ""))
+      (t
+       (let* ((q (etbe-dispatch-raw! s driver 'capture-state (list stream)))
+              (state (if (null (re q)) (cdr (rv q)) 0)))
+         (cond
+           ;; Failed cuStreamIsCapturing poisons except 906 (implicit capture
+           ;; maps to capturing), matching rt_cuda_sync.
+           ((not (null (re q)))
+            (let ((rc (if (pairp (rv q)) (car (rv q)) 999)))
+              (if (= rc 906)
+                  (etbe-result (rs q) (rd q) (cons 'capref 906) (etbe-fail "ERR_INVALID_ARG"
+                    (cat (str op) " is not allowed during CUDA Graph capture")) "")
+                  (etbe-result (poison-session (rs q) rc)
+                               (rd q) nil (etbe-fail "ERR_SESSION_POISONED" "CUDA session is poisoned") ""))))
+           ((not (= state 0))
+            (etbe-result (rs q) (rd q) (cons 'capref state) (etbe-fail "ERR_INVALID_ARG"
+              (cat (str op) " is not allowed during CUDA Graph capture")) ""))
+           (t q))))))
+
+  (def (etbe-boundary! d !e :where (ElasticTbeDriver d !e))
+      ((s EtbeSession) (driver d) (op sym) (args list)) -> (EtbeResult d) !e
+    (cond
+      ((or (<= (sg s 'owner-id) 0) (not (= (sg s 'owner-id) (sg s 'request-owner-id))))
+       (etbe-result s driver nil (etbe-fail "ERR_INVALID_ARG" "invalid ETBE session owner") ""))
+      ;; path-release is host-only (frees a path reservation, issues no CUDA
+      ;; call), so it must still dispatch after session poison, matching the
+      ;; C teardown contract where rt_pg_release always runs. The delta
+      ;; writer drain uses etbe-writer-call! (raw, no context preamble) so it
+      ;; still waits for queued events and writes files after poison, matching
+      ;; C rt_etbe_delta_writer_main which binds once. All other session
+      ;; operations stay closed after poison.
+      ((and (not (= (sg s 'poison) 0)) (not (eq op 'path-release)))
+       (etbe-result s driver nil (etbe-fail "ERR_SESSION_POISONED" "CUDA session is poisoned") ""))
+      ;; Host-only: no context/stream/capture checks and no context-check
+      ;; driver preamble; it must still run after poison like rt_pg_release.
+      ((eq op 'path-release)
+       (etbe-dispatch-raw! s driver op args))
+      ((or (not (handle-p (sg s 'ctx))) (not (handle-p (sg s 'stream)))
+           (not (driver-args-ok op args)))
+       (etbe-result s driver nil (etbe-fail "ERR_INVALID_ARG" "ETBE invalid driver handle/range") ""))
+      ((and (member op '(mem-free mod-unload host-free event-destroy stream-destroy))
+            (> (map-len (sg s 'busy-streams)) 0))
+       (etbe-result s driver nil (etbe-fail "ERR_CUDA" "ETBE owning streams must be drained before release") ""))
+      (t
+       (let* ((bind (etbe-dispatch-raw! s driver 'context-check (list (sg s 'ctx))))
+              (guard (if (and (null (re bind)) (capture-checked-op-p op))
+                       (etbe-capture-guard! (rs bind) (rd bind) op
+                         (if (eq op 'stream-sync) (car args) (sg s 'stream))) bind)))
+         (if (not (null (re guard))) guard
+           (etbe-dispatch-raw! (rs guard) (rd guard) op args))))))
+
+  (def- (etbe-dispatch-raw! d !e :where (ElasticTbeDriver d !e))
+      ((s EtbeSession) (driver d) (op sym) (args list)) -> (EtbeResult d) !e
+    (let* ((r (etbe-call! driver op args))
+           (d1 (car r))
+           (rc (car (cdr r)))
+           (val (cdr (cdr r)))
+           ;; NCCL 3/4 from nccl-wait are NCCL codes, never CUDA fatal.
+           ;; CUDA 900/999 and driver-marked cuda-fail always poison.
+           (wait-fatal (and (eq op 'nccl-wait) (not (= rc 0))
+                            (or (= rc 900) (= rc 999)
+                                (and (fatal-cuda-p rc) (not (= rc 3)) (not (= rc 4)))
+                                (and (mapp val) (not (null (get val 'cuda-fail)))))))
+           ;; cuStreamSynchronize parity with rt_cuda_sync: any nonzero poisons.
+           ;; No distinct timeout code exists for stream-sync so even unknown
+           ;; codes such as 400 and 999 must poison immediately.
+           (sync-fatal (and (eq op 'stream-sync) (not (= rc 0))))
+           (is-fatal (or wait-fatal sync-fatal
+                         (and (not (= rc 0)) (not (nccl-op-p op))
+                              (or (fatal-cuda-p rc)
+                                  (and (= rc 900) (not (null (sg s 'async-dirty))))))))
+           (s1 (if is-fatal (poison-session s rc) s))
+           (s2 (cond
+                 ((and (= rc 0) (eq op 'stream-create) (numberp val) (handle-p val))
+                  (sp s1 'owning-streams (put (sg s1 'owning-streams) val t)))
+                 ((and (= rc 0) (eq op 'stream-destroy))
+                  (sp s1 'owning-streams (map-del (sg s1 'owning-streams) (car args))))
+                 ((and (= rc 0) (member op '(launch memset-d32-async memcpy-dtoh-async memcpy-dtod-async nccl-send nccl-recv)))
+                  (let ((st (cond ((eq op 'launch) (nth 8 args))
+                                  ((eq op 'memset-d32-async) (nth 3 args))
+                                  ((eq op 'memcpy-dtod-async) (nth 3 args))
+                                  ((eq op 'memcpy-dtoh-async) (nth 4 args))
+                                  (t (nth 5 args)))))
+                    (sp (sp s1 'async-dirty t) 'busy-streams (put (sg s1 'busy-streams) st t))))
+                 ((and (= rc 0) (eq op 'stream-sync) (pairp args))
+                  (let ((busy (map-del (sg s1 'busy-streams) (car args))))
+                    (sp (sp s1 'busy-streams busy) 'async-dirty (> (map-len busy) 0))))
+                 (t s1))))
+      (etbe-result s2 d1 (cons rc val)
+                   (if (= rc 0) nil
+                     (if is-fatal
+                       (etbe-fail "ERR_SESSION_POISONED" (cat (str op) " failed (" (str rc) ")"))
+                       (if (nccl-op-p op)
+                         (if (and (eq op 'nccl-wait) (mapp val) (not (null (get val 'timeout))))
+                           (etbe-fail "ERR_DIST_TIMEOUT" (cat (str op) " failed (" (str rc) ")"))
+                           (etbe-fail "ERR_DIST_NCCL" (cat (str op) " failed (" (str rc) ")")))
+                         (if (etbe-err-p val) val
+                           (etbe-fail "ERR_CUDA" (cat (str op) " failed (" (str rc) ")"))))))
+                   "")))
+
+  ;; Writer drain call: raw dispatch with no poison, capture, or
+  ;; context-check preamble, for the delta writer only. Ownership still
+  ;; binds, only event-sync, fs-write-atomic, and clock-ms may run, and
+  ;; arguments pass driver-args-ok. Every other operation, every call
+  ;; from a wrong owner, and every call with invalid args refuses with
+  ;; ERR_INVALID_ARG before any driver call, healthy or poisoned.
+  ;; Once an event is complete, file write and clock read no longer depend
+  ;; on the CUDA context, matching C which binds once and writes every
+  ;; queued file even when later context checks fail.
+  (def (etbe-writer-call! d !e :where (ElasticTbeDriver d !e))
+      ((s EtbeSession) (driver d) (op sym) (args list)) -> (EtbeResult d) !e
+    (cond
+      ((or (<= (sg s 'owner-id) 0) (not (= (sg s 'owner-id) (sg s 'request-owner-id))))
+       (etbe-result s driver nil (etbe-fail "ERR_INVALID_ARG" "invalid ETBE session owner") ""))
+      ((null (member op '(event-sync fs-write-atomic clock-ms)))
+       (etbe-result s driver nil (etbe-fail "ERR_INVALID_ARG" "ETBE writer operation not allowed") ""))
+      ((not (driver-args-ok op args))
+       (etbe-result s driver nil (etbe-fail "ERR_INVALID_ARG" "ETBE invalid driver handle/range") ""))
+      (t (etbe-dispatch-raw! s driver op args))))
+
+  ;; Cleanup/rollback helper: never masks an earlier error, and poisons on fatal CUDA code
+  ;; OR unsafe status 900 when async work is still in flight.
+  (def (etbe-cleanup-call! d !e :where (ElasticTbeDriver d !e))
+      ((s EtbeSession) (driver d) (first-err any) (op sym) (args list)) -> (EtbeResult d) !e
+    (if (and (not (= (sg s 'poison) 0)) (not (eq op 'path-release)))
+      (etbe-result s driver nil first-err "")
+      (let ((r (etbe-boundary! s driver op args)))
+        (etbe-result (rs r) (rd r) (rv r) (etbe-preserve-err first-err (re r)) "")))))

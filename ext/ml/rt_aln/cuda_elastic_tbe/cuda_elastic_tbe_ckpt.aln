@@ -1,0 +1,489 @@
+;;; ext/ml/rt_aln/cuda_elastic_tbe/cuda_elastic_tbe_ckpt.aln -- Pure-Alien delta checkpoint
+;;; binary format (ETBD0001 v1), portable 64-bit payload checksum, and
+;;; snapshot/apply transfer planners matching the C checkpoint layout.
+;;;
+;;; Byte buffers use raw Alien byte strings (0..255 per byte) with O(1) reads
+;;; via byte/sub and O(N) construction via strbuf. All 64-bit arithmetic uses
+;;; exact arbitrary-precision int modulo 2^64.
+
+(module cuda_elastic_tbe_ckpt
+  (import cuda_elastic_tbe_common :as c)
+  (import cuda_elastic_tbe_plan :as p)
+
+  (export
+    ;; Low-level LE codec & portable 64-bit hash
+    push-u32-le! push-u64-le! read-u32-le read-u64-le
+    etbe-hash64 etbe-hash64-init
+    encode-delta-hdr decode-delta-hdr encode-u64-list
+
+    ;; Snapshot planners
+    plan-snap snap-xfer snap-begin plan-write assemble-delta-file
+
+    ;; Apply validators & planners
+    apply-check apply-hdr apply-body apply-xfer)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Little-endian binary codec and portable 64-bit hash
+  ;; ---------------------------------------------------------------------------
+
+  (def etbe-hash64-init () -> int 14695981039346656037)
+  (def- hash64-mul1 () -> int 11400714785074694791)
+  (def- hash64-fnv () -> int 1099511628211)
+
+  (def- push-le-loop! ((sb !strbuf) (v int) (rem int)) -> !strbuf
+    (if (<= rem 0) sb
+      (push-le-loop! (strbuf-push-byte! sb (mod v 256)) (/ v 256) (- rem 1))))
+
+  (def push-u32-le! ((sb !strbuf) (v int)) -> !strbuf
+    (push-le-loop! sb (mod v 4294967296) 4))
+
+  (def push-u64-le! ((sb !strbuf) (v int)) -> !strbuf
+    (push-le-loop! sb (mod v (c/rt-etbe-u64-mod)) 8))
+
+  (def read-u32-le ((buf str) (off int)) -> int
+    (int (+ (byte buf (c/host-index off))
+       (+ (* (byte buf (c/host-index (+ off 1))) 256)
+          (+ (* (byte buf (c/host-index (+ off 2))) 65536)
+             (* (byte buf (c/host-index (+ off 3))) 16777216))))))
+
+  (def read-u64-le ((buf str) (off int)) -> int
+    (+ (read-u32-le buf off)
+       (* (read-u32-le buf (+ off 4)) 4294967296)))
+
+  (def- hash64-words ((h int) (buf str) (i int) (n int)) -> int
+    (if (> (+ i 8) n)
+      (hash64-tail h buf i n)
+      (let* ((w (bytes-u64-at buf (c/host-index i)))
+             (h1 (u64-xor h w))
+             (h2 (u64* h1 (hash64-mul1)))
+             (h3 (u64-xor h2 (u64-shr h2 33))))
+        (hash64-words h3 buf (+ i 8) n))))
+  (def- hash64-tail ((h int) (buf str) (i int) (n int)) -> int
+    (if (>= i n) h
+      (let* ((h1 (u64-xor h (int (byte buf (c/host-index i)))))
+             (h2 (u64* h1 (hash64-fnv))))
+        (hash64-tail h2 buf (+ i 1) n))))
+
+  ;; Portable 64-bit checksum matching w7_etbe_hash64 byte-for-byte.
+  (def etbe-hash64 ((h-in int) (buf str)) -> int
+    (if (= (len buf) 0) h-in (hash64-words h-in buf 0 (len buf))))
+
+  ;; Encodes an 80-byte ETBD0001 header map into a raw byte string.
+  (def encode-delta-hdr ((hdr map)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 80))
+           ((sb1 !strbuf) (push-u64-le! sb0 (get hdr 'magic0)))
+           ((sb2 !strbuf) (push-u32-le! sb1 (get hdr 'version)))
+           ((sb3 !strbuf) (push-u32-le! sb2 (get hdr 'dtype)))
+           ((sb4 !strbuf) (push-u64-le! sb3 (get hdr 'step)))
+           ((sb5 !strbuf) (push-u32-le! sb4 (get hdr 'rank)))
+           ((sb6 !strbuf) (push-u32-le! sb5 (get hdr 'world-size)))
+           ((sb7 !strbuf) (push-u32-le! sb6 (get hdr 'n-dirty)))
+           ((sb8 !strbuf) (push-u32-le! sb7 (get hdr 'dim)))
+           ((sb9 !strbuf) (push-u64-le! sb8 (get hdr 'src-global-base)))
+           ((sb10 !strbuf) (push-u32-le! sb9 (get hdr 'n-dense)))
+           ((sb11 !strbuf) (push-u32-le! sb10 (get hdr 'reserved)))
+           ((sb12 !strbuf) (push-u64-le! sb11 (get hdr 'dense-total-bytes)))
+           ((sb13 !strbuf) (push-u64-le! sb12 (get hdr 'payload-hash)))
+           ((sb14 !strbuf) (push-u64-le! sb13 (get hdr 'pad0))))
+      (strbuf-to-str sb14)))
+
+  ;; Decodes an 80-byte ETBD0001 header from raw bytes, or returns nil if too short.
+  (def decode-delta-hdr ((buf str)) -> any
+    (if (< (len buf) 80) nil
+      (map 'magic0 (read-u64-le buf 0)
+           'version (read-u32-le buf 8)
+           'dtype (read-u32-le buf 12)
+           'step (read-u64-le buf 16)
+           'rank (read-u32-le buf 24)
+           'world-size (read-u32-le buf 28)
+           'n-dirty (read-u32-le buf 32)
+           'dim (read-u32-le buf 36)
+           'src-global-base (read-u64-le buf 40)
+           'n-dense (read-u32-le buf 48)
+           'reserved (read-u32-le buf 52)
+           'dense-total-bytes (read-u64-le buf 56)
+           'payload-hash (read-u64-le buf 64)
+           'pad0 (read-u64-le buf 72))))
+
+  (def- push-u64-list! ((sb !strbuf) (xs list)) -> !strbuf
+    (if (null xs) sb (push-u64-list! (push-u64-le! sb (car xs)) (cdr xs))))
+
+  (def encode-u64-list ((xs list)) -> str
+    (let (((sb !strbuf) (push-u64-list! (strbuf-new (* (length xs) 8)) xs)))
+      (strbuf-to-str sb)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Helper: dense descriptor validation and copy list builders
+  ;; ---------------------------------------------------------------------------
+
+  (def- check-snap-dense ((i int) (ds list) (dtot int)) -> any
+    (if (null ds)
+      dtot
+      (let* ((d (car ds))
+             (fl (c/etbedense-flags d))
+             (nb (c/etbedense-nbytes d))
+             (ns (+ dtot nb)))
+        (cond
+          ((not (= (mod (/ fl 4) 2) 0)) -5)
+          ((not (= (mod fl 4) 3)) (- -100 i))
+          ((> ns (c/rt-etbe-u64-max)) -3)
+          (t (check-snap-dense (+ i 1) (cdr ds) ns))))))
+
+  (def- check-apply-dense ((ds list)) -> int
+    (if (null ds) 0
+      (let ((fl (c/etbedense-flags (car ds))))
+        (cond
+          ((not (= (mod (/ fl 4) 2) 0)) -1)
+          ((not (= (mod fl 4) 3)) -3)
+          (t (check-apply-dense (cdr ds)))))))
+
+  (def- dense-sizes-list ((ds list)) -> list
+    (if (null ds) nil (cons (c/etbedense-nbytes (car ds)) (dense-sizes-list (cdr ds)))))
+
+  ;; Appends non-empty dense copy entries (host-off . (dev-ptr . nbytes)).
+  (def- dense-copies ((off int) (ds list) (acc list)) -> list
+    (if (null ds) (reverse acc)
+      (let* ((d (car ds))
+             (nb (c/etbedense-nbytes d))
+             (nacc (if (not (= nb 0))
+                     (cons (map 'host-off off 'ptr (c/etbedense-ptr d) 'nbytes nb) acc)
+                     acc)))
+        (dense-copies (+ off nb) (cdr ds) nacc))))
+
+  (def- opnd-ok ((sl any) (dt int) (need int)) -> bool
+    (and (not (null sl))
+         (c/etbeslot-cuda sl)
+         (= (c/etbeslot-dtype sl) dt)
+         (>= (c/etbeslot-numel sl) need)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Snapshot planners
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates ETBE_DELTA_CKPT_SNAP and computes pinned/device buffer layout.
+  ;; Returns (ok . plan-map) or (err-code . nil).
+  ;; Error codes: -1 args, -2 operands, -3 dense overflow, -4 > 2 GiB, -5 bad dense token, -(100+i) dense i not CUDA.
+  (def plan-snap ((step int) (rank int) (world int) (src-base int)
+                  (slots list) (max-dirty int) (dim int) (dense list)) -> any
+    (let* ((nd (length dense))
+           (s-tw (nth 0 slots))
+           (s-ac (nth 1 slots))
+           (s-dr (nth 2 slots))
+           (s-dc (nth 3 slots))
+           (dt (if (null s-tw) -1 (c/etbeslot-dtype s-tw))))
+      (cond
+        ((or (< rank 0) (< world 1) (>= rank world) (< max-dirty 0) (<= dim 0)
+             (< nd 0) (> nd (c/rt-etbe-max-dense))
+             (< src-base 0) (>= src-base (c/rt-etbe-u64-mod))
+             (> (+ src-base 4294967295) (c/rt-etbe-u64-max)))
+         (cons -1 nil))
+        ((or (and (not (= dt (c/dt-bf16))) (not (= dt (c/dt-f32))))
+             (not (opnd-ok s-tw dt dim))
+             (not (opnd-ok s-ac (c/dt-f32) 0))
+             (not (opnd-ok s-dr (c/dt-i32) max-dirty))
+             (not (opnd-ok s-dc (c/dt-i32) 1)))
+         (cons -2 nil))
+        (t
+         (let ((dtot (check-snap-dense 0 dense 0)))
+           (if (< dtot 0)
+             (cons dtot nil)
+             (let ((esz (c/dtype-size dt))
+                   (lim (c/rt-etbe-delta-limit)))
+               (if (or (> dtot lim) (> max-dirty (c/rt-etbe-i32-max)) (> dim (c/rt-etbe-i32-max))
+                       (not (c/mul3-ok max-dirty dim esz))
+                       (> (* (* max-dirty dim) esz) lim))
+                 (cons -4 nil)
+                 (let* ((wb (* (* max-dirty dim) esz))
+                        (rows-b (* max-dirty 4))
+                        (off-acc (+ 16 (c/up16 rows-b)))
+                        (off-w (+ off-acc (c/up16 rows-b)))
+                        (off-dn (+ off-w (c/up16 wb)))
+                        (need (+ off-dn dtot))
+                        (g-rows (c/up256 rows-b))
+                        (rb (/ (c/etbeslot-numel s-tw) dim))
+                        (ac-n (c/etbeslot-numel s-ac))
+                        (rows-bound (if (< ac-n rb) ac-n rb)))
+                   (if (> need lim)
+                     (cons -4 nil)
+                     (cons 'ok
+                       (map 'step step 'rank rank 'world world 'src-base src-base
+                            'dtype dt 'esz esz 'dim dim 'max-dirty max-dirty 'n-dense nd
+                            'rows-bound rows-bound
+                            'g-acc-off 0 'g-rows-off g-rows 'g-w-off (* g-rows 2)
+                            'need-pin need
+                            'want-pin (if (< need (c/rt-etbe-default-pin))
+                                        (c/rt-etbe-default-pin) need)
+                            'dense-total dtot
+                            'off-acc off-acc 'off-w off-w 'off-dn off-dn 'wb wb
+                            'gather-need (if (> max-dirty 0)
+                                           (+ (* g-rows 2) (c/up256 wb)) 0)
+                            'tables-ptr (c/etbeslot-addr s-tw)
+                            'acc-ptr (c/etbeslot-addr s-ac)
+                            'dirty-rows-ptr (c/etbeslot-addr s-dr)
+                            'dirty-cnt-ptr (c/etbeslot-addr s-dc))))))))))))
+
+    ;; Binds a snapshot plan to a concrete gather device pointer.
+    ;; Returns map: (launch-step (or nil if max-dirty=0), copies list).
+  )
+
+  (def snap-xfer ((sp map) (gather-ptr int) (dense list)) -> map
+    (let* ((md (get sp 'max-dirty))
+           (c0 (list (map 'host-off 0 'ptr (get sp 'dirty-cnt-ptr) 'nbytes 4)))
+           (dn-c (dense-copies (get sp 'off-dn) dense nil)))
+      (if (<= md 0)
+        (map 'step nil 'copies (append c0 dn-c))
+        (let* ((acc-g (+ gather-ptr (get sp 'g-acc-off)))
+               (rows-g (+ gather-ptr (get sp 'g-rows-off)))
+               (w-g (+ gather-ptr (get sp 'g-w-off)))
+               (rows-b (* md 4))
+               (fn-idx (if (= (get sp 'dtype) (c/dt-bf16)) 21 22))
+               (step (p/make-launch-step fn-idx 256 md 1 1
+                       (list (get sp 'tables-ptr) (get sp 'acc-ptr)
+                             (get sp 'dirty-rows-ptr) (get sp 'dirty-cnt-ptr)
+                             w-g acc-g rows-g md (get sp 'dim) (get sp 'rows-bound))))
+               (mid-c (list (map 'host-off 16 'ptr rows-g 'nbytes rows-b)
+                            (map 'host-off (get sp 'off-acc) 'ptr acc-g 'nbytes rows-b)
+                            (map 'host-off (get sp 'off-w) 'ptr w-g 'nbytes (get sp 'wb)))))
+          (map 'step step 'copies (append (append c0 mid-c) dn-c))))))
+
+  ;; Builds initial header map (n-dirty=0, payload-hash=0) and dense size list.
+  (def snap-begin ((sp map) (dense list)) -> any
+    (let ((rk (get sp 'rank))
+          (w (get sp 'world))
+          (dim (get sp 'dim))
+          (dt (get sp 'dtype)))
+      (if (or (> rk 4294967295) (> w 4294967295) (> dim 4294967295) (> dt 4294967295))
+        nil
+        (cons
+          (map 'magic0 (c/rt-etbe-delta-magic)
+               'version (c/rt-etbe-delta-version)
+               'dtype dt
+               'step (get sp 'step)
+               'rank rk
+               'world-size w
+               'n-dirty 0
+               'dim dim
+               'src-global-base (get sp 'src-base)
+               'n-dense (get sp 'n-dense)
+               'reserved 0
+               'dense-total-bytes (get sp 'dense-total)
+               'payload-hash 0
+               'pad0 0)
+          (dense-sizes-list dense)))))
+
+  ;; Completes the header with n-dirty and payload-hash and validates pinned payload layout.
+  ;; pinned-sections is a map: (raw-dirty-cnt rows-bytes acc-bytes w-bytes dense-bytes).
+  ;; Returns (ok . (final-hdr . file-bytes)) or (err . reason).
+  (def plan-write ((hdr map) (dense-sizes list) (max-dirty int)
+                   (raw-dirty-cnt int) (rows-b str) (acc-b str)
+                   (w-b str) (dense-b str)) -> any
+    (let* ((dim (get hdr 'dim))
+           (dt (get hdr 'dtype))
+           (esz (c/dtype-size dt))
+           (nd (get hdr 'n-dense))
+           (dtot (get hdr 'dense-total-bytes)))
+      (cond
+        ((or (< max-dirty 0) (> max-dirty (c/rt-etbe-i32-max))
+             (= dim 0) (> dim (c/rt-etbe-i32-max))
+             (and (not (= esz 2)) (not (= esz 4)))
+             (> nd (c/rt-etbe-max-dense))
+             (not (= (length dense-sizes) nd))
+             (> dtot (c/rt-etbe-delta-limit))
+             (not (c/mul3-ok max-dirty dim esz))
+             (> (* (* max-dirty dim) esz) (c/rt-etbe-delta-limit)))
+         (cons 'err "invalid delta snapshot layout"))
+        (t
+         (let* ((ndirty (if (> raw-dirty-cnt max-dirty) max-dirty raw-dirty-cnt))
+                (need-rb (* ndirty 4))
+                (need-wb (* (* ndirty dim) esz)))
+           (if (or (< ndirty 0)
+                   (< (len rows-b) need-rb)
+                   (< (len acc-b) need-rb)
+                   (< (len w-b) need-wb)
+                   (< (len dense-b) dtot))
+             (cons 'err "invalid delta snapshot layout")
+             (let* ((s-dsz (encode-u64-list dense-sizes))
+                    (s-rows (sub rows-b 0 (c/host-index need-rb)))
+                    (s-acc (sub acc-b 0 (c/host-index need-rb)))
+                    (s-w (sub w-b 0 (c/host-index need-wb)))
+                    (s-dn (sub dense-b 0 (c/host-index dtot)))
+                    (h0 (etbe-hash64-init))
+                    (h1 (etbe-hash64 h0 s-dsz))
+                    (h2 (etbe-hash64 h1 s-rows))
+                    (h3 (etbe-hash64 h2 s-acc))
+                    (h4 (etbe-hash64 h3 s-w))
+                    (h5 (etbe-hash64 h4 s-dn))
+                    (fhdr (put (put hdr 'n-dirty ndirty) 'payload-hash h5))
+                    (hb (encode-delta-hdr fhdr))
+                    ((sb0 !strbuf) (strbuf-new (+ (+ 80 (len s-dsz))
+                                                  (+ (+ need-rb need-rb) (+ need-wb dtot)))))
+                    ((sb1 !strbuf) (strbuf-push-str! sb0 hb))
+                    ((sb2 !strbuf) (strbuf-push-str! sb1 s-dsz))
+                    ((sb3 !strbuf) (strbuf-push-str! sb2 s-rows))
+                    ((sb4 !strbuf) (strbuf-push-str! sb3 s-acc))
+                    ((sb5 !strbuf) (strbuf-push-str! sb4 s-w))
+                    ((sb6 !strbuf) (strbuf-push-str! sb5 s-dn)))
+               (cons 'ok (cons fhdr (strbuf-to-str sb6))))))))))
+
+  ;; Convenience wrapper assembling a full delta checkpoint file from raw host buffers.
+  (def assemble-delta-file ((hdr map) (dense-sizes list) (max-dirty int)
+                            (raw-dirty-cnt int) (rows-b str) (acc-b str)
+                            (w-b str) (dense-b str)) -> any
+    (plan-write hdr dense-sizes max-dirty raw-dirty-cnt rows-b acc-b w-b dense-b))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Apply validators and planners
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks ETBE_DELTA_CKPT_APPLY operands, destination window, and dense tensors.
+  ;; Returns 0, -1 bad dense token, -2 bad operands/window, -3 dense not CUDA.
+  (def apply-check ((slots list) (dst-base int) (dst-cnt int) (dst-loff int)
+                    (dim int) (dense list)) -> int
+    (let* ((s-tw (nth 0 slots))
+           (s-ac (nth 1 slots))
+           (dt (if (null s-tw) -1 (c/etbeslot-dtype s-tw)))
+           (nd (length dense)))
+      (cond
+        ((or (<= dim 0) (> dim (c/rt-etbe-i32-max)) (< nd 0) (> nd (c/rt-etbe-max-dense))
+             (and (not (= dt (c/dt-bf16))) (not (= dt (c/dt-f32))))
+             (not (opnd-ok s-tw dt 0))
+             (not (opnd-ok s-ac (c/dt-f32) 0)))
+         -2)
+        (t
+         (let* ((rows (/ (c/etbeslot-numel s-tw) dim))
+                (ac-n (c/etbeslot-numel s-ac))
+                (lim (if (< ac-n rows) ac-n rows)))
+           (if (or (< dst-base 0) (< dst-cnt 0) (< dst-loff 0)
+                   (> (+ dst-base dst-cnt) (c/rt-etbe-u64-max))
+                   (> (+ dst-loff dst-cnt) (c/rt-etbe-u64-max))
+                   (> (+ dst-loff dst-cnt) lim))
+             -2
+             (check-apply-dense dense)))))))
+
+  ;; Authenticates an 80-byte delta header against file size, table dtype, and dim.
+  ;; Returns (ok . hdr-plan) or nil.
+  (def apply-hdr ((hdr any) (file-sz int) (dt int) (dim int)) -> any
+    (if (or (null hdr) (< file-sz 80)) nil
+      (let* ((esz (c/dtype-size dt))
+             (n-dense (get hdr 'n-dense))
+             (n-dirty (get hdr 'n-dirty))
+             (src-b (get hdr 'src-global-base))
+             (dense-tot (get hdr 'dense-total-bytes)))
+        (if (or (not (= (get hdr 'magic0) (c/rt-etbe-delta-magic)))
+                (not (= (get hdr 'version) (c/rt-etbe-delta-version)))
+                (not (= (get hdr 'dtype) dt))
+                (not (= (get hdr 'dim) dim))
+                (<= dim 0) (> dim (c/rt-etbe-i32-max))
+                (= esz 0) (> n-dense (c/rt-etbe-max-dense)) (> n-dirty (c/rt-etbe-i32-max))
+                (< src-b 0) (>= src-b (c/rt-etbe-u64-mod))
+                (> (+ src-b n-dirty) (c/rt-etbe-u64-max))
+                (> (+ src-b 4294967295) (c/rt-etbe-u64-max))
+                (not (c/mul3-ok n-dirty dim esz)))
+          nil
+          (let* ((meta (* (+ n-dense n-dirty) 8))
+                 (wb (* (* n-dirty dim) esz))
+                 (b1 (+ meta wb))
+                 (body (+ b1 dense-tot)))
+            (if (or (> b1 (c/rt-etbe-u64-max))
+                    (> body (c/rt-etbe-u64-max))
+                    (not (= body (- file-sz 80)))
+                    (> body 4611686018427387903))
+              nil
+              (map 'n-dirty n-dirty
+                   'src-global-base (get hdr 'src-global-base)
+                   'step (get hdr 'step)
+                   'body-bytes body
+                   'wb wb
+                   'o-dn b1
+                   'n-dense n-dense
+                   'dense-total dense-tot
+                   'payload-hash (get hdr 'payload-hash))))))))
+
+  (def- sum-dense-sizes ((body str) (i int) (n int) (acc int)) -> any
+    (if (>= i n) acc
+      (let ((ns (+ acc (read-u64-le body (* i 8)))))
+        (if (> ns (c/rt-etbe-u64-max)) nil
+          (sum-dense-sizes body (+ i 1) n ns)))))
+
+  (def- check-dense-sizes-match ((body str) (i int) (ds list)) -> int
+    (cond
+      ((null ds) 0)
+      ((not (= (read-u64-le body (* i 8)) (c/etbedense-nbytes (car ds))))
+       (- -100 i))
+      (t (check-dense-sizes-match body (+ i 1) (cdr ds)))))
+
+  ;; Verifies delta body layout, dense size sum, portable checksum, and dense match.
+  ;; Returns (ok . gather-need) or (err-code . nil).
+  ;; Error codes: -1 corrupt/checksum mismatch, -2 dense count mismatch, -(100+i) dense i size mismatch.
+  (def apply-body ((hp map) (body str) (apply-dense int) (dst-cnt int) (dense list)) -> any
+    (let* ((n-dirty (get hp 'n-dirty))
+           (wb (get hp 'wb))
+           (o-dn (get hp 'o-dn))
+           (n-dense (get hp 'n-dense))
+           (dense-tot (get hp 'dense-total))
+           (dsz-b (* n-dense 8))
+           (rows-b (* n-dirty 4))
+           (o-w (+ dsz-b (* rows-b 2)))
+           (blen (len body))
+           (nd (length dense)))
+      (cond
+        ((or (> n-dense (c/rt-etbe-max-dense)) (> n-dirty (c/rt-etbe-i32-max))
+             (> o-dn blen) (> o-w o-dn)
+             (not (= wb (- o-dn o-w)))
+             (not (= dense-tot (- blen o-dn))))
+         (cons -1 nil))
+        (t
+         (let ((dsum (sum-dense-sizes body 0 n-dense 0)))
+           (if (or (null dsum) (not (= dsum dense-tot)))
+             (cons -1 nil)
+             (let* ((s-dsz (sub body 0 (c/host-index dsz-b)))
+                    (s-rows (sub body (c/host-index dsz-b) (c/host-index (+ dsz-b rows-b))))
+                    (s-acc (sub body (c/host-index (+ dsz-b rows-b)) (c/host-index o-w)))
+                    (s-w (sub body (c/host-index (- o-dn wb)) (c/host-index o-dn)))
+                    (s-dn (sub body (c/host-index o-dn) (c/host-index blen)))
+                    (h0 (etbe-hash64-init))
+                    (h1 (etbe-hash64 h0 s-dsz))
+                    (h2 (etbe-hash64 h1 s-rows))
+                    (h3 (etbe-hash64 h2 s-acc))
+                    (h4 (etbe-hash64 h3 s-w))
+                    (h5 (etbe-hash64 h4 s-dn)))
+               (if (not (= h5 (get hp 'payload-hash)))
+                 (cons -1 nil)
+                 (let ((dm (if (and (not (= apply-dense 0)) (> nd 0))
+                             (if (not (= nd n-dense)) -2
+                               (check-dense-sizes-match body 0 dense))
+                             0)))
+                   (if (< dm 0)
+                     (cons dm nil)
+                     (let ((need (if (or (= n-dirty 0) (= dst-cnt 0)) 0
+                                   (+ (* (c/up256 rows-b) 2) (c/up256 wb)))))
+                       (cons 'ok need))))))))))))
+
+  ;; Builds H2D scatter + dense copy lists and scatter launch step.
+  ;; Returns map: (scatter-copies dense-copies step).
+  (def apply-xfer ((hp map) (gather-need int) (gather-ptr int)
+                   (slots list) (dst-base int) (dst-cnt int) (dst-loff int)
+                   (dim int) (apply-dense int) (dense list)) -> map
+    (let* ((n-dirty (get hp 'n-dirty))
+           (rows-b (* n-dirty 4))
+           (wb (get hp 'wb))
+           (o-dn (get hp 'o-dn))
+           (o-w (- o-dn wb))
+           (stride (c/up256 rows-b))
+           (has-scat (not (= gather-need 0)))
+           (scat-c (if has-scat
+                     (list (map 'host-off (- o-w (* rows-b 2)) 'ptr gather-ptr 'nbytes rows-b)
+                           (map 'host-off (- o-w rows-b) 'ptr (+ gather-ptr stride) 'nbytes rows-b)
+                           (map 'host-off o-w 'ptr (+ gather-ptr (* stride 2)) 'nbytes wb))
+                     nil))
+           (s-tw (nth 0 slots))
+           (s-ac (nth 1 slots))
+           (fn-idx (if (= (c/etbeslot-dtype s-tw) (c/dt-bf16)) 23 24))
+           (step (if has-scat
+                   (p/make-launch-step fn-idx 256 n-dirty 1 1
+                     (list (c/etbeslot-addr s-tw) (c/etbeslot-addr s-ac)
+                           gather-ptr (+ gather-ptr (* stride 2)) (+ gather-ptr stride)
+                           n-dirty dim (get hp 'src-global-base) dst-base dst-cnt dst-loff))
+                   nil))
+           (dn-c (if (not (= apply-dense 0)) (dense-copies o-dn dense nil) nil)))
+      (map 'scatter-copies scat-c 'dense-copies dn-c 'step step))))

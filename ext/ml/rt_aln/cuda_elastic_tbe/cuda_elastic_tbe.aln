@@ -1,0 +1,1723 @@
+;;; ext/ml/rt_aln/cuda_elastic_tbe/cuda_elastic_tbe.aln -- Pure-Alien 8-GPU elastic
+;;; fault-tolerant giant-TBE RecSys training runtime (rt-aln-cuda-elastic-tbe-v1).
+;;;
+;;; Pure-Alien port of ext/ml/rt_cuda_elastic_tbe.h covering all 15
+;;; ETBE_* verbs, all 25 kernels from emit_elastic_tbe, exact error codes and
+;;; messages, delta checkpoint binary format (ETBD0001 v1), path confinement,
+;;; fatal CUDA poison semantics, live capture guards, and drain-before-free
+;;; teardown rules. Zero stored closures; static tag dispatch only.
+;;; The portable driver model drains its two-slot writer queue on wait/quiesce;
+;;; a production asynchronous worker adapter is outside this module.
+;;; Error precedence: the writer drain runs first and its ERR_IO is the
+;;; first error; a later shutdown capture query returning 700 or 906 never
+;;; wipes last-err, so both errors stay observable via the returned ERR_IO
+;;; plus poison plus last-err. The writer drain still waits for queued events
+;;; and writes files after poison via raw calls with no context preamble,
+;;; matching C, while all other session operations stay closed. Capture
+;;; refusals are typed (capref . rc) values plus a wrote count, never
+;;; substring matches, and an empty APPLY (no sparse or dense copies) skips
+;;; its final sync during capture. The raw writer path stays narrow: the
+;;; owning session may run only event-sync, fs-write-atomic, and clock-ms,
+;;; and the drain itself also checks ownership, so a wrong owner or any
+;;; other operation refuses before the driver sees a call.
+;;; Shutdown timing differs by what the drain found. When a writer write
+;;; fails (for example 5) and the capture query then refuses with 906,
+;;; shutdown finishes teardown in that same call for a single 906 (not
+;;; lasting capture) and keeps last-err, rather than stranding the first
+;;; error. After a clean write plus a 906 refusal, the drain has already
+;;; released the path reservations of finished snapshots, so shutdown
+;;; returns the refusal while keeping the GPU resources held. A second
+;;; shutdown call releases those resources once capture ends.
+
+(module cuda_elastic_tbe
+  (import cuda_elastic_tbe_common :as c)
+  (import cuda_elastic_tbe_plan :as p)
+  (import cuda_elastic_tbe_ckpt :as k)
+  (import str :as s)
+
+  (export
+    etbe-ensure-mod! etbe-ensure-devbuf! etbe-quiesce! etbe-dckpt-ensure!
+    etbe-drain-dckpt-queue! etbe-shutdown! etbe-teardown!
+    etbe-dispatch! etbe-try-dispatch! etbe-exec-p2p!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal delta slot accessors
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the delta slot struct for sidx 0 or 1.
+  (def- get-dslot ((s c/EtbeSession) (sidx int)) -> c/EtbeDeltaSlot
+    (if (= sidx 0) (c/sg s 'dslot0) (c/sg s 'dslot1)))
+
+  (def- set-dslot ((s c/EtbeSession) (sidx int) (ds c/EtbeDeltaSlot)) -> c/EtbeSession
+    (c/sp s (if (= sidx 0) 'dslot0 'dslot1) ds))
+
+  (def- get-slot-busy ((s c/EtbeSession) (sidx int)) -> bool
+    (not (null (c/sg s (if (= sidx 0) 'slot-busy0 'slot-busy1)))))
+
+  (def- set-slot-busy ((s c/EtbeSession) (sidx int) (b bool)) -> c/EtbeSession
+    (c/sp s (if (= sidx 0) 'slot-busy0 'slot-busy1) b))
+
+  (def- clear-ev-pending ((s c/EtbeSession)) -> c/EtbeSession
+    (let* ((d0 (get-dslot s 0))
+           (d1 (get-dslot s 1))
+           (nd0 (c/make-etbedeltaslot
+                  (c/etbedeltaslot-pref d0) (c/etbedeltaslot-hdr d0)
+                  (c/etbedeltaslot-dense-sizes d0) (c/etbedeltaslot-max-dirty d0)
+                  (c/etbedeltaslot-pinned-cap d0) (c/etbedeltaslot-pinned-buf d0)
+                  (c/etbedeltaslot-pinned-is-cu d0) (c/etbedeltaslot-ev-d2h d0) nil))
+           (nd1 (c/make-etbedeltaslot
+                  (c/etbedeltaslot-pref d1) (c/etbedeltaslot-hdr d1)
+                  (c/etbedeltaslot-dense-sizes d1) (c/etbedeltaslot-max-dirty d1)
+                  (c/etbedeltaslot-pinned-cap d1) (c/etbedeltaslot-pinned-buf d1)
+                  (c/etbedeltaslot-pinned-is-cu d1) (c/etbedeltaslot-ev-d2h d1) nil)))
+      (set-dslot (set-dslot s 0 nd0) 1 nd1)))
+
+  (def- set-dslot-ev-pending ((s c/EtbeSession) (sidx int) (pend bool)) -> c/EtbeSession
+    (let ((d (get-dslot s sidx)))
+      (set-dslot s sidx
+                 (c/make-etbedeltaslot
+                   (c/etbedeltaslot-pref d) (c/etbedeltaslot-hdr d)
+                   (c/etbedeltaslot-dense-sizes d) (c/etbedeltaslot-max-dirty d)
+                   (c/etbedeltaslot-pinned-cap d) (c/etbedeltaslot-pinned-buf d)
+                   (c/etbedeltaslot-pinned-is-cu d) (c/etbedeltaslot-ev-d2h d) pend))))
+
+  (def- set-dslot-ev ((s c/EtbeSession) (sidx int) (ev int)) -> c/EtbeSession
+    (let ((d (get-dslot s sidx)))
+      (set-dslot s sidx
+                 (c/make-etbedeltaslot
+                   (c/etbedeltaslot-pref d) (c/etbedeltaslot-hdr d)
+                   (c/etbedeltaslot-dense-sizes d) (c/etbedeltaslot-max-dirty d)
+                   (c/etbedeltaslot-pinned-cap d) (c/etbedeltaslot-pinned-buf d)
+                   (c/etbedeltaslot-pinned-is-cu d) ev nil))))
+
+  (def- set-dslot-pin ((s c/EtbeSession) (sidx int) (buf any) (cap int) (is-cu bool)) -> c/EtbeSession
+    (let ((d (get-dslot s sidx)))
+      (set-dslot s sidx
+                 (c/make-etbedeltaslot
+                   (c/etbedeltaslot-pref d) (c/etbedeltaslot-hdr d)
+                   (c/etbedeltaslot-dense-sizes d) (c/etbedeltaslot-max-dirty d)
+                   cap buf is-cu (c/etbedeltaslot-ev-d2h d) (c/etbedeltaslot-ev-pending d)))))
+
+  (def- dslot-pinned-cap-min ((s c/EtbeSession)) -> int
+    (let ((d0 (get-dslot s 0)) (d1 (get-dslot s 1)))
+      (p/pinned-cap (not (null (c/etbedeltaslot-pinned-buf d0)))
+                    (c/etbedeltaslot-pinned-cap d0)
+                    (not (null (c/etbedeltaslot-pinned-buf d1)))
+                    (c/etbedeltaslot-pinned-cap d1))))
+
+  (def- qop-apply ((s c/EtbeSession) (mode int) (slot-val int)) -> any
+    (let* ((res (p/dckpt-qop mode (c/sg s 'q-slots) (c/sg s 'q-head) (c/sg s 'q-count) slot-val))
+           (rc (car res))
+           (rest (cdr res)))
+      (if (< rc 0)
+        (cons rc s)
+        (let* ((nqs (car rest))
+               (hc (cdr rest))
+               (s1 (c/sp (c/sp (c/sp s 'q-slots nqs) 'q-head (car hc)) 'q-count (cdr hc))))
+          (cons rc s1)))))
+
+  ;; True for a typed capture refusal value (capref . rc) from the guard.
+  ;; rc is -1 for session flags, 906 for implicit capture, or the live
+  ;; driver state, so a non-numeric tail is not a refusal. Never inspects
+  ;; error strings.
+  (def- capref-p ((v any)) -> bool
+    (and (pairp v) (eq (car v) 'capref) (numberp (cdr v))))
+
+  (def- (now-ms! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d)) -> (c/EtbeResult d) !e
+    (let* ((r (c/etbe-boundary! s driver 'clock-ms nil))
+           (val (if (null (c/re r)) (cdr (c/rv r)) 0.0)))
+      (c/etbe-result (c/rs r) (c/rd r) (if (f64p val) val 0.0) (c/re r) "")))
+
+  ;; Writer clock: raw with no context preamble, for the drain only. File
+  ;; timing never depends on the CUDA context once the event is complete.
+  (def- (writer-now-ms! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d)) -> (c/EtbeResult d) !e
+    (let* ((r (c/etbe-writer-call! s driver 'clock-ms nil))
+           (val (if (null (c/re r)) (cdr (c/rv r)) 0.0)))
+      (c/etbe-result (c/rs r) (c/rd r) (if (f64p val) val 0.0) (c/re r) "")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Module loading (all 25 kernels directly from emit_elastic_tbe)
+  ;; ---------------------------------------------------------------------------
+
+  (def- (load-fns-loop! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (mod int) (idx int) (names list) (fns map))
+      -> (c/EtbeResult d) !e
+    (if (null names)
+      (c/etbe-result (c/sp s 'fns fns) driver fns nil "")
+      (let* ((nm (car names))
+             (r (c/etbe-boundary! s driver 'mod-get-fn (list mod nm))))
+        (if (not (null (c/re r)))
+          (let* ((s1 (c/rs r))
+                 (d1 (c/rd r))
+                 (rc (if (pairp (c/rv r)) (car (c/rv r)) -1))
+                 (ferr (if (c/etbe-err-p (c/re r))
+                         (if (equal (c/etbe-err-code (c/re r)) "ERR_SESSION_POISONED")
+                           (c/re r)
+                           (c/etbe-fail "ERR_CUDA" (cat "ETBE missing kernel " nm " (" (str rc) ")")))
+                         (c/etbe-fail "ERR_CUDA" (cat "ETBE missing kernel " nm))))
+                 (ur (c/etbe-cleanup-call! s1 d1 ferr 'mod-unload (list mod)))
+                 ;; C contract: a rolled-back module is never installed in the
+                 ;; session until every kernel loaded; retain no dead handle.
+                 (s2 (c/rs ur)))
+            (c/etbe-result s2 (c/rd ur) nil (c/re ur) ""))
+          (let ((fh (cdr (c/rv r))))
+            (if (not (c/handle-p fh))
+              (let* ((ferr (c/etbe-fail "ERR_CUDA" (cat "ETBE missing kernel " nm " (0)")))
+                     (ur (c/etbe-cleanup-call! (c/rs r) (c/rd r) ferr 'mod-unload (list mod)))
+                     (s2 (c/rs ur)))
+                (c/etbe-result s2 (c/rd ur) nil (c/re ur) ""))
+              (load-fns-loop! (c/rs r) (c/rd r) mod (+ idx 1) (cdr names) (put fns idx fh))))))))
+
+  ;; Loads the ETBE module into session context once; returns (EtbeResult d) with mod handle.
+  (def (etbe-ensure-mod! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d)) -> (c/EtbeResult d) !e
+    (let* ((loaded (and (not (null (c/sg s 'loaded))) (c/handle-p (c/sg s 'mod))))
+           (same-ctx (= (c/sg s 'mod-ctx) (c/sg s 'ctx)))
+           (cap (or (not (null (c/sg s 'is-capturing))) (not (null (c/sg s 'capture-stuck)))))
+           (act (p/lifecycle-ensure-mod (c/etbe-cu-live-p s) loaded same-ctx cap)))
+      (cond
+        ((= act 0) (c/etbe-result s driver (c/sg s 'mod) nil ""))
+        ((= act -1) (c/etbe-result s driver nil (c/etbe-fail "ERR_UNSUPPORTED" "ETBE requires live CUDA runtime") ""))
+        ((= act -2) (c/etbe-result s driver nil (c/etbe-fail "ERR_CUDA" "ETBE state is bound to a different CUDA context") ""))
+        ((= act -3) (c/etbe-result s driver nil (c/etbe-fail "ERR_INVALID_ARG" "ETBE module must be loaded before CUDA Graph capture (call ETBE_PREPARE)") ""))
+        (t
+         (let ((ptx-r (c/etbe-module-ptx-result)))
+           (if (eq (car ptx-r) 'err)
+             (c/etbe-result s driver nil (c/etbe-fail "ERR_NO_CUDA" (cat "ETBE PTX generation failed: " (str (cdr ptx-r)))) "")
+             (let ((lr (c/etbe-boundary! s driver 'mod-load (list (cdr ptx-r)))))
+               (if (not (null (c/re lr)))
+                 (let ((rc (if (pairp (c/rv lr)) (car (c/rv lr)) -1)))
+                   (c/etbe-result (c/rs lr) (c/rd lr) nil
+                     (if (equal (c/etbe-err-code (c/re lr)) "ERR_SESSION_POISONED")
+                       (c/re lr)
+                       (if (capref-p (c/rv lr))
+                         (c/re lr)
+                         (c/etbe-fail "ERR_CUDA" (cat "ETBE cuModuleLoadData failed (" (str rc) ")"))))
+                     ""))
+                 (let ((mod (cdr (c/rv lr))))
+                   (if (not (c/handle-p mod))
+                     (c/etbe-result (c/rs lr) (c/rd lr) nil
+                       (c/etbe-fail "ERR_CUDA" "ETBE cuModuleLoadData failed (0)") "")
+                     (let* ((names (c/etbe-kernel-names))
+                            (fr (load-fns-loop! (c/rs lr) (c/rd lr) mod 0 names (map))))
+                       (if (not (null (c/re fr)))
+                         fr
+                         (let ((s1 (c/sp (c/sp (c/sp (c/rs fr) 'mod mod)
+                                               'mod-ctx (c/sg (c/rs fr) 'ctx))
+                                         'loaded t)))
+                           (c/etbe-result s1 (c/rd fr) mod nil ""))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Stream draining / quiesce and persistent device buffer management
+  ;; ---------------------------------------------------------------------------
+
+  ;; Drains queued background writes (calling event-sync -> write -> path-release).
+  (def (etbe-drain-dckpt-queue! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d)) -> (c/EtbeResult d) !e
+    ;; The writer drain runs even after session poison, exactly like the C
+    ;; writer thread: it still waits for each queued event and writes each
+    ;; snapshot file to disk via raw writer calls (no context preamble), while
+    ;; its path reservation is always released (host-only, poison-safe). All
+    ;; other session operations stay closed. Ownership still binds here,
+    ;; healthy or poisoned, so a wrong owner refuses with ERR_INVALID_ARG
+    ;; and zero driver calls while the queue stays intact.
+    (cond
+      ((or (<= (c/sg s 'owner-id) 0)
+           (not (= (c/sg s 'owner-id) (c/sg s 'request-owner-id))))
+       (c/etbe-result s driver nil (c/etbe-fail "ERR_INVALID_ARG" "invalid ETBE session owner") ""))
+      ((<= (c/sg s 'q-count) 0) (c/etbe-result s driver nil nil ""))
+      (t
+       (let* ((qr (qop-apply s 0 0))
+              (sidx (car qr))
+              (s1 (cdr qr)))
+         (if (< sidx 0)
+           (c/etbe-result s1 driver nil nil "")
+           (let* ((ds (get-dslot s1 sidx))
+                  (pref (c/etbedeltaslot-pref ds))
+                  (ev (c/etbedeltaslot-ev-d2h ds))
+                  (t0r (writer-now-ms! s1 driver))
+                  (d1 (c/rd t0r))
+                  (t0 (c/rv t0r))
+                  (wr (write-one-slot! (c/rs t0r) d1 ds ev pref))
+                  (s2 (c/rs wr))
+                  (d2 (c/rd wr))
+                  (werr (c/re wr))
+                  (t1r (writer-now-ms! s2 d2))
+                  (d3 (c/rd t1r))
+                  (disk-ms (f64- (c/rv t1r) t0))
+                  ;; Path release is not a CUDA call; always run it.
+                  (release (if (not (null pref))
+                             (c/etbe-cleanup-call! (c/rs t1r) d3 werr 'path-release (list pref))
+                             (c/etbe-result (c/rs t1r) d3 nil werr "")))
+                  (s3 (c/rs release))
+                  (d4 (c/rd release))
+                  (s4 (set-slot-busy s3 sidx nil))
+                  (s5 (c/sp s4 'last-disk-ms disk-ms))
+                  (s6 (if (and (not (null werr)) (= (len (c/sg s5 'last-err)) 0))
+                        (c/sp s5 'last-err (c/etbe-err-msg werr))
+                        s5)))
+             (etbe-drain-dckpt-queue! s6 d4)))))))
+
+  (def- (write-one-slot! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (ds c/EtbeDeltaSlot) (ev int) (pref any))
+      -> (c/EtbeResult d) !e
+    (cond
+      ((or (not (c/etbe-cu-live-p s)) (not (c/handle-p ev)))
+       (c/etbe-result s driver nil
+         (c/etbe-fail "ERR_IO" "delta D2H completion event unavailable") ""))
+      ;; Writer syncs only this slot event (C parity) via a raw call with no
+      ;; context preamble. No lane or all-lane stream drain, so a busy peer
+      ;; lane cannot block WAIT and capture-held WAIT still completes its file.
+      (t
+       (let* ((er (c/etbe-writer-call! s driver 'event-sync (list ev))))
+         (if (not (null (c/re er)))
+           (let ((rc (if (pairp (c/rv er)) (car (c/rv er)) -1)))
+             (c/etbe-result (c/rs er) (c/rd er) nil
+               (c/etbe-fail (if (equal (c/etbe-err-code (c/re er)) "ERR_SESSION_POISONED")
+                              "ERR_SESSION_POISONED" "ERR_IO")
+                            (cat "delta D2H event sync failed (" (str rc) ")"))
+               ""))
+           (let* ((s1 (c/rs er))
+                  (d1 (c/rd er))
+                  (hdr (c/etbedeltaslot-hdr ds))
+                  (dsz (c/etbedeltaslot-dense-sizes ds))
+                  (md (c/etbedeltaslot-max-dirty ds))
+                  (ev-raw (cdr (c/rv er)))
+                  ;; Plain cuEventSynchronize returns only a status; read
+                  ;; the pinned host buffer by offset as a fallback.
+                  (ev-val (if (mapp ev-raw) ev-raw
+                            (c/etbedeltaslot-pinned-buf ds))))
+             (if (or (not (mapp ev-val))
+                     (not (numberp (get ev-val 'raw-dirty-cnt)))
+                     (not (stringp (get ev-val 'rows-b)))
+                     (not (stringp (get ev-val 'acc-b)))
+                     (not (stringp (get ev-val 'w-b)))
+                     (not (stringp (get ev-val 'dense-b))))
+               (c/etbe-result s1 d1 nil
+                 (c/etbe-fail "ERR_IO" "delta D2H section map missing") "")
+               (let* ((staged ev-val)
+                  (raw-cnt (get staged 'raw-dirty-cnt))
+                  (rows-b (get staged 'rows-b))
+                  (acc-b (get staged 'acc-b))
+                  (w-b (get staged 'w-b))
+                  (dn-b (get staged 'dense-b))
+                  (pw (k/plan-write hdr dsz md raw-cnt rows-b acc-b w-b dn-b)))
+             (if (eq (car pw) 'err)
+               (c/etbe-result s1 d1 nil (c/etbe-fail "ERR_IO" (cdr pw)) "")
+               (let* ((bytes (cdr (cdr pw)))
+                      (seq (+ (c/sg s1 'tmp-seq) 1))
+                      (s2 (c/sp s1 'tmp-seq seq))
+                      (wr (c/etbe-writer-call! s2 d1 'fs-write-atomic (list pref seq bytes))))
+                 (if (not (null (c/re wr)))
+                   (c/etbe-result (c/rs wr) (c/rd wr) nil
+                     (c/etbe-fail "ERR_IO" (cat "write delta payload failed (" (c/etbe-err-msg (c/re wr)) ")")) "")
+                   (c/etbe-result (c/rs wr) (c/rd wr) t nil ""))))))))))))
+
+  ;; Drain every stream with outstanding work, plus the owning compute/copy streams.
+  (def- (drain-streams! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (streams list)) -> (c/EtbeResult d) !e
+    (if (null streams) (c/etbe-result s driver t nil "")
+      (let ((r (c/etbe-boundary! s driver 'stream-sync (list (car streams)))))
+        (if (not (null (c/re r))) r
+          (drain-streams! (c/rs r) (c/rd r) (cdr streams))))))
+
+  ;; Drains queued background writers, copy stream, and compute stream.
+  ;; Required before freeing/growing the gather buffer or overwriting it via H2D.
+  (def (etbe-quiesce! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d)) -> (c/EtbeResult d) !e
+    ;; Wrong owner refuses at once with zero driver calls so the right
+    ;; owner can keep working on the healthy session.
+    (if (or (<= (c/sg s 'owner-id) 0)
+            (not (= (c/sg s 'owner-id) (c/sg s 'request-owner-id))))
+      (c/etbe-result s driver nil (c/etbe-fail "ERR_INVALID_ARG" "invalid ETBE session owner") "")
+      (let* ((qr (etbe-drain-dckpt-queue! s driver))
+             (s1 (c/rs qr))
+             (d1 (c/rd qr)))
+        (if (not (= (c/sg s1 'poison) 0))
+          (c/etbe-result s1 d1 nil (c/etbe-fail "ERR_SESSION_POISONED" "CUDA session is poisoned") "")
+          (let* ((cs (c/sg s1 'copy-stream))
+                 (st (c/sg s1 'stream))
+                 (all (map-fold (lambda (acc key val) (put acc key t))
+                        (c/sg s1 'owning-streams)
+                        (c/sg s1 'busy-streams)))
+                 (streams (map-fold (lambda (acc key val) (cons key acc)) nil all))
+                 (r (drain-streams! s1 d1 streams)))
+            (if (not (null (c/re r))) r
+              (c/etbe-result (clear-ev-pending (c/rs r)) (c/rd r) t nil "")))))))
+
+  ;; Ensures persistent scratch or gather buffer holds at least need bytes (256B aligned).
+  (def (etbe-ensure-devbuf! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (which sym) (need int) (quiesce bool) (tag str))
+      -> (c/EtbeResult d) !e
+    (let* ((ptr-k (if (eq which 'scratch) 'scratch-ptr 'gather-ptr))
+           (cap-k (if (eq which 'scratch) 'scratch-cap 'gather-cap))
+           (cur-ptr (c/sg s ptr-k))
+           (cur-cap (c/sg s cap-k))
+           (cap-flag (or (not (null (c/sg s 'is-capturing))) (not (null (c/sg s 'capture-stuck)))))
+           (psz (p/devbuf-plan need cur-cap (c/handle-p cur-ptr) cap-flag)))
+      (cond
+        ((= psz 0) (c/etbe-result s driver cur-ptr nil ""))
+        ((= psz -1)
+         (c/etbe-result s driver nil
+           (c/etbe-fail "ERR_INVALID_ARG"
+                        (cat "ETBE " tag " cannot grow during CUDA Graph capture (need="
+                             (str need) " cap=" (str cur-cap) ")")) ""))
+        ((< psz 0)
+         (c/etbe-result s driver nil
+           (c/etbe-fail "ERR_OOM" (cat "ETBE " tag " alloc failed (" (str need) " bytes)")) ""))
+        (t
+         ;; Drain before freeing old buffer.
+         (let* ((dr (if (c/handle-p cur-ptr)
+                      (etbe-quiesce! s driver)
+                      (c/etbe-result s driver nil nil ""))))
+           (if (not (null (c/re dr)))
+             dr
+             (let* ((fr (if (c/handle-p cur-ptr)
+                          (c/etbe-boundary! (c/rs dr) (c/rd dr) 'mem-free (list cur-ptr))
+                          (c/etbe-result (c/rs dr) (c/rd dr) nil nil ""))))
+               (if (not (null (c/re fr)))
+                 fr
+                 (let* ((s1 (c/sp (c/sp (c/rs fr) ptr-k 0) cap-k 0))
+                        (ar (c/etbe-boundary! s1 (c/rd fr) 'mem-alloc (list psz))))
+                   (if (not (null (c/re ar)))
+                     (let ((code (if (equal (c/etbe-err-code (c/re ar)) "ERR_SESSION_POISONED")
+                                   "ERR_SESSION_POISONED" "ERR_OOM")))
+                       (c/etbe-result (c/rs ar) (c/rd ar) nil
+                         (c/etbe-fail code (cat "ETBE " tag " alloc failed (" (str psz) " bytes)")) ""))
+                     (let ((nptr (cdr (c/rv ar))))
+                       (if (not (c/handle-p nptr))
+                         (c/etbe-result (c/rs ar) (c/rd ar) nil
+                           (c/etbe-fail "ERR_OOM" (cat "ETBE " tag " alloc failed (" (str psz) " bytes)")) "")
+                         (let ((s2 (c/sp (c/sp (c/rs ar) ptr-k nptr) cap-k psz)))
+                           (c/etbe-result s2 (c/rd ar) nptr nil ""))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Launch execution and scratch offset patching
+  ;; ---------------------------------------------------------------------------
+
+  (def- patch-scratch-arg ((arg any) (base int)) -> any
+    (if (and (pairp arg) (eq (car arg) 'scratch-off))
+      (+ base (cdr arg))
+      arg))
+
+  (def- patch-scratch-list ((xs list) (base int)) -> list
+    (if (null xs) nil (cons (patch-scratch-arg (car xs) base) (patch-scratch-list (cdr xs) base))))
+
+  (def- patch-fills ((fs list) (base int)) -> list
+    (if (null fs) nil
+      (let ((f (car fs)))
+        (cons (put f 'ptr (patch-scratch-arg (get f 'ptr) base))
+              (patch-fills (cdr fs) base)))))
+
+  (def- patch-steps ((steps list) (base int)) -> list
+    (if (null steps) nil
+      (let ((st (car steps)))
+        (cons (put st 'params (patch-scratch-list (get st 'params) base))
+              (patch-steps (cdr steps) base)))))
+
+  (def- (run-fills! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (fills list) (verb str)) -> (c/EtbeResult d) !e
+    (if (null fills)
+      (c/etbe-result s driver t nil "")
+      (let* ((f (car fills))
+             (dst (get f 'ptr))
+             (val (get f 'val))
+             (n (get f 'n)))
+        (if (not (c/handle-p dst))
+          (c/etbe-result s driver nil (c/etbe-fail "ERR_CUDA" (cat verb " memset failed")) "")
+          (let ((mr (c/etbe-boundary! s driver 'memset-d32-async
+                                      (list dst val n (c/sg s 'stream)))))
+            (if (not (null (c/re mr)))
+              (c/etbe-result (c/rs mr) (c/rd mr) nil
+                (if (equal (c/etbe-err-code (c/re mr)) "ERR_SESSION_POISONED")
+                  (c/re mr)
+                  (c/etbe-fail "ERR_CUDA" (cat verb " memset failed")))
+                "")
+              (run-fills! (c/rs mr) (c/rd mr) (cdr fills) verb)))))))
+
+  ;; C kernels receive float32 values even though wire parsing validates doubles.
+  (def- narrow-params ((xs list)) -> list
+    (if (null xs) nil
+      (cons (if (f64p (car xs)) (f32-bits->f64 (f64->f32-bits (car xs))) (car xs))
+            (narrow-params (cdr xs)))))
+
+  (def- (submit-steps! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (steps list)) -> (c/EtbeResult d) !e
+    (if (null steps)
+      (c/etbe-result s driver t nil "")
+      (let* ((st (car steps))
+             (fn-idx (get st 'fn))
+             (fn-h (get (c/sg s 'fns) fn-idx)))
+        (if (not (c/handle-p fn-h))
+          (c/etbe-result s driver nil
+            (c/etbe-fail "ERR_CUDA" (cat "ETBE " (c/etbe-kernel-tag fn-idx) " launch failed (0)")) "")
+          (let ((lr (c/etbe-boundary! s driver 'launch
+                      (list fn-h (get st 'gx) (get st 'gy) (get st 'gz)
+                            (get st 'bx) 1 1 0 (c/sg s 'stream) (narrow-params (get st 'params))))))
+            (if (not (null (c/re lr)))
+              (let ((rc (if (pairp (c/rv lr)) (car (c/rv lr)) -1)))
+                (c/etbe-result (c/rs lr) (c/rd lr) nil
+                  (if (equal (c/etbe-err-code (c/re lr)) "ERR_SESSION_POISONED")
+                    (c/re lr)
+                    (c/etbe-fail "ERR_CUDA"
+                      (cat "ETBE " (c/etbe-kernel-tag fn-idx) " launch failed (" (str rc) ")")))
+                  ""))
+              (let ((s1 (c/sp (c/rs lr) 'cuda-launches (+ (c/sg (c/rs lr) 'cuda-launches) 1))))
+                (submit-steps! s1 (c/rd lr) (cdr steps)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Delta checkpoint engine init and teardown
+  ;; ---------------------------------------------------------------------------
+
+  (def- (release-dckpt-cuda! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (first-err any)) -> (c/EtbeResult d) !e
+    (let* ((td (p/lifecycle-teardown t (c/etbe-cu-live-p s) (not (= (c/sg s 'poison) 0))
+                                     (not (null (c/sg s 'is-capturing)))
+                                     (not (null (c/sg s 'capture-stuck)))
+                                     nil nil))
+           (cu-ok (not (null (get td 'cu-ok))))
+           (ev0 (c/etbedeltaslot-ev-d2h (get-dslot s 0)))
+           (ev1 (c/etbedeltaslot-ev-d2h (get-dslot s 1)))
+           (evc (c/sg s 'ev-compute))
+           (cs (c/sg s 'copy-stream))
+           (r0 (if (and cu-ok (c/handle-p ev0))
+                 (c/etbe-boundary! s driver 'event-destroy (list ev0))
+                 (c/etbe-result s driver nil nil "")))
+           (r1 (if (and cu-ok (c/handle-p ev1))
+                 (c/etbe-boundary! (c/rs r0) (c/rd r0) 'event-destroy (list ev1))
+                 r0))
+           (r2 (if (and cu-ok (c/handle-p evc))
+                 (c/etbe-boundary! (c/rs r1) (c/rd r1) 'event-destroy (list evc))
+                 r1))
+           (r3 (if (and cu-ok (c/handle-p cs))
+                 (c/etbe-boundary! (c/rs r2) (c/rd r2) 'stream-destroy (list cs))
+                 r2))
+           (e0 (c/etbe-preserve-err first-err (c/re r0)))
+           (e1 (c/etbe-preserve-err e0 (c/re r1)))
+           (e2 (c/etbe-preserve-err e1 (c/re r2)))
+           (e3 (c/etbe-preserve-err e2 (c/re r3)))
+           (s1 (c/sp (c/sp (set-dslot-ev (set-dslot-ev (c/rs r3) 0 (if (null (c/re r0)) 0 ev0))
+                                      1 (if (null (c/re r1)) 0 ev1))
+                           'ev-compute (if (null (c/re r2)) 0 evc))
+                     'copy-stream (if (null (c/re r3)) 0 cs))))
+      (c/etbe-result s1 (c/rd r3) nil e3 "")))
+
+  ;; Handles whose host-free failed, kept out of the slots so INIT/SNAP
+  ;; never reuse a buffer the driver may have freed.
+  (def- pin-retry-list ((s c/EtbeSession)) -> list
+    (let ((v (c/sg s 'pin-retry))) (if (null v) nil v)))
+
+  (def- pin-retry-drop-l ((xs list) (pb any) (acc list)) -> list
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (car xs) pb) (pin-retry-drop-l (cdr xs) pb acc))
+      (t (pin-retry-drop-l (cdr xs) pb (cons (car xs) acc)))))
+
+  (def- pin-retry-drop ((s c/EtbeSession) (pb any)) -> c/EtbeSession
+    (c/sp s 'pin-retry (pin-retry-drop-l (pin-retry-list s) pb nil)))
+
+  (def- (retry-pin! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (handles list) (first-err any)) -> (c/EtbeResult d) !e
+    (if (null handles)
+      (c/etbe-result s driver nil first-err "")
+      (let ((r (c/etbe-boundary! s driver 'host-free (list (car handles)))))
+        (if (null (c/re r))
+          (retry-pin! (pin-retry-drop (c/rs r) (car handles)) (c/rd r) (cdr handles)
+                      (c/etbe-preserve-err first-err (c/re r)))
+          (retry-pin! (c/rs r) (c/rd r) (cdr handles)
+                      (c/etbe-preserve-err first-err (c/re r)))))))
+
+  (def- (free-pinned-slot! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (sidx int) (first-err any)) -> (c/EtbeResult d) !e
+    (let* ((ds (get-dslot s sidx))
+           (pb (c/etbedeltaslot-pinned-buf ds)))
+      (if (null pb)
+        (c/etbe-result s driver nil first-err "")
+        (let* ((td (p/lifecycle-teardown t (c/etbe-cu-live-p s) (not (= (c/sg s 'poison) 0))
+                                         (not (null (c/sg s 'is-capturing)))
+                                         (not (null (c/sg s 'capture-stuck)))
+                                         (c/etbedeltaslot-pinned-is-cu ds)
+                                         (not (null (c/sg s 'has-host-alloc-syms)))))
+               (want-free (not (null (get td 'free-host-cu))))
+               (want-defer (not (null (get td 'defer-cu))))
+               (this-r (cond
+                         (want-free
+                          (c/etbe-boundary! s driver 'host-free (list pb)))
+                         (want-defer
+                          (c/etbe-boundary! s driver 'defer-stuck-handle (list pb)))
+                         (t (c/etbe-result s driver nil nil ""))))
+               ;; Decide retry from THIS call only, never a shared prior error.
+               (this-err (c/re this-r))
+               (preserved (c/etbe-preserve-err first-err this-err)))
+          ;; On THIS-call failure unlist and retain for retry; on success drop.
+          ;; Non-CU buffers have no driver handle and are simply cleared.
+          (if (not (null this-err))
+            (let* ((is-cu (not (null (c/etbedeltaslot-pinned-is-cu ds))))
+                   (s1 (set-dslot-pin (c/rs this-r) sidx nil 0 nil))
+                   ;; Only CU handles need a host-free retry; malloc buffers
+                   ;; were already abandoned by clearing the slot.
+                   (re (if (and is-cu (numberp pb)) (cons pb (pin-retry-list s1)) (pin-retry-list s1)))
+                   (s2 (c/sp s1 'pin-retry re)))
+              (c/etbe-result s2 (c/rd this-r) nil preserved ""))
+            (let* ((s1 (set-dslot-pin (c/rs this-r) sidx nil 0 nil))
+                   (s2 (pin-retry-drop s1 pb)))
+              (c/etbe-result s2 (c/rd this-r) nil preserved "")))))))
+
+  (def- (alloc-pinned-slot! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (sidx int) (pinned-bytes int)) -> (c/EtbeResult d) !e
+    (let* ((ds (get-dslot s sidx)))
+      (if (and (not (null (c/etbedeltaslot-pinned-buf ds)))
+               (>= (c/etbedeltaslot-pinned-cap ds) pinned-bytes))
+        (c/etbe-result s driver t nil "")
+        ;; Best-effort retry of earlier failed frees; never blocks growth
+        ;; except on poison.
+        (let* ((rp (retry-pin! s driver (pin-retry-list s) nil))
+               (s0 (if (= (c/sg (c/rs rp) 'poison) 0)
+                     (c/etbe-result (c/rs rp) (c/rd rp) nil nil "")
+                     rp))
+               (fr (if (not (null (c/re s0)))
+                     s0
+                     (free-pinned-slot! (c/rs s0) (c/rd s0) sidx nil))))
+          (if (not (null (c/re fr)))
+            fr
+            (let* ((s1 (c/rs fr))
+               (d1 (c/rd fr))
+               (try-cu (and (not (null (c/sg s1 'has-host-alloc-syms))) (c/etbe-cu-live-p s1)))
+               (ar (if try-cu
+                     (c/etbe-boundary! s1 d1 'host-alloc (list pinned-bytes))
+                     (c/etbe-result s1 d1 (cons 1 nil) nil ""))))
+          (cond
+            ((and try-cu (null (c/re ar)) (c/handle-p (cdr (c/rv ar))))
+             (c/etbe-result (set-dslot-pin (c/rs ar) sidx (cdr (c/rv ar)) pinned-bytes t)
+                            (c/rd ar) t nil ""))
+            ((and try-cu (equal (c/etbe-err-code (c/re ar)) "ERR_SESSION_POISONED"))
+             ar)
+            (t
+             ;; Fallback to non-CU host buffer (mirrors malloc fallback in rt_etbe_dckpt_ensure).
+             (let ((fb (list (map 'raw-dirty-cnt 0 'rows-b "" 'acc-b "" 'w-b "" 'dense-b "" 'cap pinned-bytes))))
+               (c/etbe-result (set-dslot-pin (c/rs ar) sidx fb pinned-bytes nil)
+                              (c/rd ar) t nil ""))))))))))
+
+  ;; Creates or reuses the copy stream plus compute and slot events. Handles
+  ;; retained from a partial earlier attempt are reused, never overwritten,
+  ;; so a later INIT or shutdown cannot orphan them.
+  (def- (dckpt-create! d !e :where (c/ElasticTbeDriver d !e)) ((s c/EtbeSession) (driver d)) -> (c/EtbeResult d) !e
+    (let* ((s0 (c/sp s 'has-host-alloc-syms t))
+           (old-cs (c/sg s 'copy-stream))
+           (old-evc (c/sg s 'ev-compute))
+           (old-ev0 (c/etbedeltaslot-ev-d2h (get-dslot s 0)))
+           (old-ev1 (c/etbedeltaslot-ev-d2h (get-dslot s 1)))
+           (sr (if (c/handle-p old-cs)
+                 (c/etbe-result s0 driver (cons 0 old-cs) nil "")
+                 (c/etbe-boundary! s0 driver 'stream-create (list 1))))
+           (e0r
+             (cond
+               ((not (null (c/re sr))) sr)
+               ((c/handle-p old-evc)
+                (c/etbe-result (c/rs sr) (c/rd sr) (cons 0 old-evc) nil ""))
+               (t
+                (c/etbe-boundary! (c/rs sr) (c/rd sr) 'event-create (list 2)))))
+           (e1r
+             (cond
+               ((not (null (c/re e0r))) e0r)
+               ((c/handle-p old-ev0)
+                (c/etbe-result (c/rs e0r) (c/rd e0r) (cons 0 old-ev0) nil ""))
+               (t
+                (c/etbe-boundary! (c/rs e0r) (c/rd e0r) 'event-create (list 3)))))
+           (e2r
+             (cond
+               ((not (null (c/re e1r))) e1r)
+               ((c/handle-p old-ev1)
+                (c/etbe-result (c/rs e1r) (c/rd e1r) (cons 0 old-ev1) nil ""))
+               (t
+                (c/etbe-boundary! (c/rs e1r) (c/rd e1r) 'event-create (list 3))))))
+      (if (not (null (c/re e2r)))
+        (let* ((ferr (if (equal (c/etbe-err-code (c/re e2r)) "ERR_SESSION_POISONED")
+                       (c/re e2r)
+                       (c/etbe-fail "ERR_CUDA" "ETBE_DELTA_CKPT_INIT: copy stream/event creation failed")))
+               (s-tmp (c/sp (c/sp (set-dslot-ev
+                                    (set-dslot-ev (c/rs e2r) 0
+                                      (if (and (null (c/re e1r)) (numberp (cdr (c/rv e1r))))
+                                        (cdr (c/rv e1r)) old-ev0))
+                                    1 (if (and (null (c/re e2r)) (numberp (cdr (c/rv e2r))))
+                                          (cdr (c/rv e2r)) old-ev1))
+                                  'ev-compute (if (and (null (c/re e0r)) (numberp (cdr (c/rv e0r))))
+                                                 (cdr (c/rv e0r)) old-evc))
+                            'copy-stream (if (and (null (c/re sr)) (numberp (cdr (c/rv sr))))
+                                            (cdr (c/rv sr)) old-cs))))
+          (release-dckpt-cuda! s-tmp (c/rd e2r) ferr))
+        (let* ((s1 (c/sp (c/sp (set-dslot-ev (set-dslot-ev (c/rs e2r) 0 (cdr (c/rv e1r)))
+                                               1 (cdr (c/rv e2r)))
+                                     'ev-compute (cdr (c/rv e0r)))
+                           'copy-stream (cdr (c/rv sr)))))
+          (c/etbe-result s1 (c/rd e2r) t nil "")))))
+
+  (def (etbe-dckpt-ensure! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (pinned-bytes int)) -> (c/EtbeResult d) !e
+    (let* ((cap (or (not (null (c/sg s 'is-capturing))) (not (null (c/sg s 'capture-stuck)))))
+           (rc (p/lifecycle-dckpt-ensure cap (c/etbe-cu-live-p s)
+                                         (not (null (c/sg s 'dckpt-init)))
+                                         (not (null (c/sg s 'has-dckpt-syms)))
+                                         pinned-bytes)))
+      (cond
+        ((= rc -1)
+         (c/etbe-result s driver nil
+           (c/etbe-fail "ERR_INVALID_ARG"
+             (cat "ETBE_DELTA_CKPT_INIT: invalid pinned_bytes (" (str pinned-bytes) ") or capturing")) ""))
+        ((= rc -2)
+         (c/etbe-result s driver nil
+           (c/etbe-fail "ERR_UNSUPPORTED"
+             "ETBE_DELTA_CKPT_INIT: CUDA stream/event entry points unavailable") ""))
+        (t
+         (let* ((init-r
+                  (if (= rc 1)
+                    (dckpt-create! s driver)
+                    (c/etbe-result s driver t nil ""))))
+           (if (not (null (c/re init-r)))
+             init-r
+             (let* ((s1 (c/sp (c/rs init-r) 'dckpt-init t))
+                    ;; Quiesce only when existing pinned buffers are replaced.
+                    (b0 (c/etbedeltaslot-pinned-buf (get-dslot s1 0)))
+                    (b1 (c/etbedeltaslot-pinned-buf (get-dslot s1 1)))
+                    (need-q (or (and (not (null b0)) (< (c/etbedeltaslot-pinned-cap (get-dslot s1 0)) pinned-bytes))
+                                (and (not (null b1)) (< (c/etbedeltaslot-pinned-cap (get-dslot s1 1)) pinned-bytes))))
+                    ;; Drain owning streams and lanes before growing pinned
+                    ;; memory, matching rt_etbe_quiesce in the C runtime.
+                    (dr (if need-q (etbe-quiesce! s1 (c/rd init-r)) (c/etbe-result s1 (c/rd init-r) t nil "")))
+                    (p0 (if (null (c/re dr))
+                          (alloc-pinned-slot! (c/rs dr) (c/rd dr) 0 pinned-bytes) dr))
+                    (p1 (if (null (c/re p0))
+                          (alloc-pinned-slot! (c/rs p0) (c/rd p0) 1 pinned-bytes) p0)))
+               p1)))))))
+
+  ;; Destroys owned communication lanes after the common quiesce barrier.
+  ;; A lane whose destroy fails stays in lane-streams so a retry frees it.
+  (def- (destroy-lanes! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (pairs list) (first-err any)) -> (c/EtbeResult d) !e
+    (if (null pairs)
+      (c/etbe-result s driver nil first-err "")
+      (let* ((id-st (car pairs))
+             (r (c/etbe-boundary! s driver 'stream-destroy (list (cdr id-st))))
+             (ok (null (c/re r)))
+             (s1 (if ok
+                   (c/sp (c/rs r) 'lane-streams
+                     (map-del (c/sg (c/rs r) 'lane-streams) (car id-st)))
+                   (c/rs r)))
+             (err (c/etbe-preserve-err first-err (c/re r))))
+        (destroy-lanes! s1 (c/rd r) (cdr pairs) err))))
+
+  ;; Full safe teardown: drain writer queue & streams, free pinned buffers (or defer if stuck),
+  ;; destroy events/stream, free scratch/gather, unload module (or defer if stuck).
+  ;; On drain failure, quarantines and frees nothing.
+  (def (etbe-shutdown! d !e :where (c/ElasticTbeDriver d !e)) ((s c/EtbeSession) (driver d)) -> (c/EtbeResult d) !e
+    ;; Wrong owner refuses at once with zero driver calls so the right
+    ;; owner can keep working on the healthy session.
+    (if (or (<= (c/sg s 'owner-id) 0)
+            (not (= (c/sg s 'owner-id) (c/sg s 'request-owner-id))))
+      (c/etbe-result s driver nil (c/etbe-fail "ERR_INVALID_ARG" "invalid ETBE session owner") "")
+      ;; Drain the writer queue FIRST, matching C rt_etbe_shutdown which joins
+      ;; the writer after draining queued snapshots. Only then run the
+      ;; capture-state query below, so queued SNAPs whose copies can complete
+      ;; are written to disk even when the shutdown query faults and poisons.
+      ;; The first error is still reported: drain IO failures stay in last-err
+      ;; for the drained teardown, and a guard failure becomes the seed error.
+      (let* ((wr (etbe-drain-dckpt-queue! s driver))
+             (s0 (c/rs wr))
+             (d0 (c/rd wr)))
+        ;; Stuck capture and session poison bypass the guard so the unified
+        ;; teardown list still runs (after poison every CUDA step refuses via
+        ;; the boundary while host steps such as path-release proceed).
+        ;; Live driver capture still refuses. An already-poisoned session
+        ;; carries its poison as the seed so teardown reports poison (not a
+        ;; later unload-skipped ERR_CUDA) after a successful writer drain.
+        (if (or (not (null (c/sg s0 'capture-stuck))) (not (= (c/sg s0 'poison) 0)))
+          (shutdown-drained! s0 d0 (if (not (= (c/sg s0 'poison) 0))
+                                     (c/etbe-fail "ERR_SESSION_POISONED" "CUDA session is poisoned")
+                                     nil))
+          (let ((guard (c/etbe-capture-guard! s0 d0 'ETBE_TEARDOWN (c/sg s0 'stream))))
+            ;; A fatal capture-state query (for example 700) poisons the session
+            ;; inside the guard. Never leak queued SNAP path refs on that path:
+            ;; run the poisoned teardown so the writer drain releases them. A
+            ;; refused capture (for example 906) after a drain IO failure still
+            ;; reports the first ERR_IO via the drained teardown, never the
+            ;; later refusal, so the first error wins immediately.
+            (cond
+              ((and (not (null (c/re guard))) (not (= (c/sg (c/rs guard) 'poison) 0)))
+               (shutdown-drained! (c/rs guard) (c/rd guard) (c/re guard)))
+              ((not (null (c/re guard)))
+               (let ((le (c/sg (c/rs guard) 'last-err)))
+                 (if (and (stringp le) (> (len le) 0))
+                   (shutdown-drained! (c/rs guard) (c/rd guard) (c/re guard))
+                   guard)))
+              (t (shutdown-drained! (c/rs guard) (c/rd guard) nil))))))))
+
+  ;; Releases pinned, events, lanes and device buffers after the quiesce
+  ;; barrier, clearing only handles whose free actually succeeded.
+  (def- (shutdown-release! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (first-err any)) -> (c/EtbeResult d) !e
+    (let* ((rp (retry-pin! s driver (pin-retry-list s) first-err))
+           (p0 (free-pinned-slot! (c/rs rp) (c/rd rp) 0 (c/re rp)))
+           (p1 (free-pinned-slot! (c/rs p0) (c/rd p0) 1 (c/re p0)))
+           (rc0 (release-dckpt-cuda! (c/rs p1) (c/rd p1) (c/re p1)))
+           (lanes (map-fold (lambda (acc id st) (cons (cons id st) acc))
+                             nil (c/sg (c/rs rc0) 'lane-streams)))
+           (rc (destroy-lanes! (c/rs rc0) (c/rd rc0) lanes (c/re rc0)))
+           (s1 (c/rs rc))
+           (d1 (c/rd rc))
+           (e1 (c/re rc))
+           (td (p/lifecycle-teardown t (c/etbe-cu-live-p s1)
+                                     (not (= (c/sg s1 'poison) 0))
+                                     (not (null (c/sg s1 'is-capturing)))
+                                     (not (null (c/sg s1 'capture-stuck)))
+                                     nil nil))
+           (cu-ok (not (null (get td 'cu-ok))))
+           (sp0 (c/sg s1 'scratch-ptr))
+           (gp0 (c/sg s1 'gather-ptr))
+           (modv (c/sg s1 'mod))
+           (fr0 (if (and cu-ok (c/handle-p sp0))
+                  (c/etbe-boundary! s1 d1 'mem-free (list sp0))
+                  (c/etbe-result s1 d1 (cons 0 nil)
+                                   (if (c/handle-p sp0)
+                                     (c/etbe-fail "ERR_CUDA" "ETBE mem-free skipped") nil) "")))
+           (e2 (c/etbe-preserve-err e1 (c/re fr0)))
+           (fr1 (if (and cu-ok (c/handle-p gp0))
+                  (c/etbe-boundary! (c/rs fr0) (c/rd fr0) 'mem-free (list gp0))
+                  (c/etbe-result (c/rs fr0) (c/rd fr0) (cons 0 nil)
+                                   (if (c/handle-p gp0)
+                                     (c/etbe-fail "ERR_CUDA" "ETBE mem-free skipped") nil) "")))
+           (e3 (c/etbe-preserve-err e2 (c/re fr1)))
+           (mr (cond
+                 ((and cu-ok (c/handle-p modv))
+                  (c/etbe-boundary! (c/rs fr1) (c/rd fr1) 'mod-unload (list modv)))
+                 ((and (not (null (get td 'cap-blk))) (c/handle-p modv))
+                  (c/etbe-boundary! (c/rs fr1) (c/rd fr1) 'defer-stuck-handle (list modv)))
+                 ((not (c/handle-p modv))
+                  (c/etbe-result (c/rs fr1) (c/rd fr1) nil nil ""))
+                 (t (c/etbe-result (c/rs fr1) (c/rd fr1) nil
+                                  (c/etbe-fail "ERR_CUDA" "ETBE module unload skipped") ""))))
+           (e4 (c/etbe-preserve-err e3 (c/re mr)))
+           (keep-s (if (and (c/handle-p sp0) (not (null (c/re fr0))))
+                     (c/sp (c/sp (c/rs mr) 'scratch-ptr sp0) 'scratch-cap (c/sg s1 'scratch-cap))
+                     (c/sp (c/sp (c/rs mr) 'scratch-ptr 0) 'scratch-cap 0)))
+           (keep-g (if (and (c/handle-p gp0) (not (null (c/re fr1))))
+                     (c/sp (c/sp keep-s 'gather-ptr gp0) 'gather-cap (c/sg s1 'gather-cap))
+                     (c/sp (c/sp keep-s 'gather-ptr 0) 'gather-cap 0)))
+           (keep-m (if (and (c/handle-p modv) (not (null (c/re mr))))
+                     (c/sp (c/sp keep-g 'mod modv) 'loaded (c/sg s1 'loaded))
+                     (c/sp (c/sp keep-g 'mod 0) 'loaded nil)))
+           ;; Capture pins are reclaimed at shutdown; the map empties here.
+           (s-end (c/sp (c/sp (c/sp (c/sp (c/sp (c/sp (c/sp (c/sp (c/sp keep-m
+                                   'dckpt-init nil)
+                               'has-host-alloc-syms nil)
+                           'pins (map))
+                       'next-slot 0)
+                   'q-slots (list 0 0))
+               'q-head 0)
+           'q-count 0)
+       'slot-busy0 nil)
+       'slot-busy1 nil)))
+      (c/etbe-result s-end (c/rd mr) 1 e4 "")))
+
+  ;; ONE ordered teardown list, mirroring rt_etbe_shutdown step order, that
+  ;; still runs safely after session poison or stuck capture:
+  ;;   (1) writer drain, (2) owning-stream drain, (3) release.
+  ;; drain-err is the first error (writer ERR_IO from step 1) and seed-err
+  ;; is the second (shutdown query 700 from etbe-shutdown!); the first wins
+  ;; via preserve so ERR_IO is reported while poison still records 700 and
+  ;; last-err retains the drain message, keeping both errors observable.
+  (def- (shutdown-drained! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (seed-err any)) -> (c/EtbeResult d) !e
+    (let* ((cap-blk (or (not (null (c/sg s 'is-capturing))) (not (null (c/sg s 'capture-stuck)))))
+           (poisoned (not (= (c/sg s 'poison) 0)))
+           ;; The writer drain always runs, so a queued snapshot is never
+           ;; silently dropped; after poison it still waits and writes files
+           ;; while its path reservation is still released.
+           (wr (etbe-drain-dckpt-queue! s driver))
+           ;; The owning-stream drain runs only while CUDA calls are legal.
+           (qr (if (or poisoned cap-blk)
+                 wr
+                 (etbe-quiesce! (c/rs wr) (c/rd wr))))
+           (s0 (c/rs qr))
+           (d0 (c/rd qr))
+           ;; Surface queued SNAP failure; keep last-err when drain failed so
+           ;; a later WAIT cannot report success without a file. Never let a
+           ;; poison seed wipe last-err, but a drain failure without a seed
+           ;; still clears after surfacing once so later WAITs stay clean.
+           (ql (c/sg s0 'last-err))
+           (qbad (and (stringp ql) (> (len ql) 0)))
+           (drain-err (if qbad
+                          (c/etbe-fail "ERR_IO" (cat "ETBE_DELTA_CKPT_WAIT: " ql))
+                          (c/etbe-preserve-err (c/re qr) nil)))
+           (first-err (c/etbe-preserve-err drain-err seed-err))
+           (s0c (if (and (null (c/re qr)) (or (not qbad) (null seed-err))) (c/sp s0 'last-err "") s0)))
+      ;; A failed drain keeps the session intact (so WAIT stays sticky and a
+      ;; later shutdown can retry); only a clean drain releases fully.
+      (if (not (null (c/re qr)))
+        (c/etbe-result s0c d0 nil first-err "")
+        (shutdown-release! s0c d0 first-err))))
+
+  (def (etbe-teardown! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d)) -> (c/EtbeResult d) !e
+    (etbe-shutdown! s driver))
+
+  ;; ---------------------------------------------------------------------------
+  ;; NCCL P2P helpers
+  ;; ---------------------------------------------------------------------------
+
+  (def- (exec-p2p-ops! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (comm int) (stream int) (ops list))
+      -> (c/EtbeResult d) !e
+    (if (null ops)
+      (c/etbe-result s driver t nil "")
+      (let* ((op (car ops))
+             (is-send (not (null (get op 'is-send))))
+             (args (list (get op 'ptr) (get op 'cnt) (get op 'dtype)
+                         (get op 'peer) comm stream))
+             (r (c/etbe-boundary! s driver (if is-send 'nccl-send 'nccl-recv) args)))
+        (if (not (null (c/re r)))
+          r
+          (exec-p2p-ops! (c/rs r) (c/rd r) comm stream (cdr ops))))))
+
+  ;; Clears an aborted communicator so later calls refuse without touching it.
+  (def- clear-pg-comm ((s c/EtbeSession) (pg c/EtbeDistGroup)) -> c/EtbeSession
+    (c/sp s 'pgs (put (c/sg s 'pgs) (c/etbedistgroup-id pg)
+                    (c/make-etbedistgroup (c/etbedistgroup-id pg)
+                                          (c/etbedistgroup-world pg)
+                                          (c/etbedistgroup-rank pg)
+                                          (c/etbedistgroup-is-nccl pg) 0))))
+  (def (etbe-exec-p2p! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (pg c/EtbeDistGroup) (stream int) (ops list))
+      -> (c/EtbeResult d) !e
+    (let* ((comm (c/etbedistgroup-comm pg))
+           (sr (c/etbe-boundary! s driver 'nccl-group-start nil)))
+      (if (not (null (c/re sr)))
+        (let ((ar (c/etbe-cleanup-call! (c/rs sr) (c/rd sr) (c/re sr) 'nccl-abort-comm (list comm))))
+          (c/etbe-result (clear-pg-comm (c/rs ar) pg) (c/rd ar) nil (c/re ar) ""))
+        (let* ((or (exec-p2p-ops! (c/rs sr) (c/rd sr) comm stream ops))
+               (er (c/etbe-cleanup-call! (c/rs or) (c/rd or) (c/re or) 'nccl-group-end nil)))
+          (if (not (null (c/re er)))
+            (let ((ar (c/etbe-cleanup-call! (c/rs er) (c/rd er) (c/re er) 'nccl-abort-comm (list comm))))
+              (c/etbe-result (clear-pg-comm (c/rs ar) pg) (c/rd ar) nil (c/re ar) ""))
+            (c/etbe-result (c/rs er) (c/rd er) t nil ""))))))
+
+  (def- check-nccl-pg ((s c/EtbeSession) (pg-id int) (ew int) (verb str)) -> any
+    (let* ((cap (or (not (null (c/sg s 'is-capturing))) (not (null (c/sg s 'capture-stuck)))))
+           (rc0 (p/nccl-pg-check cap (c/etbe-cu-live-p s) t t t t ew (if (> ew 0) ew 1))))
+      (cond
+        ((= rc0 -1) (c/etbe-fail "ERR_INVALID_ARG" (cat verb " is not allowed during CUDA Graph capture")))
+        ((< rc0 0) (c/etbe-fail "ERR_UNSUPPORTED" "ETBE requires live CUDA runtime"))
+        (t
+         (let ((pg (get (c/sg s 'pgs) pg-id)))
+           (cond
+             ((null pg) (c/etbe-fail "ERR_DIST_TIMEOUT" (cat verb " peer never matched")))
+             ((and (c/etbedistgroup-is-nccl pg) (not (c/handle-p (c/etbedistgroup-comm pg))))
+              (c/etbe-fail "ERR_DIST_GROUP_ABORTED" (cat verb " group aborted")))
+             ((and (> ew 0) (not (= ew (c/etbedistgroup-world pg))))
+              (c/etbe-fail "ERR_DIST_TIMEOUT" (cat verb " peer world mismatch")))
+             ((< (p/nccl-pg-check cap (c/etbe-cu-live-p s)
+                                  (c/etbedistgroup-is-nccl pg)
+                                  (c/handle-p (c/etbedistgroup-comm pg))
+                                  (not (null (c/sg s 'nccl-loaded)))
+                                  t ew (c/etbedistgroup-world pg)) 0)
+              (c/etbe-fail "ERR_INVALID_ARG" (cat verb " requires active nccl pg")))
+             ((< (p/nccl-pg-check cap (c/etbe-cu-live-p s)
+                                  (c/etbedistgroup-is-nccl pg)
+                                  (c/handle-p (c/etbedistgroup-comm pg))
+                                  (not (null (c/sg s 'nccl-loaded)))
+                                  (not (null (c/sg s 'p2p-ok)))
+                                  ew (c/etbedistgroup-world pg)) 0)
+              (c/etbe-fail "ERR_UNSUPPORTED" (cat verb " requires NCCL P2P symbols")))
+             (t pg)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dense descriptor collector
+  ;; ---------------------------------------------------------------------------
+
+  (def- collect-dense ((s c/EtbeSession) (toks list) (start int) (nd int) (acc list)) -> list
+    (if (<= nd 0)
+      (reverse acc)
+      (let* ((dh (c/parse-u64 (nth (c/host-index start) toks)))
+             (d (if (null dh)
+                  (c/make-etbedense 4 0 0)
+                  (let ((sl (c/etbe-lookup-slot s dh)))
+                    (if (null sl)
+                      (c/make-etbedense 0 0 0)
+                      (c/make-etbedense (if (c/etbeslot-cuda sl) 3 1)
+                                        (c/etbeslot-addr sl)
+                                        (c/etbeslot-nbytes sl)))))))
+        (collect-dense s toks (+ start 1) (- nd 1) (cons d acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Verb handlers (1..15)
+  ;; ---------------------------------------------------------------------------
+
+  (def- (h-prepare! d !e :where (c/ElasticTbeDriver d !e)) ((s c/EtbeSession) (driver d) (toks list)) -> (c/EtbeResult d) !e
+    (let ((pw (c/parse-wire-args 1 toks)))
+      (if (null pw)
+        (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" "ETBE_PREPARE expects optional [scratch_bytes]") "")
+        (let ((mr (etbe-ensure-mod! s driver)))
+          (if (not (null (c/re mr)))
+            (c/etbe-result (c/rs mr) (c/rd mr) -1 (c/re mr) "")
+            (let ((need (car (car pw))))
+              (cond
+                ((> need (c/rt-etbe-i64-max))
+                 (c/etbe-result (c/rs mr) (c/rd mr) -1
+                   (c/etbe-fail "ERR_INVALID_ARG" "ETBE_PREPARE: scratch_bytes too large") ""))
+                ((= need 0)
+                 (c/etbe-result (c/rs mr) (c/rd mr) 1 nil (str (c/sg (c/rs mr) 'scratch-cap))))
+                (t
+                 (let ((br (etbe-ensure-devbuf! (c/rs mr) (c/rd mr) 'scratch need nil "scratch")))
+                   (if (not (null (c/re br)))
+                     (c/etbe-result (c/rs br) (c/rd br) -1 (c/re br) "")
+                     (c/etbe-result (c/rs br) (c/rd br) 1 nil (str (c/sg (c/rs br) 'scratch-cap)))))))))))))
+
+  ;; Fixed three-decimal payload formatting matches snprintf("%.3f").
+  (def- fmt-ms ((ms f64)) -> str
+    (let* ((scaled (* ms 1000.0)) (whole (f64->int scaled))
+           (rem (- scaled (f64 whole)))
+           (rounded (+ whole (if (or (> rem 0.5) (and (= rem 0.5) (= (mod whole 2) 1))) 1 0)))
+           (frac (str (mod rounded 1000)))
+           (pad (cond ((= (len frac) 1) "00") ((= (len frac) 2) "0") (t ""))))
+      (cat (str (/ rounded 1000)) "." pad frac)))
+
+  (def- parse-n-f64 ((toks list) (start int) (count int)) -> any
+    (if (= count 0) nil
+      (let ((v (c/parse-f64 (nth (c/host-index start) toks))))
+        (if (null v) nil
+          (let ((rest (parse-n-f64 toks (+ start 1) (- count 1))))
+            (if (and (> count 1) (null rest)) nil (cons v rest)))))))
+
+  (def- (submit-plan! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (plan map) (verb str)) -> (c/EtbeResult d) !e
+    (let ((mr (etbe-ensure-mod! s driver)))
+      (if (not (null (c/re mr)))
+        (c/etbe-result (c/rs mr) (c/rd mr) -1 (c/re mr) "")
+        (let* ((need (get plan 'scratch-need))
+               (br (if (> need 0)
+                     (etbe-ensure-devbuf! (c/rs mr) (c/rd mr) 'scratch need nil "scratch")
+                     (c/etbe-result (c/rs mr) (c/rd mr) 0 nil ""))))
+          (if (not (null (c/re br)))
+            (c/etbe-result (c/rs br) (c/rd br) -1 (c/re br) "")
+            (let* ((sbase (if (> need 0) (c/sg (c/rs br) 'scratch-ptr) 0))
+                   (fills (if (not (null (get plan 'needs-scratch-fix)))
+                            (patch-fills (get plan 'fills) sbase)
+                            (get plan 'fills)))
+                   (steps (if (not (null (get plan 'needs-scratch-fix)))
+                            (patch-steps (get plan 'steps) sbase)
+                            (get plan 'steps)))
+                   (fr (run-fills! (c/rs br) (c/rd br) fills verb)))
+              (if (not (null (c/re fr)))
+                (c/etbe-result (c/rs fr) (c/rd fr) -1 (c/re fr) "")
+                (let ((sr (submit-steps! (c/rs fr) (c/rd fr) steps)))
+                  (if (not (null (c/re sr)))
+                    (c/etbe-result (c/rs sr) (c/rd sr) -1 (c/re sr) "")
+                    (c/etbe-result (c/rs sr) (c/rd sr) 1 nil ""))))))))))
+
+  (def- (h-op! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (vid int) (toks list)) -> (c/EtbeResult d) !e
+    (let* ((ntoks (length toks))
+           (verb (nth 2 toks))
+           (pw (c/parse-wire-args vid toks)))
+      (cond
+        ((= vid 2)
+         (let ((fv (if (null pw) nil (c/parse-f64 (nth 8 toks)))))
+           (if (or (null pw) (null fv))
+             (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" "ETBE_INIT_TABLES bad args") "")
+             (let* ((u (car pw)) (iv (cdr pw))
+                    (sl (c/etbe-lookup-slot s (nth 0 u)))
+                    (pl (p/plan-init-tables sl (nth 1 u) (nth 2 u) (nth 0 iv) (nth 3 u) fv)))
+               (if (numberp (car pl))
+                 (c/etbe-result s driver -1 (c/etbe-fail "ERR_INVALID_ARG" "ETBE_INIT_TABLES invalid slot/bounds") "")
+                 (submit-plan! s driver (cdr pl) verb))))))
+        ((= vid 3)
+         (if (null pw)
+           (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" "ETBE_FWD bad args") "")
+           (let* ((u (car pw)) (iv (cdr pw))
+                  (slots (c/etbe-lookup-slots s u))
+                  (pl (p/plan-fwd u slots (nth 0 iv) (nth 1 iv) (nth 2 iv)
+                                  (nth 3 iv) (nth 4 iv) (nth 5 iv))))
+             (if (numberp (car pl))
+               (let ((rc (car pl)))
+                 (c/etbe-result s driver -1
+                   (c/etbe-fail (if (>= rc -1) "ERR_PARSE" "ERR_INVALID_ARG")
+                                (cat "ETBE_FWD invalid args/slots/bounds (" (str rc) ")")) ""))
+               (submit-plan! s driver (cdr pl) verb)))))
+        ((= vid 4)
+         (let ((fvs (if (null pw) nil (parse-n-f64 toks 19 3))))
+           (if (or (null pw) (null fvs))
+             (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" "ETBE_BWD_UPDATE bad args") "")
+             (let* ((u (car pw)) (iv (cdr pw))
+                    (slots (c/etbe-lookup-slots s u))
+                    (pl (p/plan-bwd-update u slots (nth 0 iv) (nth 1 iv) (nth 2 iv)
+                                           (nth 3 iv) (nth 4 iv) (nth 5 iv) (nth 6 iv)
+                                           (nth 0 fvs) (nth 1 fvs) (nth 2 fvs))))
+               (if (numberp (car pl))
+                 (let ((rc (car pl)))
+                   (c/etbe-result s driver -1
+                     (c/etbe-fail (if (>= rc -2) "ERR_PARSE" "ERR_INVALID_ARG")
+                                  (cat "ETBE_BWD_UPDATE invalid args/slots (" (str rc) ")")) ""))
+                 (submit-plan! s driver (cdr pl) verb))))))
+        ((= vid 6)
+         (let ((fv (if (null pw) nil (c/parse-f64 (nth 4 toks)))))
+           (if (or (null pw) (null fv))
+             (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" "ETBE_SCALE_INPLACE expects <buf_h> <scale>") "")
+             (let* ((u (car pw))
+                    (sl (c/etbe-lookup-slot s (nth 0 u)))
+                    (pl (p/plan-scale-inplace sl fv)))
+               (if (numberp (car pl))
+                 (c/etbe-result s driver -1 (c/etbe-fail "ERR_INVALID_ARG" "ETBE_SCALE_INPLACE invalid/unaligned CUDA slot") "")
+                 (submit-plan! s driver (cdr pl) verb))))))
+        ((or (= vid 7) (= vid 8))
+         (let* ((is-bwd (= vid 8))
+                (eps (if (or (null pw) is-bwd) 0.0 (c/parse-f64 (nth 13 toks))))
+                (ok (and (not (null pw))
+                         (or is-bwd (not (null eps)))
+                         (p/ln-args-check is-bwd ntoks (nth 0 (cdr pw)) (nth 1 (cdr pw))
+                                          (or is-bwd (f64> eps 0.0)))))
+                (msg-bad (if is-bwd "ETBE_LN_RES_BWD bad args" "ETBE_LN_RES_FWD bad args"))
+                (msg-pl (if is-bwd "ETBE_LN_RES_BWD slot/bounds mismatch" "ETBE_LN_RES_FWD slot/bounds mismatch")))
+           (if (not ok)
+             (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" msg-bad) "")
+             (let* ((u (car pw)) (iv (cdr pw))
+                    (slots (c/etbe-lookup-slots s u))
+                    (pl (p/plan-ln-res is-bwd u slots (nth 0 iv) (nth 1 iv) eps)))
+               (if (numberp (car pl))
+                 (c/etbe-result s driver -1 (c/etbe-fail "ERR_INVALID_ARG" msg-pl) "")
+                 (submit-plan! s driver (cdr pl) verb))))))
+        ((or (= vid 14) (= vid 15))
+         (let* ((is-pack (= vid 14))
+                (scale (if (and is-pack (not (null pw))) (c/parse-f64 (nth 13 toks)) 1.0))
+                (ok (and (not (null pw))
+                         (not (null scale))
+                         (p/shard-args-check is-pack ntoks
+                                             (nth 0 (cdr pw)) (nth 1 (cdr pw))
+                                             (nth 2 (cdr pw)) (nth 3 (cdr pw)) (nth 4 (cdr pw)))))
+                (msg-bad (if is-pack "ETBE_SHARD_PACK_VAR bad args" "ETBE_SHARD_UNPACK_VAR bad args"))
+                (msg-pl (if is-pack "ETBE_SHARD_PACK_VAR alignment/bounds/grid error ("
+                                    "ETBE_SHARD_UNPACK_VAR alignment/bounds/grid error (")))
+           (if (not ok)
+             (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" msg-bad) "")
+             (let* ((u (car pw)) (iv (cdr pw))
+                    (w (nth 4 iv))
+                    (c-cnt (c/parse-csv (nth 10 toks) w t))
+                    (c-off (c/parse-csv (nth 11 toks) w t))
+                    (c-poff (c/parse-csv (nth 12 toks) w nil)))
+               (if (or (null c-cnt) (null c-off) (null c-poff))
+                 (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" (cat verb " bad CSV metadata")) "")
+                 (let* ((s0 (c/etbe-lookup-slot s (nth 0 u)))
+                        (s1 (c/etbe-lookup-slot s (nth 1 u))))
+                   (if (not (p/shard-slots-check s0 s1 (= (nth 0 u) (nth 1 u))))
+                     (c/etbe-result s driver -1
+                       (c/etbe-fail "ERR_INVALID_ARG" (cat verb " requires distinct matching CUDA BF16/F32 slots")) "")
+                     (let ((pl (p/plan-shard is-pack s0 s1 (nth 0 iv) (nth 1 iv)
+                                             (nth 2 iv) (nth 3 iv) w
+                                             c-cnt c-off c-poff scale)))
+                       (if (numberp (car pl))
+                         (c/etbe-result s driver -1
+                           (c/etbe-fail "ERR_INVALID_ARG" (cat msg-pl (str (car pl)) ")")) "")
+                         (submit-plan! s driver (cdr pl) verb))))))))))
+        (t (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" "unknown ETBE op") "")))))
+
+  ;; Event zero is the optional sentinel. Negative and stale event ids are invalid.
+  (def- a2a-event-error ((s c/EtbeSession) (iv list)) -> any
+    (let ((wait (nth 1 iv)) (done (nth 2 iv)))
+      (cond
+        ((or (< wait 0) (and (> wait 0) (null (get (c/sg s 'events) wait))))
+         (c/etbe-fail "ERR_INVALID_ARG" (cat "invalid wait event id: " (str wait))))
+        ((or (< done 0) (and (> done 0) (null (get (c/sg s 'events) done))))
+         (c/etbe-fail "ERR_INVALID_ARG" (cat "invalid done event id: " (str done))))
+        (t nil))))
+
+  (def- (a2a-lane! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (lane int)) -> (c/EtbeResult d) !e
+    (let ((live (get (c/sg s 'lane-streams) lane)))
+      (if (and (numberp live) (c/handle-p live)) (c/etbe-result s driver live nil "")
+        (let ((r (c/etbe-boundary! s driver 'stream-create (list 1))))
+          (if (not (null (c/re r)))
+            (c/etbe-result (c/rs r) (c/rd r) -1 (c/re r) "")
+            (let ((st (cdr (c/rv r))))
+              (if (not (c/handle-p st))
+                (c/etbe-result (c/rs r) (c/rd r) -1 (c/etbe-fail "ERR_CUDA" "ETBE comm lane creation failed") "")
+                (c/etbe-result (c/sp (c/rs r) 'lane-streams (put (c/sg (c/rs r) 'lane-streams) lane st))
+                               (c/rd r) st nil ""))))))))
+
+  (def- (a2a-submit! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (pg c/EtbeDistGroup) (iv list) (pl any)) -> (c/EtbeResult d) !e
+    (let* ((lane (nth 0 iv)) (lr (a2a-lane! s driver lane)))
+      (if (not (null (c/re lr))) lr
+        (let* ((st (c/rv lr)) (s0 (c/rs lr))
+               (wait (nth 1 iv)) (done (nth 2 iv))
+               (wr (if (= wait 0) (c/etbe-result s0 (c/rd lr) nil nil "")
+                     (c/etbe-boundary! s0 (c/rd lr) 'stream-wait-event (list st (get (c/sg s0 'events) wait) 0))))
+               (self (car (cdr pl))) (ops (cdr (cdr pl)))
+               (s1 (c/sp (c/sp (c/rs wr) 'comm-seq (+ (c/sg (c/rs wr) 'comm-seq) 1))
+                          'lane-seqs (put (c/sg (c/rs wr) 'lane-seqs) lane
+                            (+ 1 (let ((n (get (c/sg (c/rs wr) 'lane-seqs) lane))) (if (null n) 0 n))))))
+               (cr (if (and (null (c/re wr)) (> (get self 'bytes) 0))
+                     (c/etbe-boundary! s1 (c/rd wr) 'memcpy-dtod-async
+                       (list (get self 'dst) (get self 'src) (get self 'bytes) st)) wr))
+               (pr (if (and (null (c/re cr)) (> (nth 3 iv) 1))
+                     (etbe-exec-p2p! (c/rs cr) (c/rd cr) pg st ops) cr))
+               (er (if (and (null (c/re pr)) (> done 0))
+                     (c/etbe-boundary! (c/rs pr) (c/rd pr) 'event-record
+                       (list (get (c/sg (c/rs pr) 'events) done) st)) pr)))
+          (cond
+            ((not (null (c/re wr))) (c/etbe-result (c/rs wr) (c/rd wr) -1 (c/re wr) ""))
+            ((not (null (c/re cr))) (c/etbe-result (c/rs cr) (c/rd cr) -1
+              (if (not (= (c/sg (c/rs cr) 'poison) 0)) (c/re cr)
+                (c/etbe-fail "ERR_CUDA" "ETBE_ALLTOALLV self copy failed")) ""))
+            ((not (null (c/re pr))) (c/etbe-result (c/rs pr) (c/rd pr) -1
+              (c/etbe-fail (if (not (= (c/sg (c/rs pr) 'poison) 0)) "ERR_SESSION_POISONED" "ERR_DIST_NCCL")
+                          "ETBE_ALLTOALLV NCCL failed") ""))
+            ((not (null (c/re er))) (c/etbe-result (c/rs er) (c/rd er) -1 (c/re er) ""))
+            (t (c/etbe-result (c/rs er) (c/rd er) 1 nil "")))))))
+
+  (def- (h-alltoallv! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (toks list)) -> (c/EtbeResult d) !e
+    (let ((pw (c/parse-wire-args 5 toks)))
+      (cond
+        ((null pw) (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" "ETBE_ALLTOALLV bad args") ""))
+        ((or (not (null (c/sg s 'is-capturing))) (not (null (c/sg s 'capture-stuck))))
+         (c/etbe-result s driver -1 (c/etbe-fail "ERR_INVALID_ARG" "ETBE_ALLTOALLV is not allowed during CUDA Graph capture") ""))
+        (t
+         (let* ((u (car pw)) (iv (cdr pw)) (w (nth 3 iv))
+                (sc (c/parse-csv (nth 9 toks) w nil)) (so (c/parse-csv (nth 10 toks) w nil))
+                (rc (c/parse-csv (nth 11 toks) w nil)) (ro (c/parse-csv (nth 12 toks) w nil)))
+           (if (or (null sc) (null so) (null rc) (null ro))
+             (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" "ETBE_ALLTOALLV bad count/offset CSV") "")
+             (let* ((pg (check-nccl-pg s (nth 0 iv) w "ETBE_ALLTOALLV"))
+                    (err (if (c/etbe-err-p pg) pg (a2a-event-error s iv))))
+               (if (not (null err)) (c/etbe-result s driver -1 err "")
+                 (let* ((sin (c/etbe-lookup-slot s (nth 0 u))) (sout (c/etbe-lookup-slot s (nth 1 u)))
+                        (ok (and (not (= (nth 0 u) (nth 1 u))) (not (null sin))
+                                 (c/nccl-dtype-ok (c/etbeslot-dtype sin))))
+                        (pl (p/plan-alltoallv w (c/etbedistgroup-rank pg) ok sin sout sc so rc ro)))
+                   (if (numberp (car pl))
+                     (c/etbe-result s driver -1 (c/etbe-fail "ERR_INVALID_ARG"
+                       (if (= (car pl) -1000) "ETBE_ALLTOALLV requires distinct matching CUDA slots"
+                         (cat "ETBE_ALLTOALLV slice/self bounds error (" (str (car pl)) ")"))) "")
+                     (a2a-submit! s driver pg iv pl)))))))))))
+
+  (def- (h-dckpt-init! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (toks list)) -> (c/EtbeResult d) !e
+    (let ((pw (c/parse-wire-args 9 toks)))
+      (if (null pw)
+        (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" "ETBE_DELTA_CKPT_INIT expects <pinned_bytes>") "")
+        (let* ((pb (car (car pw)))
+               (dr (etbe-dckpt-ensure! s driver pb)))
+          (if (not (null (c/re dr)))
+            (c/etbe-result (c/rs dr) (c/rd dr) -1 (c/re dr) "")
+            (let ((gr (if (c/etbe-cu-live-p (c/rs dr))
+                        (etbe-ensure-devbuf! (c/rs dr) (c/rd dr) 'gather pb t "gather")
+                        (c/etbe-result (c/rs dr) (c/rd dr) 0 nil ""))))
+              (if (not (null (c/re gr)))
+                (c/etbe-result (c/rs gr) (c/rd gr) -1 (c/re gr) "")
+                (let* ((s1 (c/rs gr))
+                       (is-cu (if (c/etbedeltaslot-pinned-is-cu (get-dslot s1 0)) "1" "0")))
+                  (c/etbe-result s1 (c/rd gr) 1 nil
+                    (cat (str (dslot-pinned-cap-min s1)) " " is-cu))))))))))
+
+  (def- (wait-pending-events! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (sidx int)) -> (c/EtbeResult d) !e
+    (if (> sidx 1)
+      (c/etbe-result s driver t nil "")
+      (let ((ds (get-dslot s sidx)))
+        (if (not (null (c/etbedeltaslot-ev-pending ds)))
+          (let ((wr (c/etbe-boundary! s driver 'stream-wait-event
+                      (list (c/sg s 'stream) (c/etbedeltaslot-ev-d2h ds) 0))))
+            (if (not (null (c/re wr)))
+              wr
+              (wait-pending-events! (set-dslot-ev-pending (c/rs wr) sidx nil) (c/rd wr) (+ sidx 1))))
+          (wait-pending-events! s driver (+ sidx 1))))))
+
+  (def- (snap-d2h! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (sidx int) (copies list) (ev-pend bool)) -> (c/EtbeResult d) !e
+    (let* ((cs (c/sg s 'copy-stream))
+           (evc (c/sg s 'ev-compute))
+           (ds (get-dslot s sidx))
+           (evd (c/etbedeltaslot-ev-d2h ds))
+           (r0 (c/etbe-boundary! s driver 'event-record (list evc (c/sg s 'stream))))
+           (r1 (if (null (c/re r0))
+                 (c/etbe-boundary! (c/rs r0) (c/rd r0) 'stream-wait-event (list cs evc 0)) r0))
+           (r2 (if (null (c/re r1))
+                 (snap-d2h-copies! (c/rs r1) (c/rd r1) cs (c/etbedeltaslot-pinned-buf ds) copies) r1))
+           (r3 (if (null (c/re r2))
+                 (c/etbe-boundary! (c/rs r2) (c/rd r2) 'event-record (list evd cs)) r2))
+           ;; Later training writers on the compute stream wait for the
+           ;; copy, so they cannot mix the next step into this SNAP.
+           (r4 (if (null (c/re r3))
+                 (c/etbe-boundary! (c/rs r3) (c/rd r3) 'stream-wait-event
+                   (list (c/sg (c/rs r3) 'stream) evd 0)) r3)))
+      (if (not (null (c/re r4)))
+        r4
+        (c/etbe-result (set-dslot-ev-pending (c/rs r4) sidx ev-pend) (c/rd r4) t nil ""))))
+
+  (def- (snap-d2h-copies! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (cs int) (pbuf any) (copies list)) -> (c/EtbeResult d) !e
+    (if (null copies)
+      (c/etbe-result s driver t nil "")
+      (let* ((cp (car copies))
+             (r (c/etbe-boundary! s driver 'memcpy-dtoh-async
+                  (list pbuf (get cp 'host-off) (get cp 'ptr) (get cp 'nbytes) cs))))
+        (if (not (null (c/re r)))
+          r
+          (snap-d2h-copies! (c/rs r) (c/rd r) cs pbuf (cdr copies))))))
+
+  (def- (h-dckpt-snap! d !e :where (c/ElasticTbeDriver d !e)) ((s c/EtbeSession) (driver d) (toks list)) -> (c/EtbeResult d) !e
+    (let* ((ntoks (length toks))
+           ;; Length gate before any nth walk (quadratic guard).
+           (gated (or (< ntoks 15) (> ntoks 143)))
+           (pw (if gated nil (c/parse-wire-args 10 toks)))
+           (cap (or (not (null (c/sg s 'is-capturing))) (not (null (c/sg s 'capture-stuck)))))
+           (sc (if (null pw) -1
+                 (p/snap-args-check ntoks (nth 0 (cdr pw)) (nth 1 (cdr pw))
+                                    (nth 2 (cdr pw)) (nth 3 (cdr pw)) (nth 4 (cdr pw)) cap))))
+      (cond
+        ((= sc -1) (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" "ETBE_DELTA_CKPT_SNAP bad args") ""))
+        ((< sc 0) (c/etbe-result s driver -1 (c/etbe-fail "ERR_INVALID_ARG" "ETBE_DELTA_CKPT_SNAP not allowed during capture") ""))
+        (t
+         (let* ((u (car pw))
+                (iv (cdr pw))
+                (slots (c/etbe-lookup-slots s (list (nth 2 u) (nth 3 u) (nth 4 u) (nth 5 u))))
+                (dn (collect-dense s toks 15 (nth 4 iv) nil))
+                (max-dirty (nth 2 iv))
+                (pl (k/plan-snap (nth 0 u) (nth 0 iv) (nth 1 iv) (nth 1 u) slots max-dirty (nth 3 iv) dn)))
+           (if (numberp (car pl))
+             (let ((rc (car pl)))
+               (c/etbe-result s driver -1
+                 (c/etbe-fail (if (or (= rc -1) (= rc -5)) "ERR_PARSE" "ERR_INVALID_ARG")
+                              (cat "ETBE_DELTA_CKPT_SNAP invalid args/slots (" (str rc) ")")) ""))
+             (let* ((pm (cdr pl))
+                    (need-pin (get pm 'need-pin))
+                    (want-pin (get pm 'want-pin))
+                    (mr (etbe-ensure-mod! s driver)))
+               (if (not (null (c/re mr)))
+                 (c/etbe-result (c/rs mr) (c/rd mr) -1 (c/re mr) "")
+                 (let* ((s1 (c/rs mr))
+                        (d1 (c/rd mr))
+                        (need-dckpt (or (null (c/sg s1 'dckpt-init))
+                                        (not (c/handle-p (c/sg s1 'copy-stream)))
+                                        (< (dslot-pinned-cap-min s1) need-pin)))
+                        (dcr (if need-dckpt
+                               (etbe-dckpt-ensure! s1 d1 want-pin)
+                               (c/etbe-result s1 d1 t nil ""))))
+                   (if (not (null (c/re dcr)))
+                     (c/etbe-result (c/rs dcr) (c/rd dcr) -1 (c/re dcr) "")
+                     (let* ((gr (if (> max-dirty 0)
+                                  (etbe-ensure-devbuf! (c/rs dcr) (c/rd dcr) 'gather
+                                                       (get pm 'gather-need) t "gather")
+                                  (c/etbe-result (c/rs dcr) (c/rd dcr) 0 nil ""))))
+                       (if (not (null (c/re gr)))
+                         (c/etbe-result (c/rs gr) (c/rd gr) -1 (c/re gr) "")
+                         (let* ((s2 (c/rs gr))
+                                (d2 (c/rd gr))
+                                (pchk (c/validate-path-lexical s2 (nth 3 toks) t)))
+                           (if (c/etbe-err-p pchk)
+                             (c/etbe-result s2 d2 -1 pchk "")
+                             (let ((pr (c/etbe-boundary! s2 d2 'path-resolve (list (cdr pchk) t))))
+                               (if (not (null (c/re pr)))
+                                 (c/etbe-result (c/rs pr) (c/rd pr) -1 (c/re pr) "")
+                                 (let* ((pref (cdr (c/rv pr)))
+                                        (s3 (c/rs pr))
+                                        (d3 (c/rd pr))
+                                        (cguard (c/etbe-capture-guard! s3 d3 'SNAP (c/sg s3 'stream)))
+                                        (xfer (k/snap-xfer pm (c/sg s3 'gather-ptr) dn))
+                                        ;; After a failed guard query the host must
+                                        ;; skip context-check and clock-ms and run
+                                        ;; only path-release, matching C release.
+                                        ;; On success pass the post-query driver
+                                        ;; state into the clock so the query stays
+                                        ;; present in the returned driver.
+                                        (t0r (if (null (c/re cguard)) (now-ms! (c/rs cguard) (c/rd cguard)) cguard))
+                                        (d4 (c/rd t0r))
+                                        (t0 (c/rv t0r))
+                                        (wr0
+                                          (cond
+                                            ((not (null (c/re cguard)))
+                                             t0r)
+                                            ((> max-dirty 0)
+                                             (wait-pending-events! (c/rs t0r) d4 0))
+                                            (t
+                                             (c/etbe-result (c/rs t0r) d4 t (c/re t0r) "")))))
+                                   (if (not (null (c/re wr0)))
+                                     (let ((rl (c/etbe-cleanup-call! (c/rs wr0) (c/rd wr0) (c/re wr0)
+                                                                     'path-release (list pref))))
+                                       (c/etbe-result (c/rs rl) (c/rd rl) -1
+                                         (if (or (equal (c/etbe-err-code (c/re rl)) "ERR_SESSION_POISONED")
+                                                   (equal (c/etbe-err-code (c/re rl)) "ERR_INVALID_ARG"))
+                                           (c/re rl)
+                                           (c/etbe-fail "ERR_CUDA" "ETBE_DELTA_CKPT_SNAP gather ordering failed")) ""))
+                                     (let ((sr (if (and (> max-dirty 0) (not (null (get xfer 'step))))
+                                                 (submit-steps! (c/rs wr0) (c/rd wr0) (list (get xfer 'step)))
+                                                 (c/etbe-result (c/rs wr0) (c/rd wr0) t nil ""))))
+                                       (if (not (null (c/re sr)))
+                                         (let ((rl (c/etbe-cleanup-call! (c/rs sr) (c/rd sr) (c/re sr)
+                                                                         'path-release (list pref))))
+                                           (c/etbe-result (c/rs rl) (c/rd rl) -1 (c/re rl) ""))
+                                         (let* ((sidx (mod (c/sg (c/rs sr) 'next-slot) 2))
+                                                (s4 (c/sp (c/rs sr) 'next-slot (- 1 sidx)))
+                                                (d5 (c/rd sr))
+                                                ;; If chosen slot is busy, drain writer queue first.
+                                                (drq (if (get-slot-busy s4 sidx)
+                                                       (etbe-drain-dckpt-queue! s4 d5)
+                                                       (c/etbe-result s4 d5 nil nil ""))))
+                                           (if (not (null (c/re drq)))
+                                             (let ((rl (c/etbe-cleanup-call! (c/rs drq) (c/rd drq) (c/re drq)
+                                                                             'path-release (list pref))))
+                                               (c/etbe-result (c/rs rl) (c/rd rl) -1 (c/re rl) ""))
+                                             (let* ((s5 (set-slot-busy (c/rs drq) sidx t))
+                                                    (d6 (c/rd drq))
+                                                    (hb (k/snap-begin pm dn))
+                                                    (old-ds (get-dslot s5 sidx))
+                                                    (new-ds (c/make-etbedeltaslot
+                                                              pref (car hb) (cdr hb) max-dirty
+                                                              (c/etbedeltaslot-pinned-cap old-ds)
+                                                              (c/etbedeltaslot-pinned-buf old-ds)
+                                                              (c/etbedeltaslot-pinned-is-cu old-ds)
+                                                              (c/etbedeltaslot-ev-d2h old-ds)
+                                                              (c/etbedeltaslot-ev-pending old-ds)))
+                                                    (s6 (set-dslot s5 sidx new-ds))
+                                                    (d2hr (snap-d2h! s6 d6 sidx (get xfer 'copies) (> max-dirty 0))))
+                                               (if (not (null (c/re d2hr)))
+                                                 (let* ((rl0 (c/etbe-cleanup-call! (c/rs d2hr) (c/rd d2hr) (c/re d2hr)
+                                                                                  'path-release (list pref)))
+                                                        ;; Partial copies stay queued on the
+                                                        ;; copy stream; record the slot event
+                                                        ;; so the next SNAP waits for them.
+                                                        (evrec (if (and (null (c/re rl0)) (c/handle-p (c/etbedeltaslot-ev-d2h (get-dslot (c/rs rl0) sidx))))
+                                                                   (c/etbe-boundary! (c/rs rl0) (c/rd rl0) 'event-record
+                                                                     (list (c/etbedeltaslot-ev-d2h (get-dslot (c/rs rl0) sidx)) (c/sg (c/rs rl0) 'copy-stream)))
+                                                                   rl0))
+                                                        (rl (if (not (null (c/re evrec))) rl0 evrec))
+                                                        (s-clr (set-slot-busy (set-dslot-ev-pending (c/rs rl) sidx t) sidx nil)))
+                                                   (c/etbe-result s-clr (c/rd rl) -1
+                                                     (if (equal (c/etbe-err-code (c/re rl)) "ERR_SESSION_POISONED")
+                                                       (c/re rl)
+                                                       (c/etbe-fail "ERR_CUDA" "ETBE_DELTA_CKPT_SNAP async D2H enqueue failed")) ""))
+                                                 (let* ((t1r (now-ms! (c/rs d2hr) (c/rd d2hr)))
+                                                        (d7 (c/rd t1r))
+                                                        (snap-ms (f64- (c/rv t1r) t0))
+                                                        (qp (qop-apply (c/rs t1r) 1 sidx))
+                                                        (s7 (c/sp (c/sp (cdr qp) 'total-snaps (+ (c/sg (cdr qp) 'total-snaps) 1))
+                                                                  'last-snap-ms snap-ms)))
+                                                   (c/etbe-result s7 d7 (if (null (c/re t1r)) 1 -1) (c/re t1r)
+                                                     (cat (str sidx) " " (fmt-ms snap-ms))))))))))))))))))))))))))))
+
+  (def- (h-dckpt-wait! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d)) -> (c/EtbeResult d) !e
+    (if (null (c/sg s 'dckpt-init))
+      (c/etbe-result s driver 1 nil "done 0.000 0.000")
+      (let* ((dr (etbe-drain-dckpt-queue! s driver))
+             (s1 (c/rs dr))
+             (d1 (c/rd dr))
+             (le (c/sg s1 'last-err))
+             (bad (> (len le) 0))
+             (sm (c/sg s1 'last-snap-ms))
+             (dm (c/sg s1 'last-disk-ms))
+             (s2 (c/sp s1 'last-err "")))
+        (cond
+          ((not (= (c/sg s1 'poison) 0))
+           (c/etbe-result s2 d1 -1 (c/etbe-fail "ERR_SESSION_POISONED" (if bad le "CUDA session is poisoned")) ""))
+          (bad
+           (c/etbe-result s2 d1 -1 (c/etbe-fail "ERR_IO" (cat "ETBE_DELTA_CKPT_WAIT: " le)) ""))
+          (t
+           (c/etbe-result s2 d1 1 nil (cat "done " (fmt-ms sm) " " (fmt-ms dm))))))))
+
+  (def- (h2d-list! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (buf str) (copies list)) -> (c/EtbeResult d) !e
+    (if (null copies)
+      (c/etbe-result s driver t nil "")
+      (let* ((cp (car copies))
+             (ho (get cp 'host-off))
+             (nb (get cp 'nbytes))
+             (slice (sub buf (c/host-index ho) (c/host-index (+ ho nb))))
+             (r (c/etbe-boundary! s driver 'memcpy-htod (list (get cp 'ptr) slice nb))))
+        (if (not (null (c/re r)))
+          r
+          (h2d-list! (c/rs r) (c/rd r) buf (cdr copies))))))
+
+  ;; H2D list that records a wrote count of successful copies in the
+  ;; session under apply-wrote. The result keeps its typed value, so a
+  ;; capture refusal still carries (capref . rc) for the caller to check.
+  (def- (h2d-list-counted! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (buf str) (copies list) (wrote int)) -> (c/EtbeResult d) !e
+    (if (null copies)
+      (c/etbe-result (c/sp s 'apply-wrote wrote) driver t nil "")
+      (let* ((cp (car copies))
+             (ho (get cp 'host-off))
+             (nb (get cp 'nbytes))
+             (slice (sub buf (c/host-index ho) (c/host-index (+ ho nb))))
+             (r (c/etbe-boundary! s driver 'memcpy-htod (list (get cp 'ptr) slice nb))))
+        (if (not (null (c/re r)))
+          (c/etbe-result (c/sp (c/rs r) 'apply-wrote wrote) (c/rd r) (c/rv r) (c/re r) "")
+          (h2d-list-counted! (c/rs r) (c/rd r) buf (cdr copies) (+ wrote 1))))))
+
+  ;; Reads the typed wrote count from the session, defaulting to 0.
+  (def- apply-wrote-of ((s c/EtbeSession)) -> int
+    (let ((v (c/sg s 'apply-wrote))) (if (numberp v) v 0)))
+
+  (def- (h-dckpt-apply! d !e :where (c/ElasticTbeDriver d !e)) ((s c/EtbeSession) (driver d) (toks list)) -> (c/EtbeResult d) !e
+    (let* ((ntoks (length toks))
+           (gated (or (< ntoks 12) (> ntoks 140)))
+           (pw (if gated nil (c/parse-wire-args 12 toks)))
+           (cap (or (not (null (c/sg s 'is-capturing))) (not (null (c/sg s 'capture-stuck)))))
+           (ac (if (null pw) -1
+                 (p/apply-args-check ntoks (nth 0 (cdr pw)) (nth 1 (cdr pw)) (nth 2 (cdr pw)) cap))))
+      (cond
+        ((= ac -1) (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" "ETBE_DELTA_CKPT_APPLY bad args") ""))
+        ((< ac 0) (c/etbe-result s driver -1 (c/etbe-fail "ERR_INVALID_ARG" "ETBE_DELTA_CKPT_APPLY not allowed during capture") ""))
+        (t
+         (let* ((u (car pw))
+                (iv (cdr pw))
+                (slots (c/etbe-lookup-slots s (list (nth 0 u) (nth 1 u))))
+                (dim (nth 0 iv))
+                (apply-dense (nth 1 iv))
+                (nd (nth 2 iv))
+                (dn (collect-dense s toks 12 nd nil))
+                (drc (k/apply-check slots (nth 2 u) (nth 3 u) (nth 4 u) dim dn)))
+           (cond
+             ((= drc -1)
+              (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" "ETBE_DELTA_CKPT_APPLY bad dense handle") ""))
+             ((= drc -2)
+              (c/etbe-result s driver -1
+                (c/etbe-fail "ERR_INVALID_ARG" "ETBE_DELTA_CKPT_APPLY invalid slots or destination rows exceed local shard") ""))
+             ((= drc -3)
+              (c/etbe-result s driver -1 (c/etbe-fail "ERR_INVALID_ARG" "ETBE_DELTA_CKPT_APPLY dense handle not CUDA") ""))
+             (t
+              (let ((mr (etbe-ensure-mod! s driver)))
+                (if (not (null (c/re mr)))
+                  (c/etbe-result (c/rs mr) (c/rd mr) -1 (c/re mr) "")
+                  (let ((pchk (c/validate-path-lexical (c/rs mr) (nth 3 toks) nil)))
+                    (if (c/etbe-err-p pchk)
+                      (c/etbe-result (c/rs mr) (c/rd mr) -1 pchk "")
+                      (let ((pr (c/etbe-boundary! (c/rs mr) (c/rd mr) 'path-resolve (list (cdr pchk) nil))))
+                        (if (not (null (c/re pr)))
+                          (c/etbe-result (c/rs pr) (c/rd pr) -1 (c/re pr) "")
+                          ;; C reads only the 80-byte header first and
+                          ;; validates magic/version/sizes before the body.
+                          (let* ((pref (cdr (c/rv pr)))
+                                 (dt (c/etbeslot-dtype (nth 0 slots)))
+                                 (sr (c/etbe-boundary! (c/rs pr) (c/rd pr) 'fs-file-size (list pref)))
+                                 (sz (if (or (not (null (c/re sr))) (not (numberp (cdr (c/rv sr)))))
+                                         0 (cdr (c/rv sr))))
+                                 (hr (if (< sz 80)
+                                         (c/etbe-result (c/rs sr) (c/rd sr) "" nil "")
+                                         (c/etbe-boundary! (c/rs sr) (c/rd sr) 'fs-read-range (list pref 0 80))))
+                                 (hb (if (and (null (c/re hr)) (pairp (c/rv hr)))
+                                            (cdr (c/rv hr)) nil))
+                                 (hdr (if (and (null (c/re hr)) (stringp hb) (= (len hb) 80))
+                                            (k/decode-delta-hdr hb) nil))
+                                 (hp (if (and (not (null hdr)) (>= sz 80))
+                                         (k/apply-hdr hdr sz dt dim) nil))
+                                 (br (if (or (not (null (c/re hr))) (null hp))
+                                         (c/etbe-result (c/rs hr) (c/rd hr) nil nil "")
+                                         (c/etbe-boundary! (c/rs hr) (c/rd hr) 'fs-read-range (list pref 80 (- sz 80)))))
+                                 (rl (c/etbe-cleanup-call! (c/rs br) (c/rd br) (c/re br) 'path-release (list pref))))
+                            (cond
+                              ((not (null (c/re sr)))
+                               (c/etbe-result (c/rs rl) (c/rd rl) -1
+                                 (c/etbe-fail "ERR_IO" "ETBE_DELTA_CKPT_APPLY open failed") ""))
+                              ((not (null (c/re hr)))
+                               (c/etbe-result (c/rs rl) (c/rd rl) -1
+                                 (c/etbe-fail "ERR_IO" "ETBE_DELTA_CKPT_APPLY open failed") ""))
+                              ((null hp)
+                               (c/etbe-result (c/rs rl) (c/rd rl) -1
+                                 (c/etbe-fail "ERR_INVALID_ARG"
+                                   "ETBE_DELTA_CKPT_APPLY header mismatch, size mismatch or corrupt") ""))
+                              ((not (null (c/re br)))
+                               (c/etbe-result (c/rs rl) (c/rd rl) -1
+                                 (c/etbe-fail "ERR_IO" "ETBE_DELTA_CKPT_APPLY truncated file") ""))
+                              (t
+                               (let* ((body (cdr (c/rv br)))
+                                      (vrc (k/apply-body hp body apply-dense (nth 3 u) dn)))
+                                 (cond
+                                   ((numberp (car vrc))
+                                    (if (= (car vrc) -1)
+                                      (c/etbe-result (c/rs rl) (c/rd rl) -1
+                                        (c/etbe-fail "ERR_IO" "ETBE_DELTA_CKPT_APPLY checksum mismatch") "")
+                                      (c/etbe-result (c/rs rl) (c/rd rl) -1
+                                        (c/etbe-fail "ERR_INVALID_ARG"
+                                          (cat "ETBE_DELTA_CKPT_APPLY dense mismatch (" (str (car vrc)) ")")) "")))
+                                   (t
+                                    (let* ((gneed (cdr vrc))
+                                           (gr (if (> gneed 0)
+                                                 (etbe-ensure-devbuf! (c/rs rl) (c/rd rl) 'gather gneed t "gather")
+                                                 (c/etbe-result (c/rs rl) (c/rd rl) 0 nil ""))))
+                                      (if (not (null (c/re gr)))
+                                        (c/etbe-result (c/rs gr) (c/rd gr) -1 (c/re gr) "")
+                                        (let* ((s1 (c/rs gr))
+                                               (d1 (c/rd gr))
+                                               (xfer (k/apply-xfer hp gneed (c/sg s1 'gather-ptr)
+                                                                   slots (nth 2 u) (nth 3 u) (nth 4 u)
+                                                                   dim apply-dense dn))
+                                               (scat-c (get xfer 'scatter-copies))
+                                               (dn-c (get xfer 'dense-copies))
+                                               (step (get xfer 'step))
+                                               (s1z (c/sp s1 'apply-wrote 0))
+                                               (qr (if (not (null scat-c))
+                                                     (etbe-quiesce! s1z d1)
+                                                     (c/etbe-result s1z d1 t nil "")))
+                                               (hr (if (and (null (c/re qr)) (not (null scat-c)))
+                                                     (h2d-list-counted! (c/rs qr) (c/rd qr) body scat-c 0)
+                                                     qr))
+                                               (w-sc (apply-wrote-of (c/rs hr)))
+                                               (sr (if (and (null (c/re hr)) (not (null step)))
+                                                     (submit-steps! (c/rs hr) (c/rd hr) (list step))
+                                                     hr))
+                                               (dr2 (if (and (null (c/re sr)) (not (null dn-c)))
+                                                      (c/etbe-boundary! (c/rs sr) (c/rd sr) 'stream-sync
+                                                                        (list (c/sg (c/rs sr) 'stream)))
+                                                      sr))
+                                               (hdr2 (if (and (null (c/re dr2)) (not (null dn-c)))
+                                                       (h2d-list-counted! (c/rs dr2) (c/rd dr2) body dn-c w-sc)
+                                                       dr2))
+                                               (wrote (apply-wrote-of (c/rs hdr2)))
+                                               (stage (cond
+                                                 ((not (null (c/re qr))) "ETBE_DELTA_CKPT_APPLY quiesce failed")
+                                                 ((not (null (c/re hr))) "ETBE_DELTA_CKPT_APPLY scatter H2D failed")
+                                                 ((not (null (c/re sr))) "ETBE_DELTA_CKPT_APPLY scatter launch failed")
+                                                 ((not (null (c/re dr2))) "ETBE_DELTA_CKPT_APPLY stream sync failed")
+                                                 (t "ETBE_DELTA_CKPT_APPLY dense H2D failed")))
+                                               (s-poison
+                                                 (cond
+                                                   ((and (not (null (c/re hdr2))) (not (null (c/re qr))))
+                                                    (c/rs hdr2))
+                                                   ;; Typed capture refusal stays usable only
+                                                   ;; pre-write (wrote 0). Any prior copy or
+                                                   ;; any non-capref error poisons, so no
+                                                   ;; half-written state survives and impostor
+                                                   ;; messages still poison. Never matches text.
+                                                   ((and (not (null (c/re hdr2))) (= (c/sg (c/rs hdr2) 'poison) 0)
+                                                         (or (not (null scat-c)) (not (null dn-c)))
+                                                         (not (and (capref-p (c/rv hdr2)) (= wrote 0))))
+                                                    (c/sp (c/rs hdr2) 'poison 1))
+                                                   (t (c/rs hdr2)))))
+                                          (cond
+                                            ((not (null (c/re hdr2)))
+                                             (c/etbe-result s-poison (c/rd hdr2) -1
+                                               (if (equal (c/etbe-err-code (c/re hdr2)) "ERR_SESSION_POISONED")
+                                                 (c/re hdr2)
+                                                 (c/etbe-fail "ERR_CUDA" stage)) ""))
+                                            ;; Empty APPLY (no sparse or dense copies
+                                            ;; to order) skips the final sync and
+                                            ;; succeeds during live capture, matching C.
+                                            ((and (null scat-c) (null dn-c))
+                                             (c/etbe-result (c/rs hdr2) (c/rd hdr2) 1 nil
+                                               (cat (str (get hp 'n-dirty)) " " (str (get hp 'step)))))
+                                            (t
+                                             (let ((fsr (c/etbe-boundary! (c/rs hdr2) (c/rd hdr2) 'stream-sync
+                                                                          (list (c/sg (c/rs hdr2) 'stream)))))
+                                             (if (not (null (c/re fsr)))
+                                               (c/etbe-result (if (= (c/sg (c/rs fsr) 'poison) 0) (c/sp (c/rs fsr) 'poison 1) (c/rs fsr)) (c/rd fsr) -1 (c/re fsr) "")
+                                               (c/etbe-result (c/rs fsr) (c/rd fsr) 1 nil
+                                                 (cat (str (get hp 'n-dirty)) " " (str (get hp 'step))))))))))))))))))))))))))))))
+
+  (def- collect-mig-ops ((s c/EtbeSession) (pg c/EtbeDistGroup) (toks list)
+                         (i int) (n-ops int) (acc list)) -> list
+    (if (>= i n-ops)
+      (reverse acc)
+      (let* ((base (+ 5 (* 5 i)))
+             (sr (c/parse-i32 (nth (c/host-index base) toks)))
+             (dr (c/parse-i32 (nth (c/host-index (+ base 1)) toks)))
+             (bh (c/parse-u64 (nth (c/host-index (+ base 2)) toks)))
+             (eoff (c/parse-u64 (nth (c/host-index (+ base 3)) toks)))
+             (ecnt (c/parse-u64 (nth (c/host-index (+ base 4)) toks))))
+        (if (or (null sr) (null dr) (null bh) (null eoff) (null ecnt))
+          (collect-mig-ops s pg toks (+ i 1) n-ops
+                           (cons (map 'parse-err t 'sr -1 'dr -1 'eoff 0 'ecnt 0 'slot nil) acc))
+          (let* ((rk (c/etbedistgroup-rank pg))
+                 (sl (if (or (= rk sr) (= rk dr)) (c/etbe-lookup-slot s bh) nil)))
+            (collect-mig-ops s pg toks (+ i 1) n-ops
+                             (cons (map 'parse-err nil 'sr sr 'dr dr 'eoff eoff 'ecnt ecnt 'slot sl) acc)))))))
+
+  (def- (h-migrate! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (toks list)) -> (c/EtbeResult d) !e
+    (let ((pw (c/parse-wire-args 13 toks)))
+      (if (null pw)
+        (c/etbe-result s driver -1 (c/etbe-fail "ERR_PARSE" "ETBE_TABLE_MIGRATE_P2P bad args") "")
+        (let* ((iv (cdr pw))
+               (pg (check-nccl-pg s (nth 0 iv) 0 "ETBE_TABLE_MIGRATE_P2P")))
+          (if (c/etbe-err-p pg)
+            (c/etbe-result s driver -1 pg "")
+            (let* ((min-ops (collect-mig-ops s pg toks 0 (nth 1 iv) nil))
+                   (pl (p/plan-migrate (c/etbedistgroup-world pg) (c/etbedistgroup-rank pg) min-ops)))
+              (if (numberp (car pl))
+                (let ((rc (car pl)))
+                  (c/etbe-result s driver -1
+                    (c/etbe-fail (if (<= rc -1000) "ERR_INVALID_ARG" "ERR_PARSE")
+                                 (cat "ETBE_TABLE_MIGRATE_P2P bad op (" (str rc) ")")) ""))
+                (let* ((tot-b (car (cdr pl)))
+                       (ops (cdr (cdr pl)))
+                       (t0r (now-ms! s driver))
+                       (d0 (c/rd t0r)) (t0 (c/rv t0r))
+                       (pr (etbe-exec-p2p! (c/rs t0r) d0 pg (c/sg s 'stream) ops)))
+                  (if (not (null (c/re pr)))
+                    (c/etbe-result (c/rs pr) (c/rd pr) -1
+                      (if (not (= (c/sg (c/rs pr) 'poison) 0))
+                        (c/etbe-fail "ERR_SESSION_POISONED" "ETBE_TABLE_MIGRATE_P2P failed")
+                        (c/etbe-fail "ERR_DIST_NCCL" "ETBE_TABLE_MIGRATE_P2P failed")) "")
+                    (let ((wr (c/etbe-boundary! (c/rs pr) (c/rd pr) 'nccl-wait (list (c/etbedistgroup-comm pg)))))
+                      (if (not (null (c/re wr)))
+                        (if (equal (c/etbe-err-code (c/re wr)) "ERR_SESSION_POISONED")
+                          (c/etbe-result (clear-pg-comm (c/rs wr) pg) (c/rd wr) -1
+                            (c/etbe-fail "ERR_SESSION_POISONED" "ETBE_TABLE_MIGRATE_P2P failed") "")
+                          (let ((ar (c/etbe-cleanup-call! (c/rs wr) (c/rd wr) (c/re wr)
+                                                         'nccl-abort-comm (list (c/etbedistgroup-comm pg)))))
+                            (c/etbe-result (clear-pg-comm (c/rs ar) pg) (c/rd ar) -1
+                              (if (equal (c/etbe-err-code (c/re wr)) "ERR_DIST_TIMEOUT")
+                                (c/etbe-fail "ERR_DIST_TIMEOUT" "ETBE_TABLE_MIGRATE_P2P failed")
+                                (c/etbe-fail "ERR_DIST_NCCL" "ETBE_TABLE_MIGRATE_P2P failed")) "")))
+                        (let* ((t1r (now-ms! (c/rs wr) (c/rd wr)))
+                               (d1 (c/rd t1r))
+                               (ms (f64- (c/rv t1r) t0)))
+                          (c/etbe-result (c/rs t1r) d1 (if (null (c/re t1r)) 1 -1) (c/re t1r) (cat (str tot-b) " " (fmt-ms ms)))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Capture handle pinning & static-tag RPC dispatcher
+  ;; ---------------------------------------------------------------------------
+
+  ;; Capture handle pinning accumulates like C's rt_cuda_flash_capture_slots
+  ;; append: a second verb in one capture must preserve the first verb's
+  ;; pinned handles, never overwrite them. The 32 cap is per request only
+  ;; (C handles array), never a global cap across a capture.
+  (def- pin-args ((s c/EtbeSession) (toks list) (idx int) (pins map) (n int)) -> c/EtbeSession
+    (if (or (>= idx (length toks)) (>= n 32))
+      (c/sp s 'pins pins)
+      (let* ((h (c/parse-u64 (nth (c/host-index idx) toks)))
+             (sl (if (and (not (null h)) (c/handle-p h)) (c/etbe-lookup-slot s h) nil)))
+        (pin-args s toks (+ idx 1) (if (not (null sl)) (put pins h t) pins)
+                  (if (not (null sl)) (+ n 1) n)))))
+
+  ;; Static tag dispatch for ETBE verb id 1..15.
+  ;; Checks session ownership and poison FIRST before arg parse.
+  (def (etbe-dispatch! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (vid int) (toks list)) -> (c/EtbeResult d) !e
+    (cond
+      ((or (<= (c/sg s 'owner-id) 0)
+           (not (= (c/sg s 'owner-id) (c/sg s 'request-owner-id))))
+       (c/etbe-result s driver -1 (c/etbe-fail "ERR_INVALID_ARG" "invalid ETBE session owner") ""))
+      ((not (= (c/sg s 'poison) 0))
+       (c/etbe-result s driver -1 (c/etbe-fail "ERR_SESSION_POISONED" "CUDA session is poisoned") ""))
+      (t
+       (let ((s1 (if (and (< vid 14) (not (null (c/sg s 'is-capturing))))
+                   (pin-args s toks 3 (c/sg s 'pins) 0)
+                   s)))
+         (cond
+           ((= vid 1) (h-prepare! s1 driver toks))
+           ((= vid 5) (h-alltoallv! s1 driver toks))
+           ((= vid 9) (h-dckpt-init! s1 driver toks))
+           ((= vid 10) (h-dckpt-snap! s1 driver toks))
+           ((= vid 11) (h-dckpt-wait! s1 driver))
+           ((= vid 12) (h-dckpt-apply! s1 driver toks))
+           ((= vid 13) (h-migrate! s1 driver toks))
+           (t (h-op! s1 driver vid toks)))))))
+
+  ;; Entry point matching rt_cuda_etbe_try_dispatch: 1 = OK, -1 = ERROR, 0 = pass through.
+  (def (etbe-try-dispatch! d !e :where (c/ElasticTbeDriver d !e))
+      ((s c/EtbeSession) (driver d) (verb any) (toks list)) -> (c/EtbeResult d) !e
+    (let ((vid (c/verb-id verb)))
+      (if (<= vid 0)
+        (c/etbe-result s driver 0 nil "")
+        (etbe-dispatch! s driver vid toks)))))
