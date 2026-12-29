@@ -38,7 +38,7 @@
                "(if (< v 0) (return (call-leaf ios_end f (if (= pc 50) -7 v) 31)))")
           (vec "leaf" "deferred text before its revision" "202" "(return (call-leaf ios_view f 8 id 13 (call-leaf ios_i32 n 14) 0 0))"
                "(return (call-leaf ios_go f 65))")
-          (vec "host" "bind provenance order" "203" "(call-leaf arg f 4) (call-leaf arg-u32 f 5)" "(call-leaf arg f 4) (call-leaf arg-u32 f 6)")
+          (vec "host" "bind provenance order" "203" "(ptr-load-i64 f 5)\n              (bit-and (ptr-load-i64 f 6) 4294967295)" "(ptr-load-i64 f 5)\n              (bit-and (ptr-load-i64 f 7) 4294967295)")
           (vec "host" "freed arrays" "206" "(progn (c-free p) (return 0))" "(return 0)")
           (vec "mock" "insert index" "101" "(mk/mock-insert m parent id i)" "(mk/mock-insert m parent id (+ i 1))")
           (vec "mock" "tap event" "102" "(mk/mock-bind m id (p/AM-EV-TAP)" "(mk/mock-bind m id (p/AM-EV-SCROLL)")

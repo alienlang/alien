@@ -37,7 +37,7 @@
   ;; instead of failing it, so the leaf cases carry those bounds.
   (def publish-host-faults () -> (list (vec str))
     (list
-      (vec "bind provenance order" "am_ios_host.als" "(call-leaf arg f 4) (call-leaf arg-u32 f 5)" "(call-leaf arg f 4) (call-leaf arg-u32 f 6)" "203")
+      (vec "bind provenance order" "am_ios_host.als" "(ptr-load-i64 f 5)\n              (bit-and (ptr-load-i64 f 6) 4294967295)" "(ptr-load-i64 f 5)\n              (bit-and (ptr-load-i64 f 7) 4294967295)" "203")
       (vec "freed arrays" "am_ios_host.als" "(progn (c-free p) (return 0))" "(return 0)" "206")
       ))
 
