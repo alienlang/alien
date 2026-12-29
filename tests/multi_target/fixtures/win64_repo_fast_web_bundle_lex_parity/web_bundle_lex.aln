@@ -1,0 +1,78 @@
+;;; Exercise JS byte classes, lexical offsets, and declaration scanning.
+(import touch.web_bundle_lex :as lex)
+(import str :as s)
+
+;; Emit flags as digits so the transcript fixes both classifier results.
+(def- flag ((b bool)) -> str (if b "1" "0"))
+
+;; Sweep the byte domain to bracket both sides of each ASCII interval.
+(def- classes ((c i64)) -> any !io
+  (if (fx> c 255)
+    nil
+    (progn
+      (print (cat "byte-" (str c) "=" (flag (lex/ident-byte? c)) (flag (lex/digit-byte? c))))
+      (classes (fx+ c 1)))))
+
+;; Emit offsets in bytes from the beginning of the source.
+(def- pos ((name str) (i i64)) -> any !io
+  (print (cat name "=" (str i))))
+
+;; Shift the cursor and end independently, including at the seven-byte scan boundary.
+(def- identifiers () -> any !io
+  (let ((source "!?Az09_$pQ+done") (long (cat "!!" (s/repeat "aB7_" 33) "@tail")))
+    (progn
+      (pos "ident-word" (lex/scan-ident-end source 2 (len source)))
+      (pos "ident-short-bound" (lex/scan-ident-end source 2 (len "!?Az09_$")))
+      (pos "ident-word-bound" (lex/scan-ident-end source 2 (len "!?Az09_$p")))
+      (pos "ident-long" (lex/scan-ident-end long 2 (len long)))
+      (pos "ident-leading-punctuation" (lex/scan-ident-end source 1 (len source)))
+      (pos "ident-negative-start" (lex/scan-ident-end source -1 (len source)))
+      (pos "ident-empty-window" (lex/scan-ident-end source 2 (len "!?")))
+      (pos "ident-escape-short" (lex/scan-ident-escape-end "!?ab\\u004aZ;" 2 (len "!?ab\\u004aZ;")))
+      (pos "ident-escape-braced" (lex/scan-ident-escape-end "!?ab\\u{3B4}Z;" 2 (len "!?ab\\u{3B4}Z;")))
+      (pos "ident-escape-refused" (lex/scan-ident-escape-end "!?ab\\u{3G4}Z;" 2 (len "!?ab\\u{3G4}Z;"))))))
+
+;; Scan a numeric literal following a distinct prefix.
+(def- number ((name str) (literal str)) -> any !io
+  (let ((src (cat "!?" literal "@tail")))
+    (pos name (lex/scan-num-end src (len "!?") (len src)))))
+
+;; Exercise radices, leading dots, signed exponents and the bigint suffix.
+(def- numbers () -> any !io
+  (progn
+    (number "num-dec" "17_003")
+    (number "num-hex" "0XbE_2n")
+    (number "num-binary" "0b10_01")
+    (number "num-octal" "0o721")
+    (number "num-dot" ".47")
+    (number "num-exponent-minus" "3.14e-12")
+    (number "num-exponent-plus" "17E+5")
+    (number "num-bigint" "923n")))
+
+;; Compare closing offsets with two trailing bytes and one missing-quote neighbour.
+(def- quotes () -> any !io
+  (let* ((head "!?'") (body (cat (s/repeat "aB9_" 29) "\\'rest"))
+         (closed (cat head body "'!?")) (open (cat head body "x!?"))
+         (double (cat "!!\"" "one\\\"two\";!")))
+    (progn
+      (pos "quote-long-closed" (lex/scan-quoted-end closed (len head) 39))
+      (pos "quote-long-unclosed" (lex/scan-quoted-end open (len head) 39))
+      (pos "quote-double" (lex/scan-quoted-end double (len "!!\"") 34))
+      (pos "quote-escaped-backslash" (lex/scan-quoted-end "!'\"\\\\';?" (len "!'") 39)))))
+
+;; Serialize the complete list of discovered names in source order.
+(def- declarations ((name str) (tail str)) -> any !io
+  (print (cat name "=" (string-join (lex/collect-decl-idents tail) ","))))
+
+;; Probe nested punctuation, escaped quotes, and one refused declarator.
+(def- declaration-rows () -> any !io
+  (progn
+    (declarations "decl-three" " alpha = call(7, 11), $beta = [3, 5], _third = 'x,y';")
+    (declarations "decl-template" " shape = `x,${pick(1,2)}`, result = /a,b/;")
+    (declarations "decl-comments" " thing = 17, next = 41 // , hidden")
+    (declarations "decl-neighbour" " first = 17, ax = 41;")
+    (declarations "decl-refused" " first = 17, +x = 41;")))
+
+;; Emit the standalone lexer transcript.
+(def xa-cli-main () -> i64 !io
+  (progn (classes 0) (identifiers) (numbers) (quotes) (declaration-rows) (print "complete") 0))
