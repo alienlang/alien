@@ -453,6 +453,64 @@
     (c-free ctx) (c-free vmem) (c-free mem) (c-free ar)
     0))
 
+;; Write a string header with n payload bytes at p, for the arena with this id.
+(def- string-at! ((p int) (id i64) (n i64)) -> i64 !ffi
+  (progn (ffi-write-u64 p 0 0) (ffi-write-u8 p 0 2) (ffi-write-u8 p 1 id) (ffi-write-u8 p 4 n) 0))
+
+;; Lend the context eight 64-byte arenas with ids 10 to 17, which use 48 bytes each. They lie 16 bytes apart. Each holds
+;; one string in its first 8 bytes and one in its last 8 used bytes.
+(def- lend-spaces! ((ctx int) (ars int) (mem int) (i i64)) -> i64 !ffi
+  (if (fx= i 8) 0
+    (let ((ar (+ ars (* i 32))) (base (+ mem (* i 80))))
+      (c-arena-init ar base 64 (fx+ 10 i))
+      (ffi-write-u64 ar 16 48)
+      (string-at! base (fx+ 10 i) 0)
+      (string-at! (+ base 40) (fx+ 10 i) 0)
+      (ffi-write-ptr ctx (fx+ 16 (fx* i 8)) ar)
+      (lend-spaces! ctx ars mem (fx+ i 1)))))
+
+;; What the C lookup says about a string at p.
+(def- found ((ctx int) (p int)) -> int !ffi (c-val-obj ctx (+ p 2) 2))
+
+;; With n arenas lent, both strings of arena i are found when i is below n and refused otherwise. The headers beside its
+;; borders are refused although they are well formed: 8 bytes before the base, across the end of the used bytes, and at that end.
+(def- check-spaces ((ctx int) (mem int) (n i64) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 8) 0
+    (let* ((base (+ mem (* i 80))) (last (+ base 40)) (lent (fx< i n)) (id (fx+ 10 i))
+           (where (cat "C lookup in arena " (str i) " of " (str n) ": ")))
+      (need! (= (found ctx base) (if lent base 0)) (cat where "first object"))
+      (need! (= (found ctx last) (if lent last 0)) (cat where "object that ends at the used size"))
+      (ffi-write-u8 last 4 1)
+      (need! (= (found ctx last) 0) (cat where "payload past the used size"))
+      (ffi-write-u8 last 4 0)
+      (string-at! (+ base 48) id 0)
+      (need! (= (found ctx (+ base 48)) 0) (cat where "header at the used size"))
+      (string-at! (- base 8) id 0)
+      (need! (= (found ctx (- base 8)) 0) (cat where "header before the base"))
+      ;; The arena that holds the address decides, not one that carries the id.
+      (ffi-write-u8 base 1 (fx+ 10 (fxand (fx+ i 1) 7)))
+      (need! (= (found ctx base) 0) (cat where "id of another arena"))
+      (ffi-write-u8 base 1 id)
+      (check-spaces ctx mem n (fx+ i 1)))))
+
+;; A turn lends the frame, both state slabs and the code slab, so the shipped C lookup has to visit them all.
+(def- test-c-spaces () -> i64 (!io !ffi)
+  (let ((ctx (xalloc 120)) (ars (xalloc 256)) (raw (xalloc 672)) (far (xalloc 16)))
+    (lend-spaces! ctx ars (+ raw 16) 0)
+    (string-at! far 10 0)
+    (check-lent ctx (+ raw 16) far (list 8 4 2 1 0))
+    (c-free far) (c-free raw) (c-free ars) (c-free ctx)
+    0))
+
+;; Repeat the table for each number of lent arenas; an object outside all of them is never found.
+(def- check-lent ((ctx int) (mem int) (far int) (ns (list i64))) -> i64 (!io !ffi)
+  (if (null ns) 0
+    (progn
+      (ffi-write-u8 ctx 80 (car ns))
+      (check-spaces ctx mem (car ns) 0)
+      (need! (= (found ctx far) 0) (cat "C lookup outside all " (str (car ns)) " arenas"))
+      (check-lent ctx mem far (cdr ns)))))
+
 ;; The C arena initializer and allocators over poisoned memory, both sides.
 (def- test-arena-allocators () -> i64 (!io !ffi)
   (let ((m (xalloc 64)) (a (xalloc 32)))
@@ -526,12 +584,13 @@
     (c-free out) (c-free input)
     0))
 
-;; Calls that the wrappers must refuse: a length of 2^59, data at 0, or no output. An HMAC has five arguments and the hash
-;; of a schema two. Address 4096 can't be read or written, so a wrapper that goes on, or that reads the key first, ends
+;; Calls that the wrappers must refuse: a length of 2^59, data at 0, or no output. An HMAC has five arguments, the hash of a
+;; schema two and a SHA-256 three; a fourth, unused one selects the C wrapper of the header instead of the adapter. Address 4096 can't be read or written, so a wrapper that goes on, or that reads the key first, ends
 ;; with SIGSEGV.
 (def- refused-calls () -> (list (vec i64))
   (let ((long (fxshl 1 59)))
-    (list (vec 4096 long 4096) (vec 0 3 4096)
+    (list (vec 4096 long 4096) (vec 0 3 4096) (vec 4096 3 0)
+          (vec 4096 long 4096 0) (vec 0 3 4096 0) (vec 4096 3 0 0)
           (vec 4096 long 4096 8 4096) (vec 0 1 4096 8 4096) (vec 0 64 4096 8 4096) (vec 0 65 4096 8 4096)
           (vec 4096 32 4096 long 4096) (vec 4096 65 4096 long 4096) (vec 4096 32 0 1 4096) (vec 4096 65 0 1 4096)
           (vec 4096 32 4096 8 0) (vec 4096 65 4096 8 0) (vec 0 3))))
@@ -548,6 +607,7 @@
           (c-signal 4 stop) (c-signal 5 stop) (c-signal 11 stop)
           (cond ((= (len c) 2) (c-schema-hash (at c 0) (at c 1)))
                 ((= (len c) 3) (p0-sha256 (at c 0) (at c 1) (at c 2)))
+                ((= (len c) 4) (c-sha256 (at c 0) (at c 1) (at c 2)))
                 (t (p0-hmac (at c 0) (at c 1) (at c 2) (at c 3) (at c 4))))
           (c-leave 0))
         nil)
@@ -699,6 +759,7 @@
       (progn
         (test-clamp-wire-vals)
         (test-c-provenance)
+        (test-c-spaces)
         (test-i-mob-and-amval)
         (test-utf8-crypto-lazy-wire)
         (test-arena-allocators)
