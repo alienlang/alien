@@ -1,0 +1,276 @@
+;;; Leaf-only exhaustive parity oracles for W3D (norm conversion, EP8 schedule,
+;;; sort6, bucket meta, abba). Directly replaces C oracle sections 1-5 and the
+;;; leaf part of 6b in the host harness; whitebox mock sections stay in C.
+;;; Every buffer is an exact-size malloc allocation. The W3D layout checker
+;;; passes RtStmMetaPlan offsets and size parsed from the header with readelf,
+;;; so these oracles never hardcode struct offsets.
+
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c l3-norm "l3tp_as_convert_norm_bf16" ((r c-ptr) (rl i64) (d c-ptr) (dl i64) (c i64) (fc i64)) -> i64)
+(extern-c ep8-bp "ep8_as_build_plan" ((c c-ptr) (cl i64) (cnt c-ptr) (cnl i64) (sc c-ptr) (sl i64)) -> i64)
+(extern-c sk-sort6 "sk_as_sort6_u32" ((p c-ptr) (n i64)) -> i64)
+(extern-c stm-bmeta "stm_as_pack_bucket_meta" ((i c-ptr) (il i64) (m c-ptr) (ml i64) (p c-ptr) (pl i64)) -> i64)
+(extern-c sk-abba "sk_as_abba_eval" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)
+
+(def- chk! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "ORACLE FAIL: " label))))
+
+;; C-style round-to-nearest-even F32 -> BF16 reference.
+(def- ref-f32-bf16 ((u int)) -> int
+  (let ((m (u64-and u 4294967295)))
+    (u64->i64 (u64-shr (u64+ (u64+ m 32767) (u64-and (u64-shr m 16) 1)) 16))))
+
+(def- round-f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+(def- f64-neg ((x f64)) -> f64 (bits->f64 (u64-xor (f64->bits x) 9223372036854775808)))
+
+;; Write a u32 value through the signed i32 FFI op (same bits).
+(def- write-u32! ((p int) (off int) (v int)) -> any !ffi
+  (ffi-write-i32 p off (u64->i64 (u64-sar (u64-shl v 32) 32))))
+
+;; Exact scaling by 2^ex (ex in [-24, 30]); powers of two are exact in binary FP.
+(def- scalb-exact ((v f64) (ex int)) -> f64
+  (cond
+    ((= ex 0) v)
+    ((< ex 0) (scalb-exact (f64/ v 2.0) (+ ex 1)))
+    (t (scalb-exact (f64* v 2.0) (- ex 1)))))
+
+;; Section 1: exhaustive F16->F32->BF16 parity over all 65536 patterns.
+;; Before EVERY call, poison the result cell with (bit-xor want 0xffff)
+;; (spelled (u64-xor want 65535) below, the .aln form): it differs from
+;; want for every 16-bit value, so a leaf
+;; that skips the store cannot pass by leaving the cell untouched.
+(def- test-f16! ((h16 int) (out int)) -> bool (!ffi)
+  (let* ((h (ffi-read-u16 h16 0))
+         (h64 (u64->i64 h))
+         (exp (u64->i64 (u64-and (u64-shr h 10) 31)))
+         (mant (u64->i64 (u64-and h 1023)))
+         (base (if (= exp 0) mant (+ 1024 mant)))
+         (ex (if (= exp 0) -24 (- exp 25)))
+         (dv (scalb-exact (f64 base) ex))
+         (sgn (if (= (u64-and h 32768) 0) dv (f64-neg dv)))
+         (want (if (= exp 31) 0 (ref-f32-bf16 (f64->f32-bits (round-f32 sgn)))))
+         (_poison (ffi-write-u16 out 0 (u64->i64 (u64-xor want 65535))))
+         (rc (l3-norm h16 2 out 2 1 2)))
+    (if (= exp 31)
+      (progn (chk! "f16 exp31 rejects" (= rc -1)) t)
+      (and (chk! "f16 rc==0" (= rc 0))
+           (chk! "f16 bf16 parity" (= (ffi-read-u16 out 0) want))))))
+
+(def- loop-f16! ((h16 int) (out int) (h int)) -> bool (!ffi)
+  (if (>= h 65536) t (progn (ffi-write-u16 h16 0 h) (test-f16! h16 out) (loop-f16! h16 out (+ h 1)))))
+
+;; Section 2: F32->BF16 over 16384 pseudo-random bit patterns incl. NaN/Inf reject.
+(def- test-f32-one! ((r32 int) (out int) (u int)) -> bool (!ffi)
+  (write-u32! r32 0 u)
+  ;; Same poison as Section 1: (bit-xor want 0xffff), i.e. (u64-xor want 65535).
+  (let* ((want (ref-f32-bf16 u))
+         (_poison (ffi-write-u16 out 0 (u64->i64 (u64-xor want 65535))))
+         (rc (l3-norm r32 4 out 2 1 0))
+         (fexp (u64->i64 (u64-and (u64-shr u 23) 255))))
+    (if (= fexp 255)
+      (chk! "f32 non-finite rejects" (= rc -1))
+      (chk! "f32 bf16 parity" (and (= rc 0) (= (ffi-read-u16 out 0) want))))))
+
+;; Advance the LCG exactly as the removed C oracle did.
+(def- next-u32! ((rng int)) -> int !ffi
+  (let ((seed (ffi-read-u32 rng 0)))
+    (write-u32! rng 0 (+ (* seed 1664525) 1013904223))
+    (ffi-read-u32 rng 0)))
+
+(def- loop-f32! ((r32 int) (out int) (rng int) (i int)) -> bool (!ffi)
+  (if (>= i 16384) t
+    (let ((u (next-u32! rng)))
+      (cond
+        ((= i 0) (test-f32-one! r32 out 0))
+        ((= i 1) (test-f32-one! r32 out -2147483648))
+        ((= i 2) (test-f32-one! r32 out 1065385984))
+        ((= i 3) (test-f32-one! r32 out 1065451520))
+        ((= i 4) (test-f32-one! r32 out 2139095040))
+        ((= i 5) (test-f32-one! r32 out 2143289345))
+        (t (test-f32-one! r32 out u)))
+      (loop-f32! r32 out rng (+ i 1)))))
+
+;; Section 3: EP8 build_plan schedule parity (W=8, rank=3, E=32, El=4).
+;; RtEp8PlanCfg: 7x i64 @0,8,16,24,32,40,48. RtEp8tSched: total_recv@0 c_max@8
+;; batched@16 n_spans@24 exp_offs@344(i32) spans@4448(u32 triples).
+(def- test-ep8-sched! ((cfg int) (cnt int) (sc int) (rng int)) -> bool (!ffi)
+  (ffi-write-i64 cfg 0 8) (ffi-write-i64 cfg 8 3) (ffi-write-i64 cfg 16 32)
+  (ffi-write-i64 cfg 24 4) (ffi-write-i64 cfg 32 256) (ffi-write-i64 cfg 40 512)
+  (ffi-write-i64 cfg 48 1)
+  (fill-ep8-cnt! cnt rng 0)
+  (chk! "ep8 build_plan rc" (= (ep8-bp cfg 56 cnt 1024 sc 53600) 0))
+  (ep8-check-le! cnt sc 0 0 0))
+
+(def- fill-ep8-cnt! ((cnt int) (rng int) (i int)) -> bool !ffi
+  (if (>= i 256) t
+    (let ((seed (ffi-read-u32 rng 0)))
+      (write-u32! rng 0 (+ (* seed 1664525) 1013904223))
+      (ffi-write-i32 cnt (* i 4) (mod (u64->i64 (u64-shr (ffi-read-u32 rng 0) 16)) 7))
+      (fill-ep8-cnt! cnt rng (+ i 1)))))
+
+(def- ep8-check-le! ((cnt int) (sc int) (le int) (ref-r int) (ref-cm int)) -> bool !ffi
+  (if (>= le 4) (ep8-check-tail! sc ref-r ref-cm)
+    (let ((s (ep8-sum-le! cnt le 0 0)))
+      (chk! "ep8 exp_offs" (= (ffi-read-i32 sc (+ 344 (* (+ le 1) 4))) (+ ref-r s)))
+      (ep8-check-le! cnt sc (+ le 1) (+ ref-r s) (if (> s ref-cm) s ref-cm)))))
+
+(def- ep8-sum-le! ((cnt int) (le int) (p int) (acc int)) -> int !ffi
+  (if (>= p 8) acc (ep8-sum-le! cnt le (+ p 1) (+ acc (ffi-read-i32 cnt (* (+ (* p 32) (+ (* 3 4) le)) 4))))))
+
+(def- ep8-check-tail! ((sc int) (ref-r int) (ref-cm int)) -> bool !ffi
+  (let* ((exp-b (if (and (> ref-r 0) (> ref-cm 0) (<= (* 4 ref-cm) (+ (* ref-r 4) 256))) 1 0))
+         (span-sum (ep8-span-sum! sc 0 0 (ffi-read-i64 sc 24))))
+    (and (chk! "ep8 total_recv" (= (ffi-read-i64 sc 0) ref-r))
+         (chk! "ep8 batched" (= (ffi-read-i64 sc 16) exp-b))
+         (chk! "ep8 c_max" (= (ffi-read-i64 sc 8) (if (= exp-b 1) ref-cm 0)))
+         (chk! "ep8 spans sum" (= span-sum ref-r)))))
+
+(def- ep8-span-sum! ((sc int) (k int) (acc int) (n int)) -> int !ffi
+  (if (>= k n) acc (ep8-span-sum! sc (+ k 1) (+ acc (ffi-read-u32 sc (+ 4448 (* (+ (* k 3) 2) 4)))) n)))
+
+;; Section 4: sort6 parity over 1000 tuples; Alien insertion sort is the reference.
+(def- test-sort6! ((a int) (b int) (rng int)) -> bool (!ffi)
+  (fill6! a b rng 0)
+  (chk! "sort6 rc" (= (sk-sort6 a 24) 0))
+  (sort6-ref! b 0)
+  (memcmp6! a b 0))
+
+;; Scale factor matches C `0.00125f` bit-for-bit (f32 bits 0x3aa3d70a, exact
+;; f64 0.0012499999720603228): the f64 product is exact, so round-f32 reproduces
+;; the C float multiply exactly. fill-abba! uses the same factor.
+(def- fill6! ((a int) (b int) (rng int) (i int)) -> bool !ffi
+  (if (>= i 6) t
+    (let ((seed (ffi-read-u32 rng 0)))
+      (write-u32! rng 0 (+ (* seed 1664525) 1013904223))
+      (write-u32! a (* i 4) (f64->f32-bits (round-f32 (f64* (f64 (u64->i64 (u64-and (ffi-read-u32 rng 0) 65535))) 0.0012499999720603228))))
+      (write-u32! b (* i 4) (ffi-read-u32 a (* i 4)))
+      (fill6! a b rng (+ i 1)))))
+
+(def- sort6-ref! ((b int) (i int)) -> bool !ffi
+  (if (>= i 6) t
+    (progn (sort6-ins! b i i) (sort6-ref! b (+ i 1)))))
+
+(def- sort6-ins! ((b int) (i int) (j int)) -> bool !ffi
+  (if (< j 1) t
+    (let ((prev (ffi-read-u32 b (* (- j 1) 4))) (cur (ffi-read-u32 b (* j 4))))
+      (if (f32-gt cur prev)
+        (progn (write-u32! b (* j 4) prev) (write-u32! b (* (- j 1) 4) cur) (sort6-ins! b i (- j 1)))
+        t))))
+
+(def- f32-gt ((x int) (y int)) -> bool
+  (f64< (f32-bits->f64 x) (f32-bits->f64 y)))
+
+(def- memcmp6! ((a int) (b int) (i int)) -> bool !ffi
+  (if (>= i 6) t (progn (chk! "sort6 memcmp" (= (ffi-read-u32 a (* i 4)) (ffi-read-u32 b (* i 4)))) (memcmp6! a b (+ i 1)))))
+
+(def- loop-sort6! ((a int) (b int) (rng int) (k int)) -> bool (!ffi !io)
+  (if (>= k 1000) t (progn (test-sort6! a b rng) (loop-sort6! a b rng (+ k 1)))))
+
+;; Section 5: bucket meta packing parity (64 tensors). The W3D layout checker
+;; passes the RtStmMetaPlan field offsets and size parsed from DWARF, so this
+;; oracle checks whatever layout the header actually declares.
+(def- test-bucket! ((ws int) (dd int) (do int) (tw int) (sz int)) -> bool (!ffi !io)
+  (let ((info (c-malloc 1560)) (mhost (c-malloc 1544)) (mp (c-malloc sz)))
+    (defer (c-free info)) (defer (c-free mhost)) (defer (c-free mp))
+    (ffi-write-u64 info 0 64) (ffi-write-u64 info 8 0) (ffi-write-u64 info 16 4096)
+    (fill-bucket-info! info 0 0)
+    (chk! "bucket rc" (= (stm-bmeta info 1560 mhost 1544 mp sz) 0))
+    (chk! "bucket word_shift" (= (ffi-read-i64 mp ws) 3))
+    (chk! "bucket total_words" (= (ffi-read-i64 mp tw) (bucket-tot! info 0 0)))
+    (chk! "bucket dst_off" (= (ffi-read-i64 mp dd) 512))
+    (chk! "bucket offs_off" (= (ffi-read-i64 mp do) 1024))
+    (chk! "bucket mhost tail" (= (ffi-read-u64 mhost (* 8 192)) (bucket-tot! info 0 0)))))
+
+(def- fill-bucket-info! ((info int) (i int) (tot int)) -> int !ffi
+  (if (>= i 64) tot
+    (let ((nb (* (+ i 1) 16)))
+      (ffi-write-u64 info (+ 24 (* i 24)) (+ 1048576 (* i 4096)))
+      (ffi-write-u64 info (+ 32 (* i 24)) (+ 2097152 (* i 4096)))
+      (ffi-write-u64 info (+ 40 (* i 24)) nb)
+      (fill-bucket-info! info (+ i 1) (+ tot (u64->i64 (u64-shr nb 3)))))))
+
+(def- bucket-tot! ((info int) (i int) (tot int)) -> int !ffi
+  (if (>= i 64) tot (bucket-tot! info (+ i 1) (+ tot (u64->i64 (u64-shr (ffi-read-u64 info (+ 40 (* i 24))) 3))))))
+
+;; Section 6b leaf part: abba_eval parity over 200 tuples + 3 rejects.
+(def- test-abba! ((raw int) (med int) (ref0 int) (ref1 int) (rng int)) -> bool (!ffi !io)
+  (fill-abba! raw ref0 ref1 rng 0)
+  (chk! "abba rc" (= (sk-abba raw 48 med 48) 1))
+  (sort6-ref! ref0 0) (sort6-ref! ref1 0)
+  (chk! "abba med 01" (and (= (ffi-read-u32 med 0) (ffi-read-u32 ref0 8)) (= (ffi-read-u32 med 4) (ffi-read-u32 ref0 12))))
+  (chk! "abba med 23" (and (= (ffi-read-u32 med 8) (ffi-read-u32 ref1 8)) (= (ffi-read-u32 med 12) (ffi-read-u32 ref1 12)))))
+
+(def- fill-abba! ((raw int) (ref0 int) (ref1 int) (rng int) (i int)) -> bool !ffi
+  (if (>= i 12) t
+    (let ((seed (ffi-read-u32 rng 0)))
+      (write-u32! rng 0 (+ (* seed 1664525) 1013904223))
+      (write-u32! raw (* i 4) (f64->f32-bits (round-f32 (f64* (f64 (+ (u64->i64 (u64-and (ffi-read-u32 rng 0) 65535)) 1)) 0.0012499999720603228))))
+      (let ((side (u64->i64 (u64-and (u64-shr (+ i 1) 1) 1)))
+            (pos (+ (* (u64->i64 (u64-shr i 2)) 2) (if (>= (mod i 4) 2) 1 0))))
+        (write-u32! (if (= side 1) ref1 ref0) (* pos 4) (ffi-read-u32 raw (* i 4)))
+        (fill-abba! raw ref0 ref1 rng (+ i 1))))))
+
+(def- loop-abba! ((raw int) (med int) (ref0 int) (ref1 int) (rng int) (k int)) -> bool (!ffi !io)
+  (if (>= k 200) t (progn (test-abba! raw med ref0 ref1 rng) (loop-abba! raw med ref0 ref1 rng (+ k 1)))))
+
+;; Parse one command-line offset. Only the exact "-1" skips the bucket check;
+;; a missing or malformed value returns -2, which the CLI rejects fail-closed.
+(def- offset-arg ((args (list str)) (i i64)) -> int
+  (cond
+    ((>= i (length args)) -2)
+    ((equal (nth i args) "-1") -1)
+    (t (if-some (v (s/parse-uint (nth i args))) v -2))))
+
+;; CLI dispatch: W3D leaf parity oracle. The layout checker passes the
+;; RtStmMetaPlan fields parsed from DWARF: word_shift dev_dst_off dev_offs_off
+;; total_words size. Passing -1 for every field skips only the bucket oracle
+;; (which needs struct offsets); every other oracle still runs.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (>= (length args) 5)
+      (let* ((ws (offset-arg args 0)) (dd (offset-arg args 1)) (do (offset-arg args 2))
+             (tw (offset-arg args 3)) (sz (offset-arg args 4)))
+        (cond
+          ((or (= ws -2) (= dd -2) (= do -2) (= tw -2) (= sz -2))
+           (progn (print-err "Usage: w3d_oracle <word_shift> <dev_dst_off> <dev_offs_off> <total_words> <size>") 2))
+          ((and (not (= ws -1)) (not (= dd -1)) (not (= do -1)) (not (= tw -1)) (not (= sz -1)))
+           (oracle-run! ws dd do tw sz))
+          ((and (= ws -1) (= dd -1) (= do -1) (= tw -1) (= sz -1))
+           (oracle-run! -1 -1 -1 -1 -1))
+          (t (progn (print-err "Usage: w3d_oracle <word_shift> <dev_dst_off> <dev_offs_off> <total_words> <size>") 2))))
+      (progn (print-err "Usage: w3d_oracle <word_shift> <dev_dst_off> <dev_offs_off> <total_words> <size>") 2))))
+
+(def- oracle-run! ((ws int) (dd int) (do int) (tw int) (sz int)) -> i64 (!io !ffi)
+  (let ((h16 (c-malloc 2)) (out (c-malloc 2)) (r32 (c-malloc 4)) (rng (c-malloc 4))
+        (cfg (c-malloc 56)) (cnt (c-malloc 1024)) (sc (c-malloc 53600))
+        (a (c-malloc 24)) (b (c-malloc 24)) (raw (c-malloc 48)) (med (c-malloc 48))
+        (ref0 (c-malloc 24)) (ref1 (c-malloc 24)))
+    (defer (c-free h16)) (defer (c-free out)) (defer (c-free r32)) (defer (c-free rng))
+    (defer (c-free cfg)) (defer (c-free cnt)) (defer (c-free sc))
+    (defer (c-free a)) (defer (c-free b)) (defer (c-free raw)) (defer (c-free med))
+    (defer (c-free ref0)) (defer (c-free ref1))
+    (ffi-write-i32 rng 0 1369961241)
+    (loop-f16! h16 out 0)
+    (print "[OK] F16 exhaustive BF16 parity 65536")
+    (loop-f32! r32 out rng 0)
+    (print "[OK] F32 BF16 parity 16384 incl. NaN/Inf reject")
+    (test-ep8-sched! cfg cnt sc rng)
+    (print "[OK] EP8 build_plan schedule + span parity")
+    (loop-sort6! a b rng 0)
+    (print "[OK] sort6 parity 1000 tuples")
+    (if (= sz -1)
+      (print "[SKIP] bucket meta packing: no DWARF offsets (skipped; other oracles ran)")
+      (progn (test-bucket! ws dd do tw sz) (print "[OK] bucket meta packing 64 tensors")))
+    (loop-abba! raw med ref0 ref1 rng 0)
+    (ffi-write-i32 raw 20 2143289345)
+    (chk! "abba NaN reject" (= (sk-abba raw 48 med 48) 0))
+    (ffi-write-i32 raw 20 -1082130432)
+    (chk! "abba negative reject" (= (sk-abba raw 48 med 48) 0))
+    (ffi-write-i32 raw 20 0)
+    (chk! "abba zero reject" (= (sk-abba raw 48 med 48) 0))
+    (print "[OK] abba_eval parity 200 tuples + 3 rejects")
+    (print "W3D_ORACLE_OK")
+    0))

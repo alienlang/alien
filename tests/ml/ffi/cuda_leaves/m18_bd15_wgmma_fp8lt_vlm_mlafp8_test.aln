@@ -10,8 +10,9 @@
 ;;;         zero dynsym leaks, reproducible fail-closed --emit-header negative controls,
 ;;;         GCC/Clang prototype parity (-std=c11 -O2 -Wall -Wextra -Werror), and a deterministic
 ;;;         strace lock-order pin plus concurrent shared --out/--emit-header writers.
-;;; Gate 2: Direct unit, BASE-vs-HEAD differential fuzz, and hostile-input totality across
-;;;         all 16 new BD15 exported leaves under Clang trapping UBSan + Valgrind Memcheck.
+;;; Gate 2: Leaf unit, differential fuzz, and hostile-input totality across all 16 new BD15 exported leaves,
+;;;         driven by the pure-Alien driver over bit-exact parity oracles (the C-string oracles are gone),
+;;;         under Valgrind Memcheck (0 errors, 0 leaks) and ALIEN_ML_BD15_BUILD_DIR outputs.
 ;;; Gate 3A: Mock-CUDA production dispatch over ALL 12 VLM verbs and ALL 12 MLA verbs
 ;;;          (21/21 launch verbs) with per-function width-string full-tuple param auditing.
 ;;; Gate 3B: Production CPU FFI whitebox over rt_ffi_sm90a_wgmma.h + rt_ffi_fp8_lt.h.
@@ -149,11 +150,15 @@
                                 "--alien" al "--compiler" comp "--verifier" vf)))
          (_src-ok (chk! "failed --emit-header == --src must not clobber --src"
                         (equal (read-file src-cp) src-bytes)))
-         (pre-path "ext/ml/kernels/rt_w3_common_leaves.aln")
-         (pre-bytes (read-file pre-path))
+         ;; A failure of the collision guard must never overwrite the checked-in prelude.
+         (pre-root (sh/path-join tmp "collision_repo"))
+         (_md (chk! "create private prelude tree" (sh/mkdir-p (sh/path-join pre-root "ext/ml/kernels"))))
+         (pre-path (sh/path-join pre-root "ext/ml/kernels/rt_w3_common_leaves.aln"))
+         (pre-bytes (read-file "ext/ml/kernels/rt_w3_common_leaves.aln"))
+         (_wp (write-file pre-path pre-bytes))
          (_mp1 (run-fail! "--emit-header matching auto prelude must fail closed"
-                          (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                "--src" "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln" "--quoted-def" "auto"
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln" "--repo-root" pre-root
+                                "--src" src-cp "--quoted-def" "auto"
                                 "--visibility" "hidden" "--allow-fp-simd" "--out" o0
                                 "--emit-header" pre-path
                                 "--alien" al "--compiler" comp "--verifier" vf)))
@@ -293,10 +298,14 @@
            (lines (s/split-lines out)))
       (check-dynsym-lines! bin lines))))
 
+;; Allow an out-of-tree make ML_RT_BUILD directory for the packed runtime and objects.
+(def- bd15-rt-dir () -> str !exec
+  (sh/getenv-or "ALIEN_ML_BD15_BUILD_DIR" "ext/ml/build"))
+
 ;; Objects that define every BD15 leaf symbol; the C headers only declare them extern and call them.
-(def- packed-bd15-leaf-objs () -> (list str)
-  (list "ext/ml/build/rt_w10_wgmma_leaves.o" "ext/ml/build/rt_w4d_quant_fp8_leaves.o"
-        "ext/ml/build/rt_w4d_vlm_vit_rl_leaves.o" "ext/ml/build/rt_w4e_cuda_ops_leaves.o"))
+(def- packed-bd15-leaf-objs ((dir str)) -> (list str)
+  (list (sh/path-join dir "rt_w10_wgmma_leaves.o") (sh/path-join dir "rt_w4d_quant_fp8_leaves.o")
+        (sh/path-join dir "rt_w4d_vlm_vit_rl_leaves.o") (sh/path-join dir "rt_w4e_cuda_ops_leaves.o")))
 
 ;; Audits make's actual leaf objects (0 UND, 0 relocs, every global HIDDEN), t only if none is missing.
 ;; Hidden symbols enter no dynamic symbol table, so this covers the packed executable built from them.
@@ -311,8 +320,8 @@
 
 ;; Audits the source-hash verified daemon rt/rt-build-daemon hands out, never an unchecked prebuilt path.
 ;; A host with no C11 compiler skips (nil); a real build failure still fails the suite.
-(def- check-daemon-dynsym-leak! () -> bool (!io !fs !fs-ro !exec)
-  (let ((br (rt/rt-build-daemon "." nil)))
+(def- check-daemon-dynsym-leak! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((br (rt/rt-build-daemon (sh/path-join tmp "alien-ml-rt-native") nil)))
     (cond
       ((eq (car br) 'ok) (check-no-dynsym-leak! (str (cdr br))))
       ((eq (car br) 'no-cc)
@@ -322,13 +331,14 @@
 
 ;; Runs the runtime symbol audit and returns t only when every leg actually ran.
 ;; The packed shared library shares the packed executable's sources, pack mode and leaf objects.
-(def- check-runtime-symbol-audit! () -> bool (!io !fs !fs-ro !exec)
-  (if (not (sh/dir-p "ext/ml/build"))
-    (progn (print "[SKIP] BD15 runtime symbol audit: ext/ml/build not found") nil)
-    (let* ((so-ok (check-no-dynsym-leak! "ext/ml/build/libalien_ml_rt.so"))
-           (leaf-ok (audit-packed-leaf-objs! (packed-bd15-leaf-objs) t))
-           (rt-ok (check-daemon-dynsym-leak!)))
-      (and so-ok leaf-ok rt-ok))))
+(def- check-runtime-symbol-audit! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((dir (bd15-rt-dir)))
+    (if (not (sh/dir-p dir))
+      (progn (print (cat "[SKIP] BD15 runtime symbol audit: " dir " not found")) nil)
+      (let* ((so-ok (check-no-dynsym-leak! (sh/path-join dir "libalien_ml_rt.so")))
+             (leaf-ok (audit-packed-leaf-objs! (packed-bd15-leaf-objs dir) t))
+             (rt-ok (check-daemon-dynsym-leak! tmp)))
+        (and so-ok leaf-ok rt-ok)))))
 
 ;; Asserts no line in nm -D output contains a BD15 leaf symbol prefix.
 (def- check-dynsym-lines! ((bin str) (lines (list str))) -> bool
@@ -382,17 +392,19 @@
                                      inc-hdrs "\n#include \"ext/ml/alien_ml_rt_lib.c\"\n")))
          (base-defs (append (list "-DALIEN_ML_WITH_VULKAN" "-DALIEN_ML_WITH_HOPPER_SOC") (ml-leaf-defs)))
          (sa-flag (if (s/contains cc "clang") nil (list "-Wstrict-aliasing=3")))
+         (dir (bd15-rt-dir))
+         (ptxz (sh/path-join dir "ptx_z"))
          (common (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                                "-Wall" "-Wextra" "-Werror")
-                         sa-flag base-defs (list "-I." "-Iext/ml" "-Iext/ml/build")))
+                         sa-flag base-defs (list "-I." (cat "-I" ptxz) "-Iext/ml" (cat "-I" dir))))
          (o-noptx (sh/path-join tmp "parity_noptx.o"))
          (o-ptx (sh/path-join tmp "parity_ptx.o"))
-         (use-ptxz (sh/file-p "ext/ml/build/ptx_z/alien_ml_rt_lib.c"))
+         (use-ptxz (sh/file-p (sh/path-join ptxz "alien_ml_rt_lib.c")))
          (c-lib-ptx (sh/path-join tmp "parity_lib_ptx.c"))
          (_w3 (if use-ptxz
                 (write-file c-lib-ptx
                             (cat "#define _GNU_SOURCE\n#define ALIEN_ML_RT_FFI_WHITEBOX_ONLY\n"
-                                 inc-hdrs "\n#include \"ext/ml/build/ptx_z/alien_ml_rt_lib.c\"\n"))
+                                 inc-hdrs "\n#include <alien_ml_rt_lib.c>\n"))
                 t)))
     (run-ok! (cat cc " alien_ml_rt.c + emitted headers (no PTX)")
              (append common (list "-c" c-rt "-o" o-noptx)))
@@ -403,692 +415,6 @@
       (run-ok! (cat cc " alien_ml_rt_lib.c + emitted headers (no PTX)")
                (append common (list "-c" c-lib "-o" o-ptx))))
     t))
-
-;; Gate 2 C lines: includes, RNG, and the BASE C oracles for WGMMA and FP8.
-(def- gate2-c-oracles-lines () -> (list str)
-  (list
-      "#include <assert.h>"
-      "#include <float.h>"
-      "#include <limits.h>"
-      "#include <math.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#define CHK(c) do { if (!(c)) { \\"
-      "  fprintf(stderr, \"GATE2 FAIL line %d: %s\\n\", __LINE__, #c); return 1; } } while (0)"
-      "static uint64_t g_rng = UINT64_C(0x243f6a8885a308d3);"
-      "static uint64_t xrng(void) {"
-      "  uint64_t x = g_rng; x ^= x << 13; x ^= x >> 7; x ^= x << 17; g_rng = x; return x;"
-      "}"
-      "static float rfloat(void) { return ((float)((int64_t)(xrng() % 2001ULL) - 1000LL)) * 0.004f; }"
-      "static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }"
-      "static float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }"
-      "static uint64_t d2u(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }"
-      "static uint16_t f32_to_bf16(float f) {"
-      "  uint32_t u = f2u(f);"
-      "  if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40u);"
-      "  return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);"
-      "}"
-      "static float bf16_to_f32(uint16_t b) { return u2f((uint32_t)b << 16); }"
-      "static float e4m3_to_f32(uint8_t b) {"
-      "  uint32_t s = ((uint32_t)(b & 0x80u)) << 24, e = (b >> 3) & 0xfu, m = b & 7u;"
-      "  if (e == 15u && m == 7u) return u2f(0x7fc00000u);"
-      "  if (e > 0u) return u2f(s | ((e + 120u) << 23) | (m << 20));"
-      "  if (m == 0u) return u2f(s);"
-      "  uint32_t sh = m >= 4u ? 1u : (m >= 2u ? 2u : 3u);"
-      "  return u2f(s | ((121u - sh) << 23) | (((m << sh) & 7u) << 20));"
-      "}"
-      "static uint8_t f32_to_e4m3(float f) { return (uint8_t)w4d_fp8_f32_to_e4m3(f2u(f)); }"
-      "static uint8_t f32_to_e5m2(float f) { return (uint8_t)w4d_fp8_f32_to_e5m2(f2u(f)); }"
-      "static float f16_to_f32(uint16_t h) { return u2f((uint32_t)w4d_fp8_f16_to_f32_bits(h)); }"
-      "static uint16_t f32_to_f16(float f) { return (uint16_t)w4d_fp8_f32_to_f16(f2u(f)); }"
-      "static double ref_sig(double h) {"
-      "  if (isnan(h)) return h;"
-      "  if (h < -88.0) return 0.0;"
-      "  if (h >= 0.0) return 1.0 / (1.0 + exp(-h));"
-      "  double e = exp(h); return e / (1.0 + e);"
-      "}"
-      "static double ref_wg_epi(double y, uint32_t ep) {"
-      "  if (ep == 0u) return y;"
-      "  if (ep == 1u) return (y > 0.0 || isnan(y)) ? y : 0.0;"
-      "  if (ep == 2u) return y * ref_sig(y);"
-      "  return y * ref_sig(1.5957691216057308 * (y + 0.044715 * y * y * y));"
-      "}"
-      "static double ref_fp8_act(double v, uint32_t epi) {"
-      "  uint32_t a = epi >> 1;"
-      "  if (a == 0u || isnan(v)) return v;"
-      "  if (a == 1u) return v < 0.0 ? 0.0 : v;"
-      "  if (a == 2u) {"
-      "    if (v < -12.0) return 0.0;"
-      "    if (v > 12.0) return v;"
-      "    return 0.5 * v * (1.0 + tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)));"
-      "  }"
-      "  if (v < -88.0) return 0.0;"
-      "  if (v >= 0.0) return v / (1.0 + exp(-v));"
-      "  double e = exp(v); return v * (e / (1.0 + e));"
-      "}"
-      "static float wg_ld(const void *p, int64_t i, int dt) {"
-      "  if (dt == 0) return bf16_to_f32(((const uint16_t *)p)[i]);"
-      "  return dt == 1 ? e4m3_to_f32(((const uint8_t *)p)[i]) : ((const float *)p)[i];"
-      "}"
-      "static void wg_st(void *p, int64_t i, int dt, float v) {"
-      "  if (dt == 0) ((uint16_t *)p)[i] = f32_to_bf16(v);"
-      "  else if (dt == 1) ((uint8_t *)p)[i] = f32_to_e4m3(v);"
-      "  else ((float *)p)[i] = v;"
-      "}"
-      "static float f8_ld(const void *p, int64_t i, uint32_t dt) {"
-      "  if (dt == 0u) return e4m3_to_f32(((const uint8_t *)p)[i]);"
-      "  if (dt == 1u) return f16_to_f32((uint16_t)((uint32_t)((const uint8_t *)p)[i] << 8));"
-      "  if (dt == 2u) return bf16_to_f32(((const uint16_t *)p)[i]);"
-      "  if (dt == 3u) return f16_to_f32(((const uint16_t *)p)[i]);"
-      "  return ((const float *)p)[i];"
-      "}"
-      "static void f8_st(void *p, int64_t i, uint32_t dt, float v, float sd) {"
-      "  if (dt == 0u) ((uint8_t *)p)[i] = f32_to_e4m3(v * sd);"
-      "  else if (dt == 1u) ((uint8_t *)p)[i] = f32_to_e5m2(v * sd);"
-      "  else if (dt == 2u) ((uint16_t *)p)[i] = f32_to_bf16(v);"
-      "  else if (dt == 3u) ((uint16_t *)p)[i] = f32_to_f16(v);"
-      "  else ((float *)p)[i] = v;"
-      "}"))
-
-;; Gate 2 C lines: WGMMA FFI op-spec checks and the jagged-attention differential fuzz.
-(def- gate2-c-wgmma-attn-lines () -> (list str)
-  (list
-      "static int test_wgmma_diff(void) {"
-      "  uint8_t ad[128] = {0}; uint64_t hs[7] = {0}, meta[8] = {0};"
-      "  for (int i = 0; i < 7; ++i) { uint64_t h = 100u + (uint64_t)i; memcpy(ad + i * 8, &h, 8); }"
-      "  int64_t tk0 = 77, kk0 = 33; memcpy(ad + 72, &tk0, 8); memcpy(ad + 64, &kk0, 8);"
-      "  CHK(w10_wg_ffi_op_spec(0, ad, 128, (uint8_t *)hs, 56, (uint8_t *)meta, 64) == 0);"
-      "  CHK(hs[0] == 100 && hs[6] == 106 && meta[0] == 7 && meta[1] == 63 && meta[2] == 96);"
-      "  CHK(meta[3] == 0 && meta[4] == 1 && meta[5] == 77 && meta[6] == 0 && meta[7] == 6);"
-      "  CHK(w10_wg_ffi_op_spec(1, ad, 96, (uint8_t *)hs, 56, (uint8_t *)meta, 64) == 0);"
-      "  CHK(hs[5] == 105 && hs[6] == 0 && meta[0] == 6 && meta[1] == 39 && meta[2] == 32);"
-      "  CHK(meta[3] == 2 && meta[4] == 3 && meta[5] == 33 && meta[6] == 2 && meta[7] == 3);"
-      "  CHK(w10_wg_ffi_op_spec(2, ad, 128, (uint8_t *)hs, 56, (uint8_t *)meta, 64) == -1);"
-      "  CHK(meta[0] == 0 && hs[0] == 0);"
-      "  CHK(w10_wg_ffi_op_spec(0, NULL, 128, (uint8_t *)hs, 56, (uint8_t *)meta, 64) == -1 && meta[0] == 0);"
-      "  static const int dims[4] = {64, 128, 192, 256};"
-      "  for (int tc = 0; tc < 24; ++tc) {"
-      "    int D = dims[tc & 3], mode = (tc >> 2) & 3, in_dt = (tc == 21) ? 0 : ((tc % 3 == 0) ? 1 : 0);"
-      "    int out_dt = (in_dt == 1 && (tc & 1)) ? 1 : 0;"
-      "    int64_t H = 4, Hkv = (tc & 1) ? 2 : 4, B = 2, tq = 5, tk = (tc == 23) ? 0 : 7;"
-      "    int32_t cuq[3] = {0, 2, 5}, cuk[3] = {0, (int32_t)(tk ? 3 : 0), (int32_t)tk};"
-      "    float eff = (tc == 21) ? 1.0f : 0.125f, out_s = 0.75f;"
-      "    uint8_t d[128] = {0}; int32_t d32 = D; uint32_t m32 = (uint32_t)mode; int64_t mq = 4;"
-      "    memcpy(d+56,&B,8); memcpy(d+64,&tq,8); memcpy(d+72,&tk,8); memcpy(d+80,&mq,8);"
-      "    memcpy(d+88,&H,8); memcpy(d+96,&Hkv,8); memcpy(d+104,&d32,4); memcpy(d+108,&m32,4);"
-      "    memcpy(d+112,&eff,4); memcpy(d+116,&out_s,4);"
-      "    uint8_t cp[56] = {0};"
-      "    CHK(w10_wg_attn_cpu_plan(B, tq, mq, H, Hkv, D, mode, tk, cp, 56) == 0);"
-      "    size_t qn = (size_t)(tq * H * D), kvn = (size_t)(tk * Hkv * D);"
-      "    size_t eb_i = in_dt ? 1u : 2u, eb_o = out_dt ? 1u : 2u;"
-      "    uint8_t *sq = calloc(qn + 1, eb_i), *sk = tk ? calloc(kvn + 1, eb_i) : NULL;"
-      "    uint8_t *sv = tk ? calloc(kvn + 1, eb_i) : NULL;"
-      "    uint8_t *go = calloc(qn + 1, eb_o), *ro = calloc(qn + 1, eb_o);"
-      "    float *glse = calloc((size_t)(H * tq), 4), *rlse = calloc((size_t)(H * tq), 4);"
-      "    for (size_t i = 0; i < qn; ++i) wg_st(sq, (int64_t)i, in_dt, rfloat());"
-      "    for (size_t i = 0; i < kvn; ++i) {"
-      "      wg_st(sk, (int64_t)i, in_dt, rfloat()); wg_st(sv, (int64_t)i, in_dt, rfloat());"
-      "    }"
-      "    if (tc == 22 && in_dt == 0) ((uint16_t *)sq)[0] = 0x7fc0u;"
-      "    if (tc == 21 && in_dt == 0 && tk > 0) {"
-      "      for (int j = 0; j < D; ++j) ((uint16_t *)sq)[j] = 0u;"
-      "      ((uint16_t *)sq)[0] = 0x3f80u;"
-      "      for (int64_t kt = 0; kt < tk; ++kt) {"
-      "        for (int j = 0; j < D; ++j) ((uint16_t *)sk)[kt * Hkv * D + j] = 0u;"
-      "        ((uint16_t *)sk)[kt * Hkv * D] = 0xff80u;"
-      "      }"
-      "    }"
-      "    double scb[16] = {0}, accb[256] = {0};"
-      "    for (int64_t b = 0; b < B; ++b) {"
-      "      uint8_t cfg[128] = {0};"
-      "      int64_t qs = cuq[b], qe = cuq[b+1], ks = cuk[b], ke = cuk[b+1];"
-      "      int64_t pr = w10_wg_attn_seq_prep(d, 128, cp, 56, qs, qe, ks, ke,"
-      "        in_dt | (out_dt << 8), cfg, 128);"
-      "      CHK(pr == 1);"
-      "      CHK(w10_wg_attn_seq_cpu(cfg, 128, sq, (int64_t)(qn * eb_i), sk, (int64_t)(kvn * eb_i),"
-      "        sv, (int64_t)(kvn * eb_i), go, (int64_t)(qn * eb_o), (uint8_t *)glse,"
-      "        (int64_t)(H * tq * 4), (uint8_t *)scb, sizeof(scb), (uint8_t *)accb, sizeof(accb)) == 0);"
-      "      int64_t lq = qe - qs, lk = ke - ks;"
-      "      for (int64_t h = 0; h < H; ++h) for (int64_t qi = 0; qi < lq; ++qi) {"
-      "        int64_t qoff = (qs + qi) * H * D + h * D, lidx = h * tq + qs + qi, hkv = h / (H / Hkv);"
-      "        int64_t mv0 = qi - lq + lk + 1;"
-      "        int64_t kl = (mode & 1) ? (mv0 < 0 ? 0 : (mv0 > lk ? lk : mv0)) : lk;"
-      "        if (kl <= 0) {"
-      "          memset(ro + (size_t)qoff * eb_o, 0, (size_t)D * eb_o);"
-      "          if (!(mode & 2)) rlse[lidx] = -INFINITY;"
-      "          continue;"
-      "        }"
-      "        double ra[256] = {0}, rs[16] = {0}, om = (double)out_s;"
-      "        if (mode & 2) {"
-      "          for (int64_t ki = 0; ki < kl; ++ki) {"
-      "            int64_t ko = (ks + ki) * Hkv * D + hkv * D; double s = 0.0;"
-      "            for (int64_t j = 0; j < D; ++j)"
-      "              s += (double)wg_ld(sq, qoff+j, in_dt) * (double)wg_ld(sk, ko+j, in_dt);"
-      "            s *= (double)eff; double w = s * ref_sig(s);"
-      "            for (int64_t j = 0; j < D; ++j) ra[j] += w * (double)wg_ld(sv, ko+j, in_dt);"
-      "          }"
-      "        } else {"
-      "          double m = -INFINITY;"
-      "          for (int64_t ki = 0; ki < kl; ++ki) {"
-      "            int64_t ko = (ks + ki) * Hkv * D + hkv * D; double s = 0.0;"
-      "            for (int64_t j = 0; j < D; ++j)"
-      "              s += (double)wg_ld(sq, qoff+j, in_dt) * (double)wg_ld(sk, ko+j, in_dt);"
-      "            s *= (double)eff; rs[ki] = s; if (s > m || isnan(s)) m = s;"
-      "          }"
-      "          if (m == -INFINITY) {"
-      "            memset(ro + (size_t)qoff * eb_o, 0, (size_t)D * eb_o);"
-      "            rlse[lidx] = -INFINITY; continue;"
-      "          }"
-      "          double sw = 0.0;"
-      "          for (int64_t ki = 0; ki < kl; ++ki) { rs[ki] = exp(rs[ki] - m); sw += rs[ki]; }"
-      "          int bad = isnan(m) || isnan(sw);"
-      "          rlse[lidx] = bad ? (float)NAN : (sw > 0.0 ? (float)(m + log(sw)) : -INFINITY);"
-      "          om = bad ? (double)NAN : (sw > 0.0 ? (double)out_s / sw : 0.0);"
-      "          for (int64_t ki = 0; ki < kl; ++ki) {"
-      "            int64_t ko = (ks + ki) * Hkv * D + hkv * D;"
-      "            for (int64_t j = 0; j < D; ++j) ra[j] += rs[ki] * (double)wg_ld(sv, ko+j, in_dt);"
-      "          }"
-      "        }"
-      "        for (int64_t j = 0; j < D; ++j) wg_st(ro, qoff + j, out_dt, (float)(ra[j] * om));"
-      "      }"
-      "    }"
-      "    for (size_t i = 0; i < qn; ++i) {"
-      "      float g = wg_ld(go, (int64_t)i, out_dt), r = wg_ld(ro, (int64_t)i, out_dt);"
-      "      if (isnan(r)) CHK(isnan(g)); else CHK(fabsf(g - r) <= 1e-4f || f2u(g) == f2u(r));"
-      "    }"
-      "    if (!(mode & 2)) for (int64_t i = 0; i < H * tq; ++i) {"
-      "      if (isnan(rlse[i])) CHK(isnan(glse[i]));"
-      "      else if (isinf(rlse[i])) CHK(isinf(glse[i]) && ((rlse[i] < 0) == (glse[i] < 0)));"
-      "      else CHK(fabsf(glse[i] - rlse[i]) <= 1e-5f);"
-      "    }"
-      "    if (tc == 21) {"
-      "      CHK(isinf(glse[0]) && glse[0] < 0 && ((uint16_t *)go)[0] == 0u);"
-      "    }"
-      "    free(sq); free(sk); free(sv); free(go); free(ro); free(glse); free(rlse);"
-      "  }"))
-
-;; Gate 2 C lines: the WGMMA grouped-GEMM differential fuzz.
-(def- gate2-c-wgmma-grouped-lines () -> (list str)
-  (list
-      "  static const int gp[5][2] = {{0,0},{0,2},{1,0},{1,2},{1,1}};"
-      "  for (int tc = 0; tc < 20; ++tc) {"
-      "    int in_dt = gp[tc % 5][0], out_dt = gp[tc % 5][1], bf32 = (tc & 1);"
-      "    int has_b = (tc % 3 != 0), has_a = (tc % 4 == 0); uint32_t ep = (uint32_t)(tc & 3);"
-      "    int64_t G = 2, tM = 4, K = (tc == 18) ? 0 : ((tc == 19) ? 258 : 7), N = 5;"
-      "    int32_t offs[3] = {0, 2, 4}; float ab = 0.5f, oinv = 1.25f;"
-      "    uint8_t gd[96] = {0};"
-      "    memcpy(gd+48,&G,8); memcpy(gd+56,&tM,8); memcpy(gd+64,&K,8); memcpy(gd+72,&N,8);"
-      "    memcpy(gd+80,&ab,4); memcpy(gd+84,&oinv,4); memcpy(gd+88,&ep,4);"
-      "    size_t ebi = in_dt ? 1u : 2u, ebo = out_dt == 2 ? 4u : (out_dt ? 1u : 2u);"
-      "    size_t ebb = bf32 ? 4u : 2u;"
-      "    uint8_t *sx = K ? calloc((size_t)(tM*K), ebi) : NULL;"
-      "    uint8_t *sw = K ? calloc((size_t)(G*N*K), ebi) : NULL;"
-      "    uint8_t *sb = has_b ? calloc((size_t)(G*N), ebb) : NULL;"
-      "    float *sa = has_a ? calloc((size_t)G, 4) : NULL;"
-      "    uint8_t *go = calloc((size_t)(tM*N), ebo), *ro = calloc((size_t)(tM*N), ebo);"
-      "    for (int64_t i = 0; i < tM*K; ++i) wg_st(sx, i, in_dt, rfloat());"
-      "    for (int64_t i = 0; i < G*N*K; ++i) wg_st(sw, i, in_dt, rfloat());"
-      "    if (has_b) for (int64_t i = 0; i < G*N; ++i) wg_st(sb, i, bf32 ? 2 : 0, rfloat());"
-      "    if (has_a) for (int64_t i = 0; i < G; ++i) sa[i] = 0.25f + (float)i * 0.5f;"
-      "    if (tc == 17 && K > 0) {"
-      "      if (in_dt == 0) ((uint16_t *)sx)[0] = 0x7fc0u; else sx[0] = 0x7fu;"
-      "    }"
-      "    if (tc == 0) {"
-      "      memset(sx, 0, (size_t)(tM*K)*ebi); ab = -1.0f; memcpy(gd+80,&ab,4);"
-      "      if (sa) for (int64_t i = 0; i < G; ++i) sa[i] = -1.0f;"
-      "    }"
-      "    int64_t df = in_dt | (out_dt << 8) | (bf32 << 16);"
-      "    CHK(w10_wg_grouped_gemm_cpu(gd, 96, df, sx, (int64_t)(tM*K*ebi), sw, (int64_t)(G*N*K*ebi),"
-      "      (const uint8_t *)offs, 12, sb, has_b ? (int64_t)(G*N*ebb) : 0, (const uint8_t *)sa,"
-      "      has_a ? (int64_t)(G*4) : 0, go, (int64_t)(tM*N*ebo)) == 0);"
-      "    for (int64_t g = 0; g < G; ++g) for (int64_t m = offs[g]; m < offs[g+1]; ++m)"
-      "      for (int64_t n = 0; n < N; ++n) {"
-      "        double a = 0.0;"
-      "        for (int64_t k = 0; k < K; ++k)"
-      "          a += (double)wg_ld(sx, m*K+k, in_dt) * (double)wg_ld(sw, (g*N+n)*K+k, in_dt);"
-      "        double y = a * (has_a ? (double)sa[g] : (double)ab);"
-      "        if (has_b) y += (double)wg_ld(sb, g*N+n, bf32 ? 2 : 0);"
-      "        wg_st(ro, m*N+n, out_dt, (float)(ref_wg_epi(y, ep) * (double)oinv));"
-      "      }"
-      "    for (int64_t i = 0; i < tM*N; ++i) {"
-      "      float g = wg_ld(go, i, out_dt), r = wg_ld(ro, i, out_dt);"
-      "      if (isnan(r)) CHK(isnan(g));"
-      "      else if (tc == 0) CHK(f2u(r) == 0x80000000u && f2u(g) == f2u(r));"
-      "      else CHK(fabsf(g - r) <= 1e-4f || f2u(g) == f2u(r));"
-      "    }"
-      "    free(sx); free(sw); free(sb); free(sa); free(go); free(ro);"
-      "  }"))
-
-;; Gate 2 C lines: WGMMA grid caps, clamp pairs, subnormals, and hostile stride overflow.
-(def- gate2-c-wgmma-hostile-lines () -> (list str)
-  (list
-      "  /* lq above max_q grid cap (tq=70, max_q=64 -> mq_grid=64): rows [64..70) stay untouched */"
-      "  {"
-      "    int64_t B = 1, tq = 70, tk = 2, mq = 64, H = 1, Hkv = 1; int32_t D = 64; uint32_t md = 0;"
-      "    float eff = 0.125f, os = 1.0f; uint8_t d[128] = {0}, cp[56] = {0}, cfg[128] = {0};"
-      "    memcpy(d+56,&B,8); memcpy(d+64,&tq,8); memcpy(d+72,&tk,8); memcpy(d+80,&mq,8);"
-      "    memcpy(d+88,&H,8); memcpy(d+96,&Hkv,8); memcpy(d+104,&D,4); memcpy(d+108,&md,4);"
-      "    memcpy(d+112,&eff,4); memcpy(d+116,&os,4);"
-      "    CHK(w10_wg_attn_cpu_plan(B, tq, mq, H, Hkv, D, md, tk, cp, 56) == 0);"
-      "    CHK(w10_wg_attn_seq_prep(d, 128, cp, 56, 0, 70, 0, 2, 0, cfg, 128) == 1);"
-      "    int64_t lq_run = 0; memcpy(&lq_run, cfg + 32, 8); CHK(lq_run == 64);"
-      "    size_t qn = (size_t)(tq * D), kvn = (size_t)(tk * D);"
-      "    uint16_t *sq = calloc(qn, 2), *sk = calloc(kvn, 2), *sv = calloc(kvn, 2), *go = calloc(qn, 2);"
-      "    for (size_t i = 0; i < qn; ++i) { sq[i] = 0x3f80u; go[i] = 0x5555u; }"
-      "    for (size_t i = 0; i < kvn; ++i) { sk[i] = 0x3f80u; sv[i] = 0x3f80u; }"
-      "    double scb[4] = {0}, accb[256] = {0};"
-      "    CHK(w10_wg_attn_seq_cpu(cfg, 128, (uint8_t *)sq, (int64_t)(qn*2),"
-      "      (uint8_t *)sk, (int64_t)(kvn*2), (uint8_t *)sv, (int64_t)(kvn*2),"
-      "      (uint8_t *)go, (int64_t)(qn*2), NULL, 0, (uint8_t *)scb, sizeof(scb),"
-      "      (uint8_t *)accb, sizeof(accb)) == 0);"
-      "    for (int64_t i = 0; i < 64 * D; ++i) CHK(go[i] == 0x3f80u);"
-      "    for (int64_t i = 64 * D; i < 70 * D; ++i) CHK(go[i] == 0x5555u);"
-      "    free(sq); free(sk); free(sv); free(go);"
-      "  }"
-      "  /* wg_clamp_pair: rs<0, re<rs, re>total_M, and rs>total_M without OOB write */"
-      "  {"
-      "    int64_t G = 4, tM = 4, K = 3, N = 5; float ab = 1.0f, oinv = 1.0f; uint32_t ep = 0;"
-      "    int32_t offs[5] = {-3, 2, 1, 2, 99}; uint8_t gd[96] = {0};"
-      "    memcpy(gd+48,&G,8); memcpy(gd+56,&tM,8); memcpy(gd+64,&K,8); memcpy(gd+72,&N,8);"
-      "    memcpy(gd+80,&ab,4); memcpy(gd+84,&oinv,4); memcpy(gd+88,&ep,4);"
-      "    uint16_t sx[12], sw[60]; float go[24];"
-      "    for (int i = 0; i < 12; ++i) sx[i] = 0x3f80u;"
-      "    for (int g = 0; g < 4; ++g) for (int i = 0; i < 15; ++i)"
-      "      sw[g*15 + i] = f32_to_bf16((float)(g + 1));"
-      "    for (int i = 0; i < 24; ++i) go[i] = -77.0f;"
-      "    CHK(w10_wg_grouped_gemm_cpu(gd, 96, (2 << 8), (uint8_t *)sx, sizeof(sx),"
-      "      (uint8_t *)sw, sizeof(sw), (uint8_t *)offs, sizeof(offs), NULL, 0, NULL, 0,"
-      "      (uint8_t *)go, (int64_t)(tM * N * 4)) == 0);"
-      "    for (int c = 0; c < N; ++c) {"
-      "      CHK(fabsf(go[0*N+c] - 3.0f) < 1e-5f && fabsf(go[1*N+c] - 9.0f) < 1e-5f);"
-      "      CHK(fabsf(go[2*N+c] - 12.0f) < 1e-5f && fabsf(go[3*N+c] - 12.0f) < 1e-5f);"
-      "    }"
-      "    for (int i = 20; i < 24; ++i) CHK(go[i] == -77.0f);"
-      "    int64_t G1 = 1; int32_t offs_hi[2] = {5, 9}; memcpy(gd+48, &G1, 8);"
-      "    for (int i = 0; i < 20; ++i) go[i] = -33.0f;"
-      "    CHK(w10_wg_grouped_gemm_cpu(gd, 96, (2 << 8), (uint8_t *)sx, sizeof(sx),"
-      "      (uint8_t *)sw, (int64_t)(15*2), (uint8_t *)offs_hi, sizeof(offs_hi), NULL, 0,"
-      "      NULL, 0, (uint8_t *)go, (int64_t)(tM * N * 4)) == 0);"
-      "    for (int i = 0; i < 20; ++i) CHK(go[i] == -33.0f);"
-      "  }"
-      "  /* Regression: subnormal exp(-720) * +Inf must produce +Inf (matching libm, not NaN) */"
-      "  {"
-      "    int64_t B = 1, tq = 1, tk = 2, mq = 1, H = 1, Hkv = 1; int32_t D = 64; uint32_t md = 0;"
-      "    float eff = 1.0f, os = 1.0f; uint8_t d[128] = {0}, cp[56] = {0}, cfg[128] = {0};"
-      "    memcpy(d+56,&B,8); memcpy(d+64,&tq,8); memcpy(d+72,&tk,8); memcpy(d+80,&mq,8);"
-      "    memcpy(d+88,&H,8); memcpy(d+96,&Hkv,8); memcpy(d+104,&D,4); memcpy(d+108,&md,4);"
-      "    memcpy(d+112,&eff,4); memcpy(d+116,&os,4);"
-      "    CHK(w10_wg_attn_cpu_plan(B, tq, mq, H, Hkv, D, md, tk, cp, 56) == 0);"
-      "    CHK(w10_wg_attn_seq_prep(d, 128, cp, 56, 0, 1, 0, 2, 2 | (2 << 8), cfg, 128) == 1);"
-      "    float sq[64] = {0}, sk[128] = {0}, sv[128] = {0}, go[64] = {0};"
-      "    double scb[4] = {0}, accb[256] = {0};"
-      "    sq[0] = 1.0f; sk[0] = 720.0f; sk[64] = 0.0f; sv[0] = 1.0f; sv[64] = INFINITY;"
-      "    CHK(w10_wg_attn_seq_cpu(cfg, 128, (uint8_t *)sq, sizeof(sq), (uint8_t *)sk, sizeof(sk),"
-      "      (uint8_t *)sv, sizeof(sv), (uint8_t *)go, sizeof(go), NULL, 0,"
-      "      (uint8_t *)scb, sizeof(scb), (uint8_t *)accb, sizeof(accb)) == 0);"
-      "    CHK(isinf(go[0]) && go[0] > 0.0f);"
-      "  }"
-      "  /* Regression: hostile signed stride/GQA multiply wraparound must return -2 without OOB */"
-      "  {"
-      "    uint8_t d[128] = {0}, cp[56] = {0}, cfg[128] = {0};"
-      "    uint8_t b256[256] = {0}, o256[256] = {0}; double scb[4] = {0}, accb[256] = {0};"
-      "    int64_t tq = 1, tk = 1, big_nh = (1LL << 58) + 1LL, gqa1 = 1, mq64 = 64, st64 = 64;"
-      "    int32_t hd64 = 64; float one = 1.0f;"
-      "    memcpy(d+64,&tq,8); memcpy(d+72,&tk,8); memcpy(d+88,&big_nh,8); memcpy(d+96,&big_nh,8);"
-      "    memcpy(d+104,&hd64,4); memcpy(d+112,&one,4); memcpy(d+116,&one,4);"
-      "    memcpy(cp+16,&gqa1,8); memcpy(cp+24,&mq64,8); memcpy(cp+40,&st64,8); memcpy(cp+48,&st64,8);"
-      "    CHK(w10_wg_attn_seq_prep(d, 128, cp, 56, 0, 1, 0, 1, 2 | (2 << 8), cfg, 128) == -2);"
-      "    int64_t cvec[16] = {0, 1, 0, 1, 1, 1, 1, big_nh, big_nh, 64, 64, 64, 1,"
-      "                        (2LL << 8) | (2LL << 16), 0x3f800000LL, 0x3f800000LL};"
-      "    memcpy(cfg, cvec, sizeof(cfg));"
-      "    CHK(w10_wg_attn_seq_cpu(cfg, 128, b256, 256, b256, 256, b256, 256, o256, 256, NULL, 0,"
-      "      (uint8_t *)scb, sizeof(scb), (uint8_t *)accb, sizeof(accb)) == -2);"
-      "    /* gqa * nh_kv wrap-to-nh overflow while nh*hd and nh_kv*hd do not overflow */"
-      "    int64_t h32 = 1LL << 32, gqa_ov = (1LL << 32) + 1LL, st38 = 1LL << 38;"
-      "    memcpy(d+88,&h32,8); memcpy(d+96,&h32,8);"
-      "    memcpy(cp+16,&gqa_ov,8); memcpy(cp+40,&st38,8); memcpy(cp+48,&st38,8);"
-      "    CHK(w10_wg_attn_seq_prep(d, 128, cp, 56, 0, 1, 0, 1, 2 | (2 << 8), cfg, 128) == -2);"
-      "    cvec[7] = h32; cvec[8] = h32; cvec[10] = st38; cvec[11] = st38; cvec[12] = gqa_ov;"
-      "    memcpy(cfg, cvec, sizeof(cfg));"
-      "    CHK(w10_wg_attn_seq_cpu(cfg, 128, b256, 256, b256, 256, b256, 256, o256, 256, NULL, 0,"
-      "      (uint8_t *)scb, sizeof(scb), (uint8_t *)accb, sizeof(accb)) == -2);"
-      "    int64_t one64 = 1;"
-      "    /* nh * hd wrap-to-64 overflow while gqa*nh_kv and nh_kv*hd do not overflow */"
-      "    memcpy(d+88,&big_nh,8); memcpy(d+96,&one64,8);"
-      "    memcpy(cp+16,&big_nh,8); memcpy(cp+40,&st64,8); memcpy(cp+48,&st64,8);"
-      "    CHK(w10_wg_attn_seq_prep(d, 128, cp, 56, 0, 1, 0, 1, 2 | (2 << 8), cfg, 128) == -2);"
-      "    cvec[7] = big_nh; cvec[8] = 1; cvec[10] = 64; cvec[11] = 64; cvec[12] = big_nh;"
-      "    memcpy(cfg, cvec, sizeof(cfg));"
-      "    CHK(w10_wg_attn_seq_cpu(cfg, 128, b256, 256, b256, 256, b256, 256, o256, 256, NULL, 0,"
-      "      (uint8_t *)scb, sizeof(scb), (uint8_t *)accb, sizeof(accb)) == -2);"
-      "    /* nh_kv * hd overflow independent of nh * hd */"
-      "    memcpy(d+88,&one64,8); memcpy(d+96,&big_nh,8);"
-      "    memcpy(cp+16,&gqa1,8); memcpy(cp+40,&st64,8); memcpy(cp+48,&st64,8);"
-      "    CHK(w10_wg_attn_seq_prep(d, 128, cp, 56, 0, 1, 0, 1, 2 | (2 << 8), cfg, 128) == -2);"
-      "    cvec[7] = 1; cvec[8] = big_nh; cvec[10] = 64; cvec[11] = 64; cvec[12] = 1;"
-      "    memcpy(cfg, cvec, sizeof(cfg));"
-      "    CHK(w10_wg_attn_seq_cpu(cfg, 128, b256, 256, b256, 256, b256, 256, o256, 256, NULL, 0,"
-      "      (uint8_t *)scb, sizeof(scb), (uint8_t *)accb, sizeof(accb)) == -2);"
-      "  }"
-      "  return 0;"
-      "}"))
-
-;; Gate 2 C11 source part 1: BASE C oracles + WGMMA differential fuzzing.
-(def- gate2-c-part1 () -> str
-  (string-join
-    (append (gate2-c-oracles-lines) (gate2-c-wgmma-attn-lines)
-            (gate2-c-wgmma-grouped-lines) (gate2-c-wgmma-hostile-lines))
-    "\n"))
-
-;; Gate 2 C11 source: exhaustive session-table partition model and full FFI error-class table.
-(def- gate2-c-wg-ffi () -> str
-  (string-join
-    (list
-      "static int test_wg_ffi_tables(void) {"
-      "  /* Two-entry literal: dropping sid 7 from {7, 9} keeps exactly {9} (the final swap has lo + 1 == hi). */"
-      "  uint64_t two[2][2] = {{7u, 70u}, {9u, 90u}};"
-      "  CHK(w10_wg_sid_partition((uint8_t *)two, sizeof(two), 2, 16, 7) == 1);"
-      "  CHK(two[0][0] == 9u && two[0][1] == 90u && two[1][0] == 7u && two[1][1] == 70u);"
-      "  /* All match masks for 0..6 entries, with 8-byte and byte-tail strides, against a permutation model. */"
-      "  static const int strides[3] = {16, 21, 24};"
-      "  for (int si = 0; si < 3; ++si) for (int n = 0; n <= 6; ++n) for (int mask = 0; mask < (1 << n); ++mask) {"
-      "    int sb = strides[si], want = 0, seen = 0; uint8_t tb[6 * 24 + 8]; memset(tb, 0xEE, sizeof(tb));"
-      "    for (int i = 0; i < n; ++i) {"
-      "      uint64_t sid = (mask >> i) & 1 ? 7u : 100u + (uint64_t)i; want += sid != 7u;"
-      "      memcpy(tb + i * sb, &sid, 8); memset(tb + i * sb + 8, i + 1, (size_t)(sb - 8));"
-      "    }"
-      "    CHK(w10_wg_sid_partition(tb, n * sb, n, sb, 7) == want);"
-      "    for (int i = 0; i < n; ++i) {"
-      "      uint64_t sid = 0; memcpy(&sid, tb + i * sb, 8); int id = tb[i * sb + 8] - 1;"
-      "      CHK(id >= 0 && id < n && !((seen >> id) & 1)); seen |= 1 << id;"
-      "      CHK(sid == ((mask >> id) & 1 ? 7u : 100u + (uint64_t)id) && (sid != 7u) == (i < want));"
-      "      for (int b = 8; b < sb; ++b) CHK(tb[i * sb + b] == id + 1);"
-      "    }"
-      "    for (size_t b = (size_t)(n * sb); b < sizeof(tb); ++b) CHK(tb[b] == 0xEE);"
-      "  }"
-      "  /* Every rc the w2gf_as_wgmma_* validators can return (1=ERR_INVALID_ARG, 2=ERR_SHAPE, 3=ERR_DTYPE). */"
-      "  static const char *const cls[4] = {\"01111122\", \"033333322221\", \"011112\", \"033333332222221\"};"
-      "  for (int s = 0; s < 4; ++s) for (int rc = 0; cls[s][rc] != 0; ++rc)"
-      "    CHK(w10_wg_ffi_err_class(s, rc) == cls[s][rc] - 48);"
-      "  CHK(w10_wg_ffi_err_class(-1, 1) == -1 && w10_wg_ffi_err_class(4, 1) == -1);"
-      "  return 0;"
-      "}")
-    "\n"))
-
-;; Gate 2 C lines: FP8 prepare, enter, and error-classification policy plus descriptor packing.
-(def- gate2-c-fp8-policy-lines () -> (list str)
-  (list
-      "static int test_fp8_diff(void) {"
-      "  CHK(w4d_fp8_prepare_check(-1, (int64_t)SIZE_MAX) == -1);"
-      "  CHK(w4d_fp8_prepare_check(INT64_MIN, (int64_t)SIZE_MAX) == -1);"
-      "  CHK(w4d_fp8_prepare_check(0, (int64_t)SIZE_MAX) == 0);"
-      "  CHK(w4d_fp8_prepare_check(4096, 1024) == -2);"
-      "  CHK(w4d_fp8_enter_action(0, -1, 1, 0) == 0 && w4d_fp8_enter_action(1, -1, 0, 1) == -1);"
-      "  CHK(w4d_fp8_enter_action(1, 1, 1, 1) == -2 && w4d_fp8_enter_action(1, 1, 0, 1) == 1);"
-      "  CHK(w4d_fp8_enter_action(1, 0, 0, 0) == -3 && w4d_fp8_enter_action(1, 0, 0, 1) == 0);"
-      "  CHK(w4d_fp8_classify_err(0, 0, NULL, 0) == 0 && w4d_fp8_classify_err(0, -5, NULL, 0) == 3);"
-      "  CHK(w4d_fp8_classify_err(0, -6, NULL, 0) == 3 && w4d_fp8_classify_err(0, -7, NULL, 0) == 3);"
-      "  CHK(w4d_fp8_classify_err(0, -10, NULL, 0) == 3 && w4d_fp8_classify_err(0, -3, NULL, 0) == 2);"
-      "  CHK(w4d_fp8_classify_err(0, -15, NULL, 0) == 2 && w4d_fp8_classify_err(0, -8, NULL, 0) == 1);"
-      "  const char *u1 = \"init: libcublasLt unavailable here\";"
-      "  const char *u2 = \"could not load cuBLASLt\";"
-      "  const char *u3 = \"err missing cuBLASLt symbol!\";"
-      "  CHK(w4d_fp8_classify_err(1, 0, (const uint8_t *)u1, (int64_t)strlen(u1)) == 1);"
-      "  CHK(w4d_fp8_classify_err(1, 0, (const uint8_t *)u2, (int64_t)strlen(u2)) == 1);"
-      "  CHK(w4d_fp8_classify_err(1, 0, (const uint8_t *)u3, (int64_t)strlen(u3)) == 1);"
-      "  CHK(w4d_fp8_classify_err(1, 0, (const uint8_t *)\"other error\", 11) == 0);"
-      "  CHK(w4d_fp8_classify_err(1, 0, NULL, 0) == 0);"
-      "  CHK(w4d_fp8_classify_err(2, 1, (const uint8_t *)\"BAD_ARGS\", 8) == 5);"
-      "  CHK(w4d_fp8_classify_err(2, 0, (const uint8_t *)\"ERR_CAPTURE\", 11) == 4);"
-      "  CHK(w4d_fp8_classify_err(2, 0, (const uint8_t *)\"BAD_DTYPE\", 9) == 3);"
-      "  CHK(w4d_fp8_classify_err(2, 0, (const uint8_t *)\"BAD_ARGS\", 8) == 1);"
-      "  CHK(w4d_fp8_classify_err(2, 0, (const uint8_t *)\"BAD_SHAPE\", 9) == 1);"
-      "  CHK(w4d_fp8_classify_err(2, 0, (const uint8_t *)\"OVERFLOW\", 8) == 1);"
-      "  CHK(w4d_fp8_classify_err(2, 0, (const uint8_t *)\"ERR_CUDA\", 8) == 2);"
-      "  CHK(w4d_fp8_classify_err(9, 0, NULL, 0) == -1);"
-      "  uint8_t fd[160] = {0}, fsl[528] = {0}, fpl[56] = {0}, fgd[160];"
-      "  memset(fgd, 0xaa, sizeof(fgd));"
-      "  int64_t fm = 4, fn = 6, fk = 8; float fa = 1.5f, fb = -0.0f;"
-      "  uint32_t adt = 0, bdt = 1, ddt = 2, bi = 3, ep = 0, sm = 1, ta = 0, tb = 1, fac = 1;"
-      "  memcpy(fd+88,&fm,8); memcpy(fd+96,&fn,8); memcpy(fd+104,&fk,8);"
-      "  memcpy(fd+112,&fa,4); memcpy(fd+116,&fb,4); memcpy(fd+120,&adt,4);"
-      "  memcpy(fd+124,&bdt,4); memcpy(fd+128,&ddt,4); memcpy(fd+132,&bi,4);"
-      "  memcpy(fd+136,&ep,4); memcpy(fd+140,&sm,4); memcpy(fd+144,&ta,4);"
-      "  memcpy(fd+148,&tb,4); memcpy(fd+152,&fac,4);"
-      "  for (int i = 0; i < 11; ++i) {"
-      "    uint64_t one = 1, p = 0x10000ULL + (uint64_t)i * 0x1000ULL;"
-      "    memcpy(fsl + i*48 + 8, &one, 8); memcpy(fsl + i*48 + 32, &p, 8);"
-      "  }"
-      "  CHK(w4d_fp8_pack_gemm_desc(fd, 160, fsl, 528, fpl, 56, fgd, 160) == 0);"
-      "  int64_t gm = 0, gn = 0, gk = 0; uint32_t ga = 0, gb = 0, got_bdt = 0;"
-      "  uint64_t got_ap = 0, got_bp0 = 0, got_cp = 1, got_dp = 0, got_bi = 1;"
-      "  uint64_t got_sa = 0, got_sb = 0, got_sc = 0, got_sd = 0, got_am = 0, got_ram = 0;"
-      "  memcpy(&gm, fgd+0, 8); memcpy(&gn, fgd+8, 8); memcpy(&gk, fgd+16, 8);"
-      "  memcpy(&got_bdt, fgd+44, 4); memcpy(&ga, fgd+60, 4); memcpy(&gb, fgd+64, 4);"
-      "  memcpy(&got_ap, fgd+72, 8); memcpy(&got_bp0, fgd+80, 8); memcpy(&got_cp, fgd+88, 8);"
-      "  memcpy(&got_dp, fgd+96, 8); memcpy(&got_bi, fgd+104, 8);"
-      "  memcpy(&got_sa, fgd+112, 8); memcpy(&got_sb, fgd+120, 8);"
-      "  memcpy(&got_sc, fgd+128, 8); memcpy(&got_sd, fgd+136, 8);"
-      "  memcpy(&got_am, fgd+144, 8); memcpy(&got_ram, fgd+152, 8);"
-      "  CHK(gm == 4 && gn == 6 && gk == 8 && ga == f2u(1.5f) && gb == f2u(-0.0f));"
-      "  CHK(got_bdt == 4u && got_ap == 0x10000ULL && got_bp0 == 0x11000ULL && got_cp == 0u);"
-      "  CHK(got_dp == 0x13000ULL && got_bi == 0u && got_sa == 0x15000ULL && got_sb == 0x16000ULL);"
-      "  CHK(got_sc == 0x17000ULL && got_sd == 0x18000ULL && got_am == 0x19000ULL && got_ram == 0x1a000ULL);"
-      "  fb = 0.5f; memcpy(fd+116, &fb, 4); uint64_t fl1 = 1; memcpy(fpl+48, &fl1, 8);"
-      "  CHK(w4d_fp8_pack_gemm_desc(fd, 160, fsl, 528, fpl, 56, fgd, 160) == 0);"
-      "  memcpy(&got_bdt, fgd+44, 4); memcpy(&ga, fgd+60, 4); memcpy(&gb, fgd+64, 4);"
-      "  memcpy(&got_cp, fgd+88, 8); memcpy(&got_bi, fgd+104, 8);"
-      "  CHK(got_bdt == 3u && ga == f2u(1.5f) && gb == f2u(0.5f));"
-      "  CHK(got_cp == 0x12000ULL && got_bi == 0x14000ULL);"
-      "  CHK(w4d_fp8_pack_gemm_desc(NULL, 160, fsl, 528, fpl, 56, fgd, 160) == -1);"
-      "  CHK(fgd[0] == 0 && fgd[96] == 0);"))
-
-;; Gate 2 C lines: the FP8 CPU GEMM differential fuzz over dtypes, scales, and epilogues.
-(def- gate2-c-fp8-gemm-lines () -> (list str)
-  (list
-      "  for (int tc = 0; tc < 32; ++tc) {"
-      "    uint32_t adt2 = (tc % 3 == 2) ? 1u : 0u, bdt2 = (tc % 3 == 1) ? 1u : 0u;"
-      "    uint32_t ddt2 = (uint32_t)(tc % 5), bi2 = 2u + (uint32_t)(tc % 3);"
-      "    uint32_t epi2 = (uint32_t)(tc & 7), sm2 = (uint32_t)(tc % 3);"
-      "    uint32_t ta2 = (uint32_t)((tc >> 3) & 1), tb2 = (uint32_t)((tc >> 4) & 1);"
-      "    int64_t M = 3, N = 5, K = 4; float alpha = 1.25f, beta = (tc & 1) ? 0.5f : 0.0f;"
-      "    int inplace_cd = (beta != 0.0f && (tc % 4 == 1));"
-      "    uint8_t d[160] = {0}, pl[56] = {0};"
-      "    memcpy(d+88,&M,8); memcpy(d+96,&N,8); memcpy(d+104,&K,8);"
-      "    memcpy(d+112,&alpha,4); memcpy(d+116,&beta,4); memcpy(d+120,&adt2,4);"
-      "    memcpy(d+124,&bdt2,4); memcpy(d+128,&ddt2,4); memcpy(d+132,&bi2,4);"
-      "    memcpy(d+136,&epi2,4); memcpy(d+140,&sm2,4); memcpy(d+144,&ta2,4); memcpy(d+148,&tb2,4);"
-      "    uint64_t fl = (epi2 & 1u) | ((ddt2 <= 1u) ? 2u : 0u); memcpy(pl+48, &fl, 8);"
-      "    size_t ebd = ddt2 <= 1u ? 1u : (ddt2 <= 3u ? 2u : 4u), ebb = bi2 == 4u ? 4u : 2u;"
-      "    uint8_t sa[32] = {0}, sb[32] = {0}, sc_b[64] = {0};"
-      "    uint8_t gd_b[64] = {0}, rd_b[64] = {0}, sbi[32] = {0};"
-      "    float ssca[4] = {0.75f, 1.5f, 0.5f, 1.0f};"
-      "    float sscb[8] = {1.1f, 0.9f, 1.2f, 0.8f, 1.0f}, sscc[1] = {0.5f}, sscd[1] = {2.0f};"
-      "    for (int i = 0; i < M*K; ++i) f8_st(sa, i, adt2, rfloat() * 4.0f, 1.0f);"
-      "    for (int i = 0; i < N*K; ++i) f8_st(sb, i, bdt2, rfloat() * 4.0f, 1.0f);"
-      "    for (int i = 0; i < M*N; ++i) f8_st(sc_b, i, ddt2, rfloat(), 1.0f);"
-      "    for (int i = 0; i < N; ++i) f8_st(sbi, i, bi2, rfloat(), 1.0f);"
-      "    if (tc == 31) sa[0] = 0x7fu;"
-      "    if (inplace_cd) {"
-      "      memcpy(gd_b, sc_b, (size_t)(M*N)*ebd); memcpy(rd_b, sc_b, (size_t)(M*N)*ebd);"
-      "    }"
-      "    uint32_t g_amax = 0, r_g_amax = 0;"
-      "    for (int64_t r = 0; r < M; ++r) {"
-      "      uint8_t rcfg[96] = {0}; uint32_t ram = 0;"
-      "      CHK(w4d_fp8_cpu_row_cfg(d, 160, pl, 56,"
-      "        sm2 ? (const uint8_t *)ssca : NULL, sm2 == 2 ? 12 : (sm2 == 1 ? 4 : 0),"
-      "        sm2 ? (const uint8_t *)sscb : NULL, sm2 == 2 ? 20 : (sm2 == 1 ? 4 : 0),"
-      "        (const uint8_t *)sscc, 4, (const uint8_t *)sscd, 4, r, rcfg, 96) == 0);"
-      "      const uint8_t *cp_in = (beta != 0.0f) ? (inplace_cd ? gd_b : sc_b) : NULL;"
-      "      CHK(w4d_fp8_cpu_gemm_row(rcfg, 96, sa, M*K, sb, N*K, cp_in,"
-      "        beta != 0.0f ? (int64_t)((size_t)(M*N)*ebd) : 0, gd_b, (int64_t)((size_t)(M*N)*ebd),"
-      "        (epi2 & 1u) ? sbi : NULL, (epi2 & 1u) ? (int64_t)((size_t)N*ebb) : 0,"
-      "        sm2 == 2 ? (const uint8_t *)sscb : NULL, sm2 == 2 ? 20 : 0, (uint8_t *)&ram, 4) == 0);"
-      "      g_amax = (uint32_t)w4d_fp8_max_nan_f32_bits(g_amax, ram);"
-      "      double tmul = (double)alpha;"
-      "      if (sm2 == 1u) tmul *= (double)ssca[0] * (double)sscb[0];"
-      "      double rmul = tmul * (sm2 == 2u ? (double)ssca[r] : 1.0); float r_ram = 0.0f;"
-      "      for (int64_t c = 0; c < N; ++c) {"
-      "        double acc = 0.0;"
-      "        for (int64_t p = 0; p < K; ++p)"
-      "          acc += (double)f8_ld(sa, ta2 ? p*M+r : r*K+p, adt2)"
-      "               * (double)f8_ld(sb, tb2 ? c*K+p : p*N+c, bdt2);"
-      "        double v = acc * rmul; if (sm2 == 2u) v *= (double)sscb[c];"
-      "        if (beta != 0.0f) {"
-      "          double cv = (double)f8_ld(inplace_cd ? rd_b : sc_b, r*N+c, ddt2);"
-      "          if (ddt2 <= 1u) cv *= (double)sscc[0];"
-      "          v += (double)beta * cv;"
-      "        }"
-      "        if (epi2 & 1u) v += (double)f8_ld(sbi, c, bi2);"
-      "        float vf = (float)ref_fp8_act(v, epi2);"
-      "        float av = isnan(vf) ? (float)NAN : fabsf(vf);"
-      "        r_ram = (isnan(r_ram) || isnan(av)) ? (float)NAN : (r_ram >= av ? r_ram : av);"
-      "        f8_st(rd_b, r*N+c, ddt2, vf, ddt2 <= 1u ? sscd[0] : 1.0f);"
-      "      }"
-      "      if (isnan(r_ram)) CHK(isnan(u2f(ram))); else CHK(fabsf(u2f(ram) - r_ram) <= 1e-5f);"
-      "      r_g_amax = (uint32_t)w4d_fp8_max_nan_f32_bits(r_g_amax, f2u(r_ram));"
-      "    }"
-      "    for (int64_t i = 0; i < M*N; ++i) {"
-      "      float g = f8_ld(gd_b, i, ddt2), r = f8_ld(rd_b, i, ddt2);"
-      "      if (isnan(r)) CHK(isnan(g)); else CHK(fabsf(g - r) <= 1e-4f || f2u(g) == f2u(r));"
-      "    }"
-      "    if (isnan(u2f(r_g_amax))) CHK(isnan(u2f(g_amax)));"
-      "    else CHK(fabsf(u2f(g_amax) - u2f(r_g_amax)) <= 1e-5f);"
-      "  }"
-      "  return 0;"
-      "}"))
-
-;; Gate 2 C lines: VLM and MLA verb classification, RoPE synthesis, and AR tiling.
-(def- gate2-c-vlm-mla-lines () -> (list str)
-  (list
-      "static int test_vlm_mla_leaves(void) {"
-      "  uint32_t vm[10] = {0};"
-      "  CHK(w4d_vlm_classify_verb((const uint8_t *)\"OTHER\", 5, 3,"
-      "    (const uint8_t *)\"\", 0, (uint8_t *)vm, 40) == 0);"
-      "  CHK(w4d_vlm_classify_verb((const uint8_t *)\"VLM_BOGUS\", 9, 3,"
-      "    (const uint8_t *)\"\", 0, (uint8_t *)vm, 40) == -1);"
-      "  CHK(w4d_vlm_classify_verb((const uint8_t *)\"VLM_PREPARE\", 11, 3,"
-      "    (const uint8_t *)\"\", 0, (uint8_t *)vm, 40) == 1 && vm[0] == 0u);"
-      "  CHK(w4d_vlm_classify_verb((const uint8_t *)\"VLM_PREFILL_QKNORM_MROPE_KV_BF16\", 32, 20,"
-      "    (const uint8_t *)\"1e-6\", 4, (uint8_t *)vm, 40) == 1"
-      "    && vm[1] == 9u && vm[2] == 8u && vm[7] == 6u);"
-      "  CHK(w4d_vlm_classify_verb((const uint8_t *)\"VLM_FLASH_FWD_D80\", 17, 17,"
-      "    (const uint8_t *)\"tok72\", 5, (uint8_t *)vm, 40) == 1 && vm[0] == 2u && vm[8] == 2u);"
-      "  CHK(w4d_vlm_classify_verb((const uint8_t *)\"VLM_FLASH_FWD_D80\", 17, 17,"
-      "    (const uint8_t *)\"bshd\", 4, (uint8_t *)vm, 40) == 1 && vm[8] == 1u);"
-      "  CHK(w4d_vlm_classify_verb((const uint8_t *)\"VLM_FLASH_FWD_D80\", 17, 17,"
-      "    (const uint8_t *)\"bad\", 3, (uint8_t *)vm, 40) == -2 && vm[9] == 13u);"
-      "  static const double thetas[3] = {10000.0, 500000.0, 1000000.0};"
-      "  for (int ti = 0; ti < 3; ++ti) {"
-      "    int gt = 2, gh = 4, gw = 6, ms = 2, qtr = (ti == 0) ? 7 : 8, half = qtr * 2;"
-      "    size_t n = (size_t)(gt * gh * gw * half);"
-      "    float *gc = calloc(n, 4), *gs = calloc(n, 4), *rc = calloc(n, 4), *rs = calloc(n, 4);"
-      "    CHK(w4d_vlm_vit_rope_synth(gt, gh, gw, ms, qtr, (int64_t)d2u(thetas[ti]),"
-      "      (uint8_t *)gc, (int64_t)(n*4), (uint8_t *)gs, (int64_t)(n*4)) == 0);"
-      "    double inv[8];"
-      "    for (int k = 0; k < qtr; ++k)"
-      "      inv[k] = 1.0 / pow(thetas[ti], (double)(2*k) / (double)(2*qtr));"
-      "    size_t tok = 0;"
-      "    for (int t = 0; t < gt; ++t) for (int br = 0; br < gh/ms; ++br)"
-      "      for (int bc = 0; bc < gw/ms; ++bc) for (int ir = 0; ir < ms; ++ir)"
-      "        for (int ic = 0; ic < ms; ++ic) {"
-      "          int r = br*ms+ir, col = bc*ms+ic;"
-      "          for (int k = 0; k < qtr; ++k) {"
-      "            rc[tok*half+k] = (float)cos((double)r * inv[k]);"
-      "            rs[tok*half+k] = (float)sin((double)r * inv[k]);"
-      "            rc[tok*half+qtr+k] = (float)cos((double)col * inv[k]);"
-      "            rs[tok*half+qtr+k] = (float)sin((double)col * inv[k]);"
-      "          }"
-      "          tok++;"
-      "        }"
-      "    for (size_t i = 0; i < n; ++i)"
-      "      CHK(fabsf(gc[i] - rc[i]) <= 1e-6f && fabsf(gs[i] - rs[i]) <= 1e-6f);"
-      "    free(gc); free(gs); free(rc); free(rs);"
-      "  }"
-      "  float rc1[256] = {0}, rs1[256] = {0};"
-      "  CHK(w4d_vlm_vit_rope_synth(2, 4, 4, 2, 4, (int64_t)d2u(1.0),"
-      "    (uint8_t *)rc1, sizeof(rc1), (uint8_t *)rs1, sizeof(rs1)) == -1);"
-      "  CHK(w4d_vlm_vit_rope_synth(2, 4, 4, 2, 4, (int64_t)d2u(2.0),"
-      "    (uint8_t *)rc1, sizeof(rc1), (uint8_t *)rs1, sizeof(rs1)) == 0);"
-      "  uint8_t mv[56] = {0};"
-      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"NOPE\", 4, 0, mv, 56) == 0);"
-      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_NOPE\", 8, 0, mv, 56) == -1);"
-      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_PREPARE\", 11, 0, mv, 56) == 1);"
-      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_PREPARE\", 11, 2, mv, 56) == -2);"
-      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_TILED_COUNT\", 15, 7, mv, 56) == 2);"
-      "  uint32_t mv_opt = 0;"
-      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_FP8_ATTN_DECODE\", 19, 19, mv, 56) == 11);"
-      "  memcpy(&mv_opt, mv + 16, 4); CHK(mv_opt == 768u && mv[32] == 0 && mv[42] == 10 && mv[43] == 11);"
-      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_FP8_ATTN_DECODE_SIMT\", 24, 19, mv, 56)"
-      "    == 12 && mv[32] == 0 && mv[42] == 10 && mv[43] == 11);"
-      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_KV_GATHER\", 13, 7, mv, 56) == 14"
-      "    && mv[32] == 0 && mv[33] == 2 && mv[34] == 5 && mv[35] == 6"
-      "    && mv[43] == 1 && mv[44] == 3 && mv[45] == 4);"
-      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_AR_TILED\", 12, 6, mv, 56) == 18"
-      "    && mv[32] == 2 && mv[33] == 3 && mv[43] == 4 && mv[44] == 5 && mv[45] == 1);"
-      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_COPY_I32\", 12, 5, mv, 56) == 19"
-      "    && mv[32] == 0 && mv[33] == 2 && mv[43] == 1 && mv[44] == 3 && mv[45] == 4);"
-      "  uint64_t ar[4] = {0};"
-      "  CHK(w4e_as_mla_ar_tile(0, 7, 100, 64, 2, 0x10000, 0x20000, (uint8_t *)ar, 32) == 0"
-      "    && ar[0] == 28672 && ar[1] == 0x10000 && ar[2] == 0x20000 && ar[3] == 64);"
-      "  CHK(w4e_as_mla_ar_tile(1, 7, 100, 64, 2, 0x10000, 0x20000, (uint8_t *)ar, 32) == 0"
-      "    && ar[0] == 28673 && ar[1] == 0x10080 && ar[2] == 0x20080 && ar[3] == 36);"
-      "  CHK(w4e_as_mla_ar_tile(2, 7, 100, 64, 2, 0x10000, 0x20000, (uint8_t *)ar, 32) == -1"
-      "    && ar[0] == 0);"
-      "  CHK(w4e_as_mla_ar_tile(0, 1099511627777LL, 100, 64, 2, 0x10000, 0x20000, (uint8_t *)ar, 32) == -1"
-      "    && ar[0] == 0);"
-      "  CHK(w4e_as_mla_ar_tile(1, 0, 100, 64, 2, (int64_t)(UINT64_MAX - 8ULL), 0x20000,"
-      "    (uint8_t *)ar, 32) == -1 && ar[1] == 0);"))
-
-;; Gate 2 C lines: hostile-input totality fuzz with canaries, then the Gate 2 main.
-(def- gate2-c-hostile-fuzz-lines () -> (list str)
-  (list
-      "  uint8_t og[544]; memset(og, 0xCC, sizeof(og));"
-      "  uint8_t *o = og + 16; uint8_t a[512], b[512]; int64_t sink = 0;"
-      "  for (int it = 0; it < 256; ++it) {"
-      "    for (int k = 0; k < 64; ++k) {"
-      "      uint64_t r = xrng(); memcpy(a + k*8, &r, 8); r = xrng(); memcpy(b + k*8, &r, 8);"
-      "    }"
-      "    int64_t v0 = (int64_t)xrng(), v1 = (int64_t)xrng(), v2 = (int64_t)xrng();"
-      "    int64_t la = (it & 7) == 0 ? 0 : ((it & 7) == 1 ? -1"
-      "      : ((it & 7) == 2 ? INT64_MIN : (int64_t)(xrng() % 512)));"
-      "    int64_t lo = (it & 7) == 3 ? 0 : ((it & 7) == 4 ? -7 : (int64_t)(xrng() % 512));"
-      "    uint8_t *pa = (it & 15) == 0 ? NULL : a;"
-      "    uint8_t *pb = (it & 15) == 1 ? NULL : b;"
-      "    uint8_t *po = (it & 15) == 2 ? NULL : o;"
-      "    sink ^= w10_wg_ffi_op_spec(v0 & 3, pa, la, po, lo, po, lo);"
-      "    sink ^= w10_wg_attn_seq_prep(pa, la, pb, la, v0 & 7, v1 & 7, v2 & 7, v0 & 7, v1, po, lo);"
-      "    sink ^= w10_wg_attn_seq_cpu(pa, la, pb, la, pa, la, pb, la, po, lo, po, lo, po, lo, po, lo);"
-      "    sink ^= w10_wg_grouped_gemm_cpu(pa, la, v0, pa, la, pb, la, pa, la, pb, la, pa, la, po, lo);"
-      "    sink ^= w4d_fp8_prepare_check(v0, v1);"
-      "    sink ^= w4d_fp8_enter_action(v0 & 1, v1, v2 & 1, v0 & 1);"
-      "    sink ^= w4d_fp8_classify_err((v0 & 7) - 1, v1, pa, la);"
-      "    sink ^= w4d_fp8_pack_gemm_desc(pa, la, pb, la, pa, la, po, lo);"
-      "    sink ^= w4d_fp8_cpu_row_cfg(pa, la, pb, la, pa, la, pb, la, pa, la, pb, la, v0 & 7, po, lo);"
-      "    sink ^= w4d_fp8_cpu_gemm_row(pa, la, pb, la, pa, la, pb, la, po, lo, pa, la, pb, la, po, lo);"
-      "    sink ^= w4d_vlm_classify_verb(pa, la, v0 & 31, pb, la, po, lo);"
-      "    sink ^= w4d_vlm_schedule_op(pa, la, pb, la, po, lo);"
-      "    sink ^= w4d_vlm_vit_rope_synth(v0 & 15, v1 & 15, v2 & 15, v0 & 7, v1 & 15, v2, po, lo, po, lo);"
-      "    sink ^= w4e_as_mla_classify_verb(pa, la, v0 & 31, po, lo);"
-      "    sink ^= w4e_as_mla_schedule(pa, la, pb, la, po, lo);"
-      "    sink ^= w4e_as_mla_ar_tile(v0, v1, v2, v0, v1 & 7, v2, v0, po, lo);"
-      "    for (int k = 0; k < 16; ++k) CHK(og[k] == 0xCC && og[16 + 512 + k] == 0xCC);"
-      "  }"
-      "  (void)sink; return 0;"
-      "}"
-      "int main(void) {"
-      "  if (test_wgmma_diff() != 0 || test_wg_ffi_tables() != 0 || test_fp8_diff() != 0"
-      "    || test_vlm_mla_leaves() != 0) return 1;"
-      "  puts(\"BD15_GATE2_OK\"); return 0;"
-      "}"))
-
-;; Gate 2 C11 source part 2: FP8 cuBLASLt, VLM, MLA-FP8 unit/differential/hostile fuzzing.
-(def- gate2-c-part2 () -> str
-  (string-join
-    (append (gate2-c-fp8-policy-lines) (gate2-c-fp8-gemm-lines) (gate2-c-vlm-mla-lines) (gate2-c-hostile-fuzz-lines))
-    "\n"))
 
 ;; Gate 3A C lines: runtime includes, the AR capture mock, and exact arg and geometry checks.
 (def- gate3a-harness-lines () -> (list str)
@@ -2252,14 +1578,38 @@
                     (run-ok! (cat tag " valgrind run")
                              (vgs/valgrind-argv (str vg) tmp
                                (list "-q" "--error-exitcode=99" "--leak-check=full"
-                                     "--show-leak-kinds=all" exe-g)))
+                                     "--errors-for-leak-kinds=all" exe-g)))
                     (run-ok! (cat tag " gcc run") (list exe-g)))))
         (chk! (cat tag " gcc/valgrind missing marker " want) (s/contains out want))
         (print (cat "[PASS] " tag (if (stringp vg) " under Valgrind Memcheck (0/0)" " under GCC"))))
       (print (cat "[SKIP] " tag " GCC/Valgrind: gcc not found")))
     t))
 
-;; Collects all built freestanding leaf .o files from ext/ml/build.
+;; Execute the Alien differential driver directly and under Memcheck, with no C sanitizer claim.
+(def- run-gate2! ((al str) (objs (list str)) (tmp str)) -> bool (!io !fs-ro !exec)
+  (let* ((src "tests/ml/ffi/cuda_leaves/w19_pure_drivers/bd15_gate2.aln")
+         (obj (sh/path-join tmp "bd15_gate2.o"))
+         (exe (sh/path-join tmp "bd15_gate2"))
+         (cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang")))
+         (vg (sh/which "valgrind")))
+    (if (stringp cc)
+      (progn
+        (run-ok! "Gate 2 compile" (list al "-O2" "--file" src "--out-obj" obj "--verify-ir"))
+        (run-ok! "Gate 2 link" (append (list (str cc) obj) objs (list "-o" exe "-pthread" "-lm")))
+        (chk! "Gate 2 native marker" (equal (s/trim (run-ok! "Gate 2 native" (list exe))) "BD15_GATE2_OK"))
+        (if (stringp vg)
+          (progn
+            (chk! "Gate 2 Memcheck marker"
+              (equal (s/trim (run-ok! "Gate 2 Memcheck"
+                        (vgs/valgrind-argv (str vg) tmp
+                          (list "--error-exitcode=99"
+                                "--leak-check=full" "--errors-for-leak-kinds=all" exe)))) "BD15_GATE2_OK"))
+            (print "[PASS] Gate 2 Alien driver under Valgrind Memcheck (0 errors, 0 leaks)"))
+          (print "[SKIP] Gate 2 Memcheck: valgrind not found")))
+      (print "[SKIP] Gate 2: no C compiler found"))
+    t))
+
+;; Collects all built freestanding leaf .o files from the runtime build directory.
 (def- collect-ml-objs ((dir str) (names (list str)) (acc (list str))) -> (list str)
   (if (null names)
     (reverse acc)
@@ -2297,7 +1647,7 @@
           (if do-g1
             (progn
               (check-emit-header-hygiene! ar al comp vf tmp (car objs) (car hdrs))
-              (let ((sym-ok (check-runtime-symbol-audit!)))
+              (let ((sym-ok (check-runtime-symbol-audit! tmp)))
                 (print (cat "[PASS] Gate 1a: Dual-target ABI audit + reproducible fail-closed --emit-header"
                             (if sym-ok " + 0 leaks" " (runtime symbol audit skipped, see [SKIP] above)"))))
               (if (stringp gcc) (check-emit-header-parity! (str gcc) tmp hdrs) nil)
@@ -2306,18 +1656,12 @@
               (check-header-publication-lock! ar al comp vf tmp objs)
               (print "[PASS] Gate 1c: concurrent shared --out/--emit-header pair stays matched"))
             nil)
-          (if do-g2
-            (let* ((g2-inc (hdr-includes hdrs nil))
-                   (g2-c (sh/path-join tmp "bd15_gate2.c"))
-                   (_w2 (write-file g2-c (cat g2-inc "\n" (gate2-c-part1) "\n" (gate2-c-wg-ffi) "\n"
-                                             (gate2-c-part2) "\n"))))
-              (run-ubsan-and-valgrind! "gate2" g2-c "-O2" (list "-I.") objs
-                                       (list "-lm") "BD15_GATE2_OK" tmp))
-            nil)
+          (if do-g2 (run-gate2! al objs tmp) nil)
           (if (or do-g3a do-g3b do-g3c)
-            (if (sh/dir-p "ext/ml/build")
-              (let* ((all-o (collect-ml-objs "ext/ml/build" (sys-readdir "ext/ml/build") nil))
-                     (rt-defs (append (list "-I." "-Iext/ml" "-Iext/ml/build") (ml-leaf-defs))))
+            (let ((dir (bd15-rt-dir)))
+              (chk! (cat dir " missing (run make ml-runtime first)") (sh/dir-p dir))
+              (let* ((all-o (collect-ml-objs dir (sys-readdir dir) nil))
+                     (rt-defs (append (list "-I." "-Iext/ml" (cat "-I" dir)) (ml-leaf-defs))))
                 (if do-g3a
                   (let* ((g3a-c (sh/path-join tmp "bd15_gate3a.c"))
                          (_w3a (write-file g3a-c (cat (gate3a-part1-c) "\n" (gate3a-part2-c) "\n"))))
@@ -2335,8 +1679,7 @@
                          (_w3c (write-file g3c-c (build-gate3c-src))))
                     (run-ubsan-and-valgrind! "gate3c" g3c-c "-O0" rt-defs all-o
                                              (list "-pthread" "-ldl" "-lm") "BD15_GATE3C_OK" tmp))
-                  nil))
-              (error "m18_bd15 FAIL: ext/ml/build missing (run make ml-runtime first)"))
+                  nil)))
             nil)
           (print "PASS: M18_BD15_WGMMA_FP8LT_VLM_MLAFP8_OK")
           0)))))
