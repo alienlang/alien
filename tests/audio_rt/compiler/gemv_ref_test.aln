@@ -5,8 +5,8 @@
 ;;;    of the loop and not by both, on x86-64 and on A64.
 ;;; 3. A dot product that was widened to eight lanes stays at eight lanes.
 ;;; 4. On A64, values handed from one step to the next take only registers that no loop needs.
-;;; 5. Shared fft helpers: store offsets, fmac operand order (`c - a*b` and `c + a*b`),
-;;;    lane pairing, and guarded fallback are pinned by exact structure.
+;;; 5. Shared fft helpers: stored values and their offsets, fmac operand order (`c - a*b` and `c + a*b`),
+;;;    lane pairing, and the guarded input with its fallback are pinned by exact structure.
 ;;; 6. Native GEMV loop operands for odd (11) and even (12) trip counts, as structural disassembly window checks:
 ;;;    loop adds, lea pointer starts, `.rdata` relocation constants for the initial accumulator values
 ;;;    (1.0 in the low pair register, -2.0 in the high), unpack source ModRM, and A64 weight/vector starts
@@ -163,23 +163,22 @@
   (or (null ns) (let ((is (a64-code (two-steps (car ns))))) (and (fx= (on-stack is 0 16 0) 0) (fx> (on-stack is 0 4 0) 0) (in-registers (cdr ns))))))
 
 ;; ---- 5. Shared fft helpers ----
-;; Store offsets, fmac operand order (`c - a*b` and `c + a*b`), lane pairing, and guarded fallback are pinned by exact structure.
-(def- at5 ((st ir/Stmt) (want i64)) -> bool
-  (match st ((ir/SStore _ _ (ir/IConst n) _) (fx= n want)) (_ nil)))
+;; The store of one accumulator at an offset, as emit-store6 must write it.
+(def- store-at ((off i64) (value str)) -> ir/Stmt (ir/SStore (v4) "r" (ir/IConst off) (ir/XVar value)))
+;; Stored values and their offsets, fmac operand order (`c - a*b` and `c + a*b`), lane pairing, and the guarded input with its
+;; fallback are pinned by exact structure: every comparison is of whole terms, with no part left open.
 (def- t-helpers () -> bool
-  (let* ((ss (fc/emit-store6 "r"))
-         (a (ir/XVar "a")) (b (ir/XVar "b")) (c (ir/XVar "c"))
-         (h (fc/hsum4 "v"))
-         (sf (fc/safe-f a)))
-    (and (fx= (len ss) 6) (at5 (nth 0 ss) 0) (at5 (nth 1 ss) 4) (at5 (nth 2 ss) 8)
-         (at5 (nth 3 ss) 12) (at5 (nth 4 ss) 16) (at5 (nth 5 ss) 20)
+  (let* ((a (ir/XVar "a")) (b (ir/XVar "b")) (c (ir/XVar "c"))
+         (lane (lambda ((i i64)) -> ir/Expr (ir/XExtract (v4) i (ir/XVar "v"))))
+         (add (lambda ((x ir/Expr) (y ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) (ir/TF32) x y))))
+    (and (equal (fc/emit-store6 "r")
+           (list (store-at 0 "a0") (store-at 4 "a1") (store-at 8 "a2") (store-at 12 "a3") (store-at 16 "a4") (store-at 20 "a5")))
          (equal (fc/fmac nil (ir/TF32) t a b c)
            (ir/XFBin (ir/FSub) (ir/TF32) c (ir/XFBin (ir/FMul) (ir/TF32) a b)))
          (equal (fc/fmac nil (ir/TF32) nil a b c)
            (ir/XFBin (ir/FAdd) (ir/TF32) c (ir/XFBin (ir/FMul) (ir/TF32) a b)))
-         (match h ((ir/XFBin (ir/FAdd) _ (ir/XFBin (ir/FAdd) _ (ir/XExtract _ 0 _) (ir/XExtract _ 1 _))
-             (ir/XFBin (ir/FAdd) _ (ir/XExtract _ 2 _) (ir/XExtract _ 3 _))) t) (_ nil))
-         (match sf ((ir/XFUn (ir/FFlush) _ (ir/XGuard _ _ (ir/XF32 0))) t) (_ nil))
+         (equal (fc/hsum4 "v") (add (add (lane 0) (lane 1)) (add (lane 2) (lane 3))))
+         (equal (fc/safe-f a) (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) a (ir/XF32 0))))
          (equal (fc/fmac t (ir/TF32) t a b c)
            (ir/XFma (ir/TF32) (ir/XFUn (ir/FNeg) (ir/TF32) a) b c))
          (equal (fc/fmac t (ir/TF32) nil a b c)

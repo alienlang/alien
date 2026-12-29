@@ -362,8 +362,20 @@
                                 (p5 i64 (call-leaf fmt_sp_h32 ws p4 (load-u32 sl (load-u64 ws 16))))
                                 (p6 i64 (call-leaf fmt_sp_h32 ws p5 (load-u32 sl (+ (load-u64 ws 16) 12))))
                                 (p7 i64 (call-leaf fmt_sp_h64 ws p6 (load-u64 sl (load-u64 ws 24))))
-                                (p8 i64 (call-leaf fmt_sp_h32 ws p7 (load-u32 sl (load-u64 ws 32)))))
-                           (put! ws p8 10) (return (call-leaf emit_write cmd base (- (+ p8 1) 32768))))))
+                                (p8 i64 (call-leaf fmt_sp_h32 ws p7 (load-u32 sl (load-u64 ws 32))))
+                               (p9 i64 (call-leaf fmt_sp_h32 ws p8 (load-u32 sl (load-u64 ws 112))))
+                               (p10 i64 (call-leaf fmt_sp_h64 ws p9 (load-u64 sl (+ (load-u64 ws 120) 8)))))
+                           (let ((p i64 p10) (i i64 1))
+                             ;; Raw bits of every remaining mx_fv lane, then every mx_dv lane but 1.
+                             (while (< i 32)
+                               (set! p (call-leaf fmt_sp_h32 ws p (load-u32 sl (+ (load-u64 ws 112) (shl i 2)))))
+                               (set! i (+ i 1)))
+                             (set! p (call-leaf fmt_sp_h64 ws p (load-u64 sl (load-u64 ws 120))))
+                             (set! i 2)
+                             (while (< i 16)
+                               (set! p (call-leaf fmt_sp_h64 ws p (load-u64 sl (+ (load-u64 ws 120) (shl i 3)))))
+                               (set! i (+ i 1)))
+                             (put! ws p 10) (return (call-leaf emit_write cmd base (- (+ p 1) 32768)))))))
     (return (call-leaf emit_call cmd (bit-or 3 (bit-or (shl 68 8) (shl 66 24))) 0 0 0 0))))
 
 ;; Kernels 6..12 (`synth64`, `comp_lim`, `xf_fb`, `ping_pong`, `core_chain`, `licm_hyg`, `edge_f`): steps 57..93.
@@ -594,11 +606,11 @@
   (if (!= (ptr-load-u64 cmd 12) (ptr-load-u64 cmd 13)) (return (+ (ptr-load-u64 cmd 7) 2000)))
   (return 0))
 
-;; Copy the 14 certified layout offsets that the runner embedded into `ws[0..112)`.
+;; Copy the 16 certified layout offsets that the runner embedded into `ws[0..128)`.
 (def- init_offsets ((ws (slice u8 mut))) -> i64
-  (if (!= (len (extern-blob a64_neon_offs)) 112) (return -1))
+  (if (!= (len (extern-blob a64_neon_offs)) 128) (return -1))
   (let ((i i64 0))
-    (while (< i 14)
+    (while (< i 16)
       (put-u64! ws (shl i 3) (load-u64 (extern-blob a64_neon_offs) (shl i 3)))
       (set! i (+ i 1)))
     (return 0)))

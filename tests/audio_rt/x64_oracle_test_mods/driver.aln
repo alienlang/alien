@@ -11,6 +11,7 @@
   (import audio_rt.emit_x64 :as ex64)
   (import audio_rt_test_helpers :only (hex32 hex64))
   (import compiler.oracle_helpers :as oh)
+  (import x64_oracle_test_mods.op_matrix :only (matrix-consts matrix-regions matrix-stmts))
   (import x64_oracle_test_mods.expr :only (add-f32 as-i32 f32b f64c i32-bin i32c i64c mul-f32 output-wires safe-bits store-op32 x64-m5-regress-stmts))
 
   ;; Build `adsp_x64_ops`: exercises every corner case in section 2.4 (`FPmin`/`FPmax` NaN/`+/-0`, `CvtFI32`,
@@ -28,9 +29,10 @@
            (m0 (f32b 2147483648))        ;; -0.0f
            (pinf (f32b 2139095040))      ;; +Inf
            (minf (f32b 4286578688))      ;; -Inf
-           (regs (oh/regions16 (ir/KState) "n0" (list (vec "o32" (ir/EI32) 26) (vec "o64" (ir/EI64) 4) (vec "d0" (ir/EI64) 1)
+           (regs (append (oh/regions16 (ir/KState) "n0" (list (vec "o32" (ir/EI32) 26) (vec "o64" (ir/EI64) 4) (vec "d0" (ir/EI64) 1)
                                    (vec "d1" (ir/EI64) 1) (vec "d2" (ir/EI64) 1) (vec "d3" (ir/EI64) 1)
-                                   (vec "b_snan" (ir/EI32) 1) (vec "b_nanop" (ir/EI32) 1))))
+                                   (vec "b_snan" (ir/EI32) 1) (vec "b_nanop" (ir/EI32) 1)))
+                         (matrix-regions)))
            (b64 (lambda ((e ir/Expr)) -> ir/Expr (ir/XCvt (ir/BitsFI) f64 i64 (ir/XFUn (ir/FCanon) f64 e))))
            (s1
              (list
@@ -58,8 +60,7 @@
                (ir/SStore i64 "d2" (ir/IConst 0)
                           (funcall b64 (ir/XFBin (ir/FPmax) f64 (ir/XCvt (ir/CvtF32F64) f32 f64 p0)
                                                  (ir/XCvt (ir/CvtF32F64) f32 f64 m0))))
-               (ir/SLet "d2v" f64x2 (ir/XInsert f64x2 1 (ir/XSplat f64x2 (f64c 1.25)) (f64c 2.5)))
-               (ir/SStore i64 "d3" (ir/IConst 0) (funcall b64 (ir/XHadd f64x2 (ir/XVar "d2v"))))))
+               (ir/SLet "d2v" f64x2 (ir/XInsert f64x2 1 (ir/XSplat f64x2 (f64c 1.25)) (f64c 2.5)))))
            (s2
              (list
                ;; `IAddSatS`/`ISubSatS` on `TI32` and `TI32x4`
@@ -127,11 +128,13 @@
                ;; Trigger runtime FP invalid (`0.0f / 0.0f`) inside kernel to verify hardware `#XM` trap masking!
                (ir/SLet "nan_op" f32 (ir/XFBin (ir/FDiv) f32 p0 p0))
                (ir/SStore i32 "b_nanop" (ir/IConst 0) (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "nan_op"))))))
-           (step (ir/make-step "n0" (ir/SKFrame) 1 8 (append s1 (append s2 (x64-m5-regress-stmts)))))
-           (k (ir/make-kernel "adsp_x64_ops" 64 1 8 (list 48000) 5 8 4 t 32768 regs (list step))))
+           ;; The operand matrix starts from the bits of the f64x2 sum, so "d3" covers both.
+           (s3 (append (matrix-stmts (funcall b64 (ir/XHadd f64x2 (ir/XVar "d2v")))) (list (ir/SStore i64 "d3" (ir/IConst 0) (ir/XVar "mx")))))
+           (step (ir/make-step "n0" (ir/SKFrame) 1 8 (append s1 (append s2 (append (x64-m5-regress-stmts) s3)))))
+           (k (ir/make-kernel "adsp_x64_ops" 64 1 8 (list 48000) 5 8 4 t 8388608 regs (list step))))
       (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0)))
                         (output-wires 8 nil nil)
-                        nil nil nil)))
+                        nil (matrix-consts) nil)))
 
   ;; Build `adsp_x64_bif`: dedicated `BitsIF` (`i32 -> f32` and `i64 -> f64`) raw bit-cast verification kernel.
   (def x64-bif-program () -> sc/Program
