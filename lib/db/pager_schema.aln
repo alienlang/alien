@@ -482,25 +482,31 @@
         ((schema-write dir m (schema-text cols 0 inl)) 0)
         (t (PS-ERR-IO)))))
 
-  ;; The files of a table: when an open finds one of them missing, the others say which rights it gets (see pg/pager-mode).
-  (def- table-files () -> (list str) (list "schema.aps" "pager.db" "pager.wal" "heap.dat"))
+  ;; The rights for a file of a table that an open has to make (see pg/pager-mode): the tightest of all that are there. schema.aps has
+  ;; no rows, so it can only take rights away: when no file with rows is there, they are unknown, and it is 0600.
+  (def- table-mode ((dir str)) -> i64 (!fs-ro)
+    (let ((r (pg/pager-mode dir (list "pager.db" "pager.wal" "heap.dat") -1)) (s (pg/pager-mode dir (list "schema.aps") -1)))
+      (cond ((fx< s 0) r) ((fx< r 0) 384) (t (fxand r s)))))
 
-  ;; Open heap.dat, or create it with the rights m. Its name has to be on the disk before a commit counts on it, so the directory is
-  ;; synced then. Created exclusively (O_EXCL): what has the name meanwhile, or a link to nothing, is an error, and no row goes there. A new
-  ;; file that its owner can't open again (a umask can do that) is removed.
+  ;; Open heap.dat, or create it with the rights m. Created exclusively (O_EXCL): what has the name meanwhile, or a link to nothing, is an
+  ;; error, and no row goes there. So is a new file that its owner can't open again (a umask can do that). Nothing is removed then: an
+  ;; empty heap.dat is as good as none. Its name has to be on the disk before a commit counts on it, so the directory is synced; that a
+  ;; file system has no such sync (-38) is the only failure that is no error.
   (def- heap-open ((dir str) (m i64)) -> i64 (!fs)
     (let* ((p (cat dir "/heap.dat")) (fd (fd-open p 2 0)))
       (if (not (fx= fd -2)) fd
-        (let* ((new (fd-open p 14 (if (fx< m 0) 420 384))) (_m (if (or (fx< new 0) (fx< m 0)) 0 (fd-fchmod new m)))
-               (e (if (fx< new 0) 0 (wal/wal-try-open p))) (_u (if (fx< e 0) (fd-unlinkat -100 p 0) 0)) (rc (if (and (fx>= new 0) (fx= e 0)) (fd-fsync-dir dir) e)))
-          (if (or (fx>= rc 0) (fx= rc -38)) new (let ((_c (fd-close new))) -1))))))
+        (let ((new (fd-open p 14 (if (fx< m 0) 420 384))))
+          (if (fx< new 0) new
+            (let* ((_m (if (fx< m 0) (wal/wal-owner-rw new) (fd-fchmod new m)))
+                   (e (wal/wal-try-open p)) (rc (if (fx< e 0) 0 (fd-fsync-dir dir))))
+              (if (and (fx>= e 0) (or (fx>= rc 0) (fx= rc -38))) new (let ((_c (fd-close new))) (if (fx< e 0) e rc)))))))))
 
   ;; Open the pager, then the heap, then validate (or, for a new table, create with layout inl) schema.aps; the sync
   ;; register gets bit 1 for an inline table. On a pager failure the pager has already closed its files; on any later
   ;; failure the heap fd and the pager are closed without a flush.
   (def- open-checked ((dir str) (cols (list PCol)) (frames i64) (sync i64) (types i64) (inl bool)) -> !i64-vec
     (!fs !fs-ro !try)
-    (let* ((m (pg/pager-mode dir (table-files) -1)) ((s0 !i64-vec) (pg/pager-open-dep dir frames sync "heap.dat" m)) (pok (fx= (rd s0 (pg/pager-ix-err)) 0))
+    (let* ((m (table-mode dir)) ((s0 !i64-vec) (pg/pager-open-dep dir frames sync "heap.dat" m)) (pok (fx= (rd s0 (pg/pager-ix-err)) 0))
            (hfd (if pok (heap-open dir m) -1)) (tail (if (fx>= hfd 0) (fd-size hfd) -1))
            (rs (if (fx>= tail 0) (schema-read dir) (cons (PS-ERR-IO) "")))
            (empty (and (fx= tail 0) (fx= (rd s0 (pg/pager-ix-rows)) 0)))

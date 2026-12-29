@@ -26,9 +26,13 @@
   (if (fx= i 2000) st (puts (if plain (pg/pager-put st i i) (ps/pschema-put st (dbt/make-dbrow i (vec (dbt/DbInt i))))) plain (fx+ i 1))))
 (def- dels ((st !i64-vec) (plain bool) (i i64)) -> !i64-vec (!fs !fs-ro !try) (if (fx= i 1900) st (dels (if plain (pg/pager-del st i) (ps/pschema-del st i)) plain (fx+ i 1))))
 (def- close-at ((st !i64-vec) (plain bool)) -> i64 (!fs !fs-ro !try) (if plain (pg/pager-close st) (ps/pschema-close st)))
+;; 0 when the keys 1900 to 1999, which make leaves, are all there.
+(def- whole ((st !i64-vec) (plain bool) (i i64)) -> i64 (!fs !fs-ro !try)
+  (if (fx= i 2000) (let ((_ (pg/pager-crash-close st))) 0)
+    (let* (((s1 !i64-vec) (if plain (pg/pager-get st i) (ps/pschema-get st i))) (f (i64-vec-ref s1 (if plain (pg/pager-ix-found) (ps/pschema-ix-found))))) (if (fx= f 1) (whole s1 plain (fx+ i 1)) (let ((_ (pg/pager-crash-close s1))) 95)))))
 (def- child ((what str) (step str) (dir str)) -> i64 (!fs !fs-ro !try)
   (let ((plain (equal what "plain")))
-    (cond ((equal step "touch") (let (((s !i64-vec) (open-at what dir))) (if plain (pg/pager-crash-close (pg/pager-commit (pg/pager-put s 1 1))) (ps/pschema-close (ps/pschema-put s (dbt/make-dbrow 1 (vec (dbt/DbInt 1))))))))
+    (cond ((equal step "whole") (whole (open-at what dir) plain 1900)) ((equal step "touch") (let (((s !i64-vec) (open-at what dir))) (if plain (pg/pager-crash-close (pg/pager-commit (pg/pager-put s 1 1))) (ps/pschema-close (ps/pschema-put s (dbt/make-dbrow 1 (vec (dbt/DbInt 1))))))))
       ((and (equal step "make") (equal what "empty")) (close-at (open-at what dir) nil))
       ((equal step "make") (close-at (dels (puts (open-at what dir) plain 0) plain 0) plain))
       (t (let* (((s0 !i64-vec) (open-at what dir)) ((s1 !i64-vec) (cond (plain (pv/pager-vacuum s0)) ((equal what "vacuum") (pv/pschema-vacuum s0)) ((equal what "index") (ps/pschema-idx-create s0 0)) (t s0)))
@@ -80,9 +84,10 @@
         ((and traced (not (s/contains l "O_CLOEXEC, 0600)"))) (cat "the new file is made otherwise: " l))
         (t "")))))
 ;; Files of a table with 0600 are gone, and the next open makes them again (or is refused): no file may have more than 0600 then.
-(def- gone ((root str) (what str) (names str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((d (cat root "/gone")) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" \"$2\" make \"$1\" && chmod 600 \"$1\"/* && cd \"$1\" && rm " names " && umask 022 && { \"$0\" \"$2\" touch \"$1\"; stat -c '%n %a' *; }") (list d what))) (ls (s/split-lines (s/rstrip-nl (nth 1 r)))))
-    (say (cat what " without " names) (cond ((null (filter-has ls "pager.db ")) (cat "no pager.db: " (nth 1 r) (nth 2 r))) ((not (fx= (len (filter-has ls " 600")) (len ls))) (cat "the files are " (nth 1 r))) (t "")))))
+(def- gone ((root str) (what str) (names str)) -> bool (!io !fs !fs-ro !exec) (gone-under root "022" what names))
+(def- gone-under ((root str) (umask str) (what str) (names str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/gone")) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" \"$2\" make \"$1\" && chmod 600 \"$1\"/* && cd \"$1\" && rm " names " && umask " umask " && { \"$0\" \"$2\" touch \"$1\"; stat -c '%n %a' *; }") (list d what))) (ls (s/split-lines (s/rstrip-nl (nth 1 r)))))
+    (say (cat what " without " names ", umask " umask) (cond ((null (filter-has ls "pager.db ")) (cat "no pager.db: " (nth 1 r) (nth 2 r))) ((not (fx= (len (filter-has ls " 600")) (len ls))) (cat "the files are " (nth 1 r))) (t "")))))
 (def- filter-has ((ls (list str)) (x str)) -> (list str) (cond ((null ls) nil) ((s/contains (car ls) x) (cons (car ls) (filter-has (cdr ls) x))) (t (filter-has (cdr ls) x))))
 ;; A new table: the umask decides, as before.
 ;; Only one file of the table is private: the tightest rights count for the one that is gone.
@@ -115,19 +120,60 @@
   (let* ((d (cat root "/dangling")) (new (equal was "")) (r (sh-do (cat "rm -rf \"$1\" \"$1.t\" && mkdir \"$1\" \"$1.t\" && " (if new "" (cat "\"$0\" \"$2\" make \"$1\" && chmod " was " \"$1\"/* && rm \"$1/$3\" && ")) "ln -s \"$1.t/target\" \"$1/$3\" && umask 022 && \"$0\" \"$2\" " (if new "make" "touch") " \"$1\"; echo $?; stat -L -c '%n %a' \"$1\"/*") (list d what name)))
          (ls (filter-has (s/split-lines (nth 1 r)) d)))
     (say (cat what " " (if new "new" was) ", " name " is a link to nothing") (cond ((not (s/starts-with (nth 1 r) "0\n")) (cat "it doesn't open: " (nth 1 r))) ((not (fx= (len (filter-has ls (if (fx= want 420) " 644" " 600"))) (len ls))) (cat "the files are " (nth 1 r))) (t "")))))
-;; The umask takes rights from the owner too, and fchmod fails. A new index fails and the table opens as it was; a missing file is an
-;; error and is not left behind, so that the table opens again under another umask; and a new table is refused.
+;; Every file of the folder $1 with its inode, mode, size and checksum, in one line each. One that can't be read has no checksum.
+(def- SUM () -> str "for f in *; do echo \"$f $(stat -c '%i %a %s' \"$f\") $(cat \"$f\" 2>/dev/null | cksum)\"; done")
+;; The umask takes rights from the owner too, and fchmod fails. What an open makes then can't be opened again: it is refused, and it
+;; removes nothing. No file that was there may have changed, and a new one is empty. When its owner gives it rights, the table opens.
 (def- shut-out ((root str) (what str) (gone str) (step str) (umask str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((d (cat root "/shutout")) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && : > \"$1.log\" && " (if (equal step "make") "" "\"$0\" \"$2\" make \"$1\" && ") (if (equal gone "") "" (cat "rm \"$1/" gone "\" && ")) "(umask " umask "; strace -f -qq -o \"$1.log\" -e inject=fchmod:error=EPERM \"$0\" \"$2\" " step " \"$1\"); echo $?; umask 022; \"$0\" \"$2\" touch \"$1\" && echo opens") (list d what))) (o (nth 1 r)))
-    (say (cat what " " step (if (equal gone "") "" (cat " without " gone)) " under umask " umask) (if (and (s/ends-with o "opens\n") (not (s/starts-with o "0\n"))) "" (cat "says " o (nth 2 r))))))
+  (let* ((d (cat root "/shutout"))
+         (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && : > \"$1.log\" && " (if (equal step "make") "" "\"$0\" \"$2\" make \"$1\" && ") (if (equal gone "") "" (cat "rm \"$1/" gone "\" && ")) "cd \"$1\" && { " (SUM) "; } > \"$1.a\"; (umask " umask "; strace -f -qq -o \"$1.log\" -e inject=fchmod:error=EPERM \"$0\" \"$2\" " step
+                        " \"$1\"); echo $?; { " (SUM) "; } > \"$1.b\"; " (if (or (equal step "step") (equal gone "heap.dat")) "sed -i /^pager/d \"$1.a\" \"$1.b\"; " "") "grep -vxFf \"$1.b\" \"$1.a\" | grep -v '^\\*' && echo changed; grep -vxFf \"$1.a\" \"$1.b\" | grep -v ' 0 4294967295 0$' && echo more than an empty file; " (if (equal gone "") "" (cat "[ -e " gone " ] || echo removed; ")) "umask 022; chmod u+rw *; " (if (or (equal step "make") (equal gone "heap.dat")) "" "\"$0\" \"$2\" whole \"$1\" || echo rows are gone; ") "\"$0\" \"$2\" touch \"$1\" && echo opens") (list d what)))
+         (o (nth 1 r)))
+    (say
+      (cat what " " step (if (equal gone "") "" (cat " without " gone)) " under umask " umask)
+      (if (and (s/ends-with o "\nopens\n")
+            (not (s/starts-with o "0\n"))
+            (fx= (count-of o "\n" 0 0) 2))
+        ""
+        (cat "says " o (nth 2 r))))))
+;; The umask alone does no harm: the owner always gets read and write.
+(def- owner ((root str) (what str) (gone str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/owner")) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && " (if (equal gone "") "" (cat "\"$0\" \"$2\" make \"$1\" && rm \"$1/" gone "\" && ")) "umask 0777 && \"$0\" \"$2\" " (if (equal gone "") "make" "touch") " \"$1\" && \"$0\" \"$2\" touch \"$1\" && echo opens") (list d what))))
+    (say (cat what (if (equal gone "") " new" (cat " without " gone)) " under umask 0777") (if (equal (nth 1 r) "opens\n") "" (cat "says " (nth 1 r) (nth 2 r))))))
+;; The look says that a file is missing, but it is there: somebody made it meanwhile, or the look was wrong (strace: ENOENT for the
+;; first open of its name and every second or third one after it). Whatever the open answers, no file may be gone or changed when it fails.
+(def- taken ((root str) (name str) (when str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/taken")) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" index make \"$1\" && cd \"$1\" && { " (SUM) "; } > \"$1.a\"; strace -f -qq -o \"$1.log\" -P \"$1/$2\" -e inject=openat:error=ENOENT:when=" when " \"$0\" index touch \"$1\"; e=$?; { " (SUM) "; } > \"$1.b\"; " (if (equal name "heap.dat") "sed -i /^pager/d \"$1.a\" \"$1.b\"; \"$0\" index whole \"$1\" || echo rows are gone; " "") "[ $e = 0 ] || cmp \"$1.a\" \"$1.b\" && echo fine; [ $(ls | wc -l) = 4 ] && echo all there") (list d name))) (o (nth 1 r)))
+    (say (cat name " is there after all, ENOENT at " when) (if (equal o "fine\nall there\n") "" (cat "says " o (nth 2 r))))))
+;; Empty files are what a stopped open leaves: the next one takes them as new.
+(def- empties ((root str) (what str) (names str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/empties")) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && cd \"$1\" && touch " names " && \"$0\" \"$2\" make \"$1\" && \"$0\" \"$2\" touch \"$1\" && echo opens") (list d what)))) (say (cat what ", a new table over empty files: " names) (if (equal (nth 1 r) "opens\n") "" (cat "says " (nth 1 r) (nth 2 r))))))
+;; The folder of the table gives its group to new files, but pager.wal is a link into another folder, which doesn't: the group is another
+;; one there, so it gets nothing that not everybody has.
+(def- elsewhere ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/elsewhere")) (r (sh-do "rm -rf \"$1\" \"$1.t\" && mkdir \"$1\" \"$1.t\" && \"$0\" plain make \"$1\" && chmod 640 \"$1\"/* && chmod 2755 \"$1\" && rm \"$1/pager.wal\" && ln -s \"$1.t/w\" \"$1/pager.wal\" && umask 022 && \"$0\" plain touch \"$1\"" (list d))) (m (mode-at (cat d ".t/w"))))
+    (say "pager.wal is a link out of a setgid folder" (if (and (fx= (car r) 0) (fx= m 384)) "" (cat "status " (str (car r)) ", the file has " (str m))))))
+;; What is no regular file has no rights to pass on, and schema.aps alone, which has no rows, doesn't make a file with rows readable: heap.dat
+;; and whatever else is missing gets 0600 in a table that is 0644 otherwise.
+(def- unknown ((root str) (umask str) (id str) (script str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/unknown")) (r (sh-do (cat "rm -rf \"$1\" \"$1.t\" && mkdir \"$1\" \"$1.t\" && \"$0\" index make \"$1\" && chmod 644 \"$1\"/* && cd \"$1\" && rm heap.dat && " script " && umask " umask " && { \"$0\" index touch \"$1\"; stat -c '%a' heap.dat; }") (list d))))
+    (say (cat "heap.dat is gone, " id ", umask " umask) (if (equal (nth 1 r) "600\n") "" (cat "says " (nth 1 r) (nth 2 r))))))
+;; The rule under each usual umask. new: what 0644, the mode in the code, leaves of it.
+(def- under ((root str) (umask str) (new i64)) -> bool (!io !fs !fs-ro !exec)
+  (all-true (list (first root "plain" umask new) (first root "index" umask new) (first root "vacuum" umask new) (kept root "vacuum" "0755" "0600" umask "" 384) (kept root "vacuum" "0755" "0644" umask "" 420) (kept root "index" "0755" "0600" umask "" 384) (kept root "index" "0755" "0644" umask "" 420) (kept root "heap" "0755" "0600" umask "" 384) (kept root "heap" "0755" "0644" umask "" 420)
+                  (gone-under root umask "plain" "pager.wal") (gone-under root umask "index" "pager.wal heap.dat") (gone-under root umask "index" "pager.db pager.wal heap.dat") (unknown root umask "and all files with rows" "rm pager.db pager.wal")
+                  (unknown root umask "schema.aps is a link to a file for everybody" "mv schema.aps ../unknown.t/s && chmod 666 ../unknown.t/s && ln -s ../unknown.t/s schema.aps") (unknown root umask "pager.wal is a link to a file" "mv pager.wal ../unknown.t/w && ln -s ../unknown.t/w pager.wal"))))
+(def- umask-part ((root str)) -> bool (!io !fs !fs-ro !exec) (all-true (list (under root "0000" 420) (under root "0002" 420) (under root "0022" 420) (under root "0027" 416) (under root "0077" 384))))
 (def- more-part ((root str)) -> bool (!io !fs !fs-ro !exec)
   (all-true (list (gone root "plain" "pager.wal") (gone root "plain" "pager.db") (gone root "index" "pager.wal") (gone root "index" "pager.db") (gone root "index" "heap.dat") (gone root "index" "schema.aps") (gone root "index" "heap.dat schema.aps") (gone root "index" "pager.wal heap.dat")
                   (gone root "vacuum" "pager.db pager.wal") (gone root "vacuum" "pager.db heap.dat schema.aps") (gone root "empty" "heap.dat schema.aps") (gone root "empty" "pager.wal heap.dat schema.aps")
                   (tightest root "pager.db") (tightest root "schema.aps") (shut root)
                   (dangling root "plain" "pager.wal" "644" 420) (dangling root "index" "pager.wal" "644" 420) (dangling root "index" "pager.wal" "600" 384) (dangling root "plain" "pager.wal" "" 420) (dangling root "plain" "pager.db" "" 420) (dangling root "index" "pager.wal" "" 420)
                   (shut-out root "index" "" "step" "0777") (shut-out root "index" "" "step" "0400") (shut-out root "index" "heap.dat" "touch" "0777") (shut-out root "index" "pager.wal" "touch" "0777") (shut-out root "plain" "pager.wal" "touch" "0400") (shut-out root "plain" "" "make" "0777") (shut-out root "index" "" "make" "0777")
+                  (owner root "plain" "") (owner root "index" "") (owner root "index" "pager.wal") (owner root "index" "heap.dat") (taken root "pager.db" "1+2") (taken root "pager.wal" "1+2") (taken root "heap.dat" "1+2") (taken root "pager.db" "1+3") (taken root "pager.wal" "1+3") (elsewhere root)
+                  (empties root "plain" "pager.db") (empties root "plain" "pager.wal") (empties root "plain" "pager.db pager.wal") (empties root "index" "pager.db") (empties root "index" "heap.dat") (empties root "index" "pager.db pager.wal heap.dat")
                   (narrowed root "vacuum" "pager.db") (narrowed root "index" "schema.aps") (narrowed root "heap" "heap.dat") (planted root "true") (planted root ": > \"$2\"")
-                  (vacuumed root "vacuum" "true" 0 420) (vacuumed root "vacuum" "chmod 0400 pager.db" 0 384) (vacuumed root "vacuum" "chmod 0444 pager.db schema.aps" 0 420) (vacuumed root "vacuum" "chmod 0400 pager.wal" 50 420) (vacuumed root "plain" "chmod 0400 pager.db" 0 384) (vacuumed root "plain" "chmod 0000 pager.wal pager.db" 50 384) (first root "plain" "022" 420) (first root "plain" "027" 416) (first root "plain" "002" 420) (first root "index" "022" 420) (first root "index" "027" 416) (first root "vacuum" "077" 384) (first root "index" "002" 420))))
+                  (vacuumed root "vacuum" "true" 0 420) (vacuumed root "plain" "mv pager.db other && cp other pager.db" 50 420) (vacuumed root "vacuum" "chmod 0400 pager.db" 0 384) (vacuumed root "vacuum" "chmod 0444 pager.db schema.aps" 0 420) (vacuumed root "vacuum" "chmod 0400 pager.wal" 50 420) (vacuumed root "plain" "chmod 0400 pager.db" 0 384) (vacuumed root "plain" "chmod 0000 pager.wal pager.db" 50 384) (first root "plain" "022" 420) (first root "plain" "027" 416) (first root "plain" "002" 420) (first root "index" "022" 420) (first root "index" "027" 416) (first root "vacuum" "077" 384) (first root "index" "002" 420))))
 (def- all-true ((bs (list bool))) -> bool (or (null bs) (and (car bs) (all-true (cdr bs)))))
 (def- part ((root str) (what str)) -> bool (!io !fs !fs-ro !exec)
   (all-true (list (kept root what "0755" "0600" "022" "" 384) (kept root what "0755" "0644" "077" "" 420) (kept root what "02755" "0640" "077" "" 416) (kept root what "0755" "0600" "022" "none" 384) (kept root what "0755" "0644" "022" "none" 420)
@@ -137,4 +183,4 @@
   (let ((a (cdr (sys-argv))))
     (cond ((and (fx= (len a) 4) (equal (nth 1 a) "late")) (late (nth 0 a) (nth 2 a) (nth 3 a))) ((fx= (len a) 3) (child (nth 0 a) (nth 1 a) (nth 2 a)))
           ((not (fx= 0 (car (sys-exec (list "strace" "-qq" "-o" "/dev/null" "/bin/true") "")))) (print "[FAIL] pager_rights_test needs strace, and strace is missing or may not trace a child here. Install it (apt-get install strace).") 1)
-          (t (if (sh/with-temp-dir-in (if (or (sh/getenv "TMPDIR") (null (sys-stat "/dev/shm"))) "" "/dev/shm") "alien_pager_rights" (lambda ((root str)) -> bool (all-true (list (part root "vacuum") (part root "plain") (part root "index") (part root "heap") (more-part root))))) 0 1)))))
+          (t (if (sh/with-temp-dir-in (if (or (sh/getenv "TMPDIR") (null (sys-stat "/dev/shm"))) "" "/dev/shm") "alien_pager_rights" (lambda ((root str)) -> bool (all-true (list (part root "vacuum") (part root "plain") (part root "index") (part root "heap") (more-part root) (umask-part root))))) 0 1)))))

@@ -1526,20 +1526,29 @@
   (def pager-open-held ((dir str) (cap i64) (sync i64) (rows i64) (dbfd i64)) -> !i64-vec (!fs !fs-ro !try)
     (let ((c (if (fx< cap 8) 8 cap))) (open-in dir (if (fx> rows 0) (new-wb c rows) (st-new c)) sync "" (own-mode dir) dbfd)))
   ;; The rights for a file of dir that an open has to make: the tightest of those that the files names have (see wal/wal-mode-like),
-  ;; so that a lost file never opens a private store. A link to nothing counts as lost. -1 when none of them is there: a new store,
-  ;; where the umask decides.
+  ;; so that a lost file never opens a private store. A link to nothing counts as lost; any other link is unknown, so 0600. -1 when
+  ;; none of them is there: a new store, where the umask decides.
   (def pager-mode ((dir str) (names (list str)) (acc i64)) -> i64 (!fs-ro)
     (if (null names) acc
       (let* ((p (cat dir "/" (car names))) (s (fd-fstatat -100 p 0)))
         (pager-mode dir (cdr names) (if (and (not (vecp s)) (fx= s -2)) acc (fxand (wal/wal-mode-like dir p) (if (fx< acc 0) 511 acc)))))))
   (def- own-mode ((dir str)) -> i64 (!fs-ro) (pager-mode dir (list "pager.db" "pager.wal") -1))
-  ;; Open the file at path, or make it with the rights m: the fd or -errno. A umask can take a new file from its owner too, and then no
-  ;; row may go into it: it is removed again, or the store would never open.
-  (def- open-or-make ((path str) (m i64)) -> i64 (!fs)
+  ;; Open the file at path, or make it with the rights m0 (see pager-mode; -1: the umask decides): the fd or -errno. Its owner always
+  ;; gets read and write, or the store would never open again. It is made exclusively. When the name is taken then, it is a link to
+  ;; nothing, or somebody was faster: that file is opened, or made where the link leads. The folder there can have another group than
+  ;; dir, so the group gets no more than everybody has. NOTHING IS REMOVED when this fails: an empty file is what a stopped open
+  ;; leaves too, the next one takes it as new, and a name alone doesn't say who made the file.
+  (def- open-or-make ((path str) (m0 i64)) -> i64 (!fs)
     (let ((fd (fd-open path 2 0)))
       (if (not (fx= fd -2)) fd
-        (let* ((new (fd-open path 6 m)) (e (if (fx< new 0) new (wal/wal-try-open path))))
-          (if (fx>= e 0) new (let* ((_c (if (fx>= new 0) (fd-close new) 0)) (_u (if (fx>= new 0) (fd-unlinkat -100 path 0) 0))) e))))))
+        (let ((new (fd-open path 14 (if (fx< m0 0) 420 m0))))
+          (cond ((fx>= new 0) (owned path new)) ((not (fx= new -17)) new)
+                (t (let ((there (fd-open path 6 (if (fx< m0 0) 420 (fxand m0 (fxor 455 (fxshl (fxand m0 7) 3))))))) (if (fx< there 0) there (owned path there)))))))))
+  ;; fd, just opened by the name path, when it opens by that name again, with read and write for its owner. Else -errno, and fd is closed.
+  ;; A link is followed here: pager.db and pager.wal may be links to another disk.
+  (def- owned ((path str) (fd i64)) -> i64 (!fs)
+    (let* ((o (wal/wal-owner-rw fd)) (f (if (fx< o 0) o (fd-open path 2 0))))
+      (if (fx>= f 0) (let ((_ (fd-close f))) fd) (let ((_ (fd-close fd))) f))))
   ;; 1 when two files with these device and file numbers are the same one, 0 when not, 2 when a number can't say: a Windows file
   ;; system without file numbers gives 0, or all ones, for every file.
   (def pager-id-match ((dev-a int) (ino-a int) (dev-b int) (ino-b int)) -> i64
@@ -1556,18 +1565,18 @@
   ;; held the name has to mean this file still; else the one of the name is opened and locked, n times at most, and then it counts
   ;; as locked (-11). Where it can't be told (2), the file is taken as it is: no vacuum renames there. Where there is no flock (-38)
   ;; nothing keeps a second opener away, and this looks at the name only.
-  (def- lock-named ((path str) (fd i64) (m i64) (n i64)) -> (pair i64 i64) (!fs !fs-ro)
+  (def- lock-named ((path str) (fd i64) (m0 i64) (n i64)) -> (pair i64 i64) (!fs !fs-ro)
     (let ((lk (if (fx>= fd 0) (fd-flock fd 6) -1)))
       (if (or (fx< fd 0) (and (fx< lk 0) (not (fx= lk -38)))) (cons fd lk)
         (let ((same (pager-named fd path)))
           (cond ((or (fx= same 1) (fx= same 2)) (cons fd lk)) ((fx< same 0) (cons fd -5)) ((fx= n 0) (cons fd -11))
-                (t (let ((_c (fd-close fd))) (lock-named path (open-or-make path m) m (fx- n 1)))))))))
+                (t (let ((_c (fd-close fd))) (lock-named path (open-or-make path m0) m0 (fx- n 1)))))))))
   ;; Open the files of dir for the fresh state s0, making a missing one with the rights m0 (see pager-mode), then format or recover. held: -1, or the locked fd of pager.db to take over.
   ;; pager.wal belongs to whoever has the lock, so it is opened, or made, only then: of the folder that the locked file is in.
   (def- open-in ((dir str) (s0 !i64-vec) (sync i64) (dep str) (m0 i64) (held i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((_d (wb/ensure-dir dir)) (m (if (fx< m0 0) 420 m0)) (path (cat dir "/pager.db"))
-           (got (if (fx>= held 0) (cons held 0) (lock-named path (open-or-make path m) m 8))) (dbfd (car got)) (lk (cdr got))
-           (lk-ok (or (fx>= lk 0) (fx= lk -38))) (wfd (if (and (fx>= dbfd 0) lk-ok) (open-or-make (cat dir "/pager.wal") m) -1))
+    (let* ((_d (wb/ensure-dir dir)) (path (cat dir "/pager.db"))
+           (got (if (fx>= held 0) (cons held 0) (lock-named path (open-or-make path m0) m0 8))) (dbfd (car got)) (lk (cdr got))
+           (lk-ok (or (fx>= lk 0) (fx= lk -38))) (wfd (if (and (fx>= dbfd 0) lk-ok) (open-or-make (cat dir "/pager.wal") m0) -1))
            (ring (if (fx>= wfd 0) (uring-open 64) -1)) (dl (if (fx<= (len dir) 3584) (len dir) 0))
            ((s1 !i64-vec) (wr* (wb/dir-store s0 (sub dir 0 dl) 0 (rx dpath)) (hx dirlen) dl (hx dbfd) dbfd (hx walfd) wfd
                                (hx ring) (if (fx> ring 0) ring -1) (hx sync) (if (fx= sync 0) 0 1))))

@@ -414,8 +414,11 @@
            (e1 (if (fx= e0 0) (rd (write-tree fd np vfd sh lsn next-gen stop) 3) e0))
            (e2 (cond ((not (fx= e1 0)) e1) ((fx= stop -1) (PV-ERR-INJECT)) ((fx= (fd-fdatasync vfd) 0) 0) (t (PV-ERR-WRITE))))
            (_c (if (and (fx>= vfd 0) (not (fx= e2 0))) (fd-close vfd) 0))
-           (_r (if (fx= e2 0) t (unlink-quiet vac))))
+           (_r (if (or (fx= e2 0) (fx< vfd 0)) t (unlink-quiet vac))))
       (cons e2 (if (fx= e2 0) vfd -1))))
+
+  ;; True when path opens for reading and writing. A link is followed: pager.wal may be one to another disk.
+  (def- opens-p ((path str)) -> bool (!fs) (let ((fd (fd-open path 2 0))) (if (fx< fd 0) nil (fx= (fd-close fd) 0))))
 
   ;; Swap pager.db.vac in for pager.db of the checkpointed, unmapped state st (dir d) once the WAL is empty and both files are
   ;; known to open: behind the rename there is no way back to the old handle. (That
@@ -426,7 +429,7 @@
   (def- swap ((st !i64-vec) (d str) (old-bytes i64) (stop i64) (vfd i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((vac (cat d "/pager.db.vac"))
            (wal (sys-stat (cat d "/pager.wal")))
-           (ok (and (not (null wal)) (= (car wal) 0) (not (fx= stop -2)) (fx= (wal/wal-try-open vac) 0) (fx= (wal/wal-try-open (cat d "/pager.wal")) 0)))
+           (ok (and (not (null wal)) (= (car wal) 0) (not (fx= stop -2)) (fx= (wal/wal-try-open vac) 0) (opens-p (cat d "/pager.wal"))))
            (rr (if ok (xa-try (lambda () (sys-rename vac (cat d "/pager.db")))) nil))
            (rn (and ok (not (null rr)) (eq (at rr 0) 'ok) (not (null (at rr 1))))))
       (if (not rn)
@@ -444,6 +447,10 @@
             (t (let ((nb (fd-size (rd s1 (pg/pager-ix-dbfd)))))
                  (wr (wr s1 (pg/pager-ix-found) 1) (pg/pager-ix-val) (if (fx>= nb 0) (fx- old-bytes nb) 0)))))))))
 
+  ;; True when path is the file that fd has open: the vacuum renames over that name.
+  (def- same-file-p ((fd i64) (path str)) -> bool (!fs-ro)
+    (let ((a (fd-fstat fd)) (b (fd-fstatat -100 path 0))) (and (vecp a) (vecp b) (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1)))))
+
   ;; pager-vacuum with a failure injected for tests: stop = k > 0 fails once output leaf k is reached (after some
   ;; leaves were written), -1 before the fdatasync of pager.db.vac, -2 before the rename; 0 injects nothing.
   (def pager-vacuum-at ((st0 !i64-vec) (stop i64)) -> !i64-vec (!fs !fs-ro !try)
@@ -456,7 +463,7 @@
                (np (fxshr bytes 12))
                (sh (if (fx< bytes 0) nil (shape fd np (rd st (pg/pager-ix-root)) (rd st (pg/pager-ix-height)))))
                (d (wb/state-dir st))
-               (same (and (fx> (len d) 0) (fx= (fsize (cat d "/pager.db")) bytes)))
+               (same (and (fx> (len d) 0) (same-file-p fd (cat d "/pager.db"))))
                (b (cond ((null sh) (cons (PV-ERR-READ) -1)) ((not same) (cons (PV-ERR-SWAP) -1)) (t (build-vac st d (cat d "/pager.db.vac") sh fd np stop))))
                ((s1 !i64-vec) (if (fx= (car b) 0) (swap st d bytes stop (cdr b)) (fail st (car b)))))
           (if mapped (mm/pager-mmap-attach s1) s1)))))
