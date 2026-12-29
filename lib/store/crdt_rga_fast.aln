@@ -324,11 +324,15 @@
     (and (fx>= cp 0) (fx<= cp 1114111) (not (and (fx>= cp 55296) (fx<= cp 57343)))))
 
   ;; Single-pass RFC 3629 UTF-8 validation and code point count over s[i..n); returns -1 on invalid UTF-8.
+  ;; Hot head: dispatch on the leading byte first (non-ASCII never pays for the SWAR test); strict arm knows b0 >= 128.
   (def- utf8-short-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc
-      (let ((b0 (byte s i)))
+    (cond
+      ((fx>= i n) acc)
+      ((fx< (byte s i) 128)
+       (cond ((and (fx< (fx+ i 3) n) (fx= (fxand (bytes-u32-at s i) 2155905152) 0)) (utf8-short-loop s (fx+ i 4) n (fx+ acc 4)))
+             (t (utf8-short-loop s (fx+ i 1) n (fx+ acc 1)))))
+      (t (let ((b0 (byte s i)))
         (cond
-          ((fx< b0 128) (utf8-short-loop s (fx+ i 1) n (fx+ acc 1)))
           ((fx< b0 194) -1)
           ((fx< b0 224)
            (if (and (fx< (fx+ i 1) n) (fx= (fxand (byte s (fx+ i 1)) 192) 128))
@@ -349,7 +353,7 @@
                               ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
                               (t (and (fx>= b1 128) (fx<= b1 191)))))
                  (utf8-short-loop s (fx+ i 4) n (fx+ acc 1)) -1))))
-          (t -1)))))
+          (t -1))))))
 
   ;; Count lead bytes four at a time. A continuation has bit 7 set and bit 6 clear.
   (def cp-count ((s str) (i i64) (acc i64)) -> i64
@@ -599,9 +603,10 @@
   ;; Shared non-inlined 3x-SIMD16 Cache-Line-0 tag8 bitmask across slots [0..n) (<= 48) of 8B or 32B block b.
   (def- tag-eq48-mask ((b u8-vec) (tg i64) (n i64)) -> i64
     (if (fx< n 0) (tag-eq48-mask b tg 0)
-      (fxand (fxor (u8-vec-eq16-mask b 8 tg)
-               (fxor (fxshl (u8-vec-eq16-mask b 24 tg) 16) (fxshl (u8-vec-eq16-mask b 40 tg) 32)))
-             (fx- (fxshl 1 n) 1))))
+      (let* ((m0 (u8-vec-eq16-mask b 8 tg))
+             (m1 (if (fx<= n 16) 0 (fxshl (u8-vec-eq16-mask b 24 tg) 16)))
+             (m2 (if (fx<= n 32) 0 (fxshl (u8-vec-eq16-mask b 40 tg) 32))))
+        (fxand (fxor m0 (fxor m1 m2)) (fx- (fxshl 1 n) 1)))))
   ;; Checks candidate slot bitmask mk in compact block b for exact id24 match, returning slot index or -1.
   (def- scan-tag-mask ((b u8-vec) (id24 i64) (mk i64)) -> i64
     (if (fx= mk 0) -1
@@ -644,10 +649,12 @@
       (let ((el (fxand (u8-vec-u32-at b (fx+ p 3)) 524287)))
         (if (or (fx> el l) (and (fx= el l) (fx> (fxand (fxshr (u8-vec-u32-at b p) 20) 15) r)))
           (skip-in-c b (fx+ p 8) endp l r) p))))
-  ;; Cold non-inlined wide 16B/32B scan over b[j..n) while key > target key (keeps 8B skip-in-blk tiny & zero-spill!).
-  (def- skip-in-w ((b u8-vec) (j i64) (n i64) (key i64)) -> i64
-    (cond ((fx< j 0) (skip-in-w b 0 n key))
-          ((and (fx< j n) (fx> (blk-key-raw b t j) key)) (skip-in-w b (fx+ j 1) n key))
+  (def- skip-in-w ((b u8-vec) (j i64) (n i64) (key i64) (m16 bool)) -> i64
+    (cond ((fx< j 0) (skip-in-w b 0 n key m16))
+          ((and (fx< j n)
+                (fx> (if m16 (let ((p (fx+ 8 (fxshl j 4)))) (pkey (u8-vec-u32-at b (fx+ p 8)) (fxshr (u8-vec-u32-at b p) 24)))
+                       (u64-at b (fx+ 64 (fxshl j 5)))) key))
+           (skip-in-w b (fx+ j 1) n key m16))
           (t j)))
   ;; Fallback scan when a large-replica/large-stamp insert skips over a compact 8B block.
   (def- skip-in-blk-mixed ((b u8-vec) (j i64) (n i64) (key i64)) -> i64
@@ -663,7 +670,7 @@
         ((and (not wide) (fx< r 16) (fx< l 524288))
          (let* ((p0 (fx+ 56 (fxshl off 3))) (el (fxand (u8-vec-u32-at b (fx+ p0 3)) 524287)))
            (if (fx< el l) off (fxshr (fx- (skip-in-c b p0 (fx+ 56 (fxshl n 3)) l r) 56) 3))))
-        (wide (skip-in-w b off n key))
+        (wide (skip-in-w b off n key (fx= (u8-vec-len b) (fx+ 8 (fxshl n 4)))))
         (t (skip-in-blk-mixed b off n key)))))
 
   ;; RGA placement scan on pure-serial chunks + flat bufs for batch-loop-2rep.
@@ -834,9 +841,9 @@
     (let* ((n (u8-vec-u32-at b 4)) (nn (fx+ n k)) (buf (build-splice-raw-buf b n nn off r s l k 0 txt pk 0)))
       (cut-flat-2way buf 0 dm off k nn ser0 nbp)))
 
-  ;; Direct zero-temp-buf, zero-cons 2-way compact 8B+tag8 split from unified pk; returns (values p0 m0 p1 m1).
-  (def- cut-compact-2way-pk ((b u8-vec) (dm i64) (off i64) (r i64) (s i64) (l i64) (k i64)
-                            (pk i64) (ser0 i64) (nbp i64)) -> (values u8-vec i64 u8-vec i64)
+  ;; One merged body for both 2-way compact splits (pk >= 0 means pk, else txt); entries only thread inputs through.
+  (def- cut-compact-2way-uni ((b u8-vec) (dm i64) (off i64) (r i64) (s i64) (l i64) (k i64)
+                             (txt str) (pk i64) (ser0 i64) (nbp i64)) -> (values u8-vec i64 u8-vec i64)
     (let* ((n (u8-vec-u32-at b 4)) (nn (fx+ n k)) (sz (fxshr (fx+ nn 1) 1)) (m1 (fx- nn sz)) (e2 (fx+ off k)) (id0 (id-c24 r s)))
       (cond
         ((fx<= e2 sz)
@@ -845,7 +852,8 @@
                   (splitj (fx- sz k)) (splitb (fx+ 56 (fxshl splitj 3))) (m1b (fxshl m1 3))
                   ((a0 !u8-vec) (set-hdr (u8-vec-make (fx+ 56 (fxshl sz 3)) 0) ser0 nil sz))
                   ((a1 !u8-vec) (if (fx> off 0) (u8-vec-copy (u8-vec-copy a0 8 b 8 off) 56 b 56 offb) a0))
-                  ((a2 !u8-vec) (fill-elems-pk-c8 (fill-tags-run a1 (fx+ 8 off) (fx+ 8 e2) id0) id0 l pk 0 (fx+ 56 offb) (fx+ 56 e2b)))
+                  ((a2 !u8-vec) (if (fx>= pk 0) (fill-elems-pk-c8 (fill-tags-run a1 (fx+ 8 off) (fx+ 8 e2) id0) id0 l pk 0 (fx+ 56 offb) (fx+ 56 e2b))
+                              (fill-elems-str-c8 (fill-tags-run a1 (fx+ 8 off) (fx+ 8 e2) id0) id0 l txt 0 (fx= k (string-length txt)) (fx+ 56 offb) (fx+ 56 e2b))))
                   (p0 (if (fx> r0 0) (u8-vec-copy (u8-vec-copy a2 (fx+ 8 e2) b (fx+ 8 off) r0) (fx+ 56 e2b) b (fx+ 56 offb) r0b) a2))
                   (p1 (set-hdr (u8-vec-copy (u8-vec-copy (u8-vec-make (fx+ 56 m1b) 0) 8 b (fx+ 8 splitj) m1) 56 b splitb m1b) nbp nil m1)))
              (values p0 meta0 p1 meta1))))
@@ -856,37 +864,19 @@
                   (p0 (set-hdr (u8-vec-copy (u8-vec-copy (u8-vec-make (fx+ 56 szb) 0) 8 b 8 sz) 56 b 56 szb) ser0 nil sz))
                   ((c0 !u8-vec) (set-hdr (u8-vec-make (fx+ 56 (fxshl m1 3)) 0) nbp nil m1))
                   ((c1 !u8-vec) (if (fx> off1 0) (u8-vec-copy (u8-vec-copy c0 8 b (fx+ 8 sz) off1) 56 b (fx+ 56 szb) off1b) c0))
-                  ((c2 !u8-vec) (fill-elems-pk-c8 (fill-tags-run c1 (fx+ 8 off1) (fx+ 8 e21) id0) id0 l pk 0 (fx+ 56 off1b) (fx+ 56 e21b)))
+                  ((c2 !u8-vec) (if (fx>= pk 0) (fill-elems-pk-c8 (fill-tags-run c1 (fx+ 8 off1) (fx+ 8 e21) id0) id0 l pk 0 (fx+ 56 off1b) (fx+ 56 e21b))
+                              (fill-elems-str-c8 (fill-tags-run c1 (fx+ 8 off1) (fx+ 8 e21) id0) id0 l txt 0 (fx= k (string-length txt)) (fx+ 56 off1b) (fx+ 56 e21b))))
                   (p1 (if (fx> tail 0) (u8-vec-copy (u8-vec-copy c2 (fx+ 8 e21) b (fx+ 8 off) tail) (fx+ 56 e21b) b (fx+ 56 (fxshl off 3)) tailb) c2)))
              (values p0 meta0 p1 meta1))))
-        (t (cut-compact-straddle b dm off r s l k "" pk ser0 nbp)))))
+        (t (cut-compact-straddle b dm off r s l k txt pk ser0 nbp)))))
+  ;; Direct zero-temp-buf, zero-cons 2-way compact 8B+tag8 split from unified pk; returns (values p0 m0 p1 m1).
+  (def- cut-compact-2way-pk ((b u8-vec) (dm i64) (off i64) (r i64) (s i64) (l i64) (k i64)
+                            (pk i64) (ser0 i64) (nbp i64)) -> (values u8-vec i64 u8-vec i64)
+    (cut-compact-2way-uni b dm off r s l k "" pk ser0 nbp))
   ;; Direct zero-temp-buf, zero-cons 2-way compact 8B+tag8 split from UTF-8 string txt; returns (values p0 m0 p1 m1).
   (def cut-compact-2way-str ((b u8-vec) (dm i64) (off i64) (r i64) (s i64) (l i64) (k i64)
                              (txt str) (ser0 i64) (nbp i64)) -> (values u8-vec i64 u8-vec i64)
-    (let* ((n (u8-vec-u32-at b 4)) (nn (fx+ n k)) (sz (fxshr (fx+ nn 1) 1)) (m1 (fx- nn sz))
-           (e2 (fx+ off k)) (asc (fx= k (string-length txt))) (id0 (id-c24 r s)))
-      (cond
-        ((fx<= e2 sz)
-         (bind ((meta0 i64) (meta1 i64)) (split-dead-2way dm off k sz m1)
-           (let* ((offb (fxshl off 3)) (e2b (fxshl e2 3)) (r0 (fx- sz e2)) (r0b (fxshl r0 3))
-                  (splitj (fx- sz k)) (splitb (fx+ 56 (fxshl splitj 3))) (m1b (fxshl m1 3))
-                  ((a0 !u8-vec) (set-hdr (u8-vec-make (fx+ 56 (fxshl sz 3)) 0) ser0 nil sz))
-                  ((a1 !u8-vec) (if (fx> off 0) (u8-vec-copy (u8-vec-copy a0 8 b 8 off) 56 b 56 offb) a0))
-                  ((a2 !u8-vec) (fill-elems-str-c8 (fill-tags-run a1 (fx+ 8 off) (fx+ 8 e2) id0) id0 l txt 0 asc (fx+ 56 offb) (fx+ 56 e2b)))
-                  (p0 (if (fx> r0 0) (u8-vec-copy (u8-vec-copy a2 (fx+ 8 e2) b (fx+ 8 off) r0) (fx+ 56 e2b) b (fx+ 56 offb) r0b) a2))
-                  (p1 (set-hdr (u8-vec-copy (u8-vec-copy (u8-vec-make (fx+ 56 m1b) 0) 8 b (fx+ 8 splitj) m1) 56 b splitb m1b) nbp nil m1)))
-             (values p0 meta0 p1 meta1))))
-        ((fx>= off sz)
-         (bind ((meta0 i64) (meta1 i64)) (split-dead-2way dm off k sz m1)
-           (let* ((szb (fxshl sz 3)) (off1 (fx- off sz)) (off1b (fxshl off1 3)) (e21 (fx+ off1 k))
-                  (e21b (fxshl e21 3)) (tail (fx- n off)) (tailb (fxshl tail 3))
-                  (p0 (set-hdr (u8-vec-copy (u8-vec-copy (u8-vec-make (fx+ 56 szb) 0) 8 b 8 sz) 56 b 56 szb) ser0 nil sz))
-                  ((c0 !u8-vec) (set-hdr (u8-vec-make (fx+ 56 (fxshl m1 3)) 0) nbp nil m1))
-                  ((c1 !u8-vec) (if (fx> off1 0) (u8-vec-copy (u8-vec-copy c0 8 b (fx+ 8 sz) off1) 56 b (fx+ 56 szb) off1b) c0))
-                  ((c2 !u8-vec) (fill-elems-str-c8 (fill-tags-run c1 (fx+ 8 off1) (fx+ 8 e21) id0) id0 l txt 0 asc (fx+ 56 off1b) (fx+ 56 e21b)))
-                  (p1 (if (fx> tail 0) (u8-vec-copy (u8-vec-copy c2 (fx+ 8 e21) b (fx+ 8 off) tail) (fx+ 56 e21b) b (fx+ 56 (fxshl off 3)) tailb) c2)))
-             (values p0 meta0 p1 meta1))))
-        (t (cut-compact-straddle b dm off r s l k txt -1 ser0 nbp)))))
+    (cut-compact-2way-uni b dm off r s l k txt -1 ser0 nbp))
   ;; Fast O(1) bitwise 2-way split for any nn <= 96 into (values p0 m0 p1 m1) (56B hdr+tag8 for 8B/32B, 8B hdr for 16B).
   (def cut-flat-2way ((buf u8-vec) (mode i64) (dm i64) (off i64) (k i64) (nn i64) (ser0 i64) (nxt i64)) -> (values u8-vec i64 u8-vec i64)
     (let* ((sz (fxshr (fx+ nn 1) 1)) (m1 (fx- nn sz)) (sh (fx+ 3 mode)) (wide (not (fx= mode 0)))
@@ -1221,12 +1211,22 @@
           (push-cp (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! sb dead) id) key) orig) cp)))))
 
   ;; Serializes elements [j..n) of one wide 16B/32B block into sb for rga-digest.
-  (def- digest-els-w ((b u8-vec) (dm i64) (j i64) (n i64) (omap (map i64 i64)) (sb !strbuf)) -> !strbuf
-    (if (fx>= j n) sb
-      (let ((dead (if (not (fx= (fxand dm (fxshl 1 j)) 0)) 1 0)))
-        (digest-els-w b dm (fx+ j 1) n omap
-          (push-cp (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! sb dead)
-            (blk-id-raw b t j)) (blk-key-raw b t j)) (blk-orig-om b t j omap)) (blk-cp-raw b t j))))))
+  (def- digest-els-w ((b u8-vec) (dm i64) (m16 bool) (j i64) (n i64) (omap (map i64 i64)) (sb !strbuf)) -> !strbuf
+    (if (fx>= j n)
+      sb
+      (let* ((dead (if (not (fx= (fxand dm (fxshl 1 j)) 0)) 1 0))
+             (mp (fx+ 8 (fxshl j 4))) (o5 (fxshl j 5))
+             (id (if m16 (u28-id (u8-vec-u32-at b mp)) (u64-at b (fx+ 56 o5))))
+             (key (if m16 (pkey (u8-vec-u32-at b (fx+ mp 8)) (fxshr (u8-vec-u32-at b mp) 24))
+                    (u64-at b (fx+ 64 o5))))
+             (orig (cond
+                      (m16 (let ((o28 (u8-vec-u32-at b (fx+ mp 4))))
+                             (if (fx>= o28 2147483648) (c8-orig-om id omap) (u28-id o28))))
+                      ((fx= (u8-vec-u32-at b (fx+ 84 o5)) 0) (u64-at b (fx+ 72 o5)))
+                      (t (c8-orig-om id omap))))
+             (cp (if m16 (u8-vec-u32-at b (fx+ mp 12)) (u8-vec-u32-at b (fx+ 80 o5)))))
+        (digest-els-w b dm m16 (fx+ j 1) n omap
+          (push-cp (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! sb dead) id) key) orig) cp)))))
 
   ;; Serializes serials bs[bi..] directly into sb for rga-digest using flat bufs, bmeta, and omap.
   (def- digest-blks ((bs i32-vec) (bufs (vec u8-vec)) (bmeta i64-vec) (omap (map i64 i64)) (bi i64) (sb !strbuf)) -> !strbuf
@@ -1234,7 +1234,7 @@
       (let* ((ser (i32-vec-ref bs bi)) (b (vec-ref bufs ser)) (dm (fxand (i64-vec-ref bmeta ser) 18014398509481983))
              (n (u8-vec-u32-at b 4)) (wide (not (fx= (fxand (u8-vec-u32-at b 0) 1) 0))))
         (digest-blks bs bufs bmeta omap (fx+ bi 1)
-          (if wide (digest-els-w b dm 0 n omap sb) (digest-els-c b dm 0 n omap sb))))))
+          (if wide (digest-els-w b dm (blk-m16? b) 0 n omap sb) (digest-els-c b dm 0 n omap sb))))))
 
   ;; Serializes serial chunks cs[ci..] directly into sb for rga-digest.
   (def digest-chunks-buf ((cs (vec i32-vec)) (bufs (vec u8-vec)) (bmeta i64-vec) (omap (map i64 i64))
@@ -1513,7 +1513,7 @@
   ;; Output of O(N) geometric u16 wb compaction (wt0..wt3 reset to empty, wovl cleared for nbpos < 65534, sbase = nbpos).
   (struct CompactOut (binfo i64-vec) (wb0 u8-vec) (wb1 u8-vec) (wb2 u8-vec) (wb3 u8-vec) (whi (map i64 i32-vec)) (wovl (map i64 i64)))
 
-  ;; Read-only parameters for self-tail-recursive compact-wb-loop (holds rm01/rm23 so loop fits in 7 params!).
+  ;; Read-only parameters for self-tail-recursive compact-wb-loop (holds rm01/rm23 so the loop needs no extra state).
   (struct CompactCtx (bufs (vec u8-vec)) (binfo i64-vec) (nbpos i64) (rm01 i64) (rm23 i64))
 
   ;; Copies 128B u16 wt pages[pi..] directly into flat affine u8-vec dst via ONE AVX2 u8-vec-copy per page!
@@ -1540,38 +1540,39 @@
       (map-put whi pk (i32-vec-set pg1 (page-slot id) wv))))
 
   ;; Single self-tail-recursive O(1)-stack u16 compaction loop handling 8B+tag8, 16B, and 32B blocks (incl. ser >= 65534!).
-  (def- compact-wb-loop ((cc CompactCtx) (rm01 i64) (rm23 i64) (ser i64) (p i64) (endp i64) (wv i64) (b u8-vec) (wide bool)
+  (def- compact-wb-loop ((cc CompactCtx) (rm01 i64) (rm23 i64) (ser i64) (p i64) (endp i64) (wv i64) (b u8-vec) (wide bool) (m16 bool)
                          (wb0 !u8-vec) (wb1 !u8-vec) (wb2 !u8-vec) (wb3 !u8-vec) (whi (map i64 i32-vec)) (wovl (map i64 i64))) -> CompactOut
     (cond
       ((fx>= p endp)
        (let ((nser (fx+ ser 1)))
          (if (fx>= nser (compactctx-nbpos cc))
            (make-compactout (compactctx-binfo cc) wb0 wb1 wb2 wb3 whi wovl)
-           (let* ((nb (vec-ref (compactctx-bufs cc) nser)) (nw (not (fx= (fxand (u8-vec-u32-at nb 0) 1) 0))))
-             (compact-wb-loop cc rm01 rm23 nser (if (and nw (blk-m16? nb)) 8 56) (u8-vec-len nb) (fxshl nser 7) nb nw wb0 wb1 wb2 wb3 whi wovl)))))
+           (let* ((nb (vec-ref (compactctx-bufs cc) nser)) (nw (not (fx= (fxand (u8-vec-u32-at nb 0) 1) 0)))
+                  (nm (and nw (blk-m16? nb))))
+             (compact-wb-loop cc rm01 rm23 nser (if nm 8 56) (u8-vec-len nb) (fxshl nser 7) nb nw nm wb0 wb1 wb2 wb3 whi wovl)))))
       (wide
-       (let* ((m16 (blk-m16? b)) (id (if m16 (u28-id (u8-vec-u32-at b p)) (u64-at b p)))
+       (let* ((id (if m16 (u28-id (u8-vec-u32-at b p)) (u64-at b p)))
               (r1 (fx+ (pid-r id) 1)) (s (pid-s id)) (bp (fxshl (fx- s 1) 1))
               (np (fx+ p (if m16 16 32))) (nwv (fx+ wv 1)) (lo (fx<= s 2097152))
               (v1 (if (fx< ser 65534) (fx+ ser 1) 65535))
               (wovl1 (if (or (fx< ser 65534) (not lo)) wovl (map-put wovl id wv))))
          (cond
-           ((and lo (fx= r1 (fxand rm01 33554431))) (compact-wb-loop cc rm01 rm23 ser np endp nwv b t (u8-vec-set-u16 wb0 bp v1) wb1 wb2 wb3 whi wovl1))
-           ((and lo (fx= r1 (fxshr rm01 25))) (compact-wb-loop cc rm01 rm23 ser np endp nwv b t wb0 (u8-vec-set-u16 wb1 bp v1) wb2 wb3 whi wovl1))
-           ((and lo (fx= r1 (fxand rm23 33554431))) (compact-wb-loop cc rm01 rm23 ser np endp nwv b t wb0 wb1 (u8-vec-set-u16 wb2 bp v1) wb3 whi wovl1))
-           ((and lo (fx= r1 (fxshr rm23 25))) (compact-wb-loop cc rm01 rm23 ser np endp nwv b t wb0 wb1 wb2 (u8-vec-set-u16 wb3 bp v1) whi wovl1))
-           (t (compact-wb-loop cc rm01 rm23 ser np endp nwv b t wb0 wb1 wb2 wb3 (whi-set-one whi id wv) wovl)))))
+           ((and lo (fx= r1 (fxand rm01 33554431))) (compact-wb-loop cc rm01 rm23 ser np endp nwv b t m16 (u8-vec-set-u16 wb0 bp v1) wb1 wb2 wb3 whi wovl1))
+           ((and lo (fx= r1 (fxshr rm01 25))) (compact-wb-loop cc rm01 rm23 ser np endp nwv b t m16 wb0 (u8-vec-set-u16 wb1 bp v1) wb2 wb3 whi wovl1))
+           ((and lo (fx= r1 (fxand rm23 33554431))) (compact-wb-loop cc rm01 rm23 ser np endp nwv b t m16 wb0 wb1 (u8-vec-set-u16 wb2 bp v1) wb3 whi wovl1))
+           ((and lo (fx= r1 (fxshr rm23 25))) (compact-wb-loop cc rm01 rm23 ser np endp nwv b t m16 wb0 wb1 wb2 (u8-vec-set-u16 wb3 bp v1) whi wovl1))
+           (t (compact-wb-loop cc rm01 rm23 ser np endp nwv b t m16 wb0 wb1 wb2 wb3 (whi-set-one whi id wv) wovl)))))
       (t
        (let* ((u (fxand (u8-vec-u32-at b p) 16777215)) (r1 (fx+ (fxshr u 20) 1)) (bp (fxshl (fx- (fxand u 1048575) 1) 1))
               (np (fx+ p 8)) (nwv (fx+ wv 1))
               (v1 (if (fx< ser 65534) (fx+ ser 1) 65535))
               (wovl1 (if (fx< ser 65534) wovl (map-put wovl (c24-id u) wv))))
          (cond
-           ((fx= r1 (fxand rm01 33554431)) (compact-wb-loop cc rm01 rm23 ser np endp nwv b nil (u8-vec-set-u16 wb0 bp v1) wb1 wb2 wb3 whi wovl1))
-           ((fx= r1 (fxshr rm01 25)) (compact-wb-loop cc rm01 rm23 ser np endp nwv b nil wb0 (u8-vec-set-u16 wb1 bp v1) wb2 wb3 whi wovl1))
-           ((fx= r1 (fxand rm23 33554431)) (compact-wb-loop cc rm01 rm23 ser np endp nwv b nil wb0 wb1 (u8-vec-set-u16 wb2 bp v1) wb3 whi wovl1))
-           ((fx= r1 (fxshr rm23 25)) (compact-wb-loop cc rm01 rm23 ser np endp nwv b nil wb0 wb1 wb2 (u8-vec-set-u16 wb3 bp v1) whi wovl1))
-           (t (compact-wb-loop cc rm01 rm23 ser np endp nwv b nil wb0 wb1 wb2 wb3 (whi-set-one whi (c24-id u) wv) wovl)))))))
+           ((fx= r1 (fxand rm01 33554431)) (compact-wb-loop cc rm01 rm23 ser np endp nwv b nil m16 (u8-vec-set-u16 wb0 bp v1) wb1 wb2 wb3 whi wovl1))
+           ((fx= r1 (fxshr rm01 25)) (compact-wb-loop cc rm01 rm23 ser np endp nwv b nil m16 wb0 (u8-vec-set-u16 wb1 bp v1) wb2 wb3 whi wovl1))
+           ((fx= r1 (fxand rm23 33554431)) (compact-wb-loop cc rm01 rm23 ser np endp nwv b nil m16 wb0 wb1 (u8-vec-set-u16 wb2 bp v1) wb3 whi wovl1))
+           ((fx= r1 (fxshr rm23 25)) (compact-wb-loop cc rm01 rm23 ser np endp nwv b nil m16 wb0 wb1 wb2 (u8-vec-set-u16 wb3 bp v1) whi wovl1))
+           (t (compact-wb-loop cc rm01 rm23 ser np endp nwv b nil m16 wb0 wb1 wb2 wb3 (whi-set-one whi (c24-id u) wv) wovl)))))))
 
   ;; Cold exit wrapper for compact-wb-1 (moves CompactOut allocation out of hot compaction loops).
   (def- compact-wb-done ((bi i64-vec) (wb0 u8-vec) (wb1 u8-vec) (wb2 u8-vec)) -> CompactOut (make-compactout bi wb0 wb1 wb2 (u8-vec-make 0 0) (map) (map)))
@@ -1615,7 +1616,7 @@
         (let ((rm (fxor (if (fx>= r0 0) r0 15) (fxor (fxshl (if (fx>= r1 0) r1 15) 4) (fxshl (if (fx>= r2 0) r2 15) 8)))))
           (compact-wb-3 n0 n1 n2 bufs rm (fx- sbase 1) nbpos (u8-vec-make 0 0) 0 0 bi1))
         (let ((s0 (if (fx> sbase 65534) 65534 sbase)) (cc (make-compactctx bufs bi1 nbpos rm01 rm23)))
-          (compact-wb-loop cc rm01 rm23 (fx- s0 1) 0 0 0 (u8-vec-make 0 0) nil
+          (compact-wb-loop cc rm01 rm23 (fx- s0 1) 0 0 0 (u8-vec-make 0 0) nil nil
             n0 n1 n2 (grow-wb-slot-pages wb3 wt3 vc3) whi (map))))))
 
   ;; Counts non-negative entries in flat i32-vec v[i..n).
