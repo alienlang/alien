@@ -1,11 +1,14 @@
-;;; tests/touch/aot/parity/assertions.aln -- Shared assertions of the native codegen parity suite: fail-closed
-;;; checks, substring and constant tables, line builders and file writers, with the macros that expand to them.
+;;; tests/touch/aot/parity/assertions.aln -- Shared assertions and bounded subprocess pool helpers of the native
+;;; codegen parity suite: fail-closed checks, substring and constant tables, line builders, file writers, and
+;;; manifest-ordered parallel runners.
 
 (module parity.assertions
   (import sh :as sh)
   (import str :as s)
   (export need run-ok join-lines str-find-idx str-contains? check-sub-pairs check-all-subs check-sub-pfx
-          check-const-pairs lines! check-subs! check-consts! write-files! need-cmd-fail)
+          check-const-pairs lines! check-subs! check-consts! write-files! need-cmd-fail
+          SubJob SubRes sub-job timed-job parity-pool-jobs parity-heavy-jobs chomp-lf
+          run-pool-map run-pool-ok require-job-ok require-job-fail)
 
   ;; Assert condition or abort with clear diagnostic.
   (def need ((ok bool) (msg str)) -> bool
@@ -199,4 +202,119 @@
 
   ;; Assert that running argv exits with a non-zero status code.
   (def need-cmd-fail ((argv (list str)) (msg str)) -> bool !exec
-    (need (not (= (at (sh/exec-cmd argv "") 0) 0)) msg)))
+    (need (not (= (at (sh/exec-cmd argv "") 0) 0)) msg))
+
+  ;; Environment override list for a pooled subprocess job.
+  (type EnvPairs (list (pair str (? str))))
+
+  ;; Pooled subprocess job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
+  (type SubJob (tuple str (list str) (? EnvPairs) (? str) (? i64)))
+
+  ;; Pooled subprocess execution result #(id rc stdout stderr elapsed-ms) from sh/run-parallel.
+  (type SubRes (tuple str i64 str str i64))
+
+  ;; Parse environment variable `name` as an integer pool width in 1..16, or 0 when unset or out of range.
+  (def- env-pool-int ((name str)) -> i64 (!fs-ro !exec)
+    (let* ((v (or (sh/getenv name) ""))
+           (d0 (if (fx>= (len v) 1) (fx- (byte v 0) 48) -1))
+           (d1 (if (fx= (len v) 2) (fx- (byte v 1) 48) -1)))
+      (cond
+        ((and (fx= (len v) 1) (fx>= d0 1) (fx<= d0 9)) d0)
+        ((and (fx= (len v) 2) (fx= d0 1) (fx>= d1 0) (fx<= d1 6)) (fx+ 10 d1))
+        (t 0))))
+
+  ;; Choose bounded worker count for C/Alien/oracle subprocess pools without oversubscribing CI or shared hosts.
+  (def parity-pool-jobs () -> i64 (!fs-ro !exec)
+    (let ((ovr (env-pool-int "TOUCH_CODEGEN_JOBS"))
+          (c (sh/nproc)))
+      (cond
+        ((fx> ovr 0) ovr)
+        ((fx<= c 1) 1)
+        ((fx> (env-pool-int "ALIEN_TOUCH_TEST_JOBS") 1)
+         (let ((q (/ c 4)))
+           (cond ((fx< q 2) 2) ((fx> q 8) 8) (t q))))
+        ((fx> c 8) 8)
+        (t c))))
+
+  ;; Cap concurrent JVM/Swift compiler jobs at 4 so parallel kotlinc/swiftc runs stay within CI memory limits.
+  (def parity-heavy-jobs () -> i64 (!fs-ro !exec)
+    (let ((j (parity-pool-jobs)))
+      (if (fx> j 4) 4 j)))
+
+  ;; Build an untimed subprocess job in the current working directory.
+  (def sub-job ((id str) (argv (list str))) -> SubJob
+    (vec id argv nil nil nil))
+
+  ;; Build a timed subprocess job with explicit timeout `secs` in the current working directory.
+  (def timed-job ((id str) (secs i64) (argv (list str))) -> SubJob
+    (vec id argv nil nil secs))
+
+  ;; Strip at most one trailing LF so replayed child output never doubles trailing newlines.
+  (def chomp-lf ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10))
+        (sub s 0 (fx- n 1))
+        s)))
+
+  ;; Check that sh/run-parallel returned one result per submitted job in exact submission order.
+  (def- same-job-ids ((jobs (list SubJob)) (rs (list SubRes))) -> bool
+    (cond
+      ((null jobs) (null rs))
+      ((null rs) nil)
+      (t (and (equal (at (car jobs) 0) (at (car rs) 0))
+              (same-job-ids (cdr jobs) (cdr rs))))))
+
+  ;; Index completed pool results by unique job id for deterministic manifest-order checks.
+  (def- index-pool-results ((rs (list SubRes)) (acc (map str SubRes))) -> (map str SubRes)
+    (if (null rs)
+      acc
+      (let ((id (at (car rs) 0)))
+        (if (has acc id)
+          (error (cat "test_native_codegen_parity: duplicate pooled job id: " id))
+          (index-pool-results (cdr rs) (put acc id (car rs)))))))
+
+  ;; Execute `jobs` across a bounded pool of width `width` and return results indexed by job id.
+  (def run-pool-map ((width i64) (jobs (list SubJob))) -> (map str SubRes) (!io !fs-ro !exec !actors !try)
+    (if (null jobs)
+      (map)
+      (let (((rs (list SubRes)) (sh/run-parallel width jobs)))
+        (if (same-job-ids jobs rs)
+          (index-pool-results rs (map))
+          (error (cat "test_native_codegen_parity: pool result count/order mismatch for "
+                      (str (len jobs)) " jobs"))))))
+
+  ;; Require that pooled job `id` exited 0 and return its stdout, or raise run-ok's exact diagnostic.
+  (def require-job-ok ((rm (map str SubRes)) (id str)) -> str
+    (if (not (has rm id))
+      (error (cat "test_native_codegen_parity: missing pooled result for " id))
+      (let ((r (get rm id)))
+        (if (= (at r 1) 0)
+          (at r 2)
+          (error (cat "test_native_codegen_parity: " id " failed (rc="
+                      (str (at r 1)) ")\n" (at r 2) "\n" (at r 3)))))))
+
+  ;; Require that pooled negative-test job `id` exited with a non-zero status code.
+  (def require-job-fail ((rm (map str SubRes)) (id str) (msg str)) -> bool
+    (if (not (has rm id))
+      (error (cat "test_native_codegen_parity: missing pooled result for " id))
+      (need (not (= (at (get rm id) 1) 0)) msg)))
+
+  ;; Check every result in `rs` in submission order, raising run-ok's exact diagnostic on the first failure.
+  (def- check-pool-list-ok ((rs (list SubRes))) -> bool
+    (if (null rs)
+      t
+      (let ((r (car rs)))
+        (if (= (at r 1) 0)
+          (check-pool-list-ok (cdr rs))
+          (error (cat "test_native_codegen_parity: " (at r 0) " failed (rc="
+                      (str (at r 1)) ")\n" (at r 2) "\n" (at r 3)))))))
+
+  ;; Run `jobs` in a bounded pool of `parity-pool-jobs` workers and require every job to exit 0 in list order.
+  (def run-pool-ok ((jobs (list SubJob))) -> bool (!io !fs-ro !exec !actors !try)
+    (if (null jobs)
+      t
+      (let (((rs (list SubRes)) (sh/run-parallel (parity-pool-jobs) jobs)))
+        (if (same-job-ids jobs rs)
+          (check-pool-list-ok rs)
+          (error (cat "test_native_codegen_parity: pool result count/order mismatch for "
+                      (str (len jobs)) " jobs")))))))

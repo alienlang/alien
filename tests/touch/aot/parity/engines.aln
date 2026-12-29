@@ -1,6 +1,6 @@
-;;; tests/touch/aot/parity/engines.aln -- Byte-exact ATOB v2 comparison of one app across the engines (AMBC VM,
-;;; C11, ARM64, Swift 6, Kotlin), the run-parity-cases! table macro, oracle builds, and two units in one Swift
-;;; module and Kotlin package.
+;;; tests/touch/aot/parity/engines.aln -- Byte-exact ATOB v2 comparison of apps across the engines (AMBC VM,
+;;; C11, ARM64, Swift 6, Kotlin), pooled shared-object oracle builds, manifest-ordered batch parity execution,
+;;; and multi-unit coexistence in one Swift module and Kotlin package.
 
 (module parity.engines
   (import touch.aot_native_common :as nc)
@@ -16,10 +16,12 @@
   (import parity.probes)
   (import parity.class_budget)
   (export make-ParityCtx ParityCtx ParityCtx-work-dir ParityCtx-oracle-ambc ParityCtx-swiftc ParityCtx-kotlinc
-          ParityCtx-java-bin ParityCtx-jar-bin ParityCtx-arm64-runner run-parity-cases! check-app-parity-ctx
-          core-leaf-objs core-host-target oracle-obj oracle-core-srcs check-multi-unit)
+          ParityCtx-java-bin ParityCtx-jar-bin ParityCtx-arm64-runner ParityCtx-host-aot-objs
+          ParityCtx-arm64-aot-objs ParityCtx-kt-stdlib ParityStep StepApp StepStatus StepEffects StepScroll
+          run-parity-cases! run-parity-batch build-host-oracles build-arm64-aot-objs core-host-target
+          oracle-core-srcs check-multi-unit)
 
-  ;; Shared runner context passed across multi-engine parity checks.
+  ;; Shared runner context holding precompiled oracle objects and resolved mobile toolchains.
   (struct ParityCtx
     (work-dir str)
     (oracle-ambc str)
@@ -27,7 +29,44 @@
     (kotlinc str)
     (java-bin str)
     (jar-bin str)
-    (arm64-runner (? (pair str str))))
+    (arm64-runner (? (pair str str)))
+    (host-aot-objs (list str))
+    (arm64-aot-objs (list str))
+    (kt-stdlib (? str)))
+
+  ;; Declarative parity step in a run-parity-cases! manifest.
+  (data ParityStep
+    (StepApp (label str) (app-name str) (src str) (script str) (profile i64) (policy i64))
+    (StepStatus (label str) (rows (list (vec any))))
+    (StepEffects (label str) (rows (list (vec any))))
+    (StepScroll (label str) (rows (list (vec any)))))
+
+  ;; Emitted per-app artifacts and paths prepared in isolated scratch <work-dir>/<label>.
+  (struct PreparedApp
+    (label str)
+    (app-name str)
+    (dir str)
+    (atsc-path str)
+    (want-turns i64)
+    (profile i64)
+    (policy i64)
+    (emit-err (? str))
+    (ambc-path str)
+    (c11-path str)
+    (oracle-c11 str)
+    (atob-ambc str)
+    (atob-c11 str)
+    (sw-path str)
+    (sw-bin str)
+    (atob-sw str)
+    (kt-paths (list str))
+    (kt-jar str)
+    (kt-cp str)
+    (kt-main str)
+    (atob-kt str)
+    (a64-path str)
+    (oracle-a64 str)
+    (atob-a64 str))
 
   ;; Expand a list of (a b c ...) tuples into (list (vec a b c ...) ...).
   (def- m-vec-rows (rows acc)
@@ -35,81 +74,33 @@
       (cons 'list (reverse acc))
       (m-vec-rows (cdr rows) (cons (cons 'vec (car rows)) acc))))
 
-  ;; Expand one run-parity-cases! directive against bound ParityCtx symbol c.
-  (def- m-parity-step (c st)
+  ;; Expand one run-parity-cases! directive into a ParityStep constructor call.
+  (def- m-parity-step (st)
     (let ((tag (car st)))
       (cond
         ((eq tag ':app)
-         (list 'check-app-parity-ctx c (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) 2 63))
+         (list 'StepApp (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) 2 63))
         ((eq tag ':app-prof)
-         (list 'check-app-parity-ctx c (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st)))
+         (list 'StepApp (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st)))
         ((eq tag ':status)
-         (list 'assert-turn-statuses (list 'cat (list 'ParityCtx-work-dir c) (cat "/" (nth 1 st) "/c11.atob"))
-               (m-vec-rows (cddr st) nil)))
+         (list 'StepStatus (nth 1 st) (m-vec-rows (cddr st) nil)))
         ((eq tag ':effects)
-         (list 'assert-effect-checks (list 'cat (list 'ParityCtx-work-dir c) (cat "/" (nth 1 st) "/c11.atob"))
-               (m-vec-rows (cddr st) nil)))
+         (list 'StepEffects (nth 1 st) (m-vec-rows (cddr st) nil)))
         ((eq tag ':scroll)
-         (list 'assert-scroll-checks (list 'cat (list 'ParityCtx-work-dir c) (cat "/" (nth 1 st) "/c11.atob"))
-               (m-vec-rows (cddr st) nil)))
+         (list 'StepScroll (nth 1 st) (m-vec-rows (cddr st) nil)))
         (t (error (cat "run-parity-cases!: unknown step " (str tag)))))))
 
-  ;; Expand run-parity-cases! steps in order.
-  (def- m-parity-steps (c steps acc)
+  ;; Expand run-parity-cases! steps in manifest order.
+  (def- m-parity-steps (steps acc)
     (if (null steps)
-      (reverse acc)
-      (m-parity-steps c (cdr steps) (cons (m-parity-step c (car steps)) acc))))
+      (cons 'list (reverse acc))
+      (m-parity-steps (cdr steps) (cons (m-parity-step (car steps)) acc))))
 
-  ;; Hygienically execute a declarative list of parity apps and ATOB status/scroll checks against ctx.
+  ;; Execute a declarative batch of parity apps and ATOB checks concurrently while verifying in manifest order.
   (defmacro run-parity-cases! (ctx &rest steps)
-    (let ((c `ctx#))
-      (list 'let (list (list c ctx))
-        (cons 'progn (m-parity-steps c steps nil)))))
+    (list 'run-parity-batch ctx (m-parity-steps steps nil)))
 
-  ;; Run check-app-parity unpacking shared runner parameters from ParityCtx.
-  (def check-app-parity-ctx ((ctx ParityCtx) (label str) (app-name str) (src str) (script str)
-                              (profile i64) (policy i64)) -> i64 (!io !fs !fs-ro !exec)
-    (check-app-parity label app-name src script profile policy
-                      (ParityCtx-work-dir ctx) (ParityCtx-oracle-ambc ctx) (ParityCtx-swiftc ctx)
-                      (ParityCtx-kotlinc ctx) (ParityCtx-java-bin ctx) (ParityCtx-jar-bin ctx)
-                      (ParityCtx-arm64-runner ctx)))
-
-  ;; Compile one Alien-S leaf object if not already cached in dir and return its path.
-  (def- compile-leaf-obj ((dir str) (tgt str) (spec (vec str))) -> str (!io !exec !fs-ro)
-    (let ((stem (at spec 0))
-          (src (at spec 1))
-          (opt (at spec 2))
-          (out (cat dir "/" (at spec 0) "_" tgt ".o")))
-      (if (sh/file-p out)
-        nil
-        (run-ok (list "build/alien" "--alien-s" "--hidden" "--target" tgt opt "--verify-ir"
-                      "--file" src "--out-obj" out)
-                (cat "compile " stem " (" tgt ")")))
-      out))
-
-  ;; Compile a list of Alien-S leaf specs in order, returning their object paths.
-  (def- compile-leaf-objs-loop ((dir str) (tgt str) (specs (list (vec str)))
-                                (acc (list str))) -> (list str) (!io !exec !fs-ro)
-    (if (null specs)
-      (reverse acc)
-      (compile-leaf-objs-loop dir tgt (cdr specs)
-                              (cons (compile-leaf-obj dir tgt (car specs)) acc))))
-
-  ;; Compile core, layout and VM leaves once per scratch dir for `tgt` (includes dev reload leaf for dev oracle).
-  (def core-leaf-objs ((dir str) (tgt str)) -> (list str) (!io !exec !fs-ro)
-    (compile-leaf-objs-loop dir tgt
-      (list (vec "am_core_leaf_s" "lib/touch/am_core_leaf_s.aln" "-O2")
-            (vec "am_core_aot_leaf_s" "lib/touch/am_core_aot_leaf_s.aln" "-O2")
-            (vec "am_core_reload_leaf_s" "lib/touch/am_core_reload_leaf_s.aln" "-O2")
-            (vec "am_layout_leaf_s" "ext/touch/core/am_layout_leaf_s.als" "-O2")
-            (vec "am_reconcile_leaf_s" "ext/touch/core/am_reconcile_leaf_s.als" "-O2")
-            (vec "am_reload_leaf_s" "ext/touch/core/am_reload_leaf_s.als" "-Os")
-            (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.als" "-O2")
-            (vec "am_codec_leaf_s" "ext/touch/core/am_codec_leaf_s.als" "-Os")
-            (vec "am_runtime_leaf_s" "ext/touch/core/am_runtime_leaf_s.als" "-O2"))
-      nil))
-
-  ;; Resolve host --target triple for am_core_leaf_s.aln.
+  ;; Resolve host --target triple for Typed Alien-S leaves and the Pure-Alien oracle.
   (def core-host-target () -> str !exec
     (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
           (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
@@ -118,19 +109,7 @@
         ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
         (t "x86-64-linux"))))
 
-  ;; Compile the Pure-Alien oracle once per scratch dir and target, returning its object.
-  ;; Every oracle link also takes tests/touch/touch_test_abi.c with the engine's own flags,
-  ;; so the C compiler asserts the ABI table the oracle reads against those headers.
-  (def oracle-obj ((dir str) (tgt str)) -> str (!io !exec !fs-ro)
-    (let ((out (cat dir "/native_codegen_oracle_" tgt ".o")))
-      (if (sh/file-p out)
-        nil
-        (run-ok (list "build/alien" "--target" tgt "--strict-types" "--caps" "ffi,io" "-O2" "--verify-ir"
-                      "--file" "tests/touch/c11/test_native_codegen_oracle.aln" "--out-obj" out)
-                (cat "compile oracle (" tgt ")")))
-      out))
-
-  ;; Core C11 runtime source files an oracle program links.
+  ;; Core C11 runtime source files linked into every oracle binary.
   (def oracle-core-srcs () -> (list str)
     (list "ext/touch/core/am_ambp_stream.c"
           "ext/touch/core/am_codec.c"
@@ -138,151 +117,337 @@
           "ext/touch/core/am_runtime.c"
           "ext/touch/core/am_vm.c"))
 
-  ;; Run full 4/5-engine parity (AMBC VM == C11 AOT == [ARM64 AOT] == Swift 6 == Kotlin) for one app + ATSC script.
-  (def- check-app-parity ((label str) (app-name str) (src str) (script str)
-                          (profile i64) (policy i64) (work-dir str)
-                          (oracle-ambc str) (swiftc str) (kotlinc str)
-                          (java-bin str) (jar-bin str)
-                          (arm64-runner (? (pair str str)))) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((d (cat work-dir "/" label))
-           (_ (run-ok (list "mkdir" "-p" d (cat d "/kt")) (cat "mkdir " label)))
+  ;; Typed Alien-S leaf specs compiled once per target triple.
+  (def- leaf-obj-specs () -> (list (vec str))
+    (list (vec "am_core_leaf_s" "lib/touch/am_core_leaf_s.aln" "-O2")
+          (vec "am_core_aot_leaf_s" "lib/touch/am_core_aot_leaf_s.aln" "-O2")
+          (vec "am_core_reload_leaf_s" "lib/touch/am_core_reload_leaf_s.aln" "-O2")
+          (vec "am_layout_leaf_s" "ext/touch/core/am_layout_leaf_s.als" "-O2")
+          (vec "am_reconcile_leaf_s" "ext/touch/core/am_reconcile_leaf_s.als" "-O2")
+          (vec "am_reload_leaf_s" "ext/touch/core/am_reload_leaf_s.als" "-Os")
+          (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.als" "-O2")
+          (vec "am_codec_leaf_s" "ext/touch/core/am_codec_leaf_s.als" "-Os")
+          (vec "am_runtime_leaf_s" "ext/touch/core/am_runtime_leaf_s.als" "-O2")))
+
+  ;; Build (jobs . out-paths) for compiling all 9 Typed Alien-S leaf objects for `tgt`.
+  (def- leaf-compile-jobs ((dir str) (tgt str) (specs (list (vec str)))
+                           (jobs (list SubJob)) (outs (list str))) -> (pair (list SubJob) (list str))
+    (if (null specs)
+      (cons (reverse jobs) (reverse outs))
+      (let* ((sp (car specs))
+             (stem (at sp 0))
+             (out (cat dir "/" stem "_" tgt ".o"))
+             (j (sub-job (cat "compile " stem " (" tgt ")")
+                  (list "build/alien" "--alien-s" "--hidden" "--target" tgt (at sp 2) "--verify-ir"
+                        "--file" (at sp 1) "--out-obj" out))))
+        (leaf-compile-jobs dir tgt (cdr specs) (cons j jobs) (cons out outs)))))
+
+  ;; Build (jobs . out-paths) for compiling the 5 invariant C11 runtime translation units once per target.
+  (def- core-c-compile-jobs ((dir str) (tag str) (cc-base (list str)) (srcs (list str)) (idx i64)
+                             (jobs (list SubJob)) (outs (list str))) -> (pair (list SubJob) (list str))
+    (if (null srcs)
+      (cons (reverse jobs) (reverse outs))
+      (let* ((src (car srcs))
+             (out (cat dir "/am_core_c_" (str idx) "_" tag ".o"))
+             (j (sub-job (cat "compile " src " (" tag ")")
+                  (append cc-base (list "-c" src "-o" out)))))
+        (core-c-compile-jobs dir tag cc-base (cdr srcs) (fx+ idx 1) (cons j jobs) (cons out outs)))))
+
+  ;; Compile all 17 shared host oracle objects in one parallel pool, link oracle_ambc, and return (oracle_ambc . host-aot-objs).
+  (def build-host-oracles ((dir str)) -> (pair str (list str)) (!io !fs-ro !exec !actors !try)
+    (let* ((tgt (core-host-target))
+           (leaves (leaf-compile-jobs dir tgt (leaf-obj-specs) nil nil))
+           (oracle-o (cat dir "/native_codegen_oracle_" tgt ".o"))
+           (oracle-j (sub-job (cat "compile oracle (" tgt ")")
+                       (list "build/alien" "--target" tgt "--strict-types" "--caps" "ffi,io" "-O2" "--verify-ir"
+                             "--file" "tests/touch/c11/test_native_codegen_oracle.aln" "--out-obj" oracle-o)))
+           (cc-strict (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"))
+           (abi-ambc-o (cat dir "/touch_test_abi_ambc_" tgt ".o"))
+           (abi-aot-o (cat dir "/touch_test_abi_aot_" tgt ".o"))
+           (abi-ambc-j (sub-job "compile touch_test_abi AMBC"
+                         (append cc-strict (list "-DAM_ORACLE_MODE_AMBC" "-c" "tests/touch/touch_test_abi.c" "-o" abi-ambc-o))))
+           (abi-aot-j (sub-job "compile touch_test_abi AOT"
+                        (append cc-strict (list "-DAM_ORACLE_MODE_AOT" "-c" "tests/touch/touch_test_abi.c" "-o" abi-aot-o))))
+           (core-cs (core-c-compile-jobs dir tgt cc-strict (oracle-core-srcs) 0 nil nil))
+           (_ (run-pool-ok (cons abi-ambc-j (cons abi-aot-j (cons oracle-j (append (car core-cs) (car leaves)))))))
+           (oracle-ambc (cat dir "/oracle_ambc"))
+           (common-tail (append (cdr core-cs) (cdr leaves)))
+           (_ (run-ok (append (list "cc" "-O2" oracle-o abi-ambc-o) (append common-tail (list "-pthread" "-o" oracle-ambc)))
+                      "compile AMBC oracle")))
+      (cons oracle-ambc (cons oracle-o (cons abi-aot-o common-tail)))))
+
+  ;; Compile all 16 shared aarch64-linux oracle objects in one parallel pool when ARM64 AOT parity is active.
+  (def build-arm64-aot-objs ((dir str) (acc str)) -> (list str) (!io !fs-ro !exec !actors !try)
+    (let* ((tgt "aarch64-linux")
+           (leaves (leaf-compile-jobs dir tgt (leaf-obj-specs) nil nil))
+           (oracle-o (cat dir "/native_codegen_oracle_" tgt ".o"))
+           (oracle-j (sub-job "compile oracle (aarch64-linux)"
+                       (list "build/alien" "--target" tgt "--strict-types" "--caps" "ffi,io" "-O2" "--verify-ir"
+                             "--file" "tests/touch/c11/test_native_codegen_oracle.aln" "--out-obj" oracle-o)))
+           (cc-base (list acc "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"))
+           (abi-o (cat dir "/touch_test_abi_aot_" tgt ".o"))
+           (abi-j (sub-job "compile touch_test_abi ARM64"
+                    (append cc-base (list "-c" "tests/touch/touch_test_abi.c" "-o" abi-o))))
+           (core-cs (core-c-compile-jobs dir tgt cc-base (oracle-core-srcs) 0 nil nil)))
+      (run-pool-ok (cons abi-j (cons oracle-j (append (car core-cs) (car leaves)))))
+      (cons oracle-o (cons abi-o (append (cdr core-cs) (cdr leaves))))))
+
+  ;; Emit AMBC, C11, Swift, Kotlin, and optional ARM64 sources/objects into <work-dir>/<label>, capturing any emit error.
+  (def- prepare-one-app ((ctx ParityCtx) (label str) (app-name str) (src str) (script str)
+                         (profile i64) (policy i64)) -> PreparedApp (!fs !exec)
+    (let* ((d (cat (ParityCtx-work-dir ctx) "/" label))
+           (_ (sh/mkdir-p (cat d "/kt")))
            (atsc-path (cat d "/turns.atsc"))
            (_ (write-file atsc-path script))
-           ;; 1. AMBC VM
-           (ambc-res (bc/bc-compile-src src))
-           (ambc-bytes (match ambc-res
-                         ((bc/BcOk b) b)
-                         ((bc/BcErr c m) (error (cat label ": AMBC failed " (str c) ": " m)))))
            (ambc-path (cat d "/app.ambc"))
-           (_ (write-file ambc-path ambc-bytes))
-           (atob-ambc (cat d "/ambc.atob"))
-           (_ (run-ok (list oracle-ambc "--profile" (str profile) "--policy-mask" (str policy)
-                            "--ambc" ambc-path "--in" atsc-path "--out" atob-ambc)
-                      (cat label " oracle AMBC")))
-           ;; 2. C11 AOT
-           (c11-res (c11/aot-compile-src src "app"))
-           (c11-src (match c11-res
-                      ((c11/AotOk cs) cs)
-                      ((c11/AotErr c m) (error (cat label ": C11 failed " (str c) ": " m)))))
            (c11-path (cat d "/app.c"))
-           (_ (write-file c11-path c11-src))
-           (oracle-c11 (cat d "/oracle_c11"))
-           (core-os (core-leaf-objs work-dir (core-host-target)))
-           (oracle-o (oracle-obj work-dir (core-host-target)))
-           (_ (run-ok (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
-                                    oracle-o "tests/touch/touch_test_abi.c" c11-path)
-                              (append (oracle-core-srcs) (append core-os (list "-pthread" "-o" oracle-c11))))
-                      (cat label " compile C11 oracle")))
-           (atob-c11 (cat d "/c11.atob"))
-           (_ (run-ok (list oracle-c11 "--profile" (str profile) "--policy-mask" (str policy)
-                            "--in" atsc-path "--out" atob-c11)
-                      (cat label " oracle C11")))
-           ;; 3. Swift 6 headless
-           (sw-opts (nc/make-swiftemitopts app-name nil t profile policy))
-           (sw-res (sw/aot-compile-swift-src src sw-opts))
-           (sw-src (match sw-res
-                     ((sw/SwiftOk s) s)
-                     ((sw/SwiftErr c m) (error (cat label ": Swift emit failed " (str c) ": " m)))))
            (sw-path (cat d "/" app-name ".swift"))
-           (_ (write-file sw-path sw-src))
-           (sw-bin (cat d "/" app-name "_swift"))
-           (atob-sw (cat d "/swift.atob"))
-           (_ (if (equal swiftc "")
-                ""
-                (progn
-                  (run-ok (list swiftc "-swift-version" "6" "-strict-concurrency=complete" "-Onone"
-                                sw-path "-o" sw-bin)
-                          (cat label " swiftc"))
-                  (run-ok (list sw-bin "--self-test") (cat label " swift --self-test"))
-                  (run-ok (list sw-bin atsc-path atob-sw) (cat label " swift run")))))
-           ;; 4. Kotlin JVM headless
+           (a64-path (cat d "/app_arm64.o"))
            (pkg (cat "com.parity." (string-downcase app-name)))
-           (kt-opts (nc/make-kotlinemitopts app-name pkg nil t profile policy))
-           (kt-res (kt/aot-compile-kotlin-src src kt-opts))
-           (kt-files (match kt-res
-                       ((kt/KotlinOk fs) fs)
-                       ((kt/KotlinErr c m) (error (cat label ": Kotlin emit failed " (str c) ": " m)))))
-           (kt-paths (write-kt-files (cat d "/kt") kt-files nil))
            (kt-jar (cat d "/" app-name ".jar"))
-           (kt-std (if (equal kotlinc "") nil (find-kt-stdlib kotlinc)))
-           (kt-main (cat pkg "." app-name "ParityMainKt"))
+           (kt-std (ParityCtx-kt-stdlib ctx))
            (kt-cp (if (null kt-std) kt-jar (cat kt-jar ":" kt-std)))
-           (atob-kt (cat d "/kotlin.atob"))
-           (_ (if (or (equal kotlinc "") (equal java-bin "") (equal jar-bin ""))
-                ""
+           (e0 (match (bc/bc-compile-src src)
+                 ((bc/BcOk b) (progn (write-file ambc-path b) nil))
+                 ((bc/BcErr c m) (cat label ": AMBC failed " (str c) ": " m))))
+           (e1 (if (not (null e0)) e0
+                 (match (c11/aot-compile-src src "app")
+                   ((c11/AotOk cs) (progn (write-file c11-path cs) nil))
+                   ((c11/AotErr c m) (cat label ": C11 failed " (str c) ": " m)))))
+           (e2 (if (not (null e1)) e1
+                 (match (sw/aot-compile-swift-src src (nc/make-swiftemitopts app-name nil t profile policy))
+                   ((sw/SwiftOk ss) (progn (write-file sw-path ss) nil))
+                   ((sw/SwiftErr c m) (cat label ": Swift emit failed " (str c) ": " m)))))
+           (kt-r (if (not (null e2)) (cons e2 nil)
+                   (match (kt/aot-compile-kotlin-src src (nc/make-kotlinemitopts app-name pkg nil t profile policy))
+                     ((kt/KotlinOk fs) (cons nil (write-kt-files (cat d "/kt") fs nil)))
+                     ((kt/KotlinErr c m) (cons (cat label ": Kotlin emit failed " (str c) ": " m) nil)))))
+           (e3 (car kt-r))
+           (e4 (if (or (not (null e3)) (null (ParityCtx-arm64-runner ctx))) e3
+                 (match (arm64/aot-arm64-compile-src src "app" (arm64/TgtAndroidArm64) profile)
+                   ((arm64/AotArm64Ok bs) (progn (write-file a64-path bs) nil))
+                   ((arm64/AotArm64Err c m) (cat label ": ARM64 failed " (str c) ": " m))))))
+      (make-PreparedApp label app-name d atsc-path (rd-u32 script 4) profile policy e4
+        ambc-path c11-path (cat d "/oracle_c11") (cat d "/ambc.atob") (cat d "/c11.atob")
+        sw-path (cat d "/" app-name "_swift") (cat d "/swift.atob")
+        (cdr kt-r) kt-jar kt-cp (cat pkg "." app-name "ParityMainKt") (cat d "/kotlin.atob")
+        a64-path (cat d "/oracle_arm64") (cat d "/arm64.atob"))))
+
+  ;; Prepare every StepApp in `steps`, failing closed if two apps in one batch reuse the same scratch label.
+  (def- prepare-batch-apps ((ctx ParityCtx) (steps (list ParityStep))
+                            (acc (list PreparedApp)) (by-lbl (map str PreparedApp)))
+      -> (pair (list PreparedApp) (map str PreparedApp)) (!fs !exec)
+    (if (null steps)
+      (cons (reverse acc) by-lbl)
+      (match (car steps)
+        ((StepApp lbl app-name src script prof pol)
+         (if (has by-lbl lbl)
+           (error (cat "test_native_codegen_parity: duplicate batch app label " lbl))
+           (let ((p (prepare-one-app ctx lbl app-name src script prof pol)))
+             (prepare-batch-apps ctx (cdr steps) (cons p acc) (put by-lbl lbl p)))))
+        (_ (prepare-batch-apps ctx (cdr steps) acc by-lbl)))))
+
+  ;; Build Wave 1A C/AMBC/ARM64 jobs ( running AMBC oracle + linking C11/ARM64 AOT oracles ) for prepared apps.
+  (def- build-wave1-fast-jobs ((ctx ParityCtx) (apps (list PreparedApp)) (acc (list SubJob))) -> (list SubJob)
+    (if (null apps)
+      (reverse acc)
+      (let ((p (car apps)))
+        (if (not (null (PreparedApp-emit-err p)))
+          (build-wave1-fast-jobs ctx (cdr apps) acc)
+          (let* ((lbl (PreparedApp-label p))
+                 (prof-s (str (PreparedApp-profile p)))
+                 (pol-s (str (PreparedApp-policy p)))
+                 (j-ambc (sub-job (cat lbl " oracle AMBC")
+                           (list (ParityCtx-oracle-ambc ctx) "--profile" prof-s "--policy-mask" pol-s
+                                 "--ambc" (PreparedApp-ambc-path p) "--in" (PreparedApp-atsc-path p)
+                                 "--out" (PreparedApp-atob-ambc p))))
+                 (j-c11 (sub-job (cat lbl " compile C11 oracle")
+                          (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
+                                        (PreparedApp-c11-path p))
+                                  (append (ParityCtx-host-aot-objs ctx) (list "-pthread" "-o" (PreparedApp-oracle-c11 p))))))
+                 (acc1 (cons j-c11 (cons j-ambc acc)))
+                 (a64-r (ParityCtx-arm64-runner ctx))
+                 (acc2 (if (null a64-r)
+                         acc1
+                         (let* ((cc-bin (car a64-r))
+                                (qbin (cdr a64-r))
+                                (flags (if (equal qbin "") (list cc-bin "-O2") (list cc-bin "-static" "-O2"))))
+                           (cons (sub-job (cat lbl " link ARM64 oracle")
+                                   (append flags (cons (PreparedApp-a64-path p)
+                                                       (append (ParityCtx-arm64-aot-objs ctx)
+                                                               (list "-pthread" "-o" (PreparedApp-oracle-a64 p))))))
+                                 acc1)))))
+            (build-wave1-fast-jobs ctx (cdr apps) acc2))))))
+
+  ;; Build Wave 1B Swift 6 and Kotlin JVM compiler jobs for prepared apps when host mobile compilers exist.
+  (def- build-wave1-heavy-jobs ((ctx ParityCtx) (apps (list PreparedApp))
+                                (has-sw bool) (has-kt bool) (acc (list SubJob))) -> (list SubJob)
+    (if (or (null apps) (and (not has-sw) (not has-kt)))
+      (reverse acc)
+      (let ((p (car apps)))
+        (if (not (null (PreparedApp-emit-err p)))
+          (build-wave1-heavy-jobs ctx (cdr apps) has-sw has-kt acc)
+          (let* ((lbl (PreparedApp-label p))
+                 (acc1 (if (not has-sw) acc
+                         (cons (sub-job (cat lbl " swiftc")
+                                 (list (ParityCtx-swiftc ctx) "-swift-version" "6" "-strict-concurrency=complete"
+                                       "-Onone" "-module-cache-path" (cat (PreparedApp-dir p) "/sw_cache")
+                                       (PreparedApp-sw-path p) "-o" (PreparedApp-sw-bin p)))
+                               acc)))
+                 (kt-std (ParityCtx-kt-stdlib ctx))
+                 (acc2 (if (not has-kt) acc1
+                         (cons (sub-job (cat lbl " kotlinc")
+                                 (if (null kt-std)
+                                   (append (list (ParityCtx-kotlinc ctx) "-include-runtime" "-d" (PreparedApp-kt-jar p))
+                                           (PreparedApp-kt-paths p))
+                                   (append (list (ParityCtx-kotlinc ctx) "-d" (PreparedApp-kt-jar p))
+                                           (PreparedApp-kt-paths p))))
+                               acc1))))
+            (build-wave1-heavy-jobs ctx (cdr apps) has-sw has-kt acc2))))))
+
+  ;; Return true when job `id` is present in `rm` and exited with status 0.
+  (def- job-ok? ((rm (map str SubRes)) (id str)) -> bool
+    (and (has rm id) (= (at (get rm id) 1) 0)))
+
+  ;; Build Wave 2 execution jobs for every compiled engine binary whose Wave 1 build succeeded.
+  (def- build-wave2-run-jobs ((ctx ParityCtx) (apps (list PreparedApp))
+                              (rm1a (map str SubRes)) (rm1b (map str SubRes))
+                              (has-sw bool) (has-kt bool) (acc (list SubJob))) -> (list SubJob)
+    (if (null apps)
+      (reverse acc)
+      (let ((p (car apps)))
+        (if (not (null (PreparedApp-emit-err p)))
+          (build-wave2-run-jobs ctx (cdr apps) rm1a rm1b has-sw has-kt acc)
+          (let* ((lbl (PreparedApp-label p))
+                 (prof-s (str (PreparedApp-profile p)))
+                 (pol-s (str (PreparedApp-policy p)))
+                 (atsc (PreparedApp-atsc-path p))
+                 (acc1 (if (job-ok? rm1a (cat lbl " compile C11 oracle"))
+                         (cons (sub-job (cat lbl " oracle C11")
+                                 (list (PreparedApp-oracle-c11 p) "--profile" prof-s "--policy-mask" pol-s
+                                       "--in" atsc "--out" (PreparedApp-atob-c11 p)))
+                               acc)
+                         acc))
+                 (acc2 (if (and has-sw (job-ok? rm1b (cat lbl " swiftc")))
+                         (cons (sub-job (cat lbl " swift run")
+                                 (list (PreparedApp-sw-bin p) atsc (PreparedApp-atob-sw p)))
+                               (cons (sub-job (cat lbl " swift --self-test")
+                                       (list (PreparedApp-sw-bin p) "--self-test"))
+                                     acc1))
+                         acc1))
+                 (acc3 (if (and has-kt (job-ok? rm1b (cat lbl " kotlinc")))
+                         (cons (sub-job (cat lbl " kotlin run")
+                                 (list (ParityCtx-java-bin ctx) "-cp" (PreparedApp-kt-cp p)
+                                       (PreparedApp-kt-main p) atsc (PreparedApp-atob-kt p)))
+                               (cons (sub-job (cat lbl " kotlin --self-test")
+                                       (list (ParityCtx-java-bin ctx) "-cp" (PreparedApp-kt-cp p)
+                                             (PreparedApp-kt-main p) "--self-test"))
+                                     acc2))
+                         acc2))
+                 (a64-r (ParityCtx-arm64-runner ctx))
+                 (acc4 (if (and (not (null a64-r)) (job-ok? rm1a (cat lbl " link ARM64 oracle")))
+                         (let* ((qbin (cdr a64-r))
+                                (tail (list (PreparedApp-oracle-a64 p) "--engine-id" "3" "--profile" prof-s
+                                            "--policy-mask" pol-s "--in" atsc "--out" (PreparedApp-atob-a64 p))))
+                           (cons (sub-job (cat lbl " oracle ARM64") (if (equal qbin "") tail (cons qbin tail))) acc3))
+                         acc3)))
+            (build-wave2-run-jobs ctx (cdr apps) rm1a rm1b has-sw has-kt acc4))))))
+
+  ;; Verify one prepared app's engine runs, bytecode budget, and byte-exact ATOB v2 payloads in deterministic order.
+  (def- verify-one-app ((ctx ParityCtx) (p PreparedApp) (rm1a (map str SubRes)) (rm1b (map str SubRes))
+                        (rm2 (map str SubRes)) (has-sw bool) (has-kt bool)) -> i64 (!io !fs-ro !exec)
+    (let ((ee (PreparedApp-emit-err p)))
+      (if (not (null ee)) (error ee) nil))
+    (let* ((lbl (PreparedApp-label p))
+           (turns (PreparedApp-want-turns p))
+           (_ (require-job-ok rm1a (cat lbl " oracle AMBC")))
+           (_ (require-job-ok rm1a (cat lbl " compile C11 oracle")))
+           (_ (require-job-ok rm2 (cat lbl " oracle C11")))
+           (_ (if (not has-sw) ""
                 (progn
-                  (if (null kt-std)
-                    (run-ok (append (list kotlinc "-include-runtime" "-d" kt-jar) kt-paths) (cat label " kotlinc"))
-                    (run-ok (append (list kotlinc "-d" kt-jar) kt-paths) (cat label " kotlinc")))
-                  (check-kotlin-bytecode jar-bin kt-jar (cat d "/kt_cls") label)
-                  (run-ok (list java-bin "-cp" kt-cp kt-main "--self-test") (cat label " kotlin --self-test"))
-                  (run-ok (list java-bin "-cp" kt-cp kt-main atsc-path atob-kt) (cat label " kotlin run")))))
-           ;; 5. ARM64 AOT (wired when native aarch64 host or qemu-aarch64 + cross-gcc available)
-           (p-arm64
-             (if (null arm64-runner)
-               nil
-               (let* ((a-res (arm64/aot-arm64-compile-src src "app" (arm64/TgtAndroidArm64) profile))
-                      (a-obj (match a-res
-                               ((arm64/AotArm64Ok bs) bs)
-                               ((arm64/AotArm64Err c m) (error (cat label ": ARM64 failed " (str c) ": " m)))))
-                      (a-path (cat d "/app_arm64.o"))
-                      (_ (write-file a-path a-obj))
-                      (oracle-a64 (cat d "/oracle_arm64"))
-                      (acc (car arm64-runner))
-                      (qbin (cdr arm64-runner))
-                      (cc-flags (if (equal qbin "")
-                                  (list acc "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT")
-                                  (list acc "-static" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT")))
-                      (core-a64 (core-leaf-objs work-dir "aarch64-linux"))
-                      (oracle-a64-o (oracle-obj work-dir "aarch64-linux"))
-                      (_ (run-ok (append cc-flags
-                                         (append (list oracle-a64-o "tests/touch/touch_test_abi.c" a-path)
-                                                 (append (oracle-core-srcs)
-                                                         (append core-a64 (list "-pthread" "-o" oracle-a64)))))
-                                 (cat label " link ARM64 oracle")))
-                      (atob-a64 (cat d "/arm64.atob"))
-                      (run-argv (if (equal qbin "")
-                                  (list oracle-a64 "--engine-id" "3" "--profile" (str profile)
-                                        "--policy-mask" (str policy) "--in" atsc-path "--out" atob-a64)
-                                  (list qbin oracle-a64 "--engine-id" "3" "--profile" (str profile)
-                                        "--policy-mask" (str policy) "--in" atsc-path "--out" atob-a64)))
-                      (_ (run-ok run-argv (cat label " oracle ARM64"))))
-                 (extract-atob-payload (read-file atob-a64) 3 (rd-u32 script 4) (cat label "/ARM64")))))
-           ;; Byte-exact ATOB v2 canonical_payload comparison across all engines!
-           (want-turns (rd-u32 script 4))
-           (p-ambc (extract-atob-payload (read-file atob-ambc) 1 want-turns (cat label "/AMBC")))
-           (p-c11 (extract-atob-payload (read-file atob-c11) 2 want-turns (cat label "/C11")))
-           (p-sw (if (equal swiftc "") nil
-                     (extract-atob-payload (read-file atob-sw) 4 want-turns (cat label "/Swift"))))
-           (p-kt (if (or (equal kotlinc "") (equal java-bin "") (equal jar-bin "")) nil
-                     (extract-atob-payload (read-file atob-kt) 5 want-turns (cat label "/Kotlin")))))
-      (assert-atob-eq label "AMBC" p-ambc "C11" p-c11)
-      (if (not (null p-sw)) (assert-atob-eq label "C11" p-c11 "Swift" p-sw) t)
-      (if (not (null p-kt)) (assert-atob-eq label "C11" p-c11 "Kotlin" p-kt) t)
-      (if (not (null p-arm64)) (assert-atob-eq label "C11" p-c11 "ARM64" p-arm64) t)
+                  (require-job-ok rm1b (cat lbl " swiftc"))
+                  (require-job-ok rm2 (cat lbl " swift --self-test"))
+                  (require-job-ok rm2 (cat lbl " swift run")))))
+           (_ (if (not has-kt) ""
+                (progn
+                  (require-job-ok rm1b (cat lbl " kotlinc"))
+                  (check-kotlin-bytecode (ParityCtx-jar-bin ctx) (PreparedApp-kt-jar p)
+                                         (cat (PreparedApp-dir p) "/kt_cls") lbl)
+                  (require-job-ok rm2 (cat lbl " kotlin --self-test"))
+                  (require-job-ok rm2 (cat lbl " kotlin run")))))
+           (p-arm64 (if (null (ParityCtx-arm64-runner ctx)) nil
+                      (progn
+                        (require-job-ok rm1a (cat lbl " link ARM64 oracle"))
+                        (require-job-ok rm2 (cat lbl " oracle ARM64"))
+                        (extract-atob-payload (read-file (PreparedApp-atob-a64 p)) 3 turns (cat lbl "/ARM64")))))
+           (p-ambc (extract-atob-payload (read-file (PreparedApp-atob-ambc p)) 1 turns (cat lbl "/AMBC")))
+           (p-c11 (extract-atob-payload (read-file (PreparedApp-atob-c11 p)) 2 turns (cat lbl "/C11")))
+           (p-sw (if (not has-sw) nil
+                   (extract-atob-payload (read-file (PreparedApp-atob-sw p)) 4 turns (cat lbl "/Swift"))))
+           (p-kt (if (not has-kt) nil
+                   (extract-atob-payload (read-file (PreparedApp-atob-kt p)) 5 turns (cat lbl "/Kotlin")))))
+      (assert-atob-eq lbl "AMBC" p-ambc "C11" p-c11)
+      (if (not (null p-sw)) (assert-atob-eq lbl "C11" p-c11 "Swift" p-sw) t)
+      (if (not (null p-kt)) (assert-atob-eq lbl "C11" p-c11 "Kotlin" p-kt) t)
+      (if (not (null p-arm64)) (assert-atob-eq lbl "C11" p-c11 "ARM64" p-arm64) t)
       (print (cat "[PASS] " (str (+ 2 (if (null p-sw) 0 1) (if (null p-kt) 0 1) (if (null p-arm64) 0 1)))
-                  "-engine ATOB v2 byte-exact parity [" label "] ("
+                  "-engine ATOB v2 byte-exact parity [" lbl "] ("
                   (str (len p-c11)) " B canonical payload)"))
       0))
 
+  ;; Walk manifest steps in exact declaration order so stdout and first-failure diagnostics match serial runs.
+  (def- verify-parity-steps ((ctx ParityCtx) (steps (list ParityStep)) (by-lbl (map str PreparedApp))
+                             (rm1a (map str SubRes)) (rm1b (map str SubRes)) (rm2 (map str SubRes))
+                             (has-sw bool) (has-kt bool)) -> i64 (!io !fs-ro !exec)
+    (if (null steps)
+      0
+      (let ((wd (ParityCtx-work-dir ctx)))
+        (match (car steps)
+          ((StepApp lbl _ _ _ _ _)
+           (verify-one-app ctx (get by-lbl lbl) rm1a rm1b rm2 has-sw has-kt))
+          ((StepStatus lbl rows)
+           (assert-turn-statuses (cat wd "/" lbl "/c11.atob") rows))
+          ((StepEffects lbl rows)
+           (assert-effect-checks (cat wd "/" lbl "/c11.atob") rows))
+          ((StepScroll lbl rows)
+           (assert-scroll-checks (cat wd "/" lbl "/c11.atob") rows)))
+        (verify-parity-steps ctx (cdr steps) by-lbl rm1a rm1b rm2 has-sw has-kt))))
+
+  ;; Execute all apps in `steps` across bounded compile/run pools and verify results in exact manifest order.
+  (def run-parity-batch ((ctx ParityCtx) (steps (list ParityStep))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((has-sw (not (equal (ParityCtx-swiftc ctx) "")))
+           (has-kt (not (or (equal (ParityCtx-kotlinc ctx) "")
+                            (equal (ParityCtx-java-bin ctx) "")
+                            (equal (ParityCtx-jar-bin ctx) ""))))
+           (prep (prepare-batch-apps ctx steps nil (map)))
+           (apps (car prep))
+           (by-lbl (cdr prep))
+           (rm1a (run-pool-map (parity-pool-jobs) (build-wave1-fast-jobs ctx apps nil)))
+           (rm1b (run-pool-map (parity-heavy-jobs) (build-wave1-heavy-jobs ctx apps has-sw has-kt nil)))
+           (rm2 (run-pool-map (parity-pool-jobs) (build-wave2-run-jobs ctx apps rm1a rm1b has-sw has-kt nil))))
+      (verify-parity-steps ctx steps by-lbl rm1a rm1b rm2 has-sw has-kt)))
+
   ;; Verify multi-unit coexistence (AppA + AppB in one Swift module and one Kotlin package).
-  (def check-multi-unit ((work-dir str) (swiftc str) (kotlinc str)) -> i64 (!io !fs !fs-ro !exec)
+  (def check-multi-unit ((work-dir str) (swiftc str) (kotlinc str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((d (cat work-dir "/multi_unit"))
-           (_ (run-ok (list "mkdir" "-p" d (cat d "/kt")) "mkdir multi_unit"))
+           (_ (sh/mkdir-p (cat d "/kt")))
            (src (read-file "bench/touch/workloads/w1_flex500.aln"))
            (sw-a (sw/swift-ok-src (sw/aot-compile-swift-src src (nc/make-swiftemitopts "AlphaApp" nil nil 2 63))))
            (sw-b (sw/swift-ok-src (sw/aot-compile-swift-src src (nc/make-swiftemitopts "BetaApp" nil nil 2 63))))
            (_ (write-file (cat d "/AlphaApp.swift") sw-a))
            (_ (write-file (cat d "/BetaApp.swift") sw-b))
-           (_ (run-ok (list swiftc "-swift-version" "6" "-strict-concurrency=complete" "-parse-as-library"
-                            "-emit-module" (cat d "/AlphaApp.swift") (cat d "/BetaApp.swift")
-                            "-module-name" "DualModule" "-o" (cat d "/DualModule.swiftmodule"))
-                      "swift multi-unit coexistence"))
            (kt-a (kt/kotlin-ok-files (kt/aot-compile-kotlin-src src (nc/make-kotlinemitopts "AlphaApp" "com.parity.dual" nil nil 2 63))))
            (kt-b (kt/kotlin-ok-files (kt/aot-compile-kotlin-src src (nc/make-kotlinemitopts "BetaApp" "com.parity.dual" nil nil 2 63))))
            (ps-a (write-kt-files (cat d "/kt") kt-a nil))
            (ps-b (write-kt-files (cat d "/kt") kt-b nil))
-           (_ (run-ok (append (list kotlinc "-d" (cat d "/dual.jar")) (append ps-a ps-b))
-                      "kotlin multi-unit coexistence")))
+           (rm (run-pool-map (parity-heavy-jobs)
+                 (list (sub-job "swift multi-unit coexistence"
+                         (list swiftc "-swift-version" "6" "-strict-concurrency=complete" "-parse-as-library"
+                               "-emit-module" (cat d "/AlphaApp.swift") (cat d "/BetaApp.swift")
+                               "-module-name" "DualModule" "-o" (cat d "/DualModule.swiftmodule")))
+                       (sub-job "kotlin multi-unit coexistence"
+                         (append (list kotlinc "-d" (cat d "/dual.jar")) (append ps-a ps-b)))))))
+      (require-job-ok rm "swift multi-unit coexistence")
+      (require-job-ok rm "kotlin multi-unit coexistence")
       (print "[PASS] multi-unit coexistence: Swift DualModule + Kotlin com.parity.dual zero collisions")
       0)))
