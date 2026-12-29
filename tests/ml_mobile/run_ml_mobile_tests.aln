@@ -116,6 +116,8 @@
      (list (list "speech ggml negatives") (list "speech logit_rules whisper.cpp golden") (list "speech silero stft basis")
            (list "speech whisper front end") (list "speech whisper standard vocab") (list "speech whisper official ggml")
            (list "speech silero official ggml") (list "speech meta tail mirror") (list "speech diff-ops") (list "whisper-state")
+           (list "speech empty native leaves" "[skip] speech diff-ops")
+           (list "speech lstm native room" "[skip] speech diff-ops")
            (list "speech silero vad e2e") (list "speech whisper e2e parity")
            (list "speech aarch64 e2e parity") (list "speech wasm single memory.grow") (list "speech wasm32 e2e")
            (list "speech alien ffi e2e") (list "speech:")))

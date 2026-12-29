@@ -130,6 +130,54 @@
         (cat "CONCAT 5 7\n" (cat (f32s->hex ca nil) (cat "\n" (cat (f32s->hex cb nil) (cat "\n" (f32s->hex cc nil))))))
         (cat "COPY 12\n" (cat (f32s->hex cc nil) (cat "\n" (f32s->hex cp nil)))))))
 
+  ;; A one-neuron LSTM puts the exact binary32 edge in its candidate gate, with other gates held at 1.
+  (def- tanh-edge-case ((bits i64)) -> str
+    (let* ((bias (list 100.0 100.0 (rn/f32-from-bits bits) 100.0))
+           (out (rs/ref-lstm (list 0.0) (list 0.0) (list 0.0) (zero-mat 4 2 nil) bias 1)))
+      (if (fx= (car out) 0) nil (error "reference tanh edge LSTM failed"))
+      (if (or (not (fx= bits 1091215650)) (fx= (rn/f32-bits (car (cdr (cdr out)))) 1065353215)) nil
+        (error "reference tanh predecessor must be one bit below 1"))
+      (if (or (not (fx= bits 1091215651)) (fx= (rn/f32-bits (car (cdr (cdr out)))) 1065353216)) nil
+        (error "reference tanh successor must be exactly 1"))
+      (bytes-concat (list "LSTM 1 1 1 0\n00000000\n00000000 00000000\n"
+                          (mat->hex (zero-mat 4 2 nil) nil) "\n" (f32s->hex bias nil) "\n"
+                          (f32s->hex (car (cdr out)) nil) "\n" (f32s->hex (cdr (cdr out)) nil)))))
+
+  ;; Pin the last finite-check scalar lanes, the exp cutoff's immediate predecessor, and the LSTM room limit.
+  (def- build-edge-cases () -> (list str)
+    (let* ((wm (rs/make-whispermeta 65 nil 40 41 46 47 32 48 0 0 nil 0 t nil 10 nil nil))
+           (wm66 (rs/make-whispermeta 66 nil 40 41 46 47 32 48 0 0 nil 0 t nil 10 nil nil))
+           (finite (car (gen-f32s 65 0.02 1201 nil)))
+           (tail-nan (append (car (gen-f32s 64 0.02 1201 nil)) (list (qnan))))
+           (tail-nan66 (append (car (gen-f32s 65 0.02 1201 nil)) (list (qnan))))
+           (tail-inf (append (car (gen-f32s 64 0.02 1201 nil)) (list (rn/f32-from-bits 2139095040))))
+           (sig (list (rn/f32-from-bits 3268407731) (rn/f32-from-bits 3268407732)
+                      (rn/f32-from-bits 3268407733)))
+           (out (rs/ref-sigmoid sig))
+           (x (zero-row 2047 nil)) (w (zero-mat 4 2048 nil))
+           (lstm (rs/ref-lstm x (list 0.0) (list 0.0) w nil 1))
+           (row1 (unit-row 2047 1.0 2047 nil)) (wh (list row1 row1 row1 row1))
+           (h1 (list (rn/f32-from-bits 1061353429)))
+           (lstm1 (rs/ref-lstm x h1 (list 0.0) wh nil 1)))
+      (if (and (fx= (car out) 0) (fx= (rn/f32-bits (car (cdr out))) 1)
+               (fx= (rn/f32-bits (cadr (cdr out))) 0) (fx= (car lstm) 0) (fx= (car lstm1) 0)) nil
+        (error "reference speech cutoff or LSTM limit moved"))
+      (list (fmt-lr-case wm (list 41) finite)
+            (fmt-lr-case wm (list 41) tail-nan)
+            (fmt-lr-case wm66 (list 41) tail-nan66)
+            (fmt-lr-case wm (list 41) tail-inf)
+            (cat "SIGMOID 3 0\n" (f32s->hex sig nil) "\n" (f32s->hex (cdr out) nil))
+            (tanh-edge-case 1091215650) (tanh-edge-case 1091215651)
+            (tanh-edge-case 3238699298) (tanh-edge-case 3238699299)
+            (tanh-edge-case 1091579059) (tanh-edge-case 1091579060) (tanh-edge-case 1091579061)
+            (tanh-edge-case 3239062707) (tanh-edge-case 3239062708) (tanh-edge-case 3239062709)
+            (bytes-concat (list "LSTM 2047 1 0 0\n" (f32s->hex x nil) "\n00000000 00000000\n"
+                                (mat->hex w nil) "\n" (f32s->hex (car (cdr lstm)) nil) "\n"
+                                (f32s->hex (cdr (cdr lstm)) nil)))
+            (bytes-concat (list "LSTM 2047 1 0 0\n" (f32s->hex x nil) "\n" (f32s->hex h1 nil) " 00000000\n"
+                                (mat->hex wh nil) "\n" (f32s->hex (car (cdr lstm1)) nil) "\n"
+                                (f32s->hex (cdr (cdr lstm1)) nil))))))
+
   ;; Format a CONV1D case with one input row of 16 channels and a width of 1, which the VAD program runs without the pool.
   (def- conv-one-case ((x (list f64)) (w (list (list f64))) (bias (? (list f64))) (rc i64)) -> str
     (let* ((c-out (len w)) (out (rs/ref-conv1d (list x) w bias 16 c-out 1 1 0)))
@@ -669,7 +717,7 @@
   ;; Write all differential op cases to path; returns total case count.
   (def emit-diff-vectors ((path str)) -> i64 !fs
     (let* ((cases (append (build-elem-cases) (append (build-dsp-cases) (build-split-cases) (append (build-attn-cases)
-        (build-whisper-rule-cases) (append (build-elem-boundaries) (build-whisper-boundaries))))))
+        (build-whisper-rule-cases) (append (build-elem-boundaries) (append (build-whisper-boundaries) (build-edge-cases)))))))
            (body (cat "COUNT " (cat (str (len cases)) (cat "\n" (cat (string-join cases "\n") "\n"))))))
       (write-file path body)
       (len cases))))
