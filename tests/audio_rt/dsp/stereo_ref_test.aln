@@ -136,12 +136,44 @@
 ;; ---- 4. Chorus and flanger ----
 (def- swing ((rate i64) (hz f64) (depth f64) (base f64) (c i64) (i i64)) -> f64
   (let ((w (f64/ (f64* (f64* 6.283185307179586 hz) (f64 i)) (f64 rate)))) (f64* (f64/ (f64 rate) 1000.0) (f64+ base (f64* depth (if (fx= c 0) (mp/sin w) (mp/cos w)))))))
-(def- modulated ((p sc/Program) (rate i64) (hz f64) (depth f64) (base f64) (fb f64) (mix f64)) -> bool
+;; With defaults enabled, the schedule supplies the knobs while the scalar model uses the specified settings.
+(def- modulated ((p sc/Program) (rate i64) (hz f64) (depth f64) (base f64) (fb f64) (mix f64) (defaults bool)) -> bool
   (let* ((n 2560) (l (hum n 0)) (r (hum n 1))
          (side (lambda ((x f64-vec) (c i64)) -> f64-vec
                  (let ((y (echo x (lambda ((i i64)) -> f64 (swing rate hz depth base c i)) (lambda ((i i64)) -> f64 fb) 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0)))) (sample-vector n (lambda ((i i64)) -> f64 (f64+ (f64* mix (f64-vec-ref y i)) (f64* (f64- 1.0 mix) (f64-vec-ref x i)))))))))
-    (both (outputs p rate 2 (constant-params (list (cons 0 hz) (cons 1 depth) (cons 2 base) (cons 3 fb) (cons 4 mix))) (list l r) n) (funcall side l 0) (funcall side r 1) 0.0002)))
-(def- t-modulated () -> bool (and (modulated (nst/chorus-program 48000 t) 48000 7.0 2.5 9.0 0.45 0.35) (modulated (nst/chorus-program 96000 nil) 96000 4.0 1.5 6.0 -0.3 0.6) (modulated (nst/flanger-program 44100 t) 44100 9.0 0.75 2.0 -0.7 0.3)))
+    (both (outputs p rate 2 (constant-params (if defaults nil (list (cons 0 hz) (cons 1 depth) (cons 2 base) (cons 3 fb) (cons 4 mix)))) (list l r) n) (funcall side l 0) (funcall side r 1) 0.0002)))
+(def- t-modulated () -> bool (and (modulated (nst/chorus-program 48000 t) 48000 7.0 2.5 9.0 0.45 0.35 nil) (modulated (nst/chorus-program 96000 nil) 96000 4.0 1.5 6.0 -0.3 0.6 nil) (modulated (nst/flanger-program 44100 t) 44100 9.0 0.75 2.0 -0.7 0.3 nil)))
+;; At 96 kHz the right chorus tap is near 45 ms. Its impulse must cross 4096 frames without clipping.
+(def- chorus-long-delay ((fused bool)) -> bool
+  (let* ((n 4608)
+         (impulse (lambda ((a f64)) -> f64-vec
+                    (sample-vector n (lambda ((i i64)) -> f64 (if (fx= i 0) a 0.0)))))
+         (l (funcall impulse 0.5)) (r (funcall impulse -0.75))
+         (p (nst/chorus-program 96000 fused))
+         (ps (list (cons 0 0.05) (cons 1 15.0) (cons 2 30.0) (cons 3 0.0) (cons 4 1.0)))
+         (ref (lambda ((x f64-vec) (c i64)) -> f64-vec
+                (echo x (lambda ((i i64)) -> f64 (swing 96000 0.05 15.0 30.0 c i))
+                        (lambda ((i i64)) -> f64 0.0) 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0)))))
+    (both (outputs p 96000 2 (constant-params ps) (list l r) n) (funcall ref l 0) (funcall ref r 1) 0.0005)))
+
+;; At frame 3000 both 10 Hz quadrature LFOs are negative enough to force a one-sample delay.
+(def- flanger-min-delay ((fused bool)) -> bool
+  (let* ((n 3072)
+         (impulse (lambda ((a f64)) -> f64-vec
+                    (sample-vector n (lambda ((i i64)) -> f64 (if (fx= i 3000) a 0.0)))))
+         (ps (list (cons 0 10.0) (cons 1 8.0) (cons 2 0.2) (cons 3 0.0) (cons 4 1.0)))
+         (out (outputs (nst/flanger-program 48000 fused) 48000 2 (constant-params ps)
+                       (list (funcall impulse 0.5) (funcall impulse -0.75)) n)))
+    (and (f64= (f64-vec-ref out 3000) 0.0) (f64= (f64-vec-ref out 3001) 0.5)
+         (f64= (f64-vec-ref out 3002) 0.0) (f64= (f64-vec-ref out (fx+ n 3000)) 0.0)
+         (f64= (f64-vec-ref out (fx+ n 3001)) -0.75) (f64= (f64-vec-ref out (fx+ n 3002)) 0.0))))
+
+;; Check the default settings and both delay extremes with each arithmetic profile.
+(def- t-modulated-settings ((fused bool)) -> bool
+  (and (modulated (nst/chorus-program 48000 fused) 48000 0.8 3.0 12.0 0.2 0.5 t)
+       (modulated (nst/flanger-program 48000 fused) 48000 0.35 2.0 2.5 0.5 0.5 t)
+       (chorus-long-delay fused)
+       (flanger-min-delay fused)))
 ;; ---- 5. Multiband ----
 (def- butter ((kind i64) (hz f64)) -> (list f64)
   (let* ((w (f64/ (f64* 6.283185307179586 hz) 48000.0)) (c (mp/cos w)) (al (f64/ (mp/sin w) (f64sqrt 2.0))) (a0 (f64+ 1.0 al)) (q (lambda ((x f64)) -> f64 (f64/ x a0))) (a1 (funcall q (f64* -2.0 c))) (a2 (funcall q (f64- 1.0 al))) (lo (f64- 1.0 c)) (hi (f64+ 1.0 c)))
@@ -176,4 +208,4 @@
     (and (both all (under g bl) (under g br) 0.00001) (f64> (gap (half all 0) (half all 1) 0 0.0) 0.05))))
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (and (t-levels t) (t-levels nil) (t-nodes t) (t-nodes nil)) (and (t-bank t) (t-bank nil)) (and (t-dynamics t) (t-dynamics nil)) (t-modulated) (and (t-multiband t) (t-multiband nil)) (and (t-convolution t) (t-convolution nil)) (t-shifter) (t-chain)) 1))
+  (first-fail (list (and (t-levels t) (t-levels nil) (t-nodes t) (t-nodes nil)) (and (t-bank t) (t-bank nil)) (and (t-dynamics t) (t-dynamics nil)) (t-modulated) (and (t-multiband t) (t-multiband nil)) (and (t-convolution t) (t-convolution nil)) (t-shifter) (t-chain) (and (t-modulated-settings t) (t-modulated-settings nil))) 1))

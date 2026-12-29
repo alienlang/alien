@@ -1,5 +1,12 @@
 ;;; tests/audio_rt/dsp/opus_parity_test.aln -- Live parity, conformance, interop, security fuzzer, and 0-ULP
 (import sh :as sh)
+(import ml.math_pure :as mp)
+(import audio_rt.sched :as sc)
+(import audio_rt.opus_dsp_kernels :as dspk)
+(import audio_rt_ref_helpers :only (start channel))
+(import audio_rt_test_helpers :only (rep-f))
+(import dsp.sample_helpers :only (sample-list lists-near))
+(import bridges.leaf_suite_helpers :only (map-l fold-l range-l))
 (import dsp.driver_helpers :only (compile-driver))
 (import dsp.opus_parity_test_support :only (run-suite-1-rc))
 (import dsp.opus_parity_test_interop :only (run-suite-2-interop))
@@ -18,7 +25,52 @@
   (let ((v (sh/getenv-or name "")))
     (if (equal v "") fallback v)))
 
-;; Run suites 4 and 5, plus the three comparator suites when a libopus build is staged (`have-ref`).
+;; The eight-tap synthesis filter is a 0.92-cutoff sinc under a Hann window.
+;; Use the squared-cosine form of Hann and normalize each phase independently for unit DC gain.
+(def- fir-phase ((phase i64) (factor i64)) -> (list f64)
+  (let* ((center (f64+ 3.5 (f64/ (f64 phase) (f64 factor))))
+         (raw (sample-list 0 8 (lambda ((k i64)) -> f64
+                 (let* ((u (f64- (f64 k) center)) (a (f64* 2.8902652413026098 u))
+                        (h (mp/cos (f64* 0.39269908169872414 u))))
+                   (f64* (f64* h h) (if (f64= a 0.0) 1.0 (f64/ (mp/sin a) a)))))))
+         (dc (fold-l (lambda ((a f64) (b f64)) -> f64 (f64+ a b)) 0.0 raw)))
+    (map-l (lambda ((x f64)) -> f64 (f64/ x dc)) raw)))
+
+;; An input impulse at s contributes tap 8+s-floor(j/factor) to output sample j.
+(def- response ((coeffs (list f64)) (n i64) (s i64)) -> f64
+  (let ((k (fx+ 8 (fx- s n))))
+    (if (and (fx>= k 0) (fx< k 8)) (nth k coeffs) 0.0)))
+
+;; The second impulse straddles the block boundary; compare both blocks sample by sample, in phase order.
+(def- resampler-impulses ((p sc/Program) (factor i64)) -> bool
+  (let* ((n (fx/ 480 factor))
+         (phases (map-l (lambda ((ph i64)) -> (list f64) (fir-phase ph factor)) (range-l factor)))
+         (x (sample-list 0 480 (lambda ((i i64)) -> f64
+               (cond ((fx= i 2) 0.75) ((fx= i (fx- n 1)) -0.5) (t 0.0)))))
+         (silence (rep-f 480 0.0 nil))
+         (a (sc/sched-process p (start p 48000) (list x) 480))
+         (b (sc/sched-process p (sc/schedout-state a) (list silence) 480))
+         (c (sc/sched-process p (sc/schedout-state b) (list silence) 480))
+         (want (lambda ((j i64)) -> f64
+                 (let ((h (nth (fxmod j factor) phases)) (i (fx/ j factor)))
+                   (f64- (f64* 0.75 (response h i 2)) (f64* 0.5 (response h i (fx- n 1))))))))
+    (and (fx= (sc/schedout-status a) (sc/ADSP-OK)) (fx= (sc/schedout-status b) (sc/ADSP-OK))
+         (fx= (sc/schedout-status c) (sc/ADSP-OK)) (lists-near (channel a 0) silence 0.000001)
+         (lists-near (channel b 0) (sample-list 0 480 want) 0.000001)
+         (lists-near (channel c 0) (sample-list 480 960 want) 0.000001))))
+
+;; Exercise all three integer ratios and both floating-point evaluation profiles.
+(def- resampler-profile ((fused bool)) -> bool
+  (and (resampler-impulses (dspk/adsp-opus-silk-resamp-8-to-48k fused) 6)
+       (resampler-impulses (dspk/adsp-opus-silk-resamp-12-to-48k fused) 4)
+       (resampler-impulses (dspk/adsp-opus-silk-resamp-16-to-48k fused) 3)))
+
+;; Count a mathematical reference mismatch as one failure in the parity suite.
+(def- run-silk-reference () -> i64 !io
+  (if (and (resampler-profile t) (resampler-profile nil)) 0
+    (progn (print "[FAIL] SILK resampler impulse and history") 1)))
+
+;; Run suites 4 through 6, plus the three comparator suites when a libopus build is staged (`have-ref`).
 (def- run-opus-parity ((have-ref bool) (opus-build str) (vec-dir str) (work str))
     -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((ref (if have-ref (build-ref-driver opus-build work) ""))
@@ -27,10 +79,11 @@
          (f3 (if have-ref (run-suite-3-vectors opus-build vec-dir work) 0))
          (f4 (run-suite-4-fuzz))
          (f5 (run-suite-5-dsp-0ulp work))
-         (tot (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) f5))))
+         (f6 (run-silk-reference))
+         (tot (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ f5 f6)))))
     (print (cat "=== opus_parity_test summary: fails=" (str tot)
                 (if have-ref (cat " (s1_rc=" (str f1) " s2_interop=" (str f2) " s3_rfc8251=" (str f3)) " (s1..s3=skipped")
-                " s4_fuzz20k=" (str f4) " s5_0ulp=" (str f5) ") ==="))
+                " s4_fuzz20k=" (str f4) " s5_0ulp=" (str f5) " s6_silk=" (str f6) ") ==="))
     (if (fx= tot 0) 0 1)))
 
 ;; Suite entrypoint for `opus_parity_test.aln` (for `alien --run main` and `run_audio_rt_tests.aln`).

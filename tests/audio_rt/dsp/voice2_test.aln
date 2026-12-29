@@ -5,8 +5,8 @@
 (import audio_rt.kernels_w5 :as kw5)
 (import audio_rt_test_helpers :only (first-fail rep-f))
 (import compiler.backend_helpers :only (check-backends))
-(import dsp.sample_helpers :only (sample-energy sample-list finite-p))
-(import audio_rt_ref_helpers :only (start channel first-sample repeat-block profile-cases region))
+(import dsp.sample_helpers :only (sample-energy sample-list sample-vector vec-samples lists-near finite-p))
+(import audio_rt_ref_helpers :only (start channel first-sample repeat-block profile-cases region at0 near-abs))
 ;; The undelayed far-end waveform is also the source of the mic echo.
 (def- far-sample ((k i64)) -> f64
   (let ((t0 (f64/ (f64 k) 16000.0)))
@@ -86,7 +86,83 @@
 ;; The slew limit is physical, not a backend parity property, and is rate independent.
 (def- t-agc-slew () -> bool
   (and (agc-slew 16000 t) (agc-slew 16000 nil) (agc-slew 32000 t) (agc-slew 48000 nil)))
+;; Evaluate the documented second-order transfer function in binary64 over the whole signal.
+(def- filter-samples ((x f64-vec) (b (list f64)) (a (list f64)) (i i64) (y1 f64) (y2 f64) (out !f64-vec)) -> f64-vec
+  (if (fx= i (f64-vec-len x)) out
+    (let ((u (f64+ (f64* (nth 0 b) (at0 x i))
+                   (f64+ (f64* (nth 1 b) (at0 x (fx- i 1))) (f64* (nth 2 b) (at0 x (fx- i 2))))))
+          (v (f64+ (f64* (nth 0 a) y1) (f64* (nth 1 a) y2))))
+      (let ((y (f64- u v)))
+        (filter-samples x b a (fx+ i 1) y y1 (f64-vec-set out i y))))))
+
+;; Compare 8 kHz samples in order, then the 48-sample overlap retained for the next FFT window.
+(def- decimated-ok ((st sc/SchedState) (ref f64-vec) (off i64) (factor i64)) -> bool
+  (let* ((want (lambda ((i i64)) -> f64 (f64* 32768.0 (at0 ref (fx+ off (fx* i factor))))))
+         (ds (region st "agc_ds80")) (tail (region st "agc_ds_old")))
+    (and (lists-near (vec-samples ds 0 80) (sample-list 0 80 want) 0.002)
+         (lists-near (vec-samples tail 0 48) (sample-list 32 80 want) 0.002))))
+
+;; WebRTC AGC2 DownSampler: use impulses off the decimation grid and across the callback boundary.
+(def- agc-downsample ((rate i64) (fused bool) (b (list f64)) (a (list f64))) -> bool
+  (let* ((n (fx/ rate 100)) (end (fx* 2 n))
+         (input (sample-vector end (lambda ((i i64)) -> f64
+                    (cond ((fx= i (fx- n 2)) 0.0625) ((fx= i (fx- n 1)) -0.125)
+                          ((fx= i (fx+ n 1)) 0.015625) ((fx= i (fx/ n 2)) -0.03125) (t 0.0)))))
+         (ref (filter-samples input b a 0 0.0 0.0 (f64-vec-make end 0.0)))
+         (p (kw5/agc2-standalone rate fused))
+         (prob (rep-f n 0.0 nil))
+         ;; The first nonzero block seeds noise energy without running the downsampler.
+         (warm (sc/sched-process p (start p rate) (list (rep-f n 0.001 nil) prob) n))
+         (o0 (sc/sched-process p (sc/schedout-state warm) (list (vec-samples input 0 n) prob) n))
+         (o1 (sc/sched-process p (sc/schedout-state o0) (list (vec-samples input n end) prob) n)))
+    (and (fx= (sc/schedout-status o0) (sc/ADSP-OK)) (fx= (sc/schedout-status o1) (sc/ADSP-OK))
+         (decimated-ok (sc/schedout-state o0) ref 0 (fx/ rate 8000))
+         (decimated-ok (sc/schedout-state o1) ref n (fx/ rate 8000)))))
+
+;; The rates correspond to factors 2, 4 and 6. Coefficients are from WebRTC's down_sampler.cc.
+(def- t-agc-downsample ((fused bool)) -> bool
+  (and (agc-downsample 16000 fused (list 0.1455 0.2911 0.1455) (list -0.6698 0.2520))
+       (agc-downsample 32000 fused (list 0.0462 0.0924 0.0462) (list -1.3066 0.4915))
+       (agc-downsample 48000 fused (list 0.0226 0.0452 0.0226) (list -1.5320 0.6224))))
+
+;; The updated gain and confidence budget are visible in the same block that measured speech.
+(def- gain-state-ok ((o sc/SchedOut) (db f64) (remaining f64)) -> bool
+  (let ((st (sc/schedout-state o)))
+    (and (fx= (sc/schedout-status o) (sc/ADSP-OK))
+         (near-abs (f64-vec-ref (region st "agc_f") 5) db 0.000002)
+         (f64= (f64-vec-ref (region st "agc_i") 0) remaining))))
+
+;; Convert endpoint gains from dB, then verify each output frame against a linear amplitude ramp.
+(def- ramp-ok ((o sc/SchedOut) (x (fn (i64) f64)) (db0 f64) (db1 f64)) -> bool
+  (let* ((to-ratio (lambda ((db f64)) -> f64 (mp/exp (f64* (mp/log 10.0) (f64/ db 20.0)))))
+         (g0 (funcall to-ratio db0)) (g1 (funcall to-ratio db1))
+         (want (lambda ((i i64)) -> f64
+                  (f64+ g0 (f64* (f64- g1 g0) (f64/ (f64 i) 160.0)))))
+         (y (channel o 0)))
+    (and (fx= (sc/schedout-status o) (sc/ADSP-OK))
+         (fx= (len y) 160)
+         (lists-near (sample-list 0 160 (lambda ((i i64)) -> f64 (f64/ (nth i y) (funcall x i))))
+                     (sample-list 0 160 want) 0.00001))))
+
+;; Quiet input avoids limiting and requests extra gain. Speech below 0.9 pauses the gain increase.
+(def- t-agc-ramp ((fused bool)) -> bool
+  (let* ((p (kw5/agc2-standalone 16000 fused))
+         (x (lambda ((i i64)) -> f64 (case (fxmod i 4) (0 0.0009765625) (1 -0.00048828125)
+                                      (2 0.000244140625) (else -0.0009765625))))
+         (audio (sample-list 0 160 x))
+         (step (lambda ((st sc/SchedState) (prob f64)) -> sc/SchedOut
+                 (sc/sched-process p st (list audio (rep-f 160 prob nil)) 160)))
+         (a (funcall step (start p 16000) 0.925))
+         (b (funcall step (sc/schedout-state a) 0.875))
+         (c (funcall step (sc/schedout-state b) 0.925))
+         (d (funcall step (sc/schedout-state c) 0.0)))
+    (and (gain-state-ok a 8.03 1190.0) (gain-state-ok b 8.03 1190.0) (gain-state-ok c 8.06 1180.0)
+         ;; The audio ports read out the previous 10 ms block.
+         (lists-near (channel a 0) (rep-f 160 0.0 nil) 0.000001)
+         (ramp-ok b x 8.0 8.03) (ramp-ok c x 8.03 8.03) (ramp-ok d x 8.03 8.06))))
 ;; Main entry point.
 (def main () -> i64
   (first-fail (list (t-agc2-backends) (t-aec-backends-and-erle) (t-w10b-backends)
-                    (t-agc2-overflow-recovery) (t-agc-slew)) 1))
+                    (t-agc2-overflow-recovery) (t-agc-slew)
+                    (and (t-agc-downsample t) (t-agc-downsample nil))
+                    (and (t-agc-ramp t) (t-agc-ramp nil))) 1))
