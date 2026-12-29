@@ -1,0 +1,97 @@
+;;; Observer set, quarantine and large table checks.
+
+(module native_aux_obs
+  (import aux_obs :as aux)
+  (import native_aux_fixtures :as fx)
+  (import native_aux_checks)
+  (export g-obs g-obs-large)
+
+  ;; Add distinct observer names in numeric order.
+  (def- obs-fill ((s aux/ObsSet) (i i64) (n i64)) -> aux/ObsSet
+    (if (fx>= i n) s (obs-fill (car (aux/obs-set-add s (cat "n" (str i)))) (fx+ i 1) n)))
+
+  ;; Quarantine entries for names q0 onward.
+  (def- quar-fill ((t aux/QuarTable) (i i64) (n i64)) -> aux/QuarTable
+    (if (fx>= i n) t (quar-fill (aux/unmap-quarantine-mark t (cat "q" (str i)) "0123456789abcdef") (fx+ i 1) n)))
+
+  ;; 1 if the table blocks that edition of the name, 0 if not, and -1 if there is no table.
+  (def- blocked ((q (? aux/QuarTable)) (name (? str)) (ed (? str))) -> i64
+    (cond ((null q) -1) ((aux/unmap-quarantine-is-edition-blocked q name ed) 1) (t 0)))
+
+  ;; ADMR framing, status tables, cursor bounds, the observer set, and quarantine.
+  (def g-obs () -> bool
+    (let* ((reply (fx/admr 914 (bytes-byte 0)))
+           (bad-crc (cat (sub reply 0 16) (fx/rep 0 5)))
+           (full (obs-fill (aux/obs-set-new) 0 64))
+           (dup (aux/obs-set-add full "n3"))
+           (nul-name (cat "a" (cat (bytes-byte 0) "b")))
+           (nul-twice (aux/obs-set-add (car (aux/obs-set-add (aux/obs-set-new) nul-name)) nul-name))
+           (nul-reindexed (aux/obs-set-reindex (car nul-twice)))
+           (list-body (cat (fx/mv-span 5 "seg-1-0.adms")
+                           (cat (fx/mv-span 5 (fx/rep 120 64)) (fx/mv-span 5 "log-2.adml"))))
+           (strict (aux/obs-set-add-mv-list (aux/obs-set-new) list-body 0 3 t))
+           (loose (aux/obs-set-add-mv-list (aux/obs-set-new) list-body 0 3 nil))
+           (malformed (aux/obs-set-add-mv-list (aux/obs-set-new) (fx/mv-span 6 "x") 0 1 t))
+           (q64 (quar-fill (aux/quar-table-new) 0 64))
+           (q-over (aux/unmap-quarantine-mark q64 "one-more" "0123456789abcdef"))
+           (q-long (aux/unmap-quarantine-mark (aux/quar-table-new) (fx/rep 97 241) (fx/rep 98 17)))
+           (q-long2 (aux/unmap-quarantine-mark q-long (fx/rep 97 241) (fx/rep 98 17)))
+           (state (aux/make-quarstate (aux/quar-table-new) (aux/quar-table-new) (aux/quar-table-new)))
+           (own (aux/db-mark-unmap-quar state (aux/make-quarhandle "db" "0123456789abcdef" t)))
+           (fb (aux/db-mark-unmap-quar state (aux/make-quarhandle "db" "0123456789abcdef" nil)))
+           (prefix (cat (fx/mv-list 2) (nested-list 2)))
+           (seeded (aux/make-obsset (list nul-name "b") 64 128))
+           (duplicate (aux/obs-set-add seeded "a")))
+      (checks
+        ;; The header check is framing only, so an unknown status still parses.
+        (aux/aux-parse-admr-header ((fx/admr 999999 (fx/rep 0 3)) :some) (bad-crc nil)
+                                   ((sub reply 0 20) nil)
+                                   ((fx/frame "ADMQ" 0 (bytes-byte 0)) nil))
+        (aux/aux-map-admr-status (914 -6) (110 -10) (999 -2) (515 -10))
+        (aux/aux-map-vec-status (908 -3) (106 -1))
+        (aux/aux-map-abi-err (-15 -16))
+        (aux/aux-next-pow2-cap (0 2 128 536870912 128) (128 130 128 536870912 256)
+                               (300 400 8 448 448) (0 449 8 448 -1))
+        ;; Sixteen nonempty lists skip, the seventeenth does not, and an empty list is free.
+        (fx> ((aux/aux-mv-skip (nested-list 16) 0) 0 t))
+        (aux/aux-mv-skip ((nested-list 17) 0 -1) ((cat (fx/mv-list 0) "x") 0 5) ((bytes-byte 8) 0 -1)
+                         ;; A sibling after a nested list must be checked before returning the outer offset.
+                         ((cat prefix (bytes-byte 0)) 0 (fx+ (len prefix) 1))
+                         ((cat prefix (bytes-byte 8)) 0 -1))
+        ;; Growth happens before the duplicate probe at 64 names.
+        (:obs (full :count 64 :cap 64 :ht-cap 128))
+        (:add (dup :dup t :count 64 :cap 64 :ht-cap 256) ((aux/obs-set-add full nil) :dup t)
+              ((aux/obs-set-add full "") :dup t)
+              ((aux/obs-set-add full (fx/rep 97 64)) :dup t) (nul-twice :count 2))
+        (:obs (nul-reindexed :items (list "a" "a")))
+        (:add ((aux/obs-set-add nul-reindexed "a") :count 2)
+              (duplicate :dup t :items (list "a" "b") :count 2))
+        (:obs (seeded :cap 64 :ht-cap 128) ((aux/obs-set-free full) :count 0)
+              ((aux/obs-set-reindex full) :count 64))
+        (:add (strict :err 0 :count 2) (loose :err 0 :count 1) (malformed :err -2)
+              ((aux/obs-set-add-mv-list (aux/obs-set-new) (fx/mv-span 6 "x") 0 1 nil) :err 0)
+              ((aux/obs-set-add-mv-list full list-body 0 -3 t) :err 0))
+        ;; Overflow latches and then blocks names the table never held.
+        (aux/quartable-overflow (q64 nil) (q-over t))
+        (blocked (q-over "never-seen" "0123456789abcdef" 1))
+        (len ((aux/quartable-entries q-long) 1) ((aux/quartable-entries q-long2) 2)
+             ((car (car (aux/quartable-entries q-long))) 240))
+        (blocked (q64 "q3" "" 0) (q64 nil nil 0) (q64 "q3" nil 1) (q64 "q3" "fedcba9876543210" 0))
+        (len ((aux/quartable-entries (aux/unmap-quarantine-mark q64 "" "x")) 64))
+        (blocked ((aux/quarstate-process own) "db" nil 1) ((aux/quarstate-store own) "db" nil 1)
+                 ((aux/quarstate-fallback own) "db" nil 0) ((aux/quarstate-fallback fb) "db" nil 1))
+        (len ((aux/quartable-entries (aux/quarstate-process (aux/db-mark-unmap-quar state nil)))
+              0)))))
+
+  ;; n nonempty lists around one null.
+  (def- nested-list ((n i64)) -> str
+    (if (fx<= n 0) (bytes-byte 0) (cat (fx/mv-list 1) (nested-list (fx- n 1)))))
+
+  ;; Verify large insertion, lookup and traversal on both native and Wasm32.
+  (def g-obs-large () -> bool
+    (let* ((n 15001) (s (obs-fill (aux/obs-set-new) 0 n)) (dup (aux/obs-set-add s "n15000"))
+           (names (aux/obsset-items s)))
+      (checks (:add (dup :dup t :count n)) (len (names n))
+              (car (names "n0") ((reverse names) "n15000")))))
+
+)

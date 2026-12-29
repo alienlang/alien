@@ -1,0 +1,39 @@
+;;; A read-only open over an unflushed row.
+
+(module web_sdk_power_readonly
+  (export read-only-part read-only-call read-only-ok)
+
+  ;; A read-only open shows the row that a killed Worker left unflushed. It flushes nothing, and calls only the two rows
+  ;; flushed that its manifest calls durable.
+  (def read-only-part () -> (list any)
+    '(
+      (bind "runReadOnly"
+        (async-callback ("cfg")
+          ( (bind "o" (call (ref "mkOpfs")))
+            (await (call (ref "createOn") (ref "o") (ref "cfg")))
+            (await (call (ref "session") (ref "o") (ref "cfg") (object (entry "why" "") (entry "gen" (big "0")) (entry "wrote" (new (ref "Set"))) (entry "safe" (new (ref "Set")))) (array 1 2)))
+            (bind "h" (call (ref "hostOn") (ref "o") (ref "cfg")))
+            (bind "db" (await (call (ref "openOn") (ref "h") (ref "cfg") (big "0"))))
+            (await (call (field (ref "h") "write") (field (ref "db") "dbId") (array (call (ref "note") 3))))
+            (bind "s" (field (call (field (ref "h") "getDbInternalForTest") (field (ref "db") "dbId")) "session"))
+            (bind "o2" (call (ref "opfsOf") (call (ref "copyDir") (field (ref "o") "root") (false))))
+            (call (field (ref "o2") "putRawFile")
+              (interpolate (ref "OPFS_ROOT_DIR") "/" (field (ref "s") "encName") "/ed-" (field (ref "s") "edId") "/.write-failed")
+              (new (ref "Uint8Array") 1))
+            (bind "h2" (call (ref "hostOn") (ref "o2") (ref "cfg")))
+            (bind "ro" (await (call (field (ref "h2") "open") (object (entry "name" "Power") (entry "profile" "core")))))
+            (bind "r" (await (call (ref "rowOf") (ref "h2") (field (ref "ro") "dbId") 3)))
+            (bind "f" (await (call (field (ref "h2") "flush") (field (ref "ro") "dbId"))))
+            (return
+              (and (and (field (ref "ro") "readOnly") (call (ref "rowGood") (ref "r") 3))
+                (and (same (field (ref "f") "flushedLsn") (big "2")) (same (field (ref "o2") "flushCount") 0)))))))))
+
+  (def read-only-call () -> any
+    '(call (ref "runReadOnly") (object (entry "profile" "core") (entry "mod" (ref "coreWasmMod")) (entry "mode" "normal") (entry "seal" (null)))))
+
+  ;; True when the last result is true.
+  (def read-only-ok ((out (vec any))) -> bool !io
+    (or (eq (at out (fx- (len out) 1)) '__sjson_true)
+        (progn (print "  [FAIL] a read-only open flushes, or calls unflushed rows flushed") nil)))
+
+)

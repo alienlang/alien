@@ -1,0 +1,49 @@
+;;; Vector serve loops, rebuild and drop checks.
+
+(module native_aux_vec_serve
+  (import aux_vec :as vc)
+  (import native_aux_fixtures :as fx)
+  (import native_aux_checks)
+  (import native_aux_vec_helper)
+  (export g-vec-serve)
+
+  ;; Serve-loop hints, rebuild and drop counters, and retirement failures.
+  (def g-vec-serve () -> bool
+    (let* ((s (vc/vec-state-new))
+           (serve (vc/vecstate-with-use-r1 s nil))
+           (served (reopen (fx/vec-host) serve 0))
+           (hint (lambda ((st i64) (n i64)) -> (vc/VecHost !pure)
+                   (vc/vechost-with-serve-vec
+                     (fx/vec-host)
+                     (lambda ((_s vc/VecState) (_o i64) (_b str) (_x i64) (_m str) (_a i64))
+                       -> (pair i64 i64) (cons st n)))))
+           (negative (reopen (hint 0 -15) serve 0))
+           (tiny (reopen (hint 0 20) serve 0))
+           (huge (reopen (hint 0 513) serve 0))
+           (mismatch (reopen (vc/vechost-with-read-engine
+                               (fx/vec-host)
+                               (lambda ((_s vc/VecState) (_c i64)) -> vc/VecEngineReply
+                                 (fx/vec-reply (fx/admr-null 0))))
+                             serve 0))
+           (old-row (vc/make-vecmapped 2 "vec-import-9-3" "" 3 80 55))
+           (with-old (vc/vecstate-with-mapped-cap (vc/vecstate-with-mapped s (list old-row)) 8))
+           (receipt (op-with (fx/vec-reply (fx/vec-receipt 2 9 "vec-import-9-3"))))
+           (rebuilt (vc/db-vec-rebuild receipt with-old 3))
+           (dropped (vc/db-vec-drop (op-with (fx/vec-reply (fx/vec-drop-receipt "vec-import-9-3")))
+                                    with-old 3))
+           (stuck (vc/db-vec-rebuild (revoke-stuck receipt) with-old 3))
+           (drop-body (sub (fx/vec-drop-receipt "") 16 (fx- (len (fx/vec-drop-receipt "")) 4)))
+           (trailing (vc/db-vec-drop (op-with (fx/vec-reply (fx/admr 0 (cat drop-body "x")))) s 3))
+           (missing (vc/db-vec-rebuild (op-with (vc/make-vecenginereply 0 nil -1 nil "")) s 3)))
+      (checks
+        (:vec (served :status 0 :heap 1)
+              ;; The serve hint maps through the ABI table, stub included.
+              (negative :status -16) (tiny :status -14 :lifecycle 5) (huge :status -14)
+              (mismatch :status -14 :lifecycle 5)
+              ;; Rebuild reverses its wire counters; drop retires the same row.
+              (rebuilt :status 0 :live 9 :shards 2 :mapped 0) (dropped :status 0 :mapped 0)
+              (stuck :status -21 :live 9 :mapped 1) (trailing :status -14) (missing :status -17)
+              ((vc/db-vec-drop (fx/vec-host) s 0) :status -1)
+              ((vc/db-vec-rebuild (fx/vec-host) nil 3) :status -1)))))
+
+)

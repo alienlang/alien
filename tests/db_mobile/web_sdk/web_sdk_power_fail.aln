@@ -1,0 +1,66 @@
+;;; Opens that cannot flush what they build on.
+
+(module web_sdk_power_fail
+  (export fail-part)
+
+  ;; An open that cannot flush what it builds on changes no slot and no log: the slot that a killed open wrote, the log with the
+  ;; rows of a killed session, and that log and an older one after an older build. It fails with persist-failed when it must
+  ;; write, and is read-only with degraded durability when it need not. Later opens are read-only too, or fail with
+  ;; durability-unavailable. Every read-only one shows all written rows.
+  (def fail-part () -> (list any)
+    '(
+      (bind "slotsAndLogs"
+        (callback ("dir")
+          ( (bind "out" "")
+            (each (items "k" "n") (field (ref "dir") "children")
+              ( (branch (same (field (ref "n") "kind") "directory") ((set (ref "out") (add (ref "out") (call (ref "slotsAndLogs") (ref "n")))))
+                  ( (branch (call (field (pattern "^(manifest\\.|log-)" "") "test") (ref "k"))
+                      ((set (ref "out") (interpolate (ref "out") (ref "k") ":" (call (field (call (field (ref "Buffer") "from") (field (ref "n") "pending")) "toString") "base64") ";"))) ())))))
+            (return (ref "out")))))
+      (bind "openResult"
+        (async-callback ("o" "cfg" "optional" "told")
+          ( (bind "h" (call (ref "hostOn") (ref "o") (ref "cfg"))) (bind "db" (null))
+            (attempt ((set (ref "db") (await (call (ref "openOn") (ref "h") (ref "cfg") (big "0") (ref "optional")))))
+              "e" ((return (field (ref "e") "code"))) () "catch")
+            (bind "out" (choose (and (field (ref "db") "readOnly") (field (ref "db") "durabilityDegraded")) "read-only" "writable"))
+            (each "i" (field (ref "told") "wrote")
+              ( (branch (call (ref "rowGood") (await (call (ref "rowOf") (ref "h") (field (ref "db") "dbId") (ref "i"))) (ref "i")) ()
+                  ((set (ref "out") (interpolate "no row " (ref "i")))))))
+            (await (call (field (ref "h") "close") (field (ref "db") "dbId")))
+            (return (ref "out")))))
+      (bind "stopsAs"
+        (async-callback ("root" "name" "cfg" "told" "optional")
+          ( (bind "o" (call (ref "opfsOf") (call (ref "copyDir") (ref "root") (false)))) (bind "was" (call (ref "slotsAndLogs") (field (ref "o") "root")))
+            (call (field (field (ref "o") "failFlush") "set") (ref "name") (call (ref "domErr") "IOError" "flush"))
+            (bind "first" (await (call (ref "openResult") (ref "o") (ref "cfg") (ref "optional") (ref "told"))))
+            (call (field (field (ref "o") "failFlush") "clear"))
+            (bind "reads" (await (call (ref "openResult") (ref "o") (ref "cfg") (true) (ref "told"))))
+            (bind "writes" (await (call (ref "openResult") (ref "o") (ref "cfg") (false) (ref "told"))))
+            (return
+              (and (and (same (ref "first") (choose (ref "optional") "read-only" "persist-failed")) (same (ref "reads") "read-only"))
+                (and (same (ref "writes") "durability-unavailable") (same (call (ref "slotsAndLogs") (field (ref "o") "root")) (ref "was"))))))))
+      (bind "openStops"
+        (async-callback ("root" "name" "cfg" "told")
+          ((return (and (await (call (ref "stopsAs") (ref "root") (ref "name") (ref "cfg") (ref "told") (false))) (await (call (ref "stopsAs") (ref "root") (ref "name") (ref "cfg") (ref "told") (true))))))))
+      (bind "runFails"
+        (async-callback ("cfg")
+          ( (bind "o" (call (ref "mkOpfs"))) (bind "s1" (array)) (bind "s2" (array)) (bind "bad" "")
+            (bind "told" (object (entry "why" "") (entry "gen" (big "0")) (entry "wrote" (new (ref "Set"))) (entry "safe" (new (ref "Set")))))
+            (await (call (ref "createOn") (ref "o") (ref "cfg")))
+            (call (ref "watch") (ref "o") (ref "s1") (ref "told"))
+            (await (call (ref "session") (ref "o") (ref "cfg") (ref "told") (array 1 "flush" 2)))
+            (bind "slots" (call (field (ref "s1") "filter") (callback ("s") ((return (call (field (field (ref "s") "at") "startsWith") "flush manifest."))))))
+            (bind "slot" (field (ref "slots") (sub (field (ref "slots") "length") 1)))
+            (bind "a" (field (ref "s1") (sub (field (ref "s1") "length") 1)))
+            (bind "o2" (call (ref "opfsOf") (call (ref "copyDir") (field (ref "a") "root") (false)))) (bind "told2" (call (ref "copyTold") (field (ref "a") "told")))
+            (call (ref "watch") (ref "o2") (ref "s2") (ref "told2"))
+            (await (call (ref "session") (ref "o2") (ref "cfg") (ref "told2") (array 7)))
+            (bind "last" (field (ref "s2") (sub (field (ref "s2") "length") 1)))
+            (bind "b" (call (ref "logsAsIn") (field (ref "last") "root") (field (ref "a") "root")))
+            (branch (await (call (ref "openStops") (field (ref "slot") "root") (call (field (field (ref "slot") "at") "slice") 6) (ref "cfg") (field (ref "slot") "told"))) () ((set (ref "bad") "slot")))
+            (branch (await (call (ref "openStops") (field (ref "a") "root") "log-2.adml" (ref "cfg") (field (ref "a") "told"))) () ((set (ref "bad") "log")))
+            (branch (await (call (ref "openStops") (ref "b") "log-2.adml" (ref "cfg") (field (ref "last") "told"))) () ((set (ref "bad") "older log")))
+            (branch (await (call (ref "openStops") (ref "b") "log-3.adml" (ref "cfg") (field (ref "last") "told"))) () ((set (ref "bad") "newer log")))
+            (return (ref "bad")))))))
+
+)

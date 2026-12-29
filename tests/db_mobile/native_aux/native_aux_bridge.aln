@@ -1,0 +1,43 @@
+;;; Store ids, query tags and hint emission checks.
+
+(module native_aux_bridge
+  (import aux_bridge :as br)
+  (import native_aux_fixtures :as fx)
+  (import native_aux_checks)
+  (export g-bridge)
+
+  ;; The expected store-id alphabet, stated independently of the library validator.
+  (def- store-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122)) (fx= c 45) (fx= c 95)))
+
+  ;; Every single byte against both bridge alphabets.
+  (def- bridge-bytes ((c i64)) -> bool
+    (or (fx> c 255)
+        (and (fx= (br/bridge-validate-store-id (bytes-byte c)) (if (store-byte-p c) 0 -1))
+             (equal (br/bridge-query-tag-valid-p (bytes-byte c))
+                    (or (store-byte-p c) (fx= c 46) (fx= c 58)))
+             (bridge-bytes (fx+ c 1)))))
+
+  ;; A hint callback for requests that must not reach it.
+  (def- no-hint ((_s str) (_q str) (_g i64)) -> i64 (error "hint must not fire"))
+
+  ;; Store ids, query tags, and hint emission.
+  (def g-bridge () -> bool
+    (checks
+      (bridge-bytes (1 t))
+      (br/bridge-validate-store-id (nil -1) ("" -1) ((fx/rep 97 64) 0) ((fx/rep 97 65) -1)
+                                   ((cat "caf" (cat (bytes-byte 195) (bytes-byte 169))) -1)
+                                   ((cat "ok" (cat (bytes-byte 0) "///")) 0))
+      (br/bridge-query-tag-valid-p (".a:b_c-d." t) ("a..b" nil) (".." nil) ((fx/rep 97 64) t)
+                                   ((fx/rep 97 65) nil) (nil nil))
+      (br/bridge-emit-hint ("store-1" "q:1" 42 nil 0)
+                           ("store-1" "q:1" 42
+                            (lambda ((s str) (q str) (g i64)) -> i64
+                              (if (and (equal s "store-1") (equal q "q:1") (fx= g 42))
+                                0
+                                (error "hint arguments changed")))
+                            0)
+                           ("bad/id" "q" 1 no-hint -1) ("ok" "a..b" 1 no-hint -1))))
+
+)

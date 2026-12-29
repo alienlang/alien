@@ -1,0 +1,39 @@
+;;; Vector metadata encoding and heap preparation checks.
+
+(module native_aux_vec_meta
+  (import aux_vec :as vc)
+  (import native_aux_checks)
+  (import native_aux_vec_helper)
+  (export g-vec-meta)
+
+  ;; Metadata encoding, the one-use binding, and heap preparation at the ceiling.
+  (def g-vec-meta () -> bool
+    (let* ((meta (vc/vec-encode-meta 64 7 3 2 100 4294967299 "vec-import-0-3"))
+           (pending (vc/make-pendingbind 77 7 "vec-import-0-3"))
+           (spent (vc/vec-consume-pending-bind pending 77 7 meta))
+           (s (vc/vec-state-new))
+           (full (vc/vecstate-with-heap-cap (vc/vecstate-with-heap s (heap-rows 1 448)) 448))
+           (grown (vc/vec-heap-prepare s 3 nil))
+           (consumed (lambda ((p vc/PendingBind) (tok i64) (inc i64) (m (? str))) -> i64
+                       (cdr (vc/vec-consume-pending-bind p tok inc m)))))
+      (checks
+        (:frame (meta :is :some :len 50))
+        (bytes-u32-at (meta 0 7) (meta 8 3) (meta 16 2) (meta 24 100) (meta 32 3))
+        (sub (meta 36 50 "vec-import-0-3"))
+        (vc/vec-encode-meta (35 7 3 2 100 0 "x" nil) (65537 7 3 2 100 0 "x" nil)
+                            (36 7 3 2 100 0 "x" nil)
+                            (36 7 3 2 100 0 "" :some) (64 7 3 2 100 0 nil nil))
+        (cdr (spent 1))
+        (vc/pendingbind-name ((car spent) nil))
+        (vc/pendingbind-tok ((car spent) 77))
+        (consumed ((car spent) 77 7 meta 0) (pending 78 7 meta 0) (pending 77 8 meta 0)
+                  (pending 77 7 (sub meta 0 36) 0)
+                  (pending 77 7 nil 0))
+        (vc/vec-bind-incarnation-reply (t 0 0 1) (t 0 -15 0) (nil 0 -4 0) (t -14 -15 -14))
+        (cdr (grown t))
+        (vc/vecstate-heap-cap ((car grown) 8))
+        (cdr ((vc/vec-heap-prepare full 999 t) t)
+             ((vc/vec-heap-prepare full 448 nil) t)
+             ((vc/vec-heap-prepare full 449 nil) nil)))))
+
+)

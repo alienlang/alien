@@ -1,0 +1,89 @@
+;;; Assertion macros for the native auxiliary parity checks.
+
+(module native_aux_checks
+  (import aux_obs :as aux)
+  (import aux_sync :as sy)
+  (import aux_vec :as vc)
+  (export checks field)
+
+  ;; Number of items of a proper list, or -1 for anything else (used at macro-expansion time only).
+  (def- size-of (x)
+    (cond ((null x) 0)
+          ((pairp x) (let ((n (size-of (cdr x)))) (if (fx< n 0) -1 (fx+ n 1))))
+          (t -1)))
+
+  ;; Test that expression e has the value want: nil, exactly t, or anything that is not nil for :some.
+  (def- claim (e want)
+    (cond ((null want) `(null ,e)) ((eq want t) `(equal ,e t)) ((eq want ':some) `(not (null ,e)))
+          ((fixnump want) `(fx= ,e ,want)) (t `(equal ,e ,want))))
+
+  ;; Read field k of the result e of the given kind. An :add result is the pair of a set and whether
+  ;; the name was there, or an error code; its other fields are those of the set.
+  (defmacro field (kind k e)
+    (let* ((set (if (eq kind ':add) `(car ,e) e))
+           (sync `(sy/syncresult-state ,e))
+           (vec `(vc/vecresult-state ,e))
+           (code (assoc k (case kind
+                   ((:obs :add) `((:dup (cdr ,e)) (:err (cdr ,e))
+                                  (:count (aux/obs-set-count ,set)) (:cap (aux/obsset-cap ,set))
+                                  (:ht-cap (aux/obsset-ht-cap ,set))
+                                  (:items (aux/obsset-items ,set))))
+                   ((:frame) `((:is ,e) (:len (len ,e))
+                               (:lsn (sy/syncframe-lsn ,e))
+                               (:bytes (sy/syncframe-bytes ,e))
+                               (:flush (sy/syncframe-flush ,e))))
+                   ((:sync) `((:status (sy/syncresult-status ,e))
+                              (:out-len (sy/syncresult-out-len ,e))
+                              (:pending (sy/syncstate-pending ,sync))
+                              (:appended (sy/syncstate-appended-lsn ,sync))
+                              (:flushed (sy/syncstate-flushed-lsn ,sync))
+                              (:log (sy/syncstate-active-log-seq ,sync))
+                              (:next-log (sy/syncstate-next-log-seq ,sync))
+                              (:offset (sy/syncstate-active-log-offset ,sync))))
+                   ((:vec) `((:status (vc/vecresult-status ,e)) (:live (vc/vecresult-live ,e))
+                             (:shards (vc/vecresult-shards ,e))
+                             (:mapped (len (vc/vecstate-mapped ,vec)))
+                             (:heap (len (vc/vecstate-heap ,vec)))
+                             (:retained (vc/vecstate-heap-retained ,vec))
+                             (:tok (vc/vecmapped-tok (car (vc/vecstate-mapped ,vec))))
+                             (:bytes (vc/vecheapentry-bytes (car (vc/vecstate-heap ,vec))))
+                             (:reserved (vc/vecstate-shell-reserved ,vec))
+                             (:seq (vc/vecstate-import-seq ,vec))
+                             (:bind (vc/pendingbind-name (vc/vecstate-pending-bind ,vec)))
+                             (:lifecycle (vc/vecstate-lifecycle ,vec))
+                             (:poisoned (vc/vecstate-store-poisoned ,vec))))
+                   (else (error "checks: unknown kind of fields"))))))
+      (if code (nth 1 code) (error (cat "checks: unknown field " (str k))))))
+
+  ;; Claims about the fields of e in xs = (field want ...). With two or more fields, e is first bound once to a
+  ;; fresh name, so a non-variable e is never evaluated once per field. A variable e needs no such binding.
+  (def- field-claims (kind e xs g)
+    (cond ((null xs) nil)
+          ((pairp (cdr xs))
+           (if (and (pairp (cddr xs)) (not (symbolp e)))
+             (list `(let ((,g ,e)) (and ,@(field-claims kind g xs g))))
+             (cons (claim (list 'field kind (car xs) e) (nth 1 xs)) (field-claims kind e (cddr xs) g))))
+          (t (error "checks: a field needs a want"))))
+
+  ;; Claims of one row: (e field want ...) for a kind of fields, otherwise (arg ... want) for a function.
+  (def- row-claims (head row g)
+    (cond ((fx< (size-of row) 2) (error "checks: a row must be a proper list with a want"))
+          ((equal (sub (str head) 0 1) ":") (field-claims head (car row) (cdr row) g))
+          (t (let ((r (reverse row))) (list (claim (cons head (reverse (cdr r))) (car r)))))))
+
+  ;; Claims of the rows of head and then of groups, in source order.
+  (def- group-claims (head rows groups g)
+    (cond ((pairp rows) (append (row-claims head (car rows) g) (group-claims head (cdr rows) groups g)))
+          ((null groups) nil)
+          ((and (fx> (size-of (car groups)) 1) (symbolp (car (car groups))) (car (car groups)))
+           (group-claims (car (car groups)) (cdr (car groups)) (cdr groups) g))
+          (t (error "checks: a group must be (function-or-kind row ...)"))))
+
+  ;; (checks group ...): true iff every claim holds, tested in source order. A group is (function (arg ... want) ...), or
+  ;; (kind (e field want ...) ...) for a kind and its fields above. See claim for the wants.
+  (defmacro checks (&rest groups)
+    (if (fx> (size-of groups) 0)
+      `(and ,@(group-claims nil nil groups `e#))
+      (error "checks: expected at least one group")))
+
+)

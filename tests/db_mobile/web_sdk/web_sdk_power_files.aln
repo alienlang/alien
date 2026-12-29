@@ -1,0 +1,105 @@
+;;; Copies of the simulated OPFS files and order watchers.
+
+(module web_sdk_power_files
+  (export files-part)
+
+  ;; Copies of the simulated files. copyDir(dir, power) keeps both byte arrays of every file after a killed Worker, and only
+  ;; the flushed one after a power cut. watch(opfs, snaps, told) adds a copy before every write, flush and removal, with what
+  ;; the app was told so far, and notes the first broken order in told.why.
+  (def files-part () -> (list any)
+    '(
+      (bind "copyDir"
+        (callback ("dir" "power")
+          ( (bind "to" (new (ref "MockDirNode") (field (ref "dir") "name")))
+            (each (items "k" "n") (field (ref "dir") "children")
+              ( (call (field (field (ref "to") "children") "set") (ref "k")
+                  (choose (same (field (ref "n") "kind") "directory") (call (ref "copyDir") (ref "n") (ref "power"))
+                    (object (entry "kind" "file") (entry "name" (ref "k")) (entry "openHandle" (false))
+                      (entry "durable" (call (field (field (ref "n") "durable") "slice")))
+                      (entry "pending"
+                        (call (field (choose (ref "power") (field (ref "n") "durable") (field (ref "n") "pending")) "slice"))))))))
+            (return (ref "to")))))
+      (bind "opfsOf"
+        (callback ("root") ((bind "o" (call (ref "mkOpfs"))) (set (field (ref "o") "root") (ref "root")) (return (ref "o")))))
+      (bind "sameBytes"
+        (callback ("n")
+          ((return (same (call (field (field (ref "Buffer") "compare") "call") (null) (field (ref "n") "pending") (field (ref "n") "durable")) 0)))))
+      (bind "checkOrder"
+        (callback ("o" "full" "name" "names" "told")
+          ( (bind "dir" (call (field (ref "o") "getNode") (call (field (ref "full") "slice") 0 (neg (add (field (ref "name") "length") 1)))))
+            (bind "bytes" (call (field (ref "Buffer") "from") (field (call (field (field (ref "dir") "children") "get") (ref "name")) "pending")))
+            (each (items "k" "n") (field (ref "dir") "children")
+              ( (branch
+                  (and
+                    (and (different (ref "k") (ref "name")) (not (call (ref "sameBytes") (ref "n"))))
+                    (or (or (and (ref "names") (call (field (ref "bytes") "includes") (ref "k"))) (call (field (ref "k") "startsWith") "manifest."))
+                      (and (call (field (pattern "^(log|seg|reg)-" "") "test") (ref "k"))
+                        (or (lt 0 (field (field (ref "n") "durable") "length")) (not (call (field (field (ref "o") "old") "has") (ref "k")))))))
+                  ((set (field (ref "told") "why") (interpolate (ref "name") " goes ahead of " (ref "k"))))
+                  ()))))))
+      ;; Note the first broken order while a database is created: genesis and the first log are flushed before a slot is
+      ;; written, and these and the slot before the record that completes the creation.
+      (bind "watchCreation"
+        (callback ("o" "told")
+          ( (set (field (ref "o") "guard")
+              (callback ("m" "full" "name")
+                ( (branch (and (same (ref "m") (field (ref "o") "failWrite")) (call (field (pattern "^(manifest\\.|\\.created$)" "") "test") (ref "name")))
+                    ( (bind "dir" (call (field (ref "o") "getNode") (call (field (ref "full") "slice") 0 (neg (add (field (ref "name") "length") 1)))))
+                      (each "k" (choose (same (ref "name") ".created") (array "genesis.adms" "log-1.adml" "manifest.0") (array "genesis.adms" "log-1.adml"))
+                        ( (bind "n" (call (field (field (ref "dir") "children") "get") (ref "k")))
+                          (branch (and (ref "n") (call (ref "sameBytes") (ref "n"))) ()
+                            ((set (field (ref "told") "why") (interpolate (ref "name") " goes ahead of " (ref "k"))))))))
+                    ())))))))
+      ;; Files that are not flushed, names of all files, and what a half finished write leaves of file n.
+      (bind "dirtyOf"
+        (callback ("dir" "acc")
+          ( (each (items "k" "n") (field (ref "dir") "children")
+              ( (branch (same (field (ref "n") "kind") "directory") ((call (ref "dirtyOf") (ref "n") (ref "acc")))
+                  ((branch (call (ref "sameBytes") (ref "n")) () ((call (field (ref "acc") "push") (ref "n"))))))))
+            (return (ref "acc")))))
+      (bind "namesOf"
+        (callback ("dir" "acc")
+          ( (each (items "k" "n") (field (ref "dir") "children")
+              ((branch (same (field (ref "n") "kind") "directory") ((call (ref "namesOf") (ref "n") (ref "acc"))) ((call (field (ref "acc") "add") (ref "k"))))))
+            (return (ref "acc")))))
+      (bind "half"
+        (callback ("n")
+          ( (bind "p" (field (ref "n") "pending")) (bind "d" (field (ref "n") "durable")) (bind "out" (new (ref "Uint8Array") (field (ref "p") "length")))
+            (bind "from" (choose (lt (field (ref "d") "length") (field (ref "p") "length")) (field (ref "d") "length") 0))
+            (call (field (ref "out") "set") (call (field (ref "d") "subarray") 0 (field (ref "p") "length")))
+            (call (field (ref "out") "set")
+              (call (field (ref "p") "subarray") 0
+                (choose (call (field (field (ref "n") "name") "startsWith") "manifest.") 130 (add (ref "from") (ushr (sub (field (ref "p") "length") (ref "from")) 1)))))
+            (return (ref "out")))))
+      (bind "leftovers"
+        (callback ("root")
+          ( (bind "all" (field (call (ref "dirtyOf") (ref "root") (array)) "length")) (bind "k" (call (field (ref "Math") "min") (ref "all") 5)) (bind "out" (array))
+            (count ((bind "n" 0)) (lt (ref "n") (shl 1 (ref "k"))) (post-increment (ref "n"))
+              ( (bind "c" (call (ref "copyDir") (ref "root") (false))) (bind "ds" (call (ref "dirtyOf") (ref "c") (array)))
+                (count ((bind "j" 0)) (lt (ref "j") (ref "k")) (post-increment (ref "j"))
+                  ((branch (band (ushr (ref "n") (ref "j")) 1) ((set (field (field (ref "ds") (ref "j")) "durable") (call (field (field (field (ref "ds") (ref "j")) "pending") "slice")))) ())))
+                (call (field (ref "out") "push") (ref "c"))))
+            (count ((bind "j" 0)) (lt (ref "j") (ref "all")) (post-increment (ref "j"))
+              ( (bind "c" (call (ref "copyDir") (ref "root") (false))) (bind "f" (field (call (ref "dirtyOf") (ref "c") (array)) (ref "j")))
+                (set (field (ref "f") "durable") (call (ref "half") (ref "f"))) (call (field (ref "out") "push") (ref "c"))))
+            (return (ref "out")))))
+      (bind "copyTold"
+        (callback ("t")
+          ( (return
+              (object (entry "why" "") (entry "gen" (field (ref "t") "gen"))
+                (entry "wrote" (new (ref "Set") (field (ref "t") "wrote"))) (entry "safe" (new (ref "Set") (field (ref "t") "safe"))))))))
+      (bind "watch"
+        (callback ("o" "snaps" "told")
+          ( (set (field (ref "o") "old") (call (ref "namesOf") (field (ref "o") "root") (new (ref "Set"))))
+            (set (field (ref "o") "guard")
+              (callback ("m" "full" "name")
+                ( (bind "write" (same (ref "m") (field (ref "o") "failWrite")))
+                  (bind "flush" (same (ref "m") (field (ref "o") "failFlush")))
+                  (branch (or (or (ref "write") (ref "flush")) (same (ref "m") (field (ref "o") "failRemove")))
+                    ( (call (field (ref "snaps") "push")
+                        (object (entry "at" (interpolate (choose (ref "flush") "flush " "") (ref "name"))) (entry "root" (call (ref "copyDir") (field (ref "o") "root") (false))) (entry "told" (call (ref "copyTold") (ref "told")))))
+                      (branch (and (or (ref "write") (ref "flush")) (call (field (ref "name") "startsWith") "manifest."))
+                        ((call (ref "checkOrder") (ref "o") (ref "full") (ref "name") (ref "flush") (ref "told"))) ()))
+                    ())))))))))
+
+)

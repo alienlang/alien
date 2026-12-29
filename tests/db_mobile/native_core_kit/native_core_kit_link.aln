@@ -1,0 +1,42 @@
+;;; Storage adapter compile and library link checks.
+
+(module native_core_kit_link
+  (import native_build_kit :as nb)
+  (import result :as r)
+  (import sh :as sh)
+  (import native_core_kit_base)
+  (import native_core_kit_text_b)
+  (export check-link link-skips)
+
+  ;; ---- 5. The storage adapter and a real link, on an x86-64 Linux host with a C compiler. ----
+  (def check-link ((e Env) (cc str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((tgt "x86-64-linux") (obj (sh/path-join (env-wd e) "adm_store_posix.o"))
+           (c (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-c" (sh/path-join (env-root e) "ext/db_mobile/core/adm_store_posix.c") "-o" obj) "")))
+      (if (not (fx= (at c 0) 0))
+        (verdict nil (cat "compile adm_store_posix.c: " (at c 2)))
+        (match (nb/read-object "adm_store_posix" tgt (or (sh/read-file-or obj "") ""))
+          ((r/Err x) (verdict nil x))
+          ((r/Ok o)
+           (let ((want (append (names-in e tgt (env-hooks-h e)) (names-in e tgt (env-store-h e)))))
+             (fx+ (clean (missing want (nb/functions (list o)) nil) (cat "the storage adapter defines all " (str (len want)) " functions of its headers"))
+                  (if (env-has-core e) (fx+ (link-one e cc obj "core" nil) (link-one e cc obj "full" t)) 0))))))))
+
+  ;; Links the x86-64 library of one build with the storage adapter obj.
+  (def- link-one ((e Env) (cc str) (obj str) (profile str) (seal bool)) -> i64 (!io !exec)
+    (let* ((out (sh/path-join (env-wd e) (cat "x86-64-linux-" profile))) (k (nb/kit-for (env-root e) (env-native e) out "x86-64-linux" profile seal))
+           (what (cat "x86-64-linux " profile (if seal " sealed" "") ": links with -z defs")))
+      (if (null k)
+        (verdict nil what)
+        (let ((l (sh/exec-cmd (nb/link-argv k cc "" (list obj) (sh/path-join out "libadm.so")) "")))
+          (verdict (fx= (at l 0) 0) (if (fx= (at l 0) 0) what (cat what ": " (at l 2))))))))
+
+  ;; Reports the targets whose library this suite does not link, all but x86-64 Linux if x86 is set; their number.
+  (def link-skips ((tgts (list str)) (x86 bool) (why str)) -> i64 !io
+    (cond ((null tgts) 0)
+          ((not (equal (car tgts) "x86-64-linux"))
+           (let ((n (skipped (cat (car tgts) " link: only the objects were checked; the linker and SDK of the target are not used here"))))
+             (fx+ n (link-skips (cdr tgts) x86 why))))
+          (x86 (link-skips (cdr tgts) x86 why))
+          (t (let ((n (skipped (cat "x86-64-linux link: " why)))) (fx+ n (link-skips (cdr tgts) x86 why))))))
+
+)
