@@ -1,0 +1,60 @@
+;;; tests/audio_rt/manifest_test_mods/manifest_json_bytes.aln -- JSON escaping of every byte value for manifest_test.aln.
+
+(module manifest_test_mods.manifest_json_bytes
+  (export t-linear-json-escape esc-ref t-json-escape-bytes)
+  (import audio_rt.manifest :as man)
+  (import compiler.check_helpers :only (bool-cases byte-str))
+  (import manifest_test_mods.manifest_support :only (req))
+
+  ;; JSON escaping stays linear on a 32K string and still escapes every special.
+  (def t-linear-json-escape () -> bool
+    (bool-cases req
+      ((fx= (len (man/json-escape (byte-str 97 32768))) 32768) "json-escape 32K length")
+      ((equal (man/json-escape "\"\\\n\t") "\\\"\\\\\\n\\t") "json-escape specials")))
+
+  ;; RFC 8259 reference escape of a single byte b, built from literal fragments.
+  (def esc-ref ((b i64)) -> str
+    (cond
+      ((fx= b 34) "\\\"")
+      ((fx= b 92) "\\\\")
+      ((fx= b 8) "\\b")
+      ((fx= b 12) "\\f")
+      ((fx= b 10) "\\n")
+      ((fx= b 13) "\\r")
+      ((fx= b 9) "\\t")
+      ((fx< b 32) (cat "\\u00" (byte-str (byte "0123456789abcdef" (fxshr b 4)) 1)
+                              (byte-str (byte "0123456789abcdef" (fxand b 15)) 1)))
+      (t (byte-str b 1))))
+
+  ;; Check json-escape of the single byte b against its reference escape.
+  (def- esc-byte-ok ((b i64)) -> bool
+    (equal (man/json-escape (byte-str b 1)) (esc-ref b)))
+
+  ;; Check every byte value 0..255 against the reference escape.
+  (def- all-bytes-ok ((b i64)) -> bool
+    (if (fx>= b 256) t (and (esc-byte-ok b) (all-bytes-ok (fx+ b 1)))))
+
+  ;; Build n copies of the 3-byte cycle `"`, `\`, LF into one buffer.
+  (def- dense-loop ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb)
+        (dense-loop (fx- n 1) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 34) 92) 10))))
+
+  ;; Expected escape of the dense cycle above, built from literal fragments.
+  (def- dense-expected ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb)
+        (dense-expected (fx- n 1) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "\\\"") "\\\\") "\\n"))))
+
+  ;; Pin every byte value, multi-byte UTF-8 passthrough, and escape-heavy strings.
+  (def t-json-escape-bytes () -> bool
+    (let* ((in (dense-loop 10923 (strbuf-new 32769)))
+           (want (dense-expected 10923 (strbuf-new 65538)))
+           (u8 (cat (byte-str 97 30) "é"))
+           (u8b (cat (byte-str 97 31) "é")))
+      (bool-cases req
+        ((all-bytes-ok 0) "json-escape every byte value 0..255")
+        ((equal (man/json-escape "aé🎵b") "aé🎵b") "json-escape multi-byte UTF-8 passthrough")
+        ((fx= (len (man/json-escape (byte-str 0 0))) 0) "json-escape empty")
+        ((equal (man/json-escape in) want) "json-escape 32K quotes backslash newline")
+        ((equal (man/json-escape u8) u8) "json-escape UTF-8 straddling the 32 byte boundary")
+        ((equal (man/json-escape u8b) u8b) "json-escape UTF-8 past the 32 byte boundary")
+        ((equal (man/json-escape "\"a\"") "\\\"a\\\"") "json-escape short quotes")))))

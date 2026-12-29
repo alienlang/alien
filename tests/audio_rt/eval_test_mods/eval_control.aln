@@ -1,0 +1,89 @@
+;;; tests/audio_rt/eval_test_mods/eval_control.aln -- loops, delay lines, i16x8 lanes and the block step for eval_test.aln.
+
+(module eval_test_mods.eval_control
+  (export t-control t-delay t-more t-block)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.eval :as ev)
+  (import eval_test_mods.eval_support :only (kern fstep prims ok refused run slab0 out0 int-at flt-at same f32 c32 i32 ival i16-lane))
+
+  ;; Group 5: loops, early exits, scoped locals, assignments, and index expressions.
+  (def t-control () -> bool
+    (let ((acc (list (ir/SLet "a" (f32) (c32 0.0))
+                     (ir/SFor "i" 4 (list (ir/SLet "t" (f32) (ir/XIn 0)) (ir/SSet "a" (ir/XFBin (ir/FAdd) (f32) (ir/XVar "a") (ir/XVar "t")))))
+                     (ir/SOut 0 (ir/XVar "a")))))
+      (and (same (out0 (run (slab0) acc 0.5)) 2.0)
+           (same (out0 (run (slab0) (list (ir/SLet "a" (f32) (c32 0.0))
+                                          (ir/SLoopExit "i" 8 (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XIdx (ir/IVar "i")) (i32 3))
+                                                        (list (ir/SSet "a" (ir/XFBin (ir/FAdd) (f32) (ir/XVar "a") (c32 1.0)))))
+                                          (ir/SOut 0 (ir/XVar "a")))
+                            0.0))
+                 3.0)
+           (same (flt-at (run (slab0) (list (ir/SLet "p" (ir/TI32) (i32 13)) (ir/SStore (f32) "st" (ir/IMask 3 (ir/IVar "p")) (c32 7.0))
+                                            (ir/SOut 0 (ir/XIn 0)))
+                              0.0)
+                         "st" 5)
+                 7.0)
+           (same (flt-at (run (slab0) (list (ir/SLet "p" (ir/TI32) (i32 -4)) (ir/SStore (f32) "st" (ir/IClamp 0 7 (ir/IVar "p")) (c32 9.0))
+                                            (ir/SOut 0 (ir/XIn 0)))
+                              0.0)
+                         "st" 0)
+                 9.0))))
+
+  ;; Group 6: delay lines: a read before the write sees distance 1 or more, a read after it sees distance 0 or more,
+  ;; slots wrap at the capacity, and i16 state stores saturated values.
+  (def t-delay () -> bool
+    (let* ((k (kern nil))
+           (s1 (ev/slab-put (slab0) "line" (vec-set (vec-make 8 (ev/VF 0.0)) 6 (ev/VF 42.0))))
+           (rd (lambda ((b (list ir/Stmt))) -> f64 (out0 (ok (ev/eval-step k (fstep b) s1 (prims 5.0 7))))))
+           (s0 (ev/slab-put (slab0) "line" (vec-set (vec-set (vec-make 8 (ev/VF 0.0)) 0 (ev/VF 10.0)) 1 (ev/VF 11.0))))
+           (rd0 (lambda ((b (list ir/Stmt))) -> f64 (out0 (ok (ev/eval-step k (fstep b) s0 (prims 5.0 0)))))))
+      (and (same (funcall rd (list (ir/SOut 0 (ir/XDelayRead "line" (i32 1))))) 42.0)
+           (same (funcall rd (list (ir/SOut 0 (ir/XDelayRead "line" (i32 0))))) 42.0)
+           (same (funcall rd (list (ir/SDelayWrite "line" (ir/XIn 0)) (ir/SOut 0 (ir/XDelayRead "line" (i32 0))))) 5.0)
+           (same (funcall rd (list (ir/SDelayWrite "line" (ir/XIn 0)) (ir/SOut 0 (ir/XDelayRead "line" (i32 1))))) 42.0)
+           (same (funcall rd (list (ir/SOut 0 (ir/XDelayRead "line" (i32 -5))))) 42.0)
+           (same (funcall rd0 (list (ir/SOut 0 (ir/XDelayRead "line" (i32 8))))) 10.0)
+           (same (funcall rd0 (list (ir/SDelayWrite "line" (ir/XIn 0)) (ir/SOut 0 (ir/XDelayRead "line" (i32 8))))) 11.0)
+           (= (int-at (run (slab0) (list (ir/SStore (ir/TI32) "s16" (ir/IConst 1) (ir/XIUn (ir/ISat16) (ir/TI32) (i32 -99999))) (ir/SOut 0 (ir/XIn 0))) 0.0)
+                      "s16" 1)
+              -32768))))
+
+  ;; Group 7: i16x8 lanes wrap and saturate at 16 bits; i64 comparisons and shifts beyond the fixnum range;
+  ;; validation refuses storage of the wrong shape, noncanonical values, and missing cursors; branch-local
+  ;; declarations end with the branch while assignments to outer locals persist.
+  (def t-more () -> bool
+    (let* ((h (lambda ((v int)) -> ir/Expr (ir/XSplat (ir/TI16x8) (i32 v))))
+           (big (ir/XInt (ir/TI64) -9223372036854775808))
+           (k (kern nil))
+           (bad-len (ev/slab-put (slab0) "st" (vec-make 9 (ev/VF 0.0))))
+           (bad-val (ev/slab-put (slab0) "s16" (vec-make 4 (ev/VI 65535)))))
+      (and (= (i16-lane (ir/XIBin (ir/IAddW) (ir/TI16x8) (funcall h 32767) (funcall h 1))) -32768)
+           (= (i16-lane (ir/XIBin (ir/IAddSatS) (ir/TI16x8) (funcall h 32767) (funcall h 1))) 32767)
+           (= (i16-lane (ir/XIBin (ir/ISubSatS) (ir/TI16x8) (funcall h -32768) (funcall h 1))) -32768)
+           (= (ival (ir/XSelect (ir/TI64) (ir/XICmp (ir/ILtU) (ir/TI64) big (ir/XInt (ir/TI64) 1)) (ir/XInt (ir/TI64) 1) (ir/XInt (ir/TI64) 0)) (ir/TI64)) 0)
+           (= (ival (ir/XSelect (ir/TI64) (ir/XICmp (ir/ILtS) (ir/TI64) big (ir/XInt (ir/TI64) 1)) (ir/XInt (ir/TI64) 1) (ir/XInt (ir/TI64) 0)) (ir/TI64)) 1)
+           (= (ival (ir/XIBin (ir/IShrU) (ir/TI64) big (ir/XInt (ir/TI64) 63)) (ir/TI64)) 1)
+           (= (ival (ir/XIBin (ir/IShrS) (ir/TI64) big (ir/XInt (ir/TI64) 127)) (ir/TI64)) -1)
+           (refused (ev/eval-step k (fstep (list (ir/SOut 0 (ir/XIn 0)))) bad-len (prims 0.0 0)))
+           (refused (ev/eval-step k (fstep (list (ir/SOut 0 (ir/XIn 0)))) bad-val (prims 0.0 0)))
+           (refused (ev/eval-step k (fstep (list (ir/SOut 0 (ir/XIn 0)))) (slab0) (ev/make-prims (list (ev/VF 16777217.0)) nil (map))))
+           (refused (ev/eval-step k (fstep (list (ir/SDelayWrite "line" (ir/XIn 0)) (ir/SOut 0 (ir/XIn 0)))) (slab0)
+                                  (ev/make-prims (list (ev/VF 0.0)) nil (map))))
+           (refused (ev/eval-step k (fstep (list (ir/SDelayWrite "line" (ir/XIn 0)) (ir/SOut 0 (ir/XIn 0)))) (slab0) (prims 0.0 8)))
+           (same (out0 (run (slab0) (list (ir/SLet "a" (f32) (c32 1.0))
+                                          (ir/SIf (ir/XFCmp (ir/FLt) (f32) (ir/XIn 0) (c32 1.0))
+                                                  (list (ir/SLet "b" (f32) (c32 5.0)) (ir/SSet "a" (ir/XVar "b"))) nil)
+                                          (ir/SLet "b" (f32) (c32 7.0))
+                                          (ir/SOut 0 (ir/XFBin (ir/FAdd) (f32) (ir/XVar "a") (ir/XVar "b"))))
+                            0.0))
+                 12.0))))
+
+  ;; Group 8: a block step of node n reading block buffer 0 (two frames) in an early-exit loop of two trips whose test reads
+  ;; the buffer: the test runs for frames 0 and 1 only.
+  (def t-block () -> bool
+    (let* ((st (ir/make-step "n" (ir/SKBlock 2) 1 0
+                             (list (ir/SLoopExit "i" 2 (ir/XFCmp (ir/FLt) (f32) (ir/XBlockIn 0 (ir/IVar "i")) (c32 0.0))
+                                                 (list (ir/SStore (f32) "st" (ir/IVar "i") (ir/XBlockIn 0 (ir/IVar "i"))))))))
+           (k (kern (list st)))
+           (r (ok (ev/eval-step k st (slab0) (ev/make-prims nil (list (list (ev/VF 1.5) (ev/VF 2.5))) (map))))))
+      (and (same (flt-at r "st" 0) 1.5) (same (flt-at r "st" 1) 2.5)))))

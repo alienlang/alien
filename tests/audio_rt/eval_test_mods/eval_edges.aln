@@ -1,0 +1,67 @@
+;;; tests/audio_rt/eval_test_mods/eval_edges.aln -- comparison, wrapping and rounding edges for eval_test.aln.
+
+(module eval_test_mods.eval_edges
+  (export t-edges t-mutation t-fdiv32)
+  (import audio_rt.ir :as ir)
+  (import eval_test_mods.eval_support :only (run slab0 out0 int-at flt-at same f32 c32 i32 ival i16-lane))
+
+  ;; 1 when the comparison of a and b in integer type ty holds, else 0.
+  (def- icmp ((op ir/ICmp) (ty ir/Ty) (a int) (b int)) -> int
+    (ival (ir/XSelect (ir/TI32) (ir/XICmp op ty (ir/XInt ty a) (ir/XInt ty b)) (i32 1) (i32 0)) (ir/TI32)))
+
+  ;; The value of f32 expression e with a zero input.
+  (def- fval ((e ir/Expr)) -> f64 (out0 (run (slab0) (list (ir/SOut 0 e)) 0.0)))
+
+  ;; Group 10: remainder by zero, inclusive comparisons, the sign of zero, wide shifts, 32-bit wrapping of modular operands
+  ;; and index values, and conversions and roots that must keep all 64 bits.
+  (def t-edges () -> bool
+    (let* ((i64t (ir/TI64)) (f64t (ir/TF64)) (v4 (ir/TF32x4))
+           (nan (ir/XFBin (ir/FDiv) (f32) (c32 0.0) (c32 0.0)))
+           (p (ir/SLet "p" (ir/TI32) (i32 2147483647)))
+           (p1 (ir/IAdd (ir/IVar "p") (ir/IConst 1)))
+           (r (run (slab0) (list p (ir/SStore (f32) "st" (ir/IClamp 0 7 p1) (c32 9.0))
+                                 (ir/SStore (ir/TI32) "i32s" (ir/IConst 1) (ir/XIdx p1))
+                                 (ir/SStore (ir/TI32) "s16" (ir/IConst 2) (i32 32767)) (ir/SOut 0 (ir/XIn 0)))
+                   0.0)))
+      (and (= (ival (ir/XIBin (ir/IRemS) (ir/TI32) (i32 7) (i32 0)) (ir/TI32)) 0)
+           (= (icmp (ir/ILeS) (ir/TI32) 3 3) 1) (= (icmp (ir/ILeS) (ir/TI32) 4 3) 0) (= (icmp (ir/ILeS) (ir/TI32) -1 1) 1)
+           (= (icmp (ir/ILtS) (ir/TI32) 3 3) 0) (= (icmp (ir/ILtU) (ir/TI32) 3 3) 0) (= (icmp (ir/ILtU) (ir/TI32) 1 -1) 1)
+           (= (icmp (ir/ILeU) (ir/TI32) 1 1) 1) (= (icmp (ir/ILeU) (ir/TI32) -1 1) 0) (= (icmp (ir/ILeU) i64t 1 -1) 1)
+           (same (fval (ir/XFUn (ir/FNeg) (f32) (c32 0.0))) -0.0)
+           (same (fval (ir/XFUn (ir/FAbs) (f32) (c32 -0.0))) 0.0)
+           (same (fval (ir/XSelect (f32) (ir/XFCmp (ir/FLe) (f32) nan (c32 0.0)) (c32 1.0) (c32 2.0))) 2.0)
+           (= (ival (ir/XIBin (ir/IShl) i64t (ir/XInt i64t 1) (ir/XInt i64t 40)) i64t) 1099511627776)
+           (= (i16-lane (ir/XSplat (ir/TI16x8) (i32 40000))) -25536)
+           (same (fval (ir/XCvt (ir/CvtU) i64t (f32) (ir/XInt i64t -1))) 18446744073709551616.0)
+           (same (fval (ir/XExtract v4 2 (ir/XFma v4 (ir/XSplat v4 (c32 2.0)) (ir/XSplat v4 (c32 3.0)) (ir/XSplat v4 (c32 1.0))))) 7.0)
+           ;; The square root of 2 as a double, not the double nearest to its f32 rounding.
+           (= (ival (ir/XCvt (ir/BitsFI) f64t i64t (ir/XFUn (ir/FCanon) f64t (ir/XFUn (ir/FSqrt) f64t (ir/XF64 2.0)))) i64t)
+              4609047870845172685)
+           (same (flt-at r "st" 0) 9.0) (same (flt-at r "st" 7) 0.0)
+           (= (int-at r "i32s" 1) -2147483648) (= (int-at r "s16" 2) 32767))))
+
+  ;; Group 12: strict float order, large multiplies, wide clz, and 32-bit shift counts.
+  (def t-mutation () -> bool
+    (let ((ib (lambda ((op ir/IBin) (a int) (b int)) -> int (ival (ir/XIBin op (ir/TI32) (i32 a) (i32 b)) (ir/TI32)))))
+      (and (same (fval (ir/XSelect (f32) (ir/XFCmp (ir/FLt) (f32) (c32 1.0) (c32 1.0)) (c32 1.0) (c32 2.0))) 2.0)
+           (same (fval (ir/XSelect (f32) (ir/XFCmp (ir/FLt) (f32) (c32 0.0) (c32 1.0)) (c32 1.0) (c32 2.0))) 1.0)
+           (same (fval (ir/XSelect (f32) (ir/XFCmp (ir/FLe) (f32) (c32 1.0) (c32 1.0)) (c32 1.0) (c32 2.0))) 1.0)
+           (same (fval (ir/XFBin (ir/FSub) (f32) (c32 5.0) (c32 2.0))) 3.0)
+           (same (fval (ir/XFBin (ir/FSub) (f32) (c32 -1.0) (c32 1.0))) -2.0)
+           (same (fval (ir/XFBin (ir/FSub) (f32) (c32 0.0) (c32 1.0))) -1.0)
+           (= (funcall ib (ir/IMulhiS) 1073741824 4) 1)
+           (= (funcall ib (ir/IMulhiS) -2147483648 -2147483648) 1073741824)
+           (= (funcall ib (ir/IMulhiU) 1073741824 4) 1)
+           (= (funcall ib (ir/IMulhiS) -2 3) -1)
+           (= (ival (ir/XIUn (ir/IClz) (ir/TI64) (ir/XInt (ir/TI64) -9223372036854775808)) (ir/TI64)) 0)
+           (= (ival (ir/XIUn (ir/IClz) (ir/TI64) (ir/XInt (ir/TI64) 0)) (ir/TI64)) 64)
+           (= (funcall ib (ir/IShrU) 1 32) 1)
+           (= (funcall ib (ir/IShrS) -16 32) -16)
+           (= (funcall ib (ir/IShrU) -1 32) -1)
+           (= (funcall ib (ir/IShl) 1 32) 1)
+           (= (funcall ib (ir/IShl) 1 31) -2147483648))))
+
+  ;; Group 13: f32 division rounds to f32 (the double nearest to 1 divided by 3 differs from its
+  ;; f32 rounding, so the rounded result pins the division to f32).
+  (def t-fdiv32 () -> bool
+    (same (fval (ir/XFBin (ir/FDiv) (f32) (c32 1.0) (c32 3.0))) 0.3333333432674408)))

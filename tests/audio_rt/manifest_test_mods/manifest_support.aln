@@ -1,0 +1,49 @@
+;;; tests/audio_rt/manifest_test_mods/manifest_support.aln -- shared bundle builders and kernel checks for manifest_test.aln.
+
+(module manifest_test_mods.manifest_support
+  (export req must rejects prog check-kernels)
+  (import result :as res)
+  (import audio_rt.manifest :as man)
+  (import audio_rt.sched :as sc)
+  (import audio_rt_test_helpers :only (has mini-model))
+  (import compiler.check_helpers :only (bool-cases has-all))
+
+  ;; Stop with a named failure, or return true when the check passes.
+  (def req ((ok bool) (msg str)) -> bool (if ok t (error (cat "[FAIL] manifest_test: " msg))))
+
+  ;; Unwrap a bundle-building step, keeping its own error text after the suite context.
+  (def (must a) ((r (res/Result a str)) (msg str)) -> a
+    (match r ((res/Ok v) v) ((res/Err m) (error (cat "[FAIL] manifest_test: " msg m)))))
+
+  ;; Require a bundle-building step to reject its input.
+  (def (rejects a) ((r (res/Result a str)) (msg str)) -> bool
+    (if (res/err-p r) t (error (cat "[FAIL] manifest_test: " msg))))
+
+  ;; Look up a kernel program or stop with its name.
+  (def prog ((kname str)) -> sc/Program (must (man/kernel-program kname) (cat "kernel-program " kname ": ")))
+
+  ;; Build and verify one kernel's C11 bundle, including its manifest and certificate names.
+  (def- check-kernel ((kname str) (pfx str) (stem str) (prof str)) -> bool
+    (let* ((b (must (man/build-c11-bundle (prog kname) (mini-model)) (cat "build-c11-bundle " kname ": ")))
+           (m (man/bundle-manifest b)) (crt (man/bundle-cert b))
+           (field (lambda ((k str) (v str)) -> str (cat "\"" k "\": \"" v "\""))))
+      (bool-cases req
+        ((equal (man/bundle-prefix b) pfx) (cat kname " prefix"))
+        ((equal (man/bundle-stem b) stem) (cat kname " stem"))
+        ((equal (man/bundle-profile b) prof) (cat kname " profile"))
+        ((equal (man/bundle-target b) "c11") (cat kname " target"))
+        ((man/verify-bundle b) (cat kname " verify-bundle"))
+        ((has m "\"schema\": \"adsp-c11-bundle-v1\"") (cat kname " schema"))
+        ((has m (field "prefix" pfx)) (cat kname " manifest prefix"))
+        ((has m (field "fp_profile" prof)) (cat kname " manifest fp_profile"))
+        ((has m "\"layout_hash\": \"") (cat kname " layout_hash quoted string"))
+        ((has m "\"layout_hash_hex\": \"") (cat kname " layout_hash_hex"))
+        ((has-all crt (list (cat "theorem " pfx "_layout_ok") (cat "theorem " pfx "_access_in_bounds")
+                            (cat "theorem " pfx "_work_bound") (cat "#print axioms AdspCertificates." pfx "_work_bound")))
+         (cat kname " certificate theorems and axiom audit")))))
+
+  ;; Check rows of kernel name, prefix, stem, and profile in order.
+  (def check-kernels ((rows (list (list str)))) -> bool
+    (or (null rows)
+        (let ((r (car rows)))
+          (and (check-kernel (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)) (check-kernels (cdr rows)))))))
