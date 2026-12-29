@@ -20,12 +20,15 @@
     (let* ((rep (f/replica 91 33 (list (car (TBLS))) nil))
            (live (rg/make-livereg (rg/make-regver (fxshl 10 16) 5) (rg/LiveAlive)))
            (high (rg/make-regver (fxshl (fx- (rg/HLC-CEILING-MS) 1) 16) 5))
+           (second (rg/make-regver (fxshl (fx- (rg/HLC-CEILING-MS) 2) 16) 5))
            (old-col (rg/make-cellreg high (rg/CellValVal (dbt/DbText "aaa"))))
            (new-col (rg/make-cellreg high (rg/CellValVal (dbt/DbText "zzz"))))
+           (second-col (rg/make-cellreg second (rg/CellValVal (dbt/DbText "yyy"))))
            (score (rg/make-cellreg (rg/make-regver (fxshl 20 16) 5) (rg/CellValVal (dbt/DbReal 2.0))))
            (old (sy/SyncRowCell (rg/make-cellrow 1 live (map 2 old-col))))
            (benign (sy/SyncRowCell (rg/make-cellrow 1 live (map 2 old-col 3 score))))
            (bad (sy/SyncRowCell (rg/make-cellrow 1 live (map 2 new-col 3 score))))
+           (ok-second (sy/SyncRowCell (rg/make-cellrow 1 live (map 2 second-col 3 score))))
            (hdr (sy/make-syncmsghdr 1 33 (sy/syncreplica-schema-fp rep) 1 1)))
       (match (sy/sync-replica-merge-rows rep 1 (list old) (fx- (rg/HLC-CEILING-MS) 1))
         ((res/Err _) nil)
@@ -33,6 +36,7 @@
          (let* ((before (sy/sync-set-hlc (sy/syncmergeresult-replica mr) (rg/hlc-zero)))
                 (ok (sy/sync-respond before (sy/make-syncreq hdr (list (sy/ReqPush 1 (list benign)))) 10 10))
                 (refused (sy/sync-respond before (sy/make-syncreq hdr (list (sy/ReqPush 1 (list bad)))) 10 10))
+                (second-ok (sy/sync-respond rep (sy/make-syncreq hdr (list (sy/ReqPush 1 (list ok-second)))) 10 10))
                 (after (sy/respondresult-replica ok))
                 (clock (sy/syncreplica-hlc after)))
            (and (fx= (status ok) 0) (sy/respondresult-changed ok)
@@ -42,7 +46,9 @@
                   ((res/Ok row) (and (not (null row)) (equal row (row1 1 "aaa" 2.0))))
                   (_ nil))
                 (fx= (status refused) 7) (not (sy/respondresult-changed refused))
-                (replicas-roots-eq-p before (sy/respondresult-replica refused) (list 1))))))))
+                (replicas-roots-eq-p before (sy/respondresult-replica refused) (list 1))
+                (fx= (status second-ok) 0) (sy/respondresult-changed second-ok)
+                (sy/respondresult-clock-skew-diag second-ok)))))))
 
   ;; Send one message to a merge test replica in group 33.
   (def- merge-test-request ((rep sy/SyncReplica) (items (list sy/SyncReqItem)) (pt i64)) -> sy/RespondResult
@@ -88,9 +94,10 @@
            (replicas-roots-eq-p (sy/respondresult-replica joined) (sy/respondresult-replica replay) (list 1)))))
 
   ;; Equal whole-row versions must still join: the larger canonical value wins, then a tombstone wins over it.
+  ;; A newer row that replaces an existing row is also stored without trailing nulls.
   (def g-row-version-ties () -> bool
     (let* ((rep (f/replica 91 33 (list (nth 1 (TBLS))) nil))
-           (ver (merge-test-ver 20))
+           (ver (merge-test-ver 20)) (ver30 (merge-test-ver 30))
            (a (sy/SyncRowGran (rg/make-rowgranrow 1 ver (rg/RowRegAlive (vec (dbt/DbText "aaa"))))))
            (z (sy/SyncRowGran (rg/make-rowgranrow 1 ver (rg/RowRegAlive (vec (dbt/DbText "zzz"))))))
            (del (sy/SyncRowGran (rg/make-rowgranrow 1 ver (rg/RowRegDeleted))))
@@ -98,7 +105,9 @@
            (tie (merge-test-request (sy/respondresult-replica first) (list (sy/ReqPush 2 (list z))) 0))
            (dead (merge-test-request (sy/respondresult-replica tie) (list (sy/ReqPush 2 (list del))) 0))
            (padded (f/gran-row 2 ver (vec (dbt/DbNull))))
-           (trimmed (merge-test-request rep (list (sy/ReqPush 2 (list padded))) 0)))
+           (trimmed (merge-test-request rep (list (sy/ReqPush 2 (list padded))) 0))
+           (repl (f/gran-row 1 ver30 (vec (dbt/DbNull))))
+           (replaced (merge-test-request (sy/respondresult-replica first) (list (sy/ReqPush 2 (list repl))) 0)))
       (and (merge-test-clock-p first nil 20 1)
            (f/chk "non-null row keeps its register payload"
                   (equal (gran (sy/respondresult-replica first) 2 1) a))
@@ -108,9 +117,14 @@
            (merge-test-visible-p trimmed 2 2 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbNull))))
            (merge-test-visible-p first 2 1 (row2 1 "aaa"))
            (merge-test-clock-p tie nil 20 2) (merge-test-visible-p tie 2 1 (row2 1 "zzz"))
-           (merge-test-clock-p dead nil 20 3) (merge-test-visible-p dead 2 1 nil))))
+           (merge-test-clock-p dead nil 20 3) (merge-test-visible-p dead 2 1 nil)
+           (merge-test-clock-p replaced nil 30 1)
+           (f/chk "newer trailing null replacement is canonical"
+                  (equal (gran (sy/respondresult-replica replaced) 2 1) (f/gran-row 1 ver30 (vec))))
+           (merge-test-visible-p replaced 2 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbNull)))))))
 
   ;; Three pushes with distinct table/count pairs are acknowledged in input order, before any query answer.
+  ;; An oversized push beside a query merges a smaller prefix, not the whole page or nothing.
   (def g-push-ack-order () -> bool
     (let* ((rep (f/replica 91 33 (TBLS) nil))
            (a (merge-test-cell 1 20 (rg/LiveAlive) (map)))
@@ -119,7 +133,14 @@
                       (sy/ReqPush 1 (list a)) (sy/ReqRoots)))
            (reply (merge-test-request rep its 100))
            (writable (sy/sync-replica-merge-rows rep 1 (list a) 100))
-           (readonly (sy/sync-replica-merge-rows (sy/sync-set-read-only rep t) 1 (list a) 100)))
+           (readonly (sy/sync-replica-merge-rows (sy/sync-set-read-only rep t) 1 (list a) 100))
+           (hdr (sy/make-syncmsghdr 1 33 (sy/syncreplica-schema-fp rep) 1 1))
+           (keys (f/visit-order 1 2))
+           (sorted (f/map-list (lambda ((pk i64)) -> sy/SyncRow (merge-test-cell pk 20 (rg/LiveAlive) (map))) keys))
+           (small (sy/sync-respond-room rep
+                     (sy/make-syncreq hdr (list (sy/ReqPush 1 sorted) (sy/ReqRowsFor 1 keys))) 100 10000 -1 100))
+           (lone (sy/sync-respond-room rep
+                     (sy/make-syncreq hdr (list (sy/ReqPush 1 sorted))) 100 10000 -1 100)))
       (and (f/want "writable restore merges" 0 (err-code writable))
            (f/chk "writable restore publishes the exact cell row"
                   (let ((after (sy/syncmergeresult-replica (f/must "restore" writable))))
@@ -131,7 +152,16 @@
              ((cons (sy/AnsPushOk 2 3)
                     (cons (sy/AnsPushOk 1 2) (cons (sy/AnsPushOk 1 1) (cons (sy/AnsRoots _) rest))))
               (null rest))
-             (_ nil)))))
+             (_ nil))
+           (f/want "oversized push with query status" 0 (status small))
+           (f/chk "oversized push merges incompletely"
+                  (let ((rows (sy/synctable-cell-rows (table-of (sy/respondresult-replica small) 1))))
+                    (and (has rows (car keys)) (not (has rows (car (cdr keys))))
+                         (match (items small)
+                           ((cons (sy/AnsPushOk 1 2) (cons (sy/AnsRowsFor 1 its more) _))
+                            (and more (fx> (len its) 0) (fx< (len its) 2)))
+                           (_ nil)))))
+           (f/want "oversized lone push is capacity-exceeded" 9 (status lone)))))
 
   ;; In normal mode, each kind of far-stamped change is stored but quarantined from the receive fold.
   (def g-cell-quarantine-sources () -> bool

@@ -160,6 +160,12 @@
            (cursor (lambda ((hi i64)) -> sy/RespondResult
                      (ask a (list (sy/ReqRows 1 (ft/prefix-root) t
                                             (rg/make-mixedkey hi 1073741823))) 5000 10)))
+           (cursor-lo (lambda ((lo i64)) -> sy/RespondResult
+                        (ask a (list (sy/ReqRows 1 (ft/prefix-root) t
+                                               (rg/make-mixedkey 0 lo))) 5000 10)))
+           (exact (ask a (children 256) 5000 1000))
+           (roots-exact (ask a (f/tabulate 1 2048 (lambda ((_i i64)) -> sy/SyncReqItem (sy/ReqRoots))) 5000 1000))
+           (pks65 (f/tabulate 1 65 (lambda ((i i64)) -> i64 (rg/unmix-pk (rg/make-mixedkey 0 i)))))
            (last (cursor 2147483647)))
       (and (f/want "one rows-for key succeeds" 0 (status one))
            (f/chk "one absent key has an exact complete answer"
@@ -172,10 +178,20 @@
                     (list (sy/SyncGotAbsent pk) (sy/SyncGotAbsent pk2)) nil))))
            (f/chk "duplicate rows-for key is protocol-error"
                   (refused-p a (ask a (list (sy/ReqRowsFor 1 (list pk pk))) 5000 10) 6))
+           (f/chk "descending rows-for keys are protocol-error"
+                  (refused-p a (ask a (list (sy/ReqRowsFor 1 (list pk2 pk))) 5000 10) 6))
+           (f/chk "65 rows-for keys in one slice are protocol-error"
+                  (refused-p a (ask a (list (sy/ReqRowsFor 1 pks65)) 5000 10) 6))
            (f/want "maximum mixed cursor succeeds" 0 (status last))
            (f/chk "maximum cursor has an exact empty page"
                   (equal (items last) (list (sy/AnsRows 1 (ft/prefix-root) nil nil))))
            (f/chk "overflowing mixed cursor is protocol-error" (refused-p a (cursor 2147483648) 6))
+           (f/chk "negative mixed cursor is protocol-error" (refused-p a (cursor -1) 6))
+           (f/chk "overflowing lower half cursor is protocol-error" (refused-p a (cursor-lo 1073741824) 6))
+           (f/want "256 child queries exactly fill fingerprints" 0 (status exact))
+           (f/want "256 child queries ask for none again" 0 (count-retries (items exact) 0))
+           (f/want "2048 roots exactly fill fingerprints" 0 (status roots-exact))
+           (f/want "2048 roots ask for none again" 0 (count-retries (items roots-exact) 0))
            (f/want "255 child queries and 64 keys" 0 (status full))
            (f/chk "16 keys are answered"
                   (match (nth 255 (items full)) ((sy/AnsRowsFor _ its more) (and (fx= (len its) 16) more)) (_ nil)))
