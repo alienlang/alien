@@ -117,15 +117,6 @@
           (t (audit-direct-syms (cdr syms) pfx text-idx ro-idx glbs
                                 (cons (cat "x64_audit: unsupported symbol binding for " nm) errs)))))))
 
-  ;; Verify `glbs` equals exact 18 expected `<pfx><sfx>` names.
-  (def- check-exact-18-syms ((glbs (list str)) (pfx str) (sfxs (list str)) (errs (list str))) -> (list str)
-    (if (null sfxs) (if (fx= (len glbs) 18) errs
-        (cons (cat "x64_audit: expected exactly 18 global symbols, got " (str (len glbs))) errs))
-      (let ((want (cat pfx (car sfxs)))) (check-exact-18-syms glbs pfx (cdr sfxs)
-                             (if (null (member want glbs))
-                               (cons (cat "x64_audit: missing exported ABI symbol: " want) errs)
-                               errs)))))
-
   ;; Collect sorted `.text` `STT_FUNC` spans for the 18 ABI symbols.
   (def- collect-direct-spans ((syms (list od/DecSym)) (text-idx i64)
                               (acc (list (pair i64 (pair i64 str))))) -> (list (pair i64 (pair i64 str)))
@@ -564,17 +555,8 @@
                   (t ""))))
         (audit-stack-safety nm (cdr insns) (fx+ idx 1) fbytes is-fp ret-set rdi-mod1 rbx-init1 (ac/add-err errs e)))))
 
-  ;; Verify no branch in `insns` lands strictly inside `(ep-start-pc, ret-pc]` (H2: prevents skipping `vzeroupper`/MXCSR/restores!).
-  (def- audit-no-mid-epilogue-jumps ((nm str) (insns (list dec/DecInsn)) (ep-spans i64-vec) (m i64)
-                                     (errs (list str))) -> (list str)
-    (if (null insns) errs (let* ((i (car insns)) (op (dec/decinsn-op i)))
-        (if (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-JCC)))
-          (let ((tgt (dec/decinsn-target i))) (if (ac/hits-open-closed-p tgt ep-spans m)
-              (audit-no-mid-epilogue-jumps nm (cdr insns) ep-spans m
-                (cons (cat "x64_audit: branch jumps into middle of epilogue (skipping vzeroupper/MXCSR/restore) in "
-                           nm " at " (str (dec/decinsn-off i))) errs))
-              (audit-no-mid-epilogue-jumps nm (cdr insns) ep-spans m errs)))
-          (audit-no-mid-epilogue-jumps nm (cdr insns) ep-spans m errs)))))
+  ;; Diagnostic prefix for a branch into an epilogue.
+  (def- mid-ep-msg () -> str "x64_audit: branch jumps into middle of epilogue (skipping vzeroupper/MXCSR/restore) in ")
 
   ;; Verify canonical MXCSR entry sequence at `iv[8..13]`, zero mid-body `vldmxcsr`, `vzeroupper` before every `ret`, AND zero branches into the middle of any FP epilogue `(vzeroupper_pc, ret_pc]` (H2!).
   (def- audit-fp-mxcsr ((nm str) (insns (list dec/DecInsn)) (iv (vec dec/DecInsn)) (rel-map (map i64 str))
@@ -598,7 +580,7 @@
                (e0 (if ok-setup nil (list (cat "x64_audit: invalid dominating MXCSR setup sequence in " nm))))
                (e1 (audit-fp-body-exits nm iv 0 n fbytes nil))
                (ep (ac/collect-ep-spans iv ret-idxs 9))
-               (e2 (audit-no-mid-epilogue-jumps nm insns (car ep) (cdr ep) nil)))
+               (e2 (ac/audit-no-mid-epilogue-jumps (mid-ep-msg) nm insns (car ep) (cdr ep) nil)))
           (append e0 (append e1 e2))))))
 
   ;; Check every `vldmxcsr` (ONLY at `idx == 13` or terminal epilogue) and every `ret`.
@@ -626,7 +608,7 @@
   (def- audit-nonfp-exits ((nm str) (insns (list dec/DecInsn)) (iv (vec dec/DecInsn)) (idx i64) (n i64)
                            (fbytes i64) (ret-idxs (list i64)) (errs (list str))) -> (list str)
     (if (fx>= idx n) (let ((ep (ac/collect-ep-spans iv ret-idxs 7)))
-        (audit-no-mid-epilogue-jumps nm insns (car ep) (cdr ep) errs))
+        (ac/audit-no-mid-epilogue-jumps (mid-ep-msg) nm insns (car ep) (cdr ep) errs))
       (let* ((ins (at iv idx)) (e (if (op-p ins (dec/OP-RET)) (cond
                    ((fx< idx 7) (cat "x64_audit: premature ret in non-FP entry " nm))
                    ((epilogue-ok-p iv idx fbytes) "")
@@ -885,7 +867,7 @@
               (want-ro-al (enc/ro-align rp)) (want-ro-syms (enc/ro-syms rp))
               (e-sec (audit-direct-secs (od/decobj-secs obj) want-ro-al nil nil))
               (sr (audit-direct-syms (od/decobj-syms obj) pfx (od/decobj-text-idx obj) (od/decobj-rodata-idx obj) nil nil))
-              (e-sym (check-exact-18-syms (car sr) pfx (ac/abi-suffixes) (cdr sr)))
+              (e-sym (ac/check-exact-18-syms "x64_audit: " "global" (car sr) pfx (ac/abi-suffixes) (cdr sr)))
               (e-cov (audit-text-coverage (od/decobj-text obj)
                                           (collect-direct-spans (od/decobj-syms obj) (od/decobj-text-idx obj) nil) 0 nil))
               (e-rob (if (equal (od/decobj-rodata obj) want-ro) nil

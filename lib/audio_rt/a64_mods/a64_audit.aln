@@ -441,33 +441,38 @@
            (e-fns (if (not (null e-sym)) nil (audit-all-fns spans obj is-elf ro-syms ro-idx ro-i32 p nil))))
       (append shell-errs (append e-ro (append e-rel (append e-sym e-fns))))))
 
-  ;; Diagnostic for a program that has no valid direct AArch64 object, or nil.
-  (def- program-err ((p sc/Program)) -> (list str)
-    (let ((pvs (sc/program-violations p))) (cond
-        ((not (null pvs)) (list (cat "a64_audit: invalid program: " (car pvs))))
-        ((not (ir/kernel-fused (sc/program-kernel p))) (list "a64_audit: direct AArch64 NEON requires the fused floating-point profile"))
-        (t nil))))
+  ;; Diagnostic for a checked program without the fused profile that direct AArch64 objects need, or nil.
+  (def- profile-err ((cp sc/CheckedProgram)) -> (list str)
+    (if (ir/kernel-fused (sc/program-kernel (sc/checkedprogram-prog cp))) nil
+      (list "a64_audit: direct AArch64 NEON requires the fused floating-point profile")))
 
   ;; Run the full decoded section 6.5 and section 6.6 audit on a direct AArch64 ELF64 (`ET_REL`) object.
-  (def audit-a64-elf ((p sc/Program) (bytes str)) -> (list str) (or (program-err p) (audit-a64-elf-valid p bytes)))
+  (def audit-a64-elf ((p sc/Program) (bytes str)) -> (list str)
+    (match (sc/check-program p)
+      ((res/Err m) (list (cat "a64_audit: invalid program: " m)))
+      ((res/Ok cp) (audit-a64-elf-valid cp bytes))))
 
-  ;; `audit-a64-elf` for a caller that already holds a valid fused `p`.
-  (def audit-a64-elf-valid ((p sc/Program) (bytes str)) -> (list str)
-    (match (od/decode-elf64-reloc bytes)
-      ((res/Err m) (list (cat "a64_audit: ELF64 decode failed: " m)))
-      ((res/Ok obj) (let ((rp (rt/ro-pack-runtime-tables p)))
-         (audit-direct-obj p obj t rp (audit-elf-secs (od/decobj-secs obj) (buf/ro-align rp) nil nil))))))
+  ;; `audit-a64-elf` for a caller that already holds a checked program.
+  (def audit-a64-elf-valid ((cp sc/CheckedProgram) (bytes str)) -> (list str)
+    (or (profile-err cp)
+        (match (od/decode-elf64-reloc bytes)
+          ((res/Err m) (list (cat "a64_audit: ELF64 decode failed: " m)))
+          ((res/Ok obj) (let* ((p (sc/checkedprogram-prog cp)) (rp (rt/ro-pack-runtime-tables p)))
+             (audit-direct-obj p obj t rp (audit-elf-secs (od/decobj-secs obj) (buf/ro-align rp) nil nil)))))))
 
   ;; Run the full decoded section 6.5 and section 6.6 audit on a direct `arm64` Mach-O (`MH_OBJECT`) object.
   (def audit-a64-macho ((p sc/Program) (platform i64) (bytes str)) -> (list str)
-    (or (program-err p) (audit-a64-macho-valid p platform bytes)))
+    (match (sc/check-program p)
+      ((res/Err m) (list (cat "a64_audit: invalid program: " m)))
+      ((res/Ok cp) (audit-a64-macho-valid cp platform bytes))))
 
-  ;; `audit-a64-macho` for a caller that already holds a valid fused `p`.
-  (def audit-a64-macho-valid ((p sc/Program) (platform i64) (bytes str)) -> (list str)
-    (match (od/decode-macho64-reloc bytes)
-      ((res/Err m) (list (cat "a64_audit: Mach-O decode failed: " m)))
-      ((res/Ok obj) (let ((rp (rt/ro-pack-runtime-tables p)))
-         (audit-direct-obj p obj nil rp (audit-macho-shell obj platform (buf/ro-align rp)))))))
+  ;; `audit-a64-macho` for a caller that already holds a checked program.
+  (def audit-a64-macho-valid ((cp sc/CheckedProgram) (platform i64) (bytes str)) -> (list str)
+    (or (profile-err cp)
+        (match (od/decode-macho64-reloc bytes)
+          ((res/Err m) (list (cat "a64_audit: Mach-O decode failed: " m)))
+          ((res/Ok obj) (let* ((p (sc/checkedprogram-prog cp)) (rp (rt/ro-pack-runtime-tables p)))
+             (audit-direct-obj p obj nil rp (audit-macho-shell obj platform (buf/ro-align rp))))))))
 
   ;; ---- Section 6.5 Audit for Freestanding Clang-Compiled C11 AArch64 Objects ----
 

@@ -94,19 +94,10 @@
         (audit-c11-secs (cdr secs) allow-bss (or has-gnu (and (equal nm ".note.GNU-stack") (equal e "")))
                         (if is-bss (fx+ n-bss 1) n-bss) (ac/add-err errs e)))))
 
-  ;; Verify `glbs` equals exact 18 expected `<pfx><sfx>` names.
-  (def- check-exact-18-syms ((glbs (list str)) (pfx str) (sfxs (list str)) (errs (list str))) -> (list str)
-    (if (null sfxs) (if (fx= (len glbs) 18) errs
-        (cons (cat "x64_audit_c11: expected exactly 18 global symbols, got " (str (len glbs))) errs))
-      (let ((want (cat pfx (car sfxs)))) (check-exact-18-syms glbs pfx (cdr sfxs)
-                             (if (null (member want glbs))
-                               (cons (cat "x64_audit_c11: missing exported ABI symbol: " want) errs)
-                               errs)))))
-
   ;; Audit symbol table in C11 / dispatcher / wrapper / combined modes, enforcing `adsp_x64_isa_state` in `.bss`.
   (def- audit-c11-syms ((syms (list od/DecSym)) (pfx str) (mode i64) (bss-idx i64) (allow-bss bool)
                         (has-state bool) (glbs (list str)) (errs (list str))) -> (list str)
-    (if (null syms) (let ((e0 (check-exact-18-syms glbs pfx (ac/abi-suffixes) errs)))
+    (if (null syms) (let ((e0 (ac/check-exact-18-syms "x64_audit_c11: " "global" glbs pfx (ac/abi-suffixes) errs)))
         (if (and allow-bss (not has-state))
           (cons "x64_audit_c11: missing local 4B .bss symbol adsp_x64_isa_state" e0)
           e0)) (let* ((s (car syms)) (idx (od/decsym-idx s)) (nm (od/decsym-name s))

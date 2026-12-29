@@ -50,12 +50,12 @@
                 (equal (we/wasmdata-bytes a) (we/wasmdata-bytes b))
                 (datas-match (cdr got) (cdr want)))))))
 
-  ;; Audit section 6.5 module header, forbidden sections, fixed memory, and active data segments.
-  (def- audit-module-shell ((p sc/Program) (wml wl/WasmMemLayout) (shared bool) (m wd/DecMod)) -> (list str)
+  ;; Audit section 6.5 module header, forbidden sections, fixed memory, and active data segments `want-ds`.
+  (def- audit-module-shell ((wml wl/WasmMemLayout) (want-ds (list we/WasmData)) (shared bool) (m wd/DecMod)) -> (list str)
     (let* ((forb (wd/decmod-forbidden-secs m))
            (ms (wd/decmod-mems m))
            (want-fl (if shared 3 1))
-           (want-pgs (wl/wasmmemlayout-pages wml)) (want-ds (wl/wasm-const-datas p wml))
+           (want-pgs (wl/wasmmemlayout-pages wml))
            (got-ds (wd/decmod-datas m)) (fts (wd/decmod-func-types m))
            (fns (wd/decmod-funcs m)))
       (append
@@ -332,22 +332,19 @@
   ;; Run the decoded section 6.5 and structural/access section 6.6 audit on raw `wasm32` binary `bytes`.
   ;; Returns an empty list on pass, or a non-empty list of concrete violation diagnostics.
   (def audit-wasm ((p sc/Program) (shared bool) (bytes str)) -> (list str)
-    (let* ((pvs (sc/program-violations p))
-           (k (sc/program-kernel p)))
-      (cond
-        ((not (null pvs)) (list (cat "wasm_audit: invalid program: " (car pvs))))
-        ((ir/kernel-fused k) (list "wasm_audit: wasm32 requires the unfused floating-point profile"))
-        (t
-         (let* ((wml (wl/wasm-layout-of p)) (wvs (wl/wasm-layout-violations p wml)))
-           (if (not (null wvs))
-             (list (cat "wasm_audit: invalid wasm layout: " (car wvs)))
-             (audit-wasm-valid p wml shared bytes)))))))
+    (match (sc/check-program p)
+      ((res/Err m) (list (cat "wasm_audit: invalid program: " m)))
+      ((res/Ok cp) (audit-wasm-valid cp shared bytes))))
 
-  ;; `audit-wasm` for a caller that already holds a valid unfused `p` and its valid layout `wml`.
-  (def audit-wasm-valid ((p sc/Program) (wml wl/WasmMemLayout) (shared bool) (bytes str)) -> (list str)
-    (match (wd/decode-module bytes)
-      ((res/Err m) (list (cat "wasm_audit: decode failed: " m)))
-      ((res/Ok dm)
-       (let ((expected (expected-fn-exports)))
-         (append (audit-module-shell p wml shared dm) (audit-exports dm expected)
-                 (audit-all-fns dm expected p wml shared)))))))
+  ;; `audit-wasm` for a caller that already holds a checked program.
+  (def audit-wasm-valid ((cp sc/CheckedProgram) (shared bool) (bytes str)) -> (list str)
+    (let ((p (sc/checkedprogram-prog cp)))
+      (if (ir/kernel-fused (sc/program-kernel p)) (list "wasm_audit: wasm32 requires the unfused floating-point profile")
+        (let* ((wml (wl/wasm-layout-of p)) (ds (wl/wasm-const-datas p wml)) (wvs (wl/wasm-layout-errors p wml ds)))
+          (if (not (null wvs)) (list (cat "wasm_audit: invalid wasm layout: " (car wvs)))
+            (match (wd/decode-module bytes)
+              ((res/Err m) (list (cat "wasm_audit: decode failed: " m)))
+              ((res/Ok dm)
+               (let ((expected (expected-fn-exports)))
+                 (append (audit-module-shell wml ds shared dm) (audit-exports dm expected)
+                         (audit-all-fns dm expected p wml shared)))))))))))

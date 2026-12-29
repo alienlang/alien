@@ -1649,15 +1649,20 @@
 
   ;; Validate `p` (must be `unfused`, layout within wasm32 ceilings, and functions within engine limits) and compile directly to a standalone wasm32 SIMD128 binary.
   (def emit-wasm ((p sc/Program) (shared bool)) -> (res/Result str str)
-    (let* ((vs (sc/program-violations p))
+    (match (sc/check-program p)
+      ((res/Err m) (res/Err (cat "audio_rt.emit_wasm: " m)))
+      ((res/Ok cp) (emit-checked-wasm cp shared))))
+
+  ;; `emit-wasm` for a checked program.
+  (def- emit-checked-wasm ((cp sc/CheckedProgram) (shared bool)) -> (res/Result str str)
+    (let* ((p (sc/checkedprogram-prog cp))
            (k (sc/program-kernel p)))
       (cond
-        ((not (null vs)) (res/Err (cat "audio_rt.emit_wasm: " (car vs))))
         ((ir/kernel-fused k)
          (res/Err "audio_rt.emit_wasm: wasm32 requires the unfused floating-point profile (section 5.7)"))
         (t
-         (let* ((wml (wl/wasm-layout-of p))
-                (wvs (wl/wasm-layout-violations p wml)))
+         (let* ((wml (wl/wasm-layout-of p)) (datas (wl/wasm-const-datas p wml))
+                (wvs (wl/wasm-layout-errors p wml datas)))
            (if (not (null wvs))
              (res/Err (cat "audio_rt.emit_wasm: " (car wvs)))
              (let* ((l (sc/program-layout p))
@@ -1693,13 +1698,12 @@
                                              (wl/wasm-region-addr p wml (sc/program-ring p))
                                              (range-i32 12 12 nil))
                         (fn-process p wml shared)))
-                    (ferr (funcs-limit-err funcs 0))
-                    (datas (wl/wasm-const-datas p wml)))
+                    (ferr (funcs-limit-err funcs 0)))
                (if (not (equal ferr ""))
                  (res/Err (cat "audio_rt.emit_wasm: " ferr))
                  (let* ((bin (we/encode-module (module-types) funcs (wl/wasmmemlayout-pages wml) shared
                                                (module-exports) datas))
-                        (avs (wa/audit-wasm-valid p wml shared bin)))
+                        (avs (wa/audit-wasm-valid cp shared bin)))
                    (if (not (null avs))
                      (res/Err (cat "audio_rt.emit_wasm: post-emit audit failed: " (car avs)))
                      (res/Ok bin))))))))))))

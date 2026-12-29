@@ -279,7 +279,8 @@
             (match (at v (fx- pc 2)) ((dec/AIAddSubImm 0 0 0 3 2 4 0) t) (_ nil))))
       (t nil)))
 
-  ;; Check loop-exit predicate at back-edge block `b` (bottom-tested branch) or header `h` (top-tested loop).
+  ;; Check loop-exit predicate at back-edge block `b` (bottom-tested branch) or header `h` (top-tested loop). A header
+  ;; exit past the function end leaves the loop; `mark-leaders` has already refused its target.
   (def- check-loop-pred ((nm str) (v (vec dec/A64Insn)) (ben (vec i64)) (pbb (vec i64))
                          (h i64) (b i64) (body (map i64 bool)) (errs (list str))) -> (list str)
     (let* ((last-b (fx- (at ben b) 1))
@@ -290,8 +291,9 @@
                     ""))
                  (_ ""))) (last-h (fx- (at ben h) 1)) (eh (if (not top-tested) ""
                  (match (at v last-h)
-                   ((dec/AIBCond cc wd) (let ((tgt-bb (at pbb (fx+ last-h wd))))
-                      (if (and (fx> wd 0) (null (map-get body tgt-bb)) (not (loop-exit-cc-ok-p v last-h cc)))
+                   ((dec/AIBCond cc wd) (let ((tgt (fx+ last-h wd)))
+                      (if (and (fx> wd 0) (or (fx>= tgt (len pbb)) (null (map-get body (at pbb tgt))))
+                               (not (loop-exit-cc-ok-p v last-h cc)))
                         (cat nm ": off-by-one or invalid loop exit predicate cc=" (str cc) " at #" (str last-h))
                         "")))
                    (_ "")))) (e1 (if (equal eb "") errs (cons eb errs))))

@@ -25,7 +25,7 @@
 (import audio_rt.manifest :as man)
 (import audio_rt_test_helpers :only (first-fail mini-model has any-has u32-at))
 (import compiler.fixture_bytes :only (push-repeat-byte! push-elf-section! push-elf-symbols!))
-(import compiler.check_helpers :only (bool-cases byte-str has-all all-true patch-bytes))
+(import compiler.check_helpers :only (bool-cases must-ok byte-str has-all all-true patch-bytes))
 
 ;; Unwrap emitted ELF64 bytes.
 (def- must-elf ((p sc/Program)) -> str
@@ -1123,6 +1123,46 @@
          (ci (cfg/audit-fn-cfg "process" "process" code 0 t nil (map) p)))
     (and (fx= (cfg/cfginfo-nbb ci) 2000) (not (null (cfg/cfginfo-errs ci))))))
 
+;; A top-tested loop (`b.<cc> +wd; b -1; ret`) whose exit leaves the function.
+(def- far-exit-loop ((cc i64) (wd i64)) -> (list i64)
+  (list (fxor (fxor 1409286144 (fxshl (fxand wd 524287) 5)) cc) 402653183 3596551104))
+
+;; Give each `b.<cc>` of `[p, hi)` in turn the longest forward displacement; every object must be refused for a branch
+;; out of its function. Returns the number of branches tried, or -1 when one is not refused.
+(def- far-branches ((bs str) (p i64) (hi i64) (audit (fn (str) (list str))) (n i64)) -> i64
+  (cond ((fx>= p hi) n)
+        ((not (fx= (fxshr (u32-at bs p) 24) 84)) (far-branches bs (fx+ p 4) hi audit n))
+        ((any-has (audit (patch-u32 bs p (fxor 1417674720 (fxand (u32-at bs p) 15)))) "cross-function branch")
+         (far-branches bs (fx+ p 4) hi audit (fx+ n 1)))
+        (t -1)))
+
+;; `far-branches` over all code in section `txt` of a decoded object.
+(def- far-branches-in ((r (res/Result od/DecObj str)) (txt str) (bs str) (audit (fn (str) (list str)))) -> i64
+  (match r
+    ((res/Err _) -1)
+    ((res/Ok obj) (if-some (ts (find-sec (od/decobj-secs obj) txt))
+       (let ((o (od/decsec-offset ts))) (far-branches bs o (fx+ o (od/decsec-size ts)) audit 0)) -1))))
+
+;; A loop exit past the function end used to index the block table out of bounds. It is refused as a branch out of the
+;; function, still with the predicate check, at the first word past the end, far past it, and before the function.
+(def- t-neg-far-loop-exit ((p sc/Program)) -> bool
+  (let* ((far (lambda ((cc i64) (wd i64) (want str)) -> bool (neg-fn-flow "_prefault" p (far-exit-loop cc wd) want)))
+         (eb (must-elf p)) (mb (must-macho p (om/PLAT-MACOS)))
+         (ne (far-branches-in (od/decode-elf64-reloc eb) ".text" eb (lambda ((b str)) -> (list str) (au/audit-a64-elf p b))))
+         (nm (far-branches-in (od/decode-macho64-reloc mb) "__TEXT,__text" mb
+                              (lambda ((b str)) -> (list str) (au/audit-a64-macho p (om/PLAT-MACOS) b)))))
+    (and (bool-cases far (2 3 "cross-function branch at #0 -> #3") (2 100 "cross-function branch at #0 -> #100")
+                     (2 262143 "cross-function branch at #0 -> #262143") (2 -5 "cross-function branch at #0 -> #-5")
+                     (12 3 "invalid loop exit predicate cc=12") (12 100 "invalid loop exit predicate cc=12"))
+         (not (far 2 100 "invalid loop exit predicate"))
+         (fx> ne 0) (fx= ne nm))))
+
+;; The entry points for checked programs still refuse the wrong floating-point profile.
+(def- t-checked-profile ((pu sc/Program) (eb str)) -> bool
+  (must-ok (sc/check-program pu) (lambda ((cp sc/CheckedProgram)) -> bool
+    (and (any-has (au/audit-a64-elf-valid cp eb) "requires the fused")
+         (any-has (au/audit-a64-macho-valid cp (om/PLAT-MACOS) eb) "requires the fused")))))
+
 ;; Run all positive audits, closed decoder checks, section 6.5/6.6 negative controls, bomb guards, and A64Bundle checks.
 (def main () -> i64
   (let* ((fp (synth-feature-prog))
@@ -1139,5 +1179,6 @@
             (t-a64-bundle bq-f bq-u) (t-neg-redteam-flow) (t-neg-decoder-flow-hardening fp fp-e fp-m)
             (t-neg-w32-views (kw1/w1-gain-mix t)) (t-neg-protocol-w32 (kw1/w1-gain-mix t))
             (t-neg-h1-ro-const-ranges) (t-3llm-audit-fixes fp fp-e fp-m) (t-r2-3llm-fixes fp fp-e)
-            (t-a64-obj-dec-bomb-guards) (t-link-elf-nobits-guards) (t-a64-cfg-chk-dom-linear))
+            (t-a64-obj-dec-bomb-guards) (t-link-elf-nobits-guards) (t-a64-cfg-chk-dom-linear)
+            (t-neg-far-loop-exit (kw1/w1-gain-mix t)) (t-checked-profile bq-u bq-e))
       1)))

@@ -186,6 +186,13 @@
              ((next !strbuf) (strbuf-push-byte! (strbuf-push-str! prefix nm) 0)))
         (build-object-strtab macho (cdr ordered) (fx+ idx 1) next (map-put offs nm off) (map-put idxs nm idx)))))
 
+  ;; Append every symbol name with its NUL to `sb`; also map each name to its symbol index when `indexed`.
+  (def- push-strtab! ((sb !strbuf) (ordered (list ObjSym)) (idx i64) (indexed bool) (idxs (map str i64)))
+      -> (pair str (map str i64))
+    (if (null ordered) (cons (strbuf-to-str sb) idxs)
+      (let ((nm (objsym-name (car ordered))))
+        (push-strtab! (push-cstr! sb nm) (cdr ordered) (fx+ idx 1) indexed (if indexed (map-put idxs nm idx) idxs)))))
+
   ;; Push two unsigned 32-bit LE integers.
   (def- push-u32x2! ((sb !strbuf) (a i64) (b i64)) -> !strbuf (push-u32! (push-u32! sb a) b))
 
@@ -265,14 +272,14 @@
                (md-off (strbuf-len str1))
                ((str2 !strbuf) (if has-md (push-cstr! str1 "$d") str1))
                (str-off (strbuf-len str2))
-               (st-res (build-object-strtab nil ordered (fx+ 1 n-map) str2 (map) (map)))
+               (st-res (push-strtab! str2 ordered (fx+ 1 n-map) (not (null rels)) (map)))
                (strtab (car st-res))
                ;; Build `.symtab`: null symbol + AAELF64 mapping symbols + locals + globals.
                ((st0 !strbuf) (push-sym! (strbuf-new (fx* 24 (fx+ (fx+ 1 n-map) (len ordered)))) 0 0 0 0 0 0))
                ((st1 !strbuf) (if has-mx (push-sym! st0 1 0 0 1 0 0) st0))
                ((st2 !strbuf) (if has-md (push-sym! st1 md-off 0 0 2 0 0) st1))
                (symtab (strbuf-to-str (emit-syms! st2 ordered str-off)))
-               (relatab (strbuf-to-str (emit-relas! (strbuf-new (fx* 24 (len rels))) rels (cdr (cdr st-res)))))
+               (relatab (strbuf-to-str (emit-relas! (strbuf-new (fx* 24 (len rels))) rels (cdr st-res))))
                (shstrtab (make-shstrtab))
                (off-rodata (align-up (fx+ 64 (len text)) rodata-align))
                (off-rela (align-up (fx+ off-rodata (len rodata)) 8))
