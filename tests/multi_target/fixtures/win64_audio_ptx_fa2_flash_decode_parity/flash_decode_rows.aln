@@ -1,0 +1,158 @@
+(import audio_gpu_ptx_flash_decode :as fd)
+(import observe :as obs)
+(import str :as s)
+
+;; Build one key=value line.
+(def- row ((k str) (v str)) -> i64 !io
+  (print (cat k "=" v)) 0)
+
+;; Print snapshot digest rows (line count, byte length, FNV-1a-32, djb2-32, raw CRC-32).
+(def- emit-snap ((tag str) (lines (list str))) -> i64 !io
+  (let* ((txt (obs/join-lines lines))
+         (n (len txt))
+         (fnv (obs/fnv1a32-range txt 0 n 2166136261))
+         (djb (obs/djb2-range txt 0 n 5381))
+         (crc (obs/crc32-range txt 0 n 4294967295)))
+    (row (cat tag "_lines") (str (length lines)))
+    (row (cat tag "_bytes") (str n))
+    (row (cat tag "_fnv1a") (obs/hex-u32 fnv))
+    (row (cat tag "_djb2") (obs/hex-u32 djb))
+    (row (cat tag "_crc32") (obs/hex-u32 crc))))
+
+;; Collect line indices where ".visible .entry " starts.
+(def- entry-indices ((v (vec str)) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((s/starts-with (at v i) ".visible .entry ")
+     (entry-indices v (fx+ i 1) n (cons i acc)))
+    (t (entry-indices v (fx+ i 1) n acc))))
+
+;; Expected 10 lines for warp-xor-sum32 or warp-xor-max32 (deltas 16, 8, 4, 2, 1).
+(def- expect-bfly ((op str) (val str) (tmp str) (i i64)) -> (list str)
+  (if (fx>= i 5) nil
+    (let ((off (str (fxshr 16 i))))
+      (cons (cat "  shfl.sync.bfly.b32 " tmp ", " val ", " off ", 31, 0xffffffff;")
+            (cons (cat "  " op " " val ", " val ", " tmp ";")
+                  (expect-bfly op val tmp (fx+ i 1)))))))
+
+;; Expected 14 lines for emit-dot-score.
+(def- expect-dot-score ((uk str) (sc str) (bad str)) -> (list str)
+  (append
+    (list
+      (cat "  mov.b32 {%h0, %h1}, " uk "; cvt.f32.f16 %f8, %h0; cvt.f32.f16 %f9, %h1;")
+      (cat "  mul.f32 " sc ", %f1, %f9; fma.rn.f32 " sc ", %f0, %f8, " sc ";"))
+    (append
+      (expect-bfly "add.f32" sc "%f13" 0)
+      (list
+        (cat "  mov.b32 %u4, " sc "; and.b32 %u4, %u4, 0x7f800000; setp.eq.u32 %p6, %u4, 0x7f800000;")
+        (cat "  selp.s32 " bad ", 1, " bad ", %p6;")))))
+
+;; Expected 12 lines for the k=0..3 loop body of emit-block4-softmax-v.
+(def- expect-block4-body ((k i64)) -> (list str)
+  (if (fx>= k 4) nil
+    (let ((sc (cat "%sc" (str k)))
+          (uv (cat "%uv" (str k))))
+      (append
+        (list
+          (cat "  sub.f32 %f16, " sc ", %f14; mul.f32 %f16, %f16, 0f3fb8aa3b; ex2.approx.ftz.f32 %f16, %f16;")
+          (cat "  mov.b32 {%h2, %h3}, " uv "; cvt.f32.f16 %f10, %h2; cvt.f32.f16 %f11, %h3;")
+          "  fma.rn.f32 %f6, %f16, %f10, %f6; fma.rn.f32 %f7, %f16, %f11, %f7; add.f32 %f5, %f5, %f16;")
+        (expect-block4-body (fx+ k 1))))))
+
+;; Expected 16 lines for emit-block4-softmax-v.
+(def- expect-block4 () -> (list str)
+  (append
+    (list
+      "  max.f32 %f14, %sc0, %sc1; max.f32 %f15, %sc2, %sc3; max.f32 %f14, %f14, %f15; max.f32 %f14, %f4, %f14;"
+      "  sub.f32 %f15, %f4, %f14; mul.f32 %f15, %f15, 0f3fb8aa3b; ex2.approx.ftz.f32 %f15, %f15;"
+      "  setp.gt.f32 %p7, %f4, 0fef509d54; selp.f32 %f15, %f15, 0f00000000, %p7;"
+      "  mul.f32 %f6, %f6, %f15; mul.f32 %f7, %f7, %f15; mul.f32 %f5, %f5, %f15; mov.f32 %f4, %f14;")
+    (expect-block4-body 0)))
+
+;; Verify 4 consecutive emit-dot-score blocks (%uk0..3 -> %sc0..3) and following emit-block4-softmax-v.
+(def- check-dot4-and-b4 ((tag str) (v (vec str)) (b4-lbl str) (base i64) (hi i64) (bad str)) -> i64 !io
+  (let* ((lbl (obs/find-line-from v b4-lbl base hi))
+         (start (if (fx< lbl 0) -1 (fx+ lbl 6)))
+         (d0 (and (fx>= start 0) (obs/list-eq-prefix? v start hi (expect-dot-score "%uk0" "%sc0" bad))))
+         (d1 (and (fx>= start 0) (obs/list-eq-prefix? v (fx+ start 14) hi (expect-dot-score "%uk1" "%sc1" bad))))
+         (d2 (and (fx>= start 0) (obs/list-eq-prefix? v (fx+ start 28) hi (expect-dot-score "%uk2" "%sc2" bad))))
+         (d3 (and (fx>= start 0) (obs/list-eq-prefix? v (fx+ start 42) hi (expect-dot-score "%uk3" "%sc3" bad))))
+         (b4 (and (fx>= start 0)
+                  (fx< (fx+ start 72) hi)
+                  (obs/list-eq-prefix? v (fx+ start 56) hi (expect-block4))
+                  (not (s/starts-with (at v (fx+ start 72)) "  sub.f32 %f16, %sc")))))
+    (row (cat tag "_dot0_ok") (obs/flag d0))
+    (row (cat tag "_dot1_ok") (obs/flag d1))
+    (row (cat tag "_dot2_ok") (obs/flag d2))
+    (row (cat tag "_dot3_ok") (obs/flag d3))
+    (row (cat tag "_block4_ok") (obs/flag b4))))
+
+;; Check one butterfly sum32/max32 sequence right after a marker line and reject an extra butterfly step.
+(def- check-bfly-after ((row-key str) (v (vec str)) (marker str) (off i64) (base i64) (hi i64)
+                        (op str) (val str) (tmp str)) -> i64 !io
+  (let* ((m (obs/find-line-from v marker base hi))
+         (after (if (fx< m 0) hi (fx+ (fx+ m off) 10)))
+         (ok (and (fx>= m 0)
+                  (fx< after hi)
+                  (obs/list-eq-prefix? v (fx+ m off) hi (expect-bfly op val tmp 0))
+                  (not (s/starts-with (at v after) "  shfl.sync.bfly.b32 ")))))
+    (row row-key (obs/flag ok))))
+
+;; Check per-kernel snapshot digests and opcode counts.
+(def- check-kernel-ops ((tag str) (v (vec str)) (lo i64) (hi i64) (expect-name str)) -> i64 !io
+  (let* ((klines (obs/slice-vec v lo hi))
+         (ktxt (obs/join-lines klines)))
+    (emit-snap (cat "snap_" tag) klines)
+    (row (cat tag "_start") (str lo))
+    (row (cat tag "_len") (str (fx- hi lo)))
+    (row (cat tag "_entry") (at v lo))
+    (row (cat tag "_entry_ok") (obs/flag (equal (at v lo) (cat ".visible .entry " expect-name "("))))
+    (row (cat tag "_op_shfl_bfly") (str (obs/count-sub ktxt "shfl.sync.bfly.b32")))
+    (row (cat tag "_op_shfl_idx") (str (obs/count-sub ktxt "shfl.sync.idx.b32")))
+    (row (cat tag "_op_ex2") (str (obs/count-sub ktxt "ex2.approx.ftz.f32")))
+    (row (cat tag "_op_fma") (str (obs/count-sub ktxt "fma.rn.f32")))
+    (row (cat tag "_op_ld_u32") (str (obs/count-sub ktxt "ld.global.u32")))
+    (row (cat tag "_op_ld_v2_f32") (str (obs/count-sub ktxt "ld.global.v2.f32")))
+    (row (cat tag "_op_st_v2_f32") (str (obs/count-sub ktxt "st.global.v2.f32")))
+    (row (cat tag "_op_atom_exch") (str (obs/count-sub ktxt "atom.global.exch.b32")))
+    (row (cat tag "_op_nan32") (str (obs/count-sub ktxt "0x7f800000")))
+    (row (cat tag "_op_nan16") (str (obs/count-sub ktxt "0x7c00")))
+    (row (cat tag "_no_local") (obs/flag (not (s/contains ktxt ".local"))))
+    (row (cat tag "_no_bra_uni") (obs/flag (not (s/contains ktxt "bra.uni"))))
+    (row (cat tag "_no_shared") (obs/flag (not (s/contains ktxt ".shared"))))))
+
+;; Check no line contains an embedded newline.
+(def- no-embedded-nl? ((v (vec str)) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx>= (string-find (at v i) "\n" 0) 0) nil)
+    (t (no-embedded-nl? v (fx+ i 1) n))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((lines (fd/emit-flash-decode-kernels))
+         (v (obs/list-to-vec lines))
+         (n (len v))
+         (entries (entry-indices v 0 n nil))
+         (full (obs/join-lines lines)))
+    (emit-snap "snap_total" lines)
+    (row "entry_count" (str (length entries)))
+    (row "no_embedded_nl" (obs/flag (no-embedded-nl? v 0 n)))
+    (row "total_nl" (str (obs/count-sub full "\n")))
+    (if (fx= (length entries) 4)
+      (let ((e0 (nth 0 entries))
+            (e1 (nth 1 entries))
+            (e2 (nth 2 entries))
+            (e3 (nth 3 entries)))
+        (check-kernel-ops "k0" v e0 e1 "ag_dec_self_kv_append_kernel")
+        (check-kernel-ops "k1" v e1 e2 "ag_dec_self_attn_splitk_kernel")
+        (check-kernel-ops "k2" v e2 e3 "ag_dec_cross_attn_splitk_kernel")
+        (check-kernel-ops "k3" v e3 n "ag_dec_splitk_merge_kernel")
+        (check-dot4-and-b4 "k1" v "L_sa_b4:" e1 e2 "%r18")
+        (check-bfly-after "k1_tail_sum32_ok" v "  mul.f32 %f12, %f1, %f9; fma.rn.f32 %f12, %f0, %f8, %f12;" 1 e1 e2 "add.f32" "%f12" "%f13")
+        (check-dot4-and-b4 "k2" v "L_ca_b4:" e2 e3 "%r15")
+        (check-bfly-after "k2_tail_sum32_ok" v "  mul.f32 %f12, %f1, %f9; fma.rn.f32 %f12, %f0, %f8, %f12;" 1 e2 e3 "add.f32" "%f12" "%f13")
+        (check-bfly-after "k3_max32_ok" v "  selp.f32 %f0, 0ff149f2ca, %f1, %p2;" 1 e3 n "max.f32" "%f0" "%f3")
+        (check-bfly-after "k3_sum32_ok" v "  mul.f32 %f4, %f2, %f7;" 1 e3 n "add.f32" "%f4" "%f3"))
+      (row "entry_order_ok" "0"))
+    (print "complete")
+    0))

@@ -1,0 +1,259 @@
+(import audio_gpu_ptx_fa2_sm80 :as fa2)
+(import observe :as obs)
+(import str :as s)
+
+;; Build one key=value line.
+(def- row ((k str) (v str)) -> i64 !io
+  (print (cat k "=" v)) 0)
+
+;; Print snapshot digest rows (line count, byte length, FNV-1a-32, djb2-32, raw CRC-32).
+(def- emit-snap ((tag str) (lines (list str))) -> i64 !io
+  (let* ((txt (obs/join-lines lines))
+         (n (len txt))
+         (fnv (obs/fnv1a32-range txt 0 n 2166136261))
+         (djb (obs/djb2-range txt 0 n 5381))
+         (crc (obs/crc32-range txt 0 n 4294967295)))
+    (row (cat tag "_lines") (str (length lines)))
+    (row (cat tag "_bytes") (str n))
+    (row (cat tag "_fnv1a") (obs/hex-u32 fnv))
+    (row (cat tag "_djb2") (obs/hex-u32 djb))
+    (row (cat tag "_crc32") (obs/hex-u32 crc))))
+
+;; Collect line indices where ".visible .entry " starts.
+(def- entry-indices ((v (vec str)) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((s/starts-with (at v i) ".visible .entry ")
+     (entry-indices v (fx+ i 1) n (cons i acc)))
+    (t (entry-indices v (fx+ i 1) n acc))))
+
+;; Expected 6 lines emitted by emit-cp16.
+(def- expect-cp16 ((saddr str) (gaddr str) (pred str) (lbl str)) -> (list str)
+  (list
+    (cat "  @!" pred " bra " lbl "_z;")
+    (cat "  cp.async.cg.shared.global [" saddr "], [" gaddr "], 16;")
+    (cat "  bra " lbl "_d;")
+    (cat lbl "_z:")
+    (cat "  st.shared.v4.u32 [" saddr "], {0, 0, 0, 0};")
+    (cat lbl "_d:")))
+
+;; Check one emit-cp16 site inside vector slice [lo, hi) starting at exact line offset.
+(def- check-cp16-site ((tag str) (v (vec str)) (base i64) (off i64) (hi i64)
+                       (saddr str) (gaddr str) (pred str) (lbl str)) -> i64 !io
+  (let* ((want (expect-cp16 saddr gaddr pred lbl))
+         (ok (obs/list-eq-prefix? v (fx+ base off) hi want)))
+    (row (cat tag "_cp16_" lbl) (obs/flag ok))))
+
+;; Verify all 5 emit-cp16 sites in one FA2 kernel.
+(def- check-cp16-kernel ((tag str) (v (vec str)) (base i64) (hi i64)) -> i64 !io
+  (check-cp16-site tag v base 38 hi "%u1" "%rd8" "%p2" "L_fa2_cpq")
+  (check-cp16-site tag v base 60 hi "%u2" "%rd10" "%p3" "L_fa2_ck0")
+  (check-cp16-site tag v base 66 hi "%u3" "%rd11" "%p3" "L_fa2_cv0")
+  (check-cp16-site tag v base 130 hi "%u2" "%rd10" "%p4" "L_fa2_pk")
+  (check-cp16-site tag v base 136 hi "%u3" "%rd11" "%p4" "L_fa2_pv"))
+
+;; Check Q@K^T zero-init lines %s0..%s31 and exact end boundary.
+(def- check-qk-zero ((v (vec str)) (pos i64) (i i64)) -> bool
+  (cond
+    ((fx>= i 32) (equal (at v (fx+ pos 32)) "  add.u32 %u_a, %u_sq_t, 0;"))
+    ((not (equal (at v (fx+ pos i)) (cat "  mov.f32 %s" (str i) ", 0f00000000;"))) nil)
+    (t (check-qk-zero v pos (fx+ i 1)))))
+
+;; Check one Q@K^T nb block (4 lines).
+(def- check-qk-nb ((v (vec str)) (pos i64) (kb i64) (nb i64)) -> bool
+  (if (fx>= nb 8) t
+    (let* ((p (fx+ pos (fx* nb 4)))
+           (d0 (cat "%s" (str (fx* nb 4))))
+           (d1 (cat "%s" (str (fx+ (fx* nb 4) 1))))
+           (d2 (cat "%s" (str (fx+ (fx* nb 4) 2))))
+           (d3 (cat "%s" (str (fx+ (fx* nb 4) 3))))
+           (boff (str (fx+ (fx* nb 1152) (fx* kb 32))))
+           (mma (cat "  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {"
+                     d0 "," d1 "," d2 "," d3 "}, {%ma0,%ma1,%ma2,%ma3}, {%mb0,%mb1}, {"
+                     d0 "," d1 "," d2 "," d3 "};")))
+      (and (equal (at v p) (cat "  add.u32 %u_b, %u_sk_t, " boff ";"))
+           (equal (at v (fx+ p 1)) "  ld.shared.u32 %mb0, [%u_b + 0];")
+           (equal (at v (fx+ p 2)) "  ld.shared.u32 %mb1, [%u_b + 16];")
+           (equal (at v (fx+ p 3)) mma)
+           (check-qk-nb v pos kb (fx+ nb 1))))))
+
+;; Check all 4 kb steps of Q@K^T and exact end boundary.
+(def- check-qk-kb ((v (vec str)) (pos i64) (kb i64)) -> bool
+  (if (fx>= kb 4)
+    (equal (at v (fx+ pos (fx* 4 37))) "  shl.b32 %r14, %r22, 6;")
+    (let* ((p (fx+ pos (fx* kb 37)))
+           (koff (str (fx* kb 32))))
+      (and (equal (at v p) (cat "  add.u32 %u_a, %u_sq_t, " koff ";"))
+           (equal (at v (fx+ p 1)) "  ld.shared.u32 %ma0, [%u_a + 0];")
+           (equal (at v (fx+ p 2)) "  ld.shared.u32 %ma1, [%u_a + 1152];")
+           (equal (at v (fx+ p 3)) "  ld.shared.u32 %ma2, [%u_a + 16];")
+           (equal (at v (fx+ p 4)) "  ld.shared.u32 %ma3, [%u_a + 1168];")
+           (check-qk-nb v (fx+ p 5) kb 0)
+           (check-qk-kb v pos (fx+ kb 1))))))
+
+;; Check one P@V nb block (4 lines).
+(def- check-pv-nb ((v (vec str)) (pos i64) (ks i64) (nb i64)) -> bool
+  (if (fx>= nb 8) t
+    (let* ((p (fx+ pos (fx* nb 4)))
+           (d0 (cat "%o" (str (fx* nb 4))))
+           (d1 (cat "%o" (str (fx+ (fx* nb 4) 1))))
+           (d2 (cat "%o" (str (fx+ (fx* nb 4) 2))))
+           (d3 (cat "%o" (str (fx+ (fx* nb 4) 3))))
+           (voff (str (fx+ (fx* ks 2304) (fx* nb 16))))
+           (mma (cat "  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {"
+                     d0 "," d1 "," d2 "," d3 "}, {%ma0,%ma1,%ma2,%ma3}, {%mb0,%mb1}, {"
+                     d0 "," d1 "," d2 "," d3 "};")))
+      (and (equal (at v p) (cat "  add.u32 %u_b, %u_sv_t, " voff ";"))
+           (equal (at v (fx+ p 1)) "  ld.shared.b16 %h0, [%u_b + 0]; ld.shared.b16 %h1, [%u_b + 144]; mov.b32 %mb0, {%h0, %h1};")
+           (equal (at v (fx+ p 2)) "  ld.shared.b16 %h2, [%u_b + 1152]; ld.shared.b16 %h3, [%u_b + 1296]; mov.b32 %mb1, {%h2, %h3};")
+           (equal (at v (fx+ p 3)) mma)
+           (check-pv-nb v pos ks (fx+ nb 1))))))
+
+;; Check all 4 ks steps of P@V and exact end boundary.
+(def- check-pv-ks ((v (vec str)) (pos i64) (ks i64)) -> bool
+  (if (fx>= ks 4)
+    (equal (at v (fx+ pos (fx* 4 36))) "  add.s32 %r22, %r22, 1;")
+    (let* ((p (fx+ pos (fx* ks 36)))
+           (b8 (fx* ks 8)))
+      (and (equal (at v p) (cat "  cvt.rn.f16.f32 %h0, %s" (str b8) "; cvt.rn.f16.f32 %h1, %s" (str (fx+ b8 1)) "; mov.b32 %ma0, {%h0, %h1};"))
+           (equal (at v (fx+ p 1)) (cat "  cvt.rn.f16.f32 %h0, %s" (str (fx+ b8 2)) "; cvt.rn.f16.f32 %h1, %s" (str (fx+ b8 3)) "; mov.b32 %ma1, {%h0, %h1};"))
+           (equal (at v (fx+ p 2)) (cat "  cvt.rn.f16.f32 %h0, %s" (str (fx+ b8 4)) "; cvt.rn.f16.f32 %h1, %s" (str (fx+ b8 5)) "; mov.b32 %ma2, {%h0, %h1};"))
+           (equal (at v (fx+ p 3)) (cat "  cvt.rn.f16.f32 %h0, %s" (str (fx+ b8 6)) "; cvt.rn.f16.f32 %h1, %s" (str (fx+ b8 7)) "; mov.b32 %ma3, {%h0, %h1};"))
+           (check-pv-nb v (fx+ p 4) ks 0)
+           (check-pv-ks v pos (fx+ ks 1))))))
+
+;; Verify softmax tail offsets, rescale, exp2, and epilogue store blocks.
+(def- check-softmax-blocks ((tag str) (v (vec str)) (base i64) (hi i64)) -> i64 !io
+  (let* ((tail (obs/find-line-from v "L_fa2_tail:" base hi))
+         (red (obs/find-line-from v "L_fa2_red:" base hi))
+         (skipo (obs/find-line-from v "L_fa2_skip_o:" base hi))
+         (epi (obs/find-line-from v "L_fa2_epi:" base hi))
+         (tail-ok (and (fx> tail base) (fx> red tail) (check-tail-offsets v (fx+ tail 1) 0)))
+         (resc-ok (and (fx> skipo red) (check-rescale-o v (fx- skipo 16) 0)))
+         (exp2-ok (and (fx> epi skipo) (check-exp2-loop v (fx+ skipo 2) 0)))
+         (epi-ok (and (fx> epi skipo) (check-epi-stores v (fx+ epi 20) 0))))
+    (row (cat tag "_tail_offsets_ok") (obs/flag tail-ok))
+    (row (cat tag "_rescale_o_ok") (obs/flag resc-ok))
+    (row (cat tag "_exp2_loop_ok") (obs/flag exp2-ok))
+    (row (cat tag "_epi_stores_ok") (obs/flag epi-ok))))
+
+;; Check the 8 exp2/sum blocks (4 lines each: %s{4nb+0..1} -> %f0/%f10, %s{4nb+2..3} -> %f1/%f11) and exact end boundary.
+(def- check-exp2-loop ((v (vec str)) (pos i64) (nb i64)) -> bool
+  (if (fx>= nb 8)
+    (s/starts-with (at v (fx+ pos 32)) "  shfl.sync.bfly.b32 %f12, %f10, 1,")
+    (let* ((p (fx+ pos (fx* nb 4)))
+           (s0 (cat "%s" (str (fx* nb 4))))
+           (s1 (cat "%s" (str (fx+ (fx* nb 4) 1))))
+           (s2 (cat "%s" (str (fx+ (fx* nb 4) 2))))
+           (s3 (cat "%s" (str (fx+ (fx* nb 4) 3)))))
+      (and (equal (at v p) (cat "  setp.gt.f32 %p5, " s0 ", 0fef509d54; sub.f32 %f12, " s0 ", %f0; mul.f32 %f12, %f12, 0f3fb8aa3b; ex2.approx.ftz.f32 %f12, %f12; selp.f32 " s0 ", %f12, 0f00000000, %p5; add.f32 %f10, %f10, " s0 ";"))
+           (equal (at v (fx+ p 1)) (cat "  setp.gt.f32 %p5, " s1 ", 0fef509d54; sub.f32 %f12, " s1 ", %f0; mul.f32 %f12, %f12, 0f3fb8aa3b; ex2.approx.ftz.f32 %f12, %f12; selp.f32 " s1 ", %f12, 0f00000000, %p5; add.f32 %f10, %f10, " s1 ";"))
+           (equal (at v (fx+ p 2)) (cat "  setp.gt.f32 %p5, " s2 ", 0fef509d54; sub.f32 %f12, " s2 ", %f1; mul.f32 %f12, %f12, 0f3fb8aa3b; ex2.approx.ftz.f32 %f12, %f12; selp.f32 " s2 ", %f12, 0f00000000, %p5; add.f32 %f11, %f11, " s2 ";"))
+           (equal (at v (fx+ p 3)) (cat "  setp.gt.f32 %p5, " s3 ", 0fef509d54; sub.f32 %f12, " s3 ", %f1; mul.f32 %f12, %f12, 0f3fb8aa3b; ex2.approx.ftz.f32 %f12, %f12; selp.f32 " s3 ", %f12, 0f00000000, %p5; add.f32 %f11, %f11, " s3 ";"))
+           (check-exp2-loop v pos (fx+ nb 1))))))
+
+;; Check the 8 tail-loop column offsets (0, 8, ..., 56) spaced 15 lines apart.
+(def- check-tail-offsets ((v (vec str)) (pos i64) (nb i64)) -> bool
+  (if (fx>= nb 8) t
+    (let ((want (cat "  shl.b32 %r17, %r_tg, 1; add.s32 %r17, %r17, %r14; add.s32 %r17, %r17, " (str (fx* nb 8)) ";")))
+      (and (equal (at v (fx+ pos (fx* nb 15))) want)
+           (check-tail-offsets v pos (fx+ nb 1))))))
+
+;; Check the 8 O-rescale pairs spaced 2 lines apart.
+(def- check-rescale-o ((v (vec str)) (pos i64) (j i64)) -> bool
+  (if (fx>= j 8) t
+    (let ((p (fx+ pos (fx* j 2)))
+          (l0 (cat "  mul.f32 %o" (str (fx* j 4)) ", %o" (str (fx* j 4)) ", %f8; mul.f32 %o" (str (fx+ (fx* j 4) 1)) ", %o" (str (fx+ (fx* j 4) 1)) ", %f8;"))
+          (l1 (cat "  mul.f32 %o" (str (fx+ (fx* j 4) 2)) ", %o" (str (fx+ (fx* j 4) 2)) ", %f9; mul.f32 %o" (str (fx+ (fx* j 4) 3)) ", %o" (str (fx+ (fx* j 4) 3)) ", %f9;")))
+      (and (equal (at v p) l0)
+           (equal (at v (fx+ p 1)) l1)
+           (check-rescale-o v pos (fx+ j 1))))))
+
+;; Check the 8 epilogue store blocks (co = j*16, labels L_fa2_s0_j and L_fa2_s1_j).
+(def- check-epi-stores ((v (vec str)) (pos i64) (j i64)) -> bool
+  (if (fx>= j 8) t
+    (let ((p (fx+ pos (fx* j 12)))
+          (co (str (fx* j 16))))
+      (and (equal (at v p) (cat "  @!%p10 bra L_fa2_s0_" (str j) ";"))
+           (equal (at v (fx+ p 4)) (cat "  mov.b32 %u9, {%h0, %h1}; st.global.u32 [%rd13 + " co "], %u9;"))
+           (equal (at v (fx+ p 5)) (cat "L_fa2_s0_" (str j) ":"))
+           (equal (at v (fx+ p 6)) (cat "  @!%p11 bra L_fa2_s1_" (str j) ";"))
+           (equal (at v (fx+ p 10)) (cat "  mov.b32 %u9, {%h0, %h1}; st.global.u32 [%rd15 + " co "], %u9;"))
+           (equal (at v (fx+ p 11)) (cat "L_fa2_s1_" (str j) ":"))
+           (check-epi-stores v pos (fx+ j 1))))))
+
+;; Check per-kernel structural rows (smem, maxntid, cp16, qk-mma, pv-mma, softmax/epi, opcodes).
+(def- check-kernel ((tag str) (v (vec str)) (base i64) (hi i64) (expect-name str) (expect-causal bool)) -> i64 !io
+  (let* ((klen (fx- hi base))
+         (klines (obs/slice-vec v base hi))
+         (ktxt (obs/join-lines klines)))
+    (emit-snap (cat "snap_" tag) klines)
+    (row (cat tag "_len") (str klen))
+    (row (cat tag "_entry") (at v base))
+    (row (cat tag "_entry_ok") (obs/flag (equal (at v base) (cat ".visible .entry " expect-name "("))))
+    (row (cat tag "_maxntid_ok") (obs/flag (equal (at v (fx+ base 4)) ".maxntid 128, 1, 1")))
+    (row (cat tag "_smem_ok") (obs/flag (equal (at v (fx+ base 6)) "  .shared .align 16 .b8 smem[46080];")))
+    (check-cp16-kernel tag v base hi)
+    (row (cat tag "_qk_zero_ok") (obs/flag (and (fx>= klen 184) (check-qk-zero v (fx+ base 151) 0))))
+    (row (cat tag "_qk_mma_ok") (obs/flag (and (fx>= klen 332) (check-qk-kb v (fx+ base 183) 0))))
+    (row (cat tag "_pv_mma_ok") (obs/flag (and (fx>= klen 721) (check-pv-ks v (fx+ base 576) 0))))
+    (if (fx>= klen 846)
+      (check-softmax-blocks tag v base hi)
+      (progn
+        (row (cat tag "_tail_offsets_ok") "0")
+        (row (cat tag "_rescale_o_ok") "0")
+        (row (cat tag "_exp2_loop_ok") "0")
+        (row (cat tag "_epi_stores_ok") "0")))
+    (row (cat tag "_causal_flag") (obs/flag (if expect-causal
+                                               (s/contains ktxt "setp.le.s32 %p6, %r18, %r15;")
+                                               (not (s/contains ktxt "setp.le.s32 %p6, %r18, %r15;")))))
+    (row (cat tag "_op_cp_async") (str (obs/count-sub ktxt "cp.async.cg.shared.global")))
+    (row (cat tag "_op_st_shared_v4") (str (obs/count-sub ktxt "st.shared.v4.u32")))
+    (row (cat tag "_op_mma") (str (obs/count-sub ktxt "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32")))
+    (row (cat tag "_op_shfl_bfly") (str (obs/count-sub ktxt "shfl.sync.bfly.b32")))
+    (row (cat tag "_op_ex2") (str (obs/count-sub ktxt "ex2.approx.ftz.f32")))
+    (row (cat tag "_op_atom_exch") (str (obs/count-sub ktxt "atom.global.exch.b32")))
+    (row (cat tag "_op_st_global_u32") (str (obs/count-sub ktxt "st.global.u32")))
+    (row (cat tag "_op_setp_le_s32") (str (obs/count-sub ktxt "setp.le.s32")))
+    (row (cat tag "_no_local") (obs/flag (not (s/contains ktxt ".local"))))
+    (row (cat tag "_no_bra_uni") (obs/flag (not (s/contains ktxt "bra.uni"))))))
+
+;; Collect differing indices between [0, n) and [n, 2n).
+(def- diff-indices-go ((v (vec str)) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (let ((same (equal (at v i) (at v (fx+ n i)))))
+      (diff-indices-go v (fx+ i 1) n (if same acc (cons (str i) acc))))))
+
+;; Check no line contains an embedded newline.
+(def- no-embedded-nl? ((v (vec str)) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx>= (string-find (at v i) "\n" 0) 0) nil)
+    (t (no-embedded-nl? v (fx+ i 1) n))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((lines (fa2/emit-fa2-sm80-kernels))
+         (v (obs/list-to-vec lines))
+         (n (len v))
+         (entries (entry-indices v 0 n nil))
+         (full (obs/join-lines lines)))
+    (emit-snap "snap_total" lines)
+    (row "entry_count" (str (length entries)))
+    (row "no_embedded_nl" (obs/flag (no-embedded-nl? v 0 n)))
+    (row "total_nl" (str (obs/count-sub full "\n")))
+    (if (fx= (length entries) 2)
+      (let* ((e0 (nth 0 entries))
+             (e1 (nth 1 entries))
+             (same-len (fx= (fx- e1 e0) (fx- n e1)))
+             (diffs (if same-len (diff-indices-go v e0 (fx- e1 e0) nil) nil)))
+        (check-kernel "k0" v e0 e1 "ag_fa2_sm80_0" nil)
+        (check-kernel "k1" v e1 n "ag_fa2_sm80_1" t)
+        (row "k_same_len" (obs/flag same-len))
+        (row "causal_diff_count" (str (length diffs)))
+        (row "causal_diff_indices" (string-join diffs ",")))
+      (progn
+        (row "k_same_len" "0")
+        (row "causal_diff_count" "-1")
+        (row "causal_diff_indices" "bad_entry_count")))
+    (print "complete")
+    0))

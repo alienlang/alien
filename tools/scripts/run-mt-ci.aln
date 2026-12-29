@@ -290,7 +290,8 @@
     "win64_parquet_virtio_media_parity_test.aln"
     "win64_urn_checked_spdx_checked_parity_test.aln"
     "win64_bpe_net_quic_parity_test.aln"
-    "win64_verify_num_cuda_flash_parity_test.aln"))
+    "win64_verify_num_cuda_flash_parity_test.aln"
+    "win64_audio_ptx_fa2_flash_decode_parity_test.aln"))
 
 ;; Ordered list of slowest known multi-target suites (longest first). It stands in three parts, because a function has at most
 ;; 150 lines.
