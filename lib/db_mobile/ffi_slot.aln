@@ -169,9 +169,8 @@
       -> (pair (FfiSlotTable s) i64)
     (let* ((rlen (len resp-bytes))
            (valid (and (fx>= rlen (pr/ADMP-MIN-BYTES)) (fx<= rlen (pr/ADMR-MAX-BYTES))))
-           (slot (if valid
-                   (make-ffislot h (ADM-SLOT-PENDING) resp-bytes poisoned new-payload)
-                   (make-ffislot h (ADM-SLOT-POISONED) "" t new-payload))))
+           (slot (make-ffislot h (if valid (ADM-SLOT-PENDING) (ADM-SLOT-POISONED))
+                              (if valid resp-bytes "") (or poisoned (not valid)) new-payload)))
       (cons (ffi-table-put-slot tbl h slot) (if valid rlen (ADM-ABI-ERR-POISONED)))))
 
   ;; Put a new payload on an idle handle, leaving it idle with nothing pending. Callers that have just

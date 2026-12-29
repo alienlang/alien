@@ -86,6 +86,11 @@
       ((fx= vp -1) (sl/ADM-ABI-ERR-POISONED))
       (t (sl/ADM-ABI-ERR-BAD-HANDLE))))
 
+  ;; Resolve handle status on rejected requests while retaining its priority over span errors.
+  (def- r1-exec-error ((h i64) (err i64)) -> i64 !ffi
+    (let ((ve (r1-vp-err (ffi-handle-valid-p h))))
+      (if (fx= ve 0) err ve)))
+
   ;; Fetch an idle R1 slot without taking it; returns (values slot 0) or (values nil err-code).
   (def- (r1-idle-slot s) ((h i64)) -> (values (? (sl/FfiSlot s)) i64) !ffi
     (let ((slot (ffi-handle-get h)))
@@ -129,16 +134,14 @@
                         (step-fn (fn (s str) (pair s (pair str bool))))) -> i64 !ffi
     (if (not (fixnump h))
       (sl/ADM-ABI-ERR-RANGE)
-      (let ((ve (r1-vp-err (ffi-handle-valid-p h)))
-            (len-rc (sl/ffi-check-exec-len req-len nil)))
+      (let ((len-rc (sl/ffi-check-exec-len req-len nil)))
         (cond
-          ((not (fx= ve 0)) ve)
-          ((fx< len-rc 0) len-rc)
-          ((ffi-ptr-null? req-ptr) (sl/ADM-ABI-ERR-SPAN))
+          ((fx< len-rc 0) (r1-exec-error h len-rc))
+          ((ffi-ptr-null? req-ptr) (r1-exec-error h (sl/ADM-ABI-ERR-SPAN)))
           (t
            (bind (slot ec) (r1-take-idle h)
              (if (null slot)
-               ec
+               (if (fx= ec (sl/ADM-ABI-ERR-BUSY)) (r1-exec-error h ec) ec)
                (let* ((raw (ffi-read-str req-ptr len-rc))
                       (out (funcall step-fn (sl/ffislot-payload slot) raw))
                       (new-p (car out))
@@ -155,15 +158,12 @@
   (def (r1-adm-read s) ((h int) (dst int) (cap int)) -> i64 !ffi
     (if (not (fixnump h))
       (sl/ADM-ABI-ERR-RANGE)
-      (let ((ve (r1-vp-err (ffi-handle-valid-p h)))
-            (cap-rc (sl/ffi-check-read-cap cap)))
-        (cond
-          ((not (fx= ve 0)) ve)
-          ((fx< cap-rc 0) cap-rc)
-          (t
-           (let ((slot (ffi-handle-take h)))
-             (if (null slot)
-               (sl/ADM-ABI-ERR-BUSY)
+      (let ((cap-rc (sl/ffi-check-read-cap cap)))
+        (if (fx< cap-rc 0)
+          (r1-exec-error h cap-rc)
+          (let ((slot (ffi-handle-take h)))
+            (if (null slot)
+              (r1-exec-error h (sl/ADM-ABI-ERR-BUSY))
                (let ((st (sl/ffislot-state slot)))
                  (cond
                    ((fx= st (sl/ADM-SLOT-IDLE))
@@ -181,12 +181,7 @@
                          (cond
                            ((sl/ffislot-poison-after slot) (progn (ffi-handle-poison h) rlen))
                            ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil (sl/ffislot-payload slot))) 1) rlen)
-                           (t (sl/ADM-ABI-ERR-POISONED))))))))))))))))
-
-  ;; Resolve handle status on rejected requests while retaining its priority over span errors.
-  (def- r1-exec-error ((h i64) (err i64)) -> i64 !ffi
-    (let ((ve (r1-vp-err (ffi-handle-valid-p h))))
-      (if (fx= ve 0) err ve)))
+                           (t (sl/ADM-ABI-ERR-POISONED)))))))))))))))
 
   ;; Verify all bytes in foreign span ptr[off..end) are 0x00 (SIMD induction via ffi-memeq for >= 32 B; 0 heap alloc!).
   (def- ffi-all-zero-small-p ((ptr int) (off i64) (end i64)) -> bool !ffi

@@ -83,32 +83,27 @@
 (def hc-raw-name-valid ((name int)) -> bool !ffi
   (and (not (ffi-ptr-null? name)) (fx> (raw-name-ptr-loop name 0 120) 0)))
 
-;; Check whether byte c is permitted in a raw database name [a-zA-Z0-9_-].
-(def- raw-name-char-p ((c i64)) -> bool
-  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))
-      (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 45)))
-
-;; Verify all bytes in s[i..n) are valid raw database name characters. Encoding already owns
-;; the string, and checking it there beats reading foreign bytes a second time.
-(def- raw-name-loop ((s str) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t) ((not (raw-name-char-p (char-code-at s i))) nil) (t (raw-name-loop s (fx+ i 1) n))))
-
-;; Encode valid raw database name s[i..n) into sb, escaping uppercase A..Z as +a..+z.
-(def- encode-name-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+;; Encode and validate in one pass over the owned input. The output can overlap the C input,
+;; and no failure writes to the caller's buffer.
+(def- encode-name-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (? str)
   (if (fx>= i n)
     (strbuf-to-str sb)
-    (let ((c (char-code-at s i)))
-      (if (and (fx>= c 65) (fx<= c 90))
-        (encode-name-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 43) (fx+ c 32)))
-        (encode-name-loop s (fx+ i 1) n (strbuf-push-byte! sb c))))))
+    (let ((c (byte s i)))
+      (cond
+        ((fx<= (fxand (fx- c 65) 255) 25)
+         (encode-name-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 43) (fx+ c 32))))
+        ((or (fx<= (fxand (fx- c 97) 255) 25) (fx<= (fxand (fx- c 48) 255) 9)
+             (fx= c 95) (fx= c 45))
+         (encode-name-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))
+        (t nil)))))
 
 ;; Encode raw database name into out[0..out-cap) with NUL terminator; returns ADM_OK or ADM_ERR_BAD_ARG.
 (def hc-encode-name ((raw-name int) (out int) (out-cap int)) -> i64 !ffi
   (let ((s (read-cstr-max raw-name 120)))
-    (if (or (null s) (fx< (len s) 1) (not (raw-name-loop s 0 (len s))))
+    (if (or (null s) (fx< (len s) 1))
       (HC-ERR-BAD-ARG)
       (let ((enc (encode-name-loop s 0 (len s) (strbuf-new (fx* (len s) 2)))))
-        (if (write-cstr-fit out out-cap enc) (HC-OK) (HC-ERR-BAD-ARG))))))
+        (if (and (not (null enc)) (write-cstr-fit out out-cap enc)) (HC-OK) (HC-ERR-BAD-ARG))))))
 
 ;; Validate canonical +-encoded database name (1..240 bytes, 1..120 decoded chars).
 (def hc-enc-name-valid ((enc-name int)) -> bool !ffi
@@ -118,20 +113,20 @@
 (def hc-boot-id-valid ((boot-id int)) -> bool !ffi
   (let ((s (read-cstr-max boot-id 128))) (if (null s) nil (st/boot-id-valid-p s))))
 
-;; Validate bridge queryTag characters [0-9A-Za-z._:-] and reject consecutive ".." traversal sequences.
-(def- query-tag-loop ((s str) (i i64) (n i64) (prev i64)) -> bool
-  (if (fx>= i n) t
-    (let ((c (char-code-at s i)))
-      (cond ((and (fx= c 46) (fx= prev 46)) nil)
-            ((or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
-                 (fx= c 45) (fx= c 46) (fx= c 58) (fx= c 95))
-             (query-tag-loop s (fx+ i 1) n c))
-            (t nil)))))
+;; Check the foreign query tag up to and including its terminator without allocating a string.
+(def- query-tag-loop ((p int) (i i64) (prev i64)) -> bool !ffi
+  (let ((c (ffi-read-u8 p i)))
+    (cond
+      ((fx= c 0) (fx> i 0))
+      ((and (fx< i 64)
+            (or (fx<= (fxand (fx- c 65) 223) 25) (fx<= (fxand (fx- c 48) 255) 9)
+                (fx= c 45) (fx= c 95) (fx= c 58) (and (fx= c 46) (not (fx= prev 46)))))
+       (query-tag-loop p (fx+ i 1) c))
+      (t nil))))
 
 ;; Validate bridge queryTag (1..64 bytes of [0-9A-Za-z._:-] with no "..").
 (def hc-bridge-query-tag-valid ((query-tag int)) -> bool !ffi
-  (let ((s (read-cstr-max query-tag 64)))
-    (if (null s) nil (let ((n (len s))) (and (fx>= n 1) (fx<= n 64) (query-tag-loop s 0 n 0))))))
+  (and (not (ffi-ptr-null? query-tag)) (query-tag-loop query-tag 0 0)))
 
 ;; Validate engine filename (manifest.{0,1}, genesis.adms, log-<u60>.adml, seg-<u60>-<u60>.adms).
 (def hc-engine-file-name-valid ((fname int)) -> bool !ffi
