@@ -122,7 +122,7 @@
     (list (ui/make-effect id (p/AM-EFF-TIMER) (case ms (500 "500") (3000 "3000") (else (str ms)))))))
   ;; Initialize an empty ToastQueue in Mode A (0) or Mode B (1) with clamped fixed duration.
   (def toast-queue-init ((mode i64) (fixed-duration-ms i64)) -> ToastQueue
-    (make-toastqueue nil 1 (if (fx= mode (TOAST-MODE-TICKER)) (TOAST-MODE-TICKER) (TOAST-MODE-SOLE))
+    (make-toastqueue nil 1 (if (fx= mode 1) 1 0)
                      (toast-duration-clamp fixed-duration-ms) nil 0 0 0))
 
   ;; Enqueue a toast (capped at 16 queued items), arming one Mode A timer or anchoring Mode B expire tick.
@@ -130,12 +130,12 @@
     (let* ((items (toastqueue-items q)) (empty (null items)))
       (if (and (not empty) (fx>= (len items) 16)) (make-toastupdate q nil)
         (let* ((mode (toastqueue-mode q)) (fixed-d (toastqueue-fixed-duration-ms q)) (id (toastqueue-next-id q))
-               (dur (if (fx= mode (TOAST-MODE-SOLE)) fixed-d (toast-duration-clamp duration-ms)))
+               (dur (if (fx= mode 0) fixed-d (toast-duration-clamp duration-ms)))
                (new (list (make-toastitem id msg dur (p/am-clamp-i64 tone 0 2))))
                (armed (toastqueue-timer-armed q)))
           (if empty
-            (let ((arm-a (and (fx= mode (TOAST-MODE-SOLE)) (not armed)))
-                  (exp1 (if (fx= mode (TOAST-MODE-TICKER)) (fx+ cur-tick (toast-ticks-needed dur)) (toastqueue-head-expire-tick q))))
+            (let ((arm-a (and (fx= mode 0) (not armed)))
+                  (exp1 (if (fx= mode 1) (fx+ cur-tick (toast-ticks-needed dur)) (toastqueue-head-expire-tick q))))
               (make-toastupdate (make-toastqueue new (fx+ id 1) mode fixed-d (or armed arm-a) (toastqueue-stale-timers-pending q)
                                   exp1 (toastqueue-last-caps-epoch q)) (if arm-a (timer-effs 0 dur) nil)))
             (make-toastupdate (make-toastqueue (append items new) (fx+ id 1) mode fixed-d armed (toastqueue-stale-timers-pending q)
@@ -146,11 +146,11 @@
     (let* ((items (toastqueue-items q)) (rest (cdr items)) (mode (toastqueue-mode q))
            (fixed-d (toastqueue-fixed-duration-ms q)) (stale (toastqueue-stale-timers-pending q)))
       (cond ((null items) (make-toastupdate q nil))
-            ((fx= mode (TOAST-MODE-SOLE))
+            ((fx= mode 0)
              (make-toastupdate (make-toastqueue rest (toastqueue-next-id q) mode fixed-d (not (null rest))
                                  (if (toastqueue-timer-armed q) (fx+ stale 1) stale) 0 (toastqueue-last-caps-epoch q))
                                (if (null rest) nil (timer-effs 0 fixed-d))))
-            (t (let ((exp1 (if (or (null rest) (not (fx= mode (TOAST-MODE-TICKER)))) 0
+            (t (let ((exp1 (if (or (null rest) (not (fx= mode 1))) 0
                              (fx+ cur-tick (toast-ticks-needed (toastitem-duration-ms (car rest)))))))
                  (make-toastupdate (make-toastqueue rest (toastqueue-next-id q) mode fixed-d nil stale exp1
                                      (toastqueue-last-caps-epoch q)) nil))))))
@@ -159,25 +159,25 @@
   (def toast-handle-timer ((q ToastQueue)) -> ToastUpdate
     (let ((stale (toastqueue-stale-timers-pending q)) (items (toastqueue-items q)))
       (cond
-        ((not (fx= (toastqueue-mode q) (TOAST-MODE-SOLE))) (make-toastupdate q nil))
+        ((not (fx= (toastqueue-mode q) 0)) (make-toastupdate q nil))
         ((fx> stale 0)
-         (make-toastupdate (make-toastqueue items (toastqueue-next-id q) (TOAST-MODE-SOLE) (toastqueue-fixed-duration-ms q)
+         (make-toastupdate (make-toastqueue items (toastqueue-next-id q) 0 (toastqueue-fixed-duration-ms q)
                              (toastqueue-timer-armed q) (fx- stale 1) (toastqueue-head-expire-tick q)
                              (toastqueue-last-caps-epoch q)) nil))
         (t (let* ((rest (cdr items)) (arm-next (not (null rest)))
                   (fixed-d (toastqueue-fixed-duration-ms q)))
-             (make-toastupdate (make-toastqueue rest (toastqueue-next-id q) (TOAST-MODE-SOLE) fixed-d arm-next 0 0
+             (make-toastupdate (make-toastqueue rest (toastqueue-next-id q) 0 fixed-d arm-next 0 0
                                  (toastqueue-last-caps-epoch q))
                                (if arm-next (timer-effs 0 fixed-d) nil)))))))
 
   ;; Advance Mode B ToastQueue on a tk-ticker tick, expiring head once cur-tick >= head-expire-tick.
   (def toast-handle-tick ((q ToastQueue) (cur-tick i64)) -> ToastQueue
     (let ((items (toastqueue-items q)))
-      (if (or (not (fx= (toastqueue-mode q) (TOAST-MODE-TICKER)))
+      (if (or (not (fx= (toastqueue-mode q) 1))
               (null items) (fx< cur-tick (toastqueue-head-expire-tick q))) q
         (let* ((rest (cdr items))
                (exp1 (if (null rest) 0 (fx+ cur-tick (toast-ticks-needed (toastitem-duration-ms (car rest)))))))
-          (make-toastqueue rest (toastqueue-next-id q) (TOAST-MODE-TICKER) (toastqueue-fixed-duration-ms q)
+          (make-toastqueue rest (toastqueue-next-id q) 1 (toastqueue-fixed-duration-ms q)
                            nil 0 exp1 (toastqueue-last-caps-epoch q))))))
 
   ;; Epoch-keyed probe-first reload recovery: records boot epoch, re-arms exactly one timer on reload.
@@ -191,8 +191,8 @@
           (if (fx= last-ep 0)
             (make-toastupdate (make-toastqueue items id mode fixed-d (toastqueue-timer-armed q)
                                 (toastqueue-stale-timers-pending q) (toastqueue-head-expire-tick q) ev-epoch) nil)
-            (let* ((live (not (null items))) (arm-a (and live (fx= mode (TOAST-MODE-SOLE))))
-                   (exp1 (if (and live (fx= mode (TOAST-MODE-TICKER)))
+            (let* ((live (not (null items))) (arm-a (and live (fx= mode 0)))
+                   (exp1 (if (and live (fx= mode 1))
                            (fx+ cur-tick (toast-ticks-needed (toastitem-duration-ms (car items)))) 0)))
               (make-toastupdate (make-toastqueue items id mode fixed-d arm-a 0 exp1 ev-epoch)
                                 (if arm-a (timer-effs 0 fixed-d) nil))))))))
