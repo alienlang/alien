@@ -204,7 +204,12 @@
          (equal (wk/ceiling-violations (kern1 (list (ir/SIf c (list (ir/SFor "z" 0 nil)) (list (ir/SFor "y" 0 nil)))) 1000000) (tm))
                 (list "loop 'z' has fewer than one iteration" "loop 'y' has fewer than one iteration")))))
 
+;; Group 12: four events at template cost 5 plus the maximum step cost 11 give 64, even when the last step costs 9.
+(def- t-falling-event-cost () -> bool
+  (let ((k (kern2 4 (list (step-of (ir/SKEvent) 11) (step-of (ir/SKEvent) 9)))))
+    (= (wk/call-bound k (wk/make-template 0 0 5 0) 1) 64)))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-exprs) (t-stmts) (t-call) (t-ceiling) (t-exact) (t-deep-o1-stack) (t-runs-guards) (t-inputs)
-                    (t-xfade-segments) (t-expr-walls) (t-trips-multi)) 1))
+                    (t-xfade-segments) (t-expr-walls) (t-trips-multi) (t-falling-event-cost)) 1))

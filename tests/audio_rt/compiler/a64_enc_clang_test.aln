@@ -404,6 +404,11 @@
 (def- bad5 ((f (fn (i64 i64 i64 i64 i64) i64)) (a i64) (b i64) (c i64) (d i64) (e i64)) -> bool !try
   (must-throw (lambda () -> i64 (funcall f a b c d e))))
 
+;; The first aligned offsets outside the signed imm7 range must be rejected.
+(def- bad-pair-offsets ((f (fn (i64 i64 i64 i64) i64))) -> bool !try
+  (and (bad4 f 0 1 (enc/REG-SP) -520)
+       (bad4 f 0 1 (enc/REG-SP) 512)))
+
 ;; Out-of-range operands must fail before producing an instruction with overlapping fields.
 (def- run-edge-rejections () -> bool !try
   (and
@@ -415,7 +420,12 @@
     (must-throw (lambda () -> i64 (enc/enc-b 33554432)))
     (bad2 enc/enc-adrp 0 1048576)
     (bad2 enc/enc-bcond 0 262144)
-    (bad4 enc/enc-stp-off 0 1 (enc/REG-SP) 512)
+    (bad-pair-offsets enc/enc-stp-off)
+    (bad-pair-offsets enc/enc-ldp-off)
+    (bad-pair-offsets enc/enc-stp-pre)
+    (bad-pair-offsets enc/enc-ldp-post)
+    (bad-pair-offsets enc/enc-stp-d-off)
+    (bad-pair-offsets enc/enc-ldp-d-off)
     (bad4 enc/enc-movz 1 0 1 -1)
     (bad5 enc/enc-add-imm 1 0 1 1 -1)
     (bad5 enc/enc-add-imm 1 0 1 1 2)
@@ -440,6 +450,7 @@
     (fx= (enc/f32-to-imm8 1106771968) 63)
     (fx= (enc/f32-to-imm8 3187671040) 192)
     (fx= (enc/f32-to-imm8 1065353217) -1)
+    (fx= (enc/f32-to-imm8 1065615360) -1) ;; 0x3F840000 sets bit 18, the highest must-be-zero bit.
     (fx= (enc/f32-to-imm8 1031798784) -1)
     (fx= (enc/f32-to-imm8 1107296256) -1)
     (fx= (enc/f32-to-imm8 0) -1)
@@ -490,7 +501,7 @@
                  ;; Immediate, alignment, width & lane edges
                  (bad4 enc/enc-ldr-imm 0 1 2 2) (bad4 enc/enc-ldr-imm 0 1 2 -4)
                  (bad4 enc/enc-ldr-fp-imm 16 0 1 8) (bad4 enc/enc-stp-pre 29 30 (enc/REG-SP) -4)
-                 (bad4 enc/enc-stp-pre 29 30 (enc/REG-SP) -520) (bad5 enc/enc-add-imm 1 0 1 4096 0)
+                 (bad5 enc/enc-add-imm 1 0 1 4096 0)
                  (bad4 enc/enc-movz 0 0 1 2) (bad4 enc/enc-and-imm-mask 0 1 2 32)
                  (bad3 enc/enc-vdup-4s-elem 0 1 4) (bad3 enc/enc-vumov-d 0 1 2) (bad3 enc/enc-vins-h-gpr 0 8 1)
                  (bad3 enc/enc-vfadd-4s 32 0 1)
