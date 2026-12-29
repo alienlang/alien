@@ -450,13 +450,17 @@
            (hex64-p x (fx+ i 1))
            nil)))))
 
-;; Validate every model entry in models.json vec (supports both proposed & verified states + Section 9.1 catalog).
-(def- check-model-entries ((ms any) (i i64) (n i64) (flags i64)) -> (pair i64 i64) !io
+;; Validate every model entry in models.json vec (unique IDs, proposed/verified digests, layouts, and Section 9.1 catalog).
+(def- check-model-entries ((ms any) (i i64) (n i64) (flags i64) (seen (map str bool))) -> (pair i64 i64) !io
   (if (fx>= i n)
     (cons 0 flags)
     (let* ((m (at ms i))
            (id (sj/jget-str m "id" ""))
            (st (sj/jget-str m "status" ""))
+           (kind (sj/jget-str m "kind" ""))
+           (wave (sj/jget-str m "wave" ""))
+           (repo (sj/jget-str m "source_repo" ""))
+           (lay (sj/jget-int m "packer_layout" -1))
            (is-prop (equal st "proposed"))
            (is-ver (equal st "verified"))
            (prop-ok (and is-prop (mapp m) (sj/json-null-p (get m "gguf_sha256"))
@@ -464,6 +468,13 @@
            (ver-ok (and is-ver (hex64-p (sj/jget-str m "gguf_sha256" "") 0)
                         (hex64-p (sj/jget-str m "ampk_sha256" "") 0)
                         (fx> (len (sj/jget-str m "source_revision" "")) 0)))
+           (kind-ok (not (null (member kind (list "text" "whisper" "vad" "vision")))))
+           (wave-ok (not (null (member wave (list "W1" "W2" "W5" "W6")))))
+           (lay-ok (and (fx>= lay 0) (fx<= lay 3)))
+           (kv-ok (if (or (equal kind "text") (equal kind "whisper"))
+                    (and (equal (sj/jget-str m "kv_format" "") "F16")
+                         (fx> (sj/jget-int m "t_max" 0) 0))
+                    (and (mapp m) (sj/json-null-p (get m "kv_format")) (sj/json-null-p (get m "t_max")))))
            (bad-excl (equal id "qwen2.5-0.5b-instruct-q4_k_m"))
            (is-w1 (equal id "llama-3.2-1b-instruct-q4_0-pure"))
            (bad-w1 (and is-w1 (or (not (sj/jget-bool m "required_for_wave_exit" nil))
@@ -477,8 +488,10 @@
                              ((equal id "smollm2-360m-instruct-q4_0-pure") 4)
                              ((equal id "siglip-base-patch16-224-f16") 8)
                              (t 0))))
-           (bad (or (fx= (len id) 0) (not (or prop-ok ver-ok)) bad-excl bad-w1))
-           (rest (check-model-entries ms (fx+ i 1) n f1)))
+           (bad (or (fx= (len id) 0) (has seen id) (not (s/contains repo "/"))
+                    (not kind-ok) (not wave-ok) (not lay-ok) (not kv-ok)
+                    (not (or prop-ok ver-ok)) bad-excl bad-w1))
+           (rest (check-model-entries ms (fx+ i 1) n f1 (put seen id t))))
       (cons (fx+ (if bad 1 0) (car rest)) (cdr rest)))))
 
 ;; Check 2: Strict parsed JSON schema validation of bench/ml_mobile/models.json (Section 9.1/9.2/9.4/9.5).
@@ -492,7 +505,7 @@
              (ms (sj/jget-vec root "models" nil)))
         (if (or (not (equal sv 1)) (null ms) (not (vecp ms)) (fx< (len ms) 20))
           (progn (print-err "[FAIL] models.json bad schema_version or models array") 1)
-          (let ((r (check-model-entries ms 0 (len ms) 0)))
+          (let ((r (check-model-entries ms 0 (len ms) 0 (make-map))))
             (if (and (fx= (car r) 0) (fx= (cdr r) 15))
               (progn (print (cat "[PASS] models.json schema: " (cat (str (len ms))
                                  " entries valid (Section 9.1/9.2/9.4 catalog, proposed/verified rules, W1 Llama 3.2 1B --pure + --outtype bf16 verified)")))
@@ -1483,14 +1496,22 @@
       (if err (print-err line) (print line))
       (report-size-lines (cdr lines) err (fx+ skips (if (s/starts-with line "[SKIP]") 1 0))))))
 
-;; A successful child must end stdout with a known suite summary, not a per-target pass or information line.
+;; True when some line starts with "[PASS] size_report:" or "[PASS-WITH-SKIPS] size_report:".
+(def- has-inner-size-summary-p ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((or (s/starts-with (car lines) "[PASS] size_report:")
+         (s/starts-with (car lines) "[PASS-WITH-SKIPS] size_report:"))
+     t)
+    (t (has-inner-size-summary-p (cdr lines)))))
+
+;; A successful child must report the inner size_report tally and end stdout on the size_report_par summary.
 (def- size-summary-p ((out str)) -> bool
   (let* ((lines (s/split-lines (s/trim-right out)))
          (summary (if (null lines) "" (car (reverse lines)))))
-    (or (s/starts-with summary "[PASS] size_report_par:")
-        (s/starts-with summary "[PASS-WITH-SKIPS] size_report_par:")
-        (s/starts-with summary "[PASS] size_report:")
-        (s/starts-with summary "[PASS-WITH-SKIPS] size_report:"))))
+    (and (has-inner-size-summary-p lines)
+         (or (s/starts-with summary "[PASS] size_report_par:")
+             (s/starts-with summary "[PASS-WITH-SKIPS] size_report_par:")))))
 
 ;; Run a case in its own process. Publish the canonical completion record only after all checks return.
 (def- run-case ((id str) (dir str) (inputs (list str))) -> i64 (!io !fs !fs-ro !exec !try)
