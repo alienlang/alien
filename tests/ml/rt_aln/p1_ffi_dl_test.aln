@@ -43,6 +43,16 @@
                         "ERR_SESSION_POISONED ERR_UNKNOWN_VERB ERR_INTERNAL"))
          "wire codes")))
 
+;; The two CUresults with wire codes of their own, with the neighbour on each side of both. A status
+;; either side is an ordinary CUDA failure, so these rows catch a code that moved in either direction.
+(def- test-cuda-codes ((f0 i64)) -> i64 !io
+  (let ((f1 (chk f0 (and (equal (e/cuda-rc-code 1) "ERR_CUDA") (equal (e/cuda-rc-code 2) "ERR_OOM")
+                         (equal (e/cuda-rc-code 3) "ERR_CUDA"))
+                  "only CUresult 2 is out of memory")))
+    (chk f1 (and (equal (e/cuda-rc-code 99) "ERR_CUDA") (equal (e/cuda-rc-code 100) "ERR_NO_CUDA")
+                 (equal (e/cuda-rc-code 101) "ERR_CUDA"))
+         "only CUresult 100 is no device")))
+
 ;; Pins RTLD_LAZY | RTLD_LOCAL to glibc's 1 on Linux; 2 (RTLD_NOW) still opens on this host.
 (def- test-rtld ((f0 i64)) -> i64 !io
   (chk f0 (fx= (dl/RTLD-LAZY-LOCAL) 1) "RTLD-LAZY-LOCAL is 1"))
@@ -194,6 +204,6 @@
 
 ;; Runs every group and returns the exit status: 0 when all checks pass, else 1.
 (def main () -> i64 (!io !ffi !try)
-  (let ((fails (test-blocks (test-floats (test-ints (test-open-errors (test-calls (test-errors (test-rtld 0)))))))))
+  (let ((fails (test-blocks (test-floats (test-ints (test-open-errors (test-calls (test-errors (test-cuda-codes (test-rtld 0))))))))))
     (print (if (fx= fails 0) "P1_FFI_DL_TEST_PASSED" (cat "P1_FFI_DL_TEST failed checks: " (str fails))))
     (if (fx= fails 0) 0 1)))
