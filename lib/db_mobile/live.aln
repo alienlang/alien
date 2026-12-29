@@ -29,6 +29,9 @@
   ;; Maximum raw input entries accepted in one target list before failing closed (prevents duplicate-flood DoS).
   (def- LIVE-MAX-RAW-TARGETS () -> i64 1024)
 
+  ;; Maximum structure ID accepted by the manifest.
+  (def- LIVE-MAX-STRUCT-ID () -> i64 4294967295)
+
   ;; Typed live-query registry errors with constant messages and stable integer codes (1..5).
   (data LiveErr
     (LiveBadArg)
@@ -79,10 +82,11 @@
   ;; Output of `live-finish-close`: emptied closed registry and sorted list of dropped subscription IDs.
   (struct CloseResult (registry LiveRegistry) (dropped-ids (list i64)))
 
-  ;; True iff a target list has at most rem entries, each a valid ID.
-  (def- valid-targets-p ((ids (list i64)) (rem i64)) -> bool
+  ;; True iff a target list has at most rem entries, each in 1..max-id.
+  (def- valid-targets-p ((ids (list i64)) (rem i64) (max-id i64)) -> bool
     (or (null ids)
-        (and (fx> rem 0) (fx>= (car ids) 1) (fx<= (car ids) 2147483647) (valid-targets-p (cdr ids) (fx- rem 1)))))
+        (and (fx> rem 0) (fx>= (car ids) 1) (fx<= (car ids) max-id)
+             (valid-targets-p (cdr ids) (fx- rem 1) max-id))))
 
   ;; True iff two sorted ascending lists share at least one element (100% tail-recursive).
   (def- sorted-intersects-p ((a (list i64)) (b (list i64))) -> bool
@@ -112,8 +116,8 @@
            (fx>= (liveregistry-next-id reg) (sl/DBM-U60-MAX))) (res/Err (LiveTooManySubs)))
       ((or (not (sl/dbm-u60-valid-p snap-lsn))
            (and (null target-tids) (null target-structs))
-           (not (valid-targets-p target-tids (LIVE-MAX-RAW-TARGETS)))
-           (not (valid-targets-p target-structs (LIVE-MAX-RAW-TARGETS))))
+           (not (valid-targets-p target-tids (LIVE-MAX-RAW-TARGETS) 2147483647))
+           (not (valid-targets-p target-structs (LIVE-MAX-RAW-TARGETS) (LIVE-MAX-STRUCT-ID))))
        (res/Err (LiveBadArg)))
       (t
        (let ((tids (sorted-ids target-tids (LIVE-MAX-TARGETS))) (sids (sorted-ids target-structs (LIVE-MAX-TARGETS))))
@@ -188,7 +192,8 @@
 
   ;; Conservative index invalidation at pub-lsn on search delta flush/merge/re-index or vector rebuild (sec 6.12).
   (def live-invalidate-struct ((reg LiveRegistry) (pub-lsn i64) (struct-id i64)) -> LiveRegistry
-    (if (or (fx<= (liveregistry-count reg) 0) (fx< pub-lsn 0) (fx< struct-id 1) (fx> struct-id 2147483647))
+    (if (or (fx<= (liveregistry-count reg) 0) (fx< pub-lsn 0)
+            (fx< struct-id 1) (fx> struct-id (LIVE-MAX-STRUCT-ID)))
       reg
       (invalidate reg pub-lsn (list struct-id) t)))
 
