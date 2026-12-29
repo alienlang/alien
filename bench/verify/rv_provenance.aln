@@ -142,6 +142,13 @@
           nil
           (no-symlink-components-p nxt (cdr segs))))))
 
+  ;; True iff rel has only letters, digits and `-./_` from i on. For such a path, `readlink -f` can only return what is known
+  ;; already once no component is a symlink or `..`: the canonical root and rel. One process for each path would cost seconds.
+  (def- plain-path-p ((rel str) (i i64)) -> bool
+    (or (fx>= i (len rel))
+        (let ((c (byte rel i)))
+          (and (or (and (fx>= c 45) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)) (plain-path-p rel (fx+ i 1))))))
+
   ;; Validate canonical repo-relative file path rel stays inside cached root-rp without ".", "..", "//", trailing "/", or symlinks.
   (def- safe-repo-path-rp ((root str) (root-rp (? str)) (rel str)) (!fs-ro !exec)
     (cond
@@ -159,7 +166,7 @@
        (let ((cand (sh/path-join root rel)))
          (if (not (sh/file-p cand))
            (cons 'err (cat "missing file inside repository root: " rel))
-           (let ((cand-rp (sh/realpath cand)))
+           (let ((cand-rp (if (plain-path-p rel 0) (cat root-rp "/" rel) (sh/realpath cand))))
              (cond
                ((null cand-rp) (cons 'err (cat "cannot resolve canonical path: " rel)))
                ((not (or (equal cand-rp root-rp) (s/starts-with cand-rp (cat root-rp "/"))))
@@ -1717,7 +1724,7 @@
           ((or (equal e ".") (equal e "..") (s/starts-with e ".") (sh/symlink-p cabs))
            (walk-lean-entries root-rp abs-dir rel-pfx (cdr entries) depth acc))
           ((sh/dir-p cabs)
-           (let ((crp (sh/realpath cabs)))
+           (let ((crp (if (plain-path-p crel 0) cabs (sh/realpath cabs))))
              (if (and (not (null crp)) (s/starts-with crp (cat root-rp "/")))
                (walk-lean-entries root-rp abs-dir rel-pfx (cdr entries) depth
                  (walk-lean-entries root-rp crp crel (sys-readdir crp) (fx+ depth 1) acc))
