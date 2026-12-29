@@ -1,0 +1,156 @@
+;;; The interposer's symbol table, for rt_interpose_leaf_s_test.aln: every libc name it looks up must fill the slot of that
+;;; name, the C file must list its constants in the order of their fields, and the objects and the library must export exactly
+;;; the functions that the interposer replaces. Every function that can be a cancellation point must come from the C file and
+;;; have an unwind table entry, because a canceled thread can't be unwound through an Alien-S frame.
+(module linux.rt_interpose_symbols
+  (export audit-host audit-library audit-names audit-object audit-unwind)
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.leaf_suite_helpers :only (all-p count-p first-p map-l plant!))
+  (import linux.rt_interpose_leaf_s_core :only (assert-true check-run))
+
+  ;; The callback hooks of adsp_rt_interpose.h.
+  (def- hooks () -> (list str) (list "adsp_rt_enter_callback" "adsp_rt_leave_callback" "adsp_rt_in_callback"))
+
+  ;; The forms of `src` that start with `head`, in order.
+  (def- forms-of ((src str) (head str)) -> (list any)
+    (let ((pick (lambda ((f any)) -> bool (and (pairp f) (equal (str (car f)) head)))))
+      (fold-forms pick (reverse (parse-lisp src)) nil)))
+  ;; The tail loop behind `forms-of`, over the reversed forms.
+  (def- fold-forms ((pick (fn (any) bool)) (fs (list any)) (acc (list any))) -> (list any)
+    (cond ((null fs) acc) ((pick (car fs)) (fold-forms pick (cdr fs) (cons (car fs) acc))) (t (fold-forms pick (cdr fs) acc))))
+  ;; The form of `src` that starts with `head` and names `name`.
+  (def- named-form ((src str) (head str) (name str)) -> any
+    (let ((f (first-p (lambda ((x any)) -> bool (equal (str (nth 1 x)) name)) (forms-of src head) nil)))
+      (if (null f) (error (cat "[FAIL] rt_interpose_leaf_s_test: no (" head " " name " ...) in the interposer")) f)))
+
+  ;; The fields of the pointer table. The reader puts symbols in lower case.
+  (def- slots ((src str)) -> (list str)
+    (map-l (lambda ((f any)) -> str (str (car f))) (cdr (cdr (named-form src "struct-layout" "real")))))
+  ;; The names that the interposer looks up, in table order.
+  (def- lookups ((src str)) -> (list str)
+    (let ((texts (forms-of src "const-cstr")))
+      (map-l (lambda ((a any)) -> str
+               (nth 2 (first-p (lambda ((x any)) -> bool (equal (str (nth 1 x)) (str (nth 1 a)))) texts (list "" "" "?"))))
+             (nth 2 (named-form src "const-ptr-table" "names")))))
+
+  ;; The functions that the interposer replaces. It calls `vdprintf` for dprintf, but leaves the public one alone.
+  (def- replaced ((src str)) -> (list str)
+    (fold-forms (lambda ((n any)) -> bool (not (equal n "vdprintf"))) (reverse (lookups src)) nil))
+
+  ;; The replaced functions that POSIX doesn't allow to be a cancellation point, which is why Alien-S may define them. It lists
+  ;; the rwlock functions and all of stdio as ones that may be.
+  (def- uncancelable () -> (list str)
+    (list "malloc" "calloc" "realloc" "reallocarray" "free" "posix_memalign" "aligned_alloc" "memalign" "valloc" "mmap" "mmap64"
+          "munmap" "mremap" "pthread_mutex_lock" "pthread_mutex_trylock" "pthread_mutex_timedlock" "pthread_spin_lock" "sched_yield"))
+  ;; The replaced functions that may be one, which the C file defines.
+  (def- cancelable ((src str)) -> (list str)
+    (fold-forms (lambda ((n any)) -> bool (null (member n (uncancelable)))) (reverse (replaced src)) nil))
+
+  ;; Whether the module calls libc's version of the uncancelable functions only, which are the slots that have a type.
+  (def- calls-uncancelable ((src str)) -> bool
+    (equal (map-l (lambda ((f any)) -> str (str (car f)))
+                  (fold-forms (lambda ((f any)) -> bool (pairp (nth 1 f))) (reverse (cdr (cdr (named-form src "struct-layout" "real")))) nil))
+           (uncancelable)))
+  ;; Whether the leaf behind each C function passes on the name of that function.
+  (def- leaves-agree ((src str)) -> bool
+    (all-p (lambda ((n str)) -> bool
+             (let* ((low (string-downcase n)) (leaf (cat "adsp_ip_" (if (equal low "_io_putc") "io_putc" low))))
+               (s/contains (str (named-form src "def" leaf)) (cat " (offsetof real " low ")"))))
+           (cancelable src)))
+  ;; Whether the fallbacks have the order of the table with their addresses.
+  (def- fallbacks-agree ((src str)) -> bool
+    (equal (map-l (lambda ((f any)) -> str (str (car f))) (cdr (cdr (named-form src "struct-layout" "fallback"))))
+           (map-l (lambda ((a any)) -> str (str (nth 1 a))) (nth 2 (named-form src "const-ptr-table" "fallbacks")))))
+
+  ;; Whether each lookup fills the slot of its own name.
+  (def- names-agree ((src str)) -> bool (equal (slots src) (map-l (lambda ((n str)) -> str (string-downcase n)) (lookups src))))
+
+  ;; `src` with one fault, whose anchor has to match once.
+  (def- planted ((src str) (old str) (new str)) -> str
+    (plant! (cat "[FAIL] rt_interpose_leaf_s_test: name fault must match once: " old) src old new))
+  ;; Check the interposer source `src`, and that swapped names, a renamed slot or a wrong leaf would be noticed.
+  (def audit-names ((src str)) -> i64
+    (let ((fault (lambda ((old str) (new str)) -> bool
+                   (not (names-agree (planted src old new))))))
+      (progn
+        (assert-true (and (names-agree src) (fx= (len (slots src)) 84)) "the interposer's names and pointers disagree")
+        (assert-true (fx= (len (cancelable src)) 65) "want 65 functions that can be cancellation points")
+        (assert-true (calls-uncancelable src) "the interposer calls a function that can be a cancellation point")
+        (assert-true (and (leaves-agree src) (fallbacks-agree src)) "a leaf has the wrong name or fallback")
+        (assert-true (and (not (leaves-agree (planted src "(offsetof Real read)" "(offsetof Real write)")))
+                          (not (calls-uncancelable (planted src " (read u64)" " (read (c-fn ((fd i32)) -> i64))")))
+                          (not (fallbacks-agree (planted src "(raw_read u64) (raw_pread u64)" "(raw_pread u64) (raw_read u64)"))))
+                     "the leaf checks missed a planted fault")
+        (assert-true (and (fault "(const-addr s_pread) (const-addr s_pread64)" "(const-addr s_pread64) (const-addr s_pread)")
+                          (fault "(const-cstr s_mmap64 \"mmap64\")" "(const-cstr s_mmap64 \"mmap\")")
+                          (fault " (fopen64 u64)" " (fopen46 u64)"))
+                     "the name check missed a planted fault"))))
+
+  ;; Whether the C file `c-src` initializes `struct Host` of `src` in field order.
+  (def- host-agrees ((src str) (c-src str)) -> bool
+    (let* ((fields (map-l (lambda ((f any)) -> str (str (car f))) (cdr (cdr (named-form src "struct-layout" "host")))))
+           (row (cat "={" (s/join-nonempty (map-l (lambda ((n str)) -> str (cat "SYS_" n)) fields) ",") "};")))
+      (and (fx= (len fields) 13)
+           (s/contains (s/replace-all (s/replace-all c-src " " "") "\n" "") row))))
+  ;; Check both files, and that two swapped constants would be noticed.
+  (def audit-host ((src str) (c-src str)) -> i64
+    (progn
+      (assert-true (host-agrees src c-src) "adsp_ip_host doesn't list the fields of struct Host in order")
+      (assert-true (not (host-agrees src (plant! "[FAIL] rt_interpose_leaf_s_test: host fault must match once" c-src
+                                                 "SYS_close, SYS_read," "SYS_read, SYS_close,")))
+                   "the constant check missed a planted fault")))
+
+  ;; Defined global symbols in readelf output, as rows of words that end with visibility, section and name.
+  (def- globals ((out str)) -> (list (list str))
+    (fold-forms (lambda ((w any)) -> bool (and (fx= (len w) 8) (equal (nth 4 w) "GLOBAL") (not (equal (nth 6 w) "UND"))))
+                (reverse (map-l (lambda ((l str)) -> any (s/split-ws l)) (s/split-lines out))) nil))
+  ;; Require the default symbols of `path` to be exactly `want`, and every other global one to be hidden.
+  (def- require-exports ((re str) (table str) (path str) (want (list str))) -> i64 !exec
+    (let ((r (sh/exec-cmd (list re "-W" table path) "")))
+      (check-run r (cat "readelf " path))
+      (let* ((rows (globals (at r 1)))
+             (open? (lambda ((w (list str))) -> bool (equal (nth 5 w) "DEFAULT")))
+             (extra (first-p (lambda ((w (list str))) -> bool
+                               (if (open? w) (not (member (nth 7 w) want)) (not (equal (nth 5 w) "HIDDEN")))) rows nil)))
+        (assert-true (null extra) (cat path " has a wrong global symbol: " (s/join-nonempty extra " ")))
+        (assert-true (fx= (count-p open? rows) (len want))
+                     (cat path " exports " (str (count-p open? rows)) " of " (str (len want)) " symbols")))))
+
+  ;; readelf, or nil after a notice.
+  (def- find-readelf ((what str)) -> (? str) (!io !fs-ro !exec)
+    (or (sh/which "readelf") (sh/which "llvm-readelf")
+        (progn (print (cat "[SKIP] rt_interpose_leaf_s_test (" what "): readelf not found")) nil)))
+
+  ;; The interposer object exports the functions that can't be cancellation points, and the hooks.
+  (def audit-object ((obj str) (label str)) -> i64 (!io !fs-ro !exec)
+    (if-some (re (find-readelf (cat label " interposer symbols")))
+      (require-exports re "--syms" obj (append (hooks) (uncancelable)))
+      0))
+  ;; The library exports every replaced function and the hooks, and nothing else.
+  (def audit-library ((src str) (so str)) -> i64 (!io !fs-ro !exec)
+    (if-some (re (find-readelf "library symbols"))
+      (require-exports re "--dyn-syms" so (append (hooks) (replaced src)))
+      0))
+
+  ;; The functions of `names` in the library `so` whose address starts no unwind table entry.
+  (def- without-entry ((re str) (so str) (names (list str))) -> (list str) !exec
+    (let ((syms (sh/exec-cmd (list re "-W" "--dyn-syms" so) "")) (frames (sh/exec-cmd (list re "-W" "--debug-dump=frames-interp" so) "")))
+      (check-run syms (cat "readelf symbols of " so))
+      (check-run frames (cat "readelf frames of " so))
+      (let ((rows (globals (at syms 1))))
+        (fold-forms (lambda ((n any)) -> bool
+                      (let ((row (first-p (lambda ((w (list str))) -> bool (equal (nth 7 w) n)) rows nil)))
+                        (or (null row) (not (s/contains (at frames 1) (cat " pc=" (nth 1 row) ".."))))))
+                    (reverse names) nil))))
+  ;; Every function that can be a cancellation point has an unwind table entry in `so`, and `bare`, which was built without
+  ;; the tables, shows that a missing one is noticed.
+  (def audit-unwind ((src str) (so str) (bare str)) -> i64 (!io !fs-ro !exec)
+    (if-some (re (sh/which "readelf"))
+      (let ((names (cancelable src)))
+        (assert-true (equal (without-entry re so names) nil)
+                     (cat "no unwind table entry for " (s/join-nonempty (without-entry re so names) ", ")))
+        (assert-true (equal (without-entry re bare names) names) "the unwind check missed a library without tables")
+        (print (cat "[OK] rt_interpose_leaf_s_test: " (str (len names)) " cancellation points have unwind table entries"))
+        0)
+      (progn (print "[SKIP] rt_interpose_leaf_s_test (unwind table entries): readelf not found") 0))))

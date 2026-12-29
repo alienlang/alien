@@ -1,0 +1,66 @@
+;;; Thread cancellation under the interposer, for rt_interpose_leaf_s_test.aln: a thread that pthread_cancel stops inside an
+;;; intercepted call has to run its C++ destructors, which unwinds the interposer's own frames too.
+(module linux.rt_interpose_cancel
+  (export check-cancel)
+  (import sh :as sh)
+  (import bridges.leaf_suite_helpers :only (first-tool fold-l))
+  (import linux.rt_interpose_leaf_s_core :only (assert-true check-run))
+
+  ;; The program that cancels a thread inside each call. It has to be C++, since only C++ frames have destructors that forced
+  ;; unwinding runs. Its exit status is the number of calls that failed, or 98 or 99 when it can't set up or isn't preloaded.
+  (def- cancel-program () -> str
+    "#include <dlfcn.h>
+#include <fcntl.h>
+#include <mutex>
+#include <poll.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdio.h>
+#include <unistd.h>
+static std::mutex mu[8]; static volatile bool ran[8]; static int in[2], full[2]; static sem_t sem; static char b[4];
+static pollfd pfd; static const timespec minute = {60, 0};
+#define OP(NAME, ...) {#NAME, [] { (void)!NAME(__VA_ARGS__); }}
+static const struct { const char *name; void (*call)(); } ops[8] = {
+  OP(read, in[0], b, 4), OP(poll, &pfd, 1, 60000), OP(nanosleep, &minute, nullptr), OP(write, full[1], b, 4),
+  OP(dprintf, full[1], \"%d\", 1234), OP(select, 0, nullptr, nullptr, nullptr, nullptr), OP(sem_wait, &sem), OP(pause)};
+struct Mark { long i; ~Mark() { ran[i] = true; } };
+static void *body(void *p) { long i = (long)p; Mark m{i}; std::unique_lock<std::mutex> hold(mu[i]); ops[i].call(); return nullptr; }
+int main() {
+  if (!dlsym(RTLD_DEFAULT, \"adsp_rt_in_callback\") || pipe(in) || pipe2(full, O_NONBLOCK) || sem_init(&sem, 0, 0)) return 99;
+  while (write(full[1], b, 1) == 1) {}
+  fcntl(full[1], F_SETFL, 0); pfd = {in[0], POLLIN, 0}; int bad = 0;
+  for (long i = 0; i < 8; i++) {
+    pthread_t t; void *r = nullptr; if (pthread_create(&t, nullptr, body, (void *)i)) return 98;
+    usleep(50000); pthread_cancel(t); pthread_join(t, &r); bool open = mu[i].try_lock(), gone = r == PTHREAD_CANCELED;
+    dprintf(1, \"%s canceled=%d destructor=%d unlocked=%d\\n\", ops[i].name, gone, ran[i], open); bad += !(gone && ran[i] && open);
+  }
+  return bad;
+}
+")
+
+  ;; The blocking calls of that program, in order.
+  (def- canceled-calls () -> (list str) (list "read" "poll" "nanosleep" "write" "dprintf" "select" "sem_wait" "pause"))
+  ;; What that program prints when every call unwound its thread, or when none did.
+  (def- cancel-report ((unwound bool)) -> str
+    (fold-l (lambda ((acc str) (n str)) -> str
+              (cat acc n (if unwound " canceled=1 destructor=1 unlocked=1\n" " canceled=1 destructor=0 unlocked=0\n")))
+            "" (canceled-calls)))
+
+  ;; Cancel threads that hold a C++ lock guard inside eight blocking calls. Each destructor has to run and each mutex to be free
+  ;; with the library `so`. With `bare`, whose C frames have no unwind tables, neither may happen, or the program tests nothing.
+  (def check-cancel ((tdir str) (so str) (bare str)) -> i64 (!io !fs-ro !exec)
+    (if-some (cxx (first-tool (list "clang++" "g++" "c++")))
+      (let* ((bin (sh/path-join tdir "cancel"))
+             (run (lambda ((lib str) (rc i64) (want str)) -> i64
+                    (let ((r (sh/exec-timeout 30 (list (cons "LD_PRELOAD" lib)) (list bin) "")))
+                      (assert-true (and (fx= (at r 0) rc) (equal (at r 1) want))
+                                   (cat "canceled threads under " lib " want exit " (str rc) ":\n" want
+                                        "got exit " (str (at r 0)) ":\n" (at r 1) (at r 2)))))))
+        (check-run (sh/exec-cmd (list cxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" "-x" "c++" "-" "-pthread" "-ldl" "-o" bin)
+                                (cancel-program))
+                   "compile the cancellation program")
+        (run so 0 (cancel-report t))
+        (run bare 8 (cancel-report nil))
+        (print "[OK] rt_interpose_leaf_s_test: 8 canceled calls ran their C++ destructors, and none did without unwind tables")
+        0)
+      (progn (print "[SKIP] rt_interpose_leaf_s_test (canceled threads): no C++ compiler in PATH") 0))))

@@ -402,12 +402,14 @@ build/alien --alien-s -O2 --verify-ir --target x86-64-windows \
 The C file compares each layout offset the leaf uses with that header, so a moved field stops the build. A
 Linux build of the shim always needs the leaf: use a Linux target and add `--hidden`.
 
-The Linux interposer has the same
-shape in miniature: every build generates `adsp_interpose_s.h` and `adsp_rt_interpose_leaf_s.h` from the arena and
-dispatch leaf modules and links both objects (the full command is at the top of `adsp_rt_interpose.c`). The C file has
-no copies of the leaves. Callers can force-include its public header before the C file. When the dispatch leaves moved
-out of C, an unpinned Linux comparison measured about 17.1 ns per outside-callback `malloc`/`free` pair, versus 13.4 ns
-before (roughly 28% slower). These timings are development measurements.
+The Linux interposer is Typed Alien-S too: `adsp_rt_interpose_s.als` looks up the real symbols, decides what each
+intercepted call does and defines the allocation and mutex functions. Alien-S leaves have no unwind tables, so
+`adsp_rt_interpose.c` makes every call in which `pthread_cancel` may stop a thread, such as `read`, `poll` and `nanosleep`.
+Destructors and cleanup handlers of a canceled thread then run as they do without the interposer. The C file has the full
+build command at its top, and every build links it with the three Alien-S objects. Callers can force-include the public
+header before it. An x86-64 comparison measured about 49 ns per outside-callback `malloc`/`free` pair, versus 25 ns with
+the allocation functions in C (roughly 1.9x the time), and 76 ns versus 68 ns for a `read` that fails (1.1x). These
+timings are development measurements of a test tool.
 
 - **Lock-free callback gate, SPSC FIFOs & hot-swap rack
   (`ext/audio_rt/native/adsp_{gate,fifo,swap_rack}.{h,c}` + `lib/audio_rt/adsp_native_leaf_s.aln` +

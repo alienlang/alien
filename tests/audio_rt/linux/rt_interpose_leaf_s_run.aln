@@ -3,19 +3,38 @@
   (export run-in-tmp)
   (import sh :as sh)
   (import str :as s)
-  (import bridges.leaf_suite_helpers :only (count-text first-missing each))
+  (import bridges.leaf_suite_helpers :only (alien-s-cmd count-text each first-missing interposer-flags interposer-lib-cmd))
   (import linux.rt_interpose_leaf_s_core :only (assert-true audit-obj check-run compile-driver compile-leaf leaf-syms run-oracle-obj))
+  (import linux.rt_interpose_cancel :only (check-cancel))
+  (import linux.rt_interpose_symbols :only (audit-host audit-library audit-names audit-object audit-unwind))
   (import linux.rt_interpose_leaf_s_faults :only (check-preload run-mutants))
 
-  ;; The only layout constants the generated arena header may carry, since each one gets pinned in C.
+  ;; The only layout constants the generated arena header may carry. The interposer sizes its cursor, gate and report buffer
+  ;; by them.
   (def- arena-layout () -> (list str)
     (list "block_t_SIZEOF 32" "block_t_OFF_size 0" "block_t_OFF_payload 16" "cursor_t_SIZEOF 8" "cursor_t_OFF_used 0"
           "gate_t_SIZEOF 8" "gate_t_OFF_state 0" "report_t_SIZEOF 64" "report_t_OFF_prefix 0" "report_t_OFF_name 20"
           "report_t_OFF_suffix 34"))
 
+  ;; The C file has to refuse a big-endian target and one that isn't LP64, before it includes any header.
+  (def- check-targets ((cc str) (src str)) -> i64 !exec
+    (let ((refused (lambda ((flags (list str)) (want str)) -> i64
+                     (let ((r (sh/exec-cmd (append (list cc "-fsyntax-only" "-w") flags (list src)) "")))
+                       (assert-true (and (not (fx= (at r 0) 0)) (s/contains (at r 2) (cat "adsp_rt_interpose requires a " want " target")))
+                                    (cat "the C file accepted a target that isn't " want ":\n" (at r 2)))))))
+      (refused (list "-U__BYTE_ORDER__" "-D__BYTE_ORDER__=__ORDER_BIG_ENDIAN__") "little-endian")
+      (refused (list "-U__LP64__") "64-bit")))
+
   ;; Export fread_unlocked from the probe executable so the preload's PLT can bind to it.
   (def- check-wrappers ((root str) (cc str) (tdir str) (target str) (leaf str) (driver str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((src (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c"))
+           (als (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose_s.als"))
+           (text (read-file als))
+           (build (lambda ((tgt str) (name str)) -> str
+                    (let ((obj (sh/path-join tdir name)))
+                      (check-run (sh/exec-cmd (alien-s-cmd root (cons "-O2" (cons "--verify-ir" (interposer-flags))) tgt als obj nil) "")
+                                 (cat "compile interposer (" tgt ")"))
+                      obj)))
            (arena (sh/path-join tdir "adsp_interpose_s.o"))
            (rs (compile-leaf root (sh/path-join root "ext/audio_rt/native/adsp_interpose_s.aln") arena target
                              (sh/path-join tdir "adsp_interpose_s.h")))
@@ -27,9 +46,26 @@
                      "generated arena header doesn't match the pinned block, cursor, gate and report layouts"))
       (check-run (sh/exec-cmd (list cc "-rdynamic" "-Wl,--defsym,fread_unlocked=ip_probe_unlocked" driver leaf "-ldl" "-o" bin) "")
                  "link wrapper probe")
-      (let ((killed (check-preload cc tdir src (list (cat "-I" tdir) arena leaf))))
-        (assert-true (fx= killed 6) "expected all six wrapper faults")
-        (print (cat "[OK] rt_interpose_leaf_s_test: preload regression exited 0 with OK read=4; " (str killed) " C wrapper faults killed"))
+      (check-targets cc src)
+      (audit-names text)
+      (audit-host text (read-file src))
+      (audit-object (build "x86-64-linux" "adsp_rt_interpose_s_x64.o") "x86-64")
+      (audit-object (build "aarch64-linux" "adsp_rt_interpose_s_a64.o") "AArch64")
+      (let* ((obj (build target "adsp_rt_interpose_s.o"))
+             (so (sh/path-join tdir "libadsp_rt_interpose.so"))
+             (bare (sh/path-join tdir "no_unwind.so"))
+             (link (lambda ((flags (list str)) (out str)) -> i64
+                     (check-run (sh/exec-cmd (interposer-lib-cmd cc (cons "-std=c11" (cons "-Wl,-z,defs" flags)) src tdir out) "")
+                                (cat "link " out))))
+             (killed (check-preload root cc tdir target src als obj)))
+        (link nil so)
+        ;; A call in tail position leaves no frame behind, so these are off too.
+        (link (list "-fno-asynchronous-unwind-tables" "-fno-unwind-tables" "-fno-optimize-sibling-calls") bare)
+        (audit-library text so)
+        (audit-unwind text so bare)
+        (check-cancel tdir so bare)
+        (assert-true (fx= killed 17) "expected all 17 wrapper faults")
+        (print (cat "[OK] rt_interpose_leaf_s_test: preload regression exited 0 with OK read=4; " (str killed) " wrapper faults killed, 86 exports"))
         0)))
 
   ;; Compile and audit both targets, then run parity and the mutants inside temp directory tdir.
