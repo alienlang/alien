@@ -14,7 +14,7 @@
     dwreaderlease-ver dwreaderlease-fd dwreaderlease-path dw-create-table! dw-open-table dw-open-table-version
     dw-open-manifest dw-open-head-manifest dw-commit-append! dw-commit-append-codec! dw-commit-cdc-delta!
     dw-commit-cdc-compact! dw-manifest-holds-p dw-upgrade-lock-mode! dw-acquire-reader-lease dw-release-reader-lease dw-verify-table!
-    dw-vacuum-offline! dw-vacuum-online! dw-cleanup-orphan-tmps! dw-break-lock! dw-break-create-lock!)
+    dw-vacuum-offline! dw-vacuum-online! dw-cleanup-orphan-tmps! with-commit-lock dw-break-lock! dw-break-create-lock!)
 
   (import result :as res)
   (import dw.schema :as s)
@@ -699,19 +699,20 @@
          (res/Ok tm))))
 
   ;; Acquire per-mode exclusive commit lock, re-validate TABLE_META under lock, invoke body, and release lock.
-  (def- (with-commit-lock a !e) ((tdir str) (mode i64) (body (fn (f/DwTableMeta) (res/Result a s/DwErr) !e)))
+  ;; The lock is given back also when body raises, and the error is raised again then.
+  (def (with-commit-lock a !e) ((tdir str) (mode i64) (body (fn (f/DwTableMeta) (res/Result a s/DwErr) !e)))
       -> (res/Result a s/DwErr) (!fs !fs-ro !try !e)
     (try-ok ((_ (revalidate-meta-under-lock tdir mode)))
       (if (fx= mode (f/LOCK-MODE-M2))
          (try-ok ((lfd (acquire-flock (pjoin tdir ".commit.flock"))))
-           (let* ((r (try-ok ((tm (revalidate-meta-under-lock tdir mode))) (funcall body tm)))
+           (let* ((r (res/from-try (xa-try (lambda () -> (res/Result a s/DwErr) (try-ok ((tm (revalidate-meta-under-lock tdir mode))) (funcall body tm))))))
                    (_ (release-flock lfd)))
-              r))
+              (match r ((res/Ok x) x) ((res/Err m) (error m)))))
          (let ((lfile (pjoin tdir ".commit.lock")))
            (try-ok ((_ (acquire-m1-lock lfile)))
-             (let* ((r (try-ok ((tm (revalidate-meta-under-lock tdir mode))) (funcall body tm)))
+             (let* ((r (res/from-try (xa-try (lambda () -> (res/Result a s/DwErr) (try-ok ((tm (revalidate-meta-under-lock tdir mode))) (funcall body tm))))))
                      (_ (try-unlink lfile)))
-                r))))))
+                (match r ((res/Ok x) x) ((res/Err m) (error m)))))))))
 
   ;; Acquire per-mode exclusive commit lock, re-validate TABLE_META under lock, and run commit-full-under-lock.
   (def- commit-with-lock ((warehouse-dir str) (tdir str) (mode i64) (expected-parent i64)

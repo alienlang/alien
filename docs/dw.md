@@ -206,7 +206,7 @@ The checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a pur
     - After a start of `dw-htap-durable-start` the files have the rows of the snapshot, also when the database was restored and has other rows under the same transaction number.
       Until that start, other readers of the files see the old rows.
     - A start encodes the table and compares it with the files. It writes the whole table, as one new version, only when they differ. Where the integer key column is the row key, a flush
-      leaves the files that a start would write, so an ordinary restart writes nothing. In other tables the first start after a flush writes once. When the disk is full or read-only, the start compares the rows instead, and goes on with a line on stderr if they are equal.
+      leaves the files that a start would write, so an ordinary restart writes nothing. In other tables the first start after a flush can find the same rows in another order, and writes them once then. When the disk is full or read-only, the start compares the rows instead, and goes on with a line on stderr if they are equal.
       A table that still has delete vectors is refused then; it starts again when the disk can be written.
     - A flush writes the whole table as one new version. A change of a row or a new row at the end builds one chunk of 2,048 rows again; a deleted row, or a new one in the middle, all chunks behind it.
       With many such changes in a large table, choose a higher `flush-every`.
@@ -337,10 +337,12 @@ AlienDB (`dbrow-pk`), and a delete names only that one.
   grows, or start it again after each batch of changes. A delete is refused. An update is right as long as the key value
   stays the same. Two changes are still wrong without an error: an update of the key value leaves the old row, and a new
   row with the key value of another row replaces that one.
-- The first transaction into an empty table decides which of the two kinds it is.
+- The first transaction into an empty table decides, as a whole, which of the two kinds it is.
 
-**After an error** from a push, the actor names the refused transaction in every answer until it is sent again and
-accepted. So an `ok` proves that nothing is missing, apart from the two changes above. When the transaction can't be
+**After an error** from a push, the actor answers every flush, query and request for its stats, and a push of any other new
+transaction, with an error that names the refused one, until that is sent again and accepted. So an `ok` from a flush proves
+that nothing is missing, apart from the two changes above. (A stop, and a push of a transaction that is applied already, still
+get an `ok`.) When the transaction can't be
 accepted, start the table again from the current snapshot of the database. The same directory is fine: the start
 compares the rows and writes them when they differ. A start refuses rows whose key is null or there twice, and names
 them.

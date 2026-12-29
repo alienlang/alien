@@ -375,6 +375,46 @@
 (def- first-txs ((w str)) -> bool (!io !fs !fs-ro !try !actors)
   (all-ok (list (first-tx w "equal keys" (list (cons 1 1) (cons 2 2)) t) (first-tx w "equal then other" (list (cons 1 1) (cons 2 502)) nil) (first-tx w "other then equal" (list (cons 2 502) (cons 1 1)) nil))))
 
+;; The events of a transaction are applied by their seq, whatever order the list has. Each order must get the same answer, and an ok must mean that the
+;; files have the rows of the database. evs are (row key . key value), 0 for a delete, in the order of their seq.
+(def- order-events ((evs (list (pair i64 i64))) (sq i64)) -> (list dwb/DwCdcEvent)
+  (if (null evs) nil
+    (let ((k (car (car evs))) (v (cdr (car evs))))
+      (cons (dwb/make-dwcdcevent 12 sq (if (fx= v 0) (dwb/CdcDelRow k) (dwb/CdcPutRow k (cut-loop (dbt/dbrow-vals (row v (fx+ sq 4))) 7 0 (pvec-empty))))) (order-events (cdr evs) (fx+ sq 1))))))
+(def- order-db ((x st/DbSnap) (evs (list (pair i64 i64))) (sq i64)) -> st/DbSnap
+  (if (null evs) x
+    (let ((k (car (car evs))) (v (cdr (car evs))))
+      (order-db (if (fx= v 0) (match (st/db-snap-del x 1 k) ((res/Ok y) y) ((res/Err _) x)) (ok-snap (st/db-snap-put x 1 (dbt/make-dbrow k (dbt/dbrow-vals (row v (fx+ sq 4))))))) (cdr evs) (fx+ sq 1)))))
+(def- (insert-all a) ((x a) (front (list a)) (back (list a)) (acc (list (list a)))) -> (list (list a))
+  (let ((acc2 (cons (append (reverse front) (cons x back)) acc))) (if (null back) acc2 (insert-all x (cons (car back) front) (cdr back) acc2))))
+(def- (orders a) ((xs (list a))) -> (list (list a)) (if (null xs) (list nil) (insert-each (car xs) (orders (cdr xs)) nil)))
+(def- (insert-each a) ((x a) (ps (list (list a))) (acc (list (list a)))) -> (list (list a)) (if (null ps) acc (insert-each x (cdr ps) (insert-all x nil (car ps) acc))))
+(def- order-one ((d str) (x st/DbSnap) (y st/DbSnap) (evs (list dwb/DwCdcEvent)) (want bool)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((_m (sys-mkdir d)) (a (th/ok-or-err (cdc/dw-htap-durable-start d "t" x 1 7 1 1))) (r (cdc/dw-htap-durable-push-tx a (dwb/make-dwcdctx 11 12 evs))) (_s (cdc/dw-htap-durable-stop a)))
+    (and (equal (res/ok-p r) want) (equal (by-key (th/ok-or-err (ds/dw-open-table (cat d "/t") (f/LOCK-MODE-M2)))) (by-key (br/htapview-dw-table (ok-view (br/htap-open-grid (if want y x) 1))))))))
+(def- order-all ((d str) (x st/DbSnap) (y st/DbSnap) (ps (list (list dwb/DwCdcEvent))) (want bool) (n i64)) -> bool (!io !fs !fs-ro !try !actors)
+  (or (null ps) (and (order-one (cat d "/" (str n)) x y (car ps) want) (order-all d x y (cdr ps) want (fx+ n 1)))))
+(def- order-case ((w str) (name str) (n i64) (evs (list (pair i64 i64))) (want bool)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((d (cat w "/" name)) (_m (sys-mkdir d)) (x (with-tx (order-fill (base 0) 1 n) 11)))
+    (chk (cat "events in every order: " name) (order-all d x (with-tx (order-db x evs 1) 12) (orders (order-events evs 1)) want 1))))
+(def- order-fill ((x st/DbSnap) (i i64) (n i64)) -> st/DbSnap (if (fx> i n) x (order-fill (ok-snap (st/db-snap-put x 1 (dbt/make-dbrow i (dbt/dbrow-vals (row i 2))))) (fx+ i 1) n)))
+(def- event-orders ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let ((p (lambda ((k i64) (v i64)) -> (pair i64 i64) (cons k v))))
+    (all-ok (list (order-case w "an odd row and a delete of its key value, empty table" 0 (list (p 1 502) (p 502 0)) nil) (order-case w "two odd rows and a delete, empty table" 0 (list (p 1 3) (p 2 1) (p 1 0)) nil)
+                  (order-case w "an odd row, a right one and a delete, empty table" 0 (list (p 1 1) (p 2 502) (p 1 0)) nil) (order-case w "odd rows alone, empty table" 0 (list (p 1 502) (p 2 2) (p 3 501)) t)
+                  (order-case w "right rows and a delete, empty table" 0 (list (p 1 1) (p 2 2) (p 1 0)) t) (order-case w "new, changed and deleted rows" 3 (list (p 4 4) (p 2 2) (p 2 0) (p 3 3)) t)
+                  (order-case w "a row deleted and back" 3 (list (p 2 0) (p 2 2) (p 1 0)) t) (order-case w "an odd row and a delete" 3 (list (p 4 9) (p 3 0) (p 2 2)) nil)))))
+
+;; Work under the commit lock that raises gives the lock back, and the error comes out.
+(def- lock-free-p ((path str)) -> bool !fs (let* ((fd (fd-open path 66 420)) (r (if (fx< fd 0) -1 (fd-flock fd 6))) (_c (if (fx< fd 0) 0 (fd-close fd)))) (fx>= r 0)))
+(def- free-p ((d str) (mode i64)) -> bool (!fs !fs-ro) (if (fx= mode (f/LOCK-MODE-M2)) (lock-free-p (cat d "/.commit.flock")) (null (sys-stat (cat d "/.commit.lock")))))
+(def- raised-body ((w str) (mode i64) (name str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((s (match (sc/dw-make-schema name (sc/dw-pvec-from-list (list (sc/make-dwcoldef "a" (sc/DwI64) nil))) (pvec-empty)) ((res/Ok x) x) ((res/Err e) (error (sc/dw-err-msg e))))) (_c (th/ok-or-err (ds/dw-create-table! w name s mode))) (d (cat w "/" name))
+         (inside (match (ds/with-commit-lock d mode (lambda ((_t f/DwTableMeta)) -> (res/Result bool sc/DwErr) (res/Ok (free-p d mode)))) ((res/Ok x) x) ((res/Err e) (error (sc/dw-err-msg e))))) (after (free-p d mode))
+         (r (xa-try (lambda () -> bool (res/ok-p (ds/with-commit-lock d mode (lambda ((_t f/DwTableMeta)) -> (res/Result bool sc/DwErr) (error "from the body")))))))
+         (raised (and (eq (at r 0) 'err) (fx>= (string-find (str (at r 1)) "from the body" 0) 0))) (again (free-p d mode)))
+    (chk (cat "work under the lock that raises gives it back, " name) (and (not inside) after raised again))))
+
 ;; A flush that fails with its changes in memory: nothing is lost, and the next one writes them.
 (def- failed-flush ((w str)) -> bool (!io !fs !fs-ro !try !actors)
   (let* ((x (base 100)) (a (th/ok-or-err (cdc/dw-htap-durable-start w "t" x 1 7 1 0))) (p (cdc/dw-htap-durable-push-tx a (tx-of 11 (list (cons 900001 3))))) (_b (block w)) (f1 (cdc/dw-htap-durable-flush a)) (f2 (cdc/dw-htap-durable-flush a))
@@ -419,5 +459,6 @@
          (e (all-ok (list (random 1 60 40) (random 2 2060 20) (random 3 6200 12) (random 4 65600 3))))
          (g (in-dir "durable" (lambda ((w str)) -> bool
               (all-ok (list (durable w 100 9 0) (durable w 2049 9 0) (durable w 2049 9 1) (durable w 2049 9 3) (durable w 2049 0 0) (durable w 2049 0 1) (durable w 2049 0 3) (durable w 65537 9 1))))))
-         (h (all-ok (list (in-dir "refused" refused) (in-dir "invalid" invalid) (in-dir "old nonsense" old-nonsense) (in-dir "text actor" text-actor) (in-dir "any event" any-event) (in-dir "first transaction" first-txs) (in-dir "deletes" lost-deletes) (in-dir "odd insert" odd-insert) (in-dir "unfit keys" unfit-keys) (in-dir "segment keys" segment-keys) (in-dir "segment append" segment-appends) (in-dir "two writers" two-writers) (in-dir "NaN" (lambda ((w str)) -> bool (progn (sys-mkdir (cat w "/z")) (nan-retry w)))) (in-dir "failed flush" failed-flush) (in-dir "MVC restart" mvc-restart) (in-dir "MVC refused" mvc-refused)))))
+         (h (all-ok (list (in-dir "refused" refused) (in-dir "invalid" invalid) (in-dir "old nonsense" old-nonsense) (in-dir "text actor" text-actor) (in-dir "any event" any-event) (in-dir "event orders" event-orders)
+                          (in-dir "raised body" (lambda ((w str)) -> bool (all-ok (list (raised-body w (f/LOCK-MODE-M2) "flock") (raised-body w (f/LOCK-MODE-M1) "lockfile"))))) (in-dir "first transaction" first-txs) (in-dir "deletes" lost-deletes) (in-dir "odd insert" odd-insert) (in-dir "unfit keys" unfit-keys) (in-dir "segment keys" segment-keys) (in-dir "segment append" segment-appends) (in-dir "two writers" two-writers) (in-dir "NaN" (lambda ((w str)) -> bool (progn (sys-mkdir (cat w "/z")) (nan-retry w)))) (in-dir "failed flush" failed-flush) (in-dir "MVC restart" mvc-restart) (in-dir "MVC refused" mvc-refused)))))
     (if (and a b d e g h) (progn (print "DW_HTAP_FLUSH_OK ALL_TESTS_PASSED") 0) (progn (print "DW_HTAP_FLUSH FAILED") 1))))
