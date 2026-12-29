@@ -387,8 +387,53 @@
       (err e "NON_FINITE" "CPU_QD_PACK_FILE" (args path "5" "3"))
       (golden-bytes e "scales after a failed pack" sc 128 565170))))
 
-;; Open descriptors of this process.
-(def- fds () -> i64 !fs-ro (length (sys-readdir "/proc/self/fd")))
+;; One "number=target" entry per descriptor name, plus a count of the names that vanished
+;; before their target could be read.
+(def- fd-targets ((dir str) (names (list str)) (gone i64)) -> (pair (list str) i64) !fs-ro
+  (if (null names) (cons nil gone)
+    (let ((tgt (sys-readlink (cat dir "/" (car names)))))
+      (if (null tgt) (fd-targets dir (cdr names) (fx+ gone 1))
+        (let ((rest (fd-targets dir (cdr names) gone)))
+          (cons (cons (cat (car names) "=" tgt) (car rest)) (cdr rest)))))))
+
+;; Sorted exact descriptor snapshot of dir, failing closed when the directory cannot be read.
+;; The plain listing call answers nil for a directory it cannot read, so a count taken from it
+;; could match on both sides of a leak. The listing closes its own descriptor before the targets
+;; are read, so that one entry vanishes by construction. A second vanished entry means the
+;; process changed under the snapshot, and that fails instead of passing with a shorter list.
+(def- fds-from ((dir str)) -> (list str) !fs-ro
+  (let ((names (sys-readdir-result dir)))
+    (if (fixnump names)
+      (error (cat "FAIL: cannot read descriptor directory " dir " (errno " (str (fx- 0 names)) ")"))
+      (let ((snap (fd-targets dir names 0)))
+        (if (fx> (cdr snap) 1)
+          (error (cat "FAIL: " (str (cdr snap)) " descriptors vanished while their targets were read"))
+          (s/sort-strings (car snap)))))))
+
+;; Every open descriptor of this process, by number and exact target. Comparing snapshots this
+;; way catches a descriptor that was closed and replaced by a different file, which a bare
+;; count would call unchanged.
+(def- fds () -> (list str) !fs-ro (fds-from "/proc/self/fd"))
+
+;; Proves the snapshot earns its keep before the guard rows rely on it. Opening one file, then a
+;; different one, keeps the descriptor count identical while the targets differ, and a missing
+;; directory or a regular file fails closed with its own errno instead of reading as empty.
+(def- test-fd-snapshot ((e Env) (d str) (n0 (list str))) -> i64 (!ffi !fs !fs-ro !try)
+  (let* ((a (fd-open (cat d "sub/x") 0 0)) (with-a (if (fx>= a 0) (fds) nil))
+         (ca (if (fx>= a 0) (fd-close a) -1))
+         (b (fd-open (cat d ".cache/x") 0 0)) (with-b (if (fx>= b 0) (fds) nil))
+         (cb (if (fx>= b 0) (fd-close b) -1))
+         (missing-path (cat d "no-such-directory")) (file-path (cat d "sub/x"))
+         (missing (xa-try (lambda () (fds-from missing-path))))
+         (not-dir (xa-try (lambda () (fds-from file-path)))))
+    (check e (and (fx>= a 0) (fx>= b 0) (fx= ca 0) (fx= cb 0)) "descriptor snapshot fixture opens and closes")
+    (check e (and (fx= (length with-a) (length with-b)) (not (equal with-a with-b)))
+           "a swapped descriptor changes the snapshot at the same count")
+    (check e (equal (fds) n0) "closing the snapshot fixture restores every descriptor")
+    (check e (equal missing (vec 'err (cat "FAIL: cannot read descriptor directory " missing-path " (errno 2)")))
+           "a missing descriptor directory fails closed")
+    (check e (equal not-dir (vec 'err (cat "FAIL: cannot read descriptor directory " file-path " (errno 20)")))
+           "a regular file is not a descriptor directory")))
 
 ;; Requires both verbs that open a file to refuse a path. The pack verb has its own names for the same two errors.
 (def- refuses ((e Env) (sc str) (path str) (code str)) -> i64 !ffi
@@ -408,12 +453,13 @@
 (def- upto ((lo i64) (hi i64)) -> (list i64) (if (fx> lo hi) nil (cons lo (upto (fx+ lo 1) hi))))
 
 ;; Hostile names and special files are refused without blocking on a FIFO or leaving a descriptor behind.
-(def- test-guard ((e Env)) -> i64 (!ffi !dyn !fs !fs-ro)
+(def- test-guard ((e Env)) -> i64 (!ffi !dyn !fs !fs-ro !try)
   (let* ((d (cat (env-dir e) "/")) (sc (made e "f16" 1 64 0.0)) (bad "ERR_INVALID_ARG") (io "ERR_IO") (n0 (fds)))
     (sys-mkdir (cat d ".cache"))
     (sys-mkdir (cat d "sub"))
     (write-file (cat d ".cache/x") "x")
     (write-file (cat d "sub/x") "x")
+    (test-fd-snapshot e d n0)
     (x-symlink "sub" (cat d "folder"))
     (x-symlink "sub/x" (cat d "xlink"))
     (check e (fx= (x-mkfifo (cat d "pipe") 384) 0) "make a FIFO")
@@ -435,9 +481,9 @@
     (refuses e sc (cat d "xlink") io)
     (refuses e sc (cat d "folder/x") io)
     (refuses e sc (cat d "sub") io)
-    (check e (fx= (fds) n0) "refused paths leave no descriptor open")
+    (check e (equal (fds) n0) "refused paths leave no descriptor open")
     (let ((h (ok e "TBE_MMAP_OPEN" (list (cat d "./sub//x") "u8" "1"))))
-      (check e (fx= (fds) n0) "a mapped table keeps no descriptor")
+      (check e (equal (fds) n0) "a mapped table keeps no descriptor")
       (check e (equal (ok e "TBE_MMAP_CLOSE" (list h)) "") "harmless separators are accepted"))))
 
 ;; n copies of a string.
@@ -582,7 +628,7 @@
     (reads-own b "bbbb")
     (check e (eq (car (pfe/compat-pfe-teardown! (env-st b))) 'ok) "end the second session")
     (x-unsetenv "ALIEN_ML_IO_ROOT")
-    (check e (fx= (fds) n0) "sessions leave no descriptor open")
+    (check e (equal (fds) n0) "sessions leave no descriptor open")
     (rt/rt-state-destroy! (env-st a))
     (rt/rt-state-destroy! (env-st b))))
 
@@ -1168,11 +1214,11 @@
     (let ((n (live e)) (open (fds)) (kib (mapped-kib)))
       (fail-loop e x off sc pack 1000)
       (check e (fx= (live e) n) "errors leave no tensors behind")
-      (check e (fx= (fds) open) "errors leave no descriptors behind")
+      (check e (equal (fds) open) "errors leave no descriptors behind")
       (check e (fx< (fx- (mapped-kib) kib) 16384) (cat "errors leak memory: " (str kib) " KiB, then " (str (mapped-kib)))))))
 
 ;; Runs every group in one session.
-(def- suite ((dir str)) -> bool (!ffi !dyn !fs !fs-ro !io)
+(def- suite ((dir str)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
   (let* ((st (rt/rt-state-new 2)) (reg (pfe/register-compat-paged-fused-emb-verbs! (rt/verb-registry-new)))
          (ctr (ffi-alloc-buf 8)) (e (make-env st reg ctr dir)))
     (ffi-write-i64 ctr 0 0)

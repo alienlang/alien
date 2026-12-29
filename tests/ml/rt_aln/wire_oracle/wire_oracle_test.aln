@@ -17,9 +17,10 @@
 ;;; rt_wave_mods/rt_w4d_fa4_shm_rq_leaves.aln (w4d_shm_*). The harness output was
 ;;; diffed twice and matched byte for byte; the harness itself was deleted
 ;;; before commit, and its outputs are pinned below.
-;;; Rows marked [C] verify a shipped Alien call against a pinned C value
-;;; captured offline, so a change on either side fails without invoking C
-;;; at test time. Rows marked [A] assert Alien-only contracts with no shipped
+;;; Rows marked [C] verify pinned values captured offline without invoking
+;;; C at test time, so an Alien change away from a captured value fails
+;;; here. A C change only shows up when the harness runs again and the pins
+;;; are recaptured. Rows marked [A] assert Alien-only contracts with no shipped
 ;;; C twin, including diagnostic text checked as literal expectations.
 ;;; Test-local helpers only format bytes for comparison; they implement no
 ;;; parser, clamp, or header logic. The short-request
@@ -76,6 +77,7 @@
 (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
 (extern-c c-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
 (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+(extern-c c-chmod "chmod" ((path c-str) (mode u32)) -> i32)
 
 ;; Raises with the failed check's name.
 (def- check ((label str) (ok bool)) -> i64
@@ -158,7 +160,9 @@
 ;; aarch64 open flags and struct offsets. The uname check verifies Linux and
 ;; the machine name only and does not distinguish glibc from musl or probe
 ;; any other operating system beyond refusing it. Linux puts machine at
-;; offset 260, four 65-byte fields in.
+;; offset 260, four 65-byte fields in. The buffer holds 2048 bytes because
+;; Darwin writes a 1280-byte struct utsname, and the suite can only refuse
+;; Darwin by name after uname has already written into the buffer.
 (def- host-is-a64 () -> bool !ffi
   (let ((ub (c-malloc 2048)))
     (if (fx= ub 0)
@@ -211,6 +215,51 @@
                        (c-unlink path)
                        (if (fx< rfd 0) -1 rfd))))))))))
 
+;; Entry names in dir, or a loud failure naming the caller and the errno.
+;; The plain listing call answers nil for a directory it cannot read, which
+;; reads exactly like an empty one, so every no-leak check goes through this
+;; instead and an unreadable directory can never pass as clean.
+(def- list-dir ((label str) (dir str)) -> (list str) !fs-ro
+  (let ((ents (sys-readdir-result dir)))
+    (if (fixnump ents)
+      (error (cat "wire-oracle: " label ": cannot read directory (errno "
+                  (str (fx- 0 ents)) ")"))
+      ents)))
+
+;; A mode-0300 directory holding a leftover file must never satisfy a
+;; no-leak check. An ordinary process gets EACCES from the listing, while
+;; a process the kernel lets read anyway sees the leftover itself, and
+;; neither outcome is the nil an empty directory gives. A missing path
+;; and a regular file fail closed with their own errnos. The fixture comes
+;; apart again before any check runs, so a failure cannot strand a locked
+;; directory for the final cleanup to trip over.
+(def- cleanup-list-tests ((dir str)) -> i64 (!ffi !fs-ro !try)
+  (let* ((sub (cat dir "/locked")) (file (cat sub "/leftover"))
+         (mk (c-mkdir sub 448))
+         (fd (if (fx= mk 0) (c-open file (excl-flags) 384) -1))
+         (closed (if (fx>= fd 0) (c-close fd) -1))
+         (readable (xa-try (lambda () (list-dir "A/cleanup/list-readable" sub))))
+         (missing (xa-try (lambda () (list-dir "A/cleanup/list-missing"
+                                               (cat dir "/no-such-entry")))))
+         (not-dir (xa-try (lambda () (list-dir "A/cleanup/list-not-dir" file))))
+         (lock (c-chmod sub 192))
+         (locked (xa-try (lambda () (list-dir "A/cleanup/list-unreadable" sub))))
+         (unlock (c-chmod sub 448))
+         (gone (c-unlink file))
+         (removed (c-rmdir sub)))
+    (+ (check "A/cleanup/list-fixture"
+              (and (fx= mk 0) (fx>= fd 0) (fx= closed 0) (fx= lock 0)
+                   (fx= unlock 0) (fx= gone 0) (fx= removed 0)))
+       (same "A/cleanup/list-readable" readable (vec 'ok '("leftover")))
+       (check "A/cleanup/list-unreadable"
+              (or (equal locked
+                         (vec 'err "wire-oracle: A/cleanup/list-unreadable: cannot read directory (errno 13)"))
+                  (equal locked (vec 'ok '("leftover")))))
+       (same "A/cleanup/list-missing" missing
+             (vec 'err "wire-oracle: A/cleanup/list-missing: cannot read directory (errno 2)"))
+       (same "A/cleanup/list-not-dir" not-dir
+             (vec 'err "wire-oracle: A/cleanup/list-not-dir: cannot read directory (errno 20)")))))
+
 ;; Removes the private directory's known files, then the directory itself.
 ;; The suite creates no socket, so those three names are everything a check
 ;; can leave behind. A nonzero rmdir names what still sits inside, so a
@@ -224,7 +273,7 @@
          (let ((rc (c-rmdir dir)))
            (if (fx= rc 0) 0
              (error (cat "wire-oracle: A/cleanup/rmdir: rmdir returned " (str rc)
-                         ", entries " (format-sexp (sys-readdir dir))))))))
+                         ", entries " (format-sexp (sys-readdir-result dir))))))))
 
 ;; Combines a body xa-try outcome with a cleanup xa-try outcome. The body
 ;; outcome decides the check count or the first failure. A cleanup failure
@@ -353,9 +402,9 @@
                          (let ((setrc (c-setenv "TMPDIR" tdir 1)))
                            (if (not (fx= setrc 0))
                              (error (cat "wire-oracle: " label "/setenv"))
-                             (let* ((before (sys-readdir tdir))
+                             (let* ((before (list-dir (cat label "/no-leak") tdir))
                                     (got (make-private-dir "wire-oracle-"))
-                                    (after (sys-readdir tdir)))
+                                    (after (list-dir (cat label "/no-leak") tdir)))
                                (+ (same (cat label "/len") (len tdir) want-len)
                                   (same (cat label "/refused") got (cons 1 ""))
                                   (same (cat label "/no-leak") after before))))))))
@@ -1002,15 +1051,16 @@
            (blob-ok (blob-smoke dir)))
       ;; Every row unlinks what it made, so the directory must be empty
       ;; before cleanup runs. The directory is checked with lstat before
-      ;; the listing, so a missing directory cannot read as an empty one.
+      ;; the listing, and the listing itself fails closed, so neither a
+      ;; missing nor an unreadable directory can read as an empty one.
       ;; Cleanup still removes the known names on the error path, where
       ;; this check never gets a chance to run.
-      (+ n ring-ok blob-ok
+      (+ n ring-ok blob-ok (cleanup-list-tests dir)
          (check "A/cleanup/dir-exists" (not (null (sys-lstat dir))))
          (check "A/cleanup/dir-is-dir"
                 (let ((st (sys-lstat dir)))
                   (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384))))
-         (same "A/cleanup/no-leak" (sys-readdir dir) nil))))
+         (same "A/cleanup/no-leak" (list-dir "A/cleanup/no-leak" dir) nil))))
 
 ;; Checks the host first, then runs the rows and the cleanup separately.
 ;; The cleanup therefore runs whether the rows pass, a check fails, or a
