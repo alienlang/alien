@@ -9,7 +9,7 @@
 ;;;   packaging.aln: touch_cli, APK, Studio and CMake.
 ;;;   jvm.aln: fresh-JVM probes under -Xcheck:jni, over fake_runtime.als and jni_calls.aln, and the Java mutants. The AlienTouchHost
 ;;;   probes are in helpers/android_leaf_s_host_probes.aln and the settle, track and tree helpers beside this file.
-;;; Without arguments every leg runs. `--part native|packaging|jvm` runs one of three disjoint parts, so that
+;;; Without arguments every leg runs. `--part native|packaging|jvm` runs one of three parts, so that
 ;;; run_touch_tests.aln can spread them over its shards; together the parts run every leg once, repeating only the
 ;;; host-object audit in jvm, which builds its own inputs.
 
@@ -110,7 +110,9 @@
                (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
                       (sk (run-legs part root wd re want htgt)) (what (part-summary part want)))
                  (cond
-                   ((< sk 0) (progn (print-err "[FAIL] test_android_leaf_s") 1))
+                   ((< sk 0)
+                    (progn (print-err (if (equal part "") "[FAIL] test_android_leaf_s"
+                                        (cat "[FAIL] test_android_leaf_s (part " part ")"))) 1))
                    ((> sk 0)
                     (progn (print (cat "PASSED-WITH-SKIPS test_android_leaf_s (" what "; see [SKIP] lines above)"))
                            (print "TOUCH_ANDROID_LEAF_S_OK") 0))

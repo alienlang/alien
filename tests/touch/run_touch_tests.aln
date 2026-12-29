@@ -2148,9 +2148,17 @@
 
 ;; Run one part of the Android host leaf suite. Shards 5, 6 and 10 each run one, and the three parts cover every leg.
 (def- android-leaf-part ((part str)) -> i64 (!io !exec)
-  (run (cat "Android Typed Alien-S host leaf 4-target/header/sanitizer/fuzz suite, part " part)
-    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/tooling"
-          "tests/touch/leaf_s/test_android_leaf_s.aln" "--part" part)))
+  (let ((label (cond
+                 ((equal part "native")
+                  "Android Typed Alien-S host leaf 4-target/header/sanitizer/fuzz suite, part native")
+                 ((equal part "packaging")
+                  "Android Typed Alien-S host leaf export audit, touch_cli, Studio and APK suite, part packaging")
+                 ((equal part "jvm")
+                  "Android Typed Alien-S host leaf host-object audit, JVM probes, Java mutants and CMake suite, part jvm")
+                 (t (cat "Android Typed Alien-S host leaf suite, part " part)))))
+    (run label
+      (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/tooling"
+            "tests/touch/leaf_s/test_android_leaf_s.aln" "--part" part))))
 
 ;; Shard 5 (scratch root/android, wave3, studio, desktop): Android, Wave 3, Studio v12 and Desktop host.
 (def- run-shard-5 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
