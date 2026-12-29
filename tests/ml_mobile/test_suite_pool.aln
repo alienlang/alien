@@ -1,8 +1,8 @@
 #!/usr/bin/env -S alien-run --lib-dir lib
 ;;; tests/ml_mobile/test_suite_pool.aln -- behavior of tests/ml_mobile/common/mlm_suite_pool.aln with real processes:
-;;; hung workers, the pool deadline, signals to the pool, hostile directory names, a host without setsid, refused results,
-;;; a directory that cannot be removed, long output, the records of worker groups, and the job budget. Damaged records only
-;;; ever meet a janitor whose kill and rm are functions that log.
+;;; hung workers, the pool deadline, signals to the pool, hostile directory names, a host without setsid, checked
+;;; paths, refused results, a directory that cannot be removed, long output, the records of worker groups, and the job
+;;; budget. Damaged records only ever meet a janitor whose kill and rm are functions that log.
 ;;; Usage: test_suite_pool.aln [--fast|--full] [--jobs N] SCRATCH_DIR
 ;;; The program starts itself again for each case, and below that for each pool whose failures are expected, so that their
 ;;; [FAIL] lines are read here and not by the runner.
@@ -736,19 +736,84 @@
              (append (jobs-problems (jobs-table)) (share-problems 40 20) (edge-problems (edge-shares)) (car two) (car nine)
                      (need (fx= busy 2) (cat "a budget of 2 ran " (str busy) " workers at once"))))))
 
+;; ---- Checked paths ----
+
+;; Probe checked-parent for one raw path: print "exit=N path=P" and return N, so a parent reads the usage or [FAIL]
+;; lines here and not through the runner.
+(def- run-probe-parent ((raw str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cp (pool/checked-parent "demo" "usage: probe" raw)))
+    (print (cat "exit=" (str (car cp)) " path=" (cdr cp)))
+    (car cp)))
+
+;; Probe resolve-existing for one raw path: print "path=P", or "path=<nil>" when nothing resolves.
+(def- run-probe-existing ((raw str)) -> i64 (!io !fs-ro !exec)
+  (print (cat "path=" (or (pool/resolve-existing raw) "<nil>")))
+  0)
+
+;; Problems of one checked-parent probe: the exit status and the printed path.
+(def- parent-problems ((raw str) (rc i64) (want str)) -> (list str) (!io !exec)
+  (let* ((r (sh/exec-cmd (list (car (sys-argv)) "--probe-parent" raw) ""))
+         (out (cat (at r 1) (at r 2))))
+    (append (need (fx= (at r 0) rc) (cat raw ": exit " (str (at r 0)) ", want " (str rc) " in: " out))
+            (lacks (at r 1) (list (cat "exit=" (str rc) " path=" want))))))
+
+;; Problems of one resolve-existing probe: the printed path.
+(def- existing-problems ((raw str) (want str)) -> (list str) (!io !exec)
+  (let* ((r (sh/exec-cmd (list (car (sys-argv)) "--probe-existing" raw) ""))
+         (out (cat (at r 1) (at r 2))))
+    (append (need (fx= (at r 0) 0) (cat raw ": exit " (str (at r 0)) " in: " out))
+            (lacks (at r 1) (list (cat "path=" want))))))
+
+;; checked-parent refuses whitespace before creating anything (even through a symlink into a space dir), refuses a ..
+;; behind a non-existent directory the same way, resolves the existing ancestor through the kernel, and
+;; resolve-existing falls back to the joined spelling when nothing resolves.
+(def- case-paths ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_m0 (sh/mkdir-p dir))
+         (canon (or (sh/realpath-existing dir) dir))
+         (ws (cat canon "/ws")) (spacy (cat ws "/space dir")) (other (cat canon "/other"))
+         (clean (cat canon "/clean")) (beside (cat canon "/space dir"))
+         (_m (and (sh/mkdir-p ws) (sh/mkdir-p spacy) (sh/mkdir-p other) (sh/mkdir-p clean) (sh/mkdir-p beside)))
+         (_l1 (sh/exec-cmd (list "ln" "-s" spacy (cat ws "/link")) ""))
+         (_l2 (sh/exec-cmd (list "ln" "-s" other (cat ws "/link2")) ""))
+         (_l3 (sh/exec-cmd (list "ln" "-s" (cat ws "/nope") (cat ws "/dead")) ""))
+         (_l4 (sh/exec-cmd (list "ln" "-s" "../space dir" (cat clean "/link")) "")))
+    (verdict "checked paths" "whitespace refuses before anything is created, symlinks resolve through the kernel"
+             (append
+               (parent-problems (cat ws "/link/newchild") 2 "")
+               (need (not (sh/exists-p (cat spacy "/newchild"))) "the refused child was created in the space dir")
+               (need (not (sh/exists-p (cat ws "/link/newchild"))) "the refused child was created through the link")
+               (parent-problems (cat clean "/new/../link/child") 2 "")
+               (need (not (sh/exists-p (cat clean "/new"))) "a .. behind a missing directory created clean/new")
+               (need (not (sh/exists-p (cat beside "/child"))) "a .. behind a missing directory created the space dir child")
+               (parent-problems (cat ws "/has space") 2 "")
+               (need (not (sh/exists-p (cat ws "/has space"))) "a raw path with whitespace was created")
+               (parent-problems (cat ws "/fresh") 0 (cat ws "/fresh"))
+               (need (sh/dir-p (cat ws "/fresh")) "a fresh clean parent was not created")
+               (parent-problems ws 0 ws)
+               (parent-problems (cat ws "/link2/newchild") 0 (cat other "/newchild"))
+               (need (sh/dir-p (cat other "/newchild")) "the child below a clean link was not created")
+               (parent-problems (cat ws "/link2/../via-kernel") 0 (cat canon "/via-kernel"))
+               (need (sh/dir-p (cat canon "/via-kernel")) "the kernel-resolved directory was not created")
+               (need (not (sh/exists-p (cat ws "/via-kernel"))) "a lexical .. put the directory in the wrong place")
+               (existing-problems (cat ws "/link2") other)
+               (existing-problems (cat ws "/missing-leaf") (cat ws "/missing-leaf"))
+               (existing-problems (cat ws "/dead") (cat ws "/dead"))
+               (existing-problems (cat ws "/link2/../other") other)))))
+
 ;; ---- Entry ----
 
 ;; The cases in report order.
 (def- cases () -> (list str)
-  (list "hung" "deadline" "orphan" "nested" "signals" "tmpdir" "no-setsid" "cleanup" "lines" "records" "results" "jobs"))
+  (list "hung" "deadline" "orphan" "nested" "signals" "tmpdir" "paths" "no-setsid" "cleanup" "lines" "records" "results" "jobs"))
 
 ;; Run one case in its own directory and return its failures.
 (def- run-case ((name str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (cond
     ((equal name "hung") (case-hung dir)) ((equal name "deadline") (case-deadline dir)) ((equal name "orphan") (case-orphan dir))
     ((equal name "nested") (case-nested dir)) ((equal name "signals") (case-signals dir)) ((equal name "tmpdir") (case-tmpdir dir))
-    ((equal name "no-setsid") (case-no-setsid dir)) ((equal name "cleanup") (case-cleanup dir)) ((equal name "results") (case-results dir))
-    ((equal name "lines") (case-lines dir)) ((equal name "records") (case-records dir)) ((equal name "jobs") (case-jobs dir)) (t (error (cat "unknown case " name)))))
+    ((equal name "paths") (case-paths dir)) ((equal name "no-setsid") (case-no-setsid dir)) ((equal name "cleanup") (case-cleanup dir))
+    ((equal name "lines") (case-lines dir)) ((equal name "records") (case-records dir)) ((equal name "results") (case-results dir))
+    ((equal name "jobs") (case-jobs dir)) (t (error (cat "unknown case " name)))))
 
 ;; Job specs of the cases. They run beside each other but not in the pool under test.
 (def- case-specs ((names (list str)) (dir str)) -> (list (vec any)) !io
@@ -803,6 +868,8 @@
       ((equal mode "--list") (run-list-fault (car rest)))
       ((equal mode "--report-boundary") (run-report-boundary (car rest)))
       ((equal mode "--parse-jobs") (run-jobs rest))
+      ((equal mode "--probe-parent") (run-probe-parent (car rest)))
+      ((equal mode "--probe-existing") (run-probe-existing (car rest)))
       ((equal mode "--no-setsid")
        (if (and (null (pg/resolve-system-setsid)) (not (fx= 0 (at (sh/exec-cmd (list "/bin/sh" "-c" "command -v setsid") "") 0)))) 0 1))
       (t (run-all args)))))

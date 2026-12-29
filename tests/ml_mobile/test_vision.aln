@@ -28,7 +28,11 @@
 
 (import sh :as sh)
 (import common.mlm_interpose :as ip)
+(import common.mlm_suite_pool :as pool)
 (import devtools.mlm_wasm_build :as mwb)
+(import result :as res)
+(import vision_data.test_vision_consts :as vc)
+(import vision_data.test_vision_driver :as vd)
 (import test_vision_vectors :as vv)
 (import str :as s)
 (import ml_mobile.ampk_check :as ac)
@@ -44,7 +48,6 @@
 (import mlm_abi_check :as abi)
 (import mlm_c_probes :as cp)
 (import mlm_test_common :as tc)
-(import common.mlm_parallel :as par)
 (import vision_data.vision_cases_d :as d)
 
 ;; Suite inputs table audited statically by tools/scripts/check-test-hygiene.aln.
@@ -773,89 +776,6 @@
       (progn (print-err (cat
         "[FAIL] vision build " (cat tag (cat ": " (at c2 2))))) nil))))
 
-;; Check if line needle appears verbatim as a trimmed line in lines (cannot match comments).
-(def- has-trimmed-line ((lines (list str)) (needle str)) -> bool
-  (cond ((null lines) nil)
-        ((equal (s/trim (car lines)) needle) t)
-        (t (has-trimmed-line (cdr lines) needle))))
-
-;; Verify every (aln-fn-name . expected-int) exists as a standalone "(def- <name> () -> i64 <val>)" line.
-(def- check-vis-aln-consts ((lines (list str)) (xs (list (pair str i64)))) -> i64 (!io)
-  (if (null xs)
-    0
-    (let* ((nm (car (car xs)))
-           (v (cdr (car xs)))
-           (needle (cat "(def- " (cat nm (cat " () -> i64 " (cat (str v) ")"))))))
-      (fx+ (if (has-trimmed-line lines needle)
-             0
-             (progn (print-err (cat "[FAIL] vision constants: rt_vision_e2e.aln missing " needle)) 1))
-           (check-vis-aln-consts lines (cdr xs))))))
-
-;; Skip horizontal spaces/tabs in s starting at i.
-(def- skip-hws ((s str) (i i64)) -> i64
-  (if (and (fx< i (len s)) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
-    (skip-hws s (fx+ i 1))
-    i))
-
-;; Parse a non-empty decimal unsigned integer at offset i in C header text; returns -1 when 0 digits match.
-(def- parse-c-uint ((h str) (i i64) (acc i64) (nd i64)) -> i64
-  (if (fx>= i (len h))
-    (if (fx> nd 0) acc -1)
-    (let ((b (byte h i)))
-      (cond
-        ((and (fx>= b 48) (fx<= b 57))
-         (parse-c-uint h (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48)) (fx+ nd 1)))
-        ((fx> nd 0) acc)
-        (t -1)))))
-
-;; Find a non-comment C declaration line (`#define NAME <val>` or `NAME = <val>`) and parse its unsigned integer, or -1.
-(def- find-c-hdr-const ((lines (list str)) (nm str)) -> i64
-  (if (null lines)
-    -1
-    (let* ((ln (s/trim (car lines)))
-           (is-cmt (or (s/starts-with ln "/*") (s/starts-with ln "*") (s/starts-with ln "//")))
-           (def-p (cat "#define " (cat nm " ")))
-           (eq-p (cat nm " = ")))
-      (cond
-        (is-cmt (find-c-hdr-const (cdr lines) nm))
-        ((s/starts-with ln def-p)
-         (parse-c-uint ln (skip-hws ln (len def-p)) 0 0))
-        ((s/starts-with ln eq-p)
-         (parse-c-uint ln (skip-hws ln (len eq-p)) 0 0))
-        (t (let ((ei (string-find ln (cat " " eq-p) 0)))
-             (if (and (fx>= ei 0) (not (s/contains (sub ln 0 ei) "/*")) (not (s/contains (sub ln 0 ei) "//")))
-               (parse-c-uint ln (skip-hws ln (fx+ ei (fx+ 1 (len eq-p)))) 0 0)
-               (find-c-hdr-const (cdr lines) nm))))))))
-
-;; Compare each (name . val) against non-comment C header lines silently without printing [PASS]; returns failures.
-(def- check-c-hdr-consts ((lines (list str)) (xs (list (pair str i64)))) -> i64 (!io)
-  (if (null xs)
-    0
-    (let* ((nm (car (car xs)))
-           (want (cdr (car xs)))
-           (got (find-c-hdr-const lines nm)))
-      (fx+ (if (fx= got want)
-             0
-             (progn (print-err (cat "[FAIL] vision C-headers constants: " (cat nm (cat " is " (cat (str got) (cat
-                 ", want " (str want))))))) 1))
-           (check-c-hdr-consts lines (cdr xs))))))
-
-;; Pin the constants of ext/ml_mobile/ampk.h and ampk_ops_vision_s.als against tests/ml_mobile/runtime/rt_vision_e2e.aln.
-(def- check-vis-header-constants () -> i64 (!io !fs-ro)
-  (let* ((hdr (s/split-lines (read-file "ext/ml_mobile/ampk.h")))
-         (leaf (read-file "ext/ml_mobile/ampk_ops_vision_s.als"))
-         (lines (s/split-lines (read-file (input-of "rt-vis"))))
-         (c-cs (list (cons "AMPK_OK" 0) (cons "AMPK_ERR_ARG" 1) (cons "AMPK_ERR_UNSUPPORTED" 4)
-                     (cons "AMPK_ERR_NONFINITE" 5) (cons "AMPK_WEIGHTS_COPY" 0)))
-         (a-cs (list (cons "k-ok" 0) (cons "k-err-arg" 1) (cons "k-err-unsup" 4) (cons "k-err-nonfinite" 5)
-                     (cons "k-weights-copy" 0) (cons "k-max-edge" 4096) (cons "k-max-stride" 1048576)))
-         (rc (check-c-hdr-consts hdr c-cs))
-         (ra (check-vis-aln-consts lines a-cs)))
-    (if (and (fx= rc 0) (fx= ra 0) (s/contains leaf "(or (u>= (- w 1) 4096) (u>= (- h 1) 4096))")
-             (s/contains leaf "(or (< stride (* 3 w)) (> stride 1048576))"))
-      (progn (print "[PASS] vision runtime constants: rt_vision_e2e.aln matches ampk.h and ampk_ops_vision_s.als") 0)
-      (progn (print-err "[FAIL] vision runtime constants: a header, leaf or test constant differs") 1))))
-
 ;; Build pure-Alien rt_vision_e2e.aln and freestanding Typed Alien-S open_native_{fits,proc}.o; returns (status .
 ;; rt-obj).
 (def- build-rt-vision-obj ((dir str)) -> (pair i64 str) (!io !fs-ro !exec)
@@ -949,7 +869,8 @@
 ;; Run pure-Alien --vision-ffi against the make-independent both-strong runtime (AMPK_VISION_STRONG +
 ;; AMPK_SPEECH_STRONG)
 ;; and, when `ar` is present, against both the vision-only archive and the whole-runtime vision-strong archive.
-(def- run-vision-profile ((cc str) (rt-obj str) (dir str) (fixtures str) (ssig str) (csig str)) -> i64 (!io !fs-ro !exec)
+(def- run-vision-profile ((cc str) (rt-obj str) (dir str) (fixtures str) (ssig str) (csig str))
+    -> i64 (!io !fs-ro !exec)
   (let* ((arb (sh/sys-which "ar"))
          (ob (build-vision-ffi-obj dir))
          (flags (append (tc/base-flags) (cons "-O2" (tc/host-isa nil))))
@@ -961,13 +882,14 @@
                    (t (fx+ (link-and-run-vffi cc (cdr ob)
                              (append flags (append (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1")
                                                    (append (hosted-c-srcs) aux-both)))
-                             (cat dir "/rt_ffi_vboth") "vision-ffi both-strong" (fx fixtures "clip_q8l1") (fx fixtures "vad"))
+                             (cat dir "/rt_ffi_vboth") "vision-ffi both-strong" (fx fixtures "clip_q8l1")
+                             (fx fixtures "vad"))
                            (link-and-run-vffi cc (cdr ob)
                              (append (append flags ub-flags)
                                      (append (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1")
                                              (append (hosted-c-srcs) aux-both)))
-                             (cat dir "/rt_ffi_vubsan") "vision-ffi trapping-ubsan" (fx fixtures "clip_q8l1") (fx fixtures
-                                 "vad")))))))
+                             (cat dir "/rt_ffi_vubsan") "vision-ffi trapping-ubsan" (fx fixtures "clip_q8l1")
+                             (fx fixtures "vad")))))))
     (if (null arb)
       (fx+ f-both (tc/skip "vision standalone profile: ar not found"))
       (let ((bo (build-vision-archive cc arb rt-obj dir "vonly" nil)) (ba (build-vision-archive cc arb rt-obj dir "vall"
@@ -976,16 +898,18 @@
           (fx+ f-both 1)
           (let* ((f-vo (if (fx= (car ob) 0)
                          (link-and-run-vffi cc (cdr ob) (list (cat dir "/libampk_vonly.a"))
-                           (cat dir "/rt_ffi_vonly") "vision-ffi vision-only" (fx fixtures "sig_f16") (fx fixtures "vad"))
+                           (cat dir "/rt_ffi_vonly") "vision-ffi vision-only" (fx fixtures "sig_f16")
+                           (fx fixtures "vad"))
                          0))
                  (f-va (if (fx= (car ob) 0)
                          (link-and-run-vffi cc (cdr ob) (list (cat dir "/libampk_vall.a"))
-                           (cat dir "/rt_ffi_vall") "vision-ffi vision-strong" (fx fixtures "clip_q8l1") (fx fixtures "vad"))
+                           (cat dir "/rt_ffi_vall") "vision-ffi vision-strong" (fx fixtures "clip_q8l1")
+                           (fx fixtures "vad"))
                          0))
-                 (f (fx+ (fx+ (check-field "vision-only archive SigLIP" (list (cdr bo) "vision-e2e" (fx fixtures "sig_f16")
-                     "2" (fx fixtures "vad")) "sig=" ssig)
-                              (check-field "vision-only archive CLIP" (list (cdr bo) "vision-e2e" (fx fixtures "clip_q8l1")
-                                  "2") "sig=" csig))
+                 (f (fx+ (fx+ (check-field "vision-only archive SigLIP" (list (cdr bo) "vision-e2e" (fx fixtures
+                     "sig_f16") "2" (fx fixtures "vad")) "sig=" ssig)
+                              (check-field "vision-only archive CLIP" (list (cdr bo) "vision-e2e" (fx fixtures
+                                  "clip_q8l1") "2") "sig=" csig))
                          (fx+ (fx+ (check-field "vision-strong archive SigLIP" (list (cdr ba) "vision-e2e" (fx fixtures
                              "sig_f16") "2") "sig=" ssig)
                                   (check-field "vision-strong archive CLIP" (list (cdr ba) "vision-e2e" (fx fixtures
@@ -1236,11 +1160,14 @@
                       (car e10r))))
            (if (not (fx= (at c3 0) 0))
              (progn (print-err (cat "[FAIL] vision AArch64 build: " (at c3 2))) 1)
-             (let* ((env (check-field "a64 vision env" (list qemu "-cpu" "max" bin "--check-env" (fx fixtures "sig_f16"))
-                           "success=" "restored"))
+             (let* ((env
+                        (check-field "a64 vision env" (list qemu "-cpu" "max" bin "--check-env" (fx fixtures "sig_f16"))
+                          "success=" "restored"))
                     (f (fx+ env
-                            (fx+ (a64-tiers qemu bin (fx fixtures "sig_f16") (list "scalar" "neon" "dotprod" "i8mm") ssig)
-                                 (a64-tiers qemu bin (fx fixtures "clip_q8l1") (list "scalar" "neon" "dotprod" "i8mm") csig)))))
+                            (fx+ (a64-tiers qemu bin (fx fixtures "sig_f16") (list "scalar" "neon" "dotprod" "i8mm")
+                                      ssig)
+                                 (a64-tiers qemu bin (fx fixtures "clip_q8l1") (list "scalar" "neon" "dotprod" "i8mm")
+                                      csig)))))
                (if (fx= f 0) (print
                    (cat "[PASS] vision AArch64 E2E parity: scalar, neon, dotprod and i8mm"
                         " bit-exact with x86-64 on SigLIP F16 and CLIP Q8_0 layout 1")) nil)
@@ -1331,7 +1258,9 @@
     (if (or (null os) (not (fx= (at (car e10r) 0) 0)))
       (progn (print-err "[FAIL] vision wasm32 compile") (cons nil 1))
       (let* ((e10 (cdr e10r))
-             (leaves (cons (tc/wasm-fp-obj dir) (cons protocol (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil))))
+             (leaves
+               (cons (tc/wasm-fp-obj dir)
+                     (cons protocol (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil))))
              (e-t (tc/e10-prof-objs e10 "text"))
              (bo (append leaves (append (at-l os 0) e-t))) (ro (append leaves (append (at-l os 1) e-t)))
              (run-f (car (at-l os 2))) (run-v (car (at-l os 3)))
@@ -1444,142 +1373,6 @@
         ((s/ends-with (car os) "ampk_cpu.c.o") (drop-tiers (cdr os)))
         (t (cons (car os) (drop-tiers (cdr os))))))
 
-;; Node/Bun driver: browser loader imageEmbed on the full simd128, standalone vision and relaxed modules (parity,
-;; Uint8ClampedArray input, invalid arguments refused before the ingress buffer is written, closed instances), WASI
-;; fd ingress on the WASI module, UNSUPPORTED from a text-only module and from a non-vision model ahead of argument
-;; checks, and 0 memory.grow after open.
-(def- wasm-driver-js () -> str
-  (bytes-concat
-    (list "import fs from 'node:fs'; import path from 'node:path'; import { createRequire } from 'node:module';\n"
-          "const req = createRequire(import.meta.url);\n"
-          (cat "const [ld, simdP, relP, wasiP, textP, visP, visRelP, visWasiP, sigP,"
-               " clipP, vadP, sigFa, clipFa, sigFe, clipFe, clipFf] ="
-               " process.argv.slice(2);\n")
-          "const A = req(path.resolve(ld)); const rd = (p) => new Uint8Array(fs.readFileSync(p));\n"
-          "const CEIL = 256 * 1024 * 1024;\n"
-          "function fail(m) { console.error('[FAIL] wasm_vision: ' + m); process.exit(1); }\n"
-          "function detRgb(w, h, stride, seed) { const u = new Uint8Array(h * stride); let s = seed >>> 0;\n"
-          (cat "  for (let y = 0; y < h; y++) for (let x = 0; x < stride; x++) { if (x <"
-               " 3 * w) { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; u[y * stride +"
-               " x] = s >>> 24; } else u[y * stride + x] = 0xee; }\n")
-          "  return u; }\n"
-          (cat "function fnv(f32) { const u = new Uint32Array(f32.buffer, f32.byteOffset,"
-               " f32.length); let h = 14695981039346656037n;\n")
-          (cat "  for (let i = 0; i < u.length; i++) h = ((h ^ BigInt(u[i])) *"
-               " 1099511628211n) & ((1n << 64n) - 1n); return h.toString(16).padStart(16,"
-               " '0'); }\n")
-          "const imgA = detRgb(97, 61, 296, 1);\n"
-          "const imgE = detRgb(2048, 2048, 6147, 5);\n"
-          "function code(f) { try { f(); } catch (e) { return e.code; } return 0; }\n"
-          (cat "function badArgs(rt, tier) { const ing ="
-               " rt.e.ampk_wasm_image_ingress(rt._ctl + 264) >>> 0; const span = 3 * 2049"
-               " + 64;\n")
-          (cat "  const snap = () => Buffer.from(new Uint8Array(rt.e.memory.buffer, ing,"
-               " span)).toString('hex'); const before = snap();\n")
-          "  const junk = new Uint8Array(6 * 4100).fill(0x5a);\n"
-          (cat "  const bad = [[100, 1, 1, 3], [[1, 2, 3], 1, 1, 3], [junk, 4294967297,"
-               " 1, 3], [junk, 1.9, 1, 3], [junk, 1, 2, 4294967299],\n")
-          (cat "    [new Uint8Array(1048580).fill(0x5a), 1, 2, 1048577], [junk, 2049, 1,"
-               " 6147], [junk, 1, 2049, 3], [junk, 0, 1, 3], [junk, -1, 1, 3],\n")
-          (cat "    [junk, NaN, 1, 3], [junk, '1', 1, 3], [junk, 1, 1, 2], [junk, 1, 1,"
-               " 3.5], [new Uint8Array(5).fill(0x5a), 1, 2, 3]];\n")
-          (cat "  bad.forEach((a, i) => { const c = code(() => rt.imageEmbed(...a)); if"
-               " (c !== 1) fail(tier + ' bad imageEmbed case ' + i + ' code ' + c);\n")
-          (cat "    if (snap() !== before) fail(tier + ' bad imageEmbed case ' + i + '"
-               " wrote the ingress buffer'); }); return bad.length; }\n")
-          "let nBad = 0;\n"
-          (cat "async function browser(bytes, tier, withVad) { const rt = await"
-               " A.instantiate({ [tier]: bytes, simd128: bytes }, { forceModule: tier,"
-               " memoryCeiling: CEIL });\n")
-          (cat "  if (code(() => rt.imageEmbed(imgA, 97, 61, 296)) !== 1) fail(tier + '"
-               " imageEmbed before open must fail ARG');\n")
-          (cat "  for (const [p, want, wantE] of [[sigP, sigFa, sigFe], [clipP, clipFa,"
-               " clipFe]]) { await rt.open(rd(p), { memoryCeiling: CEIL }); const m0 ="
-               " rt.memoryBytes();\n")
-          (cat "    const e1 = rt.imageEmbed(imgA, 97, 61, 296); const e2 ="
-               " rt.imageEmbed(new Uint8ClampedArray(imgA), 97, 61, 296);\n")
-          "    if (fnv(e1) !== want || fnv(e2) !== want) fail(tier + ' parity ' + fnv(e1) + ' != ' + want);\n"
-          "    nBad = badArgs(rt, tier);\n"
-          (cat "    const eE = rt.imageEmbed(imgE, 2048, 2048, 6147); if (fnv(eE) !=="
-               " wantE) fail(tier + ' 2048x2048 parity ' + fnv(eE) + ' != ' + wantE);\n")
-          (cat "    let bigOk = false; try { rt.imageEmbed(new Uint8Array(3 * 2049),"
-               " 2049, 1, 6147); } catch (e) { bigOk = e.code === 1; } if (!bigOk)"
-               " fail('input above max_input must fail ARG');\n")
-          (cat "    let argOk = false; try { rt.imageEmbed(imgA, 97, 61, 290); } catch"
-               " (e) { argOk = e.code === 1; } if (!argOk) fail('short stride must fail"
-               " ARG');\n")
-          "    if (rt.memoryBytes() !== m0) fail(tier + ' memory.grow after open'); rt.close();\n"
-          (cat "    if (code(() => rt.imageEmbed(imgA, 97, 61, 296)) !== 1) fail(tier + '"
-               " imageEmbed after close must fail ARG'); }\n")
-          "  if (withVad) { await rt.open(rd(vadP), { memoryCeiling: CEIL });\n"
-          (cat "    if (code(() => rt.imageEmbed(imgA, 97, 61, 296)) !== 4 || code(() =>"
-               " rt.imageEmbed(100, 0, 1, 3)) !== 4) fail('non-vision model must fail"
-               " UNSUPPORTED before argument checks');\n")
-          "    rt.close(); } }\n"
-          "await browser(rd(simdP), 'simd128', true);\n"
-          "await browser(rd(visP), 'simd128', false);\n"
-          "let relMsg = 'relaxed skipped (engine lacks relaxed SIMD)';\n"
-          (cat "if (A.detectWasmTier() === 'relaxed') { await browser(rd(relP),"
-               " 'relaxed', true); await browser(rd(visRelP), 'relaxed', false); relMsg ="
-               " 'relaxed+vision-relaxed'; } else console.log('[SKIP] wasm_vision"
-               " relaxed: engine lacks WebAssembly relaxed SIMD');\n")
-          (cat "{ const rt = await A.instantiate({ simd128: rd(textP) }, { forceModule:"
-               " 'simd128', memoryCeiling: CEIL }); await rt.open(rd(sigP), {"
-               " memoryCeiling: CEIL });\n")
-          (cat "  if (code(() => rt.imageEmbed(imgA, 97, 61, 296)) !== 4 || code(() =>"
-               " rt.imageEmbed(100, 0, 0, 0)) !== 4) fail('text-only module must fail"
-               " UNSUPPORTED'); rt.close(); }\n")
-          "for (const wpW of [wasiP, visWasiP]) { const fds = new Map(); let mem = null;\n"
-          "  const imp = { wasi_snapshot_preview1: {\n"
-          (cat "    fd_filestat_get: (fd, b) => { const d = fds.get(fd); if (!d) return"
-               " 8; const dv = new DataView(mem.buffer); new Uint8Array(mem.buffer, b,"
-               " 64).fill(0); dv.setUint8(b + 16, 4); dv.setBigUint64(b + 32,"
-               " BigInt(d.length), true); return 0; },\n")
-          (cat "    fd_pread: (fd, iov, n, off, np) => { const d = fds.get(fd); if (!d)"
-               " return 8; const dv = new DataView(mem.buffer); let o = Number(off), tot"
-               " = 0;\n")
-          (cat "      for (let i = 0; i < n; i++) { const bp = dv.getUint32(iov + 8 * i,"
-               " true), bl = dv.getUint32(iov + 8 * i + 4, true); const a = Math.max(0,"
-               " Math.min(bl, d.length - o));\n")
-          (cat "        if (a > 0) new Uint8Array(mem.buffer, bp, a).set(d.subarray(o, o"
-               " + a)); o += a; tot += a; } dv.setUint32(np, tot, true); return 0; } }"
-               " };\n")
-          (cat "  const rt = await A.instantiate({ simd128: rd(wpW) }, { forceModule:"
-               " 'simd128', memoryCeiling: CEIL, imports: imp }); mem = rt.e.memory;\n")
-          "  const e = rt.e, ctl = rt._ctl, ep = ctl + 64, mp = ctl + 228;\n"
-          (cat "  function rgbFile(src, w, h, st) { const f = new Uint8Array(16 + w * h *"
-               " 3); f.set(new TextEncoder().encode('AMPKRGB8'), 0); new"
-               " DataView(f.buffer).setUint32(8, w, true); new"
-               " DataView(f.buffer).setUint32(12, h, true);\n")
-          "    for (let y = 0; y < h; y++) f.set(src.subarray(y * st, y * st + 3 * w), 16 + y * 3 * w); return f; }\n"
-          (cat "  function wasiEmbed(m, fd, w, h) { const wp = ctl + 260, hp = ctl + 264;"
-               " if (e.ampk_wasi_load_image_rgb8(fd, m, wp, hp, ep) !== 0) fail('WASI"
-               " RGB8 load: ' + rt._errMsg());\n")
-          "    const cp = ctl + 268, ing = e.ampk_wasm_image_ingress(cp), op = ctl + 256, dp = ctl + 272;\n"
-          (cat "    if (e.ampk_image_embed(m, ing, w * h * 3, w, h, 3 * w, op, dp, ep)"
-               " !== 0) fail('WASI embed: ' + rt._errMsg());\n")
-          (cat "    const dv = rt._dv(); return new Float32Array(e.memory.buffer,"
-               " dv.getUint32(op, true), dv.getInt32(dp, true)).slice(); }\n")
-          (cat "  fds.set(4, rgbFile(imgA, 97, 61, 296)); fds.set(5, rgbFile(detRgb(4096,"
-               " 4096, 12288, 6), 4096, 4096, 12288));\n")
-          (cat "  fds.set(6, rd(sigP)); if (e.ampk_wasi_open_fd(6, rt._writeOpts({},"
-               " CEIL), mp, ep) !== 0) fail('WASI SigLIP open: ' + rt._errMsg());\n")
-          "  const ms = rt._dv().getUint32(mp, true), ms0 = rt.memoryBytes();\n"
-          (cat "  if (fnv(wasiEmbed(ms, 4, 97, 61)) !== sigFa || rt.memoryBytes() !=="
-               " ms0) fail('WASI SigLIP parity/grow'); e.ampk_close(ms);\n")
-          (cat "  fds.set(3, rd(clipP)); if (e.ampk_wasi_open_fd(3, rt._writeOpts({"
-               " maxInput: 4096 }, CEIL), mp, ep) !== 0) fail('WASI open: ' +"
-               " rt._errMsg());\n")
-          "  const m = rt._dv().getUint32(mp, true), m0 = rt.memoryBytes();\n"
-          "  if (fnv(wasiEmbed(m, 4, 97, 61)) !== clipFa) fail('WASI CLIP parity');\n"
-          "  if (fnv(wasiEmbed(m, 5, 4096, 4096)) !== clipFf) fail('WASI 4096x4096 parity');\n"
-          "  if (rt.memoryBytes() !== m0) fail('WASI memory.grow after open'); e.ampk_close(m); }\n"
-          (cat "console.log('[PASS] wasm_vision full simd128 + standalone vision simd128"
-               " + ' + relMsg + ' + wasi SigLIP/CLIP bit-exact (97x61, 2048x2048 default"
-               " and 4096x4096 opt-in max_input), ' + nBad + ' invalid imageEmbed calls"
-               " -> ARG with the ingress buffer untouched, closed -> ARG, text-only and"
-               " non-vision UNSUPPORTED first, 0 memory.grow after open');\n"))))
-
 ;; Build the wasm modules and run the driver under Node and Bun: failures plus skip marks.
 (def- run-wasm ((dir str) (fixtures str) (ss (list str)) (cs (list str))) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (tc/find-wasm-clang dir)) (wld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
@@ -1589,11 +1382,20 @@
       (t (let* ((bw (build-wasm cl wld dir)) (ps0 (car bw)))
            (if (null ps0)
              (cdr bw)
-             (let* ((drv (cat dir "/wasm_vision_e2e.mjs")) (_ (write-file drv (wasm-driver-js)))
-                    (args (append (list drv (input-of "loader"))
-                                  (append ps0 (list (fx fixtures "sig_f16") (fx fixtures "clip_q8l1") (fx fixtures "vad") (at-s ss 1)
-                                      (at-s cs 2)
-                                                    (at-s ss 2) (at-s cs 3) (at-s cs 4)))))
+             (let* ((drv (cat dir "/wasm_vision_e2e.mjs")) (_ (write-file drv (vd/driver-js)))
+                    (args
+                      (append
+                        (list drv (input-of "loader"))
+                        (append ps0
+                                (list
+                                  (fx fixtures "sig_f16")
+                                  (fx fixtures "clip_q8l1")
+                                  (fx fixtures "vad")
+                                  (at-s ss 1)
+                                  (at-s cs 2)
+                                  (at-s ss 2)
+                                  (at-s cs 3)
+                                  (at-s cs 4)))))
                     (fg (fx+ (cdr bw) (check-wasm-grow ps0))))
                (if (and (null nd) (null bn))
                  (fx+ fg (tc/skip "vision wasm32 E2E: neither node nor bun found"))
@@ -1624,8 +1426,15 @@
     (let* ((obj (cat dir "/rt_ffi_guard_acr.o")) (bin (cat dir "/rt_ffi_guard_acr"))
            (a (sh/exec-cmd (list "build/alien" "--acr" "--lib-dir" "lib" "--strict-types" "--target" tgt
                                  "--file" (input-of "rt-guard") "--out-obj" obj) ""))
-           (l (if (fx= (at a 0) 0)
-                (sh/exec-cmd (cons cc (append (list obj lib (tc/counters-obj (input-of "counters") tgt dir)) (append (tc/host-link-libs) (list "-o" bin)))) "") a)))
+           (l
+             (if (fx= (at a 0) 0)
+               (sh/exec-cmd
+                 (cons cc
+                       (append
+                         (list obj lib (tc/counters-obj (input-of "counters") tgt dir))
+                         (append (tc/host-link-libs) (list "-o" bin))))
+                 "")
+               a)))
       (if (not (fx= (at l 0) 0))
         (progn (print-err (cat "[FAIL] vision ffi guard --acr build: " (at l 1) (at l 2))) 1)
         (let ((r (run-pass "vision ffi guard --acr" (list bin "--vision" (fx fixtures "clip_q8l1")))))
@@ -1648,12 +1457,17 @@
                     ((not (fx= (car ob) 0)) (vec 1 "" "rt_ffi_e2e.o build failed"))
                     (t (sh/exec-cmd (cons cc (append (list obj (cat arch "/libampk.a")) (append (tc/host-link-libs)
                         (list "-o" bin)))) ""))))
-              (rr (if (fx= (at al 0) 0) (sh/exec-cmd (list bin "--vision" (fx fixtures "clip_q8l1") (fx fixtures "vad")) "") al))
+              (rr
+                (if (fx= (at al 0) 0)
+                  (sh/exec-cmd (list bin "--vision" (fx fixtures "clip_q8l1") (fx fixtures "vad")) "")
+                  al))
               (vis-ok (and (fx= (at rr 0) 0) (equal (field (at rr 1) "vision_xa=") clip-xa)
                            (fx> (len (input-of "rt-mod")) 0))))
          (if (not vis-ok)
            (progn (print-err (cat "[FAIL] vision alien ffi e2e (--vision): " (cat (at rr 1) (at rr 2)))) 1)
-           (let ((rf (run-pass "vision-ffi libampk" (list bin "--vision-ffi" (fx fixtures "clip_q8l1") (fx fixtures "vad")))))
+           (let ((rf
+                     (run-pass "vision-ffi libampk"
+                               (list bin "--vision-ffi" (fx fixtures "clip_q8l1") (fx fixtures "vad")))))
              (if (not (car rf))
                1
                (progn
@@ -1901,30 +1715,57 @@
                                 (fx+ (tc/skip "vision wasm32 E2E: no C compiler")
                                      (tc/skip "vision alien ffi e2e: no C compiler")))))))))
 
-;; Workers write only in their own directory and read the coordinator's
-;; immutable packages and Alien objects once their producer stage is done.
-(def- run-leg ((id str) (dir str) (root str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (par/finish dir
+;; A leg finishes only after its checks return; the pool binds the final record to its submitted id.
+(def- run-leg ((id str) (dir str) (root str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((tally
     (cond
       ((equal id "profile") (run-vision-profile (car args) (cadr args) dir root (nth 2 args) (nth 3 args)))
       ((equal id "a64") (run-a64 dir root (car args) (cadr args)))
       ((equal id "wasm") (run-wasm dir root (s/split-lines (car args)) (s/split-lines (cadr args))))
       ((equal id "ffi") (run-ffi (car args) dir root (cadr args)))
       ((member id (list "clang" "ubsan" "gcc"))
-       (let* ((extra (if (equal id "ubsan") (par/ubsan-flags) nil))
+       (let* ((extra
+                (if (equal id "ubsan")
+                  (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined")
+                  nil))
               (r (build-hosted (car args) "-O2" extra (equal (nth 2 args) "wrap") (cadr args) dir id)))
-         (if (car r) 0 1)))
+         (if (car r)
+           (progn (print (cat "[PASS] vision build " id ": hosted vision harness links")) 0)
+           1)))
       (t (error (cat "unknown vision leg: " id))))))
+    (pool/finish id (tc/skips-of tally) (tc/fails-of tally))))
+
+;; Keep outputs needed by later checks in the owning body directory, not in the short-lived nested pool.
+(def- leg-worker ((root str) (id str) (args (list str))) -> pool/Worker (!io !fs)
+  (let ((dir (cat root "/leg-" id)))
+    (if (not (sh/mkdir-p dir)) (error (cat "cannot create vision leg directory: " dir)) nil)
+    (pool/make-worker id id (append (list (car (sys-argv)) "--leg" id dir root) args) 0)))
+
+;; Run independent legs within one inherited deadline and report them strictly in submission order.
+(def- run-legs ((dir str) (jobs i64) (workers (list pool/Worker))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((counts
+          (pool/run-pool "vision" dir jobs (pool/max-deadline-ms) (pool/default-grace-ms)
+            (lambda ((root str)) workers))))
+    (fx+ (car counts) (fx* (cdr counts) (tc/skip-mark)))))
+
+;; The hosted reference precedes UBSan and GCC regardless of finish order.
+(def- hosted-workers ((dir str) (cl str) (gcc (? str)) (obj str) (wrap bool)) -> (list pool/Worker) (!io !fs)
+  (append
+    (list
+      (leg-worker dir "clang" (list cl obj (if wrap "wrap" "plain")))
+      (leg-worker dir "ubsan" (list cl obj "plain")))
+    (if (null gcc) nil (list (leg-worker dir "gcc" (list gcc obj "plain"))))))
 
 ;; Hosted builds, differential ops, the E2E matrix and the cross-target checks: total (failures + skip marks).
-(def- run-native ((dir str) (pk (list (pair str str))) (full bool) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+(def- run-native ((dir str) (pk (list (pair str str))) (full bool) (jobs i64))
+    -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((gap (tc/audit-gap))
          (cl-opt (or (sh/sys-which "clang") (sh/sys-which "cc")))
          (gcc-raw (sh/sys-which "gcc"))
          (gcc-opt (if (and (not (null gcc-raw)) (not (s/contains (at (sh/exec-cmd (list gcc-raw "--version") "") 1)
              "clang"))) gcc-raw nil))
          (cl (if (null cl-opt) "" cl-opt))
-         (rc-h (check-vis-header-constants)))
+         (rc-h (vc/check-vis-header-constants (input-of "rt-vis"))))
     (cond
       ((not (fx= rc-h 0)) 1)
       ((equal cl "") (skip-all-native-vision))
@@ -1933,8 +1774,8 @@
            (cond
              ((fx> (tc/fails-of r-ao) 0) 1)
              ((fx= (len rt-obj) 0) (run-native-no-alien-obj dir pk r-ao))
-             (t (let ((builds (par/hosted-specs dir cl gcc-opt rt-obj (null gap))))
-                  (if (fx> (par/collect dir (sh/run-parallel jobs builds)) 0)
+             (t (let ((builds (hosted-workers dir cl gcc-opt rt-obj (null gap))))
+                  (if (fx> (tc/fails-of (run-legs dir jobs builds)) 0)
                     1
                     (let* ((e-cl (cat dir "/leg-clang/vision_e2e_clang"))
                            (e-ub (cat dir "/leg-ubsan/vision_e2e_ubsan"))
@@ -1945,12 +1786,12 @@
                            (me (run-e2e-matrix dir pk e-cl e-ub e-gc rt-obj (null gap) full cl))
                            (ss (car (cdr me))) (cs (cdr (cdr me))))
                       (if (or (null ss) (null cs))
-                        (fx+ 1 (fx+ fd (car me)))
-                        (let* ((legs (list (par/spec dir "profile" (list cl rt-obj (car ss) (car cs)))
-                                           (par/spec dir "a64" (list (car ss) (car cs)))
-                                           (par/spec dir "wasm" (list (string-join ss "\n") (string-join cs "\n")))
-                                           (par/spec dir "ffi" (list cl (at-s cs 1)))))
-                               (cross (par/collect dir (sh/run-parallel jobs legs))))
+                        (fx+ 1 (fx+ fd (fx+ sk-g (fx+ sk-a (car me)))))
+                        (let* ((legs (list (leg-worker dir "profile" (list cl rt-obj (car ss) (car cs)))
+                                           (leg-worker dir "a64" (list (car ss) (car cs)))
+                                           (leg-worker dir "wasm" (list (string-join ss "\n") (string-join cs "\n")))
+                                           (leg-worker dir "ffi" (list cl (at-s cs 1)))))
+                               (cross (run-legs dir jobs legs)))
                           (fx+ fd (fx+ sk-g (fx+ sk-a (fx+ (car me) cross))))))))))))))))
 
 ;; Entry point (supports --emit DIR for tests/tooling/run_sanitizers_test.aln, --fast DIR, --full DIR).
@@ -1965,25 +1806,85 @@
                 (tot (fx+ (fx+ (run-pure-checks pk) (check-file-pack dir pk)) (run-native dir pk full jobs)))
                 (fails (tc/fails-of tot)) (skips (tc/skips-of tot)))
            (cond
-             ((fx> fails 0) (print-err (cat "[FAIL] vision: " (cat (str fails) " check(s) failed"))) 1)
+             ((fx> fails 0) (progn (print-err (cat "[FAIL] vision: " (cat (str fails) " check(s) failed"))) tot))
              ((fx> skips 0)
-              (print (cat
-                  (cat "[PASS-WITH-SKIPS] vision: all executed reader, packer, differential, E2E,"
-                       " AArch64, Wasm and FFI checks passed (")
-                          (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
-             (t (print
-                 "[PASS] vision: all reader, packer, differential, E2E, AArch64, Wasm and FFI checks passed, 0 skipped")
-                 0)))))))
+              (progn
+                (print (cat
+                    (cat "[PASS-WITH-SKIPS] vision: all executed reader, packer, differential, E2E,"
+                         " AArch64, Wasm and FFI checks passed (")
+                            (cat (str skips) " skipped check(s) above are NOT verified)")))
+                tot))
+             (t
+               (progn
+                 (print
+                   (cat "[PASS] vision: all reader, packer, differential, E2E,"
+                        " AArch64, Wasm and FFI checks passed, 0 skipped"))
+                 tot))))))))
 
-;; ABI checking runs once, before fixtures or jobs. --emit still writes
-;; directly into the caller's directory for the sanitizer and runtime gates.
+;; Parse non-job options after canonical parse-jobs: duplicate job flags are valid, and the last valid value wins.
+(def- cli-options ((args (list str)) (mode (? str)) (dir (? str))) -> (tuple (? str) (? str))
+  (cond
+    ((null args) (vec (or mode "--fast") dir))
+    ((member (car args) (list "--fast" "--full"))
+     (if mode (vec nil nil) (cli-options (cdr args) (car args) dir)))
+    ((or dir (equal (car args) "") (s/starts-with (car args) "-")) (vec nil nil))
+    (t (cli-options (cdr args) mode (car args)))))
+
+;; Run the body in the canonical pool. Only its janitor owns and removes a fresh child of the caller's scratch parent.
+;; One 600 s deadline covers fixtures, pure checks, file packing, builds, diff and E2E work and the nested pools; the
+;; C layout check runs before the pool starts, outside that deadline.
+(def- supervise ((args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (match (pool/parse-jobs args 4)
+    ((res/Err e) (print-err e) 2)
+    ((res/Ok parsed)
+      (let* ((p (cli-options (cdr parsed) nil nil))
+             (raw (or (at p 1) (sh/getenv-or "TMPDIR" "/tmp")))
+             (exe (car (sys-argv))))
+        (cond
+          ((null (at p 0))
+           (print-err "usage: test_vision.aln [--fast|--full] [--jobs N] [SCRATCH_PARENT]") 2)
+          (t
+           (let ((cp
+                     (pool/checked-parent
+                       "vision"
+                       "usage: test_vision.aln [--fast|--full] [--jobs N] [SCRATCH_PARENT]"
+                       raw)))
+             (cond
+               ((fx> (car cp) 0) (car cp))
+               ((not (abi/layouts-ok-p "")) 1)
+               (t
+                (let ((counts
+                          (pool/run-pool "vision" (cdr cp) (car parsed) 610000 (pool/default-grace-ms)
+                            (lambda ((root str))
+                              (list (pool/make-worker
+                                      "body"
+                                      "suite body"
+                                      (list exe "--body" (at p 0) (pool/worker-dir root "body"))
+                                      600000))))))
+                  (if (fx= (car counts) 0) 0 1)))))))))))
+
+;; Private workers use the same executable, never another shell supervisor. --emit remains a direct fixture writer.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (cond
-      ((equal (car args) "--leg") (run-leg (nth 1 args) (nth 2 args) (nth 3 args) (cdr (cdr (cdr (cdr args))))))
+      ((equal (car args) "--leg")
+       (if (fx>= (len args) 4)
+         (run-leg (nth 1 args) (nth 2 args) (nth 3 args) (cdr (cdr (cdr (cdr args)))))
+         2))
       ((equal (car args) "--body")
-       (if (abi/layouts-ok-p "") (run-cli (nth 2 args) nil (equal (cadr args) "--full") (s/parse-pos-int (nth 3 args))) 1))
+       (if (fx= (len args) 3)
+         (let ((tally
+                 (run-cli (nth 2 args) nil (equal (cadr args) "--full")
+                   (or (s/parse-pos-int (sh/getenv-or "MLM_TEST_JOBS" "1")) 1))))
+           (pool/finish "body" (tc/skips-of tally) (tc/fails-of tally)))
+         2))
       ((equal (car args) "--emit")
-       (if (and (fx= (len args) 2) (sh/mkdir-p (cadr args)) (abi/layouts-ok-p ""))
-         (run-cli (sh/abs-path (cadr args)) t nil 1) 1))
-      (t (par/supervise "vision" args)))))
+       (cond
+         ((or (not (fx= (len args) 2)) (equal (cadr args) "") (s/starts-with (cadr args) "-"))
+          (print-err "usage: test_vision.aln --emit FIXTURE_DIR") 2)
+         ((not (abi/layouts-ok-p "")) 1)
+         ((not (sh/mkdir-p (cadr args))) 1)
+         (t
+           (let ((d (pool/resolve-existing (cadr args))))
+             (if (null d) 1 (run-cli d t nil 1))))))
+      (t (supervise args)))))

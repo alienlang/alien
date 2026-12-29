@@ -23,7 +23,7 @@
   (import sh :as sh)
   (import str :as s)
   (export Worker make-worker worker-id worker-name worker-argv worker-limit-ms
-          Outcome make-outcome outcome-id
+          Outcome make-outcome outcome-id checked-parent resolve-existing
           parse-jobs child-jobs max-deadline-ms default-grace-ms janitor-body-sh worker-dir finish report check-problem run-pool run-checked-pool)
 
   ;; One command: a unique id for its directory and completion record, the name to print, the argv, and its own limit in
@@ -477,11 +477,80 @@
           ((not (sh/mkdir-p (worker-dir root id))) (error (cat "cannot create the directory of worker " id)))
           (t (prepare (cdr ws) root (put seen id t)))))))
 
-  ;; The absolute directory to work below: scratch, or TMPDIR (else /tmp) when scratch is "".
+  ;; Join raw to the working directory without lexical .. collapsing, so the kernel resolves a symlink before .. itself.
+  (def- parent-join ((raw str)) -> (? str) !fs-ro
+    (if (s/starts-with raw "/")
+      raw
+      (let ((d (sh/cwd))) (if (null d) nil (sh/path-join d raw)))))
+
+  ;; Whether s holds no ASCII whitespace. The empty string holds none.
+  (def- ws-free-p ((s str)) -> bool
+    (or (equal s "") (equal (s/split-ws s) (list s))))
+
+  ;; The longest existing prefix of path and the path below it: (ancestor . suffix). ancestor exists (at worst "/"),
+  ;; suffix is "" or the names below the ancestor. Only the kernel resolves path, never lexical shortening.
+  (def- split-existing ((path str) (suffix str)) -> (pair str str) !fs-ro
+    (let ((parent (sh/dirname path)))
+      (if (or (sh/exists-p path) (equal path "/") (equal path parent))
+        (cons path suffix)
+        (split-existing parent (cat "/" (cat (sh/basename path) suffix))))))
+
+  ;; Resolve an existing output path through the filesystem. When the resolver fails (the path is missing, a link on
+  ;; it is dead, a directory above it cannot be searched, or readlink is absent), fall back to the joined path, so
+  ;; callers still get a usable spelling. The kernel resolves a symlink before .. itself, so left/link/../head never
+  ;; becomes left/head.
+  (def resolve-existing ((raw str)) -> (? str) (!fs-ro !exec)
+    (let ((joined (parent-join raw)))
+      (if (null joined) nil (or (sh/realpath-existing joined) joined))))
+
+  ;; Make joined below its resolved ancestor: (exit . canonical). The ancestor resolves before anything is created,
+  ;; so a symlink to a path with whitespace refuses with exit 2 without creating any directory. A .. in the missing
+  ;; tail below that ancestor could hide a symlink the split never reached, so it refuses with exit 2 too.
+  (def- make-checked ((suite str) (joined str)) -> (pair i64 str) (!io !fs !fs-ro !exec)
+    (let* ((split (split-existing joined ""))
+           (base (sh/realpath-existing (car split))))
+      (cond
+        ((not (null (member ".." (s/split-char (cdr split) "/"))))
+         (progn (print-err (cat "[FAIL] " suite ": .. behind a non-existent directory in the scratch parent cannot be resolved"))
+                (cons 2 "")))
+        ((null base)
+         (progn (print-err (cat "[FAIL] " (cat suite ": cannot resolve scratch parent"))) (cons 1 "")))
+        ((or (not (ws-free-p base)) (not (ws-free-p (cdr split))))
+         (progn (print-err (cat "[FAIL] " (cat suite ": resolved scratch parent must have no whitespace")))
+                (cons 2 "")))
+        ((not (sh/mkdir-p joined))
+         (progn (print-err (cat "[FAIL] " (cat suite ": cannot create scratch parent"))) (cons 1 "")))
+        (t
+         (let ((real (sh/realpath-existing joined)))
+           (cond
+             ((null real)
+              (progn (print-err (cat "[FAIL] " (cat suite ": cannot resolve scratch parent"))) (cons 1 "")))
+             ((not (ws-free-p real))
+              (progn (print-err (cat "[FAIL] " (cat suite ": resolved scratch parent must have no whitespace")))
+                     (cons 2 "")))
+             (t (cons 0 real))))))))
+
+  ;; Resolve the scratch parent through the filesystem: (exit . canonical), exit 0 with the canonical parent, 2 for
+  ;; whitespace in raw, in the resolved ancestor or in the path below it, or for a .. behind a non-existent
+  ;; directory, 1 when the parent cannot be made or resolved. Those refusals come before anything is created. A
+  ;; symlink before .. in the existing part resolves by the kernel, never by lexical shortening.
+  (def checked-parent ((suite str) (usage str) (raw str)) -> (pair i64 str) (!io !fs !fs-ro !exec)
+    (if (not (ws-free-p raw))
+      (progn (print-err usage) (cons 2 ""))
+      (let ((joined (parent-join raw)))
+        (if (null joined)
+          (progn (print-err (cat "[FAIL] " (cat suite ": cannot create scratch parent"))) (cons 1 ""))
+          (make-checked suite joined)))))
+
+  ;; The directory to work below: scratch, or TMPDIR (else /tmp) when scratch is "". The filesystem resolves it, so a
+  ;; symlink before .. resolves by the kernel, never lexically.
   (def- base-dir ((scratch str)) -> str (!fs-ro !exec)
     (let* ((tmp (sh/getenv-or "TMPDIR" ""))
-           (dir (sh/abs-path (cond ((not (equal scratch "")) scratch) ((equal tmp "") "/tmp") (t tmp)))))
-      (if (sh/dir-p dir) dir (error (cat "pool scratch is not a directory: " dir)))))
+           (raw (cond ((not (equal scratch "")) scratch) ((equal tmp "") "/tmp") (t tmp)))
+           (dir (resolve-existing raw)))
+      (if (and (not (null dir)) (sh/dir-p dir))
+        dir
+        (error (cat "pool scratch is not a directory: " (or dir raw))))))
 
   ;; Run the workers that make-workers returns for the pool directory, at most jobs at a time, and stop all of them at the
   ;; deadline. make-workers may write files that the workers share into that directory. Prints their output and every fault,

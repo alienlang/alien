@@ -1,0 +1,90 @@
+;;; Vision header and runtime constant pins.
+
+(module vision_data.test_vision_consts
+  (export check-vis-header-constants)
+  (import str :as s)
+
+  ;; Check if line needle appears verbatim as a trimmed line in lines (cannot match comments).
+  (def- has-trimmed-line ((lines (list str)) (needle str)) -> bool
+    (cond ((null lines) nil)
+          ((equal (s/trim (car lines)) needle) t)
+          (t (has-trimmed-line (cdr lines) needle))))
+
+  ;; Verify every (aln-fn-name . expected-int) exists as a standalone "(def- <name> () -> i64 <val>)" line.
+  (def- check-vis-aln-consts ((lines (list str)) (xs (list (pair str i64)))) -> i64 (!io)
+    (if (null xs)
+      0
+      (let* ((nm (car (car xs)))
+             (v (cdr (car xs)))
+             (needle (cat "(def- " (cat nm (cat " () -> i64 " (cat (str v) ")"))))))
+        (fx+ (if (has-trimmed-line lines needle)
+               0
+               (progn (print-err (cat "[FAIL] vision constants: rt_vision_e2e.aln missing " needle)) 1))
+             (check-vis-aln-consts lines (cdr xs))))))
+
+  ;; Skip horizontal spaces/tabs in s starting at i.
+  (def- skip-hws ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+      (skip-hws s (fx+ i 1))
+      i))
+
+  ;; Parse a non-empty decimal unsigned integer at offset i in C header text; returns -1 when 0 digits match.
+  (def- parse-c-uint ((h str) (i i64) (acc i64) (nd i64)) -> i64
+    (if (fx>= i (len h))
+      (if (fx> nd 0) acc -1)
+      (let ((b (byte h i)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57))
+           (parse-c-uint h (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48)) (fx+ nd 1)))
+          ((fx> nd 0) acc)
+          (t -1)))))
+
+  ;; Find a non-comment C declaration line (`#define NAME <val>` or `NAME = <val>`) and parse its
+  ;; unsigned integer, or -1.
+  (def- find-c-hdr-const ((lines (list str)) (nm str)) -> i64
+    (if (null lines)
+      -1
+      (let* ((ln (s/trim (car lines)))
+             (is-cmt (or (s/starts-with ln "/*") (s/starts-with ln "*") (s/starts-with ln "//")))
+             (def-p (cat "#define " (cat nm " ")))
+             (eq-p (cat nm " = ")))
+        (cond
+          (is-cmt (find-c-hdr-const (cdr lines) nm))
+          ((s/starts-with ln def-p)
+           (parse-c-uint ln (skip-hws ln (len def-p)) 0 0))
+          ((s/starts-with ln eq-p)
+           (parse-c-uint ln (skip-hws ln (len eq-p)) 0 0))
+          (t (let ((ei (string-find ln (cat " " eq-p) 0)))
+               (if (and (fx>= ei 0) (not (s/contains (sub ln 0 ei) "/*")) (not (s/contains (sub ln 0 ei) "//")))
+                 (parse-c-uint ln (skip-hws ln (fx+ ei (fx+ 1 (len eq-p)))) 0 0)
+                 (find-c-hdr-const (cdr lines) nm))))))))
+
+  ;; Compare each (name . val) against non-comment C header lines silently without printing [PASS]; returns failures.
+  (def- check-c-hdr-consts ((lines (list str)) (xs (list (pair str i64)))) -> i64 (!io)
+    (if (null xs)
+      0
+      (let* ((nm (car (car xs)))
+             (want (cdr (car xs)))
+             (got (find-c-hdr-const lines nm)))
+        (fx+ (if (fx= got want)
+               0
+               (progn (print-err (cat "[FAIL] vision C-headers constants: " (cat nm (cat " is " (cat (str got) (cat
+                   ", want " (str want))))))) 1))
+             (check-c-hdr-consts lines (cdr xs))))))
+
+  ;; Pin ext/ml_mobile/ampk.h and ampk_ops_vision_s.als against tests/ml_mobile/runtime/rt_vision_e2e.aln.
+  (def check-vis-header-constants ((rtvis str)) -> i64 (!io !fs-ro)
+    (let* ((hdr (s/split-lines (read-file "ext/ml_mobile/ampk.h")))
+           (leaf (read-file "ext/ml_mobile/ampk_ops_vision_s.als"))
+           (lines (s/split-lines (read-file rtvis)))
+           (c-cs (list (cons "AMPK_OK" 0) (cons "AMPK_ERR_ARG" 1) (cons "AMPK_ERR_UNSUPPORTED" 4)
+                       (cons "AMPK_ERR_NONFINITE" 5) (cons "AMPK_WEIGHTS_COPY" 0)))
+           (a-cs (list (cons "k-ok" 0) (cons "k-err-arg" 1) (cons "k-err-unsup" 4) (cons "k-err-nonfinite" 5)
+                       (cons "k-weights-copy" 0) (cons "k-max-edge" 4096) (cons "k-max-stride" 1048576)))
+           (rc (check-c-hdr-consts hdr c-cs))
+           (ra (check-vis-aln-consts lines a-cs)))
+      (if (and (fx= rc 0) (fx= ra 0) (s/contains leaf "(or (u>= (- w 1) 4096) (u>= (- h 1) 4096))")
+               (s/contains leaf "(or (< stride (* 3 w)) (> stride 1048576))"))
+        (progn (print "[PASS] vision runtime constants: rt_vision_e2e.aln matches ampk.h and ampk_ops_vision_s.als") 0)
+        (progn (print-err "[FAIL] vision runtime constants: a header, leaf or test constant differs") 1))))
+)
