@@ -718,7 +718,7 @@
          (search (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-0.adms" 512 4 3 1 1))
          (delta (sg/make-segentry (sg/SEG-KIND-SEARCH-DEL) "seg-2-2.adms" 96 5 5 1 1))
          (segs (list gen rows search regs delta)))
-    (bind (kept obsolete bytes) (rc/split-replaced-segs segs nil nil 0)
+    (bind (kept obsolete bytes) (rc/split-replaced-segs segs nil nil nil 0)
       (and (equal kept (list gen search delta))
            (equal obsolete (list "seg-2-0.adms" "seg-2-1.adms"))
            (fx= bytes 400)
@@ -797,7 +797,7 @@
          (sv (seg (sg/SEG-KIND-VECTOR) "seg-2-3.adms" 4000))
          (segs (list gs (seg (sg/SEG-KIND-ROWS) "seg-2-0.adms" 50000) ss
                      (seg (sg/SEG-KIND-REGISTERS) "seg-2-4.adms" 600000) sd sv)))
-    (bind (keep obs bytes) (rc/split-replaced-segs segs nil nil 0)
+    (bind (keep obs bytes) (rc/split-replaced-segs segs nil nil nil 0)
       (and (equal keep (list gs ss sd sv)) (equal obs (list "seg-2-0.adms" "seg-2-4.adms"))
            (fx= bytes 650000)))))
 

@@ -83,7 +83,7 @@
          (rows (seg (sg/SEG-KIND-ROWS) "seg-2-0.adms" 100))
          (regs (seg (sg/SEG-KIND-REGISTERS) "seg-2-1.adms" 200))
          (vecs (seg (sg/SEG-KIND-VECTOR) "seg-2-2.adms" 400)))
-    (bind (keep obs bytes) (rc/split-replaced-segs (list rows regs vecs) nil nil 0)
+    (bind (keep obs bytes) (rc/split-replaced-segs (list rows regs vecs) nil nil nil 0)
       (fx/chk "recovery: checkpoint replaces rows and registers only"
               (and (equal keep (list vecs)) (equal obs (list "seg-2-0.adms" "seg-2-1.adms"))
                    (fx= bytes 300))))))
