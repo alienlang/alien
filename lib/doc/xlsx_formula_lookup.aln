@@ -106,11 +106,12 @@
 
   ;; Resolve live evaluated XlsxCellVal for an already-located cell on sheet sidx, mapping a non-finite number to #NUM!.
   (def cell-live-val ((ctx EvalCtx) (sidx i64) (c t/XlsxCell)) -> t/XlsxCellVal
-    (let ((v (if (null (t/xlsxcell-formula c)) (t/xlsxcell-val c)
-               (pvec-ref (evalctx-formula-vals ctx) (formula-id (at (evalctx-cols ctx) sidx) (t/xlsxcell-row c) (t/xlsxcell-col c))))))
-      (match v
-        ((or (t/XNum x) (t/XDate x)) (if (t/xlsx-f64-finite? x) v (t/XErr "#NUM!")))
-        (_ v))))
+    (match c
+      ((t/XlsxCell row col v0 form _)
+       (let ((v (if (null form) v0 (pvec-ref (evalctx-formula-vals ctx) (formula-id (at (evalctx-cols ctx) sidx) row col)))))
+         (match v
+           ((or (t/XNum x) (t/XDate x)) (if (t/xlsx-f64-finite? x) v (t/XErr "#NUM!")))
+           (_ v))))))
 
   ;; Column-major scans already know the cell's index, so dense formula ids need no second cell search.
   (def col-cell-live-val ((ctx EvalCtx) (sidx i64) (c t/XlsxCell) (i i64)) -> t/XlsxCellVal
@@ -231,10 +232,11 @@
       ((eq op '>) (fx> c 0))
       (t (fx>= c 0))))
 
-  ;; Strict same-type equality used by VLOOKUP/HLOOKUP/MATCH (Empty does not match 0 or "").
+  ;; Strict same-type equality used by VLOOKUP/HLOOKUP/MATCH (Empty does not match 0 or ""). A non-finite b, which reads
+  ;; as #NUM!, equals nothing.
   (def- excel-eq? ((a t/XlsxCellVal) (b t/XlsxCellVal)) -> bool
     (match a
-      ((or (t/XNum x) (t/XDate x)) (match b ((or (t/XNum y) (t/XDate y)) (f64= x y)) (_ nil)))
+      ((or (t/XNum x) (t/XDate x)) (match b ((or (t/XNum y) (t/XDate y)) (and (f64= x y) (t/xlsx-f64-finite? y))) (_ nil)))
       ((t/XStr x) (match b ((t/XStr y) (t/xlsx-ci-equal? x y)) (_ nil)))
       ((t/XBool x) (match b ((t/XBool y) (equal x y)) (_ nil)))
       ((t/XEmpty) (t/xempty-p b))
@@ -244,6 +246,28 @@
   ;; scans its needle once here, so a long needle cannot multiply the scan cost.
   (def- needle-wc-class ((needle t/XlsxCellVal) (exact bool)) -> i64
     (match needle ((t/XStr pat) (if exact (wc-class pat 0 (len pat) 0) 0)) (_ 0)))
+
+  ;; head-byte that a text must have to equal needle, or to match it as a pattern, or -1 when there is no such byte: needle
+  ;; is not text, or is empty, or starts with a wildcard or an escape.
+  (def- needle-head ((needle t/XlsxCellVal)) -> i64
+    (match needle
+      ((t/XStr pat) (if (or (fx= (len pat) 0) (fx= (byte pat 0) 42) (fx= (byte pat 0) 63) (fx= (byte pat 0) 126)) -1 (head-byte pat)))
+      (_ -1)))
+
+  ;; Length of a text needle in bytes, or 0 for any other value.
+  (def- text-len ((needle t/XlsxCellVal)) -> i64
+    (match needle ((t/XStr pat) (len pat)) (_ 0)))
+
+  ;; First byte of s with bit 5 set, or -1 when s is empty. Texts that are equal without ASCII case have the same one, so
+  ;; a different one proves a miss. An equal one proves nothing, as "[" and "{" share it.
+  (def- head-byte ((s str)) -> i64
+    (if (fx= (len s) 0) -1 (fxor (byte s 0) 32)))
+
+  ;; Visits charged for text s of a cell when it cannot match a needle of pl bytes with wc-class wc because it starts with
+  ;; another byte. This is what the full match charges: one visit, and one more for a '?' pattern (wc 2) or one more and a
+  ;; 16th of both lengths for another pattern (wc 1).
+  (def- miss-cost ((s str) (wc i64) (pl i64)) -> i64
+    (if (fx= wc 1) (fx+ 2 (fxshr (fx+ pl (len s)) 4)) (fx+ 1 (fxshr wc 1))))
 
   ;; Exact lookup match under the visit budget: a wildcard needle matches text
   ;; candidates as a pattern, and every other needle keeps strict same-type
@@ -287,28 +311,40 @@
             ((fx= (family-cmp (cell-live-val ctx sidx (at cells (fx- lb 1))) needle) bef) (values (fx- lb 1) (fx- v2 1)))
             (t (values -2 v2)))))))
 
-  ;; Scan the line from cells[i] for the first exact match (bef 0), or the first equal value or last one that orders as bef.
+  ;; Scan the line from cells[i] for the first exact match of a needle with wc-class wc, needle-head head and pl bytes.
+  ;; Returns the cell index, -1 for #N/A or -3 for #NUM!.
+  (def- exact-scan ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (n i64) (lr i64) (lc i64)
+                    (needle t/XlsxCellVal) (wc i64) (head i64) (pl i64) (vrem i64)) -> (values i64 i64)
+    (cond
+      ((fx<= vrem 0) (values -3 -1))
+      ((fx>= i n) (values -1 vrem))
+      (t (match (at cells i)
+           ((t/XlsxCell rr cc v form _)
+            (cond
+              ((or (fx> rr lr) (fx> cc lc)) (values -1 vrem))
+              (t (let* ((lv (if (null form) v (cell-live-val ctx sidx (at cells i)))) (mc (match lv ((t/XStr s) (if (or (fx< head 0) (fx= (head-byte s) head)) 0 (miss-cost s wc pl))) (_ 0))))
+                   (if (fx> mc 0) (exact-scan ctx sidx cells (fx+ i 1) n lr lc needle wc head pl (fx- vrem mc))
+                     (bind (hit nv) (exact-lookup-match? needle wc lv (fx- vrem 1))
+                       (cond
+                         ((fx< nv 0) (values -3 -1))
+                         (hit (values i nv))
+                         (t (exact-scan ctx sidx cells (fx+ i 1) n lr lc needle wc head pl nv)))))))))))))
+
+  ;; Scan the line from cells[i] for the first value equal to needle, or the last one before it that orders as bef.
   ;; Values that are not comparable are skipped. Returns the cell index, -1 for #N/A or -3 for #NUM!.
   (def- line-scan ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (n i64) (lr i64) (lc i64)
-                   (needle t/XlsxCellVal) (wc i64) (bef i64) (best i64) (vrem i64)) -> (values i64 i64)
+                   (needle t/XlsxCellVal) (bef i64) (best i64) (vrem i64)) -> (values i64 i64)
     (cond
       ((fx<= vrem 0) (values -3 -1))
       ((fx>= i n) (values best vrem))
       (t (let ((cell (at cells i)))
-           (cond
-             ((or (fx> (t/xlsxcell-row cell) lr) (fx> (t/xlsxcell-col cell) lc)) (values best vrem))
-             ((fx= bef 0)
-              (bind (hit nv) (exact-lookup-match? needle wc (cell-live-val ctx sidx cell) (fx- vrem 1))
-                (cond
-                  ((fx< nv 0) (values -3 -1))
-                  (hit (values i nv))
-                  (t (line-scan ctx sidx cells (fx+ i 1) n lr lc needle wc bef best nv)))))
-             (t (let ((c (family-cmp (cell-live-val ctx sidx cell) needle)) (nv (fx- vrem 1)))
-                  (cond
-                    ((fx= c 0) (values i nv))
-                    ((or (fx>= c 2) (fx= c bef))
-                     (line-scan ctx sidx cells (fx+ i 1) n lr lc needle wc bef (if (fx>= c 2) best i) nv))
-                    (t (values best nv))))))))))
+           (if (or (fx> (t/xlsxcell-row cell) lr) (fx> (t/xlsxcell-col cell) lc)) (values best vrem)
+             (let ((c (family-cmp (cell-live-val ctx sidx cell) needle)) (nv (fx- vrem 1)))
+               (cond
+                 ((fx= c 0) (values i nv))
+                 ((or (fx>= c 2) (fx= c bef))
+                  (line-scan ctx sidx cells (fx+ i 1) n lr lc needle bef (if (fx>= c 2) best i) nv))
+                 (t (values best nv)))))))))
 
   ;; Find needle on one line, row r1 when is-row and column c1 otherwise, with mode 0 exact, > 0 ascending and < 0
   ;; descending. Returns the column or row number of the match, or 0, with an error code or nil and the visits left.
@@ -324,9 +360,11 @@
             (if (or (fx= bef 0) (fx<= (fx- end st) 8)) (values -2 vrem)
               (approx-resolve ctx sidx cells st end needle bef vrem))
           (bind ((hit i64) (nv i64))
-              (if (fx= h -2)
-                (line-scan ctx sidx cells st end lr lc needle (needle-wc-class needle (fx= bef 0)) bef -1 v)
-                (values h v))
+              (cond
+                ((fx= bef 0)
+                 (exact-scan ctx sidx cells st n lr lc needle (needle-wc-class needle t) (needle-head needle) (text-len needle) vrem))
+                ((fx= h -2) (line-scan ctx sidx cells st end lr lc needle bef -1 v))
+                (t (values h v)))
             (if (fx< hit 0) (values 0 (if (fx= hit -3) "#NUM!" "#N/A") nv)
               (let ((cell (at cells hit)))
                 (values (if is-row (t/xlsxcell-col cell) (t/xlsxcell-row cell)) nil nv))))))))
@@ -457,7 +495,12 @@
 
   ;; Parsed SUMIF/COUNTIF criterion: operator, target value, and the target's wc-class. The operator is the set of
   ;; comparison results it accepts: bit 0 for less, bit 1 for equal and bit 2 for greater, so '=' is 2 and '<>' is 5.
-  (struct CritSpec (op i64) (target t/XlsxCellVal) (wildcard i64))
+  ;; head is the target's needle-head when op is '=', and else -1. pl is its text-len.
+  (struct CritSpec (op i64) (target t/XlsxCellVal) (wildcard i64) (head i64) (pl i64))
+
+  ;; True iff the CritSpec operator set op accepts the comparison result c (-1, 0 or 1).
+  (def- cmp-bit? ((op i64) (c i64)) -> bool
+    (fx= (fxand (fxshr op (fx+ c 1)) 1) 1))
 
   ;; Parse criteria string RHS after operator into numeric, boolean, or string target.
   (def- parse-crit-rhs ((s str)) -> t/XlsxCellVal
@@ -483,37 +526,58 @@
                       ((string-eq-at s 0 "=") (values 2 1))
                       (t (values 2 0)))
          (let ((tgt (parse-crit-rhs (sub s k (len s)))))
-           (make-critspec op tgt (needle-wc-class tgt (or (fx= op 2) (fx= op 5)))))))
-      (_ (make-critspec 2 crit 0))))
+           (make-critspec op tgt (needle-wc-class tgt (or (fx= op 2) (fx= op 5))) (if (fx= op 2) (needle-head tgt) -1) (text-len tgt)))))
+      (_ (make-critspec 2 crit 0 -1 0))))
 
-  ;; Test whether one cell value satisfies a parsed CritSpec under visit budget vrem, returning (values matched? nv).
-  (def- crit-matches-budget? ((spec CritSpec) (v t/XlsxCellVal) (vrem i64)) -> (values bool i64)
-    (let ((op (critspec-op spec)) (tgt (critspec-target spec)))
-      (cond
-        ((t/xerr-p v) (values nil vrem))
-        ((or (fx= op 2) (fx= op 5))
-         (bind (m nv) (cond
-                        ((t/xempty-p v)
-                         (values (match tgt ((t/XEmpty) t) ((t/XStr s) (fx= (len s) 0)) (_ nil)) vrem))
-                        (t (exact-lookup-match? tgt (critspec-wildcard spec) v vrem)))
-           (values (and (fx>= nv 0) (if (fx= op 2) m (not m))) nv)))
-        (t (let ((c (family-cmp v tgt))) (values (and (fx< c 2) (fx= (fxand (fxshr op (fx+ c 1)) 1) 1)) vrem))))))
+  ;; Test whether one cell value satisfies a parsed CritSpec under visit budget vrem, returning (values matched? nv). An
+  ;; error or a non-finite number never matches, and a value of another type than the target only satisfies '<>'.
+  (def- crit-hit ((spec CritSpec) (v t/XlsxCellVal) (vrem i64)) -> (values bool i64)
+    (match spec
+      ((CritSpec op tgt wc _ _)
+       (match v
+         ((t/XStr txt)
+          (match tgt
+            ((t/XStr pat)
+             (cond
+               ((fx= wc 0)
+                (values (if (or (fx= op 2) (fx= op 5)) (if (t/xlsx-ci-equal? pat txt) (fx= op 2) (fx= op 5))
+                          (cmp-bit? op (ci-cmp-loop txt pat 0))) vrem))
+               (t (bind (m nv) (wc-match-budget pat wc txt vrem)
+                    (values (and (fx>= nv 0) (if (fx= op 2) m (not m))) nv)))))
+            (_ (values (fx= op 5) vrem))))
+         ((or (t/XNum x) (t/XDate x))
+          (if (not (t/xlsx-f64-finite? x)) (values nil vrem)
+            (match tgt
+              ((or (t/XNum y) (t/XDate y))
+               (values (cond
+                         ((f64= x y) (cmp-bit? op 0))
+                         ((not (t/xlsx-f64-finite? y)) (fx= op 5))
+                         (t (cmp-bit? op (if (f64< x y) -1 1)))) vrem))
+              (_ (values (fx= op 5) vrem)))))
+         ((t/XErr _) (values nil vrem))
+         ((t/XEmpty)
+          (values (if (match tgt ((t/XEmpty) t) ((t/XStr s) (fx= (len s) 0)) (_ nil)) (fx= op 2) (fx= op 5)) vrem))
+         ((t/XBool _)
+          (let ((c (family-cmp v tgt))) (values (if (fx< c 2) (cmp-bit? op c) (fx= op 5)) vrem)))))))
 
   ;; Sparse column-major scan of populated cells in criteria range for COUNTIF, returning (values matches pop-cnt vrem).
   (def- countif-loop ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64)
-                      (r1 i64) (c1 i64) (r2 i64) (c2 i64) (spec CritSpec)
+                      (r1 i64) (c1 i64) (r2 i64) (c2 i64) (spec CritSpec) (head i64) (wc i64) (pl i64)
                       (hits i64) (pops i64) (vrem i64)) -> (values i64 i64 i64)
     (cond
       ((fx<= vrem 0) (values hits pops -1))
       ((fx>= i (len cells)) (values hits pops vrem))
-      (t (let* ((cell (at cells i)) (cc (t/xlsxcell-col cell)) (rr (t/xlsxcell-row cell)))
-           (if (or (fx> cc c2) (fx< rr r1) (fx> rr r2))
-             (countif-loop ctx sidx cells (range-skip cells nil rr cc r1 c1 r2 c2) r1 c1 r2 c2 spec hits pops vrem)
-             (let ((cv (cell-live-val ctx sidx cell)))
-               (bind (hit nv) (if (t/xempty-p cv) (values nil (fx- vrem 1)) (crit-matches-budget? spec cv (fx- vrem 1)))
-                 (if (fx< nv 0) (values hits pops -1)
-                   (countif-loop ctx sidx cells (fx+ i 1) r1 c1 r2 c2 spec
-                                 (if hit (fx+ hits 1) hits) (if (t/xempty-p cv) pops (fx+ pops 1)) nv)))))))))
+      (t (match (at cells i)
+           ((t/XlsxCell rr cc v form _)
+            (if (or (fx> cc c2) (fx< rr r1) (fx> rr r2))
+              (countif-loop ctx sidx cells (range-skip cells nil rr cc r1 c1 r2 c2) r1 c1 r2 c2 spec head wc pl hits pops vrem)
+              (let* ((cv (if (null form) v (cell-live-val ctx sidx (at cells i)))) (mc (match cv ((t/XStr s) (if (or (fx< head 0) (fx= (head-byte s) head)) 0 (miss-cost s wc pl))) (_ 0))))
+                (cond
+                  ((fx> mc 0) (countif-loop ctx sidx cells (fx+ i 1) r1 c1 r2 c2 spec head wc pl hits (fx+ pops 1) (fx- vrem mc)))
+                  ((t/xempty-p cv) (countif-loop ctx sidx cells (fx+ i 1) r1 c1 r2 c2 spec head wc pl hits pops (fx- vrem 1)))
+                  (t (bind (hit nv) (crit-hit spec cv (fx- vrem 1))
+                       (if (fx< nv 0) (values hits pops -1)
+                         (countif-loop ctx sidx cells (fx+ i 1) r1 c1 r2 c2 spec head wc pl (if hit (fx+ hits 1) hits) (fx+ pops 1) nv))))))))))))
 
   ;; Evaluate COUNTIF(criteria_range, criteria) in O(populated cells) with O(1) empty-cell adjustment and visit cap.
   (def fn-countif ((ctx EvalCtx) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
@@ -522,8 +586,8 @@
       (if (not (null err)) (values (t/XErr err) vrem)
         (let ((spec (parse-criteria crit)))
           (bind (cells st) (range-start ctx sidx nil r1 c1)
-            (bind (hits pops nv) (countif-loop ctx sidx cells st r1 c1 r2 c2 spec 0 0 vrem)
-              (bind (em nv2) (if (fx< nv 0) (values nil -1) (crit-matches-budget? spec (t/XEmpty) nv))
+            (bind (hits pops nv) (countif-loop ctx sidx cells st r1 c1 r2 c2 spec (critspec-head spec) (critspec-wildcard spec) (critspec-pl spec) 0 0 vrem)
+              (bind (em nv2) (if (fx< nv 0) (values nil -1) (crit-hit spec (t/XEmpty) nv))
                 (if (fx< nv2 0) (values (t/XErr "#NUM!") -1)
                   (let ((empties (fx- (fx* (fx+ (fx- r2 r1) 1) (fx+ (fx- c2 c1) 1)) pops)))
                     (values (t/XNum (f64 (if (and em (fx> empties 0)) (fx+ hits empties) hits))) nv2))))))))))
@@ -532,28 +596,32 @@
   ;; cells. The other range is on sheet osidx, shifted by (dr, dc), or is the same one when same is set.
   (def- sumif-loop ((ctx EvalCtx) (sidx i64) (osidx i64) (cells (vec t/XlsxCell)) (i i64)
                     (r1 i64) (c1 i64) (r2 i64) (c2 i64) (dr i64) (dc i64) (same bool) (scan-sum bool)
-                    (spec CritSpec) (acc f64) (vrem i64)) -> (values t/XlsxCellVal i64)
+                    (spec CritSpec) (head i64) (wc i64) (pl i64) (acc f64) (vrem i64)) -> (values t/XlsxCellVal i64)
     (cond
       ((fx<= vrem 0) (values (t/XErr "#NUM!") -1))
       ((fx>= i (len cells)) (values (t/XNum acc) vrem))
-      (t (let* ((cell (at cells i)) (cc (t/xlsxcell-col cell)) (rr (t/xlsxcell-row cell)))
-           (if (or (fx> cc c2) (fx< rr r1) (fx> rr r2))
-             (sumif-loop ctx sidx osidx cells (range-skip cells nil rr cc r1 c1 r2 c2)
-                         r1 c1 r2 c2 dr dc same scan-sum spec acc vrem)
-             (let ((cv (if scan-sum (eval-cell-at ctx osidx (fx+ rr dr) (fx+ cc dc)) (cell-live-val ctx sidx cell))))
-               (bind (hit nv) (crit-matches-budget? spec cv (fx- vrem 1))
-                 (let* ((sv (cond
-                              ((not hit) (t/XEmpty))
-                              (scan-sum (cell-live-val ctx sidx cell))
-                              (same cv)
-                              ((or (fx> (fx+ rr dr) 1048576) (fx> (fx+ cc dc) 16384)) (t/XEmpty))
-                              (t (eval-cell-at ctx osidx (fx+ rr dr) (fx+ cc dc)))))
-                        (na (match sv ((or (t/XNum x) (t/XDate x)) (f64+ acc x)) (_ acc))))
-                   (cond
-                     ((fx< nv 0) (values (t/XErr "#NUM!") -1))
-                     ((t/xerr-p sv) (values sv nv))
-                     ((not (t/xlsx-f64-finite? na)) (values (t/XErr "#NUM!") nv))
-                     (t (sumif-loop ctx sidx osidx cells (fx+ i 1) r1 c1 r2 c2 dr dc same scan-sum spec na nv)))))))))))
+      (t (match (at cells i)
+           ((t/XlsxCell rr cc v form _)
+            (if (or (fx> cc c2) (fx< rr r1) (fx> rr r2))
+              (sumif-loop ctx sidx osidx cells (range-skip cells nil rr cc r1 c1 r2 c2)
+                          r1 c1 r2 c2 dr dc same scan-sum spec head wc pl acc vrem)
+              (let* ((lv (if (null form) v (cell-live-val ctx sidx (at cells i))))
+                     (cv (if scan-sum (eval-cell-at ctx osidx (fx+ rr dr) (fx+ cc dc)) lv))
+                     (mc (match cv ((t/XStr s) (if (or (fx< head 0) (fx= (head-byte s) head)) 0 (miss-cost s wc pl))) (_ 0))))
+                (if (fx> mc 0) (sumif-loop ctx sidx osidx cells (fx+ i 1) r1 c1 r2 c2 dr dc same scan-sum spec head wc pl acc (fx- vrem mc))
+                  (bind (hit nv) (crit-hit spec cv (fx- vrem 1))
+                    (cond
+                      ((fx< nv 0) (values (t/XErr "#NUM!") -1))
+                      ((not hit) (sumif-loop ctx sidx osidx cells (fx+ i 1) r1 c1 r2 c2 dr dc same scan-sum spec head wc pl acc nv))
+                      (t (let* ((sv (cond
+                                      ((or scan-sum same) lv)
+                                      ((or (fx> (fx+ rr dr) 1048576) (fx> (fx+ cc dc) 16384)) (t/XEmpty))
+                                      (t (eval-cell-at ctx osidx (fx+ rr dr) (fx+ cc dc)))))
+                                (na (match sv ((or (t/XNum x) (t/XDate x)) (f64+ acc x)) (_ acc))))
+                           (cond
+                             ((t/xerr-p sv) (values sv nv))
+                             ((not (t/xlsx-f64-finite? na)) (values (t/XErr "#NUM!") nv))
+                             (t (sumif-loop ctx sidx osidx cells (fx+ i 1) r1 c1 r2 c2 dr dc same scan-sum spec head wc pl na nv)))))))))))))))
 
   ;; Evaluate SUMIF(criteria_range, criteria [, sum_range]) sparsely with finiteness checking and visit budget.
   (def fn-sumif ((ctx EvalCtx) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
@@ -567,13 +635,13 @@
                (same (and (fx= sidx ssidx) (fx= r1 sr1) (fx= c1 sc1)))
                (dr (fx- sr1 r1))
                (dc (fx- sc1 c1)))
-          (bind (em nv) (if same (values nil vrem) (crit-matches-budget? spec (t/XEmpty) vrem))
+          (bind (em nv) (if same (values nil vrem) (crit-hit spec (t/XEmpty) vrem))
             (cond
               ((fx< nv 0) (values (t/XErr "#NUM!") -1))
               (em
                (let ((sr2 (fx+ r2 dr)) (sc2 (fx+ c2 dc)))
                  (bind (cells st) (range-start ctx ssidx nil sr1 sc1)
                    (sumif-loop ctx ssidx sidx cells st sr1 sc1 (if (fx> sr2 1048576) 1048576 sr2) (if (fx> sc2 16384) 16384 sc2)
-                               (fx- 0 dr) (fx- 0 dc) nil t spec 0.0 nv))))
+                               (fx- 0 dr) (fx- 0 dc) nil t spec -1 0 0 0.0 nv))))
               (t (bind (cells st) (range-start ctx sidx nil r1 c1)
-                   (sumif-loop ctx sidx ssidx cells st r1 c1 r2 c2 dr dc same nil spec 0.0 nv))))))))))
+                   (sumif-loop ctx sidx ssidx cells st r1 c1 r2 c2 dr dc same nil spec (critspec-head spec) (critspec-wildcard spec) (critspec-pl spec) 0.0 nv))))))))))

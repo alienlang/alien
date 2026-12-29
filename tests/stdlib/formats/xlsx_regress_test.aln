@@ -7,6 +7,7 @@
 (import doc.xlsx_write :as xw)
 (import doc.xlsx_formula :as xf)
 (import doc.xlsx_formula_parse :as xfp)
+(import doc.xlsx_formula_lookup :as lk)
 (import doc.xlsx_xml_stream :as xxs)
 (import compress.archive :as arc)
 (import result :as r)
@@ -847,7 +848,110 @@
                                                             (scan-ref-is? "B12" 3 3 -1 0 0) (scan-ref-is? "B12" 3 1 -1 0 0)
                                                             (scan-ref-is? "XFE1" 0 4 -1 0 0) (scan-ref-is? "B1048577" 0 8 -1 0 0)))))))
 
-;; Run all 22 runtime/semantic review regressions under timing scale factor tscale (1 native, 10 under QEMU).
+;; SUMIF, COUNTIF, MATCH, VLOOKUP and HLOOKUP reject a text cell that starts with another byte than the criterion without
+;; a full match. They must still see a match in either case, formulas, numbers and the ends of the range, and must not
+;; reject by the first byte when the criterion starts with a wildcard or an escape or has another operator.
+(def- test-head-skip () -> bool (!io !try)
+  (let* ((sh (xw/xlsx-make-sheet "S1"
+               (vec (xw/xlsx-str-cell 1 1 "kiwi") (xw/xlsx-num-cell 1 2 1.0) (xw/xlsx-str-cell 1 3 "Zed")
+                    (xw/xlsx-err-cell 1 4 "#N/A")
+                    (xw/xlsx-str-cell 2 1 "") (xw/xlsx-num-cell 2 2 2.0)
+                    (xw/xlsx-str-cell 3 1 "*z") (xw/xlsx-num-cell 3 2 4.0)
+                    (xw/xlsx-str-cell 4 1 "ZED") (xw/xlsx-num-cell 4 2 8.0)
+                    (xw/xlsx-str-cell 5 1 "kid") (xw/xlsx-num-cell 5 2 16.0)
+                    (xw/xlsx-formula-cell 6 1 "\"z\"&\"ed\"" (xt/XStr "kid")) (xw/xlsx-num-cell 6 2 32.0)
+                    (xw/xlsx-num-cell 7 1 5.0) (xw/xlsx-num-cell 7 2 64.0)
+                    (xw/xlsx-str-cell 8 1 "~a") (xw/xlsx-num-cell 8 2 128.0)
+                    (xw/xlsx-str-cell 9 1 "zed") (xw/xlsx-num-cell 9 2 256.0)
+                    (xw/xlsx-str-cell 10 1 "kit") (xw/xlsx-str-cell 10 2 "zed") (xw/xlsx-str-cell 10 3 "Zoo")) nil))
+         (wb (mk-wb (list sh)))
+         (is (lambda ((form str) (x f64)) -> bool (chk (cat "head-skip " form) (fval-ok? wb "S1" form (xt/XNum x))))))
+    (and
+      (is "=SUMIF(A1:A9,\"zed\",B1:B9)" 296.0) (is "=SUMIF(A1:A9,\"z?d\",B1:B9)" 296.0) (is "=SUMIF(A1:A9,\"Z*\",B1:B9)" 296.0)
+      (is "=SUMIF(A1:A8,\"zed\",B1:B8)" 40.0) (is "=SUMIF(A1:A9,\"<>zed\",B1:B9)" 215.0) (is "=SUMIF(A1:A9,\"*z*\",B1:B9)" 300.0)
+      (is "=SUMIF(A1:A9,\"?ed\",B1:B9)" 296.0) (is "=SUMIF(A1:A9,\"~*z\",B1:B9)" 4.0) (is "=SUMIF(A1:A9,\"~~a\",B1:B9)" 128.0) (is "=SUMIF(A1:A9,\">l\",B1:B9)" 424.0)
+      (is "=COUNTIF(A1:C10,\"z*\")" 6.0) (is "=COUNTIF(A1:B9,\"zed\")" 3.0) (is "=COUNTIF(A1:A20,\"\")" 11.0)
+      (is "=COUNTIF(A1:A9,\"<>5\")" 8.0) (is "=COUNTIF(D1:D3,\"<>x\")" 2.0)
+      (is "=COUNTIF(A1:A9,5)" 1.0) (is "=MATCH(\"zed\",A1:A9,0)" 4.0) (is "=MATCH(\"z?d\",A5:A9,0)" 2.0)
+      (is "=VLOOKUP(\"z*\",A5:B9,2,FALSE)" 32.0) (is "=MATCH(\"zoo\",A10:C10,0)" 3.0)
+      (chk "head-skip row end" (fval-ok? wb "S1" "=MATCH(\"zoo\",A10:B10,0)" (xt/XErr "#N/A")))
+      (chk "head-skip column end" (fval-ok? wb "S1" "=MATCH(\"zed\",A1:A3,0)" (xt/XErr "#N/A")))
+      (chk "head-skip hlookup" (fval-ok? wb "S1" "=HLOOKUP(\"z?d\",A10:C10,1,FALSE)" (xt/XStr "zed"))))))
+
+;; True iff lookup function name for needle over [r1..r2, c1..c2] of a sheet with cells returns exp and leaves left of
+;; budget visits.
+(def- needle-visits? ((cells (vec xt/XlsxCell)) (name str) (needle xt/XlsxCellVal) (r1 i64) (c1 i64) (r2 i64) (c2 i64) (budget i64)
+               (exp xt/XlsxCellVal) (left i64)) -> bool !io
+  (let* ((wb (xt/make-xlsxworkbook (vec (xt/make-xlsxsheet "S1" 1 r2 c2 cells nil)) nil (vec))) (sc (xt/xlsx-index-by-col cells))
+         ((smap (map str i64)) (map "s1" 0)) (one (xt/XNum 1.0)) (no (xt/XBool nil))
+         (ctx (lk/make-evalctx wb 0 smap (pvec-empty) (vec sc) (xt/xlsx-default-limits))))
+    (bind (v nv) (cond
+                   ((equal name "COUNTIF") (lk/fn-countif ctx 0 r1 c1 r2 c2 needle budget))
+                   ((equal name "SUMIF") (lk/fn-sumif ctx 0 r1 c1 r2 c2 needle 0 r1 c1 budget))
+                   ((equal name "MATCH") (lk/fn-match ctx needle 0 r1 c1 r2 c2 (xt/XNum 0.0) budget))
+                   ((equal name "MATCH-ASC") (lk/fn-match ctx needle 0 r1 c1 r2 c2 one budget))
+                   (t (lk/fn-lookup ctx needle 0 r1 c1 r2 c2 (equal name "HLOOKUP") one no budget)))
+      (chk (cat "visits " name " " (format-sexp needle) " budget " (str budget) " left " (str nv) " not " (str left))
+           (and (xt/xlsx-cell-val-equal? v exp) (fx= nv left))))))
+
+;; needle-visits? for a text needle or criterion.
+(def- visits? ((cells (vec xt/XlsxCell)) (name str) (crit str) (r1 i64) (c1 i64) (r2 i64) (c2 i64) (budget i64)
+               (exp xt/XlsxCellVal) (left i64)) -> bool !io
+  (needle-visits? cells name (xt/XStr crit) r1 c1 r2 c2 budget exp left))
+
+;; Cells holding vs[i ..] from A1 on, along row 1 when is-row and down column A otherwise.
+(def- line-cells ((vs (vec xt/XlsxCellVal)) (i i64) (is-row bool) (acc (list xt/XlsxCell))) -> (vec xt/XlsxCell)
+  (if (fx>= i (len vs)) (apply vec (reverse acc))
+    (line-cells vs (fx+ i 1) is-row (cons (xt/make-xlsxcell (if is-row 1 (fx+ i 1)) (if is-row (fx+ i 1) 1) (at vs i) nil 0) acc))))
+
+;; A cell with NaN or an infinity reads as #NUM!, so no criterion matches it, not even '<>' or the same value. A
+;; non-finite criterion value matches nothing either, whatever the type of the cell.
+(def- test-nonfinite-criteria () -> bool !io
+  (let* ((inf (f64/ 1.0 0.0)) (nan (f64/ 0.0 0.0)) (na (xt/XErr "#N/A")) (n0 (xt/XNum 0.0)) (n1 (xt/XNum 1.0)) (n2 (xt/XNum 2.0))
+         (vs (vec (xt/XNum inf) (xt/XNum nan) (xt/XDate (f64- 0.0 inf)) n1 (xt/XStr "a") (xt/XBool t) na (xt/XEmpty)))
+         (col (line-cells vs 0 nil nil))
+         (row (line-cells vs 0 t nil))
+         (none (lambda ((x xt/XlsxCellVal)) -> bool
+                 (and (needle-visits? col "COUNTIF" x 1 1 8 1 99 n0 91) (needle-visits? col "SUMIF" x 1 1 8 1 99 n0 91)
+                      (needle-visits? col "MATCH" x 1 1 8 1 99 na 91) (needle-visits? col "VLOOKUP" x 1 1 8 1 99 na 91)
+                      (needle-visits? row "HLOOKUP" x 1 1 1 8 99 na 91)))))
+    (and
+      (none (xt/XNum inf)) (none (xt/XNum (f64- 0.0 inf))) (none (xt/XNum nan)) (none (xt/XDate inf)) (none (xt/XDate nan))
+      (visits? col "COUNTIF" "<>1" 1 1 8 1 99 (xt/XNum 3.0) 91) (visits? col "COUNTIF" "<>a" 1 1 8 1 99 (xt/XNum 3.0) 91)
+      (visits? col "SUMIF" "<>a" 1 1 8 1 99 n1 91) (visits? col "SUMIF" "<>" 1 1 8 1 99 n1 91) (visits? col "COUNTIF" ">0" 1 1 8 1 99 n1 91)
+      (visits? col "COUNTIF" "<=1" 1 1 8 1 99 n1 91) (visits? col "SUMIF" "<9" 1 1 8 1 99 n1 91) (visits? col "COUNTIF" "<>z*" 1 1 5 1 99 n2 93)
+      (needle-visits? col "MATCH" n1 1 1 8 1 99 (xt/XNum 4.0) 95) (visits? col "MATCH" "a" 1 1 8 1 99 (xt/XNum 5.0) 94))))
+
+;; Each cell rejected by its first byte is charged what the full match charges: 1 visit for a plain criterion, 2 for a '?'
+;; pattern, and 2 plus a 16th of both lengths for a '*' pattern. A scan needs one visit more than its cells cost. Cells
+;; next to the range start with another byte than the criterion too, and cost nothing. The probe of an ordered MATCH that
+;; meets a value of another type is charged on top of the 10 visits of the linear scan that follows it.
+(def- test-head-skip-visits () -> bool !io
+  (let* ((zero (xt/XNum 0.0)) (na (xt/XErr "#N/A")) (num (xt/XErr "#NUM!")) (one1 (xt/XNum 1.0)) (long (th/rep "k" 40))
+         (one (vec (xw/xlsx-str-cell 1 1 "kiwi"))) (big (vec (xw/xlsx-str-cell 1 1 long)))
+         (grid (vec (xw/xlsx-str-cell 1 1 "kiwi") (xw/xlsx-str-cell 1 2 "kiwi") (xw/xlsx-str-cell 1 3 "kiwi")
+                    (xw/xlsx-str-cell 2 1 "kiwi") (xw/xlsx-str-cell 2 2 "kiwi") (xw/xlsx-str-cell 2 3 "kiwi")
+                    (xw/xlsx-str-cell 3 1 "kiwi") (xw/xlsx-str-cell 3 2 "kiwi") (xw/xlsx-str-cell 3 3 "kiwi")))
+         (scan (lambda ((name str) (miss xt/XlsxCellVal)) -> bool
+                 (and (visits? one name "zed" 1 1 1 1 3 miss 2) (visits? one name "z?" 1 1 1 1 3 miss 1)
+                      (visits? one name "z*" 1 1 1 1 3 miss 1) (visits? one name "z*" 1 1 1 1 2 num -1)
+                      (visits? one name "zed" 1 1 1 1 2 miss 1) (visits? one name "zed" 1 1 1 1 1 num -1)
+                      (visits? one name "z?" 1 1 1 1 2 num -1) (visits? big name "z*" 1 1 1 1 10 miss 6)
+                      (visits? big name "z*" 1 1 1 1 5 miss 1) (visits? big name "z*" 1 1 1 1 4 num -1)
+                      (visits? big name (cat "z" (th/rep "a" 28) "*") 1 1 1 1 10 miss 4)))))
+    (and
+      (scan "COUNTIF" zero) (scan "SUMIF" zero) (scan "MATCH" na) (scan "VLOOKUP" na) (scan "HLOOKUP" na)
+      (visits? grid "COUNTIF" "zed" 1 1 2 1 10 zero 8) (visits? grid "COUNTIF" "zed" 2 1 3 2 10 zero 6)
+      (visits? grid "SUMIF" "zed" 1 1 2 1 10 zero 8) (visits? grid "SUMIF" "zed" 2 1 3 2 10 zero 6)
+      (visits? grid "COUNTIF" "zed" 1 1 3 2 10 zero 4) (visits? grid "SUMIF" "zed" 1 1 3 2 10 zero 4)
+      (visits? grid "MATCH" "zed" 1 1 2 1 10 na 8) (visits? grid "MATCH" "zed" 1 1 3 1 10 na 7)
+      (visits? grid "MATCH" "zed" 1 1 1 2 10 na 8) (visits? grid "MATCH" "zed" 2 1 2 3 10 na 7)
+      (visits? grid "VLOOKUP" "zed" 1 1 2 2 10 na 8) (visits? grid "HLOOKUP" "zed" 1 1 2 2 10 na 8)
+      (needle-visits? (line-cells (vec one1 one1 one1 one1 one1 (xt/XStr "x") one1 one1 one1 one1) 0 nil nil) "MATCH-ASC" (xt/XNum 9.0)
+                      1 1 10 1 99 (xt/XNum 10.0) 88)
+      (visits? (vec (xw/xlsx-str-cell 1 1 "{a")) "COUNTIF" "[a" 1 1 1 1 3 zero 2))))
+
+;; Run all 25 runtime/semantic review regressions under timing scale factor tscale (1 native, 10 under QEMU).
 (def- run-all ((tscale i64)) -> str (!io !try)
   (let* ((r1 (test-c1)) (r2 (test-c2)) (r3 (test-h1)) (r4 (test-h2 tscale))
          (r5 (test-h3)) (r6 (test-h4)) (r7 (test-h5 tscale)) (r8 (test-m2))
@@ -855,8 +959,8 @@
          (r13 (test-xml-stream)) (r14 (test-sec-wc-depth tscale))
          (r15 (test-slice-iso-cross-sheet)) (r16 (test-power-round-extremes))
          (r17 (test-round-shortest-decimal)) (r18 (and (test-xml-stream-spec) (test-xml-stream-spec-pins)))
-         (r19 (test-sumif-deps-and-errors)) (r20 (test-xstring-limit)) (r21 (test-escape-lanes 0 0)) (r22 (test-scan-ref-guards)))
-    (if (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18 r19 r20 r21 r22)
+         (r19 (test-sumif-deps-and-errors)) (r20 (test-xstring-limit)) (r21 (test-escape-lanes 0 0)) (r22 (test-scan-ref-guards)) (r23 (test-head-skip)) (r24 (test-head-skip-visits)) (r25 (test-nonfinite-criteria)))
+    (if (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18 r19 r20 r21 r22 r23 r24 r25)
       "ALL_TESTS_PASSED"
       (error "REGRESSION_SUITE_FAILED"))))
 
