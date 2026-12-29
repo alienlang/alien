@@ -27,6 +27,7 @@
   (import media_decode_core :as mdc)
   (import media_exif_tiff :as mex)
   (import png_zlib :as pz)
+  (import png_geom :as pg)
   (import png_rows :as pr)
   (import jpeg :as jpg)
   (import jpeg_idct :as idct)
@@ -66,7 +67,7 @@
   (def tile-default-limits () -> TileLimits
     (make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 536870912 nil))
 
-  ;; Audited PNG streaming working-memory ledger in bytes (2 scanlines + 64 B/span + 256 KiB fixed inflate/step tables).
+  ;; PNG scratch: 2 scanlines + 64 B/span + 256 KiB reserve for inflate/step tables and the 1 KiB packed palette.
   (def tile-png-scratch-bytes ((iw i64) (store-bpp i64) (span-cnt i64)) -> i64
     (fx+ (fx+ (fx* 2 (fx+ (fx* iw store-bpp) 1)) (fx* span-cnt 64)) 262144))
 
@@ -585,12 +586,20 @@
                (t (let ((eu (u8-vec-make 0 0)))
                     (png-scan-chunks (make-pngscanc data n w h ct lim) 33 0 eu 0 eu nil 0 (fx- rw0 33))))))))))
 
-  ;; Validates every palette index in scanline buf[base..base+iw) is < plte-n.
-  (def- check-pal-row ((buf &u8-vec) (base i64) (i i64) (iw i64) (pn i64)) -> bool
-    (cond
-      ((fx>= i iw) t)
-      ((fx>= (u8-vec-ref buf (fx+ base i)) pn) nil)
-      (t (check-pal-row buf base (fx+ i 1) iw pn))))
+  ;; Packs palette entries once. RGB needs a zero high byte; RGBA defaults missing alpha to opaque.
+  (def- pack-pal ((p u8-vec) (a u8-vec) (ne i64) (i i64) (tab !u8-vec)) -> u8-vec
+    (if (fx>= i ne) (freeze-u8 tab)
+      (let* ((off (fx* i 3))
+             (rgb (fxor (u8-vec-u16-at p off) (fxshl (u8-vec-ref p (fx+ off 2)) 16)))
+             (alpha (cond ((fx< i (u8-vec-len a)) (u8-vec-ref a i)) ((fx= (u8-vec-len a) 0) 0) (t 255))))
+        (pack-pal p a ne (fx+ i 1) (u8-vec-set-u32 tab (fxshl i 2) (fxor rgb (fxshl alpha 24)))))))
+
+  ;; Amortize packing over output pixels, not the decoded prefix of a narrow crop. Mark unused RGB slots with -1.
+  (def- png-pal-tab ((hdr PngTileHdr) (w i64) (h i64)) -> u8-vec
+    (if (and (fx= (pngtilehdr-ct hdr) 3) (fx>= (fx* w h) (imax 256 (fx* 4 (pngtilehdr-plte-n hdr)))))
+      (pack-pal (pngtilehdr-plte hdr) (pngtilehdr-trns hdr) (pngtilehdr-plte-n hdr)
+                0 (u8-vec-make 1024 (if (pngtilehdr-has-trns hdr) 0 255)))
+      (pngtilehdr-plte hdr)))
 
   ;; Expands palette8 pixels [rx..rx+rw) from unfiltered row buf[base..] into affine dst[doff..).
   (def- expand-pal-roi ((buf &u8-vec) (base i64) (plte u8-vec) (trns u8-vec) (has-trns bool)
@@ -632,12 +641,17 @@
           ((fx= code 1) (res/Ok rw1))
           (t (png-drain-zlib-tail zst1 rw1))))))
 
-  ;; Copies ROI pixels [rx..rx+rw) of unfiltered row pp[cur-off..] into dst at doff.
+  ;; Copies the ROI after validating the entire palette row, including pixels outside the ROI.
   (def- png-copy-roi-row ((pp &u8-vec) (cur-off i64) (hdr PngTileHdr) (rx i64) (rw i64)
-                          (dst !u8-vec) (doff i64)) -> !u8-vec
+                          (dst !u8-vec) (doff i64) (ptab u8-vec)) -> !u8-vec
     (if (fx= (pngtilehdr-ct hdr) 3)
-      (expand-pal-roi pp cur-off (pngtilehdr-plte hdr) (pngtilehdr-trns hdr) (pngtilehdr-has-trns hdr)
-                      rx 0 rw dst doff)
+      (cond
+        ((fx< (u8-vec-len ptab) 1024) ; Raw PLTE is at most 768 bytes.
+         (expand-pal-roi pp cur-off ptab (pngtilehdr-trns hdr) (pngtilehdr-has-trns hdr) rx 0 rw dst doff))
+        ((pngtilehdr-has-trns hdr)
+         (u8-vec-png-unfilter-row 8 4 dst doff pp (fx+ cur-off rx) ptab 0 rw))
+        (t
+         (u8-vec-png-unfilter-row 7 3 dst doff pp (fx+ cur-off rx) ptab 0 rw)))
       (let ((sbpp (pngtilehdr-store-bpp hdr)))
         (u8-vec-copy dst doff pp (fx+ cur-off (fx* rx sbpp)) (fx* rw sbpp)))))
 
@@ -651,7 +665,7 @@
         (u8-vec-png-unfilter-row flt bpp pp cur-d pp cur-d pp (if has-prev prev-d 0) rb))))
 
   ;; Immutable geometry for unified PNG ROI and strip streaming (zero per-row allocation).
-  (struct PngStreamCfg (rx i64) (ry i64) (rw-px i64) (rh i64) (strip-h i64) (stop-y i64) (val-tail bool))
+  (struct PngStreamCfg (rx i64) (ry i64) (rw-px i64) (rh i64) (strip-h i64) (stop-y i64) (val-tail bool) (pal u8-vec))
 
   ;; Validates PNG working memory and opens a multi-slice zlib stream, whose steps charge every block before building it. A
   ;; decoded byte costs about 100 instructions per unit here, and building the tables of a block 60,000 to 120,000: 2,048 units.
@@ -704,7 +718,7 @@
                       ((pp1 !u8-vec) (unfilter-ring-inplace! pp cur-d prev-d ft (fx> y 0)
                                                              (pngtilehdr-store-bpp hdr) rb)))
                  (if (and (fx= (pngtilehdr-ct hdr) 3)
-                          (not (check-pal-row pp1 cur-d 0 (pngtilehdr-w hdr) (pngtilehdr-plte-n hdr))))
+                          (not (pg/palette-span-valid? pp1 cur-d (fx+ cur-d rb) (pngtilehdr-plte-n hdr))))
                    (err-r "tile: PNG palette index out of range")
                    (let* ((ry (pngstreamcfg-ry cfg)) (rh (pngstreamcfg-rh cfg)) (ny (fx+ y 1))
                           (in-roi (and (fx>= y ry) (fx< y (fx+ ry rh))))
@@ -713,7 +727,7 @@
                            (if in-roi
                              (let (((sb0 !u8-vec) (if (fx= (u8-vec-len sbuf) 0) (u8-vec-make (fx* (fx* rw-px cur-sh) obpp) 0) sbuf)))
                                (png-copy-roi-row pp1 cur-d hdr (pngstreamcfg-rx cfg) rw-px sb0
-                                                 (fx* (fx- y sy) (fx* rw-px obpp))))
+                                                 (fx* (fx- y sy) (fx* rw-px obpp)) (pngstreamcfg-pal cfg)))
                              sbuf)))
                      (if (and in-roi (fx= (fx- ny sy) cur-sh))
                        (let* ((snb (fx* (fx* rw-px cur-sh) obpp))
@@ -744,7 +758,7 @@
             (t (let ((sr (png-open-stream data hdr lim)))
                  (if (res/err-p sr) (re-err sr)
                    (let* ((zst (ok-get sr)) (vt (tilelimits-validate-tail lim))
-                          (cfg (make-pngstreamcfg rx ry rw-px rh 0 (if vt ih (fx+ ry rh)) vt))
+                          (cfg (make-pngstreamcfg rx ry rw-px rh 0 (if vt ih (fx+ ry rh)) vt (png-pal-tab hdr rw-px rh)))
                           (r (png-stream-loop zst (u8-vec-make 0 0) 0 hdr cfg 0 0 ry rh (pngtilehdr-rem-work hdr)
                                               (u8-vec-make (fx* 2 (fx+ 1 rb)) 0) (u8-vec-make 0 0) nil png-keep-roi)))
                      (if (res/err-p r) (re-err r)
@@ -762,7 +776,7 @@
             (err-r "tile: strip exceeds pixel or byte limit")
             (let ((sr (png-open-stream data hdr lim)))
               (if (res/err-p sr) (re-err sr)
-                (let ((cfg (make-pngstreamcfg 0 0 iw ih strip-h ih (tilelimits-validate-tail lim))))
+                (let ((cfg (make-pngstreamcfg 0 0 iw ih strip-h ih (tilelimits-validate-tail lim) (png-pal-tab hdr iw ih))))
                   (png-stream-loop (ok-get sr) (u8-vec-make 0 0) 0 hdr cfg 0 0 0 sh0 (pngtilehdr-rem-work hdr)
                                    (u8-vec-make (fx* 2 (fx+ 1 rb)) 0) (u8-vec-make 0 0) init fold)))))))))
 

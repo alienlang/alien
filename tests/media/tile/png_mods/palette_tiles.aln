@@ -1,0 +1,103 @@
+;;; Indexed PNG strips and crops: exact byte layout and validation of unselected pixels.
+(module tile.png_mods.palette_tiles
+  (export test-palette-tiles palette-png)
+  (import result :as res)
+  (import deflate :as defl)
+  (import media_frame :as mf)
+  (import media_tile :as mt)
+  (import tile.helper_mods.container_bytes :only (make-raw-png png-chunk))
+
+  ;; Distinct channel bytes, including 0 and 255; below the tRNS count alpha is explicit.
+  (def- component ((idx i64) (c i64)) -> i64
+    (fxand (fx+ (fx* idx 17) (fx* c 53)) 255))
+
+  ;; Emits PLTE triples or tRNS alpha into a chunk payload.
+  (def- make-table ((p i64) (end i64) (alpha bool) (sb !strbuf)) -> str
+    (if (fx>= p end) (strbuf-to-str sb)
+      (make-table (fx+ p 1) end alpha
+                  (strbuf-push-byte! sb (if alpha (component p 3) (component (fx/ p 3) (fxmod p 3)))))))
+
+  ;; Changes both across rows and across columns, including the last legal palette entry at x=0, y=0.
+  (def- index-at ((x i64) (y i64) (pn i64) (seed i64)) -> i64
+    (fxmod (fx+ (fx+ (fx* x 13) (fx* y 37)) (fx+ (fx- pn 1) seed)) pn))
+
+  ;; Raw scanlines can contain one invalid index or one invalid filter. Fault positions are raw byte offsets.
+  (def- pixels ((sb !strbuf) (w i64) (h i64) (pn i64) (seed i64) (p i64) (bad i64) (ft i64)) -> str
+    (if (fx>= p (fx* w h)) (strbuf-to-str sb)
+      (let* ((y (fx/ p w)) (col (fxmod p w)) (idx (index-at col y pn seed))
+             ((sb1 !strbuf) (if (fx= col 0) (strbuf-push-byte! sb (if (fx= y ft) 5 0)) sb)))
+        (pixels (strbuf-push-byte! sb1 (if (fx= p bad) pn idx)) w h pn seed (fx+ p 1) bad ft))))
+
+  ;; The actual PNG byte stream, independent of both the tile writer and the PNG decoder.
+  (def palette-png ((w i64) (h i64) (pn i64) (an i64) (seed i64) (bad i64) (ft i64)) -> str
+    (let* ((pal (png-chunk "PLTE" (make-table 0 (fx* pn 3) nil (strbuf-new (fx* pn 3)))))
+           (idat (png-chunk "IDAT" (defl/zlib-compress-level (pixels (strbuf-new (fx* (fx+ w 1) h)) w h pn seed 0 bad ft) 0)))
+           (chunks (if (fx< an 0) (list pal idat)
+                     (list pal (png-chunk "tRNS" (make-table 0 an t (strbuf-new (fx+ an 1)))) idat))))
+      (make-raw-png w h 8 3 0 chunks)))
+
+  ;; Checks each packed output byte against the coordinate-based oracle.
+  (def- check-pixels ((buf u8-vec) (rw i64) (rx i64) (ry i64) (pn i64) (an i64) (bpp i64) (i i64)) -> i64
+    (if (fx>= i (u8-vec-len buf)) 0
+      (let* ((px (fx/ i bpp)) (c (fxmod i bpp))
+             (idx (index-at (fx+ rx (fxmod px rw)) (fx+ ry (fx/ px rw)) pn 0))
+             (want (if (and (fx= c 3) (fx>= idx an)) 255 (component idx c))))
+        (if (fx= (u8-vec-ref buf i) want)
+          (check-pixels buf rw rx ry pn an bpp (fx+ i 1))
+          (error (cat "indexed tile byte mismatch at " (str i)))))))
+
+  ;; Verifies both frame geometry and its byte span, not just the color conversions.
+  (def- check-frame ((fr mf/Frame) (w i64) (h i64) (rx i64) (ry i64) (pn i64) (an i64)) -> i64
+    (let* ((ch (if (fx> an 0) 4 3)) (plane (mf/frame-plane fr 0)) (buf (mf/frame-buffer fr 0)))
+      (if (and (fx= (mf/frame-width fr) w) (fx= (mf/frame-height fr) h)
+               (eq (mf/frame-format fr) (if (fx= ch 4) 'rgba8 'rgb8))
+               (fx= (mf/plane-row-stride plane) (fx* w ch))
+               (fx= (u8-vec-len buf) (fx* (fx* w h) ch)))
+        (check-pixels buf w rx ry pn an ch 0)
+        (error "indexed tile geometry mismatch"))))
+
+  ;; Both divisible and clipped strips, plus a crop with nonzero source offsets.
+  (def- good ((w i64) (h i64) (pn i64) (an i64) (sh i64) (rx i64) (ry i64)) -> i64
+    (let* ((data (palette-png w h pn an 0 -1 -1)) (lim (mt/tile-default-limits))
+           (r (mt/media-decode-strips data sh lim 0
+                (lambda ((next i64) (sy i64) (fr mf/Frame)) -> i64
+                  (let ((rows (if (fx< (fx- h sy) sh) (fx- h sy) sh)))
+                    (if (not (fx= next sy)) (error "indexed strip y mismatch")
+                      (fx+ (check-frame fr w rows 0 sy pn an) (fx+ sy rows))))))))
+      (match r ((res/Ok n) (if (not (fx= n h)) (error "indexed strip missing rows") 0)) ((res/Err e) (error e)))
+      (match (mt/media-decode-region data rx ry (fx- w rx) (fx- h ry) lim)
+        ((res/Ok fr) (check-frame fr (fx- w rx) (fx- h ry) rx ry pn an))
+        ((res/Err e) (error e)))))
+
+  ;; Checks exact first refusal, even when the invalid index is outside the crop or after its last row.
+  (def- bad ((pn i64) (an i64) (col i64) (row i64) (ft i64) (tail bool) (want str)) -> i64
+    (let* ((w 33) (h 48)
+           (data (palette-png w h pn an 0 (fx+ (fx* row w) col) ft))
+           (lim (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 536870912 tail)))
+      (match (mt/media-decode-region data 1 2 32 40 lim)
+        ((res/Err e) (if (equal e want) 0 (error (cat "wrong indexed rejection: " e))))
+        ((res/Ok fr) (if (equal want "") (check-frame fr 32 40 1 2 pn an) (error "accepted invalid palette index"))))))
+
+  ;; Exercises tiny scalar copies, full and partial tRNS, RGB, wide palette validation and the scalar suffix.
+  (def test-palette-tiles () -> i64
+    (good 1 1 2 1 1 0 0)
+    (good 3 2 4 0 1 1 1)
+    (good 4 1 1 -1 1 0 0)
+    (good 4 4 4 2 4 0 0)
+    (good 33 48 17 -1 16 1 2)
+    (good 33 49 128 7 16 1 2)
+    (good 65 21 255 255 8 2 1)
+    (good 65 21 256 37 8 2 1)
+    ;; A full raw PLTE is 768 bytes, not a 1024-byte packed table. At 1023 pixels
+    ;; both callers must use it raw; at 1024 they can pack. The first index is 255.
+    (good 31 33 256 -1 8 0 0)
+    (good 31 33 256 37 8 0 0)
+    (good 32 32 256 -1 8 0 0)
+    (good 32 32 256 256 8 0 0)
+    (let ((err "tile: PNG palette index out of range"))
+      (bad 127 0 0 3 -1 nil err)
+      (bad 128 16 31 3 -1 nil err)
+      (bad 255 16 32 1 -1 nil err)
+      (bad 255 16 0 47 -1 t err)
+      (bad 255 16 0 47 -1 nil "")
+      (bad 255 16 0 3 3 t "tile: invalid PNG filter byte"))))
