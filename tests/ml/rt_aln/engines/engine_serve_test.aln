@@ -319,8 +319,10 @@
                        (list 1024 134217728 1000003))
                  (same "mixed prefill cap"
                        (list (e/serve-mixed-prefill-cap 512 10) (e/serve-mixed-prefill-cap 512 64)
-                             (e/serve-mixed-prefill-cap 200 64) (e/serve-mixed-prefill-cap 100 64))
-                       (list 512 256 128 100)))
+                             (e/serve-mixed-prefill-cap 200 64) (e/serve-mixed-prefill-cap 100 64)
+                             (e/serve-mixed-prefill-cap 512 63))
+                       (list 512 256 128 100 512))
+                 (same "block size" (e/AS_BLOCK_SIZE) 16))
                0))))
 (def- offsets ((rs (list e/ArenaRegion))) -> (list int)
   (if (null rs) nil (cons (e/arenaregion-offset (car rs)) (offsets (cdr rs)))))

@@ -112,6 +112,9 @@
       (same "eos out of range" (car (e/fsm-vocab-new (list "a") (list 1) (list 0))) -1)
       (same "too many eos"
             (car (e/fsm-vocab-new (list "a") (repeat-list 0 17) (list 0))) -1)
+      (same "16 eos ok"
+            (car (e/fsm-vocab-new (list "a") (repeat-list 0 16) (list 0))) 0)
+      (same "max eos" (e/fsm-max-eos) 16)
       (same "eos deduplicated"
             (e/fsmvocab-eos (must-v (e/fsm-vocab-new (list "a" "b") (list 1 1 0) (list 0 0))))
             (list 1 0))
