@@ -1,0 +1,69 @@
+;;; Linux x86-64 AMBS copy benchmark: four chunks per frame, with setup outside timing.
+;;; Link the same driver against each am_ambp_stream object. It measures reassembly, not AMBP operation validation.
+(extern-c alloc "malloc" ((n u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c clock "clock_gettime" ((id i32) (out c-ptr)) -> i32)
+(extern-c init "am_ambs_reader_init" ((r c-ptr) (dst c-ptr) (cap u32)) -> i32)
+(extern-c feed "am_ambs_reader_feed" ((r c-ptr) (chunk c-ptr) (n u32)) -> i32)
+
+;; Time in monotonic nanoseconds, using caller-owned timespec storage.
+(def- now ((ts i64)) -> i64 !ffi
+  (if (not (fx= (clock 1 ts) 0)) (error "clock_gettime failed"))
+  (fx+ (fx* (ffi-read-i64-fx ts 0) 1000000000) (ffi-read-i64-fx ts 8)))
+
+;; The first chunk opens with a valid AMBP header. The rest of the bytes are a deterministic payload.
+(def- pattern ((k i64) (i i64)) -> i64
+  (if (and (fx= k 0) (fx< i 20))
+    (cond ((fx= i 0) 65) ((fx= i 1) 77) ((fx= i 2) 66) ((fx= i 3) 80)
+          ((or (fx= i 4) (fx= i 8) (fx= i 12)) 1) (t 0))
+    (fxand (fx+ i k) 255)))
+
+;; Touch every source page before timing.
+(def- fill ((p i64) (k i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (progn (ffi-write-u8 p i (pattern k i)) (fill p k (fx+ i 1) n))))
+
+;; Each prepared chunk has the same frame id, and the last clears CONTINUES.
+(def- prepare ((base i64) (part i64) (k i64)) -> i64 !ffi
+  (if (fx= k 4) 0
+    (let ((p (fx+ base (fx* k (fx+ part 28)))))
+      (ffi-write-i32 p 0 1396854081) (ffi-write-u16 p 4 2) (ffi-write-u16 p 6 (if (fx= k 3) 0 2))
+      (ffi-write-i32 p 8 1) (ffi-write-i32 p 12 1) (ffi-write-u16 p 16 k) (ffi-write-u16 p 18 4)
+      (ffi-write-i32 p 20 0) (ffi-write-i32 p 24 part) (fill (fx+ p 28) k 0 part)
+      (prepare base part (fx+ k 1)))))
+
+;; Initialize once per frame and feed all four chunks through the production public ABI.
+(def- frames ((r i64) (dst i64) (wire i64) (part i64) (n i64)) -> i64 !ffi
+  (if (fx= n 0) 0
+    (progn
+      (if (not (and (fx= (init r dst (fx* part 4)) 0)
+                    (fx= (feed r wire (fx+ part 28)) 0)
+                    (fx= (feed r (fx+ wire (fx+ part 28)) (fx+ part 28)) 0)
+                    (fx= (feed r (fx+ wire (fx* 2 (fx+ part 28))) (fx+ part 28)) 0)
+                    (fx= (feed r (fx+ wire (fx* 3 (fx+ part 28))) (fx+ part 28)) 0)))
+        (error "AMBS benchmark frame rejected"))
+      (frames r dst wire part (fx- n 1)))))
+
+;; Verify the entire destination against the independently prepared payload after each timed batch.
+(def- check ((dst i64) (i i64) (size i64) (part i64)) -> bool !ffi
+  (or (fx= i size) (and (fx= (ffi-read-u8 dst i) (pattern (fx/ i part) (fxmod i part)))
+                       (check dst (fx+ i 1) size part))))
+
+;; Report five warmed batches, without subtracting call or initialization overhead.
+(def- trials ((r i64) (dst i64) (wire i64) (ts i64) (size i64) (n i64) (k i64)) -> i64 (!ffi !io)
+  (if (fx= k 5) 0
+    (let* ((start (now ts)) (_ (frames r dst wire (fx/ size 4) n)) (elapsed (fx- (now ts) start)))
+      (if (not (check dst 0 size (fx/ size 4))) (error "AMBS benchmark payload mismatch"))
+      (print (cat "AMBS_COPY bytes=" (str size) " chunks=4 frames=" (str n) " ns/frame=" (str (fx/ elapsed n))))
+      (trials r dst wire ts size n (fx+ k 1)))))
+
+;; Own and release every allocation outside the benchmark loop.
+(def- bench ((size i64) (n i64)) -> i64 (!ffi !io)
+  (let ((r (alloc 40)) (dst (alloc size)) (wire (alloc (fx+ size 112))) (ts (alloc 16)))
+    (if (or (fx= r 0) (fx= dst 0) (fx= wire 0) (fx= ts 0)) (error "benchmark allocation failed"))
+    (prepare wire (fx/ size 4) 0) (frames r dst wire (fx/ size 4) 100)
+    (trials r dst wire ts size n 0)
+    (release ts) (release wire) (release dst) (release r) 0))
+
+;; Both sizes exercise the same complete public reader path.
+(def main () -> i64 (!ffi !io)
+  (bench 4096 100000) (bench 4194304 100) 0)

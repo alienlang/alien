@@ -29,7 +29,7 @@
   "wave12_subsystems": {
     "live_host_120hz_physics": {"ios":"AMUIKitHost.m ProMotion 120 Hz CADisplayLink (weak AMUIKitDisplayLinkProxy, 0 retain cycles, 0% idle CPU)","android":"am_jni_bridge.c per-slot AmAnimEngine + AlienTouchHost.tickPhysics + nativeSheetAnchor","web_wasm32":"am_wasm_exports.c + am_web_anim.mjs (42,856 B gz <= 48 KiB, exact 12,704 B stack, live on gh-pages /playground/)"},
     "layout_engine_v2": {"modules":"ext/touch/core/am_layout_v2.{h,c} + lib/touch/layout_v2.aln","features":["O(log N) Fenwick variable-height LazyList + scroll-anchor","multi-line flex-wrap (NOWRAP/WRAP/WRAP_REVERSE + 6 align-content + 6 justify-content)","RTL/Bidi mirroring & logical insets"],"c11_vs_alien_parity_vectors":53,"varlist_items_verified":10000},
-    "ambs_v2_streaming_and_aot_line_map": {"modules":"ext/touch/core/am_ambp_stream.{h,c} + lib/touch/ambp_stream.aln","max_chunks":64,"aot_line_entry_bytes":16,"sticky_atomic_abort":true},
+    "ambs_v2_streaming_and_aot_line_map": {"modules":"ext/touch/core/am_ambp_stream.{h,als} + lib/touch/ambp_stream.aln","max_chunks":64,"aot_line_entry_bytes":16,"sticky_atomic_abort":true},
     "devtools_visual_inspector": {"modules":"lib/touch/devtools.aln + examples/touch/touch_dev_daemon.aln --inspect","tabs":["Widget & Box","120 Hz & Physics","State AUTO_MIGRATE","64-Turn AmDevTape Scrubber + .aln Export"],"external_cdn_deps":0,"release_bloat_bytes":0},
     "lean4_formal_verification": {"module":"lib/touch/verify_touch_theorems.lean","theorems_verified":425,"sorry_count":0,"init_only":true}
   },

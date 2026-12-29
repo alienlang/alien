@@ -4,10 +4,13 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_obj_audit :as oa)
-  (export source run flags triple records engine split gc-flag object-paths objects skip linker)
+  (export source stream-source run flags triple records stream-pins engine split gc-flag object-paths objects stream skip linker)
 
   ;; Production paths and object naming follow the shared audit's convention.
   (def source () -> str "ext/touch/core/am_reconcile_leaf_s.als")
+
+  ;; AMBS admission is a separate object from tree reconciliation.
+  (def stream-source () -> str "ext/touch/core/am_ambp_stream.als")
 
   ;; Demand exact statuses, including for negative tests. A crash is never a semantic kill.
   (def run ((argv (list str)) (want i64)) -> str !exec
@@ -33,14 +36,24 @@
 
   ;; What makes Clang print the layouts of all records for a target, without libc or an object: those of the runtime in
   ;; `core`, and those of the leaf in the emitted header `h`.
-  (def records ((cc (list str)) (tgt str) (core str) (h str)) -> (list str)
+  (def records ((cc (list str)) (tgt str) (core str) (h str) (stream-h str)) -> (list str)
     (append cc (list (cat "--target=" (triple tgt)) "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
-                     "-ferror-limit=0" "-DALIEN_TOUCH_RELEASE" "-ffreestanding" "-fsyntax-only" (cat "-I" core)
-                     "-include" h "-Xclang" "-fdump-record-layouts" (cat core "/am_runtime.c")
-                     (cat core "/am_ambp_stream.c"))))
+                     "-ferror-limit=0" "-DALIEN_TOUCH_RELEASE" "-DAM_LAYOUT_PINS" "-ffreestanding" "-fsyntax-only"
+                     (cat "-I" core) "-include" h "-include" stream-h "-Xclang" "-fdump-record-layouts"
+                     (cat core "/am_runtime.c") "-x" "c" (cat core "/am_ambp_stream.h"))))
+
+  ;; Compile the stream's static pins against its actual emitted layouts, including the exact number of leaf fields.
+  (def stream-pins ((cc (list str)) (tgt str) (h str)) -> (list str) !fs-ro
+    (let ((fields (- (len (s/split-str (read-file h) "_OFF_")) 1)))
+      (append cc (list (cat "--target=" (triple tgt)) "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
+                       "-ffreestanding" "-fsyntax-only" "-DAM_LAYOUT_PINS" (cat "-DAM_LAYOUT_FIELDS=" (str fields))
+                       "-Iext/touch/core" "-include" h "-x" "c" "ext/touch/core/am_ambp_stream.h"))))
 
   ;; Production C around the AMBS leaves. Section GC drops the codec entry points that need other leaves.
-  (def engine () -> (list str) (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"))
+  (def engine () -> (list str) (list "ext/touch/core/am_codec.c"))
+
+  ;; Native and cross fixtures link the exact stream object already produced by the audit.
+  (def stream ((dir str) (target str)) -> str (cat dir "/am_ambp_stream_" target ".o"))
 
   (def split () -> (list str) (list "-ffunction-sections" "-fdata-sections"))
 

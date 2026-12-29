@@ -87,7 +87,7 @@ All coordinates remain exact `q4` signed 32-bit integers (`1/16 pt`) bounded by 
 
 ## 2. `AMBS v2` Multi-Chunk Host Transport (`CONTINUES`)
 
-`ext/touch/core/am_ambp_stream.{h,c}` (Wave 12C) already defines and proves the freestanding `AMBS v2` 24-byte chunk envelope (`magic="AMBS"`, `version=2`, `flags`, `view_epoch`, `frame_seq`, `chunk_idx`, `chunk_count`, `payload_len`) and fail-closed `AmAmbpStreamReader`.
+`ext/touch/core/am_ambp_stream.{h,als}` (Wave 12C) already defines and proves the freestanding `AMBS v2` 24-byte chunk envelope (`magic="AMBS"`, `version=2`, `flags`, `view_epoch`, `frame_seq`, `chunk_idx`, `chunk_count`, `payload_len`) and fail-closed `AmAmbpStreamReader`.
 
 Wave 13B wires `AMBS v2` end-to-end into all three platform hosts without modifying the existing single-buffer `AMBP v1` hot path:
 
@@ -140,12 +140,12 @@ All host APIs enforce the existing AlienTouch single-UI-thread confinement contr
 
 ## 3. Safety Argument, Budgets & Wasm32 Witness Invariants
 
-- **Memory safety (freestanding C11):** Zero `malloc`, zero libc headers, zero VLAs. Inductive scratch invariant `fwd_used + back_used <= L->scratch_cap` (Section 1.3) enforced before every allocation (`AM_ERR_OOM`). Overflow-safe payload bounds (`payload_len > dst_cap - bytes_written`).
+- **Memory safety (freestanding core):** Zero `malloc` and zero libc imports. The layout scratch invariant `fwd_used + back_used <= L->scratch_cap` (Section 1.3) is enforced before every allocation (`AM_ERR_OOM`). AMBS checks the widened sum of used bytes and payload length against destination capacity before copying.
 - **Slab & binary budgets:**
   - `_Static_assert(sizeof(AmLayoutStyle) == 60)` and `_Static_assert(sizeof(AmTNode) == 144)`.
   - `AM_SLAB_WIDGET` stays unchanged (`629,056 B` AOT-only / `<= 1 MiB` dev).
   - **Wasm32 budgets:** Release `.wasm` code+data stays `<= 48 KiB` gzipped (64 KiB BSS contributes `0 B` to `.wasm` file size and `+1` linear memory page at runtime), and the build audit keeps the linked worst-case stack within its **`196,608 B`** limit.
-  - `ext/touch/web/build_wasm.aln` SHA-256 `bound-sources` updated for `am_layout.c`, `am_vm.c`, and added `am_layout_v2.c` / `am_ambp_stream.c`.
+  - `ext/touch/web/build_wasm.aln` links [`am_ambp_stream.als`](../../../ext/touch/core/am_ambp_stream.als) as a freestanding Wasm32 object. Its record layouts match the C header and it uses no Wasm shadow stack.
   - Zero dev/hot-reload/tape symbols under `-DALIEN_TOUCH_RELEASE` and zero VM symbols under `-DALIEN_TOUCH_AOT_ONLY`.
 - **Non-core host integration tests (per `docs/design-review.md`):**
   - **Wave 13B C11 + Alien differential parity suite (`tests/touch/c11/test_layout_v2_e2e.aln`):** verifies 17-arg vs 18-arg `make-style`, Pass-1 width finalization for wrapped `HSTACK` with growing/shrinking children (height measurement matches final width), and explicit-height vs auto-height `VSTACK` wrap.

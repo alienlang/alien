@@ -490,6 +490,7 @@
         (vec "am_runtime_leaf_s" "ext/touch/core/am_runtime_leaf_s.als" "-O2")
         (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.als" "-O2")
         (vec "am_codec_leaf_s" "ext/touch/core/am_codec_leaf_s.als" "-Os")
+        (vec "am_ambp_stream" "ext/touch/core/am_ambp_stream.als" "-Os")
         (vec "am_ios_leaf_s" "lib/touch/am_ios_leaf_s.aln" "-O2")
         (vec "am_native_service" "ext/touch/core/am_native_service.als" "-O2")))
 
@@ -712,7 +713,7 @@
 
 ;; Core C sources for linking app hosts and engine drivers.
 (def- babi-core-c () -> (list str)
-  (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
+  (list "ext/touch/core/am_codec.c"
         "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
@@ -841,11 +842,11 @@
            (+ f-neg f-cross f-hdr-neg f-chk)
            (let* ((f-anim (babi-test-anim-e2e cc tgt dir vg))
                   (all-leaves (babi-build-leaves dir tgt (babi-leaf-specs) nil))
-                  (core-leaves (babi-take all-leaves 9 nil))
+                  (core-leaves (babi-take all-leaves 10 nil))
                   (w5-c (cat dir "/w5.c"))
                   (w5-ambc (cat dir "/w5.ambc"))
                   (w1-ambc (cat dir "/w1.ambc"))
-                  (w-ok (and (fx= (len all-leaves) 11)
+                  (w-ok (and (fx= (len all-leaves) 12)
                              (babi-run-ok? (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                                                  "examples/touch/emit_aot.aln"
                                                  "bench/touch/workloads/w5_chat60.aln" w5-c "app")

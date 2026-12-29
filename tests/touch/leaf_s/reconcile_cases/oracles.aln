@@ -78,7 +78,8 @@
     (buf! f (f-out) (alloc (fx+ w 12))) (buf! f (f-ref-out) (alloc 8)) (buf! f (f-parse) (alloc 16))
     (buf! f (f-patch) (alloc 20)) (buf! f (f-rng) rng)
     (scrub (buf f (f-body-a)) 256 0) (scrub (buf f (f-body-b)) 256 0) (scrub (buf f (f-parse)) 16 0)
-    (let ((rc (check-stages (:status (check-reader f)) (:status (check-gate f)) (:status (ambs-walk f 0)) (113 (exact-gate f)))))
+    (let ((rc (check-stages (:status (check-reader f)) (:status (check-gate f)) (:status (ambs-walk f 0))
+                            (113 (exact-gate f)) (:status (check-headers f)) (122 (check-copy f 0)))))
       (release-fixture f 0) rc)))
 
 ;; Every target runs the same checks in the same order from one seed.

@@ -333,9 +333,9 @@
                   (and (not (and (includes op '(12 13 14)) (>= arg level)))
                        (or (not (= op 15)) (= rst 1))))
               "stack restore bypassed by early exit")
-        ;; After restoring (rst == 1), only pure non-trapping return-value ops or return may follow.
-        (need (or (not (= rst 1)) (= op 15) (includes op '(32 65 66 69 70 71 113 114 116 118)))
-              "control or side effect after stack restore")
+        ;; Alien-S restores before a terminal trap too; narrow C-ABI returns wrap/extend without trapping.
+        (need (or (not (= rst 1)) (includes op '(0 15 32 65 66 69 70 71 113 114 116 118 167 172 173)))
+              (cat "control or side effect after stack restore: function=" (str id) " opcode=" (str op)))
         ;; After return/unreachable/unconditional branch (rst == 2), only block-closing ops may follow.
         (need (or (not (= rst 2)) (includes op '(0 5 11)))
               "code after return/branch")
@@ -344,7 +344,7 @@
         (let ((next-rst
                 (cond
                   ((= op 36) 1)
-                  ((and (= rst 1) (= op 15)) 2)
+                  ((and (= rst 1) (includes op '(0 15))) 2)
                   ((and (= rst 0) (includes op '(0 12 14))) 2)
                   ((and (= rst 2) (= op 5)) 0)
                   ((and (= rst 2) (= op 11))
@@ -738,7 +738,7 @@
 ;; checks every address of the GC through a call, which slows a turn that rebuilds its State by 12% to 16%.
 (def- core-leaf ((alien str) (core str) (tmp str) (stem str)) -> str !exec
   (let ((obj (cat tmp "/" stem ".o")) (opt (if (equal stem "am_runtime_leaf_s") "-O1" "-Os"))
-        (ext (if (includes stem '("am_layout_leaf_s" "am_reload_leaf_s" "am_codec_leaf_s" "am_reconcile_leaf_s" "am_runtime_leaf_s")) ".als" ".aln")))
+        (ext (if (includes stem '("am_layout_leaf_s" "am_reload_leaf_s" "am_codec_leaf_s" "am_reconcile_leaf_s" "am_runtime_leaf_s" "am_ambp_stream")) ".als" ".aln")))
     (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" opt "--verify-ir" "--emit-struct-defs"
                    "--file" (cat core "/" stem ext) "--emit-header" (cat tmp "/" stem ".h") "--out-obj" obj))
     obj))
@@ -766,6 +766,7 @@
   (let ((repo (sh/dirname (sh/dirname (sh/dirname core)))))
     (list (core-leaf alien core tmp "am_layout_leaf_s") (core-leaf alien core tmp "am_reconcile_leaf_s")
           (core-leaf alien core tmp "am_codec_leaf_s") (core-leaf alien core tmp "am_runtime_leaf_s")
+          (core-leaf alien core tmp "am_ambp_stream")
           (core-leaf alien (cat repo "/lib/touch") tmp "am_core_leaf_s"))))
 
 ;; Dev-only AMDP and State-migration kernels must not enter the release or AOT-core links.
@@ -782,7 +783,7 @@
          (outline (if dev nil (list "-mllvm" "-inline-threshold=0")))
          (core-eng (if dev (list "am_runtime.c" "am_vm.c" "am_reload.c")
                      (list "am_runtime.c" "am_vm.c")))
-         (aux-eng (list "am_ambp_stream.c"))
+         (aux-eng nil)
          (core-src (prefix-names (cat core "/") core-eng))
          (aux-src (cons (cat web "/am_wasm_exports.c") (prefix-names (cat core "/") aux-eng)))
          (base-flags (append (list cc "--target=wasm32" "-std=c11" "-ffreestanding" "-fno-builtin"
@@ -806,7 +807,7 @@
                       (prefix-names (cat tmp "/")
                         (list "am_codec_leaf_s.o" "am_codec.c.o" "am_vm_leaf_s.o" "am_vm.c.o"
                               "am_reconcile_leaf_s.o" "am_runtime.c.o" "am_runtime_leaf_s.o" "am_core_leaf_s.o" "am_layout_leaf_s.o" "am_anim_abi.o"
-                              "am_wasm_memory_s.o" "am_wasm_exports.c.o" "am_ambp_stream.c.o" "am_wasm_exports_s.o")))))
+                              "am_wasm_memory_s.o" "am_wasm_exports.c.o" "am_ambp_stream.o" "am_wasm_exports_s.o")))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                             "--strip-debug" "--compress-relocations" "--merge-data-segments"
                             "--lto-O3" "-o" wasm)

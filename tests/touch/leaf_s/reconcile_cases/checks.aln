@@ -7,7 +7,7 @@
   (import valgrind_support :as vgs)
   (import str :as s)
   (import leaf_obj_audit :as oa)
-  (import reconcile_cases.support :only (source run flags records engine split gc-flag objects skip linker))
+  (import reconcile_cases.support :only (source stream-source run flags records stream-pins engine split gc-flag objects stream skip linker))
   (import reconcile_cases.abi :only (layouts drift fixture-abi))
   (export suite)
 
@@ -24,8 +24,9 @@
 
   ;; The layouts of all records for a target, once every field of the runtime agrees with that of the leaf.
   (def- target-abi ((clang (list str)) (dir str) (tgt str)) -> (map str (tuple i64 str)) (!exec !fs-ro)
-    (let* ((h (cat dir "/am_reconcile_leaf_s_" tgt ".h")) (abi (layouts (run (records clang tgt "ext/touch/core" h) 0)))
-           (bad (drift abi (read-file h) tgt)))
+    (let* ((h (cat dir "/am_reconcile_leaf_s_" tgt ".h")) (stream-h (cat dir "/am_ambp_stream_" tgt ".h"))
+           (abi (layouts (run (records clang tgt "ext/touch/core" h stream-h) 0)))
+           (bad (drift abi (cat (read-file h) (read-file stream-h)) tgt)))
       (if (null bad) abi (error (cat "reconcile records on " tgt ": " (s/join-nonempty bad ", "))))))
 
   ;; Append the fixture files in order.
@@ -56,7 +57,8 @@
          (let* ((cross (list (if wasm "--target=wasm32" "--target=aarch64-linux-gnu") (if wasm "-m32" "-m64")
                              "-ffreestanding" "-fno-builtin"))
                 (support (cat out "/support.o")) (bin (cat out "/test")) (replay (cat out "/replay"))
-                (objs (append (list (ambs-driver cc dir target) support (cat dir "/am_reconcile_leaf_s_" target ".o"))
+                (objs (append (list (ambs-driver cc dir target) support (cat dir "/am_reconcile_leaf_s_" target ".o")
+                                    (stream dir target))
                               (objects (append (flags cc opt dir target) cross) (engine) out)))
                 (cases (sh/file-p (cat dir "/corpus.als")))
                 (js "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));process.exit(Number("))
@@ -83,48 +85,39 @@
   (def- same-headers ((dir str) (specs (list (tuple str (list str) i64 i64))) (want str)) -> bool !fs-ro
     (or (null specs) (and (equal (header dir (at (car specs) 0)) want) (same-headers dir (cdr specs) want))))
 
-  ;; Validate symbols, reserved registers and zero shadow-stack usage on the exact objects executed below.
-  ;; Returns 1 when the AArch64 disassembly scan was skipped.
-  (def- audit ((dir str) (opt str)) -> i64 (!io !exec !fs-ro)
-    (let* ((lf (vec "am_rec_s_"
-                    (list "am_rec_s_run" "am_rec_s_moves" "am_rec_s_window" "am_rec_s_header" "am_rec_s_ambs_feed"
-                          "am_rec_s_ambs_gate")))
-           (job (vec (source) "am_reconcile_leaf_s" lf (list opt "--emit-struct-defs"))) (specs (oa/target-specs)))
-      (if (not (and (= (len specs) 8) (= (oa/run-targets "build/alien" job dir specs 0) 0)
-                    (same-headers dir (cdr specs) (header dir (at (car specs) 0)))))
-        (error (cat "reconcile ABI failure: " opt)))
+  ;; Audit symbols, reserved registers and zero shadow-stack usage on the exact objects executed below.
+  (def- audit-object ((dir str) (opt str) (src str) (stem str) (prefix str) (names (list str))) -> i64 (!io !exec !fs-ro)
+    (let* ((specs (oa/target-specs)) (job (vec src stem (vec prefix names) (list opt "--verify-ir" "--emit-struct-defs"))))
+      (if (not (and (= (len specs) 8) (= (oa/run-targets "build/alien" job dir specs 0) 0)))
+        (error (cat stem " object audit failure: " opt)))
       (run (list "build/alien-ir-verify" "--target" "wasm32-none" "--strict-unpriv" "--max-stack-bytes" "0"
-                 "--verify-wasm-fs" (cat dir "/am_reconcile_leaf_s_wasm32-none.o")) 0)
-      (print (cat "[PASS] reconcile " opt " 8/8 exact hidden symbols, 0 UND, --emit-header, Wasm shadow stack 0 B"))
-      (let ((regs (oa/check-a64-regs dir "am_reconcile_leaf_s")))
-        (if (< regs 0) (error (cat "reconcile objdump failure: " opt)) regs))))
+                 "--verify-wasm-fs" (cat dir "/" stem "_wasm32-none.o")) 0)
+      (print (cat "[PASS] " stem " " opt " 8/8 targets, " (str (len names)) " exact hidden symbols, 0 UND, Wasm shadow stack 0 B"))
+      (let ((regs (oa/check-a64-regs dir stem)))
+        (if (< regs 0) (error (cat stem " objdump failure: " opt)) regs))))
+
+  ;; Keep the legacy reconcile prototype comparison and audit each module's distinct symbol set.
+  (def- audit ((dir str) (opt str)) -> i64 (!io !exec !fs-ro)
+    (let* ((rec (audit-object dir opt (source) "am_reconcile_leaf_s" "am_rec_s_"
+                             (list "am_rec_s_run" "am_rec_s_moves" "am_rec_s_window" "am_rec_s_header")))
+           (ambs (audit-object dir opt (stream-source) "am_ambp_stream" "am_ambs_"
+                              (list "am_ambs_reader_init" "am_ambs_reader_feed" "am_ambs_reader_is_complete"
+                                    "am_ambs_gate_init" "am_ambs_gate_admit_direct" "am_ambs_gate_commit_direct"
+                                    "am_ambs_gate_abort_inflight" "am_ambs_gate_feed_chunk" "am_ambs_gate_commit_ambs")))
+           (specs (oa/target-specs)))
+      (if (not (same-headers dir (cdr specs) (header dir (at (car specs) 0))))
+        (error (cat "reconcile prototype drift: " opt)))
+      (+ rec ambs)))
 
   ;; Compare all records of the leaf with those of the runtime, for each target.
   (def- same-records ((clang (list str)) (opt str) (dir str) (specs (list (tuple str (list str) i64 i64)))) -> i64
         (!io !exec !fs-ro)
-    (if (null specs) (progn (print (cat "[PASS] reconcile " opt " records: every field of 5, in C and the leaf, 8/8 targets")) 0)
-      (progn (target-abi clang dir (at (car specs) 0)) (same-records clang opt dir (cdr specs)))))
-
-  ;; Demand the exact undefined symbol set of the bridge on each target triple.
-  (def- imports-exact ((cc (list str)) (opt str) (obj str) (nm str) (triples (list str))) -> i64 !exec
-    (if (null triples) 0
-      (progn
-        (run (append cc (list (cat "--target=" (car triples)) (if (equal (car triples) "wasm32") "-m32" "-m64")
-                              opt "-std=c11" "-ffreestanding" "-fno-builtin" "-Iext/touch/core" "-c"
-                              "ext/touch/core/am_ambp_stream.c" "-o" obj)) 0)
-        (let ((got (s/join-nonempty (s/split-lines (run (list nm "-u" "-j" obj) 0)) " ")))
-          (if (not (equal got (cat (if (equal (car triples) "wasm32") "__stack_pointer " "")
-                                 "am_ambp_parse_header am_rec_s_ambs_feed am_rec_s_ambs_gate")))
-            (error (cat "AMBS bridge imports on " (car triples) ": " got))))
-        (imports-exact cc opt obj nm (cdr triples)))))
-
-  ;; Freestanding builds of the AMBS bridge may import only its leaves and the AMBP parser, never libc.
-  (def- check-imports ((cc (list str)) (opt str) (dir str)) -> i64 (!io !exec !fs-ro)
-    (let ((nm (oa/find-tool "llvm-nm")) (obj (cat dir "/bridge.o")) (check (cat "reconcile " opt " AMBS bridge imports")))
-      (if (null nm) (skip check "llvm-nm")
-        (progn
-          (imports-exact cc opt obj nm (list "x86_64-linux-gnu" "aarch64-linux-gnu" "wasm32"))
-          (print (cat "[PASS] " check ": 2 leaves + am_ambp_parse_header, 0 libc (x86-64, AArch64, Wasm32)")) 0))))
+    (if (null specs)
+      (progn (print (cat "[PASS] reconcile " opt " records: every field of 5, including AM_LAYOUT_PINS for stream, 8/8 targets")) 0)
+      (let ((tgt (at (car specs) 0)))
+        (run (stream-pins clang tgt (cat dir "/am_ambp_stream_" tgt ".h")) 0)
+        (target-abi clang dir tgt)
+        (same-records clang opt dir (cdr specs)))))
 
   ;; A real shared link must retain every private kernel without a relocation or an exported symbol.
   (def- check-so ((cc (list str)) (opt str) (dir str) (obj str) (target str)) -> i64 (!io !exec !fs-ro)
@@ -134,13 +127,13 @@
         ((null re) (skip check "readelf"))
         (t
          (run (append (flags cc opt dir target)
-                (list "-fPIC" "-shared" "ext/touch/core/am_ambp_stream.c" obj "-o" so)) 0)
-         (let ((syms (run (list re "-sW" so) 0)))
+                (list "-fPIC" "-shared" (stream dir target) obj "-o" so)) 0)
+         (let ((syms (run (list re "-sW" so) 0))
+               (dyn (cat (run (list re "--dyn-syms" "-W" so) 0) (run (list re "-rW" so) 0))))
            (if (not (and (s/contains syms "am_rec_s_run") (s/contains syms "am_rec_s_moves")
-                         (s/contains syms "am_rec_s_ambs_feed") (s/contains syms "am_rec_s_ambs_gate")
-                         (not (s/contains (run (list re "--dyn-syms" "-W" so) 0) "am_rec_s_"))
-                         (not (s/contains (run (list re "-rW" so) 0) "am_rec_s_"))))
-             (error "missing, exported or relocated reconciliation leaf")))
+                         (s/contains syms "am_ambs_reader_feed") (s/contains syms "am_ambs_gate_feed_chunk")
+                         (not (s/contains dyn "am_rec_s_")) (not (s/contains dyn "am_ambs_"))))
+             (error "missing, exported or relocated reconciliation or AMBS leaf")))
          (print (cat "[PASS] " check)) 0))))
 
   ;; Build the oracle for the host once per level, link it with the leaf, run all cases and record some in corpus.als.
@@ -179,11 +172,11 @@
            (asan (sanitizer-flags san-cc dir target)) (san (or asan (ch/ubsan-trap-flags)))
            (vg (sh/which "valgrind")))
       (run (append cc (list (gc-flag target) fixture) (objects (flags cc opt dir target) (engine) dir)
-                   (list obj "-o" bin)) 0)
+                   (list obj (stream dir target) "-o" bin)) 0)
       (run (list bin) 0)
       (print (cat "[PASS] reconcile " opt " native " target ": 30000 AMBS steps, 0xb4 pointer round trip"))
       (run (append (flags san-cc opt dir target) san (split) (list (gc-flag target) fixture) (engine)
-                   (list obj "-o" inst)) 0)
+                   (list obj (stream dir target) "-o" inst)) 0)
       (run (list inst) 0)
       (print (cat "[PASS] reconcile " opt (if asan " ASan/UBSan" " trapping UBSan")))
       (+ (if asan 0 (skip (cat "reconcile " opt " ASan") "working ASan runtime"))
@@ -200,10 +193,10 @@
                    (+ (cases cc opt dir obj target) (check-so cc opt dir obj target)))))
       (+ host
          (if clang
-           (+ (same-records clang opt dir (oa/target-specs)) (check-imports clang opt dir)
+           (+ (same-records clang opt dir (oa/target-specs))
               (if (equal target "") 0 (native cc san-cc clang opt dir obj target))
               (cross-run clang opt dir nil) (cross-run clang opt dir t))
-           (+ (skip (cat "reconcile " opt " records") "clang") (skip (cat "reconcile " opt " AMBS bridge imports") "clang")
+           (+ (skip (cat "reconcile " opt " records") "clang")
               (skip (cat "reconcile " opt " native AMBS fixtures") "clang")
               (skip (cat "reconcile " opt " AArch64 cross run") "clang")
               (skip (cat "reconcile " opt " Wasm32 run") "clang"))))))

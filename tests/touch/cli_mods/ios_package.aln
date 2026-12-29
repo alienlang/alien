@@ -313,6 +313,7 @@
                                (vec "ext/touch/core/am_vm_leaf_s.als" "vm")
                                (vec "ext/touch/core/am_codec_leaf_s.als" "codec")
                                (vec "ext/touch/core/am_runtime_leaf_s.als" "runtime")
+                               (vec "ext/touch/core/am_ambp_stream.als" "stream")
                                (vec "lib/touch/am_ios_leaf_s.aln" "ios")) nil))
                (bin (cat dir "/ambc"))
                (linked (if (= (at drv 0) 0)
@@ -324,7 +325,7 @@
           (result "published iOS manifest links an AMBC consumer in Release, with no reload" r
                   (and (= (at r 0) 0)
                        (equal (at ran 1) "[PASS] iOS package Release consumer\n")
-                       (= (len leaves) 9)
+                       (= (len leaves) 10)
                        (or (s/contains syms " T am_vm_invoke") (s/contains syms " T _am_vm_invoke"))
                        (or (s/contains syms " T am_ios_host_load_bytecode") (s/contains syms " T _am_ios_host_load_bytecode"))
                        (not (s/contains syms "am_ios_host_hot_reload_diff"))
@@ -441,6 +442,7 @@
                           (s/contains guide "-unexported_symbol _am_nsv_*")
                           (sh/file-p (cat plain "/ios/Artifacts/alien_touch_runtime/am_native_service_ios_arm64.o"))
                           (sh/file-p (cat plain "/ios/Artifacts/alien_touch_runtime/am_uikit_node_index_ios_arm64.o"))
+                          (sh/file-p (cat plain "/ios/Artifacts/alien_touch_runtime/am_ambp_stream_ios_arm64.o"))
                             (s/contains guide "GCC_OPTIMIZATION_LEVEL=z")
                             (s/contains spkg ".define(\"ALIEN_TOUCH_RELEASE\")")
                             (s/contains guide "@import AlienTouchCore;")
@@ -462,7 +464,7 @@
                            (s/contains published ".headerSearchPath(\"core\")")
                            (s/contains published "dependencies: [\"AlienTouchCoreLeafS\", \"AlienTouchIosLeafS\"]")
                            (equal (manifest-sources published)
-                                  (list "core/am_ambp_stream.c" "core/am_codec.c"
+                                  (list "core/am_codec.c"
                                         "core/am_reload.c" "core/am_runtime.c" "core/am_vm.c"
                                         "ios/AMUIKitHost.m" "ios/am_ios_reconciler.c"))
                            (s/contains (read-file "ext/touch/ios/am_ios_reconciler.h") "__building_module(AlienTouchUIKit)"))

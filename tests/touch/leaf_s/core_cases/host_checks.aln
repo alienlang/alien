@@ -5,7 +5,7 @@
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import core_cases.object_audit :only (expected-leaf-names))
-  (import core_cases.host_links :only (host-target probe-san join-paths layout-obj rec-obj build-layout-leaf
+  (import core_cases.host_links :only (host-target probe-san join-paths layout-obj rec-obj stream-obj build-layout-leaf
     host-leaf-cmd check-shared-visibility check-aot-only-isolation check-aot-wasm-gestures check-standalone-xcf-hdr
     check-primitive-header need-run build-output))
   (export run-host-checks check-gcc-overread check-core-profile)
@@ -68,7 +68,7 @@
                  (rl (obj "am_core_reload_leaf_s"))
                  (vm (obj "am_vm_leaf_s")) (delta (obj "am_reload_leaf_s")) (codec (obj "am_codec_leaf_s"))
                  (runtime (obj "am_runtime_leaf_s"))
-                 (leaves (list (obj "am_core_leaf_s") (obj "am_core_aot_leaf_s") (layout-obj wd) (rec-obj wd) codec runtime)))
+                 (leaves (list (obj "am_core_leaf_s") (obj "am_core_aot_leaf_s") (layout-obj wd) (rec-obj wd) (stream-obj wd) codec runtime)))
             (c99-headers cc (list hdr aot-hdr rl-hdr))
             (need-run (host-leaf-cmd root "am_vm_leaf_s.als" vm))
             (need-run (append (host-leaf-cmd root "am_codec_leaf_s.als" codec) (list "--emit-header" (cat codec ".h"))))
