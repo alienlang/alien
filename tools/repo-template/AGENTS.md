@@ -5,6 +5,7 @@ This repository follows the canonical Alien engineering standards defined in
 before making changes:
 
 - [Alien AGENTS.md](https://github.com/alienlang/alien/blob/main/AGENTS.md)
+- [Zero-C Rule (mandatory)](https://github.com/alienlang/alien/blob/main/AGENTS.md#zero-c-rule)
 - [Performance playbook](https://github.com/alienlang/alien/blob/main/docs/agent-roles/perf.md)
 - [Compiler playbook](https://github.com/alienlang/alien/blob/main/docs/agent-roles/compiler.md)
 - [Reviewer playbook](https://github.com/alienlang/alien/blob/main/docs/agent-roles/reviewer.md)
@@ -15,10 +16,17 @@ before making changes:
 
 - Replace this section with the exact scope, ownership boundaries, and
   domain-specific verification commands for this repository.
-- Keep all source code, scripts, and tests in Pure Alien (`.aln` or Typed
-  Alien-S `.als`). Any unavoidable ecosystem-specific non-`.aln` exception
-  (for example `Formula/*.rb` in a Homebrew tap) must be explicitly declared
-  in `.alien-repo.sexp`.
+- Keep all source code, scripts, bridges, and tests in Pure Alien (`.aln` or
+  Typed Alien-S `.als`). Follow the mandatory
+  [Zero-C Rule](https://github.com/alienlang/alien/blob/main/AGENTS.md#zero-c-rule):
+  zero new C or C++ (including generated `.c` shims or new C-compiler
+  production or bridge compilation pipelines) outside language comparisons and
+  bootstraps without explicit maintainer approval; pre-existing C/C++ may only
+  be maintained, shrunk, or deleted, and linker or verification harnesses over
+  pre-existing C/C++ (introducing zero new C/C++) remain allowed per the root
+  rule. Any unavoidable non-C ecosystem-specific exception (for example
+  `Formula/*.rb` in a Homebrew tap) must be explicitly declared in
+  `.alien-repo.sexp`.
 
 ## Mandatory Upstreaming Policy
 

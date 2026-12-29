@@ -24,9 +24,18 @@ Read relevant briefs and [playbooks](docs/agents/README.md) first. Sync workflow
 - All 280 compiler modules (260 core + 20 opt-in ACR) must cold-boot via `tools/bootstrap/stage0_vm.c`. Stage-0: `def`, `let`/`let*`, `->>`, `cond`, unique `xa-` names, no non-tail direct self-recursion. After any `src/` edit, run `make assemble` or ordered concat; verify byte-identical Stage-2 == Stage-3.
 - Preserve semantics across transforms: `-O1 == -O2 == GC64K` values/errors, immutable defaults, static `--caps` isolation. Readers, scanners and printers must match `parse-lisp` on quoted symbols, bare dot, `f64` and `->>`. Require `0 sorry` (no skipped Lean steps) and `0 sorryAx`. Never shadow production logic. Prefer fast pure tests.
 
+## Zero-C Rule
+
+From now on, write **zero new C or C++** (`.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp`, generated `.c` shims, or C-API glue such as `Python.h` or `node_api.h`) and add **zero new C-compiler (`cc`/`clang`/`gcc`) production or bridge compilation pipelines** across `alienlang/alien` and every linked Alien repository, except for:
+
+- **Language comparisons:** external benchmark baselines comparing Alien against C or C++.
+- **Bootstraps:** the cold Stage-0 bootstrap (`tools/bootstrap/stage0_vm.c`).
+
+Any other new C or C++ code, generated C shims, or new C-compiler production or bridge compilation pipelines require **explicit maintainer approval** (recorded in the commit message or pull request description) before writing or introducing them. Pre-existing C/C++ files and their existing build or code-generation targets (including legacy runtime, driver, GPU runtime, or mobile host shells) may be maintained, bug-fixed, shrunk, or deleted with zero net growth while migrating them out. Compiler, build, and verification tooling (existing or new) that emits C declaration headers (`--emit-header`, declarations only) or invokes `cc`/`clang` strictly as a linker (`--link-exe`, Darwin linking in `Makefile`) or as a C-ABI, sanitizer, or TV verification harness over pre-existing C/C++ (introducing zero new C/C++) is allowed without maintainer approval. Write all new runtime, tool, test, driver, and foreign-language bridge code in Pure Alien (`.aln`) or freestanding [Typed Alien-S](docs/alien-s.md) (`.als`, using `--allow-extern-c` / `--allow-static-mut` when interoperating with external C-ABI host symbols).
+
 ## Write Alien First
 
-Use pure `.aln` for convertible code (incl. GPU, [scripts](lib/SCRIPTING.md), tests). Try zero-GC Typed Alien-S before C. Only exceptions: external benchmark baselines, Lean 4 proofs, minimal C-ABI `--lib` caller tests, thin bootstrap/build/SDK/OS/hardware/browser boundaries ([migration rules](docs/agent-roles/burndown.md)).
+Follow the [Zero-C Rule](#zero-c-rule) everywhere. Use pure `.aln` for convertible code (incl. GPU, [scripts](lib/SCRIPTING.md), tests) and zero-GC Typed Alien-S (`.als`) for low-level, freestanding, and foreign-ABI boundaries. Only non-`.aln`/`.als` exceptions for new code without explicit maintainer approval: external language-comparison baselines, the cold bootstrap, Lean 4 proofs, and non-C ecosystem glue (`Makefile`, shell installers, native non-C mobile/browser host shells; see [migration rules](docs/agent-roles/burndown.md)).
 
 Zero net growth in convertible non-`.aln` LOC/bytes. Ratchet both and `compile.*` down via `make check-perf-guard RATCHET=1`. Pure `.aln` test growth is informational.
 
