@@ -8,12 +8,13 @@
 (import audio_rt.f32_exact :as fe)
 (import audio_rt_test_helpers :only (first-fail))
 
-;; A kernel with node n's f32 state, delay line, i16 state, and i64 state, and a shared parameter region.
+;; A kernel with node n's f32 state, delay line, i16, i32, and i64 state, and a shared parameter region.
 (def- kern ((steps (list ir/Step))) -> ir/Kernel
   (ir/make-kernel "t" 256 1 1 (list 48000) 6 16 4 t 1000000
                   (list (ir/make-region "st" (ir/EF32) 8 16 (ir/KState) "n")
                         (ir/make-region "line" (ir/EF32) 8 16 (ir/KState) "n")
                         (ir/make-region "s16" (ir/EI16) 4 16 (ir/KState) "n")
+                        (ir/make-region "i32s" (ir/EI32) 2 16 (ir/KState) "n")
                         (ir/make-region "i64s" (ir/EI64) 2 16 (ir/KState) "n")
                         (ir/make-region "gain" (ir/EF32) 2 4 (ir/KParam) ""))
                   steps))
@@ -285,6 +286,74 @@
          (= (ival (ir/XCvt (ir/BitsFI) (ir/TF64) (ir/TI64) (ir/XFUn (ir/FCanon) (ir/TF64) (ir/XFBin (ir/FDiv) (ir/TF64) (ir/XF64 0.0) (ir/XF64 0.0)))) (ir/TI64))
             9221120237041090560))))
 
+;; 1 when the comparison of a and b in integer type ty holds, else 0.
+(def- icmp ((op ir/ICmp) (ty ir/Ty) (a int) (b int)) -> int
+  (ival (ir/XSelect (ir/TI32) (ir/XICmp op ty (ir/XInt ty a) (ir/XInt ty b)) (i32 1) (i32 0)) (ir/TI32)))
+
+;; The value of f32 expression e with a zero input.
+(def- fval ((e ir/Expr)) -> f64 (out0 (run (slab0) (list (ir/SOut 0 e)) 0.0)))
+
+;; Group 10: remainder by zero, inclusive comparisons, the sign of zero, wide shifts, 32-bit wrapping of modular operands
+;; and index values, and conversions and roots that must keep all 64 bits.
+(def- t-edges () -> bool
+  (let* ((i64t (ir/TI64)) (f64t (ir/TF64)) (v4 (ir/TF32x4))
+         (nan (ir/XFBin (ir/FDiv) (f32) (c32 0.0) (c32 0.0)))
+         (p (ir/SLet "p" (ir/TI32) (i32 2147483647)))
+         (p1 (ir/IAdd (ir/IVar "p") (ir/IConst 1)))
+         (r (run (slab0) (list p (ir/SStore (f32) "st" (ir/IClamp 0 7 p1) (c32 9.0))
+                               (ir/SStore (ir/TI32) "i32s" (ir/IConst 1) (ir/XIdx p1))
+                               (ir/SStore (ir/TI32) "s16" (ir/IConst 2) (i32 32767)) (ir/SOut 0 (ir/XIn 0)))
+                 0.0)))
+    (and (= (ival (ir/XIBin (ir/IRemS) (ir/TI32) (i32 7) (i32 0)) (ir/TI32)) 0)
+         (= (icmp (ir/ILeS) (ir/TI32) 3 3) 1) (= (icmp (ir/ILeS) (ir/TI32) 4 3) 0) (= (icmp (ir/ILeS) (ir/TI32) -1 1) 1)
+         (= (icmp (ir/ILtS) (ir/TI32) 3 3) 0) (= (icmp (ir/ILtU) (ir/TI32) 3 3) 0) (= (icmp (ir/ILtU) (ir/TI32) 1 -1) 1)
+         (= (icmp (ir/ILeU) (ir/TI32) 1 1) 1) (= (icmp (ir/ILeU) (ir/TI32) -1 1) 0) (= (icmp (ir/ILeU) i64t 1 -1) 1)
+         (same (fval (ir/XFUn (ir/FNeg) (f32) (c32 0.0))) -0.0)
+         (same (fval (ir/XFUn (ir/FAbs) (f32) (c32 -0.0))) 0.0)
+         (same (fval (ir/XSelect (f32) (ir/XFCmp (ir/FLe) (f32) nan (c32 0.0)) (c32 1.0) (c32 2.0))) 2.0)
+         (= (ival (ir/XIBin (ir/IShl) i64t (ir/XInt i64t 1) (ir/XInt i64t 40)) i64t) 1099511627776)
+         (= (i16-lane (ir/XSplat (ir/TI16x8) (i32 40000))) -25536)
+         (same (fval (ir/XCvt (ir/CvtU) i64t (f32) (ir/XInt i64t -1))) 18446744073709551616.0)
+         (same (fval (ir/XExtract v4 2 (ir/XFma v4 (ir/XSplat v4 (c32 2.0)) (ir/XSplat v4 (c32 3.0)) (ir/XSplat v4 (c32 1.0))))) 7.0)
+         ;; The square root of 2 as a double, not the double nearest to its f32 rounding.
+         (= (ival (ir/XCvt (ir/BitsFI) f64t i64t (ir/XFUn (ir/FCanon) f64t (ir/XFUn (ir/FSqrt) f64t (ir/XF64 2.0)))) i64t)
+            4609047870845172685)
+         (same (flt-at r "st" 0) 9.0) (same (flt-at r "st" 7) 0.0)
+         (= (int-at r "i32s" 1) -2147483648) (= (int-at r "s16" 2) 32767))))
+
+;; Group 11: storage, samples, and cursors that do not fit are refused before the run while NaN samples are kept, and the
+;; delay order rule trusts writes made on both arms and looks inside an else arm.
+(def- t-refusals () -> bool
+  (let* ((k (kern nil)) (x (ir/XIn 0))
+         (pass (fstep (list (ir/SOut 0 x))))
+         (holds (lambda ((rn str) (v (vec ev/Val))) -> bool
+                  (not (refused (ev/eval-step k pass (ev/slab-put (slab0) rn v) (prims 0.0 0))))))
+         (blk (lambda ((b (list ev/Val))) -> bool
+                (not (refused (ev/eval-step k (ir/make-step "n" (ir/SKBlock 2) 1 0 nil) (slab0) (ev/make-prims nil (list b) (map)))))))
+         (w (ir/SDelayWrite "line" x))
+         (rd (ir/SOut 0 (ir/XDelayRead "line" (i32 1))))
+         (c (ir/XFCmp (ir/FLt) (f32) x (c32 0.0)))
+         (runs (lambda ((b (list ir/Stmt)) (cur i64)) -> bool (not (refused (ev/eval-step k (fstep b) (slab0) (prims 0.0 cur)))))))
+    (and (funcall holds "s16" (vec-make 4 (ev/VI 32767))) (funcall holds "s16" (vec-make 4 (ev/VI -32768)))
+         (not (funcall holds "s16" (vec-make 4 (ev/VI -32769)))) (not (funcall holds "s16" (vec-make 4 (ev/VI 32768))))
+         (funcall holds "i64s" (vec-make 2 (ev/VI 9223372036854775807)))
+         (funcall holds "i64s" (vec-make 2 (ev/VI -9223372036854775808)))
+         (not (funcall holds "i64s" (vec-make 2 (ev/VI 9223372036854775808))))
+         (funcall holds "i32s" (vec-make 2 (ev/VI -2147483648))) (funcall holds "i32s" (vec-make 2 (ev/VI 2147483647)))
+         (not (funcall holds "i32s" (vec-make 2 (ev/VI -2147483649))))
+         (funcall holds "st" (vec-make 8 (ev/VF (f64/ 0.0 0.0))))
+         (not (funcall holds "st" (vec-make 8 (ev/VF 0.1))))
+         (refused (ev/eval-step k pass (map) (prims 0.0 0)))
+         (funcall blk (list (ev/VF 1.0) (ev/VF 0.5)))
+         (not (funcall blk (list (ev/VF 1.0) (ev/VF 0.5) (ev/VF 0.25))))
+         (not (funcall blk (list (ev/VF 1.0) (ev/VF 0.1))))
+         (funcall runs (list w (ir/SOut 0 x)) 7)
+         (not (funcall runs (list w (ir/SOut 0 x)) -1))
+         (funcall runs (list (ir/SIf c (list w) (list w)) rd) 0)
+         (funcall runs (list (ir/SIf c nil (list w rd)) (ir/SOut 0 x)) 0)
+         (not (funcall runs (list (ir/SIf c nil (list (ir/SIf c (list w) nil) rd)) (ir/SOut 0 x)) 0)))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-gain) (t-int) (t-misc) (t-vec) (t-control) (t-delay) (t-more) (t-block) (t-rules)) 1))
+  (first-fail (list (t-gain) (t-int) (t-misc) (t-vec) (t-control) (t-delay) (t-more) (t-block) (t-rules) (t-edges)
+                    (t-refusals)) 1))

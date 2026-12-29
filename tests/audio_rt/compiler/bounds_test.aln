@@ -80,7 +80,7 @@
        (fx= (bd/access-align 16 4 (ir/IMulc 0 (ir/IConst 0))) 16)))
 
 ;; A kernel with an 8-word state array, a 12-word ring-like state array, a 2-word parameter region, an
-;; 8-entry table, an i16 table, and a region just past the 2^27-byte extent.
+;; 8-entry table, an i16 table, a region just past the 2^27-byte extent, and arrays of 2^30 and 2^31 words.
 (def- kern ((steps (list ir/Step))) -> ir/Kernel
   (ir/make-kernel "t" 256 1 1 (list 48000) 6 16 4 t 1000000
                   (list (ir/make-region "st" (ir/EF32) 8 16 (ir/KState) "n")
@@ -88,7 +88,9 @@
                         (ir/make-region "gain" (ir/EF32) 2 4 (ir/KParam) "")
                         (ir/make-region "tab" (ir/EF32) 8 16 (ir/KTable) "")
                         (ir/make-region "q15" (ir/EI16) 8 16 (ir/KTable) "")
-                        (ir/make-region "huge" (ir/EF32) 33554433 16 (ir/KTable) ""))
+                        (ir/make-region "huge" (ir/EF32) 33554433 16 (ir/KTable) "")
+                        (ir/make-region "p30" (ir/EF32) 1073741824 16 (ir/KState) "n")
+                        (ir/make-region "p31" (ir/EF32) 2147483648 16 (ir/KState) "n"))
                   steps))
 
 ;; The number of bounds violations of one step of kind k with body b.
@@ -199,6 +201,61 @@
            ((res/Ok xs) (fx= (len xs) 4000))
            ((res/Err _) nil)))))
 
+;; Group 10: operands of modular nodes are checked on both sides, a counter is limited to 2^31 - 1 trips, a masked
+;; vector index keeps its whole offset and holds one mask, and only i32 scalars reach i16 regions.
+(def- t-operands () -> bool
+  (let* ((fr (ir/SKFrame)) (p (ir/IVar "p"))
+         (dp (ir/SLet "p" (ir/TI32) (ir/XIdx (ir/IConst 3))))
+         (h (lambda ((n i64)) -> bool
+              (res/err-p (bd/iexpr-range (list (bd/make-varinfo "h" n nil)) (ir/IVar "h"))))))
+    (and (range-err (ir/IMask 3 (ir/IAdd (ir/IVar "i") (ir/IVar "nope"))))
+         (range-err (ir/IMask 3 (ir/IMulc 2147483648 p)))
+         (range-is (ir/IMask 3 (ir/IMulc 2147483647 p)) 0 7)
+         (range-is (ir/IAdd (ir/IConst 2147483645) (ir/IVar "j")) 2147483645 2147483647)
+         (fx= (nv fr (list (ir/SFor "i" 2147483647 nil))) 0)
+         ;; Only vector accesses need the wrap-safe form.
+         (fx= (nv fr (list dp (ir/SStore (ir/TF32) "st" (ir/IAdd (ir/IMask 1 p) (ir/IConst 4)) (ir/XF32 0)))) 0)
+         (not (funcall h 2147483647))
+         (funcall h 2147483648)
+         (fx= (nv fr (list dp (vst "ring12" (ir/IAdd (ir/IAdd (ir/IMulc 4 (ir/IMask 1 p)) (ir/IConst 1)) (ir/IConst 0))))) 1)
+         (fx= (nv fr (list dp (vst "st" (ir/IMulc 4 (ir/IMask 1 (ir/IMask 3 p)))))) 1)
+         (fx= (nv fr (list (ir/SLet "v" (ir/TF32) (ld (ir/TF32) "q15" (ir/IConst 0))))) 1)
+         (fx= (nv fr (list (ir/SLet "v" (ir/TI64) (ld (ir/TI64) "q15" (ir/IConst 0))))) 1))))
+
+;; The access sites of one frame step with body b, or nil when collection failed.
+(def- sites ((b (list ir/Stmt))) -> (list bd/AccessSite)
+  (match (bd/kernel-access-sites (kern (list (ir/make-step "n" (ir/SKFrame) 1 1 b))))
+    ((res/Ok xs) xs)
+    ((res/Err _) nil)))
+
+;; True when site s lies in the loops ls and touches w elements at idx in a region of count elements of eb bytes.
+(def- site-is ((s bd/AccessSite) (ls (list (pair str i64))) (idx ir/IExpr) (w i64) (count i64) (eb i64)) -> bool
+  (and (equal (bd/accesssite-loops s) ls) (equal (bd/accesssite-idx s) idx) (fx= (bd/accesssite-w s) w)
+       (fx= (bd/accesssite-count s) count) (fx= (bd/accesssite-elem-bytes s) eb)))
+
+;; Group 11: certificate access sites list every store, nested load, and delay access in order, with only loop counters
+;; as enclosing loops, and collection fails on a bad delay capacity or a block read outside a block step.
+(def- t-sites () -> bool
+  (let* ((i (ir/IVar "i")) (c1 (ir/IConst 1)) (one (ir/XInt (ir/TI32) 1))
+         (nest (sites (list (ir/SLet "p" (ir/TI32) one)
+                            (ir/SFor "i" 2 (list (ir/SFor "j" 3 (list (ir/SStore (ir/TF32) "st" i (ld (ir/TF32) "gain" c1)))))))))
+         (dl (sites (list (ir/SDelayWrite "st" (ir/XDelayRead "tab" one)))))
+         (ls (list (cons "i" 2) (cons "j" 3)))
+         (cur (ir/IMask 3 (ir/IVar "_cur"))))
+    (and (fx= (len nest) 2)
+         (site-is (car nest) ls i 1 8 4)
+         (site-is (nth 1 nest) ls c1 1 2 4)
+         (fx= (len dl) 2)
+         (site-is (car dl) nil cur 1 8 4)
+         (site-is (nth 1 dl) nil cur 1 8 4)
+         (fx= (len (sites (list (ir/SOut 0 (ir/XDelayRead "st" one))))) 1)
+         (fx= (len (sites (list (ir/SOut 0 (ir/XDelayRead "p30" one))))) 1)
+         (null (sites (list (ir/SOut 0 (ir/XDelayRead "p31" one)))))
+         (null (sites (list (ir/SOut 0 (ir/XDelayRead "ring12" one)))))
+         (null (sites (list (ir/SOut 0 (ld (ir/TF32) "nope" c1)))))
+         (null (sites (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IConst 0)))))))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-exact) (t-modular) (t-align) (t-access) (t-data) (t-elem) (t-block-loops) (t-straddle) (t-deep-o1-stack)) 1))
+  (first-fail (list (t-exact) (t-modular) (t-align) (t-access) (t-data) (t-elem) (t-block-loops) (t-straddle) (t-deep-o1-stack)
+                    (t-operands) (t-sites)) 1))

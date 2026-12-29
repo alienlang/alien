@@ -13,11 +13,11 @@
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.cert :as cert)
 (import audio_rt.cert_emit :as ce)
-(import audio_rt_test_helpers :only (first-fail has rep-f))
+(import audio_rt_test_helpers :only (first-fail has any-has rep-f))
 (import audio_rt_lower_helpers :only (must-lower))
 (import compiler.check_helpers :only (bool-cases fields= has-all has-none must-ok))
 (import dsp.sample_helpers :only (near all-finite sample-list finite-p impulse lists-near samples-near))
-(import audio_rt_ref_helpers :only (start setp mono first-sample channel f64v section-events))
+(import audio_rt_ref_helpers :only (start setp mono first-sample channel f64v section-events poke))
 
 ;; A graph parameter, in declaration order.
 (def- par ((id i64) (nm str) (lo f64) (hi f64) (d f64) (sl f64)) -> gr/GParam (gr/make-gparam id nm lo hi d sl))
@@ -349,6 +349,199 @@
          (cert-check c-br (list "have hs0 : staticBound br_k_step_0_prog =" ":= by decide +kernel") nil)
          (res/err-p (ce/cert-for-program bad-p)))))
 
+;; True when validation rejects a graph for the named reason.
+(def- says ((g gr/Graph) (txt str)) -> bool (any-has (gr/graph-violations g) txt))
+;; n parameters named p0, p1, ... in [0, 1], each defaulting to 0.5.
+(def- pars ((n i64) (acc (list gr/GParam))) -> (list gr/GParam)
+  (if (fx<= n 0) acc (pars (fx- n 1) (cons (par (fx- n 1) (cat "p" (str (fx- n 1))) 0.0 1.0 0.5 0.0) acc))))
+;; A mono passthrough graph with no nodes and the given name, frame limit, event budget, and banks.
+(def- header-graph ((nm str) (mf i64) (e i64) (bs (list gr/GBank))) -> gr/Graph
+  (gr/make-graph nm mf 1 1 (list 48000) 4 e 4 nil 16384 nil bs nil (list (gr/GIn 0))))
+;; Two gains in series, where the second node has the given name and inputs.
+(def- chain ((nm str) (ins (list gr/GPort))) -> gr/Graph
+  (gr/make-graph "chain" 64 1 1 (list 48000) 4 8 4 nil 16384 (pars 1 nil) nil
+                 (list (nd 0 "a" (gr/NGain 1 0) (list (gr/GIn 0))) (nd 1 nm (gr/NGain 1 0) ins)) (list (pt 1 0))))
+;; A four-voice bank over fourteen parameters with the given time-step base and first phase.
+(def- voices ((dt i64) (ph f64)) -> gr/Graph
+  (one "vb" 0 2 nil (pars 14 nil) nil (gr/NVoiceBank 4 dt 4 8 9 10 11 12 13 (list ph 0.25 0.5 0.75)) nil (list (pt 0 0) (pt 0 1))))
+;; A limiter with a four-frame line and lookahead la beside a dry path of the same input, both wired to outputs.
+(def- limited ((la i64) (outs (list gr/GPort))) -> gr/Graph
+  (one "lim" 1 (len outs) nil (pars 2 nil) nil (gr/NLimiter 1 4 la 0 1) (list (gr/GIn 0)) outs))
+
+;; Group 5: each graph header, port, name, bank, latency, and node limit is refused by its own reason, with the nearest
+;; valid graph beside it.
+(def- t-graph-limits () -> bool
+  (let* ((lp (list 0.1 0.2 0.1 -1.0 0.4))
+         (eq1 (lambda ((defs (list f64)) (fl i64) (hw i64)) -> gr/Graph
+                (one "bq" 1 1 nil nil (list (gr/make-gbank 0 "b" 1 t 100.0 0.001 defs fl hw)) (gr/NBiquad 1 1 0)
+                     (list (gr/GIn 0)) (list (pt 0 0)))))
+         (svf (lambda ((s f64)) -> gr/Graph (mono-graph "sv" nil (pars 2 nil) (gr/NSvf 4 0 1 (gr/SvfLP) (list 1.0 s 1.0 1.0)))))
+         (noise (lambda ((sd i64)) -> gr/Graph (one "ns" 0 1 nil nil nil (gr/NXorshift sd) nil (list (pt 0 0)))))
+         (outs-of (lambda ((co i64)) -> gr/Graph (one "oc" 1 co nil (pars 1 nil) nil (gr/NGain 1 0) (list (gr/GIn 0)) (list (pt 0 0))))))
+    (and (bool-cases good
+           ((header-graph "h" 4096 16 nil)) ((chain "b" (list (pt 0 0)))) ((funcall eq1 lp 4 4)) ((funcall svf 0.5))
+           ((funcall noise 5)) ((voices 0 0.0)) ((limited 3 (list (pt 0 0)))) ((funcall outs-of 1)))
+         (bool-cases says
+           ((header-graph "h" 4097 16 nil) "graph max_frames must be in 1 .. 4096")
+           ((header-graph "h" 64 17 nil) "graph ring_log2 must be in 4 .. 12")
+           ((header-graph "_adsp_i_h" 64 16 nil) "graph name must be a C identifier")
+           ((header-graph "h" 64 16 (list (bank "b" 1 100.0 lp))) "bank is unused")
+           ((chain "b" (list (gr/GIn 1))) "node 'b': invalid input port")
+           ((chain "b" (list (pt 0 1))) "node 'b': invalid input port")
+           ((chain "b" nil) "node 'b': input count mismatch")
+           ((chain "_sched" (list (pt 0 0))) "reserved, or duplicate name")
+           ((funcall outs-of 2) "graph outputs length must equal channels_out")
+           ((funcall eq1 (list 0.1 0.2 0.1 -1.8 0.5) 0 0) "unstable defaults")
+           ((funcall eq1 lp 0 4) "warm_hist must be 0 when fade_len is 0")
+           ((funcall svf 0.0) "NSvf scales must have")
+           ((funcall noise 0) "NXorshift seed must be")
+           ((voices 0 1.0) "NVoiceBank init_phases must have")
+           ((voices 12 0.0) "NVoiceBank dt_base must be")
+           ((limited 4 (list (pt 0 0))) "NLimiter la_frames must be in")
+           ((limited 3 (list (pt 0 0) (gr/GIn 0))) "graph outputs have unequal path latencies")))))
+
+;; True when the graphs from mk are refused for the named reason just outside lo .. hi and not at either end.
+(def- edge ((mk (fn (i64) gr/Graph)) (lo i64) (hi i64) (txt str)) -> bool
+  (and (says (funcall mk (fx- lo 1)) txt) (not (says (funcall mk lo) txt))
+       (not (says (funcall mk hi) txt)) (says (funcall mk (fx+ hi 1)) txt)))
+;; One unwired node over n parameters; its own limits are reported before its missing inputs.
+(def- lone ((n i64) (nk gr/NodeKind)) -> gr/Graph (one "ln" 0 0 nil (pars n nil) nil nk nil nil))
+;; A graph with no nodes and the given rate, channel count, ring exponent, and ceiling.
+(def- bare-graph ((rate i64) (ch i64) (rl i64) (ceil i64)) -> gr/Graph
+  (gr/make-graph "bg" 64 ch 0 (list rate) rl 4 4 nil ceil nil nil nil nil))
+;; A graph with one unused bank of the given sections, crossfade length, and warm-up history.
+(def- bank-graph ((secs i64) (fl i64) (hw i64)) -> gr/Graph
+  (header-graph "bk" 64 4 (list (gr/make-gbank 0 "b" secs t 1.0 0.0 (rep-f 5 0.0 nil) fl hw))))
+
+;; Group 6: channel, section, size, mode, and header limits hold at both ends for every node kind that declares them.
+(def- t-node-limits () -> bool
+  (let* ((lp (gr/SvfLP))
+         (vb (lambda ((np i64) (vs i64) (dt i64) (gt i64)) -> gr/Graph (lone np (gr/NVoiceBank vs dt gt 0 0 0 0 0 0 nil))))
+         (lim (lambda ((cap i64) (la i64)) -> gr/Graph (lone 1 (gr/NLimiter 1 cap la 0 0))))
+         (cap-says (lambda ((frac bool) (cap i64)) -> bool
+                     (says (lone 1 (if frac (gr/NDelayFrac 1 cap 0 0) (gr/NDelayInt 1 cap 0 0))) "cap must be power of two")))
+         (hist "warm_hist must be 0 or a power of two"))
+    (and (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NGain n 0))) 1 16 "NGain chans must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NDcBlock n 0))) 1 16 "NDcBlock chans must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NWaveshaper n 0 0))) 1 16 "NWaveshaper chans must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NWaveshaper 1 0 n))) 0 1 "NWaveshaper mode must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NMeter n 0))) 1 16 "NMeter chans must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NMix n 1))) 2 16 "NMix needs")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NMix 2 n))) 1 16 "NMix needs")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NDelayInt n 8 0 0))) 1 8 "NDelayInt chans must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NLimiter n 4 1 0 0))) 1 8 "NLimiter chans must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NBiquad n 1 0))) 1 8 "NBiquad chans must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NBiquad 1 n 0))) 1 32 "NBiquad sections must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NSvf n 0 0 lp nil))) 1 64 "NSvf n-filters must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NPolyBlep n 0))) 0 2 "NPolyBlep wave must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NXorshift n))) -2147483648 4294967295 "NXorshift seed must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 4 (gr/NGain 1 n))) 0 3 "NGain invalid param id")
+         (edge (lambda ((n i64)) -> gr/Graph (funcall vb 1 n 0 0)) 4 256 "NVoiceBank voices must be")
+         (edge (lambda ((n i64)) -> gr/Graph (funcall lim 8 n)) 1 7 "la_frames must be")
+         (edge (lambda ((n i64)) -> gr/Graph (bare-graph n 1 4 0)) 1 384000 "graph rates must be")
+         (edge (lambda ((n i64)) -> gr/Graph (bare-graph 48000 n 4 0)) 0 64 "graph channel counts must be")
+         (edge (lambda ((n i64)) -> gr/Graph (bare-graph 48000 1 n 0)) 4 12 "graph ring_log2 must be")
+         (edge (lambda ((n i64)) -> gr/Graph (gr/make-graph "gb" 64 1 0 (list 48000) 4 4 n nil 0 nil nil nil nil)) 1 4
+               "graph ring_log2 must be")
+         (edge (lambda ((n i64)) -> gr/Graph (bank-graph n 0 0)) 1 32 "sections must be in 1..32")
+         (edge (lambda ((n i64)) -> gr/Graph (bank-graph 1 n 0)) 0 4096 "fade_len must be in")
+         (bool-cases says
+           ((bare-graph 48000 1 4 -1) "graph ceiling must be") ((header-graph "" 64 4 nil) "graph name must be a C identifier")
+           ((bank-graph 1 4 512) hist) ((funcall lim 2 1) "la_cap must be") ((funcall lim 8192 1) "la_cap must be")
+           ((one "nb" 1 1 nil nil (list (bank "b" 1 100.0 (rep-f 5 0.0 nil))) (gr/NBiquad 1 1 1) (list (gr/GIn 0)) (list (pt 0 0)))
+            "NBiquad bank id missing")
+           ((funcall vb 16 4 16 0) "NVoiceBank dt_base must be") ((funcall vb 16 4 0 16) "NVoiceBank gate_base must be")
+           ((funcall vb 16 4 -4 0) "NVoiceBank dt_base must be") ((funcall vb 16 4 0 -4) "NVoiceBank gate_base must be"))
+         (not (says (bare-graph 48000 1 4 0) "graph ceiling must be"))
+         (not (says (bank-graph 1 4 1) hist)) (not (says (bank-graph 1 4 256) hist))
+         (not (says (funcall lim 4096 1) "la_cap must be")) (not (says (funcall lim 4 1) "la_cap must be"))
+         ;; The last four parameters are a valid base for four voices, for either role.
+         (not (says (funcall vb 16 4 12 12) "_base must be")) (not (says (funcall vb 16 4 0 0) "_base must be"))
+         (funcall cap-says nil 1) (not (funcall cap-says nil 2)) (not (funcall cap-says nil 65536)) (funcall cap-says nil 131072)
+         (funcall cap-says t 2) (not (funcall cap-says t 4)))))
+
+;; A stereo feedback loop: delay node 0 reads the mixer's outputs, and the mixer adds the halved delay to the input.
+(def- loop-graph ((nm str) (dly gr/NodeKind)) -> gr/Graph
+  (gr/make-graph nm 64 2 2 (list 48000) 4 8 8 nil 65536
+                 (list (par 0 "d" 1.0 8.0 2.0 0.0) (par 1 "fb" -0.5 0.5 0.25 1.0) (par 2 "g" 0.0 1.0 0.5 0.0)) nil
+                 (list (nd 0 "dl" dly (list (pt 2 0) (pt 2 1))) (nd 1 "gn" (gr/NGain 2 2) (list (pt 0 0) (pt 0 1)))
+                       (nd 2 "mx" (gr/NMix 2 2) (list (gr/GIn 0) (gr/GIn 1) (pt 1 0) (pt 1 1))))
+                 (list (pt 2 0) (pt 2 1))))
+
+;; True when a stereo feedback loop is split at its delay and each channel hears only its own echoes: out = in + g * y,
+;; where y[n] = out[n - 2] + fb * y[n - 2].
+(def- loop-echoes ((g gr/Graph)) -> bool
+  (let* ((q (must-lower g))
+         (o (sc/sched-process q (start q 48000) (list (list 1.0 0.0 0.0 0.0 0.0 0.0) (list 0.0 2.0 0.0 0.0 0.0 0.0)) 6)))
+    (and (equal (gr/graph-cyclic-delays g) (list 0))
+         (lists-near (channel o 0) (list 1.0 0.0 0.5 0.0 0.375 0.0) 1.0e-6)
+         (lists-near (channel o 1) (list 0.0 2.0 0.0 1.0 0.0 0.75) 1.0e-6))))
+
+;; Group 7: ready nodes are ordered by least id, integer and fractional delays both break stereo cycles, lookahead is
+;; refused inside a cycle or on one side of a mix, and it is reported as the program's latency.
+(def- t-graph-order () -> bool
+  (let* ((gain (lambda ((id i64) (p gr/GPort)) -> gr/GNode (nd id (cat "n" (str id)) (gr/NGain 1 0) (list p))))
+         (in0 (gr/GIn 0))
+         (g-ord (gr/make-graph "ord" 64 1 1 (list 48000) 4 8 4 nil 16384 (pars 1 nil) nil
+                  (list (funcall gain 0 (pt 5 0)) (funcall gain 1 in0) (funcall gain 2 in0) (funcall gain 3 in0)
+                        (funcall gain 4 in0) (funcall gain 5 in0)) (list (pt 0 0))))
+         ;; Node 0 becomes ready only once node 2 is placed, while node 3 already waits.
+         (g-late (gr/make-graph "late" 64 1 1 (list 48000) 4 8 4 nil 16384 (pars 1 nil) nil
+                   (list (funcall gain 0 (pt 2 0)) (funcall gain 1 in0) (funcall gain 2 in0) (funcall gain 3 in0))
+                   (list (pt 0 0))))
+         (lim (gr/NLimiter 1 16 4 2 3))
+         (lps (list (par 0 "d" 1.0 16.0 4.0 0.0) (par 1 "fb" -0.9 0.9 0.0 1.0) (par 2 "ce" 0.1 1.0 0.95 0.0)
+                    (par 3 "rl" 0.0 0.99 0.9 0.0)))
+         (with-lim (lambda ((n0 gr/GNode) (i1 gr/GPort)) -> gr/Graph
+                     (gr/make-graph "wl" 64 1 1 (list 48000) 4 8 4 nil 65536 lps nil (list n0 (nd 1 "lm" lim (list i1)))
+                                    (list (pt 0 0)))))
+         (g-lat (one "lt" 1 1 nil lps nil lim (list in0) (list (pt 0 0)))))
+    (and (equal (gr/topo-order g-ord) (list 1 2 3 4 5 0)) (equal (gr/topo-order g-late) (list 1 2 0 3))
+         (loop-echoes (loop-graph "lp_int" (gr/NDelayInt 2 8 0 1)))
+         (loop-echoes (loop-graph "lp_frac" (gr/NDelayFrac 2 8 0 1)))
+         (says (funcall with-lim (nd 0 "dl" (gr/NDelayInt 1 16 0 1) (list (pt 1 0))) (pt 0 0)) "cannot feed a cyclic delay path")
+         (says (funcall with-lim (nd 0 "mx" (gr/NMix 2 1) (list in0 (pt 1 0))) in0) "node 'mx': multi-input node has unequal")
+         (fx= (gr/graph-output-latency g-lat) 4)
+         (fx= (sc/program-latency (must-lower g-lat)) 4))))
+
+;; Group 8: channels keep separate DC blocker state, seeds and voice phases reach the reset image, parameter stability
+;; limits survive lowering, a corrupt packed filter gain falls back to its default before scaling, and a bank lowers with
+;; and without a crossfade and its warm-up history.
+(def- t-lowered-state () -> bool
+  (let* ((rp (list (par 0 "r" 0.0 0.99 0.95 1.0)))
+         (q1 (must-lower (mono-graph "dc1" nil rp (gr/NDcBlock 1 0))))
+         (q2 (must-lower (one "dc2" 2 2 nil rp nil (gr/NDcBlock 2 0) (list (gr/GIn 0) (gr/GIn 1)) (list (pt 0 0) (pt 0 1)))))
+         (sig (list 1.0 0.5 -0.25 0.75)) (z4 (rep-f 4 0.0 nil))
+         (o2 (sc/sched-process q2 (start q2 48000) (list sig z4) 4))
+         (st-of (lambda ((g gr/Graph)) -> (? (vec ev/Val))
+                  (let ((q (must-lower g))) (ev/slab-get (sc/schedstate-slab (start q 48000)) "st_nd0"))))
+         (seed (lambda ((sd i64)) -> int
+                 (if-some (v (funcall st-of (one "ns" 0 1 nil nil nil (gr/NXorshift sd) nil (list (pt 0 0)))))
+                   (match (vec-ref v 0) ((ev/VI i) i) (_ 0)) 0)))
+         (vb (funcall st-of (voices 0 0.125)))
+         (sv (must-lower (mono-graph "svn" nil (list (par 0 "g" 0.01 4.0 0.1 0.0) (par 1 "k" 0.1 2.0 1.25 0.0))
+                                     (gr/NSvf 4 0 1 (gr/SvfLP) (list 1.0 2.0 4.0 8.0)))))
+         (s0 (start sv 48000))
+         (nan-g (poke s0 "g_params" 0 (list (f64/ 0.0 0.0))))
+         ;; The number of state regions the bank resets, plus 10 when the crossfade state is allocated; -1 when refused.
+         (bq (lambda ((fl i64) (hw i64)) -> i64
+               (let ((g (one "bq" 1 1 nil nil (list (gr/make-gbank 0 "b" 1 t 100.0 0.001 (list 0.1 0.2 0.1 -1.0 0.4) fl hw))
+                             (gr/NBiquad 1 1 0) (list (gr/GIn 0)) (list (pt 0 0)))))
+                 (match (lw/lower-graph g)
+                   ((res/Err _) -1)
+                   ((res/Ok q) (fx+ (len (sc/bankspec-state-regions (car (sc/program-banks q))))
+                                    (if (null (ir/kernel-find-region (sc/program-kernel q) "xf_nd0")) 0 10))))))))
+    (and (equal (channel o2 0) (channel (mono q1 (start q1 48000) sig 4) 0))
+         (equal (channel o2 1) z4)
+         (f64= (sc/paramspec-stab-limit (car (sc/program-params q1))) 1.0)
+         (fields= ((funcall bq 0 0) 1) ((funcall bq 4 0) 12) ((funcall bq 4 4) 13))
+         ;; Valid seeds are nonzero in 32 bits and the xorshift step maps only 0 to 0, so the generator's state-0 fallback
+         ;; is unreachable from any reset with a valid seed and is not tested here.
+         (= (funcall seed 5) 5) (= (funcall seed 4294967295) -1)
+         (fields= ((state-bits vb 0) (fe/f32-bits 0.125)) ((state-bits vb 3) (fe/f32-bits 0.75)) ((state-bits vb 4) 0))
+         (equal (channel (mono sv nan-g sig 4) 0) (channel (mono sv s0 sig 4) 0)))))
+
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64
-  (first-fail (list (t-graph-validation) (t-core-nodes) (t-biquad-dsp-parity) (t-cert-emit)) 1))
+  (first-fail (list (t-graph-validation) (t-core-nodes) (t-biquad-dsp-parity) (t-cert-emit) (t-graph-limits)
+                    (t-node-limits) (t-graph-order) (t-lowered-state)) 1))
