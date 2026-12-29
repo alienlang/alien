@@ -1,0 +1,735 @@
+;;; lib/browser/js_mods/js_web_apis.aln -- Pure B1 leaf Web APIs for AlienBrowser:
+;;; TextEncoder / TextDecoder (UTF-8 strict + WHATWG replacement), AbortController / AbortSignal
+;;; (immutable bounded state machine), and strict RFC 4648 base64 / base64url (btoa / atob).
+;;; 100% pure (--caps none --strict-types), zero !dyn, zero js_vm import, reuses result and base64.
+
+(module browser.js_web_apis
+  (export WEB-API-MAX-INPUT-BYTES UTF8-REPLACEMENT-CP
+          ABORT-MAX-LISTENERS ABORT-MAX-ANY-SOURCES ABORT-DEFAULT-REASON
+          TextEncoder text-encoder-new text-encoder-encoding
+          EncodeIntoResult encodeintoresult-read encodeintoresult-written encodeintoresult-bytes
+          text-encoder-encode text-encoder-encode-strict
+          text-encoder-encode-codepoints text-encoder-encode-into
+          TextDecoder text-decoder-new text-decoder-new-label
+          text-decoder-encoding text-decoder-fatal text-decoder-ignore-bom
+          text-decoder-decode text-decoder-decode-str
+          utf8-valid-bytes? utf8-valid-str?
+          AbortSignal AbortController
+          abort-controller-new abort-controller-signal abort-controller-abort
+          abort-signal-new abort-signal-preaborted
+          abort-signal-aborted? abort-signal-reason abort-signal-throw-if-aborted
+          abort-signal-listener-count abort-signal-listeners
+          abort-signal-add-listener abort-signal-remove-listener
+          abort-signal-abort abort-signal-any
+          base64-strip-ws
+          base64-encode-str base64-decode-str base64-encode-bytes base64-decode-bytes
+          base64url-encode-str base64url-decode-str base64url-encode-bytes base64url-decode-bytes
+          btoa btoa-codepoints atob atob-bytes atob-to-utf8)
+
+  (import result :as res)
+  (import base64 :as b64)
+
+  ;; Maximum accepted input length in bytes (16 MiB) across text and base64 entry points.
+  (def WEB-API-MAX-INPUT-BYTES () -> i64 16777216)
+  ;; Unicode replacement character U+FFFD used in non-fatal UTF-8 decoding and encoding.
+  (def UTF8-REPLACEMENT-CP () -> i64 65533)
+  ;; Maximum distinct listeners retained on a single AbortSignal to bound memory.
+  (def ABORT-MAX-LISTENERS () -> i64 64)
+  ;; Maximum input signals accepted by abort-signal-any to keep composition bounded.
+  (def ABORT-MAX-ANY-SOURCES () -> i64 64)
+  ;; Default reason attached when abort is triggered with an empty reason string.
+  (def ABORT-DEFAULT-REASON () -> str "AbortError: signal aborted without reason")
+
+  ;; Pure UTF-8 TextEncoder configuration handle matching the Web Encoding API.
+  (struct TextEncoder (encoding str))
+  ;; Pure UTF-8 TextDecoder configuration handle with fatal and BOM-retention flags.
+  (struct TextDecoder (encoding str) (fatal bool) (ignore-bom bool))
+  ;; Pure result tuple for text-encoder-encode-into carrying source bytes read and target bytes.
+  (struct EncodeIntoResult (read i64) (written i64) (bytes u8-vec))
+  ;; Immutable AbortSignal state storing listeners in reverse FIFO order with O(1) count.
+  (struct AbortSignal
+    (aborted bool) (reason str) (rev-listeners (list str)) (listener-count i64))
+  ;; Immutable AbortController owning its paired AbortSignal state snapshot.
+  (struct AbortController (signal AbortSignal))
+
+  ;; Construct a UTF-8 TextEncoder handle.
+  (def text-encoder-new () -> TextEncoder (make-textencoder "utf-8"))
+
+  ;; Return a TextEncoder's canonical encoding label ("utf-8").
+  (def text-encoder-encoding ((enc TextEncoder)) -> str (textencoder-encoding enc))
+
+  ;; Construct a UTF-8 TextDecoder directly with fatal and ignore-bom options.
+  (def text-decoder-new ((fatal bool) (ignore-bom bool)) -> TextDecoder
+    (make-textdecoder "utf-8" fatal ignore-bom))
+
+  ;; Return a TextDecoder's canonical encoding label ("utf-8").
+  (def text-decoder-encoding ((dec TextDecoder)) -> str (textdecoder-encoding dec))
+
+  ;; Return whether a TextDecoder fails strictly on invalid UTF-8 sequences.
+  (def text-decoder-fatal ((dec TextDecoder)) -> bool (textdecoder-fatal dec))
+
+  ;; Return whether a TextDecoder preserves a leading UTF-8 BOM.
+  (def text-decoder-ignore-bom ((dec TextDecoder)) -> bool (textdecoder-ignore-bom dec))
+
+  ;; --------------------------------------------------------------------------
+  ;; Shared UTF-8 validation and WHATWG maximal-subpart helpers
+  ;; --------------------------------------------------------------------------
+
+  ;; Return true when b is a valid RFC 3629 UTF-8 continuation byte (0x80..0xBF).
+  (def- utf8-cont? ((b i64)) -> bool
+    (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Return true when b falls inside the inclusive byte interval [lo, hi].
+  (def- in-range? ((b i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= b lo) (fx<= b hi)))
+
+  ;; Return true when b is WHATWG ASCII whitespace (HT, LF, FF, CR, or SP; excludes VT).
+  (def- ascii-ws? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
+
+  ;; Append the 3-byte UTF-8 encoding of U+FFFD (EF BF BD) to sb.
+  (def- push-replacement! ((sb !strbuf)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-u16! sb 49135) 189))
+
+  ;; Append one valid Unicode scalar value (0..0x10FFFF, non-surrogate) as UTF-8 bytes to sb.
+  (def- push-utf8-cp! ((sb !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! sb cp))
+      ((fx< cp 2048)
+       (strbuf-push-u16! sb
+         (fxor (fxor 192 (fxshr cp 6))
+               (fxshl (fxor 128 (fxand cp 63)) 8))))
+      ((fx< cp 65536)
+       (let ((b0 (fxor 224 (fxshr cp 12)))
+             (b1 (fxor 128 (fxand (fxshr cp 6) 63)))
+             (b2 (fxor 128 (fxand cp 63))))
+         (strbuf-push-byte! (strbuf-push-u16! sb (fxor b0 (fxshl b1 8))) b2)))
+      (t
+       (let ((b0 (fxor 240 (fxshr cp 18)))
+             (b1 (fxor 128 (fxand (fxshr cp 12) 63)))
+             (b2 (fxor 128 (fxand (fxshr cp 6) 63)))
+             (b3 (fxor 128 (fxand cp 63))))
+         (strbuf-push-u32! sb
+           (fxor (fxor b0 (fxshl b1 8))
+                 (fxor (fxshl b2 16) (fxshl b3 24))))))))
+
+  ;; Write the 3-byte UTF-8 encoding of U+FFFD into dst at off (caller verified off + 3 <= len).
+  (def- write-replacement-u8! ((dst !u8-vec) (off i64)) -> !u8-vec
+    (u8-vec-set (u8-vec-set (u8-vec-set dst off 239) (fx+ off 1) 191) (fx+ off 2) 189))
+
+  ;; Return the valid UTF-8 sequence width (1..4) or negative maximal-subpart error width (-1..-3)
+  ;; for a sequence starting at pos within a u8-vec slice ending at n.
+  (def- utf8-step-u8 ((v &u8-vec) (pos i64) (n i64)) -> i64
+    (requires (and (fx>= pos 0) (fx< pos n)))
+    (let ((b0 (u8-vec-ref v pos)))
+      (cond
+        ((fx< b0 128) 1)
+        ((in-range? b0 194 223)
+         (if (and (fx<= (fx+ pos 2) n) (utf8-cont? (u8-vec-ref v (fx+ pos 1)))) 2 -1))
+        ((in-range? b0 224 239)
+         (let ((lo1 (if (fx= b0 224) 160 128))
+               (hi1 (if (fx= b0 237) 159 191)))
+           (cond
+             ((or (fx>= (fx+ pos 1) n)
+                  (not (in-range? (u8-vec-ref v (fx+ pos 1)) lo1 hi1))) -1)
+             ((or (fx>= (fx+ pos 2) n)
+                  (not (utf8-cont? (u8-vec-ref v (fx+ pos 2))))) -2)
+             (t 3))))
+        ((in-range? b0 240 244)
+         (let ((lo1 (if (fx= b0 240) 144 128))
+               (hi1 (if (fx= b0 244) 143 191)))
+           (cond
+             ((or (fx>= (fx+ pos 1) n)
+                  (not (in-range? (u8-vec-ref v (fx+ pos 1)) lo1 hi1))) -1)
+             ((or (fx>= (fx+ pos 2) n)
+                  (not (utf8-cont? (u8-vec-ref v (fx+ pos 2))))) -2)
+             ((or (fx>= (fx+ pos 3) n)
+                  (not (utf8-cont? (u8-vec-ref v (fx+ pos 3))))) -3)
+             (t 4))))
+        (t -1))))
+
+  ;; Return the valid UTF-8 sequence width (1..4) or negative maximal-subpart error width (-1..-3)
+  ;; for a sequence starting at pos within a byte string ending at n.
+  (def- utf8-step-str ((s str) (pos i64) (n i64)) -> i64
+    (requires (and (fx>= pos 0) (fx< pos n)))
+    (let ((b0 (byte s pos)))
+      (cond
+        ((fx< b0 128) 1)
+        ((in-range? b0 194 223)
+         (if (and (fx<= (fx+ pos 2) n) (utf8-cont? (byte s (fx+ pos 1)))) 2 -1))
+        ((in-range? b0 224 239)
+         (let ((lo1 (if (fx= b0 224) 160 128))
+               (hi1 (if (fx= b0 237) 159 191)))
+           (cond
+             ((or (fx>= (fx+ pos 1) n)
+                  (not (in-range? (byte s (fx+ pos 1)) lo1 hi1))) -1)
+             ((or (fx>= (fx+ pos 2) n)
+                  (not (utf8-cont? (byte s (fx+ pos 2))))) -2)
+             (t 3))))
+        ((in-range? b0 240 244)
+         (let ((lo1 (if (fx= b0 240) 144 128))
+               (hi1 (if (fx= b0 244) 143 191)))
+           (cond
+             ((or (fx>= (fx+ pos 1) n)
+                  (not (in-range? (byte s (fx+ pos 1)) lo1 hi1))) -1)
+             ((or (fx>= (fx+ pos 2) n)
+                  (not (utf8-cont? (byte s (fx+ pos 2))))) -2)
+             ((or (fx>= (fx+ pos 3) n)
+                  (not (utf8-cont? (byte s (fx+ pos 3))))) -3)
+             (t 4))))
+        (t -1))))
+
+  ;; Skip contiguous 16-byte pure-ASCII spans inside u8-vec using SIMD bitmask detection.
+  (def- skip-ascii-u8 ((v &u8-vec) (pos i64) (n i64)) -> i64
+    (if (and (fx<= (fx+ pos 16) n) (fx= (u8-vec-msb16-mask v pos) 0))
+      (skip-ascii-u8 v (fx+ pos 16) n)
+      pos))
+
+  ;; Copy a verified byte string slice [0..n) into a fresh immutable u8-vec in one memcpy.
+  (def- str-to-u8 ((s str)) -> u8-vec
+    (let ((n (len s)))
+      (if (fx= n 0)
+        (u8-vec-make 0 0)
+        (u8-vec-copy-str (u8-vec-make n 0) 0 s))))
+
+  ;; Validate u8-vec[pos..n) strictly as RFC 3629 UTF-8; returns -1 if valid or first bad offset.
+  (def- find-bad-utf8-u8 ((v &u8-vec) (pos i64) (n i64)) -> i64
+    (let ((p (skip-ascii-u8 v pos n)))
+      (if (fx>= p n)
+        -1
+        (let ((step (utf8-step-u8 v p n)))
+          (if (fx> step 0) (find-bad-utf8-u8 v (fx+ p step) n) p)))))
+
+  ;; Validate s[pos..n) strictly as RFC 3629 UTF-8; returns -1 if valid or first bad offset.
+  (def- find-bad-utf8-str ((s str) (pos i64) (n i64)) -> i64
+    (let ((p (bytes-find-non-ascii s pos)))
+      (if (fx>= p n)
+        -1
+        (let ((step (utf8-step-str s p n)))
+          (if (fx> step 0) (find-bad-utf8-str s (fx+ p step) n) p)))))
+
+  ;; Replace maximal ill-formed UTF-8 subparts in v[pos..n) with U+FFFD using bulk valid-run copies.
+  (def- replace-utf8-u8-loop ((v u8-vec) (run-start i64) (pos i64) (n i64) (sb !strbuf)) -> str
+    (let ((p (skip-ascii-u8 v pos n)))
+      (if (fx>= p n)
+        (strbuf-to-str
+          (if (fx> n run-start)
+            (strbuf-push-str! sb (bytes-from-tvec v run-start (fx- n run-start)))
+            sb))
+        (let ((step (utf8-step-u8 v p n)))
+          (if (fx> step 0)
+            (replace-utf8-u8-loop v run-start (fx+ p step) n sb)
+            (let* (((sb1 !strbuf)
+                    (if (fx> p run-start)
+                      (strbuf-push-str! sb (bytes-from-tvec v run-start (fx- p run-start)))
+                      sb))
+                   ((sb2 !strbuf) (push-replacement! sb1))
+                   (next (fx- p step)))
+              (replace-utf8-u8-loop v next next n sb2)))))))
+
+  ;; Replace maximal ill-formed UTF-8 subparts in s[pos..n) with U+FFFD using bulk valid-run slices.
+  (def- replace-utf8-str-loop ((s str) (run-start i64) (pos i64) (n i64) (sb !strbuf)) -> str
+    (let ((p (bytes-find-non-ascii s pos)))
+      (if (fx>= p n)
+        (strbuf-to-str
+          (if (fx> n run-start) (strbuf-push-slice! sb s run-start n) sb))
+        (let ((step (utf8-step-str s p n)))
+          (if (fx> step 0)
+            (replace-utf8-str-loop s run-start (fx+ p step) n sb)
+            (let* (((sb1 !strbuf)
+                    (if (fx> p run-start) (strbuf-push-slice! sb s run-start p) sb))
+                   ((sb2 !strbuf) (push-replacement! sb1))
+                   (next (fx- p step)))
+              (replace-utf8-str-loop s next next n sb2)))))))
+
+  ;; Return true when bytes is entirely valid RFC 3629 UTF-8 within the 16 MiB bound.
+  (def utf8-valid-bytes? ((bytes u8-vec)) -> bool
+    (let ((n (u8-vec-len bytes)))
+      (and (fx<= n (WEB-API-MAX-INPUT-BYTES))
+           (fx< (find-bad-utf8-u8 bytes 0 n) 0))))
+
+  ;; Return true when s is entirely valid RFC 3629 UTF-8 within the 16 MiB bound.
+  (def utf8-valid-str? ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx<= n (WEB-API-MAX-INPUT-BYTES))
+           (fx< (find-bad-utf8-str s 0 n) 0))))
+
+  ;; --------------------------------------------------------------------------
+  ;; TextEncoder / TextDecoder public operations
+  ;; --------------------------------------------------------------------------
+
+  ;; Encode a string as UTF-8 bytes, replacing ill-formed byte sequences with U+FFFD.
+  (def text-encoder-encode ((_enc TextEncoder) (input str)) -> (res/Result u8-vec str)
+    (let ((n (len input)))
+      (cond
+        ((fx> n (WEB-API-MAX-INPUT-BYTES)) (res/Err "RangeError: input exceeds 16 MiB limit"))
+        ((fx= n 0) (res/Ok (u8-vec-make 0 0)))
+        (t
+         (let ((bad (find-bad-utf8-str input 0 n)))
+           (if (fx< bad 0)
+             (res/Ok (str-to-u8 input))
+             (let* (((sb0 !strbuf) (strbuf-new (fx+ n 16)))
+                    ((sb1 !strbuf) (if (fx> bad 0) (strbuf-push-slice! sb0 input 0 bad) sb0))
+                    ((sb2 !strbuf) (push-replacement! sb1))
+                    (next (fx- bad (utf8-step-str input bad n))))
+               (res/Ok (str-to-u8 (replace-utf8-str-loop input next next n sb2))))))))))
+
+  ;; Encode a string as UTF-8 bytes strictly, failing on any ill-formed UTF-8 sequence.
+  (def text-encoder-encode-strict ((_enc TextEncoder) (input str)) -> (res/Result u8-vec str)
+    (let ((n (len input)))
+      (cond
+        ((fx> n (WEB-API-MAX-INPUT-BYTES)) (res/Err "RangeError: input exceeds 16 MiB limit"))
+        ((fx= n 0) (res/Ok (u8-vec-make 0 0)))
+        ((fx>= (find-bad-utf8-str input 0 n) 0)
+         (res/Err "TypeError: invalid UTF-8 sequence"))
+        (t (res/Ok (str-to-u8 input))))))
+
+  ;; Validate and encode an i32-vec slice of Unicode code points into UTF-8 bytes inside sb.
+  (def- encode-cps-loop ((cps &i32-vec) (i i64) (n i64) (fatal bool) (sb !strbuf))
+      -> (res/Result str str)
+    (cond
+      ((fx>= i n) (res/Ok (strbuf-to-str sb)))
+      ((fx> (strbuf-len sb) (WEB-API-MAX-INPUT-BYTES))
+       (res/Err "RangeError: encoded output exceeds 16 MiB limit"))
+      (t
+       (let ((cp (i32-vec-ref cps i)))
+         (cond
+           ((or (fx< cp 0) (fx> cp 1114111))
+            (if fatal
+              (res/Err "TypeError: code point out of Unicode range")
+              (encode-cps-loop cps (fx+ i 1) n fatal (push-replacement! sb))))
+           ((in-range? cp 55296 57343)
+            (if fatal
+              (res/Err "TypeError: UTF-16 surrogate code point is invalid")
+              (encode-cps-loop cps (fx+ i 1) n fatal (push-replacement! sb))))
+           (t (encode-cps-loop cps (fx+ i 1) n fatal (push-utf8-cp! sb cp))))))))
+
+  ;; Encode an i32-vec of Unicode code points to UTF-8 with strict error or U+FFFD replacement.
+  (def text-encoder-encode-codepoints ((_enc TextEncoder) (cps i32-vec) (fatal bool))
+      -> (res/Result u8-vec str)
+    (let ((n (i32-vec-len cps)))
+      (cond
+        ((fx> n (WEB-API-MAX-INPUT-BYTES)) (res/Err "RangeError: input exceeds 16 MiB limit"))
+        ((fx= n 0) (res/Ok (u8-vec-make 0 0)))
+        (t
+         (match (encode-cps-loop cps 0 n fatal (strbuf-new n))
+           ((res/Err e) (res/Err e))
+           ((res/Ok s)
+            (if (fx> (len s) (WEB-API-MAX-INPUT-BYTES))
+              (res/Err "RangeError: encoded output exceeds 16 MiB limit")
+              (res/Ok (str-to-u8 s)))))))))
+
+  ;; Copy complete UTF-8 sequences from s into owned dst without splitting multi-byte code points.
+  (def- encode-into-loop ((s str) (n i64) (si i64) (di i64) (cap i64) (dst !u8-vec)) -> EncodeIntoResult
+    (if (fx>= si n)
+      (make-encodeintoresult si di dst)
+      (let ((step (utf8-step-str s si n)))
+        (cond
+          ((fx> step 0)
+           (if (fx> (fx+ di step) cap)
+             (make-encodeintoresult si di dst)
+             (encode-into-loop s n (fx+ si step) (fx+ di step) cap
+               (u8-vec-copy-str dst di (sub s si (fx+ si step))))))
+          ((fx> (fx+ di 3) cap) (make-encodeintoresult si di dst))
+          (t
+           (encode-into-loop s n (fx- si step) (fx+ di 3) cap
+             (write-replacement-u8! dst di)))))))
+
+  ;; Encode input into a bounded copy of dst; read reports source UTF-8 bytes consumed.
+  (def text-encoder-encode-into ((_enc TextEncoder) (input str) (dst u8-vec))
+      -> (res/Result EncodeIntoResult str)
+    (let ((n (len input))
+          (cap (u8-vec-len dst)))
+      (cond
+        ((or (fx> n (WEB-API-MAX-INPUT-BYTES)) (fx> cap (WEB-API-MAX-INPUT-BYTES)))
+         (res/Err "RangeError: input exceeds 16 MiB limit"))
+        ((or (fx= n 0) (fx= cap 0))
+         (res/Ok (make-encodeintoresult 0 0 dst)))
+        (t
+         (let (((out !u8-vec) (u8-vec-copy (u8-vec-make cap 0) 0 dst 0 cap)))
+           (res/Ok (encode-into-loop input n 0 0 cap out)))))))
+
+  ;; Return ASCII-lowercased copy of s trimmed of WHATWG ASCII whitespace (bounded label helper).
+  (def- norm-label-loop ((s str) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (lo (if (in-range? b 65 90) (fx+ b 32) b)))
+        (norm-label-loop s (fx+ i 1) end (strbuf-push-byte! sb lo)))))
+
+  ;; Trim leading ASCII whitespace inside [i..end).
+  (def- trim-ws-left ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (ascii-ws? (byte s i))) (trim-ws-left s (fx+ i 1) end) i))
+
+  ;; Trim trailing ASCII whitespace inside [start..end).
+  (def- trim-ws-right ((s str) (start i64) (end i64)) -> i64
+    (if (and (fx> end start) (ascii-ws? (byte s (fx- end 1))))
+      (trim-ws-right s start (fx- end 1))
+      end))
+
+  ;; Construct a TextDecoder from a WHATWG UTF-8 encoding label; rejects unknown labels.
+  (def text-decoder-new-label ((label str) (fatal bool) (ignore-bom bool))
+      -> (res/Result TextDecoder str)
+    (let ((n (len label)))
+      (if (fx> n 64)
+        (res/Err "RangeError: unsupported TextDecoder encoding")
+        (let* ((lo (trim-ws-left label 0 n))
+               (hi (trim-ws-right label lo n))
+               (norm (norm-label-loop label lo hi (strbuf-new (fx- hi lo)))))
+          (if (or (equal norm "utf-8") (equal norm "utf8")
+                  (equal norm "unicode-1-1-utf-8") (equal norm "unicode11utf8")
+                  (equal norm "unicode20utf8") (equal norm "x-unicode20utf8"))
+            (res/Ok (make-textdecoder "utf-8" fatal ignore-bom))
+            (res/Err "RangeError: unsupported TextDecoder encoding"))))))
+
+  ;; True when v starts with the 3-byte UTF-8 BOM (EF BB BF).
+  (def- has-bom-u8? ((v &u8-vec) (n i64)) -> bool
+    (and (fx>= n 3)
+         (fx= (u8-vec-ref v 0) 239)
+         (fx= (u8-vec-ref v 1) 187)
+         (fx= (u8-vec-ref v 2) 191)))
+
+  ;; True when s starts with the 3-byte UTF-8 BOM (EF BB BF).
+  (def- has-bom-str? ((s str) (n i64)) -> bool
+    (and (fx>= n 3)
+         (fx= (byte s 0) 239)
+         (fx= (byte s 1) 187)
+         (fx= (byte s 2) 191)))
+
+  ;; Decode UTF-8 bytes into a string with strict rejection or U+FFFD replacement and BOM policy.
+  (def text-decoder-decode ((dec TextDecoder) (bytes u8-vec)) -> (res/Result str str)
+    (let ((n (u8-vec-len bytes)))
+      (cond
+        ((fx> n (WEB-API-MAX-INPUT-BYTES)) (res/Err "RangeError: input exceeds 16 MiB limit"))
+        ((fx= n 0) (res/Ok ""))
+        (t
+         (let* ((start (if (and (not (textdecoder-ignore-bom dec)) (has-bom-u8? bytes n)) 3 0))
+                (bad (find-bad-utf8-u8 bytes start n)))
+           (cond
+             ((fx< bad 0) (res/Ok (bytes-from-tvec bytes start (fx- n start))))
+             ((textdecoder-fatal dec) (res/Err "TypeError: invalid UTF-8 sequence"))
+             (t
+              (let* ((rem (fx- n start))
+                     ((sb0 !strbuf) (strbuf-new (fx+ rem 16)))
+                     ((sb1 !strbuf)
+                      (if (fx> bad start)
+                        (strbuf-push-str! sb0 (bytes-from-tvec bytes start (fx- bad start)))
+                        sb0))
+                     ((sb2 !strbuf) (push-replacement! sb1))
+                     (next (fx- bad (utf8-step-u8 bytes bad n))))
+                (res/Ok (replace-utf8-u8-loop bytes next next n sb2))))))))))
+
+  ;; Zero-copy variant of text-decoder-decode over an immutable byte string input.
+  (def text-decoder-decode-str ((dec TextDecoder) (s str)) -> (res/Result str str)
+    (let ((n (len s)))
+      (cond
+        ((fx> n (WEB-API-MAX-INPUT-BYTES)) (res/Err "RangeError: input exceeds 16 MiB limit"))
+        ((fx= n 0) (res/Ok ""))
+        (t
+         (let* ((start (if (and (not (textdecoder-ignore-bom dec)) (has-bom-str? s n)) 3 0))
+                (bad (find-bad-utf8-str s start n)))
+           (cond
+             ((fx< bad 0) (res/Ok (if (fx= start 0) s (sub s start n))))
+             ((textdecoder-fatal dec) (res/Err "TypeError: invalid UTF-8 sequence"))
+             (t
+              (let* ((rem (fx- n start))
+                     ((sb0 !strbuf) (strbuf-new (fx+ rem 16)))
+                     ((sb1 !strbuf)
+                      (if (fx> bad start) (strbuf-push-slice! sb0 s start bad) sb0))
+                     ((sb2 !strbuf) (push-replacement! sb1))
+                     (next (fx- bad (utf8-step-str s bad n))))
+                (res/Ok (replace-utf8-str-loop s next next n sb2))))))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; AbortController / AbortSignal immutable state machine
+  ;; --------------------------------------------------------------------------
+
+  ;; Normalize an optional abort reason, falling back to ABORT-DEFAULT-REASON when empty.
+  (def- norm-abort-reason ((reason str)) -> str
+    (if (fx= (len reason) 0) (ABORT-DEFAULT-REASON) reason))
+
+  ;; Construct an active, non-aborted AbortSignal with zero listeners.
+  (def abort-signal-new () -> AbortSignal (make-abortsignal nil "" nil 0))
+
+  ;; Construct an already-aborted AbortSignal carrying reason (or the default reason if empty).
+  (def abort-signal-preaborted ((reason str)) -> AbortSignal
+    (make-abortsignal t (norm-abort-reason reason) nil 0))
+
+  ;; Construct a fresh AbortController paired with an active AbortSignal.
+  (def abort-controller-new () -> AbortController
+    (make-abortcontroller (abort-signal-new)))
+
+  ;; Extract the AbortSignal snapshot associated with an AbortController.
+  (def abort-controller-signal ((ctrl AbortController)) -> AbortSignal
+    (abortcontroller-signal ctrl))
+
+  ;; Return true when sig has transitioned to the aborted state.
+  (def abort-signal-aborted? ((sig AbortSignal)) -> bool (abortsignal-aborted sig))
+
+  ;; Return Some(reason) when sig is aborted, or None while active.
+  (def abort-signal-reason ((sig AbortSignal)) -> (res/Option str)
+    (if (abortsignal-aborted sig) (res/Some (abortsignal-reason sig)) (res/None)))
+
+  ;; Return Ok(t) while sig is active, or Err(reason) once aborted.
+  (def abort-signal-throw-if-aborted ((sig AbortSignal)) -> (res/Result bool str)
+    (if (abortsignal-aborted sig) (res/Err (abortsignal-reason sig)) (res/Ok t)))
+
+  ;; Return the count of distinct listeners currently registered on sig.
+  (def abort-signal-listener-count ((sig AbortSignal)) -> i64
+    (abortsignal-listener-count sig))
+
+  ;; Return registered listener ids in FIFO registration order.
+  (def abort-signal-listeners ((sig AbortSignal)) -> (list str)
+    (reverse (abortsignal-rev-listeners sig)))
+
+  ;; Return true when listener-id is already present in xs using structural string equality.
+  (def- listener-present? ((xs (list str)) (id str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) id) t)
+      (t (listener-present? (cdr xs) id))))
+
+  ;; Remove listener-id from rev-list xs while preserving order; returns (removed? . new-list).
+  (def- remove-listener-go ((xs (list str)) (id str) (acc (list str)))
+      -> (pair bool (list str))
+    (cond
+      ((null xs) (cons nil (reverse acc)))
+      ((equal (car xs) id)
+       (cons t (append (reverse acc) (cdr xs))))
+      (t (remove-listener-go (cdr xs) id (cons (car xs) acc)))))
+
+  ;; Register listener-id on sig (duplicate-safe, capped at 64, ignored on already-aborted signals).
+  (def abort-signal-add-listener ((sig AbortSignal) (listener-id str))
+      -> (res/Result AbortSignal str)
+    (cond
+      ((fx= (len listener-id) 0)
+       (res/Err "TypeError: listener id must be non-empty"))
+      ((abortsignal-aborted sig) (res/Ok sig))
+      ((listener-present? (abortsignal-rev-listeners sig) listener-id) (res/Ok sig))
+      ((fx>= (abortsignal-listener-count sig) (ABORT-MAX-LISTENERS))
+       (res/Err "RangeError: AbortSignal listener limit exceeded (max 64)"))
+      (t
+       (res/Ok (make-abortsignal nil ""
+                 (cons listener-id (abortsignal-rev-listeners sig))
+                 (fx+ (abortsignal-listener-count sig) 1))))))
+
+  ;; Unregister listener-id from sig so freed slots can be reused without leaking.
+  (def abort-signal-remove-listener ((sig AbortSignal) (listener-id str)) -> AbortSignal
+    (if (abortsignal-aborted sig)
+      sig
+      (let ((res-rm (remove-listener-go (abortsignal-rev-listeners sig) listener-id nil)))
+        (if (car res-rm)
+          (make-abortsignal nil "" (cdr res-rm)
+            (fx- (abortsignal-listener-count sig) 1))
+          sig))))
+
+  ;; Transition sig to aborted idempotently (first reason wins) and release listeners in FIFO order.
+  (def abort-signal-abort ((sig AbortSignal) (reason str))
+      -> (pair AbortSignal (list str))
+    (if (abortsignal-aborted sig)
+      (cons sig nil)
+      (let ((fired (reverse (abortsignal-rev-listeners sig))))
+        (cons (make-abortsignal t (norm-abort-reason reason) nil 0) fired))))
+
+  ;; Abort ctrl idempotently (first reason wins), returning updated controller and fired listeners.
+  (def abort-controller-abort ((ctrl AbortController) (reason str))
+      -> (pair AbortController (list str))
+    (let ((tr (abort-signal-abort (abortcontroller-signal ctrl) reason)))
+      (cons (make-abortcontroller (car tr)) (cdr tr))))
+
+  ;; Scan up to ABORT-MAX-ANY-SOURCES signals and propagate the first aborted reason.
+  (def- signal-any-go ((signals (list AbortSignal)) (count i64))
+      -> (res/Result AbortSignal str)
+    (cond
+      ((null signals) (res/Ok (abort-signal-new)))
+      ((fx> count (ABORT-MAX-ANY-SOURCES))
+       (res/Err "RangeError: AbortSignal.any source limit exceeded (max 64)"))
+      ((abortsignal-aborted (car signals))
+       (res/Ok (abort-signal-preaborted (abortsignal-reason (car signals)))))
+      (t (signal-any-go (cdr signals) (fx+ count 1)))))
+
+  ;; Combine up to 64 signals, returning an aborted signal with the first aborted reason if any.
+  (def abort-signal-any ((signals (list AbortSignal))) -> (res/Result AbortSignal str)
+    (signal-any-go signals 1))
+
+  ;; --------------------------------------------------------------------------
+  ;; Strict RFC 4648 base64 / base64url and btoa / atob helpers
+  ;; --------------------------------------------------------------------------
+
+  ;; Find the first WHATWG ASCII whitespace byte in s[i..n), or n if absent.
+  (def- find-ascii-ws ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((ascii-ws? (byte s i)) i)
+      (t (find-ascii-ws s (fx+ i 1) n))))
+
+  ;; Strip WHATWG ASCII whitespace bytes from s[pos..n) using bulk slice flushes.
+  (def- strip-ws-loop ((s str) (run-start i64) (pos i64) (n i64) (sb !strbuf)) -> str
+    (cond
+      ((fx>= pos n)
+       (strbuf-to-str
+         (if (fx> n run-start) (strbuf-push-slice! sb s run-start n) sb)))
+      ((ascii-ws? (byte s pos))
+       (let (((sb1 !strbuf)
+              (if (fx> pos run-start) (strbuf-push-slice! sb s run-start pos) sb)))
+         (strip-ws-loop s (fx+ pos 1) (fx+ pos 1) n sb1)))
+      (t (strip-ws-loop s run-start (fx+ pos 1) n sb))))
+
+  ;; Return s with WHATWG ASCII whitespace removed; zero-alloc identity when none is present.
+  (def base64-strip-ws ((s str)) -> (res/Result str str)
+    (let ((n (len s)))
+      (if (fx> n (WEB-API-MAX-INPUT-BYTES))
+        (res/Err "RangeError: input exceeds 16 MiB limit")
+        (let ((first (find-ascii-ws s 0 n)))
+          (if (fx>= first n)
+            (res/Ok s)
+            (let* (((sb0 !strbuf) (strbuf-new n))
+                   ((sb1 !strbuf) (if (fx> first 0) (strbuf-push-slice! sb0 s 0 first) sb0)))
+              (res/Ok (strip-ws-loop s (fx+ first 1) (fx+ first 1) n sb1))))))))
+
+  ;; Encode a raw byte string as padded RFC 4648 Section 4 Base64 within the 16 MiB cap.
+  (def base64-encode-str ((s str)) -> (res/Result str str)
+    (if (fx> (len s) (WEB-API-MAX-INPUT-BYTES))
+      (res/Err "RangeError: input exceeds 16 MiB limit")
+      (res/Ok (b64/base64-encode s))))
+
+  ;; Decode strict canonical padded RFC 4648 Base64 with optional WHATWG ASCII whitespace stripping.
+  (def base64-decode-str ((s str) (strip-ws bool)) -> (res/Result str str)
+    (cond
+      ((fx> (len s) (WEB-API-MAX-INPUT-BYTES))
+       (res/Err "RangeError: input exceeds 16 MiB limit"))
+      (strip-ws
+       (match (base64-strip-ws s)
+         ((res/Err e) (res/Err e))
+         ((res/Ok clean) (b64/base64-decode clean))))
+      (t (b64/base64-decode s))))
+
+  ;; Encode raw bytes from a u8-vec as padded RFC 4648 Base64.
+  (def base64-encode-bytes ((bytes u8-vec)) -> (res/Result str str)
+    (let ((n (u8-vec-len bytes)))
+      (if (fx> n (WEB-API-MAX-INPUT-BYTES))
+        (res/Err "RangeError: input exceeds 16 MiB limit")
+        (res/Ok (b64/base64-encode (bytes-from-tvec bytes 0 n))))))
+
+  ;; Decode strict canonical padded RFC 4648 Base64 into a u8-vec.
+  (def base64-decode-bytes ((s str) (strip-ws bool)) -> (res/Result u8-vec str)
+    (match (base64-decode-str s strip-ws)
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw) (res/Ok (str-to-u8 raw)))))
+
+  ;; Encode a raw byte string as RFC 4648 Section 5 Base64url with optional '=' padding.
+  (def base64url-encode-str ((s str) (pad bool)) -> (res/Result str str)
+    (if (fx> (len s) (WEB-API-MAX-INPUT-BYTES))
+      (res/Err "RangeError: input exceeds 16 MiB limit")
+      (res/Ok (if pad (b64/base64url-encode s) (b64/base64url-nopad-encode s)))))
+
+  ;; Decode strict canonical RFC 4648 Section 5 Base64url with padding and whitespace options.
+  (def base64url-decode-str ((s str) (pad bool) (strip-ws bool)) -> (res/Result str str)
+    (if (fx> (len s) (WEB-API-MAX-INPUT-BYTES))
+      (res/Err "RangeError: input exceeds 16 MiB limit")
+      (let ((norm (if strip-ws (base64-strip-ws s) (res/Ok s))))
+        (match norm
+          ((res/Err e) (res/Err e))
+          ((res/Ok clean)
+           (if pad (b64/base64url-decode clean) (b64/base64url-nopad-decode clean)))))))
+
+  ;; Encode raw bytes from a u8-vec as RFC 4648 Section 5 Base64url.
+  (def base64url-encode-bytes ((bytes u8-vec) (pad bool)) -> (res/Result str str)
+    (let ((n (u8-vec-len bytes)))
+      (if (fx> n (WEB-API-MAX-INPUT-BYTES))
+        (res/Err "RangeError: input exceeds 16 MiB limit")
+        (let ((raw (bytes-from-tvec bytes 0 n)))
+          (res/Ok (if pad (b64/base64url-encode raw) (b64/base64url-nopad-encode raw)))))))
+
+  ;; Decode strict canonical RFC 4648 Section 5 Base64url into a u8-vec.
+  (def base64url-decode-bytes ((s str) (pad bool) (strip-ws bool)) -> (res/Result u8-vec str)
+    (match (base64url-decode-str s pad strip-ws)
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw) (res/Ok (str-to-u8 raw)))))
+
+  ;; Transcode strict UTF-8 s into Latin-1 bytes, rejecting any code point > 0xFF or bad UTF-8.
+  (def- utf8-to-latin1-loop ((s str) (pos i64) (n i64) (sb !strbuf)) -> (res/Result str str)
+    (let ((p (bytes-find-non-ascii s pos)))
+      (cond
+        ((fx>= p n)
+         (res/Ok (strbuf-to-str (if (fx> p pos) (strbuf-push-slice! sb s pos p) sb))))
+        (t
+         (let* (((sb1 !strbuf) (if (fx> p pos) (strbuf-push-slice! sb s pos p) sb))
+                (b0 (byte s p)))
+           (cond
+             ((and (or (fx= b0 194) (fx= b0 195))
+                   (fx<= (fx+ p 2) n)
+                   (utf8-cont? (byte s (fx+ p 1))))
+              (let ((cp (fxor (fxshl (fxand b0 3) 6) (fxand (byte s (fx+ p 1)) 63))))
+                (utf8-to-latin1-loop s (fx+ p 2) n (strbuf-push-byte! sb1 cp))))
+             ((fx> (utf8-step-str s p n) 0)
+              (res/Err "InvalidCharacterError: btoa input contains code point > 0xFF"))
+             (t (res/Err "InvalidCharacterError: btoa input contains invalid UTF-8"))))))))
+
+  ;; Encode a UTF-8 string using strict btoa semantics (Latin-1 only; rejects code points > 0xFF).
+  (def btoa ((s str)) -> (res/Result str str)
+    (let ((n (len s)))
+      (cond
+        ((fx> n (WEB-API-MAX-INPUT-BYTES)) (res/Err "RangeError: input exceeds 16 MiB limit"))
+        ((fx= n 0) (res/Ok ""))
+        (t
+         (let ((first (bytes-find-non-ascii s 0)))
+           (if (fx>= first n)
+             (res/Ok (b64/base64-encode s))
+             (let* (((sb0 !strbuf) (strbuf-new n))
+                    ((sb1 !strbuf) (if (fx> first 0) (strbuf-push-slice! sb0 s 0 first) sb0)))
+               (match (utf8-to-latin1-loop s first n sb1)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok latin1) (res/Ok (b64/base64-encode latin1)))))))))))
+
+  ;; Validate an i32-vec of code points as Latin-1 (0..0xFF) into sb for btoa-codepoints.
+  (def- cps-to-latin1-loop ((cps &i32-vec) (i i64) (n i64) (sb !strbuf))
+      -> (res/Result str str)
+    (if (fx>= i n)
+      (res/Ok (strbuf-to-str sb))
+      (let ((cp (i32-vec-ref cps i)))
+        (if (or (fx< cp 0) (fx> cp 255))
+          (res/Err "InvalidCharacterError: btoa input contains code point outside 0x00..0xFF")
+          (cps-to-latin1-loop cps (fx+ i 1) n (strbuf-push-byte! sb cp))))))
+
+  ;; Encode an i32-vec of Latin-1 code points via strict RFC 4648 Base64, rejecting > 0xFF or < 0.
+  (def btoa-codepoints ((cps i32-vec)) -> (res/Result str str)
+    (let ((n (i32-vec-len cps)))
+      (cond
+        ((fx> n (WEB-API-MAX-INPUT-BYTES)) (res/Err "RangeError: input exceeds 16 MiB limit"))
+        ((fx= n 0) (res/Ok ""))
+        (t
+         (match (cps-to-latin1-loop cps 0 n (strbuf-new n))
+           ((res/Err e) (res/Err e))
+           ((res/Ok latin1) (res/Ok (b64/base64-encode latin1))))))))
+
+  ;; Decode strict canonical padded Base64 to a Latin-1 byte string (with optional ASCII ws strip).
+  (def atob ((s str) (strip-ws bool)) -> (res/Result str str)
+    (base64-decode-str s strip-ws))
+
+  ;; Decode strict canonical padded Base64 to a u8-vec (with optional ASCII ws strip).
+  (def atob-bytes ((s str) (strip-ws bool)) -> (res/Result u8-vec str)
+    (base64-decode-bytes s strip-ws))
+
+  ;; Expand Latin-1 bytes s[pos..n) into valid UTF-8 bytes in sb using bulk ASCII slices.
+  (def- latin1-to-utf8-loop ((s str) (pos i64) (n i64) (sb !strbuf)) -> str
+    (let ((p (bytes-find-non-ascii s pos)))
+      (if (fx>= p n)
+        (strbuf-to-str (if (fx> p pos) (strbuf-push-slice! sb s pos p) sb))
+        (let* (((sb1 !strbuf) (if (fx> p pos) (strbuf-push-slice! sb s pos p) sb))
+               (b (byte s p))
+               ((sb2 !strbuf) (push-utf8-cp! sb1 b)))
+          (latin1-to-utf8-loop s (fx+ p 1) n sb2)))))
+
+  ;; Decode strict Base64 and widen the resulting Latin-1 bytes to valid UTF-8 text.
+  (def atob-to-utf8 ((s str) (strip-ws bool)) -> (res/Result str str)
+    (match (atob s strip-ws)
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw)
+        (let* ((n (len raw))
+               (first (bytes-find-non-ascii raw 0)))
+          (if (fx>= first n)
+            (res/Ok raw)
+            (let* (((sb0 !strbuf) (strbuf-new (fx+ n 16)))
+                   ((sb1 !strbuf) (if (fx> first 0) (strbuf-push-slice! sb0 raw 0 first) sb0)))
+              (res/Ok (latin1-to-utf8-loop raw first n sb1)))))))))
