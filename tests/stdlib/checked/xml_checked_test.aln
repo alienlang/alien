@@ -225,6 +225,38 @@
 (def- counts-ok? ((n i64)) -> bool
   (or (fx= n 18) (let ((steps (list 1 (fx- n 1) (if (fx= (mod n 7) 0) 5 7)))) (and (count-ok? nil n steps) (count-ok? t n steps) (counts-ok? (fx+ n 1))))))
 
+;; A name of n bytes that is all x but for c at offset i, as an attribute with an empty value.
+(def- odd-attr ((n i64) (i i64) (c str)) -> str (cat " " (rep "x" i) c (rep "x" (fx- (fx- n i) 1)) "=''"))
+
+;; Names that differ in one byte only, at each offset of each length down to 1, so that every word the sort
+;; reads must count: three names pass, and a repeat of the first, middle or last one is found where it stands.
+;; A space after the repeated name keeps the byte after a name out of the comparison.
+(def- offsets-ok? ((n i64) (i i64)) -> bool
+  (cond
+    ((fx= n 0) t)
+    ((fx= i n) (offsets-ok? (fx- n 1) 0))
+    (t
+     (let* ((a (odd-attr n i "y")) (b (odd-attr n i "z")) (c (odd-attr n i "A")) (s (cat "<a" b a c))
+            (c2 (cat (sub c 0 (fx+ n 1)) " =''")) (at (fx+ 3 (fx* 3 (fx+ n 4)))))
+       (and (fx= (check (cat s "/>")) (fx+ (len s) 2))
+         (fails-at? (cat s a "/>") 1 9 9 99 -7 at) (fails-at? (cat s b "/>") 1 9 9 99 -7 at) (fails-at? (cat s c2 "/>") 1 9 9 99 -7 at)
+         (agree? (cat s c2 "/>")) (offsets-ok? n (fx+ i 1)))))))
+
+;; Name i of n: i sevens of `x`, a `y`, then `x` up to one length, so that each word splits off one name.
+(def- stair-attrs ((i i64) (n i64) (acc str)) -> str
+  (if (fx= i n) acc (stair-attrs (fx+ i 1) n (cat acc (odd-attr (fx+ 1 (fx* 7 n)) (fx* 7 i) "y")))))
+
+;; Spans of the attribute records after a tag at depth limit 1, which start at slot 10.
+(def- spans ((s str)) -> (list i64)
+  (nth-cdr 10 (slot-tail (xc/xml-validate-doc-into (to-u8 s) 0 (len s) 1 9 99 99 (xc/xml-work-new 1 9)) 27 nil)))
+
+;; Slots 0..i of a work vector in front of acc.
+(def- slot-tail ((w !i64-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (let ((x (i64-vec-ref w i))) (slot-tail w (fx- i 1) (cons x acc)))))
+
+;; Drop the first i items.
+(def- nth-cdr ((i i64) (xs (list i64))) -> (list i64) (if (fx= i 0) xs (nth-cdr (fx- i 1) (cdr xs))))
+
 ;; Duplicate search at small counts, at the 256-attribute ceiling, and with several repeats at once.
 (def- test-duplicates () -> bool
   (and
@@ -234,6 +266,17 @@
     ;; With several repeats, report the one that comes first in the document.
     (fails-at? "<a b='' c='' b='' c=''/>" 1 9 9 9 -7 13) (fails-at? "<a c='' b='' b='' c=''/>" 1 9 9 9 -7 13) (fails-at? "<a b='' b='' b=''/>" 1 9 9 9 -7 8)
     (fails-at? "<a z='' bb='' a='' bb='' z=''/>" 1 9 9 9 -7 19)
+    (offsets-ok? 23 0)
+    (let* ((s (cat "<a" (stair-attrs 0 40 ""))) (at (len s)))
+      (and (fx= (check (cat s "/>")) (fx+ at 2)) (agree? (cat s "/>")) (fails-at? (cat s (odd-attr 281 0 "y") "/>") 1 99 99 999 -7 (fx+ at 1))
+        (fails-at? (cat s (odd-attr 281 273 "y") "/>") 1 99 99 999 -7 (fx+ at 1)) (fails-at? (cat s (odd-attr 281 140 "y") "/>") 1 99 99 999 -7 (fx+ at 1))))
+    ;; Bytes from 128 up order and compare like any other, and equal words of different names do not match.
+    (agree? (cat "<a " (utf8 233) "='' e" (utf8 233) "='' " (utf8 233) "e='' " (utf8 232) "='' " (utf8 233) "=''/>")) (agree? "<a ab='' abab='' ab.ab='' abcdab='' abcdefgab='' abcdefgabcd=''/>")
+    ;; Two groups with repeats, the longer one first or last: the earlier repeat in the document counts.
+    (fails-at? "<a prefix-1='' q1='' q2='' prefix-2='' prefix-3='' q2='' prefix-3=''/>" 1 9 9 99 -7 51)
+    (fails-at? "<a prefix-1='' q1='' q2='' prefix-2='' prefix-3='' prefix-3='' q2=''/>" 1 9 9 99 -7 51)
+    ;; The spans of the last tag stay whole: ends are put back after the sort.
+    (equal (spans "<a ccc='' a='' dddddddddd='' bb=''/>") (list 10 11 29 31 3 6 15 25 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
     ;; A malformed attribute is reported before a repeat in the same tag.
     (fails-at? "<a b='' b='' c/>" 1 9 9 9 -6 13)))
 
