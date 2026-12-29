@@ -150,12 +150,6 @@
               ((not (detach?)) 5)
               (t 0))))))))
 
-;; Independent w4b_leaf_mix reference in plain integer arithmetic: rotl64(a + b, 13) * 11400714819323198485 mod 2^64.
-(def- mix-ref ((a int) (b int)) -> int
-  (let ((x (mod (+ a b) 18446744073709551616)))
-    (mod (* (+ (mod (* x 8192) 18446744073709551616) (/ x 2251799813685248)) 11400714819323198485)
-         18446744073709551616)))
-
 ;; w4b_leaf_mix as an unsigned value (cs_probe4 returns it signed).
 (def- leaf-mix ((a int) (b int)) -> int !ffi
   (let ((r (u/lib-call2 15 a b))) (if (< r 0) (+ r 18446744073709551616) r)))
@@ -165,7 +159,7 @@
   (let* ((n (fx+ (fx* tid 1000) i)) (u (+ n 4611686018427387904)) (v (fx+ (fx* tid 100) i)))
     (u/set-fill (fx+ tid (fxshr i 4)))
     (cond
-      ((not (= (leaf-mix u 9) (mix-ref u 9))) 10)
+      ((not (= (leaf-mix u 9) (u/mix-ref u 9))) 10)
       ((not (= (leaf-read) 73)) 11)
       ((not (and (= (leaf-write out v) 1) (fx= (ffi-read-i32 out 0) v))) 12)
       ((not (= (nonleaf-alloc i) 2)) 13)

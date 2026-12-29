@@ -1,12 +1,12 @@
 ;;; tests/multi_target/cabi_host_build.aln -- Builds the runtime objects of the leaf_cabi hosts (x86-64: cabi_x64_rt.als;
-;;; freestanding AArch64: a64_host_rt.als, a64_sig_probe.als and cs_a64.S -DA64_HOST_RT) and the live Wave 4B host
-;;; host_w4b_a64.aln, for leaf_cabi_test.aln and a64_os_size_and_tramp_test.aln. Every function that runs a command returns
-;;; its #(rc stdout stderr), or that of the first command that failed.
+;;; Win64 code on x86-64: win64_imports.als; freestanding AArch64: a64_host_rt.als, a64_sig_probe.als and cs_a64.S
+;;; -DA64_HOST_RT) and the live Wave 4B host host_w4b_a64.aln, for leaf_cabi_test.aln and other multi-target suites. Every
+;;; function that runs a command returns its #(rc stdout stderr), or that of the first command that failed.
 
 (module cabi_host_build
   (import sh :as sh)
   (import str :as s)
-  (export x64-rt-obj a64-rt-obj a64-w4b-host a64-w4b-exe a64-w4b-run)
+  (export x64-rt-obj w64-link w64-run a64-rt-obj a64-w4b-host a64-w4b-exe a64-w4b-run)
 
   (type CmdResult (vec any))
 
@@ -30,6 +30,39 @@
   ;; Build the x86-64 platform object out.
   (def x64-rt-obj ((alien str) (out str)) -> CmdResult (!fs-ro !exec)
     (run (als-cmd alien "x86-64-linux" "cabi_x64_rt.als" out)))
+
+  ;; The libc functions that win64_imports.als may call, as --allow-extern-leaf wants them: arguments, then void if so.
+  (def- w64-externs () -> str
+    (cat "pthread_key_create:2,pthread_key_delete:1,pthread_getspecific:1,pthread_setspecific:2,pthread_self:0,"
+         "pthread_getattr_np:2,pthread_attr_getstack:3,pthread_attr_destroy:1:void,mmap:6,mprotect:3,madvise:3:void,write:3,"
+         "usleep:1:void,sched_yield:0:void,clock_gettime:2,getenv:1,strlen:1,strcmp:2,memcpy:3,malloc:1,free:1:void"))
+
+  ;; Linker flags that define the signature symbols of those functions, which only a Typed Alien-S definition has. o is the
+  ;; object's text and i the offset to search from.
+  (def- signature-flags ((o str) (i i64)) -> (list str)
+    (let ((k (string-find o "xa_leafsig_" i)))
+      (if (fx< k 0)
+        nil
+        (let* ((e (string-find o (bytes-byte 0) k)) (name (sub o k e)) (more (signature-flags o e)))
+          (if (s/starts-with name "xa_leafsig_w64_") more (cons (cat "-Wl,--defsym=" name "=0") more))))))
+
+  ;; Link the host of a Win64 COFF object: the emulated Win32 imports with the objects, sources and flags in parts.
+  (def w64-link ((alien str) (gcc str) (exe str) (parts (list str))) -> CmdResult (!fs-ro !exec)
+    (let* ((imp (cat exe ".imports.o"))
+           (r (run (append (als-cmd alien "x86-64-linux" "win64_imports.als" imp)
+                     (list "--allow-tls" "--allow-extern-leaf" (w64-externs))))))
+      (if (not (ok? r))
+        r
+        (run (append (append (list gcc "-o" exe) parts)
+               (append (cons imp (signature-flags (read-file imp) 0)) (list "-lm" "-pthread")))))))
+
+  ;; Run a Win64 host with each of four fills for win64_adapter.aln, up to the first failure: 0, an unmapped address that is
+  ;; ruinous as a size, one with the tag of a pair, and 0x0c00000000003007, which has high bits, flag bits and a nil tag and
+  ;; is no address at all.
+  (def w64-run ((exe str) (args (list str))) -> CmdResult (!fs-ro !exec)
+    (run-all (map-cmds (list "0" "1073741832" "1073741825" "864691128455147527") (cons exe args)) (vec 0 "" "")))
+  (def- map-cmds ((fills (list str)) (cmd (list str))) -> (list (list any))
+    (if (null fills) nil (cons (append (list "env" (cat "W64_FILL=" (car fills))) cmd) (map-cmds (cdr fills) cmd))))
 
   ;; Build _start, threads, TLS and the signal probe into the single object out.
   (def a64-rt-obj ((alien str) (clang str) (lld str) (out str)) -> CmdResult (!fs-ro !exec)

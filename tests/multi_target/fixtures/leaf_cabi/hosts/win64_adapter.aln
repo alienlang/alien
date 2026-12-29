@@ -1,0 +1,227 @@
+;;; Joins the two x86-64 calling conventions in a Linux host that runs Win64 code: w64-enter calls a Win64 function from
+;;; Alien, and coff-sysv-entry gives a System V function an entry that Win64 code can call. Both are machine code written
+;;; into one block of memory. Links with win64_imports.als, the emulated Win32 functions.
+;;;
+;;; The adapter holds the tested code to its calling convention:
+;;; - It writes the fill word to 4 KiB of dead stack, the shadow space and every scratch register without an argument or
+;;;   result, and sets the flags from it, before each call and after each import. So code that reads leftovers gets the
+;;;   fill, by default 1 GiB + 8: unmapped as an address, ruinous as a size. A fault may need another value to show, so the
+;;;   suites run each host with several in the environment variable W64_FILL (w64-run in cabi_host_build.aln).
+;;; - rbx, rbp, rsi, rdi, r12 to r15 and xmm6 to xmm15 hold distinct multiples of 8 above the fill during a call, or all 0
+;;;   for a fill of 0. If one of them, a control bit of MXCSR, rsp or the 96 KiB of the caller's frame above the arguments
+;;;   (the canary) differs afterwards, or an import is called with a misaligned stack, the process dies there with SIGILL.
+;;; - Four successive calls have different stack depths, so that a frame address kept from an earlier call is wrong.
+
+(module win64_adapter
+  (export w64-enter w64-double coff-sysv-entry w64-import w64-own-import w64-fill-word x64-code! x64-hex!)
+
+  (extern-c c-adapter "w64_adapter" ((p c-ptr)) -> c-ptr)
+  (extern-c c-block-map "w64_mmap_rwx" ((n u64)) -> c-ptr)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-atol "atol" ((s c-ptr)) -> i64)
+  (extern-c c-extra-fn "w64_extra_fn" ((nm c-ptr)) -> c-ptr)
+  (extern-c c-import-fn "w64_import_fn" ((i i64)) -> c-ptr)
+
+  ;; ---- Assembling ----
+
+  ;; Instructions are lists of bytes, strings of hexadecimal bytes, and 8-byte addresses.
+  (def- nib ((c i64)) -> i64 (if (fx< c 58) (fx- c 48) (fx- c 55)))
+  ;; Write the bytes of h from offset i on at p; returns the address after them.
+  (def x64-hex! ((p int) (h str) (i i64)) -> int !ffi
+    (if (fx>= i (len h))
+      p
+      (progn (ffi-write-u8 p 0 (fx+ (fx* 16 (nib (byte h i))) (nib (byte h (fx+ i 1))))) (x64-hex! (+ p 1) h (fx+ i 3)))))
+  (def- bytes! ((p int) (bs (list i64))) -> int !ffi
+    (if (null bs) p (progn (ffi-write-u8 p 0 (car bs)) (bytes! (+ p 1) (cdr bs)))))
+  ;; Write the instructions xs at p; returns the address after them.
+  (def x64-code! ((p int) (xs (list any))) -> int !ffi
+    (cond
+      ((null xs) p)
+      ((stringp (car xs)) (x64-code! (x64-hex! p (car xs) 0) (cdr xs)))
+      ((pairp (car xs)) (x64-code! (bytes! p (car xs)) (cdr xs)))
+      (t (ffi-write-ptr p 0 (car xs)) (x64-code! (+ p 8) (cdr xs)))))
+
+  ;; movups between xmm n to 15 and the 16-byte slots at r11; op is 16 to load and 17 to store.
+  (def- xmms ((op i64) (n i64)) -> (list any)
+    (if (fx> n 15)
+      nil
+      (cons (list (if (fx< n 8) 65 69) 15 op (fx+ 131 (fx* 8 (fxand n 7))) (fx* 16 (fx- n 6)) 0 0 0) (xmms op (fx+ n 1)))))
+  ;; mov between the general registers rs and the 8-byte slots at r11 + o; op is 139 to load and 137 to store.
+  (def- gprs ((op i64) (o i64) (rs (list i64))) -> (list any)
+    (if (null rs)
+      nil
+      (cons (list (if (fx< (car rs) 8) 73 77) op (fx+ 131 (fx* 8 (fxand (car rs) 7))) o 0 0 0)
+            (gprs op (fx+ o 8) (cdr rs)))))
+  ;; Load or store the 224 bytes of registers that a Win64 function must preserve.
+  (def- preserved ((xop i64) (gop i64)) -> (list any) (append (xmms xop 6) (gprs gop 160 '(3 5 6 7 12 13 14 15))))
+
+  ;; ---- The two adapters ----
+
+  ;; Overwrite the 4 KiB below rsp with rax. Clobbers rdi and rcx.
+  (def- scrub () -> (list any)
+    (list "48 81 EC 00 10 00 00"       ; sub rsp, 4096
+          "48 89 E7 B9 00 02 00 00"    ; mov rdi, rsp; mov ecx, 512
+          "F3 48 AB"                   ; rep stosq
+          "48 81 C4 00 10 00 00"))     ; add rsp, 4096
+  ;; Set xmm0 to xmm5 to rax with movq.
+  (def- fill-xmms () -> str
+    "66 48 0F 6E C0 66 48 0F 6E C8 66 48 0F 6E D0 66 48 0F 6E D8 66 48 0F 6E E0 66 48 0F 6E E8")
+  ;; Die unless the last comparison was equal.
+  (def- or-die () -> str "74 02 0F 0B") ; je +2; ud2
+
+  ;; w64-enter(fn, a0, ..., a11) for System V callers. A double is passed as its bits, and w64-double marks it when it is one
+  ;; of a0 to a3, so that only its xmm register gets it. The other register of each position holds the fill. rax and xmm0
+  ;; come back as fn left them. d is the address of the fill word, d + 24 that of the word that fills the canary and d + 64
+  ;; that of the pattern. rsp + these offsets during the call: 0 shadow space, 32 a4 to a11, 96 the canary, 98400 fn, 98408
+  ;; MXCSR, 98412 the extra depth, 98416 the registers.
+  (def- enter-code ((d int)) -> (list any)
+    (append
+      (list "55 53 41 54 41 55 41 56 41 57"       ; push rbp, rbx, r12, r13, r14, r15
+            "48 89 E5 49 BA" d "49 8B 02"         ; mov rbp, rsp; mov r10, d; mov rax, [r10]
+            "41 8B 5A 10 41 83 42 10 10 83 E3 30" ; mov ebx, [r10+16]; add dword [r10+16], 16; and ebx, 48
+            "48 81 EC 78 81 01 00 48 29 DC"       ; sub rsp, 98680; sub rsp, rbx
+            "48 89 BC 24 60 80 01 00"             ; mov [rsp+98400], rdi
+            "0F AE 9C 24 68 80 01 00"             ; stmxcsr [rsp+98408]
+            "89 9C 24 6C 80 01 00"                ; mov [rsp+98412], ebx
+            "49 89 CC 49 89 F5 49 89 D6")         ; mov r12, rcx; mov r13, rsi; mov r14, rdx
+      (append (scrub)
+        (append
+          (list "48 89 E7 B9 04 00 00 00 F3 48 AB"      ; mov rdi, rsp; mov ecx, 4; rep stosq
+                "4C 89 4C 24 20"                  ; mov [rsp+32], r9
+                "48 8D 7C 24 28 48 8D 75 38"      ; lea rdi, [rsp+40]; lea rsi, [rbp+56]: a5
+                "B9 07 00 00 00 F3 48 A5"         ; mov ecx, 7; rep movsq
+                "48 89 C3 48 A1" (+ d 24)         ; mov rbx, rax; mov rax, [d+24]
+                "B9 00 30 00 00 F3 48 AB 48 89 D8"      ; mov ecx, 12288; rep stosq; mov rax, rbx
+                "4C 89 E9 4C 89 F2"               ; mov rcx, r13; mov rdx, r14
+                "4D 89 C1 4D 89 E0"               ; mov r9, r8; mov r8, r12
+                (fill-xmms)
+                "F6 84 24 67 80 01 00 01 74 08"   ; test byte [rsp+98407], 1; je +8
+                "66 48 0F 6E C1 48 89 C1"         ; movq xmm0, rcx; mov rcx, rax
+                "F6 84 24 67 80 01 00 02 74 08"   ; test byte [rsp+98407], 2; je +8
+                "66 48 0F 6E CA 48 89 C2"         ; movq xmm1, rdx; mov rdx, rax
+                "F6 84 24 67 80 01 00 04 74 08"   ; test byte [rsp+98407], 4; je +8
+                "66 49 0F 6E D0 49 89 C0"         ; movq xmm2, r8; mov r8, rax
+                "F6 84 24 67 80 01 00 08 74 08"   ; test byte [rsp+98407], 8; je +8
+                "66 49 0F 6E D9 49 89 C1"         ; movq xmm3, r9; mov r9, rax
+                "C6 84 24 67 80 01 00 00"         ; mov byte [rsp+98407], 0
+                "4D 8D 5A 40")                    ; lea r11, [r10+64]
+          (append (preserved 16 139)
+            (append
+              (list "49 89 C2 49 89 C3 48 85 C0"  ; mov r10, rax; mov r11, rax; test rax, rax
+                    "FF 94 24 60 80 01 00"        ; call [rsp+98400]
+                    "4C 8D 9C 24 70 80 01 00")    ; lea r11, [rsp+98416]
+              (append (preserved 17 137) (check-code d))))))))
+
+  ;; The end of enter-code, after fn has returned and its registers are at r11.
+  (def- check-code ((d int)) -> (list any)
+    (list "48 BE" (+ d 64)                        ; mov rsi, d + 64
+          "4C 89 DF B9 E0 00 00 00 F3 A6" (or-die)      ; mov rdi, r11; mov ecx, 224; repe cmpsb
+          "48 89 C2 48 A1" (+ d 24)               ; mov rdx, rax; mov rax, [d+24]
+          "48 8D 7C 24 60 B9 00 30 00 00"         ; lea rdi, [rsp+96]; mov ecx, 12288
+          "F3 48 AF" (or-die) "48 89 D0"          ; repe scasq; mov rax, rdx
+          "0F AE 5C 24 60 8B 4C 24 60"            ; stmxcsr [rsp+96]; mov ecx, [rsp+96]
+          "33 8C 24 68 80 01 00"                  ; xor ecx, [rsp+98408]
+          "F7 C1 C0 FF 00 00" (or-die)            ; test ecx, 0xffc0: all but the status flags
+          "8B 8C 24 6C 80 01 00"                  ; mov ecx, [rsp+98412]
+          "48 8D A4 0C 78 81 01 00"               ; lea rsp, [rsp+rcx+98680]
+          "41 5F 41 5E 41 5D 41 5C 5B 5D C3"))    ; pop r15, r14, r13, r12, rbx, rbp; ret
+
+  ;; Call from Win64 code to the System V function in r10, with up to four integer arguments and an integer result.
+  (def- leave-code ((d int)) -> (list any)
+    (append
+      (append
+        (list "56 57 48 81 EC A8 00 00 00"        ; push rsi, rdi; sub rsp, 168
+              "40 F6 C4 0F" (or-die)              ; test spl, 15
+              "49 89 E3")                         ; mov r11, rsp
+        (append (xmms 17 6)
+          (list "48 89 CF 48 89 D6 4C 89 C2 4C 89 C9"   ; mov rdi, rcx; mov rsi, rdx; mov rdx, r8; mov rcx, r9
+                "41 FF D2 49 89 E3")))            ; call r10; mov r11, rsp
+      (append (xmms 16 6)
+        (append
+          (list "48 89 C2 49 BA" d "49 8B 02"     ; mov rdx, rax; mov r10, d; mov rax, [r10]
+                "48 81 C4 A8 00 00 00")           ; add rsp, 168, so that the scrub covers the saved registers
+          (append (scrub)
+            (list "48 8D 7C 24 18"                ; lea rdi, [rsp+24]: the shadow space
+                  "B9 04 00 00 00 F3 48 AB"       ; mov ecx, 4; rep stosq
+                  "48 89 C1 49 89 C0 49 89 C1"    ; mov rcx, rax; mov r8, rax; mov r9, rax
+                  "49 89 C2 49 89 C3 48 85 C0"    ; mov r10, rax; mov r11, rax; test rax, rax
+                  (fill-xmms)
+                  "48 8B 7C 24 10 48 89 7C 24 A0" ; mov rdi, [rsp+16]; mov [rsp-96], rdi: the return address
+                  "5F 5E 48 89 04 24"             ; pop rdi, rsi; mov [rsp], rax
+                  "48 89 44 24 F8 48 89 44 24 F0" ; mov [rsp-8], rax; mov [rsp-16], rax
+                  "48 92 48 8D 64 24 08"          ; xchg rax, rdx; lea rsp, [rsp+8]
+                  "FF 64 24 88"))))))             ; jmp [rsp-120]
+
+  ;; ---- The block ----
+
+  ;; Offsets in the block: the enter code at 0, the leave code at 1024, a lone `ret` at 1536, the 16-byte entries from 1552,
+  ;; the fill word at 4096, the number of entries at 4104, 16 times the number of calls at 4112, the word that fills the
+  ;; canary at 4120 and the register pattern at 4160. The canary's word is 0 for a fill of 0 and else a pair at an unmapped
+  ;; address. int3 fills the rest of the code.
+  (def- block () -> int !ffi (let ((b (c-adapter 0))) (if (= b 0) (c-adapter (new-block (c-block-map 8192))) b)))
+  (def- new-block ((b int)) -> int !ffi
+    (if (= b 0) (error "WIN64_FAIL: no memory for the calling convention adapter") 0)
+    (ffi-memset b 204 4096)
+    (x64-code! b (enter-code (+ b 4096)))
+    (x64-code! (+ b 1024) (leave-code (+ b 4096)))
+    (x64-code! (+ b 1536) (list "C3"))
+    (let* ((env (c-getenv "W64_FILL")) (fill (if (= env 0) 1073741832 (c-atol env))))
+      (ffi-write-i64 b 4096 fill)
+      (ffi-write-i64 b 4104 0)
+      (ffi-write-i64 b 4112 0)
+      (ffi-write-i64 b 4120 (if (fx= fill 0) 0 1515870809))
+      (pattern! (+ b 4160) fill (if (fx= fill 0) 0 8) 28)
+      b))
+  ;; Write n numbers that start with v + step and grow by step.
+  (def- pattern! ((p int) (v i64) (step i64) (n i64)) -> i64 !ffi
+    (if (fx= n 0) 0 (progn (ffi-write-i64 p 0 (fx+ v step)) (pattern! (+ p 8) (fx+ v step) step (fx- n 1)))))
+
+  ;; Address of the word that fills dead stack and scratch registers.
+  (def w64-fill-word () -> int !ffi (+ (block) 4096))
+  ;; Function fn with argument i of a0 to a3 marked as a double.
+  (def w64-double ((fn int) (i i64)) -> int (+ fn (* 72057594037927936 (fxshl 1 i))))
+  ;; Address of the enter code.
+  (def w64-enter () -> int !ffi (block))
+
+  ;; Win64 entry of System V function fn, always the same one.
+  (def coff-sysv-entry ((fn int)) -> int !ffi (let ((b (block))) (entry b (+ b 1552) (ffi-read-i64 b 4104) fn)))
+  ;; Entry of fn among the n entries from p on, or a new one after them.
+  (def- entry ((b int) (p int) (n i64) (fn int)) -> int !ffi
+    (cond
+      ((fx> n 0) (if (= (ffi-read-ptr p 2) fn) p (entry b (+ p 16) (fx- n 1) fn)))
+      ((> (+ p 16) (+ b 4096)) (error "WIN64_FAIL: too many Win64 entries"))
+      (t (ffi-write-i64 b 4104 (fx+ (ffi-read-i64 b 4104) 1))
+         (ffi-write-i32 (x64-code! p (list "49 BA" fn "E9")) 0 (- (+ b 1024) (+ p 15)))   ; mov r10, fn; jmp leave
+         p)))
+
+  ;; ---- Imports ----
+
+  ;; The emulated functions in the order of `imports` in win64_imports.als.
+  (def- import-names () -> (list str)
+    (list "GetLastError" "SetLastError" "TlsAlloc" "TlsFree" "TlsGetValue"
+          "TlsSetValue" "AcquireSRWLockExclusive" "ReleaseSRWLockExclusive" "SleepConditionVariableSRW" "WakeAllConditionVariable"
+          "CloseHandle" "CreateFileW" "ReadFile" "WriteFile" "GetStdHandle"
+          "SetStdHandle" "VirtualAlloc" "VirtualFree" "VirtualProtect"
+          "ExitProcess" "GetCurrentThreadId" "GetCurrentThreadStackLimits" "GetEnvironmentVariableA"
+          "GetProcessTimes" "GetThreadTimes" "MultiByteToWideChar" "GetSystemTimePreciseAsFileTime" "SetFilePointerEx" "SwitchToThread"
+          "WSAGetLastError" "VirtualQuery" "WSAPoll" "closesocket" "sendto" "recvfrom"
+          "QueryPerformanceFrequency" "QueryPerformanceCounter" "Sleep" "CreateThread" "WaitForSingleObject" "GetSystemInfo"
+          "BCryptGenRandom" "CompareStringOrdinal" "FindClose" "FindFirstFileW" "GetFileInformationByHandle"
+          "GetFileInformationByHandleEx" "GetFileType" "GetFinalPathNameByHandleW" "GetFullPathNameW" "ReOpenFile"
+          "SetFileInformationByHandle" "WaitNamedPipeW"))
+  (def- index-of ((nm str) (ns (list str)) (i i64)) -> i64
+    (cond ((null ns) -1) ((equal (car ns) nm) i) (t (index-of nm (cdr ns) (fx+ i 1)))))
+
+  ;; Win64 entry of the emulated function nm, or 0. The pages that __chkstk would touch need no help on Linux, and it must
+  ;; keep every register.
+  (def w64-own-import ((nm str)) -> int !ffi
+    (let ((i (index-of nm (import-names) 0)))
+      (cond
+        ((equal nm "__chkstk") (+ (block) 1536))
+        ((fx< i 0) 0)
+        (t (coff-sysv-entry (c-import-fn i))))))
+
+  ;; Win64 entry of the import whose name is the C string p, or 0. Imports added with w64_register_extra come first.
+  (def w64-import ((p int)) -> int !ffi
+    (let ((extra (c-extra-fn p)))
+      (if (= extra 0) (w64-own-import (or (ffi-read-cstr p 256) "")) extra))))
