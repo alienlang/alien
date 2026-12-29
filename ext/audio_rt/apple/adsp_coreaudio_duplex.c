@@ -48,7 +48,7 @@ int adsp_ca_duplex_ctx_init(struct adsp_ca_duplex_ctx *ctx, const struct adsp_ke
   const uint64_t px[] = {(uintptr_t)slab, (uintptr_t)pull_capture, (uintptr_t)pull_user, (uintptr_t)far_fifo,
                          (uintptr_t)send_fifo, (uintptr_t)stats, (uintptr_t)dstats};
   if (!adsp_validate_kernel_vtable(vt, h_max) ||
-      !adsp_s_cad_setup(BYTES(ctx), (const uint8_t *)vt, sizeof(*vt), px, cap_chans, far_chans, spk_chans, send_chans,
+      !adsp_s_cad_setup(BYTES(ctx), BYTES(vt), px, cap_chans, far_chans, spk_chans, send_chans,
                         vt->channels_in(), vt->channels_out(), h_max, sample_rate, vt->max_frames())) return -1;
   for (int64_t i = 0; i < DUPLEX_BUFS; i++) {
     void *buf = calloc((size_t)adsp_s_cad_scratch_n(ctx, i), sizeof(float));
@@ -71,16 +71,15 @@ int32_t adsp_ca_duplex_render_callback(struct adsp_ca_duplex_ctx *ctx, uint32_t 
   ADSP_RT_SCOPE_ENTER();
   int took_gap = 0, gate = DUPLEX_UNREADY;
   if (ctx && adsp_gate_is_ready(&ctx->gate)) gate = (int)adsp_gate_try_enter(&ctx->gate, &took_gap);
-  struct adsp_shim_stats *stats = ctx ? ctx->stats : NULL;
-  int32_t status = adsp_s_cad_admit(ctx, BYTES(stats), flags, ts, io_data, frames, gate, took_gap);
+  int32_t status = adsp_s_cad_admit(ctx, BYTES(ctx ? ctx->stats : NULL), flags, ts, io_data, frames, gate, took_gap);
   if (status > 0) { /* 1 renders, 2 renders with frame zero invalid. */
-    adsp_shim_stats_record_frames(stats, frames);
+    adsp_shim_stats_record_frames(ctx ? ctx->stats : NULL, frames);
     const float *in_ptrs[ADSP_CA_MAX_CHANS];
     float *out_ptrs[ADSP_CA_MAX_CHANS]; /* The capture planes first, then the kernel's outputs. */
     adsp_s_sh_fill_ptrs((uint64_t *)(void *)out_ptrs, (int64_t)(uintptr_t)ctx->cap_buf, ctx->cap_chans,
                         (int64_t)ctx->h_max * 4, 0);
     int32_t failed = ctx->pull_capture(ctx->pull_user, frames, ts, out_ptrs, ctx->cap_chans);
-    adsp_s_cad_capture(ctx, frames, failed, status - 1);
+    adsp_s_cad_capture(ctx, frames, failed, status);
     uint32_t got_far = adsp_fifo_pop(ctx->far_fifo, ctx->far_ilv_buf, frames), done = 0u, chunk;
     adsp_s_cad_far(ctx, BYTES(ctx->dstats), frames, got_far);
     while ((chunk = adsp_s_cad_chunk(BYTES(ctx), io_data, (uint64_t *)(void *)in_ptrs, (uint64_t *)(void *)out_ptrs,
