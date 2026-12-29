@@ -3,6 +3,7 @@
 ;;; The link, run, and fault bodies live by topic under tests/game/android_game_mods/; this facade keeps the entry drivers.
 
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import str :as s)
 (import android_game_mods.build_mocks :only (build-mocks))
 
@@ -11,7 +12,7 @@
   (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
          (machine (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
          (arch (cond ((equal machine "x86_64") "x86-64") ((equal machine "aarch64") "aarch64") (t "")))
-         (cc (sh/which "cc")))
+         (cc (ch/cc-command)))
     (if (or (not (equal os "Linux")) (equal arch "") (null cc))
       (progn (print "[SKIP] Android mocks: Linux x86-64 or AArch64 and cc required") 0)
       (sh/with-temp-dir "ag-android-" (lambda ((wd str)) -> i64 (build-mocks cc wd arch))))))

@@ -11,13 +11,14 @@
 ;;; The last line is APPLE_HOST_TEST_OK.
 
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import str :as s)
 (import apple_host_mods.faults :only (run-driver faults alive))
 (import apple_host_mods.build :only (leaf pin step build-all build-games))
 (import apple_host_mods.swift_check :only (check-swift))
 
 ;; Build everything, then run the driver and the faults. Returns the number of failures.
-(def- run-all ((wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-all ((wd str) (cc (list str))) -> i64 (!io !fs !fs-ro !exec)
   (if (not (and (build-all wd (list "x86-64-none" "aarch64-none" "aarch64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-darwin"))
                 (build-games wd)
                 (check-swift wd)
@@ -35,10 +36,10 @@
 
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang") ""))
+  (let ((cc (ch/cc-command))
         (u (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
     (cond
-      ((or (equal cc "") (not (equal u "Linux x86_64")))
+      ((or (null cc) (not (equal u "Linux x86_64")))
        (progn (print "[SKIP] apple_host_test: needs Linux on x86-64 and a C compiler") (print "APPLE_HOST_TEST_OK") 0))
       ((fx= (sh/with-temp-dir "ag-apple-host" (lambda ((wd str)) -> i64 (run-all wd cc))) 0)
        (progn (print "APPLE_HOST_TEST_OK") 0))

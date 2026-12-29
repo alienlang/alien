@@ -7,7 +7,7 @@
   (import android_game_mods.link_and_run :only (checked run-mocks compile-game link-native))
 
   ;; Play the default native entry on a tagged heap. The Wasm entry of the same game must fail to boot here.
-  (def check-native-game ((cc str) (wd str) (bridge str) (arch str)) -> i64 (!io !exec !try)
+  (def check-native-game ((cc (list str)) (wd str) (bridge str) (arch str)) -> i64 (!io !exec !try)
     (let ((target (cat arch "-linux"))
           (game (sh/path-join wd "game.o"))
           (wasm-game (sh/path-join wd "wasm-game.o")))

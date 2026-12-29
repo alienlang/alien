@@ -7,7 +7,7 @@
   (import android_game_mods.link_and_run :only (link-mocks run-mocks compile-bridge))
 
   ;; Retain the sanitizer regression test for a one-byte-short JNI allocation.
-  (def check-asan ((cc str) (wd str) (src str) (bridge str) (target str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (def check-asan ((cc (list str)) (wd str) (src str) (bridge str) (target str)) -> i64 (!io !fs !fs-ro !exec !try)
     (let* ((flags (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-no-pie"))
            (bin (link-mocks cc wd bridge "asan" flags nil))
            (_ (run-mocks nil bin "test_android_jni_lifecycle" nil))
@@ -26,7 +26,7 @@
           (error (cat "ASan missed the short JNI buffer\n" (at r 1) (at r 2)))))))
 
   ;; Compile a single planted source fault and require a named behavioral failure.
-  (def check-fault ((cc str) (wd str) (jni str) (target str) (file str)
+  (def check-fault ((cc (list str)) (wd str) (jni str) (target str) (file str)
                    (old str) (new str) (name str) (expected str) (tagged-arch (? str))) -> i64 (!io !fs !fs-ro !exec !try)
     (let* ((mut-dir (sh/path-join wd name))
            (_ (sh/mkdir-p mut-dir))
@@ -44,7 +44,7 @@
           (error (cat "Fault was not caught: " name "\n" (at r 1) (at r 2)))))))
 
   ;; Plant one fault each in the attribute layout, the shader text and two failure unwinds.
-  (def check-gl-setup-faults ((cc str) (wd str) (jni str) (target str) (arch str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (def check-gl-setup-faults ((cc (list str)) (wd str) (jni str) (target str) (arch str)) -> i64 (!io !fs !fs-ro !exec !try)
     (let ((gles "ext/game/android/jni/alien_game_gles3.aln"))
       (check-fault cc wd jni target gles "(gl-attrib 1 4 5126 nil 28 12)" "(gl-attrib 1 4 5126 nil 28 16)"
                    "gles3-attrib" "GLES3 setup transcript: success" nil)
@@ -57,7 +57,7 @@
 
   ;; Drop one entry check each: the sound and display-list length limits, the program and viewport checks of a
   ;; draw, and the exception check on a finished frame.
-  (def check-guard-faults ((cc str) (wd str) (jni str) (target str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (def check-guard-faults ((cc (list str)) (wd str) (jni str) (target str)) -> i64 (!io !fs !fs-ro !exec !try)
     (let ((gles "ext/game/android/jni/alien_game_gles3.aln"))
       (check-fault cc wd jni target jni "(guard/g18-jni-pcm-len-ok? n)" "(guard/g18-jni-agdl-retry-ok? n)"
                    "jni-pcm-limit" "[FAIL] test_android_jni_lifecycle: PCM length endpoints" nil)
@@ -72,7 +72,7 @@
 
   ;; Require the lifecycle to pass on tagged heap pointers, and to fail when any one of the three handle
   ;; signatures goes back to a checked i64.
-  (def check-tagged-handles ((cc str) (wd str) (bridge str) (arch str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (def check-tagged-handles ((cc (list str)) (wd str) (bridge str) (arch str)) -> i64 (!io !fs !fs-ro !exec !try)
     (let* ((src "ext/game/android/jni/alien_game_jni.aln")
            (target (cat arch "-linux")))
       (run-mocks nil (link-mocks cc wd bridge "tagged" nil arch) "test_android_jni_lifecycle"

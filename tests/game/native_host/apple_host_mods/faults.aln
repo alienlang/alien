@@ -8,8 +8,8 @@
   (export run-driver faults alive)
 
   ;; Link the driver with one build of the leaf and return the last line it prints, after its exit code if that is not 0.
-  (def run-driver ((wd str) (cc str) (stem str)) -> str (!io !fs-ro !exec)
-    (if (not (step (cat "link " stem) (list cc (cat wd "/driver.o") (cat wd "/slot.o") (cat wd "/agdl_x86-64-none.o") (cat wd "/" stem ".o") "-lm" "-o" (cat wd "/" stem))))
+  (def run-driver ((wd str) (cc (list str)) (stem str)) -> str (!io !fs-ro !exec)
+    (if (not (step (cat "link " stem) (append cc (list (cat wd "/driver.o") (cat wd "/slot.o") (cat wd "/agdl_x86-64-none.o") (cat wd "/" stem ".o") "-lm" "-o" (cat wd "/" stem)))))
       "no program"
       (let* ((r (sh/exec-timeout 20 nil (list (cat wd "/" stem)) "")) (ls (s/split-lines (s/trim (at r 1)))) (last (if (null ls) "" (car (reverse ls)))))
         (if (fx= (at r 0) 0) last (cat "exit " (str (at r 0)) ": " last)))))
@@ -77,7 +77,7 @@
       (list "override flags" "(put-u32! agov 4 65537)" "(put-u32! agov 4 1)")))
 
   ;; Build and run each fault. Returns how many survived or could not be built.
-  (def alive ((wd str) (cc str) (src str) (fs (list (list str))) (n i64)) -> i64 (!io !fs !fs-ro !exec)
+  (def alive ((wd str) (cc (list str)) (src str) (fs (list (list str))) (n i64)) -> i64 (!io !fs !fs-ro !exec)
     (if (null fs) n
       (let* ((f (car fs)) (changed (patch-once src (nth 1 f) (nth 2 f))) (path (cat wd "/fault.als"))
              (got (if (null changed) "its text is missing or repeated"

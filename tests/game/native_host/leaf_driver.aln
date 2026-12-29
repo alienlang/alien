@@ -9,12 +9,13 @@
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
 
 ;; Run every family, then print the case count.
 (def main () -> i64 (!io !ffi)
-  (let ((m (c-calloc 1 524292)))
-    (if (and (not (= m 0))
-             (check-unknown-sizes) (check-sizes (edges) 3000 77) (check-frame-edges m) (check-list-edges m)
-             (check-frames m 3986 1234))
-      (progn (print "LEAF_OK cases=16140") 0)
-      1)))
+  (let* ((m (c-calloc 1 524292))
+         (ok (and (not (= m 0))
+                  (check-unknown-sizes) (check-sizes (edges) 3000 77) (check-frame-edges m) (check-list-edges m)
+                  (check-frames m 3986 1234))))
+    (c-free m)
+    (if ok (progn (print "LEAF_OK cases=16140") 0) 1)))

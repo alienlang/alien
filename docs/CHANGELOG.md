@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Embedded database tests compile every public header declaration with typed C11 consumers, keep reactive handles
+  as unsigned pointers, and distinguish missing external toolchains from failed library builds. DB fixture discovery
+  runs all suites. Native game drivers honor compiler argument lists and release their buffers; the Android tagged
+  allocator enters only after its shared runtime has initialized.
 - **`make compiler-fast` links again:** `alien-link` wrote every ELF file from one string, so it stopped with `String length
   limit exceeded` when the per-module compiler grew past 64 MiB. It now writes a larger image in blocks of 32 MiB. The
   compiler also expands all of its own macros on the host again. The packed runtime tables had sent its whole macro wave

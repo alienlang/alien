@@ -40,8 +40,8 @@
   ;; Link one driver with its C files. The files and flags may carry a mutant or a sanitizer.
   (def link ((e Env) (drv str) (bin str) (files (list str)) (objs (list str)) (extra (list str))) -> bool (!io !exec)
     (step (cat "link " bin)
-          (append (list (Env-cc e) "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-include" (w e "prelude.h") (cat "-I" (Env-wd e))
-                        (cat "-I" (Env-root e) "/ext/game/native"))
+          (append (append (Env-cc e) (list "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" (Env-wd e))
+                                          (cat "-I" (Env-root e) "/ext/game/native")))
                   (append (c-flags drv) (append extra (append files (append objs (list "-pthread" "-lm" "-o" (w e bin)))))))))
 
   ;; Cut text to n bytes.

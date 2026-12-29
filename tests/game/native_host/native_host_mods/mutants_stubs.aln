@@ -13,7 +13,7 @@
   ;; Make an empty shared library that exports names, for a link that never calls into it.
   (def stub-library ((e Env) (name str) (names (list str))) -> bool (!io !exec)
     (step (cat "stub " name)
-          (append (list (Env-cc e) "-shared" "-x" "assembler" "/dev/null")
+          (append (append (Env-cc e) (list "-shared" "-x" "assembler" "/dev/null"))
                   (append (defsyms names) (list "-o" (w e (cat "lib" name ".so")))))))
 
   ;; GLES3 entry points the Android renderer calls. A new one belongs here as well as in the mock driver.

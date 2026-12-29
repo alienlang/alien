@@ -33,6 +33,9 @@
       (checked (list "build/alien" "--target" target "--lib" "--lib-shared-rt" "--lib-prefix" "tagged_heap_"
                      "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
                      "--file" "tests/game/android_tagged_heap.aln" "--out-obj" heap))
+      (checked (list "build/alien" "--alien-s" "--target" target "-O2" "--allow-static-mut" "--verify-ir"
+                     "--allow-extern-leaf" "tagged_real_malloc:1:gpr:0,tagged_real_calloc:2:gpr:0,tagged_real_free:1:void,tagged_malloc:1:gpr:0,tagged_calloc:2:gpr:0,tagged_free:1:void"
+                     "--file" "tests/game/android_tagged_gate.aln" "--out-obj" (sh/path-join wd "tagged_gate.o")))
       (if (equal arch "x86-64")
         (checked (list "build/alien" "--alien-s" "--target" target "-O2" "--allow-static-mut" "--allow-syscall"
                        "--trap-mode" "inline" "--verify-ir" "--file" "tests/game/android_tbi_s.aln"

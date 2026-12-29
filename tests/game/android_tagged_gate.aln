@@ -1,0 +1,28 @@
+;;; Keep allocator interposition outside the Alien runtime until its first entry has initialized it.
+;;; pthread_atfork can allocate during that entry; sending it through a hosted wrapper would recurse.
+
+(static-i64 armed 0)
+(extern-leaf tagged_real_malloc ((n i64)) -> i64)
+(extern-leaf tagged_real_calloc ((n i64) (size i64)) -> i64)
+(extern-leaf tagged_real_free ((p i64)) -> void)
+(extern-leaf tagged_malloc ((n i64)) -> i64)
+(extern-leaf tagged_calloc ((n i64) (size i64)) -> i64)
+(extern-leaf tagged_free ((p i64)) -> void)
+
+;; Arm only after the hosted entry and fixture state are ready.
+(def tagged_arm ((enabled i64)) -> i64
+  (static-set! armed enabled)
+  (return 0))
+
+;; Runtime startup allocations use libc directly; armed driver allocations keep their tags.
+(def tagged_gate_malloc ((n i64)) -> i64
+  (return (if (= (static-get armed) 0) (call-leaf tagged_real_malloc n) (call-leaf tagged_malloc n))))
+
+;; Apply the same startup rule to zero-filled allocations.
+(def tagged_gate_calloc ((n i64) (size i64)) -> i64
+  (return (if (= (static-get armed) 0) (call-leaf tagged_real_calloc n size) (call-leaf tagged_calloc n size))))
+
+;; Pair each phase's allocation with its own free path.
+(def tagged_gate_free ((p i64)) -> i64
+  (if (= (static-get armed) 0) (call-leaf tagged_real_free p) (call-leaf tagged_free p))
+  (return 0))

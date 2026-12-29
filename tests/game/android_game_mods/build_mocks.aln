@@ -11,7 +11,7 @@
   (import android_game_mods.native_game :only (check-native-game))
 
   ;; Run the drivers, their planted faults, the real game, the tagged heap and the other architecture.
-  (def build-mocks ((cc str) (wd str) (arch str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (def build-mocks ((cc (list str)) (wd str) (arch str)) -> i64 (!io !fs !fs-ro !exec !try)
     (let* ((target (cat arch "-linux"))
            (src "ext/game/android/jni/alien_game_jni.aln")
            (bridge (sh/path-join wd "bridge.o")))
@@ -32,5 +32,5 @@
       (check-aarch64 wd arch)
       (let ((san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
         (if (eq (car san) 'ok)
-          (check-asan (cdr san) wd src bridge target)
+          (check-asan (list (cdr san)) wd src bridge target)
           (progn (print "[SKIP] Android mocks ASan+UBSan: sanitizer compiler unavailable") 0))))))

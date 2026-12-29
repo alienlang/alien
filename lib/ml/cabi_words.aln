@@ -1,0 +1,66 @@
+;;; Pure POSIX shell-word tokenizer shared by strict and gradual C-ABI runners.
+;;; No shell evaluation, filesystem access or dynamic-value aliases are needed.
+
+(module ml.cabi_words
+  (export WordsRes WordsOk WordsErr split-shell-words)
+
+  ;; A parsed argv or an explicit quoting error.
+  (data WordsRes
+    (WordsOk (words (list str)))
+    (WordsErr (msg str)))
+
+  ;; ASCII shell whitespace.
+  (def- sh-ws-byte? ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+  ;; Bytes escapable inside double quotes.
+  (def- sh-dq-esc-byte? ((c i64)) -> bool
+    (or (fx= c 34) (fx= c 92) (fx= c 36) (fx= c 96)))
+
+  ;; Linear-time affine tokenizer; modes are unquoted, single-quoted and double-quoted.
+  (def- split-sh-loop ((src str) (i i64) (n i64) (mode i64) (cur !strbuf) (has-tok bool) (acc (list str))) -> WordsRes
+    (if (fx>= i n)
+      (cond
+        ((fx= mode 1) (WordsErr "unterminated single quote"))
+        ((fx= mode 2) (WordsErr "unterminated double quote"))
+        (t (WordsOk (reverse (if has-tok (cons (strbuf-to-str cur) acc) acc)))))
+      (let ((c (char-code-at src i)))
+        (cond
+          ((fx= mode 1)
+           (if (fx= c 39)
+             (split-sh-loop src (fx+ i 1) n 0 cur t acc)
+             (split-sh-loop src (fx+ i 1) n 1 (strbuf-push-byte! cur c) t acc)))
+          ((fx= mode 2)
+           (cond
+             ((fx= c 34) (split-sh-loop src (fx+ i 1) n 0 cur t acc))
+             ((fx= c 92)
+              (if (fx< (fx+ i 1) n)
+                (let ((nx (char-code-at src (fx+ i 1))))
+                  (cond
+                    ((fx= nx 10) (split-sh-loop src (fx+ i 2) n 2 cur t acc))
+                    ((sh-dq-esc-byte? nx)
+                     (split-sh-loop src (fx+ i 2) n 2 (strbuf-push-byte! cur nx) t acc))
+                    (t (split-sh-loop src (fx+ i 2) n 2 (strbuf-push-byte! (strbuf-push-byte! cur 92) nx) t acc))))
+                (WordsErr "unterminated escape in double quote")))
+             (t (split-sh-loop src (fx+ i 1) n 2 (strbuf-push-byte! cur c) t acc))))
+          ((sh-ws-byte? c)
+           (if has-tok
+             (let ((tok (strbuf-to-str cur))
+                   ((nsb !strbuf) (strbuf-new 32)))
+               (split-sh-loop src (fx+ i 1) n 0 nsb nil (cons tok acc)))
+             (split-sh-loop src (fx+ i 1) n 0 cur nil acc)))
+          ((fx= c 39) (split-sh-loop src (fx+ i 1) n 1 cur t acc))
+          ((fx= c 34) (split-sh-loop src (fx+ i 1) n 2 cur t acc))
+          ((fx= c 92)
+           (if (fx< (fx+ i 1) n)
+             (let ((nx (char-code-at src (fx+ i 1))))
+               (if (fx= nx 10)
+                 (split-sh-loop src (fx+ i 2) n 0 cur has-tok acc)
+                 (split-sh-loop src (fx+ i 2) n 0 (strbuf-push-byte! cur nx) t acc)))
+             (WordsErr "trailing unescaped backslash")))
+          (t (split-sh-loop src (fx+ i 1) n 0 (strbuf-push-byte! cur c) t acc))))))
+
+  ;; Tokenize without expanding variables, substitutions or globs.
+  (def split-shell-words ((src str)) -> WordsRes
+    (let (((sb !strbuf) (strbuf-new 32)))
+      (split-sh-loop src 0 (len src) 0 sb nil nil))))

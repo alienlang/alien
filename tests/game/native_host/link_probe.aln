@@ -1,0 +1,4 @@
+;;; A real hosted object for the static AArch64 link preflight.
+
+;; Return the same zero status as the old abs(0) C probe.
+(def main () -> i64 0)
