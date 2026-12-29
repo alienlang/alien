@@ -19,6 +19,8 @@
 (import audio_rt.wasm_dec :as wd)
 (import audio_rt.wasm_audit_flow :as waf)
 (import audio_rt.wasm_audit :as wa)
+(import audio_rt.guards :as guards)
+(import audio_rt.regalloc_common :as ra)
 (import audio_rt.pack_common :as pc)
 (import audio_rt.emit_wasm :as ew)
 (import audio_rt.manifest :as man)
@@ -941,7 +943,71 @@
       ;; A biquad commit may read only the terms at 24 and 32 of its stage, and no other offset counts.
       ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 24)) 10) ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 32)) 10)
       ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 8)) -1) ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 16)) -1)
+      ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 40)) -1)
       ((rd (addr p wml "st0")) -1) ((w-put (addr p wml "st0")) -1))))
+
+;; A comparison inside a loop must keep the next write in its own local's half-open write slice.
+(def- test-flow-write-slices ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((w (addr p wml "st0"))
+         (is (lambda ((xs (list wd/WInsn)) (want (list str))) -> bool (flow-is p wml nil "process" xs want)))
+         (narrow (append (w-block) (w-get 1) (w-con 8) (w-op (we/OP-I32-GE-U)) (w-brif 0)))
+         (use (append (w-get 1) (w-con w) (w-add) (w-store 0))))
+    (and
+      ;; Local 1 has no write after its comparison, while local 2 has one inside the loop.
+      (is (append (w-con w) (w-set 1) narrow (w-loop) use (w-get 0) (w-set 2) (w-end) (w-end)) nil)
+      ;; A later local-1 write is outside the loop and must not invalidate the bounded use inside it.
+      (is (append (w-con w) (w-set 1) narrow (w-loop) use (w-end) (w-get 0) (w-set 1) (w-end)) nil)
+      ;; The same write inside the loop must erase the bound before the loop's first instruction.
+      (is (append (w-con w) (w-set 1) narrow (w-loop) use (w-get 0) (w-set 1) (w-end) (w-end)) (unproven))
+      ;; A merged heap may still name an earlier write. Its exhausted local-1 slice cannot borrow local 2's write.
+      (is (append (w-con w) (w-set 1) (w-con w) (w-set 2)
+                  (w-get 0) (w-if) (w-else) (w-con w) (w-set 1) (w-end)
+                  (w-loop) (w-get 1) (w-store 0) (w-get 0) (w-set 2) (w-end)) nil))))
+
+;; Exercise recurrence facts through the public checker, including local assignment and mutual state cycles.
+(def- guard-fixture ((rs (list ir/Region)) (ss (list ir/Stmt))) -> (list str)
+  (guards/guard-violations
+    (ir/make-kernel "facts" 16 1 1 (list 48000) 4 0 0 nil 1024 rs
+      (list (ir/make-step "facts" (ir/SKFrame) 1 1 ss))) (list (list nil))))
+
+;; Assignment must propagate a lost finite guard, new raw float bits, and newly acquired state dependencies.
+(def- test-recurrence-facts () -> bool
+  (let* ((f (ir/TF32)) (i (ir/TI32)) (zero (ir/XF32 0))
+         (fr (ir/make-region "f" (ir/EF32) 4 16 (ir/KState) "facts"))
+         (br (ir/make-region "bits" (ir/EI32) 4 16 (ir/KState) "facts"))
+         (a (ir/make-region "a" (ir/EF32) 1 16 (ir/KState) "facts"))
+         (b (ir/make-region "b" (ir/EF32) 1 16 (ir/KState) "facts"))
+         (finite (ir/XGuard f (ir/XIn 0) zero))
+         (lost (guard-fixture (list fr)
+                 (list (ir/SLet "x" f finite) (ir/SSet "x" (ir/XIn 0))
+                       (ir/SStore f "f" (ir/IConst 0) (ir/XVar "x")))))
+         (raw (guard-fixture (list br)
+                (list (ir/SLet "x" i (ir/XInt i 0)) (ir/SSet "x" (ir/XCvt (ir/BitsFI) f i (ir/XIn 0)))
+                      (ir/SStore i "bits" (ir/IConst 0) (ir/XVar "x")))))
+         (deps (guard-fixture (list a b)
+                 (list (ir/SLet "x" f (ir/XIn 0)) (ir/SSet "x" (ir/XLoad f "a" (ir/IConst 0)))
+                       (ir/SStore f "b" (ir/IConst 0) (ir/XVar "x"))
+                       (ir/SStore f "a" (ir/IConst 0) (ir/XLoad f "b" (ir/IConst 0)))))))
+    (and
+      (equal lost (list "unguarded write to cyclic float state 'f' (section 5.3)"))
+      (equal raw (list "unguarded write to cyclic float state 'bits' (section 5.3)"))
+      (fx= (len deps) 2)
+      (any-has deps "cyclic float state 'a'") (any-has deps "cyclic float state 'b'")
+      (null (guard-fixture (list fr)
+              (list (ir/SLet "x" f (ir/XIn 0)) (ir/SSet "x" finite)
+                    (ir/SStore f "f" (ir/IConst 0) (ir/XVar "x"))))))))
+
+;; A new binding kills later uses of its name; its initializer still reads the preceding binding.
+(def- test-shadow-last-use () -> bool
+  (let* ((f (ir/TF32)) (x (ir/XVar "x"))
+         (plain (ra/compute-last-use
+                  (list (ir/SLet "x" f (ir/XF32 0)) (ir/SOut 0 x)
+                        (ir/SLet "x" f (ir/XF32 1065353216)) (ir/SOut 0 x))))
+         (init (ra/compute-last-use
+                 (list (ir/SLet "x" f (ir/XF32 0)) (ir/SOut 0 x)
+                       (ir/SLet "x" f x) (ir/SOut 0 x)))))
+    (and (fx= (len plain) 2) (equal (map-get plain 0) 1) (equal (map-get plain 2) 3)
+         (fx= (len init) 2) (equal (map-get init 0) 2) (equal (map-get init 2) 3))))
 
 ;; `wml` with the parameter records at `pm`, the bank map at `l2p`, the bank records at `bm` and a mailbox of `mb-bytes`.
 (def- with-areas ((wml wl/WasmMemLayout) (pm i64) (l2p i64) (bm i64) (mb-bytes i64)) -> wl/WasmMemLayout
@@ -1261,5 +1327,8 @@
         (test-exports rp rp-u)
         (test-getters rp rp-u wml)
         (test-divrem-guards rp rp-u)
-        (test-remu-guards rp rp-u))
+        (test-remu-guards rp rp-u)
+        (test-flow-write-slices rp wml)
+        (test-recurrence-facts)
+        (test-shadow-last-use))
       1)))
