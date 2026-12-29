@@ -831,9 +831,57 @@
                  "OK 9 total_ms=3.480 n_ops=34 by_kind=A:2:0.200,B:2:0.200,C:2:0.200,D:2:0.200,E:2:0.200,F:2:0.200,G:2:0.200,H:2:0.200,I:2:0.200,J:2:0.200,K:2:0.200,L:2:0.200,M:2:0.200,N:2:0.200,O:2:0.200,P:2:0.200 other_kinds=2:2:0.280 top_ops=#0:X:0.150,#1:Y:0.150,#2:A:0.100,#3:B:0.100,#4:C:0.100,#5:D:0.100,#6:E:0.100,#7:F:0.100,#8:G:0.100,#9:H:0.100"
                  "us remain hidden"))))
 
+;; One-op profile with the total, the category timing, the top index and the top timing spelled out.
+;; A single op keeps every rounding slack small enough to sit exactly on it, and then one microsecond past it.
+(def- one-op-profile ((total str) (kind str) (idx str) (top str)) -> str
+  (cat "OK 9 total_ms=" total " n_ops=1 by_kind=A:1:" kind " top_ops=#" idx ":A:" top))
+
+;; Both sides of the reply and profile limits the looser rows above never reach. Each pair puts the
+;; same field on its limit and one step past it, so an off-by-one in the guard changes the verdict.
+(def- cases-boundaries () -> (list Case)
+  (list
+    (make-case "DEL's printable neighbor rides in a reply" "PING" "OK 1 ~" "OK 1 ~" "")
+    (make-case "DEL itself isn't printable" "PING" (cat "OK 1 " (bytes-byte 127))
+               (cat "OK 1 " (bytes-byte 127)) "printable")
+    (make-case "a timing at the whole-millisecond cap still parses" "PLAN_PROFILE"
+               "OK 9 total_ms=4000000000.000 n_ops=0 by_kind= top_ops="
+               "OK 9 total_ms=4000000000.000 n_ops=0 by_kind= top_ops=" "category timings don't sum")
+    (make-case "one millisecond past the cap isn't a timing" "PLAN_PROFILE"
+               "OK 9 total_ms=4000000001.000 n_ops=0 by_kind= top_ops="
+               "OK 9 total_ms=4000000001.000 n_ops=0 by_kind= top_ops=" "total_ms isn't")
+    (make-case "the last top index inside a one-op plan passes" "PLAN_PROFILE"
+               (one-op-profile "1.000" "1.000" "0" "1.000") (one-op-profile "1.000" "1.000" "0" "1.000") "")
+    (make-case "the index that equals n_ops is outside the plan" "PLAN_PROFILE"
+               (one-op-profile "1.000" "1.000" "1" "1.000") (one-op-profile "1.000" "1.000" "1" "1.000")
+               "outside the plan")
+    (make-case "category timings three microseconds short still round honestly" "PLAN_PROFILE"
+               (one-op-profile "1.000" "0.997" "0" "0.998") (one-op-profile "1.000" "0.997" "0" "0.998") "")
+    (make-case "four microseconds short doesn't sum to the total" "PLAN_PROFILE"
+               (one-op-profile "1.000" "0.996" "0" "0.998") (one-op-profile "1.000" "0.996" "0" "0.998")
+               "category timings don't sum")
+    (make-case "a full top list two microseconds under its category passes" "PLAN_PROFILE"
+               (one-op-profile "1.000" "1.000" "0" "0.998") (one-op-profile "1.000" "1.000" "0" "0.998") "")
+    (make-case "three microseconds under doesn't reproduce the category" "PLAN_PROFILE"
+               (one-op-profile "1.000" "1.000" "0" "0.997") (one-op-profile "1.000" "1.000" "0" "0.997")
+               "don't sum to its by_kind timing")
+    (make-case "top timing at its category plus rounding passes" "PLAN_PROFILE"
+               (one-op-profile "1.002" "1.000" "0" "1.002") (one-op-profile "1.002" "1.000" "0" "1.002") "")
+    (make-case "one microsecond past that exceeds the category" "PLAN_PROFILE"
+               (one-op-profile "1.002" "1.000" "0" "1.003") (one-op-profile "1.002" "1.000" "0" "1.003")
+               "exceed its by_kind timing")
+    (make-case "top timing at the total plus rounding passes" "PLAN_PROFILE"
+               (one-op-profile "1.000" "1.000" "0" "1.002") (one-op-profile "1.000" "1.000" "0" "1.002") "")
+    (make-case "one microsecond past that exceeds the total" "PLAN_PROFILE"
+               (one-op-profile "1.000" "1.000" "0" "1.003") (one-op-profile "1.000" "1.000" "0" "1.003")
+               "top_ops timings exceed total_ms")
+    (make-case "a two-byte session path is a path" "INFO" "OK 2 session_dir=/a" "OK 2 session_dir=/b" "")
+    (make-case "the root alone isn't a session path" "INFO" "OK 2 session_dir=/" "OK 2 session_dir=/b"
+               "well-formed")))
+
 ;; Full table in order, so mutant coverage reads like one list.
 (def- cases ((prof str)) -> (list Case)
-  (append (append (cases-values prof) (cases-profile prof)) (cases-hidden prof)))
+  (append (append (cases-values prof) (cases-profile prof))
+          (append (cases-hidden prof) (cases-boundaries))))
 
 ;; Requests the runner would send for one labelled op, after applying every op before it.
 (def- requests-at ((xs (list DiffStep)) (label str) (hmap DiffHandleMap)) -> (pair str str)
