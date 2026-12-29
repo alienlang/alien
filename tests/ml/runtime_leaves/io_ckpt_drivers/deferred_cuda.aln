@@ -1,0 +1,149 @@
+;;; A fake CUDA whose asynchronous copies only happen when someone waits for them. Device memory is host memory whose
+;;; addresses have b4 in the top byte, so a pointer that loses its tag, or a host pointer in place of a device pointer,
+;;; ends the driver. So does a handle that is not alive, and a copy outside the one pinned block.
+
+(module io_ckpt_drivers.deferred_cuda
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import dist_suite_drivers.fake_handles :as h)
+  (import dist_suite_drivers.leaf_kit :as l)
+  (export install! install-batch! uploads direct-uploads waits batches aborts pinned pinned-bytes fail-uploads! device
+          stream comm release-pinned!)
+
+  (extern-c host-malloc "malloc" ((n u64)) -> c-ptr)
+
+  ;; Kinds of handles: streams, communicators and events.
+  (def stream () -> i64 0)
+  (def comm () -> i64 1)
+  (def- event () -> i64 2)
+
+  ;; Tallies 1 to 5 count asynchronous and direct uploads, waits for a stream, batches and aborts. 6 and 7 are the
+  ;; address and the size of the pinned block, 8 and 9 the numbers of two uploads that must fail, and 10 and 11 the
+  ;; block of queued copies and how many it has. Row i of the block is a copy: destination, source and size. The words
+  ;; behind the 64 rows say how many copies there were when each event was recorded.
+  (def- count! ((i i64)) -> int !ffi (k/tally! i (+ 1 (k/tally i))))
+  (def uploads () -> int !ffi (k/tally 1))
+  (def direct-uploads () -> int !ffi (k/tally 2))
+  (def waits () -> int !ffi (k/tally 3))
+  (def batches () -> int !ffi (k/tally 4))
+  (def aborts () -> int !ffi (k/tally 5))
+  (def pinned () -> int !ffi (k/address 6))
+  (def pinned-bytes () -> int !ffi (k/tally 7))
+
+  ;; Lets the uploads with the numbers a and b fail, where 0 is none.
+  (def fail-uploads! ((a int) (b int)) -> int !ffi (progn (k/tally! 8 a) (k/tally! 9 b)))
+
+  ;; Device address of the host memory at p, and back. A host address may have the tag already, and must not get it twice.
+  (def device ((p int)) -> int (u64-or (l/tagged 0) p))
+  (def- host ((d int)) -> int !ffi (k/hook-chk! (cat "device address " (str d)) (h/tagged? d)) (u64-and d 72057594037927935))
+
+  ;; Checks that the n bytes at p are inside the pinned block.
+  (def- pinned! ((p int) (n int)) -> bool !ffi
+    (k/hook-chk! "staged bytes" (and (> (pinned) 0) (>= p (pinned)) (> n 0) (<= (+ p n) (+ (pinned) (pinned-bytes))))))
+
+  ;; Queues a copy.
+  (def- queue! ((to int) (from int) (n int)) -> bool !ffi
+    (let ((row (k/low32 (k/tally 11))))
+      (k/hook-chk! "fewer than 64 queued copies" (fx< row 64))
+      (l/set-words! (k/address 10) (list (fx* 3 row) to (fx+ (fx* 3 row) 1) from (fx+ (fx* 3 row) 2) n))
+      (count! 11)
+      t))
+
+  ;; Runs the first n queued copies, and moves the others and the marks of the events down.
+  (def- run-queue! ((n i64)) -> bool !ffi
+    (let* ((q (k/address 10)) (left (fx- (k/low32 (k/tally 11)) n)))
+      (k/times (i 0 n) (ffi-memcpy (l/u q (fx* 3 i)) (l/u q (fx+ (fx* 3 i) 1)) (l/u q (fx+ (fx* 3 i) 2))))
+      (k/times (i 0 (fx* 3 left)) (k/w! q i (l/u q (fx+ i (fx* 3 n)))))
+      (k/times (e 192 252) (k/w! q e (let ((m (l/u q e))) (if (> m n) (- m n) 0))))
+      (k/tally! 11 left)
+      t))
+
+  ;; Word of the block that belongs to an event.
+  (def- mark-of ((e int)) -> i64 (fx+ 192 (k/low32 (/ (- e (l/tagged (l/up (fx+ (event) 1) 16))) 16))))
+
+  (def- on-alloc ((out int) (n int) (_flags int)) -> i64 !ffi
+    (k/hook-chk! "one pinned block at a time" (= (pinned) 0))
+    (let ((p (host-malloc n)))
+      (k/hook-chk! "pinned memory" (not (= p 0)))
+      (ffi-memset p 170 n)
+      (k/tally! 6 p)
+      (k/tally! 7 n)
+      (k/w! out 0 p)
+      0))
+  (def- on-release ((p int)) -> i64 !ffi
+    (k/hook-chk! "released the pinned block" (and (not (= p 0)) (= p (pinned))))
+    (k/tally! 6 0)
+    (k/tally! 7 0)
+    (k/take-back! p))
+  (def- on-upload ((d int) (p int) (n int) (s int)) -> i64 !ffi
+    (h/use! "stream of an upload" (stream) s)
+    (let ((number (count! 1)))
+      (if (or (= number (k/tally 8)) (= number (k/tally 9))) 1
+        (progn (pinned! p n) (queue! (host d) p n) 0))))
+  (def- on-direct-upload ((d int) (p int) (n int)) -> i64 !ffi (count! 2) (ffi-memcpy (host d) p n) 0)
+  ;; The destination has poison until someone waits.
+  (def- on-download ((p int) (d int) (n int) (s int)) -> i64 !ffi
+    (h/use! "stream of a download" (stream) s)
+    (pinned! p n)
+    (ffi-memset p 170 n)
+    (queue! p (host d) n)
+    0)
+  (def- on-event ((out int) (_flags int)) -> i64 !ffi (k/w! out 0 (h/make! (event))) 0)
+  (def- on-event-end ((e int)) -> i64 !ffi (h/drop! "destroyed event" (event) e) 0)
+  (def- on-record ((e int) (s int)) -> i64 !ffi
+    (h/use! "stream of an event" (stream) s)
+    (h/use! "recorded event" (event) e)
+    (k/w! (k/address 10) (mark-of e) (k/tally 11)))
+  (def- on-event-wait ((e int)) -> i64 !ffi
+    (h/use! "awaited event" (event) e)
+    (run-queue! (k/low32 (l/u (k/address 10) (mark-of e))))
+    0)
+  (def- on-stream-wait ((s int)) -> i64 !ffi
+    (h/use! "awaited stream" (stream) s)
+    (count! 3)
+    (run-queue! (k/low32 (k/tally 11)))
+    0)
+  (def- on-fill ((d int) (v int) (n int) (s int)) -> i64 !ffi
+    (h/use! "stream of a fill" (stream) s)
+    (let ((p (host d))) (k/times (i 0 (k/low32 n)) (k/w32! p i (k/low32 v))))
+    0)
+  (def- on-abort ((cm int)) -> i64 !ffi (h/drop! "aborted communicator" (comm) cm) (count! 5) 0)
+  ;; CUDA_ERROR_NOT_SUPPORTED, after a look at the lists of a batch.
+  (def- on-batch ((to int) (from int) (sizes int) (n int) (_attrs int) (_index int) (_kinds int) (s int)) -> i64 !ffi
+    (h/use! "stream of a batch" (stream) s)
+    (k/times (i 0 (k/low32 n)) (host (l/u to i)) (pinned! (l/u from i) (l/u sizes i)))
+    (count! 4)
+    801)
+
+  ;; Puts the fake functions into the session st and into the staging area of the bulk transfers.
+  (def install! ((st int)) -> int !ffi
+    (k/tally! 10 (k/zbuf (fx* 8 252)))
+    (c/fields! st "RtState" ("is_cuda" 1) ("is_inproc" 0) ("cu.loaded" 1) ("cu.stream" (h/make! (stream)))
+      ("cu.cuMemcpyHtoDAsync_v2" (ffi-callback on-upload ((d u64) (p c-ptr) (n u64) (s c-ptr)) -> i32))
+      ("cu.cuMemcpyHtoD_v2" (ffi-callback on-direct-upload ((d u64) (p c-ptr) (n u64)) -> i32))
+      ("cu.cuMemcpyDtoHAsync_v2" (ffi-callback on-download ((p c-ptr) (d u64) (n u64) (s c-ptr)) -> i32))
+      ("cu.cuEventCreate" (ffi-callback on-event ((out c-ptr) (flags u32)) -> i32))
+      ("cu.cuEventDestroy_v2" (ffi-callback on-event-end ((e c-ptr)) -> i32))
+      ("cu.cuEventRecord" (ffi-callback on-record ((e c-ptr) (s c-ptr)) -> i32))
+      ("cu.cuEventSynchronize" (ffi-callback on-event-wait ((e c-ptr)) -> i32))
+      ("cu.cuStreamSynchronize" (ffi-callback on-stream-wait ((s c-ptr)) -> i32))
+      ("cu.cuMemsetD32Async" (ffi-callback on-fill ((d u64) (v u32) (n u64) (s c-ptr)) -> i32)))
+    (c/fields! (c/global "g_nccl_p2p") "RtNcclP2pApi" ("tried" 1) ("p2p_ok" 1)
+      ("ncclCommAbort" (ffi-callback on-abort ((cm c-ptr)) -> i32)))
+    (c/fields! (c/global "rt_bulk_stage") "RtBulkStage" ("probed" 1)
+      ("alloc" (ffi-callback on-alloc ((out c-ptr) (n u64) (flags u32)) -> i32))
+      ("release" (ffi-callback on-release ((p c-ptr)) -> i32))))
+
+  ;; Offers a batch copy that the driver does not support after all.
+  (def install-batch! () -> int !ffi
+    (c/put! (c/global "rt_bulk_stage") "RtBulkStage.copy_batch"
+            (ffi-callback on-batch
+                          ((to c-ptr) (from c-ptr) (sizes c-ptr) (n u64) (attrs c-ptr) (index c-ptr) (kinds u64) (s c-ptr))
+                          -> i32)))
+
+  ;; Releases the pinned block that the staging area still has.
+  (def release-pinned! () -> int !ffi
+    (let* ((area (c/global "rt_bulk_stage")) (p (c/get area "RtBulkStage.ptr")))
+      (k/chk! "the staging area owns the pinned block" (= p (pinned)))
+      (c/put! area "RtBulkStage.ptr" 0)
+      (if (= p 0) 0 (on-release p)))))

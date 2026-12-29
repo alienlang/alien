@@ -1,0 +1,35 @@
+;;; Exact oracles for all 44 leaves of the distributed suite through their C ABI, then 9,600 rounds of random arguments
+;;; and 3,200 rounds of well-formed ones with random contents. Every block has exactly the bytes that a leaf is told, so
+;;; Memcheck sees one byte too many.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import dist_suite_drivers.dma_leaves :as dma)
+(import dist_suite_drivers.group_leaves :as group)
+(import dist_suite_drivers.graph_leaves :as graph)
+
+;; One call of each leaf with hostile arguments.
+(def- hostile-round () -> any !ffi
+  (let ((a (k/next-i64)) (b (k/next-i64)) (c (k/next-i64)) (d (k/next-i64)))
+    (k/scope (dma/fuzz a b c d (k/next-i64)))
+    (k/scope (group/fuzz a b c d))
+    (k/scope (graph/fuzz a b c))))
+
+;; Round n of 2 to 8 ranks with blocks of the right sizes.
+(def- shaped-round ((n i64)) -> any !ffi
+  (let* ((w (fx+ 2 (fxmod n 7))) (rk (fxmod n w)))
+    (k/scope (dma/fuzz-shaped n w rk))
+    (k/scope (group/fuzz-shaped n w rk))
+    (k/scope (graph/fuzz-shaped n w rk))))
+
+;; Runs every family, then the random rounds.
+(def main () -> i64 (!io !ffi)
+  (k/scope (dma/check))
+  (k/scope (group/check))
+  (k/scope (graph/check))
+  (k/seed64! 10114782475563989147)
+  (k/times (_i 0 9600) (hostile-round))
+  (k/times (i 0 3200) (shaped-round i))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS dist_leaves_driver")
+  0)

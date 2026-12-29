@@ -9,14 +9,14 @@
 ;;;           mutated-object self-tests (16 ELF64 + 21 Mach-O 64), exact 12+14+18=44 exports,
 ;;;           44/44 live production callers on BOTH alien_ml_rt.c and alien_ml_rt_lib.c at
 ;;;           -O2 & -O2 -march=native, SHA-256 cache + M8 guards, and 0 fresh-.so dynamic leaks
-;;;   Gate 3: 100% differential C-ABI parity + random & structured valid-selector hostile fuzz
-;;;           across ALL 44 leaves + real C-header differential whitebox oracle under
-;;;           Clang -O2 -fsanitize=undefined -fsanitize-trap=undefined + Valgrind Memcheck 0 errs/leaks
+;;;   Gate 3: 100% C-ABI oracles + random & structured valid-selector hostile fuzz across ALL 44 leaves
+;;;           + static functions of the 5 headers in the real runtime with a fake CUDA and NCCL, under
+;;;           trapping UBSan + Valgrind Memcheck 0 errs/leaks. The drivers are pure Alien: see
+;;;           dist_suite_drivers/ and cuda_graph_drivers/run_driver.aln
 ;;;   Gate 4: Standalone plain-C alien_ml_rt.c --backend cpu live distributed RPC verification
 ;;;   Gate 5: Leaf source file size caps (<= 1,500 LOC per rt_w8c_dist_leaves_{a,b,c}.aln)
 
 (import sh :as sh)
-(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
@@ -45,8 +45,9 @@
   (let ((v (rd-u64-nz b off)))
     (if (or (fx< v 0) (fx> v lim)) -1 v)))
 
+;; True for a leaf, and for the one name that the visibility probe exports on purpose.
 (def- w8c-sym-name? ((nm str)) -> bool
-  (s/starts-with (strip-lead-us nm) "w8c_"))
+  (or (s/starts-with (strip-lead-us nm) "w8c_") (equal (strip-lead-us nm) "leaf_export_probe")))
 
 ;; Builds little-endian 2-byte / 4-byte strings for binary mutation self-tests.
 (def- enc-u16 ((v i64)) -> str
@@ -581,30 +582,20 @@
 ;; Gate 1: Fail-closed #error on ALL 5 Target Headers
 ;; =========================================================================
 
-;; Verifies one W8C distributed header fails closed with #error without -DALIEN_ML_HAVE_W8C_DIST_LEAVES.
-(def- check-one-fail-closed! ((cc str) (dir str) (hdr str) (idx i64)) -> bool (!io !fs !exec)
-  (let* ((src (sh/path-join dir (cat "fc_" (str idx) ".c")))
-         (obj (sh/path-join dir (cat "fc_" (str idx) ".o")))
-         ;; Probe direct header inclusion after minimal guards so each of the 5 headers hits its own #error.
-         (psrc (cond
-                 ((equal hdr "rt_dist.h") "#define ALIEN_ML_HAVE_W2H_LEAVES 1\n#include \"rt_dist.h\"\n")
-                 ((equal hdr "rt_dist_oneshot.h") "#define ALIEN_ML_HAVE_W3C_LEAVES 1\n#include \"rt_dist_oneshot.h\"\n")
-                 ((equal hdr "rt_dist_graph.h") "#define ALIEN_ML_HAVE_W2H_LEAVES 1\n#define ALIEN_ML_HAVE_W3C_LEAVES 1\n#include \"rt_dist_graph.h\"\n")
-                 ((equal hdr "rt_dist_hostred.h") "#define ALIEN_ML_HAVE_W3C_LEAVES 1\n#include \"rt_dist_hostred.h\"\n")
-                 (t "#define ALIEN_ML_HAVE_W2H_LEAVES 1\n#include \"rt_dist_shm_dma.h\"\n")))
-         (_w (write-file src psrc))
-         (r (sh/exec-cmd (list cc "-std=c11" "-Iext/ml" "-E" src "-o" obj) "")))
+;; Preprocesses one W8C distributed header with the guards of the headers before it, so that it hits its own #error.
+(def- check-one-fail-closed! ((cc str) (hdr str) (guards (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (append (list cc "-std=c11" "-Iext/ml" "-E") guards (list "-include" hdr "-x" "c" "/dev/null")) "")))
     (check! (cat hdr " must fail closed without -DALIEN_ML_HAVE_W8C_DIST_LEAVES; stderr=" (at r 2))
             (and (not (fx= (at r 0) 0))
-                 (s/contains (at r 2) "ALIEN_ML_HAVE_W8C_DIST_LEAVES")))
-    t))
+                 (s/contains (at r 2) "ALIEN_ML_HAVE_W8C_DIST_LEAVES")))))
 
-(def- gate1-fail-closed! ((cc str) (dir str)) -> bool (!io !fs !exec)
-  (check-one-fail-closed! cc dir "rt_dist.h" 0)
-  (check-one-fail-closed! cc dir "rt_dist_oneshot.h" 1)
-  (check-one-fail-closed! cc dir "rt_dist_graph.h" 2)
-  (check-one-fail-closed! cc dir "rt_dist_hostred.h" 3)
-  (check-one-fail-closed! cc dir "rt_dist_shm_dma.h" 4)
+(def- gate1-fail-closed! ((cc str)) -> bool (!io !exec)
+  (let ((w2h "-DALIEN_ML_HAVE_W2H_LEAVES=1") (w3c "-DALIEN_ML_HAVE_W3C_LEAVES=1"))
+    (check-one-fail-closed! cc "rt_dist.h" (list w2h))
+    (check-one-fail-closed! cc "rt_dist_oneshot.h" (list w3c))
+    (check-one-fail-closed! cc "rt_dist_graph.h" (list w2h w3c))
+    (check-one-fail-closed! cc "rt_dist_hostred.h" (list w3c))
+    (check-one-fail-closed! cc "rt_dist_shm_dma.h" (list w2h)))
   (print "[PASS] Gate 1: all 5 target headers fail closed with #error without -DALIEN_ML_HAVE_W8C_DIST_LEAVES")
   t)
 
@@ -653,41 +644,42 @@
         (assert-all-present! "ext/ml/build/libalien_ml_rt.so symtab liveness" exported smap)))
     o-o2))
 
-(def- check-fresh-so-visibility! ((cc str) (dir str) (w8c-a str) (darwin bool)) -> bool (!io !fs !fs-ro !exec)
+;; Command that builds and runs a driver next to run_driver.aln, or compiles an Alien-S file for the host.
+(def- driver-argv ((args (list str))) -> (list str) (!fs-ro !exec)
+  (append (list (find-bin "build/alien-run" "alien-run") "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves"
+                "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/runtime_leaves/cuda_graph_drivers/run_driver.aln") args))
+
+;; One leaf of each family, which the probe pulls out of the archive.
+(def- probed-leaves () -> (list str)
+  (list "w8c_dist_bcast_role" "w8c_os_setup_verdict" "w8c_dma_cap_entry_route" "w8c_dg_wait_async_step"
+        "w8c_hr_setup_commit_ready"))
+
+;; Linker flags that ask for names, each behind prefix.
+(def- wanted-flags ((prefix str) (names (list str))) -> (list str)
+  (if (null names) nil (cons (cat "-Wl,-u," prefix (car names)) (wanted-flags prefix (cdr names)))))
+
+;; Links leaves of every family with an exported Alien-S probe. Only the probe may be visible outside.
+(def- check-fresh-so-visibility! ((cc str) (dir str) (w8c-a str) (darwin bool)) -> bool (!io !fs-ro !exec)
   (let* ((so (sh/path-join dir (if darwin "libw8c_vis_probe.dylib" "libw8c_vis_probe.so")))
-         (pc (sh/path-join dir "w8c_vis_probe.c"))
-         (_w (write-file pc (cat "#include <stdint.h>\n"
-                                 "extern int64_t w8c_dist_bcast_role(int64_t, int64_t, int64_t);\n"
-                                 "extern int64_t w8c_os_setup_verdict(int64_t, int64_t, int64_t);\n"
-                                 "extern int64_t w8c_dma_cap_entry_route(int64_t, int64_t, int64_t, int64_t);\n"
-                                 "extern int64_t w8c_dg_wait_async_step(uint8_t *, int64_t, int64_t, int64_t);\n"
-                                 "extern int64_t w8c_hr_setup_commit_ready(uint8_t *, int64_t);\n"
-                                 "__attribute__((visibility(\"default\"))) int64_t w8c_probe_entry(int64_t x) {\n"
-                                 "  uint8_t dummy[440] = {0};\n"
-                                 "  return w8c_dist_bcast_role(x, 0, 4) + w8c_os_setup_verdict(1, 1, 1) +\n"
-                                 "         w8c_dma_cap_entry_route(1, 1, 1, 3) + w8c_dg_wait_async_step(dummy, 128, 0, 0) +\n"
-                                 "         w8c_hr_setup_commit_ready(dummy, 440);\n"
-                                 "}\n")))
+         (probe (sh/path-join dir "w8c_vis_probe.o"))
+         (rp (sh/exec-cmd (driver-argv (list "object" "tests/ml/runtime_leaves/w18_pure_drivers/export_probe.als" probe)) ""))
+         (_p (check! (cat "visibility probe build failed: " (at rp 2)) (fx= (at rp 0) 0)))
          (argv (if darwin
-                 (list cc "-std=c11" "-O2" "-fPIC" "-dynamiclib" "-fvisibility=hidden"
-                       pc w8c-a "-Wl,-unexported_symbol,_w8c_*" "-o" so)
-                 (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-fvisibility=hidden"
-                       pc w8c-a "-Wl,--exclude-libs,libalien_w8c_dist_leaves.a" "-o" so)))
+                 (append (list cc "-dynamiclib" probe) (wanted-flags "_" (probed-leaves))
+                         (list w8c-a "-Wl,-unexported_symbol,_w8c_*" "-o" so))
+                 (append (list cc "-shared" probe) (wanted-flags "" (probed-leaves))
+                         (list w8c-a "-Wl,-z,defs" "-Wl,--exclude-libs,libalien_w8c_dist_leaves.a" "-o" so))))
          (r (sh/exec-cmd argv ""))
          (_ok (check! (cat "fresh visibility probe .so build failed: " (at r 2)) (fx= (at r 0) 0))))
     (if darwin
       (let* ((nm-r (sh/exec-cmd (list "nm" "-gU" so) ""))
              (_c1 (check! "nm -gU fresh dylib failed" (fx= (at nm-r 0) 0)))
              (out (at nm-r 1)))
-        (check! "leaked _w8c_dma_* in fresh dylib" (not (s/contains out "_w8c_dma_")))
-        (check! "leaked _w8c_dist_* in fresh dylib" (not (s/contains out "_w8c_dist_")))
-        (check! "leaked _w8c_os_* in fresh dylib" (not (s/contains out "_w8c_os_")))
-        (check! "leaked _w8c_dg_* in fresh dylib" (not (s/contains out "_w8c_dg_")))
-        (check! "leaked _w8c_hr_* in fresh dylib" (not (s/contains out "_w8c_hr_"))))
+        (check! "fresh dylib hides its probe" (s/contains out "_leaf_export_probe"))
+        (check! (cat "leaked _w8c_* in fresh dylib: " out) (not (s/contains out "_w8c_"))))
       (let ((leaks (elf64-collect-w8c! so 11 nil t)))
-        ;; Only our explicit default-visibility w8c_probe_entry may appear; zero leaf exports may leak.
-        (check! (cat "leaked w8c_* leaf symbols in fresh .so: " (str leaks))
-                (or (null leaks) (and (fx= (length leaks) 1) (equal (car leaks) "w8c_probe_entry"))))))
+        (assert-all-present! "fresh .so" (probed-leaves) (syms-to-map (elf64-collect-w8c! so 2 nil nil) (map)))
+        (check! (cat "leaked w8c_* leaf symbols in fresh .so: " (str leaks)) (equal leaks (list "leaf_export_probe")))))
     (if (and (not darwin) (sh/file-p "ext/ml/build/libalien_ml_rt.so"))
       (let ((pleaks (elf64-collect-w8c! "ext/ml/build/libalien_ml_rt.so" 11 nil t)))
         (check! (cat "leaked w8c_* dynamic symbols in ext/ml/build/libalien_ml_rt.so: " (str pleaks))
@@ -817,485 +809,39 @@
     (cons w8c-a rt-o)))
 
 ;; =========================================================================
-;; Gate 3: 100% Differential C-ABI Parity + Hostile Fuzz Across All 44 Leaves
+;; Gate 3: Pure Alien Drivers for All 44 Leaves and for the Runtime Around Them
 ;; =========================================================================
 
-(def- gate3-c-decls () -> str
-  (cat "#define _POSIX_C_SOURCE 200809L\n"
-       "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n\n"
-       "typedef const uint8_t *R;\ntypedef uint8_t *W;\ntypedef int64_t I;\n"
-       "#define F(nm, ...) extern int64_t nm(__VA_ARGS__)\n"
-       "F(w8c_dma_parse_verb, R, I, R, I, R, I, I, W, I);\n"
-       "F(w8c_dma_ag_chunk_plan, I, I, I, I, W, I);\n"
-       "F(w8c_dma_rs_ar_plan, I, I, I, I, I, W, I);\n"
-       "F(w8c_dma_rs_job_init, W, I, I, I, I, I, I);\n"
-       "F(w8c_dma_rs_chunk_step, I, I, I, I, I, I, W, I);\n"
-       "F(w8c_dma_cp_dkv_job_init, I, I, I, I, I, W, I);\n"
-       "F(w8c_dma_rec_init, W, I, I, I, I, R, I);\n"
-       "F(w8c_dma_cap_pci_env, R, I, R, I, R, I, R, I, I, W, I);\n"
-       "F(w8c_dma_cap_rec_init, W, I, R, I, R, I);\n"
-       "F(w8c_dma_cap_match_p2p, R, I, R, I, I);\n"
-       "F(w8c_dma_cap_graph_check, R, I, I);\n"
-       "F(w8c_dma_cap_entry_route, I, I, I, I);\n"
-       "F(w8c_dist_fmt_shm_name, W, I, R, I, I, I, I);\n"
-       "F(w8c_dist_init_group, R, I, R, I, R, I, W, I);\n"
-       "F(w8c_dist_boot_seen_mark, I, I, W, I, W, I);\n"
-       "F(w8c_dist_boot_cap_codec, I, I);\n"
-       "F(w8c_dist_ring_wire_plan, I, R, I, W, I);\n"
-       "F(w8c_dist_addr_is_unspec, I, R, I);\n"
-       "F(w8c_dist_listen_plan, R, I, I);\n"
-       "F(w8c_dist_connect_plan, R, I, I, I, I, W, I);\n"
-       "F(w8c_dist_coll_plan, R, I, I, W, I);\n"
-       "F(w8c_dist_bcast_role, I, I, I);\n"
-       "F(w8c_dist_a2av_relay_step, I, I, I, I);\n"
-       "F(w8c_dist_a2av_nccl_ops, I, I, R, I, R, I, W, I);\n"
-       "F(w8c_dist_f32_all_finite, R, I, I);\n"
-       "F(w8c_dist_parse_launch_wait, R, I, I);\n"
-       "F(w8c_os_parse_verb, R, I, R, I, R, I, I, W, I);\n"
-       "F(w8c_os_chan_detach_transport, W, I, W, I);\n"
-       "F(w8c_os_chan_has_any, R, I);\n"
-       "F(w8c_os_resolve_caps, I, I);\n"
-       "F(w8c_os_setup_init_chan, W, I, I, I, I);\n"
-       "F(w8c_os_setup_verdict, I, I, I);\n"
-       "F(w8c_os_pg_info_pack, R, I, I, I, W, I);\n"
-       "F(w8c_dg_parse_verb, R, I, R, I, R, I, I, W, I);\n"
-       "F(w8c_dg_commit_state, W, I, W, I, R, I);\n"
-       "F(w8c_dg_check_used_live, R, I, R, I, I);\n"
-       "F(w8c_dg_wait_init, W, I, W, I, I, R, I, I);\n"
-       "F(w8c_dg_wait_async_step, W, I, I, I);\n"
-       "F(w8c_dg_wait_diag_plan, R, I, I, W, I);\n"
-       "F(w8c_dg_abort_stuck_collect, W, I, W, I);\n"
-       "F(w8c_hr_setup_init, W, I, I, I, I, W, I);\n"
-       "F(w8c_hr_setup_commit_ready, W, I);\n"
-       "F(w8c_hr_allreduce_plan, R, I, W, I);\n"
-       "F(w8c_hr_parse_verb, R, I, R, I, R, I, I, W, I);\n\n"
-       "#define CHK(c, m) do { if (!(c)) { fprintf(stderr, \"FAIL: %s (line %d)\\n\", (m), __LINE__); return 1; } } while (0)\n"
-       "static uint64_t g_s = 0x8C5EED123456789BULL;\n"
-       "static uint64_t xr(void) { uint64_t x = g_s; x ^= x >> 12; x ^= x << 25; x ^= x >> 27; g_s = x; return x * 0x2545F4914F6CDD1DULL; }\n"
-       "static void frand(uint8_t *p, size_t n) { for (size_t i = 0; i < n; i += 8) { uint64_t v = xr(); size_t k = (n - i < 8) ? (n - i) : 8; memcpy(p + i, &v, k); } }\n"
-       "static I rlen(size_t cap) { uint64_t r = xr() % 9; if (r == 0) return -1; if (r == 1) return INT64_MIN; if (r == 2) return 0; if (r == 3) return 7; if (r == 4) return (I)cap; return (I)(xr() % (cap + 1)); }\n"
-       "static size_t pack_args(const char **a, int na, char *buf, uint32_t *sp) {\n"
-       "  size_t pos = 0;\n"
-       "  for (int i = 0; i < na; ++i) { size_t l = strlen(a[i]); sp[2*i]=(uint32_t)pos; sp[2*i+1]=(uint32_t)l; memcpy(buf+pos, a[i], l); pos += l; }\n"
-       "  return pos;\n}\n\n"))
+;; Checks that each of the parallel jobs ended with status 0.
+(def- check-jobs! ((jobs (list any))) -> bool !io
+  (if (null jobs) t
+    (let ((j (car jobs)))
+      (check! (cat (str (at j 0)) " failed rc=" (str (at j 1)) ": " (str (at j 2)) (str (at j 3))) (fx= (at j 1) 0))
+      (check-jobs! (cdr jobs)))))
 
-(def- gate3-c-parity-a () -> str
-  (cat "static int test_parity_a(void) {\n"
-       "  char tb[256]; uint32_t sp[24]; int64_t cmd[14];\n"
-       "  const char *ag[] = {\"2\",\"100\",\"200\",\"-1\",\"5\"};\n"
-       "  size_t tl = pack_args(ag, 5, tb, sp);\n"
-       "  CHK(w8c_dma_parse_verb((R)\"SHM_DMA_AG_ASYNC\", 16, (R)tb, (I)tl, (R)sp, sizeof(sp), 8, (W)cmd, sizeof(cmd)) == 1 && cmd[1]==2 && cmd[2]==100 && cmd[3]==200 && cmd[4]==-1 && cmd[5]==5, \"dma_parse ag\");\n"
-       "  const char *badp[] = {\"+2\",\"100\",\"200\",\"-1\",\"5\"};\n"
-       "  tl = pack_args(badp, 5, tb, sp);\n"
-       "  CHK(w8c_dma_parse_verb((R)\"SHM_DMA_AG_ASYNC\", 16, (R)tb, (I)tl, (R)sp, sizeof(sp), 8, (W)cmd, sizeof(cmd)) == -1, \"dma_parse reject leading +\");\n"
-       "  const char *ar[] = {\"1\",\"10\",\"20\",\"mean\",\"3\",\"4\",\"64\",\"1024\"};\n"
-       "  tl = pack_args(ar, 8, tb, sp);\n"
-       "  CHK(w8c_dma_parse_verb((R)\"SHM_DMA_AR_ASYNC\", 16, (R)tb, (I)tl, (R)sp, sizeof(sp), 11, (W)cmd, sizeof(cmd)) == 3 && cmd[6]==1 && cmd[7]==64 && cmd[8]==1024 && cmd[9]==2, \"dma_parse ar slice\");\n"
-       "  const char *kvp[] = {\"0\",\"1\",\"2\",\"3\",\"2\",\"99\",\"88\"};\n"
-       "  tl = pack_args(kvp, 7, tb, sp);\n"
-       "  CHK(w8c_dma_parse_verb((R)\"SHM_CP_KV_PUT\", 13, (R)tb, (I)tl, (R)sp, sizeof(sp), 10, (W)cmd, sizeof(cmd)) == 6 && cmd[10]==99 && cmd[11]==88, \"dma_parse kv_put\");\n"
-       "  int64_t agc[8]; CHK(w8c_dma_ag_chunk_plan(4, 0, (1LL<<22)+16, 1 | (4LL<<16), (W)agc, sizeof(agc)) == 2 && agc[0]==5 && agc[1]==0 && agc[5]==1 && agc[4]==1 && agc[6]==2, \"ag_chunk_plan\");\n"
-       "  CHK(w8c_dma_ag_chunk_plan(0, 0, 4096, 1 | (4LL<<16) | (1LL<<33), (W)agc, sizeof(agc)) == -1, \"ag_chunk upper bits rejected\");\n"
-       "  int64_t rsp[10]; CHK(w8c_dma_rs_ar_plan(1 | (4LL<<8) | (2LL<<24) | (2LL<<40) | (1LL<<48), 0, 262144, 1<<20, 0, (W)rsp, sizeof(rsp)) == 0 && rsp[3]==1 && rsp[5]==60000 && rsp[6]==336, \"rs_ar_plan\");\n"
-       "  CHK(w8c_dma_rs_ar_plan(1 | (16LL<<8) | (9LL<<24) | (2LL<<40), 64, 262144, 1<<20, 5000, (W)rsp, sizeof(rsp)) == 0 && rsp[3]==0 && rsp[2]==128 && rsp[4]==0, \"rs_ar_plan W=16 sliced NCCL fallback\");\n"
-       "  CHK(w8c_dma_rs_ar_plan(1 | (256LL<<8) | (255LL<<24) | (4LL<<40) | (1LL<<48), 0, 1024, 1<<20, 5000, (W)rsp, sizeof(rsp)) == 0 && rsp[3]==0 && rsp[4]==1, \"rs_ar_plan W=256 NCCL fallback\");\n"
-       "  _Alignas(8) uint8_t rjob[48]; memset(rjob, 0xAA, sizeof(rjob));\n"
-       "  CHK(w8c_dma_rs_job_init(rjob, 48, 7, 3, 4096, 1024, 2 | (1LL<<8) | (5000LL<<16)) == 0 && *(uint64_t*)rjob==7 && rjob[36]==1 && rjob[37]==0 && *(uint64_t*)(rjob+40)==5000, \"rs_job_init\");\n"
-       "  int64_t stp[8]; CHK(w8c_dma_rs_chunk_step(1, 0, 4096, 1024, 1 | (4LL<<8) | (1LL<<24) | (1LL<<25), 0, (W)stp, sizeof(stp)) == 0 && stp[0]==1 && stp[5]==512, \"rs_chunk_step\");\n"
-       "  _Alignas(8) uint8_t cjob[40]; CHK(w8c_dma_cp_dkv_job_init(4 | (3LL<<8) | (9000LL<<16), 256, 4096, 5000000000LL, 12, cjob, 40) == 0 && *(uint64_t*)cjob==5000000001ULL, \"cp_dkv_job 64-bit gen\");\n"
-       "  _Alignas(8) uint8_t rec[256]; CHK(w8c_dma_rec_init(rec, 256, 0x31414D44LL | (2LL<<32) | (1LL<<40) | (1LL<<48), 11, 22, (R)\"/alien-dma-1\", 12) == 0 && *(uint32_t*)rec==0x31414D44u && strcmp((char*)rec+32,\"/alien-dma-1\")==0, \"rec_init\");\n"
-       "  int64_t pci[4] = {0, 24, 0, 1}; int64_t po[6];\n"
-       "  CHK(w8c_dma_cap_pci_env((R)\"1\", 1, (R)\"8\", 1, (R)\"1\", 1, (R)pci, sizeof(pci), 1, (W)po, sizeof(po)) == 1 && po[2]==1 && po[4]==1 && (((uint64_t)po[3] & (1ULL<<63)) != 0), \"cap_pci_env\");\n"
-       "  CHK(w8c_dma_cap_pci_env(NULL, 1, (R)\"8\", 1, (R)\"1\", 1, (R)pci, sizeof(pci), 1, (W)po, sizeof(po)) == 0 && w8c_dma_cap_pci_env((R)\"1\", 1, NULL, 1, (R)\"1\", 1, (R)pci, sizeof(pci), 1, (W)po, sizeof(po)) == 0 && w8c_dma_cap_pci_env((R)\"1\", 1, (R)\"8\", 1, NULL, 1, (R)pci, sizeof(pci), 1, (W)po, sizeof(po)) == 0 && w8c_dma_cap_pci_env((R)\"1\", 1, (R)\"8\", 1, (R)\"1\", 1, NULL, sizeof(pci), 1, (W)po, sizeof(po)) == 0 && w8c_dma_cap_pci_env((R)\"1\", 1, (R)\"8\", 1, (R)\"1\", 1, (R)pci, sizeof(pci), 1, NULL, sizeof(po)) == 0, \"cap_pci_env NULL slices\");\n"
-       "  int64_t crin[12] = {0, 1, 1, 1 | (1<<1) | (16<<8), 11, 22, 33, 44, po[3], 512, 65536, 0};\n"
-       "  CHK(w8c_dma_cap_rec_init(rec, 256, (R)crin, sizeof(crin), (R)\"/alien-dmacap-0\", 15) == 0 && *(uint32_t*)rec==0x33414D44u && *(uint64_t*)(rec+48)==33, \"cap_rec_init\");\n"
-       "  _Alignas(8) uint8_t all2[512]; memset(all2, 0, sizeof(all2)); *(uint64_t*)(all2+256+48)=77; *(uint64_t*)(all2+256+56)=88;\n"
-       "  int64_t dv[100*3]; memset(dv, 0, sizeof(dv)); dv[95*3]=77; dv[95*3+1]=88; dv[95*3+2]=1;\n"
-       "  CHK(w8c_dma_cap_match_p2p(all2, 512, (R)dv, sizeof(dv), 2 | (0LL<<8) | (100LL<<16)) == 2, \"cap_match_p2p >64 devs nvlink -> want_shm=0\");\n"
-       "  CHK(w8c_dma_cap_match_p2p(all2, 512, (R)dv, sizeof(dv), 2 | (0LL<<8) | (100LL<<16) | (1LL<<48)) == (2 | (1LL<<32)), \"cap_match_p2p force -> want_shm=1\");\n"
-       "  int64_t ge[16*4]; memset(ge, 0, sizeof(ge)); ge[0]=5; ge[1]=1; ge[2]=5; ge[3]=7;\n"
-       "  CHK(w8c_dma_cap_graph_check((R)ge, sizeof(ge), 1) == 0, \"cap_graph_check ok\");\n"
-       "  ge[3]=15; CHK(w8c_dma_cap_graph_check((R)ge, sizeof(ge), 1) == -17, \"cap_graph_check abort\");\n"
-       "  CHK(w8c_dma_cap_entry_route(1, 5, 5, 3) == 2 && w8c_dma_cap_entry_route(1, 5, 5, 11) == -1 && w8c_dma_cap_entry_route(0, 0, 5, 0) == 1, \"cap_entry_route\");\n"
-       "  return 0;\n}\n\n"))
-
-(def- gate3-c-parity-bc () -> str
-  (cat "static int test_parity_bc(void) {\n"
-       "  char nm[64];\n"
-       "  CHK(w8c_dist_fmt_shm_name((W)nm, 64, (R)\"/alien-os-\", 10, 1234LL | (3LL<<32), 7, 9) > 0 && strcmp(nm, \"/alien-os-1234-3-7-9\") == 0, \"fmt_shm_name\");\n"
-       "  int64_t iin[8] = {2, 1, 4, 0, 0, 0, 0, 0}; _Alignas(8) uint8_t pg[1600];\n"
-       "  CHK(w8c_dist_init_group((R)iin, sizeof(iin), (R)\"tcp\", 3, (R)\"tok\", 3, pg, 1600) == 0 && pg[2]==0 && *(int32_t*)(pg+16)==5000 && *(int32_t*)(pg+148)==-1 && strcmp((char*)pg+20,\"tok\")==0, \"init_group tcp\");\n"
-       "  CHK(w8c_dist_init_group((R)iin, sizeof(iin), (R)\"nccl\", 4, (R)\"tok\", 3, pg, 1600) == -2, \"init_group nccl needs cuda\");\n"
-       "  uint8_t seen[32] = {1}; int64_t pout[2];\n"
-       "  CHK(w8c_dist_boot_seen_mark(2 | (5555LL<<16), 4, seen, 32, (W)pout, 16) == 1 && pout[0]==2 && pout[1]==5555, \"boot_seen ok\");\n"
-       "  CHK(w8c_dist_boot_seen_mark(2 | (5555LL<<16), 4, seen, 32, (W)pout, 16) == 0, \"boot_seen dup rejected\");\n"
-       "  int64_t enc = w8c_dist_boot_cap_codec(0, 3); CHK(w8c_dist_boot_cap_codec(1, enc) == 3 && w8c_dist_boot_cap_codec(1, 1) == -1, \"boot_cap_codec\");\n"
-       "  int32_t rpts[4] = {1001, 1002, 1003, 1004}; int64_t rw[4];\n"
-       "  CHK(w8c_dist_ring_wire_plan(3 | (4LL<<16) | (1LL<<32), (R)rpts, sizeof(rpts), (W)rw, sizeof(rw)) == 0 && rw[0]==0 && rw[1]==2 && rw[2]==1001, \"ring_wire_plan\");\n"
-       "  uint8_t v4z[4]={0}, v6m[16]={0,0,0,0,0,0,0,0,0,0,0xff,0xff,0,0,0,0};\n"
-       "  CHK(w8c_dist_addr_is_unspec(0, v4z, 4) == 1 && w8c_dist_addr_is_unspec(1, v6m, 16) == 1, \"addr_is_unspec\");\n"
-       "  CHK(w8c_dist_listen_plan((R)\"*\", 1, 0) == 0 && w8c_dist_listen_plan((R)\"127.0.0.1\", 9, 0) == 3, \"listen_plan\");\n"
-       "  int64_t cpl[2]; CHK(w8c_dist_connect_plan((R)\"*\", 1, 0, 1000, 0, (W)cpl, 16) == 0 && w8c_dist_connect_plan((R)\"127.0.0.1\", 9, 0, 1000, 1, (W)cpl, 16) == 1 && cpl[0]==500 && cpl[1]==25, \"connect_plan\");\n"
-       "  int64_t creq[14] = {1, 0, 7, 4, 1, 0, 0, 16, 0, 1, 0, 0, 0, 0}; int64_t cplan[10];\n"
-       "  CHK(w8c_dist_coll_plan((R)creq, sizeof(creq), 16, (W)cplan, sizeof(cplan)) == 0 && cplan[0]==4 && cplan[1]==4 && cplan[2]==16, \"coll_plan\");\n"
-       "  creq[5]=1; creq[6]=-1; CHK(w8c_dist_coll_plan((R)creq, sizeof(creq), 16, (W)cplan, sizeof(cplan)) == -2, \"coll_plan reject negative in_dt without SIGILL\");\n"
-       "  creq[6]=INT64_MIN; CHK(w8c_dist_coll_plan((R)creq, sizeof(creq), 16, (W)cplan, sizeof(cplan)) == -2, \"coll_plan reject INT64_MIN in_dt without SIGILL\");\n"
-       "  creq[6]=(1LL<<32); CHK(w8c_dist_coll_plan((R)creq, sizeof(creq), 16, (W)cplan, sizeof(cplan)) == -2, \"coll_plan reject >u32 in_dt without SIGILL\");\n"
-       "  creq[5]=2; creq[6]=0; creq[10]=1; creq[13]=0; CHK(w8c_dist_coll_plan((R)creq, sizeof(creq), 16, (W)cplan, sizeof(cplan)) == -2, \"coll_plan nccl bad dtype before stale into\");\n"
-       "  CHK(w8c_dist_bcast_role(1, 1, 4) == 1 && w8c_dist_bcast_role(2, 1, 4) == 2 && w8c_dist_bcast_role(0, 1, 4) == 3, \"bcast_role\");\n"
-       "  CHK(w8c_dist_a2av_relay_step(1 | (0LL<<16) | (4LL<<32), 96, 32, 1024) == 0 && w8c_dist_a2av_relay_step(1 | (0LL<<16) | (4LL<<32), 16, 32, 1024) == -1, \"a2av_relay_step\");\n"
-       "  int64_t sps[8]={2,0,3,0, 0,4,0,1}, ofs[8]={0,2,2,5, 0,0,4,4}, nops_buf[32];\n"
-       "  CHK(w8c_dist_a2av_nccl_ops(4, 4, (R)sps, 64, (R)ofs, 64, (W)nops_buf, sizeof(nops_buf)) == 4, \"a2av_nccl_ops\");\n"
-       "  float fv[3]={1.0f,-2.5f,0.0f}; CHK(w8c_dist_f32_all_finite((R)fv, 12, 3) == 1, \"f32_finite ok\");\n"
-       "  uint32_t nanb=0x7fc00001u; memcpy(&fv[1], &nanb, 4); CHK(w8c_dist_f32_all_finite((R)fv, 12, 3) == 0, \"f32_finite nan\");\n"
-       "  CHK(w8c_dist_parse_launch_wait((R)\" 12345\", 6, 60000) == 12345 && w8c_dist_parse_launch_wait((R)\"-5\", 2, 60000) == 60000, \"parse_launch_wait\");\n"
-       "  CHK(w8c_dist_parse_launch_wait((R)\"-0\", 2, 60000) == 0 && w8c_dist_parse_launch_wait((R)\" -000\", 5, 60000) == 0, \"parse_launch_wait -0\");\n"
-       "  CHK(w8c_dist_parse_launch_wait((R)\"9223372036854775808\", 19, 60000) == INT64_MAX, \"parse_launch_wait overflow -> INT64_MAX\");\n"
-       "  CHK(w8c_dist_parse_launch_wait((R)\"9223372036854775808x\", 20, 60000) == 60000, \"parse_launch_wait overflow+garbage -> default\");\n"
-       "  char tb[128]; uint32_t sp[8]; int64_t vcmd[6];\n"
-       "  const char *os_a[] = {\"3\",\"65536\",\"host\"}; size_t tl = pack_args(os_a, 3, tb, sp);\n"
-       "  CHK(w8c_os_parse_verb((R)\"DIST_ONESHOT\", 12, (R)tb, (I)tl, (R)sp, sizeof(sp), 6, (W)vcmd, sizeof(vcmd)) == 3 && vcmd[1]==3 && vcmd[4]==1, \"os_parse_verb\");\n"
-       "  _Alignas(8) uint8_t oc[496], ot[496]; memset(oc, 0, 496);\n"
-       "  CHK(w8c_os_setup_init_chan(oc, 496, 9, 4 | (1LL<<16), 4096) == 0 && w8c_os_chan_has_any(oc, 496) == 0, \"os_init+has_any\");\n"
-       "  *(uint64_t*)(oc+200)=0xdeadbeefULL; CHK(w8c_os_chan_has_any(oc, 496) == 1 && w8c_os_chan_detach_transport(oc, 496, ot, 496) == 1 && *(uint64_t*)(oc+200)==0 && *(uint64_t*)(ot+200)==0xdeadbeefULL, \"os_detach\");\n"
-       "  CHK(w8c_os_resolve_caps(0x7fffff, 7) == (7 | (1<<8)) && w8c_os_resolve_caps(3, 7) == -1 && w8c_os_resolve_caps(7, 7) == 4, \"os_resolve_caps\");\n"
-       "  CHK(w8c_os_setup_verdict(4, 1, 1) == 0 && w8c_os_setup_verdict(4, 0, 0) == 1 && w8c_os_setup_verdict(1, 1, 0) == 5, \"os_setup_verdict\");\n"
-       "  *(uint32_t*)oc = 1; *(uint32_t*)(oc+16) = 2; int64_t pgi[6];\n"
-       "  CHK(w8c_os_pg_info_pack(oc, 496, 9, 4096, (W)pgi, sizeof(pgi)) == 0 && pgi[0]==1 && pgi[2]==2, \"os_pg_info_pack\");\n"
-       "  const char *dg_a[] = {\"2\",\"1\"}; tl = pack_args(dg_a, 2, tb, sp);\n"
-       "  CHK(w8c_dg_parse_verb((R)\"DIST_GRAPH_ENABLE\", 17, (R)tb, (I)tl, (R)sp, sizeof(sp), 5, (W)vcmd, sizeof(vcmd)) == 3 && vcmd[1]==2 && vcmd[2]==1, \"dg_parse_verb\");\n"
-       "  _Alignas(8) uint8_t dg[256], drec[48]; memset(dg, 0, 256); *(int32_t*)dg = -1; *(int32_t*)(dg+192) = -1;\n"
-       "  int64_t dci[12] = {3, 1, 10, 64, 0, 0, 0, 0, 0, 42, 1, (1LL<<62)};\n"
-       "  CHK(w8c_dg_commit_state(dg, 256, drec, 48, (R)dci, sizeof(dci)) == (3 | 0x80) && *(int32_t*)dg==3 && dg[228]==1 && *(int64_t*)(dg+240)==(1LL<<62), \"dg_commit_state full 64-bit sparse_lw\");\n"
-       "  /* C1 regression: 64 production cmeta3 hashes including negative int32_t values must never trap with SIGILL. */\n"
-       "  for (int h = 0; h < 64; ++h) {\n"
-       "    uint32_t raw_h = 0x80000000u ^ ((uint32_t)h * 0x9e3779b1u);\n"
-       "    int32_t cmeta3 = (int32_t)((raw_h << 2) | (uint32_t)(h & 3));\n"
-       "    _Alignas(8) uint8_t dg_h[256], dr_h[48]; memset(dg_h, 0, 256); *(int32_t*)dg_h = -1; *(int32_t*)(dg_h+192) = -1;\n"
-       "    int64_t dci_h[12] = {h & 15, 8, h, 1024, -1, (int64_t)cmeta3, -2, -3, 0, 99, 0, 0};\n"
-       "    CHK(w8c_dg_commit_state(dg_h, 256, dr_h, 48, (R)dci_h, sizeof(dci_h)) == (h & 15) && (int32_t)(*(uint32_t*)(dr_h+28)) == cmeta3, \"dg_commit_state negative cmeta3\");\n"
-       "  }\n"
-       "  uint64_t cgs[16]={0}; cgs[3]=42; cgs[5]=99; *(uint32_t*)(dg+56) |= (1u<<5); *(uint64_t*)(dg+64+40)=99;\n"
-       "  CHK(w8c_dg_check_used_live(dg, 256, (R)cgs, 128, (1LL<<3)|(1LL<<5)|((1LL<<3|1LL<<5)<<32)) == -1, \"dg_check_used_live ok\");\n"
-       "  CHK(w8c_dg_check_used_live(dg, 256, (R)cgs, 128, (1LL<<3)) == (5 | 256), \"dg_check_used_live destroyed\");\n"
-       "  int64_t es[16], op[16][3]; uint64_t otm[16]={0}; otm[2]=4000000000ULL;\n"
-       "  CHK(w8c_dg_wait_init((W)es, sizeof(es), (W)op, sizeof(op), 4, (R)otm, sizeof(otm), 1) == 9000 && es[0]==-1 && op[2][0]==-1, \"dg_wait_init\");\n"
-       "  CHK(w8c_dg_wait_async_step((W)es, sizeof(es), 4 | (4LL<<16), 1000) == -1 && w8c_dg_wait_async_step((W)es, sizeof(es), 4 | (4LL<<16), 2000) == 2, \"dg_wait_async_step\");\n"
-       "  int64_t ddi[12]={2, -1, 0, 1, 0, 1, 3, 3, 0, 5000, 5000, 6000}, ddo[5];\n"
-       "  CHK(w8c_dg_wait_diag_plan((R)ddi, sizeof(ddi), (1LL<<3)|(1LL<<5), (W)ddo, sizeof(ddo)) == 0 && ddo[0]==0 && ddo[1]==0 && ddo[3]==6000 && ddo[4]==1, \"dg_wait_diag_plan\");\n"
-       "  int64_t ap[36]; CHK(w8c_dg_abort_stuck_collect(dg, 256, (W)ap, sizeof(ap)) == 3 && *(int32_t*)dg == -1, \"dg_abort_stuck\");\n"
-       "  _Alignas(8) uint8_t hrc[440]; memset(hrc, 0, 440); int64_t hsz[2];\n"
-       "  CHK(w8c_hr_setup_init(hrc, 440, 4 | (1LL<<16), 11, 8388608, (W)hsz, 16) == 0 && hsz[0]==1280 && hsz[1]==2560, \"hr_setup_init\");\n"
-       "  CHK(w8c_hr_setup_commit_ready(hrc, 440) == 0 && *(uint32_t*)hrc==1 && *(uint64_t*)(hrc+160)==UINT64_MAX, \"hr_commit_ready\");\n"
-       "  int64_t hri[8]={1, 11, 11, 1, 5000, 1000000, 2097152, 524288 | (1LL<<32)}, hrp[7];\n"
-       "  CHK(w8c_hr_allreduce_plan((R)hri, sizeof(hri), (W)hrp, sizeof(hrp)) == 2 && hrp[1]==81 && hrp[3]==4 && hrp[5]==2, \"hr_allreduce_plan\");\n"
-       "  const char *hra[] = {\"2\",\"65536\"}; tl = pack_args(hra, 2, tb, sp);\n"
-       "  CHK(w8c_hr_parse_verb((R)\"DIST_HOSTRED\", 12, (R)tb, (I)tl, (R)sp, sizeof(sp), 5, (W)vcmd, sizeof(vcmd)) == 1 && vcmd[1]==2, \"hr_parse_verb\");\n"
-       "  CHK(w8c_hr_parse_verb((R)\"DIST_HOSTRED\", 12, (R)tb, (I)tl, (R)sp, sizeof(sp), 4, (W)vcmd, sizeof(vcmd)) == -1, \"hr_parse_verb bad arity\");\n"
-       "  return 0;\n}\n\n"))
-
-(def- gate3-c-fuzz () -> str
-  (cat "static int test_hostile_fuzz(void) {\n"
-       "  uint8_t *b1 = (uint8_t *)calloc(1, 2048), *b2 = (uint8_t *)calloc(1, 2048), *b3 = (uint8_t *)calloc(1, 2048);\n"
-       "  uint8_t *o1 = (uint8_t *)calloc(1, 2048), *o2 = (uint8_t *)calloc(1, 2048);\n"
-       "  CHK(b1 && b2 && b3 && o1 && o2, \"fuzz alloc\");\n"
-       "  int64_t sink = 0;\n"
-       "  for (int it = 0; it < 1200; ++it) {\n"
-       "    frand(b1, 2048); frand(b2, 2048); frand(b3, 2048);\n"
-       "    I a = (I)xr(), b = (I)xr(), c = (I)xr(), d = (I)xr(), e = (I)xr();\n"
-       "    sink ^= w8c_dma_parse_verb(b1, rlen(32), b2, rlen(256), b3, rlen(128), a, o1, rlen(256));\n"
-       "    sink ^= w8c_dma_ag_chunk_plan(a, b, c, d, o1, rlen(256));\n"
-       "    sink ^= w8c_dma_rs_ar_plan(a, b, c, d, e, o1, rlen(128));\n"
-       "    sink ^= w8c_dma_rs_job_init(o1, rlen(64), a, b, c, d, e);\n"
-       "    sink ^= w8c_dma_rs_chunk_step(a, b, c, d, e, (I)xr(), o1, rlen(256));\n"
-       "    sink ^= w8c_dma_cp_dkv_job_init(a, b, c, d, e, o1, rlen(64));\n"
-       "    sink ^= w8c_dma_rec_init(o1, rlen(300), a, b, c, b1, rlen(80));\n"
-       "    sink ^= w8c_dma_cap_pci_env(b1, rlen(128), b2, rlen(64), b2 + 64, rlen(8), b3, rlen(64), a, o1, rlen(64));\n"
-       "    sink ^= w8c_dma_cap_rec_init(o1, rlen(300), b1, rlen(128), b2, rlen(80));\n"
-       "    sink ^= w8c_dma_cap_match_p2p(b1, rlen(2048), b2, rlen(2048), a);\n"
-       "    sink ^= w8c_dma_cap_graph_check(b1, rlen(600), a);\n"
-       "    sink ^= w8c_dma_cap_entry_route(a, b, c, d);\n"
-       "    sink ^= w8c_dist_fmt_shm_name(o1, rlen(80), b1, rlen(32), a, b, c);\n"
-       "    sink ^= w8c_dist_init_group(b1, rlen(128), b2, rlen(16), b3, rlen(160), o1, rlen(1700));\n"
-       "    sink ^= w8c_dist_boot_seen_mark(a, b, o1, rlen(64), o2, rlen(32));\n"
-       "    sink ^= w8c_dist_boot_cap_codec(a & 1, b);\n"
-       "    sink ^= w8c_dist_ring_wire_plan(a, b1, rlen(1024), o1, rlen(64));\n"
-       "    sink ^= w8c_dist_addr_is_unspec(a & 1, b1, rlen(32));\n"
-       "    sink ^= w8c_dist_listen_plan(b1, rlen(64), a);\n"
-       "    sink ^= w8c_dist_connect_plan(b1, rlen(64), a, b, c, o1, rlen(32));\n"
-       "    sink ^= w8c_dist_coll_plan(b1, rlen(160), a, o1, rlen(128));\n"
-       "    sink ^= w8c_dist_bcast_role(a, b, c);\n"
-       "    sink ^= w8c_dist_a2av_relay_step(a, b, c, d);\n"
-       "    sink ^= w8c_dist_a2av_nccl_ops(a, b, b1, rlen(2048), b2, rlen(2048), o1, rlen(2048));\n"
-       "    sink ^= w8c_dist_f32_all_finite(b1, rlen(256), a);\n"
-       "    sink ^= w8c_dist_parse_launch_wait(b1, rlen(40), a);\n"
-       "    sink ^= w8c_os_parse_verb(b1, rlen(32), b2, rlen(128), b3, rlen(64), a, o1, rlen(64));\n"
-       "    sink ^= w8c_os_chan_detach_transport(b1, rlen(600), o1, rlen(600));\n"
-       "    sink ^= w8c_os_chan_has_any(b1, rlen(600));\n"
-       "    sink ^= w8c_os_resolve_caps(a, b);\n"
-       "    sink ^= w8c_os_setup_init_chan(o1, rlen(600), a, b, c);\n"
-       "    sink ^= w8c_os_setup_verdict(a, b, c);\n"
-       "    sink ^= w8c_os_pg_info_pack(b1, rlen(600), a, b, o1, rlen(64));\n"
-       "    sink ^= w8c_dg_parse_verb(b1, rlen(32), b2, rlen(128), b3, rlen(64), a, o1, rlen(64));\n"
-       "    sink ^= w8c_dg_commit_state(o1, rlen(320), o2, rlen(64), b1, rlen(128));\n"
-       "    sink ^= w8c_dg_check_used_live(b1, rlen(320), b2, rlen(200), a);\n"
-       "    sink ^= w8c_dg_wait_init(o1, rlen(200), o2, rlen(500), a, b1, rlen(200), b);\n"
-       "    sink ^= w8c_dg_wait_async_step(o1, rlen(200), a, b);\n"
-       "    sink ^= w8c_dg_wait_diag_plan(b1, rlen(128), a, o1, rlen(64));\n"
-       "    sink ^= w8c_dg_abort_stuck_collect(o1, rlen(320), o2, rlen(400));\n"
-       "    sink ^= w8c_hr_setup_init(o1, rlen(500), a, b, c, o2, rlen(32));\n"
-       "    sink ^= w8c_hr_setup_commit_ready(o1, rlen(500));\n"
-       "    sink ^= w8c_hr_allreduce_plan(b1, rlen(96), o1, rlen(80));\n"
-       "    sink ^= w8c_hr_parse_verb(b1, rlen(32), b2, rlen(128), b3, rlen(64), a, o1, rlen(64));\n"
-       "  }\n"
-       "  free(b1); free(b2); free(b3); free(o1); free(o2);\n"
-       "  return (sink == 0x123456789ABCDEFLL) ? 2 : 0;\n}\n\n"
-       "static int test_structured_fuzz(void) {\n"
-       "  /* Structured full-size valid-selector fuzzing entering EVERY leaf body with hostile field values. */\n"
-       "  static const char *const dma_v[11] = {\"SHM_DMA_AG_ASYNC\",\"SHM_DMA_RS_ASYNC\",\"SHM_DMA_AR_ASYNC\",\"SHM_DMA_SYNC\",\"SHM_CP_PREPARE\",\"SHM_CP_KV_PUT\",\"SHM_CP_KV_GET\",\"SHM_CP_KV_DONE\",\"SHM_CP_DKV_START\",\"SHM_CP_DKV_PUT\",\"SHM_CP_DKV_GET\"};\n"
-       "  static const char *const os_v[3] = {\"DIST_TS_CAP\",\"DIST_TWOSHOT\",\"DIST_ONESHOT\"};\n"
-       "  static const char *const dg_v[3] = {\"DIST_GRAPH_DRAIN\",\"DIST_GRAPH_MARKS\",\"DIST_GRAPH_ENABLE\"};\n"
-       "  _Alignas(8) uint8_t b1[2048], b2[2048], b3[2048], o1[2048], o2[2048];\n"
-       "  int64_t sink = 0;\n"
-       "  for (int it = 0; it < 400; ++it) {\n"
-       "    frand(b1, sizeof(b1)); frand(b2, sizeof(b2)); frand(b3, sizeof(b3));\n"
-       "    const char *dv = dma_v[it % 11]; const char *ov = os_v[it % 3]; const char *gv = dg_v[it % 3];\n"
-       "    sink ^= w8c_dma_parse_verb((R)dv, (I)strlen(dv), b1, 256, b2, 128, 3 + (it % 12), o1, 112);\n"
-       "    sink ^= w8c_os_parse_verb((R)ov, (I)strlen(ov), b1, 128, b2, 64, 3 + (it % 5), o1, 48);\n"
-       "    sink ^= w8c_dg_parse_verb((R)gv, (I)strlen(gv), b1, 128, b2, 64, 3 + (it % 4), o1, 48);\n"
-       "    sink ^= w8c_hr_parse_verb((R)\"DIST_HOSTRED\", 12, b1, 128, b2, 64, 4 + (it % 3), o1, 48);\n"
-       "    int64_t w = 2 + (it % 7), rk = it % w, pg = it & 15;\n"
-       "    sink ^= w8c_dma_ag_chunk_plan(it, 0, (1LL<<22) + (it & 1023), rk | (w << 16), o1, 64);\n"
-       "    sink ^= w8c_dma_rs_ar_plan((it & 1) | ((1 + (it % 256)) << 8) | (0LL << 24) | (((it & 2) ? 2LL : 4LL) << 40), it & 63, 1024, 1<<20, it - 200, o1, 80);\n"
-       "    sink ^= w8c_dma_rs_job_init(o1, 48, it + 1, 4, 4096, 1024, (it % 3) | ((it & 1) << 8) | ((int64_t)(it * 100) << 16));\n"
-       "    sink ^= w8c_dma_rs_chunk_step(it + 1, 0, 4096, 1024, rk | (w << 8) | ((it % 3) << 16) | ((it & 1) << 24) | ((it & 2) << 24), (I)xr(), o1, 64);\n"
-       "    sink ^= w8c_dma_cp_dkv_job_init(w | (1LL << 8) | (5000LL << 16), 128, 4096, it, it, o1, 40);\n"
-       "    sink ^= w8c_dma_rec_init(o1, 256, (I)xr(), (I)xr(), (I)xr(), b1, 64);\n"
-       "    sink ^= w8c_dma_cap_pci_env(b1, 1 + (it & 1), b2, 24, b2 + 32, 1, b3, 32, it & 1, o1, 48);\n"
-       "    sink ^= w8c_dma_cap_rec_init(o1, 256, b1, 96, b2, 64);\n"
-       "    sink ^= w8c_dma_cap_match_p2p(b1, (size_t)w * 256, b2, 72, w | (rk << 8) | (3LL << 16) | ((int64_t)(it & 1) << 48));\n"
-       "    sink ^= w8c_dma_cap_graph_check(b1, 512, (I)(1LL << pg));\n"
-       "    sink ^= w8c_dma_cap_entry_route(it % 3, it, it, it & 15);\n"
-       "    sink ^= w8c_dist_fmt_shm_name(o1, 64, (R)\"/alien-\", 7, (I)xr(), (I)xr(), (I)xr());\n"
-       "    int64_t dii[8] = {pg, rk, w, it - 100, it & 1, (it >> 1) & 1, 0, 0};\n"
-       "    sink ^= w8c_dist_init_group((R)dii, sizeof(dii), (R)((it & 1) ? \"nccl\" : \"tcp\"), (it & 1) ? 4 : 3, (R)\"tok\", 3, o1, 1600);\n"
-       "    sink ^= w8c_dist_boot_seen_mark((1 + (it % (w - 1))) | (5000LL << 16), w, o1, 32, o2, 16);\n"
-       "    sink ^= w8c_dist_ring_wire_plan(rk | (w << 16) | (pg << 32), b1, (I)(w * 4), o1, 32);\n"
-       "    int64_t crq[14] = {1 + (it % 5), pg, it, w, rk, it % 3, (I)(int32_t)xr(), 16, it & 1, it % 3, it & 1, 0, 16, it & 15};\n"
-       "    sink ^= w8c_dist_coll_plan((R)crq, sizeof(crq), 16, o1, 80);\n"
-       "    sink ^= w8c_dist_a2av_relay_step(rk | (0LL << 16) | (w << 32), 64 + (w * 8), w * 8, 4096);\n"
-       "    sink ^= w8c_dist_f32_all_finite(b1, 256, 64);\n"
-       "    sink ^= w8c_dist_parse_launch_wait(b1, 32, 60000);\n"
-       "    sink ^= w8c_os_setup_init_chan(o1, 496, it, w | (rk << 16), 4096);\n"
-       "    sink ^= w8c_os_chan_has_any(b1, 496);\n"
-       "    sink ^= w8c_os_chan_detach_transport(b1, 496, o1, 496);\n"
-       "    sink ^= w8c_os_pg_info_pack(b1, 496, it, 4096, o1, 48);\n"
-       "    int64_t dci[12] = {pg, (I)xr(), (I)xr(), (I)xr(), (I)xr(), (I)xr(), (I)xr(), (I)xr(), (I)xr(), (I)xr(), it & 1, (I)xr()};\n"
-       "    memset(o1, 0, 256); *(int32_t*)o1 = -1; *(int32_t*)(o1+192) = -1;\n"
-       "    sink ^= w8c_dg_commit_state(o1, 256, o2, 48, (R)dci, sizeof(dci));\n"
-       "    sink ^= w8c_dg_check_used_live(o1, 256, b1, 128, (I)xr());\n"
-       "    sink ^= w8c_dg_wait_init(o1, 128, o2, 384, (I)(1LL << pg), b1, 128, it & 1);\n"
-       "    sink ^= w8c_dg_wait_async_step(o1, 128, (I)xr(), it * 500);\n"
-       "    sink ^= w8c_dg_wait_diag_plan(b1, 96, (I)xr(), o1, 40);\n"
-       "    sink ^= w8c_dg_abort_stuck_collect(o1, 256, o2, 288);\n"
-       "    sink ^= w8c_hr_setup_init(o1, 440, w | (rk << 16), it, 4194304, o2, 16);\n"
-       "    sink ^= w8c_hr_setup_commit_ready(o1, 440);\n"
-       "    int64_t hri[8] = {it % 3, it, it, it & 1, 5000, 1000000, 2097152, 524288 | ((int64_t)(it & 1) << 32)};\n"
-       "    sink ^= w8c_hr_allreduce_plan((R)hri, sizeof(hri), o1, 56);\n"
-       "  }\n"
-       "  return (sink == 0x123456789ABCDEFLL) ? 2 : 0;\n}\n\n"
-       "int main(void) {\n"
-       "  if (test_parity_a() != 0) return 1;\n"
-       "  if (test_parity_bc() != 0) return 1;\n"
-       "  if (test_hostile_fuzz() != 0) return 1;\n"
-       "  if (test_structured_fuzz() != 0) return 1;\n"
-       "  printf(\"W8C_GATE3_ALL_44_OK\\n\");\n"
-       "  return 0;\n}\n"))
-
-;; Gate 3b R3 regressions: staged_err=false (HR/DMA), CP slot-0-before-slot-1 order, bounded-batch P2P scan at ord 127.
-(def- gate3b-c-oracle-r3 () -> str
-  (cat "static int g_mock_htod_fail = 0;\n"
-       "static CUresult mock_htod2(CUdeviceptr d, const void *h, size_t n, CUstream s) { (void)d;(void)h;(void)n;(void)s; return g_mock_htod_fail ? (CUresult)700 : CUDA_SUCCESS; }\n"
-       "static CUresult mock_dev_cnt(int *c) { *c = 128; return CUDA_SUCCESS; }\n"
-       "static CUresult mock_dev_get(CUdevice *d, int ord) { *d = (CUdevice)ord; return CUDA_SUCCESS; }\n"
-       "static CUresult mock_dev_uuid(RtDmaCuUuid *u, CUdevice d) {\n"
-       "  memset(u, 0, sizeof(*u));\n"
-       "  uint64_t lo = (d == 127) ? 0x1270ULL : ((d == 3) ? 0x3000ULL : (uint64_t)(d + 1));\n"
-       "  uint64_t hi = (d == 127) ? 0x1271ULL : ((d == 3) ? 0x3001ULL : 0x55ULL);\n"
-       "  memcpy(u->bytes, &lo, 8); memcpy(u->bytes + 8, &hi, 8); return CUDA_SUCCESS;\n"
-       "}\n"
-       "static CUresult mock_dev_p2p(int *v, int attr, CUdevice s, CUdevice p) { (void)attr;(void)s; *v = (p == 127 || p == 3) ? 1 : 0; return CUDA_SUCCESS; }\n"
-       "static CUresult mock_query_idle(CUstream s) { (void)s; return CUDA_SUCCESS; }\n"
-       "static int run_r3_regressions(RtState *st) {\n"
-       "  char ec[64] = {0}, eb[256] = {0};\n"
-       "  uint8_t stg[4096]; memset(stg, 0, sizeof(stg));\n"
-       "  st->cu.cuMemcpyHtoDAsync_v2 = mock_htod2;\n"
-       "  RtDistGroup *pg = &g_dist_groups[0];\n"
-       "  RtHrChan hrc; memset(&hrc, 0, sizeof(hrc)); hrc.scratch = (CUdeviceptr)0x4000; hrc.stage = stg;\n"
-       "  RtHrRec hrr; memset(&hrr, 0, sizeof(hrr));\n"
-       "  RtDmaChan dmc; memset(&dmc, 0, sizeof(dmc)); dmc.scratch = (CUdeviceptr)0x4000; dmc.stage = stg;\n"
-       "  RtDmaRec dmr; memset(&dmr, 0, sizeof(dmr));\n"
-       "  RtDmaCapRec dcr; memset(&dcr, 0, sizeof(dcr));\n"
-       "  for (int k = 0; k < 5; ++k) {\n"
-       "    memset(pg, 0, sizeof(*pg)); pg->active = true; pg->is_nccl = true; pg->pg_id = 0; pg->rank = 0; pg->world_size = 2;\n"
-       "    pg->nccl_comm = (ncclComm_t)(uintptr_t)0x2222; pg->send_fd = -1; pg->recv_fd = -1; pg->owner = st;\n"
-       "    st->poisoned = false; g_mock_sync_calls = 0; g_mock_sync_fail = 1;\n"
-       "    /* Readback sees an idle stream. Pre-launch staging must not require a query API. */\n"
-       "    g_nccl_p2p.cuStreamQuery = (k >= 3) ? NULL : mock_query_idle;\n"
-       "    g_mock_htod_fail = (k >= 3) ? 1 : 0; g_mock_dtoh_fail = (k >= 3) ? 0 : 1; ec[0] = '\\0';\n"
-       "    if (k == 4) {\n"
-       "      uint8_t osr[RT_OS_REC]; memset(osr, 0, sizeof(osr));\n"
-       "      OCHK(!rt_os_allgather(st, pg, osr, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_CUDA\") == 0 && g_mock_sync_calls == 0 && !st->poisoned && pg->aborted, \"staged_err=true HtoD -> ERR_CUDA\");\n"
-       "      continue;\n"
-       "    }\n"
-       "    bool ok = (k == 0) ? rt_hr_allgather(st, pg, &hrc, &hrr, ec, eb, sizeof(eb))\n"
-       "            : (k == 1) ? rt_dma_allgather_rec(st, pg, dmc.scratch, dmc.stage, &dmr, \"DMA\", ec, eb, sizeof(eb))\n"
-       "                       : rt_dma_allgather_rec(st, pg, (CUdeviceptr)0x4000, stg, &dcr, \"DMA cap\", ec, eb, sizeof(eb));\n"
-       "    OCHK(!ok && strcmp(ec, \"ERR_DIST_NCCL\") == 0 && g_mock_sync_calls == 0 && !st->poisoned && pg->aborted, \"staged_err=false ERR_DIST_NCCL + no poison\");\n"
-       "  }\n"
-       "  g_mock_htod_fail = 0; g_mock_dtoh_fail = 0; g_mock_sync_fail = 0;\n"
-       "  /* R3-2 [Astra M1]: CP slot-0 byte limit -> ERR_INVALID_ARG BEFORE stale slot-1 -> ERR_STALE_HANDLE. */\n"
-       "  RtCudaStreamsState ss_m; memset(&ss_m, 0, sizeof(ss_m));\n"
-       "  st->streams_state = &ss_m; st->has_user_streams = true;\n"
-       "  RtDmaChan *c = &g_dma[0]; memset(c, 0, sizeof(*c));\n"
-       "  c->state = RT_DMA_READY; c->cp_state = RT_DMA_READY; c->gen = g_dist_close_gen[0]; c->st = st;\n"
-       "  c->W = 2; c->rank = 0; c->cp_kv_stride = 1024; c->cp_dkv_stride = 1024; c->cp_kv_gen[0] = 1; c->cp_dkv_job_gen = 1;\n"
-       "  memset(pg, 0, sizeof(*pg)); pg->active = true; pg->is_nccl = true; pg->pg_id = 0; pg->rank = 0; pg->world_size = 2; pg->owner = st;\n"
-       "  st->slots[3].in_use = true; st->slots[3].is_cuda = true; st->slots[3].dtype = DT_F32; st->slots[3].nbytes = 2048; st->slots[3].gen = 1;\n"
-       "  st->slots[4].in_use = true; st->slots[4].is_cuda = true; st->slots[4].dtype = DT_F32; st->slots[4].nbytes = 512; st->slots[4].gen = 1;\n"
-       "  uint64_t hs_os[2] = { rt_make_handle(3, 1), 0xdeadbeefULL }, hs_ok[2] = { rt_make_handle(4, 1), 0xdeadbeefULL };\n"
-       "  OCHK(!rt_dma_cp_xfer(st, 0, 0, 0, 0, 0, 0, 2, hs_os, \"CP\", ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_INVALID_ARG\") == 0, \"KV_PUT slot0 oversized before stale slot1\");\n"
-       "  OCHK(!rt_dma_cp_xfer(st, 1, 0, 0, 1, 0, 0, 2, hs_os, \"CP\", ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_INVALID_ARG\") == 0, \"KV_GET slot0 oversized before stale slot1\");\n"
-       "  OCHK(!rt_dma_cp_xfer(st, 4, 0, 0, 0, 0, 0, 2, hs_os, \"CP\", ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_INVALID_ARG\") == 0, \"DKV_GET slot0 oversized before stale slot1\");\n"
-       "  c->rank = 1; OCHK(!rt_dma_cp_xfer(st, 3, 0, 0, 1, 0, 0, 2, hs_os, \"CP\", ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_INVALID_ARG\") == 0, \"DKV_PUT slot0 oversized before stale slot1\");\n"
-       "  c->rank = 0; OCHK(!rt_dma_cp_xfer(st, 0, 0, 0, 0, 0, 0, 2, hs_ok, \"CP\", ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_STALE_HANDLE\") == 0, \"KV_PUT valid slot0 then stale slot1\");\n"
-       "  st->streams_state = NULL; memset(c, 0, sizeof(*c));\n"
-       "  /* R3-3 [Astra M2]: allocation-free bounded-batch P2P scan finds matching peer at ordinal 127 (and split across batches). */\n"
-       "  st->cu.dev = (CUdevice)0; st->cu.cuDeviceGetCount = mock_dev_cnt; st->cu.cuDeviceGet = mock_dev_get;\n"
-       "  RtDmaCapRec all3[3]; memset(all3, 0, sizeof(all3));\n"
-       "  all3[1].gpu_uuid_lo = 0x1270ULL; all3[1].gpu_uuid_hi = 0x1271ULL;\n"
-       "  all3[2].gpu_uuid_lo = 0x3000ULL; all3[2].gpu_uuid_hi = 0x3001ULL;\n"
-       "  OCHK(rt_dma_cap_scan_p2p(st, all3, 2, 0, false, mock_dev_uuid, mock_dev_p2p) == 2, \"P2P batch scan ord 127 -> mask=2, want_shm=0\");\n"
-       "  OCHK(rt_dma_cap_scan_p2p(st, all3, 2, 0, true, mock_dev_uuid, mock_dev_p2p) == (2 | (1LL << 32)), \"P2P batch scan force -> want_shm=1\");\n"
-       "  OCHK(rt_dma_cap_scan_p2p(st, all3, 3, 0, false, mock_dev_uuid, mock_dev_p2p) == 6, \"P2P batch scan W=3 split batches ord 3 + ord 127 -> mask=6, want_shm=0\");\n"
-       "  return 0;\n}\n"))
-
-;; Gate 3b: Real C-header differential whitebox oracle exercising production C code paths.
-(def- gate3b-c-oracle-src () -> str
-  (cat "#define _POSIX_C_SOURCE 200809L\n"
-       "#define ALIEN_ML_RT_LIBRARY 1\n"
-       "#include \"ext/ml/alien_ml_rt.c\"\n"
-       "#include <assert.h>\n"
-       "#define OCHK(c, m) do { if (!(c)) { fprintf(stderr, \"ORACLE FAIL: %s (line %d)\\n\", (m), __LINE__); return 1; } } while (0)\n"
-       "static int g_mock_sync_calls = 0, g_mock_sync_fail = 0, g_mock_nccl_ar = 0, g_mock_nccl_ag = 0, g_mock_dtoh_fail = 0, g_mock_comm_abort = 0;\n"
-       "static CUresult mock_sync(CUstream s) { (void)s; g_mock_sync_calls++; return g_mock_sync_fail ? (CUresult)700 : CUDA_SUCCESS; }\n"
-       "static CUresult mock_htod(CUdeviceptr d, const void *h, size_t n, CUstream s) { (void)d;(void)h;(void)n;(void)s; return CUDA_SUCCESS; }\n"
-       "static CUresult mock_dtoh(void *h, CUdeviceptr d, size_t n, CUstream s) { (void)h;(void)d;(void)n;(void)s; return g_mock_dtoh_fail ? (CUresult)700 : CUDA_SUCCESS; }\n"
-       "static ncclResult_t mock_ag(const void *sb, void *rb, size_t c, ncclDataType_t dt, ncclComm_t cm, CUstream s) { (void)sb;(void)rb;(void)c;(void)dt;(void)cm;(void)s; g_mock_nccl_ag++; return ncclSuccess; }\n"
-       "static ncclResult_t mock_ar(const void *sb, void *rb, size_t c, ncclDataType_t dt, ncclRedOp_t op, ncclComm_t cm, CUstream s) { (void)sb;(void)rb;(void)c;(void)dt;(void)op;(void)cm;(void)s; g_mock_nccl_ar++; return ncclSuccess; }\n"
-       "static ncclResult_t mock_abort(ncclComm_t cm) { (void)cm; g_mock_comm_abort++; return ncclSuccess; }\n"
-       "static CUresult mock_s_create(CUstream *s, unsigned int f) { (void)f; *s = (CUstream)(uintptr_t)0x1234; return CUDA_SUCCESS; }\n"
-       (gate3b-c-oracle-r3)
-       "int main(void) {\n"
-       "  RtState *st = (RtState *)calloc(1, sizeof(RtState));\n"
-       "  OCHK(st != NULL, \"alloc st\");\n"
-       "  st->is_cuda = true; st->cu.loaded = true; st->cu.stream = (CUstream)(uintptr_t)0x1111;\n"
-       "  st->cu.cuStreamSynchronize = mock_sync;\n"
-       "  st->cu.cuMemcpyHtoDAsync_v2 = mock_htod;\n"
-       "  st->cu.cuMemcpyDtoHAsync_v2 = mock_dtoh;\n"
-       "  st->cu.cuStreamCreate = mock_s_create;\n"
-       "  g_nccl.loaded = true; g_nccl.ncclAllGather = mock_ag; g_nccl.ncclAllReduce = mock_ar; g_nccl.ncclCommAbort = mock_abort;\n"
-       "  g_nccl_p2p.tried = true; g_nccl_p2p.ncclCommAbort = mock_abort;\n"
-       "  /* A failed post-launch readback without a query API cannot prove completion. Never use unbounded sync. */\n"
-       "  uint8_t fake_stage[4096]; memset(fake_stage, 0, sizeof(fake_stage));\n"
-       "  g_osg.gstage = fake_stage; g_osg.gscratch = (CUdeviceptr)0x4000;\n"
-       "  RtDistGroup *pg = &g_dist_groups[0]; memset(pg, 0, sizeof(*pg));\n"
-       "  pg->active = true; pg->is_nccl = true; pg->pg_id = 0; pg->rank = 0; pg->world_size = 2;\n"
-       "  pg->nccl_comm = (ncclComm_t)(uintptr_t)0x2222; pg->send_fd = -1; pg->recv_fd = -1;\n"
-       "  uint8_t rec[RT_OS_REC]; memset(rec, 0, sizeof(rec));\n"
-       "  char ec[64] = {0}, eb[256] = {0};\n"
-       "  g_mock_dtoh_fail = 1; g_mock_sync_fail = 1; g_mock_sync_calls = 0; g_mock_comm_abort = 0;\n"
-       "  OCHK(!rt_os_allgather(st, pg, rec, ec, eb, sizeof(eb)), \"rt_os_allgather must fail on DtoH err\");\n"
-       "  OCHK(strcmp(ec, \"ERR_SESSION_POISONED\") == 0 && g_mock_sync_calls == 0 && st->poisoned && g_mock_comm_abort >= 1 && pg->aborted, \"rt_os_allgather: no query, no sync, poison and abort\");\n"
-       "  g_mock_sync_fail = 0;\n"
-       "  /* 2. W=16 SHM_DMA_AR_ASYNC full and sliced cleanly fall back to NCCL (not slice range overflow). */\n"
-       "  st->poisoned = false; g_mock_dtoh_fail = 0; g_mock_nccl_ar = 0;\n"
-       "  memset(pg, 0, sizeof(*pg)); pg->active = true; pg->is_nccl = true; pg->pg_id = 0; pg->rank = 3; pg->world_size = 16;\n"
-       "  pg->nccl_comm = (ncclComm_t)(uintptr_t)0x3333; pg->send_fd = -1; pg->recv_fd = -1; pg->owner = st;\n"
-       "  g_rt_reg_owner = st;\n"
-       "  st->slots[1].in_use = true; st->slots[1].is_cuda = true; st->slots[1].dtype = DT_BF16; st->slots[1].numel = 262144; st->slots[1].nbytes = 524288; st->slots[1].dev_ptr = 0x10000; st->slots[1].gen = 1;\n"
-       "  st->slots[2].in_use = true; st->slots[2].is_cuda = true; st->slots[2].dtype = DT_BF16; st->slots[2].numel = 262144; st->slots[2].nbytes = 524288; st->slots[2].dev_ptr = 0x200000; st->slots[2].gen = 1;\n"
-       "  uint64_t h1 = rt_make_handle(1, 1), h2 = rt_make_handle(2, 1);\n"
-       "  OCHK(rt_dma_ar_async(st, 0, h1, h2, \"sum\", true, 64, 131072, 0, 0, ec, eb, sizeof(eb)), \"W=16 sliced AR NCCL fallback\");\n"
-       "  OCHK(g_mock_nccl_ar == 1, \"W=16 sliced AR invoked ncclAllReduce\");\n"
-       "  OCHK(rt_dma_ar_async(st, 0, h1, h2, \"mean\", false, 0, 0, 0, 0, ec, eb, sizeof(eb)), \"W=16 full AR NCCL fallback\");\n"
-       "  OCHK(g_mock_nccl_ar == 2, \"W=16 full AR invoked ncclAllReduce\");\n"
-       "  /* 3. rt_nccl_launch_wait_ms strtoll parity: -0 -> 0, overflow -> INT64_MAX, -5 -> 60000. */\n"
-       "  setenv(\"ALIEN_ML_NCCL_LAUNCH_WAIT_MS\", \"-0\", 1); OCHK(rt_nccl_launch_wait_ms() == 0, \"launch_wait -0\");\n"
-       "  setenv(\"ALIEN_ML_NCCL_LAUNCH_WAIT_MS\", \"9223372036854775808\", 1); OCHK(rt_nccl_launch_wait_ms() == INT64_MAX, \"launch_wait overflow\");\n"
-       "  setenv(\"ALIEN_ML_NCCL_LAUNCH_WAIT_MS\", \"-5\", 1); OCHK(rt_nccl_launch_wait_ms() == 60000, \"launch_wait -5\");\n"
-       "  unsetenv(\"ALIEN_ML_NCCL_LAUNCH_WAIT_MS\");\n"
-       "  /* 4. rt_w8c_pack_toks: 299-char zero-padded token accepted; 70KB token fails closed (never clipped). */\n"
-       "  char z299[301]; memset(z299, '0', 298); z299[298] = '3'; z299[299] = '\\0';\n"
-       "  char *t_ok[] = {\"id\",\"0\",\"DIST_ONESHOT\", z299, \"0\"};\n"
-       "  char pay[256] = {0};\n"
-       "  int r_z = rt_os_try_dispatch(st, \"DIST_ONESHOT\", t_ok, 5, pay, sizeof(pay), ec, eb, sizeof(eb));\n"
-       "  OCHK(r_z == -1 && strcmp(ec, \"ERR_INVALID_ARG\") == 0 && strstr(eb, \"3\") != NULL, \"299-char 000..3 parsed as pg 3\");\n"
-       "  char *big = (char *)malloc(70000); OCHK(big != NULL, \"alloc big\");\n"
-       "  memset(big, '1', 69990); memcpy(big + 69990, \"garbage\", 8);\n"
-       "  char *t_big[] = {\"id\",\"0\",\"DIST_ONESHOT\", big, \"0\"};\n"
-       "  ec[0] = '\\0';\n"
-       "  int r_big = rt_os_try_dispatch(st, \"DIST_ONESHOT\", t_big, 5, pay, sizeof(pay), ec, eb, sizeof(eb));\n"
-       "  OCHK(r_big == -1 && strcmp(ec, \"ERR_PARSE\") == 0, \"70KB token fails closed with ERR_PARSE\");\n"
-       "  int r_unk = rt_os_try_dispatch(st, \"DIST_OTHER_UNKNOWN\", t_big, 5, pay, sizeof(pay), ec, eb, sizeof(eb));\n"
-       "  OCHK(r_unk == 0, \"unknown DIST_O* verb with 70KB token not intercepted\");\n"
-       "  free(big);\n"
-       "  /* 5. A long ALIEN_ML_SHM_DMA_CAP cannot truncate CUDA_DEVICE_MAX_CONNECTIONS=1. */\n"
-       "  char long_cap[512]; memset(long_cap, 'A', 511); long_cap[511] = '\\0'; const char *env[3] = {long_cap, \"1\", NULL};\n"
-       "  int64_t pci_in[4] = {0, 1, 0, 1}; W8cDmaCapPciOut po;\n"
-       "  OCHK(w8c_dma_cap_pci_env(DIST_STR(env[0]), DIST_STR(env[1]), DIST_STR(env[2]), DIST_IN(pci_in), 1, DIST_OUT(po)) == 0 && po.single_hw_q == 1 && !po.cap_off, \"long CAP preserves MAX_CONNECTIONS=1\");\n"
-       "  if (run_r3_regressions(st) != 0) return 1;\n"
-       "  free(st);\n"
-       "  printf(\"W8C_GATE3B_ORACLE_OK\\n\");\n"
-       "  return 0;\n}\n"))
-
-(def- gate3-abi-fuzz-valgrind! ((cc str) (dir str) (w8c-a str) (rt-o str)
-                                (w2-defs (list str)) (other-flags (list str))) -> str (!io !fs !exec)
-  (let* ((clang (sh/which "clang"))
-         (ubcc (if (null clang) cc (str clang)))
-         (csrc (sh/path-join dir "w8c_gate3.c"))
-         (ub-bin (sh/path-join dir "w8c_gate3_ubsan"))
-         (vg-bin (sh/path-join dir "w8c_gate3_vg"))
-         (osrc (sh/path-join dir "w8c_gate3b_oracle.c"))
-         (obin (sh/path-join dir "w8c_gate3b_oracle"))
-         (_w (write-file csrc (cat (gate3-c-decls) (gate3-c-parity-a) (gate3-c-parity-bc) (gate3-c-fuzz))))
-         (rb1 (sh/exec-cmd (list ubcc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror"
-                                 "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                 csrc w8c-a "-o" ub-bin) ""))
-         (_c1 (check! (cat "Clang UBSan Gate 3 build failed: " (at rb1 2)) (fx= (at rb1 0) 0)))
-         (rr1 (sh/exec-cmd (list ub-bin) ""))
-         (_r1 (check! (cat "Clang UBSan Gate 3 run failed: " (at rr1 2))
-                      (and (fx= (at rr1 0) 0) (s/contains (at rr1 1) "W8C_GATE3_ALL_44_OK"))))
-         (vg (sh/which "valgrind")))
-    (if (not (null vg))
-      (let* ((rb2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" csrc w8c-a "-o" vg-bin) ""))
-             (_c2 (check! (cat "Valgrind Gate 3 build failed: " (at rb2 2)) (fx= (at rb2 0) 0)))
-             (rv (sh/exec-cmd (vgs/valgrind-argv (str vg) dir
-                                (list "--error-exitcode=1" "--leak-check=full" "--show-leak-kinds=all"
-                                      "--quiet" vg-bin)) "")))
-        (check! (cat "Valgrind Memcheck Gate 3 failed: " (at rv 2))
-                (and (fx= (at rv 0) 0) (s/contains (at rv 1) "W8C_GATE3_ALL_44_OK")))))
-    ;; Gate 3b: real production C-header differential whitebox oracle.
-    (write-file osrc (gate3b-c-oracle-src))
-    (let* ((ro-b (sh/exec-cmd (append (list cc "-std=c11" "-O0" "-ffp-contract=off" "-fno-fast-math"
-                                            "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-I." "-Iext/ml")
-                                      (append w2-defs (append (list osrc w8c-a)
-                                                              (append other-flags (list "-o" obin "-pthread" "-ldl" "-lm"))))) ""))
-           (_co (check! (cat "Gate 3b C-header oracle build failed: " (at ro-b 2)) (fx= (at ro-b 0) 0)))
-           (ro-r (sh/exec-cmd (list obin) "")))
-      (check! (cat "Gate 3b C-header oracle run failed: " (at ro-r 2))
-              (and (fx= (at ro-r 0) 0) (s/contains (at ro-r 1) "W8C_GATE3B_ORACLE_OK"))))
-    (print "[PASS] Gate 3: 44/44 C-ABI parity + random & structured hostile fuzz + real C-header oracle under Clang UBSan-trap + Valgrind 0 errs/0 leaks")
+;; The driver of the leaves and the one of the runtime around them, each alone and under Memcheck. The runtime also runs
+;; with trapping UBSan, which instruments its C code.
+(def- gate3-drivers! ((cc str) (dir str) (w8c-a str) (rt-o str)
+                      (w2-defs (list str)) (other-flags (list str))) -> str (!io !fs-ro !exec !actors !try)
+  (let* ((clang (sh/which "clang")) (vg (not (null (sh/which "valgrind"))))
+         (runtime-flags (append (list "-std=c11" "-O0" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                      "-Wno-unused-function" "-I." "-Iext/ml" "-DALIEN_ML_RT_LIBRARY=1")
+                                w2-defs (list "-include" "ext/ml/alien_ml_rt.c")))
+         (leaves (lambda ((mode str)) -> any
+                   (vec (cat "Gate 3 leaf driver (" mode ")")
+                        (driver-argv (list dir "dist_suite_drivers/dist_leaves_driver" mode mode cc "--link" w8c-a)) nil nil 600)))
+         (runtime (lambda ((tag str) (mode str) (use-cc str) (extra (list str))) -> any
+                    (vec (cat "Gate 3b runtime driver (" tag ")")
+                         (driver-argv (append (list dir "dist_suite_drivers/dist_runtime_driver" tag mode use-cc)
+                                              runtime-flags extra (list "--link" w8c-a) other-flags)) nil nil 900)))
+         (jobs (append (list (leaves "run") (runtime "plain" "run" cc nil)
+                             (runtime "ubsan" "run" (if (null clang) cc (str clang))
+                                      (list "-fsanitize=undefined" "-fsanitize-trap=undefined")))
+                       (if vg (list (leaves "memcheck") (runtime "memcheck" "memcheck" cc nil)) nil))))
+    (check-jobs! (sh/run-parallel 3 jobs))
+    (if vg nil (print "[SKIP] Gate 3 Valgrind Memcheck: valgrind not found on PATH"))
+    (print (cat "[PASS] Gate 3: 44/44 C-ABI oracles + random & structured hostile fuzz + static functions of the real runtime "
+                "under UBSan-trap" (if vg " + Valgrind 0 errs/0 leaks" "")))
     ;; Link standalone plain-C alien_ml_rt.c binary from the -Wall -Wextra -Werror -O2 rt_o2.o built in Gate 2.
     (let* ((rt-bin (sh/path-join dir "alien_ml_rt_w8c_cpu"))
            (rrt (sh/exec-cmd (append (list cc "-O2" rt-o w8c-a)
@@ -1393,7 +939,7 @@
       (progn (print "[SKIP] m18_w8c_dist_suite_fs_test: no C11 compiler found") 0)
       (sh/with-temp-dir "m18_w8c_dist_"
         (lambda (dir)
-          (gate1-fail-closed! (str cc) dir)
+          (gate1-fail-closed! (str cc))
           (let* ((ldir (sh/path-join dir "rt_leaves"))
                  (_mk (sh/mkdir-p ldir))
                  (w2r (rb/emit-ptx-overlays-into "." ldir "w2+w4"))
@@ -1402,7 +948,7 @@
                  (w2-defs (filter-flags w2f t nil))
                  (other-flags (filter-flags w2f nil nil))
                  (g2 (gate2-verify! (str cc) dir w2-defs))
-                 (rt-bin (gate3-abi-fuzz-valgrind! (str cc) dir (car g2) (cdr g2) w2-defs other-flags)))
+                 (rt-bin (gate3-drivers! (str cc) dir (car g2) (cdr g2) w2-defs other-flags)))
             (gate4-cpu-daemon! rt-bin)
             (gate5-caps!)
             (print "M18_W8C_DIST_SUITE_FS_OK")

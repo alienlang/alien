@@ -1,0 +1,165 @@
+;;; Oracles for the 12 leaves of rt_w8c_dist_leaves_a.aln, which plan the shared-memory DMA collectives of
+;;; ext/ml/rt_dist_shm_dma.h: verbs, chunks, jobs, records, and which peers get a direct link.
+
+(module dist_suite_drivers.dma_leaves
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import dist_suite_drivers.leaf_kit :as l)
+  (export check fuzz fuzz-shaped)
+
+  (extern-c parse-verb "w8c_dma_parse_verb"
+    ((verb c-ptr) (vn i64) (text c-ptr) (tn i64) (spans c-ptr) (sn i64) (n i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c ag-chunk "w8c_dma_ag_chunk_plan" ((g i64) (chunk i64) (bytes i64) (shape i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c rs-ar-plan "w8c_dma_rs_ar_plan"
+    ((shape i64) (off i64) (n i64) (total i64) (timeout i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c rs-job "w8c_dma_rs_job_init"
+    ((job c-ptr) (jn i64) (g i64) (chunks i64) (shard i64) (chunk i64) (mode i64)) -> i64)
+  (extern-c rs-step "w8c_dma_rs_chunk_step"
+    ((g i64) (chunk i64) (shard i64) (size i64) (shape i64) (state i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c cp-job "w8c_dma_cp_dkv_job_init"
+    ((shape i64) (unit i64) (stride i64) (gen i64) (seq i64) (job c-ptr) (jn i64)) -> i64)
+  (extern-c rec-init "w8c_dma_rec_init"
+    ((rec c-ptr) (rn i64) (head i64) (aux0 i64) (aux1 i64) (name c-ptr) (nn i64)) -> i64)
+  (extern-c pci-env "w8c_dma_cap_pci_env"
+    ((cap c-ptr) (cn i64) (conns c-ptr) (qn i64) (force c-ptr) (fn i64) (pci c-ptr) (pn i64) (ok i64) (out c-ptr)
+     (on i64)) -> i64)
+  (extern-c cap-rec "w8c_dma_cap_rec_init"
+    ((rec c-ptr) (rn i64) (in c-ptr) (in-n i64) (name c-ptr) (nn i64)) -> i64)
+  (extern-c match-p2p "w8c_dma_cap_match_p2p" ((all c-ptr) (an i64) (devs c-ptr) (dn i64) (shape i64)) -> i64)
+  (extern-c graph-check "w8c_dma_cap_graph_check" ((graphs c-ptr) (n i64) (mask i64)) -> i64)
+  (extern-c entry-route "w8c_dma_cap_entry_route" ((state i64) (gen i64) (want i64) (flags i64)) -> i64)
+
+  ;; Parses words after three others that a line starts with, in room bytes for spans or as many as they need. Gives the
+  ;; verb's number and the command.
+  (def- parse-in ((room i64) (verb str) (words (list str))) -> (list int) !ffi
+    (let* ((args (l/line-in words room)) (cmd (l/out 112))
+           (r (l/on parse-verb (& (l/bytes verb)) (& (l/line-text args)) (& (l/line-spans args)) (fx+ 3 (len words)) (& cmd))))
+      (cons r (l/ws cmd '(1 2 3 4 5 6 7 8 9 10 11)))))
+
+  ;; The same for spans without spare room, where spans with room for 12 words must give the same.
+  (def- parse ((verb str) (words (list str))) -> (list int) !ffi
+    (let ((exact (parse-in 0 verb words)))
+      (x/same! (cat verb " in spans with spare room") (parse-in 96 verb words) exact)
+      exact))
+
+  ;; Elements of xs with the numbers ns.
+  (def- pick ((xs (list any)) (ns (list i64))) -> (list any)
+    (if (null ns) nil (cons (nth (car ns) xs) (pick xs (cdr ns)))))
+
+  ;; Verbs with all their numbers. A sign may not lead, and a handle keeps the tag in its top byte.
+  (def- check-verbs () -> bool !ffi
+    (let ((high (- (l/tagged 65536) 18446744073709551616)))
+      (x/want! ((pick (parse "SHM_DMA_AG_ASYNC" '("2" "100" "200" "-1" "5")) '(0 1 2 3 4 5)) '(1 2 100 200 -1 5))
+               ((car (parse "SHM_DMA_AG_ASYNC" '("+2" "100" "200" "-1" "5"))) -1)
+               ((pick (parse "SHM_DMA_AR_ASYNC" '("1" "10" "20" "mean" "3" "4" "64" "1024")) '(0 6 7 8 9)) '(3 1 64 1024 2))
+               ((pick (parse "SHM_CP_KV_PUT" '("0" "1" "2" "3" "2" "99" "88")) '(0 10 11)) '(6 99 88))
+               ((pick (parse "SHM_CP_KV_PUT" (list "0" "1" "2" "3" "2" (str (l/tagged 65536)) "88")) '(0 10 11))
+                (list 6 high 88)))))
+
+  ;; Chunks of an all-gather, plans of a reduce-scatter and an all-reduce, and the jobs and steps of their thread.
+  (def- check-plans () -> bool !ffi
+    (let ((ag (l/out 64)) (rs (l/out 80)) (job (k/dirty 48 170)) (step (l/out 64)) (cp (l/out 40)) (big 262144))
+      (x/want! ((l/on ag-chunk 4 0 4194320 (+ 1 (l/up 4 16)) (& ag)) 2) ((l/ws ag '(0 1 4 5 6)) '(5 0 1 1 2))
+               ((l/on ag-chunk 0 0 4096 (+ 1 (l/up 4 16) (l/up 1 33)) (& ag)) -1)
+               ((l/on rs-ar-plan (+ 1 (l/up 4 8) (l/up 2 24) (l/up 2 40) (l/up 1 48)) 0 big 1048576 0 (& rs)) 0)
+               ((l/ws rs '(3 5 6)) '(1 60000 336))
+               ;; Sixteen or 256 ranks go through NCCL.
+               ((l/on rs-ar-plan (+ 1 (l/up 16 8) (l/up 9 24) (l/up 2 40)) 64 big 1048576 5000 (& rs)) 0)
+               ((l/ws rs '(2 3 4)) '(128 0 0))
+               ((l/on rs-ar-plan (+ 1 (l/up 256 8) (l/up 255 24) (l/up 4 40) (l/up 1 48)) 0 1024 1048576 5000 (& rs)) 0)
+               ((l/ws rs '(3 4)) '(0 1))
+               ((rs-job job 48 7 3 4096 1024 (+ 2 (l/up 1 8) (l/up 5000 16))) 0) ((l/u job 0) 7)
+               ((ffi-read-u8 job 36) 1) ((ffi-read-u8 job 37) 0) ((l/u job 5) 5000)
+               ((l/on rs-step 1 0 4096 1024 (+ 1 (l/up 4 8) (l/up 1 24) (l/up 1 25)) 0 (& step)) 0)
+               ((l/ws step '(0 5)) '(1 512))
+               ((l/on cp-job (+ 4 (l/up 3 8) (l/up 9000 16)) 256 4096 5000000000 12 (& cp)) 0) ((l/u cp 0) 5000000001))))
+
+  ;; Records that ranks exchange. Each has a magic number and the name of a shared mapping.
+  (def- check-records ((bdf int)) -> bool !ffi
+    (let* ((rec (l/out 256)) (dma "/alien-dma-1") (cap "/alien-dmacap-0")
+           (in (k/i64s (list 0 1 1 (+ 1 (l/up 1 1) (l/up 16 8)) 11 22 33 44 bdf 512 65536 0))))
+      (x/want! ((l/on rec-init (& rec) (+ 826363204 (l/up 2 32) (l/up 1 40) (l/up 1 48)) 11 22 (& (l/bytes dma))) 0)
+               ((ffi-read-u32 rec 0) 826363204))
+      (l/text! "name of a DMA record" (+ rec 32) 64 (len dma) dma)
+      (k/fill-byte! rec 90 256)
+      (x/want! ((l/on cap-rec (& rec) (& in) (& (l/bytes cap))) 0) ((ffi-read-u32 rec 0) 859917636) ((l/u rec 6) 33))))
+
+  ;; The environment and PCI address of a GPU. Any missing slice turns every output off, and a long
+  ;; value of one variable does not hide the next.
+  (def- check-environment () -> int !ffi
+    (let ((pci (k/i64s '(0 24 0 1))) (o (l/out 48)) (one (l/bytes "1")) (eight (l/bytes "8")))
+      (x/want! ((l/on pci-env (& one) (& eight) (& one) (& pci) 1 (& o)) 1) ((l/ws o '(2 4)) '(1 1))
+               ((>= (l/u o 3) 9223372036854775808) t)
+               ((pci-env 0 1 eight 1 one 1 pci 32 1 (l/out 48) 48) 0) ((pci-env one 1 0 1 one 1 pci 32 1 (l/out 48) 48) 0)
+               ((pci-env one 1 eight 1 0 1 pci 32 1 (l/out 48) 48) 0) ((pci-env one 1 eight 1 one 1 0 32 1 (l/out 48) 48) 0)
+               ((pci-env one 1 eight 1 one 1 pci 32 1 0 48) 0))
+      (let ((bdf (l/u o 3)))
+        (x/want! ((l/on pci-env (& (l/bytes (s/repeat "A" 511))) (& one) (& (l/bytes "")) (& (k/i64s '(0 1 0 1))) 1 (& o)) 0)
+                 ((l/ws o '(0 1)) '(0 1)))
+        bdf)))
+
+  ;; Peers with a direct link, behind more than 64 devices, and marks of graphs that a capture may not reuse.
+  (def- check-peers () -> bool !ffi
+    (let ((all (k/zbuf 512)) (devs (k/zbuf 2400)) (graphs (k/zbuf 512)) (shape (+ 2 (l/up 100 16))))
+      (k/w! all 38 77)
+      (k/w! all 39 88)
+      (k/w! devs 285 77)
+      (k/w! devs 286 88)
+      (k/w! devs 287 1)
+      (k/w! graphs 0 5)
+      (k/w! graphs 1 1)
+      (k/w! graphs 2 5)
+      (k/w! graphs 3 7)
+      (x/want! ((l/on match-p2p (& all) (& devs) shape) 2)
+               ((l/on match-p2p (& all) (& devs) (+ shape (l/up 1 48))) (+ 2 (l/up 1 32)))
+               ((l/on graph-check (& graphs) 1) 0))
+      (k/w! graphs 3 15)
+      (x/want! ((l/on graph-check (& graphs) 1) -17) ((entry-route 1 5 5 3) 2) ((entry-route 1 5 5 11) -1)
+               ((entry-route 0 0 5 0) 1))))
+
+  ;; Every leaf at the values that count.
+  (def check () -> bool !ffi
+    (check-verbs)
+    (check-plans)
+    (check-records (check-environment))
+    (check-peers))
+
+  ;; One call of each leaf with random bytes, random numbers and lengths that lie.
+  (def fuzz ((a int) (b int) (c int) (d int) (e int)) -> any !ffi
+    (l/on parse-verb (& (l/hostile 32)) (& (l/hostile 256)) (& (l/hostile 128)) a (& (l/hostile 256)))
+    (l/on ag-chunk a b c d (& (l/hostile 256)))
+    (l/on rs-ar-plan a b c d e (& (l/hostile 128)))
+    (l/on rs-job (& (l/hostile 64)) a b c d e)
+    (l/on rs-step a b c d e (k/next-i64) (& (l/hostile 256)))
+    (l/on cp-job a b c d e (& (l/hostile 64)))
+    (l/on rec-init (& (l/hostile 300)) a b c (& (l/hostile 80)))
+    (l/on pci-env (& (l/hostile 128)) (& (l/hostile 64)) (& (l/hostile 8)) (& (l/hostile 64)) a (& (l/hostile 64)))
+    (l/on cap-rec (& (l/hostile 300)) (& (l/hostile 128)) (& (l/hostile 80)))
+    (l/on match-p2p (& (l/hostile 2048)) (& (l/hostile 2048)) a)
+    (l/on graph-check (& (l/hostile 600)) a)
+    (entry-route a b c d))
+
+  ;; The verbs of the parser.
+  (def- verbs () -> (list str)
+    '("SHM_DMA_AG_ASYNC" "SHM_DMA_RS_ASYNC" "SHM_DMA_AR_ASYNC" "SHM_DMA_SYNC" "SHM_CP_PREPARE" "SHM_CP_KV_PUT"
+      "SHM_CP_KV_GET" "SHM_CP_KV_DONE" "SHM_CP_DKV_START" "SHM_CP_DKV_PUT" "SHM_CP_DKV_GET"))
+
+  ;; Round n with blocks of the right sizes and random contents, so that every leaf gets past its first checks. There
+  ;; are w ranks, and this one is rk.
+  (def fuzz-shaped ((n i64) (w i64) (rk i64)) -> any !ffi
+    (let ((odd (fxand n 1)))
+      (l/on parse-verb (& (l/bytes (nth (fxmod n 11) (verbs)))) (& (l/ran 256)) (& (l/ran 128)) (fx+ 3 (fxmod n 12)) (& (l/out 112)))
+      (l/on ag-chunk n 0 (fx+ 4194304 (fxand n 1023)) (+ rk (l/up w 16)) (& (l/out 64)))
+      (l/on rs-ar-plan (+ odd (l/up (fx+ 1 (fxmod n 256)) 8) (l/up (if (fx= (fxand n 2) 0) 4 2) 40)) (fxand n 63) 1024
+            1048576 (fx- n 200) (& (l/out 80)))
+      (l/on rs-job (& (l/out 48)) (fx+ n 1) 4 4096 1024 (+ (fxmod n 3) (l/up odd 8) (l/up (fx* n 100) 16)))
+      (l/on rs-step (fx+ n 1) 0 4096 1024
+            (+ rk (l/up w 8) (l/up (fxmod n 3) 16) (l/up odd 24) (l/up (fxand n 2) 24)) (k/next-i64) (& (l/out 64)))
+      (l/on cp-job (+ w (l/up 1 8) (l/up 5000 16)) 128 4096 n n (& (l/out 40)))
+      (l/on rec-init (& (l/out 256)) (k/next-i64) (k/next-i64) (k/next-i64) (& (l/ran 64)))
+      (l/on pci-env (& (l/ran (fx+ 1 odd))) (& (l/ran 24)) (& (l/ran 1)) (& (l/ran 32)) odd (& (l/out 48)))
+      (l/on cap-rec (& (l/out 256)) (& (l/ran 96)) (& (l/ran 64)))
+      (l/on match-p2p (& (l/ran (fx* w 256))) (& (l/ran 72)) (+ w (l/up rk 8) (l/up 3 16) (l/up odd 48)))
+      (l/on graph-check (& (l/ran 512)) (fxshl 1 (fxand n 15)))
+      (entry-route (fxmod n 3) n n (fxand n 15)))))

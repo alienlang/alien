@@ -1,0 +1,321 @@
+;;; Every check of the BF16 leaves in rt_cpu_bf16_leaves.aln through their C ABI: rounding of all upper halves, packed and
+;;; transposed tiles, attention tiles, refused arguments, and sources that end at a guard page. Whole buffers are compared
+;;; with bf16_reference.als, so padding, unused rows and the guards around an output count too.
+
+(module cpu_bf16_drivers.bf16_cases
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.expect :as x)
+  (export Wrappers make-wrappers check-all)
+
+  (extern-c convert "bf16ffi_as_convert" ((src c-ptr) (sn i64) (dst c-ptr) (dn i64) (m i64) (n i64) (pitch i64)) -> i64)
+  (extern-c transpose "bf16ffi_as_transpose" ((src c-ptr) (dst c-ptr) (m i64) (n i64)) -> i64)
+  (extern-c pack "bf16ffi_as_pack"
+    ((src c-ptr) (sn i64) (dst c-ptr) (dn i64) (n i64) (k i64) (from i64) (to i64)) -> i64)
+  (extern-c qk "bf16ffi_as_qk"
+    ((a c-ptr) (b c-ptr) (out c-ptr) (stride i64) (m i64) (n i64) (d i64) (diag i64) (keys c-ptr) (kn i64)) -> i64)
+  (extern-c wv "bf16ffi_as_wv"
+    ((w c-ptr) (v c-ptr) (out c-ptr) (vs i64) (os i64) (m i64) (n i64) (d i64) (zero i64) (buf c-ptr) (bn i64)) -> i64)
+  (extern-c span "bf16ffi_as_span" ((stride i64) (rows i64) (d i64)) -> i64)
+
+  (extern-c ref-rounding "bf16_ref_rounding" ((src c-ptr) (sn i64) (want c-ptr) (wn i64) (base i64) (lo i64)) -> i64)
+  (extern-c ref-layout-inputs "bf16_ref_layout_inputs" ((src c-ptr) (sn i64) (a c-ptr) (an i64)) -> i64)
+  (extern-c ref-attention-inputs "bf16_ref_attention_inputs" ((a c-ptr) (an i64) (b c-ptr) (bn i64)) -> i64)
+  (extern-c ref-transpose "bf16_ref_transpose" ((a c-ptr) (an i64) (want c-ptr) (wn i64) (m i64) (n i64)) -> i64)
+  (extern-c ref-convert "bf16_ref_convert"
+    ((src c-ptr) (sn i64) (want c-ptr) (wn i64) (m i64) (n i64) (pitch i64)) -> i64)
+  (extern-c ref-pack "bf16_ref_pack"
+    ((src c-ptr) (sn i64) (want c-ptr) (wn i64) (n i64) (k i64) (from i64) (to i64)) -> i64)
+  (extern-c ref-old-outputs "bf16_ref_old_outputs" ((p c-ptr) (n i64)) -> i64)
+  (extern-c ref-qk "bf16_ref_qk"
+    ((a c-ptr) (an i64) (b c-ptr) (bn i64) (want c-ptr) (wn i64) (stride i64) (m i64) (n i64) (d i64) (diag i64)) -> i64)
+  (extern-c ref-wv "bf16_ref_wv"
+    ((w c-ptr) (wn i64) (v c-ptr) (vn i64) (want c-ptr) (tn i64) (vs i64) (os i64) (m i64) (n i64) (d i64) (zero i64)) ->
+    i64)
+  (extern-c ref-mismatch "bf16_ref_mismatch" ((got c-ptr) (gn i64) (want c-ptr) (wn i64)) -> i64)
+
+  (extern-c c-page-size "getpagesize" () -> i32)
+  (extern-c c-aligned-alloc "aligned_alloc" ((align u64) (n u64)) -> c-ptr)
+  (extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-clear-except "feclearexcept" ((which i32)) -> i32)
+  (extern-c c-test-except "fetestexcept" ((which i32)) -> i32)
+
+  ;; Addresses of the five functions of ext/ml/rt_cpu_bf16.h around the leaves, or zeros when the program has none.
+  (struct Wrappers (convert int) (transpose int) (pack int) (qk int) (wv int))
+
+  ;; Buffers of a run: floats src, halves a and b, results got and want, and float results out and ref.
+  (struct Rig (src int) (a int) (b int) (got int) (want int) (out int) (ref int) (by Wrappers))
+
+  ;; Bytes of the block p.
+  (def- bytes ((p int)) -> i64 !ffi (k/low32 (k/size p)))
+
+  ;; Elements in front of and behind every result, and those of an input.
+  (def- guard () -> i64 9)
+  (def- cap () -> i64 8576)
+
+  ;; A rig with undefined contents.
+  (def- new-rig ((by Wrappers)) -> Rig !ffi
+    (let* ((n (cap)) (wide (fx+ n (fx* 2 (guard)))) (half (fx* 2 n)) (result (fx* 2 wide)))
+      (make-rig (k/buf (fx* 4 n)) (k/buf half) (k/buf half) (k/buf result) (k/buf result) (k/buf (fx* 4 wide))
+                (k/buf (fx* 4 wide)) by)))
+
+  ;; Where the element behind the first guard of a result of halves or floats is, and how many bytes the results of
+  ;; halves have between their guards.
+  (def- inner-half ((p int)) -> int (+ p (fx* 2 (guard))))
+  (def- inner-float ((p int)) -> int (+ p (fx* 4 (guard))))
+  (def- room () -> i64 (fx* 2 (cap)))
+
+  ;; Checks that got and want are the same bytes. where says which case it was.
+  (def- same-buffers! ((what str) (got int) (want int) (where (list int))) -> bool !ffi
+    (let ((n (bytes want)))
+      (if (k/same-bytes? got want n) (k/chk! what t)
+        (let ((i (ref-mismatch got n want n)))
+          (k/chk! (cat what " " (str where) ": byte " (str i) " is " (str (ffi-read-u8 got i)) ", want "
+                       (str (ffi-read-u8 want i))) nil)))))
+
+  ;; Puts the old bytes a5 in both results of halves.
+  (def- reset! ((r Rig)) -> int !ffi
+    (k/fill-byte! (rig-want r) 165 (bytes (rig-want r)))
+    (k/fill-byte! (rig-got r) 165 (bytes (rig-got r))))
+
+  ;; Six lower halves around the middle, each behind all 65,536 upper halves.
+  (def- check-rounding ((r Rig)) -> bool !ffi
+    (let ((src (rig-src r)) (got (rig-got r)) (want (rig-want r)))
+      (k/each (lo '(0 1 32767 32768 32769 65535))
+        (k/times (block 0 64)
+          (reset! r)
+          (ref-rounding src (bytes src) (inner-half want) (room) (fx* 1024 block) lo)
+          (x/same! "rounding" (convert src (bytes src) (inner-half got) (room) 1 1024 1024) 0)
+          (same-buffers! "rounding" got want (list (fx* 1024 block) lo))))))
+
+  ;; Transposes an m by n tile, with the wrapper too.
+  (def- check-transpose ((r Rig) (m i64) (n i64)) -> bool !ffi
+    (let ((a (rig-a r)) (got (rig-got r)) (want (rig-want r)) (by (wrappers-transpose (rig-by r))))
+      (reset! r)
+      (ref-transpose a (bytes a) (inner-half want) (room) m n)
+      (x/same! "transpose" (transpose a (inner-half got) m n) 0)
+      (same-buffers! "transpose" got want (list m n))
+      (if (= by 0) t
+        (progn
+          (k/fill-byte! got 165 (bytes got))
+          (call-c-fn (c-fn (c-ptr c-ptr i32 i32) -> void) by a (inner-half got) m n)
+          (same-buffers! "transpose wrapper" got want (list m n))))))
+
+  ;; Rounds an m by n tile whose rows are pitch elements apart. The wrapper only knows rows of 32.
+  (def- check-convert ((r Rig) (m i64) (n i64) (pitch i64)) -> bool !ffi
+    (let ((src (rig-src r)) (got (rig-got r)) (want (rig-want r)) (by (wrappers-convert (rig-by r))))
+      (reset! r)
+      (ref-convert src (bytes src) (inner-half want) (room) m n pitch)
+      (x/same! "convert" (convert src (bytes src) (inner-half got) (room) m n pitch) 0)
+      (same-buffers! "convert" got want (list m n pitch))
+      (if (or (= by 0) (not (fx= pitch 32))) t
+        (progn
+          (k/fill-byte! got 165 (bytes got))
+          (call-c-fn (c-fn (c-ptr c-ptr i32 i32) -> void) by src (inner-half got) m n)
+          (same-buffers! "convert wrapper" got want (list m n))))))
+
+  ;; Packs panels from to to - 1 of an n by k matrix. The wrapper packs all of them, as three workers in turn.
+  (def- check-pack ((r Rig) (n i64) (k i64) (from i64) (to i64) (panels i64)) -> bool !ffi
+    (let ((src (rig-src r)) (got (rig-got r)) (want (rig-want r)) (by (wrappers-pack (rig-by r))))
+      (reset! r)
+      (ref-pack src (bytes src) (inner-half want) (room) n k from to)
+      (x/same! "pack" (pack src (bytes src) (inner-half got) (room) n k from to) 0)
+      (same-buffers! "pack" got want (list n k from to))
+      (if (or (= by 0) (not (fx= from 0)) (not (fx= to panels))) t
+        (k/scope
+          (let ((job (c/fields! (c/new "RtWpbPackJob") "RtWpbPackJob" ("src" src) ("dst" (inner-half got)) ("n" n)
+                       ("k" k) ("bytes" (fx* panels (fx* 128 (fx/ (fx+ k 1) 2)))))))
+            (k/fill-byte! got 165 (bytes got))
+            (k/times (tid 0 3) (call-c-fn (c-fn (c-ptr i32 i32) -> void) by job tid 3))
+            (same-buffers! "pack wrapper" got want (list n k)))))))
+
+  ;; Every tile up to 32 by 32, then matrices up to 65 by 33 with every range of their panels.
+  (def- check-layouts ((r Rig)) -> bool !ffi
+    (ref-layout-inputs (rig-src r) (bytes (rig-src r)) (rig-a r) (bytes (rig-a r)))
+    (k/times (m 0 33)
+      (k/times (n 0 33)
+        (check-transpose r m n)
+        (check-convert r m n 32)
+        (check-convert r m n 37)))
+    (k/times (n 1 66)
+      (k/each (k '(1 2 3 15 16 17 31 32 33))
+        (let ((panels (fx/ (fx+ n 31) 32)))
+          (k/times (from 0 (fx+ panels 1))
+            (k/times (to from (fx+ panels 1)) (check-pack r n k from to panels)))))))
+
+  ;; Puts the same old floats in both float results.
+  (def- old-outputs! ((r Rig)) -> i64 !ffi
+    (ref-old-outputs (rig-out r) (bytes (rig-out r)))
+    (ref-old-outputs (rig-ref r) (bytes (rig-ref r))))
+
+  ;; Attention scores of a tile, with n2 bytes of scratch at keys.
+  (def- check-qk ((r Rig) (keys int) (n2 i64) (m i64) (n i64) (d i64) (stride i64) (diag int)) -> bool !ffi
+    (let* ((a (rig-a r)) (b (rig-b r)) (out (rig-out r)) (ref (rig-ref r)) (by (wrappers-qk (rig-by r)))
+           (n1 (fx* 4 (cap))) (at (inner-float out)))
+      (old-outputs! r)
+      (ref-qk a (bytes a) b (bytes b) (inner-float ref) n1 stride m n d diag)
+      (x/same! "qk" (qk a b at stride m n d diag keys n2) 0)
+      (same-buffers! "qk" out ref (list m n d stride diag))
+      (if (= by 0) t
+        (progn
+          (k/fill-byte! at 85 (fx* m 128))
+          (call-c-fn (c-fn (c-ptr c-ptr i64 i32 i32 i64 i64 c-ptr) -> void) by a b stride m n diag d at)
+          (same-buffers! "qk wrapper" out ref (list m n d stride diag))))))
+
+  ;; Weighted sums of values, added to the output or replacing it when zero is 1.
+  (def- check-wv ((r Rig) (buf int) (n2 i64) (m i64) (n i64) (d i64) (vs i64) (os i64) (zero i64)) -> bool !ffi
+    (let* ((a (rig-a r)) (b (rig-b r)) (out (rig-out r)) (ref (rig-ref r)) (by (wrappers-wv (rig-by r)))
+           (n1 (fx* 4 (cap))) (at (inner-float out)))
+      (old-outputs! r)
+      (ref-wv a (bytes a) b (bytes b) (inner-float ref) n1 vs os m n d zero)
+      (x/same! "wv" (wv a b at vs os m n d zero buf n2) 0)
+      (same-buffers! "wv" out ref (list m n d vs os zero))
+      (if (= by 0) t
+        (progn
+          (ref-old-outputs out (bytes out))
+          (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 i64 i32 i32 i64 bool) -> void) by a b at vs os m n d (fx= zero 1))
+          (same-buffers! "wv wrapper" out ref (list m n d vs os zero))))))
+
+  ;; Whether the scratch block p has old bytes a5 from byte i to byte j - 1.
+  (def- untouched! ((p int) (i i64) (j i64)) -> bool !ffi (k/chk! "bytes outside the scratch" (k/filled? p 165 i j)))
+
+  ;; Long rows go through scratch space. It must stay inside, and must not touch space that is a byte short or absent.
+  (def- check-strips ((r Rig) (scratch int)) -> bool !ffi
+    (k/each (mode '(fits short absent))
+      (let ((at (if (eq mode 'absent) 0 (+ scratch 16))) (n (if (eq mode 'short) 2047 2048))
+            (edge (if (eq mode 'fits) 16 1040)))
+        (k/each (d '(127 128 129 132 256 260))
+          (k/fill-byte! scratch 165 2080)
+          (check-qk r at n 32 32 d (fx+ d 3) 32)
+          (untouched! scratch 0 edge)
+          (untouched! scratch (fx- 2080 edge) 2080)
+          (k/fill-byte! scratch 165 2080)
+          (k/times (zero 0 2) (check-wv r at n 32 32 d (fx+ d 1) (fx+ d 4) zero))
+          (untouched! scratch 0 edge)
+          (untouched! scratch (fx- 2080 edge) 2080)))))
+
+  ;; Tiles of every shape, diagonals, strides that overlap, and values that are not finite.
+  (def- check-attention ((r Rig)) -> bool !ffi
+    (let* ((a (rig-a r)) (b (rig-b r)) (scratch (k/buf 2080)) (s (+ scratch 16)) (ds '(0 1 2 3 7 8 15 16 17 31 32 33 63 64 65)))
+      (ref-attention-inputs a (bytes a) b (bytes b))
+      (k/times (m 0 33)
+        (k/times (n 0 33)
+          (let ((d (nth (fxmod (fx+ (fx* 7 m) n) 15) ds)))
+            (check-qk r s 2048 m n d (fx+ d 3) (fx- n (fx/ m 2)))
+            (check-qk r s 2048 m n d d (k/imax))
+            (check-wv r s 2048 m n d (fx+ d 1) (fx+ d 4) 0)
+            (check-wv r s 2048 m n d (fx+ d 3) d 1))))
+      (check-strips r scratch)
+      (k/times (diag -32 34) (check-qk r s 2048 32 32 5 7 diag))
+      (check-qk r s 2048 32 32 7 2 (k/imin))
+      (check-qk r s 2048 7 13 33 0 5)
+      (check-qk r s 2048 7 13 33 3 9)
+      (check-wv r s 2048 9 13 17 0 0 1)
+      (check-wv r s 2048 9 13 17 4 3 0)
+      ;; A product with a masked signaling NaN would raise the invalid flag, which is 1 everywhere, even if a zero
+      ;; replaced it later.
+      (ffi-write-u16 b 0 16256)
+      (ffi-write-u16 b 2 32641)
+      (ffi-write-u16 a 0 16384)
+      (x/want! ((c-clear-except 1) 0))
+      (check-qk r s 2048 1 2 1 1 1)
+      (x/want! ((c-test-except 1) 0))
+      (k/each (bits '(32640 32705))
+        (ffi-write-u16 b 0 bits)
+        (check-qk r s 2048 1 1 1 1 1)
+        (check-wv r s 2048 1 1 1 1 1 (if (fx= bits 32640) 1 0)))))
+
+  ;; Bytes from the first element of a row to the last one of the last row, or -1 when that is no int64_t.
+  (def- span-of ((stride int) (rows int) (d int)) -> int
+    (let ((bytes (* 2 (+ (* (- rows 1) stride) d))))
+      (if (and (> rows 0) (> d 0) (or (= rows 1) (>= stride 0)) (<= bytes (k/imax))) bytes -1)))
+
+  ;; Spans at the ends of int64_t, where a product or a sum may wrap.
+  (def- check-spans () -> bool !ffi
+    (let* ((most (k/imax)) (half (/ most 2))
+           (vs (list (k/imin) -1 0 1 2 3 31 32 33 (/ most 4) (- half 1) half (+ half 1) most)))
+      (k/each (stride vs)
+        (k/each (rows vs)
+          (k/each (d vs) (x/same! (cat "span of " (str (list stride rows d))) (span stride rows d) (span-of stride rows d)))))))
+
+  ;; Null pointers, sizes, ranges and strides that the layout leaves must refuse.
+  (def- check-refused-layouts ((src int) (sn i64) (h int) (hn i64)) -> bool !ffi
+    (let ((most (k/imax)))
+      (x/want! ((convert 0 sn h hn 1 1 1) -1) ((convert src sn 0 hn 1 1 1) -1) ((convert src sn h hn 1 2 1) -1)
+               ((convert src sn h hn 1 0 0) -1) ((convert src sn h hn -1 1 1) -1) ((convert src sn h hn 1 -1 1) -1)
+               ((convert src sn h hn (+ (/ most 4) 1) 1 1) -1)
+               ((pack 0 sn h hn 1 1 0 1) -1) ((pack src sn 0 hn 1 1 0 1) -1) ((pack src sn h hn 0 1 0 0) -1)
+               ((pack src sn h hn 1 0 0 1) -1) ((pack src sn h hn 1 1 -1 1) -1) ((pack src sn h hn 1 1 1 0) -1)
+               ((pack src sn h hn 32 1 0 2) -1) ((pack src sn h hn most 1 0 1) -1)
+               ((pack src sn h hn 1 (+ (/ most 64) 1) 0 1) -1))))
+
+  ;; The same for the leaves on tiles, where keys is scratch space that would do.
+  (def- check-refused-tiles ((a int) (b int) (h int) (f int) (keys int)) -> bool !ffi
+    (x/want! ((transpose 0 h 1 1) -1) ((transpose a 0 1 1) -1) ((qk a b f 1 1 1 -1 1 keys 2048) -1)
+             ((wv a b f 1 1 1 1 -1 1 keys 2048) -1) ((qk 0 b f 1 1 1 1 1 keys 2048) -1) ((qk a 0 f 1 1 1 1 1 keys 2048) -1)
+             ((qk a b 0 1 1 1 1 1 keys 2048) -1) ((wv 0 b f 1 1 1 1 1 1 keys 2048) -1)
+             ((wv a 0 f 1 1 1 1 1 1 keys 2048) -1) ((wv a b 0 1 1 1 1 1 1 keys 2048) -1)
+             ((wv a b f 1 (/ (k/imax) 4) 2 1 1 1 keys 2048) -1))
+    (k/each (bad (list -1 33 (k/imin) (k/imax)))
+      (x/want! ((transpose a h bad 1) -1) ((transpose a h 1 bad) -1) ((qk a b f 1 bad 1 1 1 keys 2048) -1)
+               ((qk a b f 1 1 bad 1 1 keys 2048) -1) ((wv a b f 1 1 bad 1 1 1 keys 2048) -1)
+               ((wv a b f 1 1 1 bad 1 1 keys 2048) -1)))
+    (k/each (stride (list -1 (k/imax)))
+      (x/want! ((qk a b f stride 2 1 1 1 keys 2048) -1) ((qk a b f stride 1 2 1 2 keys 2048) -1)
+               ((wv a b f stride 1 1 2 1 1 keys 2048) -1) ((wv a b f 1 stride 2 1 1 1 keys 2048) -1))))
+
+  ;; A refused call writes nothing.
+  (def- check-refusals ((r Rig)) -> bool !ffi
+    (reset! r)
+    (old-outputs! r)
+    (check-refused-layouts (rig-src r) (bytes (rig-src r)) (inner-half (rig-got r)) (room))
+    (check-refused-tiles (rig-a r) (rig-b r) (inner-half (rig-got r)) (inner-float (rig-out r)) (k/buf 2048))
+    (same-buffers! "halves after refusals" (rig-got r) (rig-want r) nil)
+    (same-buffers! "floats after refusals" (rig-out r) (rig-ref r) nil))
+
+  ;; Stores the bits v in n halves at p.
+  (def- halves! ((p int) (n i64) (v i64)) -> bool !ffi (k/times (i 0 n) (ffi-write-u16 p (fx* 2 i) v)))
+
+  ;; Sets the access of every other one of the six pages at mem, from page first on.
+  (def- protect! ((mem int) (page i64) (first i64) (access i64)) -> bool !ffi
+    (k/times (i 0 3)
+      (x/same! "mprotect" (c-mprotect (+ mem (fx* page (fx+ first (fx* 2 i)))) page access) 0)))
+
+  ;; Three sources that end where a page without access begins: x has 1.0 to 3.0, u has 33 ones and v three twos. The
+  ;; lengths of x and of the results are exact, and one byte less is too short.
+  (def- check-tails ((r Rig)) -> bool !ffi
+    (let* ((page (c-page-size)) (mem (c-aligned-alloc page (fx* 6 page))) (x (+ mem (fx- page 12)))
+           (u (+ mem (fx- (fx* 3 page) 66))) (v (+ mem (fx- (fx* 5 page) 6))) (h (inner-half (rig-got r)))
+           (f (inner-float (rig-out r))) (keys (k/buf 2048)) (rows (+ mem (fx- (fx* 3 page) 582))))
+      (k/chk! "six pages" (and (fx>= page 4096) (not (= mem 0))))
+      (ffi-memset mem 0 (fx* 6 page))
+      (k/times (i 0 3) (k/f32! x i (f64 (fx+ i 1))))
+      (halves! v 3 16384)
+      (halves! u 33 16256)
+      (protect! mem page 0 1)
+      (protect! mem page 1 0)
+      (x/want! ((convert x 11 h 64 1 3 32) -1) ((convert x 12 h 63 1 3 32) -1) ((convert x 12 h 64 1 3 32) 0)
+               ((ffi-read-u16 h 4) 16448) ((ffi-read-u16 h 6) 0)
+               ((pack x 11 h 256 1 3 0 1) -1) ((pack x 12 h 255 1 3 0 1) -1) ((pack x 12 h 256 1 3 0 1) 0)
+               ((ffi-read-u16 h 128) 16448) ((ffi-read-u16 h 130) 0)
+               ((transpose u h 2 1) 0) ((ffi-read-u16 h 2) 16256)
+               ((qk u v f 3 1 1 3 1 keys 2048) 0) ((ffi-read-f32 f 0) 6.0)
+               ((wv u v f 3 5 2 1 3 1 keys 2048) 0) ((ffi-read-f32 f 28) 2.0)
+               ;; Rows overlap, so that the last strip ends at the page without access.
+               ((qk rows rows f 1 32 32 260 32 keys 2048) 0) ((wv rows rows f 1 260 8 32 260 1 keys 2048) 0))
+      (protect! mem page 0 3)
+      (protect! mem page 1 3)
+      (c-free mem)
+      t))
+
+  ;; Runs all checks, also with the functions in by when they are there.
+  (def check-all ((by Wrappers)) -> bool !ffi
+    (k/scope
+      (let ((r (new-rig by)))
+        (check-spans)
+        (check-refusals r)
+        (check-tails r)
+        (check-rounding r)
+        (check-layouts r)
+        (check-attention r)))))

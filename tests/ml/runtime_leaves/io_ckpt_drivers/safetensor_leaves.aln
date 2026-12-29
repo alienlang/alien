@@ -1,0 +1,131 @@
+;;; Oracles for the 11 leaves of rt_w8e_io_ckpt_leaves_a.aln behind ext/ml/rt_safetensors.h: tables of open files, tensor
+;;; names, shards, and reads that several threads share.
+
+(module io_ckpt_drivers.safetensor_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import dist_suite_drivers.leaf_kit :as l)
+  (import io_ckpt_drivers.slots :as t)
+  (export check check-lengths probe fuzz)
+
+  (extern-c side-table "w8e_st_sidetable_op" ((p c-ptr) (n i64) (key i64) (v i64) (op i64)) -> i64)
+  (extern-c materialize "w8e_st_materialize_tensors"
+    ((recs c-ptr) (rn i64) (out c-ptr) (on i64) (n i64) (pool u64)) -> i64)
+  (extern-c table-op "w8e_st_table_op" ((p c-ptr) (n i64) (text c-ptr) (tn i64) (io c-ptr) (io-n i64)) -> i64)
+  (extern-c st-parse "w8e_st_parse_verb_args"
+    ((text c-ptr) (tn i64) (spans c-ptr) (sn i64) (io c-ptr) (io-n i64)) -> i64)
+  (extern-c partition "w8e_st_pread_partition" ((bytes i64) (tid i64) (nt i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c upload-plan "w8e_st_upload_plan" ((in c-ptr) (in-n i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c join-path "w8e_st_join_shard_path"
+    ((index c-ptr) (in-n i64) (shard c-ptr) (sn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c bucket-shards "w8e_st_index_bucket_shards"
+    ((entries c-ptr) (en i64) (heads c-ptr) (hn i64) (nexts c-ptr) (nn i64)) -> i64)
+  (extern-c lookup "w8e_st_lookup_name"
+    ((tensors c-ptr) (tn i64) (order c-ptr) (rn i64) (pool c-ptr) (pn i64) (name c-ptr) (nn i64) (n i64) (base u64)
+     (numbers i64)) -> i64)
+  (extern-c bind-shard "w8e_st_bind_shard_tensors"
+    ((entries c-ptr) (en i64) (nexts c-ptr) (nn i64) (tensors c-ptr) (tn i64) (order c-ptr) (rn i64) (pool c-ptr) (pn i64)
+     (names c-ptr) (mn i64) (out c-ptr) (on i64) (io c-ptr) (io-n i64)) -> i64)
+  (extern-c st-resolve "w8e_st_resolve_slots"
+    ((slots c-ptr) (sn i64) (extra c-ptr) (en i64) (out c-ptr) (on i64) (io c-ptr) (io-n i64)) -> i64)
+
+  ;; The names alpha and beta, each with its terminator, and the records and the sorted order of two tensors with them.
+  (def- names () -> int !ffi (l/bytes (cat "alpha" (bytes-byte 0) "beta" (bytes-byte 0))))
+  (def- records () -> int !ffi (l/set-words! (k/zbuf 224) '(0 0 1 5 14 6 15 4)))
+  ;; An index entry: the first name, in shard 0.
+  (def- entries () -> int !ffi (k/i64s '(141600 5)))
+
+  ;; The same with a pool at a tagged address, which both leaves compare without a sign and never read. A name that wraps
+  ;; around the address space, or that is not in the pool, is refused.
+  (def- check-tagged-names ((pool int) (order int)) -> bool !ffi
+    (let ((far (l/out 224)) (base (l/tagged 65536)))
+      (x/want! ((l/on materialize (& (records)) (& far) 2 base) 2) ((l/u far 0) base) ((l/u far 14) (+ base 6))
+               ((l/on lookup (& far) (& order) (& pool) (& (l/bytes "beta")) 2 base 0) 1)
+               ((l/on lookup (& far) (& order) (& pool) (& (l/bytes "beta")) 2 pool 0) -1)
+               ((l/on materialize (& (l/set-words! (records) (list 14 (l/up 1 63)))) (& far) 2 base) -1))))
+
+  ;; Tensors by name and by number, where a number that wraps is none.
+  (def- check-names ((pool int) (tensors int) (order int)) -> bool !ffi
+    (let ((find (lambda ((name str) (numbers i64)) -> any
+                  (l/on lookup (& tensors) (& order) (& pool) (& (l/bytes name)) 2 pool numbers))))
+      (x/want! ((l/on materialize (& (records)) (& tensors) 2 pool) 2) ((find "beta" 0) 1) ((find "#0" 1) 0) ((find "#" 1) -1)
+               ((find "#18446744073709551616" 1) -1))
+      (check-tagged-names pool order)))
+
+  ;; Tables of files and of what they hold, and a command.
+  (def- check-tables () -> bool !ffi
+    (let ((side (k/zbuf 1024)) (files (l/set-words! (k/zbuf 128) (list 0 (+ 1 (l/up 3 32))))) (io (k/i64s '(3 4 32 0 4 0 3)))
+          (args (l/line '("V1" "1" "SAFETENSORS_LIST" "1" "0" "10"))) (cmd (l/set-words! (k/zbuf 128) '(0 9 1 6)))
+          (none (k/buf 0)))
+      (x/want! ((l/on side-table (& side) 100 200 1) 200) ((l/on side-table (& side) 100 999 0) 200)
+               ((l/on side-table (& side) 100 0 2) 200) ((l/on side-table (& side) 100 0 0) 0)
+               ((l/on table-op (& files) (& none) (& io)) 13))
+      (k/w! io 0 0)
+      (x/want! ((l/on table-op (& files) (& (l/bytes "13")) (& io)) 0))
+      (k/each (op '(1 2))
+        (k/w! io 0 op)
+        (x/same! (cat "table operation " (str op)) (l/on table-op (& files) (& none) (& io)) 1))
+      (x/want! ((l/on st-parse (& (l/line-text args)) (& (l/line-spans args)) (& cmd)) 0) ((l/ws cmd '(2 3)) '(0 10)))))
+
+  ;; Reads in parts, copies that start before a page, and the way from an index to its shards. Device addresses start
+  ;; at base.
+  (def- check-files ((base int) (pool int) (tensors int) (order int)) -> bool !ffi
+    (let ((range (l/out 16)) (plan (l/out 40)) (path (l/out 64)) (heads (l/out 8)) (nexts (l/out 4))
+          (in (k/i64s (list 4194304 4096 2097152 16777232 (+ base 33554432) 4))))
+      (x/want! ((l/on partition 1048576 3 8 (& range)) 1) ((l/ws range '(0 1)) '(393216 524288))
+               ((l/on partition -1 0 4 (& range)) -1) ((l/on upload-plan (& in) (& plan)) 0)
+               ((l/ws plan '(0 2 3)) '(16777216 1 1)))
+      (l/text! "path of a shard" path 64 (l/on join-path (& (l/bytes "/a/b/idx.json")) (& (l/bytes "s0.st")) (& path))
+               "/a/b/s0.st")
+      (x/want! ((l/on bucket-shards (& (entries)) (& heads) (& nexts)) 1) ((ffi-read-u32 heads 0) 0)
+               ((ffi-read-u32 heads 4) 4294967295)
+               ((l/on bind-shard (& (entries)) (& nexts) (& tensors) (& order) (& pool) (& pool) (& (l/out 112))
+                      (& (k/i64s (list 0 1 2 pool pool 0)))) 0))))
+
+  ;; Every leaf at the values that count. The tensor in slot 1 is 65,536 bytes behind the device address base.
+  (def check ((slots int) (base int)) -> bool !ffi
+    (let ((pool (names)) (tensors (l/out 224)) (order (k/u32s '(0 1))) (o (l/out 56)))
+      (check-names pool tensors order)
+      (check-tables)
+      (check-files base pool tensors order)
+      (x/want! ((l/on st-resolve (& slots) (& (k/buf 0)) (& o) (& (k/i64s (list 2 (t/handle 1) 99 0)))) 0) ((l/u o 0) 1)
+               ((l/u o 3) (+ base 65536)))))
+
+  ;; Negative lengths of a pool of names must be refused, not trap.
+  (def check-lengths () -> bool !ffi
+    (let* ((pool (names)) (tensors (l/out 224)) (order (k/u32s '(0 1))) (nexts (k/u32s '(4294967295)))
+           (io (k/i64s (list 0 1 2 pool pool 0)))
+           (attach (lambda ((n1 i64) (n2 i64)) -> any
+                   (l/on bind-shard (& (entries)) (& nexts) (& tensors) (& order) pool n1 pool n2 (& (l/out 112)) (& io)))))
+      (x/want! ((l/on materialize (& (records)) (& tensors) 2 pool) 2)
+               ((l/on lookup (& tensors) (& order) pool -1 (& (l/bytes "beta")) 2 pool 0) -1) ((attach -1 11) -2000000)
+               ((attach 11 -1) -2000000))))
+
+  ;; One call of each leaf on the blocks a, b and c, whose first words select operation sel.
+  (def probe ((slots int) (sel i64) (a int) (b int) (c int)) -> any !ffi
+    (l/on side-table (& a) 1 2 (fxand sel 3))
+    (l/on materialize (& a) (& b) (fxand sel 3) 4096)
+    (l/on table-op (& a) (& b) (& c))
+    (l/on st-parse (& a) (& b) (& c))
+    (l/on partition 4096 (fxand sel 3) 4 (& a))
+    (l/on upload-plan (& a) (& b))
+    (l/on join-path (& a) (& b) (& c))
+    (l/on bucket-shards (& a) (& b) (& c))
+    (l/on lookup (& a) (& b) (& c) (& a) 1 0 (fxand sel 1))
+    (l/on bind-shard (& a) (& b) (& c) (& a) (& b) (& c) (& a) (& b))
+    (l/on st-resolve (& slots) (& a) (& b) (& c)))
+
+  ;; One call of each leaf with random blocks and numbers. sn is what they hear about the length of slots.
+  (def fuzz ((slots int) (sn int) (a int) (b int) (c int) (v1 int) (v2 int) (v3 int)) -> any !ffi
+    (let ((few (fx- (fxand (k/low32 v1) 7) 1)))
+      (l/on side-table (& a) v1 v2 (fxand (k/low32 v3) 3))
+      (l/on materialize (& a) (& b) few (u64-or v2 0))
+      (l/on table-op (& a) (& b) (& c))
+      (l/on st-parse (& a) (& b) (& c))
+      (l/on partition v1 (fxand (k/low32 v2) 63) (fx+ 1 (fxand (k/low32 v3) 63)) (& a))
+      (l/on upload-plan (& a) (& b))
+      (l/on join-path (& a) (& b) (& c))
+      (l/on bucket-shards (& a) (& b) (& c))
+      (l/on lookup (& a) (& b) (& c) (& (l/ran (fxand (k/low32 v1) 31))) few (u64-or v2 0) (fxand (k/low32 v3) 1))
+      (l/on bind-shard (& a) (& b) (& c) (& a) (& b) (& c) (& a) (& b))
+      (l/on st-resolve slots sn (& a) (& b) (& c)))))

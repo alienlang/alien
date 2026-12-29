@@ -1,0 +1,91 @@
+;;; Arguments and results of the leaves that take slices, for the drivers here and in io_ckpt_drivers/: exact blocks,
+;;; command words split into a text and spans, records of 64-bit words, and texts whose terminators count.
+
+(module dist_suite_drivers.leaf_kit
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (export on on-with Line make-line line line-in line-text line-spans out hostile ran bytes u i ws set-words! up
+          tagged text! message! with-reply)
+
+  (extern-c c-strnlen "strnlen" ((text c-ptr) (n u64)) -> u64)
+
+  ;; (on f arg ...): calls f, where an argument (& block) stands for the address of a block and its bytes.
+  (defmacro on (f &rest args) `(on-with ,f () ,@args))
+
+  ;; The same, with the arguments done that are ready.
+  (defmacro on-with (f done &rest args)
+    (cond ((null args) `(,f ,@done))
+          ((and (pairp (car args)) (eq (car (car args)) '&))
+           `(let ((block# ,(car (cdr (car args))))) (on-with ,f (,@done block# (k/size block#)) ,@(cdr args))))
+          (t `(on-with ,f (,@done ,(car args)) ,@(cdr args)))))
+
+  ;; The words of a command as a leaf gets them: their bytes without gaps, and the offset and length of each.
+  (struct Line (text int) (spans int))
+
+  ;; Offsets and lengths of words from byte n on.
+  (def- spans-of ((words (list str)) (n i64)) -> (list i64)
+    (if (null words) nil (cons n (cons (len (car words)) (spans-of (cdr words) (fx+ n (len (car words))))))))
+
+  ;; Splits words, a text with blanks between them.
+  (def line ((words (list str))) -> Line !ffi (line-in words 0))
+
+  ;; The same with at least n bytes for the spans, as a caller has with an array for its longest line. Those behind the
+  ;; words are undefined, so Memcheck sees a leaf use them.
+  (def line-in ((words (list str)) (n i64)) -> Line !ffi
+    (let* ((spans (k/u32s (spans-of words 0))) (used (fx* 8 (len words))))
+      (make-line (k/bytes-of (string-join words "")) (if (fx> n used) (k/copy! (k/buf n) spans used) spans))))
+
+  ;; An output block of n bytes with old contents, 5a everywhere.
+  (def out ((n i64)) -> int !ffi (k/dirty n 90))
+
+  ;; A block of random bytes that claims a length up to n: negative, INT64_MIN, none, 7, n or any other.
+  (def hostile ((n i64)) -> int !ffi
+    (k/claiming (case (k/below64 9)
+                  ((0) -1)
+                  ((1) (k/imin))
+                  ((2) 0)
+                  ((3) 7)
+                  ((4) n)
+                  (else (k/below64 (fx+ n 1))))))
+
+  ;; A block of n random bytes.
+  (def ran ((n i64)) -> int !ffi (k/fill64! (k/buf n) n))
+
+  ;; A block with the bytes of s.
+  (def bytes ((s str)) -> int !ffi (k/bytes-of s))
+
+  ;; Word n of p without a sign, for a size, an address or a handle.
+  (def u ((p int) (n i64)) -> int !ffi (ffi-read-u64 p (fx* 8 n)))
+  ;; Word n of p with its sign.
+  (def i ((p int) (n i64)) -> int !ffi (x/s64 (u p n)))
+  ;; The words of p with the numbers ns, with their signs.
+  (def ws ((p int) (ns (list i64))) -> (list int) !ffi (if (null ns) nil (cons (i p (car ns)) (ws p (cdr ns)))))
+
+  ;; Stores v in word i of p for each pair i v of vs, and returns p.
+  (def set-words! ((p int) (vs (list int))) -> int !ffi
+    (if (null vs) p (progn (k/w! p (k/low32 (car vs)) (nth 1 vs)) (set-words! p (cdr (cdr vs))))))
+
+  ;; v moved up by n bits.
+  (def up ((v int) (n i64)) -> int (* v (u64-shl 1 n)))
+
+  ;; v below the top byte b4, which Android and other ARM64 systems put in addresses.
+  (def tagged ((v int)) -> int (+ 12970366926827028480 v))
+
+  ;; Checks a text of n reported bytes in the cap bytes at p: what it says, its terminator, and that it has no NUL inside.
+  (def text! ((what str) (p int) (cap i64) (n int) (want str)) -> bool !ffi
+    (x/same! (cat what ": length") n (len want))
+    (k/chk! (cat what ": room for the terminator") (< n cap))
+    (x/same! (cat what ": first NUL") (c-strnlen p cap) n)
+    (x/same! what (ffi-read-str p n) want))
+
+  ;; The text in the block p without a reported length, or untouched for one that still has only old bytes.
+  (def message! ((p int)) -> str !ffi
+    (let* ((cap (k/low32 (k/size p))) (n (c-strnlen p cap)))
+      (if (k/filled? p 90 0 cap) "untouched" (progn (k/chk! "terminated message" (< n cap)) (ffi-read-str p n)))))
+
+  ;; Calls f with buffers for a reply of n bytes, a code of 64 and a message of 256, all with old contents. Gives what f
+  ;; returned, the reply, the code and the message.
+  (def with-reply ((n i64) (f (fn (int int int) any !ffi))) -> (list any) !ffi
+    (k/scope
+      (let* ((reply (out n)) (code (out 64)) (msg (out 256)) (r (f reply code msg)))
+        (list r (message! reply) (message! code) (message! msg))))))

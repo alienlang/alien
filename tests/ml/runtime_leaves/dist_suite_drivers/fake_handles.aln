@@ -1,0 +1,38 @@
+;;; Handles that a fake CUDA or NCCL gives out: b4 in the top byte, as ARM64 tags its addresses, and never the same one
+;;; twice. Using one that was never made, that is destroyed, or that is of another kind ends the driver.
+
+(module dist_suite_drivers.fake_handles
+  (import w18_pure_drivers.driver_kit :as k)
+  (import dist_suite_drivers.leaf_kit :as l)
+  (export make! use! drop! alive tagged?)
+
+  ;; Whether the top byte of v is exactly b4.
+  (def tagged? ((v int)) -> bool (and (>= v (l/tagged 0)) (< v (+ (l/tagged 0) (l/up 1 56)))))
+
+  ;; Tally 40 + kind has a bit for each handle of a kind that is alive, and tally 44 + kind counts all that were made.
+  (def- number ((kind i64) (h int)) -> int (/ (- h (l/tagged (l/up (fx+ kind 1) 16))) 16))
+  (def- live? ((kind i64) (h int)) -> bool !ffi
+    (let ((n (number kind h)))
+      (and (tagged? h) (>= n 0) (< n (k/tally (fx+ 44 kind))) (= h (+ (l/tagged (l/up (fx+ kind 1) 16)) (* 16 n)))
+           (= (mod (/ (k/tally (fx+ 40 kind)) (l/up 1 (k/low32 n))) 2) 1))))
+
+  ;; A new handle of a kind from 0 to 3. There are up to 60 of each.
+  (def make! ((kind i64)) -> int !ffi
+    (let ((n (k/tally (fx+ 44 kind))))
+      (k/hook-chk! "fewer than 60 handles" (< n 60))
+      (k/tally! (fx+ 44 kind) (+ n 1))
+      (k/tally! (fx+ 40 kind) (+ (k/tally (fx+ 40 kind)) (l/up 1 (k/low32 n))))
+      (+ (l/tagged (l/up (fx+ kind 1) 16)) (* 16 n))))
+
+  ;; Checks that h is alive and returns it.
+  (def use! ((what str) (kind i64) (h int)) -> int !ffi
+    (k/hook-chk! (cat what ": handle " (str h) " is not alive") (live? kind h))
+    h)
+
+  ;; Ends the life of h. A second time is an error.
+  (def drop! ((what str) (kind i64) (h int)) -> int !ffi
+    (use! what kind h)
+    (k/tally! (fx+ 40 kind) (- (k/tally (fx+ 40 kind)) (l/up 1 (k/low32 (number kind h))))))
+
+  ;; Whether any handle of a kind is alive.
+  (def alive ((kind i64)) -> bool !ffi (not (= (k/tally (fx+ 40 kind)) 0))))

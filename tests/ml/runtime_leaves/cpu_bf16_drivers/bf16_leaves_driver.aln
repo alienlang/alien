@@ -1,0 +1,12 @@
+;;; Checks the BF16 leaves of one standalone object. No C is involved.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cpu_bf16_drivers.bf16_cases :as cases)
+
+;; Runs every case.
+(def main () -> i64 (!io !ffi)
+  (cases/check-all (cases/make-wrappers 0 0 0 0 0))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS bf16_leaves_driver")
+  0)

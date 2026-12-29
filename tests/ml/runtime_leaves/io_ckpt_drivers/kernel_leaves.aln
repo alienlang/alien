@@ -1,0 +1,105 @@
+;;; Oracles for the 12 leaves of rt_w8e_io_ckpt_leaves_c.aln: launches and matrix products of ext/ml/rt_cuda_xform_ops.h,
+;;; and the expert groups of ext/ml/rt_cuda_moe.h.
+
+(module io_ckpt_drivers.kernel_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import dist_suite_drivers.leaf_kit :as l)
+  (import io_ckpt_drivers.slots :as t)
+  (export check probe fuzz)
+
+  (extern-c xf-parse "w8e_xf_parse_verb"
+    ((text c-ptr) (tn i64) (spans c-ptr) (sn i64) (io c-ptr) (io-n i64)) -> i64)
+  (extern-c xf-bind "w8e_xf_bind_slots" ((slots c-ptr) (sn i64) (io c-ptr) (io-n i64) (gen i64)) -> i64)
+  (extern-c xf-launch "w8e_xf_build_launch"
+    ((io c-ptr) (io-n i64) (floats c-ptr) (fn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c xf-route "w8e_xf_gemm_route"
+    ((plan c-ptr) (pn i64) (arch c-ptr) (an i64) (flags i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c xf-split "w8e_xf_composite_subplans" ((op i64) (plan c-ptr) (pn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c moe-groups "w8e_moe_build_batch_groups"
+    ((offs c-ptr) (fn i64) (in c-ptr) (in-n i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c moe-slots "w8e_moe_validate_slots"
+    ((slots c-ptr) (sn i64) (specs c-ptr) (pn i64) (out c-ptr) (on i64) (gen i64)) -> i64)
+  (extern-c moe-backward "w8e_moe_grouped_bwd_plan"
+    ((offs c-ptr) (fn i64) (in c-ptr) (in-n i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c moe-parse "w8e_moe_parse_verb_args"
+    ((text c-ptr) (tn i64) (spans c-ptr) (sn i64) (io c-ptr) (io-n i64)) -> i64)
+  (extern-c moe-header "w8e_moe_ep_plan_hdr"
+    ((in c-ptr) (in-n i64) (offs c-ptr) (fn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c moe-kernel "w8e_moe_build_kernel_op"
+    ((slots c-ptr) (sn i64) (in c-ptr) (in-n i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c moe-handles "w8e_moe_fmt_handles" ((in c-ptr) (in-n i64) (n i64) (out c-ptr) (on i64)) -> i64)
+
+  ;; A normalization from its words to the arguments of its launch. The same record goes through all three steps.
+  (def- check-launch ((slots int)) -> bool !ffi
+    (let ((args (l/line '("V1" "1" "XFORM_RMSNORM_FWD" "32769" "65538" "32769+4" "0" "4" "16" "0.01")))
+          (io (l/set-words! (k/zbuf 1096) '(0 2 1 10))) (h1 (t/handle 1)) (h2 (t/handle 2)))
+      (x/want! ((l/on xf-parse (& (l/line-text args)) (& (l/line-spans args)) (& io)) 0))
+      (l/set-words! io (list 2 3 16 h1 17 0 18 0 19 h2 20 0 21 3 22 h1 23 4 24 6))
+      (x/want! ((l/on xf-bind (& slots) (& io) 123) 0))
+      (l/set-words! io '(122 4 124 16 125 1))
+      (x/want! ((l/on xf-launch (& io) (& (k/i64s '(1008981770 0 0 0 0 0 0 0))) (& (l/out 544))) 0))))
+
+  ;; Which kernel a matrix product gets. A packed product of 4 rows and 16 inner elements with a transposed right side
+  ;; must keep its two fallbacks. Pointers of a plan start at the device address base.
+  (def- check-routes ((base int)) -> bool !ffi
+    (let ((plan (l/set-words! (k/zbuf 584) '(3 8 11 8 43 1 44 4 48 1 69 1))) (o (l/out 64)))
+      (x/want! ((l/on xf-route (& plan) (& (l/bytes "sm_100")) 24 (& o)) 0) ((l/ws o '(0 3)) '(0 5))
+               ((l/on xf-route (& (l/set-words! (k/zbuf 584) '(42 96 43 1 44 4 46 16 48 1 69 1))) (& (l/bytes "sm_80")) 24
+                      (& o)) 0)
+               ((l/i o 0) 3))
+      (l/set-words! plan (list 12 1 13 (+ base 262144) 14 64 15 8 43 4 44 8 45 8 63 16))
+      (x/want! ((l/on xf-split 0 (& plan) (& (k/zbuf 1168))) 0))))
+
+  ;; Four experts whose tokens start at 0, 3, 3 and 7 of 10. The second has none, so there are three groups.
+  (def- check-experts ((slots int) (base int)) -> bool !ffi
+    (let ((offs (k/i32s '(0 3 3 7 10))) (args (l/line '("V1" "2" "MOE_EP_FAULT" "dispatch"))) (found (l/out 16))
+          (h1 (t/handle 1)) (text (l/out 32)) (long (l/out 32)))
+      (x/want! ((l/on moe-parse (& (l/line-text args)) (& (l/line-spans args)) (& (l/set-words! (k/zbuf 128) '(1 4)))) 2)
+               ((l/on moe-groups (& offs) (& (k/i64s '(0 4 0 0 0 0))) (& (l/out 3076))) 3)
+               ((l/on moe-slots (& slots) (& (k/i64s (list h1 0 16))) (& found) 44) 0) ((l/u found 0) (+ base 65536))
+               ((l/on moe-backward (& offs) (& (k/i64s (list 0 4 10 16 32 0 (+ base 4096) (+ base 8192) (+ base 12288))))
+                      (& (l/out 272))) 3)
+               ((l/on moe-header (& (k/i64s '(0 4 16 32 2 0 0 0))) (& offs) (& (l/out 532))) 133)
+               ((l/on moe-kernel (& slots) (& (k/i64s (list 1 h1 (t/handle 3) 0 0 0 2 2 8 0 4 0 55 0 0 0 0 0))) (& (l/out 680)))
+                0))
+      (l/text! "three handles" text 32 (l/on moe-handles (& (k/i64s '(10 20 30))) 3 (& text)) "10 20 30")
+      (l/text! "a tagged handle" long 32 (l/on moe-handles (& (k/i64s (list (l/tagged 65536)))) 1 (& long))
+               (str (l/tagged 65536)))))
+
+  ;; Every leaf at the values that count.
+  (def check ((slots int) (base int)) -> bool !ffi
+    (check-launch slots)
+    (check-routes base)
+    (check-experts slots base))
+
+  ;; One call of each leaf on the blocks a, b and c, whose first words select operation sel.
+  (def probe ((slots int) (sel i64) (a int) (b int) (c int)) -> any !ffi
+    (l/on xf-parse (& a) (& b) (& c))
+    (l/on xf-bind (& slots) (& a) 1)
+    (l/on xf-launch (& a) (& b) (& c))
+    (l/on xf-route (& a) (& b) sel (& c))
+    (l/on xf-split (fxand sel 1) (& a) (& b))
+    (l/on moe-groups (& a) (& b) (& c))
+    (l/on moe-slots (& slots) (& a) (& b) 1)
+    (l/on moe-backward (& a) (& b) (& c))
+    (l/on moe-parse (& a) (& b) (& c))
+    (l/on moe-header (& a) (& b) (& c))
+    (l/on moe-kernel (& slots) (& a) (& b))
+    (l/on moe-handles (& a) (fxand sel 3) (& b)))
+
+  ;; One call of each leaf with random blocks and numbers. sn is what they hear about the length of slots.
+  (def fuzz ((slots int) (sn int) (a int) (b int) (c int) (v1 int) (v2 int)) -> any !ffi
+    (let ((bits (k/low32 v1)))
+      (l/on xf-parse (& a) (& b) (& c))
+      (l/on xf-bind slots sn (& a) v2)
+      (l/on xf-launch (& a) (& b) (& c))
+      (l/on xf-route (& a) (& b) v1 (& c))
+      (l/on xf-split (fx- (fxand bits 3) 1) (& a) (& b))
+      (l/on moe-groups (& a) (& b) (& c))
+      (l/on moe-slots slots sn (& a) (& b) v2)
+      (l/on moe-backward (& a) (& b) (& c))
+      (l/on moe-parse (& a) (& b) (& c))
+      (l/on moe-header (& a) (& b) (& c))
+      (l/on moe-kernel slots sn (& a) (& b))
+      (l/on moe-handles (& a) (fx- (fxand bits 15) 2) (& b)))))
