@@ -80,7 +80,7 @@
 (def- core-c-sources () -> (list str)
   (list "am_runtime.c"))
 
-;; Remaining C/H headers and companion files under ext/touch/core/ hashed into the freshness signature.
+;; C build inputs remain in the freshness signature; Alien values come from the transitive touch.proto_ids import.
 (def- core-extra-files () -> (list str)
   (list "am_ambp_stream.als" "am_anim_abi.als" "am_anim.h" "am_aot_rt.h" "am_arena.h"
         "am_codec_leaf_s.als" "am_layouts.als" "am_layout_leaf_s.als" "am_reconcile_leaf_s.als"

@@ -125,7 +125,7 @@
 ;; What only the current runtime prints: the original never left a full table.
 (def- current-trace () -> str "full tables: 0 0 no slot\nequal IDs: built 0, node 1\n")
 
-;; Every core header that am_runtime.c included at that revision.
+;; Historical C build inputs, not sources of Alien values. Keep the old header with the old C runtime for trace parity.
 (def- old-header-names () -> (list str)
   (list "am_runtime.h" "am_val.h" "am_arena.h" "am_aot_rt.h" "am_bc_spec.h" "am_protocol.h" "am_mem.h" "am_rt_gc.h" "am_rt_slab.h"))
 

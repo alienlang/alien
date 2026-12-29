@@ -61,7 +61,7 @@
         (chk (and (car pr) (fx= val want))
              (cat "am_protocol.h mismatch " cname ": got=" (str val) " want=" (str want)))))))
 
-;; Cross-check core protocol constants across touch.proto_ids and ext/touch/core/am_protocol.h.
+;; touch.proto_ids owns the values. Keep this independent C mirror parity test while the header ships.
 (def- test-protocol-constants () -> i64 (!io !fs-ro)
   (let* ((hdr (read-file "ext/touch/core/am_protocol.h"))
          (checks
