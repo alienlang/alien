@@ -1,0 +1,303 @@
+;;; Snappy framing validator plus canonical encoder parity probe.
+;;; Covers snappy_checked raw and framing validation, CRC32C checks, limits, and encoder output.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+(import snappy_checked :as sc)
+(import str :as s)
+
+;; Bytes of a string as a mutable vector.
+(def- u8-from ((dst !u8-vec) (txt str) (i i64)) -> !u8-vec
+  (if (fx>= i (len txt)) dst (u8-from (u8-vec-set dst i (byte txt i)) txt (fx+ i 1))))
+
+;; Bytes of a string as a readable vector.
+(def- u8 ((txt str)) -> u8-vec (u8-from (u8-vec-make (len txt) 0) txt 0))
+
+;; Hex of raw bytes.
+(def- hexs ((txt str)) -> str (s/bytes-to-hex txt))
+
+;; Bytes spelled by hex pairs (inputs built here, not by an encoder).
+(def- unhex-from ((b !strbuf) (txt str) (i i64)) -> !strbuf
+  (if (fx>= i (len txt)) b
+    (let* ((hi (let ((c (byte txt i))) (cond ((fx<= c 57) (fx- c 48)) ((fx<= c 70) (fx- c 55)) (t (fx- c 87)))))
+           (lo (let ((c (byte txt (fx+ i 1)))) (cond ((fx<= c 57) (fx- c 48)) ((fx<= c 70) (fx- c 55)) (t (fx- c 87))))))
+      (unhex-from (strbuf-push-byte! b (fx+ (fxshl hi 4) lo)) txt (fx+ i 2)))))
+
+;; Bytes spelled by a hex literal.
+(def- unhex ((txt str)) -> str (strbuf-to-str (unhex-from (strbuf-new (fxshr (len txt) 1)) txt 0)))
+
+;; FNV-1a 32-bit step.
+(def- fnv-step ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h b) 16777619) 4294967295))
+
+;; Fold of a vector slice.
+(def- fnv-from ((v &u8-vec) (i i64) (end i64) (h i64)) -> i64
+  (if (fx>= i end) h (fnv-from v (fx+ i 1) end (fnv-step h (u8-vec-ref v i)))))
+
+;; FNV-1a 32 of a vector slice.
+(def- fnv ((v &u8-vec) (off i64) (n i64)) -> i64
+  (fnv-from v off (fx+ off n) 2166136261))
+
+;; Fold of raw string bytes.
+(def- fnv-str-from ((txt str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len txt)) h (fnv-str-from txt (fx+ i 1) (fnv-step h (byte txt i)))))
+
+;; FNV-1a 32 of raw string bytes.
+(def- fnv-str ((txt str)) -> i64 (fnv-str-from txt 0 2166136261))
+
+;; True iff all bytes in `v[i..end)` equal `val`.
+(def- all-u8-eq? ((v &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref v i) val)) nil)
+    (t (all-u8-eq? v (fx+ i 1) end val))))
+
+;; Print one row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (progn (print (cat label "=" val)) 0))
+
+;; Validate raw bytes given as hex with dirty meta, printing all slots.
+(def- raw-case ((hex str) (cap i64)) -> str
+  (let* ((txt (unhex hex))
+         (v (u8 txt))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (sc/snappy-validate-raw-into v 0 (len txt) cap m))
+         (rc (sc/snappy-meta-rc m2)))
+    (cat (str rc) ":" (str (i64-vec-ref m2 1)) ":" (str (i64-vec-ref m2 2)) ":" (str (i64-vec-ref m2 3)) ":" (str (i64-vec-ref m2 4)) ":" (str (i64-vec-ref m2 5)) ":" (str (i64-vec-ref m2 6)) ":" (str (i64-vec-ref m2 7)) ":" (str (i64-vec-ref m2 8)) ":" (str (i64-vec-ref m2 9)) ":" (str (fnv-str txt)))))
+
+;; Validate raw bytes given as a vector with dirty meta, printing all slots.
+(def- raw-vec-case ((v &u8-vec) (cap i64)) -> str
+  (let* (((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (sc/snappy-validate-raw-into v 0 (u8-vec-len v) cap m))
+         (rc (sc/snappy-meta-rc m2)))
+    (cat (str rc) ":" (str (i64-vec-ref m2 1)) ":" (str (i64-vec-ref m2 2)) ":" (str (i64-vec-ref m2 3)) ":" (str (i64-vec-ref m2 4)) ":" (str (i64-vec-ref m2 5)) ":" (str (i64-vec-ref m2 6)) ":" (str (i64-vec-ref m2 7)) ":" (str (i64-vec-ref m2 8)) ":" (str (i64-vec-ref m2 9)) ":" (str (fnv v 0 (u8-vec-len v))))))
+
+;; Build 261-byte raw Snappy input: varint 260, 256-byte literal 0x41, copy1 tag 0x21 (offset >= 256, missing byte).
+(def- build-copy1-trunc-256 () -> u8-vec
+  (let* (((v0 !u8-vec) (u8-vec-make 261 65))
+         ((v1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set v0 0 132) 1 2) 2 240) 3 255)))
+    (u8-vec-set v1 260 33)))
+
+;; Validate framing bytes given as hex with dirty meta, printing all slots.
+(def- frame-case ((hex str) (flags i64) (cap i64) (chunks i64)) -> str
+  (let* ((txt (unhex hex))
+         (v (u8 txt))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (sc/snappy-validate-frame-into v 0 (len txt) flags cap chunks m))
+         (rc (sc/snappy-meta-rc m2)))
+    (cat (str rc) ":" (str (i64-vec-ref m2 1)) ":" (str (i64-vec-ref m2 2)) ":" (str (i64-vec-ref m2 3)) ":" (str (i64-vec-ref m2 4)) ":" (str (i64-vec-ref m2 5)) ":" (str (i64-vec-ref m2 6)) ":" (str (i64-vec-ref m2 7)) ":" (str (i64-vec-ref m2 8)) ":" (str (i64-vec-ref m2 9)) ":" (str (fnv-str txt)))))
+
+;; Validate a built vector with dirty meta, printing all slots.
+(def- frame-vec-case ((v &u8-vec) (flags i64) (cap i64) (chunks i64)) -> str
+  (let* (((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (sc/snappy-validate-frame-into v 0 (u8-vec-len v) flags cap chunks m))
+         (rc (sc/snappy-meta-rc m2)))
+    (cat (str rc) ":" (str (i64-vec-ref m2 1)) ":" (str (i64-vec-ref m2 2)) ":" (str (i64-vec-ref m2 3)) ":" (str (i64-vec-ref m2 4)) ":" (str (i64-vec-ref m2 5)) ":" (str (i64-vec-ref m2 6)) ":" (str (i64-vec-ref m2 7)) ":" (str (i64-vec-ref m2 8)) ":" (str (i64-vec-ref m2 9)) ":" (str (fnv v 0 (u8-vec-len v))))))
+
+;; Copy `n` bytes from `src` to `dst`.
+(def- copy-u8 ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (copy-u8 (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
+
+;; Write little-endian u24 at `dst[p..p+3)`.
+(def- put-le24 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set dst p (fxand v 255)) (fx+ p 1) (fxand (fxshr v 8) 255)) (fx+ p 2) (fxand (fxshr v 16) 255)))
+
+;; Write little-endian u32 at `dst[p..p+4)`.
+(def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (put-le24 dst p v) (fx+ p 3) (fxand (fxshr v 24) 255)))
+
+;; Build `u8-vec` from a list of bytes.
+(def- u8-list-loop ((out !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (fx+ i 1) (cdr xs))))
+
+;; Build `u8-vec` from a list of bytes.
+(def- u8-of ((xs (list i64))) -> u8-vec
+  (u8-list-loop (u8-vec-make (length xs) 0) 0 xs))
+
+;; Build a framing chunk `(ctype, payload)`.
+(def- make-chunk ((ctype i64) (payload u8-vec)) -> u8-vec
+  (let* ((n (u8-vec-len payload))
+         ((b0 !u8-vec) (u8-vec-make (fx+ 4 n) 0))
+         ((b1 !u8-vec) (put-le24 (u8-vec-set b0 0 ctype) 1 n)))
+    (copy-u8 b1 4 payload 0 0 n)))
+
+;; Concatenate two vectors.
+(def- concat-u8 ((a u8-vec) (b u8-vec)) -> u8-vec
+  (let* ((na (u8-vec-len a))
+         (nb (u8-vec-len b))
+         ((out !u8-vec) (u8-vec-make (fx+ na nb) 0))
+         ((o1 !u8-vec) (copy-u8 out 0 a 0 0 na)))
+    (copy-u8 o1 na b 0 0 nb)))
+
+;; Canonical Stream Identifier bytes.
+(def- stream-id-bytes () -> u8-vec
+  (u8-of (list 255 6 0 0 115 78 97 80 112 89)))
+
+;; Build one uncompressed frame with `n` zero payload bytes (CRC zeros, no verify).
+(def- build-uncomp-frame ((n i64)) -> u8-vec
+  (let* ((payload (u8-vec-make (fx+ 4 n) 0)))
+    (concat-u8 (stream-id-bytes) (make-chunk 1 payload))))
+
+;; Encode with wp and full guard check, returning size hex digest guard.
+(def- encode-case-wp ((plain str) (cap-extra i64) (wp i64)) -> str
+  (let* ((src (u8 plain))
+         (sz (sc/snappy-encode-frame-size (len plain)))
+         (cap (+ sz cap-extra))
+         (tot (+ wp cap))
+         ((dst !u8-vec) (u8-vec-make tot 90)))
+    (if (fx< sz 0)
+      (cat (str sz) ":err")
+      (let* (((d2 !u8-vec) (sc/snappy-encode-frame-into src 0 (len plain) dst wp))
+             (pre-ok (all-u8-eq? d2 0 wp 90))
+             (post-ok (all-u8-eq? d2 (fx+ wp sz) tot 90))
+             (guard-ok (and pre-ok post-ok))
+             (body (bytes-from-tvec d2 wp sz)))
+        (cat (str sz) ":" (hexs body) ":" (str (fnv-str body)) ":" (if guard-ok "guard-ok" "guard-bad"))))))
+
+;; Encode keeping original wp0 call shape.
+(def- encode-case ((plain str) (cap-extra i64)) -> str
+  (encode-case-wp plain cap-extra 0))
+
+;; Fill `dst[i..n)` with `(i mod period)`.
+(def- fill-mod-loop ((dst !u8-vec) (i i64) (cur i64) (n i64) (period i64)) -> !u8-vec
+  (if (fx>= i n) dst
+    (let ((nxt (fx+ cur 1)))
+      (fill-mod-loop (u8-vec-set dst i cur) (fx+ i 1) (if (fx>= nxt period) 0 nxt) n period))))
+
+;; Encode a vector of `n` bytes repeating `(i mod period)` with wp and full guard check.
+(def- encode-vec-case ((n i64) (period i64) (cap-extra i64) (wp i64)) -> str
+  (let* ((src (fill-mod-loop (u8-vec-make n 0) 0 0 n period))
+         (sz (sc/snappy-encode-frame-size n))
+         (cap (+ sz cap-extra))
+         (tot (+ wp cap))
+         ((dst !u8-vec) (u8-vec-make tot 90)))
+    (if (fx< sz 0)
+      (cat (str sz) ":err")
+      (let* (((d2 !u8-vec) (sc/snappy-encode-frame-into src 0 n dst wp))
+             (pre-ok (all-u8-eq? d2 0 wp 90))
+             (post-ok (all-u8-eq? d2 (fx+ wp sz) tot 90))
+             (guard-ok (and pre-ok post-ok))
+             (hf (fnv d2 wp sz)))
+        (cat (str sz) ":" (str hf) ":" (if guard-ok "guard-ok" "guard-bad"))))))
+
+;; Check refused encode leaves the whole buffer untouched.
+(def- encode-refused-untouched () -> str
+  (let* ((src (u8 "hello"))
+         (sz (sc/snappy-encode-frame-size 5))
+         (cap 22)
+         ((dst !u8-vec) (u8-vec-make cap 90))
+         ((d2 !u8-vec) (sc/snappy-encode-frame-into src 0 5 dst 0))
+         (chk (sc/snappy-encode-frame-check 5 cap 0))
+         (untouched (all-u8-eq? d2 0 cap 90)))
+    (cat (str chk) ":sz" (str sz) ":" (if untouched "untouched" "touched"))))
+
+;; Main probe.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit "snappy.flags.0" (if (sc/snappy-flags-valid? 0) "1" "0"))
+    (emit "snappy.flags.15" (if (sc/snappy-flags-valid? 15) "1" "0"))
+    (emit "snappy.flags.neg1" (if (sc/snappy-flags-valid? -1) "1" "0"))
+    (emit "snappy.flags.16" (if (sc/snappy-flags-valid? 16) "1" "0"))
+    (emit "snappy.flags.1" (if (sc/snappy-flags-valid? 1) "1" "0"))
+    (emit "snappy.flags.8" (if (sc/snappy-flags-valid? 8) "1" "0"))
+    (emit "snappy.magic.good" (if (sc/snappy-has-frame-magic? (u8 (unhex "ff060000734e61507059")) 0 10) "1" "0"))
+    (emit "snappy.magic.bad-byte" (if (sc/snappy-has-frame-magic? (u8 (unhex "ff060000734e61507058")) 0 10) "1" "0"))
+    (emit "snappy.magic.short" (if (sc/snappy-has-frame-magic? (u8 (unhex "ff060000734e61507059")) 0 9) "1" "0"))
+    (emit "snappy.magic.oob-end" (if (sc/snappy-has-frame-magic? (u8 (unhex "ff060000734e61507059")) 0 11) "1" "0"))
+    (emit "snappy.magic.pos2" (if (sc/snappy-has-frame-magic? (u8 (unhex "0000ff060000734e61507059")) 2 12) "1" "0"))
+    (emit "snappy.magic.pos5" (if (sc/snappy-has-frame-magic? (u8 (unhex "0000000000ff060000734e61507059")) 5 15) "1" "0"))
+    (emit "snappy.magic.pos2-short" (if (sc/snappy-has-frame-magic? (u8 (unhex "0000ff060000734e61507059")) 2 11) "1" "0"))
+    (emit "snappy.crc.123456789" (str (sc/snappy-crc32c (u8 "123456789") 0 9)))
+    (emit "snappy.crc.empty" (str (sc/snappy-crc32c (u8 "") 0 0)))
+    (emit "snappy.crc.oob" (str (sc/snappy-crc32c (u8 "123456789") 0 10)))
+    (emit "snappy.mask.0" (str (sc/snappy-mask-crc32c 0)))
+    (emit "snappy.mask.crc" (str (sc/snappy-mask-crc32c 3808858755)))
+    (emit "snappy.meta.len" (str (i64-vec-len (sc/snappy-meta-new))))
+    (emit "snappy.meta.rc-new" (str (sc/snappy-meta-rc (sc/snappy-meta-new))))
+    (emit "snappy.err.neg12" (sc/snappy-err-msg -12))
+    (emit "snappy.err.zero" (sc/snappy-err-msg 0))
+    (emit "snappy.err.neg1" (sc/snappy-err-msg -1))
+    (emit "snappy.size.0" (str (sc/snappy-encode-frame-size 0)))
+    (emit "snappy.size.1" (str (sc/snappy-encode-frame-size 1)))
+    (emit "snappy.size.65536" (str (sc/snappy-encode-frame-size 65536)))
+    (emit "snappy.size.65537" (str (sc/snappy-encode-frame-size 65537)))
+    (emit "snappy.size.neg1" (str (sc/snappy-encode-frame-size -1)))
+    (emit "snappy.size.max" (str (sc/snappy-encode-frame-size 67108864)))
+    (emit "snappy.size.over" (str (sc/snappy-encode-frame-size 67108865)))
+    (emit "snappy.check.ok" (str (sc/snappy-encode-frame-check 5 23 0)))
+    (emit "snappy.check.small" (str (sc/snappy-encode-frame-check 5 22 0)))
+    (emit "snappy.check.bad" (str (sc/snappy-encode-frame-check -1 32 0)))
+    (emit "snappy.check.wp-bad" (str (sc/snappy-encode-frame-check 5 32 33)))
+    (emit "snappy.enc.hello" (encode-case "hello" 4))
+    (emit "snappy.enc.empty" (encode-case "" 4))
+    (emit "snappy.enc.hello-wp" (encode-case-wp "hello" 4 17))
+    (emit "snappy.enc.multichunk" (encode-vec-case 70000 251 8 17))
+    (emit "snappy.enc.refused" (encode-refused-untouched))
+    (emit "snappy.raw.empty" (raw-case "00" 1))
+    (emit "snappy.raw.a" (raw-case "010041" 8))
+    (emit "snappy.raw.hello" (raw-case "051068656c6c6f" 5))
+    (emit "snappy.raw.cap-under" (raw-case "051068656c6c6f" 4))
+    (emit "snappy.raw.varint-long" (raw-case "8080808080" 100))
+    (emit "snappy.raw.varint-over16" (raw-case "808080801000" 5000000000))
+    (emit "snappy.raw.varint-15" (raw-case "808080800f00" 5000000000))
+    (emit "snappy.raw.varint-15-alone" (raw-case "808080800f" 5000000000))
+    (emit "snappy.raw.varint-cut" (raw-case "80" 100))
+    (emit "snappy.raw.lit-trunc" (raw-case "0510" 100))
+    (emit "snappy.raw.lit-over" (raw-case "020c41424344" 100))
+    (emit "snappy.raw.copy-zero" (raw-case "050100" 100))
+    (emit "snappy.raw.copy-oob" (raw-case "0600410102" 100))
+    (emit "snappy.raw.copy1-ok" (raw-case "0500410101" 100))
+    (emit "snappy.raw.copy1-off0" (raw-case "0500410100" 100))
+    (emit "snappy.raw.copy1-trunc" (raw-vec-case (build-copy1-trunc-256) 300))
+    (emit "snappy.raw.copy1-over" (raw-case "0400410101" 100))
+    (emit "snappy.raw.copy2-ok" (raw-case "050441420a0200" 100))
+    (emit "snappy.raw.copy2-off0" (raw-case "050441420a0000" 100))
+    (emit "snappy.raw.copy2-oob" (raw-case "050441420a0300" 100))
+    (emit "snappy.raw.copy2-trunc" (raw-case "050441420a02" 100))
+    (emit "snappy.raw.copy2-over" (raw-case "040441420a0200" 100))
+    (emit "snappy.raw.copy4-ok" (raw-case "050441420b02000000" 100))
+    (emit "snappy.raw.copy4-off0" (raw-case "050441420b00000000" 100))
+    (emit "snappy.raw.copy4-oob" (raw-case "050441420b03000000" 100))
+    (emit "snappy.raw.copy4-trunc" (raw-case "050441420b020000" 100))
+    (emit "snappy.raw.copy4-over" (raw-case "040441420b02000000" 100))
+    (emit "snappy.raw.len-mismatch" (raw-case "020041" 100))
+    (emit "snappy.raw.trailing" (raw-case "01004100" 100))
+    (emit "snappy.raw.lit-ext" (raw-case "3df03c41414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141" 100))
+    (emit "snappy.raw.varint5-ok" (raw-case "81808080000041" 100))
+    (emit "snappy.frame.comp-ok" (frame-case "ff060000734e615070590007000000000000010041" 0 100 10))
+    (emit "snappy.frame.comp-over" (frame-case "ff060000734e615070590007000000000000818004" 0 65537 10))
+    (emit "snappy.frame.comp-over-under" (frame-case "ff060000734e615070590007000000000000818004" 0 65536 10))
+    (emit "snappy.frame.comp-65536" (frame-case "ff060000734e615070590007000000000000808004" 0 65537 10))
+    (emit "snappy.frame.multichunk-total" (frame-case "ff060000734e6150705900070000000000000100410007000000000000010042" 0 1 10))
+    (emit "snappy.frame.multichunk-total-ok" (frame-case "ff060000734e6150705900070000000000000100410007000000000000010042" 0 2 10))
+    (emit "snappy.frame.empty-id" (frame-case "ff060000734e61507059" 0 100 10))
+    (emit "snappy.frame.empty-forbid" (frame-case "ff060000734e61507059" 8 100 10))
+    (emit "snappy.frame.uncomp-hello" (frame-case "ff060000734e6150705901090000bb1f1c1968656c6c6f" 0 5 10))
+    (emit "snappy.frame.uncomp-cap-under" (frame-case "ff060000734e6150705901090000bb1f1c1968656c6c6f" 0 4 10))
+    (emit "snappy.frame.uncomp-crc-ok" (frame-case "ff060000734e6150705901090000bb1f1c1968656c6c6f" 2 100 10))
+    (emit "snappy.frame.uncomp-crc-bad" (frame-case "ff060000734e6150705901090000ba1f1c1968656c6c6f" 2 100 10))
+    (emit "snappy.frame.skip" (frame-case "ff060000734e6150705980000000" 0 100 10))
+    (emit "snappy.frame.skip-forbid" (frame-case "ff060000734e6150705980000000" 4 100 10))
+    (emit "snappy.frame.reserved" (frame-case "ff060000734e6150705902000000" 0 100 10))
+    (emit "snappy.frame.comp-short-3" (frame-case "ff060000734e6150705900030000AABBCC" 0 100 10))
+    (emit "snappy.frame.comp-short-4" (frame-case "ff060000734e6150705900040000AABBCCDD" 0 100 10))
+    (emit "snappy.frame.comp-short-5" (frame-case "ff060000734e61507059000500000000000000" 0 100 10))
+    (emit "snappy.frame.trunc-header" (frame-case "ff060000734e6150705901" 0 100 10))
+    (emit "snappy.frame.trunc-body" (frame-case "ff060000734e615070590105000000000000" 0 100 10))
+    (emit "snappy.frame.bad-flags" (frame-case "ff060000734e61507059" 16 100 10))
+    (emit "snappy.frame.chunks-cap" (frame-case "ff060000734e6150705980000000" 0 100 1))
+    (emit "snappy.frame.chunks-exact" (frame-case "ff060000734e6150705980000000" 0 100 2))
+    (emit "snappy.frame.chunks-0" (frame-case "ff060000734e61507059" 0 100 0))
+    (emit "snappy.frame.chunks-1" (frame-case "ff060000734e61507059" 0 100 1))
+    (emit "snappy.frame.chunks-1000000" (frame-case "ff060000734e61507059" 0 100 1000000))
+    (emit "snappy.frame.chunks-1000001" (frame-case "ff060000734e61507059" 0 100 1000001))
+    (emit "snappy.frame.total-cap" (frame-case "ff060000734e6150705901090000bb1f1c1968656c6c6f" 0 4 10))
+    (emit "snappy.frame.repeat-id" (frame-case "ff060000734e61507059ff060000734e61507059" 0 100 10))
+    (emit "snappy.frame.repeat-id-ok" (frame-case "ff060000734e61507059ff060000734e61507059" 1 100 10))
+    (emit "snappy.frame.uncomp-65536" (frame-vec-case (build-uncomp-frame 65536) 0 100000 10))
+    (emit "snappy.frame.uncomp-65537" (frame-vec-case (build-uncomp-frame 65537) 0 200000 10))
+    (emit "snappy.validate.yes" (str (sc/snappy-validate (u8 (unhex "ff060000734e6150705901090000bb1f1c1968656c6c6f")) 0 23 0 100 10)))
+    (emit "snappy.validate.no" (str (sc/snappy-validate (u8 (unhex "ff060000734e6150705902000000")) 0 14 0 100 10)))
+    (emit "snappy.valid.yes" (if (sc/snappy-valid? (u8 (unhex "ff060000734e6150705901090000bb1f1c1968656c6c6f")) 0 23 0 100 10) "1" "0"))
+    (emit "snappy.valid.no" (if (sc/snappy-valid? (u8 (unhex "ff060000734e6150705902000000")) 0 14 0 100 10) "1" "0"))
+    (emit "snappy.fn.hello" (str (fnv (u8 "hello") 0 5)))
+    (print "complete")
+    0))

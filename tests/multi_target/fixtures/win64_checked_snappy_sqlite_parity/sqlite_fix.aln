@@ -1,0 +1,242 @@
+;;; SQLite header plus Page-1 B-tree parity probe.
+;;; Covers sqlite_checked validation, limits, and the canonical empty page encoder.
+;;; Prints strict LABEL=VALUE rows only. Pages are built by the encoder then patched singly.
+(import sqlite_checked :as sq)
+(import str :as s)
+
+;; Bytes of a string as a mutable vector.
+(def- u8-from ((dst !u8-vec) (txt str) (i i64)) -> !u8-vec
+  (if (fx>= i (len txt)) dst (u8-from (u8-vec-set dst i (byte txt i)) txt (fx+ i 1))))
+
+;; Bytes of a string as a readable vector.
+(def- u8 ((txt str)) -> u8-vec (u8-from (u8-vec-make (len txt) 0) txt 0))
+
+;; Hex of raw bytes.
+(def- hexs ((txt str)) -> str (s/bytes-to-hex txt))
+
+;; FNV-1a 32-bit step.
+(def- fnv-step ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h b) 16777619) 4294967295))
+
+;; Fold of a vector slice.
+(def- fnv-from ((v &u8-vec) (i i64) (end i64) (h i64)) -> i64
+  (if (fx>= i end) h (fnv-from v (fx+ i 1) end (fnv-step h (u8-vec-ref v i)))))
+
+;; Fold of raw string bytes.
+(def- fnv-str-from ((txt str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len txt)) h (fnv-str-from txt (fx+ i 1) (fnv-step h (byte txt i)))))
+
+;; FNV-1a 32 of raw string bytes.
+(def- fnv-str ((txt str)) -> i64 (fnv-str-from txt 0 2166136261))
+
+;; True iff all bytes in `v[i..end)` equal `val`.
+(def- all-u8-eq? ((v &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref v i) val)) nil)
+    (t (all-u8-eq? v (fx+ i 1) end val))))
+
+;; Print one row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (progn (print (cat label "=" val)) 0))
+
+;; Encode empty page with wp and full guard check.
+(def- encode-case-wp ((ps i64) (extra i64) (wp i64)) -> str
+  (let* ((sz (sq/sqlite-encode-empty-size ps)))
+    (if (fx< sz 0)
+      (cat (str sz) ":err")
+      (let* ((cap (+ sz extra))
+             (tot (+ wp cap))
+             ((dst !u8-vec) (u8-vec-make tot 90))
+             ((d2 !u8-vec) (sq/sqlite-encode-empty-into ps dst wp))
+             (pre-ok (all-u8-eq? d2 0 wp 90))
+             (post-ok (all-u8-eq? d2 (fx+ wp sz) tot 90))
+             (guard-ok (and pre-ok post-ok))
+             (body (bytes-from-tvec d2 wp sz)))
+        (cat (str sz) ":" (hexs (sub body 0 120)) ":" (str (fnv-str body)) ":" (if guard-ok "guard-ok" "guard-bad"))))))
+
+;; Encode empty page with guard bytes.
+(def- encode-case ((ps i64) (extra i64)) -> str
+  (encode-case-wp ps extra 0))
+
+;; Check refused encode leaves whole buffer untouched.
+(def- encode-refused-untouched () -> str
+  (let* ((cap 4095)
+         ((dst !u8-vec) (u8-vec-make cap 90))
+         ((d2 !u8-vec) (sq/sqlite-encode-empty-into 4096 dst 0))
+         (chk (sq/sqlite-encode-empty-check 4096 cap 0))
+         (untouched (all-u8-eq? d2 0 cap 90)))
+    (cat (str chk) ":" (if untouched "untouched" "touched"))))
+
+;; Build an empty page buffer of ps bytes plus one trailing byte.
+(def- build-page ((ps i64)) -> !u8-vec
+  (let* (((buf !u8-vec) (u8-vec-make (+ ps 1) 0))
+         ((enc !u8-vec) (sq/sqlite-encode-empty-into ps buf 0)))
+    (u8-vec-set enc ps 171)))
+
+;; Copy n bytes from src to dst at offsets (both fresh in build-2page use).
+(def- copy-bytes ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (copy-bytes (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
+
+;; Two-page buffer: first page encoded, second page zeros.
+(def- build-2page () -> !u8-vec
+  (let* (((first !u8-vec) (build-page 4096))
+         ((buf !u8-vec) (u8-vec-make 8192 0))
+         ((copied !u8-vec) (copy-bytes buf 0 first 0 0 4096)))
+    (patch4-on copied 28 2)))
+
+;; One-byte patch of a fresh page.
+(def- patch1 ((ps i64) (off i64) (b i64)) -> !u8-vec
+  (u8-vec-set (build-page ps) off b))
+
+;; Two-byte big-endian patch of a fresh page.
+(def- patch2 ((ps i64) (off i64) (hi i64) (lo i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (build-page ps) off hi) (+ off 1) lo))
+
+;; Four-byte big-endian patch of a fresh page.
+(def- patch4 ((ps i64) (off i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (build-page ps) off (fxand (fxshr v 24) 255)) (+ off 1) (fxand (fxshr v 16) 255)) (+ off 2) (fxand (fxshr v 8) 255)) (+ off 3) (fxand v 255)))
+
+;; Four-byte big-endian patch of an existing page.
+(def- patch4-on ((page !u8-vec) (off i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set page off (fxand (fxshr v 24) 255)) (+ off 1) (fxand (fxshr v 16) 255)) (+ off 2) (fxand (fxshr v 8) 255)) (+ off 3) (fxand v 255)))
+
+;; One-byte patch of an existing page.
+(def- patch1-on ((page !u8-vec) (off i64) (b i64)) -> !u8-vec
+  (u8-vec-set page off b))
+
+;; Two-byte big-endian patch of an existing page.
+(def- patch2-on ((page !u8-vec) (off i64) (hi i64) (lo i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set page off hi) (+ off 1) lo))
+
+;; Write big-endian u16 value at `page[off..off+2)`.
+(def- set-be16 ((page !u8-vec) (off i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set page off (fxand (fxshr v 8) 255)) (fx+ off 1) (fxand v 255)))
+
+;; Two-page interior page with the given rightmost pointer.
+(def- interior-page ((rmost i64)) -> !u8-vec
+  (let* (((b !u8-vec) (build-2page))
+         ((c !u8-vec) (patch4-on b 108 rmost))
+         ((d !u8-vec) (patch1-on c 100 5)))
+    d))
+
+;; Validate a built page span with caps using meta filled beforehand and all slots.
+(def- validate-built ((buf &u8-vec) (n i64) (flags i64) (mps i64) (mpages i64) (mcells i64)) -> str
+  (let* (((m !i64-vec) (i64-vec-make 2058 4294967295))
+         ((m2 !i64-vec) (sq/sqlite-validate-into buf 0 n flags mps mpages mcells m))
+         (rc (sq/sqlite-meta-rc m2)))
+    (cat (str rc) ":" (str (i64-vec-ref m2 1)) ":" (str (i64-vec-ref m2 2)) ":" (str (i64-vec-ref m2 3)) ":" (str (i64-vec-ref m2 4)) ":" (str (i64-vec-ref m2 5)) ":" (str (i64-vec-ref m2 6)) ":" (str (i64-vec-ref m2 7)) ":" (str (i64-vec-ref m2 8)) ":" (str (i64-vec-ref m2 9)) ":" (str (fnv-from buf 0 n 2166136261)))))
+
+;; Validate via convenience wrapper for parity with into.
+(def- validate-direct ((buf &u8-vec) (n i64) (flags i64) (mps i64) (mpages i64) (mcells i64)) -> str
+  (let ((rc (sq/sqlite-validate buf 0 n flags mps mpages mcells)))
+    (cat (str rc) ":" (str (fnv-from buf 0 n 2166136261)))))
+
+;; Build cell page with given cell pointer.
+(def- cell-page-with ((cptr i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (sq/sqlite-encode-empty-into 512 (u8-vec-make 512 0) 0))
+         ((b1 !u8-vec) (set-be16 b0 101 400))
+         ((b2 !u8-vec) (set-be16 b1 103 1))
+         ((b3 !u8-vec) (set-be16 b2 105 400))
+         ((b4 !u8-vec) (set-be16 b3 108 450))
+         ((b5 !u8-vec) (set-be16 b4 400 430))
+         ((b6 !u8-vec) (set-be16 b5 402 20))
+         ((b7 !u8-vec) (set-be16 b6 430 0))
+         ((b8 !u8-vec) (set-be16 b7 432 16)))
+    (if (fx= cptr -1) b8 (set-be16 b8 108 cptr))))
+
+;; Usable-small isolated: reserved 33 (usable 479) with ccs 479 inside bounds.
+(def- usable-small-page () -> !u8-vec
+  (let* (((b0 !u8-vec) (build-page 512))
+         ((b1 !u8-vec) (patch1-on b0 20 33)))
+    (set-be16 b1 105 479)))
+
+;; Main probe.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit "sqlite.flags.0" (if (sq/sqlite-flags-valid? 0) "1" "0"))
+    (emit "sqlite.flags.15" (if (sq/sqlite-flags-valid? 15) "1" "0"))
+    (emit "sqlite.flags.neg1" (if (sq/sqlite-flags-valid? -1) "1" "0"))
+    (emit "sqlite.flags.16" (if (sq/sqlite-flags-valid? 16) "1" "0"))
+    (emit "sqlite.size.4096" (str (sq/sqlite-encode-empty-size 4096)))
+    (emit "sqlite.size.512" (str (sq/sqlite-encode-empty-size 512)))
+    (emit "sqlite.size.65536" (str (sq/sqlite-encode-empty-size 65536)))
+    (emit "sqlite.size.2048" (str (sq/sqlite-encode-empty-size 2048)))
+    (emit "sqlite.size.8192" (str (sq/sqlite-encode-empty-size 8192)))
+    (emit "sqlite.size.16384" (str (sq/sqlite-encode-empty-size 16384)))
+    (emit "sqlite.size.32768" (str (sq/sqlite-encode-empty-size 32768)))
+    (emit "sqlite.size.1024" (str (sq/sqlite-encode-empty-size 1024)))
+    (emit "sqlite.size.1000" (str (sq/sqlite-encode-empty-size 1000)))
+    (emit "sqlite.size.0" (str (sq/sqlite-encode-empty-size 0)))
+    (emit "sqlite.size.511" (str (sq/sqlite-encode-empty-size 511)))
+    (emit "sqlite.size.4095" (str (sq/sqlite-encode-empty-size 4095)))
+    (emit "sqlite.size.65537" (str (sq/sqlite-encode-empty-size 65537)))
+    (emit "sqlite.check.ok" (str (sq/sqlite-encode-empty-check 4096 4096 0)))
+    (emit "sqlite.check.small" (str (sq/sqlite-encode-empty-check 4096 4095 0)))
+    (emit "sqlite.check.bad-pagesize" (str (sq/sqlite-encode-empty-check 1000 4096 0)))
+    (emit "sqlite.check.bad-wp" (str (sq/sqlite-encode-empty-check 4096 4096 4097)))
+    (emit "sqlite.check.wp-ok" (str (sq/sqlite-encode-empty-check 4096 4113 17)))
+    (emit "sqlite.check.wp-small" (str (sq/sqlite-encode-empty-check 4096 4112 17)))
+    (emit "sqlite.enc.4096" (encode-case 4096 4))
+    (emit "sqlite.enc.512" (encode-case 512 4))
+    (emit "sqlite.enc.65536" (encode-case 65536 4))
+    (emit "sqlite.enc.2048" (encode-case 2048 4))
+    (emit "sqlite.enc.4096-wp" (encode-case-wp 4096 4 17))
+    (emit "sqlite.enc.refused" (encode-refused-untouched))
+    (emit "sqlite.magic.full-yes" (if (sq/sqlite-has-magic? (build-page 4096) 0 4096) "1" "0"))
+    (emit "sqlite.magic.full-no" (if (sq/sqlite-has-magic? (patch1 4096 0 54) 0 4096) "1" "0"))
+    (emit "sqlite.magic.short" (if (sq/sqlite-has-magic? (u8 "SQLite format 3") 0 15) "1" "0"))
+    (emit "sqlite.magic.99" (if (sq/sqlite-has-magic? (build-page 4096) 0 99) "1" "0"))
+    (emit "sqlite.magic.100" (if (sq/sqlite-has-magic? (build-page 4096) 0 100) "1" "0"))
+    (emit "sqlite.magic.pos2" (if (sq/sqlite-has-magic? (build-page 4096) 2 4096) "1" "0"))
+    (emit "sqlite.meta.len" (str (i64-vec-len (sq/sqlite-meta-new))))
+    (emit "sqlite.meta.rc-new" (str (sq/sqlite-meta-rc (sq/sqlite-meta-new))))
+    (emit "sqlite.err.neg12" (sq/sqlite-err-msg -12))
+    (emit "sqlite.err.zero" (sq/sqlite-err-msg 0))
+    (emit "sqlite.err.neg1" (sq/sqlite-err-msg -1))
+    (emit "sqlite.validate.base-4096" (validate-built (build-page 4096) 4096 0 65536 1073741823 32768))
+    (emit "sqlite.validate.base-512" (validate-built (build-page 512) 512 0 65536 1073741823 32768))
+    (emit "sqlite.validate.base-65536" (validate-built (build-page 65536) 65536 0 65536 1073741823 32768))
+    (emit "sqlite.validate.bad-magic" (validate-built (patch1 4096 0 54) 4096 0 65536 1073741823 32768))
+    (emit "sqlite.validate.bad-pagesize" (validate-built (patch2 4096 16 3 232) 4096 0 65536 1073741823 32768))
+    (emit "sqlite.validate.usable-small" (validate-built (usable-small-page) 512 0 65536 1073741823 32768))
+    (emit "sqlite.validate.usable-at" (validate-built (patch2-on (patch1-on (build-page 512) 20 32) 105 1 224) 512 0 65536 1073741823 32768))
+    (emit "sqlite.validate.wal-bad" (validate-built (patch1 4096 18 2) 4096 0 65536 1073741823 32768))
+    (emit "sqlite.validate.wal-ok" (validate-built (patch1 4096 18 2) 4096 1 65536 1073741823 32768))
+    (emit "sqlite.validate.bad-fraction" (validate-built (patch1 4096 21 63) 4096 0 65536 1073741823 32768))
+    (emit "sqlite.validate.bad-schema" (validate-built (patch4 4096 44 5) 4096 0 65536 1073741823 32768))
+    (emit "sqlite.validate.bad-enc" (validate-built (patch4 4096 56 4) 4096 0 65536 1073741823 32768))
+    (emit "sqlite.validate.enc0-schema0" (validate-built (patch4-on (patch4-on (build-page 4096) 44 0) 56 0) 4096 0 65536 1073741823 32768))
+    (emit "sqlite.validate.bad-dbpages" (validate-built (patch4 4096 28 2) 4096 0 65536 1073741823 32768))
+    (emit "sqlite.validate.bad-page1type" (validate-built (patch1 4096 100 12) 4096 0 65536 1073741823 32768))
+    (emit "sqlite.validate.bad-frag" (validate-built (patch1 4096 107 61) 4096 0 65536 1073741823 32768))
+    (emit "sqlite.validate.frag-at60" (validate-built (patch1 4096 107 60) 4096 0 65536 1073741823 32768))
+    (emit "sqlite.validate.bad-maxps" (validate-built (build-page 4096) 4096 0 2048 1073741823 32768))
+    (emit "sqlite.validate.at-maxps" (validate-built (build-page 4096) 4096 0 4096 1073741823 32768))
+    (emit "sqlite.validate.maxps-511" (validate-built (build-page 512) 512 0 511 1073741823 32768))
+    (emit "sqlite.validate.maxps-512" (validate-built (build-page 512) 512 0 512 1073741823 32768))
+    (emit "sqlite.validate.maxps-4095" (validate-built (build-page 4096) 4096 0 4095 1073741823 32768))
+    (emit "sqlite.validate.maxps-65537" (validate-built (build-page 4096) 4096 0 65537 1073741823 32768))
+    (emit "sqlite.validate.pages-over" (validate-built (build-page 4096) 4096 0 65536 1073741824 32768))
+    (emit "sqlite.validate.cells-neg" (validate-built (build-page 4096) 4096 0 65536 1073741823 -1))
+    (emit "sqlite.validate.bad-maxpages" (validate-built (build-2page) 8192 0 65536 1 32768))
+    (emit "sqlite.validate.maxpages-at" (validate-built (build-page 4096) 4096 0 65536 1 32768))
+    (emit "sqlite.validate.maxpages-0" (validate-built (build-page 4096) 4096 0 65536 0 32768))
+    (emit "sqlite.validate.bad-maxcells" (validate-built (build-page 4096) 4096 0 65536 1073741823 32769))
+    (emit "sqlite.validate.maxcells-0" (validate-built (build-page 4096) 4096 0 65536 1073741823 0))
+    (emit "sqlite.validate.cell-cap" (validate-built (cell-page-with -1) 512 0 65536 1073741823 0))
+    (emit "sqlite.validate.interior-ok" (validate-built (interior-page 2) 8192 0 65536 1073741823 32768))
+    (emit "sqlite.validate.interior-bad1" (validate-built (interior-page 1) 8192 0 65536 1073741823 32768))
+    (emit "sqlite.validate.interior-bad3" (validate-built (interior-page 3) 8192 0 65536 1073741823 32768))
+    (emit "sqlite.validate.trailing-forbid" (validate-built (build-page 4096) 4097 4 65536 1073741823 32768))
+    (emit "sqlite.validate.trailing-exact" (validate-built (build-page 4096) 4096 4 65536 1073741823 32768))
+    (emit "sqlite.validate.trailing-allow" (validate-built (build-page 4096) 4097 0 65536 1073741823 32768))
+    (emit "sqlite.validate.bad-flags" (validate-built (build-page 4096) 4096 16 65536 1073741823 32768))
+    (emit "sqlite.validate.cell-good" (validate-built (cell-page-with -1) 512 0 65536 1073741823 32768))
+    (emit "sqlite.validate.cell-overlap" (validate-built (cell-page-with 400) 512 0 65536 1073741823 32768))
+    (emit "sqlite.validate.cell-badptr" (validate-built (cell-page-with 399) 512 0 65536 1073741823 32768))
+    (emit "sqlite.validate-direct.ok" (validate-direct (build-page 4096) 4096 0 65536 1073741823 32768))
+    (emit "sqlite.valid.yes" (if (sq/sqlite-valid? (build-page 4096) 0 4096 0 65536 1073741823 32768) "1" "0"))
+    (emit "sqlite.valid.no" (if (sq/sqlite-valid? (patch1 4096 0 54) 0 4096 0 65536 1073741823 32768) "1" "0"))
+    (print "complete")
+    0))
