@@ -1,0 +1,61 @@
+;;; Incremental overlay updates and compaction for vector persistence.
+
+(module vector_persist_mods.vector_persist_overlay
+  (import result :as res)
+  (import macros :only (let-result))
+  (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vs)
+  (import vector_persist_mods.vector_persist_shared :only (check-ok random-vector dataset hits-has-pk-p hits-parity-p reopen))
+  (export g2-incremental-overlay-and-compact)
+
+  ;; Insert incremental vectors `[i..end-1]` into `AdmvIndex` (tail-rec).
+  (def- insert-inc-loop ((i i64) (end i64) (dim i64) (seed i64) (idx vs/AdmvIndex))
+      -> (res/Result (pair vs/AdmvIndex i64) vc/VecErr)
+    (if (fx>= i end) (res/Ok (cons idx seed))
+      (let ((pr (random-vector dim seed)))
+        (let-result (res/Ok res/Err) ((idx1 (vs/admv-insert idx i (car pr) (vc/make-vectoken i 77))))
+          (insert-inc-loop (fx+ i 1) end dim (cdr pr) idx1)))))
+
+  ;; Delete PKs `[lo..hi]` from `AdmvIndex` (tail-rec).
+  (def- delete-range-loop ((lo i64) (hi i64) (idx vs/AdmvIndex)) -> vs/AdmvIndex
+    (if (fx> lo hi) idx (delete-range-loop (fx+ lo 1) hi (vs/admv-delete idx lo))))
+
+  ;; Build the allowed-PK filter by stepping over even PKs through hi.
+  (def- even-pks ((lo i64) (hi i64) (acc (map i64 bool))) -> (map i64 bool)
+    (if (fx> lo hi) acc (even-pks (fx+ lo 2) hi (put acc lo t))))
+
+  ;; Check overlay accounting before and after compaction.
+  (def- index-counts-p ((ix vs/AdmvIndex) (live i64) (delta i64) (tombs i64)) -> bool
+    (and (fx= (vs/admv-index-live-count ix) live) (fx= (vs/admv-index-delta-count ix) delta)
+         (fx= (vs/admv-index-tombstone-count ix) tombs)))
+
+  ;; Group 2: Multi-chunk overlay updates and deletes, filtered search, and snapshot compaction.
+  (def g2-incremental-overlay-and-compact () -> bool
+    (bind (pks vecs toks seed1) (dataset 120 16 1 1 2025)
+      (check-ok ((base0 (vs/admv-index-build 2 5 (vc/MetricL2) 16 16 64 pks vecs toks))
+                 (reopened (reopen base0))
+                 ;; Persist the first 10 base deletions before adding or updating rows.
+                 (d2 (reopen (delete-range-loop 1 10 reopened)))
+                 ;; Cross the 64-slot boundary before replacing base rows and deleting overlay rows.
+                 (pr1 (insert-inc-loop 121 201 16 seed1 d2))
+                 (pr2 (insert-inc-loop 11 26 16 (cdr pr1) (car pr1))))
+        (let ((live-idx (delete-range-loop 121 125 (car pr2)))
+              (q (car (random-vector 16 (cdr pr2))))
+              (even-f (even-pks 2 200 (map))))
+          (check-ok ((cmp-idx (vs/admv-decode (vs/admv-compact-encode live-idx))))
+            (let ((t15 (vs/admv-index-token cmp-idx 15)))
+              (and (fx= (vs/admv-index-tombstone-count d2) 10) (fx= (vs/admv-index-live-count d2) 110)
+                   (index-counts-p live-idx 185 90 25)
+                   (null (vs/admv-index-get live-idx 5)) (null (vs/admv-index-get live-idx 123))
+                   (not (null (vs/admv-index-get live-idx 15))) (index-counts-p cmp-idx 185 0 0)
+                   ;; A base row and an overlay row past the first 64-slot chunk keep their own lanes.
+                   (equal (vs/admv-index-get live-idx 30) (vs/admv-index-get cmp-idx 30))
+                   (equal (vs/admv-index-get live-idx 15) (vs/admv-index-get cmp-idx 15))
+                   (not (null t15)) (vc/vectoken-eq t15 (vc/make-vectoken 15 77))
+                   (equal (vs/admv-index-token live-idx 15) t15)
+                   (hits-parity-p (vs/admv-search live-idx q 10 64 t nil)
+                                  (vs/admv-search cmp-idx q 10 64 t nil))
+                   (check-ok ((hf (vs/admv-search live-idx q 10 64 nil even-f)))
+                     (and (fx= (len hf) 10) (not (hits-has-pk-p hf 2)) (not (hits-has-pk-p hf 122)))))))))))
+
+)

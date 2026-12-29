@@ -1,0 +1,72 @@
+;;; Storage hardening and bridge hint checks for c_store conformance.
+
+(module c_store_conformance_mods.c_store_conformance_hardening
+  (import adm_test_ffi :as tf)
+  (import c_store_conformance_part2 :only (store-externs with-bufs all-below create arm! on-p))
+  (import c_store_conformance_mods.c_store_conformance_shared :only (ed-state hex16))
+  (export test-storage-hardening test-bridge-hints)
+
+  (store-externs)
+  (extern-c c-admt-enc "adm_admt_encode" ((rec c-ptr) (out c-ptr) (cap u64) (olen c-ptr)) -> i32)
+  (extern-c c-st-df "adm_store_handle_delete_file" ((h c-ptr) (fn c-str)) -> i32)
+  (extern-c c-raw-ok "adm_raw_name_valid" ((nm c-str)) -> bool)
+  (extern-c c-br-sid "adm_bridge_validate_store_id" ((sid c-str)) -> i32)
+  (extern-c c-emit-hint "adm_bridge_emit_hint"
+            ((sid c-str) (tag c-str) (gen u64) (cb (c-fn ((ctx c-ptr) (s c-ptr) (q c-ptr) (g u64)) -> void)) (ctx c-ptr)) -> i32)
+
+  ;; Test 7A: storage hardening regressions (M8 disagreeing .stable, M9 rmdir dirsync, M10 >64 editions, H6 symlink root, H3 RO delete).
+  (def test-storage-hardening ((chk int) (base str)) -> i64 (!io !ffi)
+    (with-bufs chk ((let root (cat base "/m8_root")) (let m10 (cat root "/m10db")) (let rtgt (cat base "/sym_real_target"))
+                    (let sroot (cat base "/sym_root_link")) (fixture 2 2 st slot0 gb lb cf eid oo h) (sst store) (bs 280) (sbuf 512) (slen 8)
+                    (cls 944) (ro 8) (pnd "name-dir-post-rmdir"))
+      (ffi-write-u8 oo 0 1)
+      ("m8 store init" 0 (c-st-init st root base))
+      (tf/set-class! st 2)
+      ("m8 create" 0 (create st "m8db" 2 2 cf eid))
+      (let es (tf/read-cstr eid 32)) (let ed (cat "ed-" es))
+      (ffi-write-u8 bs 0 2) (ffi-write-u8 bs 1 2) (ffi-write-u64 bs 8 8388608) (tf/write-cstr-at bs 16 es) (tf/write-cstr-at bs 33 "m8db")
+      ("encode disagreeing .stable" 0 (c-admt-enc bs sbuf 512 slen))
+      (let sn (tf/read-size-bounded slen 512)) (let nfd (tf/fd-open (cat root "/m8db") (tf/o-rdonly-dir)))
+      ("write disagreeing .stable" t (and (fx> sn 0) (tf/write-file-exact (cat root "/m8db/" ed "/.stable") sbuf sn)))
+      ("disagreeing .created/.stable classified as ADM_ED_CORRUPT (M8)" t (and (fx>= nfd 0) (fx= (ed-state st nfd "m8db" ed cls) 5)))
+      (tf/fd-close nfd)
+      ("m9 create" 0 (create st "m9db" 2 2 cf 0))
+      (arm! st 3 pnd 0 t)
+      ("name-dir-post-rmdir flush failure propagates ADM_ERR_PERSIST_FAILED (M9)" -7 (c-st-destroy st "m9db"))
+      ("mkdir m10db" t (tf/mkdir-700 m10))
+      (all-below 1 66
+        (lambda ((i i64)) -> bool (tf/chk-ok chk (tf/mkdir-700 (cat m10 "/ed-" (hex16 i))) "mkdir 65th edition")))
+      (">64 editions fail closed on open (M10)" -11 (c-st-open st "m10db" oo h))
+      (">64 editions fail closed on create (M10)" -11 (create st "m10db" 2 2 cf 0))
+      (">64 editions fail closed on destroy (M10)" -11 (c-st-destroy st "m10db")) ("mkdir sym target" t (tf/mkdir-700 rtgt))
+      ("create symlink root" 0 (c-symlink rtgt sroot)) ("sym store init" 0 (c-st-init sst sroot base))
+      (tf/set-class! sst 2)
+      ("symlink root rejected on create (H6)" -6 (create sst "symdb" 2 2 cf 0))
+      ("symlink root rejected on open (H6)" -6 (c-st-open sst "symdb" oo h))
+      ("symlink root rejected on destroy (H6)" -6 (c-st-destroy sst "symdb")) ("rodeldb create" 0 (create st "rodeldb" 2 2 cf 0))
+      (tf/set-class! st 1)
+      ("rodeldb opened read-only" t (and (fx= (c-st-open st "rodeldb" ro h) 0) (not (on-p h 400))))
+      ("read-only handle cannot delete files (H3)" -9 (c-st-df h "log-1.adml"))
+      (c-st-close h) (c-st-fini sst)))
+
+  ;; Hint callback for Section 10 AlienTouch bridge validation [calls@0, gen@8, tag@16].
+  (def- conf-on-hint ((ctx int) (sid int) (tag int) (gen int)) -> i64 !ffi
+    (tf/will-write ctx 160 8)
+    (ffi-write-i64 ctx 0 (fx+ (ffi-read-i64 ctx 0) 1)) (ffi-write-u64 ctx 8 gen)
+    (tf/write-cstr-at ctx 16 (tf/read-cstr tag 120))
+    0)
+
+  ;; Test 7B: Section 10 AlienTouch bridge 64-byte vs 120-byte storeId and queryTag checks.
+  (def test-bridge-hints ((chk int)) -> i64 (!io !ffi)
+    (with-bufs chk ((let n64 (tf/repeat-byte 97 64)) (let n65 (tf/repeat-byte 97 65)) (let n120 (tf/repeat-byte 97 120)) (hr 160)
+                    (let cb (ffi-callback conf-on-hint ((ctx c-ptr) (s c-ptr) (q c-ptr) (g u64)) -> void)))
+      ("standalone 64/65/120 valid" t (and (c-raw-ok n64) (c-raw-ok n65) (c-raw-ok n120))) ("bridge accepts 64-byte id" 0 (c-br-sid n64))
+      ("bridge rejects 65-byte id" -1 (c-br-sid n65)) ("bridge rejects 120-byte id" -1 (c-br-sid n120))
+      ("bridge rejects invalid chars" -1 (c-br-sid "bad/name")) ("bridge emit hint ok" 0 (c-emit-hint n64 "aql:items.v1" 7 cb hr))
+      ("bridge hint delivered" t
+       (and (fx= (ffi-read-i64 hr 0) 1) (equal (tf/read-cstr (ffi-ptr-add hr 16) 120) "aql:items.v1") (= (ffi-read-u64 hr 8) 7)))
+      ("bridge emit rejects 65b" -1 (c-emit-hint n65 "aql-items" 8 cb hr))
+      ("bridge rejects .. in query_tag" -1 (c-emit-hint n64 "bad..tag" 9 cb hr))
+      ("bridge rejects / in query_tag" -1 (c-emit-hint n64 "bad/tag" 10 cb hr))))
+
+)

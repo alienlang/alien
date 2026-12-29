@@ -1,0 +1,84 @@
+;;; None-mode, symlinks, overflow and LRU checks for c_store conformance.
+
+(module c_store_conformance_mods.c_store_conformance_misc
+  (import adm_abi :only (abi-get))
+  (import adm_test_ffi :as tf)
+  (import c_store_conformance_part2 :only (store-externs with-bufs all-below create arm! dir-flushes on-p))
+  (import c_store_conformance_mods.c_store_conformance_shared :only (hex16))
+  (export test-none-symlinks-overflow test-448-segments-lru)
+
+  (store-externs)
+  (extern-c c-st-prep "adm_store_handle_prepare_mutation" ((h c-ptr)) -> i32)
+  (extern-c c-st-ff "adm_store_handle_flush_file" ((h c-ptr) (fn c-str)) -> i32)
+  (extern-c c-st-df "adm_store_handle_delete_file" ((h c-ptr) (fn c-str)) -> i32)
+  (extern-c c-st-fds "adm_store_handle_open_fd_count" ((h c-ptr)) -> u32)
+  (extern-c c-q-mark-d "adm_store_mark_data_quarantine" ((st c-ptr) (enm c-str) (eid c-str)) -> void)
+  (extern-c c-q-has-d "adm_store_is_data_quarantined" ((st c-ptr) (enm c-str) (eid c-str)) -> bool)
+  (extern-c c-q-mark-i "adm_store_mark_intent_quarantine" ((st c-ptr) (enm c-str) (eid c-str)) -> void)
+  (extern-c c-q-has-i "adm_store_is_intent_quarantined" ((st c-ptr) (enm c-str) (eid c-str)) -> bool)
+
+  ;; Test 5: none-mode zero-flush/zero-probe, symlink rejection, and 64-entry quarantine overflow latches.
+  (def test-none-symlinks-overflow ((chk int) (base str)) -> i64 (!io !ffi)
+    (with-bufs chk ((let root (cat base "/misc_root")) (let symp (cat root "/symdb")) (fixture 0 0 st slot0 gb lb cf eid oo h) (fr 16))
+      (ffi-write-u8 fr 0 7) (ffi-write-u8 oo 0 1)
+      ("store init misc" 0 (c-st-init st root base)) ("create none db" 0 (create st "nonedb" 0 0 cf 0))
+      ("open none db" 0 (c-st-open st "nonedb" oo h)) ("prepare_mutation none db" 0 (c-st-prep h))
+      ("append none log" 0 (c-st-alog h 1 1 fr 16)) ("flush none log" 0 (c-st-flog h 1 0))
+      (c-st-close h)
+      ("destroy none db" 0 (c-st-destroy st "nonedb"))
+      ("none mode zero flushes and zero probes" t
+       (and (= (file-flushes st) 0) (= (dir-flushes st) 0) (= (abi-get "AdmFaultHooks" "class_probe_count" (tf/faults st)) 0)))
+      ("create symlink" 0 (c-symlink "/tmp" symp)) ("create over symlink -> EXISTS" -4 (create st "symdb" 0 0 cf 0))
+      ("open symlink -> CORRUPT" -6 (c-st-open st "symdb" oo h)) ("destroy symlink -> CORRUPT" -6 (c-st-destroy st "symdb"))
+      ("symlink not deleted" 3 (tf/lstat-kind symp 0))
+      (tf/unlink-p symp)
+      (all-below 0 64 (lambda ((i i64)) -> bool (c-q-mark-d st "qdb" (hex16 i)) (c-q-mark-i st "qdb" (hex16 i)) t))
+      ("64 entries not yet overflowed" t (not (c-q-has-d st "other" "ffffffffffffffff")))
+      ("64 intent entries not yet overflowed" t (not (c-q-has-i st "other" "ffffffffffffffff")))
+      (c-q-mark-d st "qdb" "0000000000000099") (c-q-mark-i st "qdb" "0000000000000099")
+      ("65th data entry latches fail-closed" t (c-q-has-d st "other" "ffffffffffffffff"))
+      ("65th intent entry latches fail-closed" t (c-q-has-i st "other" "ffffffffffffffff"))))
+
+  ;; File flushes of the store so far.
+  (def- file-flushes ((st int)) -> int !ffi (abi-get "AdmFaultHooks" "flush_file_count" (tf/faults st)))
+
+  ;; Rotate to log i + 1, checking that at most 23 files are open and that the flushed LSN is exact.
+  (def- rotate-ok ((h int) (lf int) (flp int) (i i64)) -> bool !ffi
+    (let* ((seq (fx+ i 1)) (lsn (fx* seq 10)))
+      (and (fx= (c-st-alog h seq lsn lf 32) 0) (fx<= (c-st-fds h) 23)
+           (fx= (c-st-flog h seq flp) 0) (= (ffi-read-u64 flp 0) lsn) (fx<= (c-st-fds h) 23))))
+
+  ;; Name of segment i of the first (g 1) or second (g 2) generation.
+  (def- seg-name ((g i64) (i i64)) -> str (cat "seg-" (str g) "-" (str i) ".adms"))
+
+  ;; Test 6: 448 segments + 16-entry LRU <= 23 FDs, early-flush skipping, delete guards, overflow args, eviction poison.
+  (def test-448-segments-lru ((chk int) (base str)) -> i64 (!io !ffi)
+    (with-bufs chk ((fixture 2 2 st slot0 gb lb cf eid oo h) (sd 32) (lf 32) (tb 8) (tr 8) (flp 8) (ps20 "seg-2-0.adms"))
+      (tf/mem-set sd 204 32) (tf/mem-set lf 221 32) (ffi-write-u8 oo 0 1)
+      ("store init lru" 0 (c-st-init st (cat base "/lru_root") base))
+      (tf/set-class! st 2)
+      ("create lrudb" 0 (create st "lrudb" 2 2 cf 0)) ("open lrudb" 0 (c-st-open st "lrudb" oo h))
+      ("prepare lrudb" 0 (c-st-prep h))
+      ("448 segments written with <= 23 FDs" t
+       (all-below 0 448 (lambda ((i i64)) -> bool (and (fx= (c-st-wf h (seg-name 1 i) 0 sd 32 t) 0) (fx<= (c-st-fds h) 23)))))
+      (let fb (file-flushes st))
+      (all-below 0 448 (lambda ((i i64)) -> bool (tf/chk-ok chk (fx= (c-st-ff h (seg-name 1 i)) 0) "flush seg")))
+      ("early-flushed evicted segments skipped redundant fdatasync" t (<= (- (file-flushes st) fb) 16))
+      ("16 log rotations + 448 segments stay strictly <= 23 FDs" t (all-below 0 16 (lambda ((i i64)) -> bool (rotate-ok h lf flp i))))
+      ("delete manifest.0 rejected" -1 (c-st-df h "manifest.0")) ("delete manifest.1 rejected" -1 (c-st-df h "manifest.1"))
+      ("delete genesis rejected" -1 (c-st-df h "genesis.adms")) ("delete active log-16 rejected" -1 (c-st-df h "log-16.adml"))
+      ("delete obsolete seg-1-0 ok" 0 (c-st-df h "seg-1-0.adms"))
+      ("read_file rejects offset overflow" -1 (c-st-rf h "seg-1-1.adms" 18446744073709551613 tb 8 tr))
+      ("write_file rejects offset overflow" -1 (c-st-wf h "seg-1-1.adms" 18446744073709551613 tb 8 nil))
+      ("append_log rejects log_seq > u60" -1 (c-st-alog h 1152921504606846976 1 lf 32))
+      ("append_log rejects lsn > u60" -1 (c-st-alog h 16 1152921504606846976 lf 32))
+      (all-below 0 16 (lambda ((i i64)) -> bool (tf/chk-ok chk (fx= (c-st-wf h (seg-name 2 i) 0 sd 32 t) 0) "fill cache dirty")))
+      (arm! st 2 ps20 0 t)
+      ("dirty eviction early-flush fail returns persist_failed" -7 (c-st-wf h "seg-2-16.adms" 0 sd 32 t))
+      ("dirty eviction early-flush fail poisons handle" t (on-p h 417))
+      ("delete_file rejected on poisoned handle" -13 (c-st-df h "seg-1-1.adms"))
+      ("dirty eviction early-flush fail quarantines edition" t
+       (c-q-has-d st (tf/read-cstr (ffi-ptr-add h 129) 240) (tf/read-cstr (ffi-ptr-add h 370) 17)))
+      (c-st-close h)))
+
+)

@@ -1,0 +1,68 @@
+;;; Metric, lane width and shard round-trip checks for vector persistence.
+
+(module vector_persist_mods.vector_persist_roundtrip
+  (import result :as res)
+  (import macros :only (let-result))
+  (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vs)
+  (import vector_persist_mods.vector_persist_shared :only (check-ok cases-pass-p random-vector dataset hits-parity-p))
+  (export g1-roundtrip-parity)
+
+  ;; Encode either lane width and compare the reopened index and exact/approximate hits with the source.
+  (def- roundtrip-p ((idx vs/AdmvIndex) (q (vec f64)) (dim i64) (n i64) (wide bool)) -> bool
+    (let* ((encode (if wide vs/admv-encode-f64 vs/admv-encode)) (raw (encode idx)))
+      (check-ok ((loaded (vs/admv-decode raw)))
+        (and (fx= (vs/admv-index-tid loaded) 7) (fx= (vs/admv-index-col-id loaded) 2)
+             (fx= (vs/admv-index-dim loaded) dim) (fx= (vs/admv-index-live-count loaded) n)
+             (equal raw (encode loaded))
+             (hits-parity-p (vs/admv-search idx q 10 64 nil nil) (vs/admv-search loaded q 10 64 nil nil))
+             (hits-parity-p (vs/admv-search idx q 10 64 t nil) (vs/admv-search loaded q 10 64 t nil))))))
+
+  ;; All metrics at each dimension share the same deterministic corpus. Only dim-32 cosine uses f64 lanes.
+  (def- check-metrics ((dim i64) (n i64) (cosine-f64 bool)) -> bool
+    (bind (pks vecs toks seed) (dataset n dim -50 3 1337)
+      (let* ((q (car (random-vector dim seed)))
+             (rows (list (cons (vc/MetricL2) nil) (cons (vc/MetricCosine) cosine-f64) (cons (vc/MetricIP) nil))))
+        (cases-pass-p rows
+          (lambda ((row (pair vc/VecMetric bool)))
+            (check-ok ((idx (vs/admv-index-build 7 2 (car row) dim 16 64 pks vecs toks)))
+              (roundtrip-p idx q dim n (cdr row))))))))
+
+  ;; Round-trip n L2 rows of one dimension in the chosen lane width.
+  (def- dim-roundtrip-p ((dim i64) (n i64) (wide bool)) -> bool
+    (bind (pks vecs toks seed) (dataset n dim -50 3 1337)
+      (check-ok ((idx (vs/admv-index-build 7 2 (vc/MetricL2) dim 16 64 pks vecs toks)))
+        (roundtrip-p idx (car (random-vector dim seed)) dim n wide))))
+
+  ;; Populate the sidecar and its independent shard-encoder token map from the same fixture.
+  (def- fill-sidecar ((i i64) (vs vc/VecSidecar) (vecs (vec (vec f64))) (toks (map i64 vc/VecToken)))
+      -> (res/Result (pair vc/VecSidecar (map i64 vc/VecToken)) vc/VecErr)
+    (if (fx>= i (vec-len vecs)) (res/Ok (cons vs toks))
+      (let* ((pk (fx+ i 100)) (tok (vc/make-vectoken pk 9)))
+        (let-result (res/Ok res/Err) ((next (vc/vec-put vs pk (vec-ref vecs i) tok)))
+          (fill-sidecar (fx+ i 1) next vecs (put toks pk tok))))))
+
+  ;; Group 1: Metric, lane width, empty snapshot and zero-rebuild shard round-trips.
+  (def g1-roundtrip-parity () -> bool
+    (and (check-metrics 4 64 nil) (check-metrics 32 80 t) (check-metrics 128 60 nil)
+         ;; Partial lane groups in the f64 and f32 row writers, then a full, a partial and a single-row f32 batch.
+         (dim-roundtrip-p 7 12 t) (dim-roundtrip-p 7 12 nil) (dim-roundtrip-p 3 12 nil) (dim-roundtrip-p 33 200 nil)
+         (check-ok ((emp (vs/admv-index-new 3 1 (vc/MetricL2) 16 16 64)))
+           (let ((raw (vs/admv-encode emp)))
+             (check-ok ((emp2 (vs/admv-decode raw)))
+               (and (fx= (vs/admv-index-n-nodes emp2) 0) (fx= (vs/admv-index-live-count emp2) 0)
+                    (equal raw (vs/admv-encode emp2))))))
+         (bind (_pks vecs _toks seed1) (dataset 50 16 100 1 777)
+           (check-ok ((s0 (vc/vec-sidecar-new (vc/MetricCosine) 16 4194304))
+                      (filled (fill-sidecar 0 s0 vecs (map))))
+             (let* ((s2 (vc/vec-delete (vc/vec-promote-delta (car filled)) 105))
+                    (sh (car (vc/vec-sidecar-shards s2))) (q (car (random-vector 16 seed1))))
+               (check-ok ((raw (vs/admv-encode-shard 1 1 (vc/MetricCosine) 16 sh (cdr filled)))
+                          (pr (vs/admv-decode-to-shard raw 1))
+                          (s-rec (vc/vec-sidecar-from-shards (vc/MetricCosine) 16 4194304 (list (car pr)) (cdr pr)))
+                          (deleted (vc/vec-sidecar-get s-rec 105)))
+                 (and (fx= (vc/vec-sidecar-live-count s-rec) 49) (null deleted)
+                      (hits-parity-p (vc/vec-search s2 q 10 64 nil nil)
+                                     (vc/vec-search s-rec q 10 64 nil nil)))))))))
+
+)

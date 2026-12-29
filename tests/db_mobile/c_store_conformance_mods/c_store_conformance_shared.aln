@@ -1,0 +1,85 @@
+;;; Shared mock setup and edition helpers for c_store conformance checks.
+
+(module c_store_conformance_mods.c_store_conformance_shared
+  (import macros :as m)
+  (import adm_test_ffi :as tf)
+  (import c_store_conformance_mock :as mock)
+  (import c_store_conformance_part2 :only (store-externs write-i32s))
+  (export init-mock-responses ed-state hex16)
+
+  (store-externs)
+
+  ;; Frame an ADMR status=0 response around the ADMP body in sb and install it at mock response table index idx.
+  (def- register-mock-admr ((idx i64) (sb !strbuf)) -> i64 !ffi
+    (let* ((body (strbuf-to-str sb)) (n (len body)) (p (tf/xalloc (fx+ 20 n))))
+      (ffi-write-bytes p 4 "ADMR") (write-i32s p 4 (list 1 (fx+ 20 n) 0))
+      (ffi-write-bytes (ffi-ptr-add p 16) n body) (ffi-write-i32 p (fx+ 16 n) (tf/adm-crc32c p (fx+ 16 n)))
+      (mock/set-resp! idx p (fx+ 20 n))))
+
+  ;; Build a 64 KiB ADMN manifest slot string for mock engine responses. It lists one log, as every engine's does.
+  (def- make-slot-str ((gen i64) (seg-name str) (seg-crc i64)) -> str !ffi
+    (let ((s (tf/xalloc 65536)) (sl (len seg-name)))
+      (tf/make-valid-slot s gen 2 2 6291456)
+      (if (fx> sl 0)
+        (progn
+          (ffi-write-u16 s 90 1) (ffi-write-u8 s 96 2) (ffi-write-u16 s 100 sl)
+          (ffi-write-bytes (ffi-ptr-add s 102) sl seg-name)
+          (ffi-write-u64 s 136 128) (ffi-write-i32 s 144 seg-crc))
+        nil)
+      (ffi-write-u16 s 92 1)
+      (ffi-write-i32 s 65532 (tf/adm-crc32c s 65532))
+      (let ((out (ffi-read-str s 65536))) (tf/xfree s) out)))
+
+  ;; Build and register mock OP-70 checkpoint responses for manifest generations mg..mg+rem-1 at slots idx..idx+rem-1.
+  (def- init-mock-op70-loop ((idx i64) (mg i64) (rem i64)) -> i64 !ffi
+    (if (fx<= rem 0)
+      0
+      (let ((sb (tf/xalloc 128)) (sn (cat "seg-" (str mg) "-0.adms")))
+        (ffi-write-bytes sb 4 "ADMS") (ffi-write-i32 sb 4 1) (ffi-write-u8 sb 8 2) (ffi-write-u64 sb 64 44)
+        (ffi-write-bytes (ffi-ptr-add sb 80) 4 "ADRS") (write-i32s sb 84 (list 2 0 44 44 20))
+        (ffi-write-bytes (ffi-ptr-add sb 104) 4 "ADSC") (ffi-write-i32 sb 108 1)
+        (let ((sc (tf/adm-crc32c sb 124)))
+          (ffi-write-i32 sb 124 sc)
+          (register-mock-admr idx
+            (m/-> (strbuf-new 66048) (tf/mv-list! 7) (tf/mv-str! sn) (tf/mv-bytes! (ffi-read-str sb 128)) (tf/mv-int! (fxand mg 1))
+                (tf/mv-int! mg) (tf/mv-bytes! (make-slot-str mg sn sc)) (tf/mv-str! "") (tf/mv-bytes! ""))))
+        (tf/xfree sb)
+        (init-mock-op70-loop (fx+ idx 1) (fx+ mg 1) (fx- rem 1)))))
+
+  ;; Register the 48-byte answer of byte ch.
+  (def- register-echo ((idx i64) (ch i64)) -> i64 !ffi
+    (register-mock-admr idx (tf/mv-bytes! (strbuf-new 64) (tf/repeat-byte ch 48))))
+
+  ;; Pre-build all Pure-Alien mock engine ADMR responses (ops 1..6, 67, 68, default, 8 op-70 gens and the tagged requests).
+  (def init-mock-responses () -> i64 !ffi
+    (let ((fp32 (tf/repeat-byte 17 32)))
+      (register-mock-admr 0
+        (m/-> (strbuf-new 66000) (tf/mv-list! 5) (tf/mv-bytes! (tf/repeat-byte 165 64)) (tf/mv-bytes! (tf/repeat-byte 90 36))
+            (tf/mv-bytes! (make-slot-str 1 "" 0)) (tf/mv-int! 1) (tf/mv-bytes! fp32)))
+      (register-mock-admr 1
+        (m/-> (strbuf-new 256) (tf/mv-list! 6) (tf/mv-list! 8) (tf/mv-int! 0) (tf/mv-int! 1) (tf/mv-int! 2) (tf/mv-int! 2)
+            (tf/mv-int! 6291456) (tf/mv-int! 1) (tf/mv-int! 0) (tf/mv-int! 0) (tf/mv-bytes! fp32) (tf/mv-int! 1) (tf/mv-list! 0)
+            (tf/mv-list! 0) (tf/mv-list! 0)))
+      (register-mock-admr 2 (m/-> (strbuf-new 32) (tf/mv-list! 4) (tf/mv-bool! t) (tf/mv-bool! nil) (tf/mv-bool! nil) (tf/mv-list! 0)))
+      (register-mock-admr 3
+        (m/-> (strbuf-new 64) (tf/mv-list! 6) (tf/mv-int! 1) (tf/mv-int! 0) (tf/mv-list! 0) (tf/mv-list! 1) (tf/mv-str! "genesis.adms")
+            (tf/mv-list! 0) (tf/mv-bool! nil)))
+      (register-mock-admr 4 (tf/mv-bool! (strbuf-new 8) t))
+      (register-mock-admr 5
+        (m/-> (strbuf-new 66000) (tf/mv-list! 8) (tf/mv-bool! t) (tf/mv-bool! nil) (tf/mv-int! 1) (tf/mv-bytes! (make-slot-str 2 "" 0))
+            (tf/mv-str! "log-2.adml") (tf/mv-bytes! (tf/repeat-byte 91 36)) (tf/mv-list! 0) (tf/mv-bool! nil)))
+      (register-mock-admr 6 (m/-> (strbuf-new 16) (tf/mv-list! 1) (tf/mv-list! 0)))
+      (register-echo 7 119)
+      (register-echo 16 49) (register-echo 17 50) (register-echo 18 51) (register-echo 19 52) (register-echo 20 90)
+      (init-mock-op70-loop 8 3 8)))
+
+  ;; State (AdmEdClass) that classifying edition ed of name nm finds, or -1 when the call fails.
+  (def ed-state ((st int) (nfd i64) (nm str) (ed str) (cls int)) -> i64 !ffi
+    (if (fx= (c-st-classify st nfd nm ed cls) 0) (ffi-read-i32 cls 0) -1))
+
+  ;; Format integer i (0..255) as 16-char lowercase hex string.
+  (def hex16 ((v i64)) -> str
+    (let* ((d "0123456789abcdef") (hi (fxand (fxshr v 4) 15)) (lo (fxand v 15)))
+      (cat "00000000000000" (sub d hi (fx+ hi 1)) (sub d lo (fx+ lo 1)))))
+
+)

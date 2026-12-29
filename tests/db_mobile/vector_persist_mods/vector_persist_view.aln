@@ -1,0 +1,119 @@
+;;; View-backed decode and tombstone checks for vector persistence.
+
+(module vector_persist_mods.vector_persist_view
+  (import result :as res)
+  (import macros :only (->))
+  (import db.vector :as dv)
+  (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vs)
+  (import vector_persist_mods.vector_persist_shared :only (check-ok with-crc push-z! push-u32-list! patch-re-crc patch-u32-re-crc reopen hits-parity-p fill-pks hits-bit-eq-p))
+  (export g7-view-backed-decode-roundtrip g8-view-tombs-and-exact-ties)
+
+  ;; Require exact order and score bits for an expected hit list.
+  (def- expected-hits-p ((r (res/Result (list vc/VecHit) vc/VecErr)) (want (list vc/VecHit))) -> bool
+    (check-ok ((hits r)) (hits-bit-eq-p hits want)))
+
+  ;; Encode two disconnected nodes with PKs 10 and 20 to check search across components.
+  (def- disconnected-snapshot () -> str
+    (with-crc
+      (-> (strbuf-new 256)
+          (strbuf-push-str! (vs/ADMH-MAGIC))
+          (push-u32-list! (list 1 1 1 2 0 4 16 0 0 2 2 80 96 120 192 0 42 0 0))
+          ;; Orthogonal unit vectors, then empty graph data, PK/token rows, sorted ordinals and tomb bits.
+          (push-u32-list! (list 1065353216 0 0 1065353216)) (push-z! 24)
+          (strbuf-push-u64! 10) (strbuf-push-u64! 1) (strbuf-push-u64! 11)
+          (strbuf-push-u64! 20) (strbuf-push-u64! 2) (strbuf-push-u64! 22)
+          (strbuf-push-u64! 10) (strbuf-push-u32! 0) (strbuf-push-u64! 20) (strbuf-push-u32! 1)
+          (strbuf-push-byte! 0) (strbuf-to-str))))
+
+  ;; A patched empty snapshot preserves its PRNG state after an f64 re-encode.
+  (def- view-keeps-empty-prng-p () -> bool
+    (check-ok ((e0 (vs/admv-index-build 1 1 (vc/MetricL2) 2 4 16 (vec-make 0 0)
+                                      (vec-make 0 (vec-make 2 0.0)) (vec-make 0 (vc/make-vectoken 0 0))))
+               (ev (vs/admv-decode (patch-u32-re-crc (vs/admv-encode e0) 68 12345))))
+      (fx= (bytes-u32-at (vs/admv-encode-f64 ev) 68) 12345)))
+
+  ;; Compare the same view query on two indexes, requiring success and bitwise hit parity.
+  (def- view-parity-p ((a vs/AdmvIndex) (b vs/AdmvIndex) (q (vec f64)) (k i64) (exact bool)
+                      (allow (? (map i64 bool)))) -> bool
+    (hits-parity-p (vs/admv-search a q k 16 exact allow) (vs/admv-search b q k 16 exact allow)))
+
+  ;; Group 7: View-backed deletion, filtered/exact/compacted parity, and empty PRNG state.
+  (def g7-view-backed-decode-roundtrip () -> bool
+    (let ((rows (vec (vec 1.0 0.0 0.0 0.0) (vec 0.0 1.0 0.0 0.0) (vec 0.0 0.0 1.0 0.0) (vec 0.0 0.0 0.0 1.0)))
+          (toks (vec (vc/make-vectoken 1 11) (vc/make-vectoken 2 22) (vc/make-vectoken 3 33) (vc/make-vectoken 4 44)))
+          (q (vec 0.6 0.5 0.5 0.36055512754639896)) (allow (map 20 t 30 t)))
+      (check-ok ((base (vs/admv-index-build 1 1 (vc/MetricCosine) 4 4 16 (vec 10 20 30 40) rows toks)))
+        (let ((raw (vs/admv-encode base)))
+          (check-ok ((view (vs/admv-decode raw)))
+            (let* ((b1 (vs/admv-delete base 20)) (v1 (vs/admv-delete view 20))
+                   (compacted (vs/admv-compact v1)) (tok30 (vs/admv-index-token v1 30)))
+              (and (equal raw (vs/admv-encode view)) (null (vs/admv-index-get v1 20))
+                   (not (null tok30)) (fx= (vc/vectoken-b tok30) 33)
+                   (fx= (dv/hnsw-slot-count (vs/admv-index-hnsw v1)) 4)
+                   (fx= (vs/admv-index-live-count compacted) 3)
+                   (view-parity-p b1 v1 q 3 t allow) (view-parity-p b1 v1 q 3 nil allow)
+                   (view-parity-p b1 v1 q 1 t (map 40 t)) (view-parity-p b1 compacted q 3 t nil)
+                   (check-ok ((ex0 (vs/admv-decode-eager raw)))
+                     (and (fx= (vs/admv-index-live-count ex0) 4) (view-parity-p ex0 view q 3 t allow)))
+                   (check-ok ((dv0 (vs/admv-decode (disconnected-snapshot)))
+                              (hs (vs/admv-search dv0 (vec 1.0 0.0) 2 2 nil nil)))
+                     (fx= (len hs) 2))
+                   (view-keeps-empty-prng-p)
+                   (check-ok ((v2 (reopen v1)) (v3 (vs/admv-decode (vs/admv-encode-f64 v1))))
+                     (and (fx= (vs/admv-index-live-count v2) 3) (null (vs/admv-index-get v2 20))
+                          (fx= (vs/admv-index-live-count v3) 3) (not (null (vs/admv-index-get v3 40))))))))))))
+
+  ;; Assert result order and the exact +0 score bits for an all-ties L2 query.
+  (def- exact-tie-hits-p ((r (res/Result (list vc/VecHit) vc/VecErr))) -> bool
+    (expected-hits-p r (list (vc/make-vechit -1152921504606846976 0.0)
+                             (vc/make-vechit 2 0.0) (vc/make-vechit 4 0.0))))
+
+  ;; Builds 100 rows where sparse allowlist {5, 10, 20, 30, 40, 50} has best rows late and a border tie at k=3.
+  (def- fill-sparse-vecs ((i i64) (lanes (map i64 f64)) (out (!vec (vec f64)))) -> (vec (vec f64))
+    (if (fx>= i (vec-len out)) out
+      (fill-sparse-vecs (fx+ i 1) lanes (vec-set out i (vec (map-get-or lanes i 10.0) 0.0 0.0)))))
+
+  ;; Sparse exact search with > k live rows: better distance arrives late and a distance tie sits on the k-th border.
+  (def- sparse-full-heap-replace-p () -> bool
+    (let* ((q (vec 0.0 0.0 0.0))
+           (lanes (map 5 4.0 10 3.0 20 2.0 30 2.0 40 1.0 50 0.5))
+           (pks (fill-pks 0 0 1 (vec-make 100 0))) (rows (fill-sparse-vecs 0 lanes (vec-make 100 q)))
+           (toks (vec-make 100 (vc/make-vectoken 0 0))) (allow (map 5 t 10 t 20 t 30 t 40 t 50 t)))
+      (check-ok ((base (vs/admv-index-build 7 9 (vc/MetricL2) 3 4 16 pks rows toks))
+                 (view (reopen base)))
+        (and (expected-hits-p (vs/admv-search view q 3 16 t allow)
+               (list (vc/make-vechit 50 0.25) (vc/make-vechit 40 1.0) (vc/make-vechit 20 4.0)))
+             (expected-hits-p (vs/admv-search view (vec 10.0 0.0 0.0) 3 16 t allow)
+               (list (vc/make-vechit 5 36.0) (vc/make-vechit 10 49.0) (vc/make-vechit 20 64.0)))))))
+
+  ;; Check full and sparse tie order, and patch only the on-wire fields a tombstone may change.
+  (def g8-view-tombs-and-exact-ties () -> bool
+    (let* ((q (vec 1.0 0.0 0.0))
+           ;; Reverse PK order encounters worse ties first. Probe both signed i61 bounds.
+           (pks (-> (fill-pks 0 67 -1 (vec-make 67 0))
+                     (vec-set 2 1152921504606846975) (vec-set 66 -1152921504606846976)))
+           (toks (vec-make 67 (vc/make-vectoken -1152921504606846976 1152921504606846975)))
+           (allow (map 67 t 4 t 2 t -1152921504606846976 t)))
+      (check-ok ((base (vs/admv-index-build 7 9 (vc/MetricL2) 3 4 16 pks (vec-make 67 q) toks)))
+        (let* ((raw (vs/admv-encode (vs/admv-delete base 67)))
+               (poff (bytes-u32-at raw 56)) (toff (bytes-u32-at raw 60))
+               (want (-> raw (patch-u32-re-crc 44 64) (patch-re-crc toff (bytes-byte 3))
+                            (patch-re-crc (fx+ toff 8) (bytes-byte 1)))))
+          (check-ok ((view (vs/admv-decode raw))
+                     (updated (vs/admv-insert (-> view (vs/admv-delete 66) (vs/admv-delete 3) (vs/admv-delete 66))
+                                              123 q (vc/make-vectoken 0 0))))
+            (let ((dead (vs/admv-delete updated 123)))
+              (and (= (bytes-i64-at raw (fx+ poff 8)) -1152921504606846976)
+                   (= (bytes-i64-at raw (fx+ poff 16)) 1152921504606846975)
+                   (equal want (vs/admv-encode-base-only updated)) (equal want (vs/admv-encode dead))
+                   (exact-tie-hits-p (vs/admv-search dead q 3 16 t nil))
+                   (exact-tie-hits-p (vs/admv-search dead q 3 16 t allow))
+                   ;; PK 3 is a hit until its overlay delete, even if a sparse allowlist names it.
+                   (expected-hits-p (vs/admv-search view q 3 16 t (map 3 t 4 t))
+                     (list (vc/make-vechit 3 0.0) (vc/make-vechit 4 0.0)))
+                   (expected-hits-p (vs/admv-search dead q 3 16 t (map 3 t 4 t))
+                     (list (vc/make-vechit 4 0.0)))
+                   (sparse-full-heap-replace-p))))))))
+
+)

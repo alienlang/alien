@@ -1,0 +1,62 @@
+;;; Adversarial corruption and recall checks for vector persistence.
+
+(module vector_persist_mods.vector_persist_corrupt
+  (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vs)
+  (import vector_persist_mods.vector_persist_shared :only (check-ok cases-pass-p dataset with-crc patch-re-crc patch-u32-re-crc both-decode-p bad-snapshot-p random-vector hits-bit-eq-p hits-has-pk-p reopen))
+  (export g3-adversarial-corruption g4-recall-and-reopen-parity)
+
+  ;; Group 3: Adversarial corruption suite: every malformed snapshot MUST fail closed with VecBadSegment (code 6).
+  (def g3-adversarial-corruption () -> bool
+    (bind (pks vecs toks _s) (dataset 24 8 10 2 999)
+      (check-ok ((idx (vs/admv-index-build 1 1 (vc/MetricCosine) 8 16 64 pks vecs toks)))
+        (let* ((raw (vs/admv-encode idx)) (n (len raw))
+               (poff (bytes-u32-at raw 56)) (toff (bytes-u32-at raw 60))
+               ;; Layer 0 follows 24 level bytes, then 25 u32 offsets.
+               (l0-off (fx+ (bytes-u32-at raw 52) 24))
+               (l0-nbr (fx+ l0-off 100))
+               (bad-crc (cat (sub raw 0 (fx- n 1)) (bytes-byte (fxxor (char-code-at raw (fx- n 1)) 255)))))
+          (and (both-decode-p raw 0)
+               (cases-pass-p
+                 (list "" (sub raw 0 40) (sub raw 0 (fx- n 8)) bad-crc
+                       (with-crc (cat (sub raw 0 (fx- n 4)) "JUNK"))) bad-snapshot-p)
+               (cases-pass-p
+                 (list (cons 0 1111573537) ; magic
+                       (cons 4 2) ; version
+                       (cons 16 0) (cons 16 4097) ; zero and oversized dimension
+                       (cons 20 3) (cons 24 1) (cons 28 0) ; metric, M, ef
+                       (cons 64 2) (cons 76 1) ; flags, reserved
+                       (cons 36 24) (cons 32 65) (cons 44 23) ; entry, max level, live count
+                       (cons l0-nbr 24) (cons l0-nbr 4294967295) (cons l0-off 1)
+                       ;; Noncanonical lane values: -0.0, NaN, and 2.0 in a cosine vector.
+                       (cons 80 2147483648) (cons 80 2143289344) (cons 80 1073741824)
+                       (cons (fx+ poff (fx+ (fx* 24 24) 8)) 1)) ; corrupt sorted PK ordinal
+                 (lambda ((row (pair i64 i64))) (bad-snapshot-p (patch-u32-re-crc raw (car row) (cdr row)))))
+               (bad-snapshot-p (patch-re-crc raw toff (bytes-byte 1))))))))
+
+  ;; Count how many PKs in `ann` appear in exact top-k `truth` (tail-rec).
+  (def- count-overlap ((ann (list vc/VecHit)) (truth (list vc/VecHit)) (acc i64)) -> i64
+    (if (null ann) acc
+      (count-overlap (cdr ann) truth (if (hits-has-pk-p truth (vc/vechit-pk (car ann))) (fx+ acc 1) acc))))
+
+  ;; Return the exact-oracle overlap over 25 deterministic queries, or nil on a search error or ANN drift.
+  (def- recall-overlap ((live vs/AdmvIndex) (reop vs/AdmvIndex) (i i64) (seed i64) (total i64)) -> (? i64)
+    (if (fx>= i 25) total
+      (let* ((pr (random-vector 64 seed)) (q (car pr)))
+        (check-ok ((h-live (vs/admv-search live q 10 64 nil nil))
+                   (h-reop (vs/admv-search reop q 10 64 nil nil))
+                   (h-exact (vs/admv-search reop q 10 64 t nil)))
+          (if (hits-bit-eq-p h-live h-reop)
+            (recall-overlap live reop (fx+ i 1) (cdr pr) (fx+ total (count-overlap h-reop h-exact 0)))
+            nil)))))
+
+  ;; Group 4: Recall against exact top-10, with identical ANN hit bits before and after reopening.
+  (def g4-recall-and-reopen-parity () -> bool
+    (bind (pks vecs toks seed1) (dataset 1000 64 1 1 424242)
+      (check-ok ((live (vs/admv-index-build 10 1 (vc/MetricCosine) 64 16 100 pks vecs toks))
+                 (reop (reopen live)))
+        (let ((overlap (recall-overlap live reop 0 seed1 0)))
+          ;; 25 queries * 10 possible hits. The minimum 238 means Recall@10 >= 0.952.
+          (and (not (null overlap)) (fx>= overlap 238))))))
+
+)
