@@ -91,6 +91,14 @@
        (run "Phase 0 reload handshake compile"
          (layout-build/args "." (append base (list "ext/touch/core/am_reload_auth_s.als" "--out-obj" auth)))))))
 
+;; What the C helpers below lack on this host, or "". Their symbols are renamed as ELF spells them. A Mach-O name has an
+;; underscore in front, which that would turn into a name that no caller has.
+(def- c-helpers-lack ((cc str)) -> str (!fs-ro !exec)
+  (cond ((equal cc "") "clang not found")
+        ((not (s/contains (dbm-host-alien-target) "linux")) "the C helpers are renamed in ELF objects only")
+        ((null (find-objcopy cc)) "llvm-objcopy or objcopy not found")
+        (t "")))
+
 ;; Build the real C helpers from the shipped headers alone, with no C file
 ;; in the tree: the compiler emits the inline helpers as exported functions
 ;; from an empty input, and objcopy prefixes every symbol so one link carries
@@ -139,7 +147,7 @@
 (def- phase0 ((dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((alien-bin (cat dir "/phase0-alien"))
          (c-bin (cat dir "/phase0-c"))
-         (clang-opt (find-clang)) (cc (or clang-opt "")) (c? (and (not (equal cc "")) (not (null (find-objcopy cc)))))
+         (clang-opt (find-clang)) (cc (or clang-opt "")) (lack (c-helpers-lack cc)) (c? (equal lack ""))
          (f1 (run "Phase 0 Alien contract compile"
                (list "build/alien" "--lib-dir" "lib" "--strict-types"
                      "--caps" "io" "--file"
@@ -158,7 +166,7 @@
                   (run "Phase 0 header ABI assertions"
                     (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/c11/touch_abi_check.aln" "--facts" clang-opt))))
          (f3 (cond
-               ((not c?) (progn (print (cat "[SKIP] Phase 0 C11 contracts: " (if (null clang-opt) "clang" "llvm-objcopy or objcopy") " not found")) facts))
+               ((not c?) (progn (print (cat "[SKIP] Phase 0 C11 contracts: " lack)) facts))
                ((not (= (+ f3a fc facts) 0)) 1)
                (t (let ((h (build-c-helpers cc dir nil)))
                     (cond ((null h) 1)
@@ -1369,8 +1377,8 @@
 ;; Link -Os archives into apps that own strong functions named like the shared helpers. The helper
 ;; contracts and the compact-slab suite (`slab-o`, `args`) must still get the engine's own copies.
 (def- app-symbol-gate ((dir str) (cc str) (srcs (list str)) (slab-o str) (args (list str))) -> i64 (!io !exec !fs !fs-ro)
-  (if (or (null (sh/sys-which "ar")) (null (sh/sys-which "nm")) (null (find-objcopy cc)))
-    (progn (print "[SKIP] Size-build archive with app-owned helper names: ar, nm or objcopy not found") 0)
+  (if (or (null (sh/sys-which "ar")) (null (sh/sys-which "nm")) (not (equal (c-helpers-lack cc) "")))
+    (progn (print "[SKIP] Size-build archive with app-owned helper names: needs ar, nm, objcopy and an ELF host") 0)
     (let* ((pre (cat dir "/app-names-"))
            (app (cat pre "leaf.o"))
            (p0-o (cat pre "phase0.o"))

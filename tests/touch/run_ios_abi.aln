@@ -134,5 +134,6 @@
         (+ (baseline cc dir specs host)
            (modes dir (list (vec "dev" "yes" "yes") (vec "release" "yes" "no")
                             (vec "aot" "no" "no") (vec "aot-dev" "no" "no")))
-           (mutant-loop cc (isolation) dir specs host (faults) 0)))))
+           (if (null (sh/find-timeout)) (progn (print "[SKIP] iOS ABI faults: timeout or gtimeout not found") 0)
+             (mutant-loop cc (isolation) dir specs host (faults) 0))))))
     (progn (print "[SKIP] iOS ABI probes: clang not found") 77)))
