@@ -1,0 +1,102 @@
+;;; HTTP/3 server regression admission topic.
+(module h3_server_mods.admission
+  (export test-admit-finalize test-w4-framing)
+  (import acr_h3 :as h3)
+  (import web.types :as wt)
+  (import web.h3_server :as h3s)
+  (import h3_server_mods.common :only (check mk-req ok-str rh))
+
+  ;; Status of finalizing a 200 text response carrying one extra header n: v (no server Alt-Svc).
+  (def- fin-status ((n str) (v str)) -> i64
+    (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-with-header (wt/resp-text 200 "x") n v) "")))
+
+  ;; Admission order and response finalization (status, CRLF, asset, hop-by-hop stripping, Alt-Svc).
+  (def test-admit-finalize () -> i64
+    (let* ((c (h3s/h3servercfg-with-strict-host-allowlist (h3s/h3servercfg-with-max-body-bytes (h3s/h3-default-cfg) 8)
+                (list "a.test")))
+           (ok-r (h3s/h3-finalize-resp
+                   (wt/make-webresp 200 (list (cons "Content-Type" "text/plain") (cons "Connection" "close")
+                                              (cons "Transfer-Encoding" "chunked") (cons "X-Content-Type-Options" "x"))
+                     nil (wt/RespBytes "hi") nil)
+                   "h3=\":443\"; ma=5")))
+      (check "admit GET" (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" nil "") nil) 0))
+      (check "admit TRACE 405" (fx= (h3s/h3-admit-request c (mk-req "TRACE" "a.test" nil "") nil) 405))
+      (check "admit CONNECT 501" (fx= (h3s/h3-admit-request c (mk-req "CONNECT" "a.test" nil "") nil) 501))
+      (check "admit bad field 400" (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "Upgrade" "x")) "") nil) 400))
+      (check "admit early POST 425" (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" nil "") t) 425))
+      (check "admit Early-Data POST 425"
+        (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "early-data" "1")) "") nil) 425))
+      (check "admit misdirected 421" (fx= (h3s/h3-admit-request c (mk-req "GET" "evil.test" nil "") nil) 421))
+      (check "admit body 8 ok" (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" nil "12345678") nil) 0))
+      (check "admit body 9 413" (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" nil "123456789") nil) 413))
+      (check "finalize keeps 200" (fx= (h3/h3response-status ok-r) 200))
+      (check "finalize strips connection" (equal (rh ok-r "connection") ""))
+      (check "finalize strips transfer-encoding" (equal (rh ok-r "transfer-encoding") ""))
+      (check "finalize canonical nosniff" (equal (rh ok-r "x-content-type-options") "nosniff"))
+      (check "finalize lowercases names" (equal (rh ok-r "content-type") "text/plain"))
+      (check "finalize alt-svc" (equal (rh ok-r "alt-svc") "h3=\":443\"; ma=5"))
+      (check "finalize 101 -> 500"
+        (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-text 101 "x") "")) 500))
+      (check "finalize 1000 -> 500"
+        (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-text 1000 "x") "")) 500))
+      (check "finalize CRLF header -> 500"
+        (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-with-header (wt/resp-text 200 "x") "x-a" "1\r\nx-b: 2") "")) 500))
+      (check "finalize asset -> 501" (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-asset-id 200 "a") "")) 501))
+      (check "finalize raw html bytes -> 500"
+        (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-bytes 200 "text/html" "<b>") "")) 500))
+      (check "finalize leading SP header -> 500" (fx= (fin-status "x-foo" " bar") 500))
+      (check "finalize trailing SP header -> 500" (fx= (fin-status "x-foo" "bar ") 500))
+      (check "finalize leading HTAB header -> 500" (fx= (fin-status "x-foo" "\tbar") 500))
+      (check "finalize trailing HTAB header -> 500" (fx= (fin-status "x-foo" "bar\t") 500))
+      (check "finalize inner SP header kept" (fx= (fin-status "x-foo" "b a r") 200))
+      (check "finalize handler alt-svc kept when server alt-svc off"
+        (equal (rh (h3s/h3-finalize-resp (wt/resp-with-header (wt/resp-text 200 "x") "Alt-Svc" "h3=\":1\"") "") "alt-svc")
+          "h3=\":1\""))
+      (check "finalize handler alt-svc replaced when server alt-svc on"
+        (equal (rh (h3s/h3-finalize-resp (wt/resp-with-header (wt/resp-text 200 "x") "Alt-Svc" "h3=\":1\"") "h3=\":2\"") "alt-svc")
+          "h3=\":2\""))
+      (check "finalize CRLF server alt-svc -> 500"
+        (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-text 200 "x") "h3=\":443\"; ma=60\r\nX-Evil: 1")) 500))
+      (check "finalize leading SP server alt-svc -> 500"
+        (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-text 200 "x") " h3=\":443\"")) 500))
+      29))
+
+  ;; Wave-4: the pure admission gate rejects host/authority disagreement and content-length/body disagreement
+  ;; (RFC 9114 4.1.2, 4.3.1), keeping parity with what acr_h3 already enforces on the wire.
+  (def test-w4-framing () -> i64
+    (let ((c (h3s/h3servercfg-with-strict-host-allowlist (h3s/h3-default-cfg) (list "a.test"))))
+      (check "w4 host equal ok" (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "host" "a.test")) "") nil) 0))
+      (check "w4 host case-insensitive ok"
+        (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "host" "A.Test")) "") nil) 0))
+      (check "w4 host mismatch 400"
+        (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "host" "evil.test")) "") nil) 400))
+      (check "w4 duplicate host 400"
+        (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "host" "a.test") (cons "host" "a.test")) "") nil) 400))
+      (check "w4 content-length match ok"
+        (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "3")) "abc") nil) 0))
+      (check "w4 content-length zero empty ok"
+        (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "0")) "") nil) 0))
+      (check "w4 content-length short 400"
+        (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "2")) "abc") nil) 400))
+      (check "w4 content-length long 400"
+        (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "4")) "abc") nil) 400))
+      (check "w4 content-length non-numeric 400"
+        (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "+3")) "abc") nil) 400))
+      (check "w4 content-length overflow 400"
+        (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "99999999999999999999")) "abc") nil) 400))
+      (check "w4 duplicate content-length 400"
+        (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "3") (cons "content-length" "3")) "abc") nil) 400))
+      (check "w4 alt-svc negative ma rejected" (equal (ok-str (h3s/h3-alt-svc-header 443 -1)) "ERR"))
+      (check "w4 alt-svc port 0 rejected" (equal (ok-str (h3s/h3-alt-svc-header 0 60)) "ERR"))
+      (let ((dflt (h3s/h3-default-cfg)))
+        (check "w4 empty method rejected 400" (fx= (h3s/h3-admit-request dflt (mk-req "" "a.test" nil "") nil) 400))
+        (check "w4 bad method token rejected 400" (fx= (h3s/h3-admit-request dflt (mk-req "G ET" "a.test" nil "") nil) 400))
+        (check "w4 authority userinfo rejected 400" (fx= (h3s/h3-admit-request dflt (mk-req "GET" "u@a.test" nil "") nil) 400))
+        (check "w4 authority path rejected 400" (fx= (h3s/h3-admit-request dflt (mk-req "GET" "a.test/x" nil "") nil) 400))
+        (check "w4 authority ctl rejected 400" (fx= (h3s/h3-admit-request dflt (mk-req "GET" "a.test\r\nx: 1" nil "") nil) 400))
+        (check "w4 duplicate te rejected 400"
+          (fx= (h3s/h3-admit-request dflt (mk-req "GET" "a.test" (list (cons "te" "trailers") (cons "te" "trailers")) "") nil) 400))
+        (check "w4 uppercase te rejected 400"
+          (fx= (h3s/h3-admit-request dflt (mk-req "GET" "a.test" (list (cons "te" "TRAILERS")) "") nil) 400)))
+      20))
+)
