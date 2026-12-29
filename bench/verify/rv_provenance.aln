@@ -13,6 +13,7 @@
   (import rv_mk_wiring :as mkw)
   (import rv_proof_value :as pv)
   (import rv_harness :as rvh)
+  (import devtools.par_check :as par)
   (import rv_collateral :as rvc)
   (export check-provenance-file
           run-provenance-check
@@ -2100,6 +2101,10 @@
   (def- scan-all ((snap str) (leans (list str)) (acc (list any))) -> (list any) !fs-ro
     (if (null leans) (reverse acc) (scan-all snap (cdr leans) (cons (cons (car leans) (scan-lean-file (norm-lf (read-file (sh/path-join snap (car leans)))))) acc))))
 
+  ;; Actor for `scan-all`.
+  (def- scan-worker ((parent any) (args (list any))) -> any (!fs-ro !actors !try)
+    (par/reply parent (lambda () (scan-all (nth 1 args) (nth 0 args) nil))))
+
   ;; Module file name -> module file names that it imports. Names stand for files that are gone, too.
   (def- import-graph ((scans (list any)) (m (map str (list str)))) -> (map str (list str))
     (if (null scans)
@@ -2508,16 +2513,27 @@
           (collect-affected-proofs-inner (cdr ps) rest-ev rev checked (put seen pr t) (cons pr acc))))))
 
   ;; Re-validate dependent tagged proofs once each.
-  (def- ratchet-check-dependents ((snap str) (proofs (list str)) (ctx (vec any)) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (def- ratchet-check-dependents ((snap str) (proofs (list str)) (ctx (vec any)) (fails i64)) -> i64 (!io !fs-ro !exec !actors !try)
+    (report-dependents proofs (par/each-dealt dependents-worker proofs (list snap ctx)) fails))
+
+  ;; Provenance of each proof.
+  (def- check-dependents ((snap str) (proofs (list str)) (ctx (vec any)) (acc (list any))) -> (list any) (!fs-ro !exec)
+    (if (null proofs) (reverse acc) (check-dependents snap (cdr proofs) ctx (cons (check-provenance-with-ctx snap (car proofs) ctx) acc))))
+
+  ;; Actor for `check-dependents`.
+  (def- dependents-worker ((parent any) (args (list any))) -> any (!fs-ro !exec !actors !try)
+    (par/reply parent (lambda () (check-dependents (nth 1 args) (nth 0 args) (nth 2 args) nil))))
+
+  ;; Report the result rs of each proof and count the failures.
+  (def- report-dependents ((proofs (list str)) (rs (list any)) (fails i64)) -> i64 !io
     (if (null proofs)
       fails
-      (let* ((p (car proofs))
-             (r (check-provenance-with-ctx snap p ctx)))
+      (let ((r (car rs)))
         (if (eq (car r) 'ok)
-          (progn (print (cat "  [OK] dependent " p " (" (cdr r) ")"))
-                 (ratchet-check-dependents snap (cdr proofs) ctx fails))
+          (progn (print (cat "  [OK] dependent " (car proofs) " (" (cdr r) ")"))
+                 (report-dependents (cdr proofs) (cdr rs) fails))
           (progn (print-err (cat "  [FAIL] dependent " (cdr r)))
-                 (ratchet-check-dependents snap (cdr proofs) ctx (fx+ fails 1)))))))
+                 (report-dependents (cdr proofs) (cdr rs) (fx+ fails 1)))))))
 
   ;; Check any standalone existing modified `.pins` files that have no referencing tagged proof (avoids double exec).
   (def- ratchet-check-standalone-pins ((snap str) (root-rp (? str)) (pins-paths (list str)) (rev (map str (list str))) (fails i64)) -> i64 (!io !fs-ro !exec)
@@ -4097,7 +4113,7 @@
   ;; Enumerate both Git trees and reconcile trusted base lockfile against candidate snapshot.
   ;; Post-bootstrap: allows debt retirement, byte-identical debt moves and valid coupled Tier-A/Support/collateral updates while failing closed on debt growth/swaps/tampering.
   ;; Bootstrap: requires zero .lean changes while installing wired gates and byte-exact lockfile.
-  (def- tree-check ((root str) (base str) (head (? str)) (snap str) (ctx (vec any)) (modded (list str)) (pins-chg (list str))) -> i64 (!io !fs-ro !exec)
+  (def- tree-check ((root str) (base str) (head (? str)) (snap str) (ctx (vec any)) (modded (list str)) (pins-chg (list str))) -> i64 (!io !fs-ro !exec !actors !try)
     (let* ((ls (list "git" "-C" root "ls-tree" "-r" "-z"))
            (a (sh/exec-cmd (append ls (list base)) ""))
            (b (sh/exec-cmd (if head (append ls (list head)) (list "git" "-C" root "ls-files" "-z")) ""))
@@ -4633,7 +4649,7 @@
   (def- all-fail ((msgs (list str)) (n i64)) -> i64 !io (if (null msgs) n (all-fail (cdr msgs) (fx+ n (range-fail (car msgs))))))
 
   ;; CLI entry for `--provenance-ratchet <base-ref>` (with optional `--head <head-ref>` immutable snapshot).
-  (def run-provenance-ratchet ((root str) (base-ref str) (head-ref (? str))) -> i64 (!io !fs !exec !try)
+  (def run-provenance-ratchet ((root str) (base-ref str) (head-ref (? str))) -> i64 (!io !fs !exec !try !actors)
     (let ((br (resolve-commit-sha root base-ref))
           (hr (resolve-head root head-ref)))
       (cond
@@ -4677,7 +4693,7 @@
                                (rc-res (ratchet-check-rv-reclass root bsha base-rv-ext (at ctx 19) (map-keys (at ctx 4)) (at m-res 1) (at m-res 0)))
                                (rev-res (if (null chg-all)
                                           (vec (map) nil)
-                                          (let ((scans (scan-all snap (collect-all-lean-files snap snap-rp) nil)))
+                                          (let ((scans (par/each-dealt scan-worker (collect-all-lean-files snap snap-rp) (list snap))))
                                             (build-reverse-dep-index snap snap-rp scans (import-graph scans (map)) (map) (map) (map) nil ctx (pairp (map-keys (code-set chg-all (map))))))))
                                (rev (at rev-res 0))
                                (all-tagged (at rev-res 1))

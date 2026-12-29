@@ -2295,7 +2295,7 @@
                  (not (any-lean-extract-trigger-p (list "docs/cli-and-tooling.md" "tests/regress/x.aln")))
                  (symlink-forbidden-p "bench/verify/db/AlienDbExtracted.lean") (symlink-forbidden-p "bench/verify/Foo.lean")
                  (three-llm-path-p "bench/verify/check-lean-extraction.aln") (three-llm-path-p "tools/scripts/check-lean-extraction.aln") (three-llm-path-p "lib/non_aln_scope.aln")
-                 (three-llm-path-p "lib/os/vault/store.aln") (three-llm-path-p "lib/devtools/mod_path.aln") (three-llm-path-p "lib/TOPIC-FOLDERS") (three-llm-path-p "lib/noise_pq.aln") (three-llm-path-p "lib/util_mods/crypto_hash.aln") (not (three-llm-path-p "lib/util_mods/str.aln")) (three-llm-path-p "lib/os/net_tls.aln")
+                 (three-llm-path-p "lib/os/vault/store.aln") (three-llm-path-p "lib/devtools/mod_path.aln") (three-llm-path-p "lib/devtools/par_check.aln") (three-llm-path-p "lib/TOPIC-FOLDERS") (three-llm-path-p "lib/noise_pq.aln") (three-llm-path-p "lib/util_mods/crypto_hash.aln") (not (three-llm-path-p "lib/util_mods/str.aln")) (three-llm-path-p "lib/os/net_tls.aln")
                  (three-llm-path-p "lib/os/net/dns/sec.aln") (three-llm-path-p "lib/os/net/TLS/host.aln")
                  (three-llm-path-p "lib/os/boot/sig.aln") (three-llm-path-p "lib/os/hal/tpm.aln")
                  (not (three-llm-path-p "lib/os/fs_mods/fs_core.aln")) (not (three-llm-path-p "lib/os/fs/core.aln"))
@@ -2727,7 +2727,7 @@
            (_w0 (sh/write-atomic (cat td "/notes.txt") "v1\n" nil))
            (_ms (sh/exec-cmd (list "/bin/sh" "-c"
                                    (cat "mkdir -p \"$2/lib/devtools\" \"$2/tools/scripts\" \"$2/bench/verify\" \"$2/tests/browser\" && "
-                                        "cp \"$1/lib/\"*.aln \"$2/lib/\" && cp \"$1/lib/devtools/mod_path.aln\" \"$2/lib/devtools/\" && "
+                                        "cp \"$1/lib/\"*.aln \"$2/lib/\" && cp \"$1/lib/devtools/mod_path.aln\" \"$1/lib/devtools/par_check.aln\" \"$2/lib/devtools/\" && "
                                         "printf '(def xa-cli-main () -> i64 0)\\n' > \"$2/bench/verify/check-lean-extraction.aln\" && "
                                         "for b in alien-compiler alien alien-run alien-fmt alien-lean; do if [ -x \"$1/build/$b\" ]; then ln -sf \"$1/build/$b\" \"$3/$b\"; else printf '#!/bin/sh\\nexit 0\\n' > \"$3/$b\" && chmod +x \"$3/$b\"; fi; done && "
                                         "for f in tools/scripts/stub tools/os_lean_extract tools/os_unified_extract tools/os_whole_audit "

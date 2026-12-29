@@ -1,0 +1,158 @@
+;;; lib/devtools/par_check.aln -- Run the parts of a check side by side
+;;; Every part runs in an actor of its own, and the results come back in the order of the parts, so a check reports the same
+;;; text as in one thread. The caller names the function of the actor, which takes the pid to answer and the list of its
+;;; arguments and passes its work to `reply`. A part that raises, ends without a result or runs out of time raises here and fails the check.
+(module devtools.par_check
+  (import str :as s)
+  (export deal undeal reply begin finish run each-dealt self-test)
+
+  ;; Actors for one check. With fewer processors they share them, which is slower but gives the same results.
+  (def- workers () -> i64 16)
+
+  ;; ---- Dealing ----
+
+  ;; Deal xs to n lists in turn, so that neighbours of similar size do not end up in one part. Each list keeps the order of xs.
+  (def deal ((xs (list any)) (n i64)) -> (list (list any)) (deal-loop (reverse xs) n (fxmod (length xs) n) (empties n nil)))
+
+  ;; n empty lists.
+  (def- empties ((n i64) (acc (list (list any)))) -> (list (list any)) (if (fx<= n 0) acc (empties (fx- n 1) (cons nil acc))))
+
+  ;; Put the elements of the reversed list rs in front of the lists ps, starting before list k and going down.
+  (def- deal-loop ((rs (list any)) (n i64) (k i64) (ps (list (list any)))) -> (list (list any))
+    (if (null rs)
+      ps
+      (let ((j (if (fx= k 0) (fx- n 1) (fx- k 1)))) (deal-loop (cdr rs) n j (put-front ps j (car rs))))))
+
+  ;; ps with x in front of its list j.
+  (def- put-front ((ps (list (list any))) (j i64) (x any)) -> (list (list any))
+    (if (fx= j 0) (cons (cons x (car ps)) (cdr ps)) (cons (car ps) (put-front (cdr ps) (fx- j 1) x))))
+
+  ;; Inverse of `deal`: the elements of the lists ps in turn.
+  (def undeal ((ps (list (list any)))) -> (list any) (undeal-loop ps nil nil))
+
+  ;; Take the first element of every list in ps. rest holds, reversed, what is left of the lists already visited.
+  (def- undeal-loop ((ps (list (list any))) (rest (list (list any))) (acc (list any))) -> (list any)
+    (cond
+      ((and (pairp ps) (pairp (car ps))) (undeal-loop (cdr ps) (cons (cdr (car ps)) rest) (cons (car (car ps)) acc)))
+      ((null rest) (reverse acc))
+      (t (undeal-loop (reverse rest) nil acc))))
+
+  ;; ---- Running ----
+
+  ;; Send the result of the thunk f to parent, or the error that it raised.
+  (def (reply !e) ((parent any) (f (fn () any !e))) -> any (!actors !try !e)
+    (send parent (vec 'part (self) (xa-try f))))
+
+  ;; Start an actor for each list of arguments and return its place by pid.
+  (def- (start !e) ((f (fn (any (list any)) any !e)) (argss (list (list any))) (k i64) (running (map any i64))) -> (map any i64) (!io !actors !e)
+    (if (null argss)
+      running
+      (let ((pid (spawn f (list (self) (car argss)))))
+        (monitor pid)
+        (start f (cdr argss) (fx+ k 1) (put running pid k)))))
+
+  ;; Milliseconds until the time `end` of `sys-time-ns`, at least 0.
+  (def- left ((end i64)) -> i64 !io (let ((ms (fx/ (fx- end (sys-time-ns)) 1000000))) (if (fx< ms 0) 0 ms)))
+
+  ;; Results by place. Every other message stays in the mailbox, because it can belong to another run that has begun.
+  (def- collect ((running (map any i64)) (end i64) (done (map i64 any))) -> (map i64 any) (!io !actors)
+    (if (fx= (map-len running) 0)
+      done
+      (recv-match
+        ((vec 'part pid r) :when (has running pid) (collect (del running pid) end (put done (get running pid) r)))
+        ((list 'down pid why) :when (has running pid) (error (cat "a part of the check ended without a result: " (str why))))
+        ((:after (left end)) (error "a part of the check ran out of time")))))
+
+  ;; Results 0 to n - 1 in order. The first one that is an error raises it again.
+  (def- ordered ((done (map i64 any)) (k i64) (n i64) (acc (list any))) -> (list any)
+    (if (fx= k n)
+      (reverse acc)
+      (let ((r (get done k)))
+        (if (eq (at r 0) 'ok) (ordered done (fx+ k 1) n (cons (at r 1) acc)) (error (str (at r 1)))))))
+
+  ;; Start f with the own pid and each list of arguments. `finish` takes what this returns, and the caller can do other work
+  ;; in between. The actors have ms milliseconds from now on.
+  (def (begin !e) ((f (fn (any (list any)) any !e)) (argss (list (list any))) (ms i64)) -> (vec any) (!io !actors !e)
+    (let ((end (fx+ (sys-time-ns) (fx* ms 1000000)))) (vec (start f argss 0 (map)) end (length argss))))
+
+  ;; What the actors of `begin` replied, in the order of their arguments.
+  (def finish ((pending (vec any))) -> (list any) (!io !actors)
+    (ordered (collect (at pending 0) (at pending 1) (map)) 0 (at pending 2) nil))
+
+  ;; Run f with each list of arguments at the same time and return the replies in order, within ms milliseconds.
+  (def (run !e) ((f (fn (any (list any)) any !e)) (argss (list (list any))) (ms i64)) -> (list any) (!io !actors !e)
+    (finish (begin f argss ms)))
+
+  ;; `(f pid (cons part args))` replies with one result for each element of its part of xs. Return all of them in the order of xs.
+  (def (each-dealt !e) ((f (fn (any (list any)) any !e)) (xs (list any)) (args (list any))) -> (list any) (!io !actors !e)
+    (let ((rs (if (null xs) nil (undeal (run f (with-args (deal xs (workers)) args nil) (limit-ms))))))
+      (if (fx= (length rs) (length xs)) rs (error "a part of the check lost a result"))))
+
+  ;; Time limit of one step. In one thread the longest step needs less than a minute on a busy machine.
+  (def- limit-ms () -> i64 600000)
+
+  ;; Arguments of each part that has work.
+  (def- with-args ((ps (list (list any))) (args (list any)) (acc (list (list any)))) -> (list (list any))
+    (cond ((null ps) (reverse acc)) ((null (car ps)) (reverse acc)) (t (with-args (cdr ps) args (cons (cons (car ps) args) acc)))))
+
+  ;; ---- Self-test ----
+
+  ;; The numbers 1 to n.
+  (def- upto ((n i64) (acc (list any))) -> (list any) (if (fx<= n 0) acc (upto (fx- n 1) (cons n acc))))
+
+  ;; Triple every number, but raise at the number bad. The last one is left out if bad is 0.
+  (def- triples ((xs (list any)) (bad i64) (acc (list any))) -> (list any)
+    (cond
+      ((null xs) (reverse (if (and (fx= bad 0) (pairp acc)) (cdr acc) acc)))
+      ((fx= (car xs) bad) (error (cat "bad " (str bad))))
+      (t (triples (cdr xs) bad (cons (fx* 3 (car xs)) acc)))))
+
+  ;; Actor for `triples`.
+  (def- triples-worker ((parent any) (args (list any))) -> any (!actors !try)
+    (reply parent (lambda () (triples (nth 0 args) (nth 1 args) nil))))
+
+  ;; Actor that ends without a reply.
+  (def- silent-worker ((parent any) (args (list any))) -> any (!actors !try) nil)
+
+  ;; Actor that waits for a message that never comes.
+  (def- waiting-worker ((parent any) (args (list any))) -> any (!actors !try) (recv))
+
+  ;; True iff n numbers dealt to k lists come back in order.
+  (def- round-trip-p ((n i64) (k i64)) -> bool (equal (undeal (deal (upto n nil) k)) (upto n nil)))
+
+  ;; True iff f raises an error with the text want.
+  (def- raises-p ((want str) (f (fn () any (!io !actors !try)))) -> bool (!io !actors !try)
+    (let ((r (xa-try f))) (and (eq (at r 0) 'err) (s/contains (str (at r 1)) want))))
+
+  ;; True iff `finish` returns a result that was there in time, although it is called later.
+  (def- late-finish-p () -> bool (!io !actors !try)
+    (let* ((p (begin triples-worker (list (list (list 1 2) -1)) 300)) (r (xa-try (lambda () (run waiting-worker (list nil) 600)))))
+      (and (eq (at r 0) 'err) (equal (finish p) (list (list 3 6))))))
+
+  ;; `(label . ok)` for each case.
+  (def- cases () -> (list any) (!io !actors !try)
+    (list (cons "no elements" (and (round-trip-p 0 4) (null (each-dealt triples-worker nil (list -1)))))
+          (cons "fewer elements than parts" (round-trip-p 3 4))
+          (cons "full and partial rounds" (and (round-trip-p 4 4) (round-trip-p 5 4) (round-trip-p 100 16) (round-trip-p 7 1)))
+          (cons "each list keeps the order" (equal (deal (upto 6 nil) 4) (list (list 1 5) (list 2 6) (list 3) (list 4))))
+          (cons "results in the order of the elements" (equal (each-dealt triples-worker (upto 100 nil) (list -1)) (triples (upto 100 nil) -1 nil)))
+          (cons "an error of a part" (raises-p "bad 7" (lambda () (each-dealt triples-worker (upto 100 nil) (list 7)))))
+          (cons "the first of two errors" (raises-p "bad 2" (lambda () (run triples-worker (list (list (list 1) -1) (list (list 2) 2) (list (list 3) 3)) 60000))))
+          (cons "a lost result" (raises-p "lost a result" (lambda () (each-dealt triples-worker (upto 100 nil) (list 0)))))
+          (cons "an end without a result" (raises-p "ended without a result" (lambda () (run silent-worker (list nil) 60000))))
+          (cons "the time limit" (raises-p "ran out of time" (lambda () (run waiting-worker (list nil) 100))))
+          (cons "a result that came before the time limit" (late-finish-p))
+          (cons "after a failed run" (equal (each-dealt triples-worker (upto 5 nil) (list -1)) (list 3 6 9 12 15)))))
+
+  ;; Count the cases that fail and print their labels.
+  (def- failing ((cs (list any)) (n i64)) -> i64 !io
+    (cond ((null cs) n)
+          ((cdr (car cs)) (failing (cdr cs) n))
+          (t (progn (print-err (cat "  [FAIL] parallel checks self-test: " (car (car cs)))) (failing (cdr cs) (fx+ n 1))))))
+
+  ;; Exit code of the self-test.
+  (def self-test () -> i64 (!io !actors !try)
+    (let* ((cs (cases)) (bad (failing cs 0)))
+      (if (fx= bad 0)
+        (progn (print (cat "[PASS] parallel checks self-test: " (str (length cs)) " cases")) 0)
+        1))))
