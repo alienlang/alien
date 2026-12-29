@@ -180,6 +180,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # End a fetch that stays below 100 bytes/s for 600 s; the action makes up to three tries. A packing server sends only
+        # 5 bytes every 5 s, so the time must cover its packing too: a whole healthy full clone took at most 285 s.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 600
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -449,6 +454,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # End a fetch that stays below 100 bytes/s for 120 s; the action makes up to three tries. A packing server sends only
+        # 5 bytes every 5 s, so the time must cover its packing too: a whole healthy fetch of one commit took at most 45 s.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 120
         with:
           persist-credentials: false
 
@@ -630,6 +640,11 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # End a fetch that stays below 100 bytes/s for 600 s; the action makes up to three tries. A packing server sends only
+        # 5 bytes every 5 s, so the time must cover its packing too: a whole healthy full clone took at most 285 s.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 600
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -1115,6 +1130,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # End a fetch that stays below 100 bytes/s for 120 s; the action makes up to three tries. A packing server sends only
+        # 5 bytes every 5 s, so the time must cover its packing too: a whole healthy fetch of one commit took at most 45 s.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 120
         with:
           persist-credentials: false
 
@@ -1199,6 +1219,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # End a fetch that stays below 100 bytes/s for 120 s; the action makes up to three tries. A packing server sends only
+        # 5 bytes every 5 s, so the time must cover its packing too: a whole healthy fetch of one commit took at most 45 s.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 120
         with:
           persist-credentials: false
 
@@ -1278,6 +1303,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # End a fetch that stays below 100 bytes/s for 120 s; the action makes up to three tries. A packing server sends only
+        # 5 bytes every 5 s, so the time must cover its packing too: a whole healthy fetch of one commit took at most 45 s.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 120
         with:
           persist-credentials: false
 
@@ -2186,6 +2216,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # End a fetch that stays below 100 bytes/s for 120 s; the action makes up to three tries. A packing server sends only
+        # 5 bytes every 5 s, so the time must cover its packing too: a whole healthy fetch of one commit took at most 45 s.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 120
         with:
           persist-credentials: false
 
