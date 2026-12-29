@@ -1,0 +1,210 @@
+(module observe
+  (import crypto :only (sha256-hex))
+  (import str :as s)
+  (export report)
+
+  ;; One statement of a kernel: the register that guards it, its operation, and its operands without spaces and percent signs. A
+  ;; declaration has a colon for each space instead.
+  (struct Stmt (guard str) (op str) (args str))
+
+  ;; One kernel: its name, its parameters, its statements, and its text.
+  (struct Kernel (name str) (params str) (body (list Stmt)) (text str))
+
+  ;; Write four registers in braces as the first and the last number, so "{u0,u1,u2,u3}" becomes "u0-3".
+  (def- shortened ((args str)) -> str
+    (let* ((a (string-find args "{" 0)) (b (string-find args "0," 0)))
+      (if (or (fx< a 0) (fx< b a)) args
+        (let ((base (sub args (fx+ a 1) b))) (s/replace-all args (cat "{" base "0," base "1," base "2," base "3}") (cat base "0-3"))))))
+
+  ;; Read a statement such as "@!%p1 bra L_end".
+  (def- parsed ((text str)) -> Stmt
+    (let* ((guarded (s/starts-with text "@")) (a (if guarded (string-find text " " 0) 0))
+           (rest (if guarded (sub text (fx+ a 1) (len text)) text)) (b (string-find rest " " 0)) (e (if (fx< b 0) (len rest) b))
+           (args (s/replace-all (s/trim (sub rest e (len rest))) "%" "")))
+      (make-stmt (if guarded (s/replace-all (sub text 1 a) "%" "") "") (sub rest 0 e)
+                 (if (s/starts-with rest ".") (s/replace-all args " " ":") (shortened (s/replace-all args " " ""))))))
+
+  ;; Cut a text at each line feed and semicolon, and leave out the empty pieces.
+  (def- pieces ((text str) (from i64) (i i64) (acc (list str))) -> (list str)
+    (let ((end (fx>= i (len text))))
+      (if (or end (fx= (byte text i) 10) (fx= (byte text i) 59))
+        (let* ((p (s/trim (sub text from i))) (next (if (equal p "") acc (cons p acc))))
+          (if end (reverse next) (pieces text (fx+ i 1) (fx+ i 1) next)))
+        (pieces text from (fx+ i 1) acc))))
+
+  ;; Read each statement of a list.
+  (def- parsed-all ((xs (list str)) (acc (list Stmt))) -> (list Stmt)
+    (if (null xs) (reverse acc) (parsed-all (cdr xs) (cons (parsed (car xs)) acc))))
+
+  ;; Give each parameter as its type and name, without the word that declares it.
+  (def- params-of ((text str)) -> str
+    (string-join (parameter-names (s/split-str text ",") nil) " "))
+  (def- parameter-names ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (parameter-names (cdr xs) (cons (s/replace-all (s/replace-all (s/trim (car xs)) ".param ." "") " " ":") acc))))
+
+  ;; Read a kernel that starts after its two leading words.
+  (def- kernel-of ((text str)) -> Kernel
+    (let* ((a (string-find text "(" 0)) (b (string-find text ")" 0)) (c (string-find text "{" 0)))
+      (make-kernel (sub text 0 a) (params-of (sub text (fx+ a 1) b)) (parsed-all (pieces text (fx+ c 1) (fx+ c 1) nil) nil) text)))
+  (def- kernels-of ((xs (list str)) (acc (list Kernel))) -> (list Kernel)
+    (if (null xs) (reverse acc) (kernels-of (cdr xs) (cons (kernel-of (car xs)) acc))))
+
+  ;; Name a run of equal words; a run of one has no count.
+  (def- run-text ((v str) (n i64)) -> str (if (fx= n 1) v (cat v "*" (str n))))
+
+  ;; Join words with a space and fold equal neighbours into runs.
+  (def- folded-loop ((xs (list str)) (v str) (n i64) (acc (list str))) -> str
+    (cond
+      ((null xs) (string-join (reverse (cons (run-text v n) acc)) " "))
+      ((equal (car xs) v) (folded-loop (cdr xs) v (fx+ n 1) acc))
+      (t (folded-loop (cdr xs) (car xs) 1 (cons (run-text v n) acc)))))
+  (def- folded ((xs (list str))) -> str (if (null xs) "none" (folded-loop (cdr xs) (car xs) 1 nil)))
+
+  ;; Show a statement with its operation from byte n on.
+  (def- shown ((x Stmt) (n i64)) -> str
+    (cat (if (equal (stmt-guard x) "") "" (cat (stmt-guard x) "?")) (sub (stmt-op x) n (len (stmt-op x))) ":" (stmt-args x)))
+
+  ;; Ask whether the last operand is a decimal number.
+  (def- number-last? ((args str) (i i64)) -> bool
+    (let ((c (if (fx< i 0) 44 (byte args i))))
+      (cond ((and (fx>= c 48) (fx<= c 57)) (number-last? args (fx- i 1)))
+            (t (and (fx= c 44) (fx>= i 0) (fx< i (fx- (len args) 1)))))))
+
+  ;; List the float constants of 32 bits among operands.
+  (def- literals ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (literals (cdr xs) (if (s/starts-with (car xs) "0f") (cons (string-downcase (car xs)) acc) acc))))
+
+  ;; Show one statement for a family of rows, or give "" when it belongs to another family.
+  (def- word ((family str) (x Stmt)) -> str
+    (let ((op (stmt-op x)) (args (stmt-args x)))
+      (cond
+        ((equal family "shared") (if (equal op ".shared") args ""))
+        ((equal family "label") (if (and (equal args "") (s/ends-with op ":")) (sub op 0 (fx- (len op) 1)) ""))
+        ((equal family "branch") (if (equal op "bra") (cat (stmt-guard x) ">" args) ""))
+        ((equal family "test") (cond ((s/starts-with op "setp.") (shown x 5)) ((s/starts-with op "testp.") (shown x 6))
+                                     ((s/ends-with op ".pred") (shown x 0)) (t "")))
+        ((equal family "load") (if (and (s/starts-with op "ld.") (not (s/starts-with op "ld.param."))) (shown x 3) ""))
+        ((equal family "store") (if (or (s/starts-with op "st.") (s/starts-with op "atom.")) (shown x 0) ""))
+        ((equal family "argument") (if (s/starts-with op "ld.param.") (shown x 9) ""))
+        ((equal family "clamp") (if (or (equal op "max.f32") (equal op "min.f32")) (string-downcase (shown x 0)) ""))
+        ((equal family "address") (if (and (equal op "add.u64") (not (number-last? args (fx- (len args) 1)))) args ""))
+        ((equal family "round") (if (s/starts-with op "cvt.rn.") (shown x 7) ""))
+        ((equal family "number")
+         (if (and (number-last? args (fx- (len args) 1)) (not (s/starts-with op "setp.")) (not (s/starts-with op "atom."))) (shown x 0) ""))
+        (t (error (cat "unknown family " family))))))
+  (def- words ((family str) (xs (list Stmt)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (let ((w (word family (car xs)))) (words family (cdr xs) (if (equal w "") acc (cons w acc))))))
+
+  ;; List the float constants of a kernel in order.
+  (def- constants-of ((xs (list Stmt)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (constants-of (cdr xs) (literals (s/split-str (stmt-args (car xs)) ",") acc))))
+
+  ;; Show each exchange between the lanes of a warp with the operation that follows it.
+  (def- exchanges ((xs (list Stmt)) (acc (list str))) -> (list str)
+    (cond
+      ((or (null xs) (null (cdr xs))) (reverse acc))
+      ((s/starts-with (stmt-op (car xs)) "shfl.sync.")
+       (exchanges (cdr xs) (cons (cat (s/replace-all (shown (car xs) 10) ",31,0xffffffff" "") ">" (stmt-op (cadr xs))) acc)))
+      (t (exchanges (cdr xs) acc))))
+
+  ;; Show each pair of halves with the two numbers that it widens to, but leave out the pairs of the input vector.
+  (def- halves ((xs (list Stmt)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (let ((args (stmt-args (car xs))))
+        (if (and (equal (stmt-op (car xs)) "mov.b32") (s/starts-with args "{h0,h1},") (not (s/starts-with args "{h0,h1},xu")))
+          (halves (cdr xs) (cons (cat (sub args 8 (len args)) ">" (s/replace-all (stmt-args (cadr xs)) ",h0" "") "," (s/replace-all (stmt-args (nth 2 xs)) ",h1" "")) acc))
+          (halves (cdr xs) acc)))))
+
+  ;; Join the products of weights and inputs that go to the same sum one after another.
+  (def- products ((xs (list Stmt)) (sum str) (part (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse (if (null part) acc (cons (cat sum ":" (string-join (reverse part) ",")) acc)))
+      (let ((ws (s/split-str (stmt-args (car xs)) ",")))
+        (if (and (equal (stmt-op (car xs)) "fma.rn.f32") (s/starts-with (nth 1 ws) "wf") (s/starts-with (nth 2 ws) "xf"))
+          (let ((name (if (equal (nth 0 ws) (nth 3 ws)) (nth 0 ws) "mixed")) (w (cat (sub (nth 1 ws) 2 3) "*" (sub (nth 2 ws) 2 3))))
+            (if (and (equal name sum) (fx< (length part) 8)) (products (cdr xs) sum (cons w part) acc)
+              (products (cdr xs) name (list w)
+                        (if (null part) acc (cons (cat sum ":" (string-join (reverse part) ",")) acc)))))
+          (products (cdr xs) sum part acc)))))
+
+  ;; Read the name that starts at byte i.
+  (def- name-end ((text str) (i i64)) -> i64
+    (if (fx>= i (len text)) i
+      (let ((c (byte text i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (fx= c 95) (and (fx>= c 97) (fx<= c 122)))
+          (name-end text (fx+ i 1)) i))))
+
+  ;; Read a decimal number from byte i on.
+  (def- number ((text str) (i i64) (n i64)) -> i64
+    (if (fx>= i (len text)) n (number text (fx+ i 1) (fx+ (fx* n 10) (fx- (byte text i) 48)))))
+
+  ;; Add the registers of a declaration to the known names; "f<6>" stands for f0 through f5.
+  (def- numbered ((base str) (n i64) (known (map str bool))) -> (map str bool)
+    (if (fx= n 0) known (numbered base (fx- n 1) (put known (cat base (str (fx- n 1))) t))))
+  (def- declared ((xs (list str)) (known (map str bool))) -> (map str bool)
+    (if (null xs) known
+      (let* ((x (car xs)) (a (string-find x "<" 0)))
+        (declared (cdr xs) (if (fx< a 0) (put known x t) (numbered (sub x 0 a) (number (sub x (fx+ a 1) (fx- (len x) 1)) 0 0) known))))))
+  (def- registers ((xs (list Stmt)) (known (map str bool))) -> (map str bool)
+    (if (null xs) known
+      (let ((args (stmt-args (car xs))))
+        (registers (cdr xs) (if (equal (stmt-op (car xs)) ".reg")
+                              (declared (s/split-str (s/replace-all (sub args (fx+ (string-find args ":" 0) 1) (len args)) ":" "") ",") known) known)))))
+
+  ;; Ask whether a name that ends at byte i declares a bank of registers.
+  (def- bank? ((text str) (i i64)) -> bool (and (fx< i (len text)) (fx= (byte text i) 60)))
+
+  ;; List the registers of a kernel that it does not declare. Four registers belong to the machine.
+  (def- strangers ((text str) (i i64) (known (map str bool)) (acc (list str))) -> (list str)
+    (let ((p (string-find text "%" i)))
+      (if (fx< p 0) (reverse acc)
+        (let* ((e (name-end text (fx+ p 1))) (name (sub text (fx+ p 1) e)))
+          (strangers text e known (if (or (get-or known name nil) (bank? text e)) acc (cons (cat "register:" name) acc)))))))
+
+  ;; List the labels that stand twice, and those that a branch names but the kernel lacks.
+  (def- repeated ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc))
+          ((get-or seen (car xs) nil) (repeated (cdr xs) seen (cons (cat "twice:" (car xs)) acc)))
+          (t (repeated (cdr xs) (put seen (car xs) t) acc))))
+  (def- label-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (label-set (cdr xs) (put acc (car xs) t))))
+  (def- lost ((xs (list Stmt)) (labels (map str bool)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (lost (cdr xs) labels
+        (if (and (equal (stmt-op (car xs)) "bra") (not (get-or labels (stmt-args (car xs)) nil))) (cons (cat "lost:" (stmt-args (car xs))) acc) acc))))
+
+  ;; List what a kernel names without a definition or defines twice.
+  (def- faults ((k Kernel)) -> (list str)
+    (let ((labels (words "label" (kernel-body k) nil)))
+      (append (repeated labels (map) nil)
+        (append (lost (kernel-body k) (label-set labels (map)) nil)
+          (strangers (kernel-text k) 0 (registers (kernel-body k) (map "tid" t "ctaid" t "ntid" t "nctaid" t)) nil)))))
+
+  ;; Give the row of one kernel in one family.
+  (def- row ((family str) (k Kernel)) -> str
+    (let ((body (kernel-body k)))
+      (cat family "-" (kernel-name k) "="
+        (cond
+          ((equal family "parameter") (kernel-params k))
+          ((equal family "constant") (folded (constants-of body nil)))
+          ((equal family "exchange") (folded (exchanges body nil)))
+          ((equal family "halves") (folded (halves body nil)))
+          ((equal family "product") (folded (products body "" nil nil)))
+          ((equal family "fault") (folded (faults k)))
+          ((equal family "snapshot") (cat (str (len (kernel-text k))) "," (sha256-hex (kernel-text k))))
+          (t (folded (words family body nil)))))))
+
+  ;; Print the rows of one family, one for each kernel.
+  (def- rows ((family str) (ks (list Kernel))) -> i64 !io
+    (if (null ks) 0 (progn (print (row family (car ks))) (rows family (cdr ks)))))
+  (def- family-rows ((families (list str)) (ks (list Kernel))) -> i64 !io
+    (if (null families) 0 (progn (rows (car families) ks) (family-rows (cdr families) ks))))
+
+  ;; Print the name of each kernel in order.
+  (def- names ((ks (list Kernel)) (i i64)) -> i64 !io
+    (if (null ks) i (progn (print (cat "kernel-" (str i) "=" (kernel-name (car ks)))) (names (cdr ks) (fx+ i 1)))))
+
+  ;; Print the names of the kernels in a text, and then the rows of each family.
+  (def report ((text str) (families (list str))) -> i64 !io
+    (let* ((parts (s/split-str (cat "\n" text) "\n.visible .entry ")) (ks (kernels-of (cdr parts) nil)))
+      (progn (print (cat "before=" (car parts))) (names ks 0) (family-rows families ks) (print "complete") 0))))
