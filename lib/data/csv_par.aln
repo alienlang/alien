@@ -410,12 +410,13 @@
       (t (parse-chunk-gen s lo hi sep q cbsep cbq max-rows max-cols max-field budget expected strict 0 0 nil))))
 
   ;; Validate wave chunks in strict sequential order; re-parse ONLY a boundary/failing chunk for exact precedence.
+  ;; Keep the row list in a return register: x86-64 GC roots retain results beyond the fourth.
   (def- check-parse-wave ((s str) (ranges (vec (pair i64 i64))) (parts (vec (pair bool (pair i64 (pair str Rows)))))
                           (j i64) (active i64) (sep i64) (q i64) (cbsep int) (cbq int)
                           (rem-rows i64) (max-cols i64) (max-field i64) (rem-cells i64) (expected i64) (strict bool)
-                          (acc (list Rows)) (tot-rows i64)) -> (values bool str i64 i64 (list Rows) i64)
+                          (acc (list Rows)) (tot-rows i64)) -> (values bool str (list Rows) i64 i64 i64)
     (if (fx>= j active)
-      (values t "" rem-rows rem-cells acc tot-rows)
+      (values t "" acc rem-rows rem-cells tot-rows)
       (let* ((p (vec-ref parts j))
              (ok (car p))
              (ccells (car (cdr p)))
@@ -433,7 +434,7 @@
                 (check-parse-wave s ranges parts (fx+ j 1) active sep q cbsep cbq
                   (fx- rem-rows en) max-cols max-field (fx- rem-cells ecells) expected strict
                   (if (fx> en 0) (cons erows acc) acc) (fx+ tot-rows en)))
-              (values nil (car (cdr (cdr exact))) 0 0 nil 0)))))))
+              (values nil (car (cdr (cdr exact))) nil 0 0 0)))))))
 
   ;; Copy one chunk vector rows[0..cn) into dst starting at index out-i.
   (def- copy-rows-into ((src Rows) (i i64) (cn i64) (dst (!vec Row)) (out-i i64)) -> (!vec Row)
@@ -468,7 +469,7 @@
                               (parse-one-chunk s (car rg) (cdr rg) sep q cbsep cbq
                                 rem-rows max-cols max-field rem-cells expected strict))
                             ranges))))
-             (bind ((ok bool) (err str) (rr1 i64) (rc1 i64) (acc1 (list Rows)) (tot1 i64))
+             (bind ((ok bool) (err str) (acc1 (list Rows)) (rr1 i64) (rc1 i64) (tot1 i64))
                    (check-parse-wave s ranges parts 0 active sep q cbsep cbq
                      rem-rows max-cols max-field rem-cells expected strict acc tot-rows)
                (if ok
