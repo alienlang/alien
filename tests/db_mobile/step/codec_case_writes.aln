@@ -1,0 +1,63 @@
+;;; ADMW write batches, signed zero and UTF-8 boundaries.
+
+(module step.codec_case_writes
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import step.codec_case_kit)
+  (export g-admw)
+
+  ;; Group 2: ADMW v1 round-trip, true -0.0 canonicalization + raw -0.0 rejection, MAX-WRITE-BATCH-ROWS, symmetric tid,
+  ;; standalone encoder NaN/UTF-8 rejection, and strict RFC 3629 UTF-8 decoder boundary coverage.
+  (def g-admw () -> bool
+    (let* ((neg-zero (f64* -1.0 0.0)) (nan-val (f64/ 0.0 0.0))
+           (neg0-raw (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) neg-zero)))
+           (vs (vec-set (vec-set (vec-set (vec-set (vec-set (vec (dbt/DbInt (dbt/DB-I61-MIN)) (dbt/DbNull) (dbt/DbNull)
+                                                                 (dbt/DbNull) (dbt/DbNull) (dbt/DbNull)) 1
+                                                            (dbt/DbReal neg-zero)) 2 (dbt/DbBool t)) 3
+                                          (dbt/DbText "hello")) 4 (dbt/DbBytes "raw")) 5 (dbt/DbNull)))
+           (r (dbt/make-dbrow -7 vs)) (ops (list (cd/OpPut 1 r) (cd/OpDel 1 -7))) (enc (ok-str (cd/admw-encode ops)))
+           (r-f (dbt/make-dbrow 1 (vec (dbt/DbReal neg-zero))))
+           (enc-f (ok-str (cd/admw-encode (list (cd/OpPut 1 r-f)))))
+           ;; High byte of IEEE-754 f64 in enc-f is at offset 35: canonicalized +0.0 has 0x00, mutated -0.0 has 0x80!
+           (enc-neg0 (set-b enc-f 35 128)) (enc-nan (set-b (set-b enc-f 35 127) 34 248))
+           (r-b (dbt/make-dbrow 1 (vec (dbt/DbBool t)))) (enc-b (ok-str (cd/admw-encode (list (cd/OpPut 1 r-b)))))
+           (enc-badbool (set-b enc-b 28 2)) (r-i (dbt/make-dbrow 1 (vec (dbt/DbInt 1))))
+           (enc-i (ok-str (cd/admw-encode (list (cd/OpPut 1 r-i))))) (enc-badi61 (set-b enc-i 35 64))
+           (enc-d (ok-str (cd/admw-encode (list (cd/OpDel 1 42))))) (enc-badtag (set-b enc-d 12 9))
+           (enc-tid0 (set-b enc-d 13 0)) (enc-put-tid0 (set-b enc-f 13 0))
+           ;; tid = 2147483648 (0x80000000 > 2^31-1) on BOTH OpDel and OpPut -> must be rejected symmetrically!
+           (enc-del-tidhi (set-b enc-d 16 128)) (enc-put-tidhi (set-b enc-f 16 128))
+           ;; 10,001 OpDel raw wire buffer to kill MAX-WRITE-BATCH-ROWS check inside admw-decode!
+           (one-del (sub enc-d 12 (len enc-d)))
+           (dec-over10k (let* (((s0 !strbuf)
+                                (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 140000) "ADMW") 1)
+                                  10001)))
+                          (rep-str one-del 10001 s0))) (ops-over (mk-dels (fx+ (val/MAX-WRITE-BATCH-ROWS) 1) nil))
+           ;; Malformed UTF-8 boundary sequences: overlong 2B (C0 AF), overlong 3B (E0 80 AF), surrogate (ED A0 80),
+           ;; bad 3B cont3 (E2 82 41), overlong 4B (F0 80 80 AF), >U+10FFFF (F4 90 80 80), bad 4B cont4 (F0 90 80 41):
+           (u-ov2 (cat (bytes-byte 192) (bytes-byte 175)))
+           (u-ov3 (cat (bytes-byte 224) (cat (bytes-byte 128) (bytes-byte 175))))
+           (u-sur (cat (bytes-byte 237) (cat (bytes-byte 160) (bytes-byte 128))))
+           (u-3c3 (cat (bytes-byte 226) (cat (bytes-byte 130) (bytes-byte 65))))
+           (u-ov4 (cat (bytes-byte 240) (cat (bytes-byte 128) (cat (bytes-byte 128) (bytes-byte 175)))))
+           (u-hi4 (cat (bytes-byte 244) (cat (bytes-byte 144) (cat (bytes-byte 128) (bytes-byte 128)))))
+           (u-4c4 (cat (bytes-byte 240) (cat (bytes-byte 144) (cat (bytes-byte 128) (bytes-byte 65)))))
+           (bad-nan-row (dbt/make-dbrow 1 (vec (dbt/DbReal nan-val))))
+           (bad-utf8-row (dbt/make-dbrow 1 (vec (dbt/DbText u-sur)))))
+      (and (fx= (char-code-at neg0-raw 7) 128) (fx= (char-code-at enc-f 35) 0)
+           (ok-with (cd/admw-decode enc)
+             (lambda (dec) (and (fx= (len dec) 2) (equal (ok-str (cd/admw-encode dec)) enc))))
+           (err= (cd/admw-encode nil) 1) (err= (cd/admw-encode ops-over) 1)
+           (all-of (list (cd/OpDel 0 1) (cd/OpDel 2147483648 1) (cd/OpPut 1 bad-nan-row) (cd/OpPut 1 bad-utf8-row))
+             (lambda (row) (err= (cd/admw-encode (list row)) 1)))
+           (all-of (list "short" dec-over10k enc-neg0 enc-nan enc-badbool enc-badi61 enc-badtag enc-tid0 enc-put-tid0
+                         enc-del-tidhi enc-put-tidhi) (lambda (row) (err= (cd/admw-decode row) 3)))
+           (all-of (list (cat "BADW" (sub enc 4 (len enc))) (set-b enc 4 2) (set-b enc 8 0) (set-b enc 8 99)
+                         (cat enc "X") (sub enc 0 (fx- (len enc) 1)) (set-b enc-f 25 0) (set-b (set-b enc-f 25 1) 26 1))
+             (lambda (row) (err= (cd/admw-decode row) 3)))
+           ;; enc-b's column values start at 27: a row with no values, and one whose only value has an unknown tag.
+           (all-of (list (sub enc-b 0 27) (cat (sub enc-b 0 27) (bytes-byte 9)))
+             (lambda (row) (err= (cd/admw-decode row) 3)))
+           (all-of (list u-ov2 u-ov3 u-sur u-3c3 u-ov4 u-hi4 u-4c4)
+             (lambda (row) (err= (cd/admw-decode (raw-text-admw row)) 3)))))))

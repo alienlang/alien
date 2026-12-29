@@ -1,0 +1,109 @@
+;;; Shared ADML log, frame and scan fixtures.
+
+(module native_core_kit.log_case_kit
+  (import result :as res)
+  (import db_mobile.log :as lg)
+  (export all-of ok-with frame header log-a ok-clean ok-tail scan-a salt-a salt-b xs poke flip raw-frame raw-seed-frame first-of
+          frame-off summary scan-error shape scan-x invalid-at)
+
+  ;; True iff check passes for every row of a test table, in order.
+  (def (all-of a !e) ((rows (list a)) (check (fn (a) bool !e))) -> bool !e
+    (or (null rows) (and (check (car rows)) (all-of (cdr rows) check))))
+
+  ;; Check a successful result's value, or nil when it failed.
+  (def (ok-with a e !f) ((r (res/Result a e)) (check (fn (a) bool !f))) -> bool !f
+    (match r ((res/Ok x) (check x)) ((res/Err _) nil)))
+
+  ;; Encoded frame and header bytes, or "" when the encoder refused.
+  (def frame ((salt str) (op i64) (lsn i64) (payload str)) -> str (ok-str (lg/adml-frame-encode salt op lsn payload)))
+
+  ;; Encoded header bytes, or "" when the encoder refused.
+  (def header ((seq i64) (salt str) (first i64)) -> str (ok-str (lg/adml-header-encode seq salt first)))
+
+  ;; Log 1 under salt-a, the log nearly every scan here reads.
+  (def log-a ((first i64) (payloads (list str))) -> str (build-log (salt-a) first payloads))
+
+  ;; The scan-x text of a clean scan ending at n, and of one that stopped at a torn tail.
+  (def ok-clean ((n i64)) -> str (cat "ok " (str n) " clean"))
+
+  ;; The scan-x text of a scan that stopped at a torn tail at n.
+  (def ok-tail ((n i64)) -> str (cat "ok " (str n) " tail"))
+
+  ;; Scan log 1 under salt-a with the usual frame budget.
+  (def scan-a ((raw str) (first i64) (cut i64) (required i64) (end i64) (recorded? bool)) ->
+    (res/Result lg/Scan lg/LogErr)
+    (lg/adml-scan raw 1 (salt-a) first cut required end recorded? 1000000))
+
+  ;; A fixed 8-byte salt for the log under test.
+  (def salt-a () -> str "SALT-AAA")
+
+  ;; A different salt, as another log of the same database would have.
+  (def salt-b () -> str "SALT-BBB")
+
+  ;; Unwrap an Ok string or return the empty string (tests check lengths, so a failure is visible).
+  (def- ok-str ((r (res/Result str str))) -> str (match r ((res/Ok s) s) ((res/Err _) "")))
+
+  ;; A string of n bytes "x", built by doubling.
+  (def xs ((n i64)) -> str
+    (cond ((fx= n 0) "") ((fx= (fxand n 1) 1) (cat (xs (fx- n 1)) "x")) (t (let ((h (xs (fxshr n 1)))) (cat h h)))))
+
+  ;; Replace the byte at position i of s by byte b.
+  (def poke ((s str) (i i64) (b i64)) -> str (cat (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) (len s))))
+
+  ;; Damage the byte at position i of s (XOR with 255, so the byte always changes).
+  (def flip ((s str) (i i64)) -> str (poke s i (fxxor (at s i) 255)))
+
+  ;; A frame with an arbitrary length field, opcode and raw 8-byte LSN lane, sealed with valid salted CRCs (the
+  ;; trailer covers salt || header fields || payload, skipping the stored header CRC).
+  (def raw-frame ((salt str) (n i64) (op i64) (lsn-lane str) (payload str)) -> str
+    (let* ((head (cat (bytes-u32 n) (bytes-u32 op) lsn-lane)) (hc (crc32c-str (crc32c-str 0 salt 0 8) head 0 16)))
+      (cat head (bytes-u32 hc) payload
+           (bytes-u32 (crc32c-str (crc32c-str (crc32c-str 0 salt 0 8) head 0 16) payload 0 (len payload))))))
+
+  ;; A frame sealed with CRC seed 0 (no salt), as a bad salt length would compute with 0.
+  (def raw-seed-frame ((n i64) (op i64) (lsn-lane str) (payload str)) -> str
+    (let* ((head (cat (bytes-u32 n) (bytes-u32 op) lsn-lane)) (hc (crc32c-str 0 head 0 16)))
+      (cat head (bytes-u32 hc) payload (bytes-u32 (crc32c-str hc payload 0 (len payload))))))
+
+  ;; Collect write frames with consecutive LSNs from lsn, one per payload, in reverse order for bytes-concat.
+  (def- build-loop ((salt str) (lsn i64) (payloads (list str)) (acc (list str))) -> (list str)
+    (if (null payloads) acc
+      (build-loop salt (fx+ lsn 1) (cdr payloads) (cons (frame salt (lg/ADML-OP-WRITE) lsn (car payloads)) acc))))
+
+  ;; Build log number 1 with this salt, a first LSN and one write frame per payload in a single concatenation.
+  (def- build-log ((salt str) (first i64) (payloads (list str))) -> str
+    (bytes-concat (cons (header 1 salt first) (reverse (build-loop salt first payloads nil)))))
+
+  ;; The first LSN recorded in a log's header (1 if the header does not decode), standing in for the manifest's.
+  (def first-of ((raw str)) -> i64
+    (match (lg/adml-header-decode raw) ((res/Ok hd) (lg/logheader-first-lsn hd)) ((res/Err _) 1)))
+
+  ;; Byte offset of frame k (0-based) in a log built from payloads all of length plen.
+  (def frame-off ((k i64) (plen i64)) -> i64 (fx+ (lg/ADML-HEADER-BYTES) (fx* k (fx+ plen (lg/ADML-FRAME-OVERHEAD)))))
+
+  ;; Scan log 1 with salt-a and return (applied frame count . last LSN), or (-1 . -1) on error.
+  (def summary ((raw str) (cut i64) (required i64) (stop i64)) -> (pair i64 i64)
+    (match (scan-a raw (first-of raw) cut required stop (fx>= stop 0))
+      ((res/Ok sc) (cons (len (lg/scan-frames sc)) (lg/scan-last-lsn sc)))
+      ((res/Err _) (cons -1 -1))))
+
+  ;; Scan log 1 with salt-a and return the error text, or "" when the scan succeeds.
+  (def scan-error ((raw str) (cut i64) (required i64) (stop i64)) -> str
+    (match (scan-a raw (first-of raw) cut required stop (fx>= stop 0)) ((res/Ok _) "") ((res/Err e) (lg/log-err-msg e))))
+
+  ;; Scan log 1 with salt-a and return #(end offset, tail-ended as 0 or 1), or #(-1 -1) on error.
+  (def shape ((raw str) (cut i64) (required i64) (stop i64)) -> (vec i64)
+    (match (scan-a raw (first-of raw) cut required stop (fx>= stop 0))
+      ((res/Ok sc) (vec (lg/scan-end-offset sc) (if (lg/scan-tail-ended sc) 1 0)))
+      ((res/Err _) (vec -1 -1))))
+
+  ;; Scan log 1 with salt-a, an explicit end bound and recorded flag, and a frame budget; return the error text or
+  ;; the shape #(end offset, tail-ended as 0 or 1) as a string.
+  (def scan-x ((raw str) (cut i64) (required i64) (end i64) (recorded? bool) (budget i64)) -> str
+    (match (lg/adml-scan raw 1 (salt-a) (first-of raw) cut required end recorded? budget)
+      ((res/Ok sc) (cat "ok " (str (lg/scan-end-offset sc)) " " (if (lg/scan-tail-ended sc) "tail" "clean")))
+      ((res/Err e) (lg/log-err-msg e))))
+
+  ;; True iff the frame at off decodes as NextInvalid.
+  (def invalid-at ((raw str) (off i64) (salt str) (expected i64)) -> bool
+    (match (lg/adml-next raw off salt expected) ((lg/NextInvalid _) t) (_ nil))))

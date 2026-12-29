@@ -1,0 +1,86 @@
+;;; Frames at or below the checkpoint cut and the header-only skip.
+
+(module native_core_kit.log_case_cuts
+  (import db.types :as dbt)
+  (import db_mobile.log :as lg)
+  (import native_core_kit.log_case_kit)
+  (export g-cut g-skip g-precut-overlap-crc g-gap-precut g-gap-skip20)
+
+  ;; Group 7: frames at or below the checkpoint cut are skipped by header (their payloads are not checked).
+  (def g-cut () -> bool
+    (let* ((log (log-a 9 (list "aa" "bb" "cc"))) (bad10 (flip log (fx+ (frame-off 1 2) 20)))
+           (badhead10 (flip log (fx+ (frame-off 1 2) 1))))
+      (and (equal (summary log 10 11 -1) (cons 1 11)) (equal (summary bad10 10 11 -1) (cons 1 11))
+           (equal (scan-error bad10 9 11 -1) "log-corrupt: frame CRC mismatch")
+           (all-of
+             (list (scan-error badhead10 10 11 -1) (scan-error badhead10 11 0 10) (scan-x badhead10 10 10 10 t 100))
+             (lambda (row) (equal row "log-corrupt: frame header invalid")))
+           (equal (shape badhead10 10 10 -1) (vec (frame-off 1 2) 1))
+           (equal (scan-error (log-a 9 (list "aa")) 11 0 10) "log-truncated")
+           (equal (summary bad10 11 0 10) (cons 0 10))
+           (let ((l1 (log-a 10 (list "a" "b"))))
+             (and (equal (scan-x l1 10 11 11 nil 100) (ok-clean (len l1)))
+                  (equal (scan-x (log-a 10 (list "a")) 10 11 11 nil 100) "log-truncated")))
+           (equal (scan-x badhead10 10 10 10 nil 100) (ok-tail (frame-off 1 2)))
+           (equal (scan-x log 0 0 -1 t 100) "adml: bad bounds: recorded end missing")
+           (equal (scan-x log 0 11 -1 nil 2) "adml: more frames than the admitted budget")
+           (equal (scan-x log 10 11 -1 nil 1) (ok-clean (len log))))))
+
+  ;; A log of frame-1 (LSN 1, write "a") followed by one hostile frame raw2 and a valid frame 3 (LSN 3).
+  (def- with-hostile-second ((raw2 str)) -> str (cat (log-a 1 (list "a")) raw2 (frame (salt-a) 1 3 "c")))
+
+  ;; Group 9: the header-only skip path for frames at or below the cut: every check it makes, required and not.
+  (def g-skip () -> bool
+    (let* ((dup (with-hostile-second (frame (salt-a) 1 1 "b")))
+           (badop (with-hostile-second (raw-frame (salt-a) 1 9 (bytes-u64 2) "b")))
+           (huge (with-hostile-second (raw-frame (salt-a) 3670000 1 (bytes-u64 2) "")))
+           (hibits (with-hostile-second (raw-frame (salt-a) 1 1 (cat (bytes-u32 2) (bytes-u32 536870912)) "b")))
+           (two (log-a 1 (list "a" "b"))) (torn-head (sub two 0 (fx+ (frame-off 1 1) 10)))
+           (torn-body (sub two 0 (fx- (len two) 2))))
+      (and (all-of (list (scan-x dup 2 0 2 t 10) (scan-x badop 2 0 2 t 10) (scan-x huge 2 0 2 t 10)
+                         (scan-x hibits 2 0 2 t 10)) (lambda (row) (equal row "log-corrupt: frame header invalid")))
+           (equal (scan-x torn-head 2 0 2 t 10) "log-truncated") (equal (scan-x torn-body 2 0 2 t 10) "log-truncated")
+           (equal (scan-x dup 2 0 -1 nil 10) (ok-tail (frame-off 1 1)))
+           (equal (scan-x torn-head 2 0 -1 nil 10) (ok-tail (frame-off 1 1)))
+           (let* ((b (fx- 4294967296 1))
+                  (l (cat (header 1 (salt-a) b) (frame (salt-a) 1 b "x") (frame (salt-a) 1 (fx+ b 1) "y")
+                          (frame (salt-a) 1 (fx+ b 2) "z"))))
+             (equal (summary l (fx+ b 1) (fx+ b 2) -1) (cons 1 (fx+ b 2))))
+           (let* ((mx (dbt/DB-U60-MAX)) (top (cat (header 1 (salt-a) mx) (frame (salt-a) 1 mx "z"))))
+             (equal (scan-x (cat top "junk") mx mx -1 nil 0) (ok-tail (len top))))
+           (equal (scan-x two 0 1 1 nil 10) "log-corrupt: frame beyond the bound overlaps the next log")
+           (equal (scan-x two 0 1 1 t 10) (ok-clean (frame-off 1 1)))
+           (let ((damaged (flip two (fx+ (frame-off 1 1) 20))))
+             (equal (scan-x damaged 0 1 1 nil 10) (ok-clean (frame-off 1 1))))
+           (let ((torn2 (sub two 0 (fx- (len two) 2)))) (equal (scan-x torn2 0 1 1 nil 10) (ok-clean (frame-off 1 1))))
+           (let ((l (log-a 9 (list "a" "b")))) (equal (scan-x l 12 0 -1 nil 10) (ok-clean (len l))))
+           (equal (scan-x two 0 0 -1 nil -1) "adml: bad bounds: negative frame budget"))))
+
+  ;; Group 11: beyond an unrecorded stop, even a pre-cut frame needs a good payload CRC to count as an overlap.
+  (def g-precut-overlap-crc () -> bool
+    (let* ((raw (log-a 1 (list "a" "b"))) (off (frame-off 1 1)))
+      (and (equal (scan-x raw 2 1 1 nil 10) "log-corrupt: frame beyond the bound overlaps the next log")
+           (equal (scan-x (flip raw (fx+ off 20)) 2 1 1 nil 10) (ok-clean off)))))
+
+  ;; Group 15: a pre-cut chunk with 20 bytes left must discard, 19 must pause.
+  (def g-gap-precut () -> bool
+    (let* ((two (log-a 1 (list "a" "b"))) (off (frame-off 1 1))
+           (c20 (lg/adml-scan-chunk (sub two 0 (fx+ off 20)) 0 1 (salt-a) 1 0 2 0 -1 nil 10 nil))
+           (c19 (lg/adml-scan-chunk (sub two 0 (fx+ off 19)) 0 1 (salt-a) 1 0 2 0 -1 nil 10 nil)))
+      (and (ok-with c19
+             (lambda (pr)
+               (and (fx= (cdr pr) 0) (fx= (lg/scan-last-lsn (car pr)) 2)
+                    (fx= (lg/scan-end-offset (car pr)) off))))
+           (ok-with c20
+             (lambda (pr)
+               (and (fx= (cdr pr) 5)
+                    (fx= (lg/scan-end-offset (car pr)) (fx+ off 20))))))))
+
+  ;; Group 19: a pre-cut 20 byte header with a bad CRC is corrupt, the same header alone is truncated.
+  (def g-gap-skip20 () -> bool
+    (let* ((two (log-a 1 (list "a" "b"))) (off (frame-off 1 1))
+           (bad (sub (flip two (fx+ off 1)) 0 (fx+ off 20)))
+           (good (sub two 0 (fx+ off 20))))
+      (and (equal (scan-x good 2 0 2 t 10) "log-truncated")
+           (equal (scan-x bad 2 0 2 t 10) "log-corrupt: frame header invalid"))))
+)

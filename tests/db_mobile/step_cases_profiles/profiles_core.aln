@@ -1,0 +1,153 @@
+;;; Core profile rows, queries, write guards and manifest gates.
+
+(module step_cases_profiles.profiles_core
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_core :as core)
+  (import step_cases.fixtures :as fx)
+  (import step_cases.wire :as wire)
+  (import step_cases_profiles.profiles_requests)
+  (export test-core-crud-query-live test-profile-gates-and-poison test-core-write-item-guards)
+
+  ;; Check the rows, the continuation flag and the next key of a row query.
+  (def- check-rows ((label str) (msg pr/Msg) (rows (vec pr/Mv)) (more bool) (next i64)) -> bool
+    (let ((xs (sc/mv-as-list (pr/msg-body msg))))
+      (fx/chk label (and (wire/ok msg) (not (null xs)) (fx= (vec-len xs) 7)
+                         (equal (vec-ref xs 2) (pr/MvList rows))
+                         (equal (vec-ref xs 3) (pr/MvBool more))
+                         (equal (vec-ref xs 4) (pr/MvInt next))))))
+
+  ;; Comparison, sort key and key cursor as the wire sends them, over scores 10, 20, 30 and NULL:
+  ;; <= keeps the equal row that < drops, the flag for NULL is separate from the direction, and the
+  ;; key of a cursor counts only when its flag is set.
+  (def- test-query-wire () -> bool
+    (let* ((created (car (fx/c-call (fx/core-state) (wire/fast-notes "saltQ001"))))
+           (nul (pr/MvNull)) (yes (pr/MvBool t)) (no (pr/MvBool nil))
+           (row1 (wire/note-row-mv 1 "a" 10)) (row2 (wire/note-row-mv 2 "b" 20))
+           (row3 (wire/note-row-mv 3 "c" 30))
+           (row4 (pr/MvList (vec (pr/MvInt 4) (pr/MvList (vec (pr/MvInt 4) (pr/MvStr "d") nul)))))
+           (insert (lambda ((row pr/Mv)) -> pr/Mv (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) row))))
+           (ops (vec (funcall insert row1) (funcall insert row2) (funcall insert row3)
+                     (funcall insert row4)))
+           (st (fx/flush fx/c-call (car (fx/c-call created (wire/write ops))) 1))
+           (ask (lambda ((pred pr/Mv) (sorts pr/Mv) (page pr/Mv)) -> pr/Msg
+                  (cdr (fx/c-call st (wire/query (wire/rows pred sorts page nul))))))
+           (score (lambda ((test (list i64))) -> pr/Msg
+                    (funcall ask (sc/i64-list-to-mv test) nul nul)))
+           (sorted (lambda ((desc pr/Mv) (nulls-last pr/Mv)) -> pr/Msg
+                     (funcall ask nul
+                       (pr/MvList (vec (pr/MvList (vec (pr/MvInt 2) desc nulls-last)))) nul)))
+           (after-1 (lambda ((has-key pr/Mv)) -> pr/Msg
+                      (funcall ask nul nul
+                        (pr/MvList (vec (pr/MvInt 1) has-key (pr/MvInt 1) (pr/MvInt 2)))))))
+      (and (check-rows "score < 20" (funcall score (list 3 2 20)) (vec row1) nil 1)
+           (check-rows "score <= 20" (funcall score (list 4 2 20)) (vec row1 row2) nil 2)
+           (check-rows "ascending, NULL first" (funcall sorted no no)
+             (vec row4 row1 row2 row3) nil 3)
+           (check-rows "ascending, NULL last" (funcall sorted no yes)
+             (vec row1 row2 row3 row4) nil 4)
+           (check-rows "descending, NULL first" (funcall sorted yes no)
+             (vec row4 row3 row2 row1) nil 1)
+           (check-rows "descending, NULL last" (funcall sorted yes yes)
+             (vec row3 row2 row1 row4) nil 4)
+           (check-rows "cursor after key 1" (funcall after-1 yes) (vec row2 row3) t 3)
+           (check-rows "cursor without a key" (funcall after-1 no) (vec row1 row2) t 2)
+           (fx/check-statuses (sc/STATUS-BAD-REQUEST)
+             (cons "<= without a value" (funcall score (list 4 2)))
+             (list (cons "integer as direction flag" (funcall sorted (pr/MvInt 1) no))
+                   (cons "integer as NULL flag" (funcall sorted no (pr/MvInt 1)))
+                   (cons "integer as cursor flag" (funcall after-1 (pr/MvInt 0))))))))
+
+  ;; Verify create, new-id, intra-batch/staged duplicate-key, synced tombstone insert guard (M4/Sol#3),
+  ;; held out-of-order OP-FLUSHED (Sol#10), queries, aggregates, and live query SHA-256 dedup.
+  (def test-core-crud-query-live () -> bool
+    (let* ((st0 (fx/core-state))
+           (r-id0 (fx/c-call st0 (wire/request (pr/OP-NEW-ID) (pr/MvList (vec (pr/MvBytes (bytes-u64 0)))))))
+           (r-id1 (fx/c-call st0 (wire/request (pr/OP-NEW-ID) (pr/MvList (vec (pr/MvBytes "ABCDEFGH"))))))
+           (r-cr (fx/c-call st0 (wire/create-notes 1 (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM) 99 "salt0001" 777)))
+           (nul (pr/MvNull)) (r-sub (fx/c-call (car r-cr) (wire/subscribe (wire/all-rows))))
+           (st2 (car r-sub)) (sub-id (fx/list-int (cdr r-sub) 0))
+           (dup-ops (vec (wire/note-insert 10 "alpha" 50) (wire/note-insert 10 "dup" 60)))
+           (r-dup (fx/c-call st2 (wire/write dup-ops)))
+           (w-ops (vec (wire/note-insert 10 "alpha" 50) (wire/note-insert 20 "beta" 80) (wire/note-score 10 55)))
+           (r-w1 (fx/c-call st2 (wire/write w-ops)))
+           (st3 (car r-w1)) (lsn1 (fx/list-int (cdr r-w1) 0)) (r-pre (fx/c-call st3 (wire/get-note 10)))
+           (r-early-fl (fx/c-call st3 (wire/flushed lsn1))) (st3b (car r-early-fl))
+           (r-dup2 (fx/c-call st3b (wire/write-op (wire/note-insert 10 "x" 1))))
+           (r-p1 (fx/c-call st3b (wire/persisted lsn1)))
+           (r-del20 (fx/c-call (car r-p1) (wire/write-op (wire/note-delete 20))))
+           (st4b (car (fx/c-call (car r-del20) (wire/persisted 2))))
+           (r-tomb-ins (fx/c-call st4b (wire/write-op (wire/note-insert 20 "revive" 1))))
+           (r-tomb-ups (fx/c-call st4b (wire/write-op (wire/note-upsert 20 "beta" 80))))
+           (st4c (car (fx/c-call (car r-tomb-ups) (wire/persisted 3)))) (get10 (cdr (fx/c-call st4c (wire/get-note 10))))
+           (r-poll1 (fx/c-call st4c (wire/request (pr/OP-POLL) (pr/MvNull))))
+           (r-sres1 (fx/c-call st4c (wire/subscription-result sub-id))) (st5 (car r-sres1))
+           (q-filt (wire/rows (sc/i64-list-to-mv (list 6 2 60)) nul nul nul)) (r-qf (fx/c-call st5 (wire/query q-filt)))
+           (q-agg (wire/count-and-sum -1)) (r-qa (fx/c-call st5 (wire/query q-agg)))
+           (r-cb (fx/c-call st5 (wire/maintain (list 6)))) (r-cf (fx/c-call (car r-cb) (wire/maintain (list 7)))))
+      (and (fx/chk "id0" (fx= (fx/list-int (cdr r-id0) 0) 1)) (fx/chk "id1" (fx> (fx/list-int (cdr r-id1) 0) 1))
+           (fx/check-ok "cr" (cdr r-cr)) (fx/check-ok "sub" (cdr r-sub)) (fx/chk "subid" (fx= sub-id 1))
+           (fx/check-status "dup" (cdr r-dup) (sc/STATUS-DUPLICATE-KEY))
+           (fx/check-ok "w1" (cdr r-w1)) (fx/chk "lsn1" (fx= lsn1 1))
+           (fx/chk "pre" (not (fx/list-bool (cdr r-pre) 0))) (fx/check-ok "early-fl-ok" (cdr r-early-fl))
+           (fx/chk "early-fl-held" (fx= (fx/list-int (cdr r-early-fl) 1) 0))
+           (fx/check-status "dup2" (cdr r-dup2) (sc/STATUS-DUPLICATE-KEY))
+           (fx/check-ok "p1" (cdr r-p1)) (fx/chk "p1-pub" (fx= (fx/list-int (cdr r-p1) 0) 1))
+           (fx/chk "p1-drained-fl" (fx= (fx/list-int (cdr r-p1) 1) 1))
+           (fx/check-status "tomb-ins-dup" (cdr r-tomb-ins) (sc/STATUS-DUPLICATE-KEY))
+           (fx/check-ok "tomb-ups-ok" (cdr r-tomb-ups)) (fx/chk "get10" (fx/list-bool get10 0))
+           (fx/chk "poll1" (fx= (fx/list-sublen (cdr r-poll1) 0) 1))
+           (fx/chk "sres1" (and (wire/ok (cdr r-sres1)) (fx/list-bool (cdr r-sres1) 0)))
+           (fx/check-count "qf" (cdr r-qf) 2 1) (fx/check-ok "qa" (cdr r-qa))
+           (fx/check-ok "cb" (cdr r-cb)) (fx/check-count "cf" (cdr r-cf) 0 1)
+           (test-query-wire))))
+
+  ;; Try OPEN-BEGIN under core from the supplied manifest.
+  (def- begin-core-open ((st core/CoreState) (manifest str) (handle i64)) -> pr/Msg
+    (let ((sel (fx/c-call st (wire/select-manifest manifest ""))))
+      (cdr (fx/c-call (car sel) (wire/begin-open 1 nil (sg/DUR-CLASS-TERM) 67108864 handle)))))
+
+  ;; Verify profile_full persists STRUCT-KIND-VECTOR into checkpoint manifest -> profile_core rejects reopen with
+  ;; STATUS-UNSUPPORTED-PROFILE (H5) -> drop + checkpoint allows profile_core downgrade reopen!
+  (def test-profile-gates-and-poison () -> bool
+    (let* ((f0 (fx/full-state))
+           (f1 (car (fx/f-call f0 (wire/create-notes 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 7 "salt0001" 1))))
+           (f2 (car (fx/f-call f1 (wire/maintain (list 20 1 2 4 4194304 1))))) (ck1 (fx/f-call f2 (wire/checkpoint 1)))
+           (f3 (car (fx/finish-checkpoint fx/f-call (car ck1) 2))) (c0 (fx/core-state))
+           (c-ob-rej (begin-core-open c0 (fx/list-bytes (cdr ck1) 4) 2))
+           (f4 (car (fx/f-call f3 (wire/maintain (list 27 1))))) (ck2 (fx/f-call f4 (wire/checkpoint 2)))
+           (c-ob-ok (begin-core-open c0 (fx/list-bytes (cdr ck2) 4) 3))
+           (c-ready (car (fx/c-call c0 (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 7 "salt0001" 1))))
+           (r-nosrch (fx/c-call c-ready (search "a" 5 nil)))
+           (r-novec (fx/c-call c-ready (wire/request (pr/OP-VECTOR-SEARCH) (pr/MvNull))))
+           (r-pf (fx/c-call c-ready (wire/request (pr/OP-PERSIST-FAILED) (pr/MvNull))))
+           (r-after-get (fx/c-call (car r-pf) (wire/get-note 1)))
+           (r-after-poll (fx/c-call (car r-pf) (wire/request (pr/OP-POLL) (pr/MvNull)))))
+      (and (fx/check-status "man-vec-rej" c-ob-rej (sc/STATUS-UNSUPPORTED-PROFILE))
+           (fx/check-ok "man-clean-ok" c-ob-ok)
+           (fx/check-status "nosrch" (cdr r-nosrch) (sc/STATUS-UNSUPPORTED-PROFILE))
+           (fx/check-status "novec" (cdr r-novec) (sc/STATUS-UNSUPPORTED-PROFILE))
+           (fx/chk "pf-ok" (and (wire/ok (cdr r-pf)) (fx/list-bool (cdr r-pf) 0)))
+           (fx/check-status "pois-get" (cdr r-after-get) (sc/STATUS-HANDLE-POISONED))
+           (fx/chk "pois-poll" (and (wire/ok (cdr r-after-poll)) (fx/list-bool (cdr r-after-poll) 1))))))
+
+  ;; A visible row alone makes an insert a duplicate: a local table has no sync registers that could also hold the key. Each
+  ;; batch starts with a patch, which only the general decoder takes. A null patch list is malformed before the row is
+  ;; looked up, so a missing row can't turn it into STATUS-NOT-FOUND.
+  (def test-core-write-item-guards () -> bool
+    (let* ((created (car (fx/c-call (fx/core-state) (wire/fast-notes "saltI001"))))
+           (staged (car (fx/c-call created (wire/write (vec (wire/note-insert 10 "a" 1) (wire/note-insert 11 "b" 2))))))
+           (st (fx/flush fx/c-call staged 1))
+           (after-patch (lambda ((s core/CoreState) (op pr/Mv)) -> pr/Msg
+                          (cdr (fx/c-call s (wire/write (vec (wire/note-score 11 3) op))))))
+           (same-batch (cdr (fx/c-call st (wire/write (vec (wire/note-score 11 3) (wire/note-insert 20 "x" 1)
+                                                          (wire/note-insert 20 "y" 2))))))
+           (null-patch (lambda ((pk i64)) -> pr/Msg
+                         (cdr (fx/c-call st (wire/write-op (pr/MvList (vec (pr/MvInt 3) (pr/MvInt 1) (pr/MvInt pk) (pr/MvNull)))))))))
+      (and (fx/check-statuses (sc/STATUS-DUPLICATE-KEY) (cons "insert over a published row" (after-patch st (wire/note-insert 10 "x" 1)))
+             (list (cons "insert over a staged row" (after-patch staged (wire/note-insert 10 "x" 1)))
+                   (cons "insert over a row of the same batch" same-batch)))
+           (fx/check-ok "insert of a new row" (after-patch st (wire/note-insert 12 "x" 1)))
+           (fx/check-statuses (sc/STATUS-BAD-REQUEST) (cons "null patch, missing row" (null-patch 99))
+             (list (cons "null patch, visible row" (null-patch 10))))))))

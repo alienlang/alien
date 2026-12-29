@@ -1,0 +1,56 @@
+;;; Search profile registration, merges, cache and index reopen.
+
+(module step_cases_profiles.profiles_search
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.engine :as en)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_search :as sstep)
+  (import step_cases.fixtures :as fx)
+  (import step_cases.wire :as wire)
+  (import step_cases_profiles.profiles_requests)
+  (export test-search-profile)
+
+  ;; Add a fourth row in a second segment, then merge twice: the first call stores one segment under the next generation and
+  ;; the second changes nothing.
+  (def- merge-step-ok ((st sstep/SearchState) (mg-req pr/Mv)) -> bool
+    (let* ((w (car (fx/s-call st (wire/write-op (wire/note-insert 4 "alpine lake" 70)))))
+           (p (car (fx/s-call w (wire/persisted 2)))) (fl (fx/s-call p (wire/maintain (list 11 1))))
+           (m1 (fx/s-call (car fl) (wire/request (pr/OP-MAINTAIN) mg-req)))
+           (m2 (fx/s-call (car m1) (wire/request (pr/OP-MAINTAIN) mg-req)))
+           (en (fx/s-call (car m2) (wire/maintain (list 13 1)))) (q (fx/s-call (car m2) (search "alpi" 10 nil))))
+      (and (fx= (fx/list-int (cdr fl) 0) 2) (fx= (fx/list-int (cdr m1) 0) 1) (fx= (fx/list-int (cdr m2) 0) 1)
+           (fx= (fx/list-int (cdr m1) 1) (fx+ (fx/list-int (cdr fl) 1) 1)) (fx= (fx/list-int (cdr m2) 1) (fx/list-int (cdr m1) 1))
+           (fx= (fx/list-int (cdr en) 0) (fx/list-int (cdr m1) 1)) (fx= (fx/list-sublen (cdr en) 2) 1)
+           (fx= (fx/list-sublen (cdr q) 2) 2))))
+
+  ;; Verify step_search: quiescent gate rejects register while write staged, auto-sync on publish, BM25 + cache + ADMF.
+  (def test-search-profile () -> bool
+    (let* ((s0 (sstep/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES)))
+           (s1 (car (fx/s-call s0 (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 5 "saltS001" 33))))
+           (w-ops (vec (wire/note-insert 1 "alpine database" 100)
+                                (wire/note-insert 2 "alpha engine" 50) (wire/note-insert 3 "zebra widget" 200)))
+           (s2-st (car (fx/s-call s1 (wire/write w-ops))))
+           (reg-req (pr/MvList (vec (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1)
+                                  (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvReal 2.0)))))
+                                  (pr/MvBool t) (pr/MvInt 2) (pr/MvBool t))))
+           (r-nonq (fx/s-call s2-st (wire/request (pr/OP-MAINTAIN) reg-req)))
+           (s3 (car (fx/s-call s2-st (wire/persisted 1)))) (r-reg (fx/s-call s3 (wire/request (pr/OP-MAINTAIN) reg-req)))
+           (q1 (fx/s-call (car r-reg) (search "alp" 10 nil))) (q2 (fx/s-call (car q1) (search "alpi" 10 nil)))
+           ;; All docs are still in the delta: the merge step changes nothing, so the next query still hits the cache.
+           (mg-req (sc/i64-list-to-mv (list 12 1 100))) (mg0 (fx/s-call (car q2) (wire/request (pr/OP-MAINTAIN) mg-req)))
+           (q2b (fx/s-call (car mg0) (search "alpi" 10 nil)))
+           (qm (fx/s-call (car q2) (search "alp" 10 t))) (fl (fx/s-call (car qm) (wire/maintain (list 11 1))))
+           (en0 (fx/s-call (car fl) (wire/maintain (list 13 1)))) (en-xs (sc/mv-as-list (pr/msg-body (cdr en0))))
+           (reop (fx/s-call (car en0) (wire/request (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 14) (pr/MvInt 1) (vec-ref (if (null en-xs) (vec) en-xs) 0)
+                                       (vec-ref (if (null en-xs) (vec) en-xs) 1)
+                                       (vec-ref (if (null en-xs) (vec) en-xs) 2))))))
+           (q3 (fx/s-call (car reop) (search "alpi" 10 nil))))
+      (and (fx/chk "idle merge keeps the cache"
+                (and (wire/ok (cdr mg0)) (fx= (fx/list-int (cdr mg0) 0) 0) (wire/ok (cdr q2b)) (fx/list-bool (cdr q2b) 3)))
+           (fx/chk "merge step stores the merged index" (merge-step-ok (car reop) mg-req))
+           (fx/check-status "nonq-rej" (cdr r-nonq) (sc/status-from-eng (en/EngInvalidState)))
+           (fx/check-int "reg-ok" (cdr r-reg) 0 3) (fx/check-count "q1" (cdr q1) 2 2)
+           (fx/chk "q2-cache" (and (wire/ok (cdr q2)) (fx= (fx/list-sublen (cdr q2) 2) 1) (fx/list-bool (cdr q2) 3)))
+           (fx/check-count "qm" (cdr qm) 2 2) (fx/check-int "fl" (cdr fl) 0 1)
+           (fx/check-int "reop" (cdr reop) 0 3) (fx/check-count "q3" (cdr q3) 2 1)))))

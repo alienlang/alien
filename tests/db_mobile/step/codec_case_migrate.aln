@@ -1,0 +1,83 @@
+;;; ADMM migration and ADRS checkpoint payloads.
+
+(module step.codec_case_migrate
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import step.codec_case_kit)
+  (export admm-roundtrip-p g-admm-adrs g-admm-header-boundaries)
+
+  ;; Group 3: ADMM v1 migrate payload and ADRS v1 checkpoint payload (embedded ADSC + strict tid/pk ordering).
+  (def g-admm-adrs () -> bool
+    (let* ((t1 (mk-synced-tbl 1 "notes" (val/SyncCell) 'cell)) (t2 (mk-synced-tbl 2 "tasks" (val/SyncRow) 'row))
+           (adsc (ok-str (cd/adsc-encode 2 (list t1 t2)))) (admm (ok-str (cd/admm-encode t 1 adsc)))
+           (r1 (mk-row2 10 "alpha")) (r2 (mk-row2 20 "beta"))
+           (trs (list (cd/make-adrstablerows 1 (list r1 r2)) (cd/make-adrstablerows 2 nil)))
+           (adrs (ok-str (cd/adrs-encode adsc trs)))
+           ;; Hand-craft duplicate-PK, descending-PK, duplicate-tid, descending-tid, and unknown-tid ADRS payloads:
+           (adrs-1r (ok-str (cd/adrs-encode adsc (list (cd/make-adrstablerows 1 (list r1))))))
+           (adrs-2r (ok-str (cd/adrs-encode adsc (list (cd/make-adrstablerows 1 (list r2))))))
+           (rows-off (fx+ (fx+ 12 (len adsc)) 12)) (row1-b (sub adrs-1r rows-off (len adrs-1r)))
+           (row2-b (sub adrs-2r rows-off (len adrs-2r)))
+           (adrs-duppk (cat (set-b (sub adrs-1r 0 rows-off) (fx- rows-off 4) 2) (cat row1-b row1-b)))
+           (adrs-descpk (cat (set-b (sub adrs-1r 0 rows-off) (fx- rows-off 4) 2) (cat row2-b row1-b)))
+           (t-off (fx+ (fx+ 12 (len adsc)) 4)) (tbl1-b (sub adrs-1r t-off (len adrs-1r)))
+           (adrs-t2 (ok-str (cd/adrs-encode adsc (list (cd/make-adrstablerows 2 nil)))))
+           (tbl2-b (sub adrs-t2 t-off (len adrs-t2)))
+           (adrs-duptid (cat (set-b (sub adrs-1r 0 t-off) (fx- t-off 4) 2) (cat tbl1-b tbl1-b)))
+           (adrs-desctid (cat (set-b (sub adrs-1r 0 t-off) (fx- t-off 4) 2) (cat tbl2-b tbl1-b)))
+           (adrs-unktid (set-b adrs-t2 t-off 9)))
+      (and (ok-with (cd/admm-decode admm)
+             (lambda (m) (and (cd/admmpayload-rebuild-flag m) (fx= (cd/admmpayload-target-tid m) 1)
+                              (equal (cd/admmpayload-schema-bytes m) adsc)))) (err= (cd/admm-encode nil 0 adsc) 1)
+           (err= (cd/admm-encode nil 1 "NOT-VALID-ADSC-BYTES") 3) (err= (cd/admm-decode "short") 3)
+           (err= (cd/admm-decode (cat "BADM" (sub admm 4 (len admm)))) 3) (err= (cd/admm-decode (set-b admm 8 2)) 3)
+           (err= (cd/admm-decode (set-b admm 9 1)) 3)
+           (ok-with (cd/adrs-decode adrs)
+             (lambda (p) (and (equal (cd/adrspayload-schema-bytes p) adsc) (fx= (len (cd/adrspayload-table-rows p)) 2)
+                              (equal (ok-str (cd/adrs-encode adsc (cd/adrspayload-table-rows p))) adrs))))
+           (err= (cd/adrs-encode "INVALID-ADSC-BYTES-HERE" nil) 3)
+           (all-of (list (list (cd/make-adrstablerows 9 nil))
+                         (list (cd/make-adrstablerows 2 nil) (cd/make-adrstablerows 1 nil))
+                         (list (cd/make-adrstablerows 1 (list r2 r1))) (list (cd/make-adrstablerows 1 (list r1 r1))))
+             (lambda (row) (err= (cd/adrs-encode adsc row) 1)))
+           (all-of (list adrs-duppk adrs-descpk adrs-duptid adrs-desctid adrs-unktid)
+             (lambda (row) (err= (cd/adrs-decode row) 3))) (err= (cd/adrs-decode (cat adrs "X")) 3)
+           ;; Row 1's values start at rows-off + 10, its text column at rows-off + 19: no values, no text column, bad tag.
+           (all-of (list (sub adrs-1r 0 (fx+ rows-off 10)) (sub adrs-1r 0 (fx+ rows-off 19))
+                         (cat (sub adrs-1r 0 (fx+ rows-off 19)) (bytes-byte 9)))
+             (lambda (row) (err= (cd/adrs-decode row) 3)))
+           (err= (cd/adrs-decode (cat "BADR" (sub adrs 4 (len adrs)))) 3))))
+
+  ;; Check the rebuild word, target and embedded schema through ADMM encode/decode/re-encode.
+  (def admm-roundtrip-p ((rebuild bool) (tid i64) (adsc str)) -> bool
+    (ok-with (cd/admm-encode rebuild tid adsc)
+      (lambda (raw)
+        (and (fx= (bytes-u32-at raw 8) (if rebuild 1 0))
+             (ok-with (cd/admm-decode raw)
+               (lambda (m)
+                 (and (equal (cd/admmpayload-rebuild-flag m) rebuild)
+                      (fx= (cd/admmpayload-target-tid m) tid)
+                      (equal (cd/admmpayload-schema-bytes m) adsc)
+                      (equal (ok-str (cd/admm-encode (cd/admmpayload-rebuild-flag m)
+                                       (cd/admmpayload-target-tid m) (cd/admmpayload-schema-bytes m))) raw))))))))
+
+  ;; Build distinct local tables for a fully encoded table-count boundary fixture.
+  (def- mk-local-tables ((n i64) (acc (list val/MobileTable))) -> (list val/MobileTable)
+    (if (fx= n 0) acc
+      (mk-local-tables (fx- n 1) (cons (mk-local-tbl n (cat "table_" (cd/u60-to-dec n))) acc))))
+
+  ;; Group 6: direct ADMM encoder header rejections, the exact empty-schema boundary and a false rebuild flag.
+  (def g-admm-header-boundaries () -> bool
+    (let* ((empty (ok-str (cd/adsc-encode 1 nil)))
+           (too-many (cat (sub empty 0 12) (sub (bytes-u32 (fx+ (val/MAX-TABLES) 1)) 0 2)))
+           (at-limit (ok-str (cd/adsc-encode 1 (mk-local-tables 256 nil))))
+           (extra (ok-str (cd/adsc-encode 1 (list (mk-local-tbl 257 "overflow")))))
+           ;; All 257 table bodies are valid; only the wire table count is excessive.
+           (full-too-many (cat (set-b (set-b at-limit 12 1) 13 1) (sub extra 14 (len extra))))
+           (populated (ok-str (cd/adsc-encode 2 (list (mk-synced-tbl 1 "notes" (val/SyncCell) 'cell))))))
+      (and (fx= (len empty) 14) (fx= (bytes-u32-at empty 8) 1) (fx= (bytes-u16-at empty 12) 0)
+           (err= (cd/admm-encode t 1 (set-b empty 8 0)) 3)
+           (all-of (list (cat "BADS" (sub empty 4 14)) (set-b empty 4 2) too-many (cat empty "X")
+                         (sub empty 0 13) (set-b empty 12 1) full-too-many)
+             (lambda (raw) (err= (cd/admm-encode t 1 raw) 3)))
+           (admm-roundtrip-p t 1 empty) (admm-roundtrip-p nil 1 populated)))))

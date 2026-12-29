@@ -1,0 +1,21 @@
+;;; Search and vector search requests of the step profile cases.
+
+(module step_cases_profiles.profiles_requests
+  (import db_mobile.proto :as pr)
+  (import step_cases.wire :as wire)
+  (export search vec-search vec-search-sid)
+
+  ;; Search table 1 with the requested limit and matches-only flag.
+  (def search ((text str) (limit i64) (matches-only bool)) -> wire/Request
+    (wire/request (pr/OP-SEARCH)
+      (pr/MvList (vec (pr/MvInt 1) (pr/MvStr text) (pr/MvInt limit) (pr/MvBool nil) (pr/MvBool matches-only)))))
+
+  ;; Search sidecar 2 with the specified key filters.
+  (def vec-search ((values pr/Mv) (limit i64) (allow pr/Mv) (keys pr/Mv)) -> wire/Request
+    (wire/request (pr/OP-VECTOR-SEARCH)
+      (pr/MvList (vec (pr/MvInt 2) values (pr/MvInt limit) (pr/MvInt 32) (pr/MvBool t) allow keys (pr/MvReal 60.0)))))
+
+  ;; Search the named sidecar with the specified key filters.
+  (def vec-search-sid ((sid i64) (values pr/Mv) (limit i64) (allow pr/Mv) (keys pr/Mv)) -> wire/Request
+    (wire/request (pr/OP-VECTOR-SEARCH)
+      (pr/MvList (vec (pr/MvInt sid) values (pr/MvInt limit) (pr/MvInt 32) (pr/MvBool t) allow keys (pr/MvReal 60.0))))))
