@@ -1,0 +1,642 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/constant_time/noise_hpke_ct_test.aln -- Noise / Noise-PQ / HPKE secret-handling checks
+;;;
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/constant_time/noise_hpke_ct_test.aln
+;;; 1. Results: a generated program imports noise, noise_pq and crypto_hpke and runs a full XX handshake plus
+;;;    transport, rekey and SecretSlot transport (close! refuses further use), a hybrid PQ XX handshake, HPKE base
+;;;    and X-Wing seal/open, HPKE slot contexts with wipe!, and the failure guards: all-zero DH ephemeral rejected,
+;;;    tag flip rejected, nonce 2^64-2 encrypts once then 2^64-1 is refused, truncation, out-of-turn, oversize
+;;;    prologue and message-limit rejections (HPKE test limit is 1). It checks that the initiator and responder
+;;;    agree; it does not check published vectors. Published vectors for classic Noise are held by
+;;;    tests/stdlib/net/crypto_proto_test.aln. noise_pq_test holds Noise-PQ transcript digests checked with
+;;;    OpenSSL; diff_hpke_xwing validates its oracle against RFC 9180 A.1.1 and A.2.1 vectors;
+;;;    pqc_slhdsa_hpke_test runs RFC 9180 Appendix A.1 and A.2 KATs. diff_noise_pq_openssl only compares
+;;;    against OpenSSL and holds no fixed vectors. close! and wipe! are checked
+;;;    on the old state values as well (send and recv slots, key and exporter slots), so removing any single wipe
+;;;    in noise-slot-close! or hpke-slot-ctx-wipe! fails the test. The wipes inside the HPKE setup are not covered
+;;;    here. It runs at -O1, -O2 and
+;;;    -O2 with a 64 KiB heap on x86-64, and at -O1 and -O2 on AArch64 under qemu-aarch64 ([SKIP] without it, final
+;;;    line NOISE_HPKE_CT_PASSED N checks-WITH-SKIPS).
+;;; 2. Static: alien-ir-verify --ct-check on the shipped crypto/ct-eq with both texts secret and
+;;;    crypto_hpke/ct-tag16-eq with tag and expected secret (offset public), for x86-64 and AArch64 at -O1 and -O2.
+;;;    Then copies of lib/crypto.aln (early exit in ct-diff-loop) and lib/crypto_hpke.aln (secret branch with a loop
+;;;    spin in ct-tag16-eq, so -O1 and -O2 both report it; see crypto_ct_audit_test) must be reported with exit
+;;;    code 1, and a copy whose tag compare is truncated to the first word must let a flipped last-byte tag open
+;;;    (kill marker), so no check passes because it reads a stub. The truncate mutant covers only the pure
+;;;    aes128-gcm-open path through ct-tag16-eq. HPKE seal/open uses the runtime builtin tag compare and is covered
+;;;    separately by the behavioural good and flipped tag runs on each target. The same kill program also runs
+;;;    against the real library on each target as a control (MUTANT_KILLED). It adds Noise and Noise-PQ handshake
+;;;    and transport behaviour, Noise slot close and HPKE wipe checks on the old states, and per-target kill controls,
+;;;    which crypto_ct_audit_test does not run. The report parser is strict (exact
+;;;    line shapes, exact order, summary counts recomputed) and self-tests below cover wrong order, wrong counts,
+;;;    trailing text, mixed targets, level mismatch and trailing class lines.
+;;; Scope: -O1 and -O2 only, x86-64 and AArch64. No function of noise.aln, noise_pq.aln or crypto_secret.aln is
+;;;    checked statically here. Not covered: runtime AEAD tag compares inside bytes-aes-gcm
+;;;    builtins, ML-KEM internals, crypto_secret loops, the all-zero ephemeral check, public length checks, -Os.
+;;;    Immutable str snapshots are not wiped in place (callers release prior handshake states); the wipeable paths
+;;;    are the SecretSlot transports, whose close!/wipe! are checked behaviourally here. A pass is no guarantee
+;;;    about timing. Missing build tools (build/alien, build/alien-ir-verify, build/alien-compiler) exit 1.
+
+(import sh :as sh)
+(import str :as s)
+
+;; A leak put into a copy of lib/<src>: in definition name, from becomes to; every spec must then fail. The copy is
+;; written to <mod> in a library folder that is searched before lib.
+(struct Leak (src str) (mod str) (name str) (from str) (to str) (specs (list str)) (exp str))
+
+;; Number of times x occurs in src from i on, added to n.
+(def- hits ((src str) (x str) (i i64) (n i64)) -> i64
+  (let ((k (string-find src x i))) (if (fx< k 0) n (hits src x (fx+ k (len x)) (fx+ n 1)))))
+
+;; src with the one occurrence of from replaced by to; raises when it is missing or repeated.
+(def- swap-once ((src str) (from str) (to str)) -> str
+  (if (not (fx= (hits src from 0 0) 1))
+    (error (cat "noise_hpke_ct_test: anchor missing or repeated: " from))
+    (let ((k (string-find src from 0))) (cat (sub src 0 k) to (sub src (fx+ k (len from)) (len src))))))
+
+;; The shortest text from k that try-parse-lisp reads as exactly one form, trying each ')' from i on.
+(def- one-form ((src str) (k i64) (i i64)) -> str
+  (let ((e (string-find src ")" i)))
+    (if (fx< e 0)
+      (error "noise_hpke_ct_test: form without an end")
+      (let* ((cut (sub src k (fx+ e 1))) (r (try-parse-lisp cut)))
+        (if (and (equal (str (at r 0)) "ok") (fx= (length (at r 1)) 1)) cut (one-form src k (fx+ e 1)))))))
+
+;; The one definition of name in src, by def or def-; raises when it is missing or repeated.
+(def- def-of ((src str) (name str)) -> str
+  (let* ((pub (cat "(def " name " ")) (priv (cat "(def- " name " ")) (n (fx+ (hits src pub 0 0) (hits src priv 0 0)))
+         (k (string-find src (if (fx= (hits src pub 0 0) 1) pub priv) 0)))
+    (if (fx= n 1) (one-form src k k) (error (cat "noise_hpke_ct_test: definition missing or repeated: " name)))))
+
+;; ---------------------------------------------------------------------------
+;; Part 1: behavioural program (runs at -O1/-O2 on x86-64, and under qemu-aarch64)
+;; ---------------------------------------------------------------------------
+
+;; Program for part 1. It prints NOISE_HPKE_CT_PASSED and the number of checks, or raises at the first failure.
+(def- behavior-program () -> str
+  (cat
+"(import result :as res)\n(import crypto :as c)\n(import noise :as ns)\n(import noise_pq :as pq)\n(import crypto_hpke :as h)\n"
+"(struct Tally (n i64))\n"
+"(def- ckb ((tl Tally) (label str) (ok bool)) -> Tally\n"
+"  (if ok (make-tally (fx+ (tally-n tl) 1)) (error (cat \"FAIL \" label))))\n"
+"(def- (ok-some a) ((r (? a)) (label str)) -> a\n"
+"  (if (null r) (error (cat \"FAIL \" label)) r))\n"
+"(def- (err-p a) ((r (res/Result a str))) -> bool (res/err-p r))\n"
+"(def- (ok-unwrap a) ((r (res/Result a str)) (label str)) -> a\n"
+"  (match r ((res/Ok v) v) ((res/Err e) (error (cat \"FAIL \" label \": \" e)))))\n"
+"(def- pat-seq-loop ((sb !strbuf) (i i64) (n i64) (seed i64)) -> str\n"
+"  (if (fx>= i n) (strbuf-to-str sb) (pat-seq-loop (strbuf-push-byte! sb (fxand (fx+ seed (fx* i 13)) 255)) (fx+ i 1) n seed)))\n"
+"(def- pat-seq ((n i64) (seed i64)) -> str (pat-seq-loop (strbuf-new n) 0 n seed))\n"
+"(def- pat ((n i64) (b i64)) -> str\n"
+"  (if (fx<= n 0) \"\" (cat (bytes-byte b) (pat (fx- n 1) b))))\n"
+"(def- flip ((s str) (pos i64) (mask i64)) -> str\n"
+"  (cat (sub s 0 pos) (bytes-byte (fxxor (byte s pos) mask)) (sub s (fx+ pos 1) (len s))))\n"
+"(def- xkp ((seed i64)) -> ns/NoiseKeypair\n"
+"  (ok-unwrap (ns/noise-keypair-from-priv (pat-seq 32 seed)) \"xkp\"))\n"
+"(def- xx-handshake ((si ns/NoiseKeypair) (sr ns/NoiseKeypair) (ei str) (er str) (ei2 str))\n"
+"  -> (pair ns/TransportState ns/TransportState)\n"
+"  (let* ((hi0 (ok-unwrap (ns/noise-handshake-init \"Noise_XX_25519_AESGCM_SHA256\" t \"\" si nil) \"xx init i\"))\n"
+"         (hr0 (ok-unwrap (ns/noise-handshake-init \"Noise_XX_25519_AESGCM_SHA256\" nil \"\" sr nil) \"xx init r\"))\n"
+"         (w0 (ok-unwrap (ns/noise-write-message hi0 \"\" ei) \"xx w0\"))\n"
+"         (r0 (ok-unwrap (ns/noise-read-message hr0 (ns/handshakewriteresult-message w0)) \"xx r0\"))\n"
+"         (_p0 (ckb (make-tally 0) \"xx p0\" (equal (ns/handshakereadresult-payload r0) \"\")))\n"
+"         (w1 (ok-unwrap (ns/noise-write-message (ns/handshakereadresult-state r0) \"\" er) \"xx w1\"))\n"
+"         (r1 (ok-unwrap (ns/noise-read-message (ns/handshakewriteresult-state w0) (ns/handshakewriteresult-message w1)) \"xx r1\"))\n"
+"         (w2 (ok-unwrap (ns/noise-write-message (ns/handshakereadresult-state r1) \"\" ei2) \"xx w2\"))\n"
+"         (r2 (ok-unwrap (ns/noise-read-message (ns/handshakewriteresult-state w1) (ns/handshakewriteresult-message w2)) \"xx r2\"))\n"
+"         (ti (ns/handshakewriteresult-transport w2)) (tr (ns/handshakereadresult-transport r2)))\n"
+"    (if (or (null ti) (null tr)) (error \"FAIL xx transport\") (cons ti tr))))\n"
+;; ---- Noise XX (AESGCM) plus transport, rekey, slot close ----
+"(def- part-noise ((tl Tally)) -> Tally\n"
+"  (let* ((si (xkp 1)) (sr (xkp 2))\n"
+"         (tt (xx-handshake si sr (pat-seq 32 3) (pat-seq 32 4) (pat-seq 32 5)))\n"
+"         (ti (car tt)) (tr (cdr tt))\n"
+"         (tl1 (ckb tl \"hash\" (equal (ns/transportstate-handshake-hash ti) (ns/transportstate-handshake-hash tr))))\n"
+"         (e1 (ok-unwrap (ns/noise-encrypt-transport ti \"hello\") \"e1\"))\n"
+"         (d1 (ok-unwrap (ns/noise-decrypt-transport tr (ns/transportstepresult-data e1)) \"d1\"))\n"
+"         (tl2 (ckb tl1 \"transport\" (equal (ns/transportstepresult-data d1) \"hello\")))\n"
+"         (bad (flip (ns/transportstepresult-data e1) (fx- (len (ns/transportstepresult-data e1)) 1) 1))\n"
+"         (tl3 (ckb tl2 \"tag-flip\" (err-p (ns/noise-decrypt-transport tr bad))))\n"
+"         (ti2 (ok-unwrap (ns/noise-rekey-send (ns/transportstepresult-state d1)) \"rk\"))\n"
+"         (tr2 (ok-unwrap (ns/noise-rekey-recv (ns/transportstepresult-state e1)) \"rk\"))\n"
+"         (e2 (ok-unwrap (ns/noise-encrypt-transport ti2 \"again\") \"e2\"))\n"
+"         (d2 (ok-unwrap (ns/noise-decrypt-transport tr2 (ns/transportstepresult-data e2)) \"d2\"))\n"
+"         (tl4 (ckb tl3 \"rekey\" (equal (ns/transportstepresult-data d2) \"again\")))\n"
+"         (sl (ok-unwrap (ns/noise-transport-into-slots (ns/transportstepresult-state d2)) \"slots\"))\n"
+"         (slr (ok-unwrap (ns/noise-transport-into-slots (ns/transportstepresult-state e2)) \"slots\"))\n"
+"         (se (ok-unwrap (ns/noise-slot-encrypt sl \"slot\") \"se\"))\n"
+"         (sd (ok-unwrap (ns/noise-slot-decrypt slr (ns/noiseslotstepresult-data se)) \"sd\"))\n"
+"         (tl5 (ckb tl4 \"slot\" (equal (ns/noiseslotstepresult-data sd) \"slot\")))\n"
+"         (old (ns/noiseslotstepresult-state sd))\n"
+"         (closed (ns/noise-slot-close! old))\n"
+"         (tl6 (ckb tl5 \"slot-closed\" (and (not (ns/noise-slot-live? closed)) (err-p (ns/noise-slot-encrypt closed \"x\")))))\n"
+"         (tl7 (ckb tl6 \"slot-old-send-wiped\" (err-p (ns/noise-slot-encrypt old \"x\"))))\n"
+"         (se2 (ok-unwrap (ns/noise-slot-encrypt (ns/noiseslotstepresult-state se) \"again2\") \"se2\"))\n"
+"         (tl8 (ckb tl7 \"slot-old-recv-wiped\" (err-p (ns/noise-slot-decrypt old (ns/noiseslotstepresult-data se2))))))\n"
+"    tl8))\n"
+;; ---- Noise nonce exhaustion, low-order DH, truncated, out-of-turn, prologue ----
+"(def- part-noise-neg ((tl Tally)) -> Tally\n"
+"  (let* ((k (pat-seq 32 9))\n"
+"         (cs (ok-unwrap (ns/cipher-init-with k 'aesgcm) \"cipher\"))\n"
+"         (csmax (ok-unwrap (ns/cipher-set-nonce cs 4294967295 4294967295) \"setmax\"))\n"
+"         (tl1 (ckb tl \"nonce-max\" (err-p (ns/cipher-encrypt-with-ad csmax \"\" \"x\"))))\n"
+"         (cs1 (ok-unwrap (ns/cipher-set-nonce cs 4294967295 4294967294) \"set1\"))\n"
+"         (e1 (ok-unwrap (ns/cipher-encrypt-with-ad cs1 \"\" \"x\") \"e1\"))\n"
+"         (tl2 (ckb tl1 \"nonce-last\" (err-p (ns/cipher-encrypt-with-ad (car e1) \"\" \"y\"))))\n"
+"         (si (xkp 11)) (sr (xkp 12))\n"
+"         (hi0 (ok-unwrap (ns/noise-handshake-init \"Noise_XX_25519_AESGCM_SHA256\" t \"\" si nil) \"init\"))\n"
+"         (hr0 (ok-unwrap (ns/noise-handshake-init \"Noise_XX_25519_AESGCM_SHA256\" nil \"\" sr nil) \"init\"))\n"
+"         (tl3 (ckb tl2 \"out-of-turn\" (err-p (ns/noise-write-message hr0 \"\" (pat-seq 32 13)))))\n"
+"         (tl4 (ckb tl3 \"prologue\" (err-p (ns/noise-handshake-init \"Noise_XX_25519_AESGCM_SHA256\" t (pat 65537 0) si nil))))\n"
+"         (tx (car (xx-handshake (xkp 14) (xkp 15) (pat-seq 32 16) (pat-seq 32 17) (pat-seq 32 18))))\n"
+"         (tl5 (ckb tl4 \"slot-life\" (ns/noise-slot-live? (ok-unwrap (ns/noise-transport-into-slots tx) \"sl\"))))\n"
+"         (hi1 hi0)\n"
+"         (w0 (ok-unwrap (ns/noise-write-message hi1 \"\" (pat-seq 32 19)) \"w0\"))\n"
+"         (msgz (cat (pat 32 0) (sub (ns/handshakewriteresult-message w0) 32 (len (ns/handshakewriteresult-message w0)))))\n"
+"         (r0z (ok-unwrap (ns/noise-read-message hr0 msgz) \"r0z\"))\n"
+"         (tl6 (ckb tl5 \"low-order\" (err-p (ns/noise-write-message (ns/handshakereadresult-state r0z) \"\" (pat-seq 32 20)))))\n"
+"         (tl7 (ckb tl6 \"trunc\" (err-p (ns/noise-read-message hr0 (sub (ns/handshakewriteresult-message w0) 0 31))))))\n"
+"    tl7))\n"
+;; ---- PQ XX (ML-KEM-512 ChaChaPoly) ----
+"(def- part-pq ((tl Tally)) -> Tally\n"
+"  (let* ((si (xkp 21)) (sr (xkp 22))\n"
+"         (hi0 (ok-unwrap (pq/noise-pq-handshake-init \"Noise_XX_25519+MLKEM512_ChaChaPoly_SHA256\" t \"\" si nil nil nil) \"pq i\"))\n"
+"         (hr0 (ok-unwrap (pq/noise-pq-handshake-init \"Noise_XX_25519+MLKEM512_ChaChaPoly_SHA256\" nil \"\" sr nil nil nil) \"pq r\"))\n"
+"         (w0 (ok-unwrap (pq/noise-pq-write-message hi0 \"\" (pat-seq 32 23) (pat-seq 64 24) nil) \"pq w0\"))\n"
+"         (r0 (ok-unwrap (pq/noise-pq-read-message hr0 (pq/pqwriteresult-message w0)) \"pq r0\"))\n"
+"         (w1 (ok-unwrap (pq/noise-pq-write-message (pq/pqreadresult-state r0) \"\" (pat-seq 32 25) nil (pat-seq 32 26)) \"pq w1\"))\n"
+"         (r1 (ok-unwrap (pq/noise-pq-read-message (pq/pqwriteresult-state w0) (pq/pqwriteresult-message w1)) \"pq r1\"))\n"
+"         (w2 (ok-unwrap (pq/noise-pq-write-message (pq/pqreadresult-state r1) \"\" nil nil nil) \"pq w2\"))\n"
+"         (r2 (ok-unwrap (pq/noise-pq-read-message (pq/pqwriteresult-state w1) (pq/pqwriteresult-message w2)) \"pq r2\"))\n"
+"         (ti (ok-some (pq/pqwriteresult-transport w2) \"pq ti\")) (tr (ok-some (pq/pqreadresult-transport r2) \"pq tr\"))\n"
+"         (tl0 (ckb tl \"pq-done\" (and (not (null ti)) (not (null tr))\n"
+"                 (pq/pqhandshakestate-done (pq/pqwriteresult-state w2)) (pq/pqhandshakestate-done (pq/pqreadresult-state r2)))))\n"
+"         (e1 (ok-unwrap (ns/noise-encrypt-transport ti \"pq\") \"pq e1\"))\n"
+"         (d1 (ok-unwrap (ns/noise-decrypt-transport tr (ns/transportstepresult-data e1)) \"pq d1\"))\n"
+"         (tl1 (ckb tl0 \"pq-transport\" (equal (ns/transportstepresult-data d1) \"pq\")))\n"
+"         (tl2 (ckb tl1 \"pq-hash\" (equal (ns/transportstate-handshake-hash ti) (ns/transportstate-handshake-hash tr)))))\n"
+"    tl2))\n"
+;; ---- HPKE x25519 base + X-Wing + slot ----
+"(def- part-hpke ((tl Tally)) -> Tally\n"
+"  (let* ((s (h/hpke-suite 32 1 2))\n"
+"         (kp (ok-unwrap (h/hpke-derive-keypair-x25519 (pat-seq 32 30)) \"kp\"))\n"
+"         (so (ok-unwrap (h/hpke-seal-base s (h/hpkekp-pk kp) \"info\" \"aad\" \"pt\" (pat-seq 32 31)) \"seal\"))\n"
+"         (pt (ok-unwrap (h/hpke-open-base s (h/hpkeseal-enc so) (h/hpkekp-sk kp) \"info\" \"aad\" (h/hpkeseal-ct so)) \"open\"))\n"
+"         (tl0 (ckb tl \"hpke-roundtrip\" (equal pt \"pt\")))\n"
+"         (bad (flip (h/hpkeseal-ct so) (fx- (len (h/hpkeseal-ct so)) 1) 1))\n"
+"         (tl1 (ckb tl0 \"hpke-tag-flip\" (err-p (h/hpke-open-base s (h/hpkeseal-enc so) (h/hpkekp-sk kp) \"info\" \"aad\" bad))))\n"
+"         (setup (ok-unwrap (h/hpke-setup-base-s s (h/hpkekp-pk kp) \"info\" (pat-seq 32 32)) \"setup\"))\n"
+"         (ctx1 (ok-unwrap (h/hpke-ctx-with-max-seq (h/hpkesetup-ctx setup) 1) \"max\"))\n"
+"         (se1 (ok-unwrap (h/hpke-ctx-seal ctx1 \"\" \"m1\") \"se1\"))\n"
+"         (tl2 (ckb tl1 \"hpke-seq-limit\" (err-p (h/hpke-ctx-seal (car se1) \"\" \"m2\"))))\n"
+"         (xw (h/hpke-suite 25722 1 1))\n"
+"         (xk (ok-unwrap (h/hpke-derive-keypair-xwing (pat-seq 32 33)) \"xkp\"))\n"
+"         (xso (ok-unwrap (h/hpke-seal-base xw (h/hpkekp-pk xk) \"info\" \"aad\" \"xwpt\" (pat-seq 64 34)) \"xwseal\"))\n"
+"         (xpt (ok-unwrap (h/hpke-open-base xw (h/hpkeseal-enc xso) (h/hpkekp-sk xk) \"info\" \"aad\" (h/hpkeseal-ct xso)) \"xwopen\"))\n"
+"         (tl3 (ckb tl2 \"hpke-xwing\" (equal xpt \"xwpt\")))\n"
+"         (ss (ok-unwrap (h/hpke-setup-base-slot-s s (h/hpkekp-pk kp) \"info\" (pat-seq 32 35)) \"ssetup\"))\n"
+"         (sr (ok-unwrap (h/hpke-setup-base-slot-r s (h/hpkeslotsetup-enc ss) (h/hpkekp-sk kp) \"info\") \"sopen\"))\n"
+"         (sseal (ok-unwrap (h/hpke-slot-ctx-seal (h/hpkeslotsetup-ctx ss) \"aad\" \"slotpt\") \"sseal\"))\n"
+"         (sopen (ok-unwrap (h/hpke-slot-ctx-open sr \"aad\" (cdr sseal)) \"sopen\"))\n"
+"         (tl4 (ckb tl3 \"hpke-slot\" (equal (cdr sopen) \"slotpt\")))\n"
+"         (wd (h/hpke-slot-ctx-wipe! sr))\n"
+"         (tl5 (ckb tl4 \"hpke-wipe\" (and (not (h/hpke-slot-ctx-live? wd)) (err-p (h/hpke-slot-ctx-open wd \"aad\" (cdr sseal))))))\n"
+"         (tl6 (ckb tl5 \"hpke-old-key-wiped\" (err-p (h/hpke-slot-ctx-open sr \"aad\" (cdr sseal)))))\n"
+"         (tl7 (ckb tl6 \"hpke-old-exp-wiped\" (err-p (h/hpke-slot-ctx-export-slot sr \"exp\" 32)))))\n"
+"    tl7))\n"
+"(def xa-cli-main () -> i64 !io\n"
+"  (let ((tl (part-hpke (part-pq (part-noise-neg (part-noise (make-tally 0)))))))\n"
+"    (print (cat \"NOISE_HPKE_CT_PASSED \" (str (tally-n tl)) \" checks\")) 0)\n)\n"))
+
+;; Program for the behavioural mutant kill: seals with the pure bitsliced GCM, opens the untouched ciphertext
+;; and requires the right plaintext, then flips the last tag byte and opens again. Each run prints exactly one
+;; line: GOOD_OPEN_REJECTED or GOOD_OPEN_WRONG_PLAINTEXT (exit 2) when the untouched open fails, MUTANT_KILLED
+;; (exit 0) when the flipped open is rejected after a good open, or MUTANT_SURVIVED (exit 1) when the flipped
+;; open wrongly succeeds after a good open. So a library that rejects everything cannot print MUTANT_KILLED.
+;; Covers only the pure aes128-gcm-open path through ct-tag16-eq. Does not cover HPKE seal/open
+;; (hpke-seal-base/hpke-open-base), which dispatches to the runtime builtin tag compare (gcm-seal/gcm-open), nor
+;; ML-KEM or the slot contexts; those use the runtime compare and are covered by part 1 on each target.
+(def- kill-program () -> str
+  (cat "(import result :as res)\n(import crypto_hpke :as h)\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let* ((key \"0123456789abcdef\")\n"
+       "         (nonce \"0123456789ab\")\n"
+       "         (so (match (h/aes128-gcm-seal key nonce \"\" \"pt\") ((res/Ok v) v) ((res/Err e) (error e))))\n"
+       "         (good (h/aes128-gcm-open key nonce \"\" so))\n"
+       "         (bad (cat (sub so 0 (fx- (len so) 1)) (bytes-byte (fxxor (byte so (fx- (len so) 1)) 1))))\n"
+       "         (flipped (h/aes128-gcm-open key nonce \"\" bad)))\n"
+       "    (match good\n"
+       "      ((res/Err _e) (progn (print \"GOOD_OPEN_REJECTED\") 2))\n"
+       "      ((res/Ok gpt) (if (not (equal gpt \"pt\"))\n"
+       "                        (progn (print \"GOOD_OPEN_WRONG_PLAINTEXT\") 2)\n"
+       "                        (match flipped ((res/Err _e2) (progn (print \"MUTANT_KILLED\") 0)) ((res/Ok _pt) (progn (print \"MUTANT_SURVIVED\") 1))))))))\n"))
+
+;; Program for part 2: imports the shipped modules, whose definitions are then all compiled.
+(def- static-program () -> str
+  (cat "(import crypto :as c)\n(import crypto_hpke :as h)\n(import noise :as n)\n(import noise_pq :as p)\n"
+       "(def main () -> i64 !io\n  (let ((x \"0123456789abcdef0123456789abcdef\"))\n    (print (c/ct-eq x x)) (print (h/aes128-gcm-seal (sub x 0 16) (sub x 0 12) \"\" \"hi\"))\n"
+       "    (print (n/noise-max-message-len)) (print (p/noise-pq-kem-ct-len 768)) 0))\n"))
+
+;; Secret specs for part 2: ct-eq with both texts secret, ct-tag16-eq with tag and expected secret.
+(def- ct-specs () -> (list str)
+  (list "crypto/ct-eq:0s,1s" "crypto_hpke/ct-tag16-eq:0s,2s"))
+
+;; Every leak. leak-1 exits ct-diff-loop at the first mismatch (0 of 2 pass); leak-2 branches on secret d0 via a
+;; loop spin so -O1 and -O2 both report it (0 of 2 pass; see crypto_ct_audit_test). The spin helper is injected by
+;; write-leaks. leak-3 truncates the tag compare to the first word; it is never ct-checked (branch-free) and is
+;; killed behaviourally by the last-byte flip below.
+(def- leaks () -> (list Leak)
+  (list
+    (make-leak "crypto.aln" "crypto.aln" "ct-diff-loop" "((fx>= i n) diff)" "((or (fx>= i n) (not (fx= diff 0))) diff)" (list (car (ct-specs))) "CT-CHECK SUMMARY FAIL: 0 of 2 checks passed")
+    (make-leak "crypto_hpke.aln" "crypto_hpke.aln" "ct-tag16-eq" "(fx= (fxor (fxor d0 d1) (fxor d2 d3)) 0)"
+               "(fx= (if (fx= d0 0) (fxor (fxor d0 d1) (fxor d2 d3)) (ct-spin 64 d0)) 0)" (list (car (cdr (ct-specs)))) "CT-CHECK SUMMARY FAIL: 0 of 2 checks passed")
+    (make-leak "crypto_hpke.aln" "crypto_hpke.aln" "ct-tag16-eq" "(fx= (fxor (fxor d0 d1) (fxor d2 d3)) 0)"
+               "(fx= d0 0)" (list (car (cdr (ct-specs)))) "MUTANT_SURVIVED")))
+
+;; Spin helper injected into leak 1 so -O2 cannot if-convert the branch away, as in crypto_ct_audit_test.
+(def- spin-src () -> str
+  "  (def- ct-spin ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (ct-spin (fx- n 1) (fxxor (fx+ acc n) 7))))\n")
+
+;; Write the module of each leak to leak<k>/ in dir. Leak 1 (index 1, the secret-branch leak) also injects the
+;; spin helper above.
+(def- write-leaks ((dir str) (xs (list Leak)) (k i64)) -> i64 (!fs !fs-ro)
+  (if (null xs) k
+    (let* ((x (car xs)) (src (read-file (cat "lib/" (leak-src x)))) (form (def-of src (leak-name x))) (out (cat dir "/leak" (str k) "/" (leak-mod x))))
+      (sh/mkdir-p (sh/dirname out))
+      (write-file out (if (fx= k 1) (swap-once src form (cat (spin-src) (swap-once form (leak-from x) (leak-to x)))) (swap-once src form (swap-once form (leak-from x) (leak-to x)))))
+      (write-leaks dir (cdr xs) (fx+ k 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Strict parser for alien-ir-verify --ct-check reports (exact order, trimmed).
+;; A report is: zero or more per-spec lines "CT-CHECK PASS [<tag>] <spec> levelA=pass levelB=pass ..."
+;; (or FAIL lines with indented violation continuations), then exactly one summary line as the last non-empty
+;; line. parse-report returns (passed total failed) or nil when the shape is wrong for arch. Verdict is
+;; "PASS" or "FAIL". Counts are recomputed from the summary: passed + failed must equal total.
+;; ---------------------------------------------------------------------------
+
+;; First unsigned integer at position p (digits only), or -1 when there is none.
+(def- int-at ((s str) (p i64)) -> i64
+  (if (or (fx>= p (len s)) (not (and (fx>= (byte s p) 48) (fx<= (byte s p) 57)))) -1 (int-scan s p 0)))
+
+;; Accumulate the digit run starting at p.
+(def- int-scan ((s str) (p i64) (acc i64)) -> i64
+  (if (and (fx< p (len s)) (fx>= (byte s p) 48) (fx<= (byte s p) 57))
+    (int-scan s (fx+ p 1) (fx+ (fx* acc 10) (fx- (byte s p) 48))) acc))
+
+;; First integer right after needle in s, or -1.
+(def- after-int ((s str) (needle str)) -> i64
+  (let ((k (string-find s needle 0))) (if (fx< k 0) -1 (int-at s (fx+ k (len needle))))))
+
+;; True when raw line l is indented (starts with space or tab).
+(def- indentedp ((l str)) -> bool (and (fx> (len l) 1) (or (fx= (byte l 0) 32) (fx= (byte l 0) 9))))
+
+;; True when raw line l is an indented violation continuation.
+(def- cont-linep ((l str)) -> bool
+  (and (indentedp l) (or (s/starts-with (s/trim l) "violation:") (s/starts-with (s/trim l) "class:"))))
+
+;; Verdict of a line: PASS, FAIL, SUMMARY or "" (line is trimmed first).
+(def- line-verdict ((l str)) -> str
+  (cond
+    ((s/starts-with (s/trim l) "CT-CHECK PASS [") "PASS")
+    ((s/starts-with (s/trim l) "CT-CHECK FAIL [") "FAIL")
+    ((s/starts-with (s/trim l) "CT-CHECK SUMMARY ") "SUMMARY")
+    (t "")))
+
+;; Function part of a spec (before the colon) or the whole spec when there is none.
+(def- fn-of-spec ((spec str)) -> str
+  (let ((k (s/index-of spec ":"))) (if (fx< k 0) spec (sub spec 0 k))))
+
+;; Non-blank raw lines of xs in order (indentation kept).
+(def- keep-lines ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((fx= (len (s/trim (car xs))) 0) (keep-lines (cdr xs)))
+    (t (cons (car xs) (keep-lines (cdr xs))))))
+
+;; Verdict lines (PASS or FAIL) of raw lines xs in order.
+(def- verdict-lines ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((or (equal (line-verdict (car xs)) "PASS") (equal (line-verdict (car xs)) "FAIL"))
+     (cons (car xs) (verdict-lines (cdr xs))))
+    (t (verdict-lines (cdr xs)))))
+
+;; Secret field for one ct-check param like "0s" or "12x": index plus type (s -> str, x -> fix).
+(def- param-secret ((p str)) -> str
+  (let* ((n (len p)) (t (byte p (fx- n 1))) (idx (sub p 0 (fx- n 1))) (ty (if (fx= t 115) "str" "fix")))
+    (cat "#" idx ":" ty)))
+
+;; Secret list for a comma-separated param list like "0s,1s" -> "#0:str,#1:str".
+(def- secret-list ((params str)) -> str
+  (let ((comma (s/index-of params ",")))
+    (if (fx< comma 0)
+      (param-secret params)
+      (cat (param-secret (sub params 0 comma)) "," (secret-list (sub params (fx+ comma 1) (len params)))))))
+
+;; Secret field of a spec (after the colon), or "" when there is no colon.
+(def- secret-of-spec ((spec str)) -> str
+  (let ((k (s/index-of spec ":"))) (if (fx< k 0) "" (secret-list (sub spec (fx+ k 1) (len spec))))))
+
+;; The complete expected verdict line for v (PASS or FAIL), tag, spec, isa and opt (O1 or O2).
+(def- expected-verdict ((v str) (tag str) (spec str) (isa str) (opt str)) -> str
+  (cat "CT-CHECK " v " [" tag "] " spec " "
+       (if (equal v "PASS") "levelA=pass levelB=pass" "levelA=fail levelB=fail")
+       " isa=" isa " opt=-" opt " fn=" (fn-of-spec spec) " secret=" (secret-of-spec spec)))
+
+;; The complete expected summary line for verdict with counts and isa.
+(def- expected-summary ((verdict str) (passed i64) (stotal i64) (failed i64) (isa str)) -> str
+  (cat "CT-CHECK SUMMARY " verdict ": " (str passed) " of " (str stotal) " checks passed, " (str failed) " failed (isa=" isa ", -O1 and -O2, Level A AIR-L + Level B post-RA MIR)"))
+
+;; True when every raw nonblank line is a verdict, an indented continuation after a FAIL (at least one
+;; violation and one class line per FAIL block), or the final summary as the last line.
+(def- structure-ok ((xs (list str)) (prev-fail bool) (has-viol bool) (has-class bool)) -> bool
+  (cond
+    ((null xs) (not prev-fail))
+    ((indentedp (car xs))
+     (and (cont-linep (car xs)) prev-fail
+          (structure-ok (cdr xs) t (or has-viol (s/starts-with (s/trim (car xs)) "violation:"))
+                     (or has-class (s/starts-with (s/trim (car xs)) "class:")))))
+    ((equal (line-verdict (car xs)) "SUMMARY")
+     (and (null (cdr xs)) (or (not prev-fail) (and has-viol has-class))))
+    ((equal (line-verdict (car xs)) "PASS")
+     (and (or (not prev-fail) (and has-viol has-class)) (structure-ok (cdr xs) nil nil nil)))
+    ((equal (line-verdict (car xs)) "FAIL")
+     (and (or (not prev-fail) (and has-viol has-class)) (structure-ok (cdr xs) t nil nil)))
+    (t nil)))
+
+;; Verdict line l for spec with tag, isa and opt: the trimmed line must equal the complete expected line, so
+;; extra text after secret, a second level field or a wrong secret list is rejected. Returns (verdict) or nil.
+(def- spec-line-ok ((l str) (spec str) (tag str) (isa str) (opt str)) -> (? (list str))
+  (let* ((t2 (s/trim l)) (v (line-verdict t2)))
+    (cond
+      ((equal v "") nil)
+      ((equal t2 (expected-verdict v tag spec isa opt)) (list v))
+      (t nil))))
+
+;; Summary line sum for verdict with counts and isa: the trimmed line must equal the complete expected line,
+;; so extra text inside the summary is rejected.
+(def- summary-ok ((sum str) (verdict str) (isa str) (passed i64) (stotal i64) (failed i64)) -> bool
+  (equal (s/trim sum) (expected-summary verdict passed stotal failed isa)))
+
+;; (passed . failed) over verdict lines vls[i] in order, or nil when any line is malformed, with the -O1 block
+;; before the -O2 block. Spec index is (fxmod i m), correct for any spec count, not only powers of two. a64 selects
+;; the AArch64 tags (a64-O1/a64-O2, isa aarch64); nil selects x86-64 (O1/O2, isa x86-64).
+(def- lines-count ((vls (list str)) (i i64) (specs (list str)) (a64 bool) (prev (? (list i64))) (verdict str)) -> (? (list i64))
+  (let* ((m (length specs)) (total (fx* 2 m)))
+    (if (fx>= i total)
+      prev
+      (let* ((o2 (fx>= i m)) (opt (if o2 "O2" "O1")) (tag (if a64 (cat "a64-" opt) opt)) (isa (if a64 "aarch64" "x86-64"))
+             (spec (nth (fxmod i m) specs))
+             (r (spec-line-ok (nth i vls) spec tag isa opt)))
+        (if (null r)
+          nil
+          (let ((p0 (if (null prev) 0 (car prev)))
+                (f0 (if (null prev) 0 (car (cdr prev)))))
+            (if (equal (car r) "PASS") (lines-count vls (fx+ i 1) specs a64 (list (fx+ p0 1) f0) verdict)
+              (lines-count vls (fx+ i 1) specs a64 (list p0 (fx+ f0 1)) verdict))))))))
+
+;; Parse one report into (passed total failed) or nil. verdict is "PASS" or "FAIL"; specs are the expected
+;; ordered specs for arch ("x86-64" or "aarch64", the arch of the job, not read from the report), so every line
+;; shape, every tag, the O1/O2 block order, the isa fields, the summary and the counts are checked against that
+;; arch. The summary must be the last nonblank line; trailing text or class lines are rejected.
+(def- parse-report ((raw str) (verdict str) (specs (list str)) (arch str)) -> (? (list i64))
+  (let* ((all (keep-lines (s/split-lines raw)))
+         (m (length specs)) (total (fx* 2 m)))
+    (if (or (not (fx> (length all) 0)) (not (structure-ok all nil nil nil)))
+      nil
+      (let* ((vls (verdict-lines all)) (n (length vls)))
+        (if (not (fx= n total))
+          nil
+          (let* ((a64 (equal arch "aarch64")) (isa (if a64 "aarch64" "x86-64"))
+                 (sum (car (reverse all)))
+                 (passed (after-int sum (cat "SUMMARY " verdict ": ")))
+                 (stotal (after-int sum " of "))
+                 (failed (after-int sum " checks passed, ")))
+            (cond
+              ((not (equal (line-verdict sum) "SUMMARY")) nil)
+              ((or (fx< passed 0) (fx< stotal 0) (fx< failed 0) (not (fx= stotal total))
+                   (not (fx= (fx+ passed failed) stotal)))
+               nil)
+              ((or (and (equal verdict "PASS") (not (fx= failed 0)))
+                   (and (equal verdict "FAIL") (fx= failed 0)))
+               nil)
+              ((not (summary-ok sum verdict isa passed stotal failed)) nil)
+              (t
+               (let ((c (lines-count vls 0 specs a64 nil verdict)))
+                 (if (or (null c) (not (fx= (car c) passed)) (not (fx= (car (cdr c)) failed)))
+                   nil
+                   (list passed stotal failed)))))))))))
+
+;; What a run must show: its exit code and a text in its output. strict jobs also need their ct-check report
+;; to parse exactly (verdict over specs for the job arch); non-strict jobs need only the exact exit code and
+;; the exact last stdout line. arch is the expected target ("x86-64" or "aarch64") for strict jobs, "" otherwise.
+(struct Want (label str) (code i64) (text str) (strict bool) (verdict str) (specs (list str)) (arch str))
+
+;; Job for sh/run-parallel, with what it must show as its id.
+(def- job ((w Want) (argv (list str))) -> any (vec w argv nil nil 600))
+
+;; Checker job for the modules in lib-dir, or for the shipped ones alone when it is "lib".
+(def- ct-job ((ivf str) (comp str) (dir str) (lib-dir str) (arch str) (specs (list str)) (w Want)) -> any
+  (job w (append (list ivf "--compiler" comp "--arch" arch "--file" (cat dir "/static.aln") "--lib-dir" lib-dir "--lib-dir" "lib")
+                 (list "--ct-check" (string-join specs ",")))))
+
+;; Behavioural mutant kill: compile kill.aln against the shadow leak2 lib (tag compare truncated to the first
+;; word) and run it; the mutant lets a last-byte tag flip open, so the job passes only on MUTANT_SURVIVED.
+;; Covers only the pure aes128-gcm-open path; HPKE seal/open is covered by part 1 on each target (see header).
+(def- kill-job ((alien str) (dir str) (label str) (flags (list str)) (qemu (? str))) -> any
+  (let ((bin (cat dir "/kill-" (s/replace-all label " " "-"))))
+    (job (make-want (cat "mutant kill (first-word tag compare lets the flipped tag open) (" label ")") 1 "MUTANT_SURVIVED" nil "" nil "")
+      (append (list "/bin/sh" "-c" "b=$1; q=$2; shift 2; \"$@\" --bin \"$b\" >&2 && ${q:+\"$q\"} \"$b\"" "sh" bin (if (null qemu) "" qemu) alien)
+              (append flags (list "--strict-types" "--caps" "io" "--lib-dir" (cat dir "/leak2") "--lib-dir" "lib" "--file" (cat dir "/kill.aln")))))))
+
+;; Control for the mutant kill: the same kill program against the real library must print MUTANT_KILLED (the
+;; flipped tag is rejected). One job per target and opt level, so the kill has a real-library control.
+(def- kill-control-job ((alien str) (dir str) (label str) (flags (list str)) (qemu (? str))) -> any
+  (let ((bin (cat dir "/kill-ctl-" (s/replace-all label " " "-"))))
+    (job (make-want (cat "mutant control (real library rejects the flipped tag) (" label ")") 0 "MUTANT_KILLED" nil "" nil "")
+      (append (list "/bin/sh" "-c" "b=$1; q=$2; shift 2; \"$@\" --bin \"$b\" >&2 && ${q:+\"$q\"} \"$b\"" "sh" bin (if (null qemu) "" qemu) alien)
+              (append flags (list "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" (cat dir "/kill.aln")))))))
+
+;; Mutant kill jobs at -O1 and -O2 on one target; both are skipped (no job added) for AArch64 without qemu.
+(def- kill-jobs-for ((alien str) (dir str) (arch str) (qemu (? str)) (acc (list any))) -> (list any)
+  (if (and (equal arch "aarch64") (null qemu))
+    acc
+    (let ((pfx (if (equal arch "aarch64") "AArch64" "x86-64")) (tgt (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux")) (qq (if (equal arch "aarch64") qemu nil)))
+      (cons (kill-job alien dir (cat pfx " O1") (list "-O1" "--target" tgt) qq)
+        (cons (kill-job alien dir (cat pfx " O2") (list "-O2" "--target" tgt) qq) acc)))))
+
+;; Control jobs at -O1 and -O2 on one target; both are skipped for AArch64 without qemu.
+(def- kill-control-jobs-for ((alien str) (dir str) (arch str) (qemu (? str)) (acc (list any))) -> (list any)
+  (if (and (equal arch "aarch64") (null qemu))
+    acc
+    (let ((pfx (if (equal arch "aarch64") "AArch64" "x86-64")) (tgt (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux")) (qq (if (equal arch "aarch64") qemu nil)))
+      (cons (kill-control-job alien dir (cat pfx " O1") (list "-O1" "--target" tgt) qq)
+        (cons (kill-control-job alien dir (cat pfx " O2") (list "-O2" "--target" tgt) qq) acc)))))
+
+;; Checker jobs for the leaks from number k on, on one target. The truncated-compare mutant (k=2) runs
+;; behaviourally at -O1 and -O2; both AArch64 run jobs are skipped without qemu. The ct-check leaks stay
+;; static and run even without qemu.
+(def- leak-jobs ((alien str) (ivf str) (comp str) (dir str) (arch str) (qemu (? str)) (xs (list Leak)) (k i64) (acc (list any))) -> (list any)
+  (if (null xs) acc
+    (let ((x (car xs)))
+      (if (fx= k 2)
+        (leak-jobs alien ivf comp dir arch qemu (cdr xs) (fx+ k 1) (kill-jobs-for alien dir arch qemu acc))
+        (leak-jobs alien ivf comp dir arch qemu (cdr xs) (fx+ k 1)
+          (cons (ct-job ivf comp dir (cat dir "/leak" (str k)) arch (leak-specs x)
+                    (make-want (cat "leak " (str k) " in " (leak-name x) " reported (" arch ")") 1 (leak-exp x) t "FAIL" (leak-specs x) arch))
+                acc))))))
+
+;; Checker jobs of part 2 on one target: shipped, the two ct-check leaks, the two mutant kills and the two
+;; mutant controls. AArch64 run jobs (mutant and control) are skipped without qemu; static ct-check jobs run.
+(def- static-jobs ((alien str) (ivf str) (comp str) (dir str) (arch str) (qemu (? str)) (acc (list any))) -> (list any)
+  (cons (ct-job ivf comp dir "lib" arch (ct-specs)
+          (make-want (cat "shipped functions (" arch ", -O1 and -O2)") 0 "CT-CHECK SUMMARY PASS: 4 of 4 checks passed" t "PASS" (ct-specs) arch))
+        (kill-control-jobs-for alien dir arch qemu (leak-jobs alien ivf comp dir arch qemu (leaks) 0 acc))))
+
+;; Job of part 1: build the program with these flags and run it, under qemu when that is not nil. The label says
+;; the initiator and responder agree; classic Noise vectors are held by crypto_proto_test and Noise-PQ digests
+;; by noise_pq_test checked with OpenSSL, see header for the rest.
+;; The job requires the exact last stdout line (NOISE_HPKE_CT_PASSED 26 checks), so a lost case fails.
+(def- behavior-job ((alien str) (dir str) (label str) (flags (list str)) (qemu (? str))) -> any
+  (let ((bin (cat dir "/behavior-" (s/replace-all label " " "-"))))
+    (job (make-want (cat "both sides agree (" label ")") 0 "NOISE_HPKE_CT_PASSED 26 checks" nil "" nil "")
+      (append (list "/bin/sh" "-c" "b=$1; q=$2; shift 2; \"$@\" --bin \"$b\" >&2 && ${q:+\"$q\"} \"$b\"" "sh" bin (if (null qemu) "" qemu) alien)
+              (append flags (list "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" (cat dir "/behavior.aln")))))))
+
+;; Jobs of part 1. Without qemu, every AArch64 run job is skipped with a [SKIP] line; static jobs still run.
+(def- behavior-jobs ((alien str) (dir str) (qemu (? str)) (acc (list any))) -> (list any) !io
+  (let ((x86 (cons (behavior-job alien dir "x86-64 O1" (list "-O1") nil)
+               (cons (behavior-job alien dir "x86-64 O2" (list "-O2") nil)
+                 (cons (behavior-job alien dir "x86-64 O2 GC64K" (list "-O2" "--gc-size" "65536") nil) acc)))))
+    (if (null qemu)
+      (progn (print "[SKIP] noise_hpke_ct_test: both sides agree (AArch64 O1): qemu-aarch64 not found")
+             (print "[SKIP] noise_hpke_ct_test: both sides agree (AArch64 O2): qemu-aarch64 not found")
+             x86)
+      (cons (behavior-job alien dir "AArch64 O1" (list "-O1" "--target" "aarch64-linux") qemu)
+        (cons (behavior-job alien dir "AArch64 O2" (list "-O2" "--target" "aarch64-linux") qemu) x86)))))
+
+;; Last non-empty trimmed line of exe output s, or "" when there is none.
+(def- last-line ((s str)) -> str
+  (let ((xs (keep-lines (s/split-lines s))))
+    (if (null xs) "" (s/trim (car (reverse xs))))))
+
+;; Parse the ct-check output of result r strictly: exact verdict, counts and order for want w and its arch,
+;; plus exact exit code. Non-strict jobs (behaviour and kill runs) must print the exact last stdout line.
+(def- report-ok ((r any) (w Want)) -> bool
+  (and (fx= (at r 1) (want-code w))
+       (if (want-strict w)
+           (and (s/contains (cat (at r 2) (at r 3)) (want-text w))
+                (not (null (parse-report (cat (at r 2) (at r 3)) (want-verdict w) (want-specs w) (want-arch w)))))
+           (equal (last-line (at r 2)) (want-text w)))))
+
+;; Print a verdict for each result and count the failures.
+(def- judge ((rs (list any)) (bad i64)) -> i64 !io
+  (if (null rs) bad
+    (let* ((r (car rs)) (w (at r 0)) (out (cat (at r 2) (at r 3))) (ok (report-ok r w)))
+      (print (cat (if ok "[PASS] " "[FAIL] ") (want-label w) (if ok "" (cat ": exit " (str (at r 1)) "\n" out))))
+      (judge (cdr rs) (if ok bad (fx+ bad 1))))))
+
+;; Parser self-tests: the goldens must parse and every mutated shape below must be rejected. Not counted
+;; among the job checks in the final line.
+(def- parser-selftests () -> i64 !io
+  (let* ((specs (list "crypto/ct-eq:0s,1s"))
+         (golden (cat "CT-CHECK PASS [O1] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                      "CT-CHECK PASS [O2] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                      "CT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n"))
+         (specs3 (list "aa/f:0s" "bb/f:0s" "cc/f:0s"))
+         (golden3 (cat "CT-CHECK PASS [O1] aa/f:0s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=aa/f secret=#0:str\n"
+                       "CT-CHECK PASS [O1] bb/f:0s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=bb/f secret=#0:str\n"
+                       "CT-CHECK PASS [O1] cc/f:0s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=cc/f secret=#0:str\n"
+                       "CT-CHECK PASS [O2] aa/f:0s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=aa/f secret=#0:str\n"
+                       "CT-CHECK PASS [O2] bb/f:0s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=bb/f secret=#0:str\n"
+                       "CT-CHECK PASS [O2] cc/f:0s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=cc/f secret=#0:str\n"
+                       "CT-CHECK SUMMARY PASS: 6 of 6 checks passed, 0 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n"))
+         (fail-golden (cat "CT-CHECK FAIL [O1] crypto/ct-eq:0s,1s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                           "  violation: [A] crypto/ct-diff-loop: secret branch\n"
+                           "    class: secret branch; hint: fix\n"
+                           "CT-CHECK FAIL [O2] crypto/ct-eq:0s,1s levelA=fail levelB=fail isa=x86-64 opt=-O2 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                           "  violation: [B] crypto/ct-diff-loop: secret branch\n"
+                           "    class: secret branch; hint: fix\n"
+                           "CT-CHECK SUMMARY FAIL: 0 of 2 checks passed, 2 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n"))
+         (golden-a64 (cat "CT-CHECK PASS [a64-O1] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=aarch64 opt=-O1 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                          "CT-CHECK PASS [a64-O2] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=aarch64 opt=-O2 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                          "CT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed (isa=aarch64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n")))
+    (if (not (null (parse-report golden "PASS" specs "x86-64")))
+      (if (not (null (parse-report golden3 "PASS" specs3 "x86-64")))
+        (if (not (null (parse-report fail-golden "FAIL" specs "x86-64")))
+          (if (not (null (parse-report golden-a64 "PASS" specs "aarch64")))
+            (if (and (null (parse-report golden "PASS" specs "aarch64")) (null (parse-report golden-a64 "PASS" specs "x86-64")))
+          (let ((trailing (cat golden "TRAILING\n"))
+                (bad-count (s/replace-all golden "2 of 2 checks passed, 0 failed" "2 of 2 checks passed, 1 failed"))
+                (swapped (cat "CT-CHECK PASS [O2] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                              "CT-CHECK PASS [O1] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                              "CT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n"))
+                (summary-only "CT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n")
+                (mixed (cat "CT-CHECK PASS [O1] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                           "CT-CHECK PASS [a64-O2] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=aarch64 opt=-O2 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                           "CT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n"))
+                (level-bad (cat "CT-CHECK PASS [O1] crypto/ct-eq:0s,1s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                                "CT-CHECK PASS [O2] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                                "CT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n"))
+                (trailing-class (cat golden "  class: secret branch; hint: x\n"))
+                (after-secret (cat "CT-CHECK PASS [O1] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=crypto/ct-eq secret=#0:str,#1:str EXTRA\n"
+                                   "CT-CHECK PASS [O2] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                                   "CT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n"))
+                (wrong-secret (cat "CT-CHECK PASS [O1] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=crypto/ct-eq secret=#0:str\n"
+                                   "CT-CHECK PASS [O2] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                                   "CT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n"))
+                (second-level (cat "CT-CHECK PASS [O1] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=crypto/ct-eq secret=#0:str,#1:str levelA=pass\n"
+                                   "CT-CHECK PASS [O2] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                                   "CT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n"))
+                (summary-extra (cat "CT-CHECK PASS [O1] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                                     "CT-CHECK PASS [O2] crypto/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                                     "CT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed (isa=x86-64, -O1 and -O2, extra, Level A AIR-L + Level B post-RA MIR)\n"))
+                (fail-no-viol (cat "CT-CHECK FAIL [O1] crypto/ct-eq:0s,1s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                                   "CT-CHECK FAIL [O2] crypto/ct-eq:0s,1s levelA=fail levelB=fail isa=x86-64 opt=-O2 fn=crypto/ct-eq secret=#0:str,#1:str\n"
+                                   "CT-CHECK SUMMARY FAIL: 0 of 2 checks passed, 2 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n")))
+            (if (and (null (parse-report trailing "PASS" specs "x86-64")) (null (parse-report bad-count "PASS" specs "x86-64")))
+              (if (and (null (parse-report swapped "PASS" specs "x86-64")) (null (parse-report summary-only "PASS" specs "x86-64")))
+                (if (and (null (parse-report mixed "PASS" specs "x86-64")) (null (parse-report level-bad "PASS" specs "x86-64")))
+                  (if (null (parse-report trailing-class "PASS" specs "x86-64"))
+                    (if (and (null (parse-report after-secret "PASS" specs "x86-64")) (null (parse-report wrong-secret "PASS" specs "x86-64")))
+                      (if (and (null (parse-report second-level "PASS" specs "x86-64")) (null (parse-report summary-extra "PASS" specs "x86-64")))
+                        (if (null (parse-report fail-no-viol "FAIL" specs "x86-64"))
+                          18
+                          (error "noise_hpke_ct_test: parser self-test failed (fail without violation)"))
+                        (error "noise_hpke_ct_test: parser self-test failed (second level/summary extra)"))
+                      (error "noise_hpke_ct_test: parser self-test failed (after secret/wrong secret)"))
+                    (error "noise_hpke_ct_test: parser self-test failed (trailing class)"))
+                  (error "noise_hpke_ct_test: parser self-test failed (target/level)"))
+                (error "noise_hpke_ct_test: parser self-test failed (order)"))
+              (error "noise_hpke_ct_test: parser self-test failed (text)")))
+          (error "noise_hpke_ct_test: parser self-test failed (cross-arch)"))
+        (error "noise_hpke_ct_test: parser self-test failed (a64 golden)"))
+      (error "noise_hpke_ct_test: parser self-test failed (fail golden)"))
+    (error "noise_hpke_ct_test: parser self-test failed (3-spec golden)"))
+  (error "noise_hpke_ct_test: parser self-test failed (golden)"))))
+
+;; Write the programs and modules to a temporary directory and run all jobs. Missing build tools fail closed
+;; (exit 1). Without qemu, every AArch64 run job is skipped with a [SKIP] line (static ct-check jobs still run)
+;; and the final line is ...-WITH-SKIPS. Parser self-tests are not counted among the job checks.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler")) (alien (sh/realpath-existing "build/alien")))
+    (if (or (null ivf) (null comp) (null alien) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)) (not (sh/safe-exe-p alien)))
+      (progn (print "[FAIL] noise_hpke_ct_test: build/alien, build/alien-ir-verify or build/alien-compiler not found or unsafe") 1)
+      (sh/with-temp-dir "noise-hpke-ct"
+        (lambda ((dir str)) -> i64
+          (let* ((_s (write-file (cat dir "/static.aln") (static-program)))
+                 (_b (write-file (cat dir "/behavior.aln") (behavior-program)))
+                 (_k (write-file (cat dir "/kill.aln") (kill-program)))
+                 (_l (write-leaks dir (leaks) 0))
+                 (_st (parser-selftests))
+                 (qemu (sh/find-qemu-aarch64))
+                 (jobs (->> (static-jobs alien ivf comp dir "aarch64" qemu nil) (static-jobs alien ivf comp dir "x86-64" nil)
+                            (behavior-jobs alien dir qemu)))
+                 (bad (judge (sh/run-parallel 8 jobs) 0)))
+            (if (null qemu)
+              (progn (print "[SKIP] noise_hpke_ct_test: mutant kill (AArch64 O1): qemu-aarch64 not found")
+                     (print "[SKIP] noise_hpke_ct_test: mutant kill (AArch64 O2): qemu-aarch64 not found")
+                     (print "[SKIP] noise_hpke_ct_test: mutant control (AArch64 O1): qemu-aarch64 not found")
+                     (print "[SKIP] noise_hpke_ct_test: mutant control (AArch64 O2): qemu-aarch64 not found")
+                     (if (fx= bad 0) (progn (print (cat "NOISE_HPKE_CT_PASSED " (str (length jobs)) " checks-WITH-SKIPS")) 0) 1))
+              (if (fx= bad 0) (progn (print (cat "NOISE_HPKE_CT_PASSED " (str (length jobs)) " checks")) 0) 1))))))))
