@@ -1,0 +1,139 @@
+;;; tests/stdlib/media/dsp/fir_resample_mods/resample_ref.aln -- Exact-bit check of polyphase resampling against a
+;;; one-output-at-a-time reference.
+
+(module dsp.fir_resample_mods.resample_ref
+  (export test-resample-ref)
+  (import num.dsp :as dsp)
+  (import num.dsp_core :as dc)
+  (import media_stdlib_helpers :only (assert!))
+  (import dsp.fixtures :only (okv noise))
+
+  ;; upfirdn output length for m taps.
+  (def- out-len ((m i64) (n i64) (up i64) (down i64)) -> i64
+    (let ((nt (fx* (fx- (fx+ n (fx/ (fx+ m (fxmod (fx- 0 m) up)) up)) 1) up)))
+      (fx+ (fx/ nt down) (if (fx= (fxmod nt down) 0) 0 1))))
+
+  ;; Smallest padded tap count from m on that yields need outputs.
+  (def- padded ((m i64) (n i64) (up i64) (down i64) (need i64)) -> i64
+    (if (fx>= (out-len m n up down) need) m (padded (fx+ m 1) n up down need)))
+
+  ;; Output that sees all c taps h[p + (c - 1 - t) up] on x[b + t]: even taps and the last c mod 4 in s0, odd ones in s1.
+  (def- inner ((x f64-vec) (h f64-vec) (p i64) (up i64) (b i64) (c i64) (t0 i64) (s0 f64) (s1 f64)) -> f64
+    (if (fx>= t0 c)
+      (f64+ s0 s1)
+      (let ((v (f64* (f64-vec-ref h (fx+ p (fx* (fx- (fx- c 1) t0) up))) (f64-vec-ref x (fx+ b t0)))))
+        (if (and (fx= (fxand t0 1) 1) (fx< t0 (fx- c (fxand c 3))))
+          (inner x h p up b c (fx+ t0 1) s0 (f64+ s1 v))
+          (inner x h p up b c (fx+ t0 1) (f64+ s0 v) s1)))))
+
+  ;; Output at an edge, taps k .. e - 1 on x[i - k]: four sums in turn, the last (e - k0) mod 4 taps in s0.
+  (def- edge ((x f64-vec) (h f64-vec) (p i64) (up i64) (i i64) (k0 i64) (k i64) (e i64) (s f64-vec)) -> f64
+    (if (fx>= k e)
+      (f64+ (f64+ (f64-vec-ref s 0) (f64-vec-ref s 1)) (f64+ (f64-vec-ref s 2) (f64-vec-ref s 3)))
+      (let ((j (if (fx>= k (fx- e (fxand (fx- e k0) 3))) 0 (fxand (fx- k k0) 3))))
+        (edge x h p up i k0 (fx+ k 1) e
+              (f64-vec-set s j (f64+ (f64-vec-ref s j) (f64* (f64-vec-ref h (fx+ p (fx* k up))) (f64-vec-ref x (fx- i k)))))))))
+
+  ;; First output o from o on whose bits differ from the reference, or -1; q0 is the upsampled position of output 0.
+  (def- first-diff ((x f64-vec) (h f64-vec) (y f64-vec) (up i64) (down i64) (q0 i64) (o i64)) -> i64
+    (if (fx>= o (f64-vec-len y))
+      -1
+      (let* ((q (fx+ q0 (fx* o down))) (i (fx/ q up)) (p (fxmod q up)) (n (f64-vec-len x))
+             (c (fx+ (fx/ (fx- (fx- (f64-vec-len h) 1) p) up) 1))
+             (k0 (if (fx>= i n) (fx+ (fx- i n) 1) 0)) (e (if (fx< c (fx+ i 1)) c (fx+ i 1)))
+             (r (if (and (fx= k0 0) (fx= e c))
+                  (inner x h p up (fx- i (fx- c 1)) c 0 0.0 0.0)
+                  (edge x h p up i k0 k0 e (f64-vec-make 4 0.0)))))
+        (if (u64= (f64->bits r) (f64->bits (f64-vec-ref y o))) (first-diff x h y up down q0 (fx+ o 1)) o))))
+
+  ;; Noise whose last 3/7 of every 700 lanes (or of a shorter signal) are zeros of both signs, so sums hit both and every
+  ;; signal, however short, starts with noise.
+  (def- gappy ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+    (let ((m (if (fx< n 700) n 700)))
+      (cond
+        ((fx>= i n) v)
+        ((fx>= (fx* 7 (fxmod i m)) (fx* 4 m)) (gappy (f64-vec-set v i (if (fx= (fxand i 1) 0) -0.0 0.0)) (fx+ i 1) n))
+        (t (gappy v (fx+ i 1) n)))))
+
+  ;; Resamples x by up/down (coprime) with half length hm * max(up, down) and shape beta, and compares every bit.
+  (def- check-signal ((x f64-vec) (up i64) (down i64) (hm i64) (beta f64)) -> bool
+    (let* ((n (f64-vec-len x)) (mr (if (fx> up down) up down)) (half (fx* hm mr)) (m (fx+ (fx* 2 half) 1))
+           (h (f64-vec-scale (okv (dsp/dsp-firwin m (list (f64/ 1.0 (f64 mr))) 2.0 'kaiser beta t) "ref taps") (f64 up)))
+           (y (okv (dsp/dsp-resample-poly-kaiser x up down hm beta) "ref resample"))
+           (pad (fx- down (fxmod half down))) (pre (fx/ (fx+ half pad) down))
+           (len (padded (fx+ pad m) n up down (fx+ (f64-vec-len y) pre)))
+           (d (first-diff x (dc/dsp-copy-into h 0 (f64-vec-make len 0.0) pad 0 m) y up down (fx* pre down) 0)))
+      (assert! (fx= d -1)
+               (cat "resample bits n=" (str n) " " (str up) "/" (str down) " half=" (str hm) " first bad output " (str d)))))
+
+  ;; check-signal on n lanes of noise.
+  (def- check-case ((n i64) (up i64) (down i64) (hm i64) (beta f64)) -> bool
+    (check-signal (gappy (dc/dsp-copy (noise n (fx+ n up))) 0 n) up down hm beta))
+
+  ;; check-case on both sides of beta = 50, where the four-lane Kaiser loop hands over to the general one.
+  (def- check-beta-limit ((n i64) (up i64) (down i64) (hm i64)) -> bool
+    (and (check-case n up down hm 49.9) (check-case n up down hm 50.0) (check-case n up down hm 50.1)))
+
+  ;; Unit impulse in the middle of 8 down lanes at 1/down, for down .. last. The half length is hm * down, so the last group
+  ;; of four Kaiser lanes ends 0 to 3 lanes past the middle, and at a large beta a wrong lane there cuts the middle short.
+  (def- check-impulses ((down i64) (last i64) (hm i64) (beta f64)) -> bool
+    (or (fx> down last)
+        (and (check-signal (f64-vec-set (f64-vec-make (fx* 8 down) 0.0) (fx* 4 down) 1.0) 1 down hm beta)
+             (check-impulses (fx+ down 1) last hm beta))))
+
+  ;; Zeros whose signs alternate, except across every multiple of 101.
+  (def- signed-zeros ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) v
+      (signed-zeros (f64-vec-set v i (if (fx= (fxand (fx+ i (fx/ i 101)) 1) 0) -0.0 0.0)) (fx+ i 1) n)))
+
+  ;; First lane from i on whose bits differ between a and b (a missing lane differs from any), or -1.
+  (def- first-bit-diff ((a f64-vec) (b f64-vec) (i i64)) -> i64
+    (let ((na (f64-vec-len a)) (nb (f64-vec-len b)))
+      (cond
+        ((and (fx>= i na) (fx>= i nb)) -1)
+        ((or (fx>= i na) (fx>= i nb)) i)
+        ((u64= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i))) (first-bit-diff a b (fx+ i 1)))
+        (t i))))
+
+  ;; The parallel entry point starts its chunks in the middle of a cycle. The gaps in the signal give zero outputs, so a
+  ;; zero of the wrong sign shows as well.
+  (def- check-par ((n i64) (up i64) (down i64) (threads i64)) -> bool
+    (let* ((x (gappy (dc/dsp-copy (noise n 7)) 0 n))
+           (d (first-bit-diff (okv (dsp/dsp-resample-poly x up down) "serial")
+                              (okv (dsp/dsp-resample-poly-par x up down threads) "par") 0)))
+      (assert! (fx= d -1)
+               (cat "parallel resample bits " (str up) "/" (str down) " threads=" (str threads) " first bad output " (str d)))))
+
+  ;; check-case for tap counts of every remainder mod 16.
+  (def- check-halves ((n i64) (up i64) (down i64) (hm i64) (last i64)) -> bool
+    (or (fx> hm last) (and (check-case n up down hm 6.5) (check-halves n up down (fx+ hm 1) last))))
+
+  ;; Every length n .. last, so blocks of four outputs and tiles of 64 cycles end on every remainder.
+  (def- check-lengths ((n i64) (last i64) (up i64) (down i64) (hm i64)) -> bool
+    (or (fx> n last) (and (check-case n up down hm 5.0) (check-lengths (fx+ n 1) last up down hm))))
+
+  ;; True iff lanes i .. of v are all +0.0.
+  (def- plus-zero-p ((v f64-vec) (i i64)) -> bool
+    (or (fx>= i (f64-vec-len v)) (and (u64= (f64->bits (f64-vec-ref v i)) (u64 0)) (plus-zero-p v (fx+ i 1)))))
+
+  ;; An all -0.0 signal through positive taps gives +0.0 everywhere, because every sum starts at +0.0.
+  (def- check-zeros ((up i64) (down i64)) -> bool
+    (assert! (plus-zero-p (okv (dsp/dsp-resample-poly-kaiser (f64-vec-make 9000 -0.0) up down 1 0.0) "zeros") 0)
+             (cat "-0.0 input gives +0.0 output " (str up) "/" (str down))))
+
+  ;; Resampled bits for one phase (four outputs per dot) and many (tiles), tap counts of every remainder, blocks and
+  ;; tiles cut at every length, sums of -0.0 products only (4/1 has fractional phases without padding, whose tap signs
+  ;; signed-zeros matches), chunks that start mid-cycle, both Kaiser loops (beta up to 50 and beyond), the middle of
+  ;; the Kaiser window at a large beta and signals too short for any of these.
+  (def test-resample-ref () -> bool
+    (and (check-halves 2600 3 2 1 16) (check-halves 2600 2 5 1 9) (check-halves 900 40 1 1 9) (check-halves 900 1 3 1 16)
+         (check-lengths 1 60 1 2 2) (check-lengths 380 400 1 2 8) (check-lengths 200 212 1 7 3) (check-lengths 300 312 2 3 7)
+         (check-lengths 1090 1100 7 8 5) (check-lengths 194 200 16 1 32) (check-zeros 1 3) (check-zeros 3 2)
+         (check-signal (signed-zeros (f64-vec-make 900 0.0) 0 900) 4 1 16 5.0)
+         (check-par 20000 3 1 3) (check-par 20000 7 2 5) (check-par 30000 1 3 4)
+         (check-case 9000 1 2 32 14.0) (check-case 12000 160 147 10 5.0) (check-case 12000 147 160 32 14.0)
+         (check-case 300 147 1 32 14.0) (check-case 3000 16 1 32 14.0) (check-case 3000 16 5 10 5.0)
+         (check-case 20000 1 40 10 5.0) (check-case 4000 5 6 10 50.0) (check-case 4000 5 6 10 50.5)
+         (check-beta-limit 64 3 2 32) (check-beta-limit 64 1 2 32) (check-impulses 5 12 1 48.0) (check-impulses 5 7 3 50.0)
+         (check-case 1500 3 4 20 0.0) (check-case 40 3 1 4 2.0) (check-case 3 2 1 1 1.0) (check-case 2 1 2 1 3.0)
+         (check-case 3000 300 7 2 9.0) (check-case 40000 9 500 2 9.0))))

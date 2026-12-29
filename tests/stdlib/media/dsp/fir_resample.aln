@@ -4,6 +4,7 @@
   (export test-firwin test-convolution test-resample)
   (import dsp.fir_resample_mods.fir_conv :as fir-conv)
   (import dsp.fir_resample_mods.resample :as resample)
+  (import dsp.fir_resample_mods.resample_ref :as resample-ref)
 
   ;; Forwards test-firwin to the FIR and convolution topic module.
   (def test-firwin () -> bool
@@ -13,6 +14,6 @@
   (def test-convolution () -> bool
     (fir-conv/test-convolution))
 
-  ;; Forwards test-resample to the resampling topic module.
+  ;; Forwards test-resample to the resampling topic modules.
   (def test-resample () -> bool
-    (resample/test-resample)))
+    (and (resample/test-resample) (resample-ref/test-resample-ref))))
