@@ -1,0 +1,53 @@
+;;; tools/ci/ci_nightly.aln -- What the pre-push gate checks about .github/workflows/nightly.yml.
+;;; tools/ci/check_ci_coverage.aln runs it from origin/main on the text of a change, so it only reads. Every change of the workflow
+;;; needs its new SHA-256 in tools/ci/nightly_gates.sexp, and with it a review. Both files come from the change itself, so they land in
+;;; one commit. Each script that the workflow names must exist: a deleted runner or test would otherwise show up the next night.
+;;; nightly_start_test.aln, which runs in CI only, starts the steps of the workflow and checks its triggers, rights and conditions.
+
+(module ci_nightly
+  (import ci_coverage :as cov)
+  (import crypto :as crypto)
+  (import str :as s)
+  (export check-nightly named-files run-self-test)
+
+  ;; True when `pin-text` is `(nightly-gates (sha256 "h"))` and comments.
+  (def- pins-p ((pin-text str) (h str)) -> bool !try
+    (equal (at (xa-try (lambda () (parse-lisp pin-text))) 1) (list (list 'nightly-gates (list 'sha256 h)))))
+
+  ;; The .aln and .sh files below tools/ and tests/ that the text `yml` names, comments included, and the start test, each once and sorted.
+  (def named-files ((yml str)) -> (list str) (once (s/sort-strings (paths-in (s/split-ws (spaced yml "'\"`,;:()" 0)) (list (start-test)))) nil))
+  (def- start-test () -> str "tools/ci/nightly_start_test.aln")
+  (def- spaced ((x str) (marks str) (i i64)) -> str (if (fx>= i (len marks)) x (spaced (s/replace-all x (sub marks i (fx+ i 1)) " ") marks (fx+ i 1))))
+  (def- paths-in ((ws (list str)) (acc (list str))) -> (list str)
+    (cond ((null ws) acc)
+          ((s/starts-with (car ws) "./") (paths-in (cons (sub (car ws) 2 (len (car ws))) (cdr ws)) acc))
+          ((and (or (s/starts-with (car ws) "tools/") (s/starts-with (car ws) "tests/")) (or (s/ends-with (car ws) ".aln") (s/ends-with (car ws) ".sh"))) (paths-in (cdr ws) (cons (car ws) acc)))
+          (t (paths-in (cdr ws) acc))))
+  (def- once ((xs (list str)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc)) ((and (pairp acc) (equal (car xs) (car acc))) (once (cdr xs) acc)) (t (once (cdr xs) (cons (car xs) acc)))))
+
+  ;; Everything wrong with the workflow `yml`, whose digest file has the text `pin-text`. `gone` are the files of `named-files` that
+  ;; the change does not have, and the Makefile `mk` must still start the test that CI runs.
+  (def check-nightly ((yml str) (pin-text str) (gone (list str)) (mk str)) -> (list str) !try
+    (let ((h (crypto/sha256-hex yml)))
+      (append (if (pins-p pin-text h) nil
+                (list (cat ".github/workflows/nightly.yml changed, or its digest: review the change, then tools/ci/nightly_gates.sexp must be (nightly-gates (sha256 \"" h "\"))")))
+              (append (if (null gone) nil (list (cat ".github/workflows/nightly.yml names files that are not there: " (string-join gone " "))))
+                      (if (member (start-line) (recipe (s/split-lines mk) nil)) nil (list (cat "Makefile: check-ci-coverage must run " (start-test))))))))
+  (def- start-line () -> str (cat "\t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\" build/alien-run --lib-dir lib " (start-test)))
+  ;; The recipe lines of check-ci-coverage in the lines `ls` of a Makefile.
+  (def- recipe ((ls (list str)) (inside bool)) -> (list str)
+    (cond ((null ls) nil) ((and inside (s/starts-with (car ls) "\t")) (cons (car ls) (recipe (cdr ls) t))) (t (recipe (cdr ls) (s/starts-with (car ls) "check-ci-coverage:")))))
+
+  ;; Run the self-test and return the number of failures.
+  (def run-self-test () -> i64 (!io !try)
+    (let* ((mk (cat "all:\n\ttrue\ncheck-ci-coverage: a\n\tone\n" (start-line) "\n\nb:\n")) (yml "run: |\n  aln tools/ci/run.aln 'a@9: sh tests/a.sh \"$T\"' \\\n    'b@9: aln tests/b/b_test.aln'\n  ./tools/x/z-1.sh # tests/b/b_test.aln, `tools/x/y.aln`; lib/z.aln docs/tools/q.aln tools/dir tests/c.yml\n")
+           (pin (cat ";; note\n(nightly-gates (sha256 \"" (crypto/sha256-hex yml) "\"))\n")) (bad (lambda ((y str) (p str)) -> bool (let ((e (check-nightly y p nil mk))) (and (fx= (len e) 1) (s/contains (car e) (crypto/sha256-hex y))))))
+           (lost (lambda ((new str)) -> bool (fx= (len (check-nightly yml pin nil (s/replace-all mk (start-line) new))) 1)))
+           (f1 (cov/st-assert (null (check-nightly yml pin nil mk)) "nightly.yml: the reviewed text passes" 0))
+           (f2 (cov/st-assert (and (bad (cat yml "\n") pin) (bad (cat yml " ") pin) (bad "" pin)) "nightly.yml: any other text fails and names its digest" f1))
+           (f3 (cov/st-assert (and (bad yml "") (bad yml (cat pin pin)) (bad yml (cat pin "(")) (bad yml (s/replace-all pin "sha256" "md5")) (bad yml (cat ";; " (s/replace-all pin "\n" " ")))) "nightly.yml: a digest file of another form fails" f2))
+           (f4 (cov/st-assert (equal (named-files yml) (list "tests/a.sh" "tests/b/b_test.aln" (start-test) "tools/ci/run.aln" "tools/x/y.aln" "tools/x/z-1.sh")) "nightly.yml: its scripts are found, each once" f3))
+           (f5 (cov/st-assert (and (fx= (len (check-nightly yml pin (list "tests/a.sh") mk)) 1) (lost "") (lost (cat "#" (start-line))) (lost (cat "\t#" (start-line))) (lost (cat "\n" (start-line))) (lost (cat "b:\n" (start-line))) (lost (cat (start-line) " || true"))) "nightly.yml: a missing script fails, and so does a Makefile without the start test" f4)))
+      (print (cat (if (fx= f5 0) "[PASS]" "[FAIL]") " nightly workflow self-test: " (str (fx- 5 f5)) "/5 cases passed"))
+      f5)))

@@ -1925,7 +1925,7 @@
              (rr (if (fx= (at rx 0) 0) (clean-exec-in-dir nil repo-cwd path-val (par/killed-after 1080 (append (list run-abs "--lib-dir" (cat td "/lib")) (append (if (sh/dir-p (cat td "/tools/scripts")) (list "--lib-dir" (cat td "/tools/scripts")) nil) (cons (cat td "/" script) args)))))
                    (vec 1 "" (cat "cannot archive " script " from trusted ref " trusted-sha " (run 'git fetch origin'): " (at rx 2)))))
              (_rm (sh/rm-rf td))) rr))))
-;; Audits CI coverage of the staged index (`rev == ""`) or commit `rev` with the trusted tools/ci engine, returning its errors.
+;; Audits CI coverage of the staged index (`rev == ""`), commit or tree `rev` with the trusted tools/ci engine, returning its errors.
 (def- run-trusted-ci-coverage ((trusted-sha str) (rev str)) -> (list str) (!io !fs-ro !fs !exec !try)
   (let ((rr (run-trusted-script trusted-sha (list "lib/devtools" "tools/ci") "tools/ci/check_ci_coverage.aln" (if (fx= (len rev) 0) (list "--staged") (list "--rev" rev)))))
     (cicov/gate-errs (if (fx= (len rev) 0) "staged" rev) (at rr 0) (at rr 1) (at rr 2))))
@@ -1994,10 +1994,11 @@
 ;; Fail-closed CI target & test-domain coverage gate over staged index (`rev == ""`) or committed tree `rev`.
 ;; Activates whenever the target tree (or `trusted-sha`) carries `.github/workflows/multi-target.yml` or
 ;; `tools/ci/ci_test_allowlist.sexp` (preventing false positives in tiny synthetic git repos while failing closed
-;; if the allowlist is deleted or missing on any real Alien tree).
+;; if the allowlist is deleted or missing on any real Alien tree). A pull request (`pr`) may be a stranger's, so its files are only read here. Its own CI job compiles and runs its gate, without any rights.
 ;; Its path probes are root-relative; `xa-cli-main` already rejects runs outside the repo root.
-(def- run-ci-coverage-check ((trusted-sha str) (rev str) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
-  (let ((e0 (cicov/push-deletion-errs del-paths errs)) (al "tools/ci/ci_test_allowlist.sexp"))
+(def- run-ci-coverage-check ((trusted-sha str) (rev str) (pr bool) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let* ((e00 (cicov/push-deletion-errs del-paths errs)) (al "tools/ci/ci_test_allowlist.sexp")
+         (e0 (if (and (not pr) (cicov/gate-source-p all-paths) (equal (ci-cov-path-state trusted-sha "tools/ci/check_ci_coverage.aln") "present")) (cicov/compile-gate (resolve-run-bin (or (sh/cwd) ".")) (ci-cov-archive-env) rev e00) e00)))
     (if (not (cicov/any-trigger-p all-paths)) e0
       (let ((st (ci-cov-path-state rev al)))
         (cond ((equal st "present") (append (run-trusted-ci-coverage trusted-sha rev) e0))
@@ -2030,7 +2031,7 @@
          (rs (clean-exec-in-dir nil repo-cwd (resolve-trusted-path repo-cwd run-abs) (list run-abs "--lib-dir" "lib" "tools/ci/check_ci_coverage.aln" "--self-test")))
          (f2 (st-chk (and (fx= (at rs 0) 0) (s/contains (at rs 1) "[PASS] ci_coverage self-test: 46/46 ") (s/contains (at rs 1) "[PASS] ML CPU parts self-test: 52/52 cases passed\n")) "fail-closed ci_coverage self-test suite passes (46/46 positive & negative mutants)" f1)))
     (st-chk (and (ci-cov-ran-p (run-trusted-ci-coverage head head)) (ci-cov-ran-p (run-trusted-ci-coverage head "")) (pairp (run-trusted-ci-coverage head mt)) (pairp (run-trusted-ci-coverage z head))
-                 (pairp (run-ci-coverage-check z head nil mk nil)) (pairp (run-ci-coverage-check head z nil mk nil)) (pairp (run-ci-coverage-check z mt nil mk nil)) (null (run-ci-coverage-check mt mt nil mk nil))
+                 (pairp (run-ci-coverage-check z head nil nil mk nil)) (pairp (run-ci-coverage-check head z nil nil mk nil)) (pairp (run-ci-coverage-check z mt nil nil mk nil)) (null (run-ci-coverage-check mt mt nil nil mk nil))
                  (fx> (len (at rl 1)) 0) (equal (ci-cov-listing-state (vec 128 "" "fatal")) "error") (equal (ci-cov-listing-state (vec 0 "" "")) "absent"))
             "trusted-snapshot ci_coverage run audits HEAD & the index, skips only verified gate-free trees, survives --literal-pathspecs, and fails closed on empty trees & unreadable revisions" f2)))
 ;; Print the lines that start with `pfx`, or when `with` is nil all others.
@@ -2084,7 +2085,7 @@
                      (e5 (cond ((contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e4))
                            ((contains-str-p all-paths bud) (run-staged-budget-check tr-sha e4)) (t e4)))
                      (e6 (check-tier1-list "" del-paths all-paths (check-staged-tradeoff-policy tr-sha del-paths all-paths e5)))
-                     (e6a (wp/pin-check-gate "HEAD" "" tr-sha nil (pgv/cov-check-gate tr-sha "" del-paths all-paths (run-ci-coverage-check tr-sha "" del-paths all-paths e6))))
+                     (e6a (wp/pin-check-gate "HEAD" "" tr-sha nil (pgv/cov-check-gate tr-sha "" del-paths all-paths (run-ci-coverage-check tr-sha "" nil del-paths all-paths e6))))
                      (e6b (check-os-d2 tr-sha (list "--staged") all-paths (check-dir-density tr-sha (list "--staged") e6a)))
                      (e7 (run-staged-lean-extract-check tr-sha live-paths del-paths all-paths modes shas verify-lean e6b))
                      (errs (reverse (check-doc-links tr-sha (list "--staged") (provenance-gate tr-sha "HEAD" ":index" nil e7))))) (if (null errs)
@@ -2156,7 +2157,7 @@
                               (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" e4) e4))
                        (cmp (if pr (list "--pr" "--base" base0 "--head" head-sha) (list "--base" mb-sha "--head" head-sha)))
                        (e4d (wp/pin-check-gate (if pr base0 mb-sha) head-sha trusted-sha pr
-                              (pgv/cov-check-gate trusted-sha head-sha del-paths all-paths (run-ci-coverage-check trusted-sha head-sha del-paths all-paths e4b))))
+                              (pgv/cov-check-gate trusted-sha head-sha del-paths all-paths (run-ci-coverage-check trusted-sha (if pr (cicov/merged-tree base0 head-sha) head-sha) pr del-paths all-paths e4b))))
                        (dens (append (list (cond (require-ff "--main") (pr "--pr") (t "--topic")) "--base" base0 "--head" head-sha) (split-args (splits-of (coa/drop-hidden (at tr-d 1) hid)))))
                        (e4c (check-os-d2 trusted-sha cmp all-paths (check-dir-density trusted-sha dens e4d)))
                        (errs (reverse (run-committed-tool-checks trusted-sha mb-sha bud-base head-sha check-paths del-paths all-paths blobs base-layout layout run-legacy-bud verify-lean require-ff cmp e4c))))

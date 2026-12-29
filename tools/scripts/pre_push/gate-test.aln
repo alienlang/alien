@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/pre_push/gate-test.aln -- Runs the whole check_pre_push.aln on small repositories to prove that the
-;;; directory density, pure-move, OS D2, doc-link, Tier 1 list, docs/ layout, Markdown byte and commit message checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
+;;; directory density, pure-move, OS D2, doc-link, Tier 1 list, docs/ layout, Markdown byte, commit message and CI coverage checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
 ;;; The cases are divided into groups that need nothing from each other. The groups and the self-tests of the helpers run side
 ;;; by side under the guard of gate_pool.aln, each for at most 300 s. Every group works in a directory of its own with a
 ;;; copy of one prepared repository, HOME, TMPDIR and script cache. The report always has the same order.
@@ -1077,6 +1077,45 @@
       (vec "and exit code 1" (swap "Tested: no" "$three") (cons "launch" (to-main "m0")) 1 "missing git Reviewed-By")
       (vec "and exit code 2" "true" (list "launch" "--bogus") 2 "unknown or incomplete argument: --bogus"))))
 
+;; ---- The CI coverage gate ----
+
+;; A small stand-in for the gate in tools/ci/: a script, a module of its own and a library module that only it uses. It wants a
+;; .github/workflows/nightly.yml without `BAD`. `cg0` is main before the gate read that file, `cg1` is main with it.
+(def- gate-repo () -> str
+  (cat "new m0; mkdir -p tools/ci .github/workflows; echo '(targets)' > tools/ci/ci_test_allowlist.sexp; printf 'all:\\n\\ttrue\\n' > Makefile; "
+       "printf '%s\\n' '(import sh :as sh)' '(def xa-cli-main () -> i64 (!io !exec) 1)' > tools/ci/check_ci_coverage.aln; ci cg0; g tag -f cg0; "
+       "printf '%s\\n' '(module cg_lib (export clean) (def clean ((x str)) -> bool (fx< (string-find x \"BAD\" 0) 0)))' > lib/cg_lib.aln; "
+       "printf '%s\\n' '(module ci_part (import cg_lib :as l) (export fine) (def fine ((x str)) -> bool (l/clean x)))' > tools/ci/ci_part.aln; "
+       "printf '%s\\n' '(import ci_part :as p)' '(import sh :as sh)' '' '(def xa-cli-main () -> i64 (!io !exec)' "
+       "'  (let* ((a (cdr (sys-argv))) (st (equal (car a) \"--staged\")) (rev (if st \"\" (cadr a))) (r (sh/exec-cmd (list \"git\" \"show\" (cat rev \":.github/workflows/nightly.yml\")) \"\")))' "
+       "'    (if (and (fx= (at r 0) 0) (p/fine (at r 1))) (progn (print (cat \"[PASS] check_ci_coverage (\" (if st \"staged\" rev) \"): targets=1, 0 violations\")) 0)' "
+       "'      (progn (print-err \"  - nightly.yml is missing or bad\") 1))))' > tools/ci/check_ci_coverage.aln; echo 'name: N' > .github/workflows/nightly.yml; ci cg1; g tag -f cg1; "))
+
+;; What the hook does around the gate: which tree it judges, what starts it, and that no change can land after which it no longer
+;; compiles. It compiles the gate of a push and of a commit, and never runs it: `ran` would show a run. Of a pull request, which may be
+;; a stranger's, it does not even compile it: a gate that does not compile passes there, and fails in the CI job of the request.
+(def- gate-cases () -> (list any)
+  (let ((own "tools/ci/check_ci_coverage.aln of this change does not compile") (n ".github/workflows/nightly.yml") (part "tools/ci/ci_part.aln") (lib "lib/cg_lib.aln")
+        (spy "new cg1; printf '%s\\n' '(import sh :as sh)' '(def xa-cli-main () -> i64 (!io !exec) (progn (sh/exec-cmd (list \"touch\" \"ran\") \"\") 1))' > tools/ci/check_ci_coverage.aln; "))
+    (list
+      (vec "a branch from before a file that the gate reads is judged by its merge" (cat (gate-repo) "new cg0; echo '# note' >> Makefile; ci a") (to-pr "cg1" (skip)) 0 "0 violations")
+      (vec "its own tree would fail" "true" (topic "cg1") 1 "ci-coverage: nightly.yml is missing or bad")
+      (vec "a bad merge fails" (cat "new cg1; echo BAD >> " n "; ci a") (to-pr "cg1" (skip)) 1 "ci-coverage: nightly.yml is missing or bad")
+      (vec "a push that changes only nightly.yml is judged" "true" (topic "cg1") 1 "ci-coverage: nightly.yml is missing or bad")
+      (vec "a good change of it passes" (cat "new cg1; echo more >> " n "; ci a") (topic "cg1") 0 "0 violations")
+      (vec "a pull request with a conflict fails" (cat "new cg1; echo one >> " n "; ci o; g tag -f cg2; new cg1; echo two >> " n "; ci a") (to-pr "cg2" (skip)) 1 "does not merge into its base branch")
+      (vec "a push that deletes a module of the gate fails" (cat "new cg1; g rm -q " part "; ci a") (topic "cg1") 1 own)
+      (vec "a pull request that does it passes, because nothing compiles it" "true" (to-pr "cg1" (skip)) 0 "0 violations")
+      (vec "a staged deletion fails" (cat "new cg1; g rm -q " part) (staged "cg1") 1 own)
+      (vec "a push that empties a library module of the gate fails" (cat "new cg1; : > " lib "; ci a") (topic "cg1") 1 own)
+      (vec "an emptied one that is staged fails" (cat "new cg1; : > " lib "; g add -A") (staged "cg1") 1 own)
+      (vec "a module that no longer compiles fails" (cat "new cg1; echo '(def' >> " part "; ci a") (topic "cg1") 1 own)
+      (vec "a harmless change of a module passes" (cat "new cg1; sed -i 's/(l.clean x)/(and (l\\/clean x) t)/' " part "; ci a") (topic "cg1") 0 "0 violations")
+      (vec "also when it is staged" "g reset -q --soft HEAD^" (staged "cg1") 0 "0 violations")
+      (vec "the gate of a push is compiled and not run" (cat spy "ci a") (topic "cg1") 0 "0 violations")
+      (vec "nor a staged one" "test ! -e ran; g reset -q --soft HEAD^" (staged "cg1") 0 "0 violations")
+      (vec "and none has left its trace" "test ! -e ran; new cg1; echo more >> Makefile; ci a" (topic "cg1") 0 "0 violations"))))
+
 ;; One group: #(name number-of-cases cases). The number is written down, so that a case cannot disappear unnoticed. Cases of a
 ;; group may use what earlier ones left behind. The slowest groups come first, which keeps the end of the run short.
 (def- groups ((root str)) -> (list any) !fs-ro
@@ -1097,8 +1136,9 @@
     (vec "workload-pins" 45 (pin-cases root))
     (vec "docs" 12 (docs-cases))
     (vec "tradeoff" 4 (tradeoff-cases))
+    (vec "ci-gate" 17 (gate-cases))
     (vec "launcher" 3 (launch-cases))))
-(def- group-count () -> i64 17)
+(def- group-count () -> i64 18)
 
 ;; One helper check: #(name script arguments phrase). It must exit with 0 and print the phrase.
 (def- helpers () -> (list any)

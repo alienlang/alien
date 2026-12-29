@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/tooling/apt_stall_test.aln -- The package steps of the CI workflow survive a stalled mirror
 ;;;
-;;; Ten jobs of .github/workflows/multi-target.yml and all four of lean-verify.yml carry the same shell functions around
-;;; `apt_install`. The test checks that each copy is the reviewed text, by its digest, that no step may end before it but the
+;;; Ten jobs of .github/workflows/multi-target.yml, all four of lean-verify.yml and all of nightly.yml carry the same shell
+;;; functions around `apt_install`. The test checks that each copy is the reviewed text, by its digest, that no step may end before it but the
 ;;; cold one after the reviewed probe and lean-summary in its reviewed checks, that its call can fail the step, and that no
 ;;; other job calls apt itself. The cases then show that the text does what it should, with a stand-in for sudo that plays apt-get against the
 ;;; regional mirror and the main archive and counts seconds instead of waiting. What it knows about apt was measured with the
@@ -28,6 +28,9 @@
 
 ;; The same for lean-verify.yml: every job that it has.
 (def- lean-copy-jobs () -> (list str) (list "bootstrap-lean-tools" "cold-bootstrap-lean" "lean-verify" "lean-summary"))
+
+;; The jobs of nightly.yml, in their order. Each carries the functions.
+(def- nightly-jobs () -> (list str) (list "nightly-toolchain" "nightly-compiler" "nightly-lean-and-tools"))
 
 ;; Jobs that may call apt-get directly, because a digest of their whole text is pinned elsewhere.
 (def- plain-jobs () -> (list str)
@@ -225,7 +228,7 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
                 (why (cond ((not (equal h (helper-pin))) (cat "the functions changed; review them, then set helper-pin to " h))
                            ((not (plain-words-p (car c) 0)) (cat "more than package names in: " (s/trim (car c))))
                            ((equal tail "soft") "the step may ignore a failure") ((equal tail "quit") "the step may end before the functions")
-                           ((or (null jobs) (not (equal job (car jobs)))) "a copy that copy-jobs does not name here"))))
+                           ((or (null jobs) (not (equal job (car jobs)))) "a copy that the list of jobs for this workflow does not name here"))))
            (problems (cdr c) job (if (null jobs) nil (cdr jobs)) "copy" (if (null why) bad (cons (cat job ": " why) bad)))))
         ((or (equal x "") (s/starts-with x "#")) (problems rest job jobs tail bad))
         ((and (s/starts-with l "  ") (not (s/starts-with l "   ")) (not (equal job (car (s/split-char x 58)))))
@@ -405,6 +408,18 @@ echo \"$a $early $b $end$said\"
         (sh/chmod "755" (cat dir "/side/dpkg-query"))
         (side-fails (sh/run-parallel 16 (all-jobs dir yml (side-jobs))) 0)))))
 
+;; Jobs of `yml` with a name from `names`: `plain-jobs` holds for multi-target.yml only, where a digest pins their text.
+(def- exempt-names ((yml str) (names (list str))) -> (list str)
+  (cond ((null names) nil)
+        ((s/contains yml (cat "\n  " (car names) ":")) (cons (cat "nightly.yml: a job named " (car names) " would escape this check") (exempt-names yml (cdr names))))
+        (t (exempt-names yml (cdr names)))))
+
+;; 1 when a job of `yml` with an exempted name goes unnoticed, else 0.
+(def- check-exempt ((yml str)) -> i64 !io
+  (if (pairp (exempt-names (cat yml "\n  ci-summary:\n    steps:\n") (plain-jobs)))
+    (progn (print "[OK] reported: an exempted name in nightly.yml") 0)
+    (progn (print-err "[FAIL] not reported: an exempted name in nightly.yml") 1)))
+
 ;; Changed workflows. Rows are (name workflow bad): only those with bad may have a problem.
 (def- workflows ((yml str)) -> (list any)
   (let* ((zstd "          apt_install zstd\n") (head "        run: |\n          # Same text") (i (string-find yml "# Same text" 0)) (j (string-find yml "make -j" i))
@@ -487,14 +502,15 @@ echo \"$a $early $b $end$said\"
           (progn (print-err (cat "[FAIL] " miss)) 1))))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((yml (read-file ".github/workflows/multi-target.yml")) (lean (read-file ".github/workflows/lean-verify.yml"))
-         (bad (append (problems (s/split-lines yml) "" (copy-jobs) "" nil) (problems (s/split-lines lean) "" (lean-copy-jobs) "" nil))))
+  (let* ((yml (read-file ".github/workflows/multi-target.yml")) (lean (read-file ".github/workflows/lean-verify.yml")) (nightly (read-file ".github/workflows/nightly.yml"))
+         (bad (append (problems (s/split-lines yml) "" (copy-jobs) "" nil)
+                (append (problems (s/split-lines lean) "" (lean-copy-jobs) "" nil) (append (problems (s/split-lines nightly) "" (nightly-jobs) "" nil) (exempt-names nightly (plain-jobs)))))))
     (cond
       ((pairp bad) (print-err (cat "[FAIL] " (string-join bad "; "))) 1)
       ((null (sh/which "bash")) (print "[SKIP] apt_stall_test: bash not found") 0)
       (t
        (let* ((i (string-find yml "# Same text" 0)) (indent (fx- i (fx+ 1 (s/last-index-of (sub yml 0 i) "\n"))))
               (text (car (take-copy (s/split-lines (sub yml (fx- i indent) (len yml))) indent nil))))
-         (if (fx= (fx+ (check-workflows lean (lean-copy-jobs) (lean-workflows lean)
+         (if (fx= (fx+ (check-exempt nightly) (fx+ (check-workflows lean (lean-copy-jobs) (lean-workflows lean)
                          (check-workflows yml (copy-jobs) (append (workflows yml) (exit-rows yml "each step" "        run: |\n          # Same text" (hidden-exits))) 0))
-                       (fx+ (check-text text) (check-side yml))) 0) (progn (print "APT_STALL_PASSED") 0) 1))))))
+                       (fx+ (check-text text) (check-side yml)))) 0) (progn (print "APT_STALL_PASSED") 0) 1))))))

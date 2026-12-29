@@ -424,8 +424,8 @@
       (cat "SecA12 eval-fast parse errors misreported: " (xat-trunc out 400)))))
 
 ;; A13: a stream path named by several options is snapshotted once and shared (a pipe
-;; cannot be read twice), and --verify --json reports the path the user gave.
-(def xat-sec-toolchain-a13 (cli-bin td) (!fs !exec)
+;; cannot be read twice), and --verify --json reports the path the user gave. The second part needs Lean.
+(def xat-sec-toolchain-a13 (cli-bin td) (!io !fs !exec)
   (let* ((d (xat-path-join td "a13"))
          (_m (sys-mkdir d))
          (script (cat "cli=$(readlink -f \"$1\") && cd \"$2\" && "
@@ -435,13 +435,14 @@
                       "PATH=\"$HOME/.local/lean4/bin:$HOME/.local/bin:$HOME/.elan/bin:$PATH\"; "
                       "if command -v lean >/dev/null 2>&1; then "
                       "printf '(def h () 1)\\n' | \"$cli\" --verify --json --file /dev/stdin 2>&1 | grep -o '\"file\":\"[^\"]*\"'; "
-                      "else echo '\"file\":\"/dev/stdin\"'; fi"))
+                      "else echo NO-LEAN; fi"))
          (r (sys-exec (list "/bin/sh" "-c" script "_" cli-bin d) ""))
-         (out (cadr r)))
+         (out (cadr r))
+         (no-lean (xat-contains out "NO-LEAN")))
     (if (and (xat-contains out "42")
              (not (xat-contains out "Unknown exported"))
-             (xat-contains out "\"file\":\"/dev/stdin\""))
-      nil
+             (or no-lean (xat-contains out "\"file\":\"/dev/stdin\"")))
+      (progn (if no-lean (xat-skip "lean" "SecA13 --verify --json path label" td) nil) nil)
       (cat "SecA13 stream snapshot/verify label: " (xat-trunc out 400)))))
 
 ;; A14: two modules may not define the same struct name (silent cross-module type

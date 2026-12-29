@@ -7,9 +7,14 @@
 ;;; descriptor 3, which the caller must open with `exec 3>&1` on a line before. One line for each gate follows at the end, in the given order. A failed gate never stops another.
 ;;; GitHub does not interpret `::command::` lines of a gate, and [SKIP] lines are repeated outside the fold.
 ;;; `--budget SECS` refuses the run when its slowest allowed course, every gate taking its whole limit, would take longer.
+;;; `--no-skips` fails a gate that passed but printed a [SKIP] line, so that a tool missing from the job cannot go unseen. It reads
+;;; what `skip-scan` in lib/testkit.aln finds: lines that start with [SKIP], indented or not, and the older elf_vs_gas=SKIPPED(...).
+;;; It does not find a colored one, one in the middle of a line, a lone [SKIP-SUITE] or [PASSED-WITH-SKIPS], so a gate that prints
+;;; only that must be changed. `--skip-ok TEXT`, which may be repeated, allows the skips that contain
+;;; TEXT, in every gate of the call.
 ;;; Exit code: 0 when every gate passed, 1 when one failed or timed out, 2 for a usage error, which includes a malformed
 ;;; gate, a repeated name, an empty list and a gate next to --self-test or --help. No named gate is left out silently.
-;;; Usage: build/alien-run --lib-dir lib tools/ci/run_gates.aln [--jobs N] [--budget SECS] 'NAME@SECS: COMMAND'...
+;;; Usage: build/alien-run --lib-dir lib tools/ci/run_gates.aln [--jobs N] [--budget SECS] [--no-skips [--skip-ok TEXT]...] 'NAME@SECS: COMMAND'...
 ;;;        build/alien-run --lib-dir lib tools/ci/run_gates.aln --self-test
 
 (import cli :as cli)
@@ -26,7 +31,9 @@
 ;; Declare the command line options. Both numbers are read by `small-num`, because 'pos-int stops at a huge one.
 (def- cli-specs () -> (list any)
   (list (list "jobs" 'str "-j" "4" "Gates that run at once (1..16; default 4)")
-    (list "budget" 'str nil "99999" "Refuse limits whose slowest course takes longer than this many seconds")))
+    (list "budget" 'str nil "99999" "Refuse limits whose slowest course takes longer than this many seconds")
+    (list "no-skips" 'flag nil nil "Fail a gate that prints a [SKIP] line")
+    (list "skip-ok" 'multi-str nil nil "With --no-skips: allow the skips that contain this text (repeatable)")))
 
 ;; Value of a decimal number from 1 to 99999, or 0 for any other text.
 (def- small-num ((x str)) -> i64
@@ -74,6 +81,21 @@
     "for i in 1 2 3 4 5; do\n  p=$(grep -lszxF \"CI_GATE=$1\" /proc/[0-9]*/environ 2>/dev/null | tr -dc '0-9\\n')\n"
     "  [ -n \"$p\" ] || break\n  kill -KILL $p 2>/dev/null; sleep 0.1\ndone\nexit \"$rc\"\n"))
 
+;; True when `line` contains one of `texts`.
+(def- names-any? ((line str) (texts (list str))) -> bool (and (pairp texts) (or (s/contains line (car texts)) (names-any? line (cdr texts)))))
+
+;; True when one of `texts` is empty or blank.
+(def- has-blank? ((texts (list str))) -> bool (and (pairp texts) (or (equal (s/trim (car texts)) "") (has-blank? (cdr texts)))))
+
+;; The lines of `skips` that no text in `ok` allows, one below the other.
+(def- refused-skips ((skips (list str)) (ok (list str)) (acc str)) -> str
+  (if (null skips) acc (refused-skips (cdr skips) ok (if (names-any? (car skips) ok) acc (cat acc "\nrun_gates: a skip that --skip-ok does not name: " (car skips))))))
+
+;; The result `r`, or a failure when it passed with a skip that `allow` refuses. `allow` is 'all or the texts of the skips that are fine.
+(def- judge-skips ((r GateRes) (allow any)) -> GateRes
+  (let ((bad (if (or (eq allow 'all) (not (fx= (at r 0) 0))) "" (refused-skips (tk/skip-scan (at r 1)) allow ""))))
+    (if (equal bad "") r (vec 1 (cat (s/rstrip-nl (at r 1)) bad "\n") (at r 2) nil))))
+
 ;; Run one gate and return its exit code, output, duration in ms and whether its time limit ended it.
 (def- run-gate ((g Gate) (root str)) -> GateRes (!io !fs !fs-ro !exec !try)
   (let* ((tmp (sh/path-join root (at g 0))) (log (sh/path-join root (cat "." (at g 0) ".log"))) (t0 (sys-time-ns))
@@ -83,8 +105,8 @@
     (vec rc (cat (read-file log) (at r 1) (at r 2)) ms (and (or (fx= rc 124) (fx= rc 137)) (fx>= ms (fx* (at g 1) 1000))))))
 
 ;; Actor that runs one gate and sends the result, also for an error in the runner itself.
-(def- gate-worker ((parent any) (g Gate) (root str)) -> any (!io !fs !fs-ro !exec !actors !try)
-  (let ((r (xa-try (lambda () (run-gate g root)))))
+(def- gate-worker ((parent any) (g Gate) (root str) (allow any)) -> any (!io !fs !fs-ro !exec !actors !try)
+  (let ((r (xa-try (lambda () (judge-skips (run-gate g root) allow)))))
     (send parent (vec 'gate-done (at g 0) (if (eq (at r 0) 'ok) (at r 1) (vec 1 (cat "run_gates: " (str (at r 1))) 0 nil))))))
 
 ;; Status word of one result.
@@ -124,12 +146,12 @@
 
 ;; Start the gates in `queue` while a slot is free, print each result when it arrives and return all of them by name.
 ;; `running` maps each live worker to its gate. A worker that ends without a result counts as a failed gate.
-(def- pump ((queue (list Gate)) (running (map any str)) (free i64) (root str) (done (map str GateRes))) -> (map str GateRes) (!io !fs !fs-ro !exec !actors !try)
+(def- pump ((queue (list Gate)) (running (map any str)) (free i64) (root str) (allow any) (done (map str GateRes))) -> (map str GateRes) (!io !fs !fs-ro !exec !actors !try)
   (cond
     ((and (pairp queue) (fx> free 0))
-     (let* ((g (car queue)) (_ (say (list (cat "[RUN] gate " (at g 0) " (limit " (str (at g 1)) " s)")))) (pid (spawn gate-worker (list (self) g root))))
+     (let* ((g (car queue)) (_ (say (list (cat "[RUN] gate " (at g 0) " (limit " (str (at g 1)) " s)")))) (pid (spawn gate-worker (list (self) g root allow))))
        (monitor pid)
-       (pump (cdr queue) (put running pid (at g 0)) (fx- free 1) root done)))
+       (pump (cdr queue) (put running pid (at g 0)) (fx- free 1) root allow done)))
     ((fx= (map-len running) 0) done)
     (t
      (let* ((ev (recv-match ((vec 'gate-done name r) (vec name r nil)) ((list 'down pid why) :when (has running pid) (vec (get running pid) (vec 1 (cat "run_gates: worker ended: " (str why)) 0 nil) pid))))
@@ -137,7 +159,7 @@
             (r (at ev 1))
             (pid (at ev 2)))
        (if (not (has done name)) (print-output name r) nil)
-       (pump queue (if (null pid) running (del running pid)) (if (null pid) free (fx+ free 1)) root (if (has done name) done (put done name r)))))))
+       (pump queue (if (null pid) running (del running pid)) (if (null pid) free (fx+ free 1)) root allow (if (has done name) done (put done name r)))))))
 
 ;; One line for each gate in the given order, with its skips.
 (def- summary-lines ((gates (list Gate)) (done (map str GateRes)) (acc (list str))) -> (list str)
@@ -152,11 +174,11 @@
     (let ((r (get-or done (at (car gates) 0) (vec 1 "" 0 nil)))) (count-fails (cdr gates) done (if (fx= (at r 0) 0) n (fx+ n 1))))))
 
 ;; Run the gates, at most `jobs` at once, and return the exit code.
-(def- run-gates ((gates (list Gate)) (jobs i64) (worst i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+(def- run-gates ((gates (list Gate)) (jobs i64) (worst i64) (allow any)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "ci-gates"
     (lambda ((root str)) -> i64
       (let* ((t0 (sys-time-ns)) (n (len gates)) (_ (say (list (cat "=== " (str n) " gates, " (str jobs) " at once, at most " (str worst) " s ==="))))
-             (done (pump gates (make-map) jobs root (make-map))) (fails (count-fails gates done 0)) (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+             (done (pump gates (make-map) jobs root allow (make-map))) (fails (count-fails gates done 0)) (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
         (say (cons "=== CI gate summary ===" (summary-lines gates done nil)))
         (say (list (cat "=== CI gates: PASS=" (str (fx- n fails)) " FAIL=" (str fails) " of " (str n) " (" (str ms) " ms) ===")))
         (if (fx= fails 0) 0 1)))))
@@ -212,6 +234,15 @@
            "b@20: touch $TMPDIR/../started-b; until [ -f $TMPDIR/../started-a ]; do sleep 0.05; done") 0 (list "PASS=2 FAIL=0 of 2") "[FAIL")
     (vec "no more gates run at once than allowed" (list "--jobs" "1" "a@20: touch $TMPDIR/../busy; sleep 1; rm $TMPDIR/../busy" "b@20: [ ! -e $TMPDIR/../busy ]") 0 (list "PASS=2 FAIL=0 of 2") "[FAIL")
     (vec "each gate has a TMPDIR of its own" (list "--jobs" "1" "a@20: echo x > $TMPDIR/f" "b@20: [ -d $TMPDIR/../a ]; [ ! -e $TMPDIR/f ]") 0 (list "PASS=2 FAIL=0 of 2") "[FAIL")
+    (vec "with --no-skips a skip fails its gate, is named and is not folded" (list "--jobs" "1" "--no-skips" "a@20: echo ' [SKIP] x: tool not found'" "b@20: echo fine") 1
+         (list "\n=== [FAIL] gate a rc=1 (" "run_gates: a skip that --skip-ok does not name: [SKIP] x: tool not found\n" "\n[PASS] gate b (" "PASS=1 FAIL=1 of 2") "WITH-SKIPS")
+    (vec "--skip-ok allows the skips that it names" (list "--jobs" "1" "--no-skips" "--skip-ok" "no GPU" "--skip-ok" "y: " "a@20: echo '[SKIP] x: no GPU'; echo '[SKIP] y: not here'") 0
+         (list "\n[PASS-WITH-SKIPS] gate a (" "PASS=1 FAIL=0 of 1") "[FAIL")
+    (vec "--skip-ok does not allow another skip beside it" (list "--no-skips" "--skip-ok" "no GPU" "a@20: echo '[SKIP] x: no GPU'; echo '[SKIP] y: not here'") 1
+         (list "does not name: [SKIP] y: not here\n" "PASS=0 FAIL=1 of 1") "does not name: [SKIP] x")
+    (vec "a refused skip that comes before an allowed one" (list "--no-skips" "--skip-ok" "no GPU" "a@20: echo '[SKIP] a: not here'; echo '[SKIP] b: no GPU'") 1
+         (list "does not name: [SKIP] a: not here\n" "PASS=0 FAIL=1 of 1") "does not name: [SKIP] b")
+    (vec "--no-skips keeps the exit code of a gate that failed" (list "--no-skips" "a@20: echo '[SKIP] x: tool not found'; exit 7") 1 (list "\n[FAIL] gate a rc=7 (") "does not name")
     (vec "limits that fit the budget run" (list "--jobs" "2" "--budget" "65" "a@60: true" "b@60: true") 0 (list "2 gates, 2 at once, at most 65 s" "PASS=2") "[FAIL")))
 
 ;; Self-test cases of refused calls: #(label arguments text). Each must exit with 2 and start no gate.
@@ -232,6 +263,9 @@
     (vec "too many jobs" (list "--jobs" "17" "a@20: true") "--jobs must be in 1..16")
     (vec "a huge number of jobs" (list "--jobs" "99999999999999999999999999" "a@20: true") "--jobs must be in 1..16")
     (vec "a huge budget" (list "--budget" "99999999999999999999999999" "a@20: true") "--budget must be in 1..99999")
+    (vec "an allowed skip without --no-skips" (list "--skip-ok" "x" "a@20: true") "--skip-ok needs --no-skips")
+    (vec "an empty allowed skip" (list "--no-skips" "--skip-ok" "" "a@20: true") "--skip-ok needs a text")
+    (vec "a blank allowed skip beside a good one" (list "--no-skips" "--skip-ok" "x" "--skip-ok" " " "a@20: true") "--skip-ok needs a text")
     (vec "limits that do not fit the budget" (list "--jobs" "1" "--budget" "129" "a@60: true" "b@60: true") "can take 130 s, more than --budget 129")))
 
 ;; Print the verdict on one self-test case and return the new number of failures.
@@ -281,16 +315,19 @@
 
 ;; Check the parsed options and gates, then run them.
 (def- run-options ((opts any)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((jobs (small-num (get opts "jobs"))) (budget (small-num (get opts "budget"))) (gates (parse-gates (get-or opts "_pos" nil) (make-map) nil)))
+  (let* ((jobs (small-num (get opts "jobs"))) (budget (small-num (get opts "budget"))) (strict (get-or opts "no-skips" nil)) (ok-skips (or (get-or opts "skip-ok" nil) nil)) (gates (parse-gates (get-or opts "_pos" nil) (make-map) nil)))
     (cond
       ((get-or opts "help" nil) (usage-error "--help takes no other argument"))
       ((or (fx< jobs 1) (fx> jobs 16)) (usage-error "--jobs must be in 1..16"))
       ((fx= budget 0) (usage-error "--budget must be in 1..99999"))
       ((eq (car gates) 'err) (usage-error (cdr gates)))
+      ((and (pairp ok-skips) (not strict)) (usage-error "--skip-ok needs --no-skips"))
+      ;; An empty or blank text is part of every line.
+      ((has-blank? ok-skips) (usage-error "--skip-ok needs a text"))
       ((null (sys-lstat "/proc/self/fd/3")) (usage-error "file descriptor 3 is not open: put `exec 3>&1` on a line before the call"))
       (t (let ((worst (slowest (cdr gates) (zeros jobs nil) 0)))
            (if (fx> worst budget) (usage-error (cat "these gates can take " (str worst) " s, more than --budget " (str budget)))
-             (run-gates (cdr gates) jobs worst)))))))
+             (run-gates (cdr gates) jobs worst (if strict ok-skips 'all))))))))
 
 ;; Run the self-test and return the exit code. Most cases only wait, so eight run at once.
 (def- self-test () -> i64 (!io !fs-ro !exec !actors !try)

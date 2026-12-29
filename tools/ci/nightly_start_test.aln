@@ -1,0 +1,226 @@
+#!/usr/bin/env alien-run
+;;; tools/ci/nightly_start_test.aln -- Starts the steps of .github/workflows/nightly.yml that have gates
+;;; Usage: build/alien-run --lib-dir lib tools/ci/nightly_start_test.aln [WORKFLOW]
+;;; `expected` below says by hand which jobs there are and which gates each one starts, with its limits and its exact command. A
+;;; change of the workflow has to be made there too. Each step runs as GitHub runs it, with the real run_gates.aln, but every
+;;; command of a gate is a stand-in. What reaches run_gates.aln must be what `expected` says. The step must end with 0, and must fail when
+;;; the gates fail or skip. So nothing here judges the text of a script. The triggers, rights, conditions and time limits, which no
+;;; start can show, are read from the parsed YAML. Runs in CI and by hand, never in a hook, because it runs what the workflow says.
+;;; Needs bash and, of build/, only alien-run.
+;;; So these mistakes show before the night: a gate, limit, skip or job that is gone, new or different, a gate or step whose failure
+;;; does not count, jobs that do not start or do not take the toolchain by its name. Only a red night shows these: a package or a
+;;; program that the install and unpack steps no longer provide, a faulty build of the toolchain, and a test that fails or is too slow.
+
+(import data.yaml :as y)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+
+;; What a job must be: name, timeout-minutes, --jobs, --budget, the skips that are fine, and its gates. The first job builds the toolchain
+;; and has no gates.
+(type Job (tuple str i64 i64 i64 (list str) (list str)))
+(def- expected () -> (list Job)
+  (list
+    (vec "nightly-toolchain" 45 0 0 nil nil)
+    (vec "nightly-compiler" 45 2 2340
+      (list)
+      (list
+        "air-m3@700: aln tests/air/run_air_m3_selftest.aln \"$TMPDIR\""
+        "phase-6@450: build/alien-test --only 6"
+        "air-m6-selfhost@420: aln tests/air/air_m6_selfhost.aln \"$TMPDIR\""
+        "air-m4b-jit@450: aln tests/air/run_air_m4b_jit_selftest.aln \"$TMPDIR\""
+        "zstd-wasm-a64@400: aln tests/zstd_wasm_a64_parity_test.aln \"$TMPDIR\""
+        "phases-1-2-3-5@400: build/alien-test --phases 1,2,3,5"
+        "phases-19-20-21@210: build/alien-test --phases 19,20,21"
+        "phases-9-14@190: build/alien-test --phases 9,10,13,14"
+        "alien-s-num@210: aln tests/alien_s/run_alien_s_num_selftest.aln --use-compiler build/alien-compiler"
+        "actors-tcp-x64@160: actors tests/act_tcp_check.aln x86-64"
+        "actors-tcp-a64@160: actors tests/act_tcp_check.aln aarch64"
+        "air-m1@150: aln tests/air/run_air_m1_selftest.aln \"$TMPDIR\""
+        "alien-s-atomics@150: aln tests/alien_s/run_alien_s_s2_atomics_test.aln \"$TMPDIR\""
+        "air@120: aln tests/air/run_air_selftest.aln \"$TMPDIR\""
+        "actors-auth-x64@100: actors tests/act_auth_check.aln x86-64"
+        "actors-auth-a64@100: actors tests/act_auth_check.aln aarch64"
+        "air-fuzz@90: aln tests/air/fuzz_opt_parity.aln --per-area 2 --batch 2"
+        "actors-oom-x64@40: TARGET=x86-64 aln tests/act2_oom_check.aln \"$TMPDIR\""
+        "actors-oom-a64@40: TARGET=aarch64 aln tests/act2_oom_check.aln \"$TMPDIR\""))
+    (vec "nightly-lean-and-tools" 45 3 2100
+      (list
+        "Live Apple Metal GPU probe: non-Apple host"
+        "EXP-1 alien-run 0775 shared-group PATH rejection: shared primary group not found"
+        "m3_statx_fallback seccomp ~statx check: systemd-run --user not available")
+      (list
+        "neon-valgrind@1430: QEMU_CPU=max aln tests/ml/m13_aarch64_neon_metal_test.aln"
+        "lean-extraction-gate@1430: aln tests/tooling/test_lean_extraction_gate.aln"
+        "air-m4b@800: aln tests/run_air_m4b_selftest.aln \"$TMPDIR\""
+        "alien-s-lean@800: aln --lib-dir bench/verify tests/alien_s/run_alien_s_lean_extract_test.aln --jobs 2"
+        "phases-12-17-18-22@650: build/alien-test --phases 12,17,18,22"
+        "cli-flags@500: aln tests/tooling/t2_cli_flags.aln"))))
+
+;; Seconds of a job that its gates may not plan with: they are for the checkout, the packages and the toolchain.
+(def- set-up-secs () -> i64 300)
+
+;; The words after `run_gates.aln` in job j.
+(def- gate-words ((j Job)) -> (list str)
+  (append (list "--jobs" (str (at j 2)) "--budget" (str (at j 3)) "--no-skips") (append (skip-words (at j 4)) (at j 5))))
+(def- skip-words ((xs (list str))) -> (list str) (if (null xs) nil (cons "--skip-ok" (cons (car xs) (skip-words (cdr xs))))))
+
+(def- check ((name str) (ok bool) (more str)) -> i64 !io
+  (if ok 0 (progn (print (cat "[FAIL] " name (if (equal more "") "" (cat ": " more)))) 1)))
+
+;; ---- Facts of the parsed workflow ----
+
+(def- field ((v any) (key str)) -> any (match (y/yaml-get v key) ((res/Some x) x) (_ (y/YNull))))
+(def- text ((v any) (key str)) -> str (match (field v key) ((y/YStr x) x) (_ "")))
+(def- entries ((v any)) -> (list any) (match v ((y/YMap es) es) (_ nil)))
+(def- items ((v any)) -> (list any) (match v ((y/YSeq xs) xs) (_ nil)))
+(def- keys-in-p ((es (list any)) (ks (list str))) -> bool (or (null es) (and (not (null (member (car (car es)) ks))) (keys-in-p (cdr es) ks))))
+
+(def- number-below-p ((w str) (n i64)) -> bool (and (s/digits-p w) (fx<= (len w) 2) (fx< (int w) n)))
+;; True for `MINUTE HOUR * * *`.
+(def- daily-p ((cron str)) -> bool
+  (let ((w (s/split-ws cron))) (and (fx= (len w) 5) (number-below-p (nth 0 w) 60) (number-below-p (nth 1 w) 24) (equal (cddr w) (list "*" "*" "*")))))
+
+;; True for OWNER/ACTION@HASH with 40 hex digits.
+(def- pinned-p ((x str)) -> bool
+  (let ((i (string-find x "@" 0))) (and (fx> i 0) (fx= (fx- (len x) i) 41) (hex-p x (fx+ i 1)))))
+(def- hex-p ((x str) (i i64)) -> bool (or (fx>= i (len x)) (and (fx>= (string-find "0123456789abcdef" (sub x i (fx+ i 1)) 0) 0) (hex-p x (fx+ i 1)))))
+
+;; `why` as a list when `ok` is false.
+(def- need ((ok bool) (why str)) -> (list str) (if ok nil (list why)))
+
+;; Problems of the steps of a job. No step has an `if` or `continue-on-error`, or an `env` beside gates.
+(def- step-errs ((job str) (ss (list any)) (acc (list str))) -> (list str)
+  (if (null ss) acc
+    (let* ((v (car ss)) (u (text v "uses")) (run (text v "run")) (at-step (cat job ", step '" (text v "name") "': ")))
+      (step-errs job (cdr ss)
+        (append (need (keys-in-p (entries v) (if (s/contains run "run_gates.aln") (list "name" "shell" "run") (list "name" "uses" "with" "shell" "env" "run"))) (cat at-step "a key that it may not have"))
+          (append (need (or (equal u "") (pinned-p u)) (cat at-step "an action without a full commit hash")) (append (need (or (equal run "") (equal (text v "shell") "bash")) (cat at-step "a script not run by bash")) acc)))))))
+
+;; Names under which the steps `ss` hand over files with the action `use`.
+(def- artifacts ((ss (list any)) (use str) (acc (list str))) -> (list str)
+  (if (null ss) acc (artifacts (cdr ss) use (if (s/starts-with (text (car ss) "uses") (cat use "@")) (cons (text (field (car ss) "with") "name") acc) acc))))
+
+;; Problems of the jobs `js`, which must be `want`. Only the first one has a condition: not in forks. The others need it, are left out
+;; with it, and take the toolchain that it hands over under the name `tools`.
+(def- job-errs ((js (list any)) (want (list Job)) (tools (list str)) (acc (list str))) -> (list str)
+  (if (or (null js) (null want)) (append (need (and (null js) (null want)) "there are more or fewer jobs than expected") acc)
+    (let* ((w (car want)) (name (car (car js))) (v (cdr (car js))) (first (null (at w 5))) (ss (items (field v "steps")))
+           (up (artifacts ss "actions/upload-artifact" nil)) (down (artifacts ss "actions/download-artifact" nil)))
+      (job-errs (cdr js) (cdr want) (if first up tools)
+        (append (need (equal name (at w 0)) (cat name ": the job here must be " (at w 0)))
+        (append (need (and (equal (field v "timeout-minutes") (y/YInt (at w 1))) (fx<= (fx+ (at w 3) (set-up-secs)) (fx* (at w 1) 60))) (cat name ": timeout-minutes is not the expected one, or leaves too little beside the gates"))
+        (append (need (if first (and (null down) (fx= (len up) 1)) (and (null up) (equal down tools))) (cat name ": it does not hand over the toolchain, or takes another one"))
+        (append (need (and (keys-in-p (entries v) (list "name" "if" "runs-on" "needs" "timeout-minutes" "steps")) (equal (field v "if") (if first (y/YStr "github.repository == 'alienlang/alien'") (y/YNull)))
+                           (equal (field v "needs") (if first (y/YNull) (y/YSeq (list (y/YStr "nightly-toolchain")))))) (cat name ": its keys, its condition or its needs are not the known ones"))
+          (step-errs name ss acc)))))))))
+
+;; Problems of the workflow besides its scripts.
+(def- fact-errs ((wf any)) -> (list str)
+  (let* ((on (field wf "on")) (sched (items (field on "schedule"))))
+    (append (need (keys-in-p (entries wf) (list "name" "on" "concurrency" "permissions" "jobs")) "the workflow has a key that it may not have")
+      (append (need (and (keys-in-p (entries on) (list "schedule" "workflow_dispatch")) (fx= (len sched) 1) (daily-p (text (car sched) "cron"))) "it must start once each day, or by hand, and by nothing else")
+        (append (need (equal (entries (field wf "permissions")) (list (cons "contents" (y/YStr "read")))) "it may only read the repository") (job-errs (entries (field wf "jobs")) (expected) nil nil))))))
+
+;; ---- Starts ----
+
+(def- must ((script str) (args (list str))) -> str !exec
+  (let ((r (sh/exec-cmd (append (list "bash" "-euo" "pipefail" "-c" script "bash") args) "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) (error (cat "set-up failed: " (at r 2))))))
+
+;; The programs of build/ that gates start. A gate with another one fails here until it is named.
+(def- programs () -> str "alien alien-run alien-test")
+
+;; Work folder $1 with stand-ins: `programs`, sudo and each .sh file that the workflow $2 names. They do what STUB says.
+;; One that shall build a program makes that a stand-in too. Only `alien-run ... tools/ci/run_gates.aln` is real, with a copy of lib/,
+;; and writes its words into the file `words`, one on each line.
+(def- set-up-script () -> str
+  (cat "mkdir -p \"$1/build\" \"$1/bin\" \"$1/lib\" \"$1/tools/ci\" \"$1/tmp\"; cp lib/*.aln \"$1/lib/\"; cp tools/ci/run_gates.aln \"$1/tools/ci/\"\n"
+       "cat > \"$1/bin/stub\" <<E\n#!/bin/bash\ncase \"\\${0##*/} \\$* \" in 'alien-run '*' tools/ci/run_gates.aln '*) printf '%s\\\\n' \"\\$@\" >> '$1/words'; exec '$PWD/build/alien-run' \"\\$@\" ;; esac\n"
+       "p=; for a; do [ \"\\$p\" != --out-elf ] || cp '$1/bin/stub' \"\\$a\"; p=\\$a; done\n"
+       "case \"\\${0##*/}:\\$STUB\" in sudo:*) ;; *:fail) exit 7 ;; *:skip) echo '[SKIP] planted' ;; esac\nE\n"
+       "chmod +x \"$1/bin/stub\"; ln -s stub \"$1/bin/sudo\"; for t in " (programs) "; do ln -s ../bin/stub \"$1/build/$t\"; done\n"
+       "for f in $(grep -oE '(tests|tools)/[A-Za-z0-9_./-]+\\.sh' \"$2\" | sort -u); do mkdir -p \"$1/${f%/*}\"; cp \"$1/bin/stub\" \"$1/$f\"; done"))
+
+;; Exit status and output of `script` in the work folder with STUB=stub, by the command line that GitHub uses for `shell: bash`.
+(def- start ((tmp str) (script str) (stub str)) -> (pair i64 str) (!fs !exec)
+  (let* ((_w (write-file (cat tmp "/step.sh") script))
+         (r (sh/exec-in-dir tmp (list (cons "PATH" (cat tmp "/bin:/usr/bin:/bin")) (cons "TMPDIR" (cat tmp "/tmp")) (cons "STUB" stub) (cons "BASH_ENV" nil))
+              (list "bash" "--noprofile" "--norc" "-eo" "pipefail" (cat tmp "/step.sh")) "")))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; The first of `got` that is not the word of `want` at its place, or "" when they are the same.
+(def- first-other ((got (list str)) (want (list str))) -> str
+  (cond ((and (null got) (null want)) "") ((null got) (cat "`" (car want) "` is missing")) ((null want) (cat "`" (car got) "` is too much"))
+        ((equal (car got) (car want)) (first-other (cdr got) (cdr want))) (t (cat "`" (car got) "` where `" (car want) "` is expected"))))
+
+;; True when the start `r` of the gates of job w did not end with 0 and counted each of them as failed.
+(def- all-fail-p ((r (pair i64 str)) (w Job)) -> bool (and (not (fx= (car r) 0)) (s/contains (cdr r) (cat "PASS=0 FAIL=" (str (len (at w 5))) " "))))
+
+;; Why `script`, the steps of job w with gates, is not sound, or "".
+(def- start-problem ((tmp str) (script str) (w Job)) -> str (!fs !exec)
+  (let* ((log (cat tmp "/words")) (_n (write-file log "")) (a (start tmp script "pass"))
+         (other (first-other (s/split-lines (s/trim (read-file log))) (append (list "--lib-dir" "lib" "tools/ci/run_gates.aln") (gate-words w)))))
+    (cond
+      ((not (fx= (car a) 0)) (cat "exit " (str (car a)) " with gates that pass: " (cdr a)))
+      ((not (equal other "")) (cat "not the gates of `expected`: " other))
+      ((not (all-fail-p (start tmp script "fail") w)) "not every gate fails, or exit 0, when their commands fail")
+      ((not (all-fail-p (start tmp script "skip") w)) "not every gate fails, or exit 0, when their commands skip")
+      (t ""))))
+
+;; ---- Planted faults ----
+
+;; Changes of the text of a step, each of which must be found: (name from to end). Only the first place changes, and `end` comes last.
+(def- faults () -> (list (list str))
+  (let ((call "aln tools/ci/run_gates.aln") (set "set -euo pipefail\n"))
+    (list (list "no call" call "true tools/ci/run_gates.aln" "") (list "a call inside an if" call (cat "if [ -d gone ]; then " call) "\nfi\n") (list "a step that only prints" set "echo done; exit 0\n" "")
+      (list "a gate that is gone" "'phase-6@450: build/alien-test --only 6' \\\n" "\\\n" "") (list "another phase" "--only 6'" "--only 8'" "") (list "a gate that may fail" "--only 6'" "--only 6 || true'" "")
+      (list "another limit" "phase-6@450" "phase-6@45" "") (list "another budget" " --budget " " --budget 9" "") (list "no --no-skips" " --no-skips" "" "") (list "one more skip" " --no-skips" " --no-skips --skip-ok planted" "")
+      (list "no descriptor 3" "exec 3>&1\n" "" "") (list "an empty line inside the call" "' \\\n" "' \\\n\n" "") (list "a blank behind a backslash" "' \\\n" "' \\ \n" "") (list "a helper that is gone" "\nexport -f " "\nunset -f aln; export -f " "")
+      (list "a status that a trap hides" set "trap 'exit 0' EXIT\n" "") (list "a status that nobody reads" set "set +e\n" "\nexit 0\n") (list "a call in the background" set set " &\n"))))
+
+;; Changes of the workflow that leave its scripts sound, each of which must be found: (from to).
+(def- fact-faults () -> (list (list str))
+  (let ((job "\n  nightly-compiler:\n") (step "      - name: Install host tools\n") (gates "      - name: Compiler phases, AIR, Alien-S, actors and zstd\n"))
+    (list (list job (cat job "    if: false\n")) (list job (cat job "    container: x\n")) (list job (cat job "    env: {BASH_ENV: x}\n")) (list job (cat job "    strategy: {matrix: {x: []}}\n")) (list job (cat job "    continue-on-error: true\n"))
+      (list "needs: [nightly-toolchain]" "needs: []") (list "needs: [nightly-toolchain]" "needs: nightly-toolchain") (list "    runs-on: ubuntu-24.04\n" "    runs-on: ubuntu-24.04\n    needs: ghost-job\n") (list "== 'alienlang/alien'" "== 'other/alien'") (list step (cat step "        if : false\n")) (list step (cat step "        \"continue-on-error\": true\n")) (list step (cat step "        'if': false\n"))
+      (list gates (cat gates "        env: {BASH_ENV: x}\n")) (list (cat gates "        shell: bash\n") (cat gates "        shell: bash -c true {0}\n")) (list "persist-credentials: false\n" "persist-credentials: false\n        if: false\n")
+      (list " * * *'" " * * 1'") (list "cron: '" "cron: '9") (list "timeout-minutes: 45\n" "timeout-minutes: 1\n") (list (cat "runs-on: ubuntu-24.04\n    needs: [nightly-toolchain]\n    timeout-minutes: 45\n") "runs-on: ubuntu-24.04\n    needs: [nightly-toolchain]\n    timeout-minutes: 40\n")
+      (list "v8.0.2\n        with:\n          name: nightly-x64-build\n" "v8.0.2\n        with:\n          name: linux-x64-build\n") (list job "\n  nightly-compilers:\n") (list job "\n  extra:\n    runs-on: ubuntu-24.04\n    needs: [nightly-toolchain]\n    timeout-minutes: 45\n    steps: []\n\n  nightly-compiler:\n")
+      (list "  workflow_dispatch:\n" "  push:\n") (list "contents: read" "contents: write") (list "contents: read\n" "contents: read\n  packages: write\n") (list "\njobs:\n" "\ndefaults: {run: {shell: x}}\njobs:\n")
+      (list "actions/checkout@" "actions/checkout@v7 # "))))
+(def- fact-fault-errs ((yml str) (fs (list (list str))) (n i64)) -> i64 (!io !try)
+  (if (null fs) n
+    (let* ((bad (replace-first yml (nth 0 (car fs)) (nth 1 (car fs)))))
+      (fact-fault-errs yml (cdr fs) (fx+ n (check "planted change goes unnoticed" (and (not (equal bad yml)) (match (y/yaml-parse bad) ((res/Ok wf) (pairp (fact-errs wf))) (_ t))) (nth 1 (car fs))))))))
+
+(def- replace-first ((x str) (from str) (to str)) -> str
+  (let ((i (string-find x from 0))) (if (fx< i 0) x (cat (sub x 0 i) to (sub x (fx+ i (len from)) (len x))))))
+
+(def- fault-errs ((tmp str) (script str) (w Job) (fs (list (list str))) (n i64)) -> i64 (!io !fs !exec)
+  (if (null fs) n
+    (let* ((f (car fs)) (bad (cat (s/trim-right (replace-first script (nth 1 f) (nth 2 f))) (nth 3 f))))
+      (fault-errs tmp script w (cdr fs) (fx+ n (if (s/contains script (nth 1 f)) (check (cat "planted fault goes unnoticed: " (nth 0 f)) (not (equal (start-problem tmp bad w) "")) "")
+                                         (check (cat "no place in the script to plant this, adapt `faults`: " (nth 0 f)) nil (nth 1 f))))))))
+
+;; The script of the step of job v that has the gates. With none or with two of them there is nothing sound to start.
+(def- gate-script ((ss (list any)) (acc str)) -> str
+  (if (null ss) acc
+    (let ((run (text (car ss) "run"))) (gate-script (cdr ss) (cond ((not (s/contains run "run_gates.aln")) acc) ((equal acc "") run) (t "false # two steps with gates"))))))
+(def- job-named ((js (list any)) (name str)) -> any (cond ((null js) (y/YNull)) ((equal (car (car js)) name) (cdr (car js))) (t (job-named (cdr js) name))))
+
+;; Start the gates of each job of `want`, plant the faults into the first of them, and return the number of failures.
+(def- run-jobs ((tmp str) (js (list any)) (want (list Job)) (planted bool) (n i64)) -> i64 (!io !fs !exec)
+  (cond ((null want) n) ((null (at (car want) 5)) (run-jobs tmp js (cdr want) planted n))
+        (t (let* ((w (car want)) (script (gate-script (items (field (job-named js (at w 0)) "steps")) "")) (why (if (equal script "") "no step has its gates" (start-problem tmp script w))) (e (check (at w 0) (equal why "") why)))
+             (run-jobs tmp js (cdr want) t (fx+ n (fx+ e (if (or planted (fx> e 0)) 0 (fault-errs tmp script w (faults) 0)))))))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv))) (path (if (null args) ".github/workflows/nightly.yml" (car args))) (yml (read-file path)))
+    (match (y/yaml-parse yml)
+      ((res/Ok wf)
+       (let* ((n (sh/with-temp-dir "nightly-start" (lambda ((tmp str)) -> i64 (progn (must (set-up-script) (list tmp path)) (run-jobs tmp (entries (field wf "jobs")) (expected) nil 0)))))
+              (facts (fact-errs wf)) (bad (fx+ n (fx+ (check "facts" (null facts) (string-join facts "; ")) (if (null facts) (fact-fault-errs yml (fact-faults) 0) 0)))))
+         (print (cat (if (fx= bad 0) "[PASS]" "[FAIL]") " nightly_start_test: " (str (fx- (len (expected)) 1)) " jobs with gates started, " (str (fx+ (len (faults)) (len (fact-faults)))) " planted faults, " (str bad) " failure(s)"))
+         (if (fx= bad 0) 0 1)))
+      (_ (check "the workflow is no YAML" nil path)))))
