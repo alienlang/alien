@@ -1,0 +1,42 @@
+;;; tests/multi_target/fixtures/win64_bf16_recsys_lower_parity/w.aln -- shared check helper for the bf16/recsys parity suite.
+;;; w/check prints a LABEL=VALUE line and compares the value against the independent
+;;; Python-derived reference in vectors.aln. Every value is checked, never printed without a check.
+(module w
+  (import vectors :as v)
+  (export check bit finish desc join-list)
+
+  ;; Print label=got and fail with both values when got is not the Python reference.
+  (def check ((label str) (got str)) -> i64 !io
+    (let ((want (v/want label)))
+      (print (cat label "=" got))
+      (if (equal got want) 0 (error (cat "assertion " label ": got=" got " want=" want)))))
+
+  ;; Convert an actual predicate to a printed bit, not a truthy constant.
+  (def bit ((got bool)) -> str (if got "1" "0"))
+
+  ;; Canonical single-line descriptor for Alien values (symbols, numbers, strings, pairs, lists).
+  ;; Symbols print by name, numbers by their signed decimal form, strings verbatim, and every list
+  ;; as "(elem elem ...)" with single spaces. Python vectors use the identical rule, so an AST
+  ;; that only looks right to Alien still fails byte-identically in both places.
+  (def desc ((x any)) -> str
+    (cond
+      ((symbolp x) (str x))
+      ((stringp x) x)
+      ((pairp x)
+       (cat "(" (join-list (map-list x) " ") ")"))
+      ((null x) "nil")
+      (t (str x))))
+
+  ;; Map desc over a proper list.
+  (def- map-list ((xs any)) -> (list str)
+    (if (pairp xs) (cons (desc (car xs)) (map-list (cdr xs))) nil))
+
+  ;; Join strings with sep (no trailing separator).
+  (def join-list ((xs (list str)) (sep str)) -> str
+    (cond
+      ((null xs) "")
+      ((null (cdr xs)) (car xs))
+      (t (cat (car xs) sep (join-list (cdr xs) sep)))))
+
+  ;; Only a fully checked program prints the completion marker.
+  (def finish () -> i64 !io (print "complete") 0))

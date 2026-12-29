@@ -1,0 +1,84 @@
+;;; tests/multi_target/fixtures/win64_bf16_recsys_lower_parity/bf16fuse.aln -- parity checks for ml.bf16_fuse.
+;;;
+;;; 100% pure Alien fixture importing the live lib/ml/bf16_fuse.aln module directly.
+;;; No C files and no copied lib sources. Every row is a LABEL=VALUE line checked by w/check
+;;; against the independent Python oracle in vectors.aln, followed by the completion marker.
+;;; Limits sit at their exact edges and one past them, each on one side at a time.
+(import ml.bf16_fuse :as bf)
+(import ml.tensor :as ten)
+(import w :as w)
+
+;; Stored entry (index . tensor) for bf16-any-half-out-p.
+(def- st ((i i64) (dt sym)) -> any (cons i (ten/tensor-zeros (list 4) dt)))
+
+;; One-lane member descriptor: (op out-dt in-dt codes) rendered canonically.
+(def- expr ((op sym) (out-dt sym) (in-dt sym) (codes any) (lane str)) -> str
+  (w/desc (bf/bf16-member-expr-lane (list op out-dt in-dt codes) lane)))
+
+;; Unary leaf code ((l . 0)).
+(def- leaf0 () -> any (list (cons 'l 0)))
+
+;; Binary leaf codes ((l . 0) (l . 1)).
+(def- leaf01 () -> any (list (cons 'l 0) (cons 'l 1)))
+
+;; Ternary codes ((l . 0) (l . 1) (k . 2)).
+(def- leaf01k () -> any (list (cons 'l 0) (cons 'l 1) (cons 'k 2)))
+
+;; Chained member code ((m . 0)).
+(def- mid0 () -> any (list (cons 'm 0)))
+
+(def- checks () -> i64 !io
+  (progn
+    (w/check "bf-half-bf16" (w/bit (bf/bf16-half-dt-p 'bf16)))
+    (w/check "bf-half-f16" (w/bit (bf/bf16-half-dt-p 'f16)))
+    (w/check "bf-half-f32" (w/bit (bf/bf16-half-dt-p 'f32)))
+    (w/check "bf-half-f64" (w/bit (bf/bf16-half-dt-p 'f64)))
+    (w/check "bf-half-i32" (w/bit (bf/bf16-half-dt-p 'i32)))
+    (w/check "bf-half-u8" (w/bit (bf/bf16-half-dt-p 'u8)))
+    (w/check "bf-half-bool" (w/bit (bf/bf16-half-dt-p 'bool)))
+    (w/check "bf-half-str" (w/bit (bf/bf16-half-dt-p "bf16")))
+    (w/check "bf-wide-bf16" (str (bf/bf16-wide-dt 'bf16)))
+    (w/check "bf-wide-f16" (str (bf/bf16-wide-dt 'f16)))
+    (w/check "bf-wide-f32" (str (bf/bf16-wide-dt 'f32)))
+    (w/check "bf-wide-f64" (str (bf/bf16-wide-dt 'f64)))
+    (w/check "bf-wide-i32" (str (bf/bf16-wide-dt 'i32)))
+    (w/check "bf-any-bf16-empty" (w/bit (bf/bf16-any-half-out-p 'bf16 nil)))
+    (w/check "bf-any-f16-empty" (w/bit (bf/bf16-any-half-out-p 'f16 nil)))
+    (w/check "bf-any-f32-empty" (w/bit (bf/bf16-any-half-out-p 'f32 nil)))
+    (w/check "bf-any-i32-empty" (w/bit (bf/bf16-any-half-out-p 'i32 nil)))
+    (w/check "bf-any-f32-none" (w/bit (bf/bf16-any-half-out-p 'f32 (list (st 1 'f32) (st 2 'f64)))))
+    (w/check "bf-any-f32-bf16" (w/bit (bf/bf16-any-half-out-p 'f32 (list (st 1 'bf16)))))
+    (w/check "bf-any-f32-f16" (w/bit (bf/bf16-any-half-out-p 'f32 (list (st 1 'f32) (st 2 'f16)))))
+    (w/check "bf-any-i32-bf16" (w/bit (bf/bf16-any-half-out-p 'i32 (list (st 5 'bf16)))))
+    (w/check "bf-any-f32-late" (w/bit (bf/bf16-any-half-out-p 'f32 (list (st 1 'i64) (st 2 'f32) (st 3 'bf16)))))
+    (w/check "bf-expr-neg-bf16" (expr 'neg 'bf16 'f32 (leaf0) "_0"))
+    (w/check "bf-expr-abs-f16" (expr 'abs 'f16 'f32 (leaf0) "_1"))
+    (w/check "bf-expr-add-f32" (expr 'add 'f32 'f32 (leaf01) "_0"))
+    (w/check "bf-expr-mul-bf16" (expr 'mul 'bf16 'bf16 (leaf01) "_0"))
+    (w/check "bf-expr-max-f32" (expr 'max 'f32 'f32 (leaf01) "_1"))
+    (w/check "bf-expr-where-f32" (expr 'where 'f32 'f32 (leaf01k) "_0"))
+    (w/check "bf-expr-cast-f32-bf16" (expr 'cast 'f32 'bf16 (leaf0) "_0"))
+    (w/check "bf-expr-cast-bf16-f32" (expr 'cast 'bf16 'f32 (leaf0) "_0"))
+    (w/check "bf-expr-cast-bf16-f16" (expr 'cast 'bf16 'f16 (leaf0) "_0"))
+    (w/check "bf-expr-cast-f32-f32" (expr 'cast 'f32 'f32 (leaf0) "_0"))
+    (w/check "bf-expr-cast-bf16-bf16" (expr 'cast 'bf16 'bf16 (leaf0) "_0"))
+    (w/check "bf-expr-silu-f32" (expr 'silu 'f32 'f32 (leaf0) "_0"))
+    (w/check "bf-kernel-params" (w/desc (car (cdr (cdr (bf/bf16-fused-kernel-ast "k" 'bf16 128 'i64 2 1 (list 'f32) (list (list 'contig)) nil nil (list (list 'neg 'bf16 'f32 (leaf0)))))))))
+    (w/check "bf-kernel-block" (w/desc (car (cdr (cdr (cdr (bf/bf16-fused-kernel-ast "k" 'bf16 128 'i64 2 1 (list 'f32) (list (list 'contig)) nil nil (list (list 'neg 'bf16 'f32 (leaf0))))))))))
+    (w/check "bf-kernel-f16-params" (w/desc (car (cdr (cdr (bf/bf16-fused-kernel-ast "k2" 'f16 64 'i32 1 1 (list 'bf16 'f32) (list (list 'contig) (list 'contig)) nil (list (cons 'f32 1.5)) (list (list 'add 'f16 'f16 (leaf01)))))))))
+    (w/check "bf-expr-chain-neg-m0" (expr 'neg 'f32 'f32 (mid0) "_0"))
+    (w/check "bf-expr-chain-add-m0l1" (expr 'add 'f32 'f32 (list (cons 'm 0) (cons 'l 1)) "_0"))
+    (w/check "bf-expr-chain-mul-m0m1" (expr 'mul 'bf16 'bf16 (list (cons 'm 0) (cons 'm 1)) "_1"))
+    (w/check "bf-expr-chain-cast-m0" (expr 'cast 'f32 'bf16 (mid0) "_0"))
+    (w/check "bf-expr-eq-bool" (expr 'eq 'bool 'f32 (leaf01) "_0"))
+    (w/check "bf-expr-lt-bool" (expr 'lt 'bool 'bf16 (leaf01) "_0"))
+    (w/check "bf-expr-where-bf16" (expr 'where 'bf16 'bf16 (leaf01k) "_0"))
+    (w/check "bf-expr-where-chain-m0" (expr 'where 'bf16 'bf16 (list (cons 'm 0) (cons 'l 1) (cons 'k 2)) "_0"))
+    (w/check "bf-expr-cast-bf16-i32" (expr 'cast 'bf16 'i32 (leaf0) "_0"))
+    (w/check "bf-expr-cast-i32-bf16" (expr 'cast 'i32 'bf16 (leaf0) "_0"))
+    (w/check "bf-expr-cast-f16-i32" (expr 'cast 'f16 'i32 (leaf0) "_0"))
+    (w/check "bf-kernel-f16-block" (w/desc (car (cdr (cdr (cdr (bf/bf16-fused-kernel-ast "k2" 'f16 64 'i32 1 1 (list 'bf16 'f32) (list (list 'contig) (list 'contig)) nil (list (cons 'f32 1.5)) (list (list 'add 'f16 'f16 (leaf01))))))))))
+    0))
+
+(def xa-cli-main () -> i64 !io
+  (progn (checks) (w/finish)))
