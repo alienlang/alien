@@ -2284,7 +2284,13 @@
     (test-real-driver st)
     (fuzz-all st nil (cases) nil)
     (let ((seen (fuzz-all st t (cases) nil)))
-      (chk st "every verb fuzzed" (and (fx= (len seen) 82) (not (c/dup? seen))
+      (chk st "DT codes" (and (= (c/DT-F32) 0) (= (c/DT-F64) 1) (= (c/DT-I32) 2) (= (c/DT-U32) 3) (= (c/DT-I64) 4)
+                           (= (c/DT-U64) 5) (= (c/DT-BOOL) 6) (= (c/DT-F16) 7) (= (c/DT-BF16) 8) (= (c/DT-U8) 9)))
+    (chk st "f32 boundary" (and (c/f32-ok? 3.4028234663852886e38) (c/f32-ok? -3.4028234663852886e38)
+                                (not (c/f32-ok? 3.4028236e38)) (not (c/f32-ok? -3.4028236e38))
+                                (not (c/f32-ok? (/ 0.0 0.0))) (not (c/f32-ok? (/ 1.0 0.0)))
+                                (not (c/f32-ok? (/ -1.0 0.0)))))
+    (chk st "every verb fuzzed" (and (fx= (len seen) 82) (not (c/dup? seen))
                                        (c/all? seen (lambda (v) (not (null (o/cuda-optim-verb-owner v))))))))))
 
 ;; Runs the suite and prints one result line.
