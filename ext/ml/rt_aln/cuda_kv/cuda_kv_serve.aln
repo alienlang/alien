@@ -10,7 +10,7 @@
   (import cuda_kv.cuda_kv_ctx :only (find-byte map-list all-p any-p find-idx min sdt))
   (import emit_serve_ext :as sv-emit)
   (import ml.math_pure :as math)
-  (export kv-serve-verb-names kv-serve-try-dispatch cuda-kv-sv-w4-use-tc-p)
+  (export kv-serve-verb-names kv-serve-try-dispatch)
 
   ;; PTX thunk for serve-ext.
   (def- sv-ptx () (sv-emit/emit-serve-ext-ptx))
@@ -841,10 +841,6 @@
                        (t nil))))
         (if (not m2) (c/kv-err "ERR_INVALID_ARG" "SV_W4_MODE expects gemv|l3|tc|tcall|slice")
             (let ((x (c/subsys-put! st "sv-mode" m2))) (c/kv-ok ""))))))
-
-  ;; Tensor core choice for other modules.
-  (def cuda-kv-sv-w4-use-tc-p (st mv nv splits) (!io !dyn !ffi !actors)
-    (sv-use-tc (sv-mode st "tc-all") (sv-mode st "tc-off") mv nv splits))
 
   ;; Dispatches an exact SV_ verb, or nil when this module doesn't own the name.
   (def kv-serve-try-dispatch (st verb args) (!io !dyn !ffi !actors)

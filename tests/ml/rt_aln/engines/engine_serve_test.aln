@@ -757,7 +757,10 @@
                        (list (e/serve-kv-budget-blocks (gib) (gib) 1000 -1 bpb)
                              (e/serve-kv-budget-blocks (gib) (gib) 1000 0 bpb)
                              (e/serve-kv-budget-blocks (gib) (gib) 1000 7 bpb))
-                       (list -2 256 7)))
+                       (list -2 256 7))
+                 (same "block size one stays valid"
+                       (e/serve-kv-budget-blocks 538968064 0 1000 0 1)
+                       2097152))
            0)))
 
 (def- made ((c e/ServeCreated)) -> e/ServeEngine

@@ -1306,12 +1306,31 @@
          (append (list "0" "2" "2" "256") (c/take-n x 5) (list "0" "0" "0")
                  (list (nth 5 x) "16") (c/take-n (c/drop-n x 6) 3)))))
 
+;; One SV_W4_GEMM dispatch of 256 rows by nv columns at K 128 with one split.
+;; The result counts new driver launches and llama3-gemm-launch slice hooks,
+;; and it names a lone new launch. Plan flag 2 makes that launch the tensor
+;; core kernel, while its absence sends the rows through four 64-row slices.
+(def- sv-w4-crossover (ctx nv packed) (!io !dyn !ffi !actors)
+  (let ((before (len (launched ctx))) (slices (ncalls ctx "hook" "llama3-gemm-launch")))
+    (ok! ctx "SV_W4_GEMM"
+         (append (specs! ctx (list (list 8 32768) (list 3 packed) (list 0 nv)))
+                 (list "0" (tensor! ctx 8 (* 256 nv)) "0" "0" "256" (str nv) "128" "1")))
+    (let ((n (- (len (launched ctx)) before)))
+      (list n (- (ncalls ctx "hook" "llama3-gemm-launch") slices)
+            (if (= n 1) (launch-name ctx (last-launch ctx)) "")))))
+
 ;; W4, host transfers, argmax and LoRA.
 (def- test-sv-rest (ctx) (!io !dyn !ffi !actors)
   (ok! ctx "SV_W4_GEMM"
        (append (specs! ctx (list (list 8 4096) (list 3 2048) (list 0 128)))
                (list "0" (tensor! ctx 8 4096) "0" "0" "1" "128" "128" "1")))
   (check ctx "sv w4 plan" (equal (cdr (ok! ctx "SV_W4_PLAN" (list "128" "128"))) "2 256"))
+  ;; N is a multiple of eight in SV_W4_GEMM, so 32776 is the first valid
+  ;; width past the tensor core limit rather than 32769.
+  (check ctx "SV_W4_GEMM tensor cores at 32768"
+         (equal (sv-w4-crossover ctx 32768 524288) '(1 0 "sv_w4_gemm_tc")))
+  (check ctx "SV_W4_GEMM slices at 32776"
+         (equal (sv-w4-crossover ctx 32776 524544) '(0 4 "")))
   (ok! ctx "SV_W4_MODE" (list "gemv"))
   (ok! ctx "SV_ROPE_TABLE"
        (list (tensor! ctx 0 4096) (tensor! ctx 0 4096) "16" "32" "500000.0" "1.0"
