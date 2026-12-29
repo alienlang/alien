@@ -55,6 +55,7 @@
 (import speech.cases_a :as a)
 (import speech.cases_b :as b)
 (import speech.cases_c :as c)
+(import speech.cases_d :as d)
 
 ;; Suite inputs table audited statically by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -127,6 +128,7 @@
                                     (fx+ (b/check-meta-tail-mirror dir)
                                          (fx+ (b/check-speech-hostile)
                                   (fx+ (a/check-whisper-stream-file dir) (b/check-pack-io-common-guards dir))))))))
+             (f-bound (d/check-speech-boundaries))
              (rc-h (shost/check-speech-header-constants (input-of "rt-speech")))
              (gap (tc/audit-gap))
              (cl-opt (or (tc/find-clang) (sh/sys-which "cc")))
@@ -137,7 +139,7 @@
         (cond
           ((not (fx= rc-h 0)) 1)
           ((equal cl "")
-           (let* ((tot (fx+ (fx+ f-ggml f-real) (shost/skip-all-native-speech)))
+           (let* ((tot (fx+ (fx+ (fx+ f-ggml f-real) f-bound) (shost/skip-all-native-speech)))
                   (fails (tc/fails-of tot))
                   (skips (tc/skips-of tot)))
              (if (fx> fails 0)
@@ -155,7 +157,7 @@
                          (cross (run-legs dir jobs
                                    (list (leg-worker dir "a64" (list "" "" ""))
                                          (leg-worker dir "wasm" (list "-" "-" "-" "-" "-")))))
-                         (tot (fx+ (fx+ f-ggml f-real) (fx+ fn cross))))
+                         (tot (fx+ (fx+ (fx+ f-ggml f-real) f-bound) (fx+ fn cross))))
                     (if (fx> (tc/fails-of tot) 0)
                       (progn (print-err (cat "[FAIL] speech: " (cat (str (tc/fails-of tot)) " check(s) failed"))) tot)
                       (progn (print (cat
@@ -178,7 +180,7 @@
                                            (leg-worker dir "wasm" (list f-en (shost/sig-dec-part s-en) f-mu (shost/sig-dec-part s-mu) vfnv))
                                            (leg-worker dir "ffi" (list s-en v100))))
                                (cross (run-legs dir jobs legs))
-                               (tot (fx+ (fx+ f-ggml f-real) (fx+ (car rc) (fx+ (car rw) cross))))
+                               (tot (fx+ (fx+ (fx+ f-ggml f-real) f-bound) (fx+ (car rc) (fx+ (car rw) cross))))
                                (fails (tc/fails-of tot))
                                (skips (tc/skips-of tot)))
                           (cond

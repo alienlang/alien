@@ -202,6 +202,7 @@ tests/ml_mobile/speech/common.aln runtime,speech,fmt,size
 tests/ml_mobile/speech/cases_a.aln runtime,speech,fmt,size
 tests/ml_mobile/speech/cases_b.aln runtime,speech,fmt,size
 tests/ml_mobile/speech/cases_c.aln runtime,speech,fmt,size
+tests/ml_mobile/speech/cases_d.aln runtime,speech,fmt,size
 tests/ml_mobile/runtime/rt_mini_diff.aln speech,vision,fmt,size
 tests/ml_mobile/runtime/rt_speech_diff.aln speech,fmt,size
 tests/ml_mobile/runtime/rt_speech_e2e.aln speech,fmt,size
