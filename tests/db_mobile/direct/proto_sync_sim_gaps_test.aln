@@ -1,0 +1,185 @@
+;;; Small pure controls for protocol, persistence and simulator boundaries.
+;;; Each numbered group is a valid control beside its refusal or exact state check.
+;;; main returns zero, or the first failing group; no clocks, files or host effects.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.proto :as p)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync :as sy)
+(import db_mobile.sync_codec :as sc)
+(import db_mobile.sync_persist :as sp)
+(import db_mobile.validate :as val)
+(import db_mobile.store :as st)
+(import db_mobile.engine :as en)
+(import db_mobile.sim :as sm)
+
+;; Unwrap a fixture result without substituting a successful default on failure.
+(def- (must a e) ((r (res/Result a e))) -> a
+  (match r ((res/Ok x) x) ((res/Err _) (error "invalid gap control"))))
+
+;; Replace a fixed-width field without changing any surrounding bytes.
+(def- field ((raw str) (off i64) (word str)) -> str
+  (cat (sub raw 0 off) word (sub raw (fx+ off (len word)) (len raw))))
+
+;; A constant, independently sized schema fingerprint.
+(def- fp () -> str "0123456789abcdef0123456789abcdef")
+
+;; Empty ADMC request with the smallest valid correlation fields.
+(def- req () -> sy/SyncReq
+  (sy/make-syncreq (sy/make-syncmsghdr 1 1 (fp) 1 1) nil))
+
+;; Seal the body of a hand-built ADMC frame after modifying one field.
+(def- crc ((body str)) -> str (cat body (bytes-u32 (bytes-crc32c body 0 (len body)))))
+
+;; Construct an ADRG envelope independently of the encoder, including empty rows.
+(def- checkpoint ((kind i64) (gid i64) (clock i64)) -> str
+  (cat "ADRG" (bytes-u32 1) (bytes-u32 kind) (bytes-u32 0) (bytes-u64 gid) (bytes-u64 clock)))
+
+;; Empty single-payload ADSM frame, exactly 24 bytes.
+(def- merge-frame () -> str
+  (cat "ADSM" (bytes-u32 1) (bytes-u64 0) (bytes-u32 0) (bytes-u32 0)))
+
+;; Repeat a bounded chunk into one buffer.
+(def- chunks! ((sb !strbuf) (chunk str) (n i64)) -> !strbuf
+  (if (fx= n 0) sb (chunks! (strbuf-push-str! sb chunk) chunk (fx- n 1))))
+
+;; A version-2 ADSM frame of n complete, empty requests (zero rows).
+(def- chunked ((n i64)) -> str
+  (let* ((raw (must (sc/admc-encode-req (req)))) (c (cat (bytes-u32 (len raw)) raw))
+         (head (field (field (merge-frame) 4 (bytes-u32 2)) 20 (bytes-u32 n))))
+    (strbuf-to-str (chunks! (strbuf-push-str! (strbuf-new (fx+ 24 (fx* n (len c)))) head) c n))))
+
+;; Decode must return the exact empty register payload, not just any success.
+(def- checkpoint-is ((raw str) (kind i64) (gid i64) (clock i64)) -> bool
+  (equal (sp/adrg-decode raw) (res/Ok (sp/make-regckptpayload kind gid clock nil))))
+
+;; Refusals use the same payload error as an independently truncated frame.
+(def- bad-checkpoint ((raw str)) -> bool
+  (let ((r (sp/adrg-decode raw))) (and (res/err-p r) (equal r (sp/adrg-decode "ADRG")))))
+
+;; One tiny synced table, with selectable cell or whole-row granularity.
+(def- table ((gran val/SyncGran)) -> val/MobileTable
+  (val/make-mobiletable
+    (dbt/make-tableschema 1 "items" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "")) nil
+      (match gran ((val/SyncRow) 'row) (_ 'cell)))
+    (vec 1) (vec (val/col-limit-none)) gran nil 0))
+
+;; Unbound replica with enough heap for the handful of rows used here.
+(def- replica ((gran val/SyncGran)) -> sy/SyncReplica
+  (must (sy/sync-replica-new 7 (list (table gran)) nil nil 1000)))
+
+;; Restore with a known group and no rows, pinning both binding and clock.
+(def- restored-is ((r sy/SyncReplica) (kind i64) (gid i64) (stamp i64) (bind sy/GroupBind) (clock rg/Hlc)) -> bool
+  (match (sp/sync-restore-from-adrg r (sp/make-regckptpayload kind gid stamp nil) nil)
+    ((res/Ok back) (and (equal (sy/syncreplica-bind back) bind) (equal (sy/syncreplica-hlc back) clock)))
+    ((res/Err _) nil)))
+
+;; 1: One empty chunk is valid; zero chunks in a chunked envelope is not.
+(def- chunk-zero () -> bool
+  (and (equal (sp/adsm-decode (chunked 1)) (sp/adsm-decode (merge-frame)))
+       (res/ok-p (sp/adsm-decode (merge-frame))) (res/err-p (sp/adsm-decode (chunked 0)))))
+
+;; 2: Exactly 4096 chunks fit; a real 4097-chunk frame is rejected by the chunk cap.
+(def- chunk-cap () -> bool
+  (let ((raw (chunked 4096)))
+    (and (equal (sp/adsm-decode raw) (sp/adsm-decode (merge-frame)))
+         (res/err-p (sp/adsm-decode (chunked 4097))))))
+
+;; 3: A positive bound group survives; a negative raw group word does not.
+(def- binding-word () -> bool
+  (and (checkpoint-is (checkpoint 2 1 0) 2 1 0) (bad-checkpoint (checkpoint 2 -1 0))))
+
+;; 4: A zero checkpoint clock is valid; a negative raw clock word is refused.
+(def- clock-word () -> bool
+  (and (checkpoint-is (checkpoint 0 0 0) 0 0 0) (bad-checkpoint (checkpoint 0 0 -1))))
+
+;; 5: Restore validates HLC even when there are no registers to merge.
+(def- restore-clock () -> bool
+  (let ((r (replica (val/SyncCell))))
+    (and (restored-is r 0 0 0 (sy/BindUnbound) (rg/make-hlc 0 0))
+         (res/err-p (sp/sync-restore-from-adrg r (sp/make-regckptpayload 0 0 -1 nil) nil)))))
+
+;; 6: Rows restore into their real table; a missing table must fail the entire restore.
+(def- restore-table () -> bool
+  (let* ((r (replica (val/SyncRow))) (v (rg/make-regver 1 7))
+         (row (sy/SyncRowGran (rg/make-rowgranrow 1 v (rg/RowRegDeleted))))
+         (good (sp/make-regckptpayload 0 0 1 (list (cons 1 row))))
+         (bad (sp/make-regckptpayload 0 0 1 (list (cons 2 row)))))
+    (and (match (sp/sync-restore-from-adrg r good nil)
+           ((res/Ok back) (and (sp/sync-has-key-p back 1 1) (equal (sy/syncreplica-hlc back) (rg/make-hlc 0 1))))
+           ((res/Err _) nil))
+         (res/err-p (sp/sync-restore-from-adrg r bad nil)))))
+
+;; 7: Restore cannot swallow a refused group binding.
+(def- restore-binding () -> bool
+  (let ((r (replica (val/SyncCell))))
+    (and (restored-is r 2 1 0 (sy/BindConfirmed 1) (rg/make-hlc 0 0))
+         (res/err-p (sp/sync-restore-from-adrg r (sp/make-regckptpayload 2 0 0 nil) nil)))))
+
+;; 8: No replica cannot claim a key; an actual retained cell tombstone does.
+(def- absent-replica () -> bool
+  (let ((r (must (sy/sync-local-delete-cell (replica (val/SyncCell)) 1 1 0))))
+    (and (sp/sync-has-key-p r 1 1) (not (sp/sync-has-key-p nil 1 1)))))
+
+;; Small real database for simulator state checks, with a one-column schema.
+(def- database () -> sm/SimDb
+  (must (sm/sim-db-create (st/sim-fs-new 2 2 nil t "boot") "db" "0000000000000001" (list (table (val/SyncCell)))
+          1 2 2 4194304 0 7 "SALT0001" 8388608)))
+
+;; Read-only fallback from an actual injected flush failure, preserving its degraded flag.
+(def- degraded () -> sm/SimDb
+  (let* ((d (database)) (fs (st/sim-set-fail-flush (sm/simdb-fs d) 1)))
+    (must (sm/sim-db-reopen fs "db" (sm/simdb-free-bytes d) 2 "SALT0002" 0 nil nil))))
+
+;; 9: Fault injection replaces only the filesystem, including on a degraded handle.
+(def- fault-state () -> bool
+  (let* ((d (degraded)) (armed (st/sim-set-fail-write (sm/simdb-fs d) 1)) (back (sm/sim-db-with-fs d armed)))
+    (and (sm/simdb-degraded-ro d) (en/engine-read-only (sm/simdb-engine d))
+         (equal back (sm/make-simdb armed (sm/simdb-name d) (sm/simdb-ed-id d) (sm/simdb-engine d)
+                       (sm/simdb-free-bytes d) t)))))
+
+;; 10: Free-space injection preserves the same degraded read-only handle.
+(def- free-state () -> bool
+  (let* ((d (degraded)) (back (sm/sim-db-with-free d 123)))
+    (and (sm/simdb-degraded-ro d) (en/engine-read-only (sm/simdb-engine d))
+         (equal back (sm/make-simdb (sm/simdb-fs d) (sm/simdb-name d) (sm/simdb-ed-id d)
+                       (sm/simdb-engine d) 123 t)))))
+
+;; 11: CRC refusal keeps its diagnostic beside an exact empty request round trip.
+(def- codec-text () -> bool
+  (let* ((raw (must (sc/admc-encode-req (req)))) (bad (field raw (fx- (len raw) 4) (bytes-u32 0))))
+    (and (equal (sc/admc-decode-req raw) (res/Ok (req)))
+         (match (sc/admc-decode-req bad)
+           ((res/Err e) (and (fx= (sc/admc-err-code e) 2) (equal (sc/admc-err-msg e) "admc: CRC32C checksum mismatch")))
+           ((res/Ok _) nil)))))
+
+;; 12: Negative heap caps use the value charge sentinel, including minus one.
+(def- heap-sentinel () -> bool
+  (and (fx= (p/mv-heap-charge (p/MvNull) 64) 64)
+       (match (p/admq-decode (must (p/admq-encode 16 (p/MvNull))) 64)
+         ((res/Ok m) (and (fx= (p/msg-code m) 16) (equal (p/msg-body m) (p/MvNull))))
+         ((res/Err _) nil))
+       (fx= (p/mv-heap-charge (p/MvNull) -1) 64)))
+
+;; Build at most 4096 independent root items without a non-tail list walk.
+(def- root-items ((n i64) (acc (list sy/SyncReqItem))) -> (list sy/SyncReqItem)
+  (if (fx= n 0) acc (root-items (fx- n 1) (cons (sy/ReqRoots) acc))))
+
+;; 13: Decode the exact item cap, and reject one more with a fresh checksum.
+(def- codec-cap () -> bool
+  (let* ((rq (sy/make-syncreq (sy/syncreq-hdr (req)) (root-items 4096 nil)))
+         (raw (must (sc/admc-encode-req rq)))
+         (body (sub raw 0 (fx- (len raw) 4)))
+         (bad (crc (field body 64 (sub (bytes-u32 4097) 0 2)))))
+    (and (equal (sc/admc-decode-req raw) (res/Ok rq))
+         (equal (sc/admc-decode-req bad) (res/Err (sc/AdmcLimitExceeded))))))
+
+;; Stop on the first false group, retaining its stable number as the failure diagnostic.
+(def- run ((groups (list (fn () bool))) (i i64)) -> i64
+  (cond ((null groups) 0) (((car groups)) (run (cdr groups) (fx+ i 1))) (t i)))
+
+;; Execute every independent pair with no capabilities and bounded allocation.
+(def main () -> i64
+  (run (list chunk-zero chunk-cap binding-word clock-word restore-clock restore-table restore-binding
+          absent-replica fault-state free-state codec-text heap-sentinel codec-cap) 1))
