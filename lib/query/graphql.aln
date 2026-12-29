@@ -767,10 +767,6 @@
                                 (if (and content (fx< first 0)) li first) (if content li last) esc multi))
                ((and (fx= b 92) (string-eq-at s (fx+ k0 1) "\"\"\""))
                 (g-block-scan s n (fx+ k0 4) li ind0 t cmin first last t multi))
-               ;; The break that starts line 64 comes once per body, so this search for closing quotes runs at most once:
-               ;; without any, the rest needs no further per-line work.
-               ((and (or (fx= b 10) (fx= b 13)) (fx= li 63) (not esc) (fx< (string-find s "\"\"\"" k0) 0))
-                (make-blockinfo (g-oe string-end n) 0 -1 -1 nil nil))
                ((or (fx= b 10) (fx= b 13))
                 (g-block-scan s n (g-next-line s k0 n)
                   (fx+ li 1) 0 nil (if (and content (fx> li 0) (fx< ind0 cmin)) ind0 cmin)
