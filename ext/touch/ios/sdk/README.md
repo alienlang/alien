@@ -12,10 +12,10 @@ This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alie
    ```
 
 2. Create an Objective-C iOS app target, remove the storyboard and generated app delegate, then add:
-   - `Info.plist`, and the app entry and symbol companion. Use a compiler with Alien-S `extern-c` support:
+   - `Info.plist`, and the app entry and symbol companion. Build them:
 
      ```sh
-     build/alien-run --lib-dir lib ext/touch/ios/sdk/build_app.aln "${S31A_ALIEN:-build/alien}" \
+     build/alien-run --lib-dir lib ext/touch/ios/sdk/build_app.aln build/alien \
        aarch64-apple-ios /tmp/sdk_app.o ext/touch/ios/sdk ext/touch/ios/sdk/app_main.als
      build/alien --alien-s --hidden --allow-extern-c --target aarch64-apple-ios --minos 17.0 -O2 \
        --file ext/touch/ios/sdk/sdk_symbols.als --out-obj /tmp/sdk_symbols.o

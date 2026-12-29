@@ -72,7 +72,7 @@
       (progn (print-err (cat "[FAIL] unsafe output path: " out)) 1)
       (let ((r (sh/exec-in-dir root nil
                  (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                       (sh/path-join root "ext/touch/ios/sdk/build_app.aln") (sh/getenv-or "S31A_ALIEN" alien-bin)
+                       (sh/path-join root "ext/touch/ios/sdk/build_app.aln") alien-bin
                        target out "examples/alienpic/ios/AlienPicApp" entry-src) "")))
         (if (not (= (at r 0) 0)) (print-err (cat "[FAIL] emit " out-name " (" target "): " (at r 1) (at r 2))) nil)
         (at r 0)))))

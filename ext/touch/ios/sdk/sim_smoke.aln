@@ -126,7 +126,7 @@
          (runner (if (sh/file-p "build/alien-run") "build/alien-run" (need "alien-run")))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "180"
                        (append (list runner "--lib-dir" "lib" (cat sdk-dir "/build_app.aln")
-                                     (sh/getenv-or "S31A_ALIEN" alien) "aarch64-apple-ios-sim" app-o sdk-dir
+                                     alien "aarch64-apple-ios-sim" app-o sdk-dir
                                      (cat sdk-dir (if release "/app_main.als" "/sim_entry.als")))
                                (if release nil (list (cat sdk-dir "/sim_access.als")))))))
          (_ (if release nil

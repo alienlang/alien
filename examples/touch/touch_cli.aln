@@ -1773,7 +1773,7 @@
 (def- pack-ios-kit ((alien str) (out str)) -> bool (!io !exec !fs-ro)
   (and (not (or (sh/symlink-p out) (sh/dir-p out)))
        (run (list (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run") "--lib-dir" "lib" "ext/touch_kit/ios/join_touch_kit.aln"
-                  "object" (sh/getenv-or "S31A_ALIEN" alien) "aarch64-apple-ios" "17.0" out))))
+                  "object" alien "aarch64-apple-ios" "17.0" out))))
 
 ;; Emit a drop-in iOS SwiftPM package (AlienTouchCore + AlienTouchSwiftUI + zero-VM ARM64 Mach-O object).
 (def- pack-ios ((source-path str) (src str) (app-name str) (dir str) (out-root str) (size-flags bool)) -> i64 (!io !fs !fs-ro !exec !try)
