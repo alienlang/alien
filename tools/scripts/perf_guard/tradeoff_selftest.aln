@@ -22,7 +22,7 @@
          "profiles" (vec (map "host" h "metrics" hm))))
   ;; Number of metric IDs of the catalog for each rule and bucket. A ratchet adds budgets for known metrics at any time, so budgets.json is not counted.
   (def- want-counts () -> (map str i64)
-    (map "rule1:invariant" 11 "rule2a:frozen_redline" 11 "rule2b:target_size_redline" 94 "rule3:fast_dev_compile_redline" 23 "rule4:excluded" 821 "rule5:o2_compile_time" 62
+    (map "rule1:invariant" 11 "rule2a:frozen_redline" 11 "rule2b:target_size_redline" 94 "rule3:fast_dev_compile_redline" 23 "rule4:excluded" 823 "rule5:o2_compile_time" 62
          "rule5:compiler_size" 21 "rule5:o2_emitted_size" 37 "rule5:peak_rss" 21 "rule5:gc_alloc" 12 "rule5:runtime_tail" 27))
   ;; Counts `ids`, each of them once, and lists those that come again: #(counts doubled).
   (def- rule-counts ((pol any) (ids (list str)) (seen (map str bool)) (acc (map str i64)) (twice (list str))) -> (vec any)

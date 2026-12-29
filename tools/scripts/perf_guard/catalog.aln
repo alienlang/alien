@@ -776,8 +776,8 @@
                                "invariant.lib_files_over_cap" "invariant.tools_files_over_cap"
                                "invariant.browser_web_over_1mib" "invariant.codec_shake_leaks"
                                "invariant.stage2_fixed_point"
-                               "ci.workflow.lean_max_shard_cost" "ci.workflow.linux_jobs"
-                               "ci.workflow.max_shard_cost" "ci.workflow.total_jobs"
+                               "ci.workflow.lean_max_shard_cost" "ci.workflow.linux_jobs" "ci.workflow.max_shard_cost"
+                               "ci.workflow.nightly.linux_jobs" "ci.workflow.nightly.total_jobs" "ci.workflow.total_jobs"
                                "ci.hosted.critical_path_secs" "ci.hosted.lean_critical_path_secs"
                                "ci.hosted.macos_arm64_secs" "ci.hosted.total_runner_mins")))
            (a1 (size-matrix-ids (sized-outputs) (list ".bytes") base))
@@ -908,8 +908,8 @@
                                        "invariant.elf_dynamic" "invariant.elf_unreadable"
                                        "invariant.src_files_over_cap" "invariant.lib_files_over_cap"
                                        "invariant.tools_files_over_cap"
-                                       "ci.workflow.lean_max_shard_cost" "ci.workflow.linux_jobs"
-                                       "ci.workflow.max_shard_cost" "ci.workflow.total_jobs"))))
+                                       "ci.workflow.lean_max_shard_cost" "ci.workflow.linux_jobs" "ci.workflow.max_shard_cost"
+                                       "ci.workflow.nightly.linux_jobs" "ci.workflow.nightly.total_jobs" "ci.workflow.total_jobs"))))
            (s1 (size-matrix-ids (keep-strs (sized-outputs) cids nil) (list ".bytes") base))
            (s2 (size-matrix-ids (keep-strs (segment-outputs) cids nil)
                                 (list ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages") s1))

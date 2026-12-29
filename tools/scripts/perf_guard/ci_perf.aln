@@ -1,10 +1,10 @@
 ;;; tools/scripts/perf_guard/ci_perf.aln -- Static CI budgets for Perf-Guard, read from the workflow files.
 ;;;
-;;; Counts the jobs of every workflow that runs by itself: for pushes to main, for pull requests into main or on a schedule.
-;;; It also finds the longest time limit of lean-verify.yml and of the other such workflows, multi-target.yml among them.
-;;; Only plain block YAML is read. Anything else that could change a number is an error, not a guess.
+;;; Counts the jobs of every workflow that runs by itself: for pushes to main, for pull requests into main or on a schedule. Those of a
+;;; workflow without any push or pull request trigger count in ci.workflow.nightly.*. Finds the longest time limit of lean-verify.yml and
+;;; of the other such workflows. Only plain block YAML is read. Anything else that could change a number is an error, not a guess.
 (module perf_guard.ci_perf
-  (export flatten runs-itself-p count-jobs job-rows static-metrics static-rows static-ids read-metrics)
+  (export flatten runs-itself-p nightly-p count-jobs job-rows static-metrics static-rows static-ids read-metrics)
   (import sh :as sh)
   (import str :as s)
 
@@ -165,6 +165,8 @@
   ;; True when the workflow with entries es runs by itself for a push to main, for a pull request into main or on a schedule.
   (def runs-itself-p ((es (list (pair str str)))) -> bool
     (let* ((_r (only-keys (root-keys es nil) (workflow-keys) "key" "workflow-keys")) (_e (need-empty es "on")) (evs (keys es "on" nil))) (if (null evs) (refuse "trigger" "on") (any-event-p es evs nil))))
+  ;; True when that workflow has no push or pull request trigger, with whatever filter. So a schedule beside one takes nothing out of the main numbers.
+  (def nightly-p ((es (list (pair str str)))) -> bool (let ((evs (keys es "on" nil))) (and (runs-itself-p es) (null (member "push" evs)) (null (member "pull_request" evs)))))
 
   ;; ===========================================================================
   ;; Jobs
@@ -222,23 +224,21 @@
   ;; ===========================================================================
   ;; Metrics and verdicts
   ;; ===========================================================================
-  ;; Loop of static-metrics.
-  (def- wf-loop ((fs (list (pair str str))) (all i64) (linux i64) (longest i64) (lean i64) (main bool)) -> (map str i64) !try
-    (cond ((null fs)
-           (cond ((not main) (error "multi-target.yml is missing or does not run by itself"))
-                 ((fx< lean 0) (error "lean-verify.yml is missing or does not run by itself"))
-                 (t (map "ci.workflow.total_jobs" all "ci.workflow.linux_jobs" linux "ci.workflow.max_shard_cost" longest
-                         "ci.workflow.lean_max_shard_cost" lean))))
-          (t (let* ((n (car (car fs))) (r (xa-try (lambda () -> any (let ((es (flatten (cdr (car fs))))) (if (runs-itself-p es) (count-jobs es) nil))))))
-               (cond ((not (eq (at r 0) 'ok)) (error (cat n ": " (str (at r 1))))) ((null (at r 1)) (wf-loop (cdr fs) all linux longest lean main))
-                 (t (let ((c (at r 1)))
-                   (wf-loop (cdr fs) (fx+ all (at c 0)) (fx+ linux (at c 1)) (if (or (equal n "lean-verify.yml") (fx< (at c 2) longest)) longest (at c 2))
-                            (if (equal n "lean-verify.yml") (at c 2) lean) (or main (equal n "multi-target.yml"))))))))))
-  ;; Every id that static-metrics returns, sorted.
-  (def static-ids () -> (list str)
-    (list "ci.workflow.lean_max_shard_cost" "ci.workflow.linux_jobs" "ci.workflow.max_shard_cost" "ci.workflow.total_jobs"))
-  ;; The ci.workflow.* metrics of the workflow files fs, given as (name . text).
-  (def static-metrics ((fs (list (pair str str)))) -> (map str i64) !try (wf-loop fs 0 0 -1 -1 nil))
+  ;; Loop of static-metrics. m has the metrics so far, and main tells whether multi-target.yml was among the files.
+  (def- wf-loop ((fs (list (pair str str))) (m (map str i64)) (main bool)) -> (map str i64) !try
+    (cond ((pairp fs)
+           (let* ((n (car (car fs))) (lim (if (equal n "lean-verify.yml") "ci.workflow.lean_max_shard_cost" "ci.workflow.max_shard_cost"))
+                  (r (xa-try (lambda () -> any (let ((es (flatten (cdr (car fs))))) (if (runs-itself-p es) (cons (if (nightly-p es) "ci.workflow.nightly." "ci.workflow.") (count-jobs es)) nil))))))
+             (cond ((not (eq (at r 0) 'ok)) (error (cat n ": " (str (at r 1))))) ((null (at r 1)) (wf-loop (cdr fs) m main))
+               (t (let* ((c (cdr (at r 1))) (old (get m lim)) (all (cat (car (at r 1)) "total_jobs")) (linux (cat (car (at r 1)) "linux_jobs")))
+                    (wf-loop (cdr fs) (put (put (put m all (fx+ (get m all) (at c 0))) linux (fx+ (get m linux) (at c 1))) lim (if (fx> (at c 2) old) (at c 2) old)) (or main (equal n "multi-target.yml"))))))))
+          ((not main) (error "multi-target.yml is missing or does not run by itself")) ((fx< (get m "ci.workflow.lean_max_shard_cost") 0) (error "lean-verify.yml is missing or does not run by itself")) (t m)))
+  ;; Every metric before any file is read.
+  (def- no-metrics () -> (map str i64)
+    (map "ci.workflow.lean_max_shard_cost" -1 "ci.workflow.linux_jobs" 0 "ci.workflow.max_shard_cost" -1 "ci.workflow.nightly.linux_jobs" 0 "ci.workflow.nightly.total_jobs" 0 "ci.workflow.total_jobs" 0))
+  ;; Every id that static-metrics returns, sorted, and the metrics of the workflow files fs, given as (name . text).
+  (def static-ids () -> (list str) (s/sort-strings (map-keys (no-metrics))))
+  (def static-metrics ((fs (list (pair str str)))) -> (map str i64) !try (wf-loop fs (no-metrics) nil))
   ;; Rows #(id value budget verdict) for metrics m against the sizes map of budgets.json. These numbers are exact, so
   ;; there is no tolerance. A metric without a budget is NEW, never PASS.
   (def static-rows ((m (map str i64)) (sizes any) (ids (list str)) (acc (list (vec any)))) -> (list (vec any))

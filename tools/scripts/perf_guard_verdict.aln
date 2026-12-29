@@ -394,8 +394,8 @@
   ;; ===========================================================================
   ;; Two-gate verdict engine (Gate 1 baseline delta + Gate 2 cumulative budget)
   ;; ===========================================================================
-  ;; Computes Gate 1 per-commit upper limit from baseline value bv, or -1 if unapplicable. Allows bv == 0 for size/size_loc/size_non_aln and invariant metrics so zero-to-positive regressions fail Gate 1.
-  (def gate1-limit ((b any) (id str) (c str) (bv i64) (quiet-ok bool)) -> i64 (cond ((fx< bv 0) -1) ((and (fx= bv 0) (equal c "invariant")) 0)
+  ;; Computes Gate 1 per-commit upper limit from baseline value bv, or -1 if unapplicable. Allows bv == 0 for size/size_loc/size_non_aln, invariant and ci_static metrics so zero-to-positive regressions fail Gate 1.
+  (def gate1-limit ((b any) (id str) (c str) (bv i64) (quiet-ok bool)) -> i64 (cond ((fx< bv 0) -1) ((and (fx= bv 0) (or (equal c "invariant") (equal c "ci_static"))) 0)
       ((and (fx= bv 0) (size-cat-p c)) (let ((cap (abs-cap b id))) (if (fx>= cap 0) cap 0))) ((fx= bv 0) -1) ((equal c "compile_insns") (limit-of bv 50))
       ((equal c "runtime_insns") (limit-of bv 30))
       ((equal c "size_non_aln") (let ((l (limit-of bv 20)) (cap (abs-cap b id))) (if (fx>= cap 0) (min-i64 l (fx+ bv cap)) l)))

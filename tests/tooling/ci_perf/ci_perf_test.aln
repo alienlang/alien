@@ -27,14 +27,14 @@
   (cons "lean-verify.yml" (wf "on:\n  schedule:\n    - cron: '1 * * * *'"
     "  y:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 45\n  z:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 240\n")))
 
-;; Metrics of files fs plus the Lean workflow, less its two jobs, as "total linux longest", or "ERR <message>".
+;; Metrics of files fs plus the Lean workflow as "total linux longest", or "ERR <message>". Lean has only a schedule. The numbers of
+;; the workflows that have only a schedule follow as " night total linux" when fs has jobs of that kind.
 (def- got ((fs (list (pair str str)))) -> str !try
   (let ((r (xa-try (lambda () -> str
                      (let* ((m0 (cip/static-metrics (cons (lean) fs)))
-                            (m (map "ci.workflow.total_jobs" (fx- (get m0 "ci.workflow.total_jobs") 2)
-                                    "ci.workflow.linux_jobs" (fx- (get m0 "ci.workflow.linux_jobs") 2)
-                                    "ci.workflow.max_shard_cost" (get m0 "ci.workflow.max_shard_cost"))))
-                       (cat (str (get m "ci.workflow.total_jobs")) " " (str (get m "ci.workflow.linux_jobs")) " " (str (get m "ci.workflow.max_shard_cost"))))))))
+                            (n (fx- (get m0 "ci.workflow.nightly.total_jobs") 2)) (l (fx- (get m0 "ci.workflow.nightly.linux_jobs") 2)))
+                       (cat (str (get m0 "ci.workflow.total_jobs")) " " (str (get m0 "ci.workflow.linux_jobs")) " " (str (get m0 "ci.workflow.max_shard_cost"))
+                            (if (and (fx= n 0) (fx= l 0)) "" (cat " night " (str n) " " (str l)))))))))
     (if (eq (at r 0) 'ok) (at r 1) (cat "ERR " (str (at r 1))))))
 
 ;; Metrics of one multi-target.yml.
@@ -129,13 +129,25 @@
 (def- also ((on str)) -> str !try
   (got (list (cons "multi-target.yml" (wf (on-main) (jobs-a))) (cons "new.yml" (wf on "  z:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 9\n")))))
 
-;; Which triggers make a workflow count.
+;; Trigger lines of a workflow that has only a schedule.
+(def- cron () -> str "on:\n  schedule:\n    - cron: '17 */4 * * *'")
+
+;; Which triggers make a workflow count, and in which numbers.
 (def- test-triggers ((f (list str))) -> (list str) !try
   (->> f
     (chk "new workflow on push" (equal (also "on:\n  push:") "6 5 45"))
     (chk "limit of another workflow" (and (equal (got (list (cons "multi-target.yml" (wf (on-main) (jobs-a))) (cons "new.yml" (wf "on:\n  push:" "  z:\n    runs-on: windows-2025\n")))) "6 4 360")
                                           (equal (got (list (cons "new.yml" (wf "on:\n  push:" "  z:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 90\n")) (cons "multi-target.yml" (wf (on-main) (jobs-a))))) "6 5 90")))
-    (chk "schedule" (equal (also "on:\n  schedule:\n    - cron: '17 */4 * * *'\n  push:\n    tags: ['v*']") "6 5 45"))
+    (chk "only a schedule" (and (equal (also (cron)) "5 4 45 night 1 1") (equal (also (cat (cron) "\n  workflow_dispatch:")) "5 4 45 night 1 1") (equal (also (cat "on:\n  workflow_dispatch:\n" (sub (cron) 4 (len (cron))))) "5 4 45 night 1 1")))
+    (chk "a workflow with only a manual start is not nightly"
+         (let ((night (lambda ((on str)) -> bool (cip/nightly-p (cip/flatten (wf on (jobs-a))))))) (and (night (cron)) (not (night "on:\n  workflow_dispatch:")) (not (night (on-main))))))
+    (chk "a job at night that is not on Linux" (equal (got (list (cons "multi-target.yml" (wf (on-main) (jobs-a))) (cons "new.yml" (wf (cron) (jobs-a))))) "5 4 45 night 5 4"))
+    (chk "a schedule takes nothing out of the main numbers"
+         (and (equal (also (cat (cron) "\n  push:\n    branches: [main]")) "6 5 45") (equal (also (cat "on:\n  push:\n    branches: [main]\n" (sub (cron) 4 (len (cron))))) "6 5 45")
+              (equal (also (cat (cron) "\n  pull_request:\n    paths: ['x/**']")) "6 5 45") (equal (also (cat (cron) "\n  push:\n    tags: ['v*']")) "6 5 45")
+              (equal (also (cat (cron) "\n  push:\n    branches: [dev]")) "6 5 45") (equal (also (cat (cron) "\n  pull_request:\n    branches: [dev]")) "6 5 45")
+              (equal (one (wf (cat (on-main) "\n" (sub (cron) 4 (len (cron)))) (jobs-a))) "5 4 45")))
+    (chk "time limit at night" (equal (got (list (cons "multi-target.yml" (wf (on-main) (jobs-a))) (cons "new.yml" (wf (cron) "  z:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 90\n")))) "5 4 90 night 1 1"))
     (chk "path filter still counts" (equal (also "on:\n  pull_request:\n    paths:\n      - '**/*.lean'") "6 5 45"))
     (chk "branch glob hits main" (and (equal (also "on:\n  push:\n    branches: ['ma*']") "6 5 45") (equal (also "on:\n  push:\n    branches: ['mai']") "5 4 45")))
     (chk "branches as items" (equal (also "on:\n  push:\n    branches:\n    - dev\n    - main") "6 5 45"))
@@ -199,6 +211,9 @@
       (chk "one more fails, whatever tolerance the file states" (equal (at (guard-row 78 z -1) 5) "FAIL"))
       (chk "on budget" (equal (at (guard-row 77 z 77) 5) "PASS"))
       (chk "one less improves" (equal (at (guard-row 76 z 77) 5) "IMPROVED"))
+      (chk "a new job fails against a baseline without any"
+        (let ((row (lambda ((v i64) (bv i64)) -> str (let ((id "ci.workflow.nightly.total_jobs")) (at (pgv/make-row (map "sizes" (map id 1)) nil id (list v) (map "perf-ok" t "quiet-ok" t "baseline" (map id bv))) 5)))))
+          (and (equal (row 1 0) "FAIL") (equal (row 0 0) "IMPROVED") (equal (row 1 1) "PASS"))))
       (chk "no slack per commit" (fx= (pgv/gate1-limit (map) "ci.workflow.linux_jobs" "ci_static" 1000 t) 1000))
       (chk "reports compare exactly"
         (let* ((w (lambda ((n str) (v i64)) -> str (let ((p (cat tmp "/" n))) (progn (sh/write-atomic p (rep v) nil) p))))
@@ -239,21 +254,27 @@
 ;; Exit status and message of the command on good and planted trees.
 (def- test-cli ((tmp str) (f (list str))) -> (list str) (!fs-ro !fs !exec !try)
   (let* ((w (wf (on-main) (jobs-a))) (more (s/replace-all w "[0, 1, 2]" "[0, 1, 2, 3]"))
-         (z "\"ci.workflow.lean_max_shard_cost\": 240, \"ci.workflow.linux_jobs\": 6, \"ci.workflow.max_shard_cost\": 45, \"ci.workflow.total_jobs\": 7")
+         (z "\"ci.workflow.lean_max_shard_cost\": 240, \"ci.workflow.linux_jobs\": 4, \"ci.workflow.max_shard_cost\": 45, \"ci.workflow.nightly.linux_jobs\": 2, \"ci.workflow.nightly.total_jobs\": 2, \"ci.workflow.total_jobs\": 5")
          (a (cat tmp "/a")) (b (cat tmp "/b")) (c (cat tmp "/c")) (d (cat tmp "/d"))
          (ok (and (tree a w w z) (tree b more more z) (tree c w more z) (tree d w w "")))
          (ra (cli a nil)) (rb (cli b nil)) (rc (cli c nil)) (rd (cli d nil)) (re (cli d (list "--allow-unbudgeted")))
          (_rm (sh/rm-rf (cat a "/tools/ci/lean-verify.yml"))) (rf (cli a nil)) (rg (cli a (list "--bogus")))
-         (_n (and (sh/write-atomic (cat b "/.github/workflows/other.yml") (cdr (lean)) nil) (sh/write-atomic (cat b "/tools/ci/other.yml") "x\n" nil))) (rh (cli b nil)))
+         (_n (and (sh/write-atomic (cat b "/.github/workflows/other.yml") (cdr (lean)) nil) (sh/write-atomic (cat b "/tools/ci/other.yml") "x\n" nil))) (rh (cli b nil))
+         (night (lambda ((on str)) -> (pair i64 str) (progn (tree d w w z) (sh/write-atomic (cat d "/.github/workflows/night.yml") (wf on "  z:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 9\n") nil) (cli d nil))))
+         (ri (night (cron))) (rj (night (cat (cron) "\n  push:\n    branches: [main]"))) (up (lambda ((o str) (id str) (n str)) -> bool (s/contains o (cat "Perf-Budget-Raise: ci.workflow." id " " n)))))
     (->> f
       (chk "trees written" ok)
       (chk (cat "clean tree: " (cdr ra)) (fx= (car ra) 0))
-      (chk (cat "larger matrix: " (cdr rb)) (and (fx= (car rb) 1) (s/contains (cdr rb) "Perf-Budget-Raise: ci.workflow.total_jobs 7->8")))
+      (chk (cat "larger matrix: " (cdr rb)) (and (fx= (car rb) 1) (s/contains (cdr rb) "Perf-Budget-Raise: ci.workflow.total_jobs 5->6")))
       (chk (cat "copies differ: " (cdr rc)) (and (fx= (car rc) 2) (s/contains (cdr rc) "differs from")))
       (chk (cat "no budget: " (cdr rd)) (and (fx= (car rd) 1) (s/contains (cdr rd) "no baseline yet")))
       (chk (cat "no budget allowed: " (cdr re)) (and (fx= (car re) 0) (s/contains (cdr re) "[NEW]")))
       (chk (cat "missing copy: " (cdr rf)) (and (fx= (car rf) 2) (s/contains (cdr rf) "missing copy")))
       (chk (cat "copy of another workflow differs: " (cdr rh)) (and (fx= (car rh) 2) (s/contains (cdr rh) "tools/ci/other.yml differs from")))
+      (chk (cat "one more job on a schedule: " (cdr ri))
+           (and (fx= (car ri) 1) (up (cdr ri) "nightly.total_jobs" "2->3") (up (cdr ri) "nightly.linux_jobs" "2->3") (s/contains (cdr ri) "[PASS] ci.workflow.total_jobs = 5") (s/contains (cdr ri) "[PASS] ci.workflow.linux_jobs = 4")))
+      (chk (cat "the same job with a push beside the schedule: " (cdr rj))
+           (and (fx= (car rj) 1) (up (cdr rj) "total_jobs" "5->6") (up (cdr rj) "linux_jobs" "4->5") (s/contains (cdr rj) "[PASS] ci.workflow.nightly.total_jobs = 2") (s/contains (cdr rj) "[PASS] ci.workflow.nightly.linux_jobs = 2")))
       (chk "bad option" (fx= (car rg) 2)))))
 
 ;; Joins failure labels.

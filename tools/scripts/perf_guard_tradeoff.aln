@@ -435,7 +435,7 @@
            (r2a-m (js/jget-map cl "rule2a_abs_limits" (make-map))) (r2b-s (get pol "_r2b_set")) (r3-s (get pol "_r3_set"))) (cond
         ((s/starts-with m "info.") (vec "rule4" "info_only" "nonneg_int_ceiling" nil))
         ((s/starts-with m "invariant.") (vec "rule1" "invariant" "exact_zero" nil))
-        ((s/starts-with m "ci.") (vec "rule4" "excluded" "pos_num" nil))
+        ((s/starts-with m "ci.") (vec "rule4" "excluded" (if (s/ends-with m "_jobs") "nonneg_int_ceiling" "pos_num") nil))
         ((has r2a-m m) (vec "rule2a" "frozen_redline" (if (s/ends-with m ".loc") "nonneg_int_ceiling" "pos_num") nil)) ((and (mapp r2b-s) (has r2b-s m))
          (vec "rule2b" "target_size_redline" (if (s/ends-with m ".loc") "nonneg_int_ceiling" "pos_num") nil))
         ((and (s/starts-with m "size.") (ends-any-p m (whole-suffixes)) (rule2b-whole-mid-p (metric-mid m "size.")))
