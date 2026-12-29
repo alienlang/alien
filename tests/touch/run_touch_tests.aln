@@ -91,6 +91,49 @@
        (run "Phase 0 reload handshake compile"
          (layout-build/args "." (append base (list "ext/touch/core/am_reload_auth_s.als" "--out-obj" auth)))))))
 
+;; Build the real C helpers from the shipped headers alone, with no C file
+;; in the tree: the compiler emits the inline helpers as exported functions
+;; from an empty input, and objcopy prefixes every symbol so one link carries
+;; both the C helpers (c_*) and the Typed Alien-S adapters. The freestanding
+;; object keeps the am_mem.h byte loop; the hosted one takes the builtin path.
+(def- build-c-helpers ((clang str) (dir str) (free bool)) -> (? str) (!io !exec !fs !fs-ro)
+  (let* ((tag (if free "freestanding" "hosted"))
+         (raw (cat dir (if free "/c-helpers-free-raw.o" "/c-helpers-raw.o")))
+         (pref (cat dir (if free "/c-helpers-free-pref.o" "/c-helpers-pref.o")))
+         (out (cat dir (if free "/c-helpers-free.o" "/c-helpers.o")))
+         (compile-flags (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2")
+                                (if free (list "-ffreestanding" "-fno-builtin") nil)))
+         (c1 (run (cat "Phase 0 C helpers compile (" tag ")")
+                 (append compile-flags
+                   (list "-Dstatic=" "-Dinline=" "-Iext/touch/core"
+                         "-include" "am_aot_rt.h" "-include" "am_arena.h" "-include" "am_mem.h"
+                         "-x" "c" "-c" "/dev/null" "-o" raw))))
+         (tool (if (= c1 0) (find-clang-tool clang "llvm-objcopy") nil))
+         (tool (if (null tool) (sh/sys-which "llvm-objcopy") tool))
+         (tool (if (null tool) (sh/sys-which "objcopy") tool)))
+    (cond ((not (= c1 0)) nil)
+          ((null tool) (progn (print-err "[FAIL] Phase 0 C helpers: llvm-objcopy not found") nil))
+          (t (let ((c2 (run (cat "Phase 0 C helpers prefix (" tag ")")
+                          (list tool "--prefix-symbols=c_" raw pref))))
+               (cond ((not (= c2 0)) nil)
+                     (t (do-helpers-fix tool tag pref out))))))))
+
+(def- do-helpers-fix ((tool str) (tag str) (pref str) (out str)) -> (? str) (!io !exec)
+  ;; Imports stay under their shipped names: the codec and reload leaves come
+  ;; from the linked test objects and libc provides the memory words. Names
+  ;; that a header era no longer references are ignored by objcopy, so one
+  ;; list serves every era of the shipped headers.
+  (let* ((fixargs (list tool "--redefine-sym" "c_am_codec_s_sha256=am_codec_s_sha256"
+                          "--redefine-sym" "c_am_codec_s_utf8=am_codec_s_utf8"
+                          "--redefine-sym" "c_am_reload_s_hmac_pad=am_reload_s_hmac_pad"
+                          "--redefine-sym" "c_am_reload_s_hmac_wipe=am_reload_s_hmac_wipe"
+                          "--redefine-sym" "c_memcpy=memcpy"
+                          "--redefine-sym" "c_memmove=memmove"
+                          "--redefine-sym" "c_memset=memset"
+                          pref out))
+         (c3 (run (cat "Phase 0 C helpers unprefix imports (" tag ")") fixargs)))
+    (if (= c3 0) out nil)))
+
 ;; Execute the frozen Phase 0 Alien and C contract suites. The C11 contract
 ;; compile preflights `clang` via `find-clang` and transparently [SKIP]s
 ;; when it is missing, so the gate does not report a compilation FAIL on a
@@ -119,9 +162,11 @@
          (f3 (cond
                ((null clang-opt) (progn (print "[SKIP] Phase 0 C11 contracts: clang not found") 0))
                ((not (= (+ f3a fc facts) 0)) 1)
-               (t (run "Phase 0 C11 contract compile"
-                    (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" p0-o auth stub)
-                            (test-abi dir '("phase0")) (list "-o" c-bin))))))
+               (t (let ((h (build-c-helpers clang-opt dir nil)))
+                    (cond ((null h) 1)
+                          (t (run "Phase 0 C11 contract compile"
+                               (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" p0-o auth stub h)
+                                       (test-abi dir '("phase0")) (list "-o" c-bin)))))))))
          (f4 (cond
                ((null clang-opt) 0)
                ((= f3 0) (run "Phase 0 C11 contracts" (list c-bin)))
@@ -134,11 +179,13 @@
          (f8 (cond
                ((null clang-opt) 0)
                ((not (= (+ f3a fc) 0)) 1)
-               (t (run "Phase 0 C11 freestanding contract compile"
-                    (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                          "-ffreestanding" "-fno-builtin"
-                          "-DAM_TEST_ONLY_PHASE0" "-Iext/touch/core"
-                          p0-o codec auth stub "tests/touch/touch_test_abi.c" "-o" free-bin)))))
+               (t (let ((hf (build-c-helpers clang-opt dir t)))
+                    (cond ((null hf) 1)
+                          (t (run "Phase 0 C11 freestanding contract compile"
+                               (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                             "-ffreestanding" "-fno-builtin"
+                                             p0-o auth stub hf)
+                                       (test-abi dir '("phase0")) (list "-o" free-bin)))))))))
          (f9 (cond
                ((null clang-opt) 0)
                ((= f8 0) (run "Phase 0 C11 contracts (freestanding byte loop)" (list free-bin)))
