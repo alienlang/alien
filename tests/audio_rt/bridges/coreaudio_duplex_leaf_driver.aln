@@ -53,6 +53,14 @@
   (and (= (compare p ref 232) 0) (= (compare (+ p 280) (+ ref 280) 24) 0)
        (= (compare (+ p 320) (+ ref 320) 160) 0) (= (compare (+ p 576) (+ ref 576) 1472) 0)))
 
+;; A nonzero prior count just below a 32-bit carry makes an overwrite or
+;; a narrow addition observable in the byte comparison.
+(def- counter-seed ((p int) (ref int) (offset i64) (delta int)) -> i64 !ffi
+  (let ((prior 12980294863990816767)) ; 0xb4234567ffffffff
+    (ffi-write-u64 p offset prior)
+    (ffi-write-u64 ref offset (+ prior delta))
+    0))
+
 ;; Silence a frame range of the reference channels that are listed, present and selected.
 (def- reference-zero ((ref int) (listed i64) (missing i64) (mask i64) (start i64) (frames i64) (c i64)) -> i64 !ffi
   (if (= c listed)
@@ -166,6 +174,7 @@
     (let ((want (cond ((= gate 0) (reference-admit ref err frames took time st ds))
                       ((= gate 3) -10863) ((and (= gate 1) (= err 0)) -10863) (t err)))
           (stats (if st (+ p 320) 0)))
+      (if ds (counter-seed p ref 440 (ffi-read-u64 ref 440)))
       (and (= (admit 0 0 0 flags 0 0 frames gate took) -10863)
            (= (admit p stats (if st 96 0) flags (if (= time 0) 0 (+ p 560)) (if (= kind 10) 0 (+ p 544)) frames gate took) want)
            (same? p ref)))))
@@ -186,8 +195,12 @@
 ;; address it replaced.
 (def- set-scratch ((p int) (offsets (list i64)) (i i64)) -> bool !ffi
   (or (null offsets)
-      (and (= (scratch-swap p i 7) 0) (= (scratch-swap p i (+ p (car offsets))) 7)
-           (= (ffi-read-u64 p (+ 232 (* i 8))) (+ p (car offsets))) (set-scratch p (cdr offsets) (+ i 1)))))
+      (let ((sentinel (+ 12975491022403058910 i)) (slot (+ 232 (* i 8))))
+        (and (= (scratch-swap p i (u64->i64 sentinel)) 0)
+             (= (ffi-read-u64 p slot) sentinel)
+             (= (u64 (scratch-swap p i (+ p (car offsets)))) sentinel)
+             (= (ffi-read-u64 p slot) (+ p (car offsets)))
+             (set-scratch p (cdr offsets) (+ i 1))))))
 
 ;; Check capture failure and both gap sources against the old validity rules, and the size of each
 ;; scratch buffer.
@@ -203,10 +216,8 @@
     (write-fields! ffi-write-i32 ref (0 (if (= failed 0) 1 5)) (296 (if (and (= failed 0) (= gap 0)) 1 0)))
     (fill-words (+ ref 1984) (if (= failed 0) 1065353216 0) 0 frames)
     (if (= gap 1) (ffi-write-i32 ref 1984 0))
-    (if (not (= failed 0))
-        (progn
-          (if ds (ffi-write-u64 ref 416 1))
-          (reference-cap (+ ref 576) chans h_max frames 0)))
+    (if ds (counter-seed p ref 416 (if (= failed 0) 0 1)))
+    (if (not (= failed 0)) (reference-cap (+ ref 576) chans h_max frames 0))
     (and (set-scratch p (list 576 1000 1000 1984 1000 1000) 0)
          (progn (capture p frames failed (+ gap 1)) t)
          (= (scratch-n p 0) (* chans h_max)) (= (scratch-n p 1) (* 5 h_max)) (= (scratch-n p 2) (* 5 h_max))
@@ -287,10 +298,10 @@
       (ffi-write-i32 p 464 old)
       (if st
           (progn
-            (ffi-write-u64 ref 320 1)
-            (ffi-write-u64 ref 392 done)
-            (if (< done frames) (ffi-write-u64 ref 368 1))))
-      (if ds (ffi-write-u64 ref 432 (- done pushed)))
+            (counter-seed p ref 320 1)
+            (counter-seed p ref 392 done)
+            (counter-seed p ref 368 (if (< done frames) 1 0))))
+      (if ds (counter-seed p ref 432 (- done pushed)))
       (reference-zero ref spk missing 15 done frames 0)
       (finish p (+ p 544) flags frames done pushed)
       (and chunked (same? p ref)))))
@@ -310,7 +321,17 @@
             (run-cases p ref (+ i 1) random)
             (progn (print (cat "mismatch " mismatch " " (str i))) 1)))))
 
+;; A short statistics span is absent even if the unready counter's bytes
+;; would fit. Compare the whole allocated block for writes on rejection.
+(def- unready-short-stats? ((p int) (ref int)) -> bool !ffi
+  (ffi-memset p 165 416) (ffi-memset ref 165 416)
+  (and (= (admit p (+ p 320) 95 0 0 0 0 3 0) -10863)
+       (= (compare p ref 416) 0)))
+
 ;; Allocate aligned blocks for the leaves, the reference and setup's inputs.
 (def main () -> i64 (!ffi !io)
   (with-scratch (p (alloc 1 8192)) release 2
-    (run-cases p (+ p 2048) 0 4321)))
+    (let ((ref (+ p 2048)))
+      (if (unready-short-stats? p ref)
+        (run-cases p ref 0 4321)
+        (progn (print "mismatch unready-short-stats 0") 1)))))
