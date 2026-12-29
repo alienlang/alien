@@ -4,23 +4,26 @@
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 (module touch.aot_swift_wire
   (export emit-swift-wire emit-swift-wire-for emit-swift-wire-min render-templates)
-  ;; Swift templates mark every app name position with a backtick, which the emitted Swift never uses.
-  ;; Append template s to sb from byte i on, writing nm in place of each backtick.
+  ;; Append template s from byte i on, replacing each backtick with nm.
   (def- push-template ((sb !strbuf) (s str) (i i64) (nm str)) -> !strbuf
     (let ((j (bytes-find-byte s i 96)))
       (if (fx< j 0) (strbuf-push-slice! sb s i (len s))
         (push-template (strbuf-push-str! (strbuf-push-slice! sb s i j) nm) s (fx+ j 1) nm))))
-  ;; Append every template in order.
-  (def- push-templates ((sb !strbuf) (ts (list str)) (nm str)) -> !strbuf
-    (if (null ts) sb (push-templates (push-template sb (car ts) 0 nm) (cdr ts) nm)))
+  ;; Append raw sections, then expand the marked templates into the same buffer.
+  (def- push-templates ((sb !strbuf) (ts (list str)) (nm str) (raw (list (list str))) (cur (list str))) -> !strbuf
+    (if (null cur)
+      (if (null raw)
+        (if (null ts) sb (push-templates (push-template sb (car ts) 0 nm) (cdr ts) nm nil nil))
+        (push-templates sb ts nm (cdr raw) (car raw)))
+      (push-templates (strbuf-push-str! sb (car cur)) ts nm raw (cdr cur))))
   ;; Sum template bytes.
   (def- templates-len ((ts (list str)) (acc i64)) -> i64
     (if (null ts) acc (templates-len (cdr ts) (fx+ acc (len (car ts))))))
   ;; Render templates ts for app name nm in one buffer, copying each byte once.
-  ;; It reserves one name per 64 bytes, more than any template needs, and strbuf-to-str gives back the rest.
+  ;; Reserve one name per 64 bytes up front; the builder can grow if needed.
   (def render-templates ((nm str) (ts (list str))) -> str
     (let ((n (templates-len ts 0)))
-      (strbuf-to-str (push-templates (strbuf-new (fx+ n (fx* (len nm) (fx+ (fxshr n 6) 1)))) ts nm))))
+      (strbuf-to-str (push-templates (strbuf-new (fx+ n (fx* (len nm) (fx+ (fxshr n 6) 1)))) ts nm nil nil))))
   ;; Emit pure Swift SHA-256, LE binary helpers, and ByteBuf writer.
   ;; This and every wire section below starts right after its `extension <App>Runtime` header.
   (def- swift-wire-sha-buf () -> str
@@ -201,9 +204,10 @@
     "        let l = Swift.Int(rdU32(buf, pos)); pos += 4
         if buf.count - pos < l { throw AlienTrap(AmStatus.errInvalid) }\n        let sb = Swift.Array(buf[pos..<(pos + l)]); pos += l
         if !utf8Valid(sb) { throw AlienTrap(AmStatus.errUtf8) }\n")
-  ;; Emit iterative AMST v1 direct typed decoder (Schedule 2: value allocations).
-  (def- swift-wire-amst-dec-direct () -> (list str)
-    (list " {
+  ;; Codec sections, ending with the direct typed decoder (Schedule 2: value allocations).
+  (def- wire-codec ((h str)) -> (list str)
+    (list h (swift-wire-sha-buf) h (swift-wire-amst) h (swift-wire-conforms) h (swift-wire-amst-codec)
+          h (swift-wire-amst-dec) h " {
   public static func amstDecodeDirect(_ ctx: ExecCtx, _ buf: [Swift.UInt8], _ desc: [Swift.UInt8]) throws -> AlienVal {\n    let hdr = try amstHeader(buf)
     if hdr.desc != desc { throw AlienTrap(AmStatus.errSchemaMismatch) }\n    let sd = try sdParse(desc)\n    var pos = hdr.valuesOff; var nodes = 0\n    enum Frame {
       case list(Swift.Int, Swift.Int, [AlienVal], Swift.Int)\n      case vec(Swift.Int, Swift.Int, [AlienVal], Swift.Int)
@@ -483,9 +487,9 @@
     if o.vnode.kind != vn.kind || o.effKey != effKey { return false }\n    if vn.kind == 6 && o.vnode.fieldId != vn.fieldId { return false }
     if vn.kind == 9 && o.vnode.listId != vn.listId { return false }\n    if vn.kind == 12 && nativeKindOf(o.vnode) != nativeKindOf(vn) { return false }
     return true\n  }\n}\n")
-  ;; Emit exact C11 1D flex solver and cross-axis line helpers (am_layout.c parity).
-  (def- swift-wire-flex () -> str
-    " {
+  ;; Exact C11 layout solver sections shared by both wire slices.
+  (def- wire-layout ((h str)) -> (list str)
+    (list h " {
   fileprivate final class LayNode {\n    let vn: AlienVNode; var kids: [LayNode]\n    var bw: Swift.Int32 = 0; var iw: Swift.Int32 = 0; var w: Swift.Int32 = 0
     var bh: Swift.Int32 = 0; var ih: Swift.Int32 = 0; var h: Swift.Int32 = 0\n    var wrapLine: Swift.Int = 0; var contentH: Swift.Int64 = 0
     init(_ vn: AlienVNode, _ kids: [LayNode]) { self.vn = vn; self.kids = kids }\n  }
@@ -510,7 +514,7 @@
     if al == 3 { return Swift.min(Swift.max(inner, mn), mx) }\n    return Swift.min(Swift.max(Swift.min(intr, inner), mn), mx)\n  }\n
   fileprivate static func layCrossPos(_ ps: AmLayoutStyle, _ cs: AmLayoutStyle, _ inner: Swift.Int64, _ size: Swift.Int64) -> Swift.Int64 {
     let al = cs.alignSelf != 255 ? cs.alignSelf : ps.alignItems; let fd = inner - size\n    return al == 1 ? (fd >= 0 ? fd / 2 : (fd - 1) / 2) : (al == 2 ? fd : 0)
-  }\n}\n")
+  }\n}\n" h (swift-wire-pos) h (swift-wire-layout) h (swift-wire-layout-b) h (swift-wire-renumber)))
   ;; Emit exact C11 flex justify position and wrapped line placement helpers.
   (def- swift-wire-pos () -> str
     " {
@@ -924,28 +928,22 @@
             else { try payload.i32(rrc); try payload.u8(0) }\n          }\n        }\n      } else { try payload.u8(0); try payload.u32(0); try payload.u32(0) }
     }\n    let out = ByteBuf(cap: 19 + payload.bytes.count)\n    try out.put([65, 84, 79, 66]); try out.u16(2); try out.u8(4)
     try out.u32(Swift.UInt32(cmdCount)); try out.u64(Swift.UInt64(payload.bytes.count))\n    try out.put(payload.bytes)\n    return out.bytes\n  }\n}\n")
-  ;; Codec sections shared by both wire slices; h opens one `extension <App>Runtime`.
-  (def- wire-codec ((h str)) -> (list str)
-    (append (list h (swift-wire-sha-buf) h (swift-wire-amst) h (swift-wire-conforms) h (swift-wire-amst-codec)
-                  h (swift-wire-amst-dec) h) (swift-wire-amst-dec-direct)))
-  ;; Exact C11 layout solver sections shared by both wire slices.
-  (def- wire-layout ((h str)) -> (list str)
-    (list h (swift-wire-flex) h (swift-wire-pos) h (swift-wire-layout) h (swift-wire-layout-b) h (swift-wire-renumber)))
   ;; Emit minimal Swift 6 wire slice (AMST v1 codec, SdParsed, amStateConforms, KernelHooks, exact layoutRoot) for noop-update apps.
   (def emit-swift-wire-min ((app-name str)) -> str
     (let* ((r (cat app-name "Runtime")) (h (cat "\nextension " r)))
       (bytes-concat
        (append (wire-codec h) (list h) (swift-wire-hooks r) (list h " {\n" (swift-wire-vp-struct) "}\n") (wire-layout h)))))
-  ;; Emit Swift 6 wire, codec, turn runner, and optional ATOB/ATSC serializer.
+  ;; Stream raw sections and the interpolated tail directly into one buffer.
+  ;; Reserve for the fixed text and 129 runtime names; the builder can grow if needed.
   (def emit-swift-wire-for ((app-name str) (include-atob bool)) -> str
-    (let* ((r (cat app-name "Runtime")) (h (cat "\nextension " r)))
-      (bytes-concat
-       (append (wire-codec h) (list h) (swift-wire-amst-dec-generic)
-               (list h (swift-wire-amev-runner) h (swift-wire-amev-dec) h (swift-wire-turn-runner) h)
-               (swift-wire-hooks r) (list h (swift-wire-headless-atob)) (wire-layout h)
-               (list h (swift-wire-reconcile) h) (swift-wire-session-step r)
-               (list h (render-templates r (list (swift-wire-session-step-b)))
-                     h (render-templates r (list (swift-wire-session-commit))))
-               (if include-atob (list h (swift-wire-atob)) nil)))))
+    (let* ((r (cat app-name "Runtime")) (h (cat "\nextension " r)) (mark "\nextension `")
+           (raw (list (wire-codec h) (list h) (swift-wire-amst-dec-generic)
+                        (list h (swift-wire-amev-runner) h (swift-wire-amev-dec) h (swift-wire-turn-runner) h)
+                        (swift-wire-hooks r) (list h (swift-wire-headless-atob)) (wire-layout h)
+                        (list h (swift-wire-reconcile) h) (swift-wire-session-step r)))
+           (ts (if include-atob (list mark (swift-wire-session-step-b) mark (swift-wire-session-commit) mark (swift-wire-atob))
+                 (list mark (swift-wire-session-step-b) mark (swift-wire-session-commit))))
+           (cap (fx+ (if include-atob 104000 98500) (fx* (len r) 129))))
+      (strbuf-to-str (push-templates (strbuf-new cap) ts r raw nil))))
   ;; Emit the complete Swift 6 wire, codec, turn runner, and ATOB engine.
   (def emit-swift-wire ((app-name str)) -> str (emit-swift-wire-for app-name t)))
