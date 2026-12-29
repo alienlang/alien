@@ -1,7 +1,9 @@
 ;;; Live header inspection without generating a C translation unit or assertion.
 (module abi.header_check
   (import sh :as sh)
+  (import abi.toolchain :as tc)
   (export check-app check-engine check-anim check-edit
+          inspect-app inspect-engine inspect-anim inspect-edit
           compiler resolve-clang-with record-ok macros-ok enum-ok fns-ok
           clock-monotonic-ok timespec-ok clockid-ok host-prototypes
           anim-slots edit-slots anim-leaves edit-leaves)
@@ -131,54 +133,25 @@
             (neg (fx- 0 v))
             (t v))))))
 
-  ;; True iff byte `c` is uppercase ASCII A-Z; returns lowercase code.
-  (def- ascii-lower-byte ((c i64)) -> i64
-    (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
-
-  ;; Check whether `hay` contains lowercase `needle` case-insensitively.
-  (def- has-sub-ci-at? ((hay str) (needle str) (i i64) (j i64) (nn i64)) -> bool
-    (cond
-      ((fx>= j nn) t)
-      ((fx= (ascii-lower-byte (byte hay (fx+ i j))) (byte needle j))
-       (has-sub-ci-at? hay needle i (fx+ j 1) nn))
-      (t nil)))
-
-  ;; Scan `hay` for case-insensitive occurrence of lowercase `needle`.
-  (def- has-sub-ci-loop ((hay str) (needle str) (i i64) (limit i64) (nn i64)) -> bool
-    (cond
-      ((fx> i limit) nil)
-      ((has-sub-ci-at? hay needle i 0 nn) t)
-      (t (has-sub-ci-loop hay needle (fx+ i 1) limit nn))))
-
-  ;; True iff lowercase `needle` appears in `hay` ignoring ASCII case.
-  (def- has-sub-ci? ((hay str) (needle str)) -> bool
-    (let ((nh (len hay)) (nn (len needle)))
-      (if (fx< nh nn) nil (has-sub-ci-loop hay needle 0 (fx- nh nn) nn))))
-
-  ;; True iff running `cc --version` succeeds and identifies the compiler as Clang.
-  (def- is-clang? ((cc str)) -> bool (!exec)
-    (if (equal cc "")
-      nil
-      (let ((r (sh/exec-cmd (list cc "--version") "")))
-        (and (fx= (at r 0) 0)
-             (or (has-sub-ci? (at r 1) "clang") (has-sub-ci? (at r 2) "clang"))))))
-
-  ;; Resolve a Clang compiler from `cc`, `clang-env`, or `path-clang`, failing clearly otherwise.
+  ;; Preserve caller precedence and the supplied-candidate API, including canonical fail-closed CLANG.
   (def resolve-clang-with ((cc str) (clang-env (? str)) (path-clang (? str)) (diag bool)) -> str (!io !exec)
-    (cond
-      ((is-clang? cc) cc)
-      ((and (not (null clang-env)) (not (equal clang-env "")) (is-clang? clang-env)) clang-env)
-      ((and (not (null path-clang)) (not (equal path-clang "")) (is-clang? path-clang)) path-clang)
-      (t (if diag
-           (print-err (cat "[FAIL] header_check requires clang; found " (if (equal cc "") "<none>" cc)))
-           nil)
-         "")))
+    (let ((caller (tc/resolve-clang cc)))
+      (cond
+        ((not (null caller)) caller)
+        ((and (not (null clang-env)) (not (tc/blank? clang-env 0)))
+         (let ((c (tc/select-clang clang-env (if (null path-clang) "" path-clang))))
+           (if (null c) "" c)))
+        (t (let ((c (if (null path-clang) nil (tc/resolve-clang path-clang))))
+             (if (not (null c)) c
+               (progn (if diag (print-err "[FAIL] header_check requires a Clang C driver") nil) "")))))))
 
-  ;; Use Clang inspection when the caller is cc/gcc, with an explicit fail-closed diagnostic.
+  ;; A valid caller-supplied driver wins even over CLANG; only non-Clang callers need environment discovery.
   (def compiler ((cc str)) -> str (!fs-ro !exec !io)
-    (if (is-clang? cc)
-      cc
-      (resolve-clang-with cc (sh/getenv "CLANG") (sh/which "clang") t)))
+    (let ((caller (tc/resolve-clang cc)))
+      (if (not (null caller)) caller
+        (let ((fallback (tc/find-clang)))
+          (if (null fallback)
+            (progn (print-err "[FAIL] header_check requires a Clang C driver") "") fallback)))))
 
   ;; Find the last typedef beginning before the named record's closing declaration.
   (def- last-typedef ((src str) (pos i64) (end i64) (last i64)) -> i64
@@ -668,8 +641,8 @@
       (collect-host-protos (source-forms path) slots leaves count nil nil diag)))
 
   ;; Inspect the same existing adapter in dev or release mode without emitting C source.
-  (def check-app ((cc str) (release bool)) -> bool (!io !exec !fs-ro)
-    (let ((c (compiler cc)))
+  (def inspect-app ((c str) (release bool)) -> bool (!io !exec !fs-ro)
+    (progn
       (if (equal c "")
         nil
         (let* ((flags (if release (list "-DALIEN_TOUCH_RELEASE") nil))
@@ -680,8 +653,8 @@
                (envelopes d) (wire m) (app-enums e))))))
 
   ;; Check all engine workspace fields, clock layout/value, and reload/engine constants.
-  (def check-engine ((cc str) (want-clock i64) (release bool)) -> bool (!io !exec !fs-ro)
-    (let ((c (compiler cc)))
+  (def inspect-engine ((c str) (want-clock i64) (release bool)) -> bool (!io !exec !fs-ro)
+    (progn
       (if (equal c "")
         nil
         (let* ((flags (append (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_POSIX")
@@ -713,8 +686,8 @@
                                               "#define AM_RELOAD_REQ_HDR (16U + 8U + 4U + 32U)") t)))))))
 
   ;; Check live animation record fields, timespec, CLOCK_MONOTONIC, and live host extern declarations.
-  (def check-anim ((cc str) (want-clock i64)) -> bool (!io !exec !fs-ro)
-    (let ((c (compiler cc)))
+  (def inspect-anim ((c str) (want-clock i64)) -> bool (!io !exec !fs-ro)
+    (progn
       (if (equal c "")
         nil
         (let ((protos (host-prototypes "bench/touch/anim_bench.aln" (anim-slots) (anim-leaves) 12 t)))
@@ -754,9 +727,25 @@
                      "#define AM_ANIM_HERO_VEL_EPS 0.001") t)
                    (fns-ok ast protos m t))))))))
 
-  ;; Check live-edit report layout, clock/wire constants, and live host extern declarations.
+  ;; Public entry points validate the exact caller driver; suites use inspect-* after resolving once.
+  (def check-app ((cc str) (release bool)) -> bool (!io !exec !fs-ro)
+    (inspect-app (compiler cc) release))
+
+  ;; Ordinary callers still validate their exact build compiler before engine inspection.
+  (def check-engine ((cc str) (want-clock i64) (release bool)) -> bool (!io !exec !fs-ro)
+    (inspect-engine (compiler cc) want-clock release))
+
+  ;; Ordinary callers still validate their exact build compiler before animation inspection.
+  (def check-anim ((cc str) (want-clock i64)) -> bool (!io !exec !fs-ro)
+    (inspect-anim (compiler cc) want-clock))
+
+  ;; Ordinary callers still validate their exact build compiler before live-edit inspection.
   (def check-edit ((cc str) (want-clock i64)) -> bool (!io !exec !fs-ro)
-    (let ((c (compiler cc)))
+    (inspect-edit (compiler cc) want-clock))
+
+  ;; Inspect with the suite's already resolved driver; do not silently select another compiler.
+  (def inspect-edit ((c str) (want-clock i64)) -> bool (!io !exec !fs-ro)
+    (progn
       (if (equal c "")
         nil
         (let ((protos (host-prototypes "bench/touch/edit_reload_host.aln" (edit-slots) (edit-leaves) 17 t)))

@@ -8,39 +8,21 @@
 (import touch.layout_build :as layout-build)
 (import sh :as sh)
 
-;; Resolve a checked executable path or tool name, accepting only a successful Clang version probe.
-(def- clang-command ((name str)) -> (? str) (!exec !fs-ro)
-  (let ((hit (if (>= (string-find name "/" 0) 0)
-               (if (sh/safe-exe-p name) name nil)
-               (sh/which name))))
-    (if (null hit)
-      nil
-      (let ((r (sh/exec-cmd (list hit "--version") "")))
-        (if (and (= (at r 0) 0)
-                 (or (>= (string-find (at r 1) "clang" 0) 0) (>= (string-find (at r 2) "clang" 0) 0)))
-          hit nil)))))
-
-;; sh/which prefers system directories. If it finds a non-Clang executable,
-;; check absolute PATH entries too, each with the same safe executable check.
-(def- clang-on-path ((name str) (path str) (start i64)) -> (? str) (!exec !fs-ro)
-  (if (>= start (len path))
-    nil
-    (let* ((colon (string-find path ":" start))
-           (end (if (< colon 0) (len path) colon))
-           (hit (if (and (< start end) (= (byte path start) 47))
-                  (clang-command (cat (sub path start end) "/" name))
-                  nil)))
-      (if (null hit) (clang-on-path name path (+ end 1)) hit))))
-
-;; Prefer CLANG, then a Clang CC, then clang or a Clang cc; never use GCC for the ABI AST check.
-(def- find-clang () -> (? str) (!exec !fs-ro)
-  (let ((path (sh/getenv-or "PATH" "")))
-    (or (clang-command (sh/getenv-or "CLANG" ""))
-        (clang-command (sh/getenv-or "CC" ""))
-        (clang-command "clang")
-        (clang-on-path "clang" path 0)
-        (clang-command "cc")
-        (clang-on-path "cc" path 0))))
+;; The strict suite builds with lib alone. Resolve through the same benchmark module in a thin child,
+;; preserving optional no-Clang skips while propagating an unusable explicit CLANG as a hard failure.
+(def- find-clang () -> (? str) (!exec !fs !fs-ro !io !try)
+  (sh/with-temp-dir "app-host-clang"
+    (lambda ((dir str)) -> (? str)
+      (let* ((prog (cat dir "/find_clang.aln"))
+             (_ (write-file prog
+                  (cat "(import abi.toolchain :as tc)\n"
+                       "(def xa-cli-main () -> i64 (!exec !io)\n"
+                       "  (let ((cc (tc/find-clang))) (if (null cc) nil (write-stdout cc)) 0))\n")))
+             (r (sh/exec-cmd (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                                   "--lib-dir" "bench/touch" prog) "")))
+        (if (= (at r 0) 0)
+          (if (equal (at r 1) "") nil (at r 1))
+          (progn (print-err (at r 2)) (error "App-only benchmark host Clang resolution failed")))))))
 
 ;; Runtime leaves the engine links, in the parity suite's order.
 (def- leaves () -> (list (vec str))
@@ -253,7 +235,8 @@
              (r (if (= c 0) (sh/exec-cmd (list bin "--check") "") (vec 1 "" "")))
              (want (host-packet (at r 1)))
              (got (swift-packet (generated-swift-host dir) 0 nil)))
-        (if (and (= c 0) (= (at r 0) 0) (> (len want) 0) (equal got want))
+        (if (and (= c 0) (= (at r 0) 0) (>= (string-find (at r 1) ", identical\n" 0) 0)
+                 (> (len want) 0) (equal got want))
           (progn (print (cat "[PASS] test_app_host_frame: " (str (len want))
                              " mount bytes identical in the Alien host and generated Swift, " (at r 1))) 0)
           (progn (print-err (cat "[FAIL] test_app_host_frame host=" (str want) " swift=" (str got)
