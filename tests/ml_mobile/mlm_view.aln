@@ -347,7 +347,8 @@
     (list (cons "(return nl)" "(return (- nl 1))") (cons "(set! p prev)" "(set! p 0)")
           (cons "(or (= f3 0) (!= cat 2))" "(= f3 0)")
           (cons "(if (= family 1) 3 1)" "1") (cons "(= pair 0xbfc5)" "(= pair 0xbfc6)")
-          (cons "(bit-or pair 0x2020)" "pair") (cons "(* cp 64)" "(* cp 32)")))
+          (cons "(bit-or pair 0x2020)" "pair") (cons "(* cp 64)" "(* cp 32)")
+          (cons "(> next end)" "(>= next end)")))
 
   ;; Drop each tokenizer preflight check or change its boundary in isolation.
   (def- tokenize-arg-mutations () -> (list (pair str str))

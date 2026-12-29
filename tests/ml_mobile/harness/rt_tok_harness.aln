@@ -14,6 +14,55 @@
 (extern-c x-ip-arm "ampk_interpose_arm" ((on i32)) -> void)
 (extern-c x-ip-total "ampk_interpose_total" ((oa c-ptr) (om c-ptr) (ot c-ptr)) -> u64)
 
+;; The four exported tokenizer leaves with their C slice ABI: each (slice u8 [mut]) leaf parameter is a
+;; (ptr, int64 len) pair, as ampk_tok.c declares them. The leaves are hidden in the shipped object but
+;; link into this harness like the C boundary does.
+(extern-c x-leaf-validate "ampk_tok_e9_validate"
+  ((meta c-ptr) (meta-n i64) (sec c-ptr) (sec-n i64) (rank c-ptr) (rank-n i64) (trie c-ptr) (trie-n i64)
+   (ctx c-ptr) (ctx-n i64)) -> i64)
+(extern-c x-leaf-span "ampk_tok_e9_token_span" ((ctx c-ptr) (ctx-n i64) (sec c-ptr) (sec-n i64) (token i64)) -> i64)
+(extern-c x-leaf-vidx "ampk_tok_e9_build_vocab_idx"
+  ((sec c-ptr) (sec-n i64) (ctx c-ptr) (ctx-n i64) (buf c-ptr) (buf-n i64) (stk c-ptr) (stk-n i64)) -> i64)
+(extern-c x-leaf-encode "ampk_tok_s_encode"
+  ((ctx c-ptr) (ctx-n i64) (sec c-ptr) (sec-n i64) (trie c-ptr) (trie-n i64) (vidx c-ptr) (vidx-n i64)
+   (scratch c-ptr) (scratch-n i64) (text c-ptr) (text-n i64) (out c-ptr) (out-n i64) (flags i64)) -> i64)
+
+;; sizeof(ampk_tok_info) and the TokCtx u64 offsets for range_off (64) and the u32 ranges field (28) for this
+;; LP64 harness are pinned in mlm_abi_pins.aln.
+(def- k-ctx-n () -> i64 1136)
+
+;; All four exported leaves with a NULL context base and an adequate length must fail closed, never crash.
+;; A NULL base is the hostile (NULL, sizeof) shape no length check alone can see.
+(def- null-ctx-guards ((meta int) (sec int) (rank int) (trie int) (buf int) (stk int)
+                      (scratch int) (text int) (out int) (vidx int)) -> bool !ffi
+  (let ((n (k-ctx-n)))
+    (and (fx= (x-leaf-validate meta 512 sec 32 rank 64 trie 64 0 n) 2)
+         (fx= (x-leaf-span 0 n sec 32 0) -1)
+         (fx= (x-leaf-vidx sec 64 0 n buf 256 stk 512) -1)
+         (fx= (x-leaf-encode 0 n sec 64 trie 64 vidx 64 scratch 64 text 1 out 256 0) -1))))
+
+;; tok_literal's range-table checks must reject crafted offsets and counts before a subslice is taken,
+;; with the same failing outcome as the defensive checks guarantee: a high-bit offset only the unsigned
+;; compare sees, a nonzero-base overshoot, and an oversized count. The signed text-length check must
+;; reject a negative length, which only the unsigned compare sees. Both exact boundaries accept:
+;; an offset equal to the section length and a 65,536-byte text. The BPE scratch is the full
+;; AMPK_TOKENIZER_SCRATCH_BYTES, so a leaf that wrongly proceeds fails as a wrong count, not a shortcut.
+(def- literal-guards ((ctx int) (sec int) (trie int) (vidx int) (scratch int) (text int) (out int)) -> bool !ffi
+  (let ((n (k-ctx-n)) (sec-n 4096) (sc 1572864))
+    (and
+      (progn (ffi-memset ctx 0 n) (ffi-write-u64 ctx 64 18446744073709551615)
+             (fx= (x-leaf-encode ctx n sec sec-n trie 64 vidx 64 scratch sc text 1 out 262144 0) -1))
+      (progn (ffi-memset ctx 0 n) (ffi-write-u64 ctx 64 2048) (ffi-write-i32 ctx 28 175)
+             (fx= (x-leaf-encode ctx n sec sec-n trie 64 vidx 64 scratch sc text 1 out 262144 0) -1))
+      (progn (ffi-memset ctx 0 n) (ffi-write-i32 ctx 28 342)
+             (fx= (x-leaf-encode ctx n sec sec-n trie 64 vidx 64 scratch sc text 1 out 262144 0) -1))
+      (progn (ffi-memset ctx 0 n)
+             (fx= (x-leaf-encode ctx n sec sec-n trie 64 vidx 64 scratch sc text -1 out 262144 0) -1))
+      (progn (ffi-memset ctx 0 n) (ffi-write-u64 ctx 64 4096)
+             (fx= (x-leaf-encode ctx n sec sec-n trie 64 vidx 64 scratch sc text 1 out 262144 0) 1))
+      (progn (ffi-memset ctx 0 n) (ffi-memset text 97 65536)
+             (fx= (x-leaf-encode ctx n sec sec-n trie 64 vidx 64 scratch sc text 65536 out 262144 0) 65536)))))
+
 ;; LP64 ampk_tokenize: size_t is u64.
 (def- tokenize ((m int) (text int) (n i64) (flags i64) (out int) (cap i64) (out-n int) (err int)) -> i64 !ffi
   (x-tokenize m text n flags out cap out-n err))
@@ -46,6 +95,37 @@
         ((fx= op 3) (x-ip-total 0 0 0))
         (t (x-ip-arm (if (fx= op 1) 1 0)) 0)))
 
+;; Run the direct leaf guards in fresh zeroed buffers and print one verdict.
+(def- leaf-guards () -> i64 (!io !ffi)
+  (let* ((meta (x-buf-alloc 512)) (sec (x-buf-alloc 4096)) (rank (x-buf-alloc 64))
+         (trie (x-buf-alloc 64)) (buf (x-buf-alloc 256)) (stk (x-buf-alloc 512))
+         (vidx (x-buf-alloc 64)) (scratch (x-buf-alloc 1572864)) (ctx (x-buf-alloc 1200))
+         (text (x-buf-alloc 65536)) (out (x-buf-alloc 262144)))
+    (if (or (= meta 0) (= sec 0) (= rank 0) (= trie 0) (= buf 0) (= stk 0) (= vidx 0)
+            (= scratch 0) (= ctx 0) (= text 0) (= out 0))
+      (progn (if (not (= out 0)) (x-buf-free out 262144) 0)
+             (if (not (= text 0)) (x-buf-free text 65536) 0)
+             (if (not (= ctx 0)) (x-buf-free ctx 1200) 0)
+             (if (not (= scratch 0)) (x-buf-free scratch 1572864) 0)
+             (if (not (= vidx 0)) (x-buf-free vidx 64) 0)
+             (if (not (= stk 0)) (x-buf-free stk 512) 0)
+             (if (not (= buf 0)) (x-buf-free buf 256) 0)
+             (if (not (= trie 0)) (x-buf-free trie 64) 0)
+             (if (not (= rank 0)) (x-buf-free rank 64) 0)
+             (if (not (= sec 0)) (x-buf-free sec 4096) 0)
+             (if (not (= meta 0)) (x-buf-free meta 512) 0)
+             (x-puts 2 "[FAIL] tok_harness leaf guards: scratch allocation failed\n") 1)
+      (let ((ok (progn (ffi-write-u8 text 0 97)
+                       (and (null-ctx-guards meta sec rank trie buf stk scratch text out vidx)
+                            (literal-guards ctx sec trie vidx scratch text out)))))
+        (x-buf-free out 262144) (x-buf-free text 65536) (x-buf-free ctx 1200)
+        (x-buf-free scratch 1572864) (x-buf-free vidx 64) (x-buf-free stk 512)
+        (x-buf-free buf 256) (x-buf-free trie 64) (x-buf-free rank 64)
+        (x-buf-free sec 4096) (x-buf-free meta 512)
+        (if ok
+          (progn (x-puts 1 "tok_harness leaf guards [PASS]: NULL ctx and hostile TokCtx checks fail closed\n") 0)
+          (progn (x-puts 2 "[FAIL] tok_harness leaf guards\n") 1))))))
+
 ;; Entry: tok_harness FIXTURE_BIN.
 (def xa-cli-main () -> i64 (!io !fs !ffi)
   (let ((argv (sys-argv)))
@@ -61,4 +141,4 @@
                        (tc/tok-harness-run x-buf-alloc x-buf-free tokenize interpose p n nil))))
             (x-file-free p n)
             (x-buf-free box 8)
-            rc))))))
+            (if (= rc 0) (leaf-guards) rc)))))))
