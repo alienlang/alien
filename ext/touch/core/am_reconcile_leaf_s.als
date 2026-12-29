@@ -449,8 +449,8 @@
         (set! kind (field-get Node look f 0))
         (if (= full 2)
           (progn (field-put! Node link f 0 0) (field-put! Node look f 0 (bit-and kind 0xfffff9ff)))
-          (if (!= (field-get Node link f 0) 0)
-              (set! o (+ old (- (* (field-get Node link f 0) 144) 80)))))
+          (let ((link i64 (field-get Node link f 0)))
+            (if (!= link 0) (set! o (+ old (- (* link 144) 80))))))
         (set! kind (bit-and kind 255))
         (if (and (= full 0) (!= o 0)) (set! id (load-u32 m (+ o 8)))
           (progn
@@ -571,21 +571,21 @@
 (def- merge ((m (slice u8 mut)) (r (ptr u32 mut)) (id i64) (a i64) (end i64) (b i64) (last i64) (step i64)
              (own i64)) -> i64
   (while (or (< a end) (< b last))
-    (let* ((u i64 (if (< a end) (bit-and (call-leaf get m a) 65535) 65536))
-           (v i64 (if (< b last) (bit-and (call-leaf get m b) 65535) 65536))
-           (key i64 (if (< u v) u v)) (go i64 1) (q i64 0))
-      (if (= u v)
-        (let ((wa i64 (call-leaf get m a)))
-          (if (= wa (call-leaf get m b))
-            (if (and (= step 16) (!= (shr wa 16) 0)) (set! go (- 1 (call-leaf same-text m r b a)))
-              (if (= (call-leaf get m (+ a 4)) (call-leaf get m (+ b 4))) (set! go 0))))))
-      (if (and (!= own 0) (or (= key 100) (= key 13))) (set! go (if (and (= own 2) (<= u v)) 1 0)))
-      (if (!= go 0)
-        (if (<= u v) (call-leaf put m r id a step)
-          (progn
-            (set! q (call-leaf op m r (if (= step 16) 7 10) (if (= step 16) 10 11) id))
-            (call-leaf set m (+ q 3) (bit-or (shr id 16) (shl key 16)))
-            (if (= step 8) (call-leaf set m (+ q 6) 0)))))
+    (let ((u i64 65536) (v i64 65536) (wa i64 0) (wb i64 0) (go i64 1) (q i64 0))
+      ;; Keep each entry's first word for the equality check as well as its key for the merge.
+      (if (< a end) (progn (set! wa (call-leaf get m a)) (set! u (bit-and wa 65535))))
+      (if (< b last) (progn (set! wb (call-leaf get m b)) (set! v (bit-and wb 65535))))
+      (if (and (= u v) (= wa wb))
+        (if (and (= step 16) (!= (shr wa 16) 0)) (set! go (- 1 (call-leaf same-text m r b a)))
+          (if (= (call-leaf get m (+ a 4)) (call-leaf get m (+ b 4))) (set! go 0))))
+      (let ((key i64 (if (< u v) u v)))
+        (if (and (!= own 0) (or (= key 100) (= key 13))) (set! go (if (and (= own 2) (<= u v)) 1 0)))
+        (if (!= go 0)
+          (if (<= u v) (call-leaf put m r id a step)
+            (progn
+              (set! q (call-leaf op m r (if (= step 16) 7 10) (if (= step 16) 10 11) id))
+              (call-leaf set m (+ q 3) (bit-or (shr id 16) (shl key 16)))
+              (if (= step 8) (call-leaf set m (+ q 6) 0))))))
       (if (<= u v) (set! a (+ a step)))
       (if (<= v u) (set! b (+ b step)))))
   (return 0))
@@ -763,8 +763,9 @@
       (let* ((p i64 (+ fresh (+ (* (load-u32 m i) 144) 64)))
              (o i64 0))
         (slice-sub n m p 144)
-        (if (and (!= old 0) (!= (field-get Node link n 0) 0))
-            (set! o (+ old (- (* (field-get Node link n 0) 144) 80))))
+        (if (!= old 0)
+          (let ((link i64 (field-get Node link n 0)))
+            (if (!= link 0) (set! o (+ old (- (* link 144) 80))))))
         (cond
           ((= kind 0) (call-leaf props m r p o))
           ((= kind 1)
@@ -804,11 +805,10 @@
 ;; Write the header of a patch at p: "AMBP", version 1 and the flag of a full reset, its epoch, its sequence and how
 ;; many ops follow. The runtime uses this for a turn without a tree.
 (def am_rec_s_header ((m (slice u8 mut)) (p i64) (full i64) (epoch i64) (seq i64) (ops i64)) -> i64
-  (call-leaf set m p 0x50424d41)
-  (call-leaf set m (+ p 4) (if (= full 0) 1 65537))
-  (call-leaf set m (+ p 8) epoch)
-  (call-leaf set m (+ p 12) seq)
-  (call-leaf set m (+ p 16) ops)
+  (slice-sub out m p 20)
+  (put-u64! out 0 (bit-or 0x50424d41 (shl (if (= full 0) 1 65537) 32)))
+  (put-u64! out 8 (bit-or (bit-and epoch 0xffffffff) (shl seq 32)))
+  (put-u32! out 16 (bit-and ops 0xffffffff))
   (return 0))
 
 ;; Number and settle the nodes and write a whole patch, apart from its header. Return 0, or 1 if an id, revision or
