@@ -1,0 +1,440 @@
+;;; Deterministic multi-rank machine for dist_shm_dma_xfer_test.aln. All ranks share one world: POSIX segments with
+;;; real bytes, device memory, FIFO streams that block on counters and events, a transport with votes and aborts, and
+;;; a virtual clock. A seeded scheduler interleaves host requests, workers and streams one step at a time, so ranks
+;;; arrive in any order and really wait for each other. The machine refuses unmapped accesses, dead handles, double
+;;; frees, calls into a lost or capturing context, and memory that is released under running work.
+(module dist_shm_dma_xfer_sim
+  (import dist_shm_dma_xfer_types :as t)
+  (import dist_shm_dma_xfer :as x)
+  (export Sim make-Sim new-world comm-of compute-of stream-base tensor-at fault-at with-capture with-signed with-throttle shm-names
+    live-count
+    read-tensor call-log counter-at set-counter
+    Run make-Run Run-world Run-rts Run-outs Run-jumps Run-steps Run-kept Run-with-late Run-with-world Run-with-rts
+    start run-all out-of codes kept insist stream-step)
+
+  (struct Sim (rank int))
+  (def insist ((good any) (label str)) -> bool (if good t (error (cat "[FAIL] sim: " label))))
+  (def- bit63 () -> int 9223372036854775808)
+  ;; Handles have bit 63 set, except where a test picks others.
+  (def comm-of () -> int (+ (bit63) 99))
+  (def compute-of ((r int)) -> int (+ (bit63) 7 (* r 1000)))
+  (def stream-base ((r int)) -> int (+ (bit63) 100 (* r 1000)))
+  ;; Device address of tensor slot i of rank r: 4096 slots of 1 MiB. The last slot of rank 8 ends exactly at 2^64.
+  (def tensor-at ((r int) (i int)) -> int (- 18446744073709551616 (* (+ (* (- 8 r) 4096) (- 4096 i)) 1048576)))
+  (def- phys-tensor ((r int) (a int)) -> int (+ (* (+ r 1) 1152921504606846976) (- a (tensor-at r 0))))
+
+  (def new-world ((w int)) -> map
+    (map 'w w 'now 1000 'work 0 'pages (map) 'ctr (map) 'segs (map) 'next-seg 1 'regions (map) 'live (map) 'queues
+      (map)
+      'votes (map) 'dead nil 'counts (map) 'faults nil 'lost (map) 'capture (map) 'tok 0 'recorded (map) 'done (map)
+      'kept (map)
+      'log (map) 'collectives nil 'next-map 0))
+  (def- num ((m any) (k any)) -> int (get-or m k 0))
+  (def- up ((w map) (k sym) (sub-key any) (v any)) -> map (put w k (put (get w k) sub-key v)))
+  (def- key ((r int) (k any)) -> str (cat (str r) "/" (str k)))
+  (def- worked ((w map)) -> map (put w 'work (+ 1 (num w 'work))))
+  (def shm-names ((w map)) -> int (len (get w 'segs)))
+  (def live-count ((w map)) -> int (len (get w 'live)))
+  (def with-signed ((w map)) -> map (put w 'signed t))
+  (def with-capture ((w map) (r int) (on bool)) -> map (up w 'capture r on))
+  ;; Throttle the rs-dn stream to about one step in 97 work steps, so a private-slot test can lag generations behind.
+  (def with-throttle ((w map) (on bool)) -> map (put w 'throttle-rs-dn on))
+  ;; Make call number `nth` of operation `tag` on rank r return `status`. Status -1 means success with
+  ;; the word -1, and -2 success with the word 0. Tag any counts every CUDA, OS and transport call of the rank.
+  (def fault-at ((w map) (r int) (tag sym) (nth-call int) (status int)) -> map
+    (put w 'faults (cons (list r tag nth-call status) (get w 'faults))))
+  (def- planned ((xs any) (r int) (tag sym) (n int) (total int)) -> int
+    (if (null xs) 0
+      (let ((x (car xs)))
+        (if (and (= (car x) r) (or (and (eq (nth 1 x) tag) (= (nth 2 x) n))
+                                 (and (eq (nth 1 x) 'any) (= (nth 2 x) total)))) (nth 3 x)
+          (planned (cdr xs) r tag n total)))))
+
+  ;; ---- memory ----
+
+  (def- small ((n int)) -> i64 (if (fixnump n) n (error "[FAIL] sim: size does not fit")))
+  (def- blank () -> str (string-join (list (blank-run 4096 (strbuf-new 4096))) ""))
+  (def- blank-run ((n i64) (b !strbuf)) -> str
+    (if (= n 0) (strbuf-to-str b) (blank-run (fx- n 1) (strbuf-push-byte! b 238))))
+  (def- write-mem ((pages map) (p int) (s str) (i i64)) -> map
+    (if (>= i (len s)) pages
+      (let* ((pg (/ p 4096)) (off (small (mod p 4096))) (room (fx- 4096 off)) (left (fx- (len s) i))
+             (n (if (< left room) left room)))
+        (write-mem
+          (put pages pg
+            (if (= n 4096) (sub s i (fx+ i n))
+              (let ((old (or (get-or pages pg nil) (blank))))
+                (cat (sub old 0 off) (sub s i (fx+ i n)) (sub old (fx+ off n) 4096)))))
+          (+ p n) s (fx+ i n)))))
+  (def- read-mem ((pages map) (p int) (n i64) (b !strbuf)) -> str
+    (if (<= n 0) (strbuf-to-str b)
+      (let* ((off (small (mod p 4096))) (room (fx- 4096 off)) (m (if (< n room) n room))
+             (pg (or (get-or pages (/ p 4096) nil) (blank))))
+        (read-mem pages (+ p m) (fx- n m) (strbuf-push-str! b (if (= m 4096) pg (sub pg off (fx+ off m))))))))
+  (def- mem-get ((w map) (p int) (n int)) -> str (read-mem (get w 'pages) p (small n) (strbuf-new (small n))))
+  (def- mem-put ((w map) (p int) (s str)) -> map (put w 'pages (write-mem (get w 'pages) p s 0)))
+  ;; Regions of a rank are (base bytes physical kind). Kind host is a mapping, alias its device view.
+  (def- find-region ((xs any) (a int) (n int) (kind sym)) -> int
+    (cond ((null xs) (error (cat "[FAIL] sim: " (str kind) " access outside live memory")))
+      ((and (eq (nth 3 (car xs)) kind) (>= a (car (car xs))) (<= (+ a n) (+ (car (car xs)) (nth 1 (car xs)))))
+       (+ (nth 2 (car xs)) (- a (car (car xs)))))
+      (t (find-region (cdr xs) a n kind))))
+  (def- region ((w map) (r int) (a int) (n int) (kind sym)) -> int
+    (find-region (get-or (get w 'regions) r nil) a n kind))
+  (def- device ((r int) (a int) (n int)) -> int
+    (progn (insist (and (>= a (tensor-at r 0)) (<= (+ a n) (tensor-at (+ r 1) 0))) "device copy outside the tensors")
+      (phys-tensor r a)))
+  (def read-tensor ((w map) (r int) (i int) (n int)) -> str (mem-get w (phys-tensor r (tensor-at r i)) n))
+  (def- control ((p int)) -> int
+    (progn (insist (and (= (mod p 8) 0) (< (mod p 1125899906842624) 8192)) "counter outside the control page") p))
+  ;; Newest value of a control counter of segment number s.
+  (def counter-at ((w map) (s int) (off int)) -> int (num (get w 'ctr) (+ (* s 1125899906842624) off)))
+
+  (def set-counter ((w map) (s int) (off int) (v int)) -> map (up w 'ctr (+ (* s 1125899906842624) off) v))
+
+  ;; ---- resources ----
+
+  (def- alive ((w map) (r int) (kind sym) (h int)) -> map
+    (progn (insist (not (has (get w 'live) (key r (cat (str kind) (str h))))) "handle created twice")
+      (up w 'live (key r (cat (str kind) (str h))) t)))
+  (def- release ((w map) (r int) (kind sym) (h int)) -> map
+    (let ((k (key r (cat (str kind) (str h)))))
+      (progn (insist (has (get w 'live) k) (cat "double or foreign free of " (str kind)))
+        (put w 'live (del (get w 'live) k)))))
+  (def- live? ((w map) (r int) (kind sym) (h int)) -> bool (has (get w 'live) (key r (cat (str kind) (str h)))))
+  ;; Reserve ranges are (offset len) pairs inside the segment; each must be non-empty and inside.
+  (def- ranges-ok? ((xs any)) -> bool
+    (or (null xs)
+      (and (>= (car (car xs)) 0)
+        (> (cdr (car xs)) 0)
+        (<= (car (car xs)) 9223372036854775807)
+        (<= (cdr (car xs)) 9223372036854775807)
+        (ranges-ok? (cdr xs)))))
+  (def- serial ((w map) (r int) (tag sym)) -> int (num (get w 'counts) (key r tag)))
+  (def- without ((xs any) (base int)) -> any
+    (cond ((null xs) nil) ((= (car (car xs)) base) (without (cdr xs) base))
+      (t (cons (car xs) (without (cdr xs) base)))))
+  (def- add-region ((w map) (r int) (row any)) -> map (up w 'regions r (cons row (get-or (get w 'regions) r nil))))
+  (def- drop-region ((w map) (r int) (base int)) -> map
+    (up w 'regions r (without (get-or (get w 'regions) r nil) base)))
+
+  ;; ---- streams ----
+
+  ;; A queue is (head tail items). Items run in order: wait, set, copy, event record, event wait, vote, fill, keep.
+  (def- queue ((w map) (s int)) -> vec (get-or (get w 'queues) s (vec 0 0 (map))))
+  (def- push-item ((w map) (s int) (item any)) -> map
+    (let ((q (queue w s))) (worked (up w 'queues s (vec (at q 0) (+ 1 (at q 1)) (put (at q 2) (at q 1) item))))))
+  (def- empty? ((w map) (s int)) -> bool (let ((q (queue w s))) (= (at q 0) (at q 1))))
+  (def- pop-item ((w map) (s int)) -> map
+    (let ((q (queue w s))) (worked (up w 'queues s (vec (+ 1 (at q 0)) (at q 1) (del (at q 2) (at q 0)))))))
+  (def- swap-item ((w map) (s int) (item any)) -> map
+    (let ((q (queue w s))) (worked (up w 'queues s (vec (at q 0) (at q 1) (put (at q 2) (at q 0) item))))))
+  (def- all-voted? ((w map) (seq int)) -> bool (= (len (get-or (get w 'votes) seq (map))) (get w 'w)))
+  ;; Copies land in two halves, so a reader that does not wait can see half of a chunk.
+  (def- copy-half ((w map) (s int) (it any)) -> map
+    (let* ((dst (nth 1 it)) (src (nth 2 it)) (n (nth 3 it)) (cut (* 16 (/ n 32))))
+      (if (= (nth 4 it) 0) (swap-item (mem-put w dst (mem-get w src cut)) s (list 'copy dst src n 1))
+        (pop-item (mem-put w (+ dst cut) (mem-get w (+ src cut) (- n cut))) s))))
+  ;; True while any rs-up stream still holds work of a later generation.
+  (def- up-pending? ((w map) (r int)) -> bool
+    (cond ((= r (get w 'w)) nil) ((not (empty? w (+ (stream-base r) 3))) t)
+      (t (up-pending? w (+ r 1)))))
+  ;; True when a throttled rs-dn pick must be skipped: about once in 97 stream picks only the download runs,
+  ;; while the uploads still advance, so the download falls generations behind. Once the uploads are drained the
+  ;; download runs at full speed, so the worker deadline never jumps. (M2)
+  (def- throttled? ((w map) (r int) (s int)) -> bool
+    (and (get-or w 'throttle-rs-dn nil) (= s (+ (stream-base r) 4))
+         (up-pending? w 0)
+         (not (= (mod (num w 'picks) 97) 0))))
+  ;; Run the head of one stream. When it is empty or blocked, only the pick count changes. A throttled download
+  ;; runs about once in 97 picks. (M2)
+  (def- stream-step ((w map) (r int) (s int)) -> map
+    (let ((w1 (put w 'picks (+ 1 (num w 'picks)))))
+      (if (or (throttled? w1 r s) (empty? w1 s)) w1
+        (let* ((q (queue w1 s)) (it (get (at q 2) (at q 0))))
+          (case (car it)
+            (wait (if (>= (num (get w1 'ctr) (nth 1 it)) (nth 2 it)) (pop-item w1 s) w1))
+            (set (pop-item (up w1 'ctr (nth 1 it) (nth 2 it)) s))
+            (copy (copy-half w1 s it))
+            (record (pop-item (up w1 'done (nth 1 it) t) s))
+            (after (if (or (= (nth 1 it) 0) (has (get w1 'done) (nth 1 it))) (pop-item w1 s) w1))
+            (vote (cond ((and (= (nth 3 it) 1) (all-voted? w1 (nth 1 it)))
+                         (pop-item (up w1 'done (key r (cat "vote" (str (nth 1 it)))) t) s))
+                    ((get w1 'dead) (pop-item w1 s))
+                    ((= (nth 3 it) 0) (swap-item (up w1 'votes (nth 1 it)
+                                                   (put (get-or (get w1 'votes) (nth 1 it) (map)) r (nth 2 it))) s
+                                        (list 'vote (nth 1 it) (nth 2 it) 1)))
+                    (t w1)))
+            (fill (pop-item (mem-put w1 (nth 1 it) (nth 2 it)) s))
+            (else (pop-item (up w1 'kept (nth 1 it) (mem-get w1 (nth 2 it) (nth 3 it))) s)))))))
+
+  ;; ---- driver ----
+
+  ;; With the flag `signed` the machine spells words with bit 63 as negative numbers, as an i64 adapter would.
+  (def- reply ((w map) (word int)) -> t/Reply
+    (t/make-Reply 0 (if (and (get-or w 'signed nil) (>= word (bit63))) (- word (* 2 (bit63))) word) "" w))
+  (def- odd-reply ((w map) (rc int)) -> t/Reply
+    (if (< rc 0) (t/make-Reply 0 (if (= rc -1) -1 0) "" w) (t/make-Reply rc 0 "" w)))
+  (def- log-of ((w map) (r int) (tag sym) (args any)) -> map
+    (up w 'log r (cons (cons tag args) (get-or (get w 'log) r nil))))
+  (def call-log ((w map) (r int)) -> any (reverse (get-or (get w 'log) r nil)))
+  ;; Count the call, then return its planned failure or zero.
+  (def- charge ((w map) (r int) (tag sym) (args any)) -> (pair map int)
+    (let* ((n (+ 1 (serial w r tag))) (total (+ 1 (serial w r 'all)))
+           (w1 (log-of (up (up w 'counts (key r tag) n) 'counts (key r 'all) total) r tag args)))
+      (cons w1 (planned (get w 'faults) r tag n total))))
+  (def- busy-with-vote? ((w map) (r int)) -> bool
+    (let* ((q (queue w (compute-of r))) (it (get-or (at q 2) (at q 0) nil)))
+      (and it (eq (car it) 'vote) (not (get w 'dead)))))
+  (def- known-stream ((w map) (r int) (s int)) -> int
+    (progn (insist (or (= s (compute-of r)) (live? w r 'stream s)) "stream is not alive") s))
+  (def- event-token ((w map) (r int) (ev int)) -> int (num (get w 'recorded) (key r ev)))
+  (def- make-ptr ((w map) (r int) (kind sym) (tag sym)) -> t/Reply
+    (let ((p (+ (bit63) (* (+ 1 r) 1099511627776) (* 65536 (+ (* 2 (serial w r tag)) (if (eq kind 'dmem) 0 1))))))
+      (reply (worked (alive w r kind p)) p)))
+  (def- register ((w map) (r int) (p int) (n int) (flags int)) -> t/Reply
+    (let ((q (region w r p n 'host)))
+      (progn (insist (or (= flags 1) (= flags 3)) "registration flags")
+        (reply (worked (up (alive w r 'pin p) 'recorded (key r (cat "pin" (str p))) (+ (* q 4) flags))) 0))))
+  (def- alias ((w map) (r int) (p int)) -> t/Reply
+    (let* ((pin (num (get w 'recorded) (key r (cat "pin" (str p)))))
+           (row (find-row (get-or (get w 'regions) r nil) p)))
+      (progn (insist (and (live? w r 'pin p) (= (mod pin 4) 3)) "alias of memory that is not device mapped")
+        (reply (worked (add-region w r (list (+ p 1152921504606846976) (nth 1 row) (nth 2 row) 'alias)))
+          (+ p 1152921504606846976)))))
+  (def- find-row ((xs any) (base int)) -> any
+    (cond ((null xs) (error "[FAIL] sim: unknown mapping"))
+      ((and (= (car (car xs)) base) (eq (nth 3 (car xs)) 'host)) (car xs)) (t (find-row (cdr xs) base))))
+  (def- cuda-run ((w map) (r int) (op t/CudaOp)) -> t/Reply
+    (match op
+      ((t/CaptureState s) (progn (insist (= s (compute-of r)) "capture query of another stream")
+                            (reply w (if (get-or (get w 'capture) r nil) 1 0))))
+      ((t/DeviceAlloc _) (make-ptr w r 'dmem 'device-alloc))
+      ((t/HostAlloc _) (make-ptr w r 'hmem 'host-alloc))
+      ((t/DeviceFree p) (progn (insist (not (busy-with-vote? w r)) "vote buffer freed under a running vote")
+                          (reply (worked (release w r 'dmem p)) 0)))
+      ((t/HostFree p) (progn (insist (not (busy-with-vote? w r)) "vote buffer freed under a running vote")
+                        (reply (worked (release w r 'hmem p)) 0)))
+      ((t/HostRegister p n flags) (register w r p n flags))
+      ((t/HostUnregister p) (progn (insist (streams-idle? w r 1) "segment unregistered under running copies")
+                              (reply (worked (drop-region (release w r 'pin p) r (+ p 1152921504606846976))) 0)))
+      ((t/HostAlias p) (alias w r p))
+      ((t/StreamCreate f) (let ((s (+ (stream-base r) (serial w r 'stream-create))))
+                            (progn (insist (= f 1) "stream flags") (reply (worked (alive w r 'stream s)) s))))
+      ((t/StreamDestroy s) (progn (insist (empty? w s) "stream destroyed with work in it")
+                             (reply (worked (release w r 'stream s)) 0)))
+      ((t/StreamQuery s) (t/make-Reply (if (empty? w (known-stream w r s)) 0 600) 0 "" w))
+      ((t/EventWait s ev) (reply (push-item w (known-stream w r s) (list 'after (event-token w r ev))) 0))
+      ((t/EventRecord ev s) (let* ((tok (+ 1 (num w 'tok))) (w1 (up (put w 'tok tok) 'recorded (key r ev) tok)))
+                              (reply (push-item w1 (known-stream w r s) (list 'record tok)) 0)))
+      ((t/Upload h p n s) (reply (push-item w (known-stream w r s)
+                                   (list 'copy (region w r h n 'host) (device r p n) n 0)) 0))
+      ((t/Download p h n s) (reply (push-item w (known-stream w r s)
+                                     (list 'copy (device r p n) (region w r h n 'host) n 0)) 0))
+      ((t/CopyLocal a b n s) (reply (push-item w (known-stream w r s) (list 'copy (device r a n) (device r b n) n 0))
+                               0))
+      ((t/Write64 s a v) (reply (push-item w (known-stream w r s) (list 'set (control (region w r a 8 'alias)) v)) 0))
+      ((t/Wait64 s a v) (reply (push-item w (known-stream w r s) (list 'wait (control (region w r a 8 'alias)) v))
+                          0))))
+  (def- streams-idle? ((w map) (r int) (i int)) -> bool
+    (or (> i 6) (and (or (not (live? w r 'stream (+ (stream-base r) i))) (empty? w (+ (stream-base r) i)))
+                  (streams-idle? w r (+ i 1)))))
+  (def- cuda-tag ((op t/CudaOp)) -> sym
+    (match op
+      ((t/CaptureState _) 'capture-state) ((t/DeviceAlloc _) 'device-alloc) ((t/DeviceFree _) 'device-free)
+      ((t/HostAlloc _) 'host-alloc)
+      ((t/HostFree _) 'host-free) ((t/HostRegister _ _ _) 'host-register) ((t/HostUnregister _) 'host-unregister)
+      ((t/HostAlias _) 'host-alias)
+      ((t/StreamCreate _) 'stream-create) ((t/StreamDestroy _) 'stream-destroy) ((t/StreamQuery _) 'stream-query)
+      ((t/EventWait _ _) 'event-wait)
+      ((t/EventRecord _ _) 'event-record) ((t/Upload _ _ _ _) 'upload) ((t/Download _ _ _ _) 'download)
+      ((t/CopyLocal _ _ _ _) 'copy-local)
+      ((t/Write64 _ _ _) 'write64) ((t/Wait64 _ _ _) 'wait64)))
+  (def- cuda-step ((w map) (r int) (op t/CudaOp)) -> t/Reply
+    (let* ((tag (cuda-tag op)) (_a (insist (not (get-or (get w 'lost) r nil)) "CUDA call into a lost context"))
+           (_b (insist (or (eq tag 'capture-state) (not (get-or (get w 'capture) r nil)))
+                 "CUDA call during a capture"))
+           (c (charge w r tag (list op))) (rc (cdr c)))
+      (if (= rc 0) (cuda-run (car c) r op)
+        (odd-reply (if (t/fatal? rc) (up (car c) 'lost r t) (car c)) rc))))
+
+  (def- new-seg ((w map) (r int) (prefix str) (bytes int)) -> t/Reply
+    (let* ((n (num w 'next-seg)) (name (cat prefix (str r) "-" (str n) "_Z")))
+      (t/make-Reply 0 0 name (worked (put (up w 'segs name (list n bytes)) 'next-seg (+ n 1))))))
+  ;; The first descriptor of a rank is 0.
+  (def- open-seg ((w map) (r int) (name str) (bytes int)) -> t/Reply
+    (let ((s (get-or (get w 'segs) name nil)) (fd (- (serial w r 'shm-open) 1)))
+      ;; Rank 0 may have given up and removed the name already.
+      (if (null s) (t/make-Reply 2 0 "" w)
+        (progn (insist (= (nth 1 s) bytes) "segment opened with the wrong size")
+          (reply (worked (up (alive w r 'fd fd) 'recorded (key r (cat "fd" (str fd))) (car s))) fd)))))
+  (def- map-seg ((w map) (r int) (fd int) (bytes int)) -> t/Reply
+    (let* ((n (+ 1 (num w 'next-map))) (p (+ (bit63) (* (+ 100 n) 1099511627776)))
+           (seg (num (get w 'recorded) (key r (cat "fd" (str fd))))))
+      (progn (insist (live? w r 'fd fd) "map of a closed descriptor")
+        (reply (worked (add-region (alive (put w 'next-map n) r 'map p) r
+                         (list p bytes (* seg 1125899906842624) 'host))) p))))
+  (def- os-run ((w map) (r int) (op t/OsOp)) -> t/Reply
+    (match op
+      ((t/ShmCreate prefix _ _ bytes _) (new-seg w r prefix bytes))
+      ((t/ShmOpen name bytes) (open-seg w r name bytes))
+      ((t/ShmReserve fd ranges)
+       (progn (insist (live? w r 'fd fd) "allocation on a closed descriptor")
+         (insist (ranges-ok? ranges) "reserve ranges in the segment")
+         (reply (worked w) 0)))
+      ((t/ShmMap fd bytes) (map-seg w r fd bytes))
+      ((t/FdClose fd) (reply (worked (release w r 'fd fd)) 0))
+      ((t/ShmUnmap p _) (progn (insist (not (live? w r 'pin p)) "unmap of registered memory")
+                          (reply (worked (drop-region (release w r 'map p) r p)) 0)))
+      ((t/ShmUnlink name) (progn (insist (has (get w 'segs) name) "unlink of an unknown name")
+                            (reply (worked (put w 'segs (del (get w 'segs) name))) 0)))))
+  (def- os-tag ((op t/OsOp)) -> sym
+    (match op ((t/ShmCreate _ _ _ _ _) 'shm-create) ((t/ShmOpen _ _) 'shm-open) ((t/ShmReserve _ _) 'shm-reserve)
+      ((t/ShmMap _ _) 'shm-map)
+      ((t/FdClose _) 'fd-close) ((t/ShmUnmap _ _) 'shm-unmap) ((t/ShmUnlink _) 'shm-unlink)))
+
+  (def- vote-rows ((m map) (r int) (w int)) -> str (if (= r w) "" (cat (get m r) (vote-rows m (+ r 1) w))))
+  (def- net-run ((w map) (r int) (op t/NetOp)) -> t/Reply
+    (match op
+      ((t/Abort _) (reply (worked (put w 'dead t)) 0))
+      ((t/CommError _) (t/make-Reply (if (get w 'dead) 6 0) 0 "" w))
+      ((t/VotePost c s a b seq rec)
+       (progn (insist (and (= c (comm-of)) (= s (compute-of r)) (live? w r 'dmem a) (live? w r 'hmem b)
+                        (= (len rec) 256)) "vote buffers")
+         (reply (push-item w s (list 'vote seq rec 0)) 0)))
+      ((t/VotePoll _ seq)
+       (cond ((has (get w 'done) (key r (cat "vote" (str seq))))
+              (t/make-Reply 0 1 (vote-rows (get (get w 'votes) seq) 0 (get w 'w)) w))
+         ((get w 'dead) (t/make-Reply 6 0 "" w))
+         (t (reply w 0))))
+      ((t/Collective _ _ _ _ _ _ _ _ _)
+       (reply (worked (put w 'collectives (cons (cons r op) (get w 'collectives)))) 0))))
+  (def- net-tag ((op t/NetOp)) -> sym
+    (match op ((t/VotePost _ _ _ _ _ _) 'vote-post) ((t/VotePoll _ _) 'vote-poll) ((t/CommError _) 'comm-error)
+      ((t/Abort _) 'abort) (_ 'collective)))
+  (def- host-run ((w map) (r int) (op t/HostOp)) -> t/Reply
+    (match op
+      ((t/Clock) (reply w (num w 'now)))
+      ((t/Pause) (reply w 0))
+      ((t/Load64 a)
+       (let ((p (control (region w r a 8 'host))))
+         (progn (insist (has (get w 'done) (list 'cleared (/ p 1125899906842624)))
+                  "counter read before rank 0 cleared the page") (reply w (num (get w 'ctr) p)))))
+      ;; Only close records (offsets past 1088) are logged, so sweeps do not grow with host jitter.
+      ((t/Store64 a v)
+       (let* ((p (control (region w r a 8 'host))) (off (mod p 1125899906842624)))
+         (reply (worked (up (if (>= off 1088) (log-of w r 'host-store (list off v)) w) 'ctr p v)) 0)))
+      ((t/ReadBytes a n) (t/make-Reply 0 0 (mem-get w (region w r a n 'host) n) (worked w)))
+      ((t/WriteBytes a s) (reply (worked (mem-put w (region w r a (len s) 'host) s)) 0))
+      ;; Setup clears whole rings. Only small clears are applied, so stale bytes stay visible to a missing wait.
+      ((t/Clear a n)
+       (let* ((p (region w r a n 'host))
+              (w (if (and (= n 8192) (= (mod p 1125899906842624) 0))
+                   (up w 'done (list 'cleared (/ p 1125899906842624)) t) w)))
+         (reply (worked (if (> n 65536) w (mem-put w p (zeros (small n) (strbuf-new (small n))))))
+                         0)))))
+  (def- zeros ((n i64) (b !strbuf)) -> str (if (= n 0) (strbuf-to-str b) (zeros (fx- n 1) (strbuf-push-byte! b 0))))
+  (def- planned-or ((c (pair map int)) (good t/Reply)) -> t/Reply (if (= (cdr c) 0) good (odd-reply (car c) (cdr c))))
+
+  (impl (t/XferDriver Sim !pure)
+    (def cuda-op ((d Sim) (w any) (op t/CudaOp)) -> t/Reply (cuda-step w (Sim-rank d) op))
+    (def os-op ((d Sim) (w any) (op t/OsOp)) -> t/Reply
+      (let ((c (charge w (Sim-rank d) (os-tag op) (list op)))) (cond ((= (cdr c) 0) (os-run (car c) (Sim-rank d) op))
+          ;; close(2) gives the descriptor back even when it reports an error.
+          ((eq (os-tag op) 'fd-close) (planned-or (cons (t/Reply-cookie (os-run (car c) (Sim-rank d) op)) (cdr c))
+                                        (reply w 0)))
+          (t (planned-or c (reply w 0))))))
+    (def net-op ((d Sim) (w any) (op t/NetOp)) -> t/Reply
+      (let ((c (charge w (Sim-rank d) (net-tag op) (list op))))
+        (if (= (cdr c) 0) (net-run (car c) (Sim-rank d) op) (planned-or c (reply w 0)))))
+    (def host-op ((d Sim) (w any) (op t/HostOp)) -> t/Reply (host-run w (Sim-rank d) op)))
+
+  ;; ---- scheduler ----
+
+  ;; progs maps a rank to its requests (verb arg ...). `@fill h bytes ev` and `@keep label h n ev` are work of the
+  ;; compute stream around the collectives, and `@close pg` closes the group. `@close-again pg`
+  ;; repeats a close that was refused. `@hold` stops the rank until everybody else is stuck. outs collects (verb . outcome) in reverse.
+  ;; Ranks in late start only after everybody else is stuck. jumps counts how often only the clock could help.
+  (struct Run (world map) (rts (map int t/Rt)) (progs (map int any)) (outs (map int any)) (seed int) (idle int)
+    (jumps int) (late (list int)) (steps int) (tick int))
+  (def start ((world map) (rts (map int t/Rt)) (progs (map int any)) (seed int) (tick int)) -> Run
+    (make-Run world rts progs (map) seed 0 0 nil 0 tick))
+  (def Run-kept ((s Run)) -> map (get (Run-world s) 'kept))
+  (def kept ((s Run) (label str)) -> any (get-or (Run-kept s) label nil))
+  (def out-of ((s Run) (r int)) -> any (reverse (get-or (Run-outs s) r nil)))
+  (def- code-list ((xs any)) -> any (if (null xs) nil (cons (t/Out-code (cdr (car xs))) (code-list (cdr xs)))))
+  (def codes ((s Run) (r int)) -> any (code-list (out-of s r)))
+  (def- in? ((x int) (xs (list int))) -> bool (cond ((null xs) nil) ((= x (car xs)) t) (t (in? x (cdr xs)))))
+
+  (def- tensor-of ((rt t/Rt) (h int)) -> t/Tensor (get (t/Sess-tensors (t/Rt-sess rt)) h))
+  (def- event-of ((rt t/Rt) (id int)) -> int (get (t/Sess-events (t/Rt-sess rt)) id))
+  (def- compute-work ((w map) (rt t/Rt) (r int) (req any)) -> map
+    (let ((s (compute-of r)))
+      (if (equal (car req) "@fill")
+        (let* ((x (tensor-of rt (nth 1 req))) (tok (+ 1 (num w 'tok)))
+               (w1 (push-item w s (list 'fill (phys-tensor r (t/Tensor-ptr x)) (nth 2 req)))))
+          (if (= (nth 3 req) 0) w1 (push-item (up (put w1 'tok tok) 'recorded (key r (event-of rt (nth 3 req))) tok) s
+                                     (list 'record tok))))
+        (let* ((x (tensor-of rt (nth 2 req)))
+               (w1 (if (= (nth 4 req) 0) w (push-item w s
+                                             (list 'after (event-token w r (event-of rt (nth 4 req))))))))
+          (push-item w1 s (list 'keep (nth 1 req) (phys-tensor r (t/Tensor-ptr x)) (nth 3 req)))))))
+  (def- advance ((s Run) (r int) (rt t/Rt)) -> Run
+    (Run-with-world (Run-with-rts s (put (Run-rts s) r rt)) (t/Rt-cookie rt)))
+  (def- closing? ((verb str)) -> bool (or (equal verb "@close") (equal verb "@close-again")))
+  (def- host-step ((s Run) (r int)) -> Run
+    (let ((prog (get-or (Run-progs s) r nil)) (rt (t/Rt-with-cookie (get (Run-rts s) r) (Run-world s))))
+      (if (or (null prog) (in? r (Run-late s)) (equal (car (car prog)) "@hold")) s
+        (let* ((req (car prog)) (verb (car req)) (next (Run-with-progs s (put (Run-progs s) r (cdr prog)))))
+          (cond
+            ((or (equal verb "@fill") (equal verb "@keep"))
+             (Run-with-world next (compute-work (Run-world s) rt r req)))
+            ;; `@capture 1` starts a capture of the compute stream and `@capture 0` ends it.
+            ((equal verb "@capture") (Run-with-world next (worked (with-capture (Run-world s) r (= (nth 1 req) 1)))))
+            (t (let ((o (if (closing? verb) (x/close-group! (make-Sim r) rt (nth 1 req))
+                          (x/dispatch! (make-Sim r) rt verb (cdr req)))))
+                 (if (or (t/held? o) (and (equal verb "@close-again") (t/group-of (t/Out-rt o) 0)))
+                   (advance s r (t/Out-rt o))
+                   (let ((s1 (advance (Run-with-outs next
+                                        (put (Run-outs s) r (cons (cons verb o) (get-or (Run-outs s) r nil)))) r
+                               (t/Out-rt o))))
+                     (Run-with-world s1 (worked (Run-world s1))))))))))))
+  (def- worker-step ((s Run) (r int)) -> Run
+    (let* ((rt (t/Rt-with-cookie (get (Run-rts s) r) (Run-world s))) (o (x/pump! (make-Sim r) rt 0)))
+      (advance s r (t/Out-rt o))))
+  ;; Agent a of W * 9: the host, the workers, the compute stream and the six copy streams of each rank.
+  (def- agent-step ((s Run) (a int)) -> Run
+    (let ((r (/ a 9)) (k (mod a 9)) (w (Run-world s)))
+      (cond ((= k 0) (host-step s r)) ((= k 1) (worker-step s r))
+        ((= k 2) (Run-with-world s (stream-step w r (compute-of r))))
+        (t (Run-with-world s (stream-step w r (+ (stream-base r) (- k 2))))))))
+  (def- lcg ((x int)) -> int (mod (+ (* x 1103515245) 12345) 2147483648))
+  (def- progs-done? ((s Run) (r int)) -> bool
+    (or (= r (get (Run-world s) 'w)) (and (null (get-or (Run-progs s) r nil)) (progs-done? s (+ r 1)))))
+  (def- quiet? ((s Run) (a int)) -> bool
+    (or (= a (* 9 (get (Run-world s) 'w)))
+      (and (= (num (Run-world (agent-step s a)) 'work) (num (Run-world s) 'work)) (quiet? s (+ a 1)))))
+  (def- end-late ((s Run)) -> Run (Run-with-late s (cdr (Run-late s))))
+  (def- jump ((s Run)) -> Run
+    (let ((w (Run-world s)))
+      (progn (insist (< (Run-jumps s) 400) "deadlock: time does not help")
+        (Run-with-jumps (Run-with-world s (put w 'now (+ (num w 'now) (Run-tick s)))) (+ 1 (Run-jumps s))))))
+  ;; Run random agents until every program is finished and nothing can move. When nothing moves earlier, let the next
+  ;; late rank arrive, or else let `tick` nanoseconds pass.
+  (def run-all ((s Run)) -> Run
+    (let* ((n (* 9 (get (Run-world s) 'w))) (seed (lcg (Run-seed s))) (before (num (Run-world s) 'work))
+           (s1 (agent-step s (mod (/ seed 65536) n))) (moved (not (= (num (Run-world s1) 'work) before)))
+           (s2 (Run-with-steps (Run-with-idle (Run-with-seed s1 seed) (if moved 0 (+ 1 (Run-idle s1))))
+                 (+ 1 (Run-steps s1)))))
+      (cond
+        ((< (Run-idle s2) (* 2 n)) (run-all s2))
+        ((not (quiet? s2 0)) (run-all (Run-with-idle s2 0)))
+        ((not (null (Run-late s2))) (run-all (Run-with-idle (end-late s2) 0)))
+        ((progs-done? s2 0) s2)
+        (t (run-all (Run-with-idle (or (unhold s2 0) (jump s2)) 0))))))
+  ;; Let the first rank go on that stopped at `@hold`, or nil if there is none.
+  (def- unhold ((s Run) (r int)) -> (? Run)
+    (let ((prog (get-or (Run-progs s) r nil)))
+      (cond ((= r (get (Run-world s) 'w)) nil)
+        ((and prog (equal (car (car prog)) "@hold")) (Run-with-progs s (put (Run-progs s) r (cdr prog))))
+        (t (unhold s (+ r 1)))))))

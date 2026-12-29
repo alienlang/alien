@@ -1,0 +1,310 @@
+;;; Pure programs of the host-SHM DMA transport: control-page and slot addresses, the stream operations of one chunk,
+;;; and the host actions of one worker step. Each program names its waits and releases in the order of
+;;; ext/ml/rt_dist_shm_dma.h, so a rank of either runtime can share a segment with a rank of the other.
+;;; The close records below are Alien-only: a C rank in the same group never writes the closed flag, so the
+;;; peer-close protection covers Alien-Alien peers and not mixed C ranks.
+(module dist_shm_dma_xfer_ops
+  (import dist_shm_dma_plan :as p)
+  (import dist_shm_dma_xfer_types :as t)
+  (export ctl close-seq kv-up kv-dn dkv-up dkv-dn segment-bytes cp-bytes main-ranges cp-ranges
+    ag-slot in-slot rs-slot ar-slot kv-slot dkv-slot dkv-sum elem-bytes
+    Plan make-Plan Plan-start Plan-count Plan-bytes Plan-chunk Plan-chunks Plan-dma Plan-whole ag-shape? ag-dma?
+    reduce-plan chunk-size Call Call-what Call-op ag-first ag-chunk ag-last rs-chunk rs-acts lost-acts
+    CpReq make-CpReq CpReq-op CpReq-slot CpReq-arg CpReq-tensors cp-shape? CpPlan CpPlan-bad CpPlan-calls cp-calls
+    cp-done cp-strides cp-job cp-acts)
+
+  (def- smaller ((a int) (b int)) -> int (if (< a b) a b))
+  (def- mib ((n int)) -> int (* n 1048576))
+  ;; Bytes of an element: FP32 is dtype 0 and BF16 is 8. Zero means that this transport does not carry the type.
+  ;; Width math lives in dist_shm_dma_plan; FP16 stays unsupported here, so it reads 0.
+  (def elem-bytes ((dt int)) -> int
+    (if (= dt (p/dt-f16)) 0 (p/width dt)))
+
+  ;; ---- segment layout ----
+  ;; Every offset below comes from dist_shm_dma_plan (single source of truth on live-main).
+
+  ;; Offset of rank r's counter in the 8 KiB control page. Each name owns one 64-byte line of eight ranks.
+  ;; Field spellings differ only here; the numbers are plan ctl-off.
+  (def ctl ((name sym) (r int)) -> int
+    (+ (* 8 r) (case name
+                 (ag-up (p/ctl-off 'ag-up)) (ag-dn (p/ctl-off 'ag-dn)) (rs-up (p/ctl-off 'rs-up))
+                 (rs-red (p/ctl-off 'rs-red)) (rs-dn (p/ctl-off 'rs-dn)) (go-up (p/ctl-off 'rs-go-up))
+                 (go-dn (p/ctl-off 'rs-go-dn)) (dkv-ready (p/ctl-off 'cp-dkv-rdy))
+                 (dkv-got (p/ctl-off 'cp-dkv-get-dn))
+                 ;; Abort/closed flag in the pad past plan's 1088 bytes (pad is 7104 bytes, see RtDmaCtl).
+                 ;; One 64-byte record per rank, so rank 1 closing never overwrites rank 0's sequences.
+                 ;; The outer adds 8r, so this field adds 56r to total 1088+64r.
+                 (closed (+ 1088 (* 56 r)))
+                 (else (error "unknown control counter")))))
+  ;; Sequence field of rank r's close record, past ctl 'closed. Written before ctl 'closed, so a peer that sees
+  ;; a closed flag also sees these sequences. First the last published generations, then the CP put counts. Word 32 is
+  ;; retired: the receive need replaces the generation check, so it stays unused.
+  (def close-seq ((name sym) (r int)) -> int
+    (+ 1088 (* 64 r) (case name (ag 8) (rs 16) (cp-seq 24) (puts0 40) (puts1 48)
+      (else (error "unknown close sequence")))))
+  ;; Context-parallel counters come in two lines, one for each half of the double buffer.
+  (def kv-up ((slot int) (r int)) -> int (+ (p/ctl-off 'cp-kv-up) (* 64 slot) (* 8 r)))
+  (def kv-dn ((slot int) (r int)) -> int (+ (p/ctl-off 'cp-kv-dn) (* 64 slot) (* 8 r)))
+  (def dkv-up ((slot int) (r int)) -> int (+ (p/ctl-off 'cp-dkv-up) (* 64 slot) (* 8 r)))
+  (def dkv-dn ((slot int) (r int)) -> int (+ (p/ctl-off 'cp-dkv-dn) (* 64 slot) (* 8 r)))
+
+  ;; Allgather input of rank r: a ring of four 4 MiB slots.
+  (def ag-slot ((r int) (slot int)) -> int (p/ag-slot-off r slot))
+  ;; Reduction input: what rank src uploaded for rank own, a ring of eight 1 MiB slots.
+  (def in-slot ((w int) (own int) (src int) (slot int)) -> int (p/rs-slot-off w own src slot))
+  ;; Private reduce-scatter results of rank r, then the all-reduce results that all ranks fill together.
+  (def rs-slot ((w int) (r int) (slot int)) -> int (p/rs-result-off w r slot))
+  (def ar-slot ((w int) (slot int)) -> int (p/ar-result-off w slot))
+  (def segment-bytes ((w int)) -> int (p/total-bytes w))
+  ;; Context-parallel segment: two KV slots of each rank, two incoming dKV slots of each rank, then each rank's dKV sum.
+  (def kv-slot ((kv int) (r int) (slot int)) -> int (p/cp-kv-off kv r slot))
+  (def dkv-slot ((w int) (kv int) (dkv int) (r int) (slot int)) -> int (p/cp-dkv-off w kv dkv r slot))
+  (def dkv-sum ((w int) (kv int) (dkv int) (r int)) -> int (p/cp-result-off w kv dkv r))
+  (def cp-bytes ((w int) (kv int) (dkv int)) -> int (dkv-sum w kv dkv w))
+
+  (def- vec-ranges ((v (vec (pair int int))) (i i64)) -> (list (pair int int))
+    (if (= i (len v)) nil (cons (at v i) (vec-ranges v (fx+ i 1)))))
+  ;; (offset . length) ranges that rank r allocates and touches first, for NUMA placement. The last rank takes the
+  ;; page remainder of each shared all-reduce slot.
+  (def main-ranges ((w int) (r int)) -> (list (pair int int))
+    (let ((v (p/main-ranges w r))) (if (null v) nil (vec-ranges v 0))))
+  (def cp-ranges ((w int) (r int) (kv int) (dkv int)) -> (list (pair int int))
+    (vec-ranges (p/cp-ranges w kv dkv r) 0))
+
+  ;; ---- request plans ----
+
+  ;; A checked reduction: first element, element count, bytes, chunk size and count. dma: the segment can carry it.
+  ;; whole: it covers both tensors, so NCCL may run the plain all-reduce.
+  (struct Plan (start int) (count int) (bytes int) (chunk int) (chunks int) (dma bool) (whole bool))
+
+  ;; Output of an allgather is exactly one input per rank, counted in elements below 2^63.
+  (def ag-shape? ((w int) (n-in int) (n-out int)) -> bool
+    (and (p/count? n-in) (p/count? n-out) (= n-out (* n-in w))))
+  ;; Worlds of 2 to 8 ranks and whole 16-byte vectors use the segment. Anything else takes the NCCL path.
+  (def ag-dma? ((w int) (bytes int)) -> bool
+    (> (p/laneplan-uploads (p/lane-plan 0 w 0 bytes)) 0))
+  ;; Smaller all-reduces use smaller chunks, so that the ring still overlaps upload, reduction and download.
+  (def chunk-size ((bytes int)) -> int (p/ar-chunk bytes))
+
+  ;; Plan a reduce-scatter (mode 0) or all-reduce of n-in and n-out elements of es bytes. slice is the (start . count)
+  ;; of a partial all-reduce, or nil. Errors: -1 shape, -2 slice outside a tensor or aliased scatter, -3 too large.
+  ;; All numbers come from dist_shm_dma_plan reduce-args and rs-plan.
+  (def reduce-plan ((w int) (mode int) (es int) (n-in int) (n-out int) (slice (? (pair int int))) (alias bool)) -> (or Plan int)
+    (let* ((ar (not (= mode 0)))
+           (dt
+             (cond
+               ((= es 4) (p/dt-f32))
+               ((= es 2) (p/dt-bf16))
+               (t 1)))
+           (sliced (and ar (not (null slice))))
+           (off (if (null slice) 0 (car slice)))
+           (numel (cond (slice (cdr slice)) ((= mode 0) n-out) (t n-in)))
+           (args (p/reduce-args (p/make-ReduceReq w 0 dt ar sliced n-in n-out off numel alias)))
+           (status (p/reduceargs-status args)))
+      (if (not (= status 0)) status
+        (let* ((off2 (p/reduceargs-off args)) (n2 (p/reduceargs-numel args)) (chunk (p/reduceargs-chunk args))
+               (plan (p/rs-plan ar w 0 (p/reduceargs-elem args) off2 n2 chunk 60000)))
+          (if (null plan) -3
+            (make-Plan off2 n2 (p/rsplan-bytes plan) chunk (p/rsplan-nch plan) (p/rsplan-use-dma plan)
+              (p/reduceargs-full args)))))))
+
+  ;; ---- stream programs ----
+
+  ;; A driver call with the words C uses when it fails.
+  (struct Call (what str) (op t/CudaOp))
+  (def- call ((what str) (op t/CudaOp)) -> Call (make-Call what op))
+  (def- counter ((c t/Chan) (off int)) -> int (+ (t/Seg-dev (t/Chan-seg c)) off))
+  (def- host ((c t/Chan) (off int)) -> int (+ (t/Seg-map (t/Chan-seg c)) off))
+
+  ;; This rank's own part goes straight to its place in the output, on the download stream.
+  (def ag-first ((c t/Chan) (src int) (dst int) (bytes int)) -> (list Call)
+    (list (call "local D2D copy" (t/CopyLocal (+ dst (* (t/Chan-rank c) bytes)) src bytes (t/stream-of c 'ag-dn)))))
+  ;; Before a slot is reused every peer must have downloaded the chunk that is four generations older.
+  (def- ag-waits ((c t/Chan) (g int) (q int)) -> (list Call)
+    (cond ((= q (t/Chan-world c)) nil)
+      ((= q (t/Chan-rank c)) (ag-waits c g (+ q 1)))
+      (t (cons (call "wait64(ag_dn)" (t/Wait64 (t/stream-of c 'ag-up) (counter c (ctl 'ag-dn q)) (- g 4)))
+           (ag-waits c g (+ q 1))))))
+  (def- ag-peers ((c t/Chan) (dst int) (bytes int) (off int) (n int) (g int) (q int)) -> (list Call)
+    (cond ((= q (t/Chan-world c)) nil)
+      ((= q (t/Chan-rank c)) (ag-peers c dst bytes off n g (+ q 1)))
+      (t (let ((s (t/stream-of c 'ag-dn)))
+           (cons (call "H2D download" (t/Wait64 s (counter c (ctl 'ag-up q)) g))
+             (cons (call "H2D download" (t/Download (+ dst (* q bytes) off) (host c (ag-slot q (mod (- g 1) 4))) n s))
+               (ag-peers c dst bytes off n g (+ q 1))))))))
+  ;; Chunk k of an allgather, or nil after the last one. Generation g = ag-seq + k + 1 lives in slot (g - 1) mod 4.
+  (def ag-chunk ((c t/Chan) (src int) (dst int) (bytes int) (k int)) -> (list Call)
+    (let* ((off (* k (mib 4))) (n (smaller (mib 4) (- bytes off))) (g (+ (t/Chan-ag-seq c) k 1))
+           (r (t/Chan-rank c)) (up (t/stream-of c 'ag-up)))
+      (if (>= off bytes) nil
+        (append (if (> g 4) (ag-waits c g 0) nil)
+          (cons (call "D2H upload" (t/Upload (host c (ag-slot r (mod (- g 1) 4))) (+ src off) n up))
+            (cons (call "D2H upload" (t/Write64 up (counter c (ctl 'ag-up r)) g))
+              (append (ag-peers c dst bytes off n g 0)
+                (list (call "write64(ag_dn)" (t/Write64 (t/stream-of c 'ag-dn) (counter c (ctl 'ag-dn r)) g))))))))))
+  ;; The done event must also cover this rank's own upload, or the caller could overwrite its input too early.
+  (def ag-last ((c t/Chan) (g int)) -> (list Call)
+    (list (call "wait64(self ag_up)" (t/Wait64 (t/stream-of c 'ag-dn) (counter c (ctl 'ag-up (t/Chan-rank c))) g))))
+
+  ;; Reduce-scatter uploads one block per owner, all-reduce only its own copy.
+  (def- rs-uploads ((c t/Chan) (p Plan) (mode int) (src int) (off int) (n int) (slot int) (q int)) -> (list Call)
+    (let* ((w (t/Chan-world c)) (r (t/Chan-rank c)) (s (t/stream-of c 'rs-up)))
+      (cond ((= q w) nil)
+        ((not (= mode 0)) (list (call "D2H upload" (t/Upload (host c (in-slot w r r slot)) (+ src off) n s))))
+        (t (cons (call "D2H" (t/Upload (host c (in-slot w q r slot)) (+ src (* q (Plan-bytes p)) off) n s))
+             (rs-uploads c p mode src off n slot (+ q 1)))))))
+  ;; Chunk k of a reduction whose first generation is `first`, or nil after the last. src and dst point at the slice.
+  (def rs-chunk ((c t/Chan) (p Plan) (mode int) (src int) (dst int) (first int) (k int)) -> (list Call)
+    (let* ((off (* k (Plan-chunk p))) (n (smaller (Plan-chunk p) (- (Plan-bytes p) off))) (g (+ first k))
+           (slot (mod (- g 1) 8))
+           (w (t/Chan-world c)) (r (t/Chan-rank c)) (up (t/stream-of c 'rs-up)) (dn (t/stream-of c 'rs-dn))
+           (what "H2D download"))
+      (if (>= k (Plan-chunks p)) nil
+        (cons (call "wait64(rs_go_up)" (t/Wait64 up (counter c (ctl 'go-up r)) g))
+          (append (rs-uploads c p mode src off n slot 0)
+            (list (call what (t/Write64 up (counter c (ctl 'rs-up r)) g))
+                  (call what (t/Wait64 dn (counter c (ctl 'go-dn r)) g))
+                  (call what (t/Download (+ dst off) (host c (if (= mode 0) (rs-slot w r slot) (ar-slot w slot))) n
+                               dn))
+                  (call what (t/Write64 dn (counter c (ctl 'rs-dn r)) g))))))))
+
+  ;; ---- reduction worker ----
+
+  (def- one-rank ((r int)) -> int (if (= r 0) 1 (* 2 (one-rank (- r 1)))))
+  (def- all-ranks ((w int)) -> int (- (one-rank w) 1))
+  ;; Byte range that rank r reduces of a shared all-reduce chunk: 64-byte lines, or 16-byte vectors when it is short.
+  (def- shard ((n int) (r int) (w int)) -> (pair int int) (p/ar-shard n r w))
+  (def- sources ((w int) (r int) (mode int) (slot int) (lo int) (q int)) -> (list int)
+    (if (= q w) nil
+      (cons (+ lo (p/rs-slot-off w (if (= mode 0) r q) q slot)) (sources w r mode slot lo (+ q 1)))))
+  (def- fold-acts ((w int) (r int) (mode int) (half bool) (slot int) (n int)) -> (list t/Act)
+    (let* ((s (if (= mode 0) (cons 0 n) (shard n r w))) (lo (car s)))
+      (if (= lo (cdr s)) nil
+        (list (t/Fold (sources w r mode slot lo 0) (+ lo (if (= mode 0) (rs-slot w r slot) (ar-slot w slot)))
+                (- (cdr s) lo)
+                half (not (= mode 1)))))))
+  ;; Host actions of chunk k with the slot table that follows it. No actions: the job is complete. A slot is reused
+  ;; only after its download: by this rank for a private result, by all ranks if either result was shared.
+  (def rs-acts ((c t/Chan) (j t/Job) (k int)) -> (pair (list t/Act) (map int (pair int bool)))
+    (match j
+      ((t/RsJob first chunks bytes chunk mode half _)
+       (let* ((w (t/Chan-world c)) (r (t/Chan-rank c)) (last (t/Chan-rs-last c)) (g (+ first k))
+              (slot (mod (- g 1) 8))
+              (old (get-or last slot nil)) (shared (not (= mode 0))) (all (all-ranks w))
+              (go (t/Publish (ctl 'go-dn r) g)))
+         (if (>= k chunks) (cons nil last)
+           (cons
+             (append (list (t/Await (ctl 'rs-up 0) all g))
+               (append (if old (list (t/Await (ctl 'rs-dn 0) (if (or shared (cdr old)) all (one-rank r)) (car old)))
+                         nil)
+                 (append (fold-acts w r mode half slot (smaller chunk (- bytes (* k chunk))))
+                   (append (if shared nil (list go))
+                     (append (list (t/Publish (ctl 'rs-red r) g) (t/Await (ctl 'rs-red 0) all g))
+                       (append (if shared (list go) nil) (list (t/Publish (ctl 'go-up r) (+ g 8)))))))))
+             (put last slot (cons g shared))))))
+      (_ (cons nil (t/Chan-rs-last c)))))
+  ;; A worker that gives up must still open the gates that its own streams wait on.
+  (def lost-acts ((c t/Chan) (j t/Job)) -> (list t/Act)
+    (let ((r (t/Chan-rank c)))
+      (match j
+        ((t/RsJob _ _ _ _ _ _ _) (list (t/Publish (ctl 'go-up r) (t/parked)) (t/Publish (ctl 'go-dn r) (t/parked))))
+        (_ (list (t/Publish (ctl 'dkv-ready r) (t/parked)))))))
+
+  ;; ---- context parallel ----
+
+  ;; op: 0 KV put, 1 KV get, 2 KV done, 3 dKV put, 4 dKV get. slot is the KV slot or the dKV destination rank, and arg
+  ;; the KV source rank or the dKV step. A nil tensor is a stale handle.
+  (struct CpReq (op int) (slot int) (arg int) (tensors (list (? t/Tensor))))
+  ;; KV moves one to four tensors through slot 0 or 1. dKV moves whole dK, dV pairs.
+  ;; op 2 (KV done) never goes through here; it keeps the old count check.
+  (def cp-shape? ((op int) (slot int) (n int)) -> bool
+    (if (= op 2) (or (= n 2) (= n 4)) (not (= (p/cp-direction op slot n) 0))))
+  ;; Page-aligned (KV . dKV) strides, at least one page each. The segment may not pass 64 GiB.
+  (def cp-strides ((w int) (kv int) (dkv int)) -> (? (pair int int))
+    (let ((s (p/cp-strides w kv dkv)))
+      (if (null s) nil (cons (p/cpstrides-kv s) (p/cpstrides-dkv s)))))
+  ;; Program of a transfer. bad is nil when it may run, -1 for a bad rank, step or missing prerequisite, and i >= 0
+  ;; when tensor i is unusable.
+  (struct CpPlan (bad (? i64)) (calls (list Call)))
+  ;; Copies of the tensors of one slot, packed from `off`.
+  (def- cp-copies ((op int) (xs (list (? t/Tensor))) (base int) (off int) (cap int) (s int) (i i64) (acc (list Call)))
+    -> CpPlan
+    (if (null xs) (make-CpPlan nil (reverse acc))
+      (let ((x (car xs)))
+        (if (and x (t/Tensor-cuda x) (or (< op 3) (= (t/Tensor-dtype x) 0)) (<= (+ off (t/Tensor-bytes x)) cap))
+          (let ((n (t/Tensor-bytes x)) (at-host (+ base off)))
+            (cp-copies op (cdr xs) base (+ off n) cap s (fx+ i 1)
+              (cons (if (or (= op 0) (= op 3)) (call "D2H upload" (t/Upload at-host (t/Tensor-ptr x) n s))
+                      (call "H2D download" (t/Download (t/Tensor-ptr x) at-host n s))) acc)))
+          (make-CpPlan i nil)))))
+  (def- cp-gen-ok? ((g int) (put bool)) -> bool (and (t/int64? (+ g 1)) (or put (> g 0))))
+  (def- await ((c t/Chan) (s int) (off int) (v int)) -> (list Call)
+    (list (call "wait64" (t/Wait64 s (counter c off) v))))
+  (def- mark ((c t/Chan) (s int) (off int) (v int)) -> (list Call)
+    (list (call "write64" (t/Write64 s (counter c off) v))))
+  ;; Waits of one transfer: a producer needs its slot empty, a consumer needs the generation that it reads.
+  (def- cp-waits ((c t/Chan) (q CpReq) (g int) (s int)) -> (list Call)
+    (let* ((w (t/Chan-world c)) (r (t/Chan-rank c)) (slot (CpReq-slot q)))
+      (case (CpReq-op q)
+        (0 (if (= g 0) nil (peer-waits c s slot g 0 w r)))
+        (1 (await c s (kv-up slot (CpReq-arg q)) g))
+        (3 (if (> g 1) (await c s (dkv-dn (mod (+ g 1) 2) slot) (- g 1)) nil))
+        (else (await c s (ctl 'dkv-ready r) g)))))
+  ;; The counter that publishes a transfer. A KV get publishes nothing: SHM_CP_KV_DONE does, after the last get.
+  (def- cp-marks ((c t/Chan) (q CpReq) (g int) (s int)) -> (list Call)
+    (let ((r (t/Chan-rank c)) (slot (CpReq-slot q)))
+      (case (CpReq-op q)
+        (0 (mark c s (kv-up slot r) (+ g 1)))
+        (1 nil)
+        (3 (mark c s (dkv-up (mod (+ g 1) 2) slot) (+ g 1)))
+        (else (mark c s (ctl 'dkv-got r) g)))))
+  (def- peer-waits ((c t/Chan) (s int) (slot int) (g int) (q int) (w int) (r int)) -> (list Call)
+    (cond ((= q w) nil) ((= q r) (peer-waits c s slot g (+ q 1) w r))
+      (t (cons (call "wait64" (t/Wait64 s (counter c (kv-dn slot q)) g)) (peer-waits c s slot g (+ q 1) w r)))))
+  (def cp-calls ((c t/Chan) (q CpReq)) -> CpPlan
+    (let* ((op (CpReq-op q)) (slot (CpReq-slot q)) (arg (CpReq-arg q)) (cp (t/Chan-cp c)) (w (t/Chan-world c))
+           (r (t/Chan-rank c))
+           (up (or (= op 0) (= op 3))) (s (t/stream-of c (if up 'cp-up 'cp-dn))) (kv (t/Cp-kv cp)) (dkv (t/Cp-dkv cp))
+           (g (case op ((0 1) (get-or (t/Cp-puts cp) slot 0)) (3 (t/Cp-seq cp)) (else (t/Cp-gen cp))))
+           (half (mod (+ g 1) 2)) (refuse (make-CpPlan -1 nil)))
+      (cond
+        ((not (cp-gen-ok? g up)) refuse)
+        ((and (= op 1) (not (and (>= arg 0) (< arg w)))) refuse)
+        ;; A sender below its destination wraps around the ring and must bring both dKV pairs.
+        ((and (= op 3) (or (< slot 0) (>= slot w) (= slot r) (< arg 1) (>= arg w)
+                         (and (< r slot) (not (= (len (CpReq-tensors q)) 4))))) refuse)
+        (t (let* ((off (case op (0 (kv-slot kv r slot)) (1 (kv-slot kv arg slot)) (3 (dkv-slot w kv dkv slot half))
+                         (else (dkv-sum w kv dkv r))))
+                  (xs (cp-copies op (CpReq-tensors q) (+ (t/Seg-map (t/Cp-seg cp)) off) 0 (if (< op 3) kv dkv) s 0
+                        nil)))
+             (if (CpPlan-bad xs) xs (make-CpPlan nil
+                                      (append (cp-waits c q g s) (append (CpPlan-calls xs) (cp-marks c q g s))))))))))
+  ;; Tell the producers that this rank has read KV slot `slot`. Nil when nothing was ever put there.
+  (def cp-done ((c t/Chan) (slot int)) -> (? (list Call))
+    (let ((g (if (or (= slot 0) (= slot 1)) (get-or (t/Cp-puts (t/Chan-cp c)) slot 0) 0)))
+      (if (not (cp-gen-ok? g nil)) nil (mark c (t/stream-of c 'cp-dn) (kv-dn slot (t/Chan-rank c)) g))))
+
+  ;; Job that sums `steps` incoming dKV slots of 16 * unit bytes, starting after the steps already sent. Nil if refused.
+  (def cp-job ((c t/Chan) (steps int) (unit int) (timeout int)) -> (? t/Job)
+    (let ((cp (t/Chan-cp c)))
+      (if (and (>= steps 1) (< steps (t/Chan-world c)) (> unit 0) (<= (* unit 16) (t/Cp-dkv cp))
+            (t/int64? (+ (t/Cp-gen cp) 1)))
+        (t/CpJob (+ (t/Cp-gen cp) 1) steps unit (t/Cp-seq cp) timeout) nil)))
+  ;; Host actions of dKV step k + 1; none after the last. Every sender adds the first dK, dV pair. Senders below this
+  ;; rank also bring the second. The first step waits until the previous sum was downloaded.
+  (def cp-acts ((c t/Chan) (j t/Job) (k int)) -> (list t/Act)
+    (match j
+      ((t/CpJob gen steps unit base _)
+       (let* ((cp (t/Chan-cp c)) (w (t/Chan-world c)) (r (t/Chan-rank c)) (s (+ k 1)) (wrap (- w r)) (want (+ base s))
+              (half (mod want 2)) (pair-bytes (* unit 8)) (sum (dkv-sum w (t/Cp-kv cp) (t/Cp-dkv cp) r))
+              (src (dkv-slot w (t/Cp-kv cp) (t/Cp-dkv cp) r half)))
+         (if (>= k steps) nil
+           (append (if (and (= k 0) (> gen 1)) (list (t/Await (ctl 'dkv-got r) 1 (- gen 1))) nil)
+             (append (list (t/Await (dkv-up half r) 1 want) (t/Add sum src pair-bytes (= k 0)))
+               (append (if (>= s wrap) (list (t/Add (+ sum pair-bytes) (+ src pair-bytes) pair-bytes (= s wrap))) nil)
+                 (cons (t/Publish (dkv-dn half r) want)
+                   (cond ((< s steps) nil)
+                     ((and (> r 0) (< steps wrap)) (list (t/Wipe (+ sum pair-bytes) pair-bytes)
+                                                     (t/Publish (ctl 'dkv-ready r) gen)))
+                     (t (list (t/Publish (ctl 'dkv-ready r) gen)))))))))))
+      (_ nil))))

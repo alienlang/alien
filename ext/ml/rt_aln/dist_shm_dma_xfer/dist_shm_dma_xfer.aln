@@ -1,0 +1,483 @@
+;;; Pure-Alien host-SHM DMA transport runtime: allgather, reduce-scatter, all-reduce and context-parallel transfers of
+;;; 2 to 8 ranks on one host, ported from ext/ml/rt_dist_shm_dma.h. The C header stays in use until the daemon is
+;;; wired. Its capture-safe DMA3 channel (rt_dma_cap_*) is not part of this module.
+;;;
+;;; dispatch! runs one wire request. It returns WAIT while a peer, a worker slot or a stream is not ready; repeat the
+;;; same request with the returned state. run! does that in a loop. C reduces on its own threads. Here a worker moves
+;;; only inside pump! or a waiting request, so the owner must call pump! while it is idle, and must not block on a
+;;; stream that waits for a reduction before SHM_DMA_SYNC has succeeded.
+(module dist_shm_dma_xfer
+  (import dist_shm_dma_xfer_types :as t)
+  (import dist_shm_dma_xfer_ops :as o)
+  (import dist_shm_dma_xfer_lane :as lane)
+  (import dist_shm_dma_xfer_setup :as setup)
+  (export verb-tags register-verbs parse-args dispatch! run! pump! close-group!)
+
+  ;; ---- wire format ----
+
+  ;; One row per verb: name, tag, argument kinds and the words of a parse error. Kinds: p group 0 to 15, i 32-bit,
+  ;; l signed 64-bit, u unsigned 64-bit, o operator name, n and d a count of the handles that follow.
+  (struct Verb (name str) (tag sym) (kinds str) (usage str))
+  (def- verbs () -> (list Verb)
+    (list
+      (make-Verb "SHM_DMA_AG_ASYNC" 'ag "iuuii" "pg in_h out_h wait_eid done_eid")
+      (make-Verb "SHM_DMA_RS_ASYNC" 'rs "iuuii" "pg in_h out_h wait_eid done_eid")
+      (make-Verb "SHM_DMA_AR_ASYNC" 'ar "iuuoii" "pg in_h out_h op wait_eid done_eid [elem_off numel]")
+      (make-Verb "SHM_DMA_SYNC" 'sync "p" "pg_id")
+      (make-Verb "SHM_CP_PREPARE" 'prepare "iuu" "pg kv_bytes dkv_bytes")
+      (make-Verb "SHM_CP_KV_PUT" 'kv-put "iiiin" "pg slot wait_eid done_eid n h0 ...")
+      (make-Verb "SHM_CP_KV_GET" 'kv-get "iiiiin" "pg src slot wait_eid done_eid n h0 ...")
+      (make-Verb "SHM_CP_KV_DONE" 'kv-done "ii" "pg slot")
+      (make-Verb "SHM_CP_DKV_START" 'dkv-start "iiu" "pg n_steps unit_elems")
+      (make-Verb "SHM_CP_DKV_PUT" 'dkv-put "iiiiid" "pg dst step wait_eid done_eid n h0 ...")
+      (make-Verb "SHM_CP_DKV_GET" 'dkv-get "iiid" "pg wait_eid done_eid n h0 ...")))
+  (def- names ((xs (list Verb))) -> (list (pair str sym))
+    (if (null xs) nil (cons (cons (Verb-name (car xs)) (Verb-tag (car xs))) (names (cdr xs)))))
+  ;; The (verb . tag) pairs that this module owns.
+  (def verb-tags () -> (list (pair str sym)) (names (verbs)))
+  (def- claim ((table map) (xs (list (pair str sym)))) -> map
+    (cond ((null xs) table)
+      ((has table (car (car xs))) (error (cat "duplicate SHM DMA verb: " (car (car xs)))))
+      (t (claim (put table (car (car xs)) (cdr (car xs))) (cdr xs)))))
+  ;; Add the static tags to a router table. A name that another module owns is an error.
+  (def register-verbs ((table map)) -> map (claim table (verb-tags)))
+  (def- find-verb ((name str) (xs (list Verb))) -> (? Verb)
+    (cond ((null xs) nil) ((equal name (Verb-name (car xs))) (car xs)) (t (find-verb name (cdr xs)))))
+
+  ;; Decimal digits from byte i, at most `hi`. No sign, no blank.
+  (def- digits ((s str) (i i64) (v int) (hi int)) -> (? int)
+    (if (= i (len s)) v
+      (let* ((c (byte s i)) (n (+ (* v 10) (- c 48))))
+        (if (or (< c 48) (> c 57) (> n hi)) nil (digits s (fx+ i 1) n hi)))))
+  (def- number ((s str) (lo int) (hi int)) -> (? int)
+    (let* ((neg (and (> (len s) 0) (= (byte s 0) 45))) (from (if neg 1 0))
+           (v (if (or (= (len s) from) (and neg (> lo 0))) nil (digits s from 0 (if neg (- 0 lo) hi)))))
+      (cond ((null v) nil) (neg (if (and (= lo 0) (> v 0)) nil (- 0 v))) (t v))))
+  (def- unsigned ((s str)) -> (? int) (if (and (> (len s) 0) (= (byte s 0) 45)) nil (number s 0 (- (t/u64-end) 1))))
+  (def- parse-one ((kind i64) (s str)) -> any
+    (case kind
+      (112 (number s 0 15)) (105 (number s -2147483648 2147483647)) (117 (unsigned s))
+      (108 (number s (- 0 (t/i64-end)) (- (t/i64-end) 1))) (110 (number s 1 4))
+      (100 (let ((n (number s 2 4))) (if (equal n 3) nil n)))
+      ;; Any operator text parses. The collective rejects a bad one after it has checked the group and handles.
+      (else s)))
+  (def- parse-list ((kinds str) (i i64) (args (list str)) (acc (list any))) -> (? (list any))
+    (cond
+      ((= i (len kinds)) (if (null args) (reverse acc) nil))
+      ((null args) nil)
+      (t (let ((v (parse-one (byte kinds i) (car args))))
+           (if (null v) nil (parse-list kinds (fx+ i 1) (cdr args) (cons v acc)))))))
+  (def- repeat ((n int)) -> str (if (<= n 0) "" (cat "u" (repeat (- n 1)))))
+  ;; Typed arguments of a verb, or nil. A handle count must match the handles; an all-reduce may add a slice.
+  (def parse-args ((tag sym) (kinds str) (args (list str))) -> (? (list any))
+    (let ((extra (- (len args) (len kinds))))
+      (cond
+        ((and (eq tag 'ar) (= extra 2)) (parse-list (cat kinds "ll") 0 args nil))
+        ((or (eq tag 'kv-put) (eq tag 'kv-get) (eq tag 'dkv-put) (eq tag 'dkv-get))
+         (let ((v (if (or (< extra 1) (> extra 4)) nil (parse-list (cat kinds (repeat extra)) 0 args nil))))
+           (if (and v (equal (nth (fx- (len kinds) 1) v) extra)) v nil)))
+        (t (parse-list kinds 0 args nil)))))
+
+  ;; ---- admission ----
+
+  (def- bad ((rt t/Rt) (verb str) (what str)) -> t/Out (t/fail rt "ERR_INVALID_ARG" 0 (cat verb ": " what)))
+  (def- raw ((r t/Out)) -> t/Out
+    (t/fail (t/Out-rt r) (t/Out-code r) (t/Out-status r) (cat (t/Out-msg r) " failed: " (str (t/Out-status r)))))
+  ;; Ask the driver, not a cached flag, whether the compute stream is being captured. A capture refuses the request
+  ;; with status 900 before anything changes. It is not a fault, so the session stays usable.
+  (def- (no-capture! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (verb str)) -> t/Out !e
+    (let* ((r (t/cuda! d rt (t/CaptureState (t/Sess-stream (t/Rt-sess rt)))))
+           (good (equal (t/Out-code r) "")))
+      (cond
+        ((or (= (t/Out-status r) 900) (and good (not (= (t/Out-value r) 0))))
+         (t/fail (t/Out-rt r) "ERR_CAPTURE" 900 (cat verb " cannot run during CUDA Graph capture")))
+        (good (t/ok (t/Out-rt r) nil))
+        (t r))))
+  (def- (enter! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (verb str)) -> t/Out !e
+    (let ((s (t/Rt-sess rt)))
+      (if (not (t/Sess-cuda s)) (t/fail rt "ERR_NO_CUDA" 0 "FSDP async collective requires a CUDA session")
+        (t/then (rt1 _) (no-capture! d rt verb)
+          (if (t/Env-arch (t/Sess-env s)) (t/ok rt1 nil) (bad rt1 verb "requires sm_80 or newer"))))))
+  (def- foreign ((rt t/Rt) (verb str) (pg int)) -> t/Out
+    (bad rt verb (cat "pg_id " (str pg) " belongs to another session")))
+  (def- group ((rt t/Rt) (verb str) (pg int)) -> t/Out
+    (let ((g (t/group-of rt pg)))
+      (cond
+        ((null g) (t/fail rt "ERR_INVALID_ARG" 0 (cat "invalid or inactive pg_id " (str pg))))
+        ((not (= (t/Group-owner g) (t/Sess-id (t/Rt-sess rt)))) (foreign rt verb pg))
+        ((t/Group-aborted g) (t/fail rt "ERR_DIST_GROUP_ABORTED" 0 (cat "process group " (str pg) " is aborted")))
+        (t (t/ok rt g)))))
+  (def- nccl ((rt t/Rt) (verb str) (g t/Group)) -> t/Out
+    (if (t/Group-nccl g) (t/ok rt g) (bad rt verb "requires active NCCL process group")))
+  ;; Event handles for a wait and a done id. Id zero is no event, ids go up to 63.
+  (def- event ((rt t/Rt) (id int)) -> (? int)
+    (if (= id 0) 0 (let ((h (if (and (> id 0) (< id 64))
+                              (or (t/word64 (get-or (t/Sess-events (t/Rt-sess rt)) id 0)) 0) 0)))
+                     (if (t/null? h) nil h))))
+  (def- events ((rt t/Rt) (wait int) (done int)) -> t/Out
+    (let ((a (event rt wait)) (b (event rt done)))
+      (cond ((null a) (t/fail rt "ERR_INVALID_ARG" 0 (cat "invalid wait event id: " (str wait))))
+        ((null b) (t/fail rt "ERR_INVALID_ARG" 0 (cat "invalid done event id: " (str done))))
+        (t (t/ok rt (cons a b))))))
+  (def- tensor ((rt t/Rt) (h int)) -> (? t/Tensor)
+    (if (t/null? h) nil (get-or (t/Sess-tensors (t/Rt-sess rt)) h nil)))
+
+  ;; One admitted collective.
+  (struct Coll (verb str) (group t/Group) (src t/Tensor) (dst t/Tensor) (wait int) (done int) (same bool))
+  (def- coll-tensors ((rt t/Rt) (verb str) (g t/Group) (in int) (out int) (wait int) (done int)) -> t/Out
+    (let ((a (tensor rt in)) (b (tensor rt out)))
+      (cond
+        ((not (and a b (t/Tensor-cuda a) (t/Tensor-cuda b)))
+         (t/fail rt "ERR_STALE_HANDLE" 0 (cat verb ": stale or non-CUDA handle")))
+        ((not (= (t/Tensor-dtype a) (t/Tensor-dtype b)))
+         (t/fail rt "ERR_DTYPE" 0 "FSDP async: input and output dtype must match"))
+        ((= (o/elem-bytes (t/Tensor-dtype a)) 0)
+         (t/fail rt "ERR_DTYPE" 0 "FSDP async: only bf16 and f32 dtypes supported"))
+        ((not (and (t/span? (t/Tensor-ptr a) (t/Tensor-bytes a)) (t/span? (t/Tensor-ptr b) (t/Tensor-bytes b))))
+         (bad rt verb "tensor address out of range"))
+        (t (t/then (rt1 _) (nccl rt verb g)
+             (t/then (rt2 ev) (events rt1 wait done)
+               (t/ok rt2 (make-Coll verb g a b (car ev) (cdr ev) (= in out)))))))))
+  (def- (admit! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (verb str) (v (list any)) (wait int) (done int)) ->
+    t/Out !e
+    (t/then (rt1 _) (enter! d rt verb)
+      (t/then (rt2 g) (group rt1 verb (car v)) (coll-tensors rt2 verb g (nth 1 v) (nth 2 v) wait done))))
+
+  ;; ---- waiting and faults ----
+
+  (def- abandon ((rt t/Rt) (g t/Group)) -> t/Rt
+    (let* ((pg (t/Group-pg g)) (now (or (t/group-of rt pg) g))) (t/put-group rt (t/Group-with-aborted now t))))
+  ;; A request that must wait first asks whether a peer has aborted. If so, all lanes of the channel fault now, long
+  ;; before a worker deadline. A peer that closed its channel leaves the closed record in the shared control page
+  ;; before opening its gates, so this also fails when rank 0 closes while rank 1 still waits in an allgather.
+  (def- (peers-fault! d !e :where (t/XferDriver d !e)) ((d d) (r t/Out) (g t/Group) (status int)) -> t/Out !e
+    (let* ((pg (t/Group-pg g)) (c (t/chan-of (t/Out-rt r) pg))
+           (rt1 (if c (t/put-chan (t/Out-rt r) pg
+                      (lane/mark-fault (lane/mark-fault (lane/mark-fault c 'ag) 'rs) 'cp)) (t/Out-rt r))))
+      (t/fail (abandon rt1 g) "ERR_DIST_GROUP_ABORTED" status (cat "a peer aborted process group " (str pg)))))
+  ;; True when this rank is ahead of peer q's ag, rs or put record: a published generation or put count has
+  ;; passed it. A send never waits for another send, so its own cp-seq is not compared here, and the receive
+  ;; need is decided only after the scan from the largest cp-seq of every closed rank (see closed-scan!). (H1 M1)
+  (def- snapshot ((c t/Chan) (ag any) (rs any) (p0 any) (p1 any)) -> bool
+    (let ((cp (t/Chan-cp c)))
+      (or (> (t/Chan-ag-seq c) (or (t/word64 (t/Reply-word ag)) 0))
+        (> (t/Chan-rs-seq c) (or (t/word64 (t/Reply-word rs)) 0))
+        (> (get-or (t/Cp-puts cp) 0 0) (or (t/word64 (t/Reply-word p0)) 0))
+        (> (get-or (t/Cp-puts cp) 1 0) (or (t/word64 (t/Reply-word p1)) 0)))))
+  ;; One close record as (short closed? cp-seq). short is t when this rank must abort at once: the peer stored
+  ;; closed=2, or this rank is ahead of its ag, rs or puts. closed? is t only for closed=1, with its cp-seq. A
+  ;; peer that is still open contributes nothing. closed is read first, then the sequences. (H1 M1)
+  (def- (closed-peer! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (c t/Chan) (q int)) -> t/Out !e
+    (let ((base (t/Seg-map (t/Chan-seg c))))
+      (t/then (rt1 r) (t/host! d rt (t/Load64 (+ base (o/ctl 'closed q))))
+        (let ((closed (or (t/word64 (t/Reply-word r)) 0)))
+          (cond ((= closed 2) (t/ok rt1 (list t t 0)))
+            ((not (= closed 1)) (t/ok rt1 (list nil nil 0)))
+            (t (t/then (rt2 ag) (t/host! d rt1 (t/Load64 (+ base (o/close-seq 'ag q))))
+              (t/then (rt3 rs) (t/host! d rt2 (t/Load64 (+ base (o/close-seq 'rs q))))
+                (t/then (rt4 cpseq) (t/host! d rt3 (t/Load64 (+ base (o/close-seq 'cp-seq q))))
+                  (t/then (rt5 p0) (t/host! d rt4 (t/Load64 (+ base (o/close-seq 'puts0 q))))
+                    (t/then (rt6 p1) (t/host! d rt5 (t/Load64 (+ base (o/close-seq 'puts1 q))))
+                      (t/ok rt6 (list (if (snapshot c ag rs p0 p1) t nil) t
+                                      (or (t/word64 (t/Reply-word cpseq)) 0))))))))))))))
+  ;; Value t when this rank must abort. ag, rs and puts abort at once from their own rank. The receive is short
+  ;; only when every other rank has closed and the largest cp-seq among them is still below the need, so a
+  ;; healthy one-way receive meets it while a peer that closed alone never aborts it. (H1 M1)
+  (def- (closed-scan! d !e :where (t/XferDriver d !e))
+    ((d d) (rt t/Rt) (c t/Chan) (q int) (cnt int) (best int)) -> t/Out !e
+    (if (= q (t/Chan-world c))
+      (let ((cp (t/Chan-cp c)))
+        (t/ok rt (if (and (= cnt (- (t/Chan-world c) 1)) (> (t/Cp-need cp) best)) t nil)))
+      (t/then (rt1 row) (closed-peer! d rt c q)
+        (cond ((car row) (t/ok rt1 t))
+          ((nth 1 row) (closed-scan! d rt1 c (+ q 1) (+ cnt 1) (if (> (nth 2 row) best) (nth 2 row) best)))
+          (t (closed-scan! d rt1 c (+ q 1) cnt best))))))
+  (def- (closed-short? d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (c t/Chan)) -> t/Out !e
+    (let ((base (t/Seg-map (t/Chan-seg c))))
+      (if (t/null? base) (t/ok rt nil) (closed-scan! d rt c 0 0 0))))
+  (def- (peers-alive! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (g t/Group)) -> t/Out !e
+    (let* ((r (t/net! d rt (t/CommError (t/Group-comm g)))) (pg (t/Group-pg g)) (c (t/chan-of (t/Out-rt r) pg)))
+      (cond
+        ((not (equal (t/Out-code r) "")) (peers-fault! d r g (t/Out-status r)))
+        ((null c) r)
+        (t (t/then (rt1 short) (closed-short? d (t/Out-rt r) c)
+             (if short (peers-fault! d (t/ok rt1 nil) g 6) (t/ok rt1 nil)))))))
+  (def- (wait-peers! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (g t/Group)) -> t/Out !e
+    (t/then (rt1 _) (peers-alive! d rt g) (t/hold rt1)))
+  ;; The first call after a fault aborts the group. Later calls find it aborted.
+  (def- (lane-dead! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (g t/Group) (verb str) (what str)) -> t/Out !e
+    (t/fail (abandon (t/abort! d rt g) g) "ERR_DIST_TIMEOUT" 0 (cat verb ": channel faulted " what)))
+  ;; A device error before the first call of a transfer leaves the peers one transfer ahead of this rank. They must
+  ;; learn of it, or the next transfer would be paired with the wrong one.
+  (def- (refused! d !e :where (t/XferDriver d !e)) ((d d) (r t/Out) (g t/Group)) -> t/Out !e
+    (let ((e (raw r))) (t/fail (t/abort! d (t/Out-rt e) g) (t/Out-code e) (t/Out-status e) (t/Out-msg e))))
+  (def- (nccl-path! d !e :where (t/XferDriver d !e))
+    ((d d) (rt t/Rt) (q Coll) (kind sym) (skip int) (count int) (mode int)) -> t/Out !e
+    (let* ((g (Coll-group q)) (a (Coll-src q)) (b (Coll-dst q))
+           (r (t/net! d rt (t/Collective (t/Group-comm g) kind (+ (t/Tensor-ptr a) skip) (+ (t/Tensor-ptr b) skip)
+                             count (t/Tensor-dtype a)
+                             mode (Coll-wait q) (Coll-done q)))))
+      (if (equal (t/Out-code r) "") (t/ok (t/Out-rt r) "")
+        (t/fail (abandon (t/abort! d (t/Out-rt r) g) g) "ERR_DIST_NCCL" (t/Out-status r)
+          (cat (Coll-verb q) ": NCCL collective failed")))))
+
+  ;; ---- collectives ----
+
+  (def- (ag-chunks! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (c t/Chan) (src int) (dst int) (n int) (k int))
+    -> t/Out !e
+    (let ((xs (o/ag-chunk c src dst n k)))
+      (if (null xs) (t/ok rt (+ (t/Chan-ag-seq c) k))
+        (t/then (rt1 _) (lane/run-calls! d rt xs) (ag-chunks! d rt1 c src dst n (+ k 1))))))
+  (def- (ag-submit! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (q Coll) (c t/Chan)) -> t/Out !e
+    (let* ((g (Coll-group q)) (pg (t/Group-pg g)) (verb (Coll-verb q)) (n (t/Tensor-bytes (Coll-src q)))
+           (src (t/Tensor-ptr (Coll-src q)))
+           (dst (t/Tensor-ptr (Coll-dst q))) (dn (t/stream-of c 'ag-dn)))
+      (cond
+        ((t/Chan-ag-fault c) (lane-dead! d rt g verb "on prior collective"))
+        ((not (t/int64? (+ (t/Chan-ag-seq c) (/ (+ n 4194303) 4194304))))
+         (bad rt verb "channel generations are used up"))
+        (t (let ((w (t/then (rt1 _) (lane/event-wait! d rt (t/stream-of c 'ag-up) (Coll-wait q))
+                      (lane/event-wait! d rt1 dn (Coll-wait q)))))
+             (if (not (equal (t/Out-code w) "")) (refused! d w g)
+               (let ((r (t/then (rt1 _) (lane/run-calls! d (t/Out-rt w) (o/ag-first c src dst n))
+                          (t/then (rt2 last) (ag-chunks! d rt1 c src dst n 0)
+                            (t/then (rt3 _) (lane/run-calls! d rt2 (o/ag-last c last)) (t/ok rt3 last))))))
+                 (if (not (equal (t/Out-code r) "")) (lane/lane-fault! d r g 'ag verb)
+                   (let ((e (lane/event-record! d (t/put-chan (t/Out-rt r) pg (t/Chan-with-ag-seq c (t/Out-value r)))
+                              dn (Coll-done q))))
+                     (if (equal (t/Out-code e) "") (t/ok (t/Out-rt e) "") (raw e)))))))))))
+  (def- (allgather! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (verb str) (v (list any))) -> t/Out !e
+    (t/then (rt1 q) (admit! d rt verb v (nth 3 v) (nth 4 v))
+      (let* ((g (Coll-group q)) (a (Coll-src q)) (es (o/elem-bytes (t/Tensor-dtype a))) (w (t/Group-world g))
+             (n (/ (t/Tensor-bytes a) es)))
+        (cond
+          ((not (o/ag-shape? w n (/ (t/Tensor-bytes (Coll-dst q)) es)))
+           (bad rt1 verb "out.numel must equal in.numel * W"))
+          ((not (o/ag-dma? w (t/Tensor-bytes a))) (nccl-path! d rt1 q 'gather 0 n 0))
+          (t (t/then (rt2 c) (setup/ensure! d rt1 g)
+               (if c (ag-submit! d rt2 q c) (nccl-path! d rt2 q 'gather 0 n 0))))))))
+
+  (def- (rs-chunks! d !e :where (t/XferDriver d !e))
+    ((d d) (rt t/Rt) (c t/Chan) (p o/Plan) (mode int) (src int) (dst int) (first int) (k int)) -> t/Out !e
+    (let ((xs (o/rs-chunk c p mode src dst first k)))
+      (if (null xs) (t/ok rt nil) (t/then (rt1 _) (lane/run-calls! d rt xs)
+                                    (rs-chunks! d rt1 c p mode src dst first (+ k 1))))))
+  ;; Queue the job before its stream calls, as C does. If one of them fails, the worker finds the job, drops it and
+  ;; opens the gates on which the calls already issued wait.
+  (def- (rs-submit! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (q Coll) (p o/Plan) (mode int)) -> t/Out !e
+    (let* ((g (Coll-group q)) (pg (t/Group-pg g)) (verb (Coll-verb q))
+           (c (or (t/chan-of rt pg) (t/new-chan 'failed 0 0 0))) (work (t/Chan-rs c))
+           (first (+ (t/Chan-rs-seq c) 1)) (skip (* (o/Plan-start p) (o/elem-bytes (t/Tensor-dtype (Coll-src q)))))
+           (job (t/RsJob first (o/Plan-chunks p) (o/Plan-bytes p) (o/Plan-chunk p) mode
+                  (= (t/Tensor-dtype (Coll-src q)) 8) (t/Group-timeout g)))
+           (next (lane/push-job work job)))
+      (cond
+        ((or (t/Queue-fault work) (not (t/Queue-on work))) (lane-dead! d rt g verb "on prior collective"))
+        ((not (t/int64? (+ (t/Chan-rs-seq c) (o/Plan-chunks p)))) (bad rt verb "channel generations are used up"))
+        ((null next) (rs-full! d rt q p mode))
+        (t (let ((w (lane/event-wait! d rt (t/stream-of c 'rs-up) (Coll-wait q))))
+             (if (not (equal (t/Out-code w) "")) (refused! d w g)
+               (let* ((c1 (t/Chan-with-rs (t/Chan-with-rs-seq c (+ (t/Chan-rs-seq c) (o/Plan-chunks p))) next))
+                      (r (rs-chunks! d (t/put-chan (t/Out-rt w) pg c1) c1 p mode (+ (t/Tensor-ptr (Coll-src q)) skip)
+                           (+ (t/Tensor-ptr (Coll-dst q)) skip) first 0)))
+                 (if (not (equal (t/Out-code r) "")) (lane/lane-fault! d r g 'rs verb)
+                   (let ((e (lane/event-record! d (t/Out-rt r) (t/stream-of c 'rs-dn) (Coll-done q))))
+                     (if (equal (t/Out-code e) "") (t/ok (t/Out-rt e) "") (raw e)))))))))))
+  ;; Every worker slot is taken: reduce what is ready, then retry or wait for the peers.
+  (def- (rs-full! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (q Coll) (p o/Plan) (mode int)) -> t/Out !e
+    (let ((g (Coll-group q)))
+      (t/then (rt1 _) (lane/pump! d rt (t/Group-pg g))
+        (let* ((c (t/chan-of rt1 (t/Group-pg g))) (work (if c (t/Chan-rs c) (t/new-queue 0))))
+          (cond ((t/Queue-fault work) (lane-dead! d rt1 g (Coll-verb q) "while waiting for worker queue"))
+            ((< (- (t/Queue-tail work) (t/Queue-head work)) (t/Queue-cap work)) (rs-submit! d rt1 q p mode))
+            (t (wait-peers! d rt1 g)))))))
+  (def- plan-words ((rc int) (mode int)) -> str
+    (case rc
+      (-1 (if (= mode 0) "in.numel must be divisible by W, out.numel == in.numel/W" "in/out numel mismatch"))
+      (-2 (if (= mode 0) "input and output must not alias" "slice range out of bounds"))
+      (else "slice range overflow")))
+  ;; mode 0 is the reduce-scatter mean, 1 an all-reduce sum, 2 an all-reduce mean and nil an unknown operator.
+  (def- (reduce! d !e :where (t/XferDriver d !e))
+    ((d d) (rt t/Rt) (verb str) (v (list any)) (mode (? int)) (ev i64) (slice (? (pair int int)))) -> t/Out !e
+    (t/then (rt1 q) (admit! d rt verb v (nth ev v) (nth (fx+ ev 1) v))
+      (let* ((g (Coll-group q)) (a (Coll-src q)) (es (o/elem-bytes (t/Tensor-dtype a))) (w (t/Group-world g)))
+        (if (null mode) (bad rt1 verb "op must be sum or mean")
+          (let ((p (o/reduce-plan w mode es (/ (t/Tensor-bytes a) es) (/ (t/Tensor-bytes (Coll-dst q)) es) slice
+                     (Coll-same q))))
+            (if (integerp p) (bad rt1 verb (plan-words p mode))
+              (let ((kind (cond ((= mode 0) 'scatter) ((o/Plan-whole p) 'reduce) (t 'reduce-slice)))
+                    (skip (* es (o/Plan-start p))))
+                (if (not (o/Plan-dma p)) (nccl-path! d rt1 q kind skip (o/Plan-count p) mode)
+                  (t/then (rt2 c) (setup/ensure! d rt1 g)
+                    (if c (rs-submit! d rt2 q p mode) (nccl-path! d rt2 q kind skip (o/Plan-count p) mode)))))))))))
+  (def- op-mode ((s str)) -> (? int) (cond ((equal s "sum") 1) ((equal s "mean") 2) (t nil)))
+
+  ;; Finish all submitted work of a ready channel: both workers idle, then all six streams empty.
+  (def- (settle! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (g t/Group) (words str)) -> t/Out !e
+    (let ((pg (t/Group-pg g)))
+      (t/then (rt1 _) (lane/pump! d rt pg)
+        (let ((c (t/chan-of rt1 pg)))
+          (cond
+            ((null c) (t/ok rt1 nil))
+            ((lane/busy? c) (wait-peers! d rt1 g))
+            (t (let ((r (setup/idle! d rt1 g (setup/streams-of c (t/stream-keys)))))
+                 (cond ((t/held? r) (wait-peers! d (t/Out-rt r) g))
+                   ((not (equal (t/Out-code r) "")) r)
+                   ((t/faulted? c) (t/fail (t/Out-rt r) "ERR_DIST_TIMEOUT" 0 words))
+                   ;; A peer that aborted has opened its gates, so empty streams alone do not prove that the data is good.
+                   (t (peers-alive! d (t/Out-rt r) g))))))))))
+  (def- (sync! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (verb str) (pg int)) -> t/Out !e
+    (let ((g (t/group-of rt pg)) (c (t/chan-of rt pg)) (s (t/Rt-sess rt)))
+      (cond
+        ((not (t/Sess-cuda s)) (t/ok rt ""))
+        ((and g (not (= (t/Group-owner g) (t/Sess-id s)))) (foreign rt verb pg))
+        (t (t/then (rt1 _) (no-capture! d rt verb)
+             (if (not (and g c (eq (t/Chan-state c) 'ready))) (t/ok rt1 "")
+               (t/then (rt2 _) (settle! d rt1 g (cat verb " detected peer fault or CUDA stream error"))
+                 (t/ok rt2 ""))))))))
+
+  ;; ---- context parallel ----
+
+  ;; "1" when the segment is ready for these sizes, "0" when the caller must use its NCCL ring instead.
+  (def- (prepare! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (verb str) (v (list any))) -> t/Out !e
+    (t/then (rt1 _) (enter! d rt verb)
+      (let* ((r (group rt1 verb (car v))) (good (equal (t/Out-code r) "")))
+        ;; C reports a missing or aborted group and one without NCCL with the same words.
+        (if (not (and good (t/Group-nccl (t/Out-value r))))
+          (t/fail rt1 "ERR_INVALID_ARG" 0 (cat verb " requires active NCCL process group"))
+          (let ((g (t/Out-value r)))
+            (if (or (< (t/Group-world g) 2) (> (t/Group-world g) 8)) (t/ok rt1 "0")
+              (t/then (rt2 c) (setup/ensure! d rt1 g)
+                (if (null c) (t/ok rt2 "0") (prepare-on! d rt2 g c verb (nth 1 v) (nth 2 v))))))))))
+  (def- (prepare-on! d !e :where (t/XferDriver d !e))
+    ((d d) (rt t/Rt) (g t/Group) (c t/Chan) (verb str) (kv int) (dkv int)) -> t/Out !e
+    (let* ((cp (t/Chan-cp c)) (st (o/cp-strides (t/Chan-world c) kv dkv)) (setting (t/Chan-vote c)))
+      (cond
+        ((null st) (bad rt verb "total SHM size overflow"))
+        ((t/Queue-fault (t/Cp-queue cp))
+         (t/fail rt "ERR_DIST_TIMEOUT" 0 (cat verb ": channel faulted on prior collective")))
+        ((and (eq (t/Cp-state cp) 'ready) (null setting) (>= (t/Cp-kv cp) (car st)) (>= (t/Cp-dkv cp) (cdr st)))
+         (t/ok rt "1"))
+        (t (t/then (rt1 _) (if setting (t/ok rt nil)
+                             (settle! d rt g (cat verb ": channel sync failed before re-prepare")))
+             (t/then (rt2 up) (setup/open-cp! d rt1 (or (t/group-of rt1 (t/Group-pg g)) g)
+                                (or (t/chan-of rt1 (t/Group-pg g)) c) (car st) (cdr st))
+               (let ((c2 (t/chan-of rt2 (t/Group-pg g))))
+                 (if (and up c2) (prepare-on! d rt2 g c2 verb kv dkv) (t/ok rt2 "0")))))))))
+  (def- (cp-chan! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (verb str) (pg int)) -> t/Out !e
+    (t/then (rt1 _) (enter! d rt verb)
+      (t/then (rt2 g) (group rt1 verb pg)
+        (let ((c (t/chan-of rt2 pg)))
+          (cond
+            ((not (and c (eq (t/Chan-state c) 'ready) (eq (t/Cp-state (t/Chan-cp c)) 'ready)))
+             (bad rt2 verb "channel not prepared"))
+            ((t/Queue-fault (t/Cp-queue (t/Chan-cp c))) (lane-dead! d rt2 g verb "on prior collective"))
+            (t (t/ok rt2 c)))))))
+  (def- lookup-all ((rt t/Rt) (hs (list int))) -> (list (? t/Tensor))
+    (if (null hs) nil (cons (tensor rt (car hs)) (lookup-all rt (cdr hs)))))
+  (def- count-transfer ((cp t/Cp) (op int) (slot int)) -> t/Cp
+    (case op (0 (t/Cp-with-puts cp (put (t/Cp-puts cp) slot (+ 1 (get-or (t/Cp-puts cp) slot 0)))))
+      (3 (t/Cp-with-seq cp (+ 1 (t/Cp-seq cp)))) (else cp)))
+  (def- (transfer! d !e :where (t/XferDriver d !e))
+    ((d d) (rt t/Rt) (verb str) (pg int) (op int) (slot int) (arg int) (wait int) (done int) (hs (list int))) -> t/Out
+    !e
+    (if (not (o/cp-shape? op slot (len hs))) (bad rt verb "bad slot or tensor count")
+      (t/then (rt1 c) (cp-chan! d rt verb pg)
+        (let* ((xs (lookup-all rt1 hs)) (plan (o/cp-calls c (o/make-CpReq op slot arg xs)))
+               (bad-at (o/CpPlan-bad plan)) (s (t/stream-of c (if (or (= op 0) (= op 3)) 'cp-up 'cp-dn))))
+          (if (equal bad-at -1) (bad rt1 verb "invalid src/dst/step or missing prerequisite")
+            (t/then (rt2 ev) (events rt1 wait done)
+              (if bad-at
+                (t/fail rt2 (if (nth bad-at xs) "ERR_INVALID_ARG" "ERR_STALE_HANDLE") 0
+                  (cat verb ": bad tensor slot " (str bad-at)))
+                (let ((w (lane/event-wait! d rt2 s (car ev))) (g (t/group-of rt2 pg)))
+                  (if (not (equal (t/Out-code w) "")) (if g (refused! d w g) (raw w))
+                    (cp-run! d (t/Out-rt w) verb pg c (o/CpPlan-calls plan) s (cdr ev)
+                      (count-transfer (t/Chan-cp c) op slot)))))))))))
+  (def- (cp-run! d !e :where (t/XferDriver d !e))
+    ((d d) (rt t/Rt) (verb str) (pg int) (c t/Chan) (calls (list o/Call)) (s int) (done int) (after t/Cp)) -> t/Out !e
+    (let ((r (lane/run-calls! d rt calls)) (g (t/group-of rt pg)))
+      (cond
+        ((null g) (t/fail rt "ERR_INTERNAL" 0 "group vanished"))
+        ((not (equal (t/Out-code r) "")) (lane/lane-fault! d r g 'cp verb))
+        (t (let ((e (lane/event-record! d (t/put-chan (t/Out-rt r) pg (t/Chan-with-cp c after)) s done)))
+             (if (equal (t/Out-code e) "") (t/ok (t/Out-rt e) "") (raw e)))))))
+  (def- (kv-done! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (verb str) (pg int) (slot int)) -> t/Out !e
+    (t/then (rt1 c) (cp-chan! d rt verb pg)
+      (let ((calls (o/cp-done c slot)))
+        (if (null calls) (bad rt1 verb "invalid src/dst/step or missing prerequisite")
+          (cp-run! d rt1 verb pg c calls 0 0 (t/Chan-cp c))))))
+  ;; At SHM_CP_DKV_START remember need = max(old need, cp-seq + steps), the sends this receive needs from the
+  ;; senders. When every other rank has closed short of it the sync aborts at once, while a healthy one-way
+  ;; receive meets it. (M1)
+  (def- (dkv-start! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (verb str) (pg int) (steps int) (unit int)) ->
+    t/Out !e
+    (t/then (rt1 c) (cp-chan! d rt verb pg)
+      (let* ((g (t/group-of rt1 pg)) (cp (t/Chan-cp c)) (job (if g (o/cp-job c steps unit (t/Group-timeout g)) nil))
+             (want (+ (t/Cp-seq cp) steps))
+             (need (if (> want (t/Cp-need cp)) want (t/Cp-need cp))))
+        (if (or (null g) (null job)) (bad rt1 verb "invalid channel or shape")
+          (let ((next (lane/push-job (t/Cp-queue cp) job)))
+            (if next (t/ok (t/put-chan rt1 pg
+                             (t/Chan-with-cp c (t/Cp-with-queue (t/Cp-with-gen
+                                                                    (t/Cp-with-need cp need) (+ (t/Cp-gen cp) 1)) next))) "")
+              (t/then (rt2 _) (lane/pump! d rt1 pg)
+                (let* ((c2 (or (t/chan-of rt2 pg) c)) (q (t/Cp-queue (t/Chan-cp c2))))
+                  (cond ((t/Queue-fault q) (lane-dead! d rt2 g verb "while waiting for worker queue"))
+                    ((< (- (t/Queue-tail q) (t/Queue-head q)) (t/Queue-cap q)) (dkv-start! d rt2 verb pg steps unit))
+                    (t (wait-peers! d rt2 g)))))))))))
+
+  ;; ---- entry points ----
+
+  (def- drop-first ((n int) (xs (list any))) -> (list any) (if (= n 0) xs (drop-first (- n 1) (cdr xs))))
+  (def- (route! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (verb str) (tag sym) (v (list any))) -> t/Out !e
+    (case tag
+      (ag (allgather! d rt verb v))
+      (rs (reduce! d rt verb v 0 3 nil))
+      (ar (reduce! d rt verb v (op-mode (nth 3 v)) 4 (if (= (len v) 8) (cons (nth 6 v) (nth 7 v)) nil)))
+      (sync (sync! d rt verb (car v)))
+      (prepare (prepare! d rt verb v))
+      (kv-put (transfer! d rt verb (car v) 0 (nth 1 v) 0 (nth 2 v) (nth 3 v) (drop-first 5 v)))
+      (kv-get (transfer! d rt verb (car v) 1 (nth 2 v) (nth 1 v) (nth 3 v) (nth 4 v) (drop-first 6 v)))
+      (kv-done (kv-done! d rt verb (car v) (nth 1 v)))
+      (dkv-start (dkv-start! d rt verb (car v) (nth 1 v) (nth 2 v)))
+      (dkv-put (transfer! d rt verb (car v) 3 (nth 1 v) (nth 2 v) (nth 3 v) (nth 4 v) (drop-first 6 v)))
+      (else (transfer! d rt verb (car v) 4 0 0 (nth 1 v) (nth 2 v) (drop-first 4 v)))))
+  ;; Run one request of the calling session. args exclude the protocol version, the request id and the verb. The code
+  ;; UNKNOWN means that another module owns the verb.
+  (def (dispatch! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (verb str) (args (list str))) -> t/Out !e
+    (let* ((row (find-verb verb (verbs))) (v (if row (parse-args (Verb-tag row) (Verb-kinds row) args) nil)))
+      (cond
+        ((null row) (t/fail rt "UNKNOWN" 0 verb))
+        ((null v) (t/fail rt "ERR_PARSE" 0 (cat verb " expects " (Verb-usage row))))
+        ((t/poisoned? rt) (t/fail rt "ERR_SESSION_POISONED" (t/Sess-poison (t/Rt-sess rt)) "session is poisoned"))
+        (t (route! d rt verb (Verb-tag row) v)))))
+  ;; Repeat a request until it is no longer blocked.
+  (def (run! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (verb str) (args (list str))) -> t/Out !e
+    (let ((r (dispatch! d rt verb args)))
+      (if (not (t/held? r)) r (t/then (rt1 _) (t/host! d (t/Out-rt r) (t/Pause)) (run! d rt1 verb args)))))
+  ;; Advance the workers of one group as far as its peers allow.
+  (def (pump! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (pg int)) -> t/Out !e (lane/pump! d rt pg))
+
+  ;; Close a group of the calling session and free its channel. Repeat it while it returns WAIT. A live capture,
+  ;; or a capture query that fails, refuses it and changes nothing. After any other result the group is gone, and an
+  ;; error says that a lane had faulted or that memory had to be kept because the context is lost.
+  (def (close-group! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (pg int)) -> t/Out !e
+    (let ((g (t/group-of rt pg)) (verb "close"))
+      (cond
+        ((null g) (t/fail rt "ERR_INVALID_ARG" 0 (cat "invalid or inactive pg_id " (str pg))))
+        ((not (= (t/Group-owner g) (t/Sess-id (t/Rt-sess rt)))) (foreign rt verb pg))
+        (t (t/then (rt1 _) (if (or (t/poisoned? rt) (not (t/Sess-cuda (t/Rt-sess rt)))) (t/ok rt nil)
+                             (no-capture! d rt verb))
+             (let* ((c (t/chan-of rt1 pg)) (rt2 (abandon rt1 g)) (old (if c (t/Chan-fin c) nil))
+                    (fin (if (and c (t/faulted? c))
+                           (t/make-Fin "ERR_DIST_TIMEOUT" 0 "channel closed after a fault" nil nil)
+                           (t/make-Fin "" 0 "" nil nil)))
+                    (r (cond ((null c) (t/ok rt2 nil))
+                         ((and old (eq (t/Chan-state c) 'drain))
+                          (setup/drain! d (t/put-chan rt2 pg
+                                            (t/Chan-with-fin c (t/make-Fin (t/Fin-code old) (t/Fin-status old)
+                                                                 (t/Fin-msg old) nil nil))) g))
+                         (t (setup/retire! d rt2 g fin)))))
+               (if (t/held? r) r (t/make-Out (t/drop-group (t/Out-rt r) pg) (t/Out-code r) (t/Out-status r)
+                                   (t/Out-msg r) nil)))))))))

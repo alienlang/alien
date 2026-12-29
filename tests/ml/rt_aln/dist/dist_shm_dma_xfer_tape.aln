@@ -1,0 +1,307 @@
+;;; Call tapes of dist_shm_dma_xfer for comparison with C. Each suite drives the shipped dispatcher over a grid of
+;;; ranks, shapes, generations and failing calls, and prints one line per driver call and one per result. The compiled
+;;; ext/ml/rt_dist_shm_dma.h prints the same grid; the test keeps the SHA-256 of that text.
+(module dist_shm_dma_xfer_tape
+  (import dist_shm_dma_xfer_types :as t)
+  (import dist_shm_dma_xfer_ops :as o)
+  (import dist_shm_dma_xfer :as x)
+  (export suite suite-names)
+
+  ;; Cookie of the recorder: lines in reverse, stream calls so far, and the number of the call that must fail.
+  (struct Tape (lines (list str)) (calls int) (fail int))
+  (struct Rec (unused int))
+  (def- line ((c Tape) (xs (list any))) -> Tape (Tape-with-lines c (cons (join xs) (Tape-lines c))))
+  (def- join ((xs (list any))) -> str
+    (cond
+      ((null xs) "")
+      ((null (cdr xs)) (str (car xs)))
+      (t (cat (str (car xs)) " " (join (cdr xs))))))
+  (def- hi () -> int 9223372036854775808)
+  (def- sid ((s int)) -> int (- s (hi) 1))
+  (def- text-of ((op t/CudaOp)) -> (list any)
+    (match op
+      ((t/Upload h d n s) (list "U" h d n (sid s))) ((t/Download d h n s) (list "D" d h n (sid s)))
+      ((t/CopyLocal d h n s) (list "L" d h n (sid s)))
+      ((t/Write64 s a v) (list "S" (sid s) a v)) ((t/Wait64 s a v) (list "W" (sid s) a v))
+      ((t/EventWait s e) (list "E" (sid s) e)) ((t/EventRecord e s) (list "R" e (sid s))) (_ nil)))
+  (def- on-cuda ((c Tape) (op t/CudaOp)) -> t/Reply
+    (let ((w (text-of op)))
+      (if (null w) (t/make-Reply 0 0 "" c)
+        (let ((n (+ 1 (Tape-calls c))))
+          (t/make-Reply (if (= n (Tape-fail c)) 1 0) 0 "" (Tape-with-calls (line c w) n))))))
+  (def- on-net ((c Tape) (op t/NetOp)) -> t/Reply
+    (match op
+      ((t/Collective _ kind a b n dt mode _ _)
+       (let ((whole (or (eq kind 'gather) (eq kind 'scatter))))
+         (t/make-Reply 0 0 ""
+           (if (and (= n 0) (not whole)) c
+             (line c (list "N" (if whole kind 'reduce) a b n (if (= dt 0) "f32" "bf16")
+                       (cond ((eq kind 'gather) 0) ((= mode 1) "sum") (t "avg"))))))))
+      (_ (t/make-Reply 0 0 "" c))))
+  (impl (t/XferDriver Rec !pure)
+    (def cuda-op ((d Rec) (c any) (op t/CudaOp)) -> t/Reply (on-cuda c op))
+    (def os-op ((d Rec) (c any) (op t/OsOp)) -> t/Reply (t/make-Reply 38 0 "" c))
+    (def net-op ((d Rec) (c any) (op t/NetOp)) -> t/Reply (on-net c op))
+    (def host-op ((d Rec) (c any) (op t/HostOp)) -> t/Reply (t/make-Reply 0 0 "" c)))
+
+  ;; ---- fixtures ----
+
+  (def- src () -> int 13835058055282167808)
+  (def- dst () -> int 14987979559889018880)
+  (def- event-map ((i int)) -> (map int int) (if (= i 0) (map) (put (event-map (- i 1)) i (+ (hi) 5000 i))))
+  (def- lanes ((ks (list sym)) (i int)) -> (map sym int)
+    (if (null ks) (map) (put (lanes (cdr ks) (+ i 1)) (car ks) (+ (hi) 1 i))))
+  (def- on ((n int)) -> t/Queue (t/make-Queue n 0 0 (map) nil nil t))
+  (def- tens ((p int) (n int) (dt int)) -> t/Tensor (t/make-Tensor p n dt t))
+  (def- sess ((xs (map int t/Tensor))) -> t/Sess (t/make-Sess 1 t 0 55 (t/make-Env nil nil t t) xs (event-map 63)))
+  ;; A ready channel of rank r of w, as setup leaves it.
+  (def- ready ((w int) (r int)) -> t/Chan
+    (t/Chan-with-rs (t/Chan-with-streams
+                      (t/Chan-with-seg (t/new-chan 'ready 1 r w)
+                        (t/make-Seg "" nil 10376293541461622784 0 t 11529215046068469760))
+        (lanes (t/stream-keys) 0)) (on 512)))
+  (def- base ((c Tape) (w int) (r int) (ms int) (xs (map int t/Tensor)) (ch t/Chan)) -> t/Rt
+    (t/put-chan (t/Out-rt (t/attach-group (t/new-rt (Tape-with-calls (Tape-with-fail c 0) 0) (sess xs)) 0 9 r w ms t))
+      0 ch))
+  (def- tape ((rt t/Rt)) -> Tape (t/Rt-cookie rt))
+  (def- say ((rt t/Rt) (xs (list any))) -> t/Rt (t/Rt-with-cookie rt (line (tape rt) xs)))
+  (def- failing ((rt t/Rt) (k int)) -> t/Rt (t/Rt-with-cookie rt (Tape-with-calls (Tape-with-fail (tape rt) k) 0)))
+  (def- run ((rt t/Rt) (verb str) (args (list any))) -> t/Rt
+    (let ((o (x/dispatch! (make-Rec 0) rt verb (strs args))))
+      (say (t/Out-rt o) (list (cat "= " (t/Out-code o) "|" (t/Out-msg o))))))
+  (def- strs ((xs (list any))) -> (list str) (if (null xs) nil (cons (str (car xs)) (strs (cdr xs)))))
+  (def- pair-of ((a t/Tensor) (b t/Tensor)) -> (map int t/Tensor) (put (put (map) 1 a) 2 b))
+  (def- chan ((rt t/Rt)) -> t/Chan (or (t/chan-of rt 0) (t/new-chan 'failed 0 0 0)))
+  ;; Fold f over the numbers from a below b, or over a list.
+  (def- each ((a int) (b int) (c Tape) (f (fn (Tape int) Tape !pure))) -> Tape
+    (if (>= a b) c (each (+ a 1) b (funcall f c a) f)))
+  (def- over ((xs (list any)) (c Tape) (f (fn (Tape any) Tape !pure))) -> Tape
+    (if (null xs) c (over (cdr xs) (funcall f c (car xs)) f)))
+  (def- pick ((i int) (xs (list any))) -> any (if (= i 0) (car xs) (pick (- i 1) (cdr xs))))
+  (def- bool01 ((b any)) -> int (if b 1 0))
+
+  ;; ---- suites ----
+
+  (def- ag-suite ((c0 Tape)) -> Tape
+    (each 2 9 c0 (lambda ((c1 Tape) (w int)) -> Tape (each 0 w c1 (lambda ((c2 Tape) (r int)) -> Tape
+      (each 0 4 c2 (lambda ((c3 Tape) (b int)) -> Tape (each 0 6 c3 (lambda ((c Tape) (g int)) -> Tape
+        (if (and (> b 1) (> g 3)) c
+          (let* ((n (pick b '(16 4194304 4194320 20971552))) (dt (* 8 (mod b 2)))
+                 (rt (run (base c w r 5000 (pair-of (tens (src) n dt) (tens (dst) (* n w) dt))
+                            (t/Chan-with-ag-seq (ready w r) (pick g '(0 1 3 4 7 100))))
+                       "SHM_DMA_AG_ASYNC" (list 0 1 2 (mod g 2) g))))
+            (tape (say rt (list "G" (t/Chan-ag-seq (chan rt))))))))))))))))
+  (def- say-job ((rt t/Rt)) -> t/Rt
+    (let* ((q (t/Chan-rs (chan rt))) (n (t/Queue-tail q)))
+      (if (= n 0) rt
+        (match (get (t/Queue-slots q) (- n 1))
+          ((t/RsJob first chunks bytes chunk mode half ms)
+           (say rt (list "J" first chunks bytes chunk mode (bool01 half) ms (t/Chan-rs-seq (chan rt)))))
+          (_ rt)))))
+  (def- rs-suite ((c0 Tape)) -> Tape
+    (let ((half (each 2 9 c0 (lambda ((c1 Tape) (w int)) -> Tape (each 0 w c1 (lambda ((c2 Tape) (r int)) -> Tape
+                  (each 0 5 c2 (lambda ((c3 Tape) (b int)) -> Tape (each 0 4 c3 (lambda ((c Tape) (g int)) -> Tape
+                    (if (and (= b 4) (> g 1)) c
+                      (let* ((n (pick b '(16 48 1048576 1048592 9437184))) (dt (* 8 (mod b 2))))
+                        (tape (say-job (run (base c w r (if (= g 0) 0 5000)
+                                              (pair-of (tens (src) (* n w) dt) (tens (dst) n dt))
+                                              (t/Chan-with-rs-seq (ready w r) (pick g '(0 7 8 100))))
+                                         "SHM_DMA_RS_ASYNC" (list 0 1 2 (mod g 2) g))))))))))))))))
+      (each 2 9 half (lambda ((c1 Tape) (w int)) -> Tape (over (list 0 (- w 1)) c1 (lambda ((c2 Tape) (r any)) -> Tape
+        (each 0 8 c2 (lambda ((c3 Tape) (b int)) -> Tape (each 0 2 c3 (lambda ((c Tape) (m int)) -> Tape
+          (let* ((n (pick b '(262144 262160 524288 524304 4194304 4194320 16777216 16777232))) (dt (* 8 (mod b 2)))
+                 (es (if (= dt 0) 4 2)))
+            (tape (say-job (run (base c w r 77 (pair-of (tens (src) (+ n 64) dt) (tens (dst) (+ n 64) dt))
+                                  (t/Chan-with-rs-seq (ready w r) 5))
+                             "SHM_DMA_AR_ASYNC" (list 0 1 2 (pick m '("sum" "mean")) 0 0 (/ 32 es)
+                                                  (/ n es))))))))))))))))
+
+  (def- one ((c Tape) (w int) (a t/Tensor) (b t/Tensor) (verb str) (args (list any))) -> Tape
+    (tape (run (base c w 0 5000 (pair-of a b) (ready w 0)) verb args)))
+  (def- shape-pairs ((c0 Tape) (w int) (dt int) (es int)) -> Tape
+    (let ((ns '(0 4 6 7 96 65532 65536 65540)))
+      (over ns c0 (lambda ((c1 Tape) (i any)) -> Tape (over ns c1 (lambda ((c Tape) (j any)) -> Tape
+        (let* ((a (tens (src) (* i es) dt)) (b (tens (dst) (* j es) dt))
+               (c2 (one (line c (list "a" w dt i j)) w a b "SHM_DMA_AG_ASYNC" (list 0 1 2 0 0)))
+               (c3 (one (one c2 w a b "SHM_DMA_RS_ASYNC" (list 0 1 2 0 0)) w a b "SHM_DMA_AR_ASYNC"
+                     (list 0 1 2 "sum" 0 0))))
+          (if (= i j) (one c3 w a b "SHM_DMA_AR_ASYNC" (list 0 1 2 "mean" 0 0 0 i)) c3))))))))
+  (def- slices ((c0 Tape) (w int) (dt int) (es int)) -> Tape
+    (each 0 6 c0 (lambda ((c1 Tape) (i int)) -> Tape (each 0 5 c1 (lambda ((c Tape) (j int)) -> Tape
+      (one (line c (list "s" w i j)) w (tens (src) (* 65540 es) dt) (tens (dst) (* 65536 es) dt) "SHM_DMA_AR_ASYNC"
+        (list 0 1 2 "mean" 0 0 (pick i '(-1 0 4 90 65536 9223372036854775807))
+          (pick j '(-1 0 4 65536 9223372036854775807)))))))))
+  (def- shape-suite ((c0 Tape)) -> Tape
+    (let* ((c1 (over '(1 2 3 8 9 256) c0
+                 (lambda ((c1 Tape) (w any)) -> Tape (over '(0 8) c1 (lambda ((c Tape) (dt any)) -> Tape
+                 (let ((es (if (= dt 0) 4 2)))
+                   (one (slices (shape-pairs c w dt es) w dt es) w (tens (src) 0 dt) (tens (dst) 0 dt)
+                     "SHM_DMA_RS_ASYNC" (list 0 1 1 0 0))))))))
+           (c2 (over '("sum" "mean" "max" "su" "summ" "meanx" "SUM") c1 (lambda ((c Tape) (s any)) -> Tape
+                 (one c 2 (tens (src) 4096 0) (tens (dst) 4096 0) "SHM_DMA_AR_ASYNC" (list 0 1 2 s 0 0)))))
+           (evs '(-1 0 1 63 64))
+           (c3 (over evs c2 (lambda ((c3 Tape) (a any)) -> Tape (over evs c3 (lambda ((c Tape) (b any)) -> Tape
+                 (one c 2 (tens (src) 16 0) (tens (dst) 32 0) "SHM_DMA_AG_ASYNC" (list 0 1 2 a b))))))))
+      (over '((0 0 nil) (8 0 t) (4 4 t) (7 7 t)) c3 (lambda ((c Tape) (q any)) -> Tape
+        (one c 2 (t/make-Tensor (src) 16 (car q) (pick 2 q)) (tens (dst) 32 (pick 1 q)) "SHM_DMA_AG_ASYNC"
+          (list 0 1 2 0 0))))))
+
+  (def- again ((rt t/Rt) (bad bool) (verb str) (args (list any))) -> Tape
+    (tape (if bad (run (run rt verb args) verb args) rt)))
+  (def- fail-suite ((c0 Tape)) -> Tape
+    (let ((c1 (each 1 41 c0 (lambda ((c Tape) (k int)) -> Tape
+                (let* ((rt0 (base c 3 1 5000 (put
+                                               (put (pair-of (tens (src) 4194320 0) (tens (dst) 12582960 0)) 3
+                                                 (tens (src) 16 0)) 4 (tens (dst) 48 0))
+                              (t/Chan-with-ag-seq (ready 3 1) 4)))
+                       (rt (run (failing rt0 k) "SHM_DMA_AG_ASYNC" (list 0 1 2 1 2)))
+                       (bad (t/Chan-ag-fault (chan rt))))
+                  (again (failing (say rt (list "F" (bool01 bad) (t/Chan-ag-seq (chan rt)))) 0) bad "SHM_DMA_AG_ASYNC"
+                    (list 0 3 4 0 0)))))))
+      (each 1 25 c1 (lambda ((c2 Tape) (k int)) -> Tape (each 0 2 c2 (lambda ((c Tape) (m int)) -> Tape
+        (let* ((verb (if (= m 0) "SHM_DMA_RS_ASYNC" "SHM_DMA_AR_ASYNC"))
+               (args (if (= m 0) (list 0 1 2 1 2) (list 0 1 2 "sum" 1 2)))
+               (rt0 (base c 3 1 5000 (if (= m 0) (pair-of (tens (src) 3145776 0) (tens (dst) 1048592 0))
+                                       (pair-of (tens (src) 262144 0) (tens (dst) 262144 0)))
+                      (ready 3 1)))
+               (rt (run (failing rt0 k) verb args)) (q (t/Chan-rs (chan rt))) (bad (t/Queue-fault q)))
+          (again (failing (say rt (list "F" (bool01 bad) (t/Chan-rs-seq (chan rt)) (t/Queue-tail q))) 0) bad verb
+            args))))))))
+
+  (def- cp-verb ((op int)) -> str
+    (pick op '("SHM_CP_KV_PUT" "SHM_CP_KV_GET" "SHM_CP_KV_DONE" "SHM_CP_DKV_PUT" "SHM_CP_DKV_GET")))
+  (def- cp-args ((op int) (a int) (b int) (w int) (d int) (n int)) -> (list any)
+    (let ((hs (take n '(1 2 3 4))))
+      (case op (0 (append (list 0 a w d n) hs)) (1 (append (list 0 b a w d n) hs)) (2 (list 0 a))
+        (3 (append (list 0 a b w d n) hs)) (else (append (list 0 w d n) hs)))))
+  (def- take ((n int) (xs (list any))) -> (list any)
+    (if (or (= n 0) (null xs)) nil (cons (car xs) (take (- n 1) (cdr xs)))))
+  (def- cp-tens ((i int) (bad int)) -> (map int t/Tensor)
+    (if (= i 5) (map)
+      (let ((rest (cp-tens (+ i 1) bad)))
+        (if (and (= bad 3) (= i 4)) rest
+          (put rest i (t/make-Tensor (+ (src) (* 65536 i)) (if (and (= bad 4) (= i 4)) 8192 (* 1024 i))
+                        (if (and (= bad 1) (= i 3)) 8 0) (not (and (= bad 2) (= i 2)))))))))
+  (def- cp-chan ((ch t/Chan) (kv int) (dkv int) (g0 int) (g1 int) (seq int) (gen int)) -> t/Chan
+    (t/Chan-with-cp ch (t/make-Cp 'ready (t/make-Seg "" nil 12682136550675316736 0 t 0) kv dkv
+                         (put (put (map) 0 g0) 1 g1) seq gen 0 (on 32))))
+  (def- say-cp ((rt t/Rt)) -> t/Rt
+    (let ((cp (t/Chan-cp (chan rt))))
+      (say rt (list "C" (get (t/Cp-puts cp) 0) (get (t/Cp-puts cp) 1) (t/Cp-seq cp) (t/Cp-gen cp)
+                (bool01 (t/Queue-fault (t/Cp-queue cp)))))))
+  (def- gens () -> (list any) '(0 1 2 9 9223372036854775806 9223372036854775807))
+  (def- cp-grid ((c0 Tape)) -> Tape
+    (over '(2 5 8) c0 (lambda ((c1 Tape) (w any)) -> Tape
+                        (each 0 w c1 (lambda ((c2 Tape) (r int)) -> Tape
+                                       (each 0 5 c2 (lambda ((c3 Tape) (op int)) -> Tape
+      (each -1 (+ w 1) c3 (lambda ((c4 Tape) (a int)) -> Tape (each -1 (+ w 1) c4 (lambda ((c5 Tape) (b int)) -> Tape
+        (if (or (and (or (= op 0) (= op 2) (= op 4)) (not (= b 0))) (and (= op 4) (not (= a 0)))) c5
+          (each 0 6 c5 (lambda ((c Tape) (g int)) -> Tape
+            (let ((v (pick g (gens))))
+              (tape (say-cp (run (base c w r 5000 (cp-tens 1 0)
+                                   (cp-chan (ready w r) 12288 16384 v (pick (mod (+ g 1) 6) (gens)) v v)) (cp-verb op)
+                              (cp-args op a b (mod g 2) (if (>= (mod g 4) 2) 2 0)
+                                (if (= (mod g 2) 1) 4 2))))))))))))))))))))
+  (def- cp-tensors ((c0 Tape)) -> Tape
+    (each 0 5 c0 (lambda ((c1 Tape) (op int)) -> Tape (each 0 5 c1 (lambda ((c2 Tape) (n int)) -> Tape
+      (if (if (= op 2) (not (= n 0)) (or (= n 0) (and (> op 2) (= (mod n 2) 1)))) c2
+        (each 0 5 c2 (lambda ((c Tape) (bad int)) -> Tape
+          (tape (say-cp (run (base c 3 2 5000 (cp-tens 1 bad) (cp-chan (ready 3 2) 12288 12288 3 3 3 3)) (cp-verb op)
+                          (cp-args op (if (= op 3) 1 0) 1 0 (if (= bad 1) 64 0) n))))))))))))
+  (def- cp-fails ((c0 Tape)) -> Tape
+    (each 0 5 c0 (lambda ((c1 Tape) (op int)) -> Tape (each 1 10 c1 (lambda ((c Tape) (k int)) -> Tape
+      (let* ((args (cp-args op (if (= op 3) 1 0) 1 1 2 4))
+             (rt (say-cp (run (failing (base c 3 2 5000 (cp-tens 1 0) (cp-chan (ready 3 2) 12288 12288 3 3 3 3)) k)
+                           (cp-verb op) args))))
+        (again (failing rt 0) (t/Queue-fault (t/Cp-queue (t/Chan-cp (chan rt)))) (cp-verb op) args)))))))
+  (def- cp-starts ((c0 Tape)) -> Tape
+    (each -1 5 c0 (lambda ((c1 Tape) (s int)) -> Tape
+                    (over '(18446744073709551615 0 1 256 768 769 1152921504606846976 9223372036854775807) c1
+                      (lambda ((c2 Tape) (u any)) -> Tape
+      (over (gens) c2 (lambda ((c Tape) (g any)) -> Tape
+        (let* ((rt (say-cp (run (base c 4 1 5000 (map)
+                                  (cp-chan (ready 4 1) 4096 12288 0 0 (mod g 4611686018427387904) g))
+                             "SHM_CP_DKV_START" (list 0 s u)))))
+          (match (get-or (t/Queue-slots (t/Cp-queue (t/Chan-cp (chan rt)))) 0 nil)
+            ((t/CpJob gen steps unit from ms) (tape (say rt (list "K" gen steps unit from ms))))
+            (_ (tape rt)))))))))))
+  (def- cp-suite ((c Tape)) -> Tape (cp-starts (cp-fails (cp-tensors (cp-grid c)))))
+
+  ;; Worker actions as the C words op, flag, dev, host, n.
+  (def- act-text ((a t/Act)) -> (list any)
+    (match a
+      ((t/Await off mask want) (list 0 0 off mask want)) ((t/Publish off v) (list 1 0 off 0 v))
+      ((t/Wipe off n) (list 4 0 off 0 n))
+      ((t/Fold xs dst n half _) (append (list 2 0 0 dst (/ n (if half 2 4))) xs))
+      ((t/Add dst src n fresh) (list 3 (bool01 fresh) dst src (/ n 4)))))
+  (def- say-acts ((c Tape) (xs (list t/Act))) -> Tape
+    (over xs (line c (list "n" (len xs))) (lambda ((c1 Tape) (a any)) -> Tape (line c1 (act-text a)))))
+  (def- rs-job ((c Tape) (ch t/Chan) (j t/Job) (k int)) -> (pair Tape t/Chan)
+    (let* ((p (o/rs-acts ch j k)) (c1 (say-acts c (car p))) (ch1 (t/Chan-with-rs-last ch (cdr p))))
+      (if (null (car p)) (cons c1 ch1) (rs-job c1 ch1 j (+ k 1)))))
+  (def- rs-jobs ((c Tape) (ch t/Chan) (first int) (j int)) -> Tape
+    (if (= j 18) c
+      (let* ((n (pick (mod j 9) '(16 48 112 128 448 512 1040 1048576 1048592)))
+             (chunk (if (= (mod j 2) 1) 1048576 131072)) (cnt (/ (+ n (- chunk 1)) chunk))
+             (p (rs-job c ch (t/RsJob first cnt n chunk (mod (+ j (/ j 9)) 3) (= (mod j 4) 1) 5) 0)))
+        (rs-jobs (car p) (cdr p) (+ first cnt) (+ j 1)))))
+  (def- cp-job ((c Tape) (ch t/Chan) (j t/Job) (k int)) -> Tape
+    (let* ((xs (o/cp-acts ch j k)) (c1 (say-acts c xs))) (if (null xs) c1 (cp-job c1 ch j (+ k 1)))))
+  (def- work-suite ((c0 Tape)) -> Tape
+    (each 2 9 c0 (lambda ((c1 Tape) (w int)) -> Tape (each 0 w c1 (lambda ((c2 Tape) (r int)) -> Tape
+      (let ((ch (cp-chan (ready w r) 8192 4096 0 0 0 0)))
+        (each 1 w (rs-jobs c2 ch 1 0) (lambda ((c3 Tape) (steps int)) -> Tape
+                                        (each 1 3 c3 (lambda ((c4 Tape) (gen int)) -> Tape
+          (each 0 3 c4 (lambda ((c Tape) (from int)) -> Tape
+                         (cp-job c ch (t/CpJob gen steps 256 from 5) 0)))))))))))))
+
+  ;; Segment sizes, and the pages that each rank touches first.
+  (def- say-ranges ((c0 Tape) (xs (list any))) -> Tape
+    (over xs c0 (lambda ((c Tape) (q any)) -> Tape (line c (list (car q) (cdr q))))))
+  (def- range-suite ((c0 Tape)) -> Tape
+    (each 2 9 c0 (lambda ((c1 Tape) (w int)) -> Tape
+      (each 0 w (line c1 (list "T" w (o/segment-bytes w) (o/cp-bytes w 8192 12288)))
+        (lambda ((c Tape) (r int)) -> Tape
+        (say-ranges (say-ranges (line c (list "r" r)) (o/main-ranges w r)) (o/cp-ranges w r 8192 12288)))))))
+
+  (def- shown ((xs (list str))) -> str (if (null xs) "" (cat " [" (car xs) "]" (shown (cdr xs)))))
+  (def- ask ((c Tape) (verb str) (xs (list str))) -> Tape
+    (let* ((rt (t/new-rt (line c (list (cat verb (shown xs)))) (sess (map))))) (tape (run rt verb xs))))
+  (def- set-at ((xs (list str)) (i int) (s str)) -> (list str)
+    (if (= i 0) (cons s (cdr xs)) (cons (car xs) (set-at (cdr xs) (- i 1) s))))
+  (def- odd-words () -> (list any)
+    '("" "-" "+1" "-0" "00" "007" " 1" "1 " "1x" "-1" "1" "3" "4" "5" "15" "16" "2147483647" "2147483648"
+      "-2147483648" "-2147483649" "4294967296"
+      "9223372036854775807" "9223372036854775808" "-9223372036854775808" "-9223372036854775809" "18446744073709551615"
+      "18446744073709551616"
+      "99999999999999999999999" "0.5" "sum"))
+  (def- parse-rows () -> (list any)
+    '(("SHM_DMA_AG_ASYNC" "0" "1" "2" "0" "0") ("SHM_DMA_RS_ASYNC" "0" "1" "2" "0" "0")
+      ("SHM_DMA_AR_ASYNC" "0" "1" "2" "sum" "0" "0")
+      ("SHM_DMA_AR_ASYNC" "0" "1" "2" "mean" "0" "0" "0" "16") ("SHM_DMA_SYNC" "0") ("SHM_CP_PREPARE" "0" "8" "8")
+      ("SHM_CP_KV_PUT" "0" "0" "0" "0" "2" "5" "6") ("SHM_CP_KV_GET" "0" "1" "0" "0" "0" "1" "5")
+      ("SHM_CP_KV_DONE" "0" "0") ("SHM_CP_DKV_START" "0" "1" "8")
+      ("SHM_CP_DKV_PUT" "0" "1" "1" "0" "0" "2" "5" "6") ("SHM_CP_DKV_PUT" "0" "1" "1" "0" "0" "4" "5" "6" "7" "8")
+      ("SHM_CP_DKV_GET" "0" "0" "0" "2" "5" "6") ("SHM_CP_DKV_PUT" "0" "1" "1" "0" "0" "3" "5" "6" "7")
+      ("SHM_CP_DKV_GET" "0" "0" "0" "3" "5" "6" "7")))
+  (def- parse-suite ((c0 Tape)) -> Tape
+    (let ((c1 (over (parse-rows) c0 (lambda ((c Tape) (row any)) -> Tape
+                (let* ((verb (car row)) (xs (cdr row)) (n (len xs))
+                       (c1 (each 0 n (ask c verb xs) (lambda ((c Tape) (m int)) -> Tape (ask c verb (take m xs)))))
+                       (c2 (over '(("1") ("1" "1") ("1" "1" "1")) c1
+                             (lambda ((c Tape) (more any)) -> Tape (ask c verb (append xs more))))))
+                  (each 0 n c2 (lambda ((c Tape) (i int)) -> Tape
+                                 (over (odd-words) c (lambda ((c Tape) (s any)) -> Tape
+                                                       (ask c verb (set-at xs i s)))))))))))
+      (over '("SHM_DMA_AG" "SHM_DMA_AG_ASYNCX" "shm_dma_sync" "SHM_CP_KV" "SHM_BIN_UPLOAD" "SHM_CREATE") c1
+        (lambda ((c Tape) (v any)) -> Tape (ask c v (list "0"))))))
+
+  (def suite-names () -> (list str) '("ag" "rs" "shape" "fail" "cp" "work" "ranges" "parse"))
+  ;; Whole text of one suite.
+  (def suite ((name str)) -> str
+    (let* ((c (make-Tape nil 0 0))
+           (d (cond ((equal name "ag") (ag-suite c)) ((equal name "rs") (rs-suite c))
+                ((equal name "shape") (shape-suite c)) ((equal name "fail") (fail-suite c))
+                ((equal name "cp") (cp-suite c)) ((equal name "work") (work-suite c))
+                ((equal name "ranges") (range-suite c)) (t (parse-suite c)))))
+      (cat (string-join (reverse (Tape-lines d)) "\n") "\n"))))

@@ -2,7 +2,7 @@
 ;;; records with their votes, the worker job records and the rank-ordered host reduction.
 ;;;
 ;;; Scope: bytes in, bytes out. Creating or mapping a segment, exchanging records and running a collective stay
-;;; in the C header until follow-up changes port them. Nothing imports this module yet.
+;;; in the C header until follow-up changes port them. dist_shm_dma_xfer imports this module.
 ;;;
 ;;; Buffers are byte strings, so NaN payloads and signed zeros never pass through decimal text.
 (module dist_shm_dma_codec
@@ -183,21 +183,36 @@
       (8 (if (nan32? u) (fxor (fxshr u 16) 64) (round-even u 16)))
       (7 (f32-to-f16 u))
       (else u)))
+  ;; Whole-word reads and writes: one element is two or four bytes, so the loop below never
+  ;; recurses per byte, never recomputes the element size, and never redrives the mean reciprocal.
+  (def- read-u16 ((row str) (boff i64)) -> i64
+    (fx+ (byte row boff) (fxshl (byte row (fx+ boff 1)) 8)))
+  (def- read-u32 ((row str) (boff i64)) -> i64
+    (fx+ (byte row boff)
+      (fx+ (fxshl (byte row (fx+ boff 1)) 8)
+        (fx+ (fxshl (byte row (fx+ boff 2)) 16) (fxshl (byte row (fx+ boff 3)) 24)))))
+  (def- read-elem ((row str) (boff i64) (es int)) -> i64
+    (if (= es 4) (read-u32 row boff) (read-u16 row boff)))
   ;; Fold ranks i and up into acc in rank order.
-  (def- fold-ranks ((rows (vec str)) (i i64) (off int) (dt int) (op int) (acc i64)) -> i64
+  (def- fold-ranks ((rows (vec str)) (i i64) (boff i64) (dt int) (op int) (es int) (acc i64)) -> i64
     (if (= i (len rows)) acc
-      (let ((v (widen (index (read-le (at rows i) off (p/width dt))) dt)))
-        (fold-ranks rows (fx+ i 1) off dt op (if (= op 2) (f32-max acc v) (f32-add acc v))))))
-  ;; Multiply by the FP32 reciprocal of the rank count, as the C mean does.
-  (def- scale-mean ((u i64) (w i64)) -> i64
-    (cond ((fx= w 1) u) ((nan32? u) (fxor u 4194304))
-      (t (f64->f32-bits (f64* (f32-bits->f64 u) (f32-bits->f64 (f64->f32-bits (f64/ 1.0 (f64 w)))))))))
+      (let ((v (widen (read-elem (at rows i) boff es) dt)))
+        (fold-ranks rows (fx+ i 1) boff dt op es (if (= op 2) (f32-max acc v) (f32-add acc v))))))
+  ;; Multiply by the FP32 reciprocal of the rank count, as the C mean does. recip is that
+  ;; reciprocal once per call, not once per element.
+  (def- scale-mean ((u i64) (recip f64)) -> i64
+    (cond ((nan32? u) (fxor u 4194304))
+      (t (f64->f32-bits (f64* (f32-bits->f64 u) recip)))))
   ;; Reduce and append the elements from off to n.
-  (def- reduce-from ((rows (vec str)) (off int) (n int) (dt int) (op int) (out !strbuf)) -> str
+  (def- reduce-from ((rows (vec str)) (row0 str) (off int) (n int) (dt int) (op int) (es int) (recip f64)
+                     (out !strbuf)) -> str
     (if (>= off n) (strbuf-to-str out)
-      (let* ((es (p/width dt)) (sum (fold-ranks rows 1 off dt op (widen (index (read-le (at rows 0) off es)) dt))))
-        (reduce-from rows (+ off es) n dt op
-          (push-le out (narrow (if (= op 1) (scale-mean sum (len rows)) sum) dt) es)))))
+      (let* ((boff (index off))
+             (sum (fold-ranks rows 1 boff dt op es (widen (read-elem row0 boff es) dt)))
+             (scaled (if (and (= op 1) (not (= (len rows) 1))) (scale-mean sum recip) sum))
+             (elem (narrow scaled dt))
+             ((out1 !strbuf) (if (= es 4) (strbuf-push-u32! out elem) (strbuf-push-u16! out elem))))
+        (reduce-from rows row0 (+ off es) n dt op es recip out1))))
   ;; True when every row holds exactly n bytes.
   (def- rows-sized? ((rows (vec str)) (i i64) (n int)) -> bool
     (or (= i (len rows)) (and (= (len (at rows i)) n) (rows-sized? rows (fx+ i 1) n))))
@@ -208,5 +223,6 @@
     (let ((es (p/width dt)))
       (if (or (= es 0) (< op 0) (> op 2) (< n 0) (not (= (mod n es) 0)) (< (len rows) 1) (> (len rows) 8)
               (not (rows-sized? rows 0 n))) nil
-        (reduce-from rows 0 n dt op (strbuf-new (index n))))))
+        (reduce-from rows (at rows 0) 0 n dt op es
+          (f32-bits->f64 (f64->f32-bits (f64/ 1.0 (f64 (len rows))))) (strbuf-new (index n))))))
 )
