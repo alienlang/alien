@@ -42,7 +42,8 @@
 ;; listing, exec adds `!ffi` where the Linux tool starts a shell.
 (def- all-tools () -> (list Tool)
   (let ((host "tools/cli/xa_windows_host.aln") (driver "tools/cli/xa_windows_driver.aln")
-        (scan (list (cons "lib/devtools/mod_path.aln" 'lookup) (cons "tools/run/xa_run_core.aln" 'lookup))))
+        (scan (list (cons "lib/devtools/mod_path.aln" 'lookup) (cons "lib/devtools/import_scan.aln" 'lookup)
+                    (cons "tools/run/xa_run_core.aln" 'lookup))))
     (list (make-tool "alien" scan (list host driver "tools/cli/xa_windows_cli.aln"))
           (make-tool "alien-run" scan (list host driver "tools/cli/xa_windows_run.aln"))
           (make-tool "alien-fmt" (list (cons "build/xa_fmt_all.aln" 'exec)) (list host "tools/cli/xa_windows_fmt.aln"))

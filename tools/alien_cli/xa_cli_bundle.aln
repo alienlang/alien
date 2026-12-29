@@ -1,4 +1,5 @@
 (import devtools.mod_path :as mp)
+(import devtools.import_scan :as imp)
 ;; Multi-File (import ...) Security Validator, Resolver & Bundler
 
 ;; Fold an ASCII uppercase byte (A-Z) to lowercase (a-z).
@@ -1186,41 +1187,6 @@
            (fx>= (bytes-find-byte s 0 92) 0)
            (fx>= (xac-find-import-pos s 0 (len s)) 0))))
 
-;; Check whether a byte is a valid leading character of a dotted module path segment (letter or underscore).
-(def xac-mod-seg-start-p ((c i64)) -> bool
-  (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
-
-;; Check whether a byte is valid inside a module path segment (alphanumeric, underscore, or hyphen).
-(def xac-mod-seg-char-p ((c i64)) -> bool
-  (or (xac-mod-seg-start-p c) (and (fx>= c 48) (fx<= c 57)) (fx= c 45)))
-
-;; Validate dot-separated module segments (at most 8 segments, no empty segments, safe identifier charset).
-(def xac-valid-mod-name-loop ((s str) (i i64) (n i64) (seg-len i64) (seg-cnt i64)) -> bool
-  (if (fx>= i n)
-    (and (fx> seg-len 0) (fx<= seg-cnt 8))
-    (let ((c (at s i)))
-      (cond
-        ((fx= c 46)
-         (if (or (fx= seg-len 0) (fx>= seg-cnt 8))
-           nil
-           (xac-valid-mod-name-loop s (fx+ i 1) n 0 (fx+ seg-cnt 1))))
-        ((fx= seg-len 0)
-         (if (xac-mod-seg-start-p c)
-           (xac-valid-mod-name-loop s (fx+ i 1) n 1 seg-cnt)
-           nil))
-        ((xac-mod-seg-char-p c)
-         (xac-valid-mod-name-loop s (fx+ i 1) n (fx+ seg-len 1) seg-cnt))
-        (t nil)))))
-
-;; Enforce module name syntax (1..64 bytes, safe dotted segments) to block path traversal in (import ...).
-(def xac-valid-mod-name-p ((name any)) -> bool
-  (if (or (null name) (not (stringp name)))
-    nil
-    (let ((n (len name)))
-      (if (or (fx= n 0) (fx> n 64))
-        nil
-        (xac-valid-mod-name-loop name 0 n 0 1)))))
-
 ;; Test via sys-lstat whether a path (with trailing slashes stripped) is itself a symbolic link.
 (def xac-symlink-p ((path any)) -> bool (!fs-ro !try)
   (if (or (null path) (fx= (len path) 0) (xac-has-bad-path-ctrl-p path))
@@ -1429,97 +1395,13 @@
 (def xac-validate-lib-dir ((opts xac-Opts)) -> any (!fs-ro !try)
   (xac-validate-lib-roots (xac-lib-dirs opts)))
 
-;; Join two or more lib roots after the entry dir as `E, D1, ..., or DN` from a reversed piece list.
-(def- xac-searched-roots-loop ((dirs xac-StrList) (acc xac-StrList)) -> str
-  (if (null (cdr dirs))
-    (bytes-concat (reverse (cons (car dirs) (cons ", or " acc))))
-    (xac-searched-roots-loop (cdr dirs) (cons (car dirs) (cons ", " acc)))))
-
-;; Name the searched roots in order (`E`, `E or D`, or `E, D1, ..., or DN`) for a missing-module error.
-(def- xac-searched-roots ((entry-dir str) (lib-dirs xac-StrList)) -> str
-  (cond
-    ((null lib-dirs) entry-dir)
-    ((null (cdr lib-dirs)) (cat entry-dir " or " (car lib-dirs)))
-    (t (xac-searched-roots-loop lib-dirs (list entry-dir)))))
-
-;; Locate an imported module file with the shared lookup: the entry dir first, then each `--lib-dir` root in CLI order.
-;; Returns the search to use for the next import, and the path or an error.
-(def- xac-find-mod-file ((srch mp/Search) (mod-name str) (entry-dir str) (lib-dirs xac-StrList)) -> (pair mp/Search (xac-Tagged any)) (!fs-ro !try)
-  (if (not (xac-valid-mod-name-p mod-name))
-    (cons srch (cons 'err (cat "Security error: invalid module name: " mod-name)))
-    (let* ((r (mp/find-module srch mod-name)) (stop (mp/stop-text (cdr r))))
-      (cons (car r)
-        (if stop (cons 'err stop)
-          (match (cdr r)
-            ((mp/Found path) (cons 'ok path))
-            (_ (cons 'err (cat "Module error: module '" mod-name "' not found in "
-                               (xac-searched-roots entry-dir lib-dirs))))))))))
-
-;; Format a non-symbol (import ...) argument for security error reporting.
-(def xac-format-bad-mod-arg ((arg any)) -> str
-  (cond
-    ((stringp arg) arg)
-    ((null arg) "nil")
-    ((eq arg t) "t")
-    ((symbolp arg) (str arg))
-    (t (format-sexp arg))))
-
-;; Validate one (import <sym>) form against module naming rules and self-import cycles, deduplicating seen imports.
+;; Validate an import in the raw CLI scanner using the same rules as the parsed scanner.
 (def xac-check-import-form ((form (pair any any)) (cur-mod any) (seen-imps xac-StrSet) (imps-rev xac-StrList)) -> (xac-Result any)
-  (if (not (pairp (cdr form)))
-    (cons nil "Security error: invalid module name: ")
-    (let ((arg (cadr form)))
-      (if (not (symbolp arg))
-        (cons nil (cat "Security error: invalid module name: " (xac-format-bad-mod-arg arg)))
-        (let ((nm (str arg)))
-          (cond
-            ((not (xac-valid-mod-name-p nm))
-             (cons nil (cat "Security error: invalid module name: " nm)))
-            ((and (not (null cur-mod)) (equal nm cur-mod))
-             (cons nil (cat "Module error: circular import detected: " cur-mod " -> " cur-mod)))
-            ((has seen-imps nm) (cons t (cons seen-imps imps-rev)))
-            (t (cons t (cons (put seen-imps nm t) (cons nm imps-rev))))))))))
+  (imp/check-import-form form cur-mod seen-imps imps-rev))
 
-;; Scan direct child forms inside a (module ...) block to collect and validate its (import ...) declarations.
-(def xac-scan-mod-children ((forms any) (cur-mod any) (seen-imps xac-StrSet) (imps-rev xac-StrList)) -> (xac-Result any)
-  (if (not (pairp forms))
-    (cons t (cons seen-imps imps-rev))
-    (let ((f (car forms)))
-      (if (and (pairp f) (eq (car f) 'import))
-        (xac-let-ok ((ir (xac-check-import-form f cur-mod seen-imps imps-rev)))
-          (xac-scan-mod-children (cdr forms) cur-mod (car ir) (cdr ir)))
-        (xac-scan-mod-children (cdr forms) cur-mod seen-imps imps-rev)))))
-
-;; Walk top-level forms of a file to collect inline (module ...) names and deduplicated (import ...) dependencies.
-(def xac-scan-ast-mods-loop ((forms any) (inlines xac-StrSet) (seen-imps xac-StrSet) (imps-rev xac-StrList)) -> (xac-Result any)
-  (if (not (pairp forms))
-    (cons t (vec inlines (reverse imps-rev)))
-    (let ((f (car forms)))
-      (cond
-        ((and (pairp f) (eq (car f) 'module))
-         (let* ((mname (if (and (pairp (cdr f)) (symbolp (cadr f))) (str (cadr f)) nil))
-                (in2 (if (not (null mname)) (put inlines mname t) inlines)))
-           (xac-let-ok ((cr (if (pairp (cdr f))
-                              (xac-scan-mod-children (cddr f) mname seen-imps imps-rev)
-                              (cons t (cons seen-imps imps-rev)))))
-             (xac-scan-ast-mods-loop (cdr forms) in2 (car cr) (cdr cr)))))
-        ((and (pairp f) (eq (car f) 'import))
-         (xac-let-ok ((ir (xac-check-import-form f nil seen-imps imps-rev)))
-           (xac-scan-ast-mods-loop (cdr forms) inlines (car ir) (cdr ir))))
-        (t (xac-scan-ast-mods-loop (cdr forms) inlines seen-imps imps-rev))))))
-
-;; Scan a parsed file's top-level forms for inline module declarations and imported module names.
+;; Collect inline module declarations and import edges from parsed forms.
 (def xac-scan-ast-mods-imports ((forms any)) -> (xac-Result any)
-  (xac-scan-ast-mods-loop forms (map) (map) nil))
-
-;; Filter out inline-defined modules from an import list, retaining only external file dependencies.
-(def xac-filter-ext-imports-loop ((imps xac-StrList) (inlines xac-StrSet) (acc xac-StrList)) -> xac-StrList
-  (if (null imps)
-    (reverse acc)
-    (let ((m (car imps)))
-      (if (has inlines m)
-        (xac-filter-ext-imports-loop (cdr imps) inlines acc)
-        (xac-filter-ext-imports-loop (cdr imps) inlines (cons m acc))))))
+  (imp/scan-imports forms))
 
 ;; Format a circular (import ...) chain from the active DFS stack for module error diagnostics.
 (def xac-format-cycle-loop ((active xac-StrList) (target str) (acc xac-StrList)) -> str
@@ -1757,7 +1639,7 @@
       (t
        (xac-let-ok-with (e (cons nil (cat "parse error in " path ": " e)))
          ((forms (xac-parse-lisp txt)))
-         (xac-let-ok ((info (xac-scan-ast-mods-imports forms)))
+         (xac-let-ok ((info (imp/scan-imports forms)))
            (cons t (vec (at info 0) (at info 1)
                         (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (eq (car (car forms)) 'module))
                         forms))))))))
@@ -1786,7 +1668,7 @@
             ((fx>= cnt 1024) ; Distinct external modules, as in xar-resolve-dfs-prepped.
              (cons nil "Module error: resolved module count exceeds limit (1024)"))
             (t
-             (let ((fr1 (xac-find-mod-file srch mname entry-dir lib-dirs)))
+             (let ((fr1 (imp/find-import srch mname entry-dir lib-dirs)))
              (xac-let-err-with (e (cons nil e))
                ((mpath (cdr fr1)))
                (xac-let-ok-with (e (cons nil (cat "Module error: " e)))
@@ -1800,7 +1682,7 @@
                        ((xac-str-list-contains-p imps mname)
                         (cons nil (cat "Module error: circular import detected: " mname " -> " mname)))
                        (t
-                        (let* ((ext-imps (xac-filter-ext-imports-loop imps inlines nil))
+                        (let* ((ext-imps (imp/external-imports imps inlines))
                                (part (vec (cons mpath mtxt) mname ext-imps (at info 2) (vec-get-or info 3 nil) (fx> (len info) 3)))
                                (st1 (cons (list 'finish mname part) rem))
                                (st2 (xac-push-visit-frames (reverse ext-imps) (fx+ depth 1) st1)))
@@ -1833,7 +1715,7 @@
 (def- xac-resolve-scanned-deps ((opts xac-Opts) (entry-path str) (src str) (info any) (mc-ctx any)) -> (xac-Tagged any) (!fs !exec !try)
   (let* ((inlines (at info 0))
          (imps (at info 1))
-         (ext-imps (xac-filter-ext-imports-loop imps inlines nil)))
+         (ext-imps (imp/external-imports imps inlines)))
     (if (null ext-imps)
       (cons 'direct (cons entry-path src))
       (let* ((entry-dir (xac-dirname (or (get opts "surface-orig-file") entry-path)))

@@ -1,7 +1,7 @@
 ;;; tools/cli/xa_windows_driver.aln -- shared driver of alien.exe and alien-run.exe on Windows x64
-;;; tools/scripts/prepare_windows_host.aln concatenates the module lookup (lib/devtools/mod_path.aln), the alien-run
-;;; import scanner (tools/run/xa_run_core.aln), xa_windows_host.aln, this file and one entry file. The build therefore
-;;; bundles imports by the same rules and in the same order as on Linux.
+;;; tools/scripts/prepare_windows_host.aln bundles the path resolver (lib/devtools/mod_path.aln), parsed import scanner
+;;; (lib/devtools/import_scan.aln), and runner core (tools/run/xa_run_core.aln) with the Windows host, driver and entry file.
+;;; The driver therefore resolves imports by the same rules and in the same order as on Linux.
 ;;; A build has four steps: bundle the sources into a private directory, run the adjacent alien-compiler.exe on them, link
 ;;; when an executable is wanted, and rename the finished file over the destination. Nothing at the destination changes
 ;;; before the last step. Exit status: 0 success, 2 usage error, otherwise the status of the step that failed.
