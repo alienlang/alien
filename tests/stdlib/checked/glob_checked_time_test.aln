@@ -1,0 +1,77 @@
+;;; Deterministic anti-ReDoS step-count and growth guard for
+;;; lib/checked_mods/glob_checked.aln (`--strict-types --caps io`).
+;;; Asserts deterministic step bounds and linear (<= 2.2x) doubling ratios;
+;;; prints wall-clock microseconds as informational output only so busy
+;;; machines never flake.
+(import glob_checked :as gc)
+
+;; Repeat string `s` `n` times into `!strbuf`.
+(def- rep-loop ((sb !strbuf) (s str) (n i64)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop (strbuf-push-str! sb s) s (fx- n 1))))
+
+;; Return `n` copies of `s`.
+(def- rep ((s str) (n i64)) -> str
+  (rep-loop (strbuf-new (fx* (len s) n)) s n))
+
+;; Copy byte string `s` into `!u8-vec`.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str->u8-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert string `s` to `!u8-vec`.
+(def- str->u8 ((s str)) -> !u8-vec
+  (let ((n (len s))) (str->u8-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Run `pat` vs `text` once, printing informational timing and returning `(steps . ok?)`.
+(def- check-steps ((label str) (pat str) (text str) (want i64) (limit-steps i64)) -> (pair i64 bool) !io
+  (let* ((pb (str->u8 pat))
+         (tb (str->u8 text))
+         (t0 (sys-time-ns))
+         ((m1 !i64-vec) (gc/glob-match-into pb 0 (u8-vec-len pb) tb 0 (u8-vec-len tb) 3 65536 4096 4096 (gc/glob-meta-new)))
+         (us (fx/ (fx- (sys-time-ns) t0) 1000))
+         (res (i64-vec-ref m1 8))
+         (steps (i64-vec-ref m1 9))
+         (ok (and (fx= res want) (fx> steps 0) (fx<= steps limit-steps))))
+    (print (cat "[STEPS] " label ": steps=" (str steps) " (limit " (str limit-steps)
+                ", info " (str us) " us)" (if (fx= res want) "" " WRONG") (if ok "" " FAIL")))
+    (cons steps ok)))
+
+;; Verify `s2 <= (s1 * 22) / 10` (linear doubling ratio).
+(def- check-ratio ((label str) (s1 i64) (s2 i64)) -> bool !io
+  (let ((ok (and (fx> s1 0) (fx<= s2 (fx/ (fx* s1 22) 10)))))
+    (print (cat "[RATIO] " label ": " (str s1) " -> " (str s2)
+                " (" (if (fx> s1 0) (str (fx/ (fx* s2 100) s1)) "inf") "%)"
+                (if ok "" " FAIL")))
+    ok))
+
+;; Run validator `k` times on `pat` (informational timing check for M1 single-pass linearity).
+(def- val-info ((label str) (pat str)) -> bool !io
+  (let* ((pb (str->u8 pat))
+         (t0 (sys-time-ns))
+         (rc (gc/glob-validate pb 0 (u8-vec-len pb) 3 65536 4096 4096))
+         (us (fx/ (fx- (sys-time-ns) t0) 1000))
+         (ok (fx= rc (u8-vec-len pb))))
+    (print (cat "[VAL] " label ": len=" (str rc) " (info " (str us) " us)" (if ok "" " FAIL")))
+    ok))
+
+;; Run deterministic anti-ReDoS step-count and growth guards.
+(def main () -> str !io
+  (let* ((a4k (rep "a" 4096))
+         (as4k (rep "a/" 2048))
+         (p100 (cat (rep "a*" 100) "b"))
+         (p100-ok (cat (rep "a*" 100) "a"))
+         (p50gs (cat (rep "a/**/" 50) "b"))
+         (r1 (check-steps "100 stars a*..*b on 4KiB 'a'" p100 a4k 0 20000))
+         (r2 (check-steps "100 stars a*..*a on 4KiB 'a'" p100-ok a4k 1 20000))
+         (r3 (check-steps "50 **/ a/**/..b on 4KiB 'a/'" p50gs as4k 0 20000))
+         (g1 (check-steps "**/**/z on 500x 'a/'" "**/**/z" (rep "a/" 500) 0 10000))
+         (g2 (check-steps "**/**/z on 1000x 'a/'" "**/**/z" (rep "a/" 1000) 0 20000))
+         (rg (check-ratio "**/**/z doubling" (car g1) (car g2)))
+         (l1 (check-steps "**/a/a/a/a/a/z on 500x 'a/'" "**/a/a/a/a/a/z" (rep "a/" 500) 0 20000))
+         (l2 (check-steps "**/a/a/a/a/a/z on 1000x 'a/'" "**/a/a/a/a/a/z" (rep "a/" 1000) 0 40000))
+         (rl (check-ratio "**/a/a/a/a/a/z doubling" (car l1) (car l2)))
+         (v1 (val-info "validate 500x '**/z'" (cat (rep "**/" 500) "z")))
+         (v2 (val-info "validate 1000x '**/z'" (cat (rep "**/" 1000) "z")))
+         (v3 (val-info "validate 2000x '**/z'" (cat (rep "**/" 2000) "z"))))
+    (if (and (cdr r1) (cdr r2) (cdr r3) (cdr g1) (cdr g2) rg (cdr l1) (cdr l2) rl v1 v2 v3)
+      "GLOB_CHECKED_TIME_OK"
+      (error "GLOB_CHECKED_TIME_FAIL"))))
