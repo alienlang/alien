@@ -1,0 +1,96 @@
+;;; tests/db_mobile/packaged_smoke_suite_mods/packaged_smoke_jni_decls.aln -- Header preprocessing,
+;;; declaration parity checks, and missing-core link check for the adm_jni pass.
+(module packaged_smoke_suite_mods.packaged_smoke_jni_decls
+  (import sh :as sh)
+  (import str :as s)
+  (import jni_mutants :as mutants)
+  (import host.packaged_consumer_jni_check :as jc)
+  (import packaged_smoke_suite_mods.packaged_smoke_common :only (Runs job ran ran-ok?))
+  (import packaged_smoke_suite_mods.packaged_smoke_jni_build :only (JniBuild JniBuild-root JniBuild-cc JniBuild-cflags))
+  (export decl-tasks jni-headers header-jobs decl-texts check-jni-declarations check-jni-missing-core)
+
+  ;; Print each error and return their number.
+  (def- print-errors ((label str) (errs (list str)) (n i64)) -> i64 !io
+    (if (null errs) n (progn (print-err (cat "[FAIL] " label ": " (car errs))) (print-errors label (cdr errs) (fx+ n 1)))))
+
+  ;; Declaration errors with one of the texts changed: the preprocessed headers, AlienDB.kt, the bridge, or a test source.
+  (def- decl-errors ((texts (list (pair str str)))) -> (list str)
+    (jc/abi-errors (cdr (nth 0 texts)) (cdr (nth 1 texts)) (cdr (nth 2 texts))
+                   (list (cdr (nth 3 texts)) (cdr (nth 4 texts)) (cdr (nth 5 texts)))))
+  (def- with-fault ((texts (list (pair str str))) (m (vec str))) -> (list (pair str str))
+    (if (null texts) nil
+      (let ((x (car texts)))
+        (cons (if (equal (car x) (at m 0)) (cons (car x) (s/replace-all (cdr x) (at m 1) (at m 2))) x) (with-fault (cdr texts) m)))))
+
+  ;; "" when the check reports a declaration fault as expected, else the failure. A harmless respelling must pass.
+  (def- decl-miss ((texts (list (pair str str))) (m (vec str))) -> str
+    (let* ((bad (with-fault texts m)) (errs (decl-errors bad))
+           (ok (and (not (equal bad texts))
+                    (if (equal (at m 3) "") (null errs) (and (pairp errs) (s/contains (s/join-nonempty errs "\n") (at m 3)))))))
+      (if ok "" (cat "[FAIL] adm_jni declaration fault `" (at m 2) "` expected `" (at m 3) "`, got " (str errs)))))
+
+  ;; Start one task for each declaration fault.
+  (def decl-tasks ((texts (list (pair str str))) (ms (list (vec str)))) -> (list (future str))
+    (if (null ms) nil
+      (let ((m (car ms))) (cons (future (decl-miss texts m)) (decl-tasks texts (cdr ms))))))
+
+  ;; Number of declaration faults that the check misses, reports as something else, or can't apply.
+  (def- missed-decl-faults ((misses (list (future str))) (n i64)) -> i64 !io
+    (if (null misses) n
+      (let ((miss (force (car misses))))
+        (if (equal miss "") 0 (print-err miss))
+        (missed-decl-faults (cdr misses) (if (equal miss "") n (fx+ n 1))))))
+
+  ;; The checked-in headers that the declaration check reads. This suite writes no C: they are preprocessed where they live.
+  (def jni-headers () -> (list str)
+    (list "ext/db_mobile/core/adm_leaf_s.h" "ext/touch/android/am_jni_leaf_s.h"))
+
+  ;; Jobs that preprocess them, by path.
+  (def header-jobs ((b JniBuild) (rels (list str))) -> (list (vec any))
+    (if (null rels) nil
+      (cons (job (car rels) (append (cons (JniBuild-cc b) (JniBuild-cflags b)) (list "-E" "-P" (sh/path-join (JniBuild-root b) (car rels)))))
+            (header-jobs b (cdr rels)))))
+
+  ;; The preprocessed headers in one text.
+  (def- header-text ((runs Runs) (rels (list str))) -> str
+    (if (null rels) "" (cat (at (ran runs (car rels)) 1) "\n" (header-text runs (cdr rels)))))
+
+  ;; True when every header preprocessed. Prints the first failure.
+  (def- headers-ok? ((runs Runs) (rels (list str))) -> bool !io
+    (cond ((null rels) t)
+          ((ran-ok? runs (car rels)) (headers-ok? runs (cdr rels)))
+          (t (progn (print-err (cat "[FAIL] " (car rels) " preprocess: " (at (ran runs (car rels)) 2))) nil))))
+
+  ;; The texts that decl-errors compares: the preprocessed headers, the Kotlin class, the bridge and the Alien test sources.
+  (def decl-texts ((root str) (runs Runs)) -> (list (pair str str)) !fs-ro
+    (let ((rd (lambda ((rel str)) -> str (read-file (sh/path-join root rel)))))
+      (list (cons "c" (header-text runs (jni-headers)))
+            (cons "kt" (rd "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"))
+            (cons "bridge" (rd "ext/db_mobile/android/adm_jni.aln"))
+            (cons "driver" (rd "tests/db_mobile/host/packaged_consumer_jni_driver.aln"))
+            (cons "host" (rd "tests/db_mobile/host/packaged_consumer_jni_host.aln"))
+            (cons "leaf" (rd "tests/db_mobile/host/packaged_consumer_sync_open_s.als")))))
+
+  ;; The compiler trusts extern-c, export-c and ffi-callback. Compare Kotlin and the driver's native imports with the
+  ;; bridge's exports, the bridge's core calls and the mock core with the headers, the hooks with the imports they
+  ;; replace, and the 11 JNI callbacks and slot numbers with the shim and the bridge. Imports of libc, pthread and
+  ;; test helpers are not checked. Then require the check to report each declaration fault.
+  (def check-jni-declarations ((root str) (runs Runs) (texts (list (pair str str))) (misses (list (future str)))) -> i64 (!io !fs-ro)
+    (cond ((not (headers-ok? runs (jni-headers))) 1)
+          ((fx> (print-errors "adm_jni declarations"
+                  (append (jc/status-errors (read-file (sh/path-join root "ext/db_mobile/core/adm_types.h"))) (decl-errors texts)
+                          (jc/layout-errors (cdr (nth 0 texts)) (cdr (nth 2 texts)))) 0) 0) 1)
+          ((fx> (missed-decl-faults misses 0) 0) 1)
+          (t (progn
+               (print "[OK] adm_jni: all 31 JNI methods, 11 JNI callbacks and the hooks match Kotlin, the headers and the bridge")
+               (print (cat "[OK] adm_jni declaration check: " (str (len (mutants/decl-cases))) " faults and respellings"))
+               0))))
+
+  ;; The bridge references the C core strongly: linking the driver without its adm_db_sync_open leaf must fail on
+  ;; exactly that symbol instead of yielding a library whose sync-open reports an unsupported profile at run time.
+  (def check-jni-missing-core ((runs Runs)) -> i64 !io
+    (let* ((r (ran runs "ld-nso"))
+           (others (s/replace-all (at r 2) "undefined reference to `adm_db_sync_open'" "")))
+      (if (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "adm_db_sync_open") (not (s/contains others "undefined reference")))
+        (progn (print "[PASS] adm_jni without adm_db_sync_open: refused at link time") 0)
+        (progn (print-err (cat "[FAIL] adm_jni without adm_db_sync_open: rc=" (str (at r 0)) " " (at r 2))) 1)))))

@@ -1,0 +1,100 @@
+;;; tests/db_mobile/packaged_smoke_suite_mods/packaged_smoke_jni_build.aln -- Host target, Alien object
+;;; builds, bridge source edits, and link configuration for the adm_jni pass.
+(module packaged_smoke_suite_mods.packaged_smoke_jni_build
+  (import sh :as sh)
+  (import str :as s)
+  (import host.packaged_consumer_jni_abi :as ja)
+  (import host.jni_bridge :as bridge)
+  (import packaged_smoke_suite_mods.packaged_smoke_common :only (Runs job ran))
+  (export JniBuild JniBuild-root JniBuild-cc JniBuild-tgt JniBuild-cflags JniBuild-san jni-host-target jni-path jni-alien-objs jni-alien-jobs jni-state-obj jni-alien-ok? edit-all hooked compile-argv link-argv jni-build)
+
+  ;; Alien target of this host, or "" when the driver can't run here. The bridge calls getauxval, so only a Linux host
+  ;; can link it, and the Android objects cover the other CPUs.
+  (def jni-host-target () -> str !exec
+    (let ((u (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+      (cond ((equal u "Linux x86_64") "x86-64-linux")
+            ((or (equal u "Linux aarch64") (equal u "Linux arm64")) "aarch64-linux")
+            (t ""))))
+
+  ;; What every adm_jni link shares: the compiler, the work directory, the C flags, the sanitizer and entry flags, and
+  ;; the Alien objects apart from the sync-open leaf.
+  (defstruct JniBuild (root str) (cc str) (wd str) (tgt str) (cflags (list str)) (san (list str)) (entry str) (objs (list str)))
+
+  ;; Path of a file in the work directory.
+  (def jni-path ((b JniBuild) (name str)) -> str (sh/path-join (JniBuild-wd b) name))
+
+  ;; Alien objects of the adm_jni pass, as (source name flags...).
+  (def jni-alien-objs ((root str)) -> (list (list str))
+    (list (list "lib/db_mobile/adm_jni_leaf_s.aln" "leaf" "--alien-s" "--hidden")
+          (list "ext/db_mobile/android/adm_jni_shell_leaf_s.aln" "shell_leaf" "--alien-s" "--hidden")
+          (list "tests/db_mobile/host/packaged_consumer_sync_open_s.als" "sync_open" "--hidden" "--trap-mode" "sym:jm_dead")
+          (list "tests/media/sdk_c_state.als" "slot" "--hidden" "--allow-static-mut")
+          (list "tests/db_mobile/host/packaged_consumer_jni_driver.aln" "driver" "--strict-types" "--caps" "ffi,io" "--lib"
+                "--lib-prefix" "h_" "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/db_mobile"))))
+
+  ;; Jobs that compile each of them to <wd>/<name>.o.
+  (def jni-alien-jobs ((root str) (wd str) (tgt str) (objs (list (list str)))) -> (list (vec any))
+    (if (null objs) nil
+      (let* ((o (car objs)) (name (nth 1 o)))
+        (cons (job name (append (list (sh/path-join root "build/alien") "-O2" "--verify-ir" "--target" tgt) (cddr o)
+                                (list "--file" (sh/path-join root (car o)) "--out-obj" (sh/path-join wd (cat name ".o")))))
+              (jni-alien-jobs root wd tgt (cdr objs))))))
+
+  ;; Source and name of the bridge's process-wide word, which host/jni_bridge.aln compiles with the shipped flags.
+  (def jni-state-obj () -> (list str) (list "ext/db_mobile/android/adm_jni_state_s.als" "state"))
+
+  ;; True when every Alien object compiled. Prints the first failure.
+  (def jni-alien-ok? ((runs Runs) (objs (list (list str)))) -> bool !io
+    (if (null objs) t
+      (let ((r (ran runs (nth 1 (car objs)))))
+        (if (fx= (at r 0) 0) (jni-alien-ok? runs (cdr objs))
+          (progn (print-err (cat "[FAIL] adm_jni compile of " (car (car objs)) ": " (at r 1) (at r 2))) nil)))))
+
+  ;; ASan + UBSan flags for the link (the mock's copies into the bridge's buffers are checked, and leaks reported), or nil
+  ;; when the host compiler can't link or run a sanitized program. check-jni-bridge prints the [SKIP] line.
+  (def- jni-san-flags ((root str) (cc str) (wd str) (tgt str)) -> (list str) (!fs !exec)
+    (let* ((flags (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
+           (src (sh/path-join wd "san_probe.aln"))
+           (_ (write-file src "(def main () -> i64 0)\n"))
+           (obj (sh/path-join wd "san_probe.o"))
+           (bin (sh/path-join wd "san_probe"))
+           (c (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" tgt "--file" src "--out-obj" obj) ""))
+           (l (if (fx= (at c 0) 0) (sh/exec-cmd (append (cons cc flags) (list obj "-pthread" "-lm" "-o" bin)) "") c))
+           (e (if (fx= (at l 0) 0) (sh/exec-cmd (list bin) "") l)))
+      (if (fx= (at e 0) 0) flags nil)))
+
+  ;; txt with the one place that holds old changed, or nil when there is not exactly one.
+  (def- edit-once ((txt (? str)) (old str) (new str)) -> (? str)
+    (if (or (null txt) (not (fx= (len (s/split-str txt old)) 2))) nil (s/replace-all txt old new)))
+
+  ;; Apply every (old new ...) pair of edits.
+  (def edit-all ((txt (? str)) (edits (list (vec str)))) -> (? str)
+    (if (null edits) txt (edit-all (edit-once txt (at (car edits) 0) (at (car edits) 1)) (cdr edits))))
+
+  ;; Bridge text with each hooked symbol renamed to the mock's export, or nil when one doesn't occur exactly once.
+  ;; The renames touch this one object, so the runtime's own heap and thread calls stay out of the counters.
+  (def- hooked-in ((txt (? str)) (hs (list (pair str str)))) -> (? str)
+    (if (null hs) txt
+      (hooked-in (edit-once txt (cat "\"" (cdr (car hs)) "\"") (cat "\"" (car (car hs)) "\"")) (cdr hs))))
+  (def hooked ((txt (? str))) -> (? str) (hooked-in txt (ja/hooks)))
+
+  ;; Commands that compile bridge source src to exe.bridge.o, and link that into out. The driver's export h_main becomes
+  ;; the C main.
+  (def compile-argv ((b JniBuild) (src str) (exe str)) -> (list str)
+    (bridge/alone-argv (JniBuild-root b) (JniBuild-tgt b) src (cat exe ".bridge.o")))
+  (def link-argv ((b JniBuild) (san (list str)) (exe str) (sync bool) (out str)) -> (list str)
+    (append (cons (JniBuild-cc b) san) (JniBuild-objs b)
+            (append (list (cat exe ".bridge.o")) (if sync (list (jni-path b "sync_open.o")) nil)
+                    (list (JniBuild-entry b) "-pthread" "-lm" "-o" out))))
+  ;; Set up the adm_jni pass, or return nil when this host can't run it.
+  (def jni-build ((root str) (wd str) (cc (? str)) (tgt str)) -> (? JniBuild) (!fs !exec)
+    (if (or (null cc) (equal tgt ""))
+      nil
+      (make-JniBuild root cc wd tgt
+        (list "-std=c11" "-Werror" "-DALIEN_TOUCH_ANDROID_SHIM"
+              (cat "-I" (sh/path-join root "ext/db_mobile/core"))
+              (cat "-I" (sh/path-join root "ext/db_mobile/android")))
+        (jni-san-flags root cc wd tgt)
+        "-Wl,--defsym=main=h_main"
+        (list (sh/path-join wd "driver.o") (sh/path-join wd "slot.o") (sh/path-join wd "leaf.o")
+              (sh/path-join wd "shell_leaf.o") (sh/path-join wd "state.o"))))))

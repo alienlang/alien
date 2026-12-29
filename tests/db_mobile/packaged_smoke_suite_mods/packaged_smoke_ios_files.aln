@@ -1,0 +1,94 @@
+;;; tests/db_mobile/packaged_smoke_suite_mods/packaged_smoke_ios_files.aln -- iOS Package.swift, Swift
+;;; source, and build_xcframework.aln contract checks for packaged_consumer_smoke_suite.aln.
+(module packaged_smoke_suite_mods.packaged_smoke_ios_files
+  (import packaged_smoke_suite_mods.packaged_smoke_common :only (Runs ran audit-file))
+  (export check-ios-files)
+
+  ;; Validate structural contracts of Package.swift, all iOS Swift sources, and build_xcframework.aln.
+  (def check-ios-files ((root str) (runs Runs)) -> i64 (!io !fs-ro)
+    (let* ((f1 (audit-file root "ext/db_mobile/Package.swift"
+                 (list "swift-tools-version: 5.9" ".iOS(.v17)" ".binaryTarget("
+                       "AlienDBMobileCore" "ios/build/AlienDBMobileCore.xcframework"
+                       "AlienDBMobile" "build_xcframework.aln"
+                       "ios/Sources/AlienDBMobile" "cLanguageStandard: .c11")
+                 (list "unsafeFlags:" "\"AlienTouchUIKit\"" ".macOS(" "ADM_NO_NATIVE_ENGINE")))
+           (f2 (audit-file root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBError.swift"
+                 (list "ADM_ERR_BAD_ARG" "ADM_ERR_BAD_RECORD" "ADM_ERR_NOT_FOUND" "ADM_ERR_EXISTS"
+                       "ADM_ERR_LOCKED" "ADM_ERR_CORRUPT" "ADM_ERR_PERSIST_FAILED"
+                       "ADM_ERR_DURABILITY_UNAVAILABLE" "ADM_ERR_DURABILITY_DEGRADED"
+                       "ADM_ERR_QUOTA_FULL" "ADM_ERR_CAPACITY_EXCEEDED"
+                       "ADM_ERR_UNSUPPORTED_PLATFORM" "ADM_ERR_POISONED"
+                       "ADM_ERR_UNKNOWN_OUTCOME" "ADM_ERR_DURABILITY_LOST" "ADM_ERR_IO"
+                       "ADM_ERR_BUSY" "ADM_ERR_UNMAP_FAILED" "case indexUnavailable"
+                       "minSigned61" "maxSigned61" "integerOutOfRange" "invalidBridgeStoreId"
+                       "case Int32(ADM_ERR_UNSUPPORTED_PROFILE):\n            return .unsupportedProfile")
+                 nil))
+           (f3 (audit-file root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBExecutor.swift"
+                 (list "AlienDBSerialExecutor" "SerialExecutor" "pthread_create" "pthread_detach"
+                       "UnsafeMutablePointer<pthread_mutex_t>" "UnsafeMutablePointer<pthread_cond_t>"
+                       "UnownedSerialExecutor" "public func enqueue(_ job: UnownedJob)")
+                 (list "unsafeBitCast" "UnownedJob(job)")))
+           (f4 (audit-file root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDB.swift"
+                 (list "public actor AlienDB" "unownedExecutor" "Library/Application Support/AlienDB-Mobile-v1"
+                       "internal init(" "/Group Containers/" "maxLiveGenerationEntries" "responseBuffer"
+                       "AsyncStream" "adm_shell_create" "adm_db_create" "adm_db_open"
+                       "adm_shell_set_mmap_enabled" "adm_shell_mmap_enabled" "adm_db_open_with_opts"
+                       "adm_db_request_ckpt_cancel" "adm_db_mapped_segment_count"
+                       "adm_db_exec_raw" "adm_db_write_raw" "adm_db_flush" "adm_db_maintain_checkpoint"
+                       "adm_db_sync_step_durable" "adm_db_close" "adm_db_destroy" "adm_shell_detect_class"
+                       "adm_db_profile_level" "AlienDBIntegerLimits.validate" "scheduleCleanup"
+                       "HandleBox" "takeAllForCleanup" "maxInlineVectorExportBytes"
+                       "tableId: Int64? = nil" "requiresDurableExecution(request)" "adm_raw_name_valid"
+                       "public func setMmapEnabled(" "public var mmapEnabled: Bool"
+                       "public func open(name: String, options: AlienDBOpenOptions)"
+                       "public nonisolated func requestCheckpointCancel()" "public var mappedSegmentCount: UInt32"
+                       "public func saveVectorIndex(" "public func loadVectorIndex("
+                       "public func newId(" "public func write(" "public func flush(" "public func get("
+                       "public func query(" "public func search(" "public func vectorSearch("
+                       "public func maintainCheckpoint(" "public func stats(" "public func poll("
+                       "public func syncCreateGroup(" "public func syncJoin(" "public func syncPass("
+                       "public func syncStep(" "public func syncAbort(")
+                 (list "containerURL(forSecurityApplicationGroupIdentifier:")))
+           (f4b (audit-file root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBCodec.swift"
+                  (list "public indirect enum AlienDBValue: Sendable, Equatable"
+                        "public struct AlienDBRow: Sendable, Equatable"
+                        "public enum AlienDBWriteOp: Sendable, Equatable"
+                        "public struct AlienDBWriteResult: Sendable, Equatable"
+                        "public struct AlienDBQueryResult: Sendable, Equatable"
+                        "public struct AlienDBSearchHit: Sendable, Equatable"
+                        "public struct AlienDBSearchResult: Sendable, Equatable"
+                        "public enum AlienDBMmapOverride: Int32, Sendable, Equatable, Hashable"
+                        "public struct AlienDBSearchField: Sendable, Equatable, Hashable"
+                        "public struct AlienDBSearchDef: Sendable, Equatable, Hashable"
+                        "public struct AlienDBOpenOptions: Sendable, Equatable, Hashable"
+                        "public struct AlienDBVectorLoadResult: Sendable, Equatable, Hashable"
+                        "encodeOpenDefs(" "maxFieldWeight" "adm_crc32c(" "base[21] == ADMPTag.int.rawValue"
+                        "public enum AlienDBOpcode" "return .indexUnavailable"
+                        "case 115:\n            return .unsupportedProfile\n"
+                        "public struct AlienDBVectorHit: Sendable, Equatable"
+                        "public struct AlienDBStats: Sendable, Equatable"
+                        "public enum AlienDBCodec" "encodeRequest(" "decodeResponse(" "decodeOkBody(")
+                  nil))
+           (f5 (audit-file root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBBridge.swift"
+                 (list "touch.bridge.db.v1" "maxStoreIdBytes = 64" "validateQueryTag"
+                       "adm_bridge_validate_store_id" "adm_bridge_query_tag_valid" "adm_bridge_emit_hint" "AlienDBLiveHint")
+                 nil))
+           (f6 (audit-file root "ext/db_mobile/ios/build_xcframework.aln"
+                 (list "aarch64-apple-ios" "aarch64-apple-ios-sim" "Info.plist"
+                       "xcodebuild" "-create-xcframework" "[SKIP]" "adm_codec_s.als"
+                       "adm_core_leaf_s.aln" "adm_store_leaf_s.aln" "adm_store_posix_leaf_s.aln" "\"adm_core_s.aln\""
+                       "adm_apple_hooks_s.als" "--emit-leaf-sigs" "--allow-extern-leaf"
+                       "(r2e (if (fx= r2d 0)" "(r2f (if (fx= r2e 0)" "(r3 (if (and (fx= r2f 0) with-seal)"
+                       "seal-obj)))\n               r2f)))\n    (if (not (fx= r3 0))")
+                 (list "adm_crc32c_simd.c" "host_codec_native.aln" "r2d)))" "adm_apple_hooks.m" "-fobjc-arc")))
+           (fmt-r (ran runs "xcf-fmt"))
+           (f7 (if (fx= (at fmt-r 0) 0)
+                 0
+                 (progn (print-err (cat "[FAIL] build_xcframework.aln alien-fmt --check: " (at fmt-r 2))) 1)))
+           (bad-out (ran runs "xcf-bad-out"))
+           (bad-empty (ran runs "xcf-bad-empty"))
+           (bad-pos (ran runs "xcf-bad-pos"))
+           (f8 (if (and (fx= (at bad-out 0) 2) (fx= (at bad-empty 0) 2) (fx= (at bad-pos 0) 2))
+                 0
+                 (progn (print-err "[FAIL] build_xcframework.aln did not reject bad/empty --out or positional arg with rc=2") 1))))
+      (fx+ f4b (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8)))))))

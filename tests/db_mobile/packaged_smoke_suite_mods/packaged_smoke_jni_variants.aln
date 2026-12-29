@@ -1,0 +1,151 @@
+;;; tests/db_mobile/packaged_smoke_suite_mods/packaged_smoke_jni_variants.aln -- Mutant catalog slicing,
+;;; driver variant build/run batching, and exit-line verdict helpers for the adm_jni pass.
+(module packaged_smoke_suite_mods.packaged_smoke_jni_variants
+  (import sh :as sh)
+  (import str :as s)
+  (import shard_plan :as shard)
+  (import jni_mutants :as mutants)
+  (import host.packaged_consumer_jni_abi :as ja)
+  (import packaged_smoke_suite_mods.packaged_smoke_common :only (Runs job run-jobs ran ran-ok?))
+  (import packaged_smoke_suite_mods.packaged_smoke_jni_build :only (JniBuild JniBuild-san jni-path edit-all hooked compile-argv link-argv))
+  (export Mutant Mutant-id Mutant-row mutant-outcome exit-line-note slice-mutants jni-variants run-jni-jobs variant-result baseline-ok? item-slice item-mutants)
+
+  ;; Exit codes that only the driver can choose. 124..127 belong to `timeout`, and 128 plus a signal number to a crash.
+  (def- driver-code? ((rc i64)) -> bool (or (and (fx> rc 0) (fx< rc 124)) (and (fx>= rc 200) (fx< rc 256))))
+
+  ;; True when the whole last line of a run's stdout is the driver's exit line for this code.
+  (def- driver-exit? ((r (vec any)) (rc i64)) -> bool
+    (let ((out (at r 1)) (line (ja/exit-line rc))) (or (equal out line) (s/ends-with out (cat "\n" line)))))
+
+  ;; True when a run ended with exit code 1 but without the driver's exit line. The error records of sh/run-parallel (a
+  ;; crashed worker, a process that didn't start, lost output) look like that, because their stdout is empty. So does a
+  ;; sanitizer abort of a checked-in adm_jni.aln mutant, because none of those mutants prints the line. This doesn't cover
+  ;; arbitrary code: a program that prints the line itself passes for a failed driver check.
+  (def- pool-error? ((r (vec any))) -> bool (and (fx= (at r 0) 1) (not (driver-exit? r 1))))
+
+  ;; Verdict of one mutant's run: 'killed (a driver check failed with the expected code, and the driver printed that code),
+  ;; 'pool-error (exit code 1 without the driver's exit line), or 'missed (the mutant survived or died differently).
+  (def mutant-outcome ((r (vec any)) (m (vec str))) -> sym
+    (cond
+      ((pool-error? r) 'pool-error)
+      ((and (driver-code? (at r 0)) (equal (str (at r 0)) (at m 2)) (driver-exit? r (at r 0))) 'killed)
+      (t 'missed)))
+
+  ;; What a missed mutant's stdout says about the exit line of the expected code. A line for the actual code instead means
+  ;; that another driver check failed.
+  (def exit-line-note ((r (vec any)) (m (vec str))) -> str
+    (cond
+      ((driver-exit? r (or (s/parse-int-strict (at m 2)) -1)) "expected driver exit line present")
+      ((driver-exit? r (at r 0)) "expected driver exit line missing, found the one for the actual code")
+      (t "expected driver exit line missing")))
+
+  ;; One build and run of the driver: its id, the bridge text and the edits to it, the driver's arguments, and whether the
+  ;; link has the sanitizers.
+  (defstruct Variant (id str) (base (? str)) (edits (list (vec str))) (args (list str)) (san bool))
+
+  ;; A mutant of the bridge: its variant's id, whether it runs with the planted errors, and its
+  ;; catalog row.
+  (defstruct Mutant (id str) (trap bool) (row (vec str)))
+
+  ;; The mutants of one catalog from number i on, with ids that start with prefix.
+  (def- numbered ((prefix str) (trap bool) (ms (list (vec str))) (i i64)) -> (list Mutant)
+    (if (null ms) nil (cons (make-Mutant (cat prefix (str i)) trap (car ms)) (numbered prefix trap (cdr ms) (fx+ i 1)))))
+
+  ;; Every mutant of the bridge, and every n-th of them from the k-th on for the slice (k . n).
+  (def- all-mutants () -> (list Mutant)
+    (append (numbered "trap-" t (mutants/trap-cases) 0) (numbered "host-" nil (mutants/host-cases) 0)))
+  (def slice-mutants ((sl (pair i64 i64))) -> (list Mutant) (shard/slice-items (all-mutants) (car sl) (cdr sl)))
+
+  ;; A variant for each mutant. A row that moves a call has a second pair of texts.
+  (def- mutant-variants ((src str) (planted (? str)) (ms (list Mutant))) -> (list Variant)
+    (if (null ms) nil
+      (let* ((m (Mutant-row (car ms))) (trap (Mutant-trap (car ms)))
+             (edits (cons m (if (fx= (len m) 5) (list (vec (at m 3) (at m 4))) nil))))
+        (cons (make-Variant (Mutant-id (car ms)) (if trap planted src) edits (if trap (list "trap") nil) t)
+              (mutant-variants src planted (cdr ms))))))
+
+  ;; The driver runs of a shard: the unmodified bridge and the planted errors, which every shard with
+  ;; mutants repeats because no kill counts without them, the tagged heap on arm64 for the shard that
+  ;; owns the bridge checks, and the mutants ms.
+  (def jni-variants ((src str) (tgt str) (own bool) (ms (list Mutant))) -> (list Variant)
+    (append (list (make-Variant "jni" src nil nil t))
+            (if (and own (equal tgt "aarch64-linux")) (list (make-Variant "tag" src nil (list "tag") nil)) nil)
+            (list (make-Variant "trap" src (mutants/planted-errors) (list "trap") t))
+            (mutant-variants src (edit-all src (mutants/planted-errors)) ms)))
+
+  ;; Folder and executable of a variant.
+  (def- variant-dir ((b JniBuild) (v Variant)) -> str (jni-path b (cat "variant-" (Variant-id v))))
+  (def- variant-exe ((b JniBuild) (v Variant)) -> str (sh/path-join (variant-dir b v) "run"))
+
+  ;; Write the hooked bridge text of each variant into its folder and return its compile job. Every edit and hook must
+  ;; match exactly once, and a variant with one that doesn't gets no job.
+  (def- variant-cc-jobs ((b JniBuild) (vs (list Variant))) -> (list (vec any)) (!fs !exec)
+    (if (null vs) nil
+      (let* ((v (car vs)) (txt (hooked (edit-all (Variant-base v) (Variant-edits v)))) (src (sh/path-join (variant-dir b v) "adm_jni.aln")))
+        (if (null txt)
+          (variant-cc-jobs b (cdr vs))
+          (progn (sh/mkdir-p (variant-dir b v))
+                 (write-file src txt)
+                 (cons (job (cat "cc-" (Variant-id v)) (compile-argv b src (variant-exe b v))) (variant-cc-jobs b (cdr vs))))))))
+
+  ;; Link jobs of the variants that compiled. The unmodified bridge is also linked without the sync-open leaf.
+  (def- variant-ld-jobs ((b JniBuild) (runs Runs) (vs (list Variant))) -> (list (vec any))
+    (if (null vs) nil
+      (let* ((v (car vs)) (id (Variant-id v)) (exe (variant-exe b v)) (san (if (Variant-san v) (JniBuild-san b) nil))
+             (more (variant-ld-jobs b runs (cdr vs))))
+        (cond ((not (ran-ok? runs (cat "cc-" id))) more)
+              ((equal id "jni") (cons (job "ld-jni" (link-argv b san exe t exe)) (cons (job "ld-nso" (link-argv b san exe nil (cat exe "_nso"))) more)))
+              (t (cons (job (cat "ld-" id) (link-argv b san exe t exe)) more))))))
+
+  ;; Time limit of every driver run in seconds. A bug in the bridge or the mock can leave a mutex locked, and a run that
+  ;; waits for it never ends. Without timeout, sh/run-parallel answers 127 instead of starting the driver.
+  (def- driver-limit () -> i64 120)
+
+  ;; Run jobs of the variants that linked.
+  (def- variant-run-jobs ((b JniBuild) (runs Runs) (vs (list Variant))) -> (list (vec any))
+    (if (null vs) nil
+      (let* ((v (car vs)) (id (Variant-id v)) (more (variant-run-jobs b runs (cdr vs))))
+        (if (ran-ok? runs (cat "ld-" id)) (cons (vec (cat "run-" id) (cons (variant-exe b v) (Variant-args v)) nil nil (driver-limit)) more) more))))
+
+  (def- rm-variants ((b JniBuild) (vs (list Variant))) -> i64 (!fs !fs-ro !exec)
+    (if (null vs) 0 (progn (sh/rm-rf (variant-dir b (car vs))) (rm-variants b (cdr vs)))))
+
+  ;; The first n elements of xs, or the rest.
+  (def- (head a) ((xs (list a)) (n i64)) -> (list a) (if (or (null xs) (fx= n 0)) nil (cons (car xs) (head (cdr xs) (fx- n 1)))))
+  (def- (tail a) ((xs (list a)) (n i64)) -> (list a) (if (or (null xs) (fx= n 0)) xs (tail (cdr xs) (fx- n 1))))
+
+  ;; Compile, link and run the variants in three batches for each 16 of them, so that few sanitized programs are on disk.
+  ;; The first batch also runs the unrelated jobs in more. The first group holds the unmodified bridge, and unless that
+  ;; passes baseline-ok?, no other group starts.
+  (def run-jni-jobs ((b JniBuild) (w i64) (more (list (vec any))) (vs (list Variant)) (runs0 Runs)) -> Runs (!io !fs !fs-ro !exec !actors !try)
+    (if (null vs)
+      runs0
+      (let* ((xs (head vs 16))
+             (runs1 (run-jobs w (append more (variant-cc-jobs b xs)) runs0))
+             (runs2 (run-jobs w (variant-ld-jobs b runs1 xs) runs1))
+             (runs3 (run-jobs w (variant-run-jobs b runs2 xs) runs2)))
+        (rm-variants b xs)
+        (if (baseline-ok? runs3) (run-jni-jobs b w nil (tail vs 16) runs3) runs3))))
+
+  ;; Result of a variant's run, or exit code -1 with the reason why it never ran.
+  (def variant-result ((runs Runs) (id str)) -> (vec any)
+    (let ((c (cat "cc-" id)) (l (cat "ld-" id)))
+      (cond ((not (has runs c)) (vec -1 "" "a hooked symbol or mutant pattern does not occur exactly once"))
+            ((not (ran-ok? runs c)) (vec -1 (at (ran runs c) 1) (at (ran runs c) 2)))
+            ((not (ran-ok? runs l)) (vec -1 (at (ran runs l) 1) (at (ran runs l) 2)))
+            (t (ran runs (cat "run-" id))))))
+
+  ;; True when the unmodified bridge exited with 0 and printed its PASS line. An exit code of 0 alone could mean that the
+  ;; driver ended before its last step.
+  (def baseline-ok? ((runs Runs)) -> bool
+    (let ((r (variant-result runs "jni"))) (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] adm_jni live mock-JNI harness"))))
+  ;; The slice (k . n) that an item "jni k/n" names, or nil.
+  (def item-slice ((name str)) -> (? (pair i64 i64))
+    (if (not (s/starts-with name "jni ")) nil
+      (let ((sl (shard/parse-slice nil (sub name 4 (len name))))) (if (null sl) nil (car sl)))))
+
+  ;; The mutants of every slice among the items.
+  (def item-mutants ((items (list str))) -> (list Mutant)
+    (if (null items) nil
+      (let ((sl (item-slice (car items))) (more (item-mutants (cdr items))))
+        (if (null sl) more (append (slice-mutants sl) more))))))

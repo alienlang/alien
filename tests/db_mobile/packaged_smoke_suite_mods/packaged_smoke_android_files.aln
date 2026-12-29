@@ -1,0 +1,97 @@
+;;; tests/db_mobile/packaged_smoke_suite_mods/packaged_smoke_android_files.aln -- Android JNI parity,
+;;; Kotlin source, and build_android_so.aln contract checks for packaged_consumer_smoke_suite.aln.
+(module packaged_smoke_suite_mods.packaged_smoke_android_files
+  (import sh :as sh)
+  (import str :as s)
+  (import host.jni_bridge :as bridge)
+  (import packaged_smoke_suite_mods.packaged_smoke_common :only (Runs ran member? audit-file emit-script-result))
+  (export check-android-files)
+
+  ;; Check the Kotlin declarations against the Alien codec even when kotlinc is unavailable.
+  (def- check-kotlin-wire ((runs Runs)) -> i64 !io
+    (let ((r (ran runs "kotlin-wire"))) (emit-script-result "Kotlin ADMP freshness" (at r 0) (at r 1) (at r 2))))
+  ;; The lines of xs that ys lacks, each after a space.
+  (def- lines-not-in ((xs (list str)) (ys (list str))) -> str
+    (cond
+      ((null xs) "")
+      ((member? (car xs) ys) (lines-not-in (cdr xs) ys))
+      (t (cat " " (car xs) (lines-not-in (cdr xs) ys)))))
+
+  ;; Compare the native methods of the Kotlin SDK with the exports of the bridge, by name and by C type: "" when they agree.
+  ;; A method on one side only would fail in Java at its first call, and a wrong type would corrupt an argument.
+  (def- parity-error ((kotlin str) (bridge-text str)) -> str
+    (let* ((natives (bridge/kotlin-natives kotlin)) (exports (bridge/jni-exports bridge-text))
+           (missing (lines-not-in natives exports)) (extra (lines-not-in exports natives)))
+      (cond
+        ((not (and (fx= (len natives) 31) (fx= (len exports) 31)))
+         (cat "31 methods expected, Kotlin declares " (str (len natives)) " and adm_jni.aln exports " (str (len exports))))
+        ((and (equal missing "") (equal extra "")) "")
+        (t (cat "only in AlienDB.kt:" missing "; only in adm_jni.aln:" extra)))))
+
+  ;; Check the parity, which needs no toolchain, and that a renamed, a retyped and a missing method would each be reported.
+  (def- check-jni-parity ((kotlin str) (bridge-text str)) -> i64 !io
+    (let ((err (parity-error kotlin bridge-text))
+          (caught (lambda ((old str) (new str)) -> bool
+                    (let ((bad (s/replace-all bridge-text old new)))
+                      (and (not (equal bad bridge-text)) (not (equal (parity-error kotlin bad) "")))))))
+      (cond
+        ((not (equal err "")) (print-err (cat "[FAIL] JNI parity: " err)) 1)
+        ((not (and (caught "_nativeDbFlush\"" "_nativeFlush\"") (caught "(h u64) (fmt i32)" "(h i64) (fmt i32)")
+                   (caught "(export-c \"Java_com_alien_dbmobile_AlienDBNative_nativeDbCloseWithLoss\"" "(export-c \"")))
+         (print-err "[FAIL] JNI parity: a planted mismatch went unnoticed") 1)
+        (t (print "[OK] packaged_consumer_smoke JNI parity: 31 Kotlin native methods match the exports by name and type") 0))))
+
+  ;; Validate structural contracts of the Android JNI bridge, Kotlin wrapper, and .so build script.
+  (def check-android-files ((root str) (runs Runs)) -> i64 (!io !fs-ro)
+    (let* ((kotlin (sh/path-join root "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"))
+           (f0 (check-jni-parity (read-file kotlin) (read-file (bridge/bridge-src root))))
+           (f1 (audit-file root "ext/db_mobile/android/adm_jni.aln"
+                 (list "adm_jni_s_valid_jstr" "adm_jni_s_bytes_pre" "adm_jni_s_open_pre" "adm_jni_s_call_pre"
+                       "adm_jni_s_seal_plan" "adm_jni_s_slot_op" "adm_jni_s_bytes_post" "adm_jni_s_wipe_inputs"
+                       "adm_jni_s_wipe" "adm_jni_s_pin_plan" "adm_jni_s_wipe_aligned" "adm_jni_s_publish_post"
+                       ;; Allocate the closures of the cleanup before the lock. No test can make that allocation fail.
+                       "(unwind-protect (progn (c-lock mu#) ,@body)")
+                 (list "GetByteArrayElements" "GetPrimitiveArrayCritical" "GetStringUTFChars" "(h i64)" "JNI_OnLoad")))
+           (f2 (audit-file root "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"
+                 (list "Executors.newSingleThreadExecutor" "no_backup" "AlienDB-Mobile-v1"
+                       ": AutoCloseable" "override fun close()" "internal fun fromContainerDir("
+                       "fun create(" "suspend fun create(" "suspend fun open(" "suspend fun execRaw("
+                       "enum class MmapOverride" "data class SearchDef" "data class OpenOptions"
+                       "encodeOpenDefs(" "MAX_FIELD_WEIGHT" "INDEX_UNAVAILABLE"
+                       "UNSUPPORTED_PROFILE(-17)" "115 -> AlienDBStatus.UNSUPPORTED_PROFILE\n"
+                       "MAX_INLINE_VECTOR_EXPORT_BYTES" "tableId: Long? = null" "request[actionTagAt].toInt() == AdmpWire.TAG_INT"
+                       "suspend fun setMmapEnabled(" "suspend fun mmapEnabled("
+                       "fun requestCheckpointCancel()" "suspend fun mappedSegmentCount("
+                       "suspend fun saveVectorIndex(" "suspend fun loadVectorIndex("
+                       "nativeSetMmapEnabled" "nativeMmapEnabled" "nativeOpenWithOpts2"
+                       "nativeRequestCheckpointCancel" "nativeMappedSegmentCount"
+                       "suspend fun newId(" "suspend fun write(" "suspend fun flush(" "suspend fun get("
+                       "suspend fun query(" "suspend fun search(" "suspend fun vectorSearch("
+                       "suspend fun maintainCheckpoint(" "suspend fun stats(" "suspend fun poll("
+                       "suspend fun syncCreateGroup(" "suspend fun syncJoin(" "suspend fun syncPass("
+                       "suspend fun syncStep(" "suspend fun syncAbort(" "object AdmrCodec"
+                       "suspend fun closeDatabase()" "suspend fun destroy(" "Flow<AlienDBLiveHint>"
+                       "callbackFlow" "awaitClose" "observeDurabilityLoss"
+                       "touch.bridge.db.v1" "MIN_SIGNED_61" "MAX_SIGNED_61" "validateSigned61"
+                       "validateBridgeStoreId" "validateBridgeQueryTag" "nativeEmitLiveHint"
+                       "MAX_LIVE_GENERATION_ENTRIES")
+                 (list ".getNoBackupFilesDir(" "MutableSharedFlow")))
+           (f3 (audit-file root "ext/db_mobile/android/build_android_so.aln"
+                 (list "aarch64-linux-android" "-Wl,-z,max-page-size=16384" "-Wl,--version-script="
+                       "libaliendb_mobile.so" "[SKIP]" "adm_codec_s.als"
+                       "adm_core_leaf_s.aln" "adm_store_leaf_s.aln" "adm_store_posix_leaf_s.aln" "adm_jni_leaf_s.aln"
+                       "adm_jni_shell_leaf_s.aln" "\"adm_core_s.aln\"" "(r2c3 (if (fx= r2c2 0)"
+                       "(r2d (if (fx= r2c3 0)" "cs-obj jleaf-obj" "\"--function-sections\"" "-Wl,--gc-sections"
+                       "-ffunction-sections" "-Wl,--build-id=sha1" "-Wl,-z,nodelete" "adm_jni_state_s.als")
+                 (list "adm_crc32c_simd.c" "host_codec_native.aln")))
+           (fmt-r (ran runs "so-fmt"))
+           (f4 (if (fx= (at fmt-r 0) 0)
+                 0
+                 (progn (print-err (cat "[FAIL] build_android_so.aln alien-fmt --check: " (at fmt-r 2))) 1)))
+           (bad-api (ran runs "so-bad-api"))
+           (bad-empty (ran runs "so-bad-empty"))
+           (bad-pos (ran runs "so-bad-pos"))
+           (f5 (if (and (fx= (at bad-api 0) 2) (fx= (at bad-empty 0) 2) (fx= (at bad-pos 0) 2))
+                 0
+                 (progn (print-err "[FAIL] build_android_so.aln did not reject bad --api, empty --out, or positional arg with rc=2") 1))))
+      (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (check-kotlin-wire runs))))))
