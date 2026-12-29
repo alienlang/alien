@@ -83,6 +83,71 @@
         (reject-swaps root build dir cxx source (cdr rows))
         (progn (print-err (cat "[FAIL] swapped layout went unnoticed: " a ", " b "\n" (at r 2))) nil)))))
 
+;; C contract pinning 4 leaf signatures by exact C types (no source-text search:
+;; the C compiler rejects any signedness change). Covers config_ok bounds,
+;; admit gate, render status, and finish plan (4 of 8 leaf entrypoints).
+(def- sig-contract-src () -> str
+  (cat "#include \"adsp_oboe_host_leaf_s.h\"\n"
+       "_Static_assert(_Generic(&adsp_s_oboe_config_ok, int64_t (*)(int64_t, int64_t): 1, default: 0),\n"
+       "  \"oboe config_ok signature mismatch\");\n"
+       "_Static_assert(_Generic(&adsp_s_oboe_admit, int64_t (*)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t): 1, default: 0),\n"
+       "  \"oboe admit signature mismatch\");\n"
+       "_Static_assert(_Generic(&adsp_s_oboe_render_done, int64_t (*)(uint8_t *, int64_t, int64_t, int64_t, int64_t): 1, default: 0),\n"
+       "  \"oboe render_done signature mismatch\");\n"
+       "_Static_assert(_Generic(&adsp_s_oboe_finish, int64_t (*)(uint32_t *, int64_t): 1, default: 0),\n"
+       "  \"oboe finish signature mismatch\");\n"))
+
+;; Compile the signature contract against the header in `dir`. Returns rc.
+(def- sig-contract-rc ((cc str) (dir str)) -> i64 !exec
+  (let ((r (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" "-Werror" "-I" dir
+                              (sh/path-join dir "sig_contract.c")) "")))
+    (at r 0)))
+
+;; One signature fault as its name, unique site, and replacement in leaf source.
+(def- sig-mutants () -> (list (list str))
+  (list (list "config h_max signedness" "((h_max i64) (chans i64))" "((h_max u64) (chans i64))")
+        (list "config chans signedness" "((h_max i64) (chans i64))" "((h_max i64) (chans u64))")
+        (list "admit gate signedness" "((st (slice u8 mut)) (gate i64) (validation i64)" "((st (slice u8 mut)) (gate u64) (validation i64)")
+        (list "render status signedness" "((st (slice u8 mut)) (status i64) (frames i64)" "((st (slice u8 mut)) (status u64) (frames i64)")))
+
+;; Check live signatures pass, then require non-zero cc rc for each of the 4 signedness mutants.
+;; Emits its own header from live source into hdr (never reuses check-adapter's swapped header);
+;; skips when C++ is absent since cc alone cannot provide the layout contract.
+(def- check-sig-pins ((root str) (build str) (dir str) (source str)) -> bool (!exec !io !fs)
+  (if (null (find-tool "c++"))
+    (progn (print "[SKIP] Oboe signature pins: c++ not found") t)
+    (if-some (cc (find-tool "cc"))
+      (let ((hdr (sh/path-join dir "adsp_oboe_host_leaf_s.h"))
+            (live (sh/path-join dir "sig_live.aln")))
+        (write-file live source)
+        (write-file (sh/path-join dir "sig_contract.c") (sig-contract-src))
+        (cond
+          ((not (run-ok (list (sh/path-join build "alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                              "--target" "x86-64-linux" "--file" live "--out-obj" (sh/path-join dir "sig_live.o")
+                              "--emit-header" hdr)))
+           (progn (print-err "[FAIL] oboe signature live header does not emit") nil))
+          ((not (fx= (sig-contract-rc cc dir) 0))
+           (progn (print-err "[FAIL] oboe signature contract does not compile live") nil))
+          (t
+           (let ((ok (sig-reject-all root build dir cc source (sig-mutants))))
+             (if ok (progn (print "[OK] Oboe signature pins: 4 signedness mutants stop the C build") t)
+               nil)))))
+      (progn (print "[SKIP] Oboe signature pins: cc not found") t))))
+
+;; Require each signature mutant to stop the C contract build (rc only, no text search).
+(def- sig-reject-all ((root str) (build str) (dir str) (cc str) (source str) (rows (list (list str)))) -> bool (!exec !io !fs)
+  (if (null rows) t
+    (let* ((row (car rows)) (site (nth 1 row)) (rep (nth 2 row))
+           (mut (sh/path-join dir "sig_mutant.aln")) (obj (sh/path-join dir "sig_mutant.o"))
+           (hdr (sh/path-join dir "adsp_oboe_host_leaf_s.h")))
+      (write-file mut (plant! (cat "non-unique signature site: " (car row)) source site rep))
+      (if (and (run-ok (list (sh/path-join build "alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                             "--target" "x86-64-linux" "--file" mut "--out-obj" obj
+                             "--emit-header" hdr))
+               (not (fx= (sig-contract-rc cc dir) 0)))
+        (sig-reject-all root build dir cc source (cdr rows))
+        (progn (print-err (cat "[FAIL] signature mutant survived: " (car row))) nil)))))
+
 ;; The adapter compiles against the live layout and against no swapped one.
 (def- check-layout-pins ((root str) (build str) (dir str) (source str)) -> bool (!exec !io !fs)
   (if-some (cxx (find-tool "c++"))
@@ -128,7 +193,8 @@
              (compile-checked build "aarch64-linux" src a64)
              (run-ok (list (sh/path-join build "alien") "--alien-s" "--hidden" "-O2" "--tsan-atomics" "--verify-ir"
                            "--target" "x86-64-linux" "--file" src "--out-obj" (sh/path-join dir "x64-tsan.o")))
-             (check-layout-pins root build dir (read-file src)))
+             (check-layout-pins root build dir (read-file src))
+             (check-sig-pins root build dir (read-file src)))
       (progn
         (print "[OK] Oboe objects: x86-64 and AArch64 strict unprivileged verification")
         (print "[OK] Oboe object: x86-64 TSan atomics build with IR verification")

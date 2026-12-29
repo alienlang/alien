@@ -119,12 +119,15 @@
             ("ADSP_OS_MEDIA_OK" . "0") ("ADSP_OS_MEDIA_MUTED_PRE" . "1") ("ADSP_OS_MEDIA_MUTED_POST" . "2")
             ("ADSP_OS_MEDIA_DROPPED_FULL" . "3") ("ADSP_OS_MEDIA_EMPTY" . "4") ("ADSP_OS_MEDIA_ERR_ARG" . "-1")))))
 
-;; Check the public declarations of the header.
+;; Check the public declarations of the header, including the three plain
+;; ring helpers old suites left unprobed (3 exact signatures: plain produce,
+;; occupancy, dropped, plus the 8 already pinned above).
 (def- check-gate-abi ((cc str) (header str) (probe str) (flags (list str))) -> i64 !exec
   (let* ((o (abi/probe-declarations cc probe (append flags (list "-include" header))
               '("adsp_os_media_permit_init" "adsp_os_media_permit_publish" "adsp_os_media_permit_read_snapshot"
                 "adsp_os_media_permit_read_valid" "adsp_os_media_ring_init" "adsp_os_media_ring_produce_ex"
-                "adsp_os_media_ring_consume" "adsp_os_media_consume_and_process")))
+                "adsp_os_media_ring_consume" "adsp_os_media_consume_and_process"
+                "adsp_os_media_ring_produce" "adsp_os_media_ring_occupancy" "adsp_os_media_ring_dropped")))
          (keys '("boot_id" "sensor" "sess_id" "sess_epoch" "power_epoch" "display_epoch"))
          (page (append (list "seq") keys (list "expires_ms" "revocation_gen" "valid" "rail_ok"))))
     (record-pins o "adsp_permit_tuple" 48 (identity-fields keys 0 "unsigned long"))
@@ -150,7 +153,10 @@
         ("ring_init" . "int (struct adsp_os_media_ring *, const struct adsp_permit_shm *)")
         ("ring_produce_ex" . "int (struct adsp_os_media_ring *, const struct adsp_permit_tuple *, const float *, unsigned int, unsigned long, unsigned long, void (*)(void *), void *)")
         ("ring_consume" . "int (struct adsp_os_media_ring *, const struct adsp_permit_tuple *, unsigned long, unsigned long, float *, unsigned int *, unsigned int *)")
-        ("consume_and_process" . "int (struct adsp_os_media_ring *, const struct adsp_permit_tuple *, unsigned long, unsigned long, const float *, unsigned int, float *, float *, unsigned int *, int (*)(void *, const float *const *, float *const *, unsigned int), void *, void (*)(void *), void *)")))
+        ("consume_and_process" . "int (struct adsp_os_media_ring *, const struct adsp_permit_tuple *, unsigned long, unsigned long, const float *, unsigned int, float *, float *, unsigned int *, int (*)(void *, const float *const *, float *const *, unsigned int), void *, void (*)(void *), void *)")
+        ("ring_produce" . "int (struct adsp_os_media_ring *, const struct adsp_permit_tuple *, const float *, unsigned int, unsigned long, unsigned long)")
+        ("ring_occupancy" . "unsigned long (const struct adsp_os_media_ring *)")
+        ("ring_dropped" . "unsigned long (const struct adsp_os_media_ring *)")))
     0))
 
 ;; Link the Alien driver against one leaf object and run it.
