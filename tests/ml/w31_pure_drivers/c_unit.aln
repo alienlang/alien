@@ -1,0 +1,150 @@
+;;; tests/ml/w31_pure_drivers/c_unit.aln
+;;; Lets Alien drivers use the static functions and data of a C source, or of headers alone, without a line of C of their own.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers tests/ml/w31_pure_drivers/c_unit.aln MODE ...
+;;;
+;;;   object <object> <prefix> <names> COMMAND       compiles, and gives each static NAME a second name <prefix>NAME that other
+;;;                                                  objects of the same program or library can link to
+;;;   facts <image> <type> <rows> <output> COMMAND   checks the rows and writes the numbers that they ask for
+;;;
+;;; Names are separated by commas. COMMAND is <compiler>... -- <option>... <C file>; for headers alone, the options have an
+;;; -include for each and the file is -x c /dev/null. Everything has debug info in DWARF 4, and image is what was linked from the object, or on Darwin, whose linker
+;;; leaves debug info behind, the object itself. For rows that only ask for macros it may be "-".
+;;;
+;;; A row is "WHAT", "WHAT == NUMBER" or "WHAT :: C type". WHAT is sizeof Type, a member Type.path, a macro or enumerator, or with
+;;; "::" also a function or variable of the unit that defines type. The output has a line "WHAT|value|size" for each row without
+;;; "::", with the offset of a member as its value. Every row that does not hold is reported before the process fails.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :as ch)
+(import dwarf_reader :as d)
+(import c_macros :as m)
+(import c_types :as c)
+
+;; A compiler and what it compiles.
+(struct Cmd (cc (list str)) (args (list str)))
+(def- command ((argv (list str)) (cc (list str))) -> Cmd
+  (cond ((null argv) (error "c_unit: no -- after the compiler"))
+        ((equal (car argv) "--") (make-cmd (reverse cc) (cdr argv)))
+        (t (command (cdr argv) (cons (car argv) cc)))))
+
+;; Runs argv and returns its output, or raises with it.
+(def- must-run! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat "c_unit: " what " failed (rc " (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; ---- Objects ----
+
+;; Appends text to the file at path, which may be longer than a string can be.
+(def- append! ((path str) (text str)) -> i64 !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "cat >> \"$1\"" "sh" path) text)))
+    (if (fx= (at r 0) 0) 0 (error (cat "c_unit: cannot append to " path ": " (at r 2))))))
+
+;; Those of the compiler options that still matter for LLVM IR: code generation, debug info and the target.
+(def- code-flags ((argv (list str))) -> (list str)
+  (cond ((null argv) nil)
+        ((not (null (member (car argv) (list "-arch" "-target" "-isysroot"))))
+         (cons (car argv) (cons (cadr argv) (code-flags (cddr argv)))))
+        ((or (s/starts-with (car argv) "-O") (s/starts-with (car argv) "-f") (s/starts-with (car argv) "-m")
+             (s/starts-with (car argv) "--target"))
+         (cons (car argv) (code-flags (cdr argv))))
+        (t (code-flags (cdr argv)))))
+
+;; Text that f makes for every name.
+(def- each-name ((f (fn (str) str)) (names (list str))) -> str
+  (if (null names) "" (cat (funcall f (car names)) (each-name f (cdr names)))))
+
+;; Clang drops static functions and changes how they are called when it optimizes, so the second names go into its unoptimized IR.
+(def- clang-object! ((obj str) (pre str) (names (list str)) (c Cmd)) -> str !exec
+  (let ((ir (cat obj ".ll")) (all (cdr (ch/clang-emit-all-decls-flags (cmd-cc c) nil))))
+    (must-run! "compile" (append (cmd-cc c) (cmd-args c) all (common-flags)
+                                 (list "-fkeep-static-consts" "-Xclang" "-disable-llvm-passes" "-emit-llvm" "-S" "-o" ir)))
+    (append! ir (each-name (lambda ((n str)) -> str (cat "@" pre n " = hidden alias i8, ptr @" n "\n")) names))
+    (must-run! "optimize" (append (cmd-cc c) (code-flags (cmd-args c)) (list "-x" "ir" "-c" ir "-o" obj)))
+    ir))
+
+;; GCC keeps static functions and data on request, with the calling convention of the C ABI. The assembler gives them second names.
+(def- gcc-object! ((obj str) (pre str) (names (list str)) (c Cmd)) -> str !exec
+  (let ((asm (cat obj ".s")))
+    (must-run! "compile" (append (cmd-cc c) (cmd-args c) (common-flags)
+                                 (list "-fkeep-static-functions" "-fkeep-inline-functions" "-fno-toplevel-reorder" "-fno-ipa-sra"
+                                       "-fno-ipa-cp" "-fno-ipa-ra" "-fno-ipa-icf" "-S" "-o" asm)))
+    (append! asm (each-name (lambda ((n str)) -> str (cat "\t.globl " pre n "\n\t.hidden " pre n "\n\t.set " pre n ", " n "\n")) names))
+    (must-run! "assemble" (append (cmd-cc c) (list "-c" asm "-o" obj)))
+    asm))
+
+;; What both compilers need for debug info that dwarf_reader.aln can read, and for unused functions to be dropped by the linker.
+(def- common-flags () -> (list str)
+  (list "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-ffunction-sections" "-fdata-sections"))
+
+;; Mode object.
+(def- object! ((obj str) (pre str) (names (list str)) (c Cmd)) -> i64 (!fs !exec)
+  (let ((clang (s/contains (must-run! "compiler version" (append (cmd-cc c) (list "--version"))) "clang")))
+    (sh/rm-rf (if clang (clang-object! obj pre names c) (gcc-object! obj pre names c))))
+  0)
+
+;; ---- Facts ----
+
+;; Debug info, unless only macros are asked for, the unit's type, and the macros of the source.
+(struct Src (x (? d/Dwarf)) (home str) (macros (map str str)))
+
+;; Debug info of the image.
+(def- info ((src Src)) -> d/Dwarf (or (src-x src) (error "c_unit: only an image can tell this")))
+
+;; Value and size of what a row asks for, or nil.
+(def- number ((src Src) (what str)) -> (? (pair int int))
+  (let ((dot (s/index-of what ".")))
+    (cond
+      ((s/starts-with what "sizeof ")
+       (let* ((ty (sub what 7 (len what))) (n (or (d/size-of (info src) ty) (d/size-of (info src) (cat "struct " ty)))))
+         (if n (cons n n) nil)))
+      ((fx>= dot 0)
+       (let ((root (sub what 0 dot)) (path (sub what (fx+ dot 1) (len what))))
+         (or (d/field-of (info src) root path) (d/field-of (info src) (cat "struct " root) path))))
+      (t (let ((v (m/macro-int (src-macros src) (lambda ((n str)) -> (? int) (if (null (src-x src)) nil (d/const-of (info src) n))) what)))
+           (if (null v) nil (cons v 0)))))))
+
+;; The parts of row around sep, or nil.
+(def- split ((row str) (sep str)) -> (? (pair str str))
+  (let ((k (string-find row sep 0))) (if (fx< k 0) nil (cons (sub row 0 k) (sub row (fx+ k (len sep)) (len row))))))
+
+;; What is wrong with a row about a type, or "".
+(def- type-error ((src Src) (what str) (want str)) -> str !try
+  (let* ((r (xa-try (lambda () -> (? str) (c/declared (info src) (src-home src) what)))) (have (at r 1))
+         (w (c/written (info src) want)))
+    (cond ((not (eq (at r 0) 'ok)) (cat what ": " (str have) "\n"))
+          ((null have) (cat what " does not exist\n"))
+          ((equal have w) "")
+          (t (cat what " has another type: C has " (str have) ", not " w "\n")))))
+
+;; Checks a row about a number, whose value must be want unless that is "". Returns the output line and the error.
+(def- number-row ((src Src) (what str) (want str)) -> (pair str str)
+  (let ((n (number src what)))
+    (cond ((null n) (cons "" (cat what " does not exist\n")))
+          ((and (not (equal want "")) (not (equal want (str (car n))))) (cons "" (cat what " is " (str (car n)) ", not " want "\n")))
+          (t (cons (cat what "|" (str (car n)) "|" (str (cdr n)) "\n") "")))))
+
+;; Output lines and errors of all rows, last first.
+(def- check-rows ((src Src) (rows (list str)) (out (list str)) (bad (list str))) -> (pair (list str) (list str)) !try
+  (if (null rows) (cons out bad)
+    (let* ((row (s/trim (car rows))) (ty (split row " :: ")) (eq (split row " == "))
+           (r (cond ((equal row "") (cons "" ""))
+                    (ty (cons "" (type-error src (car ty) (cdr ty))))
+                    (eq (number-row src (car eq) (cdr eq)))
+                    (t (number-row src row "")))))
+      (check-rows src (cdr rows) (cons (car r) out) (cons (cdr r) bad)))))
+
+;; Mode facts.
+(def- facts! ((image str) (home str) (rows str) (out str) (c Cmd)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((macros (m/read-macros (s/split-lines (must-run! "list macros" (append (cmd-cc c) (cmd-args c) (list "-E" "-dM")))) (map)))
+         (r (check-rows (make-src (if (equal image "-") nil (d/dwarf-new (d/load-image image))) home macros) (s/split-lines (read-file rows)) nil nil))
+         (bad (string-join (reverse (cdr r)) "")))
+    (write-file out (string-join (reverse (car r)) ""))
+    (if (equal bad "") 0 (progn (print-err (s/trim-right bad)) 1))))
+
+;; Either mode.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv))) (mode (if av (car av) "")) (n (len av)))
+    (cond ((and (equal mode "object") (fx> n 4)) (object! (nth 1 av) (nth 2 av) (s/split-char (nth 3 av) 44) (command (cddr (cddr av)) nil)))
+          ((and (equal mode "facts") (fx> n 5)) (facts! (nth 1 av) (nth 2 av) (nth 3 av) (nth 4 av) (command (cdr (cddr (cddr av))) nil)))
+          (t (error "usage: c_unit.aln object <object> <prefix> <names> COMMAND | facts <image> <type> <rows> <output> COMMAND")))))

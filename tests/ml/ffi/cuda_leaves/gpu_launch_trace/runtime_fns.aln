@@ -1,17 +1,17 @@
 ;;; tests/ml/ffi/cuda_leaves/gpu_launch_trace/runtime_fns.aln -- What the launch trace drivers need to know of the C runtime: the
-;;; static functions that they call, by position in the C table that the runner generates, the signature of every function that
-;;; they call or replace, and the structs whose layout they read.
+;;; static functions that they call, by position in a table that the runner generates, the signature of every function that they
+;;; call or replace, and the structs whose layout they read.
 ;;;
-;;; The macros call and hook! take the types of every call and callback from the signatures here, and the runner turns the same
-;;; rows into C11 static assertions against the runtime. A row that no longer matches its header therefore fails to compile.
+;;; The macros call and hook! take the types of every call and callback from the signatures here, and the runner compares the same
+;;; rows with the debug info of the runtime. A row that no longer matches its header therefore fails the test before it runs.
 
 (module gpu_launch_trace.runtime_fns
   (import str :as s)
-  (export runtime-fns library-fns structs library-structs table-src signature-groups signature-of abi-type signature-src)
+  (export runtime-fns library-fns structs library-structs table-src c-names prefix signature-groups signature-of abi-type signature-facts)
 
-  ;; Objects of the generated unit and of the runtime. trace_cells is the zeroed memory for the state of the drivers, and must
-  ;; come first. trace_fe holds every exception flag, then every one except inexact.
-  (def- objects () -> (list str) '("trace_cells" "trace_fe" "trace_compiler" "&g_nccl_p2p"))
+  ;; Objects of trace_cells.als and of the runtime. trace_cells is the zeroed memory for the state of the drivers, and must come
+  ;; first.
+  (def- objects () -> (list str) '("trace_cells" "&g_nccl_p2p"))
 
   ;; Signature rows are (name result parameter ...) in C spelling. Handles and enumerations have their underlying type, so that
   ;; a changed typedef does not match either. These are functions of ext/ml/alien_ml_rt.c that serve requests.
@@ -111,7 +111,7 @@
                            "struct RtLtLayoutOpaque *" "void *" "struct RtLtLayoutOpaque *" "const RtLtAlgo *" "void *" "size_t"
                            "struct CUstream_st *")))
 
-  ;; Every row, in groups that each make one small C unit.
+  ;; Every row, in groups.
   (def signature-groups () -> (list (list (list str)))
     (list (request-rows) (stream-rows) (library-rows) (driver-rows) (graph-rows) (blas-rows)))
 
@@ -143,36 +143,29 @@
       "RtKvqStreamWs" "RtCublasLt" "RtLtHeuristic" "RtNcclP2pApi" "RtCompiledPlan"))
   (def library-structs () -> (list str) '("RtDlPtrArg"))
 
-  ;; C unit that includes the runtime source and hands out fns by position. The functions are static, so only code in the
-  ;; same unit can name them. A position outside the table ends the process.
-  (def table-src ((source str) (fns (list str))) -> str
-    (cat "#include \"" source "\"\n#include <fenv.h>\n\n"
-         "static uint64_t trace_cells[1 << 19];\n"
-         "static int trace_fe[] = {FE_ALL_EXCEPT, FE_ALL_EXCEPT & ~FE_INEXACT};\n"
-         "#ifdef __clang__\nstatic char trace_compiler[] = \"clang\";\n#else\nstatic char trace_compiler[] = \"gcc\";\n#endif\n"
-         "void *trace_fn(int64_t i);\n\nvoid *trace_fn(int64_t i) {\n"
-         "    static void *const fns[] = {" (wrap fns 31 "        " "") "\n    };\n"
-         "    if (i < 0 || i >= (int64_t)(sizeof fns / sizeof fns[0]))\n        abort();\n    return fns[i];\n}\n"))
+  ;; What the second name of a static function or variable of the runtime starts with (c_unit.aln).
+  (def prefix () -> str "trace_c_")
+  ;; The C name behind an entry of fns.
+  (def- c-name ((nm str)) -> str (if (s/starts-with nm "&") (sub nm 1 (len nm)) nm))
+  ;; The static functions and variables of the runtime among fns.
+  (def c-names ((fns (list str))) -> (list str)
+    (cond ((null fns) nil) ((equal (car fns) "trace_cells") (c-names (cdr fns))) (t (cons (c-name (car fns)) (c-names (cdr fns))))))
 
-  ;; C unit that fails to compile, naming the row, unless every function and field of rows has exactly the type of its row.
-  (def signature-src ((source str) (rows (list (list str)))) -> str
-    (cat "#include \"" source "\"\n\ntypedef struct RtCublasLt RtCublasLt;\n"
-         "#define ROW(e, t) _Static_assert(_Generic(e, t: 1, default: 0), #e \" has another type\")\n\n"
-         (rows-src rows)))
-  (def- rows-src ((rows (list (list str)))) -> str
-    (if (null rows)
-      ""
-      (let* ((row (car rows)) (name (car row)) (dot (string-find name "." 0)) (ps (or (cddr row) '("void")))
-             (expr (if (fx< dot 0) name (cat "((" (sub name 0 dot) " *)0)->" (sub name (fx+ dot 1) (len name)))))
-             (types (cons (cat (cadr row) " (*)(" (car ps)) (cdr ps))))
-        (cat "ROW(" expr "," (wrap types (fx+ (len expr) 5) "    " "") "));\n" (rows-src (cdr rows))))))
+  ;; Alien-S leaves that hand out the addresses of fns by position, and tell whether Clang compiled the runtime. The functions are
+  ;; static, so the runtime object has second names for them. A position outside the table ends the process.
+  (def table-src ((fns (list str)) (clang bool)) -> str
+    (cat "(static-data none (array u64 1) (0) :ro)\n" (symbols fns 0)
+         "(def trace_fn ((i i64)) -> i64\n" (addresses fns 0) "  (return (table-ref none i)))\n"
+         "(def trace_clang () -> i64 (return " (if clang "1" "0") "))\n"))
+  (def- symbols ((fns (list str)) (i i64)) -> str
+    (if (null fns) ""
+      (cat "(extern-data f" (str i) " \"" (if (equal (car fns) "trace_cells") "" (prefix)) (c-name (car fns)) "\")\n"
+           (symbols (cdr fns) (fx+ i 1)))))
+  (def- addresses ((fns (list str)) (i i64)) -> str
+    (if (null fns) "" (cat "  (if (= i " (str i) ") (return (extern-addr f" (str i) ")))\n" (addresses (cdr fns) (fx+ i 1)))))
 
-  ;; Items separated by commas, each after a space, or on a new line behind indent where column 100 would be passed; col is the
-  ;; end of the last line. The last item leaves room for three more characters.
-  (def- wrap ((items (list str)) (col i64) (indent str) (acc str)) -> str
-    (if (null items)
-      acc
-      (let* ((item (cat (car items) (if (cdr items) "," ""))) (end (fx+ (fx+ col 1) (len item))))
-        (if (fx> end (if (cdr items) 100 97))
-          (wrap (cdr items) (fx+ (len indent) (len item)) indent (cat acc "\n" indent item))
-          (wrap (cdr items) end indent (cat acc " " item)))))))
+  ;; Rows for c_unit.aln, which holds the C type of every function and field against them.
+  (def signature-facts ((rows (list (list str)))) -> str
+    (if (null rows) ""
+      (let* ((row (car rows)) (ps (string-join (or (cddr row) '("void")) ", ")))
+        (cat (car row) " :: " (cadr row) (if (s/contains (car row) ".") " (*)(" " (") ps ")\n" (signature-facts (cdr rows)))))))

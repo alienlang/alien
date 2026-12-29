@@ -3,37 +3,79 @@
 ;;; Replaces ext/ml/test_rt_cuda_jagged_bmm_attn.c with 1:1 parity across head dimensions, PTX entries,
 ;;; init/launch state guards, K=0 empty-reduction, INT64_MAX overflow, and uint32 grid-clamping checks.
 
-;; ---------------------------------------------------------------------------
-;; C ABI imports (thin static-inline forwarder jba_abi.o)
-;; ---------------------------------------------------------------------------
+;;; m17_jagged_bmm_attn_ffi_test.aln writes the module w50_c, with the calls and layouts of the header, before it compiles this.
 
-(import ml_ffi_pure_helpers :only (cu-ok))
+(import w18_pure_drivers.driver_kit :as k)
+(import w50_c :only (rt_cuda_jag_bmm_attn_init rt_cuda_jag_attn_fwd rt_cuda_jag_attn_bwd rt_cuda_jag_dense_bmm))
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
 
-(extern-c c-jba-attn-fwd-dim "jba_attn_fwd_dim" ((d i32)) -> i32)
-(extern-c c-jba-sm80-ptx "jba_sm80_ptx" () -> c-ptr)
-(extern-c c-jba-sm89-ptx "jba_sm89_ptx" () -> c-ptr)
-(extern-c c-jba-init "jba_init" ((st-mode i32) (js-mode i32)) -> i32)
-(extern-c c-jba-reset-mock "jba_reset_mock" ((full-mock i32)) -> void)
-(extern-c c-jba-launches "jba_launches" () -> u32)
-(extern-c c-jba-last-gx "jba_last_gx" () -> u32)
-(extern-c c-jba-last-gy "jba_last_gy" () -> u32)
-(extern-c c-jba-guard-attn-fwd "jba_guard_attn_fwd" ((st-mode i32) (js-mode i32)) -> i32)
-(extern-c c-jba-guard-attn-bwd "jba_guard_attn_bwd" ((st-mode i32) (js-mode i32)) -> i32)
-(extern-c c-jba-guard-dense-bmm "jba_guard_dense_bmm" ((st-mode i32) (js-mode i32)) -> i32)
-(extern-c c-jba-dense-bmm "jba_dense_bmm"
-          ((b i64) (tl i64) (ml-hi u32) (ml-lo u32) (k-hi u32) (k-lo u32) (n-hi u32) (n-lo u32)) -> i32)
-(extern-c c-jba-attn-fwd "jba_attn_fwd"
-          ((b i64) (tq i64) (tk-hi u32) (tk-lo u32) (mq-hi u32) (mq-lo u32)) -> i32)
-(extern-c c-jba-attn-bwd "jba_attn_bwd"
-          ((b i64) (tq i64) (tk i64) (mq-hi u32) (mq-lo u32) (mk-hi u32) (mk-lo u32)) -> i32)
+(extern-c c-jba-sm80-ptx "header_data_0" () -> c-ptr)
+(extern-c c-jba-sm89-ptx "header_data_1" () -> c-ptr)
 (extern-c c-strstr "strstr" ((hay c-ptr) (needle c-str)) -> c-ptr)
 
 ;; ---------------------------------------------------------------------------
-;; Constants & assertions
+;; Mock driver & calls
 ;; ---------------------------------------------------------------------------
 
 ;; Returns RT_JAG_CUDA_EINVAL constant (1).
 (def- jag-einval () -> i64 1)
+(def- cu-ok () -> i64 (c/enum "CUDA_SUCCESS"))
+(def- bf16 () -> i64 (c/enum "RT_JAG_DT_BF16"))
+(def- softmax () -> i64 (c/enum "RT_JAG_ATTN_SOFTMAX_FULL"))
+
+;; What the mock recorded: five unsigned words in a block whose address is tally 0, since a callback takes no context. They are the
+;; number of launches, the last grid, and the last kernel and its first parameter.
+(def- recorded ((i i64)) -> int !ffi (ffi-read-u64 (k/tally 0) (fx* 8 i)))
+(def- record! ((i i64) (v int)) -> bool !ffi (ffi-write-u64 (k/tally 0) (fx* 8 i) v) t)
+(def- launches () -> int !ffi (recorded 0))
+(def- last-gx () -> int !ffi (recorded 1))
+(def- last-gy () -> int !ffi (recorded 2))
+(def- last-kernel () -> int !ffi (recorded 3))
+(def- last-param () -> int !ffi (recorded 4))
+
+;; cuLaunchKernel: records the launch, and counts it last, because a trap in a callback would look like CUDA_SUCCESS to C.
+(def launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64) (s int) (params int) (extra int)) -> i64 !ffi
+  (record! 1 gx)
+  (record! 2 gy)
+  (record! 3 f)
+  (record! 4 (ffi-read-u64 (ffi-read-u64 params 0) 0))
+  (record! 0 (+ (launches) 1))
+  (cu-ok))
+
+;; Handle of kernel i, which no one may dereference. Its top byte is that of a tagged ARM64 address.
+(def- kernel ((i i64)) -> int (+ 12970366926827356160 (fx* 256 i)))
+
+;; Gives the kernel table every handle, or only that of the BF16 dense BMM, from i on.
+(def- fill-kernels! ((js int) (full bool) (i i64)) -> bool !ffi
+  (if (fx>= i (c/enum "RT_JAG_BMM_NFN")) t
+    (progn (if (or full (fx= i 4)) (c/put-at! js "RtJagBmmAttnState.fn" i (kernel i)) nil) (fill-kernels! js full (fx+ i 1)))))
+
+;; A session whose driver is the mock, and its initialized kernel state.
+(struct Mock (st int) (js int))
+(def- reset-mock ((full bool)) -> Mock !ffi
+  (k/tally! 0 (k/zbuf 40))
+  (let ((js (c/new "RtJagBmmAttnState" "initialized" 1)))
+    (fill-kernels! js full 0)
+    (make-mock (c/hooks! (c/new "RtState") "RtState" "cu.cuLaunchKernel" launch) js)))
+
+;; Session states: 0 NULL, 1 unloaded, 2 loaded. Kernel states: 0 NULL, 1 uninitialized, 2 initialized.
+(def- mk-st ((m i64)) -> int !ffi
+  (cond ((fx= m 0) 0) ((fx= m 1) (c/new "RtState")) (t (c/new "RtState" "is_cuda" 1 "cu.loaded" 1))))
+(def- mk-js ((m i64)) -> int !ffi
+  (cond ((fx= m 0) 0) ((fx= m 1) (c/new "RtJagBmmAttnState")) (t (c/new "RtJagBmmAttnState" "initialized" 1))))
+
+;; Dense BMM on device addresses 1 to 4.
+(def- dense-bmm ((m Mock) (b i64) (tl int) (ml int) (kk int) (n int)) -> i64 !ffi
+  (rt_cuda_jag_dense_bmm (mock-st m) (mock-js m) (bf16) (bf16) nil nil 1 2 3 4 b tl ml kk n 1.0 1.0))
+;; Forward attention with head dimension d on device addresses from q on.
+(def- attn-fwd-at ((m Mock) (d i64) (q int) (b i64) (tq int) (tk int) (mq int)) -> i64 !ffi
+  (rt_cuda_jag_attn_fwd (mock-st m) (mock-js m) (bf16) (bf16) d q (+ q 1) (+ q 2) (+ q 3) (+ q 4) (+ q 5) 0 b tq tk mq 1 1 1.0 1.0
+                        (softmax)))
+(def- attn-fwd ((m Mock) (b i64) (tq int) (tk int) (mq int)) -> i64 !ffi (attn-fwd-at m 64 1 b tq tk mq))
+(def- attn-fwd-dim ((m Mock) (d i64)) -> i64 !ffi (attn-fwd-at m d 1 1 64 64 64))
+;; Backward attention on device addresses 1 to 12.
+(def- attn-bwd ((m Mock) (b i64) (tq int) (tk int) (mq int) (mk int)) -> i64 !ffi
+  (rt_cuda_jag_attn_bwd (mock-st m) (mock-js m) nil 64 1 2 3 4 5 6 7 8 9 10 11 12 b tq tk mq mk 1 1 1.0 1.0 1.0 1.0 1.0 1.0 (softmax)))
 
 ;; Fails immediately with diagnostic message when cond is false.
 (def- check! ((msg str) (ok bool)) -> bool !io
@@ -45,69 +87,71 @@
 
 ;; Verifies all 3 launch functions fail closed with RT_JAG_CUDA_EINVAL for invalid (st-mode, js-mode).
 (def- check-launch-guards! ((label str) (st-mode i64) (js-mode i64)) -> bool (!io !ffi)
-  (check! (cat label " attn_fwd") (fx= (c-jba-guard-attn-fwd st-mode js-mode) (jag-einval)))
-  (check! (cat label " attn_bwd") (fx= (c-jba-guard-attn-bwd st-mode js-mode) (jag-einval)))
-  (check! (cat label " dense_bmm") (fx= (c-jba-guard-dense-bmm st-mode js-mode) (jag-einval))))
+  (let ((st (mk-st st-mode)) (js (mk-js js-mode)))
+    (check! (cat label " attn_fwd")
+            (fx= (rt_cuda_jag_attn_fwd st js (bf16) (bf16) 32 0 0 0 0 0 0 0 0 0 0 0 1 1 1.0 1.0 (softmax)) (jag-einval)))
+    (check! (cat label " attn_bwd")
+            (fx= (rt_cuda_jag_attn_bwd st js nil 32 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1.0 1.0 1.0 1.0 1.0 1.0 (softmax)) (jag-einval)))
+    (check! (cat label " dense_bmm")
+            (fx= (rt_cuda_jag_dense_bmm st js (bf16) (bf16) nil nil 0 0 0 0 0 0 0 0 0 1.0 1.0) (jag-einval)))))
 
 ;; K == 0 empty reduction must still launch to zero out_jag; K < 0 rejects; N == 0 skips launch.
 (def- check-dense-bmm-empty-k! () -> bool (!io !ffi)
-  (c-jba-reset-mock 0)
-  (check! "dense_bmm K=0 launches"
-          (fx= (c-jba-dense-bmm 2 70 0 65 0 0 0 96) (cu-ok)))
-  (check! "dense_bmm K=0 grid (4,2)"
-          (and (= (c-jba-launches) 1) (= (c-jba-last-gx) 4) (= (c-jba-last-gy) 2)))
-  (check! "dense_bmm K=-1 rejected"
-          (fx= (c-jba-dense-bmm 2 70 0 65 4294967295 4294967295 0 96) (jag-einval)))
-  (check! "dense_bmm N=0 succeeds without launch"
-          (and (fx= (c-jba-dense-bmm 2 70 0 65 0 8 0 0) (cu-ok)) (= (c-jba-launches) 1))))
+  (let ((m (reset-mock nil)))
+    (check! "dense_bmm K=0 launches" (fx= (dense-bmm m 2 70 65 0 96) (cu-ok)))
+    (check! "dense_bmm K=0 grid (4,2)" (and (= (launches) 1) (= (last-gx) 4) (= (last-gy) 2)))
+    (check! "dense_bmm K=-1 rejected" (fx= (dense-bmm m 2 70 65 -1 96) (jag-einval)))
+    (check! "dense_bmm N=0 succeeds without launch" (and (fx= (dense-bmm m 2 70 65 8 0) (cu-ok)) (= (launches) 1)))))
 
 ;; Hostile INT64_MAX overflow, uint32 grid truncation, negative counts, and pre-launch validation guards.
 (def- check-overflow-and-grid-guards! () -> bool (!io !ffi)
-  ;; INT64_MAX = (0x7fffffff, 0xffffffff), -1 = (0xffffffff, 0xffffffff)
-  (c-jba-reset-mock 1)
-  (check! "dense_bmm N=INT64_MAX" (fx= (c-jba-dense-bmm 1 64 0 64 0 64 2147483647 4294967295) (jag-einval)))
-  (check! "dense_bmm max_L=INT64_MAX" (fx= (c-jba-dense-bmm 1 64 2147483647 4294967295 0 64 0 64) (jag-einval)))
-  (check! "dense_bmm 0 launches" (= (c-jba-launches) 0))
+  (let ((m (reset-mock t)) (huge 9223372036854775807))
+    (check! "dense_bmm N=INT64_MAX" (fx= (dense-bmm m 1 64 64 64 huge) (jag-einval)))
+    (check! "dense_bmm max_L=INT64_MAX" (fx= (dense-bmm m 1 64 huge 64 64) (jag-einval)))
+    (check! "dense_bmm 0 launches" (= (launches) 0))
+    (check! "attn_fwd max_q=INT64_MAX" (fx= (attn-fwd m 1 64 64 huge) (jag-einval)))
+    (check! "attn_fwd total_k=-1" (fx= (attn-fwd m 1 64 -1 64) (jag-einval)))
+    (check! "attn_fwd 0 launches" (= (launches) 0))
+    (check! "attn_bwd max_q=INT64_MAX" (fx= (attn-bwd m 1 64 64 huge 64) (jag-einval)))
+    (check! "attn_bwd max_k=INT64_MAX" (fx= (attn-bwd m 1 64 64 64 huge) (jag-einval)))
+    (check! "attn_bwd oversized kvt" (fx= (attn-bwd m 1 64 64 64 4194304) (jag-einval)))
+    (check! "attn_bwd 0 launches" (= (launches) 0))))
 
-  (check! "attn_fwd max_q=INT64_MAX" (fx= (c-jba-attn-fwd 1 64 0 64 2147483647 4294967295) (jag-einval)))
-  (check! "attn_fwd total_k=-1" (fx= (c-jba-attn-fwd 1 64 4294967295 4294967295 0 64) (jag-einval)))
-  (check! "attn_fwd 0 launches" (= (c-jba-launches) 0))
+;; The head dimensions that have kernels.
+(def- check-head-dims! () -> bool (!io !ffi)
+  (let ((m (reset-mock t)))
+    (check! "head dims 32, 64 and 128 launch"
+            (and (fx= (attn-fwd-dim m 32) (cu-ok)) (fx= (attn-fwd-dim m 64) (cu-ok)) (fx= (attn-fwd-dim m 128) (cu-ok))
+                 (= (launches) 3)))
+    (check! "head dims 0, 63, 96 and 256 rejected"
+            (and (fx= (attn-fwd-dim m 0) (jag-einval)) (fx= (attn-fwd-dim m 63) (jag-einval))
+                 (fx= (attn-fwd-dim m 96) (jag-einval)) (fx= (attn-fwd-dim m 256) (jag-einval)) (= (launches) 3)))))
 
-  (check! "attn_bwd max_q=INT64_MAX" (fx= (c-jba-attn-bwd 1 64 64 2147483647 4294967295 0 64) (jag-einval)))
-  (check! "attn_bwd max_k=INT64_MAX" (fx= (c-jba-attn-bwd 1 64 64 0 64 2147483647 4294967295) (jag-einval)))
-  ;; 65536 * 64 = 4194304 = (0, 4194304)
-  (check! "attn_bwd oversized kvt" (fx= (c-jba-attn-bwd 1 64 64 0 64 0 4194304) (jag-einval)))
-  (check! "attn_bwd 0 launches" (= (c-jba-launches) 0)))
+;; A device address and a kernel handle reach the driver with all 64 bits, whether or not the address has a tag.
+(def- check-address! ((q int)) -> bool (!io !ffi)
+  (let ((m (reset-mock t)))
+    (check! (cat "launch with address " (str q))
+            (and (fx= (attn-fwd-at m 64 q 1 64 64 64) (cu-ok)) (= (launches) 1) (= (last-param) q) (= (last-kernel) (kernel 24))))))
 
 ;; Entrypoint: runs all jagged BMM & attention host ABI checks.
 (def xa-cli-main () -> i64 (!io !ffi)
-  (c-jba-reset-mock 1)
-  (check! "head dims 32, 64 and 128 launch"
-          (and (fx= (c-jba-attn-fwd-dim 32) (cu-ok)) (fx= (c-jba-attn-fwd-dim 64) (cu-ok))
-               (fx= (c-jba-attn-fwd-dim 128) (cu-ok)) (= (c-jba-launches) 3)))
-  (check! "head dims 0, 63, 96 and 256 rejected"
-          (and (fx= (c-jba-attn-fwd-dim 0) (jag-einval)) (fx= (c-jba-attn-fwd-dim 63) (jag-einval))
-               (fx= (c-jba-attn-fwd-dim 96) (jag-einval)) (fx= (c-jba-attn-fwd-dim 256) (jag-einval))
-               (= (c-jba-launches) 3)))
-
-  (let ((p80 (c-jba-sm80-ptx))
-        (p89 (c-jba-sm89-ptx)))
-    (ptx-has! p80 ".entry alien_jag_attn_fwd_bf16_bf16_d128_sm_80(")
-    (ptx-has! p80 ".entry alien_jag_attn_bwd_dq_bf16_bf16_bf16_d128_sm_80(")
-    (ptx-has! p80 ".entry alien_jag_attn_bwd_dkv_bf16_bf16_bf16_d128_sm_80(")
-    (ptx-has! p80 ".entry alien_jag_dense_bmm_bf16_bf16_ty0_b0_none_sm_80(")
-    (ptx-has! p89 ".entry alien_fp8_quant_e4m3_bf16_sm_89("))
-
-  ;; init modes: st-mode 0=NULL, 1=unloaded, 2=loaded; js-mode 0=NULL, 1=uninit, 2=init
-  (check! "init NULL st" (fx= (c-jba-init 0 1) 0))
-  (check! "init unloaded st" (fx= (c-jba-init 1 1) 0))
-  (check! "init NULL js" (fx= (c-jba-init 2 0) 0))
-
-  (check-launch-guards! "NULL st" 0 2)
-  (check-launch-guards! "NULL js" 2 0)
-  (check-launch-guards! "uninit js" 2 1)
-
-  (check-dense-bmm-empty-k!)
-  (check-overflow-and-grid-guards!)
+  (k/scope
+    (check-head-dims!)
+    (let ((p80 (c-jba-sm80-ptx)) (p89 (c-jba-sm89-ptx)))
+      (ptx-has! p80 ".entry alien_jag_attn_fwd_bf16_bf16_d128_sm_80(")
+      (ptx-has! p80 ".entry alien_jag_attn_bwd_dq_bf16_bf16_bf16_d128_sm_80(")
+      (ptx-has! p80 ".entry alien_jag_attn_bwd_dkv_bf16_bf16_bf16_d128_sm_80(")
+      (ptx-has! p80 ".entry alien_jag_dense_bmm_bf16_bf16_ty0_b0_none_sm_80(")
+      (ptx-has! p89 ".entry alien_fp8_quant_e4m3_bf16_sm_89("))
+    (check! "init NULL st" (not (rt_cuda_jag_bmm_attn_init (mk-st 0) (mk-js 1) 0 0)))
+    (check! "init unloaded st" (not (rt_cuda_jag_bmm_attn_init (mk-st 1) (mk-js 1) 0 0)))
+    (check! "init NULL js" (not (rt_cuda_jag_bmm_attn_init (mk-st 2) (mk-js 0) 0 0)))
+    (check-launch-guards! "NULL st" 0 2)
+    (check-launch-guards! "NULL js" 2 0)
+    (check-launch-guards! "uninit js" 2 1)
+    (check-dense-bmm-empty-k!)
+    (check-overflow-and-grid-guards!)
+    (check-address! 16384)
+    (check-address! 12970366926827094016))
   (print "PASS: jagged BMM and attention host checks")
   0)

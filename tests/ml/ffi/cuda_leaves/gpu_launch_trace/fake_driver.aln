@@ -5,7 +5,7 @@
 (module gpu_launch_trace.fake_driver
   (import gpu_launch_trace.runtime :as t)
   (import str :as s)
-  (export open-session!)
+  (export open-session! close-session!)
 
   (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
   (extern-c c-realloc "realloc" ((p c-ptr) (n u64)) -> c-ptr)
@@ -284,4 +284,14 @@
       (t/f! st RtState.cu.stream (t/w streams 0))
       (t/f! pool RtCudaStreamsState.default_stream (t/w streams 0))
       (t/each (g 1 6) (t/f! (t/graph g) RtCudaGraph.in_use 1 RtCudaGraph.cap_seq g))
-      (attach!))))
+      (attach!)))
+
+  ;; Tears the session down as the runtime would, and releases its blocks.
+  (def close-session! () -> bool !ffi
+    (let ((st (t/w st)))
+      (t/teardown-sampling!)
+      (t/call "rt_cuda_kv_quant_teardown" st)
+      (t/call "rt_fp4_lt_shutdown" st)
+      (t/release (t/f st RtState.cublaslt))
+      (t/release (t/f st RtState.streams_state))
+      (t/release st))))

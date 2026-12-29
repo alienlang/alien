@@ -12,6 +12,7 @@
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import alien_serve_mock_libcuda :as mlc)
 (import ml_llm_test_helpers :only (count-sub))
 
@@ -41,16 +42,35 @@
       (progn (print (cat "[PASS] " so ": SONAME libalien_serve_cuda.so, NODELETE, 49 `T as_*` exports, no libcudart / libcublas / libcuda in NEEDED")) 0)
       (error (cat "alien_serve_host_test FAILED: " so " is not the host-only production DSO:\n" dyn)))))
 
-;; C probe printing `<field-id> <offsetof(AsStepDesc, field)>` for the 21 descriptor fields the suite writes directly
-;; (field ids of alien_serve_host_helpers.aln desc-field-off).
-(def- offsets-probe-src () -> str
-  (cat "#include <stdio.h>\n#include <stddef.h>\n#include \"alien_serve_cuda.h\"\n"
-       "#define P(i,f) printf(\"%d %zu\\n\",i,offsetof(AsStepDesc,f))\n"
-       "int main(void){P(0,token_pos);P(1,decode_kv_len);P(2,decode_seq_slot);P(3,token_seq_slot);P(4,prefill_kv_len);\n"
-       "P(5,prefill_seq_slot);P(6,prefill_tok_len);P(7,prefill_tok_off);P(8,logits_tok_idx);P(9,spec_k);P(10,num_tokens);\n"
-       "P(11,num_logits_rows);P(12,num_decode_rows);P(13,num_prefill_seqs);P(14,token_prev_out);P(15,token_ids);\n"
-       "P(16,spec_draft_tokens);P(17,sample_top_k);P(18,is_pure_decode);P(20,sample_top_p);P(21,sample_temp);\n"
-       "return offsetof(AsStepResult,sampled_tokens)==4 && offsetof(AsStepDesc,spec_draft_probs)==76 ? 0 : 1;}\n"))
+;; Id and name of the 21 fields of AsStepDesc that the suite writes directly (field ids of alien_serve_host_helpers.aln
+;; desc-field-off).
+(def- desc-fields () -> (list (pair i64 str))
+  '((0 . "token_pos") (1 . "decode_kv_len") (2 . "decode_seq_slot") (3 . "token_seq_slot") (4 . "prefill_kv_len") (5 . "prefill_seq_slot")
+    (6 . "prefill_tok_len") (7 . "prefill_tok_off") (8 . "logits_tok_idx") (9 . "spec_k") (10 . "num_tokens") (11 . "num_logits_rows")
+    (12 . "num_decode_rows") (13 . "num_prefill_seqs") (14 . "token_prev_out") (15 . "token_ids") (16 . "spec_draft_tokens")
+    (17 . "sample_top_k") (18 . "is_pure_decode") (20 . "sample_top_p") (21 . "sample_temp")))
+
+;; Members for tests/ml/w31_pure_drivers/c_layout.aln, and lines "<field-id> <offset>" from its numbers, each 16 * offset + width.
+(def- member-names ((fields (list (pair i64 str)))) -> (list str)
+  (if (null fields) nil (cons (cat "AsStepDesc." (cdr (car fields))) (member-names (cdr fields)))))
+(def- offset-lines ((fields (list (pair i64 str))) (numbers (list str))) -> str
+  (if (null fields) ""
+    (cat (str (car (car fields))) " " (str (fxshr (or (s/parse-uint (car numbers)) (error "no offset")) 4)) "\n"
+         (offset-lines (cdr fields) (cdr numbers)))))
+
+;; The descriptor offset table that C compiler cc gives the real alien_serve_cuda.h. Two more offsets, which the suite writes at too,
+;; must be 4 (AsStepResult.sampled_tokens) and 76 (AsStepDesc.spec_draft_probs).
+(def- desc-offsets! ((dir str) (cc str)) -> str (!io !fs-ro !exec)
+  (let* ((names (append (list "AsStepResult.sampled_tokens" "AsStepDesc.spec_draft_probs") (member-names (desc-fields))))
+         (out (run-ok! "read AsStepDesc offsets" nil
+                (list (tool "ALIEN_RUN" "build/alien-run" "alien-run") "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers"
+                      "tests/ml/w31_pure_drivers/c_layout.aln" (sh/path-join dir "desc_layout.so") (string-join names ",")
+                      cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml/serve" "-include" "alien_serve_cuda.h" "-x" "c" "/dev/null")))
+         (numbers (s/split-ws out)))
+    (if (and (fx= (len numbers) (len names)) (fx= (fxshr (or (s/parse-uint (car numbers)) 0) 4) 4)
+             (fx= (fxshr (or (s/parse-uint (cadr numbers)) 0) 4) 76))
+      (offset-lines (desc-fields) (cddr numbers))
+      (error (cat "alien_serve_host_test FAILED: sampled_tokens or spec_draft_probs has moved: " out)))))
 
 ;; A failed mock build must raise and leave no libcuda.so.1 of an earlier build in dir.
 (def- check-failed-build! ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -64,19 +84,17 @@
 ;; Builds the mock driver, its thread checks, the descriptor-offset table and the host suite binary in dir; returns the binary path.
 (def- build-suite! ((dir str) (so str) (alien str) (cc str)) -> str (!io !fs !fs-ro !exec)
   (let ((mock-so (mlc/build-mock-libcuda! alien dir))
-        (off-c (sh/path-join dir "desc_off.c")) (off-bin (sh/path-join dir "desc_off"))
         (core-o (sh/path-join dir "host_core.o")) (exe (sh/path-join dir "alien_serve_host_test")))
-    (write-file off-c (offsets-probe-src))
-    (run-ok! "build AsStepDesc offset probe" nil (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml/serve" off-c "-o" off-bin))
-    (write-file (sh/path-join dir "desc_offsets.txt") (run-ok! "run AsStepDesc offset probe" nil (list off-bin)))
+    (write-file (sh/path-join dir "desc_offsets.txt") (desc-offsets! dir cc))
     (run-ok! "build host_core.o" nil
-      (list alien "--lib-dir" "lib" "--caps" "ffi,io,fs-ro" "-O2" "--file" "tests/ml/llm/alien_serve_host_core.aln" "--out-obj" core-o))
+      (list alien "--target" (ch/host-target) "--lib-dir" "lib" "--caps" "ffi,io,fs-ro" "-O2" "--file" "tests/ml/llm/alien_serve_host_core.aln" "--out-obj" core-o))
     (run-ok! "link alien_serve_host_test" nil
       (append (list cc "-O2" core-o) (mlc/build-thread-check! alien dir)
               (list so mock-so (cat "-Wl,-rpath," (sh/dirname so)) (cat "-Wl,-rpath," dir) "-lpthread" "-ldl" "-lm" "-o" exe)))
     exe))
 
-;; Runs the suite natively and under Valgrind Memcheck (fail closed on any error or definite / indirect leak).
+;; Runs the suite natively and under Valgrind Memcheck (fail closed on any error or leak). Blocks that are still reachable don't
+;; count: the engine keeps its CUDA modules loaded until the process ends.
 (def- run-suite! ((dir str) (exe str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((env (list (cons "ALIEN_H100_QUIET" "1")))
          (offs (sh/path-join dir "desc_offsets.txt"))
@@ -90,8 +108,8 @@
           (let* ((vlog (sh/path-join dir "vg.log"))
                  (vout (run-ok! "valgrind alien_serve_host_test" env
                          (vgs/valgrind-argv vg dir
-                           (list "--leak-check=full" "--show-leak-kinds=definite,indirect"
-                                 "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99" (cat "--log-file=" vlog)
+                           (list "--leak-check=full" "--show-leak-kinds=definite,indirect,possible"
+                                 "--errors-for-leak-kinds=definite,indirect,possible" "--error-exitcode=99" (cat "--log-file=" vlog)
                                  exe (sh/path-join dir "work_vg") offs))))
                  (vtxt (read-file vlog)))
             (if (and (s/contains vout "[PASS] alien_serve_host_test:") (s/contains vtxt "ERROR SUMMARY: 0 errors from 0 contexts"))
