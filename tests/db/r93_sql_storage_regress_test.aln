@@ -235,10 +235,73 @@
                         ((res/Err (dbt/DbErrSql m)) (has-sub m "duplicate column"))
                         (_ nil))))))))
 
+;; Reference byte-by-byte SQL quote doubler wrapping s with outer (used as test oracle).
+(def- ref-quote ((s str) (i i64) (n i64) (q i64) (outer str) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (cons outer (reverse (cons outer acc))))
+    (let ((b (at s i)))
+      (ref-quote s (fx+ i 1) n q outer (if (fx= b q) (cons outer (cons outer acc)) (cons (bytes-byte b) acc))))))
+
+;; Check one identifier that requires quoting against ref-quote for double-quote escaping.
+(def- ident-quote-eq? ((raw str)) -> bool
+  (match (sr/sql-quote-ident raw)
+    ((res/Ok q) (equal q (ref-quote raw 0 (len raw) 34 "\"" nil)))
+    (_ nil)))
+
+;; Check one CHECK string literal against ref-quote for single-quote escaping.
+(def- lit-quote-eq? ((lit str)) -> bool
+  (let* ((sc (dbt/make-tableschema 30 "qt" 1 "id"
+               (list (dbt/make-coldef "id" 'i64 nil "")
+                     (dbt/make-coldef "v" 'str nil (cat "(>= v \"" lit "\")")))
+               nil 'raft))
+         (want (cat "CHECK (v >= " (ref-quote lit 0 (len lit) 39 "'" nil) ")")))
+    (match (sr/db-render-ddl (sr/DialectPostgres) sc)
+      ((res/Ok ddl) (has-sub ddl want))
+      (_ nil))))
+
+;; Repeat string s exactly k times.
+(def- rep-str ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-str s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Verify identifier and literal quote-doubling across boundary, consecutive, UTF-8, and long clean/mixed inputs.
+(def- test-quote-escaping () -> bool !io
+  (let* ((utf8-q (cat (bytes-byte 195) (bytes-byte 169) "\"" (bytes-byte 228) (bytes-byte 184) (bytes-byte 173)))
+         (utf8-sq (cat (bytes-byte 195) (bytes-byte 169) "'" (bytes-byte 228) (bytes-byte 184) (bytes-byte 173)))
+         (ids (list "\"" "\"\"" "\"\"\"" "a\"" "\"a" "\"a\"" "a\"b" "a\"\"b\"c"
+                    "\"a\"b\"c\"" "user-name" "schema.tbl"
+                    utf8-q (cat "\"" utf8-q "\"") (rep-str "\"" 128 (strbuf-new 128))
+                    (rep-str "a\"" 64 (strbuf-new 128)) (cat (rep-str "a" 127 (strbuf-new 128)) "\"")
+                    (cat "\"" (rep-str "a" 127 (strbuf-new 128))) (rep-str "a-b" 42 (strbuf-new 128))
+                    "x'y\"z" "select\"from"))
+         (lits (list "" "'" "''" "'''" "a'" "'a" "'a'" "a'b" "a''b'c" "'a'b'c'"
+                     "clean" utf8-sq (cat "'" utf8-sq "'")
+                     (rep-str "'" 64 (strbuf-new 64)) (rep-str "it's " 40 (strbuf-new 256))
+                     (rep-str "abcdefghij" 100 (strbuf-new 1024)))))
+    (all-ok
+      (list (chk "sql-quote-ident edge & UTF-8 quote escaping matches byte oracle" (all-ident-ok? ids))
+            (chk "render-literal edge & UTF-8 quote escaping matches byte oracle" (all-lit-ok? lits))
+            (chk "sql-quote-ident leaves MixedCase bare"
+                 (match (sr/sql-quote-ident "MixedCase") ((res/Ok q) (equal q "MixedCase")) (_ nil)))
+            (chk "sql-quote-ident rejects 129-byte quoted identifier"
+                 (match (sr/sql-quote-ident (rep-str "\"" 129 (strbuf-new 130)))
+                   ((res/Err (dbt/DbErrSql m)) (has-sub m "128"))
+                   (_ nil)))
+            (chk "sql-quote-ident rejects empty identifier"
+                 (match (sr/sql-quote-ident "") ((res/Err _) t) (_ nil)))))))
+
+;; Return t iff every identifier in xs matches the byte-by-byte quote oracle.
+(def- all-ident-ok? ((xs (list str))) -> bool
+  (cond ((null xs) t) ((ident-quote-eq? (car xs)) (all-ident-ok? (cdr xs))) (t nil)))
+
+;; Return t iff every CHECK literal in xs matches the byte-by-byte quote oracle.
+(def- all-lit-ok? ((xs (list str))) -> bool
+  (cond ((null xs) t) ((lit-quote-eq? (car xs)) (all-lit-ok? (cdr xs))) (t nil)))
+
 ;; Runs every section and returns 0 only when all pass; any failure exits nonzero via tk/finish!.
 (def main () -> i64 !io
   (let* ((t1 (test-reserved-identifiers))
          (t8 (test-check-literals))
-         (t9 (test-check-atoms)))
-    (tk/finish! (and t1 t8 t9)
+         (t9 (test-check-atoms))
+         (t10 (test-quote-escaping)))
+    (tk/finish! (and t1 t8 t9 t10)
                 "[PASS] AlienDB r93 SQL rendering regressions ALL PASSED" "AlienDB r93 rendering regressions had failures")))
