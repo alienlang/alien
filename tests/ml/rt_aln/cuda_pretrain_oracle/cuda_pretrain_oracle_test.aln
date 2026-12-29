@@ -1,0 +1,333 @@
+#!/usr/bin/env alien-run
+;;; Runner: alien-run
+;;; Independent C-oracle differential audit for ext/ml/rt_aln/cuda_pretrain against shipped C
+;;; (ext/ml/rt_cuda_pretrain.h, ext/ml/rt_cuda_ep8_train.h, ext/ml/rt_cuda_4d_parallel.h and
+;;; ext/ml/rt_cuda_8gpu_scale.h, all verified in this tree, plus the W2G/W8F leaves they call).
+;;; Rows marked "C truth" were checked against a disposable compiled C harness transcribing
+;;; those leaves (strtod full-consume plus strict decimal plus slot grammar); rows marked
+;;; "Alien contract" are deliberate Alien deviations kept on purpose and noted as such.
+;;; The golden and footprint helpers vendored in this directory resolve via script-dir search,
+;;; so the run needs only --lib-dir lib, ext/ml/kernels, ext/ml/kernels/emit_train_mods and
+;;; ext/ml/rt_aln/cuda_pretrain. The standard ML runner discovers those roots and runs this
+;;; suite under rt_aln_b.
+(import pretrain_driver :as d)
+(import pretrain_state :as s)
+(import pretrain_embedding :as emb)
+(import pretrain_wire :as wire)
+(import cuda_pretrain :as p)
+(import cuda_pretrain_golden :as g)
+(import cuda_pretrain_footprints :as f)
+(import emit_pretrain :as ptx)
+(struct Mock (pid pid))
+(struct World (state any) (tape (list any)) (label str) (count int) (serial int) (kernels any) (bounds any))
+(struct Row (domain sym) (op any) (reply any))
+(def- check ((label str) (pass bool)) -> i64
+  (if pass 1 (error (cat "PT assertion: " label))))
+(def- same ((label str) (a any) (b any)) -> i64
+  (check (if (equal a b) label (cat label ": expected " (format-sexp b) ", got " (format-sexp a))) (equal a b)))
+(def- gpu ((op any) (rc int) (value any)) -> Row (make-row 'cuda op (d/make-ptreply rc value)))
+(def- blas ((op any) (rc int) (v any)) -> Row (make-row 'blas op (d/make-ptreply rc v)))
+(def- stream () -> d/PtStream (d/make-ptstream 101))
+(def- addr ((i int)) -> int (+ 9223372036855824384 (* i 1048576)))
+(def- partial () -> int 10376293541461622784)
+(def- prefix? ((row str) (pre str)) -> bool (equal (sub row 0 (len pre)) pre))
+(def- hex-digit ((n i64)) -> str (sub "0123456789abcdef" n (fx+ n 1)))
+(def- hex-from ((b str) (i i64)) -> str
+  (if (fx>= i (len b)) ""
+    (let ((c (byte b i))) (cat (hex-digit (fxshr c 4)) (hex-digit (fxand c 15)) (hex-from b (fx+ i 1))))))
+(def- hex-args ((args (list str))) -> str
+  (if (null args) "" (cat " " (hex-from (car args) 0) (hex-args (cdr args)))))
+(def- words ((xs (list int))) -> str
+  (if (null xs) "" (cat " " (str (car xs)) (words (cdr xs)))))
+(def- cuda-log ((op d/PtCuda) (label str) (w World)) -> any
+  (match op
+    ((d/Launch kernel stream grid block shared args)
+     (let ((name (get (get (world-state w) 'mock-kernels) (d/ptkernel-id kernel))))
+       (cons (cat "L " name (words grid) (words block) " " (str shared) (hex-args args))
+         (+ (same (cat label "/stream") stream (or (get (world-state w) 'stream) (d/make-ptstream 0)))
+            (f/footprint-check (world-kernels w) label name (car grid) block args (world-bounds w))))))
+    ((d/CopyAsync dst src bytes stream)
+     (cons (cat "C " (str dst) " " (str src) " " (str bytes))
+       (same (cat label "/copy-stream") stream (or (get (world-state w) 'stream) (d/make-ptstream 0)))))
+    ((d/MemsetAsync dst v n width stream)
+     (cons (cat "M " (str dst) " " (str v) " " (str n) " " (str width))
+       (same (cat label "/memset-stream") stream (or (get (world-state w) 'stream) (d/make-ptstream 0)))))
+    (_ (error (cat "PT assertion: " label "/expected transfer or launch")))))
+(def- step ((w World) (domain sym) (op any)) -> any
+  (let* ((want (car (world-tape w))) (label (cat (world-label w) "/driver/" (str (world-serial w))))
+         (a (check (cat label "/unexpected") (not (null want))))
+         (b (same (cat label "/domain") domain (row-domain want)))
+         (e (row-op want)) (log (if (stringp e) (cuda-log op label w) (cons op 0)))
+         (c (if (stringp e) (check (cat label "/prefix")
+                  (prefix? (car log) e)) (same (cat label "/call") (car log) e))))
+    (cons (row-reply want)
+      (world-with-count (world-with-serial (world-with-tape w (cdr (world-tape w))) (+ 1 (world-serial w)))
+        (+ (world-count w) a b c (cdr log))))))
+(def- serve ((w World)) -> any (!actors !try)
+  (let* ((msg (recv)) (from (car msg)) (kind (nth 1 msg)) (k (nth 2 msg)))
+    (cond
+      ((eq kind 'get) (send from (list 'ok (get (world-state w) k))) (serve w))
+      ((eq kind 'put) (send from (list 'ok nil)) (serve (world-with-state w (put (world-state w) k (nth 3 msg)))))
+      ((eq kind 'tape) (send from (list 'ok nil))
+       (serve (world-with-serial (world-with-label (world-with-tape w (nth 3 msg)) k) 0)))
+      ((eq kind 'bounds) (send from (list 'ok nil)) (serve (world-with-bounds w k)))
+      ((eq kind 'finish) (send from (list 'ok (len (world-tape w)))) (serve w))
+      ((eq kind 'count) (send from (list 'ok (world-count w))) (serve w))
+      ((eq kind 'stop) (send from (list 'ok nil)))
+      (t (let* ((r (xa-try (lambda () -> any (step w kind k)))) (v (at r 1)))
+           (if (eq (at r 0) 'ok)
+             (progn (send from (list 'ok (car v))) (serve (cdr v)))
+             (progn (send from (list 'error (str v))) (serve w))))))))
+(def- ask ((m Mock) (msg (list any))) -> any !actors
+  (send (mock-pid m) (cons (self) msg))
+  (let ((r (recv))) (if (eq (car r) 'ok) (nth 1 r) (error (nth 1 r)))))
+(impl (d/PtDriver Mock !actors)
+  (def pt-cuda ((m Mock) (op d/PtCuda)) -> d/PtReply !actors (ask m (list 'cuda op)))
+  (def pt-blas ((m Mock) (op d/PtBlas)) -> d/PtReply !actors (ask m (list 'blas op)))
+  (def pt-transport ((m Mock) (op d/PtTransport)) -> d/PtResult !actors (ask m (list 'transport op)))
+  (def pt-get ((m Mock) (key sym)) -> any !actors (ask m (list 'get key)))
+  (def pt-put ((m Mock) (key sym) (v any)) -> any !actors (ask m (list 'put key v))))
+(def- put! ((m Mock) (key sym) (value any)) -> any !actors (ask m (list 'put key value)))
+(def- run-case ((m Mock) (name str) (verb str) (args (list str)) (result str) (rows (list Row))) -> i64 !actors
+  (ask m (list 'tape name rows))
+  (let ((r (p/pretrain-dispatch! m verb args)))
+    (+
+      (same (cat name "/wire-code")
+        (cond
+          ((null r) "NIL")
+          ((d/good? r) "OK")
+          (t (d/ptresult-code r)))
+        result)
+      (same (cat name "/complete-tape") (ask m (list 'finish)) 0))))
+(def- nil-case ((m Mock) (name str) (verb str) (args (list str))) -> i64 !actors
+  (check (cat name "/nil") (null (p/pretrain-dispatch! m verb args))))
+(def- slots ((i int) (out any)) -> any
+  (if (> i 24) out
+    (let* ((h (+ 32768 i)) (dt (cond ((and (>= i 2) (<= i 5)) 8) ((= i 6) 1) ((= i 8) 4)
+                                  ((or (= i 7) (and (>= i 20) (<= i 22))) 2) (t 0))) (n (if (= i 6) 2 32768)))
+      (slots (+ i 1) (put out h (s/make-view h dt (- (addr i) 18446744073709551616) n))))))
+(def- bounds ((i int) (out any) (ss any)) -> any
+  (if (> i 24) out
+    (let ((v (get ss (+ 32768 i))))
+      (bounds (+ i 1) (put out (addr i) (* (s/view-count v) (s/dtype-size (s/view-dtype v)))) ss))))
+(def- signature-key-map ((xs (list str)) (i int) (m any)) -> any
+  (if (null xs) m (signature-key-map (cdr xs) (+ i 1) (put m i (car xs)))))
+(def- new-world () -> World
+  (let ((ss (slots 1 (map))))
+    (make-world (map 'loaded t 'mock t 'sms 2 'stream (stream) 'default-stream (stream) 'slots ss
+                  'optim-pending (map 32777 t) 'optim-norm-rounds (map 32777 41)
+                  'mock-kernels (signature-key-map (g/oracle-kernels) 201 (map)))
+      nil "setup" 0 0 (f/abi-map) (bounds 1 (map (partial) (nth 2 (g/oracle-capacity))) ss))))
+(def- launch-rows ((xs (list str))) -> (list Row)
+  (if (null xs) nil (cons (gpu (car xs) 0 nil) (launch-rows (cdr xs)))))
+(def- lookup-rows ((xs (list str)) (i int)) -> (list Row)
+  (if (null xs) nil (cons (gpu (d/KernelLookup (d/make-ptimage 71) (car xs)) 0 i) (lookup-rows (cdr xs) (+ i 1)))))
+(def- warm-rows ((arg-rc int)) -> (list Row)
+  (append (list (gpu (d/LoadImage (ptx/emit-pretrain-ptx)) 0 71)) (lookup-rows (g/oracle-kernels) 201)
+    (list (gpu (d/KernelAttribute (d/make-ptkernel 219) 8 131072) arg-rc nil))
+    (if (= arg-rc 0) (list (gpu (d/KernelAttribute (d/make-ptkernel 219) 9 100) 0 nil)) nil)
+    (list (gpu (d/DeviceAlloc (nth 2 (g/oracle-capacity))) 0 (- (partial) 18446744073709551616)))))
+; C truth: parsers are strict decimal (no sign/space) for integers, strtod full-consume for floats.
+; Expected values below came from the compiled C oracle on 1643 fuzz tokens (zero diffs outside NUL rows).
+(def- wire-ints () -> i64
+  (+ (same "wire/u64/max" (wire/parse-u64 "18446744073709551615") 18446744073709551615)
+     (same "wire/u64/overflow" (wire/parse-u64 "18446744073709551616") nil)
+     (same "wire/u64/leading-zeros" (wire/parse-u64 "0000000000000000000000007") 7)
+     (same "wire/u64/plus" (wire/parse-u64 "+7") nil)
+     (same "wire/u64/space" (wire/parse-u64 " 7") nil)
+     (same "wire/u64/trail-junk" (wire/parse-u64 "7x") nil)
+     (same "wire/u64/empty" (wire/parse-u64 "") nil)
+     (same "wire/i64/max" (wire/parse-i64 "9223372036854775807") 9223372036854775807)
+     (same "wire/i64/max+1" (wire/parse-i64 "9223372036854775808") nil)
+     (same "wire/i64/min" (wire/parse-i64 "-9223372036854775808") -9223372036854775808)
+     (same "wire/i64/min-1" (wire/parse-i64 "-9223372036854775809") nil)
+     (same "wire/i64/plus" (wire/parse-i64 "+7") nil)
+     (same "wire/i64/lone-minus" (wire/parse-i64 "-") nil)
+     (same "wire/int/max" (wire/parse-int "2147483647") 2147483647)
+     (same "wire/int/max+1" (wire/parse-int "2147483648") nil)
+     (same "wire/int/min" (wire/parse-int "-2147483648") -2147483648)
+     (same "wire/int/min-1" (wire/parse-int "-2147483649") nil)
+     (same "wire/dim-boundary" (wire/parse-int "1073741824") 1073741824)
+     (same "wire/dim-overflow" (wire/parse-int "1073741825") 1073741825)
+     (same "wire/hex-int" (wire/parse-i64 "0x10") nil)))
+(def- wire-floats () -> i64
+  (+ (same "wire/float/dot5" (wire/finite-float ".5") 0.5)
+     (same "wire/float/subnormal" (wire/finite-float "1e-320") nil)
+     (same "wire/float/min-subnormal" (wire/finite-float "5e-324") nil)
+     (same "wire/float/zero-overflow" (wire/finite-float "0e999") 0.0)
+     (same "wire/float/overflow" (wire/finite-float "1e999") nil)
+     (same "wire/float/circle-max" (wire/finite-float "1.7976931348623157e308") 1.7976931348623157e308)
+     (same "wire/float/circle-max+1" (wire/finite-float "1.7976931348623159e308") nil)
+     (same "wire/float/hex-no-p" (wire/finite-float "0x1.8") 1.5)
+     (same "wire/float/hex-p" (wire/finite-float "0x1.8p1") 3.0)
+     (same "wire/float/hex-over" (wire/finite-float "0x1p1024") nil)
+     (same "wire/float/inf-named" (wire/finite-float "infinity") nil)
+     (same "wire/float/nan-payload" (wire/finite-float "nan(123_abc)") nil)
+     (same "wire/float/leading-ws" (wire/finite-float " \t1.5") 1.5)
+     (same "wire/float/trailing-ws" (wire/finite-float "1.5 ") nil)
+     (same "wire/float/plus" (wire/finite-float "+1") 1.0)
+     (same "wire/float/ties-even" (wire/finite-float "9007199254740993") 9007199254740992.0)
+     (same "wire/float/long-digits" (wire/finite-float "0.30000000000000004") 0.30000000000000004)))
+(def- verb-names ((xs (list any))) -> (list any)
+  (if (null xs) nil (cons (car (car xs)) (verb-names (cdr xs)))))
+(def- checks-wire ((m Mock)) -> i64 !actors
+  (+ (wire-ints) (wire-floats)
+     (same "wire/scope-verbs" (verb-names (p/pretrain-verbs)) (verb-names (g/oracle-verbs)))
+     (nil-case m "wire/nil-bogus" "PT_BOGUS" nil)
+     (nil-case m "wire/nil-ep8" "EP8T_MOE_EP_FWD" nil)
+     (nil-case m "wire/nil-4d" "NCCL_P2P_ASYNC" nil)
+     (nil-case m "wire/nil-scale8" "MOE_EP_N_FWD_BWD" nil)
+     (nil-case m "wire/nil-lower" "pt_copy" nil)))
+;; Refusal precedence is poison before arity before capture-stuck.
+;; per-status poison list: pretrain_driver fatal? poisons the whole session per CUDA status
+;; (714-719 plus 13 named codes); cuda! then refuses every verb with ERR_SESSION_POISONED.
+;; ERR_CAPTURE (Alien port rule; C returns ERR_SESSION_POISONED): a stuck capture refuses
+;; without querying CUDA, so the refusal code is the port rule, not the C errno text.
+(def- checks-refusal ((m Mock)) -> i64 !actors
+  (put! m 'pt-poison 700)
+  (let ((a (run-case m "oracle/poison-before-arity" "PT_COPY"
+              (list "1") "ERR_SESSION_POISONED" nil)))
+    (put! m 'pt-poison nil)
+    (put! m 'capture-stuck t)
+    (let ((b (+ (run-case m "oracle/arity-before-stuck" "PT_COPY" (list "1") "ERR_PARSE" nil)
+                (run-case m "oracle/stuck-refusal" "PT_COPY" (list "1" "2" "3") "ERR_CAPTURE" nil))))
+      (put! m 'capture-stuck nil)
+      (put! m 'pt-poison 700)
+      (let ((c (+ (run-case m "oracle/poison-before-stuck" "PT_RESOURCES" nil
+                  "ERR_SESSION_POISONED" nil))))
+        (put! m 'pt-poison nil)
+        (+ a b c)))))
+;; C truth: xf token grammar from xf_as_parse_arg_tok plus rt_xf_arg bounds.
+;; PT_EMB_HIST_STEPS maps even token parse errors to ERR_INVALID_ARG (C overwrites via PT_REJECT).
+(def- checks-arg ((m Mock)) -> i64 !actors
+  (+ (run-case m "oracle/arg-absent" "PT_COPY" (list "0" "32778" "1") "ERR_INVALID_ARG" nil)
+     (run-case m "oracle/arg-zero-handle" "PT_COPY" (list "00" "32778" "1") "ERR_INVALID_ARG" nil)
+     (run-case m "oracle/arg-dangling-plus" "PT_COPY" (list "32769+" "32778" "1") "ERR_PARSE" nil)
+     (run-case m "oracle/arg-junk-offset" "PT_COPY" (list "32769+abc" "32778" "1") "ERR_PARSE" nil)
+     (run-case m "oracle/arg-neg-offset" "PT_COPY" (list "32769+-1" "32778" "1") "ERR_PARSE" nil)
+     (run-case m "oracle/arg-plus-offset" "PT_COPY" (list "32769++1" "32778" "1") "ERR_PARSE" nil)
+     (run-case m "oracle/arg-huge-offset" "PT_COPY" (list "32769+9223372036854775808" "32778" "1") "ERR_PARSE" nil)
+     (run-case m "oracle/arg-huge-handle" "PT_COPY" (list "18446744073709551615" "32778" "1") "ERR_INVALID_ARG" nil)
+     (run-case m "oracle/arg-neg-parse-first" "PT_COPY" (list "32769" "32778" "-1") "ERR_PARSE" nil)
+     (run-case m "oracle/arg-hist-parse" "PT_EMB_HIST_STEPS" (list "abc") "ERR_INVALID_ARG" nil)
+     (run-case m "oracle/arg-hist-missing" "PT_EMB_HIST_STEPS" (list "99999") "ERR_INVALID_ARG" nil)
+     (run-case m "oracle/arg-hist-zero" "PT_EMB_HIST_STEPS" (list "0") "ERR_INVALID_ARG" nil)
+     (run-case m "oracle/arg-copy-zeros" "PT_COPY" (list "32769+-0" "32778+007" "0") "OK" nil)
+     (run-case m "oracle/arg-handle-31" "PT_COPY"
+       (list "0000000000018446744073709551615" "32778" "1") "ERR_INVALID_ARG" nil)
+     (run-case m "oracle/arg-handle-32" "PT_COPY"
+       (list "00000000000018446744073709551615" "32778" "1") "ERR_PARSE" nil)
+     (run-case m "oracle/arg-dim-overflow-verb" "PT_ROPE_TABLE"
+       (list "32769" "32778" "1073741825" "1" "10000") "ERR_PARSE" nil)
+     (run-case m "oracle/arg-dim-overflow-xent" "PT_XENT"
+       (list "32770" "32775" "0" "32778" "32779" "1" "1073741825" "0.375") "ERR_PARSE" nil)))
+;; C truth: PT_COPY never wraps the element-byte product. C w2gp_as_copy_validate returns -2
+;; (avail checks and arg_ov; umulh saturates oversized products to -1, so overlap still fires),
+;; and Alien copy! refuses the 2^64-byte product with the same ERR_INVALID_ARG. The row below
+;; pins the full-width byte cap end to end: 2^62 f32 elements (2^64 bytes) with pointers at
+;; the u64 extremes, so the byte count itself cannot be produced by any wrapping product.
+;; pointer overflow: overlap uses unsigned differences, never wrapping endpoint additions
+;; (pretrain_state bytes-overlap?; W2G w2gp_as_bytes_overlap with u<= / u<). C lets
+;; address+offset wrap to 0 while Alien refuses it.
+;; Alien deliberate deviation kept: NUL-in-token rejection (C truncates at NUL; wire lines
+;; with NUL are rejected upstream).
+(def- checks-deviation ((m Mock)) -> i64 !actors
+  (let ((big (list "4611686018427387904")))
+    (put! m 'slots (put (put (ask m (list 'get 'slots)) 32769 (s/make-view 32769 0 1 4611686018427387904))
+                        32778 (s/make-view 32778 0 -1 4611686018427387904)))
+    (let ((a (run-case m "oracle/dev/copy-limit" "PT_COPY" (list "32769" "32778" (car big)) "ERR_INVALID_ARG" nil)))
+      (put-slots-restore m)
+      (+ a
+         (same "oracle/dev/nul-int" (wire/parse-i64 (cat "1" (bytes-byte 0))) nil)
+         (same "oracle/dev/nul-float" (wire/finite-float (cat "1" (bytes-byte 0))) nil)))))
+(def- put-slots-restore ((m Mock)) -> any !actors
+  (put! m 'slots (slots 1 (map))))
+;; C truth: planner boundaries from the W2G/W8F leaves. String tape rows are launch prefixes
+;; (name, grid, block, shared); full hex is pinned by the base suite goldens.
+(def- launch-prefix ((name str) (gx int) (bx int) (smem int)) -> str
+  (cat "L " name " " (str gx) " 1 1 " (str bx) " 1 1 " (str smem) " "))
+(def- norm-tokens ((d int)) -> (list str)
+  (list "ln" "32770" "32769" "32771" "0" "0" "32778" "0" "0" "7" (str d) "0" "0"))
+(def- norm-launch ((m Mock) (name str) (d int) (want str)) -> i64 !actors
+  (run-case m name "PT_NORM_BWD" (norm-tokens d) "OK" (launch-rows (list want))))
+;; Wide-count rows (xent smem boundary V=65536, rope grid cap 1024) need temporary slots
+;; plus matching bounds; both are restored before the next case runs.
+(def- checks-wide ((m Mock)) -> i64 !actors
+  (let ((ss (ask m (list 'get 'slots))))
+    (put! m 'slots (put (put ss 32770 (s/make-view 32770 8 (addr 2) 65536))
+      32775 (s/make-view 32775 2 (addr 7) 65536)))
+    (ask m (list 'bounds (bounds 1 (map (partial) (nth 2 (g/oracle-capacity))) (ask m (list 'get 'slots)))))
+    (let ((x (run-case m "oracle/xent-v65536" "PT_XENT"
+               (list "32770" "32775" "0" "32778" "32779" "1" "65536" "0.375") "OK"
+               (list (gpu (launch-prefix "alien_pt_xent_smem" 1 512 131072) 0 nil)
+                 (gpu (launch-prefix "alien_pt_xent_reduce" 1 256 0) 0 nil)))))
+      (put-slots-restore m)
+      (ask m (list 'bounds (bounds 1 (map (partial) (nth 2 (g/oracle-capacity))) (slots 1 (map)))))
+      (let ((ss2 (ask m (list 'get 'slots))))
+        (put! m 'slots (put (put ss2 32769 (s/make-view 32769 0 (addr 1) 262144))
+          32778 (s/make-view 32778 0 (addr 10) 262144)))
+        (ask m (list 'bounds (bounds 1 (map (partial) (nth 2 (g/oracle-capacity))) (ask m (list 'get 'slots)))))
+        (let ((r (run-case m "oracle/rope-grid-1024" "PT_ROPE_TABLE"
+                   (list "32769" "32778" "262144" "1" "10000") "OK"
+                   (list (gpu (launch-prefix "alien_pt_rope_table" 1024 256 0) 0 nil)))))
+          (put-slots-restore m)
+          (ask m (list 'bounds (bounds 1 (map (partial) (nth 2 (g/oracle-capacity))) (slots 1 (map)))))
+          (+ x r))))))
+(def- checks-planner ((m Mock)) -> i64 !actors
+  (let ((a (run-case m "oracle/prepare" "PT_PREPARE" nil "OK" (warm-rows 0))))
+    (+ a
+       (norm-launch m "oracle/norm-d128" 128 (launch-prefix "alien_pt_norm_bwd_k4" 1 256 1024))
+       (norm-launch m "oracle/norm-d256" 256 (launch-prefix "alien_pt_norm_bwd_k8" 1 256 2048))
+       (norm-launch m "oracle/norm-d512" 512 (launch-prefix "alien_pt_norm_bwd_k16" 1 256 4096))
+       (norm-launch m "oracle/norm-d1024" 1024 (launch-prefix "alien_pt_norm_bwd_k32" 1 256 8192))
+       (run-case m "oracle/norm-d1025" "PT_NORM_BWD" (norm-tokens 1025) "OK"
+         (launch-rows (list (launch-prefix "alien_pt_norm_bwd_k64" 1 256 8200))))
+       (run-case m "oracle/rms-vec-misaligned" "PT_NORM_BWD"
+         (list "rms" "32770" "32769" "32771" "32777" "0" "32778" "32772+1" "0" "31" "24" "0.000125" "0") "OK"
+         (launch-rows (list (launch-prefix "alien_pt_norm_bwd_k4" 4 256 192))))
+       (run-case m "oracle/sumsq-cap" "PT_SUMSQ" (list "32770" "2300" "32774") "OK"
+         (launch-rows (list (launch-prefix "alien_pt_sumsq" 8 256 0))))
+       (run-case m "oracle/eps-f32-max" "PT_LN_BWD"
+         (list "32770" "32769" "32771" "32778" "32778" "32772" "32779" "31" "17" "3.5e38" "0") "ERR_PARSE" nil)
+       (run-case m "oracle/rms-x-misaligned" "PT_NORM_BWD"
+         (list "rms" "32770" "32769+2" "32771" "32777" "0" "32778" "32772" "0" "31" "24" "0.000125" "0") "OK"
+         (launch-rows (list (launch-prefix "alien_pt_norm_bwd_k4" 4 256 192))))
+       (run-case m "oracle/eps-negative-zero" "PT_LN_BWD"
+         (list "32770" "32769" "32771" "32778" "32778" "32772" "32779" "31" "17" "-0.0" "0") "OK"
+         (list (gpu "M 9223372036867358720 0 17 4" 0 nil)
+           (gpu (launch-prefix "alien_pt_ln_bwd" 4 256 68) 0 nil)))
+       (run-case m "oracle/copy-ok" "PT_COPY" (list "32769" "32778" "1") "OK"
+         (list (gpu (d/CopyAsync (+ (addr 1) 0) (+ (addr 10) 0) 4 (stream)) 0 nil)))
+       (norm-launch m "oracle/norm-d768" 768 (launch-prefix "alien_pt_norm_bwd_k24" 1 256 6144))
+       (norm-launch m "oracle/norm-d2048" 2048 (launch-prefix "alien_pt_norm_bwd_k64" 1 256 16384))
+       (run-case m "oracle/ln-d8192" "PT_LN_BWD"
+         (list "32770" "32769" "32771" "32778" "32778" "32772" "32779" "1" "8192" "0.000125" "0") "OK"
+         (list (gpu "M 9223372036867358720 0 8192 4" 0 nil)
+           (gpu (launch-prefix "alien_pt_ln_bwd" 1 256 32768) 0 nil)))
+       (run-case m "oracle/vec4-d768" "PT_NORM_BWD"
+         (list "rms" "32770" "32769" "32771" "32777" "0" "32778" "32772" "32779" "31" "768" "0.000125" "0") "OK"
+         (list (gpu "M 9223372036867358720 0 768 4" 0 nil)
+           (gpu (launch-prefix "alien_pt_rms_bwd_vec4_k24" 4 256 27648) 0 nil)
+           (gpu (launch-prefix "alien_pt_dw_reduce" 3 256 0) 0 nil)))
+       (run-case m "oracle/vec4-d2048" "PT_NORM_BWD"
+         (list "rms" "32770" "32769" "32771" "32777" "0" "32778" "32772" "32779" "1" "2048" "0.000125" "0") "OK"
+         (list (gpu "M 9223372036867358720 0 2048 4" 0 nil)
+           (gpu (launch-prefix "alien_pt_norm_bwd_k64" 1 256 16384) 0 nil)
+           (gpu (launch-prefix "alien_pt_dw_reduce" 8 256 0) 0 nil)))
+       (run-case m "oracle/vec4-d8192" "PT_NORM_BWD"
+         (list "rms" "32770" "32769" "32771" "32777" "0" "32778" "32772" "32779" "1" "8192"
+               "0.000125" "0") "ERR_PARSE" nil)
+       (run-case m "oracle/eps-f32-largest" "PT_LN_BWD"
+         (list "32770" "32769" "32771" "32778" "32778" "32772" "32779" "31" "17" "3.4028234663852886e38" "0") "OK"
+         (list (gpu "M 9223372036867358720 0 17 4" 0 nil)
+           (gpu (launch-prefix "alien_pt_ln_bwd" 4 256 68) 0 nil)))
+       (checks-wide m))))
+(def- oracle-checks () -> i64 (!actors !try)
+  (let* ((w (new-world)) (m (make-mock (spawn serve (list w))))
+         (n (+ (checks-wire m)
+               (checks-refusal m) (checks-arg m) (checks-deviation m) (checks-planner m))))
+    (ask m (list 'stop))
+    n))
+(def xa-cli-main () -> i64 (!io !actors !try)
+  (print (cat "[PASS] CUDA pretrain oracle: " (str (oracle-checks)) " checks"))
+  0)

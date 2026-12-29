@@ -1,0 +1,64 @@
+;;; Vendored minimal C-oracle observations for run_ml_tests discovery (script dir search).
+;;; Canonical full copy: tests/ml/rt_aln/cuda/cuda_pretrain_golden.aln. Keep oracle-capacity,
+;;; oracle-kernels and oracle-verbs in sync with it; oracle-cases is base-suite only.
+(module cuda_pretrain_golden
+  (export oracle-capacity oracle-kernels oracle-verbs)
+  ;; Part rows, deterministic sumsq capacity, and bytes for two SMs.
+  (def oracle-capacity () -> (list int) '(4 8 131168))
+  ;; C function order, independent of the production module.
+  (def oracle-kernels () -> (list str)
+    '("alien_pt_ln_bwd"
+      "alien_pt_norm_export"
+      "alien_pt_norm_dummy"
+      "alien_pt_sumsq"
+      "alien_pt_sumsq_part"
+      "alien_pt_sumsq_fin"
+      "alien_pt_init"
+      "alien_pt_rope_table"
+      "alien_pt_norm_bwd_k4"
+      "alien_pt_norm_bwd_k8"
+      "alien_pt_norm_bwd_k16"
+      "alien_pt_norm_bwd_k24"
+      "alien_pt_norm_bwd_k32"
+      "alien_pt_norm_bwd_k64"
+      "alien_pt_xent"
+      "alien_pt_xent_reduce"
+      "alien_pt_dw_reduce"
+      "alien_pt_rms_bwd_vec4_k24"
+      "alien_pt_xent_smem"
+      "alien_pt_rope_gqa_fwd_v4"
+      "alien_pt_rope_gqa_bwd_v4"
+      "alien_pt_emb_hist_push"
+      "alien_pt_emb_hist_rebase"
+      "alien_pt_emb_dedup_clear"
+      "alien_pt_emb_dedup_mark"
+      "alien_pt_emb_lazy_catchup"
+      "alien_pt_emb_lazy_step"
+      "alien_pt_emb_lazy_flush"))
+  ;; C W8F dispatcher arities, excluding the verb and two envelope tokens.
+  (def oracle-verbs () -> (list any)
+    '(
+      ("PT_LT_GEMM" 13 13)
+      ("PT_LN_BWD" 11 11)
+      ("PT_NORM_EXPORT" 2 2)
+      ("PT_NORM_DUMMY" 3 3)
+      ("PT_SUMSQ" 3 3)
+      ("PT_INIT" 10 10)
+      ("PT_ROPE_TABLE" 5 5)
+      ("PT_COPY" 3 3)
+      ("PT_NORM_BWD" 13 13)
+      ("PT_XENT" 8 8)
+      ("PT_AR_RANGE" 5 7)
+      ("PT_RESOURCES" 0 0)
+      ("PT_PREPARE" 0 0)
+      ("PT_STREAM_FORK" 0 0)
+      ("PT_STREAM_USE" 1 1)
+      ("PT_STREAM_JOIN" 0 0)
+      ("PT_ROPE_GQA_FWD" 11 11)
+      ("PT_ROPE_GQA_BWD" 11 11)
+      ("PT_EMB_HIST_PUSH" 5 5)
+      ("PT_EMB_LAZY_CATCHUP" 17 17)
+      ("PT_EMB_LAZY_STEP" 17 17)
+      ("PT_EMB_LAZY_FLUSH" 13 13)
+      ("PT_EMB_HIST_STEPS" 1 1)
+    )))
