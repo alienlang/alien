@@ -905,8 +905,28 @@
          (who "alienlang-bot[bot] <") (at-gh "alienlang-bot[bot]@users.noreply.github.com>")
          (bot (cat "Co-authored-by: " who "373006809+" at-gh)) (old-uid (cat "Co-authored-by: " who "41898282+" at-gh))
          (id "Co-authored-by: expected the canonical bot identity\n") (cut "blank line splits the trailer block\n")
-         (say (lambda ((m str)) -> str (cat co "co \"f\n\n" m "\n\""))))
+         (say (lambda ((m str)) -> str (cat co "co \"f\n\n" m "\n\"")))
+         (by (lambda ((who str) (m str)) -> str (cat co "echo ok > docs/r.md; g add -A; export GIT_AUTHOR_EMAIL=" who "; co \"f\n\n" m "\n\"")))
+         (me "12111+yariv@users.noreply.github.com") (rev "\nReviewed-By: muse (0C/0H/0M)") (need (lambda ((n str)) -> str (cat "exactly once, beside Reviewed-By (found " n "): " bot "\n"))))
     (list
+      ;; A reviewed commit by the maintainer's address, which agents use, must name the bot.
+      (vec "a reviewed agent commit without the bot fails and is told the line to add" (by me (cat "Text." "\n" rev)) (to-main "m0") 1 (need "0"))
+      (vec "so does one with another bot address" (by me (cat old-uid rev)) (to-main "m0") 1 (need "0"))
+      (vec "and one that names the bot in the middle of its text" (by me (cat "Text.\n" bot "\nMore text.\n" rev)) (to-main "m0") 1 (need "0"))
+      (vec "and one that names it twice" (by me (cat bot "\n" bot rev)) (to-main "m0") 1 (need "2"))
+      (vec "an agent commit with the bot and a review passes" (by me (cat bot rev)) (to-main "m0") 0 "0 violations")
+      (vec "one without a review is only told about the review" (by me "Text.") (to-main "m0") 1 "missing git Reviewed-By" "alienlang-bot")
+      (vec "a reviewed commit of another author needs no bot" (by "77+someone@users.noreply.github.com" (cat "Text." "\n" rev)) (to-main "m0") 0 "0 violations")
+      (vec "the author address counts in capitals too" (by "12111+Yariv@Users.NoReply.GitHub.com" (cat "Text." "\n" rev)) (to-main "m0") 1 (need "0"))
+      (vec "a reviewed merge without the bot fails" (cat (by me (cat bot rev)) "; g checkout -q --detach m0; g merge -q --no-ff -m \"$(printf 'm\n" rev "')\" work") (to-main "m0") 1 (need "0"))
+      (vec "a log encoding in the settings hides no missing bot" (cat (by me (cat "Text." "\n" rev)) "; g config i18n.logOutputEncoding UTF-16LE") (to-main "m0") 1 (need "0"))
+      (vec "a topic whose reviews are not checked needs no bot" (by me (cat "Text." "\n" rev)) (topic "m0") 0 "0 violations")
+      (vec "a review that the text only quotes asks for no bot" (cat co "export GIT_AUTHOR_EMAIL=" me "; co \"f\n\nAs in:\n\n    Reviewed-By: muse (0C/0H/0M)\n\nText.\n\"") (to-main "m0") 0 "0 violations")
+      ;; What main has already is left out, but not when main has the pushed commit too, as after a push.
+      (vec "a merged commit that main has already is not asked for the bot"
+           (cat (by me (cat "Text." "\n" rev)) "; g tag -f landed; g checkout -q --detach m0; echo c > docs/c.md; g add -A; co \"c\n\n" bot rev "\n\"; g tag -f c1; g merge -q --no-ff -m \"$(printf 'm\n\n" bot rev "')\" landed")
+           (list "--base" "c1" "--head" "HEAD" "--trusted-ref" "landed") 0 "0 violations")
+      (vec "a check of what has landed asks for it" "g checkout -q landed" (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "HEAD") 1 (need "0"))
       ;; The bot identity.
       (vec "the canonical bot passes" (say bot) (topic "m0") 0 "0 violations")
       (vec "the bot without a user id fails" (say (cat "Co-authored-by: " who at-gh)) (topic "m0") 1 id)
@@ -989,7 +1009,7 @@
     (vec "tier1-list" 87 (leaf-cases root))
     (vec "messages" 76 (message-cases-ip))
     (vec "pull-requests" 54 (pr-cases))
-    (vec "trailers" 56 (message-cases-trailers))
+    (vec "trailers" 70 (message-cases-trailers))
     (vec "fallbacks" 38 (append (fallback-cases) (append (fallback-lower-tier-cases) (fallback-perf-cases root))))
     (vec "moves" 26 (move-cases))
     (vec "os-d2" 31 (d2-cases))

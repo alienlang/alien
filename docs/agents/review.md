@@ -107,6 +107,12 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
   - `Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)` (Tier 3: 3 distinct designated panel families)
   - `Reviewed-By: gemini-4-neon, muse (0C/0H/0M)` (Tier 2: 2 distinct families on standard `lib/`/`tools/`/`*.lean` and unlisted `ext/`/`tests/` files)
   - `Reviewed-By: muse (0C/0H/0M)` (Tier 1: 1 distinct family on `docs/`/`*.svg`/files on the Tier 1 burn-down list/non-Tier-3 mechanical moves)
+- **Bot co-author.** A commit with a `Reviewed-By:` trailer whose author address is `12111+yariv@users.noreply.github.com` must hold this
+  exact line once in its last paragraph: `Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>`.
+  - Agents commit with that address, and a commit doesn't show whether an agent or the maintainer wrote it, so the rule covers both.
+  - Commits of other authors and commits without a review trailer don't need the line. The gate checks it wherever it checks reviews.
+    It leaves out what `main` already has, unless the pushed commit itself is on `main`.
+  - Only lines that Git reads as trailers count, for the review and for the bot. A `Reviewed-By:` that the text only quotes doesn't.
 - **Tier 3 provider blocks.** When a provider blocks the review, record the unavailable families once in
   `Provider-Block-Fallback: <family>[, <family>]` in the same commit trailer block. Use exact lowercase
   `claude`, `gemini`, `openai`, or `muse`, separated by a comma and one ASCII space. Empty, duplicate, folded,

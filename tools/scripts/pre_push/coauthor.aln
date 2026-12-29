@@ -11,6 +11,10 @@
 ;;; A paragraph with any other line is prose, and so is a fenced example. A line of ASCII white space is blank here even when
 ;;; it holds a form feed or vertical tab, for which Git would drop the whole footer.
 ;;; The bot may be named in any text. Only a co-author with its login or user id must be the exact canonical identity.
+;;; A reviewed commit by the maintainer's address must name the bot. Agents commit with that address, and nothing in a commit
+;;; tells their work from what the maintainer writes, so the rule covers both. Outside contributors have another address.
+;;; The rule goes by the lines that Git reads as trailers. So a bot line in an example counts too when Git reads its whole
+;;; paragraph as trailers, as it can when a Signed-off-by follows without a blank line.
 ;;; The author, committer and encoding headers are searched for blocked IP too, but not a signature. An error about blocked IP
 ;;; never repeats the text that it found. The caller must also keep the trailers of such a commit out of its other errors, and
 ;;; those of a commit in another encoding, which Git could turn into blocked text.
@@ -20,7 +24,7 @@
   (import str :as s)
   (import json_scan :as scan)
   (import oss_hygiene.ip :as ohi)
-  (export coauthor-errs drop-hidden)
+  (export coauthor-errs drop-hidden bot-errs)
 
   ;; ASCII-lowercased copy of txt. Trailer keys ignore case, values do not.
   (def- lower-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -291,6 +295,29 @@
         ((fx>= (bytes-find-byte-in obj 0 n 0) 0) (vec (commit-err sha "NUL byte in the commit" "") nil))
         (t (vec (message-err sha msg) nil)))))
 
+  ;; Exact trailer that names the bot, and the author address of the commits that need it.
+  (def- bot-line () -> str "Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>")
+  (def- agent-address () -> str "12111+yariv@users.noreply.github.com")
+
+  ;; How many of the trailers `ls` are the exact bot line, and whether one has the review key. Git writes a space after the colon.
+  ;; The gate puts a tab there when it adds a line of its own about a bad `Reviewed-By:` anywhere in the message.
+  (def- count-bot ((ls (list str)) (n i64)) -> i64 (if (null ls) n (count-bot (cdr ls) (if (equal (car ls) (bot-line)) (fx+ n 1) n))))
+  (def- reviewed-p ((ls (list str))) -> bool (and (pairp ls) (or (s/starts-with (lower (car ls)) "reviewed-by: ") (reviewed-p (cdr ls)))))
+
+  ;; Error of commit `sha` by the address `author` with the trailers `ls`, or "". A commit without a review trailer needs no bot line.
+  (def- bot-err ((sha str) (author str) (ls (list str))) -> str
+    (let ((n (count-bot ls 0)))
+      (if (or (not (equal (lower author) (agent-address))) (not (reviewed-p ls)) (fx= n 1))
+        ""
+        (cat "commit " sha ": the last paragraph must hold this line exactly once, beside Reviewed-By (found " (str n) "): " (bot-line)))))
+
+  ;; Errors of the `ID ADDRESS` lines `ls`, added to `errs`.
+  (def- bot-loop ((ls (list str)) (trailers (map str (list str))) (errs (list str))) -> (list str)
+    (if (null ls) errs
+      (let* ((ln (car ls)) (i (s/index-of ln " ")) (sha (if (fx< i 0) ln (sub ln 0 i)))
+             (e (if (has trailers sha) (bot-err sha (sub ln (fx+ i 1) (len ln)) (get trailers sha)) "")))
+        (bot-loop (cdr ls) trailers (if (equal e "") errs (cons e errs))))))
+
   ;; Decimal number in txt[i..n), or -1 when there is none or it exceeds `most`.
   (def- number ((txt str) (i i64) (n i64) (most i64) (acc i64)) -> i64
     (cond
@@ -329,4 +356,12 @@
            (r (if (and (fx= (at l 0) 0) (pairp shas)) (git (list "cat-file" "--batch") (at l 1)) l)))
       (if (fx= (at r 0) 0)
         (check-objects shas (if (pairp shas) (at r 1) "") 0 leak-p errs (make-map))
-        (vec (cons "Co-authored-by: cannot read the commits (fail-closed)" errs) (make-map))))))
+        (vec (cons "Co-authored-by: cannot read the commits (fail-closed)" errs) (make-map)))))
+
+  ;; Errors of the commits in `range`, as `coauthor-errs` takes it, that lack the bot line they need, added to `errs`. `trailers`
+  ;; holds what Git read from each commit, without the hidden ones.
+  (def bot-errs ((range (list str)) (trailers (map str (list str))) (errs (list str))) -> (list str) !exec
+    (let ((r (git (append (list "log" "--no-show-signature" "--encoding=UTF-8" "--format=%H %ae") (append range (list "--"))) "")))
+      (if (fx= (at r 0) 0)
+        (bot-loop (s/split-lines (at r 1)) trailers errs)
+        (cons "Co-authored-by: cannot read the authors (fail-closed)" errs)))))
