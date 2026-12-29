@@ -5,7 +5,7 @@
 (extern-c c-json "am_nsv_parse"
   ((id c-ptr) (id-len i64) (s c-ptr) (n i64) (title c-ptr) (tc i64) (text c-ptr) (xc i64)
    (url c-ptr) (uc i64) (key c-ptr) (kc i64) (result c-ptr)) -> i64)
-(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((sz u64)) -> c-ptr)
 (extern-c c-exit "exit" ((code i32)) -> void)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 
@@ -33,6 +33,24 @@
     (cat "https://" (repeat (cat label ".") (- labs 1)) label
          (if (= tail 0) "" (cat "/" (repeat "a" tail))))))
 
+;; Independent RFC 3986 reference for a single unescaped byte after `https://a.bc/`.
+(def- ref-url-tail ((c i64)) -> i64
+  (if (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57))
+          (= c 33) (= c 35) (= c 36)
+          (= c 38) (= c 39) (and (>= c 40) (<= c 47))
+          (= c 58) (= c 59) (= c 61) (= c 63) (= c 64) (= c 95) (= c 126))
+    1 0))
+
+;; Check every single tail byte 0..255 at the end of `https://a.bc/<byte>` (trailing `%` must fail).
+(def- tail-sweep ((a int) (c i64)) -> bool !ffi
+  (if (> c 255) t
+    (let ((pfx "https://a.bc/"))
+      (ffi-write-bytes a (len pfx) pfx)
+      (ffi-write-u8 a 13 c)
+      (ffi-write-u8 a 14 102)
+      (ffi-write-u8 a 15 102)
+      (and (= (c-url a 14) (ref-url-tail c)) (tail-sweep a (+ c 1))))))
+
 ;; Match the flattened ABI, keeping input, output, key, args and service ID disjoint.
 (def- json ((a int) (id str) (x str)) -> i64 !ffi
   (let ((idp (ffi-ptr-add a 266240)) (title (ffi-ptr-add a 65536)))
@@ -54,23 +72,57 @@
 ;; URL shapes, then the limits.
 (def- url-cases ((a int)) -> i64 (!io !ffi)
   (progn
-    (ck! 1 (urls a (list "https://a.bc" "https://ab-c.d-e.fg/Path-._~!$&'()*+,;=:@/?#x%2F%ff"
+    (ck! 1 (urls a (list "https://x.y" "https://1a.bc" "https://a.bc"
+                         "https://ab-c.d-e.fg/Path-._~!$&'()*+,;=:@/?#x%2F%ff%A0"
                          "https://a1.b2?x=1#f" "https://example.com/" "https://a.bc#%41") 1))
-    (ck! 2 (urls a (list "http://a.bc" "HTTPS://a.bc" "https:///a.bc" "https://a." "https://") 0))
+    (ck! 2 (and (= (c-url 0 12) 0) (= (c-url a -1) 0)
+                (urls a (list "http://a.bc" "HTTPS://a.bc" "https:///a.bc" "https://a."
+                              "https://xy" "https://.y" "https://") 0)))
     (ck! 3 (urls a (list "https://abc" "https://a..bc" "https://.a.bc" "https://-a.bc" "https://a-.bc"
-                         "https://a.bc-") 0))
+                         "https://a.bc-" "https://a.bc-/x" "https://a.bc-?x" "https://a.bc-#x"
+                         "https://a.bc./x") 0))
     (ck! 4 (urls a (list "https://A.bc" "https://a.1b" "https://a.bc:443/" "https://user@a.bc/") 0))
-    (ck! 5 (urls a (list "https://a.bc/%" "https://a.bc/%2" "https://a.bc/%zz" "https://a.bc/a b"
-                         "https://a.bc/\\" "https://a.bc/\"q\"" "https://a.bc/<x>") 0))
+    (ck! 5 (and (tail-sweep a 0)
+                (urls a (list "https://a.bc/%" "https://a.bc/%2" "https://a.bc/%zz"
+                              "https://a.bc/%2g" "https://a.bc/%g2" "https://a.bc/a b"
+                              "https://a.bc/\\" "https://a.bc/\"q\"" "https://a.bc/<x>") 0)))
     (ck! 6 (and (= (url a (url-of 2 63 0) 135) 1) (= (url a (url-of 2 64 0) 137) 0)
                 (= (url a (cat "https://" (repeat "a" 63) "." (repeat "b" 64)) 136) 0)))
-    (ck! 7 (and (= (url a (url-of 4 62 0) 259) 1) (= (url a (url-of 4 63 0) 263) 0)))
+    (let ((h253 (cat "https://" (repeat (cat (repeat "a" 63) ".") 3) (repeat "a" 61)))
+          (h254 (cat "https://" (repeat (cat (repeat "a" 63) ".") 3) (repeat "a" 62))))
+      (ck! 7 (and (= (len h253) 261) (= (len h254) 262)
+                  (= (url a h253 261) 1) (= (url a h254 262) 0))))
     (ck! 8 (let ((x (url-of 2 3 2034)))
              (and (= (len x) 2050) (= (url a x 2050) 0) (= (url a x 2048) 1) (= (url a x 2049) 0))))))
 
 ;; Share requires text beside its title; only the title crosses the tested cap.
 (def- title-body ((a int) (n i64)) -> i64 !ffi
   (json a "native.share" (cat "{\"title\":\"" (repeat "a" n) "\",\"text\":\"x\"}")))
+
+;; Null pointers, undersized scratch/output spans and exact-capacity spans on am_nsv_parse.
+(def- parse-guard-cases ((a int)) -> i64 (!io !ffi)
+  (let ((idp (ffi-ptr-add a 266240)) (title (ffi-ptr-add a 65536))
+        (text (ffi-ptr-add a 73728)) (urlp (ffi-ptr-add a 81920))
+        (key (ffi-ptr-add a 262144)) (res (ffi-ptr-add a 131072))
+        (body "{\"title\":\"t\",\"text\":\"x\",\"url\":\"https://a.bc\"}"))
+    (ffi-write-bytes idp 12 "native.share")
+    (ffi-write-bytes a (len body) body)
+    (ck! 29 (and (= (c-json 0 12 a (len body) title 120 text 1024 urlp 2048 key 32 res) -26)
+                 (= (c-json idp 12 0 (len body) title 120 text 1024 urlp 2048 key 32 res) -26)
+                 (= (c-json idp 12 a (len body) 0 120 text 1024 urlp 2048 key 32 res) -26)
+                 (= (c-json idp 12 a (len body) title 120 0 1024 urlp 2048 key 32 res) -26)
+                 (= (c-json idp 12 a (len body) title 120 text 1024 0 2048 key 32 res) -26)
+                 (= (c-json idp 12 a (len body) title 120 text 1024 urlp 2048 0 32 res) -26)
+                 (= (c-json idp 12 a (len body) title 120 text 1024 urlp 2048 key 31 res) -26)
+                 (= (c-json idp 12 a (len body) title 120 text 1024 urlp 2048 key 32 0) -26)
+                 (= (c-json idp 12 a (len body) title 119 text 1024 urlp 2048 key 32 res) -26)
+                 (= (c-json idp 12 a (len body) title 120 text 1023 urlp 2048 key 32 res) -26)
+                 (= (c-json idp 12 a (len body) title 120 text 1024 urlp 2047 key 32 res) -26)
+                 (= (c-json idp 12 a (len body) title 120 text 1024 urlp 2048 key 32 res) 0)
+                 (progn (ffi-write-bytes idp 16 "native.clipboard")
+                        (ffi-write-bytes a 12 "{\"text\":\"x\"}")
+                        (= (c-json idp 16 a 12 title 120 text 7799 urlp 2048 key 32 res) -26))
+                 (= (c-json idp 16 a 12 title 120 text 7800 urlp 2048 key 32 res) 0)))))
 
 ;; Services, keys and limits.
 (def- json-cases ((a int)) -> i64 (!io !ffi)
@@ -84,13 +136,23 @@
                  (= (json a "native.share" "{\"url\":\"https://a.bc\"}") 1)))
     (ck! 19 (jsons a "native.share"
                    (list "{\"text\":{\"a\":\"b\"}}" "{\"text\":[\"x\"]}" "{\"text\":1}"
-                         "{\"text\":true}" "{\"unknown\":\"x\"}" "{\"text\":\"x\",\"text\":\"y\"}"
+                         "{\"text\":true}" "{\"unknown\":\"x\"}" "{\"titlX\":\"t\",\"text\":\"x\"}"
+                         "{\"texX\":\"x\"}" "{\"urX\":\"https://a.bc\"}"
+                         (cat "{\"" (repeat "k" 33) "\":\"x\"}")
+                         "{\"text\":\"x\",\"text\":\"y\"}"
                          "{\"text\":\"x\",\"action\":\"write\"}") 0))
     (ck! 20 (jsons a "native.share"
-                   (list "{}" "{ }" "{\"text\":\"x\",}" "{,\"text\":\"x\"}" "{\"text\" \"x\"}"
-                         "{\"text\":\"x\"}trailing" "{\"text\":\"x\"" "{\"text\":\"x\"}}") 0))
+                   (list "" "  " "{" "{  " "{}" "{ }" "{\"text\":\"x\",}" "{\"text\":\"x\", }"
+                         "{,\"text\":\"x\"}" "{\"text\" \"x\"}" "{\"text\":\"x\"}trailing"
+                         "{\"text\":\"x\"" "{\"text\":\"x\"}}") 0))
     (ck! 21 (and (= (json a "native.clipboard" "{\"url\":\"https://a.bc\"}") 0)
+                 (= (json a "native.clipboard" "{\"title\":\"t\",\"text\":\"x\"}") 0)
                  (= (json a "native.open_url" "{\"text\":\"x\"}") 0)
+                 (= (json a "native.open_url" "{\"title\":\"t\",\"url\":\"https://a.bc\"}") 0)
+                 (= (json a "native.sharX" "{\"text\":\"x\"}") 0)
+                 (= (json a "Xative.share" "{\"text\":\"x\"}") 0)
+                 (= (json a "native.clipboarX" "{\"text\":\"x\"}") 0)
+                 (= (json a "native.open_urX" "{\"url\":\"https://a.bc\"}") 0)
                  (= (json a "native.shareX" "{\"text\":\"x\"}") 0)
                  (= (json a "" "{\"text\":\"x\"}") 0)))
     (ck! 22 (and (= (json a "native.share" "{\"title\":\"only\"}") 0)
@@ -111,12 +173,14 @@
                  (= (title-body a 121) 0)))
     (ck! 28 (and (= (json a "native.share" "{\"text\":\"\\ud83d\\ude00\\u00e9\"}") 1)
                  (= (word a 1) 6)
-                 (= (json a "native.share" "{\"text\":\"a\\u0000b\"}") 0)))))
+                 (= (json a "native.share" "{\"text\":\"a\\u0000b\"}") 0)))
+    (parse-guard-cases a)))
 
 ;; Run both corpora against the same reusable ABI buffers.
 (def main () -> i64 (!io !ffi)
-  (let ((a (c-calloc 1 524288)))
+  (let ((a (c-malloc 524288)))
     (url-cases a) (json-cases a)
     (c-free a)
     (print "[OK] test_ios_leaf_s native-service leaf: URLs, services, keys and limits")
+    (c-exit 0)
     0))

@@ -1,24 +1,42 @@
-;;; Native-service checks for test_ios_leaf_s.aln: the JSON string scanner in the iOS leaf and the URL and object
-;;; scanners in am_native_service_val.h, each with planted faults that its own case driver must catch.
+;;; Native-service and engine checks for test_ios_leaf_s.aln: 8-target -Os/-O2 object and header audits,
+;;; native ASan/UBSan + Valgrind, AArch64 QEMU, Wasm32 Node, and exact-exit fault replay on am_native_service.als.
 (module ios_nsv_leaf_common
   (import sh :as sh)
   (import valgrind_support :as vgs)
   (import str :as s)
+  (import leaf_obj_audit :as oa)
   (import ios_leaf_s_common :as common)
   (export cases-check nsv-cases-check)
 
-  ;; Faults in the JSON string scanner, as label, the ios_nsv_cases.aln check that must fail, old and new source text.
+  ;; Faults in the JSON whitespace and string scanners, as label, the ios_nsv_cases.aln check that must fail, old and new source text.
   (def- nsv-mutants () -> (list (vec str))
     (list (vec "hex digits" "11" "(u<= q 5)" "(u<= q 6)")
-          (vec "escape n" "9" "((= c 110) (set! c 10))" "((= c 110) (set! c 11))")
+          (vec "decimal digits" "11" "(u<= d 9)" "(u<= d 10)")
+          (vec "escape n" "9" "0x86003000005001" "0x86004000005001")
+          (vec "invalid escape zero" "11" "(if (= e 0) (return (values -1 0)))" "(if (= e 9) (return (values -1 0)))")
+          (vec "escape slash" "9" "(or (= c 34) (= c 92) (= c 47))" "(or (= c 34) (= c 92))")
           (vec "surrogate pair" "10" "0x10000)))" "0x10001)))")
           (vec "lone low" "29" "(= (shr c 10) 55))" "(= (shr c 10) 99))")
+          (vec "low surrogate check" "11" "(!= (sar lo 10) 55)" "(= (sar lo 10) 99)")
           (vec "nul escape" "11" "(<= c 0)" "(< c 0)")
           (vec "raw control" "12" "(< c 32)" "(< c 0)")
           (vec "utf8 check" "13" "(= (call-leaf nsv-utf8 out n) 0)" "(= (call-leaf nsv-utf8 out n) 999)")
+          (vec "utf8 2-byte min" "13" "(u<= (- a 194) 29)" "(u<= (- a 192) 31)")
+          (vec "utf8 e0 overlong" "13" "(and (= a 224) (< b 160))" "(and (= a 224) (< b 128))")
+          (vec "utf8 ed surrogate" "13" "(and (= a 237) (>= b 160))" "(and (= a 237) (> b 191))")
+          (vec "utf8 f0 overlong" "13" "(and (= a 240) (< b 144))" "(and (= a 240) (< b 128))")
+          (vec "utf8 f4 max" "13" "(and (= a 244) (> b 143))" "(and (= a 244) (> b 191))")
           (vec "string cap" "15" "(>= more (- (len out) n))" "(>= (+ more 1) (- (len out) n))")
-          (vec "hex4 bound" "30" "(if (> p (- (len s) 4)) (return -1))"
-               "(if (> p (- (len s) 4)) (return (if (= p (- (len s) 3)) 65 -1)))")))
+          (vec "hex4 bound" "30" "(if (or (< p 0) (> p (- (len s) k))) (return -1))"
+               "(if (or (< p 0) (> p (- (len s) k))) (return (if (= p (- (len s) 3)) 65 -1)))")
+          (vec "ws vertical tab" "32" "(= c 10) (= c 13)" "(= c 10) (= c 11) (= c 13)")
+          (vec "ws null slice" "32" "(if (or (slice-null? s) (< i 0)) (return i))"
+               "(if (or (slice-null? s) (< i 0)) (return 0))")
+          (vec "string null guard" "33" "(if (or (slice-null? s) (ptr-null? io)) (return 0))"
+               "(if (or (slice-null? s) (ptr-null? io)) (return 1))")
+          (vec "string neg cursor" "33"
+               "(if (or (< i 0) (>= i (len s)) (!= (call-leaf nsv-at s i) 34)) (return (values -1 0)))"
+               "(if (< i 0) (return (values 2 0))) (if (or (>= i (len s)) (!= (call-leaf nsv-at s i) 34)) (return (values -1 0)))")))
 
   ;; Link one pure Alien case driver to a leaf object, run it plainly and under Valgrind, then require each
   ;; planted fault in that leaf to fail its own check.
@@ -51,39 +69,205 @@
                         (progn (print (cat "[SKIP] test_ios_leaf_s (" stem ", Valgrind): valgrind not found")) 1)
                         0))))))))
 
-  ;; URL and object admission faults retained from the retired C scanner.
+  ;; URL and object admission faults in am_native_service.als.
   (def- nsv-object-mutants () -> (list (vec str))
-    (list (vec "url scheme" "1" "(bytes \"https://\")" "(bytes \"https:/x\")")
+    (list (vec "url scheme" "1" "https://native.share" "https:/xnative.share")
+          (vec "url min len" "1" "(< (len s) 11)" "(< (len s) 12)")
           (vec "label dot" "3" "(or (= label 0) (= prev 45))" "(or (= label 999) (= prev 45))")
+          (vec "label end hyphen" "3" "(= label 0) (= prev 45) (= labels 0)" "(= label 0) (= prev 999) (= labels 0)")
           (vec "single label" "3" "(= labels 0)" "(< labels 0)")
           (vec "tld letter" "4" "(u> (- first 97) 25)" "(u> (- first 48) 74)")
+          (vec "digit label start" "1" "(if (= label 0) (progn (if (= c 45) (return 0)) (set! first c)))"
+               "(if (= label 0) (progn (if (u> (- c 97) 25) (return 0)) (set! first c)))")
           (vec "label cap" "6" "(> label 63)" "(> label 64)")
-          (vec "host cap" "7" "(> (- i 8) 253)" "(> (- i 8) 255)")
+          (vec "host cap high" "7" "(> (- i 8) 253)" "(> (- i 8) 254)")
+          (vec "host cap low" "7" "(> (- i 8) 253)" "(> (- i 8) 252)")
           (vec "url cap" "8" "(> (len s) 2048)" "(> (len s) 2049)")
-          (vec "percent escape" "5" "(if (>= (+ i 2) (len s)) (return 0))" "(if (>= (+ i 2) (len s)) (return 1))")
-          (vec "rest chars" "5" "(= c 45) (= c 46)" "(= c 32) (= c 45) (= c 46)")
-          (vec "service id" "18" "(bytes \"native.clipboard\")" "(bytes \"native.clipboare\")")
-          (vec "key reuse" "19" "(!= (bit-and seen flag) 0)" "(!= (bit-and seen (shl flag 3)) 0)")
+          (vec "percent escape" "5" "(< (call-leaf nsv-hexn s (+ i 1) 2) 0)"
+               "(< (call-leaf nsv-hexn s (+ i 1) 2) -9)")
+          (vec "rest chars mask" "5" "0x43ffffffd7ffffed" "0x43ffffffd7ffffef")
+          (vec "rest chars space" "5" "(or (u<= (- c 97) 25) (= c 126))"
+               "(or (u<= (- c 97) 25) (= c 126) (= c 32))")
+          (vec "service id" "18" "....native.clipboard" "....native.clipboare")
+          (vec "service key rule" "21" "(= (+ slot 1) svc)" "(!= (+ slot 9) svc)")
+          (vec "key reuse" "19" "(!= (bit-and seen (shl 1 slot)) 0)" "(!= (bit-and seen (shl 8 slot)) 0)")
           (vec "share text cap" "24" "(if (= svc 1) 1024 7800)" "(if (= svc 1) 1025 7800)")
           (vec "clipboard cap" "25" "(if (= svc 1) 1024 7800)" "(if (= svc 1) 1024 7801)")
-          (vec "url value cap" "26" "s i url 2048 2" "s i url 2049 2")
-          (vec "title cap" "27" "s i title 120 0" "s i title 121 0")
-          (vec "clipboard empty" "22" "(and (= svc 2) (= n 0))" "(and (= svc 9) (= n 0))")
+          (vec "url value cap" "26" "s vi url 2048" "s vi url 2049")
+          (vec "title cap" "27" "s vi title 120" "s vi title 121")
+          (vec "clipboard empty" "22" "(and (= svc 2) (= vlen 0))" "(and (= svc 9) (= vlen 0))")
           (vec "required args" "22" "(ptr-load-i64 result 3) 6" "(ptr-load-i64 result 3) 7")
           (vec "trailing" "20" "(and (= i (len s)) (!=" "(and (<= i (len s)) (!=")
-          (vec "url check in json" "23" "(= (call-leaf am_https_url_valid url) 0)" "(= (call-leaf am_https_url_valid url) 9)")))
+          (vec "url check in json" "23" "(= (call-leaf am_https_url_valid u) 0)" "(= (call-leaf am_https_url_valid u) 9)")
+          (vec "scratch min cap" "29" "(< (len scratch) 32) (ptr-null? result)) (return -26))"
+               "(< (len scratch) 32) (ptr-null? result)) (return (if (= (len scratch) 31) 0 -26)))")
+          (vec "out span cap" "29" "(< (len out) cap)" "(< (len out) (+ cap 1))")))
 
-  ;; Compile the shipped leaf, then run the string and object corpora and each family's faults.
+  ;; Expected hidden leaf exports of ext/touch/core/am_native_service.als.
+  (def- nsv-leaf-set () -> (tuple str (list str))
+    (vec "am_" (list "am_https_url_valid" "am_nsv_ws" "am_nsv_string" "am_nsv_parse")))
+
+  ;; Filter prototype lines in am_ios_leaf_s.h down to the four native-service exports.
+  (def- nsv-header-protos ((xs (list str))) -> (list str)
+    (cond
+      ((null xs) nil)
+      ((or (s/starts-with (car xs) "int64_t am_https_url_valid(")
+           (s/starts-with (car xs) "int64_t am_nsv_"))
+       (cons (car xs) (nsv-header-protos (cdr xs))))
+      (t (nsv-header-protos (cdr xs)))))
+
+  ;; Audit all 8 shipped targets at -Os and -O2: --verify-ir, 0 UND, exact hidden exports, headers and AArch64 regs.
+  (def- nsv-audit-targets ((root str) (wd str) (src str)) -> i64 (!io !fs-ro !exec)
+    (let* ((alien (sh/path-join root "build/alien"))
+           (specs (oa/target-specs))
+           (lf (nsv-leaf-set))
+           (job-os (vec (sh/path-join root src) "am_native_service_os" lf (list "--verify-ir" "-Os")))
+           (job-o2 (vec (sh/path-join root src) "am_native_service_o2" lf (list "--verify-ir" "-O2")))
+           (want (nsv-header-protos (oa/protos "am_" (read-file (sh/path-join root "ext/touch/ios/am_ios_leaf_s.h")))))
+           (f1 (oa/run-targets alien job-os wd specs 0))
+           (f2 (oa/run-targets alien job-o2 wd specs 0)))
+      (cond
+        ((or (> (+ f1 f2) 0) (not (= (len want) 4))
+             (not (null (oa/header-drift job-os wd specs want)))
+             (not (null (oa/header-drift job-o2 wd specs want))))
+         (progn (print-err "[FAIL] am_native_service 8-target -Os/-O2 object or header audit") -1))
+        (t
+         (print "[OK] test_ios_leaf_s am_native_service 8 targets (-Os and -O2, --verify-ir, 0 UND, 4 hidden, header parity)")
+         (let ((r1 (oa/check-a64-regs wd "am_native_service_os"))
+               (r2 (oa/check-a64-regs wd "am_native_service_o2")))
+           (if (or (< r1 0) (< r2 0)) -1 (+ r1 r2)))))))
+
+  ;; Link and execute both prebuilt native drivers against the -Os leaf plainly, under full Valgrind, and under ASan+UBSan.
+  (def- nsv-os-san-leg ((root str) (wd str) (leaf-os str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cc (or (common/find-tool "clang") (common/find-tool "gcc"))))
+      (if (null cc)
+        (progn (print "[SKIP] test_ios_leaf_s (am_native_service -Os/ASan): no C compiler") 1)
+        (let* ((d1 (sh/path-join wd "ios_nsv_cases.o")) (d2 (sh/path-join wd "ios_nsv_c_cases.o"))
+               (b1 (sh/path-join wd "nsv_os_1")) (b2 (sh/path-join wd "nsv_os_2"))
+               (l1 (sh/exec-cmd (list cc d1 leaf-os "-lm" "-o" b1) ""))
+               (l2 (sh/exec-cmd (list cc d2 leaf-os "-lm" "-o" b2) ""))
+               (r1 (if (= (at l1 0) 0) (sh/exec-cmd (list b1) "") l1))
+               (r2 (if (= (at l2 0) 0) (sh/exec-cmd (list b2) "") l2))
+               (vg (sh/which "valgrind"))
+               (vflags (list "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all" "--error-exitcode=99" "-q"))
+               (v1 (if (or (null vg) (not (= (at r1 0) 0))) r1 (sh/exec-cmd (vgs/valgrind-argv vg wd (append vflags (list b1))) "")))
+               (v2 (if (or (null vg) (not (= (at r2 0) 0))) r2 (sh/exec-cmd (vgs/valgrind-argv vg wd (append vflags (list b2))) "")))
+               (sflags (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+               (san-ok (common/probe-san cc root wd sflags))
+               (sb1 (sh/path-join wd "nsv_san_1")) (sb2 (sh/path-join wd "nsv_san_2"))
+               (s1 (if (not san-ok) (list 0 "" "")
+                     (let ((sl (sh/exec-cmd (append (list cc d1 leaf-os "-lm") sflags (list "-o" sb1)) "")))
+                       (if (= (at sl 0) 0) (sh/exec-cmd (list sb1) "") sl))))
+               (s2 (if (not san-ok) (list 0 "" "")
+                     (let ((sl (sh/exec-cmd (append (list cc d2 leaf-os "-lm") sflags (list "-o" sb2)) "")))
+                       (if (= (at sl 0) 0) (sh/exec-cmd (list sb2) "") sl)))))
+          (if (not (and (= (at v1 0) 0) (= (at v2 0) 0) (= (at s1 0) 0) (= (at s2 0) 0)))
+            (progn (print-err (cat "[FAIL] am_native_service -Os / Valgrind / ASan+UBSan:\n"
+                                   (at v1 2) (at v2 2) (at s1 2) (at s2 2))) -1)
+            (progn
+              (print "[OK] test_ios_leaf_s am_native_service -Os native + full-leak Valgrind" )
+              (if san-ok (print "[OK] test_ios_leaf_s am_native_service ASan+UBSan (-Os)")
+                (print "[SKIP] test_ios_leaf_s (am_native_service ASan+UBSan): sanitizer runtime unavailable"))
+              (+ (if (null vg) 1 0) (if san-ok 0 1))))))))
+
+  ;; Execute both native-service Alien drivers on AArch64 under QEMU against -O2 and -Os objects.
+  (def- nsv-qemu-leg ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((qemu (or (sh/find-qemu-aarch64) (oa/find-tool "qemu-aarch64")))
+          (ld (oa/find-tool "ld.lld"))
+          (alien (sh/path-join root "build/alien")))
+      (if (or (null qemu) (null ld))
+        (progn (print "[SKIP] test_ios_leaf_s (am_native_service AArch64 QEMU): qemu-aarch64 or ld.lld not found") 1)
+        (let* ((proc (sh/path-join wd "nsv_a64_proc.o"))
+               (d1 (sh/path-join wd "nsv_a64_s.o"))
+               (d2 (sh/path-join wd "nsv_a64_c.o"))
+               (lo2 (sh/path-join wd "am_native_service_o2_aarch64-linux.o"))
+               (los (sh/path-join wd "am_native_service_os_aarch64-linux.o"))
+               (cp (sh/exec-cmd (oa/fixture-support root "aarch64-linux" proc) ""))
+               (c1 (sh/exec-cmd (list alien "--no-macro-cache" "--target" "aarch64-linux" "--lib-dir" (sh/path-join root "lib")
+                                      "--strict-types" "--caps" "ffi,io" "-O2"
+                                      "--file" (sh/path-join root "tests/touch/leaf_s/ios_nsv_cases.aln") "--out-obj" d1) ""))
+               (c2 (sh/exec-cmd (list alien "--no-macro-cache" "--target" "aarch64-linux" "--lib-dir" (sh/path-join root "lib")
+                                      "--strict-types" "--caps" "ffi,io" "-O2"
+                                      "--file" (sh/path-join root "tests/touch/leaf_s/ios_nsv_c_cases.aln") "--out-obj" d2) ""))
+               (run1 (lambda ((nm str) (drv str) (lf str)) -> i64
+                       (let* ((exe (sh/path-join wd nm))
+                              (lr (sh/exec-cmd (list ld "-static" "--gc-sections" "-e" "main" proc drv lf "-o" exe) ""))
+                              (rr (if (= (at lr 0) 0) (sh/exec-cmd (list qemu exe) "") lr)))
+                         (if (and (= (at rr 0) 0) (s/contains (at rr 1) "[OK] test_ios_leaf_s native-service")) 0
+                           (progn (print-err (cat "[FAIL] AArch64 QEMU " nm ":\n" (at rr 1) (at rr 2))) -1))))))
+          (cond
+            ((not (and (= (at cp 0) 0) (= (at c1 0) 0) (= (at c2 0) 0)))
+             (progn (print-err (cat "[FAIL] AArch64 QEMU compile:\n" (at cp 2) (at c1 2) (at c2 2))) -1))
+            ((< (+ (run1 "nsv_a64_s_o2" d1 lo2) (run1 "nsv_a64_c_o2" d2 lo2)
+                   (run1 "nsv_a64_s_os" d1 los) (run1 "nsv_a64_c_os" d2 los)) 0)
+             -1)
+            (t
+             (progn (print "[OK] test_ios_leaf_s am_native_service AArch64 QEMU (-O2 and -Os)") 0)))))))
+
+  ;; Node JS harness exercising all four Wasm32 exports (32-bit pointers, 64-bit lengths and cursors).
+  (def- nsv-wasm-js () -> str
+    (cat "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));\n"
+         "if (WebAssembly.Module.imports(m).length !== 0) process.exit(91);\n"
+         "const x = new WebAssembly.Instance(m).exports, b = x.__heap_base.value;\n"
+         "const u8 = new Uint8Array(x.memory.buffer), lo = -(1n << 63n), hi = 1n << 33n;\n"
+         "const wr = (p, s) => { const e = Buffer.from(s, 'utf8'); u8.set(e, p); return BigInt(e.length); };\n"
+         "const i64 = (p) => new BigInt64Array(x.memory.buffer, p, 4);\n"
+         "const need = (ok, id) => { if (!ok) { console.error('WASM NSV FAIL', id); process.exit(id); } };\n"
+         "need(x.am_https_url_valid(0, 12n) === 0n && x.am_https_url_valid(b, lo) === 0n, 1);\n"
+         "need(x.am_https_url_valid(b, wr(b, 'https://x.y')) === 1n, 2);\n"
+         "need(x.am_https_url_valid(b, wr(b, 'https://1a.bc/Path-._~!$&\\'()*+,;=:@/?#x%2F%ff')) === 1n, 3);\n"
+         "for (let c = 0; c < 256; c++) {\n"
+         "  wr(b, 'https://a.bc/'); u8[b + 13] = c; u8[b + 14] = 102; u8[b + 15] = 102;\n"
+         "  const ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||\n"
+         "    [33,35,36,38,39,40,41,42,43,44,45,46,47,58,59,61,63,64,95,126].includes(c);\n"
+         "  need(x.am_https_url_valid(b, 14n) === (ok ? 1n : 0n), 4);\n"
+         "}\n"
+         "u8.set([32,9,10,13,11,12], b);\n"
+         "need(x.am_nsv_ws(b, 6n, 0n) === 4n && x.am_nsv_ws(0, 6n, 3n) === 3n && x.am_nsv_ws(b, 6n, -5n) === -5n, 5);\n"
+         "const io = b + 256, out = b + 512; i64(io)[0] = 0n; i64(io)[1] = 77n;\n"
+         "const sl = wr(b, '\"a\\\\n\\\\ud83d\\\\ude00\\\\u00e9\"');\n"
+         "need(x.am_nsv_string(0, sl, out, 64n, io) === 0n && x.am_nsv_string(b, sl, out, 64n, 0) === 0n, 6);\n"
+         "need(x.am_nsv_string(b, sl, 0, 64n, io) === 0n && x.am_nsv_string(b, sl, out, lo, io) === 0n, 7);\n"
+         "need(x.am_nsv_string(b, sl, out, hi, io) === 1n && i64(io)[0] === sl && i64(io)[1] === 8n, 8);\n"
+         "const id = b + 1024, tt = b + 2048, tx = b + 2304, ur = b + 10496, sc = b + 13056, rs = b + 13120;\n"
+         "const il = wr(id, 'native.share'), jl = wr(b, '{\"title\":\"t\",\"text\":\"\\\\ud83d\\\\ude00\",\"url\":\"https://a.bc/p\"}');\n"
+         "need(x.am_nsv_parse(id, il, b, jl, tt, 120n, tx, 1024n, ur, 2048n, sc, 32n, rs) === 0n, 9);\n"
+         "need(i64(rs)[0] === 1n && i64(rs)[1] === 4n && i64(rs)[2] === 14n && i64(rs)[3] === 7n, 10);\n"
+         "need(x.am_nsv_parse(id, il, b, jl, tt, 119n, tx, 1024n, ur, 2048n, sc, 32n, rs) === -26n, 11);\n"
+         "need(x.am_nsv_parse(id, il, b, jl, tt, 120n, tx, 1024n, ur, 2048n, sc, 31n, rs) === -26n, 12);\n"))
+
+  ;; Link and execute the -O2 and -Os Wasm32 native-service objects under Node.
+  (def- nsv-wasm-leg ((wd str)) -> i64 (!io !fs-ro !exec)
+    (let ((wld (oa/find-tool "wasm-ld")) (node (oa/find-tool "node")))
+      (if (or (null wld) (null node))
+        (progn (print "[SKIP] test_ios_leaf_s (am_native_service Wasm32 Node): wasm-ld or node not found") 1)
+        (let ((run-w (lambda ((tag str)) -> i64
+                       (let* ((obj (sh/path-join wd (cat "am_native_service_" tag "_wasm32-none.o")))
+                              (mod (sh/path-join wd (cat "nsv_" tag ".wasm")))
+                              (lr (sh/exec-cmd (list wld "--no-entry" "--gc-sections" "--fatal-warnings"
+                                                     "--initial-memory=1048576" "--export=__heap_base"
+                                                     "--export=am_https_url_valid" "--export=am_nsv_ws"
+                                                     "--export=am_nsv_string" "--export=am_nsv_parse"
+                                                     obj "-o" mod) ""))
+                              (rr (if (= (at lr 0) 0) (sh/exec-cmd (list node "-e" (nsv-wasm-js) mod) "") lr)))
+                         (if (= (at rr 0) 0) 0
+                           (progn (print-err (cat "[FAIL] Wasm32 Node " tag ":\n" (at rr 1) (at rr 2))) -1))))))
+          (if (< (+ (run-w "o2") (run-w "os")) 0) -1
+            (progn (print "[OK] test_ios_leaf_s am_native_service Wasm32 Node (-O2 and -Os, 0 imports)") 0))))))
+
+  ;; Audit all 8 targets (-Os/-O2), then run native, Valgrind, ASan+UBSan, AArch64 QEMU, Wasm32 Node and 49 mutants.
   (def- native-service-cases ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((src "ext/touch/core/am_native_service.als")
-           (o (sh/path-join wd "am_native_service.o"))
-           (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--hidden" "--target" (common/host-target)
-                                "-O2" "--verify-ir" "--file" (sh/path-join root src) "--out-obj" o) "")))
-      (if (not (fx= (at r 0) 0))
-        (progn (print-err (at r 2)) -1)
-        (let* ((a (cases-check root wd "ios_nsv_cases" o src (nsv-mutants) 400))
-               (b (if (fx< a 0) -1 (cases-check root wd "ios_nsv_c_cases" o src (nsv-object-mutants) 450))))
-          (if (fx< b 0) -1 (fx+ a b))))))
+           (tgt (common/host-target))
+           (s0 (nsv-audit-targets root wd src))
+           (o2 (sh/path-join wd (cat "am_native_service_o2_" tgt ".o")))
+           (os (sh/path-join wd (cat "am_native_service_os_" tgt ".o")))
+           (a (if (< s0 0) -1 (cases-check root wd "ios_nsv_cases" o2 src (nsv-mutants) 400)))
+           (b (if (< a 0) -1 (cases-check root wd "ios_nsv_c_cases" o2 src (nsv-object-mutants) 450)))
+           (c (if (< b 0) -1 (nsv-os-san-leg root wd os)))
+           (d (if (< c 0) -1 (nsv-qemu-leg root wd)))
+           (e (if (< d 0) -1 (nsv-wasm-leg wd))))
+      (if (< e 0) -1 (+ s0 a b c d e))))
 
   ;; Faults in the host engine, in the same form for ios_engine_cases.aln. Each has to show in a request trace, a status, a
   ;; host word or the count of live allocations.
@@ -139,5 +323,4 @@
                 (cases-check root wd "ios_engine_cases"
                              (sh/path-join wd (cat "am_ios_leaf_s_" (common/host-target) ".o"))
                              "lib/touch/am_ios_leaf_s.aln" (engine-mutants) 600))))
-      (if (fx< g 0) -1 (fx+ n g))))
-)
+      (if (fx< g 0) -1 (fx+ n g)))))
