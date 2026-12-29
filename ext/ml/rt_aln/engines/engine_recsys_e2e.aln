@@ -1,0 +1,892 @@
+;;; ext/ml/rt_aln/engines/engine_recsys_e2e.aln -- Pure-Alien RecSys E2E engine core: training and inference.
+;;;
+;;; This is the Pure-Alien RecSys E2E engine core (effect-polymorphic Drv driver trait). It keeps the baseline's shape:
+;;; normalized dense inputs and mean-pooled BF16 table embeddings, two Swish and LayerNorm layers, and one output matrix
+;;; holding a clipped click head, a soft-label binary head and a seven-class softmax head. Training adds clipped
+;;; AMSGrad-style Adam, sparse Adagrad and, across devices, one averaged all-reduce of the replicated gradient bucket.
+;;; One device may capture the whole step in a CUDA Graph.
+;;;
+;;; Phase-3 scope: the Drv trait in engine_recsys_e2e_cuda.aln is ready for the native CUDA/NCCL/FS/clock driver wiring.
+;;; ext/ml/alien_recsys_e2e.c stays until the native driver adapter is wired in Phase 3, so the C entry point and every
+;;; helper header remain the reference for one more phase. This Pure-Alien core is the engine under the test suite.
+;;;
+;;; Two safety rules are stronger than the C code they replace, deliberately. A fatal CUDA result, or any failed drain,
+;;; poisons the session, and from then on the driver hears nothing: no free, no unload, no context change and no file
+;;; close, because the device may still be using everything the session owns. A failed collective aborts every NCCL
+;;; communicator before any drain, so waiting peer ranks unblock instead of deadlocking. Ordinary failures drain every
+;;; rank first and only then release anything, so a failed wait can never be followed by a free. A drain that fails
+;;; during final cleanup fails the whole run, even when every step succeeded.
+;;;
+;;; Input keeps the three-slot pinned ring. It runs one step ahead on the same thread, while the C loop runs up to
+;;; three steps ahead on its own producer thread, which differs under bursty input. Slots fill ahead of the step that
+;;; needs them and refill as they are released, while a shard that runs out or turns bad reports itself at the step
+;;; that would have consumed it. The step clock starts before input and runs past the refill, so input generation
+;;; counts toward the step like the C loop.
+;;;
+;;; The engine registers no wire verbs at all, so nothing here can collide with the cuda_recsys families.
+
+(module engine_recsys_e2e
+  (import engine_recsys_e2e_config)
+  (import engine_recsys_e2e_shard)
+  (import engine_recsys_e2e_ckpt)
+  (import engine_recsys_e2e_cuda)
+  (export recsys-main recsys-run recsys-open recsys-close recsys-step recsys-state recsys-self-test recsys-e2e-verbs
+          collect-sample finish-timed-step)
+
+  ;; No wire verbs. This is a standalone program, and saying so in code keeps a registrar from inventing some.
+  (def recsys-e2e-verbs () -> list nil)
+
+  ;; A step returns (result . session), where result is nil, an error string, or (val x). go stops on an error, and getv
+  ;; also binds the value.
+  (defmacro go (w call &rest body)
+    `(let* ((p# ,call) ((,w (Sess d)) (cdr p#))) (if (stringp (car p#)) p# (progn ,@body))))
+  (defmacro getv (v w call &rest body)
+    `(let* ((p# ,call) ((,w (Sess d)) (cdr p#)))
+       (if (stringp (car p#)) p# (let ((,v (nth 1 (car p#)))) ,@body))))
+  (def- okv ((v any)) -> list (list 'val v))
+  (def- status-err ((name str) (rc i64)) -> str (cat name " failed (status " (str rc) ")"))
+  ;; Records the first teardown failure, so none of cuGraphDestroy, cuMemFree, ncclCommDestroy, the final
+  ;; cuCtxSetCurrent or closing the shard is silently dropped. Cleanup still runs; the first error wins at the end.
+  (def- (tear-call d !e :where (Drv d !e)) ((s (Sess d)) (name str) (rc i64)) -> (Sess d) !e
+    (if (or (not (null (sess-tear s))) (fx= rc 0))
+      s
+      (sess-with-tear (sess-with-failed s t) (status-err name rc))))
+  ;; One call that has to succeed.
+  (def- (must d !e :where (Drv d !e)) ((s (Sess d)) (name str) (args list)) -> (pair any (Sess d)) !e
+    (with-step r s (call-sym s name args)
+      (cons (if (fx= (ret-rc r) 0) nil (status-err name (ret-rc r))) s)))
+  ;; Calls in order until one fails.
+  (def- (must-all d !e :where (Drv d !e)) ((s (Sess d)) (xs list)) -> (pair any (Sess d)) !e
+    (if (null xs) (cons nil s) (go s (must s (nth 0 (car xs)) (nth 1 (car xs))) (must-all s (cdr xs)))))
+  ;; A created handle or address. Zero is a failure even when the status says otherwise.
+  (def- (created d !e :where (Drv d !e)) ((s (Sess d)) (name str) (args list)) -> (pair any (Sess d)) !e
+    (with-step r s (call-sym s name args)
+      (cons (cond ((not (fx= (ret-rc r) 0)) (status-err name (ret-rc r)))
+                  ((not (> (u64-of (ret-val r)) 0)) (cat name " returned no handle"))
+                  (t (okv (u64-of (ret-val r)))))
+            s)))
+  ;; An allocation of n bytes, refused unless the whole range lies in the 64-bit address space. A wrapping address is
+  ;; leaked on purpose, since freeing it would hand the driver a range nobody can describe.
+  (def- (allocated d !e :where (Drv d !e)) ((s (Sess d)) (name str) (args list) (n int)) -> (pair any (Sess d)) !e
+    (getv p s (created s name args)
+      (if (span-ok? p n)
+        (cons (okv p) s)
+        (cons (cat name " returned a wrapping address") (sess-with-leaked s (cons p (sess-leaked s)))))))
+  ;; A stream drain. Any failure poisons the session, because the work behind it may still be running.
+  (def- (sync-stream d !e :where (Drv d !e)) ((s (Sess d)) (h int)) -> (pair any (Sess d)) !e
+    (with-step r s (call-sym s "cuStreamSynchronize" (list h))
+      (if (fx= (ret-rc r) 0) (cons nil s) (cons (status-err "cuStreamSynchronize" (ret-rc r)) (poison s)))))
+  (def- (sync-ctx d !e :where (Drv d !e)) ((s (Sess d)) ) -> (pair any (Sess d)) !e
+    (with-step r s (call-sym s "cuCtxSynchronize" nil)
+      (if (fx= (ret-rc r) 0) (cons nil s) (cons (status-err "cuCtxSynchronize" (ret-rc r)) (poison s)))))
+  (def- (current d !e :where (Drv d !e)) ((s (Sess d)) (rank i64)) -> (pair any (Sess d)) !e
+    (must s "cuCtxSetCurrent" (list (get (rank-of s rank) "ctx"))))
+  ;; A host operation that has to succeed.
+  (def- (host d !e :where (Drv d !e)) ((s (Sess d)) (op sym) (args list) (what str)) -> (pair any (Sess d)) !e
+    (with-step r s (ask s op args) (cons (if (fx= (ret-rc r) 0) (okv r) what) s)))
+  ;; Steps over indices until one fails. The function runs at once and is never stored.
+  (def- (each-rank d !e :where (Drv d !e)) ((s (Sess d)) (xs list) (f (fn ((Sess d) any) (pair any (Sess d)) !e))) -> (pair any (Sess d)) !e
+    (if (null xs) (cons nil s) (go s (funcall f s (car xs)) (each-rank s (cdr xs) f))))
+
+  ;; ------------------------------------------------------------------ opening a rank
+
+  ;; Device, context and streams of a rank. Device ordinal zero is a real device, so only the context has to be nonzero.
+  (def- (rank-device d !e :where (Drv d !e)) ((s (Sess d)) (i i64)) -> (pair any (Sess d)) !e
+    (let ((gpu (nth i (cfg-gpus (sess-cfg s)))))
+      (if (> gpu 2147483647)
+        (cons "device id out of range" s)
+        (with-step dev s (call-sym s "cuDeviceGet" (list gpu))
+          (if (not (fx= (ret-rc dev) 0))
+            (cons (status-err "cuDeviceGet" (ret-rc dev)) s)
+            (let ((s (rank-set s i "device" (ret-val dev))))
+              (with-step major s (call-sym s "cuDeviceGetAttribute" (list 75 (ret-val dev)))
+                (with-step minor s (if (fx= (ret-rc major) 0)
+                                     (call-sym s "cuDeviceGetAttribute" (list 76 (ret-val dev)))
+                                     (cons major s))
+                  (cond ((not (fx= (ret-rc minor) 0)) (cons (status-err "cuDeviceGetAttribute" (ret-rc minor)) s))
+                        ((< (ret-val major) 8) (cons (cat "device " (str gpu) " requires SM80 or newer") s))
+                        (t (rank-context (rank-set (rank-set s i "major" (ret-val major)) i "minor" (ret-val minor))
+                                         i)))))))))))
+  (def- (rank-context d !e :where (Drv d !e)) ((s (Sess d)) (i i64)) -> (pair any (Sess d)) !e
+    (let ((c (sess-cfg s)))
+      (getv ctx s (created s "cuDevicePrimaryCtxRetain" (list (get (rank-of s i) "device")))
+        (go s (must (rank-set s i "ctx" ctx) "cuCtxSetCurrent" (list ctx))
+          (getv stream s (created s "cuStreamCreate" (list 1))
+            (let ((s (rank-set s i "compute" stream)))
+              (if (and (cfg-train c) (fx> (list-len (cfg-gpus c)) 1))
+                (getv comm s (created s "cuStreamCreate" (list 1))
+                  (getv a s (created (rank-set s i "comm_stream" comm) "cuEventCreate" (list 2))
+                    (getv b s (created (rank-set s i "grad_ready" a) "cuEventCreate" (list 2))
+                      (cons nil (rank-set s i "reduced" b)))))
+                (cons nil s))))))))
+  ;; The arena, cleared and drained, then the pinned ring and the logits buffer.
+  (def- (rank-memory d !e :where (Drv d !e)) ((s (Sess d)) (i i64)) -> (pair any (Sess d)) !e
+    (let ((p (sess-plan s)))
+      (getv arena s (allocated s "cuMemAlloc_v2" (list (pl p "bytes")) (pl p "bytes"))
+        (let ((s (rank-set s i "arena" arena)))
+          (go s (must s "cuMemsetD32Async" (list arena 0 (/ (pl p "bytes") 4) (get (rank-of s i) "compute")))
+            (go s (sync-stream s (get (rank-of s i) "compute"))
+              (rank-pinned s i 0 nil)))))))
+  (def- (rank-pinned d !e :where (Drv d !e)) ((s (Sess d)) (i i64) (slot i64) (ring list)) -> (pair any (Sess d)) !e
+    (let ((p (sess-plan s)))
+      (if (fx>= slot 3)
+        (let ((n (fx+ (* (ly p 2 "ny") 4) 4)))
+          (getv out s (allocated (rank-set s i "ring" (reverse ring)) "cuMemHostAlloc" (list n 0) n)
+            (cons nil (rank-set s i "output" out))))
+        (getv p2 s (allocated s "cuMemHostAlloc" (list (pl p "batch_bytes") 0) (pl p "batch_bytes"))
+          (rank-pinned (rank-set s i "ring" (reverse (cons p2 ring))) i (fx+ slot 1) (cons p2 ring))))))
+  ;; Kernel handles of a module, stopping at the first failure and keeping the ones already found.
+  (def- (rank-functions d !e :where (Drv d !e)) ((s (Sess d)) (i i64) (module int) (names list)) -> (pair any (Sess d)) !e
+    (if (null names)
+      (cons nil s)
+      (getv fn s (created s "cuModuleGetFunction" (list module (car names)))
+        (let* ((r (rank-of s i)) (fns (if (null (get r "fns")) (map) (get r "fns"))))
+          (rank-functions (rank-set s i "fns" (put fns (car names) fn)) i module (cdr names))))))
+  ;; Module, cuBLASLt and every BF16 descriptor. Nothing is left lazy, because graph capture cannot reconfigure any of it.
+  (def- (rank-kernels d !e :where (Drv d !e)) ((s (Sess d)) (i i64)) -> (pair any (Sess d)) !e
+    (getv m s (created s "cuModuleLoadDataEx" (list (recsys-ptx nil)))
+      (go s (rank-functions (rank-set s i "module" m) i m
+                            (map-l (lambda ((j any)) (nth j (kernel-names))) (range-l 0 10)))
+        (getv lt s (created s "cublasLtCreate" nil)
+          (getv pref s (created (rank-set s i "lt" lt) "cublasLtMatmulPreferenceCreate" nil)
+            (go s (must (rank-set s i "pref" pref) "cublasLtMatmulPreferenceSetAttribute"
+                        (list pref 1 (workspace-bytes)))
+              (rank-gemms s i 0)))))))
+  (def- (rank-gemms d !e :where (Drv d !e)) ((s (Sess d)) (i i64) (l i64)) -> (pair any (Sess d)) !e
+    (let ((c (sess-cfg s)) (p (sess-plan s)))
+      (if (fx>= l 3)
+        (cons nil s)
+        (let ((specs (append (list (list (fx+ 3 l) (ly p l "n") (cfg-batch c) (ly p l "k") nil nil))
+                             (if (cfg-train c)
+                               (list (list (fx+ 6 l) (ly p l "n") (ly p l "k") (cfg-batch c) nil t)
+                                     (list (fx+ 9 l) (ly p l "k") (cfg-batch c) (ly p l "n") t nil))
+                               nil))))
+          (go s (gemms-from s i specs 14
+                            (cat "no BF16 cuBLASLt algorithm for layer " (str l) " on device "
+                                 (str (nth i (cfg-gpus c)))))
+            (rank-gemms s i (fx+ l 1)))))))
+  (def- (gemms-from d !e :where (Drv d !e)) ((s (Sess d)) (i i64) (specs list) (dtype i64) (err str)) ->
+      (pair any (Sess d)) !e
+    (if (null specs)
+      (cons nil s)
+      (let ((x (car specs)))
+        (with-step ok s (gemm-prepare s i (nth 0 x) (nth 1 x) (nth 2 x) (nth 3 x) (nth 4 x) (nth 5 x) dtype)
+          (if ok (gemms-from s i (cdr specs) dtype err) (cons err s))))))
+  ;; The FP8 attempt. A native E4M3 plan has to exist on this device for every layer, and a refusal anywhere leaves the
+  ;; rank on BF16 with whatever partial descriptors cleanup will need to destroy. Poison is never a refusal.
+  (def- (rank-fp8 d !e :where (Drv d !e)) ((s (Sess d)) (i i64)) -> (pair any (Sess d)) !e
+    (let* ((c (sess-cfg s)) (p (sess-plan s)) (r (rank-of s i))
+           (eligible (and (cfg-fp8 c) (or (> (get r "major") 8) (>= (get r "minor") 9))
+                          (fx= (mod (cfg-batch c) 16) 0))))
+      (if (not eligible)
+        (cons nil (rank-set s i "fp8" nil))
+        (with-step m s (created s "cuModuleLoadDataEx" (list (recsys-ptx t)))
+          (cond ((sess-poison s) (cons m s))
+                ((stringp m) (cons nil (rank-set s i "fp8" nil)))
+                (t (let ((module (nth 1 m)))
+                     (with-step f s (rank-functions (rank-set s i "fp8_module" module) i module
+                                                    (list "rs_amax" "rs_quant" "rs_unscale"))
+                       (cond ((sess-poison s) (cons f s))
+                             ((stringp f) (cons nil (rank-set s i "fp8" nil)))
+                             (t (with-step g s (gemms-from s i (map-l (lambda ((l any))
+                                                                        (list l (ly p l "n") (cfg-batch c)
+                                                                              (ly p l "k") t nil))
+                                                                      (range-l 0 3))
+                                                           28 "no FP8 algorithm")
+                                  (if (sess-poison s)
+                                    (cons g s)
+                                    (cons nil (rank-set s i "fp8" (null g)))))))))))))))
+  (def- (rank-prepare d !e :where (Drv d !e)) ((s (Sess d)) (i i64)) -> (pair any (Sess d)) !e
+    (go s (rank-device s i)
+      (go s (rank-memory s i)
+        (go s (rank-kernels s i) (rank-fp8 s i)))))
+
+  ;; ------------------------------------------------------------------ state and opening
+
+  ;; A whole regular file whose size is exactly what the caller expects, or an error. The handle closes either way,
+  ;; unless the session has been poisoned in the meantime.
+  (def- (read-exact d !e :where (Drv d !e)) ((s (Sess d)) (path str) (n any) (err str)) -> (pair any (Sess d)) !e
+    (with-step o s (ask s 'fs-open (list path))
+      (if (or (not (fx= (ret-rc o) 0)) (= (ret-val o) 0))
+        (cons err s)
+        (let ((size (ret-aux o)))
+          (with-step r s (if (or (null n) (= size n)) (ask s 'fs-read (list (ret-val o) 0 size)) (cons (make-ret 1 0 nil "") s))
+            (with-step z s (ask s 'fs-close (list (ret-val o)))
+              (cons (if (and (fx= (ret-rc r) 0) (fx= (ret-rc z) 0) (= (len (ret-bytes r)) size))
+                      (okv (ret-bytes r))
+                      err)
+                    s)))))))
+  ;; Tensor copies between the host buffer and one rank.
+  (def- (state-copies d !e :where (Drv d !e)) ((s (Sess d)) (i i64) (buf int) (ts list) (at int) (save bool)) ->
+      (pair any (Sess d)) !e
+    (if (null ts)
+      (cons nil s)
+      (let* ((t (car ts)) (arena (get (rank-of s i) "arena")) (dev (+ arena (tensor-at t))))
+        (if (or (not (span-ok? dev (tensor-bytes t))) (not (span-ok? (+ buf at) (tensor-bytes t))))
+          (cons "checkpoint tensor leaves its buffer" (sess-with-failed s t))
+          (go s (must s (if save "cuMemcpyDtoH_v2" "cuMemcpyHtoD_v2")
+                      (if save (list (+ buf at) dev (tensor-bytes t)) (list dev (+ buf at) (tensor-bytes t))))
+            (state-copies s i buf (cdr ts) (+ at (tensor-bytes t)) save))))))
+  ;; One rank's transfer. Pageable uploads use the default stream, so a load drains the context even after a failed
+  ;; copy, before nonblocking compute or the host buffer's release can race it.
+  (def- (state-rank d !e :where (Drv d !e)) ((s (Sess d)) (i i64) (buf int) (ts list) (save bool)) -> (pair any (Sess d)) !e
+    (go s (current s i)
+      (with-step r s (state-copies s i buf ts 0 save)
+        (if save
+          (cons r s)
+          (with-step z s (sync-ctx s) (cons (if (stringp r) r z) s))))))
+  ;; Loads the checkpoint or the seeded state onto every rank, and saves rank zero's state when save holds. A file is
+  ;; judged whole before HBM sees it, and a state the device produced is judged again before it becomes a checkpoint.
+  (def (recsys-state d !e :where (Drv d !e)) ((s (Sess d)) (save bool)) -> (pair any (Sess d)) !e
+    (let* ((c (sess-cfg s)) (p (sess-plan s)) (ts (checkpoint-tensors c p)) (total (checkpoint-total ts))
+           (path (if save (cfg-ckpt-save c) (cfg-ckpt-load c)))
+           (err (cat "could not " (if save "save " "load ") (if (null path) "initial weights" path))))
+      (if (or (null total) (null (checkpoint-manifest ts)))
+        (cons err s)
+        (with-step d0 s (state-input s ts total path save err)
+          (if (stringp d0)
+            (cons d0 s)
+            (state-transfer s ts total (nth 1 d0) path save err))))))
+  (def- (state-input d !e :where (Drv d !e)) ((s (Sess d)) (ts list) (total int) (path any) (save bool) (err str)) ->
+      (pair any (Sess d)) !e
+    (cond (save (cons (okv nil) s))
+          ((null path) (cons (okv (initial-state (sess-cfg s) (sess-plan s))) s))
+          (t (getv data s (read-exact s path (+ (+ 8 (len (checkpoint-manifest ts))) (+ total 32)) err)
+               (let ((body (checkpoint-decode ts data)))
+                 (cons (if (and (not (null body)) (state-valid? ts body)) (okv body) err) s))))))
+  (def- (state-transfer d !e :where (Drv d !e)) ((s (Sess d)) (ts list) (total int) (data any) (path any) (save bool)
+                                                   (err str)) -> (pair any (Sess d)) !e
+    (getv buf s (host-buffer s total err)
+      (with-step r s (state-body s ts total data buf path save err)
+        (if (sess-poison s)
+          (cons r (sess-with-leaked s (cons buf (sess-leaked s))))
+          (with-step z s (ask s 'host-free (list buf))
+            (cons (if (and (null r) (not (fx= (ret-rc z) 0))) err r) s))))))
+  (def- (host-buffer d !e :where (Drv d !e)) ((s (Sess d)) (n int) (err str)) -> (pair any (Sess d)) !e
+    (with-step r s (ask s 'host-alloc (list n))
+      (cons (if (and (fx= (ret-rc r) 0) (span-ok? (ret-val r) n)) (okv (ret-val r)) err) s)))
+  (def- (state-body d !e :where (Drv d !e)) ((s (Sess d)) (ts list) (total int) (data any) (buf int) (path any)
+                                              (save bool) (err str)) -> (pair any (Sess d)) !e
+    (with-step put s (if save (cons (make-ret 0 0 nil "") s) (ask s 'host-put (list buf 0 data)))
+      (if (not (fx= (ret-rc put) 0))
+        (cons err s)
+        (with-step r s (each-rank s (range-l 0 (if save 1 (list-len (cfg-gpus (sess-cfg s)))))
+                                  (lambda ((q (Sess d)) (i any)) (state-rank q i buf ts save)))
+          (cond ((stringp r) (cons r s))
+                ((not save) (cons nil s))
+                (t (with-step g s (ask s 'host-get (list buf 0 total))
+                     (let ((body (ret-bytes g)))
+                       (if (or (not (fx= (ret-rc g) 0)) (not (= (len body) total)) (not (state-valid? ts body)))
+                         (cons err s)
+                         (with-step w s (ask s 'fs-write-atomic (list path (checkpoint-encode ts body)))
+                           (cons (if (fx= (ret-rc w) 0) nil err) s)))))))))))
+
+  ;; Graph capture of one rank. Capture ends even after a failed launch, since resources cannot be released from inside
+  ;; one, but poison still wins over that cleanup.
+  (def- (capture-rank d !e :where (Drv d !e)) ((s (Sess d)) (i i64)) -> (pair any (Sess d)) !e
+    (let ((r (rank-of s i)) (p (sess-plan s)) (ends (nth 1 (sess-queue s))))
+      (go s (current s i)
+        (go s (must s "cuMemsetD32Async"
+                    (list (+ (get r "arena") (+ (pl p "raw") (pl p "id_offset"))) 4294967295
+                          (* (pl p "ids") 2) (get r "compute")))
+          (with-step rc s (run-queue s i 0 (nth 1 ends))
+            (if (not (fx= rc 0))
+              (cons (status-err "graph priming" rc) s)
+              (go s (sync-stream s (get r "compute")) (capture-now s i))))))))
+  (def- (capture-now d !e :where (Drv d !e)) ((s (Sess d)) (i i64)) -> (pair any (Sess d)) !e
+    (let ((r (rank-of s i)) (ends (nth 1 (sess-queue s))))
+      (go s (must s "cuStreamBeginCapture_v2" (list (get r "compute") 1))
+        (with-step rc s (run-queue s i 0 (nth 2 ends))
+          (with-step e s (call-sym s "cuStreamEndCapture" (list (get r "compute")))
+            (let ((graph (ret-val e)))
+              (with-step inst s (if (and (fx= rc 0) (fx= (ret-rc e) 0) (not (= graph 0)))
+                                  (created s "cuGraphInstantiateWithFlags" (list graph 0))
+                                  (cons (cat "could not capture the step graph (status " (str (if (fx= rc 0) (ret-rc e) rc)) ")") s))
+                (if (stringp inst)
+                  (if (or (sess-poison s) (= graph 0))
+                    (cons inst s)
+                    (with-step z s (call-sym s "cuGraphDestroy" (list graph)) (cons inst s)))
+                  (with-step z s (if (not (= graph 0))
+                                   (call-sym s "cuGraphDestroy" (list graph))
+                                   (cons (make-ret 0 0 nil "") s))
+                    (if (not (fx= (ret-rc z) 0))
+                      (cons (status-err "cuGraphDestroy" (ret-rc z)) (rank-set s i "graph" (nth 1 inst)))
+                      (let ((s (tear-call s "cuGraphDestroy" (ret-rc z))))
+                        (cons nil (rank-set s i "graph" (nth 1 inst)))))))))))) ))
+  ;; NCCL communicators, when this run needs them. Every communicator has to be a real handle.
+  (def- (open-comms d !e :where (Drv d !e)) ((s (Sess d))) -> (pair any (Sess d)) !e
+    (if (null (get (sess-syms s) "ncclCommInitAll"))
+      (cons nil s)
+      (with-step r s (call-sym s "ncclCommInitAll" (list (cfg-gpus (sess-cfg s))))
+        (let ((comms (ret-aux r)))
+          (if (or (not (fx= (ret-rc r) 0)) (null comms)
+                  (not (fx= (list-len comms) (list-len (cfg-gpus (sess-cfg s)))))
+                  (not (fold-l (lambda ((a any) (x any)) (and a (integerp x) (> (u64-of x) 0))) t comms)))
+            (cons (status-err "ncclCommInitAll" (ret-rc r)) s)
+            (cons nil (sess-with-comms s comms)))))))
+  ;; Opens libraries, ranks, the shared queue, communicators, state and graphs, in that order. FP8 is active only when
+  ;; every rank got a native plan, because the queue is one queue.
+  (def (recsys-open d !e :where (Drv d !e)) ((s (Sess d))) -> (pair any (Sess d)) !e
+    (let ((c (sess-cfg s)))
+      (go s (api-open s c)
+        (let ((s (sess-with-ranks s (map-l (lambda ((i any)) (map)) (cfg-gpus c)))))
+          (go s (each-rank s (range-l 0 (list-len (cfg-gpus c)))
+                           (lambda ((q (Sess d)) (i any)) (rank-prepare q i)))
+            (let* ((fp8 (and (cfg-fp8 c)
+                             (fold-l (lambda ((a any) (r any)) (and a (get r "fp8"))) t (sess-ranks s))))
+                   (q (make-queue c (sess-plan s) fp8)))
+              (if (null q)
+                (cons "the step queue failed its own checks" (sess-with-failed s t))
+                (let ((s (sess-with-queue (sess-with-fp8 s fp8) q)))
+                  (go s (open-comms s)
+                    (go s (recsys-state s nil)
+                      (if (cfg-graph c)
+                        (each-rank s (range-l 0 (list-len (cfg-gpus c)))
+                                   (lambda ((x (Sess d)) (i any)) (capture-rank x i)))
+                        (cons nil s))))))))))))
+
+  ;; ------------------------------------------------------------------ one step
+
+  ;; The averaged all-reduce. Each rank joins its compute stream first, the group ends whether or not a rank failed, and
+  ;; compute waits for the reduced bucket before the optimizer may read it.
+  (def- (reduce-grads d !e :where (Drv d !e)) ((s (Sess d))) -> (pair any (Sess d)) !e
+    (let ((n (list-len (cfg-gpus (sess-cfg s)))))
+      (go s (each-rank s (range-l 0 n)
+                       (lambda ((q (Sess d)) (i any))
+                         (let ((r (rank-of q i)))
+                           (must-all q (list (list "cuCtxSetCurrent" (list (get r "ctx")))
+                                             (list "cuEventRecord" (list (get r "grad_ready") (get r "compute")))
+                                             (list "cuStreamWaitEvent"
+                                                   (list (get r "comm_stream") (get r "grad_ready") 0)))))))
+        (go s (must s "ncclGroupStart" nil)
+          (with-step bad s (reduce-ranks s 0 n nil)
+            (with-step e s (call-sym s "ncclGroupEnd" nil)
+              (if (or bad (not (fx= (ret-rc e) 0)))
+                (cons (if (stringp bad) bad (status-err "ncclGroupEnd" (ret-rc e))) (sess-with-failed s t))
+                (each-rank s (range-l 0 n)
+                           (lambda ((q (Sess d)) (i any))
+                             (let ((r (rank-of q i)))
+                               (must-all q (list (list "cuCtxSetCurrent" (list (get r "ctx")))
+                                                 (list "cuEventRecord" (list (get r "reduced") (get r "comm_stream")))
+                                                 (list "cuStreamWaitEvent"
+                                                       (list (get r "compute") (get r "reduced") 0))))))))))))))
+  (def- (reduce-ranks d !e :where (Drv d !e)) ((s (Sess d)) (i i64) (n i64) (bad any)) -> (pair any (Sess d)) !e
+    ;; bad is nil or the first rank error string, which already carries its driver status code.
+    (if (fx>= i n)
+      (cons bad s)
+      (let* ((r (rank-of s i)) (p (sess-plan s)) (g (+ (get r "arena") (pl p "grads"))))
+        (with-step a s (current s i)
+          (with-step b s (if (stringp a)
+                           (cons a s)
+                           (must s "ncclAllReduce"
+                                 (list g g (pl p "grad_words") 7 4 (nth i (sess-comms s)) (get r "comm_stream"))))
+            (reduce-ranks s (fx+ i 1) n (or bad b)))))))
+  ;; Uploads a slot and runs what may run before the collective.
+  (def- (step-rank d !e :where (Drv d !e)) ((s (Sess d)) (i i64) (slot i64) (ddp bool)) -> (pair any (Sess d)) !e
+    (let* ((c (sess-cfg s)) (p (sess-plan s)) (r (rank-of s i)) (ends (nth 1 (sess-queue s))))
+      (go s (current s i)
+        (go s (must s "cuMemcpyHtoDAsync_v2"
+                    (list (+ (get r "arena") (pl p "raw")) (nth slot (get r "ring"))
+                          (pl p "batch_bytes") (get r "compute")))
+          (if (cfg-graph c)
+            (must s "cuGraphLaunch" (list (get r "graph") (get r "compute")))
+            (with-step rc s (run-queue s i 0 (nth (if ddp 1 2) ends))
+              (cons (if (fx= rc 0) nil (status-err "step" rc)) s)))))))
+  ;; The update a collective held back, then the logits and the training error word.
+  (def- (finish-rank d !e :where (Drv d !e)) ((s (Sess d)) (i i64) (ddp bool)) -> (pair any (Sess d)) !e
+    (let* ((c (sess-cfg s)) (p (sess-plan s)) (r (rank-of s i)) (ends (nth 1 (sess-queue s)))
+           (n (* (ly p 2 "ny") 4)))
+      (go s (current s i)
+        (with-step rc s (if ddp (run-queue s i (nth 1 ends) (nth 2 ends)) (cons 0 s))
+          (if (not (fx= rc 0))
+            (cons (status-err "update" rc) s)
+            (go s (must s "cuMemcpyDtoHAsync_v2"
+                        (list (get r "output") (+ (get r "arena") (ly p 2 "pre")) n (get r "compute")))
+              (if (cfg-train c)
+                (must s "cuMemcpyDtoHAsync_v2"
+                      (list (+ (get r "output") n) (+ (get r "arena") (pl p "update_error")) 4 (get r "compute")))
+                (cons nil s))))))))
+  ;; Drains every rank and collects its output. A non-finite update on one device still lets the others drain, because
+  ;; cleanup is only simple once nothing is running. The first error wins: a later sync or read never hides it.
+  (def- (collect-ranks d !e :where (Drv d !e)) ((s (Sess d)) (i i64) (outs list) (bad any)) -> (pair any (Sess d)) !e
+    (let ((c (sess-cfg s)) (p (sess-plan s)))
+      (if (fx>= i (list-len (cfg-gpus c)))
+        (cons (if (stringp bad) bad (okv (reverse outs))) s)
+        (with-step a s (current s i)
+          (if (stringp a)
+            (cons (if (stringp bad) bad a) s)
+            (with-step b s (sync-stream s (get (rank-of s i) "compute"))
+              (if (stringp b)
+                (cons (if (stringp bad) bad b) s)
+                (let ((n (fx+ (* (ly p 2 "ny") 4) 4)))
+                  (with-step g s (ask s 'host-get (list (get (rank-of s i) "output") 0 n))
+                    (if (or (not (fx= (ret-rc g) 0)) (not (= (len (ret-bytes g)) n)))
+                      (cons (if (stringp bad) bad
+                                  (cat "could not read the logits (status " (str (ret-rc g)) ")"))
+                            (sess-with-failed s t))
+                      (collect-ranks s (fx+ i 1) (cons (ret-bytes g) outs)
+                                     (if (and (cfg-train c) (null bad)
+                                              (not (fx= (u32-at (ret-bytes g) (* (ly p 2 "ny") 4)) 0)))
+                                       (cat "nonfinite training update on device "
+                                            (str (nth i (cfg-gpus c))))
+                                       bad))))))))))))
+  ;; Enqueues one step of every rank from a ring slot, without waiting for it.
+  (def (recsys-launch d !e :where (Drv d !e)) ((s (Sess d)) (slot i64)) -> (pair any (Sess d)) !e
+    (let* ((c (sess-cfg s)) (n (list-len (cfg-gpus c))) (ddp (and (cfg-train c) (fx> n 1))))
+      (go s (each-rank s (range-l 0 n) (lambda ((q (Sess d)) (i any)) (step-rank q i slot ddp)))
+        (go s (if ddp (reduce-grads s) (cons nil s))
+          (each-rank s (range-l 0 n) (lambda ((q (Sess d)) (i any)) (finish-rank q i ddp)))))))
+  ;; Waits for everything the launch queued and collects its outputs, giving (val outputs) or an error.
+  (def (recsys-collect d !e :where (Drv d !e)) ((s (Sess d))) -> (pair any (Sess d)) !e
+    (collect-ranks s 0 nil nil))
+  ;; One step of every rank from a ring slot, giving (val outputs) or an error.
+  (def (recsys-step d !e :where (Drv d !e)) ((s (Sess d)) (slot i64)) -> (pair any (Sess d)) !e
+    (go s (recsys-launch s slot) (recsys-collect s)))
+
+  ;; ------------------------------------------------------------------ closing
+
+  ;; One release call, recording its failure as the first teardown error while later safe cleanup still runs.
+  ;; Poison still stops everything after it, so a buffer the device may still write is quarantined, never freed.
+  (def- (release-call d !e :where (Drv d !e)) ((s (Sess d)) (name str) (args list)) -> (Sess d) !e
+    (if (or (sess-poison s) (null (get (sess-syms s) name)))
+      s
+      (with-step r s (call-sym s name args) (tear-call s name (ret-rc r)))))
+  (def- (release-calls d !e :where (Drv d !e)) ((s (Sess d)) (xs list)) -> (Sess d) !e
+    (if (null xs) s (release-calls (release-call s (nth 0 (car xs)) (nth 1 (car xs))) (cdr xs))))
+  ;; A release call for a handle that exists.
+  (def- maybe ((name str) (h any)) -> list (if (or (null h) (= (u64-of h) 0)) nil (list (list name (list (u64-of h))))))
+  ;; Drains one rank. A context that cannot be made current is as undrainable as a stream that will not sync. The
+  ;; first drain error is kept as the teardown error, so a drain 719 reports its status and not only the generic line.
+  (def- (drain-rank d !e :where (Drv d !e)) ((s (Sess d)) (i i64)) -> (Sess d) !e
+    (let ((r (rank-of s i)))
+      (if (or (null (get r "ctx")) (sess-poison s))
+        s
+        (with-step a s (current s i)
+          (if (stringp a)
+            (if (null (sess-tear s)) (sess-with-tear (poison s) a) (poison s))
+            (with-step b s (if (null (get r "compute")) (cons nil s) (sync-stream s (get r "compute")))
+              (if (stringp b)
+                (if (null (sess-tear s)) (sess-with-tear (poison s) b) (poison s))
+                (if (null (get r "comm_stream"))
+                  s
+                  (with-step c s (sync-stream s (get r "comm_stream"))
+                    (if (stringp c)
+                      (if (null (sess-tear s)) (sess-with-tear (poison s) c) (poison s))
+                      s))))))))))
+  ;; Releases one rank, which the caller has already drained. Communicator, graph, descriptors, modules, events, memory
+  ;; and streams go in the C order, and the primary context goes back last.
+  (def- (release-rank d !e :where (Drv d !e)) ((s (Sess d)) (i i64)) -> (Sess d) !e
+    (let ((r (rank-of s i)))
+      (if (or (null (get r "ctx")) (sess-poison s))
+        s
+        ;; A context that cannot be made current is skipped whole, matching C continue: nothing of that rank is freed,
+        ;; and that skip is recorded as the first teardown error rather than dropped.
+        (with-step a s (call-sym s "cuCtxSetCurrent" (list (get r "ctx")))
+          (if (not (fx= (ret-rc a) 0))
+            (tear-call s "cuCtxSetCurrent" (ret-rc a))
+            (let* ((s s) (comm (at-or (sess-comms s) i nil))
+               (s (release-calls s (append (maybe "ncclCommDestroy" comm)
+                                           (maybe "cuGraphExecDestroy" (get r "graph")))))
+               (s (release-gemms s r 0))
+               (s (release-calls s (append (maybe "cublasLtMatmulPreferenceDestroy" (get r "pref"))
+                                           (append (maybe "cublasLtDestroy" (get r "lt"))
+                                                   (append (maybe "cuModuleUnload" (get r "fp8_module"))
+                                                           (maybe "cuModuleUnload" (get r "module")))))))
+               (s (release-calls s (append (maybe "cuEventDestroy_v2" (get r "grad_ready"))
+                                           (append (maybe "cuEventDestroy_v2" (get r "reduced"))
+                                                   (append (maybe "cuMemFree_v2" (get r "arena"))
+                                                           (maybe "cuMemFreeHost" (get r "output")))))))
+               ((s (Sess d)) (fold-l (lambda ((q (Sess d)) (p any)) (release-calls q (maybe "cuMemFreeHost" p)))
+                          s (if (null (get r "ring")) nil (get r "ring"))))
+               (s (release-calls s (append (maybe "cuStreamDestroy_v2" (get r "comm_stream"))
+                                           (maybe "cuStreamDestroy_v2" (get r "compute"))))))
+            (release-calls s (list (list "cuCtxSetCurrent" (list 0))
+                                   (list "cuDevicePrimaryCtxRelease_v2" (list (get r "device")))))))))))
+  ;; Descriptors layer by layer, each layout before its operation.
+  (def- (release-gemms d !e :where (Drv d !e)) ((s (Sess d)) (r map) (l i64)) -> (Sess d) !e
+    (if (or (fx>= l 3) (null (get r "gemms")))
+      s
+      (let (((s (Sess d)) (fold-l (lambda ((q (Sess d)) (k any))
+                               (let ((g (nth (fx+ (fx* k 3) l) (get r "gemms"))))
+                                 (release-calls q (append (maybe "cublasLtMatrixLayoutDestroy" (get g "c"))
+                                                          (append (maybe "cublasLtMatrixLayoutDestroy" (get g "b"))
+                                                                  (append (maybe "cublasLtMatrixLayoutDestroy" (get g "a"))
+                                                                          (maybe "cublasLtMatmulDescDestroy"
+                                                                                 (get g "op"))))))))
+                             s (range-l 0 4))))
+        (release-gemms s r (fx+ l 1)))))
+  ;; Closes an engine. A failed collective aborts every communicator before any stream sync, so waiting peer ranks
+  ;; unblock instead of deadlocking; then every rank drains before anything is released, a failed drain poisons the
+  ;; session with everything still owned, and libraries close in the reverse of the order they opened.
+  ;; Every communicator aborted before any drain, matching C rs_engine_close. A failed abort poisons the session at
+  ;; once the abort phase ends, so no stream is drained and no communicator is destroyed underneath a live peer.
+  ;; The slots clear so release skips them, and a failed abort leaves its handle unlisted.
+  (def- (abort-from d !e :where (Drv d !e)) ((s (Sess d)) (i i64) (n i64) (bad any)) -> (pair any (Sess d)) !e
+    (if (fx>= i n)
+      (cons bad s)
+      (let ((comm (at-or (sess-comms s) i nil)))
+        (if (or (null comm) (= comm 0))
+          (abort-from s (fx+ i 1) n bad)
+          (with-step r s (call-sym s "ncclCommAbort" (list comm))
+            (abort-from s (fx+ i 1) n (or bad (not (fx= (ret-rc r) 0)))))))))
+  (def- (abort-comms d !e :where (Drv d !e)) ((s (Sess d))) -> (Sess d) !e
+    (let* ((n (list-len (sess-ranks s)))
+           (p (abort-from s 0 n nil))
+           (s (sess-with-comms (cdr p) (map-l (lambda ((i any)) nil) (range-l 0 n)))))
+      (if (car p) (poison s) s)))
+  (def (recsys-close d !e :where (Drv d !e)) ((s (Sess d))) -> (Sess d) !e
+    (if (sess-poison s)
+      s
+      (let* ((s (if (and (sess-failed s) (not (null (sess-comms s))))
+                    (abort-comms s)
+                    s))
+             (n (list-len (sess-ranks s)))
+             ((s (Sess d)) (fold-l (lambda ((q (Sess d)) (i any)) (drain-rank q i)) s (range-l 0 n))))
+        (if (sess-poison s)
+          s
+          (let (((s (Sess d)) (fold-l (lambda ((q (Sess d)) (i any)) (release-rank q i)) s (range-l 0 n))))
+            (fold-l (lambda ((q (Sess d)) (lib any))
+                      (if (sess-poison q)
+                        q
+                        (with-step r q (ask q 'lib-close (list lib)) (tear-call q "lib-close" (ret-rc r)))))
+                    s (reverse (sess-libs s))))))))
+
+  ;; ------------------------------------------------------------------ input ring and run
+
+  ;; A clock reading in milliseconds, or NaN when the clock itself failed, as the C helper answered.
+  (def- (clock-ms d !e :where (Drv d !e)) ((s (Sess d)) (kind sym)) -> (pair f64 (Sess d)) !e
+    (with-step r s (ask s 'clock (list kind))
+      (cons (if (and (fx= (ret-rc r) 0) (f64p (ret-aux r))) (ret-aux r) (f64/ 0.0 0.0)) s)))
+  ;; One ALDW frame from the open shard, as (val batch), eof, bad, or a driver error string.
+  (def- (shard-next d !e :where (Drv d !e)) ((s (Sess d))) -> (pair any (Sess d)) !e
+    (let* ((c (sess-cfg s)) (p (sess-plan s)) (sh (sess-shard s)) (h (nth 0 sh)) (size (nth 1 sh)) (at (nth 2 sh)))
+      (cond ((= at size) (cons 'eof s))
+            ((or (< at 0) (> at size) (< (- size at) 120)) (cons 'bad s))
+            (t (with-step head s (ask s 'fs-read (list h at 120))
+                 (let ((meta (if (fx= (ret-rc head) 0) (shard-header c (- size at) (ret-bytes head)) nil)))
+                   (if (null meta)
+                     (cons 'bad s)
+                     (with-step body s (ask s 'fs-read (list h (+ at 120) (- (pl meta "frame") 120)))
+                       (let ((b (if (fx= (ret-rc body) 0) (shard-body c p meta (ret-bytes body)) nil)))
+                         (if (null b)
+                           (cons 'bad s)
+                           (cons (okv b) (sess-with-shard s (list h size (+ at (pl meta "frame")))))))))))))))
+  ;; Fills one slot for one step, a frame per rank in device-list order or a synthetic batch for each. A shard failure
+  ;; becomes the slot itself, so earlier steps still run and the error names the step that needed the frame.
+  (def- (produce d !e :where (Drv d !e)) ((s (Sess d)) (step int) (slot i64)) -> (pair any (Sess d)) !e
+    (produce-ranks s step slot 0 nil))
+  (def- (produce-ranks d !e :where (Drv d !e)) ((s (Sess d)) (step int) (slot i64) (i i64) (acc list)) ->
+      (pair any (Sess d)) !e
+    (let ((c (sess-cfg s)))
+      (if (fx>= i (list-len (cfg-gpus c)))
+        (cons (list step nil (reverse acc)) s)
+        (with-step r s (if (null (sess-shard s))
+                         (cons (okv (synthetic-batch c (sess-plan s) step i)) s)
+                         (shard-next s))
+          (if (not (and (pairp r) (eq (nth 0 r) 'val)))
+            (cons (list step r nil) s)
+            (with-step w s (ask s 'host-put (list (nth slot (get (rank-of s i) "ring")) 0 (nth 1 r)))
+              (if (fx= (ret-rc w) 0)
+                (produce-ranks s step slot (fx+ i 1) (cons (nth 1 r) acc))
+                (cons (list step 'bad nil) (sess-with-failed s t)))))))))
+  ;; Metrics of one step's outputs, or the error the C loop printed.
+  (def- step-metrics ((s any) (m list) (outs list) (inputs list) (measured bool) (i int)) -> any
+    (let ((c (sess-cfg s)))
+      (fold-l (lambda ((a any) (j any))
+                (if (stringp a)
+                  a
+                  (let ((next (metrics-batch a c (sess-plan s) (nth j outs) (nth j inputs) measured)))
+                    (if (null next)
+                      (cat "nonfinite logits at step " (str i) " device " (str (nth j (cfg-gpus c))))
+                      next))))
+              m (range-l 0 (list-len (cfg-gpus c))))))
+  ;; The pipelined step loop, with state (ring metrics stamps wall cpu). An already-produced entry rides with its step:
+  ;; step t is launched, input for step t+1 fills its ring slot while step t waits in the stream, and only then does
+  ;; step t wait and report. Step 0 starts before its fill, since no prior wait overlaps it. Later starts are read after
+  ;; the prior wait and the fill already done, as C did. The report folds start and end into one sample per step. C uses
+  ;; a background loader thread and counts only what remains after warmup, so the synchronous Alien port may report
+  ;; slightly more, never less.
+  (def- (run-loop d !e :where (Drv d !e)) ((s (Sess d)) (i int) (total int) (st list)) -> (pair any (Sess d)) !e
+    (if (>= i total)
+      (cons st s)
+      (let ((c (sess-cfg s)))
+        (if (= i (cfg-warmup c))
+          (with-step clocks s (both-clocks s)
+            (with-step entry s (produce s i (mod i 3))
+              (run-pipe s i total (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 0 clocks) (nth 1 clocks))
+                        (mod i 3) entry (nth 0 clocks))))
+          (with-step start s (clock-ms s 'mono)
+            (with-step entry s (produce s i (mod i 3))
+              (run-pipe s i total st (mod i 3) entry start)))))))
+  (def- (both-clocks d !e :where (Drv d !e)) ((s (Sess d))) -> (pair list (Sess d)) !e
+    (with-step a s (clock-ms s 'mono) (with-step b s (clock-ms s 'cpu) (cons (list a b) s))))
+  ;; Fails a queued input at the step that needed it, otherwise launches it and overlaps the next fill.
+  (def- (run-pipe d !e :where (Drv d !e)) ((s (Sess d)) (i int) (total int) (st list) (slot i64) (entry list)
+                                          (start f64)) -> (pair any (Sess d)) !e
+    (let ((c (sess-cfg s)))
+      (if (not (null (nth 1 entry)))
+        (cons (cat "ALDW " (if (eq (nth 1 entry) 'eof) "shard exhausted" "frame rejected")
+                   " at step " (str i))
+              (sess-with-failed s t))
+        (with-step l s (recsys-launch s slot)
+          (if (stringp l)
+            (cons l (sess-with-failed s t))
+            (with-step tlaunch s (clock-ms s 'mono)
+              (run-pipe-next s i total st slot entry start tlaunch)))))))
+  ;; Fills the next slot, if one remains, before waiting for the launched step. The fill stays here so the next input
+  ;; overlaps the wait, and no stamp is read here: the start of the next step is read after this wait, as C did. The
+  ;; first measured step is never pre-filled here: when the next step opens the timing window, its fill is deferred
+  ;; until after that window opens, so the first measured step counts its full input time.
+  (def- (run-pipe-next d !e :where (Drv d !e)) ((s (Sess d)) (i int) (total int) (st list) (slot i64) (entry list)
+                                               (start f64) (tlaunch f64)) -> (pair any (Sess d)) !e
+    (cond ((>= (+ i 1) total)
+           (run-pipe-collect s i total st slot entry start tlaunch nil))
+          ((= (+ i 1) (cfg-warmup (sess-cfg s)))
+           (run-pipe-collect s i total st slot entry start tlaunch (list (quote deferred) nil nil)))
+          (t (with-step nentry s (produce s (+ i 1) (mod (+ i 1) 3))
+               (run-pipe-collect s i total st slot entry start tlaunch nentry)))))
+  ;; One measured sample and its metrics, with the end timestamp injected by the caller. The end is read before
+  ;; metrics, as C did, so metrics never enter the sample. The test calls this with its own clock; the production
+  ;; caller reads the end right after the wait and then enters here. Contract drivers only see the listed operations.
+  (def collect-sample ((s any) (st list) (r list) (entry list) (start f64) (tlaunch f64) (end f64) (measured bool)
+                    (i int)) -> any
+    (let ((m (step-metrics s (nth 1 st) (nth 1 r) (nth 2 entry) measured i)))
+      (if (stringp m)
+        m
+        (list m (if measured (cons (list start tlaunch end) (nth 2 st)) (nth 2 st))))))
+  ;; Reads the end timestamp first, then invokes the metrics thunk with it, so metrics never enter the sample.
+  ;; Production passes the real clock and the step metrics; the test passes a thunk that advances the clock, and a
+  ;; swapped order returns the post-metrics stamp and fails. The caller stamps exactly once here, with no extra read.
+  (def (finish-timed-step d !e :where (Drv d !e)) ((s (Sess d)) (read-end-fn (fn ((Sess d)) (pair f64 (Sess d)) !e))
+                                                   (metrics-fn (fn ((Sess d) f64) (pair any (Sess d)) !e))) -> (pair (pair f64 any) (Sess d)) !e
+    (let* ((end-r (funcall read-end-fn s))
+           (res (funcall metrics-fn (cdr end-r) (car end-r))))
+      (cons (cons (car end-r) (car res)) (cdr res))))
+  ;; Waits for the launched step, stamps the end, then checks outputs and continues. The end is read right after the
+  ;; wait before metrics, as C did, so metrics never enter the sample. Wall open follows below.
+  (def- (run-pipe-collect d !e :where (Drv d !e)) ((s (Sess d)) (i int) (total int) (st list) (slot i64) (entry list)
+                                                  (start f64) (tlaunch f64) (next any)) -> (pair any (Sess d)) !e
+    (let ((c (sess-cfg s)))
+      (with-step r s (recsys-collect s)
+        (if (stringp r)
+          (cons r (sess-with-failed s t))
+          (let ((measured (>= i (cfg-warmup c))))
+            (with-step timed s2 (finish-timed-step s
+                (lambda ((q (Sess d))) (clock-ms q 'mono))
+                (lambda ((q (Sess d)) (end f64))
+                  (cons (collect-sample q st r entry start tlaunch end measured i) q)))
+              (let* ((cs (cdr timed)) (s2 s2))
+                (if (stringp cs)
+                  (cons cs (sess-with-failed s2 t))
+                  (with-step ring s2 (cons (put-at (nth 0 st) slot entry) s2)
+                    (let ((m (nth 0 cs)) (stamps (nth 1 cs)))
+                      (if (null next)
+                        (cons (list ring m stamps (nth 3 st) (nth 4 st)) s2)
+                        (next-step s2 (+ i 1) total ring m stamps (nth 3 st) (nth 4 st) next))))))))))))
+  ;; Opens the wall and CPU window at warmup and reads the next start, both after the prior wait and metrics, as C did.
+  ;; At warmup the entry is not yet filled: the window opens first and the fill follows, so the first measured step
+  ;; counts its full input time exactly as run-loop already does when warmup is zero.
+  (def- (next-step d !e :where (Drv d !e)) ((s (Sess d)) (j int) (total int) (ring list) (m list) (stamps list)
+                                             (wall f64) (cpu f64) (nentry list)) -> (pair any (Sess d)) !e
+    (let ((c (sess-cfg s)))
+      (if (= j (cfg-warmup c))
+        (with-step clocks s (both-clocks s)
+          (with-step entry s (produce s j (mod j 3))
+            (run-pipe s j total (list ring m stamps (nth 0 clocks) (nth 1 clocks))
+                      (mod j 3) entry (nth 0 clocks))))
+        (with-step start s (clock-ms s 'mono)
+          (run-pipe s j total (list ring m stamps wall cpu)
+                    (mod j 3) nentry start)))))
+
+  ;; Path facts the run policy needs: (device inode) by path, and which output name lstat found or could not rule out.
+  (def- (path-facts d !e :where (Drv d !e)) ((s (Sess d)) (c Cfg)) -> (pair any (Sess d)) !e
+    (let ((paths (filter-l (lambda ((p any)) (not (null p)))
+                           (list (cfg-out-json c) (cfg-ckpt-save c) (cfg-shard c) (cfg-spec c)))))
+      (with-step stats s (stats-from s paths (map))
+        (if (null (cfg-out-json c))
+          (cons (list stats nil) s)
+          (with-step r s (ask s 'fs-stat (list (cfg-out-json c) nil))
+            (cons (list stats (if (fx= (ret-rc r) 1) nil (list (cfg-out-json c)))) s))))))
+  (def- (stats-from d !e :where (Drv d !e)) ((s (Sess d)) (paths list) (m map)) -> (pair map (Sess d)) !e
+    (if (null paths)
+      (cons m s)
+      (with-step r s (ask s 'fs-stat (list (car paths) t))
+        (stats-from s (cdr paths)
+                    (if (and (fx= (ret-rc r) 0) (ret-aux r))
+                      (put m (car paths) (list (nth 0 (ret-aux r)) (nth 1 (ret-aux r))))
+                      m)))))
+  ;; A whole run, as ((code stdout stderr) . session). Preflight keeps the C error order, the shard opens before the
+  ;; engine does, and cleanup runs whatever happened, short of poison.
+  (def (recsys-run d !e :where (Drv d !e)) ((s (Sess d)) (c Cfg)) -> (pair any (Sess d)) !e
+    (with-step start s (clock-ms s 'mono)
+      (with-step le s (ask s 'little-endian nil)
+        (let ((v (run-validation c (and (fx= (ret-rc le) 0) (= (ret-val le) 1)))))
+          (with-step facts s (if (fx= v 1) (cons (list (map) nil) s) (path-facts s c))
+            (let* ((paths (paths-safe? c (nth 0 facts) (nth 1 facts)))
+                   (p (if paths (make-plan c) nil)) (code (preflight v paths (not (null p)))))
+              (if (not (fx= code 0))
+                (cons (list 1 "" (cat (cond ((fx= code 1) "little-endian host required")
+                                            ((fx= code 2) "CUDA Graph mode requires one GPU")
+                                            ((fx= code 3) "invalid or oversized model/batch")
+                                            (t "output paths conflict or telemetry path already exists"))
+                                      "\n"))
+                      s)
+                (run-planned (sess-with-plan (sess-with-cfg s c) p) start))))))))
+  (def- (run-planned d !e :where (Drv d !e)) ((s (Sess d)) (start f64)) -> (pair any (Sess d)) !e
+    (let ((c (sess-cfg s)))
+      (with-step o s (if (null (cfg-shard c)) (cons nil s) (ask s 'fs-open (list (cfg-shard c))))
+        (if (and (not (null (cfg-shard c))) (or (not (fx= (ret-rc o) 0)) (= (ret-val o) 0)))
+          (cons (list 1 "" "cannot open ALDW shard\n") s)
+          (let ((s (if (null (cfg-shard c)) s (sess-with-shard s (list (ret-val o) (ret-aux o) 0)))))
+            (with-step r s (run-open s start)
+              (with-step ck s (if (stringp (nth 0 r)) (cons nil s) (run-ckpt s))
+                (let ((s (recsys-close (sess-with-failed s (or (sess-failed s) (stringp (nth 0 r)) (stringp ck))))))
+                  (with-step z s (if (or (null (sess-shard s)) (sess-poison s))
+                                   (cons (make-ret 0 0 nil "") s)
+                                   (ask s 'fs-close (list (nth 0 (sess-shard s)))))
+                    (run-finish (tear-call s "fs-close" (ret-rc z)) r ck))))))))))
+  ;; The two FP8 lines C prints to stderr: one per rank as its capability is probed, and one active or fallback
+  ;; after the queue is built. Empty unless FP8 was asked for, so the text without it is unchanged.
+  (def- fp8-lines ((s any)) -> str
+    (let* ((c (sess-cfg s))
+           (ranks (sess-ranks s)))
+      (if (or (null c) (not (cfg-fp8 c)) (null ranks))
+        ""
+        (cat
+          (fold-l (lambda ((a any) (kv any))
+                    (let* ((i (car kv)) (r (cdr kv))
+                           (gpu (nth i (cfg-gpus c))) (major (get r "major")) (minor (get r "minor")))
+                      (if (or (null major) (null minor))
+                        a
+                        (cat a "device " (str gpu) ": SM" (str major) (str minor) " FP8 requested\n"))))
+                  "" (map-l (lambda ((i any)) (cons i (rank-of s i))) (range-l 0 (list-len ranks))))
+          (cond
+            ((null (sess-queue s)) "")
+            ((sess-fp8 s) "FP8 forward GEMMs active\n")
+            (t "FP8 unavailable for these devices/shapes; using BF16\n"))))))
+  ;; A teardown or drain that failed during final cleanup fails the whole run, but the first error always wins: a
+  ;; failed open, step or checkpoint keeps its own message and code, and no success report is left behind after a
+  ;; failed cleanup. A teardown failure with no earlier error reports itself (cuGraphDestroy, cuMemFree,
+  ;; ncclCommDestroy, the final cuCtxSetCurrent or closing the shard) and still attempted safe cleanup.
+  ;; The run ends as (state startup wall-end cpu-end) with both ends read after the last step, before checkpoint and
+  ;; cleanup, so wall and CPU cover training steps only.
+  (def- (run-finish d !e :where (Drv d !e)) ((s (Sess d)) (r list) (ck any)) -> (pair any (Sess d)) !e
+    (cond ((stringp (nth 0 r)) (cons (list 1 "" (cat (fp8-lines s) (nth 0 r) "\n")) s))
+          ((stringp ck) (cons (list 1 "" (cat (fp8-lines s) ck "\n")) s))
+          ((not (null (sess-tear s))) (cons (list 1 "" (cat (fp8-lines s) (sess-tear s) "\n")) s))
+          ((sess-poison s) (cons (list 1 "" (cat (fp8-lines s) "cleanup drain failed\n")) s))
+          (t (run-json s (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)))))
+  (def- (run-open d !e :where (Drv d !e)) ((s (Sess d)) (start f64)) -> (pair any (Sess d)) !e
+    (with-step r s (recsys-open s)
+      (if (stringp r)
+        (cons (list r nil nil nil) (sess-with-failed s t))
+        (with-step now s (clock-ms s 'mono)
+          (let* ((c (sess-cfg s)) (total (+ (cfg-warmup c) (cfg-steps c))))
+            (with-step st s (run-loop s 0 total (list (list nil nil nil) (metrics-new) nil 0.0 0.0))
+              (if (stringp st)
+                (cons (list st nil nil nil) s)
+                (with-step ends s (both-clocks s)
+                  (cons (list st (f64- now start) (nth 0 ends) (nth 1 ends)) s)))))))))
+  ;; Checkpoint before cleanup, because the device must still own the state. Telemetry comes after cleanup, so a failed
+  ;; final sync leaves no success report on disk.
+  (def- (run-ckpt d !e :where (Drv d !e)) ((s (Sess d))) -> (pair any (Sess d)) !e
+    (if (null (cfg-ckpt-save (sess-cfg s)))
+      (cons nil s)
+      (with-step r s (recsys-state s t)
+        (if (stringp r) (cons r (sess-with-failed s t)) (cons nil s)))))
+  (def- (run-json d !e :where (Drv d !e)) ((s (Sess d)) (st list) (startup f64) (wallend f64) (cpuend f64)) -> (pair any (Sess d)) !e
+    (let* ((c (sess-cfg s))
+           (text (report-json c (sess-plan s) (sess-fp8 s) startup
+                              (f64- wallend (nth 3 st)) (f64- cpuend (nth 4 st))
+                              (map-l (lambda ((t any)) (f64- (nth 2 t) (nth 0 t))) (reverse (nth 2 st))) (nth 1 st))))
+      (if (null (cfg-out-json c))
+        (cons (list 0 text (fp8-lines s)) s)
+        (with-step w s (ask s 'fs-write-new (list (cfg-out-json c) text))
+          (cons (if (fx= (ret-rc w) 0) (list 0 "" (fp8-lines s)) (list 1 "" (cat (fp8-lines s) "telemetry output\n"))) s)))))
+
+  ;; ------------------------------------------------------------------ command line and self test
+
+  (def- put-words ((b !u8-vec) (at i64) (width i64) (xs list) (i i64)) -> !u8-vec
+    (if (null xs)
+      b
+      (put-words (if (fx= width 8) (buf-u64 b (fx+ at (fx* i 8)) (car xs)) (buf-u32 b (fx+ at (fx* i 4)) (car xs)))
+                 at width (cdr xs) (fx+ i 1))))
+  ;; The self-test ALDW frame: two rows, two dense columns, two tables, with a NaN feature and bags of two, none, one and
+  ;; one ids. Pool two therefore has to pad exactly half the slots.
+  (def- test-frame () -> str
+    (let* (((b !u8-vec) (buf-new 256))
+           ((b !u8-vec) (buf-u32 (buf-u32 (buf-u32 b 0 1464093761) 4 1) 8 120))
+           ((b !u8-vec) (buf-u32 (buf-u32 (buf-u32 (buf-u32 b 16 2) 20 2) 24 2) 36 3))
+           ((b !u8-vec) (buf-u64 (buf-u64 b 40 4) 56 256))
+           ((b !u8-vec) (put-words b 64 8 (list 120 136 176 208 208 208 232) 0))
+           ((b !u8-vec) (put-words b 120 4 (list 1065353216 1073741824 1077936128 2143289344) 0))
+           ((b !u8-vec) (put-words b 136 8 (list 0 2 2 3 4) 0))
+           ((b !u8-vec) (put-words b 176 8 (list 11 18446744073709551614 23 24) 0))
+           ((b !u8-vec) (put-words b 208 4 (list 0 1056964608 1086324736 0 0 0) 0))
+           ((b !u8-vec) (put-words b 232 4 (list 1065353216 1065353216 1065353216 1065353216 1065353216 1065353216) 0)))
+      (buf-done b 256)))
+  ;; A quick pass over the options, JSON, SHA-256, checkpoint and ALDW code, with its file in a fresh directory. Gives
+  ;; (ok . session), and the directory goes away whatever the checks said.
+  (def (recsys-self-test d !e :where (Drv d !e)) ((s (Sess d))) -> (pair bool (Sess d)) !e
+    (with-step r s (ask s 'fs-temp-dir nil)
+      (if (or (not (fx= (ret-rc r) 0)) (not (stringp (ret-aux r))))
+        (cons nil s)
+        (with-step ok s (self-test-in s (ret-aux r))
+          (with-step z s (ask s 'fs-rmdir (list (ret-aux r)))
+            (cons (and ok (fx= (ret-rc z) 0)) s))))))
+  (def- (self-test-in d !e :where (Drv d !e)) ((s (Sess d)) (dir str)) -> (pair bool (Sess d)) !e
+    (let* ((c (parse-args (list "recsys" "--mode=serve" "--gpus" "2,0" "--batch=16")))
+           (c2 (if (null c) nil (apply-spec c "{\"dense\":64,\"dense_mean\":-1.25e-1}")))
+           (ts (list (list "x" "u8" (list 256) 256 0))) (path (cat dir "/smoke"))
+           (pure (and (not (null c)) (not (cfg-train c)) (fx= (list-len (cfg-gpus c)) 2) (fx= (cfg-batch c) 16)
+                      (not (null c2)) (fx= (cfg-dense c2) 64) (f64= (f32-of (cfg-dense-mean c2)) -0.125)
+                      (fx= (len (sha256 "abc")) 32))))
+      (with-step w s (ask s 'fs-write-atomic (list path (checkpoint-encode ts (test-frame))))
+        (with-step back s (read-exact s path (len (checkpoint-encode ts (test-frame))) "smoke")
+          (let ((ok (and pure (fx= (ret-rc w) 0) (not (stringp back))
+                         (equal (checkpoint-decode ts (nth 1 back)) (test-frame)))))
+            (with-step w2 s (ask s 'fs-write-atomic (list path (test-frame)))
+              (with-step data s (read-exact s path 256 "smoke")
+                (let* ((cfg (cfg-with-pool (cfg-with-tables (cfg-with-dense (cfg-with-batch (default-cfg) 2) 2) 2) 2))
+                       (p (make-plan cfg))
+                       (f (if (stringp data) (list 'bad 0 nil) (shard-frame cfg p (nth 1 data) 0)))
+                       (e (if (eq (nth 0 f) 'ok) (shard-frame cfg p (nth 1 data) (nth 1 f)) (list 'bad 0 nil))))
+                  (with-step z s (ask s 'fs-remove (list path))
+                    (cons (and ok (fx= (ret-rc w2) 0) (eq (nth 0 f) 'ok) (eq (nth 0 e) 'eof)
+                               (fx= (ret-rc z) 0))
+                          s))))))))))
+  ;; The whole program, as ((code stdout stderr) . session). A PTX dump stands alone, a spec is read before help or the
+  ;; self test may run, and every refusal of the command line answers with the usage and code 2.
+  (def (recsys-main d !e :where (Drv d !e)) ((s (Sess d)) (argv list)) -> (pair any (Sess d)) !e
+    (cond ((and (fx= (list-len argv) 2) (equal (nth 1 argv) "--dump-ptx=bf16"))
+           (cons (list 0 (recsys-ptx nil) "") s))
+          ((and (fx= (list-len argv) 2) (equal (nth 1 argv) "--dump-ptx=fp8"))
+           (cons (list 0 (recsys-ptx t) "") s))
+          (t (let ((c (parse-args argv)))
+               (if (null c)
+                 (cons (list 2 "" (usage)) s)
+                 (with-step full s (with-spec s c)
+                   (cond ((null full) (cons (list 2 "" (usage)) s))
+                         ((cfg-help full) (cons (list 0 (usage) "") s))
+                         ((cfg-self-test full)
+                          (with-step ok s (recsys-self-test s)
+                            (cons (list (if ok 0 1)
+                                        (cat "[" (if ok "PASS" "FAIL")
+                                             "] CPU config/checkpoint/ALDW smoke (full suite: tests/ml/rt_aln/engines/engine_recsys_e2e_test.aln)\n")
+                                        "")
+                                  s)))
+                         (t (recsys-run s full)))))))))
+  ;; The configuration with its spec applied, or nil. A spec past 8192 bytes, one that is not a regular file, and one the
+  ;; parser refuses are all the same command line error.
+  (def- (with-spec d !e :where (Drv d !e)) ((s (Sess d)) (c Cfg)) -> (pair any (Sess d)) !e
+    (if (null (cfg-spec c))
+      (cons c s)
+      (with-step o s (ask s 'fs-open (list (cfg-spec c)))
+        (if (or (not (fx= (ret-rc o) 0)) (= (ret-val o) 0) (> (ret-aux o) 8192))
+          (with-step z s (if (not (= (ret-val o) 0)) (ask s 'fs-close (list (ret-val o))) (cons nil s)) (cons nil s))
+          (with-step r s (ask s 'fs-read (list (ret-val o) 0 (ret-aux o)))
+            (with-step z s (ask s 'fs-close (list (ret-val o)))
+              (cons (if (and (fx= (ret-rc r) 0) (fx= (ret-rc z) 0) (= (len (ret-bytes r)) (ret-aux o)))
+                      (apply-spec c (ret-bytes r))
+                      nil)
+                    s))))))))
