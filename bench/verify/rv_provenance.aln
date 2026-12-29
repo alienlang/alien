@@ -2578,8 +2578,8 @@
   ;; trusted job runs, so one extra step there could replace `build/alien-run`. Rotate like `ci-step-digests`. Remove
   ;; the first entry once the workflow carries the second one.
   (def- ci-bootstrap-digests () -> (list str)
-    (list "13e0823e9fb348dcc60f4b23d772703f76cfc381339ae30740c0f229201909ce"
-          "6e34c1c277e3407d52f11049feb59e100bdca8e281567dece0f9040c542fe8ce"))
+    (list "6e34c1c277e3407d52f11049feb59e100bdca8e281567dece0f9040c542fe8ce"
+          "a843046f5ce7ab86fa76563773f5c2d7a655f7af27c41f63c8e76b6b95c72280"))
 
   ;; Keys of the job that builds the tools the trusted job runs. When it is skipped, the trusted job is skipped with it.
   (def- ci-bootstrap-header () -> (list str)
