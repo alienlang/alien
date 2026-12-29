@@ -5,8 +5,10 @@
 ;;; --faults instead links the bridge against a model JVM, runtime and mutex (the jm_* exports below) and runs every entry
 ;;; point through each modelled success and failure. test_mobile.aln pins the resulting traces.
 ;;; --negative-rc covers signed runtime failures and success clearing outside that pinned path enumeration.
+;;; --corners pins exact JNI buffer boundaries; --adversarial <model.ampk> runs synchronized foreign pthreads.
 ;;; A model run also checks the leaf of examples/ml_mobile/ios/ampk_timing_host.aln, which has no other host test.
-;;; Usage: rt_jni_test --negative-rc | rt_jni_test --faults [--dump] | rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]
+;;; Usage: rt_jni_test --corners | --adversarial <model.ampk> | --negative-rc | --faults [--dump]
+;;;        rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]
 
 (import jni_paths)
 (import rt_ffi_common :as fc)
@@ -935,6 +937,12 @@
 (def- o-negative-cases () -> i64 176)
 (def- o-negative-bad () -> i64 184)
 (def- o-negative-failed () -> i64 192)
+;; Separate corner mode controls token backing bytes and observes the runtime's narrowed tokenize capacity.
+(def- o-corners () -> i64 200)
+(def- o-bytes-p () -> i64 208)
+(def- o-bytes-n () -> i64 216)
+(def- o-token-cap () -> i64 224)
+(def- o-copies () -> i64 232)
 (def- model-at ((k i64)) -> i64 (fx+ 10112 (fx* 16 k)))
 (def- handle-at ((k i64)) -> i64 (fx+ 15360 (fx* 8 k)))
 ;; Runtime results (64 bytes), its two messages, the output buffer, and the last diagnostic.
@@ -1049,6 +1057,7 @@
 (def jm-memcpy ((dst int) (src int) (n int)) -> int !ffi
   (let ((c (ctx-get)) (small (if (and (fixnump n) (fx<= n 64)) n -1)))
     (leaving c "memcpy")
+    (if (fx= (g c (o-corners)) 1) (add! c (o-copies) 1) nil)
     (need-busy c)
     (tr c (cat " copy " (where c src) " to " (where c dst) " n=" (str n)))
     (if (and (= dst (ffi-read-ptr c (o-buf 1))) (<= n (g c (fx+ (o-buf 1) 8)))) nil (bad c "copy outside the output buffer"))
@@ -1138,6 +1147,7 @@
 (def jm-tokenize ((m int) (p int) (n int) (flags int) (out int) (cap i64) (on int) (e int)) -> i64 !ffi
   (let ((c (ctx-get)))
     (enter c "tokenize" m e (cat "," (where c p) "," (str n) "," (str flags) "," (where c out) "," (str cap) ":" (str (ffi-read-i32 on 0))))
+    (if (fx= (g c (o-corners)) 1) (s! c (o-token-cap) cap) nil)
     (let ((r (outcome c e 3)))
       (ffi-write-i32 on 0 (cond ((fx= r 1) 0) ((fx= r 2) 2147483647) (t 3)))
       (code r))))
@@ -1172,8 +1182,8 @@
                ((fx< r 0) 0)
                ((fx= r 10) 11)
                (t r))))
-      (ffi-write-ptr bp 0 (result-ptr c k))
-      (ffi-write-ptr np 0 (if (fx= k 4) (result-size 10) (result-size k)))
+      (ffi-write-ptr bp 0 (if (fx= (g c (o-corners)) 1) (g c (o-bytes-p)) (result-ptr c k)))
+      (ffi-write-ptr np 0 (if (fx= (g c (o-corners)) 1) (g c (o-bytes-n)) (if (fx= k 4) (result-size 10) (result-size k))))
       (code r))))
 (def jm-image ((m int) (p int) (n int) (w i64) (h i64) (st i64) (ep int) (dp int) (e int)) -> i64 !ffi
   (let ((c (ctx-get)))
@@ -1465,6 +1475,84 @@
           (fc/xfree c)
           (if (fx= n 0) 0 1))))))
 
+;; Pin the JNI entry points, not only leaf return values. A huge advertised capacity uses tiny actual storage;
+;; tokenize writes only its count, and empty token bytes must not cause even a zero-byte memcpy of NULL.
+(def- corner-buffers ((c int) (env int) (h i64) (p int) (mb int) (in int)) -> bool !ffi
+  (s! c (o-corners) 1) (s! c (o-bytes-p) 0) (s! c (o-bytes-n) 0)
+  (write-mbuf mb p 0 1)
+  (let* ((empty (and (fx= (jni-token-bytes env 0 h 77 mb) 0) (equal (last-err-str env) "") (fx= (ffi-read-u8 p 0) 165) (fx= (g c (o-copies)) 0)))
+         (_ (s! c (o-bytes-n) 1)) (_ (write-mbuf mb p 1 1))
+         (missing (and (fx= (jni-token-bytes env 0 h 77 mb) -1) (equal (last-err-str env) "tokenBytes failed or dst too small")))
+         (_ (write-mbuf mb 0 1 1))
+         (null-dst (and (fx= (jni-token-bytes env 0 h 77 mb) -1) (equal (last-err-str env) "dst must be a direct ByteBuffer")))
+         (_ (ffi-write-ptr c (o-bytes-p) p)) (_ (s! c (o-bytes-n) 2147483648)) (_ (write-mbuf mb p 8589934592 1))
+         (wide (and (fx= (jni-token-bytes env 0 h 77 mb) -1) (equal (last-err-str env) "tokenBytes failed or dst too small")))
+         (_ (write-mbuf in 0 0 1))
+         (cap (and (fx= (jni-tokenize env 0 h in 0 0 mb) 3) (fx= (g c (o-token-cap)) 2147483647) (equal (last-err-str env) "")))
+         (_ (write-mbuf in 0 1 1))
+         (null-input (fx= (jni-tokenize env 0 h in 1 0 mb) -1))
+         (_ (write-mbuf mb (ffi-ptr-add p 1) 2048 1))
+         (align (and (fx= (jni-prefill env 0 h mb 1) 1)
+                     (equal (last-err-str env) "prefill requires 4-byte aligned direct ByteBuffer of >= 4*count bytes")
+                     (fx= (jni-audio-encode env 0 h mb 1) 1)
+                     (equal (last-err-str env) "audioEncode requires 4-byte aligned direct ByteBuffer of >= 4*n_samples bytes")
+                     (fx= (jni-copy-logits env 0 h mb) -1)
+                     (equal (last-err-str env) "copyLogits requires 4-byte aligned direct ByteBuffer")
+                     (fx= (jni-tokenize env 0 h in 0 0 mb) -1)
+                     (equal (last-err-str env) "tokenize requires aligned direct ByteBuffers with sufficient capacity"))))
+    (and empty missing null-dst wide cap null-input align (fx= (ffi-read-u8 p 0) 165))))
+
+;; 4095 bytes are a valid marshalled path even though a real filesystem cannot hold a single component that long.
+;; The model accepts it; 4096 and embedded NUL must fail before reaching the runtime.
+(def- corner-paths ((env int) (p int) (mb int)) -> bool !ffi
+  (ffi-memset p 97 4096) (write-mbuf mb p 4095 1)
+  (let* ((h (jni-open-path env 0 mb 4095 1 0 0 0 0))
+         (fit (and (fx> h 0) (equal (last-err-str env) "")))
+         (_ (if (fx> h 0) (jni-close env 0 h) 0))
+         (_ (write-mbuf mb p 4096 1))
+         (over (and (fx= (jni-open-path env 0 mb 4096 1 0 0 0 0) -1) (equal (last-err-str env) "invalid openPath arguments")))
+         (_ (ffi-write-u8 p 2047 0)) (_ (write-mbuf mb p 4095 1))
+         (nul (and (fx= (jni-open-path env 0 mb 4095 1 0 0 0 0) -1)
+                   (equal (last-err-str env) "openPath requires direct UTF-8 ByteBuffer without embedded NUL"))))
+    (and fit over nul)))
+
+;; Seed only private slot storage at the last generation. Retirement must keep the slot byte-identical and move
+;; the next install to another index; neither the oldest nor the retired handle may acquire, release or close it.
+(def- corner-retirement ((p int)) -> bool !ffi
+  (ffi-memset p 0 1024) (ffi-write-i32 p 8 16777214)
+  (and (fx= (slot p 1024 4096 0) 2147483521) (fx= (slot p 1024 2147483521 1) 4096)
+       (fx= (slot p 1024 129 3) 1) (fx= (slot p 1024 2147483521 2) 1)
+       (fx= (slot p 1024 2147483521 3) 4096) (fx= (slot p 1024 2147483521 2) 4096)
+       (fx= (slot p 1024 8192 0) 130) (fx= (ffi-read-u32 p 8) 16777215) (= (ffi-read-ptr p 0) 0)
+       (fx= (slot p 1024 129 1) 1) (fx= (slot p 1024 2147483521 2) 1)
+       (fx= (slot p 1024 130 1) 8192) (fx= (slot p 1024 2147483521 3) 1)
+       (fx= (slot p 1024 130 3) 8192) (fx= (slot p 1024 130 2) 8192)))
+
+;; Fresh process, independent of the pinned trace enumeration and its digest. Every allocation is reclaimed.
+(def- run-corners () -> i64 (!ffi !io)
+  (let ((c (fc/xalloc (fx+ (block-bytes) (in-room)))) (env (make-mock-env))
+        (p (fc/xalloc 8192)) (mb (fc/xalloc 24)) (in (fc/xalloc 24)))
+    (ctx-set c) (ffi-memset c 0 (fx+ (block-bytes) (in-room)))
+    (s! c (o-quiet) 1) (s! c (o-negative) 1) (s! c (o-message) 1)
+    (ffi-write-u8 p 0 120) (write-mbuf in p 1 1)
+    (let* ((h (jni-open-path env 0 in 1 1 0 0 0 0)) (_ (ffi-memset p 165 8192))
+           (buf (and (fx> h 0) (corner-buffers c env h p mb in)))
+           (closed (if (fx> h 0) (fx= (jni-close env 0 h) 0) nil))
+           (paths (corner-paths env p mb)) (aba (corner-retirement p)) (clean (fx= (g c (o-bad)) 0)))
+      (fc/xfree in) (fc/xfree mb) (fc/xfree p) (free-mock-env env) (fc/xfree c)
+      (if (and buf closed paths aba clean)
+        (progn (print "JNI_CORNERS_OK path=4095/4096/NUL bytes=empty/null/oversize cap=INT_MAX align=int/float ABA=retired") 0)
+        (fail (cat "JNI corners buffers=" (str buf) " close=" (str closed) " paths=" (str paths) " retirement=" (str aba) " model=" (str clean)))))))
+
+;; The C probe owns JVM callbacks and pthread synchronization: foreign threads must never enter Alien's GC runtime.
+(extern-c adversarial "aj_check" ((path c-str)) -> i32)
+;; A nonzero mask names TLS (4), busy close (8), contention (16), lifetime (32/64), or close/reuse (128/256/512).
+(def- run-adversarial ((path str)) -> i64 (!ffi !io)
+  (let ((rc (adversarial path)))
+    (if (fx= rc 0)
+      (progn (print "JNI_THREADS_OK TLS=two-way/clear prefill=busy-close/contention/reuse closes=exactly-once") 0)
+      (fail (cat "JNI pthread adversarial failure mask=" (str rc))))))
+
 ;; The last diagnostic belongs to one thread. Another thread that calls nativeLastError after a failure here must read an
 ;; empty one, and leave ours. The thread runs no Alien code: its start routine, its NewStringUTF, which copies the text
 ;; over the environment that it receives, and its ExceptionCheck are the C functions of the "jni" probe of mlm_c_probes.aln.
@@ -1541,17 +1629,19 @@
   (let* ((argv (sys-argv))
          (argc (len argv)))
     (cond
+      ((and (fx= argc 2) (equal (nth 1 argv) "--corners")) (run-corners))
+      ((and (fx= argc 3) (equal (nth 1 argv) "--adversarial")) (run-adversarial (nth 2 argv)))
       ((and (fx= argc 2) (equal (nth 1 argv) "--negative-rc")) (run-negative))
       ((and (fx= argc 2) (equal (nth 1 argv) "--faults")) (run-faults nil))
       ((and (fx= argc 3) (equal (nth 1 argv) "--faults") (equal (nth 2 argv) "--dump")) (run-faults t))
       ((or (and (fx>= argc 2) (equal (nth 1 argv) "--faults")) (not (or (fx= argc 2) (fx= argc 4) (fx= argc 5))))
-       (print-err "usage: rt_jni_test --negative-rc | rt_jni_test --faults [--dump] | rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]")
+       (print-err "usage: rt_jni_test --corners | --adversarial <model.ampk> | --negative-rc | --faults [--dump] | <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]")
        2)
       (t
        (let ((env (make-mock-env)))
          (if (= env 0)
            (progn (fail "mock JNIEnv alloc failed") 1)
-           (let* ((ok1 (and (check-native) (check-jni-text env (nth 1 argv))))
+           (let* ((ok1 (and (check-native) (check-jni-text env (nth 1 argv)) (fx= (run-adversarial (nth 1 argv)) 0)))
                   (ok2 (cond
                          ((not ok1) nil)
                          ((fx>= argc 4) (check-speech-and-vision env (nth 2 argv) (nth 3 argv)
