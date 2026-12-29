@@ -376,6 +376,42 @@
         (value "direct TOK_CLOSE works on poisoned state" (cdr closed))
         (expect-err "ERR_NOT_FOUND" (cdr (tok/run-tokenizer-io! (car closed) st (bulk/make-iocommand "TOK_CLOSE" (list id)))))))))
 
+;; Forge descriptor bytes with a valid manifest CRC.
+(def- patch-manifest ((fd i64) (off i64) (piece str)) -> i64 (!fs)
+  (let* ((prefix (fd-pread fd 40 0)) (body (fd-pread fd 89 40))
+         (voff (fx- off 40))
+         (patched (cat (sub body 0 voff) piece (sub body (fx+ voff (len piece)) 89)))
+         (crc (crc32-ieee-str (crc32-ieee-str 0 prefix 0 36) patched 0 89)))
+    (fd-pwrite fd patched 40)
+    (fd-pwrite fd (bytes-u32 crc) 36)
+    0))
+
+;; A huge F64 shape with no payload is refused by the overflow guard.
+(def- test-manifest-guards ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((path (cat dir "/manifest-guard"))
+         (a (value "guard source" (rt/rt-tensor-alloc! st (rt/DT-F64) (list 0) nil)))
+         (handle (str (rt/tensorslot-handle a))))
+    (value "save guard checkpoint" (ccall r st "CKPT_SAVE" (list path "7" "1" "m" handle)))
+    (let ((fd (fd-open path 2 0)))
+      (check "open guard checkpoint" (>= fd 0))
+      (unwind-protect
+        (progn
+          (patch-manifest fd 49 (bytes-u64 0))
+          (patch-manifest fd 65 (bytes-u64 576460752303423488))
+          (expect-err "ERR_CKPT_FORMAT" (ccall r st "CKPT_MANIFEST" (list path))))
+        (fd-close fd)))
+    0))
+
+;; Empty vocabularies and token IDs above INT32_MAX are both malformed models.
+(def- test-vocab-bounds ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let ((vp (cat dir "/bounds.json")) (mp (cat dir "/bounds.txt")))
+    (write-file mp "")
+    (write-file vp "{}")
+    (expect-err "ERR_TOKENIZER_FORMAT" (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp))))
+    (write-file vp "{\"a\":0,\"aa\":2147483648}")
+    (expect-err "ERR_TOKENIZER_FORMAT" (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp))))
+    0))
+
 ;; One registry and one runtime for the complete isolated integration test.
 (def- suite ((dir str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
   (let* ((r (tok/register-tokenizer-io-verbs! (ck/register-checkpoint-verbs! (bulk/register-bulk-io-verbs! (rt/verb-registry-new)))))
@@ -386,12 +422,14 @@
         (test-bulk r st dir)
         (test-bulk-chunks r st dir)
         (test-checkpoint r st dir)
+        (test-manifest-guards r st dir)
         (test-bulk-cap r st dir)
         (test-dense-bpe r st dir)
         (test-mixed-bpe r st dir)
         (test-bpe-id-gap r st dir)
         (test-bpe-spelling-errors r st dir)
         (test-bpe-pair-keys r st dir)
+        (test-vocab-bounds r st dir)
         (test-ranked (test-bpe r st dir) r st dir)
         (test-rank-bounds r st dir)
         (test-poisoned r st dir))
