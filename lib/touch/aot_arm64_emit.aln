@@ -22,7 +22,7 @@
          VarLoc LocReg LocStack loc-fix? mark-fix LocalFixup FixB FixBCond FixCbz FixCbnz FixAdr FnCallFixup
          make-fncallfixup fncallfixup-widx fncallfixup-fn-idx fncallfixup-jump ModPool make-modpool
          modpool-cstr-map modpool-cstr-rev modpool-cstr-n modpool-kvec-map modpool-kvec-rev
-         modpool-kvec-n modpool-ext-map modpool-ext-rev modpool-ext-n modpool-inline-leaves modpool-roots FnEmit make-fnemit
+         modpool-kvec-n modpool-ext-map modpool-ext-rev modpool-ext-n modpool-inline-leaves modpool-roots modpool-tails FnEmit make-fnemit
          fnemit-words-rev fnemit-wlen fnemit-base-widx fnemit-next-lbl fnemit-labels fnemit-lfix
          fnemit-fcalls fnemit-trelocs fnemit-cur-slot fnemit-max-slot fnemit-reg-mask
          fnemit-used-regs fnemit-cold-flags fnemit-fix-mask fnemit-with-fix-mask fnemit-pool LowRes LowOk LowErr
@@ -35,7 +35,7 @@
          pool-intern-ext with-pool push-treloc emit-call-ext
          emit-call-fn emit-jump-fn slot-word emit-err-check emit-trap-check emit-br-trap-inv emit-br-trap-ovf
          emit-charge-work1
-         emit-trap emit-bool-box emit-br-falsy emit-br-truthy emit-sp-adj
+         emit-trap emit-bool-box emit-br-bool emit-sp-adj
          emit-pro-frame emit-epi-frame saved-regs emit-cold-stubs
          build-lfix-map build-lfix-map-checked apply-patches shift-trelocs shift-fcalls merge-shifted-labels
          merge-lbl-keys shift-lfix pool-arena-bytes emit-vtable-wrapper build-fcall-map build-fcall-map-checked
@@ -111,7 +111,9 @@
     (ext-n i64)
     (inline-leaves (map i64 fe/MirFn))
     ;; ABI entries: a wrapper calls them with a host x21, so they return errors normally.
-    (roots (list i64)))
+    (roots (list i64))
+    ;; Module word index of the latest shared trap jump for each reserved trap label.
+    (tails (map i64 i64)))
 
   ;; Error exits. x21 holds the address of the running function's exit (label 1), and a
   ;; failing stub returns there with RET x21 instead of returning to the call, so no call
@@ -121,8 +123,10 @@
   ;; Reserved per-function label IDs:
   ;;   0 = body entry (self-tail target); 1 = exit: leave, restore, return; 9 = body start.
   ;;   Jumps to a shared trap stub, emitted only when used: 4 = INVALID, 5 = OVERFLOW,
-  ;;   6 = self-tail/inline fuel, 10 = DIV_ZERO, 11 = inlined-entry stack, 12 = work.
-  ;; cold-flags: bits 1..3 = invalid, overflow, div0; bit 5 = inline entry; bit 6 = work.
+  ;;   6 = self-tail/inline fuel, 10 = DIV_ZERO, 11 = inlined-entry stack, 12 = work. A later
+  ;;   function branches back to the jump of an earlier one while that is in B.cond range.
+  ;; cold-flags: bits 1..3 = invalid, overflow, div0; bit 5 = inline entry; bit 6 = work; from
+  ;; bit 7 up = 1 + the word index of the latest label, which peepholes must not cross.
   ;; fix-mask: homes (bit 0..5 = x23..x28, bit 6+s = slot s) whose value passed a fixnum tag check
   ;; on every path to this point. Homes are immutable, so a branch only has to restore the mask.
   (struct FnEmit
@@ -203,8 +207,19 @@
     (let ((id (fnemit-next-lbl st)))
       (cons (fnemit-with-next-lbl st (+ id 1)) id)))
 
+  ;; Bind lbl to the next instruction and note its word index above the cold-flag bits.
   (def bind-lbl ((st FnEmit) (lbl i64)) -> FnEmit
-    (fnemit-with-labels st (put (fnemit-labels st) lbl (fnemit-wlen st))))
+    (let ((n (fnemit-wlen st)))
+      (upd-fe st labels (put (fnemit-labels st) lbl n)
+              cold-flags (fxor (fxand (fnemit-cold-flags st) 127) (fxshl (+ n 1) 7)))))
+
+  ;; True when a jump can land on the next instruction, so it must not rely on the previous one.
+  (def- label-here? ((st FnEmit)) -> bool
+    (= (fxshr (fnemit-cold-flags st) 7) (+ (fnemit-wlen st) 1)))
+
+  ;; The previous instruction word, or 0.
+  (def- prev-word ((st FnEmit)) -> i64
+    (let ((ws (fnemit-words-rev st))) (if (null ws) 0 (car ws))))
 
   ;; Record a local fixup and reserve its instruction slot in one state update.
   (def emit-lfix ((st FnEmit) (fx LocalFixup)) -> FnEmit
@@ -280,9 +295,21 @@
   ;; register: this is its 8-byte-scaled offset from SP.
   (def slot-word ((s i64)) -> i64 (+ s 2))
 
+  ;; Load rd from the SP word w. Straight after its own store the value is still in rd, and a
+  ;; load straight after that of a neighbor word becomes one LDP (0xF94003E0: LDR Xt, [SP, #imm]).
+  (def- emit-load-near ((st FnEmit) (rd i64) (w i64)) -> FnEmit
+    (let* ((prev (prev-word st)) (pt (fxand prev 31)) (pw (fxand (fxshr prev 10) 4095)) (lo (if (< pw w) pw w)))
+      (cond
+        ((and (= prev (enc/ins-str-x rd 31 w)) (not (label-here? st))) st)
+        ((and (= (fxand prev 4290773984) 4181722080) (not (= pt rd)) (<= lo 63) (= (+ pw w) (+ lo lo 1))
+              (not (label-here? st)))
+         (upd-fe st words-rev (cons (if (= lo pw) (enc/ins-ldp pt rd 31 lo) (enc/ins-ldp rd pt 31 lo))
+                                    (cdr (fnemit-words-rev st)))))
+        (t (emit-w st (enc/ins-ldr-x rd 31 w))))))
+
   (def emit-load-slot ((st FnEmit) (rd i64) (s i64)) -> FnEmit
     (if (< (slot-word s) 4096)
-      (emit-w st (enc/ins-ldr-x rd 31 (slot-word s)))
+      (emit-load-near st rd (slot-word s))
       (let* ((s1 (emit-imm64 st rd (* (slot-word s) 8)))
              (s2 (emit-w s1 (enc/ins-add-ext rd 31 rd))))
         (emit-w s2 (enc/ins-ldr-x rd rd 0)))))
@@ -296,7 +323,9 @@
 
   (def emit-load-loc ((st FnEmit) (rd i64) (loc VarLoc)) -> FnEmit
     (match loc
-      ((LocReg r) (if (= rd r) st (emit-w st (enc/ins-mov rd r))))
+      ((LocReg r)
+       (if (or (= rd r) (and (= (prev-word st) (enc/ins-mov r rd)) (not (label-here? st)))) st
+         (emit-w st (enc/ins-mov rd r))))
       ((LocStack s) (emit-load-slot st rd s))))
 
   (def emit-store-loc ((st FnEmit) (rt i64) (loc VarLoc)) -> FnEmit
@@ -325,7 +354,7 @@
                               (+ idx 1)
                               (modpool-kvec-map mp) (modpool-kvec-rev mp) (modpool-kvec-n mp)
                               (modpool-ext-map mp) (modpool-ext-rev mp) (modpool-ext-n mp)
-                              (modpool-inline-leaves mp) (modpool-roots mp))
+                              (modpool-inline-leaves mp) (modpool-roots mp) (modpool-tails mp))
                 idx)))))
 
   (def pool-intern-kvec ((mp ModPool) (bs str)) -> (pair ModPool i64)
@@ -338,7 +367,7 @@
                               (cons (make-cstrentry idx bs) (modpool-kvec-rev mp))
                               (+ idx 1)
                               (modpool-ext-map mp) (modpool-ext-rev mp) (modpool-ext-n mp)
-                              (modpool-inline-leaves mp) (modpool-roots mp))
+                              (modpool-inline-leaves mp) (modpool-roots mp) (modpool-tails mp))
                 idx)))))
 
   (def pool-intern-ext ((mp ModPool) (name str)) -> (pair ModPool i64)
@@ -350,7 +379,7 @@
                               (modpool-kvec-map mp) (modpool-kvec-rev mp) (modpool-kvec-n mp)
                               (put (modpool-ext-map mp) name idx)
                               (cons name (modpool-ext-rev mp))
-                              (+ idx 1) (modpool-inline-leaves mp) (modpool-roots mp))
+                              (+ idx 1) (modpool-inline-leaves mp) (modpool-roots mp) (modpool-tails mp))
                 idx)))))
 
   ;; Replace the module constant pool inside FnEmit st.
@@ -407,10 +436,17 @@
   ;; the rounded-up reciprocal gives floor(n/d)-1. Adding the sign bit gives
   ;; truncation in both negative cases. MSUB uses tagged d and n directly.
   ;; The caller has already checked the tag of r.
+  ;; For d = 3 * 2^k and 5 * 2^(k-1) the reciprocal scaled by 8 more is a repeating bit pattern
+  ;; plus one, which takes two words to load instead of four. It is at least as exact.
   (def emit-signed-const-divmod ((st FnEmit) (r i64) (d i64) (is-mod bool)) -> FnEmit
     (let* ((magic (opt/signed-div-magic d))
-           (shift (cdr magic))
-           (s2 (emit-imm64 st 10 (car magic)))
+           (k (cdr magic))
+           (pattern (cond ((= d (fxshl 3 k)) 2986406890)          ; ORR x10, XZR, #0x5555555555555555
+                          ((= (* 2 d) (fxshl 5 k)) 2986600426)    ; ORR x10, XZR, #0x6666666666666666
+                          (t 0)))
+           (shift (if (= pattern 0) k (+ k 3)))
+           (s2 (if (= pattern 0) (emit-imm64 st 10 (car magic))
+                 (emit-w (emit-w st pattern) (enc/ins-add-imm 10 10 1))))
            (s3 (emit-w s2 (enc/ins-smulh 11 r 10)))
            (s4 (if (= shift 0) s3 (emit-w s3 (enc/ins-asr-imm 11 11 shift))))
            (s5 (emit-w s4 (enc/ins-sub-asr63 11 11 r))))
@@ -447,17 +483,12 @@
   (def emit-bool-box ((st FnEmit)) -> FnEmit
     (emit-w (emit-w st (enc/ins-lsl3 0 0)) (enc/ins-add-imm 0 0 9)))
 
-  ;; 3-insn CCMP falsy test: branches to lbl iff x0 is AM_NIL(1) or AM_FALSE(9).
-  (def emit-br-falsy ((st FnEmit) (lbl i64)) -> FnEmit
-    (let* ((s1 (emit-w st (enc/ins-cmp-imm 0 1)))
-           (s2 (emit-w s1 (enc/ins-ccmp-imm 0 9 4 (enc/cc-ne)))))
-      (emit-bcond s2 (enc/cc-eq) lbl)))
-
-  ;; 3-insn CCMP truthy test: branches to lbl iff x0 is NOT AM_NIL(1) and NOT AM_FALSE(9).
-  (def emit-br-truthy ((st FnEmit) (lbl i64)) -> FnEmit
-    (let* ((s1 (emit-w st (enc/ins-cmp-imm 0 1)))
-           (s2 (emit-w s1 (enc/ins-ccmp-imm 0 9 4 (enc/cc-ne)))))
-      (emit-bcond s2 (enc/cc-ne) lbl)))
+  ;; 3-insn CCMP test of register r: branches to lbl iff r is falsy, that is AM_NIL(1) or
+  ;; AM_FALSE(9), or iff it is anything else when falsy is nil.
+  (def emit-br-bool ((st FnEmit) (r i64) (lbl i64) (falsy bool)) -> FnEmit
+    (let* ((s1 (emit-w st (enc/ins-cmp-imm r 1)))
+           (s2 (emit-w s1 (enc/ins-ccmp-imm r 9 4 (enc/cc-ne)))))
+      (emit-bcond s2 (if falsy (enc/cc-eq) (enc/cc-ne)) lbl)))
 
   ;; ---------------------------------------------------------------------------
 
@@ -516,11 +547,18 @@
       (let ((s1 (emit-saved-regs (emit-save-base st slots-bytes) regs 9 0 t)))
         (emit-sp-adj (emit-w s1 (enc/ins-ldp 29 30 31 0)) frame-bytes nil))))
 
-  ;; Bind each (label . stub) to one jump: B.cond and CBZ cannot carry a relocation to
-  ;; another chunk, and B reaches the whole module.
+  ;; Bind each (label . stub) to one jump: B.cond and CBZ reach only 2^18 words, and B reaches
+  ;; the whole module. The jump of an earlier function serves again while it is close enough.
   (def- emit-trap-jumps ((st FnEmit) (arms (list (pair i64 i64)))) -> FnEmit
     (if (null arms) st
-      (emit-trap-jumps (emit-jump-fn (bind-lbl st (car (car arms))) (cdr (car arms))) (cdr arms))))
+      (let* ((lbl (car (car arms))) (mp (fnemit-pool st)) (base (fnemit-base-widx st))
+             (here (+ base (fnemit-wlen st))) (at (get-or (modpool-tails mp) lbl -1)))
+        (emit-trap-jumps
+          (if (and (>= at 0) (<= (- here at) 262144))
+            (fnemit-with-labels st (put (fnemit-labels st) lbl (- at base)))
+            (emit-jump-fn (bind-lbl (with-pool st (modpool-with-tails mp (put (modpool-tails mp) lbl here))) lbl)
+                          (cdr (car arms))))
+          (cdr arms)))))
 
   ;; Emit the referenced trap jumps after the function's return.
   (def emit-cold-stubs ((st FnEmit) (flags i64) (has-tail bool)) -> FnEmit

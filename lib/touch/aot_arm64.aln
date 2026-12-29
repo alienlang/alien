@@ -92,9 +92,20 @@
   (def- le32 ((v i64)) -> str
     (strbuf-to-str (sb-push-u32-le! (strbuf-new 4) v)))
 
-  ;; Emit a 64-bit little-endian field (fixnum-safe via nested fxshr).
-  (def- le64 ((v i64)) -> str
-    (cat (le32 v) (le32 (fxshr v 32))))
+  ;; Serialize a record of 32-bit little-endian fields into one buffer. A field written as
+  ;; (:u64 v) takes two words, low half first; its value expression is evaluated twice.
+  (defmacro le-words (&rest vs)
+    (let* ((words (lambda (self xs acc)
+                    (cond
+                      ((null xs) (reverse acc))
+                      ((and (pairp (car xs)) (eq (car (car xs)) ':u64))
+                       (let ((v (cadr (car xs))))
+                         (funcall self self (cdr xs) (cons (list 'fxshr v 32) (cons v acc)))))
+                      (t (funcall self self (cdr xs) (cons (car xs) acc))))))
+           (ws (funcall words words vs nil))
+           (nest (lambda (self xs sb)
+                   (if (null xs) sb (funcall self self (cdr xs) (list 'sb-push-u32-le! sb (car xs)))))))
+      (list 'strbuf-to-str (funcall nest nest ws (list 'strbuf-new (* 4 (len ws)))))))
 
   ;; Emit n zero bytes in O(n) via zero-copy !strbuf.
   (def- zeros-sb ((n i64) (sb !strbuf)) -> str
@@ -384,60 +395,34 @@
                            (reloff i64) (nreloc i64) (flags i64)) -> str
     (cat (macho-pad16 sect)
          (macho-pad16 seg)
-         (le64 addr)
-         (le64 size)
-         (le32 file-off)
-         (le32 align-log2)
-         (le32 reloff)
-         (le32 nreloc)
-         (le32 flags)
-         (le32 0) (le32 0) (le32 0)))
+         (le-words (:u64 addr) (:u64 size) file-off align-log2 reloff nreloc flags 0 0 0)))
 
   ;; Emit mach_header_64 (32 bytes) with precomputed command counts and sizes. Only trivial modules use
   ;; subsections; full multi-chunk modules have internal BLs pre-resolved without relocations.
   (def- macho-header-flags ((ncmds i64) (sizeof-cmds i64) (flags i64)) -> str
-    (cat (le32 (macho-magic))
-         (le32 (macho-cputype-arm64))
-         (le32 0)                                ; cpusubtype = CPU_SUBTYPE_ARM64_ALL
-         (le32 (macho-filetype-object))
-         (le32 ncmds)
-         (le32 sizeof-cmds)
-         (le32 flags)
-         (le32 0)))                              ; reserved
+    ;; The third field is cpusubtype = CPU_SUBTYPE_ARM64_ALL and the last one is reserved.
+    (le-words (macho-magic) (macho-cputype-arm64) 0 (macho-filetype-object) ncmds sizeof-cmds flags 0))
 
   ;; Emit the LC_BUILD_VERSION command (cmdsize=24, ntools=0; platform=2 iOS, 7 iOS Simulator).
   (def- macho-lc-build-version ((platform i64)) -> str
-    (cat (le32 (lc-build-version))
-         (le32 24)
-         (le32 platform)
-         (le32 (minos-ios-17-0))
-         (le32 0)                                ; sdk = 0 per §B.5
-         (le32 0)))                              ; ntools = 0
+    ;; sdk = 0 per Section B.5, then ntools = 0.
+    (le-words (lc-build-version) 24 platform (minos-ios-17-0) 0 0))
 
   ;; Emit the LC_SYMTAB command (cmdsize=24).
   (def- macho-lc-symtab ((symoff i64) (nsyms i64) (stroff i64) (strsz i64)) -> str
-    (cat (le32 (lc-symtab))
-         (le32 24)
-         (le32 symoff)
-         (le32 nsyms)
-         (le32 stroff)
-         (le32 strsz)))
+    (le-words (lc-symtab) 24 symoff nsyms stroff strsz))
 
   ;; Emit the LC_DYSYMTAB command (cmdsize=80) with only ilocalsym/nlocalsym
   ;; and iextdefsym/nextdefsym and iundefsym/nundefsym filled; all table
   ;; offsets (toc, module, extref, indirect, extrel, locrel) are zero.
   (def- macho-lc-dysymtab ((nlocal i64) (nextdef i64) (nundef i64)) -> str
-    (cat (le32 (lc-dysymtab))
-         (le32 80)
-         (le32 0)       (le32 nlocal)            ; ilocalsym, nlocalsym
-         (le32 nlocal)  (le32 nextdef)           ; iextdefsym, nextdefsym
-         (le32 (+ nlocal nextdef)) (le32 nundef) ; iundefsym, nundefsym
-         (le32 0) (le32 0)                       ; tocoff, ntoc
-         (le32 0) (le32 0)                       ; modtaboff, nmodtab
-         (le32 0) (le32 0)                       ; extrefsymoff, nextrefsyms
-         (le32 0) (le32 0)                       ; indirectsymoff, nindirectsyms
-         (le32 0) (le32 0)                       ; extreloff, nextrel
-         (le32 0) (le32 0)))                     ; locreloff, nlocrel
+    (le-words (lc-dysymtab) 80
+              0 nlocal                     ; ilocalsym, nlocalsym
+              nlocal nextdef               ; iextdefsym, nextdefsym
+              (+ nlocal nextdef) nundef    ; iundefsym, nundefsym
+              0 0 0 0                      ; tocoff, ntoc, modtaboff, nmodtab
+              0 0 0 0                      ; extrefsymoff, nextrefsyms, indirectsymoff, nindirectsyms
+              0 0 0 0))                    ; extreloff, nextrel, locreloff, nlocrel
 
   ;; ---------------------------------------------------------------------------
   ;; Mach-O symbol table: Nlist_64 is 16 bytes:
@@ -454,11 +439,8 @@
   ;; Build one Nlist_64 entry.
   (def- macho-nlist ((strx i64) (n-type i64) (n-sect i64)
                      (n-desc i64) (n-value i64)) -> str
-    (cat (le32 strx)
-         (b1 n-type)
-         (b1 n-sect)
-         (le16 n-desc)
-         (le64 n-value)))
+    (le-words strx (fxor (fxand n-type 255) (fxor (fxshl (fxand n-sect 255) 8) (fxshl (fxand n-desc 65535) 16)))
+              (:u64 n-value)))
 
   ;; String-table builder: start with a single zero byte (strtab index 0).
   (def- strtab-init () -> (pair str i64) (cons (b1 0) 1))
@@ -550,8 +532,7 @@
   ;; Build one relocation_info record (8 bytes).
   (def- macho-reloc ((r-address i64) (symnum i64) (pcrel bool)
                      (length i64) (externp bool) (rtype i64)) -> str
-    (cat (le32 r-address)
-         (le32 (macho-pack-rinfo symnum pcrel length externp rtype))))
+    (le-words r-address (macho-pack-rinfo symnum pcrel length externp rtype)))
 
   ;; Symbol-table index of _<prefix>_vtable among the full symbol list.
   ;; Order is: 4 locals, then 3 private-extern globals (get_vtable=4,
@@ -658,16 +639,11 @@
                                          vtable-reloff (macho-reloc-count vt-rels) 0))
            ;; LC_SEGMENT_64 has 72 bytes of fixed fields + 3 sections (240 bytes).
            (seg-fixed
-             (cat (le32 (lc-segment-64))
-                  (le32 (+ 72 240))                      ; cmdsize
-                  (macho-pad16 "")                       ; segname "" for MH_OBJECT
-                  (le64 0)                               ; vmaddr
-                  (le64 seg-span)                        ; vmsize (includes alignment padding)
-                  (le64 text-off)                        ; fileoff
-                  (le64 seg-span)                        ; filesize (includes alignment padding)
-                  (le32 7) (le32 7)                      ; maxprot, initprot
-                  (le32 3)                               ; nsects = 3
-                  (le32 0)))                             ; flags
+             (le-words (lc-segment-64) (+ 72 240)        ; cmd, cmdsize
+                       0 0 0 0                           ; segname "" for MH_OBJECT
+                       (:u64 0) (:u64 seg-span)          ; vmaddr, vmsize (includes alignment padding)
+                       (:u64 text-off) (:u64 seg-span)   ; fileoff, filesize (includes alignment padding)
+                       7 7 3 0))                         ; maxprot, initprot, nsects, flags
            (lc-segment (cat seg-fixed (cat sec-text (cat sec-const sec-datac))))
            (mh (macho-header-flags 4 lc-size (if trivial (macho-flag-subsections) 0))))
       ;; Final image (concat in strict file order).
@@ -733,11 +709,9 @@
          (zeros 7)                              ; EI_PAD[7] = 0
          (le16 (elf-et-rel))
          (le16 (elf-em-aarch64))
-         (le32 (elf-version))
-         (le64 0)                               ; e_entry
-         (le64 0)                               ; e_phoff
-         (le64 shoff)                           ; e_shoff
-         (le32 0)                               ; e_flags
+         (le-words (elf-version)
+                   (:u64 0) (:u64 0)            ; e_entry, e_phoff
+                   (:u64 shoff) 0)              ; e_shoff, e_flags
          (le16 64)                              ; e_ehsize
          (le16 0)                               ; e_phentsize
          (le16 0)                               ; e_phnum
@@ -749,33 +723,19 @@
   (def- elf-shdr ((name i64) (type i64) (flags i64) (addr i64) (off i64)
                   (size i64) (link i64) (info i64) (addralign i64)
                   (entsize i64)) -> str
-    (cat (le32 name)
-         (le32 type)
-         (le64 flags)
-         (le64 addr)
-         (le64 off)
-         (le64 size)
-         (le32 link)
-         (le32 info)
-         (le64 addralign)
-         (le64 entsize)))
+    (le-words name type (:u64 flags) (:u64 addr) (:u64 off) (:u64 size) link info (:u64 addralign) (:u64 entsize)))
 
   ;; Emit one Elf64_Sym (24 bytes).
   (def- elf-sym ((name i64) (bind i64) (type i64) (other i64)
                  (shndx i64) (value i64) (size i64)) -> str
-    (cat (le32 name)
-         (b1 (fxor (fxshl bind 4) (fxand type 15)))
-         (b1 other)
-         (le16 shndx)
-         (le64 value)
-         (le64 size)))
+    (le-words name
+              (fxor (fxand (fxor (fxshl bind 4) (fxand type 15)) 255)
+                    (fxor (fxshl (fxand other 255) 8) (fxshl (fxand shndx 65535) 16)))
+              (:u64 value) (:u64 size)))
 
-  ;; Emit one Elf64_Rela (24 bytes), 64-bit safe via paired u32 writes.
+  ;; Emit one Elf64_Rela (24 bytes).
   (def- elf-rela ((off i64) (sym-idx i64) (type i64) (addend i64)) -> str
-    (cat (le64 off)
-         (le32 type)
-         (le32 sym-idx)
-         (le64 addend)))
+    (le-words (:u64 off) type sym-idx (:u64 addend)))
 
   ;; Section index assignments (shnum = 10 total: index 0 null + 9 named).
   ;; Canonical order per §B.5: text, rodata, data.rel.ro, .note.GNU-stack,

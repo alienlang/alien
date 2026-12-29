@@ -40,9 +40,10 @@
           STUB-INVALID STUB-OVERFLOW STUB-DIV-ZERO STUB-FUEL STUB-WORK STUB-STACK
           STUB-ENTER STUB-ENTER-CALL STUB-LEAVE STUB-LEAVE-CALL STUB-RT-PTR
           STUB-STR-SLICE STUB-VEC-SLICE STUB-STR-SLICE-FLOOR
-          STUB-COPY STUB-CHARGE STUB-RESERVE stub-closure emit-used-stubs)
+          STUB-COPY STUB-CHARGE STUB-RESERVE STUB-MK-LIST1 STUB-MK-VNODE6 STUB-CSTR0
+          STUB-STRUCT-GET-V0 STUB-CAR-V0 STUB-CDR-V0 enter-stub stub-closure emit-used-stubs)
 
-  ;; Negative FnCallFixup IDs for module-local runtime stubs (-1..-55).
+  ;; Negative FnCallFixup IDs for module-local runtime stubs (-1..-71).
   (def STUB-MK-PAIR () -> i64 -1)
   (def STUB-MK-VEC () -> i64 -2)
   (def STUB-STRUCT-GET () -> i64 -3)
@@ -137,6 +138,23 @@
   ;; (x16 < 2^33) -> x11 = object address, x13 = arena_id << 8.
   ;; Records FUEL or OOM and leaves through x21 otherwise. Clobbers x10..x16.
   (def STUB-RESERVE () -> i64 -54)
+  ;; -56..-71 are entry prefixes: the common argument moves of one stub, laid out directly before
+  ;; it, so a call site saves those words and runs exactly as many instructions as before.
+  ;; -56: x0 = item -> the one-item list (cons item nil).
+  (def STUB-MK-LIST1 () -> i64 -56)
+  ;; -57..-59: struct-get (x1 = field), car and cdr of the first home register x23.
+  (def STUB-STRUCT-GET-V0 () -> i64 -57)
+  (def STUB-CAR-V0 () -> i64 -58)
+  (def STUB-CDR-V0 () -> i64 -59)
+  ;; -60: a vnode with six arguments at x1. -61: the first interned string.
+  (def STUB-MK-VNODE6 () -> i64 -60)
+  (def STUB-CSTR0 () -> i64 -61)
+  ;; -62..-66 / -67..-71: STUB-ENTER / STUB-ENTER-CALL after moving 1..5 register parameters to
+  ;; their homes. The caller has saved those homes, so its error exit restores them.
+  (def enter-stub ((has-call bool) (moves i64)) -> i64
+    (cond ((fx> moves 0) (fx- (if has-call -66 -61) moves))
+          (has-call (STUB-ENTER-CALL))
+          (t (STUB-ENTER))))
 
   ;; Relocation kind recorded on stub instruction words.
   (data StubRelocKind
@@ -250,8 +268,8 @@
 
   ;; Finalize stub id by patching local labels and reversing accumulated lists.
   (def- sb-finish ((id i64) (s StubB)) -> StubChunk
-    (let* ((pm (build-patch-map (stubb-fixes s) (stubb-labels s) (map)))
-           (ws (patch-words (reverse (stubb-words-rev s)) 0 pm nil)))
+    (let* ((raw (reverse (stubb-words-rev s))) (fixes (stubb-fixes s))
+           (ws (if (null fixes) raw (patch-words raw 0 (build-patch-map fixes (stubb-labels s) (map)) nil))))
       (make-stubchunk id ws (reverse (stubb-relocs s)) (reverse (stubb-calls s)))))
 
   ;; ---------------------------------------------------------------------------
@@ -388,23 +406,30 @@
   (def- emit-work-reg ((s StubB) (units-reg i64)) -> StubB
     (sb-bcond (sb-ws s (list (enc/ins-ldr-x 10 19 12) (enc/ins-subs-reg 10 10 units-reg))) (enc/cc-lt) 1))
 
-  ;; Validate AM_TAG_STR in val-reg -> hdr-reg (8B aligned), len-reg (payload_len), else miss-lbl.
-  ;; Clobbers x9..x16; leaves x0, x1 untouched.
-  (def- emit-str-validate ((s StubB) (val-reg i64) (hdr-reg i64) (len-reg i64) (miss-lbl i64)) -> StubB
-    (sb-w (emit-len-fits (emit-provenance s val-reg 2 miss-lbl) len-reg miss-lbl) (enc/ins-mov hdr-reg 9)))
+  ;; Validate AM_TAG_STR in val-reg -> txt-reg (its text, 8B aligned), len-reg (payload_len), else
+  ;; miss-lbl. Clobbers x9..x16; leaves x0, x1 untouched.
+  (def- emit-str-validate ((s StubB) (val-reg i64) (txt-reg i64) (len-reg i64) (miss-lbl i64)) -> StubB
+    (sb-w (emit-len-fits (emit-provenance s val-reg 2 miss-lbl) len-reg miss-lbl) (enc/ins-add-imm txt-reg 9 8)))
 
-  ;; Copy cnt-reg bytes from src-reg to dst-reg (advances both; zeroes cnt-reg; scratch x9).
-  (def- emit-byte-copy ((s StubB) (src-reg i64) (dst-reg i64) (cnt-reg i64)
-                        (w-lbl i64) (b-lbl i64) (d-lbl i64)) -> StubB
+  ;; Copy 4, 2 or 1 bytes through w9 when that bit of cnt-reg is set, advancing both pointers.
+  ;; ld and st are the post-indexed load and store of that size without their registers.
+  (def- emit-tail-copy ((s StubB) (src-reg i64) (dst-reg i64) (cnt-reg i64) (bit i64) (ld i64) (st i64)
+                        (skip-lbl i64)) -> StubB
+    (sb-lbl (sb-ws (sb-tbz s cnt-reg bit skip-lbl)
+                   (list (fxor ld (fxor (fxshl src-reg 5) 9)) (fxor st (fxor (fxshl dst-reg 5) 9))))
+            skip-lbl))
+
+  ;; Copy cnt-reg bytes from src-reg to dst-reg (advances both; spoils cnt-reg; scratch x9): whole
+  ;; words, then the 0..7 bytes counted by the low three bits, which the word loop leaves alone.
+  (def- emit-byte-copy ((s StubB) (src-reg i64) (dst-reg i64) (cnt-reg i64) (w-lbl i64) (b-lbl i64)) -> StubB
     (let* ((s1 (sb-bcond (sb-w s (enc/ins-subs-imm cnt-reg cnt-reg 8)) (enc/cc-lo) b-lbl))
            (s2 (sb-bcond (sb-ws (sb-lbl s1 w-lbl)
                                 (list (enc/ins-ldr-x-post8 9 src-reg) (enc/ins-str-x-post8 9 dst-reg)
                                       (enc/ins-subs-imm cnt-reg cnt-reg 8))) (enc/cc-hs) w-lbl))
-           (s3 (sb-bcond (sb-w (sb-lbl s2 b-lbl) (enc/ins-adds-imm cnt-reg cnt-reg 8)) (enc/cc-eq) d-lbl))
-           (s4 (sb-bcond (sb-ws (sb-lbl s3 (fx+ w-lbl 100))
-                                (list (enc/ins-ldrb-post1 9 src-reg) (enc/ins-strb-post1 9 dst-reg)
-                                      (enc/ins-subs-imm cnt-reg cnt-reg 1))) (enc/cc-ne) (fx+ w-lbl 100))))
-      (sb-lbl s4 d-lbl)))
+           ;; LDR/STR Wt, [Xn], #4; LDRH/STRH Wt, [Xn], #2; LDRB/STRB Wt, [Xn], #1.
+           (s3 (emit-tail-copy (sb-lbl s2 b-lbl) src-reg dst-reg cnt-reg 2 3091219456 3087025152 (fx+ w-lbl 100)))
+           (s4 (emit-tail-copy s3 src-reg dst-reg cnt-reg 1 2017469440 2013275136 (fx+ w-lbl 101))))
+      (emit-tail-copy s4 src-reg dst-reg cnt-reg 0 (enc/ins-ldrb-post1 0 0) (enc/ins-strb-post1 0 0) (fx+ w-lbl 102))))
 
   ;; ---------------------------------------------------------------------------
   ;; Individual Module-Local ARM64 Stub Builders (-1..-55)
@@ -472,11 +497,11 @@
   (def- emit-ret-or-exit ((s StubB) (exit-lbl i64)) -> StubB
     (sb-w (sb-lbl (sb-w s (enc/ins-ret 30)) exit-lbl) (enc/ins-ret 21)))
 
-  ;; -50: a runtime constructor never returns AM_NIL on success.
+  ;; -50: a runtime constructor never returns AM_NIL on success. Failure returns to x21 instead.
   (def- build-rt-ptr () -> StubChunk
     (sb-finish (STUB-RT-PTR)
-      (emit-ret-or-exit
-        (sb-bcond (sb-ws (sb-new) (list (enc/ins-ldp-post 29 30 31 2) (enc/ins-cmp-imm 0 1))) (enc/cc-eq) 1) 1)))
+      (sb-ws (sb-new) (list (enc/ins-ldp-post 29 30 31 2) (enc/ins-cmp-imm 0 1)
+                            (enc/ins-csel 30 21 30 (enc/cc-eq)) (enc/ins-ret 30)))))
 
   ;; -52 / -53 / -55: check and untag both bounds, then call the runtime slice.
   (def- build-slice ((id i64) (sym str)) -> StubChunk
@@ -526,8 +551,8 @@
                          (enc/cc-ne) 1))
            (s4 (sb-bcond (sb-ws s3 (list (enc/ins-ldrh 12 10 0) (enc/ins-cmp-w-imm 12 257))) (enc/cc-ne) 1))
            (s5 (sb-bcond (sb-ws s4 (list (enc/ins-ldr-w 12 9 26) (enc/ins-cmp-reg 1 12))) (enc/cc-hs) 1))
-           (s6 (sb-cbz (sb-w (sb-cbz (sb-w s5 (enc/ins-ldr-x 11 10 17)) 11 t 1) (enc/ins-ldr-x-reg-lsl3 12 11 1)) 12 t 1))
-           (s7 (sb-lbl (sb-ws s6 (list (enc/ins-mov 0 12) (enc/ins-ret 30))) 1))
+           (s6 (sb-cbz (sb-w (sb-cbz (sb-w s5 (enc/ins-ldr-x 11 10 17)) 11 t 1) (enc/ins-ldr-x-reg-lsl3 0 11 1)) 0 t 1))
+           (s7 (sb-lbl (sb-w s6 (enc/ins-ret 30)) 1))
            (s8 (sb-data-reloc (sb-data-reloc s7 (enc/ins-adrp0 9) (SRAdrpCstrTab)) (enc/ins-add-imm 9 9 0) (SRAddCstrTab)))
            (s9 (sb-ws s8 (list (enc/ins-add-lsl 9 9 1 2) (enc/ins-ldp-w 9 3 9 0) (enc/ins-sub-w-reg 3 3 9))))
            (s10 (sb-data-reloc (sb-data-reloc s9 (enc/ins-adrp0 2) (SRAdrpCstrBlob)) (enc/ins-add-imm 2 2 0) (SRAddCstrBlob)))
@@ -584,7 +609,7 @@
            (s3 (sb-ws (emit-reserve s2) (list (enc/ins-add-reg 12 11 7) (enc/ins-str-x-pre-8 31 12))))
            (s4 (sb-lbl (sb-w (emit-obj-hdr-reg s3 2 6) (enc/ins-add-imm 12 11 8)) 23))
            ;; One copy loop runs twice: x3 = 0 marks the second source as taken.
-           (s5 (sb-cbz (emit-byte-copy (sb-w s4 (enc/ins-add-imm 2 2 8)) 2 12 4 20 21 22) 3 t 24))
+           (s5 (sb-cbz (emit-byte-copy s4 2 12 4 20 21) 3 t 24))
            (s6 (sb-b (sb-ws s5 (list (enc/ins-mov 2 3) (enc/ins-mov 4 5) (enc/ins-movz 3 0 0))) 23))
            (s7 (sb-ws (sb-lbl s6 24) (list (enc/ins-add-imm 0 11 2) (enc/ins-ret 17)))))
       (sb-finish (STUB-STR-CAT) (emit-fix-miss s7 3))))
@@ -616,13 +641,12 @@
            (s2 (sb-bcond (sb-ws s1 (list (enc/ins-mov 3 2) (enc/ins-mov 5 4) (enc/ins-cmp-reg 1 0))) (enc/cc-eq) 8))
            (s3 (emit-work-len16 (sb-lbl (emit-str-validate s2 0 3 5 3) 8) 4))
            (s4 (sb-ws (sb-bcond (sb-w s3 (enc/ins-cmp-reg 2 3)) (enc/cc-eq) 22) (list (enc/ins-cmp-reg 4 5))))
-           (s5 (sb-ws (sb-bcond s4 (enc/cc-ne) 23) (list (enc/ins-add-imm 2 2 8) (enc/ins-add-imm 3 3 8))))
-           (s6 (sb-bcond (sb-w (sb-lbl s5 20) (enc/ins-cmp-imm 4 8)) (enc/cc-lo) 21))
-           (s7 (sb-b (sb-w (sb-bcond (sb-ws s6 (list (enc/ins-ldr-x-post8 9 2) (enc/ins-ldr-x-post8 10 3) (enc/ins-cmp-reg 9 10)))
-                                     (enc/cc-ne) 23) (enc/ins-sub-imm 4 4 8)) 20))
-           (s8 (sb-cbz (sb-lbl s7 21) 4 t 22))
-           (s9 (sb-b (sb-w (sb-bcond (sb-ws s8 (list (enc/ins-ldrb-post1 9 2) (enc/ins-ldrb-post1 10 3) (enc/ins-cmp-w-reg 9 10)))
-                                     (enc/cc-ne) 23) (enc/ins-sub-imm 4 4 1)) 21))
+           (s6 (sb-bcond (sb-w (sb-lbl (sb-bcond s4 (enc/cc-ne) 23) 20) (enc/ins-subs-imm 4 4 8)) (enc/cc-lo) 21))
+           (s7 (sb-b (sb-bcond (sb-ws s6 (list (enc/ins-ldr-x-post8 9 2) (enc/ins-ldr-x-post8 10 3) (enc/ins-cmp-reg 9 10)))
+                               (enc/cc-ne) 23) 20))
+           (s8 (sb-lbl (sb-bcond (sb-w (sb-lbl s7 21) (enc/ins-adds-imm 4 4 8)) (enc/cc-eq) 22) 24))
+           (s9 (sb-bcond (sb-w (sb-bcond (sb-ws s8 (list (enc/ins-ldrb-post1 9 2) (enc/ins-ldrb-post1 10 3) (enc/ins-cmp-w-reg 9 10)))
+                                         (enc/cc-ne) 23) (enc/ins-subs-imm 4 4 1)) (enc/cc-ne) 24))
            (s10 (sb-ws (sb-lbl (sb-ws (sb-lbl s9 22) (list (enc/ins-movz 0 1 0) (enc/ins-ret 17))) 23)
                        (list (enc/ins-movz 0 0 0) (enc/ins-ret 17)))))
       (sb-finish (STUB-STR-EQ) (emit-fix-miss (sb-stub-call (sb-lbl s10 1) (STUB-WORK) t) 3))))
@@ -745,6 +769,14 @@
                          (4 (STUB-MK-STRUCT4)) (5 (STUB-MK-STRUCT5)) (else (STUB-MK-STRUCT6)))
                  s2)))
 
+  ;; An entry prefix: ws, falling through into the stub that emit-used-stubs places next.
+  (def- build-prefix ((id i64) (ws (list i64))) -> StubChunk (sb-finish id (sb-ws (sb-new) ws)))
+
+  ;; Parameter number k of an enter prefix moves from its argument register to its home.
+  (def- build-enter-move ((id i64)) -> StubChunk
+    (let ((k (fx- (if (fx< id -66) -66 -61) id)))
+      (build-prefix id (list (enc/ins-mov (fx+ 22 k) k)))))
+
   ;; Select the instruction template for each referenced module-local stub.
   (def- build-one-stub ((id i64)) -> StubChunk
     (case id
@@ -766,9 +798,14 @@
       (-50 (build-rt-ptr)) (-51 (build-copy))
       (-54 (build-reserve)) (-52 (build-slice id "am_rt_str_slice")) (-53 (build-slice id "am_rt_vec_slice"))
       (-55 (build-slice id "am_rt_str_slice_floor"))
+      (-56 (build-prefix id (list (enc/ins-mov 1 0) (enc/ins-movz 0 1 0))))
+      ((-57 -58 -59) (build-prefix id (list (enc/ins-mov 0 23))))
+      (-60 (build-prefix id (list (enc/ins-movz 2 6 0))))
+      (-61 (build-prefix id (list (enc/ins-movz 1 0 0))))
+      ((-62 -63 -64 -65 -66 -67 -68 -69 -70 -71) (build-enter-move id))
       (else (build-vec-set))))
 
-  ;; Stubs that stub `id` branches to or calls.
+  ;; Stubs that stub `id` branches to, calls or falls into.
   (def- direct-deps ((id i64)) -> (list i64)
     (case id
       ((-1 -23 -24 -25 -26 -27 -28 -29 -30 -31 -32 -33 -34) (list (STUB-RESERVE)))
@@ -788,6 +825,15 @@
       ((-38 -40 -41 -42 -43 -44 -45) (list (STUB-TRAP)))
       ((-46 -47) (list (STUB-FUEL) (STUB-STACK)))
       ((-39) (list (STUB-WORK)))
+      ((-56) (list (STUB-MK-PAIR)))
+      ((-57) (list (STUB-STRUCT-GET)))
+      ((-58) (list (STUB-CAR)))
+      ((-59) (list (STUB-CDR)))
+      ((-60) (list (STUB-MK-VNODE)))
+      ((-61) (list (STUB-CSTR)))
+      ((-62) (list (STUB-ENTER)))
+      ((-67) (list (STUB-ENTER-CALL)))
+      ((-63 -64 -65 -66 -68 -69 -70 -71) (list (fx+ id 1)))
       (else nil)))
 
   ;; Add every stub reachable from work to the used set.
@@ -803,17 +849,22 @@
       (let ((id (car ids)))
         (emit-stubs-loop (cdr ids) used (if (null (get used id)) acc (cons (build-one-stub id) acc))))))
 
-  ;; Build only the stubs referenced in the used-id map (in deterministic order).
+  ;; Build only the stubs referenced in the used-id map (in deterministic order). Every entry prefix
+  ;; must stay directly before the stub it falls into.
   (def emit-used-stubs ((used (map i64 i64))) -> (list StubChunk)
     (emit-stubs-loop
-      (list (STUB-MK-PAIR) (STUB-MK-VEC) (STUB-MK-KVEC) (STUB-STRUCT-GET) (STUB-VEC-GET)
-            (STUB-CAR) (STUB-CDR) (STUB-VEC-LEN) (STUB-CSTR) (STUB-MK-VNODE) (STUB-STR-CAT) (STUB-TRAP)
+      (list (STUB-MK-LIST1) (STUB-MK-PAIR) (STUB-MK-VEC) (STUB-MK-KVEC) (STUB-STRUCT-GET-V0) (STUB-STRUCT-GET)
+            (STUB-VEC-GET) (STUB-CAR-V0) (STUB-CAR) (STUB-CDR-V0) (STUB-CDR) (STUB-VEC-LEN) (STUB-CSTR0) (STUB-CSTR)
+            (STUB-MK-VNODE6) (STUB-MK-VNODE) (STUB-STR-CAT) (STUB-TRAP)
             (STUB-VAL-EQ) (STUB-STR-EQ) (STUB-STR-FROM-INT) (STUB-MK-EFFECT)
             (STUB-MK-STRUCT) (STUB-MK-KSTRUCT) (STUB-VEC-SET) (STUB-VEC-PUSH)
             (STUB-STR-BYTE-LEN) (STUB-STRUCT-TAG-OF) (STUB-STRUCT-PRED) (STUB-FREEZE)
             (STUB-PROV) (STUB-COPY) (STUB-RT-PTR) (STUB-STR-SLICE) (STUB-VEC-SLICE) (STUB-STR-SLICE-FLOOR)
             (STUB-INVALID) (STUB-OVERFLOW) (STUB-DIV-ZERO) (STUB-FUEL) (STUB-WORK) (STUB-STACK)
-            (STUB-OOM) (STUB-RESERVE) (STUB-CHARGE) (STUB-ENTER) (STUB-ENTER-CALL) (STUB-LEAVE) (STUB-LEAVE-CALL)
+            (STUB-OOM) (STUB-RESERVE) (STUB-CHARGE)
+            (enter-stub nil 5) (enter-stub nil 4) (enter-stub nil 3) (enter-stub nil 2) (enter-stub nil 1) (STUB-ENTER)
+            (enter-stub t 5) (enter-stub t 4) (enter-stub t 3) (enter-stub t 2) (enter-stub t 1) (STUB-ENTER-CALL)
+            (STUB-LEAVE) (STUB-LEAVE-CALL)
             (STUB-MK-VEC1) (STUB-MK-VEC2) (STUB-MK-VEC3) (STUB-MK-VEC4) (STUB-MK-VEC5) (STUB-MK-VEC6)
             (STUB-MK-STRUCT1) (STUB-MK-STRUCT2) (STUB-MK-STRUCT3) (STUB-MK-STRUCT4)
             (STUB-MK-STRUCT5) (STUB-MK-STRUCT6))
