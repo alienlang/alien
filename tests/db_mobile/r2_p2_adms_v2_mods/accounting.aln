@@ -1,0 +1,64 @@
+;;; Lazy verified-view and row-view logical and heap accounting.
+
+(module r2_p2_adms_v2_mods.accounting
+  (import db_mobile.validate :as val)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.row_seg_view :as rsv)
+  (import step_cases.adms_v2_kit :only (must-ok open-lazy-row fp32 mk-table mk-adms-v2-seg))
+  (export g16-view-and-row-accounting)
+
+  ;; Group 16: pin lazy view accounting and row view sizes with paired valid and boundary checks.
+  (def g16-view-and-row-accounting () -> bool
+    (let* ((mt (mk-table 1 (val/SyncLocal)))
+           (pr0 (mk-adms-v2-seg (list mt) 1 nil 1 1))
+           (eb0 (ext-bytes-from-str (car pr0)))
+           (mc0 (cdr pr0))
+           (open0 (must-ok "g16 open0" (vv/vv-open-lazy eb0 "g16-key" mc0 (vv/vv-cache-new 11))))
+           (vv0 (car (cdr open0)))
+           (vc0 (cdr (cdr open0)))
+           (plen0 (vv/vv-payload-len vv0))
+           (nb0 (sg/adms-v2-block-count plen0))
+           (bm0 (fxshr (fx+ nb0 7) 3))
+           (bm0-len (if (fx< bm0 1) 1 bm0))
+           (want-ov0 (fx+ 128 (fx+ (fx* nb0 4) bm0-len)))
+           (small-pay "z")
+           (small-hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32 67) 1 0 0 1 (len small-pay) 1))
+           (small-raw (must-ok "g16 small" (sg/adms-encode-v2 small-hdr small-pay)))
+           (small-mc (bytes-u32-at small-raw (fx- (len small-raw) 4)))
+           (small-open (must-ok "g16 small open"
+                           (vv/vv-open-lazy (ext-bytes-from-str small-raw) "small-key" small-mc (vv/vv-cache-new 12))))
+           (small-vv (car (cdr small-open)))
+           (eager-open (must-ok "g16 eager" (vv/vv-open-eager-any (ext-bytes-from-str small-raw) (sg/SEG-KIND-ROWS))))
+           (eager-vv (cdr eager-open))
+           (lazy-row (must-ok "g16 lazy row" (vv/vblkresult-val (open-lazy-row eb0 mc0 nil 13))))
+           (lazy-view (cdr lazy-row))
+           (mapped-row (must-ok "g16 mapped row" (vv/vblkresult-val (open-lazy-row eb0 mc0 t 14))))
+           (mapped-view (cdr mapped-row))
+           (mapped-vv (rsv/rowsegview-vv mapped-view))
+           (mapped-pay (vv/vv-payload-len mapped-vv))
+           (mapped-nb (sg/adms-v2-block-count mapped-pay))
+           (mapped-bm (fxshr (fx+ mapped-nb 7) 3))
+           (mapped-bm-len (if (fx< mapped-bm 1) 1 mapped-bm))
+           (mapped-ov (fx+ 128 (fx+ (fx* mapped-nb 4) mapped-bm-len)))
+           (mapped-base (fx+ 64 (fx+ (len (rsv/rowsegview-schema-bytes mapped-view))
+                                     (fx* (vec-len (rsv/rowsegview-tables mapped-view)) 64)))))
+      (and
+        ;; Valid controls: exact heap overhead for empty-schema payload and 1-byte payload.
+        (fx= (vv/vv-heap-overhead vv0) want-ov0)
+        (fx= (vv/vv-heap-overhead small-vv) 133)
+        ;; Boundary: eager views pay zero overhead, pager with 1 block pays 133.
+        (fx= (vv/vv-heap-overhead eager-vv) 0)
+        (not (vv/vv-is-lazy-p eager-vv))
+        (vv/vv-is-lazy-p small-vv)
+        ;; Valid controls: seg keys travel with the lazy view, eager stays empty.
+        (equal (vv/vv-seg-key vv0) "g16-key")
+        (equal (vv/vv-seg-key small-vv) "small-key")
+        (equal (vv/vv-seg-key eager-vv) "")
+        ;; Valid controls: logical bytes equal payload length, heap bytes add overhead.
+        (fx= (rsv/row-seg-logical-bytes lazy-view) (vv/vv-payload-len (rsv/rowsegview-vv lazy-view)))
+        (fx= (rsv/row-seg-logical-bytes mapped-view) mapped-pay)
+        (fx= (rsv/row-seg-heap-bytes mapped-view) (fx+ mapped-base mapped-ov))
+        ;; Boundary: host-mapped heap base includes the 64-byte view header.
+        (fx= (fx- (rsv/row-seg-heap-bytes mapped-view) mapped-ov) mapped-base)
+        (fx> (rsv/row-seg-heap-bytes mapped-view) (rsv/row-seg-heap-bytes lazy-view))))))

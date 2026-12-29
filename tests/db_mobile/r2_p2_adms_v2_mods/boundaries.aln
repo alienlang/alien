@@ -1,0 +1,44 @@
+;;; Manifest prefix, segment kind and envelope-length rejection boundaries.
+
+(module r2_p2_adms_v2_mods.boundaries
+  (import result :as res)
+  (import db_mobile.segment :as sg)
+  (import step_cases.adms_v2_kit :only (must-ok fp32 rep-str))
+  (export g18-segment-boundaries)
+
+  ;; Segment error code of a result, or 0 when it succeeded.
+  (def- (seg-err-of a) ((r (res/Result a sg/SegErr))) -> i64
+    (match r ((res/Ok _) 0) ((res/Err e) (sg/seg-err-code e))))
+
+  ;; Replace byte i of raw with b.
+  (def- seg-set-byte ((raw str) (i i64) (b i64)) -> str
+    (cat (sub raw 0 i) (bytes-byte b) (sub raw (fx+ i 1) (len raw))))
+
+  ;; Group 18: exact prefix, kind and envelope-length boundaries, each beside a valid control.
+  (def g18-segment-boundaries () -> bool
+    (let* ((m (sg/make-manifest 5 2 2 16777216 (fp32 68) 1 0 0 1 nil
+                (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 123456 0 0 0))
+                (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
+           (slot (must-ok "g18 slot" (sg/admn-encode m)))
+           (prefix (sub slot 0 232))
+           ;; The same prefix with generation zero in bytes 8 through 15.
+           (gen0 (cat (sub prefix 0 8) (rep-str (bytes-byte 0) 8 (strbuf-new 8)) (sub prefix 16 232)))
+           (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32 69) 1 0 0 1 2 1))
+           (raw (must-ok "g18 segment" (sg/adms-encode hdr "hi"))))
+      (and
+        ;; The complete prefix decodes. A header alone is short, not a bad header.
+        (fx= (seg-err-of (sg/admn-decode-prefix prefix)) 0)
+        (fx= (seg-err-of (sg/admn-decode-prefix (sub slot 0 96))) 1)
+        ;; Generation zero is refused. Only the refusal counts here, because the prefix decoder folds
+        ;; it into the durability error while the full decoder calls it a bad header. An unknown
+        ;; version is refused too, and nothing past that check looks at the version bytes again.
+        (fx> (seg-err-of (sg/admn-decode-prefix gen0)) 0)
+        (fx> (seg-err-of (sg/admn-decode-prefix (seg-set-byte prefix 4 99))) 0)
+        ;; Kind 255 is a bad kind, while kind 256 is padding above the one-byte kind.
+        (fx= (seg-err-of (sg/adms-header-decode (sub raw 0 80))) 0)
+        (fx= (seg-err-of (sg/adms-header-decode (seg-set-byte raw 8 255))) 5)
+        (fx= (seg-err-of (sg/adms-header-decode (seg-set-byte (seg-set-byte raw 8 0) 9 1))) 8)
+        ;; Length is checked before magic, so 83 bad bytes are short rather than foreign.
+        (fx= (seg-err-of (sg/adms-validate-ext (ext-bytes-from-str raw))) 0)
+        (fx= (seg-err-of (sg/adms-validate-ext
+                           (ext-bytes-from-str (rep-str "X" 83 (strbuf-new 83))))) 1)))))

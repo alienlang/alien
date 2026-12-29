@@ -9,8 +9,8 @@
 (import query.row_seg_view_budgets :only (g-hostile-schema-and-budgets g-exact-budgets))
 (import query.row_seg_view_encode :only (g-m5-fused-ckpt-and-wal-parity g-multi-chunk-ckpt-stack g-zero-table-adrs-v2
     g-v2-text-boundaries))
-(import query.row_seg_view_widths :only (wide-segment-ok tiny-reopen-ok))
-(import query.row_seg_view_lifecycle :only (lifecycle-ok wide-first-ok sparse-ok))
+(import row_seg_view_mods.widths :only (g-wide-20635 g-wide-66560 g-wide-4900 g-tiny-two g-tiny-three g-tiny-five))
+(import row_seg_view_mods.lifecycle :only (g-lifecycle-below-bound g-lifecycle-at-bound g-lifecycle-large g-sparse g-wide-first))
 (import query.row_seg_view_forged :only (g-unknown-directory-table g-lazy-duplicate-keys
     g-raw-bounds g-raw-columns-and-empty-lazy))
 (import query.row_seg_view_merges :only (g-merge-across-blocks g-merge-corrupt-blocks
@@ -30,14 +30,8 @@
     (g-v2-roundtrip-lookup) (g-v1-compat-and-engine) (g-overlay-range-merge) (g-hostile-forged)
     (g-hostile-schema-and-budgets) (g-m5-fused-ckpt-and-wal-parity) (g-multi-chunk-ckpt-stack) (g-zero-table-adrs-v2)
     (g-v2-text-boundaries)
-    ;; 10 to 12: wide segments. 13 to 15: tiny rows of two, three and five columns.
-    (wide-segment-ok 20635) (wide-segment-ok 66560) (wide-segment-ok 4900)
-    (tiny-reopen-ok 2) (tiny-reopen-ok 3) (tiny-reopen-ok 5)
-    ;; 16 to 18: stored widths far below and at the declared bound.
-    (and (lifecycle-ok 100000 200 10 200 t) (lifecycle-ok 1000000 200 10 200 t))
-    (and (lifecycle-ok 4900 3000 4900 500 nil) (lifecycle-ok 4900 900 4900 450 t))
-    (lifecycle-ok 1000000 64 66560 16 t)
-    (sparse-ok) (wide-first-ok)
+    (g-wide-20635) (g-wide-66560) (g-wide-4900) (g-tiny-two) (g-tiny-three) (g-tiny-five)
+    (g-lifecycle-below-bound) (g-lifecycle-at-bound) (g-lifecycle-large) (g-sparse) (g-wide-first)
     ;; 21 and 22: forged CRC-valid ADMS v2 segments.
     (g-unknown-directory-table) (g-lazy-duplicate-keys)
     ;; 23: raw row words at and one step beyond each bound.
