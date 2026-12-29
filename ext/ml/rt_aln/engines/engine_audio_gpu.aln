@@ -1,0 +1,987 @@
+;;; ext/ml/rt_aln/engines/engine_audio_gpu.aln -- Standalone Whisper-large-v3 audio GPU engine.
+;;;
+;;; This is the typed replacement for the seven FFI entry points in ext/ml/audio_gpu. It keeps exact
+;;; plans, statuses, span checks, checkpoint streaming, graph capture and DMA custody, while CUDA,
+;;; cuBLASLt and file effects go through the driver trait in engine_audio_gpu_ops. A thin export-c
+;;; adapter only decodes fixed C records, copies validated input bytes and commits typed outputs
+;;; after a successful call. The module owns no wire verbs, because cuda_core_vision owns those.
+;;;
+;;; A runtime value owns its engines, so stale generation-tagged handles cannot reach a reused slot.
+;;; Fatal CUDA errors latch before any cleanup. Failed drains quarantine every resource, and no
+;;; free runs until completion is proven. Successful graphs and executables stay retained for the
+;;; engine's life. WAV, BPE and CLI text handling are application code, not this engine library.
+
+(module engine_audio_gpu
+  (import engine_audio_gpu_plan :as p)
+  (import engine_audio_gpu_ops :as o)
+  (import audio_gpu_ptx_bundle :as ptx)
+  (import json :as json)
+  (import crypto_stream :as cs)
+  (import result :as res)
+  (import ml.bin_codec :as bc)
+  (export AgSlot make-agslot agslot-eng agslot-with-eng agslot-gen agslot-with-gen AgRt make-agrt agrt-world agrt-with-world agrt-global agrt-with-global agrt-slots agrt-with-slots agrt-next-gen agrt-with-next-gen agrt-rc agrt-with-rc agrt-error agrt-with-error agrt-out agrt-with-out AgBound make-agbound agbound-spec agbound-with-spec agbound-off0 agbound-with-off0 agbound-off1 agbound-with-off1 AgLoad make-agload agload-cx agload-with-cx agload-sha agload-with-sha agload-wrote agload-with-wrote agload-rc agload-with-rc agload-fd agload-with-fd ag-rt ag-engine-state ag-mark-busy ag-plan-compute ag-engine-create ag-engine-destroy ag-engine-load-model ag-engine-mel-global-max ag-engine-transcribe ag-engine-transcribe-features-bench)
+
+  ;; ---- runtime and replies ----
+
+  ;; One occupied engine slot and the generation in its handle.
+  (struct AgSlot (eng o/AgEng) (gen int))
+  ;; Runtime state and the last call's status, diagnostic and typed output.
+  (struct (AgRt w) (world w) (global o/AgGlobal) (slots (vec (? AgSlot))) (next-gen int) (rc i64)
+          (error p/AgError) (out any))
+  ;; Fresh runtime over driver state.
+  (def (ag-rt w) ((world w)) -> (AgRt w)
+    (make-agrt world (o/ag-global-new) (vec-make 64 nil) 1 0 (p/ag-no-error) nil))
+  ;; Runtime with a new reply.
+  (def- (say w) ((rt (AgRt w)) (rc i64) (err p/AgError) (out any)) -> (AgRt w)
+    (agrt-with-out (agrt-with-error (agrt-with-rc rt rc) err) out))
+  ;; Caller-error reply.
+  (def- (bad w) ((rt (AgRt w)) (rc i64) (msg str)) -> (AgRt w)
+    (say rt rc (p/ag-error rc 1 0 1 0 0 msg) nil))
+  ;; Aliased-error reply that an adapter must not write.
+  (def- (bad-unwritable w) ((rt (AgRt w))) -> (AgRt w) (say rt -1 (p/ag-error-unwritable -1) nil))
+  ;; Slot index for a generation-tagged handle, or negative one.
+  (def- (slot-of w) ((rt (AgRt w)) (h int)) -> i64
+    (let ((i (p/ag-fix (mod h 256))))
+      (if (or (<= h 0) (fx>= i 64)) -1
+        (let ((s (at (agrt-slots rt) i)))
+          (cond ((null s) -1) ((= (agslot-gen s) (/ h 256)) i) (t -1))))))
+  ;; Engine for inspection, or nil for a stale handle.
+  (def (ag-engine-state w) ((rt (AgRt w)) (h int)) -> (? o/AgEng)
+    (let ((i (slot-of rt h)))
+      (if (fx< i 0) nil (let ((s (at (agrt-slots rt) i))) (if (null s) nil (agslot-eng s))))))
+  ;; Marks an engine busy for an adapter's native call, preserving the public busy status.
+  (def (ag-mark-busy w) ((rt (AgRt w)) (h int) (busy bool)) -> (AgRt w)
+    (let ((i (slot-of rt h)))
+      (if (fx< i 0) rt
+        (let ((s (at (agrt-slots rt) i)))
+          (if (null s) rt
+            (agrt-with-slots rt (put (agrt-slots rt) i
+                                     (agslot-with-eng s (o/ageng-with-busy (agslot-eng s) busy)))))))))
+  ;; Stores a finished context back into its slot.
+  (def- (store w) ((rt (AgRt w)) (i i64) (s AgSlot) (c (o/AgCx w))) -> (AgRt w)
+    (make-agrt (o/agcx-world c) (o/agcx-global c)
+               (put (agrt-slots rt) i (agslot-with-eng s (o/ageng-with-busy (o/agcx-eng c) nil)))
+               (agrt-next-gen rt) (agrt-rc rt) (agrt-error rt) (agrt-out rt)))
+
+  ;; ---- plan entry point ----
+
+  ;; Computes the canonical arena plan after exact descriptor and error-span checks.
+  (def (ag-plan-compute w) ((rt (AgRt w)) (cfg p/AgCfg) (desc int) (out int) (err int)) -> (AgRt w)
+    (let ((spans (list (p/make-agspan desc 64) (p/make-agspan out 256))))
+      (cond
+        ((not (p/ag-err-safe err spans)) (bad-unwritable rt))
+        ((not (p/ag-spans-disjoint spans)) (bad rt -1 "null, invalid or overlapping cfg/out_plan"))
+        (t (let ((rc (p/ag-validate-cfg cfg)))
+             (if (not (fx= rc 0)) (bad rt rc "invalid AgConfig")
+               (say rt 0 (p/ag-no-error) (p/ag-compute-plan cfg))))))))
+
+  ;; ---- custody ----
+
+  ;; Adds reserved bytes to quarantine once.
+  (def- (quarantine w) ((c (o/AgCx w))) -> (o/AgCx w)
+    (let* ((e (o/agcx-eng c)) (d (p/agcfg-device (o/ageng-cfg e))) (g (o/agcx-global c))
+           (dev (o/ag-dev-state g d))
+           (g1 (if (o/ageng-held e)
+                 (o/ag-with-dev g d (o/agdev-with-quarantined dev (+ (o/agdev-quarantined dev)
+                                                                      (o/ageng-reserved e)))) g)))
+      (o/ag-eng! (o/agcx-with-global c g1)
+                 (o/ageng-with-held (o/ageng-with-dma e (p/ag-dma-quarantine)) nil))))
+  ;; Runs a command only when a typed condition holds.
+  (def- (run-if w !e :where (o/AgDriver w !e)) ((ok bool) (cmd o/AgCmd) (c (o/AgCx w))) -> (o/AgCx w) !e
+    (if ok (o/ag-run cmd c) c))
+  ;; Drops records carrying one graph handle so freed graphs never double-destroy.
+  (def- drop-graph ((xs (list o/AgGraphRec)) (g int)) -> (list o/AgGraphRec)
+    (cond ((null xs) nil) ((= (o/aggraphrec-graph (car xs)) g) (drop-graph (cdr xs) g))
+          (t (cons (car xs) (drop-graph (cdr xs) g)))))
+  ;; Clears the executable of one graph record after it was deleted.
+  (def- clear-exec ((xs (list o/AgGraphRec)) (g int)) -> (list o/AgGraphRec)
+    (cond ((null xs) nil) ((= (o/aggraphrec-graph (car xs)) g)
+                           (cons (o/aggraphrec-with-exec (car xs) 0) (clear-exec (cdr xs) g)))
+          (t (cons (car xs) (clear-exec (cdr xs) g)))))
+  ;; Destroys retained graphs in reverse order, stopping at the first failure.
+  (def- (destroy-graphs w !e :where (o/AgDriver w !e)) ((enc bool) (xs (list o/AgGraphRec)) (c (o/AgCx w)))
+    -> (o/AgCx w) !e
+    (if (or (null xs) (not (fx= (o/agcx-st c) 0))) c
+      (let* ((x (car xs))
+             (a (run-if (> (o/aggraphrec-exec x) 0) (o/CuGraphExecDel (o/aggraphrec-exec x)) c))
+             (a1 (if (fx= (o/agcx-st a) 0)
+                   (o/ag-eng! a (if enc
+                                    (o/ageng-with-enc-graphs (o/agcx-eng a)
+                                                             (clear-exec (o/ageng-enc-graphs (o/agcx-eng a)) (o/aggraphrec-graph x)))
+                                    (o/ageng-with-graphs (o/agcx-eng a)
+                                                         (clear-exec (o/ageng-graphs (o/agcx-eng a)) (o/aggraphrec-graph x))))) a))
+             (b (run-if (and (fx= (o/agcx-st a1) 0) (> (o/aggraphrec-graph x) 0)) (o/CuGraphDel (o/aggraphrec-graph x)) a1))
+             (d (if (fx= (o/agcx-st b) 0)
+                  (o/ag-eng! b (if enc
+                                   (o/ageng-with-enc-graphs (o/agcx-eng b)
+                                                            (drop-graph (o/ageng-enc-graphs (o/agcx-eng b)) (o/aggraphrec-graph x)))
+                                   (o/ageng-with-graphs (o/agcx-eng b)
+                                                        (drop-graph (o/ageng-graphs (o/agcx-eng b)) (o/aggraphrec-graph x))))) b)))
+        (destroy-graphs enc (cdr xs) d))))
+  ;; Destroys one nonzero handle through a command chosen by kind.
+  (def- (destroy-one w !e :where (o/AgDriver w !e)) ((kind i64) (h int) (c (o/AgCx w))) -> (o/AgCx w) !e
+    (if (or (= h 0) (not (fx= (o/agcx-st c) 0))) c
+      (o/ag-run (cond ((fx= kind 0) (o/CuEventDel h)) ((fx= kind 1) (o/CuModUnload h))
+                      ((fx= kind 2) (o/LtDestroy h)) ((fx= kind 3) (o/CuStreamDel h))
+                      ((fx= kind 4) (o/CuHostFree h)) (t (o/CuMemFree h))) c)))
+  ;; Drains in-flight work or quarantines it.
+  (def- (drain w !e :where (o/AgDriver w !e)) ((current bool) (d i64) (c (o/AgCx w))) -> (o/AgCx w) !e
+    (let ((e (o/agcx-eng c)))
+      (cond
+        ((not (fx= (o/ageng-dma e) (p/ag-dma-in-flight))) c)
+        ((or (not current) (= (o/ageng-stream e) 0) (o/ag-latched (o/agcx-global c) d)) (quarantine c))
+        (t (let (((x (o/AgCx w)) (o/ag-run (o/CuStreamSync (o/ageng-stream e)) c)))
+             (if (fx= (o/agcx-st x) 0) (o/ag-eng! x (o/ageng-with-dma (o/agcx-eng x) (p/ag-dma-drained)))
+               (quarantine (o/agcx-with-global x (o/ag-lose-device (o/agcx-global x) d)))))))))
+  ;; Shared create-failure and destroy unwind. Only a proven drain permits any free.
+  (def- (unwind w !e :where (o/AgDriver w !e)) ((c0 (o/AgCx w)) (current bool)) -> (o/AgCx w) !e
+    (let* ((e (o/agcx-eng c0)) (d (p/agcfg-device (o/ageng-cfg e)))
+           (has (or (> (o/ageng-slab e) 0) (> (o/ageng-host e) 0) (> (o/ageng-stream e) 0)
+                    (> (o/ageng-lt e) 0) (> (o/ageng-module e) 0) (not (null (o/ageng-graphs e)))
+                    (not (null (o/ageng-enc-graphs e))) (> (o/ageng-ev-start e) 0)
+                    (> (o/ageng-ev-stop e) 0)))
+           (c (o/ag-clear c0))
+           (drained (drain current d c)))
+      (if (or (fx= (o/ageng-dma (o/agcx-eng drained)) (p/ag-dma-quarantine))
+              (and (not current) has) (and (or has (o/ageng-retained e)) (o/ag-latched (o/agcx-global drained) d)))
+        (quarantine drained)
+        (let* ((a (destroy-graphs t (reverse (o/ageng-enc-graphs (o/agcx-eng drained))) drained))
+               (b (destroy-graphs nil (reverse (o/ageng-graphs (o/agcx-eng a))) a))
+               (x1 (destroy-one 0 (o/ageng-ev-stop (o/agcx-eng b)) b))
+               (x2 (destroy-one 0 (o/ageng-ev-start (o/agcx-eng x1)) x1))
+               (x3 (if (fx= (o/agcx-st x2) 0) (o/ag-destroy-lt x2) x2))
+               (x4 (destroy-one 1 (o/ageng-module (o/agcx-eng x3)) x3))
+               (x5 (destroy-one 2 (o/ageng-lt (o/agcx-eng x4)) x4))
+               (x6 (destroy-one 3 (o/ageng-stream (o/agcx-eng x5)) x5))
+               (x7 (destroy-one 4 (o/ageng-host (o/agcx-eng x6)) x6))
+               (x8 (destroy-one 5 (o/ageng-slab (o/agcx-eng x7)) x7))
+               (x9 (run-if (and (fx= (o/agcx-st x8) 0) (o/ageng-retained (o/agcx-eng x8)))
+                           (o/CuPrimRelease (o/ageng-cudev (o/agcx-eng x8))) x8)))
+          (if (not (fx= (o/agcx-st x9) 0))
+            (quarantine (o/agcx-with-global x9 (o/ag-lose-device (o/agcx-global x9) d)))
+            (let* ((eng (o/agcx-eng x9)) (dev (o/ag-dev-state (o/agcx-global x9) d))
+                   (g (if (o/ageng-held eng)
+                        (o/ag-with-dev (o/agcx-global x9) d
+                                       (o/agdev-with-admitted dev
+                                                              (p/ag-max-int 0 (- (o/agdev-admitted dev)
+                                                                                 (o/ageng-reserved eng)))))
+                        (o/agcx-global x9))))
+              (o/ag-eng! (o/agcx-with-global x9 g)
+                         (o/ageng-with-held (o/ageng-with-retained eng nil) nil))))))))
+
+  ;; ---- creation ----
+
+  ;; Resolves kernels from i onward and rejects local memory.
+  (def- (resolve-kernels w !e :where (o/AgDriver w !e)) ((i i64) (c (o/AgCx w))) -> (o/AgCx w) !e
+    (cond
+      ((or (fx>= i 61) (not (fx= (o/agcx-st c) 0))) c)
+      ((and (fx= i 17) (fx< (o/ageng-arch (o/agcx-eng c)) 90)) (resolve-kernels (fx+ i 1) c))
+      (t
+       (let* ((a (o/ag-drv (o/CuModFn (o/ageng-module (o/agcx-eng c)) (at (p/ag-kernel-names) i)) c))
+              (fn (o/ag-made a))
+              (b (o/ag-eng! a (o/ageng-with-fns (o/agcx-eng a) (put (o/ageng-fns (o/agcx-eng a)) i fn))))
+              (d (o/ag-drv (o/CuFuncGetAttr 3 fn) b)))
+         (if (and (fx= (o/agcx-st d) 0) (not (= (o/ag-vint d) 0)))
+           (o/agcx-with-st d -4) (resolve-kernels (fx+ i 1) d))))))
+  ;; Loads the Pure-Alien PTX bundle and configures Hopper attention.
+  (def- (load-ptx w !e :where (o/AgDriver w !e)) ((c (o/AgCx w))) -> (o/AgCx w) !e
+    (let* ((a (o/ag-drv (o/CuModLoad (ptx/emit-full-ptx-for-arch (o/ageng-arch (o/agcx-eng c)))) c))
+           (b (o/ag-eng! a (o/ageng-with-module (o/agcx-eng a) (o/ag-made a))))
+           (d (resolve-kernels 0 b)))
+      (if (or (not (fx= (o/agcx-st d) 0)) (fx< (o/ageng-arch (o/agcx-eng d)) 90)) d
+        (let* ((fn (at (o/ageng-fns (o/agcx-eng d)) 17)) (e (o/ag-drv (o/CuFuncGetAttr 4 fn) d))
+               (regs (p/ag-fix (o/ag-vint e))) (pool (fxand (fx+ regs 7) -8)))
+          (if (and (fx= (o/agcx-st e) 0) (not (and (fx>= pool 168) (fx<= pool 170))))
+            (o/agcx-with-st e -4) (o/ag-drv (o/CuFuncSetAttr fn 8 114752) e))))))
+  ;; Finds a retained graph record.
+  (def- find-graph ((xs (list o/AgGraphRec)) (b i64) (bm i64)) -> (? o/AgGraphRec)
+    (cond ((null xs) nil)
+          ((and (fx= (o/aggraphrec-bucket (car xs)) b) (fx= (o/aggraphrec-beams (car xs)) bm)
+                (o/aggraphrec-valid (car xs))) (car xs))
+          (t (find-graph (cdr xs) b bm))))
+  ;; Decoder steps captured into one graph.
+  (def- (capture-steps w !e :where (o/AgDriver w !e)) ((b i64) (bm i64) (n i64) (c (o/AgCx w)))
+    -> (o/AgCx w) !e
+    (if (or (fx<= n 0) (not (fx= (o/agcx-st c) 0))) c
+      (capture-steps b bm (fx- n 1) (o/ag-run-step b bm c))))
+  ;; Captures, audits and instantiates one decoder or encoder graph.
+  (def- (capture-one w !e :where (o/AgDriver w !e)) ((enc bool) (b i64) (bm i64) (c0 (o/AgCx w))) -> (o/AgCx w) !e
+    (let* ((a (o/ag-drv (o/CuCaptureBegin (o/ageng-stream (o/agcx-eng c0)) 1) (o/ag-in-flight c0)))
+           (body
+             (cond
+               ((not (fx= (o/agcx-st a) 0)) a)
+               (enc (o/ag-run-encoder b b a))
+               (t
+                (capture-steps b bm (p/ag-effective-burst (p/agcfg-burst (o/ageng-cfg (o/agcx-eng a)))) a))))
+           (old (o/agcx-st body))
+           (ended (run-if (fx= (o/agcx-st a) 0) (o/CuCaptureEnd (o/ageng-stream (o/agcx-eng body))) body))
+           (g (if (fx= (o/agcx-st ended) 0) (o/ag-vint ended) 0))
+           (rec (o/make-aggraphrec b (if enc 0 bm) g 0 nil))
+           (kept (if (> g 0)
+                   (o/ag-eng! ended (if enc
+                                      (o/ageng-with-enc-graphs (o/agcx-eng ended)
+                                                               (append (o/ageng-enc-graphs (o/agcx-eng ended)) (list rec)))
+                                      (o/ageng-with-graphs (o/agcx-eng ended)
+                                                           (append (o/ageng-graphs (o/agcx-eng ended)) (list rec)))))
+                   ended))
+           (checked (cond
+                      ((not (fx= old 0)) (o/agcx-with-st kept old))
+                      ((not (fx= (o/agcx-st kept) 0)) kept)
+                      (enc (let ((x (o/ag-audit-graph g 0 kept)))
+                             (if (fx= (o/agcx-st x) 0) (o/ag-audit-encoder g b x) x)))
+                      (t (o/ag-audit-graph g 0 kept)))))
+      ;; A failed graph stays listed so unwind frees it exactly once. Immediate delete here
+      ;; could skip on a fatal latch yet drop the record, or double-delete after a 999 pair.
+      (if (not (fx= (o/agcx-st checked) 0))
+        checked
+        (let* ((i (o/ag-drv (o/CuGraphInst g) checked)) (exec (o/ag-made i)) (done (o/aggraphrec-with-valid (o/aggraphrec-with-exec rec exec) (fx= (o/agcx-st i) 0))))
+          (if (fx= (o/agcx-st i) 0)
+            (o/ag-eng! i (if enc
+                           (o/ageng-with-enc-graphs (o/agcx-eng i) (append (drop-last (o/ageng-enc-graphs (o/agcx-eng i))) (list done)))
+                           (o/ageng-with-graphs (o/agcx-eng i) (append (drop-last (o/ageng-graphs (o/agcx-eng i))) (list done)))))
+            i)))))
+  ;; List without its final graph record.
+  (def- drop-last ((xs (list o/AgGraphRec))) -> (list o/AgGraphRec)
+    (if (or (null xs) (null (cdr xs))) nil (cons (car xs) (drop-last (cdr xs)))))
+  ;; Captures decoder graphs for buckets.
+  (def- (capture-decoders w !e :where (o/AgDriver w !e)) ((bs (list i64)) (c (o/AgCx w))) -> (o/AgCx w) !e
+    (if (or (null bs) (not (fx= (o/agcx-st c) 0))) c
+      (let* ((a (capture-one nil (car bs) 1 c)) (m (p/agcfg-max-beams (o/ageng-cfg (o/agcx-eng a))))
+             (b (if (fx> m 1) (capture-one nil (car bs) m a) a)))
+        (capture-decoders (cdr bs) b))))
+  ;; Captures encoder graphs for buckets.
+  (def- (capture-encoders w !e :where (o/AgDriver w !e)) ((bs (list i64)) (c (o/AgCx w))) -> (o/AgCx w) !e
+    (if (or (null bs) (not (fx= (o/agcx-st c) 0))) c
+      (capture-encoders (cdr bs) (capture-one t (car bs) 0 c))))
+  ;; Launches retained graph executables once.
+  (def- (warm-graphs w !e :where (o/AgDriver w !e)) ((xs (list o/AgGraphRec)) (c (o/AgCx w))) -> (o/AgCx w) !e
+    (if (or (null xs) (not (fx= (o/agcx-st c) 0))) c
+      (warm-graphs (cdr xs)
+                   (o/ag-drv (o/CuGraphLaunch (o/aggraphrec-exec (car xs)) (o/ageng-stream (o/agcx-eng c)))
+                             (o/ag-in-flight c)))))
+  ;; Zeroes and drains the whole slab.
+  (def- (zero-slab w !e :where (o/AgDriver w !e)) ((c (o/AgCx w))) -> (o/AgCx w) !e
+    (o/ag-sync (o/ag-memset (o/ageng-slab (o/agcx-eng c)) (o/ag-slab-bytes (o/agcx-eng c)) c)))
+  ;; Destroys timing events after plan building.
+  (def- (drop-events w !e :where (o/AgDriver w !e)) ((c (o/AgCx w))) -> (o/AgCx w) !e
+    (let* ((a (destroy-one 0 (o/ageng-ev-stop (o/agcx-eng c)) c))
+           (b (if (fx= (o/agcx-st a) 0) (o/ag-eng! a (o/ageng-with-ev-stop (o/agcx-eng a) 0)) a))
+           (d (destroy-one 0 (o/ageng-ev-start (o/agcx-eng b)) b)))
+      (if (fx= (o/agcx-st d) 0) (o/ag-eng! d (o/ageng-with-ev-start (o/agcx-eng d) 0)) d)))
+  ;; Warmup and graph phase of creation.
+  (def- (create-warm w !e :where (o/AgDriver w !e)) ((c0 (o/AgCx w))) -> (o/AgCx w) !e
+    (let* ((bs (p/ag-batch-buckets (p/agcfg-max-batch (o/ageng-cfg (o/agcx-eng c0)))))
+           (a (zero-slab c0)) (b (o/ag-build-lt a)) (d (if (fx= (o/agcx-st b) 0) (drop-events b) b))
+           (e (zero-slab d)) (f (o/ag-init-mel e))
+           (g (if (fx>= (o/ageng-arch (o/agcx-eng f)) 90) (o/ag-encode-tmaps bs 0 f) f))
+           (h (o/ag-sync (o/ag-warm-lt g))) (i (capture-decoders bs h)) (j (capture-encoders bs i))
+           (k (warm-graphs (o/ageng-graphs (o/agcx-eng j)) j))
+           (l (warm-graphs (o/ageng-enc-graphs (o/agcx-eng k)) k))
+           (work (o/ag-slab-at l (o/ag-word l 16)))
+           (ms (+ (+ work (o/ag-word l 19)) (o/ag-word l 21)))
+           (m (o/ag-htod (o/ag-slab-at l (o/ag-word l 6)) 33554432 (u8-vec-make 4096 0) l))
+           (n (o/ag-launch-init (o/ag-p m 14) (p/ag-neg-1e30-bits) 1 m))
+           (x (o/ag-launch-stft ms 0 (o/ag-p n 14) 400 0 0 0 0 1 0 1 n))
+           (y (o/ag-launch-mel-norm ms (o/ag-p x 14) 0 1 (o/ag-slab-at x (o/ag-word x 18)) 0 1 0 x))
+           (z (o/ag-sync (o/ag-launch-beam-final 1 1 1065353216 y)))
+           (u (o/ag-memset (o/ag-p z 5) 128 z)) (v (o/ag-memset (o/ag-p u 6) 640 u)))
+      (o/ag-sync (o/ag-memset (o/ag-p v 7) 16 v))))
+
+  ;; Status for a failed context, preserving specific negative engine errors.
+  (def- (failure-code w) ((c (o/AgCx w))) -> i64
+    (let ((d (p/agcfg-device (o/ageng-cfg (o/agcx-eng c)))))
+      (cond
+        ((or (o/ag-latched (o/agcx-global c) d)
+             (fx= (o/ageng-dma (o/agcx-eng c)) (p/ag-dma-quarantine))) -200)
+        ((fx< (o/agcx-st c) 0) (if (fx= (o/agcx-st c) -1) -90 (o/agcx-st c)))
+        (t -90))))
+  ;; Diagnostic for a driver failure.
+  (def- (driver-error w) ((c (o/AgCx w)) (code i64) (msg str)) -> p/AgError
+    (p/ag-error code (cond ((fx= code -200) 4) ((fx= code -4) 1) (t 3)) (o/ageng-dma (o/agcx-eng c))
+                (if (or (o/agcx-inside c)
+                        (o/ag-latched (o/agcx-global c) (p/agcfg-device (o/ageng-cfg (o/agcx-eng c))))) 0 1)
+                (o/agcx-worst c) 0 msg))
+  ;; Admits reserved bytes if cap and latch allow it. Status zero means admitted.
+  (def- (admit w) ((c (o/AgCx w)) (need int) (want int)) -> (o/AgCx w)
+    (let* ((d (p/agcfg-device (o/ageng-cfg (o/agcx-eng c)))) (dev (o/ag-dev-state (o/agcx-global c) d))
+           (cap (if (= (o/agdev-cap dev) 0) want (o/agdev-cap dev))))
+      (cond
+        ((o/ag-latched (o/agcx-global c) d) (o/agcx-with-st c -200))
+        ((> need (- cap (o/agdev-admitted dev))) (o/agcx-with-st c -10))
+        (t (o/ag-eng! (o/agcx-with-global c (o/ag-with-dev (o/agcx-global c) d
+                                                           (o/agdev-with-admitted (o/agdev-with-cap dev cap)
+                                                                                  (+ (o/agdev-admitted dev) need))))
+                      (o/ageng-with-held (o/ageng-with-reserved (o/agcx-eng c) need) t))))))
+  ;; Allocates driver resources and runs the full pre-ready warmup.
+  (def- (create-gpu w !e :where (o/AgDriver w !e)) ((c0 (o/AgCx w))) -> (o/AgCx w) !e
+    (let* ((a (o/ag-drv (o/CuPrimRetain (o/ageng-cudev (o/agcx-eng c0))) c0))
+           (b (o/ag-eng! a (o/ageng-with-retained (o/ageng-with-ctx (o/agcx-eng a) (o/ag-made a))
+                                                  (fx= (o/agcx-st a) 0))))
+           (d (if (fx= (o/agcx-st b) 0) (o/ag-enter b) b))
+           (e (o/ag-drv (o/CuMemAlloc (o/ag-word d 24)) d))
+           (f (o/ag-eng! e (o/ageng-with-slab (o/agcx-eng e) (o/ag-made e))))
+           (g (o/ag-drv (o/CuHostAlloc (o/ag-word f 25)) f))
+           (h (o/ag-eng! g (o/ageng-with-host (o/agcx-eng g) (o/ag-made g))))
+           (i (o/ag-drv (o/CuStreamNew) h)) (j (o/ag-eng! i (o/ageng-with-stream (o/agcx-eng i) (o/ag-made i))))
+           (k (o/ag-drv (o/LtCreate) j)) (l (o/ag-eng! k (o/ageng-with-lt (o/agcx-eng k) (o/ag-made k))))
+           (m (o/ag-drv (o/CuEventNew) l))
+           (n (o/ag-eng! m (o/ageng-with-ev-start (o/agcx-eng m) (o/ag-made m))))
+           (x (o/ag-drv (o/CuEventNew) n))
+           (y (o/ag-eng! x (o/ageng-with-ev-stop (o/agcx-eng x) (o/ag-made x))))
+           (z (load-ptx y)))
+      (create-warm z)))
+  ;; First empty slot at or after i.
+  (def- empty-slot ((xs (vec (? AgSlot))) (i i64)) -> i64
+    (cond ((fx>= i 64) -1) ((null (at xs i)) i) (t (empty-slot xs (fx+ i 1)))))
+  ;; Creates, warms and registers one engine, or unwinds or quarantines every partial resource.
+  (def (ag-engine-create w !e :where (o/AgDriver w !e))
+    ((rt (AgRt w)) (cfg p/AgCfg) (expected p/AgPlan) (desc int) (plan-addr int) (out int) (err int))
+    -> (AgRt w) !e
+    (let ((spans (list (p/make-agspan desc 64) (p/make-agspan plan-addr 256) (p/make-agspan out 8))))
+      (cond
+        ((not (p/ag-err-safe err spans)) (bad-unwritable rt))
+        ((not (p/ag-spans-disjoint spans)) (bad rt -1 "null, invalid or overlapping create buffers"))
+        ((not (fx= (p/ag-validate-cfg cfg) 0)) (bad rt (p/ag-validate-cfg cfg) "invalid AgConfig"))
+        ((not (p/ag-plan-equal expected (p/ag-compute-plan cfg))) (bad rt -12 "expected_plan mismatch"))
+        ((not (fx= (fxand (p/agcfg-opts cfg) 1) 0)) (bad rt -4 "FP8 linear pipeline not enabled"))
+        ((not (fx= (fxand (p/agcfg-opts cfg) 2) 0)) (bad rt -4 "fast FP32 logits not enabled"))
+        ((o/agglobal-proc-fatal (agrt-global rt))
+         (say rt -200 (p/ag-error -200 4 0 0 0 0 "process CUDA fatal latch active") nil))
+        ((fx< (empty-slot (agrt-slots rt) 0) 0) (bad rt -4 "engine table full"))
+        (t
+         (let* ((plan (p/ag-compute-plan cfg)) (c0 (o/ag-cx (agrt-world rt) (agrt-global rt) (o/ag-eng-blank cfg plan)))
+                (a (o/ag-drv (o/CuInit) c0)) (b (o/ag-drv (o/CuDevCount) a)) (count (o/ag-vint b))
+                (d (p/agcfg-device cfg)))
+           (cond
+             ((not (fx= (o/agcx-st b) 0))
+              (let ((code (failure-code b)))
+                (say (agrt-with-global (agrt-with-world rt (o/agcx-world b)) (o/agcx-global b)) code
+                     (driver-error b code "CUDA initialization failed") nil)))
+             ((or (fx< d 0) (>= d count) (fx>= d 16))
+              (bad (agrt-with-world rt (o/agcx-world b)) -1 "invalid CUDA device_id"))
+             ((o/ag-latched (o/agcx-global b) d)
+              (say (agrt-with-world rt (o/agcx-world b)) -200
+                   (p/ag-error -200 4 0 0 0 0 "CUDA fatal latch active") nil))
+             (t
+              (let* ((g (o/ag-drv (o/CuDevGet d) b)) (cudev (p/ag-fix (o/ag-vint g)))
+                     (h (o/ag-eng! g (o/ageng-with-cudev (o/agcx-eng g) cudev)))
+                     (i (o/ag-drv (o/CuDevAttr 75 cudev) h)) (major (p/ag-fix (o/ag-vint i)))
+                     (j (o/ag-drv (o/CuDevAttr 76 cudev) i)) (minor (p/ag-fix (o/ag-vint j)))
+                     (k (o/ag-drv (o/CuDevAttr 16 cudev) j)) (sms (p/ag-fix (o/ag-vint k)))
+                     (l (o/ag-drv (o/CuDevTotal cudev) k)) (total (o/ag-vint l))
+                     (arch (fx+ (fx* major 10) minor))
+                     (m (o/ag-eng! l (o/ageng-with-sms (o/ageng-with-arch (o/agcx-eng l) arch) sms)))
+                     (need (+ (o/ag-word m 24) (o/ag-word m 25)))
+                     (req (p/agcfg-quarantine-cap cfg))
+                     (want (if (> req 0) req (p/ag-min-int total (p/ag-max-int (/ total 2) need))))
+                     (dev (o/ag-dev-state (o/agcx-global m) d)))
+                (cond
+                  ((not (fx= (o/agcx-st m) 0))
+                   (let ((code (failure-code m)))
+                     (say (agrt-with-global (agrt-with-world rt (o/agcx-world m)) (o/agcx-global m)) code
+                          (driver-error m code "device query failed") nil)))
+                  ((not (or (fx= arch 80) (fx= arch 90)))
+                   (say (agrt-with-world rt (o/agcx-world m)) -11
+                        (p/ag-error -11 1 0 1 0 arch "only sm_80 and sm_90a supported") nil))
+                  ((and (not (= (o/agdev-cap dev) 0)) (> req 0) (not (= (o/agdev-cap dev) req)))
+                   (bad (agrt-with-world rt (o/agcx-world m)) -1 "conflicting quarantine cap"))
+                  (t
+                   (let ((adm (admit m need want)))
+                     (if (not (fx= (o/agcx-st adm) 0))
+                       (say (agrt-with-global (agrt-with-world rt (o/agcx-world adm)) (o/agcx-global adm))
+                            (o/agcx-st adm)
+                            (p/ag-error (o/agcx-st adm) (if (fx= (o/agcx-st adm) -200) 4 1) 0
+                                        (if (fx= (o/agcx-st adm) -200) 0 1) 0 0
+                                        "quarantine budget exhausted or context lost") nil)
+                       (let* ((built (create-gpu adm)) (st (o/agcx-st built)))
+                         (if (fx= st 0)
+                           (let ((done (o/ag-leave built)))
+                             (if (not (fx= (o/agcx-st done) 0))
+                               (let* ((uw (unwind done nil)) (code -200))
+                                 (say (agrt-with-global (agrt-with-world rt (o/agcx-world uw)) (o/agcx-global uw))
+                                      code (driver-error uw code "context restoration failed") nil))
+                               (let ((i (empty-slot (agrt-slots rt) 0)) (gen (agrt-next-gen rt)))
+                                 (say (make-agrt (o/agcx-world done) (o/agcx-global done)
+                                                 (put (agrt-slots rt) i (make-agslot (o/agcx-eng done) gen))
+                                                 (+ gen 1) 0 (p/ag-no-error) (+ (* gen 256) i))
+                                      0 (p/ag-no-error) (+ (* gen 256) i)))))
+                           (let* ((uw (unwind built (o/agcx-inside built)))
+                                  (left (o/ag-leave (o/agcx-with-st uw st))) (code (failure-code left)))
+                             (say (agrt-with-global (agrt-with-world rt (o/agcx-world left)) (o/agcx-global left))
+                                  code (driver-error left code "engine creation failed") nil))))))))))))))))
+  ;; Destroys an engine. Fatal or unproven custody retains the slot and quarantines its bytes.
+  (def (ag-engine-destroy w !e :where (o/AgDriver w !e)) ((rt (AgRt w)) (h int) (err int)) -> (AgRt w) !e
+    (cond
+      ((and (not (= err 0)) (not (p/ag-range-valid err 160))) (bad-unwritable rt))
+      ((= h 0) (say rt 0 (p/ag-no-error) nil))
+      (t
+       (let ((i (slot-of rt h)))
+         (if (fx< i 0)
+           (bad rt -1 "stale engine handle")
+           (let ((s (at (agrt-slots rt) i)))
+             (cond
+               ((null s) (bad rt -1 "stale engine handle"))
+               ((o/ageng-busy (agslot-eng s))
+                (bad rt -5 "engine busy during destroy"))
+               (t
+                (let* ((c0 (o/ag-cx (agrt-world rt) (agrt-global rt) (agslot-eng s)))
+                       (a (o/ag-enter c0)) (uw (unwind a (o/agcx-inside a)))
+                       (left (o/ag-leave uw))
+                       (lost (or (fx= (o/ageng-dma (o/agcx-eng left)) (p/ag-dma-quarantine))
+                                 (o/ag-latched (o/agcx-global left)
+                                               (p/agcfg-device (o/ageng-cfg (o/agcx-eng left))))
+                                 (not (fx= (o/agcx-st left) 0)))))
+                  (if lost
+                    (say (store rt i s left) -200
+                         (driver-error left -200 "destroy quarantined unproven resources") nil)
+                    (say (make-agrt (o/agcx-world left) (o/agcx-global left) (put (agrt-slots rt) i nil)
+                                    (agrt-next-gen rt) 0 (p/ag-no-error) nil)
+                         0 (p/ag-no-error) nil)))))))))))
+
+  ;; ---- shared operation state ----
+
+  ;; Finds a live slot or returns a negative status in a pair-like vector.
+  (def- (live-slot w) ((rt (AgRt w)) (h int)) -> i64 (slot-of rt h))
+  ;; Preflight status for busy, fatal, poisoned and loaded state.
+  (def- state-status ((g o/AgGlobal) (e o/AgEng) (need-loaded bool)) -> i64
+    (cond
+      ((o/ageng-busy e) -5)
+      ((o/ag-latched g (p/agcfg-device (o/ageng-cfg e))) -200)
+      ((o/ageng-poisoned e) -100)
+      ((and need-loaded (not (o/ageng-loaded e))) -6)
+      (t 0)))
+  ;; Diagnostic class for a preflight status.
+  (def- state-class ((rc i64)) -> i64 (cond ((fx= rc -200) 4) ((fx= rc -100) 3) (t 1)))
+  ;; Restored flag for a preflight status. One rule everywhere: lost never reports restored.
+  (def- state-restored ((rc i64)) -> i64 (if (fx= rc -200) 0 1))
+  ;; Probes one nonfatal failure and escalates an unexpected query error.
+  (def- (probe w !e :where (o/AgDriver w !e)) ((st i64) (d i64) (c (o/AgCx w))) -> (o/AgCx w) !e
+    (if (or (fx= st 0) (not (o/agcx-inside c)) (o/ag-latched (o/agcx-global c) d)) c
+      (let (((q (o/AgCx w)) (o/ag-run (o/CuStreamQuery (o/ageng-stream (o/agcx-eng c))) c)))
+        (if (or (fx= (o/agcx-st q) 0) (fx= (o/agcx-st q) 600)) (o/agcx-with-st q st)
+          (o/agcx-with-st (o/agcx-with-global q (o/ag-lose-device (o/agcx-global q) d)) st)))))
+  ;; Probes a nonfatal failure, restores context when safe and poisons failed engines.
+  (def- (settle w !e :where (o/AgDriver w !e)) ((c (o/AgCx w))) -> (o/AgCx w) !e
+    (let* ((d (p/agcfg-device (o/ageng-cfg (o/agcx-eng c)))) (left (o/ag-leave (probe (o/agcx-st c) d c))))
+      (if (fx= (o/agcx-st left) 0) left (o/ag-eng! left (o/ageng-with-poisoned (o/agcx-eng left) t)))))
+  ;; ---- checkpoint loading ----
+
+  ;; One validated tensor bound to its file range.
+  (struct AgBound (spec p/AgTensor) (off0 int) (off1 int))
+  ;; Streaming load state, including whether GPU weights were touched.
+  (struct (AgLoad w) (cx (o/AgCx w)) (sha cs/Sha256Stream) (wrote bool) (rc i64) (fd int))
+  ;; True when a JSON shape exactly matches a spec.
+  (def- shape-ok ((v any) (want (vec i64)) (i i64)) -> bool
+    (and (vecp v) (fx= (len v) (len want))
+         (or (fx>= i (len want)) (and (fixnump (at v i)) (fx= (at v i) (at want i)) (shape-ok v want (fx+ i 1))))))
+  ;; Bound tensor for one spec, or nil.
+  (def- bound-one ((obj any) (s p/AgTensor)) -> (? AgBound)
+    (let ((e (map-get obj (p/agtensor-name s))))
+      (if (or (not (mapp e)) (not (fx= (len e) 3))) nil
+        (let ((dt (map-get e "dtype")) (sh (map-get e "shape")) (offs (map-get e "data_offsets")))
+          (if (or (not (equal dt "F16")) (not (shape-ok sh (p/agtensor-shape s) 0)) (not (vecp offs))
+                  (not (fx= (len offs) 2)) (not (fixnump (at offs 0))) (not (fixnump (at offs 1))))
+            nil
+            (let ((a (at offs 0)) (b (at offs 1)))
+              (if (and (>= a 0) (= (- b a) (p/ag-tensor-bytes s))) (make-agbound s a b) nil)))))))
+  ;; Binds specs in order, stopping on the first mismatch.
+  (def- bind-all ((obj any) (xs (list p/AgTensor)) (acc (list AgBound))) -> (? (list AgBound))
+    (if (null xs) (reverse acc)
+      (let ((x (bound-one obj (car xs))))
+        (if (null x) nil (bind-all obj (cdr xs) (cons x acc))))))
+  ;; Merges bound tensors by file offset.
+  (def- merge-bound ((a (list AgBound)) (b (list AgBound))) -> (list AgBound)
+    (cond ((null a) b) ((null b) a)
+          ((<= (agbound-off0 (car a)) (agbound-off0 (car b))) (cons (car a) (merge-bound (cdr a) b)))
+          (t (cons (car b) (merge-bound a (cdr b))))))
+  ;; Splits a list for merge sort.
+  (def- split-bound ((xs (list AgBound)) (a (list AgBound)) (b (list AgBound)))
+    -> (pair (list AgBound) (list AgBound))
+    (if (null xs) (cons a b) (split-bound (cdr xs) b (cons (car xs) a))))
+  ;; Sorts bound tensors by offset in O(n log n).
+  (def- sort-bound ((xs (list AgBound))) -> (list AgBound)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((x (split-bound xs nil nil))) (merge-bound (sort-bound (car x)) (sort-bound (cdr x))))))
+  ;; True for a gapless partition ending at data bytes.
+  (def- gapless ((xs (list AgBound)) (cur int) (data int)) -> bool
+    (if (null xs) (= cur data)
+      (and (= (agbound-off0 (car xs)) cur) (> (agbound-off1 (car xs)) cur)
+           (gapless (cdr xs) (agbound-off1 (car xs)) data))))
+  ;; True when metadata values are strings.
+  (def- metadata-ok ((m any) (ks (list str))) -> bool
+    (or (null ks) (and (stringp (map-get m (car ks))) (metadata-ok m (cdr ks)))))
+  ;; Strict duplicate-rejecting Safetensors header validation.
+  (def- parse-header ((raw str) (data int)) -> (? (list AgBound))
+    (let ((r (json/parse-unique raw)))
+      (if (not (car r)) nil
+        (let* ((obj (cdr r)) (meta (if (mapp obj) (map-get obj "__metadata__") nil))
+               (count (if (mapp obj) (fx- (len obj) (if (null meta) 0 1)) 0)))
+          (if (or (not (mapp obj)) (not (fx= count 1259))
+                  (and (not (null meta)) (or (not (mapp meta)) (not (metadata-ok meta (map-keys meta))))))
+            nil
+            (let ((xs (bind-all obj (p/ag-tensor-specs) nil)))
+              (if (null xs) nil
+                (let ((sorted (sort-bound xs)))
+                  (if (and (= data (p/ag-checkpoint-data-bytes)) (gapless sorted 0 data)) sorted nil)))))))))
+  ;; Feeds bytes to a digest when requested.
+  (def- sha-feed ((sha cs/Sha256Stream) (data u8-vec) (do bool)) -> (? cs/Sha256Stream)
+    (if (not do) sha
+      (match (cs/sha256-stream-update sha (bc/u8-vec-to-bytes data))
+        ((res/Ok x) x) ((res/Err _) nil))))
+  ;; Streams one tensor in pinned chunks, synchronizing before reusing staging.
+  (def- (stream-tensor w !e :where (o/AgDriver w !e))
+    ((x (AgLoad w)) (off int) (dst int) (rem int) (do bool)) -> (AgLoad w) !e
+    (if (or (<= rem 0) (not (fx= (agload-rc x) 0))) x
+      (let* ((n (p/ag-fix (p/ag-min-int 33554432 rem)))
+             ((a (o/AgCx w)) (o/ag-run (o/FileRead (agload-fd x) off n) (agload-cx x))))
+        (if (not (fx= (o/agcx-st a) 0))
+          ;; Every FileRead failure is IO. Short reads surface as -1 from reply checks and
+          ;; EINTR as -4; both must read AG_ERR_IO (-7), never leak the inner status.
+          (agload-with-rc (agload-with-cx x a) -7)
+          (let* ((data (o/agcx-val a)) (sha (sha-feed (agload-sha x) data do)))
+            (if (null sha) (agload-with-rc (agload-with-cx x a) -7)
+              (let* ((b (if (agload-wrote x) a
+                          (o/ag-eng! a (o/ageng-with-verified (o/ageng-with-loaded (o/agcx-eng a) nil) nil))))
+                     (d (o/ag-sync (o/ag-htod dst 33554432 data b))))
+                (if (not (fx= (o/agcx-st d) 0))
+                  (make-agload d sha t (o/agcx-st d) (agload-fd x))
+                  (stream-tensor (make-agload d sha t 0 (agload-fd x)) (+ off n) (+ dst n) (- rem n) do)))))))))
+  ;; Streams tensors in file-offset order.
+  (def- (stream-all w !e :where (o/AgDriver w !e)) ((xs (list AgBound)) (base int) (do bool) (x (AgLoad w)))
+    -> (AgLoad w) !e
+    (if (or (null xs) (not (fx= (agload-rc x) 0))) x
+      (let* ((b (car xs)) (s (agbound-spec b))
+             (dst (+ (o/ag-w (agload-cx x) (p/agtensor-widx s)) (p/agtensor-woff s))))
+        (stream-all (cdr xs) base do
+                    (stream-tensor x (+ base (agbound-off0 b)) dst (- (agbound-off1 b) (agbound-off0 b)) do)))))
+  ;; Zeroes missing key biases for layers.
+  (def- (zero-kbias w !e :where (o/AgDriver w !e)) ((l i64) (c (o/AgCx w))) -> (o/AgCx w) !e
+    (if (or (fx>= l 32) (not (fx= (o/agcx-st c) 0))) c
+      (let* ((a (o/ag-memset (+ (o/ag-w c (p/ag-w-enc l 3)) 2560) 2560 c))
+             (b (o/ag-memset (+ (o/ag-w a (p/ag-w-dec l 3)) 2560) 2560 a)))
+        (zero-kbias (fx+ l 1) (o/ag-memset (o/ag-w b (p/ag-w-dec l 11)) 2560 b)))))
+  ;; True when a path has no NUL byte.
+  (def- path-ok ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (not (fx= (byte s i) 0)) (path-ok s (fx+ i 1)))))
+  ;; True when a digest buffer carries a caller digest.
+  (def- sha-present ((v u8-vec) (i i64)) -> bool
+    (and (fx< i (len v)) (or (not (fx= (at v i) 0)) (sha-present v (fx+ i 1)))))
+  ;; Little-endian header length from eight bytes.
+  (def- le64 ((v u8-vec) (i i64) (acc int)) -> int
+    (if (fx< i 0) acc (le64 v (fx- i 1) (+ (* acc 256) (at v i)))))
+  ;; Closes a file even after a CUDA fatal. FileClose is not a CUDA call, so ag-run runs it
+  ;; past the latch while the original status is kept. Skipping it would leak the fd.
+  (def- (close-load w !e :where (o/AgDriver w !e)) ((x (AgLoad w))) -> (AgLoad w) !e
+    (if (>= (agload-fd x) 0)
+      (let (((c (o/AgCx w)) (o/ag-run (o/FileClose (agload-fd x)) (o/ag-clear (agload-cx x)))))
+        (agload-with-fd (agload-with-cx x (o/agcx-with-st c (o/agcx-st (agload-cx x)))) -1)) x))
+  ;; Loads and verifies one checkpoint after public validation.
+  (def- (load-inner w !e :where (o/AgDriver w !e)) ((req p/AgLoadReq) (c0 (o/AgCx w))) -> (AgLoad w) !e
+    (let* ((pinned (fx= (p/agloadreq-flags req) 1))
+           (caller (sha-present (p/agloadreq-sha req) 0))
+           (do (or pinned caller))
+           ((a (o/AgCx w)) (o/ag-run (o/FileOpen (p/agloadreq-path req)) c0))
+           (x0 (make-agload a (cs/sha256-stream-init) nil (if (fx= (o/agcx-st a) 0) 0 -7)
+                            (if (fx= (o/agcx-st a) 0) (o/ag-vint a) -1))))
+      (if (not (fx= (agload-rc x0) 0))
+        x0
+        (let* (((b (o/AgCx w)) (o/ag-run (o/FileSize (agload-fd x0)) a))
+               (size (o/ag-vint b))
+               (d (run-if (and (fx= (o/agcx-st b) 0) (>= size 16)) (o/FileRead (agload-fd x0) 0 8) b))
+               (prefix (if (and (fx= (o/agcx-st d) 0) (>= size 16)) (o/agcx-val d) (u8-vec-make 8 0)))
+               (hlen (le64 prefix 7 0)))
+          (cond
+            ((or (not (fx= (o/agcx-st d) 0)) (< size 16))
+             (close-load (make-agload d (agload-sha x0) nil -7 (agload-fd x0))))
+            ((or (<= hlen 0) (> hlen 16777216) (> (+ 8 hlen) size))
+             (close-load (make-agload d (agload-sha x0) nil -8 (agload-fd x0))))
+            (t
+             (let* (((e (o/AgCx w)) (o/ag-run (o/FileRead (agload-fd x0) 8 (p/ag-fix hlen)) d))
+                    (header (if (fx= (o/agcx-st e) 0) (o/agcx-val e) (u8-vec-make 0 0)))
+                    (xs (if (fx= (o/agcx-st e) 0) (parse-header (bc/u8-vec-to-bytes header) (- size (+ 8 hlen))) nil)))
+               (cond
+                 ((not (fx= (o/agcx-st e) 0)) (close-load (make-agload e (agload-sha x0) nil -7 (agload-fd x0))))
+                 ((null xs) (close-load (make-agload e (agload-sha x0) nil -8 (agload-fd x0))))
+                 (t
+                  (let* ((s1 (sha-feed (agload-sha x0) prefix do))
+                         (s2 (if (null s1) nil (sha-feed s1 header do))))
+                    (if (null s2)
+                      (close-load (make-agload e (agload-sha x0) nil -7 (agload-fd x0)))
+                      (let* ((streamed (stream-all xs (+ 8 hlen) do (make-agload e s2 nil 0 (agload-fd x0))))
+                             (closed (close-load streamed)))
+                        (if (not (fx= (agload-rc closed) 0)) closed
+                          (let* ((dig (if do (cs/sha256-stream-final (agload-sha closed)) ""))
+                                 (pin-ok (and do (equal (p/ag-hex dig) (p/ag-pinned-sha256 "model.safetensors"))))
+                                 (caller-ok (if caller (equal dig (bc/u8-vec-to-bytes (p/agloadreq-sha req))) t)))
+                            (if (or (not caller-ok) (and pinned (not pin-ok)))
+                              (agload-with-rc closed -9)
+                              (let* ((c (o/agcx-eng (agload-cx closed)))
+                                     (a1 (zero-kbias 0 (agload-cx closed)))
+                                     (a2 (o/ag-memset (+ (o/ag-w a1 7) 132776960) 261120 a1))
+                                     (a3 (o/ag-htod (o/ag-p a2 4) 33554432
+                                                    (p/ag-suppress-mask (p/agloadreq-suppress req)) a2))
+                                     (a4 (o/ag-sync a3))
+                                     (done (if (and (fx= (o/agcx-st a4) 0) pinned pin-ok)
+                                             (o/ag-eng! a4 (o/ageng-with-verified (o/agcx-eng a4) t)) a4)))
+                                (make-agload done (agload-sha closed) t (o/agcx-st done) -1)))))))))))))))))
+  ;; Loads a checkpoint, keeping a working model intact until the first weight copy.
+  (def (ag-engine-load-model w !e :where (o/AgDriver w !e))
+    ((rt (AgRt w)) (h int) (req p/AgLoadReq)) -> (AgRt w) !e
+    (let ((spans (list (p/make-agspan (p/agloadreq-desc req) 80) (p/agloadreq-path-span req)
+                       (p/agloadreq-suppress-span req))) (i (slot-of rt h)))
+      (cond
+        ((not (p/ag-err-safe (p/agloadreq-err req) spans)) (bad-unwritable rt))
+        ((fx< i 0) (bad rt -1 "stale engine handle"))
+        (t
+         (let ((s (at (agrt-slots rt) i)))
+           (if (null s) (bad rt -1 "stale engine handle")
+             (let* ((e (agslot-eng s)) (state (state-status (agrt-global rt) e nil)))
+               (cond
+                 ((not (p/ag-spans-disjoint spans)) (bad rt -1 "invalid or overlapping load spans"))
+                 ((not (fx= state 0))
+                  (say rt state (p/ag-error state (state-class state) (o/ageng-dma e) (state-restored state) 0 0 "engine unavailable") nil))
+                 ((not (fx= (p/agloadreq-abi req) 1)) (bad rt -2 "load abi_version mismatch"))
+                 ((or (not (= (p/agloadreq-reserved req) 0))
+                      (not (or (fx= (p/agloadreq-flags req) 0) (fx= (p/agloadreq-flags req) 1)
+                               (fx= (p/agloadreq-flags req) 2)))
+                      (and (fx= (p/agloadreq-flags req) 2) (sha-present (p/agloadreq-sha req) 0))
+                      (not (or (fx= (len (p/agloadreq-sha req)) 0) (fx= (len (p/agloadreq-sha req)) 32)))
+                      (not (= (p/agspan-bytes (p/agloadreq-path-span req)) (len (p/agloadreq-path req))))
+                      (not (= (p/agspan-bytes (p/agloadreq-suppress-span req))
+                              (* (len (p/agloadreq-suppress req)) 4)))
+                      (fx<= (len (p/agloadreq-path req)) 0) (fx>= (len (p/agloadreq-path req)) 4096)
+                      (not (path-ok (p/agloadreq-path req) 0))
+                      (> (p/agspan-bytes (p/agloadreq-suppress-span req)) 262144))
+                  (bad rt -1 "invalid load request"))
+                 ((and (fx= (p/agloadreq-flags req) 1) (not (p/ag-pinned-mask-ok (p/agloadreq-suppress req))))
+                  (say rt -9 (p/ag-error -9 1 (o/ageng-dma e) 1 0 0 "pinned suppress mask mismatch") nil))
+                 (t
+                  (let* ((a (o/ag-enter (o/ag-cx (agrt-world rt) (agrt-global rt) e)))
+                         (x (if (fx= (o/agcx-st a) 0) (load-inner req a)
+                              (make-agload a (cs/sha256-stream-init) nil (o/agcx-st a) -1)))
+                         (c (o/agcx-with-st (agload-cx x) (if (fx> (agload-rc x) 0) (agload-rc x) 0)))
+                         (done (settle c)) (rc (agload-rc x)))
+                    (cond
+                      ((not (fx= (o/agcx-st done) 0))
+                       (let ((code (failure-code done)))
+                         (say (store rt i s done) code (driver-error done code "checkpoint load failed") nil)))
+                      ((fx= rc 0)
+                       (let ((eng (o/ageng-with-gen (o/ageng-with-loaded (o/agcx-eng done) t)
+                                                    (+ (o/ageng-gen (o/agcx-eng done)) 1))))
+                         (say (store rt i s (o/ag-eng! done eng)) 0 (p/ag-no-error) nil)))
+                      (t
+                       (say (store rt i s done) rc
+                            (p/ag-error rc (if (agload-wrote x) 2 1) (o/ageng-dma (o/agcx-eng done)) 1 0 0
+                                        "safetensors load failed") nil)))))))))))))
+
+  ;; ---- Mel and transcription ----
+
+  ;; Signed 32-bit word from bytes.
+  (def- i32-at ((v u8-vec) (off i64)) -> i64
+    (let ((x (u8-vec-u32-at v off))) (if (fx>= x 2147483648) (fx- x 4294967296) x)))
+  ;; Packs fixnums as little-endian words.
+  (def- pack-words ((xs (vec i64)) (i i64) (v !u8-vec)) -> !u8-vec
+    (if (fx>= i (len xs)) v
+      (pack-words xs (fx+ i 1) (u8-vec-set-u32 v (fx* i 4) (fxand (at xs i) 4294967295)))))
+  ;; Bytes for a fixnum vector.
+  (def- words-bytes ((xs (vec i64))) -> u8-vec (pack-words xs 0 (u8-vec-make (fx* (len xs) 4) 0)))
+  ;; Runs one Pass 1 chunk and returns the running maximum bits.
+  (def (ag-engine-mel-global-max w !e :where (o/AgDriver w !e))
+    ((rt (AgRt w)) (h int) (req p/AgMelReq)) -> (AgRt w) !e
+    (let ((spans (list (p/make-agspan (p/agmelreq-desc req) 64) (p/make-agspan (p/agmelreq-out req) 4)
+                       (p/agmelreq-pcm-span req))) (i (slot-of rt h)))
+      (cond
+        ((not (p/ag-err-safe (p/agmelreq-err req) spans)) (bad-unwritable rt))
+        ((fx< i 0) (bad rt -1 "stale engine handle"))
+        (t
+         (let ((s (at (agrt-slots rt) i)))
+           (if (null s) (bad rt -1 "stale engine handle")
+             (let* ((e (agslot-eng s)) (cfg (o/ageng-cfg e)) (state (state-status (agrt-global rt) e nil))
+                    (total (p/agmelreq-total req)) (org (p/agmelreq-origin req))
+                    (cs (p/agmelreq-samples req)) (lh (p/agmelreq-left-halo req))
+                    (rh (p/agmelreq-right-halo req)) (want (* (+ lh (+ cs rh)) 4)))
+               (cond
+                 ((not (p/ag-spans-disjoint spans)) (bad rt -1 "null or overlapping mel spans"))
+                 ((not (fx= state 0))
+                  (say rt state (p/ag-error state (state-class state) (o/ageng-dma e) (state-restored state) 0 0 "engine unavailable") nil))
+                 ((not (fx= (p/agmelreq-abi req) 1)) (bad rt -2 "mel abi_version mismatch"))
+                 ((or (not (fx= (p/agmelreq-reserved req) 0)) (not (= (p/agmelreq-reserved1 req) 0))
+                      (< total 201) (fx<= cs 0) (fx> cs 480000) (< org 0) (not (= (mod org 160) 0))
+                      (>= org total) (> cs (- total org))
+                      (and (< (+ org cs) total) (not (fx= (fxmod cs 160) 0)))
+                      (not (= lh (p/ag-min-int 200 org)))
+                      (not (= rh (p/ag-min-int 200 (- total (+ org cs)))))
+                      (not (= want (p/agspan-bytes (p/agmelreq-pcm-span req))))
+                      (not (= want (len (p/agmelreq-pcm req))))
+                      (> want (+ (* (p/agcfg-max-batch cfg) 1920000) 1600))
+                      (not (p/ag-f32-finite (p/agmelreq-running-bits req))))
+                  (bad rt -1 "invalid mel span or halo geometry"))
+                 (t
+                  (let* ((f0 (/ org 160)) (f1 (p/ag-min-int (/ (+ org cs) 160) (/ total 160)))
+                         (nf (p/ag-fix (- f1 f0))))
+                    (if (fx<= nf 0) (say rt 0 (p/ag-no-error) (p/agmelreq-running-bits req))
+                      (let* ((a (o/ag-enter (o/ag-cx (agrt-world rt) (agrt-global rt) e)))
+                             (work (o/ag-slab-at a (o/ag-word a 16)))
+                             (pcm (+ (+ work (o/ag-word a 19)) (o/ag-word a 21)))
+                             (b (o/ag-htod pcm 0 (p/agmelreq-pcm req) a))
+                             (d (o/ag-memset (o/ag-p b 5) 4 b))
+                             (f (o/ag-launch-init (o/ag-p d 14) (p/agmelreq-running-bits req) 1 d))
+                             (g (o/ag-launch-stft pcm 0 (o/ag-p f 14) total org lh 0 nf 1 0 1 f))
+                             (h1 (o/ag-dtoh 0 (o/ag-p g 14) 4 g))
+                             (j (o/ag-sync (o/ag-dtoh 4 (o/ag-p h1 5) 4 h1)))
+                             (k (o/ag-host-load 0 8 j)) (bytes (if (fx= (o/agcx-st k) 0) (o/agcx-val k) (u8-vec-make 8 0)))
+                             (done (settle k)))
+                        (cond
+                          ((not (fx= (o/agcx-st done) 0))
+                           (let ((code (failure-code done)))
+                             (say (store rt i s done) code (driver-error done code "mel execution failed") nil)))
+                          ((or (not (fx= (i32-at bytes 4) 0)) (not (p/ag-f32-finite (u8-vec-u32-at bytes 0))))
+                           (say (store rt i s done) -50
+                                (p/ag-error -50 2 (p/ag-dma-drained) 1 0 0 "non-finite PCM") nil))
+                          (t (say (store rt i s done) 0 (p/ag-no-error) (u8-vec-u32-at bytes 0))))))))))))))))
+
+  ;; True when prompt tokens are in vocabulary.
+  (def- prompts-ok ((v (vec i64)) (i i64)) -> bool
+    (or (fx>= i (len v)) (and (fx>= (at v i) 0) (fx< (at v i) 51866) (prompts-ok v (fx+ i 1)))))
+  ;; Shared transcription validation in public error order.
+  (def- validate-decode ((e o/AgEng) (abi i64) (d p/AgDecode) (out p/AgOutSpec) (spans (list p/AgSpan))) -> i64
+    (let* ((cfg (o/ageng-cfg e)) (b (p/agdecode-batch d)) (bm (p/agdecode-beams d))
+           (pl (p/agdecode-prompt-len d)) (mn (p/agdecode-max-new d)))
+      (cond
+        ((or (not (fx= abi 1)) (not (fx= (p/agoutspec-abi out) 1))) -2)
+        ((or (fx<= b 0) (fx> b (p/agcfg-max-batch cfg)) (fx<= bm 0) (fx> bm (p/agcfg-max-beams cfg))
+             (fx<= pl 0) (fx> pl (p/agcfg-max-prompt cfg)) (fx> pl 224) (fx<= mn 0)
+             (fx> mn (p/agcfg-max-new cfg)) (fx> (fx+ pl mn) 448)
+             (not (fx= (fxand (p/agdecode-flags d) -16) 0))
+             (fx< (p/agdecode-early d) 0) (fx> (p/agdecode-early d) 2)
+             (fx< (p/agdecode-max-ts d) 0) (fx> (p/agdecode-max-ts d) 1500)
+             (not (p/ag-length-penalty-ok (p/agdecode-length-penalty-bits d)))) -1)
+        ((or (not (= (p/agspan-bytes (p/agdecode-prompt-span d)) (* (fx* b pl) 4)))
+             (not (fx= (len (p/agdecode-prompts d)) (fx* b pl)))
+             (not (prompts-ok (p/agdecode-prompts d) 0))) -1)
+        ((or (not (p/ag-span-valid (p/agoutspec-tokens out))) (= (p/agspan-ptr (p/agoutspec-tokens out)) 0)
+             (< (p/agspan-bytes (p/agoutspec-tokens out)) (* (fx* b mn) 4))
+             (not (p/ag-span-valid (p/agoutspec-lengths out))) (= (p/agspan-ptr (p/agoutspec-lengths out)) 0)
+             (< (p/agspan-bytes (p/agoutspec-lengths out)) (* b 4))
+             (not (p/ag-span-valid (p/agoutspec-statuses out))) (= (p/agspan-ptr (p/agoutspec-statuses out)) 0)
+             (< (p/agspan-bytes (p/agoutspec-statuses out)) (* b 4))
+             (not (p/ag-span-valid (p/agoutspec-scores out)))
+             (and (not (= (p/agspan-ptr (p/agoutspec-scores out)) 0))
+                  (< (p/agspan-bytes (p/agoutspec-scores out)) (* b 4)))) -3)
+        ((not (p/ag-spans-disjoint spans)) -1)
+        (t 0))))
+  ;; All spans for a transcription call.
+  (def- trans-spans ((desc int) (size int) (inputs (list p/AgSpan)) (d p/AgDecode) (out p/AgOutSpec))
+    -> (list p/AgSpan)
+    (append (list (p/make-agspan desc size) (p/make-agspan (p/agoutspec-desc out) 80)
+                  (p/agdecode-prompt-span d) (p/agoutspec-tokens out) (p/agoutspec-lengths out)
+                  (p/agoutspec-statuses out) (p/agoutspec-scores out)) inputs))
+  ;; Row-live bytes for a batch and beam count.
+  (def- live-go ((v !u8-vec) (b i64) (br i64) (bm i64)) -> !u8-vec
+    (if (fx>= b br) v (live-go (u8-vec-set-u32 v (fx* (fx* b bm) 4) 1) (fx+ b 1) br bm)))
+  ;; Initial beam scores.
+  (def- beam-scores ((v !u8-vec) (i i64) (r i64) (bm i64)) -> !u8-vec
+    (if (fx>= i r) v
+      (beam-scores (u8-vec-set-u32 v (fx* i 4) (if (fx= (fxmod i bm) 0) 0 (p/ag-neg-1e30-bits)))
+                   (fx+ i 1) r bm)))
+  ;; Graph bursts or eager tail steps until active rows finish.
+  (def- (burst-loop w !e :where (o/AgDriver w !e))
+    ((exec int) (b i64) (bm i64) (max-new i64) (burst i64) (done i64) (c (o/AgCx w))) -> (o/AgCx w) !e
+    (if (or (fx>= done max-new) (not (fx= (o/agcx-st c) 0))) c
+      (let* ((rem (fx- max-new done)) (graph (and (> exec 0) (fx>= rem burst)))
+             (a (if graph (o/ag-drv (o/CuGraphLaunch exec (o/ageng-stream (o/agcx-eng c))) (o/ag-in-flight c))
+                  (o/ag-run-step b bm c)))
+             (d (o/ag-sync (o/ag-dtoh 0 (o/ag-p a 7) 4 a))) (e (o/ag-host-load 0 4 d)))
+        (if (or (not (fx= (o/agcx-st e) 0)) (fx<= (i32-at (o/agcx-val e) 0) 0)) e
+          (burst-loop exec b bm max-new burst (fx+ done (if graph burst 1)) e)))))
+  ;; Encoder, prefill, decode bursts and output download.
+  (def- (decode-from-h0 w !e :where (o/AgDriver w !e)) ((d p/AgDecode) (c0 (o/AgCx w))) -> (o/AgCx w) !e
+    (let* ((br (p/agdecode-batch d)) (bm (p/agdecode-beams d))
+           (b (p/ag-batch-bucket br (p/agcfg-max-batch (o/ageng-cfg (o/agcx-eng c0))))) (r (fx* b bm))
+           (enc (if (fx= br b) (find-graph (o/ageng-enc-graphs (o/agcx-eng c0)) b 0) nil))
+           (a (cond
+                ((fx= br b)
+                 (if (null enc) (o/agcx-with-st c0 -90)
+                   (o/ag-drv (o/CuGraphLaunch (o/aggraphrec-exec enc) (o/ageng-stream (o/agcx-eng c0)))
+                             (o/ag-in-flight c0))))
+                (t (o/ag-run-encoder br b c0))))
+           (params (words-bytes (vec br (p/agdecode-prompt-len d) (p/agdecode-max-new d) (p/agdecode-flags d)
+                                     (p/agdecode-early d) (p/agdecode-max-ts d)
+                                     (p/agdecode-length-penalty-bits d) 0)))
+           (s0 (o/ag-htod (o/ag-p a 28) 0 params a))
+           (s1 (o/ag-htod (o/ag-p s0 8) 32 (words-bytes (vec (fx- (p/agdecode-prompt-len d) 1))) s0))
+           (s2 (o/ag-htod (o/ag-p s1 9) 36 (words-bytes (vec 0)) s1))
+           (s3 (o/ag-htod (o/ag-p s2 7) 40 (words-bytes (vec br)) s2))
+           (s4 (o/ag-htod (o/ag-p s3 27) 44 (words-bytes (vec 0)) s3))
+           (s5 (o/ag-htod (o/ag-p s4 6) 128 (live-go (u8-vec-make 640 0) 0 br bm) s4))
+           (s6 (o/ag-htod (o/ag-p s5 19) 1024 (beam-scores (u8-vec-make (fx* r 4) 0) 0 r bm) s5))
+           (s7 (o/ag-launch-init (o/ag-p s6 20) (p/ag-neg-1e30-bits) r s6))
+           (s8 (o/ag-memset (o/ag-p s7 21) (* r 16) s7)) (s9 (o/ag-memset (o/ag-p s8 22) (* r 16) s8))
+           (s10 (o/ag-memset (o/ag-p s9 26) 128 s9)) (s11 (o/ag-memset (o/ag-p s10 12) 128 s10))
+           (s12 (o/ag-memset (o/ag-p s11 13) 128 s11))
+           (s13 (o/ag-htod (o/ag-p s12 11) 4096 (words-bytes (p/agdecode-prompts d)) s12))
+           (pfx (o/ag-run-prefill (o/ag-p s13 11) br b bm (p/agdecode-prompt-len d)
+                                 (p/ag-pfx-bucket (p/agdecode-prompt-len d)) s13))
+           (rec (find-graph (o/ageng-graphs (o/agcx-eng pfx)) b bm))
+           (exec (if (null rec) 0 (o/aggraphrec-exec rec)))
+           (loop (burst-loop exec b bm (p/agdecode-max-new d)
+                             (p/ag-effective-burst (p/agcfg-burst (o/ageng-cfg (o/agcx-eng pfx)))) 1 pfx))
+           (fin (if (fx> bm 1) (o/ag-launch-beam-final br bm (p/agdecode-length-penalty-bits d) loop) loop))
+           (d1 (o/ag-dtoh 0 (o/ag-p fin 5) (* br 4) fin))
+           (d2 (o/ag-dtoh 256 (o/ag-p d1 12) (* br 4) d1))
+           (d3 (o/ag-dtoh 512 (o/ag-p d2 13) (* br 4) d2))
+           (d4 (o/ag-sync (o/ag-dtoh 1024 (o/ag-p d3 11) (* (fx* br 448) 4) d3))))
+      (o/ag-host-load 0 (fx+ 1024 (fx* br 1792)) d4)))
+  ;; Tokens for one committed row.
+  (def- row-tokens ((v u8-vec) (b i64) (i i64) (n i64) (len i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc)
+      (row-tokens v b (fx+ i 1) n len
+                  (cons (if (fx< i len) (i32-at v (fx+ (fx+ 1024 (fx* b 1792)) (fx* i 4))) 0) acc))))
+  ;; Commits downloaded rows in order.
+  (def- commit-rows ((v u8-vec) (b i64) (br i64) (mn i64) (tok (list i64)) (lens (list i64))
+                     (stats (list i64)) (scores (list i64)) (bad bool))
+    -> (pair p/AgTransOut bool)
+    (if (fx>= b br)
+      (cons (p/make-agtransout 0 (apply vec (reverse tok)) (apply vec (reverse lens))
+                               (apply vec (reverse stats)) (apply vec (reverse scores)) 0) bad)
+      (let* ((fault (not (fx= (i32-at v (fx* b 4)) 0)))
+             (len (if fault 0 (p/ag-max 0 (p/ag-min (i32-at v (fx+ 256 (fx* b 4))) mn)))))
+        (commit-rows v (fx+ b 1) br mn (append (reverse (row-tokens v b 0 mn len nil)) tok)
+                     (cons len lens) (cons (if fault 1 0) stats)
+                     (cons (if fault 0 (u8-vec-u32-at v (fx+ 512 (fx* b 4)))) scores) (or bad fault)))))
+  ;; Settles a decode and commits only after context restoration succeeds.
+  (def- (finish-transcribe w !e :where (o/AgDriver w !e))
+    ((rt (AgRt w)) (i i64) (s AgSlot) (d p/AgDecode) (c (o/AgCx w))) -> (AgRt w) !e
+    (let* ((bytes (if (fx= (o/agcx-st c) 0) (o/agcx-val c) (u8-vec-make 1024 0))) (done (settle c)))
+      (if (not (fx= (o/agcx-st done) 0))
+        (let ((code (failure-code done)))
+          (say (store rt i s done) code (driver-error done code "transcribe execution failed") nil))
+        (let* ((r (commit-rows bytes 0 (p/agdecode-batch d) (p/agdecode-max-new d) nil nil nil nil nil))
+               (out (p/agtransout-with-model-gen
+                     (p/agtransout-with-flags (car r) (if (o/ageng-verified (o/agcx-eng done)) 1 0))
+                     (o/ageng-gen (o/agcx-eng done)))))
+          (if (cdr r)
+            (say (store rt i s done) -50 (p/ag-error -50 2 (p/ag-dma-drained) 1 0 0 "non-finite row") out)
+            (say (store rt i s done) 0 (p/ag-no-error) out))))))
+
+  ;; Copies packed rows into zero-padded microbatch PCM.
+  (def- pcm-items ((src u8-vec) (lens (vec i64)) (base i64) (i i64) (mb i64) (off i64) (v !u8-vec))
+    -> (pair u8-vec i64)
+    (if (fx>= i mb) (cons v off)
+      (let ((n (at lens (fx+ base i))))
+        (pcm-items src lens base (fx+ i 1) mb (fx+ off n)
+                   (u8-vec-copy v (fx* i 1920000) src (fx* off 4) (fx* n 4))))))
+  ;; Single-chunk Mel microbatches.
+  (def- (mel-single w !e :where (o/AgDriver w !e))
+    ((req p/AgTransReq) (base i64) (off i64) (c (o/AgCx w))) -> (o/AgCx w) !e
+    (let ((br (p/agdecode-batch (p/agtransreq-decode req))))
+      (if (or (fx>= base br) (not (fx= (o/agcx-st c) 0))) c
+        (let* ((mb (p/ag-next-mb (fx- br base))) (max-b (p/agcfg-max-batch (o/ageng-cfg (o/agcx-eng c))))
+               (work (o/ag-slab-at c (o/ag-word c 16)))
+               (ms (+ (+ work (o/ag-word c 19)) (o/ag-word c 21)))
+               (mmax (+ ms (p/ag-align256 (* max-b 1920000))))
+               (lm (+ (+ mmax (p/ag-align256 (* max-b 1600)))
+                      (p/ag-align256 (* (p/ag-min max-b 8) 2412000))))
+               (packed (pcm-items (p/agtransreq-pcm req) (p/agtransreq-lens req) base 0 mb off
+                                  (u8-vec-make (fx* mb 1920000) 0)))
+               (a (o/ag-htod ms 0 (car packed) c))
+               (b (o/ag-launch-init mmax (p/ag-neg-1e30-bits) mb a))
+               (d (o/ag-launch-stft ms lm mmax 480000 0 0 480000 3000 mb base 3000 b))
+               (e (o/ag-launch-mel-norm lm mmax 0 0 (o/ag-slab-at d (o/ag-word d 18)) base mb 3000 d))
+               (f (o/ag-sync e)))
+          (mel-single req (fx+ base mb) (cdr packed) f)))))
+  ;; Pass 2 long-form Mel window using the Pass 1 maximum.
+  (def- (mel-pass2 w !e :where (o/AgDriver w !e)) ((req p/AgTransReq) (c (o/AgCx w))) -> (o/AgCx w) !e
+    (let* ((max-b (p/agcfg-max-batch (o/ageng-cfg (o/agcx-eng c)))) (work (o/ag-slab-at c (o/ag-word c 16)))
+           (ms (+ (+ work (o/ag-word c 19)) (o/ag-word c 21)))
+           (lm (+ (+ (+ ms (p/ag-align256 (* max-b 1920000))) (p/ag-align256 (* max-b 1600)))
+                  (p/ag-align256 (* (p/ag-min max-b 8) 2412000))))
+           (total (p/agtransreq-total req)) (seek (p/agtransreq-seek req))
+           (nf (p/ag-fix (p/ag-min-int 3000 (- (/ total 160) seek))))
+           (a (o/ag-htod ms 0 (p/agtransreq-pcm req) c))
+           (b (o/ag-launch-init (o/ag-p a 14) (p/ag-neg-1e30-bits) 1 a))
+           (d (o/ag-launch-stft ms lm (o/ag-p b 14) total (* seek 160) (p/agtransreq-left-halo req) 0 nf 1 0 nf b))
+           (e (o/ag-launch-mel-norm lm (o/ag-p d 14) (p/agtransreq-global-bits req) 1
+                                    (o/ag-slab-at d (o/ag-word d 18)) 0 1 nf d)))
+      (o/ag-sync e)))
+  ;; True when packed PCM lengths exactly fill the span.
+  (def- lens-ok ((v (vec i64)) (i i64) (acc int) (total int)) -> bool
+    (if (fx>= i (len v)) (= acc total)
+      (and (fx> (at v i) 0) (fx<= (at v i) 480000) (lens-ok v (fx+ i 1) (+ acc (at v i)) total))))
+  ;; Transcribes PCM in single-chunk or Pass 2 mode.
+  (def (ag-engine-transcribe w !e :where (o/AgDriver w !e))
+    ((rt (AgRt w)) (h int) (req p/AgTransReq) (out p/AgOutSpec)) -> (AgRt w) !e
+    (let* ((d (p/agtransreq-decode req))
+           (spans (trans-spans (p/agtransreq-desc req) 120
+                               (list (p/agtransreq-pcm-span req) (p/agtransreq-lens-span req)) d out))
+           (i (slot-of rt h)))
+      (cond
+        ((not (p/ag-err-safe (p/agtransreq-err req) spans)) (bad-unwritable rt))
+        ((fx< i 0) (bad rt -1 "stale engine handle"))
+        (t
+         (let ((s (at (agrt-slots rt) i)))
+           (if (null s) (bad rt -1 "stale engine handle")
+             (let* ((e (agslot-eng s)) (state (state-status (agrt-global rt) e t))
+                    (lf (not (fx= (fxand (p/agdecode-flags d) 8) 0))) (br (p/agdecode-batch d))
+                    (pcm-b (p/agspan-bytes (p/agtransreq-pcm-span req))))
+               (cond
+                 ((not (fx= state 0))
+                  (say rt state (p/ag-error state (state-class state) (o/ageng-dma e) (state-restored state) 0 0 "engine unavailable") nil))
+                 ((not (fx= (p/agtransreq-reserved req) 0)) (bad rt -1 "reserved field"))
+                 ((not (fx= (validate-decode e (p/agtransreq-abi req) d out spans) 0))
+                  (bad rt (validate-decode e (p/agtransreq-abi req) d out spans) "invalid transcription"))
+                 ((not (if lf
+                         (let* ((total (p/agtransreq-total req)) (seek (p/agtransreq-seek req))
+                                (frames (if (>= total 201) (/ total 160) 0)) (org (* seek 160))
+                                (cs (p/agtransreq-samples req))
+                                (want (* (+ (p/agtransreq-left-halo req) (+ cs (p/agtransreq-right-halo req))) 4)))
+                           (and (fx= br 1) (= (p/agspan-ptr (p/agtransreq-lens-span req)) 0)
+                                (= (p/agspan-bytes (p/agtransreq-lens-span req)) 0)
+                                (fx= (len (p/agtransreq-lens req)) 0)
+                                (p/ag-f32-finite (p/agtransreq-global-bits req)) (>= total 201)
+                                (>= seek 0) (< seek frames) (= cs (p/ag-min-int 480000 (- total org)))
+                                (= (p/agtransreq-left-halo req) (p/ag-min-int 200 org))
+                                (= (p/agtransreq-right-halo req) (p/ag-min-int 200 (- total (+ org cs))))
+                                (= want pcm-b) (= want (len (p/agtransreq-pcm req)))
+                                (<= want (+ (* (p/agcfg-max-batch (o/ageng-cfg e)) 1920000) 1600))))
+                         (and (> pcm-b 0) (= (mod pcm-b 4) 0) (= pcm-b (len (p/agtransreq-pcm req)))
+                              (= (p/agspan-bytes (p/agtransreq-lens-span req)) (* br 4))
+                              (fx= (len (p/agtransreq-lens req)) br)
+                              (lens-ok (p/agtransreq-lens req) 0 0 (/ pcm-b 4)))))
+                  (bad rt -1 "invalid PCM or long-form geometry"))
+                 (t
+                  (let* ((a (o/ag-enter (o/ag-cx (agrt-world rt) (agrt-global rt) e)))
+                         (b (o/ag-memset (o/ag-p a 5) 128 a))
+                         (c (if (fx= (o/agcx-st b) 0) (if lf (mel-pass2 req b) (mel-single req 0 0 b)) b))
+                         (done (if (fx= (o/agcx-st c) 0) (decode-from-h0 d c) c)))
+                    (finish-transcribe rt i s d done)))))))))))
+  ;; Transcribes precomputed FP16 Mel features.
+  (def (ag-engine-transcribe-features-bench w !e :where (o/AgDriver w !e))
+    ((rt (AgRt w)) (h int) (req p/AgFeatReq) (out p/AgOutSpec)) -> (AgRt w) !e
+    (let* ((d (p/agfeatreq-decode req))
+           (spans (trans-spans (p/agfeatreq-desc req) 80 (list (p/agfeatreq-features-span req)) d out))
+           (i (slot-of rt h)))
+      (cond
+        ((not (p/ag-err-safe (p/agfeatreq-err req) spans)) (bad-unwritable rt))
+        ((fx< i 0) (bad rt -1 "stale engine handle"))
+        (t
+         (let ((s (at (agrt-slots rt) i)))
+           (if (null s) (bad rt -1 "stale engine handle")
+             (let* ((e (agslot-eng s)) (state (state-status (agrt-global rt) e t)) (br (p/agdecode-batch d)))
+               (cond
+                 ((not (fx= state 0))
+                  (say rt state (p/ag-error state (state-class state) (o/ageng-dma e) (state-restored state) 0 0 "engine unavailable") nil))
+                 ((or (not (fx= (p/agfeatreq-reserved req) 0)) (not (= (p/agfeatreq-reserved1 req) 0)))
+                  (bad rt -1 "reserved field"))
+                 ((not (fx= (validate-decode e (p/agfeatreq-abi req) d out spans) 0))
+                  (bad rt (validate-decode e (p/agfeatreq-abi req) d out spans) "invalid transcription"))
+                 ((or (not (= (p/agspan-bytes (p/agfeatreq-features-span req)) (* br 768000)))
+                      (not (= (len (p/agfeatreq-features req)) (* br 768000))))
+                  (bad rt -1 "invalid feature span"))
+                 (t
+                  (let* ((a (o/ag-enter (o/ag-cx (agrt-world rt) (agrt-global rt) e)))
+                         (b (o/ag-memset (o/ag-p a 5) 128 a))
+                         (c (o/ag-sync (o/ag-htod (o/ag-slab-at b (o/ag-word b 18)) 0
+                                                  (p/agfeatreq-features req) b)))
+                         (done (if (fx= (o/agcx-st c) 0) (decode-from-h0 d c) c)))
+                    (finish-transcribe rt i s d done))))))))))))

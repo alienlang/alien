@@ -1,0 +1,1243 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines
+;;; tests/ml/rt_aln/engines/engine_audio_gpu_test.aln -- Audio GPU engine against a strict mock driver.
+;;;
+;;; The mock parses the actual PTX bundle, tracks contexts, allocations, handles, queued work and
+;;; captured graph nodes, and ends the test on any call the engine should have refused. It does not
+;;; run kernels. Scripted downloads cover output commitment, while launch order and ranges come from
+;;; the production pipeline.
+
+(import engine_audio_gpu_plan :as p)
+(import engine_audio_gpu_ops :as o)
+(import engine_audio_gpu :as g)
+(import audio_gpu_ptx_bundle :as ptx)
+(import ml.bin_codec :as bc)
+
+;; Fails with a named check and otherwise contributes one to the count.
+(def- chk ((msg str) (ok any)) -> i64
+  (if ok 1 (error (cat "engine_audio_gpu_test FAIL: " msg))))
+;; Fails unless two values match.
+(def- same ((msg str) (got any) (want any)) -> i64
+  (if (equal got want) 1
+    (error (cat "engine_audio_gpu_test FAIL: " msg ": got " (format-sexp got) " want " (format-sexp want)))))
+
+;; ---- PTX signatures ----
+
+;; Kernel signature read from PTX.
+(struct Sig (kinds str) (maxntid i64) (reqntid i64))
+;; Parses a decimal integer at a position.
+(def- parse-int ((s str) (i i64) (acc i64)) -> i64
+  (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (parse-int s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))) acc))
+;; Reads a thread limit from an entry header.
+(def- thread-limit ((s str) (word str) (fallback i64)) -> i64
+  (let ((i (string-find s word 0)))
+    (if (fx< i 0) fallback (parse-int s (fx+ i (len word)) 0))))
+;; Parameter kinds in one PTX parameter list.
+(def- ptx-kinds ((s str) (i i64) (acc str)) -> str
+  (let ((j (string-find s ".param ." i)))
+    (if (fx< j 0) acc
+      (let ((k (sub s (fx+ j 8) (fx+ j 11))))
+        (ptx-kinds s (fx+ j 8)
+                   (cat acc (cond ((equal k "u64") "p") ((equal k "s64") "q")
+                                  ((equal k "f32") "f") (t "u"))))))))
+;; Entries from a PTX module.
+(def- ptx-entries ((s str) (i i64) (m (map str Sig))) -> (map str Sig)
+  (let ((j (string-find s ".entry " i)))
+    (if (fx< j 0) m
+      (let* ((a (string-find s "(" j)) (b (string-find s ")" a)) (e (string-find s "{" b))
+             (head (sub s b e)))
+        (ptx-entries s e (put m (sub s (fx+ j 7) a)
+                              (make-sig (ptx-kinds (sub s a b) 0 "") (thread-limit head ".maxntid " 1024)
+                                        (thread-limit head ".reqntid " 0))))))))
+
+;; ---- strict mock ----
+
+;; Live allocation.
+(struct Blk (addr int) (n int) (dev bool))
+;; Pinned bytes written by a download.
+(struct Seg (addr int) (data u8-vec))
+;; Mock driver state.
+(struct Mock
+  (cfg p/AgCfg) (arch i64) (calls i64) (live (map str bool)) (blks (list Blk)) (segs (list Seg))
+  (ctxs (list int)) (capture bool) (nodes (list o/AgNode)) (graphs (map int (list o/AgNode)))
+  (execs (map int int)) (fns (map int str)) (entries (map str Sig)) (next int) (devbase int)
+  (hostbase int) (queued i64) (fail-op str) (fail-n i64) (fail-code i64) (fatal bool) (file u8-vec)
+  (fsize int) (fault i64) (log (list str)) (staged (list Blk)) (fd-zero bool)
+  (fail2-op str) (fail2-n i64) (fail2-code i64) (launs (list o/AgNode)) (htods (list Seg))
+  (short-n i64))
+;; Fresh mock for an architecture and address layout.
+(def- mock-new ((cfg p/AgCfg) (arch i64) (devbase int) (hostbase int) (file u8-vec) (fsize int)) -> Mock
+  (make-mock cfg arch 0 (map) nil nil nil nil nil (map) (map) (map)
+             (ptx-entries (ptx/emit-full-ptx-for-arch arch) 0 (map)) (+ devbase 5000000000) devbase
+             hostbase 0 "" 0 0 nil file fsize 0 nil nil nil "" 0 0 nil nil 0))
+;; Ends the test for a driver contract violation.
+(def- boom ((msg str)) -> Mock (error (cat "engine_audio_gpu_test FAIL: mock refused " msg)))
+;; Live-object key.
+(def- key ((kind str) (h int)) -> str (cat kind ":" (str h)))
+;; Marks a handle live, refusing zero and duplicates, except POSIX fd zero.
+(def- track ((m Mock) (kind str) (h int)) -> Mock
+  (if (or (and (<= h 0) (not (and (equal kind "fd") (= h 0))))
+          (map-get-or (mock-live m) (key kind h) nil))
+    (boom (cat "zero or duplicate " kind)) (mock-with-live m (put (mock-live m) (key kind h) t))))
+;; Requires a live handle, allowing POSIX fd zero.
+(def- need ((m Mock) (kind str) (h int)) -> Mock
+  (if (and (or (> h 0) (and (equal kind "fd") (= h 0))) (map-get-or (mock-live m) (key kind h) nil))
+    m (boom (cat "zero or dead " kind))))
+;; Releases a live handle once.
+(def- untrack ((m Mock) (kind str) (h int)) -> Mock
+  (let ((x (need m kind h))) (mock-with-live x (del (mock-live x) (key kind h)))))
+;; Drops every live handle of one kind, for ctx/fn names freed by release/unload.
+(def- drop-kind ((m Mock) (kind str) (xs (list str))) -> Mock
+  (if (null xs) m
+    (drop-kind (if (fx= (string-find (car xs) (cat kind ":") 0) 0)
+                 (mock-with-live m (del (mock-live m) (car xs))) m)
+               kind (cdr xs))))
+;; Allocates the next exact handle.
+(def- fresh ((m Mock) (kind str)) -> (pair int Mock)
+  (let ((h (mock-next m))) (cons h (track (mock-with-next m (+ h 16)) kind h))))
+;; Successful driver reply.
+(def- yes ((v any) (m Mock)) -> (pair o/AgRep Mock) (cons (o/make-agrep 0 v) m))
+;; Requires a current context.
+(def- in-ctx ((m Mock)) -> Mock (if (null (mock-ctxs m)) (boom "call without context") m))
+;; True when a range fits one allocation.
+(def- in-blk ((xs (list Blk)) (a int) (n int) (dev bool)) -> bool
+  (and (not (null xs))
+       (or (and (eq (blk-dev (car xs)) dev) (p/ag-range-valid a n) (>= a (blk-addr (car xs)))
+                (<= (+ a n) (+ (blk-addr (car xs)) (blk-n (car xs)))))
+           (in-blk (cdr xs) a n dev))))
+;; Requires a device or pinned range.
+(def- need-range ((m Mock) (a int) (n int) (dev bool)) -> Mock
+  (if (in-blk (mock-blks m) a n dev) m (boom "out-of-bounds or wrapping range")))
+;; Removes an allocation.
+(def- drop-blk ((xs (list Blk)) (a int)) -> (list Blk)
+  (cond ((null xs) nil) ((= (blk-addr (car xs)) a) (cdr xs)) (t (cons (car xs) (drop-blk (cdr xs) a)))))
+;; Queues work or records a graph node. Capture prepends in O(1); capture end reverses once.
+;; Every launch is also retained in launs so tests can inspect eager launches.
+(def- queue ((m Mock) (node o/AgNode)) -> Mock
+  (if (mock-capture m)
+    (mock-with-launs (mock-with-nodes m (cons node (mock-nodes m))) (cons node (mock-launs m)))
+    (mock-with-launs (mock-with-queued m (fx+ (mock-queued m) 1)) (cons node (mock-launs m)))))
+;; Refuses teardown over queued work.
+(def- drained ((m Mock)) -> Mock (if (fx> (mock-queued m) 0) (boom "teardown over queued work") m))
+;; True when two pinned ranges overlap.
+(def- host-overlap ((a int) (n int) (b int) (sz int)) -> bool
+  (and (p/ag-range-valid a n) (p/ag-range-valid b sz)
+       (< a (+ b sz)) (< b (+ a n))))
+;; True when a pinned range overlaps any in-flight staging range.
+(def- staged-overlap ((xs (list Blk)) (a int) (n int)) -> bool
+  (and (not (null xs)) (or (host-overlap a n (blk-addr (car xs)) (blk-n (car xs)))
+                             (staged-overlap (cdr xs) a n))))
+;; Records one in-flight pinned range or refuses an overwrite before drain.
+(def- mark-staged ((m Mock) (a int) (n int)) -> Mock
+  (if (and (fx> (mock-queued m) 0) (staged-overlap (mock-staged m) a n))
+    (boom "staging overwrite while in-flight")
+    (mock-with-staged m (cons (make-blk a n nil) (mock-staged m)))))
+;; Operation name for failure injection and logs.
+(def- op-name ((cmd o/AgCmd)) -> str
+  (match cmd
+    ((o/CuInit) "init") ((o/CuDevCount) "count") ((o/CuDevGet _) "dev") ((o/CuDevAttr _ _) "attr")
+    ((o/CuDevTotal _) "total") ((o/CuPrimRetain _) "retain") ((o/CuPrimRelease _) "release")
+    ((o/CuCtxPush _) "push") ((o/CuCtxPop) "pop") ((o/CuMemAlloc _) "alloc")
+    ((o/CuMemFree _) "free") ((o/CuHostAlloc _) "host-alloc") ((o/CuHostFree _) "host-free")
+    ((o/CuStreamNew) "stream") ((o/CuStreamDel _) "stream-del") ((o/CuStreamSync _) "sync")
+    ((o/CuStreamQuery _) "query") ((o/CuCaptureBegin _ _) "capture-begin")
+    ((o/CuCaptureEnd _) "capture-end") ((o/CuGraphInst _) "graph-inst")
+    ((o/CuGraphLaunch _ _) "graph-launch") ((o/CuGraphExecDel _) "exec-del")
+    ((o/CuGraphDel _) "graph-del") ((o/CuGraphNodes _) "nodes") ((o/CuEventNew) "event")
+    ((o/CuEventDel _) "event-del") ((o/CuEventRec _ _) "event-rec") ((o/CuEventSync _) "event-sync")
+    ((o/CuModLoad _) "module") ((o/CuModFn _ _) "fn") ((o/CuFuncGetAttr _ _) "fn-attr")
+    ((o/CuFuncSetAttr _ _ _) "fn-set") ((o/CuModUnload _) "unload") ((o/CuLaunch _ _ _ _ _ _ _ _) "launch")
+    ((o/CuTmapEncode _ _) "tmap") ((o/CuMemset _ _ _ _) "memset") ((o/CuHtoD _ _ _ _) "htod")
+    ((o/CuDtoH _ _ _ _) "dtoh") ((o/CuDtoD _ _ _ _) "dtod") ((o/HostLoad _ _) "host-load")
+    ((o/LtCreate) "lt") ((o/LtDestroy _) "lt-del") ((o/LtDescCreate) "lt-desc")
+    ((o/LtDescSet _ _ _) "lt-set") ((o/LtDescDel _) "lt-desc-del") ((o/LtLayoutCreate _ _ _) "lt-layout")
+    ((o/LtLayoutDel _) "lt-layout-del") ((o/LtPrefCreate) "lt-pref") ((o/LtPrefSet _ _) "lt-pref-set")
+    ((o/LtPrefDel _) "lt-pref-del") ((o/LtHeuristic _ _ _ _ _ _) "lt-heuristic")
+    ((o/LtCheck _ _ _ _ _ _) "lt-check") ((o/LtMatmul _ _ _ _ _ _ _ _ _ _ _ _ _ _) "matmul")
+    ((o/FileOpen _) "open") ((o/FileSize _) "size") ((o/FileRead _ _ _) "read")
+    ((o/FileClose _) "close")))
+;; Kernel slot by name.
+(def- kernel-slot ((name str) (i i64)) -> i64
+  (cond ((fx>= i 61) -1) ((equal name (at (p/ag-kernel-names) i)) i) (t (kernel-slot name (fx+ i 1)))))
+;; Checks launch arguments against actual PTX and live slab ranges.
+(def- launch-args-ok ((m Mock) (k i64) (sig Sig) (xs (list o/AgArg)) (i i64)) -> bool
+  (cond
+    ((fx>= i (len (sig-kinds sig))) (null xs))
+    ((null xs) nil)
+    (t (let* ((x (car xs)) (want (sub (sig-kinds sig) i (fx+ i 1))) (v (o/agarg-val x)))
+         (and (equal (o/agarg-kind x) want)
+              (cond ((equal want "p") (if (= v 0) (p/ag-kernel-nullable k i)
+                                         (in-blk (mock-blks m) v 1 t)))
+                    ((equal want "q") (and (>= v -9223372036854775808) (<= v 9223372036854775807)))
+                    ((equal want "u") (and (>= v -2147483648) (<= v 2147483647)))
+                    ((equal want "f") (and (>= v 0) (<= v 4294967295)))
+                    (t nil))
+              (launch-args-ok m k sig (cdr xs) (fx+ i 1)))))))
+;; Persistent address for scripted downloads.
+(def- persist ((m Mock) (i i64)) -> int
+  (+ (+ (mock-devbase m) (p/ag-plan-word (p/ag-compute-plan (mock-cfg m)) 10)) (at (p/ag-persist-offsets) i)))
+;; Words as bytes.
+(def- test-words ((xs (list i64)) (i i64) (v !u8-vec)) -> !u8-vec
+  (if (or (null xs) (fx>= (fx* i 4) (len v))) v (test-words (cdr xs) (fx+ i 1) (u8-vec-set-u32 v (fx* i 4) (fxand (car xs) 4294967295)))))
+;; Scripted device download.
+(def- download ((m Mock) (src int) (n int)) -> u8-vec
+  (let (((z !u8-vec) (u8-vec-make (p/ag-fix n) 0)))
+    (cond
+      ((= src (persist m 7)) (u8-vec-set-u32 z 0 1))
+      ((= src (persist m 14)) (u8-vec-set-u32 z 0 1065353216))
+      ((= src (persist m 5)) (u8-vec-set-u32 z 0 (mock-fault m)))
+      ((= src (persist m 12)) (test-words (list 2 2 2 2 2 2 2 2) 0 z))
+      ((= src (persist m 13)) (test-words (list 1065353216 1065353216) 0 z))
+      ((= src (persist m 11))
+       (let ((a (u8-vec-set-u32 z 0 123)))
+         (u8-vec-set-u32 (u8-vec-set-u32 a 4 456) (if (> n 1792) 1792 0)
+                         (if (> n 1792) 789 123))))
+      (t z))))
+;; Overlays pinned segments into a load.
+(def- overlay ((xs (list Seg)) (a int) (v !u8-vec)) -> !u8-vec
+  (if (null xs) v
+    (let* ((s (car xs)) (lo (p/ag-max-int a (seg-addr s)))
+           (hi (p/ag-min-int (+ a (len v)) (+ (seg-addr s) (len (seg-data s))))))
+      (overlay (cdr xs) a
+               (if (>= lo hi) v
+                 (u8-vec-copy v (p/ag-fix (- lo a)) (seg-data s) (p/ag-fix (- lo (seg-addr s)))
+                              (p/ag-fix (- hi lo))))))))
+;; File bytes at an offset, padded with zeros after the stored header.
+(def- file-read ((m Mock) (off int) (n i64)) -> u8-vec
+  (let ((z (u8-vec-make n 0)))
+    (if (>= off (len (mock-file m))) z
+      (u8-vec-copy z 0 (mock-file m) (p/ag-fix off)
+                   (p/ag-fix (p/ag-min-int n (- (len (mock-file m)) off)))))))
+
+;; Performs one strict mock operation.
+(def- exec-one ((m0 Mock) (cmd o/AgCmd)) -> (pair o/AgRep Mock)
+  (match cmd
+    ((o/CuInit) (yes nil m0))
+    ((o/CuDevCount) (yes 2 m0))
+    ((o/CuDevGet d) (yes d m0))
+    ((o/CuDevAttr a _)
+     (yes (cond ((fx= a 75) (fx/ (mock-arch m0) 10)) ((fx= a 76) (fxmod (mock-arch m0) 10))
+                ((fx= a 16) (if (fx>= (mock-arch m0) 90) 132 108)) (t 0)) m0))
+    ((o/CuDevTotal _) (yes 85899345920 m0))
+    ((o/CuPrimRetain _) (let ((x (fresh m0 "ctx"))) (yes (car x) (cdr x))))
+    ((o/CuPrimRelease _)
+     (let ((m (drained m0))) (yes nil (drop-kind m "ctx" (map-keys (mock-live m))))))
+    ((o/CuCtxPush x)
+     (let ((m (need m0 "ctx" x))) (yes nil (mock-with-ctxs m (cons x (mock-ctxs m))))))
+    ((o/CuCtxPop)
+     (if (null (mock-ctxs m0)) (yes 0 (boom "pop without context"))
+       (yes (car (mock-ctxs m0)) (mock-with-ctxs m0 (cdr (mock-ctxs m0))))))
+    ((o/CuMemAlloc n)
+     (let ((m (in-ctx m0)))
+       (if (not (= n (p/ag-plan-word (p/ag-compute-plan (mock-cfg m)) 24)))
+         (yes nil (boom "slab size disagrees with plan"))
+         (yes (mock-devbase m) (mock-with-blks m (cons (make-blk (mock-devbase m) n t) (mock-blks m)))))))
+    ((o/CuMemFree a)
+     (let ((m (need-range (drained (in-ctx m0)) a 1 t)))
+       (yes nil (mock-with-blks m (drop-blk (mock-blks m) a)))))
+    ((o/CuHostAlloc n)
+     (let ((m (in-ctx m0)))
+       (if (not (= n (p/ag-plan-word (p/ag-compute-plan (mock-cfg m)) 25)))
+         (yes nil (boom "host staging size disagrees with plan"))
+         (yes (mock-hostbase m) (mock-with-blks m (cons (make-blk (mock-hostbase m) n nil) (mock-blks m)))))))
+    ((o/CuHostFree a)
+     (let ((m (need-range (drained (in-ctx m0)) a 1 nil)))
+       (yes nil (mock-with-blks m (drop-blk (mock-blks m) a)))))
+    ((o/CuStreamNew) (let ((x (fresh (in-ctx m0) "stream"))) (yes (car x) (cdr x))))
+    ((o/CuStreamDel s) (yes nil (untrack (drained (in-ctx m0)) "stream" s)))
+    ((o/CuStreamSync s)
+     (let ((m (need (in-ctx m0) "stream" s)))
+       (if (mock-capture m) (yes nil (boom "sync during capture"))
+           (yes nil (mock-with-staged (mock-with-queued m 0) nil)))))
+    ((o/CuStreamQuery s) (yes nil (need (in-ctx m0) "stream" s)))
+    ((o/CuCaptureBegin s _)
+     (let ((m (need (drained (in-ctx m0)) "stream" s)))
+       (if (mock-capture m) (yes nil (boom "nested capture"))
+         (yes nil (mock-with-nodes (mock-with-capture m t) nil)))))
+    ((o/CuCaptureEnd s)
+     (let* ((m (need (in-ctx m0) "stream" s)) (x (fresh m "graph")))
+       (if (not (mock-capture m)) (yes nil (boom "capture end without capture"))
+         (yes (car x) (mock-with-capture (mock-with-graphs (cdr x)
+                                                            (put (mock-graphs (cdr x)) (car x)
+                                                                 (reverse (mock-nodes m)))) nil)))))
+    ((o/CuGraphInst g)
+     (let* ((m (need (in-ctx m0) "graph" g)) (x (fresh m "exec")))
+       (yes (car x) (mock-with-execs (cdr x) (put (mock-execs (cdr x)) (car x) g)))))
+    ((o/CuGraphLaunch e s)
+     (let ((m (need (need (in-ctx m0) "exec" e) "stream" s)))
+       (yes nil (queue m (o/make-agnode 4 0 0 (map-get-or (mock-execs m) e 0) nil)))))
+    ((o/CuGraphExecDel e) (yes nil (untrack (drained (in-ctx m0)) "exec" e)))
+    ((o/CuGraphDel g) (yes nil (untrack (drained (in-ctx m0)) "graph" g)))
+    ((o/CuGraphNodes g)
+     (let ((m (need (in-ctx m0) "graph" g))) (yes (map-get-or (mock-graphs m) g nil) m)))
+    ((o/CuEventNew) (let ((x (fresh (in-ctx m0) "event"))) (yes (car x) (cdr x))))
+    ((o/CuEventDel e) (yes nil (untrack (in-ctx m0) "event" e)))
+    ((o/CuEventRec e s) (yes nil (need (need (in-ctx m0) "event" e) "stream" s)))
+    ((o/CuEventSync e) (yes nil (need (in-ctx m0) "event" e)))
+    ((o/CuModLoad x)
+     (let ((m (in-ctx m0)))
+       (if (not (equal x (ptx/emit-full-ptx-for-arch (mock-arch m))))
+         (yes nil (boom "module is not the Pure-Alien bundle"))
+         (let ((y (fresh m "module"))) (yes (car y) (cdr y))))))
+    ((o/CuModFn mod name)
+     (let ((m (need (in-ctx m0) "module" mod)))
+       (if (null (map-get (mock-entries m) name)) (yes nil (boom "unknown kernel"))
+         (let ((x (fresh m "fn")))
+           (yes (car x) (mock-with-fns (cdr x) (put (mock-fns (cdr x)) (car x) name)))))))
+    ((o/CuFuncGetAttr a f)
+     (let ((m (need (in-ctx m0) "fn" f))) (yes (if (fx= a 4) 168 0) m)))
+    ((o/CuFuncSetAttr f _ _) (yes nil (need (in-ctx m0) "fn" f)))
+    ((o/CuModUnload mod)
+     (let ((m1 (untrack (drained (in-ctx m0)) "module" mod)))
+       (yes nil (mock-with-fns (drop-kind m1 "fn" (map-keys (mock-live m1))) (map)))))
+    ((o/CuLaunch f gx gy gz bx smem s args)
+     (let* ((m (need (need (in-ctx m0) "fn" f) "stream" s)) (name (map-get-or (mock-fns m) f ""))
+            (sig (map-get (mock-entries m) name)) (k (kernel-slot name 0)))
+       (if (or (null sig) (fx< k 0) (fx< gx 1) (fx> gx 2147483647)
+               (fx< gy 1) (fx> gy 65535) (fx< gz 1) (fx> gz 65535) (fx< bx 1)
+               (fx> bx (sig-maxntid sig))
+               (and (fx> (sig-reqntid sig) 0) (not (fx= bx (sig-reqntid sig))))
+               (not (fx= smem (if (fx= k 17) 114752 0)))
+               (not (launch-args-ok m k sig args 0)))
+         (yes nil (boom "launch disagrees with PTX"))
+         (yes nil (queue m (o/make-agnode 0 f gx 0 args))))))
+    ((o/CuTmapEncode a _)
+     (let ((m (need-range (in-ctx m0) a 192000 t))) (yes (u8-vec-make 128 7) m)))
+    ((o/CuMemset a _ n s)
+     (let ((m (need (need-range (in-ctx m0) a n t) "stream" s)))
+       (yes nil (queue m (o/make-agnode 2 0 0 0 nil)))))
+    ((o/CuHtoD a h data s)
+      (let* ((m (need (need-range (need-range (in-ctx m0) a (len data) t) h (len data) nil) "stream" s))
+             (m1 (if (fx<= (len data) 8192) (mock-with-htods m (cons (make-seg a data) (mock-htods m))) m)))
+        (yes nil (queue (mark-staged m1 h (len data)) (o/make-agnode 1 0 0 0 nil)))))
+    ((o/CuDtoH h a n s)
+     (let* ((m (need (need-range (need-range (in-ctx m0) a n t) h n nil) "stream" s))
+            (m1 (mock-with-segs m (cons (make-seg h (download m a n)) (mock-segs m))))
+            (m2 (mark-staged m1 h n)))
+       (yes nil (queue m2 (o/make-agnode 1 0 0 0 nil)))))
+    ((o/CuDtoD a b n s)
+     (let ((m (need (need-range (need-range (in-ctx m0) a n t) b n t) "stream" s)))
+       (yes nil (queue m (o/make-agnode 1 0 0 0 nil)))))
+    ((o/HostLoad h n)
+     (let ((m (need-range (drained m0) h n nil)))
+       (yes (overlay (reverse (mock-segs m)) h (u8-vec-make n 0)) m)))
+    ((o/LtCreate) (let ((x (fresh (in-ctx m0) "lt"))) (yes (car x) (cdr x))))
+    ((o/LtDestroy h) (yes nil (untrack (drained (in-ctx m0)) "lt" h)))
+    ((o/LtDescCreate) (let ((x (fresh (in-ctx m0) "desc"))) (yes (car x) (cdr x))))
+    ((o/LtDescSet op _ _) (yes nil (need (in-ctx m0) "desc" op)))
+    ((o/LtDescDel op) (yes nil (untrack (in-ctx m0) "desc" op)))
+    ((o/LtLayoutCreate _ _ _) (let ((x (fresh (in-ctx m0) "layout"))) (yes (car x) (cdr x))))
+    ((o/LtLayoutDel x) (yes nil (untrack (in-ctx m0) "layout" x)))
+    ((o/LtPrefCreate) (let ((x (fresh (in-ctx m0) "pref"))) (yes (car x) (cdr x))))
+    ((o/LtPrefSet x _) (yes nil (need (in-ctx m0) "pref" x)))
+    ((o/LtPrefDel x) (yes nil (untrack (in-ctx m0) "pref" x)))
+    ((o/LtHeuristic h op a b c pref)
+     (let ((m (need (need (need (need (need (need (in-ctx m0) "lt" h) "desc" op) "layout" a)
+                          "layout" b) "layout" c) "pref" pref)))
+       (yes (list (o/make-agltcand (u8-vec-make 64 3) 1048576 0)) m)))
+    ((o/LtCheck h op a b c algo)
+     (let ((m (need (need (need (need (need (in-ctx m0) "lt" h) "desc" op) "layout" a) "layout" b) "layout" c)))
+       (if (not (fx= (len algo) 64)) (yes nil (boom "bad algorithm")) (yes 1048576 m))))
+    ((o/LtMatmul h op a ad b bd c cd algo ws s mm n k)
+      (let* ((m (need (need (need (need (need (need (in-ctx m0) "lt" h) "desc" op) "layout" ad)
+                                  "layout" bd) "layout" cd) "stream" s))
+             (m1 (need-range (need-range (need-range (need-range m a (* (* n k) 2) t)
+                                                     b (* (* mm k) 2) t) c (* (* mm n) 2) t)
+                             ws 33554432 t)))
+        (if (not (fx= (len algo) 64)) (yes nil (boom "bad matmul algorithm"))
+          (yes nil (queue m1 (o/make-agnode 0 op 1 0 nil))))))
+    ((o/FileOpen _)
+     (cond ((fx= (len (mock-file m0)) 0) (cons (o/make-agrep 2 nil) m0))
+           ((mock-fd-zero m0) (yes 0 (track m0 "fd" 0)))
+           (t (let ((x (fresh m0 "fd"))) (yes (car x) (cdr x))))))
+    ((o/FileSize fd) (let ((m (need m0 "fd" fd))) (yes (mock-fsize m) m)))
+    ((o/FileRead fd off n)
+     (let ((m (need m0 "fd" fd)))
+       (if (> (+ off n) (mock-fsize m)) (yes nil (boom "file read past end"))
+         (let ((sn (mock-short-n m)))
+           (cond ((fx= sn 1) (yes (u8-vec-make (if (fx> n 0) (fx- n 1) 0) 0) (mock-with-short-n m 0)))
+                 ((fx> sn 1) (yes (file-read m off n) (mock-with-short-n m (fx- sn 1))))
+                 (t (yes (file-read m off n) m)))))))
+    ((o/FileClose fd) (yes nil (untrack m0 "fd" fd)))))
+
+;; Driver implementation with failure injection and an absolute fatal boundary.
+;; After a fatal latch only FileClose may still run; open, size and read are refused.
+;; A failed capture-end still ends capture, matching real CUDA.
+(impl (o/AgDriver Mock)
+  ;; Performs one operation unless the scripted failure lands here.
+  (def ag-exec ((m0 Mock) (cmd o/AgCmd)) -> (pair o/AgRep Mock)
+    (let ((name0 (op-name cmd)))
+      (if (and (mock-fatal m0) (not (equal name0 "close")))
+        (cons (o/make-agrep 700 nil) (boom "call after fatal poison"))
+        (let* ((name name0)
+               (m (mock-with-log (mock-with-calls m0 (fx+ (mock-calls m0) 1)) (cons name (mock-log m0)))))
+          (cond
+            ((and (equal name (mock-fail-op m)) (fx> (mock-fail-n m) 1))
+             (exec-one (mock-with-fail-n m (fx- (mock-fail-n m) 1)) cmd))
+            ((and (equal name (mock-fail-op m)) (fx= (mock-fail-n m) 1))
+             (let ((m1 (mock-with-fatal (mock-with-fail-n m 0)
+                                        (and (p/ag-fatal (mock-fail-code m))
+                                             (not (or (equal name "open") (equal name "size")
+                                                      (equal name "read") (equal name "close")))))))
+               (cons (o/make-agrep (mock-fail-code m) nil)
+                     (if (equal name "capture-end") (mock-with-capture m1 nil) m1))))
+            ((and (equal name (mock-fail2-op m)) (fx> (mock-fail2-n m) 1))
+             (exec-one (mock-with-fail2-n m (fx- (mock-fail2-n m) 1)) cmd))
+            ((and (equal name (mock-fail2-op m)) (fx= (mock-fail2-n m) 1))
+             (let ((m1 (mock-with-fatal (mock-with-fail2-n m 0)
+                                        (and (p/ag-fatal (mock-fail2-code m))
+                                             (not (or (equal name "open") (equal name "size")
+                                                      (equal name "read") (equal name "close")))))))
+               (cons (o/make-agrep (mock-fail2-code m) nil)
+                     (if (equal name "capture-end") (mock-with-capture m1 nil) m1))))
+            (t (exec-one m cmd))))))))
+
+;; ---- fixtures ----
+
+;; Shape text for a checkpoint header.
+(def- shape-text ((v (vec i64)) (i i64) (acc str)) -> str
+  (if (fx>= i (len v)) acc
+    (shape-text v (fx+ i 1) (cat acc (if (fx> i 0) "," "") (str (at v i))))))
+;; Header entries in spec order with gapless offsets.
+(def- header-go ((xs (list p/AgTensor)) (off int) (sb !strbuf) (first bool)) -> !strbuf
+  (if (null xs) sb
+    (let* ((s (car xs)) (n (p/ag-tensor-bytes s))
+           (text (cat (if first "" ",") "\"" (p/agtensor-name s)
+                      "\":{\"dtype\":\"F16\",\"shape\":[" (shape-text (p/agtensor-shape s) 0 "")
+                      "],\"data_offsets\":[" (str off) "," (str (+ off n)) "]}")))
+      (header-go (cdr xs) (+ off n) (strbuf-push-str! sb text) nil))))
+;; Exact checkpoint prefix and header; the mock pads reads of the data region.
+(def- checkpoint-file () -> u8-vec
+  (let* ((header (cat "{" (strbuf-to-str (header-go (p/ag-tensor-specs) 0 (strbuf-new 196608) t)) "}"))
+         (v (u8-vec-make (fx+ 8 (len header)) 0))
+         (a (u8-vec-set-u32 v 0 (len header))))
+    (u8-vec-copy-str a 8 header)))
+;; Checkpoint size for the generated header.
+(def- checkpoint-size ((f u8-vec)) -> int (+ (len f) (p/ag-checkpoint-data-bytes)))
+;; Standard mock and runtime.
+(def- runtime ((cfg p/AgCfg) (arch i64)) -> (g/AgRt Mock)
+  (let ((f (checkpoint-file)))
+    (g/ag-rt (mock-new cfg arch 1099511627776 2199023255552 f (checkpoint-size f)))))
+;; Creates an engine at ordinary caller addresses.
+(def- create ((rt (g/AgRt Mock)) (cfg p/AgCfg)) -> (g/AgRt Mock)
+  (g/ag-engine-create rt cfg (p/ag-compute-plan cfg) 1048576 2097152 3145728 4194304))
+;; Load request for the generated checkpoint.
+(def- load-req ((flags i64)) -> p/AgLoadReq
+  (p/make-agloadreq 5242880 4194304 1 flags (p/make-agspan 6291456 17) "model.safetensors"
+                    (p/make-agspan 7340032 352) (p/ag-pinned-suppress) (u8-vec-make 0 0) 0))
+;; Output capacities at disjoint addresses.
+(def- out-spec ((b i64) (mn i64)) -> p/AgOutSpec
+  (p/make-agoutspec 8388608 1 (p/make-agspan 16777216 (* (fx* b mn) 4)) (p/make-agspan 17825792 (* b 4))
+                    (p/make-agspan 18874368 (* b 4)) (p/make-agspan 19922944 (* b 4))))
+;; Decode controls for a short prompt.
+(def- decode ((b i64) (bm i64) (flags i64)) -> p/AgDecode
+  (p/make-agdecode b (p/make-agspan 10485760 (* (fx* b 4) 4))
+                   (apply vec (repeat-prompts b nil)) 4 4 bm flags 0 0 1065353216))
+;; Prompt tokens for rows.
+(def- repeat-prompts ((b i64) (acc (list i64))) -> (list i64)
+  (if (fx<= b 0) acc (repeat-prompts (fx- b 1) (append acc (list 50258 50259 50359 50363)))))
+;; Single-chunk PCM request.
+(def- pcm-req ((b i64) (bm i64)) -> p/AgTransReq
+  (p/make-agtransreq 5242880 4194304 1 (p/make-agspan 33554432 (* b 640000)) (u8-vec-make (fx* b 640000) 0)
+                     (p/make-agspan 12582912 (* b 4)) (apply vec (repeat-lens b nil)) (decode b bm 0)
+                     0 0 0 0 0 0 0))
+;; Equal PCM lengths.
+(def- repeat-lens ((b i64) (acc (list i64))) -> (list i64)
+  (if (fx<= b 0) acc (repeat-lens (fx- b 1) (cons 160000 acc))))
+;; Three prompt tokens per row, one short of the decode default.
+(def- repeat-prompts3 ((b i64) (acc (list i64))) -> (list i64)
+  (if (fx<= b 0) acc (repeat-prompts3 (fx- b 1) (append acc (list 50258 50259 50359)))))
+;; Decode controls with three prompts per row.
+(def- decode3 ((b i64) (bm i64) (flags i64)) -> p/AgDecode
+  (p/make-agdecode b (p/make-agspan 10485760 (* (fx* b 3) 4))
+                   (apply vec (repeat-prompts3 b nil)) 3 4 bm flags 0 0 1065353216))
+;; Single-chunk PCM request with three prompts per row.
+(def- pcm-req3 ((b i64) (bm i64)) -> p/AgTransReq
+  (p/make-agtransreq 5242880 4194304 1 (p/make-agspan 33554432 (* b 640000)) (u8-vec-make (fx* b 640000) 0)
+                     (p/make-agspan 12582912 (* b 4)) (apply vec (repeat-lens b nil)) (decode3 b bm 0)
+                     0 0 0 0 0 0 0))
+;; Sets a scripted driver failure.
+(def- inject ((rt (g/AgRt Mock)) (op str) (n i64) (code i64)) -> (g/AgRt Mock)
+  (g/agrt-with-world rt (mock-with-fail-code (mock-with-fail-n (mock-with-fail-op (g/agrt-world rt) op) n) code)))
+;; Second concurrent fault for paired-failure tests.
+(def- inject2 ((rt (g/AgRt Mock)) (op str) (n i64) (code i64)) -> (g/AgRt Mock)
+  (g/agrt-with-world rt (mock-with-fail2-code (mock-with-fail2-n (mock-with-fail2-op (g/agrt-world rt) op) n) code)))
+;; True when any live handle has the kind prefix.
+(def- has-kind ((xs (list str)) (kind str)) -> bool
+  (and (not (null xs))
+       (or (fx= (string-find (car xs) (cat kind ":") 0) 0) (has-kind (cdr xs) kind))))
+;; Zero file handles, covering fd zero through the shared prefix check.
+(def- no-fd ((m Mock)) -> bool (not (has-kind (map-keys (mock-live m)) "fd")))
+;; Counts sync entries in a driver log.
+(def- count-sync ((xs (list str)) (n i64)) -> i64
+  (cond
+    ((null xs) n)
+    ((equal (car xs) "sync") (count-sync (cdr xs) (fx+ n 1)))
+    (t (count-sync (cdr xs) n))))
+;; Counts one operation name in a driver log.
+(def- count-op ((xs (list str)) (op str) (n i64)) -> i64
+  (cond
+    ((null xs) n)
+    ((equal (car xs) op) (count-op (cdr xs) op (fx+ n 1)))
+    (t (count-op (cdr xs) op n))))
+;; True when an operation ran at least once.
+(def- has-op ((xs (list str)) (op str)) -> bool (fx> (count-op xs op 0) 0))
+;; Sets a scripted short FileRead for the nth read.
+(def- inject-short ((rt (g/AgRt Mock)) (n i64)) -> (g/AgRt Mock)
+  (g/agrt-with-world rt (mock-with-short-n (g/agrt-world rt) n)))
+;; Launches for one kernel handle, newest first.
+(def- launches-of ((xs (list o/AgNode)) (fn int) (acc (list o/AgNode))) -> (list o/AgNode)
+  (cond
+    ((null xs) acc)
+    ((= (o/agnode-fn (car xs)) fn) (launches-of (cdr xs) fn (cons (car xs) acc)))
+    (t (launches-of (cdr xs) fn acc))))
+;; Decodes the length-penalty bits from the newest beam-final launch, or -1.
+;; Launches-of is oldest-first, so reverse to reach the newest.
+(def- beam-penalty-bits ((xs (list o/AgNode))) -> int
+  (if (null xs) -1
+    (let* ((y (reverse xs)) (args (o/agnode-args (car y))))
+      (if (null args) -1 (o/agarg-val (car (reverse args)))))))
+;; Last beam-final bits in a mock, or -1 when absent.
+(def- last-penalty ((m Mock) (e o/AgEng)) -> int
+  (beam-penalty-bits (launches-of (mock-launs m) (at (o/ageng-fns e) 30) nil)))
+;; Argument at one position in an argument list.
+(def- arg-at-go ((xs (list o/AgArg)) (i i64)) -> int
+  (cond
+    ((null xs) -1)
+    ((fx= i 0) (o/agarg-val (car xs)))
+    (t (arg-at-go (cdr xs) (fx- i 1)))))
+;; Argument value at one position in a node.
+(def- node-arg ((x o/AgNode) (i i64)) -> int (arg-at-go (o/agnode-args x) i))
+;; True when one value already occurs in a list.
+(def- has-int ((xs (list int)) (v int)) -> bool
+  (and (not (null xs)) (or (= (car xs) v) (has-int (cdr xs) v))))
+;; True when all KV pointers in nodes are pairwise distinct.
+(def- kv-distinct ((xs (list int)) (acc (list int))) -> bool
+  (cond
+    ((null xs) t)
+    ((has-int acc (car xs)) nil)
+    (t (kv-distinct (cdr xs) (cons (car xs) acc)))))
+;; Beam-scores payload at a device address, or nil.
+(def- find-hto ((xs (list Seg)) (addr int) (n i64)) -> (? Seg)
+  (cond
+    ((null xs) nil)
+    ((and (= (seg-addr (car xs)) addr) (fx= (len (seg-data (car xs))) n)) (car xs))
+    (t (find-hto (cdr xs) addr n))))
+;; First n elements of a list.
+(def- take ((xs (list int)) (n i64)) -> (list int)
+  (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+;; KV pointers from launches, oldest first.
+(def- kv-list ((xs (list o/AgNode)) (acc (list int))) -> (list int)
+  (if (null xs) acc (kv-list (cdr xs) (cons (node-arg (car xs) 2) acc))))
+;; Count of one value in a list.
+(def- kv-count ((xs (list int)) (v int) (n i64)) -> i64
+  (cond ((null xs) n) ((= (car xs) v) (kv-count (cdr xs) v (fx+ n 1)))
+        (t (kv-count (cdr xs) v n))))
+;; Exact KV position for one layer and kind (self when t).
+(def- kv-want ((e o/AgEng) (l i64) (self bool)) -> int
+  (let* ((cfg (o/ageng-cfg e)) (max-b (p/agcfg-max-batch cfg))
+         (rmax (* max-b (p/agcfg-max-beams cfg))) (slab (o/ageng-slab e))
+         (plan (o/ageng-plan e)))
+    (+ slab (if self (p/ag-plan-word plan 14) (p/ag-plan-word plan 12))
+       (* l (if self (* rmax 2293760) (* max-b 7680000))))))
+;; True when all 32 self-KV positions appear exactly once in a slice.
+(def- kv-self-ok ((xs (list int)) (e o/AgEng) (l i64)) -> bool
+  (if (fx>= l 32) t
+      (and (fx= (kv-count xs (kv-want e l t) 0) 1) (kv-self-ok xs e (fx+ l 1)))))
+;; True when all 32 cross-KV positions appear exactly once in a slice.
+(def- kv-cross-ok ((xs (list int)) (e o/AgEng) (l i64)) -> bool
+  (if (fx>= l 32) t
+      (and (fx= (kv-count xs (kv-want e l nil) 0) 1) (kv-cross-ok xs e (fx+ l 1)))))
+;; Newest launch argument for one kernel slot, or -1 when absent.
+(def- newest-arg ((m Mock) (e o/AgEng) (k i64) (i i64)) -> int
+  (let ((xs (launches-of (mock-launs m) (at (o/ageng-fns e) k) nil)))
+    (if (null xs) -1 (node-arg (car (reverse xs)) i))))
+;; True when one launch carries the expected value at one argument position.
+(def- has-arg ((xs (list o/AgNode)) (i i64) (v int)) -> bool
+  (cond ((null xs) nil) ((= (node-arg (car xs) i) v) t) (t (has-arg (cdr xs) i v))))
+;; True when every launch carries the expected value at one argument position.
+(def- all-arg ((xs (list o/AgNode)) (i i64) (v int)) -> bool
+  (cond ((null xs) t) ((not (= (node-arg (car xs) i) v)) nil) (t (all-arg (cdr xs) i v))))
+;; True when every embed launch pairs its row tails exactly: step rows are 1 and 1, prefill rows are 4 and 3.
+(def- embed-ok ((xs (list o/AgNode))) -> bool
+  (cond
+    ((null xs) t)
+    (t (let* ((a8 (node-arg (car xs) 8)) (a9 (node-arg (car xs) 9)))
+         (and (or (and (= a8 1) (= a9 1)) (and (= a8 4) (= a9 3))) (embed-ok (cdr xs)))))))
+;; Counts prefill embed launches by token buffer and row count: argument 0 at persist 11 and argument 6 at 4.
+(def- embed-prefill-n ((xs (list o/AgNode)) (p11 int) (n i64)) -> i64
+  (cond
+    ((null xs) n)
+    ((and (= (node-arg (car xs) 0) p11) (= (node-arg (car xs) 6) 4))
+     (embed-prefill-n (cdr xs) p11 (fx+ n 1)))
+    (t (embed-prefill-n (cdr xs) p11 n))))
+;; Counts uncaptured step embed launches by token buffer and row count: argument 0 at persist 10 and argument 6 at 12.
+(def- embed-step-n ((xs (list o/AgNode)) (p10 int) (n i64)) -> i64
+  (cond
+    ((null xs) n)
+    ((and (= (node-arg (car xs) 0) p10) (= (node-arg (car xs) 6) 12))
+     (embed-step-n (cdr xs) p10 (fx+ n 1)))
+    (t (embed-step-n (cdr xs) p10 n))))
+;; True when each embed launch pairs its row tails with its position.
+;; Classification is by argument 0 and argument 6: prefill at 0, step at persist.
+(def- embed-pos-ok ((xs (list o/AgNode)) (p8 int) (p10 int) (p11 int)) -> bool
+  (cond
+    ((null xs) t)
+    (t (let* ((a0 (node-arg (car xs) 0)) (a4 (node-arg (car xs) 4)) (a6 (node-arg (car xs) 6))
+              (a8 (node-arg (car xs) 8)) (a9 (node-arg (car xs) 9)))
+         (and (or (and (= a0 p11) (= a6 4) (= a8 4) (= a9 3) (= a4 0))
+                  (and (= a0 p10) (not (= a6 12)) (= a8 1) (= a9 1) (= a4 p8))
+                  (and (= a0 p10) (= a6 12) (= a8 1) (= a9 1) (= a4 p8)))
+              (embed-pos-ok (cdr xs) p8 p10 p11))))))
+;; True when beam scores put zero on each first beam and neg elsewhere.
+(def- beam-ok ((v u8-vec) (i i64) (r i64) (bm i64)) -> bool
+  (cond
+    ((fx>= i r) t)
+    ((fx= (fxmod i bm) 0) (and (fx= (u8-vec-u32-at v (fx* i 4)) 0) (beam-ok v (fx+ i 1) r bm)))
+    (t (and (fx= (u8-vec-u32-at v (fx* i 4)) (p/ag-neg-1e30-bits)) (beam-ok v (fx+ i 1) r bm)))))
+;; Queues n disjoint staging bursts without an explicit sync.
+(def- bursts-go ((c (o/AgCx Mock)) (n i64) (off i64)) -> (o/AgCx Mock)
+  (if (fx<= n 0) c
+    (let* ((e (o/agcx-eng c))
+           (h1 (o/ag-htod (o/ageng-slab e) off (u8-vec-make 16 0) c))
+           (h2 (o/ag-dtoh (fx+ 160 off) (o/ageng-slab e) 16 h1)))
+      (bursts-go h2 (fx- n 1) (fx+ off 16)))))
+;; Full clean invariant after a successful destroy. Zero means no leaked handles or blocks.
+(def- clean-count ((m Mock)) -> i64
+  (+ (chk "zero open handles" (fx= (len (mock-live m)) 0))
+     (+ (chk "zero leaked blocks" (null (mock-blks m)))
+        (+ (chk "empty stream" (and (fx= (mock-queued m) 0) (null (mock-staged m))
+                                    (null (mock-ctxs m)) (not (mock-capture m))))
+           (chk "zero open file handles" (no-fd m))))))
+;; True when every live handle is a file descriptor.
+(def- only-fds ((xs (list str))) -> bool
+  (or (null xs) (and (fx= (string-find (car xs) "fd:" 0) 0) (only-fds (cdr xs)))))
+;; Leak check for injected-fd cases where the descriptor is expected to stay open.
+(def- drained-count ((m Mock)) -> i64
+  (+ (chk "zero leaked blocks" (null (mock-blks m)))
+     (+ (chk "empty stream" (and (fx= (mock-queued m) 0) (null (mock-staged m))
+                                (null (mock-ctxs m)) (not (mock-capture m))))
+        (chk "only injected fd remains" (only-fds (map-keys (mock-live m)))))))
+;; Quarantine invariant. Resources stay owned, files still close, nothing double-frees.
+(def- quar-count ((m Mock) (e o/AgEng)) -> i64
+  (+ (chk "quarantine zero file handles" (no-fd m))
+     (+ (chk "quarantine blocks retained" (and (> (o/ageng-slab e) 0) (> (len (mock-blks m)) 0)))
+        (+ (chk "quarantine stream retained" (not (null (map-get-or (mock-live m)
+                                                              (key "stream" (o/ageng-stream e)) nil))))
+           (chk "quarantine no double free" (not (mock-capture m)))))))
+;; Never-created engine invariant. Destruction is a no-op but its world must drain, keep its
+;; blocks and close files with no capture left.
+(def- m5-count ((m Mock)) -> i64
+  (+ (chk "m5 zero file handles" (no-fd m))
+     (+ (chk "m5 blocks retained" (> (len (mock-blks m)) 0))
+        (+ (chk "m5 drained" (and (fx= (mock-queued m) 0) (null (mock-staged m))))
+           (chk "m5 no capture" (not (mock-capture m)))))))
+
+;; ---- checks ----
+;; Live engine or a test failure.
+(def- must-eng ((rt (g/AgRt Mock)) (h int)) -> o/AgEng
+  (let ((e (g/ag-engine-state rt h))) (if (null e) (error "missing engine") e)))
+
+;; Catalog agreement for both PTX architectures.
+(def- catalog-ok ((arch i64) (i i64)) -> bool
+  (let ((m (ptx-entries (ptx/emit-full-ptx-for-arch arch) 0 (map)))) (catalog-go m i arch)))
+;; Checks catalog slots against parsed PTX.
+(def- catalog-go ((m (map str Sig)) (i i64) (arch i64)) -> bool
+  (cond
+    ((fx>= i 61) (fx= (len m) (if (fx>= arch 90) 61 60)))
+    ((and (fx= i 17) (fx< arch 90)) (catalog-go m (fx+ i 1) arch))
+    (t (let ((s (map-get m (at (p/ag-kernel-names) i))))
+         (and (not (null s)) (equal (sig-kinds s) (at (p/ag-kernel-sigs) i))
+              (fx= (sig-maxntid s) (p/ag-kernel-maxntid i)) (fx= (sig-reqntid s) 0)
+              (catalog-go m (fx+ i 1) arch))))))
+;; Pure plan, span, catalog and schedule checks.
+(def- test-pure () -> i64
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 0)) (plan (p/ag-compute-plan cfg))
+         (rt (runtime cfg 80)) (made (g/ag-plan-compute rt cfg 4611686018427387904 9223372036854775808 0))
+         (bad-err (g/ag-plan-compute rt cfg 1048576 2097152 1048576)))
+    (+ (same "plan words" (p/agplan-words plan)
+             (vec 1 0 1 1 224 447 0 3087488000 3087488000 0 3087488000 16777216 3104265216 245760000
+                  3350025216 73400320 3423425536 38400000 3423425536 3840000 3427265536 7680000
+                  3461825536 33554432 3495379968 67108864 0 0))
+       (+ (chk "plan bytes and liveness" (and (fx= (len (p/agplan-raw plan)) 256) (p/ag-verify-liveness plan)))
+          (+ (chk "high plan spans" (fx= (g/agrt-rc made) 0))
+             (+ (chk "aliased error untouched"
+                     (and (fx= (g/agrt-rc bad-err) -1) (not (p/agerror-writable (g/agrt-error bad-err)))))
+                (+ (chk "range end exact" (and (p/ag-range-valid 9223372036854775808 9223372036854775808)
+                                               (not (p/ag-range-valid 9223372036854775808 9223372036854775809))
+                                               (not (p/ag-range-valid 0 1))))
+                   (+ (chk "overlap edges"
+                           (and (not (p/ag-spans-overlap (p/make-agspan 10 10) (p/make-agspan 20 10)))
+                                (p/ag-spans-overlap (p/make-agspan 10 11) (p/make-agspan 20 10))))
+                      (+ (chk "config codes"
+                              (and (fx= (p/ag-validate-cfg (p/agcfg-with-abi cfg 2)) -2)
+                                   (fx= (p/ag-validate-cfg (p/agcfg-with-max-batch cfg 33)) -1)
+                                   (fx= (p/ag-validate-cfg (p/agcfg-with-burst cfg 3)) -1)))
+                         (+ (chk "sm80 catalog" (catalog-ok 80 0))
+                            (+ (chk "sm90 catalog" (catalog-ok 90 0))
+                               (+ (same "tensor count" (len (p/ag-tensor-specs)) 1259)
+                                  (+ (chk "checkpoint bytes"
+                                          (= (p/ag-checkpoint-data-bytes) 3086981120))
+                                     (+ (chk "pass schedules"
+                                             (and (fx= (len (p/ag-pass1-chunks 960001)) 3)
+                                                  (fx= (p/agpass2-frames (p/ag-pass2-window 480160 3000)) 1)
+                                                  (= (p/agpass2-seek (p/ag-pass2-window 480160 3001)) -1)))
+                                        (+ (chk "segment retrieval"
+                                                (let ((r (p/ag-retrieve-segment (vec 50365 10 50465 50257) 100 3000)))
+                                                  (and (fx= (len (p/agretrieve-segments r)) 1)
+                                                       (fx= (p/agretrieve-advance r) 3000))))
+                                           (+ (chk "srt frame" (equal (p/ag-format-srt-frame 372345) "01:02:03,450"))
+                                              (clean-count (g/agrt-world rt))))))))))))))))))
+;; Full sm_80 lifecycle with load, Mel, PCM, features and destroy.
+(def- test-lifecycle () -> i64
+  (let* ((cfg (p/ag-cfg 0 1 5 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (qc (mock-queued (g/agrt-world a)))
+         (not-loaded (g/ag-engine-transcribe a h (pcm-req 1 1) (out-spec 1 4)))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (mel (g/ag-engine-mel-global-max loaded h
+                 (p/make-agmelreq 5242880 4194304 6291456 1 0 (p/make-agspan 33554432 160800)
+                                  (u8-vec-make 160800 0) 480000 0 40000 0 200 (p/ag-neg-1e30-bits) 0)))
+         (pcm (g/ag-engine-transcribe mel h (pcm-req 1 5) (out-spec 1 4)))
+         (pe (must-eng pcm h)) (pm (g/agrt-world pcm))
+         (bb (newest-arg pm pe 30 13)) (bm (newest-arg pm pe 30 14))
+         (feat (g/ag-engine-transcribe-features-bench pcm h
+                  (p/make-agfeatreq 5242880 4194304 1 (p/make-agspan 33554432 768000)
+                                    (u8-vec-make 768000 0) (decode 1 1 0) 0 0) (out-spec 1 4)))
+         (gone (g/ag-engine-destroy feat h 4194304))
+         (stale (g/ag-engine-destroy gone h 4194304)))
+    (+ (same "create" (g/agrt-rc a) 0)
+       (+ (chk "create drains warm" (fx= qc 0))
+          (+ (same "not loaded" (g/agrt-rc not-loaded) -6)
+          (+ (same "load" (g/agrt-rc loaded) 0)
+             (+ (same "mel bits" (g/agrt-out mel) 1065353216)
+                (+ (same "pcm" (g/agrt-rc pcm) 0)
+                   (+ (same "beam batch" bb 1)
+                      (+ (same "beam beams" bm 5)
+                         (+ (same "pcm tokens" (p/agtransout-tokens (g/agrt-out pcm)) (vec 123 456 0 0))
+                      (+ (same "features" (g/agrt-rc feat) 0)
+                         (+ (same "model generation" (p/agtransout-model-gen (g/agrt-out feat)) 1)
+                            (+ (same "destroy" (g/agrt-rc gone) 0)
+                               (+ (same "stale" (g/agrt-rc stale) -1)
+                                  (+ (chk "no queued work" (fx= (mock-queued (g/agrt-world gone)) 0))
+                                     (clean-count (g/agrt-world gone))))))))))))))))))
+;; Hopper creation, high addresses and creation rejections.
+(def- test-create-edges () -> i64
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (f (checkpoint-file))
+         (high (create (g/ag-rt (mock-new cfg 90 9223372036854775808 4611686018427387904 f (checkpoint-size f))) cfg))
+         (e (must-eng high (g/agrt-out high)))
+         (arch (create (runtime cfg 70) cfg))
+         (fp8-cfg (p/agcfg-with-opts cfg 1)) (fp8 (create (runtime fp8-cfg 80) fp8-cfg))
+         (cap-cfg (p/agcfg-with-quarantine-cap cfg 1000)) (cap (create (runtime cap-cfg 80) cap-cfg))
+         (mismatch (g/ag-engine-create (runtime cfg 80) cfg (p/ag-compute-plan (p/ag-cfg 0 2 1 224 447 1))
+                                       1048576 2097152 3145728 4194304))
+         (gone (g/ag-engine-destroy high (g/agrt-out high) 4194304)))
+    (+ (same "hopper high create" (g/agrt-rc high) 0)
+       (+ (chk "high slab unchanged" (= (o/ageng-slab e) 9223372036854775808))
+          (+ (chk "high host unchanged" (= (o/ageng-host e) 4611686018427387904))
+             (+ (chk "high handles" (> (o/ageng-ctx e) 9223372036854775808))
+                (+ (chk "graphs retained"
+                        (and (fx= (len (o/ageng-graphs e)) 1) (fx= (len (o/ageng-enc-graphs e)) 1)
+                             (o/aggraphrec-valid (car (o/ageng-graphs e)))))
+                   (+ (same "arch" (g/agrt-rc arch) -11)
+                      (+ (same "fp8" (g/agrt-rc fp8) -4)
+                         (+ (same "quarantine cap" (g/agrt-rc cap) -10)
+                            (+ (same "plan mismatch" (g/agrt-rc mismatch) -12)
+                               (+ (same "high destroy" (g/agrt-rc gone) 0)
+                                  (clean-count (g/agrt-world gone))))))))))))))
+;; Request validation, busy state, long-form geometry and bad checkpoints.
+(def- test-validation () -> i64
+  (let* ((cfg (p/ag-cfg 0 2 2 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (busy (g/ag-engine-transcribe (g/ag-mark-busy loaded h t) h (pcm-req 1 1) (out-spec 1 4)))
+         (short (g/ag-engine-transcribe loaded h (pcm-req 1 1)
+                   (p/agoutspec-with-tokens (out-spec 1 4) (p/make-agspan 16777216 4))))
+         (overlap (g/ag-engine-transcribe loaded h (pcm-req 1 1)
+                     (p/agoutspec-with-lengths (out-spec 1 4) (p/make-agspan 16777216 4))))
+         (prompt (g/ag-engine-transcribe loaded h
+                    (p/agtransreq-with-decode (pcm-req 1 1)
+                                              (p/agdecode-with-prompts (decode 1 1 0) (vec 1 2 3 51866)))
+                    (out-spec 1 4)))
+         (lf-req (p/make-agtransreq 5242880 4194304 1 (p/make-agspan 33554432 1920800)
+                                    (u8-vec-make 1920800 0) (p/ag-span-empty) (vec) (decode 1 1 8)
+                                    1065353216 960000 3000 480000 200 0 0))
+         (lf (g/ag-engine-transcribe loaded h lf-req (out-spec 1 4)))
+         (bad-lf (g/ag-engine-transcribe loaded h (p/agtransreq-with-left-halo lf-req 199) (out-spec 1 4)))
+         (mask (g/ag-engine-load-model loaded h
+                  (p/agloadreq-with-suppress-span (p/agloadreq-with-suppress (load-req 1) (vec 1 2 3)) (p/make-agspan 7340032 12))))
+         (c0 (count-op (mock-log (g/agrt-world loaded)) "close" 0))
+         (missing (g/ag-engine-load-model
+                    (g/agrt-with-world loaded (mock-with-file (g/agrt-world loaded) (u8-vec-make 0 0))) h
+                    (load-req 2)))
+         (c1 (count-op (mock-log (g/agrt-world missing)) "close" 0))
+         (bm0 (g/ag-engine-transcribe loaded h (pcm-req 1 0) (out-spec 1 4)))
+         (bm99 (g/ag-engine-transcribe loaded h (pcm-req 1 99) (out-spec 1 4)))
+         (gone (g/ag-engine-destroy missing h 4194304)))
+    (+ (same "busy" (g/agrt-rc busy) -5)
+       (+ (same "output bounds" (g/agrt-rc short) -3)
+          (+ (same "overlap" (g/agrt-rc overlap) -1)
+             (+ (same "prompt token" (g/agrt-rc prompt) -1)
+                (+ (same "long form" (g/agrt-rc lf) 0)
+                   (+ (same "bad halo" (g/agrt-rc bad-lf) -1)
+                      (+ (same "pinned mask" (g/agrt-rc mask) -9)
+                         (+ (same "missing file" (g/agrt-rc missing) -7)
+                            (+ (chk "missing no close" (fx= c1 c0))
+                               (+ (chk "missing no fd" (no-fd (g/agrt-world missing)))
+                                  (+ (same "zero beams" (g/agrt-rc bm0) -1)
+                                     (+ (same "excess beams" (g/agrt-rc bm99) -1)
+                                        (+ (chk "working model intact"
+                                                (o/ageng-loaded (must-eng missing h)))
+                                           (+ (same "validation destroy" (g/agrt-rc gone) 0)
+                                              (clean-count (g/agrt-world gone))))))))))))))))))
+;; Fatal, nonfatal and drain-before-free behavior.
+(def- test-faults () -> i64
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (fatal (g/ag-engine-transcribe (inject loaded "launch" 1 700) h (pcm-req 1 1) (out-spec 1 4)))
+         (calls (mock-calls (g/agrt-world fatal)))
+         (again (g/ag-engine-transcribe fatal h (pcm-req 1 1) (out-spec 1 4)))
+         (b (create (runtime cfg 80) cfg)) (h2 (g/agrt-out b))
+         (loaded2 (g/ag-engine-load-model b h2 (load-req 2)))
+         (failed-sync (g/ag-engine-transcribe (inject loaded2 "sync" 1 999) h2 (pcm-req 1 1) (out-spec 1 4)))
+         (destroyed (g/ag-engine-destroy (inject failed-sync "sync" 1 999) h2 4194304))
+         (f709 (g/ag-engine-transcribe (inject loaded "launch" 1 709) h (pcm-req 1 1) (out-spec 1 4)))
+         (lcalc (g/ag-engine-load-model (inject loaded "sync" 1 999) h (load-req 2)))
+         (read-fail (g/ag-engine-load-model (inject loaded "read" 1 -4) h (load-req 2)))
+         (lk (create fatal cfg))
+         (lc-gone (g/ag-engine-destroy lcalc h 4194304))
+         (e (must-eng destroyed h2)))
+    (+ (same "fatal 700" (g/agrt-rc fatal) -200)
+       (+ (same "fatal raw" (p/agerror-raw (g/agrt-error fatal)) 700)
+          (+ (same "no calls after poison" (mock-calls (g/agrt-world again)) calls)
+             (+ (same "failed sync" (g/agrt-rc failed-sync) -90)
+                (+ (same "quarantined destroy" (g/agrt-rc destroyed) -200)
+                   (+ (chk "slab retained" (> (o/ageng-slab e) 0))
+                      (+ (chk "dma quarantine" (fx= (o/ageng-dma e) 3))
+                         (+ (same "fatal 700-class restored" (p/agerror-restored (g/agrt-error f709)) 0)
+                            (+ (same "final sync" (g/agrt-rc lcalc) -90)
+                               (+ (same "read io" (g/agrt-rc read-fail) -7)
+                                  (+ (quar-count (g/agrt-world destroyed) e)
+                         (let* ((m (g/agrt-world fatal))
+                                (c (o/ag-cx m (g/agrt-global fatal) (must-eng fatal h)))
+                                (x (o/ag-run (o/CuInit) c)))
+                           (+ (same "run refuses latched call" (mock-calls (o/agcx-world x)) calls)
+                              (+ (same "skipped call reports lost" (o/agcx-st x) -200)
+                                 (+ (same "create after loss" (g/agrt-rc lk) -200)
+                                   (+ (same "failed load destroy" (g/agrt-rc lc-gone) 0)
+                                     (clean-count (g/agrt-world lc-gone))))))))))))))))))))
+;; True when a strict mock call raises.
+(def- refused ((m Mock) (cmd o/AgCmd)) -> bool !try
+  (let ((r (xa-try (lambda () -> any (o/ag-exec m cmd)))))
+    (not (and (vecp r) (eq (at r 0) 'ok)))))
+;; Direct strict-mock refusals, including PTX block and argument checks.
+(def- test-mock () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (m (g/agrt-world a))
+         (e (must-eng a (g/agrt-out a))) (s (o/ageng-stream e))
+         (in (cdr (o/ag-exec m (o/CuCtxPush (o/ageng-ctx e)))))
+         (queued (cdr (o/ag-exec in (o/CuMemset (o/ageng-slab e) 0 16 s))))
+         (fa2 (at (o/ageng-fns e) 15)) (init (at (o/ageng-fns e) 0))
+         (init-args (list (o/ap (o/ageng-slab e)) (o/af 1065353216) (o/au 1)))
+         (gone (g/ag-engine-destroy a (g/agrt-out a) 4194304)))
+    (+ (chk "zero handle" (refused m (o/CuStreamSync 0)))
+       (+ (chk "dead handle" (refused m (o/CuStreamSync 12345)))
+          (+ (chk "oob copy" (refused in (o/CuDtoD (o/ageng-slab e) (o/ageng-slab e) 99999999999 s)))
+             (+ (chk "wrapping copy"
+                     (refused in (o/CuDtoD 18446744073709551615 (o/ageng-slab e) 2 s)))
+                (+ (chk "wrong args"
+                        (refused in (o/CuLaunch init 1 1 1 256 0 s (list (o/ap (o/ageng-slab e))))))
+                   (+ (chk "wrong block"
+                           (refused in (o/CuLaunch fa2 1 1 1 256 0 s
+                                                   (list (o/ap (o/ageng-slab e)) (o/ap (o/ageng-slab e))
+                                                         (o/ap (o/ageng-slab e)) (o/ap (o/ageng-slab e))
+                                                         (o/ap (o/ageng-slab e)) (o/au 1) (o/au 1)
+                                                         (o/au 1) (o/au 1) (o/au 1) (o/aq 1) (o/aq 1)))))
+                      (+ (chk "unload queued" (refused queued (o/CuModUnload (o/ageng-module e))))
+                         (+ (chk "zero grid x" (refused in (o/CuLaunch init 0 1 1 256 0 s init-args)))
+                            (+ (chk "huge grid y" (refused in (o/CuLaunch init 1 65536 1 256 0 s init-args)))
+                               (+ (chk "zero grid z" (refused in (o/CuLaunch init 1 1 0 256 0 s init-args)))
+                                  (+ (chk "unknown kernel" (refused in (o/CuModFn (o/ageng-module e) "missing")))
+                                     (+ (same "mock destroy" (g/agrt-rc gone) 0)
+                                        (clean-count (g/agrt-world gone))))))))))))))))
+;; Partial batches, non-finite rows, cleanup and checkpoint rejection.
+(def- test-more () -> i64
+  (let* ((cfg (p/ag-cfg 0 4 2 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (partial (g/ag-engine-transcribe loaded h (pcm-req 3 2) (out-spec 3 4)))
+         (faulty (g/agrt-with-world partial (mock-with-fault (g/agrt-world partial) 1)))
+         (nonfinite (g/ag-engine-transcribe faulty h (pcm-req 1 1) (out-spec 1 4)))
+         (busy-destroy (g/ag-engine-destroy (g/ag-mark-busy partial h t) h 4194304))
+         (bad-feat (g/ag-engine-transcribe-features-bench partial h
+                      (p/make-agfeatreq 5242880 4194304 1 (p/make-agspan 33554432 100)
+                                        (u8-vec-make 100 0) (decode 1 1 0) 0 0) (out-spec 1 4)))
+         (bad-file (u8-vec-copy-str (u8-vec-set-u32 (u8-vec-make 16 0) 0 2) 8 "{}"))
+         (bad-header (g/ag-engine-load-model
+                       (g/agrt-with-world partial (mock-with-fsize (mock-with-file (g/agrt-world partial) bad-file) 16))
+                       h (load-req 2)))
+         (device (create (runtime (p/agcfg-with-device cfg 5) 80) (p/agcfg-with-device cfg 5)))
+         (alloc-fail (create (inject (runtime (p/ag-cfg 0 1 1 224 447 1) 80) "alloc" 1 999)
+                             (p/ag-cfg 0 1 1 224 447 1)))
+         (lt-fallback (create (inject (runtime (p/ag-cfg 0 1 1 224 447 1) 80) "graph-inst" 1 999)
+                              (p/ag-cfg 0 1 1 224 447 1)))
+         (heur (create (inject (runtime (p/ag-cfg 0 1 1 224 447 1) 80) "lt-heuristic" 1 999)
+                       (p/ag-cfg 0 1 1 224 447 1)))
+         (pref (create (inject (runtime (p/ag-cfg 0 1 1 224 447 1) 80) "lt-pref-set" 1 999)
+                       (p/ag-cfg 0 1 1 224 447 1)))
+         (bcfg (p/ag-cfg 0 1 4 224 447 1)) (ba (create (runtime bcfg 80) bcfg)) (bh (g/agrt-out ba))
+         (bl (g/ag-engine-load-model ba bh (load-req 2)))
+         (bt (g/ag-engine-transcribe bl bh (pcm-req 1 4) (out-spec 1 4)))
+         (gone (g/ag-engine-destroy bad-feat h 4194304)))
+    (+ (same "partial batch" (g/agrt-rc partial) 0)
+       (+ (same "nonfinite row code" (g/agrt-rc nonfinite) -50)
+          (+ (same "nonfinite status" (p/agtransout-statuses (g/agrt-out nonfinite)) (vec 1))
+             (+ (same "busy destroy" (g/agrt-rc busy-destroy) -5)
+                (+ (same "feature size" (g/agrt-rc bad-feat) -1)
+                   (+ (same "bad header" (g/agrt-rc bad-header) -8)
+                      (+ (same "invalid device" (g/agrt-rc device) -1)
+                         (+ (same "alloc cleanup" (g/agrt-rc alloc-fail) -90)
+                            (+ (same "graph instantiate cleanup" (g/agrt-rc lt-fallback) -90)
+                               (+ (same "heuristic keeps first" (g/agrt-rc heur) -90)
+                                  (+ (same "pref keeps first" (g/agrt-rc pref) -90)
+                                     (+ (same "beam decoder run" (g/agrt-rc bt) 0)
+                                        (+ (same "more destroy" (g/agrt-rc gone) 0)
+                                           (clean-count (g/agrt-world gone)))))))))))))))))
+;; Staging reuse drains before overwrite. Destroy and leak counts run on the returned state
+;; d3 so queued work and handles from the operations themselves are counted.
+(def- test-staging () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg))
+         (m (g/agrt-world a)) (e (must-eng a (g/agrt-out a))) (s (o/ageng-stream e))
+         (push (cdr (o/ag-exec m (o/CuCtxPush (o/ageng-ctx e)))))
+         (q1 (cdr (o/ag-exec push (o/CuHtoD (o/ageng-slab e) (o/ageng-host e) (u8-vec-make 16 0) s))))
+         (overlap (refused q1 (o/CuHtoD (o/ageng-slab e) (o/ageng-host e) (u8-vec-make 16 0) s)))
+         (c0 (o/ag-cx m (g/agrt-global a) e)) (c1 (o/ag-enter c0))
+         (c2 (o/ag-htod (o/ageng-slab e) 0 (u8-vec-make 16 0) c1))
+         (c3 (o/ag-htod (o/ageng-slab e) 0 (u8-vec-make 16 0) c2))
+         (d1 (o/ag-dtoh 0 (o/ageng-slab e) 16 c3))
+         (d2 (o/ag-dtoh 0 (o/ageng-slab e) 16 d1))
+         (d3 (o/ag-leave (o/ag-sync d2)))
+         (drt (g/agrt-with-world a (o/agcx-world d3)))
+         (done (g/ag-engine-destroy drt (g/agrt-out a) 4194304)))
+    (+ (chk "staging overwrite refused" overlap)
+       (+ (same "first drain htod" (o/agcx-st c2) 0)
+          (+ (same "second drain htod" (o/agcx-st c3) 0)
+             (+ (same "first drain dtoh" (o/agcx-st d1) 0)
+                (+ (same "second drain dtoh" (o/agcx-st d2) 0)
+                   (+ (same "sync leave" (o/agcx-st d3) 0)
+                      (+ (same "staging destroy" (g/agrt-rc done) 0)
+                         (clean-count (g/agrt-world done)))))))))))
+;; Slot 18 allows a null bias operand. The successful start threads its world into the
+;; destroy so its queued launch is drained and leak counted.
+(def- test-kernel18 () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg))
+         (m (g/agrt-world a)) (e (must-eng a (g/agrt-out a))) (s (o/ageng-stream e))
+         (slab (o/ageng-slab e)) (fn18 (at (o/ageng-fns e) 18))
+         (push (cdr (o/ag-exec m (o/CuCtxPush (o/ageng-ctx e)))))
+         (ok-args (list (o/ap slab) (o/ap 0) (o/ap slab) (o/ap slab) (o/ap slab) (o/ap slab) (o/au 1) (o/au 1)))
+         (bad-args (list (o/ap 0) (o/ap slab) (o/ap slab) (o/ap slab) (o/ap slab) (o/ap slab) (o/au 1) (o/au 1)))
+         (c0 (o/ag-enter (o/ag-cx m (g/agrt-global a) e)))
+         (started (o/ag-leave (o/ag-sync (o/ag-run (o/CuLaunch fn18 1 1 1 256 0 s ok-args) c0))))
+         (drt (g/agrt-with-world a (o/agcx-world started)))
+         (done (g/ag-engine-destroy drt (g/agrt-out a) 4194304)))
+    (+ (chk "slot18 bias nullable" (p/ag-kernel-nullable 18 1))
+       (+ (chk "slot18 qkv required" (not (p/ag-kernel-nullable 18 0)))
+          (+ (chk "slot18 null bias launch" (not (refused push (o/CuLaunch fn18 1 1 1 256 0 s ok-args))))
+             (+ (chk "slot18 null qkv refused" (refused push (o/CuLaunch fn18 1 1 1 256 0 s bad-args)))
+                (+ (same "started status" (o/agcx-st started) 0)
+                   (+ (same "started launch exactly one"
+                           (len (launches-of (mock-launs (g/agrt-world done)) fn18 nil)) 1)
+                      (+ (same "kernel18 destroy" (g/agrt-rc done) 0)
+                         (clean-count (g/agrt-world done)))))))))))
+;; Destroyed graphs are unlisted and never double-destroyed. Never-created audit engines
+;; are destroyed and leak counted too: clean for the audit failures, retained for m5.
+(def- test-graphs () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (failed (g/ag-engine-destroy (inject loaded "graph-del" 1 999) h 4194304))
+         (e (must-eng failed h))
+         (kept (and (fx> (len (o/ageng-graphs e)) 0) (fx> (len (o/ageng-enc-graphs e)) 0)))
+         (cleared (= (o/aggraphrec-exec (car (o/ageng-enc-graphs e))) 0))
+         (done (g/ag-engine-destroy failed h 4194304))
+         (audit-fail (create (inject (runtime (p/ag-cfg 0 1 1 224 447 1) 80) "nodes" 1 999)
+                             (p/ag-cfg 0 1 1 224 447 1)))
+         (audit-enc (create (inject (runtime (p/ag-cfg 0 1 1 224 447 1) 80) "nodes" 2 999)
+                            (p/ag-cfg 0 1 1 224 447 1)))
+         (m5 (create (inject2 (inject (runtime (p/ag-cfg 0 1 1 224 447 1) 80) "nodes" 1 999)
+                              "graph-del" 1 999)
+                     (p/ag-cfg 0 1 1 224 447 1)))
+         (af-done (g/ag-engine-destroy audit-fail 0 4194304))
+         (ae-done (g/ag-engine-destroy audit-enc 0 4194304))
+         (m5-done (g/ag-engine-destroy m5 0 4194304)))
+    (+ (same "graph destroy quarantined" (g/agrt-rc failed) -200)
+       (+ (chk "failing graph retained" kept)
+          (+ (chk "freed exec cleared" cleared)
+             (+ (same "graph destroy stays lost" (g/agrt-rc done) -200)
+                (+ (same "audit delete once" (g/agrt-rc audit-fail) -90)
+                   (+ (same "audit enc delete once" (g/agrt-rc audit-enc) -90)
+                      (+ (same "audit plus delete once" (g/agrt-rc m5) -200)
+                         (+ (same "audit fail destroy" (g/agrt-rc af-done) 0)
+                            (+ (same "audit enc destroy" (g/agrt-rc ae-done) 0)
+                               (+ (same "audit plus destroy" (g/agrt-rc m5-done) 0)
+                                  (+ (clean-count (g/agrt-world af-done))
+                                     (+ (clean-count (g/agrt-world ae-done))
+                                        (+ (m5-count (g/agrt-world m5-done))
+                                           (+ (quar-count (g/agrt-world failed) e)
+                                              (quar-count (g/agrt-world done) (must-eng done h))))))))))))))))))
+;; File failures stay separate from CUDA fatals.
+(def- test-io () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (io-fatal (g/ag-engine-load-model (inject loaded "open" 1 700) h (load-req 2)))
+         (after (g/ag-engine-transcribe io-fatal h (pcm-req 1 1) (out-spec 1 4)))
+         (gone (g/ag-engine-destroy after h 4194304))
+         (ie (must-eng a h)) (im (g/agrt-world a))
+         (inj (mock-with-fail-code (mock-with-fail-n (mock-with-fail-op im "open") 1) 700))
+         (cinj (o/ag-enter (o/ag-cx inj (g/agrt-global a) ie)))
+         (fx1 (o/ag-run (o/FileOpen "model.safetensors") cinj)))
+    (+ (same "file fatal stays io" (g/agrt-rc io-fatal) -7)
+       (+ (chk "file worst stays zero" (fx= (o/agcx-worst fx1) 0))
+          (+ (chk "file does not latch" (not (o/ag-latched (o/agcx-global fx1) 0)))
+             (+ (same "cuda usable after io" (g/agrt-rc after) 0)
+                (+ (same "io destroy" (g/agrt-rc gone) 0)
+                   (clean-count (g/agrt-world gone)))))))))
+;; Device loss reports restored zero with no later driver calls.
+(def- test-lost () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (fatal (g/ag-engine-transcribe (inject loaded "launch" 1 700) h (pcm-req 1 1) (out-spec 1 4)))
+         (calls (mock-calls (g/agrt-world fatal)))
+         (again (g/ag-engine-transcribe fatal h (pcm-req 1 1) (out-spec 1 4)))
+         (b (create (runtime cfg 80) cfg)) (h2 (g/agrt-out b))
+         (loaded2 (g/ag-engine-load-model b h2 (load-req 2)))
+         (nonfatal (g/ag-engine-transcribe (inject loaded2 "sync" 1 999) h2 (pcm-req 1 1) (out-spec 1 4)))
+         (popfail (g/ag-engine-transcribe (inject loaded "pop" 1 999) h (pcm-req 1 1) (out-spec 1 4)))
+         (gone (g/ag-engine-destroy nonfatal h2 4194304))
+         (gone2 (g/ag-engine-destroy popfail h 4194304))
+         (e2 (must-eng gone2 h)))
+    (+ (same "lost restored zero" (p/agerror-restored (g/agrt-error fatal)) 0)
+       (+ (same "restored nonfatal" (p/agerror-restored (g/agrt-error nonfatal)) 1)
+          (+ (same "pop lost code" (g/agrt-rc popfail) -200)
+             (+ (same "pop restored zero" (p/agerror-restored (g/agrt-error popfail)) 0)
+                (+ (same "zero calls after lost" (mock-calls (g/agrt-world again)) calls)
+                   (+ (same "preflight restored zero" (p/agerror-restored (g/agrt-error again)) 0)
+                      (+ (same "lost destroy" (g/agrt-rc gone) 0)
+                         (+ (same "pop destroy quarantined" (g/agrt-rc gone2) -200)
+                            (+ (clean-count (g/agrt-world gone))
+                               (quar-count (g/agrt-world gone2) e2))))))))))))
+;; First errors survive cleanup paths.
+(def- test-first () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (bad-file (u8-vec-copy-str (u8-vec-set-u32 (u8-vec-make 16 0) 0 2) 8 "{}"))
+         (bad-rt (g/agrt-with-world loaded (mock-with-fsize (mock-with-file (g/agrt-world loaded) bad-file) 16)))
+         (bad (g/ag-engine-load-model (inject bad-rt "close" 1 999) h (load-req 2)))
+         (gone (g/ag-engine-destroy bad h 4194304)))
+    (+ (same "merge keeps first" (p/ag-merge-err 999 2) 999)
+       (+ (same "merge keeps first rev" (p/ag-merge-err 2 999) 2)
+          (+ (same "first header kept" (g/agrt-rc bad) -8)
+             (+ (same "first destroy" (g/agrt-rc gone) 0)
+                (drained-count (g/agrt-world gone))))))))
+;; Plan cache is a constant-time map with exact hits and misses.
+(def- test-planmap () -> i64
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg))
+         (e (must-eng a (g/agrt-out a))) (plans (o/ageng-plans e))
+         (hit (map-get plans "1500:3840:1280:1"))
+         (gone (g/ag-engine-destroy a (g/agrt-out a) 4194304)))
+    (+ (chk "plan map populated" (fx> (len plans) 10))
+       (+ (chk "plan map hit" (not (null hit)))
+          (+ (same "planmap destroy" (g/agrt-rc gone) 0)
+             (clean-count (g/agrt-world gone)))))))
+;; Disjoint bursts queue without syncing; only overwrite drains.
+(def- test-bursts () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (m (g/agrt-world a)) (e (must-eng a h)) (base (count-sync (mock-log m) 0))
+         (c0 (o/ag-enter (o/ag-cx m (g/agrt-global a) e)))
+         (b1 (bursts-go c0 10 0)) (n1 (count-sync (mock-log (o/agcx-world b1)) 0))
+         (inflight (o/ag-host-load 0 4 b1))
+         (b2 (o/ag-htod (o/ageng-slab e) 0 (u8-vec-make 16 0) b1))
+         (n2 (count-sync (mock-log (o/agcx-world b2)) 0))
+         (b3 (o/ag-sync b2)) (n3 (count-sync (mock-log (o/agcx-world b3)) 0))
+         (done (g/ag-engine-destroy a h 4194304)))
+    (+ (same "disjoint bursts skip sync" n1 base)
+       (+ (same "cpu read waits for drain" (o/agcx-st inflight) -1)
+          (+ (same "overwrite drains once" n2 (fx+ n1 1))
+             (+ (same "explicit sync once" n3 (fx+ n2 1))
+                (+ (same "bursts destroy" (g/agrt-rc done) 0)
+                   (clean-count (g/agrt-world done)))))))))
+;; POSIX fd zero is a valid descriptor.
+(def- test-fd0 () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (rt (g/agrt-with-world a (mock-with-fd-zero (g/agrt-world a) t)))
+         (loaded (g/ag-engine-load-model rt h (load-req 2)))
+         (gone (g/ag-engine-destroy loaded h 4194304)))
+    (+ (same "fd zero loads" (g/agrt-rc loaded) 0)
+       (+ (same "fd zero destroy" (g/agrt-rc gone) 0)
+          (+ (chk "fd zero closed" (has-op (mock-log (g/agrt-world gone)) "close"))
+             (clean-count (g/agrt-world gone)))))))
+;; FileClose still runs after a fatal CUDA error, including fd zero.
+(def- test-fatal-close () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (hit (g/ag-engine-load-model (inject a "sync" 1 700) h (load-req 2)))
+         (m (g/agrt-world hit))
+         (gone (g/ag-engine-destroy hit h 4194304))
+         (b (create (runtime cfg 80) cfg)) (h2 (g/agrt-out b))
+         (rt0 (g/agrt-with-world b (mock-with-fd-zero (g/agrt-world b) t)))
+         (hit0 (g/ag-engine-load-model (inject rt0 "sync" 1 700) h2 (load-req 2)))
+         (m0 (g/agrt-world hit0))
+         (gone0 (g/ag-engine-destroy hit0 h2 4194304)))
+    (+ (same "fatal load lost" (g/agrt-rc hit) -200)
+       (+ (chk "fatal close ran" (has-op (mock-log m) "close"))
+          (+ (chk "fatal no fd" (no-fd m))
+             (+ (same "fatal destroy" (g/agrt-rc gone) -200)
+                (+ (quar-count (g/agrt-world gone) (must-eng gone h))
+                   (+ (same "fd0 fatal lost" (g/agrt-rc hit0) -200)
+                      (+ (chk "fd0 fatal close ran" (has-op (mock-log m0) "close"))
+                         (+ (chk "fd0 fatal no fd" (no-fd m0))
+                            (+ (same "fd0 fatal destroy" (g/agrt-rc gone0) -200)
+                               (quar-count (g/agrt-world gone0) (must-eng gone0 h2)))))))))))))
+;; Failed or short reads inside stream-tensor map to IO, not the inner status.
+(def- test-stream-read () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (data-fail (g/ag-engine-load-model (inject loaded "read" 3 -4) h (load-req 2)))
+         (short (g/ag-engine-load-model (inject-short loaded 3) h (load-req 2)))
+         (m3 (g/agrt-world data-fail))
+         (gone (g/ag-engine-destroy data-fail h 4194304)))
+    (+ (same "data read io" (g/agrt-rc data-fail) -7)
+       (+ (same "short read io" (g/agrt-rc short) -7)
+          (+ (chk "stream no fd" (no-fd m3))
+             (+ (same "stream destroy" (g/agrt-rc gone) 0)
+                (clean-count (g/agrt-world gone))))))))
+;; Host-load keeps an earlier error and a 600 query is not-ready, not loss.
+(def- test-probe-query () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (m (g/agrt-world a)) (e (must-eng a h))
+         (c0 (o/ag-enter (o/ag-cx m (g/agrt-global a) e)))
+         (cerr (o/agcx-with-st c0 -4))
+         (calls0 (mock-calls (o/agcx-world cerr)))
+         (kept (o/ag-host-load 0 4 cerr))
+         (inj (mock-with-fail-code (mock-with-fail-n (mock-with-fail-op m "query") 1) 600))
+         (cinj (o/ag-enter (o/ag-cx inj (g/agrt-global a) e)))
+         (q600 (o/ag-run (o/CuStreamQuery (o/ageng-stream e)) cinj))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (probe (g/ag-engine-transcribe (inject2 (inject loaded "sync" 1 999) "query" 1 600) h (pcm-req 1 1) (out-spec 1 4)))
+         (gone (g/ag-engine-destroy probe h 4194304)))
+    (+ (same "host keeps error" (o/agcx-st kept) -4)
+       (+ (same "host no call" (mock-calls (o/agcx-world kept)) calls0)
+          (+ (same "query 600 success" (o/agcx-st q600) 0)
+             (+ (chk "query no lose" (not (o/ag-latched (o/agcx-global q600) 0)))
+                (+ (same "probe keeps nonfatal" (g/agrt-rc probe) -90)
+                   (+ (same "probe destroy" (g/agrt-rc gone) 0)
+                      (clean-count (g/agrt-world gone))))))))))
+;; Preflight after loss restores zero and 709 on an unknown device latches the process.
+(def- test-fatal-scope () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (fatal (g/ag-engine-transcribe (inject loaded "launch" 1 709) h (pcm-req 1 1) (out-spec 1 4)))
+         (preflight (g/ag-engine-transcribe fatal h (pcm-req 1 1) (out-spec 1 4)))
+         (g0 (o/ag-global-new)) (g99 (o/ag-latch g0 99 709)) (g1 (o/ag-latch g0 1 709))
+         (done (g/ag-engine-destroy fatal h 4194304)))
+    (+ (same "fatal 709 lost" (g/agrt-rc fatal) -200)
+       (+ (same "preflight lost" (g/agrt-rc preflight) -200)
+          (+ (same "preflight restored" (p/agerror-restored (g/agrt-error preflight)) 0)
+             (+ (chk "unknown latches process" (o/ag-latched g99 0))
+                (+ (chk "known latches itself" (and (o/ag-latched g1 1) (not (o/ag-latched g1 0))))
+                   (+ (same "scope destroy" (g/agrt-rc done) -200)
+                      (quar-count (g/agrt-world done) (must-eng done h))))))))))
+;; General decoder path: 3 rows with 3 beams and 3 prompts stays off the small-row fast path.
+;; Prompt 3 with bucket 4 keeps sr and sb distinct so a swap fails loudly, and every kernel
+;; position argument is checked at the persistent buffer.
+(def- test-general-decode () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 4 4 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (tr (g/ag-engine-transcribe loaded h (pcm-req3 3 3) (out-spec 3 4)))
+         (m (g/agrt-world tr)) (e (must-eng tr h))
+         (fn13 (at (o/ageng-fns e) 13)) (l13 (launches-of (mock-launs m) fn13 nil))
+         (fn18 (at (o/ageng-fns e) 18)) (l18 (launches-of (mock-launs m) fn18 nil))
+         (kvs (take (kv-list l18 nil) 32))
+         (fn20 (at (o/ageng-fns e) 20)) (l20 (launches-of (mock-launs m) fn20 nil))
+         (kvc (take (kv-list l20 nil) 32))
+         (p8 (persist m 8)) (p10 (persist m 10)) (p11 (persist m 11)) (pl (find-hto (mock-htods m) p8 4))
+         (sc (find-hto (mock-htods m) (persist m 19) 48))
+         (pen (last-penalty m e))
+         (psb (newest-arg m e 14 5)) (sr (newest-arg m e 14 6))
+         (gone (g/ag-engine-destroy tr h 4194304)))
+    (+ (same "general transcribe" (g/agrt-rc tr) 0)
+       (+ (chk "general uses fn18" (fx>= (len l18) 32))
+          (+ (chk "kv distinct" (kv-distinct kvs nil))
+             (+ (chk "kv self exact" (kv-self-ok kvs e 0))
+                (+ (chk "kv cross exact" (kv-cross-ok kvc e 0))
+                   (+ (same "prefill embed exactly one" (embed-prefill-n l13 p11 0) 1)
+                      (+ (same "step embed exactly three" (embed-step-n l13 p10 0) 3)
+                         (+ (chk "embed pos exact" (embed-pos-ok l13 p8 p10 p11))
+                            (+ (chk "qkv pos persist" (all-arg l18 5 p8))
+                            (+ (same "prompt pos bits" (if (null pl) -1 (u8-vec-u32-at (seg-data pl) 0)) 2)
+                               (+ (same "prefill sb exact" psb 4)
+                                  (+ (same "prefill sr exact" sr 3)
+                                     (+ (chk "beam scores present" (not (null sc)))
+                                        (+ (chk "beam scores pattern"
+                                                (and (not (null sc)) (beam-ok (seg-data sc) 0 12 3)))
+                                           (+ (same "length penalty" pen 1065353216)
+                                              (+ (same "general destroy" (g/agrt-rc gone) 0)
+                                                 (clean-count (g/agrt-world gone))))))))))))))))))))
+;; Load syncs, final sync and failure-code mapping.
+(def- test-syncs () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (s0 (count-sync (mock-log (g/agrt-world a)) 0))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (s1 (count-sync (mock-log (g/agrt-world loaded)) 0)) (delta (fx- s1 s0))
+         (b (create (runtime cfg 80) cfg)) (h2 (g/agrt-out b))
+         (first-fail (g/ag-engine-load-model (inject b "sync" 1 999) h2 (load-req 2)))
+         (c (create (runtime cfg 80) cfg)) (h3 (g/agrt-out c))
+         (last-fail (g/ag-engine-load-model (inject c "sync" delta 999) h3 (load-req 2)))
+         (gone (g/ag-engine-destroy loaded h 4194304))
+         (gone1 (g/ag-engine-destroy first-fail h2 4194304))
+         (gone2 (g/ag-engine-destroy last-fail h3 4194304)))
+    (+ (same "load sync count" delta 1263)
+       (+ (same "first sync fails" (g/agrt-rc first-fail) -90)
+          (+ (same "first sync stops after one chunk" (count-op (mock-log (g/agrt-world first-fail)) "read" 0) 3)
+             (+ (same "final sync fails" (g/agrt-rc last-fail) -90)
+                (+ (same "sync destroy" (g/agrt-rc gone) 0)
+                   (+ (clean-count (g/agrt-world gone))
+                      (+ (same "first-sync destroy" (g/agrt-rc gone1) 0)
+                         (+ (same "last-sync destroy" (g/agrt-rc gone2) 0)
+                            (+ (clean-count (g/agrt-world gone1))
+                               (clean-count (g/agrt-world gone2)))))))))))))
+;; Encoder graphs are audited and a tampered graph is rejected.
+(def- test-audit-enc () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (e (must-eng a h)) (m (g/agrt-world a))
+         (nodes (count-op (mock-log m) "nodes" 0))
+         (want (+ (len (o/ageng-graphs e)) (fx* 2 (len (o/ageng-enc-graphs e)))))
+         (enc (car (o/ageng-enc-graphs e))) (eg (o/aggraphrec-graph enc))
+         (c0 (o/ag-enter (o/ag-cx m (g/agrt-global a) e)))
+         (good (o/ag-audit-encoder eg 1 c0))
+         (real (map-get-or (mock-graphs m) eg nil))
+         (cut (if (null real) nil (cdr real)))
+         (tampered (mock-with-graphs m (put (mock-graphs m) eg cut)))
+         (bad (o/ag-audit-encoder eg 1 (o/ag-enter (o/ag-cx tampered (g/agrt-global a) e))))
+         (cap-fail (create (inject (runtime cfg 80) "capture-end" 1 999) cfg))
+         (gone (g/ag-engine-destroy a h 4194304)))
+    (+ (same "audit calls" nodes want)
+       (+ (same "audit good" (o/agcx-st good) 0)
+          (+ (same "audit bad" (o/agcx-st bad) -4)
+             (+ (same "capture end fails" (g/agrt-rc cap-fail) -90)
+                (+ (same "audit destroy" (g/agrt-rc gone) 0)
+                   (clean-count (g/agrt-world gone)))))))))
+;; Enter failure reports the saved step and opens no file.
+(def- test-enter-fail () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (bad (g/ag-engine-load-model (inject a "push" 1 999) h (load-req 2)))
+         (m (g/agrt-world bad))
+         (gone (g/ag-engine-destroy bad h 4194304)))
+    (+ (same "enter step saved" (g/agrt-rc bad) -90)
+       (+ (chk "enter no close" (not (has-op (mock-log m) "close")))
+          (+ (chk "enter no fd" (no-fd m))
+             (+ (same "enter destroy" (g/agrt-rc gone) 0)
+                (clean-count (g/agrt-world gone))))))))
+;; Runs every suite and reports the exact check count.
+(def xa-cli-main () -> i64 (!io !try)
+  (let* ((a (test-pure)) (b (test-lifecycle)) (c (test-create-edges)) (d (test-validation))
+         (e (test-faults)) (f (test-mock)) (g (test-more)) (h (test-staging)) (i (test-kernel18))
+         (j (test-graphs)) (k (test-io)) (l (test-lost)) (m (test-first)) (n1 (test-planmap)) (n2 (test-fd0)) (n3 (test-bursts))
+         (o1 (test-fatal-close)) (o2 (test-stream-read)) (o3 (test-probe-query)) (o4 (test-fatal-scope)) (o5 (test-general-decode))
+         (o6 (test-syncs)) (o7 (test-audit-enc)) (o8 (test-enter-fail))
+         (n (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h (+ i (+ j (+ k (+ l (+ m (+ n1 (+ n2 (+ n3 (+ o1 (+ o2 (+ o3 (+ o4 (+ o5 (+ o6 (+ o7 o8)))))))))))))))))))))))))
+    (print (cat "engine_audio_gpu_test PASS " (str n) " checks")) 0))

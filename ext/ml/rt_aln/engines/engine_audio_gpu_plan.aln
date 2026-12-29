@@ -1,0 +1,694 @@
+;;; ext/ml/rt_aln/engines/engine_audio_gpu_plan.aln -- Pure planning half of the standalone audio GPU engine.
+;;;
+;;; This module owns the exact public status codes, the 256-byte arena plan, slab layouts, kernel catalog,
+;;; cuBLASLt shapes, checkpoint tensor specs and long-form schedules. It registers no wire verbs. The old
+;;; engine was a standalone FFI library, and cuda_core_vision already owns the generic Whisper wire kernels.
+;;; Typed requests keep caller addresses as exact integers beside their bytes, so an export-c adapter can
+;;; validate every C span before it copies or commits anything. No text floats are parsed anywhere here.
+
+(module engine_audio_gpu_plan
+  (export AgSpan make-agspan agspan-ptr agspan-with-ptr agspan-bytes agspan-with-bytes AgCfg make-agcfg agcfg-abi agcfg-with-abi agcfg-device agcfg-with-device agcfg-max-batch agcfg-with-max-batch agcfg-max-beams agcfg-with-max-beams agcfg-max-prompt agcfg-with-max-prompt agcfg-max-new agcfg-with-max-new agcfg-max-mel agcfg-with-max-mel agcfg-max-src agcfg-with-max-src agcfg-max-tgt agcfg-with-max-tgt agcfg-vocab agcfg-with-vocab agcfg-opts agcfg-with-opts agcfg-burst agcfg-with-burst agcfg-quarantine-cap agcfg-with-quarantine-cap agcfg-reserved agcfg-with-reserved AgPlan make-agplan agplan-valid agplan-with-valid agplan-words agplan-with-words agplan-sha-hex agplan-with-sha-hex agplan-raw agplan-with-raw AgError make-agerror agerror-code agerror-with-code agerror-cls agerror-with-cls agerror-dma agerror-with-dma agerror-restored agerror-with-restored agerror-raw agerror-with-raw agerror-detail agerror-with-detail agerror-msg agerror-with-msg agerror-writable agerror-with-writable AgLoadReq make-agloadreq agloadreq-desc agloadreq-with-desc agloadreq-err agloadreq-with-err agloadreq-abi agloadreq-with-abi agloadreq-flags agloadreq-with-flags agloadreq-path-span agloadreq-with-path-span agloadreq-path agloadreq-with-path agloadreq-suppress-span agloadreq-with-suppress-span agloadreq-suppress agloadreq-with-suppress agloadreq-sha agloadreq-with-sha agloadreq-reserved agloadreq-with-reserved AgMelReq make-agmelreq agmelreq-desc agmelreq-with-desc agmelreq-err agmelreq-with-err agmelreq-out agmelreq-with-out agmelreq-abi agmelreq-with-abi agmelreq-reserved agmelreq-with-reserved agmelreq-pcm-span agmelreq-with-pcm-span agmelreq-pcm agmelreq-with-pcm agmelreq-total agmelreq-with-total agmelreq-origin agmelreq-with-origin agmelreq-samples agmelreq-with-samples agmelreq-left-halo agmelreq-with-left-halo agmelreq-right-halo agmelreq-with-right-halo agmelreq-running-bits agmelreq-with-running-bits agmelreq-reserved1 agmelreq-with-reserved1 AgOutSpec make-agoutspec agoutspec-desc agoutspec-with-desc agoutspec-abi agoutspec-with-abi agoutspec-tokens agoutspec-with-tokens agoutspec-lengths agoutspec-with-lengths agoutspec-statuses agoutspec-with-statuses agoutspec-scores agoutspec-with-scores AgDecode make-agdecode agdecode-batch agdecode-with-batch agdecode-prompt-span agdecode-with-prompt-span agdecode-prompts agdecode-with-prompts agdecode-prompt-len agdecode-with-prompt-len agdecode-max-new agdecode-with-max-new agdecode-beams agdecode-with-beams agdecode-flags agdecode-with-flags agdecode-early agdecode-with-early agdecode-max-ts agdecode-with-max-ts agdecode-length-penalty-bits agdecode-with-length-penalty-bits AgTransReq make-agtransreq agtransreq-desc agtransreq-with-desc agtransreq-err agtransreq-with-err agtransreq-abi agtransreq-with-abi agtransreq-pcm-span agtransreq-with-pcm-span agtransreq-pcm agtransreq-with-pcm agtransreq-lens-span agtransreq-with-lens-span agtransreq-lens agtransreq-with-lens agtransreq-decode agtransreq-with-decode agtransreq-global-bits agtransreq-with-global-bits agtransreq-total agtransreq-with-total agtransreq-seek agtransreq-with-seek agtransreq-samples agtransreq-with-samples agtransreq-left-halo agtransreq-with-left-halo agtransreq-right-halo agtransreq-with-right-halo agtransreq-reserved agtransreq-with-reserved AgFeatReq make-agfeatreq agfeatreq-desc agfeatreq-with-desc agfeatreq-err agfeatreq-with-err agfeatreq-abi agfeatreq-with-abi agfeatreq-features-span agfeatreq-with-features-span agfeatreq-features agfeatreq-with-features agfeatreq-decode agfeatreq-with-decode agfeatreq-reserved agfeatreq-with-reserved agfeatreq-reserved1 agfeatreq-with-reserved1 AgTransOut make-agtransout agtransout-flags agtransout-with-flags agtransout-tokens agtransout-with-tokens agtransout-lengths agtransout-with-lengths agtransout-statuses agtransout-with-statuses agtransout-scores agtransout-with-scores agtransout-model-gen agtransout-with-model-gen AgLtKey make-agltkey agltkey-m agltkey-with-m agltkey-n agltkey-with-n agltkey-k agltkey-with-k agltkey-bias agltkey-with-bias AgTensor make-agtensor agtensor-name agtensor-with-name agtensor-shape agtensor-with-shape agtensor-widx agtensor-with-widx agtensor-woff agtensor-with-woff AgPass1 make-agpass1 agpass1-origin agpass1-with-origin agpass1-samples agpass1-with-samples agpass1-left agpass1-with-left agpass1-right agpass1-with-right AgPass2 make-agpass2 agpass2-seek agpass2-with-seek agpass2-frames agpass2-with-frames agpass2-samples agpass2-with-samples agpass2-left agpass2-with-left agpass2-right agpass2-with-right AgSegment make-agsegment agsegment-start agsegment-with-start agsegment-end agsegment-with-end agsegment-tokens agsegment-with-tokens AgRetrieve make-agretrieve agretrieve-segments agretrieve-with-segments agretrieve-advance agretrieve-with-advance ag-abi-version ag-ok ag-err-invalid-arg ag-err-abi-mismatch ag-err-bounds ag-err-unsupported ag-err-busy ag-err-not-loaded ag-err-io ag-err-safetensors ag-err-digest-mismatch ag-err-quarantine-exhausted ag-err-arch-unsupported ag-err-plan-mismatch ag-err-nonfinite ag-err-cuda ag-err-poisoned ag-err-context-lost ag-class-none ag-class-caller ag-class-nonfinite ag-class-poisoned ag-class-context-lost ag-dma-none ag-dma-in-flight ag-dma-drained ag-dma-quarantine ag-row-ok ag-row-nonfinite ag-row-internal ag-dec-timestamps ag-dec-suppress-blank ag-dec-no-eos ag-dec-longform ag-load-verify-pinned ag-load-bench-unverified ag-max-devices ag-cublas-ws-bytes ag-st-io-chunk ag-span-empty ag-span-of ag-range-valid ag-span-valid ag-spans-overlap ag-spans-disjoint ag-err-safe ag-cfg ag-error ag-error-unwritable ag-no-error ag-min ag-max ag-min-int ag-max-int ag-fix ag-cdiv ag-align256 ag-f32-finite ag-length-penalty-ok ag-neg-1e30-bits ag-process-fatal ag-device-fatal ag-fatal ag-err-severity ag-merge-err ag-burst-valid ag-effective-burst ag-validate-cfg ag-hex ag-sha256-hex ag-compute-plan ag-plan-word ag-plan-equal ag-verify-liveness ag-batch-bucket ag-pfx-bucket ag-next-mb ag-batch-buckets ag-lt-key-str ag-lt-shapes ag-weight-offsets ag-w-enc ag-w-dec ag-persist-offsets ag-kernel-names ag-kernel-sigs ag-kernel-nullable ag-kernel-maxntid ag-has-mr ag-fn-mr-ln ag-fn-mr ag-tensor-bytes ag-tensor-specs ag-checkpoint-data-bytes ag-pinned-sha256 ag-pinned-suppress ag-suppress-mask ag-pinned-mask-ok ag-pass1-chunks ag-pass2-window ag-token-slice ag-retrieve-segment ag-format-srt-frame)
+
+  ;; ---- public codes ----
+
+  ;; Public ABI version accepted by every entry point.
+  (def ag-abi-version () -> i64 1)
+  ;; Success status.
+  (def ag-ok () -> i64 0)
+  ;; Caller supplied a malformed value or span.
+  (def ag-err-invalid-arg () -> i64 -1)
+  ;; Caller supplied an unsupported ABI version.
+  (def ag-err-abi-mismatch () -> i64 -2)
+  ;; An output buffer is missing or too small.
+  (def ag-err-bounds () -> i64 -3)
+  ;; A valid option is not enabled by this engine.
+  (def ag-err-unsupported () -> i64 -4)
+  ;; Another call owns the engine.
+  (def ag-err-busy () -> i64 -5)
+  ;; Weights have not loaded successfully.
+  (def ag-err-not-loaded () -> i64 -6)
+  ;; A file operation failed.
+  (def ag-err-io () -> i64 -7)
+  ;; The Safetensors header or layout is invalid.
+  (def ag-err-safetensors () -> i64 -8)
+  ;; A pinned or caller digest did not match.
+  (def ag-err-digest-mismatch () -> i64 -9)
+  ;; The per-device admitted-byte budget is full.
+  (def ag-err-quarantine-exhausted () -> i64 -10)
+  ;; The device is neither sm_80 nor sm_90.
+  (def ag-err-arch-unsupported () -> i64 -11)
+  ;; The expected arena plan differs from the computed plan.
+  (def ag-err-plan-mismatch () -> i64 -12)
+  ;; A drained kernel reported a non-finite value.
+  (def ag-err-nonfinite () -> i64 -50)
+  ;; A driver call failed without losing the context.
+  (def ag-err-cuda () -> i64 -90)
+  ;; An earlier failure poisoned this engine.
+  (def ag-err-poisoned () -> i64 -100)
+  ;; A fatal latch or unproven DMA custody lost the context.
+  (def ag-err-context-lost () -> i64 -200)
+  ;; Error class for success.
+  (def ag-class-none () -> i64 0)
+  ;; Error class for caller errors before DMA.
+  (def ag-class-caller () -> i64 1)
+  ;; Error class for drained recoverable faults.
+  (def ag-class-nonfinite () -> i64 2)
+  ;; Error class for an engine poisoned by a driver failure.
+  (def ag-class-poisoned () -> i64 3)
+  ;; Error class for a lost process or device context.
+  (def ag-class-context-lost () -> i64 4)
+  ;; No DMA has been queued.
+  (def ag-dma-none () -> i64 0)
+  ;; Queued work has not been proven complete.
+  (def ag-dma-in-flight () -> i64 1)
+  ;; A stream synchronization proved queued work complete.
+  (def ag-dma-drained () -> i64 2)
+  ;; Completion could not be proven, so resources stay quarantined.
+  (def ag-dma-quarantine () -> i64 3)
+  ;; Row status for a usable transcription.
+  (def ag-row-ok () -> i64 0)
+  ;; Row status for a non-finite kernel fault.
+  (def ag-row-nonfinite () -> i64 1)
+  ;; Row status reserved for internal row errors.
+  (def ag-row-internal () -> i64 2)
+  ;; Decode flag that asks for timestamp tokens.
+  (def ag-dec-timestamps () -> i64 1)
+  ;; Decode flag that suppresses a blank first token.
+  (def ag-dec-suppress-blank () -> i64 2)
+  ;; Decode flag that forbids end-of-text before the limit.
+  (def ag-dec-no-eos () -> i64 4)
+  ;; Decode flag that selects one Pass 2 long-form window.
+  (def ag-dec-longform () -> i64 8)
+  ;; Load flag that verifies the pinned checkpoint and mask.
+  (def ag-load-verify-pinned () -> i64 1)
+  ;; Load flag for an explicitly unverified benchmark checkpoint.
+  (def ag-load-bench-unverified () -> i64 2)
+  ;; Largest device ordinal table retained by the runtime.
+  (def ag-max-devices () -> i64 16)
+  ;; cuBLASLt workspace bytes reserved in every slab.
+  (def ag-cublas-ws-bytes () -> i64 33554432)
+  ;; Pinned streaming chunk used by the checkpoint loader.
+  (def ag-st-io-chunk () -> i64 33554432)
+
+  ;; ---- exact spans and public records ----
+
+  ;; One caller span. Addresses stay exact integers across the full unsigned 64-bit range.
+  (struct AgSpan (ptr int) (bytes int))
+  ;; Empty optional span, the only span that may carry address zero.
+  (def ag-span-empty () -> AgSpan (make-agspan 0 0))
+  ;; Span for a fixed-size descriptor or output record.
+  (def ag-span-of ((ptr int) (n int)) -> AgSpan (make-agspan ptr n))
+  ;; True when a nonempty span starts nonzero and its exclusive end is at most 2^64.
+  (def ag-range-valid ((ptr int) (n int)) -> bool
+    (and (> ptr 0) (> n 0) (<= ptr 18446744073709551615) (<= (+ ptr n) 18446744073709551616)))
+  ;; True for the canonical empty span or one valid nonempty range.
+  (def ag-span-valid ((s AgSpan)) -> bool
+    (if (and (= (agspan-ptr s) 0) (= (agspan-bytes s) 0)) t (ag-range-valid (agspan-ptr s) (agspan-bytes s))))
+  ;; True when two nonempty spans overlap. Invalid nonempty spans fail closed as overlapping.
+  (def ag-spans-overlap ((a AgSpan) (b AgSpan)) -> bool
+    (cond
+      ((or (<= (agspan-bytes a) 0) (<= (agspan-bytes b) 0)) nil)
+      ((or (not (ag-range-valid (agspan-ptr a) (agspan-bytes a)))
+           (not (ag-range-valid (agspan-ptr b) (agspan-bytes b)))) t)
+      (t (and (< (agspan-ptr a) (+ (agspan-ptr b) (agspan-bytes b)))
+              (< (agspan-ptr b) (+ (agspan-ptr a) (agspan-bytes a)))))))
+  ;; True when s overlaps any span in xs.
+  (def- overlaps-any ((s AgSpan) (xs (list AgSpan))) -> bool
+    (and (not (null xs)) (or (ag-spans-overlap s (car xs)) (overlaps-any s (cdr xs)))))
+  ;; True when every span is valid and every pair is disjoint.
+  (def ag-spans-disjoint ((xs (list AgSpan))) -> bool
+    (or (null xs)
+        (and (ag-span-valid (car xs)) (not (overlaps-any (car xs) (cdr xs))) (ag-spans-disjoint (cdr xs)))))
+  ;; True when an optional error record is absent, or valid and disjoint from every other span.
+  (def ag-err-safe ((err int) (xs (list AgSpan))) -> bool
+    (or (= err 0) (and (ag-range-valid err 160) (not (overlaps-any (make-agspan err 160) xs)))))
+
+  ;; Engine capacities and options in AgConfig field order.
+  (struct AgCfg
+    (abi i64) (device i64) (max-batch i64) (max-beams i64) (max-prompt i64) (max-new i64) (max-mel i64)
+    (max-src i64) (max-tgt i64) (vocab i64) (opts i64) (burst i64) (quarantine-cap int) (reserved int))
+  ;; Standard Whisper-large-v3 configuration for one device.
+  (def ag-cfg ((device i64) (max-batch i64) (max-beams i64) (max-prompt i64) (max-new i64) (burst i64)) -> AgCfg
+    (make-agcfg 1 device max-batch max-beams max-prompt max-new 3000 1500 448 51866 0 burst 0 0))
+  ;; Canonical arena plan. Raw holds all 256 bytes, including the digest over the first 224.
+  (struct AgPlan (valid bool) (words (vec int)) (sha-hex str) (raw str))
+  ;; Diagnostic record that an FFI adapter writes only when writable is true.
+  (struct AgError
+    (code i64) (cls i64) (dma i64) (restored i64) (raw i64) (detail int) (msg str) (writable bool))
+  ;; Builds one diagnostic without deciding where an adapter stores it.
+  (def ag-error ((code i64) (cls i64) (dma i64) (restored i64) (raw i64) (detail int) (msg str)) -> AgError
+    (make-agerror code cls dma restored raw detail msg t))
+  ;; Diagnostic for an aliased or invalid error record, which an adapter must leave untouched.
+  (def ag-error-unwritable ((code i64)) -> AgError (make-agerror code 1 0 1 0 0 "" nil))
+  ;; Success diagnostic with no message.
+  (def ag-no-error () -> AgError (make-agerror 0 0 2 1 0 0 "" t))
+
+  ;; Checkpoint load request. Sha is empty or the exact 32 caller digest bytes.
+  (struct AgLoadReq
+    (desc int) (err int) (abi i64) (flags i64) (path-span AgSpan) (path str) (suppress-span AgSpan)
+    (suppress (vec i64)) (sha u8-vec) (reserved int))
+  ;; Pass 1 global Mel maximum request, with the exact halo PCM bytes.
+  (struct AgMelReq
+    (desc int) (err int) (out int) (abi i64) (reserved i64) (pcm-span AgSpan) (pcm u8-vec) (total int)
+    (origin int) (samples i64) (left-halo i64) (right-halo i64) (running-bits i64) (reserved1 int))
+  ;; Output capacities for one transcription. Scores may use the empty span.
+  (struct AgOutSpec (desc int) (abi i64) (tokens AgSpan) (lengths AgSpan) (statuses AgSpan) (scores AgSpan))
+  ;; Decode controls shared by PCM and feature transcription.
+  (struct AgDecode
+    (batch i64) (prompt-span AgSpan) (prompts (vec i64)) (prompt-len i64) (max-new i64) (beams i64)
+    (flags i64) (early i64) (max-ts i64) (length-penalty-bits i64))
+  ;; PCM transcription request. Long-form fields stay zero in single-chunk mode.
+  (struct AgTransReq
+    (desc int) (err int) (abi i64) (pcm-span AgSpan) (pcm u8-vec) (lens-span AgSpan) (lens (vec i64))
+    (decode AgDecode) (global-bits i64) (total int) (seek int) (samples i64) (left-halo i64)
+    (right-halo i64) (reserved i64))
+  ;; Precomputed FP16 Mel transcription request.
+  (struct AgFeatReq
+    (desc int) (err int) (abi i64) (features-span AgSpan) (features u8-vec) (decode AgDecode)
+    (reserved i64) (reserved1 int))
+  ;; Committed transcription values. Tokens are compacted to batch by max-new.
+  (struct AgTransOut
+    (flags i64) (tokens (vec i64)) (lengths (vec i64)) (statuses (vec i64)) (scores (vec i64))
+    (model-gen int))
+
+  ;; ---- small exact arithmetic ----
+
+  ;; Smaller of two fixnums.
+  (def ag-min ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; Larger of two fixnums.
+  (def ag-max ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Smaller of two exact integers.
+  (def ag-min-int ((a int) (b int)) -> int (if (< a b) a b))
+  ;; Larger of two exact integers.
+  (def ag-max-int ((a int) (b int)) -> int (if (> a b) a b))
+  ;; Narrows an exact integer after the caller has checked a fixnum bound.
+  (def ag-fix ((v int)) -> i64 (if (fixnump v) v 0))
+  ;; Ceiling division for positive launch geometry.
+  (def ag-cdiv ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+  ;; Arena alignment used by every major slab region.
+  (def ag-align256 ((n int)) -> int (if (<= n 0) 0 (* (/ (+ n 255) 256) 256)))
+  ;; True for a finite binary32 bit pattern.
+  (def ag-f32-finite ((bits i64)) -> bool (not (fx= (fxand (fxand bits 4294967295) 2139095040) 2139095040)))
+  ;; True for finite length penalties from zero through ten, including negative zero.
+  (def ag-length-penalty-ok ((bits i64)) -> bool
+    (let ((u (fxand bits 4294967295)) (mag (fxand bits 2147483647)))
+      (and (fx<= mag 1092616192) (or (fx= mag 0) (fx= (fxand u 2147483648) 0)))))
+  ;; Binary32 bits of negative 1e30, kept unsigned so adapters do not sign-extend it.
+  (def ag-neg-1e30-bits () -> i64 4048155338)
+  ;; True for CUDA results that latch the whole process.
+  (def ag-process-fatal ((r i64)) -> bool
+    (or (fx= r 700) (fx= r 702) (fx= r 710) (fx= r 714) (fx= r 715) (fx= r 716) (fx= r 717)
+        (fx= r 718) (fx= r 719) (fx= r 3) (fx= r 4) (fx= r 803)))
+  ;; True for CUDA results that latch only one device.
+  (def ag-device-fatal ((r i64)) -> bool (or (fx= r 709) (fx= r 214) (fx= r 46)))
+  ;; True when no later driver call may run for the affected scope.
+  (def ag-fatal ((r i64)) -> bool (or (ag-process-fatal r) (ag-device-fatal r)))
+  ;; Severity used to keep the strongest raw driver error.
+  (def ag-err-severity ((r i64)) -> i64
+    (cond ((fx= r 0) 0) ((ag-process-fatal r) 3) ((ag-device-fatal r) 2) (t 1)))
+  ;; Keeps the raw error with the greatest severity, preferring the first on a tie.
+  (def ag-merge-err ((a i64) (b i64)) -> i64 (if (fx>= (ag-err-severity a) (ag-err-severity b)) a b))
+
+  ;; ---- arena planner ----
+
+  ;; True for graph burst sizes the decoder can capture.
+  (def ag-burst-valid ((k i64)) -> bool (or (fx= k 0) (fx= k 1) (fx= k 2) (fx= k 4) (fx= k 8)))
+  ;; Burst size after applying the public default.
+  (def ag-effective-burst ((k i64)) -> i64 (if (fx= k 0) 4 k))
+  ;; Validates AgConfig in the old engine's order and returns its exact status.
+  (def ag-validate-cfg ((c AgCfg)) -> i64
+    (cond
+      ((not (fx= (agcfg-abi c) 1)) -2)
+      ((or (not (= (agcfg-reserved c) 0)) (< (agcfg-quarantine-cap c) 0)
+           (> (agcfg-quarantine-cap c) 18446744073709551615)) -1)
+      ((not (fx= (fxand (agcfg-opts c) -4) 0)) -1)
+      ((and (not (fx= (fxand (agcfg-opts c) 1) 0)) (not (fx= (fxand (agcfg-opts c) 2) 0))) -1)
+      ((or (fx< (agcfg-max-batch c) 1) (fx> (agcfg-max-batch c) 32)) -1)
+      ((or (fx< (agcfg-max-beams c) 1) (fx> (agcfg-max-beams c) 8)) -1)
+      ((fx> (fx* (agcfg-max-batch c) (agcfg-max-beams c)) 160) -1)
+      ((or (fx< (agcfg-max-prompt c) 1) (fx> (agcfg-max-prompt c) 224)) -1)
+      ((or (fx< (agcfg-max-new c) 1) (fx> (agcfg-max-new c) 447)) -1)
+      ((not (fx= (agcfg-max-mel c) 3000)) -1)
+      ((not (fx= (agcfg-max-src c) 1500)) -1)
+      ((not (fx= (agcfg-max-tgt c) 448)) -1)
+      ((not (fx= (agcfg-vocab c) 51866)) -1)
+      ((not (ag-burst-valid (agcfg-burst c))) -1)
+      (t 0)))
+  ;; Appends one unsigned 64-bit word in little-endian order.
+  (def- push-word ((sb !strbuf) (v int) (i i64)) -> !strbuf
+    (if (fx>= i 8) sb
+      (push-word (strbuf-push-byte! sb (ag-fix (mod v 256))) (/ v 256) (fx+ i 1))))
+  ;; Appends plan words from i through n.
+  (def- push-words ((sb !strbuf) (ws (vec int)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (push-words (push-word sb (at ws i) 0) ws (fx+ i 1) n)))
+  ;; Hex digit byte for a nibble.
+  (def- hex-nib ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+  ;; Appends raw bytes as lowercase hex.
+  (def- hex-go ((sb !strbuf) (s str) (i i64)) -> !strbuf
+    (if (fx>= i (len s)) sb
+      (hex-go (strbuf-push-byte! (strbuf-push-byte! sb (hex-nib (fxshr (byte s i) 4)))
+                                 (hex-nib (fxand (byte s i) 15)))
+              s (fx+ i 1))))
+  ;; Lowercase hex spelling of raw bytes.
+  (def ag-hex ((s str)) -> str (strbuf-to-str (hex-go (strbuf-new 64) s 0)))
+  ;; SHA-256 of raw bytes as lowercase hex.
+  (def ag-sha256-hex ((s str)) -> str (ag-hex (sha256 s)))
+
+  ;; Work bytes for the Mel phase.
+  (def- mel-work ((b i64)) -> int
+    (let ((mb (ag-min b 8)))
+      (+ (ag-align256 (* b 1920000))
+         (+ (ag-align256 (* b 1600))
+            (+ (ag-align256 (* mb 2412000)) (ag-align256 (* mb 1536000)))))))
+  ;; Optional FP8 work for rows, retained in plan parity even though creation rejects FP8.
+  (def- fp8-work ((fp8 bool) (rows int)) -> int
+    (if fp8 (+ (ag-align256 (* rows 5120)) (+ (ag-align256 (* rows 4)) (ag-align256 (* rows 20480)))) 0))
+  ;; Work bytes for the encoder phase.
+  (def- enc-work ((b i64) (fp8 bool)) -> int
+    (+ (ag-align256 (* b 3840000))
+       (+ (ag-align256 (* b 15360000)) (+ (ag-align256 (* b 15360000)) (fp8-work fp8 (* b 1500))))))
+  ;; Work bytes for decoder prefill.
+  (def- pfx-work ((b i64) (fp8 bool)) -> int
+    (+ (ag-align256 (* b 1146880))
+       (+ (ag-align256 (* b 2293760))
+          (+ (ag-align256 (* b 2293760)) (+ (ag-align256 (* b 207872)) (fp8-work fp8 (* b 224)))))))
+  ;; Work bytes for one decoder step.
+  (def- dec-work ((b i64) (m i64) (fp8 bool)) -> int
+    (let ((r (* b m)))
+      (+ (ag-align256 (* r 5120))
+         (+ (ag-align256 (* r 10240))
+            (+ (ag-align256 (* r 207872))
+               (+ (ag-align256 (* r 163840))
+                  (+ (ag-align256 (* r 5120))
+                     (+ (ag-align256 (* r 4096))
+                        (+ (ag-align256 (* b (+ (* m 32) 65536))) (fp8-work fp8 r))))))))))
+  ;; Computes the exact 32-word arena plan, or an invalid empty plan for a bad config.
+  (def ag-compute-plan ((c AgCfg)) -> AgPlan
+    (if (not (fx= (ag-validate-cfg c) 0))
+      (make-agplan nil (vec) "" "")
+      (let* ((b (agcfg-max-batch c)) (m (agcfg-max-beams c)) (r (* b m)) (mb (ag-min b 8))
+             (fp8 (not (fx= (fxand (agcfg-opts c) 1) 0)))
+             (h0 (ag-max-int (ag-align256 (* b 768000)) (ag-align256 (* b 3840000))))
+             (h1 (ag-align256 (* b 7680000)))
+             (front (+ h0 (+ h1 (ag-max-int (mel-work b)
+                                            (ag-max-int (ag-align256 (* mb 2304000))
+                                                        (ag-align256 (* mb 11520000)))))))
+             (work (ag-max-int (ag-max-int front (+ h0 (enc-work b fp8)))
+                               (ag-max-int (pfx-work b fp8) (dec-work b m fp8))))
+             (w-bytes 3087488000) (wfp8 (if fp8 1471610880 0)) (pers (+ w-bytes wfp8))
+             (kvc (+ pers 16777216)) (kvc-b (* b 245760000)) (kvs (+ kvc kvc-b))
+             (kvs-b (* r 73400320)) (wk (+ kvs kvs-b)) (cws (+ wk work))
+             (words (vec 1 (agcfg-opts c) b m (agcfg-max-prompt c) (agcfg-max-new c) 0 w-bytes
+                         w-bytes wfp8 pers 16777216 kvc kvc-b kvs kvs-b wk work wk h0 (+ wk h0) h1
+                         cws 33554432 (+ cws 33554432) 67108864 0 0))
+             (le (strbuf-to-str (push-words (strbuf-new 256) words 0 28))) (dig (sha256 le)))
+        (make-agplan t words (ag-hex dig) (cat le dig)))))
+  ;; One plan word, or zero outside the 28 computed words.
+  (def ag-plan-word ((p AgPlan) (i i64)) -> int
+    (if (and (agplan-valid p) (fx>= i 0) (fx< i 28)) (at (agplan-words p) i) 0))
+  ;; True when two plans have identical 256 public bytes.
+  (def ag-plan-equal ((a AgPlan) (b AgPlan)) -> bool
+    (and (agplan-valid a) (agplan-valid b) (equal (agplan-raw a) (agplan-raw b))))
+  ;; True when every phase scratch range fits work and live frontend ranges do not overlap.
+  (def ag-verify-liveness ((p AgPlan)) -> bool
+    (and (agplan-valid p)
+         (let* ((b (ag-fix (ag-plan-word p 2))) (m (ag-fix (ag-plan-word p 3)))
+                (fp8 (not (fx= (fxand (ag-fix (ag-plan-word p 1)) 1) 0))) (wk (ag-plan-word p 16))
+                (end (+ wk (ag-plan-word p 17))) (h0e (+ (ag-plan-word p 18) (ag-plan-word p 19)))
+                (h1e (+ (ag-plan-word p 20) (ag-plan-word p 21))) (mb (ag-min b 8)))
+           (and (<= (+ h1e (mel-work b)) end) (<= (+ h1e (ag-align256 (* mb 2304000))) end)
+                (<= (+ h1e (ag-align256 (* mb 11520000))) end) (<= (+ h0e (enc-work b fp8)) end)
+                (<= (+ wk (pfx-work b fp8)) end) (<= (+ wk (dec-work b m fp8)) end)
+                (= (ag-plan-word p 20) h0e) (<= h1e end)))))
+
+  ;; ---- buckets and cuBLASLt shapes ----
+
+  ;; Batch bucket used by captured graphs and prebuilt GEMMs.
+  (def ag-batch-bucket ((b i64) (max-b i64)) -> i64
+    (let ((x (cond ((fx<= b 1) 1) ((fx<= b 2) 2) ((fx<= b 4) 4) ((fx<= b 8) 8) ((fx<= b 16) 16) (t 32))))
+      (if (fx> x max-b) max-b x)))
+  ;; Prompt bucket used by decoder prefill.
+  (def ag-pfx-bucket ((s i64)) -> i64
+    (cond ((fx<= s 4) 4) ((fx<= s 8) 8) ((fx<= s 16) 16) ((fx<= s 32) 32) ((fx<= s 64) 64)
+          ((fx<= s 128) 128) (t 224)))
+  ;; Next convolution microbatch for a remaining batch.
+  (def ag-next-mb ((rem i64)) -> i64 (cond ((fx>= rem 8) 8) ((fx>= rem 4) 4) ((fx>= rem 2) 2) (t 1)))
+  ;; Adds a bucket once while preserving ascending order.
+  (def- add-uniq ((xs (list i64)) (v i64)) -> (list i64)
+    (cond ((null xs) (list v)) ((fx= (car xs) v) xs) (t (cons (car xs) (add-uniq (cdr xs) v)))))
+  ;; Keeps standard buckets not above max-b.
+  (def- buckets-go ((xs (list i64)) (max-b i64)) -> (list i64)
+    (cond ((null xs) nil) ((fx<= (car xs) max-b) (cons (car xs) (buckets-go (cdr xs) max-b)))
+          (t (buckets-go (cdr xs) max-b))))
+  ;; All batch buckets an engine captures, including a nonstandard maximum.
+  (def ag-batch-buckets ((max-b i64)) -> (list i64)
+    (add-uniq (buckets-go (list 1 2 4 8 16 32) max-b) max-b))
+  ;; One cuBLASLt key. Bias is one when the GEMM has a bias operand.
+  (struct AgLtKey (m i64) (n i64) (k i64) (bias i64))
+  ;; Stable text key for deduplicating GEMM shapes.
+  (def ag-lt-key-str ((x AgLtKey)) -> str
+    (cat (str (agltkey-m x)) ":" (str (agltkey-n x)) ":" (str (agltkey-k x)) ":" (str (agltkey-bias x))))
+  ;; Encoder and cross-KV shapes for one bucket.
+  (def- enc-shapes ((b i64)) -> (list AgLtKey)
+    (let ((m (fx* b 1500)))
+      (list (make-agltkey m 3840 1280 1) (make-agltkey m 1280 1280 1) (make-agltkey m 5120 1280 1)
+            (make-agltkey m 1280 5120 1) (make-agltkey m 2560 1280 1))))
+  ;; Prefill shapes for prompt buckets.
+  (def- pfx-shapes ((b i64) (ss (list i64)) (acc (list AgLtKey))) -> (list AgLtKey)
+    (if (null ss) acc
+      (let ((m (fx* b (car ss))))
+        (pfx-shapes b (cdr ss)
+                    (append (list (make-agltkey m 3840 1280 1) (make-agltkey m 1280 1280 1)
+                                  (make-agltkey m 5120 1280 1) (make-agltkey m 1280 5120 1)) acc)))))
+  ;; Decoder shapes for beam counts through max-m.
+  (def- dec-shapes ((b i64) (bm i64) (max-m i64) (acc (list AgLtKey))) -> (list AgLtKey)
+    (if (fx> bm max-m) acc
+      (let ((r (fx* b bm)))
+        (dec-shapes b (fx+ bm 1) max-m
+                    (if (fx> r 160) acc
+                      (append (list (make-agltkey r 51968 1280 0) (make-agltkey r 3840 1280 1)
+                                    (make-agltkey r 1280 1280 1) (make-agltkey r 5120 1280 1)
+                                    (make-agltkey r 1280 5120 1)) acc))))))
+  ;; Convolution shapes for reachable microbatches.
+  (def- conv-shapes ((max-b i64) (xs (list i64)) (acc (list AgLtKey))) -> (list AgLtKey)
+    (if (null xs) acc
+      (conv-shapes max-b (cdr xs)
+                   (if (and (fx> (car xs) max-b) (not (fx= (car xs) 1))) acc
+                     (append (list (make-agltkey (fx* (car xs) 3000) 1280 384 1)
+                                   (make-agltkey (fx* (car xs) 1500) 1280 3840 1)) acc)))))
+  ;; Shapes for all buckets.
+  (def- bucket-shapes ((bs (list i64)) (max-m i64) (acc (list AgLtKey))) -> (list AgLtKey)
+    (if (null bs) acc
+      (bucket-shapes (cdr bs) max-m
+                     (dec-shapes (car bs) 1 max-m
+                                 (pfx-shapes (car bs) (list 4 8 16 32 64 128 224)
+                                             (append (enc-shapes (car bs)) acc))))))
+  ;; Deduplicates shapes while keeping first occurrence order.
+  (def- dedup-shapes ((xs (list AgLtKey)) (seen (map str bool)) (acc (list AgLtKey))) -> (list AgLtKey)
+    (if (null xs) (reverse acc)
+      (let ((k (ag-lt-key-str (car xs))))
+        (if (map-get-or seen k nil) (dedup-shapes (cdr xs) seen acc)
+          (dedup-shapes (cdr xs) (put seen k t) (cons (car xs) acc))))))
+  ;; Every reachable FP16 TN GEMM shape, deduplicated before engine creation builds plans.
+  (def ag-lt-shapes ((max-b i64) (max-m i64)) -> (list AgLtKey)
+    (dedup-shapes (bucket-shapes (ag-batch-buckets max-b) max-m
+                                 (conv-shapes max-b (list 1 2 4 8) nil)) (map) nil))
+
+  ;; ---- slab layouts ----
+
+  ;; Weight element counts for the eleven top-level weights.
+  (def- top-weights () -> (list i64)
+    (list 491520 1280 4915200 1280 1920000 1280 1280 66519040 573440 1280 1280))
+  ;; Repeats one layer's weight element counts 32 times.
+  (def- repeat-layers ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (repeat-layers xs (fx- n 1) (append acc xs))))
+  ;; Converts element counts to starting byte offsets.
+  (def- offsets-go ((xs (list i64)) (cur int) (acc (list int))) -> (list int)
+    (if (null xs) (reverse acc) (offsets-go (cdr xs) (+ cur (* (car xs) 2)) (cons cur acc))))
+  ;; Starting offsets of all 1035 fused weight pointers.
+  (def ag-weight-offsets () -> (vec int)
+    (apply vec (offsets-go (append (top-weights)
+                                   (append (repeat-layers (list 1280 1280 4915200 3840 1638400 1280 1280 1280
+                                                                 6553600 5120 6553600 1280) 32 nil)
+                                           (repeat-layers (list 1280 1280 4915200 3840 1638400 1280 1280 1280
+                                                                 1638400 1280 3276800 2560 1638400 1280 1280 1280
+                                                                 6553600 5120 6553600 1280) 32 nil))) 0 nil)))
+  ;; Fused weight index for an encoder layer field.
+  (def ag-w-enc ((l i64) (f i64)) -> i64 (fx+ 11 (fx+ (fx* l 12) f)))
+  ;; Fused weight index for a decoder layer field.
+  (def ag-w-dec ((l i64) (f i64)) -> i64 (fx+ 395 (fx+ (fx* l 20) f)))
+  ;; Persist allocation order as index and byte pairs.
+  (def- persist-specs () -> (list (pair i64 int))
+    (list (cons 0 1600) (cons 1 321600) (cons 2 321600) (cons 3 102912) (cons 4 6496) (cons 5 128)
+          (cons 6 640) (cons 7 16) (cons 8 16) (cons 9 16) (cons 10 640) (cons 11 57344) (cons 12 128)
+          (cons 13 128) (cons 14 128) (cons 15 458752) (cons 17 458752) (cons 19 1024) (cons 21 4096)
+          (cons 16 458752) (cons 18 458752) (cons 20 1024) (cons 22 4096) (cons 23 458752) (cons 24 1024)
+          (cons 25 1024) (cons 26 128) (cons 27 16) (cons 28 32) (cons 29 20480) (cons 30 2688)))
+  ;; Binds persist offsets in allocation order.
+  (def- persist-go ((xs (list (pair i64 int))) (cur int) (v (vec int))) -> (vec int)
+    (if (null xs) v
+      (persist-go (cdr xs) (+ cur (ag-align256 (cdr (car xs)))) (put v (car (car xs)) cur))))
+  ;; Starting offsets of the 31 persistent arrays.
+  (def ag-persist-offsets () -> (vec int) (persist-go (persist-specs) 0 (vec-make 31 0)))
+
+  ;; ---- kernel catalog ----
+
+  ;; Kernel names in fixed function-table order, including the Hopper-only slot 17.
+  (def ag-kernel-names () -> (vec str)
+    (apply vec
+           (append (list "ag_init_f32_array_kernel" "ag_stft_mel_log10_kernel" "ag_mel_norm_f16_kernel"
+                         "ag_im2col_conv1_kernel" "ag_im2col_conv2_kernel" "ag_gelu_pos_kernel"
+                         "ag_layernorm_kernel_0" "ag_layernorm_kernel_1" "ag_residual_add_kernel_0"
+                         "ag_residual_add_kernel_1" "ag_qkv_split_kernel" "ag_q_transpose_kernel"
+                         "ag_cross_kv_scatter_kernel" "ag_embed_tokens_pos_kernel"
+                         "ag_prefill_kv_scatter_kernel" "ag_fa2_sm80_0" "ag_fa2_sm80_1"
+                         "ag_fa3_sm90a_encoder_kernel" "ag_dec_self_kv_append_kernel"
+                         "ag_dec_self_attn_splitk_kernel" "ag_dec_cross_attn_splitk_kernel"
+                         "ag_dec_splitk_merge_kernel" "ag_lm_head_gemv_kernel" "ag_f16_to_f32_logits_kernel"
+                         "ag_whisper_logit_proc_logsoftmax_kernel" "ag_greedy_step_kernel"
+                         "ag_advance_step_counters_kernel" "ag_flip_beam_buf_kernel"
+                         "ag_beam_topk_stage1_kernel" "ag_beam_step_kernel" "ag_beam_finalize_kernel")
+                   (mr-names (list 1 2 4 5 8) nil))))
+  ;; Multi-row decoder kernel names for reachable row counts.
+  (def- mr-names ((rs (list i64)) (acc (list str))) -> (list str)
+    (if (null rs) acc
+      (let ((r (str (car rs))))
+        (mr-names (cdr rs)
+                  (append acc (list (cat "ag_dec_ln_gemv_mr_" r "_0") (cat "ag_dec_ln_gemv_mr_" r "_1")
+                                    (cat "ag_dec_ln_gemv_mr_" r "_3") (cat "ag_dec_res_gemv_mr_" r)
+                                    (cat "ag_dec_fc2_mr_" r) (cat "ag_lm_head_mr_" r)))))))
+  ;; Parameter kinds by slot: p device pointer, q signed 64, u signed 32 and f binary32 bits.
+  (def ag-kernel-sigs () -> (vec str)
+    (apply vec
+           (append (list "pfu" "ppppppppqquuuuu" "ppfupuuu" "ppuuu" "ppuuu" "ppppuuuuu" "ppppppppuu"
+                         "ppppppppuu" "pppppuu" "pppppuu" "ppppppuu" "ppppuu" "ppppuu" "ppppppuuuu"
+                         "pppuuuu" "pppppuuuuuqq" "pppppuuuuuqq" "pppppuu" "ppppppuu" "pppppppppppuuu"
+                         "ppppppuuu" "pppppuuu" "ppppu" "ppu" "pppppppppuu" "ppppppppppp" "ppp" "p"
+                         "pppppppppu" "pppppppppppppppppppppu" "pppppppppppppuuf")
+                   (mr-sigs 5 nil))))
+  ;; Repeated multi-row signatures.
+  (def- mr-sigs ((n i64) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc
+      (mr-sigs (fx- n 1) (append acc (list "ppppppppppuu" "ppppppppppuu" "ppppppppppuu" "ppppppu" "ppppppu" "pppp")))))
+  ;; True only for pointer parameters the kernels themselves accept as null.
+  (def ag-kernel-nullable ((k i64) (i i64)) -> bool
+    (cond
+      ((fx= k 1) (fx= i 5))
+      ((fx= k 5) (or (fx= i 1) (fx= i 2)))
+      ((or (fx= k 6) (fx= k 7)) (or (fx= i 1) (fx= i 2) (fx= i 7)))
+      ((or (fx= k 8) (fx= k 9)) (or (fx= i 2) (fx= i 4)))
+      ((fx= k 10) (fx= i 1))
+      ((or (fx= k 11) (fx= k 12)) (fx= i 1))
+      ((fx= k 13) (or (fx= i 4) (fx= i 5)))
+      ((fx= k 18) (fx= i 1))
+      ((fx= k 19) (fx= i 1))
+      ((fx= k 20) (fx= i 1))
+      ((fx= k 22) (fx= i 3))
+      ((and (fx>= k 31) (fx<= k 60) (fx<= (fxmod (fx- k 31) 6) 2)) (fx= i 6))
+      (t nil)))
+  ;; Maximum threads declared by a kernel, or the CUDA limit when it declares none.
+  (def ag-kernel-maxntid ((k i64)) -> i64
+    (cond ((or (fx= k 15) (fx= k 16)) 128) ((fx= k 17) 384) (t 1024)))
+  ;; Multi-row slot for a row count, or negative one.
+  (def- mr-slot ((r i64)) -> i64
+    (cond ((fx= r 1) 0) ((fx= r 2) 1) ((fx= r 4) 2) ((fx= r 5) 3) ((fx= r 8) 4) (t -1)))
+  ;; True when a fused multi-row decoder exists for this row count.
+  (def ag-has-mr ((r i64)) -> bool (fx>= (mr-slot r) 0))
+  ;; Fused layer-norm GEMV slot for a row count and mode.
+  (def ag-fn-mr-ln ((r i64) (mode i64)) -> i64
+    (let ((s (mr-slot r)) (m (cond ((fx= mode 0) 0) ((fx= mode 1) 1) ((fx= mode 3) 2) (t -1))))
+      (if (or (fx< s 0) (fx< m 0)) -1 (fx+ 31 (fx+ (fx* s 6) m)))))
+  ;; Fused residual, FC2 or language-model slot by kind 0, 1 or 2.
+  (def ag-fn-mr ((r i64) (kind i64)) -> i64
+    (let ((s (mr-slot r))) (if (fx< s 0) -1 (fx+ 34 (fx+ (fx* s 6) kind)))))
+
+  ;; ---- checkpoint specs and manifest ----
+
+  ;; One Safetensors tensor and its destination inside a fused weight.
+  (struct AgTensor (name str) (shape (vec i64)) (widx i64) (woff int))
+  ;; Tensor byte size implied by its FP16 shape.
+  (def ag-tensor-bytes ((x AgTensor)) -> int
+    (* 2 (shape-product (agtensor-shape x) 0 1)))
+  ;; Product of shape entries from i onward.
+  (def- shape-product ((v (vec i64)) (i i64) (acc int)) -> int
+    (if (fx>= i (len v)) acc (shape-product v (fx+ i 1) (* acc (at v i)))))
+  ;; Short constructor for checkpoint specs.
+  (def- ts ((n str) (s (vec i64)) (w i64) (o int)) -> AgTensor (make-agtensor n s w o))
+  ;; Encoder checkpoint tensors for one layer.
+  (def- enc-tensors ((l i64)) -> (list AgTensor)
+    (let ((p (cat "model.encoder.layers." (str l) ".")))
+      (list (ts (cat p "self_attn_layer_norm.weight") (vec 1280) (ag-w-enc l 0) 0)
+            (ts (cat p "self_attn_layer_norm.bias") (vec 1280) (ag-w-enc l 1) 0)
+            (ts (cat p "self_attn.q_proj.weight") (vec 1280 1280) (ag-w-enc l 2) 0)
+            (ts (cat p "self_attn.k_proj.weight") (vec 1280 1280) (ag-w-enc l 2) 3276800)
+            (ts (cat p "self_attn.v_proj.weight") (vec 1280 1280) (ag-w-enc l 2) 6553600)
+            (ts (cat p "self_attn.q_proj.bias") (vec 1280) (ag-w-enc l 3) 0)
+            (ts (cat p "self_attn.v_proj.bias") (vec 1280) (ag-w-enc l 3) 5120)
+            (ts (cat p "self_attn.out_proj.weight") (vec 1280 1280) (ag-w-enc l 4) 0)
+            (ts (cat p "self_attn.out_proj.bias") (vec 1280) (ag-w-enc l 5) 0)
+            (ts (cat p "final_layer_norm.weight") (vec 1280) (ag-w-enc l 6) 0)
+            (ts (cat p "final_layer_norm.bias") (vec 1280) (ag-w-enc l 7) 0)
+            (ts (cat p "fc1.weight") (vec 5120 1280) (ag-w-enc l 8) 0)
+            (ts (cat p "fc1.bias") (vec 5120) (ag-w-enc l 9) 0)
+            (ts (cat p "fc2.weight") (vec 1280 5120) (ag-w-enc l 10) 0)
+            (ts (cat p "fc2.bias") (vec 1280) (ag-w-enc l 11) 0))))
+  ;; Decoder checkpoint tensors for one layer.
+  (def- dec-tensors ((l i64)) -> (list AgTensor)
+    (let ((p (cat "model.decoder.layers." (str l) ".")))
+      (list (ts (cat p "self_attn_layer_norm.weight") (vec 1280) (ag-w-dec l 0) 0)
+            (ts (cat p "self_attn_layer_norm.bias") (vec 1280) (ag-w-dec l 1) 0)
+            (ts (cat p "self_attn.q_proj.weight") (vec 1280 1280) (ag-w-dec l 2) 0)
+            (ts (cat p "self_attn.k_proj.weight") (vec 1280 1280) (ag-w-dec l 2) 3276800)
+            (ts (cat p "self_attn.v_proj.weight") (vec 1280 1280) (ag-w-dec l 2) 6553600)
+            (ts (cat p "self_attn.q_proj.bias") (vec 1280) (ag-w-dec l 3) 0)
+            (ts (cat p "self_attn.v_proj.bias") (vec 1280) (ag-w-dec l 3) 5120)
+            (ts (cat p "self_attn.out_proj.weight") (vec 1280 1280) (ag-w-dec l 4) 0)
+            (ts (cat p "self_attn.out_proj.bias") (vec 1280) (ag-w-dec l 5) 0)
+            (ts (cat p "encoder_attn_layer_norm.weight") (vec 1280) (ag-w-dec l 6) 0)
+            (ts (cat p "encoder_attn_layer_norm.bias") (vec 1280) (ag-w-dec l 7) 0)
+            (ts (cat p "encoder_attn.q_proj.weight") (vec 1280 1280) (ag-w-dec l 8) 0)
+            (ts (cat p "encoder_attn.q_proj.bias") (vec 1280) (ag-w-dec l 9) 0)
+            (ts (cat p "encoder_attn.k_proj.weight") (vec 1280 1280) (ag-w-dec l 10) 0)
+            (ts (cat p "encoder_attn.v_proj.weight") (vec 1280 1280) (ag-w-dec l 10) 3276800)
+            (ts (cat p "encoder_attn.v_proj.bias") (vec 1280) (ag-w-dec l 11) 2560)
+            (ts (cat p "encoder_attn.out_proj.weight") (vec 1280 1280) (ag-w-dec l 12) 0)
+            (ts (cat p "encoder_attn.out_proj.bias") (vec 1280) (ag-w-dec l 13) 0)
+            (ts (cat p "final_layer_norm.weight") (vec 1280) (ag-w-dec l 14) 0)
+            (ts (cat p "final_layer_norm.bias") (vec 1280) (ag-w-dec l 15) 0)
+            (ts (cat p "fc1.weight") (vec 5120 1280) (ag-w-dec l 16) 0)
+            (ts (cat p "fc1.bias") (vec 5120) (ag-w-dec l 17) 0)
+            (ts (cat p "fc2.weight") (vec 1280 5120) (ag-w-dec l 18) 0)
+            (ts (cat p "fc2.bias") (vec 1280) (ag-w-dec l 19) 0))))
+  ;; Layer tensors from l through 31 for one side.
+  (def- layer-tensors ((enc bool) (l i64) (acc (list AgTensor))) -> (list AgTensor)
+    (if (fx>= l 32) acc
+      (layer-tensors enc (fx+ l 1) (append acc (if enc (enc-tensors l) (dec-tensors l))))))
+  ;; Exact 1259 Whisper-large-v3 checkpoint tensors.
+  (def ag-tensor-specs () -> (list AgTensor)
+    (append (list (ts "model.encoder.conv1.weight" (vec 1280 128 3) 0 0)
+                  (ts "model.encoder.conv1.bias" (vec 1280) 1 0)
+                  (ts "model.encoder.conv2.weight" (vec 1280 1280 3) 2 0)
+                  (ts "model.encoder.conv2.bias" (vec 1280) 3 0)
+                  (ts "model.encoder.embed_positions.weight" (vec 1500 1280) 4 0)
+                  (ts "model.encoder.layer_norm.weight" (vec 1280) 5 0)
+                  (ts "model.encoder.layer_norm.bias" (vec 1280) 6 0)
+                  (ts "model.decoder.embed_tokens.weight" (vec 51866 1280) 7 0)
+                  (ts "model.decoder.embed_positions.weight" (vec 448 1280) 8 0)
+                  (ts "model.decoder.layer_norm.weight" (vec 1280) 9 0)
+                  (ts "model.decoder.layer_norm.bias" (vec 1280) 10 0))
+            (append (layer-tensors t 0 nil) (layer-tensors nil 0 nil))))
+  ;; Pinned checkpoint data bytes, excluding its header.
+  (def ag-checkpoint-data-bytes () -> int 3086981120)
+  ;; Pinned SHA-256 for one of the eight checkpoint files, or empty.
+  (def ag-pinned-sha256 ((name str)) -> str
+    (cond
+      ((equal name "model.safetensors") "a8e94b85976e5864ba3e9525c7e6c83b2a1eca42d4b797a0c7c24d778e40fd95")
+      ((equal name "config.json") "ad0e8d1e46f4d01f7861a21509e5d0f977d6cc1f367a370603c92541d819807b")
+      ((equal name "generation_config.json") "fbdfa70135de9b1d31553393f14e80aaeb1936ea36576b2ba864055943c09d23")
+      ((equal name "preprocessor_config.json") "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711")
+      ((equal name "tokenizer_config.json") "844b642c73a91359722f47b35705f7174686df33d252695d8572cf9ac03a6389")
+      ((equal name "vocab.json") "e2aa043ef015641d363d8288e7c241c85e36a5c761fb303598e0710233344387")
+      ((equal name "merges.txt") "2df2990a395e35e8dfbc7511e08c12d56018d8d04691e0133e5d63b21e154dc6")
+      ((equal name "added_tokens.json") "3c51f66c4c21f9e126970078f11ae77a78c74aee8df606ee9daba86e467108e0")
+      (t "")))
+  ;; Exact 88 pinned suppress tokens.
+  (def ag-pinned-suppress () -> (vec i64)
+    (vec 1 2 7 8 9 10 14 25 26 27 28 29 31 58 59 60 61 62 63 90 91 92 93 359 503 522 542 873 893 902
+         918 922 931 1350 1853 1982 2460 2627 3246 3253 3268 3536 3846 3961 4183 4667 6585 6647 7273
+         9061 9383 10428 10929 11938 12033 12331 12562 13793 14157 14635 15265 15618 16553 16604 18362
+         18956 20075 21675 22520 26130 26161 26435 28279 29464 31650 32302 32470 36865 42863 47425 49870
+         50254 50258 50359 50360 50361 50362 50363))
+  ;; Sets suppress bits from i onward in one linear pass.
+  (def- mask-go ((xs (vec i64)) (i i64) (v !u8-vec)) -> !u8-vec
+    (if (fx>= i (len xs)) v
+      (let ((x (at xs i)))
+        (mask-go xs (fx+ i 1)
+                 (if (and (fx>= x 0) (fx< x 51866))
+                   (u8-vec-set-u32 v (fx* (fxshr x 5) 4)
+                                   (fxor (u8-vec-u32-at v (fx* (fxshr x 5) 4)) (fxshl 1 (fxand x 31))))
+                   v)))))
+  ;; Suppress-token bit mask uploaded to persistent memory.
+  (def ag-suppress-mask ((xs (vec i64))) -> u8-vec (mask-go xs 0 (u8-vec-make 6496 0)))
+  ;; True when a mask has exactly the pinned tokens, regardless of duplicates in the request.
+  (def ag-pinned-mask-ok ((xs (vec i64))) -> bool (equal (ag-suppress-mask xs) (ag-suppress-mask (ag-pinned-suppress))))
+
+  ;; ---- long-form schedules ----
+
+  ;; One Pass 1 chunk with its reflection halo.
+  (struct AgPass1 (origin int) (samples i64) (left i64) (right i64))
+  ;; One Pass 2 window, or seek negative one when the seek is outside the audio.
+  (struct AgPass2 (seek int) (frames i64) (samples i64) (left i64) (right i64))
+  ;; Builds Pass 1 chunks from an origin.
+  (def- pass1-go ((total int) (origin int) (acc (list AgPass1))) -> (list AgPass1)
+    (if (>= origin total) (reverse acc)
+      (let* ((cs (ag-fix (ag-min-int 480000 (- total origin))))
+             (x (make-agpass1 origin cs (ag-fix (ag-min-int 200 origin))
+                              (ag-fix (ag-min-int 200 (- total (+ origin cs)))))))
+        (pass1-go total (+ origin cs) (cons x acc)))))
+  ;; Hop-aligned Pass 1 schedule for at least 201 samples.
+  (def ag-pass1-chunks ((total int)) -> (list AgPass1) (if (< total 201) nil (pass1-go total 0 nil)))
+  ;; Exact Pass 2 window for a seek frame.
+  (def ag-pass2-window ((total int) (seek int)) -> AgPass2
+    (let ((frames (/ total 160)))
+      (if (or (< total 201) (< seek 0) (>= seek frames))
+        (make-agpass2 -1 0 0 0 0)
+        (let* ((org (* seek 160)) (cs (ag-fix (ag-min-int 480000 (- total org)))))
+          (make-agpass2 seek (ag-fix (ag-min-int 3000 (- frames seek))) cs
+                        (ag-fix (ag-min-int 200 org)) (ag-fix (ag-min-int 200 (- total (+ org cs)))))))))
+  ;; One decoded timestamp segment in frame units, avoiding text or binary float parsing.
+  (struct AgSegment (start int) (end int) (tokens (vec i64)))
+  ;; Segments and the next seek advance.
+  (struct AgRetrieve (segments (list AgSegment)) (advance i64))
+  ;; Drops trailing end-of-text tokens.
+  (def- trimmed-end ((v (vec i64)) (n i64)) -> i64
+    (if (and (fx> n 0) (fx= (at v (fx- n 1)) 50257)) (trimmed-end v (fx- n 1)) n))
+  ;; True for a timestamp token.
+  (def- ts-p ((x i64)) -> bool (fx>= x 50365))
+  ;; Positions after adjacent timestamp pairs.
+  (def- ts-pairs ((v (vec i64)) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= (fx+ i 1) n) (reverse acc)
+      (ts-pairs v (fx+ i 1) n (if (and (ts-p (at v i)) (ts-p (at v (fx+ i 1)))) (cons (fx+ i 1) acc) acc))))
+  ;; Last nonzero timestamp position, or negative one.
+  (def- last-ts ((v (vec i64)) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((and (ts-p (at v i)) (not (fx= (at v i) 50365))) i) (t (last-ts v (fx- i 1)))))
+  ;; Copies a token slice.
+  (def ag-token-slice ((v (vec i64)) (lo i64) (hi i64)) -> (vec i64)
+    (if (fx<= hi lo) (vec) (vec-sub v lo hi)))
+  ;; Emits segments for timestamp slice boundaries.
+  (def- emit-segments ((v (vec i64)) (xs (list i64)) (single bool) (seek int) (last i64)
+                       (acc (list AgSegment))) -> (pair (list AgSegment) i64)
+    (if (null xs) (cons (reverse acc) last)
+      (let* ((cur (car xs)) (s (ag-token-slice v last cur)) (n (len s)) (is-last (null (cdr xs))))
+        (if (or (fx<= n 0) (not (ts-p (at s 0))))
+          (emit-segments v (cdr xs) single seek cur acc)
+          (let* ((start (fx- (at s 0) 50365)) (ei (if (or (not is-last) single) (fx- n 1) (fx- n 2)))
+                 (e (at s (if (fx< ei 0) 0 ei))) (end (if (ts-p e) (fx- e 50365) start)))
+            (emit-segments v (cdr xs) single seek cur
+                           (cons (make-agsegment (+ seek (* start 2)) (+ seek (* end 2)) s) acc)))))))
+  ;; Replaces the final boundary in the paired-timestamp schedule.
+  (def- slice-bounds ((pairs (list i64)) (single bool) (n i64)) -> (list i64)
+    (if single (append pairs (list n))
+      (let ((r (reverse pairs))) (append (reverse (cdr r)) (list (fx+ (car r) 1))))))
+  ;; Exact timestamp segment retrieval, expressed in 10 ms frames.
+  (def ag-retrieve-segment ((raw (vec i64)) (seek int) (num-frames i64)) -> AgRetrieve
+    (let* ((n0 (trimmed-end raw (len raw))) (v (ag-token-slice raw 0 n0)) (n (len v))
+           (single (and (fx>= n 2) (not (ts-p (at v (fx- n 2)))) (ts-p (at v (fx- n 1)))))
+           (pairs (ts-pairs v 0 n nil)))
+      (if (not (null pairs))
+        (let* ((e (emit-segments v (slice-bounds pairs single n) single seek 0 nil))
+               (raw-adv (if single num-frames
+                          (let ((i (fx- (cdr e) 2)))
+                            (if (and (fx>= i 0) (fx< i n) (ts-p (at v i)))
+                              (fx* (fx- (at v i) 50365) 2) num-frames)))))
+          (make-agretrieve (car e) (if (fx<= raw-adv 0) num-frames raw-adv)))
+        (let* ((i (last-ts v (fx- n 1))) (end (if (fx>= i 0) (fx- (at v i) 50365) (fx/ num-frames 2))))
+          (make-agretrieve (list (make-agsegment seek (+ seek (* end 2)) v)) num-frames)))))
+  ;; Two-digit decimal text.
+  (def- pad2 ((v i64)) -> str (if (fx< v 10) (cat "0" (str v)) (str v)))
+  ;; Three-digit decimal text.
+  (def- pad3 ((v i64)) -> str (cond ((fx< v 10) (cat "00" (str v))) ((fx< v 100) (cat "0" (str v))) (t (str v))))
+  ;; SRT time for a 10 ms frame, clamped to the old formatter's range.
+  (def ag-format-srt-frame ((frame int)) -> str
+    (let* ((ms (ag-fix (ag-min-int 359999000 (ag-max-int 0 (* frame 10))))) (s (fx/ ms 1000)))
+      (cat (pad2 (fx/ s 3600)) ":" (pad2 (fxmod (fx/ s 60) 60)) ":" (pad2 (fxmod s 60)) ","
+           (pad3 (fxmod ms 1000))))))
