@@ -621,6 +621,12 @@
 (def xa-fs-p3-addr-word (x env fs)
   (let ((pt (xa-air-rt-s-expr-type x env fs)))
     (if (or (eq (car pt) 'i64) (xa-air-rt-s-ptr-ast-p (car pt))) (cdr pt) (xa-air-rt-s-expr-val x '(ptr void t) env fs))))
+;; Value of `x` stored in a local or typed struct field of type `want`: a `c-ptr` takes any i64, and every other type only its own values.
+(def- xa-fs-p3-cptr-or-val (x want env fs)
+  (let ((typed (if (xa-fs-p3-cptr-ty-p want) (xa-air-rt-s-expr-type x env fs) nil)))
+    (if (and (pairp typed) (eq (car typed) 'i64))
+      (xa-fs-p3-norm-scalar-expr 'c-ptr (cdr typed) (xa-fs-p3-opt-wasm-p (xa-sb-get-val "xa-s-opt-size" env)))
+      (xa-air-rt-s-expr-val x want env fs))))
 
 ;; Expand `(field-get Struct field target [idx-or-off])` for both `(slice u8 [mut])` and `(ptr Struct [mut])` targets. Where a number is
 ;; expected (`exp-ty` is `i64`) a pointer or callback field gives its address word, which can't be dereferenced.
@@ -676,7 +682,7 @@
            (cons res-ty (list 'xa-s-ptr-load-ex (list w sgn (nth 0 sd) off) (cdr pt) idx))))))))
 
 ;; Expand `(field-put! Struct field target [idx-or-off] val)` for both `(slice u8 mut)` and `(ptr Struct mut)`. Raw bytes take the
-;; address word of a pointer or callback field from an i64, and a typed struct only from a value of that type or the constant `0`.
+;; address word of a pointer or callback field from an i64. A typed struct takes a value of that type, the constant `0`, or any i64 for `c-ptr`.
 (def xa-air-rt-s-expand-field-put (x env fs brk)
   (let* ((n (xa-list-len x)) (snm (nth 1 x)) (sd (xa-air-rt-s-lookup-struct snm env))
          (fld (xa-air-rt-s-lookup-field snm (nth 2 x) env)) (off (nth 0 fld)) (fty (xa-fs-p3-fld-vty fld)) (tgt (nth 3 x))
@@ -733,7 +739,7 @@
               (val-src (if (fx= n 6) (nth 5 x) (nth 4 x)))
               (idx (if (fx= n 6) (xa-air-rt-s-expr idx-src 'i64 env fs) 0))
               (fs1 (if (fx= n 6) (xa-air-rt-s-after-read idx-src env fs fs) fs))
-              (val (if (and addr-p (equal val-src 0)) 0 (xa-air-rt-s-expr-val val-src val-ty env fs1)))
+              (val (if (and addr-p (equal val-src 0)) 0 (xa-fs-p3-cptr-or-val val-src val-ty env fs1)))
               (fs2 (xa-air-rt-s-after-read val-src env fs1 fs1))
               (bsz (xa-fs-p3-sptr-bsz pty)))
          (if (and (xa-fs-p3-sptr-ty-p pty) (>= bsz 0))
@@ -1701,8 +1707,8 @@
               (if (and (eq ty-src 'c-ptr) (eq (car typed) 'i64))
                 (let ((ir (xa-air-rt-s-expand-let-init 'c-ptr (nth 2 b) init-env fs)))
                   (list 'i64 (cdr ir) t 'i64))
-                ;; A call that returns `c-ptr` gives its address word to an integer local, as `set!` does.
-                (let* ((init (if (and (eq vt 'i64) (equal (car typed) '(ptr void t))) (xa-air-rt-s-expr (nth 2 b) 'i64 init-env fs)
+                ;; A `c-ptr` parameter, local or call result gives its address word to an integer local, as `set!` does.
+                (let* ((init (if (and (eq vt 'i64) (xa-fs-p3-cptr-ty-p (car typed))) (xa-air-rt-s-expr (nth 2 b) 'i64 init-env fs)
                                (xa-air-rt-s-expr-val (nth 2 b) vt init-env fs)))
                        (vnm (symbol-to-string vsym))
                        (rhss (xa-fs-p3-bind-set-rhss b))
@@ -1778,9 +1784,7 @@
        (list (list 'set! v (xa-air-rt-s-expr rhs b env fs)) fs nil brk))
       ((and (xa-air-rt-s-ptr-b-p b) (fx>= (xa-list-len b) 6) (eq (nth 5 b) 'local))
        (let* ((typed (xa-air-rt-s-expr-type rhs env fs)) (bty (list 'ptr (nth 4 b) (nth 2 b)))
-              (val (if (and (eq (car typed) 'i64) (xa-fs-p3-cptr-ty-p bty))
-                     (xa-fs-p3-norm-scalar-expr 'c-ptr (cdr typed) (xa-fs-p3-opt-wasm-p (xa-sb-get-val "xa-s-opt-size" env)))
-                     (xa-air-rt-s-expr-val rhs bty env fs)))
+              (val (xa-fs-p3-cptr-or-val rhs bty env fs))
               (baid (if (fx>= (xa-list-len b) 7) (nth 6 b) nil))
               (raid (xa-fs-p3-ptr-alloc-id (car typed)))
               (_aok (if (xa-fs-p3-aid-subset-p raid baid) t
@@ -2452,7 +2456,7 @@
                       ((xa-air-rt-in-list-p ty-src '(i64 u64 i32 u32 f32 f64)) ty-src)
                       (t 'void)))
                (init-ast (if (xa-air-rt-s-ptr-ast-p ety)
-                           (xa-air-rt-s-expr-val (nth 2 b) ety init-env fs)
+                           (xa-fs-p3-cptr-or-val (nth 2 b) ety init-env fs)
                            (xa-air-rt-s-expr (nth 2 b) ety init-env fs)))
                (idr (xa-fs-p3-fresh-id init-env)) (id (car idr)) (env0 (cdr idr))
                (psym (string-to-symbol (cat "xa-s-slp-" (str id))))
@@ -2481,7 +2485,7 @@
   (let* ((psym (nth 1 b)) (mty (nth 6 b)) (sgn (nth 7 b)) (ety (nth 8 b))
          (nu32 (if (fx>= (xa-list-len b) 11) (nth 10 b) nil))
          (val (if (xa-air-rt-s-ptr-ast-p ety)
-                (xa-air-rt-s-expr-val rhs ety env fs)
+                (xa-fs-p3-cptr-or-val rhs ety env fs)
                 (xa-air-rt-s-expr rhs ety env fs)))
          (st-stmt (if (or sgn nu32 (eq mty 'i32))
                     (list 'xa-s-spill-store (list mty sgn nu32) psym val)
