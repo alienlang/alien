@@ -1,0 +1,87 @@
+;;; tests/audio_rt/plugin_shim_test_mods/build_run.aln -- build, link, and run orchestration for the plugin shim test.
+
+(module plugin_shim_test_mods.build_run
+  (export run-linux)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.leaf_abi_build :as probe)
+  (import audio_rt_host_helpers :only (expose-i64-inlines find-tool))
+  (import audio_rt_pool_helpers :only (pool-by-label result-of all-passed))
+  (import plugin_shim.native_checks :as native)
+  (import plugin_shim.header_checks :as headers)
+  (import plugin_shim.web_checks :as web)
+  (import plugin_shim.plugin_shim_runner_jobs :only (build-interposer link-jobs mode-tags probed-symbols run-jobs small-link-jobs source-jobs))
+  (import plugin_shim_test_mods.mode_checks :only (check-atomic-batch check-mode check-plugin-fp check-valgrind))
+  (import plugin_shim_test_mods.symbol_audit :only (audit-auv3-render-symbols probe-apple-auv3))
+
+  ;; Preprocess the shipped Win32 inlines and export them beside the Alien leaves.
+  (def- write-win32-fallback ((clang str) (root str) (out str)) -> bool (!io !fs !exec)
+    (let* ((r (sh/exec-cmd (list clang "-E" "-x" "c" "-D_WIN32=1" "-DADSP_WIN32_INLINE_LEAVES=1"
+                                "-Dadsp_s_plg_clap_ev_decode=w32_call_ev_decode" "-Dadsp_s_plg_clap_sr=w32_call_clap_sr"
+                                "-include" (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.h") "/dev/null") ""))
+           (source (if (fx= (at r 0) 0) (expose-i64-inlines (at r 1) '("w32_call_ev_decode" "w32_call_clap_sr")) nil)))
+      (if (null source)
+        (progn (print-err (cat "[FAIL] preprocess CLAP Win32 fallback:\n" (at r 2))) nil)
+        (progn (write-file out source) t))))
+
+
+  ;; Check the generated prototypes of the plugin leaves called from Alien.
+  (def- check-plugin-fp-header ((clang str) (tmp str)) -> bool (!io !exec)
+    (let* ((hdr (sh/path-join tmp "adsp_plugin_leaf_s.h"))
+           (r (sh/exec-cmd (list clang "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                                 "-include" hdr "-x" "c" "/dev/null"
+                                 "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=adsp_s_plg_") ""))
+           (ast (at r 1)))
+      (if (and (fx= (at r 0) 0)
+               (s/contains ast "adsp_s_plg_midi_pitch 'double (double, int64_t, int64_t)'")
+               (s/contains ast "adsp_s_plg_midi_vel 'double (int64_t)'")
+               (s/contains ast "adsp_s_plg_clap_sr 'int64_t (double)'")
+               (s/contains ast "adsp_s_plg_fill_param_ev 'int64_t (uint8_t *, int64_t, int64_t, int64_t, double)'"))
+        t
+        (progn (print-err (cat "[FAIL] adsp_plugin_leaf_s.h FP prototypes:\n" (at r 2))) nil))))
+
+
+  ;; Build everything the binaries need and link them. Returns true when every step succeeded.
+  (def- build-all ((clang str) (root str) (tmp str) (target str) (bundle (? (list str)))) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((leaf (native/compile-leaf-s-obj root tmp)) (plg (native/compile-plugin-leaf-s-obj root tmp))
+           (clap (native/compile-clap-leaf-s-obj root tmp))
+           (w32-ok (write-win32-fallback clang root (sh/path-join tmp "plg_leaf_win32.i")))
+           (jobs (source-jobs root tmp target)) (built (all-passed (pool-by-label "plugin_shim_test compile" jobs nil) jobs)))
+      (if (or (null leaf) (null plg) (null clap) (null bundle) (not w32-ok) (not built) (not (build-interposer clang root tmp))
+              (not (check-plugin-fp-header clang tmp))) nil
+        (let* ((both (append (list leaf plg clap (sh/path-join tmp "adsp_native_core_leaf_s.o")
+                                   (sh/path-join tmp "adsp_w1_biquad8.c") (sh/path-join tmp "adsp_w3_synth64.c")
+                                   (sh/path-join tmp "adsp_w5_freeverb.c"))
+                             bundle))
+               (probe (probe/build-probe root tmp clang "plugin_shim" (probed-symbols)))
+               (fp-probe (probe/build-probe root tmp clang "plugin_fp_leaf"
+                           (list "adsp_s_plg_midi_pitch" "adsp_s_plg_midi_vel" "adsp_s_plg_clap_sr"
+                                 "w32_call_clap_sr" "adsp_s_plg_fill_param_ev")))
+               (links (append (link-jobs clang root tmp both probe (mode-tags)) (small-link-jobs clang root tmp fp-probe))))
+          (all-passed (pool-by-label "plugin_shim_test link" links nil) links)))))
+
+
+  ;; Build in two pools and run in a third, then check every result in order. The web gates run even when a build failed.
+  (def run-linux ((clang str) (root str) (tmp str) (target str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((bundle (headers/compile-bundle clang root tmp target))
+           (built (build-all clang root tmp target bundle))
+           (vg (sh/which "valgrind")) (node (find-tool "node"))
+           (done (pool-by-label "plugin_shim_test run"
+                   (append (if built (run-jobs tmp target vg (probe/write-memcheck-suppression tmp)) nil)
+                           (if (null node) nil (web/web-r2-jobs node root tmp))) nil))
+           (r-native
+             (if (or (not built) (null bundle)) 1
+               (let* ((r-sym (audit-auv3-render-symbols (sh/path-join tmp "adsp_auv3_render_c.o")))
+                      (r-int (check-mode done tmp "rt_interpose"))
+                      (r-ub (check-mode done tmp "ubsan_trap"))
+                      (r-hdr (headers/check-headers clang root tmp target (sh/path-join tmp "plugin_headers_ubsan_trap.o") (car bundle)))
+                      (r-vg (check-valgrind done vg))
+                      (r-ab (check-atomic-batch done vg))
+                      (r-fp (check-plugin-fp done (sh/path-join tmp "plg_fp_leaf_unit_ubsan") vg)))
+                 (fx+ r-sym (fx+ (fx+ r-int r-ub) (fx+ (fx+ r-hdr r-vg) (fx+ r-ab r-fp)))))))
+           (r-web (if (null node) (progn (print "[SKIP] plugin_shim_test (Web R2/R3 regressions): node not found") 0)
+                    (web/check-web-r2 (lambda ((what str)) -> (tuple i64 str str) (result-of done what)))))
+           (r-ret (native/run-disasm-ret-selftest)))
+      (fx+ (fx+ r-native r-web) (fx+ r-ret (probe-apple-auv3 root)))))
+)

@@ -1,0 +1,31 @@
+;;; tests/audio_rt/plugin_shim_test_mods/kernel_emit.aln -- W3 shim graph and C11 kernel emission for the plugin shim test.
+
+(module plugin_shim_test_mods.kernel_emit
+  (export w3-synth64-for-shim write-kernel)
+
+  (import result :as res)
+  (import sh :as sh)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.lower :as lw)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w2 :as kw2)
+
+  ;; Build W3 (`adsp_w3_synth64`) with ring_cap=256 and budget_e=64 so 4x16-voice setup in `plugin_shim_driver.aln`
+  ;; does not genuinely saturate the ring now that Note-On pushes atomically without mutating masks on ring-full.
+  (def w3-synth64-for-shim () -> sc/Program
+    (let* ((g (kw2/w3-synth64-graph t))
+           (g2 (gr/make-graph (gr/graph-name g) (gr/graph-max-frames g) (gr/graph-chans-in g)
+                              (gr/graph-chans-out g) (gr/graph-rates g) 8 64 (gr/graph-group-g g)
+                              (gr/graph-fused g) (gr/graph-ceiling g) (gr/graph-params g)
+                              (gr/graph-banks g) (gr/graph-nodes g) (gr/graph-outputs g))))
+      (match (lw/lower-graph g2)
+        ((res/Ok p) p)
+        ((res/Err m) (error m)))))
+
+
+  ;; Emit one kernel's C11 to `<tmp>/<name>.c`, or report why it can't be emitted.
+  (def write-kernel ((tmp str) (name str) (emitted (res/Result str str))) -> bool (!io !fs)
+    (match emitted
+      ((res/Err m) (progn (print-err (cat "[FAIL] emit-c11 " name ": " m)) nil))
+      ((res/Ok c) (progn (write-file (sh/path-join tmp (cat name ".c")) c) t))))
+)
