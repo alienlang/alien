@@ -700,11 +700,15 @@
            (_down (recv-match ((list 'down who _) :when (equal who worker) t))))
       (append acr other))))
 
-;; Fairness and real-clock deadline checks run one at a time, without concurrent compilers or other tests.
-(def- timed-test-p ((test mvc-test)) -> bool
+;; When a test runs. Fairness and real-clock deadline checks run after the 'pool, without compilers or other tests beside them.
+;; Those that are 'waiting use under 2 CPU seconds each and sleep for 10 to 37 s, so they run beside each other. The SaaS suite
+;; keeps two CPUs busy and runs 'alone.
+(def- test-tier ((test mvc-test)) -> sym
   (let ((label (at (at (cdr test) 0) 0)))
-    (or (s/starts-with label "mvc_w8_live_acr_test") (s/starts-with label "mvc_w8_oidc_acr_test")
-        (s/starts-with label "mvc_w8_foundations_test") (s/starts-with label "mvc_w65_saas_test"))))
+    (cond ((s/starts-with label "mvc_w65_saas_test") 'alone)
+          ((or (s/starts-with label "mvc_w8_live_acr_test") (s/starts-with label "mvc_w8_oidc_acr_test")
+               (s/starts-with label "mvc_w8_foundations_test")) 'waiting)
+          (t 'pool))))
 
 ;; Elapsed time of one build, including compiler startup.
 (def- build-ms ((results (list mvc-res)) (key str)) -> i64
@@ -735,11 +739,11 @@
           (vec meta (append (list (at argv 0) "-k" "2" (str secs)) (cdr (cdr (cdr (cdr argv)))))
                (at job 2) (at job 3) (fx+ secs 5)))))))
 
-;; Runtime jobs of the parallel or serial tier, with the original dependency budget charged before dispatch.
-(def- runtime-jobs ((tests (list mvc-test)) (serial bool) (results (list mvc-res)) (jobs i64)) -> (list mvc-job)
+;; Runtime jobs of one tier, with the original dependency budget charged before dispatch.
+(def- runtime-jobs ((tests (list mvc-test)) (tier sym) (results (list mvc-res)) (jobs i64)) -> (list mvc-job)
   (if (null tests) nil
-    (let ((rest (runtime-jobs (cdr tests) serial results jobs)))
-      (if (equal (timed-test-p (car tests)) serial) (cons (runtime-job (car tests) results jobs) rest) rest))))
+    (let ((rest (runtime-jobs (cdr tests) tier results jobs)))
+      (if (eq (test-tier (car tests)) tier) (cons (runtime-job (car tests) results jobs) rest) rest))))
 
 ;; Split the results of the first pool: the builds by key, and those of the compile checks in order.
 (def- split-results ((results (list mvc-res)) (built build-map) (checks (list mvc-res))) -> (pair build-map (list mvc-res)) !io
@@ -810,9 +814,12 @@
              (par0 (report-par-mvc (cdr compiled) 0 0 0))
              (f0 (report-unbuilt (tests-with tests built nil) built nil (at par0 0)))
              (ready (tests-with tests built t))
-             (parallel (report-par-mvc (sh/run-parallel jobs (runtime-jobs ready nil build-results jobs)) f0 (at par0 1) (at par0 2)))
-             (par (report-par-mvc (sh/run-parallel 1 (runtime-jobs ready t build-results jobs))
-                    (at parallel 0) (at parallel 1) (at parallel 2)))
+             (pool (runtime-jobs ready 'pool build-results jobs)) (waiting (runtime-jobs ready 'waiting build-results jobs))
+             (alone (runtime-jobs ready 'alone build-results jobs))
+             (_all (if (fx= (fx+ (len pool) (fx+ (len waiting) (len alone))) (len ready)) t (error "a test is in no tier, so it would not run")))
+             (parallel (report-par-mvc (sh/run-parallel jobs pool) f0 (at par0 1) (at par0 2)))
+             (waited (report-par-mvc (sh/run-parallel jobs waiting) (at parallel 0) (at parallel 1) (at parallel 2)))
+             (par (report-par-mvc (sh/run-parallel 1 alone) (at waited 0) (at waited 1) (at waited 2)))
              (f1 (run-smoke env dir find (at par 0)))
              (f2 (run-board env dir built f1))
              (f3 (run-saas env dir built f2))
