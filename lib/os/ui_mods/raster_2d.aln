@@ -6,7 +6,6 @@
   (export
     ICON-CLOCK ICON-CALC ICON-NOTES ICON-SETTINGS ICON-LOCK ICON-SHIELD
     MASK-SURFACE-RGBA MASK-PIXEL-R MASK-PIXEL-G MASK-PIXEL-B MASK-PIXEL-A
-    DL-CLEAR DL-FILL-RECT DL-FILL-RRECT DL-STROKE-RRECT DL-FILL-CIRCLE DL-DIM-RECT DL-DRAW-TEXT
     DrawOp make-drawop drawop-p
     drawop-kind drawop-a drawop-b drawop-c drawop-d drawop-e drawop-f drawop-text
     Surface make-surface surface-p surface-w surface-h surface-pixels
@@ -35,14 +34,6 @@
   (def MASK-PIXEL-R () -> i64 (fxand (fxshr (MASK-SURFACE-RGBA) 16) 255))
   (def MASK-PIXEL-G () -> i64 (fxand (fxshr (MASK-SURFACE-RGBA) 8) 255))
   (def MASK-PIXEL-B () -> i64 (fxand (MASK-SURFACE-RGBA) 255))
-  ;; DisplayList operation codes (clear, rect, rrect, stroke-rrect, circle, dim, text).
-  (def DL-CLEAR () -> i64 1)
-  (def DL-FILL-RECT () -> i64 2)
-  (def DL-FILL-RRECT () -> i64 3)
-  (def DL-STROKE-RRECT () -> i64 4)
-  (def DL-FILL-CIRCLE () -> i64 5)
-  (def DL-DIM-RECT () -> i64 6)
-  (def DL-DRAW-TEXT () -> i64 7)
 
   ;; Backend-independent DisplayList op and flat 32-bit RGBA surface descriptor.
   (struct DrawOp (kind i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (text str))

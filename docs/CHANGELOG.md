@@ -12,6 +12,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   node can fail when it has to write more than 64 MiB of log again, and one whose next 64 missing entries are over 4
   MiB never catches up. The guide gives advice only where a test has shown that it works, and no longer promises
   exactly-once change streams.
+- Removed the seven unreachable `DL-CLEAR`..`DL-DRAW-TEXT` opcode constants from `lib/os/ui_mods/raster_2d.aln` (they were shadowed by the case-insensitively equal `dl-clear`..`dl-draw-text` builder functions).
 - **ML test drivers in Alien:** The ALDW stream, Hopper Batch 2 and embedding cache suites build their mock CUDA
   drivers, C ABI shims, host ABI callers and white-box probes from Alien and Typed Alien-S sources instead of C text. The
   stream suite also checks that a stream ends with a CUDA error when a batch can't be acquired.
