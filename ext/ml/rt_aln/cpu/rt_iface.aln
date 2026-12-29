@@ -34,10 +34,11 @@
           tensorslot-pinned tensorslot-borrowed
           RtState make-rtstate rtstate-raw
           rt-state-new rt-state-destroy!
-          rt-is-cuda rt-device-id rt-num-threads rt-deterministic? rt-poisoned? rt-set-poisoned!
+          rt-is-cuda rt-device-id rt-num-threads rt-deterministic? rt-set-deterministic! rt-poisoned? rt-set-poisoned!
           rt-tensor-get rt-tensor-alloc! rt-tensor-alloc-uninit! rt-tensor-alloc-from-bytes!
-          rt-tensor-alloc-borrowed! rt-tensor-free!
+          rt-tensor-alloc-borrowed! rt-tensor-alloc-view! rt-tensor-count-view! rt-tensor-free! rt-tensor-detach!
           rt-tensor-mark-borrowed! rt-tensor-borrowed?
+          rt-live-bytes rt-peak-bytes rt-reset-peak!
           rt-next-handle!
           rt-dyn-emb-root-get rt-dyn-emb-root-set!
           rt-host-alloc! rt-host-free! rt-host-ws!
@@ -95,6 +96,15 @@
   ;; locked it before. The kernel zeroes this half in every forked child; see registry-lock!.
   (def- REG-LOCK () -> i64 181769928704)
   (def- LC-NUMERIC-MASK () -> i64 2)
+  ;; Header words that hold the shared live and peak tensor byte counters; see the header map above RtState.
+  ;; +456/+464 are free across ext/ml/rt_aln: +136..+175 are cpu.fast_lowbit_gemm's lock and leaf words,
+  ;; +176 is cli_entry's handle tag, +184 is the dyn_emb root, +192..+200 are the io.dlpack and io.shm
+  ;; ledgers, +216..+279 and +368 belong to cpu.compat_hybrid_optim, +288 is its verdict word, +336..+360
+  ;; are io.register, cpu.compat_paged_fused_emb, io.compat_arrow and cpu.ann_pq, +376 is reserved for
+  ;; io.parquet, +384/+392 are reserved for bridge, and +504 is cpu.compat_plan_ops's ledger. Putting the
+  ;; counters inside +136..+175 would clobber fast_lowbit_gemm's leaf state on every alloc and free.
+  (def- HDR-OFF-LIVE-BYTES () -> i64 456)
+  (def- HDR-OFF-PEAK-BYTES () -> i64 464)
   ;; Header word that holds the dynamic embedding root; see the header map above RtState.
   (def- HDR-OFF-DYN-EMB-ROOT () -> i64 184)
 
@@ -162,7 +172,8 @@
     (pinned bool)
     (borrowed bool))
 
-  ;; Flat RtState header (512B, zeroed by rt-state-new). Claim a word here before using it:
+  ;; Flat RtState header (512B, zeroed by rt-state-new). This table is the one canonical
+  ;; ownership map: claim a word here before using it, and no two modules share one:
   ;;   +0 next_handle, +8 count, +16 slot_cap, +24 num_threads,
   ;;   +32 flags (bit0=is_cuda, bit1=deterministic, bit2=poisoned),
   ;;   +40 device_id, +48 ws_ptr, +56 ws_cap,
@@ -179,21 +190,23 @@
   ;;     +288 verdict bits, +336 io.ledger ledger, +344 cpu.compat_paged_fused_emb session,
   ;;     +352 io.compat_arrow_ckpt_bulk session, +360 cpu.ann_pq ledger,
   ;;     +368 cpu.compat_hybrid_optim accumulator root, +376 io.parquet ledger,
+  ;;     +456 live_bytes (shared live tensor byte counter),
+  ;;     +464 peak_bytes (shared peak tensor byte counter),
   ;;     +504 cpu.compat_plan_ops ledger; this table is the canonical word map,
   ;;     claim a free word here before any module uses it with raw offsets
   ;; Each slot at slots_ptr + idx*144:
   ;;   +0 handle, +8 host_ptr, +16 dev_ptr, +24 dtype, +32 numel, +40 nbytes,
-  ;;   +48 ndim, +56 flags (bit0=alive, bit1=is_cuda, bit2=pinned, bit3=borrowed),
+  ;;   +48 ndim, +56 flags (bit0=alive, bit1=is_cuda, bit2=pinned, bit3=borrowed, bit4=view/no-count),
   ;;   +64..+127 shape[0..7] (8 x i64), +128 next_free_idx, +136 pad
   (struct RtState
     (raw int))
 
-  (def rt-memcpy ((dst i64) (src i64) (n i64)) -> i64 !ffi
+  (def rt-memcpy ((dst int) (src int) (n i64)) -> i64 !ffi
     (progn
       (if (fx> n 0) (c-memcpy dst src n) 0)
       0))
 
-  (def rt-memset ((dst i64) (v i64) (n i64)) -> i64 !ffi
+  (def rt-memset ((dst int) (v i64) (n i64)) -> i64 !ffi
     (progn
       (if (fx> n 0) (c-memset dst v n) 0)
       0))
@@ -714,6 +727,8 @@
                       (ffi-write-i64 raw 96 -1)
                       (ffi-write-i64 raw 104 0)
                       (ffi-write-i64 raw 112 (fx+ base (HANDLE-BLOCK-SIZE)))
+                      (ffi-write-i64 raw (HDR-OFF-LIVE-BYTES) 0)
+                      (ffi-write-i64 raw (HDR-OFF-PEAK-BYTES) 0)
                       (make-rtstate raw)))))))))))
 
   (def rt-is-cuda ((st RtState)) -> bool !ffi
@@ -727,6 +742,12 @@
 
   (def rt-deterministic? ((st RtState)) -> bool !ffi
     (fx= (fxand (ffi-read-i64-fx (rtstate-raw st) 32) 2) 2))
+
+  ;; Sets bit 1 of the header flags so kernels and executors observe SET_DETERMINISTIC.
+  (def rt-set-deterministic! ((st RtState) (on bool)) -> i64 !ffi
+    (let* ((raw (rtstate-raw st)) (fl (ffi-read-i64-fx raw 32)))
+      (ffi-write-i64 raw 32 (if on (fxor fl 2) (fxand fl -3)))
+      0))
 
   (def rt-poisoned? ((st RtState)) -> bool !ffi
     (fx= (fxand (ffi-read-i64-fx (rtstate-raw st) 32) 4) 4))
@@ -809,6 +830,13 @@
         (err-val "ERR_NOT_FOUND" (cat "invalid tensor handle: " (str handle)))
         (ok-val (read-slot (ffi-read-ptr raw 64) idx)))))
 
+  ;; Adds nb bytes to the live counter and raises the peak to it.
+  (def- count-bytes! ((raw int) (nb i64)) -> i64 !ffi
+    (let ((live (fx+ (ffi-read-i64-fx raw (HDR-OFF-LIVE-BYTES)) nb)))
+      (ffi-write-i64 raw (HDR-OFF-LIVE-BYTES) live)
+      (if (fx> live (ffi-read-i64-fx raw (HDR-OFF-PEAK-BYTES))) (ffi-write-i64 raw (HDR-OFF-PEAK-BYTES) live) 0)
+      0))
+
   ;; Fills slot idx, then publishes it under handle h and counts it. The slot is complete before the handle can find
   ;; it, so an error on the way cannot leave h on the address or flags of an earlier tensor. Returns nil, with the
   ;; slot free again and nothing published, when the handle table cannot grow. hp must be at most MAX-I64: then
@@ -829,13 +857,16 @@
       (if (ht-put! raw h idx)
         (progn
           (ffi-write-i64 raw 8 (fx+ (ffi-read-i64-fx raw 8) 1))
+          (if (fx= (fxand flags 16) 0) (count-bytes! raw (int-to-i64 nb)) 0)
           (read-slot slots idx))
         (progn
           (release-slot-idx! raw idx)
           nil))))
 
-  ;; Shared body of the two owning allocators. An empty tensor gets 64 zeroed bytes either way.
-  (def- alloc-owned! ((st RtState) (dtype i64) (shape (list int)) (is-cuda bool) (zero bool)) -> (pair sym any) !ffi
+  ;; Shared body of the owning allocators. An empty tensor gets 64 zeroed bytes either way. The slot
+  ;; flags are 1 for an ordinary tensor and 17 (alive plus view) for a VIEW copy, which never counts
+  ;; toward the shared byte counters, matching the C runtime's is_view slots.
+  (def- alloc-owned! ((st RtState) (dtype i64) (shape (list int)) (is-cuda bool) (zero bool) (flags i64)) -> (pair sym any) !ffi
     (let* ((raw (rtstate-raw st))
            (esz (dtype-size dtype))
            (ne (shape-numel shape))
@@ -865,7 +896,7 @@
                   (pool-put! raw hp alloc-nb)
                   (err-val "ERR_OOM" "tensor host address exceeds 60 bits"))
                  (t
-                  (let ((slot (commit-slot! raw idx h hp dtype ne nb shape nd 1)))
+                  (let ((slot (commit-slot! raw idx h hp dtype ne nb shape nd flags)))
                     (if (null slot)
                       (progn
                         (pool-put! raw hp alloc-nb)
@@ -874,12 +905,28 @@
 
   ;; Creates a tensor whose elements are all zero.
   (def rt-tensor-alloc! ((st RtState) (dtype i64) (shape (list int)) (is-cuda bool)) -> (pair sym any) !ffi
-    (alloc-owned! st dtype shape is-cuda t))
+    (alloc-owned! st dtype shape is-cuda t 1))
 
   ;; Creates a tensor with arbitrary contents, possibly those of a tensor this session freed. The
   ;; caller must overwrite every byte, or free the tensor, before anything can read it.
   (def rt-tensor-alloc-uninit! ((st RtState) (dtype i64) (shape (list int)) (is-cuda bool)) -> (pair sym any) !ffi
-    (alloc-owned! st dtype shape is-cuda nil))
+    (alloc-owned! st dtype shape is-cuda nil 1))
+
+  ;; Creates a zeroed VIEW copy: an owned copy that does not count toward live or peak bytes,
+  ;; matching the C daemon's is_view slots. The buffer still comes from the pool and goes back to
+  ;; it on free; only the byte counters skip it.
+  (def rt-tensor-alloc-view! ((st RtState) (dtype i64) (shape (list int)) (is-cuda bool)) -> (pair sym any) !ffi
+    (alloc-owned! st dtype shape is-cuda t 17))
+
+  ;; Turns a VIEW copy into an ordinary tensor that counts from now on. Does nothing to any other tensor.
+  (def rt-tensor-count-view! ((st RtState) (handle i64)) -> i64 !ffi
+    (let* ((raw (rtstate-raw st)) (idx (ht-lookup raw handle)))
+      (if (fx< idx 0) 0
+        (let* ((slots (ffi-read-ptr raw 64)) (off (SLOT-OFF idx)) (fl (ffi-read-i64-fx slots (fx+ off 56))))
+          (if (fx= (fxand fl 16) 0) 0
+            (progn
+              (ffi-write-i64 slots (fx+ off 56) (fx- fl 16))
+              (count-bytes! raw (ffi-read-i64-fx slots (fx+ off 40)))))))))
 
   ;; Atomically creates a tensor slot backed by an externally-owned host pointer (e.g.,
   ;; DLPack import or mmap view) with the borrowed flag set in the same commit step so no
@@ -966,7 +1013,10 @@
   ;; Ends a tensor. An owned buffer goes to the pool or the host; a borrowed one is left alone.
   ;; Release a tensor that was exported or imported through DLPack with dlpack-free-tensor!
   ;; instead: this function does not know about consumers that still read the buffer, and the
-  ;; next tensor of the same size may overwrite it.
+  ;; next tensor of the same size may overwrite it. Like the C runtime's rt_free_slot_idx, this
+  ;; drops the bytes from the live counter for every non-view slot, borrowed slots included; the
+  ;; C runtime counts borrowed slots too (rt_alloc_slot_ex always adds nbytes, only is_view is
+  ;; excluded), so a borrowed slot counts here as well.
   (def rt-tensor-free! ((st RtState) (handle i64)) -> (pair sym any) !ffi
     (let* ((raw (rtstate-raw st))
            (idx (ht-lookup raw handle)))
@@ -980,8 +1030,42 @@
           (ht-remove! raw handle)
           (release-slot-idx! raw idx)
           (ffi-write-i64 raw 8 (fx- (ffi-read-i64-fx raw 8) 1))
+          (if (fx= (fxand fl 16) 0) (ffi-write-i64 raw (HDR-OFF-LIVE-BYTES) (fx- (ffi-read-i64-fx raw (HDR-OFF-LIVE-BYTES)) nb)) 0)
           (if (and (not (= hp 0)) (fx= (fxand fl 8) 0)) (pool-put! raw hp nb) 0)
           (ok-val 0)))))
+  ;; Detaches a slot without freeing its host buffer: the buffer is owned by DLPack exports.
+  ;; Frees the table slot and live-byte accounting, clears host_ptr so destroy does not double-free.
+  ;; A caller that detaches an exported tensor must hand the buffer to the export pin first or the
+  ;; buffer leaks; io.dlpack/dlpack-detach-tensor! performs that handoff.
+  (def rt-tensor-detach! ((st RtState) (handle i64)) -> (pair sym any) !ffi
+    (let* ((raw (rtstate-raw st))
+           (idx (ht-lookup raw handle)))
+      (if (fx< idx 0)
+        (err-val "ERR_NOT_FOUND" (cat "invalid tensor handle: " (str handle)))
+        (let* ((slots (ffi-read-ptr raw 64))
+               (off (SLOT-OFF idx))
+               (nb (ffi-read-i64-fx slots (fx+ off 40)))
+               (fl (ffi-read-i64-fx slots (fx+ off 56))))
+          (ht-remove! raw handle)
+          (release-slot-idx! raw idx)
+          (ffi-write-i64 raw 8 (fx- (ffi-read-i64-fx raw 8) 1))
+          (if (fx= (fxand fl 16) 0) (ffi-write-i64 raw (HDR-OFF-LIVE-BYTES) (fx- (ffi-read-i64-fx raw (HDR-OFF-LIVE-BYTES)) nb)) 0)
+          (ffi-write-ptr slots (fx+ off 8) 0)
+          (ok-val 0)))))
+
+  ;; Shared live tensor bytes across every module; updated in O(1) on alloc and free.
+  (def rt-live-bytes ((st RtState)) -> i64 !ffi
+    (ffi-read-i64-fx (rtstate-raw st) (HDR-OFF-LIVE-BYTES)))
+
+  ;; Shared peak tensor bytes; ratcheted up on alloc and lowered only by rt-reset-peak!.
+  (def rt-peak-bytes ((st RtState)) -> i64 !ffi
+    (ffi-read-i64-fx (rtstate-raw st) (HDR-OFF-PEAK-BYTES)))
+
+  ;; Lowers the peak to the bytes that are live now.
+  (def rt-reset-peak! ((st RtState)) -> i64 !ffi
+    (let ((live (ffi-read-i64-fx (rtstate-raw st) (HDR-OFF-LIVE-BYTES))))
+      (ffi-write-i64 (rtstate-raw st) (HDR-OFF-PEAK-BYTES) live)
+      live))
 
   (def- destroy-slots! ((slots int) (i i64) (hwm i64)) -> i64 !ffi
     (if (fx>= i hwm)

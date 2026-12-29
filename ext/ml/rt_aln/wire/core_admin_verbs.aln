@@ -1,0 +1,1335 @@
+;;; ext/ml/rt_aln/wire/core_admin_verbs.aln -- Core and admin wire verbs for CPU sessions of the Pure-Alien runtime
+;;;
+;;; These are the 24 verbs of ext/ml/alien_ml_rt.c that no other rt_aln module answers:
+;;;   ALLOC dtype numel [UNINIT|ZERO_ONCE] -> handle      FILE_READ path offset dtype numel -> handle
+;;;   BLOB_ALLOC nbytes -> id path                        BLOB_ACK id
+;;;   EPOCH_PUSH -> depth    EPOCH_KEEP handle            EPOCH_POP nkeep [handle ...] -> tensors freed
+;;;   BATCH_RUN blob -> handles                           PLAN_CREATE blob -> plan id  PLAN_FREE plan
+;;;   PLAN_RUN plan ni [in ...] nd [donate ...] [ASYNC] -> handles
+;;;   PLAN_PROFILE plan ni [in ...] -> timings            PLAN_INFO plan -> map of counters
+;;;   PLAN_CG_PATCH plan 0|1 -> cgraph=0                  SET_DETERMINISTIC, SET_TF32, SET_PLAN_CGRAPH 0|1
+;;;   CU_POOL_CAP mb, CU_POOL_TRIM [mb], CU_POOL_STATS -> counters                RESET_PEAK
+;;;   SHM_INIT [cap] -> SHM path bytes                    SHM_ENTER -> SHM_READY  SHM_DETACH -> SHM_DETACHED
+;;;
+;;; Results are (ok . text), except the map of PLAN_INFO, or (err . RtErr); io.wire_reply_v1 turns both into reply
+;;; lines. Codes, messages and the order of checks are those of the C daemon on its CPU backend. For a failed batch or
+;;; plan, admin-last-failed-op is the op index of the ERR line.
+;;;
+;;; Known differences from the C daemon:
+;;; - cpu.rt_iface sessions have no device, so a CUDA session is refused with ERR_NO_CUDA and nothing is captured.
+;;; - Batches and plans run ALLOC, FILL, ARANGE, EW_UNARY (neg abs sqrt relu) and EW_BINARY (add sub mul div max min);
+;;;   batches also run FILE_READ and FAIL_TEST, and plans VIEW. An EW op or dtype without a kernel here is
+;;;   ERR_UNSUPPORTED. Any other op is refused before the first one runs, as the C daemon refuses an unknown op.
+;;; - FILL takes nan and -nan, but not nan with a payload.
+;;; - VIEW copies its range and never counts toward live_bytes or peak_bytes, matching the C daemon's is_view
+;;;   accounting; the one exception is a VIEW that is a plan's output, whose copy counts (transient views of one
+;;;   plan's internals still never count). No op here writes to an input, so clients can't tell the copy apart
+;;;   from the alias.
+;;; - A normal free never hands a DLPack-exported buffer to rt-tensor-free! while an export is live: it
+;;;   delegates to io.dlpack/dlpack-free-tensor! and refuses with ERR_BUSY, so an export still naming the buffer
+;;;   keeps it. EPOCH_POP and DONATE instead detach, through io.dlpack/dlpack-detach-tensor!, which hands the
+;;;   host buffer to the export pin so the last release frees it, matching the C runtime's rt_dl_detach. Borrowed
+;;;   imports are released without touching foreign memory.
+;;; - live_bytes and peak_bytes track allocations across all modules in O(1) via RtState.
+;;; - dyn_emb tables are not yet folded into EPOCH/live/peak accounting.
+;;; - A borrowed tensor with a native export refuses detach under pop/donate.
+;;; - Releasing a detached buffer happens when its export pin's last holder releases.
+;;; - Where both operands of an arithmetic op are NaN, the payload and sign of the result can differ.
+;;; - PLAN_INFO reports no arena, since plans here allocate each result.
+;;; - FILE_READ goes through io.path_guard: reserved names are BAD_ARGS, and special
+;;;   files are IO_ERROR. cpu.ops and cpu.compat_tensor_quant also answer FILE_READ for
+;;;   other wire surfaces, but a file op may bind only once per registry: their handlers take no session
+;;;   directory and allow no symlink component, while this module adds the session root, so the
+;;;   dispatch that chooses between them must not register two FILE_READ handlers together.
+;;; - SHM creation, clamping and closing go through wire.shm_ring (shm-ring-create,
+;;;   shm-ring-clamp-cap, shm-ring-mark-closed! and shm-ring-close!). This module never
+;;;   re-implements the ring header, the futex CAS or the mmap/ftruncate sequence, so the two
+;;;   cannot drift on capacity, locking or flag choreography. SHM_ENTER only marks the ring
+;;;   active; serving it is up to the caller, which owns the socket loop.
+
+(module wire.core_admin_verbs
+  (export AdminSession admin-open admin-close! admin-dispatch! admin-verb-names admin-verb-owner admin-register-tags!
+          admin-last-failed-op admin-live-bytes admin-peak-bytes admin-epoch-depth admin-kept-count admin-deterministic? admin-tf32?
+          admin-cgraph-mode admin-shm-active? admin-shm-ptr mmap-failed?)
+  (import core.exact_f32_parse :as f32)
+  (import cpu.rt_iface :as rt)
+  (import io.dlpack :as dl)
+  (import io.path_guard :as pg)
+  (import io.wire_codec :as wire)
+  (import result :as r)
+  (import str :as s)
+  (import wire.shm_ring :as shm)
+
+  (extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-openat "openat" ((dir i32) (name c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-unlinkat "unlinkat" ((dir i32) (name c-str) (flags i32)) -> i32)
+  (extern-c c-errno "__errno_location" () -> c-ptr)
+  (extern-c c-strerror "strerror" ((e i32)) -> c-ptr)
+  (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+  (extern-c c-getpid "getpid" () -> i32)
+  (extern-c c-clock "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
+  (extern-c c-sqrt "sqrt" ((x f64)) -> f64)
+
+  (type Reply (pair sym any))
+  (type Toks (list str))
+
+  ;; ---- Lists ----
+
+  ;; Tokens of each line.
+  (def- split-lines ((xs (list str)) (acc (list Toks))) -> (list Toks)
+    (if (null xs) (reverse acc) (split-lines (cdr xs) (cons (s/split-ws (car xs)) acc))))
+
+  ;; Lines that aren't empty.
+  (def- nonempty ((xs (list str)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc)) ((equal (car xs) "") (nonempty (cdr xs) acc)) (t (nonempty (cdr xs) (cons (car xs) acc)))))
+
+  ;; The first n tokens, and what follows them.
+  (def- take ((n i64) (xs Toks) (acc Toks)) -> Toks
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take (fx- n 1) (cdr xs) (cons (car xs) acc))))
+  (def- drop ((n i64) (xs Toks)) -> Toks (if (or (fx<= n 0) (null xs)) xs (drop (fx- n 1) (cdr xs))))
+
+  ;; ---- Registry ----
+
+  ;; Every verb with its tag. The tags are private; dispatch matches on them.
+  (def- verb-tags () -> (map str i64)
+    (map "ALLOC" 1 "FILE_READ" 2 "BLOB_ALLOC" 3 "BLOB_ACK" 4 "EPOCH_PUSH" 5 "EPOCH_KEEP" 6 "EPOCH_POP" 7
+         "BATCH_RUN" 8 "PLAN_CREATE" 9 "PLAN_RUN" 10 "PLAN_PROFILE" 11 "PLAN_INFO" 12 "PLAN_CG_PATCH" 13
+         "SET_DETERMINISTIC" 14 "SET_TF32" 15 "SET_PLAN_CGRAPH" 16 "CU_POOL_CAP" 17 "CU_POOL_TRIM" 18
+         "CU_POOL_STATS" 19 "RESET_PEAK" 20 "SHM_INIT" 21 "SHM_ENTER" 22 "SHM_DETACH" 23 "PLAN_FREE" 24))
+
+  ;; Every verb this module answers.
+  (def admin-verb-names () -> (list str) (map-keys (verb-tags)))
+
+  ;; Tag of this module for a verb it answers, or nil.
+  (def admin-verb-owner ((verb str)) -> (? sym) (if (map-has (verb-tags) verb) 'admin nil))
+
+  ;; Adds names one by one.
+  (def- add-tags ((reg (map str any)) (names (list str))) -> (map str any)
+    (cond ((null names) reg)
+          ((map-has reg (car names)) (error (cat "verb registered twice: " (car names))))
+          (t (add-tags (map-put reg (car names) 'admin) (cdr names)))))
+
+  ;; Adds every verb to a table from names to module tags, as dist-io-register-tags! does. A taken name raises.
+  (def admin-register-tags! ((reg (map str any))) -> (map str any) (add-tags reg (admin-verb-names)))
+
+  ;; ---- Session ----
+
+  ;; A checked program. free-after maps an op to the registers nothing reads after it.
+  (struct Prog (ops (list Toks)) (n i64) (outs (list i64)) (free-after (map i64 (list i64))))
+
+  ;; A plan: its program, its input count, whether it views an input, and its patching switch.
+  (struct Plan (prog Prog) (arity i64) (views-input bool) (patch bool))
+
+  ;; What the verbs change. marks has the next handle at each open EPOCH_PUSH, newest first. Handles only grow, so
+  ;; the tensors of the current epoch are those from the newest mark on, whichever module made them. kept has the
+  ;; tensors of EPOCH_KEEP. Live and peak bytes live in the shared tensor table, not here. The SHM ring is a
+  ;; wire.shm_ring end; nil means SHM_INIT has not run. Its base, size and fd are read through that module.
+  (struct Admin
+    (blobs (map i64 bool)) (next-blob i64) (plans (map i64 Plan)) (plan-seq i64)
+    (marks (list i64)) (kept (map i64 bool))
+    (deterministic bool) (tf32 bool) (cgraph i64) (pool-cap int) (failed-op i64)
+    (shm-ring (? shm/ShmRing)) (shm-on bool) (depth i64) (kept-cap i64))
+
+  ;; A session over the caller's runtime state. The cell holds the Admin record until admin-close! frees it.
+  (struct AdminSession (st rt/RtState) (cell i64) (pid i64) (dir str) (roots (list str)) (dir-fd i64) (a64 bool))
+
+  (def- admin-of ((a AdminSession)) -> Admin !ffi (ffi-handle-get (adminsession-cell a)))
+  (def- save! ((a AdminSession) (m Admin)) -> nil !ffi (ffi-handle-set (adminsession-cell a) m) nil)
+
+  (def- ok? ((x Reply)) -> bool (eq (car x) 'ok))
+  (def- parse-err ((msg str)) -> Reply (rt/err-val "ERR_PARSE" msg))
+  (def- bad-arg ((msg str)) -> Reply (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; AArch64 Linux numbers O_DIRECTORY and O_NOFOLLOW differently. The machine name is at byte 260 of utsname.
+  (def- aarch64? () -> bool !ffi
+    (let* ((buf (ffi-alloc-buf 1024))
+           (arm (and (fx= (c-uname buf) 0) (equal (ffi-read-cstr (ffi-ptr-add buf 260) 65) "aarch64"))))
+      (ffi-free-buf buf 1024)
+      arm))
+
+  ;; O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK.
+  (def- READ-FLAGS ((a64 bool)) -> i64 (if a64 559104 657408))
+  ;; O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC.
+  (def- CREATE-FLAGS ((a64 bool)) -> i64 (if a64 557250 655554))
+  ;; O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC.
+  (def- DIR-FLAGS ((a64 bool)) -> i64 (if a64 573440 720896))
+
+  ;; Text of the last C error, for the messages that quote it.
+  (def- errno-text () -> str !ffi (let ((x (ffi-read-cstr (c-strerror (ffi-read-i32 (c-errno) 0)) 256))) (if (null x) "unknown error" x)))
+
+  ;; Opens a session in dir, which holds blobs and the ring. FILE_READ also reads below /tmp and roots. The caller keeps
+  ;; st and destroys it after admin-close!.
+  (def admin-open ((st rt/RtState) (dir str) (roots (list str))) -> Reply !ffi
+    (let* ((a64 (aarch64?))
+           (usable (and (s/starts-with dir "/") (fx< (bytes-find-byte dir 0 0) 0)))
+           (fd (if usable (c-open dir (DIR-FLAGS a64) 0) -1)))
+      (if (fx< fd 0)
+        (rt/err-val "ERR_IO" "session directory is not an absolute path to a directory")
+        (let ((cell (ffi-handle-new (make-admin (map) 0 (map) 0 nil (map) (rt/rt-deterministic? st) nil 0 0 0 nil nil 0 1024))))
+          (if (fx<= cell 0)
+            (progn (c-close fd) (rt/err-val "ERR_OOM" "FFI handle table is full"))
+            (rt/ok-val (make-adminsession st cell (c-getpid) dir (cons "/tmp" roots) fd a64)))))))
+
+  ;; Unlinks blobs by id.
+  (def- unlink-blobs! ((a AdminSession) (ids (list i64))) -> nil !ffi
+    (if (null ids) nil
+      (progn (c-unlinkat (adminsession-dir-fd a) (blob-name (car ids)) 0) (unlink-blobs! a (cdr ids)))))
+
+  ;; Marks the ring closed so clients never hang, removes the blobs and the ring, then ends the session.
+  ;; Closing twice is harmless. A forked child owns none of it. The ring goes through wire.shm_ring: its close
+  ;; marks the flags with an atomic fetch-or and unmaps, so no futex wake can be lost.
+  (def admin-close! ((a AdminSession)) -> Reply !ffi
+    (cond
+      ((not (fx= (c-getpid) (adminsession-pid a))) (rt/err-val "ERR_CLOSED" "session belongs to another process"))
+      ((not (fx= (ffi-handle-valid-p (adminsession-cell a)) 1)) (rt/ok-val ""))
+      (t
+       (let* ((m (admin-of a))
+              (ring (admin-shm-ring m)))
+         (unlink-blobs! a (map-keys (admin-blobs m)))
+         (if (null ring) nil
+           (progn (shm/shm-ring-close! ring)
+                  (c-unlinkat (adminsession-dir-fd a) "rpc.shm" 0)
+                  (save! a (admin-with-shm-ring m nil))))
+         (c-close (adminsession-dir-fd a))
+         (ffi-handle-free (adminsession-cell a))
+         (rt/ok-val "")))))
+
+  ;; State that INFO and the caller's reply framing need. After close the handle is gone, so report -1 instead of
+  ;; touching freed memory; callers formatting an ERR_CLOSED reply then still get a reply.
+  (def admin-last-failed-op ((a AdminSession)) -> i64 !ffi
+    (if (not (fx= (ffi-handle-valid-p (adminsession-cell a)) 1)) -1 (admin-failed-op (admin-of a))))
+  (def admin-live-bytes ((a AdminSession)) -> int !ffi (rt/rt-live-bytes (adminsession-st a)))
+  (def admin-peak-bytes ((a AdminSession)) -> int !ffi (rt/rt-peak-bytes (adminsession-st a)))
+  (def admin-epoch-depth ((a AdminSession)) -> i64 !ffi (admin-depth (admin-of a)))
+  ;; Entries in the EPOCH_KEEP map; pruned to live handles at every EPOCH_POP and whenever it has doubled.
+  (def admin-kept-count ((a AdminSession)) -> i64 !ffi (len (admin-kept (admin-of a))))
+  (def admin-deterministic? ((a AdminSession)) -> bool !ffi (admin-deterministic (admin-of a)))
+  (def admin-tf32? ((a AdminSession)) -> bool !ffi (admin-tf32 (admin-of a)))
+  ;; 0 follows the environment, 1 is on and -1 is off.
+  (def admin-cgraph-mode ((a AdminSession)) -> i64 !ffi (admin-cgraph (admin-of a)))
+  (def admin-shm-active? ((a AdminSession)) -> bool !ffi (admin-shm-on (admin-of a)))
+  (def admin-shm-ptr ((a AdminSession)) -> int !ffi
+    (let ((r (admin-shm-ring (admin-of a)))) (if (null r) 0 (shm/shm-ring-base r))))
+
+  ;; ---- Tokens ----
+
+  ;; True when tok[i..] is all digits, with at least one.
+  (def- digits? ((tok str) (i i64)) -> bool
+    (and (fx< i (len tok)) (fx>= (byte tok i) 48) (fx<= (byte tok i) 57)
+         (or (fx= (fx+ i 1) (len tok)) (digits? tok (fx+ i 1)))))
+
+  ;; A u64 in digits only, or nil. wire_codec also takes hex and a plus sign, which this grammar doesn't.
+  (def- u64-of ((tok str)) -> (? int)
+    (let ((v (if (digits? tok 0) (wire/parse-u64-strict tok) (parse-err ""))))
+      (if (ok? v) (cdr v) nil)))
+
+  ;; An i64 without a plus sign, or nil.
+  (def- i64-of ((tok str)) -> (? int)
+    (let ((v (if (digits? tok (if (s/starts-with tok "-") 1 0)) (wire/parse-i64-strict tok) (parse-err ""))))
+      (if (ok? v) (cdr v) nil)))
+
+  ;; An integer known to be a fixnum. Anything else becomes -1, which no caller takes for a size.
+  (def- fx ((v (? int))) -> i64 (if (and (not (null v)) (fixnump v)) v -1))
+
+  ;; A count that is a u64 of at most max, or -1.
+  (def- count-of ((tok str) (max i64)) -> i64
+    (let ((v (u64-of tok))) (if (or (null v) (> v max)) -1 (fx v))))
+
+  ;; A dtype in the C daemon's spelling, or -1. dtype-from-str also takes aliases.
+  (def- dtype-of ((tok str)) -> i64
+    (let ((dt (rt/dtype-from-str tok))) (if (and (fx>= dt 0) (equal (rt/dtype-to-str dt) tok)) dt -1)))
+
+  ;; "0" is 0, "1" is 1 and anything else -1.
+  (def- flag-of ((tok str)) -> i64 (cond ((equal tok "0") 0) ((equal tok "1") 1) (t -1)))
+
+  ;; The live tensor a handle token names, or nil.
+  (def- live-tok ((a AdminSession) (tok str)) -> (? rt/TensorSlot) !ffi
+    (let ((h (fx (u64-of tok)))) (if (fx> h 0) (live-slot a h) nil)))
+
+  ;; The live tensor of a handle, or nil.
+  (def- live-slot ((a AdminSession) (h i64)) -> (? rt/TensorSlot) !ffi
+    (let ((got (rt/rt-tensor-get (adminsession-st a) h))) (if (ok? got) (cdr got) nil)))
+
+  ;; ---- Tensors ----
+
+  ;; Why numel elements of dt don't fit a tensor, or nil when they do.
+  (def- size-error ((dt i64) (numel int)) -> (? str)
+    (let ((n (* numel (rt/dtype-size dt))))
+      (cond ((> n 9223372036854775807) "buffer byte size overflow")
+            ((> n 68719476736) "buffer byte size exceeds limit")
+            (t nil))))
+
+  ;; Makes a zeroed tensor: (ok . TensorSlot), or an error under code. The shared table counts its bytes.
+  (def- new-tensor! ((a AdminSession) (dt i64) (numel int) (code str)) -> Reply !ffi
+    (let ((why (size-error dt numel)))
+      (if (not (null why)) (rt/err-val code why)
+        (let ((made (rt/rt-tensor-alloc! (adminsession-st a) dt (list numel) nil)))
+          (if (not (ok? made)) (rt/err-val code (rt/rterr-msg (cdr made))) made)))))
+  ;; Makes a zeroed VIEW copy, which doesn't count toward live or peak (C's is_view accounting). If it is an
+  ;; output, count-outs! counts it once all ops have succeeded.
+  (def- new-view-tensor! ((a AdminSession) (dt i64) (numel int) (code str)) -> Reply !ffi
+    (let ((why (size-error dt numel)))
+      (if (not (null why)) (rt/err-val code why)
+        (let ((made (rt/rt-tensor-alloc-view! (adminsession-st a) dt (list numel) nil)))
+          (if (not (ok? made)) (rt/err-val code (rt/rterr-msg (cdr made))) made)))))
+
+  ;; Frees a tensor. Returns 1 if it was live, else 0. A DLPack-exported buffer whose export is still live
+  ;; is never handed to rt-tensor-free!: the export keeps the buffer, so the normal free is refused as
+  ;; ERR_BUSY and 0 is returned. Borrowed imports are released without touching the foreign memory.
+  (def- drop! ((a AdminSession) (h i64)) -> i64 !ffi
+    (let* ((slot (live-slot a h))
+           (gone (and (not (null slot)) (ok? (dl/dlpack-free-tensor! (adminsession-st a) h)))) (m (admin-of a)))
+      (if (not gone) 0
+        (progn (if (map-has (admin-kept m) h) (save! a (admin-with-kept m (map-del (admin-kept m) h))) nil)
+               1))))
+
+  ;; Frees a tensor for EPOCH_POP and DONATE. Returns 1 if it was live, else 0. A tensor with a live
+  ;; DLPack export is detached instead of refused: its host buffer passes to the export pin, so the
+  ;; last DLPack release frees it. A tensor without an export takes the normal free path.
+  (def- drop-detach! ((a AdminSession) (h i64)) -> i64 !ffi
+    (let* ((slot (live-slot a h))
+           (gone (and (not (null slot))
+                      (or (ok? (dl/dlpack-free-tensor! (adminsession-st a) h))
+                          (ok? (dl/dlpack-detach-tensor! (adminsession-st a) h)))))
+           (m (admin-of a)))
+      (if (not gone) 0
+        (progn (if (map-has (admin-kept m) h) (save! a (admin-with-kept m (map-del (admin-kept m) h))) nil)
+               1))))
+
+  ;; Walks the slot table of cpu.rt_iface, whose layout its header map documents, from slot i on: slots of 144 bytes at
+  ;; word 64 with the handle at 0, the bytes at 40 and an alive bit at 56. Returns the live handles from lo on.
+  (def- live-from ((raw int) (i i64) (n i64) (lo i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx>= i n) acc
+      (let* ((slot (ffi-ptr-add (ffi-read-ptr raw 64) (fx* i 144))) (h (ffi-read-i64-fx slot 0)))
+        (live-from raw (fx+ i 1) n lo (if (and (fx= (fxand (ffi-read-i64-fx slot 56) 1) 1) (fx>= h lo)) (cons h acc) acc)))))
+
+  ;; Live tensors of the session whose handle is at least lo.
+  (def- live-handles ((a AdminSession) (lo i64)) -> (list i64) !ffi
+    (let ((raw (rt/rtstate-raw (adminsession-st a)))) (live-from raw 0 (ffi-read-i64-fx raw 104) lo nil)))
+
+  ;; Frees tensors and counts the live ones. Only the epoch pop and the donate finish call this, so
+  ;; exported tensors are detached rather than refused.
+  (def- drop-all! ((a AdminSession) (hs (list i64)) (n i64)) -> i64 !ffi
+    (if (null hs) n (drop-all! a (cdr hs) (fx+ n (drop-detach! a (car hs))))))
+
+  ;; The handle of a new tensor, as an op result.
+  (def- handle-of ((made Reply)) -> Reply (if (ok? made) (rt/ok-val (rt/tensorslot-handle (cdr made))) made))
+
+  ;; Dtype and count of an ALLOC, whose tokens include the verb, or nil. UNINIT is zeroed here too.
+  (def- alloc-args ((toks Toks)) -> (? (pair i64 int))
+    (let* ((n (len toks)) (dt (if (or (fx= n 3) (fx= n 4)) (dtype-of (nth 1 toks)) -1))
+           (numel (if (fx>= dt 0) (i64-of (nth 2 toks)) nil)))
+      (if (or (null numel) (< numel 0) (and (fx= n 4) (null (member (nth 3 toks) '("UNINIT" "ZERO_ONCE"))))) nil
+        (cons dt numel))))
+
+  ;; Runs ALLOC.
+  (def- op-alloc! ((a AdminSession) (toks Toks)) -> Reply !ffi
+    (let ((args (alloc-args toks)))
+      (if (null args) (parse-err "bad ALLOC args") (handle-of (new-tensor! a (car args) (cdr args) "ERR_OOM")))))
+
+  ;; ---- FILL and ARANGE ----
+
+  ;; True when tok has a digit 1-9 (or a-f in hex) before its exponent, so a zero value means that it underflowed.
+  (def- nonzero-digits? ((tok str) (i i64) (hex bool)) -> bool
+    (and (fx< i (len tok))
+         (let ((b (fxor (byte tok i) 32)))
+           (cond ((fx= b (if hex 112 101)) nil)
+                 ((or (and (fx>= b 49) (fx<= b 57)) (and hex (fx>= b 97) (fx<= b 102))) t)
+                 (t (nonzero-digits? tok (fx+ i 1) hex))))))
+
+  ;; Infinity or NaN by name, with an optional sign, or nil.
+  (def- special-f64 ((tok str)) -> (? f64)
+    (let* ((low (bytes-ascii-downcase tok)) (neg (s/starts-with low "-"))
+           (name (if (or neg (s/starts-with low "+")) (sub low 1 (len low)) low)))
+      (cond ((or (equal name "inf") (equal name "infinity")) (if neg (f64/ -1.0 0.0) (f64/ 1.0 0.0)))
+            ((equal name "nan") (bits->f64 (if neg 18444492273895866368 9221120237041090560)))
+            (t nil))))
+
+  ;; A finite f64, or nil. As in the C daemon, a value too small to represent is an error.
+  (def- finite-f64 ((tok str)) -> (? f64) !ffi
+    (let ((v (rt/arg-f64 (list tok) 0 "value")))
+      (if (or (not (ok? v)) (and (f64= (cdr v) 0.0) (nonzero-digits? tok 0 (hex? tok)))) nil (cdr v))))
+
+  ;; True for a hex float token: optional sign, then 0x or 0X.
+  (def- hex? ((tok str)) -> bool
+    (let ((n (len tok)))
+      (if (fx< n 3) nil
+        (let* ((c0 (byte tok 0)) (a (if (or (fx= c0 43) (fx= c0 45)) 1 0)))
+          (if (fx< n (fx+ a 2)) nil
+            (and (fx= (byte tok a) 48)
+                 (let ((c1 (byte tok (fx+ a 1)))) (or (fx= c1 120) (fx= c1 88)))))))))
+
+  ;; The f32 bits of a decimal or hex float, rounded once from the text, or nil. Overflow and underflow are errors.
+  (def- f32-bits-of ((tok str)) -> (? i64)
+    (let ((h (hex? tok)))
+      (match (if h (f32/parse-hex-f32-bits tok) (f32/parse-f32-bits tok))
+        ((r/Ok bits) (let ((mag (fxand bits 2147483647)))
+                       (if (or (fx= mag 2139095040) (and (fx= mag 0) (nonzero-digits? tok 0 h))) nil bits)))
+        ((r/Err _) nil))))
+
+  ;; Smallest and largest FILL value of an integer dtype. A bool takes any i64 and stores whether it's nonzero.
+  (def- int-range ((dt i64)) -> (pair int int)
+    (cond ((fx= dt (rt/DT-I32)) (cons -2147483648 2147483647))
+          ((fx= dt (rt/DT-U32)) (cons 0 4294967295))
+          ((or (fx= dt (rt/DT-I64)) (fx= dt (rt/DT-BOOL))) (cons -9223372036854775808 9223372036854775807))
+          ((fx= dt (rt/DT-U8)) (cons 0 255))
+          (t (cons 0 18446744073709551615))))
+
+  ;; Writes v at p as n little-endian bytes in two's complement.
+  (def- put-int! ((p int) (n i64) (v int)) -> nil !ffi
+    (let ((m (if (< v 0) (+ v 18446744073709551616) v)))
+      (cond ((fx= n 1) (ffi-write-u8 p 0 (mod m 256)))
+            (t (ffi-write-i32 p 0 (mod m 4294967296))
+               (if (fx= n 8) (ffi-write-i32 p 4 (/ m 4294967296)) nil)))
+      nil))
+
+  ;; Value of a byte as a hex digit, or -1.
+  (def- bit-val ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+          (t -1)))
+
+  ;; Accumulates hex digits from i to end into acc, or nil on a bad digit.
+  (def- bit-acc ((tok str) (i i64) (end i64) (acc (? int))) -> (? int)
+    (cond
+      ((null acc) nil)
+      ((fx>= i end) acc)
+      (t
+       (let ((d (bit-val (byte tok i))))
+         (if (fx< d 0) nil (bit-acc tok (fx+ i 1) end (+ (* acc 16) d)))))))
+
+  ;; Bits of a fixed-width hex bit token 0x with 8 or 16 hex digits, or nil.
+  (def- hex-bits-of ((tok str) (want i64)) -> (? int)
+    (cond
+      ((not (fx= (len tok) want)) nil)
+      ((or (not (fx= (byte tok 0) 48)) (let ((c (byte tok 1))) (not (or (fx= c 120) (fx= c 88)))))
+       nil)
+      (t (bit-acc tok 2 want 0))))
+
+  ;; Writes the FILL value tok at p in dtype dt. False if it isn't one, and then p is unchanged.
+  (def- put-scalar! ((p int) (dt i64) (tok str)) -> bool !ffi
+    (cond
+      ((or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64)))
+       (let* ((f32? (fx= dt (rt/DT-F32))) (raw (hex-bits-of tok (if f32? 10 18))) (sp (special-f64 tok)))
+         (cond ((not (null raw)) (if f32? (ffi-write-i32 p 0 raw) (progn (ffi-write-i32 p 0 (mod raw 4294967296)) (ffi-write-i32 p 4 (/ raw 4294967296)))) t)
+               (f32? (let ((bits (f32-bits-of tok)))
+                       (cond ((not (null bits)) (ffi-write-i32 p 0 bits) t)
+                             ((not (null sp)) (ffi-write-f32 p 0 sp) t)
+                             (t nil))))
+               (t (let ((v (if (not (null sp)) sp (finite-f64 tok))))
+                    (if (null v) nil (progn (ffi-write-f64 p 0 v) t)))))))
+      (t (let* ((range (int-range dt)) (v (if (or (fx= dt (rt/DT-U32)) (fx= dt (rt/DT-U64))) (u64-of tok) (i64-of tok))))
+           (if (or (null v) (< v (car range)) (> v (cdr range))) nil
+             (progn (put-int! p (rt/dtype-size dt) (if (and (fx= dt (rt/DT-BOOL)) (not (= v 0))) 1 v)) t))))))
+
+  ;; Repeats the first done bytes at p until total bytes are written.
+  (def- repeat! ((p int) (done i64) (total i64)) -> nil !ffi
+    (if (fx>= done total) nil
+      (let ((n (if (fx< done (fx- total done)) done (fx- total done))))
+        (rt/rt-memcpy (ffi-ptr-add p done) p n)
+        (repeat! p (fx+ done n) total))))
+
+  ;; True for the two 16-bit float dtypes, which FILL, ARANGE and the arithmetic ops don't cover.
+  (def- half? ((dt i64)) -> bool (or (fx= dt (rt/DT-F16)) (fx= dt (rt/DT-BF16))))
+
+  (def- no-kernel ((what str) (dt i64)) -> Reply
+    (rt/err-val "ERR_UNSUPPORTED" (cat what " over " (rt/dtype-to-str dt) " has no kernel in the Pure-Alien batch runner")))
+
+  ;; Runs FILL dtype numel value. The value is checked before the count.
+  (def- op-fill! ((a AdminSession) (toks Toks)) -> Reply !ffi
+    (let* ((dt (if (fx= (len toks) 4) (dtype-of (nth 1 toks)) -1))
+           (numel (if (fx>= dt 0) (i64-of (nth 2 toks)) nil)))
+      (cond
+        ((null numel) (parse-err "bad FILL args"))
+        ((half? dt) (no-kernel "FILL" dt))
+        (t (let* ((word (ffi-alloc-buf 8)) (ok (put-scalar! word dt (nth 3 toks)))
+                  (made (cond ((not ok) (parse-err "bad FILL args"))
+                              ((< numel 0) (rt/err-val "BAD_ARG" "invalid fill args"))
+                              (t (new-tensor! a dt numel "ALLOC_FAIL")))))
+             (if (and (ok? made) (> numel 0))
+               (let ((p (rt/tensorslot-host-ptr (cdr made))) (n (rt/dtype-size dt)))
+                 (rt/rt-memcpy p word n)
+                 (repeat! p n (rt/tensorslot-nbytes (cdr made))))
+               nil)
+             (ffi-free-buf word 8)
+             (handle-of made))))))
+
+  ;; Writes i, i + 1, ... n - 1 at p.
+  (def- count-up! ((p int) (dt i64) (i i64) (n i64)) -> nil !ffi
+    (if (fx>= i n) nil
+      (progn
+        (cond ((fx= dt (rt/DT-F32)) (ffi-write-f32 p (fx* i 4) (f64 i)))
+              ((fx= dt (rt/DT-F64)) (ffi-write-f64 p (fx* i 8) (f64 i)))
+              ((fx= (rt/dtype-size dt) 4) (ffi-write-i32 p (fx* i 4) (fxand i 4294967295)))
+              ((fx= (rt/dtype-size dt) 8) (ffi-write-i64 p (fx* i 8) i))
+              (t (ffi-write-u8 p i (if (fx= dt (rt/DT-BOOL)) (if (fx= i 0) 0 1) (fxand i 255)))))
+        (count-up! p dt (fx+ i 1) n))))
+
+  ;; Runs ARANGE dtype numel.
+  (def- op-arange! ((a AdminSession) (toks Toks)) -> Reply !ffi
+    (let* ((dt (if (fx= (len toks) 3) (dtype-of (nth 1 toks)) -1))
+           (numel (if (fx>= dt 0) (i64-of (nth 2 toks)) nil)))
+      (cond
+        ((null numel) (parse-err "bad ARANGE args"))
+        ((< numel 0) (rt/err-val "BAD_ARG" "invalid arange args"))
+        ((half? dt) (no-kernel "ARANGE" dt))
+        (t (let ((made (new-tensor! a dt numel "ALLOC_FAIL")))
+             (if (ok? made)
+               (count-up! (rt/tensorslot-host-ptr (cdr made)) dt 0 (rt/tensorslot-numel (cdr made))) nil)
+             (handle-of made))))))
+
+  ;; ---- Elementwise ops ----
+
+  ;; Reads and writes element i of f32 or f64 data. The f32 ops round once: f64 is wide enough for each of them.
+  (def- get-f ((p int) (wide bool) (i i64)) -> f64 !ffi
+    (if wide (ffi-read-f64 p (fx* i 8)) (ffi-read-f32 p (fx* i 4))))
+  (def- put-f! ((p int) (wide bool) (i i64) (v f64)) -> nil !ffi
+    (if wide (ffi-write-f64 p (fx* i 8) v) (ffi-write-f32 p (fx* i 4) v)) nil)
+
+  ;; Clears or flips the sign bit in the top byte of each element from offset i, which keeps zeros and NaNs exact.
+  (def- sign-loop! ((p int) (step i64) (i i64) (end i64) (flip bool)) -> nil !ffi
+    (if (fx>= i end) nil
+      (let ((b (ffi-read-u8 p i)))
+        (ffi-write-u8 p i (if flip (fxxor b 128) (fxand b 127)))
+        (sign-loop! p step (fx+ i step) end flip))))
+
+  ;; Replaces each element by its square root, or by 0 where relu drops it. NaN stays as it is.
+  (def- root-or-relu! ((p int) (wide bool) (root bool) (i i64) (n i64)) -> nil !ffi
+    (if (fx>= i n) nil
+      (let ((x (get-f p wide i)))
+        (cond (root (put-f! p wide i (c-sqrt x)))
+              ((and (f64= x x) (not (f64> x 0.0))) (put-f! p wide i 0.0))
+              (t nil))
+        (root-or-relu! p wide root (fx+ i 1) n))))
+
+  ;; The unary ops of the C daemon.
+  (def- UNARY () -> (list str)
+    '("neg" "abs" "exp" "log" "sqrt" "rsqrt" "tanh" "sigmoid" "relu" "silu" "gelu" "sin" "cos"))
+
+  ;; Applies a unary op to a copy of x.
+  (def- op-unary! ((a AdminSession) (op str) (x rt/TensorSlot)) -> Reply !ffi
+    (let* ((dt (rt/tensorslot-dtype x)) (sz (rt/dtype-size dt)) (n (rt/tensorslot-numel x))
+           (wide (fx= dt (rt/DT-F64))) (real (or wide (fx= dt (rt/DT-F32))))
+           (sign (or (equal op "neg") (equal op "abs"))))
+      (cond
+        ((null (member op (UNARY))) (rt/err-val "BAD_OP" "unknown unary op"))
+        ((not (if sign (or real (half? dt)) (and real (or (equal op "sqrt") (equal op "relu")))))
+         (no-kernel (cat "EW_UNARY " op) dt))
+        (t (let ((made (new-tensor! a dt n "ALLOC_FAIL")))
+             (if (ok? made)
+               (let ((p (rt/tensorslot-host-ptr (cdr made))) (nb (rt/tensorslot-nbytes x)))
+                 (rt/rt-memcpy p (rt/tensorslot-host-ptr x) nb)
+                 (if sign (sign-loop! p sz (fx- sz 1) nb (equal op "neg"))
+                   (root-or-relu! p wide (equal op "sqrt") 0 n)))
+               nil)
+             (handle-of made))))))
+
+  ;; The binary ops of the C daemon. This module has kernels for the first six.
+  (def- BINARY () -> (list str) '("add" "sub" "mul" "div" "max" "min" "pow" "eq" "ne" "lt" "le" "gt" "ge"))
+
+  ;; Index of x in xs, or -1.
+  (def- index-of ((x str) (xs (list str)) (i i64)) -> i64
+    (cond ((null xs) -1) ((equal x (car xs)) i) (t (index-of x (cdr xs) (fx+ i 1)))))
+
+  ;; One element of binary op k. max and min answer NaN with the canonical one and order -0 below +0.
+  (def- combine ((k i64) (x f64) (y f64)) -> f64
+    (cond
+      ((fx= k 0) (f64+ x y))
+      ((fx= k 1) (f64- x y))
+      ((fx= k 2) (f64* x y))
+      ((fx= k 3) (f64/ x y))
+      ((not (and (f64= x x) (f64= y y))) (bits->f64 9221120237041090560))
+      ((and (f64= x 0.0) (f64= y 0.0))
+       (cond
+         ((fx= k 4) (f64+ x y))
+         ((f64< (f64/ 1.0 x) 0.0) x)
+         (t y)))
+      ((fx= k 4) (if (f64> x y) x y))
+      (t (if (f64< x y) x y))))
+
+  ;; Combines n elements. A step of 0 repeats a single element.
+  (def- binary-loop! ((out int) (x int) (y int) (wide bool) (k i64) (sx i64) (sy i64) (i i64) (n i64)) -> nil !ffi
+    (if (fx>= i n) nil
+      (progn (put-f! out wide i (combine k (get-f x wide (fx* i sx)) (get-f y wide (fx* i sy))))
+             (binary-loop! out x y wide k sx sy (fx+ i 1) n))))
+
+  ;; Applies a binary op to tensors of one dtype with equal counts, or where one of them has a single element.
+  (def- op-binary! ((a AdminSession) (op str) (x rt/TensorSlot) (y rt/TensorSlot)) -> Reply !ffi
+    (let* ((dt (rt/tensorslot-dtype x)) (nx (rt/tensorslot-numel x)) (ny (rt/tensorslot-numel y))
+           (k (index-of op (BINARY) 0)) (wide (fx= dt (rt/DT-F64))))
+      (cond
+        ((not (fx= dt (rt/tensorslot-dtype y))) (rt/err-val "BAD_DTYPE" "binary dtype mismatch"))
+        ((not (or (fx= nx ny) (and (fx= nx 1) (fx> ny 0)) (and (fx= ny 1) (fx> nx 0))))
+         (rt/err-val "SHAPE_MISMATCH" "binary numel mismatch"))
+        ((fx< k 0) (rt/err-val "BAD_OP" "unknown binary op"))
+        ((or (fx> k 5) (not (or wide (fx= dt (rt/DT-F32))))) (no-kernel (cat "EW_BINARY " op) dt))
+        (t (let* ((n (if (fx> nx ny) nx ny)) (made (new-tensor! a dt n "ALLOC_FAIL")))
+             (if (ok? made)
+               (binary-loop! (rt/tensorslot-host-ptr (cdr made)) (rt/tensorslot-host-ptr x) (rt/tensorslot-host-ptr y)
+                             wide k (if (fx= nx 1) 0 1) (if (fx= ny 1) 0 1) 0 n)
+               nil)
+             (handle-of made))))))
+
+  ;; Copies numel elements of x from element off. A negative number stands for one past the fixnum range.
+  (def- op-view! ((a AdminSession) (x (? rt/TensorSlot)) (dt i64) (off i64) (numel i64)) -> Reply !ffi
+    (cond
+      ((null x) (rt/err-val "ERR_STALE_HANDLE" "stale VIEW source"))
+      ((or (fx< off 0) (fx< numel 0) (not (fx= (rt/tensorslot-dtype x) dt)) (fx> off (rt/tensorslot-numel x)) (fx> numel (fx- (rt/tensorslot-numel x) off)))
+       (bad-arg "bad VIEW dtype or bounds"))
+      (t (let ((made (new-view-tensor! a dt numel "ERR_OOM")))
+           (if (ok? made)
+             (rt/rt-memcpy (rt/tensorslot-host-ptr (cdr made))
+                           (ffi-ptr-add (rt/tensorslot-host-ptr x) (fx* off (rt/dtype-size dt)))
+                           (rt/tensorslot-nbytes (cdr made)))
+             nil)
+           (handle-of made)))))
+
+  ;; ---- Files and blobs ----
+
+  ;; Reads n bytes at off into p. False on an error or an early end of file. The offset plus the
+  ;; bytes read must stay below 2^60, or the comparison against the file size can wrap, so a sum
+  ;; past the largest tagged offset also fails.
+  (def- pread-all! ((fd i64) (off i64) (p int) (n i64)) -> bool !ffi
+    (or (fx<= n 0)
+        (let ((got (c-pread fd p (if (fx> n 1073741824) 1073741824 n) off)))
+          (cond ((fx> got 0) (if (fx> off (fx- 1152921504606846975 got)) nil
+                                 (pread-all! fd (fx+ off got) (ffi-ptr-add p got) (fx- n got))))
+                ((and (fx< got 0) (fx= (ffi-read-i32 (c-errno) 0) 4)) (pread-all! fd off p n))
+                (t nil)))))
+
+  ;; Opens a file for FILE_READ below the session directory, /tmp or another root: (ok . fd).
+  (def- open-confined ((a AdminSession) (path str)) -> Reply !ffi
+    (let* ((where (pg/path-confine-at path (adminsession-dir a) (adminsession-roots a) (adminsession-dir-fd a)))
+           (fd (if (ok? where) (pg/path-open-regular (cdr where)) where)))
+      (if (ok? where) (pg/path-close! (cdr where)) nil)
+      (cond
+        ((ok? fd) fd)
+        ((equal (rt/rterr-code (cdr fd)) "ERR_IO")
+         (rt/err-val "IO_ERROR" "path is not reachable under its root (missing, inaccessible, or crosses a symlink)"))
+        (t (rt/err-val "BAD_ARGS" (cat "path must be relative to the session dir or under an allowed root "
+                                       "(session dir, /tmp, $TMPDIR, $ALIEN_ML_PATH_ROOTS), without '..'"))))))
+
+  ;; Runs FILE_READ path offset dtype numel.
+  (def- op-file-read! ((a AdminSession) (toks Toks)) -> Reply !ffi
+    (let* ((shape (fx= (len toks) 5)) (off (if shape (i64-of (nth 2 toks)) nil)) (numel (if shape (i64-of (nth 4 toks)) nil))
+           (dt (if shape (dtype-of (nth 3 toks)) -1)))
+      (cond
+        ((or (null off) (null numel)) (rt/err-val "BAD_ARGS" "bad FILE_READ args"))
+        ((or (fx< dt 0) (< off 0) (< numel 1))
+         (rt/err-val "BAD_ARGS" "FILE_READ needs a valid path, offset >= 0, dtype and numel >= 1"))
+        ((not (null (size-error dt numel))) (rt/err-val "OVERFLOW" "FILE_READ size overflow or exceeds the slot limit"))
+        (t (let ((opened (open-confined a (nth 1 toks))))
+             (if (not (ok? opened)) opened
+               (let* ((fd (cdr opened)) (n (* numel (rt/dtype-size dt)))
+                      (made (if (or (> off (pg/path-guard-fd-size fd)) (> n (- (pg/path-guard-fd-size fd) off)))
+                              (rt/err-val "BAD_ARGS" "FILE_READ range/path rejected")
+                              (new-tensor! a dt numel "OOM")))
+                      (full (and (ok? made) (pread-all! fd (fx off) (rt/tensorslot-host-ptr (cdr made)) (fx n)))))
+                 (c-close fd)
+                 (cond ((or full (not (ok? made))) (handle-of made))
+                       (t (drop! a (rt/tensorslot-handle (cdr made)))
+                          (rt/err-val "IO_ERROR" "FILE_READ short read"))))))))))
+
+  ;; Name of a blob's file.
+  (def- blob-name ((id i64)) -> str (cat "b_" (str id) ".bin"))
+
+  ;; BLOB_ALLOC creates an empty file for the client to write. As in the C daemon, nbytes is only a hint.
+  (def- run-blob-alloc! ((a AdminSession) (args Toks)) -> Reply !ffi
+    (let ((m (admin-of a)))
+      (cond
+        ((or (not (fx= (len args) 1)) (null (u64-of (car args)))) (parse-err "BLOB_ALLOC expects nbytes"))
+        ((fx>= (len (admin-blobs m)) 2048) (rt/err-val "ERR_IO" "blob table full"))
+        (t (let* ((id (fx+ (admin-next-blob m) 1)) (name (blob-name id)) (next (admin-with-next-blob m id))
+                  (fd (c-openat (adminsession-dir-fd a) name (CREATE-FLAGS (adminsession-a64 a)) 384))
+                  (why (if (fx< fd 0) (errno-text) "")))
+             (if (fx< fd 0)
+               (progn (save! a next) (rt/err-val "ERR_IO" (cat "blob create failed: " why)))
+               (progn (c-close fd)
+                      (save! a (admin-with-blobs next (map-put (admin-blobs m) id t)))
+                      (rt/ok-val (cat (str id) " " (adminsession-dir a) "/" name)))))))))
+
+  ;; Id of a blob the client may use, 0 if there is none, or -1 if the arguments aren't one number.
+  (def- blob-arg ((a AdminSession) (args Toks)) -> i64 !ffi
+    (let ((id (if (fx= (len args) 1) (u64-of (car args)) nil)))
+      (cond ((null id) -1) ((map-has (admin-blobs (admin-of a)) (fx id)) (fx id)) (t 0))))
+
+  ;; Forgets a blob and removes its file.
+  (def- drop-blob! ((a AdminSession) (id i64)) -> nil !ffi
+    (let ((m (admin-of a)))
+      (c-unlinkat (adminsession-dir-fd a) (blob-name id) 0)
+      (save! a (admin-with-blobs m (map-del (admin-blobs m) id)))))
+
+  ;; BLOB_ACK drops a blob.
+  (def- run-blob-ack! ((a AdminSession) (args Toks)) -> Reply !ffi
+    (let ((id (blob-arg a args)))
+      (cond ((fx< id 0) (parse-err "BLOB_ACK expects blob_id"))
+            ((fx= id 0) (bad-arg "unknown blob_id"))
+            (t (drop-blob! a id) (rt/ok-val "")))))
+
+  ;; Text of an open regular file of at most 256 MiB, or nil.
+  (def- fd-text ((a AdminSession) (fd i64)) -> (? str) !ffi
+    (let* ((n (pg/path-guard-fd-size fd))
+           (buf (if (or (fx< n 0) (fx> n 268435456)) (parse-err "") (rt/rt-host-alloc! (adminsession-st a) n))))
+      (if (not (ok? buf)) nil
+        (let ((text (if (pread-all! fd 0 (cdr buf) n) (ffi-read-str (cdr buf) n) nil)))
+          (rt/rt-host-free! (adminsession-st a) (cdr buf))
+          text))))
+
+  ;; Reads the batch or plan in a blob and consumes the blob, even when that fails.
+  (def- take-blob! ((a AdminSession) (verb str) (kind str) (args Toks)) -> Reply !ffi
+    (let ((id (blob-arg a args)))
+      (cond
+        ((fx< id 0) (parse-err (cat verb " expects blob_id")))
+        ((fx= id 0) (bad-arg (cat "unknown " kind " blob_id")))
+        (t (let* ((fd (c-openat (adminsession-dir-fd a) (blob-name id) (READ-FLAGS (adminsession-a64 a)) 0))
+                  (text (if (fx< fd 0) nil (fd-text a fd))))
+             (if (fx< fd 0) nil (c-close fd))
+             (drop-blob! a id)
+             (if (null text) (rt/err-val "ERR_IO" (cat "failed to read " kind " blob")) (rt/ok-val text)))))))
+
+  ;; ---- Epochs ----
+
+  ;; Drop handles that are no longer live from a keep map, keeping the map bounded.
+  (def- prune-dead ((a AdminSession) (keep (map i64 bool))) -> (map i64 bool) !ffi
+    (kept-of keep (live-handles a 0) (map)))
+
+  ;; The live handles that are in keep.
+  (def- kept-of ((keep (map i64 bool)) (live (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null live) acc
+      (kept-of keep (cdr live) (if (map-has keep (car live)) (map-put acc (car live) t) acc))))
+
+  ;; Stores the keep map without the entries of freed tensors. The next walk comes when it has doubled, and not
+  ;; before 1024 entries, so a keep stays cheap and the map bounded.
+  (def- save-pruned! ((a AdminSession) (m Admin) (kept (map i64 bool))) -> nil !ffi
+    (let* ((live (prune-dead a kept)) (n (fx* 2 (len live))))
+      (save! a (admin-with-kept-cap (admin-with-kept m live) (if (fx< n 1024) 1024 n)))))
+
+  ;; EPOCH_KEEP takes a tensor out of every epoch, also the outer ones.
+  (def- run-epoch-keep! ((a AdminSession) (args Toks)) -> Reply !ffi
+    (if (or (not (fx= (len args) 1)) (null (u64-of (car args)))) (rt/err-val "BAD_ARGS" "EPOCH_KEEP expects 1 handle")
+      (let ((x (live-tok a (car args))) (m (admin-of a)))
+        (cond
+          ((null x) (rt/err-val "BAD_HANDLE" "invalid or stale handle"))
+          ((map-has (admin-kept m) (rt/tensorslot-handle x)) (rt/ok-val ""))
+          (t (let ((kept (map-put (admin-kept m) (rt/tensorslot-handle x) t)))
+               (if (fx>= (len kept) (admin-kept-cap m)) (save-pruned! a m kept) (save! a (admin-with-kept m kept)))
+               (rt/ok-val "")))))))
+
+  ;; Adds the first n tokens to keep, or fails at the first one that isn't a live handle.
+  (def- keep-list ((a AdminSession) (toks Toks) (n i64) (keep (map i64 bool))) -> Reply !ffi
+    (if (or (fx= n 0) (null toks)) (rt/ok-val keep)
+      (let ((x (live-tok a (car toks))))
+        (if (null x) (rt/err-val "ERR_STALE_HANDLE" "invalid keep handle")
+          (keep-list a (cdr toks) (fx- n 1) (map-put keep (rt/tensorslot-handle x) t))))))
+
+  ;; Handles that aren't in keep.
+  (def- without ((hs (list i64)) (keep (map i64 bool)) (acc (list i64))) -> (list i64)
+    (if (null hs) acc (without (cdr hs) keep (if (map-has keep (car hs)) acc (cons (car hs) acc)))))
+
+  ;; EPOCH_POP frees the tensors of the current epoch, except the listed ones, which join the one before. A dead
+  ;; handle outranks a wrong count, and nothing changes on an error.
+  (def- run-epoch-pop! ((a AdminSession) (args Toks)) -> Reply !ffi
+    (let* ((m (admin-of a)) (n (if (null args) -1 (count-of (car args) 32768)))
+           (keep (if (or (null (admin-marks m)) (fx< n 0)) (parse-err "bad EPOCH_POP args")
+                   (keep-list a (cdr args) n (admin-kept m)))))
+      (cond
+        ((null (admin-marks m)) (bad-arg "epoch_depth already 0"))
+        ((not (ok? keep)) keep)
+        ((not (fx= (len args) (fx+ n 1))) (parse-err "bad EPOCH_POP args"))
+        (t (save! a (admin-with-depth (admin-with-marks m (cdr (admin-marks m))) (fx- (admin-depth m) 1)))
+           ;; Only EPOCH_KEEP entries stay in the map: a handle listed here still belongs to the epoch before.
+           (save-pruned! a (admin-of a) (admin-kept m))
+           (rt/ok-val (str (drop-all! a (without (live-handles a (car (admin-marks m))) (cdr keep) nil) 0)))))))
+
+  ;; ---- Programs ----
+
+  ;; Lines of a blob without the empty ones, or nil if it has a NUL or CR.
+  (def- lines-of ((text str)) -> Reply
+    (if (or (fx>= (bytes-find-byte text 0 0) 0) (fx>= (bytes-find-byte text 0 13) 0)) (parse-err "")
+      (rt/ok-val (nonempty (s/split-char text 10) nil))))
+
+  ;; Count on a line "NAME count", or -1.
+  (def- count-line ((line str) (name str) (max i64)) -> i64
+    (let ((toks (s/split-ws line)))
+      (if (and (fx= (len toks) 2) (equal (car toks) name)) (count-of (cadr toks) max) -1)))
+
+  ;; Items on a line "NAME count item ...", or nil if the count is wrong.
+  (def- items-line ((line str) (name str)) -> Reply
+    (let* ((toks (s/split-ws line))
+           (n (if (and (fx>= (len toks) 2) (equal (car toks) name)) (count-of (cadr toks) 4096) -1)))
+      (if (and (fx>= (len toks) 2) (fx= n (fx- (len toks) 2))) (rt/ok-val (cddr toks)) (parse-err (cat "malformed " name " line")))))
+
+  ;; Output registers in order, with -1 for one past the fixnum range. The first bad or repeated one decides the error.
+  (def- out-regs ((toks Toks) (max int) (seen (map int bool)) (acc (list i64)) (bad str) (dup str)) -> Reply
+    (if (null toks) (rt/ok-val (reverse acc))
+      (let ((v (u64-of (car toks))))
+        (cond ((or (null v) (> v max)) (parse-err bad))
+              ((map-has seen v) (bad-arg dup))
+              (t (out-regs (cdr toks) max (map-put seen v t) (cons (fx v) acc) bad dup))))))
+
+  ;; Handles to donate, in order. The first dead or repeated one decides the error.
+  (def- donate-handles ((a AdminSession) (toks Toks) (seen (map i64 bool)) (acc (list i64)) (stale str)) -> Reply !ffi
+    (if (null toks) (rt/ok-val (reverse acc))
+      (let* ((x (live-tok a (car toks))) (h (if (null x) 0 (rt/tensorslot-handle x))))
+        (cond ((null x) (rt/err-val "ERR_STALE_HANDLE" stale))
+              ((map-has seen h) (bad-arg "duplicate donate handle"))
+              (t (donate-handles a (cdr toks) (map-put seen h t) (cons h acc) stale))))))
+
+  ;; True when every register is in [0, n).
+  (def- all-below? ((xs (list i64)) (n i64)) -> bool
+    (or (null xs) (and (fx>= (car xs) 0) (fx< (car xs) n) (all-below? (cdr xs) n))))
+
+  ;; Register number of a token r:N, or -1.
+  (def- reg-of ((tok str)) -> i64 (if (s/starts-with tok "r:") (count-of (sub tok 2 (len tok)) 65536) -1))
+
+  ;; Records op i as the last reader of the registers in its tokens.
+  (def- note-reads ((toks Toks) (i i64) (last (map i64 i64))) -> (map i64 i64)
+    (if (null toks) last
+      (let ((k (reg-of (car toks)))) (note-reads (cdr toks) i (if (fx< k 0) last (map-put last k i))))))
+
+  ;; Last reader of each register. One that nothing reads ends with its own op.
+  (def- last-reads ((ops (list Toks)) (i i64) (last (map i64 i64))) -> (map i64 i64)
+    (if (null ops) last (last-reads (cdr ops) (fx+ i 1) (note-reads (cdr (car ops)) i (map-put last i i)))))
+
+  ;; A VIEW holds the register that its bytes come from as long as itself, and up to the end of the run, op n, if
+  ;; it is an output. So that register still counts when the copy starts to, as in the C daemon. VIEWs in between
+  ;; are copies here and go after their own last read. root gives the register behind each VIEW, -1 for an input.
+  (def- view-holds ((ops (list Toks)) (i i64) (n i64) (outs (map i64 bool)) (root (map i64 i64)) (last (map i64 i64)))
+      -> (map i64 i64)
+    (cond
+      ((null ops) last)
+      ((not (equal (car (car ops)) "VIEW")) (view-holds (cdr ops) (fx+ i 1) n outs root last))
+      (t (let* ((k (reg-of (nth 1 (car ops)))) (r (if (fx< k 0) -1 (map-get-or root k k)))
+                (end (if (map-has outs i) n (map-get-or last i i))))
+           (view-holds (cdr ops) (fx+ i 1) n outs (map-put root i r)
+                       (if (or (fx< r 0) (fx>= (map-get-or last r r) end)) last (map-put last r end)))))))
+
+  ;; Groups the registers that aren't outputs by their last reader.
+  (def- group-frees ((k i64) (n i64) (last (map i64 i64)) (outs (map i64 bool)) (acc (map i64 (list i64))))
+      -> (map i64 (list i64))
+    (if (fx>= k n) acc
+      (let ((i (map-get-or last k k)))
+        (group-frees (fx+ k 1) n last outs (if (map-has outs k) acc (map-put acc i (cons k (map-get-or acc i nil))))))))
+
+  ;; A set of registers.
+  (def- reg-set ((xs (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null xs) acc (reg-set (cdr xs) (map-put acc (car xs) t))))
+
+  ;; Prepares ops to run.
+  (def- make-program ((ops (list Toks)) (outs (list i64))) -> Prog
+    (let* ((n (len ops)) (set (reg-set outs (map))))
+      (make-prog ops n outs (group-frees 0 n (view-holds ops 0 n set (map) (last-reads ops 0 (map))) set (map)))))
+
+  ;; Result of a run: live registers, nanoseconds per op, and the error with its op, or nil.
+  (struct Run (regs (map i64 i64)) (times (list i64)) (fail (? Reply)) (at i64) (mutated bool))
+
+  ;; Handle of a reference, or nil if it isn't one. A dead handle is still a handle.
+  (def- ref-of ((tok str) (ins (map i64 i64)) (regs (map i64 i64))) -> (? i64)
+    (let* ((kind (if (and (fx> (len tok) 2) (fx= (byte tok 1) 58)) (byte tok 0) 0))
+           (v (if (fx= kind 0) nil (u64-of (sub tok 2 (len tok))))))
+      (cond ((null v) nil)
+            ((fx= kind 104) (if (fixnump v) (fx v) 0))
+            ((fx= kind 114) (map-get-or regs (fx v) nil))
+            ((fx= kind 112) (map-get-or ins (fx v) nil))
+            (t nil))))
+
+  ;; Runs an elementwise op.
+  (def- op-ew! ((a AdminSession) (toks Toks) (ins (map i64 i64)) (regs (map i64 i64))) -> Reply !ffi
+    (let* ((two (equal (car toks) "EW_BINARY")) (shape (fx= (len toks) (if two 4 3)))
+           (hx (if shape (ref-of (nth 2 toks) ins regs) nil)) (hy (if (and shape two) (ref-of (nth 3 toks) ins regs) hx)))
+      (if (or (null hx) (null hy))
+        (if (and shape (s/starts-with (nth (if (null hx) 2 3) toks) "r:")) (bad-arg (cat "invalid " (car toks) " arg"))
+          (parse-err (cat "bad " (car toks) " args")))
+        (let ((x (live-slot a hx)) (y (live-slot a hy)))
+          (cond ((or (null x) (null y)) (rt/err-val "ERR_STALE_HANDLE" "stale handle"))
+                (two (op-binary! a (nth 1 toks) x y))
+                (t (op-unary! a (nth 1 toks) x)))))))
+
+  ;; Runs one op: (ok . handle), or an error.
+  (def- run-op! ((a AdminSession) (toks Toks) (ins (map i64 i64)) (regs (map i64 i64))) -> Reply !ffi
+    (let ((verb (car toks)))
+      (cond
+        ((equal verb "ALLOC") (op-alloc! a toks))
+        ((equal verb "FILL") (op-fill! a toks))
+        ((equal verb "ARANGE") (op-arange! a toks))
+        ((equal verb "FILE_READ") (op-file-read! a toks))
+        ((equal verb "VIEW")
+         (let ((h (ref-of (nth 1 toks) ins regs)))
+           (op-view! a (if (null h) nil (live-slot a h)) (dtype-of (nth 2 toks)) (fx (i64-of (nth 3 toks)))
+                     (fx (i64-of (nth 4 toks))))))
+        ((equal verb "FAIL_TEST")
+         (let ((v (if (fx= (len toks) 2) (i64-of (nth 1 toks)) nil)))
+           (cond ((null v) (parse-err "bad FAIL_TEST args"))
+                 ((= v 0) (rt/err-val "ERR_INTERNAL" "pre-overwrite fail_test"))
+                 (t (rt/err-val "ERR_SESSION_POISONED" "post-overwrite batch failure")))))
+        (t (op-ew! a toks ins regs)))))
+
+  ;; Monotonic time in nanoseconds.
+  (def- now-ns () -> i64 !ffi
+    (let* ((ts (ffi-alloc-buf 16)) (rc (c-clock 1 ts))
+           (ns (if (fx= rc 0) (fx+ (fx* (ffi-read-i64-fx ts 0) 1000000000) (ffi-read-i64-fx ts 8)) 0)))
+      (ffi-free-buf ts 16)
+      ns))
+
+  ;; Frees registers and removes them from regs.
+  (def- free-regs! ((a AdminSession) (ks (list i64)) (regs (map i64 i64))) -> (map i64 i64) !ffi
+    (if (null ks) regs
+      (progn (drop! a (map-get-or regs (car ks) 0)) (free-regs! a (cdr ks) (map-del regs (car ks))))))
+
+  ;; Counts the VIEW copies among the outputs.
+  (def- count-outs! ((a AdminSession) (outs (list i64)) (regs (map i64 i64))) -> nil !ffi
+    (if (null outs) nil
+      (progn (rt/rt-tensor-count-view! (adminsession-st a) (map-get-or regs (car outs) 0)) (count-outs! a (cdr outs) regs))))
+
+  ;; Runs ops from op i on, freeing each register after its last read. On an error it frees all of them. The output
+  ;; VIEWs count at the end if count? is true; a profile frees them, and C makes no copy there.
+  (def- run-ops! ((a AdminSession) (g Prog) (ops (list Toks)) (i i64) (ins (map i64 i64)) (regs (map i64 i64))
+                  (times (list i64)) (count? bool)) -> Run !ffi
+    (if (null ops)
+      (progn (if count? (count-outs! a (prog-outs g) regs) nil)
+             (make-run (free-regs! a (map-get-or (prog-free-after g) i nil) regs) (reverse times) nil 0 nil))
+      (let* ((t0 (now-ns)) (out (run-op! a (car ops) ins regs)) (dt (fx- (now-ns) t0)))
+        (if (ok? out)
+          (run-ops! a g (cdr ops) (fx+ i 1) ins
+                    (free-regs! a (map-get-or (prog-free-after g) i nil) (map-put regs i (cdr out))) (cons dt times) count?)
+          (progn (free-regs! a (map-keys regs) regs)
+                 (make-run (map) nil out i (equal (rt/rterr-code (cdr out)) "ERR_SESSION_POISONED")))))))
+
+  (def- run-prog! ((a AdminSession) (g Prog) (ins (map i64 i64)) (count? bool)) -> Run !ffi
+    (run-ops! a g (prog-ops g) 0 ins (map) nil count?))
+
+  ;; Output handles as text.
+  (def- outs-text ((outs (list i64)) (regs (map i64 i64)) (acc Toks)) -> str
+    (if (null outs) (string-join (reverse acc) " ")
+      (outs-text (cdr outs) regs (cons (str (map-get-or regs (car outs) 0)) acc))))
+
+  ;; Records the op an error belongs to. There is always one; nil would be a bug here.
+  (def- fail-at! ((a AdminSession) (i i64) (e (? Reply))) -> Reply !ffi
+    (save! a (admin-with-failed-op (admin-of a) i))
+    (if (null e) (rt/err-val "ERR_INTERNAL" "missing error") e))
+
+  ;; Turns a run into its reply. Only success frees the donated tensors. A failure after a write that a rollback can't
+  ;; undo poisons the session.
+  (def- finish! ((a AdminSession) (g Prog) (run Run) (donates (list i64))) -> Reply !ffi
+    (cond
+      ((null (run-fail run)) (drop-all! a donates 0) (rt/ok-val (outs-text (prog-outs g) (run-regs run) nil)))
+      (t (if (run-mutated run) (rt/rt-set-poisoned! (adminsession-st a)) nil)
+         (fail-at! a (run-at run) (run-fail run)))))
+
+  ;; ---- BATCH_RUN ----
+
+  ;; The reference in a token: itself, or the h: or r: part of a kernel argument such as w:f32:h:5.
+  (def- inner-ref ((tok str)) -> str
+    (let ((parts (if (or (s/starts-with tok "r:") (s/starts-with tok "w:")) (s/split-char tok 58) nil)))
+      (cond ((and (fx>= (len parts) 4) (or (equal (nth 2 parts) "h") (equal (nth 2 parts) "r")))
+             (string-join (cddr parts) ":"))
+            ((fx> (len parts) 2) "")
+            (t tok))))
+
+  ;; Error of the first bad reference of a batch op, or nil.
+  (def- batch-refs ((a AdminSession) (toks Toks) (cur i64)) -> (? Reply) !ffi
+    (if (null toks) nil
+      (let ((tok (inner-ref (car toks))))
+        (cond
+          ((and (s/starts-with tok "h:") (null (live-tok a (sub tok 2 (len tok)))))
+           (rt/err-val "ERR_STALE_HANDLE" "invalid handle in batch op"))
+          ((and (s/starts-with tok "r:") (or (fx< (reg-of tok) 0) (fx>= (reg-of tok) cur)))
+           (bad-arg "invalid reg ref in batch op"))
+          (t (batch-refs a (cdr toks) cur))))))
+
+  ;; Error of the first op that can't run, after recording its index, or nil.
+  (def- check-batch! ((a AdminSession) (ops (list Toks)) (i i64)) -> (? Reply) !ffi
+    (if (null ops) nil
+      (let* ((toks (car ops)) (verb (if (null toks) "" (car toks)))
+             (e (cond
+                  ((null toks) (parse-err "empty op line"))
+                  ((member verb '("EPOCH_KEEP" "KV_POOL_ALLOC" "KV_POOL_APPLY"))
+                   (rt/err-val "BATCH_FORBIDDEN" "top-level verb forbidden inside BATCH_RUN"))
+                  ((null (member verb '("ALLOC" "FILL" "ARANGE" "EW_UNARY" "EW_BINARY" "FILE_READ" "FAIL_TEST")))
+                   (parse-err "unknown batch op verb"))
+                  (t (batch-refs a (cdr toks) i)))))
+        (if (null e) (check-batch! a (cdr ops) (fx+ i 1)) (fail-at! a i e)))))
+
+  ;; Checks a whole batch, then runs it.
+  (def- run-batch-text! ((a AdminSession) (text str)) -> Reply !ffi
+    (let* ((split (lines-of text)) (lines (if (ok? split) (cdr split) nil)))
+      (cond
+        ((not (ok? split)) (parse-err "NUL and CR are not allowed in batch blobs"))
+        ((fx< (len lines) 3) (parse-err "batch blob too short"))
+        (t (let* ((dl (items-line (car lines) "DONATE"))
+                  (donates (if (ok? dl) (donate-handles a (cdr dl) (map) nil "invalid donate handle") dl))
+                  (ol (if (ok? donates) (items-line (cadr lines) "OUTPUTS") donates))
+                  (outs (if (ok? ol) (out-regs (cdr ol) 18446744073709551615 (map) nil "bad output reg index" "duplicate output reg index") ol))
+                  (n (count-line (nth 2 lines) "NOPS" 65536)) (ops (split-lines (cdr (cddr lines)) nil)))
+             (cond
+               ((not (ok? outs)) outs)
+               ((not (fx= n (len ops))) (parse-err "malformed NOPS line or op count mismatch"))
+               ((not (all-below? (cdr outs) n)) (bad-arg "output reg out of range"))
+               (t (let ((e (check-batch! a ops 0)))
+                    (if (null e)
+                      (let ((g (make-program ops (cdr outs)))) (finish! a g (run-prog! a g (map) t) (cdr donates)))
+                      e)))))))))
+
+  ;; BATCH_RUN blob.
+  (def- run-batch! ((a AdminSession) (args Toks)) -> Reply !ffi
+    (let ((text (take-blob! a "BATCH_RUN" "batch" args))) (if (ok? text) (run-batch-text! a (cdr text)) text)))
+
+  ;; ---- Plans ----
+
+  ;; Checks references h:handle:dtype:numel against the live tensors and drops the annotation: (ok . tokens).
+  (def- resident-refs ((a AdminSession) (toks Toks) (acc Toks)) -> Reply !ffi
+    (if (null toks) (rt/ok-val (reverse acc))
+      (let* ((tok (car toks)) (parts (if (s/starts-with tok "h:") (s/split-char tok 58) nil)))
+        (if (fx< (len parts) 3) (resident-refs a (cdr toks) (cons tok acc))
+          (let* ((shape (fx= (len parts) 4)) (h (u64-of (nth 1 parts))) (dt (dtype-of (nth 2 parts)))
+                 (n (if shape (i64-of (nth 3 parts)) nil)) (x (live-tok a (nth 1 parts))))
+            (cond
+              ((or (null h) (fx< dt 0) (null n)) (parse-err "bad typed resident reference"))
+              ((null x) (rt/err-val "ERR_STALE_HANDLE" "invalid typed resident handle"))
+              ((or (not (fx= (rt/tensorslot-dtype x) dt)) (not (= (rt/tensorslot-numel x) n)))
+               (rt/err-val "BAD_SHAPE" "typed resident dtype/numel mismatch"))
+              (t (resident-refs a (cdr toks) (cons (cat "h:" (nth 1 parts)) acc)))))))))
+
+  ;; True for a reference that op cur of a plan with ni inputs may use.
+  (def- plan-ref? ((tok str) (ni i64) (cur i64)) -> bool
+    (let ((v (if (fx> (len tok) 2) (u64-of (sub tok 2 (len tok))) nil)))
+      (and (not (null v))
+           (or (s/starts-with tok "h:") (and (s/starts-with tok "p:") (< v ni)) (and (s/starts-with tok "r:") (< v cur))))))
+
+  ;; True for a count of at least 0.
+  (def- size? ((tok str)) -> bool (let ((v (i64-of tok))) (and (not (null v)) (>= v 0))))
+
+  ;; True when tok is a value FILL can store in dt.
+  (def- scalar? ((dt i64) (tok str)) -> bool !ffi
+    (let* ((word (ffi-alloc-buf 8)) (ok (put-scalar! word dt tok))) (ffi-free-buf word 8) ok))
+
+  ;; Error of a plan op, or nil. VIEW and ALLOC sizes that only a run can judge pass here, as in the C daemon.
+  (def- plan-op-error ((toks Toks) (ni i64) (cur i64)) -> (? Reply) !ffi
+    (let* ((verb (car toks)) (n (len toks)) (dt (if (fx> n 1) (dtype-of (nth 1 toks)) -1))
+           (bad (parse-err (cat "bad plan " verb " (code 0)"))))
+      (cond
+        ((equal verb "ALLOC")
+         (let ((args (if (fx= n 4) (alloc-args (list verb (nth 1 toks) (nth 2 toks))) (alloc-args toks))))
+           (cond ((or (null args) (not (null (size-error (car args) (cdr args))))) bad)
+                 ((null (alloc-args toks)) (parse-err "bad plan ALLOC (code 1)"))
+                 (t nil))))
+        ((equal verb "FILL")
+         (cond ((or (not (fx= n 4)) (fx< dt 0) (null (i64-of (nth 2 toks)))) bad)
+               ((or (half? dt) (scalar? dt (nth 3 toks))) nil)
+               (t (parse-err "bad plan FILL"))))
+        ((equal verb "ARANGE") (if (and (fx= n 3) (fx>= dt 0) (not (null (i64-of (nth 2 toks))))) nil bad))
+        ((equal verb "EW_UNARY") (if (and (fx= n 3) (plan-ref? (nth 2 toks) ni cur)) nil bad))
+        ((equal verb "EW_BINARY")
+         (if (and (fx= n 4) (plan-ref? (nth 2 toks) ni cur) (plan-ref? (nth 3 toks) ni cur)) nil bad))
+        ((equal verb "VIEW")
+         (if (and (fx= n 5) (plan-ref? (nth 1 toks) ni cur) (fx>= (dtype-of (nth 2 toks)) 0) (size? (nth 3 toks))
+                  (size? (nth 4 toks))) nil bad))
+        (t (parse-err (cat "unsupported plan op: " verb))))))
+
+  ;; Checks the ops of a plan: (ok . ops) without annotations, or the first error after recording its index.
+  (def- check-plan! ((a AdminSession) (ops (list Toks)) (i i64) (ni i64) (acc (list Toks))) -> Reply !ffi
+    (cond
+      ((null ops) (rt/ok-val (reverse acc)))
+      ((null (car ops)) (parse-err (cat "empty plan op at " (str i))))
+      (t (let* ((refs (resident-refs a (car ops) nil)) (e (if (ok? refs) (plan-op-error (cdr refs) ni i) refs)))
+           (if (null e) (check-plan! a (cdr ops) (fx+ i 1) ni (cons (cdr refs) acc)) (fail-at! a i e))))))
+
+  ;; First output that is a ZERO_ONCE buffer or a view of one, or -1.
+  (def- kept-output ((ops (list Toks)) (i i64) (kept (map i64 bool)) (outs (map i64 bool))) -> i64
+    (if (null ops) -1
+      (let* ((toks (car ops))
+             (keeps (or (and (equal (car toks) "ALLOC") (fx= (len toks) 4) (equal (nth 3 toks) "ZERO_ONCE"))
+                        (and (equal (car toks) "VIEW") (map-has kept (reg-of (nth 1 toks)))))))
+        (if (and keeps (map-has outs i)) i
+          (kept-output (cdr ops) (fx+ i 1) (if keeps (map-put kept i t) kept) outs)))))
+
+  ;; True when an op views an input.
+  (def- views-input? ((ops (list Toks))) -> bool
+    (and (not (null ops))
+         (or (and (equal (car (car ops)) "VIEW") (s/starts-with (nth 1 (car ops)) "p:")) (views-input? (cdr ops)))))
+
+  ;; Table slots of plan ids.
+  (def- used-slots ((ids (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null ids) acc (used-slots (cdr ids) (map-put acc (fxand (car ids) 255) t))))
+
+  ;; Lowest free slot from k on, or 0 when all 255 are taken.
+  (def- free-slot ((used (map i64 bool)) (k i64)) -> i64
+    (cond ((fx> k 255) 0) ((map-has used k) (free-slot used (fx+ k 1))) (t k)))
+
+  ;; Stores a plan. Its id is a sequence number and the slot, so a reused slot gets a new id.
+  (def- add-plan! ((a AdminSession) (ops (list Toks)) (outs (list i64)) (ni i64) (slot i64)) -> Reply !ffi
+    (let* ((m (admin-of a)) (seq (fx+ (fxmod (admin-plan-seq m) 8388607) 1)) (id (fx+ (fx* seq 256) slot)))
+      (save! a (admin-with-plan-seq
+                 (admin-with-plans m (map-put (admin-plans m) id (make-plan (make-program ops outs) ni (views-input? ops) nil)))
+                 seq))
+      (rt/ok-val (str id))))
+
+  ;; Checks a plan and stores it.
+  (def- create-plan! ((a AdminSession) (text str)) -> Reply !ffi
+    (let* ((slot (free-slot (used-slots (map-keys (admin-plans (admin-of a))) (map)) 1))
+           (split (lines-of text)) (lines (if (ok? split) (cdr split) nil)))
+      (cond
+        ((equal text "") (rt/err-val "ERR_IO" "failed to read plan blob"))
+        ((not (ok? split)) (parse-err "NUL/CR not allowed in plan"))
+        ((fx= slot 0) (rt/err-val "ERR_OOM" "plan table full (max 255)"))
+        ((fx< (len lines) 3) (parse-err "plan too short"))
+        (t (let* ((ni (count-line (car lines) "INPUTS" 4096)) (ol (items-line (cadr lines) "OUTPUTS"))
+                  (outs (if (ok? ol) (out-regs (cdr ol) 16383 (map) nil "bad output reg" "duplicate output reg") ol))
+                  (n (count-line (nth 2 lines) "NOPS" 16384)) (ops (split-lines (cdr (cddr lines)) nil)))
+             (cond
+               ((fx< ni 0) (parse-err "malformed INPUTS line"))
+               ((not (ok? outs)) outs)
+               ((not (fx= n (len ops))) (parse-err "malformed NOPS line"))
+               ((not (all-below? (cdr outs) n)) (bad-arg "output reg out of range"))
+               (t (let* ((checked (check-plan! a ops 0 ni nil))
+                         (kept (if (ok? checked) (kept-output (cdr checked) 0 (map) (reg-set (cdr outs) (map))) -1)))
+                    (cond
+                      ((not (ok? checked)) checked)
+                      ((fx>= kept 0) (fail-at! a kept (bad-arg "plan ALLOC ZERO_ONCE cannot be a plan output")))
+                      (t (add-plan! a (cdr checked) (cdr outs) ni slot)))))))))))
+
+  ;; PLAN_CREATE blob.
+  (def- run-plan-create! ((a AdminSession) (args Toks)) -> Reply !ffi
+    (let ((text (take-blob! a "PLAN_CREATE" "plan" args))) (if (ok? text) (create-plan! a (cdr text)) text)))
+
+  ;; The plan a token names, or nil.
+  (def- plan-of ((a AdminSession) (tok str)) -> (? Plan) !ffi
+    (let ((id (count-of tok 2147483647))) (if (fx< id 0) nil (map-get-or (admin-plans (admin-of a)) id nil))))
+
+  ;; Handles of live input tokens by position, or nil if one is dead.
+  (def- plan-inputs ((a AdminSession) (toks Toks) (n i64) (i i64) (acc (map i64 i64))) -> (? (map i64 i64)) !ffi
+    (if (fx>= i n) acc
+      (let ((x (live-tok a (car toks))))
+        (if (null x) nil (plan-inputs a (cdr toks) n (fx+ i 1) (map-put acc i (rt/tensorslot-handle x)))))))
+
+  ;; PLAN_RUN plan ni [in ...] nd [donate ...] [ASYNC]. A CPU run is done when it replies, with or without ASYNC.
+  (def- run-plan-run! ((a AdminSession) (args Toks)) -> Reply !ffi
+    (if (fx< (len args) 3) (parse-err "PLAN_RUN expects plan_id ni ... nd ...")
+      (let* ((p (plan-of a (car args))) (ni (count-of (cadr args) 4096)))
+        (cond
+          ((null p) (bad-arg "unknown plan_id"))
+          ((or (not (fx= ni (plan-arity p))) (fx< (len args) (fx+ ni 3))) (bad-arg "PLAN_RUN input count mismatch"))
+          (t (let* ((ins (plan-inputs a (cddr args) ni 0 (map))) (rest (drop (fx+ ni 2) args))
+                    (nd (count-of (car rest) 4096)) (dons (cdr rest)) (extra (fx- (len dons) nd)))
+               (cond
+                 ((null ins) (rt/err-val "ERR_STALE_HANDLE" "invalid PLAN_RUN input handle"))
+                 ((or (fx< nd 0) (not (or (fx= extra 0) (and (fx= extra 1) (equal (nth nd dons) "ASYNC")))))
+                  (parse-err "malformed PLAN_RUN donate handles"))
+                 (t (let ((ds (donate-handles a (take nd dons nil) (map) nil "invalid PLAN_RUN donate handle")))
+                      (if (ok? ds) (finish! a (plan-prog p) (run-prog! a (plan-prog p) ins t) (cdr ds)) ds))))))))))
+
+  ;; PLAN_INFO reports the ops and the patching switch. io.wire_reply_v1 adds the other counters as 0.
+  (def- run-plan-info ((a AdminSession) (args Toks)) -> Reply !ffi
+    (let ((p (if (fx= (len args) 1) (plan-of a (car args)) nil)))
+      (if (null p) (bad-arg "unknown plan_id")
+        (rt/ok-val (map "ops" (prog-n (plan-prog p)) "cg_patch" (if (plan-patch p) 1 0))))))
+
+  ;; PLAN_CG_PATCH plan 0|1. The refusal keeps the C daemon's text, which it also uses for a plan that views an input.
+  (def- run-plan-patch! ((a AdminSession) (args Toks)) -> Reply !ffi
+    (let* ((on (if (fx= (len args) 2) (flag-of (cadr args)) -1)) (p (if (fx< on 0) nil (plan-of a (car args)))) (m (admin-of a)))
+      (cond
+        ((fx< on 0) (parse-err "PLAN_CG_PATCH expects plan_id 0|1"))
+        ((null p) (bad-arg "unknown plan_id"))
+        ((and (fx= on 1) (plan-views-input p))
+         (bad-arg "PLAN_CG_PATCH is unsupported on plans with p: ADAMW_MULTI_STEP inputs"))
+        (t (save! a (admin-with-plans m (map-put (admin-plans m) (count-of (car args) 2147483647)
+                                                 (plan-with-patch p (fx= on 1)))))
+           (rt/ok-val "cgraph=0")))))
+
+  ;; PLAN_FREE plan. Frees the plan table slot so a later CREATE reuses it; the C daemon also frees graph storage.
+  (def- run-plan-free! ((a AdminSession) (args Toks)) -> Reply !ffi
+    (if (not (fx= (len args) 1)) (bad-arg "unknown plan_id")
+      (let ((id (count-of (car args) 2147483647)))
+        (cond ((fx< id 0) (bad-arg "unknown plan_id"))
+              ((null (plan-of a (car args))) (bad-arg "unknown plan_id"))
+              (t (let ((m (admin-of a)))
+                   (save! a (admin-with-plans m (map-del (admin-plans m) id)))
+                   (rt/ok-val "")))))))
+
+  ;; ---- PLAN_PROFILE ----
+
+  ;; Milliseconds with three decimals, rounded to the microsecond.
+  (def- ms-text ((ns i64)) -> str
+    (let* ((us (fx/ (fx+ ns 500) 1000)) (frac (str (fxmod us 1000))))
+      (cat (str (fx/ us 1000)) "." (sub "000" (len frac) 3) frac)))
+
+  ;; Label of an op. The C daemon has one for all its CPU kernels.
+  (def- op-label ((toks Toks)) -> str (if (member (car toks) '("ALLOC" "FILL" "VIEW")) (car toks) "OTHER"))
+
+  ;; One row of the profile: an op, or a label with the number of its ops.
+  (struct Row (label str) (n i64) (ns i64))
+
+  ;; Inserts a row behind those that took at least as long.
+  (def- insert-row ((x Row) (rows (list Row)) (front (list Row))) -> (list Row)
+    (if (or (null rows) (fx< (row-ns (car rows)) (row-ns x))) (append (reverse front) (cons x rows))
+      (insert-row x (cdr rows) (cons (car rows) front))))
+
+  ;; At most n rows.
+  (def- first-ten ((rows (list Row)) (n i64)) -> (list Row)
+    (if (or (null rows) (fx= n 0)) nil (cons (car rows) (first-ten (cdr rows) (fx- n 1)))))
+
+  ;; The ten slowest ops, slowest first.
+  (def- top-rows ((ops (list Toks)) (times (list i64)) (i i64) (acc (list Row))) -> (list Row)
+    (if (null ops) acc
+      (top-rows (cdr ops) (cdr times) (fx+ i 1) (first-ten (insert-row (make-row (op-label (car ops)) i (car times)) acc nil) 10))))
+
+  ;; Adds one op to the row of its label.
+  (def- add-row ((label str) (ns i64) (rows (list Row))) -> (list Row)
+    (cond ((null rows) (list (make-row label 1 ns)))
+          ((equal (row-label (car rows)) label)
+           (cons (make-row label (fx+ (row-n (car rows)) 1) (fx+ (row-ns (car rows)) ns)) (cdr rows)))
+          (t (cons (car rows) (add-row label ns (cdr rows))))))
+
+  ;; Totals by label, in the order the labels first appear. There are at most four.
+  (def- label-rows ((ops (list Toks)) (times (list i64)) (acc (list Row))) -> (list Row)
+    (if (null ops) acc (label-rows (cdr ops) (cdr times) (add-row (op-label (car ops)) (car times) acc))))
+
+  ;; Sorts rows, slowest first.
+  (def- sort-rows ((rows (list Row)) (acc (list Row))) -> (list Row)
+    (if (null rows) acc (sort-rows (cdr rows) (insert-row (car rows) acc nil))))
+
+  (def- sum ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))
+
+  ;; Rows as LABEL:COUNT:MS, or as #INDEX:LABEL:MS for single ops.
+  (def- rows-text ((rows (list Row)) (single bool) (acc Toks)) -> str
+    (if (null rows) (string-join (reverse acc) ",")
+      (let* ((x (car rows)) (n (str (row-n x))) (label (row-label x)))
+        (rows-text (cdr rows) single
+          (cons (cat (if single (cat "#" n ":" label) (cat label ":" n)) ":" (ms-text (row-ns x))) acc)))))
+
+  ;; Reply of a finished profile.
+  (def- profile-text ((g Prog) (times (list i64))) -> str
+    (cat "total_ms=" (ms-text (sum times 0)) " n_ops=" (str (prog-n g))
+         " by_kind=" (rows-text (sort-rows (label-rows (prog-ops g) times nil) nil) nil nil)
+         " top_ops=" (rows-text (top-rows (prog-ops g) times 0 nil) t nil)))
+
+  ;; PLAN_PROFILE plan ni [in ...] runs the plan, times each op and frees the results.
+  (def- run-plan-profile! ((a AdminSession) (args Toks)) -> Reply !ffi
+    (let* ((p (if (fx>= (len args) 2) (plan-of a (car args)) nil)) (ni (if (null p) -1 (count-of (cadr args) 4096))))
+      (if (or (null p) (not (fx= ni (plan-arity p))) (not (fx= (len args) (fx+ ni 2)))) (parse-err "bad PLAN_PROFILE")
+        (let ((ins (plan-inputs a (cddr args) ni 0 (map))))
+          (if (null ins) (rt/err-val "ERR_STALE_HANDLE" "invalid input")
+            (let ((run (run-prog! a (plan-prog p) ins nil)))
+              (if (null (run-fail run))
+                (progn (free-regs! a (map-keys (run-regs run)) (run-regs run))
+                       (rt/ok-val (profile-text (plan-prog p) (run-times run))))
+                (fail-at! a (run-at run) (run-fail run)))))))))
+
+  ;; ---- Switches, pool and peak ----
+
+  ;; SET_DETERMINISTIC, SET_TF32 and SET_PLAN_CGRAPH. Deterministic also goes to the shared runtime state.
+  (def- run-set! ((a AdminSession) (tag i64) (args Toks)) -> Reply !ffi
+    (let* ((v (if (fx= (len args) 1) (flag-of (car args)) -1)) (on (fx= v 1)) (m (admin-of a)))
+      (if (fx< v 0) (parse-err "SET_* expects 0 or 1")
+        (progn (save! a (cond ((fx= tag 14) (admin-with-deterministic m on))
+                              ((fx= tag 15) (admin-with-tf32 m on))
+                              (t (admin-with-cgraph m (if on 1 -1)))))
+               (if (fx= tag 14) (rt/rt-set-deterministic! (adminsession-st a) on) nil)
+               (rt/ok-val "")))))
+
+  ;; CU_POOL_CAP, CU_POOL_TRIM and CU_POOL_STATS. Without a device the pool is always empty, and only the cap changes.
+  ;; Leading zeros are accepted, as in the C daemon's number parse.
+  (def- run-pool! ((a AdminSession) (tag i64) (args Toks)) -> Reply !ffi
+    (let* ((n (len args)) (m (admin-of a)) (mb (if (fx= n 1) (count-of (car args) 16777216) -1)))
+      (cond
+        ((and (fx= tag 17) (fx< mb 0)) (parse-err "CU_POOL_CAP expects a MiB count (0 = unbounded)"))
+        ((and (fx= tag 18) (fx> n 0) (fx< mb 0)) (parse-err "CU_POOL_TRIM expects an optional target MiB count"))
+        ((and (fx= tag 19) (fx> n 0)) (parse-err "CU_POOL_STATS takes no arguments"))
+        (t (let ((cap (if (fx= tag 17) (* mb 1048576) (admin-pool-cap m))))
+             (save! a (admin-with-pool-cap m cap))
+             (rt/ok-val (cat "freed_bytes=0 cu_pool_bytes=0 cu_pool_cap_bytes=" (str cap)
+                             " cu_pool_entries=0 cu_pool_trims=0 cu_pool_trimmed_bytes=0"
+                             " cu_pool_evictions=0 cu_pool_oom_flushes=0")))))))
+
+  ;; RESET_PEAK lowers the peak to the bytes that are live now.
+  (def- run-reset-peak! ((a AdminSession)) -> Reply !ffi
+    (progn (rt/rt-reset-peak! (adminsession-st a)) (rt/ok-val "")))
+
+  ;; ---- Shared-memory ring ----
+  ;; Everything ring-shaped goes through wire.shm_ring: capacity clamping, the exclusive
+  ;; 0600 file, the flock, the header store order and the atomic fetch-or close. This
+  ;; module never re-implements the header or the futex wake, so the two cannot drift.
+
+  ;; True only on exact MAP_FAILED (-1 as signed i64 or 2^64-1 as unsigned u64) or exact NULL.
+  ;; Tagged mmap addresses (>= 2^63, such as 0xb400007a12345000 on ARM64) are not failures.
+  ;; Exported for the tagged-address test; the ring itself no longer mmaps here.
+  (def mmap-failed? ((p int)) -> bool (or (= p 0) (= p -1) (= p 18446744073709551615)))
+
+  ;; SHM_INIT [cap]. Delegates capacity and file creation to wire.shm_ring.
+  (def- run-shm-init! ((a AdminSession) (args Toks)) -> Reply !ffi
+    (let* ((m (admin-of a)) (want (cond ((null args) 0) ((null (cdr args)) (u64-of (car args))) (t nil))))
+      (cond
+        ((admin-shm-on m) (bad-arg "SHM_INIT cannot be called while SHM is active"))
+        ((null want) (parse-err "SHM_INIT expects optional cap_bytes"))
+        ((not (null (admin-shm-ring m))) (rt/err-val "ERR_IO" "SHM ring already initialized"))
+        (t (let ((made (shm/shm-ring-create (adminsession-dir-fd a) "rpc.shm" (fx want))))
+             (if (not (ok? made))
+               (rt/err-val "ERR_IO" "rpc.shm failed")
+               (progn (save! a (admin-with-shm-ring m (cdr made)))
+                      (rt/ok-val (cat "SHM " (adminsession-dir a) "/rpc.shm " (str (shm/shm-ring-size (cdr made))))))))))))
+
+  ;; SHM_ENTER and SHM_DETACH switch the ring on and off.
+  (def- run-shm-switch! ((a AdminSession) (args Toks) (on bool)) -> Reply !ffi
+    (let ((m (admin-of a)))
+      (cond
+        ((not (null args)) (parse-err (cat (if on "SHM_ENTER" "SHM_DETACH") " takes no args")))
+        ((and on (or (null (admin-shm-ring m)) (admin-shm-on m))) (bad-arg "SHM ring not initialized or already active"))
+        ((and (not on) (not (admin-shm-on m))) (bad-arg "SHM_DETACH requires active SHM session"))
+        (t (save! a (admin-with-shm-on m on)) (rt/ok-val (if on "SHM_READY" "SHM_DETACHED"))))))
+
+  ;; ---- Dispatch ----
+
+  ;; EPOCH_PUSH. Like RESET_PEAK, it ignores arguments, as in the C daemon. The next handle is word 0 of the state.
+  ;; Depth is kept as an integer so push and depth are O(1) instead of walking the marks list.
+  (def- run-epoch-push! ((a AdminSession)) -> Reply !ffi
+    (let* ((m (admin-of a)) (marks (cons (ffi-read-i64-fx (rt/rtstate-raw (adminsession-st a)) 0) (admin-marks m)))
+           (depth (fx+ (admin-depth m) 1)))
+      (save! a (admin-with-depth (admin-with-marks m marks) depth))
+      (rt/ok-val (str depth))))
+
+  ;; Text of a handle result.
+  (def- handle-text ((x Reply)) -> Reply (if (ok? x) (rt/ok-val (str (cdr x))) x))
+
+  ;; Runs the verb of a tag.
+  (def- run-tag! ((a AdminSession) (tag i64) (args Toks)) -> Reply !ffi
+    (match tag
+      (1 (handle-text (op-alloc! a (cons "ALLOC" args))))
+      (2 (handle-text (op-file-read! a (cons "FILE_READ" args))))
+      (3 (run-blob-alloc! a args))
+      (4 (run-blob-ack! a args))
+      (5 (run-epoch-push! a))
+      (6 (run-epoch-keep! a args))
+      (7 (run-epoch-pop! a args))
+      (8 (run-batch! a args))
+      (9 (run-plan-create! a args))
+      (10 (run-plan-run! a args))
+      (11 (run-plan-profile! a args))
+      (12 (run-plan-info a args))
+      (13 (run-plan-patch! a args))
+      (14 (run-set! a tag args))
+      (15 (run-set! a tag args))
+      (16 (run-set! a tag args))
+      (17 (run-pool! a tag args))
+      (18 (run-pool! a tag args))
+      (19 (run-pool! a tag args))
+      (20 (run-reset-peak! a))
+      (21 (run-shm-init! a args))
+      (22 (run-shm-switch! a args t))
+      (23 (run-shm-switch! a args nil))
+      (_ (run-plan-free! a args))))
+
+  ;; Answers a verb, or returns nil when it belongs to another module. A forked child, a closed session and a poisoned
+  ;; one refuse every verb before its arguments are read.
+  (def admin-dispatch! ((a AdminSession) (verb str) (args (list str))) -> (? Reply) !ffi
+    (let ((tag (map-get-or (verb-tags) verb 0)))
+      (cond
+        ((fx= tag 0) nil)
+        ((not (fx= (c-getpid) (adminsession-pid a))) (rt/err-val "ERR_CLOSED" "session belongs to another process"))
+        ((not (fx= (ffi-handle-valid-p (adminsession-cell a)) 1)) (rt/err-val "ERR_CLOSED" "session is closed"))
+        ((rt/rt-poisoned? (adminsession-st a)) (fail-at! a 0 (rt/err-val "ERR_SESSION_POISONED" "session is poisoned")))
+        ((rt/rt-is-cuda (adminsession-st a)) (rt/err-val "ERR_NO_CUDA" (cat verb " requires a CPU runtime")))
+        (t (save! a (admin-with-failed-op (admin-of a) 0))
+           (run-tag! a tag args))))))

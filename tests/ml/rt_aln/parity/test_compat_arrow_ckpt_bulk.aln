@@ -1430,7 +1430,7 @@
   (let* ((st (rt/rt-state-new 1)) (page (x-mmap 0 4096 1 34 -1 0)) (_m (check! (and (not (u64= page 18446744073709551615)) (not (= page 0))) "mmap failed for borrowed page")) (ro (borrowed! st (rt/DT-F32) 2 page)) (h (str ro)) (own (owned! st (rt/DT-F32) "12345678"))
          (into "UPLOAD_MULTI_INTO_TEXT") (refused "ERR_INVALID_ARG invalid bulk upload target") (stage "ERR_SESSION_POISONED abandoned staged bulk update"))
     (cio/compat-io-open! st dir nil)
-    (check! (equal (used-words (rt/rtstate-raw st) 120 nil) (list 352)) "the session uses header word 352 and no other")
+    (check! (equal (used-words (rt/rtstate-raw st) 120 nil) (list 352 456 464)) "the session uses header word 352, and the live/peak counters use 456/464")
     (wants! st "CKPT_ASYNC_BEGIN" (list "ro.ckpt" "1" "0" "1" "1" "0") "OK 1")
     (wants! st "CKPT_ASYNC_ADD" (list "1" "t" h) "OK ")
     (check! (eq (car (cio/compat-io-call st "CKPT_ASYNC_COMMIT" (list "1"))) 'ok) "save a borrowed tensor")
@@ -1453,7 +1453,7 @@
     (check! (equal (ffi-read-str (base st own) 8) (words-le 4 (list 1065353216 0) nil)) "the second part is not written")
     (flags! st own 1 0)
     (check! (eq (car (cio/compat-io-close! st)) 'ok) "end the session")
-    (check! (null (used-words (rt/rtstate-raw st) 120 nil)) "an ended session leaves no header word behind")
+    (check! (equal (used-words (rt/rtstate-raw st) 120 nil) (list 456 464)) "an ended session leaves only the live/peak counters behind")
     (rt/rt-state-destroy! st)
     (check! (fx= (x-munmap page 4096) 0) "munmap borrowed page")))
 

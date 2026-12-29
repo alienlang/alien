@@ -9,7 +9,7 @@
   (import cpu.rt_iface :as rt)
   (export register-dlpack-verbs! export-verb import-verb release-verb
           dlpack-export-pointer dlpack-export-native! dlpack-import-native!
-          dlpack-release! dlpack-free-tensor! dlpack-close-all!)
+          dlpack-release! dlpack-free-tensor! dlpack-detach-tensor! dlpack-close-all!)
 
   (extern-c dl-calloc "calloc" ((count u64) (width u64)) -> c-ptr)
   (extern-c dl-malloc "malloc" ((bytes u64)) -> c-ptr)
@@ -18,8 +18,15 @@
   ;; DLPack ledger anchor in the reserved IO region of the RtState header.
   (def- list-anchor () -> i64 192)
   ;; Ledger entries use the native heap like the descriptors, avoiding the FFI slab lock.
-  ;; Words: next, ID, descriptor, version, kind, source handle, native release flag.
-  (def- entry-size () -> i64 56)
+  ;; Words: next, ID, descriptor, version, kind, source handle, native release flag (u32 at +48),
+  ;; and the export pin (+56) that owns a detached host buffer. Imports are holders too:
+  ;; an import entry pins the buffer it borrows, so releasing it unpins.
+  (def- entry-size () -> i64 72)
+  ;; An export pin is the shared lifetime record of one exported slot buffer, matching the C
+  ;; runtime's RtDlPin: the live slot is the implicit owner, and the refcount holds one
+  ;; reference per live export or import holder. Words: refcount, host buffer, byte count.
+  ;; Dispatch is serialized by the caller, so plain (non-atomic) refcount updates are sufficient here.
+  (def- pin-size () -> i64 32)
   ;; Private storage trails the 64-byte legacy or 80-byte versioned public struct.
   (def- managed-size () -> i64 216)
   ;; Tagged integer limit of the CPU facade, used before native values become slot metadata.
@@ -189,7 +196,7 @@
 
   ;; Kinds 0/1 hold local descriptor references, 2/3 borrow/own foreign descriptors,
   ;; and 4 tracks an export until a native consumer calls its deleter.
-  (def- link-entry! ((st rt/RtState) (p int) (id i64) (mt int) (version i64) (kind i64) (source i64)) -> i64 !ffi
+  (def- link-entry! ((st rt/RtState) (p int) (id i64) (mt int) (version i64) (kind i64) (source i64) (pin int)) -> i64 !ffi
     (let ((link (anchor st)))
       (ffi-write-ptr p 0 (ffi-read-ptr link 0))
       (ffi-write-i64 p 8 id)
@@ -197,8 +204,50 @@
       (ffi-write-i64 p 24 version)
       (ffi-write-i64 p 32 kind)
       (ffi-write-i64 p 40 source)
+      (ffi-write-ptr p 56 pin)
       (ffi-write-ptr link 0 p)
       id))
+
+  ;; A fresh export pin with no outstanding holder references (the live slot is the
+  ;; implicit owner), or 0 when allocation fails.
+  (def- make-pin! () -> int !ffi
+    (let ((pin (dl-malloc (pin-size))))
+      (if (= pin 0) 0
+        (progn
+          (ffi-write-i64 pin 0 0)
+          (ffi-write-ptr pin 8 0)
+          (ffi-write-i64 pin 16 0)
+          pin))))
+
+  ;; The export pin of source handle h among the entries of link, or 0.
+  (def- pin-for ((link int) (h i64)) -> int !ffi
+    (let ((p (ffi-read-ptr link 0)))
+      (cond ((= p 0) 0)
+            ((and (fx= (ffi-read-i64-fx p 40) h) (not (= (ffi-read-ptr p 56) 0)))
+             (ffi-read-ptr p 56))
+            (t (pin-for p h)))))
+
+  ;; The export pin of a live slot, creating one with no outstanding references when none exists.
+  (def- pin-find-or-new! ((st rt/RtState) (h i64)) -> int !ffi
+    (let ((pin (pin-for (anchor st) h)))
+      (if (not (= pin 0)) pin (make-pin!))))
+
+  ;; Drops one pin reference, freeing the detached buffer and the pin itself at the last one.
+  (def- pin-unref! ((pin int)) -> nil !ffi
+    (if (= pin 0) nil
+      (let ((refs (fx- (ffi-read-i64-fx pin 0) 1)))
+        (ffi-write-i64 pin 0 refs)
+        (if (fx> refs 0) nil
+          (progn
+            (let ((host (ffi-read-ptr pin 8)))
+              (if (not (= host 0)) (dl-free host) nil))
+            (dl-free pin)))))
+    nil)
+
+  ;; Takes one more pin reference for a new export of the same slot.
+  (def- pin-hold! ((pin int)) -> nil !ffi
+    (if (= pin 0) nil (ffi-write-i64 pin 0 (fx+ (ffi-read-i64-fx pin 0) 1)))
+    nil)
 
   ;; A native entry stays pending until its foreign-thread deleter has finished.
   (def- native-pending? ((p int)) -> bool !ffi
@@ -218,7 +267,7 @@
       (if (= p 0) (and (fx< entries 256) (or (not export?) (fx< exports 64)))
         (let ((kind (ffi-read-i64-fx p 32)))
           (if (and (fx= kind 4) (not (native-pending? p)))
-            (progn (ffi-write-ptr link 0 (ffi-read-ptr p 0)) (dl-free p)
+            (progn (pin-unref! (ffi-read-ptr p 56)) (ffi-write-ptr link 0 (ffi-read-ptr p 0)) (dl-free p)
                    (room? link entries exports export?))
             (room? p (fx+ entries 1) (if (or (fx= kind 0) (fx= kind 4)) (fx+ exports 1) exports) export?))))))
 
@@ -233,10 +282,13 @@
         (let ((p (dl-malloc (entry-size))))
           (if (= p 0) (rt/err-val "ERR_OOM" "DLPack ledger allocation failed")
             (let* (((v DlView) (cdr view))
+                   (pin (pin-for (anchor st) source))
                    (r (rt/rt-tensor-alloc-borrowed! st (dlview-dtype v) (dlview-shape v) (dlview-data v))))
               (if (eq (car r) 'err) (dl-free p)
                 (progn
-                  (link-entry! st p (rt/tensorslot-handle (cdr r)) mt version kind source)
+                  ;; The import holds the source pin so the buffer stays live until the import releases.
+                  (pin-hold! pin)
+                  (link-entry! st p (rt/tensorslot-handle (cdr r)) mt version kind source pin)
                   (if (fx= kind 1) (ffi-write-i64 mt 208 (fx+ (ffi-read-i64-fx mt 208) 1)) nil)))
               r))))))
 
@@ -245,7 +297,14 @@
   (def dlpack-import-native! ((st rt/RtState) (mt int) (version i64) (take? bool)) -> (pair sym any) !ffi
     (if (rt/rt-poisoned? st)
       (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned")
-      (import! st mt version (if take? 3 2) 0)))
+      (import! st mt version (if take? 3 2) (native-source (ffi-read-ptr (anchor st) 0) mt))))
+
+  ;; The tensor behind a descriptor that this state exported natively, or 0. Compares addresses only: the
+  ;; context of a foreign descriptor belongs to its maker and is never read.
+  (def- native-source ((p int) (mt int)) -> i64 !ffi
+    (cond ((= p 0) 0)
+          ((and (native-pending? p) (= (ffi-read-ptr p 16) mt)) (ffi-read-i64-fx p 40))
+          (t (native-source (ffi-read-ptr p 0) mt))))
 
   ;; Borrow the native descriptor from a live export ID; do not call its deleter on this view.
   (def dlpack-export-pointer ((st rt/RtState) (id i64)) -> (pair sym any) !ffi
@@ -267,7 +326,7 @@
   ;; Detach before releasing the descriptor; unlink before calling any external deleter.
   (def- release-link! ((st rt/RtState) (link int)) -> (pair sym any) !ffi
     (let* ((p (ffi-read-ptr link 0)) (id (ffi-read-i64-fx p 8)) (mt (ffi-read-ptr p 16))
-           (version (ffi-read-i64-fx p 24)) (kind (ffi-read-i64-fx p 32))
+           (version (ffi-read-i64-fx p 24)) (kind (ffi-read-i64-fx p 32)) (pin (ffi-read-ptr p 56))
            (r (if (or (fx= kind 0) (fx= kind 4)) (rt/ok-val 0) (detach-slot! st id))))
       (if (eq (car r) 'err) r
         (progn
@@ -279,6 +338,7 @@
                (if (fx= refs 0) (call-deleter! mt version) (ffi-write-i64 mt 208 refs))))
             ((fx= kind 3) (call-deleter! mt version))
             (t nil))
+          (pin-unref! pin)
           r))))
 
   ;; Release exactly one export or borrowed slot, or refuse a slot pinned by a newer export.
@@ -290,7 +350,25 @@
         ((pinned? (ffi-read-ptr head 0) id) (rt/err-val "ERR_BUSY" "tensor has live DLPack exports"))
         (t (release-link! st link)))))
 
-  ;; Integration entry point for normal FREE, including DLPack-backed tensor handles.
+  ;; Hands the host buffer of an exported slot to its export pin, matching the C runtime's
+  ;; rt_dl_detach: the buffer is freed when the last export holder releases. Without a live
+  ;; export this is the normal free path, so it can stand in for a free.
+  (def dlpack-detach-tensor! ((st rt/RtState) (id i64)) -> (pair sym any) !ffi
+    (let* ((pin (pin-for (anchor st) id)) (got (rt/rt-tensor-get st id)))
+      (cond
+        ((eq (car got) 'err) (dlpack-free-tensor! st id))
+        ((rt/tensorslot-borrowed (cdr got)) (dlpack-free-tensor! st id))
+        ((= pin 0) (dlpack-free-tensor! st id))
+        (t (let* ((slot (cdr got)) (done (rt/rt-tensor-detach! st id)))
+             (if (eq (car done) 'err) (dlpack-free-tensor! st id)
+               (progn
+                 (ffi-write-ptr pin 8 (rt/tensorslot-host-ptr slot))
+                 (ffi-write-i64 pin 16 (rt/tensorslot-nbytes slot))
+                 done)))))))
+
+  ;; Integration entry point for normal FREE, including DLPack-backed tensor handles. A slot with a
+  ;; live export is refused with ERR_BUSY so an export still naming the buffer keeps it; only the
+  ;; epoch and donate paths detach, through dlpack-detach-tensor!.
   (def dlpack-free-tensor! ((st rt/RtState) (id i64)) -> (pair sym any) !ffi
     (let* ((head (anchor st)) (link (locate head id)))
       (cond
@@ -341,8 +419,16 @@
                  (if (= mt 0)
                    (progn (dl-free p) (rt/err-val "ERR_OOM" "DLPack descriptor allocation failed"))
                    (progn
-                     (link-entry! st p id mt version (if native? 4 0) (rt/tensorslot-handle slot))
-                     (rt/ok-val (if native? (give-native! p mt version) id))))))))))))
+                     (let ((pin (pin-find-or-new! st (rt/tensorslot-handle slot))))
+                       (if (= pin 0)
+                         (progn
+                           (dl-free mt)
+                           (dl-free p)
+                           (rt/err-val "ERR_OOM" "DLPack pin allocation failed"))
+                         (progn
+                           (pin-hold! pin)
+                           (link-entry! st p id mt version (if native? 4 0) (rt/tensorslot-handle slot) pin)
+                           (rt/ok-val (if native? (give-native! p mt version) id)))))))))))))))
 
   ;; Export a descriptor for a native consumer. Its deleter is an Alien callback:
   ;; standalone executables require a runtime-managed thread, not a foreign pthread.
@@ -359,6 +445,7 @@
         ((or (fx> n 2) (not (or (equal v "0.8") (equal v "1.0"))))
          (rt/err-val "ERR_INVALID_ARG" "expected tensor [0.8|1.0]"))
         ((eq (car slot) 'err) slot)
+        ((rt/tensorslot-borrowed (cdr slot)) (rt/err-val "ERR_INVALID_ARG" "cannot export a borrowed tensor"))
         (t (export! st (cdr slot) (if (equal v "0.8") 8 10) nil)))))
 
   ;; Parse IDs as opaque session keys; raw pointers are accepted only by the native API.

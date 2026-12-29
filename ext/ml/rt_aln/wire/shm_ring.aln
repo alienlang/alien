@@ -174,9 +174,8 @@
   (extern-c c-close "close" ((fd i32)) -> i32)
   (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
   (extern-c c-flock "flock" ((fd i32) (op i32)) -> i32)
-  ;; mmap returns i64, not a pointer, because MAP_FAILED is -1 and an unsigned pointer would turn that
-  ;; small failure into a BigInt that fixnum comparisons refuse.
-  (extern-c c-mmap "mmap" ((addr i64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> i64)
+  ;; mmap returns c-ptr to match cpu.rt_iface. MAP_FAILED is -1 (18446744073709551615 as unsigned); check failures with =.
+  (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
   (extern-c c-poll "poll" ((fds c-ptr) (n u64) (timeout-ms i32)) -> i32)
   (extern-c c-recv "recv" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
   (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
@@ -542,7 +541,7 @@
             (if (fx< size 0)
               (progn (c-close fd) (rt-err (ERR-PROTOCOL) "shared ring file is not a plausible ring"))
               (let ((base (c-mmap 0 size 3 1 fd 0)))
-                (if (fx<= base 0)
+                (if (or (= base 0) (= base 18446744073709551615))
                   (progn (c-close fd) (rt-err (ERR-IO) "shared ring file could not be mapped"))
                   (open-mapped fd base size a64)))))))))
 
@@ -998,7 +997,7 @@
              (progn (if (fx>= fd 0) (c-close fd)) (shm-io))
              (let ((base (c-mmap 0 (rget r 8) 3 1 fd 0)))
                (c-close fd)
-               (if (fx<= base 0)
+               (if (or (= base 0) (= base 18446744073709551615))
                  (shm-io)
                  (let* ((old-base (rget r 0)) (old-fd (rget r 16)))
                    (rset! r 0 base)

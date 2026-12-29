@@ -2,7 +2,7 @@
 (module io.path_guard
   (import cpu.rt_iface :as rt)
   (import str :as s)
-  (export PathTemp path-validate path-confine path-is-regular-file path-open-regular path-close!
+  (export PathTemp path-validate path-confine path-confine-at path-is-regular-file path-open-regular path-close!
           path-guard-open-read path-guard-open-write-tmp path-guard-publish-tmp! path-guard-finish-write!
           path-guard-check-write path-guard-open-original path-guard-fd-size path-guard-close-fd!
           path-discard-temp! pathref-leaf pathtemp-fd pathtemp-leaf)
@@ -142,6 +142,11 @@
   ;; Resolve relative paths under session-root or absolute paths under an allowed root.
   ;; An empty session-root refuses every relative path. A missing leaf is allowed for a writer.
   (def path-confine ((path str) (session-root str) (roots (list str))) -> (pair sym any) !ffi
+    (path-confine-at path session-root roots -1))
+
+  ;; As path-confine, with the same checks, but a relative path starts at the open directory session-fd unless
+  ;; that is negative, so a renamed or replaced session directory is never followed. The caller keeps session-fd.
+  (def path-confine-at ((path str) (session-root str) (roots (list str)) (session-fd i64)) -> (pair sym any) !ffi
     (if (not (path-validate path))
       (rt/err-val "ERR_INVALID_ARG" "invalid confined path: use a file name without '..', control bytes or a directory suffix")
       (let* ((parts (components (s/split-char path 47) nil))
@@ -156,8 +161,9 @@
           (let* ((flags (native-dir-flags)) (nofollow (cdr flags))
                  (dir-flags (fx+ 2621440 (fx+ (car flags) nofollow))))
             (if (fx= nofollow 0) (path-io-error)
-              (walk-confined (pg-openat -100 "/" dir-flags 0) (s/split-char (sub full 1 (len full)) 47)
-                             dir-flags nofollow)))))))
+              (let ((from-root (or absolute? (fx< session-fd 0))))
+                (walk-confined (if from-root (pg-openat -100 "/" dir-flags 0) (pg-openat session-fd "." dir-flags 0))
+                               (if from-root (s/split-char (sub full 1 (len full)) 47) parts) dir-flags nofollow))))))))
 
   ;; Read trusted process configuration, ignoring root lists of 4096 bytes or more.
   (def- env-str ((name str)) -> str !ffi
