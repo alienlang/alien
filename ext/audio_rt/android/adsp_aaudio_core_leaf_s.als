@@ -286,3 +286,29 @@
 (def adsp_s_aa_can_free_slab ((mgr (slice u8))) -> i32
   (if (< (len mgr) (sizeof aa_manager)) (return 0))
   (return (if (and (= (field-get aa_manager failed mgr 0) 0) (!= (field-get aa_manager slab mgr 0) 0)) 1 0)))
+
+;; Decode the admit plan into a dispatch word: frame count in the high bits and
+;; the interleaved selection in bit 0. Bit 1 of the plan renders and bit 2
+;; selects the interleaved kernel entry point. A plan without the render bit
+;; renders nothing, whatever its other bits are. The count keeps all 32 bits
+;; of num_frames, so a negative count renders as its unsigned value, as C did.
+(def adsp_s_aa_cb_dispatch ((plan i32) (num_frames i32)) -> i64
+  (let ((direct i64 (if (!= (bit-and plan 4) 0) 1 0))
+        (frames i64 (if (!= (bit-and plan 2) 0) (bit-and num_frames 4294967295) 0)))
+    (return (bit-or (shl frames 1) direct))))
+
+;; Read the teardown latch with acquire ordering. An absent context has no request.
+(def adsp_s_aa_teardown_requested ((ctx (slice u8))) -> i32
+  (if (< (len ctx) (sizeof aa_ctx)) (return 0))
+  (return (if (!= (atomic-load-u32 ctx (offsetof aa_ctx teardown_req) :acquire) 0) 1 0)))
+
+;; Latch teardown with release ordering. The error callback always latches.
+(def adsp_s_aa_teardown_latch ((ctx (slice u8 mut))) -> void
+  (if (>= (len ctx) (sizeof aa_ctx)) (atomic-store-u32! ctx (offsetof aa_ctx teardown_req) 1 :release)))
+
+;; Finish a callback: latch teardown when the plan asks to stop, and answer the
+;; stop bit. C calls this after the gate exit, outside the gate.
+(def adsp_s_aa_teardown_finish ((ctx (slice u8 mut)) (plan i32)) -> i32
+  (let ((stop i64 (bit-and plan 1)))
+    (if (and (>= (len ctx) (sizeof aa_ctx)) (!= stop 0)) (atomic-store-u32! ctx (offsetof aa_ctx teardown_req) 1 :release))
+    (return stop)))
