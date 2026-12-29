@@ -63,6 +63,7 @@
         (cons "a64-aln" (list "tests/ml_mobile/harness/rt_speech_a64.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
+        (cons "fenv" (list "tests/ml_mobile/harness/fenv_hostile.aln"))
         (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
@@ -77,7 +78,7 @@
 
 ;; Inputs the runner module needs, resolved where hygiene audits the table.
 (def- runner-inputs () -> (list (pair str (list str)))
-  (list (cons "a64-aln" (list (input-of "a64-aln"))) (cons "mem" (list (input-of "mem"))) (cons "io" (list (input-of "io"))) (cons "loader" (list (input-of "loader"))) (cons "rt-e2e" (list (input-of "rt-e2e"))) (cons "rt-mod" (list (input-of "rt-mod"))) (cons "open-native" (list (input-of "open-native")))
+  (list (cons "a64-aln" (list (input-of "a64-aln"))) (cons "mem" (list (input-of "mem"))) (cons "io" (list (input-of "io"))) (cons "fenv" (list (input-of "fenv"))) (cons "loader" (list (input-of "loader"))) (cons "rt-e2e" (list (input-of "rt-e2e"))) (cons "rt-mod" (list (input-of "rt-mod"))) (cons "open-native" (list (input-of "open-native")))
         (cons "metal-native" (list (input-of "metal-native")))))
 
 ;; The hosted variants share only the read-only Alien objects. Cross-target
@@ -125,7 +126,7 @@
                (progn (print (cat
                    "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD, AArch64 and Wasm checks passed ("
                                   (cat (str skips) " skipped check(s) above are NOT verified)"))) 0))))
-          (t (let* ((ao (shost/build-rt-speech-obj (input-of "rt-speech") (input-of "counters") (input-of "open-native")
+          (t (let* ((ao (shost/build-rt-speech-obj (input-of "rt-speech") (input-of "counters") (input-of "fenv") (input-of "open-native")
                                                    (input-of "metal-native") dir))
                     (r-ao (car ao)) (rt-obj (cdr ao)))
                (cond

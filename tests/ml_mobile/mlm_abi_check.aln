@@ -32,6 +32,7 @@
               (c "clang" cl "a64" "ampk.h" nil) (c "clang" cl "a64" "ampk_numerics.h" nil)
               (c "clang" cl "ios" "ampk.h" nil) (c "clang" cl "ios" "ampk_numerics.h" nil)
               (c "clang" cl "macos" "ampk.h" nil) (c "clang" cl "macos" "ampk_numerics.h" nil)
+              (c "clang" cl "armv7" "ampk.h" nil)
               (c "clang" wcl "wasm32" "ampk.h" nil) (c "clang" wcl "wasm32" "ampk_numerics.h" nil))
         (if (equal (car (tc/host-os-arch)) "Darwin") (let ((ios (if (equal (ios-sdk) "") nil cl)))
                                                       (list (c "clang" ios "iOS" "os" nil) (c "clang" ios "iOS" "sdk" nil)
@@ -90,6 +91,7 @@
         ((equal (ap/probe-target p) "a64")
          (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-nostdlibinc"))
         ((apple-triple (ap/probe-target p)) (apple-flags (or (apple-triple (ap/probe-target p)) "")))
+        ((equal (ap/probe-target p) "armv7") (list "--target=armv7-linux-androideabi21" "-ffreestanding" "-nostdlibinc" "-Wno-ignored-pragmas"))
         ((equal (ap/probe-target p) "wasm32") (list "--target=wasm32-unknown-unknown" "-ffreestanding"))
         ((ap/probe-jni p) (cons (cat "-I" jni-dir) (tc/host-isa nil)))
         (t (tc/host-isa nil)))))
@@ -100,12 +102,11 @@
       (write-file src (ap/probe-text p negate))
       (sh/exec-cmd (append (compiler-argv cc (ap/probe-target p)) (append flags (list "-O0" "-fsyntax-only" src))) "")))
 
-  ;; How many diagnostics report a failed static assertion.
-  (def- count-failed ((lines (list str)) (n i64)) -> i64
-    (cond ((null lines) n)
-          ((and (s/contains (car lines) "error: ") (s/contains (car lines) "static"))
-           (count-failed (cdr lines) (fx+ n 1)))
-          (t (count-failed (cdr lines) n))))
+  ;; How many diagnostics are errors that contain what.
+  (def- count-errors ((lines (list str)) (what str) (n i64)) -> i64
+    (if (null lines) n
+      (count-errors (cdr lines) what
+                    (if (and (s/contains (car lines) "error: ") (s/contains (car lines) what)) (fx+ n 1) n))))
 
   ;; Name the compiler, target and include order in the probe verdict.
   (def- probe-label ((j Job)) -> str
@@ -113,20 +114,24 @@
       (cat "abi pins " (ap/probe-target p) " " (job-name j) ", " (ap/probe-order p) " first:")))
 
   ;; Every row must match, and the negated probe must fail on each of its lines: a row the compiler never judged, or a
-  ;; compiler that judges nothing, would pass both ways. With strict, report each run and each missing compiler. A missing
+  ;; compiler that judges nothing, would pass both ways. ampk_metal_meta_s.als reads its records as LP64, so on 32-bit ARM
+  ;; the assertion of ampk_run.c must be the one error. With strict, report each run and each missing compiler. A missing
   ;; Apple check is reported even without it, because no harness runs on an Apple device to notice a wrong layout.
   (def- check ((j Job) (dir str) (jni-dir str) (strict bool)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((cc (job-cc j)) (p (job-probe j)) (n (ap/row-count p))
+    (let* ((cc (job-cc j)) (p (job-probe j)) (n (ap/row-count p)) (guards (if (equal (ap/probe-target p) "armv7") 1 0))
            (label (probe-label j)))
       (if (null cc)
         (if (or strict (not (null (apple-triple (ap/probe-target p))))) (tc/skip (cat label " compiler not found")) 0)
-        (let* ((flags (probe-flags p jni-dir)) (r (compile-probe cc flags p nil dir))
-               (limit (if (s/starts-with (job-name j) "clang") "-ferror-limit=0" "-fmax-errors=0"))
-               (failed (if (fx= (at r 0) 0)
-                         (count-failed (s/split-lines (at (compile-probe cc (append flags (list limit)) p t dir) 2)) 0)
+        (let* ((limit (if (s/starts-with (job-name j) "clang") "-ferror-limit=0" "-fmax-errors=0"))
+               (flags (append (probe-flags p jni-dir) (list limit))) (r (compile-probe cc flags p nil dir))
+               (errs (s/split-lines (at r 2)))
+               (good (if (fx= guards 0) (fx= (at r 0) 0)
+                       (and (fx= (count-errors errs "" 0) 1) (fx= (count-errors errs "reads LP64 records" 0) 1))))
+               (failed (if good
+                         (fx- (count-errors (s/split-lines (at (compile-probe cc flags p t dir) 2)) "static" 0) guards)
                          n)))
           (cond
-            ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] " label " a harness literal differs from its header: " (at r 2))) 1)
+            ((not good) (print-err (cat "[FAIL] " label " a harness literal differs from its header: " (at r 2))) 1)
             ((not (fx= failed n))
              (print-err (cat "[FAIL] " label " the negated probe fails " (str failed) " of " (str n) " rows")) 1)
             (t (if strict (print (cat "[PASS] " label " " (str n) " rows match the headers")) nil) 0))))))
@@ -299,14 +304,14 @@
       (if (null cc)
         (tc/skip (cat label ": clang not found"))
         (let ((b (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--target" tgt "--file"
-                                   "ext/ml_mobile/ampk_run_s.als" "--emit-header" abi "--emit-struct-defs"
+                                   "ext/ml_mobile/runtime/ampk_run_s.als" "--emit-header" abi "--emit-struct-defs"
                                    "--out-obj" (cat stem ".o")) "")))
           (if (not (fx= (at b 0) 0))
             (progn (print-err (cat "[FAIL] " label ": " (at b 1) (at b 2))) 1)
             (let* ((probe (ap/make-probe c-target "c" "ampk.h" nil))
-                   (r (sh/exec-cmd (cons cc (append (probe-flags probe "")
+                   (r (sh/exec-cmd (append (compiler-argv cc c-target) (append (probe-flags probe "")
                          (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only" "ext/ml_mobile/ampk_run.c"))) ""))
-                   (rp (sh/exec-cmd (cons cc (append (probe-flags probe "") (list "-x" "c" "-fsyntax-only" "-")))
+                   (rp (sh/exec-cmd (append (compiler-argv cc c-target) (append (probe-flags probe "") (list "-x" "c" "-fsyntax-only" "-")))
                                     (run-ptr-probe abi)))
                    (ptr (if (equal c-target "wasm32") 4 8)))
               (cond
@@ -388,11 +393,11 @@
             (let* ((flags (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) ""))
                    ;; Only the records count here. The leaf spells some pointer parameters as byte pointers, so these prototypes
                    ;; would clash with those of C under their own names.
-                   (src (cat "#define ampk_tx_view_ten leaf_view_ten\n#define ampk_dot_f32_mt leaf_dot_mt\n"
-                             "#define ampk_dot_f32_4x4 leaf_dot_4x4\n#define ampk_tx_dot_f16 leaf_dot_f16\n"
+                   (src (cat "#define ampk_tx_view_ten leaf_view_ten\n#define ampk_gemm_f32_rows leaf_gemm\n"
+                             "#define ampk_tx_dot_f16 leaf_dot_f16\n"
                              "#define ampk_decode_op_rec leaf_decode_op_rec\n"
-                             "#include \"" abi "\"\n#undef ampk_tx_view_ten\n#undef ampk_dot_f32_mt\n"
-                             "#undef ampk_dot_f32_4x4\n#undef ampk_tx_dot_f16\n#undef ampk_decode_op_rec\n"
+                             "#include \"" abi "\"\n#undef ampk_tx_view_ten\n#undef ampk_gemm_f32_rows\n"
+                             "#undef ampk_tx_dot_f16\n#undef ampk_decode_op_rec\n"
                              "#include \"ampk_rt_internal.h\"\n"
                              "#define PTR(S, F) (__builtin_classify_type(((S *)0)->F) == 5)\n"
                              "#define PIN(S, F, T, C) _Static_assert(offsetof(S, F) == offsetof(T, C) && "
@@ -511,7 +516,7 @@
                              (append (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) "") (list "-fsyntax-only" (cat stem ".c")))))
                (r (if (fx= (at b 0) 0) (sh/exec-cmd argv "") b))
                (failed (if (fx= (at r 0) 0)
-                         (count-failed (s/split-lines (at (sh/exec-cmd (append argv (list "-DWANT=!" "-ferror-limit=0")) "") 2)) 0) 0)))
+                         (count-errors (s/split-lines (at (sh/exec-cmd (append argv (list "-DWANT=!" "-ferror-limit=0")) "") 2)) "static" 0) 0)))
           (cond
             ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] " label ": " (at r 1) (at r 2))) 1)
             ((not (fx= failed (len rows)))
@@ -561,25 +566,32 @@
         (cons (h/worker-job exe root (cat "probe-" (str i)) args 1 1 (probe-label j))
               (probe-specs (cdr js) exe root jni-dir (fx+ i 1))))))
 
+  ;; One layout check of the model or the text leaf, for compiler target tgt and Clang target c-target.
+  (def- leaf-spec ((exe str) (root str) (kind str) (cc (? str)) (tgt str) (c-target str)) -> (vec any) !fs
+    (h/worker-job exe root (cat kind "-" c-target) (list (or cc "") tgt c-target) 1 1
+      (cat "abi pins " (if (equal kind "model") "model leaves " "text leaf ") c-target ":")))
+
   ;; Model layout probes and both include orders are independent compiler jobs.
   (def check-specs ((exe str) (root str) (jni-dir str)) -> (list (vec any)) (!io !fs !fs-ro !exec)
-    (let ((wcl (tc/find-wasm-clang root)))
-      (cons (h/worker-job exe root "model-host"
-              (list (or (tc/find-clang) "") "x86-64-none" "host") 1 1 "abi pins model leaves host:")
-        (cons (h/worker-job exe root "model-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins model leaves wasm32:")
-          (cons (h/worker-job exe root "text-host"
-                  (list (or (tc/find-clang) "") "x86-64-none" "host") 1 1 "abi pins text leaf host:")
-            (cons (h/worker-job exe root "text-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins text leaf wasm32:")
-              (cons (h/worker-job exe root "open-steps" (list (or (tc/find-clang) "")) 1 1 "abi pins native open steps:")
-                (cons (h/worker-job exe root "harness-jobs" (list jni-dir) 1 1 "abi pins: only this suite")
-                  (append (bridge-specs exe root) (probe-specs (jobs root t t) exe root jni-dir 0))))))))))
+    (let ((cl (tc/find-clang)) (wcl (tc/find-wasm-clang root)))
+      (append
+        (list (leaf-spec exe root "model" cl "x86-64-none" "host")
+              (leaf-spec exe root "model" cl "aarch64-none" "a64")
+              (leaf-spec exe root "model" cl "aarch64-apple-none" "ios")
+              (leaf-spec exe root "model" cl "aarch64-apple-none" "macos")
+              (leaf-spec exe root "model" wcl "wasm32-none" "wasm32")
+              (leaf-spec exe root "text" cl "x86-64-none" "host")
+              (leaf-spec exe root "text" wcl "wasm32-none" "wasm32")
+              (h/worker-job exe root "open-steps" (list (or cl "")) 1 1 "abi pins native open steps:")
+              (h/worker-job exe root "harness-jobs" (list jni-dir) 1 1 "abi pins: only this suite"))
+        (append (bridge-specs exe root) (probe-specs (jobs root t t) exe root jni-dir 0)))))
 
   ;; Resolve one model, bridge or header probe and publish its verdict after the compiler checks.
   (def run-check ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let ((r (cond
                ((and (equal id "harness-jobs") (fx= (len args) 1))
                 (check-harness-jobs dir (car args)))
-               ((and (member id (list "model-host" "model-wasm32")) (fx= (len args) 3))
+               ((and (member id (list "model-host" "model-a64" "model-ios" "model-macos" "model-wasm32")) (fx= (len args) 3))
                 (check-run-leaves dir (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
                ((and (member id (list "text-host" "text-wasm32")) (fx= (len args) 3))
                 (check-text-leaf dir (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))

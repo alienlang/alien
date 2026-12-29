@@ -53,6 +53,7 @@
         (cons "a64-aln" (list "tests/ml_mobile/harness/rt_vision_a64.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
+        (cons "fenv" (list "tests/ml_mobile/harness/fenv_hostile.aln"))
         (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
         (cons "rt-guard" (list "tests/ml_mobile/runtime/rt_ffi_guard.aln"))
@@ -733,7 +734,8 @@
                    (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8)))))) "")
                c1)))
     (if (fx= (at c2 0) 0) (append (tc/open-native-objs shared)
-          (list dp i8 fenv (tc/counters-obj (input-of "counters") (tc/host-alien-target) dir)))
+          (list dp i8 fenv (tc/counters-obj (input-of "counters") (tc/host-alien-target) dir)
+                (tc/fenv-obj (input-of "fenv") (tc/host-alien-target) dir)))
       (progn (print-err (cat
         "[FAIL] vision build " (cat tag (cat ": " (at c2 2))))) nil))))
 
@@ -829,8 +831,8 @@
       (let* ((obj (cat dir "/rt_vision_e2e.o"))
              (r0 (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native") tgt dir))
              (r (if (fx= (at r0 0) 0)
-                  (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
-                                     "--caps" "ffi,io,fs" "--target" tgt
+                  (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (input-of "fenv"))
+                                     "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io,fs" "--target" tgt
                                      "--file" (input-of "rt-vis") "--out-obj" obj) "")
                   r0)))
         (if (fx= (at r 0) 0)
@@ -1179,7 +1181,8 @@
                     "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) "") c1))
                 (alno (cat dir "/a64_vis_aln.o"))
                 (c2b (if (fx= (at c2 0) 0)
-                       (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
+                       (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (input-of "fenv"))
+                                          "-Os" "--strict-types" "--verify-ir"
                                           "--caps" "ffi,io,fs" "--target" "aarch64-linux"
                                           "--file" (input-of "a64-aln") "--out-obj" alno) "")
                        c2))
@@ -1194,7 +1197,8 @@
                       (let ((tail (append (cdr e10r) (tc/nolibc-objs (input-of "mem") (input-of "io") dir)
                                           (tc/runtime-leaves (input-of "open-native") "aarch64-linux" dir t)
                                           (tc/metal-objs (input-of "metal-native") "aarch64-linux" dir)
-                                          (list alno dp i8 fenv "-o" bin))))
+                                          (list (tc/fenv-obj (input-of "fenv") "aarch64-linux" dir)
+                                                alno dp i8 fenv "-o" bin))))
                         (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                       (append tgt (list "-DAMPK_SPEECH_STRONG=1"
                                                                         "-DAMPK_VISION_STRONG=1"
@@ -1203,8 +1207,11 @@
                       (car e10r))))
            (if (not (fx= (at c3 0) 0))
              (progn (print-err (cat "[FAIL] vision AArch64 build: " (at c3 2))) 1)
-             (let ((f (fx+ (a64-tiers qemu bin (fx fixtures "sig_f16") (list "scalar" "neon" "dotprod" "i8mm") ssig)
-                           (a64-tiers qemu bin (fx fixtures "clip_q8l1") (list "scalar" "neon" "dotprod" "i8mm") csig))))
+             (let* ((env (check-field "a64 vision env" (list qemu "-cpu" "max" bin "--check-env" (fx fixtures "sig_f16"))
+                           "success=" "restored"))
+                    (f (fx+ env
+                            (fx+ (a64-tiers qemu bin (fx fixtures "sig_f16") (list "scalar" "neon" "dotprod" "i8mm") ssig)
+                                 (a64-tiers qemu bin (fx fixtures "clip_q8l1") (list "scalar" "neon" "dotprod" "i8mm") csig)))))
                (if (fx= f 0) (print
                    (cat "[PASS] vision AArch64 E2E parity: scalar, neon, dotprod and i8mm"
                         " bit-exact with x86-64 on SigLIP F16 and CLIP Q8_0 layout 1")) nil)

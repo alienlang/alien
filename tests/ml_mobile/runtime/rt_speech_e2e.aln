@@ -6,6 +6,7 @@
 (import rt_ffi_common :as fc)
 (import rt_mini_diff :as md)
 (import rt_ip_control :only (ip-fault))
+(import rt_prefill_env :as pe)
 (import rt_speech_diff :as sdiff)
 
 ;; Public C API declarations mirrored from ext/ml_mobile/ampk.h.
@@ -38,6 +39,7 @@
           ((wm c-ptr) (hist c-ptr) (len u32) (out-hl c-ptr) (out-hn c-ptr)) -> u32)
 (extern-c c-grammar-accept "ampk_whisper_grammar_accept"
           ((wm c-ptr) (hist c-ptr) (cur-len u32) (add c-ptr) (n-add u32)) -> i32)
+(extern-c c-whisper-admit "ampk_whisper_admit" ((m c-ptr) (toks c-ptr) (n i64)) -> i64)
 
 ;; Snapshot committed position, decoder and encoder state into three contiguous words (mlm_abi_pins.aln).
 (def- wb-state ((m int) (dst int)) -> i64 !ffi
@@ -566,6 +568,37 @@
          (t2 (ffi-read-i32 tokp 0)))
     (and (fx= rs (k-err-arg)) (fx= t1 -1) (fx= rd (k-err-arg)) (fx= t2 -1))))
 
+;; Status of ampk_whisper_admit at position pos for n tokens of toks. With stale set, the call must replay the history.
+(def- admit-at ((m int) (toks int) (pos i64) (stale bool) (n i64)) -> i64 !ffi
+  (ffi-write-i32 m 4 pos)
+  (if stale (ffi-write-i32 m 3592 0) 0)
+  (c-whisper-admit m toks n))
+
+;; Whether that status is want and leaves ampk_model.wpg.valid, at 3572 + 20, equal to valid.
+(def- admits-as ((m int) (toks int) (pos i64) (stale bool) (n i64) (want i64) (valid i64)) -> bool !ffi
+  (and (fx= (admit-at m toks pos stale n) want) (fx= (ffi-read-u32 m 3592) valid)))
+
+;; Without its token history (role 7) or its META record, a Whisper model must admit nothing and must not trap. toks holds
+;; the start token and m has committed it. The LP64 offsets are pinned in mlm_abi_pins.aln.
+(def- check-lost-history ((m int) (toks int) (sp int) (tokp int) (err int)) -> bool (!io !ffi)
+  (let* ((hist (ffi-read-ptr m 2232)) (state (ffi-read-i32 m 0)) (pos (ffi-read-i32 m 4)) (valid (ffi-read-i32 m 2476))
+         (lost (lambda ((at i64) (stale bool)) -> bool
+                 (and (admits-as m toks at stale 1 32 0) (admits-as m toks at stale 0 16 0) (admits-as m toks at stale -1 17 0))))
+         (ok (and (fx= pos 1) (not (= hist 0)) (admits-as m toks 0 t 1 0 1)
+                  ;; A cache that already matches the position does not make up for a missing history.
+                  (progn (ffi-write-ptr m 2232 0) (lost 0 nil))
+                  (lost 0 t) (lost 1 t)
+                  (fc/err-is (c-prefill m toks 1 err) err (k-err-arg) "invalid Whisper history")
+                  (progn (ffi-write-i32 m 0 1) (check-sd-arg m sp tokp err))
+                  (fc/err-is (c-sample m sp tokp err) err (k-err-arg) "Whisper header incomplete")
+                  (fc/err-is (c-decode m sp tokp err) err (k-err-arg) "Whisper header incomplete or already at end of text")
+                  (progn (ffi-write-ptr m 2232 hist) (ffi-write-i32 m 0 state) (admits-as m toks 0 nil 1 0 1))
+                  ;; Without META the first token breaks the grammar, and a committed one the history.
+                  (progn (ffi-write-i32 m 2476 0) (admits-as m toks 0 t 1 12 1))
+                  (admits-as m toks 0 t 0 16 1) (admits-as m toks 0 t -1 17 1) (admits-as m toks 1 t 1 32 0))))
+    (ffi-write-ptr m 2232 hist) (ffi-write-i32 m 0 state) (ffi-write-i32 m 4 pos) (ffi-write-i32 m 2476 valid)
+    (and ok (admits-as m toks pos t 0 16 1))))
+
 ;; Run all Whisper prompt-grammar negative cases on an English-only or multilingual model.
 (def- check-grammar-negs ((m int) (info int) (sp int) (tbuf int) (s0 int) (s1 int) (h0 int) (h1 int) (err int)) -> bool (!io !ffi)
   (let* ((aw (wb-audio-window m))
@@ -623,7 +656,8 @@
                  (fx= (c-reset m 1 err) (k-ok))
                  (fx= (ffi-read-u32 m 3592) 0)
                  (check-sd-arg m sp (+ tbuf 4) err)
-                 (fx= (ffi-read-u32 m 3592) 0))))))))
+                 (fx= (ffi-read-u32 m 3592) 0)
+                 (check-lost-history m (progn (ffi-write-i32 tbuf 0 sot) tbuf) sp (+ tbuf 4) err))))))))
 
 ;; Verify 30s -> 5s encode equality (long followed by short == fresh short) and invalid sample counts.
 (def- check-30s-to-5s ((path str) (n-long i64) (n-short i64)) -> bool (!io !ffi)
@@ -805,6 +839,21 @@
         (and (not (fx= sr 0)) (fx= urc 0) (not (= got 0))
              (not (= got 14498345527113276275)) (= got 12742161155006803586) (= got want))))))
 
+;; Report what is wrong with the caller's FP environment around a speech entry point, if anything.
+(def- env-ok ((bad str)) -> bool !io
+  (if (equal bad "") t (progn (print-err (cat "[FAIL] hostile FP environment: " bad)) nil)))
+
+;; Check the caller's FP environment around ampk_audio_encode on a fresh model.
+(def- check-encode-env ((path str)) -> bool (!io !ffi)
+  (let* ((om (fc/xalloc 8)) (buf (fc/xalloc (pe/env-bytes)))
+         (m (if (and (not (= om 0)) (not (= buf 0)) (fx= (open-hosted path 2 om nil) (k-ok))) (ffi-read-ptr om 0) 0))
+         (aw (if (= m 0) 0 (wb-audio-window m))) (pcm (if (fx> aw 0) (fc/xalloc (fx* aw 4)) 0))
+         (ok (and (not (= pcm 0))
+                  (progn (fill-det-pcm pcm aw 324508639) (env-ok (pe/audio-env-error m pcm aw buf))))))
+    (if (= om 0) nil (fc/close-if-open om))
+    (fc/xfree pcm) (fc/xfree buf) (fc/xfree om)
+    ok))
+
 ;; Execute `whisper-state <en> <multi> <30s> <fault> <bad1> ... <bad7>`.
 (def- cmd-whisper-state ((av (list str)) (ac i64)) -> i64 (!io !fs !ffi)
   (let* ((omen (fc/xalloc 8)) (ommu (fc/xalloc 8)) (omb (fc/xalloc 8)) (info (fc/xalloc 36))
@@ -832,11 +881,12 @@
              (progn (print-err "[FAIL] whisper 30s -> 5s encode equality failed") 1))
             ((not (check-failed-encode (nth 2 av) (nth 5 av)))
              (progn (print-err "[FAIL] whisper failed-encode recovery failed") 1))
+            ((not (check-encode-env (nth 2 av))) 1)
             ((not (check-large-role-hash h0))
              (progn (print-err "[FAIL] whisper >256 MiB ENCODER_KV streaming XXH64 regression failed") 1))
             ((not (check-bad-metas-loop (drop-n 6 av) 0 omb opts err hdr4)) 1)
             (t (progn
-                 (print (cat "[PASS] whisper-state: grammar negatives, 30s->5s equality, failed-encode recovery, and "
+                 (print (cat "[PASS] whisper-state: grammar negatives, lost history, 30s->5s equality, failed-encode recovery, hostile FP environment, and "
                              (cat (str (fx- ac 6)) " malformed META tails verified")))
                  0)))))
     (fc/xfree omen) (fc/xfree ommu) (fc/xfree omb) (fc/xfree info)
@@ -937,6 +987,14 @@
                              (fx>= (vad-step-valid mo z512 probp err) 0)
                              (fx= (vad-step-valid mo z512 probp err) p3)))))))))))))))
 
+;; Check the caller's FP environment around ampk_vad_step on m, which keeps NaN weights.
+(def- check-vad-env ((m int) (pcm int)) -> bool (!io !ffi)
+  (let ((buf (fc/xalloc (pe/env-bytes))))
+    (fill-det-pcm pcm 512 77)
+    (let ((ok (env-ok (if (= buf 0) "OOM" (pe/vad-env-error m pcm buf)))))
+      (fc/xfree buf)
+      ok)))
+
 ;; Execute `vad-e2e <biased> <unbiased> <ovf> <steps> <check_alloc>` in O(1) scratch memory: repeatability, 0 hot allocs, faults.
 (def- cmd-vad-e2e ((bp str) (up str) (op str) (steps i64) (chk-a bool)) -> i64 (!io !ffi)
   (let* ((omb (fc/xalloc 8)) (omu (fc/xalloc 8)) (omo (fc/xalloc 8))
@@ -980,7 +1038,7 @@
                                   (run-vad-stream mu pcm probp xxh o2 100 err)))
                        (hu1 (if u-ok (ffi-read-u64 o1 0) 0))
                        (hu2 (if u-ok (ffi-read-u64 o2 0) 0))
-                       (f-ok (and u-ok (= hu1 hu2) (check-vad-faults mb mo pcm z512 xxh o1 probp hb err))))
+                       (f-ok (and u-ok (= hu1 hu2) (check-vad-faults mb mo pcm z512 xxh o1 probp hb err) (check-vad-env mb pcm))))
                   (if f-ok
                     (progn
                       (print (bytes-concat (list "[PASS] vad-e2e sig=" (u64-hex hb1) ":" (u64-hex hu1)

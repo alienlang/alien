@@ -1,6 +1,6 @@
-;;; ext/ml_mobile/ampk_run_s.als -- Model state machines of the AMPK runtime: role binding, prefill, sampling, reset,
-;;; audio, VAD and the read-only accessors. ampk_run.c makes the calls these leaves cannot: reader and token callbacks,
-;;; kernels, the FP-environment bracket and Metal hooks.
+;;; ext/ml_mobile/runtime/ampk_run_s.als -- Model state machines of the AMPK runtime: layout inputs, role binding,
+;;; prefill, sampling, reset, audio, VAD and the read-only accessors. ampk_run.c makes the calls these leaves cannot:
+;;; reader callbacks, kernels, the FP-environment bracket and Metal hooks.
 ;;;
 ;;; A status is a message number of ampk_run.c in bits 0..7 (0 for success) plus the roles to clear from bit 8 up, where
 ;;; role 0 stands for Region 3. C clears them because Region 3 can hold hundreds of megabytes.
@@ -48,11 +48,12 @@
   (ffi_emb_dim u32) (metal_ctx c-ptr) (metal_active u32) (metal_obj_created u32) (metal_stats RunStats))
 
 ;; Vision workspace for a square edge, including 64-byte-aligned coefficients, row ring and input row.
-(def ampk_open_vis_ws ((s i64)) -> i64
+(def- run-vis-ws ((s i64)) -> i64
   (if (<= s 0) (return 0))
   (let* ((k i64 (+ (udiv 16384 s) 1)) (km i64 (if (< k 5) 5 k)))
     (return (+ (+ (* 2 (bit-and (+ (* 4 s) 63) -64)) (bit-and (+ (* 4 (* s km)) 63) -64))
                (+ (bit-and (+ (* 4 km) 63) -64) (+ (bit-and (+ (* 3 (* s km)) 63) -64) 12288))))))
+(def ampk_open_vis_ws ((s i64)) -> i64 (return (call-leaf run-vis-ws s)))
 
 ;; View an address stored in the model as 32-bit words.
 (def- run-words ((addr i64)) -> (values (ptr u32 mut) i64)
@@ -73,6 +74,24 @@
       (ptr-put-u32! dst i (if (< i n) (ptr-load-u32 src i) 0))
       (set! i (+ i 1))))
   (return result))
+
+;; Fill the zeroed size words of ampk_open_layout from a validated prefix: the six sections, Region 0, the vocabulary
+;; index of a Llama merge tokenizer, the vision workspace and the stack or retained bytes. C fills words 7, 8 and 11.
+(def ampk_run_sizes ((pi (slice u8)) (out (slice u8 mut)) (region0 i64) (stack i64)) -> i64
+  (if (or (< (len pi) (sizeof RunPrefix)) (< (len out) 104)) (return 0))
+  (let ((i i64 (offsetof RunPrefix s0)) (end i64 (+ (offsetof RunPrefix s0) (* 32 (load-u32 pi (offsetof RunPrefix count))))))
+    (while (and (< i end) (< i (offsetof RunPrefix i0)))
+      (let ((kind i64 (- (load-u32 pi i) 1)))
+        (if (u< kind 6) (put-u64! out (* 8 kind) (load-u64 pi (+ i 16)))))
+      (set! i (+ i 32))))
+  (put-u64! out 48 region0)
+  (put-u64! out 96 stack)
+  (let-mv ((meta (ptr u32 mut)) (z i64)) (call-leaf run-words (field-get RunPrefix meta pi 0))
+    (let ((vocab i64 (ptr-load-u32 meta 16)))
+      (if (and (!= (load-u64 out 40) 0) (= (ptr-load-u32 meta 1) 1) (!= (ptr-load-u32 meta 41) 0) (<= vocab 262144))
+        (put-u64! out 72 (* 4 vocab))))
+    (if (= (ptr-load-u32 meta 0) 4) (put-u64! out 80 (call-leaf run-vis-ws (ptr-load-u32 meta 24)))))
+  (return 1))
 
 ;; Reset grammar caches and return the caller's status. A nonzero mask also clears state and committed_pos.
 ;; The caller passes -1 to preserve enc_state.
@@ -105,14 +124,6 @@
       (set! r (+ r 8))))
   (return (call-leaf run-clear m 0 0)))
 
-;; The grammar cache follows committed history. Start it over when a rollback left it behind.
-(def ampk_run_sync ((m (slice u8 mut))) -> i64
-  (if (and (>= (len m) (sizeof RunModel))
-           (or (= (field-get RunGrammar valid m (offsetof RunModel wpg)) 0)
-               (!= (field-get RunGrammar len m (offsetof RunModel wpg)) (field-get RunModel committed_pos m 0))))
-    (call-leaf run-clear m 0 -1))
-  (return 0))
-
 ;; Share the STEP and encoder gates. Mode 0 resets to arg tokens, mode 1 admits a prefill of arg tokens,
 ;; and mode 2 admits sampling or decoding with arg indicating valid output arguments.
 (def- run-admit ((m (slice u8 mut)) (arg i64) (decode i64) (mode i64)) -> i64
@@ -143,9 +154,19 @@
         (if (or (!= state 1) (= arg 0) (and (!= decode 0) (>= pos ctx))) (return (+ 14 decode))))))
   (return 0))
 
-;; Whether n more tokens fit after the committed ones.
-(def ampk_run_prefill ((m (slice u8 mut)) (n i64)) -> i64
-  (return (call-leaf run-admit m n 0 1)))
+;; Whether toks[0..n) fit after the committed tokens and belong to the vocabulary. Null tokens are reported first, even
+;; for a null model.
+(def ampk_run_prefill ((m (slice u8 mut)) (toks (ptr u32)) (n i64)) -> i64
+  (if (ptr-null? toks) (return 10))
+  (let ((bad i64 (call-leaf run-admit m n 0 1)) (i i64 0))
+    (if (!= bad 0) (return bad))
+    (let-mv ((meta (ptr u32 mut)) (z i64))
+        (call-leaf run-words (field-get RunPrefix meta m (offsetof RunModel pi)))
+      (let ((vocab i64 (ptr-load-u32 meta 16)))
+        (while (< i n)
+          (if (>= (ptr-load-u32 toks i) vocab) (return 11))
+          (set! i (+ i 1))))))
+  (return 0))
 
 ;; Commit n tokens with their grammar state after STEP returned rc, or poison the model.
 (def ampk_run_commit ((m (slice u8 mut)) (n i64) (rc i64)) -> i64
@@ -166,6 +187,18 @@
 ;; Admit sampling or decoding before C replays the Whisper grammar.
 (def ampk_run_ready ((m (slice u8 mut)) (args i64) (decode i64)) -> i64
   (return (call-leaf run-admit m args decode 2)))
+
+;; Whether Metal may pick the largest logit: it is active, no mask applies and the valid sampling arguments s are greedy
+;; without a penalty. The sampler reports invalid ones, and an empty vocabulary.
+(def ampk_run_greedy ((m (slice u8)) (s (slice u8))) -> i64
+  (if (or (< (len m) (sizeof RunModel)) (< (len s) 48)) (return 0))
+  (let-mv ((meta (ptr u32 mut)) (z i64))
+      (call-leaf run-words (field-get RunPrefix meta m (offsetof RunModel pi)))
+    (let ((min i64 (load-u64 s 24)) (vocab i64 (ptr-load-u32 meta 16)))
+      (return (if (and (!= (field-get RunModel metal_active m 0) 0) (= (field-get RunModel logit_mask m 0) 0)
+                       (= (shl (load-u64 s 0) 1) 0) (= (load-u64 s 32) 0x3FF0000000000000)
+                       (!= vocab 0) (<= (load-u32 s 8) vocab) (u< (- (load-u64 s 16) 1) 0x3FF0000000000000)
+                       (or (= (shl min 1) 0) (u<= min 0x3FF0000000000000))) 1 0)))))
 
 ;; Keep the first keep tokens. Logits stay invalid until the next prefill.
 (def ampk_run_reset ((m (slice u8 mut)) (keep i64)) -> i64

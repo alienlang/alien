@@ -218,13 +218,13 @@
       (cond
         ((equal tag "run")
          (cons (cat (if apple "_" "") "ampk_open_vis_ws")
-               (map-prefix p (list "audio" "audio_end" "commit" "init" "kv" "prefill" "profile" "ready" "reset" "sync"
-                                   "vad" "vad_end" "vad_reset" "vocab"))))
+               (map-prefix p (list "audio" "audio_end" "commit" "greedy" "init" "kv" "prefill" "profile" "ready" "reset"
+                                   "sizes" "vad" "vad_end" "vad_reset" "vocab"))))
         ((equal tag "xxh64") (list (cat p "final") (cat p "init") (cat p "update")))
         ((equal tag "tok") (list (cat p "build_vocab_idx") (cat p "token_span") (cat p "tokenize") (cat p "validate")))
         (t (let ((w (cat (if apple "_" "") "ampk_whisper_")))
              (append (if (equal tag "whisper") (list (cat (if apple "_" "") "ampk_exec_logit_rules")) nil)
-                     (list (cat w "grammar_accept") (cat w "grammar_state") (cat w "grammar_step") (cat w "meta_check"))))))))
+                     (list (cat w "admit") (cat w "grammar_accept") (cat w "grammar_state") (cat w "grammar_step") (cat w "meta_check"))))))))
 
   ;; -g counts hidden globals too: visibility alone does not prevent a static link collision.
   (def- check-names ((nm str) (obj str) (tag str) (apple bool)) -> bool (!io !exec)
@@ -418,8 +418,9 @@
 
   ;; The shipped FP Whisper object has exactly this many unreachable instructions. 8c33e7dd shared cold trap paths (77 to 34).
   ;; e0719759 inlined wh_p32 into wh_space, so two address guards on a zero-extended i32 can never fire (34 to 32).
+  ;; wh_track and ampk_whisper_admit each add one guard (32 to 34).
   ;; Keep the cap equal to the live count, or the canary below fails. Lower it when guards are removed.
-  (def- wasm-trap-cap () -> i64 32)
+  (def- wasm-trap-cap () -> i64 34)
 
   ;; A missing count means the disassembly was not decoded, so it fails as well.
   (def- wasm-traps-ok ((dis str)) -> bool

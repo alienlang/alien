@@ -176,15 +176,16 @@
         1)))
 
   ;; Build pure-Alien rt_speech_e2e.aln, the allocation counters and freestanding Typed Alien-S open_native_{fits,proc}.o; returns (status . rt-obj).
-  (def build-rt-speech-obj ((rt-sp str) (counters str) (open-aln str) (metal-aln str) (dir str)) -> (pair i64 str) (!io !fs-ro !exec)
+  (def build-rt-speech-obj ((rt-sp str) (counters str) (fenv str) (open-aln str) (metal-aln str) (dir str)) -> (pair i64 str) (!io !fs-ro !exec)
     (let ((tgt (tc/host-alien-target)))
       (if (equal tgt "")
         (cons (tc/skip "speech Whisper E2E parity: unsupported host target for Alien native object link") "")
         (let* ((obj (cat dir "/rt_speech_e2e.o"))
                (_ (tc/counters-obj counters tgt dir))
+               (_f (tc/fenv-obj fenv tgt dir))
                (r0 (tc/build-open-native-pair open-aln metal-aln tgt dir))
                (r (if (fx= (at r0 0) 0)
-                    (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
+                    (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname fenv) "-O2" "--strict-types" "--verify-ir"
                                        "--caps" "ffi,io,fs" "--target" tgt
                                        "--file" rt-sp "--out-obj" obj) "")
                     r0)))
@@ -207,7 +208,7 @@
                  c1)))
       (if (fx= (at c2 0) 0)
         (append (tc/open-native-objs shared)
-                (list dp i8 fenv (tc/counters-path shared)))
+                (list dp i8 fenv (tc/counters-path shared) (cat shared "/fenv_hostile.aln-" (tc/host-alien-target) ".o")))
         (progn (print-err (cat "[FAIL] speech aux build " (cat tag (cat ": " (at c2 2))))) nil))))
 
   ;; The suite pools whole compiler variants, so the compiler driver runs

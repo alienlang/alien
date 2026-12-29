@@ -813,8 +813,8 @@
 ;; ---- Text operators (--text-ops) ----
 
 (extern-c c-dot-f32 "ampk_dot_f32_scalar" ((w c-ptr) (x c-ptr) (n u64)) -> f32)
-(extern-c c-dot-f32-mt "ampk_dot_f32_mt" ((w c-ptr) (xs c-ptr) (m i64) (n i64) (out c-ptr)) -> i64)
-(extern-c c-dot-f32-4x4 "ampk_dot_f32_4x4" ((ws c-ptr) (xs c-ptr) (n i64) (out c-ptr)) -> i64)
+(extern-c c-gemm "ampk_gemm_f32_rows"
+  ((w c-ptr) (bias c-ptr) (xs c-ptr) (ys c-ptr) (m i64) (n i64) (o i64) (end i64)) -> i64)
 (extern-c c-exec-ops "ampk_exec_ops" ((m c-ptr) (r c-ptr) (pos u32) (n u32) (terminal i32)) -> i32)
 (extern-c c-exec-step "ampk_exec_step" ((m c-ptr) (pos u32) (n u32) (terminal i32)) -> i32)
 (extern-c c-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
@@ -880,35 +880,48 @@
   (if (fx>= k m) 0
     (progn (ffi-write-ptr ps (fx* k 8) (ffi-ptr-add x (fx* (fx* k n) 4))) (fill-rows ps x n (fx+ k 1) m))))
 
-;; One-row dot product as binary32 bits, from the tier kernel.
-(def- dot-bits ((w int) (x int) (n i64)) -> i64 (!ffi) (f64->f32-bits (c-dot-f32 w x n)))
+;; The GEMM test has 6 weight rows and stores columns 1 to 5 of 8 in each output row. Word c of the row at out for the
+;; activation row x: a single dot plus the bias unless bias is 0, or the fill outside the stored columns.
+(def- cell-ok ((w int) (bias int) (x int) (n i64) (out int) (c i64)) -> bool (!ffi)
+  (fx= (ffi-read-u32 out (fx* c 4))
+       (if (or (fx< c 1) (fx> c 5)) 2779096485
+         (let ((v (c-dot-f32 (ffi-ptr-add w (fx* (fx* c n) 4)) x n)))
+           (f64->f32-bits (if (= bias 0) v (f64+ v (f32-bits->f64 (ffi-read-u32 bias (fx* c 4))))))))))
 
-;; Compare out[k..m) with single dots of w. Row k of x starts at x + 4 * k * n.
-(def- dots-equal ((w int) (x int) (n i64) (out int) (k i64) (m i64)) -> bool (!ffi)
-  (or (fx>= k m)
-      (and (fx= (ffi-read-u32 out (fx* k 4)) (dot-bits w (ffi-ptr-add x (fx* (fx* k n) 4)) n))
-           (dots-equal w x n out (fx+ k 1) m))))
+;; Words k to 8 * m of the output rows.
+(def- gemm-cells-ok ((w int) (bias int) (x int) (n i64) (out int) (k i64) (m i64)) -> bool (!ffi)
+  (or (fx>= k (fx* m 8))
+      (let ((i (fxshr k 3)))
+        (and (cell-ok w bias (ffi-ptr-add x (fx* (fx* i n) 4)) n (ffi-ptr-add out (fx* i 32)) (fxand k 7))
+             (gemm-cells-ok w bias x n out (fx+ k 1) m)))))
 
-;; Rows r to 4 of a 4 by 4 tile of the rows of x with themselves.
-(def- tile-equal ((x int) (n i64) (out int) (r i64)) -> bool (!ffi)
-  (or (fx= r 4)
-      (and (dots-equal (ffi-ptr-add x (fx* (fx* r n) 4)) x n (ffi-ptr-add out (fx* r 16)) 0 4)
-           (tile-equal x n out (fx+ r 1)))))
+;; One GEMM of the rows that xs and ys point to, into a filled output.
+(def- gemm-ok ((w int) (bias int) (x int) (xs int) (out int) (ys int) (n i64) (m i64)) -> bool (!ffi)
+  (progn (ffi-memset out 165 (fx* m 32))
+         (and (fx= (c-gemm w bias xs ys m n 1 6) 0) (gemm-cells-ok w bias x n out 0 m))))
 
-;; One length: 1 to 5 activation rows with a guard word, the 4 by 4 tile, and a result that overwrites its only row.
+;; Status of the GEMM with an infinite first weight in row r. Only rows 1 to 5 count.
+(def- gemm-inf ((w int) (xs int) (ys int) (n i64) (m i64) (r i64)) -> i64 (!ffi)
+  (let* ((o (fx* (fx* r n) 4)) (old (ffi-read-u32 w o)) (_ (ffi-write-i32 w o 2139095040))
+         (rc (c-gemm w 0 xs ys m n 1 6)))
+    (ffi-write-i32 w o old)
+    rc))
+
+;; One length with 1 to 5 activation rows: no bias, a bias, a result that is not finite, and one that overwrites the only
+;; activation row.
 (def- dots-ok ((n i64) (m i64) (rng i64)) -> bool (!ffi)
   (if (fx> m 5) t
-    (let* ((w (xalloc (fx+ 4 (fx* n 4)))) (x (xalloc (fx+ 4 (fx* (fx* m n) 4)))) (ps (xalloc (fx* m 8)))
-           (out (xalloc 68)) (r1 (fill-x-f32 x 0 (fx* m n) (fill-x-f32 w 0 n rng)))
-           (_ (progn (fill-rows ps x n 0 m) (ffi-memset out 165 68) (c-dot-f32-mt w ps m n out)))
-           (ok (and (dots-equal w x n out 0 m) (fx= (ffi-read-u32 out (fx* m 4)) 2779096485)))
-           (ok4 (or (not (fx= m 4))
-                    (progn (c-dot-f32-4x4 ps ps n out)
-                           (and (tile-equal x n out 0) (fx= (ffi-read-u32 out 64) 2779096485)))))
-           (want (dot-bits w x n))
-           (ok1 (or (not (fx= m 1)) (progn (c-dot-f32-mt w ps 1 n x) (fx= (ffi-read-u32 x 0) want)))))
-      (free-all (list w x ps out))
-      (and ok ok4 ok1 (dots-ok n (fx+ m 1) r1)))))
+    (let* ((w (xalloc (fx+ 4 (fx* n 24)))) (x (xalloc (fx+ 4 (fx* (fx* m n) 4)))) (bias (xalloc 24)) (xs (xalloc (fx* m 8)))
+           (ys (xalloc (fx* m 8))) (out (xalloc (fx* m 32)))
+           (r1 (fill-x-f32 bias 0 6 (fill-x-f32 x 0 (fx* m n) (fill-x-f32 w 0 (fx* 6 n) rng))))
+           (_ (progn (fill-rows xs x n 0 m) (fill-rows ys out 8 0 m)))
+           (ok (and (gemm-ok w 0 x xs out ys n m) (gemm-ok w bias x xs out ys n m)
+                    (or (fx= n 0)
+                        (and (fx= (gemm-inf w xs ys n m 0) 0) (fx= (gemm-inf w xs ys n m 1) 5) (fx= (gemm-inf w xs ys n m 5) 5)))))
+           (want (f64->f32-bits (c-dot-f32 w x n)))
+           (ok1 (or (not (fx= m 1)) (progn (c-gemm w 0 xs xs 1 n 0 1) (fx= (ffi-read-u32 x 0) want)))))
+      (free-all (list w x bias xs ys out))
+      (and ok ok1 (dots-ok n (fx+ m 1) r1)))))
 
 ;; Every length of a list.
 (def- dot-lengths-ok ((ns (list i64)) (rng i64)) -> bool (!ffi)
@@ -1251,7 +1264,7 @@
     (fill-x-f32 r2 0 16 (fill-x-f32 w 0 16 5))
     (ffi-write-i32 out 0 7)
     (and (fx= (c-exec-step (TextModel-m t) 0 1 0) 0) (fx= (ffi-read-u32 out 0) 7)
-         (fx= (c-exec-step (TextModel-m t) 0 1 1) 0) (fx= (ffi-read-u32 out 0) (dot-bits w r2 16)))))
+         (fx= (c-exec-step (TextModel-m t) 0 1 1) 0) (fx= (ffi-read-u32 out 0) (f64->f32-bits (c-dot-f32 w r2 16))))))
 
 ;; Stand in for each dot kernel: count its calls in the first word of the weights it is given.
 (def- count-dot ((w int) (_a int) (_n int)) -> f64 (!ffi)
@@ -1330,7 +1343,7 @@
 (def- run-text-ops () -> i64 (!io !ffi)
   (let* ((t (text-model))
          (ok (and (text-check (dot-lengths-ok (list 0 1 3 4 7 8 9 12 15 16 17 31 33 63 64 65 201 513) 77)
-                              "binary32 dots differ from single dots")
+                              "binary32 GEMM differs from single dots")
                   (text-check (half-ok t 40) "40-lane binary16 MATMUL batches differ from single rows")
                   (text-check (half-ok t 44) "44-lane binary16 MATMUL batches differ from single rows")
                   (text-check (half-lengths-ok t (list 1 3 7 8 9 40 255 256 257 264 515 640) 99)
@@ -1348,7 +1361,7 @@
                   (text-check (fusion-ok t) "MATMUL fusion"))))
     (free-all (text-parts t))
     (if ok
-      (progn (print "[PASS] text-ops: dot tails and aliases, binary16 batches and encodings, attention, LOGITS and fusion") 0)
+      (progn (print "[PASS] text-ops: GEMM tails, bias, bounds and aliases, binary16 batches and encodings, attention, LOGITS and fusion") 0)
       1)))
 
 ;; Print CLI usage and return exit status 2.

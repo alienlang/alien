@@ -51,6 +51,7 @@
         (cons "metal-bridge" (list "tests/ml_mobile/common/mlm_metal_bridge.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
+        (cons "fenv" (list "tests/ml_mobile/harness/fenv_hostile.aln"))
         (cons "open-native" (list "ext/ml_mobile/open/ampk_open_layout_s.als"))
         (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_s.als"))))
 
@@ -87,7 +88,7 @@
          (cl (if (null cl-opt) "" cl-opt))
          (b (build-runtime-bins (input-of "open-native") (input-of "metal-native") (input-of "rt-al")
                                 (input-of "rt-st") (input-of "rt-hot") (input-of "pool-cb")
-                                (input-of "interpose") (input-of "counters") cl gcc-opt tgt (null gap) dir)))
+                                (input-of "interpose") (input-of "counters") (input-of "fenv") cl gcc-opt tgt (null gap) dir)))
     (if (or (equal cl "")
             (and (not (equal tgt ""))
                  (or (not (car (rtbins-main b))) (not (car (rtbins-main-ub b))) (not (car (rtbins-state b)))
@@ -179,7 +180,7 @@
                     (cons 0 (cons "" ""))))
              (fa64 (if has-al
                      (run-a64-e2e (input-of "a64-aln") (input-of "mem")
-                                  (input-of "io") (input-of "open-native") (input-of "metal-native")
+                                  (input-of "io") (input-of "fenv") (input-of "open-native") (input-of "metal-native")
                                   llama-p llama2-p q8kv-p kq3-p g5f-p g5q-p merge-p
                                   sig-a sig-b sig-k (car (cdr rg5)) (cdr (cdr rg5)) dir)
                      0))

@@ -2,6 +2,7 @@
 ;;; parity driver (linked with the freestanding startup + the "meta" probe of mlm_c_probes.aln, under qemu-aarch64).
 
 (import rt_a64_common :as a)
+(import rt_prefill_env :as pe)
 
 ;; Direct AMPK vision C API declaration (ext/ml_mobile/ampk.h).
 (extern-c x-image-embed "ampk_image_embed"
@@ -46,11 +47,26 @@
                     (embed-set m img st out-emb out-dim s (fx+ k 1)))
                   nil)))))))))
 
-;; Freestanding AArch64 vision E2E entry point (usage: vision_a64 <pkg> <tier>).
+;; Check the caller's FPCR and FPSR around ampk_image_embed.
+(def- run-check-env ((pkg str)) -> i64 (!io !fs !ffi)
+  (let* ((own (a/c-slab-new 4194304)) (img (a/c-guarded 2745)) (buf (a/c-buf-alloc (pe/env-bytes)))
+         (m (if (or (= own 0) (= img 0) (= buf 0)) 0 (a/c-open-pkg pkg (a/c-find-tier "neon") own)))
+         (bad (if (= m 0) "open failed"
+                (progn (det-rgb-loop img 183 15 183 0 0 1) (pe/image-env-error m img 61 15 buf)))))
+    (a/c-buf-free buf (pe/env-bytes))
+    (a/c-guarded-free img 2745)
+    (a/c-slab-free own)
+    (if (equal bad "")
+      (progn (print "[PASS] a64-vision-env success=restored early-error=kept late-error=restored") 0)
+      (progn (print-err (cat "[FAIL] a64 hostile FP environment: " bad)) 1))))
+
+;; Freestanding AArch64 vision E2E entry point (usage: vision_a64 <pkg> <tier> | --check-env <pkg>).
 (def main () -> i64 (!io !fs !ffi)
   (let ((av (sys-argv)))
-    (if (not (fx= (len av) 3))
-      (progn (print-err "usage: vision_a64 <pkg> <tier>") 2)
+    (cond
+      ((not (fx= (len av) 3)) (progn (print-err "usage: vision_a64 <pkg> <tier>") 2))
+      ((equal (a/nth-str av 1) "--check-env") (run-check-env (a/nth-str av 2)))
+      (t
       (let* ((pkg (a/nth-str av 1))
              (tname (a/nth-str av 2))
              (tr (a/c-find-tier tname))
@@ -76,4 +92,4 @@
         (a/c-slab-free own)
         (a/c-free-bufs (list (cons sig 8) (cons out-dim 4) (cons out-emb 8) (cons st 128)))
         (a/c-guarded-free img 65536)
-        rc))))
+        rc)))))

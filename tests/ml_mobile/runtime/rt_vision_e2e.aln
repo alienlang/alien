@@ -6,6 +6,7 @@
 (import rt_ffi_common :as fc)
 (import rt_mini_diff :as md)
 (import rt_ip_control :only (ip-fault))
+(import rt_prefill_env :as pe)
 (import rt_vision_diff :as vdiff)
 
 ;; C API declarations mirrored from ext/ml_mobile/ampk.h and shared mlm_abi_pins.aln.
@@ -401,6 +402,14 @@
             (d1 (ffi-read-i32 out-d 0)))
         (and (fx= rc (k-err-nonfinite)) (= e1 16) (fx= d1 -7) (not (fx= (wb-vis-emb-zero fm) 0)))))))
 
+;; Check the caller's FP environment around ampk_image_embed on m, which keeps NaN weights.
+(def- check-env ((m int) (img int)) -> bool (!io !ffi)
+  (let ((buf (fc/xalloc (pe/env-bytes))))
+    (fill-det-rgb img 61 15 183 1)
+    (let ((bad (if (= buf 0) "OOM" (pe/image-env-error m img 61 15 buf))))
+      (fc/xfree buf)
+      (if (equal bad "") t (progn (print-err (cat "[FAIL] hostile FP environment: " bad)) nil)))))
+
 ;; Execute `vision-fault <nan-pkg> <good-pkg>`: verifies poisoned EMBEDDING_OUT clears and sentinels stay intact on NONFINITE + good-model recovery.
 (def- cmd-vision-fault ((fault-pkg str) (good-pkg str)) -> i64 (!io !ffi)
   (let* ((out-f (fc/xalloc 8)) (out-g (fc/xalloc 8)) (img (fc/xalloc 65536)) (eb (fc/xalloc 65536))
@@ -421,7 +430,8 @@
                  (progn (print-err "[FAIL] vision-fault expected NONFINITE + untouched sentinels + zeroed EMBEDDING_OUT") 1))
                 ((not (fx= rc-e (k-ok)))
                  (progn (print-err (cat "[FAIL] vision-fault good model failed rc=" (str rc-e))) 1))
-                (t (progn (print "[PASS] vision-fault: NaN weight -> NONFINITE, sentinels intact, poisoned EMBEDDING_OUT zeroed, subsequent embed ok") 0)))))
+                ((not (check-env gm img)) 1)
+                (t (progn (print "[PASS] vision-fault: NaN weight -> NONFINITE, sentinels intact, poisoned EMBEDDING_OUT zeroed, subsequent embed ok, hostile FP environment restored") 0)))))
     (if alloc-ok (progn (fc/close-if-open out-g) (fc/close-if-open out-f)) 0)
     (fc/xfree out-f) (fc/xfree out-g) (fc/xfree img) (fc/xfree eb) (fc/xfree meta)
     (fc/xfree out-e) (fc/xfree out-d) (fc/xfree err)

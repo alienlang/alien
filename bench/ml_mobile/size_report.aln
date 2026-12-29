@@ -416,7 +416,7 @@
 ;; Build argv for compiling one integer or Whisper leaf in shipping size mode with IR verification.
 (def- wt-one-cmd ((target str) (minos str) (name str) (out str)) -> (list str)
   (let* ((source (cond
-                   ((equal name "run") (list "ext/ml_mobile/ampk_run_s.als"))
+                   ((equal name "run") (list "ext/ml_mobile/runtime/ampk_run_s.als"))
                    ((equal name "xxh64") (list "ext/ml_mobile/ampk_xxh64_e11_s.als"))
                    ((equal name "whisper") (list "ext/ml_mobile/ampk_whisper_s.als" "--allow-fp-simd"))
                    (t (list "ext/ml_mobile/leaves/ampk_tok_e9_s.als"))))
@@ -432,7 +432,7 @@
 
 ;; What the speech and vision component lines say about the code they share outside the attention leaf.
 (def- encoder-share-note () -> str
-  "; excludes the shared encoder kernels and full attention pool adapter in ampk_run.c)")
+  "; excludes the shared encoder dispatch and full attention pool adapter in ampk_run.c)")
 
 ;; Standalone component links repeat the tokenizer and full attention leaves. Their sizes do not add up.
 (def- component-label ((name str)) -> str
@@ -650,7 +650,7 @@
                            " bytes (stripped .so)"))
                (emit-a64-comps cm lm tsecs (cdr cps)))))))
 
-;; Read the symbol sizes of the two shared encoder kernels and the two functions of the attention adapter.
+;; Read the symbol sizes of the shared encoder dispatch and the two functions of the attention adapter.
 (def- encoder-symbol-bytes ((lines (list str)) (names (list str)) (total i64) (seen i64)) -> i64
   (cond
     ((fx= seen (len names)) total)
@@ -663,10 +663,10 @@
                -1))
            (encoder-symbol-bytes (cdr lines) names total seen))))))
 
-;; Emit the shared encoder kernels and attention pool adapter size measured in parallel.
+;; Emit the shared encoder dispatch and attention pool adapter size measured in parallel.
 (def- emit-encoder-share ((plan A64Plan) (cm SrMap) (lm SrMap) (tsecs i64)) -> i64 (!io)
   (let ((er (res-lookup cm (a64plan-enc-id plan)))
-        (names (list "ampk_gemm_f32_4x4_tile" "ampk_exec_encoder_common_op" "ampk_full_attn" "fa_worker")))
+        (names (list "ampk_exec_encoder_common_op" "ampk_full_attn" "fa_worker")))
     (cond
       ((not (fx= (at er 1) 0))
        (print-err (cat "[FAIL] size_report a64 component encoder-share: " (job-fail-reason er tsecs))) 1)
@@ -675,7 +675,7 @@
       (t (let* ((nr (res-lookup lm (a64plan-enc-nm-id plan)))
                 (bytes (if (fx= (at nr 1) 0) (encoder-symbol-bytes (s/split-lines (at nr 2)) names 0 0) -1)))
            (if (fx> bytes 0)
-             (progn (print (cat "[INFO] component linux-aarch64 encoder-share (shared encoder kernels and full "
+             (progn (print (cat "[INFO] component linux-aarch64 encoder-share (shared encoder dispatch and full "
                                 "attention pool adapter in ampk_run.c): " (str bytes) " bytes (function symbols)")) 0)
              (progn (print-err (cat "[FAIL] size_report a64 component encoder-share: "
                                     (if (fx= (at nr 1) 0) "failed to parse nm output" (job-fail-reason nr tsecs)))) 1)))))))

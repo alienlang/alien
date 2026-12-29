@@ -255,8 +255,7 @@
 
   ;; The Wave 6 vision entry points.
   (def- vision-entry-exports () -> (list str)
-    (list "--export=ampk_image_embed" "--export=ampk_exec_image_embed" "--export=ampk_image_embed_rows"
-          "--export=ampk_exec_image_encode"))
+    (list "--export=ampk_image_embed" "--export=ampk_exec_image_encode"))
 
   ;; The wasm-ld exports of the standalone vision profile: the text set, the vision entry points and full attention.
   (def wasm-vision-exports () -> (list str)

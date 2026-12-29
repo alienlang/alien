@@ -3,7 +3,7 @@
 (ml-mobile-pin
   (lean-version "4.36.0")
   (prefix-sha256 "f77a0e56598f28a279087cb985dac7cfb6d74aedb235d681c3cb3b33285e6b22")
-  (piece-sha256 "cdc5e8b624975ae606445b1ee9771e8f7f00b07dfc601826cade629704d9723c")
+  (piece-sha256 "0f961006d7c6d023dc68ef51b46dfc02d6c6d8f70655d492785298e788b50034")
   (lean-file "bench/verify/ml_mobile/MlMobileVisionTypedProofs.lean")
   (vector-harness "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
   (pinned-constants

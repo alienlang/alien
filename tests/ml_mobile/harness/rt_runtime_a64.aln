@@ -1,12 +1,13 @@
 ;;; tests/ml_mobile/harness/rt_runtime_a64.aln -- Pure-Alien freestanding AArch64 whole-model E2E bit-exact
 ;;; parity driver (linked with the freestanding startup + the "meta" probe of mlm_c_probes.aln, under qemu-aarch64). Verifies tier
-;;; layout-1 Q4_0/Q8_0, F16 4x2 and F32 4x4 GEMM tiles, and expdiff_row_f32 inside ampk_fenv_enter/ampk_fenv_leave
+;;; layout-1 Q4_0/Q8_0, F16 4x2 tiles and the F32 GEMM, and expdiff_row_f32 inside ampk_fenv_enter/ampk_fenv_leave
 ;;; brackets (hostile-FPCR test runs with zero FP ops outside the bracket), then runs prefill(68) +
 ;;; 3 decodes + reset(0) + 68*append.
 
 (import ml.bin_codec :as bc)
 (import rt_a64_common :as a)
 (import rt_f32_abi :as f32)
+(import rt_prefill_env :as pe)
 
 ;; Direct AMPK runtime & fenv C API declarations (ext/ml_mobile/include/ampk_fenv.h, ampk_kernels.h, ampk_rt_internal.h).
 (extern-c x-fenv-enter "ampk_fenv_enter" ((saved c-ptr)) -> void)
@@ -18,7 +19,8 @@
 (extern-c x-q8-mt-sc "ampk_dot_q8_0_l1_mt_a8_32_scalar"
           ((q c-ptr) (s c-ptr) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> u64)
 (extern-c x-exec-ops "ampk_exec_ops" ((m c-ptr) (r c-ptr) (pos u32) (n u32) (terminal i32)) -> i32)
-(extern-c x-dot-f32-4x4 "ampk_dot_f32_4x4" ((wp c-ptr) (xp c-ptr) (n u64) (out c-ptr)) -> i64)
+(extern-c x-gemm "ampk_gemm_f32_rows"
+          ((w c-ptr) (bias c-ptr) (xs c-ptr) (ys c-ptr) (m i64) (n i64) (o i64) (end i64)) -> i64)
 (extern-c x-expdiff-row "ampk_expdiff_row_f32" ((sc c-ptr) (m-t f64) (tlen i64)) -> i64)
 (extern-c x-tokenize "ampk_tokenize"
   ((m c-ptr) (txt c-str) (len u64) (flags u32) (out c-ptr) (cap i32) (out-n c-ptr) (err c-ptr)) -> i32)
@@ -216,16 +218,16 @@
 ;; Activation row tk of a 4-token tile. The fourth pointer repeats row 0.
 (def- tok-row ((x int) (tk i64)) -> int !ffi (ffi-ptr-add x (fx* (if (fx= tk 3) 0 tk) 512)))
 
-;; Verify 4x4 tile outputs at out against single dots: F16 rows of n at w with weight rows contiguous, or, when w is 0,
-;; F32 rows of x with activation rows contiguous.
+;; Verify 4x4 outputs at out against single dots, one activation row after another: F16 rows of n at w, or, when w is 0,
+;; F32 rows of n at x. Weight rows are contiguous.
 (def- chk-tile-cells ((sv int) (w int) (x int) (out int) (n i64) (i i64)) -> bool !ffi
   (if (fx= i 16)
     t
     (let ((r (fxshr i 2)) (xt (tok-row x (if (= w 0) (fxand i 3) (mod (fxand i 3) 3)))))
       (x-fenv-enter sv)
-      (let ((want (if (= w 0) (f32/word (x-dot-f32 (tok-row x r) xt n)) (f32/word (c-dot-f16 (ffi-ptr-add w (fx* (fx* r n) 2)) xt n)))))
+      (let ((want (if (= w 0) (f32/word (x-dot-f32 (ffi-ptr-add x (fx* (fx* r n) 4)) xt n)) (f32/word (c-dot-f16 (ffi-ptr-add w (fx* (fx* r n) 2)) xt n)))))
         (x-fenv-leave sv)
-        (if (fx= (ffi-read-u32 out (fx* (if (= w 0) i (fx+ (fx* (fxand i 3) 4) r)) 4)) want) (chk-tile-cells sv w x out n (fx+ i 1)) nil)))))
+        (if (fx= (ffi-read-u32 out (fx* (fx+ (fx* (fxand i 3) 4) r) 4)) want) (chk-tile-cells sv w x out n (fx+ i 1)) nil)))))
 
 ;; Write (offset . word) fields at p.
 (def- put-words ((p int) (fs (list (pair i64 i64)))) -> i64 !ffi
@@ -235,7 +237,7 @@
 ;; rows and one of a single row. The third result repeats as the fourth. x is the arena, and out lies at an offset from
 ;; it. test_abi_pins.aln pins every offset. Every address has the tag of an Android heap pointer.
 (def- fill-f16-tile ((w int) (x int) (out int) (n i64)) -> bool !ffi
-  (let* ((raw (a/c-buf-alloc 4608)) (m (a/c-tagged raw)) (plan (ffi-ptr-add m 3840)) (mem (ffi-ptr-add m 4096)) (tensors (ffi-ptr-add m 4224))
+  (let* ((m (a/c-buf-alloc 4608)) (plan (ffi-ptr-add m 3840)) (mem (ffi-ptr-add m 4096)) (tensors (ffi-ptr-add m 4224))
          (rec (ffi-ptr-add m 4352)))
     (put-words mem (list (cons 8 1)))
     (put-words tensors (list (cons 20 1) (cons 32 n)))
@@ -244,27 +246,28 @@
                           (cons 96 16) (cons 100 16)))
     (ffi-write-i64 plan 88 (- out x))
     (ffi-write-i32 m 12 1)
-    (ffi-write-ptr m 48 (a/c-tagged w))
+    (ffi-write-ptr m 48 w)
     (ffi-write-ptr m 2120 tensors)
     (ffi-write-ptr m 2128 plan)
     (ffi-write-ptr m 2136 mem)
-    (ffi-write-ptr m 2144 (a/c-tagged x))
+    (ffi-write-ptr m 2144 x)
     (ffi-write-ptr m 2400 (a/c-find-tier "neon"))
     (let ((rc (x-exec-ops m rec 0 3 1)))
       (put-words out (list (cons 48 (ffi-read-u32 out 0)) (cons 52 (ffi-read-u32 out 4)) (cons 56 (ffi-read-u32 out 8))
                            (cons 60 (ffi-read-u32 out 12))))
-      (a/c-buf-free raw 4608)
+      (a/c-buf-free m 4608)
       (fx= rc 0))))
 
-;; Sweep the GEMM tiles, F16 when w is not 0, over lengths with and without a tail of 1 to 7 lanes.
-(def- chk-tile-lens ((sv int) (w int) (x int) (xp int) (out int) (ls (list i64))) -> bool !ffi
+;; Sweep the F16 tiles (w not 0) or the F32 GEMM, whose result pointers are at yp, over lengths with and without a tail of 1
+;; to 7 lanes.
+(def- chk-tile-lens ((sv int) (w int) (x int) (xp int) (yp int) (out int) (ls (list i64))) -> bool !ffi
   (if (null ls)
     t
     (let ((n (car ls)))
       (x-fenv-enter sv)
-      (let ((ok (if (= w 0) (progn (x-dot-f32-4x4 xp xp n out) t) (fill-f16-tile w x out n))))
+      (let ((ok (if (= w 0) (fx= (x-gemm x 0 xp yp 4 n 0 4) 0) (fill-f16-tile w x out n))))
         (x-fenv-leave sv)
-        (if (and ok (chk-tile-cells sv w x out n 0)) (chk-tile-lens sv w x xp out (cdr ls)) nil)))))
+        (if (and ok (chk-tile-cells sv w x out n 0)) (chk-tile-lens sv w x xp yp out (cdr ls)) nil)))))
 
 ;; Return true iff finite IEEE binary32 bit pattern u represents a value strictly less than 2.0f.
 (def- f32-bits-lt-2 ((u i64)) -> bool
@@ -286,15 +289,15 @@
         (ffi-write-i32 scr (fx* j 4) eb)
         (init-expdiff sv x sc scr (fx+ j 1))))))
 
-;; Verify tier layout-1 Q4_0/Q8_0 (1-tok & MT), F16 and F32 GEMM tiles, and expdiff_row_f32 are 0-ULP bit-exact.
+;; Verify tier layout-1 Q4_0/Q8_0 (1-tok & MT), F16 tiles, the F32 GEMM and expdiff_row_f32 are 0-ULP bit-exact.
 (def- check-tier-layout1 ((tr int)) -> bool !ffi
   (let* ((x (a/c-guarded 1536)) (a8 (a/c-guarded 432)) (q4q (a/c-guarded 256)) (q4s (a/c-guarded 32))
          (q8q (a/c-guarded 512)) (q8s (a/c-guarded 32)) (o4 (a/c-guarded 48)) (r4 (a/c-guarded 48))
-         (o8 (a/c-guarded 48)) (r8 (a/c-guarded 48)) (ap (a/c-guarded 24)) (xp (a/c-guarded 32)) (out (a/c-guarded 64))
+         (o8 (a/c-guarded 48)) (r8 (a/c-guarded 48)) (ap (a/c-guarded 24)) (xp (a/c-guarded 32)) (yp (a/c-guarded 32)) (out (a/c-guarded 64))
          (wf16 (a/c-guarded 1024)) (sc (a/c-guarded 76)) (scr (a/c-guarded 76)) (sv (a/c-buf-alloc 16)) (scratch (a/c-fenv-scratch))
          (ok
            (if (or (= x 0) (= a8 0) (= q4q 0) (= q4s 0) (= q8q 0) (= q8s 0) (= o4 0) (= r4 0)
-                   (= o8 0) (= r8 0) (= ap 0) (= xp 0) (= out 0) (= wf16 0) (= sc 0) (= scr 0) (= sv 0) (= scratch 0))
+                   (= o8 0) (= r8 0) (= ap 0) (= xp 0) (= yp 0) (= out 0) (= wf16 0) (= sc 0) (= scr 0) (= sv 0) (= scratch 0))
              nil
              (let ((r0 (fill-x384 scratch x 0 1437217553)))
                (if (not (quant-toks3 sv tr x a8 0))
@@ -309,6 +312,10 @@
                         (_ (ffi-write-ptr xp 8 (ffi-ptr-add x 512)))
                         (_ (ffi-write-ptr xp 16 (ffi-ptr-add x 1024)))
                         (_ (ffi-write-ptr xp 24 x))
+                        (_ (ffi-write-ptr yp 0 out))
+                        (_ (ffi-write-ptr yp 8 (ffi-ptr-add out 16)))
+                        (_ (ffi-write-ptr yp 16 (ffi-ptr-add out 32)))
+                        (_ (ffi-write-ptr yp 24 (ffi-ptr-add out 48)))
                         (ok1 (and (brk-l1 sv tr 64 t q4q q4s a8 4 o4)
                                   (brk-l1 sv 0 0 t q4q q4s a8 4 r4)
                                   (brk-l1 sv tr 48 nil q8q q8s a8 4 o8)
@@ -323,14 +330,14 @@
                          nil
                          (progn
                            (fill-wf16 scratch wf16 0 r3)
-                           (if (not (and (chk-tile-lens sv wf16 x xp out (list 0 8 12 104 109 128))
-                                         (chk-tile-lens sv 0 x xp out (list 0 7 13 128))))
+                           (if (not (and (chk-tile-lens sv wf16 x xp yp out (list 0 8 12 104 109 128))
+                                         (chk-tile-lens sv 0 x xp yp out (list 0 7 13 96))))
                              nil
                              (and (init-expdiff sv x sc scr 0)
                                   (progn (x-fenv-enter sv) (x-expdiff-row sc (f32/arg (f32-2)) 19) (x-fenv-leave sv) t)
                                   (a/eq-u32-span sc scr 0 19)))))))))))))
     (a/c-free-bufs (list (cons scratch 28) (cons sv 16)))
-    (a/c-free-guarded (list (cons scr 76) (cons sc 76) (cons wf16 1024) (cons out 64) (cons xp 32) (cons ap 24)
+    (a/c-free-guarded (list (cons scr 76) (cons sc 76) (cons wf16 1024) (cons out 64) (cons yp 32) (cons xp 32) (cons ap 24)
                             (cons r8 48) (cons o8 48) (cons r4 48) (cons o4 48) (cons q8s 32) (cons q8q 512)
                             (cons q4s 32) (cons q4q 256) (cons a8 432) (cons x 1536)))
     ok))
@@ -484,7 +491,19 @@
     (a/c-guarded-free out 16)
     rc))
 
-;; Freestanding AArch64 E2E entry (usage: runtime_a64_test <pkg> <tier> | --check-guards | --check-merges <pkg>).
+;; Check the caller's FPCR and FPSR around ampk_sample and ampk_prefill, on a model whose pointers have bit 63 set.
+(def- run-check-env ((pkg str)) -> i64 (!io !fs !ffi)
+  (let* ((own (a/c-slab-new (slab-cap))) (buf (a/c-buf-alloc (pe/env-bytes)))
+         (m (a/c-open-pkg pkg (a/c-find-tier "neon") own))
+         (bad (if (or (= buf 0) (= m 0)) "open failed" (pe/text-env-error m buf))))
+    (a/c-buf-free buf (pe/env-bytes))
+    (a/c-slab-free own)
+    (if (equal bad "")
+      (progn (print "[PASS] a64-env sample and prefill: success=restored early-error=kept late-error=restored") 0)
+      (progn (print-err (cat "[FAIL] a64 hostile FP environment: " bad)) 1))))
+
+;; Freestanding AArch64 E2E entry (usage: runtime_a64_test <pkg> <tier> | --check-guards | --check-merges <pkg> |
+;; --check-env <pkg>).
 (def main () -> i64 (!io !fs !ffi)
   (let ((av (sys-argv)))
     (cond
@@ -492,6 +511,7 @@
       ;; Control for hx_exit: this mapping is never released, so the process must exit 99.
       ((and (fx= (len av) 2) (equal (a/nth-str av 1) "--leak")) (if (= (x-calloc 1 64) 0) 1 0))
       ((and (fx= (len av) 3) (equal (a/nth-str av 1) "--check-merges")) (run-check-merges (a/nth-str av 2)))
+      ((and (fx= (len av) 3) (equal (a/nth-str av 1) "--check-env")) (run-check-env (a/nth-str av 2)))
       ((not (fx= (len av) 3)) (progn (print-err "usage: runtime_a64_test <pkg> <tier>") 2))
       (t
        (let* ((pkg (a/nth-str av 1))

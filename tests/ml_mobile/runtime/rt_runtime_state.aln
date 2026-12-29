@@ -11,6 +11,7 @@
 
 (import ml_mobile.rt_native :as native)
 (import rt_ffi_common :as fc)
+(import rt_prefill_env :as pe)
 
 (extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
 (extern-c c-getpid "getpid" () -> i32)
@@ -390,6 +391,52 @@
        (fc/err-is (c-vad-reset m err) err (err-unsupported) "model is not a VAD model")
        (fc/err-is (c-verify-hash (ffi-null-ptr) err) err (err-arg) "invalid reader")))
 
+;; Null tokens are reported before every other fault of a prefill: a null model, a bad count, a model without a STEP
+;; program and a Whisper model without an encoder state. Real tokens show that each fault is present.
+(def- check-null-tokens ((m int) (toks int) (err int)) -> bool (!io !ffi)
+  (let ((null-first (lambda ((mm int) (n i64)) -> bool
+          (fc/err-is (c-prefill mm (ffi-null-ptr) n err) err (err-arg) "invalid prefill state or token count")))
+        ;; LP64 ampk_model.step_op_count and ampk_model.pi.meta, pinned by the ABI suite. META starts with the model kind.
+        (ops (ffi-read-i32 m 2444)) (meta (ffi-read-ptr m 672)))
+    (and (null-first (ffi-null-ptr) 1) (fc/err-is (c-prefill (ffi-null-ptr) toks 1 err) err (err-arg) "null model")
+         (null-first m 0) (null-first m -1) (null-first m 2147483647)
+         (progn (ffi-write-i32 m 2444 0) (null-first m 1))
+         (fc/err-is (c-prefill m toks 1 err) err (err-unsupported) "model lacks text STEP program")
+         (progn (ffi-write-i32 m 2444 ops) (ffi-write-i32 meta 0 2) (null-first m 1))
+         (fc/err-is (c-prefill m toks 1 err) err (err-arg) "Whisper encoder state not valid")
+         (progn (ffi-write-i32 meta 0 1) t))))
+
+;; The largest token id and the longest prefill are accepted. One more is rejected, at any position and with the model as
+;; it was, so a full context still takes nothing.
+(def- check-prefill-bounds ((m int) (err int)) -> bool (!io !ffi)
+  ;; LP64 ampk_model.eff_ctx, and AMPK_M_VOCAB of ampk_model.pi.meta.
+  (let* ((ctx (ffi-read-i32 m 8)) (vocab (ffi-read-i32 (ffi-read-ptr m 672) 64)) (toks (fc/xalloc (fx* 4 (fx+ ctx 1))))
+         (put (lambda ((i i64) (tok i64)) -> i64 (progn (ffi-write-i32 toks (fx* 4 i) tok) 0)))
+         (runs (lambda ((n i64) (pos i64)) -> bool
+                 (and (fx= (c-prefill m toks n err) (err-ok)) (fx= (ffi-read-i32 m 4) pos))))
+         (rejects (lambda ((n i64) (msg str)) -> bool
+                    (let ((state (ffi-read-u64 m 0)))
+                      (and (fc/err-is (c-prefill m toks n err) err (err-arg) msg) (= (ffi-read-u64 m 0) state)))))
+         (long "invalid prefill state or token count") (range "token id out of vocab range")
+         (ok (and (not (= toks 0)) (fx> ctx 3) (fx> vocab 1)
+                  (progn (ffi-memset toks 0 (fx* 4 (fx+ ctx 1))) (fx= (c-reset m 0 err) (err-ok)))
+                  (rejects (fx+ ctx 1) long)
+                  (progn (put 1 vocab) (rejects 2 range))
+                  (progn (put 0 vocab) (rejects 1 range))
+                  (progn (put 0 (fx- vocab 1)) (put 1 (fx- vocab 1)) (runs 2 2))
+                  (rejects (fx- ctx 1) long)
+                  (runs (fx- ctx 2) ctx)
+                  (rejects 1 long)
+                  (fx= (c-reset m 0 err) (err-ok)))))
+    (fc/xfree toks)
+    (if ok t (progn (print-err (cat "[FAIL] prefill bounds: " (fc/err-msg err))) nil))))
+
+;; Check the caller's FP environment around ampk_sample and ampk_prefill on m, which stays poisoned.
+(def- check-text-env ((m int)) -> bool (!io !ffi)
+  (let* ((buf (fc/xalloc (pe/env-bytes))) (bad (if (= buf 0) "OOM" (pe/text-env-error m buf))))
+    (fc/xfree buf)
+    (if (equal bad "") t (progn (print-err (cat "[FAIL] hostile FP environment: " bad)) nil))))
+
 ;; Verify invalid-option opens, EMPTY/NO_LOGITS state errors, exact-size tokenize, and unsupported modality stubs.
 (def- check-open-and-stubs ((good-path str) (raw int) (fsz i64) (sc int) (rd int) (opts int) (out-m int)
                             (err int) (sp int)) -> bool (!io !fs-ro !ffi)
@@ -471,6 +518,9 @@
                                                (not (fx= (c-image-embed m (ffi-null-ptr) 0 0 0 0 (ffi-null-ptr) (ffi-null-ptr) err) (err-unsupported))))
                                            (progn (print-err "[FAIL] unsupported modality stub did not return UNSUPPORTED") nil))
                                           ((not (check-ready-null-decode m ids2 sp v-p err)) nil)
+                                          ((not (check-null-tokens m ids2 err)) nil)
+                                          ((not (check-prefill-bounds m err)) nil)
+                                          ((not (check-text-env m)) nil)
                                           (t t))))
                                   (fc/close-model m)
                                   st-ok))))))))))))))
@@ -605,7 +655,7 @@
                         (check-open-and-stubs good-path raw fsz sc rd opts out-m err sp)
                         (check-nan-poison nan-path opts out-m err sp))
                    (progn
-                     (print "[PASS] state machine: transitions, poisoning, partial-chunk reset(keep_pos) + reset(0) recovery, verify_hash tamper, seek/seq/FIFO framing")
+                     (print "[PASS] state machine: transitions, poisoning, hostile FP environment, partial-chunk reset(keep_pos) + reset(0) recovery, verify_hash tamper, seek/seq/FIFO framing")
                      0))
                   (t 1))))
          (fc/xfree sp)

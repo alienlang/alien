@@ -328,7 +328,7 @@
       (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "--hash-style=gnu" "-o" out) all)) "")))
 
   ;; The defines that make ampk_run.c the core of a profile: "full", "speech", "vision" or "text". They select its weak
-  ;; stubs, the pool adapter of full attention and the shared encoder kernels. The audits compile the full one.
+  ;; stubs, the pool adapter of full attention and the shared encoder dispatch. The audits compile the full one.
   (def run-defs ((path str) (prof str)) -> (list str)
     (if (not (s/contains path "ampk_run")) nil
       (append (if (or (equal prof "full") (equal prof "speech")) (list "-DAMPK_SPEECH_STRONG=1") nil)
@@ -353,7 +353,7 @@
   (def- build-wt ((name str) (tgt str) (obj str)) -> (vec any) (!io !fs-ro !exec)
     (if (equal name "whisper")
       (build-whisper "ext/ml_mobile/ampk_whisper_s.als" tgt obj t)
-      (let ((src (cond ((equal name "run") "ext/ml_mobile/ampk_run_s.als")
+      (let ((src (cond ((equal name "run") "ext/ml_mobile/runtime/ampk_run_s.als")
                        ((equal name "xxh64") "ext/ml_mobile/ampk_xxh64_e11_s.als")
                        (t "ext/ml_mobile/leaves/ampk_tok_e9_s.als"))))
         (build-direct-leaf src tgt obj nil))))

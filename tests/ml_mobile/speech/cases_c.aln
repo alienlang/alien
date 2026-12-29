@@ -79,7 +79,7 @@
                       "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) "") c1))
                   (alno (cat dir "/a64_sp_aln.o"))
                   (c2b (if (fx= (at c2 0) 0)
-                         (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
+                         (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (tc/input-from "fenv" inputs)) "-Os" "--strict-types" "--verify-ir"
                                             "--caps" "ffi,io,fs" "--target" "aarch64-linux"
                                             "--file" (tc/input-from "a64-aln" inputs) "--out-obj" alno) "")
                          c2))
@@ -94,7 +94,7 @@
                         (let ((tail (append (cdr e10r) (tc/nolibc-objs (tc/input-from "mem" inputs) (tc/input-from "io" inputs) dir)
                                             (tc/runtime-leaves (tc/input-from "open-native" inputs) "aarch64-linux" dir t)
                                             (tc/metal-objs (tc/input-from "metal-native" inputs) "aarch64-linux" dir)
-                                            (list alno dp i8 fenv "-o" bin))))
+                                            (list (tc/fenv-obj (tc/input-from "fenv" inputs) "aarch64-linux" dir) alno dp i8 fenv "-o" bin))))
                           (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                         (append tgt (list "-DAMPK_SPEECH_STRONG=1"
                                                                           "-nostdlib" "-static" (cat "--ld-path=" lld))
@@ -108,10 +108,11 @@
                       (ffp (if (and (fx= (at fp 0) 0) (not (fx< (string-find (at fp 1) "[PASS] a64-speech-fpcr" 0) 0)))
                              0
                              (progn (print-err (cat "[FAIL] a64 speech fpcr check: " (cat (at fp 1) (at fp 2)))) 1)))
+                      (fenv-r (shost/run-pass-ext "a64 speech env" (list qemu "-cpu" "max" bin "--check-env" wen vb)))
                       (bad (sh/exec-cmd (list qemu "-cpu" "max" bin "bogus" wen "scalar") ""))
                       (fbad (if (fx= (at bad 0) 2) 0 (progn (print-err (cat "[FAIL] a64 bogus mode expected exit 2, got "
                           (str (at bad 0)))) 1)))
-                      (f (fx+ (fx+ ffp fbad)
+                      (f (fx+ (fx+ ffp (fx+ fbad (if (car fenv-r) 0 1)))
                               (fx+ (check-a64-tiers qemu bin "whisper" wen (list "scalar" "neon" "dotprod" "i8mm") sig-en)
                                    (fx+ (check-a64-tiers qemu bin "whisper" wmu (list "scalar" "neon" "dotprod" "i8mm")
                                        sig-mu)
