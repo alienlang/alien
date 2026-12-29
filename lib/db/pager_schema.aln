@@ -415,10 +415,10 @@
 
   ;; Write the schema file atomically: unlink any stale staging name, create schema.aps.tmp exclusively with the rights mode
   ;; (wal/wal-open-new) so a symlink cannot truncate an arbitrary file, write and fdatasync it,
-  ;; rename over schema.aps, then fsync the directory.
+  ;; make sure that it opens, rename over schema.aps, then fsync the directory.
   (def- schema-write ((dir str) (m i64) (text str)) -> bool (!fs !try)
     (let* ((tmp (cat dir "/schema.aps.tmp")) (fd (wal/wal-open-new tmp m))
-           (ok (and (fx>= fd 0) (fx= (fd-pwrite fd text 0) (len text)) (fx= (fd-fdatasync fd) 0)))
+           (ok (and (fx>= fd 0) (fx= (fd-pwrite fd text 0) (len text)) (fx= (fd-fdatasync fd) 0) (fx= (wal/wal-try-open tmp) 0)))
            (_c (if (fx>= fd 0) (fd-close fd) 0))
            (rn (and ok (let ((rr (xa-try (lambda () (sys-rename tmp (cat dir "/schema.aps")))))) (and (eq (at rr 0) 'ok) (not (null (at rr 1)))))))
            (_u (if (and (fx>= fd 0) (not rn)) (xa-try (lambda () (sys-unlink tmp))) nil)))
@@ -486,12 +486,13 @@
   (def- table-files () -> (list str) (list "schema.aps" "pager.db" "pager.wal" "heap.dat"))
 
   ;; Open heap.dat, or create it with the rights m. Its name has to be on the disk before a commit counts on it, so the directory is
-  ;; synced then. Created exclusively (O_EXCL): what has the name meanwhile, or a link to nothing, is an error, and no row goes there.
+  ;; synced then. Created exclusively (O_EXCL): what has the name meanwhile, or a link to nothing, is an error, and no row goes there. A new
+  ;; file that its owner can't open again (a umask can do that) is removed.
   (def- heap-open ((dir str) (m i64)) -> i64 (!fs)
     (let* ((p (cat dir "/heap.dat")) (fd (fd-open p 2 0)))
       (if (not (fx= fd -2)) fd
         (let* ((new (fd-open p 14 (if (fx< m 0) 420 384))) (_m (if (or (fx< new 0) (fx< m 0)) 0 (fd-fchmod new m)))
-               (rc (if (fx>= new 0) (fd-fsync-dir dir) 0)))
+               (e (if (fx< new 0) 0 (wal/wal-try-open p))) (_u (if (fx< e 0) (fd-unlinkat -100 p 0) 0)) (rc (if (and (fx>= new 0) (fx= e 0)) (fd-fsync-dir dir) e)))
           (if (or (fx>= rc 0) (fx= rc -38)) new (let ((_c (fd-close new))) -1))))))
 
   ;; Open the pager, then the heap, then validate (or, for a new table, create with layout inl) schema.aps; the sync

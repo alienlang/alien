@@ -109,10 +109,23 @@
 (def- shut ((root str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((d (cat root "/shut")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" plain make \"$1\" && strace -f -qq -o \"$1.log\" -P \"$1/pager.db.vac\" -e inject=openat:error=EACCES:when=2 \"$0\" plain late \"$1\" true" (list d))))
     (say "a new pager.db that can't be opened" (cond ((not (fx= (car r) 50)) (cat "status " (str (car r)) ", not 50")) ((not (null (sys-lstat (cat d "/pager.db.vac")))) "pager.db.vac is left") (t "")))))
+;; A link to nothing has the name of one file. It says nothing about rights: the file that comes behind it gets those of the others, or
+;; in a new table what the umask says.
+(def- dangling ((root str) (what str) (name str) (was str) (want i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/dangling")) (new (equal was "")) (r (sh-do (cat "rm -rf \"$1\" \"$1.t\" && mkdir \"$1\" \"$1.t\" && " (if new "" (cat "\"$0\" \"$2\" make \"$1\" && chmod " was " \"$1\"/* && rm \"$1/$3\" && ")) "ln -s \"$1.t/target\" \"$1/$3\" && umask 022 && \"$0\" \"$2\" " (if new "make" "touch") " \"$1\"; echo $?; stat -L -c '%n %a' \"$1\"/*") (list d what name)))
+         (ls (filter-has (s/split-lines (nth 1 r)) d)))
+    (say (cat what " " (if new "new" was) ", " name " is a link to nothing") (cond ((not (s/starts-with (nth 1 r) "0\n")) (cat "it doesn't open: " (nth 1 r))) ((not (fx= (len (filter-has ls (if (fx= want 420) " 644" " 600"))) (len ls))) (cat "the files are " (nth 1 r))) (t "")))))
+;; The umask takes rights from the owner too, and fchmod fails. A new index fails and the table opens as it was; a missing file is an
+;; error and is not left behind, so that the table opens again under another umask; and a new table is refused.
+(def- shut-out ((root str) (what str) (gone str) (step str) (umask str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/shutout")) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && : > \"$1.log\" && " (if (equal step "make") "" "\"$0\" \"$2\" make \"$1\" && ") (if (equal gone "") "" (cat "rm \"$1/" gone "\" && ")) "(umask " umask "; strace -f -qq -o \"$1.log\" -e inject=fchmod:error=EPERM \"$0\" \"$2\" " step " \"$1\"); echo $?; umask 022; \"$0\" \"$2\" touch \"$1\" && echo opens") (list d what))) (o (nth 1 r)))
+    (say (cat what " " step (if (equal gone "") "" (cat " without " gone)) " under umask " umask) (if (and (s/ends-with o "opens\n") (not (s/starts-with o "0\n"))) "" (cat "says " o (nth 2 r))))))
 (def- more-part ((root str)) -> bool (!io !fs !fs-ro !exec)
   (all-true (list (gone root "plain" "pager.wal") (gone root "plain" "pager.db") (gone root "index" "pager.wal") (gone root "index" "pager.db") (gone root "index" "heap.dat") (gone root "index" "schema.aps") (gone root "index" "heap.dat schema.aps") (gone root "index" "pager.wal heap.dat")
                   (gone root "vacuum" "pager.db pager.wal") (gone root "vacuum" "pager.db heap.dat schema.aps") (gone root "empty" "heap.dat schema.aps") (gone root "empty" "pager.wal heap.dat schema.aps")
                   (tightest root "pager.db") (tightest root "schema.aps") (shut root)
+                  (dangling root "plain" "pager.wal" "644" 420) (dangling root "index" "pager.wal" "644" 420) (dangling root "index" "pager.wal" "600" 384) (dangling root "plain" "pager.wal" "" 420) (dangling root "plain" "pager.db" "" 420) (dangling root "index" "pager.wal" "" 420)
+                  (shut-out root "index" "" "step" "0777") (shut-out root "index" "" "step" "0400") (shut-out root "index" "heap.dat" "touch" "0777") (shut-out root "index" "pager.wal" "touch" "0777") (shut-out root "plain" "pager.wal" "touch" "0400") (shut-out root "plain" "" "make" "0777") (shut-out root "index" "" "make" "0777")
                   (narrowed root "vacuum" "pager.db") (narrowed root "index" "schema.aps") (narrowed root "heap" "heap.dat") (planted root "true") (planted root ": > \"$2\"")
                   (vacuumed root "vacuum" "true" 0 420) (vacuumed root "vacuum" "chmod 0400 pager.db" 0 384) (vacuumed root "vacuum" "chmod 0444 pager.db schema.aps" 0 420) (vacuumed root "vacuum" "chmod 0400 pager.wal" 50 420) (vacuumed root "plain" "chmod 0400 pager.db" 0 384) (vacuumed root "plain" "chmod 0000 pager.wal pager.db" 50 384) (first root "plain" "022" 420) (first root "plain" "027" 416) (first root "plain" "002" 420) (first root "index" "022" 420) (first root "index" "027" 416) (first root "vacuum" "077" 384) (first root "index" "002" 420))))
 (def- all-true ((bs (list bool))) -> bool (or (null bs) (and (car bs) (all-true (cdr bs)))))
