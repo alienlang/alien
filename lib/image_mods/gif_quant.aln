@@ -88,13 +88,29 @@
           (i64-vec-set spal j v)
           (sort-ins (i64-vec-set spal j prev) (fx- j 1) v vr)))))
 
-  ;; Builds an R-sorted copy of distinct palette entries pal[first..npal), packing (orig_idx << 24) | rgb.
+  ;; Uses exact channel spreads, not bit variation: G must be more than twice R and at least B.
+  ;; Full-color palettes exit as soon as red's spread exceeds 63, even across binary boundaries.
+  (def- palette-axis ((pal i64-vec) (i i64) (n i64) (r-min i64) (r-max i64)
+                      (g-min i64) (g-max i64) (b-min i64) (b-max i64)) -> i64
+    (cond ((fx> (fx- r-max r-min) 63) 0)
+          ((fx>= i n)
+           (let ((r (fx- r-max r-min)) (g (fx- g-max g-min)) (b (fx- b-max b-min)))
+             (if (and (fx> g (fxshl r 1)) (fx>= g b)) 1 0)))
+          (t (let* ((v (i64-vec-ref pal i)) (r (fxand v 255)) (g (fxand (fxshr v 8) 255)) (b (fxshr v 16)))
+               (palette-axis pal (fx+ i 1) n
+                 (if (fx< r r-min) r r-min) (if (fx> r r-max) r r-max)
+                 (if (fx< g g-min) g g-min) (if (fx> g g-max) g g-max)
+                 (if (fx< b b-min) b b-min) (if (fx> b b-max) b b-max))))))
+
+  ;; Builds an axis-sorted search copy, packing original index and RGB; bit 9 of first selects G-B-R.
+  ;; A channel permutation preserves squared distances without changing palette bytes or seeded indices.
   (def- build-sorted-pal ((pal i64-vec) (first i64) (npal i64) (i i64) (spal !i64-vec)) -> i64-vec
     (if (fx>= i npal)
       spal
-      (let* ((rgb (i64-vec-ref pal i))
+      (let* ((raw (i64-vec-ref pal i))
+             (rgb (if (fx<= first 1) raw (fxor (fxshr raw 8) (fxshl (fxand raw 255) 16))))
              (v (fxor (fxshl i 24) rgb)))
-        (build-sorted-pal pal first npal (fx+ i 1) (sort-ins spal (fx- i first) v (fxand rgb 255))))))
+        (build-sorted-pal pal first npal (fx+ i 1) (sort-ins spal (fx- i (fxand first 1)) v (fxand rgb 255))))))
 
   ;; Binary search in R-sorted spal[lo..hi) for first entry with R >= r.
   (def- lower-bound-r ((spal i64-vec) (r i64) (lo i64) (hi i64)) -> i64
@@ -138,13 +154,15 @@
     (if (fx< i first) tab
       (seed-reps pal (fx- i 1) first (i32-vec-set tab (bucket (i64-vec-ref pal i)) i))))
 
-  ;; Pre-populates tab[k] for all occupied RGB444 buckets occ[0..m) so direct mapping has zero branches/calls.
+  ;; Pre-populates occupied buckets, projecting only query centers when bit 9 of first selects G-B-R.
+  ;; Seeded representatives and cache keys stay in RGB444; one shared loop keeps compact targets small.
   (def- fill-occ-tab ((occ i32-vec) (j i64) (m i64) (spal i64-vec) (sn i64) (first i64) (tab !i32-vec)) -> i32-vec
-    (if (fx>= j m)
-      tab
+    (if (fx>= j m) tab
       (let ((k (i32-vec-ref occ j)))
         (fill-occ-tab occ (fx+ j 1) m spal sn first
-                      (if (fx>= (i32-vec-ref tab k) 0) tab (i32-vec-set tab k (nearest-bin spal sn k first)))))))
+          (if (fx>= (i32-vec-ref tab k) 0) tab
+            (let ((pk (if (fx<= first 1) k (fxor (fxshr k 4) (fxshl (fxand k 15) 8)))))
+              (i32-vec-set tab k (nearest-bin spal sn pk (fxand first 1)))))))))
 
   ;; Fast 4x-unrolled opaque direct LUT mapper (5 register params, zero alpha/miss checks, 1 u32 store per 4 px).
   (def- direct-opaque ((s u8-vec) (tab i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
@@ -246,15 +264,17 @@
         (let* ((sn (fx- npal first))
                (can-dither (and diffuse (fx> n 0) (fx> w 0) (fx<= w 33554430)))
                (has-unmapped (fx< sn m))
+               ;; Projection is useful only for unmapped direct pixels; dithered queries keep the original axis.
+               (axis (if (and has-unmapped (not can-dither)) (palette-axis pal first npal 255 0 255 0 255 0) 0))
                ;; Seeding maps all occupied buckets when all representatives fit.
                (spal (if (or can-dither has-unmapped)
-                       (build-sorted-pal pal first npal first (i64-vec-make sn 0))
+                       (build-sorted-pal pal (fxor first (fxshl axis 9)) npal first (i64-vec-make sn 0))
                        (i64-vec-make 0 0)))
                ((tab !i32-vec) (seed-reps pal (fx- npal 1) first (i32-vec-make 4096 -1)))
                (idx (if can-dither
                       (dither (make-ditherctx s pal spal sn first n w) tab 0 1 0 0 0
                               (i64-vec-make (fx+ w 2) 0) (i64-vec-make (fx+ w 2) 0) (u8-vec-make n 0))
-                      (let ((ftab (if has-unmapped (fill-occ-tab occ 0 m spal sn first tab) tab)))
+                      (let ((ftab (if has-unmapped (fill-occ-tab occ 0 m spal sn (fxor first (fxshl axis 9)) tab) tab)))
                         (if trans
                           (direct-trans s ftab 0 n (u8-vec-make n 0))
                           (direct-opaque s ftab 0 n (u8-vec-make n 0)))))))
