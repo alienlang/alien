@@ -2474,7 +2474,7 @@
            (cn (if (and (equal top "tailcall") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
                  (str (xa-air-v-op-arg1 (car targs))) nil)))
       (if (and (not (null cn)) (has cm1 cn))
-        (let ((r (xa-air-ufp-check-site cn (cdr targs) (null (xa-air-term-attrs tm)) cf-nm cf-vt blks cands-m cm1 fm dk cc1 cl1)))
+        (let ((r (xa-air-ufp-check-site cn (cdr targs) (null (xa-air-term-semantic-attrs tm)) cf-nm cf-vt blks cands-m cm1 fm dk cc1 cl1)))
           (xa-air-ufp-scan-blks blks (fx+ b 1) nb cf-nm cf-vt cands-m (nth 0 r) fm dk (nth 1 r) (nth 2 r)))
         (xa-air-ufp-scan-blks blks (fx+ b 1) nb cf-nm cf-vt cands-m (xa-air-ufp-drop-syms targs cm1) fm dk cc1 cl1)))))
 

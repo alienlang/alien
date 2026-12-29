@@ -2428,7 +2428,7 @@
            (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
            (targs (if (null tm) nil (xa-air-term-args tm)))
            (tok (or (xa-set-has top " ret jump br switch trap unreachable ")
-                    (and (equal top "tailcall") (null (xa-air-term-attrs tm))
+                    (and (equal top "tailcall") (null (xa-air-term-semantic-attrs tm))
                          (or (null pmap)
                              (and (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
                                   (has pmap (str (xa-air-v-op-arg1 (car targs)))))))))

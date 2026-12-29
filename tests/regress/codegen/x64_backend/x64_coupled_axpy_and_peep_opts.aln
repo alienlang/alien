@@ -140,7 +140,7 @@
           (sum-u8 u0 0 600 0) (sum-u8 u1 0 600 0))))
 
 ;; Run all coupled-axpy edge cases (even/odd r0, odd reps, negative r0, non-pow2, short, alias, mismatch trap) + peephole regressions.
-(def- main () -> (list any) !try
+(def main () -> (list any) !try
   (let* ((r-even (coupled-const (init-a (f64-vec-make 103 0.0) 0 103) (init-b (f64-vec-make 103 0.0) 0 103) 0 20 103))
          (r-odd0 (coupled-const (init-a (f64-vec-make 103 0.0) 0 103) (init-b (f64-vec-make 103 0.0) 0 103) 1 17 103))
          (r-odd1 (coupled-const (init-a (f64-vec-make 103 0.0) 0 103) (init-b (f64-vec-make 103 0.0) 0 103) 0 15 103))
@@ -159,5 +159,3 @@
          (r-dia (list (diamond-spill-loop kv 0 0 16 0) (diamond-spill-loop kv 1 0 16 0))))
     (list (f64-tag r-even) (f64-tag r-odd0) (f64-tag r-odd1) (f64-tag r-neg) r-np2-eq
           (f64-tag r-short) (f64-tag r-1rep) (f64-tag r-alias) err-len (test-fill-init) (test-peeps) r-6fp r-dia)))
-
-(print (main))

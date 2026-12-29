@@ -26,7 +26,7 @@
            (tm-ok (and (not (null tm))
                        (xa-air-opt-h-inline-data-ok-p tas dk)
                        (xa-air-opt-h-inline-term-refs-valid-p tas blkidx)
-                       (null (xa-air-term-attrs tm))
+                       (null (xa-air-term-semantic-attrs tm))
                        (or (equal top "jump") (equal top "br") (equal top "switch") (xa-air-opt-nonuser-trap-p top tas) tc-p
                            (and (equal top "ret") (fx= (xa-list-len tas) 1) (xa-air-opt-licm-var-p (car tas)))))))
       (if (and (fx<= ni1 16) tm-ok
@@ -97,7 +97,7 @@
     nil
     (let* ((blk (vec-ref blocks b))
            (tm (xa-air-blk-term blk))
-           (top (if (or (null tm) (not (null (xa-air-term-attrs tm)))) "" (xa-air-opt-licm-opstr (xa-air-term-op tm))))
+           (top (if (or (null tm) (not (null (xa-air-term-semantic-attrs tm)))) "" (xa-air-opt-licm-opstr (xa-air-term-op tm))))
            (tas (if (null tm) nil (xa-air-term-args tm))))
       (if (and (or (equal top "tailcall") (equal top "tailcall.u"))
                (pairp tas) (eq (xa-air-v-op-tag (car tas)) 'imm-sym))

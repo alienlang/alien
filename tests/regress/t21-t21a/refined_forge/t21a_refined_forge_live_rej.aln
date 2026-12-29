@@ -385,7 +385,7 @@
     ("struct_cast" "(struct Box2 (p Port) (s str))\n(def- f (x) (port-val (box2-p x)))\n"
       (:arg "box2-p" "struct:box2" "any"))
     ("adt_pattern" "(data Hold (H (p Port)) (Nothing))\n(def- f ((x any)) -> i64 (match x ((H q) (port-val q)) (_ 0)))\n"
-      (:arg "h-p" "struct:hold" "any"))
+      (:arg " ?mfld:h-p" "struct:hold" "any"))
     ("struct_fn_escape" "(struct H (f (fn (Port) i64)))\n(def- widen ((h H)) -> any h)\n"
       "return expected any, got struct:h")
     ("vecref_escape" (fx :use (:pick "(i i64)" "(funcall (vec-ref (vec use 1) i) -5)"))

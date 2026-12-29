@@ -217,7 +217,7 @@
     (if (not (null hit))
       hit
       (let ((tm (xa-air-blk-term blk)))
-        (if (or (null tm) (not (null (xa-air-term-attrs tm))))
+        (if (or (null tm) (not (null (xa-air-term-semantic-attrs tm))))
           nil
           (let ((top (xa-air-opt-licm-opstr (xa-air-term-op tm))) (tas (xa-air-term-args tm)))
             (if (and (or (equal top "tailcall") (equal top "tailcall.u"))

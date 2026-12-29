@@ -781,8 +781,11 @@
     term))
 ;; Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
 ;; carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
-(def xa-air-h2l-close-blk (term0 st)
-  (let* ((term (if (and (not (null term0))
+(def xa-air-h2l-close-blk (hterm st)
+  (let* ((attrs (xa-air-term-semantic-attrs hterm))
+         (term0 (if (eq attrs (xa-air-term-attrs hterm)) hterm
+                  (xa-air-mk-term (xa-air-term-op hterm) (xa-air-term-args hterm) (xa-air-term-src hterm) attrs)))
+         (term (if (and (not (null term0))
                         (let ((to (vec-ref term0 1))) (and (stringp to) (fx= (len to) 11) (fx= (byte to 0) 116) (equal to "tailcall.rt"))))
                  (xa-air-h2l-spec-print-term term0 (xa-air-h2l-st-kmap st)) term0))
          (hdr (vec-ref st 4))

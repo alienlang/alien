@@ -982,12 +982,12 @@
          (tret (if (and sig (fx> (xa-list-len sig) 5) (pairp (nth 5 sig))) (cdr (nth 5 sig)) "val")))
     (cond
       ((not (xa-air-v-tailcall-op-p op)) (cons blk next))
-      ((and sig (null (xa-air-term-attrs term)) (fx= (nth 1 sig) nrets)
+      ((and sig (null (xa-air-term-semantic-attrs term)) (fx= (nth 1 sig) nrets)
             (or (and (fx= nrets 1) (equal tret (car rets))) (and (fx> nrets 1) (nth 4 sig))))
        (let* ((fr (xa-air-m4b-inline-results rets used next nil))
               (dsts (car fr))
               (c (xa-air-mk-inst dsts "call" args (xa-air-m4b-inline-call-facts sig nrets tret) (xa-air-term-src term)
-                   (if (fx> nrets 1) (list (list "mv-exact" t)) nil)))
+                   (if (fx> nrets 1) (cons (list "mv-exact" t) (xa-air-term-attrs term)) (xa-air-term-attrs term))))
               (insts (xa-air-blk-insts blk))
               (ni (xa-air-list-to-vec (reverse (cons c (xa-air-l-small-vec-push insts 0 (len insts) nil)))))
               (ret (xa-air-mk-term "ret" (xa-air-m4b-inline-result-ops dsts nil) (xa-air-term-src term) nil)))
@@ -1972,7 +1972,7 @@
            (targs (if is-tc (xa-air-term-args term) nil))
            (tc (if (and is-tc (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
                  (str (xa-air-v-op-arg1 (car targs))) nil))
-           (nbad (if (and tc (has cands tc) (or (equal top "tailcall.u") (not (null (xa-air-term-attrs term)))))
+           (nbad (if (and tc (has cands tc) (or (equal top "tailcall.u") (not (null (xa-air-term-semantic-attrs term)))))
                    (put (nth 0 r) tc t) (nth 0 r))))
       (xa-air-m4b-rmv-scan-blks blocks (fx+ b 1) nb vt (nth 2 r) cands o2-p nbad (nth 1 r)))))
 

@@ -1743,7 +1743,7 @@
 
 ;; Root user exports and implicit trait dispatch, but not compiler-injected stdlib helpers merely because
 ;; their definitions are public. A user override of a public stdlib name remains a normal export.
-(def- xa-air-shake-pub-roots (names locals st acc)
+(def xa-air-shake-pub-roots (names locals st acc)
   (if (null names)
     (reverse acc)
     (let* ((nm (car names))

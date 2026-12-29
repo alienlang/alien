@@ -640,22 +640,23 @@
     m
     (let* ((nm (xa-air-fn-name (car kept))) (h (get flm nm)))
       (xa-obj-kept-flbls (cdr kept) flm (if (and (pairp h) (stringp (nth 0 h))) (put m (nth 0 h) t) m)))))
-;; Shake dead user AIR functions from entry roots (`main`/`xa-cli-main`, `top-fn`, `export-c` and `ffi-callback`
-;; targets) before codegen & runtime lowering. Returns `(list shaken-lmod kept-fn-map kept-flbl-map)`.
+;; Shake ABI entries, preserving frontend export roots without export-c and all functions under --no-shake.
 (def xa-obj-shake-user-lmod-pair (lmod cmod top-fn fn-lbl-map lib-p exps cbs)
   (let* ((ufns (xa-air-mod-funcs lmod))
          (idx (xa-be-wasm-index-fns ufns (map) (map)))
          (fn-m (car idx))
          (ufn-set (cdr idx))
          (lbl-rev (xa-be-wasm-ufn-lbl-rev fn-lbl-map))
-         (r0 (xa-air-ipa-fwd-names cbs (xa-be-wasm-exp-targets exps nil)))
+         (r0 (xa-air-ipa-fwd-names cbs (if (and lib-p (null exps)) (or (xa-sb-get-val " ?obj_lib_exports" (xa-cmod-utbl cmod))
+                   (xa-air-shake-pub-roots (xa-cmod-xcmfunord cmod) (xa-cmod-xcmlocals cmod) (cadr (xa-cmod-typtbl cmod)) nil))
+               (xa-be-wasm-exp-targets exps nil))))
          (r1 (if (and (not (null (xa-cmod-xcmtops cmod))) (stringp top-fn) (not (null (get ufn-set top-fn))))
                (cons top-fn r0) r0))
          (r2 (if lib-p
                r1
                (let ((ra (if (not (null (get ufn-set "xa-cli-main"))) (cons "xa-cli-main" r1) r1)))
                  (if (not (null (get ufn-set "main"))) (cons "main" ra) ra))))
-         (seen (xa-be-wasm-ufn-reach r2 (map) fn-m ufn-set lbl-rev))
+         (seen (xa-be-wasm-ufn-reach (if (xa-cmod-no-shake-p cmod) (map-keys fn-m) r2) (map) fn-m ufn-set lbl-rev))
          (kept (xa-be-wasm-filter-air-fns ufns seen nil))
          (kflbls (xa-obj-kept-flbls kept fn-lbl-map (map))))
     (list (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) kept (xa-air-mod-attrs lmod)) seen kflbls)))

@@ -7,6 +7,7 @@
 (import sh :as sh)
 (import testkit :as tk)
 (import xa_run_tests_lib :as exp-manifest)
+(import runner.stage0_map :as stage0-map)
 ;;; ---- Type Aliases ----
 ;; List of string tokens (argv, lines, file paths, tool names).
 (type xrt-str-list (list str))
@@ -784,29 +785,6 @@
                            (cons (cat "duplicate top-level definition across src/**/*.aln:\n" (string-join src-dups "\n") "\n") out1b))))
               (vec (if fail2 1 0) (bytes-concat (reverse out2)) ""))))))))
 
-;; Scan one line of tools/bootstrap/stage0_vm.c for every `reg_builtin(vm, "<nonempty>"` registration.
-(def xrt-scan-vm-builtins-line (ln pos n have)
-  (let ((hit (string-find ln "reg_builtin(vm," pos)))
-    (if (fx< hit 0)
-      have
-      (let ((p1 (xrt-skip-hws ln (fx+ hit 15) n)))
-        (if (and (fx< p1 n) (fx= (at ln p1) 34))
-          (let ((q2 (bytes-find-byte ln (fx+ p1 1) 34)))
-            (cond
-              ((fx< q2 0) have)
-              ((fx> q2 (fx+ p1 1))
-               (let ((nm (sub ln (fx+ p1 1) q2)))
-                 (xrt-scan-vm-builtins-line ln (fx+ q2 1) n (put have nm t))))
-              (t (xrt-scan-vm-builtins-line ln (fx+ q2 1) n have))))
-          (xrt-scan-vm-builtins-line ln (fx+ hit 15) n have))))))
-
-;; Scan tools/bootstrap/stage0_vm.c line-by-line for every `reg_builtin(vm, "<name>"` registration and return a HAMT set.
-(def xrt-scan-vm-builtins-lines (lines have)
-  (if (null lines)
-    have
-    (let ((ln (car lines)))
-      (xrt-scan-vm-builtins-lines (cdr lines) (xrt-scan-vm-builtins-line ln 0 (len ln) have)))))
-
 ;; Find the byte offset of the first unquoted ';' comment character on a Lisp line, or n if absent.
 (def xrt-lisp-comment-cut (ln i n in-str esc)
   (if (fx>= i n)
@@ -872,11 +850,12 @@
   (let ((vm-path (sh/path-join repo-root "tools/bootstrap/stage0_vm.c"))
         (st-path (sh/path-join repo-root "tools/self_test/xa_st_core.aln")))
     (cond
+      ((not (stage0-map/self-test)) (vec 1 "" "stage0 registration scanner self-test failed\n"))
       ((not (sh/file-p vm-path)) (vec 1 "" (cat "missing " vm-path "\n")))
       ((not (sh/file-p st-path)) (vec 1 "" (cat "missing " st-path "\n")))
       (t
        (let* ((vm-src (read-file vm-path))
-              (have (xrt-scan-vm-builtins-lines (s/split-lines vm-src) (map)))
+              (have (stage0-map/scan vm-src))
               (st-src (read-file st-path)))
          (bind ((vmn xrt-str-list) (nat xrt-str-list)) (xrt-parse-stage0-lists (s/split-lines st-src) 0 (map) nil (map) nil)
            (let* ((miss (xrt-filter-have vmn have nil nil))
@@ -1592,7 +1571,7 @@
   (let* ((src-fs (xrt-src-files repo-root))
          (tool-fs (exp-manifest/xrt-fmt-check-tool-files repo-root))
          (tool-main-fs (list "tools/cli/xa_compiler_main.aln" "tools/mvc/alien_mvc.aln" "tools/ml/alien_serve.aln"
-                             "tools/os_lean_extract.aln"))
+                             "tools/os_lean_extract.aln" "tools/runner/stage0_map.aln"))
          (lib-fs (append (xrt-list-matching-files repo-root "lib" "" ".aln" nil) (exp-manifest/xrt-topic-sources repo-root "lib")))
          (ml-fs (append (xrt-list-matching-files repo-root "lib/ml" "" ".aln" nil) (exp-manifest/xrt-topic-sources repo-root "lib/ml")))
          (pillar-fs (xrt-list-pillar-files repo-root

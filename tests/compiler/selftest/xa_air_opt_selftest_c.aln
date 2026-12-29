@@ -612,7 +612,7 @@
 
 ;; Build an `f64` pair-returner loop fixture (`rmv_loop` or `rmv_nt`) with effect list `eff`.
 (def- xa-airopt-stc-ipa-rmv (name eff)
-  (xa-airopt-stc-fn name "(a f64) (b f64)" "val val" (cat "(effects " eff ") loop-opt") "      (jump lp a b (i 2))"
+  (xa-airopt-stc-fn name "(a f64) (sb val) (b f64)" "val val" (cat "(effects " eff ") loop-opt") "      (jump lp a b (i 2))"
     (cat
       "    (block lp ((x f64) (y f64) (k i64)) (attrs loop-header) (= (z b1) (l.eq k (i 0))) (br z dn bd))\n"
       "    (block bd () (= (x1 f64) (l.fadd x y)) (= (k1 i64) (l.sub k (i 1))) (jump lp x1 y k1))\n"
@@ -620,8 +620,8 @@
 
 ;; Build an `f64` pair caller (`use_rmv` or `use_rmv_nt`) unboxing the two return values of `callee`.
 (def- xa-airopt-stc-ipa-use-rmv (name callee)
-  (xa-airopt-stc-fn name "(a f64) (b f64)" "f64" "(effects read write alloc move hp trap div) loop-opt"
-    (cat "      (= ((p val) (q val)) (call (sym " callee ") a b) (attr mv-exact t))\n"
+  (xa-airopt-stc-fn name "(a f64) (sb val) (b f64)" "f64" "(effects read write alloc move hp trap div) loop-opt"
+    (cat "      (= ((p val) (q val)) (call (sym " callee ") a sb b) (attr mv-exact t) (attr bmask 2))\n"
       "      (= (u f64) (h.f64.unbox p)) (= (w f64) (h.f64.unbox q)) (= (s f64) (l.fadd u w)) (ret s)") ""))
 
 ;; Self-test fixture functions, part 1: an `f64` pair returner, its tailcall forwarder and their callers (unboxed
@@ -630,7 +630,8 @@
   (let ((lo "(effects read write alloc move hp trap div) loop-opt"))
     (cat
       (xa-airopt-stc-ipa-rmv "rmv_loop" "read write alloc move hp trap div")
-      (xa-airopt-stc-fn "rmv_fwd" "(a f64) (b f64)" "val val" lo "      (tailcall (sym rmv_loop) a b)" "")
+      (xa-airopt-stc-fn "rmv_fwd" "(a f64) (sb val) (b f64)" "val val" lo
+        "      (tailcall (sym rmv_loop) a sb b (attr bmask 2))" "")
       (xa-airopt-stc-ipa-use-rmv "use_rmv" "rmv_fwd")
       (xa-air-ipa-ret-st-rv2 "rv2_loop" "")
       (xa-airopt-stc-fn "use_rv2" "(a f64) (b f64)" "f64" lo (xa-air-ipa-ret-st-use "rv2_loop") ""))))
@@ -1027,6 +1028,17 @@
         ((not (null (xa-air-opt-licm-st-find-fn m2 "rv2_loop"))) "ipa-ret-shake-keeps-data-ref")
         ((null (xa-air-opt-licm-st-find-fn m2 "rmv_loop")) "ipa-ret-shake-data-ref-exact")))))
 
+;; Checks the second argument's borrow bit at both edges of the split return call chain.
+(def- xa-air-ipa-ret-st-borrow-ok-p (f1 mb)
+  (let ((fwd (xa-air-ipa-ret-st-clone f1 "rmv_fwd"))
+        (use (xa-air-opt-licm-st-find-fn mb "use_rmv")))
+    (and (not (null fwd)) (not (null use))
+         (let* ((term (xa-air-blk-term (vec-ref (xa-air-fn-blocks fwd) 0)))
+                (call (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks use) 0)) 0)))
+           (and (equal (cdr (xa-air-v-get-attr (xa-air-term-attrs term) "bmask")) 2)
+                (equal (cdr (xa-air-v-get-attr (xa-air-inst-attrs call) "bmask")) 2)
+                (cdr (xa-air-v-get-attr (xa-air-inst-attrs call) "mv-exact")))))))
+
 ;; Return-slot self-test: Pass B over the fixtures, SROA after it, the merged-dispatch threading pipeline and the AIR
 ;; verifier on every result; returns nil on success or a list of failing check names.
 (def xa-air-ipa-ret-selftest ()
@@ -1043,6 +1055,7 @@
         ((xa-airopt-stc-vok m) "ipa-ret-out-verify")
         ((equal (xa-air-ipa-ret-st-rets f1 "rmv_loop") (list "f64" "f64")) "ipa-ret-mv-f64-lanes")
         ((equal (xa-air-ipa-ret-st-rets f1 "rmv_fwd") (list "f64" "f64")) "ipa-ret-mv-forwarder")
+        ((xa-air-ipa-ret-st-borrow-ok-p f1 mb) "ipa-ret-mv-borrow-mask")
         ((and (fx= (xa-air-sroa-st-n m "use_rmv" "call") 1) (fx= (xa-air-sroa-st-n m "use_rmv" "h.f64.box") 0)) "ipa-ret-mv-caller-unboxed")
         ((equal (xa-air-ipa-ret-st-rets f1 "rv2_loop") (list "f64" "f64")) "ipa-ret-raw-f64-lanes")
         ((fx= (xa-air-sroa-st-n m "use_rv2" "l.alloc") 0) "ipa-ret-raw-f64-zero-alloc")

@@ -1015,12 +1015,12 @@
            (or (fx= retcnt (xa-air-l-st-retcnt st0))
                (and (fx>= retcnt 0)
                     (or (fx< (xa-air-l-st-retcnt st0) 0) (fx<= retcnt (xa-air-l-st-retcnt st0))))))
-      (let ((st1 (xa-air-l-close-blk (xa-air-mk-term "tailcall" (cons (list 'imm-sym fname) vargs) nil nil) st0)))
+      (let ((st1 (xa-air-l-close-blk (xa-air-mk-term "tailcall" (cons (list 'imm-sym fname) vargs) nil battrs) st0)))
         (xa-air-l-cont1 'term kstk st1)))
      ((and eff-tail (stringp tg) rty-ok)
       (let ((st1 (xa-air-l-close-blk
                    (xa-air-mk-term "tailcall" (cons (list 'imm-sym fname) vargs) nil
-                     (list (list "ret-guard" tg)))
+                     (cons (list "ret-guard" tg) battrs))
                    st0)))
         (xa-air-l-cont1 'term kstk st1)))
      ((fx= retcnt 0)
