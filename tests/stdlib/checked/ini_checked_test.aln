@@ -1,0 +1,605 @@
+;;; Comprehensive tests for lib/checked_mods/ini_checked.aln (strict zero-capability
+;;; validator + canonical unquoted emitters). Covers:
+;;; - strict RFC 3629 UTF-8, bare-CR and control-char rejection with exact offsets
+;;; - section-header / key-value / quoted-value grammar and every budget boundary
+;;; - start > 0 absolute error offsets for every error code -2..-12
+;;; - bad args, short meta, extreme i64 budget and wire-size bounds
+;;; - reusable meta, emitter canaries, round-trip, and planted single-byte faults
+;;; --caps none --strict-types --fail-on-opt-fallback.
+(import ini_checked :as ic)
+
+;; Assert `got == want` for test `name`, failing loudly on mismatch.
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean predicate `ok` holds for test `name`.
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Assert string equality for test `name`.
+(def- check-str ((name str) (got str) (want str)) -> i64
+  (if (equal got want)
+    0
+    (error (cat "FAIL " name ": string mismatch"))))
+
+;; Copy bytes of string `s` into `!u8-vec` `out` in reverse index order.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str->u8-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert a byte string into a fresh `!u8-vec`.
+(def- str->u8 ((s str)) -> u8-vec
+  (let ((n (len s))) (str->u8-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Append `v[i..n)` into `!strbuf` `sb` and freeze to a string.
+(def- u8->str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert `v[p..n)` into an exact byte string.
+(def- u8->str ((v &u8-vec) (p i64) (n i64)) -> str
+  (u8->str-loop v p n (strbuf-new (fx- n p))))
+
+;; Copy `src[soff+i..soff+n)` into `dst[doff+i..doff+n)`.
+(def- clone-into-loop ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (clone-into-loop src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+;; Copy `n` bytes from `src[soff..)` into `dst[doff..)`.
+(def- clone-into ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (n i64)) -> !u8-vec
+  (clone-into-loop src soff dst doff 0 n))
+
+;; Fill `out[0..n)` with byte `b`.
+(def- fill-loop ((out !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec
+  (if (fx>= i n) out (fill-loop (u8-vec-set out i b) (fx+ i 1) n b)))
+
+;; Build doc buffer with `plen` leading 0xFF prefix bytes, then the doc bytes.
+(def- prefixed ((doc str) (plen i64)) -> u8-vec
+  (let* ((d (str->u8 doc))
+         (n (u8-vec-len d))
+         ((v !u8-vec) (fill-loop (u8-vec-make (fx+ plen n) 255) 0 plen 255)))
+    (clone-into d 0 v plen n)))
+
+;; Build buffer with `plen` leading 0xFF prefix bytes, then `v[0..)` bytes.
+(def- prefixed-vec ((v &u8-vec) (plen i64)) -> u8-vec
+  (let* ((n (u8-vec-len v))
+         ((out !u8-vec) (fill-loop (u8-vec-make (fx+ plen n) 255) 0 plen 255)))
+    (clone-into v 0 out plen n)))
+
+;; Build `doc` buffer with a UTF-8 BOM (EF BB BF) prepended.
+(def- bom-vec ((doc str)) -> u8-vec
+  (let* ((d (str->u8 doc))
+         (n (u8-vec-len d))
+         ((v0 !u8-vec) (u8-vec-make (fx+ 3 n) 0))
+         ((v !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set v0 0 239) 1 187) 2 191)))
+    (clone-into d 0 v 3 n)))
+
+;; Validate `v` at `0`; return rc.
+(def- vrc ((v &u8-vec) (ml i64) (ms i64) (me i64) (mk i64) (mv i64)) -> i64
+  (ic/ini-validate v 0 (u8-vec-len v) ml ms me mk mv))
+
+;; Validate `v` at `0` with a fresh meta; return `meta[1]` (error offset / end).
+(def- voff ((v &u8-vec) (ml i64) (ms i64) (me i64) (mk i64) (mv i64)) -> i64
+  (let (((m !i64-vec) (ic/ini-validate-into v 0 (u8-vec-len v) ml ms me mk mv (ic/ini-meta-new))))
+    (i64-vec-ref m 1)))
+
+;; Validate `v` at `0` with a fresh meta; return `meta[slot]`.
+(def- vslot ((v &u8-vec) (slot i64) (ml i64) (ms i64) (me i64) (mk i64) (mv i64)) -> i64
+  (let (((m !i64-vec) (ic/ini-validate-into v 0 (u8-vec-len v) ml ms me mk mv (ic/ini-meta-new))))
+    (i64-vec-ref m slot)))
+
+;; Validate prefixed `v` at `plen`; return rc.
+(def- vrc-p ((v &u8-vec) (plen i64) (ml i64) (ms i64) (me i64) (mk i64) (mv i64)) -> i64
+  (ic/ini-validate v plen (u8-vec-len v) ml ms me mk mv))
+
+;; Validate prefixed `v` at `plen` with a fresh meta; return `meta[1]`.
+(def- voff-p ((v &u8-vec) (plen i64) (ml i64) (ms i64) (me i64) (mk i64) (mv i64)) -> i64
+  (let (((m !i64-vec) (ic/ini-validate-into v plen (u8-vec-len v) ml ms me mk mv (ic/ini-meta-new))))
+    (i64-vec-ref m 1)))
+
+;; Generous budget shortcut: validate `v` at `0` and return rc.
+(def- wok ((v &u8-vec)) -> i64
+  (vrc v 1000 1000 1000 1000 1000))
+
+;; Generous budget shortcut: validate `v` at `0` and return error offset.
+(def- woff ((v &u8-vec)) -> i64
+  (voff v 1000 1000 1000 1000 1000))
+
+;; Generous budget shortcut: validate `doc` (string) behind a 0xFF prefix; return rc.
+(def- wok-p ((doc str) (plen i64)) -> i64
+  (vrc-p (prefixed doc plen) plen 1000 1000 1000 1000 1000))
+
+;; Generous budget shortcut: validate `doc` (string) behind a 0xFF prefix; return error offset.
+(def- woff-p ((doc str) (plen i64)) -> i64
+  (voff-p (prefixed doc plen) plen 1000 1000 1000 1000 1000))
+
+;; True iff every byte in `v[lo..hi)` equals `b`.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (u8-vec-ref v lo) b) (all-byte? v (fx+ lo 1) hi b))
+    (t nil)))
+
+;; Assemble a raw value document: "k = " + `bs[0..n)` + "\n".
+(def- u8-doc ((bs u8-vec) (n i64)) -> u8-vec
+  (let* ((base (str->u8 "k = \n"))
+         ((v0 !u8-vec) (u8-vec-make (fx+ 5 n) 0))
+         ((v1 !u8-vec) (clone-into base 0 v0 0 4))
+         ((v2 !u8-vec) (clone-into bs 0 v1 4 n))
+         ((v3 !u8-vec) (u8-vec-set v2 (fx+ 4 n) 10)))
+    v3))
+
+;; Overwrite byte at `i` of the `doc` string bytes with `b` (fresh vec).
+(def- doc-set ((doc str) (i i64) (b i64)) -> u8-vec
+  (let* ((v (str->u8 doc))
+         (n (u8-vec-len v))
+         ((out !u8-vec) (clone-into v 0 (u8-vec-make n 0) 0 n)))
+    (u8-vec-set out i b)))
+
+;; Fresh vec of length `n` holding bytes `b0 b1 b2 b3` in order (for raw UTF-8 probes).
+(def- u8-4 ((b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> u8-vec
+  (let* (((v0 !u8-vec) (u8-vec-make 4 0))
+         ((v1 !u8-vec) (u8-vec-set v0 0 b0))
+         ((v2 !u8-vec) (u8-vec-set v1 1 b1))
+         ((v3 !u8-vec) (u8-vec-set v2 2 b2))
+         ((v4 !u8-vec) (u8-vec-set v3 3 b3)))
+    v4))
+
+;; Valid grammar, counts, wrappers, error messages, and BOM handling.
+(def test-valid-grammar () -> i64
+  (progn
+    (check-eq "empty" (wok (str->u8 "")) 0)
+    (check-eq "blank" (wok (str->u8 "\n")) 0)
+    (check-eq "kv-no-nl" (wok (str->u8 "k = v")) 0)
+    (check-eq "kv" (wok (str->u8 "k = v\n")) 0)
+    (check-eq "section+kv" (wok (str->u8 "[sec]\nk = v\n")) 0)
+    (check-eq "comments" (wok (str->u8 "# comment\n; other\n\nk=v\n")) 0)
+    (check-eq "trim-quoted" (wok (str->u8 "  [  My Section  ]  \n  key   =   \"quoted value\"  \n")) 0)
+    (check-eq "quoted-escapes" (wok (str->u8 "k = \"a\\\"b\\n\\t\\\\\"\n")) 0)
+    (check-eq "inline-hash-data" (wok (str->u8 "k = a = b # data\n")) 0)
+    (check-eq "inline-semi-data" (wok (str->u8 "k = v ; still value\n")) 0)
+    (check-eq "colon-data" (wok (str->u8 "a:b = v:x\n")) 0)
+    (check-eq "dup-names-keys" (wok (str->u8 "[s]\nk = 1\n[s]\nk = 2\n")) 0)
+    (check-eq "pre-section-entry" (wok (str->u8 "k = v\n[s]\na = b\n")) 0)
+    (check-eq "crlf" (wok (str->u8 "[a]\r\nk = v\r\n")) 0)
+    (check-eq "empty-val" (wok (str->u8 "k =\n")) 0)
+    (check-eq "empty-quoted" (wok (str->u8 "k = \"\"\n")) 0)
+    (check-eq "tabs" (wok (str->u8 "\tk\t=\tv\t\n")) 0)
+    (check-eq "section-tab" (wok (str->u8 "[a\tb]\n")) 0)
+    (check-eq "bom" (wok (bom-vec "k = v\n")) 0)
+    (check-eq "bom-section" (wok (bom-vec "[s]\nk = v\n")) 0)
+    (check-eq "valid-pred" (if (ic/ini-valid? (str->u8 "k = v\n") 0 6 1000 1000 1000 1000 1000) 0 -1) 0)
+    (check-eq "invalid-pred" (if (ic/ini-valid? (str->u8 "[bad\n") 0 5 1000 1000 1000 1000 1000) 0 -1) -1)
+    (check-true "err-msg-ok" (equal (ic/ini-err-msg 0) "ok"))
+    (check-true "err-msg-1" (equal (ic/ini-err-msg -1) "bad arguments, bounds, caps, or short meta"))
+    (check-true "err-msg-12" (equal (ic/ini-err-msg -12) "max-val-len budget exceeded"))
+    (check-true "err-msg-unknown" (equal (ic/ini-err-msg 99) "unknown ini_checked error"))
+    0))
+
+;; Metadata slots, fresh-meta state, and short-meta clearing.
+(def test-meta-slots () -> i64
+  (let* ((doc (str->u8 "[s]\n# c\n\nk = v\n"))
+         ((fresh !i64-vec) (ic/ini-meta-new))
+         ((m !i64-vec) (ic/ini-validate-into doc 0 (u8-vec-len doc) 1000 1000 1000 1000 1000 fresh)))
+    (progn
+      (check-eq "fresh-rc" (ic/ini-meta-rc m) 0)
+      (check-eq "ok" (vslot doc 0 1000 1000 1000 1000 1000) 0)
+      (check-eq "ok-consumed" (vslot doc 1 1000 1000 1000 1000 1000) 15)
+      (check-eq "ok-lines" (vslot doc 2 1000 1000 1000 1000 1000) 4)
+      (check-eq "ok-sections" (vslot doc 3 1000 1000 1000 1000 1000) 1)
+      (check-eq "ok-entries" (vslot doc 4 1000 1000 1000 1000 1000) 1)
+      (check-eq "ok-comments" (vslot doc 5 1000 1000 1000 1000 1000) 1)
+      (check-eq "ok-blanks" (vslot doc 6 1000 1000 1000 1000 1000) 1)
+      (check-eq "ok-span" (vslot doc 7 1000 1000 1000 1000 1000) 15)
+      (check-eq "ok-maxkey" (vslot doc 8 1000 1000 1000 1000 1000) 1)
+      (check-eq "ok-maxval" (vslot doc 9 1000 1000 1000 1000 1000) 1)
+      (check-eq "err-rc" (vslot (str->u8 "[bad\n") 0 1000 1000 1000 1000 1000) -8)
+      (check-eq "err-off" (vslot (str->u8 "[bad\n") 1 1000 1000 1000 1000 1000) 0)
+      (check-eq "err-lines" (vslot (str->u8 "[bad\n") 2 1000 1000 1000 1000 1000) -1)
+      (check-eq "err-sec" (vslot (str->u8 "[bad\n") 3 1000 1000 1000 1000 1000) -1)
+      (check-eq "err-ent" (vslot (str->u8 "[bad\n") 4 1000 1000 1000 1000 1000) -1)
+      (check-eq "err-comm" (vslot (str->u8 "[bad\n") 5 1000 1000 1000 1000 1000) -1)
+      (check-eq "err-blank" (vslot (str->u8 "[bad\n") 6 1000 1000 1000 1000 1000) -1)
+      (check-eq "err-span" (vslot (str->u8 "[bad\n") 7 1000 1000 1000 1000 1000) -1)
+      (check-eq "err-maxkey" (vslot (str->u8 "[bad\n") 8 1000 1000 1000 1000 1000) -1)
+      (check-eq "err-maxval" (vslot (str->u8 "[bad\n") 9 1000 1000 1000 1000 1000) -1)
+      0)))
+
+;; Assert every slot of a cleared short meta vector `m` reads -1.
+(def- short-slots-loop ((m &i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (i64-vec-len m))
+    acc
+    (short-slots-loop m (fx+ i 1)
+      (fx+ acc (check-eq "short-slot" (i64-vec-ref m i) -1)))))
+
+;; Short metadata vectors (0..9 slots) are cleared to -1 with rc -1.
+(def- short-meta-loop ((n i64) (acc i64)) -> i64
+  (if (fx>= n 10)
+    acc
+    (let (((m !i64-vec) (ic/ini-validate-into (str->u8 "k = v\n") 0 6 1000 1000 1000 1000 1000 (i64-vec-make n 42))))
+      (short-meta-loop (fx+ n 1)
+        (fx+ acc
+          (fx+ (fx+ (check-eq "short-rc" (ic/ini-meta-rc m) -1)
+                    (check-eq "short-len" (i64-vec-len m) n))
+            (short-slots-loop m 0 0)))))))
+
+;; Short-meta behavior across every length 0..9.
+(def test-short-meta () -> i64
+  (short-meta-loop 0 0))
+
+;; Strict RFC 3629 UTF-8: valid 2/3/4-byte spans pass, malformed spans fail at lead.
+(def test-utf8 () -> i64
+  (progn
+    (check-eq "u2-ok" (wok (u8-doc (u8-4 194 128 0 0) 2)) 0)
+    (check-eq "u3-ok" (wok (u8-doc (u8-4 224 160 128 0) 3)) 0)
+    (check-eq "u4-ok" (wok (u8-doc (u8-4 240 144 128 128) 4)) 0)
+    (check-eq "u4-max-ok" (wok (u8-doc (u8-4 244 143 191 191) 4)) 0)
+    (check-eq "ff" (wok (doc-set "ab" 1 255)) -2)
+    (check-eq "ff-off" (woff (doc-set "ab" 1 255)) 1)
+    (check-eq "stray-cont" (wok (doc-set "ab" 1 128)) -2)
+    (check-eq "stray-cont-off" (woff (doc-set "ab" 1 128)) 1)
+    (check-eq "overlong-c0" (wok (u8-doc (u8-4 192 128 0 0) 2)) -2)
+    (check-eq "overlong-c0-off" (woff (u8-doc (u8-4 192 128 0 0) 2)) 4)
+    (check-eq "surrogate" (wok (u8-doc (u8-4 237 160 128 0) 3)) -2)
+    (check-eq "surrogate-off" (woff (u8-doc (u8-4 237 160 128 0) 3)) 4)
+    (check-eq "truncated" (wok (u8-doc (u8-4 195 0 0 0) 1)) -2)
+    (check-eq "truncated-off" (woff (u8-doc (u8-4 195 0 0 0) 1)) 4)
+    (check-eq "too-large" (wok (u8-doc (u8-4 244 144 128 128) 4)) -2)
+    (check-eq "too-large-off" (woff (u8-doc (u8-4 244 144 128 128) 4)) 4)
+    (check-eq "comment-utf8" (wok (doc-set "# a" 2 255)) -2)
+    (check-eq "comment-utf8-off" (woff (doc-set "# a" 2 255)) 2)
+    (check-eq "overlong-e0-80" (wok (u8-doc (u8-4 224 128 128 0) 3)) -2)
+    (check-eq "overlong-e0-80-off" (woff (u8-doc (u8-4 224 128 128 0) 3)) 4)
+    (check-eq "overlong-e0-9f" (wok (u8-doc (u8-4 224 159 128 0) 3)) -2)
+    (check-eq "overlong-f0-80" (wok (u8-doc (u8-4 240 128 128 128) 4)) -2)
+    (check-eq "overlong-f0-8f" (wok (u8-doc (u8-4 240 143 128 128) 4)) -2)
+    (check-eq "overlong-f0-8f-off" (woff (u8-doc (u8-4 240 143 128 128) 4)) 4)
+    (check-eq "f5-reject" (wok (u8-doc (u8-4 245 128 128 128) 4)) -2)
+    (check-eq "f5-reject-off" (woff (u8-doc (u8-4 245 128 128 128) 4)) 4)
+    0))
+
+;; Bare CR (-3) and forbidden controls (-4) with exact offsets.
+(def- ctrl-loop ((i i64) (acc i64)) -> i64
+  (let ((cases (list 0 1 8 11 12 14 31 127)))
+    (if (fx>= i 8)
+      acc
+      (ctrl-loop (fx+ i 1)
+        (fx+ acc
+          (fx+ (check-eq "ctrl-rc" (wok (doc-set "k = v" 4 (at cases i))) -4)
+            (check-eq "ctrl-off" (woff (doc-set "k = v" 4 (at cases i))) 4)))))))
+
+;; Control-character sweep plus bare-CR cases.
+(def test-cr-controls () -> i64
+  (progn
+    (check-eq "bare-cr-rc" (wok (str->u8 "a\rb = v\n")) -3)
+    (check-eq "bare-cr-off" (woff (str->u8 "a\rb = v\n")) 1)
+    (check-eq "trail-cr-rc" (wok (str->u8 "a = v\r")) -3)
+    (check-eq "trail-cr-off" (woff (str->u8 "a = v\r")) 5)
+    (check-eq "crlf-ok" (wok (str->u8 "a = v\r\n")) 0)
+    (check-eq "tab-in-value" (wok (doc-set "k = v" 4 9)) 0)
+    (check-eq "del-in-comment-rc" (wok (doc-set "# ab" 3 127)) -4)
+    (check-eq "del-in-comment-off" (woff (doc-set "# ab" 3 127)) 3)
+    (check-eq "singlepass-ctl-rc" (vrc (u8-4 0 255 0 0) 1000 1000 1000 1000 1000) -4)
+    (check-eq "singlepass-ctl-off" (voff (u8-4 0 255 0 0) 1000 1000 1000 1000 1000) 0)
+    (check-eq "singlepass-cr-rc" (vrc (u8-4 13 255 0 0) 1000 1000 1000 1000 1000) -3)
+    (check-eq "singlepass-cr-off" (voff (u8-4 13 255 0 0) 1000 1000 1000 1000 1000) 0)
+    (ctrl-loop 0 0)
+    0))
+
+;; Section-header grammar errors with exact offsets.
+(def test-section-errors () -> i64
+  (progn
+    (check-eq "unclosed-rc" (wok (str->u8 "[abc\n")) -8)
+    (check-eq "unclosed-off" (woff (str->u8 "[abc\n")) 0)
+    (check-eq "empty-rc" (wok (str->u8 "[]\n")) -8)
+    (check-eq "empty-off" (woff (str->u8 "[]\n")) 1)
+    (check-eq "empty-ws-rc" (wok (str->u8 "[   ]\n")) -8)
+    (check-eq "empty-ws-off" (woff (str->u8 "[   ]\n")) 4)
+    (check-eq "forbid-eq-rc" (wok (str->u8 "[a=b]\n")) -8)
+    (check-eq "forbid-eq-off" (woff (str->u8 "[a=b]\n")) 2)
+    (check-eq "forbid-hash-rc" (wok (str->u8 "[a#b]\n")) -8)
+    (check-eq "forbid-hash-off" (woff (str->u8 "[a#b]\n")) 2)
+    (check-eq "forbid-semi-rc" (wok (str->u8 "[a;b]\n")) -8)
+    (check-eq "forbid-semi-off" (woff (str->u8 "[a;b]\n")) 2)
+    (check-eq "forbid-nest-rc" (wok (str->u8 "[a[b]\n")) -8)
+    (check-eq "forbid-nest-off" (woff (str->u8 "[a[b]\n")) 2)
+    (check-eq "trailing-rc" (wok (str->u8 "[a b] extra\n")) -8)
+    (check-eq "trailing-off" (woff (str->u8 "[a b] extra\n")) 6)
+    (check-eq "trailing-hash-rc" (wok (str->u8 "[ a ] # x\n")) -8)
+    (check-eq "trailing-hash-off" (woff (str->u8 "[ a ] # x\n")) 6)
+    (check-eq "name-len-rc" (vrc (str->u8 "[abcdefghij]\n") 1000 1000 1000 5 1000) -11)
+    (check-eq "name-len-off" (voff (str->u8 "[abcdefghij]\n") 1000 1000 1000 5 1000) 6)
+    (check-eq "del-sec-rc" (wok (doc-set "[abc]\n" 2 127)) -4)
+    (check-eq "del-sec-off" (woff (doc-set "[abc]\n" 2 127)) 2)
+    0))
+
+;; Key-value and quoted-value grammar errors with exact offsets.
+(def test-entry-errors () -> i64
+  (progn
+    (check-eq "no-eq-rc" (wok (str->u8 "keyonly\n")) -9)
+    (check-eq "no-eq-off" (woff (str->u8 "keyonly\n")) 7)
+    (check-eq "no-eq-nl-rc" (wok (str->u8 "keyonly")) -9)
+    (check-eq "no-eq-nl-off" (woff (str->u8 "keyonly")) 7)
+    (check-eq "empty-key-rc" (wok (str->u8 "= v\n")) -9)
+    (check-eq "empty-key-off" (woff (str->u8 "= v\n")) 0)
+    (check-eq "key-space-rc" (wok (str->u8 "a b = v\n")) -9)
+    (check-eq "key-space-off" (woff (str->u8 "a b = v\n")) 1)
+    (check-eq "key-hash-rc" (wok (str->u8 "a#b = v\n")) -9)
+    (check-eq "key-hash-off" (woff (str->u8 "a#b = v\n")) 1)
+    (check-eq "key-quote-rc" (wok (str->u8 "a\"b = v\n")) -9)
+    (check-eq "key-quote-off" (woff (str->u8 "a\"b = v\n")) 1)
+    (check-eq "key-tab-rc" (wok (str->u8 "a\tb = v\n")) -9)
+    (check-eq "key-tab-off" (woff (str->u8 "a\tb = v\n")) 1)
+    (check-eq "unterm-rc" (wok (str->u8 "key = \"unterminated\n")) -10)
+    (check-eq "unterm-off" (woff (str->u8 "key = \"unterminated\n")) 6)
+    (check-eq "bad-esc-rc" (wok (str->u8 "key = \"a\\x\"\n")) -10)
+    (check-eq "bad-esc-off" (woff (str->u8 "key = \"a\\x\"\n")) 9)
+    (check-eq "bad-esc-r-rc" (wok (str->u8 "key = \"a\\r\"\n")) -10)
+    (check-eq "bad-esc-r-off" (woff (str->u8 "key = \"a\\r\"\n")) 9)
+    (check-eq "trail-after-q-rc" (wok (str->u8 "key = \"a\" trailing\n")) -10)
+    (check-eq "trail-after-q-off" (woff (str->u8 "key = \"a\" trailing\n")) 10)
+    (check-eq "stray-quote-rc" (wok (str->u8 "key = a\"b\n")) -10)
+    (check-eq "stray-quote-off" (woff (str->u8 "key = a\"b\n")) 7)
+    (check-eq "dangling-rc" (wok (doc-set "key = \"aZ\n" 8 92)) -10)
+    (check-eq "dangling-off" (woff (doc-set "key = \"aZ\n" 8 92)) 8)
+    (check-eq "key-len-rc" (vrc (str->u8 "abcdefghij = v\n") 1000 1000 1000 5 1000) -11)
+    (check-eq "key-len-off" (voff (str->u8 "abcdefghij = v\n") 1000 1000 1000 5 1000) 5)
+    (check-eq "val-len-rc" (vrc (str->u8 "k = abcdefghij\n") 1000 1000 1000 1000 5) -12)
+    (check-eq "val-len-off" (voff (str->u8 "k = abcdefghij\n") 1000 1000 1000 1000 5) 9)
+    (check-eq "qval-len-rc" (vrc (str->u8 "k = \"abcdef\"\n") 1000 1000 1000 1000 5) -12)
+    (check-eq "qval-len-off" (voff (str->u8 "k = \"abcdef\"\n") 1000 1000 1000 1000 5) 9)
+    (check-eq "qval-len-eq-rc" (vrc (str->u8 "k = \"abc\"\n") 1000 1000 1000 1000 5) 0)
+    (check-eq "qval-len-short-rc" (vrc (str->u8 "k = \"abc\"\n") 1000 1000 1000 1000 4) -12)
+    (check-eq "qval-len-short-off" (voff (str->u8 "k = \"abc\"\n") 1000 1000 1000 1000 4) 8)
+    (check-eq "val-len-eq-rc" (vrc (str->u8 "k = abcde\n") 1000 1000 1000 1000 5) 0)
+    (check-eq "key-len-eq-rc" (vrc (str->u8 "abcde = v\n") 1000 1000 1000 5 1000) 0)
+    0))
+
+;; DoS budget boundaries, zero budgets, and budget-before-grammar order.
+(def test-count-budgets () -> i64
+  (progn
+    (check-eq "lines-over-rc" (vrc (str->u8 "a = 1\nb = 2\nc = 3\n") 2 1000 1000 1000 1000) -5)
+    (check-eq "lines-over-off" (voff (str->u8 "a = 1\nb = 2\nc = 3\n") 2 1000 1000 1000 1000) 12)
+    (check-eq "lines-exact-rc" (vrc (str->u8 "a = 1\nb = 2\nc = 3\n") 3 1000 1000 1000 1000) 0)
+    (check-eq "sections-over-rc" (vrc (str->u8 "[a]\n[b]\n") 1000 1 1000 1000 1000) -6)
+    (check-eq "sections-over-off" (voff (str->u8 "[a]\n[b]\n") 1000 1 1000 1000 1000) 4)
+    (check-eq "sections-exact-rc" (vrc (str->u8 "[a]\n[b]\n") 1000 2 1000 1000 1000) 0)
+    (check-eq "entries-over-rc" (vrc (str->u8 "a = 1\nb = 2\n") 1000 1000 1 1000 1000) -7)
+    (check-eq "entries-over-off" (voff (str->u8 "a = 1\nb = 2\n") 1000 1000 1 1000 1000) 6)
+    (check-eq "entries-exact-rc" (vrc (str->u8 "a = 1\nb = 2\n") 1000 1000 2 1000 1000) 0)
+    (check-eq "zero-lines-empty-rc" (vrc (str->u8 "") 0 1000 1000 1000 1000) 0)
+    (check-eq "zero-lines-rc" (vrc (str->u8 "\n") 0 1000 1000 1000 1000) -5)
+    (check-eq "zero-lines-off" (voff (str->u8 "\n") 0 1000 1000 1000 1000) 0)
+    (check-eq "zero-sections-rc" (vrc (str->u8 "[s]\n") 1000 0 1000 1000 1000) -6)
+    (check-eq "zero-sections-off" (voff (str->u8 "[s]\n") 1000 0 1000 1000 1000) 0)
+    (check-eq "zero-entries-rc" (vrc (str->u8 "k = v\n") 1000 1000 0 1000 1000) -7)
+    (check-eq "zero-entries-off" (voff (str->u8 "k = v\n") 1000 1000 0 1000 1000) 0)
+    (check-eq "zero-key-rc" (vrc (str->u8 "k = v\n") 1000 1000 1000 0 1000) -11)
+    (check-eq "zero-key-off" (voff (str->u8 "k = v\n") 1000 1000 1000 0 1000) 0)
+    (check-eq "zero-val-rc" (vrc (str->u8 "k = v\n") 1000 1000 1000 1000 0) -12)
+    (check-eq "zero-val-off" (voff (str->u8 "k = v\n") 1000 1000 1000 1000 0) 4)
+    (check-eq "zero-val-empty-rc" (vrc (str->u8 "k =\n") 1000 1000 1000 1000 0) 0)
+    (check-eq "budget-first-rc" (vrc (str->u8 "[unclosed\n") 1000 0 1000 1000 1000) -6)
+    (check-eq "budget-first-off" (voff (str->u8 "[unclosed\n") 1000 0 1000 1000 1000) 0)
+    0))
+
+;; start > 0: every error code reports its exact absolute offset behind a prefix.
+(def test-start-offsets () -> i64
+  (progn
+    (check-eq "p-ok-rc" (wok-p "[s]\nk = v\n" 3) 0)
+    (check-eq "p-utf8-rc" (vrc-p (prefixed-vec (doc-set "ab" 1 255) 3) 3 1000 1000 1000 1000 1000) -2)
+    (check-eq "p-utf8-off" (voff-p (prefixed-vec (doc-set "ab" 1 255) 3) 3 1000 1000 1000 1000 1000) 4)
+    (check-eq "p-cr-rc" (wok-p "a\rb = v\n" 3) -3)
+    (check-eq "p-cr-off" (woff-p "a\rb = v\n" 3) 4)
+    (check-eq "p-ctl-rc" (vrc-p (prefixed-vec (doc-set "k = v" 4 1) 3) 3 1000 1000 1000 1000 1000) -4)
+    (check-eq "p-ctl-off" (voff-p (prefixed-vec (doc-set "k = v" 4 1) 3) 3 1000 1000 1000 1000 1000) 7)
+    (check-eq "p-lines-rc" (vrc-p (prefixed "\n" 3) 3 0 1000 1000 1000 1000) -5)
+    (check-eq "p-lines-off" (voff-p (prefixed "\n" 3) 3 0 1000 1000 1000 1000) 3)
+    (check-eq "p-sections-rc" (vrc-p (prefixed "[s]\n" 3) 3 1000 0 1000 1000 1000) -6)
+    (check-eq "p-sections-off" (voff-p (prefixed "[s]\n" 3) 3 1000 0 1000 1000 1000) 3)
+    (check-eq "p-entries-rc" (vrc-p (prefixed "k = v\n" 3) 3 1000 1000 0 1000 1000) -7)
+    (check-eq "p-entries-off" (voff-p (prefixed "k = v\n" 3) 3 1000 1000 0 1000 1000) 3)
+    (check-eq "p-section-rc" (wok-p "[abc\n" 3) -8)
+    (check-eq "p-section-off" (woff-p "[abc\n" 3) 3)
+    (check-eq "p-entry-rc" (wok-p "keyonly\n" 3) -9)
+    (check-eq "p-entry-off" (woff-p "keyonly\n" 3) 10)
+    (check-eq "p-quoted-rc" (wok-p "key = \"unterminated\n" 3) -10)
+    (check-eq "p-quoted-off" (woff-p "key = \"unterminated\n" 3) 9)
+    (check-eq "p-keylen-rc" (vrc-p (prefixed "abcdefghij = v\n" 3) 3 1000 1000 1000 5 1000) -11)
+    (check-eq "p-keylen-off" (voff-p (prefixed "abcdefghij = v\n" 3) 3 1000 1000 1000 5 1000) 8)
+    (check-eq "p-vallen-rc" (vrc-p (prefixed "k = abcdefghij\n" 3) 3 1000 1000 1000 1000 5) -12)
+    (check-eq "p-vallen-off" (voff-p (prefixed "k = abcdefghij\n" 3) 3 1000 1000 1000 1000 5) 12)
+    0))
+
+;; Bad-argument bounds, extreme budgets, and wire-size overflow checks.
+;; (Unboxed i64 here is the 61-bit fixnum; wider literals raise i64 overflow.)
+(def test-extremes () -> i64
+  (let ((imax 1152921504606846975)
+        (imin -1152921504606846976))
+    (progn
+      (check-eq "neg-start" (ic/ini-validate (str->u8 "k = v\n") -1 6 1000 1000 1000 1000 1000) -1)
+      (check-eq "end-before-start" (ic/ini-validate (str->u8 "k = v\n") 4 2 1000 1000 1000 1000 1000) -1)
+      (check-eq "end-past-len" (ic/ini-validate (str->u8 "k = v\n") 0 1000 1000 1000 1000 1000 1000) -1)
+      (check-eq "neg-budget" (vrc (str->u8 "k = v\n") -1 1000 1000 1000 1000) -1)
+      (check-eq "neg-key-budget" (vrc (str->u8 "k = v\n") 1000 1000 1000 -5 1000) -1)
+      (check-eq "imax-budgets" (vrc (str->u8 "[s]\nk = v\n") imax imax imax imax imax) 0)
+      (check-eq "imax-start" (ic/ini-validate (str->u8 "k = v\n") imax imax 1000 1000 1000 1000 1000) -1)
+      (check-eq "imin-start" (ic/ini-validate (str->u8 "k = v\n") imin 0 1000 1000 1000 1000 1000) -1)
+      (check-eq "sec-size-0" (ic/ini-section-wire-size 0) 3)
+      (check-eq "sec-size-1" (ic/ini-section-wire-size 1) 4)
+      (check-eq "sec-size-max" (ic/ini-section-wire-size 1152921504606846972) 1152921504606846975)
+      (check-eq "sec-size-maxp1" (ic/ini-section-wire-size 1152921504606846973) -1)
+      (check-eq "sec-size-imax" (ic/ini-section-wire-size imax) -1)
+      (check-eq "sec-size-imin" (ic/ini-section-wire-size imin) -1)
+      (check-eq "sec-size-neg" (ic/ini-section-wire-size -1) -1)
+      (check-eq "kv-size-00" (ic/ini-kv-wire-size 0 0) 4)
+      (check-eq "kv-size-11" (ic/ini-kv-wire-size 1 1) 6)
+      (check-eq "kv-size-35" (ic/ini-kv-wire-size 3 5) 12)
+      (check-eq "kv-size-max" (ic/ini-kv-wire-size 1152921504606846971 0) 1152921504606846975)
+      (check-eq "kv-size-vmax-ok" (ic/ini-kv-wire-size 0 1152921504606846971) 1152921504606846975)
+      (check-eq "kv-size-split-max" (ic/ini-kv-wire-size 5 1152921504606846966) 1152921504606846975)
+      (check-eq "kv-size-maxp1" (ic/ini-kv-wire-size 1152921504606846972 0) -1)
+      (check-eq "kv-size-kmax" (ic/ini-kv-wire-size 1152921504606846975 0) -1)
+      (check-eq "kv-size-vmax" (ic/ini-kv-wire-size 0 1152921504606846975) -1)
+      (check-eq "kv-size-imax" (ic/ini-kv-wire-size imax 0) -1)
+      (check-eq "kv-size-imin" (ic/ini-kv-wire-size 0 imin) -1)
+      (check-eq "kv-size-neg" (ic/ini-kv-wire-size -1 0) -1)
+      (check-eq "kv-size-negbig" (ic/ini-kv-wire-size -1152921504606846976 0) -1)
+      0)))
+
+;; Steady-state meta reuse: ok, then error, then ok again (slots recycle cleanly).
+(def test-meta-reuse () -> i64
+  (let* ((doc (str->u8 "[s]\n# c\n\nk = v\n"))
+         ((m0 !i64-vec) (ic/ini-meta-new))
+         ((m1 !i64-vec) (ic/ini-validate-into doc 0 (u8-vec-len doc) 1000 1000 1000 1000 1000 m0)))
+    (progn
+      (check-eq "reuse-ok" (ic/ini-meta-rc m1) 0)
+      (let* (((m2 !i64-vec) (ic/ini-validate-into (str->u8 "[bad\n") 0 5 1000 1000 1000 1000 1000 m1)))
+        (progn
+          (check-eq "reuse-err" (ic/ini-meta-rc m2) -8)
+          (check-eq "reuse-err-slot2" (i64-vec-ref m2 2) -1)
+          (let* (((m3 !i64-vec) (ic/ini-validate-into doc 0 (u8-vec-len doc) 1000 1000 1000 1000 1000 m2)))
+            (progn
+              (check-eq "reuse-ok2" (ic/ini-meta-rc m3) 0)
+              (check-eq "reuse-ok2-lines" (i64-vec-ref m3 2) 4)
+              0)))))))
+
+;; Steady-state zero-alloc reuse loop: 500 alternating validates on one meta.
+(def- reuse-loop ((good &u8-vec) (bad &u8-vec) (n i64) (meta !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((m1 !i64-vec) (ic/ini-validate-into good 0 (u8-vec-len good) 1000 1000 1000 1000 1000 meta)))
+      (progn
+        (check-eq "reuse-loop-ok" (ic/ini-meta-rc m1) 0)
+        (let* (((m2 !i64-vec) (ic/ini-validate-into bad 0 (u8-vec-len bad) 1000 1000 1000 1000 1000 m1)))
+          (progn
+            (check-eq "reuse-loop-bad" (ic/ini-meta-rc m2) -8)
+            (reuse-loop good bad (fx- n 1) m2 acc)))))))
+
+;; Run the steady-state reuse loop.
+(def test-reuse-loop () -> i64
+  (reuse-loop (str->u8 "[s]\nk = v\n") (str->u8 "[bad\n") 500 (ic/ini-meta-new) 0))
+
+;; Canonical emitters: exact bytes, canary preservation, round-trip, untouched dst.
+(def test-emitters () -> i64
+  (let* ((sec-name (str->u8 "sec"))
+         ((dst0 !u8-vec) (fill-loop (u8-vec-make 16 170) 0 16 170))
+         ((dst !u8-vec) (ic/ini-emit-section-into dst0 1 sec-name 0 3))
+         (kvk (str->u8 "k"))
+         (kvv (str->u8 "v"))
+         ((kd !u8-vec) (fill-loop (u8-vec-make 16 170) 0 16 170))
+         ((kd2 !u8-vec) (ic/ini-emit-kv-into kd 1 kvk 0 1 kvv 0 1)))
+    (progn
+      (check-str "emit-sec-bytes" (u8->str dst 1 7) "[sec]\n")
+      (check-eq "emit-sec-before" (u8-vec-ref dst 0) 170)
+      (check-eq "emit-sec-after" (u8-vec-ref dst 7) 170)
+      (check-true "emit-sec-tail" (all-byte? dst 7 16 170))
+      (check-str "emit-kv-bytes" (u8->str kd2 1 7) "k = v\n")
+      (check-eq "emit-kv-before" (u8-vec-ref kd2 0) 170)
+      (check-true "emit-kv-tail" (all-byte? kd2 7 16 170))
+      (let* (((rt !u8-vec) (fill-loop (u8-vec-make 64 170) 0 64 170))
+             ((d1 !u8-vec) (ic/ini-emit-section-into rt 0 (str->u8 "srv") 0 3))
+             ((d2 !u8-vec) (ic/ini-emit-kv-into d1 6 (str->u8 "host") 0 4 (str->u8 "db") 0 2))
+             ((d3 !u8-vec) (ic/ini-emit-kv-into d2 16 (str->u8 "port") 0 4 (str->u8 "8080") 0 4)))
+        (progn
+          (check-str "emit-rt-bytes" (u8->str d3 0 28) "[srv]\nhost = db\nport = 8080\n")
+          (check-eq "emit-rt-rc" (ic/ini-validate d3 0 28 1000 1000 1000 1000 1000) 0)
+          (check-eq "emit-rt-sec" (let (((m !i64-vec) (ic/ini-validate-into d3 0 28 1000 1000 1000 1000 1000 (ic/ini-meta-new)))) (i64-vec-ref m 3)) 1)))
+      (check-true "emit-sec-empty-untouched" (all-byte? (ic/ini-emit-section-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 sec-name 0 0) 0 16 170))
+      (check-true "emit-sec-nest-untouched" (all-byte? (ic/ini-emit-section-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 (str->u8 "a[b") 0 3) 0 16 170))
+      (check-true "emit-sec-space-untouched" (all-byte? (ic/ini-emit-section-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 (str->u8 "a ") 0 2) 0 16 170))
+      (check-true "emit-sec-utf8-untouched" (all-byte? (ic/ini-emit-section-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 (doc-set "ab" 1 255) 0 2) 0 16 170))
+      (check-true "emit-kv-eqkey-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 (str->u8 "a=b") 0 3 kvv 0 1) 0 16 170))
+      (check-true "emit-kv-quoteval-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 kvk 0 1 (str->u8 "a\"b") 0 3) 0 16 170))
+      (check-true "emit-kv-leadws-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 kvk 0 1 (str->u8 " v") 0 2) 0 16 170))
+      (check-true "emit-kv-emptykey-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 kvk 0 0 kvv 0 1) 0 16 170))
+      (check-true "emit-sec-del-untouched" (all-byte? (ic/ini-emit-section-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 (doc-set "ab" 1 127) 0 2) 0 16 170))
+      (check-true "emit-kv-crkey-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 (doc-set "ab" 1 13) 0 2 kvv 0 1) 0 16 170))
+      (check-true "emit-kv-crval-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 kvk 0 1 (doc-set "vv" 1 13) 0 2) 0 16 170))
+      (check-true "emit-kv-trailws-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 kvk 0 1 (str->u8 "v ") 0 2) 0 16 170))
+      (check-true "emit-kv-utf8key-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 (doc-set "ab" 1 255) 0 2 kvv 0 1) 0 16 170))
+      (check-true "emit-kv-utf8val-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 kvk 0 1 (doc-set "ab" 1 255) 0 2) 0 16 170))
+      (check-true "emit-kv-delval-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 kvk 0 1 (doc-set "ab" 1 127) 0 2) 0 16 170))
+      (check-true "emit-kv-small-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 5 170) 0 5 170) 0 (str->u8 "abc") 0 3 kvv 0 1) 0 5 170))
+      (check-true "emit-small-untouched" (all-byte? (ic/ini-emit-section-into (fill-loop (u8-vec-make 3 170) 0 3 170) 0 sec-name 0 3) 0 3 170))
+      (check-true "emit-oob-untouched" (all-byte? (ic/ini-emit-section-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 sec-name 100 3) 0 16 170))
+      (check-true "emit-maxwp-untouched" (all-byte? (ic/ini-emit-section-into (fill-loop (u8-vec-make 16 170) 0 16 170) 1152921504606846975 sec-name 0 3) 0 16 170))
+      (check-true "emit-minwp-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) -1152921504606846976 kvk 0 1 kvv 0 1) 0 16 170))
+      (check-true "emit-hugelen-untouched" (all-byte? (ic/ini-emit-section-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 sec-name 0 1152921504606846975) 0 16 170))
+      (let* (((e !u8-vec) (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 kvk 0 1 (str->u8 "") 0 0)))
+        (progn
+          (check-str "emit-empty-val" (u8->str e 0 5) "k = \n")
+          (check-eq "emit-empty-val-rc" (ic/ini-validate e 0 5 1000 1000 1000 1000 1000) 0)))
+      (let* ((k2 (str->u8 "k"))
+             ((d !u8-vec) (ic/ini-emit-kv-into (fill-loop (u8-vec-make 32 170) 0 32 170) 0 k2 0 1 (str->u8 "a=b # c") 0 7)))
+        (progn
+          (check-str "emit-eq-hash-val" (u8->str d 0 12) "k = a=b # c\n")
+          (check-eq "emit-eq-hash-rc" (ic/ini-validate d 0 12 1000 1000 1000 1000 1000) 0)))
+      (let* (((d !u8-vec) (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 (u8-doc (u8-4 195 169 0 0) 2) 4 2 (str->u8 "v") 0 1)))
+        (progn
+          (check-eq "emit-utf8-rc" (ic/ini-validate d 0 7 1000 1000 1000 1000 1000) 0)
+          (check-eq "emit-utf8-b0" (u8-vec-ref d 0) 195)
+          (check-eq "emit-utf8-b1" (u8-vec-ref d 1) 169)))
+      0)))
+
+;; BOM-prefixed keys are rejected by the emitter and the exported span helpers,
+;; and the exported helpers agree with emitter success/failure on every case.
+(def test-span-helpers () -> i64
+  (progn
+    (check-true "key-valid-ok" (ic/ini-key-valid? (str->u8 "k") 0 1))
+    (check-true "key-valid-bom3" (not (ic/ini-key-valid? (u8-4 239 187 191 0) 0 3)))
+    (check-true "key-valid-bomk" (not (ic/ini-key-valid? (u8-4 239 187 191 107) 0 4)))
+    (check-true "key-valid-utf8bad" (not (ic/ini-key-valid? (doc-set "ab" 1 255) 0 2)))
+    (check-true "key-valid-empty" (not (ic/ini-key-valid? (str->u8 "") 0 0)))
+    (check-true "sec-valid-ok" (ic/ini-section-name-valid? (str->u8 "sec") 0 3))
+    (check-true "sec-valid-empty" (not (ic/ini-section-name-valid? (str->u8 "") 0 0)))
+    (check-true "sec-valid-del" (not (ic/ini-section-name-valid? (doc-set "ab" 1 127) 0 2)))
+    (check-true "val-valid-ok" (ic/ini-value-valid? (str->u8 "v") 0 1))
+    (check-true "val-valid-empty" (ic/ini-value-valid? (str->u8 "") 0 0))
+    (check-true "val-valid-quote" (not (ic/ini-value-valid? (str->u8 "a\"b") 0 3)))
+    (check-true "val-valid-utf8bad" (not (ic/ini-value-valid? (doc-set "ab" 1 255) 0 2)))
+    (check-true "emit-bom3-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 (u8-4 239 187 191 0) 0 3 (str->u8 "v") 0 1) 0 16 170))
+    (check-true "emit-bomk-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 0 (u8-4 239 187 191 107) 0 4 (str->u8 "v") 0 1) 0 16 170))
+    (check-true "key-valid-bom3-nonzero" (not (ic/ini-key-valid? (prefixed-vec (u8-4 239 187 191 107) 3) 3 4)))
+    (check-true "key-valid-bom-tail" (ic/ini-key-valid? (u8-4 107 239 187 191) 0 4))
+    (check-true "sec-valid-tab-end" (not (ic/ini-section-name-valid? (str->u8 "sec\t") 0 4)))
+    (check-true "val-valid-oob" (not (ic/ini-value-valid? (str->u8 "v") 0 5)))
+    (check-true "emit-bom3-wp2-untouched" (all-byte? (ic/ini-emit-kv-into (fill-loop (u8-vec-make 16 170) 0 16 170) 2 (u8-4 239 187 191 0) 0 3 (str->u8 "v") 0 1) 0 16 170))
+    0))
+
+;; Planted single-byte faults on a valid baseline, each with its exact code/offset.
+(def test-planted-faults () -> i64
+  (let ((base "[srv]\nhost = db\nport = 8080\n"))
+    (progn
+      (check-eq "base" (wok (str->u8 base)) 0)
+      (check-eq "f-utf8-rc" (wok (doc-set base 1 255)) -2)
+      (check-eq "f-utf8-off" (woff (doc-set base 1 255)) 1)
+      (check-eq "f-unclosed-rc" (wok (doc-set base 4 120)) -8)
+      (check-eq "f-unclosed-off" (woff (doc-set base 4 120)) 0)
+      (check-eq "f-noeq-rc" (wok (doc-set base 11 32)) -9)
+      (check-eq "f-noeq-off" (woff (doc-set base 11 32)) 15)
+      (check-eq "f-emptykey-rc" (wok (doc-set base 6 61)) -9)
+      (check-eq "f-emptykey-off" (woff (doc-set base 6 61)) 6)
+      (check-eq "f-ctrl-rc" (wok (doc-set base 13 1)) -4)
+      (check-eq "f-ctrl-off" (woff (doc-set base 13 1)) 13)
+      (check-eq "f-cr-rc" (wok (doc-set base 11 13)) -3)
+      (check-eq "f-cr-off" (woff (doc-set base 11 13)) 11)
+      (check-eq "f-unterm-rc" (wok (doc-set base 13 34)) -10)
+      (check-eq "f-unterm-off" (woff (doc-set base 13 34)) 13)
+      (check-eq "f-keylen-rc" (vrc (str->u8 base) 1000 1000 1000 3 1000) -11)
+      (check-eq "f-keylen-off" (voff (str->u8 base) 1000 1000 1000 3 1000) 9)
+      (check-eq "f-vallen-rc" (vrc (str->u8 base) 1000 1000 1000 1000 1) -12)
+      (check-eq "f-vallen-off" (voff (str->u8 base) 1000 1000 1000 1000 1) 14)
+      (check-eq "f-lines-rc" (vrc (str->u8 base) 2 1000 1000 1000 1000) -5)
+      (check-eq "f-lines-off" (voff (str->u8 base) 2 1000 1000 1000 1000) 16)
+      (check-eq "f-sections-rc" (vrc (str->u8 base) 1000 0 1000 1000 1000) -6)
+      (check-eq "f-entries-rc" (vrc (str->u8 base) 1000 1000 1 1000 1000) -7)
+      (check-eq "f-entries-off" (voff (str->u8 base) 1000 1000 1 1000 1000) 16)
+      0)))
+
+;; Run every ini_checked conformance, budget, emitter, and fault suite.
+(def main () -> str
+  (progn (test-valid-grammar) (test-meta-slots) (test-short-meta) (test-utf8)
+         (test-cr-controls) (test-section-errors) (test-entry-errors)
+         (test-count-budgets) (test-start-offsets) (test-extremes)
+         (test-meta-reuse) (test-reuse-loop) (test-emitters) (test-span-helpers) (test-planted-faults))
+  "INI_CHECKED_OK ALL_TESTS_PASSED")
