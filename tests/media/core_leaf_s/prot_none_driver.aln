@@ -1,0 +1,58 @@
+;;; tests/media/core_leaf_s/prot_none_driver.aln -- Overlap precedence with unreadable decode limits, and the bounds of the public
+;;; TIFF orientation wrapper. An overlap of input and output is INVALID_ARG before anyone reads the limits, which lie on a
+;;; PROT_NONE page here: a read ends the program with SIGSEGV.
+;;; core_leaf_s_test.aln links it with amm_core.c, the leaf and stubs.als, and runs it as: prot_none_driver PROFILE TARGET, with the
+;;; AMM_PROFILE of that amm_core.c and the host's compiler target. A failed check prints its number, which is the status.
+
+(import core_leaf_s.driver_kit :only (with-bufs buf buf-free chk put-bytes!))
+(import core_leaf_s.leaf_abi :only (img-width img-width!))
+(import core_leaf_s.sdk_abi :only (last-error))
+(import sdk_c_driver.support_mods.heap :only (fill has-sub))
+(extern-c c-getpagesize "getpagesize" () -> i32)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+
+;; Check k: the call was refused as an invalid argument. Check k+1: it named the overlap and left the output alone.
+(def- refused ((rc i64) (im int) (k i64)) -> i64 (!io !ffi)
+  (progn
+    (chk (= rc 1) k)
+    (chk (and (= (img-width im) 305419896) (has-sub (last-error) "overlapping")) (fx+ k 1))))
+
+;; The output record is its own input.
+(def- overlap-first ((limits int) (full bool)) -> i64 (!io !ffi)
+  (with-bufs ((im 48))
+    (sdk-image-init im)
+    (img-width! im 305419896)
+    (refused (sdk-decode im 48 limits im) im 91)
+    (if full
+      (progn (refused (sdk-region im 48 0 0 4 4 limits im) im 93) (refused (sdk-thumbnail im 48 64 64 limits im) im 95))
+      0)))
+
+;; The whole 32-bit result, so that a wrapper which returns more than a uint8_t shows. The leaf gives the wrapper 1 to 8, so the
+;; upper bits are clear even where the C ABI leaves them open.
+(def- orientation ((tiff int) (n int)) -> i64 !ffi (sdk-tiff-orientation tiff n))
+
+;; One big endian entry with orientation 8, alone and in 70000 bytes, and again past the first 64 KiB, which don't count.
+(def- tiff-bounds () -> i64 (!io !ffi)
+  (with-bufs ((be8 26) (big 70000))
+    (put-bytes! be8 '(77 77 0 42 0 0 0 8 0 1 1 18 0 3 0 0 0 1 0 8 0 0 0 0 0 0))
+    (chk (and (= (orientation 0 16) 1) (= (orientation be8 0) 1)) 97)
+    (chk (= (orientation be8 26) 8) 98)
+    (fill big 0 70000)
+    (ffi-memcpy big be8 26)
+    (chk (= (orientation big 70000) 8) 100)
+    (put-bytes! (ffi-ptr-add big 4) '(0 1 0 0))
+    (ffi-memcpy (ffi-ptr-add big 65536) (ffi-ptr-add be8 8) 18)
+    (chk (= (orientation big 70000) 1) 101)))
+
+;; MAP_PRIVATE | MAP_ANONYMOUS.
+(def- map-flags ((target str)) -> i64 (if (equal target "aarch64-apple-darwin") 4098 34))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (let* ((args (cdr (sys-argv))) (_ (chk (fx= (length args) 2) 89)) (page (c-getpagesize))
+         (limits (c-mmap 0 page 0 (map-flags (cadr args)) -1 0)))
+    (chk (not (= limits 18446744073709551615)) 90)
+    (overlap-first limits (equal (car args) "1"))
+    (tiff-bounds)
+    (chk (= (c-munmap limits page) 0) 102)))

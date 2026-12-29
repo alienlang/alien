@@ -1,0 +1,24 @@
+;;; tests/media/core_leaf_s/teardown_driver.aln -- One orientation call and a shutdown, after a clean start of the worker or a
+;;; failed one. core_leaf_s_test.aln links it with amm_core.c, the leaf and stubs.als. The argument "fail" makes the runtime
+;;; refuse to start.
+;;; A worker whose start failed has nothing to tear down, so the stubs must count no teardown call then, and two otherwise.
+;;; The status is 0, 1 after a wrong failed start and 2 after a wrong clean one.
+
+(import core_leaf_s.driver_kit :only (with-bufs buf buf-free chk))
+(import core_leaf_s.sdk_abi)
+(import sdk_c_driver.support_mods.heap :only (fill))
+(extern-c stub-fail-init "amm_stub_fail_init" () -> void)
+(extern-c stub-teardowns "amm_stub_teardowns" () -> i32)
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (with-bufs ((a 4) (b 4))
+    (fill a 0 4)
+    (fill b 0 4)
+    ;; The input lies above the output, which is the last byte of its block, so Memcheck sees an access past either one.
+    (let ((fail (equal (cdr (sys-argv)) '("fail"))) (in (if (< a b) b a)) (orientation (ffi-ptr-add (if (< a b) a b) 3)))
+      (if fail (stub-fail-init) nil)
+      (let* ((rc (sdk-exif in 4 orientation)) (shut (sdk-shutdown)) (calls (stub-teardowns)))
+        (if fail
+          (chk (and (= rc 8) (= shut 8) (= calls 0)) 1)
+          (chk (and (= rc 0) (= shut 0) (= calls 2)) 2))))))

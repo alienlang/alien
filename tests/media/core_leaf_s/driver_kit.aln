@@ -1,0 +1,48 @@
+;;; tests/media/core_leaf_s/driver_kit.aln -- Buffers, C text and failure exits for the core leaf and core boundary drivers.
+
+(module core_leaf_s.driver_kit
+  (export with-bufs buf buf-free fail! chk put-bytes! put-i64s! put-u32s! text?)
+  (import sdk_c_driver.support_mods.heap :only (cstr u32!))
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-exit "exit" ((status i32)) -> void)
+
+  ;; Prints text on stderr and ends the program with status.
+  (def fail! ((status i64) (text str)) -> i64 (!io !ffi)
+    (progn (print-err text) (c-exit status) status))
+
+  ;; Check k of a unit driver: ends the program with status k unless ok holds.
+  (def chk ((ok bool) (k i64)) -> i64 (!io !ffi)
+    (if ok 0 (fail! k (cat "UNIT FAIL " (str k)))))
+
+  ;; A block of exactly n bytes. Memcheck reports a read of a byte that nothing wrote, and any access past the end.
+  (def buf ((n i64)) -> int (!io !ffi)
+    (let ((p (c-malloc n))) (if (= p 0) (fail! 99 "out of memory") nil) p))
+  (def buf-free ((p int)) -> i64 !ffi (progn (c-free p) 0))
+
+  ;; (with-bufs ((name bytes) ...) body...): binds each name to a block of its own, runs body, and frees the blocks.
+  (defmacro with-bufs (entries &rest body)
+    `(let ,(buf-bindings entries)
+       (let ((result# (progn ,@body)))
+         ,@(buf-frees entries)
+         result#)))
+  (def- buf-bindings (entries)
+    (if (null entries) nil
+      (cons (list (car (car entries)) (list 'buf (cadr (car entries)))) (buf-bindings (cdr entries)))))
+  (def- buf-frees (entries)
+    (if (null entries) nil (cons (list 'buf-free (car (car entries))) (buf-frees (cdr entries)))))
+
+  ;; Stores the bytes, 64-bit words or 32-bit words of xs from p on. Returns p.
+  (def put-bytes! ((p int) (xs (list i64))) -> int !ffi (bytes-from p 0 xs))
+  (def- bytes-from ((p int) (o i64) (xs (list i64))) -> int !ffi
+    (if (null xs) p (progn (ffi-write-u8 p o (car xs)) (bytes-from p (fx+ o 1) (cdr xs)))))
+  (def put-i64s! ((p int) (xs (list i64))) -> int !ffi (i64s-from p 0 xs))
+  (def- i64s-from ((p int) (o i64) (xs (list i64))) -> int !ffi
+    (if (null xs) p (progn (ffi-write-i64 p o (car xs)) (i64s-from p (fx+ o 8) (cdr xs)))))
+  (def put-u32s! ((p int) (xs (list i64))) -> int !ffi (u32s-from p 0 xs))
+  (def- u32s-from ((p int) (o i64) (xs (list i64))) -> int !ffi
+    (if (null xs) p (progn (u32! p o (car xs)) (u32s-from p (fx+ o 4) (cdr xs)))))
+
+  ;; True when the C string at p is exactly text.
+  (def text? ((p int) (text str)) -> bool !ffi (equal (cstr p) text))
+)

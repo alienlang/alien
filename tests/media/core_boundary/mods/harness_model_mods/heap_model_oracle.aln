@@ -1,94 +1,146 @@
-;;; tests/media/core_boundary/mods/harness_model_mods/heap_model_oracle.aln -- Independent wrapper model and randomized comparison cases for harness_model_mods.heap_model.
+;;; tests/media/core_boundary/mods/harness_model_mods/heap_model_oracle.aln -- Independent model of the decisions that amm_core.c
+;;; used to make itself, compared with the leaf over random cases.
 
 (module mods.harness_model_mods.heap_model_oracle
-  (export heap-model-oracle-c)
+  (export case-alloc case-step case-outcomes)
+  (import core_leaf_s.driver_kit :only (with-bufs buf buf-free))
+  (import core_leaf_s.leaf_abi)
+  (import sdk_c_driver.support_mods.heap :only (fill mem-eq u8! u32@ u64@))
+  (import mods.harness_model_mods.heap_model_tracker :only (die tally one-of one-word))
 
-  ;; Independent C wrapper decision model and randomized alloc, step, and outcome comparison cases.
-  (def heap-model-oracle-c () -> str
-    (cat
-      "/* Independent model of the decisions the C wrapper used to make itself. */\n"
-      "static int m_alloc_ok(const uint8_t *own, int64_t len, int64_t slot, int64_t nbytes) {\n"
-      "  int meta = len==48;\n"
-      "  if (!own || (!meta && len!=16)) return 0;\n"
-      "  if (slot<0 || slot>2*meta || nbytes<meta || (uint64_t)nbytes>268435456ULL) return 0;\n"
-      "  return get64(own+8*slot)==0;\n"
-      "}\n"
-      "static int64_t m_alloc_size(const uint8_t *own, int64_t len, int64_t slot, int64_t nbytes) {\n"
-      "  if (!m_alloc_ok(own,len,slot,nbytes)) return 0;\n"
-      "  return nbytes>0 ? nbytes : 1;\n"
-      "}\n"
-      "static void m_text(uint8_t *err, int64_t len, const char *text) {\n"
-      "  if (len<=0) return;\n"
-      "  int64_t n=0; while (text[n] && n<len-1) { err[n]=(uint8_t)text[n]; n++; }\n"
-      "  err[n]=0;\n"
-      "}\n"
-      "static int64_t m_outcome(int64_t code, uint8_t *err, int64_t len) {\n"
-      "  static const char *rows[5] = {\"amm: runtime is trapped\",\"amm: runtime is shut down\",\n"
-      "    \"amm: worker spawn failed\",\"amm: alien_lib_init failed\",\"amm: runtime trap\"};\n"
-      "  static const int codes[5] = {8,9,8,8,8};\n"
-      "  if (code==0) { err[0]=0; return 0; }\n"
-      "  if (code<1 || code>5) return 8;\n"
-      "  m_text(err,len,rows[code-1]); return codes[code-1];\n"
-      "}\n"
-      "static void case_alloc(void) {\n"
-      "  static const int64_t lens[]={0,15,16,17,47,48,49,16,48,48};\n"
-      "  static const int64_t ns[]={-1,0,1,2,17,67108864,268435456,268435457,INT64_MAX,INT64_MIN};\n"
-      "  uint8_t a[64], b[64]; memset(a,0,sizeof a);\n"
-      "  for (int i=0;i<6;i++) put64(a+8*i, rnd(3)==0 ? 0 : rnd64()|1);\n"
-      "  /* Occupancy comes from the pointer words alone; length words keep arbitrary values. */\n"
-      "  memcpy(b,a,sizeof a);\n"
-      "  int64_t len=lens[rnd(10)], slot=(int64_t)rnd(8)-2;\n"
-      "  int64_t n = rnd(3)==0 ? (int64_t)rnd(300000000) - 1000 : ns[rnd(10)];\n"
-      "  int64_t addr = rnd(4)==0 ? 0 : (int64_t)(rnd64()|1);\n"
-      "  g_cases++;\n"
-      "  if (amm_s_host_alloc_size(a,len,slot,n) != m_alloc_size(b,len,slot,n))\n"
-      "    die(\"alloc size\", amm_s_host_alloc_size(a,len,slot,n), m_alloc_size(b,len,slot,n));\n"
-      "  int64_t want = addr && m_alloc_ok(b,len,slot,n) ? 1 : 0;\n"
-      "  if (want) { put64(b+8*slot,(uint64_t)addr); put64(b+len/2+8*slot,(uint64_t)n); }\n"
-      "  int64_t got = amm_s_host_alloc_record(a,len,slot,addr,n);\n"
-      "  if (got!=want || memcmp(a,b,sizeof a)) die(\"alloc record\",got,want);\n"
-      "}\n"
-      "static void case_step(void) {\n"
-      "  int64_t state = rnd(2) ? (int64_t)rnd(512) : (int64_t)rnd64();\n"
-      "  int64_t ev = rnd(4) ? (int64_t)rnd(20)-2 : (int64_t)rnd64();\n"
-      "  int64_t len = rnd(5)==0 ? 39 : (rnd(2) ? 40 : 48);\n"
-      "  uint8_t a[48], b[48]; for (int i=0;i<48;i++) a[i]=b[i]=(uint8_t)(0xA5+i);\n"
-      "  int64_t fx = amm_s_step(state,ev);\n"
-      "  if (len>=40) {\n"
-      "    put64(b,(uint32_t)fx & 511u); put64(b+8,(uint64_t)(fx>>24 & 15));\n"
-      "    put64(b+16,(uint64_t)(fx>>16 & 15)); put64(b+24,(uint64_t)(fx>>20 & 15));\n"
-      "    put64(b+32,(uint64_t)(fx>>32));\n"
-      "  }\n"
-      "  g_cases++;\n"
-      "  int64_t got=amm_s_step_fx(state,ev,a,len);\n"
-      "  if (got!=(len>=40) || memcmp(a,b,sizeof a)) die(\"step effects\",got,fx);\n"
-      "}\n"
-      "static void fill_err(uint8_t *a, uint8_t *b) { for (int i=0;i<512;i++) a[i]=b[i]=(uint8_t)(i*37+11); }\n"
-      "static void case_outcomes(void) {\n"
-      "  static const int64_t lens[]={1,16,79,80,96,512,512};\n"
-      "  uint8_t a[512], b[512]; char src[600];\n"
-      "  int64_t len=lens[rnd(7)], why=(int64_t)rnd(12)-3, rc=(int64_t)rnd(14)-2;\n"
-      "  unsigned sl=rnd(560); for (unsigned i=0;i<sl;i++) src[i]=(char)(33+rnd(90)); src[sl]=0;\n"
-      "  fill_err(a,b); g_cases++;\n"
-      "  int64_t want = why ? m_outcome(why,b,len) : rc;\n"
-      "  if (!why) m_text(b,len,src);\n"
-      "  int64_t got=amm_s_handback(why,rc,(const uint8_t*)src,a,len);\n"
-      "  if (got!=want || memcmp(a,b,sizeof a)) die(\"handback\",got,want);\n"
-      "  static const int32_t codes[]={0,0,1,-1,7,-3,INT32_MAX,INT32_MIN,42,-2147483647};\n"
-      "  int32_t d = rnd(3) ? codes[rnd(10)] : (int32_t)rnd64();\n"
-      "  int32_t s = rnd(3) ? codes[rnd(10)] : (int32_t)rnd64();\n"
-      "  if (rnd(3)==0) { d=0; s=0; }\n"
-      "  fill_err(a,b); g_cases++;\n"
-      "  want = !d && !s ? m_outcome(why,b,len) : 8;\n"
-      "  if ((d||s) && len>=80) {\n"
-      "    char text[128]; snprintf(text,sizeof text,\"amm: runtime teardown failed (detach=%d, shutdown=%d)\",d,s);\n"
-      "    memcpy(b,text,strlen(text)+1);\n"
-      "  }\n"
-      "  got=amm_s_shutdown_outcome(why,d,s,a,len);\n"
-      "  if (got!=want || memcmp(a,b,sizeof a)) die(\"shutdown outcome\",got,want);\n"
-      "  g_cases++;\n"
-      "  int64_t kind=(int64_t)rnd(24)-4;\n"
-      "  if (amm_s_owned_slots(kind) != (kind==8?3:1)) die(\"owned slots\",kind,amm_s_owned_slots(kind));\n"
-      "}\n"
-      ""))
+  ;; ---- Allocator records ----
+
+  ;; Whether slot of the record of this many bytes at own may take n bytes. A record of 16 bytes is one slot, and one of 48 is the
+  ;; three of the metadata, which refuse an empty block. The first half of a record holds addresses, and only those say what is
+  ;; taken.
+  (def- alloc-ok? ((own int) (bytes i64) (slot i64) (n int)) -> bool !ffi
+    (let ((last (if (fx= bytes 48) 2 0)) (least (if (fx= bytes 48) 1 0)))
+      (and (or (fx= bytes 48) (fx= bytes 16)) (fx>= slot 0) (fx<= slot last) (>= n least) (<= n 268435456)
+           (= (u64@ own (fx* 8 slot)) 0))))
+
+  ;; Fills words i to 5 of a record with nothing or an odd number. A length word means nothing for occupancy, so it is random, too.
+  (def- fill-record ((own int) (i i64)) -> i64 !ffi
+    (if (fx= i 6) 0
+      (progn (ffi-write-i64 own (fx* 8 i) (if (= (rnd 3) 0) 0 (rnd-odd))) (fill-record own (fx+ i 1)))))
+
+  (def- lens () -> (list i64) '(0 15 16 17 47 48 49 16 48 48))
+  (def- sizes () -> (list int) '(-1 0 1 2 17 67108864 268435456 268435457 9223372036854775807 -9223372036854775808))
+
+  ;; One record, slot, size and address. The leaf must want the size of the model, and record exactly what the model does.
+  (def case-alloc () -> i64 (!io !ffi)
+    (with-bufs ((a 64) (b 64))
+      (fill a 0 64)
+      (fill-record a 0)
+      (ffi-memcpy b a 64)
+      (let* ((bytes (one-of (lens) 10)) (slot (fx- (rnd 8) 2)) (n (if (= (rnd 3) 0) (fx- (rnd 300000000) 1000) (one-word (sizes) 10)))
+             (addr (if (= (rnd 4) 0) 0 (rnd-odd))) (ok (alloc-ok? b bytes slot n)) (want (if ok (if (> n 0) n 1) 0))
+             (_c (tally 1)) (size (host-alloc-size a bytes slot n)))
+        (if (= size want) 0 (die "alloc size" size want))
+        (let ((record (if (and ok (not (= addr 0))) 1 0)))
+          (if (fx= record 1)
+            (progn (ffi-write-i64 b (fx* 8 slot) addr) (ffi-write-i64 b (fx+ (fx/ bytes 2) (fx* 8 slot)) n))
+            nil)
+          (let ((got (host-alloc-record a bytes slot addr n)))
+            (if (and (= got record) (mem-eq a b 64)) 0 (die "alloc record" got record)))))))
+
+  ;; ---- Lifecycle effects ----
+
+  ;; Fills p[i..48) with the bytes 165 + i.
+  (def- ramp ((p int) (i i64)) -> i64 !ffi
+    (if (fx= i 48) 0 (progn (ffi-write-u8 p i (fxand (fx+ 165 i) 255)) (ramp p (fx+ i 1)))))
+
+  ;; Writes the packed effects fx as five words: the state, the next event, the wake mask, the operation and the result. The packing is
+  ;; the same on every target of the SDK, which is little endian, so the halves of fx are read back as 32-bit numbers.
+  (def- unpack-effects ((b int) (fx int)) -> i64 (!io !ffi)
+    (with-bufs ((packed 8))
+      (ffi-write-i64 packed 0 fx)
+      (let ((low (u32@ packed 0)))
+        (ffi-write-i64 b 0 (fxand low 511))
+        (ffi-write-i64 b 8 (fxand (fxshr low 24) 15))
+        (ffi-write-i64 b 16 (fxand (fxshr low 16) 15))
+        (ffi-write-i64 b 24 (fxand (fxshr low 20) 15))
+        (ffi-write-i64 b 32 (ffi-read-i32 packed 4))
+        0)))
+
+  ;; One event. The unpacked effects must say what the packed ones do, and an output of 39 bytes gets nothing.
+  (def case-step () -> i64 (!io !ffi)
+    (with-bufs ((a 48) (b 48))
+      (let* ((state (if (= (rnd 2) 0) (rnd64) (rnd 512))) (event (if (= (rnd 4) 0) (rnd64) (fx- (rnd 20) 2)))
+             (bytes (if (= (rnd 5) 0) 39 (if (= (rnd 2) 0) 48 40))) (fx (leaf-step state event)))
+        (ramp a 0)
+        (ramp b 0)
+        (if (fx>= bytes 40) (unpack-effects b fx) 0)
+        (tally 1)
+        (let ((got (leaf-step-fx state event a bytes)))
+          (if (and (= got (if (fx>= bytes 40) 1 0)) (mem-eq a b 48)) 0 (die "step effects" got fx))))))
+
+  ;; ---- Outcomes and diagnostics ----
+
+  (def- pattern ((p int) (i i64)) -> i64 !ffi
+    (if (fx= i 512) 0 (progn (ffi-write-u8 p i (fxand (fx+ (fx* i 37) 11) 255)) (pattern p (fx+ i 1)))))
+
+  ;; Writes text to an error buffer of room bytes, cut where the final NUL has to go.
+  (def- put-text ((err int) (room i64) (text str)) -> i64 !ffi
+    (let ((n (if (fx< (len text) room) (len text) (fx- room 1)))) (text-from err text 0 n)))
+  (def- text-from ((err int) (text str) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) (progn (ffi-write-u8 err n 0) 0) (progn (ffi-write-u8 err i (byte text i)) (text-from err text (fx+ i 1) n))))
+
+  ;; Diagnostic and public code of an internal outcome. An unknown one is a trap that says nothing.
+  (def- model-outcome ((code i64) (err int) (room i64)) -> i64 !ffi
+    (case code
+      ((0) (progn (ffi-write-u8 err 0 0) 0))
+      ((1) (progn (put-text err room "amm: runtime is trapped") 8))
+      ((2) (progn (put-text err room "amm: runtime is shut down") 9))
+      ((3) (progn (put-text err room "amm: worker spawn failed") 8))
+      ((4) (progn (put-text err room "amm: alien_lib_init failed") 8))
+      ((5) (progn (put-text err room "amm: runtime trap") 8))
+      (else 8)))
+
+  ;; n random characters from '!' to 'z'.
+  (def- random-text ((p int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) (progn (ffi-write-u8 p n 0) 0)
+      (progn (ffi-write-u8 p i (fx+ 33 (rnd 90))) (random-text p (fx+ i 1) n))))
+
+  (def case-outcomes () -> i64 (!io !ffi)
+    (with-bufs ((clean 512) (a 512) (b 512) (src 600))
+      (pattern clean 0)
+      (let* ((room (one-of '(1 16 79 80 96 512 512) 7)) (why (fx- (rnd 12) 3)) (rc (fx- (rnd 14) 2)) (n (rnd 560)))
+        (random-text src 0 n)
+        (case-handback clean a b src n room why rc)
+        (case-shutdown clean a b room why)
+        (case-owned-slots))))
+
+  ;; A command that ran keeps its result and text, and a refusal replaces both.
+  (def- case-handback ((clean int) (a int) (b int) (src int) (n i64) (room i64) (why i64) (rc i64)) -> i64 (!io !ffi)
+    (progn
+      (ffi-memcpy a clean 512)
+      (ffi-memcpy b clean 512)
+      (tally 1)
+      (let ((want (if (fx= why 0) rc (model-outcome why b room))) (kept (if (fx< n room) n (fx- room 1))))
+        (if (fx= why 0) (progn (if (fx> kept 0) (ffi-memcpy b src kept) nil) (ffi-write-u8 b kept 0)) nil)
+        (let ((got (handback why rc src a room)))
+          (if (and (= got want) (mem-eq a b 512)) 0 (die "handback" got want))))))
+
+  (def- codes () -> (list i64) '(0 0 1 -1 7 -3 2147483647 -2147483648 42 -2147483647))
+
+  ;; A failed teardown wins over the outcome. Its text needs 80 bytes.
+  (def- case-shutdown ((clean int) (a int) (b int) (room i64) (why i64)) -> i64 (!io !ffi)
+    (let* ((d (if (= (rnd 3) 0) (rnd-i32) (one-of (codes) 10))) (s (if (= (rnd 3) 0) (rnd-i32) (one-of (codes) 10)))
+           (none (= (rnd 3) 0)) (detach (if none 0 d)) (shut (if none 0 s)) (failed (not (and (= detach 0) (= shut 0)))))
+      (ffi-memcpy a clean 512)
+      (ffi-memcpy b clean 512)
+      (tally 1)
+      (let ((want (if failed 8 (model-outcome why b room))))
+        (if (and failed (fx>= room 80))
+          (put-text b room (cat "amm: runtime teardown failed (detach=" (str detach) ", shutdown=" (str shut) ")"))
+          0)
+        (let ((got (shutdown-outcome why detach shut a room)))
+          (if (and (= got want) (mem-eq a b 512)) 0 (die "shutdown outcome" got want))))))
+
+  ;; Metadata owns three blocks and every other command one.
+  (def- case-owned-slots () -> i64 (!io !ffi)
+    (progn
+      (tally 1)
+      (let* ((kind (fx- (rnd 24) 4)) (got (owned-slots kind)))
+        (if (= got (if (fx= kind 8) 3 1)) 0 (die "owned slots" kind got)))))
 )

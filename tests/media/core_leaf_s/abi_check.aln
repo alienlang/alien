@@ -1,0 +1,281 @@
+;;; tests/media/core_leaf_s/abi_check.aln -- Compares the C declarations of the Alien drivers with the C headers.
+;;; Usage: abi_check GROUP=FILE... -- SOURCE...
+;;;
+;;; A C caller gets its calls checked by the compiler. For the drivers and hooks of the core leaf and core boundary suites this
+;;; program does that, in two steps:
+;;; - Each prototype listed below must be in the file of its own group with exactly these C types: the same integer types, pointees
+;;;   and const qualifiers. Parameter names don't count. A function missing from its file is an error, wherever else it may be.
+;;; - Each extern-c, extern-leaf and .als definition of an amm_* symbol in a SOURCE must pass and return what its listed prototype
+;;;   says, as far as an Alien type can tell. A symbol without a listed prototype is an error.
+;;; Record accessors of the form (def img-FIELD[!] (...) ... (OP p N ...)) must use the offset that the generated leaf header
+;;; defines as ammimage_OFF_FIELD, and likewise for probe, meta and lim.
+;;; The last line is ABI_CHECK_OK with the number of prototypes, signatures and offsets. The status is 1 on a mismatch.
+;;;
+;;; The groups are leaf and native, the generated headers of the Typed Alien-S leaf and the media library; sdk and testing,
+;;; amm_core.h as the C preprocessor leaves it without and with AMM_TESTING; and hidden, the preprocessed amm_core.c. Only the
+;;; functions of the hidden group may be declared by amm_core.c alone.
+
+(import str :as s)
+
+;; ---- Expected prototypes ----
+
+;; Functions of amm_leaf_s.h that the drivers call.
+(def- leaf-prototypes () -> (list str)
+  (list "int64_t amm_s_spans_overlap(int64_t, int64_t, int64_t, int64_t)"
+        "int64_t amm_s_zero_struct(uint8_t *, int64_t)"
+        "int64_t amm_s_copy_cstr(uint8_t *, int64_t, const uint8_t *)"
+        "int64_t amm_s_lim_span(const uint8_t *, int64_t)"
+        "int64_t amm_s_limits_default(uint8_t *, int64_t)"
+        "int64_t amm_s_load_pack_limits(const uint8_t *, int64_t, uint8_t *, int64_t)"
+        "int64_t amm_s_check_in_span(int64_t, int64_t, int64_t)"
+        "int64_t amm_s_image_out_valid(const uint8_t *, int64_t)"
+        "int64_t amm_s_probe_out_valid(const uint8_t *, int64_t)"
+        "int64_t amm_s_meta_out_valid(const uint8_t *, int64_t)"
+        "int64_t amm_s_check_thumb_dims(int64_t, int64_t)"
+        "int64_t amm_s_host_alloc_ok(const uint8_t *, int64_t, int64_t, int64_t)"
+        "int64_t amm_s_host_alloc_size(const uint8_t *, int64_t, int64_t, int64_t)"
+        "int64_t amm_s_host_alloc_record(uint8_t *, int64_t, int64_t, int64_t, int64_t)"
+        "int64_t amm_s_owned_slots(int64_t)"
+        "int64_t amm_s_out_contract_ok(const uint8_t *, int64_t, const uint8_t *, int64_t)"
+        "int64_t amm_s_check_meta_contract(const uint8_t *, int64_t, const uint8_t *, int64_t)"
+        "int64_t amm_s_unpack_image_meta(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t)"
+        "int64_t amm_s_unpack_probe(const uint8_t *, int64_t, uint8_t *, int64_t)"
+        "int64_t amm_s_unpack_meta(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t)"
+        "int64_t amm_s_validate_image_op(const int64_t *, const uint8_t *, int64_t, uint8_t *, int64_t)"
+        "int64_t amm_s_validate_encode_args(const int64_t *, const uint8_t *, int64_t, uint8_t *, int64_t)"
+        "int64_t amm_s_validate_camera_nv21(const int64_t *)"
+        "int64_t amm_s_classify_raw_rc(int64_t, int64_t)"
+        "int64_t amm_s_step(int64_t, int64_t)"
+        "int64_t amm_s_step_fx(int64_t, int64_t, uint8_t *, int64_t)"
+        "int64_t amm_s_validate_simple_op(int64_t, int64_t, int64_t, int64_t, int64_t)"
+        "int64_t amm_s_outcome(int64_t, uint8_t *, int64_t)"
+        "int64_t amm_s_trap_text(uint8_t *, int64_t, const uint8_t *)"
+        "int64_t amm_s_handback(int64_t, int64_t, const uint8_t *, uint8_t *, int64_t)"
+        "int64_t amm_s_format_teardown_err(uint8_t *, int64_t, int64_t, int64_t)"
+        "int64_t amm_s_shutdown_outcome(int64_t, int64_t, int64_t, uint8_t *, int64_t)"
+        "int64_t amm_s_tiff_exif_orient(const uint8_t *, int64_t)"
+        "int64_t amm_s_jni_format_error(uint8_t *, int64_t, int64_t, const uint8_t *)"
+        "int64_t amm_s_jni_error(uint8_t *, int64_t, int64_t)"
+        "int64_t amm_s_jni_admit(int64_t, const uint8_t *, int64_t, uint8_t *, int64_t)"
+        "int64_t amm_s_jni_check_in_len(int64_t, uint8_t *, int64_t)"
+        "int64_t amm_s_jni_check_out_span(int64_t, int64_t, uint8_t *, int64_t)"
+        "int64_t amm_s_jni_pack(int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t)"
+        (cat "int64_t amm_s_execute(struct ammrequest *, int64_t (*)(int64_t, uint64_t, int64_t, void *, void *, void *, void *, "
+             "int64_t), const uint8_t *(*)(void))")
+        "int64_t amm_s_close(int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, struct ammrequest *)"))
+
+;; Functions of amm_native.h that the stubs and hooks stand in for.
+(def- native-prototypes () -> (list str)
+  (list "int32_t amm_alien_lib_init(void)"
+        "int32_t amm_alien_lib_thread_detach(void)"
+        "int32_t amm_alien_lib_shutdown(void)"
+        "const char *amm_alien_last_error(void)"
+        "int64_t amm_native_execute(int64_t, uint64_t, int64_t, void *, void *, void *, void *, int64_t)"
+        "int64_t amm_profile_level(void)"))
+
+;; Every public function of the SDK. Applications see no header but amm_core.h, so each one has to be there.
+(def- sdk-prototypes () -> (list str)
+  (list "uint32_t amm_abi_version(void)"
+        "void amm_image_init(AmmImage *)"
+        "void amm_probe_init(AmmProbe *)"
+        "void amm_meta_init(AmmMeta *)"
+        "void amm_meta_free(AmmMeta *)"
+        "AmmLimits amm_limits_default(void)"
+        "AmmError amm_decode(const uint8_t *, size_t, const AmmLimits *, AmmImage *)"
+        "AmmError amm_exif_orientation(const uint8_t *, size_t, uint8_t *)"
+        "uint8_t amm_exif_tiff_orientation(const uint8_t *, size_t)"
+        (cat "AmmError amm_encode(const uint8_t *, size_t, uint32_t, uint32_t, AmmPixelFormat, AmmContainerFormat, uint8_t, "
+             "const AmmLimits *, uint8_t **, size_t *)")
+        (cat "AmmError amm_camera_nv21_grade(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, "
+             "uint32_t, uint32_t, uint8_t *, size_t)")
+        "AmmError amm_probe(const uint8_t *, size_t, AmmProbe *)"
+        (cat "AmmError amm_decode_region(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, uint32_t, const AmmLimits *, "
+             "AmmImage *)")
+        "AmmError amm_extract_meta(const uint8_t *, size_t, AmmMeta *)"
+        "AmmError amm_decode_thumbnail(const uint8_t *, size_t, uint32_t, uint32_t, const AmmLimits *, AmmImage *)"
+        "AmmError amm_decode_thumbnail_ex(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, const AmmLimits *, AmmImage *)"
+        "const char *amm_last_error(void)"
+        "AmmError amm_shutdown(void)"
+        "void amm_image_free(AmmImage *)"
+        "void amm_buffer_free(uint8_t *)"
+        "void *amm_host_alloc(void *, int64_t)"
+        "void *amm_host_alloc_meta(void *, int64_t, int64_t)"))
+
+;; Test hooks that amm_core.h declares under AMM_TESTING.
+(def- testing-prototypes () -> (list str)
+  (list "void amm_test_set_hooks(const AmmTestHooks *)" "void amm_test_reset_after_shutdown(void)"))
+
+;; The only functions that amm_core.c defines without a header: the entry of the Android bridge, and a test hook.
+(def- hidden-prototypes () -> (list str)
+  (list (cat "__attribute__((visibility(\"hidden\"))) AmmError amm_run(int64_t, const int64_t *, const AmmLimits *, void *, int64_t, "
+             "size_t *)")
+        "void amm_test_set_fail_meta_slot(int)"))
+
+;; Expected prototypes of a group.
+(def- group-prototypes ((group str)) -> (list str)
+  (cond ((equal group "leaf") (leaf-prototypes)) ((equal group "native") (native-prototypes)) ((equal group "sdk") (sdk-prototypes))
+        ((equal group "testing") (testing-prototypes)) ((equal group "hidden") (hidden-prototypes))
+        (t (error (cat "abi_check: unknown group " group)))))
+
+;; The integer types behind the names that amm_core.h gives them. c-kind relies on these.
+(def- sdk-typedefs () -> (list str)
+  (list "typedef int32_t AmmError;" "typedef uint32_t AmmPixelFormat;" "typedef uint32_t AmmContainerFormat;"))
+
+;; ---- C text ----
+
+;; text without its /* */ comments.
+(def- no-comments ((text str)) -> str
+  (let ((a (string-find text "/*" 0)))
+    (if (fx< a 0) text
+      (let ((b (string-find text "*/" a)))
+        (if (fx< b 0) (sub text 0 a) (cat (sub text 0 a) " " (no-comments (sub text (fx+ b 2) (len text)))))))))
+
+;; The end of text that no ';' or brace precedes, which is where its last declaration starts.
+(def- last-declaration ((text str)) -> str
+  (car (reverse (s/split-char (s/replace-all (s/replace-all text "{" ";") "}" ";") ";"))))
+
+;; text without preprocessor lines, as words with one space between them. Each '*', '(' and ')' is a word.
+(def- drop-directives ((lines (list str))) -> (list str)
+  (cond ((null lines) nil) ((s/starts-with (s/trim (car lines)) "#") (drop-directives (cdr lines)))
+        (t (cons (car lines) (drop-directives (cdr lines))))))
+(def- words ((text str)) -> (list str)
+  (s/split-ws (s/replace-all (s/replace-all (s/replace-all (string-join (drop-directives (s/split-lines text)) " ") "*" " * ")
+                                            "(" " ( ") ")" " ) ")))
+(def- spaced ((text str)) -> str (string-join (words text) " "))
+
+;; The words of a function pointer type without the parameter name, which is what stands between its first "( *" and ")".
+(def- drop-name ((ws (list str)) (inside bool)) -> (list str)
+  (cond ((null ws) nil)
+        ((not inside) (if (equal (car ws) "(") (cons "(" (cons "*" (drop-name (cddr ws) t))) (cons (car ws) (drop-name (cdr ws) nil))))
+        ((equal (car ws) ")") ws)
+        (t (drop-name (cdr ws) t))))
+
+;; The type of a C parameter, whose last word is its name unless it is a '*' or the only word. A function pointer ends in ')'.
+(def- param-type ((text str)) -> str
+  (let* ((ws (words text)) (back (reverse ws)))
+    (string-join (cond ((or (null (cdr back)) (equal (car back) "*")) ws)
+                       ((equal (car back) ")") (drop-name ws nil))
+                       (t (reverse (cdr back)))) " ")))
+(def- param-types ((ps (list str))) -> (list str)
+  (if (null ps) nil (cons (param-type (car ps)) (param-types (cdr ps)))))
+
+;; The parameters in h from position a up to the ')' that closes their list. Only commas outside inner parentheses separate them.
+;; i is the position reached, depth the number of inner parentheses open there.
+(def- split-params ((h str) (a i64) (i i64) (depth i64)) -> (list str)
+  (if (fx= i (len h)) (error "abi_check: a parameter list has no end")
+    (let ((c (byte h i)))
+      (cond ((and (fx= c 41) (fx= depth 0)) (list (sub h a i)))
+            ((and (fx= c 44) (fx= depth 0)) (cons (sub h a i) (split-params h (fx+ i 1) (fx+ i 1) 0)))
+            (t (split-params h a (fx+ i 1) (cond ((fx= c 40) (fx+ depth 1)) ((fx= c 41) (fx- depth 1)) (t depth))))))))
+
+;; Result type and parameter types of the first prototype of nm in h, or nil when there is none. The result type starts after the
+;; declaration or body before it.
+(def- prototype ((h str) (nm str) (from i64)) -> (list str)
+  (let ((i (string-find h (cat nm "(") from)))
+    (cond ((fx< i 0) nil)
+          ((not (member (sub h (fx- i 1) i) '(" " "*" "\n"))) (prototype h nm (fx+ i 1)))
+          (t (let ((a (fx+ i (fx+ (len nm) 1))))
+               (cons (spaced (last-declaration (sub h 0 i))) (param-types (split-params h a a 0))))))))
+
+;; A prototype as text for messages.
+(def- show ((p (list str))) -> str (if (null p) "no declaration" (cat (car p) " (" (string-join (cdr p) ", ") ")")))
+
+;; Name of the function that a listed prototype declares.
+(def- listed-name ((text str)) -> str
+  (let ((i (string-find text "amm_" 0))) (sub text i (string-find text "(" i))))
+
+;; Fails unless text h of a group declares each listed function with exactly the listed types. Returns their number.
+(def- check-prototypes ((group str) (h str) (listed (list str))) -> i64
+  (if (null listed) 0
+    (let* ((nm (listed-name (car listed))) (want (prototype (car listed) nm 0)) (got (prototype h nm 0)))
+      (if (equal got want) (fx+ 1 (check-prototypes group h (cdr listed)))
+        (error (cat "abi_check: " nm " must be " (show want) " in the " group " declarations, but they have " (show got)))))))
+;; Fails unless h has each of the typedefs defs.
+(def- check-typedefs ((h str) (defs (list str))) -> i64
+  (cond ((null defs) 0) ((s/contains h (car defs)) (check-typedefs h (cdr defs)))
+        (t (error (cat "abi_check: amm_core.h doesn't say " (car defs))))))
+
+;; ---- Alien declarations ----
+
+;; What an Alien declaration has for a C type: ptr for any pointer, else the name of the FFI type. int is 32 bits on every target,
+;; and a uint8_t is a u32 because an extern-c has no u8.
+(def- c-kind ((type str)) -> str
+  (if (s/contains type "*") "ptr"
+    (let ((name (car (reverse (cons "" (s/split-ws type))))))
+      (cond ((equal name "int64_t") "i64") ((member name '("uint64_t" "size_t")) "u64") ((member name '("int32_t" "int" "AmmError")) "i32")
+            ((member name '("uint32_t" "uint8_t" "AmmPixelFormat" "AmmContainerFormat")) "u32") (t name)))))
+(def- c-kinds ((types (list str))) -> (list str)
+  (if (null types) nil (cons (c-kind (car types)) (c-kinds (cdr types)))))
+
+;; "PARAM ... -> RESULT" of a prototype.
+(def- c-signature ((p (list str))) -> str
+  (cat (string-join (if (equal (cdr p) '("void")) nil (c-kinds (cdr p))) " ") " -> " (c-kind (car p))))
+
+;; The kind of an FFI or Alien-S type. A C struct is known by its name.
+(def- ffi-kind (type) -> str
+  (cond ((pairp type) (if (eq (car type) 'c-struct) (str (cadr type)) "?"))
+        ((member type '(c-ptr c-str)) "ptr") (t (str type))))
+(def- ffi-kinds (ps) -> (list str) (if (null ps) nil (cons (ffi-kind (cadr (car ps))) (ffi-kinds (cdr ps)))))
+(def- signature (ps rest) -> str (cat (string-join (ffi-kinds ps) " ") " -> " (ffi-kind (cadr rest))))
+
+;; The listed prototype of sym, or nil.
+(def- find-listed ((listed (list str)) (sym str)) -> (list str)
+  (cond ((null listed) nil) ((equal (listed-name (car listed)) sym) (prototype (car listed) sym 0))
+        (t (find-listed (cdr listed) sym))))
+
+;; Fails unless a declaration of symbol sym with signature got fits a listed prototype. Returns 1 for an amm_* symbol and 0 for
+;; any other.
+(def- check-symbol ((listed (list str)) (sym str) (got str)) -> i64
+  (if (or (not (s/starts-with sym "amm_")) (s/starts-with sym "amm_stub_") (s/starts-with sym "amm_track_")) 0
+    (let* ((p (find-listed listed sym)) (want (if (null p) "no listed prototype" (c-signature p))))
+      (if (equal got want) 1 (error (cat "abi_check: " sym " is declared as " got ", but C has " want))))))
+
+;; Offset that the generated header defines for the field of an accessor such as img-pixel-format!, or -1 for any other name.
+(def- record-name ((prefix str)) -> str
+  (cond ((equal prefix "img") "ammimage") ((equal prefix "probe") "ammprobe") ((equal prefix "meta") "ammmeta")
+        ((equal prefix "lim") "ammlimits") (t "")))
+(def- check-field ((h str) (nm str) body) -> i64
+  (let* ((dash (string-find nm "-" 0)) (rec (if (fx< dash 1) "" (record-name (sub nm 0 dash)))))
+    (if (or (equal rec "") (not (pairp body)) (not (eq (cadr body) 'p))) 0
+      (let* ((field (s/replace-all (s/replace-all (sub nm (fx+ dash 1) (len nm)) "-" "_") "!" ""))
+             (line (cat "#define " rec "_OFF_" field " " (str (nth 2 body)) "\n")))
+        (if (s/contains h line) 1000 (error (cat "abi_check: the header doesn't say " line)))))))
+
+;; Checks one form of a source, and the forms inside a module. Returns signatures plus 1000 times offsets.
+(def- check-form ((leaf str) (listed (list str)) form) -> i64
+  (if (not (pairp form)) 0
+    (case (car form)
+      ((module) (check-forms leaf listed (cddr form)))
+      ((extern-c) (check-symbol listed (nth 2 form) (signature (nth 3 form) (cddr (cddr form)))))
+      ((extern-leaf)
+       (if (stringp (nth 2 form)) (check-symbol listed (nth 2 form) (signature (nth 3 form) (cddr (cddr form)))) 0))
+      ((def)
+       (fx+ (if (s/starts-with (str (nth 1 form)) "amm_")
+              (check-symbol listed (str (nth 1 form)) (signature (nth 2 form) (cddr (cdr form)))) 0)
+            (check-field leaf (str (nth 1 form)) (car (reverse form)))))
+      (else 0))))
+(def- check-forms ((leaf str) (listed (list str)) forms) -> i64
+  (if (null forms) 0 (fx+ (check-form leaf listed (car forms)) (check-forms leaf listed (cdr forms)))))
+
+(def- check-sources ((leaf str) (listed (list str)) (paths (list str))) -> i64 !fs-ro
+  (if (null paths) 0
+    (let ((r (try-parse-lisp (read-file (car paths)))))
+      (if (not (eq (at r 0) 'ok)) (error (cat "abi_check: " (car paths) ": " (str (at r 1)))) nil)
+      (fx+ (check-forms leaf listed (at r 1)) (check-sources leaf listed (cdr paths))))))
+
+;; ---- Command line ----
+
+;; Checks the prototypes of each GROUP=FILE up to "--", and then the sources after it against those groups. leaf is the text of
+;; the leaf header, and listed has the prototypes of the groups so far, of which n were compared.
+(def- run ((args (list str)) (leaf str) (listed (list str)) (n i64)) -> i64 (!io !fs-ro)
+  (if (equal (car args) "--")
+    (let ((k (check-sources leaf listed (cdr args))))
+      (print (cat "ABI_CHECK_OK prototypes=" (str n) " signatures=" (str (mod k 1000)) " offsets=" (str (/ k 1000))))
+      0)
+    (let* ((arg (car args)) (e (string-find arg "=" 0)) (group (sub arg 0 e)) (rows (group-prototypes group))
+           (h (no-comments (read-file (sub arg (fx+ e 1) (len arg))))))
+      (if (equal group "sdk") (check-typedefs h (sdk-typedefs)) 0)
+      (run (cdr args) (if (equal group "leaf") h leaf) (append rows listed) (fx+ n (check-prototypes group h rows))))))
+
+;; Entry point.
+(def main () -> i64 (!io !fs-ro) (run (cdr (sys-argv)) "" nil 0))

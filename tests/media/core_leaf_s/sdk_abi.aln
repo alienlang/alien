@@ -1,0 +1,38 @@
+;;; tests/media/core_leaf_s/sdk_abi.aln -- C declarations of the public functions of amm_core.h for the Alien drivers. An extern-c
+;;; name belongs to the whole program, so importing this module is enough to call it.
+;;;
+;;; abi_check.aln compares each declaration with its prototype in amm_core.h. An extern-c has no u8, so a uint8_t parameter or
+;;; result is a u32 here. The one such result, an orientation, is 1 to 8 in all 32 bits, which the drivers check.
+
+(module core_leaf_s.sdk_abi
+  (export last-error)
+  (import sdk_c_driver.support_mods.heap :only (cstr))
+
+  (extern-c sdk-image-init "amm_image_init" ((img c-ptr)) -> void)
+  (extern-c sdk-image-free "amm_image_free" ((img c-ptr)) -> void)
+  (extern-c sdk-probe-init "amm_probe_init" ((probe c-ptr)) -> void)
+  (extern-c sdk-meta-init "amm_meta_init" ((meta c-ptr)) -> void)
+  (extern-c sdk-meta-free "amm_meta_free" ((meta c-ptr)) -> void)
+  (extern-c sdk-buffer-free "amm_buffer_free" ((p c-ptr)) -> void)
+  (extern-c sdk-limits-default "amm_limits_default" ()
+    -> (c-struct "AmmLimits" (struct_size u32) (max_width u32) (max_height u32) (max_pixels u64) (max_bytes u64) (max_frames u32)
+                 (max_input_bytes u32) (max_output_bytes u32) (auto_orient u8)))
+  (extern-c sdk-decode "amm_decode" ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c sdk-region "amm_decode_region" ((in c-ptr) (n u64) (x u32) (y u32) (w u32) (h u32) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c sdk-thumbnail "amm_decode_thumbnail" ((in c-ptr) (n u64) (w u32) (h u32) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c sdk-thumbnail-ex "amm_decode_thumbnail_ex"
+    ((in c-ptr) (n u64) (w u32) (h u32) (preview u32) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c sdk-exif "amm_exif_orientation" ((in c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c sdk-tiff-orientation "amm_exif_tiff_orientation" ((tiff c-ptr) (n u64)) -> u32)
+  (extern-c sdk-probe "amm_probe" ((in c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c sdk-extract-meta "amm_extract_meta" ((in c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c sdk-encode "amm_encode" ((in c-ptr) (n u64) (w u32) (h u32) (pix u32) (fmt u32) (quality u32) (lim c-ptr) (out c-ptr)
+                                     (outlen c-ptr)) -> i32)
+  (extern-c sdk-camera "amm_camera_nv21_grade" ((in c-ptr) (n u64) (sw u32) (sh u32) (ys u32) (us u32) (dw u32) (dh u32)
+                                                (preset u32) (seed u32) (out c-ptr) (cap u64)) -> i32)
+  (extern-c sdk-shutdown "amm_shutdown" () -> i32)
+  (extern-c sdk-last-error "amm_last_error" () -> c-ptr)
+
+  ;; The diagnostic of the last call on this thread.
+  (def last-error () -> str !ffi (cstr (sdk-last-error)))
+)

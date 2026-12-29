@@ -1,134 +1,261 @@
-;;; Public allocator, concurrent decode, and wrapper C harness scenarios for core_boundary_test.aln.
+;;; tests/media/core_boundary/mods/harness_scenarios_mods/wrapper.aln -- Allocator callbacks, concurrent decodes, and every public
+;;; call of the core boundary harness, for the full and the decode-only profile.
 
 (module mods.harness_scenarios_mods.wrapper
-  (export harness-c-3)
+  (export wrapper)
+  (import core_leaf_s.driver_kit :only (with-bufs buf buf-free put-bytes!))
+  (import core_leaf_s.leaf_abi :only (img-struct-size img-data meta-struct-size meta-icc-data meta-icc-data! meta-icc-len
+                                      meta-exif-data meta-exif-data! meta-exif-len meta-xmp-data meta-xmp-data! meta-xmp-len
+                                      probe-format probe-width probe-height probe-interlaced probe-orientation))
+  (import core_leaf_s.sdk_abi :only (last-error))
+  (import sdk_c_driver.support_mods.heap :only (fill u8@ u8! u64@ u64! ptr@ ptr!))
+  (import mods.harness_model_mods.heap_model_tracker :only (die chk tally))
+  (import mods.harness_scenarios_mods.image_thumb :only (set-input! check-image check-read-trace trace? thumbnail-calls))
 
-  ;; Public allocator, concurrent decode, and full and decode-only wrapper scenarios.
-  (def harness-c-3 () -> str
-    (cat
-      "static void wrapper_alloc(void) {\n"
-      "  struct { void *buf; size_t len; } one={NULL,999};\n"
-      "  void *p=amm_host_alloc(&one,0);\n"
-      "  CHK(p && one.buf==p && one.len==0 && tracked_size(p)==1, \"empty output gets a block\");\n"
-      "  CHK(amm_host_alloc(&one,8)==NULL, \"filled slot refuses\");\n"
-      "  amm_buffer_free(p);\n"
-      "  struct { void *buf; size_t len; } two={NULL,999};\n"
-      "  atomic_store(&g_fail_malloc,1);\n"
-      "  CHK(amm_host_alloc(&two,64)==NULL && two.buf==NULL && two.len==999, \"malloc failure stores nothing\");\n"
-      "  CHK(amm_host_alloc(NULL,8)==NULL && amm_host_alloc(&two,-1)==NULL && amm_host_alloc(&two,268435457)==NULL, \"alloc refusals\");\n"
-      "  g_cases+=5;\n"
-      "#if AMM_PROFILE >= 1\n"
-      "  struct { void *buf[3]; size_t len[3]; } meta={{0},{9,9,9}};\n"
-      "  for (int i=0;i<3;i++) { void *q=amm_host_alloc_meta(&meta,i,10+i);\n"
-      "    CHK(q && meta.buf[i]==q && meta.len[i]==(size_t)(10+i), \"meta slot record\"); }\n"
-      "  CHK(amm_host_alloc_meta(&meta,3,8)==NULL && amm_host_alloc_meta(&meta,-1,8)==NULL, \"meta slot range\");\n"
-      "  struct { void *buf[3]; size_t len[3]; } empty={{0},{0,0,0}};\n"
-      "  CHK(amm_host_alloc_meta(&empty,1,0)==NULL, \"empty meta slot refused\");\n"
-      "  amm_test_set_fail_meta_slot(1);\n"
-      "  CHK(amm_host_alloc_meta(&empty,1,8)==NULL && empty.buf[1]==NULL, \"injected meta failure\");\n"
-      "  amm_test_set_fail_meta_slot(-1);\n"
-      "  /* Freeing through the public record has to release all three tracked blocks. */\n"
-      "  AmmMeta mt; amm_meta_init(&mt);\n"
-      "  mt.icc_data=meta.buf[0]; mt.exif_data=meta.buf[1]; mt.xmp_data=meta.buf[2];\n"
-      "  int before=live_count(); amm_meta_free(&mt);\n"
-      "  CHK(live_count()==before-3 && mt.icc_data==NULL && mt.struct_size==sizeof mt, \"meta free releases three\");\n"
-      "  g_cases+=7;\n"
-      "#endif\n"
-      "}\n"
-      "static void *decode_thread(void *arg) {\n"
-      "  int t=(int)(intptr_t)arg;\n"
-      "  for (int i=0;i<25;i++) {\n"
-      "    uint8_t in[8]={0,(uint8_t)(i+t), (uint8_t)(t*31+i),0,0,0,0,0};\n"
-      "    AmmImage im; amm_image_init(&im);\n"
-      "    if (amm_decode(in,sizeof in,NULL,&im)!=AMM_OK) die(\"concurrent decode\",t,i);\n"
-      "    check_image(&im,2,i+t+1,t*31+i); amm_image_free(&im);\n"
-      "  }\n"
-      "  return NULL;\n"
-      "}\n"
-      "static int wrapper(void) {\n"
-      "  wrapper_alloc();\n"
-      "  int live0=live_count();\n"
-      "  for (int i=0;i<200;i++) {\n"
-      "    uint8_t in[8]={0,(uint8_t)(i%97),(uint8_t)i,0,0,0,0,0};\n"
-      "    AmmImage im; amm_image_init(&im); g_cases++;\n"
-      "    CHK(amm_decode(in,sizeof in,NULL,&im)==AMM_OK && amm_last_error()[0]==0, \"decode\");\n"
-      "    check_image(&im,2,i%97+1,i); amm_image_free(&im);\n"
-      "    CHK(im.data==NULL && im.struct_size==sizeof im, \"image free resets\");\n"
-      "  }\n"
-      "  uint8_t empty[8]={4,9,7,0,0,0,0,0}; AmmImage im; amm_image_init(&im);\n"
-      "  CHK(amm_decode(empty,sizeof empty,NULL,&im)==AMM_OK, \"empty decode\");\n"
-      "  CHK(atomic_load(&g_trace_kind)==2 && g_trace[0]==(int64_t)(uintptr_t)empty && g_trace[1]==8 &&\n"
-      "      g_trace[2]==0 && g_trace[3]==(int64_t)(uintptr_t)&im && g_trace[4]==0 && g_trace[6]==0 && g_trace[7]==-777,\"decode arguments\");\n"
-      "  check_image(&im,2,0,7); amm_image_free(&im);\n"
-      "  uint8_t bad[8]={1,30,7,0,0,0,0,0}; amm_image_init(&im);\n"
-      "  CHK(amm_decode(bad,sizeof bad,NULL,&im)==AMM_ERR_CORRUPT_INPUT, \"decode error code\");\n"
-      "  CHK(strcmp(amm_last_error(),\"stub corrupt input\")==0 && im.data==NULL, \"decode error text\");\n"
-      "  CHK(live_count()==live0, \"failed decode frees its output\");\n"
-      "  uint8_t ex[8]={6,0,0,0,0,0,0,0}, ori=0;\n"
-      "  CHK(amm_exif_orientation(ex,sizeof ex,&ori)==AMM_OK && ori==6, \"exif orientation\");\n"
-      "  check_read_trace(1,ex,8,&ori);\n"
-      "  ex[0]=9; CHK(amm_exif_orientation(ex,sizeof ex,&ori)==AMM_ERR_CORRUPT_INPUT && ori==1, \"exif error\");\n"
-      "  pthread_t th[4];\n"
-      "  for (int i=0;i<4;i++) CHK(pthread_create(&th[i],NULL,decode_thread,(void*)(intptr_t)i)==0,\"thread create\");\n"
-      "  for (int i=0;i<4;i++) pthread_join(th[i],NULL);\n"
-      "  g_cases+=100;\n"
-      "  CHK(live_count()==live0,\"concurrent decodes leak nothing\");\n"
-      "#if AMM_PROFILE >= 1\n"
-      "  uint8_t in[8]={0,20,11,0,0,0,0,0};\n"
-      "  AmmProbe pr; amm_probe_init(&pr);\n"
-      "  CHK(amm_probe(in,sizeof in,&pr)==AMM_OK && atomic_load(&g_trace_kind)==6, \"probe call\");\n"
-      "  check_read_trace(6,in,8,&pr);\n"
-      "  CHK(pr.format==4 && pr.width==1931 && pr.height==1080 && pr.interlaced==1 && pr.orientation==6, \"probe fields\");\n"
-      "  bad[0]=1; amm_probe_init(&pr);\n"
-      "  CHK(amm_probe(bad,sizeof bad,&pr)==AMM_ERR_UNSUPPORTED_FORMAT && !strcmp(amm_last_error(),\"stub probe error\"),\"probe error\");\n"
-      "  AmmMeta mt; amm_meta_init(&mt);\n"
-      "  CHK(amm_extract_meta(in,sizeof in,&mt)==AMM_OK, \"meta call\"); check_read_trace(8,in,8,&mt);\n"
-      "  CHK(mt.icc_len==10 && mt.exif_len==13 && mt.xmp_len==16 && mt.icc_data[0]==11 && mt.xmp_data[0]==91,\"meta spans\");\n"
-      "  amm_meta_free(&mt);\n"
-      "  in[0]=5; amm_meta_init(&mt);\n"
-      "  CHK(amm_extract_meta(in,sizeof in,&mt)==AMM_OK && mt.icc_data==NULL && mt.exif_data && mt.xmp_data==NULL,\"sparse meta\");\n"
-      "  amm_meta_free(&mt);\n"
-      "  in[0]=1; amm_meta_init(&mt);\n"
-      "  CHK(amm_extract_meta(in,sizeof in,&mt)==AMM_ERR_CORRUPT_INPUT, \"meta error\");\n"
-      "  CHK(live_count()==live0,\"failed meta frees all three slots\");\n"
-      "  in[0]=0; amm_image_init(&im);\n"
-      "  CHK(amm_decode_region(in,sizeof in,3,5,7,9,NULL,&im)==AMM_OK,\"region call\");\n"
-      "  CHK(atomic_load(&g_trace_kind)==7 && g_trace[4]==7 && g_trace[5]==9 && g_trace[6]==4 &&\n"
-      "      g_trace[7]==3 && g_trace[8]==5 && g_trace[9]==-777,\"region argument order\");\n"
-      "  check_image(&im,7,21,11); amm_image_free(&im);\n"
-      "  thumbnail_calls(live0);\n"
-      "  uint8_t pix[12]={0,17,23,4,5,6,7,8,9,10,11,12}; uint8_t *enc=NULL; size_t elen=99;\n"
-      "  CHK(amm_encode(pix,sizeof pix,2,2,AMM_PIX_RGB8,AMM_FMT_PNG,75,NULL,&enc,&elen)==AMM_OK,\"encode call\");\n"
-      "  CHK(enc && elen==18 && enc[0]==23,\"encode result\");\n"
-      "  CHK(atomic_load(&g_trace_kind)==3 && g_trace[2]==2 && g_trace[3]==2 && g_trace[4]==2 && g_trace[5]==1 &&\n"
-      "      g_trace[6]==75 && g_trace[7]==0 && g_trace[8]==(int64_t)(uintptr_t)&enc &&\n"
-      "      g_trace[9]==(int64_t)(uintptr_t)&elen && g_trace[10]==1 && g_trace[11]==-777,\"encode arguments\");\n"
-      "  amm_buffer_free(enc);\n"
-      "  uint8_t nv[24]={0,0,31}; uint8_t rgba[64]; memset(rgba,0xEE,sizeof rgba);\n"
-      "  CHK(amm_camera_nv21_grade(nv,sizeof nv,4,4,4,4,2,3,5,123,rgba,sizeof rgba)==AMM_OK,\"camera call\");\n"
-      "  CHK(atomic_load(&g_trace_kind)==4 && g_trace[2]==4 && g_trace[6]==2 && g_trace[7]==3 && g_trace[8]==5 &&\n"
-      "      g_trace[9]==123 && g_trace[10]==(int64_t)(uintptr_t)rgba && g_trace[11]==64 && g_trace_extent==24,\"camera extent and order\");\n"
-      "  CHK(rgba[0]==31 && rgba[23]==(uint8_t)(31+23*7) && rgba[24]==0xEE,\"camera writes exact extent\");\n"
-      "  g_cases+=12;\n"
-      "#else\n"
-      "  uint8_t in[8]={0,20,11,0,0,0,0,0}; AmmProbe pr; amm_probe_init(&pr); AmmMeta mt; amm_meta_init(&mt);\n"
-      "  int calls=atomic_load(&g_execute_calls);\n"
-      "  CHK(amm_probe(in,sizeof in,&pr)==AMM_ERR_PROFILE_DISABLED,\"probe disabled\");\n"
-      "  CHK(amm_extract_meta(in,sizeof in,&mt)==AMM_ERR_PROFILE_DISABLED,\"meta disabled\");\n"
-      "  CHK(atomic_load(&g_execute_calls)==calls,\"disabled reads stay off the worker\");\n"
-      "  thumbnail_calls(live0);\n"
-      "  amm_image_init(&im);\n"
-      "  CHK(amm_decode_region(in,sizeof in,0,0,4,4,NULL,&im)==AMM_ERR_PROFILE_DISABLED,\"region disabled\");\n"
-      "  uint8_t pix[4]={0,1,2,3}; uint8_t *enc=(uint8_t*)pix; size_t elen=9;\n"
-      "  CHK(amm_encode(pix,sizeof pix,2,2,AMM_PIX_GRAY8,AMM_FMT_PNG,75,NULL,&enc,&elen)==AMM_ERR_PROFILE_DISABLED,\"encode disabled\");\n"
-      "  CHK(enc==NULL && elen==0,\"disabled encode clears outputs\");\n"
-      "  g_cases+=5;\n"
-      "#endif\n"
-      "  CHK(live_count()==live0,\"wrapper scenarios leak nothing\");\n"
-      "  CHK(amm_shutdown()==AMM_OK && atomic_load(&g_teardowns)==2,\"clean shutdown\");\n"
-      "  uint8_t in2[8]={0,3,5,0,0,0,0,0}; amm_image_init(&im);\n"
-      "  CHK(amm_decode(in2,sizeof in2,NULL,&im)==AMM_ERR_SHUTDOWN,\"call after shutdown\");\n"
-      "  CHK(!strcmp(amm_last_error(),\"amm: runtime is shut down\") && im.data==NULL,\"shutdown diagnostic\");\n"
-      "  amm_test_reset_after_shutdown();\n"
-      ""))
+  (extern-c host-alloc "amm_host_alloc" ((ctx c-ptr) (n i64)) -> c-ptr)
+  ;; The decode-only build doesn't have these two, and hooks/decode_only.als traps on a call.
+  (extern-c host-alloc-meta "amm_host_alloc_meta" ((ctx c-ptr) (slot i64) (n i64)) -> c-ptr)
+  (extern-c fail-meta-slot "amm_test_set_fail_meta_slot" ((slot i32)) -> void)
+  (extern-c reset-after-shutdown "amm_test_reset_after_shutdown" () -> void)
+  (extern-c teardowns "cb_teardowns" () -> i64)
+  (extern-c decode-thread "cb_decode_thread" () -> u64)
+  (extern-c c-pthread-create "pthread_create" ((th c-ptr) (attr c-ptr) (body c-ptr) (arg c-ptr)) -> i32)
+  (extern-c c-pthread-join "pthread_join" ((th u64) (result c-ptr)) -> i32)
+
+  ;; ---- Allocator callbacks ----
+
+  ;; The one-slot record of a native reply: no block yet, and a length that only a success replaces.
+  (def- single! ((ctx int)) -> int !ffi (progn (ptr! ctx 0 0) (u64! ctx 8 999)))
+
+  (def- single-slot () -> i64 (!io !ffi)
+    (with-bufs ((one 16) (two 16))
+      (single! one)
+      (let ((p (host-alloc one 0)))
+        (chk (and (not (= p 0)) (= (ptr@ one 0) p) (= (u64@ one 8) 0) (= (tracked-size p) 1)) "empty output gets a block")
+        (chk (= (host-alloc one 8) 0) "filled slot refuses")
+        (sdk-buffer-free p))
+      (single! two)
+      (fail-next-malloc)
+      (chk (and (= (host-alloc two 64) 0) (= (ptr@ two 0) 0) (= (u64@ two 8) 999)) "malloc failure stores nothing")
+      (chk (and (= (host-alloc 0 8) 0) (= (host-alloc two -1) 0) (= (host-alloc two 268435457) 0)) "alloc refusals")
+      (tally 5)))
+
+  ;; Fills slot i to 2 with blocks of 10, 11 and 12 bytes.
+  (def- fill-slots ((meta int) (i i64)) -> i64 (!io !ffi)
+    (if (fx= i 3) 0
+      (let ((q (host-alloc-meta meta i (fx+ 10 i))))
+        (chk (and (not (= q 0)) (= (ptr@ meta (fx* 8 i)) q) (= (u64@ meta (fx+ 24 (fx* 8 i))) (fx+ 10 i))) "meta slot record")
+        (fill-slots meta (fx+ i 1)))))
+
+  (def- meta-slots () -> i64 (!io !ffi)
+    (with-bufs ((meta 48) (empty 48) (mt 56))
+      (fill meta 0 24)
+      (u64! meta 24 9)
+      (u64! meta 32 9)
+      (u64! meta 40 9)
+      (fill-slots meta 0)
+      (chk (and (= (host-alloc-meta meta 3 8) 0) (= (host-alloc-meta meta -1 8) 0)) "meta slot range")
+      (fill empty 0 48)
+      (chk (= (host-alloc-meta empty 1 0) 0) "empty meta slot refused")
+      (fail-meta-slot 1)
+      (chk (and (= (host-alloc-meta empty 1 8) 0) (= (ptr@ empty 8) 0)) "injected meta failure")
+      (fail-meta-slot -1)
+      ;; Freeing through the public record has to release all three tracked blocks.
+      (sdk-meta-init mt)
+      (meta-icc-data! mt (ptr@ meta 0))
+      (meta-exif-data! mt (ptr@ meta 8))
+      (meta-xmp-data! mt (ptr@ meta 16))
+      (let ((before (live-count)))
+        (sdk-meta-free mt)
+        (chk (and (= (live-count) (fx- before 3)) (= (meta-icc-data mt) 0) (= (meta-struct-size mt) 56)) "meta free releases three"))
+      (tally 7)))
+
+  ;; ---- Decodes in both profiles ----
+
+  (def- decode-many ((in int) (im int) (i i64)) -> i64 (!io !ffi)
+    (if (fx= i 200) 0
+      (progn
+        (set-input! in 0 (mod i 97) i 0)
+        (sdk-image-init im)
+        (tally 1)
+        (chk (and (= (sdk-decode in 8 0 im) 0) (equal (last-error) "")) "decode")
+        (check-image im 2 (fx+ (mod i 97) 1) i)
+        (sdk-image-free im)
+        (chk (and (= (img-data im) 0) (= (img-struct-size im) 48)) "image free resets")
+        (decode-many in im (fx+ i 1)))))
+
+  ;; An empty output, a corrupt input, and an orientation read with and without an error.
+  (def- decode-edges ((in int) (im int) (live0 i64)) -> i64 (!io !ffi)
+    (with-bufs ((ori 1))
+      (set-input! in 4 9 7 0)
+      (sdk-image-init im)
+      (chk (= (sdk-decode in 8 0 im) 0) "empty decode")
+      (chk (and (= (trace-kind) 2) (= (trace-address 0) in) (= (trace-word 1) 8) (= (trace-address 2) 0) (= (trace-address 3) im)
+                (= (trace-word 4) 0) (= (trace-word 6) 0) (= (trace-word 7) -777)) "decode arguments")
+      (check-image im 2 0 7)
+      (sdk-image-free im)
+      (set-input! in 1 30 7 0)
+      (sdk-image-init im)
+      (chk (= (sdk-decode in 8 0 im) 4) "decode error code")
+      (chk (and (equal (last-error) "stub corrupt input") (= (img-data im) 0)) "decode error text")
+      (chk (= (live-count) live0) "failed decode frees its output")
+      (set-input! in 6 0 0 0)
+      (u8! ori 0 0)
+      (chk (and (= (sdk-exif in 8 ori) 0) (= (u8@ ori 0) 6)) "exif orientation")
+      (check-read-trace 1 in 8 ori)
+      (u8! in 0 9)
+      (chk (and (= (sdk-exif in 8 ori) 4) (= (u8@ ori 0) 1)) "exif error")))
+
+  ;; Four threads of 25 decodes each. The body is decode_thread in hooks/hooks.als, which ends the program after a wrong decode and
+  ;; leaves the number of right ones in word 1.
+  (def- start-threads ((handles int) (args int) (i i64)) -> i64 (!io !ffi)
+    (if (fx= i 4) 0
+      (let ((arg (ffi-ptr-add args (fx* i 16))))
+        (u64! arg 0 i)
+        (u64! arg 8 0)
+        (chk (= (c-pthread-create (ffi-ptr-add handles (fx* i 8)) 0 (decode-thread) arg) 0) "thread create")
+        (start-threads handles args (fx+ i 1)))))
+  (def- join-threads ((handles int) (args int) (i i64)) -> i64 (!io !ffi)
+    (if (fx= i 4) 0
+      (let ((arg (ffi-ptr-add args (fx* i 16))))
+        (chk (= (c-pthread-join (u64@ handles (fx* i 8)) 0) 0) "thread join")
+        (if (= (ffi-read-i64 arg 8) 25) 0 (die "concurrent decode count" i (ffi-read-i64 arg 8)))
+        (join-threads handles args (fx+ i 1)))))
+  (def- concurrent-decodes ((live0 i64)) -> i64 (!io !ffi)
+    (with-bufs ((handles 32) (args 64))
+      (start-threads handles args 0)
+      (join-threads handles args 0)
+      (tally 100)
+      (chk (= (live-count) live0) "concurrent decodes leak nothing")))
+
+  ;; ---- Full profile ----
+
+  (def- probe-calls ((in int)) -> i64 (!io !ffi)
+    (with-bufs ((pr 24))
+      (set-input! in 0 20 11 0)
+      (sdk-probe-init pr)
+      (chk (and (= (sdk-probe in 8 pr) 0) (= (trace-kind) 6)) "probe call")
+      (check-read-trace 6 in 8 pr)
+      (chk (and (= (probe-format pr) 4) (= (probe-width pr) 1931) (= (probe-height pr) 1080) (= (probe-interlaced pr) 1)
+                (= (probe-orientation pr) 6)) "probe fields")
+      (u8! in 0 1)
+      (sdk-probe-init pr)
+      (chk (and (= (sdk-probe in 8 pr) 2) (equal (last-error) "stub probe error")) "probe error")))
+
+  (def- meta-calls ((in int) (live0 i64)) -> i64 (!io !ffi)
+    (with-bufs ((mt 56))
+      (set-input! in 0 20 11 0)
+      (sdk-meta-init mt)
+      (chk (= (sdk-extract-meta in 8 mt) 0) "meta call")
+      (check-read-trace 8 in 8 mt)
+      (chk (and (= (meta-icc-len mt) 10) (= (meta-exif-len mt) 13) (= (meta-xmp-len mt) 16) (= (u8@ (meta-icc-data mt) 0) 11)
+                (= (u8@ (meta-xmp-data mt) 0) 91)) "meta spans")
+      (sdk-meta-free mt)
+      (u8! in 0 5)
+      (sdk-meta-init mt)
+      (chk (and (= (sdk-extract-meta in 8 mt) 0) (= (meta-icc-data mt) 0) (not (= (meta-exif-data mt) 0)) (= (meta-xmp-data mt) 0))
+           "sparse meta")
+      (sdk-meta-free mt)
+      (u8! in 0 1)
+      (sdk-meta-init mt)
+      (chk (= (sdk-extract-meta in 8 mt) 4) "meta error")
+      (chk (= (live-count) live0) "failed meta frees all three slots")))
+
+  ;; A region of 7x9 at (3, 5). The vector has the size before the channels and the corner.
+  (def- region-call ((in int) (im int)) -> i64 (!io !ffi)
+    (progn
+      (set-input! in 0 20 11 0)
+      (sdk-image-init im)
+      (chk (= (sdk-region in 8 3 5 7 9 0 im) 0) "region call")
+      (chk (and (= (trace-kind) 7) (trace? 4 '(7 9 4 3 5 -777))) "region argument order")
+      (check-image im 7 21 11)
+      (sdk-image-free im)
+      0))
+
+  ;; A 2x2 RGB8 image to PNG at quality 75. The worker gets the profile as the last word.
+  (def- encode-call () -> i64 (!io !ffi)
+    (with-bufs ((pix 12) (enc 8) (elen 8))
+      (put-bytes! pix '(0 17 23 4 5 6 7 8 9 10 11 12))
+      (ptr! enc 0 0)
+      (u64! elen 0 99)
+      (chk (= (sdk-encode pix 12 2 2 2 1 75 0 enc elen) 0) "encode call")
+      (let ((p (ptr@ enc 0)))
+        (chk (and (not (= p 0)) (= (u64@ elen 0) 18) (= (u8@ p 0) 23)) "encode result")
+        (chk (and (= (trace-kind) 3) (trace? 2 '(2 2 2 1 75 0)) (= (trace-address 8) enc) (= (trace-address 9) elen)
+                  (trace? 10 '(1 -777))) "encode arguments")
+        (sdk-buffer-free p)
+        0)))
+
+  ;; A 4x4 frame to 2x3 pixels, which take 24 of the 64 output bytes.
+  (def- camera-call () -> i64 (!io !ffi)
+    (with-bufs ((nv 24) (rgba 64))
+      (fill nv 0 24)
+      (u8! nv 2 31)
+      (fill rgba 238 64)
+      (chk (= (sdk-camera nv 24 4 4 4 4 2 3 5 123 rgba 64) 0) "camera call")
+      (chk (and (= (trace-kind) 4) (= (trace-word 2) 4) (trace? 6 '(2 3 5 123)) (= (trace-address 10) rgba) (= (trace-word 11) 64)
+                (= (trace-word 12) 24)) "camera extent and order")
+      (chk (and (= (u8@ rgba 0) 31) (= (u8@ rgba 23) 192) (= (u8@ rgba 24) 238)) "camera writes exact extent")))
+
+  (def- full-calls ((in int) (im int) (live0 i64)) -> i64 (!io !ffi)
+    (progn
+      (probe-calls in)
+      (meta-calls in live0)
+      (region-call in im)
+      (thumbnail-calls t live0)
+      (encode-call)
+      (camera-call)
+      (tally 12)))
+
+  ;; ---- Decode-only profile ----
+
+  (def- decode-only-calls ((in int) (im int) (live0 i64)) -> i64 (!io !ffi)
+    (with-bufs ((pr 24) (mt 56) (pix 4) (enc 8) (elen 8))
+      (set-input! in 0 20 11 0)
+      (sdk-probe-init pr)
+      (sdk-meta-init mt)
+      (let ((calls (execute-calls)))
+        (chk (= (sdk-probe in 8 pr) 7) "probe disabled")
+        (chk (= (sdk-extract-meta in 8 mt) 7) "meta disabled")
+        (chk (= (execute-calls) calls) "disabled reads stay off the worker"))
+      (thumbnail-calls nil live0)
+      (sdk-image-init im)
+      (chk (= (sdk-region in 8 0 0 4 4 0 im) 7) "region disabled")
+      (put-bytes! pix '(0 1 2 3))
+      (ptr! enc 0 pix)
+      (u64! elen 0 9)
+      (chk (= (sdk-encode pix 4 2 2 1 1 75 0 enc elen) 7) "encode disabled")
+      (chk (and (= (ptr@ enc 0) 0) (= (u64@ elen 0) 0)) "disabled encode clears outputs")
+      (tally 5)))
+
+  ;; ---- Shutdown ----
+
+  (def- shut-down ((in int) (im int) (live0 i64)) -> i64 (!io !ffi)
+    (progn
+      (chk (= (live-count) live0) "wrapper scenarios leak nothing")
+      (chk (and (= (sdk-shutdown) 0) (= (teardowns) 2)) "clean shutdown")
+      (set-input! in 0 3 5 0)
+      (sdk-image-init im)
+      (chk (= (sdk-decode in 8 0 im) 9) "call after shutdown")
+      (chk (and (equal (last-error) "amm: runtime is shut down") (= (img-data im) 0)) "shutdown diagnostic")
+      (reset-after-shutdown)
+      (sdk-image-init im)
+      (chk (= (sdk-decode in 8 0 im) 0) "reuse after test reset")
+      (check-image im 2 4 5)
+      (sdk-image-free im)
+      (chk (= (sdk-shutdown) 0) "second shutdown")
+      (chk (= (live-count) live0) "shutdown leaks nothing")))
+
+  ;; Every public call of this profile, from the allocator callbacks to a restart after a shutdown.
+  (def wrapper ((full bool)) -> i64 (!io !ffi)
+    (with-bufs ((in 8) (im 48))
+      (single-slot)
+      (if full (meta-slots) 0)
+      (let ((live0 (live-count)))
+        (decode-many in im 0)
+        (decode-edges in im live0)
+        (concurrent-decodes live0)
+        (if full (full-calls in im live0) (decode-only-calls in im live0))
+        (shut-down in im live0))
+      0))
 )

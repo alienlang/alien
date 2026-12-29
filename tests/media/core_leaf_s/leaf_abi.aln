@@ -1,0 +1,120 @@
+;;; tests/media/core_leaf_s/leaf_abi.aln -- C declarations of lib/media_mods/media_core_leaf_s.aln for the Alien drivers, and the
+;;; fields of the public records. An extern-c name belongs to the whole program, so importing this module is enough to call it.
+;;;
+;;; A C caller gets its calls checked by the compiler. Here abi_check.aln compares each declaration with its prototype in the
+;;; generated amm_leaf_s.h, and each offset below with the layout that the same header states.
+
+(module core_leaf_s.leaf_abi
+  (export img-struct-size img-data img-data! img-len img-width img-width! img-height img-height! img-channels img-channels!
+          img-pixel-format img-pixel-format! img-orientation img-orientation! img-orientation-applied img-orientation-applied!
+          img-thumbnail-source probe-struct-size probe-format probe-format! probe-width probe-width! probe-height probe-height!
+          probe-channels! probe-bit-depth! probe-interlaced probe-interlaced! probe-progressive probe-progressive!
+          probe-orientation probe-orientation! meta-struct-size meta-icc-data meta-icc-data! meta-icc-len meta-exif-data
+          meta-exif-data! meta-exif-len meta-xmp-data meta-xmp-data! meta-xmp-len lim-struct-size lim-max-pixels! lim-max-bytes!
+          lim-max-frames! lim-max-input-bytes! lim-auto-orient lim-auto-orient!)
+  (import sdk_c_driver.support_mods.heap :only (u8@ u32@ u64@ ptr@ u8! u32! u64! ptr!))
+
+  (extern-c spans-overlap "amm_s_spans_overlap" ((a i64) (alen i64) (b i64) (blen i64)) -> i64)
+  (extern-c zero-struct "amm_s_zero_struct" ((dst c-ptr) (n i64)) -> i64)
+  (extern-c copy-cstr "amm_s_copy_cstr" ((dst c-ptr) (n i64) (src c-str)) -> i64)
+  (extern-c copy-null "amm_s_copy_cstr" ((dst c-ptr) (n i64) (src c-ptr)) -> i64)
+  (extern-c lim-span "amm_s_lim_span" ((lim c-ptr) (n i64)) -> i64)
+  (extern-c leaf-limits-default "amm_s_limits_default" ((out c-ptr) (n i64)) -> i64)
+  (extern-c load-pack-limits "amm_s_load_pack_limits" ((lim c-ptr) (n i64) (wire c-ptr) (wn i64)) -> i64)
+  (extern-c check-in-span "amm_s_check_in_span" ((addr i64) (n i64) (cap i64)) -> i64)
+  (extern-c image-out-valid "amm_s_image_out_valid" ((out c-ptr) (n i64)) -> i64)
+  (extern-c probe-out-valid "amm_s_probe_out_valid" ((out c-ptr) (n i64)) -> i64)
+  (extern-c meta-out-valid "amm_s_meta_out_valid" ((out c-ptr) (n i64)) -> i64)
+  (extern-c check-thumb-dims "amm_s_check_thumb_dims" ((w i64) (h i64)) -> i64)
+  (extern-c host-alloc-ok "amm_s_host_alloc_ok" ((own c-ptr) (n i64) (slot i64) (size i64)) -> i64)
+  (extern-c host-alloc-size "amm_s_host_alloc_size" ((own c-ptr) (n i64) (slot i64) (size i64)) -> i64)
+  (extern-c host-alloc-record "amm_s_host_alloc_record" ((own c-ptr) (n i64) (slot i64) (addr i64) (size i64)) -> i64)
+  (extern-c owned-slots "amm_s_owned_slots" ((kind i64)) -> i64)
+  (extern-c out-contract-ok "amm_s_out_contract_ok" ((own c-ptr) (n i64) (wire c-ptr) (wn i64)) -> i64)
+  (extern-c check-meta-contract "amm_s_check_meta_contract" ((ctx c-ptr) (n i64) (lens c-ptr) (ln i64)) -> i64)
+  (extern-c unpack-image-meta "amm_s_unpack_image_meta" ((wire c-ptr) (wn i64) (out c-ptr) (n i64) (orient i64)) -> i64)
+  (extern-c unpack-probe "amm_s_unpack_probe" ((wire c-ptr) (wn i64) (out c-ptr) (n i64)) -> i64)
+  (extern-c unpack-meta "amm_s_unpack_meta" ((ctx c-ptr) (cn i64) (lens c-ptr) (ln i64) (out c-ptr) (n i64)) -> i64)
+  (extern-c validate-image-op "amm_s_validate_image_op" ((args c-ptr) (lim c-ptr) (n i64) (wire c-ptr) (wn i64)) -> i64)
+  (extern-c validate-encode-args "amm_s_validate_encode_args" ((args c-ptr) (lim c-ptr) (n i64) (wire c-ptr) (wn i64)) -> i64)
+  (extern-c validate-camera-nv21 "amm_s_validate_camera_nv21" ((args c-ptr)) -> i64)
+  (extern-c classify-raw-rc "amm_s_classify_raw_rc" ((rc i64) (ok i64)) -> i64)
+  (extern-c leaf-step "amm_s_step" ((state i64) (event i64)) -> i64)
+  (extern-c leaf-step-fx "amm_s_step_fx" ((state i64) (event i64) (out c-ptr) (n i64)) -> i64)
+  (extern-c validate-simple-op "amm_s_validate_simple_op" ((in i64) (n i64) (out i64) (size i64) (cap i64)) -> i64)
+  (extern-c outcome "amm_s_outcome" ((code i64) (err c-ptr) (n i64)) -> i64)
+  (extern-c trap-text "amm_s_trap_text" ((err c-ptr) (n i64) (msg c-str)) -> i64)
+  (extern-c trap-text-null "amm_s_trap_text" ((err c-ptr) (n i64) (msg c-ptr)) -> i64)
+  (extern-c handback "amm_s_handback" ((why i64) (rc i64) (text c-ptr) (err c-ptr) (n i64)) -> i64)
+  (extern-c format-teardown-err "amm_s_format_teardown_err" ((dst c-ptr) (n i64) (detach i64) (shut i64)) -> i64)
+  (extern-c shutdown-outcome "amm_s_shutdown_outcome" ((why i64) (detach i64) (shut i64) (err c-ptr) (n i64)) -> i64)
+  (extern-c tiff-exif-orient "amm_s_tiff_exif_orient" ((tiff c-ptr) (n i64)) -> i64)
+  (extern-c jni-format-error "amm_s_jni_format_error" ((dst c-ptr) (n i64) (code i64) (msg c-str)) -> i64)
+  (extern-c jni-format-null "amm_s_jni_format_error" ((dst c-ptr) (n i64) (code i64) (msg c-ptr)) -> i64)
+  (extern-c jni-error "amm_s_jni_error" ((err c-ptr) (n i64) (index i64)) -> i64)
+  (extern-c jni-admit "amm_s_jni_admit" ((kind i64) (args c-ptr) (an i64) (err c-ptr) (n i64)) -> i64)
+  (extern-c jni-check-in-len "amm_s_jni_check_in_len" ((size i64) (err c-ptr) (n i64)) -> i64)
+  (extern-c jni-check-out-span "amm_s_jni_check_out_span" ((addr i64) (size i64) (err c-ptr) (n i64)) -> i64)
+  (extern-c jni-pack "amm_s_jni_pack" ((kind i64) (rec c-ptr) (rn i64) (out c-ptr) (on i64) (err c-ptr) (n i64)) -> i64)
+
+  ;; ---- AmmImage, 48 bytes ----
+
+  (def img-struct-size ((p int)) -> i64 !ffi (u32@ p 0))
+  (def img-data ((p int)) -> int !ffi (ptr@ p 8))
+  (def img-data! ((p int) (v int)) -> int !ffi (ptr! p 8 v))
+  (def img-len ((p int)) -> int !ffi (u64@ p 16))
+  (def img-width ((p int)) -> i64 !ffi (u32@ p 24))
+  (def img-width! ((p int) (v i64)) -> int !ffi (u32! p 24 v))
+  (def img-height ((p int)) -> i64 !ffi (u32@ p 28))
+  (def img-height! ((p int) (v i64)) -> int !ffi (u32! p 28 v))
+  (def img-channels ((p int)) -> i64 !ffi (u8@ p 32))
+  (def img-channels! ((p int) (v i64)) -> int !ffi (u8! p 32 v))
+  (def img-pixel-format ((p int)) -> i64 !ffi (u32@ p 36))
+  (def img-pixel-format! ((p int) (v i64)) -> int !ffi (u32! p 36 v))
+  (def img-orientation ((p int)) -> i64 !ffi (u8@ p 40))
+  (def img-orientation! ((p int) (v i64)) -> int !ffi (u8! p 40 v))
+  (def img-orientation-applied ((p int)) -> i64 !ffi (u8@ p 41))
+  (def img-orientation-applied! ((p int) (v i64)) -> int !ffi (u8! p 41 v))
+  (def img-thumbnail-source ((p int)) -> i64 !ffi (u8@ p 42))
+
+  ;; ---- AmmProbe, 24 bytes ----
+
+  (def probe-struct-size ((p int)) -> i64 !ffi (u32@ p 0))
+  (def probe-format ((p int)) -> i64 !ffi (u32@ p 4))
+  (def probe-format! ((p int) (v i64)) -> int !ffi (u32! p 4 v))
+  (def probe-width ((p int)) -> i64 !ffi (u32@ p 8))
+  (def probe-width! ((p int) (v i64)) -> int !ffi (u32! p 8 v))
+  (def probe-height ((p int)) -> i64 !ffi (u32@ p 12))
+  (def probe-height! ((p int) (v i64)) -> int !ffi (u32! p 12 v))
+  (def probe-channels! ((p int) (v i64)) -> int !ffi (u8! p 16 v))
+  (def probe-bit-depth! ((p int) (v i64)) -> int !ffi (u8! p 17 v))
+  (def probe-interlaced ((p int)) -> i64 !ffi (u8@ p 18))
+  (def probe-interlaced! ((p int) (v i64)) -> int !ffi (u8! p 18 v))
+  (def probe-progressive ((p int)) -> i64 !ffi (u8@ p 19))
+  (def probe-progressive! ((p int) (v i64)) -> int !ffi (u8! p 19 v))
+  (def probe-orientation ((p int)) -> i64 !ffi (u8@ p 20))
+  (def probe-orientation! ((p int) (v i64)) -> int !ffi (u8! p 20 v))
+
+  ;; ---- AmmMeta, 56 bytes ----
+
+  (def meta-struct-size ((p int)) -> i64 !ffi (u32@ p 0))
+  (def meta-icc-data ((p int)) -> int !ffi (ptr@ p 8))
+  (def meta-icc-data! ((p int) (v int)) -> int !ffi (ptr! p 8 v))
+  (def meta-icc-len ((p int)) -> int !ffi (u64@ p 16))
+  (def meta-exif-data ((p int)) -> int !ffi (ptr@ p 24))
+  (def meta-exif-data! ((p int) (v int)) -> int !ffi (ptr! p 24 v))
+  (def meta-exif-len ((p int)) -> int !ffi (u64@ p 32))
+  (def meta-xmp-data ((p int)) -> int !ffi (ptr@ p 40))
+  (def meta-xmp-data! ((p int) (v int)) -> int !ffi (ptr! p 40 v))
+  (def meta-xmp-len ((p int)) -> int !ffi (u64@ p 48))
+
+  ;; ---- AmmLimits, 48 bytes ----
+
+  (def lim-struct-size ((p int)) -> i64 !ffi (u32@ p 0))
+  (def lim-max-pixels! ((p int) (v int)) -> int !ffi (u64! p 16 v))
+  (def lim-max-bytes! ((p int) (v int)) -> int !ffi (u64! p 24 v))
+  (def lim-max-frames! ((p int) (v i64)) -> int !ffi (u32! p 32 v))
+  (def lim-max-input-bytes! ((p int) (v i64)) -> int !ffi (u32! p 36 v))
+  (def lim-auto-orient ((p int)) -> i64 !ffi (u8@ p 44))
+  (def lim-auto-orient! ((p int) (v i64)) -> int !ffi (u8! p 44 v))
+)
