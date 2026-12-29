@@ -57,6 +57,7 @@
 (import devtools.ci_coverage :as cicov)
 (import pre_push.coauthor :as coa)
 (import pre_push.docs_layout :as dl)
+(import pre_push.playground :as pg)
 (import oss_hygiene.ip :as ohi)
 ;; Lowercases ASCII uppercase bytes 'A'..'Z' in s in O(N) using !strbuf.
 (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str (if (fx>= i n) (strbuf-to-str sb) (let ((b (at s i))) (ascii-lower-loop s (fx+ i 1) n
@@ -2147,31 +2148,6 @@
                     (progn (print (cat "[FAIL] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
                                   (str (len errs)) " violation(s):")) (print-errs errs)))))))))))))
 ;; OSS Playground refresh notice / opt-in detached auto-deploy (post-gate, never blocking)
-;; OSS Playground watched inputs (kept 1:1 with `deploy_oss_playground.aln --print-inputs` and tools/ci/deploy-playground.yml).
-(def- playground-input-prefixes () -> (list str)
-  (list "examples/alienpic/playground/" "examples/alienpic/assets/" "examples/alien_os/os_wasm_live.aln" "lib/" "ext/touch/" "src/"
-        "Makefile" "tools/common/" "tools/xa_cli.aln" "tools/alien_cli/" "tools/xa_run.aln" "tools/run/"
-        "docs/assets/alien-lockup-dark.svg" "docs/assets/alien-lockup-light.svg" "docs/assets/alien-web-icon.svg"
-        "docs/assets/alien-web-icon-dark.svg" "docs/assets/alien-db-icon.svg" "docs/assets/alien-db-icon-dark.svg"
-        "docs/assets/alien-warehouse-icon.svg" "docs/assets/alien-warehouse-icon-dark.svg" "docs/assets/alien-ml-icon.svg"
-        "docs/assets/alien-ml-icon-dark.svg" "docs/assets/alien-touch-icon.svg" "docs/assets/alien-touch-icon-dark.svg"
-        "docs/assets/alien-os-icon.svg" "docs/assets/alien-os-icon-dark.svg"))
-;; True when path p matches a watched entry: entries ending in `/` match by directory prefix, file entries only literally.
-(def- playground-entry-match-p ((p str) (ents (list str))) -> bool
-  (cond ((null ents) nil)
-        ((if (s/ends-with (car ents) "/") (s/starts-with p (car ents)) (equal p (car ents))) t)
-        (t (playground-entry-match-p p (cdr ents)))))
-;; True when any changed path is an OSS Playground input.
-(def- any-playground-input-p ((paths (list str)) (ents (list str))) -> bool
-  (cond ((null paths) nil) ((playground-entry-match-p (car paths) ents) t) (t (any-playground-input-p (cdr paths) ents))))
-;; One-line non-blocking refresh notice printed when playground inputs change without opt-in auto-deploy.
-(def- playground-notice () -> str
-  (cat "[NOTICE] OSS Playground inputs changed (examples/alienpic/playground / lib/surface / lib/touch / ext/touch); "
-       "run 'make deploy-oss-playground' (or push with ALIEN_AUTO_DEPLOY_PLAYGROUND=1) to refresh "
-       "https://alienlang.github.io/alien/playground/"))
-;; True when head-sha is already reachable from `refs/remotes/origin/gh-pages` (recursion guard for pages pushes).
-(def- pages-commit-p ((head-sha str)) -> bool !exec
-  (fx= (at (sh/exec-cmd (list "git" "merge-base" "--is-ancestor" head-sha "refs/remotes/origin/gh-pages") "") 0) 0))
 ;; Lists NUL-delimited paths changed between merge-base(base, head) and head, or nil on git failure (standalone notify mode only).
 (def- playground-range-paths ((base-sha str) (head-sha str)) -> (list str) !exec
   (let ((r-mb (sh/exec-cmd (list "git" "merge-base" base-sha head-sha) "")))
@@ -2204,23 +2180,23 @@
 ;; Opt-in (`ALIEN_AUTO_DEPLOY_PLAYGROUND=1` on pushes to the `origin` remote only; never on --skip-review-trailer topic pushes or commits already on origin/main): announces, then spawns the detached deployer that publishes gh-pages only once head-sha reaches origin/main; otherwise prints only the advisory notice.
 (def- playground-notice-or-deploy ((head-sha str) (skip-rev bool) (trusted-sha str) (remote str)) -> i64 (!io !fs-ro !exec !try)
   (cond ((not (and (equal (sh/getenv-or "ALIEN_AUTO_DEPLOY_PLAYGROUND" "") "1") (not skip-rev) (equal remote "origin")))
-         (progn (print (playground-notice)) 0))
+         (progn (print (pg/playground-notice)) 0))
     ((landed-on-trusted-p head-sha trusted-sha)
      (progn (print (cat "[PLAYGROUND] " (sub head-sha 0 10) " is already on origin/main; skipping auto-deploy "
                         "(run 'make check-oss-playground-drift' to confirm the live stamp)")) 0))
     ((not (trusted-deployer-p trusted-sha))
-     (progn (print "[PLAYGROUND] trusted origin/main has no deploy_oss_playground.aln yet; cannot auto-deploy") (print (playground-notice)) 0))
+     (progn (print "[PLAYGROUND] trusted origin/main has no deploy_oss_playground.aln yet; cannot auto-deploy") (print (pg/playground-notice)) 0))
     (t (progn (print (cat "[PLAYGROUND] ALIEN_AUTO_DEPLOY_PLAYGROUND=1: launching detached deploy_oss_playground.aln --wait-for-main "
                        (sub head-sha 0 10) " from trusted " (sub trusted-sha 0 10) " (gh-pages is touched only after origin/main accepts it)"))
            (let ((r (spawn-playground-deployer head-sha trusted-sha)))
              (if (fx= (at r 0) 0) (print (cat "[PLAYGROUND] deployer log: " (at r 1)))
-               (progn (print "[WARN] could not launch the OSS Playground deployer; push continues") (print (playground-notice))))
+               (progn (print "[WARN] could not launch the OSS Playground deployer; push continues") (print (pg/playground-notice))))
              0)))))
 ;; Post-gate OSS Playground step over the gate's already-collected changed paths: skips recursive deploy pushes and gh-pages commits; always returns 0.
 (def- playground-step ((head-sha str) (paths (list str)) (skip-rev bool) (trusted-sha str) (remote str)) -> i64 (!io !fs-ro !exec !try)
   (cond ((equal (sh/getenv-or "ALIEN_PLAYGROUND_DEPLOY_ACTIVE" "") "1") 0)
-        ((or (fx= (len head-sha) 0) (pages-commit-p head-sha)) 0)
-        ((any-playground-input-p paths (playground-input-prefixes)) (playground-notice-or-deploy head-sha skip-rev trusted-sha remote))
+        ((or (fx= (len head-sha) 0) (pg/pages-commit-p head-sha)) 0)
+        ((pg/any-playground-input-p paths (pg/playground-input-prefixes)) (playground-notice-or-deploy head-sha skip-rev trusted-sha remote))
         (t 0)))
 ;; Standalone `--notify-playground-deploy` over `<base>..<head>` (runs only the playground step against `refs/remotes/origin/main`, no gate).
 (def- playground-notify-only ((base-rev str) (head-rev str) (remote str)) -> i64 (!io !fs-ro !exec !try)
@@ -2349,9 +2325,9 @@
                  (equal (at (parse-cli (list "--notify-playground-deploy" "--remote" "origin") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 12) "origin")
                  (at (parse-cli (list "--remote" ":unset:") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 13)
                  (not (at (parse-cli (list "--base" "x") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 13))
-                 (any-playground-input-p (list "Makefile") (playground-input-prefixes))
-                 (not (any-playground-input-p (list "Makefile.local" "tools/xa_cli.aln.bak" "lib") (playground-input-prefixes)))
-                 (any-playground-input-p (list "lib/touch/x.aln") (playground-input-prefixes))
+                 (pg/any-playground-input-p (list "Makefile") (pg/playground-input-prefixes))
+                 (not (pg/any-playground-input-p (list "Makefile.local" "tools/xa_cli.aln.bak" "lib") (pg/playground-input-prefixes)))
+                 (pg/any-playground-input-p (list "lib/touch/x.aln") (pg/playground-input-prefixes))
                  (fx> (len (check-review-trailer "a" "" nil t)) 0))
             "bench data/doc exemption allowlists generated text outputs (100644, zero NULs), gates oracles/fixtures/modes, & honors --require-3-llm" fails)))
 ;; Runs Tradeoff: & Perf-* trailer parser + policy-tamper selftests on the documented examples in TRADEOFF-FRAMEWORK.md.
@@ -2963,7 +2939,7 @@
          (f8c (st-chk (dl/run-self-test) "docs/ layout: folders, kebab-case names and point-in-time names"
                 (st-chk (equal t1-err "") (if (equal t1-err "") "Tier 1 list: exact paths, refused lines and the checked-in file" (cat "Tier 1 list: " t1-err)) f8b)))
          (f9 (st-chk-legacy-archive (st-chk-tradeoff (st-chk-ci-coverage-staged (st-chk-pre-push-helpers (st-chk-ci-coverage (st-chk (pgv/cov-run-self-test (resolve-commit-sha "HEAD")) "perf_guard benchmark coverage hook policy & trusted-snapshot checks pass" f8c)))))))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
-;; Self-test verifying a minimal gate archive (lib, check_pre_push.aln, its perf_guard_*, coauthor, docs_layout and oss_hygiene modules) runs `--self-test` without `tools/scripts/perf_guard/`.
+;; Self-test verifying a minimal gate archive (lib, check_pre_push.aln, its perf_guard_*, coauthor, docs_layout, playground and oss_hygiene modules) runs `--self-test` without `tools/scripts/perf_guard/`.
 (def- st-chk-legacy-archive ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let ((f0 (st-chk (pgv/catalog-scan-self-test) "differential 5-bucket catalog scanner enrolls new compile stems for size.* & compile.*, keeps .gz9 host-only, & rejects comment-only edits" fails)))
   (if (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1") f0
@@ -2972,11 +2948,12 @@
                           ((fx> (len (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) 0) (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) (t ""))))
       (if (or (not (fx= (at has-lib 0) 0)) (fx= (len run-bin) 0)) f0
         (let* ((td (sh/mktemp-dir "prepush-legacy-st-")) (tf (cat td "/a.tar"))
-               (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/perf_guard_verdict.aln" "tools/scripts/pre_push/coauthor.aln" "tools/scripts/pre_push/docs_layout.aln" "tools/scripts/oss_hygiene/ip.aln") ""))
+               (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/perf_guard_verdict.aln" "tools/scripts/pre_push/coauthor.aln"
+                       "tools/scripts/pre_push/docs_layout.aln" "tools/scripts/pre_push/playground.aln" "tools/scripts/oss_hygiene/ip.aln") ""))
                (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") (vec 1 "" "")))
                (rr (if (fx= (at rx 0) 0) (sh/exec-cmd (list "env" "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST=1" run-bin "--lib-dir" (cat td "/lib") (cat td "/tools/scripts/check_pre_push.aln") "--self-test") "") (vec 1 "" "")))
                (_rm (sh/rm-rf td)))
-          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict} + pre_push/{coauthor,docs_layout} + oss_hygiene/ip, no perf_guard/) passes --self-test" f0)))))))
+          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict} + pre_push/{coauthor,docs_layout,playground} + oss_hygiene/ip, no perf_guard/) passes --self-test" f0)))))))
 ;; CLI entry point
 ;; True when Git confirms the cwd is the repo root. The gates read root-relative paths, so elsewhere (or under `diff.relative`) they would miss changes.
 (def- at-repo-root-p () -> bool (!exec !try)

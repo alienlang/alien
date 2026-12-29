@@ -1,0 +1,31 @@
+;;; tools/scripts/pre_push/playground.aln -- What check_pre_push.aln watches to say that the OSS Playground needs a refresh.
+(module pre_push.playground
+  (import sh :as sh)
+  (import str :as s)
+  (export playground-input-prefixes any-playground-input-p playground-notice pages-commit-p)
+
+  ;; OSS Playground watched inputs (kept 1:1 with `deploy_oss_playground.aln --print-inputs` and tools/ci/deploy-playground.yml).
+  (def playground-input-prefixes () -> (list str)
+    (list "examples/alienpic/playground/" "examples/alienpic/assets/" "examples/alien_os/os_wasm_live.aln" "lib/" "ext/touch/" "src/"
+          "Makefile" "tools/common/" "tools/xa_cli.aln" "tools/alien_cli/" "tools/xa_run.aln" "tools/run/"
+          "docs/assets/alien-lockup-dark.svg" "docs/assets/alien-lockup-light.svg" "docs/assets/alien-web-icon.svg"
+          "docs/assets/alien-web-icon-dark.svg" "docs/assets/alien-db-icon.svg" "docs/assets/alien-db-icon-dark.svg"
+          "docs/assets/alien-warehouse-icon.svg" "docs/assets/alien-warehouse-icon-dark.svg" "docs/assets/alien-ml-icon.svg"
+          "docs/assets/alien-ml-icon-dark.svg" "docs/assets/alien-touch-icon.svg" "docs/assets/alien-touch-icon-dark.svg"
+          "docs/assets/alien-os-icon.svg" "docs/assets/alien-os-icon-dark.svg"))
+  ;; True when path p matches a watched entry: entries ending in `/` match by directory prefix, file entries only literally.
+  (def- playground-entry-match-p ((p str) (ents (list str))) -> bool
+    (cond ((null ents) nil)
+          ((if (s/ends-with (car ents) "/") (s/starts-with p (car ents)) (equal p (car ents))) t)
+          (t (playground-entry-match-p p (cdr ents)))))
+  ;; True when any changed path is an OSS Playground input.
+  (def any-playground-input-p ((paths (list str)) (ents (list str))) -> bool
+    (cond ((null paths) nil) ((playground-entry-match-p (car paths) ents) t) (t (any-playground-input-p (cdr paths) ents))))
+  ;; One-line non-blocking refresh notice printed when playground inputs change without opt-in auto-deploy.
+  (def playground-notice () -> str
+    (cat "[NOTICE] OSS Playground inputs changed (examples/alienpic/playground / lib/surface / lib/touch / ext/touch); "
+         "run 'make deploy-oss-playground' (or push with ALIEN_AUTO_DEPLOY_PLAYGROUND=1) to refresh "
+         "https://alienlang.github.io/alien/playground/"))
+  ;; True when head-sha is already reachable from `refs/remotes/origin/gh-pages` (recursion guard for pages pushes).
+  (def pages-commit-p ((head-sha str)) -> bool !exec
+    (fx= (at (sh/exec-cmd (list "git" "merge-base" "--is-ancestor" head-sha "refs/remotes/origin/gh-pages") "") 0) 0)))
