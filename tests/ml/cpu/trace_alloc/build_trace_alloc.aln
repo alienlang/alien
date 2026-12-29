@@ -1,0 +1,23 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/cpu/trace_alloc/build_trace_alloc.aln -- Builds DIR/trace_alloc.so from trace_alloc.als.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/cpu/trace_alloc/build_trace_alloc.aln CC OBJCOPY DIR
+;;; The host needs glibc, because the free of the library calls __libc_free and __errno_location.
+
+(import sh :as sh)
+(import w26_pure_drivers.driver_build :as db)
+
+;; What trace_alloc.als may call, with the number of register arguments of each function and what it returns.
+(def- imports () -> str
+  (cat "libc_free:1:void,errno_location:0,memalign:2,memset:3,pthread_mutex_lock:1,pthread_mutex_unlock:1,getenv:1,creat:2,"
+       "write:3,close:1"))
+
+;; Compiles, binds libc_free and errno_location, and links.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((av (cdr (sys-argv))) (cc (nth 0 av)) (dir (nth 2 av))
+         (obj (db/leaf-obj! "build/alien" dir "trace_alloc" "tests/ml/cpu/trace_alloc/trace_alloc.als"
+                            (list "--allow-static-mut" "--allow-extern-leaf" (imports))))
+         (r (sh/exec-cmd (list (nth 1 av) "--redefine-sym" "libc_free=__libc_free"
+                                "--redefine-sym" "errno_location=__errno_location" obj) "")))
+    (if (fx= (at r 0) 0) nil (error (cat "objcopy: " (at r 2))))
+    (db/link-driver! cc dir "trace_alloc.so" (append (list "-shared" "-Wl,-z,defs" obj) (db/leaf-sig-flags obj "free")))
+    0))

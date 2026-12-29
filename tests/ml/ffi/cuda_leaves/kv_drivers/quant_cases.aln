@@ -1,0 +1,135 @@
+;;; tests/ml/ffi/cuda_leaves/kv_drivers/quant_cases.aln -- The 6 kv_as_kvq_* leaves: decode variants and their kernel names,
+;;; request names, and the plans of quantized KV cache writes and decodes.
+;;;
+;;; Every block is its own malloc block of exactly the size the leaf is told. Outputs start as 0x5a bytes, so a field that a
+;;; leaf forgets to write is not mistaken for a zero.
+
+(module kv_drivers.quant_cases
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w51_pure_drivers.leaf_calls)
+  (export check-quant plan-start)
+
+  (leaves "kv_as_kvq_"
+    (variant-idx i i i i i) (kernel-name i i i i i b) (classify-verb b) (make-plan i i i i i i i i b)
+    (write-plan b i i i i b) (decode-plan b b b))
+
+  ;; Shape of a decode: groups, block count and workspace.
+  (def- plan () -> Layout (layout '((4 g) (4 gc) (4 nc) (4 pb) (4 np) (4 pad) (8 ws-bytes) (8 ctas))))
+  ;; A checked cache write.
+  (def- write-out () -> Layout (layout '((8 ntok) (8 nblocks) (8 nslots) (8 in-bf16) (8 sc-f16) (8 gx))))
+  ;; A checked decode.
+  (def- decode-out () -> Layout
+    (layout '((8 g) (8 gc) (8 nc) (8 pb) (8 np) (8 nblocks) (8 out-bf16) (8 sc-f16) (8 dec-threads) (8 grid-y) (8 ws-bytes)
+              (8 mp-off) (8 lp-off))))
+  ;; An output record without a single zero byte.
+  (def- unwritten ((l Layout)) -> int !ffi (k/dirty (size-of l) 90))
+
+  ;; A block with the first 16 bytes of a valid plan: 4 groups of 8. As the start of an input that ends too soon it looks better
+  ;; than zeros, which some leaves refuse for another reason.
+  (def plan-start () -> int !ffi
+    (let ((p (unwritten (plan))))
+      (gives (make-plan 1 2 16 4 128 64 108 0 p) 0)
+      (k/chk! "start of a plan" (fields? (plan) p g 4 gc 8 nc 1))
+      (k/copy! (k/buf 16) p 16)))
+
+  ;; Checks the kernel name of one variant, its terminator and its length.
+  (def- named! ((fp8 i64) (bf16 i64) (sf16 i64) (d i64) (gc i64) (want str)) -> bool !ffi
+    (k/scope
+      (let* ((out (k/dirty 64 90)) (n (kernel-name fp8 bf16 sf16 d gc out)))
+        (k/chk! (cat "length of " want) (= n (len want)))
+        (k/chk! (cat "terminator of " want) (fx= (ffi-read-u8 out (len want)) 0))
+        (k/chk! want (equal (k/cstr-at out 64) want)))))
+
+  ;; A name that does not fit is refused, and the block holds an empty string.
+  (def- too-long! ((fp8 i64) (bf16 i64) (sf16 i64) (d i64) (gc i64) (room i64)) -> bool !ffi
+    (k/scope
+      (let ((out (k/dirty room 88)))
+        (k/chk! "name too long" (< (kernel-name fp8 bf16 sf16 d gc out) 0))
+        (k/chk! "empty name" (fx= (ffi-read-u8 out 0) 0)))))
+
+  ;; Checks variants i to 63 of the bits (fp8, bf16, sf16, d, two bits of log2 gc). The 36 that exist have distinct indices
+  ;; below 40, and the names that the PTX emitter uses.
+  (def- check-variants ((i i64) (seen (list int))) -> bool !ffi
+    (if (fx= i 64) (k/chk! "36 variants" (fx= (length seen) 36))
+      (let* ((bit (lambda ((n i64)) -> i64 (fxand (fxshr i n) 1))) (fp8 (bit 0)) (bf16 (fx= (bit 1) 1)) (sf16 (bit 2))
+             (d (if (fx= (bit 3) 1) 128 64)) (gc (fxshl 1 (fxshr i 4))))
+        (if (if bf16 (not (fx= gc 8)) (and (fx= d 128) (fx= gc 8)))
+          (check-variants (fx+ i 1) seen)
+          (let ((v (variant-idx fp8 (bit 1) sf16 d gc)))
+            (k/chk! (cat "index of variant " (str i)) (and (>= v 0) (< v 40) (null (member v seen))))
+            (named! fp8 (bit 1) sf16 d gc
+              (cat "alien_kvq_decode_" (if (fx= fp8 1) "fp8" "int8") (if bf16 "_bf16" "_f32") (if (fx= sf16 1) "_sf16" "_sf32")
+                   (if bf16 "_mma" "") "_d" (str d) (if bf16 "" (cat "_g" (str gc)))))
+            (check-variants (fx+ i 1) (cons v seen)))))))
+
+  ;; Indices, names and requests. The f32 variants add ceil(log2(gc)), which is 0 up to 1 and at most 30.
+  (def- check-names () -> bool !ffi
+    (k/each (row (list '(-8 . 0) '(0 . 0) '(1 . 0) '(2 . 1) '(3 . 2) '(8 . 3) '(64 . 6) '(1073741824 . 30)
+                       '(1073741825 . 30) (cons (k/imax) 30)))
+      (k/chk! (cat "log2 of " (str (car row))) (= (variant-idx 0 0 0 64 (car row)) (+ 8 (cdr row)))))
+    (gives (variant-idx 0 1 0 64 8) 0  (variant-idx 1 1 1 128 8) 7  (variant-idx 0 0 0 64 4) 10
+           (variant-idx 1 0 1 128 8) 39)
+    (named! 1 1 1 128 8 "alien_kvq_decode_fp8_bf16_sf16_mma_d128")
+    (named! 0 0 0 64 4 "alien_kvq_decode_int8_f32_sf32_d64_g4")
+    (too-long! 0 0 0 64 4 12)
+    (too-long! 1 1 1 128 8 33)
+    (k/chk! "no block for a name" (< (kernel-name 0 0 0 64 4 (cons 0 64)) 0))
+    (check-variants 0 nil)
+    (gives (classify-verb "PAGED_KV_WRITE_INT8") 1  (classify-verb "PAGED_KV_WRITE_FP8") 2
+           (classify-verb "PAGED_ATTN_DECODE_INT8") 3  (classify-verb "PAGED_ATTN_DECODE_FP8") 4
+           (classify-verb "PAGED_KV_QUANT_PLAN") 5  (classify-verb "OTHER") 0  (classify-verb (cons 0 19)) 0))
+
+  ;; A plan for 2 sequences of 16 heads. 15 heads do not divide by 4, and 16 bytes hold no plan.
+  (def- check-plan () -> bool !ffi
+    (let ((p (unwritten (plan))))
+      (gives (make-plan 1 2 16 4 128 64 108 0 p) 0)
+      (k/chk! "plan" (fields? (plan) p g 4 gc 8 nc 1))
+      (k/chk! "partitions" (>= (field (plan) p "np" 0) 1))
+      (k/chk! "one block for each group and partition" (= (field (plan) p "ctas" 0) (* 8 (field (plan) p "np" 0))))
+      (gives (write-plan (cons p 16) 4 128 16 108 (k/dirty 48 90)) -7)
+      (refuses! "15 heads" 40 -1 (lambda ((out int)) -> int (make-plan 1 2 15 4 128 64 108 0 out)))
+      (refuses! "a short plan" 16 -1 (lambda ((out int)) -> int (make-plan 1 2 16 4 128 64 108 0 out)))))
+
+  ;; Tensors of a cache write as (type, count, address): new keys, new values, both pools, both scales and the slot map.
+  (def- write-slots ((base int) (values int) (map-type i64)) -> int !ffi
+    (k/i64s (list 8 2048 (+ base 4096) 8 2048 (+ base values) 9 32768 (+ base 12288) 9 32768 (+ base 16384)
+                  7 256 (+ base 20480) 7 256 (+ base 24576) map-type 4 (+ base 28672))))
+  ;; A write, one whose values are the key pool, and one whose slot map holds floats.
+  (def- check-writes ((base int)) -> bool !ffi
+    (let ((w (unwritten (write-out))))
+      (gives (write-plan (write-slots base 8192 2) 4 128 16 108 w) 0)
+      (k/chk! "write" (fields? (write-out) w ntok 4 nblocks 4 nslots 64 in-bf16 1 sc-f16 1 gx 4))
+      (gives (write-plan (write-slots base 12288 2) 4 128 16 108 w) -5
+             (write-plan (write-slots base 8192 0) 4 128 16 108 w) -1)))
+
+  ;; Tensors of a decode: output, queries, both pools, both scales, the block tables and the context lengths.
+  (def- decode-slots ((base int) (out int) (tables i64)) -> int !ffi
+    (k/i64s (list 8 4096 (+ base out) 8 4096 (+ base 8192) 9 32768 (+ base 12288) 9 32768 (+ base 16384)
+                  7 256 (+ base 20480) 7 256 (+ base 24576) 2 tables (+ base 28672) 2 2 (+ base 32768))))
+  ;; Dimensions of a decode: the blocks of a row, the blocks of a partition (0 to choose) and the window.
+  (def- dims ((blocks int) (part i64) (window int) (scale i64)) -> int !ffi
+    (k/i64s (list 2 16 4 128 16 blocks part window 108 scale)))
+
+  ;; Decodes that fit one launch and that take three partitions. The scale must be finite, the output may not be the
+  ;; queries, and neither the row nor the window may be too large. A plan may replace its own tensors.
+  (def- check-decodes ((base int)) -> bool !ffi
+    (let ((d (unwritten (decode-out))) (scale (hex "3db504f3")) (ts (decode-slots base 4096 8)))
+      (gives (decode-plan ts (dims 4 0 0 scale) d) 0)
+      (k/chk! "decode" (fields? (decode-out) d g 4 gc 8 nc 1 nblocks 4 dec-threads 64 grid-y 4))
+      (gives (decode-plan (decode-slots base 4096 10) (dims 5 2 48 scale) d) 0)
+      (k/chk! "decode in partitions" (fields? (decode-out) d np 3 pb 2))
+      (gives (decode-plan ts (dims 4 0 0 (hex "7fc00000")) d) -2
+             (decode-plan (decode-slots base 8192 8) (dims 4 0 0 scale) d) -3
+             (decode-plan ts (dims (hex "4000000000000000") 0 0 scale) d) -4
+             (decode-plan ts (dims 4 0 (hex "10000000000") scale) d) -2)
+      (let ((both (k/copy! (k/dirty 256 90) ts 192)))
+        (gives (decode-plan (cons both 192) (dims 4 0 0 scale) (cons both 104)) 0)
+        (k/chk! "decode over its tensors" (fields? (decode-out) both g 4 gc 8 nblocks 4 grid-y 4)))
+      (k/chk! "short blocks" (< (decode-plan (plan-start) (k/zbuf 16) (k/dirty 16 90)) 0))))
+
+  ;; All cases of the module.
+  (def check-quant () -> bool !ffi
+    (k/scope
+      (check-names)
+      (check-plan)
+      (k/each (base (list 0 (hex "b400000000000000"))) (check-writes base) (check-decodes base)))))

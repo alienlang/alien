@@ -1,0 +1,14 @@
+;;; tests/ml/ffi/cuda_leaves/kv_drivers/kv_leaf_driver.aln -- Runs the cases of the 24 KV cache leaves. Links
+;;; rt_cuda_kv_leaves.o and driver_state.als.
+
+(import kv_drivers.quant_cases :as quant)
+(import kv_drivers.xfer_cases :as xfer)
+(import w18_pure_drivers.driver_kit :as k)
+
+;; Runs everything, with device addresses that could be host ones and with addresses that carry a tag.
+(def main () -> i64 (!io !ffi)
+  (quant/check-quant)
+  (xfer/check-xfer)
+  (print (cat (str (k/checks)) " checks"))
+  (print "KV leaves: all checks passed")
+  0)

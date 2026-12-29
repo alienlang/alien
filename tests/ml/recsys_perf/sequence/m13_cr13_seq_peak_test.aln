@@ -7,7 +7,9 @@
 ;;;     the GEMM verb (re-measured live on A100 after CR12-W2 autotuning, see plan_lt_fuse.aln);
 ;;;   * every CR13 PTX kernel (ams, bar none / relu / silu, colsum and LayerNorm dwdb Stage 1 + 2, LayerNorm forward
 ;;;     for V = 1, 3, 5, 8 vectors per lane; bf16 and f16) assembles with ptxas -v 0-stack / 0-spill / 0-warnings on
-;;;     sm_80, sm_86, sm_90 and sm_100.
+;;;     sm_80, sm_86, sm_90 and sm_100;
+;;;   * bar_scalar/bar_driver.aln, the CUDA program that Gate 2 runs on unaligned bar tensors, makes the right calls and reports
+;;;     every fault on a strict stand-in libcuda. The stand-in runs no PTX.
 ;;; Gate 2 (live CUDA; [SKIP] without a CUDA daemon unless ALIEN_ML_REQUIRE_CUDA=1):
 ;;;   * FP64-reference parity of all 5 ops on [65536, 384] and odd shapes, bf16 and f16: elementwise / LayerNorm
 ;;;     outputs within 1 output ulp, column reductions within 1e-5 of sum |terms|, bitwise-deterministic
@@ -221,6 +223,33 @@
       (ptxas-arch! ptxas p dir "sm_90" 1 (car (car ms))) (ptxas-arch! ptxas p dir "sm_100" 1 (car (car ms)))
       (fx+ 1 (cert-all! ptxas dir (cdr ms))))))
 
+;; Prints the result lines of a child.
+(def- relay-results! ((ls (list str))) -> bool !io
+  (if (null ls) t
+    (progn
+      (if (or (s/starts-with (car ls) "[PASS]") (s/starts-with (car ls) "[SKIP]")) (print (car ls)) nil)
+      (relay-results! (cdr ls)))))
+
+;; Runs bar_scalar/bar_gate.aln on the bf16 and f16 bar kernels for [40, 256] in mode "live", on the GPU, or "stand-in", which
+;; checks its CUDA driver program on a strict stand-in libcuda. The kernels get tensors 2 bytes past a 16-byte boundary, which
+;; sends them to the 64-bit scalar loop (L_scalar). Returns nil, after a [SKIP] line for gate, when there is no cc.
+(def- bar-scalar! ((gate str) (dir str) (mode str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/which "cc")) (out (sh/path-join dir (cat "bar-" mode))))
+    (if (null cc)
+      (progn (print (cat "[SKIP] " gate ": cc not found (bar 2D +2B scalar fallback, " mode ")")) nil)
+      (progn
+        (check "bar directory" (sh/mkdir-p out))
+        (check "write bar bf16 ptx"
+               (sh/write-atomic (sh/path-join out "bar_bf16.ptx") (v8/pk-ew-ptx-module 'bar 'silu 'bf16 40 256) 384))
+        (check "write bar f16 ptx"
+               (sh/write-atomic (sh/path-join out "bar_f16.ptx") (v8/pk-ew-ptx-module 'bar 'silu 'f16 40 256) 384))
+        (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
+                                    "tests/ml/recsys_perf/sequence/bar_scalar/bar_gate.aln" mode (str cc) out
+                                    (v8/pk-ew-name 'bar 'silu 'bf16) (v8/pk-ew-name 'bar 'silu 'f16)) "")))
+          (relay-results! (s/split-lines (at r 1)))
+          (check (cat "bar 2D +2B scalar fallback, " mode ": " (at r 1) (at r 2)) (fx= 0 (at r 0)))
+          t)))))
+
 ;; Gate 1.
 (def- gate1! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (caps-none! dir)
@@ -231,6 +260,8 @@
       (print "[SKIP] Gate 1d: ptxas not found")
       (print (cat "[PASS] Gate 1d: ptxas -v 0-stack / 0-spill / 0-warnings on sm_80/86/90/100 for "
                   (str (cert-all! ptxas dir (cert-modules))) " CR13 PTX modules"))))
+  (if (bar-scalar! "Gate 1f" dir "stand-in")
+    (print "[PASS] Gate 1f: bar 2D +2B driver program on a stand-in libcuda (its PTX runs only in Gate 2d)") nil)
   t)
 
 ;; ---------------------------------------------------------------------------
@@ -915,75 +946,6 @@
     (check (cat "device guard " (str kind) (if want-fail " fails closed" " control launch succeeds")) (eq failed want-fail))
     t))
 
-;; C CUDA driver-API probe verifying the 64-bit 2D bar scalar fallback (L_scalar) on a 2-byte-aligned buffer.
-(def- bar-2b-probe-src () -> str
-  (cat "#include <dlfcn.h>\n#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-       "typedef int(*Fi)(unsigned); typedef int(*Fd)(int*,int); typedef int(*Fc)(void**,unsigned,int);\n"
-       "typedef int(*Fm)(void**,const char*); typedef int(*Ff)(void**,void*,const char*);\n"
-       "typedef int(*Fa)(uint64_t*,size_t); typedef int(*Ffr)(uint64_t); typedef int(*Fs)(void);\n"
-       "typedef int(*Fh)(uint64_t,const void*,size_t); typedef int(*Fg)(void*,uint64_t,size_t);\n"
-       "typedef int(*Fl)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);\n"
-       "static uint16_t f2bf(float f){uint32_t u;memcpy(&u,&f,4);return (uint16_t)(u>>16);}\n"
-       "static float bf2f(uint16_t h){uint32_t u=((uint32_t)h)<<16;float f;memcpy(&f,&u,4);return f;}\n"
-       "static uint16_t f2h(float f){uint32_t u;memcpy(&u,&f,4);uint32_t s=(u>>16)&0x8000u;int e=(int)((u>>23)&255)-112;\n"
-       "  uint32_t m=(u>>13)&1023u;if(e<=0)return(uint16_t)s;if(e>=31)return(uint16_t)(s|0x7c00u);return(uint16_t)(s|(e<<10)|m);}\n"
-       "static float h2f(uint16_t h){int s=(h>>15)&1,e=(h>>10)&31,m=h&1023;if(!e){return ldexpf((float)m,-24)*(s?-1.f:1.f);}\n"
-       "  if(e==31){return m?NAN:(s?-INFINITY:INFINITY);} return ldexpf((float)(1024+m),e-25)*(s?-1.f:1.f);}\n"
-       "static char* rd(const char*p){FILE*f=fopen(p,\"rb\");if(!f){return 0;}fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);\n"
-       "  char*b=malloc((size_t)n+1);if(!b){fclose(f);return 0;}size_t r=fread(b,1,(size_t)n,f);b[r]=0;fclose(f);return b;}\n"
-       "int main(int ac,char**av){\n"
-       "  if(ac<4){return 2;}\n"
-       "  int isf16=atoi(av[3]); void*cu=dlopen(\"libcuda.so.1\",RTLD_NOW|RTLD_LOCAL); if(!cu){return 3;}\n"
-       "  int dev=0; void*ctx=0,*mod=0,*fn=0; if(((Fi)dlsym(cu,\"cuInit\"))(0)||((Fd)dlsym(cu,\"cuDeviceGet\"))(&dev,0)){return 4;}\n"
-       "  if(((Fc)dlsym(cu,\"cuCtxCreate_v2\"))(&ctx,0,dev)){return 5;}\n"
-       "  char*ptx=rd(av[1]); if(!ptx){return 6;}\n"
-       "  if(((Fm)dlsym(cu,\"cuModuleLoadData\"))(&mod,ptx)||((Ff)dlsym(cu,\"cuModuleGetFunction\"))(&fn,mod,av[2])){return 7;}\n"
-       "  uint32_t R=40,C=256; uint64_t N=(uint64_t)R*C, cl=C; uint64_t dx,dr,db,dy;\n"
-       "  Fa al=(Fa)dlsym(cu,\"cuMemAlloc_v2\"); Fh h2d=(Fh)dlsym(cu,\"cuMemcpyHtoD_v2\"); Fg d2h=(Fg)dlsym(cu,\"cuMemcpyDtoH_v2\");\n"
-       "  if(al(&dx,(N+8)*2)||al(&dr,(N+8)*2)||al(&db,(C+8)*2)||al(&dy,(N+8)*2)){return 8;}\n"
-       "  uint16_t*hx=malloc(N*2),*hr=malloc(N*2),*hb=malloc(C*2),*hy_full=malloc((N+8)*2);\n"
-       "  uint16_t sent=isf16?f2h(-999.0f):f2bf(-999.0f);\n"
-       "  for(uint64_t i=0;i<N;i++){float xv=sinf((float)i*0.013f)*1.5f,rv=cosf((float)i*0.019f)*0.8f;\n"
-       "    hx[i]=isf16?f2h(xv):f2bf(xv); hr[i]=isf16?f2h(rv):f2bf(rv);}\n"
-       "  for(uint64_t i=0;i<N+8;i++){hy_full[i]=sent;}\n"
-       "  for(uint32_t c=0;c<C;c++){float bv=sinf((float)c*0.07f)*0.4f; hb[c]=isf16?f2h(bv):f2bf(bv);}\n"
-       "  uint64_t ax=dx+2,ar=dr+2,ab=db+2,ay=dy+2; /* 2-byte aligned, non-16B aligned -> forces %p29 L_scalar */\n"
-       "  if(h2d(ax,hx,N*2)||h2d(ar,hr,N*2)||h2d(ab,hb,C*2)||h2d(dy,hy_full,(N+8)*2)){return 9;}\n"
-       "  void*pa[]={&ax,&N,&ar,&N,&ab,&cl,&ay,&N,&R,&C};\n"
-       "  if(((Fl)dlsym(cu,\"cuLaunchKernel\"))(fn,2,3,1,256,1,1,0,0,pa,0)||((Fs)dlsym(cu,\"cuCtxSynchronize\"))()){return 10;}\n"
-       "  if(d2h(hy_full,dy,(N+8)*2)){return 11;}\n"
-       "  if(hy_full[0]!=sent){fprintf(stderr,\"bar2b pre-pad OOB write\\n\");return 14;}\n"
-       "  for(uint64_t i=N+1;i<N+8;i++){if(hy_full[i]!=sent){fprintf(stderr,\"bar2b post-pad OOB write at %llu\\n\",(unsigned long long)i);return 14;}}\n"
-       "  uint16_t*hy=hy_full+1; double me=0.0;\n"
-       "  for(uint64_t i=0;i<N;i++){double x=isf16?h2f(hx[i]):bf2f(hx[i]),r=isf16?h2f(hr[i]):bf2f(hr[i]),\n"
-       "    b=isf16?h2f(hb[i%C]):bf2f(hb[i%C]),y=isf16?h2f(hy[i]):bf2f(hy[i]),v=x+b,\n"
-       "    ref=v/(1.0+exp(-v))+r;\n"
-       "    if(!isfinite(y)){fprintf(stderr,\"bar2b non-finite at %llu\\n\",(unsigned long long)i);return 13;}\n"
-       "    double e=fabs(y-ref); if(e>me){me=e;}}\n"
-       "  Ffr fr=(Ffr)dlsym(cu,\"cuMemFree_v2\"); fr(dx);fr(dr);fr(db);fr(dy); free(hx);free(hr);free(hb);free(hy_full);free(ptx);\n"
-       "  if(me>(isf16?3e-3:2e-2)){fprintf(stderr,\"bar2b err=%g\\n\",me);return 12;} return 0;}\n"))
-
-;; Runs live 2D bar scalar fallback parity on 2-byte-aligned (non-16B-aligned) bf16 and f16 buffers.
-;; Returns t when executed and passed, nil when skipped due to missing host cc.
-(def- test-bar-2b-scalar! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((cc (sh/which "cc")))
-    (if (null cc)
-      (progn (print "[SKIP] Gate 2d: cc not found (bar 2D +2B scalar fallback parity)") nil)
-      (let* ((cpath (sh/path-join dir "bar2b.c"))
-             (bpath (sh/path-join dir "bar2b"))
-             (p-bf (sh/path-join dir "bar_bf16.ptx"))
-             (p-f16 (sh/path-join dir "bar_f16.ptx"))
-             (_w1 (check "write bar2b.c" (sh/write-atomic cpath (bar-2b-probe-src) 384)))
-             (_w2 (check "write bar bf16 ptx" (sh/write-atomic p-bf (v8/pk-ew-ptx-module 'bar 'silu 'bf16 40 256) 384)))
-             (_w3 (check "write bar f16 ptx" (sh/write-atomic p-f16 (v8/pk-ew-ptx-module 'bar 'silu 'f16 40 256) 384)))
-             (rc (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" cpath "-o" bpath "-ldl" "-lm") ""))
-             (_c0 (check (cat "compile bar2b: " (at rc 2)) (fx= 0 (at rc 0))))
-             (r1 (sh/exec-cmd (list bpath p-bf (v8/pk-ew-name 'bar 'silu 'bf16) "0") ""))
-             (r2 (sh/exec-cmd (list bpath p-f16 (v8/pk-ew-name 'bar 'silu 'f16) "1") "")))
-        (check (cat "bar 2D +2B bf16 scalar parity: " (at r1 2)) (fx= 0 (at r1 0)))
-        (check (cat "bar 2D +2B f16 scalar parity: " (at r2 2)) (fx= 0 (at r2 0)))
-        t))))
-
 ;; Gate 2d.
 (def- gate-guards! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (guard-case! bin 'ams-short t) (guard-case! bin 'ln-wide t) (guard-case! bin 'ln-cols0 t) (guard-case! bin 'ln-block t)
@@ -994,7 +956,7 @@
   (guard-case! bin 'bar-2d-wrap t)
   (guard-case! bin 'ln-ok nil) (guard-case! bin 'sr-ok nil) (guard-case! bin 's2-ok nil)
   (guard-case! bin 'cs1k-ok nil) (guard-case! bin 'bar-2d-ok nil)
-  (let ((ran-2b (test-bar-2b-scalar! dir)))
+  (let ((ran-2b (bar-scalar! "Gate 2d" dir "live")))
     (print (cat "[PASS] Gate 2d: device launch guards trap short slices, wide rows, cols = 0, vc = 0, wrong blockDim, short grids, 2D bar wrap"
                 (if ran-2b " + 2D +2B scalar parity" " (2D +2B scalar parity SKIP: no cc)")))
     t))
@@ -1072,10 +1034,13 @@
       (print "[PASS] Gate 2: live CUDA parity + [65536, 384] sequence ops + DLRM f32 + 0 leaks")
       t)))
 
-;; Main test entrypoint.
+;; Main test entrypoint. The directory goes away on a failure too.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((dir (sh/mktemp-dir "alien-cr13-w3"))
-         (_g1 (gate1! dir))
+  (sh/with-temp-dir "alien-cr13-w3" run-gates!))
+
+;; Runs every gate, with its files in dir.
+(def- run-gates! ((dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((_g1 (gate1! dir))
          (bin (mh/daemon-bin))
          (gpu-r (rt/rt-start (cg-launcher! dir bin) "cuda")))
     (if (or (not (eq (car gpu-r) 'ok)) (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
@@ -1089,6 +1054,5 @@
           (progn (rt/rt-stop gpu) (print "[SKIP] Gate 2: ALIEN_CR13_SANITIZE=1 runs Gate 1 + Gate 3 only"))
           (let ((_g (gate2! gpu dir))) (rt/rt-stop gpu) (gate-guards! dir bin)))
         (gate3! dir bin)))
-    (sh/rm-rf dir)
     (print "M13_CR13_SEQ_PEAK_PASS")
     0))

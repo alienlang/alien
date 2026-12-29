@@ -1,0 +1,135 @@
+;;; tests/ml/recsys_perf/sequence/bar_scalar/stand_in_check.aln -- Checks that stand_in_cuda.als refuses what a GPU would
+;;; refuse: handles that lost a bit, memory outside its block, a second free, null pointers, and anything of a destroyed context.
+
+(import w26_pure_drivers.native_mem :only (must! alloc zalloc c-text release-all! ldp ldi sto! stoi!))
+
+(extern-c c-dlopen "dlopen" ((name c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+
+;; The library.
+(def- cu () -> int !ffi (c-dlopen "libcuda.so.1" 2))
+;; Status of function name, which stores its result at out and takes up to two words.
+(def- make ((name str) (out int) (a int) (b int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (c-dlsym (cu) name) out a b))
+;; Status of a function that takes one word.
+(def- take ((name str) (a int)) -> i64 !ffi (call-c-fn (c-fn (u64) -> i32) (c-dlsym (cu) name) a))
+;; Status of a copy of n bytes from b to a.
+(def- copy ((name str) (a int) (b int) (n int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64) -> i32) (c-dlsym (cu) name) a b n))
+;; Kernel name of module m, stored at out.
+(def- kernel-of ((out int) (m int) (name str)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 c-str) -> i32) (c-dlsym (cu) "cuModuleGetFunction") out m name))
+;; Launches kernel f on gx blocks with parameters at ps.
+(def- launch ((f int) (gx i64) (ps int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (c-dlsym (cu) "cuLaunchKernel")
+             f gx 3 1 256 1 1 0 0 ps 0))
+
+;; Checks the status of one call.
+(def- is! ((what str) (got i64) (want i64)) -> bool (must! (cat what ": status " (str got) ", want " (str want)) (fx= got want)))
+;; The handle that make stores, after checking that it works and that its top byte is top.
+(def- made! ((what str) (status i64) (out int) (top i64)) -> int !ffi
+  (is! what status 0)
+  (must! (cat what ": top byte") (= (u64-shr (ldp out 0) 56) top))
+  (ldp out 0))
+
+;; Calls that need a context, made without one. No memory is at address 1, so a call that follows a pointer first would crash.
+(def- check-no-context! ((when str)) -> bool !ffi
+  (is! (cat "device " when) (make "cuDeviceGet" 1 0 0) 3)
+  (is! (cat "context " when) (make "cuCtxCreate_v2" 1 0 0) 3)
+  (is! (cat "module " when) (make "cuModuleLoadData" 1 1 0) 201)
+  (is! (cat "kernel " when) (make "cuModuleGetFunction" 1 1 1) 201)
+  (is! (cat "allocation " when) (make "cuMemAlloc_v2" 1 64 0) 201)
+  (is! (cat "free " when) (take "cuMemFree_v2" 1) 201)
+  (is! (cat "upload " when) (copy "cuMemcpyHtoD_v2" 1 1 8) 201)
+  (is! (cat "download " when) (copy "cuMemcpyDtoH_v2" 1 1 8) 201)
+  (is! (cat "launch " when) (launch 1 2 1) 201)
+  (is! (cat "wait " when) (take "cuCtxSynchronize" 0) 201)
+  (is! (cat "destroy " when) (take "cuCtxDestroy_v2" 1) 201))
+
+;; Null pointers in a context with module m, its kernel f and a block at d. ps has the addresses of 10 parameters.
+(def- check-nulls! ((m int) (f int) (d int) (out int) (ps int)) -> bool !ffi
+  (is! "device without a result" (make "cuDeviceGet" 0 0 0) 1)
+  (is! "kernel without a result" (make "cuModuleGetFunction" 0 m out) 1)
+  (is! "kernel without a name" (make "cuModuleGetFunction" out m 0) 1)
+  (is! "allocation without a result" (make "cuMemAlloc_v2" 0 64 0) 1)
+  (is! "upload from null" (copy "cuMemcpyHtoD_v2" d 0 8) 1)
+  (is! "download to null" (copy "cuMemcpyDtoH_v2" 0 d 8) 1)
+  (is! "launch without parameters" (launch f 2 0) 1)
+  (let ((last (ldp ps 72)))
+    (sto! ps 72 0)
+    (is! "launch without the last parameter" (launch f 2 ps) 1)
+    (sto! ps 72 last))
+  t)
+
+;; Names in blocks of their own size, which Memcheck watches: one that is shorter than "bf16", and an empty one.
+(def- check-short-names! ((m int) (out int)) -> bool !ffi
+  (let ((r (c-text "r")) (empty (c-text "")))
+    (is! "name of one byte" (make "cuModuleGetFunction" out m r) 0)
+    (is! "empty name" (make "cuModuleGetFunction" out m empty) 500)
+    (release-all! (list r empty))
+    t))
+
+;; Checks the calls of one context, whose module text is at ptx, and leaves it destroyed with a trap that nobody waited for.
+;; Returns its handle.
+(def- check-context! ((top i64) (ptx int) (out int) (ps int)) -> int !ffi
+  (let* ((c (made! "context" (make "cuCtxCreate_v2" out 0 0) out top))
+         (_n (is! "module without a result" (make "cuModuleLoadData" 0 ptx 0) 1))
+         (_t (is! "module without text" (make "cuModuleLoadData" out 0 0) 1))
+         (_e (is! "module with empty text" (make "cuModuleLoadData" out (+ ptx 15) 0) 1))
+         (m (made! "module" (make "cuModuleLoadData" out ptx 0) out top))
+         (_s (check-short-names! m out))
+         (f (made! "kernel" (kernel-of out m "bar_bf16") out top)) (d (made! "memory" (make "cuMemAlloc_v2" out 64 0) out top))
+         (flip (lambda ((h int)) -> int (u64-xor h 72057594037927936))))
+    (check-nulls! m f d out ps)
+    (is! "second context" (make "cuCtxCreate_v2" out 0 0) 1)
+    (is! "unknown kernel" (kernel-of out m "foo") 500)
+    (is! "module with another tag" (kernel-of out (flip m) "bar_bf16") 400)
+    (is! "kernel with another tag" (launch (flip f) 2 ps) 400)
+    (is! "memory with another tag" (take "cuMemFree_v2" (flip d)) 1)
+    (is! "upload" (copy "cuMemcpyHtoD_v2" d ptx 64) 0)
+    (is! "upload past the end" (copy "cuMemcpyHtoD_v2" (+ d 2) ptx 64) 1)
+    (is! "download before the start" (copy "cuMemcpyDtoH_v2" ptx (- d 1) 8) 1)
+    (is! "free inside a block" (take "cuMemFree_v2" (+ d 2)) 1)
+    (is! "free" (take "cuMemFree_v2" d) 0)
+    (is! "second free" (take "cuMemFree_v2" d) 1)
+    (is! "launch on freed memory" (launch f 2 ps) 0)
+    (is! "its trap" (take "cuCtxSynchronize" 0) 719)
+    (is! "launch on a small grid" (launch f 1 ps) 0)
+    (is! "context with another tag" (take "cuCtxDestroy_v2" (flip c)) 201)
+    (is! "memory that the context has to free" (make "cuMemAlloc_v2" out 64 0) 0)
+    (is! "destroy" (take "cuCtxDestroy_v2" c) 0)
+    (is! "second destroy" (take "cuCtxDestroy_v2" c) 201)
+    (is! "kernel of a dead context" (launch f 2 ps) 201)
+    (is! "module of a dead context" (kernel-of out m "bar_bf16") 201)
+    (is! "free in a dead context" (take "cuMemFree_v2" d) 201)
+    c))
+
+;; Launch parameters: a tensor of 2 elements three times, bias of 1 element, and the shape 2 x 1.
+(def- fill-params! ((ps int) (v int) (i i64)) -> int !ffi
+  (if (fx= i 10) ps
+    (progn (sto! ps (fx* 8 i) (+ v (fx* 8 i))) (sto! v (fx* 8 i) (if (fx= (fxand i 1) 0) 2 1)) (fill-params! ps v (fx+ i 1)))))
+
+;; Checks a library that is in its state at program start, and leaves it there. Returns the handle of the context.
+(def- round! ((top i64) (ptx int) (out int) (ps int)) -> int !ffi
+  (check-no-context! "before cuInit")
+  (is! "init with flags" (take "cuInit" 1) 1)
+  (is! "device after a failed cuInit" (make "cuDeviceGet" out 0 0) 3)
+  (is! "init" (take "cuInit" 0) 0)
+  (is! "device" (make "cuDeviceGet" out 0 0) 0)
+  (is! "second device" (make "cuDeviceGet" out 1 0) 101)
+  (is! "context without a result" (make "cuCtxCreate_v2" 0 0 0) 1)
+  (is! "module before a context" (make "cuModuleLoadData" 1 1 0) 201)
+  (let ((c (check-context! top ptx out ps)))
+    (check-no-context! "after the context")
+    c))
+
+;; Checks two rounds, which must not differ. The argument is the top byte that every handle must have.
+(def main () -> i64 (!io !ffi)
+  (let* ((top (if (equal (nth 1 (sys-argv)) "180") 180 0)) (out (alloc 8)) (v (zalloc 80)) (ps (fill-params! (alloc 80) v 0))
+         (ptx (zalloc 64)))
+    (ffi-write-bytes ptx 15 ".entry bar_bf16")
+    (let* ((first (round! top ptx out ps)) (second (round! top ptx out ps)))
+      (must! "the next context starts as the first" (= first second)))
+    (release-all! (list out v ps ptx))
+    (print "stand-in libcuda: strict")
+    0))
