@@ -19,6 +19,7 @@
 (import audio_rt.x64_obj_coff_dec :as cd)
 (import audio_rt.emit_x64 :as ex64)
 (import audio_rt.x64_audit :as au)
+(import audio_rt.x64_obj_coff :as xc)
 (import audio_rt_test_helpers :only (first-fail))
 
 ;; An object, its decoded form, and the span of one function to write over: offset in the code and size.
@@ -160,8 +161,28 @@
          (said p (patch-byte bs (fx+ xptr 3) 1) "FrameRegister")
          (said p (patch-byte bs (fx+ xptr 1) (fx+ (byte bs (fx+ xptr 1)) 1)) "SizeOfProlog mismatch")
          (said p (patch-byte bs (fx+ tptr 144) 86) "invalid Win64 prologue head"))))
+;; Straight emitter constants: machine, relocation types, symbol classes, unwind opcodes.
+(def- t-emitter-consts () -> bool
+  (and (fx= (xc/IMAGE-FILE-MACHINE-AMD64) 34404) (fx= (xc/IMAGE-REL-AMD64-ADDR32NB) 3)
+       (fx= (xc/IMAGE-REL-AMD64-REL32) 4) (fx= (xc/IMAGE-REL-AMD64-REL32-1) 5)
+       (fx= (xc/IMAGE-SYM-CLASS-EXTERNAL) 2) (fx= (xc/IMAGE-SYM-CLASS-STATIC) 3)
+       (fx= (xc/IMAGE-SYM-DTYPE-FUNCTION) 32) (fx= (xc/UWOP-PUSH-NONVOL) 0)
+       (fx= (xc/UWOP-ALLOC-LARGE) 1) (fx= (xc/UWOP-ALLOC-SMALL) 2) (fx= (xc/UWOP-SAVE-NONVOL) 4)
+       (fx= (xc/UWOP-SAVE-XMM128) 8)))
+;; Emitted object headers: machine, four ordered sections with exact chars, section symbols.
+;; GOLDEN PIN (emitter pin): .rdata chars 1080033344 is CNT_INITIALIZED_DATA|MEM_READ|ALIGN_32BYTES.
+(def- sec-at ((ss (list cd/CoffDecSec)) (i i64)) -> cd/CoffDecSec
+  (if (fx= i 0) (car ss) (sec-at (cdr ss) (fx- i 1))))
+(def- t-emitted-headers ((p sc/Program)) -> bool
+  (let* ((o (the-obj (the-coff p))) (secs (cd/coffdecobj-secs o)))
+    (and (fx= (cd/coffdecobj-machine o) 34404) (fx= (len secs) 4)
+         (equal (cd/coffdecsec-name (sec-at secs 0)) ".text") (fx= (cd/coffdecsec-chars (sec-at secs 0)) 1615855648)
+         (equal (cd/coffdecsec-name (sec-at secs 1)) ".rdata") (fx= (cd/coffdecsec-chars (sec-at secs 1)) 1080033344)
+         (equal (cd/coffdecsec-name (sec-at secs 2)) ".pdata") (fx= (cd/coffdecsec-chars (sec-at secs 2)) 1076887616)
+         (equal (cd/coffdecsec-name (sec-at secs 3)) ".xdata") (fx= (cd/coffdecsec-chars (sec-at secs 3)) 1076887616)
+         (fx= (let ((ss (cd/coffdecobj-syms o))) (cd/coffdecsym-sclass (car ss))) 3))))
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (let ((p (kw1/w1-gain-mix t)) (q (kw1/w1-biquad8 t)))
-    (first-fail (list (and (slab-of p "_ring_push_n") (slab-of p "_table_set")) (t-flags p) (t-idiv q) (and (t-pdata p) (t-prologue p)) (and (fx= (frame 60) 0) (fx= (frame 300) 1)) (t-frame-boundary) (t-coff-headers p)) 1)))
+    (first-fail (list (and (slab-of p "_ring_push_n") (slab-of p "_table_set")) (t-flags p) (t-idiv q) (and (t-pdata p) (t-prologue p)) (and (fx= (frame 60) 0) (fx= (frame 300) 1)) (t-frame-boundary) (t-coff-headers p) (and (t-emitter-consts) (t-emitted-headers p))) 1)))

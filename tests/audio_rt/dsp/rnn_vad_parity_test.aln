@@ -3,8 +3,13 @@
 (import sh :as sh)
 (import ml.math_pure :as mp)
 (import audio_rt.eval :as ev)
+(import audio_rt.sched :as sc)
+(import audio_rt.f32_exact :as fe)
+(import audio_rt.nodes_rnn_vad :as nrv)
 (import audio_rt.nodes_rnn_vad_weights :as rvw)
 (import audio_rt_ref_helpers :only (near-abs))
+(import audio_rt_test_helpers :only (take-n))
+(import dsp.spectral_oracle_test :as host)
 (import dsp.rnn_vad_parity_parity :only (check-backends check-upstream run-profile-lean-certs))
 
 ;; At 48 kHz phase zero, the 24 kHz resampler uses a half-rate cutoff of
@@ -25,11 +30,33 @@
      (check-sinc-taps (cdr xs) (fx+ i 1)))
     (t (print-err (cat "[FAIL] RNN VAD 48 kHz sinc tap " (str i))) nil)))
 
+;; Sum of the 4-sample sched probe (shared parity fixture).
+(def- golden-sum ((bs str) (i i64) (acc f64)) -> f64
+  (if (fx>= i 4) acc (golden-sum bs (fx+ i 1) (f64+ acc (host/f32-sample bs i)))))
+;; Continuous noise frame used by the long-run golden.
+(def- golden-frame ((fr i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc
+    (let* ((seed (host/xorshift32 (fx+ (fx* fr 160) i)))
+           (v (fe/f32-mul (f64 (fx- (fxand seed 65535) 32768)) (fe/f32-div 0.18 32768.0))))
+      (golden-frame fr (fx- i 1) (cons v acc)))))
+(def- golden-last ((p sc/Program) (st sc/SchedState) (fr i64)) -> sc/SchedOut
+  (let ((o (host/sched-block p st (list (golden-frame fr 159 nil)) 160)))
+    (if (fx= fr 39) o (golden-last p (sc/schedout-state o) (fx+ fr 1)))))
+;; Pin the 16 kHz fused scheduler probe exactly.
+(def- check-golden () -> i64 !io
+  (let* ((p (nrv/w7-rnn-vad-program 16000 t))
+         (o (golden-last p (host/sched-start p 16000 nil) 0))
+         (probe (strbuf-to-str (host/pack-frame (strbuf-new 80) (take-n (car (sc/schedout-outs o)) 4 nil))))
+         (s (golden-sum probe 0 0.0)))
+    (if (f64= s 2.5911593437194824) 0
+      (progn (print-err (cat "[FAIL] rnn_vad_parity_test: sched golden changed " (str s))) 1))))
+
 ;; Run upstream comparison, backend parity and Lean certificates independently.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (if (not (check-sinc-taps (rvw/sinc-kernel-vals 48000) 0)) 1
-    (sh/with-temp-dir "adsp_rv_par"
-      (lambda ((dir str))
-        (let ((backends (check-backends dir)) (upstream (check-upstream dir))
-              (certs (run-profile-lean-certs dir)))
-          (fx+ upstream (fx+ backends certs)))))))
+    (fx+ (check-golden)
+         (sh/with-temp-dir "adsp_rv_par"
+           (lambda ((dir str))
+             (let ((backends (check-backends dir)) (upstream (check-upstream dir))
+                   (certs (run-profile-lean-certs dir)))
+               (fx+ upstream (fx+ backends certs))))))))

@@ -6,6 +6,13 @@
 (import str :as s)
 (import compiler.check_helpers :only (has-all))
 (import audio_rt_host_helpers :only (find-root-at))
+(import audio_rt.sched :as sc)
+(import dsp.spectral_oracle_test :as host)
+(import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.kernels_w2 :as kw2)
+(import audio_rt.kernels_w4 :as kw4)
+(import audio_rt.nodes_reverb :as nrev)
+(import audio_rt_test_helpers :only (rep-f))
 
 ;; Extract the JSON slice for key, up to next-key or the end of the string.
 (def- slice-cohort ((txt str) (key str) (next-key str)) -> str
@@ -92,33 +99,69 @@
          (equal (ran-name 0 "native_x86_64") nil)
          (equal (ran-name -1 "x") nil))))
 
+;; Sum of the full 128-sample sched block.
+(def- golden-sum ((bs str) (i i64) (acc f64)) -> f64
+  (if (fx>= i 128) acc (golden-sum bs (fx+ i 1) (f64+ acc (host/f32-sample bs i)))))
+(def- golden-run ((p sc/Program) (st sc/SchedState) (ins (list (list f64))) (n i64) (b i64) (blocks i64)) -> sc/SchedOut
+  (let ((o (host/sched-block p st ins n)))
+    (if (fx>= (fx+ b 1) blocks) o (golden-run p (sc/schedout-state o) ins n (fx+ b 1) blocks))))
+;; Conv tail: impulse then silence, keep block 7 (8th partition).
+(def- conv-tail ((p sc/Program) (st sc/SchedState) (b i64)) -> sc/SchedOut
+  (let* ((imp (cons 1.0 (rep-f 127 0.0 nil))) (sil (rep-f 128 0.0 nil))
+         (inp (if (fx= b 0) imp sil))
+         (o (host/sched-block p st (list inp inp) 128)))
+    (if (fx= b 7) o (conv-tail p (sc/schedout-state o) (fx+ b 1)))))
+;; Pin W1/W2/W6, conv and freeverb scheduler outputs exactly.
+;; GOLDEN PIN (self-derived regression pin): sm/sq/svq/w6q/fvq/cvq below are
+;; scheduler goldens, pinned to catch drift; update only with review.
+(def- check-sched-goldens () -> i64 !io
+  (let* ((imp (cons 1.0 (rep-f 127 0.0 nil)))
+         (gm (host/sched-block (kw1/w1-gain-mix t) (host/sched-start (kw1/w1-gain-mix t) 48000 nil) (list imp imp imp imp) 128))
+         (sm (golden-sum (strbuf-to-str (host/pack-frame (strbuf-new 512) (car (sc/schedout-outs gm)))) 0 0.0))
+         (bq (host/sched-block (kw1/w1-biquad8 t) (host/sched-start (kw1/w1-biquad8 t) 48000 nil) (list imp imp) 128))
+         (sq (golden-sum (strbuf-to-str (host/pack-frame (strbuf-new 512) (car (sc/schedout-outs bq)))) 0 0.0))
+         (sv (host/sched-block (kw1/w2-svf16 t) (host/sched-start (kw1/w2-svf16 t) 48000 nil) (list imp) 128))
+         (svq (golden-sum (strbuf-to-str (host/pack-frame (strbuf-new 512) (car (sc/schedout-outs sv)))) 0 0.0))
+         (dc (rep-f 128 0.9 nil))
+         (w6 (golden-run (kw2/w6-comp-lim t) (host/sched-start (kw2/w6-comp-lim t) 48000 nil) (list dc dc) 128 0 4))
+         (w6q (golden-sum (strbuf-to-str (host/pack-frame (strbuf-new 512) (car (sc/schedout-outs w6)))) 0 0.0))
+         (fv (host/sched-block (nrev/w5-freeverb-program t) (host/sched-start (nrev/w5-freeverb-program t) 48000 nil) (list imp imp) 128))
+         (fvq (golden-sum (strbuf-to-str (host/pack-frame (strbuf-new 512) (car (sc/schedout-outs fv)))) 0 0.0))
+         (cv (conv-tail (kw4/w4-conv-reverb-short t) (host/sched-start (kw4/w4-conv-reverb-short t) 48000 nil) 0))
+         (cvq (golden-sum (strbuf-to-str (host/pack-frame (strbuf-new 512) (car (sc/schedout-outs cv)))) 0 0.0)))
+    (if (and (f64= sm 1.5) (f64= sq 1.0000708496537243) (f64= svq 15.998432667575798)
+             (f64= w6q 66.11720275878906) (f64= fvq 0.800000011920929) (f64= cvq 0.09563448699191213)) 0
+      (progn (print-err (cat "[FAIL] bench_parity_test: sched goldens changed " (str sm) " " (str sq) " " (str svq) " " (str w6q) " " (str fvq) " " (str cvq))) 1))))
 ;; Run the smoke benchmark: 128 iterations, 16 warmup, one round. Returns 0 on pass.
 (def- bench-main-unit () -> bool !io (and (t-slice) (t-bench-rows) (t-check-cohort)))
 
 (def main () -> i64 (!io !fs !fs-ro !exec)
-  (if (not (bench-main-unit))
-    (progn (print-err "[CHECK-FAIL] bench_parity_test: unit groups failed") 1)
-    (let* ((marker "bench/audio_rt/run_bench.aln")
-         (root (find-root-at (sh/cwd) marker)))
-    (if (not (sh/file-p (sh/path-join root marker)))
-      (progn (print-err "[CHECK-FAIL] could not locate Alien repo root") 1)
-      (let* ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                                   (sh/path-join root marker)
-                                   "--iters" "128" "--warmup" "16" "--rounds" "1") ""))
-             (rc (at r 0)) (out (at r 1)) (err (at r 2)))
-        (if (not (fx= rc 0))
-          (progn (print-err (cat "[CHECK-FAIL] bench_parity_test: run_bench.aln rc=" (str rc)))
-                 (print-err out) (print-err err) 1)
-          ;; Cohorts check in output order, and let* keeps each report in that order too.
-          (let* ((skip-lines (forward-skips-ls (s/split-lines out) ""))
-                 (c-nat (check-named-cohort out skip-lines "native_x86_64" "native_x86_64" "wasm32_v8_node" nil))
-                 (c-v8 (check-named-cohort out skip-lines "wasm32_v8_node" "node" "wasm32_jsc_bun" t))
-                 (c-jsc (check-named-cohort out skip-lines "wasm32_jsc_bun" "bun" "" t)))
-            (if (or (fx< c-nat 0) (fx< c-v8 0) (fx< c-jsc 0)) 1
-              (let ((ran (s/join-nonempty
-                           (append (ran-name c-nat "native_x86_64")
-                                   (append (ran-name c-v8 "v8_node") (ran-name c-jsc "jsc_bun"))) " + ")))
-                (if (equal ran "")
-                  (progn (print "[SKIP] bench_parity_test: all benchmark cohorts skipped (missing toolchain)") 0)
-                  (progn (print (cat "[OK] bench_parity_test: W1/W2/W3/W6 0-ULP bit-exact vs audio_rt.sched + C++ (" ran ")"))
-                         0)))))))))))
+  (cond
+    ((not (bench-main-unit))
+     (progn (print-err "[CHECK-FAIL] bench_parity_test: unit groups failed") 1))
+    ((not (fx= (check-sched-goldens) 0)) 1)
+    (t
+     (let* ((marker "bench/audio_rt/run_bench.aln")
+        (root (find-root-at (sh/cwd) marker)))
+   (if (not (sh/file-p (sh/path-join root marker)))
+     (progn (print-err "[CHECK-FAIL] could not locate Alien repo root") 1)
+     (let* ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                  (sh/path-join root marker)
+                                  "--iters" "128" "--warmup" "16" "--rounds" "1") ""))
+            (rc (at r 0)) (out (at r 1)) (err (at r 2)))
+       (if (not (fx= rc 0))
+         (progn (print-err (cat "[CHECK-FAIL] bench_parity_test: run_bench.aln rc=" (str rc)))
+                (print-err out) (print-err err) 1)
+         ;; Cohorts check in output order, and let* keeps each report in that order too.
+         (let* ((skip-lines (forward-skips-ls (s/split-lines out) ""))
+                (c-nat (check-named-cohort out skip-lines "native_x86_64" "native_x86_64" "wasm32_v8_node" nil))
+                (c-v8 (check-named-cohort out skip-lines "wasm32_v8_node" "node" "wasm32_jsc_bun" t))
+                (c-jsc (check-named-cohort out skip-lines "wasm32_jsc_bun" "bun" "" t)))
+           (if (or (fx< c-nat 0) (fx< c-v8 0) (fx< c-jsc 0)) 1
+             (let ((ran (s/join-nonempty
+                          (append (ran-name c-nat "native_x86_64")
+                                  (append (ran-name c-v8 "v8_node") (ran-name c-jsc "jsc_bun"))) " + ")))
+               (if (equal ran "")
+                 (progn (print "[SKIP] bench_parity_test: all benchmark cohorts skipped (missing toolchain)") 0)
+                 (progn (print (cat "[OK] bench_parity_test: W1/W2/W3/W6 0-ULP bit-exact vs audio_rt.sched + C++ (" ran ")"))
+                        0))))))))))))
