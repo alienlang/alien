@@ -216,7 +216,7 @@
 (def- build-ios-leaves ((alien str) (tgt str) (dir str) (rows (list (list str)))) -> bool (!io !exec)
   (if (null rows) t
     (let* ((row (car rows)) (stem (car row)) (src (if (equal stem "am_ambp_stream") "ext/touch/core/am_ambp_stream.als"
-                 (cat (cadr row) "/" stem "_leaf_s" (if (member stem '("am_layout" "am_reload" "am_codec" "am_reconcile" "am_vm" "am_runtime")) ".als" ".aln")))))
+                 (cat (cadr row) "/" stem "_leaf_s" (if (member stem '("am_layout" "am_reload" "am_codec" "am_reconcile" "am_rt" "am_vm" "am_runtime")) ".als" ".aln")))))
       (and (sc-anim-build src (layout-build/args "." (list alien "--alien-s" "--hidden" "--target" tgt (nth 2 row) "--verify-ir"
                                    "--file" src "--out-obj" (cat dir "/" stem "_leaf_s.o"))))
            (build-ios-leaves alien tgt dir (cdr rows))))))
@@ -229,13 +229,12 @@
                '(("am_ios" "lib/touch" "-O2") ("am_core" "lib/touch" "-O2") ("am_core_aot" "lib/touch" "-O2")
                  ("am_core_reload" "lib/touch" "-O2") ("am_layout" "ext/touch/core" "-O2") ("am_reconcile" "ext/touch/core" "-O2")
                  ("am_reload" "ext/touch/core" "-Os") ("am_vm" "ext/touch/core" "-O2") ("am_codec" "ext/touch/core" "-Os")
-                 ("am_runtime" "ext/touch/core" "-O2") ("am_ambp_stream" "ext/touch/core" "-Os"))))
+                 ("am_rt" "ext/touch/core" "-Os") ("am_runtime" "ext/touch/core" "-O2") ("am_ambp_stream" "ext/touch/core" "-Os"))))
       (cat out-dir "/am_ios_leaf_s.o") nil)))
 
 ;; Helper `core-c-srcs`.
 (def- core-c-srcs ((leaf-o str)) -> (list str)
   (list "ext/touch/core/am_runtime.c"
-        "ext/touch/core/am_vm.c"
         "ext/touch/ios/am_ios_reconciler.c"
         leaf-o
         (cat (sh/dirname leaf-o) "/am_layout_leaf_s.o")
@@ -244,6 +243,7 @@
         (cat (sh/dirname leaf-o) "/am_core_aot_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_vm_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_codec_leaf_s.o")
+        (cat (sh/dirname leaf-o) "/am_rt_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_runtime_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_ambp_stream_leaf_s.o")))
 

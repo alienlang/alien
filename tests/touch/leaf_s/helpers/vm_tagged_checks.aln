@@ -1,0 +1,82 @@
+;;; Tagged addresses for test_vm_leaf_s. Android 11 and later put 0xb4 in the top byte of every heap address, which makes
+;;; it negative as a signed word. This gate reads the AArch64 code of the leaves that handle such values, and then runs all
+;;; of vm_value_cases.aln on tagged memory under qemu-aarch64, with the leaves and with the last am_vm.c. The tagged-heap
+;;; suite in tests/touch/c11/tagged_heap runs whole apps and plants a sign check.
+
+(module helpers.vm_tagged_checks
+  (import sh :as sh)
+  (import str :as s)
+  (import leaf_obj_audit :as oa)
+  (import helpers.vm_support :only (ok skip fail tier-dir first-failing))
+  (import helpers.vm_history :only (old-core build-core map-list))
+  (export check-signs check-tagged)
+  ;; Whether txt has any of the words.
+  (def- has-any ((txt str) (words (list str))) -> bool
+    (and (not (null words)) (or (s/contains txt (car words)) (has-any txt (cdr words)))))
+
+  ;; Disassembly of one leaf of an object.
+  (def- code-of ((od str) (obj str) (leaf str)) -> str !exec
+    (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" (cat "--disassemble-symbols=" leaf) obj) "") 1))
+
+  ;; Leaves that handle new values or compare addresses, each with the branches on a sign that it must not have. The first
+  ;; three decide by a null object. am_rt_const_str, which has `finish` in line only at -Os, compares an index signed, and `insert`
+  ;; two ids, but its addresses unsigned.
+  (def- signed-branches () -> (list str) (list "#0x3f" "b.lt" "b.ge" "b.mi" "b.pl" "b.gt" "b.le"))
+  (def- unsigned-leaves () -> (list (pair str (list str)))
+    (let ((all (signed-branches)))
+      (list (cons "new-obj-from" all) (cons "new-vec-from" all) (cons "am_rt_mk_vec" all)
+            (cons "am_rt_const_str" (list "#0x3f" "b.lt" "b.mi" "b.pl" "b.gt" "b.le"))
+            (cons "insert" (list "#0x3f" "b.gt" "b.le" "b.ge" "b.mi" "b.pl")))))
+  (def- signs-of ((od str) (obj str) (xs (list (pair str (list str))))) -> str !exec
+    (if (null xs) ""
+      (let* ((leaf (car (car xs))) (code (code-of od obj leaf)))
+        (cond ((not (s/contains code (cat "<" leaf ">:"))) (cat "no " leaf " to read"))
+              ((has-any code (cdr (car xs))) (cat leaf " tests a sign:\n" code))
+              (t (signs-of od obj (cdr xs)))))))
+  (def check-signs ((wd str)) -> i64 (!io !exec !fs-ro)
+    (let ((od (oa/find-tool "llvm-objdump")))
+      (if (null od) (skip "signs of addresses: llvm-objdump not found")
+        (let ((bad (cat (signs-of od (sh/path-join (tier-dir wd "-O2") "am_rt_leaf_s_aarch64-linux.o")
+                                  (cons (cons "finish" (signed-branches)) (unsigned-leaves)))
+                        (signs-of od (sh/path-join (tier-dir wd "-Os") "am_rt_leaf_s_aarch64-linux.o") (unsigned-leaves)))))
+          (if (equal bad "") (ok "AArch64 constructors and sorted insertion never test the sign of an address") (fail bad))))))
+
+  ;; Build the driver and what stands in for a C library: their objects, or nil after a report.
+  (def- program ((root str) (dir str)) -> (list str) (!io !exec)
+    (let* ((alien (sh/path-join root "build/alien")) (drv (sh/path-join dir "driver.o"))
+           (leaf (lambda ((src str) (obj str) (flags (list str))) -> (list str)
+                   (append (list alien "--alien-s" "--hidden" "--target" "aarch64-linux" "--file" (sh/path-join root (cat "tests/touch/" src))
+                                 "--out-obj" (sh/path-join dir obj)) flags)))
+           (bad (first-failing
+                  (list (list alien "--target" "aarch64-linux" "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/touch/c11")
+                              "--strict-types" "--caps" "ffi,io" "-O2" "--file"
+                              (sh/path-join root "tests/touch/leaf_s/helpers/vm_value_cases.aln") "--out-obj" drv)
+                        (funcall leaf "leaf_s/pure_drivers/native/a64_process.als" "process.o" (list "--allow-syscall" "--verify-ir"))
+                        (funcall leaf "leaf_s/helpers/vm_a64_memory.als" "memory.o"
+                                 (list "--allow-syscall" "--allow-static-mut" "--allow-extern-object" "AM_SLAB_COMPACT:1:1:linker" "--verify-ir"))
+                        (funcall leaf "c11/tagged_heap/tagged_sha256.als" "sha256.o" nil)))))
+      (if (null bad) (cons drv (map-list (lambda ((n str)) -> str (sh/path-join dir n)) (list "process.o" "memory.o" "sha256.o")))
+        (progn (fail (cat "tagged driver:\n" (at bad 1))) nil))))
+
+  ;; Link the program with a core and run it under qemu: "" when every digest agrees, else what went wrong.
+  (def- tagged-run ((root str) (src str) (dir str) (cc str) (qemu str) (objs (list str))) -> str (!io !exec !fs !fs-ro)
+    (let ((core (build-core root src dir (list cc "--target=aarch64-linux-gnu" "-mno-outline-atomics" "-O2" "-ffreestanding" "-ffunction-sections")
+                            "aarch64-linux")) (bin (sh/path-join dir "tagged")))
+      (if (null core) "no core"
+        (let ((bad (first-failing (list (append (list cc "--target=aarch64-linux-gnu" "-nostdlib" "-static" "-fuse-ld=lld" "-Wl,--gc-sections"
+                                                      "-Wl,-e,main" "-o" bin) (append objs core))
+                                        (list "timeout" "280" qemu bin)))))
+          (if (null bad) "" (at bad 1))))))
+
+  ;; All value cases on tagged memory, with the leaves and with the C that they replaced.
+  (def check-tagged ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((lld (oa/find-tool "ld.lld")) (qemu (sh/find-qemu-aarch64)) (dir (sh/path-join wd "tagged_run")))
+      (if (or (null lld) (null qemu)) (skip "tagged addresses: ld.lld/qemu-aarch64 not found")
+        (let* ((_ (sh/mkdir-p dir)) (objs (program root dir)) (old (old-core root wd))
+               (new-log (if (null objs) "no driver" (tagged-run root root (sh/path-join dir "new") cc qemu objs)))
+               (old-log (if (or (not (equal new-log "")) (null old)) new-log (tagged-run root old (sh/path-join dir "old") cc qemu objs))))
+          (cond ((not (equal new-log "")) (fail (cat "tagged addresses: " new-log)))
+                ((null old) (progn (ok "all value cases in 0xb4-tagged memory (qemu)") (skip "am_vm.c in tagged memory: no Git history")))
+                ((not (equal old-log "")) (fail (cat "tagged addresses with am_vm.c: " old-log)))
+                (t (ok "all value cases in 0xb4-tagged memory (qemu) agree between the leaves and the last am_vm.c")))))))
+)

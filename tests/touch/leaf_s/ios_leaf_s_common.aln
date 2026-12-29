@@ -103,6 +103,7 @@
                     (vec "am_anim_abi" "ext/touch/core/am_anim_abi.als" (list "--allow-fp-simd" "-O2"))
                     (vec "am_codec_leaf_s" "ext/touch/core/am_codec_leaf_s.als" (list "-Os"))
                     (vec "am_ambp_stream" "ext/touch/core/am_ambp_stream.als" (list "-Os"))
+                    (vec "am_rt_leaf_s" "ext/touch/core/am_rt_leaf_s.als" (list "-Os"))
                     (vec "am_layout_leaf_s" "ext/touch/core/am_layout_leaf_s.als" (list "-O2"))
                     (vec "am_reconcile_leaf_s" "ext/touch/core/am_reconcile_leaf_s.als" (list "-O2"))
                     (vec "am_runtime_leaf_s" "ext/touch/core/am_runtime_leaf_s.als" (list "-O2")))
@@ -127,7 +128,7 @@
   ;; The am_app_* runtime sources that am_ios_reconciler.c needs; callers add (or include) that file.
   (def mock-host-srcs () -> (list str)
     (list "ext/touch/core/am_reload.c"
-          "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
+          "ext/touch/core/am_runtime.c"))
 
   ;; Prefix every relative path in `ps` with `root`.
   (def prefix-paths ((root str) (ps (list str))) -> (list str)

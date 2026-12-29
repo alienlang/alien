@@ -1,7 +1,7 @@
 ;;; lib/touch/bc_emit.aln -- MIR-Mob to AMBC v1 Bytecode Compiler.
 ;;; Emits exact 48-byte aligned header, 12-byte const pool, length-delimited
 ;;; UTF-8 string section (with embedded NUL support), function table, 36-opcode
-;;; ISA instructions, AMSD schema descriptor, and trailing SHA-256 matching am_vm.c.
+;;; ISA instructions, AMSD schema descriptor, and trailing SHA-256 matching am_vm_leaf_s.als.
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
 (module touch.bc_emit

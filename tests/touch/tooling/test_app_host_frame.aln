@@ -52,6 +52,7 @@
         (vec "am_reload_leaf_s" "ext/touch/core/am_reload_leaf_s.als" "-Os")
         (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.als" "-O2")
         (vec "am_codec_leaf_s" "ext/touch/core/am_codec_leaf_s.als" "-Os")
+        (vec "am_rt_leaf_s" "ext/touch/core/am_rt_leaf_s.als" "-Os")
         (vec "am_runtime_leaf_s" "ext/touch/core/am_runtime_leaf_s.als" "-O2")
         (vec "am_ambp_stream" "ext/touch/core/am_ambp_stream.als" "-Os")))
 
@@ -245,8 +246,7 @@
              (c (if (and (= e 0) (= h 0) (= (cdr ls) 0))
                   (ok! (append (list cc "-std=c11" "-O2" "-Iext/touch/core" "-Wall" "-Wextra" "-Werror"
                                      host abi app
-                                     "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
-                                     "ext/touch/core/am_vm.c")
+                                     "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c")
                                (car ls) (list "-o" bin))
                        "link frame test")
                   1))

@@ -37,7 +37,15 @@
 #ifndef ALIEN_TOUCH_RUNTIME_H
 #define ALIEN_TOUCH_RUNTIME_H
 
+#ifdef AM_VM_PINS /* The leaf's header has its own prototypes of am_rt_*, with whole registers. */
+#undef AM_WASM_OUTLINE_HELPERS
+#undef AM_NATIVE_OUTLINE_HELPERS
+#pragma clang attribute push(__attribute__((overloadable)), apply_to = function)
+#endif
 #include "am_arena.h"
+#ifdef AM_VM_PINS
+#pragma clang attribute pop
+#endif
 
 /* A call that costs less than another copy of the body in the Wasm size build. */
 #if defined(AM_WASM_OUTLINE_HELPERS) && (defined(__GNUC__) || defined(__clang__))
@@ -1022,5 +1030,198 @@ AM_CORE_LEAF_HIDDEN int64_t am_core_s_i59_op(int64_t op_id, int64_t av, int64_t 
 #ifdef __cplusplus
 }
 #endif
+
+/* Pins am_rt_leaf_s.als structs and shared leaf constants to C for the target, field by field (offset, width and size).
+ * AM_VM_FIELDS is the offset count emitted by `alien --alien-s --emit-header <path> --emit-struct-defs`
+ * for am_rt_leaf_s.als, so no field of the leaf can lack its pin.
+ * -O1..-O3 is required so the optimizer eliminates non-matching am_vm_pin_mismatch calls:
+ *   clang -ffreestanding -std=c11 -O2 -Wno-unused-function -DAM_VM_PINS -DAM_VM_FIELDS=<n> \
+ *     -include <path> -Iext/touch/core -S -o /dev/null -x c ext/touch/core/am_runtime.h */
+#ifdef AM_VM_PINS
+enum { AM_FIRST_PIN = __COUNTER__ };
+#define PIN(T, f, G, g) _Static_assert(offsetof(T, f) == G##_OFF_##g && sizeof(((T *)0)->f) == sizeof(((G *)0)->g) && \
+                                       __COUNTER__ > AM_FIRST_PIN, #T "." #f);
+#define SIZE(T, G) _Static_assert(sizeof(T) == G##_SIZEOF && sizeof(T) == sizeof(G), #T);
+SIZE(size_t, amword) _Static_assert(amword_OFF_at == 0 && sizeof(void *) == amword_SIZEOF, "AmWord");
+#define F(f) PIN(AmExecCtx, f, amexecctx, f)
+SIZE(AmExecCtx, amexecctx) F(app) F(arena) F(spaces) F(nspaces) F(depth) F(fuel) F(work) F(cap_mask) F(trap) F(code_slot)
+#undef F
+#define F(f) PIN(AmArena, f, amarena, f)
+SIZE(AmArena, amarena) F(base) F(cap) F(used) F(arena_id)
+#undef F
+#define F(f) PIN(AmSlabConfig, f, amslabconfig, f)
+SIZE(AmSlabConfig, amslabconfig) F(frame_arena_bytes) F(state_nursery_bytes) F(old_gen_bytes) F(layout_scratch_bytes)
+F(patch_buf_bytes) F(effect_buf_bytes) F(tree_snapshot_bytes) F(mmq_buf_bytes) F(mcache_slots) F(mcache_max_entries)
+F(mcache_pool_bytes) F(reload_amst_bytes) F(bc_max_bytes) F(bc_max_consts) F(bc_max_strs) F(code_str_arena_bytes)
+F(bc_verify_scratch_bytes)
+#undef F
+#define F(f) PIN(AmCodeSlot, f, amcodeslot, f)
+SIZE(AmCodeSlot, amcodeslot) F(loaded) F(is_aot) F(aot_has_render_row) F(aot) F(cap_mask) F(schema_hash) F(desc) F(desc_len)
+F(bc) F(bc_len) F(hdr) F(fn_table) F(code) F(consts) F(strs) F(str_arena)
+#undef F
+#define F(f) PIN(AmApp, f, amapp, f)
+F(magic) F(host_policy_mask) F(owner_tid) F(busy) F(owns_slab) F(slab) F(slab_free) F(gc_runs) F(gc_compactions) F(cfg)
+F(mcache_mask) F(slab_bytes) F(frame) F(nursery) F(old_gen) F(scratch) F(patch_buf) F(effect_buf) F(tree_buf) F(mmq_buf)
+F(fwd_frame) F(fwd_nursery) F(fwd_old) F(fwd_code) F(verify_scratch) F(reload_buf) F(mcache) F(mcache_pool)
+F(mcache_pool_used) F(mcache_count) F(mcache_env_gen) F(mreqs) F(mreq_count) F(mmq_len) F(vm_regs) F(vm_state) F(ev_recs)
+F(consumed) F(text_revs) F(scroll_acks) F(staged_scroll) F(staged_sv) F(staged_edit) F(code) F(code_active) F(state_active)
+F(old_active) F(tree_active) F(has_tree) F(force_full_reset) F(unacked_effects) F(profile)
+#undef F
+#define F(f) PIN(AmVNodeObj, f, amvnodeobj, f)
+SIZE(AmVNodeObj, amvnodeobj) F(hdr) F(kind) F(prop_count) F(bind_count) F(flags) F(child_count) F(key) F(field_id) F(list_id)
+F(lazy_total_items) F(lazy_item_h_q4) F(lazy_base_overscan) F(lazy_max_overscan) F(scroll_target_y_q4) F(scroll_jump_seq)
+PIN(AmVNodeObj, _pad1, amvnodeobj, pad1) F(style) F(props) F(binds) F(children)
+#undef F
+#undef SIZE
+#undef PIN
+_Static_assert(__COUNTER__ - AM_FIRST_PIN == AM_VM_FIELDS, "a field of the leaf has no pin");
+
+/* Records without pointers, which the leaves read and write as words, and the AMBC header. */
+#define AT(T, f, o, W) (offsetof(T, f) == (o) && _Generic(((T *)0)->f, W: 1, default: 0))
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && sizeof(bool) == 1U && sizeof(AmObjHdr) == 8U && AT(AmObjHdr, kind_tag, 0, uint8_t) &&
+    AT(AmObjHdr, arena_id, 1, uint8_t) && AT(AmObjHdr, flags, 2, uint16_t) && AT(AmObjHdr, payload_len, 4, uint32_t) &&
+    sizeof(AmPairObj) == 24U && AT(AmPairObj, car, 8, AmVal) && AT(AmPairObj, cdr, 16, AmVal) && sizeof(AmStructObj) == 16U &&
+    AT(AmStructObj, type_tag, 8, uint32_t) && AT(AmStructObj, field_count, 12, uint32_t) && sizeof(AmPropEntry) == 16U &&
+    AT(AmPropEntry, prop_id, 0, uint16_t) && AT(AmPropEntry, is_str, 2, uint8_t) && AT(AmPropEntry, i32_val, 4, int32_t) &&
+    AT(AmPropEntry, str_val, 8, AmVal) && sizeof(AmBindEntry) == 8U && AT(AmBindEntry, ev_kind, 0, uint8_t) &&
+    AT(AmBindEntry, handler_id, 4, uint32_t), "objects and node records");
+#define I(f, o) AT(AmLayoutStyle, f, o, int32_t)
+#define B(f, o) AT(AmLayoutStyle, f, o, uint8_t)
+_Static_assert(sizeof(AmLayoutStyle) == 60U && I(w_q4, 0) && I(h_q4, 4) && I(min_w_q4, 8) && I(max_w_q4, 12) && I(min_h_q4, 16) &&
+    I(max_h_q4, 20) && I(pad_top_q4, 24) && I(pad_right_q4, 28) && I(pad_bot_q4, 32) && I(pad_left_q4, 36) && I(gap_q4, 40) &&
+    I(flex_grow, 44) && I(flex_shrink, 48) && I(flex_basis_q4, 52) && B(align_items, 56) && B(justify, 57) && B(align_self, 58) &&
+    B(layout_flags, 59), "AmLayoutStyle");
+#undef B
+#undef I
+#define H(f, o, W) AT(AmBcHeader, f, o, W)
+_Static_assert(sizeof(AmBcHeader) == 48U && H(magic, 0, uint32_t) && H(version, 4, uint16_t) && H(flags, 6, uint16_t) &&
+    H(total_bytes, 8, uint32_t) && H(cap_mask, 12, uint32_t) && H(schema_hash, 16, uint64_t) && H(const_count, 24, uint32_t) &&
+    H(str_count, 28, uint32_t) && H(fn_count, 32, uint16_t) && H(entry_init, 34, uint16_t) && H(entry_update, 36, uint16_t) &&
+    H(entry_view, 38, uint16_t) && H(entry_migrate, 40, uint16_t) && H(entry_render_row, 42, uint16_t) &&
+    H(code_words, 44, uint32_t), "AMBC header");
+#undef H
+#undef AT
+_Static_assert(AM_MAGIC_AMBC == 0x43424d41U && AM_PROTO_VERSION == 1 && AM_BC_ENTRY_ABSENT == 65535 && AM_BC_MAX_ARITY == 16 &&
+    AM_BC_MAX_LOCALS == 64 && AM_BC_MAX_BYTES == 4194304 && AM_BC_MAX_CONSTS == 65536 && AM_BC_MAX_STRS == 65536 &&
+    AM_BC_MAX_STR_POOL == 2097152 && AM_BC_VERIFY_SCRATCH == 262144 && AM_BC_MAX_FNS == 4096 && AM_BC_MAX_CODE_WORDS == 524288 &&
+    AM_AMBC_HDR_SIZE == 48 && AM_BC_CONST_WIRE_SIZE == 12 && AM_BC_STR_ENT_WIRE_SIZE == 8 && AM_BC_FN_ENT_WIRE_SIZE == 12 &&
+    AM_BC_SHA256_BYTES == 32 && AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES == 80 && AM_BC_MAX_CONSTS * AM_BC_CONST_WIRE_SIZE == 786432 &&
+    AM_CONST_I59 == 1 && AM_CONST_STR == 2 && AM_CONST_IMM == 3 && AM_BC_IMM_NIL == 0 && AM_BC_IMM_FALSE == 1 &&
+    AM_BC_IMM_TRUE == 2 && AM_I_MOB_MIN == -(INT64_C(1) << 58) && AM_I_MOB_MAX == (INT64_C(1) << 58) - 1 &&
+    AM_VM_REG_WORDS >= AM_MAX_CALL_DEPTH * AM_BC_MAX_LOCALS + 2U, "AMBC limits");
+_Static_assert(offsetof(AmArena, base) == 0 && offsetof(AmArena, cap) == sizeof(size_t) &&
+    offsetof(AmArena, used) == 2U * sizeof(size_t) && offsetof(AmArena, arena_id) == 3U * sizeof(size_t) &&
+    offsetof(AmCodeSlot, loaded) == 0 && offsetof(AmCodeSlot, is_aot) == 1 && (offsetof(AmCodeSlot, strs) % sizeof(size_t)) == 0 &&
+    ((offsetof(AmApp, cfg) + offsetof(AmSlabConfig, bc_max_strs)) & 3U) == 0 &&
+    ((offsetof(AmApp, cfg) + offsetof(AmSlabConfig, code_str_arena_bytes)) & 3U) == 0 && (offsetof(AmApp, profile) & 3U) == 3U &&
+    offsetof(AmVNodeObj, kind) == 8 && offsetof(AmVNodeObj, key) == 16 && offsetof(AmVNodeObj, field_id) == 24 &&
+    offsetof(AmVNodeObj, list_id) == 28 && offsetof(AmVNodeObj, lazy_total_items) == 32 && offsetof(AmVNodeObj, lazy_item_h_q4) == 36 &&
+    offsetof(AmVNodeObj, lazy_base_overscan) == 40 && offsetof(AmVNodeObj, lazy_max_overscan) == 42 &&
+    offsetof(AmVNodeObj, scroll_target_y_q4) == 48 && offsetof(AmVNodeObj, scroll_jump_seq) == 56 && offsetof(AmVNodeObj, style) == 64 &&
+    offsetof(AmVNodeObj, props) == (sizeof(void *) == 4 ? 124U : 128U) &&
+    offsetof(AmVNodeObj, binds) == offsetof(AmVNodeObj, props) + sizeof(void *) &&
+    offsetof(AmVNodeObj, children) == offsetof(AmVNodeObj, props) + 2U * sizeof(void *), "word-indexed field slots");
+_Static_assert(AM_TAG_MASK == 7 && AM_TAG_FIXNUM == 0 && AM_TAG_IMM == 1 && AM_TAG_STR == 2 && AM_TAG_VEC == 3 && AM_TAG_STRUCT == 4 &&
+    AM_TAG_VNODE == 5 && AM_TAG_PAIR == 6 && AM_NIL == 1 && AM_FALSE == 9 && AM_TRUE == 17 && AM_OBJ_FLAG_FROZEN == 1 &&
+    AM_ARENA_FRAME == 0 && AM_ARENA_STATE_0 == 1 &&
+    AM_ARENA_STATE_1 == 2 && AM_ARENA_OLD_0 == 3 && AM_ARENA_OLD_1 == 4 && AM_ARENA_CODE == 5 && AM_ARENA_COUNT == 6 &&
+    AM_CTX_MAX_SPACES == 8 && AM_MAX_CALL_DEPTH == 256 && AM_STR_MAX_BYTES == 65535 && AM_USER_TYPE_ID_MAX == 0x7000 &&
+    AM_EVENT_TYPE_ID == 0x7D00 && AM_EVENT_FIELD_COUNT == 8 && AM_EFFECT_TYPE_ID == 0x7E00 && AM_AMST_TYPE_ID == 0x7F00 &&
+    AM_OK == 0 && AM_ERR_INVALID == -1 && AM_ERR_OVERFLOW == -2 && AM_ERR_DIV_ZERO == -3 && AM_ERR_SHIFT == -4 && AM_ERR_FUEL == -5 &&
+    AM_ERR_STACK == -6 && AM_ERR_OOM == -7 && AM_ERR_VERIFY == -22 && AM_ERR_CAP_DENIED == -23 && AM_ERR_UTF8 == -24 &&
+    AM_CAP_NONE == 0 && AM_CAP_TIMER == 1 && AM_CAP_LOG == 2 && AM_CAP_HAPTIC == 4 && AM_CAP_NET == 8 && AM_CAP_STORAGE == 16 &&
+    AM_CAP_NATIVE == 32 && AM_EFF_TIMER == 1 && AM_EFF_LOG == 2 && AM_EFF_HAPTIC == 3 && AM_EFF_HTTP == 4 && AM_EFF_STORAGE == 5 &&
+    AM_EFF_NATIVE == 6 && AM_NATIVE_EFF_SVC_MAX == 64 && AM_NATIVE_EFF_BODY_MAX == 8192, "values, statuses and effects");
+_Static_assert(AM_PROFILE_LEGACY_V1 == 0 && AM_PROFILE_WAVE3_V1 == 1 && AM_PROFILE_UI_V1 == 2 && AM_PROFILE_MAX == 2 &&
+    AM_VIEW_BOX == 0 && AM_VIEW_VSTACK == 1 && AM_VIEW_HSTACK == 2 && AM_VIEW_ZSTACK == 3 && AM_VIEW_TEXT == 4 && AM_VIEW_BUTTON == 5 &&
+    AM_VIEW_TEXT_FIELD == 6 && AM_VIEW_IMAGE == 7 && AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9 && AM_VIEW_TOGGLE == 10 &&
+    AM_VIEW_SPACER == 11 && AM_VIEW_KIND_COUNT == 12 && AM_VIEW_NATIVE == 12 && AM_VIEW_KIND_COUNT_UI == 13 &&
+    AM_EV_VIEWPORT == 1 && AM_EV_TAP == 2 && AM_EV_LONG_PRESS == 3 && AM_EV_TEXT_CHANGE == 4 && AM_EV_TOGGLE == 5 &&
+    AM_EV_SCROLL == 6 && AM_EV_NAV_POP == 7 && AM_EV_TIMER == 8 && AM_EV_EFFECT_RESULT == 9 && AM_EV_KIND_MAX == 9 &&
+    AM_EV_SWIPE == 11 && AM_EV_REFRESH == 12 && AM_EV_INSETS == 13 && AM_EV_DEEP_LINK == 14 && AM_EV_KIND_MAX_WAVE3 == 14 &&
+    AM_EV_PINCH == 15 && AM_EV_PAN == 16 && AM_EV_DOUBLE_TAP == 17 && AM_EV_NATIVE_EVENT == 18 && AM_EV_KIND_MAX_UI == 18 &&
+    AM_EV_LIFECYCLE == 19 && (((1U << AM_EV_TAP) | (1U << AM_EV_LONG_PRESS) | (1U << AM_EV_TEXT_CHANGE) | (1U << AM_EV_TOGGLE) |
+    (1U << AM_EV_SCROLL)) == 0x7CU) && ((0x7CU | (1U << AM_EV_SWIPE) | (1U << AM_EV_REFRESH)) == 0x187CU) &&
+    ((0x187CU | (1U << AM_EV_PINCH) | (1U << AM_EV_PAN) | (1U << AM_EV_DOUBLE_TAP)) == 0x3987CU) &&
+    ((0x3987CU | (1U << AM_EV_NATIVE_EVENT)) == 0x7987CU), "profiles, views and events");
+_Static_assert(AM_PROP_BG_RGBA == 1 && AM_PROP_FG_RGBA == 2 && AM_PROP_FONT_SIZE_Q4 == 3 && AM_PROP_FONT_WEIGHT == 4 &&
+    AM_PROP_RADIUS_Q4 == 5 && AM_PROP_BORDER_W_Q4 == 6 && AM_PROP_BORDER_RGBA == 7 && AM_PROP_OPACITY_Q8 == 8 && AM_PROP_Z_INDEX == 9 &&
+    AM_PROP_CHECKED == 10 && AM_PROP_ENABLED == 11 && AM_PROP_CLIP == 12 && AM_PROP_TEXT_REV == 13 && AM_PROP_MAX_LINES == 14 &&
+    AM_PROP_TEXT_ALIGN == 15 && AM_PROP_FIELD_ID == 16 && AM_PROP_SCROLL_CONTENT_H == 17 && AM_PROP_IMAGE_FIT == 18 &&
+    AM_PROP_IMAGE_ASPECT_Q4 == 19 && AM_PROP_REFRESHING == 20 && AM_PROP_NAV_TRANSITION == 21 && AM_PROP_A11Y_TRAITS == 22 &&
+    AM_PROP_SCALE_Q8 == 23 && AM_PROP_TRANSLATE_X_Q4 == 24 && AM_PROP_TRANSLATE_Y_Q4 == 25 && AM_PROP_ROTATE_Q4 == 26 &&
+    AM_PROP_ANIM_DURATION_MS == 27 && AM_PROP_ANIM_CURVE == 28 && AM_PROP_SHEET_DETENT == 29 && AM_PROP_INPUT_TYPE == 30 &&
+    AM_PROP_RETURN_KEY == 31 && AM_PROP_FOCUSED == 32 && AM_PROP_TEXT == 100 && AM_PROP_PLACEHOLDER == 101 && AM_PROP_ASSET_ID == 102 &&
+    AM_PROP_A11Y_LABEL == 103 && AM_PROP_A11Y_ROLE == 104 && AM_PROP_TEST_ID == 105 && AM_PROP_IMAGE_URI == 106 &&
+    AM_PROP_IMAGE_PLACEHOLDER == 107 && AM_PROP_NATIVE_KIND == 108 && AM_PROP_NATIVE_CONFIG == 109 && AM_NATIVE_KIND_MAX_BYTES == 64 &&
+    AM_NATIVE_CONFIG_MAX_BYTES == 8192 && AM_ANIM_CURVE_LINEAR == 0 && AM_ANIM_CURVE_EASE_IN_OUT == 1 &&
+    AM_ANIM_CURVE_SPRING_SNAPPY == 2 && AM_ANIM_CURVE_SPRING_BOUNCY == 3 && AM_SHEET_DETENT_LARGE == 0 && AM_SHEET_DETENT_MEDIUM == 1 &&
+    AM_SHEET_DETENT_MEDIUM_AND_LARGE == 2 && AM_INPUT_TEXT == 0 && AM_INPUT_EMAIL == 1 && AM_INPUT_NUMBER == 2 &&
+    AM_INPUT_SEARCH == 3 && AM_INPUT_PASSWORD == 4 && AM_RETURN_DEFAULT == 0 && AM_RETURN_DONE == 1 && AM_RETURN_NEXT == 2 &&
+    AM_RETURN_SEARCH == 3 && AM_RETURN_SEND == 4 && ((((UINT64_C(1) << (AM_PROP_SCROLL_CONTENT_H + 1)) - 2U) &
+    ~((UINT64_C(1) << AM_PROP_TEXT_REV) | (UINT64_C(1) << AM_PROP_SCROLL_CONTENT_H))) |
+    (((UINT64_C(1) << (AM_PROP_TEST_ID - AM_PROP_TEXT + 1)) - 1U) << 40)) == UINT64_C(0x3f000001dffe) &&
+    ((((UINT64_C(1) << (AM_PROP_A11Y_TRAITS + 1)) - 2U) & ~((UINT64_C(1) << AM_PROP_TEXT_REV) |
+    (UINT64_C(1) << AM_PROP_SCROLL_CONTENT_H))) | (((UINT64_C(1) << (AM_PROP_IMAGE_PLACEHOLDER - AM_PROP_TEXT + 1)) - 1U) << 40)) ==
+    UINT64_C(0xff00007ddffe) && ((((UINT64_C(1) << (AM_PROP_FOCUSED + 1)) - 2U) & ~((UINT64_C(1) << AM_PROP_TEXT_REV) |
+    (UINT64_C(1) << AM_PROP_SCROLL_CONTENT_H))) | (((UINT64_C(1) << (AM_PROP_NATIVE_CONFIG - AM_PROP_TEXT + 1)) - 1U) << 40)) ==
+    UINT64_C(0x3ff01fffddffe), "property ids and enums");
+_Static_assert(AM_VN_ARG_KIND == 0 && AM_VN_ARG_KEY == 1 && AM_VN_ARG_PROPS == 2 && AM_VN_ARG_BINDS == 3 && AM_VN_ARG_CHILDREN == 4 &&
+    AM_VN_ARG_STYLE == 5 && AM_VN_ARG_EXTRA == 6 && AM_VN_ARGC_MIN == 2 && AM_VN_ARGC_MAX == 7 && AM_VN_STYLE_FIELDS == 17 &&
+    AM_VN_STYLE_FIELDS_V2 == 18 && AM_VN_FLAG_HAS_JUMP == 1 && AM_MAX_CHILDREN == 65536 && AM_MAX_LAZY_TOTAL == 16777216 &&
+    AM_LAZY_ITEM_H_MIN == 16 && AM_LAZY_ITEM_H_MAX == 65536 && AM_LAZY_OVERSCAN_MAX == 64 && AM_Q4_UNIT == 16 &&
+    AM_Q4_COORD_MIN == -536870912 && AM_Q4_COORD_MAX == 536870911 && AM_FLEX_WEIGHT_MAX == 4096 && AM_ALIGN_START == 0 &&
+    AM_ALIGN_CENTER == 1 && AM_ALIGN_END == 2 && AM_ALIGN_STRETCH == 3 && AM_JUSTIFY_START == 0 && AM_JUSTIFY_CENTER == 1 &&
+    AM_JUSTIFY_END == 2 && AM_JUSTIFY_BETWEEN == 3 && AM_JUSTIFY_AROUND == 4 && AM_JUSTIFY_EVENLY == 5, "node and style limits");
+#define AM_SH4(id, b) (((id) >= (b) && (id) < (b) + 16) ? (((id) - (b)) * 4) : 0)
+#define AM_LF_LO(id) ((((UINT64_C(0x10286) >> (id)) & 1U) != 0U || (id) == 13) ? INT32_MIN : ((id) == 3 || (id) == 23) ? 16 : \
+    ((id) == 4) ? 100 : ((id) == 26) ? -5760 : (((id) | 1) == 25) ? -536870912 : 0)
+#define AM_LF_HI(id) ((((UINT64_C(0x10286) >> (id)) & 1U) != 0U || (id) == 13) ? INT32_MAX : ((id) == 3 || (id) == 23) ? 4096 : \
+    ((id) == 4) ? 900 : ((id) == 26) ? 5760 : (((id) | 1) == 25 || (id) == 5 || (id) == 6 || (id) == 17) ? 536870911 : \
+    ((id) == 8) ? 255 : ((id) == 14) ? 65535 : ((id) == 19) ? 256 : ((id) == 27) ? 10000 : \
+    ((id) < 28) ? (int32_t)((UINT64_C(0x7210200200111) >> AM_SH4(id, 10)) & 15U) : (int32_t)((0x14423U >> AM_SH4(id, 28)) & 15U))
+__attribute__((error("static assertion failed: am_protocol.h predicate or range drifted from am_rt_leaf_s.als")))
+void am_vm_pin_mismatch(void);
+void am_vm_check_predicates(void);
+void am_vm_check_predicates(void) {
+    if (am_prop_i32_valid(0, 0) || am_prop_i32_valid(33, 0)) am_vm_pin_mismatch();
+    #pragma clang loop unroll(full)
+    for (uint16_t id = 1; id <= 32; ++id) {
+        int32_t lo = AM_LF_LO(id), hi = AM_LF_HI(id);
+        if (!am_prop_i32_valid(id, lo) || !am_prop_i32_valid(id, hi) ||
+            (lo != INT32_MIN && am_prop_i32_valid(id, lo - 1)) ||
+            (hi != INT32_MAX && am_prop_i32_valid(id, hi + 1))) am_vm_pin_mismatch();
+    }
+    #pragma clang loop unroll(full)
+    for (uint32_t p = 0; p <= 3; ++p) {
+        uint64_t ids = p == 2 ? UINT64_C(0x3ff01fffddffe) : p == 1 ? UINT64_C(0xff00007ddffe) : UINT64_C(0x3f000001dffe);
+        if (am_profile_valid(p) != (p <= 2) || am_profile_cap_mask(p) != (p <= 1 ? 0x1FU : p == 2 ? 0x3FU : 0U) ||
+            am_profile_view_count(p) != (p <= 1 ? 12U : p == 2 ? 13U : 0U)) am_vm_pin_mismatch();
+        #pragma clang loop unroll(full)
+        for (uint32_t k = 0; k <= 14; ++k) {
+            bool vok = p <= 2 && k < (p == 2 ? 13U : 12U);
+            if (am_profile_view_admitted(p, k) != vok) am_vm_pin_mismatch();
+            uint32_t evs = p == 0 ? 0x7CU : p == 1 ? 0x187CU : k == 12 ? 0x7987CU : 0x3987CU;
+            #pragma clang loop unroll(full)
+            for (uint32_t ev = 0; ev <= 20; ++ev)
+                if (am_profile_event_bindable(p, k, ev) != (vok && ((evs >> ev) & 1U) != 0U)) am_vm_pin_mismatch();
+        }
+        #pragma clang loop unroll(full)
+        for (uint32_t eff = 0; eff <= 7; ++eff)
+            if (am_profile_effect_admitted(p, eff) != (p <= 2 && eff >= 1U && eff <= (p == 2 ? 6U : 5U))) am_vm_pin_mismatch();
+        #pragma clang loop unroll(full)
+        for (uint16_t id = 0; id <= 34; ++id)
+            if (am_profile_prop_i32_admitted(p, id) !=
+                (p <= 2 && ((id <= 32 && ((ids >> id) & 1U) != 0U) || id == 13 || id == 17))) am_vm_pin_mismatch();
+        #pragma clang loop unroll(full)
+        for (uint16_t id = 98; id <= 112; ++id)
+            if (am_profile_prop_str_admitted(p, id) !=
+                (p <= 2 && id >= 100 && id <= 109 && ((ids >> (id - 60)) & 1U) != 0U)) am_vm_pin_mismatch();
+    }
+}
+#undef AM_LF_HI
+#undef AM_LF_LO
+#undef AM_SH4
+#endif /* AM_VM_PINS */
 
 #endif /* ALIEN_TOUCH_RUNTIME_H */

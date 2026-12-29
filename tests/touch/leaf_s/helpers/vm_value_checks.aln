@@ -1,0 +1,157 @@
+;;; Runs of vm_value_cases.aln for test_vm_leaf_s against its pinned digests: with the leaves at -O2, under ASan+UBSan and
+;;; Valgrind, with the last am_vm.c and its whole core from Git, and with each mutant.
+
+(module helpers.vm_value_checks
+  (import sh :as sh)
+  (import str :as s)
+  (import leaf_obj_audit :as oa)
+  (import helpers.vm_support :only (ok skip fail first-failing))
+  (import valgrind_support :as vgs)
+  (import san_probe :as sp)
+  (import helpers.vm_history :only (old-core build-core))
+  (import helpers.vm_value_mutants :only (vm-value-mutants value-mutants lookup-mutants style-mutants vnode-mutants data-mutants core-value-mutants offset-mutant))
+  (export build-leaf-mutant judge check-values)
+  ;; Replace the only occurrence of old in text, or return "".
+  (def- mutate ((text str) (old str) (new str)) -> str
+    (let ((i (string-find text old 0)))
+      (if (or (< i 0) (>= (string-find text old (+ i 1)) 0)) ""
+        (cat (sub text 0 i) new (sub text (+ i (len old)) (len text))))))
+
+  ;; Compile one mutated leaf at tier `o`; "" when it built, else the log.
+  (def build-leaf-mutant ((root str) (htgt str) (o str) (src str) (m (vec str)) (als str) (obj str)) -> str (!fs !exec)
+    (let ((text (mutate src (at m 2) (at m 3))))
+      (if (equal text "") (cat "needle must match exactly one source site: " (at m 2))
+        (progn
+          (write-file als text)
+          (let ((bad (first-failing (list (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" htgt
+                                                o "--file" als "--out-obj" obj)))))
+            (if (null bad) "" (at bad 1)))))))
+
+  ;; Report a mutant that did not end with exit id `id`; returns the new failure count.
+  (def judge ((m (vec str)) (rc i64) (out str) (bad i64)) -> i64 !io
+    (if (equal (str rc) (at m 1)) bad
+      (progn (fail (cat "mutant '" (at m 0) "' wants exit " (at m 1) ", got " (str rc) ": " out)) (+ bad 1))))
+
+  ;; Link the case driver with the given objects, and run it: (status output).
+  (def- run-values ((wd str) (cc str) (fl (list str)) (objs (list str)) (bin str)) -> (tuple i64 str) !exec
+    (let ((bad (first-failing (list (cons cc (append fl (append objs (list "-lpthread" "-lm" "-o" bin))))))))
+      (if (null bad)
+        (let ((r (sys-exec (list "timeout" "300" bin) ""))) (vec (car r) (cat (cadr r) (nth 2 r))))
+        (vec -1 (at bad 1)))))
+
+  ;; One job of sh/run-parallel for mutant i: its number, argv, environment, directory and time limit.
+  (def- mutant-jobs ((stem str) (i i64) (n i64) (before (list str)) (ext str) (after (list str))) -> (list (tuple str (list str) (list (pair str str)) str i64))
+    (if (= i n) nil
+      (cons (vec (str i) (append before (cons (cat stem (str i) ext) (with-number after i))) nil "." 300)
+            (mutant-jobs stem (+ i 1) n before ext after))))
+  ;; The arguments with % replaced by the number.
+  (def- with-number ((xs (list str)) (i i64)) -> (list str)
+    (if (null xs) nil (cons (s/replace-all (car xs) "%" (str i)) (with-number (cdr xs) i))))
+
+  ;; Write each mutated source. Every needle must have exactly one site.
+  (def- write-mutants ((src str) (stem str) (i i64) (ms (list (vec str)))) -> i64 !fs
+    (if (null ms) i
+      (let ((text (mutate src (at (car ms) 2) (at (car ms) 3))))
+        (if (equal text "") (error (cat "needle must match exactly one source site: " (at (car ms) 2))))
+        (write-file (cat stem (str i) ".als") text)
+        (write-mutants src stem (+ i 1) (cdr ms)))))
+  (def- judge-all ((ms (list (vec str))) (built (list (tuple str i64 str str i64))) (ran (list (tuple str i64 str str i64))) (bad i64)) -> i64 !io
+    (if (null ms) bad
+      (judge-all (cdr ms) (cdr built) (cdr ran)
+                 (judge (car ms) (if (= (at (car built) 1) 0) (at (car ran) 1) -1) (cat (at (car built) 3) (at (car ran) 2) (at (car ran) 3)) bad))))
+
+  ;; Compile, link and run each mutant of one leaf source, whose object the others follow, eight at a time.
+  (def- value-mutants-killed ((root str) (wd str) (cc str) (htgt str) (o str) (src str) (rest (list str)) (ms (list (vec str))))
+    -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((stem (sh/path-join wd (cat "value_mutant" o "_"))) (n (write-mutants src stem 0 ms))
+           (built (sh/run-parallel 8 (mutant-jobs stem 0 n (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" htgt o "--file")
+                                                  ".als" (list "--out-obj" (cat stem "%.o")))))
+           (_ (sh/run-parallel 8 (mutant-jobs stem 0 n (list cc "-O2") ".o" (append rest (list "-lpthread" "-lm" "-o" (cat stem "%"))))))
+           (ran (sh/run-parallel 8 (mutant-jobs stem 0 n nil "" nil))))
+      (judge-all ms built ran 0)))
+
+  ;; Compile the C text `c` straight from memory, link it with `rest` and run it: (status output).
+  (def- run-c-text ((root str) (wd str) (cc str) (c str) (fl (list str)) (rest (list str))) -> (tuple i64 str) !exec
+    (let* ((obj (sh/path-join wd "value_mutant_c.o"))
+           (r (sh/exec-cmd (cons cc (append fl (list "-std=c11" (cat "-I" (sh/path-join root "ext/touch/core")) "-x" "c" "-c" "-" "-o" obj))) c)))
+      (if (= (at r 0) 0) (run-values wd cc fl (cons obj rest) (sh/path-join wd "value_mutant")) (vec -1 (at r 2)))))
+
+  ;; Kill each mutant of am_runtime.c.
+  (def- core-mutant-loop ((root str) (wd str) (cc str) (src str) (rest (list str)) (ms (list (vec str))) (bad i64)) -> i64
+    (!io !fs !exec)
+    (if (null ms) bad
+      (let* ((m (car ms)) (text (mutate src (at m 2) (at m 3)))
+             (r (if (equal text "") (vec -1 (cat "needle must match exactly one source site: " (at m 2)))
+                  (run-c-text root wd cc text (list "-O2") rest))))
+        (core-mutant-loop root wd cc src rest (cdr ms) (judge m (at r 0) (at r 1) bad)))))
+
+  ;; Whether UBSan reports the mutant that takes an offset from a missing function table.
+  (def- offset-killed ((root str) (wd str) (cc str) (src str) (fl (list str)) (objs (list str))) -> bool (!io !fs !exec)
+    (let* ((m (offset-mutant)) (text (mutate src (at m 2) (at m 3)))
+           (r (if (equal text "") (vec -1 "needle must match exactly one source site") (run-c-text root wd cc text fl objs))))
+      (or (and (> (at r 0) 0) (s/contains (at r 1) "runtime error"))
+          (progn (fail (cat "mutant '" (at m 0) "' wants a UBSan report, got " (str (at r 0)) ": " (at r 1))) nil))))
+
+  ;; The same cases with the last am_vm.c: its core and headers from Git, and nothing else changed.
+  (def- run-old ((root str) (old str) (wd str) (cc str) (htgt str) (drv str)) -> (tuple i64 str) (!io !exec !fs !fs-ro)
+    (let* ((abi (sh/path-join wd "values_old_abi.o"))
+           (bad (first-failing (list (list cc "-std=c11" "-O2" (cat "-I" (sh/path-join old "ext/touch/core")) "-c"
+                                           (sh/path-join root "tests/touch/touch_test_abi.c") "-o" abi))))
+           (objs (if (null bad) (build-core root old (sh/path-join wd "values_old") (list cc "-O2") htgt) nil)))
+      (if (null objs) (vec -1 (if (null bad) "no core" (at bad 1)))
+        (run-values wd cc (list "-O2") (cons drv (cons abi objs)) (sh/path-join wd "values_old_bin")))))
+
+  ;; The first n objects of a core, and the ones after them.
+  (def- first-n ((n i64) (xs (list str))) -> (list str) (if (or (= n 0) (null xs)) nil (cons (car xs) (first-n (- n 1) (cdr xs)))))
+  (def- after-n ((n i64) (xs (list str))) -> (list str) (if (or (= n 0) (null xs)) xs (after-n (- n 1) (cdr xs))))
+
+  ;; Every run and mutant; returns the skip count or -1. `sanitizer` is what san_probe found. build-core returns the
+  ;; objects of the two C files, am_runtime.c last, then the VM leaf, the runtime leaf and the others.
+  (def check-values ((root str) (wd str) (cc str) (htgt str) (sanitizer (pair sym str))) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+    (let* ((all (build-core root root (sh/path-join wd "values_new") (list cc "-O2") htgt))
+           (objs (first-n 2 all)) (leaves (after-n 2 all)) (has-san (eq (car sanitizer) 'ok)) (san-cc (if has-san (cdr sanitizer) cc))
+           (san (append (list "-O1" "-g") (sp/sanitizer-flags 'asan-ubsan)))
+           (drv (sh/path-join wd "values.o")) (abi (sh/path-join wd "values_abi.o"))
+           (core (sh/path-join root "ext/touch/core")) (rt (sh/path-join core "am_runtime.c"))
+           (cflags (list "-std=c11" (cat "-I" core)))
+           (bad (first-failing
+                  (list (list (sh/path-join root "build/alien") "--target" htgt "--lib-dir" (sh/path-join root "lib")
+                              "--lib-dir" (sh/path-join root "tests/touch/c11") "--strict-types" "--caps" "ffi,io" "-O2"
+                              "--file" (sh/path-join root "tests/touch/leaf_s/helpers/vm_value_cases.aln") "--out-obj" drv)
+                        (cons cc (append cflags (list "-O2" "-c" (sh/path-join root "tests/touch/touch_test_abi.c") "-o" abi))))))
+           (base (cons drv (cons abi (first-n 1 objs)))) (plain (append (after-n 1 objs) base))
+           (r1 (if (null bad) (run-values wd cc (list "-O2") (append plain leaves) (sh/path-join wd "values")) (vec -1 (at bad 1))))
+           (r2 (if (and (= (at r1 0) 0) has-san)
+                 (run-values wd san-cc (append san cflags) (cons rt (append base leaves)) (sh/path-join wd "values_san")) r1))
+           (vg (sh/which "valgrind"))
+           ;; The heap of Valgrind lies so low that small numbers pass for addresses, which changes the digests. They are only
+           ;; printed there, and the single calls at limits still check their results.
+           (r3 (if (and (= (at r2 0) 0) (not (null vg)))
+                 (let ((r (sh/exec-cmd (vgs/valgrind-argv vg wd (list "-q" "--error-exitcode=99" (sh/path-join wd "values") "dump")) "")))
+                   (vec (at r 0) (cat (at r 1) (at r 2)))) r2))
+           (old (old-core root wd))
+           (r4 (if (or (oa/not= (at r3 0) 0) (null old)) r3 (run-old root old wd cc htgt drv)))
+           (rt-mutants (append (value-mutants) (append (lookup-mutants) (append (style-mutants) (append (vnode-mutants) (data-mutants)))))))
+      (cond
+        ((not (= (len objs) 2)) -1)
+        ((oa/not= (at r1 0) 0) (fail (cat "value cases exit " (str (at r1 0)) ": " (at r1 1))))
+        ((oa/not= (at r2 0) 0) (fail (cat "value cases under ASan+UBSan exit " (str (at r2 0)) ": " (at r2 1))))
+        ((oa/not= (at r3 0) 0) (fail (cat "value cases under Valgrind exit " (str (at r3 0)) ": " (at r3 1))))
+        ((oa/not= (at r4 0) 0) (fail (cat "value cases with the last am_vm.c exit " (str (at r4 0)) ": " (at r4 1))))
+        ((> (+ (value-mutants-killed root wd cc htgt "-O2" (read-file (sh/path-join core "am_vm_leaf_s.als"))
+                                     (append (cdr leaves) plain) (vm-value-mutants))
+               (value-mutants-killed root wd cc htgt "-Os" (read-file (sh/path-join core "am_rt_leaf_s.als"))
+                                     (cons (car leaves) (append (cddr leaves) plain)) rt-mutants)
+               (core-mutant-loop root wd cc (read-file rt) (append leaves base) (core-value-mutants) 0)
+               (if (or (not has-san) (offset-killed root wd san-cc (read-file rt) san (append base leaves))) 0 1)) 0)
+         -1)
+        (t (progn
+             (ok (cat "VNodes, values, equality, calls and damaged modules" (if has-san ", also under ASan+UBSan," "") " match the pinned digests"
+                      (if (null old) "" " and the last am_vm.c") (if (null vg) "" ", with no error under Valgrind")))
+             (ok (cat (str (+ (len (vm-value-mutants)) (len rt-mutants) (len (core-value-mutants)) (if has-san 1 0)))
+                      " value-case mutants, each killed by its own family, a single call or UBSan"))
+             (+ (if has-san 0 (skip (cat "value cases under ASan+UBSan: " (cdr sanitizer))))
+                (if (null vg) (skip "value cases under Valgrind: valgrind not found") 0)
+                (if (null old) (skip "value cases with am_vm.c: no Git history") 0)))))))
+)

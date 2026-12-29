@@ -47,8 +47,7 @@
 
 ;; Return explicit C11 AlienTouch core source files.
 (def- touch-core-srcs () -> (list str)
-  (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
-        "ext/touch/core/am_vm.c"))
+  (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"))
 
 ;; Compile the iOS adapter, core runtime and VM leaves once per scratch directory.
 (def- ios-adapter ((dir str)) -> (list str) (!io !exec !fs-ro)
@@ -57,7 +56,8 @@
         (lo (cat dir "/am_layout_leaf_s.o")) (delta (cat dir "/am_reload_leaf_s.o"))
         (rec (cat dir "/am_reconcile_leaf_s.o"))
         (vo (cat dir "/am_vm_leaf_s.o")) (codec (cat dir "/am_codec_leaf_s.o"))
-        (runtime (cat dir "/am_runtime_leaf_s.o")) (stream (cat dir "/am_ambp_stream.o")))
+        (runtime (cat dir "/am_runtime_leaf_s.o")) (stream (cat dir "/am_ambp_stream.o"))
+        (rt (cat dir "/am_rt_leaf_s.o")))
     (if (sh/file-p o)
       nil
       (run "Compile iOS Typed Alien-S leaf"
@@ -108,7 +108,11 @@
       (run "Compile AMBS exact C ABI module"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
               "--file" "ext/touch/core/am_ambp_stream.als" "--out-obj" stream)))
-    (list "ext/touch/ios/am_ios_reconciler.c" o co ao ro lo rec delta vo codec runtime stream)))
+    (if (sh/file-p rt) nil
+      (run "Compile value runtime Typed Alien-S leaf"
+        (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
+              "--file" "ext/touch/core/am_rt_leaf_s.als" "--out-obj" rt)))
+    (list "ext/touch/ios/am_ios_reconciler.c" o co ao ro lo rec delta vo codec rt runtime stream)))
 
 ;; Compile one list of ext/ml_mobile C units to wasm32-unknown-unknown -msimd128 objects.
 (def- compile-ml-wasm-objs ((clang str) (opt str) (srcs (list str)) (dir str) (acc (list str)))

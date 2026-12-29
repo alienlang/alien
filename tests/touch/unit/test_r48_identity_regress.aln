@@ -9,7 +9,7 @@
 ;;; R48-2: a LAZY_LIST at or below a materialized lazy row was laid out as a nested list (am_layout.c lay_fill
 ;;;        rejects it as INVALID); a row that is itself a list recursed until the depth cap reported STACK.
 ;;; R48-3: TEXT_FIELD field ids and LAZY_LIST list ids above 2^32-1 passed validation but wrapped in their u32
-;;;        wire fields, aliasing other live ids on the host; am_vm.c rejects them, so they are now INVALID.
+;;;        wire fields, aliasing other live ids on the host; am_rt_leaf_s.als rejects them, so they are now INVALID.
 ;;; Build with `--lib-dir lib --strict-types --caps io` and run `--call main` (exit 0 and a PASS line).
 
 (import touch.proto_ids :as p)
@@ -121,7 +121,7 @@
   (ui/v-text-field key (ui/default-style) fid "" 0))
 
 ;; R48-3: field and list ids past 2^32-1 wrapped in the u32 wire fields (4294967297 aliased id 1 and 4294967296
-;; became 0), so they are INVALID like am_vm.c rejects them; 2^32-1 itself stays valid.
+;; became 0), so they are INVALID like am_rt_leaf_s.als rejects them; 2^32-1 itself stays valid.
 (def- test-u32-ids () -> i64
   (let ((inv (p/AM-ERR-INVALID)))
     (check (= (root-rc (list (field 1 1) (field 2 4294967297))) inv) "field id aliasing field 1 on the wire")

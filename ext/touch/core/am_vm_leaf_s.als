@@ -1,6 +1,7 @@
-;;; AMBC v1 bytecode: the load-time checks (am_vm_s_consts, am_vm_s_verify) and the register VM
-;;; (am_vm_s_run). The loader supplies bounded sections after checking the AMBC digest and handles the schema,
-;;; UTF-8 and string ranges. am_vm.c runs only the instructions that allocate or follow a pointer.
+;;; AMBC v1 bytecode: the load-time checks of a whole module (am_vm_s_load, with am_vm_s_consts and am_vm_s_verify), the values
+;;; of its constants (am_vm_s_fill) and the register VM (am_vm_s_run). am_runtime.c checks the digest, the schema and UTF-8, and
+;;; lets am_rt_s_data of am_rt_leaf_s.als run the instructions that allocate or follow a pointer. AOT-only builds leave this
+;;; leaf out. am_runtime.h pins the constants that it repeats (AM_VM_PINS).
 ;;;
 ;;; Instruction words are little-endian u32, with the opcode in bits 0..7:
 ;;;   ABC   a = 8..15, b = 16..23, c = 24..31
@@ -101,6 +102,56 @@
       (set! i (+ i 12)))
     (return (if (= pc words) 0 -22))))
 
+;; Bound every AMBC section and check the constants, string table, functions and code. am_vm_s_consts and
+;; am_vm_s_verify also hold the count ceilings, which this needs only after the sections fit. Return the offset of the
+;; function table, from which the caller derives the other sections, or a negative status. `seen` is scratch for one
+;; bit per string byte, because entries may not overlap. The caller has checked the digest, so -23 (a capability that
+;; the host denies) means an authentic module.
+(def am_vm_s_load ((buf (slice u8)) (profile_caps i64) (host_caps i64) (seen (slice u8 mut))) -> i64
+  (if (or (slice-null? buf) (< (len buf) 80) (> (len buf) 4194304) (!= (load-u32 buf 0) 0x43424d41)
+          (!= (load-u32 buf 4) 1) (!= (load-u32 buf 8) (len buf))) (return -22))
+  (let* ((caps i64 (load-u32 buf 12)) (nc i64 (load-u32 buf 24)) (ns i64 (load-u32 buf 28)) (nf i64 (load-u16 buf 32))
+         (words i64 (load-u32 buf 44)))
+    (if (!= (bit-and caps (bit-not profile_caps)) 0) (return -22))
+    (if (!= (bit-and caps (bit-not host_caps)) 0) (return -23))
+    (let* ((entries i64 (+ (* nc 12) 52)) (pool i64 (+ entries (* ns 8))) (body i64 (+ (* nf 12) (* words 4)))
+           (room i64 (- (- (len buf) 36) (+ pool body))))
+      (if (< room 0) (return -22))
+      (let* ((bytes i64 (load-u32 buf (- entries 4))) (padded i64 (bit-and (+ bytes 3) -4)) (i i64 bytes)
+             (fns i64 (+ pool padded)))
+        (if (or (> bytes 2097152) (> padded room) (> (shr (+ bytes 7) 3) (len seen))) (return -22))
+        (while (< i padded)
+          (if (!= (at buf (+ pool i)) 0) (return -22))
+          (set! i (+ i 1)))
+        (if (!= (load-u32 buf (+ fns body)) (- room padded)) (return -22))
+        (slice-memset! seen 0 0 (shr (+ bytes 7) 3))
+        (set! i entries)
+        (while (< i pool)
+          (let* ((b i64 (load-u32 buf i)) (stop i64 (+ b (load-u32 buf (+ i 4)))))
+            (if (> stop bytes) (return -22))
+            (while (< b stop)
+              (let ((mark i64 (bit-or (at seen (shr b 3)) (shl 1 (bit-and b 7)))))
+                (if (= mark (at seen (shr b 3))) (return -22))
+                (put! seen (shr b 3) mark))
+              (set! b (+ b 1))))
+          (set! i (+ i 8)))
+        (slice-sub consts buf 48 (* nc 12))
+        (slice-sub hdr buf 0 48)
+        (slice-sub code buf fns body)
+        (return (if (= (bit-or (call-leaf am_vm_s_consts consts ns) (call-leaf am_vm_s_verify hdr code)) 0) fns -22))))))
+
+;; Write the values of the constants in a pool that am_vm_s_consts accepted: an i59 or an immediate above its tag, or an
+;; entry of the string table strs.
+(def am_vm_s_fill ((pool (slice u8)) (strs (slice u8)) (out (slice u8 mut))) -> i64
+  (if (or (slice-null? out) (slice-null? strs) (slice-null? pool)) (return -1))
+  (let ((i i64 0) (o i64 0))
+    (while (<= i (- (len pool) 12))
+      (let ((kind i64 (at pool i)) (v i64 (shl (load-u64 pool (+ i 4)) 3)))
+        (put-u64! out o (if (= kind 2) (load-u64 strs v) (+ v (if (= kind 3) 1 0)))))
+      (set! i (+ i 12))
+      (set! o (+ o 8)))
+    (return 0)))
+
 ;; Evaluate one pure i59 arithmetic, shift, bitwise or ordered-comparison opcode (6..16, 18..19) on tagged words.
 ;; The result is a tagged integer or boolean, whose bit 2 is clear, or a status -4..-1, whose bit 2 is set.
 (def- vm-arith ((op i64) (x i64) (y i64)) -> i64
@@ -163,7 +214,7 @@
     (return (if (and (!= id 9) (> x hi)) hi x))))
 
 ;; Run verified code from the saved pc until it returns (0, value in the first register), traps (a negative status) or
-;; reaches an instruction for am_vm.c (its word). body is the function table of nf entries, then the code. consts and
+;; reaches an instruction for am_rt_s_data (its word). body is the function table of nf entries, then the code. consts and
 ;; regs hold u64 values. work holds the i64 units of work left, of which a comparison takes one. st holds i64 words, and its
 ;; offsets and the registers' are in bytes:
 ;;   0 fuel   8 pc and the frame's first register << 32   16 end of the saved frames
@@ -201,7 +252,7 @@
                   ((= op 20) (set! v (if (= (bit-or v 8) 9) 17 9)))
                   ((= op 17)
                    (let ((y i64 (load-u64 regs (+ base (* (shr w 24) 8)))) (units i64 (load-u64 work 0)))
-                     ;; Only am_vm.c follows pointers. Comparing integers and immediates costs it one unit of work.
+                     ;; Only am_rt_s_data follows pointers. Comparing integers and immediates costs one unit of work there too.
                      (if (!= (bit-and (bit-or v y) 6) 0) (progn (set! rc w) (break)))
                      (if (< units 1) (progn (put-u64! work 0 0) (break)))
                      (put-u64! work 0 (- units 1))

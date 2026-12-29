@@ -1,7 +1,7 @@
 ;;; tests/touch/aot/test_r101_aot_arm64_arith_regress.aln -- BugSwarm Round 101 (Opus-Rev2) direct ARM64 AOT
 ;;; arithmetic parity regressions for 55f6ffd65 (Milestone 4 inline div/mod and constant folding).
 ;;;
-;;; R101-1: emit-inline-divmod sent a zero divisor to the shared AM_ERR_INVALID (-1) stub, while am_vm.c
+;;; R101-1: emit-inline-divmod sent a zero divisor to the shared AM_ERR_INVALID (-1) stub, while am_vm_leaf_s.als
 ;;;         (am_mob_div_trunc / am_mob_mod_trunc), aot_c11.aln and the former am_rt_i59_op call all report
 ;;;         AM_ERR_DIV_ZERO (-3) for `/`, `%`, `mod`, mob-div-trunc and mob-mod-trunc.
 ;;; R101-2: aot_arm64_opt fold-binop folded (* a b) of two 30-bit literals without an I_MOB range check, so
@@ -132,7 +132,7 @@
        "(def update ((s i64) (ev Event)) (cons s nil))\n"
        "(def view ((s i64)) nil)\n"))
 
-;; R101-1: every inline zero-divisor guard branches to a stub that reports AM_ERR_DIV_ZERO, like am_vm.c.
+;; R101-1: every inline zero-divisor guard branches to a stub that reports AM_ERR_DIV_ZERO, like am_vm_leaf_s.als.
 (def- test-div-zero-stub () -> i64
   (let* ((text (compile-text (div-src)))
          (imm-ws (enc/encode-imm64-words 9 (p/AM-ERR-DIV-ZERO)))

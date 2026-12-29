@@ -34,7 +34,7 @@
                                     "--out-obj" oracle-o) "")
                  r-em))
          (srcs (join-paths root (list "tests/touch/touch_test_abi.c"
-                                      "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")))
+                                      "ext/touch/core/am_runtime.c")))
          (r-cc (if (fx= (at r-or 0) 0)
                  (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
                                             "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
@@ -95,6 +95,7 @@
                                                                        (sh/path-join wd (cat "am_core_aot_leaf_s_" htgt ".o"))
                                                                        (layout-obj wd) (rec-obj wd) (stream-obj wd)
                                                                        (sh/path-join wd (cat "am_codec_leaf_s_" htgt ".o"))
+                                                                       (sh/path-join wd (cat "am_rt_leaf_s_" htgt ".o"))
                                                                        (sh/path-join wd (cat "am_runtime_leaf_s_" htgt ".o")))))))
                        (r-turn (if (fx>= r-oracle 0) (check-turns root wd) -1))
                        (r-cross (if (fx>= r-turn 0) (check-cross root wd small) -1)))

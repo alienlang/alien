@@ -27,10 +27,9 @@
 (def- word64 ((x i64)) -> int (if (fx< x 0) (+ 18446744073709551616 x) x))
 (def- fix ((x i64)) -> int (if (fx>= x 0) (* x 8) (* (+ 2305843009213693952 x) 8)))
 
-;; First op of the compact list, its fixed members and its end. A vnode without extras is five ops from the end.
+;; First op of the compact list, its fixed members and its end.
 (def- push-op () -> i64 71) (def- set-op () -> i64 72)
 (def- ops-end () -> i64 (fx+ 71 (len (compact-ops (fe/MENil)))))
-(def- vnode-op () -> i64 (fx- (ops-end) 5))
 
 ;; The case memory with its snapshot, the object bytes, five arenas, two contexts, and words: output, the C11 results
 ;; (output, status), the odd arena that replaces the allocation arena (0 is none, 1 a null arena), the random seed and the
@@ -309,20 +308,10 @@
              (same? r op (k-false) 0 4 0 0 10) (same? r op (k-nil) 0 4 0 0 10) (same? r op (k-false) 0 0 0 0 10)
              (same? r op (k-nil) 0 0 0 0 10) (same? r op (fix -1) 0 0 0 0 10) (same? r op (fix -511) 0 1 0 0 10))))))
 
-;; am_rt_mk_vnode compares its size with cap - used without checking used <= cap, so C11 can write past such an arena.
-;; The direct fast path refuses it like every other allocation: check that verdict alone.
-(def- vnode-refused ((r rig) (v int) (work i64)) -> bool (!ffi !io)
-  (let* ((c (rig-c0 r)) (w (rig-w r)) (_ (reset r c 1400 work 0 0 20)) (before (used (rig-ar r))) (_ (ffi-write-u64 w 0 (k-nil)))
-         (rc (call-update r (arm-vtable) c (vnode-op) v w)))
-    (report (and (fx= rc (if (fx< work 1) (abi-const "AM_ERR_FUEL") (abi-const "AM_ERR_OOM"))) (fx= (abi-field "AmExecCtx" "trap" c) rc)
-                 (fx= (abi-field "AmExecCtx" "work" c) (if (fx< work 1) 0 (fx- work 1))) (= (used (rig-ar r)) before)
-                 (= (ffi-read-u64 w 0) (k-nil)) (filled? (rig-mem r) (extent 1400) 165))
-            "vnode in a full arena: value, work" (list v work))))
-
 ;; Arenas that am_arena_alloc_raw refuses: none at all, no base, used past cap, and sizes that would wrap. Every op has to
 ;; report AM_ERR_OOM (or AM_ERR_FUEL first) like C11 with the same work charged, and write nothing.
 (def- arena-faults ((r rig)) -> bool (!ffi !io)
-  (let* ((m (rig-mem r)) (top (size-max)) (end (- top 7)) (vnode (vnode-op)) (last (ops-end))
+  (let* ((m (rig-mem r)) (top (size-max)) (end (- top 7)) (last (ops-end))
          (ok (holds-for (list (vec 0 24 0) (vec 0 top 64) (vec m 64 72) (vec m 1400 end) (vec m top end) (vec))
                (lambda ((a (vec int)))
                  (if (= (len a) 0) (ffi-write-i64 (rig-w r) 24 1) (odd! r (at a 0) (at a 1) (at a 2)))
@@ -334,9 +323,7 @@
                            (lambda ((v int))
                              (holds-for (list 0 1 2 3 4 5 6 7 200)
                                (lambda ((work i64))
-                                 (if (and (fx= op vnode) (> (len a) 0) (> (at a 2) (at a 1)) (= (mod v 8) 0))
-                                   (vnode-refused r v work)
-                                   (same? r op v 1400 work 0 0 20)))))))))))))
+                                 (same? r op v 1400 work 0 0 20))))))))))))
     (no-odd! r)
     ok))
 

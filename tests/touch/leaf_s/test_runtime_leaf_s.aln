@@ -163,6 +163,24 @@
         ((s/ends-with (car objs) "/am_layout_leaf_s.o") (without-layout (cdr objs)))
         (t (cons (car objs) (without-layout (cdr objs))))))
 
+;; The objects without the bytecode VM and value runtime leaves.
+(def- without-values ((objs (list str))) -> (list str)
+  (cond ((null objs) nil)
+        ((or (s/ends-with (car objs) "/am_vm_leaf_s.o") (s/ends-with (car objs) "/am_rt_leaf_s.o")) (without-values (cdr objs)))
+        (t (cons (car objs) (without-values (cdr objs))))))
+
+;; The same objects with the last am_vm.c and its leaf instead, unchanged from Git. The historical runtime has none of the VM
+;; entry points that am_runtime.c has taken over from that file.
+(def- old-values ((cc str) (dir str) (defs (list str)) (common (list str))) -> (list str) (!fs !exec)
+  (let* ((core "c020cb95447bf2410b1e41dffcda356b5c994178:ext/touch/core/") (obj (cat dir "/original_vm.o"))
+         (leaf-src (cat dir "/original_vm_leaf.als")) (leaf (cat dir "/original_vm_leaf.o"))
+         (vm (sh/exec-cmd (append (list cc "-O2" "-std=c11" "-Iext/touch/core") (append defs (list "-x" "c" "-c" "-" "-o" obj)))
+                          (run-ok "read the last am_vm.c" (list "git" "show" (cat core "am_vm.c"))))))
+    (if (not (= (at vm 0) 0)) (error (cat "compile the last am_vm.c:\n" (at vm 2))))
+    (write-file leaf-src (run-ok "read its leaf" (list "git" "show" (cat core "am_vm_leaf_s.als"))))
+    (build-leaf (native/dbm-host-alien-target) "-O2" leaf-src leaf nil)
+    (cons obj (cons leaf (without-values common)))))
+
 ;; Recompile the exact historical C runtime with its C layout, in one unit, and its core and layout leaves when Git
 ;; history is available. The fixed trace lets downstream source archives run the suite.
 (def- baseline ((cc str) (dir str) (defs (list str)) (common (list str))) -> str (!fs !exec !io)
@@ -181,7 +199,7 @@
         (run-ok "historical C runtime"
           (build-probe cc "-O2" dir
             (cons (cat "-I" (old-headers base (cat dir "/original") (old-header-names))) defs)
-            (without-layout (historical-reconciler cc dir defs base common)) (at r 1) (list obj layout) nil)))
+            (without-layout (historical-reconciler cc dir defs base (old-values cc dir defs common))) (at r 1) (list obj layout) nil)))
       (progn (print "[INFO] Git baseline unavailable. Using the recorded trace of the original C runtime.")
              (expected-trace (not (null defs)))))))
 

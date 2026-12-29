@@ -1,0 +1,922 @@
+;;; Build random VNodes and other values, compare nested ones, and run random AMBC through the public C functions of
+;;; am_rt_leaf_s.als and am_vm_leaf_s.als: styles, properties, event bindings, list and scroll extras, strings, literals,
+;;; effects, freezing, full arenas, damaged modules, constants, primitives, calls, traps and small budgets. Most fields
+;;; come from their limits and one step past them.
+;;; Each family hashes every status, trap, remaining budget and, after a success, every byte that the call allocated.
+;;; The pinned digests come from the C that the leaves replaced, the last am_vm.c, run by this same driver.
+;;; Then come single calls at limits that the random ones seldom or never meet, each with its own expected result.
+;;; test_vm_leaf_s.aln builds, links and mutates it. On AArch64 without a libc, where it has no arguments, the app lies in
+;;; memory with the address tag 0xb4 that Android gives its heap. The digests take addresses from their arena's base.
+;;; Usage: vm_value_cases [dump]. Exits with 10 plus the number of the first family that differs, or 19 for a single call.
+
+(import touch_abi :only (abi-off abi-set))
+(import touch_ffi_core :as fc)
+(import touch_bc_builder :as bc)
+(import touch_vnode_helper :as vh)
+
+(extern-c c-exit "exit" ((status i32)) -> void)
+
+;; Slots of the shared test state: generator, sticky error cell, app and execution context.
+(def- rng () -> int !ffi (fc/c-slot-get-u64 2))
+(def- errs () -> int !ffi (fc/c-slot-get-u64 3))
+(def- app () -> int !ffi (fc/c-slot-get-u64 4))
+(def- ctx () -> int !ffi (fc/c-app-ptr (app) 3))
+(def- frame () -> int !ffi (fc/c-app-ptr (app) 4))
+
+;; Next draw below n, and one element of a vector of words or small integers.
+(def- draw ((n i64)) -> i64 !ffi (fc/rng-rand-u32 (rng) n))
+(def- one-of ((xs (vec int))) -> int !ffi (at xs (draw (len xs))))
+(def- some-i64 ((xs (vec i64))) -> i64 !ffi (at xs (draw (len xs))))
+
+;; `a` once in n draws, else `b`.
+(def- pick ((n i64) (a i64) (b i64)) -> i64 !ffi (if (= (draw n) 0) a b))
+(def- pick-word ((n i64) (a int) (b int)) -> int !ffi (if (= (draw n) 0) a b))
+
+;; Words that are no valid integer, or a negative or huge one.
+(def- odd-word () -> int !ffi
+  (one-of (vec 1 9 17 7 18446744073709551608 18446744073709551600 2305843009213693952 9223372036854775808
+               2305843009213693944 16140901064495857664 34359738368 34359738360 17179869184)))
+
+;; An integer at `hi`, one past it, at `lo`, one below, or between them, and rarely no integer at all.
+(def- edge ((lo i64) (hi i64)) -> int !ffi
+  (let ((k (draw 40)))
+    (cond ((= k 0) (fc/val-from-i59 (+ hi 1)))
+          ((= k 1) (fc/val-from-i59 (- lo 1)))
+          ((= k 2) (odd-word))
+          ((< k 12) (fc/val-from-i59 hi))
+          ((< k 22) (fc/val-from-i59 lo))
+          (t (fc/val-from-i59 (+ lo (mod (fc/rng-next-u64 (rng)) (+ 1 (- hi lo)))))))))
+
+;; Build a vector of the words xs.
+(def- fill! ((p int) (i i64) (xs (list int))) -> int !ffi
+  (if (null xs) p (progn (ffi-write-u64 p (* 8 i) (car xs)) (fill! p (+ i 1) (cdr xs)))))
+(def- words ((xs (list int))) -> int (!io !ffi)
+  (let* ((p (fc/xalloc (+ 8 (* 8 (len xs))))) (v (vh/t-mk-vec (ctx) (fill! p 0 xs) (len xs) (errs))))
+    (fc/xfree p)
+    v))
+
+;; A coordinate, which may be auto, and a padding or gap, mostly 0.
+(def- dim () -> int !ffi (pick-word 2 (fc/val-from-i59 -1) (edge 0 536870911)))
+(def- space () -> int !ffi (pick-word 3 0 (edge 0 536870911)))
+
+;; A style vector in AmLayoutStyle field order, rarely of a wrong length.
+(def- style () -> int (!io !ffi)
+  (let* ((big 536870911)
+         (head (list (dim) (dim) (edge 0 (pick 2 big 900)) (edge 0 (pick 2 big 900))
+                     (edge 0 (pick 2 big 900)) (edge 0 (pick 2 big 900)) (space) (space) (space) (space) (space)
+                     (edge 0 4096) (edge 0 4096) (dim)
+                     (edge 0 3) (edge 0 5) (pick-word 2 (fc/val-from-i59 255) (edge 0 3)))))
+    (words (append head (at (vec nil (list (edge 0 63)) (list (edge 0 63)) (if (= (draw 9) 0) (list 0 0) nil)) (draw 4))))))
+
+;; Bytes of a short string: ids, a capital, a space, a NUL, and characters of two bytes.
+(def- texts () -> (vec (list i64))
+  (vec nil (list 109 97 112) (list 97 46 98 45 99 95 57) (list 77 97 112) (list 97 98 32 99 100) (list 120 0 121)
+       (list 195 169 116 195 169)))
+;; A text of n letters.
+(def- long-text ((n i64)) -> int (!io !ffi)
+  (let ((p (fc/xalloc n)))
+    (fc/c-memset p 97 n)
+    (let ((v (vh/t-mk-str-raw (ctx) p n (errs)))) (fc/xfree p) v)))
+(def- text () -> int (!io !ffi) (at-text (draw 7)))
+(def- at-text ((i i64)) -> int (!io !ffi)
+  (let* ((bytes (at (texts) i)) (p (fc/alloc-u8-list (if (null bytes) (list 0) bytes)))
+         (v (vh/t-mk-str-raw (ctx) p (len bytes) (errs))))
+    (fc/xfree p)
+    v))
+
+;; One property pair, mostly of an id that some profile admits, with a value near the limits of 32 bits or of the
+;; id's own range.
+(def- any-prop () -> int (!io !ffi)
+  (let* ((id (some-i64 (vec 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33
+                          64 77 99 100 101 102 103 104 105 106 107 108 109 110 65536 65537)))
+         (small (some-i64 (vec 0 1 2 3 4 5 7 8 15 16 100 255 256 257 400 900 901 4096 4097 5760 5761 10000 65535 65536
+                             536870911 536870912 -1 -5760 -536870912)))
+         (v (cond ((= (draw 12) 0) (odd-word))
+                  ((and (>= id 100) (> (draw 10) 0)) (text))
+                  ((= (draw 8) 0) (one-of (vec 9 17 1)))
+                  ((= (draw 4) 0) (edge -2147483648 (pick 2 4294967295 2147483647)))
+                  (t (fc/val-from-i59 small)))))
+    (vh/t-mk-pair (ctx) (pick-word 80 (odd-word) (fc/val-from-i59 id)) v (errs))))
+
+;; A number property at a limit of its id or one past it.
+(def- limits () -> (vec (vec i64))
+  (vec (vec 1 -2147483648 4294967295) (vec 3 16 4096) (vec 4 100 900) (vec 5 0 536870911) (vec 6 0 536870911) (vec 7 -2147483648 4294967295)
+       (vec 8 0 255) (vec 9 -2147483648 2147483647) (vec 10 0 1) (vec 11 0 1) (vec 12 0 1) (vec 14 0 65535) (vec 15 0 2) (vec 18 0 2)
+       (vec 19 0 256) (vec 20 0 1) (vec 21 0 2) (vec 22 0 7) (vec 23 16 4096) (vec 24 -536870912 536870911) (vec 25 -536870912 536870911)
+       (vec 26 -5760 5760) (vec 27 0 10000) (vec 28 0 3) (vec 29 0 2) (vec 30 0 4) (vec 31 0 4) (vec 32 0 1)))
+(def- limit-prop () -> int (!io !ffi)
+  (let ((r (at (limits) (draw 28))))
+    (vh/t-mk-pair (ctx) (fc/val-from-i59 (at r 0))
+      (fc/val-from-i59 (at (vec (at r 1) (at r 2) (- (at r 1) 1) (+ (at r 2) 1)) (draw 4))) (errs))))
+
+;; The kind or the configuration of a native view, mostly good.
+(def- native-prop ((id i64)) -> int (!io !ffi)
+  (vh/t-mk-pair (ctx) (fc/val-from-i59 id)
+    (cond ((= (draw 6) 0) (text)) ((= id 108) (at-text (pick 2 1 2))) ((= (draw 8) 0) (long-text (pick 2 8192 8193))) (t (at-text (draw 7)))) (errs)))
+
+;; A property with a value that its id admits, so that most vectors of several succeed. Ids repeat now and then.
+(def- good-prop () -> int (!io !ffi)
+  (let ((id (some-i64 (vec 1 2 3 4 5 6 7 8 9 10 11 12 14 15 16 100 101 102 103 104 105 18 19 20 21 22 23 26 30))))
+    (vh/t-mk-pair (ctx) (fc/val-from-i59 id)
+      (cond ((>= id 100) (text))
+            ((or (= id 3) (= id 23)) (fc/val-from-i59 (+ 16 (draw 4081))))
+            ((= id 4) (fc/val-from-i59 (+ 100 (draw 801))))
+            (t (fc/val-from-i59 (+ 1 (draw 1))))) (errs))))
+
+;; An event binding, sometimes to handler 0, which binds nothing, or of event 2 plus 2^32.
+(def- any-bind () -> int (!io !ffi)
+  (vh/t-mk-pair (ctx) (pick-word 12 34359738384 (edge (pick 3 0 2) (pick 3 255 18))) (pick-word 5 0 (edge 1 4294967295)) (errs)))
+(def- good-bind () -> int (!io !ffi)
+  (vh/t-mk-pair (ctx) (fc/val-from-i59 (+ 2 (draw 5))) (pick-word 3 0 (fc/val-from-i59 (+ 1 (draw 99)))) (errs)))
+
+;; An argument: mostly small or extreme integers, else an immediate, string, pair, vector, struct or odd word.
+(def- arg () -> int (!io !ffi)
+  (let ((k (draw 16)))
+    (cond ((< k 5) (fc/val-from-i59 (- (draw 9) 2)))
+          ((< k 8) (edge -288230376151711744 288230376151711743))
+          ((= k 8) (fc/val-from-i59 (- (draw 70) 3)))
+          ((= k 9) (one-of (vec 1 9 17)))
+          ((< k 12) (text))
+          ((= k 12) (vh/t-mk-pair (ctx) (fc/val-from-i59 (draw 9)) (text) (errs)))
+          ((= k 13) (words (list (fc/val-from-i59 (draw 9)) (text))))
+          ((= k 14) (let* ((p (fill! (fc/xalloc 16) 0 (list 8 16)))
+                           (v (fc/c-rt-mk-struct (ctx) (some-i64 (vec 65536 2097153152 2113994752)) p (draw 3) (errs))))
+                      (fc/xfree p)
+                      v))
+          (t (odd-word)))))
+
+;; Struct tags around those reserved for events and effects, and at the limit of 32 bits.
+(def- tag-arg () -> int !ffi
+  (fc/val-from-i59 (some-i64 (vec 0 65536 2097151999 2097152000 2097217535 2113929216 2113994752 4294967295 4294967296 -1))))
+
+;; n values of one kind before acc: 1 properties, 3 bindings, 4 and 5 small integers, 6 nodes, else arguments.
+(def- times ((n i64) (k i64) (acc (list int))) -> (list int) (!io !ffi)
+  (if (= n 0) acc
+    (times (- n 1) k
+           (cons (cond ((= k 1) (good-prop)) ((= k 3) (good-bind)) ((= k 6) (node))
+                       ((= k 4) (edge 1 9)) ((= k 5) (fc/val-from-i59 (draw 300))) (t (arg))) acc))))
+
+;; State of a lazy list or a scroll jump, or a vector of a wrong length.
+(def- extra ((kind i64)) -> int (!io !ffi)
+  (let ((jump (list (edge 0 288230376151711743) (edge 0 4294967295))))
+    (words (cond ((= (draw 12) 0) (times (draw 9) 4 nil))
+                 ((= kind 9) (append (list (edge 1 4294967295) (edge 0 16777216) (edge 16 65536)
+                                           (edge 0 (pick 3 64 32)) (edge 0 (pick 3 64 32))) jump))
+                 (t jump)))))
+
+;; A node without content, or rarely something else.
+(def- node () -> int (!io !ffi)
+  (let* ((p (fill! (fc/xalloc 16) 0 (list 32 (fc/val-from-i59 (draw 99))))) (v (fc/c-rt-mk-vnode (ctx) p 2 (errs))))
+    (fc/xfree p)
+    (pick-word 30 (words nil) v)))
+
+;; Arguments of one VNode in family f: 0 styles, 1 properties, 2 bindings, 3 extras, 4 everything with little room.
+(def- node-args ((f i64)) -> (list int) (!io !ffi)
+  (let* ((kind (cond ((= f 3) (some-i64 (vec 8 8 9 9 9 1 4))) ((= f 0) 1) (t (some-i64 (vec 1 4 5 6 6 8 12 12 0 10 13)))))
+         (mix (= f 4))
+         (many (pick 40 (pick 2 63 64) (draw 6))))
+    (list (pick-word 90 (odd-word) (fc/val-from-i59 kind)) (edge -288230376151711744 288230376151711743)
+          (if (or (= f 1) (and (= f 2) (= kind 12)) (and mix (= (draw 2) 0)))
+            (words (append (if (= kind 12) (append (if (> (draw 6) 0) (list (native-prop 108)) nil) (if (= (draw 2) 0) (list (native-prop 109)) nil)) nil)
+                           (times (if mix (draw 5) many) 1
+                             (cond ((not (= f 1)) nil) ((= (draw 2) 0) (list (limit-prop))) ((> (draw 3) 0) (list (any-prop))) (t nil))))) (fc/k-nil))
+          (if (or (= f 2) (and mix (> (draw 4) 0)))
+            (words (times (pick 40 (pick 2 15 16) (draw 4)) 3 (if (and (= f 2) (> (draw 4) 0)) (list (any-bind)) nil)))
+            (fc/k-nil))
+          (if (and mix (< (draw 3) 2)) (words (times (draw 4) 6 nil)) (fc/k-nil))
+          (if (or (= f 0) (= (draw 3) 0)) (style) (fc/k-nil))
+          (if (or (= f 3) (and mix (= (draw 4) 0))) (extra kind) (fc/k-nil)))))
+
+;; Count a success in slot 5 and return the status.
+(def- count-ok ((rc i64)) -> i64 !ffi (progn (if (= rc 0) (fc/c-slot-inc 5) 0) rc))
+
+;; Fold one word into a digest below 2^31 - 1.
+(def- fold ((h i64) (v int)) -> i64 (mod (+ (* h 1000003) (mod (+ v 18446744073709551616) 4294967291)) 2147483647))
+
+;; Fold the frame words from offset i to n. An address in the frame counts as an offset from its base.
+(def- fold-frame ((h i64) (base int) (i i64) (n i64)) -> i64 !ffi
+  (if (>= i n) h
+    (let* ((w (ffi-read-u64 base i)) (d (- w base)))
+      (fold-frame (fold h (if (and (>= d 0) (< d 16777216)) (+ 4294967296 d) w)) base (+ i 8) n))))
+
+;; Base address of the frame arena.
+(def- frame-base () -> int !ffi (ffi-read-ptr (frame) 0))
+
+;; Build one VNode and fold its status, trap, work and bytes. Family 4 leaves 0 to 400 bytes, or no arena at all.
+(def- node-case ((f i64) (h i64)) -> i64 (!io !ffi)
+  (fc/c-arena-set-used (frame) 0)
+  (fc/c-arena-set-cap (frame) 1048576)
+  (fc/c-ctx-set-trap (ctx) 0)
+  (fc/c-ctx-set-budgets (ctx) 1000 1000000)
+  (fc/wr-i32! (errs) 0 0)
+  (let* ((a (fill! (fc/xalloc 56) 0 (node-args f))) (from (fc/c-arena-used (frame))) (argc (pick 60 (+ 1 (draw 7)) 7)))
+    (fc/require! (= (fc/rd-i32 (errs) 0) 0) "arguments")
+    (fc/c-ctx-set-budgets (ctx) 1000 (pick 30 (draw 8) 5000))
+    (if (= f 4)
+      (progn (fc/c-arena-set-cap (frame) (+ from (* 8 (draw 51))))
+             (if (= (draw 12) 0) (fc/c-ctx-set-arena (ctx) 0) 0)) 0)
+    (let* ((v (fc/c-rt-mk-vnode (ctx) a argc (errs))) (rc (count-ok (fc/rd-i32 (errs) 0))) (to (fc/c-arena-used (frame)))
+           (h1 (fold (fold (fold (fold h rc) (fc/c-ctx-get-trap (ctx))) (fc/c-app-get (app) 47)) (- to from))))
+      (fc/c-ctx-set-arena (ctx) (frame))
+      (fc/xfree a)
+      (if (= rc 0) (fold (fold-frame h1 (frame-base) from to) (- v (frame-base))) (fold h1 v)))))
+
+;; Run cases k to n - 1 of a VNode family.
+(def- node-family ((f i64) (k i64) (n i64) (h i64)) -> i64 (!io !ffi)
+  (if (= k n) h (node-family f (+ k 1) n (node-case f h))))
+
+;; A function of `arity` arguments and `locals` registers with the given code.
+(def- emit-all ((f (pair int i64)) (ws (list i64))) -> i64 (!io !ffi)
+  (if (null ws) (bc/bc-fn-idx f) (progn (bc/bc-emit! f (car ws)) (emit-all f (cdr ws)))))
+(def- func ((b int) (arity i64) (locals i64) (ws (list i64))) -> i64 (!io !ffi)
+  (emit-all (bc/bc-fn b arity locals -1) ws))
+
+;; One function per primitive or string operation, r3 = op(r0..r2), and per other opcode, r3 = op(r0, r1).
+(def- op-fns ((b int) (op i64) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (= i n) n
+    (progn (func b 3 4 (list (bc/enc-abc op 3 0 i) (bc/enc-abc 25 3 0 0))) (op-fns b op (+ i 1) n))))
+(def- reg-fns ((b int) (ops (list i64))) -> i64 (!io !ffi)
+  (if (null ops) 0
+    (progn (func b 3 4 (list (bc/enc-abc (car ops) 3 0 1) (bc/enc-abc 25 3 0 0))) (reg-fns b (cdr ops)))))
+
+;; Load the first n constants into registers.
+(def- load-consts ((i i64) (n i64)) -> (list i64) (if (= i n) nil (cons (bc/enc-ad-u16 2 (+ i 1) i) (load-consts (+ i 1) n))))
+
+;; Add constants of one kind.
+(def- consts ((b int) (kind i64) (xs (list i64))) -> i64 (!io !ffi)
+  (if (null xs) 0 (progn (bc/bc-const b kind (car xs)) (consts b kind (cdr xs)))))
+
+;; Sum r0 down to 0 through a tail call, count down through a call, recurse without end, trap, jump in place,
+;; return a vector of both booleans and two locals that nothing has set, query a struct tag, load -5, branch on an argument,
+;; and call a function that returns a vector of its locals, which nothing has set.
+(def- control-fns ((b int) (n i64)) -> i64 (!io !ffi)
+  (func b 2 5 (list (bc/enc-ad-s16 3 2 0) (bc/enc-abc 17 3 0 2) (bc/enc-ad-s16 22 3 1) (bc/enc-abc 25 1 0 0)
+                    (bc/enc-ad-s16 3 4 1) (bc/enc-abc 6 3 1 0) (bc/enc-abc 7 2 0 4) (bc/enc-call 24 0 2 n)))
+  (func b 1 6 (list (bc/enc-ad-s16 3 2 1) (bc/enc-abc 18 3 0 2) (bc/enc-ad-s16 22 3 1) (bc/enc-abc 25 0 0 0)
+                    (bc/enc-abc 7 4 0 2) (bc/enc-call 23 5 4 (+ n 1)) (bc/enc-abc 6 1 5 0) (bc/enc-abc 25 1 0 0)))
+  (func b 1 2 (list (bc/enc-abc 1 1 0 0) (bc/enc-call 23 0 1 (+ n 2)) (bc/enc-abc 25 0 0 0)))
+  (func b 0 1 (list (bc/enc-ad-s16 26 0 -77)))
+  (func b 0 1 (list (bc/enc-ad-s16 21 0 -1)))
+  (func b 3 9 (list (bc/enc-abc 5 5 1 0) (bc/enc-abc 0 0 0 0) (bc/enc-abc 5 6 0 0) (bc/enc-abc 28 4 5 4) (bc/enc-abc 25 4 0 0)))
+  (func b 1 2 (list (bc/enc-abc 33 1 0 255) (bc/enc-abc 25 1 0 0)))
+  (func b 0 1 (list (bc/enc-ad-s16 3 0 -5) (bc/enc-abc 25 0 0 0)))
+  (func b 1 2 (list (bc/enc-ad-s16 3 1 7) (bc/enc-ad-s16 22 0 1) (bc/enc-abc 25 1 0 0) (bc/enc-abc 25 0 0 0)))
+  (func b 0 3 (list (bc/enc-ad-s16 3 1 9) (bc/enc-ad-s16 3 2 9) (bc/enc-call 23 0 0 (+ n 10)) (bc/enc-abc 25 0 0 0)))
+  (func b 0 3 (list (bc/enc-abc 28 0 1 2) (bc/enc-abc 25 0 0 0))))
+
+;; The test module of 62 functions: entries 0..2, 17 primitives, 8 string operations, 22 other opcodes, one that loads
+;; all constants, and 11 of calls, jumps, locals and single opcodes.
+(def- test-module () -> (pair int i64) (!io !ffi)
+  (let* ((b (bc/bc-new)) (init (bc/bc-fn b 0 1 0)) (upd (bc/bc-fn b 2 8 1)) (view (bc/bc-fn b 1 15 2)))
+    (bc/bc-desc-list! b (list 0 0 0))
+    (bc/bc-set-cap! b 3)
+    (emit-all init (list (bc/enc-abc 4 0 0 0) (bc/enc-abc 25 0 0 0)))
+    (bc/bc-emit-update-id! upd)
+    (bc/bc-emit-box-view! view 1)
+    (consts b 1 (list -1 288230376151711743 -288230376151711744))
+    (consts b 3 (list 0 1 2))
+    (bc/bc-str-bytes b (at (texts) 6))
+    (bc/bc-str-bytes b (at (texts) 4))
+    (op-fns b 35 0 17)
+    (op-fns b 27 0 8)
+    (reg-fns b (list 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 29 30 31 33 1 32 28))
+    (func b 0 9 (append (load-consts 0 8) (list (bc/enc-abc 28 0 1 8) (bc/enc-abc 25 0 0 0))))
+    (control-fns b 51)
+    (let ((out (bc/bc-build b)))
+      (bc/bc-free b)
+      out)))
+
+;; A returned value with its arena's base taken out.
+(def- relative ((v int)) -> int !ffi
+  (let ((a (- v (frame-base))) (b (- v (ffi-read-ptr (fc/c-app-ptr (app) 11) 0))))
+    (cond ((and (>= a 0) (< a 16777216)) (+ 4294967296 a)) ((and (>= b 0) (< b 16777216)) (+ 8589934592 b)) (t v))))
+
+;; A struct type: a free one, one of an event or an effect, or one past the last.
+(def- type-arg () -> int !ffi (fc/val-from-i59 (some-i64 (vec 65537 2097152000 2097152003 2113929216 2113929221 2130706432 4294967295 4294967296 -1))))
+
+;; Arguments that suit an operation: a long text and a part of it with two offsets,
+;; two equal vectors, or a vector or struct with an index.
+(def- fitting-args ((fi i64) (rest (list int))) -> (list int) (!io !ffi)
+  (cond ((= fi 39) (let ((x (wrap 3 40)) (y (wrap 3 40))) (list x y y)))
+   ((< fi 28)
+    (let* ((a (bytes-str (at (raws) (some-i64 (vec 16 16 17 9 2 11 19 19))))) (i (draw 12)) (j (+ i (draw 9))))
+      (if (or (= fi 24) (= fi 27)) (list a (fc/val-from-i59 i) (fc/val-from-i59 j))
+        (let* ((r (fc/c-rt-str-slice (ctx) a 0 (draw 36) (errs))) (b (if (= (fc/rd-i32 (errs) 0) 0) r a)) (swap (= (draw 4) 0)))
+          (fc/wr-i32! (errs) 0 0)
+          (fc/c-ctx-set-trap (ctx) 0)
+          (list (if swap b a) (if swap a b) 8)))))
+   (t (cons (wrap (some-i64 (vec 3 4 5 6 0)) (arg)) (cons (fc/val-from-i59 (- (draw 5) 1)) (cddr rest))))))
+
+;; Call function `fi` on random arguments and fold its status, budgets, depth, result and frame.
+(def- call-case ((fi i64) (h i64)) -> i64 (!io !ffi)
+  (fc/c-arena-set-used (frame) 0)
+  (fc/c-arena-set-cap (frame) 1048576)
+  (fc/c-am-ctx-setup (app) (ctx) (fc/c-app-ptr (app) 9))
+  (fc/c-ctx-set-trap (ctx) 0)
+  (fc/c-ctx-set-depth (ctx) 0)
+  (fc/c-ctx-set-budgets (ctx) 100000 100000)
+  (fc/wr-i32! (errs) 0 0)
+  (let* ((n (cond ((< fi 3) (at (vec 0 2 1) fi)) ((< fi 50) 3) (t (at (vec 0 2 1 1 0 0 3 1 0 1 0 0) (- fi 50)))))
+         (some-args (times n (if (and (>= fi 51) (< fi 53) (> (draw 9) 0)) 5 0) nil))
+         (args (cond ((and (= fi 48) (> (draw 3) 0)) (cons (type-arg) (cdr some-args)))
+                     ((and (>= fi 20) (< fi 50) (= (draw 2) 0)) (fitting-args fi some-args))
+                     ((and (= fi 57) (= (draw 2) 0)) (list (wrap 6 8)))
+                     (t some-args)))
+         (out (fc/xalloc 8)) (a (fill! (fc/xalloc 24) 0 args)))
+    (fc/require! (= (fc/rd-i32 (errs) 0) 0) "call arguments")
+    (fc/c-ctx-set-budgets (ctx) (pick 9 (draw 40) 4000) (pick 9 (draw 6) 4000))
+    (let* ((rc (count-ok (fc/c-am-vm-invoke (app) (fc/c-app-ptr (app) 9) (ctx) fi a (pick 50 (+ n 1) n) out)))
+           (h1 (fold (fold (fold h rc) (fc/c-ctx-get-trap (ctx))) (fc/c-ctx-get-depth (ctx))))
+           (h2 (fold (fold h1 (fc/c-app-get (app) 46)) (fc/c-app-get (app) 47)))
+           (h3 (fold h2 (if (= rc 0) (relative (ffi-read-u64 out 0)) 0))))
+      (fc/xfree a) (fc/xfree out)
+      (fold-frame h3 (frame-base) 0 (fc/c-arena-used (frame))))))
+
+;; Call every function of the module, `n` times over.
+(def- call-family ((k i64) (n i64) (h i64)) -> i64 (!io !ffi)
+  (if (= k n) h (call-family (+ k 1) n (call-case (mod k 62) h))))
+
+;; Load the module after up to two edits and perhaps a cut or four more bytes, mostly resealed, and fold the status. Half of the edits fall in
+;; the header, tables and section lengths, where small values and extremes are likely to matter.
+(def- damage! ((buf int) (n i64) (edits i64)) -> i64 !ffi
+  (if (= edits 0) 0
+    (let ((at-byte (if (= (draw 2) 0) (draw 180) (draw n))))
+      (cond ((= (draw 3) 0) (fc/wr-u8! buf at-byte (fxxor (fc/rd-u8 buf at-byte) (fxshl 1 (draw 8)))))
+            ((= (draw 2) 0) (fc/wr-u8! buf at-byte (pick 2 (draw 5) 255)))
+            ((= (draw 2) 0)
+             (let ((p (fxand at-byte -4))) (fc/wr-u32! buf p (fxand (+ 1 (fc/rd-u32 buf p)) 4294967295))))
+            (t (fc/wr-u32! buf (fxand (draw (- n 8)) -4)
+                           (some-i64 (vec 0 1 7 8 9 12 13 14 65535 65536 65537 524288 2097152 2097153 4294967292 4294967295)))))
+      (damage! buf n (- edits 1)))))
+(def- load-case ((buf int) (src int) (n i64) (h i64)) -> i64 (!io !ffi)
+  (fc/c-memset buf 0 (+ n 4))
+  (fc/c-memcpy buf src (- n 32))
+  (let ((m (cond ((= (draw 8) 0) (- n (draw n))) ((= (draw 16) 0) (+ n 4)) (t n))))
+    (if (>= m 80)
+      (progn
+        (fc/wr-u32! buf 8 m)
+        (damage! buf (- m 32) (draw 3))
+        (bc/bc-rehash! buf m)
+        (if (= (draw 16) 0) (fc/wr-u8! buf (- m 1 (draw 32)) (draw 256)) 0)) 0)
+    (fold h (count-ok (fc/c-am-vm-load-slot (app) (fc/c-app-ptr (app) 9) buf m)))))
+(def- load-family ((buf int) (src int) (n i64) (k i64) (h i64)) -> i64 (!io !ffi)
+  (if (= k 0) h (load-family buf src n (- k 1) (load-case buf src n h))))
+
+;; Load the module with each capability word of cs.
+(def- caps-cases ((buf int) (m int) (n i64) (cs (list i64)) (h i64)) -> i64 (!io !ffi)
+  (if (null cs) h
+    (progn
+      (fc/c-memcpy buf m n)
+      (fc/wr-u32! buf 12 (car cs))
+      (bc/bc-rehash! buf n)
+      (caps-cases buf m n (cdr cs) (fold h (count-ok (fc/c-am-vm-load-slot (app) (fc/c-app-ptr (app) 9) buf n)))))))
+
+;; Verify a module with one string of n bytes, a state of a type and scratch for 4 MiB, so that only the ceiling of the format can refuse it.
+(def- pool-case ((n i64) (type i64) (h i64)) -> i64 (!io !ffi)
+  (let* ((b (bc/bc-new)) (text (fc/xalloc n)) (seen (fc/xalloc 524288)) (view (fc/xalloc 256)))
+    (fc/c-memset text 97 n)
+    (bc/bc-desc-list! b (list type 0 0))
+    (emit-all (bc/bc-fn b 0 1 0) (list (bc/enc-abc 25 0 0 0)))
+    (emit-all (bc/bc-fn b 2 2 1) (list (bc/enc-abc 25 0 0 0)))
+    (emit-all (bc/bc-fn b 1 1 2) (list (bc/enc-abc 25 0 0 0)))
+    (bc/bc-str-raw b text n)
+    (let* ((out (bc/bc-build b)) (rc (fc/c-am-bc-verify-sized (car out) (cdr out) 0 seen 524288 view)))
+      (fc/xfree (car out)) (bc/bc-free b) (fc/xfree view) (fc/xfree seen) (fc/xfree text)
+      (fold h (count-ok rc)))))
+
+;; Pool of values that the value cases draw their operands from.
+(def- pool () -> int !ffi (fc/c-slot-get-u64 6))
+(def- pooled () -> int !ffi (pick-word 40 (odd-word) (ffi-read-u64 (pool) (* 8 (draw 24)))))
+
+;; A word that points into the frame, code string or nursery arena, as an offset in it.
+(def- home ((w int)) -> int !ffi
+  (let ((a (- w (frame-base))) (b (- w (ffi-read-ptr (fc/c-app-ptr (app) 11) 0))) (c (- w (ffi-read-ptr (fc/c-app-ptr (app) 5) 0))))
+    (cond ((and (>= a 0) (< a 16777216)) (+ 4294967296 a)) ((and (>= b 0) (< b 1048576)) (+ 8589934592 b))
+          ((and (>= c 0) (< c 16777216)) (+ 12884901888 c)) (t w))))
+(def- fold-arena ((h i64) (base int) (i i64) (n i64)) -> i64 !ffi
+  (if (>= i n) h (fold-arena (fold h (home (ffi-read-u64 base i))) base (+ i 8) n)))
+
+;; Payloads of native effects: good ones, and ones without a service, with a bad one, without a newline or with a NUL.
+(def- payloads () -> (vec (list i64))
+  (vec (list 109 97 112 10 123 125) (list 97 46 98 45 99 95 57 10) (list 10 97) (list 77 10 97) (list 97 98) (list 97 10 98 0 99)
+       (list 97 32 10 98) (list 48 10 195 169) nil))
+(def- bytes-str ((xs (list i64))) -> int (!io !ffi)
+  (let* ((p (fc/alloc-u8-list (if (null xs) (list 0) xs))) (v (vh/t-mk-str-raw (ctx) p (len xs) (errs))))
+    (fc/xfree p)
+    v))
+
+;; A payload whose service or body has a length at its limit or one past it.
+(def- long-payload () -> int (!io !ffi)
+  (let* ((name (pick 2 64 65)) (body (pick 2 8192 8193)) (p (fc/xalloc 8300)))
+    (fc/c-memset p 97 8300)
+    (fc/wr-u8! p name 10)
+    (let ((v (vh/t-mk-str-raw (ctx) p (+ name (+ 1 (pick 3 0 body))) (errs))))
+      (fc/xfree p)
+      v)))
+
+;; Raw bytes for strings and literals, some of them no UTF-8.
+(def- raws () -> (vec (list i64))
+  (vec nil (list 97) (list 194 128) (list 193 191) (list 224 160 128) (list 224 159 191) (list 237 159 191) (list 237 160 128)
+       (list 239 191 191) (list 240 144 128 128) (list 240 143 191 191) (list 244 143 191 191) (list 244 144 128 128)
+       (list 245 128 128 128) (list 226 130) (list 128) (list 97 98 99 100 101 102 103 104 195 169) (list 240 159 152 128 0 33)
+       (list 226 130 172 226 40 161)
+       (list 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 226 130 172 121 122 97 98 99 100 101 102 103 104 195 169)))
+
+;; One call on pooled values. The result of a string or number query comes back as an integer.
+(def- value-op ((k i64)) -> int (!io !ffi)
+  (let ((c (ctx)) (e (errs)) (a (pooled)) (b (pooled)) (i (- (draw 12) 2)) (j (- (draw 14) 2)))
+    (cond
+      ((< k 3)
+       (let* ((xs (at (raws) (draw 20))) (p (fc/alloc-u8-list (if (null xs) (list 0) xs)))
+              (v (cond ((= k 0) (fc/c-rt-mk-str c (pick-word 20 0 p) (len xs) e))
+                       (t (fc/c-rt-const-str c (draw 15) (pick-word 20 0 p) (len xs) e)))))
+         (fc/xfree p)
+         v))
+      ((= k 3) (fc/c-rt-str-cat c a b e))
+      ((= k 4) (fc/c-rt-str-slice c a i j e))
+      ((= k 5) (fc/c-rt-str-from-int c (some-i64 (vec 0 9 10 99 -1 -10 -99999 288230376151711743 -288230376151711744 288230376151711744 -288230376151711745 1000000000000)) e))
+      ((= k 6) (fc/val-from-i59 (fc/c-rt-str-byte-len c a e)))
+      ((= k 7) (fc/val-from-i59 (fc/c-rt-str-cps c a e)))
+      ((= k 8) (fc/val-from-i59 (fc/c-rt-str-eq c a b e)))
+      ((= k 9) (fc/c-rt-mk-pair c a b e))
+      ((= k 10) (fc/c-rt-car c a e))
+      ((= k 11) (fc/c-rt-cdr c a e))
+      ((< k 14) (fc/c-rt-mk-vec c (pick-word 25 0 (+ (pool) (* 8 (draw 16)))) (draw 9) e))
+      ((= k 14) (fc/c-rt-vec-get c a i e))
+      ((= k 15) (fc/val-from-i59 (fc/c-rt-vec-len c a e)))
+      ((= k 16) (fc/c-rt-vec-set c a i b e))
+      ((= k 17) (fc/c-rt-vec-push c a b e))
+      ((= k 18) (fc/c-rt-vec-slice c a i j e))
+      ((< k 21) (fc/c-rt-mk-struct c (some-i64 (vec 65536 65537 4294967295)) (pick-word 25 0 (+ (pool) (* 8 (draw 16)))) (pick 40 65536 (draw 6)) e))
+      ((= k 21) (fc/c-rt-struct-get c a (pick 9 4294967295 (draw 8)) e))
+      ((= k 22) (fc/val-from-i59 (fc/c-rt-struct-tag-of c a e)))
+      ((= k 23)
+       (let ((pay (cond ((= (draw 3) 0) a) ((= (draw 12) 0) (long-payload)) (t (bytes-str (at (payloads) (draw 9)))))))
+         (if (= (fc/rd-i32 e 0) 0) (fc/c-rt-mk-effect c (pick 2 6 (- (draw 9) 1)) pay e) 1)))
+      ((< k 26) (fc/val-from-i59 (fc/c-rt-val-eq c a (if (= (draw 2) 0) b (fc/c-rt-vec-slice c a 0 (draw 6) e)) e)))
+      ((= k 26) (fc/c-rt-freeze c a e))
+      ((= k 27) (fc/val-from-i59 (fc/c-rt-charge-fuel c (- (draw 9) 2))))
+      ((= k 28) (fc/val-from-i59 (fc/c-rt-enter-fn c)))
+      ((= k 29) (progn (fc/c-rt-leave-fn c) (fc/val-from-i59 (fc/c-ctx-get-depth c))))
+      (t (fc/val-from-i59 (fc/c-rt-const-str-reserve c (+ 11 (draw 3)) (+ (ffi-read-u64 (fc/c-app-ptr (app) 11) 8) (- (draw 3) 1))))))))
+
+;; Run n calls, fold status, trap, budgets and value of each, and keep some values. The first ones fill the nursery.
+(def- value-steps ((n i64) (h i64)) -> i64 (!io !ffi)
+  (if (= n 0)
+    h
+    (progn
+      (if (= n 40) (fc/c-ctx-set-arena (ctx) (fc/c-app-ptr (app) 5)) 0)
+      (if (= n 28) (fc/c-ctx-set-arena (ctx) (frame)) 0)
+      (if (and (= n 12) (= (draw 4) 0)) (fc/c-arena-set-cap (frame) (+ (fc/c-arena-used (frame)) (* 8 (draw 20)))) 0)
+      (if (and (= n 6) (= (draw 8) 0)) (fc/c-ctx-set-arena (ctx) 0) 0)
+      (cond
+        ((= (draw 20) 0) (fc/c-ctx-set-budgets (ctx) (draw 4) (draw 9)))
+        ((= (draw 3) 0) (fc/c-ctx-set-budgets (ctx) 100 5000))
+        (t 0))
+      (if (= (draw 30) 0) (fc/c-ctx-set-depth (ctx) (+ 255 (draw 2))) 0)
+      (fc/wr-i32! (errs) 0 0)
+      (let* ((v (value-op (draw 31))) (rc (count-ok (fc/rd-i32 (errs) 0)))
+             (h1 (fold (fold (fold (fold h rc) (fc/c-ctx-get-trap (ctx))) (fc/c-app-get (app) 46)) (fc/c-app-get (app) 47))))
+        (if (= (draw 2) 0) (fc/c-ctx-set-trap (ctx) 0) 0)
+        (if (= rc 0) (ffi-write-u64 (pool) (* 8 (draw 24)) v) nil)
+        (value-steps (- n 1) (fold h1 (home v)))))))
+
+;; Give the first code slot an empty AOT string table of 12 entries, or a table of another module, then run a program of
+;; 40 calls and fold what it left in the frame and in the string arena.
+(def- value-case ((h i64)) -> i64 (!io !ffi)
+  (let ((strs (fc/c-app-ptr (app) 13)) (arena (fc/c-app-ptr (app) 11)))
+    (fc/c-memset strs 0 128)
+    (fc/c-arena-set-used arena 0)
+    (fc/c-arena-set-used (fc/c-app-ptr (app) 5) 0)
+    (fc/c-arena-set-used (frame) 0)
+    (fc/c-arena-set-cap (frame) 1048576)
+    (fc/c-app-set (app) 29 1)
+    (fc/c-app-set (app) 31 (pick 4 0 1))
+    (fc/c-am-ctx-setup (app) (ctx) (fc/c-app-ptr (app) 9))
+    ;; Every capability, and sometimes the string arenas of both slots in reach.
+    (abi-set "AmExecCtx" "cap_mask" (ctx) (pick 6 0 63))
+    (if (= (draw 9) 0)
+      (progn
+        (ffi-write-ptr (+ (ctx) (abi-off "AmExecCtx" "spaces[0]")) 32 (fc/c-app-ptr (app) 12))
+        (abi-set "AmExecCtx" "nspaces" (ctx) 5))
+      nil)
+    (fc/c-ctx-set-trap (ctx) 0)
+    (fc/c-ctx-set-depth (ctx) 0)
+    (fc/c-ctx-set-budgets (ctx) 100 5000)
+    (fill! (pool) 0 (list 1 9 17 8 0 18446744073709551608 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1))
+    (let ((h1 (value-steps 40 h)))
+      (fc/c-ctx-set-arena (ctx) (frame))
+      (fold-arena (fold-arena h1 (frame-base) 0 (fc/c-arena-used (frame))) (ffi-read-ptr arena 0) 0 (fc/c-arena-used arena)))))
+(def- value-family ((n i64) (h i64)) -> i64 (!io !ffi) (if (= n 0) h (value-family (- n 1) (value-case h))))
+
+;; Put x at one place of a new pair, vector or struct of small integers, by shape 0 to 6.
+(def- wrap ((shape i64) (x int)) -> int (!io !ffi)
+  (cond ((= shape 0) (vh/t-mk-pair (ctx) x 16 (errs)))
+        ((= shape 1) (vh/t-mk-pair (ctx) 16 x (errs)))
+        ((= shape 2) (words (list x)))
+        ((= shape 3) (words (list x 8 24)))
+        ((= shape 4) (words (list 8 x (fc/k-nil))))
+        ((= shape 5) (words (list 8 (fc/k-true) x)))
+        (t (let* ((p (fill! (fc/xalloc 16) 0 (list x 40))) (v (fc/c-rt-mk-struct (ctx) (pick 60 65537 65536) p 2 (errs)))) (fc/xfree p) v))))
+
+;; Nest two values n times in the same random shapes, or in different ones once in a while.
+(def- nest ((n i64) (one i64) (a int) (b int)) -> (pair int int) (!io !ffi)
+  (if (= n 0) (cons a b)
+    (let* ((s (if (>= one 0) one (draw 7))) (q (pick 400 (draw 7) s)))
+      (nest (- n 1) one (wrap s a) (wrap q b)))))
+
+;; Compare two values nested about as deep as equality admits, or a few levels, with enough work or too little.
+(def- equal-case ((h i64)) -> i64 (!io !ffi)
+  (fc/c-arena-set-used (frame) 0)
+  (fc/c-am-ctx-setup (app) (ctx) 0)
+  (fc/c-ctx-set-trap (ctx) 0)
+  (fc/c-ctx-set-budgets (ctx) 100 1000000)
+  (fc/wr-i32! (errs) 0 0)
+  (let* ((leaf (arg)) (r (nest (pick 2 (+ 252 (draw 8)) (draw 12)) (pick 3 (draw 7) -1) leaf (pick-word 4 (arg) leaf))))
+    (fc/c-ctx-set-budgets (ctx) 100 (pick 5 (draw 600) 100000))
+    (fc/wr-i32! (errs) 0 0)
+    (let* ((v (fc/c-rt-val-eq (ctx) (car r) (cdr r) (errs))) (rc (count-ok (fc/rd-i32 (errs) 0))))
+      (fold (fold (fold (fold h v) rc) (fc/c-ctx-get-trap (ctx))) (fc/c-app-get (app) 47)))))
+(def- equal-family ((n i64) (h i64)) -> i64 (!io !ffi) (if (= n 0) h (equal-family (- n 1) (equal-case h))))
+
+;; Digests of the replaced C, by family: styles, properties, bindings, extras, full arenas, calls, damaged or oversized
+;; modules, other values, and equality of nested values.
+(def- pins () -> (vec i64)
+  (vec 1517853393 1457306179 97554485 1480639937 1119199888 944499965 766368964 480079138 18890541))
+
+;; Digest of family f under profile `prof`.
+(def- family ((f i64) (slab int) (size int) (mod1 (pair int i64)) (prof i64) (h i64)) -> i64 (!io !ffi)
+  (let ((app1 (fc/c-am-init-cfg-prof prof 3 slab size (fc/c-slab-preset 1))))
+    (fc/require! (not (= app1 0)) "app")
+    (fc/c-slot-set-u64 4 app1)
+    (fc/c-am-ctx-setup app1 (ctx) (fc/c-app-ptr app1 9))
+    (fc/wr-u32! (rng) 0 (+ 1 f))
+    (fc/wr-u32! (rng) 4 (+ 77 prof))
+    (let ((r (cond ((< f 5) (node-family f 0 3000 h))
+                   ((= f 5)
+                    (fc/require! (= (fc/c-am-vm-load-slot app1 (fc/c-app-ptr app1 9) (car mod1) (cdr mod1)) 0) "load")
+                    (call-family 0 9000 h))
+                   ((= f 7)
+                    (fc/require! (= (fc/c-am-vm-load-slot app1 (fc/c-app-ptr app1 9) (car mod1) (cdr mod1)) 0) "load")
+                    (fc/c-app-set app1 30 12)
+                    (value-family 700 h))
+                   ((= f 8) (equal-family 1200 h))
+                   (t (let* ((buf (fc/xalloc (+ 4 (cdr mod1))))
+                           (h1 (caps-cases buf (car mod1) (cdr mod1) (list 0 1 2 3 4 32 35 64 2147483648) h))
+                           (d (load-family buf (car mod1) (cdr mod1) 4000 (pool-case 2097153 0 (pool-case 2097152 0 (pool-case 8 255 h1))))))
+                        (fc/xfree buf)
+                        d)))))
+      (fc/c-am-destroy app1)
+      r)))
+
+;; A module whose function table is followed by code that would pass for an entry of no arguments and one local at pc 0.
+(def- entry-like-module () -> (pair int i64) (!io !ffi)
+  (let ((b (bc/bc-new)))
+    (bc/bc-desc-list! b (list 0 0 0))
+    (emit-all (bc/bc-fn b 0 1 0) (list 0 0 65536 (bc/enc-abc 4 0 0 0) (bc/enc-abc 25 0 0 0)))
+    (emit-all (bc/bc-fn b 2 2 1) (list (bc/enc-abc 25 0 0 0)))
+    (emit-all (bc/bc-fn b 1 1 2) (list (bc/enc-abc 25 0 0 0)))
+    (let ((out (bc/bc-build b)))
+      (bc/bc-free b)
+      out)))
+
+;; Status of a call of function fi without arguments in the first code slot, or 1 if a refused call left a trace.
+(def- invoke ((fi i64)) -> i64 (!io !ffi)
+  (fc/c-am-ctx-setup (app) (ctx) (fc/c-app-ptr (app) 9))
+  (fc/c-ctx-set-trap (ctx) 0)
+  (fc/c-ctx-set-depth (ctx) 0)
+  (fc/c-ctx-set-budgets (ctx) 100 100)
+  (let* ((out (fc/xalloc 8)) (rc (fc/c-am-vm-invoke (app) (fc/c-app-ptr (app) 9) (ctx) fi 0 0 out))
+         (clean (and (= (fc/c-ctx-get-trap (ctx)) 0) (= (fc/c-app-get (app) 46) 100) (= (ffi-read-u64 out 0) 0))))
+    (fc/xfree out)
+    (if (or (= rc 0) clean) rc 1)))
+
+;; Refused calls: of a slot that never had a function table, so any offset into it would be undefined in C, of the entry
+;; right after the last one, and of a table whose slot is unloaded or has direct code by now.
+(def- invoke-limits () -> str (!io !ffi)
+  (let ((m (entry-like-module)) (slot (fc/c-app-ptr (app) 9)))
+    (cond ((not (= (invoke 3) -1)) "a function of an empty slot")
+          ((not (= (progn (fc/c-app-set (app) 29 1) (fc/c-app-set (app) 31 1) (invoke 3)) -1)) "a function of an AOT slot")
+          ((not (= (fc/c-am-vm-load-slot (app) slot (car m) (cdr m)) 0)) "loading a module")
+          ((not (= (invoke 0) 0)) "the first function")
+          ((not (= (invoke 3) -1)) "the function after the last one")
+          ((not (= (progn (fc/c-app-set (app) 29 0) (invoke 0)) -1)) "a function of an unloaded slot")
+          ((not (= (progn (fc/c-app-set (app) 29 1) (fc/c-app-set (app) 31 1) (invoke 0)) -1)) "bytecode of an AOT slot")
+          (t (fc/xfree (car m)) ""))))
+
+;; Status of a log effect with a payload of n bytes.
+(def- effect-of ((n i64)) -> i64 (!io !ffi)
+  (fc/c-arena-set-used (frame) 0)
+  (fc/c-ctx-set-budgets (ctx) 100 5000)
+  (fc/wr-i32! (errs) 0 0)
+  (let ((pay (long-text n)))
+    (fc/require! (= (fc/rd-i32 (errs) 0) 0) "payload")
+    (fc/c-rt-mk-effect (ctx) 2 pay (errs))
+    (fc/rd-i32 (errs) 0)))
+
+;; Freeze a pair in nursery n, the active one, whose arena id is n + 1. The nursery is read-only, so the pair must stay as
+;; it is while the frame gets a frozen copy.
+(def- freezes-copy ((n i64)) -> bool (!io !ffi)
+  (abi-set "AmApp" "state_active" (app) n)
+  (fc/c-am-ctx-setup (app) (ctx) 0)
+  (fc/c-ctx-set-budgets (ctx) 100 100)
+  (fc/c-arena-set-used (frame) 0)
+  (fc/wr-i32! (errs) 0 0)
+  (fc/c-ctx-set-arena (ctx) (fc/c-app-ptr (app) (+ 5 n)))
+  (let* ((v (vh/t-mk-pair (ctx) 8 16 (errs))) (head (ffi-read-u64 v -6)))
+    (fc/c-ctx-set-arena (ctx) (frame))
+    (let ((w (fc/c-rt-freeze (ctx) v (errs))))
+      (and (= (fc/rd-i32 (errs) 0) 0) (= (mod (/ head 256) 256) (+ n 1)) (= (- w (frame-base)) 6)
+           (= (ffi-read-u64 v -6) head) (= (mod (/ (ffi-read-u64 w -6) 65536) 2) 1)
+           (= (ffi-read-u64 w 2) 8) (= (ffi-read-u64 w 10) 16)))))
+
+;; Status of a type query of a struct whose header claims n payload bytes. The word after the header claims no fields.
+(def- struct-of ((n i64)) -> i64 (!io !ffi)
+  (fc/c-arena-set-used (frame) 16)
+  (ffi-write-u64 (frame-base) 0 (+ 4 (* n 4294967296)))
+  (ffi-write-u64 (frame-base) 8 65536)
+  (fc/wr-i32! (errs) 0 0)
+  (fc/c-rt-struct-tag-of (ctx) (+ (frame-base) 4) (errs))
+  (fc/rd-i32 (errs) 0))
+
+;; Status of a call on an object that this test writes into the frame arena at offset `off`: its header and first word,
+;; with `used` bytes of the arena in use. By op the call asks for the length of a string (0), adds to a vector (1), asks
+;; for its length (2), takes a pair apart (3), asks for the type of a struct (4), or makes a VNode with the object as its
+;; only property (5) or child (6). A list at offset 0 holds the last two.
+(def- on-forged ((op i64) (off i64) (used i64) (head int) (word int)) -> i64 (!io !ffi)
+  (let* ((c (ctx)) (e (errs)) (base (frame-base)) (v (+ base off (at (vec 2 3 3 6 4 6 5) op)))
+         (a (fill! (fc/xalloc 56) 0 (list 0 8 (if (= op 5) (+ base 3) 1) 1 (if (= op 6) (+ base 3) 1) 1 1))))
+    (fc/c-memset base 0 512)
+    (fc/c-arena-set-used (frame) used)
+    (fc/c-ctx-set-budgets c 100 5000)
+    (fc/wr-i32! e 0 0)
+    (ffi-write-u64 base 0 (+ 3 (* 8 4294967296)))
+    (ffi-write-u64 base 8 v)
+    (ffi-write-u64 (+ base off) 0 head)
+    (ffi-write-u64 (+ base off) 8 word)
+    (cond ((= op 0) (fc/c-rt-str-byte-len c v e))
+          ((= op 1) (fc/c-rt-vec-push c v 8 e))
+          ((= op 2) (fc/c-rt-vec-len c v e))
+          ((= op 3) (fc/c-rt-car c v e))
+          ((= op 4) (fc/c-rt-struct-tag-of c v e))
+          (t (fc/c-rt-mk-vnode c a 7 e)))
+    (fc/xfree a)
+    (fc/rd-i32 e 0)))
+
+;; A header is refused for each thing wrong with it: its kind, its arena, a length that ends past the bytes in use or does
+;; not suit the kind, and an address off a word, which gives the value another tag. A frozen object is as good as any.
+(def- forged-ok ((op i64)) -> str (!io !ffi)
+  (let* ((kind (at (vec 2 3 3 6 4 6 5) op)) (size (at (vec 16 16 16 16 16 16 144) op)) (len 4294967296)
+         (word (at (vec 0 8 8 8 (+ 65536 len) 8 0) op)) (head (+ kind (* size len))) (end (+ 72 size))
+         (bad (lambda ((off i64) (used i64) (h int)) -> bool (= (on-forged op off used h word) -1))))
+    (cond ((not (= (on-forged op 64 end head word) 0)) "refused")
+          ((not (= (on-forged op 64 end (+ head 65536) word) 0)) "refused when frozen")
+          ((not (bad 64 end (+ head 1))) "of another kind")
+          ((not (bad 64 end (+ head 256))) "of another arena")
+          ((not (bad 64 (- end 8) head)) "past the end")
+          ((not (bad 64 64 head)) "outside")
+          ((not (bad 68 (+ end 8) head)) "off a word")
+          ((and (> op 0) (not (bad 64 (+ end 8) (- head (* 4 len))))) "of half a word")
+          ((and (> op 2) (not (bad 64 (+ end 8) (- head (* 8 len))))) "too short")
+          (t ""))))
+
+;; Name the first kind of forged object with a wrong verdict, or "".
+(def- forged-calls ((op i64)) -> str (!io !ffi)
+  (if (= op 7) ""
+    (let ((bad (forged-ok op)))
+      (if (equal bad "") (forged-calls (+ op 1)) (cat "forged object of call " (str op) " " bad)))))
+
+;; The second use of a literal finds the first, also in a context that does not name the slot, and an index past the table
+;; is refused even if the word there is not 0. A slot that holds bytecode has no such literals.
+(def- literal-limits () -> str (!io !ffi)
+  (let* ((c (ctx)) (e (errs)) (slot (fc/c-app-ptr (app) 9)) (strs (fc/c-app-ptr (app) 13))
+         (n (fc/c-app-get (app) 6)) (p (fc/alloc-u8-list (list 97 98))) (past (ffi-read-u64 strs (* 8 n))))
+    (fc/c-app-set (app) 29 1)
+    (fc/c-app-set (app) 31 1)
+    (fc/c-memset strs 0 64)
+    (fc/c-arena-set-used (fc/c-app-ptr (app) 11) 0)
+    (fc/c-am-ctx-setup (app) c slot)
+    (fc/c-ctx-set-budgets c 100 5000)
+    (fc/wr-i32! e 0 0)
+    (let* ((v (fc/c-rt-const-str c 3 p 2 e)) (again (fc/c-rt-const-str c 3 p 2 e)))
+      (abi-set "AmExecCtx" "code_slot" c 0)
+      (let* ((unnamed (fc/c-rt-const-str c 3 p 2 e)) (rc (fc/rd-i32 e 0)) (_ (abi-set "AmExecCtx" "code_slot" c slot))
+             (_ (fc/c-app-set (app) 31 0)) (bytecode (fc/c-rt-const-str c 3 p 2 e)))
+        (fc/c-app-set (app) 31 1)
+        (ffi-write-u64 strs (* 8 n) v)
+        (fc/c-rt-const-str c n p 2 e)
+        (ffi-write-u64 strs (* 8 n) past)
+        (fc/xfree p)
+        (cond ((not (and (= rc 0) (= again v))) "a literal made twice")
+              ((not (= unnamed v)) "a literal made twice without a named slot")
+              ((= bytecode v) "a literal of a slot without direct code")
+              ((not (= (fc/rd-i32 e 0) -7)) "a literal past the table")
+              (t ""))))))
+
+;; Statuses of a new pair, vector and string in a frame arena that claims the whole address space and has all of it in
+;; use but one word. The new end would wrap around to a small number.
+(def- wrapped-arena () -> (list i64) (!io !ffi)
+  (let* ((c (ctx)) (e (errs))
+         (status (lambda ((k i64)) -> i64
+                   (progn
+                     (fc/c-arena-set-cap (frame) 18446744073709551615)
+                     (fc/c-arena-set-used (frame) 18446744073709551608)
+                     (fc/c-ctx-set-budgets c 100 5000)
+                     (fc/wr-i32! e 0 0)
+                     (cond ((= k 0) (fc/c-rt-mk-pair c 8 8 e)) ((= k 1) (fc/c-rt-mk-vec c (pool) 1 e)) (t (fc/c-rt-str-from-int c 12 e)))
+                     (fc/rd-i32 e 0))))
+         (rcs (list (status 0) (status 1) (status 2))))
+    (fc/c-arena-set-cap (frame) 1048576)
+    (fc/c-arena-set-used (frame) 0)
+    rcs))
+
+;; Fill buf[i..n) with distinct printable ASCII bytes (33..122).
+(def- fill-ascii ((buf int) (i i64) (n i64)) -> i64 !ffi
+  (if (>= i n) 0 (progn (fc/wr-u8! buf i (+ 33 (mod i 90))) (fill-ascii buf (+ i 1) n))))
+
+;; True when bytes [0..n) at got match expected[0..n).
+(def- same-mem ((got int) (expected int) (i i64) (n i64)) -> bool !ffi
+  (if (>= i n) t (and (= (fc/rd-u8 got i) (fc/rd-u8 expected i)) (same-mem got expected (+ i 1) n))))
+
+;; True when bytes [from..to) at base are all zero.
+(def- zero-mem ((base int) (from i64) (to i64)) -> bool !ffi
+  (if (>= from to) t (and (= (fc/rd-u8 base from) 0) (zero-mem base (+ from 1) to))))
+
+;; Reset frame arena to `used` and clear trap/err with generous budgets.
+(def- reset-turn ((used i64)) -> i64 !ffi
+  (fc/c-arena-set-used (frame) used)
+  (fc/c-arena-set-cap (frame) 1048576)
+  (fc/c-ctx-set-trap (ctx) 0)
+  (fc/c-ctx-set-budgets (ctx) 1000 1000000)
+  (fc/wr-i32! (errs) 0 0)
+  0)
+
+;; Check that an allocation of length `n` matches `buf[0..n)` and has zero trailing padding bytes.
+(def- str-bytes-ok ((v int) (buf int) (n i64)) -> bool !ffi
+  (let* ((obj (- v 2)) (aligned (fxand (+ n 15) -8)))
+    (and (same-mem (+ obj 8) buf 0 n) (zero-mem obj (+ 8 n) aligned))))
+
+;; Check every byte position `pos` in [0..n) for bad UTF-8 (0x80/0xFF), valid 2-byte UTF-8 (0xC3 0xA9)
+;; codepoints, NUL in a native effect body, and equal-length inequality via str_eq and val_eq.
+(def- sweep-pos ((n i64) (pos i64) (buf int) (ebuf int) (base int) (after i64)) -> str !ffi
+  (if (>= pos n) ""
+    (let ((c (ctx)) (e (errs)) (orig (fc/rd-u8 buf pos)))
+      (reset-turn after)
+      (fc/wr-u8! buf pos 128)
+      (fc/c-rt-mk-str c buf n e)
+      (let ((e80 (fc/rd-i32 e 0)))
+        (reset-turn after)
+        (fc/wr-u8! buf pos 255)
+        (fc/c-rt-mk-str c buf n e)
+        (let ((eff (fc/rd-i32 e 0)))
+          (reset-turn after)
+          (fc/wr-u8! buf pos (fxxor orig 1))
+          (let* ((vd (fc/c-rt-mk-str c buf n e)) (ed (fc/rd-i32 e 0))
+                 (sq (fc/c-rt-str-eq c base vd e)) (esq (fc/rd-i32 e 0))
+                 (vq (fc/c-rt-val-eq c base vd e)) (evq (fc/rd-i32 e 0))
+                 (uok (if (>= (+ pos 1) n) t
+                        (let ((next (fc/rd-u8 buf (+ pos 1))))
+                          (reset-turn after)
+                          (fc/wr-u8! buf pos 195)
+                          (fc/wr-u8! buf (+ pos 1) 169)
+                          (let* ((vu (fc/c-rt-mk-str c buf n e)) (eu (fc/rd-i32 e 0))
+                                 (bl (fc/c-rt-str-byte-len c vu e)) (ebl (fc/rd-i32 e 0))
+                                 (cp (fc/c-rt-str-cps c vu e)) (ecp (fc/rd-i32 e 0))
+                                 (ok (and (= eu 0) (= ebl 0) (= ecp 0) (= bl n) (= cp (- n 1)) (str-bytes-ok vu buf n))))
+                            (fc/wr-u8! buf (+ pos 1) next)
+                            ok)))))
+            (fc/wr-u8! buf pos orig)
+            (reset-turn after)
+            (fc/wr-u8! ebuf (+ 8 pos) 0)
+            (let* ((ep (fc/c-rt-mk-str c ebuf (+ 8 n) e)) (eep (fc/rd-i32 e 0))
+                   (_ (fc/c-rt-mk-effect c 6 ep e)) (eex (fc/rd-i32 e 0)))
+              (fc/wr-u8! ebuf (+ 8 pos) orig)
+              (cond ((not (= e80 -24)) (cat "mk_str 0x80 len " (str n) " pos " (str pos)))
+                    ((not (= eff -24)) (cat "mk_str 0xFF len " (str n) " pos " (str pos)))
+                    ((not (and (= ed 0) (= esq 0) (= evq 0) (= sq 0) (= vq 0))) (cat "str_eq diff len " (str n) " pos " (str pos)))
+                    ((not uok) (cat "mk_str/codepoints 2B UTF-8 len " (str n) " pos " (str pos)))
+                    ((not (and (= eep 0) (= eex -1))) (cat "host-text NUL len " (str n) " pos " (str pos)))
+                    (t (sweep-pos n (+ pos 1) buf ebuf base after))))))))))
+
+;; Check utf8-valid directly across [pos..n) by forcing non-ASCII at bytes 0..1 (skipping mk_str's ASCII fast path).
+(def- sweep-utf8-pos ((n i64) (pos i64) (buf int) (after i64)) -> str !ffi
+  (if (>= pos n) ""
+    (let ((orig (fc/rd-u8 buf pos)))
+      (reset-turn after)
+      (fc/wr-u8! buf pos 128)
+      (fc/c-rt-mk-str (ctx) buf n (errs))
+      (let ((rc (fc/rd-i32 (errs) 0)))
+        (fc/wr-u8! buf pos orig)
+        (if (not (= rc -24)) (cat "utf8-valid 0x80 len " (str n) " pos " (str pos))
+          (sweep-utf8-pos n (+ pos 1) buf after))))))
+
+;; Sweep byte length `n` across mk_str copy/padding, equality, codepoints, utf8-valid, and native effect NUL checks.
+(def- sweep-len ((n i64) (buf int) (ebuf int)) -> str !ffi
+  (let ((c (ctx))
+        (e (errs)))
+    (fill-ascii buf 0 n)
+    (fc/c-memset ebuf 97 7)
+    (fc/wr-u8! ebuf 7 10)
+    (fill-ascii (+ ebuf 8) 0 n)
+    (reset-turn 0)
+    (fc/c-memset (frame-base) 165 (+ n 64))
+    (let* ((base (fc/c-rt-mk-str c buf n e))
+           (eb (fc/rd-i32 e 0))
+           (bl (fc/c-rt-str-byte-len c base e))
+           (ebl (fc/rd-i32 e 0))
+           (cp (fc/c-rt-str-cps c base e))
+           (ecp (fc/rd-i32 e 0))
+           (after (fc/c-arena-used (frame)))
+           (copy (fc/c-rt-mk-str c buf n e))
+           (ec (fc/rd-i32 e 0))
+           (sq (fc/c-rt-str-eq c base copy e))
+           (esq (fc/rd-i32 e 0))
+           (vq (fc/c-rt-val-eq c base copy e))
+           (evq (fc/rd-i32 e 0))
+           (clean-pay (fc/c-rt-mk-str c ebuf (+ 8 n) e))
+           (ecp2 (fc/rd-i32 e 0))
+           (_ (fc/c-rt-mk-effect c 6 clean-pay e))
+           (eef (fc/rd-i32 e 0)))
+      (cond
+        ((not (and (= eb 0) (= ebl 0) (= ecp 0) (= bl n) (= cp n) (str-bytes-ok base buf n)))
+         (cat "mk_str ASCII len " (str n)))
+        ((not (and (= ec 0) (= esq 0) (= evq 0) (= sq 1) (= vq 1)))
+         (cat "str_eq same len " (str n)))
+        ((not (and (= ecp2 0) (= eef 0)))
+         (cat "host-text clean len " (str n)))
+        (t
+         (let ((bad (sweep-pos n 0 buf ebuf base after)))
+           (cond
+             ((not (equal bad "")) bad)
+             ((< n 3) "")
+             (t
+              (let ((b0 (fc/rd-u8 buf 0)) (b1 (fc/rd-u8 buf 1)))
+                (fc/wr-u8! buf 0 195)
+                (fc/wr-u8! buf 1 169)
+                (let ((ubad (sweep-utf8-pos n 2 buf after)))
+                  (fc/wr-u8! buf 0 b0)
+                  (fc/wr-u8! buf 1 b1)
+                  ubad))))))))))
+
+;; Step through lengths 0..72 plus 100 and 200 in the byte-position sweep.
+(def- word-loop-step ((n i64) (buf int) (ebuf int)) -> str !ffi
+  (let ((bad (sweep-len n buf ebuf)))
+    (cond ((not (equal bad "")) bad)
+          ((= n 200) "")
+          ((= n 100) (word-loop-step 200 buf ebuf))
+          ((= n 72) (word-loop-step 100 buf ebuf))
+          (t (word-loop-step (+ n 1) buf ebuf)))))
+
+;; Run the byte-position sweep for lengths 0..72 plus 100 and 200.
+(def- word-loop-sweep () -> str (!io !ffi)
+  (fc/c-am-ctx-setup (app) (ctx) 0)
+  (abi-set "AmExecCtx" "cap_mask" (ctx) 63)
+  (let* ((buf (fc/xalloc 208)) (ebuf (fc/xalloc 216)) (res (word-loop-step 0 buf ebuf)))
+    (fc/xfree ebuf)
+    (fc/xfree buf)
+    res))
+
+;; Name the first single call with a wrong result, or "".
+(def- limits-of-calls ((slab int) (size int)) -> str (!io !ffi)
+  (let ((app1 (fc/c-am-init-cfg-prof 2 63 slab size (fc/c-slab-preset 1))))
+    (fc/require! (not (= app1 0)) "app")
+    (fc/c-slot-set-u64 4 app1)
+    (let ((bad (invoke-limits)))
+      (fc/c-am-ctx-setup app1 (ctx) 0)
+      (abi-set "AmExecCtx" "cap_mask" (ctx) 63)
+      (cond ((not (equal bad "")) bad)
+            ((not (= (effect-of 65535) 0)) "the longest payload of an effect")
+            ((not (= (effect-of 65536) -1)) "a longer payload of an effect")
+            ((not (freezes-copy 0)) "freezing in the first nursery")
+            ((not (freezes-copy 1)) "freezing in the second nursery")
+            ((not (= (struct-of 8) 0)) "a struct without fields")
+            ((not (= (struct-of 7) -1)) "a struct too short for its type")
+            ((not (equal (wrapped-arena) (list -7 -7 -7))) "an object in an arena whose end wraps around")
+            (t (let ((forged (forged-calls 0)))
+                 (if (not (equal forged "")) forged
+                   (let ((lit (literal-limits)))
+                     (if (not (equal lit "")) lit (word-loop-sweep))))))))))
+
+;; Run each family under all three profiles against its pin, or print all digests with the number of calls that succeeded.
+(def- run-all ((f i64) (slab int) (size int) (mod1 (pair int i64)) (dump bool)) -> i64 (!io !ffi)
+  (if (= f (len (pins)))
+    (let ((bad (limits-of-calls slab size)))
+      (if (equal bad "") (progn (print "ok") 0) (progn (print (cat "wrong result: " bad)) 19)))
+    (let* ((_ (fc/c-slot-set 5 0))
+           (h (family f slab size mod1 2 (family f slab size mod1 1 (family f slab size mod1 0 7)))))
+      (cond (dump (print (cat (str h) " ok " (str (fc/c-slot-get 5)))) (run-all (+ f 1) slab size mod1 dump))
+            ((= h (at (pins) f)) (run-all (+ f 1) slab size mod1 dump))
+            (t (print (cat "family " (str f) " differs: " (str h))) (+ 10 f))))))
+
+;; Leave through exit, because a program without a libc has nothing to return to.
+(def main () -> i64 (!io !ffi)
+  (let* ((size (fc/c-am-req-bytes)) (slab (fc/c-malloc size)) (top (if (null (sys-argv)) 12970366926827028480 0)))
+    (fc/require! (not (= slab 0)) "slab")
+    (fc/c-memset slab 0 size)
+    (fc/c-slot-set-u64 2 (fc/xalloc 8))
+    (fc/c-slot-set-u64 3 (fc/xalloc 4))
+    (fc/c-slot-set-u64 6 (fc/xalloc 192))
+    (let* ((mod1 (test-module)) (rc (run-all 0 (+ slab top) size mod1 (= (len (sys-argv)) 2))))
+      (fc/xfree (car mod1)) (fc/xfree (pool)) (fc/xfree (errs)) (fc/xfree (rng)) (fc/c-free slab)
+      (c-exit rc)
+      rc)))

@@ -113,8 +113,7 @@
   ;; Core C11 runtime source files linked into every oracle binary.
   (def oracle-core-srcs () -> (list str)
     (list "ext/touch/core/am_reload.c"
-          "ext/touch/core/am_runtime.c"
-          "ext/touch/core/am_vm.c"))
+          "ext/touch/core/am_runtime.c"))
 
   ;; Typed Alien-S leaf specs compiled once per target triple.
   (def- leaf-obj-specs () -> (list (vec str))
@@ -126,6 +125,7 @@
           (vec "am_reload_leaf_s" "ext/touch/core/am_reload_leaf_s.als" "-Os")
           (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.als" "-O2")
           (vec "am_codec_leaf_s" "ext/touch/core/am_codec_leaf_s.als" "-Os")
+          (vec "am_rt_leaf_s" "ext/touch/core/am_rt_leaf_s.als" "-Os")
           (vec "am_runtime_leaf_s" "ext/touch/core/am_runtime_leaf_s.als" "-O2")
           (vec "am_ambp_stream" "ext/touch/core/am_ambp_stream.als" "-Os")))
 

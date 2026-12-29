@@ -68,14 +68,14 @@
                   "--file" (sh/path-join root (cat "ext/touch/core/" file)) "--out-obj" obj)
             (if (equal file "am_anim_abi.als") (list "--allow-fp-simd") nil))))
 
-  ;; True iff `txt` names any hidden leaf symbol: core, runtime, anim, layout, AMDP reload, reconcile, codec or VM verifier.
+  ;; True iff `txt` names any hidden leaf symbol: core, runtime, anim, layout, AMDP reload, reconcile, codec, value runtime or VM.
   ;; The reconcile leaf exports am_rec_s_*; am_reconcile_s_ also guards a rename to the file stem.
   (def- mentions-leaf-sym ((txt str)) -> bool
     (or (s/contains txt "am_core_s_") (s/contains txt "am_prim_") (s/contains txt "am_varlist_")
         (s/contains txt "am_rt_s_") (s/contains txt "am_anim_")
         (s/contains txt "am_layout_s_") (s/contains txt "am_reload_s_")
         (s/contains txt "am_rec_s_") (s/contains txt "am_reconcile_s_")
-        (s/contains txt "am_vm_s_") (s/contains txt "am_codec_s_")))
+        (s/contains txt "am_vm_") (s/contains txt "am_rt_") (s/contains txt "am_codec_s_")))
 
   ;; Build -shared -fPIC .so in one core build mode (plus the anim, codec and layout leaves, and the VM verifier leaf
   ;; outside AOT-only) and verify 0 JUMP_SLOT & 0 exported hidden leaf symbols (see mentions-leaf-sym).
@@ -88,8 +88,7 @@
            (ar (sh/exec-cmd (host-leaf-cmd root "am_anim_abi.als" anim-o) ""))
            (vr (if (and with-vm (fx= (at ar 0) 0)) (sh/exec-cmd (host-leaf-cmd root "am_vm_leaf_s.als" vm-o) "") ar))
            (ext-os (if with-vm (list anim-o vm-o) (list anim-o)))
-           (core (append (list "ext/touch/core/am_runtime.c"
-                               "ext/touch/core/am_vm.c")
+           (core (append (list "ext/touch/core/am_runtime.c")
                          (if with-reload (list "ext/touch/core/am_reload.c") nil)))
            (cpaths (join-paths root core))
            (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden"
@@ -152,7 +151,6 @@
                                           "-Wl,-y,am_prim_sheet_step" "-Wl,-y,am_prim_swipe_step"
                                           "-Wall" "-Wextra" "-Werror" (cat "-I" inc-core)
                                           caller (sh/path-join root "ext/touch/core/am_runtime.c")
-                                          (sh/path-join root "ext/touch/core/am_vm.c")
                                           lib-a "-o" bin) "")
                        r-ar))
                (r-run (if (fx= (at r-cc 0) 0) (sh/exec-cmd (list bin) "") r-cc))

@@ -1,4 +1,4 @@
-;;; Structural equality in Wasm. Mirrors val_eq_rec in am_vm.c, including
+;;; Structural equality in Wasm. Mirrors am_rt_val_eq in am_rt_leaf_s.als, including
 ;;; its work charge before the identity fast path and tail walks of lists.
 ;;; Also the string operators that no shared runtime import offers.
 ;;; Reads cur_ctx from global 3 and cur_err from global 4.

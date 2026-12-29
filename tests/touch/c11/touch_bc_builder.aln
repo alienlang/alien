@@ -148,8 +148,10 @@
              (pool
               (if (fx> need pcap)
                 (let* ((nc (fx+ (fx* need 2) 64))
-                       (np (fc/c-realloc (ffi-read-ptr b 8) nc)))
-                  (fc/require! (not (= np 0)) "bc-str realloc")
+                       (old (ffi-read-ptr b 8))
+                       (np (fc/xalloc nc)))
+                  (if (fx> plen 0) (fc/c-memcpy np old plen) 0)
+                  (fc/xfree old)
                   (ffi-write-ptr b 8 np)
                   (fc/wr-u32! b 80 nc)
                   np)

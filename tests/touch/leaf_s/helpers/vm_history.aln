@@ -1,0 +1,60 @@
+;;; Whole C cores with their leaves for test_vm_leaf_s: the one of this tree, and the last one with am_vm.c, whose files come
+;;; unchanged from Git. The value cases run against both.
+
+(module helpers.vm_history
+  (import sh :as sh)
+  (import str :as s)
+  (import touch.layout_build :as layout-build)
+  (import helpers.vm_support :only (first-failing fail))
+  (export old-core build-core map-list)
+  ;; The last commit with am_vm.c.
+  (def- revision () -> str "c020cb95447bf2410b1e41dffcda356b5c994178")
+
+  ;; Unpack the core of that commit beneath wd and return where, or nil without its history, as in a source archive.
+  (def old-core ((root str) (wd str)) -> (? str) (!exec !fs !fs-ro)
+    (let ((dir (sh/path-join wd "old_core")) (tar (sh/path-join wd "old_core.tar")))
+      (cond ((sh/file-p (sh/path-join dir "ext/touch/core/am_vm.c")) dir)
+            ((not (null (first-failing
+                          (list (list "mkdir" "-p" dir)
+                                (list "git" "-C" root "archive" "-o" tar (revision) "ext/touch/core" "lib/touch")
+                                (list "tar" "-x" "-f" tar "-C" dir))))) nil)
+            (t dir))))
+
+  (def (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+    (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+  ;; Sources of a core: the C files, then the leaves with their levels. Only one of the two trees has am_vm.c, and the other
+  ;; one am_rt_leaf_s.als.
+  (def- present ((src str) (names (list (vec str)))) -> (list (vec str)) !fs-ro
+    (cond ((null names) nil)
+          ((sh/file-p (sh/path-join src (at (car names) 0))) (cons (car names) (present src (cdr names))))
+          (t (present src (cdr names)))))
+  (def- sources () -> (list (vec str))
+    (list (vec "ext/touch/core/am_vm.c" "") (vec "ext/touch/core/am_codec.c" "") (vec "ext/touch/core/am_reload.c" "")
+          (vec "ext/touch/core/am_runtime.c" "")
+          (vec "ext/touch/core/am_vm_leaf_s.als" "-O2") (vec "ext/touch/core/am_rt_leaf_s.als" "-Os")
+          (vec "ext/touch/core/am_codec_leaf_s.als" "-Os") (vec "ext/touch/core/am_reload_leaf_s.als" "-Os")
+          (vec "ext/touch/core/am_reconcile_leaf_s.als" "-O2") (vec "ext/touch/core/am_layout_leaf_s.als" "-O2")
+          (vec "ext/touch/core/am_runtime_leaf_s.als" "-O2") (vec "ext/touch/core/am_ambp_stream.als" "-Os")
+          (vec "lib/touch/am_core_leaf_s.aln" "-O2") (vec "lib/touch/am_core_aot_leaf_s.aln" "-O2")
+          (vec "lib/touch/am_core_reload_leaf_s.aln" "-O2")))
+
+  ;; Compile the core in tree `src` with the compiler of `root` into dir: its objects, or nil after a report. cc is the C
+  ;; compiler with its flags.
+  (def build-core ((root str) (src str) (dir str) (cc (list str)) (target str)) -> (list str) (!io !exec !fs !fs-ro)
+    (let* ((srcs (present src (sources))) (obj-of (lambda ((x (vec str))) -> str (sh/path-join dir (cat (sh/basename (at x 0)) ".o"))))
+           (has-layouts (sh/file-p (sh/path-join src "ext/touch/core/am_layouts.als")))
+           (bad (progn (sh/mkdir-p dir)
+                  (first-failing
+                    (map-list (lambda ((x (vec str))) -> (list str)
+                                (if (equal (at x 1) "")
+                                  (append cc (list "-std=c11" (cat "-I" (sh/path-join src "ext/touch/core")) "-c"
+                                                   (sh/path-join src (at x 0)) "-o" (funcall obj-of x)))
+                                  ;; tagged_sha256.als names the codec leaf by its signature symbol. Wasm32 has none.
+                                  (let ((cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" target (at x 1) "--verify-ir"
+                                                           "--file" (sh/path-join src (at x 0)) "--out-obj" (funcall obj-of x))
+                                                     (if (equal target "wasm32-none") nil (list "--emit-leaf-sigs")))))
+                                    (if has-layouts (layout-build/args src cmd) cmd)))) srcs)))))
+      (if (null bad) (map-list obj-of srcs)
+        (progn (fail (cat "core of " src " for " target ":\n" (at bad 1))) nil))))
+)
