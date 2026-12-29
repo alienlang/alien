@@ -7,6 +7,7 @@
   (import c_core_test_native_policy :as native)
   (import c_core_wb.wb_build :as wb)
   (import c_core_runner.c_core_suite_build)
+  (import posix_cases.leaf :only (c-code-lines hidden-forms))
   (export verify-leaf-elf verify-leaf-macho run-leaf-s-unit-check run-leaf-s-so-vis-check)
 
   ;; Read a little-endian halfword from the object header.
@@ -155,14 +156,37 @@
     (append (c11-cmd cc core-dir (list "-fsyntax-only") (list "-DADM_NO_NATIVE_ENGINE" "-D_GNU_SOURCE"))
             (append (include-args hdrs) (list "-include" "adm_leaf_s.h" "-include" "adm_store.h" src))))
 
+  ;; The adm_codec_s_cpu declaration as --emit-header writes it.
+  (def- codec-cpu-decl () -> str "int64_t adm_codec_s_cpu(int64_t hw);")
+
+  ;; True iff one of the lines xs, trimmed, is exactly that declaration.
+  (def- cpu-decl-line-p ((xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (s/trim (car xs)) (codec-cpu-decl)) t)
+      (t (cpu-decl-line-p (cdr xs)))))
+
+  ;; True iff C text h has that declaration alone on a line outside comments.
+  (def- codec-cpu-decl-p ((h str)) -> bool (cpu-decl-line-p (c-code-lines h)))
+
+  ;; Negative control: count the (before after) forms that hide the declaration in header text h but still pass.
+  (def- commented-cpu-accepted ((h str) (forms (list (list str))) (n i64)) -> i64
+    (if (null forms)
+      n
+      (let ((bad (s/replace-all h (codec-cpu-decl) (cat (car (car forms)) (codec-cpu-decl) (cadr (car forms))))))
+        (commented-cpu-accepted h (cdr forms) (if (codec-cpu-decl-p bad) (fx+ n 1) n)))))
+
   ;; 0 iff the emitted codec header and the private adm_leaf_s.h both carry the exact
-  ;; adm_codec_s_cpu declaration line. A commented or drifted copy doesn't count.
+  ;; adm_codec_s_cpu declaration line in code. A commented, macro-body or drifted copy doesn't count.
   (def- check-codec-cpu ((core-dir str) (codec-hdr str)) -> i64 (!io !fs-ro)
-    (let ((decl "int64_t adm_codec_s_cpu(int64_t hw);"))
-      (if (and (not (null (member decl (s/split-lines (read-file codec-hdr)))))
-               (not (null (member decl (s/split-lines (read-file (sh/path-join core-dir "adm_leaf_s.h")))))))
-        (progn (print "[PASS] adm_codec_s_cpu declaration matches --emit-header") 0)
-        (progn (print-err "[FAIL] adm_codec_s_cpu declaration drifted from --emit-header") 1))))
+    (let* ((leaf-h (read-file (sh/path-join core-dir "adm_leaf_s.h")))
+           (loose (commented-cpu-accepted leaf-h (hidden-forms) 0)))
+      (cond
+        ((not (and (codec-cpu-decl-p (read-file codec-hdr)) (codec-cpu-decl-p leaf-h)))
+         (print-err "[FAIL] adm_codec_s_cpu declaration drifted from --emit-header") 1)
+        ((not (fx= loose 0))
+         (print-err (cat "[FAIL] adm_codec_s_cpu check accepts " (str loose) " of 8 hidden forms")) 1)
+        (t (print "[PASS] adm_codec_s_cpu declaration matches --emit-header (8 hidden forms rejected)") 0))))
 
   ;; Compile one caller TU against the pre-included headers; 0 iff cc accepts it unchanged.
   (def- check-caller-tu ((cc str) (core-dir str) (hdrs (list str)) (src str)) -> i64 (!io !fs-ro !exec)
