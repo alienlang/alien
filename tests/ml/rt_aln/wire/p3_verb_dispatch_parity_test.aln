@@ -1,0 +1,435 @@
+;;; tests/ml/rt_aln/wire/p3_verb_dispatch_parity_test.aln -- Pinned live-daemon verb dispatch snapshot.
+;;; Runner: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln
+;;; Builds ext/ml/rt_aln/wire/cli_entry.aln through builder.runtime_build_pure, spawns the daemon, and
+;;; sends only the requests listed in this file over a real socket. The filename keeps "parity" for
+;;; continuity, but this suite doesn't compare against any other daemon. Every expectation is pinned
+;;; in this file, so the suite catches drift only in the names and sample replies listed here.
+;;; That limit matters. A new verb, or a new unported-verb? entry that isn't listed below, can't be
+;;; detected by these requests. Deleting one of the 22 shadowed names from unported-verb? alone is
+;;; also invisible here, because the CPU dispatcher handles that name first. Full CPU family table
+;;; coverage belongs to tests/ml/rt_aln/cpu/test_cpu_static_dispatch.aln. This file pins wire-level
+;;; routing for its own snapshot, not the whole CPU table and not the structure behind it.
+;;; What's pinned:
+;;; - Core rows and flows: PING, VERSION, SYNC, and INFO (exact, using the paths READY named);
+;;;   ALLOC/FREE/GET/MATMUL zero-argument arity lines; an ARANGE/ADD/GET/RESHAPE/FREE metadata flow;
+;;;   an ALLOC/TBE_FWD/GET flow; and exact one-element ADD and SUB values, read back through
+;;;   INDEX_SELECT bounds, because DOWNLOAD_INLINE returns ERR_UNSUPPORTED from this daemon.
+;;;   TBE_FWD isn't in unported-verb? at all. It's an implemented CPU verb, reached after the core
+;;;   and ST_/GGUF_/CKPT_ routing misses. ARANGE and GEMM are examples of actual shadowed names.
+;;; - The 121 distinct names in sweep-table below, which is the snapshot of the unported-verb? names
+;;;   when this suite was written. With zero arguments, 99 return exactly
+;;;   "ERR <id> 0 ERR_UNSUPPORTED <V> not supported on CPU". The other 22 are also handled by the CPU
+;;;   dispatcher, so each one returns its exact CPU-path argument error instead.
+;;; - Routing and unhandled-name samples, each with its exact reply: LORA_FWD, DORA_FWD,
+;;;   ANN_PQ_CREATE, SAMPLE_GREEDY, STREAM_SYNCHRONIZE, ST_TEARDOWN (twice), ST_OPEN, ST_STAT,
+;;;   GGUF_OPEN, and CKPT_MANIFEST. NO_SUCH_VERB, ST_NOPE, GGUF_NOPE, and CKPT_NOPE also go over the
+;;;   wire. Their prefixes route ST_NOPE, GGUF_NOPE, and CKPT_NOPE into st-dispatch, gg-dispatch, and
+;;;   ck-dispatch, so the exact "ERR_PARSE unknown verb" lines pin those three fallbacks as samples.
+;;; Cleanup has the same honest edge. An outer unwind-protect removes the private build tree when
+;;; building, spawning, or a check fails, and an inner one kills and reaps the daemon once READY
+;;; returns. On success the daemon removes its own session folder. After a failure past READY, that
+;;; folder stays until a later daemon start in the same temporary root sweeps it; the test removes
+;;; only its own build tree, and neither unwind-protect runs if this test process itself is killed.
+;;; To update the snapshot after a deliberate scope change, re-probe the live daemon with the requests
+;;; here and paste the exact replies into this file, then describe any names you added or dropped.
+
+(import builder.runtime_build_pure :as rb)
+(import str :as s)
+(import sh :as sh)
+
+;; Decimal parser for PID output.
+(def- parse-loop ((x str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (parse-loop x (fx+ i 1) n (+ (* acc 10) (fx- (byte x i) 48)))))
+
+;; Test process id via parent shell (no FFI); stable across calls (parent PID).
+(def- test-pid () -> i64 (!exec !try)
+  (let ((r (sh/exec-cmd (list "sh" "-c" "echo $PPID") "")))
+    (if (and (fx= (at r 0) 0) (stringp (at r 1))) (parse-loop (s/trim (at r 1)) 0 (len (s/trim (at r 1))) 0) 1)))
+
+;; PID-based temp dir under /tmp. The caller owns it and removes it with unwind-protect.
+(def- pid-dir ((suffix str)) -> str (!exec !try)
+  (sh/mktemp-dir (cat "p3-verb-" (str (test-pid)) "-" suffix)))
+
+;; Raise with the failed check name.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "p3_verb_dispatch_parity: " label))))
+
+;; Check exact reply text after trimming the trailing LF. Callers put the verb in the label,
+;; so a failure names the verb and shows the complete expected and actual lines.
+(def- expect-line ((label str) (got str) (want str)) -> bool
+  (let ((g (s/rstrip-nl got)))
+    (if (equal g want)
+      t
+      (error (cat "p3_verb_dispatch_parity: " label ": expected " want " got " g)))))
+
+;; Build the daemon through the real Pure builder into the caller's private temp dir.
+;; The caller creates that dir first, which lets its unwind-protect cover build failures too.
+(def- build-daemon ((tmp str)) (!fs !fs-ro !exec !try)
+  (let* ((out (sh/path-join tmp "alien-ml-rt")) (r (rb/build-daemon out nil)))
+    (if (not (eq (car r) 'err))
+      (let ((exe (sh/realpath out)))
+        (check "build-daemon ok" (eq (car r) 'ok))
+        (check "build-daemon path" (stringp exe))
+        (check "build-daemon private" (s/starts-with (or exe "") tmp))
+        (or exe "."))
+      (error (cdr r)))))
+
+;; Spawn the daemon on the CPU backend and read its READY handshake line.
+;; A malformed READY still gets reaped; never delete any path parsed from daemon output.
+(def- spawn-argv ((argv (list str))) (!fs-ro !exec !try)
+  (let ((sp (xa-try (lambda () (proc-spawn-pgrp argv)))))
+    (if (not (eq (at sp 0) 'ok))
+      (error (cat "proc-spawn failed: " (str (at sp 1))))
+      (let* ((proc (at sp 1))
+             (rl (xa-try (lambda () (proc-read-line proc)))))
+        (if (or (not (eq (at rl 0) 'ok)) (null (at rl 1)))
+          (progn (reap-fail proc) (error "failed to read READY line"))
+          (let ((parts (s/split-ws (s/trim (at rl 1)))))
+            (if (and (fx= (len parts) 4) (equal (nth 0 parts) "READY") (equal (nth 3 parts) "cpu"))
+              (cons proc parts)
+              (progn
+                (reap-fail proc)
+                (error (cat "p3_verb_dispatch_parity: READY: expected READY <sock> <folder> cpu got "
+                         (s/trim (at rl 1))))))))))))
+
+;; Send one framed V1 line and read one reply line.
+(def- rpc ((fd i64) (msg str)) (!net !try)
+  (let ((w (xa-try (lambda () (unix-write-bounded fd (cat msg "\n") 30000)))))
+    (if (or (not (eq (at w 0) 'ok)) (null (at w 1)))
+      (error (cat "write failed: " (str (at w 1))))
+      (let ((r (xa-try (lambda () (unix-read-line-bounded fd 16777216 30000)))))
+        (if (or (not (eq (at r 0) 'ok)) (null (at r 1)))
+          (error (cat "read failed for " msg " : " (str (at r 1))))
+          (at r 1))))))
+
+;; Send one V1 request whose tail starts with the verb. The sweep and the flows after it use this.
+(def- rpc-id ((fd i64) (id i64) (tail str)) (!net !try)
+  (rpc fd (cat "V1 " (str id) " " tail)))
+
+;; Connect over the daemon socket from the READY line.
+(def- connect-sock ((sock str)) (!net !try)
+  (let ((c (xa-try (lambda () (unix-connect sock)))))
+    (if (or (not (eq (at c 0) 'ok)) (null (at c 1)))
+      (error (cat "unix-connect failed: " (str (at c 1))))
+      (at c 1))))
+
+;; Parse an OK payload token at a position. A failure names the verb in the label and shows the
+;; actual line, which is usually enough to tell a routing miss from a handler error at a glance.
+(def- ok-tok ((label str) (line str) (idx i64)) -> str
+  (let* ((g (s/rstrip-nl line)) (toks (s/split-ws (s/trim g))))
+    (if (and (fx> (len toks) idx) (equal (nth 0 toks) "OK"))
+      (nth idx toks)
+      (error (cat "p3_verb_dispatch_parity: " label ": expected OK token " (str idx) " got " g)))))
+
+;; Reap the daemon on any failure so the runner never hangs.
+(def- reap-fail ((proc any)) -> bool (!exec !try)
+  (progn
+    (xa-try (lambda () (proc-kill-pgrp proc)))
+    (xa-try (lambda () (proc-wait proc)))
+    t))
+
+;; Kill and reap the daemon process group. Never rm-rf a path parsed from daemon stdout;
+;; on normal SHUTDOWN the daemon removes its own session folder cleanly.
+(def- cleanup-daemon ((proc any)) -> bool (!exec !try)
+  (reap-fail proc))
+
+;; The 121-name snapshot table: (verb . rest) pairs where a nil rest means the exact
+;; ERR_UNSUPPORTED line and a string rest means that exact CPU-path rest. The sweep probes
+;; these names and no others, so it says nothing about a name that isn't listed here.
+(def- sweep-table () -> (list (pair str any))
+  (list
+    (cons "ARANGE" "ERR_PARSE wrong number of ARANGE args: 0")
+    (cons "BMM" "ERR_INVALID_ARG expected BMM a b batch-or-auto M N K ta tb [alpha [beta c]]")
+    (cons "CAST" "ERR_PARSE wrong number of CAST args: 0")
+    (cons "CONCAT2" "ERR_PARSE wrong number of CONCAT2 args: 0")
+    (cons "COPY_STRIDED" "ERR_PARSE wrong number of COPY_STRIDED args: 0")
+    (cons "DYN_EMB_CREATE" "ERR_PARSE DYN_EMB_CREATE expects 6 args: <max_rows> <dim> <dtype> <evict_policy> <init_scale> <seed>")
+    (cons "DYN_EMB_DESTROY" "ERR_PARSE DYN_EMB_FREE expects 1 handle")
+    (cons "DYN_EMB_EVICT" "ERR_PARSE DYN_EMB_EVICT expects 2 args: <h> <count>")
+    (cons "DYN_EMB_INSERT" "ERR_PARSE DYN_EMB_IMPORT expects 3 args: <h> <keys_h> <weights_h>")
+    (cons "DYN_EMB_LOOKUP" "ERR_PARSE DYN_EMB_LOOKUP expects 5 args plus optional sample weights handle")
+    (cons "EW_BINARY" "ERR_PARSE wrong number of EW_BINARY args: 0")
+    (cons "EW_TERNARY" "ERR_PARSE wrong number of EW_TERNARY args: 0")
+    (cons "EW_UNARY" "ERR_PARSE wrong number of EW_UNARY args: 0")
+    (cons "FILL" "ERR_PARSE wrong number of FILL args: 0")
+    (cons "FILL_RAND" "ERR_PARSE wrong number of FILL_RAND args: 0")
+    (cons "GATHER" "ERR_PARSE wrong number of GATHER args: 0")
+    (cons "GEMM" "ERR_INVALID_ARG expected GEMM a b M N K ta tb [alpha [beta c]]")
+    (cons "INTERACT_DOT_BWD" "ERR_INVALID_ARG INTERACT_DOT_BWD invalid argument count")
+    (cons "INTERACT_DOT_FWD" "ERR_INVALID_ARG INTERACT_DOT_FWD invalid argument count")
+    (cons "PAGED_ATTN_DECODE" "ERR_INVALID_ARG PAGED_ATTN_DECODE expects six handles, six dimensions, scale and optional part_blocks")
+    (cons "REDUCE_AXIS" "ERR_PARSE wrong number of REDUCE_AXIS args: 0")
+    (cons "SCATTER_ADD" "ERR_PARSE wrong number of SCATTER_ADD args: 0")
+(cons "SLOT_INFO" nil)
+(cons "SET_TF32" nil)
+(cons "SET_DETERMINISTIC" nil)
+(cons "SET_PLAN_CGRAPH" nil)
+(cons "PLAN_RUN" nil)
+(cons "PLAN_CREATE" nil)
+(cons "PLAN_CREATE_INLINE" nil)
+(cons "PLAN_PROFILE" nil)
+(cons "PLAN_DECODE_GREEDY" nil)
+(cons "PLAN_FREE" nil)
+(cons "PLAN_INFO" nil)
+(cons "PLAN_CG_PATCH" nil)
+(cons "BMM_EX" nil)
+(cons "QGEMM" nil)
+(cons "EW_CHAIN" nil)
+(cons "GEMV_ROWS" nil)
+(cons "QUANT_PACK_W" nil)
+(cons "QUANT_PACK_S" nil)
+(cons "QUANT_MATMUL" nil)
+(cons "QD_PACK_W" nil)
+(cons "QD_PACK_S" nil)
+(cons "FILE_READ" nil)
+(cons "QD_QUANTIZE" nil)
+(cons "QGATHER" nil)
+(cons "PAGED_ATTN" nil)
+(cons "EMBEDDING_BAG" nil)
+(cons "EMBEDDING_BAG_BWD" nil)
+(cons "ROWWISE_ADAGRAD_STATE" nil)
+(cons "ROWWISE_ADAGRAD_PARAM" nil)
+(cons "JAGGED_TO_PADDED" nil)
+(cons "PADDED_TO_JAGGED" nil)
+(cons "ARGSORT" nil)
+(cons "TOPK_F32" nil)
+(cons "BUCKETIZE" nil)
+(cons "UNIQUE_CONSECUTIVE" nil)
+(cons "HSTU_ATTN_FWD" nil)
+(cons "HSTU_ATTN_BWD" nil)
+(cons "CUDA_VEC_BIN" nil)
+(cons "CUDA_VEC_BCAST" nil)
+(cons "CUDA_VEC_UNARY" nil)
+(cons "CUDA_TRIL_MASK" nil)
+(cons "CUDA_COPY_STRIDED_F32" nil)
+(cons "CUDA_COPY_STRIDED_INTO_F32" nil)
+(cons "CUDA_REDUCE_ROW_F32" nil)
+(cons "CUDA_SOFTMAX_ROW_F32" nil)
+(cons "GEMM_EPI" nil)
+(cons "LAYERNORM_FWD" nil)
+(cons "LAYERNORM_BWD" nil)
+(cons "BATCH_RUN" nil)
+(cons "BATCH_INLINE" nil)
+(cons "DIST_ALLREDUCE" nil)
+(cons "DIST_BROADCAST" nil)
+(cons "DIST_ALL_TO_ALL_V" nil)
+(cons "DIST_ALLTOALLV_QUANT" nil)
+(cons "DIST_INIT" nil)
+(cons "DIST_ALLREDUCE_SLICE" nil)
+(cons "DIST_ALLGATHER" nil)
+(cons "DIST_REDUCESCATTER" nil)
+(cons "DIST_BARRIER" nil)
+(cons "DIST_DESTROY" nil)
+(cons "DIST_SEND" nil)
+(cons "DIST_P2P_AR_FREE" nil)
+(cons "DIST_SENDRECV" nil)
+(cons "KERNEL_LOAD" nil)
+(cons "KERNEL_LAUNCH" nil)
+(cons "KERNEL_LIST" nil)
+(cons "CGRAPH_BEGIN" nil)
+(cons "CGRAPH_END" nil)
+(cons "SHM_INIT" nil)
+(cons "SHM_ENTER" nil)
+(cons "SHM_DETACH" nil)
+(cons "STREAM_CREATE" nil)
+(cons "EPOCH_PUSH" nil)
+(cons "EPOCH_POP" nil)
+(cons "EPOCH_KEEP" nil)
+(cons "KV_POOL_ALLOC" nil)
+(cons "KV_POOL_APPLY" nil)
+(cons "RESET_PEAK" nil)
+(cons "UPLOAD" nil)
+(cons "UPLOAD_INLINE" nil)
+(cons "DOWNLOAD" nil)
+(cons "DOWNLOAD_INLINE" nil)
+(cons "EXT_MULTI" nil)
+(cons "ADAMW_MULTI_STEP" nil)
+(cons "ADAMW_AMP_MULTI_STEP" nil)
+(cons "BLOB_ALLOC" nil)
+(cons "BLOB_ACK" nil)
+(cons "CU_POOL_TRIM" nil)
+(cons "CU_POOL_CAP" nil)
+(cons "CU_POOL_STATS" nil)
+(cons "FP8_LT_PREPARE" nil)
+(cons "FP8_LT_GEMM" nil)
+(cons "FP8_QUANT_BF16" nil)
+(cons "FP8_RESIDUAL_RMSNORM_BF16" nil)
+(cons "FP8_SWIGLU_BF16" nil)
+(cons "OPTIM_STEP" nil)
+(cons "OPTIM_ADAM_STEP" nil)
+(cons "OPTIM_SGD_STEP" nil)
+(cons "SAMPLE_TOPK_TOPP" nil)))
+
+;; Reject a duplicated snapshot name before probing anything. Counts alone can't do this,
+;; because a duplicate that replaces another name leaves both counts exactly where they were.
+(def- check-distinct ((table (list (pair str any))) (seen (map str bool))) -> bool
+  (if (null table)
+    t
+    (let ((verb (car (car table))))
+      (check (cat "snapshot name listed twice: " verb) (null (get-or seen verb nil)))
+      (check-distinct (cdr table) (put seen verb t)))))
+
+;; Sweep the listed names with zero arguments: nil-rest names must read the exact
+;; ERR_UNSUPPORTED line, and string-rest names must read their exact CPU-path line.
+;; Distinctness plus the 99 and 22 counts pin this table's own shape. They can't see a
+;; name the daemon gained after the snapshot was taken. Returns the next request id.
+(def- sweep-unported ((fd i64) (id i64)) -> i64 (!io !net !try)
+  (let* ((table (sweep-table))
+         (_distinct (check-distinct table (map)))
+         (tally (sweep-each fd table id 0 0)))
+    (check "listed unsupported count" (fx= (car tally) 99))
+    (check "listed shadowed count" (fx= (cdr tally) 22))
+    (fx+ id 121)))
+
+;; Probe each listed name in turn, with the verb itself as the failure label. Returns both counts.
+(def- sweep-each ((fd i64) (table (list (pair str any))) (id i64) (n-unsup i64) (n-shadow i64)) -> (pair i64 i64) (!net !try)
+  (if (null table)
+    (cons n-unsup n-shadow)
+    (let ((verb (car (car table))) (rest (cdr (car table))))
+      (if (null rest)
+        (progn
+          (expect-line (cat verb " listed unsupported")
+            (rpc-id fd id verb)
+            (cat "ERR " (str id) " 0 ERR_UNSUPPORTED " verb " not supported on CPU"))
+          (sweep-each fd (cdr table) (fx+ id 1) (fx+ n-unsup 1) n-shadow))
+        (progn
+          (expect-line (cat verb " listed shadowed")
+            (rpc-id fd id verb)
+            (cat "ERR " (str id) " 0 " rest))
+          (sweep-each fd (cdr table) (fx+ id 1) n-unsup (fx+ n-shadow 1)))))))
+
+;; Free each handle, checking every exact reply. Returns the next request id.
+(def- free-each ((fd i64) (handles (list str)) (id i64)) -> i64 (!net !try)
+  (if (null handles)
+    id
+    (progn
+      (expect-line (cat "FREE " (car handles))
+        (rpc-id fd id (cat "FREE " (car handles)))
+        (cat "OK " (str id)))
+      (free-each fd (cdr handles) (fx+ id 1)))))
+
+;; Pin ADD and SUB values, not just their metadata. The one-element results become indices,
+;; because INDEX_SELECT checks every index against the table size. A result that fits a table
+;; of 10 and falls out of a table of 9 can only be 9, and the 6 and 5 pair pins SUB at 5.
+;; Wiring ADD to subtraction, or SUB to addition, therefore fails one of these four probes.
+;; Returns the next request id.
+(def- check-add-sub ((fd i64) (id i64)) -> i64 (!net !try)
+  (let* ((a (ok-tok "ARANGE i64 7 8" (rpc-id fd id "ARANGE i64 7 8") 2))
+         (b (ok-tok "ARANGE i64 2 3" (rpc-id fd (fx+ id 1) "ARANGE i64 2 3") 2))
+         (add (ok-tok "ADD" (rpc-id fd (fx+ id 2) (cat "ADD " a " " b)) 2))
+         (sub (ok-tok "SUB" (rpc-id fd (fx+ id 3) (cat "SUB " a " " b)) 2))
+         (t10 (ok-tok "ONES f32 10" (rpc-id fd (fx+ id 4) "ONES f32 10") 2))
+         (t9 (ok-tok "ONES f32 9" (rpc-id fd (fx+ id 5) "ONES f32 9") 2))
+         (t6 (ok-tok "ONES f32 6" (rpc-id fd (fx+ id 6) "ONES f32 6") 2))
+         (t5 (ok-tok "ONES f32 5" (rpc-id fd (fx+ id 7) "ONES f32 5") 2))
+         (sel-add (ok-tok "INDEX_SELECT ADD result in 10"
+                    (rpc-id fd (fx+ id 8) (cat "INDEX_SELECT " t10 " 0 " add)) 2))
+         (_add-oob (expect-line "INDEX_SELECT ADD result in 9"
+                     (rpc-id fd (fx+ id 9) (cat "INDEX_SELECT " t9 " 0 " add))
+                     (cat "ERR " (str (fx+ id 9)) " 0 OOB index_select index out of bounds")))
+         (sel-sub (ok-tok "INDEX_SELECT SUB result in 6"
+                    (rpc-id fd (fx+ id 10) (cat "INDEX_SELECT " t6 " 0 " sub)) 2))
+         (_sub-oob (expect-line "INDEX_SELECT SUB result in 5"
+                     (rpc-id fd (fx+ id 11) (cat "INDEX_SELECT " t5 " 0 " sub))
+                     (cat "ERR " (str (fx+ id 11)) " 0 OOB index_select index out of bounds"))))
+    (expect-line "GET INDEX_SELECT ADD result"
+      (rpc-id fd (fx+ id 12) (cat "GET " sel-add))
+      (cat "OK " (str (fx+ id 12)) " " sel-add " 0 1 4"))
+    (expect-line "GET INDEX_SELECT SUB result"
+      (rpc-id fd (fx+ id 13) (cat "GET " sel-sub))
+      (cat "OK " (str (fx+ id 13)) " " sel-sub " 0 1 4"))
+    (free-each fd (list sel-sub sel-add t5 t6 t9 t10 sub add b a) (fx+ id 14))))
+
+;; Spawn one daemon and run every pinned request against it. On success the daemon removes
+;; its own session folder. After a failure past READY, the unwind-protect kills and reaps
+;; the daemon while that folder stays until a later daemon start in the same temporary root
+;; sweeps it; the test removes only its own build tree.
+(def- serve-checks ((exe str)) -> i64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((spq (spawn-argv (list exe "--backend" "cpu"))) (proc (car spq))
+         (parts (cdr spq)) (sock (nth 1 parts)) (folder (nth 2 parts)))
+    (unwind-protect
+      (let ((fd (connect-sock sock)))
+        (expect-line "PING" (rpc fd "V1 1 PING") "OK 1 PONG")
+        (expect-line "VERSION" (rpc fd "V1 2 VERSION") "OK 2 1.0.0")
+        (expect-line "INFO" (rpc fd "V1 3 INFO")
+          (cat "OK 3 backend=cpu cpu=1 cuda=0 session_dir=" folder " cache_dir=" folder " sock=" sock))
+        (expect-line "SYNC" (rpc fd "V1 4 SYNC") "OK 4")
+        (expect-line "ALLOC arity" (rpc fd "V1 5 ALLOC") "ERR 5 0 ERR_PARSE bad ALLOC args")
+        (expect-line "FREE arity" (rpc fd "V1 6 FREE") "ERR 6 0 ERR_PARSE FREE expects 1 handle")
+        (expect-line "GET arity" (rpc fd "V1 7 GET") "ERR 7 0 ERR_PARSE GET expects 1 handle")
+        (expect-line "MATMUL arity" (rpc fd "V1 8 MATMUL") "ERR 8 0 ERR_PARSE MATMUL expects a b")
+        ;; A metadata flow through implemented CPU samples. Exact ADD and SUB values come later.
+        (let* ((ha (ok-tok "ARANGE f32 1 5" (rpc fd "V1 9 ARANGE f32 1 5") 2))
+               (hb (ok-tok "ARANGE f32 5 9" (rpc fd "V1 10 ARANGE f32 5 9") 2))
+               (add (ok-tok "ADD f32" (rpc fd (cat "V1 11 ADD " ha " " hb)) 2)))
+          (check "ADD handle" (and (stringp add) (not (equal add "")) (not (equal add "0"))))
+          (expect-line "GET ADD result" (rpc fd (cat "V1 12 GET " add)) (cat "OK 12 " add " 0 4 16"))
+          (let ((hr (ok-tok "RESHAPE" (rpc fd (cat "V1 13 RESHAPE " add " 2,2")) 2)))
+            (expect-line "GET RESHAPE result" (rpc fd (cat "V1 14 GET " hr)) (cat "OK 14 " hr " 0 4 16"))
+            (expect-line "FREE RESHAPE result" (rpc fd (cat "V1 15 FREE " hr)) "OK 15"))
+          (expect-line "FREE ADD result" (rpc fd (cat "V1 16 FREE " add)) "OK 16")
+          (expect-line "FREE ARANGE a" (rpc fd (cat "V1 17 FREE " ha)) "OK 17")
+          (expect-line "FREE ARANGE b" (rpc fd (cat "V1 18 FREE " hb)) "OK 18"))
+        ;; TBE_FWD isn't in unported-verb?. This flow samples it as an implemented CPU verb.
+        (let* ((w (ok-tok "ALLOC TBE_FWD weights" (rpc fd "V1 19 ALLOC f32 0") 2))
+               (ro (ok-tok "ALLOC TBE_FWD row offsets" (rpc fd "V1 20 ALLOC i64 2") 2))
+               (ix (ok-tok "ALLOC TBE_FWD indices" (rpc fd "V1 21 ALLOC i32 0") 2))
+               (bo (ok-tok "ALLOC TBE_FWD bag offsets" (rpc fd "V1 22 ALLOC i64 2") 2))
+               (h (ok-tok "TBE_FWD" (rpc fd (cat "V1 23 TBE_FWD " w " " ro " " ix " " bo " none 0 1 1 0")) 2)))
+          (check "TBE_FWD handle" (and (stringp h) (not (equal h "")) (not (equal h "0"))))
+          (expect-line "GET TBE_FWD result" (rpc fd (cat "V1 24 GET " h)) (cat "OK 24 " h " 0 0 0"))
+          (expect-line "FREE TBE_FWD result" (rpc fd (cat "V1 25 FREE " h)) "OK 25")
+          (expect-line "FREE TBE_FWD weights" (rpc fd (cat "V1 26 FREE " w)) "OK 26")
+          (expect-line "FREE TBE_FWD row offsets" (rpc fd (cat "V1 27 FREE " ro)) "OK 27")
+          (expect-line "FREE TBE_FWD indices" (rpc fd (cat "V1 28 FREE " ix)) "OK 28")
+          (expect-line "FREE TBE_FWD bag offsets" (rpc fd (cat "V1 29 FREE " bo)) "OK 29"))
+        ;; Three implemented CPU samples return their exact handler errors with zero arguments.
+        (expect-line "LORA_FWD" (rpc fd "V1 30 LORA_FWD") "ERR 30 0 ERR_INVALID_ARG wrong LoRA forward argument count")
+        (expect-line "DORA_FWD" (rpc fd "V1 31 DORA_FWD") "ERR 31 0 ERR_INVALID_ARG wrong DORA_FWD argument count")
+        (expect-line "ANN_PQ_CREATE" (rpc fd "V1 32 ANN_PQ_CREATE") "ERR 32 0 ERR_PARSE ANN_PQ_CREATE expects type metric d [k=v...]")
+        ;; Two unhandled-name samples return the unknown-verb line, not ERR_UNSUPPORTED.
+        (expect-line "SAMPLE_GREEDY" (rpc fd "V1 33 SAMPLE_GREEDY") "ERR 33 0 ERR_PARSE unknown verb")
+        (expect-line "STREAM_SYNCHRONIZE" (rpc fd "V1 34 STREAM_SYNCHRONIZE") "ERR 34 0 ERR_PARSE unknown verb")
+        ;; Owner-routing samples. The fallback samples for these three owners come after the sweep.
+        (expect-line "ST_TEARDOWN" (rpc fd "V1 35 ST_TEARDOWN") "OK 35")
+        (expect-line "ST_TEARDOWN arity" (rpc fd "V1 36 ST_TEARDOWN x") "ERR 36 0 ERR_PARSE ST_TEARDOWN takes no args")
+        (expect-line "ST_OPEN arity" (rpc fd "V1 37 ST_OPEN") "ERR 37 0 ERR_PARSE ST_OPEN: expected 1 arguments")
+        (expect-line "ST_STAT" (rpc fd "V1 38 ST_STAT") "OK 38 open_files=0 open_writers=0 tensors_loaded=0 bytes_loaded=0 load_ms=0.000 load_gbps=0.000 bytes_saved=0 pinned_bytes=0")
+        (expect-line "GGUF_OPEN arity" (rpc fd "V1 39 GGUF_OPEN") "ERR 39 0 ERR_INVALID_ARG GGUF_OPEN path")
+        (expect-line "CKPT_MANIFEST arity" (rpc fd "V1 40 CKPT_MANIFEST") "ERR 40 0 ERR_INVALID_ARG expected a checkpoint path")
+        ;; Probe the 121 listed names, pin ADD and SUB values, and finish with the fallback samples.
+        (let* ((after-sweep (sweep-unported fd 41)) (next (check-add-sub fd after-sweep)))
+          (expect-line "NO_SUCH_VERB"
+            (rpc-id fd next "NO_SUCH_VERB x")
+            (cat "ERR " (str next) " 0 ERR_PARSE unknown verb"))
+          (expect-line "ST_NOPE"
+            (rpc-id fd (fx+ next 1) "ST_NOPE")
+            (cat "ERR " (str (fx+ next 1)) " 0 ERR_PARSE unknown verb"))
+          (expect-line "GGUF_NOPE"
+            (rpc-id fd (fx+ next 2) "GGUF_NOPE")
+            (cat "ERR " (str (fx+ next 2)) " 0 ERR_PARSE unknown verb"))
+          (expect-line "CKPT_NOPE"
+            (rpc-id fd (fx+ next 3) "CKPT_NOPE")
+            (cat "ERR " (str (fx+ next 3)) " 0 ERR_PARSE unknown verb"))
+          (expect-line "SHUTDOWN"
+            (rpc-id fd (fx+ next 4) "SHUTDOWN")
+            (cat "OK " (str (fx+ next 4)) " BYE"))
+          (unix-close fd)
+          (let ((w (xa-try (lambda () (proc-wait proc)))))
+            (check "proc-wait" (eq (at w 0) 'ok))
+            (check "exit zero" (fx= (at w 1) 0))
+            (check "socket cleaned by shutdown" (null (sys-lstat sock)))
+            (check "session folder cleaned by shutdown" (null (sys-lstat folder)))
+            0)))
+      (cleanup-daemon proc))))
+
+;; Entry point. This function creates the build tree before building, and its
+;; unwind-protect removes that tree on success, on a build or spawn failure, and on
+;; a failed check. The success path verifies the removal before it prints anything.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !net !try)
+  (let ((tmp (pid-dir "build")))
+    (check "build tmpdir" (stringp tmp))
+    (let ((rc (unwind-protect (serve-checks (build-daemon tmp)) (sh/rm-rf tmp))))
+      (check "build tree cleaned" (null (sys-lstat tmp)))
+      (print "[PASS] p3_verb_dispatch_parity: pinned live-daemon dispatch snapshot (121 listed names plus core and routing samples)")
+      rc)))
