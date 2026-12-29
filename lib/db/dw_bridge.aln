@@ -8,7 +8,7 @@
     db-colseg->dw-stripe db-colseg->dw-stripe-opts db-snap->dw-table-fast db-cdc-events->dw-tx
     db-cdc-events->dw-tx-for-table HtapView make-htapview htapview-p htapview-table-id htapview-source-id
     htapview-incarnation htapview-base-snap-tx htapview-dw-table htapview-pending-cdc-rows htapview-pending-dels
-    htapview-last-tx-id htap-open htap-apply-cdc-tx htap-compact htap-materialize-dw htap-query-sum-by-group
+    htapview-last-tx-id htap-open htap-open-grid htap-apply-cdc-tx htap-compact htap-materialize-dw htap-query-sum-by-group
     htap-query-count-where HtapReply HtapAck HtapAggRes HtapCountRes HtapSnapRes HtapErr HtapCmd HtapPushCdc
     HtapQueryAgg HtapQueryCount HtapGetSnap HtapStop htap-actor-start htap-actor-push-cdc htap-actor-query-agg
     htap-actor-query-count htap-actor-get-snap htap-actor-stop)
@@ -297,11 +297,22 @@
     (pending-dels (pvec dwf/DwDelEntry))
     (last-tx-id i64))
 
+  ;; The view of tbl, built from table-id of snap, without pending changes.
+  (def- view-of ((snap dbst/DbSnap) (table-id i64) (tbl dwc/DwTable)) -> HtapView
+    (let ((tx (dbst/dbsnap-tx-id snap))) (make-htapview table-id (if (fx> table-id 0) table-id 1) 1 tx tbl nil (pvec-empty) tx)))
+
   ;; Open a pure HtapView from an immutable AlienDB DbSnap using the zero-copy fast path.
   (def htap-open ((snap dbst/DbSnap) (table-id i64)) -> (res/Result HtapView dws/DwErr)
-    (try-ok ((tbl (db-snap->dw-table-fast snap table-id)))
-      (let ((tx (dbst/dbsnap-tx-id snap)))
-        (res/Ok (make-htapview table-id (if (fx> table-id 0) table-id 1) 1 tx tbl nil (pvec-empty) tx)))))
+    (try-ok ((tbl (db-snap->dw-table-fast snap table-id))) (res/Ok (view-of snap table-id tbl))))
+
+  ;; Open an HtapView whose stripes the encoder of the files accepts: chunks of 2,048 rows, at most 32 in a stripe. The fast path
+  ;; adopts a ColSegment as one chunk of any size. Equal rows give equal stripes here, with or without a ColSegment.
+  (def htap-open-grid ((snap dbst/DbSnap) (table-id i64)) -> (res/Result HtapView dws/DwErr)
+    (match (dbst/db-table-by-id snap table-id)
+      ((res/Err e) (res/Err (dws/DwErrNotFound (dbt/db-err-msg e))))
+      ((res/Ok td)
+       (try-ok ((pr (dwb/dw-db-ingest-snap (dws/dw-sbbf-make-table) snap (dbt/tableschema-name (dbst/tabledata-schema td)))))
+         (res/Ok (view-of snap table-id (car pr)))))))
 
   ;; Append all elements of pvec src into pvec dst.
   (def- pvec-append-loop ((dst (pvec a)) (src (pvec a)) (i i64) (n i64)) -> (pvec a)

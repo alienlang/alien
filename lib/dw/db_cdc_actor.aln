@@ -36,6 +36,9 @@
   (import dw.format :as f)
   (import dw.storage :as st)
   (import dw.db_bridge :as dwb)
+  (import dw.plan :as dwp)
+  (import dw.exec_agg :as dwea)
+  (import dw.ref_eval :as dwr)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Durable HTAP Actor State & Typed Message Protocol
@@ -320,9 +323,87 @@
       ((res/Ok ex) (res/Ok ex))
       ((res/Err msg) (res/Err (s/DwErrIo (cat "stat failed on HTAP table dir: " msg))))))
 
+  ;; Are stripes a and b the same in the encoding of the files? Compares [i..n).
+  (def- same-stripes-p ((sc s/DwSchema) (a (pvec c/DwStripe)) (b (pvec c/DwStripe)) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (and (match (f/dw-stripe-encode-codec sc (pvec-ref a i) (f/CODEC-NONE))
+               ((res/Ok x) (match (f/dw-stripe-encode-codec sc (pvec-ref b i) (f/CODEC-NONE)) ((res/Ok y) (equal x y)) (_ nil)))
+               (_ nil))
+             (same-stripes-p sc a b (fx+ i 1) n))))
+
+  ;; Does version ver on disk have the same rows as tbl in any order and any stripes? Sorts the rows of the files by primary key
+  ;; and builds stripes from them as htap-open-grid does. Slower than dw-manifest-holds-p, so only for a table that can't be written.
+  (def- same-rows-p ((tdir str) (ver i64) (tbl c/DwTable)) -> bool (!fs !fs-ro !try)
+    (match (st/dw-open-table-version tdir (f/LOCK-MODE-M2) ver)
+      ((res/Err _) nil)
+      ((res/Ok old)
+       (and (fx= (c/dwtable-total-rows old) (c/dwtable-total-rows tbl))
+            (let* ((sc (c/dwtable-schema tbl)) (key (dwp/make-dwsortkey (pvec-ref (s/dwschema-pk-cols sc) 0) nil nil))
+                   (rows (dwea/dw-exec-sort-rows (dwr/dw-table->rows old) (pvec-push (pvec-empty) key)))
+                   (a (c/dwtable-stripes (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc (s/dw-pvec-from-list rows) 4))) (b (c/dwtable-stripes tbl)))
+              (and (fx= (pvec-len a) (pvec-len b)) (same-stripes-p sc a b 0 (pvec-len b))))))))
+
+  ;; Version hv, when it is still the head. What was read without the lock counts only then.
+  (def- still-head ((tdir str) (hv i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
+    (match (st/dw-open-head-manifest tdir (f/LOCK-MODE-M2))
+      ((res/Err e) (res/Err e))
+      ((res/Ok m) (if (fx= (f/dwmanifest-version m) hv) (res/Ok hv) (res/Err (s/DwErrConflict "HTAP table changed while it was compared"))))))
+
+  ;; Bring the table on disk to the rows of view0 and return its version. Writes nothing when the files already hold them. A
+  ;; restored database counts on from an earlier number and can reach the number of the manifest with other rows, so an equal
+  ;; number alone proves nothing.
+  (def- sync-table ((warehouse-dir str) (table-name str) (view0 dbdw/HtapView) (source-id i64) (incarnation i64))
+                   -> (res/Result i64 s/DwErr) (!fs !fs-ro !io !try)
+    (let* ((tdir (pjoin warehouse-dir table-name)) (tbl0 (dbdw/htapview-dw-table view0)) (sc (c/dwtable-schema tbl0))
+           (sts (c/dwtable-stripes tbl0)) (vtx (dbdw/htapview-last-tx-id view0)))
+      (match (safe-tdir-exists tdir)
+        ((res/Err e) (res/Err e))
+        ((res/Ok nil)
+         (match (st/dw-create-table! warehouse-dir table-name sc (f/LOCK-MODE-M2))
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (st/dw-commit-cdc-delta! warehouse-dir tdir (f/LOCK-MODE-M2) 0 sts (pvec-empty) (f/CODEC-LZ4) t source-id incarnation vtx))))
+        ((res/Ok _)
+         (match (st/dw-open-head-manifest tdir (f/LOCK-MODE-M2))
+           ((res/Err e) (res/Err e))
+           ((res/Ok m)
+            (let ((hv (f/dwmanifest-version m)) (htx (f/dwmanifest-last-tx-id m)))
+              (cond
+                ;; H-R1: ALWAYS check schema equality FIRST (even when hv == 0)!
+                ((not (s/dw-schema-eq sc (f/dwmanifest-schema m)))
+                 (res/Err (s/DwErrSchemaMismatch "persisted HTAP table schema differs from AlienDB snapshot")))
+                ;; An empty v_0 (crash between create and baseline) has no lineage yet and gets its baseline below.
+                ((and (fx> hv 0) (or (not (fx= (f/dwmanifest-source-id m) source-id)) (not (fx= (f/dwmanifest-incarnation m) incarnation))))
+                 (res/Err (s/DwErrConflict "persisted HTAP table (source_id, incarnation) lineage mismatch")))
+                ((fx< vtx htx)
+                 (res/Err (s/DwErrConflict "AlienDB snapshot tx_id is behind persisted HTAP manifest last_tx_id")))
+                ((and (fx> hv 0) (fx= vtx htx) (st/dw-manifest-holds-p tdir m sts (f/CODEC-LZ4))) (still-head tdir hv))
+                (t
+                 (match (st/dw-commit-cdc-compact! warehouse-dir tdir (f/LOCK-MODE-M2) hv sts (f/CODEC-LZ4) t source-id incarnation vtx)
+                   ;; A full or read-only disk. A flush leaves the right rows in other stripes, and those can stay.
+                   ((res/Err (s/DwErrIo why))
+                    (if (and (fx> hv 0) (fx= vtx htx) (same-rows-p tdir hv tbl0))
+                      (progn
+                        (print-err (cat "HTAP table " tdir ": can't write (" why "). The files have the rows of the database, so the start goes on."))
+                        (still-head tdir hv))
+                      (res/Err (s/DwErrIo why))))
+                   (r r)))))))))))
+
+  ;; sync-table, and up to n more tries when another start created or wrote the table between the look at it and the commit. On a
+  ;; new table that can happen twice, first with the folder and then with the first commit.
+  (def- sync-table-tries ((warehouse-dir str) (table-name str) (view0 dbdw/HtapView) (source-id i64) (incarnation i64) (n i64))
+                         -> (res/Result i64 s/DwErr) (!fs !fs-ro !io !try)
+    (match (sync-table warehouse-dir table-name view0 source-id incarnation)
+      ((res/Err e)
+       (if (and (fx> n 0) (match e ((s/DwErrConflict _) t) ((s/DwErrExists _) t) (_ nil)))
+         (sync-table-tries warehouse-dir table-name view0 source-id incarnation (fx- n 1))
+         (res/Err e)))
+      (r r)))
+
   ;; Bootstrap a durable Zero-ETL AlienDB HTAP CDC actor backed by an ALNDWC1 LOCK-MODE-M2 table.
   ;; Validates table-name, lineage (source-id/incarnation >= 1), and flush-every >= 0 before touching disk!
-  ;; An existing table is replaced by the rows of snap. A snapshot behind the table and another lineage are refused.
+  ;; Afterwards the table on disk has the rows of snap. A snapshot behind the table and another lineage are refused.
+  ;; One actor owns a table: when a second one writes it, the next flush of the first fails with a conflict.
   (def dw-htap-durable-start ((warehouse-dir str) (table-name str) (snap dbst/DbSnap) (table-id i64)
                               (source-id i64) (incarnation i64) (flush-every i64))
                               -> (res/Result (pid DwHtapCmd) s/DwErr) (!fs !fs-ro !io !actors !try)
@@ -336,57 +417,18 @@
       ((fx< flush-every 0)
        (res/Err (s/DwErrInvalidArg "HTAP flush-every must be >= 0")))
       (t
-       (match (dbdw/htap-open snap table-id)
+       (match (dbdw/htap-open-grid snap table-id)
          ((res/Err e) (res/Err e))
          ((res/Ok view0)
-          (let* ((tdir (pjoin warehouse-dir table-name))
-                 (tbl0 (dbdw/htapview-dw-table view0))
-                 (sc (c/dwtable-schema tbl0))
-                 (init-res
-                   (match (safe-tdir-exists tdir)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok exists-p)
-                      (if (not exists-p)
-                        (match (st/dw-create-table! warehouse-dir table-name sc (f/LOCK-MODE-M2))
-                          ((res/Err e) (res/Err e))
-                          ((res/Ok _)
-                           (st/dw-commit-cdc-delta!
-                             warehouse-dir tdir (f/LOCK-MODE-M2) 0 (c/dwtable-stripes tbl0) (pvec-empty)
-                             (f/CODEC-LZ4) t source-id incarnation (dbdw/htapview-last-tx-id view0))))
-                        (match (st/dw-open-head-manifest tdir (f/LOCK-MODE-M2))
-                          ((res/Err e) (res/Err e))
-                          ((res/Ok m)
-                           (let ((hv (f/dwmanifest-version m))
-                                 (vtx (dbdw/htapview-last-tx-id view0)))
-                             (cond
-                               ;; H-R1: ALWAYS check schema equality FIRST (even when hv == 0)!
-                               ((not (s/dw-schema-eq sc (f/dwmanifest-schema m)))
-                                (res/Err (s/DwErrSchemaMismatch "persisted HTAP table schema differs from AlienDB snapshot")))
-                               ;; Recover empty v_0 (crash between create and baseline) by committing baseline now!
-                               ((fx= hv 0)
-                                (st/dw-commit-cdc-compact!
-                                  warehouse-dir tdir (f/LOCK-MODE-M2) 0 (c/dwtable-stripes tbl0)
-                                  (f/CODEC-LZ4) t source-id incarnation vtx))
-                               ((or (not (fx= (f/dwmanifest-source-id m) source-id))
-                                    (not (fx= (f/dwmanifest-incarnation m) incarnation)))
-                                (res/Err (s/DwErrConflict "persisted HTAP table (source_id, incarnation) lineage mismatch")))
-                               ((fx< vtx (f/dwmanifest-last-tx-id m))
-                                (res/Err (s/DwErrConflict "AlienDB snapshot tx_id is behind persisted HTAP manifest last_tx_id")))
-                               ;; Write the table also when the numbers are equal. A restored database counts on from an
-                               ;; earlier number and can reach this one with other rows, and nothing in the manifest shows it.
-                               (t
-                                (st/dw-commit-cdc-compact!
-                                  warehouse-dir tdir (f/LOCK-MODE-M2) hv (c/dwtable-stripes tbl0)
-                                  (f/CODEC-LZ4) t source-id incarnation vtx)))))))))))
-            (match init-res
-              ((res/Err e) (res/Err e))
-              ((res/Ok ver0)
-               (let* ((st0 (make-htapdurablest warehouse-dir tdir view0 source-id incarnation ver0
-                                               0 flush-every 0 0))
-                      (apid (spawn (lambda ((init HtapDurableSt)) -> i64
-                                     (htap-durable-loop (self) init))
-                                   (list st0))))
-                 (res/Ok apid))))))))))
+          (match (sync-table-tries warehouse-dir table-name view0 source-id incarnation 2)
+            ((res/Err e) (res/Err e))
+            ((res/Ok ver0)
+             (let* ((st0 (make-htapdurablest warehouse-dir (pjoin warehouse-dir table-name) view0 source-id incarnation ver0
+                                             0 flush-every 0 0))
+                    (apid (spawn (lambda ((init HtapDurableSt)) -> i64
+                                   (htap-durable-loop (self) init))
+                                 (list st0))))
+               (res/Ok apid)))))))))
 
   ;; Push a committed AlienDB DwCdcTx into the live HTAP actor with an explicit caller deadline (0..31,536,000,000 ms).
   (def dw-htap-durable-push-tx-timeout ((apid (pid DwHtapCmd)) (tx dwb/DwCdcTx) (timeout-ms i64))
