@@ -1,0 +1,550 @@
+;;; RFC 9110 section 7.6.3 Via, strict zero-GC wire codec: validator, streaming hop
+;;; iterator, proxy-loop detector and canonical emitter. Zero imports, fixnum-only
+;;; arithmetic, single forward pass, O(N) time and O(1) stack. Every recursive loop calls
+;;; only itself, so compact Wasm without tail calls keeps a constant stack.
+;;; Grammar: Via = #( received-protocol RWS received-by [ RWS comment ] ).
+;;;   received-protocol = [ token "/" ] token. RWS and OWS are runs of SP and HTAB.
+;;;   received-by = ( uri-host [ ":" port ] ) / pseudonym, pseudonym = token.
+;;;   comment = "(" *( ctext / quoted-pair / comment ) ")", obs-text bytes included.
+;;; Profile: a received-by without ":" is any token. With ":" or "[" the host must be a
+;;;   DNS name, a dotted IPv4 quad or a bracketed RFC 4291 IPv6 address. DNS: LDH labels of
+;;;   1..63 bytes, no hyphen at a label edge, 253 bytes in total, no trailing dot. A name
+;;;   whose last label is all digits must be a dotted quad without leading zeros. No zone
+;;;   ID and no IPvFuture. Port: 1..65535 without leading zeros, never empty. RFC 9110
+;;;   itself writes received-by = token [ ":" port ]; this profile (the RFC 7230 rule)
+;;;   refuses a port on a token that is not a host, and accepts bracketed IPv6.
+;;;   OWS around the whole value is accepted and never emitted.
+;;; Flags: 0 none, 1 allow empty list elements (then a list may have no hops), 2 forbid
+;;;   comments, 4 require a protocol-name, 8 require a host[:port] received-by. Bits
+;;;   outside 0..15 fail closed.
+;;; Errors: -1 bounds, flags, limits, short output or destination window; -2 max-len;
+;;;   -3 max-hops; -4 empty list element; -5 protocol token; -6 missing protocol-name;
+;;;   -7 separator expected (RWS, comma or end); -8 received-by token or host; -9 IPv6;
+;;;   -10 port; -11 forbidden comment; -12 malformed or unclosed comment; -13 comment
+;;;   nesting above max-depth; -14 destination room.
+;;; Arguments, flags, limits and max-len are checked in O(1) before end - start and before
+;;;   any byte is read. After that the first fault from left to right wins, at an absolute
+;;;   offset (end at end of input). A host fault is reported where it becomes certain. A
+;;;   token that is no host is refused at that same offset once ":" follows it.
+;;; Limits: max-len and max-hops are any nonnegative fixnum, max-depth is 0..16 (default 8).
+;;; Meta[0..11]: rc, error offset (-1 on success and for -1), hops, comments, deepest
+;;;   comment nesting, hops with a protocol-name, IPv6 hops, hops with a port, canonical
+;;;   length, first received-by offset (-1 if none) and length, flags seen (1 empty element,
+;;;   2 comment, 4 hop without protocol-name, 8 received-by that is no host). Each call
+;;;   resets 0..11. Slots from 12 on and vectors shorter than 12 are untouched.
+;;; Hop[0..9]: protocol-name offset (-1 if none) and length, version offset and length,
+;;;   received-by offset and length (brackets and port included), comment offset (-1 if
+;;;   none) and length (parentheses included), next position, rc (0 hop, 1 exhausted).
+;;;   The next position is the start of a further hop, or end + 1 after the last one. On an
+;;;   error it is the error offset. As in the validator, a trailing comma is refused, by
+;;;   the call that returns the hop before it. Iteration does not apply max-len or max-hops.
+;;; Canonical form: one SP for each RWS, ", " between hops, no empty elements. Token, host
+;;;   and comment bytes are kept, including letter case.
+;;; Emitters take the exact size from via-canonical-size or via-strip-comments-size, so the
+;;;   window and room are refused in O(1) before the scan. A wrong size writes nothing.
+;;;   Every error leaves the destination untouched.
+;;; Allocation: 0 bytes at -O1, -O2 and -Os, except via-meta-new, via-hop-new and the
+;;;   wrappers via-validate and via-valid?, which allocate one vector each.
+(module via_header_checked
+  (export FLAG-NONE FLAG-ALLOW-EMPTY-ELEMENTS FLAG-FORBID-COMMENTS
+          FLAG-REQUIRE-PROTOCOL-NAME FLAG-STRICT-HOST-BY
+          via-default-max-depth via-meta-len via-meta-new via-hop-len via-hop-new
+          via-meta-rc via-meta-err-off via-meta-hop-count via-meta-comment-count
+          via-meta-max-comment-depth via-meta-named-proto-count via-meta-ipv6-hop-count
+          via-meta-port-hop-count via-meta-canon-len via-meta-first-by-off
+          via-meta-first-by-len via-meta-flags-seen
+          via-validate-into via-check via-validate via-valid? via-canonical-size
+          via-strip-comments-size via-next-hop-into via-contains-by-check via-contains-by?
+          via-emit-canonical-check via-emit-strip-comments-check via-emit-canonical-into
+          via-emit-strip-comments-into via-err-msg)
+
+  ;; Default policy: no empty elements, comments allowed, any token as pseudonym.
+  (def FLAG-NONE () -> i64 0)
+  ;; Skip empty list elements, which do not count as hops.
+  (def FLAG-ALLOW-EMPTY-ELEMENTS () -> i64 1)
+  ;; Refuse the first comment.
+  (def FLAG-FORBID-COMMENTS () -> i64 2)
+  ;; Require name "/" version in every hop.
+  (def FLAG-REQUIRE-PROTOCOL-NAME () -> i64 4)
+  ;; Require a DNS, IPv4 or IPv6 host with optional port in every hop.
+  (def FLAG-STRICT-HOST-BY () -> i64 8)
+  ;; Suggested comment nesting limit.
+  (def via-default-max-depth () -> i64 8)
+  ;; Slots used in a metadata vector.
+  (def via-meta-len () -> i64 12)
+  ;; Allocate one reusable metadata vector.
+  (def via-meta-new () -> !i64-vec (i64-vec-make 12 -1))
+  ;; Slots used in a hop vector.
+  (def via-hop-len () -> i64 10)
+  ;; Allocate one reusable hop vector.
+  (def via-hop-new () -> !i64-vec (i64-vec-make 10 -1))
+
+  ;; Metadata access: the raw u64 range test runs before the value can be boxed.
+  (def- slot ((m &i64-vec) (i i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 12) (u64< (i64-vec-ref m i) 1152921504606846976))
+      (i64-vec-ref m i) -1))
+  ;; Status 0 or -1..-14. Any other content reads as -1.
+  (def via-meta-rc ((m &i64-vec)) -> i64
+    (if (and (fx>= (i64-vec-len m) 12)
+             (or (u64< (i64-vec-ref m 0) 1) (u64< -15 (i64-vec-ref m 0))))
+      (i64-vec-ref m 0) -1))
+  ;; Absolute error offset, or -1.
+  (def via-meta-err-off ((m &i64-vec)) -> i64 (slot m 1))
+  ;; Number of hops.
+  (def via-meta-hop-count ((m &i64-vec)) -> i64 (slot m 2))
+  ;; Number of hops with a comment.
+  (def via-meta-comment-count ((m &i64-vec)) -> i64 (slot m 3))
+  ;; Deepest comment nesting, 0 without comments.
+  (def via-meta-max-comment-depth ((m &i64-vec)) -> i64 (slot m 4))
+  ;; Number of hops with a protocol-name.
+  (def via-meta-named-proto-count ((m &i64-vec)) -> i64 (slot m 5))
+  ;; Number of hops received by a bracketed IPv6 host.
+  (def via-meta-ipv6-hop-count ((m &i64-vec)) -> i64 (slot m 6))
+  ;; Number of hops with a port.
+  (def via-meta-port-hop-count ((m &i64-vec)) -> i64 (slot m 7))
+  ;; Exact canonical length with comments.
+  (def via-meta-canon-len ((m &i64-vec)) -> i64 (slot m 8))
+  ;; First received-by offset, or -1.
+  (def via-meta-first-by-off ((m &i64-vec)) -> i64 (slot m 9))
+  ;; First received-by length.
+  (def via-meta-first-by-len ((m &i64-vec)) -> i64 (slot m 10))
+  ;; Features seen, as the flag bits that govern them.
+  (def via-meta-flags-seen ((m &i64-vec)) -> i64 (slot m 11))
+
+  ;; Write all twelve slots. Callers have checked the length.
+  (def- meta-write ((m !i64-vec) (rc i64) (off i64) (hc i64) (cc i64) (dm i64) (pc i64)
+                    (v6 i64) (pt i64) (cn i64) (fo i64) (fl i64) (seen i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 off) 2 hc) 3 cc)
+        4 dm) 5 pc) 6 v6) 7 pt) 8 cn) 9 fo) 10 fl) 11 seen))
+  ;; Record an error and drop every count.
+  (def- fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (meta-write m rc off 0 0 0 0 0 0 0 -1 0 0))
+
+  ;; True for a nonnegative fixnum, tested raw so that no i64 is boxed.
+  (def- size? ((x i64)) -> bool (u64< x 1152921504606846976))
+  ;; O(1) argument test, before any subtraction or byte load.
+  (def- args? ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mh i64) (md i64)) -> bool
+    (and (size? start) (fx<= start end) (fx<= end (u8-vec-len buf))
+         (u64< flags 16) (size? ml) (size? mh) (u64< md 17)))
+  ;; O(1) admission: 0, or -1 for bad arguments, or -2 above max-len.
+  (def- admit ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mh i64) (md i64)) -> i64
+    (cond ((not (args? buf start end flags ml mh md)) -1)
+      ((fx> (fx- end start) ml) -2)
+      (t 0)))
+
+  ;; RFC 9110 tchar as two 47-bit masks over 33..79 and 80..126.
+  (def- tchar? ((b i64)) -> bool
+    (cond ((fx< b 33) nil)
+      ((fx< b 80) (fx= (fxand (fxshr 140733226923645 (fx- b 33)) 1) 1))
+      ((fx< b 127) (fx= (fxand (fxshr 96757023229951 (fx- b 80)) 1) 1))
+      (t nil)))
+  ;; SP or HTAB.
+  (def- ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+  ;; ASCII digit.
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+  ;; ASCII lowercase of a byte.
+  (def- lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+  ;; True at end of input or at a comma.
+  (def- done? ((buf &u8-vec) (i i64) (end i64)) -> bool
+    (or (fx>= i end) (fx= (u8-vec-ref buf i) 44)))
+  ;; First byte at or after i that is not OWS.
+  (def- skip ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (ows? (u8-vec-ref buf i))) (skip buf (fx+ i 1) end) i))
+  ;; End of the token run that starts at i.
+  (def- token-end ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (tchar? (u8-vec-ref buf i))) (token-end buf (fx+ i 1) end) i))
+
+  ;; Decimal octet step on byte b: 256 marks a leading zero or a value above 255, -1 a run
+  ;; with a nondigit. Both are sticky.
+  (def- octet ((v i64) (n i64) (b i64)) -> i64
+    (if (or (fx< v 0) (not (digit? b))) -1
+      (let ((x (fx+ (fx* v 10) (fx- b 48))))
+        (if (or (fx> x 255) (and (fx> n 0) (fx= v 0))) 256 x))))
+
+  ;; Scan a token and judge it as a host at the same time. Returns the token end and the
+  ;; first offset where it stops being a host, or -1. State: label length n, label value v
+  ;; (see octet), and quads, the count of leading octet labels or -1.
+  (def- name-loop ((buf &u8-vec) (i i64) (end i64) (s i64) (n i64) (v i64) (quads i64) (bad i64))
+                  -> (values i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (let ((b (if (fx< i end) (u8-vec-ref buf i) 44)))
+      (cond
+        ((not (tchar? b))
+         (values i
+           (if (and (fx< bad 0)
+                    (or (fx= n 0) (fx= (u8-vec-ref buf (fx- i 1)) 45)
+                        (and (fx>= v 0) (or (fx> v 255) (not (fx= quads 3))))))
+             i bad)))
+        ((fx>= bad 0) (name-loop buf (fx+ i 1) end s n v quads bad))
+        ((fx>= (fx- i s) 253) (name-loop buf (fx+ i 1) end s n v quads i))
+        ((fx= b 46)
+         (if (or (fx= n 0) (fx= (u8-vec-ref buf (fx- i 1)) 45))
+           (name-loop buf (fx+ i 1) end s n v quads i)
+           (name-loop buf (fx+ i 1) end s 0 0
+             (if (and (fx>= quads 0) (fx>= v 0) (fx<= v 255)) (fx+ quads 1) -1) -1)))
+        ((or (fx>= n 63)
+             (not (or (digit? b) (and (fx>= (lower b) 97) (fx<= (lower b) 122))
+                      (and (fx= b 45) (fx> n 0)))))
+         (name-loop buf (fx+ i 1) end s n v quads i))
+        (t (name-loop buf (fx+ i 1) end s (fx+ n 1) (octet v n b) quads -1)))))
+
+  ;; Scan the IPv4 tail of an IPv6 address after its first dot. State: finished octets oct,
+  ;; digits n and value v of the current octet. Returns as ip6-loop.
+  (def- ip4-loop ((buf &u8-vec) (i i64) (end i64) (oct i64) (n i64) (v i64)) -> (values i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (let* ((b (if (fx< i end) (u8-vec-ref buf i) 0)) (nv (octet v n b)))
+      (cond
+        ((and (fx>= nv 0) (fx<= nv 255)) (ip4-loop buf (fx+ i 1) end oct (fx+ n 1) nv))
+        ((and (fx= b 46) (fx> n 0) (fx< oct 3)) (ip4-loop buf (fx+ i 1) end (fx+ oct 1) 0 0))
+        ((and (fx= b 93) (fx> n 0) (fx= oct 3)) (values (fx+ i 1) 0))
+        (t (values i -9)))))
+  ;; True if w, a digit run read as hex after a leading 1, spells a decimal octet: at most
+  ;; 0x1255, only digits 0..9, and no leading zero (0x10x or 0x10xx).
+  (def- quad-head? ((w i64)) -> bool
+    (and (fx> w 1) (fx<= w 4693) (fx<= (fxand w 15) 9) (fx<= (fxand w 240) 144)
+         (not (fx= (fxshr w 4) 16)) (not (fx= (fxshr w 8) 16))))
+  ;; Scan an IPv6 address after "[". Returns the position after "]" and 0, or the fault and
+  ;; -9. State: k = 4 * finished groups, plus 2 once "::" was seen, plus 1 while a single
+  ;; colon is pending. w is the current group read as hex after a leading 1, so 1 is empty.
+  (def- ip6-loop ((buf &u8-vec) (i i64) (end i64) (k i64) (w i64)) -> (values i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (let* ((b (if (fx< i end) (u8-vec-ref buf i) 0)) (c (lower b)))
+      (cond
+        ((and (or (digit? b) (and (fx>= c 97) (fx<= c 102))) (fx< w 65536) (fx< k 30) (not (fx= k 1)))
+         (ip6-loop buf (fx+ i 1) end (fxand k 30) (fx+ (fx* w 16) (fx- c (if (digit? b) 48 87)))))
+        ((and (fx= b 58) (if (fx> w 1) (fx< k 26) (fx= (fxand k 2) 0)))
+         (ip6-loop buf (fx+ i 1) end (fx+ k (if (fx> w 1) 5 1)) 1))
+        ((and (fx= b 93) (if (fx= w 1) (fx= (fxand k 3) 2) (or (fx= k 28) (fx= (fxand k 2) 2))))
+         (values (fx+ i 1) 0))
+        ((and (fx= b 46) (quad-head? w) (or (fx= k 24) (and (fx< k 24) (fx= (fxand k 2) 2))))
+         (ip4-loop buf (fx+ i 1) end 1 0 0))
+        (t (values i -9)))))
+
+  ;; Scan port digits from s. Returns the end and 0, or the fault and -10.
+  (def- port-loop ((buf &u8-vec) (i i64) (end i64) (s i64) (v i64)) -> (values i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (let ((b (if (fx< i end) (u8-vec-ref buf i) 44)))
+      (if (not (digit? b)) (values i (if (fx= i s) -10 0))
+        (let ((x (fx+ (fx* v 10) (fx- b 48))))
+          (if (or (fx= x 0) (fx> x 65535)) (values i -10) (port-loop buf (fx+ i 1) end s x))))))
+  ;; Optional port after a host that ends at p. Returns the end and 32 times the byte count
+  ;; of ":" port, or the fault and -10.
+  (def- port-part ((buf &u8-vec) (p i64) (end i64)) -> (values i64 i64)
+    (if (and (fx< p end) (fx= (u8-vec-ref buf p) 58))
+      (bind (q rc) (port-loop buf (fx+ p 1) end (fx+ p 1) 0)
+        (values q (if (fx< rc 0) rc (fx* (fx- q p) 32))))
+      (values p 0)))
+  ;; Scan one received-by at s. Returns its end and 32 * port bytes + 256 if it is no host,
+  ;; or the fault and a negative code.
+  (def- by-end ((buf &u8-vec) (s i64) (end i64) (flags i64)) -> (values i64 i64)
+    (if (and (fx< s end) (fx= (u8-vec-ref buf s) 91))
+      (bind (p rc) (ip6-loop buf (fx+ s 1) end 0 1)
+        (if (fx< rc 0) (values p rc) (port-part buf p end)))
+      (bind (p bad) (name-loop buf s end s 0 0 0 -1)
+        (cond
+          ((fx= p s) (values s -8))
+          ((fx< bad 0) (port-part buf p end))
+          ((or (fx> (fxand flags 8) 0) (and (fx< p end) (fx= (u8-vec-ref buf p) 58)))
+           (values bad -8))
+          (t (values p 256))))))
+
+  ;; Bytes allowed as ctext or after a backslash: HTAB, SP, VCHAR and obs-text.
+  (def- text? ((b i64)) -> bool
+    (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127)))))
+  ;; Scan a comment with a scalar depth counter. Returns the position after its last ")"
+  ;; and the deepest nesting, or the fault and a negative code.
+  (def- comment-loop ((buf &u8-vec) (i i64) (end i64) (d i64) (deep i64) (md i64)) -> (values i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (fx>= i end) (values end -12)
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((fx= b 40)
+           (if (fx>= d md) (values i -13)
+             (comment-loop buf (fx+ i 1) end (fx+ d 1) (if (fx= d deep) (fx+ d 1) deep) md)))
+          ((fx= b 41)
+           (if (fx= d 1) (values (fx+ i 1) deep) (comment-loop buf (fx+ i 1) end (fx- d 1) deep md)))
+          ((not (text? b)) (values i -12))
+          ((not (fx= b 92)) (comment-loop buf (fx+ i 1) end d deep md))
+          ((fx= (fx+ i 1) end) (values end -12))
+          ((text? (u8-vec-ref buf (fx+ i 1))) (comment-loop buf (fx+ i 2) end d deep md))
+          (t (values (fx+ i 1) -12))))))
+
+  ;; Parse the hop that starts at p, up to its comma or end. Returns version start and end,
+  ;; received-by start and end, comment start (-1 if none) and end, the stop position, and
+  ;; info: nesting + 32 * port bytes + 256 if received-by is no host. A fault returns its
+  ;; offset as the stop position and its code as info. The protocol-name is p..start - 1.
+  (def- hop ((buf &u8-vec) (p i64) (end i64) (flags i64) (md i64))
+            -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (let* ((t1 (token-end buf p end))
+           (named (and (fx< t1 end) (fx= (u8-vec-ref buf t1) 47)))
+           (vs (if (and named (fx> t1 p)) (fx+ t1 1) p))
+           (ve (if (fx> vs p) (token-end buf vs end) t1)))
+      (cond
+        ((fx= ve vs) (values 0 0 0 0 0 0 ve -5))
+        ((and (fx= vs p) (fx> (fxand flags 4) 0)) (values 0 0 0 0 0 0 ve -6))
+        (t
+         (let ((bs (skip buf ve end)))
+           (if (fx= bs ve) (values 0 0 0 0 0 0 ve -7)
+             (bind (be x) (by-end buf bs end flags)
+               (if (fx< x 0) (values 0 0 0 0 0 0 be x)
+                 (let ((c (skip buf be end)))
+                   (cond
+                     ((done? buf c end) (values vs ve bs be -1 -1 c x))
+                     ((or (fx= c be) (not (fx= (u8-vec-ref buf c) 40))) (values 0 0 0 0 0 0 c -7))
+                     ((fx> (fxand flags 2) 0) (values 0 0 0 0 0 0 c -11))
+                     (t
+                      (bind (ce deep) (comment-loop buf c end 0 0 md)
+                        (if (fx< deep 0) (values 0 0 0 0 0 0 ce deep)
+                          (let ((q (skip buf ce end)))
+                            (if (done? buf q end) (values vs ve bs be c ce q (fx+ x deep))
+                              (values 0 0 0 0 0 0 q -7))))))))))))))))
+  ;; Canonical size of a hop, without a list separator.
+  (def- hop-size ((p i64) (ve i64) (bs i64) (be i64) (cs i64) (ce i64)) -> i64
+    (fx+ (fx+ (fx- ve p) (fx- be bs)) (if (fx< cs 0) 1 (fx+ (fx- ce cs) 2))))
+
+  ;; Fold every hop into the metadata.
+  (def- validate-loop ((buf &u8-vec) (pos i64) (end i64) (flags i64) (mh i64) (md i64)
+                       (hc i64) (cc i64) (dm i64) (pc i64) (v6 i64) (pt i64) (cn i64)
+                       (fo i64) (fl i64) (seen i64) (m !i64-vec)) -> !i64-vec
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (skip buf pos end)))
+      (cond
+        ((done? buf p end)
+         (cond
+           ((fx= (fxand flags 1) 0) (fail m -4 p))
+           ((fx= p end) (meta-write m 0 -1 hc cc dm pc v6 pt cn fo fl (fxor seen 1)))
+           (t (validate-loop buf (fx+ p 1) end flags mh md hc cc dm pc v6 pt cn fo fl (fxor seen 1) m))))
+        ((fx>= hc mh) (fail m -3 p))
+        (t
+         (bind (vs ve bs be cs ce q x) (hop buf p end flags md)
+           (if (fx< x 0) (fail m x q)
+             (let* ((deep (fxand x 31)) (h1 (fx+ hc 1))
+                    (c1 (if (fx< cs 0) cc (fx+ cc 1))) (d1 (if (fx> deep dm) deep dm))
+                    (p1 (if (fx= vs p) pc (fx+ pc 1)))
+                    (i1 (if (fx= (u8-vec-ref buf bs) 91) (fx+ v6 1) v6))
+                    (t1 (if (fx> (fxand x 224) 0) (fx+ pt 1) pt))
+                    (n1 (fx+ (fx+ cn (hop-size p ve bs be cs ce)) (if (fx= hc 0) 0 2)))
+                    (fo1 (if (fx= hc 0) bs fo)) (fl1 (if (fx= hc 0) (fx- be bs) fl))
+                    (s1 (fxor (fxor seen (if (fx< cs 0) 0 2))
+                          (fxor (if (fx= vs p) 4 0) (if (fx>= x 256) 8 0)))))
+               (if (fx= q end) (meta-write m 0 -1 h1 c1 d1 p1 i1 t1 n1 fo1 fl1 s1)
+                 (validate-loop buf (fx+ q 1) end flags mh md h1 c1 d1 p1 i1 t1 n1 fo1 fl1 s1 m)))))))))
+  ;; Validate buf[start..end) into caller metadata. A short vector is returned untouched.
+  (def via-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                          (max-hops i64) (max-depth i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 12) m
+      (let ((rc (admit buf start end flags max-len max-hops max-depth)))
+        (if (fx< rc 0) (fail m rc (if (fx= rc -1) -1 (fx+ start max-len)))
+          (validate-loop buf start end flags max-hops max-depth 0 0 0 0 0 0 0 -1 0 0 m)))))
+  ;; Status of buf[start..end). Allocates one metadata vector.
+  (def via-validate ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                     (max-hops i64) (max-depth i64)) -> i64
+    (via-meta-rc (via-validate-into buf start end flags max-len max-hops max-depth (via-meta-new))))
+  ;; True if buf[start..end) is valid. Allocates one metadata vector.
+  (def via-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                   (max-hops i64) (max-depth i64)) -> bool
+    (fx= (via-validate buf start end flags max-len max-hops max-depth) 0))
+
+  ;; Start of the next hop from pos. Empty elements are skipped only if allowed, so the
+  ;; result is at a comma, or at end, exactly where the validator would refuse or finish.
+  (def- element ((buf &u8-vec) (pos i64) (end i64) (flags i64)) -> i64
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (skip buf pos end)))
+      (if (and (fx< p end) (fx= (u8-vec-ref buf p) 44) (fx> (fxand flags 1) 0))
+        (element buf (fx+ p 1) end flags) p)))
+  ;; Canonical size without metadata, or a validator code. strip drops the comments.
+  (def- size-loop ((buf &u8-vec) (pos i64) (end i64) (flags i64) (mh i64) (md i64)
+                   (strip bool) (hc i64) (cn i64)) -> i64
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (element buf pos end flags)))
+      (cond
+        ((done? buf p end) (if (fx= (fxand flags 1) 0) -4 cn))
+        ((fx>= hc mh) -3)
+        (t
+         (bind (vs ve bs be cs ce q x) (hop buf p end flags md)
+           (if (fx< x 0) x
+             (let ((n1 (fx+ (fx+ cn (hop-size p ve bs be (if strip -1 cs) ce)) (if (fx= hc 0) 0 2))))
+               (if (fx= q end) n1
+                 (size-loop buf (fx+ q 1) end flags mh md strip (fx+ hc 1) n1)))))))))
+  ;; Admission and size in one step, for either canonical form.
+  (def- size-of ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mh i64) (md i64)
+                 (strip bool)) -> i64
+    (let ((rc (admit buf start end flags ml mh md)))
+      (if (fx< rc 0) rc (size-loop buf start end flags mh md strip 0 0))))
+  ;; Exact canonical length, or a validator code.
+  (def via-canonical-size ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                           (max-hops i64) (max-depth i64)) -> i64
+    (size-of buf start end flags max-len max-hops max-depth nil))
+  ;; Exact canonical length without comments, or a validator code.
+  (def via-strip-comments-size ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                (max-hops i64) (max-depth i64)) -> i64
+    (size-of buf start end flags max-len max-hops max-depth t))
+  ;; Validator status without metadata: 0 or -1..-13.
+  (def via-check ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                  (max-hops i64) (max-depth i64)) -> i64
+    (let ((n (size-of buf start end flags max-len max-hops max-depth nil))) (if (fx< n 0) n 0)))
+
+  ;; Write a hop result. Slots from 10 on are untouched.
+  (def- hop-write ((o !i64-vec) (ns i64) (nl i64) (vs i64) (vl i64) (bs i64) (bl i64)
+                   (cs i64) (cl i64) (next i64) (rc i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set o 0 ns) 1 nl)
+        2 vs) 3 vl) 4 bs) 5 bl) 6 cs) 7 cl) 8 next) 9 rc))
+  ;; Clear the spans on an error or at the end.
+  (def- hop-none ((o !i64-vec) (next i64) (rc i64)) -> !i64-vec
+    (hop-write o -1 0 -1 0 -1 0 -1 0 next rc))
+  ;; Read the hop at pos, then step over its comma. Start at the value start, then pass the
+  ;; returned next position until rc is not 0. pos = end + 1 is exhausted.
+  (def via-next-hop-into ((buf &u8-vec) (pos i64) (end i64) (flags i64) (max-depth i64)
+                          (out !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len out) 10) out)
+      ((and (size? end) (fx<= end (u8-vec-len buf)) (fx= pos (fx+ end 1))
+            (u64< flags 16) (u64< max-depth 17))
+       (hop-none out pos 1))
+      ((not (args? buf pos end flags 0 0 max-depth)) (hop-none out -1 -1))
+      (t
+       (let ((p (element buf pos end flags)))
+         (if (done? buf p end)
+           (if (fx= (fxand flags 1) 0) (hop-none out p -4) (hop-none out (fx+ end 1) 1))
+           (bind (vs ve bs be cs ce q x) (hop buf p end flags max-depth)
+             (if (fx< x 0) (hop-none out q x)
+               (let* ((n (if (fx= q end) end (element buf (fx+ q 1) end flags)))
+                      (stop (done? buf n end)))
+                 (if (and stop (fx< q end) (fx= (fxand flags 1) 0)) (hop-none out n -4)
+                   (hop-write out (if (fx= vs p) -1 p) (if (fx= vs p) 0 (fx- (fx- vs p) 1))
+                     vs (fx- ve vs) bs (fx- be bs) cs (fx- ce cs) (if stop (fx+ end 1) n) 0))))))))))
+
+  ;; Compare a[i..e) with the bytes of b at offset d further on, without ASCII case.
+  (def- same-ci? ((a &u8-vec) (i i64) (e i64) (b &u8-vec) (d i64)) -> bool
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (if (fx= i e) t
+      (let ((x (u8-vec-ref a i)) (y (u8-vec-ref b (fx+ i d))))
+        (if (or (fx= x y) (and (fx= (fxor x 32) (fxor y 32)) (fx>= (fxor x 32) 97) (fx<= (fxor x 32) 122)))
+          (same-ci? a (fx+ i 1) e b d) nil))))
+  ;; Search hops for the received-by at own[os..os+on). Without a port in own, the port of
+  ;; a hop is ignored. Each hop compares at most its own length.
+  (def- by-loop ((buf &u8-vec) (pos i64) (end i64) (flags i64) (mh i64) (md i64) (hc i64)
+                 (own &u8-vec) (os i64) (on i64) (ported bool)) -> i64
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (element buf pos end flags)))
+      (cond
+        ((done? buf p end) (if (fx= (fxand flags 1) 0) -4 0))
+        ((fx>= hc mh) -3)
+        (t
+         (bind (vs ve bs be cs ce q x) (hop buf p end flags md)
+           (cond
+             ((fx< x 0) x)
+             ((and (fx= on (fx- (fx- be bs) (if ported 0 (fxand (fxshr x 5) 7))))
+                   (same-ci? buf bs (fx+ bs on) own (fx- os bs))) 1)
+             ((fx= q end) 0)
+             (t (by-loop buf (fx+ q 1) end flags mh md (fx+ hc 1) own os on ported))))))))
+  ;; Look for a proxy's own received-by own[own-start..own-end) in one pass: 1 found, 0 not
+  ;; found, or a validator code. The first match ends the search, so bytes after it are not
+  ;; checked and cannot hide a loop. A fault before a match is reported: to fail closed,
+  ;; forward only on 0. The comparison ignores ASCII case and is textual, so two spellings
+  ;; of one IPv6 address differ. own without a port matches any port; own with a port needs
+  ;; the same port. A malformed own is -1.
+  (def via-contains-by-check ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                              (max-hops i64) (max-depth i64) (own &u8-vec) (own-start i64)
+                              (own-end i64)) -> i64
+    (let ((rc (admit buf start end flags max-len max-hops max-depth)))
+      (cond
+        ((fx< rc 0) rc)
+        ((not (and (size? own-start) (fx<= own-start own-end)
+                   (fx<= own-end (u8-vec-len own)))) -1)
+        (t
+         (bind (p x) (by-end own own-start own-end 0)
+           (if (or (fx< x 0) (fx< p own-end)) -1
+             (by-loop buf start end flags max-hops max-depth 0 own own-start
+               (fx- own-end own-start) (fx> (fxand x 224) 0))))))))
+  ;; True if via-contains-by-check finds the name. A malformed chain can give false.
+  (def via-contains-by? ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                         (max-hops i64) (max-depth i64) (own &u8-vec) (own-start i64)
+                         (own-end i64)) -> bool
+    (fx= (via-contains-by-check buf start end flags max-len max-hops max-depth
+           own own-start own-end) 1))
+
+  ;; Shared emitter preflight. O(1): arguments and window, max-len, then room. Then a scan
+  ;; that must give exactly the size the caller passed.
+  (def- emit-check ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mh i64) (md i64)
+                    (strip bool) (size i64) (dlen i64) (wp i64)) -> i64
+    (let ((rc (admit buf start end flags ml mh md)))
+      (cond
+        ((not (and (size? size) (size? wp) (fx<= wp dlen))) -1)
+        ((fx< rc 0) rc)
+        ((fx> size (fx- dlen wp)) -14)
+        (t
+         (let ((n (size-loop buf start end flags mh md strip 0 0)))
+           (if (or (fx< n 0) (fx= n size)) n -1))))))
+  ;; Preflight for via-emit-canonical-into with a destination of dlen bytes: size or a code.
+  (def via-emit-canonical-check ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                 (max-hops i64) (max-depth i64) (size i64) (dlen i64)
+                                 (wp i64)) -> i64
+    (emit-check buf start end flags max-len max-hops max-depth nil size dlen wp))
+  ;; Preflight for via-emit-strip-comments-into: size or a code.
+  (def via-emit-strip-comments-check ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                      (max-len i64) (max-hops i64) (max-depth i64) (size i64)
+                                      (dlen i64) (wp i64)) -> i64
+    (emit-check buf start end flags max-len max-hops max-depth t size dlen wp))
+  ;; Copy buf[i..e) to dst[wp..). The preflight has proved the room.
+  (def- copy ((dst !u8-vec) (wp i64) (buf &u8-vec) (i i64) (e i64)) -> !u8-vec
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (if (fx= i e) dst
+      (copy (u8-vec-set dst wp (u8-vec-ref buf i)) (fx+ wp 1) buf (fx+ i 1) e)))
+  ;; Write every hop of a value that passed the preflight.
+  (def- emit-loop ((dst !u8-vec) (wp i64) (buf &u8-vec) (pos i64) (end i64) (flags i64)
+                   (md i64) (strip bool) (first bool)) -> !u8-vec
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (element buf pos end flags)))
+      (if (fx= p end) dst
+        (bind (vs ve bs be cs ce q x) (hop buf p end flags md)
+          (let* (((d0 !u8-vec) (if first dst (u8-vec-set (u8-vec-set dst wp 44) (fx+ wp 1) 32)))
+                 (w0 (if first wp (fx+ wp 2)))
+                 (w1 (fx+ w0 (fx- ve p)))
+                 (w2 (fx+ (fx+ w1 1) (fx- be bs)))
+                 ((d1 !u8-vec) (u8-vec-set (copy d0 w0 buf p ve) w1 32))
+                 ((d2 !u8-vec) (copy d1 (fx+ w1 1) buf bs be))
+                 (bare (or strip (fx< cs 0)))
+                 ((d3 !u8-vec) (if bare d2 (copy (u8-vec-set d2 w2 32) (fx+ w2 1) buf cs ce)))
+                 (w3 (if bare w2 (fx+ (fx+ w2 1) (fx- ce cs)))))
+            (if (fx= q end) d3
+              (emit-loop d3 w3 buf (fx+ q 1) end flags md strip nil)))))))
+  ;; Emit the canonical form at dst[wp..wp+size). dst is untouched on any error.
+  (def via-emit-canonical-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                (max-hops i64) (max-depth i64) (size i64) (dst !u8-vec)
+                                (wp i64)) -> !u8-vec
+    (if (fx< (emit-check buf start end flags max-len max-hops max-depth nil size
+               (u8-vec-len dst) wp) 0) dst
+      (emit-loop dst wp buf start end flags max-depth nil t)))
+  ;; Emit the canonical form without comments. dst is untouched on any error.
+  (def via-emit-strip-comments-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                     (max-len i64) (max-hops i64) (max-depth i64) (size i64)
+                                     (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx< (emit-check buf start end flags max-len max-hops max-depth t size
+               (u8-vec-len dst) wp) 0) dst
+      (emit-loop dst wp buf start end flags max-depth t t)))
+
+  ;; Constant diagnostic text for a status code.
+  (def via-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "via: ok")
+      (-1 "via: bad bounds, flags, limits, size, own name or destination window")
+      (-2 "via: value exceeds max-len")
+      (-3 "via: hop count exceeds max-hops")
+      (-4 "via: empty list element")
+      (-5 "via: invalid protocol token")
+      (-6 "via: protocol-name required")
+      (-7 "via: separator expected")
+      (-8 "via: invalid received-by")
+      (-9 "via: invalid IPv6 address")
+      (-10 "via: invalid port")
+      (-11 "via: comment forbidden")
+      (-12 "via: malformed or unclosed comment")
+      (-13 "via: comment nesting exceeds max-depth")
+      (-14 "via: insufficient destination room")
+      (else "via: unknown status"))))
