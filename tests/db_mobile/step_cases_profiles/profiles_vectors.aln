@@ -112,7 +112,32 @@
            (check-reply "filtered reply" st (vec-search q 3 allow nul) (vec hit1 hit2))
            (check-reply "hybrid reply" st (vec-search q 3 nul keys)
              (vec (hit -7 0.03252247488101534) (hit 40 0.032266458495966696)
-                  (hit big 0.016129032258064516))))))
+                  (hit big 0.016129032258064516)))
+           (check-dim4096-and-last-lane))))
+
+  ;; Boundary checks for vector decoding: exact max dimension 4096 and ranking that depends on the last lane.
+  (def- check-dim4096-and-last-lane () -> bool
+    (let* ((nul (pr/MvNull))
+           (v4096 (pr/MvList (vec-set (vec-make 4096 (pr/MvReal 0.0)) 4095 (pr/MvReal 1.0))))
+           (c1 (fx/f-call (fx/full-state)
+                 (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltV409" 46)))
+           (r1 (fx/run-steps fx/f-call (car c1) (wire/write (vec (wire/note-insert 10 "max" 1)))
+                 (list (wire/persisted 1) (wire/maintain (list 20 2 1 4096 4194304 1))
+                       (wire/put-vector 2 10 v4096 1))))
+           (q4096 (fx/f-call (car r1) (vec-search v4096 1 nul nul)))
+           (c2 (fx/f-call (fx/full-state)
+                 (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltVLst" 47)))
+           (r2 (fx/run-steps fx/f-call (car c2)
+                 (wire/write (vec (wire/note-insert 10 "last" 1) (wire/note-insert 20 "first" 2)))
+                 (list (wire/persisted 1) (wire/maintain (list 20 2 1 4 4194304 1))
+                       (wire/put-vector 2 10 (wire/vector4 0.0 0.0 0.0 2.0) 1)
+                       (wire/put-vector 2 20 (wire/vector4 1.0 0.0 0.0 0.0) 1))))
+           (qlast (wire/vector4 0.25 0.0 0.0 2.0)))
+      (and (fx/check-ok "dim4096 setup" (cdr r1))
+           (fx/check-count "dim4096 search" (cdr q4096) 0 1)
+           (fx/check-ok "last-lane setup" (cdr r2))
+           (check-reply "last-lane ranking" (car r2) (vec-search qlast 2 nul nul)
+             (vec (hit 10 -4.0) (hit 20 -0.25))))))
 
   ;; Build action 10 with the supplied search definition version and rank flags.
   (def- register-search ((id i64) (dv i64) (rank pr/Mv)) -> wire/Request

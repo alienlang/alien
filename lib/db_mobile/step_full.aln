@@ -94,12 +94,28 @@
   (def- ok-out ((st FullState) (body pr/Mv)) -> FullStepOut
     (make-fullstepout st (sc/mv-ok-resp body) nil))
 
+  ;; Copy of st with sidecar vs under sid, preserving search state and incarnation sequence.
+  (defmacro put-sidecar-same (st sid vs)
+    `(put-sidecar ,st (fullstate-search ,st) ,sid ,vs (fullstate-inc-seq ,st)))
+
+  ;; True iff dim is within [VEC-MIN-DIM, VEC-MAX-DIM].
+  (defmacro dim-valid-p (dim)
+    `(and (fx>= ,dim (vc/VEC-MIN-DIM)) (fx<= ,dim (vc/VEC-MAX-DIM))))
+
+  ;; Fail on st with STATUS-BAD-REQUEST and msg.
+  (def- bad-req ((st FullState) (msg str)) -> FullStepOut
+    (fail-out st (sc/STATUS-BAD-REQUEST) msg))
+
   ;; Copy the f64 numbers xs[i..n) into out, or return nil at the first other item.
   (def- dec-f64-vec-loop ((xs (vec pr/Mv)) (i i64) (n i64) (out (!vec f64))) -> (? (vec f64))
     (if (fx>= i n)
       out
       (let ((r (sc/mv-as-real (vec-ref xs i))))
         (if (null r) nil (dec-f64-vec-loop xs (fx+ i 1) n (vec-set out i r))))))
+
+  ;; Decode a dim-length MvList into an f64 vector, or nil if any lane is not a real.
+  (defmacro dec-f64-vec (xs dim)
+    `(dec-f64-vec-loop ,xs 0 ,dim (vec-make ,dim 0.0)))
 
   ;; Decode VecMetric from integer tag (0=L2, 1=IP, 2=Cosine).
   (def- metric-from-tag ((tag i64)) -> (? vc/VecMetric)
@@ -312,19 +328,19 @@
         ((null eng) (not-ready-out st c "adms: vector reopen requires ready handle"))
         ((or (fx< sid 1) (fx< req-tid 0) (fx<= mb 0)
              (and (not (en/engine-read-only eng)) (not (sg/struct-id-valid-p sid))))
-         (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-reopen args"))
+         (bad-req st "adms: invalid vec-reopen args"))
         ((and (not (en/engine-read-only eng)) (not (core/core-state-quiescent-p c)))
          (state-fail st "adms: vec-reopen requires quiescent writable handle"))
         ((struct-id-non-vec-p (core/corestate-active-structs c) sid)
          (state-fail st "adms: struct id collision with non-vector structure"))
         ((full-state-has-import-id-p st imp-id)
-         (fail-out st (sc/STATUS-BAD-REQUEST) "adms: duplicate active vector import-id"))
+         (bad-req st "adms: duplicate active vector import-id"))
         (t
          (match (vsv/admh-open-view-ext eb host-mapped certify-lanes imp-id)
            ((res/Ok vw)
             (let ((tid (if (fx> req-tid 0) req-tid (vsv/vsegheader-tid (vsv/vectorsegview-hdr vw)))))
               (if (fx< tid 1)
-                (fail-out st (sc/STATUS-BAD-REQUEST) "adms: vec-reopen resolved tid must be >= 1")
+                (bad-req st "adms: vec-reopen resolved tid must be >= 1")
                 (reopened-out st sid tid (vc/vec-sidecar-from-mapped-view vw mb) mb
                               (en/engine-read-only eng) (retired-id st sid)))))
            (_ (vec-fail st (vc/VecBadSegment))))))))
@@ -359,7 +375,7 @@
       (cond
         ((null eng) (not-ready-out st c "adms: vector drop requires ready handle"))
         ((fx< sid 1)
-         (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-drop sid"))
+         (bad-req st "adms: invalid vec-drop sid"))
         ((and (not (en/engine-read-only eng)) (not (core/core-state-quiescent-p c)))
          (state-fail st "adms: vec-drop requires quiescent writable handle"))
         (t
@@ -387,8 +403,7 @@
                ((res/Ok pr)
                 (let* ((upd-vs (car pr))
                        (raw (cdr pr))
-                       (st1 (if (null upd-vs) nil
-                              (put-sidecar st (fullstate-search st) sid upd-vs (fullstate-inc-seq st)))))
+                       (st1 (if (null upd-vs) nil (put-sidecar-same st sid upd-vs))))
                   (cons st1 (res/Ok raw))))
                ((res/Err st-code)
                 (cons nil
@@ -424,7 +439,7 @@
                (tid (get-or (fullstate-vec-tids st) sid nil)))
            (if (or (null vs0) (null tid) (null pk) (null fv) (null (sc/mv-int-at xs 4))
                    (null (sc/mv-int-at xs 5)))
-             (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-put args")
+             (bad-req st "adms: invalid vec-put args")
              (let* ((ss0 (fullstate-search st))
                     ;; Verify owning row exists in tid threading VerifiedCache & latching quarantine!
                     (vr (en/eng-get-row-vcache eng tid pk
@@ -438,13 +453,11 @@
                  ((res/Ok row)
                   (cond
                     ((null row) (fail-out st1 (sc/STATUS-NOT-FOUND) "adms: vector target row not found"))
-                    ((or (fx< dim (vc/VEC-MIN-DIM)) (fx> dim (vc/VEC-MAX-DIM)))
-                     (fail-out st1 (sc/STATUS-BAD-REQUEST) "adms: vector dimension out of range"))
+                    ((not (dim-valid-p dim)) (bad-req st1 "adms: vector dimension out of range"))
                     (t
-                     (let ((lanes (dec-f64-vec-loop fv 0 dim (vec-make dim 0.0)))
-                           (iseq (fullstate-inc-seq st)))
+                     (let ((lanes (dec-f64-vec fv dim)) (iseq (fullstate-inc-seq st)))
                        (if (null lanes)
-                         (fail-out st1 (sc/STATUS-BAD-REQUEST) "adms: invalid vector lane")
+                         (bad-req st1 "adms: invalid vector lane")
                          (with-vector vs1 st1 (vc/vec-put vs0 pk lanes (vc/make-vectoken iseq 0))
                            (ok-out (put-sidecar st1 ss1 sid vs1 (fx+ iseq 1))
                                    (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1))
@@ -455,7 +468,7 @@
              ((or (null vs0) (null pk)) (no-sidecar st))
              ((fx= act 22)
               (let ((vs1 (vc/vec-delete vs0 pk)))
-                (ok-out (put-sidecar st (fullstate-search st) sid vs1 (fullstate-inc-seq st))
+                (ok-out (put-sidecar-same st sid vs1)
                         (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1)))))))
              ((fx= act 23) (resharded-out st sid (vc/vec-promote-delta vs0) nil))
              ((fx= act 24)
@@ -466,8 +479,7 @@
                                          (ACTION25-MAX-BYTES) t)
                 ((res/Ok pr)
                  (let ((upd (car pr)))
-                   (ok-out (if (null upd) st
-                             (put-sidecar st (fullstate-search st) sid upd (fullstate-inc-seq st)))
+                   (ok-out (if (null upd) st (put-sidecar-same st sid upd))
                            (pr/MvList (vec (pr/MvBytes (cdr pr)))))))
                 ((res/Err code)
                  (fail-out st code "adms: vector snapshot export failed or exceeds 4 MiB wire cap")))))))
@@ -478,11 +490,11 @@
              ((not (core/core-state-quiescent-p c))
               (state-fail st "adms: vec-register requires ready, writable, quiescent handle"))
              ((or (null mt) (null dim) (null mb) (null tid) (not (sg/struct-id-valid-p sid)) (fx< tid 1))
-              (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-register args"))
+              (bad-req st "adms: invalid vec-register args"))
              (t
               (let ((m0 (metric-from-tag mt)))
                 (if (null m0)
-                  (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vector metric")
+                  (bad-req st "adms: invalid vector metric")
                   (with-vector vs st (vc/vec-sidecar-new m0 dim mb)
                     (attach-out st sid tid vs nil
                                 (pr/MvList (vec (pr/MvInt sid) (pr/MvInt (vc/vec-sidecar-dim vs))))))))))))
@@ -491,7 +503,7 @@
                (tid (if (fx= n 5) (sc/mv-int-at xs 4) 1)))
            (cond
              ((or (null mb) (null raw) (null tid) (not (sg/struct-id-valid-p sid)) (fx< tid 1))
-              (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-reopen args"))
+              (bad-req st "adms: invalid vec-reopen args"))
              ((not (core/core-state-quiescent-p c))
               (state-fail st "adms: vec-reopen requires ready, writable, quiescent handle"))
              ((and (fx>= (len raw) 4) (string-eq-at raw 0 (vseg/ADMH-MAGIC)))
@@ -500,7 +512,7 @@
                 ((res/Ok vw)
                  (let ((htid (vsv/vsegheader-tid (vsv/vectorsegview-hdr vw))))
                    (if (or (fx< htid 1) (and (fx= n 5) (not (fx= tid htid))))
-                     (fail-out st (sc/STATUS-BAD-REQUEST) "adms: vec-reopen tid mismatches ADMH header")
+                     (bad-req st "adms: vec-reopen tid mismatches ADMH header")
                      (reopened-out st sid htid (vc/vec-sidecar-from-mapped-view vw mb) mb nil nil))))
                 (_ (vec-fail st (vc/VecBadSegment)))))
              (t
@@ -512,9 +524,9 @@
          (cond
            ((not (core/core-state-quiescent-p c))
             (state-fail st "adms: vec-drop requires ready, writable, quiescent handle"))
-           ((null sid0) (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-drop sid"))
+           ((null sid0) (bad-req st "adms: invalid vec-drop sid"))
            (t (ok-out (without-sidecar st sid nil) (pr/MvList (vec (pr/MvBool t)))))))
-        (t (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vector maintain action")))))
+        (t (bad-req st "adms: invalid vector maintain action")))))
 
   ;; Extract primary keys from VecHit list in rank order (100% tail-recursive).
   (def- extract-vec-pks ((hs (list vc/VecHit)) (acc (list i64))) -> (list i64)
@@ -528,7 +540,7 @@
         ((or (not (ss/phase-readable-p (core/corestate-phase c))) (null (core/corestate-eng c)))
          (fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready"))
         ((or (null xs) (not (fx= (vec-len xs) 8)))
-         (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vector-search request"))
+         (bad-req st "adms: invalid vector-search request"))
         (t
          (let* ((sid (sc/mv-int-at xs 0)) (qv (sc/mv-as-list (vec-ref xs 1))) (k (sc/mv-int-at xs 2))
                 (ef (sc/mv-int-at xs 3)) (ex (sc/mv-as-bool-tag (vec-ref xs 4)))
@@ -536,13 +548,11 @@
                 (vs (if (null sid) nil (get-or (fullstate-vectors st) sid nil))))
            (cond
              ((or (null vs) (null qv) (null k) (null ef) (fx< ex 0) (null rrfk)) (no-sidecar st))
-             ((or (fx< n (vc/VEC-MIN-DIM)) (fx> n (vc/VEC-MAX-DIM)))
-              (fail-out st (sc/STATUS-BAD-REQUEST) "adms: query vector dimension invalid"))
+             ((not (dim-valid-p n)) (bad-req st "adms: query vector dimension invalid"))
              (t
-              (let* ((q (dec-f64-vec-loop qv 0 n (vec-make n 0.0)))
-                     (allowed (vec-ref xs 5)) (all (sc/mv-null-p allowed)))
+              (let* ((q (dec-f64-vec qv n)) (allowed (vec-ref xs 5)) (all (sc/mv-null-p allowed)))
                 (if (null q)
-                  (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid query vector lane")
+                  (bad-req st "adms: invalid query vector lane")
                   (match (if all (res/Ok nil) (sc/mv-to-i64-list allowed))
                     ((res/Ok alw)
                      (with-vector hs st (vc/vec-search vs q k ef (fx= ex 1) (if all nil (pks-to-map alw (map))))
@@ -552,8 +562,8 @@
                            ((res/Ok bpks)
                             (with-vector fused st (vc/vec-hybrid-rrf bpks (extract-vec-pks hs nil) k rrfk)
                               (vec-hits-ok st fused)))
-                           (_ (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid hybrid bm25 pk list"))))))
-                    (_ (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid allowed pk list"))))))))))))
+                           (_ (bad-req st "adms: invalid hybrid bm25 pk list"))))))
+                    (_ (bad-req st "adms: invalid allowed pk list"))))))))))))
 
   ;; Undo a Full-only step if the caller could not receive its result.
   (def- out-or-undo ((st FullState) (out FullStepOut)) -> FullStepOut
@@ -603,47 +613,46 @@
   ;; Fast-path OP-VECTOR-SEARCH (`op = 21`) bypass for unfiltered non-hybrid ADMQ frames: verifies header/CRC32C,
   ;; extracts `[sid, MvList(dim MvReal), k, ef, exact, MvNull, MvNull, MvReal(rrfk)]` without intermediate values,
   ;; and returns `nil` on any non-matching or error frame so `pr/admq-decode` preserves exact error parity.
-  (def- fast-step-vector-search ((st0 FullState) (raw str) (budget i64)) -> (? FullStepOut)
-    (let ((n (len raw)))
-      ;; The dimension cap and exact frame length bound the wire size. The heap charge bounds the byte budget.
-      (if (or (fx< n 68)
-              (let ((c0 (sstep/searchstate-core (fullstate-search st0))))
-                (or (not (ss/phase-readable-p (core/corestate-phase c0)))
-                    (null (core/corestate-eng c0))
-                    (ss/r2extstate-ckpt-active (core/corestate-r2 c0))))
-              ;; "ADMQ" in little-endian byte order.
-              (not (fx= (bytes-u32-at raw 0) 1364018241))
-              (not (fx= (bytes-u32-at raw 4) (pr/ADMP-VERSION)))
-              (not (fx= (bytes-u32-at raw 8) n))
-              ;; List tag 7, LE count 8 and integer tag 3 at bytes 16 to 21, after the opcode's zero top byte.
-              (not (fx= (bytes-u56-at raw 15) 844424930658048))
-              (not (fx= (char-code-at raw 30) 7)))
-        nil
-        (let* ((qdim (bytes-u32-at raw 31))
-               (tail-pos (fx+ 35 (fx* qdim 9)))
-               (est-bud (fx+ (pr/ADMP-VALUE-CHARGE)
-                             (fx* (fx+ qdim 10) (fx+ (pr/ADMP-VALUE-CHARGE) (pr/ADMP-SLOT-CHARGE))))))
-          (if (or (fx< qdim (vc/VEC-MIN-DIM)) (fx> qdim (vc/VEC-MAX-DIM))
-                  (fx> est-bud budget)
-                  (not (fx= n (fx+ tail-pos 34)))
-                  (not (fx= (char-code-at raw tail-pos) 3))
-                  (not (fx= (char-code-at raw (fx+ tail-pos 9)) 3))
-                  ;; A bool tag (1 or 2), two null tags and the real tag 4: 67108865 or 67108866 as a u32.
-                  (let ((tags (bytes-u32-at raw (fx+ tail-pos 18))))
-                    (and (not (fx= tags 67108865)) (not (fx= tags 67108866))))
-                  (let ((rk (bytes-f64-at raw (fx+ tail-pos 22)))) (not (f64= (f64- rk rk) 0.0)))
-                  (not (fx= (bytes-crc32c raw 0 (fx- n 4)) (bytes-u32-at raw (fx- n 4)))))
-            nil
-            (bind (sid ok-s) (cd/read-i61 raw 22)
-              (bind (k ok-k) (cd/read-i61 raw (fx+ tail-pos 1))
-                (bind (ef ok-e) (cd/read-i61 raw (fx+ tail-pos 10))
-                  (let ((vs (if ok-s (get-or (fullstate-vectors st0) sid nil) nil)))
-                    (if (or (not ok-k) (not ok-e) (null vs))
-                      nil
-                      (match (vc/vec-search-mv-reals vs raw 35 qdim k ef
-                                                     (fx= (char-code-at raw (fx+ tail-pos 18)) 2))
-                        ((res/Ok hs) (out-or-undo st0 (vec-hits-ok (cleared-step st0) hs)))
-                        (_ nil))))))))))))
+  (def- fast-step-vector-search ((st0 FullState) (raw str) (n i64) (budget i64)) -> (? FullStepOut)
+    ;; The dimension cap and exact frame length bound the wire size. The heap charge bounds the byte budget.
+    (if (or (fx< n 68)
+            (let ((c0 (sstep/searchstate-core (fullstate-search st0))))
+              (or (not (ss/phase-readable-p (core/corestate-phase c0)))
+                  (null (core/corestate-eng c0))
+                  (ss/r2extstate-ckpt-active (core/corestate-r2 c0))))
+            ;; "ADMQ" in little-endian byte order.
+            (not (fx= (bytes-u32-at raw 0) 1364018241))
+            (not (fx= (bytes-u32-at raw 4) (pr/ADMP-VERSION)))
+            (not (fx= (bytes-u32-at raw 8) n))
+            ;; List tag 7, LE count 8 and integer tag 3 at bytes 16 to 21, after the opcode's zero top byte.
+            (not (fx= (bytes-u56-at raw 15) 844424930658048))
+            (not (fx= (char-code-at raw 30) 7)))
+      nil
+      (let* ((qdim (bytes-u32-at raw 31))
+             (tail-pos (fx+ 35 (fx* qdim 9)))
+             (est-bud (fx+ (pr/ADMP-VALUE-CHARGE)
+                           (fx* (fx+ qdim 10) (fx+ (pr/ADMP-VALUE-CHARGE) (pr/ADMP-SLOT-CHARGE))))))
+        (if (or (not (dim-valid-p qdim))
+                (fx> est-bud budget)
+                (not (fx= n (fx+ tail-pos 34)))
+                (not (fx= (char-code-at raw tail-pos) 3))
+                (not (fx= (char-code-at raw (fx+ tail-pos 9)) 3))
+                ;; A bool tag (1 or 2), two null tags and the real tag 4: 67108865 or 67108866 as a u32.
+                (let ((tags (bytes-u32-at raw (fx+ tail-pos 18))))
+                  (and (not (fx= tags 67108865)) (not (fx= tags 67108866))))
+                (let ((rk (bytes-f64-at raw (fx+ tail-pos 22)))) (not (f64= (f64- rk rk) 0.0)))
+                (not (fx= (bytes-crc32c raw 0 (fx- n 4)) (bytes-u32-at raw (fx- n 4)))))
+          nil
+          (bind (sid ok-s) (cd/read-i61 raw 22)
+            (bind (k ok-k) (cd/read-i61 raw (fx+ tail-pos 1))
+              (bind (ef ok-e) (cd/read-i61 raw (fx+ tail-pos 10))
+                (let ((vs (if ok-s (get-or (fullstate-vectors st0) sid nil) nil)))
+                  (if (or (not ok-k) (not ok-e) (null vs))
+                    nil
+                    (match (vc/vec-search-mv-reals vs raw 35 qdim k ef
+                                                   (fx= (char-code-at raw (fx+ tail-pos 18)) 2))
+                      ((res/Ok hs) (out-or-undo st0 (vec-hits-ok (cleared-step st0) hs)))
+                      (_ nil)))))))))))
 
   ;; Adopt a changed core state only when its encoded response was accepted.
   (def- core-out ((st FullState) (out core/StepOut)) -> FullStepOut
@@ -656,14 +665,16 @@
 
   ;; Serve canonical point gets first. Other frames only try a parser for their opcode.
   (def- fast-step ((st FullState) (raw str) (budget i64)) -> (? FullStepOut)
-    (let* ((c (sstep/searchstate-core (fullstate-search st))) (get (loc/fast-step-get c raw budget)))
+    (let* ((c (sstep/searchstate-core (fullstate-search st)))
+           (n (len raw))
+           (get (if (fx= n 43) (loc/fast-step-get c raw budget) nil)))
       (cond
         ((not (null get)) (core-out st get))
-        ((fx< (len raw) 16) nil)
+        ((fx< n 16) nil)
         (t
          (let ((op (bytes-u32-at raw 12)))
            (cond
-             ((fx= op (pr/OP-VECTOR-SEARCH)) (fast-step-vector-search st raw budget))
+             ((fx= op (pr/OP-VECTOR-SEARCH)) (fast-step-vector-search st raw n budget))
              ((fx= op (pr/OP-OPEN-SELECT))
               (let ((out (core/core-fast-step-open-select c raw budget)))
                 (if (null out) nil (core-out st out))))
