@@ -1,0 +1,867 @@
+;;; Comprehensive conformance tests for lib/checked_data_mods/iban_checked.aln
+;;; (`--caps none --strict-types --fail-on-opt-fallback`). Covers:
+;;; - 35 published SWIFT examples plus 53 synthetic valid vectors covering all 88 table entries
+;;; - Every error code -1..-11 at start=0 and start>0 with exact absolute offsets
+;;;   and non-NUL sentinel bytes (' ', '0', '9', 'A', 'Z', 'a', '-') flanking spans
+;;; - 10-slot meta reset on reuse, untouched tail slots >=10, untouched short meta <10
+;;; - iban-meta-rc length, range, and out-of-fixnum (2^60, INT64_MAX, INT64_MIN) guards
+;;; - max-len DoS budget checked before syntax scanning and off-by-one at exact limit
+;;; - check digits 00/01/99 rejection, 02/98 acceptance, compute-check-digits
+;;; - single-character typo & adjacent-transposition sweeps (same-class samples) plus
+;;;   explicit cross-class swap pair FR29...B1... / FR29...1B... both valid
+;;; - canonical electronic & print emitters (exact-fit, wp>0 -11, wp=dst-len, untouched dst on err,
+;;;   plus DE5137040044053201300 valid-checksum 21-char refusal with -7 under flags=0 and flags=4)
+;;; - 5,000-call bounded stress loop safe under compact Wasm32 (--wasm-no-tail-call)
+;;; - zero-alloc gc-probe-0 / gc-probe-10000 covering every public zero-alloc function
+;;;   (standalone probe in run_pkg_test verifies 0 B delta on 2^60, INT64_MAX, INT64_MIN at -O1/-O2/-Os)
+(import iban_checked :as ib)
+
+;; Assert integer equality for test `name`.
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean predicate `ok` holds for test `name`.
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Assert string equality for test `name`.
+(def- check-str ((name str) (got str) (want str)) -> i64
+  (if (equal got want)
+    0
+    (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; Copy bytes of string `s` into `!u8-vec` `out` in reverse order.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str->u8-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert byte string `s` into a fresh affine `!u8-vec`.
+(def- str->u8 ((s str)) -> !u8-vec
+  (let ((n (len s)))
+    (str->u8-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Copy `v[i..n)` into `!strbuf` `sb` and freeze to a string.
+(def- u8->str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert slice `v[p..n)` into an exact byte string.
+(def- u8->str ((v &u8-vec) (p i64) (n i64)) -> str
+  (u8->str-loop v p n (strbuf-new (fx- n p))))
+
+;; Copy `n` bytes from `src[soff..)` into `dst[doff..)`.
+(def- copy-loop ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-loop src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+;; Wrap string `s` inside a longer buffer flanked by sentinel bytes `pre` and `post`.
+(def- wrap-sent ((pre i64) (s str) (post i64) (plen i64) (slen i64)) -> u8-vec
+  (let* ((d (str->u8 s))
+         (n (u8-vec-len d))
+         (tot (fx+ (fx+ plen n) slen))
+         ((v0 !u8-vec) (u8-vec-make tot post))
+         ((v1 !u8-vec) (if (fx> plen 0) (u8-vec-set v0 (fx- plen 1) pre) v0))
+         ((v2 !u8-vec) (copy-loop d 0 v1 plen 0 n))
+         ((v3 !u8-vec) (if (fx> slen 0) (u8-vec-set v2 (fx+ plen n) post) v2)))
+    v3))
+
+;; Return `t` iff `v[lo..hi)` equals every byte of `want`.
+(def- slice-eq-str? ((v &u8-vec) (lo i64) (hi i64) (want str)) -> bool
+  (and (fx= (fx- hi lo) (len want)) (equal (u8->str v lo hi) want)))
+
+;; Return `t` iff every byte in `v[lo..hi)` equals `b`.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (u8-vec-ref v lo) b) (all-byte? v (fx+ lo 1) hi b))
+    (t nil)))
+
+;; Validate `s` at `start=0` and behind each non-NUL sentinel at `start=7`, asserting `rc` and `off`.
+(def- check-err-all-sentinels ((name str) (s str) (max-len i64) (flags i64) (want-rc i64) (want-rel-off i64)) -> i64
+  (let* ((b0 (str->u8 s))
+         ((m0 !i64-vec) (ib/iban-validate-into b0 0 (u8-vec-len b0) max-len flags (ib/iban-meta-new)))
+         (_ (check-eq (cat name " s0 rc") (ib/iban-meta-rc m0) want-rc))
+         (_ (check-eq (cat name " s0 off") (i64-vec-ref m0 9) want-rel-off))
+         (_ (check-eq (cat name " s0 slot0") (i64-vec-ref m0 0) -1))
+         (_ (check-eq (cat name " s0 slot7") (i64-vec-ref m0 7) -1)))
+    (check-err-sent-loop name s max-len flags want-rc want-rel-off (list 32 48 57 65 90 97 45))))
+
+;; Helper iterating non-NUL flanking sentinel bytes `(32 ' ', 48 '0', 57 '9', 65 'A', 90 'Z', 97 'a', 45 '-')`.
+(def- check-err-sent-loop ((name str) (s str) (max-len i64) (flags i64)
+                           (want-rc i64) (want-rel-off i64) (sents (list i64))) -> i64
+  (if (null sents)
+    0
+    (let* ((sb (car sents))
+           (plen 7)
+           (n (len s))
+           (b (wrap-sent sb s sb plen 5))
+           ((m !i64-vec) (ib/iban-validate-into b plen (fx+ plen n) max-len flags (ib/iban-meta-new)))
+           (want-abs (if (fx= want-rc -1) -1 (fx+ plen want-rel-off))))
+      (progn
+        (check-eq (cat name " sent=" (str sb) " rc") (ib/iban-meta-rc m) want-rc)
+        (check-eq (cat name " sent=" (str sb) " off") (i64-vec-ref m 9) want-abs)
+        (check-err-sent-loop name s max-len flags want-rc want-rel-off (cdr sents))))))
+
+;; Verify one valid official IBAN: country length, meta slots, check digits, and round-trip emitters.
+(def- check-valid-vec ((iban str) (want-len i64)) -> i64
+  (let* ((c0 (byte iban 0))
+         (c1 (byte iban 1))
+         (packed (fxor (fxshl c0 8) c1))
+         (cd-want (fx+ (fx* (fx- (byte iban 2) 48) 10) (fx- (byte iban 3) 48)))
+         (buf (wrap-sent 45 iban 90 5 5))
+         (n (len iban))
+         (end (fx+ 5 n))
+         ((m !i64-vec) (ib/iban-validate-into buf 5 end 64 0 (ib/iban-meta-new)))
+         (esz (ib/iban-electronic-size buf 5 end 64 0))
+         (psz (ib/iban-print-size buf 5 end 64 0))
+         ((edst !u8-vec) (ib/iban-emit-electronic-into buf 5 end 64 0 (u8-vec-make (fx+ esz 2) 88) 1))
+         ((pdst !u8-vec) (ib/iban-emit-print-into buf 5 end 64 0 (u8-vec-make (fx+ psz 2) 88) 1))
+         (rc-p (ib/iban-validate pdst 1 (fx+ 1 psz) 64 (ib/FLAG_ALLOW_SPACES))))
+    (progn
+      (check-eq (cat iban " country-len") (ib/iban-country-len c0 c1) want-len)
+      (check-eq (cat iban " len") n want-len)
+      (check-eq (cat iban " rc") (ib/iban-meta-rc m) 0)
+      (check-eq (cat iban " clen") (i64-vec-ref m 0) want-len)
+      (check-eq (cat iban " cc") (i64-vec-ref m 1) packed)
+      (check-eq (cat iban " cd") (i64-vec-ref m 2) cd-want)
+      (check-eq (cat iban " bban") (i64-vec-ref m 3) (fx- want-len 4))
+      (check-eq (cat iban " sp") (i64-vec-ref m 4) 0)
+      (check-eq (cat iban " lo") (i64-vec-ref m 5) 0)
+      (check-eq (cat iban " known") (i64-vec-ref m 6) 1)
+      (check-eq (cat iban " flags") (i64-vec-ref m 7) 0)
+      (check-eq (cat iban " off") (i64-vec-ref m 9) -1)
+      (check-eq (cat iban " compute-cd") (ib/iban-compute-check-digits buf 5 end 64 0) cd-want)
+      (check-eq (cat iban " esz") esz want-len)
+      (check-eq (cat iban " psz") psz (fx+ want-len (fx/ (fx- want-len 1) 4)))
+      (check-true (cat iban " emit-elec") (slice-eq-str? edst 1 (fx+ 1 esz) iban))
+      (check-eq (cat iban " emit-elec pre") (u8-vec-ref edst 0) 88)
+      (check-eq (cat iban " emit-elec post") (u8-vec-ref edst (fx+ 1 esz)) 88)
+      (check-eq (cat iban " print-valid") rc-p 0))))
+
+;; Build a byte vec equal to `s` with byte at index `pos` replaced by `b` (supports bytes > 127).
+(def- str->u8-patch ((s str) (pos i64) (b i64)) -> u8-vec
+  (u8-vec-set (str->u8 s) pos b))
+
+;; Assert `iban-emit-check` returns `-11` for a short destination across non-NUL sentinels at start=0 and start=7.
+(def- check-emit-short-sentinels ((s str) (max-len i64) (flags i64) (dst-len i64) (wp i64)
+                                  (print? bool) (sents (list i64))) -> i64
+  (if (null sents)
+    0
+    (let* ((sb (car sents))
+           (b (wrap-sent sb s sb 7 5))
+           (rc (ib/iban-emit-check b 7 (fx+ 7 (len s)) max-len flags dst-len wp print?)))
+      (progn
+        (check-eq (cat "emit-11 sent=" (str sb)) rc -11)
+        (check-emit-short-sentinels s max-len flags dst-len wp print? (cdr sents))))))
+
+;; Verify 35 published SWIFT examples plus 53 synthetic valid vectors covering all 88 entries (first half: A-L).
+(def- test-swift-88-a () -> i64
+  (progn
+    (check-valid-vec "AD1400080001001234567890" 24)
+    (check-valid-vec "AE070331234567890123456" 23)
+    (check-valid-vec "AL35202111090000000001234567" 28)
+    (check-valid-vec "AT483200000012345864" 20)
+    (check-valid-vec "AZ96AZEJ00000000001234567890" 28)
+    (check-valid-vec "BA393385804800211234" 20)
+    (check-valid-vec "BE71096123456769" 16)
+    (check-valid-vec "BG18RZBB91550123456789" 22)
+    (check-valid-vec "BH02CITI00001077181611" 22)
+    (check-valid-vec "BI1320001100010000123456789" 27)
+    (check-valid-vec "BR1500000000000010932840814P2" 29)
+    (check-valid-vec "BY86AKBB10100000002966000000" 28)
+    (check-valid-vec "CH9300762011623852957" 21)
+    (check-valid-vec "CR23015108410026012345" 22)
+    (check-valid-vec "CY21002001950000357001234567" 28)
+    (check-valid-vec "CZ5508000000001234567899" 24)
+    (check-valid-vec "DE89370400440532013000" 22)
+    (check-valid-vec "DJ2110002010010409943020008" 27)
+    (check-valid-vec "DK9520000123456789" 18)
+    (check-valid-vec "DO22ACAU00000000000123456789" 28)
+    (check-valid-vec "EE471000001020145685" 20)
+    (check-valid-vec "EG380019000500000000263180002" 29)
+    (check-valid-vec "ES9121000418450200051332" 24)
+    (check-valid-vec "FI1410093000123458" 18)
+    (check-valid-vec "FK07SC012345678901" 18)
+    (check-valid-vec "FO4364600001234567" 18)
+    (check-valid-vec "FR7630006000011234567890189" 27)
+    (check-valid-vec "GB29NWBK60161331926819" 22)
+    (check-valid-vec "GE60NB0000000123456789" 22)
+    (check-valid-vec "GI75NWBK000000007099453" 23)
+    (check-valid-vec "GL8964710001000206" 18)
+    (check-valid-vec "GR9608100010000001234567890" 27)
+    (check-valid-vec "GT82TRAJ01020000001210029690" 28)
+    (check-valid-vec "HR1723600001101234565" 21)
+    (check-valid-vec "HU93116000060000000012345676" 28)
+    (check-valid-vec "IE64IRCE92050112345678" 22)
+    (check-valid-vec "IL170108000000012612345" 23)
+    (check-valid-vec "IQ98NBIQ850123456789012" 23)
+    (check-valid-vec "IS140159260076545510730339" 26)
+    (check-valid-vec "IT60X0542811101000000123456" 27)
+    (check-valid-vec "JO71CBJO0000000000001234567890" 30)
+    (check-valid-vec "KW81CBKU0000000000001234560101" 30)
+    (check-valid-vec "KZ86125KZT5004100100" 20)
+    (check-valid-vec "LB62099900000001001901229114" 28)
+    (check-valid-vec "LC55HEMM000100010012001200023015" 32)
+    (check-valid-vec "LI7408806123456789012" 21)
+    (check-valid-vec "LT601010012345678901" 20)
+    (check-valid-vec "LU120010001234567891" 20)
+    (check-valid-vec "LV97HABA0012345678910" 21)
+    (check-valid-vec "LY35002048000020100123456" 25)))
+
+;; Verify remaining vectors from 35 published SWIFT examples plus 53 synthetic valid vectors (second half: M-Y).
+(def- test-swift-88-b () -> i64
+  (progn
+    (check-valid-vec "MC5811222000010123456789030" 27)
+    (check-valid-vec "MD24AG000225100013104168" 24)
+    (check-valid-vec "ME25505000012345678951" 22)
+    (check-valid-vec "MK07250120000058984" 19)
+    (check-valid-vec "MN810005000012345678" 20)
+    (check-valid-vec "MR1300020001010000123456753" 27)
+    (check-valid-vec "MT31MALT01100000000000000000123" 31)
+    (check-valid-vec "MU43BOMM0101123456789101000MUR" 30)
+    (check-valid-vec "NI79BAMC00000000000003123123" 28)
+    (check-valid-vec "NL02ABNA0123456789" 18)
+    (check-valid-vec "NO9386011117947" 15)
+    (check-valid-vec "OM440101234567890123456" 23)
+    (check-valid-vec "PK36SCBL0000001123456702" 24)
+    (check-valid-vec "PL61109010140000071219812874" 28)
+    (check-valid-vec "PS92PALS000000000400123456702" 29)
+    (check-valid-vec "PT50000201231234567890154" 25)
+    (check-valid-vec "QA54QNBA000000000000693123456" 29)
+    (check-valid-vec "RO66BACX0000001234567890" 24)
+    (check-valid-vec "RS35105008123123123173" 22)
+    (check-valid-vec "RU0204452560040702810412345678901" 33)
+    (check-valid-vec "SA4420000001234567891234" 24)
+    (check-valid-vec "SC52BAHL01031234567890123456USD" 31)
+    (check-valid-vec "SD6401100000123456" 18)
+    (check-valid-vec "SE4550000000058398257466" 24)
+    (check-valid-vec "SI56191000000123438" 19)
+    (check-valid-vec "SK8975000000000012345671" 24)
+    (check-valid-vec "SM76P0854009812123456789123" 27)
+    (check-valid-vec "SO411000001001234567890" 23)
+    (check-valid-vec "ST68000100010051845310112" 25)
+    (check-valid-vec "SV62CENR00000000000000700025" 28)
+    (check-valid-vec "TL380080012345678910157" 23)
+    (check-valid-vec "TN5910006035183598478831" 24)
+    (check-valid-vec "TR330006100519786457841326" 26)
+    (check-valid-vec "UA213223130000026007233566001" 29)
+    (check-valid-vec "VA59001123000012345678" 22)
+    (check-valid-vec "VG96VPVG0000012345678901" 24)
+    (check-valid-vec "XK051212012345678906" 20)
+    (check-valid-vec "YE71CBEY0001000012345678901234" 30)))
+
+;; Test every error code -1..-10 at start=0 and start>0 with all non-NUL flanking sentinels.
+(def- test-errors-and-sentinels () -> i64
+  (let* ((de "DE89370400440532013000")
+         (b (str->u8 de))
+         (sp-flag (ib/FLAG_ALLOW_SPACES))
+         (lo-flag (ib/FLAG_ALLOW_LOWERCASE))
+         (unk-flag (ib/FLAG_ALLOW_UNKNOWN_COUNTRY))
+         (all-flags (fxor (fxor sp-flag lo-flag) unk-flag)))
+    (progn
+      ;; -1: bad bounds, negative max-len, bad flags, constants
+      (check-eq "const meta len" (ib/IBAN_META_LEN) 10)
+      (check-eq "const min len" (ib/IBAN_MIN_LEN) 15)
+      (check-eq "const max len" (ib/IBAN_MAX_LEN) 34)
+      (check-eq "neg start" (ib/iban-validate b -1 22 64 0) -1)
+      (check-eq "end > len" (ib/iban-validate b 0 23 64 0) -1)
+      (check-eq "start > end" (ib/iban-validate b 5 4 64 0) -1)
+      (check-eq "neg max-len" (ib/iban-validate b 0 22 -1 0) -1)
+      (check-eq "ccd neg max-len" (ib/iban-compute-check-digits b 0 22 -1 0) -1)
+      (check-eq "neg flags" (ib/iban-validate b 0 22 64 -1) -1)
+      (check-eq "bad flags 8" (ib/iban-validate b 0 22 64 8) -1)
+      (check-eq "bad flags 15" (ib/iban-validate b 0 22 64 15) -1)
+      (check-eq "bad flags 255" (ib/iban-validate b 0 22 64 255) -1)
+      ;; ASCII character-class exact boundary rejections ('/', ':', '@', '[', '`', '{')
+      (check-err-all-sentinels "cc @" "@E89370400440532013000" 64 0 -4 0)
+      (check-err-all-sentinels "cc [" "[E89370400440532013000" 64 0 -4 0)
+      (check-err-all-sentinels "cc `" "`E89370400440532013000" 64 lo-flag -4 0)
+      (check-err-all-sentinels "cc {" "{E89370400440532013000" 64 lo-flag -4 0)
+      (check-err-all-sentinels "cd /" "DE/9370400440532013000" 64 0 -5 2)
+      (check-err-all-sentinels "cd :" "DE:9370400440532013000" 64 0 -5 2)
+      (check-err-all-sentinels "bban /" "DE89/70400440532013000" 64 all-flags -8 4)
+      (check-err-all-sentinels "bban :" "DE89:70400440532013000" 64 all-flags -8 4)
+      (check-err-all-sentinels "bban @" "DE89@70400440532013000" 64 all-flags -8 4)
+      (check-err-all-sentinels "bban [" "DE89[70400440532013000" 64 all-flags -8 4)
+      (check-err-all-sentinels "bban `" "DE89`70400440532013000" 64 all-flags -8 4)
+      (check-err-all-sentinels "bban {" "DE89{70400440532013000" 64 all-flags -8 4)
+      (check-eq "country-len lowercase" (ib/iban-country-len 100 101) -1)
+      (check-eq "country-len unknown" (ib/iban-country-len 90 90) -1)
+      (check-eq "country-len oob" (ib/iban-country-len 64 65) -1)
+      (check-eq "country-len oob hi" (ib/iban-country-len 91 65) -1)
+      ;; -2: max-len checked BEFORE syntax scanning (garbage bytes still return -2)
+      (check-err-all-sentinels "dos before scan" "!@#$%^&*()_+-=XYZ" 10 0 -2 10)
+      (check-err-all-sentinels "dos zero" "!@#" 0 0 -2 0)
+      (check-err-all-sentinels "dos spaced" "DE89 3704 0044 0532 0130 00" 26 sp-flag -2 26)
+      ;; -3: invalid compact length (empty, <15, >34)
+      (check-err-all-sentinels "empty" "" 64 0 -3 0)
+      (check-err-all-sentinels "short 4" "DE89" 64 0 -3 4)
+      (check-err-all-sentinels "short 14" "NO938601111794" 64 0 -3 14)
+      (check-err-all-sentinels "long 35" "DE893704004405320130001234567890123" 64 0 -3 34)
+      (check-err-all-sentinels "long 35 unk" "XX14ABCD0123456789EFGH0123456789IJ0" 64 unk-flag -3 34)
+      ;; -4: invalid country code
+      (check-err-all-sentinels "cc digit 0" "1E89370400440532013000" 64 0 -4 0)
+      (check-err-all-sentinels "cc digit 1" "D289370400440532013000" 64 0 -4 1)
+      (check-err-all-sentinels "cc lower 0" "dE89370400440532013000" 64 0 -4 0)
+      (check-err-all-sentinels "cc lower 1" "De89370400440532013000" 64 0 -4 1)
+      (check-err-all-sentinels "cc hyphen" "-E89370400440532013000" 64 0 -4 0)
+      ;; -5: invalid check digits (non-digit + 00, 01, 99)
+      (check-err-all-sentinels "cd alpha 0" "DEA9370400440532013000" 64 0 -5 2)
+      (check-err-all-sentinels "cd alpha 1" "DE8A370400440532013000" 64 0 -5 3)
+      (check-err-all-sentinels "cd 00" "DE00370400440532013000" 64 0 -5 2)
+      (check-err-all-sentinels "cd 01" "DE01370400440532013000" 64 0 -5 2)
+      (check-err-all-sentinels "cd 99" "DE99370400440532013000" 64 0 -5 2)
+      (check-err-all-sentinels "cd 00 spaced" "DE 00 370400440532013000" 64 sp-flag -5 3)
+      ;; -6: unknown country code
+      (check-err-all-sentinels "unk ZZ" "ZZ8112345678901" 64 0 -6 0)
+      (check-err-all-sentinels "unk XX" "XX14ABCD0123456789EFGH0123456789IJ" 64 0 -6 0)
+      ;; -7: country length mismatch
+      (check-err-all-sentinels "len short DE" "DE8937040044053201300" 64 0 -7 21)
+      (check-err-all-sentinels "len long DE" "DE893704004405320130000" 64 0 -7 23)
+      ;; -8: invalid BBAN character (hyphen, CTL, lower without flag, punctuation)
+      (check-err-all-sentinels "bban hyphen" "DE893704-0440532013000" 64 0 -8 8)
+      (check-err-all-sentinels "bban lower" "DE8937040044053201300a" 64 0 -8 21)
+      (check-err-all-sentinels "bban tab" "DE89\t370400440532013000" 64 sp-flag -8 4)
+      (check-err-all-sentinels "bban 35 bad" "XX14ABCD0123456789EFGH0123456789IJ-" 64 all-flags -8 34)
+      ;; -9: invalid space (disallowed, leading, trailing, consecutive)
+      (check-err-all-sentinels "sp disallowed" "DE89 370400440532013000" 64 0 -9 4)
+      (check-err-all-sentinels "sp leading" " DE89370400440532013000" 64 sp-flag -9 0)
+      (check-err-all-sentinels "sp only" " " 64 sp-flag -9 0)
+      (check-err-all-sentinels "sp trailing" "DE89370400440532013000 " 64 sp-flag -9 22)
+      (check-err-all-sentinels "sp double" "DE89  370400440532013000" 64 sp-flag -9 5)
+      ;; -10: bad Mod-97-10 checksum
+      (check-err-all-sentinels "mod97 bad" "DE89370400440532013001" 64 0 -10 2)
+      (check-err-all-sentinels "mod97 spaced" "DE 89 370400440532013001" 64 sp-flag -10 3)
+      ;; -1: slot [9] == -1 across non-NUL sentinels at start=0 and start=7
+      (check-err-all-sentinels "bad flags sent" de 64 8 -1 -1)
+      (check-err-all-sentinels "neg max-len sent" de -1 0 -1 -1)
+      ;; -11: sentinel coverage at start=0 and start=7
+      (check-eq "emit-11 s0" (ib/iban-emit-check b 0 22 64 0 21 0 nil) -11)
+      (check-emit-short-sentinels de 64 0 21 0 nil (list 32 48 57 65 90 97 45))
+      ;; max-len exact limit off-by-one (meta)
+      (check-eq "dos exact ok" (ib/iban-validate b 0 22 22 0) 0)
+      (check-err-all-sentinels "dos exact-1" de 21 0 -2 21)
+      ;; unknown country table boundaries (one before AD, adjacent to XK, one past YE)
+      (check-eq "country-len AC" (ib/iban-country-len 65 67) -1)
+      (check-eq "country-len AD" (ib/iban-country-len 65 68) 24)
+      (check-eq "country-len XJ" (ib/iban-country-len 88 74) -1)
+      (check-eq "country-len XK" (ib/iban-country-len 88 75) 20)
+      (check-eq "country-len XL" (ib/iban-country-len 88 76) -1)
+      (check-eq "country-len YE" (ib/iban-country-len 89 69) 30)
+      (check-eq "country-len YF" (ib/iban-country-len 89 70) -1)
+      (check-err-all-sentinels "unk YF" "YF56000000000000000000" 64 0 -6 0)
+      ;; -7 exact offset with spaces (end of span including spaces)
+      (check-err-all-sentinels "len short DE spaced" "DE89 3704 0044 0532 0130 0" 64 sp-flag -7 26)
+      ;; -11: output buffer too small covered above; check valid? and unknown flags
+      (check-eq "unk ok ZZ" (ib/iban-validate (str->u8 "ZZ8112345678901") 0 15 64 unk-flag) 0)
+      (check-eq "unk ok XX 34" (ib/iban-validate (str->u8 "XX14ABCD0123456789EFGH0123456789IJ") 0 34 64 unk-flag) 0)
+      (check-eq "unk ok AA" (ib/iban-validate (str->u8 "AA75000000000000000000") 0 22 64 unk-flag) 0)
+      (check-true "valid? ok" (ib/iban-valid? b 0 22 64 0))
+      (check-true "valid? err" (not (ib/iban-valid? b 0 21 64 0))))))
+
+;; Test meta reuse, tail preservation (>=10), short meta preservation (<10), and iban-meta-rc guards.
+(def- test-meta-contract () -> i64
+  (let* ((de-lo (str->u8 "de89 3704 0044 0532 0130 00"))
+         (bad (str->u8 "DE89370400440532013001"))
+         (unk (str->u8 "ZZ8112345678901"))
+         (f-sp-lo (fxor (ib/FLAG_ALLOW_SPACES) (ib/FLAG_ALLOW_LOWERCASE)))
+         ((m12 !i64-vec) (i64-vec-make 12 777))
+         ((m1 !i64-vec) (ib/iban-validate-into de-lo 0 (u8-vec-len de-lo) 64 f-sp-lo m12))
+         (_ (check-eq "m1 rc" (ib/iban-meta-rc m1) 0))
+         (_ (check-eq "m1 clen" (i64-vec-ref m1 0) 22))
+         (_ (check-eq "m1 cc upper" (i64-vec-ref m1 1) 17477))
+         (_ (check-eq "m1 cd" (i64-vec-ref m1 2) 89))
+         (_ (check-eq "m1 bban" (i64-vec-ref m1 3) 18))
+         (_ (check-eq "m1 sp" (i64-vec-ref m1 4) 5))
+         (_ (check-eq "m1 has-lo" (i64-vec-ref m1 5) 1))
+         (_ (check-eq "m1 known" (i64-vec-ref m1 6) 1))
+         (_ (check-eq "m1 flags" (i64-vec-ref m1 7) f-sp-lo))
+         (_ (check-eq "m1 off" (i64-vec-ref m1 9) -1))
+         (_ (check-eq "m1 tail10" (i64-vec-ref m1 10) 777))
+         (_ (check-eq "m1 tail11" (i64-vec-ref m1 11) 777))
+         ;; Reuse on error: full reset 0..9, tail untouched
+         ((m2 !i64-vec) (ib/iban-validate-into bad 0 (u8-vec-len bad) 64 0 m1))
+         (_ (check-eq "m2 rc" (ib/iban-meta-rc m2) -10))
+         (_ (check-eq "m2 off" (i64-vec-ref m2 9) 2))
+         (_ (check-eq "m2 s0" (i64-vec-ref m2 0) -1))
+         (_ (check-eq "m2 s1" (i64-vec-ref m2 1) -1))
+         (_ (check-eq "m2 s2" (i64-vec-ref m2 2) -1))
+         (_ (check-eq "m2 s3" (i64-vec-ref m2 3) -1))
+         (_ (check-eq "m2 s4" (i64-vec-ref m2 4) -1))
+         (_ (check-eq "m2 s5" (i64-vec-ref m2 5) -1))
+         (_ (check-eq "m2 s6" (i64-vec-ref m2 6) -1))
+         (_ (check-eq "m2 s7" (i64-vec-ref m2 7) -1))
+         (_ (check-eq "m2 tail10" (i64-vec-ref m2 10) 777))
+         (_ (check-eq "m2 tail11" (i64-vec-ref m2 11) 777))
+         ;; Reuse on unknown country success
+         ((m3 !i64-vec) (ib/iban-validate-into unk 0 (u8-vec-len unk) 64 (ib/FLAG_ALLOW_UNKNOWN_COUNTRY) m2))
+         (_ (check-eq "m3 rc" (ib/iban-meta-rc m3) 0))
+         (_ (check-eq "m3 known" (i64-vec-ref m3 6) 0))
+         (_ (check-eq "m3 has-lo" (i64-vec-ref m3 5) 0))
+         (_ (check-eq "m3 tail10" (i64-vec-ref m3 10) 777))
+         ;; Short meta (<10) returned untouched even when slot 8 holds 0
+         ((ms9 !i64-vec) (ib/iban-validate-into unk 0 15 64 4 (i64-vec-make 9 0)))
+         (_ (check-eq "ms9 rc" (ib/iban-meta-rc ms9) -1))
+         (_ (check-eq "ms9 untouched0" (i64-vec-ref ms9 0) 0))
+         (_ (check-eq "ms9 untouched8" (i64-vec-ref ms9 8) 0))
+         ((ms0 !i64-vec) (ib/iban-validate-into unk 0 15 64 4 (i64-vec-make 0 0)))
+         (_ (check-eq "ms0 rc" (ib/iban-meta-rc ms0) -1))
+         ;; Out-of-range rc in slot 8 rejected (including 2^60, INT64_MAX, INT64_MIN)
+         ((mg !i64-vec) (i64-vec-set (ib/iban-meta-new) 8 1))
+         (_ (check-eq "rc > 0" (ib/iban-meta-rc mg) -1))
+         ((ml !i64-vec) (i64-vec-set (ib/iban-meta-new) 8 -11))
+         (_ (check-eq "rc < -10" (ib/iban-meta-rc ml) -1))
+         ((mbig !i64-vec) (i64-vec-set (ib/iban-meta-new) 8 1152921504606846976))
+         (_ (check-eq "rc 2^60" (ib/iban-meta-rc mbig) -1))
+         ((mmax !i64-vec) (i64-vec-set (ib/iban-meta-new) 8 9223372036854775807))
+         (_ (check-eq "rc INT64_MAX" (ib/iban-meta-rc mmax) -1))
+         ((mmin !i64-vec) (i64-vec-set (ib/iban-meta-new) 8 -9223372036854775808))
+         (_ (check-eq "rc INT64_MIN" (ib/iban-meta-rc mmin) -1))
+         ;; Reuse on -1 error resets slots 0..7 and sets slot 9 to -1
+         ((mbad1 !i64-vec) (ib/iban-validate-into bad 0 22 64 8 m3))
+         (_ (check-eq "m-1 rc" (ib/iban-meta-rc mbad1) -1))
+         (_ (check-eq "m-1 s0" (i64-vec-ref mbad1 0) -1))
+         (_ (check-eq "m-1 s7" (i64-vec-ref mbad1 7) -1))
+         (_ (check-eq "m-1 off" (i64-vec-ref mbad1 9) -1))
+         (_ (check-eq "m-1 tail10" (i64-vec-ref mbad1 10) 777)))
+    0))
+
+;; Test compute-check-digits including 00/01/99 placeholder acceptance and error codes.
+(def- test-compute-check-digits () -> i64
+  (let ((f-sp-lo (fxor (ib/FLAG_ALLOW_SPACES) (ib/FLAG_ALLOW_LOWERCASE)))
+        (f-unk (ib/FLAG_ALLOW_UNKNOWN_COUNTRY)))
+    (progn
+      (check-eq "DE00" (ib/iban-compute-check-digits (str->u8 "DE00370400440532013000") 0 22 64 0) 89)
+      (check-eq "DE01" (ib/iban-compute-check-digits (str->u8 "DE01370400440532013000") 0 22 64 0) 89)
+      (check-eq "DE99" (ib/iban-compute-check-digits (str->u8 "DE99370400440532013000") 0 22 64 0) 89)
+      (check-eq "DE89" (ib/iban-compute-check-digits (str->u8 "DE89370400440532013000") 0 22 64 0) 89)
+      (check-eq "DE lo+sp" (ib/iban-compute-check-digits (str->u8 "de00 3704 0044 0532 0130 00") 0 27 64 f-sp-lo) 89)
+      (check-eq "BH00 -> 02" (ib/iban-compute-check-digits (str->u8 "BH00CITI00001077181611") 0 22 64 0) 2)
+      (check-eq "IQ00 -> 98" (ib/iban-compute-check-digits (str->u8 "IQ00NBIQ850123456789012") 0 23 64 0) 98)
+      (check-eq "ZZ00 unk" (ib/iban-compute-check-digits (str->u8 "ZZ0012345678901") 0 15 64 f-unk) 81)
+      ;; Errors
+      (check-eq "ccd bad bounds" (ib/iban-compute-check-digits (str->u8 "DE00") -1 4 64 0) -1)
+      (check-eq "ccd bad flags" (ib/iban-compute-check-digits (str->u8 "DE00") 0 4 64 8) -1)
+      (check-eq "ccd dos" (ib/iban-compute-check-digits (str->u8 "DE00370400440532013000") 0 22 10 0) -2)
+      (check-eq "ccd short" (ib/iban-compute-check-digits (str->u8 "DE00") 0 4 64 0) -3)
+      (check-eq "ccd long 35" (ib/iban-compute-check-digits (str->u8 "XX00ABCD0123456789EFGH0123456789IJ0") 0 35 64 f-unk) -3)
+      (check-eq "ccd bad cc" (ib/iban-compute-check-digits (str->u8 "1E00370400440532013000") 0 22 64 0) -4)
+      (check-eq "ccd bad cd" (ib/iban-compute-check-digits (str->u8 "DE0A370400440532013000") 0 22 64 0) -5)
+      (check-eq "ccd unk" (ib/iban-compute-check-digits (str->u8 "ZZ0012345678901") 0 15 64 0) -6)
+      (check-eq "ccd len mismatch" (ib/iban-compute-check-digits (str->u8 "DE0037040044053201300") 0 21 64 0) -7)
+      (check-eq "ccd bad bban" (ib/iban-compute-check-digits (str->u8 "DE003704-0440532013000") 0 22 64 0) -8)
+      (check-eq "ccd bad sp" (ib/iban-compute-check-digits (str->u8 "DE00 370400440532013000") 0 23 64 0) -9))))
+
+;; Test emitters: wp<0 checked before scan, exact-fit, -11 too small, untouched dst on err, canonicalization.
+(def- test-emitters () -> i64
+  (let* ((raw "de89 3704 0044 0532 0130 00")
+         (elec "DE89370400440532013000")
+         (prn "DE89 3704 0044 0532 0130 00")
+         (f-sp-lo (fxor (ib/FLAG_ALLOW_SPACES) (ib/FLAG_ALLOW_LOWERCASE)))
+         (src (wrap-sent 45 raw 90 6 4))
+         (slen (len raw))
+         (bad (str->u8 "1E89370400440532013001"))
+         ;; wp < 0 / wp > dst-len / dst-len < 0 checked BEFORE scanning invalid buf
+         (_ (check-eq "wp<0 first" (ib/iban-emit-check bad 0 22 64 0 30 -1 nil) -1))
+         (_ (check-eq "wp>len first" (ib/iban-emit-check bad 0 22 64 0 30 31 nil) -1))
+         (_ (check-eq "dstlen<0 first" (ib/iban-emit-check bad 0 22 64 0 -1 0 nil) -1))
+         ;; size & emit-check exact-fit / -11 short
+         (_ (check-eq "esz lo+sp" (ib/iban-electronic-size src 6 (fx+ 6 slen) 64 f-sp-lo) 22))
+         (_ (check-eq "psz lo+sp" (ib/iban-print-size src 6 (fx+ 6 slen) 64 f-sp-lo) 27))
+         (_ (check-eq "ec exact" (ib/iban-emit-check src 6 (fx+ 6 slen) 64 f-sp-lo 22 0 nil) 22))
+         (_ (check-eq "ec short -11" (ib/iban-emit-check src 6 (fx+ 6 slen) 64 f-sp-lo 21 0 nil) -11))
+         (_ (check-eq "pc exact" (ib/iban-emit-check src 6 (fx+ 6 slen) 64 f-sp-lo 27 0 t) 27))
+         (_ (check-eq "pc short -11" (ib/iban-emit-check src 6 (fx+ 6 slen) 64 f-sp-lo 26 0 t) -11))
+         (_ (check-eq "ec invalid src" (ib/iban-emit-check bad 0 22 64 0 30 0 nil) -4))
+         (_ (check-eq "esz empty -3" (ib/iban-electronic-size (str->u8 "") 0 0 64 0) -3))
+         (_ (check-eq "esz short -3" (ib/iban-electronic-size (str->u8 "DE89") 0 4 64 0) -3))
+         (_ (check-eq "esz short 14 -3" (ib/iban-electronic-size (str->u8 "NO938601111794") 0 14 64 0) -3))
+         (_ (check-eq "esz trailing sp -9" (ib/iban-electronic-size (str->u8 "DE89370400440532013000 ") 0 23 64 1) -9))
+         (_ (check-eq "esz mod97 -10" (ib/iban-electronic-size (str->u8 "DE89370400440532013001") 0 22 64 0) -10))
+         ;; Emit electronic with nonzero sp & wp + sentinel guards
+         ((ed !u8-vec) (ib/iban-emit-electronic-into src 6 (fx+ 6 slen) 64 f-sp-lo (u8-vec-make 28 35) 3))
+         (_ (check-true "emit elec ok" (slice-eq-str? ed 3 25 elec)))
+         (_ (check-true "emit elec pre" (all-byte? ed 0 3 35)))
+         (_ (check-true "emit elec post" (all-byte? ed 25 28 35)))
+         ;; Emit print with nonzero sp & wp + sentinel guards
+         ((pd !u8-vec) (ib/iban-emit-print-into src 6 (fx+ 6 slen) 64 f-sp-lo (u8-vec-make 33 35) 3))
+         (_ (check-true "emit print ok" (slice-eq-str? pd 3 30 prn)))
+         (_ (check-true "emit print pre" (all-byte? pd 0 3 35)))
+         (_ (check-true "emit print post" (all-byte? pd 30 33 35)))
+         ;; Short dst untouched (-11)
+         ((es !u8-vec) (ib/iban-emit-electronic-into src 6 (fx+ 6 slen) 64 f-sp-lo (u8-vec-make 21 35) 0))
+         (_ (check-true "elec short untouched" (all-byte? es 0 21 35)))
+         ((ps !u8-vec) (ib/iban-emit-print-into src 6 (fx+ 6 slen) 64 f-sp-lo (u8-vec-make 26 35) 0))
+         (_ (check-true "print short untouched" (all-byte? ps 0 26 35)))
+         ;; -11 with wp > 0 where need <= dst-len BUT need > (dst-len - wp): must refuse AND leave dst untouched
+         (_ (check-eq "ec wp>0 -11" (ib/iban-emit-check src 6 (fx+ 6 slen) 64 f-sp-lo 24 3 nil) -11))
+         (_ (check-eq "pc wp>0 -11" (ib/iban-emit-check src 6 (fx+ 6 slen) 64 f-sp-lo 29 3 t) -11))
+         ((ewp !u8-vec) (ib/iban-emit-electronic-into src 6 (fx+ 6 slen) 64 f-sp-lo (u8-vec-make 24 35) 3))
+         (_ (check-true "elec wp>0 -11 untouched" (all-byte? ewp 0 24 35)))
+         ((pwp !u8-vec) (ib/iban-emit-print-into src 6 (fx+ 6 slen) 64 f-sp-lo (u8-vec-make 29 35) 3))
+         (_ (check-true "print wp>0 -11 untouched" (all-byte? pwp 0 29 35)))
+         ;; wp == dst-len is valid empty tail -> -11 (not -1), dst untouched
+         (_ (check-eq "ec wp==dst-len" (ib/iban-emit-check src 6 (fx+ 6 slen) 64 f-sp-lo 22 22 nil) -11))
+         (_ (check-eq "pc wp==dst-len" (ib/iban-emit-check src 6 (fx+ 6 slen) 64 f-sp-lo 27 27 t) -11))
+         ((ewpe !u8-vec) (ib/iban-emit-electronic-into src 6 (fx+ 6 slen) 64 f-sp-lo (u8-vec-make 22 35) 22))
+         (_ (check-true "elec wp==dst-len untouched" (all-byte? ewpe 0 22 35)))
+         ((pwpe !u8-vec) (ib/iban-emit-print-into src 6 (fx+ 6 slen) 64 f-sp-lo (u8-vec-make 27 35) 27))
+         (_ (check-true "print wp==dst-len untouched" (all-byte? pwpe 0 27 35)))
+         ;; Invalid src leaves dst untouched (incl. exact 25-byte tight print buffer for -4)
+         ((ei !u8-vec) (ib/iban-emit-electronic-into bad 0 22 64 0 (u8-vec-make 30 35) 2))
+         (_ (check-true "elec err untouched" (all-byte? ei 0 30 35)))
+         ((pi !u8-vec) (ib/iban-emit-print-into bad 0 22 64 0 (u8-vec-make 30 35) 2))
+         (_ (check-true "print err untouched" (all-byte? pi 0 30 35)))
+         (_ (check-eq "pc -4 room 25" (ib/iban-emit-check bad 0 22 64 0 25 0 t) -4))
+         ((pi25 !u8-vec) (ib/iban-emit-print-into bad 0 22 64 0 (u8-vec-make 25 35) 0))
+         (_ (check-true "print -4 room 25 untouched" (all-byte? pi25 0 25 35)))
+         ;; Writers refuse -10 (bad checksum), -8 (bad BBAN), -6 (unknown country), -5 (bad cd), -9 (bad space)
+         (bad10 (str->u8 "DE89370400440532013001"))
+         (bad8 (str->u8 "DE893704-0440532013000"))
+         (bad5 (str->u8 "DE00370400440532013000"))
+         (bad6 (str->u8 "ZZ8112345678901"))
+         (bad9 (str->u8 "DE89 370400440532013000"))
+         (_ (check-eq "ec -10" (ib/iban-emit-check bad10 0 22 64 0 30 0 nil) -10))
+         (_ (check-eq "pc -8 room 25" (ib/iban-emit-check bad8 0 22 64 0 25 0 t) -8))
+         (_ (check-eq "pc -5 room 25" (ib/iban-emit-check bad5 0 22 64 0 25 0 t) -5))
+         (_ (check-eq "ec -6" (ib/iban-emit-check bad6 0 15 64 0 30 0 nil) -6))
+         (_ (check-eq "ec -9" (ib/iban-emit-check bad9 0 23 64 0 30 0 nil) -9))
+         ((e10 !u8-vec) (ib/iban-emit-electronic-into bad10 0 22 64 0 (u8-vec-make 30 35) 2))
+         (_ (check-true "elec -10 untouched" (all-byte? e10 0 30 35)))
+         ((p10 !u8-vec) (ib/iban-emit-print-into bad10 0 22 64 0 (u8-vec-make 30 35) 2))
+         (_ (check-true "print -10 untouched" (all-byte? p10 0 30 35)))
+         ((p8 !u8-vec) (ib/iban-emit-print-into bad8 0 22 64 0 (u8-vec-make 25 35) 0))
+         (_ (check-true "print -8 room 25 untouched" (all-byte? p8 0 25 35)))
+         ((p5 !u8-vec) (ib/iban-emit-print-into bad5 0 22 64 0 (u8-vec-make 25 35) 0))
+         (_ (check-true "print -5 room 25 untouched" (all-byte? p5 0 25 35)))
+         ((e6 !u8-vec) (ib/iban-emit-electronic-into bad6 0 15 64 0 (u8-vec-make 30 35) 2))
+         (_ (check-true "elec -6 untouched" (all-byte? e6 0 30 35)))
+         ((p6 !u8-vec) (ib/iban-emit-print-into bad6 0 15 64 0 (u8-vec-make 30 35) 2))
+         (_ (check-true "print -6 untouched" (all-byte? p6 0 30 35)))
+         ((e9 !u8-vec) (ib/iban-emit-electronic-into bad9 0 23 64 0 (u8-vec-make 30 35) 2))
+         (_ (check-true "elec -9 untouched" (all-byte? e9 0 30 35)))
+         ((p9 !u8-vec) (ib/iban-emit-print-into bad9 0 23 64 0 (u8-vec-make 30 35) 2))
+         (_ (check-true "print -9 untouched" (all-byte? p9 0 30 35)))
+         ;; M2 regression: valid Mod-97-10 checksum but 1 char short of DE's 22-char length
+         ;; MUST still fail with -7 (country length mismatch) under BOTH flags=0 and flags=4
+         ;; (FLAG_ALLOW_UNKNOWN_COUNTRY), and both writers must leave a large dst 100% untouched.
+         (short-de-valid-cd "DE5137040044053201300")
+         (b-sde (str->u8 short-de-valid-cd))
+         (f-unk (ib/FLAG_ALLOW_UNKNOWN_COUNTRY))
+         (f-sp-unk (fxor (ib/FLAG_ALLOW_SPACES) f-unk))
+         (f-all (fxor f-sp-unk (ib/FLAG_ALLOW_LOWERCASE)))
+         (b-sde-sp (str->u8 "DE51 3704 0044 0532 0130 0"))
+         (_ (check-err-all-sentinels "M2 DE51 short f0" short-de-valid-cd 64 0 -7 21))
+         (_ (check-err-all-sentinels "M2 DE51 short f4" short-de-valid-cd 64 f-unk -7 21))
+         (_ (check-err-all-sentinels "M2 DE51 short f7" short-de-valid-cd 64 f-all -7 21))
+         (_ (check-err-all-sentinels "M2 DE51 short spaced f5" "DE51 3704 0044 0532 0130 0" 64 f-sp-unk -7 26))
+         (_ (check-eq "M2 DE51 valid f0" (ib/iban-validate b-sde 0 21 64 0) -7))
+         (_ (check-eq "M2 DE51 valid f4" (ib/iban-validate b-sde 0 21 64 f-unk) -7))
+         (_ (check-eq "M2 DE51 valid f7" (ib/iban-validate b-sde 0 21 64 f-all) -7))
+         (_ (check-true "M2 DE51 valid? f4" (not (ib/iban-valid? b-sde 0 21 64 f-unk))))
+         (_ (check-eq "M2 DE51 esz f4" (ib/iban-electronic-size b-sde 0 21 64 f-unk) -7))
+         (_ (check-eq "M2 DE51 psz f4" (ib/iban-print-size b-sde 0 21 64 f-unk) -7))
+         (_ (check-eq "M2 DE51 esz f7" (ib/iban-electronic-size b-sde 0 21 64 f-all) -7))
+         (_ (check-eq "M2 DE51 psz f7" (ib/iban-print-size b-sde 0 21 64 f-all) -7))
+         (_ (check-eq "M2 DE51 ccd f4" (ib/iban-compute-check-digits b-sde 0 21 64 f-unk) -7))
+         (_ (check-eq "M2 DE51 ec f0" (ib/iban-emit-check b-sde 0 21 64 0 64 0 nil) -7))
+         (_ (check-eq "M2 DE51 ec f4" (ib/iban-emit-check b-sde 0 21 64 f-unk 64 0 nil) -7))
+         (_ (check-eq "M2 DE51 ec f7" (ib/iban-emit-check b-sde 0 21 64 f-all 64 0 nil) -7))
+         (_ (check-eq "M2 DE51 pc f0" (ib/iban-emit-check b-sde 0 21 64 0 64 0 t) -7))
+         (_ (check-eq "M2 DE51 pc f4" (ib/iban-emit-check b-sde 0 21 64 f-unk 64 0 t) -7))
+         (_ (check-eq "M2 DE51 pc f7" (ib/iban-emit-check b-sde 0 21 64 f-all 64 0 t) -7))
+         ((me7-0 !u8-vec) (ib/iban-emit-electronic-into b-sde 0 21 64 f-unk (u8-vec-make 64 35) 0))
+         (_ (check-true "M2 elec f4 wp=0 untouched" (all-byte? me7-0 0 64 35)))
+         ((me7-5 !u8-vec) (ib/iban-emit-electronic-into b-sde 0 21 64 f-unk (u8-vec-make 64 35) 5))
+         (_ (check-true "M2 elec f4 wp=5 untouched" (all-byte? me7-5 0 64 35)))
+         ((me7-7 !u8-vec) (ib/iban-emit-electronic-into b-sde 0 21 64 f-all (u8-vec-make 64 35) 0))
+         (_ (check-true "M2 elec f7 untouched" (all-byte? me7-7 0 64 35)))
+         ((mp7-0 !u8-vec) (ib/iban-emit-print-into b-sde 0 21 64 f-unk (u8-vec-make 64 35) 0))
+         (_ (check-true "M2 print f4 wp=0 untouched" (all-byte? mp7-0 0 64 35)))
+         ((mp7-5 !u8-vec) (ib/iban-emit-print-into b-sde 0 21 64 f-unk (u8-vec-make 64 35) 5))
+         (_ (check-true "M2 print f4 wp=5 untouched" (all-byte? mp7-5 0 64 35)))
+         ((mp7-7 !u8-vec) (ib/iban-emit-print-into b-sde 0 21 64 f-all (u8-vec-make 64 35) 0))
+         (_ (check-true "M2 print f7 untouched" (all-byte? mp7-7 0 64 35)))
+         ((mp7s !u8-vec) (ib/iban-emit-print-into b-sde-sp 0 26 64 f-sp-unk (u8-vec-make 64 35) 3))
+         (_ (check-true "M2 print spaced f5 untouched" (all-byte? mp7s 0 64 35)))
+         ;; Print grouping for exact mod-4 lengths (NO=15, BE=16, RU=33, XX=34)
+         (no-src (str->u8 "NO9386011117947"))
+         ((no-p !u8-vec) (ib/iban-emit-print-into no-src 0 15 64 0 (u8-vec-make 18 35) 0))
+         (_ (check-true "NO print" (slice-eq-str? no-p 0 18 "NO93 8601 1117 947")))
+         (be-src (str->u8 "BE71096123456769"))
+         ((be-p !u8-vec) (ib/iban-emit-print-into be-src 0 16 64 0 (u8-vec-make 19 35) 0))
+         (_ (check-true "BE print" (slice-eq-str? be-p 0 19 "BE71 0961 2345 6769")))
+         (ru-src (str->u8 "RU0204452560040702810412345678901"))
+         ((ru-p !u8-vec) (ib/iban-emit-print-into ru-src 0 33 64 0 (u8-vec-make 41 35) 0))
+         (_ (check-true "RU print" (slice-eq-str? ru-p 0 41 "RU02 0445 2560 0407 0281 0412 3456 7890 1")))
+         (xx-src (str->u8 "XX14ABCD0123456789EFGH0123456789IJ"))
+         ((xx-p !u8-vec) (ib/iban-emit-print-into xx-src 0 34 64 (ib/FLAG_ALLOW_UNKNOWN_COUNTRY) (u8-vec-make 42 35) 0))
+         (_ (check-true "XX34 print" (slice-eq-str? xx-p 0 42 "XX14 ABCD 0123 4567 89EF GH01 2345 6789 IJ"))))
+    0))
+
+;; Same-class single-char substitution sweep (digit->digit, letter->letter) at `pos`, returning restored `buf`.
+(def- typo-char-loop ((buf !u8-vec) (n i64) (pos i64) (orig i64) (k i64)) -> !u8-vec
+  (let* ((orig-dig (and (fx>= orig 48) (fx<= orig 57)))
+         (lo (if orig-dig 0 10))
+         (hi (if orig-dig 10 36)))
+    (if (fx>= k hi)
+      buf
+      (let* ((kk (if (fx< k lo) lo k))
+             (ch (if (fx< kk 10) (fx+ 48 kk) (fx+ 55 kk))))
+        (if (fx= ch orig)
+          (typo-char-loop buf n pos orig (fx+ kk 1))
+          (let* (((mut !u8-vec) (u8-vec-set buf pos ch))
+                 (rc (ib/iban-electronic-size mut 0 n 64 0)))
+            (if (fx>= rc 0)
+              (error (cat "FAIL typo escaped at pos=" (str pos) " ch=" (str ch)))
+              (typo-char-loop (u8-vec-set mut pos orig) n pos orig (fx+ kk 1)))))))))
+
+;; Sweep same-class single-char typos across every position in `iban`, returning restored `buf`.
+(def- sweep-typos ((buf !u8-vec) (n i64) (pos i64)) -> !u8-vec
+  (if (fx>= pos n)
+    buf
+    (let* ((orig (u8-vec-ref buf pos))
+           ((b2 !u8-vec) (typo-char-loop buf n pos orig 0)))
+      (sweep-typos b2 n (fx+ pos 1)))))
+
+;; Sweep all differing adjacent transpositions across `iban`.
+(def- sweep-transpositions ((buf !u8-vec) (n i64) (pos i64)) -> i64
+  (if (fx>= (fx+ pos 1) n)
+    0
+    (let ((a (u8-vec-ref buf pos))
+          (b (u8-vec-ref buf (fx+ pos 1))))
+      (if (fx= a b)
+        (sweep-transpositions buf n (fx+ pos 1))
+        (let* (((s1 !u8-vec) (u8-vec-set (u8-vec-set buf pos b) (fx+ pos 1) a))
+               (rc (ib/iban-electronic-size s1 0 n 64 0))
+               (_ (if (fx>= rc 0) (error (cat "FAIL transposition escaped at pos=" (str pos))) 0))
+               ((restored !u8-vec) (u8-vec-set (u8-vec-set s1 pos a) (fx+ pos 1) b)))
+          (sweep-transpositions restored n (fx+ pos 1)))))))
+
+;; Verify scalar path (size/compute/writers), independent flag isolation, lowercase a/z & bytes >127.
+(def- test-scalar-and-flags () -> i64
+  (let* ((de "DE89370400440532013000")
+         (b-de (str->u8 de))
+         (b-sp (str->u8 "DE89 3704 0044 0532 0130 00"))
+         (b-lead (str->u8 " DE89370400440532013000"))
+         (b-dbl (str->u8 "DE89  370400440532013000"))
+         (b-lo-cc (str->u8 "de89370400440532013000"))
+         (b-lo-a (str->u8 "FR000000000000a000000000000"))
+         (b-lo-z (str->u8 "FR000000000000z000000000000"))
+         (b-hi-cc-128 (str->u8-patch de 0 128))
+         (b-hi-cc-255 (str->u8-patch de 1 255))
+         (b-hi-cd-128 (str->u8-patch de 2 128))
+         (b-hi-bban-128 (str->u8-patch de 4 128))
+         (b-hi-bban-255 (str->u8-patch de 21 255))
+         (b-unk (str->u8 "ZZ8112345678901"))
+         (b-unk-bad-cd (str->u8 "ZZ8212345678901"))
+         (b-unk-short (str->u8 "ZZ811234567890"))
+         (b-unk-long (str->u8 "ZZ811234567890123456789012345678901"))
+         (b-unk-sp (str->u8 "ZZ81 12345678901"))
+         (b-unk-lo (str->u8 "zz8112345678901"))
+         (f-sp (ib/FLAG_ALLOW_SPACES))
+         (f-lo (ib/FLAG_ALLOW_LOWERCASE))
+         (f-unk (ib/FLAG_ALLOW_UNKNOWN_COUNTRY))
+         (f-all (fxor (fxor f-sp f-lo) f-unk))
+         (cd-a (ib/iban-compute-check-digits b-lo-a 0 27 64 f-lo))
+         (cd-z (ib/iban-compute-check-digits b-lo-z 0 27 64 f-lo))
+         (va (str->u8 (cat "FR" (if (fx< cd-a 10) "0" "") (str cd-a) "0000000000a000000000000")))
+         (vz (str->u8 (cat "FR" (if (fx< cd-z 10) "0" "") (str cd-z) "0000000000z000000000000")))
+         ;; Flag isolation: ALLOW_SPACES does not allow lowercase or unknown country
+         (_ (check-eq "meta f-sp rejects lo cc" (ib/iban-validate b-lo-cc 0 22 64 f-sp) -4))
+         (_ (check-eq "meta f-sp rejects lo bban" (ib/iban-validate va 0 27 64 f-sp) -8))
+         (_ (check-eq "meta f-sp rejects unk" (ib/iban-validate b-unk 0 15 64 f-sp) -6))
+         (_ (check-eq "esz f-sp rejects lo cc" (ib/iban-electronic-size b-lo-cc 0 22 64 f-sp) -4))
+         (_ (check-eq "esz f-sp rejects lo bban" (ib/iban-electronic-size va 0 27 64 f-sp) -8))
+         (_ (check-eq "esz f-sp rejects unk" (ib/iban-electronic-size b-unk 0 15 64 f-sp) -6))
+         ;; Flag isolation: ALLOW_LOWERCASE does not allow spaces or unknown country
+         (_ (check-eq "meta f-lo rejects sp" (ib/iban-validate b-sp 0 27 64 f-lo) -9))
+         (_ (check-eq "meta f-lo rejects unk" (ib/iban-validate b-unk 0 15 64 f-lo) -6))
+         (_ (check-eq "esz f-lo rejects sp" (ib/iban-electronic-size b-sp 0 27 64 f-lo) -9))
+         (_ (check-eq "esz f-lo rejects unk" (ib/iban-electronic-size b-unk 0 15 64 f-lo) -6))
+         ;; Flag isolation: ALLOW_UNKNOWN_COUNTRY still enforces spaces, lowercase, length, checksum
+         (_ (check-eq "meta f-unk rejects sp" (ib/iban-validate b-unk-sp 0 16 64 f-unk) -9))
+         (_ (check-eq "meta f-unk rejects lo" (ib/iban-validate b-unk-lo 0 15 64 f-unk) -4))
+         (_ (check-eq "meta f-unk rejects short" (ib/iban-validate b-unk-short 0 14 64 f-unk) -3))
+         (_ (check-eq "meta f-unk rejects long" (ib/iban-validate b-unk-long 0 35 64 f-unk) -3))
+         (_ (check-eq "meta f-unk rejects cd" (ib/iban-validate b-unk-bad-cd 0 15 64 f-unk) -10))
+         (_ (check-eq "esz f-unk rejects sp" (ib/iban-electronic-size b-unk-sp 0 16 64 f-unk) -9))
+         (_ (check-eq "esz f-unk rejects lo" (ib/iban-electronic-size b-unk-lo 0 15 64 f-unk) -4))
+         (_ (check-eq "esz f-unk rejects short" (ib/iban-electronic-size b-unk-short 0 14 64 f-unk) -3))
+         (_ (check-eq "esz f-unk rejects long" (ib/iban-electronic-size b-unk-long 0 35 64 f-unk) -3))
+         (_ (check-eq "esz f-unk rejects cd" (ib/iban-electronic-size b-unk-bad-cd 0 15 64 f-unk) -10))
+         ;; Lowercase 'a' and 'z' exact boundaries accepted with f-lo, rejected with flags=0
+         (_ (check-eq "meta lo a ok" (ib/iban-validate va 0 27 64 f-lo) 0))
+         (_ (check-eq "meta lo z ok" (ib/iban-validate vz 0 27 64 f-lo) 0))
+         (_ (check-eq "esz lo a ok" (ib/iban-electronic-size va 0 27 64 f-lo) 27))
+         (_ (check-eq "esz lo z ok" (ib/iban-electronic-size vz 0 27 64 f-lo) 27))
+         (_ (check-eq "meta lo a flags=0" (ib/iban-validate va 0 27 64 0) -8))
+         (_ (check-eq "meta lo z flags=0" (ib/iban-validate vz 0 27 64 0) -8))
+         (_ (check-eq "esz lo a flags=0" (ib/iban-electronic-size va 0 27 64 0) -8))
+         (_ (check-eq "esz lo z flags=0" (ib/iban-electronic-size vz 0 27 64 0) -8))
+         (_ (check-eq "esz lo cc flags=0" (ib/iban-electronic-size b-lo-cc 0 22 64 0) -4))
+         ((el !u8-vec) (ib/iban-emit-electronic-into b-lo-cc 0 22 64 0 (u8-vec-make 24 35) 0))
+         (_ (check-true "elec lo cc untouched" (all-byte? el 0 24 35)))
+         ((ea !u8-vec) (ib/iban-emit-electronic-into va 0 27 64 0 (u8-vec-make 29 35) 0))
+         (_ (check-true "elec lo a untouched" (all-byte? ea 0 29 35)))
+         ;; Bytes > 127 rejected in meta, size, and writers (even with all flags)
+         (_ (check-eq "meta hi cc 128" (ib/iban-validate b-hi-cc-128 0 22 64 f-all) -4))
+         (_ (check-eq "meta hi cc 255" (ib/iban-validate b-hi-cc-255 0 22 64 f-all) -4))
+         (_ (check-eq "meta hi cd 128" (ib/iban-validate b-hi-cd-128 0 22 64 f-all) -5))
+         (_ (check-eq "meta hi bban 128" (ib/iban-validate b-hi-bban-128 0 22 64 f-all) -8))
+         (_ (check-eq "meta hi bban 255" (ib/iban-validate b-hi-bban-255 0 22 64 f-all) -8))
+         (_ (check-eq "esz hi cc 128" (ib/iban-electronic-size b-hi-cc-128 0 22 64 0) -4))
+         (_ (check-eq "esz hi cc 255" (ib/iban-electronic-size b-hi-cc-255 0 22 64 f-all) -4))
+         (_ (check-eq "esz hi cd 128" (ib/iban-electronic-size b-hi-cd-128 0 22 64 0) -5))
+         (_ (check-eq "esz hi bban 128" (ib/iban-electronic-size b-hi-bban-128 0 22 64 0) -8))
+         (_ (check-eq "esz hi bban 255" (ib/iban-electronic-size b-hi-bban-255 0 22 64 f-all) -8))
+         ((eh !u8-vec) (ib/iban-emit-electronic-into b-hi-bban-255 0 22 64 f-all (u8-vec-make 24 35) 0))
+         (_ (check-true "elec hi bban untouched" (all-byte? eh 0 24 35)))
+         ;; Scalar leading/double spaces and max-len off-by-one at exact limit
+         (_ (check-eq "esz lead sp" (ib/iban-electronic-size b-lead 0 23 64 f-sp) -9))
+         (_ (check-eq "psz lead sp" (ib/iban-print-size b-lead 0 23 64 f-sp) -9))
+         (_ (check-eq "ccd lead sp" (ib/iban-compute-check-digits b-lead 0 23 64 f-sp) -9))
+         (_ (check-eq "esz dbl sp" (ib/iban-electronic-size b-dbl 0 24 64 f-sp) -9))
+         (_ (check-eq "psz dbl sp" (ib/iban-print-size b-dbl 0 24 64 f-sp) -9))
+         (_ (check-eq "ccd dbl sp" (ib/iban-compute-check-digits b-dbl 0 24 64 f-sp) -9))
+         ((esl !u8-vec) (ib/iban-emit-electronic-into b-lead 0 23 64 f-sp (u8-vec-make 24 35) 0))
+         (_ (check-true "elec lead sp untouched" (all-byte? esl 0 24 35)))
+         ((esd !u8-vec) (ib/iban-emit-print-into b-dbl 0 24 64 f-sp (u8-vec-make 30 35) 0))
+         (_ (check-true "print dbl sp untouched" (all-byte? esd 0 30 35)))
+         (_ (check-eq "esz max-len exact ok" (ib/iban-electronic-size b-de 0 22 22 0) 22))
+         (_ (check-eq "esz max-len exact-1" (ib/iban-electronic-size b-de 0 22 21 0) -2)))
+    0))
+
+;; Verify Mod-97-10 catches 100% of same-class single-char typos and tested sample transpositions.
+;; Cross-class letter/digit swaps with equal decimal expansion are NOT caught (e.g. B1/1B -> 111).
+(def- test-error-detection-sweeps () -> i64
+  (let ((samples (list "DE89370400440532013000"
+                       "GB29NWBK60161331926819"
+                       "NO9386011117947"
+                       "FR7630006000011234567890189")))
+    (progn
+      (sweep-samples samples)
+      (check-eq "cross-class mod97 collision" (ib/iban-validate (str->u8 "DE893S0400440532013000") 0 22 64 0) 0)
+      (check-eq "cross-class swap FR B1 meta" (ib/iban-validate (str->u8 "FR290000000000B100000000000") 0 27 64 0) 0)
+      (check-eq "cross-class swap FR 1B meta" (ib/iban-validate (str->u8 "FR2900000000001B00000000000") 0 27 64 0) 0)
+      (check-eq "cross-class swap FR B1 size" (ib/iban-electronic-size (str->u8 "FR290000000000B100000000000") 0 27 64 0) 27)
+      (check-eq "cross-class swap FR 1B size" (ib/iban-electronic-size (str->u8 "FR2900000000001B00000000000") 0 27 64 0) 27))))
+
+;; Helper running typo & transposition sweeps over each IBAN in `samples`.
+(def- sweep-samples ((samples (list str))) -> i64
+  (if (null samples)
+    0
+    (let* ((s (car samples))
+           (n (len s))
+           ((buf !u8-vec) (str->u8 s))
+           ((b2 !u8-vec) (sweep-typos buf n 0)))
+      (progn
+        (sweep-transpositions b2 n 0)
+        (sweep-samples (cdr samples))))))
+
+;; Check error message strings for all known codes and fallback unknown codes.
+(def- test-err-msgs () -> i64
+  (progn
+    (check-str "msg 0" (ib/iban-err-msg 0) "ok")
+    (check-true "msg -1" (fx> (len (ib/iban-err-msg -1)) 0))
+    (check-true "msg -2" (fx> (len (ib/iban-err-msg -2)) 0))
+    (check-true "msg -3" (fx> (len (ib/iban-err-msg -3)) 0))
+    (check-true "msg -4" (fx> (len (ib/iban-err-msg -4)) 0))
+    (check-true "msg -5" (fx> (len (ib/iban-err-msg -5)) 0))
+    (check-true "msg -6" (fx> (len (ib/iban-err-msg -6)) 0))
+    (check-true "msg -7" (fx> (len (ib/iban-err-msg -7)) 0))
+    (check-true "msg -8" (fx> (len (ib/iban-err-msg -8)) 0))
+    (check-true "msg -9" (fx> (len (ib/iban-err-msg -9)) 0))
+    (check-true "msg -10" (fx> (len (ib/iban-err-msg -10)) 0))
+    (check-true "msg -11" (fx> (len (ib/iban-err-msg -11)) 0))
+    (check-str "msg unk 1" (ib/iban-err-msg 1) "unknown IBAN error")
+    (check-str "msg unk -99" (ib/iban-err-msg -99) "unknown IBAN error")))
+
+;; One zero-alloc probe iteration exercising EVERY public zero-alloc function.
+(def- probe-loop ((src &u8-vec) (n i64) (meta !i64-vec) (edst !u8-vec) (pdst !u8-vec)
+                  (rem i64) (acc i64)) -> i64
+  (if (fx<= rem 0)
+    acc
+    (let* ((k (fx+ (fx+ (ib/IBAN_META_LEN) (ib/IBAN_MIN_LEN)) (ib/IBAN_MAX_LEN)))
+           (fl (fxor (fxor (ib/FLAG_NONE) (ib/FLAG_ALLOW_SPACES))
+                     (fxor (ib/FLAG_ALLOW_LOWERCASE) (ib/FLAG_ALLOW_UNKNOWN_COUNTRY))))
+           ((m2 !i64-vec) (ib/iban-validate-into src 0 n 64 fl meta))
+           (rc (ib/iban-meta-rc m2))
+           (cl (ib/iban-country-len 68 69))
+           (cd (ib/iban-compute-check-digits src 0 n 64 fl))
+           (es (ib/iban-electronic-size src 0 n 64 fl))
+           (ps (ib/iban-print-size src 0 n 64 fl))
+           (ec (ib/iban-emit-check src 0 n 64 fl 22 0 nil))
+           (pc (ib/iban-emit-check src 0 n 64 fl 27 0 t))
+           ((ed2 !u8-vec) (ib/iban-emit-electronic-into src 0 n 64 fl edst 0))
+           ((pd2 !u8-vec) (ib/iban-emit-print-into src 0 n 64 fl pdst 0))
+           (ml (len (ib/iban-err-msg rc)))
+           (nacc (fx+ acc (fx+ (fx+ (fx+ k rc) (fx+ cl cd))
+                               (fx+ (fx+ es ps) (fx+ (fx+ ec pc) ml))))))
+      (probe-loop src n m2 ed2 pd2 (fx- rem 1) nacc))))
+
+;; Warmup baseline probe (0 extra rounds) for exact ALLOC_BYTES delta check.
+(def gc-probe-0 () -> str
+  (let* ((src (str->u8 "de89 3704 0044 0532 0130 00"))
+         (n (u8-vec-len src))
+         ((meta !i64-vec) (ib/iban-meta-new))
+         ((edst !u8-vec) (u8-vec-make 22 0))
+         ((pdst !u8-vec) (u8-vec-make 27 0))
+         (v (probe-loop src n meta edst pdst 1 0)))
+    (if (fx> v 0) "IBAN_GC_PROBE_OK" "IBAN_GC_PROBE_FAIL")))
+
+;; Steady-state probe (10,000 rounds) verifying 0 B allocation delta vs gc-probe-0.
+(def gc-probe-10000 () -> str
+  (let* ((src (str->u8 "de89 3704 0044 0532 0130 00"))
+         (n (u8-vec-len src))
+         ((meta !i64-vec) (ib/iban-meta-new))
+         ((edst !u8-vec) (u8-vec-make 22 0))
+         ((pdst !u8-vec) (u8-vec-make 27 0))
+         (v (probe-loop src n meta edst pdst 10001 0)))
+    (if (fx> v 0) "IBAN_GC_PROBE_OK" "IBAN_GC_PROBE_FAIL")))
+
+;; Run 5,000 validate/size/emit/meta-rc iterations to verify tail-call-free stack safety on Wasm32 compact.
+(def- stress-5000-loop ((ok-buf &u8-vec) (short-buf &u8-vec) (meta !i64-vec)
+                        (edst !u8-vec) (pdst !u8-vec) (rem i64) (acc i64)) -> i64
+  (if (fx<= rem 0)
+    acc
+    (let* (((m1 !i64-vec) (ib/iban-validate-into ok-buf 0 27 64 3 meta))
+           (r1 (ib/iban-meta-rc m1))
+           ((m2 !i64-vec) (ib/iban-validate-into short-buf 0 21 64 4 m1))
+           (r2 (ib/iban-meta-rc m2))
+           ((ed2 !u8-vec) (ib/iban-emit-electronic-into ok-buf 0 27 64 3 edst 0))
+           ((pd2 !u8-vec) (ib/iban-emit-print-into short-buf 0 21 64 4 pdst 0))
+           (s1 (u8-vec-ref ed2 0))
+           (s2 (u8-vec-ref pd2 0)))
+      (stress-5000-loop ok-buf short-buf m2 ed2 pd2 (fx- rem 1)
+                        (fx+ acc (fx+ (fx+ r1 r2) (fx+ s1 s2)))))))
+
+;; Verify 5,000 calls complete with exact accumulated result and untouched refused dst.
+(def- test-stress-5000 () -> i64
+  (let* ((ok-buf (str->u8 "de89 3704 0044 0532 0130 00"))
+         (short-buf (str->u8 "DE5137040044053201300"))
+         ((meta !i64-vec) (ib/iban-meta-new))
+         ((edst !u8-vec) (u8-vec-make 22 0))
+         ((pdst !u8-vec) (u8-vec-make 32 35))
+         (got (stress-5000-loop ok-buf short-buf meta edst pdst 5000 0))
+         ;; Per round: r1=0, r2=-7, ed2[0]='D'(68), pd2[0]='#'(35) -> 96
+         (want (fx* 5000 96)))
+    (check-eq "stress 5000" got want)))
+
+;; Run the full iban_checked conformance suite.
+(def main () -> str
+  (progn
+    (test-swift-88-a)
+    (test-swift-88-b)
+    (test-errors-and-sentinels)
+    (test-meta-contract)
+    (test-compute-check-digits)
+    (test-emitters)
+    (test-scalar-and-flags)
+    (test-error-detection-sweeps)
+    (test-err-msgs)
+    (test-stress-5000)
+    "IBAN_CHECKED_OK ALL_TESTS_PASSED"))
