@@ -17,6 +17,9 @@
 (import db_mobile.verified_view :as vv)
 (import db_mobile.sync :as sy)
 (import db_mobile.sync_persist :as sp)
+(import db_mobile.proto :as pr)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync_tree :as ft)
 (import db_mobile.sim :as sm)
 (import db_mobile.step_codec :as sc)
 (import db_mobile.step_state :as ss)
@@ -296,8 +299,59 @@
          (f/want "u60 group max ok" 0 c-ok)
          (f/chk "group 0 silent" (null r-bad)))))
 
+;; Sync error code of a result, or 0 when it succeeded.
+(def- (sy-err a) ((r (res/Result a sy/SyncErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (sy/sync-err-code e))))
+
+;; Group 10: exact proto sizing and error text, plus sync heap, wire and guard boundaries.
+;; Every refusal or boundary sits beside the valid value that proves the setup itself works.
+(def- g-mutation-gaps () -> bool
+  (let* ((rep0 (f/must "new replica" (sy/sync-replica-new 11 (tables) nil nil 1000)))
+         (pend (f/must "join" (sy/sync-join-group rep0 77)))
+         (rep (f/must "confirm" (sy/sync-confirm-group pend)))
+         (st (get (sy/syncreplica-tables rep) 2))
+         (ver (f/version 1000 11))
+         (dead (f/gran-dead 1 ver))
+         (wide (f/gran-row 2 ver (vec (dbt/DbText (f/copies 120 200)))))
+         (cell-st (get (sy/syncreplica-tables rep) 1))
+         (one-cell (f/cell-row 3 ver (rg/LiveAlive) (put (map) 2 (f/val-reg ver (dbt/DbText "x")))))
+         (size-of (lambda ((n i64)) -> i64 (pr/mv-encoded-size (pr/MvBytes (zeros n))))))
+    (and
+      ;; The largest request body fills the message exactly; one more byte has no room.
+      (f/want "largest encoded body" 16777196 (size-of 16777191))
+      (f/want "one byte over the largest body" -2 (size-of 16777192))
+      ;; Invalid UTF-8 cannot be encoded, while the same shape with valid text can.
+      (f/chk "unencodable text" (match (pr/admq-encode 16 (pr/MvStr (bytes-byte 255)))
+                                  ((res/Err e) (and (fx= (pr/proto-err-code e) 16)
+                                                    (equal (pr/proto-err-msg e)
+                                                           "admp: body cannot be encoded")))
+                                  (_ nil)))
+      (f/chk "valid text encodes" (res/ok-p (pr/admq-encode 16 (pr/MvStr "x"))))
+      ;; A whole-row tombstone pays the 160-byte heap floor; a wide row pays its real size.
+      (f/want "tombstone heap floor" 224 (sy/sync-row-heap-bytes st dead))
+      (f/want "wide row heap" 317 (sy/sync-row-heap-bytes st wide))
+      ;; One cell row pays its 59 estimated bytes, the 42-byte cell charge, and 118 bytes for each
+      ;; of the two columns less 22 for the one register it holds.
+      (f/want "one cell row heap" 315 (sy/sync-row-heap-bytes cell-st one-cell))
+      ;; Exact response items on top of the 70-byte ADMC envelope.
+      (f/want "push-ok wire bytes" 79 (sy/sync-resp-wire-bytes (list (sy/AnsPushOk 2 1)) 70))
+      (f/want "retry wire bytes" 85
+              (sy/sync-resp-wire-bytes (list (sy/AnsRetry 4 2 (ft/prefix-root))) 70))
+      ;; A pass needs at least one round trip.
+      (f/want "one round trip starts" 0 (sy-err (sy/sync-pass-start rep "p" 77 1)))
+      (f/want "zero round trips" 1 (sy-err (sy/sync-pass-start rep "p" 77 0)))
+      ;; A pending binding confirms once, confirming the result again leaves it unchanged, and an
+      ;; unbound replica has nothing to confirm. Only a known table has a root.
+      (f/want "pending confirms" 0 (sy-err (sy/sync-confirm-group pend)))
+      (f/chk "confirmed confirms again unchanged"
+             (match (sy/sync-confirm-group rep) ((res/Ok r) (equal r rep)) (_ nil)))
+      (f/want "unbound confirm" 2 (sy-err (sy/sync-confirm-group rep0)))
+      (f/want "known root" 0 (sy-err (sy/sync-replica-root-summary rep 1)))
+      (f/want "unknown root" 13 (sy-err (sy/sync-replica-root-summary rep 999))))))
+
 ;; Run every group.
 (def main () -> i64
   (cond ((not (sync-cases)) 1) ((not (index-cases)) 2) ((not (free-cases)) 3) ((not (migrate-cases)) 4) ((not (direct-cases)) 5)
         ((not (healthy-cases)) 6) ((not (g-recovered-binding)) 7) ((not (g-sync-envelope-boundary)) 8)
-        ((not (g-sync-hdr-gap)) 9) (t 0)))
+        ((not (g-sync-hdr-gap)) 9)
+        ((not (g-mutation-gaps)) 10) (t 0)))
