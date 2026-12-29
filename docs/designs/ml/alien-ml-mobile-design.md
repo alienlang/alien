@@ -76,8 +76,9 @@ included.
 
 ## 7. The Executor
 
-- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{cpu,fenv,ops_text,run,pool,tok,wasm}.c`, `ampk_tier_{neon,i8mm,wasm}.c`, `ampk_apple.m`; internal headers in `ext/ml_mobile/include/`.
-  - `ampk_tier_neon.c` builds the NEON and DotProd tiers, and `ampk_tier_wasm.c` the SIMD128 and Relaxed-SIMD tiers. The ISA flags of each object select its tier.
+- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{cpu,fenv,ops_text,run,pool,tok,wasm}.c`, `ampk_tier_{i8mm,wasm}.c`, `ampk_apple.m`; internal headers in `ext/ml_mobile/include/`.
+  - `ampk_tier_wasm.c` builds the SIMD128 and Relaxed-SIMD tiers. The ISA flags of each object select its tier.
+  - The NEON and DotProd tiers are Typed Alien-S leaves in `ext/ml_mobile/neon/`. `build_scalar.aln` adds them to the portable scalar object and derives the baseline copy of the shared kernels. Only leaves with the `(attrs a64-dotprod)` contract contain SDOT. `ampk_cpu.c` holds both tables.
   - `ampk_wasm.c` also has the WASI preview1 adapter, which imports `fd_filestat_get` and `fd_pread`. Link a browser module
     with `--gc-sections` and an explicit export list that leaves out `ampk_wasi_*`. `wasm-ld` then drops the adapter and
     both imports. With `--export-all` or without section GC, the module keeps them and won't
@@ -150,6 +151,12 @@ included.
     - `ampk_scalar_s.o` from `ext/ml_mobile/ampk_scalar_s.als` quantizes A8 blocks and computes Q8_0, Q4_0,
       Q4_K and Q6_K dots. ELF64 builds include the `const-ptr-table` in `ampk_tier_scalar_s.als`.
       Mach-O and Wasm32 define the table in `ampk_cpu.c`.
+      On AArch64 the same object also holds the NEON and DotProd leaves from `ext/ml_mobile/neon/`, so it contains SDOT
+      although its other leaves run on a baseline CPU. Mach-O renames private leaves, so the ISA audit follows calls and
+      relocations to find which functions may use SDOT: those that only DotProd leaves reach.
+      `llvm-mca` estimates that the DotProd kernels take 0.48 to 1.09 times the cycles of the C kernels that they
+      replaced on Neoverse N1 and 0.41 to 1.12 times on Neoverse V2. On an in-order Cortex-A55 it estimates 1.3 to
+      1.6 times for the eight-row Q8_0 and the four-row kernels. None of this was measured on hardware.
     - `ampk_ops_full_attn_s.o` from `ext/ml_mobile/leaves/ampk_ops_full_attn_s.als` computes the full-mode F32
       attention of the Whisper and vision encoders and the SigLIP pool: four query rows per pass, or one when it is
       alone, 64-key tiles, an online softmax and no FMA. It takes head sizes that are multiples of 16, which META

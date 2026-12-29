@@ -2834,23 +2834,20 @@ define MLM_TYPED_BUILD
 		$(MLM_FS_MINOS) --visibility hidden $(3) --out $(MLM_BUILD)/$(2).o
 endef
 MLM_ISA :=
-MLM_ISA_DOTPROD :=
 MLM_ISA_I8MM :=
 ifeq ($(HOST_ARCH),aarch64)
 MLM_ISA := -march=armv8-a -mno-outline-atomics
-MLM_ISA_DOTPROD := -march=armv8.2-a+dotprod -mno-outline-atomics
 MLM_ISA_I8MM := -march=armv8.2-a+dotprod+i8mm -mno-outline-atomics
 endif
 ifeq ($(HOST_ARCH),arm64)
 MLM_ISA := -mcpu=generic -march=armv8-a
-MLM_ISA_DOTPROD := -mcpu=generic -march=armv8.2-a+dotprod
 MLM_ISA_I8MM := -mcpu=generic -march=armv8.2-a+dotprod+i8mm
 endif
 MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wextra -Werror
 # One Typed Alien-S module: structural and META leaves, PLAN operation leaves, then the C ABI over both.
 MLM_ABI_SRC := $(MLM_DIR)/ampk_validate_plan_s.als
 MLM_VALIDATORS := $(MLM_DIR)/ampk_view_s.aln $(MLM_DIR)/ampk_plan_s.aln $(MLM_ABI_SRC)
-MLM_UNITS := ampk_tier_neon ampk_tier_wasm ampk_ops_text
+MLM_UNITS := ampk_tier_wasm ampk_ops_text
 # The cold scalar/dispatch, pool, state, sampler and tokenizer units, built for size (Section 7.1).
 MLM_COLD_UNITS := ampk_cpu ampk_run ampk_tok ampk_pool ampk_wasm ampk_fenv
 # Match the freestanding leaves: cold C adapters return status codes and do not need asynchronous stack traces.
@@ -2917,7 +2914,7 @@ $(MLM_BUILD)/ampk_tok_s.als: $(MLM_TOK_SRCS)
 
 $(MLM_BUILD)/ampk_scalar_s.o: $(if $(MLM_HOST_ERR),check-ampk-host) \
 	$(MLM_DIR)/build_scalar.aln $(MLM_DIR)/ampk_scalar_s.als \
-	$(MLM_DIR)/ampk_tier_scalar_s.als $(MLM_DIR)/neon/ampk_neon_fp_s.als \
+	$(MLM_DIR)/ampk_tier_scalar_s.als $(wildcard $(MLM_DIR)/neon/*.als) \
 	build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
@@ -2940,7 +2937,6 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	mkdir -p $(MLM_BUILD)
 	for u in $(MLM_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_ISA) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
 	COLD_F="$(MLM_COLD_FLAGS)"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1 -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
-	$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_tier_neon.c -o $(MLM_BUILD)/ampk_tier_dotprod.o
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_tier_i8mm.c -o $(MLM_BUILD)/ampk_tier_i8mm.o
 	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_FENV_SRC) --out-obj $(MLM_BUILD)/ampk_fenv_s.o
@@ -2989,7 +2985,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		--file $(MLM_DIR)/runtime/ampk_run_s.als --out-obj $(MLM_BUILD)/ampk_run_s.o
 	rm -f $@
 	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) \
-		$(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv_s.o \
+		$(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv_s.o \
 		$(MLM_BUILD)/open_native_fits.o $(MLM_BUILD)/open_native_proc.o $(MLM_BUILD)/metal_meta_native.o \
 		$(MLM_BUILD)/metal_e3_native.o $(MLM_BUILD)/host_e3_native.o $(MLM_BUILD)/ampk_validate_plan_s.o \
 		$(MLM_BUILD)/ampk_run_s.o $(MLM_BUILD)/ampk_scalar_s.o $(MLM_BUILD)/sample_e10_native.o $(MLM_BUILD)/ampk_ops_speech_s.o $(MLM_BUILD)/ampk_ops_vision_s.o $(MLM_BUILD)/ampk_ops_text_s.o \

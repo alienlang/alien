@@ -231,28 +231,34 @@
 
   ;; Conservative tier charges: maximum of the disjoint large cores, sum all other frames by tier.
   ;; Reject missing, dynamic or malformed compiler output rather than treating it as a zero-byte leaf.
-  (def- frames ((lines (list str)) (dp bool) (acc (vec i64))) -> (vec i64)
+  (def- frames ((lines (list str)) (acc (vec i64))) -> (vec i64)
     (if (null lines) acc
       (let ((ws (s/split-ws (car lines))))
         (cond
-          ((null ws) (frames (cdr lines) dp acc))
+          ((null ws) (frames (cdr lines) acc))
           ((not (and (fx= (len ws) 3) (equal (at ws 2) "static"))) (vec -1))
           (t (let* ((name (car (reverse (s/split-char (car ws) ":")))) (n (s/parse-uint (cadr ws)))
-                    (tier (cond (dp 4) ((s/ends-with name "_core") 0) ((s/ends-with name "_single") 2)
+                    (tier (cond ((s/ends-with name "_core") 0) ((s/ends-with name "_single") 2)
                                 ((s/starts-with name "ampk_dot_") 1) (t 3)))
                     (prev (at acc tier)))
                (if (or (not (fixnump n)) (fx> n 8192)) (vec -1)
                  (let ((next (if (fx= tier 0) (if (fx> n prev) n prev) (fx+ n prev))))
-                   (frames (cdr lines) dp (put acc tier next))))))))))
+                   (frames (cdr lines) (put acc tier next))))))))))
 
-  ;; Measure actual freestanding AArch64 objects even when the host running the gate is x86-64.
-  (def- measure ((dir str) (cc str) (dp bool) (acc (vec i64))) -> (vec i64) (!io !fs-ro !exec !try)
-    (let* ((name (if dp "dotprod" "i8mm")) (path (cat dir "/" name))
-           (march (if dp "-march=armv8.2-a+dotprod" "-march=armv8.2-a+dotprod+i8mm")))
-      (if (build (list cc "--target=aarch64-linux-gnu" march "-O2" "-ffreestanding" "-ffp-contract=off"
-                       "-fno-stack-protector" "-fstack-usage" "-Iext/ml_mobile/include" "-c" (cat "ext/ml_mobile/ampk_tier_" (if dp "neon" name) ".c")
+  ;; Measure the I8MM unit as a freestanding AArch64 object even when the host running the gate is x86-64.
+  (def- measure ((dir str) (cc str)) -> (vec i64) (!io !fs-ro !exec !try)
+    (let ((path (cat dir "/i8mm")))
+      (if (build (list cc "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm" "-O2" "-ffreestanding" "-ffp-contract=off"
+                       "-fno-stack-protector" "-fstack-usage" "-Iext/ml_mobile/include" "-c" "ext/ml_mobile/ampk_tier_i8mm.c"
                        "-o" (cat path ".o")))
-        (frames (s/split-lines (sh/read-file-or (cat path ".su") "")) dp acc) (vec -1))))
+        (frames (s/split-lines (sh/read-file-or (cat path ".su") "")) (vec 0 0 0 0 0)) (vec -1))))
+
+  ;; The stack bytes of a DotProd leaf with everything it calls: the limit that the compiler certifies for the object, or 0
+  ;; when the production build sets none or fails.
+  (def- dotprod-limit ((dir str)) -> i64 (!io !fs-ro !exec)
+    (if (and (s/contains (read-file "ext/ml_mobile/build_scalar.aln") "\"--max-stack-bytes\" \"768\"")
+             (build (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" "aarch64-none" (cat dir "/dotprod.o"))))
+      768 0))
 
   ;; Exercise the proved path evaluator with measured inputs, including the mutually exclusive fallback.
   (def- stack-guards ((f (vec i64)) (core i64) (dp i64)) -> str
@@ -266,8 +272,7 @@
 
   ;; Check the actual probe ceiling, not just a constant duplicated in the model.
   (def- stack ((dir str) (cc str) (text str) (emit bool)) -> str (!io !fs-ro !exec !try)
-    (let* ((i (measure dir cc nil (vec 0 0 0 0 0)))
-           (f (if (fx= (len i) 5) (measure dir cc t i) i)))
+    (let* ((i (measure dir cc)) (f (if (fx= (len i) 5) (put i 4 (dotprod-limit dir)) i)))
       (if (or (not (fx= (len f) 5)) (fx<= (at f 0) 0) (fx<= (at f 4) 0)
               (not (s/contains text "\n#define AMPK_BATCH_KERNEL_STACK_BOUND 8192u\n"))) ""
         (let* ((front (fx+ (at f 1) (at f 2))) (rest (fx+ front (at f 3))) (core (fx+ rest (at f 0)))

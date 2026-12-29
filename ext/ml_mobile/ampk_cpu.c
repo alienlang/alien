@@ -7,6 +7,15 @@ const ampk_tier ampk_tier_scalar = AMPK_TIER_INIT("scalar", scalar, scalar, NULL
     ampk_dot_q8_0_l2_a8_32_scalar, NULL, ampk_dot_q4_0_l2_a8_32_scalar, scalar, NULL, NULL);
 #endif
 
+#if defined(__aarch64__)
+/* The kernels of both tiers are leaves of ext/ml_mobile/neon. DotProd takes quantization and the f32 dot from NEON. */
+const ampk_tier ampk_tier_neon = AMPK_TIER_INIT("neon", neon, neon, NULL, neon,
+    ampk_dot_q8_0_l2_a8_32_neon, NULL, ampk_dot_q4_0_l2_a8_32_neon, neon, NULL, NULL);
+const ampk_tier ampk_tier_dotprod = AMPK_TIER_INIT("dotprod", neon, dotprod, ampk_dot_q8_0_4r_a8_32_dotprod, dotprod,
+    ampk_dot_q8_0_l2_a8_32_dotprod, NULL, ampk_dot_q4_0_l2_a8_32_dotprod, dotprod,
+    ampk_dot_q4_k_4r_a8_256_dotprod, ampk_dot_q6_k_4r_a8_256_dotprod);
+#endif
+
 static const ampk_tier *const tiers[] = {&ampk_tier_scalar,
 #if defined(__aarch64__)
     &ampk_tier_neon, &ampk_tier_dotprod, &ampk_tier_i8mm,

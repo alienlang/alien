@@ -338,9 +338,7 @@
 (def- a64-components () -> (list (pair str (list (list str))))
   (list
     (cons "text-kernels"
-          (list (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
-                (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8.2-a+dotprod")
-                (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
+          (list (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
                 (list "ext/ml_mobile/ampk_cpu.c" "-Oz" "-march=armv8-a")))
     (cons "attn-norms-ops"
           (list (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")))
@@ -1265,9 +1263,7 @@
 
 ;; All C11 runtime source files linked into Apple & Android profiles (speech/vision differ by leaves and defines).
 (def- shipping-c-units () -> (list (list str))
-  (list (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8.2-a+dotprod")
-        (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
+  (list (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
         (list "ext/ml_mobile/ampk_cpu.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_fenv.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")

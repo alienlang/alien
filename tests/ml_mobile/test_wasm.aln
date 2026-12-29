@@ -360,19 +360,17 @@
 ;; Native C units compiled fresh in scratch dir for the isolated scalar oracle (no dependency on
 ;; build/ml_mobile/libampk.a).
 (def- native-oracle-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_cpu.c"
+  (list "ext/ml_mobile/ampk_cpu.c"
         "ext/ml_mobile/ampk_ops_text.c"
         "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c"
         "ext/ml_mobile/ampk_fenv.c"))
 
-;; Compile the DotProd and I8MM tiers with their own -march. The rest of the oracle gets baseline flags, because a
-;; compiler that enables DotProd by default would turn ampk_tier_neon.c into a second DotProd tier.
+;; Compile the I8MM tier with its own -march. The rest of the oracle gets baseline flags.
 (def- oracle-tier-objs ((cl str) (dir str)) -> (pair (list str) (vec any)) (!io !fs-ro !exec)
-  (let* ((dp (cat dir "/oracle_dotprod.o")) (i8 (cat dir "/oracle_i8mm.o"))
-         (one (lambda ((feat str) (src str) (out str)) -> (vec any)
-                (sh/exec-cmd (cons cl (append (tc/prod-flags) (tc/host-isa-feat feat) (list "-O2" "-c" src "-o" out))) "")))
-         (c (one "dotprod" "ext/ml_mobile/ampk_tier_neon.c" dp)))
-    (cons (list dp i8) (if (fx= (at c 0) 0) (one "i8mm" "ext/ml_mobile/ampk_tier_i8mm.c" i8) c))))
+  (let ((i8 (cat dir "/oracle_i8mm.o")))
+    (cons (list i8)
+          (sh/exec-cmd (cons cl (append (tc/prod-flags) (tc/host-isa-feat "i8mm")
+                                        (list "-O2" "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) ""))))
 
 ;; Compute native C scalar oracle hash for wasm_llama.ampk from fresh sources in dir (forces scalar tier).
 (def- compute-native-hash ((dir str) (llama-p str)) -> (pair bool str) (!io !fs !fs-ro !exec)

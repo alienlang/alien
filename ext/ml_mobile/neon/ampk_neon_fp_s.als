@@ -6,6 +6,7 @@
 (def- neon_f32s ((a i64) (b i64)) -> (values (ptr f32) (ptr f32)) (return (values a b)))
 (def- neon_in ((a i64) (b i64)) -> (values (ptr u8) (ptr u32)) (return (values a b)))
 (def- neon_out ((a i64) (b i64)) -> (values (ptr u8 mut) (ptr u16 mut)) (return (values a b)))
+(def- neon_floats ((a i64)) -> (values (ptr f32 mut) i64) (return (values a 0)))
 
 ;; ---- Dot product ----
 
@@ -136,7 +137,7 @@
     (put-v128-f32! d 0 lo)
     (put-v128-f32! d 16 hi)
     (ptr-put-u16! s 1 (bit-and 0xffff (v128-reduce-add-i32
-                                        (v128-sdot-i8->i32 (v128-sdot-i8->i32 (v128-splat-i32 0) lo ones) hi ones))))
+                                        (v128-sdot-pairs-i8->i32 (v128-sdot-pairs-i8->i32 (v128-splat-i32 0) lo ones) hi ones))))
     (return 0)))
 
 ;; A8_32 blocks of 36 bytes: a binary16 scale, a 16-bit sum and 32 bytes.
