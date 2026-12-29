@@ -1,0 +1,375 @@
+;;; Full-domain checked varint vectors, fault offsets, affine reuse and stack stress.
+(import varint_checked :as v)
+
+;; Keep assertion text cold so probes exercise just the codec.
+(def- check ((label str) (ok bool)) -> i64
+  (if ok 0 (error label)))
+
+;; Copy literal bytes into a slice with a continuation canary on either side.
+(def- fill ((xs (list i64)) (b !u8-vec) (i i64)) -> !u8-vec
+  (if (null xs) b (fill (cdr xs) (u8-vec-set b i (car xs)) (fx+ i 1))))
+
+;; Test raw slots as well as their guarded public accessor.
+(def- slots? ((m &i64-vec) (xs (list i64)) (i i64)) -> bool
+  (or (null xs) (and (fx= (i64-vec-ref m i) (car xs)) (fx= (v/varint-meta-slot m i) (car xs))
+                    (slots? m (cdr xs) (fx+ i 1)))))
+
+;; Check the whole reset prefix and the exact offset on every refusal.
+(def- fault? ((m &i64-vec) (rc i64) (off i64)) -> bool
+  (and (not (v/varint-valid? m)) (fx= (v/varint-error-offset m) off)
+       (slots? m (list rc off -1 -1 -1 -1 -1 -1) 0)))
+
+;; Check the full result including both bits limbs and absolute offsets.
+(def- result? ((m &i64-vec) (count i64) (p i64) (end i64) (lo i64) (hi i64)) -> bool
+  (and (v/varint-valid? m) (fx= (v/varint-error-offset m) -1)
+       (slots? m (list 0 -1 count end p (fx- end p) lo hi) 0)))
+
+;; Match each byte of an emission without decoding with the same codec.
+(def- bytes? ((b &u8-vec) (i i64) (xs (list i64))) -> bool
+  (or (null xs) (and (fx= (u8-vec-ref b i) (car xs)) (bytes? b (fx+ i 1) (cdr xs)))))
+
+;; Test a nonzero slice, every proper cut, and a suffix which starts with 0x80.
+(def- cuts ((b &u8-vec) (end i64) (p i64) (mode i64)) -> i64
+  (if (fx= p end) 0
+    (progn
+      (check "canonical cut must be incomplete" (fault? (v/varint-next-into b 1 p mode 0 (v/varint-meta-new)) -2 p))
+      (cuts b end (fx+ p 1) mode))))
+
+;; Each reference row is (mode lo hi bytes...), not an encoder round trip.
+(def- vector-case ((mode i64) (lo i64) (hi i64) (xs (list i64))) -> i64
+  (let* ((width (length xs)) (end (fx+ 1 width))
+         (b (fill xs (u8-vec-make (fx+ end 1) 128) 1))
+         (exact (v/varint-validate b 1 end mode 0 (i64-vec-make 9 99)))
+         (next (v/varint-next-into b 1 (fx+ end 1) mode 0 (v/varint-meta-new)))
+         (extra (v/varint-validate b 1 (fx+ end 1) mode 0 (v/varint-meta-new))))
+    (progn
+      (cuts b end 1 mode)
+      (check "exact slots and result tail canary" (and (result? exact 1 1 end lo hi) (fx= (i64-vec-ref exact 8) 99)))
+      (check "iterator ignores following bytes" (result? next 1 1 end lo hi))
+      (check "single token does not ignore trailing bytes" (fault? extra -5 end))
+      (check "stream and exact token agree"
+        (result? (v/varint-validate-stream b 1 end mode 0 (v/varint-meta-new)) 1 1 end lo hi))
+      (let ((size (v/varint-wire-size mode lo hi)) (room (v/varint-emit-check (u8-vec-make end 165) 1 mode lo hi)))
+        (if (and (fx= size width) (fx= room width)) 0
+          (error (cat "canonical width: " (str (list mode lo hi width size room))))))
+      (let ((dst (v/varint-emit-into (u8-vec-make (fx+ end 1) 165) 1 mode lo hi)))
+        (check "canonical emission and writer canaries" (and (bytes? dst 1 xs)
+          (fx= (u8-vec-ref dst 0) 165) (fx= (u8-vec-ref dst end) 165))))
+      (check "exact-fit emission" (bytes? (v/varint-emit-into (u8-vec-make end 165) 1 mode lo hi) 1 xs)))))
+
+;; DWARF examples, signed and unsigned width edges, ZigZag endpoints, and RFC 9000 Appendix A.1.
+(def- vectors () -> (list (list i64))
+  '((0 0 0 0) (0 127 0 127) (0 128 0 128 1) (0 624485 0 229 142 38)
+    (0 4294967295 0 255 255 255 255 15) (0 0 1 128 128 128 128 16)
+    (0 4294967295 268435455 255 255 255 255 255 255 255 255 15)
+    (0 0 268435456 128 128 128 128 128 128 128 128 16)
+    (0 4294967295 2147483647 255 255 255 255 255 255 255 255 127)
+    (0 0 2147483648 128 128 128 128 128 128 128 128 128 1)
+    (0 4294967295 4294967295 255 255 255 255 255 255 255 255 255 1)
+    (1 0 0 0) (1 63 0 63) (1 64 0 192 0) (1 4294967295 4294967295 127)
+    (1 4294967232 4294967295 64) (1 4294967231 4294967295 191 127)
+    (1 4294342811 4294967295 155 241 89) (1 624485 0 229 142 38)
+    (1 4160749568 4294967295 128 128 128 64) (1 4026531840 4294967295 128 128 128 128 127)
+    (1 0 1 128 128 128 128 16) (1 0 4294967295 128 128 128 128 112)
+    (1 4294967295 1073741823 255 255 255 255 255 255 255 255 63)
+    (1 0 1073741824 128 128 128 128 128 128 128 128 192 0)
+    (1 0 3221225472 128 128 128 128 128 128 128 128 64)
+    (1 4294967295 3221225471 255 255 255 255 255 255 255 255 191 127)
+    (1 4294967295 2147483647 255 255 255 255 255 255 255 255 255 0)
+    (1 0 2147483648 128 128 128 128 128 128 128 128 128 127)
+    (1 127 0 255 0) (1 16383 0 255 255 0) (1 2097151 0 255 255 255 0)
+    (1 268435455 0 255 255 255 255 0) (1 4294967295 7 255 255 255 255 255 0)
+    (1 4294967295 1023 255 255 255 255 255 255 0) (1 4294967295 131071 255 255 255 255 255 255 255 0)
+    (1 4294967295 16777215 255 255 255 255 255 255 255 255 0)
+    (1 4294967168 4294967295 128 127) (1 4294950912 4294967295 128 128 127)
+    (1 4292870144 4294967295 128 128 128 127) (1 0 4294967288 128 128 128 128 128 127)
+    (1 0 4294966272 128 128 128 128 128 128 127) (1 0 4294836224 128 128 128 128 128 128 128 127)
+    (1 0 4278190080 128 128 128 128 128 128 128 128 127)
+    (2 0 0 0) (2 4294967295 4294967295 1) (2 1 0 2) (2 4294967294 4294967295 3)
+    (2 2147483647 0 254 255 255 255 15) (2 2147483648 4294967295 255 255 255 255 15)
+    (2 2147483648 0 128 128 128 128 16) (2 2147483647 4294967295 129 128 128 128 16)
+    (2 4294967295 2147483647 254 255 255 255 255 255 255 255 255 1)
+    (2 0 2147483648 255 255 255 255 255 255 255 255 255 1)
+    (3 0 0 0) (3 37 0 37) (3 63 0 63) (3 64 0 64 64) (3 15293 0 123 189)
+    (3 16383 0 127 255) (3 16384 0 128 0 64 0) (3 494878333 0 157 127 62 125)
+    (3 1073741823 0 191 255 255 255) (3 1073741824 0 192 0 0 0 64 0 0 0)
+    (3 4279560332 35224670 194 25 124 94 255 20 232 140)
+    (3 4294967295 1073741823 255 255 255 255 255 255 255 255)
+    (3 0 16777216 193 0 0 0 0 0 0 0) (3 1 16777216 193 0 0 0 0 0 0 1)
+    (3 63 16777216 193 0 0 0 0 0 0 63) (3 1056964608 16777216 193 0 0 0 63 0 0 0)
+    (3 1073741824 16777216 193 0 0 0 64 0 0 0)))
+
+;; Run reference cases without accumulating stack frames.
+(def- run-vectors ((rows (list (list i64)))) -> i64
+  (if (null rows) 0
+    (let ((r (car rows)))
+      (progn (vector-case (car r) (nth 1 r) (nth 2 r) (cdr (cdr (cdr r)))) (run-vectors (cdr rows))))))
+
+;; Test both strict and lenient forms and every strict cut and suffix.
+(def- overlong-cuts ((b &u8-vec) (mode i64) (cut i64) (bad i64) (end i64)) -> i64
+  (if (fx> cut end) 0
+    (progn
+      (check "overlong decision is first-fault and cut invariant"
+        (fault? (v/varint-validate b 1 cut mode 0 (v/varint-meta-new))
+          (if (fx<= cut bad) -2 -4) (if (fx<= cut bad) cut bad)))
+      (overlong-cuts b mode (fx+ cut 1) bad end))))
+
+;; Verify a padded encoding that is representable but has a shorter form.
+(def- overlong ((mode i64) (lo i64) (hi i64) (bad i64) (xs (list i64))) -> i64
+  (let* ((end (fx+ 1 (length xs))) (b (fill xs (u8-vec-make (fx+ end 2) 128) 1)))
+    (progn
+      (check "lenient nonminimal decode"
+        (result? (v/varint-validate b 1 end mode (v/FLAG-ALLOW-OVERLONG) (v/varint-meta-new))
+          1 1 end lo hi))
+      (check "lenient truncation still incomplete"
+        (fault? (v/varint-validate b 1 (fx- end 1) mode 1 (v/varint-meta-new)) -2 (fx- end 1)))
+      (check "first token fault wins in sequence"
+        (fault? (v/varint-validate-stream b 1 (fx+ end 2) mode 0 (v/varint-meta-new)) -4 bad))
+      (overlong-cuts b mode 1 bad (fx+ end 2)))))
+
+;; DWARF/WebAssembly padding and earliest QUIC impossibility (including leading nonzero prefixes).
+(def- padding () -> i64
+  (progn
+    (overlong 0 0 0 2 '(128 0)) (overlong 0 127 0 2 '(255 0))
+    (overlong 0 0 0 10 '(128 128 128 128 128 128 128 128 128 0))
+    (overlong 1 0 0 2 '(128 0)) (overlong 1 63 0 2 '(191 0))
+    (overlong 1 4294967232 4294967295 2 '(192 127))
+    (overlong 1 0 4286578688 9 '(128 128 128 128 128 128 128 192 127))
+    (overlong 1 4294967295 4294967295 10 '(255 255 255 255 255 255 255 255 255 127))
+    (overlong 2 0 0 2 '(128 0)) (overlong 2 4294967295 4294967295 2 '(129 0))
+    (overlong 3 37 0 2 '(64 37)) (overlong 3 63 0 2 '(64 63))
+    (overlong 3 16383 0 3 '(128 0 63 255))
+    (overlong 3 1073741823 0 5 '(192 0 0 0 63 255 255 255))
+    (overlong 3 37 0 5 '(192 0 0 0 0 0 0 37)) (overlong 3 256 0 5 '(192 0 0 0 0 0 1 0))
+    (overlong 1 0 8388607 9 '(128 128 128 128 240 255 255 191 0))
+    (overlong 1 4294967295 4294967295 2 '(255 127))
+    (overlong 1 4294967295 4294967295 3 '(255 255 127))
+    (overlong 1 4294967295 4294967295 4 '(255 255 255 127))
+    (overlong 1 4294967295 4294967295 5 '(255 255 255 255 127))
+    (overlong 1 4294967295 4294967295 6 '(255 255 255 255 255 127))
+    (overlong 1 4294967295 4294967295 7 '(255 255 255 255 255 255 127))
+    (overlong 1 4294967295 4294967295 8 '(255 255 255 255 255 255 255 127))
+    (overlong 1 4294967295 4294967295 9 '(255 255 255 255 255 255 255 255 127))))
+
+;; Exhaust byte ten under both policies; bytes 9 and 10 also exercise sign-boundary minimality.
+(def- tenth ((mode i64) (flags i64) (prev i64) (d i64)) -> i64
+  (if (fx= d 256) 0
+    (let* ((b (u8-vec-set (u8-vec-set (u8-vec-make 13 128) 9 (fx+ prev 128)) 10 d))
+           (m (v/varint-validate b 1 11 mode flags (v/varint-meta-new)))
+           (legal (if (fx= mode 1) (or (fx= d 0) (fx= d 127)) (fx<= d 1)))
+           (padded (and (fx= flags 0)
+             (if (fx= mode 1) (or (and (fx= d 0) (fx< prev 64)) (and (fx= d 127) (fx>= prev 64))) (fx= d 0))))
+           (rc (cond ((not legal) -3) (padded -4) (t 0))))
+      (progn
+        (check "ninth continuation can still complete"
+          (fault? (v/varint-next-into b 1 10 mode flags (v/varint-meta-new)) -2 10))
+        (check "tenth-byte disposition" (if (fx= rc 0) (v/varint-valid? m) (fault? m rc 10)))
+        (check "tenth-byte fault wins over suffix"
+          (fault? (v/varint-validate b 1 13 mode flags (v/varint-meta-new))
+            (if (fx= rc 0) -5 rc) (if (fx= rc 0) 11 10)))
+        (tenth mode flags prev (fx+ d 1))))))
+
+;; Reuse output over a good token, truncated token, overlong suffix and exact exhaustion.
+(def- sequence () -> i64
+  (let* ((b (fill '(1 128 1 128 0 255) (u8-vec-make 8 128) 1))
+         ((m !i64-vec) (v/varint-validate-stream b 1 4 0 0 (i64-vec-make 9 77)))
+         (_ (check "sequence metadata" (result? m 2 2 4 128 0)))
+         ((m !i64-vec) (v/varint-validate-stream b 1 6 0 0 m))
+         (_ (check "sequence first fault and reset" (and (fault? m -4 5) (fx= (i64-vec-ref m 8) 77))))
+         ((m !i64-vec) (v/varint-validate-stream b 1 7 0 1 m))
+         (_ (check "sequence after lenient value still incomplete" (fault? m -2 7)))
+         ((m !i64-vec) (v/varint-validate-stream b 4 4 0 0 m)))
+    (check "empty stream resets all result slots" (slots? m '(0 -1 0 4 -1 -1 -1 -1) 0))))
+
+;; Read poisoned native lanes at every index; never narrow a foreign 64-bit value.
+(def- foreign? ((m &i64-vec) (i i64)) -> bool
+  (or (fx= i 8) (and (fx= (v/varint-meta-slot m i) -1) (foreign? m (fx+ i 1)))))
+
+;; Probe exact accessor domains, including near misses that still fit a fixnum.
+(def- state () -> i64
+  (let ((short (i64-vec-make 7 0)) (b (u8-vec-make 1 0)))
+    (progn
+      (let ((fresh (v/varint-meta-new)))
+        (check "fresh vector has eight unset slots"
+          (and (fx= (i64-vec-len fresh) 8) (slots? fresh '(-1 -1 -1 -1 -1 -1 -1 -1) 0))))
+      (check "short/foreign status and bogus indexes" (and (not (v/varint-valid? short)) (foreign? short 0)
+        (fx= (v/varint-meta-slot (i64-vec-make 9 0) 8) -1) (fx= (v/varint-meta-slot (v/varint-meta-new) -1) -1)
+        (foreign? (i64-vec-make 8 9223372036854775807) 0) (foreign? (i64-vec-make 8 -9223372036854775808) 0)
+        (foreign? (i64-vec-make 8 1152921504606846976) 0) (foreign? (i64-vec-make 8 -1152921504606846977) 0)
+        (foreign? (i64-vec-make 8 -2) 1)))
+      (check "signed status range" (and (fx= (v/varint-meta-slot (i64-vec-make 8 -5) 0) -5)
+        (fx= (v/varint-meta-slot (i64-vec-make 8 -6) 0) -1)
+        (fx= (v/varint-meta-slot (i64-vec-make 8 1) 0) -1) (not (v/varint-valid? (i64-vec-make 8 1)))))
+      (check "offset, width and limb endpoints" (and
+        (fx= (v/varint-meta-slot (i64-vec-make 8 1152921504606846975) 4) 1152921504606846975)
+        (fx= (v/varint-meta-slot (i64-vec-make 8 0) 5) -1) (fx= (v/varint-meta-slot (i64-vec-make 8 11) 5) -1)
+        (fx= (v/varint-meta-slot (i64-vec-make 8 10) 5) 10)
+        (fx= (v/varint-meta-slot (i64-vec-make 8 4294967296) 6) -1)
+        (fx= (v/varint-meta-slot (i64-vec-make 8 4294967295) 7) 4294967295)))
+      (check "short outputs stay untouched" (and
+        (fx= (i64-vec-ref (v/varint-next-into b 0 1 0 0 (i64-vec-make 7 66)) 6) 66)
+        (fx= (i64-vec-ref (v/varint-validate b 0 1 0 0 (i64-vec-make 7 66)) 6) 66)
+        (fx= (i64-vec-ref (v/varint-validate-stream b 0 1 0 0 (i64-vec-make 7 66)) 6) 66)
+        (fx= (i64-vec-len (v/varint-validate-stream b 0 1 0 0 (i64-vec-make 0 0))) 0))))))
+
+;; Exercise every scalar admission predicate through all scan entry points.
+(def- bad-scan ((b &u8-vec) (start i64) (end i64) (mode i64) (flags i64)) -> i64
+  (check "argument failure precedes syntax" (and
+    (fault? (v/varint-next-into b start end mode flags (v/varint-meta-new)) -1 -1)
+    (fault? (v/varint-validate b start end mode flags (v/varint-meta-new)) -1 -1)
+    (fault? (v/varint-validate-stream b start end mode flags (v/varint-meta-new)) -1 -1))))
+
+;; Compare every byte, not just a short canary prefix, after any emitter refusal.
+(def- blank? ((b &u8-vec) (i i64)) -> bool
+  (or (fx= i (u8-vec-len b)) (and (fx= (u8-vec-ref b i) 165) (blank? b (fx+ i 1)))))
+
+;; Refused writes must report -1 in preflight and preserve the entire buffer.
+(def- bad-emit ((cap i64) (p i64) (mode i64) (lo i64) (hi i64)) -> i64
+  (check "refusal must not write" (and
+    (fx= (v/varint-emit-check (u8-vec-make cap 165) p mode lo hi) -1)
+    (blank? (v/varint-emit-into (u8-vec-make cap 165) p mode lo hi) 0))))
+
+;; Wire size refusal must be exactly -1 for every invalid or overflowing value.
+(def- bad-size ((mode i64) (lo i64) (hi i64)) -> i64
+  (check "wire size refusal is exactly -1" (fx= (v/varint-wire-size mode lo hi) -1)))
+
+;; Run refusal paths including typed scalar extremes, zero room and one byte too little.
+(def- admission () -> i64
+  (let ((b (u8-vec-make 2 128)))
+    (progn
+      (bad-scan b -1 1 0 0) (bad-scan b 0 -1 0 0) (bad-scan b 2 1 0 0) (bad-scan b 0 3 0 0)
+      (bad-scan b 0 1 -1 0) (bad-scan b 0 1 4 0) (bad-scan b 0 1 0 -1) (bad-scan b 0 1 0 2)
+      (bad-scan b 0 1152921504606846975 3 1) (bad-scan b -1152921504606846976 1 3 1)
+      (bad-emit 32 -1 0 0 0) (bad-emit 32 33 0 0 0) (bad-emit 32 32 0 0 0) (bad-emit 0 0 0 0 0)
+      (bad-emit 32 1152921504606846975 0 0 0) (bad-emit 32 -1152921504606846976 0 0 0)
+      (bad-emit 32 17 -1 0 0) (bad-emit 32 17 4 0 0)
+      (bad-emit 32 17 0 -1 0) (bad-emit 32 17 0 0 -1)
+      (bad-emit 32 17 1 4294967296 0) (bad-emit 32 17 2 0 4294967296)
+      (bad-emit 32 17 3 0 1073741824) (bad-emit 32 17 3 0 4294967295)
+      (bad-size -1 0 0) (bad-size 4 0 0) (bad-size 0 -1 0) (bad-size 0 0 -1)
+      (bad-size 1 4294967296 0) (bad-size 2 0 4294967296)
+      (bad-size 3 0 1073741824) (bad-size 3 0 4294967295)
+      (bad-size 1152921504606846975 0 0) (bad-size -1152921504606846976 0 0)
+      (bad-size 0 1152921504606846975 0) (bad-size 0 0 1152921504606846975)
+      (bad-emit 10 1 0 4294967295 4294967295) (bad-emit 10 1 1 0 2147483648)
+      (bad-emit 10 1 2 0 2147483648) (bad-emit 8 1 3 4294967295 1073741823))))
+
+;; Exercise both the stream and explicit iterator on 5,000 distinct visits in a small Wasm stack.
+(def- walk ((b &u8-vec) (p i64) (end i64) (mode i64) (m !i64-vec) (sum i64)) -> i64
+  (if (fx= p end) sum
+    (let (((r !i64-vec) (v/varint-next-into b p end mode 0 m)))
+      (if (v/varint-valid? r)
+        (let ((next (v/varint-meta-slot r 3))
+              (new-sum (fx+ sum (fx+ (v/varint-meta-slot r 6) (v/varint-meta-slot r 7)))))
+          (walk b next end mode r new-sum))
+        -1))))
+
+;; Long successful stream, with a count, an iterator checksum and a nonzero cursor.
+(def- stack-test () -> i64
+  (let* ((b (u8-vec-make 5002 37)) (r (v/varint-validate-stream b 1 5001 3 0 (v/varint-meta-new))))
+    (check "5000-value stream and explicit iterator" (and (result? r 5000 5000 5001 37 0)
+      (fx= (walk b 1 5001 3 (v/varint-meta-new) 0) 185000)))))
+
+;; Total wire width of a token list, used to size multi-token witnesses.
+(def- tokens-width ((mode i64) (ts (list (list i64)))) -> i64
+  (if (null ts) 0
+    (let ((t (car ts)))
+      (fx+ (v/varint-wire-size mode (car t) (cadr t)) (tokens-width mode (cdr ts))))))
+
+;; Emit a token list into out; return out. The caller passes a fresh buffer.
+(def- emit-tokens ((out !u8-vec) (pos i64) (mode i64) (ts (list (list i64)))) -> !u8-vec
+  (if (null ts) out
+    (let ((t (car ts)))
+      (emit-tokens (v/varint-emit-into out pos mode (car t) (cadr t))
+        (fx+ pos (v/varint-wire-size mode (car t) (cadr t))) mode (cdr ts)))))
+
+;; Sum of token low and high limbs, the checksum the iterator must reproduce.
+(def- limbs-sum ((ts (list (list i64)))) -> i64
+  (if (null ts) 0 (fx+ (fx+ (car (car ts)) (cadr (car ts))) (limbs-sum (cdr ts)))))
+
+;; Every cut strictly inside one token span is an incomplete stream.
+(def- stream-mid-cuts ((b &u8-vec) (mode i64) (cut i64) (next i64)) -> i64
+  (if (fx= cut next) 0
+    (progn
+      (check "mid-token stream cut is incomplete"
+        (fault? (v/varint-validate-stream b 1 cut mode 0 (v/varint-meta-new)) -2 cut))
+      (stream-mid-cuts b mode (fx+ cut 1) next))))
+
+;; Check each token-boundary prefix and every mid-token cut of one token.
+(def- stream-prefixes ((b &u8-vec) (mode i64) (pos i64) (ts (list (list i64))) (n i64)) -> i64
+  (if (null ts) 0
+    (let* ((t (car ts)) (next (fx+ pos (v/varint-wire-size mode (car t) (cadr t))))
+           (m (v/varint-validate-stream b 1 next mode 0 (v/varint-meta-new))))
+      (progn
+        (check "boundary prefix count and value"
+          (result? m (fx+ n 1) pos next (car t) (cadr t)))
+        (stream-mid-cuts b mode (fx+ pos 1) next)
+        (stream-prefixes b mode next (cdr ts) (fx+ n 1))))))
+
+;; Multi-token stream suite for unsigned, SLEB and ZigZag: prefixes, iterator, partial and overlong tails.
+(def- stream-suite ((mode i64) (ts (list (list i64)))) -> i64
+  (let* ((end (fx+ 1 (tokens-width mode ts)))
+         ((b !u8-vec) (emit-tokens (u8-vec-make (fx+ end 4) 128) 1 mode ts)))
+    (progn
+      (stream-prefixes b mode 1 ts 0)
+      (check "iterator walks the whole stream"
+        (fx= (walk b 1 end mode (v/varint-meta-new) 0) (limbs-sum ts)))
+      (check "partial tail is incomplete"
+        (fault? (v/varint-validate-stream b 1 (fx+ end 1) mode 0 (v/varint-meta-new)) -2 (fx+ end 1)))
+      (let ((b2 (u8-vec-set (u8-vec-set (emit-tokens (u8-vec-make (fx+ end 4) 128) 1 mode ts) end 128) (fx+ end 1) 0)))
+        (check "overlong tail faults in strict mode"
+          (fault? (v/varint-validate-stream b2 1 (fx+ end 2) mode 0 (v/varint-meta-new)) -4 (fx+ end 1)))
+        (check "overlong tail lenient value and end"
+          (result? (v/varint-validate-stream b2 1 (fx+ end 2) mode 1 (v/varint-meta-new))
+            (fx+ (length ts) 1) end (fx+ end 2) 0 0))))))
+
+;; A reusable codec round drives wide signed/unsigned values, QUIC, failure, and raw metadata access.
+(def- probe-loop ((n i64) (out !u8-vec) (m !i64-vec) (foreign &i64-vec) (sum i64)) -> i64
+  (if (fx= n 0) sum
+    (let* ((mode (fxand n 3)) (hi (case mode (0 4294967295) (3 1073741823) (else 2147483648)))
+           (lo (if (or (fx= mode 1) (fx= mode 2)) 0 4294967295))
+           (size (v/varint-wire-size mode lo hi))
+           ((out !u8-vec) (v/varint-emit-into out 1 mode lo hi))
+           ((m !i64-vec) (v/varint-validate out 1 (fx+ 1 size) mode 0 m))
+           (ok1 (and (v/varint-valid? m) (fx= (v/varint-meta-slot m 6) lo) (fx= (v/varint-meta-slot m 7) hi)))
+           ((m !i64-vec) (v/varint-validate-stream out 1 (fx+ 1 size) mode 0 m))
+           (ok2 (fx= (v/varint-meta-slot m 2) 1))
+           ((m !i64-vec) (v/varint-next-into out 1 size mode 0 m))
+           (ok3 (and (fx= (v/varint-meta-slot m 0) -2) (fx= (v/varint-error-offset m) size)))
+           (ok4 (foreign? foreign 0))
+           ((out !u8-vec) (v/varint-emit-into out 12 mode lo hi)))
+      (if (and ok1 ok2 ok3 ok4 (fx= (u8-vec-ref out 12) 165))
+        (probe-loop (fx- n 1) out m foreign (fx+ sum 1)) -1))))
+
+;; QUIC stream folds both limbs into the iterator checksum like the LEB streams.
+(def- quic-stream () -> i64
+  (let* ((ts '((37 0) (4294967295 1073741823) (0 16777216) (63 16777216)))
+         (end (fx+ 1 (tokens-width 3 ts)))
+         ((b !u8-vec) (emit-tokens (u8-vec-make (fx+ end 1) 128) 1 3 ts)))
+    (progn
+      (check "QUIC stream count and final limbs"
+        (result? (v/varint-validate-stream b 1 end 3 0 (v/varint-meta-new))
+          (length ts) (fx- end (v/varint-wire-size 3 63 16777216)) end 63 16777216))
+      (check "QUIC iterator checksum folds both limbs"
+        (fx= (walk b 1 end 3 (v/varint-meta-new) 0) (limbs-sum ts))))))
+
+;; A same-width checksum keeps stdout formatting out of the exact allocation delta.
+(def gc-probe-0 () -> i64
+  (probe-loop 0 (u8-vec-make 13 165) (v/varint-meta-new) (i64-vec-make 8 9223372036854775807) 10000))
+
+;; One probe name per run avoids differences in runtime argument parsing.
+(def gc-probe-8000 () -> i64
+  (probe-loop 8000 (u8-vec-make 13 165) (v/varint-meta-new) (i64-vec-make 8 9223372036854775807) 10000))
+
+;; Entry point shared by native, compact Wasm and mutation tests.
+(def main () -> str
+  (progn
+    (run-vectors (vectors)) (padding)
+    (tenth 0 0 0 0) (tenth 0 1 127 0) (tenth 1 0 63 0) (tenth 1 0 64 0)
+    (tenth 1 1 0 0) (tenth 2 0 0 0) (tenth 2 1 127 0)
+    (sequence) (state) (admission) (stack-test)
+    (quic-stream)
+    (stream-suite 0 '((0 0) (4294967295 268435455) (128 0) (4294967295 7) (1 0)))
+    (stream-suite 1 '((1 0) (63 0) (4294967232 4294967295) (64 0) (4294967231 4294967295)))
+    (stream-suite 2 '((0 0) (4294967295 4294967295) (1 0) (4294967294 4294967295) (2147483647 0)))
+    "VARINT_CHECKED_OK ALL_TESTS_PASSED"))
