@@ -1,6 +1,7 @@
 ;;; Pure-Alien (--strict-types --caps none, Wasm32 --wasm-compact --wasm-no-tail-call safe) regression & adversarial
 ;;; suite for compress.snappy Wave-7W optimizations: zero-LUT algebraic Copy1/Copy2 decode, 8-tag (512B/iter) Copy2
 ;;; run coalescing, O(log k) copy-doubling!, zero-STLF short-overlap copy, 64B/iter long-match encode, and O(1) stack.
+;;; Copies of every short distance and length, runs and random tag streams are compared with a byte-level reference model.
 (import compress.snappy :as s)
 (import data.columnar_wire :as w)
 (import result :as r)
@@ -458,6 +459,143 @@
          (r/err-p seq-raw-first)
          (framed-all-eq? ts seq-raw-first (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par mix-raw-first th))))))
 
+;; Appends to x the k bytes a copy at distance d produces: its last d bytes over and over. This is the reference for the
+;; decoder's copy paths.
+(def- extend ((x str) (d i64) (k i64)) -> str
+  (cat x (sub (rep-buf (sub x (fx- (len x) d) (len x)) (fx+ (fx/ k d) 1) (strbuf-new (fx+ k d))) 0 k)))
+
+;; Decodes body, declared as len(want) bytes, to a string and into a dirty buffer of the least allowed size, both from inside
+;; a larger string, and compares both with want.
+(def- body-ok? ((body str) (want str)) -> bool
+  (let* ((n (len want)) (wire (cat (w/uvar n) body)) (e (fx+ 3 (len wire))) (pad (cat "PRE" wire "SUF"))
+         (str-ok (equal (s/decompress-range pad 3 e n) (r/Ok want)))
+         ((u !u8-vec) (s/decompress-into-u8! pad 3 e n (u8-vec-make (fx+ n 16) 165))))
+    (and str-ok (fx= (u8-vec-len u) (fx+ n 16)) (u8-eq-str? u want 0 n))))
+
+;; cnt Copy2 tags as a string.
+(def- c2 ((cnt i64) (d i64) (k i64)) -> str (strbuf-to-str (push-c2 (strbuf-new (fx* 3 cnt)) cnt d k)))
+
+;; A literal tag and its bytes as a string.
+(def- lit ((x str)) -> str (strbuf-to-str (push-lit (strbuf-new (fx+ 2 (len x))) x)))
+
+;; Checks a copy of every length up to 64 at every distance from d to 40: first in the fast loop, twice with another tag between
+;; and a 90-byte literal behind, then in the slow path at the end of a block. The 300 bytes ahead keep blocks off the strbuf path.
+(def- period-grid-ok? ((d i64) (k i64) (head str) (trail str)) -> bool
+  (cond
+    ((fx> d 40) t)
+    ((fx> k 64) (period-grid-ok? (fx+ d 1) 1 head trail))
+    ((let* ((h (cat (lit (sub head 0 40)) (c2 5 40 52))) (hw (extend (sub head 0 40) 40 260)) (m1 (extend hw d k)))
+       (not (and (body-ok? (cat h (c2 1 d k) (lit "#") (c2 1 d k) (lit trail)) (cat (extend (cat m1 "#") d k) trail))
+                 (body-ok? (cat h (c2 1 d k)) m1))))
+     nil)
+    (t (period-grid-ok? d (fx+ k 1) head trail))))
+
+;; Checks runs of cnt full tags at distance d, then a shorter tag, for run lengths on both sides of the choice between decoding
+;; tag by tag and coalescing.
+(def- full-runs-ok? ((d i64) (cnt i64) (head str) (trail str)) -> bool
+  (cond
+    ((fx> d 17) t)
+    ((fx> cnt 12) (full-runs-ok? (fx+ d 1) 1 head trail))
+    ((body-ok? (cat (lit head) (c2 cnt d 64) (c2 1 (fx+ d 1) 37) (lit trail))
+               (cat (extend (extend head d (fx* 64 cnt)) (fx+ d 1) 37) trail))
+     (full-runs-ok? d (fx+ cnt 1) head trail))
+    (t nil)))
+
+;; Extends a random body and what it decodes to by n more tags: literals, and runs of copies biased to short distances and to
+;; long lengths. Then checks its decoded bytes.
+(def- random-tags-ok? ((n i64) (x i64) (body str) (want str)) -> bool
+  (if (fx= n 0) (body-ok? body want)
+    (let* ((y (rng x)) (z (rng y)) (pick (fxand y 7)))
+      (if (fx= pick 0)
+        (let ((x1 (gen-rand (fx+ 1 (fxmod (fxshr y 3) (if (fx= (fxand z 7) 0) 200 40))) z (strbuf-new 200))))
+          (random-tags-ok? (fx- n 1) z (cat body (lit x1)) (cat want x1)))
+        (let* ((room (len want)) (d0 (fx+ 1 (fxmod (fxshr y 3) (if (fx< pick 6) 24 room)))) (d (if (fx> d0 room) room d0))
+               (k (case (fxand (fxshr z 2) 3) ((0) 64) ((1) (fx+ 17 (fxmod (fxshr z 4) 48))) ((2) (fx+ 1 (fxmod (fxshr z 4) 64)))
+                    (else (fx+ 4 (fxmod (fxshr z 4) 8)))))
+               (cnt (if (fx= (fxand (fxshr z 12) 7) 0) (fx+ 1 (fxmod (fxshr z 15) 12)) 1)))
+          (random-tags-ok? (fx- n 1) z (cat body (c2 cnt d k)) (extend want d (fx* cnt k))))))))
+
+;; Checks random tag streams for k seeds.
+(def- random-streams-ok? ((k i64) (head str)) -> bool
+  (cond ((fx= k 0) t)
+        ((random-tags-ok? (fx+ 20 (fxmod (fx* k 13) 60)) (fx+ 7001 (fx* k 7919)) (lit head) head) (random-streams-ok? (fx- k 1) head))
+        (t nil)))
+
+;; Checks copies that start at the first byte of a block's history of h bytes, and refuses those that start up to 17 bytes
+;; before it, for distances on both sides of every step size in the fast loop.
+(def- history-start-ok? ((h i64) (over i64) (head str) (trail str)) -> bool
+  (cond
+    ((fx> h 40) t)
+    ((fx> over 17) (history-start-ok? (fx+ h 1) 0 head trail))
+    ((let ((hd (sub head 0 h)) (d (fx+ h over)))
+       (if (fx= over 0)
+         (and (body-ok? (cat (lit hd) (c2 1 d 11) (lit trail)) (cat (extend hd d 11) trail))
+              (body-ok? (cat (lit hd) (c2 1 d 60) (lit trail)) (cat (extend hd d 60) trail)))
+         (and (body-refused? (cat (lit hd) (c2 1 d 11) (lit trail)) (fx+ h 101))
+              (body-refused? (cat (lit hd) (c2 1 d 60) (lit trail)) (fx+ h 150)))))
+     (history-start-ok? h (fx+ over 1) head trail))
+    (t nil)))
+
+;; True when a block of n bytes with an invalid copy is refused by both kinds of decoder.
+(def- body-refused? ((body str) (n i64)) -> bool
+  (let ((wire (cat (w/uvar n) body)))
+    (and (err-eq? (s/decompress wire) "snappy: invalid copy offset or length")
+         (fx= (u8-vec-len (s/decompress-into-u8! wire 0 (len wire) n (u8-vec-make (fx+ n 16) 0))) 0))))
+
+;; The frames of x without the stream identifier.
+(def- frames ((x str)) -> str (match (s/compress-framed x) ((r/Ok w) (sub w 10 (len w))) ((r/Err e) e)))
+
+;; Checks streams whose frames grow by less than the decoder's scratch slack, so that a reused buffer is too small by a few
+;; bytes, and an empty compressed frame with a wrong CRC as the last bytes of short and long streams.
+(def- frame-buffers-ok? () -> bool
+  (let* ((x (gen-per 60200 7 5 0 (strbuf-new 60200))) (sid (cat (bytes-u32 1791) "sNaPpY"))
+         (a (sub x 0 60000)) (b (sub x 1 60002)) (c (sub x 2 60017)) (d (sub x 3 60034)) (long (cat sid (frames a) (frames b)))
+         (bad (cat (bytes-u32 (fxshl 5 8)) (bytes-u32 2726488793) (bytes-byte 0))) (crc "snappy: frame crc mismatch"))
+    (and (equal (s/decompress-framed (cat long (frames c) (frames d))) (r/Ok (cat a b c d)))
+         (err-eq? (s/decompress-framed (cat sid (frames "hello") bad)) crc)
+         (err-eq? (s/decompress-framed (cat long bad)) crc)
+         (err-eq? (s/decompress-framed-par (cat long bad) 4) crc)
+         (err-eq? (s/decompress-framed (cat long (xor-byte-s (frames "stored") 4 1))) crc))))
+
+;; Folds the encodings of x, raw and framed, into a digest.
+(def- enc-digest ((x str) (acc i64)) -> i64
+  (match (s/compress x)
+    ((r/Ok a) (match (s/compress-framed x) ((r/Ok b) (crc32c-str (crc32c-str acc a 0 (len a)) b 0 (len b))) ((r/Err _) -1)))
+    ((r/Err _) -1)))
+
+;; Pins the encoder's exact bytes over text-like, periodic, random and mixed inputs that cross chunks and grow its buffer. A
+;; changed digest is not an error in the format, but means that every encoded size has changed.
+(def- encoder-bytes-ok? () -> bool
+  (let* ((noise (gen-rand 70000 4711 (strbuf-new 70000)))
+         (text (strbuf-to-str (build-olim-pref (strbuf-new 200000) 8000 99)))
+         (runs (gen-per 150000 3 7 0 (strbuf-new 150000)))
+         (mixed (cat (sub noise 0 9000) (sub runs 0 40000) (sub text 0 50000) (sub noise 0 30000) (sub text 100 9000))))
+    (fx= (fold-digest (list "" "a" noise text runs mixed (sub text 0 4096) (sub text 0 65536)) 0) 2071336111)))
+
+;; Digests a list of inputs in order.
+(def- fold-digest ((xs (list str)) (acc i64)) -> i64
+  (if (null xs) acc (fold-digest (cdr xs) (enc-digest (car xs) acc))))
+
+;; Refuses n times a block that declares 1000 bytes and holds a valid 1000-byte literal with other data behind it.
+(def- junk-refused? ((wire str) (n i64)) -> bool
+  (or (fx= n 0)
+      (and (err-eq? (s/decompress-limit wire 1000) "snappy: trailing bytes after declared output") (junk-refused? wire (fx- n 1)))))
+
+;; Refuses 8 such blocks with 2 MiB of junk, and accepts the block without it. The package runner also calls this alone and
+;; bounds its allocation: the input takes 2 MiB, and copying the junk before the refusal would add 16 MiB.
+(def junk-behind-literal () -> str
+  (let* ((x (rep-buf "0123456789" 100 (strbuf-new 1000))) (block (cat (w/uvar 1000) (bytes-byte 244) (bytes-byte 231) (bytes-byte 3) x))
+         (wire (rep-buf "junk after a literal, 32 bytes.\n" 65536 (strbuf-push-str! (strbuf-new 2100000) block))))
+    (if (and (equal (s/decompress-limit block 1000) (r/Ok x)) (junk-refused? wire 8)
+             (err-eq? (s/decompress-limit (cat block "j") 1000) "snappy: trailing bytes after declared output"))
+      "SNAPPY_JUNK_OK" "FAIL")))
+
+;; Runs the copy-path checks against the reference model.
+(def- copies-ok? () -> bool
+  (let ((head (gen-rand 40 2718 (strbuf-new 40))) (trail (gen-rand 90 1618 (strbuf-new 90))))
+    (and (period-grid-ok? 1 1 head trail) (full-runs-ok? 1 1 head trail) (random-streams-ok? 200 head)
+         (history-start-ok? 1 0 head trail) (frame-buffers-ok?))))
+
 ;; Runs all Wave-7W Snappy regression, Wasm32 stack-safety, and Framing v1.1 -par checks.
 (def main () -> str
   (cond
@@ -467,4 +605,7 @@
     ((not (exact-errors-ok?)) "FAIL: exact error string & precedence parity")
     ((not (framed-par-ok?)) "FAIL: Snappy Framing v1.1 sequential/parallel -par parity & hostile checks")
     ((not (framed-r2-mutants-ok?)) "FAIL: Snappy Framing v1.1 R2 multi-wave & empty-chunk mutant killers")
+    ((not (copies-ok?)) "FAIL: copies of every distance and length against the reference model, or frame buffer reuse")
+    ((not (equal (junk-behind-literal) "SNAPPY_JUNK_OK")) "FAIL: data behind a literal that fills the block")
+    ((not (encoder-bytes-ok?)) "FAIL: encoder output bytes changed")
     (t "ALL_TESTS_PASSED")))

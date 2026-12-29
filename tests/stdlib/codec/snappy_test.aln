@@ -190,6 +190,24 @@
         (and (framed-same? (cat a b a b)) (framed-same? (cat zeros (sub b0 0 (fx+ 48000 (fx* 1000 k)))))
              (chunks-independent? (fx- k 1))))))
 
+;; Verifies that 64 MiB, the most a string can hold, decodes from a raw block and from 1024 full frames, and that one more
+;; frame of one byte is refused.
+(def- ceiling-ok? () -> bool
+  (let* ((unit (rep-buf "abc4567890123456" 4096 (strbuf-new 65536))) (n (w/string-limit)) (big (rep-buf unit 1024 (strbuf-new n))))
+    (match (s/compress big)
+      ((r/Ok raw)
+       (and (dec? raw big)
+            (match (s/compress-framed big)
+              ((r/Ok f)
+               (and (match (s/decompress-framed f) ((r/Ok y) (equal y big)) (_ nil))
+                    (match (s/compress-framed "x")
+                      ((r/Ok one)
+                       (match (s/decompress-framed (cat f (sub one 10 (len one))))
+                         ((r/Err e) (equal e (w/string-limit-error))) (_ nil)))
+                      (_ nil))))
+              (_ nil))))
+      (_ nil))))
+
 ;; Runs every check; fixture files are read with the fs-ro capability only.
 (def main () -> str !fs-ro
   (cond
@@ -203,5 +221,6 @@
     ((not (u8-and-overlap-ok?)) "FAIL: decompress-to-u8 and d=4..7/k=17..32 overlap paths")
     ((not (high-ratio-prealloc-bomb-ok?)) "FAIL: high-ratio pre-alloc bomb guard")
     ((not (rejects?)) "FAIL: malformed block rejection")
+    ((not (ceiling-ok?)) "FAIL: 64 MiB string ceiling")
     ((not (chunks-independent? 6)) "FAIL: framed chunk bytes depend on earlier chunks or threads")
     (t "ALL_TESTS_PASSED")))
