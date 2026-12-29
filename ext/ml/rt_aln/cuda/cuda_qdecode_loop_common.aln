@@ -1,0 +1,413 @@
+;;; ext/ml/rt_aln/cuda/cuda_qdecode_loop_common.aln -- The driver boundary for quantized decode.
+;;;
+;;; This file owns every rule that keeps the device safe while cuda_qdecode_loop.aln plans
+;;; and runs greedy decode. The session is plain data in maps, keyed by handle or stream,
+;;; so looking up a slot, a graph pin or a busy stream never scans a list that grows with
+;;; the model. The driver arrives through QDecodeDriver, an effect-polymorphic trait, and
+;;; nothing here stores a closure in a struct or a map. A real adapter binds the effect to
+;;; its foreign calls; the test mock stays pure and refuses anything this file should have
+;;; caught first.
+;;;
+;;; Handles, device pointers and byte sizes are exact int values from end to end. The
+;;; boundary refuses handle 0, pointer 0, a range whose end passes 2^64, and a pointer
+;;; that is not aligned for its element type, while pointers at or above 2^62 and 2^63
+;;; pass through unchanged.
+;;;
+;;; Poison is central. The boundary classifies the fatal CUDA CUresult codes in one place:
+;;; 3, 4, 46, 201, 214, 700, 702, 709, 710, 714, 715, 716, 717, 718, 719, 803, 810, 911 and
+;;; 999, and treats a failed sync, graph replay or graph destroy as fatal whatever the code,
+;;; except that a 900 from sync is recoverable and never poisons while a 900 from
+;;; graph-launch or graph-destroy is fatal and poisons. Codes 704 and 713 and every other
+;;; code are recoverable, so cuBLAS, cuBLASLt and NCCL statuses never poison a CUDA session:
+;;; those libraries answer through their own handle APIs, and a caller that forwards one of
+;;; their statuses here must map it first. Once a session poisons it makes zero further
+;;; driver calls, not even a capture query, and the first fatal code stays on record. Before
+;;; every driver call the boundary asks the live driver for the capture state instead of
+;;; trusting its own bookkeeping, except for the capture query itself and graph-end, which
+;;; ends a capture rather than entering one; a nonzero status from that query refuses the
+;;; operation cleanly with zero operation calls. Capture ownership is per stream: a launch
+;;; or copy is allowed inside a capture only when the queried stream is the session's own
+;;; capture stream, so a launch on a foreign stream with a foreign capture refuses with
+;;; ERR_CAPTURE even while our own capture is active on another stream. A free or unload also
+;;; needs every stream drained, and teardown drains all live streams first; a failed drain
+;;; poisons the session, quarantines its slots and frees nothing.
+;;;
+;;; Callers. This boundary and cuda_qdecode_loop.aln are a standalone CUDA planner and driver
+;;; boundary with no production caller yet: only the cuda_qdecode_loop_test mock drives them
+;;; today. The PLAN_DECODE_GREEDY wire verb stays served by dist_io_core.aln (the dist wire,
+;;; which runs the plan once per step through rt-plan-run on the CPU dispatcher) and by
+;;; compat_hybrid_optim.aln (the legacy CPU adapters, which refuse CUDA sessions), so the
+;;; CUDA path is implemented and tested here but not yet wired into either wire. A future
+;;; adapter will bind QDecodeDriver to foreign calls and route the CUDA half of
+;;; PLAN_DECODE_GREEDY through this module; until then the CPU modules remain authoritative.
+
+(module cuda_qdecode_loop_common
+  (export QdSlot make-qdslot qdslot-handle qdslot-addr qdslot-dtype qdslot-numel qdslot-nbytes
+          qdslot-readonly qdslot-mmap qdslot-kv-pool qdslot-cuda
+          QdSession qdsession-m qd-session-new sg sp QdResult result rs rd rv re
+          QDecodeDriver qd-call! boundary! drain! free-handles! teardown!
+          fatal-p handle-p range-p dtype-size slot-check fail err-p ok poison
+          register-slot register-slots spans-contained-p uint sint unique-ints)
+
+  ;; A live device slot. dtype uses the runtime codes: 0 f32, 1 f64, 2 i32, 7 f16, 9 u8.
+  (struct QdSlot (handle int) (addr int) (dtype int) (numel int) (nbytes int)
+          (readonly bool) (mmap bool) (kv-pool bool) (cuda bool))
+  ;; All session state as data: slots, scratch, busy streams, pins, graphs and modules
+  ;; are maps, so each lookup in the decode loop is O(1).
+  (struct QdSession (m map))
+  ;; The outcome of one boundary step, carrying the next session and driver values.
+  (struct (QdResult d) (session QdSession) (driver d) (value any) (err any))
+
+  (trait (QDecodeDriver d !e)
+    ;; One driver call, as (next-driver . (CUresult . value)). The boundary below is the
+    ;; only caller, and it checks the operation name and argument count before dispatch.
+    ;; The operations are capture-state, alloc, free, sync, launch, copy, read-probe,
+    ;; load, unload, graph-begin, graph-end, graph-instantiate, graph-launch and
+    ;; graph-destroy. capture-state answers the live capture state of a stream: 0 for
+    ;; none, 1 for active and 2 for invalidated. alloc answers a QdSlot, launch takes a
+    ;; stream and a plain kernel descriptor map, copy takes a destination, a source, a
+    ;; byte count and a stream, read-probe copies the two probe words back to the host,
+    ;; and graph-end answers (ok . graph-handle) even on a recoverable error so the
+    ;; caller can destroy an aborted capture.
+    (qd-call! ((driver d) (op sym) (args list)) -> (pair d any) !e))
+
+  ;; A live session on the given streams, with the first one selected for decode work.
+  (def qd-session-new ((streams list)) -> QdSession
+    (make-qdsession (map 'poison 0 'slots (map) 'scratch (map) 'busy (map)
+                         'streams streams 'stream (if (null streams) 0 (car streams))
+                         'capture nil 'capture-stream nil 'pins (map) 'graphs (map)
+                         'modules (map) 'quarantine (map))))
+  ;; One session field.
+  (def sg ((s QdSession) (k sym)) -> any (get (qdsession-m s) k))
+  ;; The session with one field replaced.
+  (def sp ((s QdSession) (k sym) (v any)) -> QdSession (make-qdsession (put (qdsession-m s) k v)))
+  ;; Builds a boundary result.
+  (def (result d) ((s QdSession) (driver d) (v any) (e any)) -> (QdResult d)
+    (make-qdresult s driver v e))
+  ;; The session inside a result.
+  (def (rs d) ((r (QdResult d))) -> QdSession (qdresult-session r))
+  ;; The driver inside a result.
+  (def (rd d) ((r (QdResult d))) -> d (qdresult-driver r))
+  ;; The value inside a result.
+  (def (rv d) ((r (QdResult d))) -> any (qdresult-value r))
+  ;; The error inside a result, or nil when the step succeeded.
+  (def (re d) ((r (QdResult d))) -> any (qdresult-err r))
+  ;; Builds an error reply as (err code . message).
+  (def fail ((code str) (msg str)) -> any (cons 'err (cons code msg)))
+  ;; True for an error reply.
+  (def err-p ((v any)) -> bool (and (pairp v) (eq (car v) 'err)))
+  ;; Wraps a successful value.
+  (def ok ((v any)) -> any (cons 'ok v))
+
+  ;; True when a CUDA CUresult means nothing after it can be trusted: an unusable driver or
+  ;; device, an invalid context, uncorrectable memory damage, an illegal address or
+  ;; instruction, a launch failure family, or a lost process. Only the listed CUDA codes
+  ;; poison; 704, 713 and every other code stay per-call recoverable.
+  (def fatal-p ((rc int)) -> bool
+    (not (null (member rc '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999)))))
+  ;; Poisons a session and quarantines every slot it knows about, because queued work
+  ;; may still be touching that memory. The first code stays on record.
+  (def poison ((s QdSession) (rc int)) -> QdSession
+    (if (not (= (sg s 'poison) 0)) s
+      (sp (sp s 'quarantine (sg s 'slots)) 'poison (if (= rc 0) 911 rc))))
+  ;; True for a driver handle or address that could be real, which is never zero.
+  (def handle-p ((h int)) -> bool (and (> h 0) (< h 18446744073709551616)))
+  ;; True for a half-open span that starts above zero and ends at or below 2^64. A span
+  ;; may end exactly at 2^64, but a null pointer and a wrapped end never pass.
+  (def range-p ((addr int) (nb int)) -> bool
+    (and (handle-p addr) (>= nb 0) (<= (+ addr nb) 18446744073709551616)))
+  ;; Bytes of one element of a dtype code, or 0 for an unknown code.
+  (def dtype-size ((dt int)) -> int
+    (cond ((member dt '(0 2 3)) 4) ((member dt '(1 4 5)) 8)
+          ((member dt '(7 8)) 2) ((member dt '(6 9)) 1) (t 0)))
+  ;; Nil for a slot the driver may touch, or the error that describes why it may not.
+  ;; The byte count must match the element count exactly, the slot must hold at least one
+  ;; element, fit the 64 GiB ceiling the runtime puts on one allocation, and the pointer
+  ;; must be aligned.
+  (def slot-check ((a QdSlot)) -> any
+    (let ((es (dtype-size (qdslot-dtype a))))
+      (cond ((not (handle-p (qdslot-handle a)))
+             (fail "ERR_STALE_HANDLE" "null or invalid handle"))
+            ((or (= es 0) (< (qdslot-numel a) 1) (> (qdslot-numel a) 9223372036854775807)
+                 (not (= (qdslot-nbytes a) (* (qdslot-numel a) es)))
+                 (> (qdslot-nbytes a) 68719476736))
+             (fail "ERR_INVALID_ARG" "invalid slot dtype or size"))
+            ((not (range-p (qdslot-addr a) (qdslot-nbytes a)))
+             (fail "ERR_INVALID_ARG" "null or wrapping slot pointer"))
+            ((and (> (qdslot-numel a) 0) (not (= (mod (qdslot-addr a) es) 0)))
+             (fail "ERR_INVALID_ARG" "misaligned slot pointer"))
+            (t nil))))
+
+  ;; Decimal digits folded into an exact integer, or nil past the limit or on a bad byte.
+  (def- digits ((s str) (i i64) (v int) (limit int)) -> any
+    (if (= i (len s)) v
+      (let ((b (byte s i)))
+        (if (or (< b 48) (> b 57) (> (+ (* v 10) (- b 48)) limit)) nil
+          (digits s (fx+ i 1) (+ (* v 10) (- b 48)) limit)))))
+  ;; An unsigned 64-bit decimal token, or nil.
+  (def uint ((s any)) -> any
+    (if (or (not (stringp s)) (= (len s) 0)) nil (digits s 0 0 18446744073709551615)))
+  ;; A signed 64-bit decimal token with an optional minus sign, or nil.
+  (def sint ((s any)) -> any
+    (cond
+      ((or (not (stringp s)) (= (len s) 0)) nil)
+      ((= (byte s 0) 45)
+       (if (= (len s) 1) nil
+         (let ((v (digits s 1 0 9223372036854775808))) (if (null v) nil (- 0 v)))))
+      (t (digits s 0 0 9223372036854775807))))
+  ;; The distinct integers of a list, in first-seen order, using a map as the seen set.
+  (def- unique-loop ((xs list) (seen map) (out list)) -> list
+    (cond
+      ((null xs) (reverse out))
+      ((get seen (car xs)) (unique-loop (cdr xs) seen out))
+      (t (unique-loop (cdr xs) (put seen (car xs) t) (cons (car xs) out)))))
+  ;; Distinct integers in first-seen order.
+  (def unique-ints ((xs list)) -> list (unique-loop xs (map) nil))
+
+  ;; Adds a validated slot to the live table, or returns nil for a bad slot or a handle
+  ;; that already names different memory.
+  (def register-slot ((s QdSession) (a any)) -> any
+    (if (null a) s
+      (let ((held (get (sg s 'slots) (qdslot-handle a))))
+        (cond ((slot-check a) nil)
+              ((and held (not (equal held a))) nil)
+              (t (sp s 'slots (put (sg s 'slots) (qdslot-handle a) a)))))))
+  ;; Adds each slot of a list, stopping at the first refusal.
+  (def register-slots ((s any) (xs list)) -> any
+    (if (or (null s) (null xs)) s (register-slots (register-slot s (car xs)) (cdr xs))))
+
+  ;; True when the span lies inside one of the named live slots.
+  (def- span-in ((s QdSession) (hs list) (span list)) -> bool
+    (and (range-p (nth 0 span) (nth 1 span))
+         (not (null hs))
+         (let ((a (get (sg s 'slots) (car hs))))
+           (or (and a (>= (nth 0 span) (qdslot-addr a))
+                    (<= (+ (nth 0 span) (nth 1 span)) (+ (qdslot-addr a) (qdslot-nbytes a))))
+               (span-in s (cdr hs) span)))))
+  ;; True when every kernel span stays inside its own operands. A launch names a handful
+  ;; of handles, so this check does not grow with the model.
+  (def spans-contained-p ((s QdSession) (hs list) (spans list)) -> bool
+    (if (null spans) t
+      (and (span-in s hs (car spans)) (spans-contained-p s hs (cdr spans)))))
+  ;; True when every handle in the list is nonzero and live.
+  (def- handles-live-p ((s QdSession) (hs list)) -> bool
+    (or (null hs)
+        (and (handle-p (car hs)) (not (null (get (sg s 'slots) (car hs))))
+             (handles-live-p s (cdr hs)))))
+
+  ;; Argument counts of the driver operations, checked here so a caller bug never
+  ;; reaches the device as a malformed call.
+  (def- arity-of ((op sym)) -> any
+    (get (map 'capture-state 1 'alloc 2 'free 1 'sync 1 'launch 2 'copy 4
+              'read-probe 2 'load 1 'unload 1 'graph-begin 1 'graph-end 1
+              'graph-instantiate 1 'graph-launch 2 'graph-destroy 1) op))
+  ;; Operations that must see a live capture-state answer of zero before they run. Every
+  ;; driver call is queried this way except the query itself and graph-end, which ends a
+  ;; capture rather than entering one.
+  (def- capture-queried-p ((op sym)) -> bool
+    (null (member op '(capture-state graph-end))))
+  ;; True when queued work makes a release unsafe.
+  (def- busy-p ((s QdSession)) -> bool (not (= (map-len (sg s 'busy)) 0)))
+  ;; A graph's pins removed from the pin table.
+  (def- unpin ((pins map) (gid int)) -> map
+    (map-fold (lambda ((m map) (h any) (gs any)) -> map
+                (let ((left (map-del gs gid)))
+                  (if (= (map-len left) 0) m (put m h left))))
+              (map) pins))
+  ;; Modules map with one loaded handle removed, by value.
+  (def- unmodule ((ms map) (h int)) -> map
+    (map-fold (lambda ((out map) (k any) (v any)) -> map
+                (if (= v h) out (put out k v)))
+              (map) ms))
+  ;; The stream an operation acts on, or nil for an operation that names none.
+  (def- stream-of ((op sym) (args list)) -> any
+    (cond ((member op '(sync launch graph-begin graph-launch)) (car args))
+          ((eq op 'copy) (nth 3 args))
+          ((eq op 'read-probe) (nth 1 args))
+          (t nil)))
+
+  ;; Runs one driver call after the capture question, if any, came back clean. This is
+  ;; where poison happens: a fatal code, or any nonzero sync, graph replay or graph
+  ;; destroy (but never a 900 sync reply), poisons the session before the result returns,
+  ;; so the caller cannot make another call on the way out.
+  (def- (dispatch! d !e :where (QDecodeDriver d !e)) ((s QdSession) (driver d) (op sym) (args list)) -> (QdResult d) !e
+    (let* ((r (qd-call! driver op args))
+           (rc (car (cdr r)))
+           (value (cdr (cdr r)))
+           (fatal (and (not (= rc 0))
+                       (or (fatal-p rc)
+                           (and (member op '(sync graph-launch graph-destroy))
+                                (not (and (eq op 'sync) (= rc 900)))))))
+           (next (if fatal (poison s rc) s))
+           (next (cond
+                   ((and (= rc 0) (eq op 'sync))
+                    (sp next 'busy (map-del (sg next 'busy) (car args))))
+                   ((and (= rc 0) (member op '(launch copy graph-launch))
+                         (or (not (sg next 'capture))
+                             (null (sg next 'capture-stream))
+                             (not (= (if (eq op 'copy) (nth 3 args) (car args))
+                                     (sg next 'capture-stream)))))
+                    (sp next 'busy (put (sg next 'busy)
+                                        (if (eq op 'copy) (nth 3 args) (car args)) t)))
+                   ((and (= rc 0) (eq op 'graph-begin))
+                    (sp (sp next 'capture t) 'capture-stream (car args)))
+                   ((and (eq op 'graph-end) (sg next 'capture)
+                         (or (null (sg next 'capture-stream))
+                             (= (car args) (sg next 'capture-stream))))
+                    (sp (sp next 'capture nil) 'capture-stream nil))
+                   (t next)))
+           (next (if (and (eq op 'graph-end) (handle-p (if (pairp value) (cdr value) 0)))
+                   (sp next 'graphs (put (sg next 'graphs) (cdr value) t)) next))
+           (next (if (and (= rc 0) (eq op 'graph-instantiate) (handle-p value))
+                   (sp next 'graphs (put (sg next 'graphs) value t)) next))
+           ;; An unload drops the module entry by its handle, so a second teardown
+           ;; unloads nothing and a later prepare loads again.
+           (next (if (and (= rc 0) (eq op 'unload))
+                   (sp next 'modules (unmodule (sg next 'modules) (car args))) next))
+           (next (if (and (= rc 0) (eq op 'graph-destroy))
+                   (sp (sp next 'pins (unpin (sg next 'pins) (car args))) 'graphs
+                       (map-del (sg next 'graphs) (car args))) next))
+           (next (if (and (= rc 0) (eq op 'free))
+                   (sp (sp next 'slots (map-del (sg next 'slots) (car args))) 'scratch
+                       (map-del (sg next 'scratch) (car args))) next)))
+      (result next (car r) value
+              (if (= rc 0) nil
+                (fail (if fatal "ERR_SESSION_POISONED" "ERR_CUDA")
+                      (cat (str op) " failed: " (str rc)))))))
+
+  ;; The local refusals for one operation, checked after the live capture question so a
+  ;; capture in flight is never masked by a different error.
+  (def- local-err ((s QdSession) (op sym) (args list)) -> any
+    (cond
+      ((and (sg s 'capture) (member op '(free unload alloc sync load read-probe graph-launch)))
+       (fail "ERR_CAPTURE" "operation forbidden during capture"))
+      ((and (eq op 'free)
+            (or (not (handle-p (car args))) (not (get (sg s 'slots) (car args)))
+                (get (sg s 'pins) (car args))))
+       (fail "ERR_INVALID_ARG" "null, dead or graph-pinned slot"))
+      ((and (eq op 'unload) (not (handle-p (car args))))
+       (fail "ERR_INVALID_ARG" "null module handle"))
+      ((and (member op '(free unload graph-destroy)) (busy-p s))
+       (fail "ERR_INVALID_ARG" "drain all streams before release"))
+      ((let ((stream (stream-of op args)))
+         (and (not (null stream)) (not (member stream (sg s 'streams)))))
+       (fail "ERR_INVALID_ARG" "unregistered stream"))
+      ((and (eq op 'alloc)
+            (or (= (dtype-size (nth 0 args)) 0) (< (nth 1 args) 1)
+                (> (* (dtype-size (nth 0 args)) (nth 1 args)) 68719476736)))
+       (fail "ERR_INVALID_ARG" "invalid device allocation"))
+      ((and (eq op 'copy)
+            (or (not (range-p (nth 0 args) (nth 2 args)))
+                (not (range-p (nth 1 args) (nth 2 args))) (<= (nth 2 args) 0)
+                (and (< (nth 0 args) (+ (nth 1 args) (nth 2 args)))
+                     (< (nth 1 args) (+ (nth 0 args) (nth 2 args))))))
+       (fail "ERR_INVALID_ARG" "invalid or overlapping copy span"))
+      ((and (eq op 'read-probe) (not (range-p (car args) 8)))
+       (fail "ERR_INVALID_ARG" "invalid probe pointer"))
+      ((and (eq op 'launch)
+            (let ((k (nth 1 args)))
+              (or (not (handles-live-p s (get k 'handles)))
+                  (not (spans-contained-p s (get k 'handles) (get k 'spans)))
+                  (< (get k 'grid) 1) (< (get k 'block) 1) (> (get k 'block) 1024)
+                  (< (get k 'smem) 0))))
+       (fail "ERR_INVALID_ARG" "dead, out-of-bounds or malformed kernel launch"))
+      ((and (eq op 'graph-begin) (or (sg s 'capture) (busy-p s)))
+       (fail "ERR_CAPTURE" "capture needs a drained, uncaptured stream"))
+      ((and (member op '(graph-instantiate graph-destroy graph-launch))
+            (or (not (handle-p (if (eq op 'graph-launch) (nth 1 args) (car args))))
+                (not (get (sg s 'graphs) (if (eq op 'graph-launch) (nth 1 args) (car args))))))
+       (fail "ERR_INVALID_ARG" "null or dead graph object"))
+      (t nil)))
+
+  ;; The single driver boundary. Poison comes first and makes no call at all. A capture
+  ;; question goes to the live driver before every driver call except the query itself and
+  ;; graph-end, and a fatal answer to that question poisons the session with the operation
+  ;; itself never sent; launches and copies inside the session's own capture on its own
+  ;; stream still pass, while any live capture on another stream refuses.
+  (def (boundary! d !e :where (QDecodeDriver d !e))
+      ((s QdSession) (driver d) (op sym) (args list)) -> (QdResult d) !e
+    (let ((arity (arity-of op)))
+      (cond
+        ((not (= (sg s 'poison) 0))
+         (result s driver nil (fail "ERR_SESSION_POISONED" "CUDA session is poisoned")))
+        ((or (null arity) (not (= (length args) arity)))
+         (result s driver nil (fail "ERR_INVALID_ARG" "unknown driver operation or wrong arity")))
+        ((capture-queried-p op)
+         (let* ((stream (or (stream-of op args) (sg s 'stream)))
+                (q (qd-call! driver 'capture-state (list stream)))
+                (rc (car (cdr q))) (state (cdr (cdr q))))
+           (cond ((and (not (= rc 0)) (fatal-p rc))
+                  (result (poison s rc) (car q) nil
+                          (fail "ERR_SESSION_POISONED" "capture-state failed fatally")))
+                 ((not (= rc 0))
+                  (result s (car q) nil (fail "ERR_CUDA" "capture-state failed")))
+                 ((and (not (= state 0))
+                       (not (and (= state 1) (sg s 'capture)
+                                 (= stream (sg s 'capture-stream))
+                                 (member op '(launch copy)))))
+                  (result s (car q) nil
+                          (fail "ERR_CAPTURE" "live capture forbids this operation")))
+                 ((local-err s op args) (result s (car q) nil (local-err s op args)))
+                 (t (dispatch! s (car q) op args)))))
+        ((local-err s op args) (result s driver nil (local-err s op args)))
+        (t (dispatch! s driver op args)))))
+
+  ;; Syncs streams in order, stopping at the first failure.
+  (def- (drain-loop! d !e :where (QDecodeDriver d !e))
+      ((s QdSession) (driver d) (ss list)) -> (QdResult d) !e
+    (if (null ss) (result (sp s 'busy (map)) driver nil nil)
+      (let ((r (boundary! s driver 'sync (list (car ss)))))
+        (if (re r) r (drain-loop! (rs r) (rd r) (cdr ss))))))
+  ;; Drains every live stream. A failed sync poisons and quarantines inside the boundary,
+  ;; so a caller that sees the error must free nothing. A session with no registered
+  ;; stream cannot drain at all, so busy work refuses instead of clearing silently.
+  (def (drain! d !e :where (QDecodeDriver d !e)) ((s QdSession) (driver d)) -> (QdResult d) !e
+    (cond ((not (= (sg s 'poison) 0))
+           (result s driver nil (fail "ERR_SESSION_POISONED" "stream storage quarantined")))
+          ((and (null (sg s 'streams)) (busy-p s))
+           (result s driver nil (fail "ERR_INVALID_ARG" "drain needs a registered stream")))
+          (t (drain-loop! s driver (unique-ints (sg s 'streams))))))
+
+  ;; Frees handles in order after a successful drain.
+  (def- (free-loop! d !e :where (QDecodeDriver d !e))
+      ((s QdSession) (driver d) (hs list)) -> (QdResult d) !e
+    (if (null hs) (result s driver nil nil)
+      (let ((r (boundary! s driver 'free (list (car hs)))))
+        (if (re r) r (free-loop! (rs r) (rd r) (cdr hs))))))
+  ;; Handles from the list that are still live, in order.
+  (def- live-handles ((s QdSession) (xs list) (out list)) -> list
+    (cond ((null xs) (reverse out))
+          ((get (sg s 'slots) (car xs)) (live-handles s (cdr xs) (cons (car xs) out)))
+          (t (live-handles s (cdr xs) out))))
+  ;; Drains all streams, then frees the distinct handles that are still live. A failed
+  ;; drain returns at once with zero frees.
+  (def (free-handles! d !e :where (QDecodeDriver d !e))
+      ((s QdSession) (driver d) (hs list)) -> (QdResult d) !e
+    (let ((r (drain! s driver)))
+      (if (re r) r (free-loop! (rs r) (rd r) (live-handles (rs r) (unique-ints hs) nil)))))
+
+  ;; Destroys graphs in order, then unloads modules the session loaded.
+  (def- (release-loop! d !e :where (QDecodeDriver d !e))
+      ((s QdSession) (driver d) (gs list) (ms list)) -> (QdResult d) !e
+    (if (null gs)
+      (if (null ms) (result s driver nil nil)
+        (let ((r (boundary! s driver 'unload (list (car ms)))))
+          (if (re r) r (release-loop! (rs r) (rd r) nil (cdr ms)))))
+      (let ((r (boundary! s driver 'graph-destroy (list (car gs)))))
+        (if (re r) r (release-loop! (rs r) (rd r) (cdr gs) ms)))))
+  ;; Full teardown: drain every stream, destroy graphs so their pins drop, free scratch
+  ;; and unload modules. Borrowed model and KV slots belong to the caller and stay live.
+  ;; A failed drain poisons, quarantines and releases nothing at all.
+  (def (teardown! d !e :where (QDecodeDriver d !e)) ((s QdSession) (driver d)) -> (QdResult d) !e
+    (let ((r (drain! s driver)))
+      (if (re r) r
+        (let* ((gs (map-fold (lambda ((out list) (k any) (v any)) -> list (cons k out))
+                             nil (sg (rs r) 'graphs)))
+               (g (release-loop! (rs r) (rd r) gs nil)))
+          (if (re g) g
+            (let* ((hs (map-fold (lambda ((out list) (k any) (v any)) -> list (cons k out))
+                                 nil (sg (rs g) 'scratch)))
+                   (f (free-loop! (rs g) (rd g) hs))
+                   (ms (map-fold (lambda ((out list) (k any) (v any)) -> list (cons v out))
+                                 nil (sg (rs f) 'modules))))
+              (if (re f) f (release-loop! (rs f) (rd f) nil ms)))))))))

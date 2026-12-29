@@ -1,0 +1,1123 @@
+;;; ext/ml/rt_aln/cuda/cuda_qdecode_loop.aln -- Quantized token decode on the CUDA boundary.
+;;;
+;;; This module replaces the in-daemon greedy decode loop over static Llama plans. It
+;;; validates the plan shape the native loop accepted, plans the same single-slab
+;;; workspace, builds the kernel sequence for each token, appends K and V into the paged
+;;; pools, and coordinates the multi-step loop with its stop set, context bounds and KV
+;;; undo. The structural plan matcher still runs ahead of it and hands over the spec map
+;;; described below; everything from that spec onward is Pure Alien, and the device is
+;;; reachable only through the QDecodeDriver boundary in cuda_qdecode_loop_common.aln.
+;;;
+;;; A spec is a map with the geometry ('layers is a map from layer index to layer map,
+;;; plus 'd 'ff 'nh 'nk 'hd 'kw 'v 'n-pos 'width 'bs), the plan header ('n-ops
+;;; 'n-inputs 'n-outputs 'out0 'out1 'meta-numel 'bf16), the tables ('cos 'sin, the
+;;; embedding 'emb-q 'emb-fmt 'emb-w 'emb-s, 'final-norm, the LM head 'lm-mode 'lm-fmt
+;;; 'lm-w 'lm-s, and the greedy probe tables 'neg 'neg-bits 'floor 'floor-bits). A layer
+;;; carries 'mode (0 ggml panels, 1 q4_g32, 2 bf16 packs), the formats 'fq 'fo 'fg 'fd,
+;;; 'attn-scale as f32 bits, 'sc-dt, 'norm1 'norm2, 'projs as a map from projection
+;;; index 0..6 (Q, K, V, O, gate, up, down) to (weight . scale-or-nil), and the pools
+;;; 'k-pool 'v-pool with their geometry 'k-kv 'v-kv. A norm is a map of 'invd and 'eps
+;;; f32 bits with 'invd-slot 'eps-slot 'w slots. Slots are QdSlot values, so handles
+;;; and pointers stay exact int values.
+;;;
+;;; The loop keeps the native semantics where a caller can see them. Metadata is
+;;; [token, position, page, offset, block-table...] as a map keyed by index, with -1
+;;; holding the length, so a step never scans the block table it already validated. An
+;;; invalid cursor at the start of a step, or a recoverable kernel failure partway
+;;; through one, falls back to the plan path with the tokens decoded so far, and the
+;;; second case restores the KV slot first. A stop token is emitted and ends decode
+;;; with status 1, a bad probe ends it with status 2 and no token, a full context gives
+;;; status 3, and finishing every step gives status 0. Fatal device errors never reach
+;;; this logic at all, because the boundary poisons the session first.
+;;;
+;;; Callers. This module is a standalone CUDA planner with no production caller yet: only
+;;; the cuda_qdecode_loop_test mock drives it today. The PLAN_DECODE_GREEDY wire verb stays
+;;; served by dist_io_core.aln (the dist wire, which runs the plan once per step through
+;;; rt-plan-run on the CPU dispatcher) and by compat_hybrid_optim.aln (the legacy CPU
+;;; adapters, which refuse CUDA sessions), so the CUDA path is implemented and tested here
+;;; but not yet wired into either wire. A future adapter will bind QDecodeDriver to foreign
+;;; calls and route the CUDA half of PLAN_DECODE_GREEDY through this module; until then the
+;;; CPU modules remain authoritative.
+
+(module cuda_qdecode_loop
+  (import cuda_qdecode_loop_common :as c)
+  (export validate-spec plan-workspace fast-dims layer-sched qkv-subranges
+          make-meta validate-step-meta validate-step-meta-inc advance-step-meta build-stop-set
+          merge-lm-probes decode-probe-f32 check-neg-table parse-greedy-args
+          parse-plan-resp format-greedy-reply alloc-panels quant-counts
+          plan-step plan-speculative plan-chunks step-signature
+          prepare! decode! capture-step! replay! kv-copy-kernel spec-slots)
+
+  ;; A spec or layer field.
+  (def- g ((m map) (k sym)) -> any (get m k))
+  ;; The smaller of two exact integers.
+  (def- imin ((a int) (b int)) -> int (if (< a b) a b))
+  ;; Ceiling division for positive values.
+  (def- ceil-div ((a int) (b int)) -> int (/ (+ a (- b 1)) b))
+
+  ;; ---- spec validation ----
+
+  ;; Panels of 16 columns for n rows, rounded up to an even count, as the ggml packer lays
+  ;; weights out. Zero rows need no panels.
+  (def alloc-panels ((n int)) -> int
+    (if (< n 1) 0 (let ((p (ceil-div n 16))) (+ p (mod p 2)))))
+  ;; Weight and scale element counts of a quantized (n, k) matrix. Format 1 is q8_0
+  ;; panels, 2 is q4_0 panels, and 3 is q4 with a group of 32.
+  (def quant-counts ((fmt int) (n int) (k int)) -> any
+    (if (= fmt 3) (cons (* n (/ k 2)) (* n (/ k 32)))
+      (let ((nbp (* (alloc-panels n) (/ k 32))))
+        (cons (* nbp (if (= fmt 1) 512 256)) (* nbp 16)))))
+  ;; True for a live CUDA slot of exactly this dtype and length, never a mapping.
+  (def- slot-is ((a any) (dt int) (n int)) -> bool
+    (and a (not (c/slot-check a)) (c/qdslot-cuda a) (not (c/qdslot-mmap a))
+         (= (c/qdslot-dtype a) dt) (= (c/qdslot-numel a) n)))
+  ;; True for a finite positive f32 bit pattern, the matcher's attention-scale rule.
+  (def- f32-pos ((b int)) -> bool (and (> b 0) (< b 2139095040)))
+  ;; True for f32 NaN bits, matched on the magnitude so the sign never matters.
+  (def- f32-nan ((b int)) -> bool
+    (let ((m (mod b 2147483648)))
+      (and (= (/ m 8388608) 255) (not (= (mod m 8388608) 0)))))
+  ;; True when two f32 bit patterns denote the same float value, as C compares them:
+  ;; either sign of zero matches, infinities match by bits, and NaN never matches.
+  (def- f32-eq-bits ((a int) (b int)) -> bool
+    (and (not (f32-nan a)) (not (f32-nan b))
+         (or (= a b) (and (= (mod a 2147483648) 0) (= (mod b 2147483648) 0)))))
+
+  ;; A norm checked against the reference invd and eps bits. The first norm sets the
+  ;; reference, and every later one must match it as a float value. The worths are
+  ;; 32-bit patterns, so 2^32 is out of range and never accepted.
+  (def- norm-ok ((spec map) (n any) (ref any)) -> bool
+    (and n (slot-is (g n 'invd-slot) 0 1) (slot-is (g n 'eps-slot) 0 1)
+         (slot-is (g n 'w) 0 (g spec 'd))
+         (>= (g n 'invd) 0) (< (g n 'invd) 4294967296)
+         (>= (g n 'eps) 0) (< (g n 'eps) 4294967296)
+         (or (null ref) (and (f32-eq-bits (g n 'invd) (car ref)) (f32-eq-bits (g n 'eps) (cdr ref))))))
+  ;; Shape and format of projection p of a layer, as (n k format).
+  (def- proj-shape ((spec map) (l map) (p int)) -> list
+    (let ((d (g spec 'd)) (ff (g spec 'ff)) (kw (g spec 'kw)))
+      (cond ((= p 0) (list d d (g l 'fq)))
+            ((or (= p 1) (= p 2)) (list kw d (g l 'fq)))
+            ((= p 3) (list d d (g l 'fo)))
+            ((or (= p 4) (= p 5)) (list ff d (g l 'fg)))
+            (t (list d ff (g l 'fd))))))
+  ;; One projection: ggml panels or q4_g32 weights with their scales, or a bf16 pack
+  ;; prepared from the f32 weight with no scale slot at all.
+  (def- proj-ok ((spec map) (l map) (p int)) -> bool
+    (let* ((pair (get (g l 'projs) p)) (shape (proj-shape spec l p))
+           (n (nth 0 shape)) (k (nth 1 shape)) (fmt (nth 2 shape)) (mode (g l 'mode)))
+      (and pair
+           (cond ((= mode 2) (and (= fmt 0) (null (cdr pair)) (slot-is (car pair) 0 (* n k))))
+                 ((= mode 1)
+                  (let ((q (quant-counts 3 n k)))
+                    (and (= fmt 0) (= (g l 'sc-dt) 0) (slot-is (car pair) 9 (car q))
+                         (slot-is (cdr pair) 0 (cdr q)))))
+                 (t (let ((q (quant-counts fmt n k)))
+                      (and (member fmt '(1 2)) (= (g l 'sc-dt) 7)
+                           (slot-is (car pair) 9 (car q)) (slot-is (cdr pair) 7 (cdr q)))))))))
+  ;; Every projection of a layer, by index.
+  (def- projs-ok ((spec map) (l map) (p int)) -> bool
+    (or (= p 7) (and (proj-ok spec l p) (projs-ok spec l (+ p 1)))))
+  ;; One KV pool: a CUDA f32 pool slot whose geometry matches the plan, with at least one
+  ;; block and exactly the elements that geometry describes.
+  (def- pool-ok ((spec map) (a any) (kv any)) -> bool
+    (and a kv (c/qdslot-kv-pool a) (not (c/qdslot-readonly a))
+         (= (g kv 'nk) (g spec 'nk)) (= (g kv 'bs) (g spec 'bs)) (= (g kv 'hd) (g spec 'hd))
+         (>= (g kv 'blocks) 1)
+         (slot-is a 0 (* (* (g kv 'blocks) (g spec 'nk)) (* (g spec 'bs) (g spec 'hd))))))
+
+  ;; Layers in index order through the layer map, carrying the norm reference, the block
+  ;; count every pool must share, and the set of pool handles seen so far. The result is
+  ;; (blocks . handles) or nil.
+  (def- layers-ok ((spec map) (i int) (ref any) (blocks int) (seen map)) -> any
+    (if (= i (map-len (g spec 'layers))) (cons blocks seen)
+      (let* ((l (get (g spec 'layers) i)) (lops (if (= (g spec 'n-ops)
+                                                      (+ 25 (* (map-len (g spec 'layers)) 32))) 32 35)))
+        (if (not (and l (member (g l 'mode) '(0 1 2))
+                      (if (= lops 32) (= (g l 'mode) 2) (not (= (g l 'mode) 2)))
+                      (f32-pos (g l 'attn-scale))
+                      (norm-ok spec (g l 'norm1) ref)
+                      (norm-ok spec (g l 'norm2)
+                               (or ref (cons (g (g l 'norm1) 'invd) (g (g l 'norm1) 'eps))))
+                      (projs-ok spec l 0)
+                      (pool-ok spec (g l 'k-pool) (g l 'k-kv))
+                      (pool-ok spec (g l 'v-pool) (g l 'v-kv))
+                      (= (g (g l 'k-kv) 'blocks) (g (g l 'v-kv) 'blocks))
+                      (or (= blocks 0) (= blocks (g (g l 'k-kv) 'blocks)))
+                      (not (get seen (c/qdslot-handle (g l 'k-pool))))
+                      (not (get seen (c/qdslot-handle (g l 'v-pool))))
+                      (not (= (c/qdslot-handle (g l 'k-pool))
+                              (c/qdslot-handle (g l 'v-pool))))))
+          nil
+          (layers-ok spec (+ i 1)
+                     (or ref (cons (g (g l 'norm1) 'invd) (g (g l 'norm1) 'eps)))
+                     (g (g l 'k-kv) 'blocks)
+                     (put (put seen (c/qdslot-handle (g l 'k-pool)) t)
+                          (c/qdslot-handle (g l 'v-pool)) t))))))
+
+  ;; True when the neg-index table holds exactly -(float)i for each token, compared as
+  ;; f32 bits, with either sign of zero at index 0.
+  (def check-neg-table ((bits list) (v int)) -> bool
+    (and (>= v 0) (<= v 16777216) (= (length bits) v) (neg-loop bits 0)))
+  ;; The table walk behind check-neg-table.
+  (def- neg-loop ((bits list) (i int)) -> bool
+    (or (null bits)
+        (and (if (= i 0) (or (= (car bits) 0) (= (car bits) 2147483648))
+                 (= (car bits) (+ 2147483648 (f64->f32-bits (f64 i)))))
+             (neg-loop (cdr bits) (+ i 1)))))
+  ;; The LM head in each of its four modes: ggml panels, f32, q8_0 rows with one scale
+  ;; per token, or a bf16 pack prepared from the f32 weight.
+  (def- lm-ok ((spec map)) -> bool
+    (let ((v (g spec 'v)) (d (g spec 'd)) (mode (g spec 'lm-mode)))
+      (cond ((= mode 0)
+             (let ((q (quant-counts (g spec 'lm-fmt) v d)))
+               (and (member (g spec 'lm-fmt) '(1 2)) (slot-is (g spec 'lm-w) 9 (car q))
+                    (slot-is (g spec 'lm-s) 7 (cdr q)))))
+            ((or (= mode 1) (= mode 3))
+             (and (slot-is (g spec 'lm-w) 0 (* v d))
+                  (or (= mode 1) (g spec 'bf16))))
+            ((= mode 2) (and (slot-is (g spec 'lm-w) 9 (* v d)) (slot-is (g spec 'lm-s) 0 v)))
+            (t nil))))
+  ;; The embedding, either a quantized gather table or a plain f32 one.
+  (def- emb-ok ((spec map)) -> bool
+    (if (g spec 'emb-q)
+      (let ((q (quant-counts (g spec 'emb-fmt) (g spec 'v) (g spec 'd))))
+        (and (member (g spec 'emb-fmt) '(1 2)) (slot-is (g spec 'emb-w) 9 (car q))
+             (slot-is (g spec 'emb-s) 7 (cdr q))))
+      (slot-is (g spec 'emb-w) 0 (* (g spec 'v) (g spec 'd)))))
+
+  ;; The whole spec, as nil or the refusal. The header rules are the plan matcher's: two
+  ;; outputs, 25 fixed ops plus 35 quantized or 32 bf16 ops per layer, the probe and
+  ;; logits registers where the tail puts them, and geometry that divides the way grouped
+  ;; query attention needs it to.
+  (def validate-spec ((spec map)) -> any
+    (let* ((nl (map-len (g spec 'layers))) (lops (cond ((= (g spec 'n-ops) (+ 25 (* nl 35))) 35)
+                                                       ((and (g spec 'bf16)
+                                                             (= (g spec 'n-ops) (+ 25 (* nl 32)))) 32)
+                                                       (t 0)))
+           (to (+ 11 (* nl lops))) (bad (c/fail "ERR_INVALID_ARG" "decode plan does not match")))
+      (cond
+        ((or (= lops 0) (< nl 1) (> nl 512) (not (= (g spec 'n-outputs) 2))
+             (not (= (g spec 'n-inputs) (+ 1 (* nl 2))))
+             (not (= (g spec 'out0) (+ to 13))) (not (= (g spec 'out1) (+ to 7)))
+             (< (g spec 'width) 1) (> (g spec 'width) 2147483647)
+             (< (g spec 'meta-numel) (+ 4 (g spec 'width)))
+             (< (g spec 'n-pos) 1) (> (g spec 'n-pos) 2147483647)
+             (< (g spec 'hd) 2) (> (g spec 'hd) 2147483647) (not (= (mod (g spec 'hd) 2) 0))
+             (< (g spec 'v) 1) (> (g spec 'v) 16777216)
+             (< (g spec 'd) 32) (> (g spec 'd) 2147483647) (not (= (mod (g spec 'd) 32) 0))
+             (< (g spec 'ff) 32) (> (g spec 'ff) 2147483647) (not (= (mod (g spec 'ff) 32) 0))
+             (< (g spec 'nh) 1) (< (g spec 'nk) 1)
+             (not (= (* (/ (g spec 'nh) (g spec 'nk)) (g spec 'nk)) (g spec 'nh)))
+             (not (= (* (g spec 'nh) (g spec 'hd)) (g spec 'd)))
+             (not (= (g spec 'kw) (* (g spec 'nk) (g spec 'hd))))
+             (< (g spec 'bs) 1) (> (g spec 'bs) 2147483647))
+         bad)
+        ((not (and (slot-is (g spec 'cos) 1 (* (g spec 'n-pos) (g spec 'hd)))
+                   (slot-is (g spec 'sin) 1 (* (g spec 'n-pos) (g spec 'hd)))
+                   (emb-ok spec) (lm-ok spec)
+                   (slot-is (g spec 'neg) 0 (g spec 'v)) (slot-is (g spec 'floor) 0 1)
+                   (= (g spec 'floor-bits) 3464495104)
+                   (check-neg-table (g spec 'neg-bits) (g spec 'v))))
+         bad)
+        (t (let ((ls (layers-ok spec 0 nil 0 (map))))
+             (if (and ls (norm-ok spec (g spec 'final-norm)
+                                  (let ((n (g (get (g spec 'layers) 0) 'norm1)))
+                                    (cons (g n 'invd) (g n 'eps)))))
+               nil bad))))))
+
+  ;; Slots of one layer, for registration.
+  (def- layer-slots ((l map) (p int) (out list)) -> list
+    (if (= p 7) out
+      (let ((pair (get (g l 'projs) p)))
+        (layer-slots l (+ p 1) (cons (car pair) (if (cdr pair) (cons (cdr pair) out) out))))))
+  ;; Norm slots of a norm map.
+  (def- norm-slots ((n map)) -> list (list (g n 'invd-slot) (g n 'eps-slot) (g n 'w)))
+  ;; Prepends xs onto acc in xs order, leaving the whole list reversed for a linear build.
+  (def- prepend-rev ((xs list) (acc list)) -> list
+    (if (null xs) acc (prepend-rev (cdr xs) (cons (car xs) acc))))
+  ;; Every borrowed slot of the layers, by index, collected in reverse.
+  (def- all-layer-slots-rev ((spec map) (i int) (out list)) -> list
+    (if (= i (map-len (g spec 'layers))) out
+      (let ((l (get (g spec 'layers) i)))
+        (all-layer-slots-rev spec (+ i 1)
+          (prepend-rev (append (list (g l 'k-pool) (g l 'v-pool))
+                               (append (norm-slots (g l 'norm1)) (norm-slots (g l 'norm2)))
+                               (layer-slots l 0 nil))
+                       out)))))
+  ;; Every borrowed slot the decode kernels may touch.
+  (def spec-slots ((spec map)) -> list
+    (append (list (g spec 'cos) (g spec 'sin) (g spec 'emb-w) (g spec 'lm-w)
+                  (g spec 'neg) (g spec 'floor))
+            (append (norm-slots (g spec 'final-norm))
+                    (append (if (g spec 'emb-s) (list (g spec 'emb-s)) nil)
+                            (append (if (and (g spec 'lm-s) (member (g spec 'lm-mode) '(0 2)))
+                                      (list (g spec 'lm-s)) nil)
+                                    (reverse (all-layer-slots-rev spec 0 nil)))))))
+
+  ;; ---- workspace, dimensions and the chunk schedule ----
+
+  ;; One value rounded up to 64 bytes.
+  (def- al64 ((n int)) -> int (* (ceil-div n 64) 64))
+  ;; Offsets for a list of (name . size) pairs, as (offsets sizes total).
+  (def- layout ((xs list) (off int) (offs map) (sizes map)) -> list
+    (if (null xs) (list offs sizes off)
+      (layout (cdr xs) (+ off (cdr (car xs))) (put offs (car (car xs)) off)
+              (put sizes (car (car xs)) (cdr (car xs))))))
+  ;; The single-slab workspace the native loop laid out: 64-byte-aligned buffers in the
+  ;; same order, attention scratch only when a head is too wide for registers, the reply
+  ;; length, and the worker count. The KV undo buffer and the spec probe hold one slice
+  ;; per speculative step (1 committed plus up to 64 drafts, 65 total) so a later draft
+  ;; never overwrites an earlier save or probe. Nil when the geometry or total leaves the
+  ;; slot ceiling.
+  (def plan-workspace ((spec map) (n-steps int) (pool-nt int)) -> any
+    (let* ((nl (map-len (g spec 'layers)))
+           (d (g spec 'd))
+           (ff (g spec 'ff))
+           (kw (g spec 'kw))
+           (hd (g spec 'hd))
+           (v (g spec 'v))
+           (big (or (>= d 524288) (>= (* d ff) 524288)))
+           (nt
+             (cond
+               ((not big) 1)
+               ((> pool-nt 1) (imin pool-nt 16))
+               (t 1)))
+           (x (al64 (* d 4)))
+           (k (al64 (* kw 4)))
+           (rows (list (cons 'x x) (cons 'h x) (cons 'r x) (cons 'q x) (cons 'att x)
+                       (cons 'k k) (cons 'v k) (cons 'mlp (al64 (* ff 4)))
+                       (cons 'logits (al64 (* v 4))) (cons 'qa-d (al64 (* d 2)))
+                       (cons 'da-d (al64 (* (/ d 32) 4))) (cons 'corr-d (al64 (* (/ d 32) 4)))
+                       (cons 'qa-ff (al64 (* ff 2))) (cons 'da-ff (al64 (* (/ ff 32) 4)))
+                       (cons 'corr-ff (al64 (* (/ ff 32) 4)))
+                       (cons 'kv-undo (al64 (* 65 (* nl 2) (* kw 4))))
+                       (cons 'attn-scr (if (> hd 256) (al64 (* nt (* hd 4))) 0))
+                       (cons 'attn-f64 (if (> hd 128) (al64 (* nt (* hd 8))) 0))
+                       (cons 'spec-probe (al64 (* 65 8)))))
+           (lay (layout rows 0 (map) (map))))
+      (if (or (< nl 1) (< d 32) (< ff 32) (< kw 1) (< hd 2) (< v 1)
+              (< n-steps 1) (<= (nth 2 lay) 0) (> (nth 2 lay) 68719476736)) nil
+        (map 'offsets (nth 0 lay) 'sizes (nth 1 lay) 'total (nth 2 lay) 'nt nt
+             'plen (+ (* n-steps 24) 64)
+             'has-attn-scr (> (get (nth 1 lay) 'attn-scr) 0)
+             'has-attn-f64 (> (get (nth 1 lay) 'attn-f64) 0)))))
+  ;; Panel and block dimensions: K-blocks of d and ff, 32-column pairs of Q, K and the
+  ;; MLP, and the f32 stride between KV heads.
+  (def fast-dims ((spec map)) -> map
+    (let ((pq (ceil-div (g spec 'd) 32)) (pk (ceil-div (g spec 'kw) 32)))
+      (map 'nb-d (/ (g spec 'd) 32) 'nb-ff (/ (g spec 'ff) 32) 'pq pq 'pk pk
+           'qkv-tot (+ pq (* pk 2)) 'ff-pairs (ceil-div (g spec 'ff) 32)
+           'kv-stride (* (g spec 'bs) (g spec 'hd)))))
+  ;; The work-stealing chunk schedule, with its tail thresholds. The down projection
+  ;; always claims one pair, since one pair already streams most of a megabyte.
+  (def layer-sched ((mode int) (pq int) (ff-pairs int) (lm-pairs int) (nt int)) -> map
+    (map 'ch
+      (if (and (= mode 2) (>= pq (* nt 4))) 2 1)
+      'ch-dn
+      1
+      'tail
+      (if (= mode 2) (* nt 2) 0)
+      'mlp-ch
+      (cond ((and (= mode 2) (>= ff-pairs (* nt 16))) 4)
+            ((>= ff-pairs (* nt 8)) 2) (t 1))
+      'mlp-tail
+      (if (= mode 2) (* nt 3) 0)
+      'lm-ch
+      (cond
+        ((= mode 3)
+         (cond ((>= lm-pairs (* nt 64)) 16) ((>= lm-pairs (* nt 16)) 4) (t 2)))
+        ((>= lm-pairs (* nt 32)) 4)
+        (t 1))
+      'lm-tail
+      (if (= mode 3) (* nt 16) 0)))
+  ;; A QKV claim split into Q, K and V subranges, empty ones as (0 0), or nil for a claim
+  ;; outside the combined pair space.
+  (def qkv-subranges ((pq int) (pk int) (u0 int) (u1 int)) -> any
+    (if (or (< pq 0) (>= pq 2147483648) (< pk 0) (>= pk 2147483648)
+            (< u0 0) (> u0 u1) (> u1 (+ pq (* pk 2))))
+      nil
+      (let* ((pk2 (+ pq pk)) (q0 (imin u0 pq)) (q1 (imin u1 pq))
+             (k0 (if (> u0 pq) (- u0 pq) 0)) (k1 (if (< u1 pk2) (- u1 pq) pk))
+             (v0 (if (> u0 pk2) (- u0 pk2) 0)) (v1 (- u1 pk2)))
+        (list (if (< q0 q1) (list q0 q1) '(0 0))
+              (if (and (> u1 pq) (< u0 pk2) (< k0 k1)) (list k0 k1) '(0 0))
+              (if (and (> u1 pk2) (< v0 v1)) (list v0 v1) '(0 0))))))
+
+  ;; ---- step metadata, stop set and the greedy probe ----
+
+  ;; Metadata as a map keyed by index, with -1 holding the length.
+  (def make-meta ((xs list)) -> map (meta-loop xs 0 (map -1 (length xs))))
+  ;; The indexing walk behind make-meta.
+  (def- meta-loop ((xs list) (i int) (m map)) -> map
+    (if (null xs) m (meta-loop (cdr xs) (+ i 1) (put m i (car xs)))))
+  ;; Block-table entries from i to need, each a live block of the pools.
+  (def- blocks-ok ((meta map) (i int) (need int) (minb int)) -> bool
+    (or (>= i need)
+        (let ((b (get meta (+ 4 i))))
+          (and b (>= b 0) (< b minb) (blocks-ok meta (+ i 1) need minb)))))
+  ;; Counting block check with one visit per block, as (ok . visits).
+  (def- blocks-ok-w ((meta map) (i int) (need int) (minb int) (work int)) -> list
+    (if (>= i need) (cons t work)
+      (let ((b (get meta (+ 4 i))))
+        (if (and b (>= b 0) (< b minb))
+            (blocks-ok-w meta (+ i 1) need minb (+ work 1))
+            (cons nil (+ work 1))))))
+  ;; Block-table pages 0..n, oldest first, for the attention kernel that attends every
+  ;; position. C reads bt_row[kp / S] with entry i as block i page, oldest first, so
+  ;; index i must hold block i page in order. Pages live in a persistent vector where
+  ;; index i is block i page, so appending one block costs O(log n) near O(1) and a
+  ;; long decode stays linear instead of quadratic.
+  (def- pages-loop ((meta map) (i int) (n int) (out (pvec int))) -> (pvec int)
+    (if (<= i n) (pages-loop meta (+ i 1) n (pvec-push out (get meta (+ 4 i))))
+      out))
+  ;; Counting page builders for the linear work proof, as (pages . pushes).
+  (def- pages-loop-w ((meta map) (i int) (n int) (out (pvec int)) (work int)) -> list
+    (if (<= i n)
+        (pages-loop-w meta (+ i 1) n (pvec-push out (get meta (+ 4 i))) (+ work 1))
+      (cons out work)))
+  ;; Counting extension, as (pages . pushes).
+  (def- extend-pages-w ((meta map) (from int) (to int) (out (pvec int)) (work int)) -> list
+    (if (>= from to) (cons out work)
+      (extend-pages-w meta (+ from 1) to (pvec-push out (get meta (+ 4 from))) (+ work 1))))
+  ;; The step cursor for the decode loop, with pages extended incrementally from the
+  ;; previous step instead of rebuilt from page 0. Prev holds the oldest-first pages
+  ;; for the validated blocks, so the extension is O(1) per step and the loop stays
+  ;; linear. A rollback to an earlier position trims the list so it matches a fresh
+  ;; cursor at that position, and the returned work counts pushes plus checks.
+  (def validate-step-meta-inc ((spec map) (meta map) (validated int) (blocks int)
+                               (prev (pvec int))) -> any
+    (let* ((tok (get meta 0))
+           (pos (get meta 1))
+           (page (get meta 2))
+           (off (get meta 3))
+           (bs (g spec 'bs))
+           (mw (- (get meta -1) 4)))
+      (if (or (< (get meta -1) 5) (< bs 1) (< validated 0) (null tok) (null pos)
+              (< tok 0) (>= tok (g spec 'v)) (< pos 0) (>= pos (g spec 'n-pos))
+              (not (equal (get meta (+ 4 (/ pos bs))) page)))
+        nil
+        (let* ((pidx (/ pos bs))
+               (bw (blocks-ok-w meta (imin validated (+ pidx 1)) (+ pidx 1) blocks 0)))
+          (if (or (>= pidx (g spec 'width)) (>= pidx mw) (not (= (- pos (* pidx bs)) off))
+                  (> (+ 5 pidx) (get meta -1))
+                  (not (car bw)))
+            nil
+            (let* ((need (+ pidx 1))
+                   (bwork (cdr bw))
+                   (pw (if (< need validated)
+                           (pages-loop-w meta 0 pidx (pvec-empty) 0)
+                           (extend-pages-w meta validated need prev 0))))
+              (map 'tok tok 'pos pos 'page page 'off off
+                   'pages (car pw) 'validated need 'work (+ (+ (cdr pw) bwork) 1))))))))
+  ;; The step cursor, or nil when the plan path must take over. The token and position
+  ;; must be in range, the page must be the block table's own entry for that position,
+  ;; the offset must agree, and only blocks past the validated high-water mark get a
+  ;; fresh check, so a long decode stays linear.
+  (def validate-step-meta ((spec map) (meta map) (validated int) (blocks int)) -> any
+    (let* ((tok (get meta 0)) (pos (get meta 1)) (page (get meta 2)) (off (get meta 3))
+           (bs (g spec 'bs)) (mw (- (get meta -1) 4)))
+      (if (or (< (get meta -1) 5) (< bs 1) (< validated 0) (null tok) (null pos)
+              (< tok 0) (>= tok (g spec 'v)) (< pos 0) (>= pos (g spec 'n-pos))
+              (not (equal (get meta (+ 4 (/ pos bs))) page)))
+        nil
+        (let ((pidx (/ pos bs)))
+          (if (or (>= pidx (g spec 'width)) (>= pidx mw) (not (= (- pos (* pidx bs)) off))
+                  (> (+ 5 pidx) (get meta -1))
+                  (not (blocks-ok meta (imin validated (+ pidx 1)) (+ pidx 1) blocks)))
+            nil
+            (map 'tok tok 'pos pos 'page page 'off off
+                 'pages (pages-loop meta 0 pidx (pvec-empty))
+                 'validated (if (> (+ pidx 1) validated) (+ pidx 1) validated)))))))
+  ;; Stop ids as a map, or nil past the 64-id ceiling. Membership is O(1).
+  (def build-stop-set ((stops list)) -> any
+    (if (> (length stops) 64) nil
+      (stop-loop stops (map))))
+  ;; The insertion walk behind build-stop-set.
+  (def- stop-loop ((xs list) (m map)) -> map
+    (if (null xs) m (stop-loop (cdr xs) (put m (car xs) t))))
+  ;; Commits a decoded token, as (status . meta) with -1 to continue, 0 when the steps
+  ;; are done, 1 for a stop token and 3 for a full context. The stop check comes first,
+  ;; so a stop token on the last step still reports the stop.
+  (def advance-step-meta ((spec map) (meta map) (sset map) (n-stop int) (step int)
+                          (n-steps int) (bi int) (use-meta-pos bool) (cur-pos int)) -> any
+    (let ((mw (- (get meta -1) 4)) (bs (g spec 'bs)))
+      (cond ((or (< (get meta -1) 5) (< n-stop 0) (> n-stop 64) (< mw 0)) (cons 3 meta))
+            ((and (> n-stop 0) (get sset bi)) (cons 1 meta))
+            ((= (+ step 1) n-steps) (cons 0 meta))
+            (t (let ((npos (+ (if use-meta-pos (get meta 1) cur-pos) 1)))
+                 (if (or (< bs 1) (< npos 1) (> npos 2147483647)) (cons 3 meta)
+                   (let ((pidx (/ npos bs)))
+                     (if (or (>= pidx mw) (> (+ 5 pidx) (get meta -1))
+                             (null (get meta (+ 4 pidx))))
+                       (cons 3 meta)
+                       (cons -1 (put (put (put (put meta 0 bi) 1 npos)
+                                          2 (get meta (+ 4 pidx)))
+                                     3 (- npos (* pidx bs))))))))))))
+
+  ;; Bits needed to write v-1, for the probe merge overflow proof.
+  (def- bit-len ((v int) (k int)) -> int (if (<= v 0) k (bit-len (/ v 2) (+ k 1))))
+  ;; Per-worker LM probes merged into one token, or -1 when the exact host probe must
+  ;; decide. A probe is (best-bits max-abs-bits token nonfinite); any nonfinite logit or
+  ;; a magnitude whose sum could overflow refuses the shortcut, and ties keep the lowest
+  ;; token.
+  (def merge-lm-probes ((probes list) (v int)) -> int
+    (if (or (null probes) (< v 1)) -1
+      (let ((r (probe-loop probes -1 0 0)))
+        (if (null r) -1
+          (let ((mexp (/ (mod (nth 2 r) 2147483648) 8388608)))
+            (if (or (< (nth 0 r) 0) (>= mexp 255) (> (+ mexp (bit-len (- v 1) 0)) 252))
+              -1 (nth 0 r)))))))
+  ;; The merge walk, carrying (token key max-abs) or nil for a nonfinite probe.
+  (def- probe-loop ((xs list) (bi int) (bkey int) (max-abs int)) -> any
+    (if (null xs) (list bi bkey max-abs)
+      (let* ((p (car xs)) (ma (mod (nth 1 p) 2147483648)) (tbi (nth 2 p)))
+        (cond ((not (= (nth 3 p) 0)) nil)
+              ((< tbi 0) (probe-loop (cdr xs) bi bkey (if (> ma max-abs) ma max-abs)))
+              ((>= (mod (nth 0 p) 2147483648) 2139095040) nil)
+              (t (let* ((ax (mod (nth 0 p) 2147483648))
+                        (key (if (>= (nth 0 p) 2147483648) (- 0 ax) ax))
+                        (win (or (< bi 0) (> key bkey) (and (= key bkey) (< tbi bi)))))
+                   (probe-loop (cdr xs) (if win tbi bi) (if win key bkey)
+                               (if (> ma max-abs) ma max-abs))))))))
+  ;; A greedy probe pair decoded to its token, or -1. The first word holds the negated
+  ;; token as a float, so NaN, infinity, a positive value or a token past 2^24 all mean
+  ;; the probe cannot be trusted, and a subnormal magnitude reads as token 0.
+  (def decode-probe-f32 ((v0-in int) (v1-in int)) -> int
+    (let* ((v0 (mod v0-in 4294967296)) (v1 (mod v1-in 4294967296))
+           (a0 (mod v0 2147483648)) (neg (>= v0 2147483648)))
+      (cond ((or (= (/ (mod v0 2147483648) 8388608) 255)
+                 (= (/ (mod v1 2147483648) 8388608) 255)
+                 (and (not neg) (not (= a0 0)))
+                 (and neg (> a0 1266679808)))
+             -1)
+            ((= a0 0) 0)
+            (t (let ((e (/ a0 8388608)) (sig (+ (mod a0 8388608) 8388608)))
+                 (cond ((< e 127) 0)
+                       ((>= e 150) (* sig (pow2 (- e 150))))
+                       (t (/ sig (pow2 (- 150 e))))))))))
+  ;; Two to a small power.
+  (def- pow2 ((n int)) -> int (if (<= n 0) 1 (* 2 (pow2 (- n 1)))))
+
+  ;; ---- the greedy RPC surface ----
+
+  ;; Element i of a token list, or nil past the end.
+  (def- at-or ((xs list) (i int)) -> any
+    (cond ((null xs) nil) ((= i 0) (car xs)) (t (at-or (cdr xs) (- i 1)))))
+  ;; Signed tokens from i, count of them, as (ok . values) or nil, so an empty
+  ;; list stays distinct from a failed parse.
+  (def- parse-ints ((xs list) (i int) (n int) (unsigned bool) (out list)) -> any
+    (if (= n 0) (cons 'ok (reverse out))
+      (let ((v (if unsigned (c/uint (at-or xs i)) (c/sint (at-or xs i)))))
+        (if (null v) nil (parse-ints xs (+ i 1) (- n 1) unsigned (cons v out))))))
+  ;; A PLAN_DECODE_GREEDY request, as a map or the parse refusal. The counts must account
+  ;; for every token exactly, steps run from 1 to a million, and the stop list holds at
+  ;; most 64 ids.
+  (def parse-greedy-args ((toks list) (max-io int)) -> any
+    (let* ((n (length toks)) (plan (c/sint (at-or toks 3))) (steps (c/sint (at-or toks 4)))
+           (bs (c/sint (at-or toks 5))) (meta (c/uint (at-or toks 6)))
+           (n-kv (c/sint (at-or toks 7)))
+           (n-stop (if (and n-kv (>= n-kv 0)) (c/sint (at-or toks (+ 8 n-kv))) nil))
+           (bad (c/fail "ERR_PARSE"
+                        "PLAN_DECODE_GREEDY <plan> <n> <block_size> <meta> <n_kv> <kv...> <n_stop> <ids...>")))
+      (if (or (< n 9) (null plan) (null steps) (null bs) (null meta) (null n-kv) (null n-stop)
+              (< steps 1) (> steps 1000000) (< bs 1) (> bs 2147483647)
+              (< n-kv 0) (> n-kv (- max-io 1)) (< n-stop 0) (> n-stop 64)
+              (not (= n (+ 9 (+ n-kv n-stop)))) (not (c/handle-p meta)))
+        bad
+        (let ((kv (parse-ints toks 8 n-kv t nil))
+              (stops (parse-ints toks (+ 9 n-kv) n-stop nil nil)))
+          (if (or (null kv) (null stops)) bad
+            (map 'plan plan 'n-steps steps 'bs bs 'meta meta 'kv (cdr kv) 'stops (cdr stops)))))))
+  ;; Trailing line endings trimmed, as the kept length.
+  (def- trim-end ((s str) (n i64)) -> i64
+    (if (and (> n 0) (member (byte s (- n 1)) '(10 13))) (trim-end s (- n 1)) n))
+  ;; Whitespace-separated tokens of a response prefix.
+  (def- resp-tokens ((s str) (i i64) (n i64) (start i64) (out list)) -> list
+    (cond ((= i n) (reverse (if (< start i) (cons (sub s start i) out) out)))
+          ((member (byte s i) '(32 9 10 13))
+           (resp-tokens s (+ i 1) n (+ i 1)
+                        (if (< start i) (cons (sub s start i) out) out)))
+          (t (resp-tokens s (+ i 1) n start out))))
+  ;; A captured PLAN_RUN response, as (kind keep hp hl): kind 1 for exactly
+  ;; "OK <id> <probe> <logits>", 2 for an error the caller forwards, 0 for anything else.
+  (def parse-plan-resp ((resp str)) -> list
+    (let ((keep (trim-end resp (len resp))))
+      (cond ((and (>= keep 3) (equal (sub resp 0 3) "ERR")) (list 2 keep 0 0))
+            ((or (< keep 3) (not (equal (sub resp 0 3) "OK "))) (list 0 keep 0 0))
+            (t (let ((ts (resp-tokens resp 0 keep 0 nil)))
+                 (if (not (= (length ts) 4)) (list 0 keep 0 0)
+                   (let ((hp (c/uint (nth 2 ts))) (hl (c/uint (nth 3 ts))))
+                     (if (or (null hp) (null hl)) (list 0 keep 0 0)
+                       (list 1 keep hp hl)))))))))
+  ;; Token strings in order, for one linear join.
+  (def- tok-strs ((xs list) (out list)) -> list
+    (if (null xs) (reverse out) (tok-strs (cdr xs) (cons (str (car xs)) out))))
+  ;; The greedy reply "<status> <count> <tokens...>", or nil when it would not fit the
+  ;; planned payload with its terminator. The tokens join in one linear pass, so a
+  ;; million-token reply costs linear copies instead of quadratic repeated grabs.
+  (def format-greedy-reply ((status int) (toks list) (cap int)) -> any
+    (let* ((head (cat (str status) " " (str (length toks))))
+           (body (if (null toks) "" (cat " " (string-join (tok-strs toks nil) " "))))
+           (s (cat head body)))
+      (if (or (< cap 4) (>= (len s) cap)) nil s)))
+
+  ;; ---- the kernel planner ----
+
+  ;; A workspace subspan, empty for absent optional buffers so optional scratch never
+  ;; reads past the slab.
+  (def- ws-span ((prep map) (k sym)) -> list
+    (let ((ws (g prep 'ws)) (slot (g prep 'ws-slot)))
+      (list (+ (c/qdslot-addr slot) (get (g ws 'offsets) k))
+            (let ((n (get (g ws 'sizes) k))) (if (= n 0) 0 n)))))
+  ;; A whole-slot span.
+  (def- slot-span ((a any)) -> list (list (c/qdslot-addr a) (c/qdslot-nbytes a)))
+  ;; Handles of slots that exist.
+  (def- handles-of ((xs list)) -> list
+    (cond ((null xs) nil) ((null (car xs)) (handles-of (cdr xs)))
+          (t (cons (c/qdslot-handle (car xs)) (handles-of (cdr xs))))))
+  ;; One kernel descriptor. The grid covers the pairs or heads of the phase, the block is
+  ;; fixed at 128 threads, and shared memory covers one activation row where the kernel
+  ;; stages one.
+  (def- kernel ((name str) (layer int) (grid int) (smem int) (slots list) (spans list)
+                (args map)) -> map
+    (map 'name name 'layer layer 'grid (if (< grid 1) 1 grid) 'block 128 'smem smem
+         'handles (c/unique-ints (handles-of slots)) 'spans spans 'args args))
+  ;; Kernel name of a projection for the layer mode.
+  (def- gemv-name ((base str) (mode int)) -> str
+    (cat base (cond ((= mode 0) "-qgemv") ((= mode 1) "-q4g32") (t "-bf16-gemv"))))
+  ;; The activation row buffers for a projection input of width class d or ff.
+  (def- row-spans ((prep map) (ff bool)) -> list
+    (if ff (list (ws-span prep 'qa-ff) (ws-span prep 'da-ff) (ws-span prep 'corr-ff))
+      (list (ws-span prep 'qa-d) (ws-span prep 'da-d) (ws-span prep 'corr-d))))
+  ;; The f32 input row of a projection: the norm row for Q/K/V/gate-up, the attention
+  ;; row for O, the MLP row for down. A q4_g32 projection reads it directly instead
+  ;; of the prepared row, so it names it.
+  (def- f32-row-span ((prep map) (p int)) -> list
+    (cond ((= p 3) (ws-span prep 'att)) ((= p 6) (ws-span prep 'mlp)) (t (ws-span prep 'h))))
+
+  ;; One projection kernel, with its residual source where the native loop fused one in.
+  (def- proj-kernel ((spec map) (prep map) (l map) (li int) (p int) (base str)
+                     (dst sym) (res any) (pairs int)) -> map
+    (let* ((pair (get (g l 'projs) p)) (shape (proj-shape spec l p))
+           (ws (g prep 'ws-slot)))
+      (kernel (gemv-name base (g l 'mode)) li pairs (* (nth 1 shape) 2)
+              (list (car pair) (cdr pair) ws)
+              (append (list (slot-span (car pair)) (ws-span prep dst))
+                      (append (if (cdr pair) (list (slot-span (cdr pair))) nil)
+                              (append (if res (list (ws-span prep res)) nil)
+                                      (if (= (g l 'mode) 1) (list (f32-row-span prep p))
+                                        (row-spans prep (= p 6))))))
+              (map 'proj p 'n (nth 0 shape) 'k (nth 1 shape) 'fmt (nth 2 shape)
+                   'mode (g l 'mode) 'pairs pairs 'residual (if res t nil)))))
+  ;; A norm plus the row conversion its projection needs. The norm worths and the
+  ;; weight each name a span, so the bounds check covers them.
+  (def- norm-kernels ((spec map) (prep map) (li int) (n map) (src sym) (mode int)
+                      (fmt int) (which str)) -> list
+    (let ((ws (g prep 'ws-slot)))
+      (list (kernel (cat which "-rmsnorm") li 1 (* (g spec 'd) 4)
+                    (list (g n 'w) (g n 'invd-slot) (g n 'eps-slot) ws)
+                    (list (slot-span (g n 'w)) (ws-span prep src) (ws-span prep 'h)
+                          (slot-span (g n 'invd-slot)) (slot-span (g n 'eps-slot)))
+                    (map 'd (g spec 'd) 'invd (g n 'invd) 'eps (g n 'eps)))
+            (kernel (cond ((= mode 0) "quant-row") ((= mode 2) "bf16-row") (t "row-passthrough"))
+                    li (/ (g spec 'd) 32) 0 (list ws)
+                    (cons (ws-span prep 'h) (row-spans prep nil))
+                    (map 'mode mode 'fmt fmt 'nb (/ (g spec 'd) 32))))))
+
+  ;; The kernels of one layer, in the native order: norm, Q/K/V, RoPE with the KV append,
+  ;; grouped query attention over the paged pools, the output projection into the
+  ;; residual, then the second norm, gate/up with SwiGLU, and the down projection.
+  (def- layer-kernels ((spec map) (prep map) (ctx map) (li int)) -> list
+    (let* ((l (get (g spec 'layers) li)) (dm (fast-dims spec)) (ws (g prep 'ws-slot))
+           (mode (g l 'mode)) (stride (g dm 'kv-stride))
+           (slot-off (+ (* (* (g ctx 'page) (g spec 'nk)) stride)
+                        (* (g ctx 'off) (g spec 'hd))))
+           (sched (layer-sched mode (g dm 'pq) (g dm 'ff-pairs) 0 (g (g prep 'ws) 'nt))))
+      (append
+        (norm-kernels spec prep li (g l 'norm1) 'x mode (g l 'fq) "norm1")
+        (list (proj-kernel spec prep l li 0 "q" 'q nil (g dm 'pq))
+              (proj-kernel spec prep l li 1 "k" 'k nil (g dm 'pk))
+              (proj-kernel spec prep l li 2 "v" 'v nil (g dm 'pk))
+              (kernel "rope-kv-append" li (g spec 'nk) 0
+                      (list (g spec 'cos) (g spec 'sin) (g l 'k-pool) (g l 'v-pool) ws)
+                      (list (ws-span prep 'k) (ws-span prep 'v) (slot-span (g l 'k-pool))
+                            (slot-span (g l 'v-pool))
+                            (list (+ (c/qdslot-addr (g spec 'cos)) (* (* (g ctx 'pos) (g spec 'hd)) 8))
+                                  (* (g spec 'hd) 8))
+                            (list (+ (c/qdslot-addr (g spec 'sin)) (* (* (g ctx 'pos) (g spec 'hd)) 8))
+                                  (* (g spec 'hd) 8)))
+                      (map 'pos (g ctx 'pos) 'page (g ctx 'page) 'off (g ctx 'off)
+                           'kv-slot-off slot-off 'kv-stride stride 'nk (g spec 'nk)
+                           'hd (g spec 'hd) 'bs (g spec 'bs)))
+              (kernel "paged-gqa-attention" li (g spec 'nh) (* (g spec 'hd) 4)
+                      (list (g spec 'cos) (g spec 'sin) (g l 'k-pool) (g l 'v-pool) ws)
+                      (append (list (ws-span prep 'q) (ws-span prep 'att)
+                                    (slot-span (g l 'k-pool)) (slot-span (g l 'v-pool)))
+                              (append (cond ((g (g prep 'ws) 'has-attn-scr)
+                                             (list (ws-span prep 'attn-scr) (ws-span prep 'attn-f64)))
+                                            ((g (g prep 'ws) 'has-attn-f64)
+                                             (list (ws-span prep 'attn-f64)))
+                                            (t (list (ws-span prep 'q))))
+                                      (list (list (+ (c/qdslot-addr (g spec 'cos))
+                                                    (* (* (g ctx 'pos) (g spec 'hd)) 8))
+                                                  (* (g spec 'hd) 8))
+                                            (list (+ (c/qdslot-addr (g spec 'sin))
+                                                    (* (* (g ctx 'pos) (g spec 'hd)) 8))
+                                                  (* (g spec 'hd) 8)))))
+                      (map 'seq-len (+ (g ctx 'pos) 1) 'nh (g spec 'nh) 'nk (g spec 'nk)
+                           'gqa (/ (g spec 'nh) (g spec 'nk)) 'hd (g spec 'hd)
+                           'bs (g spec 'bs) 'width (g spec 'width) 'scale (g l 'attn-scale)
+                           'page (g ctx 'page) 'pages (g ctx 'pages)))
+              (kernel (cond ((= mode 0) "quant-row") ((= mode 2) "bf16-row") (t "row-passthrough"))
+                      li (/ (g spec 'd) 32) 0 (list ws)
+                      (cons (ws-span prep 'att) (row-spans prep nil))
+                      (map 'mode mode 'fmt (g l 'fo) 'nb (/ (g spec 'd) 32) 'src 'att))
+              (proj-kernel spec prep l li 3 "o" 'r 'x (g dm 'pq)))
+        (norm-kernels spec prep li (g l 'norm2) 'r mode (g l 'fg) "norm2")
+        (list (kernel (gemv-name "gate-up-swiglu" mode) li (g dm 'ff-pairs) (* (g spec 'd) 2)
+                      (list (car (get (g l 'projs) 4)) (cdr (get (g l 'projs) 4))
+                            (car (get (g l 'projs) 5)) (cdr (get (g l 'projs) 5)) ws)
+                      (append (list (slot-span (car (get (g l 'projs) 4)))
+                                    (slot-span (car (get (g l 'projs) 5)))
+                                    (ws-span prep 'mlp))
+                              (append (if (cdr (get (g l 'projs) 4))
+                                        (list (slot-span (cdr (get (g l 'projs) 4)))) nil)
+                                      (append (if (cdr (get (g l 'projs) 5))
+                                                (list (slot-span (cdr (get (g l 'projs) 5)))) nil)
+                                              (if (= mode 1) (list (f32-row-span prep 0))
+                                                (append (row-spans prep nil) (row-spans prep t))))))
+                      (map 'ff (g spec 'ff) 'd (g spec 'd) 'fmt (g l 'fg) 'fd (g l 'fd) 'mode mode
+                           'mlp-ch (g sched 'mlp-ch) 'mlp-tail (g sched 'mlp-tail)))
+              (proj-kernel spec prep l li 6 "down" 'x 'r (g dm 'pq))))))
+  ;; The KV undo copy of one layer, saving or restoring the current slot of every head.
+  ;; A speculative step saves into its own slice of the undo buffer, offset by its step
+  ;; index, so a later draft never overwrites an earlier save that a rollback may need.
+  (def kv-copy-kernel ((spec map) (prep map) (ctx map) (li int) (restore bool)) -> map
+    (let* ((l (get (g spec 'layers) li)) (dm (fast-dims spec)) (ws (g prep 'ws-slot))
+           (k (g ctx 'spec-step)) (k0 (if (null k) 0 k))
+           (per-layer (* 2 (* (g spec 'kw) 4)))
+           (per-step (* (map-len (g spec 'layers)) per-layer)))
+      (kernel (if restore "kv-undo-restore" "kv-undo-save") li (g spec 'nk) 0
+              (list (g l 'k-pool) (g l 'v-pool) ws)
+              (list (slot-span (g l 'k-pool)) (slot-span (g l 'v-pool))
+                    (ws-span prep 'kv-undo))
+              (map 'page (g ctx 'page) 'off (g ctx 'off) 'kv-stride (g dm 'kv-stride)
+                   'nk (g spec 'nk) 'hd (g spec 'hd)
+                   'undo-off (+ (* k0 per-step) (* li per-layer))
+                   'spec-step k0))))
+  ;; Layer kernels for every layer, by index, collected in reverse for a linear build.
+  (def- layers-plan-rev ((spec map) (prep map) (ctx map) (i int) (rev list)) -> list
+    (if (= i (map-len (g spec 'layers))) rev
+      (layers-plan-rev spec prep ctx (+ i 1)
+                       (prepend-rev (layer-kernels spec prep ctx i) rev))))
+  ;; Layer kernels for every layer, by index.
+  (def- layers-plan ((spec map) (prep map) (ctx map) (i int) (out list)) -> list
+    (reverse (layers-plan-rev spec prep ctx i out)))
+
+  ;; The full kernel sequence of one decode step: the embedding gather, every layer, the
+  ;; final norm, the LM head and the greedy probe that samples the next token. The probe
+  ;; kernel owns the nonfinite and overflow checks the host merge made, and it writes the
+  ;; two-word probe the loop decodes.
+  (def plan-step ((spec map) (prep map) (ctx map)) -> list
+    (let* ((ws (g prep 'ws-slot)) (probe (g prep 'probe))
+           (lm-mode (g spec 'lm-mode))
+           (pairs (/ (alloc-panels (g spec 'v)) 2))
+           (sched (layer-sched lm-mode 0 0 pairs (g (g prep 'ws) 'nt)))
+           (sk (g ctx 'spec-step)) (is-spec (not (null sk))) (k0 (if (null sk) 0 sk)))
+      (append
+        (list (kernel (if (g spec 'emb-q) "emb-dequant-row" "emb-gather") -1
+                      (/ (g spec 'd) 32) 0
+                      (list (g spec 'emb-w) (g spec 'emb-s) ws)
+                      (append (list (slot-span (g spec 'emb-w)) (ws-span prep 'x))
+                              (if (g spec 'emb-s) (list (slot-span (g spec 'emb-s))) nil))
+                      (map 'tok (g ctx 'tok) 'd (g spec 'd) 'fmt (g spec 'emb-fmt)
+                           'pos (g ctx 'pos))))
+        (layers-plan spec prep ctx 0 nil)
+        (norm-kernels spec prep -1 (g spec 'final-norm) 'x
+                      (cond ((= lm-mode 0) 0) ((= lm-mode 3) 2) (t 1)) (g spec 'lm-fmt) "final")
+        (list (kernel (cond ((= lm-mode 0) "lm-qgemv") ((= lm-mode 1) "lm-f32-gemv")
+                            ((= lm-mode 2) "lm-q8-gemv") (t "lm-bf16-gemv"))
+                      -1 pairs (* (g spec 'd) 2)
+                      (list (g spec 'lm-w) (if (member lm-mode '(0 2)) (g spec 'lm-s) nil) ws)
+                      (append (list (slot-span (g spec 'lm-w)) (ws-span prep 'logits))
+                              (append (if (member lm-mode '(0 2))
+                                        (list (slot-span (g spec 'lm-s))) nil)
+                                      (if (member lm-mode '(1 2)) (list (ws-span prep 'h))
+                                        (row-spans prep nil))))
+                      (map 'v (g spec 'v) 'd (g spec 'd) 'mode lm-mode 'fmt (g spec 'lm-fmt)
+                           'pairs pairs 'lm-ch (g sched 'lm-ch) 'lm-tail (g sched 'lm-tail)))
+              (kernel "greedy-probe" -1 (ceil-div (g spec 'v) 128) 0
+                      (list (g spec 'neg) (g spec 'floor) ws
+                            (if is-spec nil probe))
+                      (list (ws-span prep 'logits) (slot-span (g spec 'neg))
+                            (slot-span (g spec 'floor))
+                            (if is-spec
+                                (list (+ (c/qdslot-addr ws)
+                                         (+ (get (g (g prep 'ws) 'offsets) 'spec-probe)
+                                            (* k0 8)))
+                                      8)
+                              (slot-span probe)))
+                      (map 'v (g spec 'v) 'floor-bits (g spec 'floor-bits)
+                           'spec-step (if is-spec k0 nil)))))))
+  ;; The handle of a slot, or nil for an absent optional slot.
+  (def- slot-handle ((a any)) -> any
+    (if (null a) nil (c/qdslot-handle a)))
+  ;; The address of a slot, or nil for an absent optional slot.
+  (def- slot-addr ((a any)) -> any
+    (if (null a) nil (c/qdslot-addr a)))
+  ;; One layer's graph-bound values, for the replay signature.
+  (def- layer-sig ((l map)) -> list
+    (list (g l 'attn-scale) (slot-handle (g l 'k-pool)) (slot-handle (g l 'v-pool))
+          (slot-addr (g l 'k-pool)) (slot-addr (g l 'v-pool)) (g l 'mode)
+          (g l 'fq) (g l 'fo) (g l 'fg) (g l 'fd) (g l 'sc-dt)
+          (g (g l 'norm1) 'invd) (g (g l 'norm1) 'eps)
+          (g (g l 'norm2) 'invd) (g (g l 'norm2) 'eps)))
+  ;; Layer signatures in index order.
+  (def- layer-sigs ((spec map) (i int) (out list)) -> list
+    (if (= i (map-len (g spec 'layers))) (reverse out)
+      (layer-sigs spec (+ i 1) (cons (layer-sig (get (g spec 'layers) i)) out))))
+  ;; The handles of every borrowed slot the kernels touch, in spec-slots order.
+  (def- slot-handles ((xs list) (out list)) -> list
+    (if (null xs) (reverse out)
+      (slot-handles (cdr xs) (cons (slot-handle (car xs)) out))))
+  ;; The device addresses of the same slots, in the same order.
+  (def- slot-addrs ((xs list) (out list)) -> list
+    (if (null xs) (reverse out)
+      (slot-addrs (cdr xs) (cons (slot-addr (car xs)) out))))
+  ;; What a captured graph is valid for. Every fixed graph-bound parameter is in the
+  ;; signature: all K/V pools and attention scales, the model dimensions and scalars,
+  ;; the workspace layout, and the cursor, so a replay with a different scale, pool,
+  ;; dimension or layout refuses instead of running the stale graph. Handles alone
+  ;; do not pin a graph: the resolved device addresses are pinned too, so a second
+  ;; session that happens to issue the same handle numbers still refuses.
+  (def step-signature ((spec map) (prep map) (ctx map)) -> list
+    (list (map-len (g spec 'layers)) (g spec 'd) (g spec 'ff) (g spec 'nh) (g spec 'nk)
+          (g spec 'hd) (g spec 'kw) (g spec 'v) (g spec 'n-pos) (g spec 'width) (g spec 'bs)
+          (g spec 'n-ops) (g spec 'n-inputs) (g spec 'n-outputs) (g spec 'out0) (g spec 'out1)
+          (g spec 'meta-numel) (g spec 'bf16) (g spec 'lm-mode) (g spec 'lm-fmt)
+          (g spec 'emb-q) (g spec 'emb-fmt) (g spec 'floor-bits)
+          (g (g spec 'final-norm) 'invd) (g (g spec 'final-norm) 'eps)
+          (layer-sigs spec 0 nil) (slot-handles (spec-slots spec) nil)
+          (slot-addrs (spec-slots spec) nil)
+          (list (g (g prep 'ws) 'total) (g (g prep 'ws) 'nt) (g (g prep 'ws) 'plen)
+                (g (g prep 'ws) 'offsets) (g (g prep 'ws) 'sizes)
+                (g (g prep 'ws) 'has-attn-scr) (g (g prep 'ws) 'has-attn-f64))
+          (g ctx 'tok) (g ctx 'pos) (g ctx 'page) (g ctx 'off) (g ctx 'pages)
+          (g ctx 'spec-step)
+          (c/qdslot-handle (g prep 'ws-slot)) (c/qdslot-addr (g prep 'ws-slot))
+          (c/qdslot-handle (g prep 'probe)) (c/qdslot-addr (g prep 'probe))))
+
+  ;; Step chunks of a long decode, as (start . count) pairs.
+  (def plan-chunks ((n-steps int) (chunk int)) -> any
+    (if (or (< n-steps 1) (< chunk 1)) nil (chunk-loop 0 n-steps chunk nil)))
+  ;; The chunk walk behind plan-chunks.
+  (def- chunk-loop ((i int) (n int) (chunk int) (out list)) -> list
+    (if (>= i n) (reverse out)
+      (chunk-loop (+ i chunk) n chunk (cons (cons i (imin chunk (- n i))) out))))
+  ;; A speculative multi-step plan for draft tokens starting at the validated cursor.
+  ;; The first step is the committed cursor step, and each later step takes its token
+  ;; from the draft and its page from the block table. Step 0..K each save KV and write
+  ;; their probe into their own non-overlapping undo slice and probe slot, so a mismatch
+  ;; on an early draft never corrupts the saves a rollback to the committed prefix needs.
+  ;; The whole plan refuses at once when a token, a position or a block is out of range,
+  ;; so a verifier never launches half a speculation into bad KV.
+  (def plan-speculative ((spec map) (prep map) (meta map) (blocks int) (draft list)) -> any
+    (let ((ctx (validate-step-meta spec meta 0 blocks)))
+      (if (or (null ctx) (null draft) (> (length draft) 64))
+        (c/fail "ERR_INVALID_ARG" "speculative plan needs a valid cursor and 1..64 tokens")
+        (let ((steps (spec-loop spec prep meta blocks draft (+ (g ctx 'pos) 1) 1 nil)))
+          (if (null steps)
+            (c/fail "ERR_INVALID_ARG" "speculative token, position or block out of range")
+            (let ((all (cons (spec-step spec prep (put ctx 'spec-step 0)) steps)))
+              (c/ok (map 'steps all 'count (length all)
+                         'chunks (plan-chunks (length all) 4)))))))))
+  ;; One speculative step: the KV save for the step slot, then the decode step itself.
+  (def- spec-step ((spec map) (prep map) (ctx map)) -> list
+    (append (kv-kernels spec prep ctx nil 0 nil) (plan-step spec prep ctx)))
+  ;; Draft steps from position pos, or nil at the first bad cursor.
+  (def- spec-loop ((spec map) (prep map) (meta map) (blocks int) (draft list) (pos int)
+                   (idx int) (out list)) -> any
+    (if (null draft) (reverse out)
+      (let* ((bs (g spec 'bs)) (pidx (/ pos bs)) (page (get meta (+ 4 pidx))))
+        (if (or (< (car draft) 0) (>= (car draft) (g spec 'v)) (< pos 0)
+                (>= pos (g spec 'n-pos)) (>= pidx (g spec 'width))
+                (>= pidx (- (get meta -1) 4)) (null page) (< page 0) (>= page blocks)
+                (not (blocks-ok meta 0 (+ pidx 1) blocks)))
+          nil
+          (spec-loop spec prep meta blocks (cdr draft) (+ pos 1) (+ idx 1)
+                     (cons (spec-step spec prep
+                                      (map 'tok (car draft) 'pos pos 'page page
+                                           'off (- pos (* pidx bs))
+                                           'pages (pages-loop meta 0 pidx (pvec-empty))
+                                           'validated (+ pidx 1) 'spec-step idx))
+                           out))))))
+
+  ;; ---- execution ----
+
+  ;; Installs a just-allocated slot the session never registered, for rollback. A zero or
+  ;; already-claimed handle leaves the session untouched, so rollback frees nothing.
+  (def- install-raw ((s c/QdSession) (a c/QdSlot)) -> c/QdSession
+    (let ((h (c/qdslot-handle a)))
+      (if (or (not (c/handle-p h)) (get (c/sg s 'slots) h)) s
+        (c/sp (c/sp s 'slots (put (c/sg s 'slots) h a))
+              'scratch (put (c/sg s 'scratch) h t)))))
+  ;; Registers borrowed slots, loads the decode module once, and allocates the workspace
+  ;; slab and the probe. A failed first allocation that still names a slot, or a failed
+  ;; second allocation, drains and frees what landed, unless the boundary poisoned the
+  ;; session, in which case nothing is touched again.
+  (def (prepare! d !e :where (c/QDecodeDriver d !e))
+      ((s c/QdSession) (driver d) (spec map) (n-steps int) (pool-nt int))
+      -> (c/QdResult d) !e
+    (let* ((bad (validate-spec spec)) (ws (if bad nil (plan-workspace spec n-steps pool-nt)))
+           (s2 (if bad nil (c/register-slots s (spec-slots spec)))))
+      (cond (bad (c/result s driver nil bad))
+            ((or (null ws) (null s2))
+             (c/result s driver nil (c/fail "ERR_OOM" "decode workspace does not fit")))
+            (t (let ((load (if (get (c/sg s2 'modules) "qdecode") (c/result s2 driver nil nil)
+                             (c/boundary! s2 driver 'load '("qdecode")))))
+                 (if (c/re load) load
+                   (let* ((s3 (if (c/rv load)
+                                (c/sp (c/rs load) 'modules
+                                      (put (c/sg (c/rs load) 'modules) "qdecode" (c/rv load)))
+                                (c/rs load)))
+                          (a (c/boundary! s3 (c/rd load) 'alloc (list 9 (g ws 'total)))))
+                     (cond ((c/re a) a)
+                           ((c/slot-check (c/rv a))
+                            (let* ((s2 (install-raw (c/rs a) (c/rv a)))
+                                   (h (c/qdslot-handle (c/rv a)))
+                                   (fresh (equal (get (c/sg s2 'slots) h) (c/rv a)))
+                                   (f (c/free-handles! s2 (c/rd a)
+                                                      (if (and fresh (c/handle-p h)) (list h) nil))))
+                              (c/result (c/rs f) (c/rd f) nil
+                                        (if (not (= (c/sg (c/rs f) 'poison) 0)) (c/re f)
+                                          (c/fail "ERR_OOM" "workspace allocation is invalid")))))
+                           (t (prepare-probe! (c/rs a) (c/rd a) spec ws (c/rv a)))))))))))
+  ;; The probe allocation behind prepare!, with rollback of the workspace. Registration
+  ;; of either scratch slot is checked explicitly: a duplicate or in-use handle refuses
+  ;; with a clean error instead of installing a bad session, and a failed probe
+  ;; registration frees the workspace that was just allocated.
+  (def- (prepare-probe! d !e :where (c/QDecodeDriver d !e))
+      ((s c/QdSession) (driver d) (spec map) (ws map) (slot c/QdSlot)) -> (c/QdResult d) !e
+    (let ((sreg (c/register-slot s slot)))
+      (if (null sreg)
+        (c/result s driver nil (c/fail "ERR_OOM" "workspace handle already in use"))
+        (let* ((s2 (c/sp sreg 'scratch (put (c/sg s 'scratch) (c/qdslot-handle slot) t)))
+               (a (c/boundary! s2 driver 'alloc '(0 2))))
+          (cond ((and (c/re a) (not (= (c/sg (c/rs a) 'poison) 0))) a)
+                ((or (c/re a) (c/slot-check (c/rv a)))
+                 (let* ((s2 (if (c/re a) (c/rs a) (install-raw (c/rs a) (c/rv a))))
+                        (hs (if (and (not (c/re a))
+                                     (c/handle-p (c/qdslot-handle (c/rv a)))
+                                     (equal (get (c/sg s2 'slots)
+                                                 (c/qdslot-handle (c/rv a))) (c/rv a)))
+                                (list (c/qdslot-handle (c/rv a)) (c/qdslot-handle slot))
+                                (list (c/qdslot-handle slot))))
+                        (f (c/free-handles! s2 (c/rd a) hs)))
+                   (c/result (c/rs f) (c/rd f) nil
+                             (if (not (= (c/sg (c/rs f) 'poison) 0)) (c/re f)
+                               (or (c/re a) (c/fail "ERR_OOM" "probe allocation is invalid"))))))
+                (t (let ((preg (c/register-slot (c/rs a) (c/rv a))))
+                     (if (null preg)
+                       (let ((f (c/free-handles! (c/rs a) (c/rd a)
+                                                 (list (c/qdslot-handle slot)))))
+                         (c/result (c/rs f) (c/rd f) nil
+                                   (if (not (= (c/sg (c/rs f) 'poison) 0)) (c/re f)
+                                     (c/fail "ERR_OOM" "probe handle already in use"))))
+                       (let ((s3 (c/sp preg 'scratch
+                                       (put (c/sg (c/rs a) 'scratch)
+                                            (c/qdslot-handle (c/rv a)) t))))
+                         (c/result s3 (c/rd a)
+                                   (map 'ws ws 'ws-slot slot 'probe (c/rv a)
+                                        'blocks (g (g (get (g spec 'layers) 0) 'k-kv) 'blocks))
+                                   nil))))))))))
+
+  ;; Kernels launched in order on the decode stream, stopping at the first failure.
+  (def- (launch-all! d !e :where (c/QDecodeDriver d !e))
+      ((s c/QdSession) (driver d) (ks list)) -> (c/QdResult d) !e
+    (if (null ks) (c/result s driver nil nil)
+      (let ((r (c/boundary! s driver 'launch (list (c/sg s 'stream) (car ks)))))
+        (if (c/re r) r (launch-all! (c/rs r) (c/rd r) (cdr ks))))))
+  ;; KV undo kernels for every layer.
+  (def- kv-kernels ((spec map) (prep map) (ctx map) (restore bool) (i int) (out list)) -> list
+    (if (= i (map-len (g spec 'layers))) (reverse out)
+      (kv-kernels spec prep ctx restore (+ i 1)
+                  (cons (kv-copy-kernel spec prep ctx i restore) out))))
+
+  ;; The multi-step decode loop. It returns a map with 'outcome ('done or 'fallback),
+  ;; 'status, 'tokens, the advanced 'meta and the validated high-water mark. The walk is
+  ;; tail-recursive and each step does work proportional to the layer count, so a million
+  ;; steps cost a million steps and no stack.
+  (def (decode! d !e :where (c/QDecodeDriver d !e))
+      ((s c/QdSession) (driver d) (spec map) (prep map) (meta map) (stops list)
+       (n-steps int)) -> (c/QdResult d) !e
+    (let ((sset (build-stop-set stops)))
+      (cond ((or (null sset) (< n-steps 1) (> n-steps 1000000))
+             (c/result s driver nil (c/fail "ERR_INVALID_ARG" "bad stop set or step count")))
+            ((not (= (c/sg s 'poison) 0))
+             (c/result s driver nil (c/fail "ERR_SESSION_POISONED" "CUDA session is poisoned")))
+            ((null (get (c/sg s 'modules) "qdecode"))
+             (c/result s driver nil (c/fail "ERR_INVALID_ARG" "decode module is not loaded")))
+            (t (decode-loop! s driver spec prep meta sset (length stops) 0 n-steps 0 nil (pvec-empty))))))
+  ;; One decode outcome.
+  (def- outcome ((kind sym) (status int) (toks list) (meta map) (validated int)) -> map
+    (map 'outcome kind 'status status 'tokens (reverse toks) 'meta meta 'validated validated))
+  ;; Restores the step slot after a recoverable failure, drains, and falls back with
+  ;; the tokens so far. A failed restore or a failed drain surfaces instead, so the
+  ;; caller never sees a clean fallback before the restore has been synchronized.
+  (def- (kv-undo-fallback! d !e :where (c/QDecodeDriver d !e))
+      ((s c/QdSession) (driver d) (spec map) (prep map) (meta map) (ctx map) (toks list))
+      -> (c/QdResult d) !e
+    (let ((undo (launch-all! s driver (kv-kernels spec prep ctx t 0 nil))))
+      (if (c/re undo) undo
+        (let ((dr (c/drain! (c/rs undo) (c/rd undo))))
+          (if (c/re dr) dr
+            (c/result (c/rs dr) (c/rd dr)
+                      (outcome 'fallback 0 toks meta (g ctx 'validated)) nil))))))
+  ;; Steps in order, with fallback where the native loop fell back. A failed KV save
+  ;; drains the stream before it falls back, since an earlier save may still be running
+  ;; asynchronously, and then falls back with no restore, since nothing was ever written
+  ;; to the step slot to restore.
+  (def- (decode-loop! d !e :where (c/QDecodeDriver d !e))
+      ((s c/QdSession) (driver d) (spec map) (prep map) (meta map) (sset map)
+       (n-stop int) (step int) (n-steps int) (validated int) (toks list) (prev (pvec int)))
+      -> (c/QdResult d) !e
+    (let ((ctx (validate-step-meta-inc spec meta validated (g prep 'blocks) prev)))
+      (if (null ctx)
+        (c/result s driver (outcome 'fallback 0 toks meta validated) nil)
+        (let* ((save (launch-all! s driver (kv-kernels spec prep ctx nil 0 nil)))
+               (run (if (c/re save) save
+                      (launch-all! (c/rs save) (c/rd save) (plan-step spec prep ctx)))))
+          (cond
+            ((and (c/re run) (not (= (c/sg (c/rs run) 'poison) 0))) run)
+            ((c/re save)
+             (let ((dr (c/drain! (c/rs save) (c/rd save))))
+               (if (c/re dr)
+                   (if (not (= (c/sg (c/rs dr) 'poison) 0)) dr
+                     (c/result (c/rs dr) (c/rd dr)
+                               (outcome 'fallback 0 toks meta (g ctx 'validated))
+                               (c/re dr)))
+                 (c/result (c/rs dr) (c/rd dr)
+                           (outcome 'fallback 0 toks meta (g ctx 'validated)) nil))))
+            ((c/re run) (kv-undo-fallback! (c/rs run) (c/rd run) spec prep meta ctx toks))
+            (t (let ((dr (c/drain! (c/rs run) (c/rd run))))
+                 (if (c/re dr)
+                   (if (not (= (c/sg (c/rs dr) 'poison) 0)) dr
+                     (kv-undo-fallback! (c/rs dr) (c/rd dr) spec prep meta ctx toks))
+                   (let ((pr (c/boundary! (c/rs dr) (c/rd dr) 'read-probe
+                                          (list (c/qdslot-addr (g prep 'probe))
+                                                (c/sg s 'stream)))))
+                     (if (c/re pr)
+                       (if (not (= (c/sg (c/rs pr) 'poison) 0)) pr
+                         (kv-undo-fallback! (c/rs pr) (c/rd pr) spec prep meta ctx toks))
+                       (finish-step! (c/rs pr) (c/rd pr) spec prep meta sset n-stop step
+                                     n-steps ctx toks (c/rv pr))))))))))))
+  ;; The probe decoded and the cursor advanced, or the loop ended.
+  (def- (finish-step! d !e :where (c/QDecodeDriver d !e))
+      ((s c/QdSession) (driver d) (spec map) (prep map) (meta map) (sset map)
+       (n-stop int) (step int) (n-steps int) (ctx map) (toks list) (probe list))
+      -> (c/QdResult d) !e
+    (let ((tok (decode-probe-f32 (nth 0 probe) (nth 1 probe))))
+      (if (or (< tok 0) (>= tok (g spec 'v)))
+        (c/result s driver (outcome 'done 2 toks meta (g ctx 'validated)) nil)
+        (let* ((adv (advance-step-meta spec meta sset n-stop step n-steps tok nil (g ctx 'pos)))
+               (toks2 (cons tok toks)))
+          (if (>= (car adv) 0)
+            (c/result s driver (outcome 'done (car adv) toks2 (cdr adv) (g ctx 'validated)) nil)
+            (decode-loop! s driver spec prep (cdr adv) sset n-stop (+ step 1) n-steps
+                          (g ctx 'validated) toks2 (g ctx 'pages)))))))
+
+  ;; Pins every handle a plan touches to a graph.
+  (def- pin-plan ((s c/QdSession) (gid int) (ks list)) -> c/QdSession
+    (if (null ks) s
+      (pin-plan (pin-handles s gid (get (car ks) 'handles)) gid (cdr ks))))
+  ;; Pins one kernel's handles.
+  (def- pin-handles ((s c/QdSession) (gid int) (hs list)) -> c/QdSession
+    (if (null hs) s
+      (let ((gs (or (get (c/sg s 'pins) (car hs)) (map))))
+        (pin-handles (c/sp s 'pins (put (c/sg s 'pins) (car hs) (put gs gid t)))
+                     gid (cdr hs)))))
+  ;; Captures one decode step as a CUDA graph. The loop drains first, because capture
+  ;; needs a quiet stream, and an aborted capture is ended and destroyed rather than left
+  ;; holding the stream. A successful graph pins every slot its kernels name, so teardown
+  ;; destroys the graph before it frees the workspace. The speculative step is checked
+  ;; before any capture work starts.
+  (def (capture-step! d !e :where (c/QDecodeDriver d !e))
+      ((s c/QdSession) (driver d) (spec map) (prep map) (ctx map)) -> (c/QdResult d) !e
+    (cond ((not (= (c/sg s 'poison) 0))
+           (c/result s driver nil (c/fail "ERR_SESSION_POISONED" "CUDA session is poisoned")))
+          ((null (get (c/sg s 'modules) "qdecode"))
+           (c/result s driver nil (c/fail "ERR_INVALID_ARG" "decode module is not loaded")))
+          (t (let ((sk (get ctx 'spec-step)))
+               (if (and (not (null sk)) (or (< sk 0) (> sk 64)))
+                   (c/result s driver nil
+                             (c/fail "ERR_INVALID_ARG" "speculative step out of range"))
+                 (capture-after-checks! s driver spec prep ctx))))))
+  ;; Drains and captures one step, after the poison and module checks.
+  (def- (capture-after-checks! d !e :where (c/QDecodeDriver d !e))
+      ((s c/QdSession) (driver d) (spec map) (prep map) (ctx map)) -> (c/QdResult d) !e
+    (let ((dr (c/drain! s driver)))
+      (if (c/re dr) dr
+        (let ((begin (c/boundary! (c/rs dr) (c/rd dr) 'graph-begin (list (c/sg s 'stream)))))
+          (if (c/re begin) begin
+            (let* ((ks (append (kv-kernels spec prep ctx nil 0 nil) (plan-step spec prep ctx)))
+                   (run (launch-all! (c/rs begin) (c/rd begin) ks))
+                   (end (c/boundary! (c/rs run) (c/rd run) 'graph-end (list (c/sg s 'stream)))))
+              (cond ((not (= (c/sg (c/rs end) 'poison) 0)) end)
+                    ((or (c/re run) (c/re end) (not (car (c/rv end))))
+                     (let ((gid (if (pairp (c/rv end)) (cdr (c/rv end)) 0)))
+                       (if (c/handle-p gid)
+                         (let ((x (c/boundary! (c/rs end) (c/rd end) 'graph-destroy (list gid))))
+                           (c/result (c/rs x) (c/rd x) nil
+                                     (if (not (= (c/sg (c/rs x) 'poison) 0)) (c/re x)
+                                       (or (c/re run) (c/re end)
+                                           (c/fail "ERR_CAPTURE" "graph capture was invalidated")))))
+                         (c/result (c/rs end) (c/rd end) nil
+                                   (or (c/re run) (c/re end)
+                                       (c/fail "ERR_CAPTURE" "graph capture was invalidated"))))))
+                    (t (let ((inst (c/boundary! (c/rs end) (c/rd end) 'graph-instantiate
+                                                (list (cdr (c/rv end))))))
+                         (if (c/re inst) inst
+                           (let* ((gid (c/rv inst))
+                                  (s2 (pin-plan (c/rs inst) gid ks))
+                                  (sigs (or (c/sg s2 'graph-sigs) (map))))
+                             (c/result (c/sp s2 'graph-sigs
+                                             (put sigs gid (step-signature spec prep ctx)))
+                                       (c/rd inst) gid nil))))))))))))
+  ;; Restores the replayed step slot after a recoverable drain or probe failure, like
+  ;; decode! does, so the caller never sees a clean error while the replayed KV is still
+  ;; live. A failed restore or drain surfaces instead of the original error.
+  (def- (replay-undo-fallback! d !e :where (c/QDecodeDriver d !e))
+      ((orig (c/QdResult d)) (spec map) (prep map) (ctx map)) -> (c/QdResult d) !e
+    (let ((undo (launch-all! (c/rs orig) (c/rd orig) (kv-kernels spec prep ctx t 0 nil))))
+      (if (c/re undo) undo
+        (let ((dr (c/drain! (c/rs undo) (c/rd undo))))
+          (if (c/re dr) dr
+            (c/result (c/rs dr) (c/rd dr) nil (c/re orig)))))))
+  ;; The probe address a replay reads: the speculative slice for a speculative step,
+  ;; the shared probe slot otherwise, matching the greedy-probe span it captured.
+  (def- probe-read-addr ((prep map) (ctx map)) -> int
+    (let ((sk (get ctx 'spec-step)))
+      (if (null sk) (c/qdslot-addr (get prep 'probe))
+        (+ (c/qdslot-addr (get prep 'ws-slot))
+           (+ (get (get (get prep 'ws) 'offsets) 'spec-probe) (* sk 8))))))
+  ;; Replays a captured step, drains, and reads its probe. The preparation and cursor
+  ;; must match the captured signature exactly, since the kernels carry them baked in
+  ;; and the caller reads the slot the kernels wrote, speculative slice included.
+  (def (replay! d !e :where (c/QDecodeDriver d !e))
+      ((s c/QdSession) (driver d) (spec map) (prep map) (ctx map) (gid int))
+      -> (c/QdResult d) !e
+    (cond ((not (equal (get (or (c/sg s 'graph-sigs) (map)) gid) (step-signature spec prep ctx)))
+           (c/result s driver nil (c/fail "ERR_INVALID_ARG" "graph cursor does not match")))
+          (t (let ((r (c/boundary! s driver 'graph-launch (list (c/sg s 'stream) gid))))
+               (if (c/re r) r
+                 (let ((dr (c/drain! (c/rs r) (c/rd r))))
+                   (if (c/re dr)
+                     (if (not (= (c/sg (c/rs dr) 'poison) 0)) dr
+                       (replay-undo-fallback! dr spec prep ctx))
+                     (let ((pr (c/boundary! (c/rs dr) (c/rd dr) 'read-probe
+                                            (list (probe-read-addr prep ctx)
+                                                  (c/sg s 'stream)))))
+                       (if (c/re pr)
+                         (if (not (= (c/sg (c/rs pr) 'poison) 0)) pr
+                           (replay-undo-fallback! pr spec prep ctx))
+                         pr))))))))))
