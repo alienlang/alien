@@ -1249,6 +1249,7 @@
   (let* ((mname (str (cadr form)))
          (mlow (string-downcase mname))
          (body (cddr form))
+         (stbl (xar-def-scope-stbl stbl body))
          (menv0 (xar-env-with-mod (xar-env-with-used (xar-go-env-empty stbl) (xar-env-used env)) mlow (map) (map)))
          (menv (xar-go-env-seed-top-defs body menv0 stbl))
          (bstr (xar-go-render-top-loop body stbl annotate menv docmap doc-pfx 0 nil)))
@@ -1265,7 +1266,7 @@
                        (xar-fn-hdr-p (cadr f)))
                   (and (equal hn "defmacro") (symbolp (cadr f)))))
          (let ((ktag (cond
-                       ((xar-str-eq2 hn "defun-local" "def-") "local")
+                       ((xar-def-local-p f stbl) "local")
                        ((equal hn "defmacro") "macro")
                        (t "pub"))))
            (xar-go-render-defun-env f ktag env stbl)))

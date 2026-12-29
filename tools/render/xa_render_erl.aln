@@ -685,7 +685,8 @@
          (xar-erl-param-fn-arities (cdr ps) (fx+ idx 1)
            (if (fx>= ar 0) (put (if (null acc) (map) acc) idx ar) acc)))))))
 
-;; Prescan all top-level and module declarations to build function arity tables, `defvar` thunk tables, and the deduplicated `-export([...])` list.
+;; Prescan declarations for arity/thunk tables and the deduplicated `-export([...])` list.
+;; Impl members and trait forwarders are public independently of the enclosing module's exports.
 (def xar-erl-collect-funs-loop (forms curmod mod-ctx kw stbl funs vars exps exp-seen)
   (if (null forms)
     (values funs vars (reverse exps))
@@ -701,7 +702,8 @@
             ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
              (let ((mlow (string-downcase (str (cadr f)))))
                (bind (f1 v1 e1)
-                   (xar-erl-collect-funs-loop (cddr f) mlow (xar-mod-ctx-empty mlow) kw stbl funs vars nil exp-seen)
+                   (xar-erl-collect-funs-loop (cddr f) mlow (xar-mod-ctx-empty mlow) kw
+                     (xar-def-scope-stbl stbl (cddr f)) funs vars nil exp-seen)
                  (let ((exps2 (xar-rev-append e1 exps))
                        (seen2 (xar-erl-add-seen-list e1 exp-seen)))
                    (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl f1 v1 exps2 seen2)))))
@@ -714,13 +716,15 @@
                      (xar-t15-erl-collect-impl-funs f tkey curmod kw stbl)
                      (xar-impl-expansion-parts-in f tkey curmod stbl))
                    (bind (f1 v1 e1)
-                       (xar-erl-collect-funs-loop mems curmod mod-ctx kw stbl funs vars nil exp-seen)
+                       (xar-erl-collect-funs-loop mems curmod mod-ctx kw
+                         (xar-def-scope-stbl stbl nil) funs vars nil exp-seen)
                      (let ((exps1 (xar-rev-append e1 exps))
                            (seen1 (xar-erl-add-seen-list e1 exp-seen)))
                        (if (null fwds)
                          (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl f1 v1 exps1 seen1)
                          (bind (f2 v2 e2)
-                             (xar-erl-collect-funs-loop fwds tmod (xar-mod-ctx-empty tmod) kw stbl f1 v1 nil seen1)
+                             (xar-erl-collect-funs-loop fwds tmod (xar-mod-ctx-empty tmod) kw
+                               (xar-def-scope-stbl stbl nil) f1 v1 nil seen1)
                            (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl f2 v2
                              (xar-rev-append e2 exps1) (xar-erl-add-seen-list e2 seen1))))))))))
             ((and (fx>= flen 3)
@@ -742,7 +746,7 @@
                       (funs1 (if (fx>= fix-k 0) (put funs0 (cat "__var_macro_" key) fix-k) funs0))
                       (pfar (xar-erl-param-fn-arities plist 0 nil))
                       (funs2 (if (null pfar) funs1 (put funs1 (cat "__fn_par_" key) pfar)))
-                      (is-pub (xar-str-eq2 hn "def" "defun"))
+                      (is-pub (and (not is-mac) (not (xar-def-local-p f stbl))))
                       (add-exp (and is-pub (not (has exp-seen ea-key)))))
                  (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl funs2 vars
                    (if add-exp (cons ea-key exps) exps)

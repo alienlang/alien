@@ -1199,10 +1199,10 @@
     "#[derive(Clone)]\n"
     ""))
 
-;; Return true when `stbl` records at least one dyn-used trait declaration.
+;; Return true when `stbl` records at least one dyn-used trait declaration, skipping non-name keys.
 (def- xar-t18b-stbl-has-dyn-p (stbl) -> bool
   (xar-t18b-any-p (map-keys stbl)
-    (lambda (k) (and (string-eq-at k 0 "__trait_") (not (string-eq-at k 0 "__trait_of_"))
+    (lambda (k) (and (stringp k) (string-eq-at k 0 "__trait_") (not (string-eq-at k 0 "__trait_of_"))
                      (not (string-eq-at k 0 "__trait_pascal_")) (not (string-eq-at k 0 "__trait_methods_"))
                      (xar-t18b-trait-is-dyn-p (get stbl k))))))
 

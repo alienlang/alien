@@ -6,6 +6,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- `alien-render` applies explicit module exports to `def`, `def-`, `defun` and `defun-local` declarations across all
+  nine foreign targets while annotations retain original source heads. Top-level visibility and source views stay
+  unchanged. Visibility stays in immutable renderer scope state under a non-string key that cannot collide with
+  source names. Trait/impl members and forwarders stay public regardless of module export lists.
+  Source calls named `:alien-visibility` and `_alien-visibility` remain intact in code and annotations; no added
+  symbols affect mangling or C++ forward declarations. Self-tests cover five real libraries on every foreign target
+  (skipping missing files outside the repository), exact annotation placement for `-default-` names, macro kinds,
+  empty and merged export lists, literal `*` and `:all` exports, user `defn` calls, rendered nested scopes and macros,
+  `__def_exports` structs and match bindings, and exact Erlang exports for `ml/num_cast` and cross-module impls.
 - **Lossy WebP stream functions decode every frame:** The four `vp8-decode-rgba-stream` functions of `webp_vp8_decode`
   failed with an empty error text when their SIMD core declined a frame. That happened for small pictures such as 16x16,
   with little memory in `max-bytes`, and for every picture under `ALIEN_NO_HW_MEDIA=1`. They now take the slower path over

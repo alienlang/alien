@@ -2739,7 +2739,7 @@ Rendered Alien-H/Python/JS/TS/Rust/Go/Erlang/C++20/Swift/Kotlin (plus `compact`,
   - [`al_map_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L479), [`al_vec_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L492), and [`al_list_head_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L499) cover all 6 pure stdlib helpers (`map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`; see [API Reference](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)).
   - Match Alien's strict container/index type guards, preserve `nil` map values when a key is present, and support negative vector indices.
 
-- **Truthiness ([`al_truthy`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L339) / [`alTruthy`](../tools/render/xa_render_go_forms.aln#L1323))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
+- **Truthiness ([`al_truthy`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L339) / [`alTruthy`](../tools/render/xa_render_go_forms.aln#L1324))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
 - **Floored integer division ([`al_div`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L512), [`al_mod`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L521))**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
 - **Structural equality ([`al_equal`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L430))**: Preserves structural [`equal`](api-reference.md#predicates--equality) comparisons.
 - **Negative indexing**: [`at`](api-reference.md#1-1-token-type-directed-polymorphic-operations) preserves negative-index access.
