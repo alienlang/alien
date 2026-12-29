@@ -1723,16 +1723,35 @@
       (and (fx>= m 0) (or (not (fx= (month-day-mask y m dom week nil) 0))
                           (year-has-day? months dom week y (fx+ m 1))))))
 
-  ;; Packs 50 years of the repeating Gregorian calendar into one positive fixnum.
-  (def- year-block ((months i64) (dom i64) (week i64) (base i64) (pos i64) (mask i64)) -> i64
-    (if (fx= pos 50) mask
-      (year-block months dom week base (fx+ pos 1)
-                  (if (year-has-day? months dom week (fx+ base pos) 1) (fxor mask (fxshl 1 pos)) mask))))
+  ;; Evaluate the fourteen Gregorian shapes once: five-bit representative years indexed by
+  ;; January weekday are common [6,1,2,3,9,10,5] and leap [12,24,8,20,4,16,0].
+  (def- calendar-shapes ((months i64) (dom i64) (week i64) (shape i64) (mask i64)) -> i64
+    (if (fx= shape 14) mask
+      (let* ((leap (fx>= shape 7))
+             (years (if leap 541729548 5713791014))
+             (y (fxand (fxshr years (fx* 5 (if leap (fx- shape 7) shape))) 31)))
+        (calendar-shapes months dom week (fx+ shape 1)
+                         (if (year-has-day? months dom week y 1) (fxor mask (fxshl 1 shape)) mask)))))
 
-  ;; Indexes the 400-year weekday cycle once at parse time, only for calendars that need it.
-  (def- calendar-blocks ((months i64) (dom i64) (week i64) (b i64) (acc (vec i64))) -> (vec i64)
+  ;; Carry January's weekday through 50 shape lookups; pack the next weekday above the
+  ;; 50-bit mask so the private loop returns one fixnum without a multiple-value wrapper.
+  (def- year-block ((shapes i64) (base i64) (pos i64) (wd i64) (mask i64)) -> i64
+    (if (fx= pos 50) (fxor mask (fxshl wd 50))
+      (let* ((leap (if (leap-m (fx+ base pos)) 1 0))
+             (next (fx+ wd (fx+ leap 1))))
+        (year-block shapes base (fx+ pos 1) (if (fx>= next 7) (fx- next 7) next)
+                    (if (has-bit? shapes (fx+ wd (fx* leap 7))) (fxor mask (fxshl 1 pos)) mask)))))
+
+  ;; Retain the public eight 50-bit masks. Year zero starts on Saturday; only the private
+  ;; cursor uses the upper three bits, which are stripped before storing each block.
+  (def- calendar-copy ((shapes i64) (b i64) (wd i64) (acc (vec i64))) -> (vec i64)
     (if (fx= b 8) acc
-      (calendar-blocks months dom week (fx+ b 1) (put acc b (year-block months dom week (fx* b 50) 0 0)))))
+      (let ((packed (year-block shapes (fx* b 50) 0 wd 0)))
+        (calendar-copy shapes (fx+ b 1) (fxshr packed 50) (put acc b (fxand packed 1125899906842623))))))
+
+  ;; Keep cron-build's existing call shape, so calendars that bypass the cache do no new work.
+  (def- calendar-blocks ((months i64) (dom i64) (week i64) (b i64) (acc (vec i64))) -> (vec i64)
+    (calendar-copy (calendar-shapes months dom week 0 0) b 6 acc))
 
   ;; Searches at most eight bit masks within the cycle and never visits individual years.
   (def- year-in-cycle ((blocks (vec i64)) (pos i64) (dir i64)) -> i64

@@ -584,9 +584,61 @@
          (err? (dt/date-add-months (dt/make-civildate 9999 12 31) 1)))
     "hostile duration and RFC 3339 boundaries"))
 
+;; Independent day enumeration checks the packed pattern without using the new shape cache.
+(def- shape-month-hit? ((y i64) (m i64) (d i64) (last i64) (dom i64) (week i64)) -> bool
+  (and (fx<= d last)
+       (or (and (not (fx= (fxand dom (fxshl 1 d)) 0))
+                (match (dt/day-of-week (dt/make-civildate y m d))
+                  ((res/Err _) nil)
+                  ((res/Ok w) (not (fx= (fxand week (fxshl 1 w)) 0)))))
+           (shape-month-hit? y m (fx+ d 1) last dom week))))
+
+;; Enumerates selected months using public calendar APIs, including non-leap centuries.
+(def- shape-year-hit? ((y i64) (m i64) (months i64) (dom i64) (week i64)) -> bool
+  (and (fx<= m 12)
+       (or (and (not (fx= (fxand months (fxshl 1 m)) 0))
+                (match (dt/days-in-month y m)
+                  ((res/Err _) nil)
+                  ((res/Ok last) (shape-month-hit? y m 1 last dom week))))
+           (shape-year-hit? y (fx+ m 1) months dom week))))
+
+;; Checks every bit, including both sides of each 50-year block and all fourteen year shapes.
+(def- shape-pattern? ((yp (vec i64)) (months i64) (dom i64) (week i64) (y i64)) -> bool
+  (if (fx= y 400) t
+    (let* ((b (fx/ y 50)) (pos (fxmod y 50))
+           (actual (not (fx= (fxand (at yp b) (fxshl 1 pos)) 0))))
+      (and (eq actual (shape-year-hit? y 1 months dom week))
+           (shape-pattern? yp months dom week (fx+ y 1))))))
+
+;; Reads the unchanged public record layout solely to verify the entire cached representation.
+(def- shape-schedule? ((s str)) -> bool
+  (match (dt/cron-parse s)
+    ((res/Err _) nil)
+    ((res/Ok c)
+     (let* (((v (vec i64)) (dt-as-any c))
+            ((yp (vec i64)) (dt-as-any (at v 8))))
+       (and (fx= (len yp) 8)
+            (shape-pattern? yp (at v 3) (at v 4) (fxand (at v 5) 127) 0))))))
+
+;; Sparse, dense, leap-only, and impossible weekday intersections exercise every cache branch.
+(def- shape-schedules? ((xs (list str))) -> bool
+  (or (null xs) (and (shape-schedule? (car xs)) (shape-schedules? (cdr xs)))))
+
+;; Calendar-shape reuse must preserve all 400 bits, not only the next occurrence.
+(def- calendar-shape-cases () -> str
+  (check (shape-schedules?
+           (list "0 9 */2 * MON-FRI" "30 8 */3 1,4,7,10 MON" "0 0 29 2 */2"
+                 "0 0 */30 * TUE" "0 0 13 * */6" "0 0 */31 2 SUN" "0 0 */7 * MON-FRI"
+                 "0 0 */30 2 SAT" "0 0 29 2 */7" "0 0 */29 2 SUN"
+                 "0 0 */31 JAN SUN" "0 0 */31 JAN MON" "0 0 */31 JAN TUE" "0 0 */31 JAN WED"
+                 "0 0 */31 JAN THU" "0 0 */31 JAN FRI" "0 0 */31 JAN SAT"
+                 "0 0 */31 MAR SUN" "0 0 */31 MAR MON" "0 0 */31 MAR TUE" "0 0 */31 MAR WED"
+                 "0 0 */31 MAR THU" "0 0 */31 MAR FRI" "0 0 */31 MAR SAT"))
+         "cron Gregorian shape masks"))
+
 ;; Returns the runner's success marker or the first nonempty diagnostic.
 (def main () -> str
   (let ((msg (cat (calendar-cases) (calendar-cycle -719528) (codec-cases) (overflow-cases) (cron-cases)
                   (span-append-cases) (packed-api-cases) (span-wrap-cases) (fraction-width-cases 1 100000000 10000000) (macro-boundary-cases)
-                  (forged-cron-cases) (fastpath-regress-cases) (hostile-codec-cases))))
+                  (forged-cron-cases) (fastpath-regress-cases) (hostile-codec-cases) (calendar-shape-cases))))
     (if (equal msg "") "ALL_TESTS_PASSED" (cat "FAIL: " msg))))
