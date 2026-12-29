@@ -1324,7 +1324,7 @@
 
 ;; Emit an AArch64 ACR object, with `.eh_frame` for a library: a C++ host can throw through its exports. The function that
 ;; runs top-level forms gets no FDE. A throw there ends in `std::terminate`, and does not leave the library half started.
-(def- xa-acr-a64-obj-bytes (bundle lib-p apple-p)
+(def- xa-acr-a64-obj-bytes (bundle lib-p apple-p) !try
   (let ((obj (if apple-p (xa-obj-macho-emit bundle) (xa-obj-elf-emit bundle)))
         (stop "rt_lib_run_init_on_tc"))
     (cond
@@ -1334,7 +1334,7 @@
       (t (xa-dwarf-obj-add-eh-only-but obj stop)))))
 
 ;; Validate external imports of an AArch64 ACR object bundle and emit Mach-O or ELF bytes (with opt-notes when `on-p`).
-(def- xa-acr-a64-obj-emit-fin (bundle opt-rforms0 exts td1 lib-p apple-p ffi on-p user-lfuncs modf)
+(def- xa-acr-a64-obj-emit-fin (bundle opt-rforms0 exts td1 lib-p apple-p ffi on-p user-lfuncs modf) !try
   (let* ((acr-exts (xa-air-rt-pal-ext-names-loop opt-rforms0 (list "madvise" "_exit")))
          (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle) (xa-obj-x64-str-set acr-exts (xa-obj-allowed-exts-td exts td1))))
          (obj-res (cons (xa-acr-a64-obj-bytes bundle lib-p apple-p) ffi)))
