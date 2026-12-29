@@ -13,6 +13,7 @@
 (import step_cases.live_queries :as live)
 (import step_cases.changed_rows :as changed)
 (import step_cases.state_updates :as state)
+(import step_cases.codec_full_gaps :as gaps)
 
 ;; Expand the ordered groups inline so a trap still reports main as its caller.
 (defmacro run-groups (code group &rest remaining)
@@ -40,4 +41,5 @@
               fast/test-packed-range-size-limit recovery/test-read-only-degraded
               sync/test-group-confirm-replay sync/test-sync-capacity-refusal profiles/test-core-write-item-guards
               profiles/test-vector-step-clears-meta profiles/test-vector-reply-bytes
-              fast/test-local-write-metadata state/test-state-updates))
+              fast/test-local-write-metadata state/test-state-updates
+              gaps/test-codec-full-gaps))
