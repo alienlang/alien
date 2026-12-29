@@ -7,6 +7,54 @@
 (import str :as s)
 (import audio_rt_host_helpers :only (find-tool repo-root host-alien-target expose-i64-inlines))
 
+;; Render the embedded Alien caller as separate top-level forms.
+(def- render-forms (forms) -> str
+  (if (null forms) "" (cat (format-sexp (car forms)) "\n" (render-forms (cdr forms)))))
+
+;; Exercise metadata-only FIFO initialization without allocating a maximum-size audio buffer.
+(def- init-driver () -> str
+  (let ((forms
+          '((extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+            (extern-c c-free "free" ((p c-ptr)) -> void)
+            (extern-c c-init "adsp_s_fifo_init" ((f c-ptr) (n u64) (buf u64) (cap u64) (ch u64)) -> i32)
+            ;; Success initializes the exact capacity, channel count and mask, including unsigned bit 31.
+            (def- accepts ((f int) (cap int) (ch i64)) -> bool !ffi
+              (and (fx= (c-init f 384 4096 cap ch) 0)
+                   (= (ffi-read-ptr f 0) 4096)
+                   (= (mod (ffi-read-i32 f 8) 4294967296) cap)
+                   (fx= (ffi-read-i32 f 12) ch)
+                   (= (mod (ffi-read-i32 f 16) 4294967296) (- cap 1))))
+            ;; Rejection must leave previously initialized metadata untouched.
+            (def- rejects ((f int) (n int) (buf int) (cap int) (ch i64)) -> bool !ffi
+              (and (fx= (c-init f n buf cap ch) -1)
+                   (= (ffi-read-ptr f 0) 4096) (fx= (ffi-read-i32 f 8) 8)
+                   (fx= (ffi-read-i32 f 12) 2) (fx= (ffi-read-i32 f 16) 7)))
+            ;; Test both inclusive maxima, and the lower, non-power-of-two and short-record failures.
+            (def main () -> i64 (!io !ffi)
+              (let* ((f (c-calloc 1 384))
+                     (ok (and (accepts f 2 1) (accepts f 2147483648 32) (accepts f 8 2)
+                              (rejects f 383 4096 8 2) (rejects f 384 0 8 2)
+                              (rejects f 384 4096 1 2) (rejects f 384 4096 3 2)
+                              (rejects f 384 4096 4294967296 2)
+                              (rejects f 384 4096 8 0) (rejects f 384 4096 8 33)))
+                     (rc (if ok 0 1)))
+                (c-free f) (print rc) rc)))))
+    (render-forms forms)))
+
+;; Build against the same real native archive as the reference driver, and distinguish a mismatch from a build failure.
+(def- run-init-bounds ((root str) (dir str)) -> i64 (!io !fs !exec)
+  (let ((src (sh/path-join dir "fifo_init_bounds.aln")) (bin (sh/path-join dir "fifo_init_bounds")))
+    (write-file src (init-driver))
+    (if (build-ok (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                   "-O2" "--strict-types" "--caps" "ffi,io" "--file" src "--link-exe" bin
+                                   "--link-dir" dir "--link-lib" "leaves") ""))
+      (let ((r (sh/exec-cmd (list bin) "")))
+        (cond ((and (fx= (at r 0) 0) (equal (at r 1) "0\n")) 0)
+              ((and (fx= (at r 0) 1) (equal (at r 1) "1\n"))
+               (progn (print-err "[FAIL] FIFO initializer: bounds or metadata changed") 1))
+              (t (progn (print-err (cat "[INVALID] FIFO initializer: " (at r 1) (at r 2))) 2))))
+      2)))
+
 ;; Report build failures separately from reference disagreements.
 (def- build-ok ((r (tuple i64 str str))) -> bool !io
   (or (fx= (at r 0) 0) (progn (print-err (cat "[INVALID] native_plan_ref_test: does not build: " (at r 1) (at r 2))) nil)))
@@ -34,10 +82,14 @@
               (t (progn (print-err (cat "[INVALID] native_plan_driver (" name "): exit status " (str rc) ", output " (format-sexp (at r 1)) " " (at r 2))) 2))))
       2)))
 (def- in-dir ((dir str) (names (list str))) -> (list str) (if (null names) nil (cons (sh/path-join dir (car names)) (in-dir dir (cdr names)))))
-(def- run-in ((root str) (tgt str) (dir str)) -> i64 (!io !exec)
+(def- run-in ((root str) (tgt str) (dir str)) -> i64 (!io !fs !exec)
   (if (and (leaf root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "a.o") (leaf root dir tgt "ext/audio_rt/native/adsp_shim_leaf_s.aln" "b.o") (leaf root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "c.o")
            (windows-queue root dir))
-    (let ((native (run-on root dir "leaves" (list "a.o" "b.o" "c.o")))) (if (fx= native 0) (run-on root dir "windows" (list "w.o" "b.o" "c.o")) native))
+    (let ((native (run-on root dir "leaves" (list "a.o" "b.o" "c.o"))))
+      (if (fx= native 0)
+        (let ((bounds (run-init-bounds root dir)))
+          (if (fx= bounds 0) (run-on root dir "windows" (list "w.o" "b.o" "c.o")) bounds))
+        native))
     2))
 
 ;; Entry point: 0 on pass, 1 when a group disagrees, 2 when there is no answer.

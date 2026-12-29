@@ -23,6 +23,12 @@
 (import sh :as sh)
 (import audio_rt.nodes_synth_p3 :as ns3)
 (import audio_rt.nodes_fx_p3 :as nf3)
+(import audio_rt.midi_ump :as mu)
+(import audio_rt.sched :as sc)
+(import audio_rt.eval :as ev)
+(import audio_rt.f32_exact :as fe)
+(import audio_rt_ref_helpers :only (start-ok setp poke run-block first-sample region))
+(import ml.math_pure :as mp)
 (import studio.synth_p3_common :as common)
 (import studio.synth_p3_backends :only (verify-kernel-all-backends make-SynthCase run-cross-backend-parity))
 (import studio.synth_p3_dsp :only (test-tape-sat-spec test-dsp-invariants))
@@ -30,14 +36,122 @@
 (import studio.synth_p3_midi :only (test-midi1-parser test-ump-parser test-mpe-allocator))
 (import studio.synth_p3_hotswap :only (test-worklet-hotswap))
 
+;; Build UMP headers arithmetically, independently of the decoder's shifts and masks.
+(def- ump-head ((mt i64) (op i64) (idx i64) (attr i64)) -> i64
+  (fx+ (fx* mt 268435456) (fx+ 251658240 (fx+ (fx* op 1048576) (fx+ 983040 (fx+ (fx* idx 256) attr))))))
+
+;; MT2 must preserve the upper channel, note and data bits for every channel-voice opcode.
+(def- test-mt2-fields () -> bool
+  (let* ((words (map-list (lambda ((op i64)) -> i64 (ump-head 2 op 127 127)) '(8 9 10 11 12 13 14)))
+         (events (mu/ump-parse-words words)))
+    (common/need
+      (equal events (list (mu/MidiNoteOff 15 15 127 1.0 127) (mu/MidiNoteOn 15 15 127 1.0 127)
+                          (mu/MidiPolyPress 15 15 127 1.0) (mu/MidiCC 15 15 127 1.0 127)
+                          (mu/MidiProg 15 15 127) (mu/MidiChanPress 15 15 1.0)
+                          (mu/MidiPitchBend 15 15 1.0 16383)))
+      "MT2 channel-voice fields must retain all seven data bits")))
+
+;; MT4 uses both velocity bytes, a full unsigned CC word, the program's top byte and both management flags.
+(def- test-mt4-fields () -> bool
+  (let* ((raw 4275878552)
+         (v16 4660)
+         (events (mu/ump-parse-words
+                   (list (ump-head 4 8 127 0) 305419896 (ump-head 4 9 127 0) 305419896
+                         (ump-head 4 11 74 0) raw (ump-head 4 12 0 0) 2131899478
+                         (ump-head 4 15 127 3) 0))))
+    (common/need
+      (equal events (list (mu/MidiNoteOff 15 15 127 (f64/ 4660.0 65535.0) v16)
+                          (mu/MidiNoteOn 15 15 127 (f64/ 4660.0 65535.0) v16)
+                          (mu/MidiCC 15 15 74 (f64/ (f64 raw) 4294967295.0) raw)
+                          (mu/MidiProg 15 15 127) (mu/MidiPerNoteMgmt 15 15 127 3)))
+      "MT4 velocity, CC, program and management word boundaries")))
+
+;; Make at most three opaque payload words for the packet-width fixtures.
+(def- payload-words ((count i64) (word i64)) -> (list i64)
+  (if (fx<= count 0) nil (cons word (payload-words (fx- count 1) word))))
+
+;; Check every packet width, then skip opaque payloads that themselves look like valid MT2 headers.
+(def- test-ump-widths ((mt i64) (widths (list i64))) -> bool
+  (if (null widths) t
+    (let* ((head (fx* mt 268435456)) (count (car widths))
+           (on (ump-head 2 9 127 127))
+           (payload (payload-words (fx- count 1) on)))
+      (and (common/need (fx= (mu/ump-packet-words head) count) (cat "UMP packet width MT=" (str mt)))
+           (if (member mt '(0 3 5 6 7 8 9 10 11 12 13 14 15))
+             (common/need (equal (mu/ump-parse-words (append (cons head payload) (list on)))
+                                 (list (mu/MidiNoteOn 15 15 127 1.0 127)))
+                          (cat "UMP opaque payload must not become events MT=" (str mt)))
+             t)
+           (test-ump-widths (fx+ mt 1) (cdr widths))))))
+
+;; MT2 opcodes 7 and 15 and an incomplete MT4 emit nothing; realtime includes the exact 0xF8 boundary.
+(def- test-ump-boundaries () -> bool
+  (let ((on (ump-head 2 9 127 127)) (rt 284688384))
+    (and (test-mt2-fields) (test-mt4-fields)
+         (test-ump-widths 0 '(1 1 1 2 2 4 1 1 2 2 2 3 3 4 4 4))
+         (common/need (equal (mu/ump-parse-words (list rt on))
+                             (list (mu/MidiRealtime 248) (mu/MidiNoteOn 15 15 127 1.0 127)))
+                      "UMP realtime clock must preserve the following packet")
+         (common/need (null (mu/ump-parse-words (list (ump-head 2 7 127 127) (ump-head 2 15 127 127)
+                                                    (ump-head 4 2 127 0) 0 (ump-head 4 9 127 0))))
+                      "Unsupported and truncated UMP packets must not emit events")
+         (common/need (and (f64= (mu/midi2-vel16-norm 65536) 0.0)
+                           (f64= (mu/midi2-u32-norm 4294967296) 0.0)
+                           (f64= (mu/midi2-u32-norm -1) 1.0)
+                           (f64= (mu/midi1-pb14-norm 16383) 1.0))
+                      "MIDI normalizers must mask only their documented word widths"))))
+
+;; Find shipped constant images by name, rather than relying on their order in a program.
+(def- constant-values ((xs (list sc/ConstInit)) (name str)) -> (list ev/Val)
+  (cond
+    ((null xs) (error (cat "missing synth constant " name)))
+    ((equal (sc/constinit-region (car xs)) name)
+     (sc/constinit-values (car xs)))
+    (t (constant-values (cdr xs) name))))
+
+;; All eight voice pan pairs span 0.25..0.75, with exact f32 rounding and unit pair sums.
+(def- test-pan-pairs ((xs (list ev/Val)) (voice i64)) -> bool
+  (if (fx= voice 8) (common/need (null xs) "pan image has exactly sixteen samples")
+    (let ((right (f64+ 0.25 (f64/ (f64 voice) 14.0))))
+      (and (common/need (equal (car xs) (ev/VF (fe/f32-round (f64- 1.0 right)))) "voice left pan gain")
+           (common/need (equal (cadr xs) (ev/VF (fe/f32-round right))) "voice right pan gain")
+           (test-pan-pairs (cddr xs) (fx+ voice 1))))))
+
+;; The stored half-band polyphase coefficients must match the public 31-tap FIR specification.
+(def- test-polyphase ((xs (list ev/Val)) (spec (list f64))) -> bool
+  (if (null xs) t
+    (and (common/need (equal (car xs) (ev/VF (fe/f32-round (car spec)))) "tape production FIR differs from specification")
+         (test-polyphase (cdr xs) (cddr spec)))))
+
+;; Pin analytic constant endpoints and the DC blocker's signed one-step recurrence in both profiles.
+(def- test-synth-images ((fm sc/Program) (wt sc/Program) (gran sc/Program) (tape sc/Program)) -> bool
+  (let* ((hann (constant-values (sc/program-consts gran) "gr_hann"))
+         (atlas (ns3/wt-default-atlas))
+         (expected (fe/f32-round (mp/sin (f64- 1.5707963267948966 1.4))))
+         (st (poke (setp tape (start-ok tape 48000) (list (cons 1 0.0))) "tp_dc" 4 '(1.0 -0.5 0.0 0.0)))
+         (out (run-block tape st '((0.0) (0.0)) 1)))
+    (and (test-pan-pairs (constant-values (sc/program-consts fm) "fm_pan") 0)
+         (test-pan-pairs (constant-values (sc/program-consts wt) "wt_pan") 0)
+         (common/need (and (fx= (len hann) 256) (equal (car hann) (ev/VF 0.0))
+                           (equal (nth 255 hann) (ev/VF 0.0))) "grain Hann window must close at both endpoints")
+         (common/need (and (fx= (len atlas) 2048) (f64= (nth 1856 atlas) expected)) "metallic atlas quarter-cycle sample")
+         (test-polyphase (constant-values (sc/program-consts tape) "hb_c") (nf3/tape-sat-hb31-coeffs))
+         (common/need (and (f64= (first-sample out 0) (fe/f32-round 0.995))
+                           (f64= (first-sample out 1) (fe/f32-round -0.4975))
+                           (f64= (f64-vec-ref (region (sc/schedout-state out) "tp_dc") 4) (first-sample out 0)))
+                      "tape DC blocker must decay signed stored output by 0.995"))))
+
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((pfm (ns3/fm4-synth-program t))      (ufm (ns3/fm4-synth-program nil))
+  (let* ((_ump (test-ump-boundaries))
+         (pfm (ns3/fm4-synth-program t))      (ufm (ns3/fm4-synth-program nil))
          (pwt (ns3/wt-synth-program t))       (uwt (ns3/wt-synth-program nil))
          (pgr (ns3/granular-program t))       (ugr (ns3/granular-program nil))
          (pzd (nf3/zdf-ladder-program t))     (uzd (nf3/zdf-ladder-program nil))
          (ptp (nf3/tape-sat-program t))       (utp (nf3/tape-sat-program nil))
          (psh (nf3/shimmer-delay-program t))  (ush (nf3/shimmer-delay-program nil))
+         (_images-f (test-synth-images pfm pwt pgr ptp))
+         (_images-u (test-synth-images ufm uwt ugr utp))
          (_v1 (verify-kernel-all-backends "fm4_synth" pfm ufm))
          (_v2 (verify-kernel-all-backends "wt_synth" pwt uwt))
          (_v3 (verify-kernel-all-backends "granular" pgr ugr))

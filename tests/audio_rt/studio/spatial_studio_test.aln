@@ -410,7 +410,7 @@
         (_ (error "expected VI")))
       (error "missing region o"))))
 
-;; Pure-IR verification of §4.2 exact binary32 `wrap_pi`, signed `round_half_away_i32`, and `hypot_safe(0,0)==+0.0f`.
+;; Pure-IR verification of section 4.2 exact binary32 `wrap_pi`, signed `round_half_away_i32`, and `hypot_safe(0,0)==+0.0f`.
 (def- test-spatial-math-ir () -> i64 !io
   (let* ((mk-u (lambda ((bits i64)) -> ir/Expr (ir/XF32 bits)))
          ;; wrap_pi exact boundary checks: 0x40490FDA -> 0x40490FDA, 0x40490FDB -> 0xC0490FDB,
@@ -430,7 +430,7 @@
                    "hypot_safe(-0,-0) must be +0.0f"))
          ;; NaN coordinate guard in game.sfx_spatial
          (_10 (need (fx= (gsp/az-deg-to-ring-idx (f64/ 0.0 0.0) 24) 0) "az-deg-to-ring-idx(NaN) must return 0")))
-    (print "  [OK] spatial math IR: wrap_pi ±pi cut, +/- half-away ties, hypot_safe(+0.0f), NaN az guard")
+    (print "  [OK] spatial math IR: wrap_pi +/-pi cut, +/- half-away ties, hypot_safe(+0.0f), NaN az guard")
     0))
 
 ;; Find index of peak magnitude sample in f64-vec v.
@@ -1249,9 +1249,38 @@
   (need (and (pv-core-refuses 0) (pv-core-refuses 3) (not (pv-core-refuses 1)) (not (pv-core-refuses 2)))
         "PV core must refuse channel counts other than 1 and 2"))
 
+;; Missing delay regions are failures, not unchecked list accesses.
+(def- delay-count ((rs (list ir/Region)) (name str)) -> i64
+  (cond ((null rs) 0)
+        ((equal (ir/region-name (car rs)) name) (ir/region-count (car rs)))
+        (t (delay-count (cdr rs) name))))
+
+;; At 96 kHz a 30 ms delay plus 15 ms depth must echo past the old 4096-sample ring.
+(def- test-chorus-rate-capacity () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((p (nst/chorus-program 96000 nil))
+         (regions (ir/kernel-regions (sc/program-kernel p))))
+    (need (and (fx= (delay-count regions "dl_l") 8192) (fx= (delay-count regions "dl_r") 8192))
+          "96 kHz chorus must retain the full 45 ms stereo delay span")
+    (sh/with-temp-dir "adsp_chorus_96k"
+      (lambda ((dir str)) -> bool
+        (let* ((driver (trace/build-driver dir "x86-64-linux"))
+               (bin (trace/native-kernel dir driver "c11" p))
+               (params (list (cons 0 0.05) (cons 1 15.0) (cons 2 30.0) (cons 3 0.0) (cons 4 1.0)))
+               (bs (series 35 (lambda ((b i64)) -> trace/Block
+                     (trace/make-Block 128 (if (fx= b 0) params nil)
+                       (stereo (series 128 (lambda ((i i64)) -> f64
+                                 (if (and (fx= b 0) (fx= i 0)) 1.0 0.0)) nil)))) nil))
+               (os (trace/trace-outputs (trace/trace-native dir (list bin) "plain" p 96000 nil (list bs)) bs 0)))
+          ;; The right LFO starts at cos(0)=1; 0.05 Hz moves the echo by less than 0.2 frame.
+          (need (and (f64= (f64-vec-ref (cdr (nth 31 os)) 127) 0.0)
+                     (f64> (f64-vec-ref (cdr (nth 33 os)) 96) 0.8)
+                     (f64= (f64-vec-ref (cdr (nth 33 os)) 97) 0.0))
+                "96 kHz chorus impulse must echo at frame 4320, not wrap or clamp at 4095"))))))
+
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((_m (test-spatial-math-ir))
+  (let* ((_rate (test-chorus-rate-capacity))
+         (_m (test-spatial-math-ir))
          (_pc (test-pv-core-chans))
          (_h (test-hrir-and-game-bridge))
          (_a (test-atan2-edge-cases))

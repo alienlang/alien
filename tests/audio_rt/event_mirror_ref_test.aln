@@ -9,6 +9,45 @@
 (import sh :as sh)
 (import str :as s)
 (import audio_rt_host_helpers :only (find-tool repo-root))
+(import audio_rt.os_media_bridge :as bridge)
+(import os.media :as osm)
+
+;; Construct an otherwise-valid publication so each invalid field is checked in isolation.
+(def- snapshot ((seq i64) (boot i64) (sensor i64) (sid i64) (session i64) (power i64) (display i64)
+                (expiry i64) (valid bool) (rail bool)) -> bridge/PermitShmSnapshot
+  (bridge/make-permitshmsnapshot seq boot sensor sid session power display expiry 1 valid rail))
+
+;; Reject each independently malformed publication without requiring a host JavaScript engine.
+(def- invalid-snapshots ((xs (list bridge/PermitShmSnapshot)) (ident osm/SampleIdentity)) -> bool
+  (or (null xs)
+      (and (not (bridge/os-media-snapshot-valid-p (car xs) ident 100 20))
+           (invalid-snapshots (cdr xs) ident))))
+
+;; A mirrored permit must be a committed even publication, match the sample identity and cover the whole block.
+(def- test-permit-snapshot () -> bool
+  (let* ((mic (osm/SENSOR-MIC))
+         (ident (osm/make-sampleidentity 11 17 0 13 14 15 0 0 100 19))
+         (good (snapshot 2 11 mic 13 14 15 17 120 t t))
+         (bad (list (snapshot 3 11 mic 13 14 15 17 120 t t)
+                    (snapshot 2 12 mic 13 14 15 17 120 t t)
+                    (snapshot 2 11 (fx+ mic 1) 13 14 15 17 120 t t)
+                    (snapshot 2 11 mic 12 14 15 17 120 t t)
+                    (snapshot 2 11 mic 13 13 15 17 120 t t)
+                    (snapshot 2 11 mic 13 14 14 17 120 t t)
+                    (snapshot 2 11 mic 13 14 15 16 120 t t)
+                    (snapshot 2 11 mic 13 14 15 17 119 t t)
+                    (snapshot 2 11 mic 13 14 15 17 120 nil t)
+                    (snapshot 2 11 mic 13 14 15 17 120 t nil)))
+         (top 4503599627370495)
+         (limit (snapshot 2 11 mic 13 14 15 17 top t t)))
+    (and (bridge/os-media-snapshot-valid-p good ident 100 20)
+         (bridge/os-media-snapshot-valid-p good ident 100 19)
+         (invalid-snapshots bad ident)
+         (not (bridge/os-media-snapshot-valid-p good ident 100 21))
+         (not (bridge/os-media-snapshot-valid-p good ident 100 0))
+         (not (bridge/os-media-snapshot-valid-p good ident -1 20))
+         (bridge/os-media-snapshot-valid-p limit ident (fx- top 20) 20)
+         (not (bridge/os-media-snapshot-valid-p limit ident (fx- top 19) 20)))))
 
 ;; The program for node. Its argument is the directory of the modules.
 (def- program () -> str
@@ -99,9 +138,11 @@
 
 ;; Entry point: 0 on pass.
 (def main () -> i64 (!io !fs-ro !exec)
-  (if-some (node (find-tool "node"))
+  (if (not (test-permit-snapshot))
+    (progn (print-err "[FAIL] event_mirror_ref_test: permit publication identity, seqlock or block expiry") 1)
+    (if-some (node (find-tool "node"))
     (let* ((web (sh/path-join (repo-root) "ext/audio_rt/web"))
            (r (sh/exec-cmd (list node "--input-type=module" "-" web) (program))))
       (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "OK")) 0
         (progn (print-err (cat "[FAIL] event_mirror_ref_test: " (at r 1) (at r 2))) 1)))
-    (progn (print "[SKIP] event_mirror_ref_test: node not found") 0)))
+      (progn (print "[SKIP] event_mirror_ref_test: node not found") 0))))
