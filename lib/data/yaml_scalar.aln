@@ -7,7 +7,7 @@
           normalize-tag yaml-f64-eq?
           parse-int-slice classify-core-slice
           scan-fast-dquote scan-fast-dquote-at scan-fast-squote scan-fast-block-scalar scan-fast-flow-plain
-          scan-dq-swar scan-pnl-swar yblk-hash16 yline-hash512 scan-fast-quoted-nl
+          scan-dq-swar scan-pnl-swar yblk-hash16 yline-hash512 scan-fast-quoted-nl scan-folded
           scan-and-intern-key scan-and-classify-plain check-coll-tag
           push-spaces-loop ascii-plain-safe? emit-map-key!
           fast-skip-lines normalize-cr-to-lf skip-sp1 skip-flow-sp
@@ -15,12 +15,12 @@
           tab-coll-at? rest-of-line-empty? skip-doc-ends-loop fast-doc-prefix
           slice-eq-fast? same-slice-eq? find-nl-swar hash-slice-128 extract-shape-pfx indent-lt-mi? scan-flow-uint
           YShape make-yshape yshape-mi yshape-slen yshape-pfx yshape-ks yshape-cmask yshape-free
-          rev-small map-keys-fwd kvs-has? key-in-prefix? prefix-keys-map fbm-dup-step dup-smap-step
+          rev-small map-keys-fwd kvs-has? fbm-dup-step dup-smap-step uniq-count uniq-map
           at-doc-start-pos? at-doc-end-pos? at-doc-marker-pos? push-str-max!
           push-seq-work push-map-work assoc-yval
           peek-key-kind-raw parse-block-props-ml-raw extract-json-keys
           clamp-limit clamp-range fill-rev-vec rev-prepend
-          kvs-find kvs-replace kvs->map materialize-from-map drop-merge fold-all-merges)
+          find-eq kvs-find kvs-replace kvs->map materialize-from-map drop-merge fold-all-merges)
   (import result :as res)
   (import json_scan :as jscan)
   (import data.yaml_lex :as lex)
@@ -625,17 +625,30 @@
       (if (fx>= p2 0) (values txt (if (and (fx< p2 n) (fx= (byte s p2) 10)) (fx+ p2 1) (fast-tail-ok? s p2 n)))
         (bind (err txt p2 _ls) (lex/scan-quoted s p p n mi q j)
           (values txt (if (fx> (len err) 0) -1 (fast-tail-ok? s p2 n)))))))
+  ;; Lets the general scanner read a block scalar that the fast one leaves: folded text with deeper lines, '+' chomping, and
+  ;; header comments. The parent column is mi or mi - 1, so what would tell them apart returns ("", -1): an indent digit, or
+  ;; text at most mi deep.
+  (def- scan-blk ((s str) (p i64) (n i64) (mi i64)) -> (values str i64)
+    (let ((nl (find-nl-swar s p n)) (h (if (fx<= (fx+ p 4) n) (fxxor (bytes-u16-at s (fx+ p 1)) 12336) 0)))
+      (if (or (fx< nl 0) (fx< (fxand h 255) 10) (fx< (fxshr h 8) 10)) (values "" -1)
+        (bind (_e cind) (lex/detect-block-indent s (fx+ nl 1) n t mi 0)
+          (if (fx<= cind mi) (values "" -1)
+            (bind (err txt p2 _ls) (lex/scan-block-scalar s p p n t (fx- mi 1)) (values txt (if (fx> (len err) 0) -1 p2))))))))
   ;; Direct quoted (`"` / `'`) or block (`|` / `>`) scalar scanner for a value nested under column mi. Returns
   ;; (values text next-ls), or ("", -1) to send every error and unusual form to the general parser.
   (def- scan-fast-quoted-nl ((s str) (p1 i64) (n i64) (b1 i64) (mi i64)) -> (values str i64)
     (if (or (fx= b1 124) (fx= b1 62))
       (bind (txt nx) (scan-fast-block-scalar s p1 n mi)
         (let ((k (fx- (len txt) 1)))
-          (values (if (and (fx>= k 0) (fx= (byte txt k) 10) (fx= (byte s (fx+ p1 1)) 45)) (sub txt 0 k) txt) nx)))
+          (if (fx< nx 0) (scan-blk s p1 n mi) (values (if (and (fx>= k 0) (fx= (byte txt k) 10) (fx= (byte s (fx+ p1 1)) 45)) (sub txt 0 k) txt) nx))))
       (let ((j (if (fx= b1 34) (lex/dq-stop s (fx+ p1 1) n 8) (lex/sq-stop s (fx+ p1 1) n))))
         (if (and (fx< (fx+ j 1) n) (fx= (byte s j) b1) (fx= (byte s (fx+ j 1)) 10))
           (values (sub s (fx+ p1 1) j) (fx+ j 2))
           (finish-fast-quoted s p1 n b1 mi j)))))
+  ;; Reads a plain value at p that goes on below its line, at more than mi columns, as the general parser does. Such text
+  ;; joins its lines with blanks, so it is always a string. Returns (values text next-ls), or a next-ls of -1 for one line.
+  (def- scan-folded ((s str) (p i64) (n i64) (mi i64)) -> (values str i64)
+    (bind (err txt p2 ls2) (lex/scan-plain-block s p -1 n t mi) (values txt (if (or (fx> (len err) 0) (fx< ls2 0)) -1 (fast-tail-ok? s p2 n)))))
   ;; Static 64-space string for zero-allocation block indentation slices.
   (def- spaces64 () -> str "                                                                ")
   ;; Appends n ASCII spaces onto sb in 64-byte slices (caller checks remaining budget).
@@ -762,11 +775,8 @@
   ;; Returns t when key k already appears in a small ordered mapping list kvs.
   (def- (kvs-has? v) ((kvs (list (pair str v))) (k str)) -> bool
     (cond ((null kvs) nil) ((equal (car (car kvs)) k) t) (t (kvs-has? (cdr kvs) k))))
-  ;; Returns t when key k appears within the first cnt entries of kvs (O(1) stack for small mappings).
-  (def- (key-in-prefix? v) ((kvs (list (pair str v))) (k str) (cnt i64)) -> bool
-    (cond ((or (fx<= cnt 0) (null kvs)) nil) ((equal (car (car kvs)) k) t) (t (key-in-prefix? (cdr kvs) k (fx- cnt 1)))))
-  ;; Inserts the first cnt keys of kvs into map acc when promoting duplicate checking from linear scan to HAMT.
-  (def- (prefix-keys-map v) ((kvs (list (pair str v))) (cnt i64) (acc (map str bool))) -> (map str bool)
+  ;; Adds the first cnt keys of kvs to the unique map acc when duplicate checking gives up on its table.
+  (def- (prefix-keys-map v) ((kvs (list (pair str v))) (cnt i64) (acc (!map str bool))) -> (!map str bool)
     (if (or (fx<= cnt 0) (null kvs)) acc (prefix-keys-map (cdr kvs) (fx- cnt 1) (put acc (car (car kvs)) t))))
   ;; Hashes every byte of s in 4-byte windows; it is not seeded, so the probe cap below bounds crafted collisions.
   (def- key-hash ((s str) (i i64) (n i64) (h i64)) -> i64
@@ -782,35 +792,50 @@
               ((or (eq e k) (equal e k)) (vec-make 0 nil))
               (t (seen-add! tb k (fxand (fx+ i 1) m) (fx- lim 1)))))))
   ;; Inserts k with a 32-probe cap, propagating the duplicate or collision sentinel through promotion and rehashing.
-  (def- seen-put! ((tb (!vec (? str))) (k str)) -> (!vec (? str))
+  (def- seen-put! ((tb (!vec (? str))) (k str) (salt i64)) -> (!vec (? str))
     (if (fx<= (len tb) 2) tb
-      (let ((m (fx- (len tb) 1))) (seen-add! tb k (fxand (fxshr (key-hash k 0 (len k) (len k)) 16) m) 32))))
+      (let ((m (fx- (len tb) 1))) (seen-add! tb k (fxand (fxshr (key-hash k 0 (len k) (fxxor (len k) salt)) 16) m) 32))))
   ;; Copies live keys from old[i..] into tb; old is borrowed here because its owner has already given it up.
   (def- seen-rehash! ((old (vec (? str))) (i i64) (tb (!vec (? str)))) -> (!vec (? str))
     (if (fx>= i (len old)) tb
-      (let ((e (vec-ref old i))) (seen-rehash! old (fx+ i 1) (if (null e) tb (seen-put! tb e))))))
+      (let ((e (vec-ref old i))) (seen-rehash! old (fx+ i 1) (if (null e) tb (seen-put! tb e 0))))))
   ;; Adds the keys of kvs to tb when a block mapping outgrows its linear duplicate scan.
   (def- (seen-fill! v) ((kvs (list (pair str v))) (tb (!vec (? str)))) -> (!vec (? str))
-    (if (null kvs) tb (seen-fill! (cdr kvs) (seen-put! tb (car (car kvs))))))
+    (if (null kvs) tb (seen-fill! (cdr kvs) (seen-put! tb (car (car kvs)) 0))))
   ;; Checks a mapping key with a small linear scan, then a mutable table that quadruples at half load. The
-  ;; first cnt entries of kvs are the previous keys (the emitter presizes its table, so it skips the scan);
-  ;; callers own the seeded-map state because uniqueness cannot ride inside a values return.
-  (def- (fbm-dup-step v) ((kstr str) (kvs (list (pair str v))) (cnt i64) (seen (!vec (? str))) (smap (? (map str bool)))) -> (!vec (? str))
+  ;; first cnt entries of kvs are the previous keys. After a 2-slot result callers go on with dup-smap-step; they own its
+  ;; map because uniqueness cannot ride inside a values return.
+  (def- (fbm-dup-step v) ((kstr str) (kvs (list (pair str v))) (cnt i64) (seen (!vec (? str)))) -> (!vec (? str))
     (let ((sz (len seen)))
       (cond
         ((fx< sz 2)
          (cond
            ((kvs-has? kvs kstr) (vec-make 0 nil))
            ((fx< cnt 16) seen)
-           (t (seen-put! (seen-fill! kvs (vec-make 256 nil)) kstr))))
-        ((fx= sz 2) (if (and (not (null smap)) (has smap kstr)) (vec-make 0 nil) seen))
-        ((fx> (fxshl (fx+ cnt 1) 1) sz) (seen-put! (seen-rehash! seen 0 (vec-make (fxshl sz 2) nil)) kstr))
-        (t (seen-put! seen kstr)))))
-  ;; Advances the seeded-map side of duplicate checking once the table gives up: the first cnt keys of kvs
-  ;; plus kstr convert to a map (nil when kstr repeats one), and an existing map simply gains kstr.
-  (def- (dup-smap-step v) ((smap (? (map str bool))) (kvs (list (pair str v))) (cnt i64) (kstr str)) -> (? (map str bool))
-    (if (not (null smap)) (put smap kstr t)
-      (let ((m (prefix-keys-map kvs cnt (map)))) (if (has m kstr) nil (put m kstr t)))))
+           (t (seen-put! (seen-fill! kvs (vec-make 256 nil)) kstr 0))))
+        ((fx= sz 2) seen)
+        ((fx> (fxshl (fx+ cnt 1) 1) sz) (seen-put! (seen-rehash! seen 0 (vec-make (fxshl sz 2) nil)) kstr 0))
+        (t (seen-put! seen kstr 0)))))
+  ;; Advances the seeded-map side of duplicate checking once the table gives up: an existing map gains kstr, and an empty one
+  ;; first takes the cnt keys of kvs. The result holds cnt + 1 keys unless kstr repeats one.
+  (def- (dup-smap-step v) ((smap (!map str bool)) (kvs (list (pair str v))) (cnt i64) (kstr str)) -> (!map str bool)
+    (put (if (fx= (len smap) 0) (prefix-keys-map kvs cnt smap) smap) kstr t))
+  ;; Counts the leading entries of a mapping with distinct keys, of which kvs drops the cnt known ones, by adding their keys to
+  ;; a unique map with the seeded runtime hash.
+  (def- (uniq-map v) ((kvs (list (pair str v))) (cnt i64) (m (!map str bool))) -> i64
+    (if (null kvs) cnt (let (((m1 (!map str bool)) (put m (car (car kvs)) t))) (if (fx= (len m1) cnt) cnt (uniq-map (cdr kvs) (fx+ cnt 1) m1)))))
+  ;; Chains the hashes of all keys of kvs into one digest.
+  (def- (keys-hash v) ((kvs (list (pair str v))) (h i64)) -> i64
+    (if (null kvs) h (let ((k (car (car kvs)))) (keys-hash (cdr kvs) (key-hash k 0 (len k) (fxxor h (len k)))))))
+  ;; Counts like uniq-map with a cheaper table of cap slots, at least twice the entries of head. Keys crafted to exhaust the
+  ;; probes of the plain table meet one salted by the digest of all keys, and keys that exhaust that one too go to uniq-map.
+  (def- (uniq-count v) ((head (list (pair str v))) (kvs (list (pair str v))) (cnt i64) (seen (!vec (? str))) (cap i64) (salt i64)) -> i64
+    (if (null kvs) cnt
+      (let* (((s1 (!vec (? str))) (seen-put! seen (car (car kvs)) salt)) (sz (len s1)))
+        (cond ((fx= sz 0) cnt)
+              ((not (fx= sz 2)) (uniq-count head (cdr kvs) (fx+ cnt 1) s1 cap salt))
+              ((fx= salt 0) (uniq-count head head 0 (vec-make cap nil) cap (fxor (keys-hash head 0) 1)))
+              (t (uniq-map head 0 (map)))))))
   ;; Returns t when p starts a column-0 YAML document start marker (`---`).
   (def- at-doc-start-pos? ((s str) (p i64) (ls i64) (n i64)) -> bool
     (and (fx= p ls) (lex/doc-marker-at? s p n 45)))
@@ -891,12 +916,14 @@
   (def- skip-sp1 ((s str) (pos i64) (n i64)) -> i64
     (if (and (fx< pos n) (fx= (byte s pos) 32))
       (if (and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) 32)) (lex/skip-spaces-idx s (fx+ pos 2) n) (fx+ pos 1)) pos))
-  ;; Skips spaces and line breaks between flow tokens; a column-0 document marker returns n, so callers bail for the exact error.
+  ;; Skips blanks and line breaks between flow tokens; a column-0 document marker returns n, so callers bail for the exact error.
   (def- skip-flow-sp ((s str) (p i64) (n i64)) -> i64 (if (fx>= p n) p
       (let ((b (byte s p)))
-        (cond ((and (fx= b 32) (or (fx>= (fx+ p 1) n) (let ((c (byte s (fx+ p 1)))) (and (not (fx= c 32)) (not (fx= c 10)))))) (fx+ p 1))
-              ((or (fx= b 32) (fx= b 10)) (let ((p1 (lex/skip-spaces-idx s p n)))
-                 (if (and (fx< p1 n) (fx= (byte s p1) 10)) (let ((q (fx+ p1 1))) (if (and (fx< q n) (let ((c (byte s q))) (and (or (fx= c 45) (fx= c 46)) (lex/doc-marker-at? s q n c)))) n (skip-flow-sp s q n))) p1))) (t p)))))
+        (cond ((fx> b 32) p) ((and (fx= b 32) (or (fx>= (fx+ p 1) n) (fx> (byte s (fx+ p 1)) 32))) (fx+ p 1))
+              ((fx= b 10)
+               (let ((q (fx+ p 1)))
+                 (if (and (fx< q n) (let ((c (byte s q))) (and (or (fx= c 45) (fx= c 46)) (lex/doc-marker-at? s q n c)))) n (skip-flow-sp s q n))))
+              (t (let ((q (if (fx= b 32) (lex/skip-spaces-idx s p n) (lex/skip-hspace-idx s p n)))) (if (fx= q p) p (skip-flow-sp s q n))))))))
   ;; Verifies only optional spaces and `#` comment follow p before '\n'/EOF; returns next line start or -1.
   (def- fast-tail-ok? ((s str) (p i64) (n i64)) -> i64
     (cond
@@ -979,6 +1006,9 @@
       (let ((v (ys-erase n)))
         (cond ((> v hi) hi) ((< v lo) lo) (t v)))
       fallback))
+  ;; Returns the second half of the first of at most k pairs whose first half is the object x itself, or nil.
+  (def (find-eq v w) ((x v) (ps (list (pair v w))) (k i64)) -> (? w)
+    (cond ((or (null ps) (fx= k 0)) nil) ((eq (car (car ps)) x) (cdr (car ps))) (t (find-eq x (cdr ps) (fx- k 1)))))
   ;; Looks up key k in small pair list kvs (len <= 16), returning its value or nil.
   (def (kvs-find v) ((kvs (list (pair str v))) (k str)) -> (? v)
     (cond ((null kvs) nil) ((equal (car (car kvs)) k) (cdr (car kvs))) (t (kvs-find (cdr kvs) k))))
