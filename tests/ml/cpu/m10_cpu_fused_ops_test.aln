@@ -908,7 +908,13 @@
     (assert-close "standalone sum_sq" v (list 14.25) 0.0)
     (free-all! sess (list hx h))))
 
+;; POSIX single-quote escapes a path for sh scripts.
+(def- sh-squote ((p str)) -> str
+  (cat "'" (strx/replace-all p "'" "'\\''") "'"))
+
 ;; Builds a launcher that runs rt-bin against ext/ml/mock_libcuda.c; returns "" when cc is missing.
+;; The launcher is a POSIX shell wrapper (ALIEN_ML_ALLOW_MOCK/ALIEN_ML_CUDA_LIB + exec), so no
+;; embedded C driver is compiled for it.
 (def- build-mock-cuda-launcher! ((tmpdir str) (rt-bin str)) -> str (!fs !fs-ro !exec !try)
   (let ((cc (sh/which "cc")))
     (if (not (stringp cc))
@@ -920,27 +926,10 @@
              (r1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
                                     "-Iext/ml" "-o" so "ext/ml/mock_libcuda.c" (sh/path-join tmpdir "mock_libcuda_fs.o")) ""))
              (_c1 (assert-true (cat "build mock_libcuda.so: " (at r1 2)) (fx= (at r1 0) 0)))
-             (c-path (sh/path-join tmpdir "mock_launch.c"))
              (bin (sh/path-join tmpdir "mock_launch"))
-             (src (cat "#define _POSIX_C_SOURCE 200809L
-#include <stdlib.h>
-#include <unistd.h>
-"
-                       "int main(int argc, char **argv) {
-    (void)argc;
-"
-                       "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);
-"
-                       "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" so "\", 1);
-"
-                       "    argv[0] = \"" rt-bin "\";
-    execv(\"" rt-bin "\", argv);
-    return 127;
-}
-"))
-             (_w (sh/write-atomic c-path src 384))
-             (r2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin c-path) "")))
-        (assert-true (cat "build mock launcher: " (at r2 2)) (fx= (at r2 0) 0))
+             (src (cat "#!/bin/sh\nexec /usr/bin/env ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" (sh-squote so)
+                       " " (sh-squote rt-bin) " \"$@\"\n"))
+             (_w (assert-true "write mock launcher" (sh/write-atomic bin src 448))))
         bin))))
 
 ;; CUDA sessions (mock libcuda) reject every CPU_* verb with ERR_INVALID_ARG and leak nothing.
