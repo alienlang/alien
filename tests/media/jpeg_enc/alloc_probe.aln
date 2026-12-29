@@ -1,0 +1,56 @@
+;;; tests/media/jpeg_enc/alloc_probe.aln -- Allocation probe for the public JPEG encode entries.
+;;;
+;;; Each exported case encodes one picture through a public entry point and returns
+;;; JPEG_ALLOC_OK when the bytes come back. tests/run_pkg_test.aln (run-jpeg-enc-alloc-guard)
+;;; builds this file once at -O2 with the default nursery and runs every case in its own
+;;; process with --gc-stats, requiring ALLOC_BYTES under a bound that the portable encoder
+;;; cannot meet: rewriting encode-opts-inner or encode-optimal to call the portable encoder
+;;; instead of the row kernels allocates the portable strips and fails the bound.
+;;; Compile with `--strict-types --caps none`.
+
+(import result :as res)
+(import image :as img)
+(import jpeg_enc :as je)
+(import jpeg_enc.common :as h)
+(import jpeg_fdct :as fdct)
+
+;; A 512x256 RGB picture of random bytes: a row of 512 RGB pixels has 1,536 bytes,
+;; and there are 256 rows, so the row kernels take all three entries below.
+(def- pic () -> img/Image (h/make-rand-img 512 256 3 768))
+
+;; A 512x256 picture encoded through public jpeg-encode-opts with optimized tables.
+(def jpeg-alloc-opts-opt () -> str
+  (match (je/jpeg-encode-opts (pic) (je/jpeg-enc-opts 90 'y420 t 0 16777216))
+    ((res/Ok s) (if (fx> (len s) 0) "JPEG_ALLOC_OK" (error (cat "jpeg-alloc-opts-opt: empty JPEG"))))
+    ((res/Err e) (error (cat "jpeg-alloc-opts-opt: " e)))))
+
+;; A 2048x2048 gradient RGB picture encoded through public jpeg-encode-opts with the
+;; standard tables. At this size the large pixel vector lands in large-object space, so
+;; ALLOC_BYTES measures the encoder alone, and the portable path allocates over twice
+;; as much (the stream strips) as the row kernel path.
+(def jpeg-alloc-opts-std () -> str
+  (match (je/jpeg-encode-opts (h/make-grad-img 2048 2048 3) (je/jpeg-enc-opts 90 'y420 nil 0 67108864))
+    ((res/Ok s) (if (fx> (len s) 0) "JPEG_ALLOC_OK" (error (cat "jpeg-alloc-opts-std: empty JPEG"))))
+    ((res/Err e) (error (cat "jpeg-alloc-opts-std: " e)))))
+
+;; Whether this machine runs the row kernels, asked of the kernel itself and not of the
+;; encoder: one gray block with quantizers of 1 is done or not. The allocation guard runs
+;; the bounds below only when this case reports JPEG_KERNELS=1.
+(def- kernels? () -> bool
+  (let* ((q (i64-vec-make 64 1)) (etab (fdct/build-r5-enc-tab-u8 q q 1 (fdct/zz-to-nat-vec) (u8-vec-make 0 0)))
+         ((t0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 8192 0) 0 4160) 4 8192) 28 2048))
+         ((t1 !u8-vec) (u8-vec-png-unfilter-row 15 4 t0 8 (u8-vec-make 64 0) 0 etab 0 1)))
+    (fx= (u8-vec-u32-at t1 56) 1)))
+
+;; Reports JPEG_KERNELS=1 when the row kernels run on this machine, JPEG_KERNELS=0 else.
+(def jpeg-alloc-kernels () -> str (if (kernels?) "JPEG_KERNELS=1" "JPEG_KERNELS=0"))
+
+;; A 512x256 picture encoded through public jpeg-encode-optimal.
+(def jpeg-alloc-optimal () -> str
+  (match (je/jpeg-encode-optimal (pic) 90 16777216)
+    ((res/Ok s) (if (fx> (len s) 0) "JPEG_ALLOC_OK" (error (cat "jpeg-alloc-optimal: empty JPEG"))))
+    ((res/Err e) (error (cat "jpeg-alloc-optimal: " e)))))
+
+;; Runs every case in one process (bounds are checked per case by tests/run_pkg_test.aln).
+(def main () -> str
+  (jpeg-alloc-kernels) (jpeg-alloc-opts-opt) (jpeg-alloc-opts-std) (jpeg-alloc-optimal) "JPEG_ALLOC_OK")

@@ -25,16 +25,16 @@
          "         (dat (if (fx> scan-n 0) (bytes-from-tvec (u8-vec-make scan-n 0) 0 scan-n) \"\")))\n"
          "    (cat (jb2 255 216) dqt sof dht-dc dht-ac sos dat (jb2 255 217))))\n"))
 
-  ;; Runs one fresh-instance --wasm-max-pages 512 (32 MiB) JPEG probe on native + Node + Bun.
+  ;; Runs one fresh-instance --wasm-max-pages 512 (32 MiB) JPEG probe, built with flags, on native + Node + Bun.
   (def- run-jpeg-512-case ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))
-                           (tag str) (imps str) (expr str)) -> i64 (!io !fs !fs-ro !exec)
+                           (flags (list str)) (tag str) (imps str) (expr str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((wasi-src (sh/path-join tmp (cat tag "_nat.aln")))
            (web-src (sh/path-join tmp (cat tag "_web.aln")))
            (wasm (sh/path-join tmp (cat tag "_web.wasm")))
            (_ (write-file wasi-src (wasi-probe-src tag imps expr)))
            (_ (write-file web-src (web-probe-src tag imps expr)))
            (nat (run-native-probe alien tmp tag wasi-src))
-           (b (build-wasm-strict alien "wasm32-web" "512" "ffi" web-src wasm (list "-O2"))))
+           (b (build-wasm-strict alien "wasm32-web" "512" "ffi" web-src wasm flags)))
       (cond
         ((fx= (len nat) 0) (progn (print (cat "[FAIL] jpeg 512p native ref " tag " failed")) 1))
         ((not (= (at b 0) 0)) (progn (print (cat "[FAIL] jpeg 512p build " tag ": " (s/trim (cat (at b 2) (at b 1))))) 1))
@@ -54,9 +54,11 @@
          "((res/Ok d) (let* ((im (jd/jpegdecoded-image d)) (b (img/image-bytes im))) "
          "(cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b))))))))"))
 
-  ;; Runs all 5 tight 512-page (32 MiB) JPEG decode & encode admission checks per Wave 10 Addendum Section 5.5.
+  ;; Runs all 6 tight 512-page (32 MiB) JPEG decode & encode admission checks: 5 per Wave 10 Addendum Section 5.5, and an
+  ;; 8 megapixel gray picture whose tokens the encoder does not keep.
   (def run-jpeg-w10-512-checks ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((dec-imps (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as jd)\n" (jpeg-synth-prelude)))
+    (let* ((o2 (list "-O2"))
+           (dec-imps (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as jd)\n" (jpeg-synth-prelude)))
            (e-ref (cat "(let* ((o3m (jd/jpeg-opts (img/image-limits 4096 4096 8388608 3145728) nil)) "
                        "(o32 (jd/jpeg-opts (img/image-limits 4096 4096 8388608 33554432) nil)) "
                        "(chk-e (lambda ((r (res/Result jd/JpegDecoded str)) (want str)) "
@@ -85,10 +87,14 @@
            (e-enc-ref (cat "(let* ((im (match (img/image-make 64 64 3 8 (je-fill (u8-vec-make 12288 0) 0 12288 20261210)) ((res/Ok x) x) ((res/Err e) (error e)))) "
                            "(opts (je/jpeg-enc-opts 95 'y444 nil 0 1024))) "
                            "(match (je/jpeg-encode-opts im opts) ((res/Ok _) (error \"expected-err\")) "
-                           "((res/Err e) (if (equal e \"jpeg: encoded output exceeds max-output-bytes\") e (error e)))))")))
+                           "((res/Err e) (if (equal e \"jpeg: encoded output exceeds max-output-bytes\") e (error e)))))"))
+           (e-enc-wide (cat "(match (img/image-make 8192 1024 1 8 (u8-vec-make 8388608 128)) ((res/Err e) (error e)) "
+                            "((res/Ok im) (match (je/jpeg-encode-portable im 97 67108864) ((res/Err e) (error e)) "
+                            "((res/Ok jpg) (cat (str (len jpg)) \":\" (psha jpg))))))")))
       (gate-sum 0
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_base_1024x960" dec-imps (jpeg-512-dec-expr "1024 960 17 nil 11520")))
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_prog_720x640" dec-imps (jpeg-512-dec-expr "720 640 34 t 1350")))
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_dec_refusals" dec-imps e-ref))
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_enc_640x480" enc-imps e-enc-ok))
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_enc_refusal" enc-imps e-enc-ref))))))
+        (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_base_1024x960" dec-imps (jpeg-512-dec-expr "1024 960 17 nil 11520")))
+        (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_prog_720x640" dec-imps (jpeg-512-dec-expr "720 640 34 t 1350")))
+        (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_dec_refusals" dec-imps e-ref))
+        (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_enc_640x480" enc-imps e-enc-ok))
+        (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_enc_refusal" enc-imps e-enc-ref))
+        (stage (run-jpeg-512-case alien tmp js node-st bun-st (list "-O1" "--wasm-compact") "jpeg_512_enc_8192x1024" enc-imps e-enc-wide))))))

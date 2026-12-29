@@ -20,7 +20,7 @@
           jpegencopts-with-quality jpegencopts-with-subsampling
           jpegencopts-with-optimize-huffman jpegencopts-with-restart-interval
           jpegencopts-with-max-output-bytes
-          jpeg-encode jpeg-encode-fast jpeg-encode-opts jpeg-encode-optimal jpeg-encode-portable
+          jpeg-encode jpeg-encode-fast jpeg-encode-opts jpeg-encode-optimal jpeg-encode-portable jpeg-encode-direct jpeg-encode-opts-route
           jpeg-encode-raw jpeg-encode-fast-raw
           jpeg-encode-u8 jpeg-encode-fast-u8 jpeg-encode-u8-opts
           jpeg-encode-opts-par jpeg-encode-par jpeg-encode-fast-par
@@ -310,14 +310,6 @@
                        (hv (fill-huffval! k5 0 m (i64-vec-make m 0))))
                   (jpeg-enc-validate-dht bits hv is-ac)))))))))
 
-  ;; Runs Pass 1 strip-by-strip to collect DC/AC frequency histograms, then builds optimized DHTs and emits Pass 2 reusing the single strip buffer in-place (zero second strip allocation).
-  (def- pass1-and-emit! ((cfg jc/EncCfg) (my i64) (mcu-idx i64) (strip !u8-vec) (hst !i64-vec)) -> (res/Result str str)
-    (if (or (fx>= my (jc/cfg-mcu-rows cfg)) (not (fx= (i64-vec-ref hst 128) 0)))
-      (jc/emit-jpeg cfg (build-opt-huff-set cfg hst) strip)
-      (let* (((s1 !u8-vec) (jc/prep-cfg-strip! cfg my strip))
-             ((h1 !i64-vec) (jc/count-mcu-row! cfg s1 my mcu-idx hst)))
-        (pass1-and-emit! cfg (fx+ my 1) (fx+ mcu-idx (jc/cfg-mcu-cols cfg)) s1 h1))))
-
   ;; Builds the tables of a scan with tab, from k on: 0 luma DC, 1 luma AC, 2 chroma DC, 3 chroma AC. Stops at the first
   ;; error. Gray (n = 2) never builds the chroma tables and has the luma pair in their slots. acc holds the finished tables,
   ;; latest first, as the record of the shards, which do not import this module.
@@ -351,71 +343,77 @@
           (build-opt-huff hst (fx+ off (fx+ (fxshl ac 9) (fxshl (fxand k 2) 7))) (fx= ac 1))))
       (tab-count cfg) 0 nil))
 
-  ;; Builds 2-pass Annex K.2 optimized Huffman tables from Pass 1 frequency histogram hst.
-  (def- build-opt-huff-set ((cfg jc/EncCfg) (hst i64-vec)) -> (res/Result jc/HuffSet str)
-    (if (fx= (i64-vec-ref hst 128) 2)
-      (jc/je-err "jpeg: internal coefficient range invariant violated")
-      (build-opt-huff-4 cfg hst 144)))
+  ;; Maps a 1,024-entry Pass 1 histogram to Huffman tables: optimal when opt, else Annex K without reading it.
+  (def- huff-builder ((cfg jc/EncCfg) (opt bool)) -> (fn (i64-vec) (res/Result jc/HuffSet str))
+    (if opt
+      (lambda ((k i64-vec)) -> (res/Result jc/HuffSet str) (build-opt-huff-4 cfg k 0))
+      (lambda ((_ i64-vec)) -> (res/Result jc/HuffSet str) (resolve-std-huff cfg))))
+
+  ;; Both passes of encode-opt-direct up to the last token.
+  (def- encode-opt-out ((cfg jc/EncCfg)) -> !u8-vec
+    (let* ((tbu (jr/r5-opt-tokens cfg)) (err (u8-vec-u32-at tbu 24)))
+      (if (not (fx= err 0))
+        (jr/err-out err)
+        (let ((mhist (jc/tok-hist tbu)))
+          (jr/emit-opt-direct cfg (build-opt-huff-4 cfg mhist 0) mhist tbu)))))
 
   ;; Fast 2-pass R5 encoder with optimal Huffman tables. Returns (Err "") to fall back.
   (def- encode-opt-direct ((cfg jc/EncCfg)) -> (res/Result str str)
-    (match (jr/r5-opt-tokens cfg)
-      ((res/Err e) (jc/je-err e))
-      ((res/Ok tbu)
-       (let ((mhist (jr/r5-tok-hist tbu)))
-         (jr/emit-opt-direct cfg (build-opt-huff-4 cfg mhist 0) mhist tbu)))))
+    (jc/finish-jpeg-out! (encode-opt-out cfg)))
 
-  ;; Encodes an admitted cfg with optimized Huffman tables and without the R5 direct encoders. It never reaches the
-  ;; Annex K tables, so the full Wasm bundle does not link them.
+  ;; Encodes an admitted cfg with optimized Huffman tables and without the R5 direct encoders. It never reaches the Annex K
+  ;; tables, so the full Wasm bundle does not link them.
   (def- encode-cfg-opt ((cfg jc/EncCfg)) -> (res/Result str str)
-    (let ((cfg1 (jc/ensure-cat-lut cfg)))
-      (if (jc/bounded-cfg? cfg1)
-        (let* ((br (jc/encode-band-worker cfg1 0 (jc/cfg-mcu-rows cfg1) t)) (err (i32-vec-ref (jc/bandres-toks br) 2)))
-          (if (fx= err 0)
-            (jc/emit-toks-jpeg cfg1 (build-opt-huff-4 cfg1 (jc/bandres-hist br) 0) (jc/bandres-toks br))
-            (jc/scan-err err)))
-        (let (((h0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 1168 0) 132 (jc/cfg-dri cfg1))
-                                          133 (fx* (jc/cfg-mcu-cols cfg1) (jc/cfg-mcu-rows cfg1)))))
-          (pass1-and-emit! cfg1 0 0 (fdct/make-strip-buf (jc/cfg-sub cfg1) (jc/cfg-pad-w cfg1)) h0)))))
+    (jc/encode-portable cfg (lambda ((k i64-vec)) -> (res/Result jc/HuffSet str) (build-opt-huff-4 cfg k 0))))
 
-  ;; Encodes an admitted cfg with the standard Annex K tables and without the R5 direct encoders.
-  (def- encode-cfg-std ((cfg jc/EncCfg)) -> (res/Result str str)
-    (let ((cfg1 (jc/ensure-cat-lut cfg)))
-      (if (jc/bounded-cfg? cfg1)
-        (let* ((toks (jc/bandres-toks (jc/encode-band-worker cfg1 0 (jc/cfg-mcu-rows cfg1) nil))) (err (i32-vec-ref toks 2)))
-          (if (fx= err 0) (jc/emit-toks-jpeg cfg1 (resolve-std-huff cfg1) toks) (jc/scan-err err)))
-        (jc/emit-jpeg cfg1 (resolve-std-huff cfg1) (fdct/make-strip-buf (jc/cfg-sub cfg1) (jc/cfg-pad-w cfg1))))))
+  ;; The direct encoder for cfg with optimized Huffman tables, or (Err "") when the portable one has to do it.
+  (def- direct-opt ((cfg jc/EncCfg)) -> (res/Result str str)
+    (if (jr/direct? cfg t) (encode-opt-direct cfg) (jc/je-err "")))
 
-  ;; Encodes cfg with optimized Huffman tables: 2-pass R5 flt=15 (dri=0) when the geometry allows, else portable.
-  (def- encode-opt ((cfg jc/EncCfg)) -> (res/Result str str)
-    (let ((sub (jc/cfg-sub cfg)) (w16 (fxand (jc/cfg-w cfg) 15)))
-      (match (if (and (fx= (jc/cfg-dri cfg) 0) (fx>= (jc/cfg-max-out cfg) 4096)
-                      (or (eq sub 'gray) (and (eq sub 'y420) (or (fx= w16 0) (fx> w16 8)))))
-               (encode-opt-direct cfg)
-               (jc/je-err ""))
-        ((res/Ok bs) (res/Ok bs))
-        ((res/Err e0) (if (fx> (len e0) 0) (jc/je-err e0) (encode-cfg-opt cfg))))))
+  ;; The direct encoder for cfg with the Annex K tables, or (Err "") when the portable one has to do it.
+  (def- direct-std ((cfg jc/EncCfg)) -> (res/Result str str)
+    (if (jr/direct? cfg nil) (jr/encode-fast-direct cfg (resolve-std-huff cfg)) (jc/je-err "")))
 
-  ;; Encodes cfg with the Annex K tables: single-pass R5 flt=15 (dri=0) when the geometry allows, else portable.
-  (def- encode-std ((cfg jc/EncCfg)) -> (res/Result str str)
-    (let ((sub (jc/cfg-sub cfg)) (w16 (fxand (jc/cfg-w cfg) 15)))
-      (match (if (and (fx= (jc/cfg-dri cfg) 0) (fx>= (jc/cfg-max-out cfg) 4096)
-                      (or (not (eq sub 'y420)) (fx= w16 0) (fx> w16 8)))
-               (jr/encode-fast-direct cfg (resolve-std-huff cfg))
-               (jc/je-err ""))
-        ((res/Ok bs) (res/Ok bs))
-        ((res/Err e0) (if (fx> (len e0) 0) (jc/je-err e0) (encode-cfg-std cfg))))))
+  ;; True for the (Err "") of a direct encoder that asks for a fallback.
+  (def- fallback? ((r (res/Result str str))) -> bool
+    (match r ((res/Err e) (fx= (len e) 0)) (_ nil)))
+
+  ;; Encodes cfg with optimized Huffman tables: 2-pass R5 flt=15 where direct? allows it, else portable. The route is
+  ;; 0 when the direct encoder ran, 1 when the portable one did.
+  (def- encode-opt-route ((cfg jc/EncCfg)) -> (values (res/Result str str) i64)
+    (let ((r (direct-opt cfg))) (if (fallback? r) (values (encode-cfg-opt cfg) 1) (values r 0))))
+
+  ;; Encodes cfg with the Annex K tables: single-pass R5 flt=15 where direct? allows it, else portable. The route is
+  ;; 0 when the direct encoder ran, 1 when the portable one did.
+  (def- encode-std-route ((cfg jc/EncCfg)) -> (values (res/Result str str) i64)
+    (let ((r (direct-std cfg)))
+      (if (fallback? r) (values (jc/encode-stream (jc/ensure-cat-lut cfg) (huff-builder cfg nil)) 1) (values r 0))))
 
   ;; Validated configuration of image and options.
   (def- opts-enccfg ((im img/Image) (opts JpegEncOpts)) -> (res/Result jc/EncCfg str)
     (jc/image-enccfg im (jpegencopts-subsampling opts) (jpegencopts-quality opts) (jpegencopts-restart-interval opts)
                      (jpegencopts-max-output-bytes opts)))
 
+  ;; Validates config and encodes an 8-bit Gray8 or RGB8 Image into a Baseline DCT JPEG bitstream, with the route (0 direct,
+  ;; 1 portable) that jpeg-encode-opts took.
+  (def- encode-opts-inner-route ((im img/Image) (opts JpegEncOpts)) -> (values (res/Result str str) i64)
+    (match (opts-enccfg im opts)
+      ((res/Err e) (values (jc/je-err e) 1))
+      ((res/Ok cfg) (if (jpegencopts-optimize-huffman opts) (encode-opt-route cfg) (encode-std-route cfg)))))
+
   ;; Validates config and encodes an 8-bit Gray8 or RGB8 Image into a Baseline DCT JPEG bitstream.
   (def- encode-opts-inner ((im img/Image) (opts JpegEncOpts)) -> (res/Result str str)
+    (bind ((r (res/Result str str)) (tag i64)) (encode-opts-inner-route im opts) r))
+
+  ;; Internal/test helper: jpeg-encode-opts without its fallback, (Err "") when the portable encoder would do the work.
+  (def jpeg-encode-direct ((im img/Image) (opts JpegEncOpts)) -> (res/Result str str)
     (match (opts-enccfg im opts)
       ((res/Err e) (jc/je-err e))
-      ((res/Ok cfg) (if (jpegencopts-optimize-huffman opts) (encode-opt cfg) (encode-std cfg)))))
+      ((res/Ok cfg) (if (jpegencopts-optimize-huffman opts) (direct-opt cfg) (direct-std cfg)))))
+
+  ;; Internal/test helper: jpeg-encode-opts with the route it took, 0 when a direct encoder ran and 1 otherwise.
+  (def jpeg-encode-opts-route ((im img/Image) (opts JpegEncOpts)) -> (values (res/Result str str) i64)
+    (encode-opts-inner-route im opts))
 
   ;; jpeg-encode-opts with 'auto subsampling, optimized Huffman and no restarts, for targets where the R5 direct
   ;; encoders always bail (Wasm32): same bytes and errors, and tree-shaking drops those encoders.
@@ -433,7 +431,7 @@
   (def- encode-optimal ((im img/Image) (quality i64) (max-out i64)) -> (res/Result str str)
     (match (jc/image-enccfg im 'auto quality 0 max-out)
       ((res/Err e) (jc/je-err e))
-      ((res/Ok cfg) (encode-opt cfg))))
+      ((res/Ok cfg) (bind ((r (res/Result str str)) (tag i64)) (encode-opt-route cfg) r))))
 
   ;; jpeg-encode-opts with 'auto subsampling, optimized Huffman and no restarts: same bytes and errors, and
   ;; tree-shaking drops the one-pass encoders and the Annex K tables.
@@ -507,12 +505,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Parallel single-image and wave-bounded batch JPEG encoder (pmap-vec, bit-exact)
   ;; ---------------------------------------------------------------------------
-
-  ;; Maps a 1,024-entry Pass 1 histogram to Huffman tables: optimal when opt, else Annex K without reading it.
-  (def- huff-builder ((cfg jc/EncCfg) (opt bool)) -> (fn (i64-vec) (res/Result jc/HuffSet str))
-    (if opt
-      (lambda ((hst i64-vec)) -> (res/Result jc/HuffSet str) (build-opt-huff-4 cfg hst 0))
-      (lambda ((_ i64-vec)) -> (res/Result jc/HuffSet str) (resolve-std-huff cfg))))
 
   ;; Parallel Baseline DCT JPEG encoder with explicit JpegEncOpts and thread count (100% bit-identical to jpeg-encode-opts).
   (def jpeg-encode-opts-par ((im img/Image) (opts JpegEncOpts) (threads i64)) -> (res/Result str str)
