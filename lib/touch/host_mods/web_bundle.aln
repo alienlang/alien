@@ -10,6 +10,19 @@
   (export strip-js-comments minify-glue-js minify-css
           bundle-core-js-checked bundle-core-js-checked-opts
           bundle-core-js-sources bundle-core-js-slim rewrite-core-imports)
+  ;; Byte at index i of s, or 0 when i >= n.
+  (def- byte-or0 ((s str) (i i64) (n i64)) -> i64 (if (fx< i n) (byte s i) 0))
+  ;; Return src verbatim when from is 0, else flush trailing src[from..n) and materialize sb.
+  (def- finish-fold ((sb !strbuf) (src str) (from i64) (n i64)) -> str
+    (if (fx= from 0) src (strbuf-to-str (strbuf-push-slice! sb src from n))))
+  ;; Flush src[from..i) followed by replacement val into sb.
+  (def- push-fold! ((sb !strbuf) (src str) (from i64) (i i64) (val str)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-slice! sb src from i) val))
+  ;; Join lines with LF using a linear !strbuf.
+  (def- join-lines ((xs (list str))) -> str (join-lines-loop xs t (strbuf-new 256)))
+  ;; Trimmed slice src[pos..nl) (or src[pos..n) when nl < 0), skipping sub on whole-string lines.
+  (def- cursor-line ((src str) (pos i64) (nl i64) (n i64)) -> str
+    (let ((end (if (fx< nl 0) n nl))) (str-trim (if (and (fx= pos 0) (fx= end n)) src (sub src pos end)))))
   ;; Template-literal parity after a line that starts in state in-tmpl; a line without a backtick keeps it.
   (def- tmpl-after ((ln str) (in-tmpl bool)) -> bool
     (if (fx< (bytes-find-byte ln 0 96) 0) in-tmpl (wlex/scan-backticks ln 0 in-tmpl 0)))
@@ -30,7 +43,8 @@
   ;; True when string s begins with prefix pfx.
   (def- str-starts-with ((s str) (pfx str)) -> bool (and (fx<= (len pfx) (len s)) (string-eq-at s 0 pfx)))
   ;; True when string s ends with suffix sfx.
-  (def- str-ends-with ((s str) (sfx str)) -> bool (and (fx<= (len sfx) (len s)) (string-eq-at s (fx- (len s) (len sfx)) sfx)))
+  (def- str-ends-with ((s str) (sfx str)) -> bool
+    (let ((ns (len s)) (nx (len sfx))) (and (fx<= nx ns) (string-eq-at s (fx- ns nx) sfx))))
   ;; Return byte offset of first occurrence of needle in s, or -1 if absent.
   (def- str-index-of ((s str) (needle str)) -> i64 (string-find s needle 0))
   ;; True when needle appears anywhere inside s.
@@ -66,7 +80,7 @@
     (if (null xs) "" (join-nonempty-loop xs sep t (strbuf-new 256))))
   ;; True when a trimmed line is empty or a // comment.
   (def- blank-line? ((tln str)) -> bool
-    (if (fx< (len tln) 2) (fx= (len tln) 0) (fx= (bytes-u16-at tln 0) 12079)))
+    (let ((n (len tln))) (if (fx< n 2) (fx= n 0) (fx= (bytes-u16-at tln 0) 12079))))
   ;; Emit kept lines directly, without allocating a second list of lines.
   (def- strip-lines-loop ((lines (list str)) (in-tmpl bool) (first bool) (sb !strbuf)) -> str
     (if (null lines) (strbuf-to-str sb)
@@ -119,31 +133,22 @@
                   (t (res/Err (cat "web_bundle: unsupported export form: " ln)))))))))))
   ;; Check whether every named identifier in "{ a, b }" exists in the provider's export map.
   (def- check-named-bindings ((names (list str)) (avail (map str bool)) (mname str)) -> (res/Result bool str)
-    (if (null names)
-      (res/Ok t)
+    (if (null names) (res/Ok t)
       (let ((nm (str-trim (car names))))
         (cond
           ((equal nm "") (check-named-bindings (cdr names) avail mname))
-          ((>= (str-index-of nm " as ") 0)
-           (res/Err (cat "web_bundle: aliased named import unsupported: " nm)))
-          ((not (has avail nm))
-           (res/Err (cat "web_bundle: missing export " nm " from am_web_" mname)))
+          ((>= (str-index-of nm " as ") 0) (res/Err (cat "web_bundle: aliased named import unsupported: " nm)))
+          ((not (has avail nm)) (res/Err (cat "web_bundle: missing export " nm " from am_web_" mname)))
           (t (check-named-bindings (cdr names) avail mname))))))
   ;; Map internal module name to compact single-token IIFE identifier.
   (def- mod-var ((mname str)) -> str
     (cond
-      ((equal mname "protocol") "_p")
-      ((equal mname "codec") "_c")
-      ((equal mname "measure") "_m")
-      ((equal mname "native") "_n")
-      ((equal mname "gestures") "_g")
-      ((equal mname "reconciler") "_r")
-      ((equal mname "host") "_h")
-      (t (cat "__m_" mname))))
+      ((equal mname "protocol") "_p") ((equal mname "codec") "_c") ((equal mname "measure") "_m")
+      ((equal mname "native") "_n") ((equal mname "gestures") "_g") ((equal mname "reconciler") "_r")
+      ((equal mname "host") "_h") (t (cat "__m_" mname))))
   ;; Drop unused "AM" from named imports of ./am_web_codec.mjs when AM.<X> was fully folded away.
   (def- prune-unused-am-names ((names (list str)) (keep-am bool) (acc (list str))) -> (list str)
-    (if (null names)
-      (reverse acc)
+    (if (null names) (reverse acc)
       (let ((nm (str-trim (car names))))
         (if (or (equal nm "") (and (not keep-am) (equal nm "AM")))
           (prune-unused-am-names (cdr names) keep-am acc)
@@ -241,18 +246,21 @@
   (def- add-top-lines ((tops (list str)) (seen (map str bool)) (acc (list str))) -> (pair (map str bool) (list str))
     (if (null tops) (cons seen acc)
       (let ((p (add-top-cands (top-decl-names (car tops)) seen acc))) (add-top-lines (cdr tops) (car p) (cdr p)))))
-  ;; Collect non-public top-level module decls (>= 3 chars, single or comma-separated const/function/class at depth 0)
-  ;; to include alongside internal IIFE exports in slim mangling.
-  (def- collect-top-decls-loop ((lines (list str)) (in-tmpl bool) (depth i64)
-                                (seen (map str bool)) (acc (list str)))
-      -> (pair (map str bool) (list str))
-    (if (null lines) (cons seen acc)
+  ;; Single-pass variant collecting both global mangle candidates and per-module top-level decls in identical order.
+  (def- collect-top-decls-both ((lines (list str)) (in-tmpl bool) (depth i64)
+                                (seen (map str bool)) (acc (list str))
+                                (dseen (map str bool)) (dacc (list str)))
+      -> (pair (pair (map str bool) (list str)) (pair (map str bool) (list str)))
+    (if (null lines) (cons (cons seen acc) (cons dseen dacc))
       (let* ((raw (car lines))
-             (tln (str-trim raw))
              (nxt-t (tmpl-after raw in-tmpl))
-             (nd (fx+ depth (if in-tmpl 0 (wlex/line-brace-delta raw))))
-             (next-p (if (and (not in-tmpl) (= depth 0)) (add-top-cands (top-decl-names tln) seen acc) (cons seen acc))))
-        (collect-top-decls-loop (cdr lines) nxt-t nd (car next-p) (cdr next-p)))))
+             (nd (fx+ depth (if in-tmpl 0 (wlex/line-brace-delta raw)))))
+        (if (and (not in-tmpl) (fx= depth 0))
+          (let* ((nms (top-decl-names (str-trim raw)))
+                 (p1 (add-top-cands nms seen acc))
+                 (p2 (add-top-cands nms dseen dacc)))
+            (collect-top-decls-both (cdr lines) nxt-t nd (car p1) (cdr p1) (car p2) (cdr p2)))
+          (collect-top-decls-both (cdr lines) nxt-t nd seen acc dseen dacc)))))
   ;; Collect non-public internal IIFE export names (> 2 chars) without duplicates.
   (def- add-mangle-cands ((names (list str)) (seen (map str bool)) (acc (list str)))
       -> (pair (map str bool) (list str))
@@ -263,62 +271,57 @@
           (add-mangle-cands (cdr names) (put seen nm t) (cons nm acc))))))
   ;; True when '(' at lp closes onto '{' (ignoring whitespace/newlines), identifying a method/getter/setter def.
   (def- skip-ws-nl ((src str) (i i64)) -> i64
-    (let ((n (len src)))
-      (if (>= i n) i
-        (let ((c (byte src i)))
-          (if (or (= c 32) (= c 9) (= c 10) (= c 13))
-            (skip-ws-nl src (fx+ i 1))
-            i)))))
+    (if (>= i (len src)) i
+      (let ((c (byte src i)))
+        (if (or (= c 32) (= c 9) (= c 10) (= c 13)) (skip-ws-nl src (fx+ i 1)) i))))
   (def- method-def-after? ((src str) (lp i64)) -> bool
     (let ((rp (find-param-close src (fx+ lp 1))))
-      (if (< rp 0) t
-        (let ((k (skip-ws-nl src (fx+ rp 1))))
-          (and (< k (len src)) (= (byte src k) 123))))))
+      (if (< rp 0) t (let ((k (skip-ws-nl src (fx+ rp 1)))) (and (< k (len src)) (= (byte src k) 123))))))
   ;; Mark any candidate name appearing as a non-AM property (.nm), object key (nm:),
   ;; method/getter/setter definition, user shorthand property ({nm}), or inside a template literal as unsafe.
   ;; Scans raw user module bodies (excluding generated IIFE const{...}=_x / return{...} wrappers) so
   ;; user-authored `{ helper }` shorthands are always preserved even when `helper` is exported.
-  (def- scan-unsafe-mangle ((src str) (i i64) (cands (map str bool)) (filt str) (bits i64)
+  (def- scan-unsafe-mangle ((src str) (n i64) (i i64) (cands (map str bool)) (filt str) (bits i64)
                             (bad (map str bool)) (prev-c i64) (kw i64) (ctrl-depth i64)
-                            (after-ctrl bool) (tern i64) (dstack (list (pair i64 i64)))) -> (map str bool)
-    (let ((n (len src)))
-      (if (fx>= i n) bad
-        (let ((c (byte src i)))
-          (case (wlex/cls c)
-            ((40 41)
-             (let* ((w (wlex/name-id src i n)) (j (fxshr w 6)) (kc (fxand w 63))
-                    (bad2 (if (not (wlex/maybe-name? filt src i j)) bad
-                            (let ((id (sub src i j)))
-                              (if (and (has cands id) (mangle-unsafe-at? src i j n prev-c kw tern (and (pairp dstack) (fx= (car (car dstack)) 123))))
-                                (put bad id t) bad)))))
-               (scan-unsafe-mangle src j cands filt bits bad2 97 kc ctrl-depth nil tern dstack)))
-            ((43 45) (scan-unsafe-mangle src (fx+ i 1) cands filt bits bad prev-c kw ctrl-depth after-ctrl tern dstack))
-            (46 (scan-unsafe-mangle src (wlex/scan-quoted-end src (fx+ i 1) c) cands filt bits bad c 0 ctrl-depth nil tern dstack))
-            (47
-             (let ((j (wlex/scan-template-end src (fx+ i 1) 0)))
-               (scan-unsafe-mangle src j cands filt bits (mark-words src i j cands bits bad) c 0 ctrl-depth nil tern dstack)))
+                            (after-ctrl bool) (tern i64) (dstack (list i64))) -> (map str bool)
+    (if (fx>= i n) bad
+      (let ((c (byte src i)))
+        (case (wlex/cls c)
+          (40
+           (let* ((w (wlex/name-id src i n)) (j (fxshr w 6)) (kc (fxand w 63))
+                  (bad2 (if (or (fx< (fx- j i) 3) (not (wlex/maybe-name? filt src i j))) bad
+                          (let ((id (sub src i j)))
+                            (if (and (has cands id) (mangle-unsafe-at? src i j n prev-c kw tern (and (pairp dstack) (fx= (fxshr (car dstack) 28) 123))))
+                              (put bad id t) bad)))))
+             (scan-unsafe-mangle src n j cands filt bits bad2 97 kc ctrl-depth nil tern dstack)))
+          (41 (scan-unsafe-mangle src n (wlex/ident-run src (fx+ i 1) n) cands filt bits bad 97 0 ctrl-depth nil tern dstack))
+          ((43 45) (scan-unsafe-mangle src n (fx+ i 1) cands filt bits bad prev-c kw ctrl-depth after-ctrl tern dstack))
+          (46 (scan-unsafe-mangle src n (wlex/scan-quoted-end src (fx+ i 1) c) cands filt bits bad c 0 ctrl-depth nil tern dstack))
+          (47
+           (let ((j (wlex/scan-template-end src (fx+ i 1) 0)))
+             (scan-unsafe-mangle src n j cands filt bits (mark-words src i j cands bits bad) c 0 ctrl-depth nil tern dstack)))
             (48
-             (let ((nxt (if (fx< (fx+ i 1) n) (byte src (fx+ i 1)) 0)))
+             (let ((nxt (byte-or0 src (fx+ i 1) n)))
                (cond
-                 ((fx= nxt 47) (scan-unsafe-mangle src (wlex/skip-line-cmt src (fx+ i 2)) cands filt bits bad prev-c kw ctrl-depth after-ctrl tern dstack))
-                 ((fx= nxt 42) (scan-unsafe-mangle src (wlex/skip-blk-cmt src (fx+ i 2)) cands filt bits bad prev-c kw ctrl-depth after-ctrl tern dstack))
+                 ((fx= nxt 47) (scan-unsafe-mangle src n (wlex/skip-line-cmt src (fx+ i 2)) cands filt bits bad prev-c kw ctrl-depth after-ctrl tern dstack))
+                 ((fx= nxt 42) (scan-unsafe-mangle src n (wlex/skip-blk-cmt src (fx+ i 2)) cands filt bits bad prev-c kw ctrl-depth after-ctrl tern dstack))
                  ((wlex/kw-regex? prev-c kw after-ctrl)
-                  (scan-unsafe-mangle src (wlex/scan-regex-end src (fx+ i 1) nil) cands filt bits bad 1 0 ctrl-depth nil tern dstack))
-                 (t (scan-unsafe-mangle src (fx+ i 1) cands filt bits bad c 0 ctrl-depth nil tern dstack)))))
+                  (scan-unsafe-mangle src n (wlex/scan-regex-end src (fx+ i 1) nil) cands filt bits bad 1 0 ctrl-depth nil tern dstack))
+                 (t (scan-unsafe-mangle src n (fx+ i 1) cands filt bits bad c 0 ctrl-depth nil tern dstack)))))
             (52
-             (let ((nxt (if (fx< (fx+ i 1) n) (byte src (fx+ i 1)) 0))
-                   (nxt2 (if (fx< (fx+ i 2) n) (byte src (fx+ i 2)) 0)))
-               (cond
-                 ((fx= nxt 63) (scan-unsafe-mangle src (fx+ i 2) cands filt bits bad 63 0 ctrl-depth nil tern dstack))
-                 ((and (fx= nxt 46) (not (wlex/digit-byte? nxt2))) (scan-unsafe-mangle src (fx+ i 2) cands filt bits bad 46 0 ctrl-depth nil tern dstack))
-                 (t (scan-unsafe-mangle src (fx+ i 1) cands filt bits bad 63 0 ctrl-depth nil (fx+ tern 1) dstack)))))
-            (53 (scan-unsafe-mangle src (fx+ i 1) cands filt bits bad c 0 ctrl-depth nil (if (fx> tern 0) (fx- tern 1) 0) dstack))
-            ((54 56)
-             (scan-unsafe-mangle src (fx+ i 1) cands filt bits bad c 0 (if (fx= c 40) (paren-depth ctrl-depth kw) ctrl-depth) nil 0 (cons (cons c tern) dstack)))
-            ((55 57)
-             (scan-unsafe-mangle src (fx+ i 1) cands filt bits bad c 0 (if (and (fx= c 41) (fx> ctrl-depth 0)) (fx- ctrl-depth 1) ctrl-depth)
-                                 (and (fx= c 41) (fx= ctrl-depth 1)) (if (null dstack) 0 (cdr (car dstack))) (if (null dstack) nil (cdr dstack))))
-            (else (scan-unsafe-mangle src (fx+ i 1) cands filt bits bad (if (fx< c 128) c 97) 0 ctrl-depth nil tern dstack)))))))
+             (let ((nxt (byte-or0 src (fx+ i 1) n))
+                   (nxt2 (byte-or0 src (fx+ i 2) n)))
+             (cond
+               ((fx= nxt 63) (scan-unsafe-mangle src n (fx+ i 2) cands filt bits bad 63 0 ctrl-depth nil tern dstack))
+               ((and (fx= nxt 46) (not (wlex/digit-byte? nxt2))) (scan-unsafe-mangle src n (fx+ i 2) cands filt bits bad 46 0 ctrl-depth nil tern dstack))
+               (t (scan-unsafe-mangle src n (fx+ i 1) cands filt bits bad 63 0 ctrl-depth nil (fx+ tern 1) dstack)))))
+          (53 (scan-unsafe-mangle src n (fx+ i 1) cands filt bits bad c 0 ctrl-depth nil (if (fx> tern 0) (fx- tern 1) 0) dstack))
+          ((54 56)
+           (scan-unsafe-mangle src n (fx+ i 1) cands filt bits bad c 0 (if (fx= c 40) (paren-depth ctrl-depth kw) ctrl-depth) nil 0 (cons (fxor (fxshl c 28) tern) dstack)))
+          ((55 57)
+           (scan-unsafe-mangle src n (fx+ i 1) cands filt bits bad c 0 (if (and (fx= c 41) (fx> ctrl-depth 0)) (fx- ctrl-depth 1) ctrl-depth)
+                               (and (fx= c 41) (fx= ctrl-depth 1)) (if (null dstack) 0 (fxand (car dstack) 268435455)) (if (null dstack) nil (cdr dstack))))
+          (else (scan-unsafe-mangle src n (fx+ i 1) cands filt bits bad (if (fx< c 128) c 97) 0 ctrl-depth nil tern dstack))))))
   ;; Depth inside a control header after "(": it grows only once a control keyword opened the outermost one.
   (def- paren-depth ((d i64) (kw i64)) -> i64
     (cond ((fx> d 0) (fx+ d 1)) ((wlex/kw-ctrl? kw) 1) (t 0)))
@@ -380,37 +383,40 @@
             (if (= (len (car fr)) 0) acc (build-mangle-map (cdr cands) bad used (cdr fr) (put acc nm (car fr)))))))))
   ;; Single-pass lexical identifier renamer for verified safe internal IIFE exports.
   ;; Src[from..i) is kept but not yet copied.
-  (def- rename-idents-lex ((src str) (i i64) (from i64) (rmap (map str str)) (filt str) (prev-c i64) (kw i64)
+  (def- rename-idents-lex ((src str) (n i64) (i i64) (from i64) (rmap (map str str)) (filt str) (prev-c i64) (kw i64)
                            (ctrl-depth i64) (after-ctrl bool) (sb !strbuf)) -> str
-    (let ((n (len src)))
-      (if (fx>= i n) (if (fx= from 0) src (strbuf-to-str (strbuf-push-slice! sb src from n)))
-        (let ((c (byte src i)))
-          (case (wlex/cls c)
-            ((40 41)
-             (let* ((w (wlex/name-id src i n)) (j (fxshr w 6)) (id (if (wlex/maybe-name? filt src i j) (sub src i j) "")))
-               (if (and (fx> (len id) 0) (has rmap id))
-                 (rename-idents-lex src j j rmap filt 97 0 ctrl-depth nil (strbuf-push-str! (strbuf-push-slice! sb src from i) (get rmap id)))
-                 (rename-idents-lex src j from rmap filt 97 (fxand w 63) ctrl-depth nil sb))))
-            ((43 44 45) (rename-idents-lex src (fx+ i 1) from rmap filt prev-c kw ctrl-depth after-ctrl sb))
-            (46 (rename-idents-lex src (wlex/scan-quoted-end src (fx+ i 1) c) from rmap filt c 0 ctrl-depth nil sb))
-            (47 (rename-idents-lex src (wlex/scan-template-end src (fx+ i 1) 0) from rmap filt c 0 ctrl-depth nil sb))
-            (48
-             (let ((nxt (if (fx< (fx+ i 1) n) (byte src (fx+ i 1)) 0)))
-               (cond
-                 ((or (fx= nxt 47) (fx= nxt 42))
-                  (rename-idents-lex src (if (fx= nxt 47) (wlex/skip-line-cmt src (fx+ i 2)) (wlex/skip-blk-cmt src (fx+ i 2))) from rmap filt
-                                     prev-c kw ctrl-depth after-ctrl sb))
-                 ((wlex/kw-regex? prev-c kw after-ctrl)
-                  (rename-idents-lex src (wlex/scan-regex-end src (fx+ i 1) nil) from rmap filt 1 0 ctrl-depth nil sb))
-                 (t (rename-idents-lex src (fx+ i 1) from rmap filt c 0 ctrl-depth nil sb)))))
-            (54 (rename-idents-lex src (fx+ i 1) from rmap filt c 0 (if (fx= c 40) (paren-depth ctrl-depth kw) ctrl-depth) nil sb))
-            (55
-             (rename-idents-lex src (fx+ i 1) from rmap filt c 0 (if (and (fx= c 41) (fx> ctrl-depth 0)) (fx- ctrl-depth 1) ctrl-depth)
-                                (and (fx= c 41) (fx= ctrl-depth 1)) sb))
-            (else
-             (let ((w (if (fx< c 128) 0 (wlex/unicode-ws-len src i))))
-               (if (fx> w 0) (rename-idents-lex src (fx+ i w) from rmap filt prev-c kw ctrl-depth after-ctrl sb)
-                 (rename-idents-lex src (fx+ i 1) from rmap filt (if (fx< c 128) c 97) 0 ctrl-depth nil sb)))))))))
+    (if (fx>= i n) (finish-fold sb src from n)
+      (let ((c (byte src i)))
+        (case (wlex/cls c)
+          (40
+           (let* ((w (wlex/name-id src i n)) (j (fxshr w 6)))
+             (if (and (fx>= (fx- j i) 3) (wlex/maybe-name? filt src i j))
+               (let ((id (sub src i j)))
+                 (if (has rmap id)
+                   (rename-idents-lex src n j j rmap filt 97 0 ctrl-depth nil (push-fold! sb src from i (get rmap id)))
+                   (rename-idents-lex src n j from rmap filt 97 (fxand w 63) ctrl-depth nil sb)))
+               (rename-idents-lex src n j from rmap filt 97 (fxand w 63) ctrl-depth nil sb))))
+          (41 (rename-idents-lex src n (wlex/ident-run src (fx+ i 1) n) from rmap filt 97 0 ctrl-depth nil sb))
+          ((43 44 45) (rename-idents-lex src n (fx+ i 1) from rmap filt prev-c kw ctrl-depth after-ctrl sb))
+          (46 (rename-idents-lex src n (wlex/scan-quoted-end src (fx+ i 1) c) from rmap filt c 0 ctrl-depth nil sb))
+          (47 (rename-idents-lex src n (wlex/scan-template-end src (fx+ i 1) 0) from rmap filt c 0 ctrl-depth nil sb))
+          (48
+           (let ((nxt (byte-or0 src (fx+ i 1) n)))
+             (cond
+               ((or (fx= nxt 47) (fx= nxt 42))
+                (rename-idents-lex src n (if (fx= nxt 47) (wlex/skip-line-cmt src (fx+ i 2)) (wlex/skip-blk-cmt src (fx+ i 2))) from rmap filt
+                                   prev-c kw ctrl-depth after-ctrl sb))
+               ((wlex/kw-regex? prev-c kw after-ctrl)
+                (rename-idents-lex src n (wlex/scan-regex-end src (fx+ i 1) nil) from rmap filt 1 0 ctrl-depth nil sb))
+               (t (rename-idents-lex src n (fx+ i 1) from rmap filt c 0 ctrl-depth nil sb)))))
+          (54 (rename-idents-lex src n (fx+ i 1) from rmap filt c 0 (if (fx= c 40) (paren-depth ctrl-depth kw) ctrl-depth) nil sb))
+          (55
+           (rename-idents-lex src n (fx+ i 1) from rmap filt c 0 (if (and (fx= c 41) (fx> ctrl-depth 0)) (fx- ctrl-depth 1) ctrl-depth)
+                              (and (fx= c 41) (fx= ctrl-depth 1)) sb))
+          (else
+           (let ((w (if (fx< c 128) 0 (wlex/unicode-ws-len src i))))
+             (if (fx> w 0) (rename-idents-lex src n (fx+ i w) from rmap filt prev-c kw ctrl-depth after-ctrl sb)
+               (rename-idents-lex src n (fx+ i 1) from rmap filt (if (fx< c 128) c 97) 0 ctrl-depth nil sb))))))))
   ;; Strip only original ES `import ...` statements (provenance-exact, never matching user `const {...}=_p;` code).
   (def- strip-es-import-lines ((lines (list str)) (in-tmpl bool) (acc (list str))) -> (list str)
     (if (null lines) (reverse acc)
@@ -421,9 +427,11 @@
   (def- mangle-slim-internal ((js str) (user-bodies str) (cands (list str)) (bad0 (map str bool))) -> str
     (if (null cands) js
       (let* ((cset (list-to-set cands (map)))
-             (bad (scan-unsafe-mangle user-bodies 0 cset (wlex/name-filter cands) (first-byte-bits cands 0) bad0 0 0 0 nil 0 nil))
+             (bad (scan-unsafe-mangle user-bodies (len user-bodies) 0 cset (wlex/name-filter cands) (first-byte-bits cands 0) bad0 0 0 0 nil 0 nil))
              (rmap (build-mangle-map (reverse cands) bad (used-aliases js 0 36 (used-aliases js 0 95 (map))) 0 (map))))
-        (if (= (len rmap) 0) js (rename-idents-lex js 0 0 rmap (wlex/name-filter (map-keys rmap)) 0 0 0 nil (strbuf-new (len js)))))))
+        (if (= (len rmap) 0) js
+          (let ((jn (len js)))
+            (rename-idents-lex js jn 0 0 rmap (wlex/name-filter (map-keys rmap)) 0 0 0 nil (strbuf-new jn)))))))
   ;; Add trimmed non-empty identifier names from comma-separated list into set m.
   (def- add-trimmed-set ((xs (list str)) (m (map str bool))) -> (map str bool)
     (if (null xs) m
@@ -576,7 +584,7 @@
       (let* ((mname (car (car mods)))
              (src (cdr (car mods)))
              (lines (str-split-lines src))
-             (keep-am (or (not folded-am) (body-uses-am? lines))))
+             (keep-am (or (not folded-am) (and (str-contains src "AM") (body-uses-am-src? src 0 (len src))))))
         (match (collect-exports lines nil nil)
           ((res/Err e) (res/Err e))
           ((res/Ok ex-list)
@@ -588,8 +596,8 @@
                                    ex-list
                                    (filter-used-exports ex-list used-set nil)))
                        (mc0 (if slim (add-mangle-cands ret-list mangle-seen mangle-cands) (cons mangle-seen mangle-cands)))
-                       (ub-s (if slim (join-lines-loop (strip-es-import-lines lines nil nil) t (strbuf-new 256)) ""))
-                       (body-s (join-lines-loop rw-lines t (strbuf-new 1024)))
+                       (ub-s (if slim (join-lines (strip-es-import-lines lines nil nil)) ""))
+                       (body-s (join-lines rw-lines))
                        (chunk (cat "const " (mod-var mname) "=(()=>{\n"
                                    body-s
                                    "\nreturn{" (str-join-nonempty ret-list ",") "};\n})();\n"))
@@ -597,7 +605,7 @@
                        (hs (if slim (hoist-strip-lines mname lines (map) nil) (cons nil (cons (map) nil))))
                        (h-imps (car (cdr hs)))
                        (hl (cdr (cdr hs)))
-                       (h-raw (if (and slim folded-am hoist-ok (car hs)) (join-lines-loop hl t (strbuf-new 1024)) ""))
+                       (h-raw (if (and slim folded-am hoist-ok (car hs)) (join-lines hl) ""))
                        (h-body (if (and slim folded-am hoist-ok (car hs) (equal mname "codec") (> (len pids2) 0))
                                  (fold-consts h-raw pids2 t)
                                  h-raw))
@@ -610,15 +618,17 @@
                                        (not (wlex/asi-next-continues-at? h-body 0 (len h-body))))
                                 (hoist-check-decls hl 0 nil nil hoist-seen)
                                 (cons nil (cons (cons nil nil) hoist-seen))))
+                       (td (if (and slim (not (car h-chk)))
+                             (collect-top-decls-both rw-lines nil 0 (car mc0) (cdr mc0) (map) nil)
+                             (cons mc0 (cons (map) nil))))
                        (mc (cond
                              ((car h-chk) (add-top-lines (cdr (car (cdr h-chk))) (car mc0) (cdr mc0)))
-                             (slim (collect-top-decls-loop rw-lines nil 0 (car mc0) (cdr mc0)))
+                             (slim (car td))
                              (t mc0)))
                        (mdecls
                          (cond
                            ((car h-chk) (car (car (cdr h-chk))))
-                           (slim
-                            (append ex-list (cdr (collect-top-decls-loop rw-lines nil 0 (map) nil))))
+                           (slim (append ex-list (cdr (cdr td))))
                            (t nil)))
                        (minfo2 (if slim (cons (cons mname (cons mdecls (cons h-imps ub-s))) mod-src) mod-src)))
                   (bundle-mods-loop (cdr mods)
@@ -720,6 +730,13 @@
   ;; Position just past the last "AM." in src at or after i, or last when there is none.
   (def- last-am-ref ((src str) (i i64) (last i64)) -> i64
     (let ((p (string-find src "AM." i))) (if (fx< p 0) last (last-am-ref src (fx+ p 3) (fx+ p 3)))))
+  ;; Local fx=-typed versions of wlex/efn-drop-async and wlex/clear-efn to avoid boxed rt_b_num_eq in fold-consts-loop.
+  (def- drop-async-fx ((efn (list i64))) -> (list i64)
+    (if (and (pairp efn) (fx= (car efn) -1)) (cdr efn) efn))
+  (def- clear-efn-fx ((efn (list i64)) (pdepth i64)) -> (list i64)
+    (if (not (pairp efn)) nil
+      (let ((h (car efn)))
+        (if (or (fx= h -1) (fx>= h pdepth)) (clear-efn-fx (cdr efn) pdepth) efn))))
   ;; Loop of fold-consts, over tokens that start before lim. Src[from..i) is kept but not yet copied. bits=0 folds
   ;; AM.<NAME>, else it filters bare names.
   ;; Tracks packed state st, cstack cs, a delimiter stack ds of ((counts << 3 | kind) . pending-functions) frames
@@ -728,8 +745,8 @@
   (def- fold-consts-loop ((src str) (lim i64) (i i64) (from i64) (consts (map str str)) (bits i64) (st i64) (cs (list i64))
                           (ds (list (pair i64 (list i64)))) (lv i64) (efn (list i64)) (sb !strbuf)) -> str
     (if (fx>= i lim)
-      (if (fx= from 0) src (strbuf-to-str (strbuf-push-slice! sb src from (len src))))
-      (let* ((n (len src)) (c (byte src i)) (i1 (fx+ i 1)) (nxt (if (fx< i1 n) (byte src i1) 0)))
+      (finish-fold sb src from (len src))
+      (let* ((n (len src)) (c (byte src i)) (i1 (fx+ i 1)) (nxt (byte-or0 src i1 n)))
         (case (wlex/cls c)
           (40
            (let* ((am (and (fx= bits 0) (fx= c 65) (fx= nxt 77) (am-ref-at? src i n (fxand st 511)))) (id (if am 0 (wlex/full-id src i n)))
@@ -742,84 +759,84 @@
                ((and (fx> (len nm) 0) (has consts nm)
                      (or am (not (fold-bare-ident-unsafe? src i j n (fxand st 511) (wlex/lex-kw st) (if (null ds) 4 (wlex/frame-kind ds))
                                                           (fxand lv 268435455)))))
-                (fold-consts-loop src lim end end consts bits 41 cs ds lv (wlex/efn-drop-async efn)
-                                  (strbuf-push-str! (strbuf-push-slice! sb src from i)
-                                                    (fmt-folded-int-ctx (get consts nm) (fxand st 511) (nxt-is-pow? src end n)))))
-               (am (fold-consts-loop src lim j from consts bits 46 cs ds lv (wlex/efn-drop-async efn) sb))
+                (fold-consts-loop src lim end end consts bits 41 cs ds lv (drop-async-fx efn)
+                                  (push-fold! sb src from i
+                                              (fmt-folded-int-ctx (get consts nm) (fxand st 511) (nxt-is-pow? src end n)))))
+               (am (fold-consts-loop src lim j from consts bits 46 cs ds lv (drop-async-fx efn) sb))
                (t
                 (let ((nst (wlex/ident-st st kc cs)))
                   (fold-consts-loop src lim j from consts bits nst (if (fx= nst 5217) (wlex/cstack-degrade-for cs) cs) ds lv
-                                    (if (and (null efn) (fx< kc 28)) nil (wlex/efn-step kc lv efn st (fx= (wlex/frame-kind ds) 2))) sb))))))
+                                    (if (and (not (pairp efn)) (fx< kc 28)) nil (wlex/efn-step kc lv efn st (fx= (wlex/frame-kind ds) 2))) sb))))))
           ((43 44) (fold-consts-loop src lim i1 from consts bits st cs ds lv efn sb))
           (45
            (if (fx= c 13)
-             (fold-consts-loop src lim i1 i1 consts bits (wlex/lex-nl st) cs ds lv (wlex/efn-drop-async efn)
+             (fold-consts-loop src lim i1 i1 consts bits (wlex/lex-nl st) cs ds lv (drop-async-fx efn)
                                (strbuf-push-byte! (strbuf-push-slice! sb src from i) 10))
-             (fold-consts-loop src lim i1 from consts bits (wlex/lex-nl st) cs ds lv (wlex/efn-drop-async efn) sb)))
-          (41 (fold-consts-loop src lim (wlex/num-end src i n) from consts bits 48 cs ds lv (wlex/efn-drop-async efn) sb))
-          (46 (fold-consts-loop src lim (wlex/scan-quoted-end src i1 c) from consts bits c cs ds lv (wlex/efn-drop-async efn) sb))
-          (47 (fold-consts-loop src lim (wlex/scan-template-end src i1 0) from consts bits 96 cs ds lv (wlex/efn-drop-async efn) sb))
+             (fold-consts-loop src lim i1 from consts bits (wlex/lex-nl st) cs ds lv (drop-async-fx efn) sb)))
+          (41 (fold-consts-loop src lim (wlex/num-end src i n) from consts bits 48 cs ds lv (drop-async-fx efn) sb))
+          (46 (fold-consts-loop src lim (wlex/scan-quoted-end src i1 c) from consts bits c cs ds lv (drop-async-fx efn) sb))
+          (47 (fold-consts-loop src lim (wlex/scan-template-end src i1 0) from consts bits 96 cs ds lv (drop-async-fx efn) sb))
           (48
            (cond
              ((fx= nxt 47) (fold-consts-loop src lim (wlex/skip-line-cmt src (fx+ i 2)) from consts bits st cs ds lv efn sb))
              ((fx= nxt 42)
               (let* ((info (wlex/skip-blk-cmt-info src (fx+ i 2) nil)) (nl (cdr info)))
-                (fold-consts-loop src lim (car info) from consts bits (if nl (wlex/lex-nl st) st) cs ds lv (if nl (wlex/efn-drop-async efn) efn) sb)))
+                (fold-consts-loop src lim (car info) from consts bits (if nl (wlex/lex-nl st) st) cs ds lv (if nl (drop-async-fx efn) efn) sb)))
              (t
               (let ((rx (wlex/lex-regex? st)))
-                (fold-consts-loop src lim (if rx (wlex/scan-regex-end src i1 nil) i1) from consts bits (if rx 1 47) cs ds lv (wlex/efn-drop-async efn) sb)))))
+                (fold-consts-loop src lim (if rx (wlex/scan-regex-end src i1 nil) i1) from consts bits (if rx 1 47) cs ds lv (drop-async-fx efn) sb)))))
           (49
            (if (fx= nxt 62)
-             (fold-consts-loop src lim (fx+ i 2) from consts bits 3 cs ds lv (wlex/clear-efn efn (fxshr lv 28)) sb)
-             (fold-consts-loop src lim i1 from consts bits 61 (wlex/cstack-degrade-for cs) ds lv (wlex/efn-drop-async efn) sb)))
+             (fold-consts-loop src lim (fx+ i 2) from consts bits 3 cs ds lv (clear-efn-fx efn (fxshr lv 28)) sb)
+             (fold-consts-loop src lim i1 from consts bits 61 (wlex/cstack-degrade-for cs) ds lv (drop-async-fx efn) sb)))
           (50
            (if (fx= nxt c)
-             (fold-consts-loop src lim (fx+ i 2) from consts bits (wlex/lex-update c st) cs ds lv (wlex/clear-efn efn (fxshr lv 28)) sb)
-             (fold-consts-loop src lim i1 from consts bits c cs ds lv (wlex/efn-drop-async efn) sb)))
+             (fold-consts-loop src lim (fx+ i 2) from consts bits (wlex/lex-update c st) cs ds lv (clear-efn-fx efn (fxshr lv 28)) sb)
+             (fold-consts-loop src lim i1 from consts bits c cs ds lv (drop-async-fx efn) sb)))
           (51
            (cond
-             ((wlex/digit-byte? nxt) (fold-consts-loop src lim (wlex/num-end src i n) from consts bits 48 cs ds lv (wlex/efn-drop-async efn) sb))
+             ((wlex/digit-byte? nxt) (fold-consts-loop src lim (wlex/num-end src i n) from consts bits 48 cs ds lv (drop-async-fx efn) sb))
              ((and (fx= nxt 46) (fx< (fx+ i 2) n) (fx= (byte src (fx+ i 2)) 46))
-              (fold-consts-loop src lim (fx+ i 3) from consts bits 44 cs ds lv (wlex/clear-efn efn (fxshr lv 28)) sb))
-             (t (fold-consts-loop src lim i1 from consts bits 46 cs ds lv (wlex/efn-drop-async efn) sb))))
+              (fold-consts-loop src lim (fx+ i 3) from consts bits 44 cs ds lv (clear-efn-fx efn (fxshr lv 28)) sb))
+             (t (fold-consts-loop src lim i1 from consts bits 46 cs ds lv (drop-async-fx efn) sb))))
           (52
            (cond
-             ((fx= nxt 63) (fold-consts-loop src lim (fx+ i 2) from consts bits 63 cs ds lv (wlex/clear-efn efn (fxshr lv 28)) sb))
+             ((fx= nxt 63) (fold-consts-loop src lim (fx+ i 2) from consts bits 63 cs ds lv (clear-efn-fx efn (fxshr lv 28)) sb))
              ((and (fx= nxt 46) (not (and (fx< (fx+ i 2) n) (wlex/digit-byte? (byte src (fx+ i 2))))))
-              (fold-consts-loop src lim (fx+ i 2) from consts bits 46 cs ds lv (wlex/efn-drop-async efn) sb))
-             (t (fold-consts-loop src lim i1 from consts bits 63 cs ds (fx+ lv 1) (wlex/clear-efn efn (fxshr lv 28)) sb))))
+              (fold-consts-loop src lim (fx+ i 2) from consts bits 46 cs ds lv (drop-async-fx efn) sb))
+             (t (fold-consts-loop src lim i1 from consts bits 63 cs ds (fx+ lv 1) (clear-efn-fx efn (fxshr lv 28)) sb))))
           (53
            (let ((tern (not (fx= (fxand lv 268435455) 0))))
              (fold-consts-loop src lim i1 from consts bits (if (or tern (fx= (wlex/frame-kind ds) 2)) 12346 58) cs ds
-                               (if tern (fx- lv 1) lv) (wlex/clear-efn efn (fxshr lv 28)) sb)))
+                               (if tern (fx- lv 1) lv) (clear-efn-fx efn (fxshr lv 28)) sb)))
           ;; An opener counts its own '?', and its closer restores the outer count.
           (54
            (fold-consts-loop src lim i1 from consts bits c (wlex/lex-paren c (wlex/lex-kw st) cs) (cons (cons (fxor (fxshl lv 3) 4) nil) ds)
-                             (fxshl (fx+ (fxshr lv 28) 1) 28) (wlex/efn-drop-async efn) sb))
+                             (fxshl (fx+ (fxshr lv 28) 1) 28) (drop-async-fx efn) sb))
           (55
            (let* ((pd (if (fx< lv 268435456) 0 (fx- (fxshr lv 28) 1))) (tn (if (null ds) 0 (fxand (fxshr (car (car ds)) 3) 268435455))))
              (fold-consts-loop src lim i1 from consts bits (wlex/lex-close c cs) (wlex/cstack-pop cs) (if (null ds) nil (cdr ds))
-                               (fxor (fxshl pd 28) tn) (wlex/clear-efn efn (fx+ pd 1)) sb)))
+                               (fxor (fxshl pd 28) tn) (clear-efn-fx efn (fx+ pd 1)) sb)))
           (56
            (let ((use-efn (and (pairp efn) (fx= (car efn) (fxshr lv 28)))))
              (fold-consts-loop src lim i1 from consts bits 123 (cons 0 cs)
                                (cons (cons (fxor (fxshl lv 3) (if use-efn 1 (wlex/lex-brace st)))
-                                           (if use-efn (cdr efn) (wlex/clear-efn efn (fxshr lv 28)))) ds) 0 nil sb)))
+                                           (if use-efn (cdr efn) (clear-efn-fx efn (fxshr lv 28)))) ds) 0 nil sb)))
           (57
            (let ((ncs (wlex/cstack-pop cs)))
              (fold-consts-loop src lim i1 from consts bits (wlex/lex-unbrace (wlex/frame-kind ds) ncs) ncs (if (null ds) nil (cdr ds))
                                (if (null ds) 0 (fxshr (car (car ds)) 3)) (if (null ds) nil (wlex/saved-list (cdr (car ds)))) sb)))
-          (58 (fold-consts-loop src lim i1 from consts bits 59 (wlex/cstack-degrade-for cs) ds lv (wlex/clear-efn efn (fxshr lv 28)) sb))
-          (42 (fold-consts-loop src lim i1 from consts bits c cs ds lv (wlex/efn-drop-async efn) sb))
+          (58 (fold-consts-loop src lim i1 from consts bits 59 (wlex/cstack-degrade-for cs) ds lv (clear-efn-fx efn (fxshr lv 28)) sb))
+          (42 (fold-consts-loop src lim i1 from consts bits c cs ds lv (drop-async-fx efn) sb))
           ;; Escaped names, U+2028/U+2029, and other non-ASCII bytes.
           (else
            (let ((w (cond ((fx= c 92) 0) ((and (fx= c 226) (fx= nxt 128) (fx< (fx+ i 2) n) (fx= (fxor (byte src (fx+ i 2)) 1) 169)) -1)
                           (t (wlex/unicode-ws-len src i)))))
              (cond
                ((fx> w 0) (fold-consts-loop src lim (fx+ i w) from consts bits st cs ds lv efn sb))
-               ((fx< w 0) (fold-consts-loop src lim (fx+ i 3) from consts bits (wlex/lex-nl st) cs ds lv (wlex/efn-drop-async efn) sb))
+               ((fx< w 0) (fold-consts-loop src lim (fx+ i 3) from consts bits (wlex/lex-nl st) cs ds lv (drop-async-fx efn) sb))
                (t (fold-consts-loop src lim (wlex/scan-ident-escape-end src i n) from consts bits (wlex/lex-ident st 0 cs) cs ds lv
-                                    (wlex/efn-drop-async efn) sb)))))))))
+                                    (drop-async-fx efn) sb)))))))))
   ;; True when "AM" at i in a state with previous byte p is a whole "AM." reference with more source after it.
   (def- am-ref-at? ((src str) (i i64) (n i64) (p i64)) -> bool
     (and (not (fx= p 46)) (not (fx= p 35)) (fx< (fx+ i 3) n) (fx= (byte src (fx+ i 2)) 46)
@@ -850,86 +867,72 @@
              (and (fx> p 0) (let ((b (byte ln (fx- p 1)))) (or (wlex/ident-byte? b) (fx= b 46)))))
          (am-unsafe-scan ln e n))
         (t t))))
-  (def- am-unsafe-use-lines? ((lines (list str))) -> bool
-    (cond
-      ((null lines) nil)
-      ((am-unsafe-use-line? (str-trim (car lines))) t)
-      (t (am-unsafe-use-lines? (cdr lines)))))
   ;; True iff a named-import specifier list inside `{ ... }` contains only plain identifiers separated by commas/spaces
   ;; (no `as` aliasing, comments, wildcards, or non-identifier tokens).
   (def- plain-named-imports? ((s str) (i i64) (n i64)) -> bool
-    (if (>= i n)
-      t
+    (if (>= i n) t
       (let ((c (byte s i)))
         (cond
           ((or (= c 32) (= c 44)) (plain-named-imports? s (fx+ i 1) n))
           ((wlex/ident-byte? c)
            (let ((j (wlex/scan-ident-end s i n)))
-             (if (or (<= j i) (and (fx= (fx- j i) 2) (string-eq-at s i "as")))
-               nil
-               (plain-named-imports? s j n))))
+             (if (or (<= j i) (and (fx= (fx- j i) 2) (string-eq-at s i "as"))) nil (plain-named-imports? s j n))))
           (t nil)))))
   ;; True iff a line referencing ./am_web_codec.mjs is strictly `import {<plain idents>} from "./am_web_codec.mjs";`.
   (def- safe-codec-import-line? ((ln str)) -> bool
-    (let* ((pfx "import {")
-           (sfx "} from \"./am_web_codec.mjs\";")
-           (pl (len pfx))
-           (sl (len sfx))
-           (n (len ln)))
-      (and (str-starts-with ln pfx)
-           (>= n (fx+ pl sl))
-           (equal (sub ln (fx- n sl) n) sfx)
+    (let* ((pfx "import {") (sfx "} from \"./am_web_codec.mjs\";") (pl (len pfx)) (sl (len sfx)) (n (len ln)))
+      (and (str-starts-with ln pfx) (>= n (fx+ pl sl)) (equal (sub ln (fx- n sl) n) sfx)
            (plain-named-imports? (sub ln pl (fx- n sl)) 0 (fx- (fx- n sl) pl)))))
   ;; Check whether any consumer module references ./am_web_protocol.mjs using anything
   ;; other than "import * as AM from \"./am_web_protocol.mjs\";", or accesses ./am_web_codec.mjs
   ;; via namespace import, export-star, dynamic import, or aliased AM binding (which can expose AM[key]).
-  (def- proto-fold-safe-lines? ((lines (list str))) -> bool
-    (if (null lines) t
-      (let ((ln (str-trim (car lines))))
-        (cond
-          ((not (str-contains ln "./am_web_")) (proto-fold-safe-lines? (cdr lines)))
-          ((or (str-contains ln "\"./am_web_protocol.mjs\"") (str-contains ln "'./am_web_protocol.mjs'"))
-           (if (equal ln "import * as AM from \"./am_web_protocol.mjs\";")
-             (proto-fold-safe-lines? (cdr lines))
-             nil))
-          ((or (str-contains ln "\"./am_web_codec.mjs\"") (str-contains ln "'./am_web_codec.mjs'"))
-           (if (safe-codec-import-line? ln)
-             (proto-fold-safe-lines? (cdr lines))
-             nil))
-          (t (proto-fold-safe-lines? (cdr lines)))))))
+  ;; Scans lines without allocating a line list via str-split-lines; still slices/trims lines on multiline input.
+  (def- proto-fold-safe-src? ((src str) (pos i64) (n i64) (chk-imp bool) (chk-am bool)) -> bool
+    (if (fx>= pos n) t
+      (let* ((nl (bytes-find-byte src pos 10))
+             (ln (cursor-line src pos nl n))
+             (ok-imp (or (not chk-imp) (not (str-contains ln "./am_web_"))
+                         (cond
+                           ((or (str-contains ln "\"./am_web_protocol.mjs\"") (str-contains ln "'./am_web_protocol.mjs'"))
+                            (equal ln "import * as AM from \"./am_web_protocol.mjs\";"))
+                           ((or (str-contains ln "\"./am_web_codec.mjs\"") (str-contains ln "'./am_web_codec.mjs'"))
+                            (safe-codec-import-line? ln))
+                           (t t)))))
+        (and ok-imp (or (not chk-am) (not (am-unsafe-use-line? ln)))
+             (proto-fold-safe-src? src (if (fx< nl 0) n (fx+ nl 1)) n chk-imp chk-am)))))
   (def- proto-fold-safe-mods? ((mods (list (pair str str)))) -> bool
     (if (null mods) t
-      (let* ((src (cdr (car mods)))
-             (lines (str-split-lines src)))
-        (if (and (proto-fold-safe-lines? lines)
-                 (not (am-unsafe-use-lines? lines))
-                 (not (str-contains src "${AM.")))
-          (proto-fold-safe-mods? (cdr mods))
-          nil))))
+      (let* ((src (cdr (car mods))) (chk-imp (str-contains src "./am_web_")) (chk-am (str-contains src "AM")))
+        (and (not (str-contains src "${AM."))
+             (or (and (not chk-imp) (not chk-am)) (proto-fold-safe-src? src 0 (len src) chk-imp chk-am))
+             (proto-fold-safe-mods? (cdr mods))))))
   ;; Step of the fail-closed scanners below over the token at src[i], packed as end << 24 | its own keyword code << 18 |
   ;; next state, or -1. State bits 0..15 are those of the shared lexer, 16 follows `++` or `--`, and 17 marks a "/" as
   ;; ambiguous: after "}", an update or a line break. Fails on an ambiguous "/" (also after `of`), an unterminated regex,
   ;; and control, backslash or non-ASCII bytes. A caller adds bit 15 after a ")" that closes a control header.
+  ;; Keep the unreachable (fx< i 0) self-call: Alien has no @noinline directive, and this prevents -O2 from inlining
+  ;; tok-step across its callers (saving ~28.7 KB on standalone callers and ~11.9 KB on touch_cli).
   (def- tok-step ((src str) (i i64) (n i64) (st i64)) -> i64
-    (let* ((c (byte src i)) (i1 (fx+ i 1)) (nxt (if (fx< i1 n) (byte src i1) 0)))
-      (cond
-        ((fx= (wlex/cls c) 40)
-         (let* ((w (wlex/name-id src i n)) (j (fxshr w 6)) (kc (fxand w 63)))
-           (tok-pack j (fxor (fxshl kc 18) (fxor (fxshl (wlex/kw-member kc (fxand st 511) (wlex/lex-kw st)) 9) (byte src (fx- j 1)))))))
-        ((or (fx= c 32) (fx= c 9)) (tok-pack i1 st))
-        ((or (fx= c 10) (fx= c 13)) (tok-pack i1 (fxor (fxand st 131071) 131072)))
-        ((or (fx< c 32) (fx>= c 127) (fx= c 92)) -1)
-        ((or (fx= c 34) (fx= c 39) (fx= c 96)) (tok-pack (wlex/lit-end src i c) c))
-        ((or (wlex/digit-byte? c) (and (fx= c 46) (wlex/digit-byte? nxt))) (tok-pack (wlex/num-end src i n) 1))
-        ((fx= c 47)
-         (cond
-           ((or (fx= nxt 47) (fx= nxt 42)) (tok-pack (wlex/cmt-end src i nxt) st))
-           ((or (fx>= st 131072) (fx= (wlex/lex-kw st) 10)) -1)
-           ((wlex/lex-regex? (fxand st 65535)) (let ((j (wlex/safe-scan-regex-end src i1 n))) (if (fx< j 0) -1 (tok-pack j 1))))
-           (t (tok-pack i1 c))))
-        ((and (fx= nxt c) (or (fx= c 43) (fx= c 45))) (tok-pack (fx+ i 2) 196609))
-        ((and (fx= c 46) (fx= nxt 46) (fx< (fx+ i 2) n) (fx= (byte src (fx+ i 2)) 46)) (tok-pack (fx+ i 3) 44))
-        (t (tok-pack i1 (if (fx= c 125) 131197 c))))))
+    (if (fx< i 0) (tok-step src 0 n st)
+      (let* ((c (byte src i)) (i1 (fx+ i 1)) (nxt (byte-or0 src i1 n)))
+        (cond
+          ((fx= (wlex/cls c) 40)
+           (let* ((w (wlex/name-id src i n)) (j (fxshr w 6)) (kc (fxand w 63)))
+             (tok-pack j (fxor (fxshl kc 18) (fxor (fxshl (wlex/kw-member kc (fxand st 511) (wlex/lex-kw st)) 9) (byte src (fx- j 1)))))))
+          ((or (fx= c 32) (fx= c 9)) (tok-pack i1 st))
+          ((or (fx= c 10) (fx= c 13)) (tok-pack i1 (fxor (fxand st 131071) 131072)))
+          ((or (fx< c 32) (fx>= c 127) (fx= c 92)) -1)
+          ((or (fx= c 34) (fx= c 39) (fx= c 96)) (tok-pack (wlex/lit-end src i c) c))
+          ((or (wlex/digit-byte? c) (and (fx= c 46) (wlex/digit-byte? nxt))) (tok-pack (wlex/num-end src i n) 1))
+          ((fx= c 47)
+           (cond
+             ((or (fx= nxt 47) (fx= nxt 42)) (tok-pack (wlex/cmt-end src i nxt) st))
+             ((or (fx>= st 131072) (fx= (wlex/lex-kw st) 10)) -1)
+             ((wlex/lex-regex? (fxand st 65535)) (let ((j (wlex/safe-scan-regex-end src i1 n))) (if (fx< j 0) -1 (tok-pack j 1))))
+             (t (tok-pack i1 c))))
+          ((and (fx= nxt c) (or (fx= c 43) (fx= c 45))) (tok-pack (fx+ i 2) 196609))
+          ((and (fx= c 46) (fx= nxt 46) (fx< (fx+ i 2) n) (fx= (byte src (fx+ i 2)) 46)) (tok-pack (fx+ i 3) 44))
+          (t (tok-pack i1 (if (fx= c 125) 131197 c)))))))
   ;; Pack a token end with the bits below it.
   (defmacro tok-pack (j st) `(fxor (fxshl ,j 24) ,st))
   ;; State held in step result r.
@@ -1025,36 +1028,17 @@
   (def- mark-mods-words ((mods (list (pair str str))) (cands (map str str)) (bits i64) (live (map str bool))) -> (map str bool)
     (if (null mods) live
       (let ((src (cdr (car mods)))) (mark-mods-words (cdr mods) cands bits (mark-words src 0 (len src) cands bits live)))))
-  ;; Check whether non-import lines of a post-folded module still reference bare identifier "AM".
-  (def- body-uses-am? ((lines (list str))) -> bool
-    (if (null lines) nil
-      (let ((ln (str-trim (car lines))))
-        (cond
-          ((or (blank-line? ln) (str-starts-with ln "import ") (export-am-line? ln))
-           (body-uses-am? (cdr lines)))
-          ((contains-word? ln "AM" 0) t)
-          (t (body-uses-am? (cdr lines)))))))
   ;; Extract top-level "export function <NAME>(...) { ... }" blocks from proto lines.
   (def- read-fn-block ((lines (list str)) (depth i64) (acc (list str))) -> (pair (list str) (list str))
-    (if (or (<= depth 0) (null lines))
-      (cons (reverse acc) lines)
-      (let* ((ln (car lines))
-             (nd (fx+ depth (wlex/line-brace-delta ln)))
-             (acc1 (cons ln acc)))
-        (if (<= nd 0)
-          (cons (reverse acc1) (cdr lines))
-          (read-fn-block (cdr lines) nd acc1)))))
+    (if (or (<= depth 0) (null lines)) (cons (reverse acc) lines)
+      (let* ((ln (car lines)) (nd (fx+ depth (wlex/line-brace-delta ln))) (acc1 (cons ln acc)))
+        (if (<= nd 0) (cons (reverse acc1) (cdr lines)) (read-fn-block (cdr lines) nd acc1)))))
   (def- split-proto-items ((lines (list str)) (fns (map str (list str))) (names (list str)) (other (list str)))
       -> (pair (map str (list str)) (pair (list str) (list str)))
-    (if (null lines)
-      (cons fns (cons (reverse names) (reverse other)))
-      (let* ((raw (car lines))
-             (ln (str-trim raw)))
+    (if (null lines) (cons fns (cons (reverse names) (reverse other)))
+      (let* ((raw (car lines)) (ln (str-trim raw)))
         (cond
-          ((blank-line? ln)
-           (split-proto-items (cdr lines) fns names other))
-          ((not (null (parse-int-consts-line ln)))
-           (split-proto-items (cdr lines) fns names other))
+          ((or (blank-line? ln) (not (null (parse-int-consts-line ln)))) (split-proto-items (cdr lines) fns names other))
           ((str-starts-with ln "export function ")
            (let* ((fn-nm (wlex/first-ident (sub ln 16 (len ln)) 0))
                   (rb (read-fn-block (cdr lines) (wlex/line-brace-delta ln) (list raw))))
@@ -1063,11 +1047,9 @@
   ;; True if non-empty identifier nm appears as a whole word in text s0 (O(N), zero slice copies).
   (def- contains-word? ((s0 str) (nm str) (from i64)) -> bool
     (let ((nml (len nm)))
-      (if (= nml 0)
-        nil
+      (if (= nml 0) nil
         (let ((pos (string-find s0 nm from)))
-          (if (< pos 0)
-            nil
+          (if (< pos 0) nil
             (let* ((end (fx+ pos nml))
                    (ok-l (or (= pos 0) (not (wlex/ident-byte? (byte s0 (fx- pos 1))))))
                    (ok-r (or (>= end (len s0)) (not (wlex/ident-byte? (byte s0 end))))))
@@ -1075,20 +1057,17 @@
   ;; Compute fixpoint reachability of protocol functions referenced by consumer modules.
   (def- mark-callee-fns ((body str) (all-names (list str)) (keep (map str bool)) (changed bool))
       -> (pair (map str bool) bool)
-    (if (null all-names)
-      (cons keep changed)
+    (if (null all-names) (cons keep changed)
       (let ((nm (car all-names)))
         (if (and (not (has keep nm)) (contains-word? body nm 0))
           (mark-callee-fns body (cdr all-names) (put keep nm t) t)
           (mark-callee-fns body (cdr all-names) keep changed)))))
   (def- reach-step ((todo (list str)) (all-names (list str)) (fns (map str (list str)))
                     (keep (map str bool)) (changed bool)) -> (pair (map str bool) bool)
-    (if (null todo)
-      (cons keep changed)
+    (if (null todo) (cons keep changed)
       (let ((nm (car todo)))
         (if (and (has keep nm) (has fns nm))
-          (let* ((body (join-lines-loop (get fns nm) t (strbuf-new 128)))
-                 (mc (mark-callee-fns body all-names keep changed)))
+          (let ((mc (mark-callee-fns (join-lines (get fns nm)) all-names keep changed)))
             (reach-step (cdr todo) all-names fns (car mc) (cdr mc)))
           (reach-step (cdr todo) all-names fns keep changed)))))
   (def- reach-fixpoint ((all-names (list str)) (fns (map str (list str))) (keep (map str bool))) -> (map str bool)
@@ -1097,50 +1076,49 @@
   ;; Reassemble kept protocol functions and any non-constant lines, folding bare consts inside them.
   (def- emit-kept-proto ((names (list str)) (fns (map str (list str))) (keep (map str bool))
                          (acc (list str))) -> (list str)
-    (if (null names)
-      (reverse acc)
+    (if (null names) (reverse acc)
       (let ((nm (car names)))
-        (if (has keep nm)
-          (emit-kept-proto (cdr names) fns keep (append (reverse (get fns nm)) acc))
-          (emit-kept-proto (cdr names) fns keep acc)))))
+        (emit-kept-proto (cdr names) fns keep (if (has keep nm) (append (reverse (get fns nm)) acc) acc)))))
   ;; Keep only exports that are referenced by downstream modules or the public bundle API.
   (def- filter-used-exports ((ex (list str)) (used (map str bool)) (acc (list str))) -> (list str)
-    (if (null ex)
-      (reverse acc)
-      (let ((nm (car ex)))
-        (filter-used-exports (cdr ex) used (if (has used nm) (cons nm acc) acc)))))
+    (if (null ex) (reverse acc)
+      (let ((nm (car ex))) (filter-used-exports (cdr ex) used (if (has used nm) (cons nm acc) acc)))))
   ;; Collect all symbols imported from each module across downstream modules + public API.
   (def- add-named-to-set ((names (list str)) (s0 (map str bool))) -> (map str bool)
     (if (null names) s0
-      (let ((nm (str-trim (car names))))
-        (add-named-to-set (cdr names) (if (> (len nm) 0) (put s0 nm t) s0)))))
-  (def- collect-imported-from-lines ((lines (list str)) (used-by-mod (map str (map str bool))) (keep-am bool)) -> (map str (map str bool))
-    (if (null lines)
-      used-by-mod
-      (let* ((ln (str-trim (car lines)))
-             (from-pos (if (str-starts-with ln "import ") (str-index-of ln " from \"./am_web_") -1)))
-        (if (fx>= from-pos 0)
-          (let* ((rest (sub ln (fx+ from-pos 16) (len ln)))
-                 (dot (str-index-of rest ".mjs\""))
-                 (mname (if (>= dot 0) (sub rest 0 dot) rest))
-                 (lhs (str-trim (sub ln 7 from-pos)))
+      (let ((nm (str-trim (car names)))) (add-named-to-set (cdr names) (if (> (len nm) 0) (put s0 nm t) s0)))))
+  ;; Line-cursor scans without allocating a line list via str-split-lines (still slices/trims multiline lines
+  ;; and scans imports and bare AM use in separate passes).
+  (def- body-uses-am-src? ((src str) (pos i64) (n i64)) -> bool
+    (if (fx>= pos n) nil
+      (let* ((nl (bytes-find-byte src pos 10)) (ln (cursor-line src pos nl n)) (nxt (if (fx< nl 0) n (fx+ nl 1))))
+        (cond
+          ((or (blank-line? ln) (str-starts-with ln "import ") (export-am-line? ln)) (body-uses-am-src? src nxt n))
+          ((contains-word? ln "AM" 0) t)
+          (t (body-uses-am-src? src nxt n))))))
+  (def- collect-imported-from-src ((src str) (pos i64) (n i64) (used-by-mod (map str (map str bool))) (keep-am bool))
+      -> (map str (map str bool))
+    (if (fx>= pos n) used-by-mod
+      (let* ((nl (bytes-find-byte src pos 10)) (nxt (if (fx< nl 0) n (fx+ nl 1)))
+             (ln (cursor-line src pos nl n))
+             (fp (if (str-starts-with ln "import ") (str-index-of ln " from \"./am_web_") -1)))
+        (if (fx< fp 0) (collect-imported-from-src src nxt n used-by-mod keep-am)
+          (let* ((rest (sub ln (fx+ fp 16) (len ln))) (dot (str-index-of rest ".mjs\""))
+                 (mname (if (>= dot 0) (sub rest 0 dot) rest)) (lhs (str-trim (sub ln 7 fp)))
                  (cur (if (has used-by-mod mname) (get used-by-mod mname) (map))))
             (cond
               ((str-starts-with lhs "* as ")
-               (collect-imported-from-lines (cdr lines) (put used-by-mod mname (put cur "*" t)) keep-am))
+               (collect-imported-from-src src nxt n (put used-by-mod mname (put cur "*" t)) keep-am))
               ((and (str-starts-with lhs "{") (str-ends-with lhs "}"))
-               (let* ((inner (sub lhs 1 (fx- (len lhs) 1)))
-                      (names (prune-unused-am-names (str-split-comma inner) (or keep-am (not (equal mname "codec"))) nil)))
-                 (collect-imported-from-lines (cdr lines)
-                   (put used-by-mod mname (add-named-to-set names cur)) keep-am)))
-              (t
-               (collect-imported-from-lines (cdr lines) used-by-mod keep-am))))
-          (collect-imported-from-lines (cdr lines) used-by-mod keep-am)))))
+               (let ((names (prune-unused-am-names (str-split-comma (sub lhs 1 (fx- (len lhs) 1))) (or keep-am (not (equal mname "codec"))) nil)))
+                 (collect-imported-from-src src nxt n (put used-by-mod mname (add-named-to-set names cur)) keep-am)))
+              (t (collect-imported-from-src src nxt n used-by-mod keep-am))))))))
   (def- collect-imported-all ((mods (list (pair str str))) (acc (map str (map str bool))) (folded-am bool)) -> (map str (map str bool))
     (if (null mods) acc
-      (let* ((lines (str-split-lines (cdr (car mods))))
-             (keep-am (or (not folded-am) (body-uses-am? lines))))
-        (collect-imported-all (cdr mods) (collect-imported-from-lines lines acc keep-am) folded-am))))
+      (let* ((src (cdr (car mods))) (n (len src))
+             (keep-am (or (not folded-am) (and (str-contains src "AM") (body-uses-am-src? src 0 n))))
+             (acc1 (if (str-contains src " from \"./am_web_") (collect-imported-from-src src 0 n acc keep-am) acc)))
+        (collect-imported-all (cdr mods) acc1 folded-am))))
   (def- seed-public-exports ((slim bool)) -> (map str (map str bool))
     (put (put (put (map)
       "host" (list-to-set (if slim (list "AlienWebHost") (list "AlienWebHost" "boot")) (map)))
@@ -1259,43 +1237,30 @@
   (def- all-caps-ident-loop? ((s0 str) (i i64)) -> bool
     (if (>= i (len s0)) t
       (let ((c (byte s0 i)))
-        (if (or (and (>= c 65) (<= c 90)) (and (>= c 48) (<= c 57)) (= c 95))
-          (all-caps-ident-loop? s0 (fx+ i 1))
-          nil))))
+        (and (or (and (>= c 65) (<= c 90)) (and (>= c 48) (<= c 57)) (= c 95)) (all-caps-ident-loop? s0 (fx+ i 1))))))
   (def- all-caps-ident? ((s0 str)) -> bool
-    (and (>= (len s0) 2) (let ((c0 (byte s0 0))) (and (>= c0 65) (<= c0 90)))
-         (all-caps-ident-loop? s0 1)))
+    (and (>= (len s0) 2) (let ((c0 (byte s0 0))) (and (>= c0 65) (<= c0 90))) (all-caps-ident-loop? s0 1)))
   ;; Parse one binding item "<id> = AM.<fn>" or pure arrow "<id> = (<params>) => AM.<fn>(...)" -> id (or "").
   (def- parse-am-alias-item ((item str)) -> str
-    (let* ((body (str-trim item))
-           (eq (str-index-of body "=")))
+    (let* ((body (str-trim item)) (eq (str-index-of body "=")))
       (if (< eq 0) ""
-        (let* ((lhs (str-trim (sub body 0 eq)))
-               (rhs (str-trim (sub body (fx+ eq 1) (len body)))))
+        (let* ((lhs (str-trim (sub body 0 eq))) (rhs (str-trim (sub body (fx+ eq 1) (len body)))))
           (cond
             ((not (and (> (len lhs) 0) (equal (wlex/first-ident lhs 0) lhs))) "")
-            ((and (str-starts-with rhs "AM.")
-                  (let ((fn (sub rhs 3 (len rhs))))
-                    (and (> (len fn) 0) (equal (wlex/first-ident fn 0) fn))))
-             lhs)
+            ((and (str-starts-with rhs "AM.") (let ((fn (sub rhs 3 (len rhs)))) (and (> (len fn) 0) (equal (wlex/first-ident fn 0) fn)))) lhs)
             ((and (str-starts-with rhs "(") (str-ends-with rhs ")"))
              (let ((ar (str-index-of rhs ")=>AM.")))
                (if (and (> ar 0) (plain-named-imports? (sub rhs 1 ar) 0 (fx- ar 1)))
-                 (let* ((after (sub rhs (fx+ ar 6) (len rhs)))
-                        (fn (wlex/first-ident after 0))
-                        (fnl (len fn)))
+                 (let* ((after (sub rhs (fx+ ar 6) (len rhs))) (fn (wlex/first-ident after 0)) (fnl (len fn)))
                    (if (and (> fnl 0) (< fnl (len after)) (= (byte after fnl) 40)
-                            (fx= (find-param-close after (fx+ fnl 1)) (fx- (len after) 1)))
-                     lhs ""))
+                            (fx= (find-param-close after (fx+ fnl 1)) (fx- (len after) 1))) lhs ""))
                  "")))
             (t ""))))))
   ;; Parse comma-separated pure "<id> = AM.<fn>" items; returns list of (id . raw-item) iff EVERY item matches.
   (def- parse-export-am-alias-items ((items (list str)) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null items) (reverse acc)
-      (let* ((it (str-trim (car items)))
-             (id (parse-am-alias-item it)))
-        (if (= (len id) 0) nil
-          (parse-export-am-alias-items (cdr items) (cons (cons id it) acc))))))
+      (let* ((it (str-trim (car items))) (id (parse-am-alias-item it)))
+        (if (= (len id) 0) nil (parse-export-am-alias-items (cdr items) (cons (cons id it) acc))))))
   ;; Parse top-level "export const <id1> = AM.<fn1>[, ...];" -> list of (id . raw-item) or nil.
   ;; Both recognized alias forms require the literal AM. prefix; skip other declarations before splitting.
   (def- parse-export-am-aliases ((ln str)) -> (list (pair str str))
@@ -1327,43 +1292,33 @@
              (dead (and (not (has used id)) (= (count-word-occ-lines all id 0) 1))))
         (keep-live-am-alias-items all (cdr pairs) used (if dead acc (cons (cdr p) acc))))))
   ;; Drop dead bindings from top-level "export const <id> = AM.<fn>[, ...];" lines when unused externally & internally.
+  ;; Returns (changed? . kept-lines) so unchanged modules avoid re-joining all lines.
   (def- prune-dead-am-aliases-lines ((all (list str)) (lines (list str)) (used (map str bool))
-                                     (acc (list str))) -> (list str)
-    (if (null lines) (reverse acc)
-      (let* ((raw (car lines))
-             (pairs (parse-export-am-aliases (str-trim raw))))
-        (if (null pairs)
-          (prune-dead-am-aliases-lines all (cdr lines) used (cons raw acc))
+                                     (changed bool) (acc (list str))) -> (pair bool (list str))
+    (if (null lines) (cons changed (reverse acc))
+      (let* ((raw (car lines)) (pairs (parse-export-am-aliases (str-trim raw))))
+        (if (null pairs) (prune-dead-am-aliases-lines all (cdr lines) used changed (cons raw acc))
           (let ((kept (keep-live-am-alias-items all pairs used nil)))
             (cond
-              ((null kept) (prune-dead-am-aliases-lines all (cdr lines) used acc))
-              ((= (len kept) (len pairs)) (prune-dead-am-aliases-lines all (cdr lines) used (cons raw acc)))
-              (t (prune-dead-am-aliases-lines all (cdr lines) used
-                   (cons (cat "export const " (str-join-nonempty kept ",") ";") acc)))))))))
+              ((null kept) (prune-dead-am-aliases-lines all (cdr lines) used t acc))
+              ((= (len kept) (len pairs)) (prune-dead-am-aliases-lines all (cdr lines) used changed (cons raw acc)))
+              (t (prune-dead-am-aliases-lines all (cdr lines) used t (cons (cat "export const " (str-join-nonempty kept ",") ";") acc)))))))))
   (def- prune-dead-am-aliases-mods ((mods (list (pair str str))) (used-by-mod (map str (map str bool)))
                                     (acc (list (pair str str)))) -> (list (pair str str))
-    (if (null mods)
-      (reverse acc)
-      (let* ((m (car mods))
-             (mname (car m))
-             (used (if (has used-by-mod mname) (get used-by-mod mname) (map)))
-             (lines (str-split-lines (cdr m)))
-             (kept (if (has used "*") lines (prune-dead-am-aliases-lines lines lines used nil))))
-        (prune-dead-am-aliases-mods (cdr mods) used-by-mod
-                                    (cons (cons mname (join-lines-loop kept t (strbuf-new 256))) acc)))))
+    (if (null mods) (reverse acc)
+      (let* ((m (car mods)) (mname (car m)) (src (cdr m))
+             (used (if (has used-by-mod mname) (get used-by-mod mname) (map))))
+        (if (or (has used "*") (not (str-contains src "AM.")))
+          (prune-dead-am-aliases-mods (cdr mods) used-by-mod (cons m acc))
+          (let* ((lines (str-split-lines src)) (res (prune-dead-am-aliases-lines lines lines used nil nil)))
+            (prune-dead-am-aliases-mods (cdr mods) used-by-mod (cons (if (car res) (cons mname (join-lines (cdr res))) m) acc)))))))
   ;; Parse one "NAME = INT" (or "NAME = (-INT)") binding item; returns (name . int-str) or ("" . "").
   (def- parse-local-int-item ((item str)) -> (pair str str)
-    (let* ((s0 (str-trim item))
-           (eq (str-index-of s0 "=")))
+    (let* ((s0 (str-trim item)) (eq (str-index-of s0 "=")))
       (if (< eq 0) (cons "" "")
-        (let* ((lhs (str-trim (sub s0 0 eq)))
-               (rhs0 (str-trim (sub s0 (fx+ eq 1) (len s0))))
-               (rhs (if (and (str-starts-with rhs0 "(") (str-ends-with rhs0 ")"))
-                      (str-trim (sub rhs0 1 (fx- (len rhs0) 1)))
-                      rhs0)))
-          (if (and (all-caps-ident? lhs) (int-lit? rhs))
-            (cons lhs rhs)
-            (cons "" ""))))))
+        (let* ((lhs (str-trim (sub s0 0 eq))) (rhs0 (str-trim (sub s0 (fx+ eq 1) (len s0))))
+               (rhs (if (and (str-starts-with rhs0 "(") (str-ends-with rhs0 ")")) (str-trim (sub rhs0 1 (fx- (len rhs0) 1))) rhs0)))
+          (if (and (all-caps-ident? lhs) (int-lit? rhs)) (cons lhs rhs) (cons "" ""))))))
   ;; Split comma-separated declarators into leading pure ALL_CAPS integer bindings + remaining raw items.
   ;; Respects nested parens/brackets/braces and quotes so arrows/calls with commas stay intact.
   (def- split-top-comma ((s0 str) (i i64) (start i64) (depth i64) (acc (list str))) -> (list str)
@@ -1394,17 +1349,11 @@
   ;; Leading unimported ALL_CAPS integer declarators may be split off a local `const` line while preserving order & TDZ.
   (def- parse-local-int-const-line ((ln str) (used (map str bool))) -> (pair (list (pair str str)) str)
     (let* ((is-exp (str-starts-with ln "export const "))
-           (is-loc (str-starts-with ln "const "))
-           (pfx
-             (cond
-               (is-exp 13)
-               (is-loc 6)
-               (t 0))))
+           (pfx (cond (is-exp 13) ((str-starts-with ln "const ") 6) (t 0))))
       (if (and (> pfx 0) (str-ends-with ln ";"))
         (let* ((body (str-trim (sub ln pfx (fx- (len ln) 1))))
                (sp (split-leading-int-items (split-top-comma body 0 0 0 nil) nil))
-               (kvs (car sp))
-               (rem (cdr sp)))
+               (kvs (car sp)) (rem (cdr sp)))
           (cond
             ((or (null kvs) (and is-exp (or (not (null rem)) (any-kv-in-map? kvs used)))) (cons nil ""))
             ((null rem) (cons kvs ""))
@@ -1528,52 +1477,101 @@
   ;; single/multi-line bindings, destructuring, function/method/arrow parameters, catch bindings, or updates.
   ;; src holds no block comment. An entry of cs is the body start of an open "(" << 2 | 1 after if, while, for or with, 2
   ;; after switch. A parameter list is checked at its ")", and one left open fails.
-  (def- mod-shadows-local-const? ((src str) (i i64) (st i64) (cs (list i64)) (consts (map str str))) -> bool
-    (let ((n (len src)))
-      (if (fx>= i n) (pairp cs)
-        (let* ((c (byte src i)) (k (wlex/cls c)) (easy (or (fx= c 44) (and (fx>= k 52) (fx<= k 58) (not (fx= c 41)))))
-               (r (if easy (tok-pack (fx+ i 1) (if (fx= c 125) 131197 c)) (tok-step src i n st)))
-               (j (fxshr r 24)) (s1 (tok-st r)) (kc (fxand (fxshr r 18) 63)))
-          (cond
-            ((fx< r 0) t)
-            ((fx= c 40)
-             (let ((kw (wlex/lex-kw st)))
-               (mod-shadows-local-const? src j (fxor (fxand st 65536) c)
-                                         (cons (fxor (fxshl j 2) (cond ((wlex/kw-ctrl? kw) 1) ((fx= kw 35) 2) (t 0))) cs) consts)))
-            (easy (mod-shadows-local-const? src j s1 cs consts))
-            ((fx= c 41)
-             (if (and (pairp cs) (params-shadow? src (fxshr (car cs) 2) i n (fx> (fxand (car cs) 3) 0) consts)) t
-               (mod-shadows-local-const? src j (tok-close-k r cs) (if (null cs) nil (cdr cs)) consts)))
-            ((and (fx>= kc 25) (fx<= kc 27))
-             (if (decl-lhs-shadows? src j n consts t 0 s1 cs) t (mod-shadows-local-const? src j s1 cs consts)))
-            ((or (fx= kc 28) (fx= kc 29) (fx= kc 39))
-             (let* ((k (wlex/skip-ws-nl-cmt src j))
-                    (k2 (if (and (fx= kc 28) (fx>= k 0) (fx< k n) (fx= (byte src k) 42)) (wlex/skip-ws-nl-cmt src (fx+ k 1)) k)))
-               (if (or (fx< k2 0)
-                       (let ((kj (if (fx< k2 n) (wlex/scan-ident-end src k2 n) k2))) (and (fx> kj k2) (has consts (sub src k2 kj)))))
-                 t
-                 (mod-shadows-local-const? src j s1 cs consts))))
-            ;; consts holds ALL_CAPS names only.
-            ((and (fx>= c 65) (fx<= c 90) (has consts (sub src i j))
-                  (or (fx> (fxand st 65536) 0) (let ((kp (skip-ws-rparen src j n))) (or (fx< kp 0) (assign-or-update-at? src kp n)))))
-             t)
-            (t (mod-shadows-local-const? src j s1 cs consts)))))))
+  ;; Single-pass fail-closed shadow/assign check fused with bare local-const folding.
+  ;; Returns (ok? . folded-str); returns (nil . "") on any shadow, assignment, or unsafe token.
+  ;; src holds no block comment. bs packs (delim-byte << 28 | outer-tern) per open delimiter.
+  (def- fold-check-local ((src str) (n i64) (i i64) (from i64) (st i64) (fprev i64) (cs (list i64)) (bs (list i64))
+                          (tern i64) (consts (map str str)) (bits i64) (sb !strbuf)) -> (pair bool str)
+    (if (fx>= i n)
+      (if (pairp cs) (cons nil "") (cons t (finish-fold sb src from n)))
+      (let* ((c (byte src i))
+             (k (wlex/cls c)))
+        (cond
+          ((or (fx= c 32) (fx= c 9)) (fold-check-local src n (fx+ i 1) from st fprev cs bs tern consts bits sb))
+          ((or (fx= c 10) (fx= c 13))
+           (let ((fp1 (fxand (wlex/lex-nl fprev) 32767)) (s1 (fxor (fxand st 131071) 131072)))
+             (if (fx= c 13)
+               (fold-check-local src n (fx+ i 1) (fx+ i 1) s1 fp1 cs bs tern consts bits (strbuf-push-byte! (strbuf-push-slice! sb src from i) 10))
+               (fold-check-local src n (fx+ i 1) from s1 fp1 cs bs tern consts bits sb))))
+          ((fx= k 52)
+           (let ((nxt (byte-or0 src (fx+ i 1) n)))
+             (cond
+               ((fx= nxt 63) (fold-check-local src n (fx+ i 2) from 63 63 cs bs tern consts bits sb))
+               ((and (fx= nxt 46) (not (and (fx< (fx+ i 2) n) (wlex/digit-byte? (byte-or0 src (fx+ i 2) n)))))
+                (fold-check-local src n (fx+ i 2) from 46 46 cs bs tern consts bits sb))
+               (t (fold-check-local src n (fx+ i 1) from 63 63 cs bs (fx+ tern 1) consts bits sb)))))
+          ((fx= k 53) (fold-check-local src n (fx+ i 1) from 58 58 cs bs (if (fx> tern 0) (fx- tern 1) 0) consts bits sb))
+          ((or (fx= k 54) (fx= k 56))
+           (let ((kw (wlex/lex-kw st)) (st1 (if (fx= c 40) (fxor (fxand st 65536) 40) c)))
+             (fold-check-local src n (fx+ i 1) from st1 c
+                               (if (fx= c 40) (cons (fxor (fxshl (fx+ i 1) 2) (cond ((wlex/kw-ctrl? kw) 1) ((fx= kw 35) 2) (t 0))) cs) cs)
+                               (cons (fxor (fxshl c 28) tern) bs) 0 consts bits sb)))
+          ((or (fx= k 55) (fx= k 57))
+           (let ((s1 (if (fx= c 125) 131197 c))
+                 (t1 (if (pairp bs) (fxand (car bs) 268435455) 0))
+                 (bs1 (if (pairp bs) (cdr bs) nil)))
+             (cond
+               ((not (fx= c 41))
+                (fold-check-local src n (fx+ i 1) from s1 c cs bs1 t1 consts bits sb))
+               ((and (pairp cs) (params-shadow? src (fxshr (car cs) 2) i n (fx> (fxand (car cs) 3) 0) consts))
+                (cons nil ""))
+               (t
+                (fold-check-local src n (fx+ i 1) from (if (and (pairp cs) (fx= (fxand (car cs) 3) 1)) (fxor s1 32768) s1)
+                                  41 (if (pairp cs) (cdr cs) nil) bs1 t1 consts bits sb)))))
+          (t
+           (let* ((easy (or (fx= c 44) (fx= k 58)))
+                  (r (if easy (tok-pack (fx+ i 1) c) (tok-step src i n st)))
+                  (j (fxshr r 24))
+                  (s1 (tok-st r))
+                  (kc (fxand (fxshr r 18) 63)))
+             (cond
+               ((fx< r 0) (cons nil ""))
+               (easy (fold-check-local src n j from s1 c cs bs tern consts bits sb))
+               ((and (fx>= kc 25) (fx<= kc 27))
+                (if (decl-lhs-shadows? src j n consts t 0 s1 cs) (cons nil "")
+                  (fold-check-local src n j from s1 (fxor (fxshl kc 9) 97) cs bs tern consts bits sb)))
+               ((or (fx= kc 28) (fx= kc 29) (fx= kc 39))
+                (let* ((k0 (wlex/skip-ws-nl-cmt src j))
+                       (k2 (if (and (fx= kc 28) (fx>= k0 0) (fx= (byte-or0 src k0 n) 42)) (wlex/skip-ws-nl-cmt src (fx+ k0 1)) k0))
+                       (kj (if (and (fx>= k2 0) (fx< k2 n)) (wlex/scan-ident-end src k2 n) k2)))
+                  (if (or (fx< k2 0) (and (fx> kj k2) (has consts (sub src k2 kj)))) (cons nil "")
+                    (fold-check-local src n j from s1 (fxor (fxshl kc 9) 97) cs bs tern consts bits sb))))
+               ;; consts holds ALL_CAPS names only.
+               ((and (fx>= c 65) (fx<= c 90) (maybe-key? bits c))
+                (let ((nm (sub src i j)))
+                  (cond
+                    ((not (has consts nm))
+                     (fold-check-local src n j from s1 (fxand s1 32767) cs bs tern consts bits sb))
+                    ((or (fx> (fxand st 65536) 0) (let ((kp (skip-ws-rparen src j n))) (or (fx< kp 0) (assign-or-update-at? src kp n))))
+                     (cons nil ""))
+                    ((fold-bare-ident-unsafe? src i j n (fxand fprev 511) (wlex/lex-kw fprev)
+                                              (if (and (pairp bs) (fx= (fxshr (car bs) 28) 123)) 0 4) tern)
+                     (fold-check-local src n j from s1 (fxand s1 32767) cs bs tern consts bits sb))
+                    (t
+                     (fold-check-local src n j j 41 41 cs bs tern consts bits
+                                       (push-fold! sb src from i (fmt-folded-int-ctx (get consts nm) (fxand fprev 511) (nxt-is-pow? src j n))))))))
+               ((and (fx= c 61) (fx= (byte-or0 src j n) 62)) (fold-check-local src n (fx+ j 1) from 62 3 cs bs tern consts bits sb))
+               (t (fold-check-local src n j from s1 (if (and (fx= c 47) (fx= (byte-or0 src (fx+ i 1) n) 47)) fprev (fxand s1 32767))
+                                    cs bs tern consts bits sb)))))))))
+  ;; Line-cursor check whether the leading prelude has any ALL_CAPS integer const decl (avoids str-split-lines;
+  ;; still slices/trims lines and calls parse-local-int-const-line on prelude lines).
+  (def- prelude-has-int-const? ((src str) (pos i64) (n i64) (used (map str bool))) -> bool
+    (if (fx>= pos n) nil
+      (let* ((nl (bytes-find-byte src pos 10)) (tln (cursor-line src pos nl n)))
+        (cond
+          ((pairp (car (parse-local-int-const-line tln used))) t)
+          ((prelude-pass-line? tln) (prelude-has-int-const? src (if (fx< nl 0) n (fx+ nl 1)) n used))
+          (t nil)))))
   ;; Fold intra-module leading-prelude ALL_CAPS integer consts in one consumer module when zero shadowing exists.
   (def- fold-local-consts-mod ((src str) (used (map str bool))) -> str
-    (if (str-contains src "/*") src
+    (if (or (str-contains src "/*") (not (str-contains src "const ")) (not (prelude-has-int-const? src 0 (len src) used))) src
       (let* ((sp (split-prelude-int-consts (str-split-lines src) used (map) nil))
-             (consts (car sp))
-             (prelude (car (cdr sp)))
-             (tail (cdr (cdr sp))))
-        (if (= (len consts) 0) src
-          (let ((tail-str (join-lines-loop tail t (strbuf-new 256))))
-            (if (or (body-decl-shadows-const? tail-str 0 consts)
-                    (mod-shadows-local-const? tail-str 0 0 nil consts))
-              src
-              (let* ((folded (fold-consts tail-str consts nil))
-                     (kept (emit-prelude-lines prelude folded nil)))
-                (if (null kept) folded
-                  (cat (join-lines-loop kept t (strbuf-new 128)) "\n" folded)))))))))
+             (consts (car sp)) (prelude (car (cdr sp))) (tail-str (join-lines (cdr (cdr sp)))) (tn (len tail-str)))
+        (if (or (= (len consts) 0) (body-decl-shadows-const? tail-str 0 consts)) src
+          (let ((res (fold-check-local tail-str tn 0 0 0 0 nil nil 0 consts (first-byte-bits (map-keys consts) 0) (strbuf-new tn))))
+            (if (not (car res)) src
+              (let* ((folded (cdr res)) (kept (emit-prelude-lines prelude folded nil)))
+                (if (null kept) folded (cat (join-lines kept) "\n" folded)))))))))
   (def- fold-local-consts-mods ((mods (list (pair str str))) (used-by-mod (map str (map str bool)))
                                 (acc (list (pair str str)))) -> (list (pair str str))
     (if (null mods)
@@ -1625,18 +1623,18 @@
               (proto-eff
                 (if can-fold
                   (let* ((am-refs (collect-am-refs-mods consumers-eff (map)))
-                         (other-str (join-lines-loop other t (strbuf-new 128)))
+                         (other-str (join-lines other))
                          (seed (car (mark-callee-fns other-str fn-names am-refs nil)))
                          (keep (reach-fixpoint fn-names fns seed))
                          (kept-lines (append other (emit-kept-proto fn-names fns keep nil)))
-                         (joined (join-lines-loop kept-lines t (strbuf-new 256)))
+                         (joined (join-lines kept-lines))
                          (proto-folded (fold-consts joined pconsts nil))
                          (bits (first-byte-bits (map-keys pconsts) 0))
                          (live (mark-mods-words (cons (cons "protocol" proto-folded) consumers-eff) pconsts bits (map)))
                          (surviving (retain-surviving-consts proto-lines live nil)))
                     (if (null surviving)
                       proto-folded
-                      (cat (join-lines-loop surviving t (strbuf-new 128)) "\n" proto-folded)))
+                      (cat (join-lines surviving) "\n" proto-folded)))
                   proto-src))
               (all-mods (cons (cons "protocol" proto-eff) consumers-eff)))
          (bundle-mods-loop all-mods (map) used-by-mod can-fold slim (map) nil nil nil (and slim can-fold) (map) (map) nil nil)))))

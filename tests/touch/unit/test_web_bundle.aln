@@ -8,6 +8,22 @@
 (import web_bundle_mods.lex_pins)
 (import web_bundle_mods.gates)
 (import web_bundle_mods.rewrite)
+(import web_bundle_mods.support :only (need-w24b-gest))
+
+;; Pin update-bit reset at "{"/"[" (vs "(") and spaced optional member "a ?. CONST" not folding.
+(def- test-update-bit-and-opt-member () -> bool
+  (let ((p "export const P = 1;\nexport function pf(x) { return x + P; }\n")
+        (c "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"))
+    (need-w24b-gest p c "const BASE = 7;\nexport function ga(x) { x++\n{ BASE + 1; } }\n"
+      (list "{7+1;}") "ASI x++ before block must fold leading BASE+1")
+    (need-w24b-gest p c "const BASE = 7;\nexport function gb() { return ++[BASE][0]; }\n"
+      (list "return++[7][0];") "++ before array literal must fold BASE element")
+    (need-w24b-gest p c "const BASE = 7;\nexport function gd() { return --[BASE][0]; }\n"
+      (list "return--[7][0];") "-- before array literal must fold BASE element")
+    (need-w24b-gest p c "const BASE = 7;\nexport function gc(a) { return a ?. BASE; }\n"
+      (list "const BASE=7;" "a?. BASE") "spaced optional member must not fold BASE")
+    (need-w24b-gest p c "const BASE = 7;\nexport function ge() { return ++(BASE); }\n"
+      (list "const BASE=7;" "return++(BASE);") "++ before parenthesized BASE must not fold")))
 
 ;; Run the full web_bundle bundler, minifier, hoister, lexer, and fail-closed regression suite.
 (def xa-cli-main () -> i64 (!io)
@@ -35,5 +51,6 @@
   (test-r536-template-stack)
   (test-template-and-hazard-regressions)
   (test-lex-window-pins)
+  (test-update-bit-and-opt-member)
   (print "[PASS] test_web_bundle: constant folding, root-preserving tree-shaking, ASI-safe JS/CSS minifier & fail-closed gates PASS")
   0)
