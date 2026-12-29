@@ -1,0 +1,75 @@
+;;; Paired controls for creation metadata, write-failed markers, opens and explicit flushes.
+
+(module step_cases.store_lows
+  (import result :as res)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.store :as st)
+  (import step_cases.store_kit :only (steps err= patch ok-str ed1 ed2 mk-gen created stable
+      native-fs create open-ro open-rw seed pend dur))
+  (export g-store-boundaries)
+
+  ;; Isolate the classifier's creation-record agreement checks from other evidence.
+  (def- classify-records ((mk str) (mt str)) -> i64
+    (let ((a (st/ReadAbsent)))
+      (st/ed-state-code (st/classify-edition (ed1) "notes" a (st/ReadOk mk) (st/ReadOk mt)
+                           a a (st/StatAbsent) (st/ListOk nil)))))
+
+  ;; Each mismatch changes one field in an otherwise valid pair at the same heap budget.
+  (def- creation-agreement-p () -> bool
+    (let* ((ed (ed1)) (nm "notes")
+           (full (sg/DUR-MODE-FULL)) (normal (sg/DUR-MODE-NORMAL))
+           (power (sg/DUR-CLASS-POWER)) (term (sg/DUR-CLASS-TERM))
+           (mk (created nm ed full power))
+           (mt (stable nm ed full power))
+           (mt-mode (stable nm ed normal power))
+           (mt-class (stable nm ed full term)))
+      (and (fx= (classify-records mk mt) 3)
+           (fx= (classify-records (created nm ed normal power) mt-mode) 3)
+           (fx= (classify-records mk mt-mode) 5)
+           (fx= (classify-records (created nm ed full term) mt-class) 3)
+           (fx= (classify-records mk mt-class) 5))))
+
+  ;; A known but invalid current boot ID leaves a valid marker active.
+  (def- write-failed-boundaries-p () -> bool
+    (let* ((ed (ed1)) (nm "notes") (bid "boot-1")
+           (raw (ok-str (st/admf-encode (st/make-writefailedrec t bid ed nm))))
+           (wf (st/ReadOk raw))
+           ;; Replace the first boot ID byte with '/' and repair CRC32C.
+           (bad (patch raw (fx+ 32 (len nm)) 47)))
+      (steps ((rec (st/admf-decode raw ed nm)))
+        (and (st/writefailedrec-boot-known rec) (equal (st/writefailedrec-boot-id rec) bid)
+             (err= (st/admf-decode bad ed nm) 2)
+             (st/write-failed-quarantined-p wf ed nm t bid)
+             (not (st/write-failed-quarantined-p wf ed nm t "boot-2"))
+             (st/write-failed-quarantined-p wf ed nm t "boot/2")))))
+
+  ;; A live read-only open preserves the garbage sibling in both simulator layers.
+  (def- open-live-with-garbage-p () -> bool
+    (let ((nm "notes") (ed (ed1)) (sibling (ed2)) (fnm "genesis.adms") (gen (mk-gen)))
+      (steps ((live (create (native-fs 2 "boot-1") nm ed 2 2))
+              (:let fs (seed live nm sibling fnm gen))
+              (ro (open-ro fs nm))
+              (rw (open-rw fs nm)))
+        (let ((ro-fs (st/simopenres-fs ro)) (rw-fs (st/simopenres-fs rw)))
+          (and (equal (st/simopenres-ed-id ro) ed) (equal (st/simopenres-ed-id rw) ed)
+               (not (st/simopenres-writable ro)) (not (st/simopenres-degraded ro))
+               (st/simopenres-writable rw)
+               (equal (pend ro-fs nm sibling fnm) gen) (equal (dur ro-fs nm sibling fnm) gen)
+               (equal (pend rw-fs nm sibling fnm) ""))))))
+
+  ;; Compare the reported device I/O for successful NONE and FULL flushes.
+  (def- flush-success-p () -> bool
+    (let ((none (st/hcache-empty (sg/DUR-MODE-NONE))) (full (st/hcache-empty (sg/DUR-MODE-FULL))))
+      (steps (((res/Ok (cons n _)) (st/hcache-open none "data" nil))
+              ((res/Ok (cons f _)) (st/hcache-open full "data" nil))
+              (:let dirty-none (st/hcache-mark-dirty n "data"))
+              (:let dirty-full (st/hcache-mark-dirty f "data"))
+              ((res/Ok (cons n2 skipped)) (st/hcache-explicit-flush dirty-none "data" nil))
+              ((res/Ok (cons f2 flushed)) (st/hcache-explicit-flush dirty-full "data" nil)))
+        (and (not skipped) flushed
+             (not (st/hcache-poisoned-p n2)) (not (st/hcache-poisoned-p f2))))))
+
+  ;; Run all boundary pairs through the pure store suite.
+  (def g-store-boundaries () -> bool
+    (and (creation-agreement-p) (write-failed-boundaries-p)
+         (open-live-with-garbage-p) (flush-success-p))))
