@@ -3,7 +3,12 @@
 ;;; The rt_cuda_cg_patch.h helper API, which owns no wire verbs. The driver
 ;;; context returns node parameters as maps: kernel params carry
 ;;; layout-independent u64 words per parameter, while copy and memset maps use
-;;; the CUDA field names in kebab case.
+;;; the CUDA field names in kebab case. The first ceil(sz / 8) words of a
+;;; parameter entry must be integers and further words are ignored. So nil,
+;;; (nil) and any missing or non-integer/nil word in
+;;; [0 .. ceil(sz / 8) - 1] is refused, (5 nil) is accepted at sizes 1..8
+;;; and (5 6 nil) at sizes 9..16, while (5) is refused at 12B and 16B and
+;;; real (0) stays valid when its length meets the first-words rule.
 ;;;
 ;;; Costs match C for B buffers, N nodes and S sites. A scan holds the buffer
 ;;; intervals in one balanced tree sorted by (lo last buffer), which takes
@@ -183,6 +188,40 @@
          (all-p (lambda (x) (and (> (nth 1 x) 0) (>= (nth 0 x) 0) (<= (nth 0 x) 32768)
                                  (<= (+ (nth 0 x) (nth 1 x)) 32768))) xs)))
 
+  ;; True when one kernel parameter entry fails the first-words rule. See
+  ;; the module header: the first ceil(sz / 8) words must be integers and
+  ;; further words are ignored, so nil, (nil) and any missing or
+  ;; non-integer/nil word in [0 .. ceil(sz / 8) - 1] is refused, (5 nil)
+  ;; is accepted at sizes 1..8 and (5 6 nil) at sizes 9..16, (5) is
+  ;; refused at 12B and 16B, and (0) stays valid when len meets the rule.
+  (def- cgp-entry-null-p (e sz)
+    (let ((req (/ (+ sz 7) 8)))
+      (cond ((not (pairp e)) t)
+            ((< (len e) req) t)
+            (t (not (cgp-words-int-p e req))))))
+
+  ;; True when the first n words of xs are all integers (no nil anywhere).
+  (def- cgp-words-int-p (xs n)
+    (cond ((= n 0) t)
+          ((null xs) nil)
+          ((not (integerp (car xs))) nil)
+          (t (cgp-words-int-p (cdr xs) (- n 1)))))
+
+  ;; True when params covers layout under the first-words rule. C checks
+  ;; kernel_params[i] for i below n before reading sz[i] bytes, so every entry
+  ;; below len(layout) must have the first ceil(sz / 8) words as integers,
+  ;; even when sz is below 8 and the word loop would never run. Extra entries
+  ;; past len(layout) and further words in an entry are ignored, as in C.
+  (def- cgp-params-ok-p (params layout)
+    (cgp-params-ok-go (or params nil) (or layout nil)))
+
+  ;; Worker stepping one layout entry per parameter.
+  (def- cgp-params-ok-go (params layout)
+    (cond ((null layout) t)
+          ((null params) nil)
+          ((cgp-entry-null-p (car params) (nth 1 (car layout))) nil)
+          (t (cgp-params-ok-go (cdr params) (cdr layout)))))
+
   ;; Scans u64 words in kernel parameters.
   (def- cgp-scan-words (p layout params node)
     (if (or (null layout) (cgp-done-p p))
@@ -192,11 +231,11 @@
 
   ;; One parameter's complete u64 words.
   (def- cgp-scan-param (p lay words k node)
-    (if (or (> (+ k 8) (nth 1 lay)) (cgp-done-p p))
-      p
-      (let* ((v (or (if words (car words) nil) 0)) (b (cgp-match (get p "tree") v))
-             (p2 (if (>= b 0) (nth 0 (cgp-add-site p v 0 b node (+ (nth 0 lay) k))) p)))
-        (cgp-scan-param p2 lay (if words (cdr words) nil) (+ k 8) node))))
+    (cond ((> (+ k 8) (nth 1 lay)) p)
+          ((cgp-done-p p) p)
+          (t (let* ((v (or (if words (car words) nil) 0)) (b (cgp-match (get p "tree") v))
+                 (p2 (if (>= b 0) (nth 0 (cgp-add-site p v 0 b node (+ (nth 0 lay) k))) p)))
+             (cgp-scan-param p2 lay (if words (cdr words) nil) (+ k 8) node)))))
 
   ;; Kernel node scan. Opaque kernels refuse the whole patch later.
   (def- cgp-scan-kernel (st p node) (!io !dyn !ffi !actors)
@@ -204,7 +243,8 @@
         (let* ((r (c/cu! st "cuGraphKernelNodeGetParams_v2" (list node)))
                (kp (drv-v r)) (layout (if (mapp kp) (cgp-layout st kp 0 nil) nil)))
           (cond ((or (not (= (drv-rc r) 0)) (not (mapp kp)) (not (mf kp "params" nil))
-                     (mf kp "extra" nil) (not (cgp-layout-ok-p layout)))
+                     (mf kp "extra" nil) (not (cgp-layout-ok-p layout))
+                     (not (cgp-params-ok-p (mf kp "params" nil) layout)))
                  (put p "opaque" (+ (mf p "opaque" 0) 1)))
                 (t (cgp-finish (cgp-scan-words p layout (mf kp "params" nil) (get p "n-nodes"))
                                (put (put (put (put (map) "node" node) "type" 0) "dirty" nil)

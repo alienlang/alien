@@ -380,7 +380,8 @@
                  (let ((r (stm-activate st (stm-get st "default" 0))))
                    (if (c/kv-err-p r) r (progn (stm-set! st "active" 0) r))) (c/kv-ok ""))))
       (cond ((c/kv-err-p a) a)
-            (t (c/hook! st "stream-freeing" (list ds (stm-get st "default" 0)))
+            (t (if (= (stm-get st "active" 0) sid) (stm-set! st "active" 0) nil)
+               (c/hook! st "stream-freeing" (list ds (stm-get st "default" 0)))
                (c/hook! st "streams-on-sync" (list ds))
                (let ((pa (or (c/hook! st "paged-attn-on-stream-free" (list ds)) 0))
                      (kv (kvq/cuda-kv-quant-on-stream-free! st ds)))
@@ -541,9 +542,48 @@
                         (if (stm-poll-all st xs 10000) t
                             (progn (c/ctx0 st "rt-poison!" nil) nil))))))))
 
+  ;; Parses an env timeout, matching stm_as_parse_timeout_ms: skip leading
+  ;; whitespace, then one optional sign, digits to the end, nothing else.
+  ;; Returns the value, or nil on any malformed text, trailing text, or
+  ;; overflow.
+  (def- stm-parse-timeout (s)
+    (if (not (stringp s))
+      nil
+      (let ((i (stm-timeout-skip-ws s 0)))
+        (if (>= i (len s))
+          nil
+          (let ((b (byte s i)))
+            (cond ((= b 43) (stm-timeout-parsed s (+ i 1) nil))
+                  ((= b 45) (stm-timeout-parsed s (+ i 1) t))
+                  (t (stm-timeout-parsed s i nil))))))))
+
+  ;; First index past leading C whitespace.
+  (def- stm-timeout-skip-ws (s i)
+    (if (and (< i (len s)) (let ((b (byte s i))) (or (= b 32) (and (>= b 9) (<= b 13)))))
+      (stm-timeout-skip-ws s (+ i 1)) i))
+
+  ;; Digits from i to the end, with an optional minus sign.
+  (def- stm-timeout-parsed (s i neg)
+    (stm-timeout-digits s i neg 0 0))
+
+  ;; Digit worker, rejecting overflow past INT64_MAX magnitude.
+  (def- stm-timeout-digits (s i neg v nd)
+    (cond
+      ((>= i (len s))
+       (cond
+         ((= nd 0) nil)
+         (neg (- 0 v))
+         (t v)))
+      ((let ((b (byte s i))) (or (< b 48) (> b 57))) nil)
+      (t (let ((d (- (byte s i) 48)))
+           (if (or (> v 922337203685477580)
+                   (and (= v 922337203685477580) (> d 7)))
+             nil
+             (stm-timeout-digits s (+ i 1) neg (+ (* v 10) d) (+ nd 1)))))))
+
   ;; Timeout override with the old nonnegative rule.
   (def- stm-timeout (s teardown cur)
-    (let ((v (if s (c/parse-i64 s) nil)))
+    (let ((v (if (stringp s) (stm-parse-timeout s) nil)))
       (if (and (integerp v) (>= v 0) (or (not teardown) (> v 0))) v cur)))
 
   ;; One bounded poll per stream through P2P's clock-aware hook.
@@ -612,7 +652,8 @@
 
   ;; Frees parked allocations.
   (def- stm-free-parked (st) (!io !dyn !ffi !actors)
-    (if (and (stm-state st) (not (c/rt-capturing-p st)))
+    (if (and (stm-state st) (not (c/rt-capturing-p st))
+             (not (c/hook! st "capture-stuck?" nil)))
       (progn (stm-free-ptrs st (stm-get st "parked" nil)) (stm-set! st "parked" nil)) nil))
 
   ;; Frees pointers in order.
@@ -654,6 +695,7 @@
                (cond ((= kind 1) (cond ((< op 0) -5) ((not (= (snum a) (snum b))) -6)
                                        (t (list (snum a) p2p))))
                      ((= kind 2) (if (or (< (snum a) 0) (<= world 0)
+                                          (>= (* (snum a) world) 9223372036854775808)
                                           (not (= (snum b) (* (snum a) world)))) -6
                                      (list (snum a) -1)))
                      ((= kind 3) (cond ((< op 0) -5)
@@ -850,6 +892,9 @@
                      ((= (snum a) 0)
                       (stm-bar-go (cdr pairs) (+ i 1) (or dt (sdt a)) ne tn tb
                                   inplace amask outs))
+                     ((or (> (+ tn (snum a)) 18446744073709551615)
+                          (> (+ tb (c/tensorslot-nbytes a)) 18446744073709551615))
+                      (list -6 i))
                      (t (stm-bar-go (cdr pairs) (+ i 1) (or dt (sdt a)) (cons i ne)
                                     (+ tn (snum a)) (+ tb (c/tensorslot-nbytes a))
                                     (and inplace (= (sptr a) (sptr b)))
@@ -875,7 +920,8 @@
                      ((or (not (c/tensorslot-is-cuda a)) (not (c/tensorslot-is-cuda b))
                           (not (= (sdt a) (sdt b)))) (list -2 i))
                      ((or (< (snum a) 0)
-                          (and (= kind 2) (not (= (snum b) (* (snum a) world))))
+                          (and (= kind 2) (or (>= (* (snum a) world) 9223372036854775808)
+                                               (not (= (snum b) (* (snum a) world)))))
                           (and (= kind 3) (or (not (= (mod (snum a) world) 0))
                                               (not (= (snum b) (/ (snum a) world))))))
                       (list -3 i))
