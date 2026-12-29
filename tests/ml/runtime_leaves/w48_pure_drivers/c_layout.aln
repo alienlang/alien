@@ -1,0 +1,64 @@
+;;; Offsets, sizes and element counts of C structs, and values of enumerators and macros, for the drivers in the two
+;;; w48_pure_drivers directories. dwarf_reader.aln reads them from the debug information of the runtime, and
+;;; c_macros.aln from the output of the C preprocessor. A name that is missing there is an error.
+
+(module w48_pure_drivers.c_layout
+  (import sh :as sh)
+  (import str :as s)
+  (import dwarf_reader :as d)
+  (import c_macros :as m)
+  (export macros! layout-module)
+
+  ;; Macros that the preprocessor command argv leaves defined, by name.
+  (def macros! ((argv (list str))) -> (map str str) !exec
+    (let ((r (sh/exec-cmd (append argv (list "-E" "-dM")) "")))
+      (if (fx= (at r 0) 0) (m/read-macros (s/split-lines (at r 1)) (map)) (error (cat "macros of the runtime: " (at r 2))))))
+
+  ;; ---- Facts: lines "NAME OFFSET SIZE COUNT", where an array has the size of one element ----
+
+  (def- fact ((name str) (off int) (size int) (count int)) -> str
+    (cat name " " (str off) " " (str size) " " (str count) "\n"))
+  (def- product ((ns (list int))) -> int (if (null ns) 1 (* (car ns) (product (cdr ns)))))
+  ;; DWARF tags: 1 an array, 13 a member, 19 a struct, 21 a function, 23 a union.
+  (def- record? ((x d/Die)) -> bool (or (fx= (d/die-tag x) 19) (fx= (d/die-tag x) 23)))
+
+  ;; The fact of a value at offset off whose type is entry i of unit u, and those of the members inside it. The elements
+  ;; of an array of structures give theirs only at the root, as members of the array.
+  (def- value-facts ((u d/Unit) (name str) (off int) (i i64) (root bool)) -> str
+    (let* ((j (d/bare u i)) (x (d/die-at u j)) (tag (d/die-tag x)))
+      (if (fx= tag 1)
+        (let ((el (d/ref x 73)))
+          (cat (fact name off (d/type-size u el) (product (d/dims u x))) (if root (record-facts u name off el) "")))
+        (cat (fact name off (if (fx= tag 21) 0 (d/type-size u j)) 1) (record-facts u name off j)))))
+  ;; Facts of the members of type i, if it is a structure or union.
+  (def- record-facts ((u d/Unit) (path str) (off int) (i i64)) -> str
+    (let ((x (d/die-at u (d/bare u i)))) (if (and (record? x) (d/die-kids x)) (member-facts u (d/die-next x) path off "") "")))
+  ;; Facts of the members from entry i on. A union gives no offsets, an unnamed member lends its own members to the
+  ;; structure, and bit fields (attribute 13) are left out.
+  (def- member-facts ((u d/Unit) (i i64) (path str) (off int) (acc str)) -> str
+    (let* ((x (d/die-at u i)) (at (+ off (or (d/num x 56) 0))))
+      (if (fx= (d/die-tag x) 0) acc
+        (member-facts u (d/past-kids u x) path off
+          (cond ((or (not (fx= (d/die-tag x) 13)) (d/with? x 13)) acc)
+                ((d/with? x 3) (cat acc (value-facts u (cat path "." (d/die-name u x)) at (d/ref x 73) nil)))
+                (t (cat acc (record-facts u path at (d/ref x 73)))))))))
+
+  ;; v, which must be there.
+  (def- found ((name str) (v any)) -> any (if (null v) (error (cat "the runtime defines no " name)) v))
+  (def- root-facts ((x d/Dwarf) (name str)) -> str
+    (let ((r (found name (d/root-type x name)))) (value-facts (car r) name 0 (cdr r) t)))
+  (def- each-fact ((f (fn (str) str)) (names (list str))) -> str
+    (if (null names) "" (cat (f (car names)) (each-fact f (cdr names)))))
+
+  ;; Source of the module w48_layout. Its text holds the facts of the structures and variables types, enumerators
+  ;; enums and macros defs of the linked program or Mach-O object image. c_fields.aln looks them up while a driver compiles.
+  (def layout-module ((image str) (macros (map str str)) (types (list str)) (enums (list str)) (defs (list str))) -> str
+    !fs-ro
+    (let* ((x (d/dwarf-new (d/load-image image))) (enum (lambda ((n str)) -> (? int) (d/const-of x n)))
+           (value (lambda ((n str) (v (? int))) -> str (fact n (found n v) 4 1))))
+      (cat "(module w48_layout\n  (export facts)\n  (def facts () -> str \"\\n"
+           (s/replace-all (cat (each-fact (lambda ((n str)) -> str (root-facts x n)) types)
+                               (each-fact (lambda ((n str)) -> str (funcall value n (funcall enum n))) enums)
+                               (each-fact (lambda ((n str)) -> str (funcall value n (m/macro-int macros enum n))) defs))
+                          "\n" "\\n")
+           "\"))\n"))))

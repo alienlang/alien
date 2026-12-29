@@ -1,0 +1,242 @@
+;;; How the runtime learns that work of a group has ended before it frees memory: through events on caller streams,
+;;; through a drain when the driver has no events, and after launches that fail. Work of the peer group on the same
+;;; stream must not count.
+;;; C types: RtDmaCap RtDmaCapCtl
+;;; C constants: RT_DMA_READY ncclFloat32 ncclSum
+;;; C macros: RT_DMA_CAP_CTL_BYTES RT_DMA_CAP_FAULT
+
+(module w48_pure_drivers.ev_fences
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w48_pure_drivers.c_fields :as c)
+  (import w48_pure_drivers.ev_kit)
+  (import w48_pure_drivers.ev_order :only (accept-graphs! empty-graph! run-graph! free-graph!))
+  (export check-fences reduce-range call-range)
+
+  (extern-c cap-coll! "c_cap_coll" ((st c-ptr) (verb c-str) (pg i32) (in i32) (out i32) (route c-str)) -> void)
+  (extern-c cap-finish "c_cap_finish" ((st c-ptr)) -> i32)
+  (extern-c range-reduce! "c_rt_streams_lane_allreduce_range"
+    ((st c-ptr) (pg i32) (p u64) (n u64) (dtype i32) (ndt i32) (op i32) (wait i32) (done i32) (join bool) (code c-ptr)
+     (msg c-ptr)
+     (mn u64)) -> bool)
+  (extern-c ctrl-word "ev_ctrl_word" ((group i64)) -> i64)
+
+  ;; ---- Streams of the caller without events ----
+
+  ;; A caller stream has a collective of coll ms and a graph of graph ms, adv ms ago, and is detached by restore
+  ;; (detach 0) or by STREAM_SET 0 or 1. Then the caller destroys it (after 0) or its handle names a new stream (1).
+  ;; The driver has no event query (api 0), no events (1) or no queries at all (2). With api 3 only an asynchronous
+  ;; copy of STREAM_SET is pending. Without a fence the detach drains the stream for up to the 60 ms of the group.
+  ;; What it can't drain is kept forever, and the session is poisoned.
+  (def- check-unfenced-detach ((api i64) (detach i64) (after i64) (coll i64) (graph i64) (adv i64) (arena i64)) -> i64
+    !ffi
+    (with-session (st 60 2)
+      (let* ((c (cat "unfenced detach " (str (list api detach after coll graph adv arena))))
+             (left (if (fx> (fx+ coll graph) adv) (fx- (fx+ coll graph) adv) 0)) (copy (fx= api 3))
+             (polls (not (fx= api 2)))
+             (drained (or copy (and polls (or (fx= left 0) (and (fx> coll 0) (fx<= left 60))))))
+             (kept (and (not copy) (fx> coll 0) (not drained)))
+             (drain-ms (cond (copy left) ((and polls (fx> coll 0)) (if (fx< left 60) left 60)) (t 0)))
+             (aborts (if (or kept (and (not drained) (fx> left 0))) 1 0)))
+        (c/put! st "RtState.is_inproc" 1)
+        (if (fx= arena 1) (arena!) 0)
+        (let ((gid (if (fx> graph 0) (empty-graph! st) 0)))
+          (if (or (fx= api 0) (fx= api 2)) (p2p! "cuEventQuery" nil) nil)
+          (if (fx= api 1) (hook! st "cuEventCreate" nil) nil)
+          (if (fx= api 2) (p2p! "cuStreamQuery" nil) nil)
+          (caller! st (CALLER))
+          (if (fx> coll 0) (allreduce! st 0 coll (RUNS)) 0)
+          (if (fx> graph 0) (run-graph! st gid graph) 0)
+          (if copy (c/fields! st "RtState" "cu.async_dma_pending" 1 "cu.async_dma_stream" (CALLER)) 0)
+          (advance! adv)
+          (let ((events (ev n)) (t0 (now)))
+            (if (fx= detach 0) (caller! st -1) (select! st (fx- detach 1)))
+            (must c (= (- (now) t0) drain-ms) (fx= (ev n) events)))
+          (if copy
+            (must c (= (c/get st "RtState.cu.async_dma_pending") 0) (= (c/get st "RtState.cu.async_dma_stream") 0))
+            nil)
+          (if (fx= after 0) (ev! dead-s (CALLER)) (reuse-handle! (CALLER)))
+          (if (fx= detach 0) nil (caller! st -1))
+          (must c (= (c/get st "RtState.cu.stream") (SESSION)) (not (poisoned? st)))
+          (let ((saved (peer-copy)))
+            (must c (= (timed! st "DIST_DESTROY 0") (if (and (fx= arena 1) (not kept)) 5 0))
+                  (answered? st (if kept "ERR_SESSION_POISONED" "OK 81")) (eq (poisoned? st) kept)
+                  (fx= (c/counter "abort_mask") aborts) (fx= (c/counter "g_r6_destroy_cnt") (fx- 1 aborts))
+                  (fx= (c/counter "releases") (cond (kept 0) ((fx= arena 1) 3) (t 1)))
+                  (= (c/get (group 0) "RtDistGroup.active") 0) (same-peer? saved) (clean?)))
+          (if (fx> gid 0) (progn (c/put! st "RtState.poisoned" 0) (free-graph! st gid)) nil)
+          (free-graph-buffers! st)))))
+
+  (def- detach-cases () -> (list (list i64))
+    '((0 0 0 10 0 0 0) (0 0 1 10 0 0 0) (0 0 1 10 0 0 1) (0 0 0 10 200 0 0) (0 0 1 10 200 0 0) (0 0 1 10 200 0 1)
+      (0 1 0 10 0 0 0) (0 2 1 10 0 0 0) (0 1 0 10 200 0 0) (0 2 1 10 200 0 0) (0 0 0 10 0 20 0) (0 0 0 0 200 0 0)
+      (1 0 0 10 0 0 0) (1 0 1 10 200 0 0) (1 2 1 10 0 0 0) (2 0 0 10 0 0 0) (2 2 1 10 0 0 1) (3 1 0 10 0 0 0)
+      (3 2 0 10 0 0 0)))
+
+  ;; ---- Launches that fail ----
+
+  ;; The group can't wait for its predecessor, so nothing is enqueued and nothing is tracked. Later work on that
+  ;; stream isn't its own.
+  (def- check-refused-wait () -> i64 !ffi
+    (with-session (st 60 2)
+      (let ((c "refused wait"))
+        (arena!)
+        (select! st 1)
+        (allreduce! st 0 5 (RUNS))
+        (select! st 2)
+        (hook! st "cuStreamWaitEvent" "ev_wait_fail")
+        (wire! st (sum-request 0 1 2))
+        (must c (answered? st "ERR_CUDA"))
+        (hook! st "cuStreamWaitEvent" "ev_wait")
+        (must c (= (fallback (group 0) (c/get st "RtState.cu.stream")) 0) (fx= (depth (USER2)) 0))
+        (advance! 10)                   ; a predecessor that ended needs no fence
+        (closes-soon! c st))))
+
+  ;; Group 0 closes although foreign work of 200 ms is behind its own on the current stream.
+  (def- closes-soon! ((c str) (st int)) -> bool !ffi
+    (enq! (c/get st "RtState.cu.stream") 200 (RUNS) 0 0)
+    (let ((t0 (now)))
+      (expect! st "DIST_DESTROY 0" "")
+      (must c (not (poisoned? st)) (<= (- (now) t0) 5) (clean?)))
+    (advance! 200))
+
+  ;; The control words of the copy engine of group 1.
+  (def- copy-engine () -> int !ffi (c/elem (c/global "g_dma_cap") "g_dma_cap" 1))
+  ;; Launches a graph whose copy engine reports a fault.
+  (def- on-faulty-graph ((exec int) (s int)) -> i64 !ffi
+    (if (= exec 0) (die "launch of no graph") nil)
+    (enq! s 5 (RUNS) 1 0)
+    (c/put! (c/get (copy-engine) "RtDmaCap.map") "RtDmaCapCtl.abort_flag" (c/const "RT_DMA_CAP_FAULT"))
+    0)
+  ;; A replay that ran and then failed is tracked with its own fence.
+  (def- check-faulty-replay () -> i64 !ffi
+    (with-session (st 60 2)
+      (let ((c "faulty replay"))
+        (accept-graphs! st)
+        (c/put! st "RtState.cu.cuGraphLaunch" (ffi-callback on-faulty-graph ((exec c-ptr) (s c-ptr)) -> i32))
+        (nccl! "ncclAllReduce" "c_cap_reduce")
+        (expect! st "CGRAPH_BEGIN" "")
+        (cap-coll! st "DIST_P2P_ALLREDUCE" 0 1 2 "nccl")
+        (let ((gid (cap-finish st)))
+          (nccl! "ncclAllReduce" "ev_nccl_ar")
+          (c/fill! (copy-engine) "RtDmaCap" "st" st "state" (c/const "RT_DMA_READY") "map"
+                   (k/zbuf (c/const "RT_DMA_CAP_CTL_BYTES")))
+          (wire! st (cat "CGRAPH_RUN " (str gid) " 0 1"))
+          (must c (answered? st "ERR_DIST_TIMEOUT") (fx= (depth (SESSION)) 1)
+            (fx= (fxand (c/counter "abort_mask") 2) 2))
+          (let ((w (fallback (group 0) (c/get st "RtState.cu.stream"))))
+            (must c (not (= w 0)) (not (= (c/get w "RtWork.done") 0))
+              (= (event-end (c/get w "RtWork.done")) (+ (now) 5))))
+          (c/fill! (copy-engine) "RtDmaCap")
+          (advance! 10)
+          (closes-soon! c st)
+          (free-graph! st gid)))))
+
+  ;; Calls (f code msg) with cleared buffers for an error code and a message, and gives (result . code).
+  (def call-range ((f (fn (int int) bool !ffi))) -> (pair bool str) !ffi
+    (k/scope (let* ((code (k/zbuf 64)) (msg (k/zbuf 256)) (ok (f code msg))) (cons ok (k/cstr-at code 64)))))
+
+  ;; An all-reduce of n floats of tensor 1 on the lane of group 0. Gives (result . code).
+  (def reduce-range ((st int) (n i64) (wait i64) (join bool)) -> (pair bool str) !ffi
+    (call-range (lambda ((code int) (msg int)) -> bool
+                  (range-reduce! st 0 (c/tag 65536) n (c/const "DT_F32") (c/const "ncclFloat32") (c/const "ncclSum")
+                                 wait 0 join
+                                 code msg 256))))
+
+  ;; An NCCL call that launches work on the shared stream and then fails still needs a fence. k picks the request.
+  (def- check-partial-launch ((slow bool) (k i64)) -> i64 !ffi
+    (with-session (st (if slow 30000 60) 2)
+      (let ((c (cat "partial launch " (str slow) " " (str k))))
+        (hook! st "cuStreamCreate" nil)
+        (nccl! "ncclAllReduce" "ev_nccl_ar_fail")
+        (ev! op-ms 10)
+        (if (fx= k 0)
+          (must c (equal (reduce-range st 16 0 nil) (cons nil "ERR_DIST_NCCL")))
+          (progn
+            (wire! st (if (fx= k 1) (cat "NCCL_ALLREDUCE_ASYNC 0 " (handle 1) " " (handle 2) " sum 0 0")
+                        (cat "NCCL_BUCKET_ALLREDUCE_ASYNC 0 sum 0 0 1 " (handle 1))))
+            (must c (answered? st "ERR_DIST_NCCL"))))
+        (must c (or (fx= k 2) (= (ffi-read-u64 (c/elem (streams st) "RtCudaStreamsState.lanes" 0) 0) (SHARED)))
+              (fx= (depth (SHARED)) 1))
+        (nccl! "ncclAllReduce" "ev_nccl_ar")
+        (bucket! st (if slow 6000 200))
+        (must c (fx= (depth (SHARED)) 2))
+        (destroys-beside-peer! c st 10))))
+
+  ;; ---- Work of the peer on the same stream ----
+
+  ;; The peer has work of later ms behind the 10 ms of group 0 on one stream, and nobody synchronized. The own work
+  ;; has ended or still runs (k 1), the stream is the NULL one (2), and the arena is freed alone (3) or with the group
+  ;; (4).
+  (def- check-own-before-peer ((cap i64) (later i64) (k i64)) -> i64 !ffi
+    (with-session (st cap 2)
+      (let ((c (cat "own before peer " (str cap) " " (str k))) (arena (fx>= k 3)) (closes (if (fx= k 3) 0 1)))
+        (if (fx= k 2)
+          (progn (c/put! st "RtState.cu.stream" 0) (c/put! (streams st) "RtCudaStreamsState.default_stream" 0))
+          0)
+        (if arena (arena!) 0)
+        (allreduce! st 0 10 (RUNS))
+        (allreduce! st 1 later (RUNS))
+        (if (fx= k 1) nil (advance! 15))
+        (let ((saved (peer-copy)))
+          (must c (= (timed! st (if (fx= closes 1) "DIST_DESTROY 0" "DIST_P2P_AR_FREE 0"))
+                     (cond (arena 5) ((fx= k 1) 10) (t 0)))
+                (answered? st "OK 81") (not (poisoned? st)) (= (c/get (group 0) "RtDistGroup.active") (fx- 1 closes))
+                (clean?)
+                (fx= (c/counter "abort_mask") closes) (fx= (c/counter "g_r6_destroy_cnt") 0)
+                (fx= (c/counter "releases") (if arena (fx+ 2 closes) 1))
+                (or (fx= closes 0) (fx= (ev freed) (fx- (ev n) 2))))
+          (check-peer! c st saved)))))
+
+  ;; A stuck collective behind an ended one of the peer: the abort gets its share of the time, for both requests.
+  (def- check-stuck-behind-peer ((cap i64) (want i64) (closes i64)) -> i64 !ffi
+    (with-session (st cap 2)
+      (let ((c (cat "stuck behind peer " (str cap) " " (str closes))))
+        (arena!)
+        (allreduce! st 1 10 (RUNS))
+        (advance! 100)
+        (allreduce! st 0 0 (STUCK))
+        (advance! 30)
+        (let ((saved (peer-copy)))
+          (must c (= (timed! st (if (fx= closes 1) "DIST_DESTROY 0" "DIST_P2P_AR_FREE 0")) want)
+            (answered? st "ERR_DIST_TIMEOUT")
+                (not (poisoned? st)) (= (c/get (group 0) "RtDistGroup.active") (fx- 1 closes))
+                (fx= (c/counter "abort_mask") 1)
+                (fx= (c/counter "g_r6_destroy_cnt") 0) (fx= (ctrl-word 0) 0) (clean?))
+          (check-peer! c st saved)))))
+
+  ;; The same behind a peer that still runs, in a chain of two stuck streams that an event connects, and for a kernel
+  ;; that never ends, which poisons the session.
+  (def- check-stuck-chain ((kind sym) (groups i64) (want i64)) -> i64 !ffi
+    (with-session (st 100 groups)
+      (let ((c (cat "stuck chain " (str kind))) (lost (eq kind 'dead)))
+        (arena!)
+        (case kind
+          ((peer) (allreduce! st 1 60 (RUNS)) (allreduce! st 0 0 (STUCK)) (advance! 30))
+          ((event)
+           (expect! st "EVENT_CREATE 0" " 1")
+           (select! st 3)
+           (allreduce! st 0 0 (STUCK))
+           (expect! st "EVENT_RECORD 1 3" "")
+           (expect! st "STREAM_WAIT_EVENT 1 1" "")
+           (select! st 1)
+           (allreduce! st 0 0 (STUCK))
+           (select! st 0)
+           (advance! 30))
+          (else (allreduce! st 0 0 (DEAD))))
+        (let ((saved (peer-copy)))
+          (must c (= (timed! st "DIST_DESTROY 0") want)
+            (answered? st (if lost "ERR_SESSION_POISONED" "ERR_DIST_TIMEOUT"))
+                (eq (poisoned? st) lost) (fx= (c/counter "abort_mask") 1) (fx= (c/counter "g_r6_destroy_cnt") 0)
+                (clean?))
+          (if lost (must c (fx= (c/counter "releases") 0)) (check-peer! c st saved))))))
+
+  (def check-fences () -> bool !ffi
+    (k/each (x (detach-cases)) (apply check-unfenced-detach x))
+    (check-refused-wait)
+    (check-faulty-replay)
+    (k/times (k 0 5) (check-own-before-peer 60 200 k) (check-own-before-peer 30000 6000 k))
+    (k/times (closes 0 2) (check-stuck-behind-peer 100 52 closes) (check-stuck-behind-peer 30000 4002 closes))
+    (check-stuck-chain 'peer 2 67)
+    (check-stuck-chain 'event 2 54)
+    (check-stuck-chain 'dead 1 100)
+    (k/times (k 0 3) (check-partial-launch nil k) (check-partial-launch t k))))

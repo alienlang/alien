@@ -1,0 +1,180 @@
+;;; One request of the jagged attention traces: what was sent, every driver call it made (cuda_trace.als), and the
+;;; reply, error, counters, workspaces and epochs after it.
+;;; C types: RtJagState RtJagWs RtJbaState RtGraphUses
+;;; C macros: FE_INVALID FE_DIVBYZERO FE_OVERFLOW FE_UNDERFLOW FE_INEXACT
+
+(module w48_pure_drivers.jag_trace
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w48_pure_drivers.c_fields :as c)
+  (import w48_pure_drivers.jag_state)
+  (export traced! dispatch reply-code reply-message hex check-attention same-thresholds? clear-flags! hex-float)
+
+  (extern-c bmm-dispatch "c_rt_jba_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (n i32) (pay c-ptr) (pn u64) (code c-ptr) (msg c-ptr) (mn u64)) -> i32)
+  (extern-c jagged-dispatch "c_rt_cuda_jagged_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (n i32) (pay c-ptr) (pn u64) (code c-ptr) (msg c-ptr) (mn u64)) -> i32)
+  (extern-c c-thresholds "c_rt_jag_ts_thresholds" ((nb i32) (div f64) (out c-ptr)) -> void)
+  (extern-c c-log "log" ((x f64)) -> f64)
+  (extern-c fe-clear "feclearexcept" ((mask i32)) -> i32)
+  (extern-c fe-test "fetestexcept" ((mask i32)) -> i32)
+  (extern-c fe-hold "feholdexcept" ((env c-ptr)) -> i32)
+  (extern-c fe-restore "fesetenv" ((env c-ptr)) -> i32)
+
+  ;; ---- Text forms ----
+
+  (def- hex-digit ((v i64)) -> str (sub "0123456789abcdef" v (fx+ v 1)))
+  ;; An unsigned number in hexadecimal.
+  (def hex ((v int)) -> str (if (< v 16) (hex-digit (k/low32 v)) (cat (hex (/ v 16)) (hex-digit (k/low32 (mod v 16))))))
+  (def- strip-zeros ((s str)) -> str
+    (if (and (fx> (len s) 0) (fx= (byte s (fx- (len s) 1)) 48)) (strip-zeros (sub s 0 (fx- (len s) 1))) s))
+  ;; A normal number or zero as %a prints it.
+  (def hex-float ((x f64)) -> str
+    (let* ((bits (f64->bits x)) (word (if (< bits 0) (+ bits 18446744073709551616) bits))
+           (man (mod word 4503599627370496))
+           (e (fx- (k/low32 (mod (/ word 4503599627370496) 2048)) 1023)) (sign (if (< word 9223372036854775808) "" "-"))
+           (digits (strip-zeros (sub (hex (+ man 4503599627370496)) 1 14))))
+      (if (f64= x 0.0) (cat sign "0x0p+0")
+        (cat sign "0x1" (if (equal digits "") "" ".") digits "p" (if (fx< e 0) "" "+") (str e)))))
+  (def- pointer-text ((p int)) -> str (if (= p 0) "(nil)" (cat "0x" (hex p))))
+  (def- signed ((v int)) -> str (str (k/signed32 v)))
+
+  ;; ---- Floating-point state ----
+
+  (def- all-flags () -> i64
+    (fx+ (fx+ (c/const "FE_INVALID") (c/const "FE_DIVBYZERO"))
+         (fx+ (c/const "FE_OVERFLOW") (fx+ (c/const "FE_UNDERFLOW") (c/const "FE_INEXACT")))))
+  (def clear-flags! () -> i64 !ffi (fe-clear (all-flags)))
+  ;; The raised flags as the same bits on every host.
+  (def- flag-bits () -> i64 !ffi
+    (let* ((e (fe-test (all-flags))) (bit (lambda ((mask i64) (v i64)) -> i64 (if (fx= (fxand e mask) 0) 0 v))))
+      (fx+ (fx+ (bit (c/const "FE_INVALID") 1) (bit (c/const "FE_DIVBYZERO") 2))
+           (fx+ (bit (c/const "FE_OVERFLOW") 4) (fx+ (bit (c/const "FE_UNDERFLOW") 8)
+                                                     (bit (c/const "FE_INEXACT") 16))))))
+
+  ;; ---- Thresholds of the time buckets ----
+
+  (def- buckets () -> i64 (c/count "RtJagState.ts_thr"))
+  (def- never () -> int 18446744073709551615)
+
+  ;; Bucket of time v: floor(log v / div).
+  (def- bucket-of ((v int) (div f64)) -> f64 !ffi (f64-floor (f64/ (c-log (f64 v)) div)))
+  ;; want[i] is the first time in bucket i. Only if there is no such 64-bit time, or 2 is in a later bucket, is it
+  ;; something else.
+  (def- first-time? ((want int) (i i64) (div f64)) -> bool !ffi
+    (let ((v (ffi-read-u64 want (fx* 8 i))) (b (f64 i)))
+      (if (f64< (bucket-of (never) div) b) (= v (never))
+        (and (>= v 2) (not (f64< (bucket-of v div) b)) (or (= v 2) (f64< (bucket-of (- v 1) div) b))))))
+  ;; Whether the thresholds at t are those of nb buckets and div. log() depends on the host, so they are compared with
+  ;; a fresh computation, which is checked. Tally 4 holds the last one, 5 its nb and 6 the bits of its div. The
+  ;; caller's floating-point state doesn't change.
+  (def same-thresholds? ((t int) (nb i64) (div f64)) -> bool !ffi
+    (let ((want (ref thresholds)) (bits (f64->bits div)))
+      (if (and (= (k/tally 5) nb) (= (k/tally 6) bits)) nil
+        (k/scope
+          (let ((env (k/zbuf 256)))
+            (fe-hold env)
+            (c-thresholds nb div want)
+            (k/times (i 1 (fx+ nb 1)) (k/hook-chk! (cat "threshold " (str i)) (first-time? want i div)))
+            (k/hook-chk! "outer thresholds" (and (= (ffi-read-u64 want 0) 0)
+                                                 (= (ffi-read-u64 want (fx* 8 (fx+ nb 1))) (never))))
+            (fe-restore env)
+            (k/tally! 5 nb)
+            (k/tally! 6 bits))))
+      (k/same-bytes? t want (fx* 8 (buckets)))))
+  ;; Checks the thresholds in the attention block p, which has nb at byte 180 and the weights of the time buckets at
+  ;; 112. Without weights they may be zeros or those of the session. Gives 1 unless they are zeros.
+  (def check-attention ((p int)) -> i64 !ffi
+    (let* ((js (c/get (st) "RtState.cu.jagged")) (t (+ p 224)) (zero (= (digest t (fx* 8 (buckets))) (ref zero-digest)))
+           (div (ffi-read-f64 js (c/offset "RtJagState.ts_div"))))
+      (k/hook-chk! "thresholds of a launch"
+        (if (= (ffi-read-u64 p 112) 0) (or zero (same-thresholds? t (k/low32 (c/get js "RtJagState.ts_nb")) div))
+          (same-thresholds? t (ffi-read-i32 p 180) div)))
+      (if zero 0 1)))
+
+  ;; ---- State after a request ----
+
+  (def- uses-text ((p int)) -> str !ffi (cat ":" (str (c/get p "RtGraphUses.first")) "-"
+                                             (str (c/get p "RtGraphUses.last"))))
+  ;; f of the numbers from i to n - 1, joined.
+  (def- joined ((f (fn (i64) str !ffi)) (i i64) (n i64)) -> str !ffi
+    (if (fx>= i n) "" (cat (f i) (joined f (fx+ i 1) n))))
+  ;; How many of the pointers i to n - 1 at p are set, or with bits a mask of them.
+  (def- set-count ((p int) (i i64) (n i64) (bits bool)) -> i64 !ffi
+    (if (fx= i n)
+      0
+      (fx+
+        (cond
+          ((= (ffi-read-ptr p (fx* 8 i)) 0) 0)
+          (bits (fxshl 1 i))
+          (t 1))
+        (set-count p (fx+ i 1) n bits))))
+
+  ;; The jagged state: modules, kernels, device limits, thresholds, buffers to free and workspaces.
+  (def- jagged-text ((js int)) -> str !ffi
+    (let ((div (ffi-read-f64 js (c/offset "RtJagState.ts_div"))) (nb (k/low32 (c/get js "RtJagState.ts_nb")))
+          (retired (k/low32 (c/get js "RtJagState.n_retired"))) (n-ws (k/low32 (c/get js "RtJagState.n_ws"))))
+      (k/chk! "thresholds of the session"
+        (or (= (c/get js "RtJagState.ts_valid") 0) (same-thresholds? (c/elem js "RtJagState.ts_thr" 0) nb div)))
+      (cat " J" (hex (set-count (c/elem js "RtJagState.mod" 0) 0 (c/count "RtJagState.mod") t))
+           "," (str (set-count (c/elem js "RtJagState.fn" 0) 0 (c/count "RtJagState.fn") nil))
+           "," (signed (c/get js "RtJagState.optin_smem")) "," (signed (c/get js "RtJagState.num_sms"))
+           "," (signed (c/get js "RtJagState.norm_bwd_smem")) " T" (str (c/get js "RtJagState.ts_valid")) "," (str nb)
+           "," (hex-float div) " R" (str retired) " W" (str n-ws)
+           (joined (lambda ((i i64)) -> str
+                     (cat " " (hex (ffi-read-u64 (c/elem js "RtJagState.retired" i) 0))
+                          (uses-text (c/elem js "RtJagState.retired_uses" i))))
+                   0 retired)
+           (joined (lambda ((i i64)) -> str
+                     (let ((ws (c/elem js "RtJagState.ws" i)))
+                       (cat " " (pointer-text (c/get ws "RtJagWs.stream")) "=" (hex (c/get ws "RtJagWs.ptr")) "+"
+                            (str (c/get ws "RtJagWs.bytes")) (uses-text (+ ws (c/offset "RtJagWs.uses"))))))
+                   0 n-ws))))
+  (def- bmm-text ((b int)) -> str !ffi
+    (cat " B" (str (c/get b "RtJbaState.engine.initialized")) (str (c/get b "RtJbaState.engine.has_sm89"))
+         "," (signed (c/get b "RtJbaState.engine.cc_major")) "." (signed (c/get b "RtJbaState.engine.cc_minor"))
+         "," (hex (c/get b "RtJbaState.offsets")) "," (str (c/get b "RtJbaState.offsets_bytes"))))
+  (def- state-text () -> str !ffi
+    (let* ((st (st)) (js (c/get st "RtState.cu.jagged")) (b (c/get st "RtState.jba_state")))
+      (cat " n=" (str (c/get st "RtState.cuda_launches")) " p" (str (c/get st "RtState.poisoned")) " F"
+           (str (c/get (c/elem st "RtState.cgraphs" 1) "RtCudaGraph.failed_capture"))
+           (if (= js 0) "" (jagged-text js))
+           (if (= b 0) "" (bmm-text b))
+           (joined (lambda ((i i64)) -> str (cat " " (signed (c/get (slot i) "RtSlot.last_use_epoch")))) 1
+                   (fx+ (num n-slots) 1)))))
+
+  ;; ---- One request ----
+
+  ;; Reply, error code and message share the buffers: 2048, 64 and 256 bytes. The runtime must end each text with a
+  ;; NUL.
+  (def reply-code () -> str !ffi (k/cstr-at (+ (ref buffers) 2048) 64))
+  (def reply-message () -> str !ffi (k/cstr-at (+ (ref buffers) 2112) 256))
+  ;; Clears them, with KEEP as the message, and sends the request to the Tensor Core verbs and then to the others.
+  (def dispatch () -> i64 !ffi
+    (let* ((pay (ref buffers)) (code (+ pay 2048)) (msg (+ pay 2112)) (verb (tok 2)) (toks (ref token-at))
+           (n (num n-tokens)))
+      (ffi-memset pay 0 2368)
+      (put-text! pay "P" 2)
+      (put-text! msg "KEEP" 5)
+      (ffi-write-i32 (ref errno-at) 0 0)
+      (clear-flags!)
+      (let ((r (bmm-dispatch (st) verb toks n pay 2048 code msg 256)))
+        (if (fx= r 0) (jagged-dispatch (st) verb toks n pay 2048 code msg 256) r))))
+
+  ;; Sends the request, traces it under tag, and lets no more calls fail. Gives the result.
+  (def traced! ((tag str)) -> i64 !ffi
+    (request!)
+    (note! (cat " [" tag " f" (str (num fail)) " a" (str (num oom)) " d" (str (c/get (st) "RtState.deterministic"))
+                "] ->"))
+    (num! calls 0)
+    (num! allocs 0)
+    (let* ((r (dispatch)) (errno (ffi-read-i32 (ref errno-at) 0)) (flags (flag-bits)))
+      (note-flags! (fx+ (fx* 32 errno) flags))
+      (if (fx= (num print) 1)           ; shown but not part of the trace
+        (let ((trace (ref trace))) (note! (cat " e" (str errno) " x" (str flags))) (num! trace trace))
+        0)
+      (note! (cat " => " (str r) " " (reply-code) "|" (reply-message) "|" (k/cstr-at (ref buffers) 2048) " a"
+                  (str (num allocs))))
+      (note! (cat (state-text) "\n"))
+      (num! fail 0)
+      (num! oom 0)
+      r)))

@@ -7,10 +7,11 @@
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
 (import m18_w8d_captured_replay_helpers :only (c-probe-captured))
 (import m18_w8d_teardown_helpers :only (c-probe-ownership run-dma-wait-fault-ptx-test!))
-(import m18_w8d_event_helpers :only (c-probe-shared-tail))
+(import m18_w8d_event_helpers :only (c-probe-shared-tail shared-tail-driver))
 (import m18_w8d_gap_helpers :only (c-probe-gap-regressions))
 (import m18_w8d_slice_helpers :only (c-probe-slice-regressions))
 
@@ -1155,15 +1156,49 @@
 ;; Compiles one freestanding Typed Alien-S policy module from tests/ml/runtime_leaves into dir and returns its object path.
 (def- compile-policy! ((dir str) (name str)) -> str (!io !fs !fs-ro !exec)
   (let* ((obj (sh/path-join dir (cat name ".o")))
-         (r (sh/exec-cmd (list (find-alien-bin) "--alien-s" "--hidden" "-O2" "--verify-ir"
+         (r (sh/exec-cmd (list (find-alien-bin) "--target" (ch/host-target) "--alien-s" "--hidden" "-O2" "--verify-ir"
                                "--file" (cat "tests/ml/runtime_leaves/" name ".aln") "--out-obj" obj) "")))
     (check! (cat "compile " name ".aln failed: " (at r 2)) (fx= (at r 0) 0))
     obj))
 
+;; Runs tests/ml/runtime_leaves/w48_pure_drivers/build_driver.aln.
+(def- run-build ((args (list str))) -> (vec any) (!fs-ro !exec)
+  (let* ((env-run (sh/getenv "ALIEN_RUN"))
+         (run (cond ((and (stringp env-run) (sh/exec-p (str env-run))) (str env-run))
+                    ((sh/exec-p "build/alien-run") "build/alien-run")
+                    (t (str (or (sh/which "alien-run") "alien-run"))))))
+    (sh/exec-cmd (append (list run "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir" "tests/ml/w31_pure_drivers"
+                               "tests/ml/runtime_leaves/w48_pure_drivers/build_driver.aln") args) "")))
+
+;; Builds the Alien library with the shared-tail probes for a runtime with flags and object files flags. Returns its objects.
+(def- build-shared-tail! ((dir str) (cc str) (flags (list str))) -> (list str) (!io !fs !fs-ro !exec)
+  (let* ((sub (sh/path-join dir "shared_tail"))
+         (_m (sh/mkdir-p sub))
+         (r (run-build (append (list "driver" sub "lib" cc (shared-tail-driver) "--" "-std=c11" "-I." "-Iext/ml")
+                               flags (list "-include" "ext/ml/alien_ml_rt.c"))))
+         (out (s/trim (at r 1))))
+    (check! (cat "build of the shared-tail probes: " out (at r 2)) (and (fx= (at r 0) 0) (not (equal out ""))))
+    (s/split-lines out)))
+
+;; Compiles the C harness csrc with cc, where the shared-tail probes find its static functions, and links it to bin.
+(def- build-probes! ((what str) (cc str) (csrc str) (bin str) (link (list str)) (flags (list str))) -> bool
+  (!io !fs-ro !exec)
+  (let ((obj (cat bin ".o")))
+    (let ((r (run-build (append (list "runtime" obj cc csrc (shared-tail-driver) "--") flags))))
+      (check! (cat "build of the " what ": " (at r 1) (at r 2)) (fx= (at r 0) 0)))
+    (let ((r (sh/exec-cmd (append (cons cc (kept-flags flags)) (cons obj link)
+                                  (list "-o" bin "-rdynamic" "-pthread" "-ldl" "-lm")) "")))
+      (check! (cat "link of the " what ": " (at r 2)) (fx= (at r 0) 0)))))
+;; The flags that matter to the linker.
+(def- kept-flags ((flags (list str))) -> (list str)
+  (cond ((null flags) nil) ((s/starts-with (car flags) "-f") (cons (car flags) (kept-flags (cdr flags))))
+        (t (kept-flags (cdr flags)))))
+
 ;; Compiles and runs the teardown probe harness under Clang -O2 trapping UBSan (-Werror) and Valgrind Memcheck.
 ;; The UBSan run enforces the strict timing bounds. The Memcheck binary checks memory safety, so it tolerates
 ;; W8D_STALL_MS of host preemption (a loaded host can stall it past a 50 ms margin).
-(def- run-teardown-probes! ((cc str) (dir str) (defs (list str)) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+(def- run-teardown-probes! ((cc str) (dir str) (defs (list str)) (objs (list str)) (tail (list str))) -> bool
+  (!io !fs !fs-ro !exec)
   (let* ((objs (append objs (list (compile-policy! dir "m18_w8d_gap_policy_s") (compile-policy! dir "m18_w8d_slice_policy_s"))))
          (csrc (sh/path-join dir "w8d_teardown_probes.c"))
          (_w (write-file csrc (cat (c-probe-stubs) (c-probe-bounded-wait) (c-probe-r6-deadline) (c-probe-rpc-stubs) (c-probe-rpc)
@@ -1176,15 +1211,12 @@
          (vg (sh/which "valgrind"))
          (ub-bin (sh/path-join dir "w8d_td_ubsan"))
          (vg-bin (sh/path-join dir "w8d_td_vg"))
-         (dstr (string-join defs " "))
-         (ostr (string-join objs " "))
-         (bcmd (cat "\"$1\" -std=c11 -O2 -g -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Wno-unused-function "
-                    "-fsanitize=undefined -fsanitize-trap=undefined -I. -Iext/ml " dstr " \"$3\" " ostr
-                    " -o \"$4\" -rdynamic -pthread -ldl -lm && "
-                    "\"$2\" -std=c11 -O2 -g -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Wno-unused-function "
-                    "-DW8D_STALL_MS=1000 -I. -Iext/ml " dstr " \"$3\" " ostr " -o \"$5\" -rdynamic -pthread -ldl -lm"))
-         (rbld (sh/exec-cmd (list "/bin/sh" "-c" bcmd "sh" ub-cc cc csrc ub-bin vg-bin) ""))
-         (_cb (check! (cat "teardown probe build failed: " (at rbld 2)) (fx= (at rbld 0) 0)))
+         (flags (append (list "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                              "-Wno-unused-function" "-I." "-Iext/ml") defs))
+         (link (append tail objs))
+         (_ub (build-probes! "Clang UBSan probes" ub-cc csrc ub-bin link
+                             (append flags (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))))
+         (_vg (build-probes! "Memcheck probes" cc csrc vg-bin link (append flags (list "-DW8D_STALL_MS=1000"))))
          (rub (sh/exec-cmd (list ub-bin) ""))
          (_ru (check! (cat "Clang -O2 UBSan teardown probe run failed: " (at rub 1) (at rub 2))
                       (and (fx= (at rub 0) 0) (s/contains (at rub 1) "W8D_TEARDOWN_PROBES_OK")))))
@@ -1218,6 +1250,6 @@
                  (defs (filter-flags w2f 0 nil))
                  (objs (filter-flags w2f 1 nil)))
             (run-dma-wait-fault-ptx-test! "." dir)
-            (run-teardown-probes! (str cc) dir defs objs)
+            (run-teardown-probes! (str cc) dir defs objs (build-shared-tail! dir (str cc) w2f))
             (print "M18_W8D_TEARDOWN_PROBES_OK")
             0))))))

@@ -1,0 +1,88 @@
+;;; Members of C structs by name, and the static functions and variables of the C program that a driver is linked
+;;; with. The offsets are looked up in w48_layout, which c_layout.aln makes from debug information, while the driver
+;;; compiles. A name without a fact doesn't compile. 64-bit members are unsigned, because they hold addresses,
+;;; handles, sizes and counters. 32-bit members are signed like the error codes and small numbers of the runtime.
+
+(module w48_pure_drivers.c_fields
+  (import str :as s)
+  (import w48_layout :only (facts))
+  (import w18_pure_drivers.driver_kit :as k)
+  (export offset size count const get put! fields! fill! elem global symbol counter count-at new cleared load store!
+          tag u64-of)
+
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+  ;; Number i on the line of fact q: 1 its offset or value, 2 its size, 3 how many elements it has.
+  (def- fact ((q any) (i i64)) -> i64
+    (let ((p (string-find (facts) (cat "\n" (str q) " ") 0)))
+      (if (fx< p 0) (error (cat "c_fields: no fact " (str q)))
+        (s/parse-uint (nth i (s/split-ws (sub (facts) (fx+ p 1) (string-find (facts) "\n" (fx+ p 1)))))))))
+
+  ;; (offset "Type.member"), (size "Type") or (size "Type.member"), (count "Type.array"), and (const "ENUMERATOR").
+  (defmacro offset (q) (fact q 1))
+  (defmacro size (q) (fact q 2))
+  (defmacro count (q) (fact q 3))
+  (defmacro const (q) (fact q 1))
+
+  ;; Loads the n bytes at offset at of p.
+  (def load ((p int) (at i64) (n i64)) -> int !ffi
+    (case n
+      ((1) (ffi-read-u8 p at))
+      ((2) (ffi-read-u16 p at))
+      ((4) (ffi-read-i32 p at))
+      (else (ffi-read-u64 p at))))
+
+  ;; v as an unsigned 64-bit word.
+  (def u64-of ((v int)) -> int (if (< v 0) (+ v 18446744073709551616) v))
+
+  ;; Stores v there.
+  (def store! ((p int) (at i64) (n i64) (v int)) -> i64 !ffi
+    (case n
+      ((1) (ffi-write-u8 p at v))
+      ((2) (ffi-write-u16 p at v))
+      ((4) (ffi-write-i32 p at v))
+      (else (ffi-write-u64 p at (u64-of v))))
+    0)
+
+  ;; (get p "Type.member") and (put! p "Type.member" v).
+  (defmacro get (p q) `(load ,p ,(fact q 1) ,(fact q 2)))
+  (defmacro put! (p q v) `(store! ,p ,(fact q 1) ,(fact q 2) ,v))
+
+  ;; The stores of the rows (member value ...) of type in the struct that variable p names.
+  (def- stores ((p any) (type str) (xs (list any))) -> (list any)
+    (if (null xs) nil
+      (cons `(put! ,p ,(cat type "." (car xs)) ,(car (cdr xs))) (stores p type (cdr (cdr xs))))))
+
+  ;; (fields! p "Type" "member" value ...): stores each value and gives p.
+  (defmacro fields! (p type &rest xs) `(let ((fields-base ,p)) ,@(stores 'fields-base type xs) fields-base))
+
+  ;; (fill! p "Type" "member" value ...): the same after the struct was cleared.
+  (defmacro fill! (p type &rest xs)
+    `(let ((fields-base (cleared ,p ,(fact type 2)))) ,@(stores 'fields-base type xs) fields-base))
+  (def cleared ((p int) (n i64)) -> int !ffi (ffi-memset p 0 n) p)
+
+  ;; A new zeroed struct of a type.
+  (defmacro new (type) `(k/zbuf ,(fact type 2)))
+
+  ;; (elem p "Type.array" i): address of element i of an array member. An array at p itself has the name of its type.
+  (defmacro elem (p q i) `(+ ,p (fx+ ,(fact q 1) (fx* ,i ,(fact q 2)))))
+
+  ;; Address of a function or variable that the program exports.
+  (def symbol ((nm str)) -> int !ffi
+    (let* ((self (c-dlopen 0 2)) (p (c-dlsym self nm)))
+      (c-dlclose self)
+      (if (= p 0) (error (cat "c_fields: the program doesn't export " nm)) p)))
+
+  ;; (global "name"): address of a static function or variable. build_driver.aln finds these names and exports them as
+  ;; c_name.
+  (defmacro global (nm) `(symbol ,(cat "c_" nm)))
+
+  ;; (counter "name"): value of a static int that counts or holds a mask.
+  (defmacro counter (nm) `(count-at ,(cat "c_" nm)))
+  (def count-at ((nm str)) -> i64 !ffi (ffi-read-u32 (symbol nm) 0))
+
+  ;; Mock device addresses and handles carry a tag in the top byte, like pointers of ARM64 hosts with memory tagging.
+  ;; They don't fit a signed 64-bit word, and no host maps them.
+  (def tag ((v int)) -> int (+ 12970366926827028480 v)))
