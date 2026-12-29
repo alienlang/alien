@@ -23,12 +23,12 @@
 
 ;; ---- Memory by address. The index counts elements, and address 0 traps. ----
 
-(def- as_u8p ((a c-ptr)) -> (values (ptr u8 mut) i64) (return (values a 0)))
-(def- as_u16p ((a c-ptr)) -> (values (ptr u16 mut) i64) (return (values a 0)))
-(def- as_u32p ((a c-ptr)) -> (values (ptr u32 mut) i64) (return (values a 0)))
-(def- as_u64p ((a c-ptr)) -> (values (ptr u64 mut) i64) (return (values a 0)))
-(def- as_f32p ((a c-ptr)) -> (values (ptr f32 mut) i64) (return (values a 0)))
-(def- as_f64p ((a c-ptr)) -> (values (ptr f64 mut) i64) (return (values a 0)))
+(def- as_u8p ((a i64)) -> (values (ptr u8 mut) i64) (return (values a 0)))
+(def- as_u16p ((a i64)) -> (values (ptr u16 mut) i64) (return (values a 0)))
+(def- as_u32p ((a i64)) -> (values (ptr u32 mut) i64) (return (values a 0)))
+(def- as_u64p ((a i64)) -> (values (ptr u64 mut) i64) (return (values a 0)))
+(def- as_f32p ((a i64)) -> (values (ptr f32 mut) i64) (return (values a 0)))
+(def- as_f64p ((a i64)) -> (values (ptr f64 mut) i64) (return (values a 0)))
 
 ;; Low 32 bits of a C int result, sign-extended. A C callee leaves the upper half undefined.
 (def- int ((v i64)) -> i64 (return (sar (shl v 32) 32)))
@@ -112,15 +112,15 @@
 
 ;; Write text at d with a NUL and return its length. f holds n bytes, and each directive in it takes the next argument.
 (def- fmt_run ((d c-ptr) (f c-ptr) (n i64) (args c-ptr)) -> i64
-  (let ((i i64 0) (w i64 0) (c i64 0) (v i64 0))
+  (let ((i i64 0) (w i64 0) (c i64 0) (v i64 0) (ap i64 0))
     (while (< i n)
       (set! c (call-leaf u8_at f i))
       (if (and (= c 37) (< i (- n 1)))
         (progn
           (set! i (+ i 1))
           (set! c (call-leaf u8_at f i))
-          (set! v (call-leaf i64_at args 0))
-          (set! args (+ args 8))
+          (set! v (call-leaf i64_at args ap))
+          (set! ap (+ ap 1))
           (cond
             ((= c 115) (set! w (+ w (call-leaf put_str (+ d w) v))))
             ((= c 100) (set! w (+ w (call-leaf put_num (+ d w) v 1))))
@@ -161,11 +161,11 @@
 
 ;; Write all n bytes at p to fd. Returns 1, or 0 on an error.
 (def- write_all ((fd i64) (p c-ptr) (n i64)) -> i64
-  (let ((w i64 0))
+  (let ((w i64 0) (off i64 0))
     (while (> n 0)
-      (set! w (call-leaf c_write fd p n))
+      (set! w (call-leaf c_write fd (+ p off) n))
       (if (<= w 0) (return 0))
-      (set! p (+ p w))
+      (set! off (+ off w))
       (set! n (- n w)))
     (return 1)))
 
@@ -264,27 +264,28 @@
 
 ;; Text after the first entry of q.
 (def- next_entry ((q c-ptr)) -> c-ptr
-  (while (= (call-leaf in_entry (call-leaf u8_at q 0)) 1) (set! q (+ q 1)))
-  (return (if (= (call-leaf u8_at q 0) 32) (+ q 1) q)))
+  (let ((i i64 0))
+    (while (= (call-leaf in_entry (call-leaf u8_at q i)) 1) (set! i (+ i 1)))
+    (return (if (= (call-leaf u8_at q i) 32) (+ q (+ i 1)) (+ q i)))))
 
 ;; Digits of the first entry as an integer. A minus sign negates it and a point is skipped.
 (def- entry_int ((q c-ptr)) -> i64
-  (let ((v i64 0) (neg i64 0) (c i64 (call-leaf u8_at q 0)))
+  (let ((v i64 0) (neg i64 0) (i i64 0) (c i64 (call-leaf u8_at q 0)))
     (while (= (call-leaf in_entry c) 1)
       (cond ((= c 45) (set! neg 1))
             ((!= c 46) (set! v (+ (* v 10) (- c 48)))))
-      (set! q (+ q 1))
-      (set! c (call-leaf u8_at q 0)))
+      (set! i (+ i 1))
+      (set! c (call-leaf u8_at q i)))
     (return (if (= neg 1) (- 0 v) v))))
 
 ;; Ten to the number of digits after the point of the first entry.
 (def- entry_scale ((q c-ptr)) -> f64
-  (let ((p f64 1.0) (seen i64 0) (c i64 (call-leaf u8_at q 0)))
+  (let ((p f64 1.0) (seen i64 0) (i i64 0) (c i64 (call-leaf u8_at q 0)))
     (while (= (call-leaf in_entry c) 1)
       (if (= seen 1) (set! p (f64* p 10.0)))
       (if (= c 46) (set! seen 1))
-      (set! q (+ q 1))
-      (set! c (call-leaf u8_at q 0)))
+      (set! i (+ i 1))
+      (set! c (call-leaf u8_at q i)))
     (return p)))
 
 ;; int32_t or uint32_t array.
