@@ -43,6 +43,22 @@
   (def- git-commit-signed! ((repo str) (keyf str) (msg str)) -> any (!io !exec)
     (git-seq! repo ("add" "-A") ("-c" "gpg.format=ssh" "-c" (cat "user.signingkey=" keyf) "commit" "-S" "-m" msg)))
 
+  ;; Create an SSH-signed annotated tag `tag` on HEAD using `keyf`.
+  (def- git-tag-signed! ((repo str) (keyf str) (tag str) (msg str)) -> any (!io !exec)
+    (git-seq! repo ("-c" "gpg.format=ssh" "-c" (cat "user.signingkey=" keyf) "tag" "-s" tag "-m" msg)))
+
+  ;; Merge `tag` without fast-forward and stop before committing, trusting `signers-p` for tag verification.
+  (def- git-merge-tag-no-commit! ((repo str) (tag str) (signers-p str)) -> any (!io !exec)
+    (git-seq! repo ("-c" "gpg.format=ssh" "-c" (cat "gpg.ssh.allowedSignersFile=" signers-p)
+                   "merge" "--no-ff" "--no-commit" tag)))
+
+  ;; True iff raw HEAD embeds a folded mergetag SSH armour block plus its own SSH gpgsig header.
+  (def- head-has-folded-mergetag? ((repo str)) -> bool (!io !exec)
+    (let ((raw (at (sh/exec-cmd (list "git" "-C" repo "cat-file" "commit" "HEAD") "") 1)))
+      (and (s/contains raw "mergetag object ")
+           (s/contains raw " -----BEGIN SSH SIGNATURE-----")
+           (s/contains raw "gpgsig -----BEGIN SSH SIGNATURE-----"))))
+
   ;; Hard-reset `repo` to `sha`.
   (def- git-reset! ((repo str) (sha str)) -> any (!io !exec)
     (sh/exec-cmd (list "git" "-C" repo "reset" "--hard" sha) ""))
@@ -250,6 +266,46 @@
            (_ (fxs/write-json (get gctx "cpath") (fxs/jobj! "events" (vec (get gctx "e0") e1 eg))))
            (_ (git-commit! repo msg)))
       (run-git-verify gen-bin (get gctx "base-sha") repo)))
+
+  ;; W46 R8 mergetag regressions: (a) an SSH-signed merge commit embedding a folded
+  ;; mergetag SSH armour block must be accepted; (b) an unsigned commit whose only SSH
+  ;; armour sits after a blank line in the body must be refused by the header gate.
+  (def- check-git-mergetag-regressions ((gen-bin str) (gctx (map str any))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((repo (get gctx "repo")) (base-sha (get gctx "base-sha")) (clean-sha (get gctx "clean-sha"))
+           (adir (get gctx "adir")) (cpath (get gctx "cpath")) (ghdir (get gctx "ghdir"))
+           (keyf (get gctx "keyf"))
+           (rep-evs (vec (get gctx "e0") (get gctx "e1") (get gctx "e-rep")))
+           ;; (a) Signed merge of an SSH-signed tag carrying a repair -> ACCEPTED.
+           (_ (git-reset! repo clean-sha))
+           (_ (git-seq! repo ("checkout" "-b" "merge-side")))
+           (_ (write-file (sh/path-join repo "side_note.txt") "innocent side branch commit\n"))
+           (_ (git-seq! repo ("add" "side_note.txt") ("commit" "-m" "side branch commit")))
+           (_ (git-tag-signed! repo keyf "merge-tag-v1" "signed tag"))
+           (_ (git-seq! repo ("checkout" "main")))
+           (_ (write-file (sh/path-join repo "main_note.txt") "innocent main advance\n"))
+           (_ (git-seq! repo ("add" "main_note.txt") ("commit" "-m" "main advance")))
+           (_ (git-merge-tag-no-commit! repo "merge-tag-v1" (sh/path-join ghdir "ALLOWED_SIGNERS")))
+           (_ (stage-repair-files! adir cpath rep-evs t))
+           (_ (git-commit-signed! repo keyf "merge signed tag with signed repair"))
+           (merge-folded (head-has-folded-mergetag? repo))
+           (r-merge (run-git-verify gen-bin base-sha repo))
+           ;; (b) Unsigned repair with SSH armour only in the body -> REFUSED.
+           (_ (git-reset! repo clean-sha))
+           (_ (stage-repair-files! adir cpath rep-evs t))
+           (_ (git-seq! repo ("add" "-A")
+                        ("commit" "-m" (cat "unsigned repair with body armour\n\n"
+                                            "-----BEGIN SSH SIGNATURE-----\n"
+                                            "ZmFrZS1hcm1vdXIK"
+                                            "-----END SSH SIGNATURE-----"))))
+           (r-body (run-git-verify gen-bin base-sha repo)))
+      (fxs/checks!
+        (:true "mergetag-folded-present" merge-folded "merge commit lacks folded mergetag SSH armour or own gpgsig")
+        (:ok "mergetag-signed-merge-ok" r-merge "signed merge with folded mergetag refused: ")
+        (:fail "body-armour-unsigned-rej" r-body "unsigned commit with body-only SSH armour accepted!")
+        (:true "body-armour-header-gate"
+               (or (s/contains (at r-body 1) "not an SSH signature")
+                   (s/contains (at r-body 2) "not an SSH signature"))
+               (cat "body armour refusal did not name the header gate: " (at r-body 1) (at r-body 2))))))
 
   ;; Test Round 2/3/4/5 git-history attacks (BP-23 signer self-injection, BP-24 --no-ff merge unsigned repair,
   ;; BP-22 registration bundle models & corpus mismatch at commit, BP-31/34 main==origin/main + --render gate,
@@ -873,6 +929,7 @@
                                "cpath" cpath "keyf" keyf "pub" pub "e0" e0 "e1" e1 "e-rep" e-rep "a1" a1 "c1" c1))
                   (tot (fxs/checks!
                          (:expr (check-git-history-r2-attacks gen-bin gen-src pmods scratch gctx))
+                         (:expr (check-git-mergetag-regressions gen-bin gctx))
                          (:expr (check-git-history-faults gen-bin gen-src pmods scratch gctx))
                          (:expr (check-git-env-isolation gen-bin scratch))
                          (:ok "bp09-append-only-ok" r-ok)

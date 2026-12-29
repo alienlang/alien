@@ -245,14 +245,21 @@
   (def sort-f64-list ((xs (list f64))) -> (list f64)
     (msort-list xs (lambda ((a f64) (b f64)) -> bool (f64< a b))))
 
+  ;; True iff any element of xs is NaN (NaN is the only f64 unequal to itself).
+  (def- any-nan-f64? ((xs (list f64))) -> bool
+    (cond ((null xs) nil) ((not (f64= (car xs) (car xs))) t) (t (any-nan-f64? (cdr xs)))))
+
   ;; Compute exact f64 median of a non-empty list (average of two middle values when even).
+  ;; Any NaN poisons the median deterministically: NaN regardless of input permutation.
   (def median-f64-list ((xs (list f64))) -> f64
-    (let* ((s (sort-f64-list xs))
-           (n (len s))
-           (mid (fxshr n 1)))
-      (if (fx= (fxand n 1) 1)
-        (nth mid s)
-        (f64* 0.5 (f64+ (nth (fx- mid 1) s) (nth mid s))))))
+    (if (any-nan-f64? xs)
+      (f64/ 0.0 0.0)
+      (let* ((s (sort-f64-list xs))
+             (n (len s))
+             (mid (fxshr n 1)))
+        (if (fx= (fxand n 1) 1)
+          (nth mid s)
+          (f64* 0.5 (f64+ (nth (fx- mid 1) s) (nth mid s)))))))
 
   ;; Compute integer median (floor of average on even count; exact on odd count) for signed R1 calibration.
   (def median-int-list ((xs (list int))) -> int

@@ -406,12 +406,14 @@
                                                 (bj/obj-str spec "c_sha" "")
                                                 (bj/obj-str spec "l_sha" ""))))
          (bj/JObj (put (map) "excluded" (bj/JBool ex)))))
-      (t (let* ((ro (bc/replay-cohorts-and-results cdoc rdoc files corpus models (bj/obj-bool spec "fresh_repair_check" nil)))
-                (cs-map (cohorts-summary-jobj (bc/replayout-cohorts ro) (bc/replayout-cohort-order ro) (map))))
-           (bj/JObj (map "d1_ok" (bj/JBool (bc/replayout-d1-ok ro)) "d1_err" (bj/JStr (bc/replayout-d1-err ro))
-                         "d2_ok" (bj/JBool (bc/replayout-d2-ok ro)) "d2_err" (bj/JStr (bc/replayout-d2-err ro))
-                         "head_sha" (bj/JStr (bc/replayout-head-sha ro))
-                         "void_total" (bj/JInt (bc/replayout-void-total ro)) "cohorts" (bj/JObj cs-map))))))))
+      ((equal op "replay")
+       (let* ((ro (bc/replay-cohorts-and-results cdoc rdoc files corpus models (bj/obj-bool spec "fresh_repair_check" nil)))
+              (cs-map (cohorts-summary-jobj (bc/replayout-cohorts ro) (bc/replayout-cohort-order ro) (map))))
+         (bj/JObj (map "d1_ok" (bj/JBool (bc/replayout-d1-ok ro)) "d1_err" (bj/JStr (bc/replayout-d1-err ro))
+                       "d2_ok" (bj/JBool (bc/replayout-d2-ok ro)) "d2_err" (bj/JStr (bc/replayout-d2-err ro))
+                       "head_sha" (bj/JStr (bc/replayout-head-sha ro))
+                       "void_total" (bj/JInt (bc/replayout-void-total ro)) "cohorts" (bj/JObj cs-map)))))
+      (t (mk-res-obj nil "err" (cat "unknown cohorts op " op))))))
 
 ;; Evaluate one "svg" fixture (render Light/Dark card and run pure per-role iPhone-13 SVG validator).
 (def- eval-fx-svg ((spec bj/JObjMap)) -> bj/JVal
@@ -1081,6 +1083,15 @@
       ((res/None) (res/Err (cat "models.json missing required ampk-bench-v13 pin object: " (car req))))
       ((res/Some _) (check-models-req-objs models (cdr req))))))
 
+;; Count a v12 array field, refusing present-but-non-array values instead of counting zero (fail closed).
+(def- v12-arr-count ((rdoc bj/JObjMap) (k str)) -> (res/Result i64 str)
+  (match (bj/obj-arr rdoc k)
+    ((res/Some a) (res/Ok (len a)))
+    ((res/None)
+     (if (bj/obj-null? rdoc k)
+       (res/Ok 0)
+       (res/Err (cat "ampk-bench-v12 field must be an array: " k))))))
+
 ;; Verify one results_<platform>.json file under dir (v12 raw-only or full v13 Domain 1 + Domain 2 + SVG freshness).
 (def- check-one-platform ((bdir str) (svg-dir str) (plat str) (corpus bj/JObjMap) (models bj/JObjMap)
                           (render-p bool) (fresh-rep bool)) -> i64 (!io !fs !fs-ro)
@@ -1091,11 +1102,15 @@
        (let ((sch (bj/obj-str rdoc "schema" "")))
          (cond
            ((equal sch "ampk-bench-v12")
-            (let ((vs (match (bj/obj-arr rdoc "verdicts") ((res/Some a) (len a)) ((res/None) 0)))
-                  (hc (match (bj/obj-arr rdoc "headline_cohorts") ((res/Some a) (len a)) ((res/None) 0))))
-              (if (or (fx> vs 0) (fx> hc 0))
-                (progn (print-err (cat "[FAIL] " rpath ": ampk-bench-v12 must contain zero verdicts/headlines")) 1)
-                (progn (print (cat "[OK] " rpath " (ampk-bench-v12 raw observations only)")) 0))))
+            (match (v12-arr-count rdoc "verdicts")
+              ((res/Err e) (progn (print-err (cat "[FAIL] " rpath ": " e)) 1))
+              ((res/Ok vs)
+               (match (v12-arr-count rdoc "headline_cohorts")
+                 ((res/Err e) (progn (print-err (cat "[FAIL] " rpath ": " e)) 1))
+                 ((res/Ok hc)
+                  (if (or (fx> vs 0) (fx> hc 0))
+                    (progn (print-err (cat "[FAIL] " rpath ": ampk-bench-v12 must contain zero verdicts/headlines")) 1)
+                    (progn (print (cat "[OK] " rpath " (ampk-bench-v12 raw observations only)")) 0)))))))
            ((not (equal sch "ampk-bench-v13"))
             (progn (print-err (cat "[FAIL] " rpath ": unsupported schema " sch)) 1))
            (t (check-v13-platform bdir svg-dir plat rpath rdoc corpus models render-p fresh-rep))))))))
