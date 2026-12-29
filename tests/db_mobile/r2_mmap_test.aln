@@ -169,9 +169,11 @@
     (cons (put-row kind 1 (fx* (fx+ i 1) 64) txt) (sparse-puts kind n (fx+ i 1) txt))))
 ;; Checkpoint four rows, then update them all: the segment that an open loads holds only dead rows. The session that wrote
 ;; them can go on, and so must the one after it, with full (1) and lazy (2) verification. With only two rows updated, the
-;; segment still fits beside the reserve, so the open keeps the view without compacting it.
+;; segment still fits beside the reserve, so the open keeps the view without compacting it. That control proves nothing
+;; without the 4 MiB budget, all four rows in the segment and both updates in the log, so each is checked first.
 (def- test-room-after-reopen () -> i64
-  (let* ((new (ascii 400000 2)) (f (ckpt-fix (blobs-db 4194304) (maint-op (mvl 1 1 67108864 2)) (put-rows 4 1 (ascii 400000 1))))
+  (let* ((old (ascii 400000 1)) (new (ascii 400000 2))
+         (f (ckpt-fix (blobs-db 4194304) (maint-op (mvl 1 1 67108864 2)) (put-rows 4 1 old)))
          (w (commit-rows (updates 4 1 new) 5 (script (publish-ops 2) (fix-run f))))
          (w2 (commit-rows (updates 2 1 new) 5 (script (publish-ops 2) (fix-run f))))
          (logs (list (cons "log-1.adml" (cat (fix-wal f) (frames w)))))
@@ -185,7 +187,11 @@
                       (3 (texts-p 1 (list (cons 1 new) (cons 4 new)) r)))))))
     (first-code
       (0 (check-groups (1 (ok-run-p w) (equal (next-codes w) (list 0 0 0)))
-                       (2 (ok-run-p r2) (has-seg-view-p r2) (equal (next-codes r2) (list 0 0 0)))))
+                       (2 (fx= (sg/manifest-heap-budget (dec-man "control" (fix-man f))) 4194304)
+                          (fx> (len (fix-seg f)) 1600000))
+                       (3 (ok-run-p w2) (fx> (len (frames w2)) 800000))
+                       (4 (ok-run-p r2) (has-seg-view-p r2) (equal (next-codes r2) (list 0 0 0)))
+                       (5 (texts-p 1 (list (cons 1 new) (cons 2 new) (cons 3 old) (cons 4 old)) r2))))
       (10 (check 1))
       (20 (check 2)))))
 ;; Sparse-PK room edge: 667 x 40 B rows with a 256 KiB heap budget leave 210 B of slack above snap-del-room once
@@ -234,6 +240,6 @@
     (70 (test-streaming-integrity-pins-7b)) (90 (test-partial-frame-and-peak-pins-7c))
     (110 (check-no-adrg-sync-seeding-7d)) (110 (check-log-seq-ascending-7d))
     (130 (check-search-full-deferred-7e)) (130 (check-sync-deferred-and-fail-closed-7e))
-    (140 (test-reopen-beyond-frontier)) (150 (test-room-after-reopen))
-    (180 (test-damaged-room)) (190 (test-sparse-room-after-reopen))
-    (200 (test-mut-row-seg-and-gate))))
+    ;; The two calls at 130 report 131..137 and 140..143, so the reopen checks start at 210 and not at 140.
+    (150 (test-room-after-reopen)) (180 (test-damaged-room)) (190 (test-sparse-room-after-reopen))
+    (200 (test-mut-row-seg-and-gate)) (210 (test-reopen-beyond-frontier))))

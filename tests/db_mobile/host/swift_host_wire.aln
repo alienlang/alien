@@ -104,11 +104,43 @@ func wire() async throws {
     (.requestTooLarge(max + 26), \"bounded budget takes precedence\",
       { _ = try AlienDBCodec.encodeRequest(opCode: 19, body: .list([.bytes(oversized), .real(.infinity)])) }),
     (.nonFiniteDouble, \"legacy scalar validation takes precedence\",
-      { _ = try ADMQValue.encodeRequest(opCode: 19, body: .list([.bytes(oversized), .double(.infinity)])) })])
+      { _ = try ADMQValue.encodeRequest(opCode: 19, body: .list([.bytes(oversized), .double(.infinity)])) }),
+    (.requestTooLarge(max + 1), \"legacy oversized blob before a later scalar\",
+      { _ = try ADMQValue.encodeRequest(opCode: 19, body: .list([.bytes(oversized + Data([0])), .double(.infinity)])) })])
   for (want, label, run) in budgets { checkFailure(want, label, run) }
   let deep = (1...8).reduce(AlienDBValue.null) { value, _ in .list([value]) }
   checkFailure(.nestingTooDeep, \"encode depth nine\") { _ = try AlienDBCodec.encodeValue(deep) }
   checkFailure(.badArg, \"encode list limit\") { _ = try AlienDBCodec.encodeValue(.list(Array(repeating: .null, count: 65537))) }
+  // The legacy walk takes at most 65536 items, counts a list before it reads an item, and throws the first error in
+  // encoding order. The AlienDBValue encoder must agree on every row.
+  func typed(_ value: ADMQValue) -> AlienDBValue {
+    switch value {
+    case .null: return .null
+    case let .bool(flag): return .bool(flag)
+    case let .int64(num): return .int(num)
+    case let .double(dbl): return .real(dbl)
+    case let .string(str): return .string(str)
+    case let .bytes(bytes): return .bytes(bytes)
+    case let .list(items): return .list(items.map(typed))
+    }
+  }
+  func many(_ item: ADMQValue, _ count: Int) -> ADMQValue { .list(Array(repeating: item, count: count)) }
+  func nest(_ value: ADMQValue, _ levels: Int) -> ADMQValue { (0..<levels).reduce(value) { inner, _ in .list([inner]) } }
+  let full = try ADMQValue.encodeRequest(opCode: 19, body: many(.null, 65536))
+  check(full.count == 65561 && Array(full[16..<21]) == [7, 0, 0, 1, 0], \"legacy list of 65536 items\")
+  check(try AlienDBCodec.encodeRequest(opCode: 19, body: typed(many(.null, 65536))) == full, \"list limit parity\")
+  let inf = ADMQValue.double(.infinity), wide = ADMQValue.int64(1 << 60), tooDeep = nest(.null, 8)
+  let order: [(String, ADMQValue, AlienDBError)] = rows(\"first error\", [(\"list of 65537 items\", many(.null, 65537), .badArg),
+    (\"nested list of 65537 items\", nest(many(.null, 65537), 7), .badArg), (\"list limit before item\", many(inf, 65537), .badArg),
+    (\"depth before list limit\", nest(many(.null, 65537), 8), .nestingTooDeep), (\"empty list at depth nine\", nest(.list([]), 8), .nestingTooDeep),
+    (\"depth before scalar\", nest(inf, 8), .nestingTooDeep), (\"real before depth\", .list([inf, tooDeep]), .nonFiniteDouble),
+    (\"depth before real\", .list([tooDeep, inf]), .nestingTooDeep), (\"int before real\", .list([wide, inf]), .integerOutOfRange(1 << 60)),
+    (\"real before int\", .list([inf, wide]), .nonFiniteDouble), (\"item before later list limit\", .list([inf, many(.null, 65537)]), .nonFiniteDouble),
+    (\"list limit before later item\", .list([many(.null, 65537), inf]), .badArg)])
+  for (label, body, error) in order {
+    checkFailure(error, \"legacy \\(label)\") { _ = try ADMQValue.encodeRequest(opCode: 19, body: body) }
+    checkFailure(error, \"typed \\(label)\") { _ = try AlienDBCodec.encodeRequest(opCode: 19, body: typed(body)) }
+  }
   print(\"[PASS] Swift ADMP wire: \\(checks) checks\")
 }
 "))

@@ -3,7 +3,7 @@
 ;;; with the leaf and the retired oracle leaves, and keeps the typed C header bindings, which stay in C on
 ;;; purpose: generating them from the header under test would weaken the parity check to a tautology.
 (module posix_cases.leaf
-  (export check-header-parity build-bridge build-oracles hosted-programs a64-programs)
+  (export check-header-parity build-bridge build-oracles hosted-programs a64-programs c-code-lines hidden-forms)
   (import sh :as sh)
   (import valgrind_support :as vgs)
   (import str :as s)
@@ -58,7 +58,8 @@
         (if (sh/file-p (driver-obj wd "bridge" "host")) nil
           (support/first-bad (support/batch wd (bridge-cmds root wd tgt "host"))))))
 
-  ;; C header text h from i with each comment replaced (block comments by a newline); one forward scan, O(len h).
+  ;; C header text h from i with each block comment replaced by one space and each line comment dropped, as C does.
+  ;; One forward scan, O(len h).
   (def- strip-c-comments ((h str) (i i64) (acc (list str))) -> str
     (let* ((n (len h))
            (a (string-find h "/" i))
@@ -68,8 +69,18 @@
         ((fx= k 47) (let ((e (string-find h "\n" a)))
                       (strip-c-comments h (if (fx< e 0) n e) (cons (sub h i a) acc))))
         ((fx= k 42) (let ((e (string-find h "*/" (fx+ a 2))))
-                      (strip-c-comments h (if (fx< e 0) n (fx+ e 2)) (cons "\n" (cons (sub h i a) acc)))))
+                      (strip-c-comments h (if (fx< e 0) n (fx+ e 2)) (cons " " (cons (sub h i a) acc)))))
         (t (strip-c-comments h (fx+ a 1) (cons (sub h i (fx+ a 1)) acc))))))
+
+  ;; Lines of C header text h outside comments. CRLF and CR become LF, then line splices are joined, then comments go.
+  (def c-code-lines ((h str)) -> (list str)
+    (let ((lf (s/replace-all (s/replace-all h "\r\n" "\n") "\r" "\n")))
+      (s/split-lines (strip-c-comments (s/replace-all lf "\\\n" "") 0 nil))))
+
+  ;; The (before after) texts that hide a declaration from C: comments, a macro body, and comments opened over a splice.
+  (def hidden-forms () -> (list (list str))
+    (list (list "// " "") (list "/* " " */") (list "/*\n" "\n*/") (list "// \\\n" "") (list "#define FOO /* c */ " "")
+          (list "/\\\r\n* " " */") (list "/\\\r\n*\n" "\n*/") (list "/\\\r*\n" "\n*/")))
 
   ;; The trimmed adm_sp_s_* prototype lines of xs, in order.
   (def- sp-proto-lines ((xs (list str)) (acc (list str))) -> (list str)
@@ -78,9 +89,9 @@
       (let ((line (s/trim (car xs))))
         (sp-proto-lines (cdr xs) (if (s/starts-with line "int64_t adm_sp_s_") (cons line acc) acc)))))
 
-  ;; Uncommented adm_sp_s_* prototype lines of the header at path (line splices are joined first, as C does).
+  ;; Uncommented adm_sp_s_* prototype lines of the header at path.
   (def- sp-protos ((path str)) -> (list str) !fs-ro
-    (sp-proto-lines (s/split-lines (strip-c-comments (s/replace-all (read-file path) "\\\n" "") 0 nil)) nil))
+    (sp-proto-lines (c-code-lines (read-file path)) nil))
 
   ;; The adm_sp_s_retire line of xs, or "".
   (def- retire-line ((xs (list str))) -> str
@@ -89,7 +100,7 @@
       ((s/starts-with (car xs) "int64_t adm_sp_s_retire(") (car xs))
       (t (retire-line (cdr xs)))))
 
-  ;; Negative control: count the commented-out forms of the retire prototype that a scratch header copy still passes.
+  ;; Negative control: count the hidden forms of the retire prototype that a scratch header copy still passes.
   (def- commented-accepted ((protos (list str)) (hdr str) (scratch str) (forms (list (list str))) (n i64)) -> i64
         (!fs !fs-ro)
     (if (null forms)
@@ -157,8 +168,7 @@
            (leaf-h (sh/path-join core-dir "adm_leaf_s.h"))
            (same (equal protos (sp-protos leaf-h)))
            (loose (commented-accepted protos (read-file leaf-h) (sh/path-join wd "adm_leaf_s_neg.h")
-                                      (list (list "// " "") (list "/* " " */") (list "/*\n" "\n*/") (list "// \\\n" ""))
-                                      0))
+                                      (hidden-forms) 0))
            (tu (sh/path-join wd "pleaf_hdr_tu.c"))
            (_w (write-file tu (header-tu hdr)))
            (rc (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core-dir)
@@ -171,10 +181,10 @@
         ((not same)
          (progn (print-err "[FAIL] posix_leaf_s header: adm_leaf_s.h adm_sp_s_* lines differ from --emit-header") 1))
         ((not (fx= loose 0))
-         (progn (print-err (cat "[FAIL] posix_leaf_s header: " (str loose) " commented-out prototype form(s) accepted"))
+         (progn (print-err (cat "[FAIL] posix_leaf_s header: " (str loose) " hidden prototype form(s) accepted"))
                 1))
         ((not (fx= (at rc 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s header C11 redeclaration: " (at rc 2))) 1))
-        (t (progn (print (cat "[PASS] posix_leaf_s --emit-header verbatim in adm_leaf_s.h (4 commented-out forms "
+        (t (progn (print (cat "[PASS] posix_leaf_s --emit-header verbatim in adm_leaf_s.h (8 hidden forms "
                               "rejected); strict C11 redeclaration of all 39"))
                   0)))))
 
