@@ -348,7 +348,7 @@ be removed without an error.
 - **Compact & multi-op WAL frames**: Single-op transactions write one self-contained `WAL-F-SINGLE-OP` frame (`107 B` for a 4-int row, header CRC32C + payload CRC32C); multi-op transactions write non-interleaved `BEGIN`/`OP`/`COMMIT` frames.
 - **Torn tail vs mid-log corruption**:
   - `disk-db-open-mode` automatically discards an incomplete EOF tail. It then writes a checkpoint and rolls epoch `E -> E+1`, so this open takes as long as a checkpoint and needs disk space for a second copy of the database. If that fails, so does the open. Any mid-log CRC or FSM violation fails closed (`DbErrCorruptWal`), and so do 32 or more bytes at the end that are neither zeros nor the start of a frame that was cut off, because they could be a damaged commit.
-  - For offline disaster recovery, `(wal/wal-salvage base-snap epoch raw-wal)` recovers the longest valid committed prefix before corruption. It takes the WAL as one string, so at most 64 MiB.
+  - For offline disaster recovery, `(wal/wal-salvage base-snap epoch raw-wal)` recovers the longest valid committed prefix before corruption. `base-snap` is the snapshot of the checkpoint of the same epoch, and `raw-wal` comes from `read-file`, which reads at most 256 MiB. It doesn't help when the header of the WAL is damaged (`corrupt-wal@0`).
 - **Checkpoints**: `disk-db-checkpoint` writes all rows to `ckpt.<E+1>.adbc` piece by piece, each time 4 MiB or more are waiting, so the file may be larger than the 64 MiB of one string (which 1.6 million rows with 10 bytes of text fill). An older version opens a checkpoint of up to 256 MiB and refuses a larger one with an error.
   - A checkpoint needs disk space for a second copy of the database. If it fails before `MANIFEST` is renamed, it returns an error, the database goes on at epoch `E`, and the new files are removed; one that can't be removed stays and does no harm.
   - If the rename reports an error but has happened, the database goes on at epoch `E+1`. If it isn't clear whether it has happened, or a step after it fails, all files stay and the returned handle is fenced: open the database again.
@@ -676,30 +676,123 @@ no safe way yet.
   - Against the first case it helps to write a marker value in place of the delete.
 
 TCP Raft (`db.acr_raft_tcp`):
-- **Failed disk writes:** after a failed write or `fdatasync` a node goes on and acknowledges writes, but may not start
-  again. If this happens on every node, the cluster doesn't start. An acknowledged write can also be lost: a node starts
-  with a shortened log and helps to elect a leader that lacks the write.
-- **Large logs:** no node makes snapshots, so the log grows with the writes. When a node has to cut its log or replace
-  an entry, it writes the remaining entries again, and it can't do that with more than 64 MiB of them. Then a node
-  whose last entry was cut off by a crash doesn't start, and a node that has to replace an entry of an old leader
-  stops answering while its process stays alive.
-- **Full log:** once the next write would take the row WAL past 256 MiB, every write is answered with an error, but
-  its entry stays in the log and is committed. Linearizable reads then get no answer, the log grows with each refused
-  write, and a node whose `raft_log.bin` is longer than 256 MiB doesn't start again. No call shows how large the two
-  files are, and none lists or exports all keys, so there is no supported way out yet.
+- **Size limits:** a cluster takes at most 100,000 rows, and no node makes snapshots. Once the log is full, at 224 MiB, it
+  [can only be read](#the-size-limits-of-a-raft-cluster).
 - **Lagging nodes:** a node that is behind by more than 4 MiB in its next 64 entries never catches up, and its elections
   push the leader out again and again.
-- Copy the directory of a damaged node **before** you restart it: the start cuts the log before it checks whether it can
-  start. The copy keeps the rows for a repair by hand. It doesn't make the node start.
 
 The embedded database, its WAL and the single-node server don't use this replication code.
 
 ### Real Multi-Process TCP Raft (`db.acr_raft_tcp`)
 
 [`acr_raft_tcp.aln`](../lib/db/acr_mods/acr_raft_tcp.aln) runs each Raft replica in an independent OS process over loopback `127.0.0.1` TCP sockets ([`lib/acr_mods/acr_net.aln`](../lib/acr_mods/acr_net.aln)) with:
-- Length-prefixed CRC32C-framed RPCs (`<= 4 MiB`), monotonic deadlines, and `fdatasync` persistence of `raft_meta.bin` (`term`, `voted_for`, `applied_idx`) and `raft_log.bin` before granting votes or acknowledging `AppendEntries`. A failed write isn't handled safely yet ([known problems](#known-problems-acknowledged-writes-can-be-lost)).
+- Length-prefixed CRC32C-framed RPCs (`<= 4 MiB`), monotonic deadlines, and fail-closed `fdatasync` persistence of `raft_meta.bin` (`term`, `voted_for`, `applied_idx`) and `raft_log.bin` before granting votes or acknowledging `AppendEntries`.
+- Defined behavior on disk errors: a node never acknowledges, votes or counts an entry that isn't on its disk (see below).
 - Content-CRC32C-verified `SnapReq` snapshot installation and Raft Section 6.4 ReadIndex linearizable reads.
 - Tested end-to-end in [`tests/db/distributed/raft_tcp_test.aln`](../tests/db/distributed/raft_tcp_test.aln) with real `SIGKILL` (`kill -9`) leader termination (**~327 ms** failover election, **~78 ms** restarted-leader catch-up to byte-identical CRC32C state).
+- Disk faults and damaged files are tested on real processes in [`raft_tcp_disk_test.aln`](../tests/db/distributed/raft_tcp_disk_test.aln), and the size limits in [`raft_tcp_limit_test.aln`](../tests/db/distributed/raft_tcp_limit_test.aln).
+
+#### What a node does when its disk fails
+
+- **A write that fails or is short, such as on a full disk:** the node cuts the log back to its last good length, syncs that and refuses the entry. It goes on. A leader answers `RAFT-ST-ERR` and steps down, and it waits 2 s longer than usual before it campaigns again, so a node with room is elected first.
+- **A failed `fdatasync`, rename or directory sync, a log that can't be cut back, or a failed write to the row WAL:** the node stops. Nothing says any more what is on disk, and a later `fdatasync` that succeeds proves nothing. The process ends with a nonzero status and `raft node stopped: ...` on standard error, before it answers anything.
+- **The cluster:** three nodes go on with one stopped. With two stopped, no write is acknowledged.
+- **The client:** after an error, or no answer, it doesn't know whether its write survives. Both are possible. Read the row, or write it again.
+
+A stopped node can be started again. A start first reads the metadata, the log and the rows, and compares them. Storage opens a row WAL that has lost its end without an error, so the start looks for applied rows that are missing or older than in the log, says how many there are, and writes them again from the log. If one of them can't come from the log, or the files don't fit together, it refuses to start, and leaves every file as it was.
+
+Then the node writes the log, the metadata and the row WAL again and syncs them before it listens, because after a failed `fdatasync` the kernel can go on showing bytes that aren't on disk. On a development machine, a start took about 0.5 s with 50 MiB of large rows in the log and as much in the row WAL, about 2 s with 240 MiB of each, and about 9 s with 600,000 small rows (52 MiB of log). With small rows the number of entries counts more than their size. The node answers nothing during that time. The other two keep their leader and go on.
+
+#### The size limits of a Raft cluster
+
+There are two limits, and `RAFT-ST-FULL` (status 4) is the answer to a write past either of them. Nothing of such a write is in the log. Linearizable and local reads, elections and restarts go on.
+
+- **100,000 rows (`RAFT-ROW-LIMIT`):** a write of a new row is refused. Rows that are there can be written and deleted, and each delete makes room for one new row.
+- **224 MiB of log or row WAL (`RAFT-LOG-LIMIT`):** no node makes snapshots, so both files only grow. A write that would take either of them past the limit on the leader is refused. A delete needs space too, so it is refused as well, and nothing frees any.
+
+If a delete is refused with status 4 too, the log is full. The leader counts the entries that aren't applied yet for both limits.
+
+"Full" depends on the size of the write and on the leader's own files. A smaller write can still be taken, and another leader can have more room. So a cluster that answers `RAFT-ST-FULL` can go on acknowledging other writes.
+
+- **The way out of a full log:** write the rows to a new cluster. A client can read only keys that it knows, and no call lists them, so the rows have to come from the files:
+  1. Stop all three nodes. If you stop only the leader, the other two go on and can acknowledge smaller writes, which its files then lack.
+  2. Go on with [Taking the rows out of a stopped cluster](#taking-the-rows-out-of-a-stopped-cluster).
+- **Other nodes:** the row WAL of a follower can be longer than the leader's, because a node that crashes between writing rows and recording them writes those rows again. When its WAL reaches the 256 MiB that storage allows, a node starts a new one with a checkpoint. If that can't be written, on a full disk for example, the node stops with a message, and the others go on. With room again it starts and goes on.
+- **Clusters of older versions** had neither limit:
+  - After a write of row 100,001, every later write was answered with `RAFT-ST-ERR`, deletes too, and linearizable reads got no answer. Starting the nodes again didn't help. Start them with this version, all at once or one after the other. The entries behind that row are still in the log and are applied then, so **writes that were answered with an error can appear**. While the nodes are updated one after the other, they can be visible on an updated node before there is a new leader. Compare the rows before you write such a change again. New rows are refused until there are fewer than 100,000.
+  - Past 256 MiB of row WAL, writes were committed but never applied, and a node with a log of more than 256 MiB didn't start. This version starts them and applies what is left.
+
+#### A Raft node that refuses to start
+
+A start drops only a last log entry that was never written completely: its frame runs past the end of the file, or it breaks off somewhere and only zeros follow, over its whole checksum. Such an entry was never acknowledged. Everything else that can't be read is damage. Then the node prints `raft node N refuses to start: ...`, exits with a nonzero status, and leaves its files as they are.
+
+A last entry with a wrong checksum is refused too, also when only a part of the checksum is missing. A power cut can leave one that was never acknowledged, but so can damage to an entry that was. Nobody can tell which.
+
+- **Never start an empty node under the same id.** It has forgotten its vote and the entries it has acknowledged. It could then help to elect a leader that lacks acknowledged rows.
+- **Keep the directory of the damaged node.** Copy it before you try anything. Older versions, which print neither of the two messages above, cut the log at the first broken frame even when they then refused to start, so don't start them on damaged files.
+
+**One node of three refuses and the other two are healthy.** Replace its files by those of the leader:
+
+1. Leave the damaged node stopped. Send a linearizable read of any key (`raft-tcp-client-get` with `t`) to the other two nodes. The one that answers with status 0 (found) or 2 (not found) is the leader. It has every acknowledged entry. Status 1 means that it isn't the leader. If neither of them is, ask again a second later: the election takes a moment. This also works when the log is full.
+2. Stop that leader. The third node alone can't acknowledge anything.
+3. Move the directory of the damaged node away (`node_1`, for example), and copy the leader's directory to its place, under the damaged node's name.
+4. Start both nodes.
+
+The copy also has the leader's term and vote. That is safe: the read in step 1 needed an answer from both other nodes after the damaged one had stopped. So neither had been a candidate in a later term, and nobody can hold a vote from there that the copy forgets.
+
+Don't copy the directory of a follower: it can lack an entry that only the leader and the damaged node had.
+
+**Two or three nodes refuse.** Stop the node that still runs. Keep all three directories and ask for help. An acknowledged row may be on one node only, and nothing on a single disk can tell whether something is missing there.
+
+#### Taking the rows out of a stopped cluster
+
+This is for a cluster whose three nodes are healthy, for example one with a full log. If one of them refuses to start, replace its files first, as above.
+
+All three nodes are stopped, and nothing may start them behind your back. From here on, never let two of them run at the same time: together they can acknowledge writes.
+
+1. Copy the three directories away, and leave these copies alone.
+2. Start each node alone. When it prints `READY`, stop it, and only then start the next one. It has compared its rows with its log then, and has written missing ones again. If one of them doesn't print `READY`, go back to the section above.
+3. Get the number of the last entry that each node has applied. With `node_0` as an example, on a little-endian machine:
+
+   ```bash
+   od -An -t d8 -j 36 -N 8 node_0/raft_meta.bin
+   ```
+
+4. Take the node with the highest number. A leader records an entry as applied before it answers, so this node has every acknowledged row.
+5. Read its rows. `(wal/wal-db-recover dir)` returns them and changes no file. Write them to a new cluster with new directories. **Give the new cluster other ports**, or make sure that no old node ever starts again: nodes don't notice that a request comes from another cluster, and rows get lost then. It has the same limits as the old one, so this helps as far as the old log held more writes than there are rows.
+
+This program does step 5 for the rows in `node_0` and a new cluster on ports 9101, 9102 and 9103. Build it with `--acr`:
+
+```lisp
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.acr_raft_tcp :as rtcp)
+
+;; Write one row, asking the nodes in turn until one has acknowledged it.
+(def put-row ((row dbt/DbRow) (i i64)) -> bool (!io !actors)
+  (let ((r (rtcp/raft-tcp-client-put "127.0.0.1" (+ 9101 (mod i 3)) 1 row 4000)))
+    (match r
+      ((res/Ok pr)
+       (cond
+         ((= (car pr) (rtcp/RAFT-ST-OK)) t)
+         ((= (car pr) (rtcp/RAFT-ST-FULL)) (error "the new cluster is full"))
+         (t (let ((_ (recv-timeout 50))) (put-row row (+ i 1))))))
+      ((res/Err _) (let ((_ (recv-timeout 50))) (put-row row (+ i 1)))))))
+
+;; Write all rows and count them.
+(def put-rows ((rows (list dbt/DbRow)) (n i64)) -> i64 (!io !actors)
+  (if (null rows) n (let ((_ (put-row (car rows) 0))) (put-rows (cdr rows) (+ n 1)))))
+
+(def main () -> i64 (!io !fs !fs-ro !try !actors)
+  (match (wal/wal-db-recover "node_0")
+    ((res/Err e) (error (dbt/db-err-msg e)))
+    ((res/Ok snap)
+     (let ((n (put-rows (st/db-pk-range snap 1 (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) -1) 0)))
+       (print (cat (str n) " rows are in the new cluster"))
+       0))))
+```
 
 ### Native Binary `ALNR` v1 RPC Server & WAL Group Commit (`db.acr_alnr_srv`)
 

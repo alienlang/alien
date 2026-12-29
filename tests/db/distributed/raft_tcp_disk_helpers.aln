@@ -1,0 +1,476 @@
+;;; tests/db/distributed/raft_tcp_disk_helpers.aln -- Real Raft node processes for raft_tcp_disk_test and raft_tcp_limit_test
+;;; A node is a child of the test: the same binary, started with --node-id. Faults come from outside, without root:
+;;;   A short or refused write: `prlimit` lowers the file-size limit of the running node, which ignores SIGXFSZ.
+;;;   A failed fdatasync: the file is a link to /dev/null, which takes every write and refuses fdatasync.
+;;;   A failed rename, or a file that can't be created: a directory stands in its place.
+
+(module raft_tcp_disk_helpers
+  (import result :as res)
+  (import acr_net :as net)
+  (import db.storage :as stor)
+  (import db.store :as st)
+  (import db.wal :as wal)
+  (import db.types :as dbt)
+  (import db.acr_raft_tcp :as rtcp)
+  (import testkit :as tk)
+  (export Node node-handle node-pid Ctx ctx-dir ctx-ports chk sh1 must-sh nap node-dir slurp said start-under
+          start-limited start must-start kill9 call status seen row-bytes put-rec recs ask ae ae-after fd-size-of
+          doubled zeros text-3m end-of stopped-p refuses-p ends-under-p limit replace-by replace-tmp put-back term-of
+          rows-p read-row long-wal frame meta-bytes made-log leader-of put-once put-any puts all-rows others three
+          seen3 lin-read dec peer peers take-to end-peers sent acked new-row no-row new-rows-at-once leads rescue
+          new-cluster replace-damaged run-case child-p finish)
+
+  ;; == Processes, files and requests ==
+
+  ;; One spawned node process: its handle and its OS pid.
+  (struct Node (handle i64) (pid str))
+
+  ;; One case: this binary, its data directory, and the three ports of the cluster.
+  (struct Ctx (exe str) (dir str) (ports (vec i64)))
+
+  ;; Print a PASS/FAIL line for one named check and return ok.
+  (def chk ((name str) (ok bool)) -> bool !io
+    (progn (print (cat (if ok "[PASS] " "[FAIL] ") name)) ok))
+
+  ;; Run a shell command with $1 = a, returning (exit code . standard output without its last newline).
+  (def sh1 ((cmd str) (a str)) -> (pair i64 str) (!exec)
+    (let* ((r (sys-exec (list "/bin/sh" "-c" cmd "sh" a) "")) (o (at r 1)) (n (len o)))
+      (cons (at r 0) (if (and (fx> n 0) (fx= (at o (fx- n 1)) 10)) (sub o 0 (fx- n 1)) o))))
+
+  ;; Run a shell command that has to succeed.
+  (def must-sh ((cmd str) (a str)) -> str (!exec)
+    (let ((r (sh1 cmd a))) (if (fx= (car r) 0) (cdr r) (error (cat "command failed: " cmd " " a)))))
+
+  ;; Sleep for ms milliseconds.
+  (def nap ((ms i64)) -> bool !actors (let ((_ (recv-timeout ms))) t))
+
+  ;; The data directory of node i.
+  (def node-dir ((c Ctx) (i i64)) -> str (cat (ctx-dir c) "/node_" (str i)))
+
+  ;; Read a file.
+  (def slurp ((path str)) -> str (!fs-ro) (read-file path))
+
+  ;; What node i has written to standard error so far.
+  (def said ((c Ctx) (i i64)) -> str (!fs-ro) (slurp (cat (ctx-dir c) "/err." (str i))))
+
+  ;; Start node i and wait for READY; nil when it ends instead, which has to be with a status other than 0. SIGXFSZ is ignored, so a write past the file-size limit
+  ;; fails like one on a full disk. pre stands in front of the command line; $D in it is the directory of node i.
+  (def start-under ((c Ctx) (i i64) (pre str)) -> (? Node) (!io !exec !fs-ro)
+    (let* ((p (ctx-ports c)) (ports (cat (str (at p 0)) "," (str (at p 1)) "," (str (at p 2))))
+           (cmd (cat "trap '' XFSZ; exec 2>\"$1\"; D=\"$2\"; shift 2; exec " pre " \"$@\""))
+           (h (proc-spawn (list "/bin/sh" "-c" cmd "sh" (cat (ctx-dir c) "/err." (str i)) (node-dir c i) (ctx-exe c) "--call" "main" "--"
+                                "--node-id" (str i) "--ports" ports "--dir" (ctx-dir c))))
+           (line (proc-read-line h)))
+      (cond
+        ((and (not (null line)) (fx> (len line) 6) (string-eq-at line 0 "READY ")) (make-node h (sub line 6 (len line))))
+        ((fx= (proc-wait h) 0) (error "a node that doesn't start ended with status 0"))
+        ;; Another process has taken the port: run-case tries again with other ports.
+        ((fx>= (string-find (said c i) "tcp listen failed" 0) 0) (error "tcp listen failed"))
+        (t nil))))
+
+  ;; Start node i with a file-size limit of fsize bytes.
+  (def start-limited ((c Ctx) (i i64) (fsize str)) -> (? Node) (!io !exec !fs-ro) (start-under c i (cat "prlimit --fsize=" fsize ":unlimited")))
+
+  ;; Start node i.
+  (def start ((c Ctx) (i i64)) -> (? Node) (!io !exec !fs-ro) (start-under c i ""))
+
+  ;; Start node i, which has to work.
+  (def must-start ((c Ctx) (i i64)) -> Node (!io !exec !fs-ro)
+    (let ((n (start c i))) (if (null n) (error (cat "node " (str i) " doesn't start: " (said c i))) n)))
+
+  ;; SIGKILL a node and wait for its end. A node that has already ended is only waited for.
+  (def kill9 ((n (? Node))) -> bool (!exec !try)
+    (if (null n) t
+      (let* ((_k (sys-exec (list "/bin/kill" "-9" (node-pid n)) "")) (_w (xa-try (lambda () -> i64 (proc-wait (node-handle n)))))) t)))
+
+  ;; Send one request to port p; nil without a reply.
+  (def call ((p i64) (rpc rtcp/RaftTcpRpc)) -> (? rtcp/RaftTcpRpc) !io
+    (match (rtcp/raft-tcp-client-call "127.0.0.1" p rpc 4000) ((res/Ok r) r) ((res/Err _) nil)))
+
+  ;; Status of the node on port p, or nil.
+  (def status ((p i64)) -> (? rtcp/RaftTcpNodeStatus) !io
+    (match (rtcp/raft-tcp-client-status "127.0.0.1" p 4000) ((res/Ok s) s) ((res/Err _) nil)))
+
+  ;; Rows and commit index of the node on port p, for a label.
+  (def seen ((p i64)) -> str !io
+    (let ((s (status p)))
+      (if (null s) "no answer" (cat "rows " (str (rtcp/rafttcpnodestatus-row-count s)) ", commit " (str (rtcp/rafttcpnodestatus-commit-idx s))))))
+
+  ;; Row k with a text column tx, encoded.
+  (def row-bytes ((k i64) (tx str)) -> str
+    (match (dbt/enc-dbrow 1 (dbt/make-dbrow k (vec (dbt/DbInt k) (dbt/DbText tx) (dbt/DbInt (fx* k 10)))))
+      ((res/Ok b) b) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+  ;; Log entry i of term tm that writes row i.
+  (def put-rec ((tm i64) (i i64) (tx str)) -> rtcp/RaftLogRec (rtcp/make-raftlogrec tm i (rtcp/RAFT-OP-PUT) 1 i (row-bytes i tx)))
+
+  ;; Entries lo..hi of term 100.
+  (def recs ((lo i64) (hi i64) (tx str)) -> (list rtcp/RaftLogRec) (if (fx> lo hi) nil (cons (put-rec 100 lo tx) (recs (fx+ lo 1) hi tx))))
+
+  ;; Send AppendEntries or a snapshot: `yes`, `no`, or `silent` without a reply. A node that is still there gets the
+  ;; request again: on a busy machine a sync can take longer than the node lets a request wait.
+  (def ask ((p i64) (rpc rtcp/RaftTcpRpc)) -> sym !io (ask-try p rpc 5))
+
+  ;; ask with tries more attempts.
+  (def- ask-try ((p i64) (rpc rtcp/RaftTcpRpc) (tries i64)) -> sym !io
+    (match (call p rpc)
+      ((rtcp/AEResp _ ok _ _ _) (if ok 'yes 'no))
+      ((rtcp/SnapResp _ ok _ _ _) (if ok 'yes 'no))
+      (_ (if (or (fx= tries 0) (null (call p (rtcp/ClientStatus)))) 'silent (ask-try p rpc (fx- tries 1))))))
+
+  ;; AppendEntries of leader 1 in term tm behind entry prev of term 100.
+  (def ae ((p i64) (tm i64) (prev i64) (commit i64) (es (list rtcp/RaftLogRec))) -> sym !io
+    (ask p (rtcp/AEReq tm 1 prev (if (fx= prev 0) 0 100) commit 0 es)))
+
+  ;; A heartbeat behind entry prev of term ptm: `yes` when the node has that entry.
+  (def ae-after ((p i64) (tm i64) (prev i64) (ptm i64)) -> sym !io (ask p (rtcp/AEReq tm 1 prev ptm 0 0 nil)))
+
+  ;; Size of the file at path, or -1.
+  (def fd-size-of ((path str)) -> i64 (!fs)
+    (let ((fd (fd-open path 0 0))) (if (fx< fd 0) -1 (let* ((n (fd-size fd)) (_ (fd-close fd))) n))))
+
+  ;; s, 2^n times.
+  (def doubled ((s str) (n i64)) -> str (if (fx= n 0) s (doubled (cat s s) (fx- n 1))))
+
+  ;; n zero bytes.
+  (def zeros ((n i64)) -> str (if (fx<= n 0) "" (cat (bytes-byte 0) (zeros (fx- n 1)))))
+
+  ;; A text of 3 MiB.
+  (def text-3m () -> str (doubled "abc" 20))
+
+  ;; == Faults ==
+
+  ;; True when the process of node n has ended, whether or not anyone has waited for it.
+  (def ended-p ((n Node)) -> bool (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> str (read-file (cat "/proc/" (node-pid n) "/stat")))))
+      ((res/Err _) t) ((res/Ok s) (fx>= (string-find s ") Z" 0) 0))))
+
+  ;; Exit status of node n when it ends by itself within tries * 25 ms, else -1.
+  (def end-of ((n Node) (tries i64)) -> i64 (!fs-ro !try !exec !actors)
+    (cond ((ended-p n) (proc-wait (node-handle n))) ((fx<= tries 0) -1) (t (let ((_ (nap 25))) (end-of n (fx- tries 1))))))
+
+  ;; True when node i has stopped by itself with a nonzero status, and says why on standard error.
+  (def stopped-p ((c Ctx) (i i64) (n Node) (why str)) -> bool (!fs-ro !try !exec !actors)
+    (let ((rc (end-of n 160)))
+      (and (fx> rc 0) (fx>= (string-find (said c i) (cat "raft node stopped: " why) 0) 0))))
+
+  ;; True when node i doesn't start, and says why on standard error.
+  (def refuses-p ((c Ctx) (i i64) (why str)) -> bool (!io !fs-ro !exec !try) (ends-under-p c i "" (cat "refuses to start: " why)))
+
+  ;; True when node i, started behind pre (see start-under), ends before READY and says why on standard error.
+  (def ends-under-p ((c Ctx) (i i64) (pre str) (why str)) -> bool (!io !fs-ro !exec !try)
+    (let ((n (start-under c i pre)))
+      (if (null n) (fx>= (string-find (said c i) why 0) 0) (let ((_ (kill9 n))) nil))))
+
+  ;; Set the file-size limit of a running node, in bytes or `unlimited`. Its hard limit stays.
+  (def limit ((n Node) (bytes str)) -> str (!exec) (must-sh (cat "prlimit --pid \"$1\" --fsize=" bytes ":") (node-pid n)))
+
+  ;; Put a link to target (or, for "", a directory that isn't empty) in the place of a file, which is kept as <file>.kept.
+  (def replace-by ((path str) (target str)) -> str (!exec)
+    (must-sh (cat "if [ -e \"$1\" ]; then mv \"$1\" \"$1.kept\"; fi; " (if (equal target "") "mkdir -p \"$1/x\"" (cat "ln -s " target " \"$1\""))) path))
+
+  ;; replace-by for a temporary file of node n. An idle node writes its metadata now and then, so this stops it for a
+  ;; moment, at a time when the file isn't there.
+  (def replace-tmp ((n Node) (path str) (target str)) -> str (!exec)
+    (let ((_ (must-sh (cat "while :; do kill -STOP \"$1\"; while grep -L '^State:.*T' /proc/$1/task/*/status | grep -q .; do :; done; if [ -e '" path "' ]; then kill -CONT \"$1\"; sleep 0.02; else break; fi; done") (node-pid n)))
+          (r (replace-by path target)) (_c (must-sh "kill -CONT \"$1\"" (node-pid n))))
+      r))
+
+  ;; Undo replace-by.
+  (def put-back ((path str)) -> str (!exec) (must-sh "rm -rf \"$1\"; if [ -e \"$1.kept\" ]; then mv \"$1.kept\" \"$1\"; fi" path))
+
+  ;; Current term of the node on port p, or 0.
+  (def term-of ((p i64)) -> i64 !io (let ((s (status p))) (if (null s) 0 (rtcp/rafttcpnodestatus-term s))))
+
+  ;; True when the node on port p has rows rows.
+  (def rows-p ((p i64) (rows i64)) -> bool !io
+    (let ((s (status p))) (and (not (null s)) (fx= (rtcp/rafttcpnodestatus-row-count s) rows))))
+
+  ;; Status of a local read of row k on port p with its text: (0 . text) when it is there.
+  (def read-row ((p i64) (k i64)) -> (pair i64 str) !io
+    (match (rtcp/raft-tcp-client-get "127.0.0.1" p 1 k nil 2000)
+      ((res/Err e) (cons -1 e))
+      ((res/Ok pr)
+       (let ((row (cdr pr)))
+         (cons (car pr) (if (null row) "" (match (at (dbt/dbrow-vals row) 1) ((dbt/DbText x) x) (_ "?"))))))))
+
+  ;; Write rows i..n with tx; the first keep of them are different rows, the others write row 1 again.
+  (def- seed-rows ((d stor/DiskDb) (i i64) (n i64) (keep i64) (tx str)) -> stor/DiskDb (!fs !try)
+    (if (fx> i n) d
+      (match (dbt/dec-dbrow (row-bytes (if (fx<= i keep) i 1) tx))
+        ((res/Err _) (error "row"))
+        ((res/Ok pr) (match (stor/disk-db-put-row-fast d 1 (cdr pr))
+                       ((stor/DiskTxnOk d1 _) (seed-rows d1 (fx+ i 1) n keep tx)) ((stor/DiskTxnErr _ e) (error (dbt/db-err-msg e))))))))
+
+  ;; A row database for node 0 whose WAL is longer than its log will get: n rows with tx, keep of them different.
+  (def long-wal ((c Ctx) (n i64) (keep i64) (tx str)) -> bool (!io !fs !fs-ro !try)
+    (let* ((ok (lambda ((o (stor/DiskTxnOut bool))) -> stor/DiskDb
+                 (match o ((stor/DiskTxnOk d _) d) ((stor/DiskTxnErr _ e) (error (dbt/db-err-msg e))))))
+           (d (match (stor/disk-db-create (node-dir c 0) "raftnode00000000" (stor/DurableWalBuffered) 0 0)
+                ((res/Ok d0) d0) ((res/Err e) (error (dbt/db-err-msg e)))))
+           (d1 (ok (stor/disk-db-exec-txn-checked d
+                     (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                       (match (st/db-txn-create-table tx (rtcp/raft-tcp-default-schema)) ((res/Ok x) (res/Ok (cons x t))) ((res/Err e) (res/Err e))))))))
+      (stor/disk-db-close (seed-rows d1 1 n keep tx))))
+
+  ;; Encode a number.
+  (def- i61 ((n i64)) -> str (match (dbt/enc-i61 n) ((res/Ok b) b) ((res/Err _) (error "i61"))))
+
+  ;; The frame of entry r as raft_log.bin has it.
+  (def frame ((r rtcp/RaftLogRec)) -> str
+    (let ((rb (rtcp/raftlogrec-row-bytes r)))
+      (match (rtcp/raft-tcp-encode-frame
+               (bytes-concat (list (i61 (rtcp/raftlogrec-term r)) (i61 (rtcp/raftlogrec-index r)) (bytes-byte (rtcp/raftlogrec-op-kind r))
+                                   (i61 (rtcp/raftlogrec-tid r)) (i61 (rtcp/raftlogrec-pk r)) (dbt/enc-u32 (len rb)) rb)))
+        ((res/Ok b) b) ((res/Err e) (error e)))))
+
+  ;; raft_meta.bin of a node in term tm without a vote or a snapshot, which has applied entry applied.
+  (def meta-bytes ((tm i64) (applied i64)) -> str
+    (let ((m (bytes-concat (list "RMET" (i61 tm) (i61 -1) (i61 0) (i61 0) (i61 applied))))) (cat m (dbt/enc-u32 (dbt/crc32c m)))))
+
+  ;; Give node 0, which has a row database, a log without starting it: entries 1..5 are rows 1..5, and 6..n all write row
+  ;; 1000 with tx. applied of them count as applied, so a start brings their rows back.
+  (def made-log ((c Ctx) (n i64) (tx str) (applied i64)) -> bool (!fs)
+    (let* ((_w (write-file (cat (node-dir c 0) "/raft_log.bin") "")) (fd (fd-open (cat (node-dir c 0) "/raft_log.bin") 33 420)) (_ (made-entries fd 1 n (row-bytes 1000 tx))) (_c (fd-close fd)))
+      (progn (write-file (cat (node-dir c 0) "/raft_meta.bin") (meta-bytes 100 applied)) t)))
+
+  ;; Append entries i..n of made-log to fd.
+  (def- made-entries ((fd i64) (i i64) (n i64) (rb str)) -> bool (!fs)
+    (if (fx> i n) t
+      (progn (fd-write-append fd (frame (if (fx<= i 5) (put-rec 100 i "x") (rtcp/make-raftlogrec 100 i (rtcp/RAFT-OP-PUT) 1 1000 rb)))) (made-entries fd (fx+ i 1) n rb))))
+
+  ;; == Three nodes ==
+
+  ;; The nodes of ids that answer as leader.
+  (def leaders ((c Ctx) (ids (list i64))) -> (list i64) !io
+    (if (null ids) nil
+      (let ((s (status (at (ctx-ports c) (car ids)))))
+        (if (and (not (null s)) (eq (rtcp/rafttcpnodestatus-role s) 'leader)) (cons (car ids) (leaders c (cdr ids))) (leaders c (cdr ids))))))
+
+  ;; Wait up to tries * 50 ms for exactly one leader among ids, or -1.
+  (def leader-of ((c Ctx) (ids (list i64)) (tries i64)) -> i64 (!io !actors)
+    (let ((l (leaders c ids)))
+      (cond ((and (not (null l)) (null (cdr l))) (car l)) ((fx<= tries 0) -1) (t (let ((_ (nap 50))) (leader-of c ids (fx- tries 1)))))))
+
+  ;; Write row k through node i, once, waiting up to 3 s: the status, or -1 without an answer.
+  (def put-once ((c Ctx) (i i64) (k i64)) -> (pair i64 i64) !io
+    (match (rtcp/raft-tcp-client-call "127.0.0.1" (at (ctx-ports c) i) (rtcp/ClientPut 1 k (row-bytes k "x")) 3000)
+      ((res/Ok (rtcp/ClientResp s hint _)) (cons s hint)) (_ (cons -1 -1))))
+
+  ;; Write row k, trying the nodes in turn from i on, following hints, at most tries times; t when it is acknowledged.
+  (def put-any ((c Ctx) (i i64) (k i64) (tries i64)) -> bool (!io !actors)
+    (if (fx<= tries 0) nil
+      (let ((r (put-once c i k)))
+        (if (fx= (car r) 0) t
+          (let* ((_ (nap 50)) (h (cdr r))) (put-any c (if (and (fx>= h 0) (fx< h 3) (not (fx= h i))) h (fxmod (fx+ i 1) 3)) k (fx- tries 1)))))))
+
+  ;; Write rows lo..hi and count those that are acknowledged.
+  (def puts ((c Ctx) (i i64) (lo i64) (hi i64)) -> i64 (!io !actors)
+    (if (fx> lo hi) 0 (let ((ok (put-any c i lo 40))) (fx+ (if ok 1 0) (puts c i (fx+ lo 1) hi)))))
+
+  ;; Wait up to tries * 50 ms until every node of ids has rows rows.
+  (def all-rows ((c Ctx) (ids (list i64)) (rows i64) (tries i64)) -> bool (!io !actors)
+    (cond ((null ids) t) ((rows-p (at (ctx-ports c) (car ids)) rows) (all-rows c (cdr ids) rows tries))
+          ((fx<= tries 0) nil) (t (let ((_ (nap 50))) (all-rows c ids rows (fx- tries 1))))))
+
+  ;; The two nodes that aren't i.
+  (def others ((i i64)) -> (list i64) (cond ((fx= i 0) (list 1 2)) ((fx= i 1) (list 0 2)) (t (list 0 1))))
+
+  ;; Start three nodes, write rows 1..5 and return (nodes . leader).
+  (def three ((c Ctx)) -> (pair (vec Node) i64) (!io !exec !fs-ro !actors)
+    (let* ((ns (vec (must-start c 0) (must-start c 1) (must-start c 2))) (l (leader-of c (list 0 1 2) 200)) (k (if (fx< l 0) 0 (puts c l 1 5))))
+      (if (and (fx= k 5) (all-rows c (list 0 1 2) 5 200)) (cons ns l) (error "setup failed: the cluster doesn't work"))))
+
+  ;; Rows and commit index of all three nodes, for a label.
+  (def seen3 ((c Ctx)) -> str !io
+    (cat "0: " (seen (at (ctx-ports c) 0)) "; 1: " (seen (at (ctx-ports c) 1)) "; 2: " (seen (at (ctx-ports c) 2))))
+
+  ;; Status of a linearizable read of row k through the leader among ids, asked again up to 5 times when leadership changes.
+  (def lin-read ((c Ctx) (ids (list i64)) (k i64)) -> i64 (!io !actors) (lin-read-try c ids k 5))
+
+  ;; lin-read with at most tries attempts; -1 when none is answered.
+  (def- lin-read-try ((c Ctx) (ids (list i64)) (k i64) (tries i64)) -> i64 (!io !actors)
+    (let* ((l (if (fx<= tries 0) -1 (leader-of c ids 200)))
+           (r (if (fx< l 0) -1 (match (rtcp/raft-tcp-client-get "127.0.0.1" (at (ctx-ports c) l) 1 k t 4000) ((res/Ok pr) (car pr)) ((res/Err _) -1)))))
+      (if (or (fx= r 0) (fx<= tries 0)) r (lin-read-try c ids k (fx- tries 1)))))
+
+  ;; The decimal number s.
+  (def dec ((s str)) -> i64 (digits-before s (fx- (len s) 1) 1 0))
+
+  ;; The number whose last digit is at i of s.
+  (def- digits-before ((s str) (i i64) (unit i64) (acc i64)) -> i64
+    (if (and (fx>= i 0) (fx>= (at s i) 48) (fx<= (at s i) 57)) (digits-before s (fx- i 1) (fx* unit 10) (fx+ acc (fx* unit (fx- (at s i) 48)))) acc))
+
+  ;; Write a row through node i, trying the others and following hints: t when it is acknowledged.
+  (def- put-row ((c Ctx) (i i64) (row dbt/DbRow) (tries i64)) -> bool (!io !actors)
+    (match (if (fx= tries 0) (res/Ok (cons -1 -1)) (rtcp/raft-tcp-client-put "127.0.0.1" (at (ctx-ports c) i) 1 row 4000))
+      ((res/Err _) (let ((_ (nap 50))) (put-row c (fxmod (fx+ i 1) 3) row (fx- tries 1))))
+      ((res/Ok r)
+       (cond ((fx= (car r) 0) t) ((fx= tries 0) nil)
+             (t (let* ((_ (nap 50)) (h (cdr r))) (put-row c (if (and (fx>= h 0) (fx< h 3) (not (fx= h i))) h (fxmod (fx+ i 1) 3)) row (fx- tries 1))))))))
+
+  ;; Write rows to a cluster through node i, counting those that are acknowledged.
+  (def put-rows ((c Ctx) (i i64) (rows (list dbt/DbRow))) -> i64 (!io !actors)
+    (if (null rows) 0 (let ((ok (put-row c i (car rows) 60))) (fx+ (if ok 1 0) (put-rows c i (cdr rows))))))
+
+  ;; == A leader whose peers are played by the test ==
+
+  ;; Actor: a peer on port p. It grants every vote, and with times sends `to` the time of each request in ms. It doesn't
+  ;; answer entries until it gets a message with a number: then it takes all entries up to that one. A message with -1 ends
+  ;; it, and it sends -1 when the port is free.
+  (def peer ((p i64) (times bool) (to (pid i64))) -> bool (!io !actors)
+    (match (net/acr-tcp-listen-opt p) (l (if (null l) (error "tcp listen failed") (peer-loop (car l) p times to -1)))))
+
+  ;; Serve one connection after the other, taking entries up to upto.
+  (def- peer-loop ((l i64) (p i64) (times bool) (to (pid i64)) (upto i64)) -> bool (!io !actors)
+    (let* ((m (recv-timeout 0)) (u (if (null m) upto (cdr m))))
+      (if (and (not (null m)) (fx< u 0))
+        (progn (net/acr-tcp-close l) (send to -1) t)
+        (let ((h (net/acr-tcp-accept-opt l 50)))
+          (if (null h) t
+            (let* ((_a (match (rtcp/raft-tcp-read-frame h 400)
+                         ((res/Ok (rtcp/RVReq tm _ _ _)) (progn (if times (send to (fx/ (net/acr-monotonic-ns) 1000000)) t) (rtcp/raft-tcp-write-frame h (rtcp/RVResp tm t 1) 400)))
+                         ((res/Ok (rtcp/AEReq tm _ prev _ _ rnd es))
+                          (let ((last (fx+ prev (length es)))) (if (fx< u 0) nil (rtcp/raft-tcp-write-frame h (rtcp/AEResp tm t (if (fx< last u) last u) 1 rnd) 400))))
+                         (_ nil))))
+              (net/acr-tcp-close h)))
+          (peer-loop l p times to u)))))
+
+  ;; Start both peers of node 0. With times, this actor gets the times of the vote requests.
+  (def peers ((c Ctx) (times bool)) -> (list (pid i64)) (!io !actors)
+    (list (spawn peer (list (at (ctx-ports c) 1) times (self))) (spawn peer (list (at (ctx-ports c) 2) times (self)))))
+
+  ;; Let both peers take entries up to number n.
+  (def take-to ((ps (list (pid i64))) (n i64)) -> bool !actors (if (null ps) t (progn (send (car ps) n) (take-to (cdr ps) n))))
+
+  ;; End both peers and wait until their ports are free.
+  (def end-peers ((ps (list (pid i64)))) -> bool !actors (progn (take-to ps -1) (wait-free 2)))
+
+  ;; Wait for n messages with -1.
+  (def- wait-free ((n i64)) -> bool !actors
+    (if (fx= n 0) t (let ((m (recv-timeout 5000))) (if (null m) (error "a peer didn't end") (wait-free (if (fx< (cdr m) 0) (fx- n 1) n))))))
+
+  ;; Name of a status.
+  (def- named ((s i64)) -> sym (cond ((fx= s 0) 'done) ((fx= s (rtcp/RAFT-ST-FULL)) 'full) (t 'other)))
+
+  ;; Actor: send w to port p and the status of the answer to `to`.
+  (def- sender ((p i64) (w rtcp/RaftTcpRpc) (to (pid i64))) -> bool (!io !actors)
+    (progn (send to (match (rtcp/raft-tcp-client-call "127.0.0.1" p w 8000) ((res/Ok (rtcp/ClientResp s _ _)) s) (_ -1))) t))
+
+  ;; Actor: what becomes of write w. The leader answers `full` at once. When it still hasn't after a later read is answered,
+  ;; the entry is in its log and waits for the peers: `taken`.
+  (def- prober ((p i64) (w rtcp/RaftTcpRpc) (to (pid sym))) -> bool (!io !actors)
+    (let* ((_s (spawn sender (list p w (self)))) (m (recv-timeout 100)) (_b (if (null m) (call p (rtcp/ClientGet 1 1 nil)) nil))
+           (m2 (if (null m) (recv-timeout 50) m)))
+      (progn (send to (if (null m2) 'taken (named (cdr m2)))) t)))
+
+  ;; Send write w to a leader whose peers don't answer: `taken`, `full` or `other`.
+  (def sent ((p i64) (w rtcp/RaftTcpRpc)) -> sym (!io !actors)
+    (let* ((_ (spawn prober (list p w (self)))) (m (recv-timeout 30000))) (if (null m) 'other (cdr m))))
+
+  ;; Send write w to a leader whose peers answer: `done`, `full` or `other`.
+  (def acked ((p i64) (w rtcp/RaftTcpRpc)) -> sym !io
+    (match (rtcp/raft-tcp-client-call "127.0.0.1" p w 8000) ((res/Ok (rtcp/ClientResp s _ _)) (named s)) (_ 'other)))
+
+  ;; The write of a row k, and its delete.
+  (def new-row ((k i64)) -> rtcp/RaftTcpRpc (rtcp/ClientPut 1 k (row-bytes k "y")))
+  (def no-row ((k i64)) -> rtcp/RaftTcpRpc (rtcp/ClientDel 1 k))
+
+  ;; Send new rows lo..hi, all at the same moment, to a leader whose peers don't answer: (taken . full).
+  (def new-rows-at-once ((p i64) (lo i64) (hi i64)) -> (pair i64 i64) (!io !actors)
+    (progn (probe-all p lo hi (self)) (count-probes (fx+ (fx- hi lo) 1) 0 0)))
+
+  ;; Start a prober for each new row lo..hi.
+  (def- probe-all ((p i64) (lo i64) (hi i64) (to (pid sym))) -> bool (!io !actors)
+    (if (fx> lo hi) t (progn (spawn prober (list p (new-row lo) to)) (probe-all p (fx+ lo 1) hi to))))
+
+  ;; Collect n results of probers.
+  (def- count-probes ((n i64) (taken i64) (full i64)) -> (pair i64 i64) !actors
+    (if (fx= n 0) (cons taken full)
+      (let* ((m (recv-timeout 30000)) (r (if (null m) 'other (cdr m))))
+        (count-probes (fx- n 1) (if (eq r 'taken) (fx+ taken 1) taken) (if (eq r 'full) (fx+ full 1) full)))))
+
+  ;; Wait until node 0 leads.
+  (def leads ((c Ctx)) -> bool (!io !actors) (or (fx= (leader-of c (list 0) 200) 0) (error "node 0 doesn't lead")))
+
+  ;; == What docs/db.md says about damaged and full clusters ==
+
+  ;; The number of the last applied entry, from the metadata of a stopped node.
+  (def applied-idx ((c Ctx) (i i64)) -> i64 (!exec)
+    (let ((s (must-sh "od -An -t d8 -j 36 -N 8 \"$1/raft_meta.bin\" | tr -d ' '" (node-dir c i)))) (if (fx= (len s) 0) (error "no metadata") (dec s))))
+
+  ;; The rows in directory dir of a node.
+  (def rows-in ((dir str)) -> (list dbt/DbRow) (!fs !fs-ro !try)
+    (match (wal/wal-db-recover dir)
+      ((res/Err e) (error (dbt/db-err-msg e)))
+      ((res/Ok snap) (st/db-pk-range snap 1 (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) -1))))
+
+  ;; CRC32C of rows, continued from crc, as a status request gives it.
+  (def rows-crc ((rows (list dbt/DbRow)) (crc i64)) -> i64
+    (if (null rows) crc
+      (match (dbt/enc-dbrow 1 (car rows)) ((res/Ok b) (rows-crc (cdr rows) (crc32c-str crc b 0 (len b)))) ((res/Err e) (error (dbt/db-err-msg e))))))
+
+  ;; "Taking the rows out of a stopped cluster": all nodes are stopped and healthy. Start each alone, and take the rows of the
+  ;; one with the highest number: (node . rows).
+  (def rescue ((c Ctx)) -> (pair i64 (list dbt/DbRow)) (!io !fs !fs-ro !exec !try)
+    (let* ((f (lambda ((i i64)) -> i64 (let* ((n (must-start c i)) (_ (kill9 n))) (applied-idx c i)))) (a (f 0)) (b (f 1)) (d (f 2)) (best (cond ((and (fx>= a b) (fx>= a d)) 0) ((fx>= b d) 1) (t 2))))
+      (cons best (rows-in (node-dir c best)))))
+
+  ;; Write rows to a new cluster with ports of its own: t when all of them are acknowledged and every node has exactly them.
+  (def new-cluster ((c Ctx) (rows (list dbt/DbRow))) -> bool (!io !fs-ro !exec !try !actors)
+    (let* ((_m (must-sh "mkdir \"$1/new\"" (ctx-dir c))) (c2 (make-ctx (ctx-exe c) (cat (ctx-dir c) "/new") (free-ports (fx/ (sys-time-ns) 1000) 200)))
+           (a (must-start c2 0)) (b (must-start c2 1)) (d (must-start c2 2)) (w (put-rows c2 0 rows)) (s (all-rows c2 (list 0 1 2) (length rows) 200)) (st (status (at (ctx-ports c2) 1)))
+           (_e (progn (kill9 a) (kill9 b) (kill9 d))))
+      (and (fx= w (length rows)) s (not (null st)) (fx= (rtcp/rafttcpnodestatus-checksum st) (rows-crc rows 0)))))
+
+  ;; "One node of three refuses": node f is stopped and damaged. Ask for a linearizable read of row k, stop the leader that
+  ;; answers, put a copy of its directory in the place of f, and start both. #(leader, node f, that leader), nil for a node
+  ;; that didn't start.
+  (def replace-damaged ((c Ctx) (ns (vec Node)) (f i64) (k i64)) -> (tuple i64 (? Node) (? Node)) (!io !exec !fs-ro !try !actors)
+    (let* ((r (lin-read c (others f) k)) (l (leader-of c (others f) 200)) (_x (if (and (fx= r 0) (fx>= l 0)) t (error "no leader answers"))) (_k (kill9 (at ns l)))
+           (_c (must-sh (cat "cd \"$1\" && mv node_" (str f) " node_" (str f) ".damaged && cp -a node_" (str l) " node_" (str f)) (ctx-dir c))))
+      (vec l (start c f) (start c l))))
+
+  ;; == Running the cases ==
+
+  ;; True when a listener can bind port p now.
+  (def- free-p ((p i64)) -> bool !io (let ((l (net/acr-tcp-listen-opt p))) (if (null l) nil (progn (net/acr-tcp-close (car l)) t))))
+
+  ;; Three free ports below the usual ephemeral range, so that no outgoing connection can hold one, and below the ports that
+  ;; the other Raft suites use: a node of theirs whose peers aren't running would talk to ours.
+  (def- free-ports ((base i64) (tries i64)) -> (vec i64) !io
+    (let ((b (fx+ 10000 (fxmod base 9990))))
+      (cond ((fx= tries 0) (error "no free ports"))
+            ((and (free-p b) (free-p (fx+ b 1)) (free-p (fx+ b 2))) (vec b (fx+ b 1) (fx+ b 2)))
+            (t (free-ports (fx+ base 977) (fx- tries 1))))))
+
+  ;; Run one case in a data directory of its own, which is removed afterwards. Arguments of the program name the cases to
+  ;; run. A case that raises has failed. When its setup failed, or another process has taken a port in the meantime, it is
+  ;; run again first, at most 4 times in all.
+  (def run-case ((base str) (name str) (f (fn (Ctx) bool (!io !fs !fs-ro !exec !try !actors)))) -> bool (!io !fs !fs-ro !exec !try !actors)
+    (if (or (null (cli-args)) (has-str (cli-args) name)) (run-case-try base name f 4) t))
+
+  ;; True when x is in xs.
+  (def- has-str ((xs (list str)) (x str)) -> bool (cond ((null xs) nil) ((equal (car xs) x) t) (t (has-str (cdr xs) x))))
+
+  ;; One attempt of run-case, with tries left.
+  (def- run-case-try ((base str) (name str) (f (fn (Ctx) bool (!io !fs !fs-ro !exec !try !actors))) (tries i64)) -> bool (!io !fs !fs-ro !exec !try !actors)
+    (let* ((exe (sys-readlink "/proc/self/exe")) (dir (cat base "/" name)) (_ (must-sh "mkdir -p \"$1\"" dir))
+           (c (make-ctx (if (null exe) (error "no /proc/self/exe") exe) dir (free-ports (fx/ (sys-time-ns) 1000) 200)))
+           (r (res/from-try (xa-try (lambda () -> bool (f c)))))
+           (_k (sh1 "pkill -9 -f -- \"--dir $1 *$\"" dir)) (_r (must-sh "chmod -R u+w \"$1\"; rm -rf -- \"$1\"" dir)))
+      (match r
+        ((res/Ok ok) ok)
+        ((res/Err e)
+         (if (and (fx> tries 1) (or (fx>= (string-find e "tcp listen failed" 0) 0) (fx>= (string-find e "setup failed" 0) 0))) (run-case-try base name f (fx- tries 1)) (chk (cat name " raised: " e) nil))))))
+
+  ;; True in a child process, which has to run a node.
+  (def child-p () -> bool !io (let ((args (cli-args))) (and (not (null args)) (equal (car args) "--node-id"))))
+
+  ;; Remove the directory of a suite, say how its cases (rs) went, and return its exit status.
+  (def finish ((base str) (rs (list bool)) (good str) (bad str)) -> i64 (!io !exec)
+    (let ((_ (must-sh "rm -rf -- \"$1\"" base))) (tk/finish! (not (list-has-nil rs)) good bad)))
+
+  ;; True when some element of xs is nil.
+  (def- list-has-nil ((xs (list bool))) -> bool (cond ((null xs) nil) ((null (car xs)) t) (t (list-has-nil (cdr xs)))))
+)

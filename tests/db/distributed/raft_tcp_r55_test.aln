@@ -44,7 +44,16 @@
 
 ;; Spawn this binary as Raft node nid and wait for its READY banner, returning nil on failure.
 (def- spawn-node ((exe str) (nid i64) (pstr str) (dir str)) -> (? ChildProc) (!io !exec)
-  (let* ((h (proc-spawn (list exe "--call" "main" "--" "--node-id" (str nid) "--ports" pstr "--dir" dir)))
+  (spawn-node-via nil exe nid pstr dir))
+
+;; Spawn a node that has to refuse to start. The runner takes its error message for a failure of the suite, so it goes
+;; to /dev/null; tests/db/distributed/raft_tcp_disk_test.aln checks the messages.
+(def- spawn-refused ((exe str) (nid i64) (pstr str) (dir str)) -> (? ChildProc) (!io !exec)
+  (spawn-node-via (list "/bin/sh" "-c" "exec \"$@\" 2>/dev/null" "sh") exe nid pstr dir))
+
+;; Spawn node nid behind the command prefix pre.
+(def- spawn-node-via ((pre (list str)) (exe str) (nid i64) (pstr str) (dir str)) -> (? ChildProc) (!io !exec)
+  (let* ((h (proc-spawn (append pre (list exe "--call" "main" "--" "--node-id" (str nid) "--ports" pstr "--dir" dir))))
          (line (proc-read-line h)))
     (if (and (not (null line)) (fx> (len line) 6) (string-eq-at line 0 "READY "))
       (make-childproc h (sub line 6 (len line)))
@@ -353,15 +362,21 @@
     (if (fx< fd 0) nil
       (let* ((w (fd-pwrite fd data 0)) (_ (fd-close fd))) (fx= w (len data))))))
 
+;; The raft_log.bin frame of an empty entry idx in term tm (same framing as an RPC).
+(def- log-frame ((tm i64) (idx i64)) -> str
+  (let ((i61 (lambda ((n i64)) -> str (match (dbt/enc-i61 n) ((res/Ok b) b) ((res/Err _) "")))))
+    (match (rtcp/raft-tcp-encode-frame (bytes-concat (list (i61 tm) (i61 idx) (bytes-byte 0) (i61 0) (i61 0) (dbt/enc-u32 0))))
+      ((res/Ok b) b) ((res/Err _) ""))))
+
 ;; Phase 5 (H2 + M6): torn-tail truncation survives 2 restarts with O_APPEND writes, and corrupt raft_meta.bin fails closed.
-(def- run-recovery-hardening-phase ((exe str) (p0 i64) (pstr str) (dir str) (cp0 ChildProc)) -> bool (!io !fs !exec !try !actors)
+(def- run-recovery-hardening-phase ((exe str) (p0 i64) (pstr str) (dir str) (cp0 ChildProc)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((ndir (cat dir "/node_0"))
          (e1 (rtcp/make-raftlogrec 100 1 (rtcp/RAFT-OP-PUT) 1 101 (enc-row 101 (vec (dbt/DbInt 101) (dbt/DbText "k101") (dbt/DbInt 1001)))))
          (e2 (rtcp/make-raftlogrec 1000 2 (rtcp/RAFT-OP-PUT) 1 102 (enc-row 102 (vec (dbt/DbInt 102) (dbt/DbText "k102") (dbt/DbInt 2002)))))
          (r1 (call p0 (rtcp/AEReq 100 2 0 0 1 1 (list e1))))
          (s1 (status p0))
          (_k0 (kill-node cp0))
-         (torn (append-raw (cat ndir "/raft_log.bin") "TORN123"))
+         (torn (append-raw (cat ndir "/raft_log.bin") (sub (log-frame 1000 2) 0 20)))
          (cp1 (spawn-node exe 0 pstr dir))
          (s2 (if (null cp1) nil (status p0)))
          (r2 (if (null cp1) nil (call p0 (rtcp/AEReq 1000 2 1 100 2 1 (list e2)))))
@@ -375,29 +390,22 @@
                           (not (null cp1)) (status-at-p s2 1 1)
                           (ae-resp-p r2 t 2) (status-at-p s3 2 2)
                           (not (null cp2)) (status-at-p s4 2 2))))
-         ;; Appending a CRC-valid gapped entry (index 10^9) + torn tail must stop cleanly without hanging.
-         (gap-pay (bytes-concat (list (match (dbt/enc-i61 1000) ((res/Ok b) b) ((res/Err _) ""))
-                                      (match (dbt/enc-i61 1000000000) ((res/Ok b) b) ((res/Err _) ""))
-                                      (bytes-byte 0)
-                                      (match (dbt/enc-i61 0) ((res/Ok b) b) ((res/Err _) ""))
-                                      (match (dbt/enc-i61 0) ((res/Ok b) b) ((res/Err _) ""))
-                                      (dbt/enc-u32 0))))
-         (gap-frame (cat (match (rtcp/raft-tcp-encode-frame gap-pay) ((res/Ok b) b) ((res/Err _) "")) "X"))
-         (gap-app (append-raw (cat ndir "/raft_log.bin") gap-frame))
-         (cp-gap (spawn-node exe 0 pstr dir))
-         (s-gap (if (null cp-gap) nil (status p0)))
+         ;; An entry behind a gap (index 10^9) with a good checksum can't come from a torn write: the node refuses to start
+         ;; without hanging, and leaves the log as it is.
+         (gap-app (append-raw (cat ndir "/raft_log.bin") (cat (log-frame 1000 1000000000) "X")))
+         (gap-log (read-file (cat ndir "/raft_log.bin")))
+         (cp-gap (spawn-refused exe 0 pstr dir))
          (_kg (kill-node cp-gap))
-         (gap-ok (chk (cat "H3 gapped raft_log.bin entry (idx=10^9) truncated cleanly without hanging ("
-                           (status-text s-gap) ")")
-                      (and gap-app (not (null cp-gap)) (status-at-p s-gap 2 2))))
+         (gap-ok (chk "H3 gapped raft_log.bin entry (idx=10^9) fails closed on restart, the file is unchanged"
+                      (and gap-app (null cp-gap) (equal (read-file (cat ndir "/raft_log.bin")) gap-log))))
          ;; Truncating raft_log.bin below persisted applied-idx (2) must fail closed on restart.
          (trunc-log (overwrite-raw (cat ndir "/raft_log.bin") ""))
-         (cp-trunc (spawn-node exe 0 pstr dir))
+         (cp-trunc (spawn-refused exe 0 pstr dir))
          (_kt (kill-node cp-trunc))
          (trunc-ok (chk "raft_log.bin truncated below applied-idx fails closed on restart"
                         (and trunc-log (null cp-trunc))))
          (corrupt (overwrite-raw (cat ndir "/raft_meta.bin") "CORRUPTMET"))
-         (cp3 (spawn-node exe 0 pstr dir))
+         (cp3 (spawn-refused exe 0 pstr dir))
          (_k3 (kill-node cp3))
          (m6-ok (chk "M6 corrupt raft_meta.bin fails closed (node refuses to start)"
                      (and corrupt (null cp3)))))

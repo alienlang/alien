@@ -140,9 +140,35 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   code in one module could slow down a loop in another: ten new helpers in the CSS selector cost the HTML5 parser its
   fast path. The search now covers every helper. The CI gate for the HTML5 hot loops passes again.
 - The database design points to the known problems of change streams and rejoins.
+- **A TCP Raft node with more than 64 MiB of rows:** a status request joined all rows into one string for their checksum. That
+  raised, and the node answered nothing any more. The checksum is now computed row by row, with the same value.
+- **A row limit for TCP Raft clusters:** at 100,000 rows, one write of a new row was committed and could never be applied. From then
+  on every write was answered with an error, and no linearizable read was answered. The leader now refuses such a write with
+  `RAFT-ST-FULL`, and a delete makes room. Clusters that are stuck go on when their nodes are started with this version.
+- **A size limit for TCP Raft clusters:** `db.acr_raft_tcp` never shortens its log. At 256 MiB of row WAL, writes were committed that could
+  never be applied, linearizable reads got no answer, and a node with a longer log didn't start again. The leader now refuses
+  writes from 224 MiB on with a status of its own, `RAFT-ST-FULL`. A full cluster can still be read and restarted, and nodes that
+  are past the limit start again. See [docs/db.md](db.md#the-size-limits-of-a-raft-cluster).
+- **TCP Raft nodes on a failing disk:** after one failed write or `fdatasync`, a node of `db.acr_raft_tcp` went on and acknowledged
+  entries behind a broken frame of `raft_log.bin`. Its next start cut them off, so it refused to start, or started without
+  entries it had acknowledged. With one such follower, an acknowledged row could be lost.
+  - A failed write is now cut back and refused. After a failed `fdatasync`, rename or row WAL write the node stops, with a
+    message and a nonzero exit status.
+  - A start drops only a last entry that was never finished. It refuses damaged files and leaves them unchanged. Entries
+    that older versions left in the log twice are accepted.
+  - A start compares the rows with the log. Rows that were applied and that the row WAL has lost are written again.
+  - A leader on a full disk makes room for another node. A node whose core actor fails ends instead of staying silent.
+  - A node stores a snapshot before it installs it. When it can't finish, it stops, and its next start installs the snapshot
+    as a whole. Entries of another history behind a snapshot are dropped.
+  - A start checks such a stored snapshot like one that comes from a leader, and refuses when it is damaged or when the
+    metadata is missing or older. It never installs one that isn't newer than the last applied entry.
+  - [docs/db.md](db.md#a-raft-node-that-refuses-to-start) says what to do with a node that refuses to start, and how to
+    [take the rows out](db.md#taking-the-rows-out-of-a-stopped-cluster) of a cluster whose log is full.
+- **A TCP Raft node with a log of more than 64 MiB:** `db.acr_raft_tcp` joined the whole log into one string to replace
+  `raft_log.bin`, and a string can't be longer than 64 MiB. A node with a torn tail never started again, and a running
+  node whose last entries were in conflict with a new leader stopped answering. The log is now written in pieces.
 - The AlienDB guide has more known problems. A promotion and rejoining a replica that isn't outdated can lose
-  acknowledged writes in the `ALNR` cluster. TCP Raft can lose one after a failed disk write, and it takes no more
-  writes once the next one would pass 256 MiB of row WAL. An archive of `db.pitr` can mix two histories when the old
+  acknowledged writes in the `ALNR` cluster. An archive of `db.pitr` can mix two histories when the old
   archive and the old cursor are used again after a restore. For most of these there is no safe way yet, and the guide
   says so.
 - **Typed Alien-S leaves can choose their symbol visibility:** `(attrs (visibility default))` keeps an exported leaf public in a
@@ -164,10 +190,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   this reason opens with this version. The heap of 8 GiB is the limit now, and the guide says how to stay below it
   ([details](db.md#on-disk-format--offline-salvage)). `WalDb`, `db.pitr` backups and AlienMVC still have the old limit.
 - The AlienDB guide lists the known problems of the `ALNR` cluster and of TCP Raft. Acknowledged writes can be lost
-  after a failover, a membership change, a move whose `MIG_COMMIT` reply gets lost, a stale read in a transaction or a
-  failed disk write. Clusters with one replica for each shard are affected by the move and the stale reads. A Raft
-  node can fail when it has to write more than 64 MiB of log again, and one whose next 64 missing entries are over 4
-  MiB never catches up. The guide gives advice only where a test has shown that it works, and no longer promises
+  after a failover, a membership change, a move whose `MIG_COMMIT` reply gets lost or a stale read in a transaction.
+  Clusters with one replica for each shard are affected by the move and the stale reads. A Raft node whose next 64
+  missing entries are over 4 MiB never catches up. The guide gives advice only where a test has shown that it works, and no longer promises
   exactly-once change streams.
 - Removed the seven unreachable `DL-CLEAR`..`DL-DRAW-TEXT` opcode constants from `lib/os/ui_mods/raster_2d.aln` (they were shadowed by the case-insensitively equal `dl-clear`..`dl-draw-text` builder functions).
 - **A killed ACR actor's cleanup no longer waits behind another actor beside an idle worker:** when a file job ended just as
