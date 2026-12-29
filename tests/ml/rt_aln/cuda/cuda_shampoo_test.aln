@@ -770,6 +770,47 @@
                 (same (m/Root-value svd) (m/Root-value newton) 0)))
        (check "packed rowwise repeated rows observe updated weights" (same (at r 0) (vec 1.0 1.86981) 0))
        (check "packed rowwise repeated rows accumulate in order" (same (at r 1) (vec 0.0 9.9025) 0)))))
+;; Placeholder states fill the session table without building their plans.
+(def- fill-states ((states (map int any)) (n int)) -> (map int any)
+  (if (= n 0) states (fill-states (put states n nil) (- n 1))))
+;; Each plan and rate limit holds the last accepted input, with its exact result, and the first refused one.
+(def- plan-limit-tests () -> int !io
+  (let* ((flt-max (f32-bits->f64 2139095039)) (over (m/graft-rate 1.0000000000000004 0.0 flt-max 1.0))
+         (bytes (lambda ((rows int) (cols int) (block int) (world int)) (c/Plan-state-bytes (c/plan-state rows cols block 0 world)))))
+    (+ (check "matrix rows and columns stop at the u32 end"
+         (and (= (bytes 4294967295 1 1 4294967295) 1536) (= (bytes 4294967296 1 1 4294967295) -1)
+              (= (bytes 1 4294967295 1 4294967295) 1536) (= (bytes 1 4294967296 1 4294967295) -1)))
+       (check "matrix of exactly 64 GiB is planned"
+         (and (= (bytes 131072 131072 1 4294967295) 7680) (= (bytes 5 3435973837 1 4294967295) -1)))
+       (check "block edge stops at 1024"
+         (and (= (bytes 1024 1024 1024 1) 25165824) (= (bytes 1024 1024 1025 1) -1)))
+       (check "graft rate stops at the largest finite F32"
+         (and (f64= (m/graft-rate 1.0 0.0 flt-max 1.0) (f64- 0.0 flt-max)) (not (f64= over over)))))))
+;; Session identity, table occupancy, step counter and capture status at both sides of their limits.
+(def- session-limit-tests () -> int !io
+  (let* ((last-id (sh/session-new (cfg (mock) "next-id" 1048575) 17 nil 0))
+         (past-id (sh/session-new (cfg (mock) "next-id" 1048576) 17 nil 0))
+         (opened (fresh (mock) nil)) (d (clear (sh/Out-driver opened)))
+         (s (tensors (sh/Out-session opened) (vec 1.0) (vec 2.0))) (dims (vec 1 1 0 0 1))
+         (full (sh/create (sh/session-set s "states" (fill-states (map) 4095)) d 17 dims))
+         (spill (sh/create (sh/Out-session full) d 17 dims))
+         (created (sh/create s d 17 dims)) (cs (sh/Out-session created)) (h (sh/Out-value created)) (st (state! cs h))
+         (late (sh/make-State 1 1 (sh/State-plan st) (sh/State-tiles st) 18446744073709551614 (opts) 1 0 0))
+         (go (lambda ((x sh/Session)) (sh/step x d 17 h 11 12 (c/encode-options (opts)) 1)))
+         (last-step (go (sh/session-set cs "states" (map h late)))) (past-step (go (sh/Out-session last-step)))
+         (gpu (fresh (mock) t)) (gd (clear (sh/Out-driver gpu)))
+         (probe (lambda ((rc int)) (sh/create (sh/Out-session gpu) (cfg gd "capture-code" rc) 17 (vec 1 1 1 0 1)))))
+    (+ (check "session id stops at 20 bits"
+         (and (= (sh/Out-code last-id) 0) (= (sh/Session-id (sh/Out-session last-id)) 1048575) (= (sh/Out-code past-id) -1)))
+       (check "session holds 4096 optimizer states"
+         (and (= (sh/Out-code full) 0) (= (len (sh/session-get (sh/Out-session full) "states" (map))) 4096)
+              (= (sh/Out-code spill) -6)))
+       (check "step counter reaches the u64 end once"
+         (and (= (sh/Out-code last-step) 0) (= (sh/State-step (state! (sh/Out-session last-step) h)) 18446744073709551615)
+              (near (at (weights (sh/Out-session last-step)) 0) 0.9282894) (= (sh/Out-code past-step) -1)))
+       (check "capture status 906 alone is refused beside 900"
+         (and (= (sh/Out-code (probe 905)) -11) (= (sh/Out-code (probe 906)) -9) (= (sh/Out-code (probe 907)) -11)
+              (= (ncalls (sh/Out-driver (probe 906))) 0))))))
 ;; Exact summary is consumed by all native optimization modes and mutation runner.
 ;; xa-cli-main with no trailing (main): alien-run and --link-exe both invoke it once.
 (def xa-cli-main () -> int !io
@@ -779,5 +820,6 @@
                  (runtime-tests) (scatter-tests) (cpu-block-scaling-test) (cpu-block-rollback-test)
                  (block-tests) (optimizer-tests) (integration-tests) (root-abi-tests)
                  (shampoo-oracle-tests) (wide-norm-fault-test) (adam-oracle-tests) (row-oracle-tests)
-                 (lifecycle-fault-tests) (host-optimizer-fault-tests) (nan-and-packed-tests))))
+                 (lifecycle-fault-tests) (host-optimizer-fault-tests) (nan-and-packed-tests)
+                 (plan-limit-tests) (session-limit-tests))))
     (print (cat "[PASS] cuda_shampoo: " (str count) " checks")) 0))
