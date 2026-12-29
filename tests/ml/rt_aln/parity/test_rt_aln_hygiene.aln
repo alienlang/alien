@@ -115,6 +115,13 @@
             (list "leaf-reference" aln "(def bad (name) (not (and (s/ends-with name \"_leaves.aln\") (s/ends-with name \"_leaves.als\"))))\n")
             (list "c-emitter" aln "(def argv () (vector \"cc\" \"-shared\" \"fixture.c\"))\n")
             (list "c-emitter" aln "(def link-argv (cc obj tmp) (list cc \"-shared\" \"-Wl,-soname,libx.so\" obj \"-o\" tmp))\n")
+            (list "c-emitter" aln "(def bad () (quote (a . \"-shared\")))\n")
+            (list "c-emitter" aln "(def bad () (quote (\"gcc\" . \"-shared\")))\n")
+            (list "c-emitter" aln "(def bad () (cons \"cc\" (quote (\"-fPIC\" . \"-shared\"))))\n")
+            (list "c-emitter" aln "(def bad () (quote (a b . \"-shared\")))\n")
+            (list "c-emitter" aln "(def bad () (quote (a b c . \"-dynamiclib\")))\n")
+            (list "c-emitter" aln "(def bad () (quote (outer (inner . \"-shared\"))))\n")
+            (list "c-emitter" aln "(def bad () (quote (a (b c . \"-shared\"))))\n")
             (list "leaf-builder" aln "(def load-fixture () (build_fs_leaf_obj) (build_fs_leaf_obj))\n")
             (list "import-graph" aln (import-form "unresolved") "cannot resolve module unresolved")
             (list "import-graph" als (import-form "broken") "cannot read or parse module broken")
@@ -131,6 +138,7 @@
       (check-fixtures root (cdr fixtures) (fx+ count 1)))))
 
 ;; Production comments, compiler probes, suffix checks and extern declarations are not C emitters.
+;; Clean dotted pairs carry only data tails, never a shared flag.
 (def- clean-production () -> str
   (cat ";;; Replaces rt_ops.h and old/cpu_leaves.aln: #include \"rt_ops.h\"\n"
        "(import sh :as sh) ; (import ml.runtime_build) build_fs_leaf_obj.aln\n"
@@ -146,6 +154,10 @@
        "(import local_math :as local)\n"
        "(def limit (max_leaves) (list \"tree_leaves\" 'tree_leaves (local/tree_leaves max_leaves)))\n"
        "(def describe-leaves () \"Use tree_leaves for counting.\")\n"
+       "(def dotted-ok () (quote (ok . \"data\")))\n"
+       "(def cons-ok (a b) (cons a b))\n"
+       "(def nested-dotted-ok () (quote (a (b . \"data\") c)))\n"
+       "(def dotted-num-ok () (quote (a . 7)))\n"
        "(extern-c native-free \"free\" ((p c-ptr)) -> void)\n"))
 
 ;; Check the process status, not just the gate function's return or a printed violation.
@@ -244,7 +256,11 @@
            (cat "(def- helper ((name str)) -> bool (not (s/starts-with name \".\")))\n"
                 "(def source-p (name) (not (or (s/ends-with name \"_leaves.aln\") (s/ends-with name \"_leaves.als\"))))\n"
                 "(def source-p2 (name) (not (s/ends-with name \"_leaves.aln\")))\n"
-                "(def link-argv (cc obj tmp extra exports) (append (list cc \"-shared\" \"-Wl,-z,nodelete\" \"-Wl,-z,defs\" \"-Wl,-soname,libalien_ml_rt.so\" \"-Wl,--undefined-version\" \"-Xlinker\" \"--version-script\" \"-Xlinker\" exports obj) (alias-flags (dw-aliases (dw-export-suffixes) nil) nil) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n"))
+                "(def dotted-ok () (quote (ok . \"data\")))\n"
+                "(def cons-ok (a b) (cons a b))\n"
+                "(def nested-dotted-ok () (quote (a (b . \"data\") c)))\n"
+                "(def link-argv (cc obj tmp extra exports) (append (list cc \"-shared\" \"-Wl,-z,nodelete\" \"-Wl,-z,defs\" \"-Wl,-soname,libalien_ml_rt.so\" \"-Wl,--undefined-version\" \"-Xlinker\" \"--version-script\" \"-Xlinker\" exports obj) (alias-flags (dw-aliases (dw-export-suffixes) nil) nil) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n"
+                "(def link-min (cc obj tmp extra) (append (list cc \"-shared\") extra (list \"-o\" tmp)))\n"))
          (link-only "(def link-argv (cc obj tmp extra exports) (append (list cc \"-shared\" \"-Wl,-z,nodelete\" \"-Wl,-z,defs\" \"-Wl,-soname,libalien_ml_rt.so\" \"-Wl,--undefined-version\" \"-Xlinker\" \"--version-script\" \"-Xlinker\" exports obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
          (negatives
            (list
@@ -293,6 +309,14 @@
              (list "c-emitter" rel "(def bad () (let ((extra (list \"fixture.cu\"))) extra))\n")
              (list "c-emitter" rel "(def bad () (let ((extra (list \"fixture.ll\"))) extra))\n")
              (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" obj) (alias-flags (list \"bad.c\") nil) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc obj . \"-shared\") extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc obj) extra (list \"-o\" tmp . \"-shared\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc obj) extra (list \"-o\" tmp) . \"-shared\"))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list* cc obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\") . \"-shared\"))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list* cc \"-shared\" obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (list* cc obj (list \"-o\" tmp . \"-shared\")))\n")
+             (list "c-emitter" rel "(def bad () (quote (a b c . \"-shared\")))\n")
+             (list "c-emitter" rel "(def bad () (quote (outer (inner . \"-dynamiclib\"))))\n")
              (list "c-emitter" nested link-only)
              (list "c-emitter" other link-only)
              (list "leaf-reference" other-leaf "(def bad (name) (not (or (s/ends-with name \"_leaves.aln\") (s/ends-with name \"_leaves.als\"))))\n"))))
@@ -321,19 +345,30 @@
     (write-file path "(def link (cc obj out remaining rcf-l) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n")
     (expect-refused-with root "c-emitter" rel)
     (sys-unlink path)
-    3))
+    (write-file path "(def bad () (quote (a . \"-shared\")))\n")
+    (expect-refused-with root "c-emitter" rel)
+    (sys-unlink path)
+    4))
 
 ;; The kernel host file accepts only its exact run-grouped call, once; every other link shape is refused.
 (def- check-kernel-rules ((root str) (rt str)) -> i64 (!fs !fs-ro !try)
   (let* ((rel (cat rt "/submods/submods_kernel_load_host.aln"))
          (path (cat root "/" rel))
-         (allowed "(def link (cc obj out remaining rcf-l) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n")
+         (allowed "(def link (cc obj out remaining rcf-l) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n(def dotted-ok () (quote (ok . \"data\")))\n(def cons-ok (a b) (cons a b))\n")
          (negatives
            (list
              (list "c-emitter" rel "(def bad (cc obj out) (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out \"-pthread\"))\n")
              (list "c-emitter" rel "(def bad (cc obj out) (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out))\n")
              (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" \"-Wl,-z,nodelete\" obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
              (list "c-emitter" rel "(def bad (cc obj out) (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out . \"C source\"))\n")
+             (list "c-emitter" rel "(def bad () (quote (a . \"-shared\")))\n")
+             (list "c-emitter" rel "(def bad () (quote (\"gcc\" . \"-shared\")))\n")
+             (list "c-emitter" rel "(def bad () (cons \"cc\" (quote (\"-fPIC\" . \"-shared\"))))\n")
+             (list "c-emitter" rel "(def bad () (quote (a b . \"-shared\")))\n")
+             (list "c-emitter" rel "(def bad () (quote (a b c . \"-dynamiclib\")))\n")
+             (list "c-emitter" rel "(def bad () (quote (outer (inner . \"-shared\"))))\n")
+             (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l) (run-grouped (list cc obj) remaining rcf-l . \"-shared\"))\n")
+             (list "c-emitter" rel "(def bad () (quote (ok (nested . \"-shared\") clean)))\n")
              (list "c-emitter" rel "(def bad (cc wrong out remaining rcf-l) (run-grouped (list cc \"-shared\" wrong \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n")
              (list "c-emitter" rel "(def a (cc obj out remaining rcf-l) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n(def b (cc obj out remaining rcf-l) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n")
              (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) (link-with (list \"b.o\") run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n")
