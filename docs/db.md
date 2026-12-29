@@ -624,6 +624,21 @@ no safe way yet.
   and only if the caller's own list of processes contains every replica: a group that never changed takes its members
   from that list, so a living replica that is missing there is dropped as well. A change that is answered with `4` can
   still be in force on the primary.
+- **Adding a replica to a group that just has its majority:** `da/dist-alnr-add-replica` counts the new replica before it
+  has the data. If the living replicas are no majority of the larger group, the call fails with
+  `membership change refused: 4`, and the group takes no writes any more. In tests this happened every time to a group of
+  one, and to a group of three with one dead replica. Healthy groups of two and three could be enlarged. The group then
+  answers writes, `TXSTATUS` and `CDC_SINCE` with `4`. `GET` at the primary still worked.
+  - The call has ended the process of the new replica, but its port is still on the list of members. Restarting the
+    primary of a group of one didn't help. Removing that port did: the next write was acknowledged, and the earlier
+    data was there.
+  - `da/dist-alnr-members` shows only ports. First ask each of them with `da/dist-alnr-health`. Write down the port that
+    says it is the primary, and never pass it to `da/dist-alnr-remove-replica`: the call accepts it and ends the primary.
+  - A port without an answer can also belong to a slow process. Make sure that the process of the new replica has ended,
+    and only then remove its port.
+  - After that the group has no more copies than before. A group of one still has only one.
+  - Pass a replica number that the group doesn't use. By reading the code: if the call fails, it ends the first process
+    with that number, and that can be the primary.
 - **Reads without a majority:** a primary without a majority also shows writes that it answered with `4`. This holds for
   `GET`, `RANGE`, `AGG`, `HEALTH`, AQL and search.
 - **Power failure on the `async` tier** (mode `1` of `da/dist-alnr-launch`): a replica confirms a write before the write is
@@ -633,9 +648,11 @@ no safe way yet.
   other problems of this list remain. Mode `0` waits for `fdatasync` before it confirms. A database that ran in mode `1`
   isn't made durable by opening it in mode `0`. `strace` shows the order of the calls on live processes. The loss itself was
   found by reading the code and with a run in Lean, not yet with a power failure.
-- **Directory of another cluster:** a replica can't tell which cluster its directory belongs to. If a directory of another
+- **Directory of another cluster or shard:** a replica can't tell which cluster its directory belongs to. If a directory of another
   cluster with the same group number is started in the place of a replica, it counts as a follower. After a failover the
   acknowledged writes of the group were gone, and writes of the other cluster were there.
+  The same happens with a directory of another shard of the same cluster. In a test it had as many entries as the others
+  and was promoted. The shard then refused its own keys with `6`.
 - **Change streams:** a stream can skip acknowledged writes without an error, if it was opened while the primary had
   no majority or while an old primary was running. `ds/dist-stream-resume` takes the same start for a shard without a
   saved position. After an old primary has taken over, a stream doesn't report that earlier events no longer hold.
