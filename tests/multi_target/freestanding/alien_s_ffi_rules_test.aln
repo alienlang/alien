@@ -99,6 +99,157 @@
        "(extern-c c7 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (p (ptr u8))) -> i64 \"host_c7\")\n"
        "(extern-c c10 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (p (ptr u8)) (n i64) (q (ptr u8)) (w (ptr u32))) -> i64 \"host_c10\")\n"))
 
+;; AArch64 calls that use every integer argument register: permuted and nine-argument scalars, narrow words in
+;; `w6`/`w7`, mixed floating point, audio-shaped out-parameters with the buffer last, stack objects in `x6` and `x7`
+;; for `extern-c`, callbacks and local leaves, and a busy caller with more live values than registers.
+(def- fr-a64-src () -> str
+  (cat
+    "(extern-c c8 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)) -> i64 \"host_x8\")\n"
+    "(extern-c c9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> i64 \"host_x9\")\n"
+    "(extern-c w8 ((a0 i32) (a1 u32) (a2 i32) (a3 u32) (a4 i32) (a5 u32) (a6 i32) (a7 u32)) -> i64 \"host_w8\")\n"
+    "(extern-c mix ((a0 i64) (d0 f64) (a1 i32) (s0 f32) (a2 u32) (d1 f64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr u8 mut))) -> i64 \"host_mix\")\n"
+    "(extern-c ca-read ((file c-ptr) (use-cache i32) (nbytes (ptr u32 mut)) (descs c-ptr) (start i64) (npackets (ptr u32 mut)) (buffer (ptr u8 mut))) -> i32 \"host_ca_read\")\n"
+    "(extern-c ca-render ((unit c-ptr) (flags (ptr u32 mut)) (stamp c-ptr) (bus u32) (frames u32) (buffers c-ptr) (nbytes (ptr u32 mut)) (scratch (ptr u8 mut))) -> i32 \"host_ca_render\")\n"
+    "(extern-c buf7 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr u8 mut))) -> i64 \"host_buf\")\n"
+    "(extern-c slice6 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (s (slice u8 mut))) -> i64 \"host_slice6\")\n"
+    "(extern-c slice7 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (s (slice u8 mut))) -> i64 \"host_slice7\")\n"
+    "(extern-c tbl7 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr c-ptr))) -> i64 \"host_tbl7\")\n"
+    "(extern-c words7 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr i64 mut))) -> i64 \"host_words\")\n"
+    "(extern-c va7 ((tag i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr u8 mut))) -> i64 \"host_vabuf\" :variadic 1)\n"
+    "(def perm ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)) -> i64\n"
+    "  (return (+ (* (c8 a7 a6 a5 a4 a3 a2 a1 a0) 100000000)\n"
+    "             (+ (* (c8 a3 a4 a5 a6 a7 a0 a1 a2) 10) (c8 a1 a0 a3 a2 a5 a4 a7 a6)))))\n"
+    "(def busy ((n i64) (m i64)) -> i64\n"
+    "  (local-buf b 32) (put! b 0 5) (put! b 31 6)\n"
+    "  (let* ((v0 i64 (+ (* n 3) m)) (v1 i64 (+ (* n 5) m)) (v2 i64 (+ (* n 7) m)) (v3 i64 (+ (* n 11) m))\n"
+    "         (v4 i64 (+ (* n 13) m)) (v5 i64 (+ (* n 17) m)) (v6 i64 (+ (* n 19) m)) (v7 i64 (+ (* n 23) m))\n"
+    "         (v8 i64 (+ (* n 29) m)) (v9 i64 (+ (* n 31) m)) (v10 i64 (+ (* n 37) m)) (v11 i64 (+ (* n 41) m))\n"
+    "         (v12 i64 (+ (* n 43) m)) (v13 i64 (+ (* n 47) m)) (v14 i64 (+ (* n 53) m)) (v15 i64 (+ (* n 59) m))\n"
+    "         (v16 i64 (+ (* n 61) m)) (v17 i64 (+ (* n 67) m))\n"
+    "         (r i64 (buf7 v7 v6 v5 v4 v3 v2 v1 b)) (z i64 r))\n"
+    "    (set! z (+ (* z 3) v0)) (set! z (+ (* z 3) v1)) (set! z (+ (* z 3) v2)) (set! z (+ (* z 3) v3))\n"
+    "    (set! z (+ (* z 3) v4)) (set! z (+ (* z 3) v5)) (set! z (+ (* z 3) v6)) (set! z (+ (* z 3) v7))\n"
+    "    (set! z (+ (* z 3) v8)) (set! z (+ (* z 3) v9)) (set! z (+ (* z 3) v10)) (set! z (+ (* z 3) v11))\n"
+    "    (set! z (+ (* z 3) v12)) (set! z (+ (* z 3) v13)) (set! z (+ (* z 3) v14)) (set! z (+ (* z 3) v15))\n"
+    "    (set! z (+ (* z 3) v16)) (set! z (+ (* z 3) v17))\n"
+    "    (return (+ z (+ (at b 0) (at b 31))))))\n"
+    "(def- cb-fill ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr u8 mut) :borrowed)) -> i64\n"
+    "  (ptr-put-u8! p 3 40) (return (+ (+ a0 a6) (ptr-load-u8 p 0))))\n"
+    "(def cb-call ((g (c-fn ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr u8 mut) :borrowed)) -> i64)) (n i64)) -> i64\n"
+    "  (local-buf b 16) (put! b 0 2) (let ((r i64 (call-fn-ptr g n 2 3 4 5 6 7 b))) (return (+ (* r 100) (at b 3)))))\n"
+    "(def- leaf-slot ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr i64 mut) :borrowed)) -> i64\n"
+    "  (ptr-put-i64! p 0 (+ (ptr-load-i64 p 0) a6)) (return a0))\n"
+    "(def- leaf-slice ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (s (slice u8 mut))) -> i64\n"
+    "  (put! s 1 9) (return (+ (* (len s) 10) (+ a0 a6))))\n"
+    "(def- leaf-tbl ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr c-ptr) :borrowed)) -> i64 (return (+ a0 a6)))\n"
+    "(def locals ((n i64)) -> i64\n"
+    "  (let ((x i64 n))\n"
+    "    (alloca-ptr-table tbl 2\n"
+    "      (ptr-table-set! tbl 0 (slot-addr x))\n"
+    "      (local-buf b 16)\n"
+    "      (let* ((r0 i64 (call-leaf leaf-slot 1 2 3 4 5 6 7 (slot-addr x)))\n"
+    "             (r1 i64 (call-leaf leaf-slice 1 2 3 4 5 6 7 b))\n"
+    "             (r2 i64 (call-leaf leaf-tbl 1 2 3 4 5 6 7 tbl)))\n"
+    "        (return (+ (* x 100000) (+ (* r0 10000) (+ (* r1 10) (+ r2 (at b 1))))))))))\n"
+    "(def audio ((unit c-ptr) (stamp c-ptr) (buffers c-ptr)) -> i64\n"
+    "  (let* ((nbytes u32 64) (npackets u32 4) (flags u32 0) (out u32 0))\n"
+    "    (local-buf b 64) (local-buf scratch 32)\n"
+    "    (let* ((r0 i64 (ca-read unit 1 (slot-addr nbytes) stamp 1000 (slot-addr npackets) b))\n"
+    "           (r1 i64 (ca-render unit (slot-addr flags) stamp 1 512 buffers (slot-addr out) scratch)))\n"
+    "      (return (+ (* (+ r0 r1) 100000000) (+ (* nbytes 1000000) (+ (* npackets 100000) (+ (* flags 10000) (+ (* out 10) (+ (at b 63) (at scratch 31)))))))))))\n"
+    "(def shapes ((n i64)) -> i64\n"
+    "  (let ((x i64 n) (y i64 (* n 2)))\n"
+    "    (alloca-ptr-table tbl 2\n"
+    "      (ptr-table-set! tbl 0 (slot-addr x)) (ptr-table-set! tbl 1 (slot-addr y))\n"
+    "      (local-buf b 16) (put! b 0 3)\n"
+    "      (alloca-fixed w (array i64 4) :align 64\n"
+    "        (ptr-put-i64! w 0 n)\n"
+    "        (let* ((r0 i64 (slice6 1 2 3 4 5 6 b)) (r1 i64 (slice7 1 2 3 4 5 6 7 b))\n"
+    "               (r2 i64 (tbl7 1 2 3 4 5 6 7 tbl)) (r3 i64 (words7 1 2 3 4 5 6 7 w))\n"
+    "               (r4 i64 (va7 1 2 3 4 5 6 7 b)))\n"
+    "          (return (+ (* r0 100000000) (+ (* r1 1000000) (+ (* r2 10000) (+ (* r3 100) (+ r4 (+ (at b 0) (ptr-load-i64 w 0)))))))))))))\n"
+    "(def mixed ((n i64) (d f64) (s f32)) -> i64\n"
+    "  (local-buf b 16) (put! b 2 8)\n"
+    "  (let ((r i64 (mix n d -3 s 4294967295 (f64+ d 0.5) 4 5 6 7 b))) (return (+ (* r 10) (at b 2)))))\n"
+    "(def narrow () -> i64 (return (w8 -1 4294967295 -2147483648 2147483648 2147483647 0 -2147483648 4294967295)))\n"
+    "(def nine ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)) -> i64\n"
+    "  (return (c9 a7 a6 a5 a4 a3 a2 a1 a0 9)))\n"
+    "(def- fwd ((p (ptr i64 mut) :borrowed) (n i64)) -> i64 (return (words7 n 2 3 4 5 6 7 p)))\n"
+    "(def forwarded ((n i64)) -> i64 (let ((x i64 n)) (let ((r i64 (call-leaf fwd (slot-addr x) n))) (return (+ (* r 100) x)))))\n"
+    "(def hetero ((g (c-fn ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr u8 mut) :borrowed)) -> i64)) (k (c-fn ((x f64)) -> f64)) (n i64)) -> i64\n"
+    "  (let ((z f64 (call-fn-ptr k 8.0))) (local-buf b 16) (put! b 0 2)\n"
+    "    (let ((r i64 (call-fn-ptr g n 2 3 4 5 6 7 b))) (return (+ (* r 100) (+ (at b 3) (f64->i64 z)))))))\n"
+    "(def- half8 ((x f64)) -> f64 (return (f64* x 0.5)))\n"))
+
+;; Callees of `fr-a64-src`. Each one checks or weights every argument, so a swapped register changes the result.
+(def- fr-a64-callee () -> str
+  (cat
+    "(struct-layout XEnt (p (ptr i64)))\n"
+    "(def host_x8 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)) -> i64\n"
+    "  (return (+ a0 (+ (* a1 10) (+ (* a2 100) (+ (* a3 1000) (+ (* a4 10000) (+ (* a5 100000) (+ (* a6 1000000) (* a7 10000000))))))))))\n"
+    "(def host_x9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)) -> i64\n"
+    "  (return (+ a0 (+ (* a1 10) (+ (* a2 100) (+ (* a3 1000) (+ (* a4 10000) (+ (* a5 100000) (+ (* a6 1000000) (+ (* a7 10000000) (* a8 100000000)))))))))))\n"
+    "(def host_w8 ((a0 i32) (a1 u32) (a2 i32) (a3 u32) (a4 i32) (a5 u32) (a6 i32) (a7 u32)) -> i64\n"
+    "  (return (+ (if (= a0 -1) 1 0) (+ (if (= a1 4294967295) 2 0) (+ (if (= a2 -2147483648) 4 0) (+ (if (= a3 2147483648) 8 0)\n"
+    "          (+ (if (= a4 2147483647) 16 0) (+ (if (= a5 0) 32 0) (+ (if (= a6 -2147483648) 64 0) (if (= a7 4294967295) 128 0))))))))))\n"
+    "(def host_mix ((a0 i64) (d0 f64) (a1 i32) (s0 f32) (a2 u32) (d1 f64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr u8 mut))) -> i64\n"
+    "  (ptr-put-u8! p 2 9)\n"
+    "  (return (+ (* a0 1000000) (+ (* (f64->i64 (f64* d0 10.0)) 10000) (+ (* (f64->i64 (f64* (f32->f64 s0) 10.0)) 100)\n"
+    "          (+ (* (f64->i64 (f64* d1 10.0)) 1) (+ (* (+ a3 (+ a4 (+ a5 a6))) 100000000) (+ (if (= a1 -3) 10000000 0) (if (= a2 4294967295) 20000000 0)))))))))\n"
+    "(def host_ca_read ((file c-ptr) (use-cache i32) (nbytes (ptr u32 mut)) (descs c-ptr) (start i64) (npackets (ptr u32 mut)) (buffer (ptr u8 mut))) -> i32\n"
+    "  (if (!= start 1000) (return -1)) (if (!= (ptr-load-u32 nbytes 0) 64) (return -2)) (if (!= (ptr-load-u32 npackets 0) 4) (return -3))\n"
+    "  (ptr-put-u32! nbytes 0 63) (ptr-put-u32! npackets 0 3) (ptr-put-u8! buffer 63 7) (return use-cache))\n"
+    "(def host_ca_render ((unit c-ptr) (flags (ptr u32 mut)) (stamp c-ptr) (bus u32) (frames u32) (buffers c-ptr) (nbytes (ptr u32 mut)) (scratch (ptr u8 mut))) -> i32\n"
+    "  (if (!= bus 1) (return -1)) (if (!= frames 512) (return -2))\n"
+    "  (ptr-put-u32! flags 0 5) (ptr-put-u32! nbytes 0 2048) (ptr-put-u8! scratch 31 11) (return 2))\n"
+    "(def host_buf ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr u8 mut))) -> i64\n"
+    "  (ptr-put-u8! p 0 20) (return (+ (+ a0 (+ a1 (+ a2 (+ a3 (+ a4 (+ a5 a6)))))) (ptr-load-u8 p 31))))\n"
+    "(def host_vabuf ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr u8 mut))) -> i64\n"
+    "  (return (+ (+ a0 a6) (ptr-load-u8 p 0))))\n"
+    "(def host_slice6 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (s (slice u8 mut))) -> i64\n"
+    "  (put! s 0 4) (return (+ (* (len s) 10) (+ a0 a5))))\n"
+    "(def host_slice7 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (s (slice u8 mut))) -> i64\n"
+    "  (put! s 0 5) (return (+ (* (len s) 10) (+ a0 a6))))\n"
+    "(def host_tbl7 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr XEnt))) -> i64\n"
+    "  (return (+ (* (ptr-load-i64 (field-get XEnt p p 0) 0) 10) (+ (ptr-load-i64 (field-get XEnt p p 1) 0) (+ a0 a6)))))\n"
+    "(def host_words ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (p (ptr i64 mut))) -> i64\n"
+    "  (ptr-put-i64! p 0 (+ (ptr-load-i64 p 0) 30)) (return (+ a0 a6)))\n"))
+
+;; Entry point of the live AArch64 program. The exit status names the first wrong result.
+(def- fr-a64-entry () -> str
+  (cat "(def fr_a64_entry () -> i64\n"
+       "  (if (!= (call-leaf perm 1 2 3 4 5 6 7 8) 1234568200439952) (return (linux-syscall 93 1)))\n"
+       "  (if (!= (call-leaf nine 1 2 3 4 5 6 7 8) 912345678) (return (linux-syscall 93 2)))\n"
+       "  (if (!= (call-leaf narrow) 255) (return (linux-syscall 93 3)))\n"
+       "  (if (!= (call-leaf busy 2 1) 80422259921) (return (linux-syscall 93 4)))\n"
+       "  (if (!= (call-leaf mixed 3 2.5 1.5) 22332515309) (return (linux-syscall 93 5)))\n"
+       "  (if (!= (call-leaf audio 16 32 48) 363370498) (return (linux-syscall 93 6)))\n"
+       "  (if (!= (call-leaf shapes 10) 16869280858) (return (linux-syscall 93 7)))\n"
+       "  (if (!= (call-leaf locals 10) 1711697) (return (linux-syscall 93 8)))\n"
+       "  (if (!= (call-leaf cb-call (leaf-addr cb-fill) 3) 1240) (return (linux-syscall 93 9)))\n"
+       "  (if (!= (call-leaf forwarded 10) 1740) (return (linux-syscall 93 10)))\n"
+       "  (if (!= (call-leaf hetero (leaf-addr cb-fill) (leaf-addr half8) 3) 1244) (return (linux-syscall 93 11)))\n"
+       "  (return (linux-syscall 93 0)))\n"))
+
+;; Programs that put one stack object in integer argument word `k`, for the register limits below.
+(def- fr-slot-srcs ((k i64)) -> list
+  (let* ((ps (fr-join (lambda ((i i64)) -> str (cat "(a" (str i) " i64)")) 0 k ""))
+         (args (fr-join (lambda ((i i64)) -> str (str (+ i 1))) 0 k "")))
+    (list
+      (list "local-buf pointer" (cat "(extern-c c (" ps " (p (ptr u8 mut))) -> i64 \"host_c\")\n(def f () -> i64 (local-buf b 16) (return (c" args " b)))"))
+      (list "local-buf slice" (cat "(extern-c c (" ps " (s (slice u8 mut))) -> i64 \"host_c\")\n(def f () -> i64 (local-buf b 16) (return (c" args " b)))"))
+      (list "slot address" (cat "(extern-c c (" ps " (p (ptr i64 mut))) -> i64 \"host_c\")\n(def f ((n i64)) -> i64 (let ((x i64 n)) (return (c" args " (slot-addr x)))))"))
+      (list "pointer table" (cat "(extern-c c (" ps " (p (ptr c-ptr))) -> i64 \"host_c\")\n(def f ((n i64)) -> i64 (let ((x i64 n)) (alloca-ptr-table tbl 2 (ptr-table-set! tbl 0 (slot-addr x)) (return (c" args " tbl)))))"))
+      (list "callback buffer" (cat "(def f ((g (c-fn (" ps " (p (ptr u8 mut) :borrowed)) -> i64))) -> i64 (local-buf b 16) (return (call-fn-ptr g" args " b)))"))
+      (list "local leaf slot" (cat "(def- w (" ps " (p (ptr i64 mut) :borrowed)) -> i64 (return 0))\n(def f ((n i64)) -> i64 (let ((x i64 n)) (return (call-leaf w" args " (slot-addr x)))))"))
+      (list "local leaf table" (cat "(def- w (" ps " (p (ptr c-ptr) :borrowed)) -> i64 (return 0))\n(def f ((n i64)) -> i64 (let ((x i64 n)) (alloca-ptr-table tbl 2 (ptr-table-set! tbl 0 (slot-addr x)) (return (call-leaf w" args " tbl)))))")))))
+
+;; Reject rows for every stack object in word `k` of `tgts`, which have `k` integer argument registers.
+(def- fr-slot-rejects ((k i64) (tgts (list str)) (rows list)) -> list
+  (if (null rows) nil
+    (cons (list (cat (nth 0 (car rows)) " in stack word " (str k)) tgts nil (cat "word index >= " (str k)) (nth 1 (car rows)))
+          (fr-slot-rejects k tgts (cdr rows)))))
+
 ;; `(name targets flags source)`: programs that must compile and verify.
 (def- fr-accept-rows () -> list
   (let ((nat (fr-native)) (all (fr-all-targets)) (fp '("--allow-fp-simd")))
@@ -177,7 +328,8 @@
       (list "local-buf through a :borrowed callback" all nil
         "(def f ((g (c-fn ((p (ptr u8 mut) :borrowed)) -> i64))) -> i64 (local-buf b 16) (slice-sub s b 0 16) (return (call-fn-ptr g s)))")
       (list "parameter slice through a local leaf to a callback" all nil
-        "(def- w ((c (c-fn ((s (slice u8 mut))) -> i64)) (s (slice u8 mut))) -> i64 (return (call-fn-ptr c s)))\n(def f ((c (c-fn ((s (slice u8 mut))) -> i64)) (q (slice u8 mut))) -> i64 (return (call-leaf w c q)))")))))
+        "(def- w ((c (c-fn ((s (slice u8 mut))) -> i64)) (s (slice u8 mut))) -> i64 (return (call-fn-ptr c s)))\n(def f ((c (c-fn ((s (slice u8 mut))) -> i64)) (q (slice u8 mut))) -> i64 (return (call-leaf w c q)))")
+      (list "stack objects in x6 and x7" '("aarch64-none" "aarch64-apple-none" "aarch64-linux" "aarch64-linux-android" "aarch64-apple-darwin" "aarch64-apple-ios") '("--alien-s" "--allow-fp-simd") (fr-a64-src))))))
 
 ;; `(name targets flags needle source)`: programs the compiler must refuse with `needle`.
 (def- fr-reject-rows () -> list
@@ -186,7 +338,7 @@
     (append (fr-addr-rows (fr-cptr-rejects)) (list
       (list "slice-sub of local-buf kept by a callback" all nil nb "(def f () -> (ptr u8 mut) (local-buf b 16) (slice-sub s b 0 16) (return (call-fn-ptr (leaf-addr keep) s)))")
       (list "nested slice-sub of local-buf kept by a callback" all nil nb "(def f () -> (ptr u8 mut) (local-buf b 16) (slice-sub s b 0 16) (slice-sub q s 4 8) (return (call-fn-ptr (leaf-addr keep) q)))")
-      (list "slice-sub of local-buf in stack word 6" all nil "word index >= 6"
+      (list "slice-sub of local-buf in stack word 6" '("x86-64-none" "wasm32-none") nil "word index >= 6"
         "(extern-c c7 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (p (ptr u8 mut))) -> i64 \"c7\")\n(def f () -> i64 (local-buf b 16) (slice-sub s b 0 16) (return (c7 1 2 3 4 5 6 s)))")
       (list "local-buf kept through a local leaf" all nil through (cat w "(def f ((c (c-fn ((s (slice u8 mut))) -> i64))) -> i64 (local-buf b 16) (return (call-leaf w c b)))"))
       (list "local-buf kept through two leaves and slice-sub" all nil through
@@ -350,16 +502,16 @@
 (def- fr-build ((dir str) (nm str) (tgt str) (opt str) (flags (list str))) (!fs-ro !exec)
   (sys-exec (append (list (fr-alien) "--alien-s" "--file" (cat dir "/" nm ".aln") "--target" tgt opt "--out-obj" (cat dir "/" nm ".o") "--allow-extern-c" "--allow-fp-simd" "--verify-ir") flags) ""))
 
-;; Build caller and callee objects with `--verify-ir`, link them and require exit status 0.
-(def- fr-live-loop ((dir str) (tgt str) (link str) (run (list str)) (opts (list str))) -> bool (!io !fs-ro !exec)
+;; Build the caller and callee named by `prog` (`(caller callee entry label)`) with `--verify-ir`, link them and require exit status 0.
+(def- fr-live-loop ((dir str) (tgt str) (link str) (run (list str)) (opts (list str)) (prog (list str))) -> bool (!io !fs-ro !exec)
   (if (null opts) t
     (let* ((exe (cat dir "/live")) (o (car opts))
-           (a (fr-build dir (cat "caller-" tgt) tgt o '("--allow-syscall"))) (b (fr-build dir "callee" tgt o nil))
-           (l (if (and (fx= (at a 0) 0) (fx= (at b 0) 0)) (sys-exec (list link "-e" "fr_entry" "-o" exe (cat dir "/caller-" tgt ".o") (cat dir "/callee.o")) "") (vec 1 "" (cat (at a 1) (at a 2) (at b 1) (at b 2)))))
+           (a (fr-build dir (nth 0 prog) tgt o '("--allow-syscall"))) (b (fr-build dir (nth 1 prog) tgt o nil))
+           (l (if (and (fx= (at a 0) 0) (fx= (at b 0) 0)) (sys-exec (list link "-e" (nth 2 prog) "-o" exe (cat dir "/" (nth 0 prog) ".o") (cat dir "/" (nth 1 prog) ".o")) "") (vec 1 "" (cat (at a 1) (at a 2) (at b 1) (at b 2)))))
            (r (if (fx= (at l 0) 0) (sys-exec (append run (list exe)) "") l)))
       (if (fx= (at r 0) 0)
-        (progn (fr-pass (cat "live " tgt " " o)) (fr-live-loop dir tgt link run (cdr opts)))
-        (error (cat "[FAIL] live " tgt " " o " rc=" (str (at r 0)) ": " (at r 1) (at r 2)))))))
+        (progn (fr-pass (cat "live " (nth 3 prog) tgt " " o)) (fr-live-loop dir tgt link run (cdr opts) prog))
+        (error (cat "[FAIL] live " (nth 3 prog) tgt " " o " rc=" (str (at r 0)) ": " (at r 1) (at r 2)))))))
 
 (def- fr-live ((dir str)) -> bool (!io !fs !exec)
   (let* ((lld (sh/which "ld.lld")) (qemu (sh/find-qemu-aarch64)) (m (sys-exec '("uname" "-m") "")) (host (if (fx= (at m 0) 0) (s/trim (at m 1)) ""))
@@ -367,12 +519,15 @@
     (write-file (cat dir "/callee.aln") (fr-live-callee))
     (write-file (cat dir "/caller-x86-64-linux.aln") (fr-calls (fr-live-src 60) names))
     (write-file (cat dir "/caller-aarch64-linux.aln") (fr-calls (fr-live-src 93) names))
+    (write-file (cat dir "/xcallee.aln") (fr-a64-callee))
+    (write-file (cat dir "/xcaller.aln") (cat (fr-a64-src) (fr-a64-entry)))
     (if (not (stringp lld)) (fr-skip "ld.lld not found; live runs")
       (progn
-        (if (equal host "x86_64") (fr-live-loop dir "x86-64-linux" lld nil opts) (fr-skip "x86-64 host; live x86-64 runs"))
-        (cond ((equal host "aarch64") (fr-live-loop dir "aarch64-linux" lld nil opts))
-              ((stringp qemu) (fr-live-loop dir "aarch64-linux" lld (list qemu) opts))
-              (t (fr-skip "qemu-aarch64 not found; live AArch64 runs")))))))
+        (if (equal host "x86_64") (fr-live-loop dir "x86-64-linux" lld nil opts '("caller-x86-64-linux" "callee" "fr_entry" "")) (fr-skip "x86-64 host; live x86-64 runs"))
+        (let ((run (cond ((equal host "aarch64") nil) ((stringp qemu) (list qemu)) (t 0))))
+          (if (numberp run) (fr-skip "qemu-aarch64 not found; live AArch64 runs")
+            (progn (fr-live-loop dir "aarch64-linux" lld run opts '("caller-aarch64-linux" "callee" "fr_entry" ""))
+                   (fr-live-loop dir "aarch64-linux" lld run opts '("xcaller" "xcallee" "fr_a64_entry" "x6/x7 ")))))))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "alien-s-ffi-rules"
@@ -380,7 +535,9 @@
       (fr-accept-loop dir (fr-accept-rows))
       (write-file (cat dir "/m.als") (cat (read-file "ext/touch/core/am_layouts.als") (read-file "ext/touch/core/am_codec_leaf_s.als")))
       (fr-shipped-loop dir '("x86-64-linux" "aarch64-linux") '("-O1" "-O2" "-Os"))
-      (fr-reject-loop dir (fr-reject-rows))
+      (fr-reject-loop dir (append (fr-reject-rows)
+                                (append (fr-slot-rejects 8 '("aarch64-none" "aarch64-apple-none") (fr-slot-srcs 8))
+                                        (fr-slot-rejects 6 '("x86-64-none" "wasm32-none") (fr-slot-srcs 6)))))
       (fr-static-label-loop dir (fr-all-targets) '("xsd_gb" "xba_df64_0" "xjtb_0" "xdbg_f"))
       (fr-xfn-loop dir (fr-xfn-names) '("-O1" "-O2" "-Os"))
       (fr-live dir)
