@@ -2,7 +2,8 @@
 ;;; audio_rt.manifest WasmBundle (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.6, 6.5, and 6.6).
 ;;; Verifies positive section 6.5/6.6 audits across all 4 Wave 1 unfused kernels (both unshared and shared)
 ;;; plus a division/SIMD kernel, WasmBundle SHA-256 manifest verification, single-mutation negative controls
-;;; asserting exact rejection causes, and small decoded bodies whose complete refusal list is compared.
+;;; asserting exact rejection causes, and small decoded bodies whose complete refusal list is compared. Also checks the
+;;; data segment spans of audio_rt.wasm_layout and the parameter records of audio_rt.pack_common.
 ;;; Runs under --caps none --strict-types; prints 0 on pass.
 
 (import result :as res)
@@ -18,9 +19,10 @@
 (import audio_rt.wasm_dec :as wd)
 (import audio_rt.wasm_audit_flow :as waf)
 (import audio_rt.wasm_audit :as wa)
+(import audio_rt.pack_common :as pc)
 (import audio_rt.emit_wasm :as ew)
 (import audio_rt.manifest :as man)
-(import audio_rt_test_helpers :only (first-fail mini-model has any-has))
+(import audio_rt_test_helpers :only (first-fail mini-model has any-has u32-at))
 (import audio_rt_lower_helpers :only (must-lower))
 (import compiler.fixture_bytes :only (push-repeat-byte!))
 (import macros :only (->))
@@ -616,6 +618,11 @@
       ;; Only one arm writes the same value again before the loop.
       ((append (good 1) (w-get 0) (w-if) (w-else) (good 1) (w-end) (loop-on 1)) (unproven))
       ((append (good 1) (w-get 0) (w-if) (w-else) (good 1) (w-end) (w-loop) (w-end) (loop-on 1)) (unproven))
+      ;; The write that ends the body of `loop-on` is inside the loop, and so is a `local.tee`. The first instruction after the
+      ;; end is not, also when the local's next write was looked up again for this loop.
+      ((append (good 1) (w-loop) (w-get 1) (w-store 0) (w-get 0) (list (wd/WiLocalTee 1) (wd/WiDrop)) (w-end)) (unproven))
+      ((append (good 1) (w-get 0) (w-loop) (w-get 1) (w-store 0) (w-end) (w-set 1)) nil)
+      ((append (good 1) (w-get 0) (w-get 0) (w-if) (w-else) (good 1) (w-end) (w-loop) (w-get 1) (w-store 0) (w-end) (w-set 1)) nil)
       ;; A bound from a comparison is forgotten too.
       ((append (w-block) (w-get 0) (w-con 8) (w-op (we/OP-I32-GE-U)) (w-brif 0)
                (w-loop) (w-get 0) (w-con w) (w-add) (w-store 0) (w-get 1) (w-set 0) (w-end) (w-end)) (unproven)))))
@@ -650,9 +657,12 @@
          (past (lambda ((off i64)) -> (list str)
                  (list (cat "bounded dynamic access [" (str off) "," (str (fx+ end 1)) ") exceeds target region bounds"))))
          (ro (list "static store targets read-only constant/metadata area [0, slab_base) at offset 16"))
-         ;; After the exit `local 0 <cmp> 8`, use local 0 as an index below `end`.
-         (narrowed (lambda ((cmp i64) (tail (list wd/WInsn))) -> (list wd/WInsn)
-                     (append (w-block) (w-get 0) (w-con 8) (w-op cmp) (w-brif 0) (w-get 0) tail (w-end))))
+         ;; After the exit `local 0 <cmp> c`, with `c` 8 by default, use local 0 as an index.
+         (narrowed-by (lambda ((c i64) (cmp i64) (tail (list wd/WInsn))) -> (list wd/WInsn)
+                        (append (w-block) (w-get 0) (w-con c) (w-op cmp) (w-brif 0) (w-get 0) tail (w-end))))
+         (narrowed (lambda ((cmp i64) (tail (list wd/WInsn))) -> (list wd/WInsn) (narrowed-by 8 cmp tail)))
+         (tb-end (fx+ (addr p wml "tb") 72))
+         (tb-past (list (cat "bounded dynamic access [" (str (fx- tb-end 67)) "," (str (fx+ tb-end 1)) ") exceeds target region bounds")))
          (as-ptr (append (w-con w) (w-add) (w-store 0)))
          ;; The audit looks up regions only for a body that can bound an offset, so these bodies also hold a mask.
          (masked (append (w-mask 7) (list (wd/WiDrop))))
@@ -685,6 +695,18 @@
         ((narrowed (we/OP-I32-GE-U) (at-end (fx- end 10))) (past (fx- end 10)))
         ((narrowed (we/OP-I32-GT-U) (at-end (fx- end 11))) (past (fx- end 11)))
         ((narrowed (we/OP-I32-GE-U) as-ptr) nil)
+        ;; `x >=u 0` always jumps, and `x >u 0` falls through only for 0, but the audit does not narrow with 0. `x >=u 1` leaves
+        ;; only 0.
+        ((narrowed-by 0 (we/OP-I32-GE-U) (w-load 2 w 4)) nil)
+        ((narrowed-by 0 (we/OP-I32-GE-U) as-ptr) (unproven))
+        ((narrowed-by 0 (we/OP-I32-GT-U) as-ptr) (unproven))
+        ((narrowed-by 1 (we/OP-I32-GE-U) (at-end (fx- end 4))) nil)
+        ((narrowed-by 1 (we/OP-I32-GE-U) (at-end (fx- end 3))) (past (fx- end 3)))
+        ;; A bound times 64, the largest factor that keeps it: the last byte of the 72-byte table is in, the next one is out.
+        ((append (w-mask 1) (w-con 64) (w-op (we/OP-I32-MUL)) (at-end (fx- tb-end 68))) nil)
+        ((append (w-mask 1) (w-con 64) (w-op (we/OP-I32-MUL)) (at-end (fx- tb-end 67))) tb-past)
+        ((append (w-con 64) (w-mask 1) (w-op (we/OP-I32-MUL)) (at-end (fx- tb-end 67))) tb-past)
+        ((append (w-mask 1) (w-con 65) (w-op (we/OP-I32-MUL)) (at-end (fx- tb-end 67))) nil)
         ;; A comparison with another local is no bound.
         ((append (w-block) (w-get 0) (w-get 3) (w-op (we/OP-I32-GE-U)) (w-brif 0) (w-get 0) as-ptr (w-end)) (unproven))
         ;; Only an exact 32-bit read at a record base gives the parameter destination.
@@ -916,7 +938,74 @@
       ((rd (fx+ sb (lay/HDR-INIT-OFF))) -1) ((w-put (fx+ sb (lay/HDR-INIT-OFF))) 7)
       ((append (w-ptr (wl/wasmmemlayout-param-meta-off wml)) (w-load 2 0 4)) 8)
       ((rd (wl/wasm-table-stage-addr wml 0)) 9) ((rd (wl/wasm-bank-stage-addr wml 0)) 10) ((rd (wl/wasm-bank-l2p-addr wml 0)) 11)
+      ;; A biquad commit may read only the terms at 24 and 32 of its stage, and no other offset counts.
+      ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 24)) 10) ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 32)) 10)
+      ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 8)) -1) ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 16)) -1)
       ((rd (addr p wml "st0")) -1) ((w-put (addr p wml "st0")) -1))))
+
+;; `wml` with the parameter records at `pm`, the bank map at `l2p`, the bank records at `bm` and a mailbox of `mb-bytes`.
+(def- with-areas ((wml wl/WasmMemLayout) (pm i64) (l2p i64) (bm i64) (mb-bytes i64)) -> wl/WasmMemLayout
+  (wl/make-wasmmemlayout (wl/wasmmemlayout-const-base wml) (wl/wasmmemlayout-const-bytes wml) (wl/wasmmemlayout-aux-end wml)
+    pm bm (wl/wasmmemlayout-slab-base wml) (wl/wasmmemlayout-slab-bytes wml) (wl/wasmmemlayout-mailbox-off wml) mb-bytes
+    (wl/wasmmemlayout-table-stages wml) (wl/wasmmemlayout-bank-stages wml) (list (cons 0 l2p))
+    (wl/wasmmemlayout-total-bytes wml) (wl/wasmmemlayout-pages wml)))
+
+;; An access of every address kind may end exactly at the end of memory, and one byte more is refused.
+(def- test-flow-memory-end ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((top (fx* (wl/wasmmemlayout-pages wml) (wl/WASM-PAGE-BYTES))) (mb (wl/wasmmemlayout-mailbox-off wml))
+         (span (lambda ((what str) (lo i64)) -> (list str) (list (cat what " access [" (str lo) "," (str (fx+ top 1)) ") out of memory bounds"))))
+         (is (lambda ((xs (list wd/WInsn)) (want (list str))) -> bool (flow-is p wml nil "ring_push_n" xs want)))
+         ;; `i32.load8_u` at the static address `u`.
+         (byte-at (lambda ((u i64)) -> (list wd/WInsn) (append (w-con u) (list (wd/WiMemLoad 45 0 0 1) (wd/WiDrop)))))
+         ;; A pointer into a mailbox enlarged until it ends at `end`.
+         (mailbox (lambda ((end i64) (off i64) (want (list str))) -> bool
+                    (flow-is p (with-areas wml 64 32 96 (fx- end mb)) nil "ring_push_n" (append (w-ptr mb) (w-load 0 off 4)) want)))
+         (past (list "pointer access + offset exceeds target region bounds")))
+    (and
+      (bool-cases is
+        ((append (w-con 0) (w-load 0 (fx- top 4) 4)) nil) ((append (w-con 0) (w-load 0 (fx- top 3) 4)) (span "static memory" (fx- top 3)))
+        ((byte-at (fx- top 1)) nil) ((byte-at top) (span "static memory" top))
+        ((append (w-mask 7) (w-load 0 (fx- top 11) 4)) nil) ((append (w-mask 7) (w-load 0 (fx- top 10) 4)) (span "bounded dynamic" (fx- top 10)))
+        ((append (w-get 0) (w-load 0 (fx- top 4) 4)) nil)
+        ((append (w-get 0) (w-load 0 (fx- top 3) 4)) (list (cat "dynamic memory base offset " (str (fx- top 3)) " out of memory bounds"))))
+      (bool-cases mailbox (top (fx- (fx- top mb) 4) nil) (top (fx- (fx- top mb) 3) past) ((fx+ top 1) 0 past)))))
+
+;; Data segments may fill `[16, slab_base)` exactly and touch each other, and one byte more on any side is refused. The check
+;; without encoded bytes derives the same spans from the program, down to the last byte of a constant.
+(def- test-data-spans ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((sb (wl/wasmmemlayout-slab-base wml)) (mb-bytes (wl/wasmmemlayout-mailbox-bytes wml))
+         (bad (list "wasm32 active data segments overlap or extend outside [16, slab_base)"))
+         (seg (lambda ((lo i64) (hi i64)) -> we/WasmData (we/make-wasmdata lo (strbuf-to-str (push-repeat-byte! (strbuf-new (fx- hi lo)) 0 (fx- hi lo))))))
+         (is (lambda ((ds (list we/WasmData)) (want (list str))) -> bool (equal (wl/wasm-layout-errors p wml ds) want)))
+         ;; Move the 32-byte parameter records, the 20-byte bank map and the 16-byte bank record, which only the span check sees.
+         (moved (lambda ((pm i64) (l2p i64) (bm i64) (want (list str))) -> bool
+                  (equal (wl/wasm-layout-violations p (with-areas wml pm l2p bm mb-bytes)) want))))
+    (and (fx= sb 128) (fx= (addr p wml "kc") 16) (fx= (wl/wasm-bank-l2p-addr wml 0) 32)
+         (fx= (wl/wasmmemlayout-param-meta-off wml) 64) (fx= (wl/wasmmemlayout-bank-meta-off wml) 96)
+      (bool-cases is
+        ((list (seg 16 sb)) nil) ((list (seg 15 sb)) bad) ((list (seg 16 (fx+ sb 1))) bad) ((list (seg sb (fx+ sb 1))) bad)
+        ((list (seg 16 17)) nil) ((list (seg 15 16)) bad) ((list (seg 16 16)) bad)
+        ((list (seg 16 20) (seg 20 24)) nil) ((list (seg 20 24) (seg 16 20)) nil)
+        ((list (seg 16 21) (seg 20 24)) bad) ((list (seg 20 24) (seg 16 21)) bad)
+        ((list (seg 16 20) (seg 24 28) (seg 19 20)) bad))
+      ;; The constant fills [16, 32), so the records may start at 32. The other tables are as exact.
+      (bool-cases moved
+        (64 32 96 nil) (32 64 96 nil) (31 64 96 bad) (28 64 96 bad)
+        (52 32 96 nil) (51 32 96 bad) (64 32 112 nil) (64 32 113 bad) (80 32 112 nil) (81 32 112 bad)))))
+
+;; Each 32-byte parameter record holds its slab offset, also when the region changes from one record to the next and back.
+(def- test-param-records ((p sc/Program)) -> bool
+  (let* ((pspec (lambda ((rn str) (ix i64) (f32p bool)) -> sc/ParamSpec (sc/make-paramspec 0 "g" rn ix 0.0 1.0 0.5 f32p 0.0)))
+         (off
+           (lambda ((rn str)) -> i64
+             (if-some (pl (lay/layout-find (sc/program-layout p) rn))
+               (lay/placed-offset pl)
+               -1)))
+         (bs (pc/ro-pack-param-meta-bytes "test" p (list (pspec "pr" 0 t) (pspec "tb" 1 t) (pspec "tb" 3 t) (pspec "st0" 2 nil) (pspec "pr" 0 t))))
+         (is (lambda ((i i64) (rn str) (delta i64) (f32p i64)) -> bool
+               (and (fx= (u32-at bs (fx+ (fx* i 32) 24)) (fx+ (off rn) delta)) (fx= (u32-at bs (fx+ (fx* i 32) 28)) f32p)))))
+    (and (fx= (len bs) 160) (fx< (off "pr") (off "tb")) (fx< (off "tb") (off "st0"))
+         (bool-cases is (0 "pr" 0 1) (1 "tb" 4 1) (2 "tb" 12 1) (3 "st0" 16 0) (4 "pr" 0 1)))))
 
 ;; Raw static 32-bit load or store at `off`.
 (def- raw-ld ((off i64)) -> str (strbuf-to-str (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-i32-ld! 2 off) (we/sb-drop!))))
@@ -1164,6 +1253,9 @@
         (test-flow-static rp wml)
         (test-flow-width rp wml)
         (test-flow-flags rp wml)
+        (test-flow-memory-end rp wml)
+        (test-data-spans rp wml)
+        (test-param-records rp)
         (test-entry-roles rp rp-u wml)
         (test-module-shell rp rp-u wml)
         (test-exports rp rp-u)

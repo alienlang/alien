@@ -1,10 +1,15 @@
-;;; tests/audio_rt/compiler/layout_test.aln -- audio_rt.layout tests (pure: passes --caps none --strict-types)
+;;; tests/audio_rt/compiler/layout_test.aln -- audio_rt.layout tests, and fixed results of audio_rt.guards,
+;;; audio_rt.regalloc_common and audio_rt.xfade on small kernels (pure: passes --caps none --strict-types)
 ;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/compiler/layout_test.aln --run main -O2 --caps none --strict-types
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import audio_rt.ir :as ir)
 (import audio_rt.layout :as lay)
+(import audio_rt.guards :as gd)
+(import audio_rt.regalloc_common :as rc)
+(import audio_rt.xfade :as xf)
 (import audio_rt_test_helpers :only (first-fail))
+(import compiler.check_helpers :only (bool-cases))
 
 ;; A state region of n f32 words owned by node g.
 (def- st ((name str) (n i64)) -> ir/Region (ir/make-region name (ir/EF32) n 4 (ir/KState) "g"))
@@ -168,6 +173,110 @@
          (fx= (off l "c0") 0) (fx= (off l "c1") 16)
          (null (lay/layout-violations rs l)))))
 
+;; ---- Small kernels for the guard, register-allocation and crossfade checks ----
+
+;; The `f32` at element 0 of region `rn`, and a store of `v` to it.
+(def- ld ((rn str)) -> ir/Expr (ir/XLoad (ir/TF32) rn (ir/IConst 0)))
+(def- stow ((rn str) (v ir/Expr)) -> ir/Stmt (ir/SStore (ir/TF32) rn (ir/IConst 0) v))
+
+;; Local `n`, its declaration as `e`, and the `f32` sum and comparison of two expressions.
+(def- vr ((n str)) -> ir/Expr (ir/XVar n))
+(def- dcl ((n str) (e ir/Expr)) -> ir/Stmt (ir/SLet n (ir/TF32) e))
+(def- sum ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) (ir/TF32) a b))
+(def- less ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFCmp (ir/FLt) (ir/TF32) a b))
+
+;; One frame step with body `ss`, and a kernel of the steps `sts` over the regions `rs`.
+(def- frame ((ss (list ir/Stmt))) -> ir/Step (ir/make-step "g" (ir/SKFrame) 1 1 ss))
+(def- kern ((rs (list ir/Region)) (sts (list ir/Step))) -> ir/Kernel
+  (ir/make-kernel "k" 64 1 1 (list 48000) 4 8 4 nil 16384 rs sts))
+
+;; The refusal of an unguarded write to `rn` on a cycle.
+(def- cyclic ((rn str)) -> str (cat "unguarded write to cyclic float state '" rn "' (section 5.3)"))
+
+;; Local `x`, set by `ss`, depends on exactly the regions `srcs`: storing it to `t` and then `t` to one of a, b, c and d closes
+;; a cycle for these regions only.
+(def- sources-are ((ss (list ir/Stmt)) (srcs (list str)) (names (list str))) -> bool
+  (or (null names)
+      (let* ((nm (car names))
+             (k (kern (list (st "a" 1) (st "b" 1) (st "c" 1) (st "d" 1) (st "t" 1))
+                      (list (frame (append ss (list (stow "t" (vr "x")) (stow nm (ld "t")))))))))
+        (and (equal (gd/guard-violations k (list (list nil)))
+                    (if (null (member nm srcs)) nil (list (cyclic nm) (cyclic "t"))))
+             (sources-are ss srcs (cdr names))))))
+
+;; Group 10: joining the sources of two values keeps every one of them, whether the sets are disjoint, overlap, have a single
+;; member, or one extends the other, and also when they meet after an `if`.
+(def- t-guard-union () -> bool
+  (let* ((ab (dcl "u" (sum (ld "a") (ld "b")))) (abc (dcl "w" (sum (vr "u") (ld "c")))) (x (lambda ((p str) (q str)) -> ir/Stmt (dcl "x" (sum (vr p) (vr q)))))
+         (is (lambda ((ss (list ir/Stmt)) (srcs (list str))) -> bool (sources-are ss srcs (list "a" "b" "c" "d")))))
+    (bool-cases is
+      ((list ab (dcl "v" (sum (ld "c") (ld "d"))) (x "u" "v")) (list "a" "b" "c" "d"))
+      ((list ab (dcl "v" (sum (ld "b") (ld "c"))) (x "u" "v")) (list "a" "b" "c"))
+      ((list (dcl "u" (ld "a")) (dcl "v" (sum (ld "c") (ld "d"))) (x "u" "v")) (list "a" "c" "d"))
+      ((list ab abc (x "w" "u")) (list "a" "b" "c"))
+      ((list ab abc (x "u" "w")) (list "a" "b" "c"))
+      ((list (dcl "x" (ir/XF32 0)) (ir/SIf (less (ld "a") (ir/XF32 0)) (list (ir/SSet "x" (ld "b"))) (list (ir/SSet "x" (ld "c")))))
+       (list "a" "b" "c")))))
+
+;; `n` single-element state regions r1 .. rn.
+(def- fillers ((n i64)) -> (list ir/Region) (if (fx<= n 0) nil (cons (st (cat "r" (str n)) 1) (fillers (fx- n 1)))))
+
+;; Group 11: the last declaration of a repeated name counts, both when the regions are searched as a list (12) and when they
+;; are indexed (13 and more). A store to element 0 rewrites a region of one element but only a part of one with two.
+(def- t-guard-names () -> bool
+  (let ((is (lambda ((first i64) (last i64) (n i64) (want (list str))) -> bool
+              (equal (gd/guard-violations (kern (cons (st "a" first) (append (fillers (fx- n 2)) (list (st "a" last)))) (list (frame (list (stow "a" (ir/XIn 0))))))
+                                          (list (list nil)))
+                     want))))
+    (bool-cases is (1 2 12 (list (cyclic "a"))) (1 2 13 (list (cyclic "a"))) (1 2 20 (list (cyclic "a")))
+                   (2 1 12 nil) (2 1 13 nil) (2 1 20 nil))))
+
+;; Group 12: a hoisted value that the loop body reads, also from a nested body or as an index, lives to the end of the hoisted
+;; list. One that the body declares again before reading it does not.
+(def- t-last-use-ext () -> bool
+  (let* ((hs (list (dcl "p" (ir/XF32 0)) (dcl "q" (vr "p")) (dcl "r" (vr "p")) (ir/SLet "i" (ir/TI32) (ir/XInt (ir/TI32) 0)) (dcl "s" (vr "q"))))
+         (is (lambda ((body (list ir/Stmt)) (want (list i64))) -> bool
+               (let ((m (rc/compute-last-use-ext hs body)))
+                 (and (fx= (len m) 5)
+                      (equal (list (map-get m 0) (map-get m 1) (map-get m 2) (map-get m 3) (map-get m 4)) want))))))
+    (bool-cases is
+      (nil (list 2 4 2 3 4))
+      ((list (stow "a" (vr "p"))) (list 5 4 2 3 4))
+      ((list (ir/SFor "j" 2 (list (stow "a" (vr "q"))))) (list 2 5 2 3 4))
+      ((list (stow "a" (ir/XLoad (ir/TF32) "b" (ir/IVar "i"))) (stow "a" (vr "r"))) (list 2 4 5 5 4))
+      ((list (dcl "r" (vr "s")) (stow "a" (vr "r"))) (list 2 4 2 3 5)))))
+
+;; Group 13: the free names of a block are exactly those it reads or sets without declaring them, whether it uses a declared
+;; name itself, in a nested body, or as a loop counter.
+(def- t-free-names () -> bool
+  (let ((is
+          (lambda ((ss (list ir/Stmt)) (want (list str))) -> bool
+            (let ((b (map-get (rc/precompute-block-info ss) 0)))
+              (if-some (bi b) (equal (map-keys (rc/BlockInfo-fv bi)) want) nil))))
+        (cnd (less (vr "f") (ir/XF32 0))))
+    (bool-cases is
+      ((list (dcl "x" (vr "e")) (stow "a" (vr "x"))) (list "e"))
+      ((list (dcl "x" (vr "e")) (ir/SIf cnd (list (stow "a" (vr "x"))) (list (ir/SSet "g" (vr "x"))))) (list "e" "f" "g"))
+      ((list (ir/SFor "i" 2 (list (dcl "y" (vr "h")) (ir/SStore (ir/TF32) "a" (ir/IVar "i") (vr "y"))))) (list "h"))
+      ((list (ir/SLoopExit "i" 2 (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XIdx (ir/IVar "i")) (vr "z")) (list (stow "a" (vr "h"))))) (list "h" "z"))
+      ;; A use before the declaration refers to an outer local of the same name.
+      ((list (ir/SIf cnd (list (stow "a" (vr "x"))) nil) (dcl "x" (vr "e")) (stow "a" (vr "x"))) (list "e" "f" "x")))))
+
+;; Group 14: a delay line is not a region, so a query for region `z` ignores delay line `z` but still finds a load of `z` in the
+;; delay amount or the stored value. The other queries take both.
+(def- t-xfade-names () -> bool
+  (let* ((rd (lambda ((d ir/Expr)) -> ir/Step (frame (list (ir/SOut 0 (ir/XDelayRead "z" d))))))
+         (wr (lambda ((v ir/Expr)) -> ir/Step (frame (list (ir/SIf (less (ir/XIn 0) (ir/XF32 0)) (list (ir/SDelayWrite "z" v)) nil)))))
+         (one (ir/XInt (ir/TI32) 1)) (cvt (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ld "z")))
+         (sts (list (rd one) (rd cvt) (wr (ir/XIn 0)) (wr (ld "z")) (frame (list (stow "z" (ir/XIn 0)))) (frame (list (stow "y" (ir/XIn 0))))))
+         (is (lambda ((i i64) (region bool) (delay bool)) -> bool
+               (let ((s (nth i sts)))
+                 (and (equal (xf/step-uses-region s "z") region) (equal (xf/step-uses-delay s) delay)
+                      (equal (xf/any-other-step-uses-region (list s) "z" -1 0) (or region delay)))))))
+    (and (equal (xf/bank-step-indices (kern (list (st "z" 1) (st "y" 1)) sts) "z") (list 1 3 4))
+         (bool-cases is (0 nil t) (1 t t) (2 nil t) (3 t t) (4 t nil) (5 nil nil)))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-header) (t-place) (t-align) (t-decl) (t-hash) (t-check) (t-match) (t-overflow) (t-pin)) 1))
+  (first-fail (list (t-header) (t-place) (t-align) (t-decl) (t-hash) (t-check) (t-match) (t-overflow) (t-pin)
+                    (t-guard-union) (t-guard-names) (t-last-use-ext) (t-free-names) (t-xfade-names)) 1))

@@ -407,7 +407,7 @@
                  (bad2 enc/enc-bcond 15 1) (bad4 enc/enc-fcsel-s 0 1 2 15) (bad4 enc/enc-fcsel-d 0 1 2 15)
                  ;; CONSTRAINED UNPREDICTABLE load/store pairs!
                  (bad4 enc/enc-ldp-off 1 1 (enc/REG-SP) 0) (bad4 enc/enc-ldp-d-off 8 8 (enc/REG-SP) 0)
-                 (bad4 enc/enc-stp-pre 1 2 1 -16) (bad4 enc/enc-ldp-post 1 2 2 16)
+                 (bad4 enc/enc-stp-pre 1 2 1 -16) (bad4 enc/enc-stp-pre 1 2 2 -16) (bad4 enc/enc-ldp-post 1 2 2 16)
                  ;; Immediate, alignment, width & lane edges
                  (bad4 enc/enc-ldr-imm 0 1 2 2) (bad4 enc/enc-ldr-imm 0 1 2 -4)
                  (bad4 enc/enc-ldr-fp-imm 16 0 1 8) (bad4 enc/enc-stp-pre 29 30 (enc/REG-SP) -4)
