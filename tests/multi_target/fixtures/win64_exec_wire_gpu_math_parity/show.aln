@@ -1,0 +1,71 @@
+;;; Checked transcript lines and byte helpers for the exec_wire and gpu_math parity fixtures.
+;;; A program can print a case only through `check`, which prints the value that the library computed, never a constant.
+;;; A wrong case does not stop the program: `finish` prints every line and then fails, so each fault shows under its name.
+
+(module show
+  (import ml.bin_codec :as bc)
+  (import str :as s)
+  (export check hex hex8 hexpairs-attempt nums flag attempt finish joinls syms f64s raw)
+
+  ;; One case: the computed text beside its name when it equals the independent answer, else a line that starts with WRONG.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name "=" got "\n") (cat "WRONG " name ": got " got ", want " want "\n")))
+
+  ;; Bytes of a hex literal. A malformed literal is an error of the fixture.
+  (def raw ((text str)) -> str
+    (let ((b (s/hex-to-bytes text)))
+      (if (and (stringp b) (fx= (fx* (len b) 2) (len text))) b (error "invalid fixture hex"))))
+
+  ;; Lowercase hex of the bytes of b; s/bytes-to-hex joins without a prefix.
+  (def hex ((b str)) -> str (if (equal b "") "empty" (s/bytes-to-hex b)))
+
+  ;; Lowercase hex digit character byte for nibble 0..15.
+  (def- hexdig ((n i64)) -> i64
+    (if (fx< n 10) (fx+ n 48) (fx+ n 87)))
+
+  ;; One 4-hex-digit word.
+  (def- hex4-loop ((u i64) (k i64) (sb !strbuf)) -> str
+    (if (fx<= k 0)
+      (strbuf-to-str sb)
+      (hex4-loop u (fx- k 1) (strbuf-push-byte! sb (hexdig (fxand (fxshr u (fx* (fx- k 1) 4)) 15))))))
+
+  ;; Eight lowercase hex digits of the low 32 bits of v.
+  (def hex8 ((v i64)) -> str
+    (let ((u (fxand v 4294967295)))
+      (cat (hex4-loop (fxshr u 16) 4 (strbuf-new 4)) (hex4-loop (fxand u 65535) 4 (strbuf-new 4)))))
+
+  ;; Render pairs of strings and numbers as "ref:n" comma joined.
+  (def- hexpairs-loop ((xs any) (acc str)) -> str
+    (if (null xs) acc (hexpairs-loop (cdr xs) (cat acc (if (equal acc "") "" ",") (car (car xs)) ":" (str (cdr (car xs)))))))
+  (def hexpairs-attempt ((xs any)) -> str (hexpairs-loop xs ""))
+
+  ;; Text of numbers with a space after each.
+  (def nums ((ns (list i64))) -> str (if (null ns) "" (cat (str (car ns)) " " (nums (cdr ns)))))
+
+  ;; Text of a verdict.
+  (def flag ((b bool)) -> str (if b "yes" "no"))
+
+  ;; Text that f returns, or the text of the error that it raises.
+  (def attempt ((f (fn () str))) -> str !try
+    (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) (cat "raised " (s/rstrip-nl (str (at r 1)))))))
+
+  ;; Join PTX lines with a bar so one case fits on one transcript line.
+  (def joinls ((ls (list str))) -> str (string-join ls "|"))
+
+  ;; Symbol names comma joined.
+  (def syms ((xs (list any))) -> str
+    (if (null xs) "" (cat (str (car xs)) (if (null (cdr xs)) "" (cat "," (syms (cdr xs)))))))
+
+  ;; f64 lanes as 16 hex digits comma joined.
+  (def- f64s-loop ((xs (list any)) (acc str)) -> str
+    (if (null xs) acc (f64s-loop (cdr xs) (cat acc (if (equal acc "") "" ",") (show-f64 (car xs))))))
+  (def- show-f64 ((v f64)) -> str
+    (let ((b (bc/f64-to-bits v)))
+      (cat (hex8 (cdr b)) (hex8 (car b)))))
+  (def f64s ((xs (list any))) -> str (f64s-loop xs ""))
+
+  ;; Print every case and a last line that shows that nothing is missing. The exit code is 1 when a case is wrong.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases)
+      (if (fx>= (string-find (cat "\n" cases) "\nWRONG " 0) 0) (progn (print-err "a case is wrong") 1)
+        (progn (write-stdout "complete\n") 0)))))
