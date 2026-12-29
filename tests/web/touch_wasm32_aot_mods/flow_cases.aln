@@ -1,0 +1,119 @@
+;;; tests/web/touch_wasm32_aot_mods/flow_cases.aln -- Fixed apps for the whole-app inference of the direct Wasm compiler,
+;;; and the cases that run them with the programs of flow_gen.aln.
+(module touch_wasm32_aot_mods.flow_cases
+  (import touch_wasm32_aot_mods.flow_gen :as g)
+  (import touch_wasm32_aot_mods.pair)
+  (import touch.aot_wasm32 :as aw)
+  (export FlowCase flow-cases flow-cmds check-flows write-limits)
+
+  ;; App, profile, status of the first turn and of the tap (-99: only VM and Wasm have to agree), and text after the tap.
+  (struct FlowCase (name str) (src str) (prof i64) (p1 i64) (p2 i64) (text str))
+
+  ;; e over k = 0 after one tap: its text, or "" for AM_ERR_INVALID.
+  (def- tap ((name str) (defs str) (e str) (text str)) -> FlowCase
+    (make-FlowCase name (g/tap-app defs e) 0 2 (if (equal text "") -1 2) text))
+
+  ;; A value that returns through two functions into an f that also returns the literal lit.
+  (def- two-returns ((value str) (lit str)) -> str
+    (cat "(def- h () " value ")\n(def- g () (h))\n(def- f (k) (if (= k 0) " lit " (g)))\n(def- warm () (f 0))\n"))
+
+  ;; Programs whose value passes two or more calls. A propagation that loses values between two functions accepts the wrong
+  ;; types, or answers 20, F and a string.
+  (def- returned () -> (list FlowCase)
+    (list
+      (tap "flow_param_two_hops" "(def- use (p) (bit-and p 7))\n(def- mid (y) (use y))\n(def- outer (x) (mid x))\n" "(+ (use 1) (outer \"abc\"))" "")
+      (tap "flow_return_bit_and" (two-returns "\"abc\"" "2") "(bit-and (f 1) 7)" "")
+      (tap "flow_return_less" (two-returns "\"abc\"" "2") "(if (< (f 1) 7) 1 2)" "")
+      (tap "flow_return_condition" (two-returns "0" "t") "(if (f 1) 10 20)" "10")
+      (tap "flow_return_equal" (two-returns "(vec 1 2)" "5") "(= (f 1) (vec 1 2))" "T")
+      (tap "flow_return_string_bits" (two-returns "(str-cat \"a\" \"bc\")" "2") "(str-cat \"\" (bit-xor (f 1) 0))" "")
+      (tap "flow_return_string_rem" (two-returns "(str-cat \"a\" \"bc\")" "2") "(% (f 1) 8)" "")
+      (tap "flow_return_into_parameter" "(def- u (x) (bit-and x 7))\n(def- f () \"abc\")\n" "(+ (u 1) (u (f)))" "")
+      ;; A parameter that goes on to two functions, from a caller that stands before it.
+      (tap "flow_fan_out" (fan-out "(+ (a x) (b x))") "(+ (+ (a 1) (b 1)) (q))" "")
+      (tap "flow_fan_out_back" (fan-out "(- (b x) (a x))") "(+ (+ (a 1) (b 1)) (q))" "")))
+
+  ;; q hands a string to p, which passes it on in e; b checks it and a does not.
+  (def- fan-out ((e str)) -> str
+    (cat "(def- a (x) (if (strp x) 1 2))\n(def- b (x) (bit-and x 7))\n(def- q () (p \"abc\"))\n(def- p (x) " e ")\n"))
+
+  ;; "_" is an ordinary name in let and in parameters, and only an unbound field in a pattern.
+  (def- underscores () -> (list FlowCase)
+    (list
+      (tap "underscore_let" "" "(let ((_ (str-byte-len \"abc\"))) (+ _ 4))" "7")
+      (tap "underscore_hides_parameter" "(def- f (_) (let ((_ (str-byte-len \"abc\"))) (+ _ 4)))\n" "(f 5)" "7")
+      (tap "underscore_hides_type" "(def- u (x) (bit-and x 7))\n(def- f (_) (let ((_ (str-byte-len \"abc\"))) (u _)))\n" "(+ (u 1) (f \"abc\"))" "4")
+      (tap "underscore_pattern" "" "(let ((_ 5)) (match (Some 1) ((Some _) (+ _ 1)) (_ 0)))" "6")))
+
+  ;; An app whose entry points take part: view is `(v-node 5 1 ...)` with the given body around it.
+  (def- entry-app ((defs str) (update str) (label str)) -> str
+    (cat "(struct State (k i64) (label str))\n" defs "(def init () -> State (make-State 0 \"go\"))\n"
+         "(def update ((s State) (ev Event)) " update ")\n"
+         "(def view ((s State)) (v-node 5 1 (vec (make-prop 100 " label ")) (vec (make-bind 2 1)) nil (default-style) nil))\n"))
+
+  ;; The engine calls init, update, view and render-row with values that no call in the app shows. Each app here also calls
+  ;; one of them with booleans, in a branch that does not run.
+  (def- entries () -> (list FlowCase)
+    (list
+      (make-FlowCase "entry_update_state"
+        (entry-app "" "(if (= (ev-kind ev) 77) (update false ev) (cons (make-State 1 (if s \"state\" \"none\")) nil))" "(State-label s)") 0 2 2 "state")
+      (make-FlowCase "entry_update_event"
+        (entry-app "" "(if (= (State-k s) 77) (update s false) (cons (make-State 1 (if ev \"event\" \"none\")) nil))" "(State-label s)") 0 2 2 "event")
+      (make-FlowCase "entry_view_state"
+        (entry-app "" "(progn (if (= (State-k s) 77) (view false) nil) (cons (make-State 1 \"x\") nil))" "(if s (State-label s) \"none\")") 0 2 2 "x")
+      (make-FlowCase "entry_row_state"
+        (cat "(struct State (k i64) (rows i64))\n(def init () -> State (make-State 0 100))\n"
+             "(def update ((s State) (ev Event)) (progn (if (= (State-k s) 77) (render-row false 0 0) nil) (cons s nil)))\n"
+             "(def view ((s State)) (v-lazy-list 1 (default-style) 42 (State-rows s) 640 2 4 0 0 10))\n"
+             "(def render-row (s id i) (v-text i (default-style) (if s \"row\" \"none\")))\n") 2 2 -99 "")))
+
+  ;; A call in each argument of a view node: u gets its only unexpected value there, and the turn has to fail.
+  (def- node-args ((i i64) (acc (list FlowCase))) -> (list FlowCase)
+    (if (fx= i 6) (reverse acc)
+      (let* ((bad (lambda ((j i64) (v str)) -> str (if (fx= i j) (cat "(progn (u \"abc\") " v ")") v)))
+             (src (cat "(def- u (x) (bit-and x 7))\n(def init () -> i64 (u 1))\n(def update ((s i64) (ev Event)) (cons s nil))\n(def view ((s i64)) (v-node 2 "
+                       (funcall bad 0 "1") " " (funcall bad 1 "nil") " " (funcall bad 2 "(vec (make-bind 2 1))") " "
+                       (funcall bad 3 "(vec (v-text 2 (default-style) \"x\"))") " " (funcall bad 4 "(default-style)") " " (funcall bad 5 "nil") "))\n")))
+        (node-args (fx+ i 1) (cons (make-FlowCase (cat "node_arg_" (str i)) src 0 -1 -99 "") acc)))))
+
+  ;; n copies of an operand.
+  (def- operands ((n i64) (e str) (sb !strbuf)) -> str (if (fx= n 0) (strbuf-to-str sb) (operands (fx- n 1) e (strbuf-push-str! sb e))))
+  ;; Blocks and locals past 4,095, where a 12-bit field of the emitter once wrapped around.
+  (def- wide () -> (list FlowCase)
+    (list
+      (tap "wide_and_locals" "" (cat "(and" (operands 4200 " k" (strbuf-new 9000)) " 5)") "5")
+      (tap "wide_and_blocks" "" (cat "(if (and" (operands 4200 " (= k 0)" (strbuf-new 40000)) ") 1 2)") "1")))
+
+  ;; Write the largest function that the compiler accepts, 50,000 locals or 65,535 blocks deep, for the engine to validate. The
+  ;; VM does not take so many. tests/touch/aot/test_aot_wasm32.aln has the refusals one step further.
+  (def write-limits ((dir str)) -> (list str) !fs
+    (progn (write-limit dir "limit_locals" 49999 " k") (write-limit dir "limit_blocks" 65535 " (= k 0)") (list "limit_locals" "limit_blocks")))
+  (def- write-limit ((dir str) (name str) (n i64) (e str)) -> bool !fs
+    (match (aw/aot-wasm32-compile-src (g/tap-app "" (cat "(and" (operands n e (strbuf-new 4096)) " 5)")))
+      ((aw/WasmAotOk b) (progn (write-file (cat dir "/" name ".aot.wasm") b) t))
+      ((aw/WasmAotErr _ m) (error (cat name ": " m)))))
+
+  ;; The grid and the first programs of the generator.
+  (def- generated ((i i64) (n i64) (acc (list FlowCase))) -> (list FlowCase)
+    (if (fx>= i n) (reverse acc)
+      (generated (fx+ i 1) n
+        (cons (if (fx< i (g/grid-size)) (make-FlowCase (cat "grid_" (str i)) (g/grid-app i) 0 2 -99 "")
+                (make-FlowCase (cat "seed_" (str i)) (g/flow-app i) 0 -99 -99 "")) acc))))
+
+  ;; All fixed cases, the grid and 250 random programs.
+  (def flow-cases () -> (list FlowCase)
+    (append (returned) (append (underscores) (append (entries) (append (node-args 0 nil) (append (wide) (generated 0 (fx+ (g/grid-size) 250) nil)))))))
+
+  ;; Compile every case into dir and return the commands that run them.
+  (def flow-cmds ((dir str) (cs (list FlowCase)) (acc (list str))) -> (list str) !fs
+    (if (null cs) (reverse acc)
+      (let* ((c (car cs)) (pfx (cat dir "/" (FlowCase-name c))))
+        (compile-both pfx (FlowCase-src c))
+        (flow-cmds dir (cdr cs) (cons (pair-cmd pfx (FlowCase-prof c) 2 nil "" nil) acc)))))
+
+  ;; Compare the runs from index i of out. A failure names the case: its app is the text that FlowCase-src holds.
+  (def check-flows ((cs (list FlowCase)) (out (vec any)) (i i64)) -> i64
+    (if (null cs) i
+      (let ((c (car cs)))
+        (chk-pair-parity (at out i) (FlowCase-name c) (FlowCase-p1 c) (FlowCase-p2 c) (FlowCase-text c) nil)
+        (check-flows (cdr cs) out (fx+ i 1))))))

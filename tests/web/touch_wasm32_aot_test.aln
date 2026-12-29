@@ -5,14 +5,14 @@
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tests/web/touch_wasm32_aot_test.aln [<artifacts_dir>]
 
-(import touch.bc_emit :as bc)
-(import touch.aot_wasm32 :as aw)
 (import sjson :as j)
 (import sh :as sh)
 (import str :as s)
 (import web_test_helpers :as h)
 (import web_bridge :as b)
 (import touch_wasm32_aot_ops :as ops)
+(import touch_wasm32_aot_mods.pair)
+(import touch_wasm32_aot_mods.flow_cases)
 
 ;; Verify our local protocol constants match am_web_protocol.mjs exported values.
 (def- verify-proto-consts ((proto any)) -> bool
@@ -23,16 +23,6 @@
 ;; Build a map of string -> true from a JSON string vector for O(1) lookup.
 (def- jvec-to-set ((xs (vec any)) (i i64) (acc (map str bool))) -> (map str bool)
   (if (fx>= i (len xs)) acc (jvec-to-set xs (fx+ i 1) (put acc (str (at xs i)) t))))
-
-;; Compile AlienTouch source in-process to both <prefix>.ambc and <prefix>.aot.wasm.
-(def- compile-both ((prefix str) (src str)) -> bool !fs
-  (match (bc/bc-compile-src src)
-    ((bc/BcErr code msg) (error (cat "bc-compile-src failed for " prefix " (" (str code) "): " msg)))
-    ((bc/BcOk b) (write-file (cat prefix ".ambc") b)))
-  (match (aw/aot-wasm32-compile-src src)
-    ((aw/WasmAotErr code msg) (error (cat "aot-wasm32 failed for " prefix " (" (str code) "): " msg)))
-    ((aw/WasmAotOk w) (write-file (cat prefix ".aot.wasm") w)))
-  t)
 
 ;; Build "r=<e0>/<e1>/..." AlienTouch source expression from list of i59 expressions.
 (def- int-label-loop ((es (list str))) -> str
@@ -455,39 +445,6 @@
 (def- compile-wave-loop ((dir str) (cs (list (vec any)))) -> bool !fs
   (if (null cs) t (progn (compile-both (cat dir "/" (str (at (car cs) 0))) (str (at (car cs) 3))) (compile-wave-loop dir (cdr cs)))))
 
-;; Encode one pair command JSON object for touch_wasm32_aot_ops.aln / desktop_e2e_shim.mjs.
-(def- pair-cmd ((prefix str) (prof i64) (tier i64) (restart bool) (hook str) (no-vm bool)) -> str
-  (cat "{\"op\":\"pair\",\"prefix\":" (j/encode prefix) ",\"prof\":" (str prof) ",\"tier\":" (str tier)
-       ",\"restart\":" (if restart "true" "false") ",\"hook\":" (if (fx> (len hook) 0) (j/encode hook) "null")
-       ",\"noVm\":" (if no-vm "true" "false") "}"))
-
-;; Assert two {status, patch} JSON maps are byte-identical.
-(def- chk-step-eq ((got any) (want any) (label str)) -> bool
-  (let ((g-null (j/json-null-p got)) (w-null (j/json-null-p want)))
-    (if (and g-null w-null) t
-      (progn
-        (h/chk (and (not g-null) (not w-null)) (cat label " null mismatch"))
-        (h/chk-eq-i (j/jget-int got "status" -999) (j/jget-int want "status" -998) (cat label " status"))
-        (let ((gp (get got "patch")) (wp (get want "patch")))
-          (if (and (j/json-null-p gp) (j/json-null-p wp)) t (h/chk-eq-s (str gp) (str wp) (cat label " AMBP bytes"))))))))
-
-;; Assert AOT run validated, uninit register_aot failed closed, no argstack leak, and matched VM.
-(def- chk-pair-parity ((entry any) (label str) (want-p1 i64) (want-p2 i64) (want-text str) (check-restart bool)) -> bool
-  (let* ((vm (j/jget-map entry "vm" (map))) (aot (j/jget-map entry "aot" (map)))
-         (af (j/jget-map aot "first" (map))) (vp1 (j/jget-map vm "p1" (map))) (vp2 (get vm "p2")))
-    (h/chk (and (j/jget-bool aot "valid" nil) (fx= (j/jget-int aot "uninitRc" 0) -1) (not (j/jget-bool af "leaked" t))) (cat label " aot pre"))
-    (if (fx>= want-p1 -50) (h/chk-eq-i (j/jget-int vp1 "status" -999) want-p1 (cat label " VM p1")) t)
-    (if (fx>= want-p2 -50) (h/chk-eq-i (j/jget-int vp2 "status" -999) want-p2 (cat label " VM p2")) t)
-    (chk-step-eq (j/jget-map af "p1" (map)) vp1 (cat label " p1"))
-    (chk-step-eq (get af "p2") vp2 (cat label " p2"))
-    (if check-restart
-      (let ((as (j/jget-map aot "second" (map))))
-        (h/chk (not (j/jget-bool as "leaked" t)) (cat label " restart leaked"))
-        (chk-step-eq (j/jget-map as "p1" (map)) (j/jget-map af "p1" (map)) (cat label " restart p1"))
-        (chk-step-eq (get as "p2") (get af "p2") (cat label " restart p2"))) t)
-    (if (fx> (len want-text) 0) (h/chk (h/jvec-has (j/jget-vec vm "strs" (vec)) want-text 0) (cat label " missing text: " want-text)) t)
-    t))
-
 ;; Compile all AdvCase entries and return their JSON pair commands.
 (def- compile-adv-cmds ((dir str) (cs (list AdvCase)) (acc (list str))) -> (list str) !fs
   (if (null cs) (reverse acc)
@@ -581,7 +538,7 @@
              (_ (compile-both live-pfx (adv-src "7" "0" live-defs (int-label (list "(count-chars (State-label s))")))))
              (_ (compile-both fz-pfx (adv-src "0" "0" "" "(str-cat (State-label s) \"!\")")))
              (_ (compile-both tf-pfx (adv-src "1" "0" "(def- spin ((n i64) (s str)) -> str (if (<= n 0) (str-cat s \"DONE\") (spin (- n 1) (str-cat s \"!\"))))" "(spin a (State-label s))")))
-             (waves (compile-wave-fixtures dir)) (std-apps (list "counter" "pulse_feed" "w1_flex500" "w2_diff1k" "w4_bump10k" "w5_chat60" "alienpic"))
+             (waves (compile-wave-fixtures dir)) (flows (flow-cases)) (std-apps (list "counter" "pulse_feed" "w1_flex500" "w2_diff1k" "w4_bump10k" "w5_chat60" "alienpic"))
              (cmds (append (list (pair-cmd (cat art-dir "/counter") 0 2 nil "" nil) (pair-cmd (cat art-dir "/w1_flex500") 0 2 nil "" nil)
                                  (pair-cmd (cat art-dir "/w4_bump10k") 0 2 nil "" nil) (pair-cmd (cat art-dir "/w5_chat60") 0 2 nil "" nil)
                                  (pair-cmd (cat art-dir "/alienpic") 2 2 t "" nil))
@@ -589,7 +546,9 @@
                                    (append (list (cat "{\"op\":\"imports\",\"path\":" (j/encode (cat dead-pfx ".aot.wasm")) "}")
                                                  (cat "{\"op\":\"imports\",\"path\":" (j/encode (cat live-pfx ".aot.wasm")) "}")
                                                  (pair-cmd fz-pfx 0 2 nil "fuel_zero" nil) (pair-cmd tf-pfx 0 2 nil "tail_fuel1" t))
-                                           (append (wave-cmds dir waves nil) (encode-imp-cmds art-dir std-apps nil))))))
+                                           (append (wave-cmds dir waves nil) (append (flow-cmds dir flows nil)
+                                                     ;; Node refuses an invalid module, so the limits only have to load.
+                                                     (append (encode-imp-cmds art-dir std-apps nil) (encode-imp-cmds dir (write-limits dir) nil))))))))
              (cmds-dec (j/decode (cat "[" (string-join cmds ",") "]")))
              (_ (h/chk (eq (car cmds-dec) 'ok) "cmds JSON decode"))
              (root (b/run-steps (list node-bin) "." (ops/build-aot-steps art-dir (cdr cmds-dec)) "touch_wasm32_aot"))
@@ -619,7 +578,7 @@
         (let* ((i1 (verify-adv-results adv-all out-vec 5))
                (fz (at out-vec (fx+ i1 2))) (fz-vm (j/jget-map fz "vm" (map))) (fz-aot (j/jget-map fz "aot" (map))) (fz-f (j/jget-map fz-aot "first" (map)))
                (tf-aot (j/jget-map (at out-vec (fx+ i1 3)) "aot" (map))) (tf-f (j/jget-map tf-aot "first" (map)))
-               (i2 (verify-wave-results waves out-vec (fx+ i1 4)))
+               (i2 (check-flows flows out-vec (verify-wave-results waves out-vec (fx+ i1 4))))
                (core-gz (j/jget-int root "coreGz9" 9999999)) (pic-gz (j/jget-int root "picGz9" 9999999)))
           (h/chk (and (not (h/jvec-has (j/jget-vec (at out-vec i1) "imps" (vec)) "am_rt_str_codepoints" 0))
                       (h/jvec-has (j/jget-vec (at out-vec (fx+ i1 1)) "imps" (vec)) "am_rt_str_codepoints" 0)) "dead/live import pruning")
@@ -632,7 +591,7 @@
           (verify-std-imports std-apps out-vec i2 core-set)
           (h/chk (and (fx<= pic-gz 14500) (fx<= (fx+ core-gz pic-gz) 51200)) (cat "gz9 budgets " (str core-gz) "+" (str pic-gz)))
           (print (cat "[PASS] touch_wasm32_aot_test (" (j/jget-str root "runtime" "") "): 6/6 validated, 5/5 byte-exact AMBP parity, "
-                      (str (fx+ (len adv-all) 21)) " adversarial VM/AOT cases, core+alienpic=" (str core-gz) "+" (str pic-gz)
+                      (str (fx+ (len adv-all) 21)) " adversarial and " (str (len flows)) " type flow VM/AOT cases, core+alienpic=" (str core-gz) "+" (str pic-gz)
                       "=" (str (fx+ core-gz pic-gz)) " B gz9 (<= 50 KiB)"))
           0)))))
 

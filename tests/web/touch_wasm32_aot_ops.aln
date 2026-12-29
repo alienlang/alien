@@ -72,6 +72,10 @@
         (b/s-if (b/r "patch") (list (b/s-call "_d" (list "cd" "decodeAmbp") (list (b/r "patch") (b/r "prof")))
           (b/s-mut "_r" (b/jmap-arr (b/jfilter (b/rp (list "_d" "ops")) "o" (b/jne (b/ropt (list "o" "str")) (b/jundef))) "o" (b/rp (list "o" "str"))))))) (b/r "_r")))))
 
+  ;; What a run reports when the app's init fails: loading the app returns its error, and there is no first turn.
+  (def- failed-init ((rc str) (extra (list any))) -> any
+    (b/jmap (append (list (cons "p1" (b/jmap (list (cons "status" (b/r rc)) (cons "patch" (b/jn))))) (cons "p2" (b/jn))) extra)))
+
   ;; Helper steps defining runVm and runAot in node_bridge env.
   (def- runner-helpers () -> (list any)
     (list
@@ -85,7 +89,7 @@
           (b/s-if (b/jge (b/r "_mi") 0) (list (b/s-call0 (list "_mb" "fill") (list 128 (b/r "_mi") (b/jadd (b/r "_mi") 2))))))))
         (b/jundef)))
       (b/s-let "runVm" (b/jafn (list "prefix" "prof" "tier") (list
-        (b/s-wasm-inst "_vi" (b/r "vmBytes") (b/jmap nil))
+        (b/s-wasm-inst "_vi" (b/r "vmMod") (b/jmap nil))
         (b/s-let "ex" (b/rp (list "_vi" "exports"))) (b/s-let "mem" (b/rp (list "ex" "memory")))
         (b/s-call "_ir" (list "ex" "am_wasm_init") (list (b/r "prof") 4294967295 (b/r "tier") 0.25))
         (b/s-if (b/jne (b/r "_ir") 0) (list (b/s-throw "vm init" "")))
@@ -94,7 +98,7 @@
         (b/s-new "_u8" "Uint8Array" (list (b/rp (list "mem" "buffer")) (b/r "_bp0") (b/jlen (b/r "bc"))))
         (b/s-call0 (list "_u8" "set") (list (b/r "bc")))
         (b/s-call "_lr" (list "ex" "am_wasm_load_bytecode") (list (b/jlen (b/r "bc"))))
-        (b/s-if (b/jne (b/r "_lr") 0) (list (b/s-throw "vm load" "")))
+        (b/s-if (b/jne (b/r "_lr") 0) (list (b/s-call0 (list "ex" "am_wasm_destroy") nil) (b/s-return (failed-init "_lr" (list (cons "strs" (b/jvec)))))))
         (b/s-call "_ev1" "vpEv" (list (b/r "ex"))) (b/s-call "p1" "stepRaw" (list (b/r "ex") (b/r "mem") (b/r "_ev1")))
         (b/s-let "p2" (b/jn))
         (b/s-if (b/rp (list "p1" "patch")) (list
@@ -112,7 +116,7 @@
         (b/s-read "appBytes" (b/jcat (list (b/r "prefix") ".aot.wasm")) "bin")
         (b/s-wasm-val "valid" (b/r "appBytes"))
         (b/s-let "appExp" (b/jn)) (b/s-let "armed" (b/jf)) (b/s-let "fired" (b/jf)) (b/s-let "constCalls" 0)
-        (b/s-wasm-inst "_ci" (b/r "coreBytes") (b/jmap (list (cons "app" (b/jmap (list
+        (b/s-wasm-inst "_ci" (b/r "coreMod") (b/jmap (list (cons "app" (b/jmap (list
           (cons "init" (b/jfn (list "c" "o") (list (b/s-call "_r" (list "appExp" "init") (list (b/r "c") (b/r "o")))) (b/r "_r")))
           (cons "update" (b/jfn (list "c" "s" "e" "o") (list (b/s-call "_r" (list "appExp" "update") (list (b/r "c") (b/r "s") (b/r "e") (b/r "o")))) (b/r "_r")))
           (cons "view" (b/jfn (list "c" "s" "o") (list (b/s-call "_r" (list "appExp" "view") (list (b/r "c") (b/r "s") (b/r "o")))) (b/r "_r")))
@@ -143,7 +147,10 @@
         (b/s-let "turn" (b/jfn nil (list
           (b/s-call "_i1" (list "ex" "am_wasm_init") (list (b/r "prof") 4294967295 (b/r "tier") 0.25))
           (b/s-call "_i2" (list "ex" "am_wasm_register_aot") nil)
-          (b/s-if (b/jor (list (b/jne (b/r "_i1") 0) (b/jne (b/r "_i2") 0))) (list (b/s-throw "aot init" "")))
+          (b/s-if (b/jne (b/r "_i1") 0) (list (b/s-throw "aot init" "")))
+          (b/s-if (b/jne (b/r "_i2") 0) (list
+            (b/s-call0 (list "ex" "am_wasm_destroy") nil) (b/s-call "_as2" (list "ex" "am_wasm_argstack_base") nil)
+            (b/s-return (failed-init "_i2" (list (cons "leaked" (b/jne (b/rp (list "spGlobal" "value")) (b/r "_as2"))))))))
           (b/s-call "_i3" (list "ex" "am_wasm_register_aot") nil)
           (b/s-if (b/jne (b/r "_i3") -21) (list (b/s-throw "second register_aot must be busy" "")))
           (b/s-call "_ev1" "vpEv" (list (b/r "ex"))) (b/s-call "p1" "stepRaw" (list (b/r "ex") (b/r "mem") (b/r "_ev1")))
@@ -259,9 +266,10 @@
           (b/s-imp "pr" "ext/touch/web/am_web_protocol.mjs")
           (b/s-read "vmBytes" (sh/path-join art-dir "alien_touch_vm.wasm") "bin")
           (b/s-read "coreBytes" (sh/path-join art-dir "alien_touch_core.wasm") "bin")
+          (b/s-wasm-mod "vmMod" (b/r "vmBytes"))
           (b/s-wasm-val "coreValid" (b/r "coreBytes"))
-          (b/s-wasm-mod "_cm" (b/r "coreBytes"))
-          (b/s-call "_ce" (list "WebAssembly" "Module" "exports") (list (b/r "_cm")))
+          (b/s-wasm-mod "coreMod" (b/r "coreBytes"))
+          (b/s-call "_ce" (list "WebAssembly" "Module" "exports") (list (b/r "coreMod")))
           (b/s-let "coreExports" (b/jmap-arr (b/r "_ce") "e" (b/rp (list "e" "name")))))
         (append (append (step-helpers) (append (registration-steps) (callback-steps (sh/path-join art-dir "pulse_feed.aot.wasm"))))
           (append (runner-helpers)

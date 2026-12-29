@@ -1,0 +1,51 @@
+;;; tests/web/touch_wasm32_aot_mods/pair.aln -- Compile an app for the VM and for direct Wasm, have both run, and compare the
+;;; two runs. Shared by the cases of touch_wasm32_aot_test.aln and its random programs.
+(module touch_wasm32_aot_mods.pair
+  (import touch.bc_emit :as bc)
+  (import touch.aot_wasm32 :as aw)
+  (import sjson :as j)
+  (import web_test_helpers :as h)
+  (export compile-both pair-cmd chk-step-eq chk-pair-parity)
+
+  ;; Compile AlienTouch source in-process to both <prefix>.ambc and <prefix>.aot.wasm.
+  (def compile-both ((prefix str) (src str)) -> bool !fs
+    (match (bc/bc-compile-src src)
+      ((bc/BcErr code msg) (error (cat "bc-compile-src failed for " prefix " (" (str code) "): " msg)))
+      ((bc/BcOk b) (write-file (cat prefix ".ambc") b)))
+    (match (aw/aot-wasm32-compile-src src)
+      ((aw/WasmAotErr code msg) (error (cat "aot-wasm32 failed for " prefix " (" (str code) "): " msg)))
+      ((aw/WasmAotOk w) (write-file (cat prefix ".aot.wasm") w)))
+    t)
+
+  ;; Encode one pair command JSON object for touch_wasm32_aot_ops.aln / desktop_e2e_shim.mjs.
+  (def pair-cmd ((prefix str) (prof i64) (tier i64) (restart bool) (hook str) (no-vm bool)) -> str
+    (cat "{\"op\":\"pair\",\"prefix\":" (j/encode prefix) ",\"prof\":" (str prof) ",\"tier\":" (str tier)
+         ",\"restart\":" (if restart "true" "false") ",\"hook\":" (if (fx> (len hook) 0) (j/encode hook) "null")
+         ",\"noVm\":" (if no-vm "true" "false") "}"))
+
+  ;; Assert two {status, patch} JSON maps are byte-identical.
+  (def chk-step-eq ((got any) (want any) (label str)) -> bool
+    (let ((g-null (j/json-null-p got)) (w-null (j/json-null-p want)))
+      (if (and g-null w-null) t
+        (progn
+          (h/chk (and (not g-null) (not w-null)) (cat label " null mismatch"))
+          (h/chk-eq-i (j/jget-int got "status" -999) (j/jget-int want "status" -998) (cat label " status"))
+          (let ((gp (get got "patch")) (wp (get want "patch")))
+            (if (and (j/json-null-p gp) (j/json-null-p wp)) t (h/chk-eq-s (str gp) (str wp) (cat label " AMBP bytes"))))))))
+
+  ;; Assert AOT run validated, uninit register_aot failed closed, no argstack leak, and matched VM.
+  (def chk-pair-parity ((entry any) (label str) (want-p1 i64) (want-p2 i64) (want-text str) (check-restart bool)) -> bool
+    (let* ((vm (j/jget-map entry "vm" (map))) (aot (j/jget-map entry "aot" (map)))
+           (af (j/jget-map aot "first" (map))) (vp1 (j/jget-map vm "p1" (map))) (vp2 (get vm "p2")))
+      (h/chk (and (j/jget-bool aot "valid" nil) (fx= (j/jget-int aot "uninitRc" 0) -1) (not (j/jget-bool af "leaked" t))) (cat label " aot pre"))
+      (if (fx>= want-p1 -50) (h/chk-eq-i (j/jget-int vp1 "status" -999) want-p1 (cat label " VM p1")) t)
+      (if (fx>= want-p2 -50) (h/chk-eq-i (j/jget-int vp2 "status" -999) want-p2 (cat label " VM p2")) t)
+      (chk-step-eq (j/jget-map af "p1" (map)) vp1 (cat label " p1"))
+      (chk-step-eq (get af "p2") vp2 (cat label " p2"))
+      (if check-restart
+        (let ((as (j/jget-map aot "second" (map))))
+          (h/chk (not (j/jget-bool as "leaked" t)) (cat label " restart leaked"))
+          (chk-step-eq (j/jget-map as "p1" (map)) (j/jget-map af "p1" (map)) (cat label " restart p1"))
+          (chk-step-eq (get as "p2") (get af "p2") (cat label " restart p2"))) t)
+      (if (fx> (len want-text) 0) (h/chk (h/jvec-has (j/jget-vec vm "strs" (vec)) want-text 0) (cat label " missing text: " want-text)) t)
+      t)))

@@ -1,0 +1,250 @@
+;;; tests/web/touch_wasm32_aot_mods/flow_gen.aln -- Random closed apps in which a value of the wrong type travels.
+;;;
+;;; The direct Wasm compiler infers over the whole app which values are surely fixnums, immediates or booleans, and leaves
+;;; out the checks of those. Each program here has a source, a chain of 1 to 5 steps and a sink:
+;;;   source: a value of an unexpected type for k = 0, a literal of the expected family for any other k.
+;;;   step:   a call that takes the value as a parameter, returns it, or both, in many shapes: recursion in and out of tail
+;;;           position, mutual recursion, struct fields, vector and list elements, match binders, let, case, and, or.
+;;;   sink:   an operator that checks its operand.
+;;; Every function is also called with expected literals, and every return joins one, so one lost edge of the inference
+;;; makes the value look proven. The text of a program depends on its seed only.
+(module touch_wasm32_aot_mods.flow_gen
+  (export Flow flow-defs flow-expr flow-program flow-app grid-size grid-app shared-defs tap-app)
+
+  ;; Helper functions of a program, and its expression over the free variable k.
+  (struct Flow (defs str) (expr str))
+
+  ;; Hash a seed and a salt into 31 bits, so that each choice has its own seed and no state is threaded.
+  (def- mix ((st i64) (salt i64)) -> i64
+    (let* ((a (fx+ (fx* (fxand st 2147483647) 69069) (fx+ 12345 (fx* salt 40503))))
+           (b (fxand (fxxor a (fxshr a 17)) 2147483647))
+           (c (fx+ (fx* b 1664525) 1013904223)))
+      (fxand (fxxor c (fxshr c 13)) 2147483647)))
+  ;; A number below n for this seed and salt, and an element of a vector.
+  (def- pick ((st i64) (salt i64) (n i64)) -> i64 (fxmod (fxshr (mix st salt) 5) n))
+  (def- choose ((st i64) (salt i64) (xs (vec str))) -> str (at xs (pick st salt (len xs))))
+
+  ;; An expression of the type of the literal g that constant folding keeps.
+  (def- kept ((g str)) -> str (if (or (equal g "t") (equal g "false") (equal g "nil")) "(nilp 0)" "(str-byte-len \"ab\")"))
+  ;; Put a, b, g, kept g and n in place of the marks ~a ~b ~g ~h ~n: value, second value, expected literal, and a fresh number.
+  (def- fill ((s str) (i i64) (from i64) (a str) (b str) (g str) (n str) (sb !strbuf)) -> str
+    (cond
+      ((fx>= i (len s)) (strbuf-to-str (strbuf-push-slice! sb s from (len s))))
+      ((fx= (byte s i) 126)
+       (let* ((c (byte s (fx+ i 1))) (r (cond ((fx= c 97) a) ((fx= c 98) b) ((fx= c 103) g) ((fx= c 104) (kept g)) (t n))))
+         (fill s (fx+ i 2) (fx+ i 2) a b g n (strbuf-push-str! (strbuf-push-slice! sb s from i) r))))
+      (t (fill s (fx+ i 1) from a b g n sb))))
+  (def- sub4 ((s str) (a str) (b str) (g str) (n str)) -> str (fill s 0 0 a b g n (strbuf-new 256)))
+
+  ;; Expected literals and unexpected values per family: 0 fixnum, 1 boolean, 2 immediate.
+  (def- goods ((fam i64)) -> (vec str)
+    (cond ((fx= fam 0) (vec "0" "1" "2" "5" "-3" "7")) ((fx= fam 1) (vec "t" "false")) (t (vec "nil" "0" "t" "false" "3"))))
+  (def- bads ((fam i64)) -> (vec str)
+    (cond
+      ((fx= fam 0) (vec "\"abc\"" "(vec 1 2)" "nil" "t" "false" "(cons 1 2)" "(make-Box 5)" "(str-cat \"ab\" \"c\")" "(Some 1)"))
+      ((fx= fam 1) (vec "0" "7" "nil" "\"\"" "\"abc\"" "(vec 1 2)" "(cons 1 2)" "(None)" "-1"))
+      (t (vec "\"abc\"" "(vec 1 2)" "(cons 1 2)" "(make-Box 5)" "(str-cat \"ab\" \"c\")" "(Some 1)" "(vec)"))))
+
+  ;; Expressions that hand on the value of the variable ~a. Several hold an operation on ~a that never runs, or runs only
+  ;; when ~a is a fixnum: what it would prove must not outlive its branch.
+  (def- carries () -> (vec str)
+    (vec "~a" "(let ((y~n ~a)) y~n)" "(let* ((y~n ~h) (y~n ~a)) y~n)" "(let* ((y~n ~a) (~a ~h)) y~n)" "(let ((y~n ~a) (~a ~h)) y~n)"
+         "(let ((~a ~a)) ~a)" "(Box-v (make-Box ~a))" "(Duo-b (make-Duo ~g ~a))" "(vec-get (vec ~a ~g) 0)"
+         "(vec-get (vec-push (vec ~g) ~a) 1)" "(vec-get (vec-set (vec ~g ~g) 1 ~a) 1)" "(vec-get (vec-slice (vec ~g ~a) 1 2) 0)"
+         "(car (cons ~a nil))" "(cdr (cons ~g ~a))" "(car (cdr (list ~g ~a)))" "(freeze ~a)"
+         "(match (Some ~a) ((None) ~g) ((Some y~n) y~n))"
+         "(let* ((y~n ~a) (~a ~h)) (match (Some y~n) ((Some ~a) ~a) ((None) ~a)))"
+         "(let* ((y~n ~a) (~a ~g)) (match (Some y~n) ((Some ~a) ~a) ((None) ~a)))"
+         "(let* ((y~n (Some ~a)) (~a ~h)) (match y~n ((None) ~a) (~a (match ~a ((Some z~n) z~n) (_ ~g)))))"
+         "(if (intp ~a) ~a ~a)" "(if (nilp nil) ~a ~g)" "(let ((y~n (if (vecp nil) ~g ~a))) y~n)"
+         "(case 1 (1 ~a) (t ~g))" "(case 2 (1 ~g) (t ~a))" "(and t ~a)" "(or nil ~a)" "(or false ~a)" "(or (vecp nil) ~a)"
+         "(and (nilp nil) ~a)" "(let ((y~n (or nil (let ((z~n ~a)) z~n)))) y~n)" "(if (= ~a ~a) ~a ~g)"
+         "(progn (if (intp ~a) (+ ~a 1) 0) ~a)" "(let ((z~n (if (intp ~a) (< ~a 3) nil))) ~a)" "(if (or (nilp nil) (< ~a 1)) ~a ~g)"
+         "(if (and (vecp nil) (< ~a 1)) ~g ~a)" "(let ((z~n (and (vecp nil) (+ ~a 1)))) ~a)" "(let ((z~n (or 1 (bit-and ~a 1)))) ~a)"
+         "(let ((z~n (case 1 (1 0) (t (* ~a 2))))) ~a)" "(progn (match (None) ((None) 0) ((Some q~n) (- ~a 1))) ~a)"
+         "(let ((_ ~a)) _)" "(let* ((_ ~h) (_ ~a)) _)" "(let* ((_ ~g) (z~n ~a)) (match (Some z~n) ((Some y~n) y~n) (_ _)))" "(let* ((_ ~g) (y~n ~a)) (match (Some _) ((Some _) y~n) (_ ~g)))"
+         "(let* ((_ ~a)) (match (Some ~g) ((Some _) _) (_ ~g)))"))
+
+  ;; Places for an expression ~a that is used once: a call has to be found in each of them. These hand on its value.
+  (def- holders () -> (vec str)
+    (vec "(Box-v (make-Box ~a))" "(Duo-b (make-Duo ~g ~a))" "(car (cons ~a nil))" "(cdr (cons ~g ~a))" "(vec-get (vec ~a ~g) 0)" "(freeze ~a)"
+         "(if (nilp nil) ~a ~g)" "(if (vecp nil) ~g ~a)" "(case 1 (1 ~a) (t ~g))" "(case 2 (1 ~g) (t ~a))" "(cond ((vecp nil) 1) ((nilp nil) ~a) (t ~g))"
+         "(match (None) ((None) ~a) ((Some q) q))" "(match (None) ((Some q) q) (_ ~a))" "(match (Some 1) ((None) ~g) (q ~a))"
+         "(match (Some ~a) ((Some q) q) (_ ~g))" "(and t ~a)" "(or nil ~a)" "(progn ~g ~a)" "(let ((q ~a)) q)" "(let* ((q ~g) (r ~a)) r)" "(let ((q ~g) (r ~a)) r)"))
+  ;; These use it.
+  (def- users () -> (vec str)
+    (vec "(not ~a)" "(and ~a t)" "(or ~a nil)" "(if ~a 1 2)" "(if (and ~a t) 1 2)" "(if (or ~a nil) 1 2)" "(if (not ~a) 1 2)" "(case ~a (1 2) (t 3))"
+         "(match ~a ((Some q) q) (_ ~g))" "(progn ~a ~g)" "(+ ~a 0)" "(+ 0 ~a)" "(if (< ~a 1) 1 2)" "(if (= 5 ~a) 1 2)" "(str-cat (show ~a) \"x\")"
+         "(str-byte-len (show ~a))" "(Some-p ~a)" "(vec-len (vec ~a))" "(vec-len (vec 1 2 3 4 5 6 7 8 ~a))"))
+  ;; Put e into a random place, for one seed in three.
+  (def- place ((e str) (st i64) (g str) (xs (vec str))) -> str (if (fx= (pick st 1 3) 0) (sub4 (choose st 2 xs) e "" g "") e))
+
+  ;; Function shapes: definitions with the name f~n and parameters, then the call with the value ~a, then the same call with
+  ;; an expected literal. In a body the value is x and @ stands for a random carry of x.
+  (def- shapes () -> (vec (vec str))
+    (vec
+      (vec "(def- f~n (x) @)\n" "(f~n ~a)" "(f~n ~g)")
+      (vec "(def- f~n ((x i64)) -> i64 @)\n" "(f~n ~a)" "(f~n ~g)")
+      ;; The value only returns: k is the one parameter.
+      (vec "(def- f~n ((k i64)) (if (= k 9) ~g ~a))\n" "(f~n k)" "(f~n 9)")
+      (vec "(def- f~n (k) (let ((x ~a)) (if (= k 9) ~g @)))\n" "(f~n k)" "(f~n 9)")
+      (vec "(def- f~n (k) (case k (9 ~g) (t ~a)))\n" "(f~n k)" "(f~n 9)")
+      ;; A let and a match binder that hide a fixnum parameter.
+      (vec "(def- f~n (n x) (let ((n x)) n))\n" "(f~n 2 ~a)" "(f~n 2 ~g)")
+      (vec "(def- f~n (n x) (match (Some x) ((Some n) n) (_ n)))\n" "(f~n 2 ~a)" "(f~n 2 ~g)")
+      (vec "(def- f~n (n x) (match (Some x) ((None) n) (n (match n ((Some z) z) (_ x)))))\n" "(f~n 2 ~a)" "(f~n 2 ~g)")
+      ;; Recursion: in tail position, with moved arguments, out of tail position, and between two functions.
+      (vec "(def- f~n (n x) (if (<= n 0) @ (f~n (- n 1) x)))\n" "(f~n 2 ~a)" "(f~n 2 ~g)")
+      (vec "(def- f~n (n x y) (if (<= n 0) y (f~n (- n 1) ~g @)))\n" "(f~n 1 ~a ~g)" "(f~n 1 ~g ~g)")
+      (vec "(def- f~n (n y x) (if (<= n 0) y (f~n (- n 1) x y)))\n" "(f~n 1 ~g ~a)" "(f~n 1 ~g ~g)")
+      (vec "(def- f~n (n x k) (if (<= n 0) @ (f~n (- n 1) ~a k)))\n" "(f~n 1 ~g k)" "(f~n 0 ~g 9)")
+      (vec "(def- f~n (n x) (if (<= n 0) x (let ((r (f~n (- n 1) @))) r)))\n" "(f~n 2 ~a)" "(f~n 2 ~g)")
+      (vec "(def- f~n (n x) (if (<= n 0) ~g (let ((r (f~n (- n 1) x))) (if (= n 1) @ r))))\n" "(f~n 2 ~a)" "(f~n 2 ~g)")
+      (vec "(def- f~n (n x) (if (<= n 0) x (g~n (- n 1) x)))\n(def- g~n (n x) (if (<= n 0) @ (f~n (- n 1) x)))\n" "(f~n 3 ~a)" "(g~n 2 ~g)")
+      (vec "(def- f~n (n k) (if (<= n 0) ~g (g~n (- n 1) k)))\n(def- g~n (n k) (if (<= n 0) ~a (f~n (- n 1) k)))\n" "(f~n 3 k)" "(g~n 1 9)")
+      ;; The value passes a second function in the middle.
+      (vec "(def- g~n (y) y)\n(def- f~n (x) (g~n @))\n" "(f~n ~a)" "(progn (g~n ~g) (f~n ~g))")
+      (vec "(def- g~n (z y) (if (nilp nil) y z))\n(def- f~n (x) (let ((r (g~n ~g @))) r))\n" "(f~n ~a)" "(progn (g~n ~g ~g) (f~n ~g))")))
+
+  ;; Checking operators over the variable ~a. ~b is a fresh copy of the unexpected value. First the operators on integers.
+  (def- int-sinks () -> (vec str)
+    (vec "(+ ~a 1)" "(+ 1 ~a)" "(- ~a 1)" "(- 1 ~a)" "(* ~a 3)" "(* 2 ~a)" "(+ ~a ~a)" "(- ~a 4294967296)"
+         "(/ ~a 8)" "(/ ~a 3)" "(/ 9 ~a)" "(% ~a 8)" "(% ~a 7)" "(% 9 ~a)" "(let ((z ~a)) (/ z 16))"
+         "(< ~a 3)" "(<= ~a 3)" "(> ~a 3)" "(>= ~a 3)" "(< 3 ~a)" "(>= ~a ~a)"
+         "(if (< ~a 3) 1 2)" "(if (<= ~a 3) 1 2)" "(if (> 3 ~a) 1 2)" "(if (>= ~a 3) 1 2)" "(if (not (<= ~a 3)) 1 2)" "(if (and (< ~a 3) t) 1 2)"
+         "(bit-and ~a 7)" "(bit-or ~a 1)" "(bit-xor ~a 0)" "(bit-xor ~a ~a)" "(bit-and 7 ~a)" "(mob-shl ~a 1)" "(mob-shr-arith ~a 1)" "(mob-shr-log 9 ~a)"
+         "(mob-min ~a 3)" "(mob-max 3 ~a)" "(mob-abs ~a)" "(mob-clamp ~a 0 5)" "(mob-clamp 1 ~a 5)" "(mob-clamp 1 0 ~a)"
+         "(let ((z (+ ~a 1))) (bit-and ~a z))" "(let ((z (< ~a 9))) (if z (bit-and ~a 7) (% ~a 8)))" "(progn (if (intp ~a) (+ ~a 1) 0) (bit-or ~a 0))"
+         "(if (or (nilp nil) (< ~a 1)) (bit-xor ~a 0) 3)" "(let ((z (if (intp ~a) ~a 4))) (bit-and z 6))" "(let ((z (let ((w (+ ~a 0))) w))) (< z ~a))"
+         "(let ((z (or (nilp nil) (< ~a 1)))) (bit-xor ~a 0))" "(progn (case 1 (1 0) (t (+ ~a 1))) (bit-and ~a 3))"
+         "(bit-and (if (vecp nil) 1 ~a) 7)" "(bit-and (if (nilp nil) ~a 1) 7)" "(bit-and (let ((z ~a)) z) 7)" "(bit-and 7 (progn 1 ~a))" "(let ((o 4)) (let ((o ~a)) (bit-and o 7)))"
+         "(let ((o (str-byte-len \"abc\"))) (let ((o ~a)) (bit-and o 7)))" "(let ((o (str-byte-len \"abc\"))) (match (Some ~a) ((Some o) (bit-and o 7)) (_ o)))"))
+  ;; Equality, and every place that asks whether a value is true.
+  (def- eq-sinks () -> (vec str)
+    (vec "(= ~a ~b)" "(= ~b ~a)" "(if (= ~a ~b) 1 2)" "(if (not (= ~a ~b)) 1 2)" "(= ~a 5)" "(= 0 ~a)" "(= ~a nil)" "(= ~a t)" "(= false ~a)" "(!= ~a ~b)"
+         "(let ((z ~b)) (= ~a z))" "(= (cons 1 ~a) (cons 1 ~b))" "(case ~a (1 10) ((0 7) 20) (t 30))"
+         "(if ~a 10 20)" "(if ~a \"y\" \"n\")" "(if ~a (+ 1 2) (vec 1))" "(if (not ~a) 10 20)" "(not ~a)" "(not (not ~a))" "(and ~a 5)" "(or ~a 5)" "(if (and ~a t) 10 20)"
+         "(if (or ~a nil) 10 20)" "(if (or nil ~a) 10 20)" "(and (= 1 1) ~a)" "(let ((z (and ~a ~a))) (if z 1 2))" "(let ((z (or false ~a))) (not z))"
+         "(let ((z (if (nilp nil) ~a t))) (if z 1 2))" "(if (if (nilp nil) ~a false) 1 2)" "(if (let ((z ~a)) z) 1 2)" "(cond (~a 1) (t 2))"
+         "(let ((z (or ~a ~a))) (not z))" "(if (and (nilp nil) ~a) 1 2)" "(or (vecp nil) ~a)" "(let ((z (not ~a))) (if z 1 2))"))
+  ;; Vectors, strings, pairs, structs and type tests.
+  (def- heap-sinks () -> (vec str)
+    (vec "(vec-get (vec 10 20 30) ~a)" "(vec-get ~a 0)" "(vec-get ~a 1)" "(vec-set (vec 1 2 3) ~a 9)" "(vec-slice (vec 1 2 3 4) ~a 3)"
+         "(vec-slice (vec 1 2 3) 0 ~a)" "(vec-len ~a)" "(vec-push ~a 1)"
+         "(str-cat ~a \"z\")" "(str-cat \"z\" ~a)" "(str-cat ~a ~a)" "(str-slice-bytes \"abcdef\" ~a 3)" "(str-slice-bytes \"abcdef\" 0 ~a)"
+         "(str-slice-bytes ~a 0 1)" "(let ((z ~a)) (str-slice-floor \"abcdef\" z 3))" "(let ((z ~a)) (str-slice-floor \"abcdef\" 1 z))"
+         "(let ((z ~a)) (str-starts-with? z \"a\"))" "(int->str ~a)" "(str-eq ~a \"abc\")" "(str-eq \"abc\" ~a)" "(str-byte-len ~a)" "(str-codepoints ~a)"
+         "(car ~a)" "(cdr ~a)" "(Box-v ~a)" "(Box-p ~a)" "(match ~a ((Some z) z) (_ 4))" "(intp ~a)" "(strp ~a)"
+         "(progn (vec-get (vec 1 2 3 4 5 6 7 8) ~a) (bit-and ~a 1))" "(progn (int->str ~a) (< ~a 1))"))
+  ;; Most sinks fit the family, so that the expected value passes them and only the unexpected one is refused.
+  (def- sink ((st i64) (fam i64)) -> str
+    (let ((c (pick st 1 8)))
+      (cond ((fx< c (if (fx= fam 0) 4 1)) (choose st 2 (int-sinks))) ((fx< c 7) (choose st 2 (eq-sinks))) (t (choose st 2 (heap-sinks))))))
+
+  ;; Put a random carry of x in place of each @ in a shape, or x itself for a negative seed.
+  (def- with-carry ((s str) (i i64) (from i64) (st i64) (g str) (n str) (sb !strbuf)) -> str
+    (cond
+      ((fx>= i (len s)) (strbuf-to-str (strbuf-push-slice! sb s from (len s))))
+      ((fx= (byte s i) 64)
+       (with-carry s (fx+ i 1) (fx+ i 1) st g n (strbuf-push-str! (strbuf-push-slice! sb s from i)
+                                                       (if (fx< st 0) "x" (sub4 (choose st i (carries)) "x" "" g n)))))
+      (t (with-carry s (fx+ i 1) from st g n sb))))
+
+  ;; Wrap the expression e of f in n more steps. warm collects the calls with expected literals.
+  (def- add-steps ((f Flow) (warm str) (st i64) (tag str) (i i64) (n i64) (fam i64)) -> (pair Flow str)
+    (if (fx>= i n) (cons f warm)
+      (let* ((s1 (mix st (fx+ 100 i))) (id (cat tag (str i))) (g (choose s1 1 (goods fam))) (g2 (choose s1 2 (goods fam))) (e (place (flow-expr f) (mix s1 7) g (holders))))
+        (if (fx= (pick s1 3 5) 0)
+          (add-steps (make-flow (flow-defs f) (cat "(let ((v" id " " e ")) " (sub4 (choose s1 4 (carries)) (cat "v" id) "" g id) ")"))
+                     warm st tag (fx+ i 1) n fam)
+          (let* ((sh (at (shapes) (pick s1 5 (len (shapes))))) (d (sub4 (with-carry (at sh 0) 0 0 (mix s1 6) g id (strbuf-new 256)) e "" g id)))
+            (add-steps (make-flow (cat (flow-defs f) d) (sub4 (at sh 1) e "" g2 id)) (cat warm " " (sub4 (at sh 2) "" "" g2 id))
+                       st tag (fx+ i 1) n fam))))))
+
+  ;; The sink as a function u<tag>0 behind n - 1 more functions, each of which hands its parameter down to the one before.
+  (def- add-consumers ((defs str) (warm str) (st i64) (tag str) (i i64) (n i64) (fam i64) (snk str)) -> (pair str str)
+    (if (fx>= i n) (cons defs warm)
+      (let* ((s1 (mix st (fx+ 200 i))) (nm (cat "u" tag (str i))) (g (choose s1 1 (goods fam)))
+             (ps (if (fx= (pick s1 2 2) 0) "(x)" "((x i64))"))
+             (body (if (fx= i 0) snk (cat "(u" tag (str (fx- i 1)) " " (sub4 (choose s1 3 (carries)) "x" "" g (cat tag (str i))) ")"))))
+        (add-consumers (cat defs "(def- " nm " " ps " " body ")\n") (cat warm " (" nm " " (choose s1 4 (goods fam)) ")") st tag (fx+ i 1) n fam snk))))
+
+  ;; A function with a fixnum parameter next to the last one of the program, and the calls with expected values.
+  (def- warm-defs ((tag str) (calls str)) -> str (cat "(def- o" tag " (n) (- n 1))\n(def- w" tag " () (progn (o" tag " 2)" calls "))\n"))
+
+  ;; The program of a seed. tag keeps the names of several programs in one app apart.
+  (def flow-program ((seed i64) (tag str)) -> Flow
+    (let* ((st (mix seed 7)) (fam (let ((f (pick st 1 4))) (if (fx= f 3) 0 f))) (bad (choose st 2 (bads fam))) (g (choose st 3 (goods fam)))
+           (hops (fx+ 1 (pick st 4 5))) (down (pick st 5 (fx+ hops 1)))
+           (far (fx= (pick st 6 2) 0)) (snk (sub4 (sink (mix st 7) fam) "x" bad g tag))
+           (src (if far (cat "(if (= k 0) (h" tag ") " g ")") (cat "(if (= k 0) " bad " " g ")")))
+           (up (add-steps (make-flow (if far (cat "(def- h" tag " () " bad ")\n") "") src) "" (mix st 8) (cat tag "a") 0 (fx- hops down) fam))
+           (dn (add-consumers (flow-defs (car up)) (cdr up) (mix st 9) (cat tag "b") 0 down fam snk))
+           (e (flow-expr (car up)))
+           (main (place (if (fx= down 0) (cat "(let ((x " e ")) " snk ")") (cat "(u" tag "b" (str (fx- down 1)) " " e ")")) (mix st 12) g (if (fx= (pick st 13 2) 0) (holders) (users))))
+           (warm (if (equal (cdr dn) "") "0" (cat "(w" tag ")"))) (hot (fx= (pick st 10 2) 0)))
+      (make-flow (cat (car dn) (if (equal (cdr dn) "") "" (warm-defs tag (cdr dn))))
+                 (if hot (cat "(if (= k 12345) " warm " " main ")") (cat "(if (!= k 12345) " main " " warm ")")))))
+
+  ;; Types that the programs use, and show, which turns any value into text.
+  (def shared-defs () -> str
+    (cat "(struct Box (v i64))\n(struct Duo (a i64) (b i64))\n(data Opt (None) (Some (v i64)))\n"
+         "(def- show (v) (cond ((intp v) (int->str v)) ((strp v) (str-cat \"s:\" v)) ((nilp v) \"nil\") ((= v t) \"T\") ((= v false) \"F\")"
+         " ((vecp v) (str-cat \"V\" (int->str (vec-len v)))) ((pairp v) \"P\") (t \"S\")))\n"))
+
+  ;; A complete app over k: the program runs in init for where = 0, in view for 1, else in update on the first tap.
+  (def- app ((f Flow) (k str) (where i64)) -> str
+    (cat "(struct State (k i64) (label str))\n" (shared-defs) (flow-defs f) "(def- run ((k i64)) " (flow-expr f) ")\n"
+         "(def init () -> State (make-State " k " " (if (fx= where 0) (cat "(show (run " k "))") "\"go\"") "))\n"
+         "(def update ((s State) (ev Event)) (cons (make-State " (if (fx= where 1) "0" "1") " (show (run (State-k s)))) nil))\n"
+         "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-text 2 (default-style) "
+         (if (fx= where 1) "(str-cat (State-label s) (show (run (State-k s))))" "(State-label s)")
+         ") (v-button 3 (default-style) \"Inc\" 1))))\n"))
+
+  ;; An app that shows the value of e, over k = 0, after the first tap.
+  (def tap-app ((defs str) (e str)) -> str (app (make-flow defs e) "0" 2))
+
+  ;; The app of a seed. One in four takes the expected value.
+  (def flow-app ((seed i64)) -> str
+    (let ((st (mix seed 11))) (app (flow-program seed "p") (if (fx= (pick st 2 4) 0) "1" "0") (pick st 1 8))))
+
+  ;; The grid: each place, carry, shape and sink once per family (expected literal . unexpected value), with one check that
+  ;; the family lets the compiler leave out. A fault that random programs meet seldom has a program of its own here.
+  (def- grid-one ((defs str) (calls str) (e str)) -> str
+    (app (make-flow (cat defs (warm-defs "" calls)) (cat "(if (= k 12345) (w) " e ")")) "0" 2))
+  (def- source ((g str) (b str)) -> str (cat "(if (= k 0) " b " " g ")"))
+  ;; The one call of u with an unexpected value stands in the place.
+  (def- grid-place ((p str)) -> str
+    (grid-one "(def- u (x) (bit-and x 7))\n" " (u 1)" (sub4 p (cat "(u " (source "1" "\"abc\"") ")") "" "1" "")))
+  ;; The value passes one carry on its way to the check c.
+  (def- grid-carry ((p str) (g str) (b str) (c str)) -> str
+    (grid-one (cat "(def- f (x) " (sub4 p "x" "" g "0") ")\n") (cat " (f " g ")") (cat "(let ((x (f " (source g b) "))) " c ")")))
+  ;; The value passes one function shape on its way to the check c.
+  (def- grid-shape ((sh (vec str)) (g str) (b str) (c str)) -> str
+    (grid-one (sub4 (with-carry (at sh 0) 0 0 -1 g "0" (strbuf-new 256)) (source g b) "" g "0") (cat " " (sub4 (at sh 2) "" "" g "0"))
+              (cat "(let ((x " (sub4 (at sh 1) (source g b) "" g "0") ")) " c ")")))
+  ;; The value arrives at one sink through a parameter.
+  (def- grid-sink ((p str) (g str) (b str)) -> str
+    (grid-one (cat "(def- u (x) " (sub4 p "x" b g "0") ")\n") (cat " (u " g ")") (cat "(u " (source g b) ")")))
+
+  ;; Program i of the grid, or "" past its end: every section takes its own numbers and leaves the rest to the next.
+  (def grid-app ((i i64)) -> str (grid-from i 0))
+  (def- grid-from ((i i64) (sec i64)) -> str
+    (let* ((xs (case sec ((0) (holders)) ((1) (users)) ((2 3) (carries)) ((6) (int-sinks)) ((7 8 9) (eq-sinks)) ((10) (heap-sinks)) (else (vec))))
+           (n (if (or (fx= sec 4) (fx= sec 5)) (len (shapes)) (len xs))))
+      (cond
+        ((fx> sec 10) "")
+        ((fx>= i n) (grid-from (fx- i n) (fx+ sec 1)))
+        (t (case sec
+             ((0 1) (grid-place (at xs i)))
+             ((2) (grid-carry (at xs i) "1" "\"abc\"" "(bit-and x 7)"))
+             ((3) (grid-carry (at xs i) "t" "0" "(if x 10 20)"))
+             ((4) (grid-shape (at (shapes) i) "1" "\"abc\"" "(bit-and x 7)"))
+             ((5) (grid-shape (at (shapes) i) "t" "0" "(if x 10 20)"))
+             ((6 10) (grid-sink (at xs i) "1" "\"abc\""))
+             ((7) (grid-sink (at xs i) "t" "0"))
+             ((8) (grid-sink (at xs i) "nil" "5"))
+             (else (grid-sink (at xs i) "nil" "(vec 1 2)")))))))
+  (def grid-size () -> i64
+    (fx+ (fx+ (len (holders)) (len (users)))
+      (fx+ (fx* 2 (fx+ (len (carries)) (len (shapes)))) (fx+ (len (int-sinks)) (fx+ (fx* 3 (len (eq-sinks))) (len (heap-sinks))))))))
