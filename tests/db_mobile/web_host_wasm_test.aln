@@ -37,7 +37,8 @@
     "  (let* ((n (fx+ 122 pad)) (end (fx+ 80 n)) (ft (ffi-ptr-add b end)))\n"
     "    (ffi-zeroize! b 512) (u32s! b 0 (list 1397572673 ver 2)) (ffi-write-u64 b 64 n)\n"
     "    (u32s! b 80 (list 1397900353 2 2 38 86 14 1129530433 1))\n"
-    "    (u32s! b 118 (list 1 0 1 86 94 104 tid2 0 1 104 112 122)) (table! b 86) (table! b 104)\n"
+    "    (u32s! b 118 (list 1 0 1 86 94 104 0 0 1 104 112 122)) (ffi-write-u64 b 142 tid2)\n"
+    "    (table! b 86) (table! b 104)\n"
     "    (if (fx= ver 1) (let ((c (crc! b end))) (wc/write-u32-le! b end c) c)\n"
     "      (let* ((_ (u32s! ft 0 (list 1112360001 65536 1 0 (crc! (ffi-ptr-add b 80) n))))\n"
     "             (c (wc/web-crc32c-update (crc! b 80) ft 20)))\n"
@@ -47,10 +48,12 @@
     "  (if (not (fx= rc 1)) rc\n"
     "    (pull st b rq (wg/web-seg-verify-step st (ffi-ptr-add b (ffi-read-u32 rq 0))\n"
     "                                          (ffi-read-u32 rq 4) rq))))\n"
-    "(def- verify ((st int) (b int) (rq int) (ver i64) (tid2 i64) (pad i64) (flip i64)) -> i64\n"
-    "    !ffi\n"
-    "  (let ((c (fxxor (seg! b ver tid2 pad) flip)) (n (fx+ (if (fx= ver 1) 206 226) pad)))\n"
-    "    (pull st b rq (wg/web-seg-verify-init st n c 2 ver 0 rq))))\n"))
+    ;; Flip the manifest and on-disk checksums independently after constructing a valid segment.
+    "(def- verify ((st int) (b int) (rq int) (ver i64) (tid2 i64) (pad i64)\n"
+    "              (manifest-flip i64) (file-flip i64)) -> i64 !ffi\n"
+    "  (let ((c (seg! b ver tid2 pad)) (n (fx+ (if (fx= ver 1) 206 226) pad)))\n"
+    "    (wc/write-u32-le! b (fx- n 4) (fxxor c file-flip))\n"
+    "    (pull st b rq (wg/web-seg-verify-init st n (fxxor c manifest-flip) 2 ver 0 rq))))\n"))
 
 ;; Driver helpers for the planners, then one line per check: label, accepted case, refused case.
 (def- pair-driver-src () -> str
@@ -59,8 +62,8 @@
     "  (if (null xs) (progn (print (cat label acc)) 0)\n"
     "    (show label (cdr xs) (cat acc \" \" (str (car xs))))))\n"
     ;; Planned window: return code, required LSN, end LSN, and whether the end is the recorded one.
-    "(def- window ((o int) (cur-end i64)) -> (list i64) !ffi\n"
-    "  (let ((rc (ws/web-plan-seal-log-window 1 cur-end 50 100 o 20)))\n"
+    "(def- window ((o int) (cur-end i64) (next-first i64)) -> (list i64) !ffi\n"
+    "  (let ((rc (ws/web-plan-seal-log-window 1 cur-end next-first 100 o 20)))\n"
     "    (list rc (ffi-read-i64-fx o 0) (ffi-read-i64-fx o 8) (ffi-read-u32 o 16))))\n"
     ;; Gate as return code, mode and class when only .stable decodes, on a power-safe adapter.
     "(def- gate ((b int) (o int) (stable i64)) -> (list i64) !ffi\n"
@@ -73,33 +76,58 @@
     "  (ffi-zeroize! b 12) (ffi-write-u8 b 0 state) (ffi-zeroize! o 32)\n"
     "  (let ((rc (wo/web-opfs-plan-lifecycle 1 1 1 b 12 0 0 0 t o 128)))\n"
     "    (list rc (ffi-read-u32 o 0) (ffi-read-u8 o 16))))\n"
-    ;; Prefix of WAL action act at log sequence 7: reply length, format override, next sequence.
-    "(def- wal-prefix ((b int) (o int) (st int) (act i64)) -> (list i64) !ffi\n"
+    ;; Prefix of a WAL action: reply length, format override, and next sequence.
+    "(def- wal-prefix ((b int) (o int) (st int) (act i64) (seq i64)) -> (list i64) !ffi\n"
     "  (ffi-zeroize! o 32)\n"
-    "  (let ((rc (wctl/web-ctl 55 b (w-int b (w-int b (w-list b 0 2) act) 7) st o 128)))\n"
+    "  (let ((rc (wctl/web-ctl 55 b (w-int b (w-int b (w-list b 0 2) act) seq) st o 128)))\n"
     "    (list rc (ffi-read-i64-fx o 6) (ffi-read-i64-fx o 15))))\n"
     "(def xa-cli-main () -> i64 (!io !ffi)\n"
     "  (let* ((st (ffi-alloc-buf 4608)) (b (ffi-alloc-buf 512)) (o (ffi-alloc-buf 128)))\n"
-    "    (show \"v1-manifest-crc\" (list (verify st b o 1 2 0 0) (verify st b o 1 2 0 1)) \"\")\n"
-    "    (show \"v2-manifest-crc\" (list (verify st b o 2 2 0 0) (verify st b o 2 2 0 1)) \"\")\n"
-    "    (show \"repeated-table-id\" (list (verify st b o 1 9 0 0) (verify st b o 1 1 0 0)) \"\")\n"
-    "    (show \"unowned-row-bytes\" (list (verify st b o 2 9 0 0) (verify st b o 2 9 2 0)) \"\")\n"
-    "    (show \"window-recorded-end\" (append (window o 49) (window o 40)) \"\")\n"
+    "    (show \"v1-manifest-crc\"\n"
+    "          (list (verify st b o 1 2 0 0 0) (verify st b o 1 2 0 1 0)) \"\")\n"
+    "    (show \"v2-manifest-crc\"\n"
+    "          (list (verify st b o 2 2 0 0 0) (verify st b o 2 2 0 1 0)) \"\")\n"
+    "    (show \"v1-trailer-crc\"\n"
+    "          (list (verify st b o 1 2 0 0 0) (verify st b o 1 2 0 0 1)) \"\")\n"
+    "    (show \"v2-footer-crc\"\n"
+    "          (list (verify st b o 2 2 0 0 0) (verify st b o 2 2 0 0 1)) \"\")\n"
+    "    (show \"repeated-table-id\"\n"
+    "          (list (verify st b o 1 9 0 0 0) (verify st b o 1 1 0 0 0)) \"\")\n"
+    "    (show \"table-id-limit\"\n"
+    "          (list (verify st b o 1 2147483647 0 0 0) (verify st b o 1 2147483648 0 0 0)) \"\")\n"
+    "    (show \"unowned-row-bytes\"\n"
+    "          (list (verify st b o 2 9 0 0 0) (verify st b o 2 9 2 0 0)) \"\")\n"
+    "    (show \"window-recorded-end\" (append (window o 49 50) (window o 40 50)) \"\")\n"
+    "    (show \"window-zero-end\" (window o 0 1) \"\")\n"
+    "    (show \"window-past-end\" (window o 50 50) \"\")\n"
     "    (show \"gate-stable-only\" (append (gate b o 0) (gate b o 257)) \"\")\n"
     "    (show \"open-corrupt-edition\" (append (open-plan b o 2) (open-plan b o 4)) \"\")\n"
-    "    (show \"wal-action-range\" (append (wal-prefix b o st 2) (wal-prefix b o st 3)) \"\")\n"
+    "    (show \"wal-action-range\"\n"
+    "          (append (wal-prefix b o st 2 7) (wal-prefix b o st 3 7)) \"\")\n"
+    "    (show \"wal-action-zero\" (wal-prefix b o st 0 7) \"\")\n"
+    "    (show \"wal-sequence-limit\" (append (wal-prefix b o st 2 1152921504606846974)\n"
+    "                                       (wal-prefix b o st 2 1152921504606846975)) \"\")\n"
+    "    (show \"wal-format-override\" (wal-prefix b o st 1 7) \"\")\n"
     "    (ffi-free-buf st 4608) (ffi-free-buf b 512) (ffi-free-buf o 128) 0))\n"))
 
 ;; Expected driver output. An accepted segment ends on the end-of-file probe (2).
 (def- pair-lines () -> (list str)
   (list "v1-manifest-crc 2 -3"
         "v2-manifest-crc 2 -4"
+        "v1-trailer-crc 2 -3"
+        "v2-footer-crc 2 -4"
         "repeated-table-id 2 -7"
+        "table-id-limit 2 -7"
         "unowned-row-bytes 2 -10"
         "window-recorded-end 0 49 49 1 0 49 49 0"
+        "window-zero-end 0 0 0 0"
+        "window-past-end 0 49 49 0"
         "gate-stable-only 0 0 0 0 2 2"
         "open-corrupt-edition 24 1 7 -4 0 0"
-        "wal-action-range 23 2 8 -1 0 0"))
+        "wal-action-range 23 2 8 -1 0 0"
+        "wal-action-zero -1 0 0"
+        "wal-sequence-limit 23 2 1152921504606846975 -1 0 0"
+        "wal-format-override 23 0 8"))
 
 ;; Compare the driver's lines with the expected ones and report the first that differs.
 (def- check-lines ((tier str) (got (list str)) (want (list str))) -> i64 !io
@@ -108,8 +136,8 @@
     ((and (not (null got)) (not (null want)) (equal (car got) (car want)))
      (check-lines tier (cdr got) (cdr want)))
     (t (print-err (cat "[FAIL] web_host_wasm_test pairs " tier ": want \""
-                       (if (null want) "" (car want)) "\", got \""
-                       (if (null got) "" (car got)) "\"")) 1)))
+                       (if (null want) "<end of output>" (car want)) "\", got \""
+                       (if (null got) "<end of output>" (car got)) "\"")) 1)))
 
 ;; Minimal Node loader for a wasm32-wasi program.
 (def- wasi-loader-src () -> str
@@ -131,9 +159,9 @@
     (if (not (fx= (at b 0) 0))
       (progn (print-err (cat "[FAIL] web_host_wasm_test pairs " tier " build: " (at b 1) (at b 2)))
              1)
-      (let ((r (sh/exec-cmd (append pre (list out)) "")))
+      (let ((r (sh/exec-timeout 60 nil (append pre (list out)) "")))
         (if (fx= (at r 0) 0)
-          (check-lines tier (s/split-lines (s/trim (at r 1))) (pair-lines))
+          (check-lines tier (s/split-lines (at r 1)) (pair-lines))
           (progn
             (print-err (cat "[FAIL] web_host_wasm_test pairs " tier " run: " (at r 1) (at r 2)))
             1))))))
