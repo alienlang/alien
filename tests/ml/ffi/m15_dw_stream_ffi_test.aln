@@ -103,6 +103,13 @@
              (if mach-o "" ".section .note.GNU-stack,\"\",%progbits\n")))
       (if (run-step! "assemble the x8 entry stubs" (append (env-cc e) (list "-c" src "-o" obj)) nil nil) (list obj) (list "")))))
 
+;; Keeps DT_NEEDED for the runtime shared library under Linux linkers that default to --as-needed,
+;; because dw_native resolves rt_dw_* symbols via dlsym(RTLD_DEFAULT, ...).
+(def- keep-rt-link ((e Env) (rt-link (list str))) -> (list str)
+  (if (env-darwin e)
+    rt-link
+    (append (list "-Wl,--no-as-needed") (append rt-link (list "-Wl,--as-needed")))))
+
 ;; Builds libdw_abi_shim against the runtime in rt-dir.
 (def- build-shim! ((e Env) (stubs (list str)) (rt-link (list str)) (rt-dir str)) -> bool (!io !fs-ro !exec)
   (let* ((shim-o (in-tmp e "abi_shim.o")) (custom-o (in-tmp e "custom_source.o"))
@@ -115,7 +122,8 @@
                         (append (list shim-o custom-o)
                                 (append stubs
                                         (append (signature-flags e (read-file custom-o) 0)
-                                                (append rt-link (list (cat "-Wl,-rpath," rt-dir) "-o" so "-pthread" "-ldl" "-lm"))))))))))
+                                                (append (keep-rt-link e rt-link)
+                                                        (list (cat "-Wl,-rpath," rt-dir) "-o" so "-pthread" "-ldl" "-lm"))))))))))
 
 ;; Compiles rt_dw_stream.c with debug information to obj.
 (def- compile-rt! ((e Env) (ptx-cppf (list str)) (obj str)) -> bool (!io !exec)
@@ -214,7 +222,7 @@
                     nil nil)
          (link! e "Pure-Alien m15_dw_stream_cabi_test"
                 (append (list obj (cat "-L" (env-tmp e)) "-ldw_abi_shim")
-                        (append rt-link
+                        (append (keep-rt-link e rt-link)
                                 (list (cat "-Wl,-rpath," (env-tmp e)) (cat "-Wl,-rpath," rt-dir) "-pthread" "-ldl" "-lm" "-o" bin))))
          (run-step! "run Pure-Alien m15_dw_stream_cabi_test" (list bin) (list (cons "DW_TEST_TMPDIR" (env-tmp e))) t))))
 
