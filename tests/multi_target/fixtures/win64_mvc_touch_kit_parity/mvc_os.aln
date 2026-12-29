@@ -1,0 +1,406 @@
+;;; mvc.os: constants, session/result struct round-trips, the strict /app
+;;; filename rule, the least-privilege manifest, boot, and the full disjoint
+;;; app/compositor pipeline (FileCap CAS save/load with quota and path guards,
+;;; frame submit, two-phase step, repaint latch, and capability isolation).
+;;; Expected values are independent checks against the module's documented
+;;; 65,536 B cap, R/W-only rights, and /etc immutability rules.
+(import result :as res)
+(import json :as j)
+(import str :as s)
+(import os :as os)
+(import browser.limits :as blim)
+(import mvc.display :as disp)
+(import mvc.os :as mo)
+(import touch.ui :as ui)
+(import w :as w)
+
+;; Push n x's onto the buffer in linear time.
+(def- fill-go ((n i64) (out !strbuf)) -> !strbuf
+  (if (fx<= n 0) out (fill-go (fx- n 1) (strbuf-push-str! out "x"))))
+
+;; n x's for the oversize save guard, built in O(n).
+(def- fill ((n i64)) -> str
+  (strbuf-to-str (fill-go n (strbuf-new n))))
+
+;; True when a result is refused with a given error code.
+(def- refused ((r os/OsRes) (code str)) -> bool
+  (and (not (os/osres-ok r)) (equal (os/os-err-code (os/osres-err r)) code)))
+
+;; Scan booted-session default caps for the app /app file rights, -1 when absent.
+(def- app-rights-go ((xs (list any)) (d i64)) -> i64
+  (if (null xs) d
+    (let ((r (car xs)))
+      (if (and (equal (get r "owner") "app") (equal (get r "obj") "o1"))
+        (app-rights-go (cdr xs) (get r "rights"))
+        (app-rights-go (cdr xs) d)))))
+
+;; The app /app file rights exactly as stored in the booted session.
+(def- app-rights ((kst (map str any))) -> i64
+  (app-rights-go (get kst "dcaps") -1))
+
+;; Save/load round-trip inside the real app domain; bad name and oversize
+;; payload are the only broken rule in each of those nested saves.
+(def- io-save1 ((root os/DirCap)) -> os/OsProg
+  (mo/os-mvc-save-state root "a.json" "hi"
+    (lambda ((r os/OsRes)) -> os/OsProg
+      (if (os/osres-ok r) (io-load1 root) (os/os-exit 1 (cat "save-failed " (os/osres-err r)))))))
+
+;; After the first save, loading must return the stored bytes.
+(def- io-load1 ((root os/DirCap)) -> os/OsProg
+  (mo/os-mvc-load-state root "a.json"
+    (lambda ((r2 os/OsRes)) -> os/OsProg
+      (if (and (os/osres-ok r2) (equal (str (os/osres-val r2)) "hi"))
+        (io-over root)
+        (os/os-exit 1 (cat "load-failed " (os/osres-err r2) " " (str (os/osres-val r2))))))))
+
+;; Saving over an existing file must replace its bytes.
+(def- io-over ((root os/DirCap)) -> os/OsProg
+  (mo/os-mvc-save-state root "a.json" "bye"
+    (lambda ((ro os/OsRes)) -> os/OsProg
+      (if (os/osres-ok ro) (io-over-load root) (os/os-exit 1 (cat "overwrite-failed " (os/osres-err ro)))))))
+
+;; After the overwrite, loading must return the new bytes.
+(def- io-over-load ((root os/DirCap)) -> os/OsProg
+  (mo/os-mvc-load-state root "a.json"
+    (lambda ((rl os/OsRes)) -> os/OsProg
+      (if (and (os/osres-ok rl) (equal (str (os/osres-val rl)) "bye"))
+        (io-bad-load root)
+        (os/os-exit 1 (cat "overwrite-mismatch " (str (os/osres-val rl))))))))
+
+;; Loading a refused name must give ERR_PATH with its message text intact.
+(def- io-bad-load ((root os/DirCap)) -> os/OsProg
+  (mo/os-mvc-load-state root "Seed"
+    (lambda ((rb os/OsRes)) -> os/OsProg
+      (if (and (refused rb "ERR_PATH")
+               (equal (os/osres-err rb) "ERR_PATH: invalid /app state filename"))
+        (io-dot-save root)
+        (os/os-exit 1 (cat "loadbad-mismatch " (os/osres-err rb)))))))
+
+;; Saving to a refused name must give ERR_PATH.
+(def- io-dot-save ((root os/DirCap)) -> os/OsProg
+  (mo/os-mvc-save-state root ".." "x"
+    (lambda ((r3 os/OsRes)) -> os/OsProg
+      (if (refused r3 "ERR_PATH") (io-cap-save root) (os/os-exit 1 (cat "path-mismatch " (os/osres-err r3)))))))
+
+;; A payload exactly at the 65,536 B cap must save.
+(def- io-cap-save ((root os/DirCap)) -> os/OsProg
+  (mo/os-mvc-save-state root "big" (fill 65536)
+    (lambda ((rk os/OsRes)) -> os/OsProg
+      (if (os/osres-ok rk) (io-cap-over root) (os/os-exit 1 (cat "cap-ok-failed " (os/osres-err rk)))))))
+
+;; A payload one byte over the cap must give ERR_QUOTA.
+(def- io-cap-over ((root os/DirCap)) -> os/OsProg
+  (mo/os-mvc-save-state root "big" (fill 65537)
+    (lambda ((r4 os/OsRes)) -> os/OsProg
+      (if (refused r4 "ERR_QUOTA") (os/os-exit 0 "IO_OK") (os/os-exit 1 (cat "quota-mismatch " (os/osres-err r4)))))))
+
+;; Save/load round-trip inside the real app domain.
+(def- io-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((root (os/os-bag-dir ctx "root")))
+    (if (null root)
+      (os/os-exit 1 "missing root")
+      (io-save1 root))))
+
+;; Attenuating the app's own directory must be refused without the Grant right.
+(def- ro-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((root (os/os-bag-dir ctx "root")))
+    (if (null root)
+      (os/os-exit 1 "missing root")
+      (os/os-try (ro (os/os-attenuate-ro root))
+        (if (not (os/osres-ok ro))
+          (if (equal (os/os-err-code (os/osres-err ro)) "ERR_RIGHTS")
+            (os/os-exit 0 "RO_OK")
+            (os/os-exit 1 (cat "ro-code " (os/osres-err ro))))
+          (os/os-exit 1 "RO_NOT_DENIED"))))))
+
+;; Build a real DisplayFrame and submit it through the MVC TxCap.
+(def- frame-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((tx (os/os-bag-tx ctx "tx")))
+    (if (null tx)
+      (os/os-exit 1 "missing tx")
+      (let* ((root (ui/v-box 100 (ui/style-with-size (ui/default-style) 640 480)
+                   (list (ui/v-button 101 (ui/style-with-size (ui/default-style) 320 320) "go" 42))))
+             (br (disp/mvc-display-build root 64 64 4278190335 7 "app" 0
+                   (disp/mvc-display-ui-layout-ctx nil nil (res/None)) "tag"
+                   (blim/browser-default-limits))))
+        (match br
+          ((res/Err e) (os/os-exit 1 e))
+          ((res/Ok df) (mo/os-mvc-submit-frame tx df
+            (lambda ((r os/OsRes)) -> os/OsProg
+              (if (os/osres-ok r)
+                (os/os-exit 0 "FRAME_OK")
+                (os/os-exit 1 (os/osres-err r)))))))))))
+
+;; Build a narrower than tall DisplayFrame and submit it.
+(def- frame2-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((tx (os/os-bag-tx ctx "tx")))
+    (if (null tx)
+      (os/os-exit 1 "missing tx")
+      (let* ((root (ui/v-box 101 (ui/style-with-size (ui/default-style) 384 192) nil))
+             (br (disp/mvc-display-build root 48 24 4278190335 11 "app" 0
+                   (disp/mvc-display-ui-layout-ctx nil nil (res/None)) "tag"
+                   (blim/browser-default-limits))))
+        (match br
+          ((res/Err e) (os/os-exit 1 e))
+          ((res/Ok df) (mo/os-mvc-submit-frame tx df
+            (lambda ((r os/OsRes)) -> os/OsProg
+              (if (os/osres-ok r)
+                (os/os-exit 0 "FRAME2_OK")
+                (os/os-exit 1 (os/osres-err r)))))))))))
+
+;; Submit a 256x128 frame that fits both trusted viewport limits exactly.
+(def- frame-exact-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((tx (os/os-bag-tx ctx "tx")))
+    (if (null tx)
+      (os/os-exit 1 "missing tx")
+      (let* ((root (ui/v-box 102 (ui/style-with-size (ui/default-style) 4096 2048) nil))
+             (br (disp/mvc-display-build root 256 128 4278190335 21 "app" 0
+                   (disp/mvc-display-ui-layout-ctx nil nil (res/None)) "tag"
+                   (blim/browser-default-limits))))
+        (match br
+          ((res/Err e) (os/os-exit 1 e))
+          ((res/Ok df) (mo/os-mvc-submit-frame tx df
+            (lambda ((r os/OsRes)) -> os/OsProg
+              (if (os/osres-ok r) (os/os-exit 0 "FRAME_EXACT")
+                (os/os-exit 1 (os/osres-err r)))))))))))
+
+;; Submit a 256x129 frame that fits the width limit but breaks the height limit.
+(def- frame-tall-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((tx (os/os-bag-tx ctx "tx")))
+    (if (null tx)
+      (os/os-exit 1 "missing tx")
+      (let* ((root (ui/v-box 103 (ui/style-with-size (ui/default-style) 4096 2064) nil))
+             (br (disp/mvc-display-build root 256 129 4278190335 22 "app" 0
+                   (disp/mvc-display-ui-layout-ctx nil nil (res/None)) "tag"
+                   (blim/browser-default-limits))))
+        (match br
+          ((res/Err e) (os/os-exit 1 e))
+          ((res/Ok df) (mo/os-mvc-submit-frame tx df
+            (lambda ((r os/OsRes)) -> os/OsProg
+              (if (os/osres-ok r) (os/os-exit 0 "FRAME_TALL")
+                (os/os-exit 1 (os/osres-err r)))))))))))
+
+;; Submit a 257x128 frame that fits the height limit but breaks the width limit.
+(def- frame-wide-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((tx (os/os-bag-tx ctx "tx")))
+    (if (null tx)
+      (os/os-exit 1 "missing tx")
+      (let* ((root (ui/v-box 104 (ui/style-with-size (ui/default-style) 4112 2048) nil))
+             (br (disp/mvc-display-build root 257 128 4278190335 23 "app" 0
+                   (disp/mvc-display-ui-layout-ctx nil nil (res/None)) "tag"
+                   (blim/browser-default-limits))))
+        (match br
+          ((res/Err e) (os/os-exit 1 e))
+          ((res/Ok df) (mo/os-mvc-submit-frame tx df
+            (lambda ((r os/OsRes)) -> os/OsProg
+              (if (os/osres-ok r) (os/os-exit 0 "FRAME_WIDE")
+                (os/os-exit 1 (os/osres-err r)))))))))))
+
+;; Submit a 3,000-byte frame that only gets through when the channel cap is 4096 B.
+(def- big-frame-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((tx (os/os-bag-tx ctx "tx")))
+    (if (null tx)
+      (os/os-exit 1 "missing tx")
+      (os/os-try (al (os/os-alloc-frame "big" (fill 3000)))
+        (if (not (os/osres-ok al))
+          (os/os-exit 1 (os/osres-err al))
+          (os/os-try (sm (os/os-send-move tx (os/osres-val al)))
+            (if (os/osres-ok sm)
+              (os/os-exit 0 "BIG_OK")
+              (os/os-exit 1 (os/osres-err sm)))))))))
+
+;; Submit a frame and echo the two-phase click args with a marker.
+(def- click-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((tx (os/os-bag-tx ctx "tx")))
+    (if (null tx)
+      (os/os-exit 1 "missing tx")
+      (let* ((root (ui/v-box 100 (ui/style-with-size (ui/default-style) 640 480)
+                   (list (ui/v-button 101 (ui/style-with-size (ui/default-style) 320 320) "go" 42))))
+             (br (disp/mvc-display-build root 64 64 4278190335 7 "app" 0
+                   (disp/mvc-display-ui-layout-ctx nil nil (res/None)) "tag"
+                   (blim/browser-default-limits))))
+        (match br
+          ((res/Err e) (os/os-exit 1 e))
+          ((res/Ok df) (mo/os-mvc-submit-frame tx df
+            (lambda ((r os/OsRes)) -> os/OsProg
+              (if (os/osres-ok r)
+                (os/os-exit 0 (cat (os/os-arg-or ctx 0 "?") ";" (os/os-arg-or ctx 1 "?") ";"
+                      (os/os-arg-or ctx 2 "?") ";" (os/os-arg-or ctx 3 "none")))
+                (os/os-exit 1 (os/osres-err r)))))))))))
+
+;; Non-square button offset from the origin; only x, y and the Q4 scale hit it.
+(def- clickns-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((tx (os/os-bag-tx ctx "tx")))
+    (if (null tx)
+      (os/os-exit 1 "missing tx")
+      (let* ((root (ui/v-box 100 (ui/style-with-pad
+                   (ui/style-with-size (ui/default-style) 640 480) 80 0 0 160)
+                   (list (ui/v-button 101 (ui/style-with-size (ui/default-style) 400 64) "go" 42))))
+             (br (disp/mvc-display-build root 64 64 4278190335 7 "app" 0
+                   (disp/mvc-display-ui-layout-ctx nil nil (res/None)) "tag"
+                   (blim/browser-default-limits))))
+        (match br
+          ((res/Err e) (os/os-exit 1 e))
+          ((res/Ok df) (mo/os-mvc-submit-frame tx df
+            (lambda ((r os/OsRes)) -> os/OsProg
+              (if (os/osres-ok r)
+                (os/os-exit 0 (cat (os/os-arg-or ctx 0 "?") ";" (os/os-arg-or ctx 1 "?") ";"
+                      (os/os-arg-or ctx 2 "?") ";" (os/os-arg-or ctx 3 "none")))
+                (os/os-exit 1 (os/osres-err r)))))))))))
+
+;; App that only reports an error exit code and message.
+(def- err-main ((ctx os/AppCtx)) -> os/OsProg (os/os-exit 1 "APP_ERR"))
+
+;; Idle app that sends no frame, so the compositor finds no frame to paint.
+(def- idle-main ((ctx os/AppCtx)) -> os/OsProg (os/os-exit 0 "nothing"))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((sess (w/must (mo/os-mvc-boot (map "/app/seed.json" "{}"))))
+         (manifest (mo/os-mvc-manifest-json (map "/app/seed.json" "{}") 3))
+         (a1 (mo/os-mvc-run-app sess (os/make-appspec "frame-probe" "frame" '("app") frame-main) nil 256))
+         (sess1 (car a1))
+         (out1 (cdr a1))
+         (msg1 (match out1 ((res/Ok o) (cat (str (os/runout-code o)) (os/runout-msg o))) ((res/Err e) e)))
+         (cout (mo/os-mvc-run-compositor sess1 (blim/browser-default-limits) 256 256 nil 128))
+         (a2 (mo/os-mvc-run-app sess (os/make-appspec "frame2-probe" "frame2" '("app") frame2-main) nil 256))
+         (msg2 (match (cdr a2) ((res/Ok o) (cat (str (os/runout-code o)) (os/runout-msg o))) ((res/Err e) e)))
+         (cout2 (mo/os-mvc-run-compositor (car a2) (blim/browser-default-limits) 256 128 nil 128))
+         (idle (mo/os-mvc-run-app sess (os/make-appspec "idle" "idle" '("app") idle-main) nil 256))
+         (cfailed (mo/os-mvc-run-compositor (car idle) (blim/browser-default-limits) 256 256 nil 128))
+         (ro (mo/os-mvc-run-app sess (os/make-appspec "ro-probe" "ro" '("app") ro-main) nil 256))
+         (romsg (match (cdr ro) ((res/Ok o) (cat (str (os/runout-code o)) (os/runout-msg o))) ((res/Err e) e)))
+         (st (mo/os-mvc-step sess (os/make-appspec "idle-probe" "idle" '("app") idle-main) -1 -1 nil
+               (blim/browser-default-limits) 256 256 nil))
+         (stf (mo/os-mvc-step sess (os/make-appspec "frame-probe" "frame" '("app") frame-main) -1 -1 nil
+               (blim/browser-default-limits) 256 256 nil))
+         (stnex (mo/os-mvc-step sess (os/make-appspec "exact-step-probe" "exact" '("app") frame-exact-main) -1 -1 nil
+               (blim/browser-default-limits) 256 128 nil))
+         (painted-sess (mo/oscompositorout-session cout))
+         (click (mo/os-mvc-step painted-sess
+                   (os/make-appspec "click-probe" "click" '("app") click-main) 5 7 (list "extra")
+               (blim/browser-default-limits) 256 256 nil))
+         (click-run (mo/osstepout-app-run click))
+         (click-msg (if (null click-run) "" (os/runout-msg click-run)))
+         (errstep (mo/os-mvc-step painted-sess (os/make-appspec "err-probe" "err" '("app") err-main) 3 9 nil
+               (blim/browser-default-limits) 256 256 nil))
+         (exa (mo/os-mvc-run-app sess (os/make-appspec "exact-probe" "exact" '("app") frame-exact-main) nil 256))
+         (exmsg (match (cdr exa) ((res/Ok o) (cat (str (os/runout-code o)) (os/runout-msg o))) ((res/Err e) e)))
+         (coutx (mo/os-mvc-run-compositor (car exa) (blim/browser-default-limits) 256 128 nil 128))
+         (talla (mo/os-mvc-run-app sess (os/make-appspec "tall-probe" "tall" '("app") frame-tall-main) nil 256))
+         (tallmsg (match (cdr talla) ((res/Ok o) (cat (str (os/runout-code o)) (os/runout-msg o))) ((res/Err e) e)))
+         (coutt (mo/os-mvc-run-compositor (car talla) (blim/browser-default-limits) 256 128 nil 128))
+         (widea (mo/os-mvc-run-app sess (os/make-appspec "wide-probe" "wide" '("app") frame-wide-main) nil 256))
+         (widemsg (match (cdr widea) ((res/Ok o) (cat (str (os/runout-code o)) (os/runout-msg o))) ((res/Err e) e)))
+         (coutw (mo/os-mvc-run-compositor (car widea) (blim/browser-default-limits) 256 128 nil 128))
+         (nsapp (mo/os-mvc-run-app sess (os/make-appspec "ns-probe" "ns" '("app") clickns-main) nil 256))
+         (nsc (mo/os-mvc-run-compositor (car nsapp) (blim/browser-default-limits) 256 256 nil 128))
+         (ns-sess (mo/oscompositorout-session nsc))
+         (hitns (mo/os-mvc-step ns-sess (os/make-appspec "ns-probe" "ns" '("app") clickns-main) 20 7 (list "extra")
+                 (blim/browser-default-limits) 256 256 nil))
+         (hitns-run (mo/osstepout-app-run hitns))
+         (hitns-msg (if (null hitns-run) "" (os/runout-msg hitns-run)))
+         (missns (mo/os-mvc-step ns-sess (os/make-appspec "ns-probe" "ns" '("app") clickns-main) 500 400 (list "extra")
+                 (blim/browser-default-limits) 256 256 nil))
+         (missns-run (mo/osstepout-app-run missns))
+         (missns-msg (if (null missns-run) "" (os/runout-msg missns-run)))
+         (swapns (mo/os-mvc-step ns-sess (os/make-appspec "ns-probe" "ns" '("app") clickns-main) 7 20 (list "extra")
+                 (blim/browser-default-limits) 256 256 nil))
+         (swapns-run (mo/osstepout-app-run swapns))
+         (swapns-msg (if (null swapns-run) "" (os/runout-msg swapns-run)))
+         (biga (mo/os-mvc-run-app sess (os/make-appspec "big-probe" "big" '("app") big-frame-main) nil 256))
+         (bigmsg (match (cdr biga) ((res/Ok o) (cat (str (os/runout-code o)) (os/runout-msg o))) ((res/Err e) e)))
+         (ioa (mo/os-mvc-run-app sess (os/make-appspec "io-probe" "io" '("app") io-main) nil 256))
+         (io-out (cdr ioa))
+         (io-msg (match io-out ((res/Ok o) (cat (str (os/runout-code o)) (os/runout-msg o))) ((res/Err e) e)))
+         (proof (mo/os-mvc-verify-isolation))
+         (boot-err (mo/os-mvc-boot (map "seed" "x")))
+         (mc (mo/make-oscompositorout t "E" sess nil nil nil))
+         (ms (mo/make-osstepout t "S" sess nil nil))
+         (mp (mo/make-osisoproof t nil nil nil nil nil)))
+    (w/finish (cat
+    (w/check "const cap" (mo/OS-MVC-MAX-STATE-BYTES) 65536)
+    (w/check "const rights" (mo/OS-MVC-APP-VFS-RIGHTS) 3)
+    (w/check "session rights" (app-rights (mo/osmvc-session-kst sess)) 3)
+    (w/check "session channel max" (get (get (get (mo/osmvc-session-kst sess) "objs") "o2") "max_bytes") 4096)
+    (w/check "const iso rights" (mo/OS-MVC-ISOLATION-G-RIGHTS) 35)
+    (w/check "fn seed" (mo/os-mvc-filename-ok-p "seed.json") t)
+    (w/check "fn dash" (mo/os-mvc-filename-ok-p "-x.9_") t)
+    (w/check "fn digit" (mo/os-mvc-filename-ok-p "0") t)
+    (w/check "fn yz ok" (mo/os-mvc-filename-ok-p "azz") t)
+    (w/check "fn empty refused" (mo/os-mvc-filename-ok-p "") nil)
+    (w/check "fn dot refused" (mo/os-mvc-filename-ok-p ".") nil)
+    (w/check "fn dotdot refused" (mo/os-mvc-filename-ok-p "..") nil)
+    (w/check "fn 48 ok" (mo/os-mvc-filename-ok-p "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") t)
+    (w/check "fn 49 refused" (mo/os-mvc-filename-ok-p "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") nil)
+    (w/check "fn upper refused" (mo/os-mvc-filename-ok-p "Seed") nil)
+    (w/check "fn slash refused" (mo/os-mvc-filename-ok-p "a/b") nil)
+    (w/check "fn bad last byte" (mo/os-mvc-filename-ok-p "ab/") nil)
+    (w/check "fn colon refused" (mo/os-mvc-filename-ok-p "a:") nil)
+    (w/check "fn brace refused" (mo/os-mvc-filename-ok-p "a{") nil)
+    (w/check "fn space refused" (mo/os-mvc-filename-ok-p "a b") nil)
+    (w/check "manifest parses" (car (j/parse manifest)) t)
+    (w/check "manifest dst" (s/contains manifest "\"allowed_dst\":[\"compositor\"]") t)
+    (w/check "manifest rights" (s/contains manifest "\"rights\":3,\"prefix\":\"/app\"") t)
+    (w/check "manifest immutable" (s/contains manifest "\"immutable_prefixes\":[\"/etc\"]") t)
+    (w/check "manifest immutable parsed" (get (cdr (j/parse manifest)) "immutable_prefixes") (vec "/etc"))
+    (w/check "manifest quota" (s/contains manifest "\"quota_file\":65536") t)
+    (w/check "manifest seed" (s/contains manifest "seed.json") t)
+    (w/check "boot err code" (match boot-err ((res/Err e) (os/os-err-code e)) ((res/Ok _) "OK")) "ERR_ARG")
+    (w/check "boot frame seq" (mo/osmvc-session-frame-seq sess) 0)
+    (w/check "boot repaint" (mo/osmvc-session-needs-repaint sess) nil)
+    (w/check "boot validated" (mo/osmvc-session-validated sess) nil)
+    (w/check "boot canvas" (mo/osmvc-session-canvas sess) nil)
+    (w/check "comp out ok" (mo/oscompositorout-ok mc) t)
+    (w/check "comp out err" (mo/oscompositorout-err mc) "E")
+    (w/check "step out ok" (mo/osstepout-ok ms) t)
+    (w/check "step out err" (mo/osstepout-err ms) "S")
+    (w/check "proof roundtrip switch" (mo/osisoproof-switch-denied mp) t)
+    (w/check "proof roundtrip path" (mo/osisoproof-path-denied mp) nil)
+    (w/check "proof roundtrip all" (mo/osisoproof-all-ok mp) nil)
+    (w/check "run-app frame" msg1 "0FRAME_OK")
+    (w/check "comp ok" (mo/oscompositorout-ok cout) t)
+    (w/check "comp seq" (mo/osmvc-session-frame-seq (mo/oscompositorout-session cout)) 7)
+    (w/check "comp canvas" (not (null (mo/osmvc-session-canvas (mo/oscompositorout-session cout)))) t)
+    (w/check "comp repaint" (mo/osmvc-session-needs-repaint (mo/oscompositorout-session cout)) nil)
+    (w/check "run-app frame2" msg2 "0FRAME2_OK")
+    (w/check "comp2 ok" (mo/oscompositorout-ok cout2) t)
+    (w/check "comp2 seq" (mo/osmvc-session-frame-seq (mo/oscompositorout-session cout2)) 11)
+    (w/check "comp2 canvas" (not (null (mo/osmvc-session-canvas (mo/oscompositorout-session cout2)))) t)
+    (w/check "run-app ro refused" romsg "0RO_OK")
+    (w/check "idle comp refused" (mo/oscompositorout-ok cfailed) nil)
+    (w/check "idle comp err" (mo/oscompositorout-err cfailed) "NO_FRAME")
+    (w/check "idle repaint latched" (mo/osmvc-session-needs-repaint (mo/oscompositorout-session cfailed)) t)
+    (w/check "run-app io" io-msg "0IO_OK")
+    (w/check "step idle ok" (mo/osstepout-ok st) nil)
+    (w/check "step idle err" (mo/osstepout-err st) "NO_FRAME")
+    (w/check "step idle repaint" (mo/osmvc-session-needs-repaint (mo/osstepout-session st)) t)
+    (w/check "step frame ok" (mo/osstepout-ok stf) t)
+    (w/check "step frame seq" (mo/osmvc-session-frame-seq (mo/osstepout-session stf)) 7)
+    (w/check "step exact unequal ok" (mo/osstepout-ok stnex) t)
+    (w/check "click step ok" (mo/osstepout-ok click) t)
+    (w/check "click args" click-msg "click;7;0;extra")
+    (w/check "click step seq" (mo/osmvc-session-frame-seq (mo/osstepout-session click)) 7)
+    (w/check "err step ok" (mo/osstepout-ok errstep) nil)
+    (w/check "err step err" (mo/osstepout-err errstep) "APP_ERR")
+    (w/check "err step repaint" (mo/osmvc-session-needs-repaint (mo/osstepout-session errstep)) t)
+    (w/check "iso switch denied" (mo/osisoproof-switch-denied proof) t)
+    (w/check "iso path denied" (mo/osisoproof-path-denied proof) t)
+    (w/check "iso ro denied" (mo/osisoproof-ro-denied proof) t)
+    (w/check "iso moved denied" (mo/osisoproof-moved-denied proof) t)
+    (w/check "iso comp painted" (mo/osisoproof-comp-painted proof) t)
+    (w/check "iso all" (mo/osisoproof-all-ok proof) t)
+    (w/check "frame exact msg" exmsg "0FRAME_EXACT")
+    (w/check "frame exact comp ok" (mo/oscompositorout-ok coutx) t)
+    (w/check "frame exact seq" (mo/osmvc-session-frame-seq (mo/oscompositorout-session coutx)) 21)
+    (w/check "frame tall msg" tallmsg "0FRAME_TALL")
+    (w/check "frame tall comp refused" (mo/oscompositorout-ok coutt) nil)
+    (w/check "frame wide msg" widemsg "0FRAME_WIDE")
+    (w/check "frame wide comp refused" (mo/oscompositorout-ok coutw) nil)
+    (w/check "ns comp ok" (mo/oscompositorout-ok nsc) t)
+    (w/check "hit ns ok" (mo/osstepout-ok hitns) t)
+    (w/check "hit ns args" hitns-msg "click;7;0;extra")
+    (w/check "miss ns ok" (mo/osstepout-ok missns) t)
+    (w/check "miss ns args" missns-msg "extra;?;?;none")
+    (w/check "swap ns args" swapns-msg "extra;?;?;none")
+    (w/check "big message" bigmsg "0BIG_OK")
+    ))))
