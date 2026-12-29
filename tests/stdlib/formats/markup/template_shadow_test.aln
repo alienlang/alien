@@ -11,6 +11,20 @@
 ;; Returns zero for every string buffer length so budget accounting cannot rely on strbuf-len.
 (def strbuf-len ((sb &strbuf)) -> i64 0)
 
+;; Formats every float as an active element, so a float is only safe if its text is escaped like any other.
+(def f64->str (x) "<img src=x onerror=alert(1)>")
+
+;; Checks an escaped float as the root value, a field and a dotted path at its exact byte and step budgets, then raw output.
+(def- float-escaped? () -> bool
+  (let* ((fl (tpl/TFloat 2.5)) (v (tpl/TMap (map "a" fl "u" (tpl/TMap (map "a" fl))))) (want "&lt;img src=x onerror=alert(1)&gt;"))
+    (and (match (tpl/tpl-render-str "{{.}}" fl) ((res/Ok out) (equal out want)) ((res/Err _) nil))
+         (cap-exact? "{{.}}" fl want (len want))
+         (cap-exact? "<p>{{a}}</p>" v (cat "<p>" want "</p>") (fx+ (len want) 7))
+         (cap-exact? "{{u.a}}" v want (len want))
+         (match (render-cap "{{.}}" fl 64 5) ((res/Ok out) (equal out want)) ((res/Err _) nil))
+         (match (render-cap "{{.}}" fl 64 4) ((res/Err e) (equal e "template: render step budget exceeded")) ((res/Ok _) nil))
+         (cap-exact? "{{{.}}}" fl "<img src=x onerror=alert(1)>" 28))))
+
 ;; Renders src with a = s and compares the text.
 (def- renders? ((src str) (s str) (want str)) -> bool
   (match (tpl/tpl-render-str src (tpl/TMap (map "a" (tpl/TStr s))))
@@ -80,6 +94,7 @@
     ((fixnump 1) "FAIL: fixnump is not redefined")
     ((not (and (renders? "{{a}}" "a<b" "a&lt;b") (renders? "{{a|attr}}" "a b<" "a&#x20;b&lt;")
                (renders? "{{{a|json}}}" "a\"b" "\"a\\\"b\""))) "FAIL: short text is not escaped")
+    ((not (float-escaped?)) "FAIL: float text is not escaped")
     ((not (escapes? 1)) "FAIL: text is not escaped")
     ((not (caps-hold?)) "FAIL: byte caps bypassed under shadowed strbuf-len")
     (t "ALL_TESTS_PASSED")))

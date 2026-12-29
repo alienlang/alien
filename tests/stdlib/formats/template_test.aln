@@ -14,6 +14,10 @@
   (match r ((res/Err s) (and (string-eq-at s 0 "template: ") (fx>= (string-find s reason 0) 0)))
     ((res/Ok _) nil)))
 
+;; Checks the whole text of a failure.
+(def- (exact-error? a) ((r (res/Result a str)) (want str)) -> bool
+  (match r ((res/Err e) (equal e want)) ((res/Ok _) nil)))
+
 ;; Compares a fixture's single-call render against its literal expectation.
 (def- render-check ((src str) (data tpl/TplVal) (expected str)) -> str
   (match (tpl/tpl-render-str src data)
@@ -137,7 +141,8 @@
       (check (error? (render-with "{{>a}}" v d cycle) "partial cycle") "cycle behind false block")
       (check (error? (render-with "{{#false}}{{>absent}}{{/false}}" v d (map)) "missing partial") "missing partial behind false block")
       (check (error? (render-with "{{>b}}{{>a}}" v (limits 100 100 10 100 1 nil) nested) "partial depth") "memoized longer chain")
-      (check (error? (render-with "{{#true}}{{>b}}{{/true}}" v (limits 100 100 2 100 2 nil) nested) "render nesting depth") "combined nesting")
+      (check (exact-error? (render-with "{{#true}}{{>b}}{{/true}}" v (limits 100 100 2 100 2 nil) nested) "template: render nesting depth exceeded")
+        "combined nesting")
       (check (error? (render-with "{{>b}}" v (limits 20 100 10 100 10 nil) nested) "source byte budget") "aggregate source bytes")
       (check (error? (render-with "{{>b}}" v (limits 100 100 10 2 10 nil) nested) "compile step budget") "aggregate compile steps")
       (check (error? (render-with "{{#true}}{{>p31}}{{/true}}" v deep bomb) "output byte budget") "output bomb in taken branch")
@@ -275,7 +280,8 @@
       (check (error? (render-with "{{missing|default:x}}" v strict (map)) "missing variable") "strict missing before defaults")
       (check (error? (render-with "{{../.}}" v strict (map)) "missing variable") "strict parent outside stack")
       (check (error? (tpl/tpl-compile-opts "abcd" (limits 3 100 2 100 1 nil)) "source byte budget") "source bytes")
-      (check (error? (tpl/tpl-compile-opts "{{#true}}{{#true}}{{/true}}{{/true}}" (limits 100 100 1 100 1 nil)) "nesting depth") "parse depth")
+      (check (exact-error? (tpl/tpl-compile-opts "{{#true}}{{#true}}{{/true}}{{/true}}" (limits 100 100 1 100 1 nil))
+               "template: nesting depth exceeded at byte 9") "parse depth")
       (check (error? (tpl/tpl-compile-opts "{{!a}}{{!b}}" (limits 100 100 1 1 1 nil)) "compile step budget") "comment compile budget")
       (check (error? (render-with "{{#.}}{{/.}}" (tpl/TList (list v v v v v)) (limits 100 100 1 5 1 nil) (map))
                 "render step budget") "empty list-body work")
@@ -295,7 +301,7 @@
 (def- depth-tests () -> (list str)
   (let ((opts (limits 10000 10 256 2000 64 nil)) (v (context)))
     (list (check (output? (render-with (nested 256) v opts (map)) "ok") "depth 256 renders")
-          (check (error? (tpl/tpl-compile-opts (nested 257) opts) "nesting depth") "depth 257 fails closed"))))
+          (check (exact-error? (tpl/tpl-compile-opts (nested 257) opts) "template: nesting depth exceeded at byte 2304") "depth 257 fails closed"))))
 
 ;; Keeps all failure labels while discarding successful checks.
 (def- failures ((xs (list str)) (out (list str))) -> (list str)
@@ -451,15 +457,280 @@
             "json [\"abc\",\"abc\"] steps=10 ok")
           (check (error? (render-with "{{#if xs}}{{#ys}}{{/ys}}{{> p}}{{/if}}" prec-ctx prec-s12 prec-p) "render step budget")
             "vm-block-step step-before-depth error precedence (steps=12)")
-          (check (error? (render-with "{{#if xs}}{{#ys}}{{/ys}}{{> p}}{{/if}}" prec-ctx prec-s13 prec-p) "render nesting depth exceeded")
+          (check (exact-error? (render-with "{{#if xs}}{{#ys}}{{/ys}}{{> p}}{{/if}}" prec-ctx prec-s13 prec-p) "template: render nesting depth exceeded")
             "vm-block-step depth error once step budget suffices (steps=13)"))))
+
+;; Generated block programs are checked against an oracle that never calls the renderer. Each program carries the template source,
+;; the expected output and the exact number of render steps: 1 per literal, 3 per short variable and 2 per if or not tag.
+(struct Prog (src str) (want str) (steps i64))
+
+;; Next state of the deterministic generator behind the block programs.
+(def- step-rng ((r i64)) -> i64 (fxand (fx+ (fx* r 1103515245) 12345) 1073741823))
+
+;; Joins two neighboring programs.
+(def- join-prog ((a Prog) (b Prog)) -> Prog
+  (make-prog (cat (prog-src a) (prog-src b)) (cat (prog-want a) (prog-want b)) (fx+ (prog-steps a) (prog-steps b))))
+
+;; One tag: a variable, a comment, a flag test with or without else, or an inverted flag. on1 and on2 are true, off is false.
+(def- gen-tag ((r i64) (depth i64)) -> Prog
+  (let* ((k (fxmod (fxshr r 8) (if (fx> depth 0) 10 3))) (on (fx= (fxand (fxshr r 14) 1) 1)) (sub-depth (fx- depth 1))
+         (flag (if on (if (fx= (fxand (fxshr r 15) 1) 1) "on1" "u.on") "off")))
+    (cond
+      ((fx= k 0) (make-prog "{{v}}" "val" 3))
+      ((fx= k 1) (make-prog "{{{ v }}}" "val" 2))
+      ((fx= k 2) (make-prog "{{! note }}" "" 0))
+      ((fx< k 6)
+       (let ((body (gen-program (step-rng (fx+ r 1)) sub-depth)))
+         (make-prog (cat "{{#if " flag "}}" (prog-src body) "{{/if}}") (if on (prog-want body) "")
+           (fx+ (flag-cost flag) (if on (prog-steps body) 0)))))
+      ((fx< k 8)
+       (let* ((yes (gen-program (step-rng (fx+ r 2)) sub-depth)) (no (gen-program (step-rng (fx+ r 3)) sub-depth)) (taken (if on yes no)))
+         (make-prog (cat "{{#if " flag "}}" (prog-src yes) "{{else}}" (prog-src no) "{{/if}}") (prog-want taken)
+           (fx+ (flag-cost flag) (prog-steps taken)))))
+      ((fx= k 8)
+       (let ((body (gen-program (step-rng (fx+ r 4)) sub-depth)))
+         (make-prog (cat "{{^" flag "}}" (prog-src body) "{{/" flag "}}") (if on "" (prog-want body))
+           (fx+ (flag-cost flag) (if on 0 (prog-steps body))))))
+      (t (let ((body (gen-program (step-rng (fx+ r 5)) sub-depth)))
+           (make-prog (cat "{{#" flag "}}" (prog-src body) "{{/" flag "}}") (if on (prog-want body) "")
+             (fx+ (flag-cost flag) (if on (prog-steps body) 0))))))))
+
+;; A block tag costs one step plus one per path component.
+(def- flag-cost ((flag str)) -> i64 (if (equal flag "u.on") 3 2))
+
+;; Up to three tags with optional literals between them, so that no two literals ever touch.
+(def- gen-program ((r i64) (depth i64)) -> Prog
+  (let* ((n (fxand (fxshr r 9) 3)) (r1 (step-rng r)))
+    (if (fx= n 0) (gen-literal r1) (join-prog (gen-literal r1) (gen-tags (step-rng r1) depth n)))))
+
+;; The tags of gen-program, each followed by an optional literal.
+(def- gen-tags ((r i64) (depth i64) (n i64)) -> Prog
+  (let ((one (join-prog (gen-tag r depth) (gen-literal (step-rng r)))))
+    (if (fx= n 1) one (join-prog one (gen-tags (step-rng (fx+ r 7)) depth (fx- n 1))))))
+
+;; An empty, short or long literal. The long one is over the 256 bytes that a flag test copies together with its texts.
+(def- gen-literal ((r i64)) -> Prog
+  (let ((k (fxmod (fxshr r 10) 24)))
+    (cond ((fx< k 8) (make-prog "" "" 0)) ((fx= k 8) (let ((s (double "0123456789" 5))) (make-prog s s 1)))
+          (t (let ((s (cat "<" (str k) ">"))) (make-prog s s 1))))))
+
+;; Renders 400 programs with ample and with exact budgets, then one byte and one step short.
+(def- block-programs ((i i64)) -> str
+  (if (fx= i 400) ""
+    (let* ((c (gen-program (step-rng (fx+ (fx* i 7919) 11)) 3)) (src (cat (prog-src c) "$")) (want (cat (prog-want c) "$"))
+           (n (len want)) (st (fx+ (prog-steps c) (if (ends-in-literal? (prog-src c)) 0 1)))
+           (v (tpl/TMap (map "v" (tpl/TStr "val") "on1" (tpl/TBool t) "off" (tpl/TBool nil) "u" (tpl/TMap (map "on" (tpl/TBool t)))))))
+      (cond
+        ((not (output? (render-with src v (tpl/tpl-default-opts) (map)) want)) (cat "block program " (str i) ": " src))
+        ((not (output? (render-with src v (limits 100000 n 8 (max-of st 200) 1 nil) (map)) want)) (cat "block program exact bytes " (str i)))
+        ((not (error? (render-with src v (limits 100000 (fx- n 1) 8 (max-of st 200) 1 nil) (map)) "output byte budget"))
+         (cat "block program one byte short " (str i)))
+        ((fx< st (tag-count src 0 0)) (block-programs (fx+ i 1)))
+        ((not (output? (render-with src v (limits 100000 n 8 st 1 nil) (map)) want)) (cat "block program exact steps " (str i) ": " src))
+        ((and (fx> st (tag-count src 0 0)) (not (error? (render-with src v (limits 100000 n 8 (fx- st 1) 1 nil) (map)) "render step budget")))
+         (cat "block program one step short " (str i) ": " src))
+        (t (block-programs (fx+ i 1)))))))
+
+;; Larger of two small numbers.
+(def- max-of ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; The marker after a program joins its last literal, unless the program ends in a tag or is empty.
+(def- ends-in-literal? ((s str)) -> bool (and (fx> (len s) 0) (not (fx= (byte s (fx- (len s) 1)) 125))))
+
+;; Compiling charges one step per tag, comments included.
+(def- tag-count ((s str) (i i64) (n i64)) -> i64
+  (let ((p (string-find s "{{" i))) (if (fx< p 0) n (tag-count s (fx+ p (if (string-eq-at s p "{{{") 3 2)) (fx+ n 1)))))
+
+;; Pins the tag shapes at the edges of the one-scan variable reader: closing braces, name lengths and reserved names.
+(def- tag-shape-tests () -> (list str)
+  (let* ((n64 (double "a" 6)) (n256 (double "b" 8))
+         (v (tpl/TMap (map "x" (tpl/TStr "<") "else" (tpl/TStr "E&") "elsa" (tpl/TStr "S") n64 (tpl/TStr "64") (cat n64 "c") (tpl/TStr "65")
+                           n256 (tpl/TStr "256") "-_9" (tpl/TStr "d") (cat (bytes-byte 195) (bytes-byte 169)) (tpl/TStr "u")))))
+    (list
+      (render-check "{{x}}}|{{{x}}}}|{{{ x }}}|{{ x}}|{{x }}|{ {{x}} }" v "&lt;}|<}|<|&lt;|&lt;|{ &lt; }")
+      (render-check "{{{else}}}{{elsa}}{{{elsa}}}{{& else}}" v "E&SSE&")
+      (render-check (cat "{{" n64 "}},{{" n64 "c}},{{" n256 "}},{{{" n256 "}}}") v "64,65,256,256")
+      (render-check (cat "{{-_9}}{{" (bytes-byte 195) (bytes-byte 169) "}}{{ -_9|upper }}") v "duD")
+      (render-check "{{  x  }}{{\nx\t}}{{{  x  }}}" v "&lt;&lt;<")
+      (render-check "a{{! one }}{{x}}b{{! two }}c{{x}}{{! three }}" v "a&lt;bc&lt;")
+      (check (error? (tpl/tpl-compile (cat "{{" n256 "b}}")) "invalid path at byte 0") "257-byte name")
+      (check (error? (tpl/tpl-compile "ab{{{x}} y") "unclosed tag at byte 2") "raw tag with two closing braces")
+      (check (error? (tpl/tpl-compile "ab{{{x}}") "unclosed tag at byte 2") "raw tag with two closing braces at the end")
+      (check (error? (tpl/tpl-compile "{{x}") "unclosed tag at byte 0") "one closing brace")
+      (check (error? (tpl/tpl-compile "{{x} }") "unclosed tag at byte 0") "split closing braces")
+      (check (error? (tpl/tpl-compile "{{x-y z}}") "invalid path at byte 0") "second word")
+      (check (error? (tpl/tpl-compile "{{else}}") "unexpected else at byte 0") "else without a block")
+      (check (error? (tpl/tpl-compile "{{^x}}{{else}}{{/x}}") "unexpected else at byte 6") "else in an inverted block")
+      (check (error? (tpl/tpl-compile "{{#if x}}{{#x}}{{else}}{{/x}}{{/if}}") "unexpected else at byte 15") "else in a section in an if")
+      (check (error? (tpl/tpl-compile "{{#if x}}{{/x}}") "mismatched block close at byte 9") "if closed by its path")
+      (check (error? (tpl/tpl-compile "{{#x}}{{/xy}}") "mismatched block close at byte 6") "longer closing name")
+      (check (error? (tpl/tpl-compile "{{#xy}}{{/x}}") "mismatched block close at byte 7") "shorter closing name")
+      (check (error? (tpl/tpl-compile "{{#x}}{{/x}}{{/x}}") "unexpected block close at byte 12") "second close")
+      (check (error? (tpl/tpl-compile "{{#x}}{{^y}}{{/y}}") "unclosed block at byte 18") "outer block left open"))))
+
+;; Builds a variable tag whose text between the braces has exactly n bytes, 10 of them in front of the filler.
+(def- long-tag ((n i64)) -> str (cat "{{x|default:" (rep-tpl-s "a" (fx- n 10) (strbuf-new n)) "}}"))
+
+;; Accepts any ASCII whitespace after if, and tags up to 4,096 bytes long. Edge whitespace and comments do not count.
+(def- tag-limit-tests () -> (list str)
+  (let* ((none (tpl/TMap (map))) (v (tpl/TMap (map "x" (tpl/TStr "v")))) (fill (rep-tpl-s "a" 4086 (strbuf-new 4096)))
+         (too-long "template: tag exceeds 4096 bytes at byte 2"))
+    (list
+      (render-check "{{#if\tx}}yes{{else}}no{{/if}}{{#if\nx}}{{x}}{{/if}}{{#if \t x}}!{{/if}}" v "yesv!")
+      (render-check "{{#if\ty}}yes{{else}}no{{/if}}" v "no")
+      (render-check (long-tag 4096) none fill)
+      (render-check (cat "{{  " (sub (long-tag 4096) 2 4098) "  }}") none fill)
+      (check (exact-error? (tpl/tpl-compile (cat "ab" (long-tag 4097))) too-long) "4097-byte tag")
+      (check (exact-error? (tpl/tpl-compile (cat "ab{" (long-tag 4097) "}")) too-long) "4097-byte raw tag")
+      (render-check (cat "a{{!" (rep-tpl-s "c" 5000 (strbuf-new 5000)) "}}b") none "ab"))))
+
+;; Loop item with a number k and a nested text u.k.
+(def- field-item ((k i64) (u str)) -> tpl/TplVal (tpl/TMap (map "k" (tpl/TInt k) "u" (tpl/TMap (map "k" (tpl/TStr u))))))
+
+;; Covers loops whose items differ in kind, loops that end in a block, and the scope and position seen after an inner block.
+(def- loop-tests () -> (list str)
+  (let* ((item (tpl/TMap (map "k" (tpl/TStr "in")))) (two (tpl/TList (list (tpl/TInt 1) (tpl/TInt 2))))
+         (v (tpl/TMap (map "k" (tpl/TStr "out") "t" (tpl/TBool t) "f" (tpl/TBool nil) "two" two "one" (tpl/TList (list (tpl/TStr "s")))
+                           "maps" (tpl/TList (list (field-item 1 "a") (field-item 2 "b") (field-item 3 "c")))
+                           "in" (tpl/TMap (map "k" (tpl/TStr "inner"))) "iffy" (tpl/TBool t)
+                           "mix" (tpl/TList (list item (tpl/TStr "s") (tpl/TMap (map "z" (tpl/TInt 0))) item (tpl/TNull) (tpl/TInt 5) item))
+                           "m" (tpl/TMap (map "k" (tpl/TStr "in") "two" (tpl/TList (list (tpl/TMap (map "k" (tpl/TStr "deep"))) (tpl/TInt 9))))))))
+         (ps (register (register (map) "p" "({{k}}{{@index}})") "q" "{{#two}}{{.}}{{/two}}")))
+    (list
+      (render-check "{{#mix}}[{{k}}]{{/mix}}" v "[in][out][out][in][out][out][in]")
+      (render-check "{{#mix}}{{#if k}}{{k}}{{/if}}{{/mix}}{{k}}" v "inoutoutinoutoutinout")
+      (render-check "{{#mix}}{{k}}{{@index}}{{#if @last}}.{{else}},{{/if}}{{/mix}}" v "in0,out1,out2,in3,out4,out5,in6.")
+      (render-check "{{#mix}}{{#if @first}}<{{/if}}{{../k}}{{^@last}}-{{/@last}}{{/mix}}" v "<out-out-out-out-out-out-out")
+      (render-check "{{#mix}}{{k}}{{#two}}{{.}}{{/two}}{{/mix}}" v "in12out12out12in12out12out12in12")
+      (render-check "{{#two}}{{#two}}{{.}}{{../.}}{{@index}} {{/two}}{{@index}}{{@last}};{{/two}}" v "110 211 0false;120 221 1true;")
+      (render-check "{{#two}}{{#two}}{{.}}{{/two}}{{/two}}{{k}}" v "1212out")
+      (render-check "{{#two}}{{#t}}{{.}}{{/t}}{{/two}}|{{#two}}{{#t}}{{#one}}{{.}}{{/one}}{{/t}}{{@index}}{{/two}}" v "12|s0s1")
+      (render-check "{{#m}}{{k}}{{#two}}{{k}}{{/two}}{{k}}{{/m}}{{k}}" v "indeepininout")
+      (render-check "{{#m}}{{#two}}{{k}}{{/two}}{{/m}}{{k}}" v "deepinout")
+      (render-check "{{#two}}{{#m}}{{k}}{{/m}}{{k}}{{/two}}" v "inoutinout")
+      ;; Items that all have fields still get their own position, outer scope and nested blocks.
+      (render-check "{{#maps}}{{@index}}{{/maps}}{{#maps}}{{#if @first}}F{{/if}}{{/maps}}{{#maps}}{{#if @last}}{{k}}{{/if}}{{/maps}}" v "012F3")
+      (render-check "{{#maps}}{{u.k}}{{/maps}}{{#maps}}{{#t}}{{@index}}{{/t}}{{/maps}}{{#maps}}{{k}}{{../k}}{{/maps}}" v "abc0121out2out3out")
+      (render-check "{{#maps}}{{#if t}}{{k}}x{{/if}}{{k}}y{{/maps}}{{#maps}}{{#if f}}{{else}}{{k}}x{{/if}}{{k}}{{/maps}}" v "1x1y2x2y3x3y1x12x23x3")
+      (render-check "{{#maps}}{{#if f}}{{else}}x{{/if}}{{#if t}}{{k}}x{{else}}y{{/if}}{{k}}{{/maps}}" v "x1x1x2x2x3x3")
+      (render-check "{{#m}}[{{@index}}{{@first}}]{{/m}}{{#in}}{{k}}{{/in}}{{#iffy}}!{{/iffy}}{{#i}}!{{/i}}" v "[]inner!")
+      (check (output? (render-with "{{#maps}}{{>p}}{{/maps}}" v (tpl/tpl-default-opts) ps) "(10)(21)(32)") "partial position over maps")
+      (render-check "{{#two}}{{/two}}{{#two}}x{{/two}}{{#f}}y{{/f}}{{#one}}{{#f}}y{{/f}}{{/one}}" v "xx")
+      (check (output? (render-with "{{#mix}}{{>p}}{{/mix}}{{>p}}" v (tpl/tpl-default-opts) ps) "(in0)(out1)(out2)(in3)(out4)(out5)(in6)(out)")
+        "partial in a loop sees the item")
+      (check (output? (render-with "{{#two}}{{>q}}{{/two}}{{#two}}{{>q}}{{.}}{{/two}}" v (tpl/tpl-default-opts) ps) "1212121122") "partial that ends a loop body")
+      ;; Two steps for the section, one per item and 5 per item with a k of its own, or 6 when k comes from outside.
+      (check (output? (render-with "{{#mix}}[{{k}}]{{/mix}}" v (limits 100 32 1 48 1 nil) (map)) "[in][out][out][in][out][out][in]") "loop fits")
+      (check (error? (render-with "{{#mix}}[{{k}}]{{/mix}}" v (limits 100 32 1 47 1 nil) (map)) "render step budget") "loop one step short")
+      (check (error? (render-with "{{#mix}}[{{k}}]{{/mix}}" v (limits 100 31 1 48 1 nil) (map)) "output byte budget") "loop one byte short"))))
+
+;; A partial compiled with wider options can nest past the root's depth limit, which only rendering finds.
+(def- depth-case ((body str) (want str)) -> str
+  (let ((v (tpl/TMap (map "t" (tpl/TBool t) "f" (tpl/TBool nil) "v" (tpl/TStr "val") "one" (tpl/TList (list (tpl/TStr "s"))))))
+        (ps (register (register (map) "leaf" "L") "q" body)))
+    (cond
+      ((not (output? (render-with "{{>q}}" v (limits 100 100 3 100 4 nil) ps) want)) (cat "depth 3 failed: " body))
+      ((not (exact-error? (render-with "{{>q}}" v (limits 100 100 2 100 4 nil) ps) "template: render nesting depth exceeded"))
+       (cat "depth 2 accepted: " body))
+      (t ""))))
+
+;; Checks every block kind one level past the limit, and that an inverted block over a true flag needs no level.
+(def- block-depth-tests () -> (list str)
+  (let ((v (tpl/TMap (map "t" (tpl/TBool t) "v" (tpl/TStr "val")))))
+    (list
+      (depth-case "{{#if t}}{{#if t}}{{v}}{{/if}}{{/if}}" "val")
+      (depth-case "{{#if t}}{{#if t}}x{{/if}}{{v}}{{/if}}" "xval")
+      (depth-case "{{#if t}}{{#if f}}x{{/if}}{{v}}{{/if}}" "val")
+      (depth-case "{{#if t}}{{#if f}}{{v}}{{/if}}{{v}}{{/if}}" "val")
+      (depth-case "{{#if t}}{{^f}}x{{/f}}{{/if}}" "x")
+      (depth-case "{{#if t}}{{^f}}{{v}}{{/f}}{{/if}}" "val")
+      (depth-case "{{#if t}}{{#one}}{{.}}{{/one}}{{/if}}" "s")
+      (depth-case "{{#if f}}{{else}}{{#t}}{{v}}{{/t}}{{/if}}" "val")
+      (depth-case "{{#t}}{{#if t}}x{{/if}}{{/t}}" "x")
+      (depth-case "{{#t}}{{>leaf}}{{/t}}" "L")
+      (depth-case "{{#if t}}{{>leaf}}{{/if}}" "L")
+      (check (output? (render-with "{{>q}}" v (limits 100 100 2 100 4 nil) (register (map) "q" "{{#if t}}{{^t}}x{{/t}}{{^t}}{{v}}{{/t}}{{v}}{{/if}}")) "val")
+        "skipped inverted blocks need no depth"))))
+
+;; Every scalar kind at its exact byte budget and one short, escaped and raw, then the kinds that print nothing.
+(def- scalar-tests () -> (list str)
+  (let* ((fl (tpl/TFloat 2.5)) (yes (tpl/TBool t)) (short (limits 100 2 1 3 1 nil)) (fits (limits 100 4 1 3 1 nil)) (raw2 (limits 100 4 1 2 1 nil)))
+    (list
+      (check (output? (render-with "{{.}}" fl fits (map)) "2.5") "float fits")
+      (check (error? (render-with "{{.}}" fl short (map)) "output byte budget") "float too long")
+      (check (error? (render-with "{{.}}" fl raw2 (map)) "render step budget") "escaped float needs a scan step")
+      (check (output? (render-with "{{{.}}}" fl raw2 (map)) "2.5") "raw float needs none")
+      (check (output? (render-with "{{.}}" yes fits (map)) "true") "bool fits")
+      (check (error? (render-with "{{{.}}}" yes short (map)) "output byte budget") "raw bool too long")
+      (check (output? (render-with "{{.}}" (tpl/TNull) (limits 100 0 1 2 1 nil) (map)) "") "null costs no bytes and no scan step")
+      (check (output? (render-with "{{.}}{{{.}}}" (tpl/TList (list yes)) (limits 100 0 1 4 1 nil) (map)) "") "containers print nothing"))))
+
+;; Every length from 1 to 20 with one special byte at every position, across the one-word, two-word and long-text readers.
+(def- special-positions ((n i64) (i i64)) -> str
+  (cond ((fx> n 20) "") ((fx>= i n) (special-positions (fx+ n 1) 0))
+        (t (let ((a (sub "abcdefghijklmnopqrstuvwxyz" 0 i)) (b (sub "ABCDEFGHIJKLMNOPQRSTUVWXYZ" 0 (fx- (fx- n i) 1))))
+             (if (output? (tpl/tpl-render-str "{{.}}" (tpl/TStr (cat a "<" b))) (cat a "&lt;" b)) (special-positions n (fx+ i 1))
+               (cat "special byte " (str i) " of " (str n)))))))
+
+;; Checks an exact outcome under a byte and a step budget: want is the output, or the end of the error message after "!".
+(def- outcome ((src str) (bytes i64) (steps i64) (strict bool) (want str)) -> str
+  (let* ((v (tpl/TMap (map "t" (tpl/TBool t) "f" (tpl/TBool nil) "nil" (tpl/TNull) "v" (tpl/TStr "val") "u" (tpl/TMap (map "on" (tpl/TBool t)))
+                           "xs" (tpl/TList (list (tpl/TInt 1) (tpl/TInt 2) (tpl/TInt 3) (tpl/TInt 4) (tpl/TInt 5))))))
+         (got (match (render-with src v (limits 1000 bytes 8 steps 2 strict) (register (map) "big" "0123456789"))
+                ((res/Ok s) s) ((res/Err e) (cat "!" (sub e 10 (len e)))))))
+    (check (equal got want) (cat src " under " (str bytes) "/" (str steps) " gave " got))))
+
+;; Pins which budget is reported first, the lower bounds taken from code outside all blocks, and budgets that run out on the
+;; last instruction, where nothing later could report them.
+(def- budget-edge-tests () -> (list str)
+  (let ((no-bytes "!output byte budget exceeded") (no-steps "!render step budget exceeded"))
+    (list
+      (special-positions 1 0)
+      (outcome "ab{{nil}}" 2 3 nil "ab")
+      (outcome "ab{{nil}}c" 3 4 nil "abc")
+      (outcome "{{nil}}" 0 2 nil "")
+      (outcome "{{{nil}}}" 0 2 nil "")
+      (outcome "z{{#if f}}a{{! }}b{{/if}}" 1 3 nil "z")
+      (outcome "{{#if f}}{{>big}}{{/if}}" 0 3 nil "")
+      (outcome "{{{v}}}" 9 1 nil no-steps)
+      (outcome "{{{v}}}" 3 2 nil "val")
+      (outcome "{{#if u.on}}abcdef{{v}}{{/if}}" 5 3 nil no-steps)
+      (outcome "{{#if u.on}}abcdef{{v}}{{/if}}" 5 4 nil no-bytes)
+      (outcome "{{#if t}}abcdef{{nil}}{{/if}}" 5 50 nil no-bytes)
+      (outcome "{{#if t}}abcdef{{missing}}{{/if}}" 5 50 t no-bytes)
+      (outcome "{{#if t}}abcdef{{missing}}{{/if}}" 6 50 t "!missing variable")
+      (outcome "{{#if u.on}}abcdef{{#if t}}x{{/if}}{{v}}{{/if}}" 5 5 nil no-bytes)
+      (outcome "{{#if u.on}}{{#if u.on}}abcdef{{#if t}}x{{/if}}{{v}}{{/if}}{{/if}}" 5 7 nil no-bytes)
+      (outcome "{{#if u.on}}{{#if u.on}}abcdef{{#if t}}x{{/if}}{{/if}}{{/if}}" 5 6 nil no-steps)
+      (outcome "{{#if t}}abcdef{{#if missing}}x{{/if}}{{v}}{{/if}}" 5 50 t no-bytes)
+      (outcome "{{#if t}}ab{{/if}}" 1 50 nil no-bytes)
+      (outcome "{{#if t}}ab{{/if}}" 2 3 nil "ab")
+      (outcome "{{#if t}}ab{{/if}}" 2 2 nil no-steps)
+      (outcome "{{#if f}}ab{{else}}{{/if}}" 0 3 t "")
+      (outcome "{{#xs}}{{/xs}}" 0 7 nil "")
+      (outcome "{{#xs}}{{/xs}}" 0 6 nil no-steps)
+      (check (error? (tpl/tpl-compile-opts "{{#if a}}{{#if a}}{{else}}{{#if a}}{{/if}}{{/if}}{{/if}}" (limits 100 1 2 100 1 nil)) "nesting depth exceeded at byte 26")
+        "depth after else")
+      (check (exact-error? (render-with "{{>a}}" (tpl/TNull) (limits 100 9 2 100 2 nil) (register (map) "a" "{{#x}}{{#x}}{{#x}}{{/x}}{{/x}}{{/x}}")) "template: nesting depth exceeded")
+        "partial with deep sections")
+      (check (exact-error? (render-with "{{>a}}" (tpl/TNull) (limits 100 9 2 100 2 nil) (register (map) "a" "{{#if x}}{{^x}}{{#if x}}{{/if}}{{/x}}{{/if}}")) "template: nesting depth exceeded")
+        "partial with deep flag tests"))))
+
+;; Loops and flag tests over 3,000 tags stay in constant stack on Wasm32, in the compiler and in the renderer.
+(def- long-body-tests () -> (list str)
+  (let* ((body (rep-tpl-s "{{#if t}}{{x}}{{else}}n{{/if}}" 3000 (strbuf-new 100000)))
+         (v (tpl/TMap (map "t" (tpl/TBool t) "x" (tpl/TStr "y") "xs" (tpl/TList (list (tpl/TMap (map)) (tpl/TMap (map "t" (tpl/TBool nil))))))))
+         (want (cat (rep-tpl-s "y" 3000 (strbuf-new 6000)) (rep-tpl-s "n" 3000 (strbuf-new 6000)))))
+    (list (render-check (cat "{{#xs}}" body "{{/xs}}") v want))))
+
 
 ;; Test process reports the same marker without using any capabilities.
 (def main () -> str
   (let ((bad (failures (append (core-tests) (filter-tests) (partial-tests) (clamping-tests) (hostile-tests)
                          (small-budget-tests) (truncate-budget-tests) (depth-tests) (size-tests) (wasm-stack-tests)
                          (json-edge-tests) (json-int-and-budget-tests)
-                         (list (xss-vectors 0))
+                         (tag-shape-tests) (tag-limit-tests) (loop-tests) (block-depth-tests) (scalar-tests) (budget-edge-tests) (long-body-tests)
+                         (list (xss-vectors 0) (block-programs 0))
                          (invalid-tests (list "{{" "{{{" "{{ }}" "{{#}}" "{{/.}}" "{{#a}}x" "{{#x}}{{/y}}"
                                           "{{else}}" "{{#if }}{{/if}}" "{{#if x}}{{else}}{{else}}{{/if}}" "{{#x}}{{else}}{{/x}}"
                                           "{{x..y}}" "{{...}}" "{{../}}" "{{x y}}" "{{> ../x}}" "{{>}}"
