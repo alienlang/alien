@@ -5,7 +5,8 @@
 ;;; through the production public TOML API, >= 256B fast-toml-loop / one-byte-u64 / two-byte-u64 / AOT fast-close,
 ;;; zero-idiv datetime/leap-year formatting, Bloom-filtered equality/uniqueness, format error codes 1..5 and
 ;;; opener/budget precedences (code 6 is a defensive guard unreachable behind all-tables?), O(1) Wasm32 stack
-;;; safety, and 1,200+ differential Ok/Err SHA-256 parity vs 7ce9cdda556.
+;;; safety, and 1,200+ differential Ok/Err SHA-256 parity vs 7ce9cdda556. Checks the CRLF scan against scalar
+;;; oracles at every lane, and hostile documents with LF and CRLF line ends.
 
 (import toml :as toml)
 (import toml_lex :as tlex)
@@ -1166,6 +1167,168 @@
       (ck "fmt-subs rejects an AoT below 1023 tables"
           (equal (toml/toml-format (make-deep-tab 1024 aot)) depth-err)))))
 
+;; Returns s with a CR before every LF.
+(def- to-crlf ((s str) (i i64) (sb !strbuf)) -> str
+  (let ((p (bytes-find-byte-in s i (len s) 10)))
+    (if (fx< p 0) (strbuf-to-str (strbuf-push-slice! sb s i (len s)))
+      (to-crlf s (fx+ p 1) (strbuf-push-str! (strbuf-push-slice! sb s i p) "\r\n")))))
+
+;; Scalar oracle for the clean? result of validate-doc-fast: no DEL and no control byte except TAB, LF and paired CR.
+(def- oracle-clean? ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((b (byte s i)))
+      (and (or (fx>= b 32) (fx= b 9) (fx= b 10) (and (fx= b 13) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10)))
+           (not (fx= b 127))
+           (oracle-clean? s (fx+ i 1) n)))))
+
+;; Scalar oracle for the document error of valid UTF-8: a CR that no LF follows inside the bound n.
+(def- oracle-bare-cr? ((s str) (i i64) (n i64)) -> bool
+  (and (fx< i n)
+       (or (and (fx= (byte s i) 13) (or (fx>= (fx+ i 1) n) (not (fx= (byte s (fx+ i 1)) 10)))) (oracle-bare-cr? s (fx+ i 1) n))))
+
+;; Compares validate-doc-fast on s[0..n) with the scalar oracles. s must be valid UTF-8 up to n.
+(def- vdoc-ok? ((s str) (n i64)) -> bool
+  (bind (err lf? clean?) (tlex/validate-doc-fast s n)
+    (let ((want (oracle-clean? s 0 n)))
+      (and (equal err (if (oracle-bare-cr? s 0 n) "toml: bare carriage return is not allowed" ""))
+           (eq clean? want)
+           (eq lf? (and want (fx< (bytes-find-byte-in s 0 n 13) 0)))))))
+
+;; Tries every ASCII byte b after the text pre, followed by LF and by a letter, against the scalar oracles. pre starts with
+;; a CRLF pair, so the scan that accepts pairs has to judge b.
+(def- vdoc-bytes-ok? ((pre str) (b i64)) -> bool
+  (or (fx>= b 128)
+      (let ((s1 (cat pre (bytes-byte b) "\nabcdefghijklmnopq\r\nz")) (s2 (cat pre (bytes-byte b) "xabcdefghijklmnopq\r\nz")))
+        (and (vdoc-ok? s1 (len s1)) (vdoc-ok? s2 (len s2)) (vdoc-bytes-ok? pre (fx+ b 1))))))
+
+;; Runs vdoc-bytes-ok? for offsets 2..41, cuts a CRLF pair at every bound, which leaves a bare CR, and checks that the
+;; earlier of invalid UTF-8 and a bare CR is the one reported.
+(def- vdoc-lanes-ok? ((k i64)) -> bool
+  (or (fx>= k 40)
+      (let* ((pre (cat "\r\n" (rep "a" k))) (u8 (cat pre (bytes-byte 195) (bytes-byte 169) "\r\nend\r\n")))
+        (and (vdoc-bytes-ok? pre 0)
+             (vdoc-ok? (cat pre "\r\n") (fx+ (len pre) 1))
+             (vdoc-ok? u8 (len u8))
+             (bind (err _lf _c) (tlex/validate-doc-fast (cat pre (bytes-byte 195) "\r\n") (fx+ k 5)) (equal err "toml: invalid UTF-8 sequence"))
+             (bind (err _lf _c) (tlex/validate-doc-fast (cat pre (bytes-byte 255) "\r") (fx+ k 4)) (equal err "toml: invalid UTF-8 sequence"))
+             (bind (err _lf _c) (tlex/validate-doc-fast (cat pre "\r" (bytes-byte 255)) (fx+ k 4)) (equal err "toml: bare carriage return is not allowed"))
+             ;; Byte 138 is LF with bit 7 set, which must not complete a pair.
+             (bind (err _lf _c) (tlex/validate-doc-fast (cat pre "\r" (bytes-byte 138) (rep "b" 20)) (fx+ k 24))
+               (equal err "toml: bare carriage return is not allowed"))
+             (vdoc-lanes-ok? (fx+ k 1))))))
+
+;; Records a failure unless every document of rows fails with exactly its message, with LF and with CRLF line ends.
+(def- ck-both-err ((rows (list (pair str str))) (fails (list str))) -> (list str)
+  (if (null rows) fails
+    (let* ((doc (car (car rows))) (want (res/Err (cat "toml: " (cdr (car rows))))))
+      (ck-both-err (cdr rows)
+        (->> fails
+          (ck (cat "hostile document: " doc) (equal (toml/toml-parse doc) want))
+          (ck (cat "hostile CRLF document: " doc) (equal (toml/toml-parse (to-crlf doc 0 (strbuf-new 256))) want)))))))
+
+;; Documents that reopen a closed inline, dotted, explicit or array table, each with its message.
+(def- reopen-rows () -> (list (pair str str))
+  (list
+    (cons "[a]\nb.c = 1\n[a.b]\nd = 1\n" "cannot redefine table")
+    (cons "[a.b]\nx = 1\n[a]\nb.y = 1\nz = 1\n" "cannot redefine explicit table with dotted key")
+    (cons "a = {b = {c = 1}}\na.b.d = 1\nz = 1\n" "cannot mutate inline table")
+    (cons "a = {b.c = 1, b = 2}\nz = 1\n" "duplicate key")
+    (cons "a = {b = {c = 1}, b.d = 2}\nz = 1\n" "cannot mutate inline table")
+    (cons "a = {b = 1}\n[a.c]\nz = 1\n" "cannot extend inline table")
+    (cons "a = {b = 1}\n[[a.c]]\nz = 1\n" "cannot extend inline table")
+    (cons "a = [{b = 1}]\n[a.c]\nz = 1\n" "cannot traverse non-table in table header")
+    (cons "a = [{b = 1}]\n[[a]]\nz = 1\n" "cannot redefine non-array-of-tables with [[...]]")
+    (cons "[[a.b]]\n[a]\nb.c = 1\nz = 1\n" "cannot use dotted key through non-table value")
+    (cons "[[a]]\n[a.b]\n[[a.b]]\nz = 1\n" "cannot redefine non-array-of-tables with [[...]]")))
+
+;; Documents with a control byte in each place that skips text in bulk, or a value just past its limit, each with its
+;; message. The line after the bad one is valid, so the message must come from the bad line.
+(def- bad-value-rows () -> (list (pair str str))
+  (list
+    (cons (cat "a = 1 # x" (bytes-byte 0) "\nz = 1\n") "invalid control character in comment")
+    (cons (cat "# x" (bytes-byte 127) "\nz = 1\n") "invalid control character in comment")
+    (cons (cat "a = [1, # x" (bytes-byte 31) "\n2]\nz = 1\n") "invalid control character in comment")
+    (cons (cat "a = \"x" (bytes-byte 11) "\"\nz = 1\n") "unescaped control character in basic string")
+    (cons (cat "a = \"x" (bytes-byte 127) "\"\nz = 1\n") "unescaped control character in basic string")
+    (cons (cat "\"k" (bytes-byte 127) "\" = 1\nz = 1\n") "unescaped control character in basic string")
+    (cons (cat "a.\"k" (bytes-byte 127) "\" = 1\nz = 1\n") "unescaped control character in basic string")
+    (cons (cat "[\"k" (bytes-byte 127) "\"]\nz = 1\n") "unescaped control character in basic string")
+    (cons (cat "a = {\"k" (bytes-byte 127) "\" = 1}\nz = 1\n") "unescaped control character in basic string")
+    (cons (cat "a = {b.\"k" (bytes-byte 127) "\" = 1}\nz = 1\n") "unescaped control character in basic string")
+    (cons (cat "a = 'x" (bytes-byte 12) "'\nz = 1\n") "invalid control character in literal string")
+    (cons (cat "a = '''\nx" (bytes-byte 8) "'''\nz = 1\n") "invalid control character in multiline literal string")
+    (cons (cat "a = \"\"\"\nx" (bytes-byte 14) "\"\"\"\nz = 1\n") "invalid control character in multiline basic string")
+    (cons "a = \"x\nz = 1\n" "unescaped control character in basic string")
+    (cons "a = 'x\nz = 'y'\n" "invalid control character in literal string")
+    (cons "a = \"\\uD800\"\nz = 1\n" "unicode escape cannot encode UTF-16 surrogate")
+    (cons "a = \"\\U0000DFFF\"\nz = 1\n" "unicode escape cannot encode UTF-16 surrogate")
+    (cons "a = \"\"\"\\U00110000\"\"\"\nz = 1\n" "unicode escape exceeds U+10FFFF")
+    (cons "a = \"\\UFFFFFFFF\"\nz = 1\n" "unicode escape exceeds U+10FFFF")
+    (cons "a = 1__0\nz = 1\n" "invalid underscore placement in number")
+    (cons "a = 0x_1\nz = 1\n" "invalid underscore placement in integer")
+    (cons "a = 0x8000000000000000\nz = 1\n" "integer out of 64-bit signed range")
+    (cons "a = 2024-02-30\nz = 1\n" "invalid calendar date")
+    (cons "a = 2024-02-28T23:59:60Z\nz = 1\n" "time field out of range")
+    (cons "a = 2024-02-28T23:59:59+24:00\nz = 1\n" "timezone offset out of range")))
+
+;; Appends packages i..n-1 of an array of tables to sb. Constant, changing, dotted, array, inline-table and multi-line
+;; values reach each branch of the array-of-tables predictor, and every fifth package leaves the common shape.
+(def- crlf-pkgs ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (crlf-pkgs (fx+ i 1) n
+      (strbuf-push-str! sb
+        (cat "[[p]]" (if (fx= (fxmod i 7) 6) " # c" "") "\nk = \"same\"\nn = " (str (fx* i 37)) "\nd = 2026-12-" (str (fx+ 10 (fxmod i 9))) "\nv = [1, " (str (fxmod i 3))
+             "] \nw = [\"x\"]\nt = { a = " (str (fxmod i 2)) ", b = \"\" }\ng.a = 1\ng.b = \"" (str i) "\"\n" (if (fx= (fxmod i 5) 4) "m = \"\"\"\nx\ny\"\"\" # c\n" "") "u = 'q'\n\n")))))
+
+;; Returns the offset of the first pat in s at or after i, or -1.
+(def- text-at ((s str) (pat str) (i i64)) -> i64
+  (cond ((fx> (fx+ i (len pat)) (len s)) -1) ((string-eq-at s i pat) i) (t (text-at s pat (fx+ i 1)))))
+
+;; Returns the canonical text of doc, or its error.
+(def- canon-text ((doc str)) -> str
+  (match (toml/toml-parse doc)
+    ((res/Err m) (cat "Err: " m))
+    ((res/Ok v) (match (toml/toml-format v) ((res/Ok f) f) ((res/Err m) (cat "Err: " m))))))
+
+;; Checks that a document with CRLF line ends keeps every control-byte check in the bulk scans, that its values equal those
+;; of the same document with LF, and that hostile documents fail alike with both line ends.
+(def- test-crlf-documents ((fails (list str))) -> (list str)
+  (let* ((e1 (cat (bytes-byte 195) (bytes-byte 169)))
+         (rich (cat "# top\n\n\"q\\tk\" = 1 # c\n[t]\na = \"x\\ny\" # c\nb = 'l\\t'\nc = \"\"\"\none\n\n\"two\" \\\n   three\n\"\"\"\n"
+                    "d = '''\none\n'two'\n\n\n\n\n'''\ne = [ # c\n  1, # c\n\n  { x = \"" e1 "\" },\n]\nf = 1979-05-27\n\"g\".h = 07:32:00 \n[[u]]\n[[u]]\nk = true\n"))
+         (rich-want (cat "\"q\\tk\" = 1\n\n[t]\na = \"x\\ny\"\nb = \"l\\\\t\"\nc = \"one\\n\\n\\\"two\\\" three\\n\"\nd = \"one\\n'two'\\n\\n\\n\\n\\n\"\n"
+                         "e = [1, { x = \"" e1 "\" }]\nf = 1979-05-27\n\n[t.g]\nh = 07:32:00\n\n[[u]]\n\n[[u]]\nk = true\n"))
+         (pkgs (crlf-pkgs 0 40 (strbuf-new 8192)))
+         (pkgs-text (canon-text pkgs))
+         (aot (rep "\n[[p]]\nn = 1\ns = \"x\"\nv = [1, 2]\n" 12)))
+    (->> fails
+      (ck "validate-doc-fast matches the scalar oracles at every offset" (vdoc-lanes-ok? 0))
+      (ck-canon-w "every string kind, comments and tables with LF" rich rich-want)
+      (ck-canon-w "every string kind, comments and tables with CRLF" (to-crlf rich 0 (strbuf-new 512)) rich-want)
+      (ck-canon-w "LF and CRLF line ends mixed" "a = 1\r\nb = '''\nx\r\ny\n'''\nc = \"\"\"\r\nx\ny\r\n\"\"\"\r\nd = 2\n"
+                  "a = 1\nb = \"x\\ny\\n\"\nc = \"x\\ny\\n\"\nd = 2\n")
+      (ck-canon-w "repeated array of tables with CRLF" (to-crlf aot 0 (strbuf-new 512)) (sub aot 1 (len aot)))
+      (ck-canon-w "repeated array of tables with LF and CRLF only inside a string" (cat (sub aot 1 (len aot)) "m = \"\"\"\r\nx\r\ny\"\"\"\n")
+                  (cat (sub aot 1 (len aot)) "m = \"x\\ny\"\n"))
+      (ck "40 packages keep their values with CRLF"
+          (and (fx> (text-at pkgs-text "\nn = 1443\nd = 2026-12-13\nv = [1, 0]\nw = [\"x\"]\nm = \"x\\ny\"\nu = \"q\"\n\n[p.t]\na = 1\nb = \"\"\n\n[p.g]\na = 1\nb = \"39\"\n" 0) 0)
+               (equal (canon-text (to-crlf pkgs 0 (strbuf-new 8192))) pkgs-text)))
+      (ck "40 packages keep their values when line ends change halfway"
+          (let ((h (text-at pkgs "n = 740" 0)))
+            (and (equal (canon-text (cat (sub pkgs 0 h) (to-crlf (sub pkgs h (len pkgs)) 0 (strbuf-new 8192)))) pkgs-text)
+                 (equal (canon-text (cat (to-crlf (sub pkgs 0 h) 0 (strbuf-new 8192)) (sub pkgs h (len pkgs)))) pkgs-text))))
+      (ck-err-w "package repeats a key with CRLF" "duplicate key" (toml/toml-parse (to-crlf (cat pkgs "[[p]]\nk = 1\nk = 2\n") 0 (strbuf-new 8192))))
+      (ck-err-w "table repeats an array of tables with CRLF" "cannot redefine" (toml/toml-parse (to-crlf (cat pkgs "[p] # c\nk = 1\n") 0 (strbuf-new 8192))))
+      (ck-err-w "text after a table header behind an array of tables" "expected newline or comment" (toml/toml-parse (cat pkgs "[q]xb = 1\n")))
+      (ck-err-w "one bracket closes an array of tables header" "expected ']]'" (toml/toml-parse (cat pkgs "[[q]x\nk = 1\n")))
+      (ck "fast-eol takes one line end inside its bound"
+          (and (fx= (tlex/fast-eol "a \t\r\n\r\n" 1 7) 5) (fx= (tlex/fast-eol "a\r\n" 1 2) -1) (fx= (tlex/fast-eol "a\rb" 1 3) -1)
+               (fx= (tlex/fast-eol "a # b\r\nc" 1 8) 7) (fx= (tlex/fast-eol "a # b" 1 5) 5) (fx= (tlex/fast-eol "a  " 1 3) 3) (fx= (tlex/fast-eol "a b\n" 1 4) -1)))
+      (ck-err-w "CR at the end of input after CRLF lines" "bare carriage return" (toml/toml-parse "a = 1\r\nb = 2\r"))
+      (ck-err-w "CR inside a comment after CRLF lines" "bare carriage return" (toml/toml-parse "a = 1\r\n# x\ry\r\nb = 2\r\n"))
+      (ck-both-err (reopen-rows))
+      (ck-both-err (bad-value-rows)))))
+
 ;; Runs all Wave-7Y TOML tests.
 (def main () -> str
   (let ((fails (->> nil
@@ -1185,7 +1348,8 @@
                  (test-lane7-aot-switch-hdr)
                  (test-open-table-reuse)
                  (test-format-shapes)
-                 (test-depth-and-duplicate-boundaries))))
+                 (test-depth-and-duplicate-boundaries)
+                 (test-crlf-documents))))
     (if (null fails)
       "ALL_TESTS_PASSED"
       (error (cat "toml_wave7y_test failed: " (car fails))))))

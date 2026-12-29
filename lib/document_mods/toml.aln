@@ -505,7 +505,7 @@
                (values nil "toml: trailing comma not allowed in inline table" keys frames)))
             ((or (fx= b 10) (fx= b 13)) (values nil "toml: newline not allowed in inline table" keys frames))
             (t
-             (let ((rem-depth (fx+ (fx- (fxand (fxshr md 1) 2047) (fxand depth 65535)) 1)) (no-del? (fx= (fxand md 1) 1)))
+             (let ((rem-depth (fx+ (fx- (fxand (fxshr md 1) 2047) (fxand depth 65535)) 1)) (no-del? (not (fx= (fxand md 4096) 0))))
                (if (fx< rem-depth 1) (values nil "toml: key path exceeds max-depth limit" keys frames)
                  (bind (ok k1 p1)
                    (let ((lut (lx/bare-lut)))
@@ -526,32 +526,26 @@
                                              "" keys (cons (VItDotted kpath tab depth) frames))))))
                              (values nil "toml: expected '=' in inline table" keys frames)))))))))))))))
 
-  ;; Parses any non-container TOML v1.0.0 scalar value starting at i (uses md bit 12 clean-lf? + inline unsigned decimal int).
+  ;; Parses any non-container TOML v1.0.0 scalar value starting at i (inline unsigned decimal int). md bits 0 and
+  ;; 12 hold the lf? and clean? results of validate-doc-fast.
   (def- parse-scalar-val ((s str) (i i64) (n i64) (md i64)) -> (values (? TomlVal) str i64)
     (let ((b (byte s i)))
       (cond
         ((fx= b 34)
-         (let ((no-del? (fx= (fxand md 1) 1))
-               (clean? (not (fx= (fxand md 4096) 0))))
-           (cond
-             ((triple-quote? s i n 34)
-              (bind (ok v p) (lx/parse-ml-basic-str s i n (cond (clean? 2) (no-del? 1) (t 0)))
-                (if ok (values (TStr v) "" p) (values nil v 0))))
-             (no-del?
-              (let* ((st (fx+ i 1)) (j (lx/scan-basic-short s st n)))
-                (cond
-                  ((and (fx< j n) (fx= (byte s j) 34)) (values (TStr (sub s st j)) "" (fx+ j 1)))
-                  ((and clean? (fx< j n) (fx= (byte s j) 92))
-                   (bind (ok v p) (lx/parse-basic-escaped s st j n) (if ok (values (TStr v) "" p) (values nil v 0))))
-                  (t (bind (ok v p) (lx/parse-basic-str s i n t) (if ok (values (TStr v) "" p) (values nil v 0)))))))
-             (t
-              (bind (ok v p) (lx/parse-basic-str s i n nil) (if ok (values (TStr v) "" p) (values nil v 0)))))))
+         (let* ((ml? (triple-quote? s i n 34)) (clean? (not (fx= (fxand md 4096) 0))) (st (fx+ i 1))
+                (j (if (and clean? (not ml?)) (lx/scan-basic-short s st n) n)) (b1 (if (fx< j n) (byte s j) 0)))
+           (if (fx= b1 34) (values (TStr (sub s st j)) "" (fx+ j 1))
+             (bind (ok v p)
+               (cond (ml? (lx/parse-ml-basic-str s i n (fx+ 1 (fxand md 1))))
+                     ((fx= b1 92) (lx/parse-basic-escaped s st j n))
+                     (t (lx/parse-basic-str s i n clean?)))
+               (if ok (values (TStr v) "" p) (values nil v 0))))))
         ((fx= b 39)
          (let ((clean? (not (fx= (fxand md 4096) 0))))
            (bind (ok v p)
              (cond
                ((triple-quote? s i n 39)
-                (if clean? (lx/parse-ml-lit-clean s i n) (lx/parse-ml-literal-str s i n)))
+                (if (fx= (fxand md 1) 1) (lx/parse-ml-lit-clean s i n) (lx/parse-ml-literal-str s i n)))
                (clean? (lx/parse-lit-clean s i n))
                (t (lx/parse-literal-str s i n)))
              (if ok (values (TStr v) "" p) (values nil v 0)))))
@@ -593,7 +587,7 @@
       ((or (fx= (fxand lmd 57344) 0) (fx>= (fxshr lmd 16) (fxand (fxshr lmd 1) 2047))) (values nil 0 keys))
       ((fx= vb 91) (bind (tv p2 k2 _acc) (parse-flat-arr-leaf s (fx+ p 1) n (fx+ lmd 57344) max-k keys nil) (values tv p2 k2)))
       (t (parse-flat-it-leaf s (fx+ p 1) n (fx+ lmd 57344) max-k keys nil 0 0 (make-map)))))
-  ;; Self-tail-recursive array fast path (handles multiline ws, trailing commas, and clean-lf comments).
+  ;; Self-tail-recursive array fast path (handles multiline ws, trailing commas, and comments of a clean document).
   ;; Returns (values val next-i keys acc); a nil val means parse-val-run resumes at element start next-i with acc and keys.
   (def- parse-flat-arr-leaf ((s str) (i i64) (n i64) (lmd i64) (max-k i64) (keys i64) (acc (list TomlVal)))
     -> (values (? TomlVal) i64 i64 (list TomlVal))
@@ -704,7 +698,7 @@
     -> (values (list str) (? TomlVal) str i64 i64 i64)
     (let ((rem-depth (fx+ (fx- (fxand (fxshr md 1) 2047) hd) 1)))
       (if (fx< rem-depth 2) (values nil nil "toml: key path exceeds max-depth limit" 0 keys 0)
-        (bind (dok kpath derr p1) (parse-key-tail s dot-pos n rem-depth k1 (fx= (fxand md 1) 1))
+        (bind (dok kpath derr p1) (parse-key-tail s dot-pos n rem-depth k1 (not (fx= (fxand md 4096) 0)))
           (if (not dok) (values nil nil derr 0 keys 0)
             (let ((ep (l-skip-ws s p1 n)))
               (if (or (fx>= ep n) (not (fx= (byte s ep) 61))) (values nil nil "toml: expected '=' after key" 0 keys 0)
@@ -752,7 +746,7 @@
              ((not (fx= (byte lut b) 0))
               (let* ((p1 (l-scan-bare s (fx+ p 1) n lut)) (q (skip-eq-val s p1 n))) (values (if (fx>= q 0) (sub s p p1) "") q)))
              ((or (fx= b 34) (fx= b 39))
-              (bind (ok k0 p1) (lx/parse-simple-key s p n (fx= (fxand md 1) 1)) (values k0 (if ok (skip-eq-val s p1 n) -1))))
+              (bind (ok k0 p1) (lx/parse-simple-key s p n (not (fx= (fxand md 4096) 0))) (values k0 (if ok (skip-eq-val s p1 n) -1))))
              (t (values "" -1)))
            (let* ((cnt (fxshr meta 3)) (bit (key-bit k)))
              (cond
@@ -802,7 +796,7 @@
                  (bind (next-i eerr) (lx/expect-eol s p4 n) (values (PSet (list (sub s q p1)) dpath tv lead) 0 next-i keys2 eerr)))))))
         (t
          (bind (ok k1 p1)
-           (if (fx= (byte (lx/bare-lut) b) 0) (lx/parse-simple-key s p n (fx= (fxand md 1) 1))
+           (if (fx= (byte (lx/bare-lut) b) 0) (lx/parse-simple-key s p n (not (fx= (fxand md 4096) 0)))
              (let ((j (l-scan-bare s (fx+ p 1) n (lx/bare-lut)))) (values t (sub s p j) j)))
            (if (not ok) (values (PNone 0) 0 0 keys k1)
              (let* ((p3 (skip-eq-val s p1 n)) (p2 (fx- -1 p3)))
@@ -915,7 +909,7 @@
                                 ((and (fx>= h1 0) (stringp mc1) (fx= (len mc1) 0)) (fx+ 384 h1)) (t -1))))
                  (values (TDateTime dt) p ms))))))))
 
-  ;; Parses one clean-lf? TOML scalar using read-only borrows of sv and tv, delegating uncached forms to parse-scalar-val.
+  ;; Parses one scalar of a clean document using read-only borrows of sv and tv, delegating uncached forms to parse-scalar-val.
   (def- fast-scalar-borrow ((s str) (i i64) (n i64) (md i64) (sv (&vec str)) (tv (&vec TomlVal)))
     -> (values (? TomlVal) i64 i64)
     (let ((b (byte s i)) (cmd (fxor md 4096)))
@@ -949,7 +943,7 @@
            (values (at tv 929) (fx+ i 5) -1) (values nil 0 -1)))
         (t (bind (v _e p) (parse-scalar-val s i n cmd) (values v p -1))))))
 
-  ;; Ultra-compact flat scalar array loop for clean-lf? composite misses (zero ValFrame/NTab allocs).
+  ;; Ultra-compact flat scalar array loop for composite misses in a clean document (zero ValFrame/NTab allocs).
   (def- fast-arr-loop ((s str) (i i64) (n i64) (md i64) (max-k i64) (keys i64)
                        (sv (&vec str)) (tv (&vec TomlVal)) (acc (list TomlVal))) -> (values (? TomlVal) i64 i64)
     (let ((p (if (and (fx< i n) (fx= (byte s i) 32)) (fx+ i 1) i)))
@@ -965,7 +959,7 @@
                            ((fx= b2 93) (values (TArray (reverse acc1)) (fx+ p2 1) k1))
                            (t (values nil 0 k1))))))))))))
 
-  ;; Ultra-compact inline-table loop `{ k = v, ... }` for clean-lf? composite misses (zero ValFrame/NTab/ks/ms bloat).
+  ;; Ultra-compact inline-table loop `{ k = v, ... }` for composite misses in a clean document (zero ValFrame/NTab/ks/ms bloat).
   (def- fast-it-loop ((s str) (i i64) (n i64) (md i64) (max-k i64) (keys i64)
                       (sv (&vec str)) (tv (&vec TomlVal)) (kvs (list (pair str TomlVal))) (first? bool))
     -> (values (? TomlVal) i64 i64)
@@ -993,9 +987,9 @@
   ;; Returns (values cached-val next-i elem-cnt cache-slot): hit iff cached-val != nil, else cache-slot >= 0 if empty slot available.
   (def- fast-comp-lookup ((s str) (p3 i64) (n i64) (sv (&vec str)) (tv (&vec TomlVal)))
     -> (values (? TomlVal) i64 i64 i64)
-    (let ((nl (lx/find-byte-swar s p3 n 10)))
-      (if (and (fx> nl p3) (fx<= (fx- nl p3) 64))
-        (let* ((cl (fx- nl p3)) (h (lx/hash-slice-64 s p3 nl)) (cs (at sv (fx+ 740 h))))
+    (let* ((nl (lx/find-byte-swar s p3 n 10)) (e (if (and (fx> nl p3) (fx= (byte s (fx- nl 1)) 13)) (fx- nl 1) nl)))
+      (if (and (fx> e p3) (fx<= (fx- e p3) 64))
+        (let* ((cl (fx- e p3)) (h (lx/hash-slice-64 s p3 e)) (cs (at sv (fx+ 740 h))))
           (if (stringp cs)
             (let ((csl (len cs)))
               (cond
@@ -1019,9 +1013,9 @@
             (fast-arr-loop s (fx+ p3 1) n md max-u 0 sv tv nil)
             (fast-it-loop s (fx+ p3 1) n md max-u 0 sv tv nil t))
           (if (null v) (values nil 0 0 -1)
-            (let* ((eol-lf? (and (fx< p4 n) (fx= (byte s p4) 10)))
-                   (nxt (if eol-lf? (fx+ p4 1) (lx/fast-eol s p4 n)))
-                   (cpk (if (and eol-lf? (fx>= csl 0) (fx<= (fx- p4 p3) 64) (fx<= used 16)) (fxor (fxshl csl 28) p4) -1)))
+            (let* ((eol? (and (fx< p4 n) (let ((b4 (byte s p4))) (or (fx= b4 10) (fx= b4 13)))))
+                   (nxt (lx/fast-eol s p4 n))
+                   (cpk (if (and eol? (fx>= csl 0) (fx<= (fx- p4 p3) 64) (fx<= used 16)) (fxor (fxshl csl 28) p4) -1)))
               (if (fx< nxt 0) (values nil 0 0 -1) (values v nxt used cpk))))))))
 
   ;; Records learned dotted-key (prefix, k2) pairs into sv[640..735] during package-0 shape learning (runs once per doc).
@@ -1313,37 +1307,36 @@
             (let* ((aot? (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 91))) (kp (fx+ p (if aot? 2 1))))
               (bind (je hk hsl hins?) (lx/scan-bare-borrow s kp n sv)
                 (let* ((end-q (if aot? (fx+ je 2) (fx+ je 1)))
-                       (closed? (and (fx> je kp) (fx<= end-q n) (fx= (byte s je) 93)
-                                     (or (not aot?) (fx= (byte s (fx+ je 1)) 93))
-                                     (or (fx= end-q n) (fx= (byte s end-q) 10))))
-                       ((sv1 (!vec str)) (if (and closed? hins? (fx>= hsl 0)) (put sv hsl hk) sv)))
-                  (if (or (not closed?) (fx< hsl 0) (fx< (fxshr md 1) (if aot? 2 1)) (fx>= keys max-k))
-                    (res/None)
-                    (let ((nxt (if (fx< end-q n) (fx+ end-q 1) n)))
-                      (if (and aot? (fx= (tsecacc-mode sec) 2) (eq hk (tsecacc-sk sec)))
-                        (let* ((sh0 (tsecacc-shplen sec))
-                               (sh1 (if (and (fx= sh0 0) (fx> sidx 0) (fx<= sidx 32)) sidx sh0))
-                               (hdr0 (if (and (fx= sh0 0) (fx> sh1 0) (fx<= (fx- nxt p) 24)) (sub s p nxt) (at sv1 736)))
-                               ((sv2 (!vec str)) (if (and (fx= sh0 0) (fx> sh1 0) (fx<= (fx- nxt p) 24)) (put sv1 736 hdr0) sv1))
-                               (aot1 (cons (TTable (reverse cur)) (tsecacc-aot sec)))
-                               (hl (if (stringp hdr0) (len hdr0) 0))
-                               (enter-warm? (and (fx= sh0 0) (fx> sh1 0) (fx> hl 0) (fx>= (fxshr md 1) 3)))
-                               (next-warm (if (or (fx= sh0 0) (fx= sidx -10)) -1 (fx- sidx 1)))
-                               (run-fast? (and (fx> sh1 0) (fx> hl 0) (fx>= (fxshr md 1) 3) (fx<= next-warm -3))))
-                          (cond
-                            (enter-warm?
-                             (let (((sv2p (!vec str)) (prune-const-slots s nxt n 0 sh1 sv2 tv)))
-                               (fast-shape-warm s nxt nxt n (fxor (fxshl sh1 6) (fxshl md 17)) max-k (fx+ keys 1) (fx+ keys 1)
-                                                nil hdr0 aot1 sec sv2p tv)))
-                            (run-fast?
-                             (let (((sv2p (!vec str)) (prune-const-slots s nxt n 0 sh1 sv2 tv)))
-                               (run-shape-aot s nxt n md max-k (fx+ keys 1) sh1 hdr0 hl aot1 sec sv2p tv)))
-                            (t (fast-toml-loop s nxt n md max-k (make-tsecacc 2 (tsecacc-root sec) hk aot1 sh1) nil 0 (fx+ keys 1) next-warm sv2 tv))))
-                        (bind (sok r1) (flush-sec sec cur)
-                          (if (not sok) (res/None)
-                            (let ((learn0 (and aot? (fx= (string-length (at sv1 640)) 0))))
-                              (fast-toml-loop s nxt n md max-k (make-tsecacc (if aot? 2 1) r1 hk nil (if learn0 0 -1))
-                                              nil 0 (fx+ keys 1) (if learn0 0 -1) sv1 tv))))))))))
+                       (nxt (if (and (fx> je kp) (fx<= end-q n) (fx= (byte s je) 93) (or (not aot?) (fx= (byte s (fx+ je 1)) 93)))
+                              (lx/fast-eol s end-q n) -1))
+                       ((sv1 (!vec str)) (if (and (fx>= nxt 0) hins? (fx>= hsl 0)) (put sv hsl hk) sv)))
+                  (cond
+                    ((or (fx< nxt 0) (fx< hsl 0) (fx< (fxshr md 1) (if aot? 2 1)) (fx>= keys max-k)) (res/None))
+                    ((and aot? (fx= (tsecacc-mode sec) 2) (eq hk (tsecacc-sk sec)))
+                     (let* ((sh0 (tsecacc-shplen sec))
+                            (sh1 (if (and (fx= sh0 0) (fx> sidx 0) (fx<= sidx 32)) sidx sh0))
+                            (hdr0 (if (and (fx= sh0 0) (fx> sh1 0) (fx<= (fx- nxt p) 24)) (sub s p nxt) (at sv1 736)))
+                            ((sv2 (!vec str)) (if (and (fx= sh0 0) (fx> sh1 0) (fx<= (fx- nxt p) 24)) (put sv1 736 hdr0) sv1))
+                            (aot1 (cons (TTable (reverse cur)) (tsecacc-aot sec)))
+                            (hl (if (stringp hdr0) (len hdr0) 0))
+                            (enter-warm? (and (fx= sh0 0) (fx> sh1 0) (fx> hl 0) (fx>= (fxshr md 1) 3)))
+                            (next-warm (if (or (fx= sh0 0) (fx= sidx -10)) -1 (fx- sidx 1)))
+                            (run-fast? (and (fx> sh1 0) (fx> hl 0) (fx>= (fxshr md 1) 3) (fx<= next-warm -3))))
+                       (cond
+                         (enter-warm?
+                          (let (((sv2p (!vec str)) (prune-const-slots s nxt n 0 sh1 sv2 tv)))
+                            (fast-shape-warm s nxt nxt n (fxor (fxshl sh1 6) (fxshl md 17)) max-k (fx+ keys 1) (fx+ keys 1)
+                                             nil hdr0 aot1 sec sv2p tv)))
+                         (run-fast?
+                          (let (((sv2p (!vec str)) (prune-const-slots s nxt n 0 sh1 sv2 tv)))
+                            (run-shape-aot s nxt n md max-k (fx+ keys 1) sh1 hdr0 hl aot1 sec sv2p tv)))
+                         (t (fast-toml-loop s nxt n md max-k (make-tsecacc 2 (tsecacc-root sec) hk aot1 sh1) nil 0 (fx+ keys 1) next-warm sv2 tv)))))
+                    (t
+                     (bind (sok r1) (flush-sec sec cur)
+                       (if (not sok) (res/None)
+                         (let ((learn0 (and aot? (fx= (string-length (at sv1 640)) 0))))
+                           (fast-toml-loop s nxt n md max-k (make-tsecacc (if aot? 2 1) r1 hk nil (if learn0 0 -1))
+                                           nil 0 (fx+ keys 1) (if learn0 0 -1) sv1 tv)))))))))
             (let ((hdepth (tsecacc-mode sec))
                   (learn? (and (fx= (tsecacc-shplen sec) 0) (fx>= sidx 0) (fx< sidx 32))))
               (bind (p3 k1 ksl kins?) (lx/scan-key-eq s p n sv)
@@ -1414,16 +1407,16 @@
           (max-depth (let ((md (tomlopts-max-depth opts))) (cond ((fx< md 0) 0) ((fx> md 1024) 1024) (t md))))
           (max-keys (let ((mk (tomlopts-max-keys opts))) (if (fx< mk 0) 0 mk))))
       (if (fx> n max-bytes) (res/Err "toml: input exceeds max-bytes limit")
-        (bind (verr no-del? clean-lf?) (lx/validate-doc-fast src n)
+        (bind (verr lf? clean?) (lx/validate-doc-fast src n)
           (if (fx> (len verr) 0) (res/Err verr)
-            (let ((md0 (fxor (fxshl max-depth 1) (if no-del? 1 0))))
-              (match (if (and clean-lf? (fx>= n 256) (fast-aot-candidate-at? src 0 (if (fx< n 4096) n 4096) n))
+            (let ((md0 (fxor (fxshl max-depth 1) (if lf? 1 0))))
+              (match (if (and clean? (fx>= n 256) (fast-aot-candidate-at? src 0 (if (fx< n 4096) n 4096) n))
                        (let* (((sv0 (!vec str)) (vec-make 1028 "")) ((tv0 (!vec TomlVal)) (vec-make 1506 (TStr "")))
                               ((tv1 (!vec TomlVal)) (put tv0 928 (TBool t))) ((tv2 (!vec TomlVal)) (put tv1 929 (TBool nil))))
                          (fast-toml-loop src 0 n md0 max-keys (make-tsecacc 0 nil "" nil -1) nil 0 0 -1 sv0 tv2))
                        (res/None))
                 ((res/Some fv) (res/Ok fv))
-                ((res/None) (parse-doc-loop src 0 n (fxor md0 (if clean-lf? 4096 0)) max-keys nil nil nil 0 (empty-ntab 1) 0 0 (PNone 0) (make-map))))))))))
+                ((res/None) (parse-doc-loop src 0 n (fxor md0 (if clean? 4096 0)) max-keys nil nil nil 0 (empty-ntab 1) 0 0 (PNone 0) (make-map))))))))))
   ;; Parses a TOML v1.0.0 document using default strict resource caps (64 depth, 100k keys, 16 MiB).
   (def toml-parse ((src str)) -> (res/Result TomlVal str) (toml-parse-opts src (default-toml-opts)))
   ;; Appends a signed 64-bit TomlInt directly into sb via strbuf-push-i64! on the fixnum headroom fast path.
