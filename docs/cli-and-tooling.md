@@ -3445,6 +3445,9 @@ All major subsystem and formal-verification runners support parallel execution a
     is a `[SKIP]`, but a path explicitly named with `--bin PATH` or `--lib PATH` must exist under `--check`), and
     `tools/scripts/check-pure-aln-gpu.aln --check` (Pure-Alien GPU PTX retirement freeze & anti-smuggling
     lint gate; standalone `make check-pure-aln-gpu`)
+  - **Number of parts:** an `ML_TEST_TAIL` that the caller sets also goes to `run_ml_tests.aln` as `--tail`. The run fails at once
+    unless `1` stands with the last `cpu` part that the runner has and `0` with the others, so a workflow that starts too few
+    parts cannot pass. Without it, a part runs by hand as before, with the trailing checks after it.
   - **Emitter-only size check:** Run `tools/scripts/check-ml-rt-size.aln --emitter-only` with `--bin PATH`,
     `--lib PATH`, or both. Pass already stripped `-Os` artifacts. The gate requires each named artifact to be
     a non-empty regular file of at most 12 MiB. It checks file sizes without scanning `ext/ml` or inspecting

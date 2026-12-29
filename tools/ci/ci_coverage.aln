@@ -17,7 +17,7 @@
 ;;;      prerequisite directly referenced by a `test-*` target), verified in one O(N) corpus scan.
 ;;;   6. The sharded suites run whole: the reachable `make test-lib` runs are exactly `--shard 0 N .. N-1 N`, once each for
 ;;;      one N, with PKG_TEST_HAL=1 on shard 0 only, and the reachable `make test-ml-cpu` runs are exactly
-;;;      ML_TEST_SUITE=cpu_a .. cpu_e, once each, with ML_TEST_TAIL=1 on cpu_e only.
+;;;      ML_TEST_SUITE=cpu_a .. up to the number of parts in run_ml_tests.aln (ci_ml_parts.aln), once each, with ML_TEST_TAIL=1 on the last only.
 ;;;      Every test-lib shard uses the same exclusions. DW and audio replacements, and test-lib when it
 ;;;      covers test-media, must run their full recipes from reachable arms of the pinned shard case.
 ;;;   7. The job that runs them is written in one strict form: only known job, matrix and step keys, and a shard `case` whose
@@ -26,6 +26,7 @@
 ;;;      checkout could change what the suites run on. The ACR jobs have their pins in `ci_acr_jobs.aln`.
 
 (module ci_coverage
+  (import ci_ml_parts :as mlp)
   (import crypto :as crypto)
   (import str :as s)
   (export
@@ -1502,10 +1503,7 @@
 
   ;; True when string `x` is already in list `xs`.
   (def- list-has-str-p ((x str) (xs (list str))) -> bool
-    (cond
-      ((null xs) nil)
-      ((equal x (car xs)) t)
-      (t (list-has-str-p x (cdr xs)))))
+    (and (pairp xs) (or (equal x (car xs)) (list-has-str-p x (cdr xs)))))
 
   ;; Single-pass O(len(hay)) scanner collecting every referenced `tests/<domain>` followed by `/` or `"`
   ;; at a valid repo-relative boundary (`tests/<dom>/`, `./tests/<dom>/`, `"tests/<dom>"`) into a membership map.
@@ -1683,24 +1681,21 @@
             (check-lib-runs (cdr runs) dedup (if (fx= n0 0) n n0) (if (fx= n0 0) dw dw0)
                             (count-strs (list lbl) got) e4))))))
 
-  ;; The parts of `make test-ml-cpu`, in order. The last one also runs the trailing checks.
-  (def- ml-cpu-parts () -> (list str) (list "cpu_a" "cpu_b" "cpu_c" "cpu_d" "cpu_e"))
-
   ;; Check each `make test-ml-cpu` run -> `(errs . counts-by-part)`.
-  (def- check-ml-runs ((runs (list (list str))) (got (map str i64)) (errs (list str))) -> (pair (list str) (map str i64))
+  (def- check-ml-runs ((runs (list (list str))) (parts (list str)) (got (map str i64)) (errs (list str))) -> (pair (list str) (map str i64))
     (if (null runs)
       (cons errs got)
       (let* ((ws (car runs))
              (stray (stray-setting ws (list "ML_TEST_JOBS" "ML_TEST_SUITE" "ML_TEST_TAIL")))
              (part (one-setting ws "ML_TEST_SUITE"))
-             (tail (if (equal part "cpu_e") "1" "0"))
+             (final (if (null parts) "?" (car (reverse parts)))) (tail (if (equal part final) "1" "0"))
              (e0 (check-jobs-setting "test-ml-cpu" ws "ML_TEST_JOBS" errs))
              (e1 (if (equal stray "") e0 (cons (cat "test-ml-cpu run has the setting '" stray "', which could narrow the part") e0))))
-        (if (not (list-has-str-p part (ml-cpu-parts)))
-          (check-ml-runs (cdr runs) got (cons (cat "test-ml-cpu run needs one ML_TEST_SUITE=cpu_a..cpu_e, got '" part "'") e1))
-          (check-ml-runs (cdr runs) (count-strs (list part) got)
+        (if (not (list-has-str-p part parts))
+          (check-ml-runs (cdr runs) parts got (cons (cat "test-ml-cpu run needs one ML_TEST_SUITE=cpu_a.." final ", got '" part "'") e1))
+          (check-ml-runs (cdr runs) parts (count-strs (list part) got)
             (if (equal (one-setting ws "ML_TEST_TAIL") tail) e1
-              (cons (cat "test-ml-cpu part " part " must set ML_TEST_TAIL=" tail " once (the trailing checks run on cpu_e only)") e1)))))))
+              (cons (cat "test-ml-cpu part " part " must set ML_TEST_TAIL=" tail " once (the trailing checks run on " final " only)") e1)))))))
 
   ;; True when the allowlist credits test-lib with covering test-media.
   (def- media-covered-p ((ents (list any))) -> bool
@@ -1758,7 +1753,7 @@
         (cons (cat target " recipe must run the full suite unconditionally") e1))))
 
   ;; Check that CI runs add up to each full sharded suite and verify its replacement coverage.
-  (def- check-sharded-suites ((mk-r (vec any)) (ci-m (map str (list (list str)))) (dedup bool)
+  (def- check-sharded-suites ((parts (list str)) (mk-r (vec any)) (ci-m (map str (list (list str)))) (dedup bool)
                               (strict (map str i64)) (required bool)) -> (list str)
     (let* ((mk-m (at mk-r 1))
            (errs (check-audio-run mk-m ci-m nil))
@@ -1771,8 +1766,8 @@
            (e2 (if (at lib 3) (check-covering-suite "test-dw" ci-m strict required mk-r e1) e1))
            (e3 (if dedup (check-covering-suite "test-audio-rt" ci-m strict required mk-r
                            (check-covering-suite "test-lib" ci-m strict required mk-r e2)) e2))
-           (ml (check-ml-runs (reverse (get-or ci-m "test-ml-cpu" nil)) (map) e3)))
-      (if (has mk-m "test-ml-cpu") (check-parts-once "test-ml-cpu" (ml-cpu-parts) (cdr ml) (car ml)) e3)))
+           (ml (check-ml-runs (reverse (get-or ci-m "test-ml-cpu" nil)) parts (map) e3)))
+      (if (has mk-m "test-ml-cpu") (check-parts-once "test-ml-cpu" parts (cdr ml) (if (null parts) (cons "tests/ml/run_ml_tests.aln: no number of cpu parts found; section-parts must be defined once, at top level, with one entry (\"cpu\" . N), and used only in (assoc KEY (section-parts))" (car ml)) (car ml))) e3)))
 
   ;; Prefix every message with the workflow copy it is about.
   (def- prefix-errs ((path str) (xs (list str)) (acc (list str))) -> (list str)
@@ -2119,7 +2114,7 @@
   ;; Accepted SHA-256 digests of the whole job `linux-domain-suites`, comments included. The pre-push gate judges a commit
   ;; with the pins of `origin/main`, so land a new pin next to the old one first, then change the job and drop the old pin.
   (def- shard-job-pins () -> (list str)
-    (list "4f82f073918170b71f4a85153f080ab318da1035b07ceef3eb1cbca25d3f43c3"))
+    (list "4f82f073918170b71f4a85153f080ab318da1035b07ceef3eb1cbca25d3f43c3" "4e36d17b66cf44d9d9da540abc000daa83d4ede7e5948271fc1e34f8e99b18e8"))
 
   ;; The lines `ls` without their numbers, each ended by a line feed.
   (def- line-texts ((ls (list (pair i64 str))) (sb !strbuf)) -> str
@@ -2168,12 +2163,12 @@
 
   ;; Check the sharded suites of one workflow copy, prefixing its `path` to every error. A workflow that names the pinned job
   ;; is checked even when the Makefile has neither suite, so renaming both targets cannot switch the pin off.
-  (def- check-workflow-copy ((path str) (yml str) (mk-r (vec any)) (ci (pair (map str (list (list str))) bool))
+  (def- check-workflow-copy ((parts (list str)) (path str) (yml str) (mk-r (vec any)) (ci (pair (map str (list (list str))) bool))
                               (pins (list str)) (dedup bool) (errs (list str))) -> (list str)
     (let* ((mk-m (at mk-r 1))
            (check (or (has mk-m "test-lib") (has mk-m "test-ml-cpu") (s/contains yml "linux-domain-suites")))
            (form (if check (check-shard-form yml) (cons nil (map))))
-           (e1 (check-sharded-suites mk-r (car ci) dedup (cdr form) (cdr ci)))
+           (e1 (check-sharded-suites parts mk-r (car ci) dedup (cdr form) (cdr ci)))
            (e2 (if check (append (car form) (check-job-pin yml pins)) nil)))
       (append (prefix-errs path (append e1 e2) nil) errs)))
 
@@ -2204,9 +2199,9 @@
            (e2 (append (reverse (at al-r 3)) e1))
            (e3 (check-targets-covered tgts ci-m al-m e2))
            (e4a (check-allowlist-entries al-ents mk-m ci-m e3))
-           (e4b (check-workflow-copy ".github/workflows/multi-target.yml" yml-text mk-r ci pins (media-covered-p al-ents) e4a))
+           (parts (mlp/cpu-parts (get-or runner-texts "tests/ml/run_ml_tests.aln" ""))) (e4b (check-workflow-copy parts ".github/workflows/multi-target.yml" yml-text mk-r ci pins (media-covered-p al-ents) e4a))
            (e4 (if (equal yml-text mirror-yml-text) e4b
-                 (check-workflow-copy "tools/ci/multi-target.yml" mirror-yml-text mk-r (parse-ci-workflow mirror-yml-text) pins (media-covered-p al-ents) e4b)))
+                 (check-workflow-copy parts "tools/ci/multi-target.yml" mirror-yml-text mk-r (parse-ci-workflow mirror-yml-text) pins (media-covered-p al-ents) e4b)))
            (all-rec (join-makefile-recipes tgts rm))
            (refs0 (extract-recipe-script-refs all-rec))
            (refs1 (if (and (s/contains all-rec "build/alien-test")
@@ -2319,7 +2314,7 @@
       (if (fx= f46 0)
         (print "[PASS] ci_coverage self-test: 46/46 positive & negative mutant checks passed")
         (print-err (cat "[FAIL] ci_coverage self-test: " (str f46) " failure(s)")))
-      (fx+ f46 (fx+ (run-self-test-shards) (run-self-test-covering-suites)))))
+      (fx+ (mlp/run-self-test) (fx+ f46 (fx+ (run-self-test-shards) (run-self-test-covering-suites))))))
 
   ;; One `case` arm of the sharded-suite fixture: matrix value `m` runs `cmd` the way the real workflow does.
   (def- st-arm ((m str) (cmd str)) -> str
@@ -2481,10 +2476,21 @@
   (def- any-contains-p ((xs (list str)) (needle str)) -> bool
     (cond ((null xs) nil) ((s/contains (car xs) needle) t) (t (any-contains-p (cdr xs) needle))))
 
-  ;; Errors for a Makefile with only the two sharded suites, the workflow `yml`, its mirror copy `mirror` and the pins `pins`.
-  (def- st-audit-with ((yml str) (mirror str) (pins (list str))) -> (list str) !try
+  ;; Errors for a Makefile with only the two sharded suites, the workflow `yml`, its mirror copy `mirror`, the pins `pins` and `parts` of the ML suite.
+  (def- st-runners ((parts str)) -> (map str str) (if (equal parts "none") (map) (map "tests/ml/run_ml_tests.aln" (cat "(def- section-parts () -> (list (pair str i64)) '((\"cpu\" . " parts ") (\"m0\" . 26)))"))))
+  (def- st-audit-with ((yml str) (mirror str) (pins (list str))) -> (list str) !try (st-audit-parts yml mirror pins "5"))
+  (def- st-audit-parts ((yml str) (mirror str) (pins (list str)) (parts str)) -> (list str) !try
     (at (audit-with-pins "test-lib:\n\t./tests/run_pkg_test.aln tests/dw/a.aln\ntest-ml-cpu:\n\t./tests/ml/run_ml_tests.aln\n" yml mirror
-          "(ci-test-allowlist (version 1) (targets))" (list "tests/dw/a.aln" "tests/ml/b.aln") (map) pins) 2))
+          "(ci-test-allowlist (version 1) (targets))" (list "tests/dw/a.aln" "tests/ml/b.aln") (st-runners parts) pins) 2))
+
+  ;; Both copies must start the parts of the runner: `yml` starts five, `y6` six, `gap` leaves out cpu_e. `run` gives the errors for two copies and a runner with n parts.
+  (def- st-ml-parts ((yml str) (fails i64)) -> i64 (!io !try)
+    (let* ((run (lambda ((a str) (b str) (n str)) -> str (cat "\n" (string-join (st-audit-parts a b (list (crypto/sha256-hex (shard-job-text a)) (crypto/sha256-hex (shard-job-text b))) n) "\n")))) (gap (s/replace-all yml "cpu_e ML_TEST_TAIL=1" "cpu_f ML_TEST_TAIL=1"))
+           (fi "; then FAILED+=(\"x\"); fi\n") (one "\n.github/workflows/multi-target.yml: test-ml-cpu ") (two "\ntools/ci/multi-target.yml: test-ml-cpu ") (y6 (s/replace-all yml (cat "cpu_e ML_TEST_TAIL=1" fi) (cat "cpu_e ML_TEST_TAIL=0" fi "              if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_f ML_TEST_TAIL=1" fi)))
+           (r56 (run yml yml "6")) (rgap (run gap gap "6")) (r66 (run y6 (cat y6 "# x\n") "6")) (r65 (run y6 yml "6")) (r5g (run yml gap "5"))
+           (f1 (st-assert (and (s/contains r56 (cat one "part cpu_f runs 0 times")) (s/contains r56 (cat one "part cpu_e must set ML_TEST_TAIL=0 once")) (s/contains rgap (cat one "part cpu_e runs 0 times")) (not (s/contains rgap "TAIL"))) "a workflow with fewer parts than the runner fails" fails))
+           (f2 (st-assert (and (s/contains (run yml yml "") "no number of cpu parts") (s/contains (run yml yml "none") "no number of cpu parts") (equal (run y6 y6 "6") "\n") (not (s/contains r66 "test-ml-cpu")) (s/contains r66 "mirror drift")) "a runner without a number fails, and six parts pass, also in two copies that differ elsewhere" f1)))
+      (st-assert (and (s/contains r65 (cat two "part cpu_f runs 0 times")) (s/contains r5g (cat two "part cpu_e runs 0 times")) (s/contains r5g "cpu_a..cpu_e, got 'cpu_f'") (not (s/contains (cat r65 r5g) one))) "a second copy with other parts than the runner fails" f2)))
 
   ;; `st-audit-with` the pin of the valid fixture.
   (def- st-shard-audit ((yml str) (mirror str)) -> (list str) !try
@@ -2518,8 +2524,7 @@
   ;; Audit with the fixture's own digest, so a matching pin cannot make a structural fault pass.
   (def- st-suite-audit ((mk str) (yml str) (dedup bool)) -> (list str) !try
     (let ((allow (if dedup "(target \"test-media\" subset-covered-by:test-lib \"media sections\")" "")))
-      (at (audit-with-pins mk yml yml (cat "(ci-test-allowlist (version 1) (targets " allow "))")
-            (list "tests/ml/b.aln") (map) (list (crypto/sha256-hex (shard-job-text yml)))) 2)))
+      (at (audit-with-pins mk yml yml (cat "(ci-test-allowlist (version 1) (targets " allow "))") (list "tests/ml/b.aln") (st-runners "5") (list (crypto/sha256-hex (shard-job-text yml)))) 2)))
 
   ;; Require the diagnostic for each re-pinned workflow or recipe edit.
   (def- st-suite-faults ((faults (list (list str))) (mk str) (yml str) (dedup bool) (recipe bool) (fails i64)) -> i64 (!io !try)
@@ -2707,8 +2712,7 @@
            (quoted (st-swap yml "  ci-summary:" "  \"linux-domain-suites\":\n    steps:\n  ci-summary:"))
            (f2e (st-assert (st-reports-p (st-shard-audit quoted quoted) ".github/workflows/multi-target.yml" "the job linux-domain-suites has a second, quoted key") "a second, quoted key of the job fails" f2d))
            (other (st-swap yml "    timeout-minutes: 60" "    timeout-minutes: 6"))
-           (renamed (at (audit-with-pins "test-dw:\n\t./tests/run_pkg_test.aln tests/dw/a.aln\n" other other "(ci-test-allowlist (version 1) (targets))"
-                          (list "tests/dw/a.aln") (map) (list (crypto/sha256-hex (shard-job-text yml)))) 2))
+           (renamed (at (audit-with-pins "test-dw:\n\t./tests/run_pkg_test.aln tests/dw/a.aln\n" other other "(ci-test-allowlist (version 1) (targets))" (list "tests/dw/a.aln") (map) (list (crypto/sha256-hex (shard-job-text yml)))) 2))
            (f2f (st-assert (st-reports-p renamed ".github/workflows/multi-target.yml" "the job linux-domain-suites changed") "the pin holds when the Makefile has neither sharded suite" f2e))
            (never "    if: github.ref == 'refs/heads/never'\n  ci-summary:")
            (hidden (list (list "  ci-summary:" (cat "  # ${{ x }}\n" never) "'if: github.ref == 'refs/heads/never'' is not allowed in the sharded suite job")
@@ -2720,7 +2724,7 @@
            (f2g0 (st-assert (and (fx= (len (nel)) 2) (fx= (len (ls)) 3) (fx= (at (ps) 2) 169)) "the Unicode line breaks are their UTF-8 bytes" f2f))
            (f2g (st-shard-fault-loop hidden yml f2g0))
            (noted (cat "# Shard ${{ matrix.shard }}.\n" (st-swap (st-swap yml "jobs:\n" "jobs:\n  # ${{ x }}\n") "  ci-summary:" "  ci-summary:\n    # ${{ x }}")))
-           (f2h (st-assert (null (st-shard-audit noted noted)) "YAML comments with an expression pass outside the pinned job" f2g))
+           (f2h (st-assert (null (st-shard-audit noted noted)) "YAML comments with an expression pass outside the pinned job" (st-ml-parts yml f2g)))
            (pin-faults (st-pin-faults))
            (n-faults (fx+ (fx+ (len faults) (len hidden)) (len pin-faults)))
            (dedup (st-dw-yml (st-dedup-yml yml) nil))
@@ -2740,7 +2744,7 @@
                            "audio jobs above 64 fail" f2l))
            (f3 (st-pin-fault-loop pin-faults yml (st-shard-fault-loop faults yml f2m))))
       (if (fx= f3 0)
-        (print (cat "[PASS] ci_coverage shard self-test: " (str (fx+ 14 n-faults)) " checks passed (" (str n-faults) " planted faults)"))
+        (print (cat "[PASS] ci_coverage shard self-test: " (str (fx+ 17 n-faults)) " checks passed (" (str n-faults) " planted faults)"))
         (print-err (cat "[FAIL] ci_coverage shard self-test: " (str f3) " failure(s)")))
       f3))
 

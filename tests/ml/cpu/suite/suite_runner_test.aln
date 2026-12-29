@@ -277,6 +277,55 @@
     (daemon-folder (at full 2) 2)
     (if (null new) t (progn (print (cat "[NOTE] expected-checks does not have " (string-join new " "))) t))))
 
+;; Exit status and output of the program runner with args in the stub repository of dir.
+(def- run-out ((dir str) (runner str) (args (list str))) -> (pair i64 str) (!fs !exec)
+  (write-file (sh/path-join dir "log") "")
+  (let ((r (sh/exec-in-dir (sh/path-join dir "repo") (stub-env dir "") (cons runner args) ""))) (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Index of the number of cpu parts in the runner source src.
+(def- parts-at ((src str)) -> i64 (let ((k "'((\"cpu\" . ")) (fx+ (string-find src k 0) (len k))))
+
+;; The runner source src with one cpu part more, whatever number it has.
+(def- one-part-more ((src str)) -> str
+  (let* ((i (parts-at src)) (j (digits-end src i)) (e (string-find src ")" (string-find src "(cons \"cpu\" '(" 0))))
+    (cat (sub src 0 e) " 75" (sub src e i) (str (fx+ (s/parse-uint (sub src i j)) 1)) (sub src j (len src)))))
+
+;; What `make test-ml-cpu` with args would start as its runner. tail is ML_TEST_TAIL in the environment. A make around this test
+;; must not add its own settings.
+(def- make-line ((args (list str)) (tail (? str))) -> str !exec
+  (let* ((r (sh/exec-in-dir "." (list (cons "MAKEFLAGS" nil) (cons "MAKEOVERRIDES" nil) (cons "MFLAGS" nil) (cons "ML_TEST_SUITE" nil) (cons "ML_TEST_TAIL" tail))
+              (append (list "make" "-n" "-o" "test-ml-w6" "test-ml-cpu" "ML_CAN_BUILD_ML_RT_LIB=0" "ML_TEST_SUITE=cpu_a") args) ""))
+         (i (string-find (at r 1) "./tests/ml/run_ml_tests.aln " 0)))
+    (if (fx< i 0) (cat "no runner in: " (at r 1) (at r 2)) (sub (at r 1) i (string-find (at r 1) "--jobs" i)))))
+
+;; `make test-ml-cpu` tells the runner whether it takes the part for the last one, and the runner compares that with its own number
+;; of parts. A wrong ML_TEST_TAIL ends the run before any suite starts, also when only the runner has got one part more. A run by
+;; hand without ML_TEST_TAIL, the whole suite and other sections are free.
+(def- tail-checks ((dir str) (runner str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (read-file "tests/ml/run_ml_tests.aln")) (i (parts-at src)) (n (s/parse-uint (sub src i (digits-end src i)))) (last (cat "cpu_" (sub "abcdefghijklmnopqrstuvwxyz" (fx- n 1) n)))
+         (copy (sh/path-join dir "run_ml_tests.aln")) (_w (write-file copy (one-part-more src)))
+         (b (sh/exec-cmd (list "build/alien-run" "--build-only" "--lib-dir" "lib" "--lib-dir" "tests/ml" copy) "")) (more (last-line (s/split-lines (s/trim (at b 1)))))
+         (refused (lambda ((what str) (run str) (tail str) (sec str) (words str)) -> bool
+           (let ((r (run-out dir run (list "--tail" tail "--fast" "--jobs" "2" sec))))
+             (check (cat what ": exit status, suites started and message with '" words "'")
+               (list (str (car r)) (sh/read-file-or (sh/path-join dir "log") "") (if (s/contains (cdr r) words) "yes" (cdr r))) (list "2" "" "yes")))))
+         (starts (lambda ((what str) (run str) (args (list str))) -> bool (check (cat what ": the run starts") (s/contains (cdr (run-out dir run args)) "=== Running ") t)))
+         (of (lambda ((parts i64)) -> str (cat " of the " (str parts) " parts of cpu in this runner, so it needs ML_TEST_TAIL="))))
+    (check (cat "a runner with one part more does not compile: " (at b 2)) (at b 0) 0)
+    (refused "the first part with 1" runner "1" "cpu_a" (cat "cpu_a is part 1" (of n) "0, not 1"))
+    (refused "the last part with 0" runner "0" last (cat last " is part " (str n) (of n) "1, not 0"))
+    (refused "one part more in the runner than in the workflow" more "1" last (cat last " is part " (str n) (of (fx+ n 1)) "0, not 1"))
+    (refused "a value that is neither" runner "2" "cpu_a" "wants 0 or 1")
+    (starts "the first part with 0" runner (list "--tail" "0" "--fast" "--jobs" "2" "cpu_a"))
+    (starts "the last part with 1" runner (list "--tail" "1" "--fast" "--jobs" "2" last))
+    (starts "one part more, with 0 for the last but one" more (list "--tail" "0" "--fast" "--jobs" "2" last))
+    (starts "the last part by hand" runner (list "--fast" "--jobs" "2" last))
+    (starts "another section with 0" runner (list "--tail" "0" "--fast" "rt_aln_a"))
+    (check "make with ML_TEST_TAIL=0" (make-line (list "ML_TEST_TAIL=0") nil) "./tests/ml/run_ml_tests.aln --tail 0 --fast ")
+    (check "make with ML_TEST_TAIL=1" (make-line (list "ML_TEST_TAIL=1") nil) "./tests/ml/run_ml_tests.aln --tail 1 --fast ")
+    (check "make with ML_TEST_TAIL in the environment" (make-line nil "0") "./tests/ml/run_ml_tests.aln --tail 0 --fast ")
+    (check "make by hand without ML_TEST_TAIL" (make-line nil nil) "./tests/ml/run_ml_tests.aln --fast ")))
+
 ;; Processes with the log of the stub repository in dir in their environment: a run, all below it, and the watchers.
 (def- run-pids ((dir str)) -> (list str) !exec
   (s/split-ws (at (sh/exec-cmd (list "/bin/sh" "-c" "grep -lszxF -- \"$1\" /proc/[0-9]*/environ | sed 's/[^0-9]//g'" "sh"
@@ -593,6 +642,8 @@
             (print "[PASS] jobs come back in time, and have failed when their output stays open, which ends nobody")
             (width-checks dir runner)
             (print "[PASS] every check, no command twice, and as many at a time as --jobs says")
+            (tail-checks dir runner)
+            (print "[PASS] ML_TEST_TAIL must fit the number of cpu parts in the runner that runs")
             (ended-checks dir runner)
             (stop-checks root dir runner)
             (print "[PASS] nothing goes on without its worker, its runner or alien-run"))))))
