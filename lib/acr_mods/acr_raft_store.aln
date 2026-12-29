@@ -412,23 +412,61 @@
             ((and (fx= (fd-write-append fd data) n) (fx>= (fd-fdatasync fd) 0)) 1)
             (t (if (cut-back fd pre-sz) 0 -1)))))
 
-  ;; Atomically write data to path via temp file -> pwrite -> fdatasync -> rename -> fsync-dir.
-  (def- write-atomic ((dir str) (path str) (data str)) -> (Result bool str) (!fs !try)
-    (let* ((tmp (cat path ".tmp"))
-           (fd (fd-open tmp 86 420)))
+  ;; The rights of a new file in dir that takes the place of the file old: those of old, and its owner can always read and
+  ;; write it. The new one belongs to whoever writes it, and to a group that can't be seen here. Only in a directory whose
+  ;; files get its group (setgid, 02000) can that be the group of old. Elsewhere the group gets no more than everybody has.
+  ;; 0600 when old can't be looked at. (db.wal has the same as wal-mode-like. This module is below it.)
+  (def- mode-like ((dir str) (old str)) -> i64 !fs
+    (let ((s (fd-fstatat -100 old 0)) (d (fd-fstatat -100 dir 0)))
+      (if (not (vecp s)) 384
+        (let ((m (fxor (fxand (at s 3) 511) 384)))
+          (if (and (vecp d) (not (fx= (fxand (at d 3) 1024) 0))) m (fxand m (fxor 455 (fxshl (fxand m 7) 3))))))))
+
+  ;; The rights of a new file name in dir: those of the file that it replaces. One that replaces none gets those of the
+  ;; first that is there of wal.bin, which holds the same keys and values as snap.bin, meta.bin and snap.bin. A link to
+  ;; nothing isn't there. When there is none at all, a new node (fresh) follows the umask, -1, and what a running one
+  ;; writes is private.
+  (def- mode-for ((dir str) (names (list str)) (fresh bool)) -> i64 !fs
+    (if (null names) (if fresh -1 384)
+      (let ((p (cat dir "/" (car names))))
+        (if (equal (fd-fstatat -100 p 0) -2) (mode-for dir (cdr names) fresh) (mode-like dir p)))))
+  (def- mode-of ((dir str) (name str) (fresh bool)) -> i64 !fs
+    (let ((p (cat dir "/" name)))
+      (if (equal (fd-fstatat -100 p 1) -2) (mode-for dir (list "wal.bin" "meta.bin" "snap.bin") fresh) (mode-like dir p))))
+
+  ;; A new file at path, open for reading and appending, or -errno. What has this name is removed first, and nothing that
+  ;; appears there since is opened: so nothing is written through a link, or into a file with a second name. mode as
+  ;; mode-of gives it. The rights are given last, so that the file never has more, also when that fails.
+  (def- open-new ((path str) (mode i64)) -> i64 !fs
+    (let* ((u (fd-unlinkat -100 path 0)) (fd (fd-open path 110 (if (fx< mode 0) 420 384)))
+           (_ (if (or (fx< fd 0) (fx< mode 0)) 0 (fd-fchmod fd mode))))
+      (if (and (fx= fd -17) (fx< u 0) (not (fx= u -2))) u fd)))
+
+  ;; True when the file at path opens for reading and writing. A new one that got no rights in the end (fchmod failed) has
+  ;; what the umask left of 0600, which can be nothing. It must not take the place of a file that opens.
+  (def- opens-p ((path str)) -> bool !fs (let ((fd (fd-open path 2 0))) (and (fx>= fd 0) (fx= (fd-close fd) 0))))
+
+  ;; Atomically write data to the file name in dir via temp file -> append -> fdatasync -> rename -> fsync-dir, and return
+  ;; the descriptor that made it, which is at its end.
+  (def- write-kept ((dir str) (name str) (data str) (fresh bool)) -> (Result i64 str) (!fs !try)
+    (let* ((path (cat dir "/" name))
+           (tmp (cat path ".tmp"))
+           (fd (open-new tmp (mode-of dir name fresh))))
       (if (fx< fd 0)
         (Err (cat "open failed: " tmp))
-        (let* ((wok (pwrite-all fd data 0))
-               (sok (if wok (fx>= (fd-fdatasync fd) 0) nil))
-               (_ (fd-close fd)))
-          (if (not sok)
-            (Err (cat "write/fsync failed: " tmp))
-            (let ((rn (xa-try (lambda () -> bool (sys-rename tmp path)))))
-              (if (and (vecp rn) (eq (at rn 0) 'ok) (at rn 1))
-                (if (fx>= (fd-fsync-dir dir) 0)
-                  (Ok t)
-                  (Err (cat "fsync-dir failed: " dir)))
-                (Err (cat "rename failed: " tmp " -> " path)))))))))
+        (let ((why
+                (cond
+                  ((not (and (pwrite-all fd data 0) (fx>= (fd-fdatasync fd) 0)))
+                   (cat "write/fsync failed: " tmp))
+                  ((not (opens-p tmp)) (cat "can't be opened: " tmp))
+                  (t
+                   (let ((rn (xa-try (lambda () -> bool (sys-rename tmp path)))))
+                     (cond ((not (and (vecp rn) (eq (at rn 0) 'ok) (at rn 1))) (cat "rename failed: " tmp " -> " path))
+                           ((fx>= (fd-fsync-dir dir) 0) "") (t (cat "fsync-dir failed: " dir))))))))
+          (if (equal why "") (Ok fd) (let ((_ (fd-close fd))) (Err why)))))))
+  ;; The same for a file that nobody writes to afterwards.
+  (def- write-atomic ((dir str) (name str) (data str) (fresh bool)) -> (Result bool str) (!fs !try)
+    (match (write-kept dir name data fresh) ((Ok fd) (let ((_ (fd-close fd))) (Ok t))) ((Err e) (Err e))))
 
   ;; Read remaining bytes [off, sz) from already-open regular fd in <=64 MiB chunks into !strbuf (256 MiB cap, zero path reopen/TOCTOU, short-read/EOF safe!).
   (def- pread-chunks-fd ((fd i64) (off i64) (sz i64) (sb !strbuf)) -> str (!fs)
@@ -467,7 +505,7 @@
 
   ;; Truncate wal.bin at valid-end bytes and fdatasync so torn trailing bytes are removed cleanly.
   (def- truncate-wal-file ((wal-path str) (valid-end i64)) -> (Result bool str) !fs
-    (let ((fd (fd-open wal-path 70 420)))
+    (let ((fd (fd-open wal-path 66 0)))
       (if (fx< fd 0) (Err (cat "open for truncate failed: " wal-path))
         (let* ((ok1 (if (fx= valid-end 0) (and (fx>= (fd-ftruncate fd 0) 0) (pwrite-all fd (wal-header) 0))
                       (fx>= (fd-ftruncate fd valid-end) 0)))
@@ -993,11 +1031,13 @@
   ;; Key of the lock of node-id in fds. No node has a negative id.
   (def- lock-key ((node-id i64)) -> i64 (fx- -1 node-id))
 
-  ;; Open wal.bin in append mode, writing the 8-byte header when creating a new/empty file.
-  (def- open-wal-append ((dir str)) -> i64 !fs
-    (let ((fd (fd-open (cat dir "/wal.bin") 102 420)))
+  ;; Open wal.bin in append mode at a start, writing the 8-byte header when creating a new/empty file.
+  (def- open-wal-append ((dir str) (fresh bool)) -> i64 !fs
+    (let* ((p (cat dir "/wal.bin")) (old (fd-open p 98 0))
+           (fd (if (fx= old -2) (open-new p (mode-of dir "wal.bin" fresh)) old)))
       (cond
         ((fx< fd 0) -1)
+        ((and (fx= old -2) (not (opens-p p))) (progn (fd-close fd) (fd-unlinkat -100 p 0) -1))
         ((fx= (fd-size fd) 0)
          (if (and (fx= (append-sync fd (wal-header)) 1) (fx>= (fd-fsync-dir dir) 0)) fd (progn (fd-close fd) -1)))
         (t fd))))
@@ -1041,17 +1081,18 @@
     (match (recover-dir-with-crc ndir default-voters t (WINDOW-BYTES))
       ((Err e) (Err e))
       ((Ok pr)
-       (let* ((rec (at pr 0)) (mpath (cat ndir "/meta.bin")))
+       ;; A new node has no file at all yet.
+       (let* ((rec (at pr 0)) (mpath (cat ndir "/meta.bin")) (fresh (fx= (mode-of ndir "meta.bin" t) -1)))
          (match (match (read-optional-file mpath)
                   ((Err e) (Err e))
                   ((Ok nil)
-                   (write-atomic ndir mpath
+                   (write-atomic ndir "meta.bin"
                      (encode-meta-file (raftrecovered-term rec) (raftrecovered-voted-for rec)
-                       (raftrecovered-voters rec) (raftrecovered-snap-voters rec))))
+                       (raftrecovered-voters rec) (raftrecovered-snap-voters rec)) fresh))
                   ((Ok _) (Ok t)))
            ((Err e) (Err e))
            ((Ok _)
-            (let ((fd (open-wal-append ndir)))
+            (let ((fd (open-wal-append ndir fresh)))
               (if (fx< fd 0) (Err (cat "failed to open wal.bin in " ndir)) (Ok (vec rec (at pr 1) fd (at pr 2)))))))))))
 
   ;; Say after 10 s, and then every minute, that a node is still reading its files. Any message ends this actor.
@@ -1090,7 +1131,8 @@
       (and (vecp a) (vecp b) (equal (vec-ref a 0) (vec-ref b 0)) (equal (vec-ref a 1) (vec-ref b 1)))))
 
   ;; Handle StoreSaveSnap: atomic snap.bin + atomic meta.bin + atomic compacted wal.bin rewrite.
-  ;; Keeps the old WAL fd and chain CRC intact until the replacement wal.bin is atomically renamed and reopened. Refused
+  ;; Keeps the old WAL fd and chain CRC intact until the replacement wal.bin is atomically renamed. What
+  ;; comes after it goes through the descriptor that made it. Refused
   ;; without the lock and the open log of this node: the directory can belong to another store then.
   (def- handle-save-snap ((data-dir str) (h StoreHandles) (node-id i64) (term i64)
                           (voted-for (? i64)) (voters (list i64)) (sidx i64) (sterm i64)
@@ -1099,34 +1141,29 @@
     (let* ((ndir (raft-store-node-dir data-dir node-id))
            (fits (snap-fits-p svoters voters skv rem)))
       (match (cond ((not (and (has (storehandles-fds h) node-id) (has (storehandles-fds h) (lock-key node-id)))) (Err "this node isn't open"))
-                   (fits (write-atomic ndir (cat ndir "/snap.bin") (encode-snap-file sidx sterm svoters skv)))
+                   (fits (write-atomic ndir "snap.bin" (encode-snap-file sidx sterm svoters skv) nil))
                    (t (Err "a snapshot can't be longer than 64 MiB")))
         ((Err e) (send reply-to (ack-of h node-id nil e))
          (if (or fits (not (has (storehandles-fds h) node-id))) h (say-once h node-id 2 "it can't take a snapshot any more, since its keys and values are longer than 64 MiB. So its log only grows, and once that is full the node takes no more writes")))
         ((Ok _)
          (let ((mbytes (encode-meta-file term voted-for voters svoters)))
-           (match (write-atomic ndir (cat ndir "/meta.bin") mbytes)
+           (match (write-atomic ndir "meta.bin" mbytes nil)
              ((Err e) (send reply-to (StoreAck nil e)) h)
              ((Ok _)
               (let* ((mfr (encode-wal-meta (wal-init-crc) term voted-for voters))
                      (afr (if (null rem) (cons "" (cdr mfr)) (encode-wal-append (cdr mfr) rem)))
                      (wbytes (cat (wal-header) (car mfr) (car afr)))
                      (final-crc (cdr afr)))
-                (match (write-atomic ndir (cat ndir "/wal.bin") wbytes)
+                (match (write-kept ndir "wal.bin" wbytes nil)
                   ;; An error can come behind the rename. Then the open log has no name any more, and nobody can say which of
                   ;; the two a start will find, so nothing may be acknowledged from here on.
                   ((Err e) (let ((h1 (if (still-log-p (get (storehandles-fds h) node-id) ndir) h (give-up-log h node-id)))) (send reply-to (ack-of h1 node-id nil e)) h1))
-                  ((Ok _)
-                   (let ((new-fd (open-wal-append ndir)))
-                     (if (fx< new-fd 0)
-                       (let ((h0 (close-wal h node-id)))
-                         (send reply-to (ack-of h0 node-id nil ""))
-                         h0)
-                       (let ((h0 (close-wal h node-id)))
-                         (send reply-to (StoreAck t ""))
-                         (make-storehandles
-                           (put (storehandles-fds h0) node-id new-fd)
-                           (put (storehandles-crcs h0) node-id final-crc)))))))))))))))
+                  ((Ok new-fd)
+                   (let ((h0 (close-wal h node-id)))
+                     (send reply-to (StoreAck t ""))
+                     (make-storehandles
+                       (put (storehandles-fds h0) node-id new-fd)
+                       (put (storehandles-crcs h0) node-id final-crc)))))))))))))
 
   ;; Say that nothing more can be written behind the end of the log of node nid, and close it.
   (def- give-up-log ((h StoreHandles) (nid i64)) -> StoreHandles (!io !fs)
@@ -1191,8 +1228,7 @@
               (ok1 (car res1))
               (h1 (cdr res1))
               (ok2 (if ok1
-                     (match (write-atomic ndir (cat ndir "/meta.bin")
-                              (encode-meta-file term vf voters base-voters))
+                     (match (write-atomic ndir "meta.bin" (encode-meta-file term vf voters base-voters) nil)
                        ((Ok _) t) ((Err _) nil))
                      nil)))
          (send reply-to (ack-of h1 nid ok2 "save-meta failed"))

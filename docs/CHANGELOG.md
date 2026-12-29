@@ -247,6 +247,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   servers can know different lists of voters for a while.
   - A write that waits while its leader loses its office was answered like one that is refused, though a later leader can
     commit it. `raft-write-outcome` says `unknown` for it. The functions that return a bool still give nil.
+- **Private files of a persistent ACR Raft cluster stay private:** each snapshot, which a node takes by itself after 256
+  entries, wrote its three files new with mode `0644`. So everybody could read the keys and values of a node whose files had
+  mode `0600`. New files now keep the rights of the old ones ([details](acr.md)). **Check the rights of files that you protected
+  this way.**
 - Touch's Android JNI bridge asks Typed Alien-S for AMBS gate storage and the chunk header size. `ext/touch/core/am_ambp_stream.h`,
   which only tests included, is gone. The reconcile suite compares the gate's records field for field with those of
   `am_layouts.als` on 64-bit targets and Wasm32, and the layout test pins every offset and size as a number.

@@ -1,0 +1,132 @@
+;;; tests/acr/net/distribution/t_raft_store_rights.aln -- The rights of the files that lib/acr_raft_store.aln makes
+;;; A snapshot replaces wal.bin, snap.bin and meta.bin. They were made new with mode 0644, so a node whose files had been made
+;;; private (0600) could be read by everybody after it, keys and values included.
+;;;   1. A new node follows the umask.
+;;;   2. A file that replaces another keeps its rights. The group gets no more than everybody has, unless the directory is
+;;;      setgid, since the group of a file can't be seen.
+;;;   3. The first snap.bin replaces none. It holds what wal.bin holds, so it gets the rights of that one, whatever the
+;;;      rights of meta.bin are. A wal.bin that is missing gets those of meta.bin, and when all are gone the new ones are
+;;;      private.
+;;;   4. A link or a second name of another file at a temporary name is replaced. The other file stays as it is.
+;;;   5. The new wal.bin is never opened by its name: what is appended goes through the descriptor that made the file, also
+;;;      when somebody has put another file in its place. (Needs strace.)
+;;;   6. When fchmod fails, a new file has what the umask left of 0600. One that its owner can't open takes the place of
+;;;      no file, and no new node starts with one. (Needs strace.)
+;;;   7. A link to nothing doesn't count as a file whose rights a new one could get.
+
+(import acr_raft_store :as rs)
+(import result)
+(import sh :as sh)
+
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "t_raft_store_rights FAIL: " label))))
+(def- shell ((cmd str) (dir str)) -> str !exec (nth 1 (sys-exec (list "/bin/sh" "-c" (cat "cd \"$1\" && " cmd) "sh" dir) "")))
+(def- answer ((label str)) -> bool !actors
+  (recv-match ((rs/StoreAck ok e) (check (cat label ": " e) ok)) ((:after 20000) (error (cat "t_raft_store_rights FAIL: no answer: " label)))))
+(def- open-store ((base str)) -> (pid rs/RaftStoreMsg) (!io !fs !actors !try)
+  (let ((st (rs/raft-store-actor-start base)))
+    (progn (send st (rs/StoreInitNode 0 (list 0) (self)))
+      (recv-match ((rs/StoreRecRes r) (match r ((Ok _) st) ((Err e) (error (cat "t_raft_store_rights FAIL: start: " e)))))
+                  ((:after 20000) (error "t_raft_store_rights FAIL: no start"))))))
+(def- close-store ((st (pid rs/RaftStoreMsg))) -> bool !actors (progn (send st (rs/StoreShutdown (self))) (answer "close")))
+(def- ent ((i i64) (v str)) -> rs/WalEntry (rs/make-walentry 1 i 'put "key" v ""))
+(def- append-one ((st (pid rs/RaftStoreMsg)) (i i64) (v str)) -> bool !actors
+  (progn (send st (rs/StoreAppend 0 (list (ent i v)) (self))) (answer "append")))
+;; A snapshot up to entry i, with nothing behind it.
+(def- snap ((st (pid rs/RaftStoreMsg)) (i i64)) -> bool !actors
+  (progn (send st (rs/StoreSaveSnap 0 1 0 (list 0) i 1 (list 0) (put (make-map) "key" "secret") nil (self))) (answer "snapshot")))
+;; The modes of the files in the directory of node 0: "snap 600 wal 600 meta 600 ".
+(def- modes ((dir str)) -> str !exec
+  (shell "for f in snap wal meta; do [ -e $f.bin ] && printf '%s %s ' $f $(stat -c %a $f.bin); done" dir))
+(def- all-of ((m str)) -> str (cat "snap " m " wal " m " meta " m " "))
+(def- texts ((base str)) -> str (!fs !try)
+  (match (rs/raft-store-recover-dir (cat base "/node-0") (list 0))
+    ((Err e) e)
+    ((Ok r) (cat (str (rs/raftrecovered-snap-index r)) ":" (string-join (map-list-v1 (rs/raftrecovered-entries r)) ",")))))
+(def- map-list-v1 ((es (list rs/WalEntry))) -> (list str) (if (null es) nil (cons (rs/walentry-v1 (car es)) (map-list-v1 (cdr es)))))
+
+;; A node with entries 1 and 2, then prep in its directory, then a snapshot and entry 3. What is there afterwards.
+(def- history ((base str) (prep str)) -> bool (!io !fs !actors !try !exec)
+  (let* ((_r (sh/rm-rf base)) (_m (sh/mkdir-p base)) (st (open-store base)))
+    (progn (append-one st 1 "one") (append-one st 2 "two") (shell prep (cat base "/node-0")) (snap st 2) (append-one st 3 "three")
+      (close-store st))))
+(def- after ((base str) (prep str)) -> str (!io !fs !actors !try !exec)
+  (let ((_h (history base prep)) (d (cat base "/node-0")))
+    (progn (check (cat "the history after " prep ": " (texts base)) (equal (texts base) "2:three")) (modes d))))
+(def- want ((base str) (prep str) (m str)) -> bool (!io !fs !actors !try !exec)
+  (let ((got (after base prep))) (check (cat prep ": " got "instead of " m) (equal got m))))
+
+(def- test-rights ((base str)) -> bool (!io !fs !actors !try !exec)
+  (progn
+    (let* ((_m (sh/mkdir-p base)) (st (open-store base)) (_c (close-store st)) (d (cat base "/node-0")) (f (shell "touch fresh; stat -c %a fresh" d)) (m (sub f 0 3)))
+      (check (cat "a new node: " (modes d)) (equal (modes d) (cat "wal " m " meta " m " "))))
+    (want base "chmod 600 *.bin" (all-of "600")) (want base "chmod 644 *.bin" (all-of "644")) (want base "chmod 640 *.bin" (all-of "600"))
+    (want base "chmod 664 *.bin" (all-of "644")) (want base "chmod g+s . && chmod 640 *.bin" (all-of "640"))
+    (want base "chmod 644 *.bin && chmod 600 wal.bin" "snap 600 wal 600 meta 644 ")
+    (want base "chmod 600 *.bin && chmod 604 wal.bin && echo x > snap.bin && chmod 600 snap.bin" "snap 600 wal 604 meta 600 ")
+    (want base "chmod 600 *.bin && rm wal.bin" (all-of "600"))
+    (want base "chmod 644 *.bin && rm wal.bin && ln -s nothing snap.bin" "snap 600 wal 644 meta 644 ")
+    (want base "chmod 644 *.bin && rm wal.bin && ln -s nothing wal.bin" "snap 644 wal 600 meta 644 ") (want base "rm *.bin" (all-of "600"))))
+;; The first start has no term yet, so a missing log is no damage: the new one is as private as meta.bin.
+(def- test-missing-log ((base str)) -> bool (!io !fs !actors !try !exec)
+  (let* ((_r (sh/rm-rf base)) (_m (sh/mkdir-p base)) (d (cat base "/node-0")) (_1 (close-store (open-store base)))
+         (_c (shell "chmod 600 meta.bin; rm wal.bin" d)) (_2 (close-store (open-store base))))
+    (check (cat "a log that is missing at a start: " (modes d)) (equal (modes d) "wal 600 meta 600 "))))
+;; A second name of another file, and a link to it, at the temporary names.
+(def- test-links ((base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
+  (let* ((m (after base "echo precious > ../other; ln ../other wal.bin.tmp; ln -s ../other snap.bin.tmp; ln ../other meta.bin.tmp; chmod 600 *.bin"))
+         (o (read-file (cat base "/other"))))
+    (check (cat "links at the temporary names: " m ", the other file: " o) (and (equal m (all-of "600")) (equal o "precious\n")))))
+
+;; A child under strace makes a node, takes a snapshot and appends. Behind the rename to wal.bin nobody opens that name.
+(def- last-of ((s str) (x str) (i i64) (n i64)) -> i64 (let ((j (string-find s x i))) (if (fx< j 0) n (last-of s x (fx+ j 1) j))))
+(def- test-one-open ((base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
+  (let* ((_m (sh/mkdir-p base)) (log (cat base ".log"))
+         (r (sys-exec (list "/bin/sh" "-c" "command -v strace >/dev/null && strace -f -qq -o \"$1\" -e trace=openat,rename,renameat,renameat2 \"$2\" -- --child \"$3\" || echo no strace"
+                            "sh" log (sys-readlink "/proc/self/exe") base) "")))
+    (if (fx>= (string-find (nth 1 r) "no strace" 0) 0) (progn (print "[SKIP] t_raft_store_rights, how often wal.bin is opened: strace not found or cannot trace") t)
+      (let* ((s (read-file log)) (k (last-of s "/wal.bin\") = 0" 0 -1)))
+        (check (cat "nobody opens the new wal.bin by its name:\n" (if (fx< k 0) s (sub s k (fx+ k (if (fx> (fx- (len s) k) 600) 600 (fx- (len s) k))))))
+          (and (fx> k 0) (fx>= (string-find s "/wal.bin\", O_" 0) 0) (fx< (string-find s "/wal.bin\", O_" k) 0)
+               (fx>= (string-find s "/wal.bin.tmp\", O_RDWR|O_CREAT|O_EXCL|O_APPEND" 0) 0) (equal (texts base) "2:three")))))))
+
+;; A node with entries 1 and 2 takes a snapshot in a child with this umask, whose fchmod fails. The snapshot is refused, and
+;; everything is there and opens as before.
+(def- strace-p () -> bool !exec
+  (fx= (car (sys-exec (list "/bin/sh" "-c" "command -v strace >/dev/null && strace -f -qq -o /dev/null -e inject=fchmod:error=EPERM true") "")) 0))
+(def- test-shut ((base str) (umask str)) -> bool (!io !fs !actors !try !exec)
+  (let* ((_r (sh/rm-rf base)) (_m (sh/mkdir-p base)) (st (open-store base)) (d (cat base "/node-0"))
+         (_a (append-one st 1 "one")) (_b (append-one st 2 "two")) (_c (close-store st)) (_d (shell "chmod 600 *.bin" d))
+         (r (sys-exec (list "/bin/sh" "-c" "umask $1; exec strace -f -qq -o /dev/null -e inject=fchmod:error=EPERM \"$2\" -- --snap \"$3\" 2>&1"
+                            "sh" umask (sys-readlink "/proc/self/exe") base) "")))
+    (check (cat "umask " umask ", fchmod fails: rc=" (str (car r)) " " (nth 1 r) " then " (modes d) (texts base))
+      (and (not (fx= (car r) 0)) (fx>= (string-find (nth 1 r) "FAIL: snapshot: " 0) 0) (equal (modes d) "wal 600 meta 600 ")
+           (equal (texts base) "0:one,two")))))
+;; Only the log is missing at the first start again, and the new one can't be opened: no start, and it doesn't stay.
+(def- test-log-shut ((base str)) -> bool (!io !fs !actors !try !exec)
+  (let* ((_r (sh/rm-rf base)) (_m (sh/mkdir-p base)) (d (cat base "/node-0")) (_1 (close-store (open-store base)))
+         (_c (shell "chmod 600 meta.bin; rm wal.bin" d))
+         (r (sys-exec (list "/bin/sh" "-c" "umask 0777; exec strace -f -qq -o /dev/null -e inject=fchmod:error=EPERM \"$1\" -- --snap \"$2\" 2>&1"
+                            "sh" (sys-readlink "/proc/self/exe") base) "")))
+    (check (cat "a missing log, umask 0777, fchmod fails: rc=" (str (car r)) " " (nth 1 r) " then " (modes d))
+      (and (not (fx= (car r) 0)) (fx>= (string-find (nth 1 r) "FAIL: start: " 0) 0) (equal (modes d) "meta 600 ")))))
+(def- test-made-shut ((base str)) -> bool (!io !fs !actors !try !exec)
+  (let* ((_r (sh/rm-rf base)) (_m (sh/mkdir-p (cat base "/node-0")))
+         (r (sys-exec (list "/bin/sh" "-c" "umask 0777; exec \"$1\" -- --child \"$2\" 2>&1" "sh" (sys-readlink "/proc/self/exe") base) "")))
+    (check (cat "a new node with umask 0777: rc=" (str (car r)) " " (nth 1 r) (modes (cat base "/node-0")))
+      (and (not (fx= (car r) 0)) (equal (modes (cat base "/node-0")) "")))))
+(def- run () -> i64 (!io !fs !fs-ro !actors !try !exec)
+  (let ((args (cli-args)))
+    (cond
+      ((and (not (null args)) (equal (car args) "--child"))
+       (progn (history (nth 1 args) "true") 0))
+      ((and (not (null args)) (equal (car args) "--snap"))
+       (let ((st (open-store (nth 1 args)))) (progn (snap st 2) (close-store st) 0)))
+      (t
+       (let ((_ (sh/with-temp-dir "raft_store_rights"
+                  (lambda ((root str)) -> bool
+                    (progn (test-rights (cat root "/a")) (test-missing-log (cat root "/b")) (test-links (cat root "/c")) (test-one-open (cat root "/d"))
+                      (test-made-shut (cat root "/f"))
+                      (if (strace-p) (progn (test-log-shut (cat root "/g")) (test-shut (cat root "/e") "0777") (test-shut (cat root "/e") "0400") (test-shut (cat root "/e") "0200"))
+                        (print "[SKIP] t_raft_store_rights, new files that can't be opened: strace not found or cannot trace")))))))
+         (progn (print "PASS t_raft_store_rights") 0))))))
+(run)
