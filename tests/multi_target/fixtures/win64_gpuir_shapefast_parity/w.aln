@@ -1,0 +1,25 @@
+;;; Checked transcript lines for the gpu_ir and shape_fast parity fixtures.
+;;; A program prints a case only through `check`, which prints the value the
+;;; library computed, never a constant. A wrong case prints WRONG and the
+;;; program still finishes, so each fault shows under its own name.
+
+(module w
+  (import str :as s)
+  (export check hex flag nums sum finish)
+  ;; One case: the computed text beside its name when it equals the
+  ;; independent answer, else a line that starts with WRONG.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name "=" got "\n") (cat "WRONG " name ": got " got ", want " want "\n")))
+  ;; Lowercase hex of bytes.
+  (def hex ((b str)) -> str (s/bytes-to-hex b))
+  ;; Text of a verdict.
+  (def flag ((b bool)) -> str (if b "yes" "no"))
+  ;; Text of numbers with a space between them, or `nil`.
+  (def nums ((ns (list i64))) -> str (if (null ns) "nil" (cat (str (car ns)) " " (nums (cdr ns))) ))
+  ;; Length and SHA-256 of bytes that are too long to print.
+  (def sum ((b str)) -> str (cat (str (len b)) ":" (s/bytes-to-hex (sha256 b))))
+  ;; Print every case and a last line that shows that nothing is missing.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases)
+      (if (fx>= (string-find (cat "\n" cases) "\nWRONG " 0) 0) (progn (print-err "a case is wrong") 1)
+        (progn (write-stdout "complete\n") 0)))))
