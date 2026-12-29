@@ -1171,6 +1171,62 @@
     (check-eq "no plan for another mode" '(nil nil nil nil)
               (map-list (lambda (m) (hb/hopper-blackwell-fa4-plan-launch (put r 'mode m))) '(-1 -2 3 -1152921504606846976)))))
 
+;; The variant and grid a request plans to, or nil when the planner turns it down.
+(def- fa4-geom (q)
+  (let ((plan (hb/hopper-blackwell-fa4-plan-launch q)))
+    (if plan (list (get plan 'variant) (get plan 'gx) (get plan 'gy)) nil)))
+
+;; Exact FA4 planner limits: work tiles, cluster gates, mode floors, backward geometry,
+;; tensor-map stride, and the L2 promotion threshold, each checked on both sides. The cluster
+;; floors go through the launch planner itself, since that is where the request is decided.
+(def- test-plan-limits () -> any (!actors !dyn)
+  (let* ((cell (new-cell)) (ctx (mock-ctx cell))
+         (r (map 'mode 0 'd 128 'b 3 'hq 8 'hkv 4 'sq 128 'sk 200 'flags 8 'scale-bits 1040187392
+                 'vscale-bits 1073741824 'num-sms 152 'ptr-req-nz 1 'ptr-or16 0 'ptr-or4 0))
+         (cluster (put (put (put (put r 'b 1) 'sq 512) 'flags 2) 'sk 16383)))
+    (check-eq "work tile cap" (list 1073741823 0)
+              (list (hb/hopper-blackwell-fa4-checked-nwork 1073741823 1 1 1)
+                    (hb/hopper-blackwell-fa4-checked-nwork 1073741824 1 1 1)))
+    ;; Eight tiles at 511 queries and seven tiles at 512 stay on the plain kernel, while
+    ;; eight tiles at 512 take the cluster kernel with two blocks per cluster.
+    (check-eq "cluster query and count floors" '((3 32 1) (3 28 1) (1 16 1))
+              (list (fa4-geom (put cluster 'sq 511))
+                    (fa4-geom (put (put cluster 'hq 7) 'hkv 1))
+                    (fa4-geom cluster)))
+    (check-eq "forward query floor" '(nil (3 24 1))
+              (list (fa4-geom (put r 'sq 127)) (fa4-geom (put r 'sq 128))))
+    (check-eq "FP8 key floor" '(nil (3 24 1))
+              (list (fa4-geom (put (put r 'mode 1) 'sk 15))
+                    (fa4-geom (put (put r 'mode 1) 'sk 16))))
+    ;; Several heads on both sides, so the batch alone cannot stand in for batch times heads.
+    (check-eq "backward batch-head cap" '((4 2 65535) nil)
+              (list (fa4-geom (put (put (put (put r 'mode 2) 'b 21845) 'hq 3) 'hkv 1))
+                    (fa4-geom (put (put (put (put r 'mode 2) 'b 16384) 'hq 4) 'hkv 1))))
+    (check-eq "cg2 enabled floors" '(nil nil t)
+              (list (hb/hopper-blackwell-fa4-cg2-enabled ctx 511 8)
+                    (hb/hopper-blackwell-fa4-cg2-enabled ctx 512 7)
+                    (hb/hopper-blackwell-fa4-cg2-enabled ctx 512 8)))
+    ;; Real launch-path stride caps in fa4-plan-tmap: 3D (bshd=0) at 2^32-1 vs 2^32
+    ;; and 4D (bshd=1, 2 heads) at 2^31-1 vs 2^31, where the planner admits both.
+    (check-eq "launch path 3D stride cap" (list (cons 'ok 1) (cons 'ok 0))
+              (list (hb/hopper-blackwell-fa4-try-bf16-fwd
+                      ctx (fa4-ptrs 6) (list 1 1 1 4294967295 128 128) 0.125 0 0)
+                    (hb/hopper-blackwell-fa4-try-bf16-fwd
+                      ctx (fa4-ptrs 6) (list 1 1 1 4294967296 128 128) 0.125 0 0)))
+    (check-eq "launch path 4D stride cap" (list (cons 'ok 1) (cons 'ok 0))
+              (list (hb/hopper-blackwell-fa4-try-bf16-fwd
+                      ctx (fa4-ptrs 6) (list 1 2 2 2147483647 128 128) 0.125 0 1)
+                    (hb/hopper-blackwell-fa4-try-bf16-fwd
+                      ctx (fa4-ptrs 6) (list 1 2 2 2147483648 128 128) 0.125 0 1)))
+    (check-eq "half-width stride cap" (list 'ok nil)
+              (list (car (hb/hopper-blackwell-fa4-cg2-half-tmap ctx 1048576 1 1 4294967295 0 64 2))
+                    (hb/hopper-blackwell-fa4-cg2-half-tmap ctx 1048576 1 1 4294967296 0 64 2)))
+    (check-eq "cluster L2 threshold" (list (list 1 0) (list 1 2))
+              (map-list (lambda (sk) (let ((plan (hb/hopper-blackwell-fa4-plan-launch
+                                                    (put cluster 'sk sk))))
+                                       (list (get plan 'variant) (get plan 'l2))))
+                        (list 16383 16384)))))
+
 ;; Runs every mock parity suite and reports one clear result.
 (def xa-cli-main () -> i64 (!actors !dyn !io)
   (test-ownership)
@@ -1180,6 +1236,6 @@
   (test-p2p) (test-p2p-errors) (test-ring)
   (test-moe-single) (test-moe-forward) (test-moe-sync)
   (test-moe-overlap) (test-moe-errors) (test-remaining-kernels)
-  (test-alignment) (test-poisoned) (test-poisoned-cleanup) (test-wide) (test-aux-grad) (test-plan-mode)
+  (test-alignment) (test-poisoned) (test-poisoned-cleanup) (test-wide) (test-aux-grad) (test-plan-mode) (test-plan-limits)
   (print "PASS hopper_blackwell_test (9 wire verbs, FA4 and casts, mock driver)")
   0)

@@ -867,6 +867,69 @@
                              (tape-steps (e/rocmsession-world (e/rocmans-session again))))
                        (list 0 1 nil -1 nil))))))
 
+;; Grids from recorded launches, in order.
+(def- grids-from ((xs (list e/RocmCall))) -> (list (list i64))
+  (if (null xs) nil (cons (e/rocmcall-grid (car xs)) (grids-from (cdr xs)))))
+;; A call's status beside every grid it launched, so a refusal also shows that it launched nothing.
+(def- rc-grids ((r (e/RocmAns Mock))) -> any (list (e/rocmans-rc r) (grids-from (launches (sx r)))))
+
+;; Exact launch dimension caps. Capacities and spans cover the refused shape too, so only
+;; the dimension guard can answer -1. The largest admitted shape also has to launch with the
+;; exact grid its dimensions imply, and the decode cap carries several heads on both sides,
+;; so the batch alone cannot stand in for batch times heads.
+(def- test-dimension-caps () -> i64
+  (let ((x (sess (mock))))
+    (tally
+      (list
+        (same "RMSNorm row cap"
+              (list (rc-grids (e/rocm-embed-rmsnorm x (p 1) 16777216 (p 10) 1 (p 20) 16777216
+                                                    16777215 1 0.1 0))
+                    (rc-grids (e/rocm-embed-rmsnorm x (p 1) 16777216 (p 10) 1 (p 20) 16777216
+                                                    16777216 1 0.1 0)))
+              '((0 ((16777215 1 1))) (-1 nil)))
+        (same "RMSNorm column cap"
+              (list (rc-grids (e/rocm-embed-rmsnorm x (p 1) 49155 (p 2) 16385 (p 3) 49155 3 16384 0.1 0))
+                    (rc-grids (e/rocm-embed-rmsnorm x (p 1) 49155 (p 2) 16385 (p 3) 49155 3 16385 0.1 0)))
+              '((0 ((3 1 1))) (-1 nil)))
+        (same "flash head-dimension cap"
+              (list (rc-grids (e/rocm-embed-flash x (p 1) (p 2) (p 3) 774 (p 4) 774 (p 5) 3 (p 6)
+                                                  2 3 33 2 128 0.125 1 0))
+                    (rc-grids (e/rocm-embed-flash x (p 1) (p 2) (p 3) 774 (p 4) 774 (p 5) 3 (p 6)
+                                                  2 3 33 2 129 0.125 1 0)))
+              '((0 ((1 1 1) (3 3 2))) (-1 nil)))
+        (same "flash sequence-length cap"
+              (list (rc-grids (e/rocm-embed-flash x (p 1) (p 2) (p 3) 96 (p 4) 96 (p 5) 3 (p 6)
+                                                  2 3 268435440 1 32 0.125 1 0))
+                    (rc-grids (e/rocm-embed-flash x (p 1) (p 2) (p 3) 96 (p 4) 96 (p 5) 3 (p 6)
+                                                  2 3 268435441 1 32 0.125 1 0)))
+              '((0 ((1 1 1) (16777215 3 2))) (-1 nil)))
+        (same "pooling batch cap"
+              (list (rc-grids (e/rocm-embed-pool x (p 1) 1 (p 10) 16777217 (p 20) 16777216
+                                                 1 16777215 1 0 1 0))
+                    (rc-grids (e/rocm-embed-pool x (p 1) 1 (p 10) 16777217 (p 20) 16777216
+                                                 1 16777216 1 0 1 0)))
+              '((0 ((16777215 1 1))) (-1 nil)))
+        (same "embedding lookup cap"
+              (list (rc-grids (e/rocm-serve-embed-lookup x (p 1) 16777216 (p 10) 1 (p 20) 16777216
+                                                          16777215 1 1 0))
+                    (rc-grids (e/rocm-serve-embed-lookup x (p 1) 16777216 (p 10) 1 (p 20) 16777216
+                                                          16777216 1 1 0)))
+              '((0 ((16777215 1 1))) (-1 nil)))
+        (same "GEMV row cap"
+              (list (rc-grids (e/rocm-serve-gemv x (p 1) 1 (p 10) 67108861 (p 20) 67108861 67108860 1 0))
+                    (rc-grids (e/rocm-serve-gemv x (p 1) 1 (p 10) 67108861 (p 20) 67108861 67108861 1 0)))
+              '((0 ((16777215 1 1))) (-1 nil)))
+        (same "decode grid cap"
+              (list (rc-grids (e/rocm-serve-decode-attn x (p 1) 16777216 (p 10) (p 20) 16777216
+                                                        (p 30) 16777216 5592405 3 1 1 1 0.125 0))
+                    (rc-grids (e/rocm-serve-decode-attn x (p 1) 16777216 (p 10) (p 20) 16777216
+                                                        (p 30) 16777216 8388608 2 1 1 1 0.125 0)))
+              '((0 ((16777215 1 1))) (-1 nil)))
+        (same "FSM mask word cap"
+              (list (rc-grids (e/rocm-fsm-mask-fp16 x (p 1) 196608 (p 10) 24579 3 65536 8192 0))
+                    (rc-grids (e/rocm-fsm-mask-fp16 x (p 1) 196608 (p 10) 24579 3 65536 8193 0)))
+              '((0 ((32 3 1))) (-1 nil)))))))
+
 ;; Driver that performs real output.
 (struct IoMock (n i64))
 ;; Effectful driver answering a healthy device probe.
@@ -890,7 +953,8 @@
                      (fx+ (test-load-refusals) (fx+ (test-live-capture) (test-pending-and-generation)))))
          (regressions (fx+ (fx+ (test-close-allocs) (test-close-modules))
                            (fx+ (test-image-release) (test-fault-boundaries))))
-         (guards (fx+ (fx+ (test-launch-overlaps) (test-duplicate-handle)) (test-graph-destroy-drain-order)))
+         (guards (fx+ (fx+ (test-launch-overlaps) (test-duplicate-handle))
+                      (fx+ (test-graph-destroy-drain-order) (test-dimension-caps))))
          (r (e/rocm-init-device (e/rocm-session-new (make-iomock 0) 1 1) 0)))
     (chk "io driver init" (and (fx= (e/rocmans-rc r) 0)
                                (fx= (iomock-n (e/rocmsession-world (e/rocmans-session r))) 5)))

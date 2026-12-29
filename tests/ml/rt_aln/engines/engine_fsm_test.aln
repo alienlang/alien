@@ -662,6 +662,39 @@
                (same "vocab arena size 100 7" (e/fsm-vocab-size-bytes 100 7) 1536)
                (same "vocab arena out of bounds" (e/fsm-vocab-size-bytes 262145 0) -1))))
 
+;; Exact architectural caps with exact codes. The size checks above already refuse a
+;; vocabulary one past its cap, so this section adds the admitted half of that pair.
+(def- test-caps () -> i64
+  (let* ((v (flat-vocab)) (g (flat-grammar v))
+         (tree (e/fsm-verify-draft-tree (flat) (repeat-list -1 256) (repeat-list 0 256) nil 0))
+         (path (e/fsm-commit-tree-path (flat) (repeat-list 0 256))))
+    (tally
+      (list
+        (same "vocab arena at the vocabulary cap" (e/fsm-vocab-size-bytes 262144 0) 2621760)
+        (same "vocab arena at the token-byte cap"
+              (list (e/fsm-vocab-size-bytes 8 268435455) (e/fsm-vocab-size-bytes 8 268435456))
+              '(6174015872 -1))
+        (same "special flag is a byte"
+              (list (car (e/fsm-vocab-new (list "a") nil (list 255)))
+                    (car (e/fsm-vocab-new (list "a") nil (list 256)))) '(0 -1))
+        (same "matcher depth cap"
+              (list (car (e/fsm-matcher-new v g 512)) (car (e/fsm-matcher-new v g 513))) '(0 -1))
+        (same "grammar class cap"
+              (list (car (e/fsm-grammar-new (b2c) (list 0) (list 0) (list 1) (list 1)
+                                            (repeat-list 0 256) (repeat-list 0 256) 0 v))
+                    (car (e/fsm-grammar-new (b2c) (list 0) (list 0) (list 1) (list 1)
+                                            (repeat-list 0 257) (repeat-list 0 257) 0 v))) '(0 -1))
+        (same "draft tree node cap"
+              (list (e/fsmtree-rc tree) (len (e/fsmtree-legal tree))
+                    (e/fsmtree-rc (e/fsm-verify-draft-tree (flat) (repeat-list -1 257)
+                                                           (repeat-list 0 257) nil 0))) '(0 256 -7))
+        (same "commit path cap"
+              (list (car path) (e/fsm-undo-count (cdr path))
+                    (car (e/fsm-commit-tree-path (flat) (repeat-list 0 257)))) '(0 256 -7))
+        (same "argmax vocabulary cap"
+              (list (car (e/fsm-gpu-argmax-fp16 (sess (mock)) 65536 262144 16777216 0))
+                    (car (e/fsm-gpu-argmax-fp16 (sess (mock)) 65536 262145 16777216 0))) '(0 1))))))
+
 ;; Runs every section.
 (def xa-cli-main () -> i64 !io
   (let* ((n (fx+ (test-admission)
@@ -669,7 +702,7 @@
                                                           (fx+ (test-gpu) (test-poison)))))))
          (extra (fx+ (fx+ (fx+ (test-depth-cache) (test-delta-count))
                          (fx+ (fx+ (test-push-admission) (test-delta)) (fx+ (test-frame-ring) (test-multi-stream))))
-                     (test-size-bytes)))
+                     (fx+ (test-size-bytes) (test-caps))))
          (r (e/fsm-gpu-apply-mask-fp16 (e/fsm-gpu-session (make-iomock 0)) 65536 131072 1 64 0)))
     (chk "io driver launch" (fx= (iomock-n (e/fsmdevsession-world (cdr r))) 1))
     (print (cat "engine_fsm_test: PASS (" (str (fx+ (fx+ n extra) 1)) " checks)"))
