@@ -320,7 +320,17 @@
        (check "MXFP4 plan" (cb/ok? mxp))
        (check "MXFP4 mode ABI" (= (get (cb/CbResult-value mxp) 'scale-mode) 1))
        (check "FP4 BF16 dtype ABI" (= (get (cb/CbResult-value mxp) 'out-dt) 14))
-       (check "FP4 missing C aliases D" (= (get (cb/CbResult-value p) 'c) (get (cb/CbResult-value p) 'out))))))
+       (check "FP4 missing C aliases D" (= (get (cb/CbResult-value p) 'c) (get (cb/CbResult-value p) 'out)))
+       (check "swizzle first row and first column" (and (equal (fp/fp4-scale-offset 'nvfp4 129 96 0 3) 3)
+         (equal (fp/fp4-scale-offset 'nvfp4 129 96 1 0) 16) (null (fp/fp4-scale-offset 'nvfp4 129 96 -1 0))
+         (null (fp/fp4-scale-offset 'nvfp4 129 96 0 -1))))
+       (check "classic dimension at the signed 32-bit end" (and (cb/dim? 2147483647) (not (cb/dim? 2147483648))))
+       (check "empty interval still counts as one byte" (and (cb/overlap? 4096 0 4096 16)
+         (not (cb/overlap? 4096 0 4097 16))))
+       (check "FP4 row ceiling reaches the view check" (let ((plan (lambda ((m int))
+              (fp/fp4-plan s (q4 m 'nvfp4) (v4 s 1 'fp4) (v4 s 2 'fp4) (v4 s 3 'ue4m3) (v4 s 4 'ue4m3) nil (v4 s 5 'f32)))))
+         (and (code (plan 2147483632) 'ERR_INVALID_ARG) (eq (cb/CbResult-site (plan 2147483632)) 'fp4-view)
+           (eq (cb/CbResult-site (plan 2147483633)) 'fp4-shape)))))))
 
 (def test-views () -> int
   (let* ((s (sess (map) nil)) (id (cb/CbSession-id s)) (q (q4 1 'nvfp4))
@@ -565,6 +575,18 @@
        (check "packed CPU route" (equal (fp/gemm-route 'cpu nil 'gemm 'f32 3 nil t 'f32) '(cpu-packed cpu-reference)))
        (check "small CPU NT fallback" (equal (fp/gemm-route 'cpu nil 'gemm 'f32 3 nil t nil) '(cpu-reference)))
        (check "FP4 routing never falls into classic" (equal (fp/gemm-route 'cuda 'nvfp4 'gemm 'f32 3 nil t nil) '(fp4)))
+       (check "skinny route ends at 64 rows" (and (equal (fp/gemm-route 'cuda nil 'gemm 'f32 64 nil t nil) '(skinny lt classic))
+         (equal (fp/gemm-route 'cuda nil 'gemm 'f32 65 nil t nil) '(lt classic))))
+       (check "packed CPU route covers two to eight rows" (and
+         (equal (fp/gemm-route 'cpu nil 'gemm 'f32 2 nil t 'bf16) '(cpu-packed cpu-reference))
+         (equal (fp/gemm-route 'cpu nil 'gemm 'f32 8 nil t 'bf16) '(cpu-packed cpu-reference))
+         (equal (fp/gemm-route 'cpu nil 'gemm 'f32 9 nil t 'bf16) '(cpu-packed cpu-tiled cpu-reference))
+         (equal (fp/gemm-route 'cpu nil 'gemm 'f32 1 nil t 'bf16) '(cpu-packed cpu-tiled cpu-reference))))
+       (check "small CPU route covers two to eight rows, not one or nine" (and
+         (equal (fp/gemm-route 'cpu nil 'gemm 'f32 1 nil t nil) '(cpu-tiled cpu-reference))
+         (equal (fp/gemm-route 'cpu nil 'gemm 'f32 2 nil t nil) '(cpu-reference))
+         (equal (fp/gemm-route 'cpu nil 'gemm 'f32 8 nil t nil) '(cpu-reference))
+         (equal (fp/gemm-route 'cpu nil 'gemm 'f32 9 nil t nil) '(cpu-tiled cpu-reference))))
        (check "routes teardown clean" (clean s2)))))
 
 ;; Injects every resource-retirement tag, then retries the same ownership record.

@@ -285,7 +285,16 @@
 ;; Ending capture does not free graph-pinned workspace.
 (def end-cap ((d Mock)) -> Mock (Mock-with-capture d (map)))
 
-;; Parse-level and descriptor fixtures exercise all transpose combinations and epilogue bits.
+;; Validate operands at addresses far enough apart that even a 64 GiB staging operand can't
+;; overlap another one. Callers supply every element count, so this doesn't restate the geometry.
+(def spaced-operands-valid? ((key m/LtKey) (dt int) (na int) (nb int) (nd int) (nbias int)) -> bool
+  (m/operands-valid-aligned? key (tensor 4611686018427387904 dt na) (tensor 4611686155866341376 dt nb)
+    nil (tensor 4611686293305294848 dt nd) (tensor 4611686430744248320 dt nbias) nil 256))
+
+;; Parse-level and descriptor fixtures exercise all transpose combinations and epilogue bits. The n
+;; ceiling shares its value with ldc, which must cover n, so that row pins the observable ceiling
+;; rather than the n comparison alone. Staging sizes are always even, because the accepted dtypes
+;; hold two or four bytes, which makes two bytes the smallest step past 64 GiB that any shape can show.
 (def model-checks () -> (list any)
   (let* ((k (standard)) (g (m/descriptor-plan k nil nil)) (ls (m/DescPlan-layouts g))
          (rel (m/LtKey-with-ep k 134)) (gel (m/LtKey-with-ep k 164))
@@ -313,7 +322,40 @@
       (cons "invalid leading dimension" (not (m/key-valid? (m/LtKey-with-ldb k 15))))
       (cons "key includes beta" (not (equal (m/key-id k) (m/key-id (m/LtKey-with-acc k 1)))))
       (cons "key includes both transposes" (and (not (equal (m/key-id k) (m/key-id (m/LtKey-with-ta k 1))))
-                                               (not (equal (m/key-id k) (m/key-id (m/LtKey-with-tb k 0)))))))))
+                                               (not (equal (m/key-id k) (m/key-id (m/LtKey-with-tb k 0))))))
+      (cons "largest handle is one below 2^64" (and (m/handle-valid? 18446744073709551615)
+        (not (m/handle-valid? 18446744073709551616))))
+      (cons "m at the signed 32-bit end" (and (m/key-valid? (m/make-LtKey 2147483647 1 1 0 0 0 0 0 0 1 0 0))
+        (not (m/key-valid? (m/make-LtKey 2147483648 1 1 0 0 0 0 0 0 1 0 0)))))
+      (cons "n at the signed 32-bit end" (and (m/key-valid? (m/make-LtKey 1 2147483647 1 0 0 0 0 0 0 1 0 0))
+        (not (m/key-valid? (m/make-LtKey 1 2147483648 1 0 0 0 0 0 0 1 0 0)))))
+      (cons "k at the signed 32-bit end" (and (m/key-valid? (m/make-LtKey 1 1 2147483647 1 0 0 0 0 0 1 0 0))
+        (not (m/key-valid? (m/make-LtKey 1 1 2147483648 1 0 0 0 0 0 1 0 0)))))
+      (cons "lda at the signed 32-bit end" (and (m/key-valid? (m/make-LtKey 1 1 1 0 0 2147483647 0 0 0 1 0 0))
+        (not (m/key-valid? (m/make-LtKey 1 1 1 0 0 2147483648 0 0 0 1 0 0)))))
+      (cons "ldb at the signed 32-bit end" (and (m/key-valid? (m/make-LtKey 1 1 1 0 0 0 2147483647 0 0 1 0 0))
+        (not (m/key-valid? (m/make-LtKey 1 1 1 0 0 0 2147483648 0 0 1 0 0)))))
+      (cons "ldc at the signed 32-bit end" (and (m/key-valid? (m/make-LtKey 1 1 1 0 0 0 0 2147483647 0 1 0 0))
+        (not (m/key-valid? (m/make-LtKey 1 1 1 0 0 0 0 2147483648 0 1 0 0)))))
+      (cons "view at 128 elements, refused for 127" (let ((x (m/tensor-view (m/Tensor-with-nbytes (tensor (ptr-b) 0 128) 1024) 128)))
+        (and x (= (m/Tensor-ptr x) (+ (ptr-b) 512)) (= (m/Tensor-numel x) 0) (= (m/Tensor-nbytes x) 512)
+          (null (m/tensor-view (m/Tensor-with-nbytes (tensor (ptr-b) 0 127) 1024) 128)))))
+      (cons "ranges that only touch do not overlap" (and (not (m/overlap? 4096 256 4352 256))
+        (m/overlap? 4096 257 4352 256) (not (m/overlap? 4352 256 4096 256))))
+      (cons "epilogue 256 staging at 64 GiB, not 2 or 4 bytes over" (and
+        (spaced-operands-valid? (m/make-LtKey 1 131072 131072 0 1 0 0 0 0 256 0 0) 0
+          131072 17179869184 131072 131072)
+        (not (spaced-operands-valid? (m/make-LtKey 1 131585 130561 0 1 0 0 0 0 256 0 0) 0
+          130561 17179869185 131585 131585))
+        (not (spaced-operands-valid? (m/make-LtKey 1 86171 398739 0 1 0 0 0 7 256 0 0) 7
+          398739 34359738369 86171 86171))))
+      (cons "epilogue 512 staging at 64 GiB, not 2 or 4 bytes over" (and
+        (spaced-operands-valid? (m/make-LtKey 131072 1 131072 0 0 0 0 0 0 512 0 0) 0
+          17179869184 131072 131072 131072)
+        (not (spaced-operands-valid? (m/make-LtKey 131585 1 130561 0 0 0 0 0 0 512 0 0) 0
+          17179869185 130561 131585 131585))
+        (not (spaced-operands-valid? (m/make-LtKey 86171 1 398739 0 0 0 0 0 7 512 0 0) 7
+          34359738369 398739 86171 86171)))))))
 
 ;; Both capacity edges and negative hits are real LRU behavior, not list scans.
 (def cache-checks () -> (list any)
@@ -331,7 +373,9 @@
       (cons "algorithm rejects an out-of-range word" (not (c/algorithm-valid? (algorithm 18446744073709551616 0 0) 20)))
       (cons "algorithm rejects a truncated payload" (not (c/algorithm-valid? (c/make-Algorithm '(1 2 3 4 5 6 7) 0 0 1.0) 20)))
       (cons "negative driver count" (not (c/Choice-valid (c/select-heuristics (list a) -1 20))))
-      (cons "positive driver count clamped" (not (c/Choice-valid (c/select-heuristics (append (bad-heuristics 64 nil) (list b)) 65 20)))))))
+      (cons "positive driver count clamped" (not (c/Choice-valid (c/select-heuristics (append (bad-heuristics 64 nil) (list b)) 65 20))))
+      (cons "algorithm workspace exactly the private lease" (and (equal (c/launch-algorithm h nil 10) a)
+        (equal (c/launch-algorithm h nil 9) b))))))
 ;; Create rejected entries before the first out-of-bounds heuristic index.
 (def bad-heuristics ((n int) (acc (list c/Algorithm))) -> (list c/Algorithm)
   (if (= n 0) acc (bad-heuristics (- n 1) (cons (algorithm n 0 7) acc))))
