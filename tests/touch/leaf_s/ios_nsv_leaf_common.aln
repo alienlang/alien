@@ -308,7 +308,8 @@
           (vec "tape of a turn" "67" "(!= (ptr-load-u32 w 90) 0)" "(= (ptr-load-u32 w 90) 9)")
           (vec "acknowledged samples" "68" "(ptr-load-u32 e 14) 2)" "0 2)")
           (vec "scale of a failed viewport" "85" "(ptr-put-u32! w 83 (ptr-load-u32 w 84))" "(ptr-put-u32! w 84 0)")
-          (vec "viewport insets" "83" "(if (< r 4) 85 91)" "(if (< r 4) 85 90)")))
+          (vec "viewport insets" "83" "(if (< r 4) 85 91)" "(if (< r 4) 85 90)")
+          (vec "small list clears previous list base" "20" "(ptr-put-i64! f 20 0)" "(set! ok ok)")))
 
   ;; Run the native-service and engine corpora against their shipped leaves. Publication runs in the UIKit suite.
   (def nsv-cases-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
