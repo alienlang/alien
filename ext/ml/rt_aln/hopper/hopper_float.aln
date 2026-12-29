@@ -61,6 +61,13 @@
   (def- sign-width ((s str) (i i64)) -> i64
     (let ((b (byte-or-0 s i))) (if (or (fx= b 43) (fx= b 45)) 1 0)))
 
+  ;; First index after the leading C whitespace that strtof skips.
+  (def- skip-ws ((s str) (i i64)) -> i64
+    (let ((b (byte-or-0 s i)))
+      (if (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))
+        (skip-ws s (fx+ i 1))
+        i)))
+
   ;; Exponent that starts at i and ends the token, 0 when the token ends at i, or nil. The marker is e or p.
   (def- token-exponent ((s str) (i i64) (marker i64)) -> (? i64)
     (cond
@@ -75,7 +82,8 @@
 
   ;; One-pass syntax check returning the token spans, or nil when s is not a complete C float.
   (def- float-span ((s str)) -> (? FloatSpan)
-    (let* ((i (sign-width s 0))
+    (let* ((w (skip-ws s 0))
+           (i (fx+ w (sign-width s w)))
            (hex (and (fx= (byte-or-0 s i) 48)
                      (or (fx= (byte-or-0 s (fx+ i 1)) 120) (fx= (byte-or-0 s (fx+ i 1)) 88))))
            (radix (if hex 16 10))
@@ -87,7 +95,7 @@
            (e (token-exponent s b (if hex 112 101))))
       (if (or (null e) (fx= (fx+ (fx- a start) (fx- b fstart)) 0))
         nil
-        (make-floatspan (fx= (byte-or-0 s 0) 45) hex start a fstart b e))))
+        (make-floatspan (fx= (byte-or-0 s w) 45) hex start a fstart b e))))
 
   ;; Converts validated spans into a capped exact mantissa and adjusted exponent.
   (def- float-parts ((s str)) -> (? FloatParts)
