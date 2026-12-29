@@ -2,6 +2,8 @@
 ;;; Freestanding and hidden, over one engine record that the caller owns. am_anim.h declares the entry points and the
 ;;; records that hosts share.
 ;;; Speeds are in units per second, decay rates are per millisecond, and a tick advances by microseconds.
+;;; Bit-exact results hold in the default IEEE-754 environment (round to nearest even, exceptions masked), for valid
+;;; start inputs and outputs that do not overlap the engine, and for slots as a start or a tick can have written them.
 ;;; Build: build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --file ext/touch/core/am_anim_abi.als
 
 ;; Records are byte slices, read and written at these offsets.
@@ -39,47 +41,61 @@
 ;; The polynomial in x whose coefficients are constants `first` up to `end`.
 (def- polynomial ((first i64) (end i64) (x f64)) -> f64
   (let ((i i64 first) (sum f64 0.0))
-    (while (< i end)
-      (set! sum (f64+ (bits->f64 (at CONSTANTS i)) (f64* x sum)))
-      (set! i (+ i 1)))
+    ;; `end` is within the table, so the loop always ends inside. The first term is in before x is needed.
+    (while (u< i 40)
+      (set! sum (f64+ sum (bits->f64 (at CONSTANTS i))))
+      (set! i (+ i 1))
+      (if (>= i end) (return sum))
+      (set! sum (f64* sum x)))
     (return sum)))
 
-;; 1 unless x is a NaN or an infinity. An integer test, so that it raises no floating-point exception.
+;; 1 unless x is a NaN or an infinity. An integer test, so that it raises no floating-point exception. Leaves that would
+;; otherwise spill around the call repeat the test, and that of `positive`, inline.
 (def- finite ((x f64)) -> i64
   (return (if (u< (shl (f64->bits x) 1) 0xffe0000000000000) 1 0)))
+
+;; 1 when x is finite and above 0, by the same kind of test.
+(def- positive ((x f64)) -> i64
+  (return (if (u< (- (f64->bits x) 1) 0x7fefffffffffffff) 1 0)))
 
 ;; The integer nearest to x, with ties away from zero.
 (def- nearest ((x f64)) -> i64
   (return (f64->i64 (f64+ x (if (= (f64-ge x 0.0) 1) 0.5 -0.5)))))
 
-;; e^x for x <= 0, which is all that decaying motion needs: reduce by k ln 2, then a polynomial.
-(def- exp-neg ((x f64)) -> f64
-  (if (= (f64-ge x -745.0) 0) (return 0.0))
-  (let* ((k i64 (call-leaf nearest (f64* x 1.4426950408889634)))
-         (n f64 (i64->f64 k))
-         (r f64 (f64- (f64- x (f64* n (bits->f64 (at CONSTANTS 0)))) (f64* n (bits->f64 (at CONSTANTS 1)))))
-         (e f64 (call-leaf polynomial 2 16 r)))
+;; e^-u for u >= 0, which is all that decaying motion needs: reduce by k ln 2, then a polynomial in r = k ln 2 - u.
+(def- decay ((u f64)) -> f64
+  (if (= (f64-le u 745.0) 0) (return 0.0))
+  (let ((k i64 (call-leaf nearest (f64* u 1.4426950408889634)))
+        (r f64 (f64- 0.0 u))
+        (e f64 0.0))
+    ;; A step at 120 Hz rarely decays by a third, so k is mostly 0 and r is ready at once.
+    (if (!= k 0)
+      (let ((n f64 (i64->f64 k)))
+        (set! r (f64+ (f64+ (f64* n (bits->f64 (at CONSTANTS 0))) r) (f64* n (bits->f64 (at CONSTANTS 1)))))))
+    (set! e (call-leaf polynomial 2 16 r))
     ;; A subnormal result needs its power of two in two steps.
-    (if (< k -1022)
-      (return (f64* (f64* e 2.2250738585072014e-308) (bits->f64 (shl (+ k 2045) 52)))))
-    (return (f64* e (bits->f64 (shl (+ k 1023) 52))))))
+    (if (> k 1022)
+      (progn (set! e (f64* e 2.2250738585072014e-308)) (set! k (- k 1022))))
+    (return (f64* e (bits->f64 (shl (- 1023 k) 52))))))
 
 ;; sin x and cos x for x >= 0. Past 1e15 the angle carries no phase, so the oscillation reads as unshifted.
 (def- sincos ((x f64)) -> (values f64 f64)
   (if (= (f64-lt x 1.0e15) 0) (return (values 0.0 1.0)))
-  (let ((a f64 x))
-    (if (= (f64-gt a 1.0e8) 1)
-      (set! a (f64- a (f64* (i64->f64 (f64->i64 (f64/ a 6.283185307179586))) 6.283185307179586))))
-    (let* ((q i64 (call-leaf nearest (f64* a 0.6366197723675814)))
-           (n f64 (i64->f64 q))
-           (r f64 (f64- (f64- a (f64* n 1.5707963267341256)) (f64* n 6.077100506506192e-11)))
-           (r2 f64 (f64* r r))
-           (s f64 (f64* r (f64+ 1.0 (f64* r2 (call-leaf polynomial 25 32 r2)))))
-           (c f64 (f64+ 1.0 (f64* r2 (call-leaf polynomial 32 40 r2)))))
+  (let ((r f64 x) (s f64 0.0) (c f64 0.0))
+    (if (= (f64-gt r 1.0e8) 1)
+      (set! r (f64- r (f64* (i64->f64 (f64->i64 (f64/ r 6.283185307179586))) 6.283185307179586))))
+    (let ((q i64 (call-leaf nearest (f64* r 0.6366197723675814))))
+      (if (!= q 0)
+        (let ((n f64 (i64->f64 q)))
+          (set! r (f64- (f64- r (f64* n 1.5707963267341256)) (f64* n 6.077100506506192e-11)))))
+      (let ((r2 f64 (f64* r r)))
+        (set! s (f64* (f64+ (f64* (call-leaf polynomial 25 32 r2) r2) 1.0) r))
+        (set! c (f64+ (f64* (call-leaf polynomial 32 40 r2) r2) 1.0)))
       ;; Each quarter turn maps (sin, cos) to (cos, -sin).
+      (if (!= (bit-and q 1) 0)
+        (let ((flip f64 (f64-neg s))) (set! s c) (set! c flip)))
       (if (!= (bit-and q 2) 0)
         (progn (set! s (f64-neg s)) (set! c (f64-neg c))))
-      (if (!= (bit-and q 1) 0) (return (values c (f64-neg s))))
       (return (values s c)))))
 
 ;; ---- Slots ----
@@ -97,10 +113,9 @@
 
 ;; Give a slot its next generation and return it. Handles use 0 for "no animation", so it wraps from 65535 to 1.
 (def- renew ((s (slice u8 mut))) -> i64
-  (slice-sub fixed s 0 112)
-  (let* ((g i64 (load-u16 fixed 28))
-         (next i64 (if (= g 65535) 1 (+ g 1))))
-    (put-u16! fixed 28 (bit-and next 0xffff))
+  (let* ((g i64 (+ (load-u16 s 28) 1))
+         (next i64 (bit-and (+ g (shr g 16)) 0xffff)))
+    (put-u16! s 28 next)
     (return next)))
 
 ;; Free running slot i. Its new generation makes every handle to it stale.
@@ -113,8 +128,9 @@
   (put! s 30 0)
   (return (call-leaf renew s)))
 
-;; Claim the lowest free slot for a motion from pos to target. Returns its handle, or 65535 when all 64 run.
-(def- claim ((eng (slice u8 mut)) (node_id i64) (kind i64) (prop_kind i64) (value_format i64) (flags i64)
+;; Claim the lowest free slot for a motion from pos to target. Bits 24 and up of `kind` hold the flags. Returns its
+;; handle, or 65535 when all 64 run.
+(def- claim ((eng (slice u8 mut)) (node_id i64) (prop_kind i64) (value_format i64) (kind i64)
              (pos f64) (vel f64) (target f64)) -> i64
   (slice-sub fixed eng 0 7192)
   (let* ((mask i64 (load-u64 fixed 0))
@@ -127,15 +143,16 @@
     (put-f64! s 8 vel)
     (put-f64! s 16 target)
     (put-u32! s 24 (bit-and node_id 0xffffffff))
-    (put-u32! s 30 (bit-or kind (bit-or (shl (bit-and prop_kind 255) 8)
-                         (bit-or (shl (bit-and value_format 255) 16) (shl (bit-and flags 255) 24)))))
+    (put-u32! s 30 (bit-and (bit-or kind (bit-or (shl (bit-and prop_kind 255) 8) (shl (bit-and value_format 255) 16)))
+                            0xffffffff))
     (return (bit-or i (shl (call-leaf renew s) 16)))))
 
-;; Store src at byte `at` of what the slot of handle h keeps for its kind; n is a multiple of 8 up to 48 - at.
-(def- keep ((eng (slice u8 mut)) (h i64) (at i64) (src (slice u8)) (n i64)) -> i64
+;; Store the first n bytes of src, a multiple of 8, in what the slot of handle h keeps for its kind. They start there at
+;; the byte in bits 32 and up of h.
+(def- keep ((eng (slice u8 mut)) (h i64) (src (slice u8)) (n i64)) -> i64
   (slice-sub fixed eng 0 7192)
   (slice-sub s fixed (+ 64 (* (bit-and h 63) 112)) 48)
-  (let ((i i64 0))
+  (let ((i i64 0) (at i64 (shr h 32)))
     (while (< i n)
       (put-u64! s (+ at i) (load-u64 src i))
       (set! i (+ i 8))))
@@ -143,153 +160,137 @@
 
 ;; ---- Motion. Narrow each validated slot to its fixed span once for all of its field accesses. ----
 
-;; Put a slot at rest on `target` and return 1.
-(def- settle ((s (slice u8 mut)) (target f64)) -> i64
-  (slice-sub fixed s 0 112)
-  (put-f64! fixed 0 target)
-  (put-f64! fixed 8 0.0)
-  (return 1))
-
-;; 1 when a spring at distance x from its target with speed v is close enough to rest.
-(def- at-rest ((x f64) (v f64) (pos_eps f64) (vel_eps f64)) -> i64
-  (return (bit-and (f64-le (f64-abs x) pos_eps) (f64-le (f64-abs v) vel_eps))))
-
-;; Distance and speed after dt seconds of m x'' + c x' + k x = 0 from (x0, v0), in closed form, where w0 is the natural
-;; frequency and gamma = c / 2m.
-(def- spring-solve ((x0 f64) (v0 f64) (w0 f64) (gamma f64) (k f64) (c f64) (dt f64)) -> (values f64 f64)
-  (let ((zeta f64 (f64/ gamma w0)))
-    ;; Underdamped: a decaying oscillation.
-    (if (= (f64-lt zeta 0.999999) 1)
-      (let* ((wd f64 (f64* w0 (f64-sqrt (f64- 1.0 (f64* zeta zeta)))))
-             (decay f64 (call-leaf exp-neg (f64* (f64-neg gamma) dt)))
-             (b f64 (f64/ (f64+ v0 (f64* gamma x0)) wd)))
-        (let-mv ((s f64) (co f64)) (call-leaf sincos (f64* wd dt))
-          (return (values (f64* decay (f64+ (f64* x0 co) (f64* b s)))
-                          (f64* decay (f64- (f64* (f64- (f64* b wd) (f64* gamma x0)) co)
-                                            (f64* (f64+ (f64* x0 wd) (f64* gamma b)) s))))))))
-    ;; Critically damped.
-    (if (= (f64-le zeta 1.000001) 1)
-      (let* ((decay f64 (call-leaf exp-neg (f64* (f64-neg w0) dt)))
-             (b f64 (f64+ v0 (f64* w0 x0)))
-             (line f64 (f64+ x0 (f64* b dt))))
-        (return (values (f64* decay line) (f64* decay (f64- b (f64* w0 line)))))))
-    ;; Overdamped: two decaying exponentials. Past 1e8, sqrt(zeta^2 - 1) rounds to zeta, and zeta^2 could overflow.
-    (let* ((root f64 (if (= (f64-gt zeta 1.0e8) 1) zeta (f64-sqrt (f64- (f64* zeta zeta) 1.0))))
-           (r2 f64 (f64* (f64-neg w0) (f64+ zeta root)))
-           (r1 f64 (f64/ (f64-neg w0) (f64+ zeta root)))
-           (gap f64 (f64- r1 r2)))
-      (if (and (= (call-leaf finite gap) 1) (= (f64-gt gap 0.0) 1))
-        (let* ((c1 f64 (f64/ (f64- v0 (f64* r2 x0)) gap))
-               (c2 f64 (f64/ (f64- (f64* r1 x0) v0) gap))
-               (e1 f64 (call-leaf exp-neg (f64* r1 dt)))
-               (e2 f64 (call-leaf exp-neg (f64* r2 dt))))
-          (return (values (f64+ (f64* c1 e1) (f64* c2 e2))
-                          (f64+ (f64* (f64* c1 r1) e1) (f64* (f64* c2 r2) e2)))))))
-    ;; The fast root is out of range and dies at once, which leaves the slow one.
-    (let* ((r f64 (f64/ (f64-neg k) c))
-           (e f64 (call-leaf exp-neg (f64* r dt))))
-      (return (values (f64* x0 e) (f64* (f64* x0 r) e))))))
-
-;; Advance a slot by dt seconds as a spring toward its target. Returns 1 once it rests there.
+;; Advance a slot by dt seconds as a spring toward its target: m x'' + c x' + k x = 0 in closed form, where w0 is the
+;; natural frequency and gamma = c / 2m. Returns 1 once it rests there.
 (def- spring-step ((s (slice u8 mut)) (k f64) (c f64) (m f64) (pos_eps f64) (vel_eps f64) (dt f64)) -> i64
   (slice-sub fixed s 0 112)
-  (let* ((target f64 (load-f64 fixed 16))
-         (x0 f64 (f64- (load-f64 fixed 0) target))
-         (v0 f64 (load-f64 fixed 8))
-         (w0 f64 (f64-sqrt (f64/ k m)))
-         (gamma f64 (f64/ (f64* 0.5 c) m)))
-    (if (= (f64-gt dt 0.0) 0)
-      (if (= (call-leaf at-rest x0 v0 pos_eps vel_eps) 0) (return 0))
-      (if (and (= (call-leaf finite w0) 1) (= (f64-gt w0 0.0) 1) (= (call-leaf finite gamma) 1))
-        (let-mv ((x f64) (v f64)) (call-leaf spring-solve x0 v0 w0 gamma k c dt)
-          (let ((pos f64 (f64+ target x)))
-            (if (and (= (call-leaf at-rest x v pos_eps vel_eps) 0)
-                     (= (call-leaf finite pos) 1) (= (call-leaf finite v) 1))
-              (progn
-                (put-f64! fixed 0 pos)
-                (put-f64! fixed 8 v)
-                (return 0)))))))
-    (return (call-leaf settle fixed target))))
+  (let ((pos f64 (load-f64 fixed 0)) (x f64 (f64- (load-f64 fixed 0) (load-f64 fixed 16))) (v f64 (load-f64 fixed 8))
+        (rest i64 0))
+    (if (= (f64-gt dt 0.0) 1)
+      (let* ((w0 f64 (f64-sqrt (f64/ k m))) (gamma f64 (f64/ (f64* c 0.5) m)) (zeta f64 (f64/ gamma w0)))
+        (cond
+          ;; Underdamped: a decaying oscillation.
+          ((= (f64-lt zeta 0.999999) 1)
+           (let* ((wd f64 (f64* (f64-sqrt (f64- 1.0 (f64* zeta zeta))) w0))
+                  (e f64 (call-leaf decay (f64* gamma dt))))
+             (let-mv ((si f64) (co f64)) (call-leaf sincos (f64* wd dt))
+               (let* ((gx f64 (f64* gamma x)) (b f64 (f64/ (f64+ gx v) wd)))
+                 (set! v (f64* (f64- (f64* (f64- (f64* b wd) gx) co) (f64* (f64+ (f64* wd x) (f64* gamma b)) si)) e))
+                 (set! x (f64* (f64+ (f64* co x) (f64* si b)) e))))))
+          ;; Critically damped.
+          ((= (f64-le zeta 1.000001) 1)
+           (let* ((e f64 (call-leaf decay (f64* w0 dt)))
+                  (b f64 (f64+ (f64* w0 x) v)))
+             (set! x (f64+ (f64* b dt) x))
+             (set! v (f64* (f64- b (f64* w0 x)) e))
+             (set! x (f64* x e))))
+          ;; Overdamped: two decaying exponentials. Past 1e8, sqrt(zeta^2 - 1) rounds to zeta, and zeta^2 could
+          ;; overflow.
+          ((and (= (call-leaf positive w0) 1) (= (call-leaf finite gamma) 1))
+           (let* ((sum f64 (f64+ (if (= (f64-gt zeta 1.0e8) 1) zeta (f64-sqrt (f64- (f64* zeta zeta) 1.0))) zeta))
+                  (r2 f64 (f64* sum w0))
+                  (r1 f64 (f64/ w0 sum))
+                  (gap f64 (f64- r2 r1)))
+             (if (= (call-leaf positive gap) 1)
+               (let* ((e1 f64 (call-leaf decay (f64* r1 dt)))
+                      (e2 f64 (call-leaf decay (f64* r2 dt)))
+                      (n1 f64 (f64-neg r1))
+                      (c1 f64 (f64/ (f64+ (f64* r2 x) v) gap))
+                      (c2 f64 (f64/ (f64- (f64* n1 x) v) gap)))
+                 (set! x (f64+ (f64* c1 e1) (f64* c2 e2)))
+                 (set! v (f64- (f64* (f64* c1 n1) e1) (f64* (f64* c2 r2) e2))))
+               ;; The fast root is out of range and dies at once, which leaves the slow one.
+               (let* ((r f64 (f64/ k c))
+                      (e f64 (call-leaf decay (f64* r dt))))
+                 (set! v (f64* (f64* (f64-neg r) x) e))
+                 (set! x (f64* x e))))))
+          ;; Only a record that no start wrote gets here. A NaN speed brings it to rest below.
+          (t (set! v (bits->f64 0x7ff8000000000000))))
+        (set! pos (f64+ (load-f64 fixed 16) x))
+        (if (or (u>= (shl (f64->bits pos) 1) 0xffe0000000000000) (u>= (shl (f64->bits v) 1) 0xffe0000000000000))
+          (set! rest 1))))
+    (if (and (= (f64-le (f64-abs x) pos_eps) 1) (= (f64-le (f64-abs v) vel_eps) 1)) (set! rest 1))
+    (if (!= rest 0)
+      (progn (set! pos (load-f64 fixed 16)) (set! v 0.0)))
+    (put-f64! fixed 0 pos)
+    (put-f64! fixed 8 v)
+    (return rest)))
 
 ;; Rubber-band displacement for a drag of `offset` past an edge: odd, increasing, and always short of dim.
 (def am_anim_rubber_band ((offset f64) (dim f64) (coeff f64)) -> f64
-  (if (or (= (call-leaf finite offset) 0) (= (call-leaf finite dim) 0) (= (call-leaf finite coeff) 0)) (return 0.0))
-  (if (or (= (f64-gt dim 0.0) 0) (= (f64-gt coeff 0.0) 0) (= (f64-eq offset 0.0) 1)) (return 0.0))
+  (if (or (u>= (shl (f64->bits offset) 1) 0xffe0000000000000) (u>= (- (f64->bits dim) 1) 0x7fefffffffffffff)
+          (u>= (- (f64->bits coeff) 1) 0x7fefffffffffffff)) (return 0.0))
   (let* ((a f64 (f64-abs offset))
          (ratio f64 (f64/ (f64* a coeff) dim)))
-    (if (= (call-leaf finite ratio) 0) (set! ratio (f64* (f64/ a dim) coeff)))
+    (if (u>= (shl (f64->bits ratio) 1) 0xffe0000000000000) (set! ratio (f64* (f64/ a dim) coeff)))
     (let ((d f64 (f64* (f64- 1.0 (f64/ 1.0 (f64+ ratio 1.0))) dim)))
       (return (if (= (f64-lt offset 0.0) 1) (f64-neg d) d)))))
-
-;; The position of a fling, held to its bounds.
-(def- within-bounds ((s (slice u8))) -> f64
-  (slice-sub fixed s 0 112)
-  (return (f64-max (f64-min (load-f64 fixed 0) (load-f64 fixed 64)) (load-f64 fixed 56))))
 
 ;; Where a slot is drawn: its position, except that a bouncing fling stretches past its bounds.
 (def- display-pos ((s (slice u8))) -> f64
   (slice-sub fixed s 0 112)
-  (let ((pos f64 (load-f64 fixed 0)) (edge f64 0.0))
+  (let ((pos f64 (load-f64 fixed 0)))
     (if (!= (bit-and (at fixed 33) 3) 3) (return pos))
-    (set! edge (call-leaf within-bounds fixed))
-    (if (= (f64-eq edge pos) 1) (return pos))
-    (return (f64+ edge (call-leaf am_anim_rubber_band (f64- pos edge) (load-f64 fixed 72) (load-f64 fixed 80))))))
+    (let ((edge f64 (f64-max (f64-min pos (load-f64 fixed 64)) (load-f64 fixed 56))))
+      (if (= (f64-eq edge pos) 1) (return pos))
+      (return (f64+ (call-leaf am_anim_rubber_band (f64- pos edge) (load-f64 fixed 72) (load-f64 fixed 80)) edge)))))
 
 ;; Hold a fling to its bounds. Returns 0 inside them, 1 when it stops on a hard bound and 2 when it starts to bounce.
 (def- fling-bound ((s (slice u8 mut))) -> i64
   (slice-sub fixed s 0 112)
-  (let ((flags i64 (at fixed 33)) (edge f64 0.0))
+  (let ((flags i64 (at fixed 33)) (pos f64 (load-f64 fixed 0)) (edge f64 0.0))
     (if (= (bit-and flags 1) 0) (return 0))
-    (set! edge (call-leaf within-bounds fixed))
-    (if (= (f64-eq edge (load-f64 fixed 0)) 1) (return 0))
-    (if (= (bit-and flags 2) 0) (return (call-leaf settle fixed edge)))
+    (set! edge (f64-max (f64-min pos (load-f64 fixed 64)) (load-f64 fixed 56)))
+    (if (= (f64-eq edge pos) 1) (return 0))
+    (if (= (bit-and flags 2) 0)
+      (progn (put-f64! fixed 0 edge) (put-u64! fixed 8 0) (return 1)))
     (put-f64! fixed 16 edge)
     (put! fixed 33 (bit-or flags 4))
     (return 2)))
 
-;; Decay rate per second for a speed that keeps `decel` of itself each millisecond.
-;; Inline ln decel for a finite decel > 0: split off the exponent, then the atanh series on [sqrt 1/2, sqrt 2], as the
-;; ln in -1000.0 * ln(decel), not the rate itself.
+;; Decay rate per second for a speed that keeps `decel` of itself each millisecond: -1000 ln decel, for a finite
+;; decel > 0. Split off the exponent for a mantissa in [sqrt 1/2, sqrt 2], where the atanh series gives its ln.
 (def- decay-rate ((decel f64)) -> f64
-  (let* ((tiny i64 (f64-lt decel 2.2250738585072014e-308))
-         (u i64 (f64->bits (if (= tiny 1) (f64* decel 18014398509481984.0) decel)))
-         (e i64 (- (bit-and (shr u 52) 2047) (if (= tiny 1) 1077 1023)))
-         (m f64 (bits->f64 (bit-or (bit-and u 0x000fffffffffffff) 0x3ff0000000000000))))
-    (if (= (f64-gt m 1.4142135623730951) 1)
-      (progn (set! m (f64* m 0.5)) (set! e (+ e 1))))
-    (let ((q f64 (f64/ (f64- m 1.0) (f64+ m 1.0))))
-      (let ((ln f64 (f64+ (f64* (i64->f64 e) 0.6931471805599453)
-                          (f64* (f64* 2.0 q) (call-leaf polynomial 16 25 (f64* q q))))))
-        (return (f64* -1000.0 ln))))))
+  (let ((x f64 decel) (e i64 0))
+    (if (= (f64-lt x 2.2250738585072014e-308) 1)
+      (progn (set! x (f64* x 18014398509481984.0)) (set! e -54)))
+    ;; The bits of x less those just above sqrt 1/2 count whole powers of two from bit 52 up.
+    ;; Only a slot that no start wrote has a sign to mask.
+    (let* ((u i64 (bit-and (f64->bits x) 0x7fffffffffffffff))
+           (k i64 (sar (- u 0x3fe6a09e667f3bce) 52))
+           (m f64 (bits->f64 (- u (shl k 52))))
+           (q f64 (f64/ (f64- m 1.0) (f64+ m 1.0)))
+           (sum f64 (call-leaf polynomial 16 25 (f64* q q))))
+      (return (f64* (f64+ (f64* sum (f64+ q q)) (f64* (i64->f64 (+ e k)) 0.6931471805599453)) -1000.0)))))
 
 ;; Advance a fling by dt seconds of free decay, or as the spring that brings it back. Returns 1 once it rests.
 (def- fling-step ((s (slice u8 mut)) (dt f64)) -> i64
   (slice-sub fixed s 0 112)
-  (let ((vel_eps f64 (load-f64 fixed 48))
-        (k f64 (call-leaf decay-rate (load-f64 fixed 40)))
-        (v f64 (load-f64 fixed 8))
-        (hold i64 (bit-and (at fixed 33) 4)))
+  (let ((hold i64 (bit-and (at fixed 33) 4)))
     (if (= hold 0) (set! hold (call-leaf fling-bound fixed)))
     (if (= hold 1) (return 1))
-    (if (!= hold 0) (return (call-leaf spring-step fixed 220.0 28.0 1.0 0.01 vel_eps dt)))
+    (if (!= hold 0) (return (call-leaf spring-step fixed 220.0 28.0 1.0 0.01 (load-f64 fixed 48) dt)))
     (if (= (f64-gt dt 0.0) 1)
-      (let* ((u f64 (f64* k dt))
-             (v1 f64 (f64* v (call-leaf exp-neg (f64-neg u))))
+      (let* ((k f64 (call-leaf decay-rate (load-f64 fixed 40)))
+             ;; Forming u again after the call is cheaper than keeping it across.
+             (e f64 (call-leaf decay (f64* k dt)))
+             (u f64 (f64* k dt))
+             (v f64 (load-f64 fixed 8))
+             (v1 f64 (f64* e v))
              ;; The difference of speeds cancels for a small u, so use the series there.
              (dx f64 (if (= (f64-lt u 1.0e-4) 1)
-                       (f64* (f64* v dt)
-                             (f64- 1.0 (f64* u (f64- 0.5 (f64* u (f64- 0.16666666666666666
-                                                                       (f64* u 4.1666666666666664e-2)))))))
+                       (f64* (f64- 1.0 (f64* (f64- 0.5 (f64* (f64- 0.16666666666666666 (f64* u 4.1666666666666664e-2))
+                                                             u)) u))
+                             (f64* v dt))
                        (f64/ (f64- v v1) k)))
-             (next f64 (f64+ (load-f64 fixed 0) dx)))
-        (if (or (= (call-leaf finite next) 0) (= (call-leaf finite v1) 0))
-          (return (call-leaf settle fixed (load-f64 fixed 0))))
+             (next f64 (f64+ dx (load-f64 fixed 0))))
+        (if (or (u>= (shl (f64->bits next) 1) 0xffe0000000000000) (u>= (shl (f64->bits v1) 1) 0xffe0000000000000))
+          (progn (put-f64! fixed 8 0.0) (return 1)))
         (put-f64! fixed 0 next)
-        (put-f64! fixed 8 v1)
-        (set! v v1)))
+        (put-f64! fixed 8 v1)))
     (set! hold (call-leaf fling-bound fixed))
     (if (!= hold 0) (return (bit-and hold 1)))
-    (if (= (f64-le (f64-abs v) vel_eps) 0) (return 0))
+    (if (= (f64-le (f64-abs (load-f64 fixed 8)) (load-f64 fixed 48)) 0) (return 0))
     (put-f64! fixed 8 0.0)
     (return 1)))
 
@@ -300,7 +301,7 @@
   (if (or (slice-null? eng) (< (len eng) 7192)) (return -1))
   (slice-sub fixed eng 0 7192)
   (let ((i i64 0))
-    (while (< i 7192)
+    (while (<= i 7184)
       (put-u64! fixed i 0)
       (set! i (+ i 8))))
   (put-u32! fixed 16 1)
@@ -342,9 +343,9 @@
   (let ((i i64 (if (u< preset 4) (* preset 2) 0)))
     (put-f64! fixed 0 (i64->f64 (at PRESETS i)))
     (put-f64! fixed 8 (i64->f64 (at PRESETS (+ i 1))))
-    (put-f64! fixed 16 1.0)
-    (put-f64! fixed 24 0.01)
-    (put-f64! fixed 32 0.01)
+    (put-u64! fixed 16 (f64->bits 1.0))
+    (put-u64! fixed 24 (f64->bits 0.01))
+    (put-u64! fixed 32 (f64->bits 0.01))
     (return 0)))
 
 ;; Positive f64 bit patterns below 1.0 are exactly the valid rates. Do not compare a signaling NaN as a float.
@@ -356,31 +357,30 @@
   (if (or (slice-null? cfg) (< (len cfg) 56)) (return -1))
   (slice-sub fixed cfg 0 56)
   (put-f64! fixed 0 (if (= (call-leaf rate-ok decel) 1) decel 0.998))
-  (put-f64! fixed 8 1.0)
-  (put-f64! fixed 16 0.0)
-  (put-f64! fixed 24 0.0)
-  (put-f64! fixed 32 400.0)
-  (put-f64! fixed 40 0.55)
+  (put-u64! fixed 8 (f64->bits 1.0))
+  (put-u64! fixed 16 (f64->bits 0.0))
+  (put-u64! fixed 24 (f64->bits 0.0))
+  (put-u64! fixed 32 (f64->bits 400.0))
+  (put-u64! fixed 40 (f64->bits 0.55))
   (put-u16! fixed 48 256)
   (return 0))
 
 ;; Where a free fling comes to rest.
 (def am_anim_project_resting ((pos f64) (vel f64) (decel f64)) -> f64
-  (if (= (call-leaf finite pos) 0) (return 0.0))
-  (if (or (= (call-leaf finite vel) 0) (= (call-leaf rate-ok decel) 0)) (return pos))
-  (let ((rest f64 (f64+ pos (f64/ vel (call-leaf decay-rate decel)))))
-    (return (if (= (call-leaf finite rest) 1) rest pos))))
+  (if (u>= (shl (f64->bits pos) 1) 0xffe0000000000000) (return 0.0))
+  (if (or (u>= (shl (f64->bits vel) 1) 0xffe0000000000000) (= (call-leaf rate-ok decel) 0)) (return pos))
+  (let ((rest f64 (f64+ (f64/ vel (call-leaf decay-rate decel)) pos)))
+    (return (if (u< (shl (f64->bits rest) 1) 0xffe0000000000000) rest pos))))
 
 ;; Index of the finite detent nearest to where a fling would rest, the first one on a tie, or 0 without any.
 (def am_anim_s_pick_detent ((pos f64) (vel f64) (decel f64) (detents (slice u8))) -> i64
   (if (or (slice-null? detents) (< (len detents) 8)) (return 0))
-  (let ((i i64 0) (best i64 0) (dist f64 (bits->f64 0x7ff0000000000000))
-        (half f64 (f64* (call-leaf am_anim_project_resting pos vel decel) 0.5))
-        (end i64 (- (len detents) 8)))
+  (let* ((half f64 (f64* (call-leaf am_anim_project_resting pos vel decel) 0.5))
+         (i i64 0) (best i64 0) (dist f64 (bits->f64 0x7ff0000000000000)) (end i64 (- (len detents) 8)))
     (while (<= i end)
       ;; Skip nonfinite inputs before any FP work. Halves of finite values cannot overflow when subtracted.
       (let ((x f64 (load-f64 detents i)))
-        (if (= (call-leaf finite x) 1)
+        (if (u< (shl (f64->bits x) 1) 0xffe0000000000000)
           (let ((d f64 (f64-abs (f64- (f64* x 0.5) half))))
             (if (= (f64-lt d dist) 1) (progn (set! best i) (set! dist d))))))
       (set! i (+ i 8)))
@@ -389,8 +389,9 @@
 ;; Round to Q4, or to Q8 when value_format is 1, with ties away from zero, clamped just inside i32. A NaN or an
 ;; infinity gives 0.
 (def am_anim_s_to_fixed ((value f64) (value_format i64)) -> i64
-  (if (= (call-leaf finite value) 0) (return 0))
-  (let ((scaled f64 (f64* value (if (= value_format 1) 256.0 16.0))))
+  (if (u>= (shl (f64->bits value) 1) 0xffe0000000000000) (return 0))
+  (let ((scaled f64 (f64* value 16.0)))
+    (if (= value_format 1) (set! scaled (f64* scaled 16.0)))
     (return (call-leaf nearest (f64-max (f64-min scaled 2147483520.0) -2147483520.0)))))
 
 ;; ---- Hero transitions ----
@@ -400,18 +401,15 @@
   (if (or (slice-null? r) (< (len r) 24)) (return 0))
   (slice-sub fixed r 0 24)
   (let ((i i64 0))
-    (while (< i 24)
+    (while (<= i 20)
       (if (= (bit-and (load-u32 fixed i) 0x7f800000) 0x7f800000) (return 0))
       (set! i (+ i 4)))
     (return 1)))
 
-;; Interpolate one validated field. The offset chooses the coordinate, size or opacity clamp.
-(def- hero-field ((from (slice u8)) (to (slice u8)) (i i64) (frac f64)) -> f32
-  (slice-sub a from 0 24)
-  (slice-sub b to 0 24)
-  (let* ((x f64 (f32->f64 (load-f32 a (bit-and i 31))))
-         (y f64 (f64+ x (f64* (f64- (f32->f64 (load-f32 b (bit-and i 31))) x) frac))))
-    (return (f64->f32 (f64-min (f64-max y (if (< i 8) -3.4e38 0.0)) (if (= i 20) 1.0 3.4e38))))))
+;; Interpolate from x to y for the field at byte i, which chooses the coordinate, size or opacity clamp.
+(def- hero-field ((x f32) (y f32) (i i64) (frac f64)) -> f32
+  (let* ((a f64 (f32->f64 x)) (r f64 (f64+ (f64* (f64- (f32->f64 y) a) frac) a)))
+    (return (f64->f32 (f64-min (f64-max r (if (< i 8) -3.4e38 0.0)) (if (= i 20) 1.0 3.4e38))))))
 
 ;; Store the rect at `progress` from one rect to another, which a spring may overshoot by up to half. Sizes stay at or
 ;; above 0 and opacity within 0..1. Invalid inputs store zeros; invalid output views are left untouched.
@@ -420,11 +418,15 @@
   (slice-sub fixed out 0 24)
   (if (or (= (call-leaf rect-ok from) 0) (= (call-leaf rect-ok to) 0) (= (call-leaf finite progress) 0))
     (progn (put-u64! fixed 0 0) (put-u64! fixed 8 0) (put-u64! fixed 16 0) (return 0)))
+  (slice-sub a from 0 24) (slice-sub b to 0 24)
   ;; Read every field before storing anything in `out`, which may overlap either input.
   (let* ((frac f64 (f64-min (f64-max progress -0.5) 1.5))
-         (x f32 (call-leaf hero-field from to 0 frac)) (y f32 (call-leaf hero-field from to 4 frac))
-         (w f32 (call-leaf hero-field from to 8 frac)) (h f32 (call-leaf hero-field from to 12 frac))
-         (r f32 (call-leaf hero-field from to 16 frac)) (o f32 (call-leaf hero-field from to 20 frac)))
+         (x f32 (call-leaf hero-field (load-f32 a 0) (load-f32 b 0) 0 frac))
+         (y f32 (call-leaf hero-field (load-f32 a 4) (load-f32 b 4) 4 frac))
+         (w f32 (call-leaf hero-field (load-f32 a 8) (load-f32 b 8) 8 frac))
+         (h f32 (call-leaf hero-field (load-f32 a 12) (load-f32 b 12) 12 frac))
+         (r f32 (call-leaf hero-field (load-f32 a 16) (load-f32 b 16) 16 frac))
+         (o f32 (call-leaf hero-field (load-f32 a 20) (load-f32 b 20) 20 frac)))
     (put-f32! fixed 0 x) (put-f32! fixed 4 y) (put-f32! fixed 8 w) (put-f32! fixed 12 h)
     (put-f32! fixed 16 r) (put-f32! fixed 20 o)
     (return 1)))
@@ -442,20 +444,19 @@
 ;; ---- Starting and steering. A start returns a handle, or 65535 if an argument is invalid or all slots run. ----
 
 ;; 1 when a spring is finite, with positive stiffness and mass and nothing negative, and stays so per unit of mass.
+;; The sign test of the mass bits comes first, so that no start divides by zero.
 (def- spring-ok ((cfg (slice u8))) -> i64
-  (if (or (slice-null? cfg) (< (len cfg) 40)) (return 0))
+  (if (or (slice-null? cfg) (< (len cfg) 40) (<= (load-u64 cfg 16) 0)) (return 0))
   (slice-sub fixed cfg 0 40)
-  (let ((i i64 0))
-    (while (< i 40)
+  (let ((i i64 0) (m f64 (load-f64 fixed 16)))
+    (while (<= i 32)
       (let ((v f64 (load-f64 fixed i)))
-        (if (or (= (call-leaf finite v) 0) (= (f64-ge v 0.0) 0)) (return 0)))
-      (set! i (+ i 8))))
-  (let ((k f64 (load-f64 fixed 0)) (m f64 (load-f64 fixed 16)))
-    (if (or (= (f64-gt k 0.0) 0) (= (f64-gt m 0.0) 0)) (return 0))
-    ;; Halve c first: c / m can overflow where c / 2m does not.
-    (let ((km f64 (f64/ k m)))
-      (return (if (and (= (f64-gt km 0.0) 1) (= (call-leaf finite km) 1)
-                       (= (call-leaf finite (f64/ (f64* 0.5 (load-f64 fixed 8)) m)) 1)) 1 0)))))
+        (if (or (u>= (shl (f64->bits v) 1) 0xffe0000000000000) (= (f64-ge v 0.0) 0)) (return 0)))
+      (set! i (+ i 8)))
+    ;; With nothing negative, only a positive k and m have a finite quotient above 0. Halve c first: c / m can overflow
+    ;; where c / 2m does not.
+    (return (if (and (u< (- (f64->bits (f64/ (load-f64 fixed 0) m)) 1) 0x7fefffffffffffff)
+                     (u< (shl (f64->bits (f64/ (f64* (load-f64 fixed 8) 0.5) m)) 1) 0xffe0000000000000)) 1 0))))
 
 ;; 1 when an engine is present and the three numbers are finite.
 (def- start-ok ((eng (slice u8)) (a f64) (b f64) (c f64)) -> i64
@@ -465,14 +466,17 @@
 ;; Start a spring from pos, moving at vel, toward target.
 (def am_anim_s_spring_start ((eng (slice u8 mut)) (node_id i64) (prop_kind i64) (value_format i64)
                            (pos f64) (vel f64) (target f64) (cfg (slice u8))) -> i64
-  (if (or (= (call-leaf start-ok eng pos vel target) 0) (= (call-leaf spring-ok cfg) 0)) (return 65535))
-  (let ((h i64 (call-leaf claim eng node_id 1 prop_kind value_format 0 pos vel target)))
-    (return (if (= h 65535) h (call-leaf keep eng h 0 cfg 40)))))
+  (let ((h i64 65535))
+    (if (and (!= (call-leaf start-ok eng pos vel target) 0) (!= (call-leaf spring-ok cfg) 0))
+      (progn
+        (set! h (call-leaf claim eng node_id prop_kind value_format 1 pos vel target))
+        (if (!= h 65535) (call-leaf keep eng h cfg 40))))
+    (return h)))
 
 ;; Give a running spring a new target. Its position and speed carry over. Returns 0 if it wasn't running.
 (def am_anim_s_spring_retarget ((eng (slice u8 mut)) (h i64) (target f64)) -> i64
   (let ((off i64 (call-leaf slot-at eng h 1)))
-    (if (or (< off 0) (= (call-leaf finite target) 0)) (return 0))
+    (if (or (< off 0) (u>= (shl (f64->bits target) 1) 0xffe0000000000000)) (return 0))
     (slice-sub s eng off 112)
     (put-f64! s 16 target)
     (return 1)))
@@ -489,13 +493,14 @@
     (if (or (= (call-leaf finite (load-f64 fixed 16)) 0) (= (call-leaf finite (load-f64 fixed 24)) 0)
             (= (f64-le (load-f64 fixed 16) (load-f64 fixed 24)) 0)) (return 65535)))
   (if (and (!= (at fixed 48) 0) (!= (at fixed 49) 0))
-    (if (or (= (call-leaf finite (load-f64 fixed 32)) 0) (= (f64-gt (load-f64 fixed 32) 0.0) 0)
-            (= (call-leaf finite (load-f64 fixed 40)) 0) (= (f64-gt (load-f64 fixed 40) 0.0) 0)) (return 65535)))
-  (let* ((bounce i64 (if (= (at fixed 49) 0) 0 2))
-         (flags i64 (if (= (at fixed 48) 0) 0 (+ bounce 1)))
-         (h i64 (call-leaf claim eng node_id 2 prop_kind value_format flags pos vel pos)))
+    (if (or (= (call-leaf positive (load-f64 fixed 32)) 0)
+            (= (call-leaf positive (load-f64 fixed 40)) 0)) (return 65535)))
+  ;; Kind 2 with the flags of a bounded fling, which may also bounce back.
+  (let* ((bounce i64 (if (= (at fixed 49) 0) 0x1000002 0x3000002))
+         (kind i64 (if (= (at fixed 48) 0) 2 bounce))
+         (h i64 (call-leaf claim eng node_id prop_kind value_format kind pos vel pos)))
     ;; The slot keeps the six f64 fields, which lead AmDecayConfig.
-    (return (if (= h 65535) h (call-leaf keep eng h 0 cfg 48)))))
+    (return (if (= h 65535) h (call-leaf keep eng h fixed 48)))))
 
 ;; Start a spring at speed vel toward the detent nearest to where a fling would rest, and store its index unless
 ;; `index` is NULL.
@@ -506,7 +511,7 @@
   (if (or (slice-null? detents) (< (len detents) 8)) (return 65535))
   (let* ((i i64 (call-leaf am_anim_s_pick_detent pos vel decel detents))
          (target f64 (load-f64 detents (* i 8))))
-    (if (= (call-leaf finite target) 0) (return 65535))
+    ;; Without a finite detent the target isn't finite either, which spring_start refuses.
     (let ((h i64 (call-leaf am_anim_s_spring_start eng node_id prop_kind value_format pos vel target cfg)))
       (if (= h 65535) (return 65535))
       (if (not (ptr-null? index)) (ptr-put-u32! index 0 (bit-and i 0xffffffff)))
@@ -517,9 +522,10 @@
   (let ((e f32 (f64->f32 eps)))
     (return (if (= (f32-gt e (f32 0.0)) 1) e (f32 0.001)))))
 
-;; 1 when x is within 1e-18..1e18, where its square and its quotients fit f32 and f64.
+;; 1 when a finite x > 0 is within 1e-18..1e18, where its square and its quotients fit f32 and f64. Bit patterns of
+;; positive numbers sort as the numbers do.
 (def- moderate ((x f64)) -> i64
-  (return (if (and (= (f64-ge x 1.0e-18) 1) (= (f64-le x 1.0e18) 1)) 1 0)))
+  (return (if (u<= (- (f64->bits x) (f64->bits 1.0e-18)) (- (f64->bits 1.0e18) (f64->bits 1.0e-18))) 1 0)))
 
 ;; Start a transition between two rects, driven by one spring on its progress.
 (def am_anim_s_hero_start ((eng (slice u8 mut)) (node_id i64) (from (slice u8)) (to (slice u8))
@@ -527,26 +533,25 @@
   (if (or (= (call-leaf start-ok eng progress vel target) 0) (= (call-leaf spring-ok cfg) 0)
           (= (call-leaf rect-ok from) 0) (= (call-leaf rect-ok to) 0)) (return 65535))
   (slice-sub c0 cfg 0 40)
-  (let ((k f64 (load-f64 c0 0))
-        (c f64 (load-f64 c0 8))
-        (m f64 (load-f64 c0 16))
-        (pe f64 (load-f64 c0 24))
-        (ve f64 (load-f64 c0 32)))
-    (if (or (= (call-leaf moderate k) 0) (= (call-leaf moderate m) 0) (= (f64-le c 1.0e18) 0)
-            (= (f64-le pe 1.0e18) 0) (= (f64-le ve 1.0e18) 0)) (return 65535))
-    ;; AM_ANIM_PROP_HERO_PROGRESS_Q8 is 32, and progress is always Q8.
-    (let ((h i64 (call-leaf claim eng node_id 3 32 1 0 progress vel target)))
-      (if (= h 65535) (return h))
-      (call-leaf keep eng h 0 from 24)
-      (call-leaf keep eng h 24 to 24)
-      (slice-sub fixed eng 0 7192)
-      (slice-sub s fixed (+ 24 (* (bit-and h 63) 112)) 112)
-      (put-f32! s 88 (f64->f32 k))
-      (put-f32! s 92 (f64->f32 c))
-      (put-f32! s 96 (f64->f32 m))
-      (put-f32! s 100 (call-leaf hero-eps pe))
-      (put-f32! s 104 (call-leaf hero-eps ve))
-      (return h))))
+  (if (or (= (call-leaf moderate (load-f64 c0 0)) 0) (= (call-leaf moderate (load-f64 c0 16)) 0)
+          (= (f64-le (load-f64 c0 8) 1.0e18) 0) (= (f64-le (load-f64 c0 24) 1.0e18) 0)
+          (= (f64-le (load-f64 c0 32) 1.0e18) 0)) (return 65535))
+  ;; Hold the checked config in locals, since a claim writes to the slot, which the caller's config may overlap.
+  (let ((k f64 (load-f64 c0 0)) (c f64 (load-f64 c0 8)) (m f64 (load-f64 c0 16)) (pe f64 (load-f64 c0 24))
+        (ve f64 (load-f64 c0 32))
+        ;; AM_ANIM_PROP_HERO_PROGRESS_Q8 is 32, and progress is always Q8.
+        (h i64 (call-leaf claim eng node_id 32 1 3 progress vel target)))
+    (if (= h 65535) (return h))
+    (call-leaf keep eng h from 24)
+    (call-leaf keep eng (+ h 0x1800000000) to 24)
+    (slice-sub fixed eng 0 7192)
+    (slice-sub s fixed (+ 24 (* (bit-and h 63) 112)) 112)
+    (put-f32! s 88 (f64->f32 k))
+    (put-f32! s 92 (f64->f32 c))
+    (put-f32! s 96 (f64->f32 m))
+    (put-f32! s 100 (call-leaf hero-eps pe))
+    (put-f32! s 104 (call-leaf hero-eps ve))
+    (return h)))
 
 ;; ---- Tick ----
 
