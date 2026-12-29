@@ -7,7 +7,7 @@
   (import touch.aot_emit_util :as eu)
   (import touch.aot_swift_views :as swv)
   (import touch.aot_swift_ui_min :as swm)
-  (export emit-swift-ui emit-swift-ui-for emit-swift-ui-with)
+  (export emit-swift-ui emit-swift-ui-for emit-swift-ui-with swift-ui-sections)
   ;; Emit SwiftUI imports, native slot protocol, receipts, and row view identity.
   (def- swift-ui-types ((app-name str)) -> str (swm/emit-swift-shared-types app-name t))
   ;; Emit @MainActor Observable Store with RevisionSnapshot, row binding continuity, and receipts.
@@ -598,11 +598,12 @@ public final class " app-name "ImageLoader: @unchecked Swift.Sendable {
       let (est, ovE) = rowBytes.multipliedReportingOverflow(by: dh)\n      guard !ovR && !ovP && !ovE && reserveDecodeBytes(est) else { return nil }
       defer { releaseDecodeBytes(est) }\n      guard let cg = " app-name "Store.decodeBoundedImageSource(src, maxDim: 4096, maxDecodedBytes: Swift.Int64(Swift.min(policy.maxDecodedCacheBytes, est)))\n      else { return nil }
       guard storeImage(uri, cg, reservedEst: est) else { return nil }\n      return cg\n    } catch { return nil }\n  }\n  #endif\n}\n"))
-  ;; Emit SwiftUI store and declarative View renderer tailored to MirFeatures mf with explicit noop admission.
-  (def emit-swift-ui-with ((app-name str) (mf nf/MirFeatures) (allow-noop bool)) -> str
-    (if (and allow-noop (nf/mf-can-noop-fast? mf)) (swm/emit-swift-noop-ui app-name mf)
-      (let ((has-img (nf/mf-has-vnode? mf 7)) (has-slide (nf/mf-has-slide-pane? mf)))
-        (bytes-concat
+  ;; Put the sections of the SwiftUI store and View renderer tailored to MirFeatures mf in front of tail, so a caller
+  ;; joins them with its own text in one copy. allow-noop admits the noop fast path.
+  (def swift-ui-sections ((app-name str) (mf nf/MirFeatures) (allow-noop bool) (tail (list str))) -> (list str)
+    (if (and allow-noop (nf/mf-can-noop-fast? mf)) (cons (swm/emit-swift-noop-ui app-name mf) tail)
+      (let ((has-img (nf/mf-has-vnode? mf 7)))
+        (append
          (list (swift-ui-types app-name) (swift-ui-store app-name)
                (swift-ui-store-fields app-name) (swift-ui-store-init app-name mf)
                (swift-ui-store-vp app-name) (swift-ui-store-dispatch app-name)
@@ -612,7 +613,11 @@ public final class " app-name "ImageLoader: @unchecked Swift.Sendable {
                (swift-ui-store-b app-name) (swift-ui-store-drain app-name)
                (swift-ui-store-pub app-name) (swift-ui-store-gest app-name)
                (if has-img (swift-ui-image-policy app-name) "") (if has-img (swift-ui-image-loader app-name) "")
-               (swv/emit-swift-views-for app-name mf) (if has-slide (swift-ui-slide-pane app-name) ""))))))
+               (swv/emit-swift-views-for app-name mf) (if (nf/mf-has-slide-pane? mf) (swift-ui-slide-pane app-name) ""))
+         tail))))
+  ;; Emit SwiftUI store and declarative View renderer tailored to MirFeatures mf with explicit noop admission.
+  (def emit-swift-ui-with ((app-name str) (mf nf/MirFeatures) (allow-noop bool)) -> str
+    (bytes-concat (swift-ui-sections app-name mf allow-noop nil)))
   ;; Emit SwiftUI store and declarative View renderer tailored to MirFeatures mf (allowing noop fast path).
   (def emit-swift-ui-for ((app-name str) (mf nf/MirFeatures)) -> str (emit-swift-ui-with app-name mf t))
   ;; Emit the SwiftUI store and 13-kind View renderer for app-name.
