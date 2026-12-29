@@ -1,0 +1,160 @@
+;;; tests/audio_rt/x64_coff_test_mods/x64_coff_guards.aln -- synthetic COFF fixtures, decoder bomb guards, audit scaling guards and .bss handling for x64_coff_test.aln.
+
+(module x64_coff_test_mods.x64_coff_guards
+  (import result :as res)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.x64_obj_elf :as oe)
+  (import audio_rt.x64_obj_coff :as oc)
+  (import audio_rt.x64_obj_coff_dec :as cd)
+  (import audio_rt.x64_audit :as au)
+  (import audio_rt_test_helpers :only (any-has has))
+  (import compiler.fixture_bytes :only (push-repeat-byte!))
+  (import x64_coff_test_mods.x64_coff_common :only (code decode-coff find-sec push-code!))
+  (export mk-coff t-coff-audit-linear-guards t-coff-bomb-guards t-coff-bss-sections t-coff-nonproc-be-cap t-unwind-wrap-guard)
+
+  ;; Start a Win64 COFF fixture with its section count and symbol table location.
+  (def- start-coff ((capacity i64) (nsec i64) (sym-off i64) (nsyms i64)) -> !strbuf
+    (let* (((sb !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-new capacity) 34404) nsec))
+           ((syms !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb 0) sym-off) nsyms)))
+      (strbuf-push-u16! (strbuf-push-u16! syms 0) 0)))
+
+  ;; Append one 40-byte COFF section header onto `sb`.
+  (def- push-coff-sec ((sb !strbuf) (nm str) (rsz i64) (rptr i64) (relp i64) (nrel i64) (ch i64)) -> !strbuf
+    (let* (((s1 !strbuf) (push-repeat-byte! (strbuf-push-str! sb nm) 0 (fx- 16 (len nm)))) ; padded name, zero VirtualSize and address
+           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 rsz) rptr))
+           ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 relp) 0)))
+      (strbuf-push-u32! (strbuf-push-u32! s3 nrel) ch)))
+
+  ;; Append one 18-byte external COFF symbol at value 0 of section 1 (`.text`) onto `sb`. `nm8` is its raw 8-byte name field.
+  (def- push-coff-sym ((sb !strbuf) (nm8 str) (typ i64)) -> !strbuf
+    (let (((s1 !strbuf) (strbuf-push-u32! (strbuf-push-str! sb nm8) 0)))
+      (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! s1 1) typ) 2)))
+
+  ;; Emit `n` synthetic COFF section headers for hostile bomb regressions.
+  (def- push-hostile-coff-secs ((sb !strbuf) (i i64) (n i64) (rsz i64) (relp i64) (nrel i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (let ((nm (case i (0 ".text") (1 ".rdata") (2 ".pdata") (3 ".xdata") (else "/4"))) (extra (fx>= i 4)))
+        (push-hostile-coff-secs
+          (push-coff-sec sb nm (if (fx= i 2) 0 rsz) 0 (if extra relp 0) (if extra nrel 0) 1610612768)
+          (fx+ i 1) n rsz relp nrel))))
+
+  ;; Emit `n` synthetic COFF symbols referencing string-table offsets `4 + i * step`.
+  (def- push-hostile-coff-syms ((sb !strbuf) (i i64) (n i64) (step i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (push-hostile-coff-syms (push-coff-sym sb (cat (bytes-u32 0) (bytes-u32 (fx+ 4 (fx* i step)))) 0) (fx+ i 1) n step)))
+
+  ;; Build a minimal synthetic x64 COFF object exercising section/reloc overlap or string-table aliasing.
+  (def- mk-hostile-coff ((nsec i64) (nsyms i64) (strsz i64) (step i64) (overlap-raw bool) (nrel i64)) -> str
+    (let* ((rel-off (fx+ 20 (fx* nsec 40)))
+           (sym-off (fx+ rel-off (fx* nrel 10)))
+           (tot (fx+ sym-off (fx+ (fx* nsyms 18) (fx+ strsz 5))))
+           ((hdr !strbuf) (start-coff tot nsec sym-off nsyms))
+           ((s1 !strbuf) (push-hostile-coff-secs hdr 0 nsec (if overlap-raw tot 0) rel-off nrel))
+           ((s2 !strbuf) (push-hostile-coff-syms (push-repeat-byte! s1 0 (fx* nrel 10)) 0 nsyms step))
+           ((s3 !strbuf) (push-repeat-byte! (strbuf-push-u32! s2 (fx+ strsz 5)) 65 strsz)))
+      (strbuf-to-str (strbuf-push-byte! s3 0))))
+
+  ;; True when `decode-x64-coff` rejects `bs` with an error containing `why`.
+  (def- decode-rejects? ((bs str) (why str)) -> bool
+    (match (cd/decode-x64-coff bs) ((res/Err m) (has m why)) ((res/Ok _) nil)))
+
+  ;; Verify `decode-x64-coff` blocks section-count, overlapping-raw, overlapping-reloc, and staggered strtab bombs
+  ;; while keeping exact-offset string-table aliasing fast via StrCache.
+  (def t-coff-bomb-guards () -> bool
+    (and (decode-rejects? (mk-hostile-coff 300 4 16 0 nil 0) "exceeds limit")
+      (decode-rejects? (mk-hostile-coff 16 4 16 0 t 0) "overlapping section raw data")
+      (decode-rejects? (mk-hostile-coff 16 4 16 0 nil 200) "total relocations exceed bounds")
+      (decode-rejects? (mk-hostile-coff 4 32 32768 1 nil 0) "string table byte budget exceeded")
+      (if-some (o (decode-coff (mk-hostile-coff 4 1000 16384 0 nil 0)))
+        (fx= (len (cd/coffdecobj-syms o)) 1000)
+        nil)))
+
+  ;; Verify decode-unwind-info rejects 61-bit wrapping offsets cleanly with Err instead of OOB.
+  (def t-unwind-wrap-guard () -> bool
+    (match (cd/decode-unwind-info "AAAA" 1152921504606846972)
+      ((res/Err _) t)
+      ((res/Ok _) nil)))
+
+  ;; Audit errors for unfused gain-mix when the object is one raw function `sym` with `body`, or nil when it cannot be emitted.
+  (def- audit-raw-body ((sym str) (body str)) -> (list str)
+    (match (oc/emit-x64-coff-reloc body "" 16 (list (oe/make-objsym sym 1 0 (len body) t)) nil nil)
+      ((res/Ok bs) (au/audit-x64-coff (kw1/w1-gain-mix nil) bs))
+      ((res/Err _) nil)))
+
+  ;; Verify `audit-x64-coff` stays O(N log N) on large `nop`/`ret` COFF bodies without quadratic `(nth idx insns)` scans.
+  (def t-coff-audit-linear-guards () -> bool
+    (not (null (audit-raw-body "adsp_w1_gain_mix_process" (cat (code nil 6000) (code (list 195) 1))))))
+
+  ;; Append `k` 12-byte benign advancing back-edges (`add ecx,1; cmp ecx,0; jl -12`) onto `sb`.
+  (def- push-coff-be ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (push-coff-be (push-code! sb (list 131 193 1 131 249 0 15 140 244 255 255 255)) (fx- k 1))))
+
+  ;; Verify `audit-x64-coff` fails closed when a non-process body has >256 back-edges plus an unguarded `jmp self`.
+  (def t-coff-nonproc-be-cap () -> bool
+    (let ((body (strbuf-to-str (push-code! (push-coff-be (strbuf-new 3078) 256) (list 233 251 255 255 255 195)))))
+      (any-has (audit-raw-body "adsp_w1_gain_mix_position" body) "exceeds non-process cap 256")))
+
+  ;; One section after `.text`/`.rdata`/`.pdata`/`.xdata` in `mk-coff`.
+  (struct CoffSec (name str) (rsz i64) (rptr i64) (relp i64) (nrel i64) (chars i64))
+
+  ;; Append the section headers in `secs` onto `sb`.
+  (def- push-coff-secs ((sb !strbuf) (secs (list CoffSec))) -> !strbuf
+    (if (null secs) sb
+      (let ((s (car secs)))
+        (push-coff-secs (push-coff-sec sb (CoffSec-name s) (CoffSec-rsz s) (CoffSec-rptr s) (CoffSec-relp s) (CoffSec-nrel s) (CoffSec-chars s))
+                        (cdr secs)))))
+
+  ;; Build a minimal valid x64 COFF object with a 4-byte `.text` (3x `nop` + `ret`), empty `.rdata`/`.pdata`/`.xdata`, the
+  ;; sections `extra`, `payload` right after `.text`, and one symbol "foo". `payload` starts at 224 with one extra section.
+  (def mk-coff ((extra (list CoffSec)) (payload str)) -> str
+    (let* ((nsec (fx+ 4 (len extra)))
+           (text-off (fx+ 20 (fx* nsec 40)))
+           (sym-off (fx+ text-off (fx+ 4 (len payload))))
+           ((hdr !strbuf) (start-coff (fx+ sym-off 22) nsec sym-off 1))
+           ((s1 !strbuf) (push-coff-secs hdr (cons (make-CoffSec ".text" 4 text-off 0 0 1610612768)
+                                               (cons (make-CoffSec ".rdata" 0 0 0 0 1073741888)
+                                                 (cons (make-CoffSec ".pdata" 0 0 0 0 1073741888)
+                                                   (cons (make-CoffSec ".xdata" 0 0 0 0 1073741888) extra))))))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-u32! s1 3281031312) payload)))
+      (strbuf-to-str (strbuf-push-u32! (push-coff-sym s2 (cat "foo" (code (list 0 0 0 0 0) 5)) 32) 4))))
+
+  ;; Uninitialized section (IMAGE_SCN_CNT_UNINITIALIZED_DATA, PointerToRawData=0, SizeOfRawData=`sz`) with `nrel` relocations at 224.
+  (def- bss-sec ((nm str) (sz i64) (nrel i64)) -> CoffSec
+    (make-CoffSec nm sz 0 (if (fx= nrel 0) 0 224) nrel 3221225600))
+
+  ;; Decoded section `nm` of the object `bs`.
+  (def- decoded-sec ((bs str) (nm str)) -> (? cd/CoffDecSec)
+    (if-some (obj (decode-coff bs)) (find-sec (cd/coffdecobj-secs obj) nm) nil))
+
+  ;; True when a lone `.bss` of `sz` bytes keeps its size and zero raw pointer but has no file-backed data.
+  (def- bss-ok? ((sz i64)) -> bool
+    (if-some (sec (decoded-sec (mk-coff (list (bss-sec ".bss" sz 0)) "") ".bss"))
+      (and (fx= (cd/coffdecsec-raw-sz sec) sz) (fx= (cd/coffdecsec-raw-ptr sec) 0) (fx= (len (cd/coffdecsec-data sec)) 0))
+      nil))
+
+  ;; True when a 5th section with raw range `[rptr, rptr + rsz)` and characteristics `ch` is rejected as overlapping COFF headers.
+  (def- sec5-hdr-ov? ((rsz i64) (rptr i64) (ch i64)) -> bool
+    (decode-rejects? (mk-coff (list (make-CoffSec ".sec5" rsz rptr 0 0 ch)) "") "overlapping section raw data (COFF headers)"))
+
+  ;; True when a 5th section with characteristics `ch` over the 4-byte payload `want` decodes to exactly `want`.
+  (def- sec5-data-eq? ((ch i64) (want str)) -> bool
+    (if-some (sec (decoded-sec (mk-coff (list (make-CoffSec ".sec5" 4 224 0 0 ch)) want) ".sec5"))
+      (equal (cd/coffdecsec-data sec) want)
+      nil))
+
+  ;; Verify `decode-x64-coff` decodes uninitialized `.bss` sections (`PointerToRawData == 0`, `SizeOfRawData > 0`)
+  ;; with empty file-backed data, rejects header-overlapping raw sections, and enforces every `is-bss` sub-clause.
+  (def t-coff-bss-sections () -> bool
+    (if-some (two (decode-coff (mk-coff (list (bss-sec ".bss" 32 0) (bss-sec ".bss$2" 32 0)) "")))
+      (and (bss-ok? 16) (bss-ok? 4096)
+           (not (null (find-sec (cd/coffdecobj-secs two) ".bss"))) (not (null (find-sec (cd/coffdecobj-secs two) ".bss$2")))
+           ;; 10-byte COFF relocation targeting `.bss` offset 0 -> sym 0.
+           (decode-rejects? (mk-coff (list (bss-sec ".bss" 16 1)) (cat (bytes-u32 0) (bytes-u32 0) (code (list 4 0) 2)))
+                            "relocation vaddr out of section bounds")
+           ;; Non-.bss sections pointing into COFF file or section headers (`rptr == 0` or `rptr < 20 + 40*nsec`).
+           (sec5-hdr-ov? 16 0 3221225536) (sec5-hdr-ov? 4 20 3221225536) (sec5-hdr-ov? 4 216 3221225536)
+           ;; `is-bss` sub-clause pins: (a) UNINIT with real `rptr`, (b) hybrid `0x80|0x40` & `0x80|0x20`, (c) `ch == 0`.
+           (sec5-data-eq? 3221225600 "ABCD") (sec5-data-eq? 3221225664 "WXYZ")
+           (sec5-hdr-ov? 16 0 3221225664) (sec5-hdr-ov? 16 0 3221225632) (sec5-hdr-ov? 16 0 0))
+      nil))
+)

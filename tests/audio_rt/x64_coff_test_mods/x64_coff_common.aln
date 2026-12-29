@@ -1,0 +1,84 @@
+;;; tests/audio_rt/x64_coff_test_mods/x64_coff_common.aln -- shared COFF patch, lookup, emit, decode and audit-rejection helpers for x64_coff_test.aln.
+
+(module x64_coff_test_mods.x64_coff_common
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_coff_dec :as cd)
+  (import audio_rt.emit_x64 :as ex64)
+  (import audio_rt.x64_audit :as au)
+  (import audio_rt_test_helpers :only (any-has))
+  (import compiler.fixture_bytes :only (push-repeat-byte!))
+  (export patch-bytes push-code! code find-sec find-sym find-rel-type emit-coff decode-coff pdata-insns entry-pdata patch-sec patch-text must-reject must-reject-with first-failed)
+
+  ;; Replace bytes `[off, off + len(patch))` in `bs` with `patch`.
+  (def patch-bytes ((bs str) (off i64) (patch str)) -> str
+    (cat (sub bs 0 off) patch (sub bs (fx+ off (len patch)) (len bs))))
+
+  ;; Append the byte list `xs` onto `sb`.
+  (def push-code! ((sb !strbuf) (xs (list i64))) -> !strbuf
+    (if (null xs) sb (push-code! (strbuf-push-byte! sb (car xs)) (cdr xs))))
+
+  ;; Encode `xs` as machine code, padded with `0x90` (NOP) up to total length `n`.
+  (def code ((xs (list i64)) (n i64)) -> str
+    (strbuf-to-str (push-repeat-byte! (push-code! (strbuf-new (fx+ n 16)) xs) 144 (fx- n (len xs)))))
+
+  ;; Find COFF section by exact name.
+  (def find-sec ((secs (list cd/CoffDecSec)) (nm str)) -> (? cd/CoffDecSec)
+    (cond ((null secs) nil) ((equal (cd/coffdecsec-name (car secs)) nm) (car secs)) (t (find-sec (cdr secs) nm))))
+
+  ;; Find COFF symbol by exact name.
+  (def find-sym ((syms (list cd/CoffDecSym)) (nm str)) -> (? cd/CoffDecSym)
+    (cond ((null syms) nil) ((equal (cd/coffdecsym-name (car syms)) nm) (car syms)) (t (find-sym (cdr syms) nm))))
+
+  ;; Find `.pdata` record by exact `begin` offset.
+  (def- find-pdata ((recs (list cd/CoffPdataRec)) (bg i64)) -> (? cd/CoffPdataRec)
+    (cond ((null recs) nil) ((fx= (cd/coffpdatarec-begin (car recs)) bg) (car recs)) (t (find-pdata (cdr recs) bg))))
+
+  ;; Find first relocation matching `rtype` in `rels`.
+  (def find-rel-type ((rels (list cd/CoffDecRel)) (rt i64)) -> (? cd/CoffDecRel)
+    (cond ((null rels) nil) ((fx= (cd/coffdecrel-rtype (car rels)) rt) (car rels)) (t (find-rel-type (cdr rels) rt))))
+
+  ;; Emitted COFF object of `p`, or nil when the backend refuses it.
+  (def emit-coff ((p sc/Program)) -> (? str)
+    (match (ex64/emit-x64-coff p) ((res/Ok bs) bs) ((res/Err _) nil)))
+
+  ;; Decoded COFF object, or nil when the independent decoder rejects it.
+  (def decode-coff ((bs str)) -> (? cd/CoffDecObj)
+    (match (cd/decode-x64-coff bs) ((res/Ok obj) obj) ((res/Err _) nil)))
+
+  ;; Decoded instructions of the function that `.pdata` record `pr` covers, or nil when any byte is disallowed.
+  (def pdata-insns ((obj cd/CoffDecObj) (pr cd/CoffPdataRec)) -> (? (list dec/DecInsn))
+    (match (dec/decode-span (cd/coffdecobj-text obj) (cd/coffpdatarec-begin pr) (cd/coffpdatarec-end pr) (dec/MODE-DIRECT))
+      ((res/Ok insns) insns)
+      ((res/Err _) nil)))
+
+  ;; `.pdata` record of the exported entry point `<kernel><suffix>`.
+  (def entry-pdata ((p sc/Program) (obj cd/CoffDecObj) (suffix str)) -> (? cd/CoffPdataRec)
+    (if-some (sy (find-sym (cd/coffdecobj-syms obj) (cat (ir/kernel-name (sc/program-kernel p)) suffix)))
+      (find-pdata (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val sy))
+      nil))
+
+  ;; Patch section `nm` inside raw COFF binary `bs` at section-relative offset `off`.
+  (def patch-sec ((bs str) (obj cd/CoffDecObj) (nm str) (off i64) (rep str)) -> str
+    (if-some (sec (find-sec (cd/coffdecobj-secs obj) nm))
+      (patch-bytes bs (fx+ (cd/coffdecsec-raw-ptr sec) off) rep)
+      bs))
+
+  ;; Patch `.text` at `.text`-relative offset `toff`.
+  (def patch-text ((bs str) (obj cd/CoffDecObj) (toff i64) (rep str)) -> str
+    (patch-sec bs obj ".text" toff rep))
+
+  ;; Assert `audit-x64-coff p bs` rejects `bs` with a non-empty error list.
+  (def must-reject ((p sc/Program) (bs str)) -> bool
+    (not (null (au/audit-x64-coff p bs))))
+
+  ;; Assert `audit-x64-coff p bs` rejects `bs` with an error containing `why`.
+  (def must-reject-with ((p sc/Program) (bs str) (why str)) -> bool
+    (any-has (au/audit-x64-coff p bs) why))
+
+  ;; Label of the first failed `(label . passed)` check, or "" when every check passed.
+  (def first-failed ((checks (list (pair str bool)))) -> str
+    (cond ((null checks) "") ((cdr (car checks)) (first-failed (cdr checks))) (t (car (car checks)))))
+)

@@ -1,0 +1,32 @@
+;;; tests/audio_rt/x64_coff_test_mods/x64_coff_lld_link.aln -- optional lld-link cross-link check for x64_coff_test.aln.
+
+(module x64_coff_test_mods.x64_coff_lld_link
+  (import result :as res)
+  (import sh :as sh)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.emit_x64 :as ex64)
+  (import audio_rt_host_helpers :only (find-tool))
+  (export t-optional-lld-link)
+
+  ;; ---- 4. Optional `lld-link` Cross-Link Check ----
+
+  ;; Cross-link a generated COFF `.obj` via `lld-link` if available, else print `[SKIP]`.
+  (def t-optional-lld-link () -> i64 (!io !fs !fs-ro !exec !try)
+    (if-some (lld (find-tool "lld-link"))
+      (match (ex64/emit-x64-coff (kw1/w1-gain-mix t))
+        ((res/Err m) (progn (print-err (cat "[FAIL] emit-x64-coff for lld-link: " m)) 1))
+        ((res/Ok bs)
+         (sh/with-temp-dir "adsp-coff-lld"
+           (lambda ((tmp str)) -> i64
+             (let* ((obj-p (sh/path-join tmp "w1_gain_mix.obj"))
+                    (dll-p (sh/path-join tmp "w1_gain_mix.dll"))
+                    (_ (write-file obj-p bs))
+                    (r (sh/exec-cmd (list lld "/dll" "/noentry" "/machine:x64"
+                                          "/export:adsp_w1_gain_mix_abi_version"
+                                          "/export:adsp_w1_gain_mix_process"
+                                          (cat "/out:" dll-p) obj-p) "")))
+               (if (fx= (at r 0) 0)
+                 (progn (print "[OK] x64_coff_test (lld-link Win64 DLL cross-link)") 0)
+                 (progn (print-err (cat "[FAIL] lld-link:\n" (at r 2))) 1)))))))
+      (progn (print "[SKIP] x64_coff_test (lld-link): lld-link not found") 0)))
+)

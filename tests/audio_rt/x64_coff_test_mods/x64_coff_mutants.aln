@@ -1,0 +1,215 @@
+;;; tests/audio_rt/x64_coff_test_mods/x64_coff_mutants.aln -- negative COFF audit mutants and .pdata span guards for x64_coff_test.aln.
+
+(module x64_coff_test_mods.x64_coff_mutants
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.kernels_w2 :as kw2)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_coff_dec :as cd)
+  (import audio_rt.x64_audit :as au)
+  (import audio_rt_test_helpers :only (u32-at))
+  (import x64_coff_test_mods.x64_coff_common :only (code decode-coff emit-coff entry-pdata find-rel-type find-sym first-failed must-reject must-reject-with patch-bytes patch-sec patch-text pdata-insns))
+  (export t-negative-mutants t-pdata-span-guards)
+
+  ;; ---- 3. Negative Mutants (Every Single Required Counterexample) ----
+
+  ;; First index in `[i, lim)` that satisfies `pred`, or `-1`.
+  (def- first-idx ((i i64) (lim i64) (pred (fn (i64) bool))) -> i64
+    (cond ((fx>= i lim) -1) ((funcall pred i) i) (t (first-idx (fx+ i 1) lim pred))))
+
+  ;; First instruction at index `i` or later that satisfies `pred`.
+  (def- find-insn ((insns (list dec/DecInsn)) (i i64) (pred (fn (dec/DecInsn) bool))) -> (? dec/DecInsn)
+    (let ((k (first-idx i (len insns) (lambda ((j i64)) -> bool (funcall pred (nth j insns))))))
+      (if (fx< k 0) nil (nth k insns))))
+
+  ;; True for a jump, conditional jump or return.
+  (def- branch-insn? ((ins dec/DecInsn)) -> bool
+    (let ((op (dec/decinsn-op ins))) (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-JCC)) (fx= op (dec/OP-RET)))))
+
+  ;; True for a RIP-relative operand, whose relocation a patch must not overwrite.
+  (def- rip-insn? ((ins dec/DecInsn)) -> bool
+    (and (dec/decinsn-has-mem ins) (fx= (dec/decinsn-mem-base ins) -2)))
+
+  ;; True for a register-only instruction of at least 2 bytes that a forged 2-byte instruction can replace.
+  (def- body-insn? ((ins dec/DecInsn)) -> bool
+    (and (fx>= (dec/decinsn-len ins) 2) (not (dec/decinsn-has-mem ins)) (not (branch-insn? ins))))
+
+  ;; Replace one whole instruction with `xs`, padded with NOPs to its length.
+  (def- patch-insn ((bs str) (obj cd/CoffDecObj) (ins dec/DecInsn) (xs (list i64))) -> str
+    (patch-text bs obj (dec/decinsn-off ins) (code xs (dec/decinsn-len ins))))
+
+  ;; Overwrite the first relocation site of type `rt` with displacement `disp` and require rejection. Nil without such a site.
+  (def- reject-rel ((p sc/Program) (bs str) (obj cd/CoffDecObj) (rt i64) (disp i64)) -> bool
+    (if-some (r (find-rel-type (cd/coffdecobj-text-rels obj) rt))
+      (must-reject p (patch-text bs obj (cd/coffdecrel-vaddr r) (bytes-u32 (fxand disp 4294967295))))
+      nil))
+
+  ;; Test ALL negative mutants against `audit-x64-coff`, naming the first one that it accepts:
+  ;; M1..M8 (`base-mutants`), M9..M12 (`hardening-mutants`), M13a..M13e (`nonproc-mutants`) and M13..M17 (`extra-mutants`).
+  (def t-negative-mutants () -> bool
+    (let ((p (kw1/w1-gain-mix t)))
+      (if-some ((bs (emit-coff p)) (obj (decode-coff bs))
+                (pr (entry-pdata p obj "_process")) (proc (pdata-insns obj pr))
+                (pr-ps (entry-pdata p obj "_param_set")) (ps (pdata-insns obj pr-ps)))
+        (let ((bad (first-failed (append (base-mutants p bs obj pr proc ps) (hardening-mutants p bs obj proc)
+                                         (nonproc-mutants p bs obj proc) (extra-mutants p bs obj proc)))))
+          (or (equal bad "") (error (cat "mutant failed: " bad))))
+        nil)))
+
+  ;; M1a/M1b: clobbered `xmm6` (prologue save & epilogue restore): ModRM 0x74 -> 0x7C in `vmovdqa [rsp+64], xmm6`.
+  ;; M2a/M2b: missing `rdi` save (`mov [rsp+8], rdi`, ModRM 0x7C -> 0x44 `rax`) and missing `rsi` restore (`mov rsi, [rsp+16]`).
+  ;; M3: `_param_set` reading `xmm0` instead of `xmm2` (`vmovaps xmm0, xmm2`, ModRM 0xC2 -> 0xC0).
+  ;; M4: `UWOP_PUSH_NONVOL (0)` for mov-saved `r15` in `.xdata` (first GPR op after 10 XMM ops = byte 4 + 40 + 1).
+  ;; M5a/M5b: ELF `-4` / `-5` double-bias in-section disp32 at a `REL32` site and at a W3 `REL32_1` site (`REL32` if it has none).
+  ;; M6: `frame_sz >= 4096` (imm32 of `sub rsp, imm32`). M7: `UNW_FLAG_EHANDLER` (`Version=1 | Flags=1 -> 0x09`) in `.xdata`.
+  ;; M8: writable+executable `.text` section header Characteristics (`off = 20 + 36 = 56`, OR `0x80000000`).
+  (def- base-mutants ((p sc/Program) (bs str) (obj cd/CoffDecObj) (pr cd/CoffPdataRec)
+                      (proc (list dec/DecInsn)) (ps (list dec/DecInsn))) -> (list (pair str bool))
+    (let* ((p2 (kw2/w3-synth64 t))
+           (ret (first-idx 0 (len proc) (lambda ((i i64)) -> bool (fx= (dec/decinsn-op (nth i proc)) (dec/OP-RET)))))
+           (xoff (cd/coffpdatarec-unwind-off pr))
+           (text (lambda ((ins dec/DecInsn) (off i64) (rep str)) -> bool
+                   (must-reject p (patch-text bs obj (fx+ (dec/decinsn-off ins) off) rep))))
+           (xdata (lambda ((off i64) (b i64)) -> bool
+                    (must-reject p (patch-sec bs obj ".xdata" (fx+ xoff off) (code (list b) 1))))))
+      (list (cons "M1a" (funcall text (nth 9 proc) 3 (code (list 124) 1)))
+            (cons "M1b" (funcall text (nth (fx- ret 21) proc) 3 (code (list 124) 1)))
+            (cons "M2a" (funcall text (nth 3 proc) 2 (code (list 68) 1)))
+            (cons "M2b" (funcall text (nth (fx- ret 7) proc) 2 (code (list 68) 1)))
+            (cons "M3" (funcall text (nth 27 ps) 3 (code (list 192) 1)))
+            (cons "M4" (funcall xdata 45 240))
+            (cons "M5a" (reject-rel p bs obj 4 -4))
+            (cons "M5b" (if-some ((b2 (emit-coff p2)) (o2 (decode-coff b2)))
+                          (reject-rel p2 b2 o2 (if (null (find-rel-type (cd/coffdecobj-text-rels o2) 5)) 4 5) -5)
+                          nil))
+            (cons "M6" (funcall text (nth 1 proc) 3 (bytes-u32 4096)))
+            (cons "M7" (funcall xdata 0 9))
+            (cons "M8" (must-reject p (patch-bytes bs 59 (code (list 224) 1)))))))
+
+  ;; Patch `rem` back-edges (`E9 FB FF FF FF` = 5-byte `jmp -5`) over non-RIP/non-branch/non-ret spans.
+  (def- patch-many-back-edges ((bs str) (obj cd/CoffDecObj) (insns (list dec/DecInsn))
+                               (i i64) (min-i i64) (rem i64)) -> str
+    (if (or (fx<= rem 0) (fx< i min-i)) bs
+      (let* ((span (take-clean-span insns i min-i 5 0)) (start (car span)))
+        (if (fx< start 0)
+          (patch-many-back-edges bs obj insns (fx- i 1) min-i rem)
+          (patch-many-back-edges
+            (patch-text bs obj (dec/decinsn-off (nth start insns)) (code (list 233 251 255 255 255) (cdr span)))
+            obj insns (fx- start 1) min-i (fx- rem 1))))))
+
+  ;; Collect a clean contiguous span ending at `i` (down to `min-i`) of byte length `>= need`, returning `(start-i . bytes)`.
+  (def- take-clean-span ((insns (list dec/DecInsn)) (i i64) (min-i i64) (need i64) (acc i64)) -> (pair i64 i64)
+    (if (or (fx< i min-i) (rip-insn? (nth i insns)) (branch-insn? (nth i insns))) (cons -1 0)
+      (let ((a1 (fx+ acc (dec/decinsn-len (nth i insns)))))
+        (if (fx>= a1 need) (cons i a1) (take-clean-span insns (fx- i 1) min-i need a1)))))
+
+  ;; Collect forward clean contiguous span starting at `i` (< `lim`) of byte length `>= need`, returning total bytes or `-1`.
+  (def- fwd-clean-bytes ((insns (list dec/DecInsn)) (i i64) (lim i64) (need i64) (acc i64)) -> i64
+    (if (or (fx>= i lim) (rip-insn? (nth i insns)) (fx= (dec/decinsn-op (nth i insns)) (dec/OP-RET))) -1
+      (let ((a1 (fx+ acc (dec/decinsn-len (nth i insns)))))
+        (if (fx>= a1 need) a1 (fwd-clean-bytes insns (fx+ i 1) lim need a1)))))
+
+  ;; First index in `[i, lim)` with a clean forward span of at least `need` bytes, or `-1`.
+  (def- clean-span-idx ((insns (list dec/DecInsn)) (i i64) (lim i64) (need i64)) -> i64
+    (first-idx i lim (lambda ((k i64)) -> bool (fx>= (fwd-clean-bytes insns k lim need 0) need))))
+
+  ;; Overwrite the clean span at index `i` with `xs`, padded with NOPs, and require an error containing `why`.
+  (def- reject-span ((p sc/Program) (bs str) (obj cd/CoffDecObj) (insns (list dec/DecInsn)) (i i64) (lim i64) (need i64)
+                     (xs (list i64)) (why str)) -> bool
+    (and (fx>= i 0)
+         (must-reject-with p (patch-text bs obj (dec/decinsn-off (nth i insns)) (code xs (fwd-clean-bytes insns i lim need 0))) why)))
+
+  ;; Test Phase 3 security hardening mutants against `audit-x64-coff`:
+  ;; M9a: forged `[r12]` (`const in`) write: first `mov reg, [r12+...]` (opcode 0x8B after REX) flipped to a store (0x89)
+  ;; M9b: forged write through unauthorized base register `[rax]` (`89 00` = `mov [rax], eax`)
+  ;; M10a/b: unguarded `div ecx` (`F7 F1`) and unguarded `idiv ecx` (`F7 F9`)
+  ;; M11: stray back-edges exceeding IR loop count bound (`proc-max-back-edges`)
+  ;; M12: 6-byte `jp +0` (`0F 8A 00 00 00 00`) right after an EFLAGS-clobbering `OP-ALU` instruction
+  (def- hardening-mutants ((p sc/Program) (bs str) (obj cd/CoffDecObj) (proc (list dec/DecInsn))) -> (list (pair str bool))
+    (let* ((n (len proc))
+           (lim (fx- n 21))
+           (body (find-insn proc 32 body-insn?))
+           (forge
+             (lambda ((xs (list i64)) (why str)) -> bool
+               (if-some (ins body)
+                 (must-reject-with p (patch-insn bs obj ins xs) why)
+                 nil)))
+           (r12 (find-insn proc 29
+                  (lambda ((ins dec/DecInsn)) -> bool
+                    (and (fx= (dec/decinsn-op ins) (dec/OP-MOV)) (dec/decinsn-has-mem ins)
+                         (not (dec/decinsn-mem-write ins)) (fx= (dec/decinsn-mem-base ins) 12) (fx= (dec/decinsn-width ins) 8)))))
+           (i-alu (first-idx 29 (fx- lim 1)
+                    (lambda ((i i64)) -> bool
+                      (and (fx= (dec/decinsn-op (nth i proc)) (dec/OP-ALU)) (not (dec/decinsn-has-mem (nth i proc)))
+                           (fx>= (fwd-clean-bytes proc (fx+ i 1) lim 6 0) 6))))))
+      (list (cons "M9a" (if-some (ins r12)
+                          (let ((op-off (fx+ (dec/decinsn-off ins) 1)))
+                            (and (fx= (byte (cd/coffdecobj-text obj) op-off) 139)
+                                 (must-reject-with p (patch-text bs obj op-off (code (list 137) 1)) "unauthorized/unknown base reg 12")))
+                          nil))
+            (cons "M9b" (funcall forge (list 137 0) "unauthorized/unknown base reg 0"))
+            (cons "M10a" (funcall forge (list 247 241) "div missing dominating"))
+            (cons "M10b" (funcall forge (list 247 249) "idiv missing dominating"))
+            (cons "M11" (must-reject-with p (patch-many-back-edges bs obj proc (fx- n 22) 32 24) "exceeds IR loop bound"))
+            (cons "M12" (and (fx>= i-alu 0)
+                             (reject-span p bs obj proc (fx+ i-alu 1) lim 6 (list 15 138 0 0 0 0)
+                                          "vucomis* parity branch EFLAGS clobbered"))))))
+
+  ;; Additional COFF structural, non-proc store, and basic-block EFLAGS dominance mutants (M13..M17):
+  ;; M13: Swapped `.text` and `.rdata` section headers -> section index order mismatch
+  ;; M14: `.text` section symbol with non-zero Value (link-time `.pdata` shift spoofing)
+  ;; M15: RIP-relative write into `.rdata`: relocated load -> `mov [rip+0], eax` (`89 05 00 00 00 00`) with its exact REL32 at `+2`
+  ;; M16: Unauthorized base-register store (`mov [rax], eax`) inside `_bank_set`
+  ;; M17: `vucomiss xmm0, xmm0` (C5 F8 2E C0) -> `jmp +0` barrier (E9) -> `jp +0` (0F 8A) = 15B
+  ;;      (EFLAGS dominance broken across basic-block boundary)
+  (def- extra-mutants ((p sc/Program) (bs str) (obj cd/CoffDecObj) (proc (list dec/DecInsn))) -> (list (pair str bool))
+    (let ((lim (fx- (len proc) 21)))
+      (list (cons "M13" (must-reject p (cat (sub bs 0 20) (sub bs 60 100) (sub bs 20 60) (sub bs 100 (len bs)))))
+            (cons "M14" (if-some (sy (find-sym (cd/coffdecobj-syms obj) ".text"))
+                          (must-reject p (patch-bytes bs (fx+ (u32-at bs 8) (fx+ (fx* (cd/coffdecsym-idx sy) 18) 8)) (bytes-u32 16)))
+                          nil))
+            (cons "M15" (if-some (r4 (find-rel-type (cd/coffdecobj-text-rels obj) 4))
+                          (and (fx>= (cd/coffdecrel-vaddr r4) 2)
+                               (must-reject p (patch-text bs obj (fx- (cd/coffdecrel-vaddr r4) 2) (code (list 137 5 0 0 0 0) 6))))
+                          nil))
+            (cons "M16" (if-some ((pr (entry-pdata p obj "_bank_set")) (insns (pdata-insns obj pr)) (ins (find-insn insns 29 body-insn?)))
+                          (must-reject-with p (patch-insn bs obj ins (list 137 0)) "unauthorized base-reg store")
+                          nil))
+            (cons "M17" (reject-span p bs obj proc (clean-span-idx proc 29 lim 15) lim 15
+                                     (list 197 248 46 192 233 0 0 0 0 15 138 0 0 0 0) "vucomis* parity branch EFLAGS clobbered")))))
+
+  ;; Test M3 auditor-hardening negative mutants (Holes A-D) in `_ring_push_n`, and M13d in `_process`:
+  ;; M13a: `lea rcx,[rbx+264]; add rcx,rax; mov [rcx],eax` unbounded add slab provenance leak
+  ;; M13b: `lea rcx,[rbx+264]; mov [rcx+0x100000],eax` out-of-bounds slab-pointer displacement
+  ;; M13c: `mov [rbx+rax*4+264],eax` indexed SIB store through `[rbx]` in non-`_process`
+  ;; M13d: `jmp +4; vucomiss xmm0,xmm0; nop; jp +0` branch target landing strictly between `vucomiss` and `jp`
+  ;; M13e: `je +7; lea rcx,[rbx+264]; mov [rcx],eax` CFG join point skipping the `lea` in non-`_process`
+  (def- nonproc-mutants ((p sc/Program) (bs str) (obj cd/CoffDecObj) (proc (list dec/DecInsn))) -> (list (pair str bool))
+    (if-some ((pr (entry-pdata p obj "_ring_push_n")) (rp (pdata-insns obj pr)))
+      (let* ((lim-rp (fx- (len rp) 12)) (i-rp (clean-span-idx rp 15 lim-rp 16))
+             (lim-pr (fx- (len proc) 21))
+             (forge (lambda ((xs (list i64)) (why str)) -> bool (reject-span p bs obj rp i-rp lim-rp 16 xs why))))
+        (list (cons "M13a" (funcall forge (list 72 141 139 8 1 0 0 72 1 193 137 1) "unauthorized base-reg store"))
+              (cons "M13b" (funcall forge (list 72 141 139 8 1 0 0 137 129 0 0 16 0) "out-of-bounds slab-pointer store"))
+              (cons "M13c" (funcall forge (list 137 132 131 8 1 0 0) "forbidden indexed SIB [rbx] store"))
+              (cons "M13d" (reject-span p bs obj proc (clean-span-idx proc 32 lim-pr 16) lim-pr 16
+                                        (list 233 4 0 0 0 197 248 46 192 144 15 138 0 0 0 0) "vucomis* parity branch EFLAGS clobbered"))
+              (cons "M13e" (funcall forge (list 15 132 7 0 0 0 72 141 139 8 1 0 0 137 1) "unauthorized base-reg store"))))
+      (list (cons "M13-no-rp" nil))))
+
+  ;; Reject unordered runtime-function records, overlapping ends, and ends in alignment padding.
+  ;; Swapping two intact records leaves their section-symbol relocations and unwind programs valid.
+  (def t-pdata-span-guards () -> bool
+    (let ((p (kw1/w1-gain-mix t)))
+      (if-some ((bs (emit-coff p)) (obj (decode-coff bs)))
+        (let* ((rs (cd/coffdecobj-pdata-recs obj)) (a (car rs)) (b (nth 1 rs))
+               (pd (cd/coffdecobj-pdata obj)) (ao (cd/coffpdatarec-off a)) (bo (cd/coffpdatarec-off b))
+               (swapped (patch-sec (patch-sec bs obj ".pdata" ao (sub pd bo (fx+ bo 12))) obj ".pdata" bo (sub pd ao (fx+ ao 12))))
+               (overlap (patch-sec bs obj ".pdata" (fx+ ao 4) (bytes-u32 (fx+ (cd/coffpdatarec-begin b) 1))))
+               (padding (patch-sec bs obj ".pdata" (fx+ ao 4) (bytes-u32 (fx+ (cd/coffpdatarec-end a) 1)))))
+          (and (null (au/audit-x64-coff p bs))
+               (must-reject-with p swapped ".pdata records overlap or are out of order")
+               (must-reject-with p overlap ".pdata records overlap or are out of order")
+               (must-reject-with p padding ".pdata EndAddress mismatch")))
+        nil)))
+)

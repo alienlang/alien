@@ -1,0 +1,135 @@
+;;; tests/audio_rt/x64_coff_test_mods/x64_coff_positive.aln -- positive COFF audits and the software Win64 unwind walker for x64_coff_test.aln.
+
+(module x64_coff_test_mods.x64_coff_positive
+  (import result :as res)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.kernels_w2 :as kw2)
+  (import audio_rt.kernels_w4 :as kw4)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_coff_dec :as cd)
+  (import audio_rt.x64_audit :as au)
+  (import x64_coff_test_mods.x64_coff_common :only (decode-coff emit-coff pdata-insns))
+  (export t-positive-audits t-unwind-walker)
+
+  ;; Emit COFF for `p` and verify `audit-x64-coff` passes cleanly.
+  (def- check-positive-prog ((p sc/Program)) -> bool
+    (if-some (bs (emit-coff p)) (null (au/audit-x64-coff p bs)) nil))
+
+  ;; ---- 1. Positive Audits Across W1, W2, W3, W5, W6 + Unfused Rejection ----
+
+  ;; Verify `emit-x64-coff` + `audit-x64-coff` across W1/W2/W3/W5/W6 and fail-closed unfused rejection.
+  (def t-positive-audits () -> bool
+    (and (check-positive-prog (kw1/w1-gain-mix t))
+         (check-positive-prog (kw1/w1-biquad8 t))
+         (check-positive-prog (kw1/w2-svf16 t))
+         (check-positive-prog (kw2/w3-synth64 t))
+         (check-positive-prog (kw4/w5-freeverb t))
+         (check-positive-prog (kw2/w6-comp-lim t))
+         (null (emit-coff (kw1/w1-gain-mix nil)))))
+
+  ;; ---- 2. Independent Software Win64 Unwind-Table Walker (`RtlVirtualUnwind` Model) ----
+
+  ;; Simulated register file snapshot: `rsp`, `rbp`, 7 GPRs (`rbx,rdi,rsi,r12..r15`), 10 XMMs (`xmm6..15`),
+  ;; plus stack memory map `(addr -> tag)` recording saved register tags at `[rsp + off]`.
+  (struct WalkState
+    (rsp i64)
+    (regs (map i64 i64))
+    (xmms (map i64 i64))
+    (stk (map i64 i64)))
+
+  ;; Initial caller register state before `call fn` (caller `rsp = 10000`, `call` pushes retaddr -> entry `rsp = 9992`).
+  (def- init-caller-regs () -> (map i64 i64)
+    (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map)
+      5 5005) 3 5003) 7 5007) 6 5006) 12 5012) 13 5013) 14 5014) 15 5015))
+
+  ;; Initial caller XMM6..15 tags (`6006..6015`).
+  (def- init-caller-xmms ((k i64) (acc (map i64 i64))) -> (map i64 i64)
+    (if (fx>= k 10) acc (init-caller-xmms (fx+ k 1) (map-put acc (fx+ 6 k) (fx+ 6006 k)))))
+
+  ;; Forward-execute prologue instruction `ins` on `st` (`push rbp`, `sub rsp, imm`, `mov [rsp+d], gpr`, `vmovdqa [rsp+d], xmm`).
+  (def- step-prolog-insn ((ins dec/DecInsn) (st WalkState)) -> WalkState
+    (let ((op (dec/decinsn-op ins)) (rsp (WalkState-rsp st))
+          (regs (WalkState-regs st)) (xmms (WalkState-xmms st)) (stk (WalkState-stk st)))
+      (cond
+        ((and (fx= op (dec/OP-PUSH)) (fx= (dec/decinsn-dst ins) 5))
+         (let ((rsp1 (fx- rsp 8)))
+           (make-WalkState rsp1 regs xmms (map-put stk rsp1 (or (map-get regs 5) -1)))))
+        ((and (fx= op (dec/OP-ALU)) (fx= (dec/decinsn-subop ins) 5) (fx= (dec/decinsn-dst ins) 4))
+         (make-WalkState (fx- rsp (dec/decinsn-imm ins)) regs xmms stk))
+        ((and (fx= op (dec/OP-MOV)) (dec/decinsn-has-mem ins) (dec/decinsn-mem-write ins)
+              (fx= (dec/decinsn-mem-base ins) 4))
+         (let ((r (dec/decinsn-src1 ins)) (d (dec/decinsn-mem-disp ins)))
+           ;; Save original tag and clobber live register to prove unwind restores from stack!
+           (make-WalkState rsp (map-put regs r -999) xmms (map-put stk (fx+ rsp d) (or (map-get regs r) -1)))))
+        ((and (fx= op (dec/OP-VMOV)) (dec/decinsn-has-mem ins) (dec/decinsn-mem-write ins)
+              (fx= (dec/decinsn-mem-base ins) 4))
+         (let ((x (dec/decinsn-dst ins)) (d (dec/decinsn-mem-disp ins)))
+           (make-WalkState rsp regs (map-put xmms x -888) (map-put stk (fx+ rsp d) (or (map-get xmms x) -1)))))
+        (t st))))
+
+  ;; Undo one Win64 `UNWIND_CODE` operation on `st`, reading saved registers back from the simulated stack.
+  (def- undo-unwind-op ((u cd/CoffUnwindOp) (st WalkState)) -> WalkState
+    (let* ((info (cd/coffunwindop-info u)) (val (cd/coffunwindop-val u))
+           (rsp (WalkState-rsp st)) (regs (WalkState-regs st)) (xmms (WalkState-xmms st))
+           (saved (lambda ((addr i64)) -> i64 (or (map-get (WalkState-stk st) addr) -2))))
+      (case (cd/coffunwindop-op u)
+        (0 (walkstate-with-regs (walkstate-with-rsp st (fx+ rsp 8)) (map-put regs info (funcall saved rsp)))) ; UWOP_PUSH_NONVOL
+        (1 (walkstate-with-rsp st (fx+ rsp val)))                                                             ; UWOP_ALLOC_LARGE
+        (2 (walkstate-with-rsp st (fx+ rsp (fx* (fx+ info 1) 8))))                                            ; UWOP_ALLOC_SMALL
+        (4 (walkstate-with-regs st (map-put regs info (funcall saved (fx+ rsp val)))))                        ; UWOP_SAVE_NONVOL
+        (8 (walkstate-with-xmms st (map-put xmms info (funcall saved (fx+ rsp val)))))                        ; UWOP_SAVE_XMM128
+        (else st))))
+
+  ;; Apply Win64 `UNWIND_CODE` operations active at `rel-pc` (`code_off <= rel-pc`) to unwind `st`.
+  (def- apply-unwind-ops ((ops (list cd/CoffUnwindOp)) (rel-pc i64) (st WalkState)) -> WalkState
+    (cond ((null ops) st)
+          ((fx> (cd/coffunwindop-code-off (car ops)) rel-pc) (apply-unwind-ops (cdr ops) rel-pc st))
+          (t (apply-unwind-ops (cdr ops) rel-pc (undo-unwind-op (car ops) st)))))
+
+  ;; Verify unwound `st` exactly matches original caller `rsp = 9992`, GPRs, and XMM6..15.
+  (def- walk-state-matches-p ((st WalkState) (want-r (map i64 i64)) (want-x (map i64 i64))) -> bool
+    (and (fx= (WalkState-rsp st) 9992)
+         (equal (WalkState-regs st) want-r)
+         (equal (WalkState-xmms st) want-x)))
+
+  ;; Simulate stepping through every prologue instruction boundary `0..n-pro` and unwinding from each!
+  (def- walk-prolog-loop ((insns (list dec/DecInsn)) (fn-start i64) (ops (list cd/CoffUnwindOp))
+                          (st WalkState) (want-r (map i64 i64)) (want-x (map i64 i64)) (rem i64)) -> bool
+    (let* ((rel-pc (if (null insns) 0 (fx- (dec/decinsn-off (car insns)) fn-start)))
+           (unw (apply-unwind-ops ops rel-pc st)))
+      (cond
+        ((not (walk-state-matches-p unw want-r want-x)) nil)
+        ((or (fx<= rem 0) (null insns)) t)
+        (t
+         (let* ((ins (car insns))
+                (st1 (step-prolog-insn ins st))
+                (end-pc (fx- (fx+ (dec/decinsn-off ins) (dec/decinsn-len ins)) fn-start))
+                (unw-end (apply-unwind-ops ops end-pc st1)))
+           (and (walk-state-matches-p unw-end want-r want-x)
+                (walk-prolog-loop (cdr insns) fn-start ops st1 want-r want-x (fx- rem 1))))))))
+
+  ;; Run software Win64 unwind-table walker across all 9 `.pdata` functions in `bs`.
+  (def- walk-all-pdata ((obj cd/CoffDecObj) (recs (list cd/CoffPdataRec))) -> bool
+    (if (null recs) t
+      (match (cd/decode-unwind-info (cd/coffdecobj-xdata obj) (cd/coffpdatarec-unwind-off (car recs)))
+        ((res/Err _) nil)
+        ((res/Ok ui)
+         (if-some (insns (pdata-insns obj (car recs)))
+           (let ((wr (init-caller-regs)) (wx (init-caller-xmms 0 (map)))
+                 (npro (if (fx>= (cd/coffunwindinfo-prolog-sz ui) 100) 19 9)))
+             (and (walk-prolog-loop insns (cd/coffpdatarec-begin (car recs)) (cd/coffunwindinfo-ops ui)
+                                    (make-WalkState 9992 wr wx (map)) wr wx npro)
+                  (walk-all-pdata obj (cdr recs))))
+           nil)))))
+
+  ;; Emit `p` and run the software unwind walker across every function it contains.
+  (def- walk-prog ((p sc/Program)) -> bool
+    (if-some ((bs (emit-coff p)) (obj (decode-coff bs)))
+      (walk-all-pdata obj (cd/coffdecobj-pdata-recs obj))
+      nil))
+
+  ;; Verify software Win64 unwind walker across W1 (`biquad8`) and W3 (`synth64`).
+  (def t-unwind-walker () -> bool
+    (and (walk-prog (kw1/w1-biquad8 t)) (walk-prog (kw2/w3-synth64 t))))
+)
