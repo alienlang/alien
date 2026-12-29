@@ -67,7 +67,7 @@
                (list (list 'data "rt_lib_pool_thr" "bytes" (xa-air-rt-pal-zeros 128 nil))
                      (list 'data "rt_lib_init_errbuf" "bytes" (xa-air-rt-pal-zeros 256 nil))
                      (list 'data "rt_lib_leaf_gate" "bytes" (xa-air-rt-pal-zeros 16 nil))
-                     (list 'data "rt_lib_fork_state" "bytes" (xa-air-rt-pal-zeros 32 nil))
+                     (list 'data "rt_lib_fork_state" "bytes" (xa-air-rt-pal-zeros 56 nil))
                      (list 'data "rt_pal_futex_table" "bytes" (xa-air-rt-pal-zeros 8192 nil))
                      (list 'data "rt_d_ffi_slab_state" "raw" (xa-air-rt-pal-zeros 120 nil)))
                a0))
@@ -722,8 +722,10 @@
             (if (>= (sext i64 (trunc i32 rc)) 0) (ret 0))
             (let ((e i64 (call "rt_pal_neg_errno_raw"))) (ret (if (== e -2) 0 e)))))
         (portable (ret -38))))
-    ;; Create the buckets. The word at +112 is set once a bucket's mutex exists. A failed init leaves its buckets to the
-    ;; caller: --lib destroys them under the lifecycle lock, so that a concurrent fork() never locks a destroyed mutex.
+    ;; Create the buckets. The word at +112 is set once a bucket's mutex exists: 1, 2 while a fork() holds it, and 3 when
+    ;; a child could not build it again (rt_pal_futex_table_fork). Only 1 and 2 may be locked. A failed init leaves its
+    ;; buckets to the caller: --lib destroys them under the lifecycle lock, so that a concurrent fork() never locks a
+    ;; destroyed mutex.
     (routine "rt_pal_futex_table_init" () -> (i64) (attrs noguard no-tc)
       (impl
         (apple
@@ -743,14 +745,16 @@
     (parse-s "rt_pal_futex_table_destroy" () () (attrs noguard no-tc)
       "(routine \"rt_pal_futex_table_destroy\" () -> () (attrs noguard no-tc) (impl (apple ($x9 (base
         (sym-addr \"rt_pal_futex_table\") i 0) (while (< i 64) ($x9 (b (+ base (shl i 7))) ($x12 ($x6 (+ b
-        112) 0) (progn (call-ext-raw-void \"pthread_cond_destroy\" 0 (+ b 64)) (call-ext-raw-void
-        \"pthread_mutex_destroy\" 0 b) (store i64 (i64->ptr (+ b 112)) 0 0)))) (set! i (+ i 1))))) (portable
+        112) 0) (progn ($x11 (!= ($x6 b 112) 3) (call-ext-raw-void \"pthread_cond_destroy\" 0 (+ b 64)) (call-ext-raw-void
+        \"pthread_mutex_destroy\" 0 b)) (store i64 (i64->ptr (+ b 112)) 0 0)))) (set! i (+ i 1))))) (portable
         (ret))))")
+    ;; A wait on a missing bucket returns -EAGAIN, so its caller looks at the word again. Nobody can wait there, so a wake
+    ;; has nothing to do.
     (parse-s "rt_pal_futex_wait" (($x7 addr expected timeout_ns)) (i64) (attrs noguard no-tc)
       "(routine \"rt_pal_futex_wait\" (($x7 addr expected timeout_ns)) -> (i64) (attrs noguard no-tc) (impl (apple ($x16 (== (call
         \"rt_pal_futex_backend\") 1) \"rt_pal_futex_wait_os\" addr expected timeout_ns) ($x8 (idx (and (shr
-        addr 3) 63) b (+ (sym-addr \"rt_pal_futex_table\") (shl idx 7)) rc_lk (sext i64 (trunc i32
-        (call-ext-raw \"pthread_mutex_lock\" 0 b)))) ($x12 rc_lk (ret (- 0 (call \"rt_pal_map_os_errno\"
+        addr 3) 63) b (+ (sym-addr \"rt_pal_futex_table\") (shl idx 7)) rc_lk (if (u> (- (load-acq i64 (i64->ptr b)
+        112) 1) 1) 35 (sext i64 (trunc i32 (call-ext-raw \"pthread_mutex_lock\" 0 b))))) ($x12 rc_lk (ret (- 0 (call \"rt_pal_map_os_errno\"
         rc_lk)))) ($x9 (cur (sext i64 (load-acq i32 (i64->ptr addr) 0)) exp32 (sext i64 (trunc i32
         expected))) ($x11 (!= cur exp32) (call-ext-raw-void \"pthread_mutex_unlock\" 0 b) (ret -11))) ($x11
         (< timeout_ns -1) (call-ext-raw-void \"pthread_mutex_unlock\" 0 b) (ret -22)) ($x9 (rc_w 0) (if (==
@@ -768,8 +772,8 @@
       "(routine \"rt_pal_futex_wake\" (($x7 addr count)) -> (i64) (attrs noguard no-tc) (impl (apple ($x14 (<= count 0)
         0) ($x16 (== (call
         \"rt_pal_futex_backend\") 1) \"rt_pal_futex_wake_os\" addr count) ($x8 (idx (and (shr addr 3) 63) b
-        (+ (sym-addr \"rt_pal_futex_table\") (shl idx 7)) rc_lk (sext i64 (trunc i32 (call-ext-raw
-        \"pthread_mutex_lock\" 0 b)))) ($x12 rc_lk (ret (- 0 (call \"rt_pal_map_os_errno\" rc_lk)))) ($x9
+        (+ (sym-addr \"rt_pal_futex_table\") (shl idx 7)) rc_lk 0) ($x14 (u> (- (load-acq i64 (i64->ptr b) 112) 1) 1) 0)
+        (set! rc_lk (sext i64 (trunc i32 (call-ext-raw \"pthread_mutex_lock\" 0 b)))) ($x12 rc_lk (ret (- 0 (call \"rt_pal_map_os_errno\" rc_lk)))) ($x9
         (rc_w (sext i64 (trunc i32 (call-ext-raw \"pthread_cond_broadcast\" 0 (+ b 64)))))
         (call-ext-raw-void \"pthread_mutex_unlock\" 0 b) ($x13 rc_w (ret 0)) (ret (- 0 (call
         \"rt_pal_map_os_errno\" rc_w)))))) (portable (ret (sys futex addr 129 count 0 0 0)))))")))

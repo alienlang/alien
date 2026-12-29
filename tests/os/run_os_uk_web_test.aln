@@ -2930,7 +2930,7 @@
                       "getauxval" "getenv" "pthread_attr_destroy" "pthread_attr_getstack" "pthread_getattr_np"
                       "pthread_getspecific" "pthread_key_create" "pthread_key_delete" "pthread_self" "pthread_setspecific")
                     '("__gmon_start__" "_ITM_deregisterTMCloneTable" "_ITM_registerTMCloneTable"
-                      "__cxa_finalize"))))
+                      "__cxa_finalize" "__register_atfork" "pthread_atfork" "malloc" "free"))))
     (and (check "w7e/vmm-sys-zero-undef-syms"
                 (and (= (at nm-obj 0) 0) (= (len (s/trim (at nm-obj 1))) 0))
                 (cat "unexpected undef syms: " (at nm-obj 1)))

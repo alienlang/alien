@@ -110,7 +110,7 @@
 ;; Effectful suites invoked via `build/alien-run` (`xa-cli-main` exit code) instead of `--run main`.
 (def- cli-suites () -> (list str)
   (list "compiler/c_header_layout_test.aln" "native_leaf_s_test.aln" "oboe_host_leaf_s_test.aln" "apple/coreaudio_core_leaf_s_test.aln" "coreaudio_host_leaf_s_test.aln" "aaudio_host_leaf_s_test.aln" "android/aaudio_core_leaf_s_test.aln" "bench_wasm_runner_test.aln" "linux_periodic_leaf_s_test.aln" "apple/auv3_render_leaf_s_test.aln"
-        "apple/coreaudio_duplex_leaf_s_test.aln" "apple/a64_smoke_leaf_s_test.aln"
+        "apple/coreaudio_duplex_leaf_s_test.aln" "apple/a64_smoke_leaf_s_test.aln" "platform_cert_test.aln"
         "apple/auv3_objc_leaf_s_test.aln" "apple/auv3_objc_test.aln"))
 
 ;; Tiny POSIX `sh -c` wrapper around plain `timeout` (positional args: timeout-bin, secs, suite argv). It runs

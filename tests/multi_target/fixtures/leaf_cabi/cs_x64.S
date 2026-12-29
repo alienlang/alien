@@ -396,12 +396,12 @@ w4b_x64_slow_witness_stub:
              mix_a_actor_cb, mix_b_hop, mix_b_reg, mix_b_actor_cb
         CS_STUB \f, h_\f
         .endr
-        .irp f, getenv, malloc, free, getpagesize, pthread_self, pthread_create, pthread_join, pthread_tryjoin_np, \
-             pthread_getspecific, pthread_setspecific, pthread_key_create, pthread_key_delete, pthread_getattr_np
+        .irp f, getenv, malloc, free, getpagesize, __register_atfork
         CS_STUB w4b_\f, \f
         .endr
-        .irp f, init, destroy, getstack, setstack, setstacksize, setdetachstate
-        CS_STUB w4b_pthread_attr_\f, pthread_attr_\f
+        .irp f, self, create, join, tryjoin_np, getspecific, setspecific, key_create, key_delete, getattr_np, atfork, \
+             attr_init, attr_destroy, attr_getstack, attr_setstack, attr_setstacksize, attr_setdetachstate
+        CS_STUB w4b_pthread_\f, pthread_\f
         .endr
         /* Negative control, driven by host_w4b_x64.aln: mode 1 flips an MXCSR rounding bit, 2 an x87 one, 3 sets
          * MXCSR status flags (allowed), 0 does nothing, 4 returns (MXCSR << 16) | control word. */

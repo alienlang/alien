@@ -187,6 +187,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   attaching to or detaching from the library during the fork, and always hung when it used a worker pool that the parent
   had started. The library now registers `pthread_atfork` handlers for all its runtime locks and resets what the missing
   threads left behind. See the [fork contract](multi-target.md#c-abi-lifecycle-functions--dlclose-quiescence-contract).
+  A library that itself serves the `malloc` of its program keeps working: what the registration allocates no longer sends
+  it into endless recursion or a deadlock, also when several threads make the first call at once.
 - **`<pfx>alien_lib_shutdown()` unbinds a bound `ExtBytesRegistry`:** the host may free the registry right after the
   shutdown, and binds one again when it restarts the library.
 - The `make verify` wiring check temporarily accepts either of two complete sets of Make cache macros, so a follow-up can replace them and narrow it back.

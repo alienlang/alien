@@ -1122,18 +1122,20 @@
     '("getenv" "malloc" "free" "getpagesize" "pthread_self" "pthread_create" "pthread_join" "pthread_tryjoin_np"
       "pthread_getspecific" "pthread_setspecific" "pthread_key_create" "pthread_key_delete" "pthread_getattr_np"
       "pthread_attr_init" "pthread_attr_destroy" "pthread_attr_getstack" "pthread_attr_setstack" "pthread_attr_setstacksize"
-      "pthread_attr_setdetachstate"))
+      "pthread_attr_setdetachstate" "__register_atfork" "pthread_atfork"))
   (def w4b-redefs (names acc)
     (if (null names) acc (w4b-redefs (cdr names) (cons (cat "--redefine-sym=" (car names) "=w4b_" (car names)) acc))))
 
   ;; True when every undefined symbol of an `objdump -t` listing is a w4b_* or mix_* stub. With FSGSBASE masked (off),
-  ;; w4b_getauxval must be one of them; otherwise a plain getauxval import is allowed.
+  ;; w4b_getauxval must be one of them; otherwise a plain getauxval import is allowed. The weak __dso_handle is the address
+  ;; that crtbegin.o defines for fork() handler registration, not a function that a stub could replace.
   (def w4b-stubbed-p (rows off seen) !io
     (cond
       ((null rows) (or seen (not off)))
       ((not (s/contains (car rows) "*UND*")) (w4b-stubbed-p (cdr rows) off seen))
       ((s/ends-with (car rows) " w4b_getauxval") (w4b-stubbed-p (cdr rows) off t))
-      ((or (s/contains (car rows) " w4b_") (s/contains (car rows) " mix_") (and (not off) (s/ends-with (car rows) " getauxval")))
+      ((or (s/contains (car rows) " w4b_") (s/contains (car rows) " mix_") (s/ends-with (car rows) " __dso_handle")
+           (and (not off) (s/ends-with (car rows) " getauxval")))
        (w4b-stubbed-p (cdr rows) off seen))
       (t (print (cat "    unstubbed import: " (car rows))) nil)))
 

@@ -69,11 +69,18 @@
   (def- redefs ((ns (list str))) -> (list str)
     (if (null ns) nil (cons (cat "--redefine-sym=pthread_" (car ns) "=w4b_pthread_" (car ns)) (redefs (cdr ns)))))
 
+  ;; True for the weak imports that a library registers its fork() handlers with. This host has no libc that could define
+  ;; them, so they stay null and the library skips the registration. Any other weak import is still an error.
+  (def- fork-import? ((row str)) -> bool
+    (let ((ws (s/split-ws row)))
+      (and (fx= (len ws) 5) (equal (nth 1 ws) "w")
+           (not (null (member (nth 4 ws) (list "__register_atfork" "pthread_atfork" "__dso_handle" "malloc" "free")))))))
+
   ;; First undefined symbol of an `objdump -t` listing that does not go through a w4b_ stub, or nil.
   (def- unstubbed ((rows (list str))) -> (? str)
     (cond
       ((null rows) nil)
-      ((and (s/contains (car rows) "*UND*") (not (s/contains (car rows) " w4b_"))) (car rows))
+      ((and (s/contains (car rows) "*UND*") (not (s/contains (car rows) " w4b_")) (not (fork-import? (car rows)))) (car rows))
       (t (unstubbed (cdr rows)))))
 
   ;; Link executable n of a64-w4b-exe; at-text places its code.
