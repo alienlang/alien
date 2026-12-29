@@ -377,6 +377,8 @@
         (vec (p/cp-direction 0 1 3) (p/cp-direction 1 0 1) (p/cp-direction 3 9 4) (p/cp-direction 4 0 2))))
     (check "a large AR runs RS then AG with the local shard between"
       (equal (pass-row (capture 4 1 8 4194304) 3) (vec 8 2 0 1 1048576 3145728 1)))
+    (check "an unknown collective kind 99 is refused"
+      (and (= 0 (p/cap-route (capture 4 99 8 4194304))) (null (p/cap-passes (capture 4 99 8 4194304) 0))))
     (check "FP16 takes the NCCL path"
       (and (= 0 (p/cap-route (capture 4 1 7 1048576)))
         (= -3 (p/reduceargs-status (p/reduce-args (p/make-ReduceReq 2 0 7 t nil 16 16 0 0 nil))))))))
@@ -525,7 +527,14 @@
       (check "a vote changes only bytes 8 to 15"
         (let ((voted (whole (c/record-vote marked 3 nil))))
           (and (= 256 (len voted)) (equal (sub voted 0 8) (sub rec 0 8)) (= 0 (read-le voted 8 4))
-            (= 3 (read-le voted 12 4)) (= 90 (byte voted 140)) (equal (sub voted 16 256) (sub marked 16 256))))))))
+            (= 3 (read-le voted 12 4)) (= 90 (byte voted 140)) (equal (sub voted 16 256) (sub marked 16 256)))))
+      ;; [C] Fields below were produced by calling the shipped w8c_dma_rec_init (rank 0, phase 1, vote 1).
+      (check "[C] setup record of w8c_dma_rec_init"
+        (let ((rec2 (c/setup-record (c/magic-dma) 0 1 t 4096 8192 "/alien-dma-1")))
+          (and (= 256 (len rec2)) (= 826363204 (read-le rec2 0 4)) (= 0 (read-le rec2 4 4))
+            (= 1 (read-le rec2 8 4)) (= 1 (read-le rec2 12 4)) (= 4096 (read-le rec2 16 8))
+            (= 8192 (read-le rec2 24 8)) (equal "/alien-dma-1" (whole (c/record-name rec2 32)))
+            (= 0 (byte rec2 44)) (= 0 (read-le rec2 96 8)) (= 0 (read-le rec2 248 8))))))))
 ;; Sum of 17 equal elements on each side keeps every element of the left row.
 (def- left-stays? ((a int) (b int) (dt int)) -> bool
   (let ((left (repeat (row-of (vec a) dt) 17 "")))
