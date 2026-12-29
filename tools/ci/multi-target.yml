@@ -464,6 +464,13 @@ jobs:
 
       - name: Install C compiler
         run: |
+          # The build needs make and a C11 compiler with headers and libm. A cc that can't build does not count.
+          if command -v make > /dev/null \
+             && printf '#include <math.h>\nint main(int c, char **v) { (void)v; return (int)floor(c / 2.0); }\n' \
+                | cc -std=c11 -x c - -o /dev/null -lm; then
+            echo "[OK] make and a C11 compiler with libm are on the image"
+            exit 0
+          fi
           # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
           # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
           # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
@@ -507,8 +514,9 @@ jobs:
           make assemble
           s0d=$(mktemp -d build/.stage0.XXXXXX)
           trap 'rm -rf -- "$s0d"' EXIT
-          cc -O2 -std=c11 -Wall -Wextra -o "$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm
-          "$s0d/stage0_vm" --bootstrap build/xa_compiler_all.aln build/alien-compiler
+          cc -O3 -std=c11 -Wall -Wextra -o "$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm
+          # With --verify-stage1 the VM typechecks like the native compiler does, and Stage-1 is compared too.
+          "$s0d/stage0_vm" --verify-stage1 --bootstrap build/xa_compiler_all.aln build/alien-compiler
           make -j"$(nproc)" NO_CACHE=1 COMPILER=build/alien-compiler build/alien build/alien-run
           sha256sum build/alien-compiler build/alien build/alien-run | tee cold-sha/cold-toolchain.sha256
           cp -f build/alien-compiler build/alien build/alien-run .ci-docs-tools/

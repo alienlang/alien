@@ -2,8 +2,8 @@
 ;;; tests/tooling/apt_stall_test.aln -- The package steps of the CI workflow survive a stalled mirror
 ;;;
 ;;; Ten jobs of .github/workflows/multi-target.yml carry the same shell functions around `apt_install`. The test checks
-;;; that each copy is the reviewed text, by its digest, that its call can fail the step, and that no other job calls apt
-;;; itself. The cases then show that the text does what it should, with a stand-in for sudo that plays apt-get against the
+;;; that each copy is the reviewed text, by its digest, that no step ends before it but the cold one after the reviewed probe, that its
+;;; call can fail the step, and that no other job calls apt itself. The cases then show that the text does what it should, with a stand-in for sudo that plays apt-get against the
 ;;; regional mirror and the main archive and counts seconds instead of waiting. What it knows about apt was measured with the
 ;;; real one: apt asks a silent archive again until it answers, a plain `update` that gets no answer ends with 0 and one
 ;;; that gets errors with 100, and an `update` drops the index of an archive that the sources no longer name.
@@ -160,18 +160,48 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
     (let ((w (cat " " (s/replace-all (s/replace-all x "\t" " ") "bin/apt" " apt") " ")))
       (or (s/contains w " apt ") (s/contains w " apt-get ") (s/contains w "apt_install")))))
 
+;; The only text that may end a step before the functions, and only right in front of them in cold-bootstrap-x64: it proves
+;; that nothing has to be installed. A new text needs a review first, like the functions.
+(def- probe () -> str
+  (cat "          if command -v make > /dev/null \\\n"
+       "             && printf '#include <math.h>\\nint main(int c, char **v) { (void)v; return (int)floor(c / 2.0); }\\n' \\\n"
+       "                | cc -std=c11 -x c - -o /dev/null -lm; then\n"
+       "            echo \"[OK] make and a C11 compiler with libm are on the image\"\n"
+       "            exit 0\n"
+       "          fi\n"))
+
+;; The lines from the functions on, when lines start with the lines of want and the functions follow at once, else nil.
+(def- after-probe ((lines (list str)) (want (list str))) -> (list str)
+  (cond
+    ((null lines) nil)
+    ((or (null want) (equal (car want) "")) (if (s/starts-with (car lines) "          # Same text in every job.") lines nil))
+    ((equal (car lines) (car want)) (after-probe (cdr lines) (cdr want)))
+    (t nil)))
+
+;; x with y in place of each of marks.
+(def- swap-all ((x str) (marks (list str)) (y str)) -> str
+  (if (null marks) x (swap-all (s/replace-all x (car marks) y) (cdr marks) y)))
+
+;; True when x has a word that ends the script, however it is quoted and with a redirection right at it or not.
+(def- ends-script-p ((x str)) -> bool
+  (let ((w (cat " " (swap-all (swap-all x (list "\"" "'" "\\") "") (list ";" "|" "&" "(" ")" "{" "}" "`" "<" ">" "$" "\t") " ") " ")))
+    (or (s/contains w " exit ") (s/contains w " exec ") (s/contains w " return "))))
+
 ;; Everything wrong with the package steps in lines, in front of bad. jobs are those that still have to carry a copy. tail tells
-;; whether the step so far may ignore a failure (`soft`), has its copy (`copy`) or neither.
+;; whether the step so far may ignore a failure (`soft`), may end before its copy (`quit`), has its copy (`copy`) or neither.
 (def- problems ((lines (list str)) (job str) (jobs (list str)) (tail str) (bad (list str))) -> (list str)
   (if (null lines)
     (if (null jobs) (reverse bad) (reverse (cons (cat "no copy, or not in this order: " (string-join jobs " ")) bad)))
-    (let* ((l (car lines)) (x (s/trim l)) (rest (cdr lines)) (soft (s/contains x "continue-on-error: true")))
+    (let* ((l (car lines)) (x (s/trim l)) (rest (cdr lines)) (soft (s/contains x "continue-on-error: true"))
+           (skip (if (equal job "cold-bootstrap-x64") (after-probe lines (s/split-lines (probe))) nil)))
       (cond
+        ((pairp skip) (problems skip job jobs tail bad))
         ((s/starts-with x "# Same text in every job.")
          (let* ((r (take-copy lines (fx- (len l) (len (s/trim-left l))) nil)) (c (take-call (cdr r) "")) (h (crypto/sha256-hex (car r)))
                 (why (cond ((not (equal h (helper-pin))) (cat "the functions changed; review them, then set helper-pin to " h))
                            ((not (plain-words-p (car c) 0)) (cat "more than package names in: " (s/trim (car c))))
-                           ((equal tail "soft") "the step may ignore a failure") ((or (null jobs) (not (equal job (car jobs)))) "a copy that copy-jobs does not name here"))))
+                           ((equal tail "soft") "the step may ignore a failure") ((equal tail "quit") "the step may end before the functions")
+                           ((or (null jobs) (not (equal job (car jobs)))) "a copy that copy-jobs does not name here"))))
            (problems (cdr c) job (if (null jobs) nil (cdr jobs)) "copy" (if (null why) bad (cons (cat job ": " why) bad)))))
         ((or (equal x "") (s/starts-with x "#")) (problems rest job jobs tail bad))
         ((and (s/starts-with l "  ") (not (s/starts-with l "   ")) (not (equal job (car (s/split-char x 58)))))
@@ -180,11 +210,14 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
          (problems rest job jobs tail (cons (cat job ": calls apt without the functions: " x) bad)))
         ((and soft (equal tail "copy")) (problems rest job jobs tail (cons (cat job ": the step may ignore a failure") bad)))
         ((or soft (and (s/starts-with x "set +e") (not (equal tail "copy")))) (problems rest job jobs "soft" bad))
-        (t (problems rest job jobs (if (s/starts-with l "      - ") "" tail) bad))))))
+        ((s/starts-with l "      - ") (problems rest job jobs "" bad))
+        ((and (equal tail "") (ends-script-p x)) (problems rest job jobs "quit" bad))
+        (t (problems rest job jobs tail bad))))))
 
 ;; Changed workflows. Rows are (name workflow bad): only those with bad may have a problem.
 (def- workflows ((yml str)) -> (list any)
   (let* ((zstd "          apt_install zstd\n") (head "        run: |\n          # Same text") (i (string-find yml "# Same text" 0)) (j (string-find yml "make -j" i))
+         (mt (string-find yml "\n  core-and-mt:\n" 0)) (pre (string-find yml "          # Same text" mt))
          (call (lambda ((new str)) -> str (s/replace-all yml zstd (cat "          " new "\n")))) (step (lambda ((new str)) -> str (s/replace-all yml head new))))
     (list (list "versions, an architecture and a comment" (call "apt_install zstd=1.5.5-1 \\\n            libc6:arm64 # both") nil)
           (list "another step that may fail" (cat yml "\n  other:\n    steps:\n      - run: 'true'\n        continue-on-error: true\n") nil)
@@ -193,6 +226,20 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
           (list "a call as a condition" (call "if apt_install zstd; then :; fi") t) (list "a second call" (call "apt_install zstd\n          apt_install make || true") t)
           (list "a step that may fail" (step (cat "        continue-on-error: true\n" head)) t)
           (list "set +e before the functions" (step "        run: |\n          set +e\n          # Same text") t)
+          (list "exit 0 before the functions" (step "        run: |\n          exit 0\n          # Same text") t)
+          (list "the same behind a condition" (step "        run: |\n          if true; then exit 0; fi\n          # Same text") t)
+          (list "a probe that can not fail" (s/replace-all yml "-o /dev/null -lm; then\n            echo \"[OK] make and" "-o /dev/null -lm || true; then\n            echo \"[OK] make and") t)
+          (list "exit 0 after the probe" (s/replace-all yml (probe) (cat (probe) "          exit 0\n")) t)
+          (list "the probe twice" (s/replace-all yml (probe) (cat (probe) (probe))) t)
+          (list "the probe in other jobs" (step (cat "        run: |\n" (probe) "          # Same text")) t)
+          (list "the probe in core-and-mt alone" (cat (sub yml 0 pre) (probe) (sub yml pre (len yml))) t)
+          (list "a quoted exit before the probe" (s/replace-all yml (probe) (cat "          \"exit\" 0\n" (probe))) t)
+          (list "an exit quoted in part" (step "        run: |\n          e'xi't 0\n          # Same text") t)
+          (list "an exit with a backslash" (step "        run: |\n          \\exit 0\n          # Same text") t)
+          (list "an exit with a redirection" (step "        run: |\n          exit>/dev/null\n          # Same text") t)
+          (list "exec after a redirection" (step "        run: |\n          2>&1 'exec' true\n          # Same text") t)
+          (list "return with a redirection" (step "        run: |\n          \"return\"</dev/null\n          # Same text") t)
+          (list "a cold job that always installs" (s/replace-all yml (probe) "") nil)
           (list "apt in one more job" (cat yml "\n  other: # one more\n    steps:\n      - run: sudo apt install -y zstd\n") t))))
 
 ;; Number of rows of workflows that are judged wrongly.
