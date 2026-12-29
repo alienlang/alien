@@ -1,0 +1,42 @@
+;;; Decode edges helpers for sync_codec_test.aln.
+
+(module sync_codec_cases.decode_edges
+  (export g-decode-edges)
+  (import db.types :as dbt)
+  (import sync_fixtures :as f)
+  (import sync_codec_cases.wire_helpers :only (head one req req-code resp resp-code u16 u32 u64 u8 with-crc))
+
+
+  ;; Group 10: frame sizes, status, item kinds and the digest of a leaf at the edge of what the
+  ;; decoder takes. Repeated bytes have no valid checksum, so code 2 says that a size was accepted.
+  (def g-decode-edges () -> bool
+    (let* ((root (cat (u8 0) (u64 0)))
+           (frame (lambda ((n i64)) -> i64 (req-code (f/copies 1 n))))
+           (status (lambda ((n i64)) -> i64 (resp-code (with-crc (cat (head 1 2 n) (u16 0))))))
+           (rq (lambda ((kind i64) (rest str)) -> i64
+                 (req-code (req (cat (u16 1) (u8 kind) rest)))))
+           (rs (lambda ((kind i64)) -> i64 (resp-code (resp (cat (one kind) root (u8 0) (u16 0))))))
+           (leaf (lambda ((hi i64)) -> i64
+                   (resp-code (resp (cat (one 3) root (u8 0) (u16 1)
+                                         (cat (u64 0) (u64 1) (u32 1) (u32 hi) (u64 1)))))))
+           ;; A leaf whose digest halves are these raw words; 2^60 needs the high word 2^28.
+           (leaf2 (lambda ((hi str) (lo str)) -> i64
+                    (resp-code (resp (cat (one 3) root (u8 0) (u16 1) (u64 0) (u64 1) hi lo)))))
+           (u60 (u64 (dbt/DB-U60-MAX))) (over (cat (u32 0) (u32 268435456))))
+      (and (f/want "largest frame" 2 (frame 3670016)) (f/want "a byte more" 7 (frame 3670017))
+           (f/want "smallest frame" 2 (frame 70)) (f/want "a byte less" 3 (frame 69))
+           (f/want "last status" 0 (status 9)) (f/want "status 10" 1 (status 10))
+           (f/want "request item 1" 0 (rq 1 "")) (f/want "request item 0" 5 (rq 0 (f/copies 0 16)))
+           (f/want "request item 7" 5 (rq 7 (f/copies 0 16)))
+           (f/want "response item 3" 0 (rs 3)) (f/want "response item 0" 5 (rs 0))
+           (f/want "response item 8" 5 (rs 8))
+           (f/want "leaf digest" 0 (leaf 0)) (f/want "leaf digest over 60 bits" 6 (leaf 536870912))
+           (f/want "request item 6" 0
+                   (req-code (req (cat (one 6) (u16 1) (u8 2) (u64 1) (u64 1) (u64 1) (u8 0)))))
+           (f/want "response item 1" 0 (resp-code (resp (cat (u16 1) (u8 1) (u16 0)))))
+           (f/want "response item 7" 0 (resp-code (resp (cat (u16 1) (u8 7) (u8 1) (u32 1) root))))
+           (f/want "leaf digest halves of 2^60 - 1" 0 (leaf2 u60 u60))
+           (f/want "leaf digest high half of 2^60" 6 (leaf2 over (u64 1)))
+           (f/want "leaf digest low half of 2^60" 6 (leaf2 (u64 1) over)))))
+
+)

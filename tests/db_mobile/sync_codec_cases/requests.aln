@@ -1,0 +1,51 @@
+;;; Requests helpers for sync_codec_test.aln.
+
+(module sync_codec_cases.requests
+  (export g-requests)
+  (import db.types :as dbt)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+  (import sync_fixtures :as f)
+  (import sync_codec_cases.wire_helpers :only (body-of child cuts-refused fp32 hdr push-cell req-code req-wire to-req u8 ver))
+
+
+  ;; Group 1: a request with every item, row and value kind.
+  (def g-requests () -> bool
+    (let* ((lo (dbt/DB-I61-MIN)) (hi (dbt/DB-I61-MAX)) (v1 (ver 100000 5 11)) (v2 (ver 200000 0 22)) (root (ft/prefix-root))
+           (p1 (child 3))
+           (reg (lambda ((x dbt/DbVal)) -> rg/CellReg (f/val-reg v1 x)))
+           (cols (put (put (put (put (put (put (put (map) 1 (reg (dbt/DbInt lo))) 2 (reg (dbt/DbBool t))) 3 (reg (dbt/DbReal -0.0)))
+                                     4 (reg (dbt/DbText "hello-utf8"))) 5 (reg (dbt/DbBytes (cat (u8 0) (u8 255))))) 6
+                                     (reg (dbt/DbNull)))
+                      7 (rg/make-cellreg v2 (rg/CellValErased))))
+           (rows (list (f/cell-row -1 v1 (rg/LiveAlive) cols) (f/cell-row lo v2 (rg/LiveDeleted) (map))
+                       (f/gran-row hi v1 (vec (dbt/DbInt hi) (dbt/DbReal 3.5))) (f/gran-dead 0 v2)))
+           (wire (req-wire (sy/make-syncreq (sy/make-syncmsghdr 1 42 (fp32 65) 99 7)
+                   (list (sy/ReqPush 1 rows) (sy/ReqRoots) (sy/ReqChildren 1 p1) (sy/ReqKeys 2 root)
+                         (sy/ReqRows 1 p1 nil (rg/make-mixedkey 0 0)) (sy/ReqRows 2 p1 t (rg/make-mixedkey 12345 67890))
+                         (sy/ReqRowsFor 1 (list lo -1 0 hi))))))
+           (back (to-req wire)))
+      (and (f/chk "request: same bytes again" (equal wire (req-wire back)))
+           (f/want "request: items" 7 (len (sy/syncreq-items back))) (bool-cell nil 0) (bool-cell t 1)
+           (f/chk "request: key and zero of the first row"
+                  (match (car (sy/syncreq-items back))
+                    ((sy/ReqPush _ (cons (sy/SyncRowCell cr) _))
+                     (and (fx= (rg/cellrow-pk cr) -1)
+                          (match (rg/cellreg-val (get (rg/cellrow-cols cr) 3)) ((rg/CellValVal (dbt/DbReal x)) (= (f64->bits x) 0))
+                            (_ nil))))
+                    (_ nil)))
+           (cuts-refused "request" req-code (body-of wire) 0))))
+
+  ;; A boolean cell is written as its tag and one byte, 0 or 1, and reads back as the same value.
+  (def- bool-cell ((b bool) (byte i64)) -> bool
+    (let* ((v (rg/make-regver 1 1)) (row (f/cell-row 1 v (rg/LiveAlive) (put (map) 1 (f/val-reg v (dbt/DbBool b)))))
+           (wire (req-wire (sy/make-syncreq (hdr) (list (sy/ReqPush 1 (list row)))))))
+      (and (f/chk (cat "bool " (str byte) ": bytes") (equal wire (push-cell 0 1 (cat (u8 1) (u8 byte)))))
+           (f/chk (cat "bool " (str byte) ": value")
+                  (match (car (sy/syncreq-items (to-req wire)))
+                    ((sy/ReqPush _ (cons (sy/SyncRowCell cr) _))
+                     (match (rg/cellreg-val (get (rg/cellrow-cols cr) 1)) ((rg/CellValVal (dbt/DbBool x)) (eq x b)) (_ nil)))
+                    (_ nil))))))
+
+)

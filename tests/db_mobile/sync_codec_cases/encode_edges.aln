@@ -1,0 +1,77 @@
+;;; Encode edges helpers for sync_codec_test.aln.
+
+(module sync_codec_cases.encode_edges
+  (export g-encode-edges)
+  (import db.types :as dbt)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_codec :as sc)
+  (import sync_fixtures :as f)
+  (import sync_codec_cases.wire_helpers :only (code hdr))
+
+
+  ;; Codes of encoding a request under a header, and a response, with these items.
+  (def- ask-code ((h sy/SyncMsgHdr) (xs (list sy/SyncReqItem))) -> i64
+    (code (sc/admc-encode-req (sy/make-syncreq h xs))))
+  (def- ans-code ((xs (list sy/SyncRespItem))) -> i64
+    (code (sc/admc-encode-resp (sy/make-syncresp (hdr) (sy/RespOk) xs))))
+
+  ;; Group 9: the first value that each field of the encoder refuses, beside the last one it takes.
+  (def g-encode-edges () -> bool
+    (let* ((root (ft/prefix-root))
+           (absent (lambda ((i i64)) -> sy/SyncRowOrAbsent (sy/SyncGotAbsent i)))
+           (absents (lambda ((n i64)) -> sy/SyncRespItem
+                      (sy/AnsRowsFor 1 (f/tabulate 1 n absent) nil)))
+           (pushed (lambda ((_i i64)) -> sy/SyncRespItem (sy/AnsPushOk 1 0)))
+           (leaf (ft/make-leafentry (rg/mix-pk 1) 1 (rg/make-rowdigest 1 2)))
+           (head-code (lambda ((version i64) (n i64)) -> i64
+                        (ask-code (sy/make-syncmsghdr version 1 (f/copies 65 n) 1 1)
+                                  (list (sy/ReqRoots)))))
+           (ask (lambda ((name str) (want i64) (x sy/SyncReqItem)) -> bool
+                  (f/want name want (ask-code (hdr) (list x)))))
+           (ans (lambda ((name str) (want i64) (x sy/SyncRespItem)) -> bool
+                  (f/want name want (ans-code (list x)))))
+           (mixed (lambda ((lo i64)) -> sy/SyncReqItem
+                    (sy/ReqRows 1 root t (rg/make-mixedkey 2147483647 lo))))
+           (digest (lambda ((lo i64)) -> sy/SyncRespItem
+                     (sy/AnsRoots (list (cons 1 (ft/make-fpsummary 1 (rg/make-rowdigest 1 lo)))))))
+           (digest2 (lambda ((hi i64) (lo i64)) -> sy/SyncRespItem
+                      (sy/AnsRoots (list (cons 1 (ft/make-fpsummary 1 (rg/make-rowdigest hi lo)))))))
+           ;; Pushes spend no fingerprint units, so only the item count can refuse 4,097 of them.
+           (pushes (lambda ((_i i64)) -> sy/SyncReqItem
+                     (sy/ReqPush 1 (list (f/gran-dead 1 (rg/make-regver 1 1))))))
+           (keys (lambda ((n i64)) -> i64
+                   (ask-code (hdr)
+                             (list (sy/ReqRowsFor 1 (f/tabulate 1 n (lambda ((i i64)) -> i64 i))))))))
+      (and (f/want "fingerprint of 32 bytes" 0 (head-code 1 32))
+           (f/want "fingerprint of 31 bytes" 1 (head-code 1 31))
+           (f/want "fingerprint of 33 bytes" 1 (head-code 1 33))
+           (f/want "version 2 encoded" 1 (head-code 2 32))
+           (f/want "version 0 encoded" 1 (head-code 0 32))
+           (ask "last table" 0 (sy/ReqKeys 4294967295 root)) (ask "table 0" 0 (sy/ReqKeys 0 root))
+           (ask "table -1" 6 (sy/ReqKeys -1 root))
+           (ask "last mixed key" 0 (mixed 1073741823))
+           (ask "mixed key over 30 bits, encoded" 6 (mixed 1073741824))
+           (ans "digest" 0 (digest 2)) (ans "digest with a negative half" 6 (digest -1))
+           (ans "digest with a zero low half" 0 (digest 0))
+           (ans "digest halves of 2^60 - 1" 0 (digest2 (dbt/DB-U60-MAX) (dbt/DB-U60-MAX)))
+           (ans "digest high half of 2^60" 6
+                (sy/AnsRoots (list (cons 1 (ft/make-fpsummary 1 (rg/make-rowdigest 1152921504606846976 0))))))
+           (ans "digest low half of 2^60" 6
+                (sy/AnsRoots (list (cons 1 (ft/make-fpsummary 1 (rg/make-rowdigest 0 1152921504606846976))))))
+           (ans "keys left out" 0 (sy/AnsKeys 1 root t nil))
+           (ans "keys left out, with one" 6 (sy/AnsKeys 1 root t (list leaf)))
+           (ans "first retry" 0 (sy/AnsRetry 1 1 root)) (ans "retry 0" 6 (sy/AnsRetry 0 1 root))
+           (ans "last retry" 0 (sy/AnsRetry 5 1 root)) (ans "retry 6" 6 (sy/AnsRetry 6 1 root))
+           (ans "no rows pushed" 0 (pushed 0)) (ans "-1 rows pushed" 7 (sy/AnsPushOk 1 -1))
+           (ans "64 rows-for entries" 0 (absents 64)) (ans "65 encoded" 7 (absents 65))
+           (f/want "4,096 items" 0 (ans-code (f/tabulate 1 4096 pushed)))
+           (f/want "4,097 items encoded" 7 (ans-code (f/tabulate 1 4097 pushed)))
+           (ans "10,000 rows pushed" 0 (sy/AnsPushOk 1 10000))
+           (ans "10,001 rows pushed, encoded" 7 (sy/AnsPushOk 1 10001))
+           (f/want "4,096 items in a request" 0 (ask-code (hdr) (f/tabulate 1 4096 pushes)))
+           (f/want "4,097 items in a request" 7 (ask-code (hdr) (f/tabulate 1 4097 pushes)))
+           (f/want "64 keys in a request" 0 (keys 64)) (f/want "65 keys in a request" 7 (keys 65)))))
+
+)

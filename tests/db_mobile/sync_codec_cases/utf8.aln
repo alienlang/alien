@@ -1,0 +1,26 @@
+;;; Utf8 helpers for sync_codec_test.aln.
+
+(module sync_codec_cases.utf8
+  (export g-utf8)
+  (import sync_fixtures :as f)
+  (import sync_codec_cases.wire_helpers :only (push-text req-code u8))
+
+
+  ;; A text cell gets this code with `tail` after ASCII prefixes of every length 0..17, also with more ASCII behind it.
+  (def- text-tail ((name str) (want i64) (pre str) (tail str)) -> bool
+    (or (fx> (len pre) 17)
+        (let ((go (lambda ((s str)) -> i64 (req-code (push-text 4 (len s) s)))))
+          (and (f/want name want (go (cat pre tail))) (f/want name want (go (cat pre tail "ascii-suffix-after")))
+               (text-tail name want (cat pre "a") tail)))))
+
+  ;; Group 6: valid and malformed UTF-8.
+  (def g-utf8 () -> bool
+    (and (f/want "empty text" 0 (req-code (push-text 4 0 ""))) (text-tail "ASCII" 0 "" "z")
+         (text-tail "two bytes" 0 "" (cat (u8 195) (u8 169)))
+         (text-tail "four bytes" 0 "" (cat (u8 240) (u8 159) (u8 152) (u8 128)))
+         (text-tail "lone continuation" 6 "" (u8 128)) (text-tail "0xFF" 6 "" (u8 255))
+         (text-tail "overlong" 6 "" (cat (u8 192) (u8 128)))
+         (text-tail "surrogate" 6 "" (cat (u8 237) (u8 160) (u8 128)))
+         (f/want "lead byte at the end" 6 (req-code (push-text 4 8 (cat "abcdefg" (u8 195)))))))
+
+)

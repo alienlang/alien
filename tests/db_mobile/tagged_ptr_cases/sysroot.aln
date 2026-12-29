@@ -1,0 +1,44 @@
+;;; Sysroot helpers for tagged_ptr_test.aln.
+
+(module tagged_ptr_cases.sysroot
+  (export find-sysroot link-root startup-dir)
+  (import sh :as sh)
+  (import str :as s)
+
+
+  ;; Locate the host CRT startup objects together in a conventional library directory.
+  (def startup-dir ((dirs (list str))) -> (? str) !fs-ro
+    (cond ((null dirs) nil)
+          ((and (sh/file-p (sh/path-join (car dirs) "crt1.o"))
+                (sh/file-p (sh/path-join (car dirs) "crti.o"))
+                (sh/file-p (sh/path-join (car dirs) "crtn.o")))
+           (car dirs))
+          (t (startup-dir (cdr dirs)))))
+
+  ;; True when dir holds every named file.
+  (def- has-all ((dir str) (names (list str))) -> bool !fs-ro
+    (or (null names)
+        (and (sh/file-p (sh/path-join dir (car names))) (has-all dir (cdr names)))))
+
+  ;; The first of root's lib and usr/lib that holds every named file.
+  (def- lib-with ((root str) (names (list str))) -> (? str) !fs-ro
+    (let ((a (sh/path-join root "lib")) (b (sh/path-join root "usr/lib")))
+      (cond ((has-all a names) a) ((has-all b names) b) (t nil))))
+
+  ;; The first usable AArch64 sysroot as (root crt-dir runtime-dir), or nil.
+  (def find-sysroot ((roots (list str))) -> (list str) !fs-ro
+    (if (null roots) nil
+      (let ((crt (lib-with (car roots) (list "crt1.o" "crti.o" "crtn.o" "libc.so")))
+            (run (lib-with (car roots) (list "ld-linux-aarch64.so.1" "libc.so.6"))))
+        (if (or (null crt) (null run)) (find-sysroot (cdr roots)) (list (car roots) crt run)))))
+
+  ;; The --sysroot value for the linker, which prepends it to the absolute paths
+  ;; in the libc.so script. Debian's cross libc already names the full installed
+  ;; path there, so prepending root would double it: use / for that layout.
+  (def link-root ((root str) (crt str) (run str)) -> str (!fs-ro !exec)
+    (let* ((txt (read-file (sh/path-join crt "libc.so")))
+           (r (sh/exec-cmd (list "realpath" run) ""))
+           (real (if (fx= (at r 0) 0) (s/trim (at r 1)) run)))
+      (if (or (s/contains txt (cat run "/")) (s/contains txt (cat real "/"))) "/" root)))
+
+)

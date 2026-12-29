@@ -1,0 +1,44 @@
+;;; Entry helpers for tagged_ptr_test.aln.
+
+(import sh :as sh)
+(import str :as s)
+(import tagged_ptr_cases.sysroot :only (startup-dir))
+(import tagged_ptr_cases.native :only (check-wasm run-native))
+(import tagged_ptr_cases.cross :only (check-a64-emu))
+
+;; Locate the Alien checkout root containing the core leaf.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/adm_core_leaf_s.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Build and run the suite for the host target, when the linker, loader and CRT are present.
+(def- check-native ((root str) (wd str) (arch str)) -> bool (!io !fs !fs-ro !exec)
+  (if (not (or (equal arch "Linux x86_64") (equal arch "Linux aarch64")))
+    (progn (print (cat "[SKIP] tagged_ptr native run: Linux host required (detected " arch ")")) t)
+    (let* ((a64 (equal arch "Linux aarch64")) (ld (or (sh/which "ld") (sh/which "ld.lld")))
+           (glibc (if a64 "/lib/ld-linux-aarch64.so.1" "/lib64/ld-linux-x86-64.so.2"))
+           (musl (if a64 "/lib/ld-musl-aarch64.so.1" "/lib/ld-musl-x86_64.so.1"))
+           (loader (if (sh/file-p glibc) glibc musl))
+           (multiarch (if a64 "/usr/lib/aarch64-linux-gnu" "/usr/lib/x86_64-linux-gnu"))
+           (crt (startup-dir (list multiarch "/usr/lib64" "/usr/lib" "/lib64" "/lib"))))
+      (if (or (null ld) (null crt) (not (sh/file-p loader)))
+        (progn (print "[SKIP] tagged_ptr native run: linker, dynamic loader, or CRT startup files not found") t)
+        (run-native root wd ld crt loader (if a64 "aarch64-linux" "x86-64-linux"))))))
+
+;; Run the wasm32 object checks and the native tagged-pointer suite.
+(def- run () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (find-root (if (null script) nil (sh/dirname script))) (find-root (sh/cwd))))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond
+      ((null root) (progn (print-err "[FAIL] tagged_ptr: run from the Alien checkout") 1))
+      (t (sh/with-temp-dir "adm-tagged-ptr"
+           (lambda ((wd str))
+             (if (and (check-wasm root wd) (check-a64-emu root wd) (check-native root wd arch)) 0 1)))))))
+
+;; Entry point; the runner reads the printed result.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((rc (run))) (print rc) rc))

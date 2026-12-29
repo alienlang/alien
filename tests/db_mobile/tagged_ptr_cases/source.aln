@@ -1,0 +1,23 @@
+;;; Source helpers for tagged_ptr_test.aln.
+
+(module tagged_ptr_cases.source
+  (export driver-src)
+  (import tagged_ptr_cases.core_source :only (driver-src-a))
+  (import tagged_ptr_cases.fork_source :only (driver-src-fork))
+  (import tagged_ptr_cases.checks_source :only (driver-src-shell))
+  (import tagged_ptr_cases.codec_source :only (driver-src-codecs))
+  (import tagged_ptr_cases.entry_source :only (driver-src-entry))
+
+
+  ;; Shell-leaf and codec check source, in its original order.
+  (def- driver-src-checks ((x86 bool)) -> str
+    (cat (driver-src-shell x86) (driver-src-codecs)))
+
+  ;; Part B of the driver: the shell-leaf and host-codec checks, the run entry, and main.
+  (def- driver-src-b ((x86 bool)) -> str
+    (cat (driver-src-checks x86) (driver-src-entry x86)))
+
+  ;; The full driver source for the host target.
+  (def driver-src ((x86 bool)) -> str (cat (driver-src-a) (driver-src-fork x86) (driver-src-b x86)))
+
+)
