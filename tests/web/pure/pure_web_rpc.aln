@@ -1,0 +1,125 @@
+;;; tests/web/pure/pure_web_rpc.aln -- pure_web_rpc helper for pure_web_test.
+
+(module pure_web_rpc
+  (export test-rpc-and-alnr)
+  (import result :as res)
+  (import deflate :as deflate)
+  (import query.graphql :as gql)
+  (import acr_proto :as pb)
+  (import web.types :as wt)
+  (import web.aln_rpc :as alnr)
+  (import web.rpc_dsl :as rpc)
+  (import pure_web_middleware :only (fixture-req))
+  (import web_unit_helpers :only (chk))
+
+
+  (rpc/defmsg DemoReq (id i64) (name str) (flag bool))
+
+
+  ;; 5. ALNR v1 framing, DRAINING_EARLY, ABV1 61-bit/budget/inflate-bomb, OpenAPI, JSON-RPC, gRPC, GraphQL.
+  (def test-rpc-and-alnr () -> bool
+    (let* (;; ALNR v1 DRAINING_EARLY state machine
+           (st0 (alnr/alnr-stream-new 1 nil 2 100 2 100))
+           (st1 (match (alnr/alnr-stream-on-server-frame st0 2 1 10) ((res/Ok s) s) ((res/Err _) (error "st1"))))
+           (st2 (match (alnr/alnr-stream-on-client-frame st1 4 0 50) ((res/Ok s) s) ((res/Err _) (error "st2"))))
+           ;; Exceeding previously granted C->S credit during DRAINING_EARLY must fail!
+           (st-over (alnr/alnr-stream-on-client-frame st2 4 0 80))
+           (st3 (match (alnr/alnr-stream-on-client-frame st2 5 1 0) ((res/Ok s) s) ((res/Err _) (error "st3"))))
+           ;; Negative body-len credit inflation, CANCEL on CLOSED, STREAM_END without FIN, invalid server/client flags, negative HTTP rec offset, RESP_OK credit cap
+           (st-neg (alnr/alnr-stream-on-client-frame st2 4 0 -10))
+           (st-end-nofin (alnr/alnr-stream-on-client-frame st2 5 0 0))
+           (st-cli-badfl (alnr/alnr-stream-on-client-frame st2 4 2 4))
+           (st-srv-end-nofin (alnr/alnr-stream-on-server-frame st0 5 0 0))
+           (st-srv-can-fl (alnr/alnr-stream-on-server-frame st0 6 1 0))
+           (st-srv-err-fl (alnr/alnr-stream-on-server-frame st0 3 3 0))
+           (st-srv-badfl (alnr/alnr-stream-on-server-frame st0 4 2 4))
+           (st-cancel-closed (alnr/alnr-stream-on-client-frame st3 6 0 0))
+           (rec-neg-off (alnr/alnr-decode-http-stream-rec (alnr/alnr-encode-http-stream-rec 4 "hi") -1 1024))
+           (ro-huge-cred (alnr/alnr-decode-resp-ok (cat (bytes-u32 999999) (bytes-u32 4096) (bytes-byte 0) (bytes-byte 0) (bytes-u32 0))))
+           (bad-utf8-goaway (alnr/alnr-encode-goaway 1 0 (cat (bytes-byte 255) (bytes-byte 254))))
+           ;; HAS_DEADLINE=0 with nonzero deadline must fail closed
+           (bad-dl (alnr/alnr-encode-req-open (alnr/make-alnrreqopen 1 1 99 500 1 4096 nil "") nil))
+           ;; ABV1 61-bit i61 boundaries + out-of-range bits 60..63 rejection
+           (min-b (strbuf-to-str (alnr/abv-enc-i61! (strbuf-new 8) -1152921504606846976)))
+           (max-b (strbuf-to-str (alnr/abv-enc-i61! (strbuf-new 8) 1152921504606846975)))
+           ;; Craft illegal 64-bit value with top byte 0x10 (bits 60..63 = 0001 != 0000/1111)
+           (oob-b (cat (bytes-u32 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 16)))
+           ;; Pre-alloc i64-vec count DoS rejection (claims 1000000 items in 4 bytes)
+           (dos-vec (bytes-u32 1000000))
+           ;; Incremental 20x deflate bomb rejection: 100 KiB of zeros compresses to ~120 B (>800x ratio!)
+           (z100k (make-zeros 102400 (strbuf-new 102400)))
+           (comp-bomb (deflate/deflate-compress z100k))
+           (bomb-rej (alnr/abv-decompress-bounded comp-bomb 4194304))
+           ;; RpcCode exact gRPC 0..16 parity check
+           (codes-ok (and (equal (wt/rpc-code-name 11) "OUT_OF_RANGE")
+                          (equal (wt/rpc-code-name 12) "UNIMPLEMENTED")
+                          (equal (wt/rpc-code-name 13) "INTERNAL")
+                          (equal (wt/rpc-code-name 14) "UNAVAILABLE")
+                          (equal (wt/rpc-code-name 15) "DATA_LOSS")
+                          (equal (wt/rpc-code-name 16) "UNAUTHENTICATED")
+                          (equal (wt/rpc-code-name 17) "SCHEMA_MISMATCH")
+                          (fx= (wt/rpc-code-to-http 17) 412)))
+           ;; Projections: JSON-RPC 2.0 duplicate key rejection, gRPC 5B frame, GraphQL depth limit, OpenAPI 3.1
+           (env0 (wt/make-reqenv 0 0 "" nil "" ""))
+           (svc (match (rpc/rpc-service-build "alien.test.v1" "Echo"
+                         (list (rpc/make-rpcmethod 1 "ping" (rpc/RpcUnary) (rpc/AuthRead) 1000 t
+                                 (lambda ((p str) (e wt/ReqEnv)) -> (res/Result str rpc/RpcErr) (res/Ok "{\"ok\":true}")))))
+                  ((res/Ok s) s) ((res/Err _) (error "svc"))))
+           (oa (alnr/openapi-render-service (rpc/rpcservice-meta svc)))
+           (jrpc-dup (rpc/rpc-dispatch-jsonrpc svc "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"method\":\"ping\",\"id\":1}" env0))
+           (jrpc-ok (rpc/rpc-dispatch-jsonrpc svc "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":7}" env0))
+           (gf-in (match (pb/grpc-encode-frame nil "hi") ((res/Ok f) f) ((res/Err _) "")))
+           (grpc-out (rpc/rpc-dispatch-grpc-frame svc "ping" gf-in env0))
+           (gql-deep (rpc/rpc-dispatch-graphql-guarded "{ a { b { c { d { e } } } } }" 2 100
+                       (lambda ((d gql/GqlDoc) (a gql/GqlAnalysis)) -> (res/Result str rpc/RpcErr) (res/Ok "{}"))))
+           ;; Duplicate Content-Type / x-alien-schema-hash must fail closed (415 / 412)
+           (r-jrpc-dup-ct (rpc/rpc-dispatch-json-http svc "ping"
+                            (fixture-req "POST" "/rpc/ping"
+                              (list (cons "content-type" "application/json") (cons "content-type" "text/plain"))
+                              (wt/ReqBytes "{}")) env0))
+           (sh-ok (str (rpc/rpcservice-schema-hash svc)))
+           (r-alnr-dup-ct (rpc/rpc-dispatch-alnr-http svc "ping"
+                            (fixture-req "POST" "/rpc/ping"
+                              (list (cons "content-type" "application/x-alien-rpc") (cons "content-type" "text/plain")
+                                    (cons "x-alien-schema-hash" sh-ok)) (wt/ReqBytes "")) env0))
+           (r-alnr-dup-sh (rpc/rpc-dispatch-alnr-http svc "ping"
+                            (fixture-req "POST" "/rpc/ping"
+                              (list (cons "content-type" "application/x-alien-rpc")
+                                    (cons "x-alien-schema-hash" sh-ok) (cons "x-alien-schema-hash" "0")) (wt/ReqBytes "")) env0))
+           ;; defmsg roundtrip
+           (dm-b (demoreq-abv-encode (make-demoreq 99 "ok" t))))
+      (and (chk "alnr-draining-early-state" (match (alnr/streamtrack-state st1) ((alnr/StDrainingEarly) t) (_ nil)))
+           (chk "alnr-draining-early-credit-enforce" (match st-over ((res/Err _) t) (_ nil)))
+           (chk "alnr-draining-early-closed" (match (alnr/streamtrack-state st3) ((alnr/StClosed) t) (_ nil)))
+           (chk "alnr-neg-body-len-reject" (match st-neg ((res/Err _) t) (_ nil)))
+           (chk "alnr-stream-end-nofin-reject" (match st-end-nofin ((res/Err _) t) (_ nil)))
+           (chk "alnr-cli-data-bad-flags-reject" (match st-cli-badfl ((res/Err _) t) (_ nil)))
+           (chk "alnr-srv-stream-end-nofin-reject" (match st-srv-end-nofin ((res/Err _) t) (_ nil)))
+           (chk "alnr-srv-cancel-nonzero-flags-reject" (match st-srv-can-fl ((res/Err _) t) (_ nil)))
+           (chk "alnr-srv-resp-err-bad-flags-reject" (match st-srv-err-fl ((res/Err _) t) (_ nil)))
+           (chk "alnr-srv-data-bad-flags-reject" (match st-srv-badfl ((res/Err _) t) (_ nil)))
+           (chk "alnr-cancel-closed-reject" (match st-cancel-closed ((res/Err _) t) (_ nil)))
+           (chk "alnr-http-rec-neg-off-reject" (match rec-neg-off ((res/Err _) t) (_ nil)))
+           (chk "alnr-resp-ok-credit-cap-reject" (match ro-huge-cred ((res/Err _) t) (_ nil)))
+           (chk "alnr-goaway-bad-utf8-reject" (match bad-utf8-goaway ((res/Err _) t) (_ nil)))
+           (chk "alnr-has-deadline-0-reject" (match bad-dl ((res/Err _) t) (_ nil)))
+           (chk "abv-i61-min" (match (alnr/abv-dec-i61 min-b (alnr/abv-budget-new min-b)) ((res/Ok p) (fx= (car p) -1152921504606846976)) (_ nil)))
+           (chk "abv-i61-max" (match (alnr/abv-dec-i61 max-b (alnr/abv-budget-new max-b)) ((res/Ok p) (fx= (car p) 1152921504606846975)) (_ nil)))
+           (chk "abv-i61-oob-reject" (match (alnr/abv-dec-i61 oob-b (alnr/abv-budget-new oob-b)) ((res/Err _) t) (_ nil)))
+           (chk "abv-dos-vec-reject" (match (alnr/abv-dec-i64-vec dos-vec (alnr/abv-budget-new dos-vec) 1000000) ((res/Err _) t) (_ nil)))
+           (chk "abv-deflate-20x-bomb-reject" (match bomb-rej ((res/Err _) t) (_ nil)))
+           (chk "rpc-code-grpc-parity" codes-ok)
+           (chk "openapi-31" (fx>= (string-find oa "\"openapi\":\"3.1.0\"" 0) 0))
+           (chk "jsonrpc-dup-reject" (fx>= (string-find jrpc-dup "-32700" 0) 0))
+           (chk "jsonrpc-ok" (fx>= (string-find jrpc-ok "\"id\":7" 0) 0))
+           (chk "grpc-frame-ok" (and (fx= (car grpc-out) 0) (fx> (len (cdr grpc-out)) 5)))
+           (chk "graphql-depth-reject" (match gql-deep ((res/Err e) (fx= (rpc/rpcerr-code e) (wt/RPC-RESOURCE-EXHAUSTED))) (_ nil)))
+           (chk "rpc-json-dup-ct-415" (fx= (wt/webresp-status r-jrpc-dup-ct) 415))
+           (chk "rpc-alnr-dup-ct-415" (fx= (wt/webresp-status r-alnr-dup-ct) 415))
+           (chk "rpc-alnr-dup-schema-hash-412" (fx= (wt/webresp-status r-alnr-dup-sh) 412))
+           (chk "defmsg-bytes" (fx> (len dm-b) 10)))))
+
+  ;; Build an n-byte string of zero bytes into !strbuf for deflate bomb testing.
+  (def- make-zeros ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (make-zeros (fx- n 1) (strbuf-push-byte! sb 0))))
+)

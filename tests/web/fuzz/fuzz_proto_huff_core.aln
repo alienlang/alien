@@ -1,0 +1,84 @@
+;;; tests/web/fuzz/fuzz_proto_huff_core.aln -- fuzz_proto_huff_core helper for fuzz_proto_huff_test.
+
+(module fuzz_proto_huff_core
+  (export chk rnd gen-bytes rep-byte rep-str set-byte flip-bit err-p ok-p find-hdr count-hdr-prefix mkreq env0)
+  (import result :as res)
+  (import web.types :as wt)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 0. Shared helpers: assertion, deterministic PRNG, byte-string builders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fail loudly with the failing property label so a fuzz regression is immediately attributable.
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " label))))
+
+  ;; Advance a nonzero 32-bit xorshift PRNG state (deterministic, overflow-free on 61-bit fixnums).
+  (def rnd ((s i64)) -> i64
+    (let* ((x0 (fxand s 4294967295))
+           (x1 (fxxor x0 (fxand (fxshl x0 13) 4294967295)))
+           (x2 (fxxor x1 (fxshr x1 17)))
+           (x3 (fxxor x2 (fxand (fxshl x2 5) 4294967295))))
+      (if (fx= x3 0) 2463534242 x3)))
+
+  ;; Map one PRNG draw to a byte: mode 0 uniform, mode 1 Huffman-rare (0x00..0x1f, 0x7f..0xff), mode 2 printable ASCII.
+  (def- pick-byte ((r i64) (mode i64)) -> i64
+    (cond
+      ((fx= mode 1) (if (fx= (fxand r 1) 0) (fxand (fxshr r 1) 31) (fx+ 127 (fxmod (fxshr r 1) 129))))
+      ((fx= mode 2) (fx+ 32 (fxmod (fxshr r 3) 95)))
+      (t (fxand (fxshr r 7) 255))))
+
+  ;; Generate n PRNG bytes in the given mode, returning (bytes . next-seed).
+  (def gen-bytes ((s i64) (n i64) (mode i64) (sb !strbuf)) -> (pair str i64)
+    (if (fx<= n 0)
+      (cons (strbuf-to-str sb) s)
+      (let ((s1 (rnd s)))
+        (gen-bytes s1 (fx- n 1) mode (strbuf-push-byte! sb (pick-byte s1 mode))))))
+
+  ;; Build n copies of byte b.
+  (def rep-byte ((b i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+  ;; Build n concatenated copies of s.
+  (def rep-str ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; Replace byte i of s with b.
+  (def set-byte ((s str) (i i64) (b i64)) -> str
+    (cat (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) (len s))))
+
+  ;; XOR bit `bit` (0 = least significant) into byte i of s.
+  (def flip-bit ((s str) (i i64) (bit i64)) -> str
+    (set-byte s i (fxxor (byte s i) (fxshl 1 bit))))
+
+  ;; True iff a Result is Err.
+  (def (err-p a b) ((r (res/Result a b))) -> bool
+    (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+  ;; True iff a Result is Ok.
+  (def (ok-p a b) ((r (res/Result a b))) -> bool
+    (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+  ;; Lookup the first response header matching lowercase lk.
+  (def find-hdr ((hs (list (pair str str))) (lk str)) -> (? str)
+    (cond
+      ((null hs) nil)
+      ((equal (wt/ascii-lower (car (car hs))) lk) (cdr (car hs)))
+      (t (find-hdr (cdr hs) lk))))
+
+  ;; Count response headers whose lowercase name starts with pfx.
+  (def count-hdr-prefix ((hs (list (pair str str))) (pfx str) (n i64)) -> i64
+    (if (null hs)
+      n
+      (let ((lk (wt/ascii-lower (car (car hs)))))
+        (count-hdr-prefix (cdr hs) pfx (if (and (fx>= (len lk) (len pfx)) (string-eq-at lk 0 pfx)) (fx+ n 1) n)))))
+
+  ;; Build a plain H1 request with the given method and header list.
+  (def mkreq ((method str) (hs (list (pair str str)))) -> wt/WebReq
+    (wt/make-webreq (wt/ProtoH1) method "/" "" "" hs #() (wt/ReqEmpty) "" "" 0 ""))
+
+  ;; Default unauthenticated request environment with a valid CSP nonce and trusted wall clock 1000.
+  (def env0 () -> wt/ReqEnv
+    (wt/make-reqenv 1000 1000000 "AbCdEfGhIjKlMnOpQrStUvWx" nil "" ""))
+)

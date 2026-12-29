@@ -1,0 +1,121 @@
+;;; tests/web/fuzz/fuzz_proto_huff_mime.aln -- fuzz_proto_huff_mime helper for fuzz_proto_huff_test.
+
+(module fuzz_proto_huff_mime
+  (export test-graphql hdr-diff-loop test-mime-smuggling test-status-validation)
+  (import result :as res)
+  (import query.graphql :as gql)
+  (import web.types :as wt)
+  (import web.rpc_dsl :as rpc)
+  (import fuzz_proto_huff_core :only (chk rnd gen-bytes rep-byte rep-str err-p ok-p))
+
+
+  ;; Run a GraphQL document through the guarded dispatcher (depth 6, complexity 50) returning the outcome code (0 = resolved).
+  (def- gql-code ((q str)) -> i64
+    (match (rpc/rpc-dispatch-graphql-guarded q 6 50
+             (lambda ((d gql/GqlDoc) (a gql/GqlAnalysis)) -> (res/Result str rpc/RpcErr) (res/Ok "{}")))
+      ((res/Ok _) 0)
+      ((res/Err e) (rpc/rpcerr-code e))))
+
+  ;; GraphQL depth/alias/fragment bombs and malformed documents are rejected before the resolver runs.
+  (def test-graphql () -> bool
+    (let* ((deep (cat (rep-str "{a" 2000 (strbuf-new 4000)) (rep-str "}" 2000 (strbuf-new 2000))))
+           (d7 (cat (rep-str "{a" 7 (strbuf-new 14)) (rep-str "}" 7 (strbuf-new 7))))
+           (aliases (cat "{" (rep-str "x: a " 3000 (strbuf-new 15000)) "}"))
+           (cyc "fragment A on Q { ...B } fragment B on Q { ...A } { ...A }")
+           (self-cyc "fragment A on Q { a ...A } { ...A }"))
+      (and (chk "gql-simple-ok" (fx= (gql-code "{ a { b } }") 0))
+           (chk "gql-depth7-exceeds-6" (not (fx= (gql-code d7) 0)))
+           (chk "gql-depth-bomb" (not (fx= (gql-code deep) 0)))
+           (chk "gql-alias-bomb" (not (fx= (gql-code aliases) 0)))
+           (chk "gql-fragment-cycle" (not (fx= (gql-code cyc) 0)))
+           (chk "gql-fragment-self-cycle" (not (fx= (gql-code self-cyc) 0)))
+           (chk "gql-empty" (not (fx= (gql-code "") 0)))
+           (chk "gql-unclosed" (not (fx= (gql-code "{ a { b }") 0)))
+           (chk "gql-garbage" (not (fx= (gql-code "\x00\xff}{") 0))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Header / MIME / asset / numeric validation fuzzers (web.types)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Independent reference: RFC 9110 tchar membership.
+  (def- ref-tchar-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+        (fx>= (string-find "!#$%&'*+-.^_`|~" (bytes-byte b) 0) 0)))
+
+  ;; Independent reference: every byte of s[i..n) satisfies pred-kind (0 = tchar, 1 = safe header value byte).
+  (def- ref-all-p ((s str) (i i64) (n i64) (kind i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((b (byte s i))
+             (ok (if (fx= kind 0) (ref-tchar-p b) (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (fx>= b 128)))))
+        (and ok (ref-all-p s (fx+ i 1) n kind)))))
+
+  ;; Differential fuzz: valid-header-name-p / valid-header-val-p must agree with the independent reference on PRNG strings.
+  (def hdr-diff-loop ((i i64) (iters i64) (s i64)) -> bool
+    (if (fx>= i iters)
+      t
+      (let* ((s1 (rnd s))
+             (n (fxmod (fxshr s1 4) 24))
+             (g (gen-bytes s1 n (fxmod i 3) (strbuf-new n)))
+             (x (car g))
+             (want-name (and (fx> n 0) (ref-all-p x 0 n 0)))
+             (want-val (ref-all-p x 0 n 1)))
+        (and (chk "hdr-name-differential" (equal (wt/valid-header-name-p x) want-name))
+             (chk "hdr-val-differential" (equal (wt/valid-header-val-p x) want-val))
+             (hdr-diff-loop (fx+ i 1) iters (rnd (cdr g)))))))
+
+  ;; True iff a RespBytes response with these headers fails safe-sink validation.
+  (def- sink-rejects-p ((hs (list (pair str str)))) -> bool
+    (err-p (wt/validate-resp-headers (wt/make-webresp 200 hs nil (wt/RespBytes "<script>alert(1)</script>") nil))))
+
+  ;; RespBytes MIME smuggling corpus: active types in any spelling, duplicates, malformed, and CTL/OWS-laden headers.
+  (def test-mime-smuggling () -> bool
+    (let ((ct (lambda ((v str)) -> (list (pair str str)) (list (cons "content-type" v)))))
+      (and (chk "mime-upper-html" (sink-rejects-p (funcall ct "TEXT/HTML; charset=utf-8")))
+           (chk "mime-ows-html" (sink-rejects-p (funcall ct "  text/html  ")))
+           (chk "mime-tab-html" (sink-rejects-p (funcall ct "text/html\t;q=1")))
+           (chk "mime-svg" (sink-rejects-p (funcall ct "image/svg+xml")))
+           (chk "mime-mixed-replace" (sink-rejects-p (funcall ct "multipart/x-mixed-replace; boundary=x")))
+           (chk "mime-xhtml" (sink-rejects-p (funcall ct "Application/XHTML+XML")))
+           (chk "mime-xsl" (sink-rejects-p (funcall ct "text/xsl")))
+           (chk "mime-vendor-xml" (sink-rejects-p (funcall ct "application/vnd.evil+xml")))
+           (chk "mime-xml-upper-suffix" (sink-rejects-p (funcall ct "application/atom+XML")))
+           (chk "mime-comma-list" (sink-rejects-p (funcall ct "text/plain, text/html")))
+           (chk "mime-empty" (sink-rejects-p (funcall ct "")))
+           (chk "mime-no-subtype" (sink-rejects-p (funcall ct "text/")))
+           (chk "mime-no-slash" (sink-rejects-p (funcall ct "html")))
+           (chk "mime-space-in-type" (sink-rejects-p (funcall ct "text/ html")))
+           (chk "mime-dup-ct" (sink-rejects-p (list (cons "content-type" "text/plain") (cons "Content-Type" "text/plain"))))
+           (chk "mime-dup-ct-html" (sink-rejects-p (list (cons "content-type" "text/plain") (cons "CONTENT-TYPE" "text/html"))))
+           (chk "mime-missing-ct" (sink-rejects-p (list (cons "x-a" "b"))))
+           (chk "hdr-crlf-value" (sink-rejects-p (list (cons "content-type" "text/plain") (cons "x-a" "b\r\nset-cookie: s=1"))))
+           (chk "hdr-lf-value" (sink-rejects-p (list (cons "content-type" "text/plain") (cons "x-a" "b\nc"))))
+           (chk "hdr-nul-value" (sink-rejects-p (list (cons "content-type" (cat "text/plain" (bytes-byte 0))))))
+           (chk "hdr-del-value" (sink-rejects-p (list (cons "content-type" "text/plain") (cons "x-a" (cat "b" (bytes-byte 127))))))
+           (chk "hdr-space-name" (sink-rejects-p (list (cons "content-type" "text/plain") (cons "x a" "b"))))
+           (chk "hdr-colon-name" (sink-rejects-p (list (cons "content-type" "text/plain") (cons "x:a" "b"))))
+           (chk "hdr-trailing-space-ct-name" (sink-rejects-p (list (cons "content-type " "text/html"))))
+           (chk "hdr-empty-name" (sink-rejects-p (list (cons "content-type" "text/plain") (cons "" "b"))))
+           (chk "hdr-ctl-name" (sink-rejects-p (list (cons "content-type" "text/plain") (cons (cat "x" (bytes-byte 1)) "b"))))
+           (chk "hdr-oversize-value" (sink-rejects-p (list (cons "content-type" "text/plain") (cons "x-a" (rep-byte 65 8193 (strbuf-new 8193))))))
+           (chk "mime-plain-ok" (not (sink-rejects-p (funcall ct "text/plain; charset=utf-8"))))
+           (chk "mime-json-ok" (not (sink-rejects-p (funcall ct "application/json"))))
+           (chk "mime-raw-unsafe-optin-ok" (ok-p (wt/validate-resp-headers (wt/resp-raw-html-unsafe 200 "<p>x</p>")))))))
+
+  ;; Final-status validation: 1xx and out-of-range statuses can never be emitted as a final response.
+  (def test-status-validation () -> bool
+    (let ((v (lambda ((st i64)) -> bool (ok-p (wt/validate-resp-headers (wt/resp-text st "x"))))))
+      (and (chk "status-101-rejected" (not (funcall v 101)))
+           (chk "status-100-rejected" (not (funcall v 100)))
+           (chk "status-0-rejected" (not (funcall v 0)))
+           (chk "status-negative-rejected" (not (funcall v -200)))
+           (chk "status-600-rejected" (not (funcall v 600)))
+           (chk "status-huge-rejected" (not (funcall v 1000000)))
+           (chk "status-200-ok" (funcall v 200))
+           (chk "status-599-ok" (funcall v 599))
+           (chk "status-204-empty-ok" (ok-p (wt/validate-resp-headers (wt/resp-empty 204))))
+           (chk "status-asset-101-rejected"
+             (match (wt/verified-asset-create "/srv" "/a.css" "text/css" 1 "e" nil)
+               ((res/Ok a) (err-p (wt/validate-asset-resp-headers (wt/resp-asset-id 101 "a") a)))
+               ((res/Err _) nil))))))
+)

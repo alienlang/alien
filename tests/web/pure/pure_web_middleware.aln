@@ -1,0 +1,159 @@
+;;; tests/web/pure/pure_web_middleware.aln -- pure_web_middleware helper for pure_web_test.
+
+(module pure_web_middleware
+  (export fixture-req test-middleware)
+  (import result :as res)
+  (import webauth :as webauth)
+  (import web.types :as wt)
+  (import web.mw :as mw)
+  (import web_unit_helpers :only (chk find-resp-hdr repeat-into))
+
+
+  ;; Build a request at the pure HTTP/1 seam without query, host or transport metadata.
+  (def fixture-req ((meth str) (path str) (hs (list (pair str str))) (body wt/ReqBody)) -> wt/WebReq
+    (wt/make-webreq (wt/ProtoH1) meth path "" "" hs #() body "" "" 0 ""))
+
+  ;; Build a bodyless request for the middleware fixtures.
+  (def- empty-req ((meth str) (path str) (hs (list (pair str str)))) -> wt/WebReq
+    (fixture-req meth path hs (wt/ReqEmpty)))
+
+  ;; 4. Middleware: CORS, CSP+form-action, JWT pinned alg, __Host- AEAD cookies, 3-check CSRF, BREACH guard.
+  (def test-middleware () -> bool
+    (let* ((env0 (wt/make-reqenv 1000 1000000 "AbCdEfGhIjKlMnOpQrStUvWx" nil "" ""))
+           (env-auth (wt/make-reqenv 1000 1000000 "AbCdEfGhIjKlMnOpQrStUvWx" t "alice" "t1"))
+           (base-h (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                     (wt/resp-text 200 (cat "hello-world-repeated-repeated-repeated-payload-"
+                                            "hello-world-repeated-repeated-repeated-payload-"
+                                            "hello-world-repeated-repeated-repeated-payload-"
+                                            "hello-world-repeated-repeated-repeated-payload-"))))
+           ;; CORS fail-closed on * + credentials
+           (bad-cors (mw/cors-cfg-build (list "*") "GET" "content-type" t 60))
+           ;; Security headers include form-action 'self' & CSP nonce
+           (sec-h (funcall (mw/mw-security-headers t) base-h))
+           (sec-r (funcall sec-h (empty-req "GET" "/" nil) env0))
+           (csp-hdr (find-resp-hdr (wt/webresp-headers sec-r) "content-security-policy"))
+           ;; AEAD __Host- cookie seal + open + wrong-host AAD reject
+           (k32 "0123456789abcdef0123456789abcdef")
+           (ccfg (mw/make-cookiecfg "sid" "k1" (put (map) "k1" k32) "app.example.com" t 3600 "Lax"))
+           (ccfg-wrong (mw/make-cookiecfg "sid" "k1" (put (map) "k1" k32) "evil.example.com" t 3600 "Lax"))
+           (sealed (mw/cookie-seal ccfg "123456789012" "uid=alice" 1000))
+           (cookie-ok
+             (match sealed
+               ((res/Err _) nil)
+               ((res/Ok sc)
+                (let* ((eqp (bytes-find-byte sc 0 61))
+                       (sem (bytes-find-byte sc eqp 59))
+                       (tok (sub sc (fx+ eqp 1) sem))
+                       (o1 (mw/cookie-open ccfg tok 2000))
+                       (o2 (mw/cookie-open ccfg-wrong tok 2000))
+                       (o-exp (mw/cookie-open ccfg tok 4600))
+                       (o-overflow (mw/cookie-seal ccfg "123456789013" "uid=alice" 576460752303419890))
+                       (o-limit (mw/cookie-seal ccfg "123456789014" "uid=alice" 576460752303419889)))
+                  (and (string-eq-at sc 0 "__Host-sid=")
+                       (match o1 ((res/Ok v) (equal v "uid=alice")) (_ nil))
+                       (match o2 ((res/Err _) t) (_ nil))
+                       (match o-exp ((res/Err _) t) (_ nil))
+                       (match o-overflow ((res/Err _) t) (_ nil))
+                       (match o-limit
+                         ((res/Ok sc2)
+                          (let ((tok2 (sub sc2 11 (bytes-find-byte sc2 11 59))))
+                            (match (mw/cookie-open ccfg tok2 576460752303423488)
+                              ((res/Ok v) (equal v "uid=alice")) (_ nil))))
+                         (_ nil)))))))
+           ;; 3-check CSRF on POST and custom verbs
+           (csrf-sec "super-secret-csrf-key-32-bytes!!")
+           (mask32 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+           (csrf-tok (match (mw/csrf-make-token csrf-sec "s1" mask32) ((res/Ok tk) tk) ((res/Err _) "")))
+           (csrf-h (funcall (mw/mw-csrf csrf-sec "https://app.example.com" (lambda ((r wt/WebReq)) -> (? str) "s1")) base-h))
+           (r-csrf-nohdr (funcall csrf-h (empty-req "POST" "/x" (list (cons "x-csrf-token" csrf-tok))) env0))
+           (r-csrf-samesite (funcall csrf-h (empty-req "POST" "/x"
+                              (list (cons "sec-fetch-site" "same-site") (cons "origin" "https://app.example.com")
+                                    (cons "x-csrf-token" csrf-tok))) env0))
+           (r-csrf-custom (funcall csrf-h (empty-req "PROPFIND" "/x" nil) env0))
+           (r-csrf-ok (funcall csrf-h (empty-req "POST" "/x"
+                        (list (cons "sec-fetch-site" "same-origin") (cons "origin" "https://app.example.com")
+                              (cons "x-csrf-token" csrf-tok))) env0))
+           ;; BREACH guard: outer gzip(auth(handler)) NEVER compresses Authorization/Cookie requests!
+           (gz-h (funcall (mw/mw-gzip 1) base-h))
+           (gz-req (empty-req "GET" "/" (list (cons "accept-encoding" "gzip"))))
+           (gz-bearer-req (empty-req "GET" "/" (list (cons "accept-encoding" "gzip") (cons "authorization" "Bearer secret"))))
+           (r-gz-pub (funcall gz-h gz-req env0))
+           (r-gz-auth (funcall gz-h gz-req env-auth))
+           (r-gz-bearer (funcall gz-h gz-bearer-req env0))
+           ;; JWT pinned algorithm verification + expired token rejection
+           (jwt-key "my-32-byte-jwt-signing-key-12345")
+           (tok-ok (match (webauth/jwt-sign-hs256 jwt-key "{\"iss\":\"alien\",\"aud\":\"web\",\"sub\":\"alice\",\"iat\":1400,\"exp\":2000}")
+                     ((res/Ok tk) tk) ((res/Err _) "")))
+           (prof (mw/make-jwtprofile (mw/PinHs256) jwt-key "alien" "web" 3600))
+           (prof-wrong-alg (mw/make-jwtprofile (mw/PinHs512) jwt-key "alien" "web" 3600))
+           (sign (lambda ((c str)) -> str (match (webauth/jwt-sign-hs256 jwt-key c) ((res/Ok tk) tk) ((res/Err _) ""))))
+           (tok-early (funcall sign "{\"iss\":\"alien\",\"aud\":\"web\",\"sub\":\"alice\",\"iat\":10,\"exp\":2000}"))
+           (tok-nbf (funcall sign "{\"iss\":\"alien\",\"aud\":\"web\",\"sub\":\"alice\",\"iat\":10,\"nbf\":1600,\"exp\":2000}"))
+           (tok-noexp (funcall sign "{\"iss\":\"alien\",\"aud\":\"web\",\"sub\":\"alice\",\"iat\":10}"))
+           (jwt-h (funcall (mw/mw-jwt-auth prof (lambda ((_s str) (_r wt/WebReq)) -> bool t)) base-h))
+           (cors-ok-cfg (match (mw/cors-cfg-build (list "https://app.example.com") "GET, POST" "content-type" t 60)
+                          ((res/Ok c) c) ((res/Err _) (error "cors-ok-cfg"))))
+           (cors-h (funcall (mw/mw-cors cors-ok-cfg) base-h))
+           (r-cors-dup (funcall cors-h (empty-req "GET" "/"
+                         (list (cons "origin" "https://app.example.com") (cons "origin" "https://evil.example.com"))) env0))
+           (r-cors-pre-dup (funcall cors-h (empty-req "OPTIONS" "/"
+                             (list (cons "origin" "https://app.example.com") (cons "origin" "https://evil.example.com")
+                                   (cons "access-control-request-method" "POST"))) env0))
+           (r-csrf-dup-orig (funcall csrf-h (empty-req "POST" "/x"
+                              (list (cons "origin" "https://app.example.com") (cons "origin" "https://evil.example.com")
+                                    (cons "sec-fetch-site" "same-origin") (cons "x-csrf-token" csrf-tok))) env0))
+           (r-csrf-dup-sfs (funcall csrf-h (empty-req "POST" "/x"
+                             (list (cons "origin" "https://app.example.com") (cons "sec-fetch-site" "same-origin")
+                                   (cons "sec-fetch-site" "cross-site") (cons "x-csrf-token" csrf-tok))) env0))
+           (r-csrf-dup-tok (funcall csrf-h (empty-req "POST" "/x"
+                             (list (cons "origin" "https://app.example.com") (cons "sec-fetch-site" "same-origin")
+                                   (cons "x-csrf-token" csrf-tok) (cons "x-csrf-token" "other"))) env0))
+           (csrf-null-h (funcall (mw/mw-csrf csrf-sec "null" (lambda ((_r wt/WebReq)) -> (? str) "s1")) base-h))
+           (r-csrf-null (funcall csrf-null-h (empty-req "POST" "/x" (list (cons "origin" "null") (cons "x-csrf-token" csrf-tok))) env0))
+           (r-jwt-dup (funcall jwt-h (empty-req "GET" "/"
+                        (list (cons "authorization" (cat "Bearer " tok-ok)) (cons "authorization" "Bearer other")))
+                        (wt/make-reqenv 1500 1500000 "nonce-0123456789abcdef" nil "" "")))
+           (r-gz-multi-deny (funcall gz-h (empty-req "GET" "/" (list (cons "accept-encoding" "gzip") (cons "accept-encoding" "gzip;q=0"))) env0))
+           (r-gz-multi-ok (funcall gz-h (empty-req "GET" "/" (list (cons "accept-encoding" "br") (cons "accept-encoding" "gzip"))) env0))
+           (many-semi (rep-str "a;" 8000))
+           (many-amp (rep-str "a&" 8000))
+           (cookie-big-req (wt/make-webreq (wt/ProtoH1) "GET" "/" (cat many-amp "k=v") ""
+                             (list (cons "cookie" (cat many-semi "target=ok"))) #() (wt/ReqEmpty) "" "" 0 "")))
+      (and (chk "cors-star-cred-reject" (match bad-cors ((res/Err _) t) (_ nil)))
+           (chk "cors-dup-origin-denied" (null (find-resp-hdr (wt/webresp-headers r-cors-dup) "access-control-allow-origin")))
+           (chk "cors-preflight-dup-origin-403" (fx= (wt/webresp-status r-cors-pre-dup) 403))
+           (chk "csp-form-action-self" (and (not (null csp-hdr)) (fx>= (string-find csp-hdr "form-action 'self'" 0) 0)))
+           (chk "cookie-aead-host-aad-exp" cookie-ok)
+           (chk "csrf-missing-headers-403" (fx= (wt/webresp-status r-csrf-nohdr) 403))
+           (chk "csrf-same-site-403" (fx= (wt/webresp-status r-csrf-samesite) 403))
+           (chk "csrf-custom-method-403" (fx= (wt/webresp-status r-csrf-custom) 403))
+           (chk "csrf-valid-200" (fx= (wt/webresp-status r-csrf-ok) 200))
+           (chk "csrf-dup-origin-403" (fx= (wt/webresp-status r-csrf-dup-orig) 403))
+           (chk "csrf-dup-sfs-403" (fx= (wt/webresp-status r-csrf-dup-sfs) 403))
+           (chk "csrf-dup-tok-403" (fx= (wt/webresp-status r-csrf-dup-tok) 403))
+           (chk "csrf-null-origin-403" (fx= (wt/webresp-status r-csrf-null) 403))
+           (chk "jwt-dup-auth-401" (fx= (wt/webresp-status r-jwt-dup) 401))
+           (chk "breach-pub-gzips" (equal (find-resp-hdr (wt/webresp-headers r-gz-pub) "content-encoding") "gzip"))
+           (chk "breach-auth-never-gzips" (null (find-resp-hdr (wt/webresp-headers r-gz-auth) "content-encoding")))
+           (chk "breach-outer-gzip-bearer-never-gzips" (null (find-resp-hdr (wt/webresp-headers r-gz-bearer) "content-encoding")))
+           (chk "gzip-q0-skipped"
+             (null (find-resp-hdr (wt/webresp-headers
+                                    (funcall gz-h (empty-req "GET" "/" (list (cons "accept-encoding" "gzip;q=0"))) env0))
+                     "content-encoding")))
+           (chk "gzip-multi-hdr-q0-wins" (null (find-resp-hdr (wt/webresp-headers r-gz-multi-deny) "content-encoding")))
+           (chk "gzip-multi-hdr-second-ok" (equal (find-resp-hdr (wt/webresp-headers r-gz-multi-ok) "content-encoding") "gzip"))
+           (chk "cookie-linear-scan-ok" (equal (mw/req-cookie-get cookie-big-req "target") "ok"))
+           (chk "query-linear-scan-ok" (equal (wt/req-query-get cookie-big-req "k") "v"))
+           (chk "jwt-pinned-hs256-ok" (match (mw/jwt-profile-verify prof tok-ok 1500) ((res/Ok s) (equal s "alice")) (_ nil)))
+           (chk "jwt-zero-clock-fail-closed" (match (mw/jwt-profile-verify prof tok-ok 0) ((res/Err _) t) (_ nil)))
+           (chk "jwt-expired-rejected" (match (mw/jwt-profile-verify prof tok-ok 2500) ((res/Err _) t) (_ nil)))
+           (chk "jwt-pinned-wrong-alg-rej" (match (mw/jwt-profile-verify prof-wrong-alg tok-ok 1500) ((res/Err _) t) (_ nil)))
+           (chk "jwt-profile-nonpositive-clock" (and (match (mw/jwt-profile-verify prof tok-early 0) ((res/Err _) t) (_ nil))
+                                                      (match (mw/jwt-profile-verify prof tok-early -5) ((res/Err _) t) (_ nil))))
+           (chk "jwt-profile-future-nbf" (match (mw/jwt-profile-verify prof tok-nbf 1500) ((res/Err _) t) (_ nil)))
+           (chk "jwt-profile-missing-exp" (match (mw/jwt-profile-verify prof tok-noexp 1500) ((res/Err _) t) (_ nil))))))
+
+  ;; Build a string repeating piece n times.
+  (def- rep-str ((piece str) (n i64)) -> str
+    (repeat-into piece n (strbuf-new (fx* (len piece) n))))
+)

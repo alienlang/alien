@@ -1,0 +1,159 @@
+;;; tests/web/fuzz/fuzz_proto_huff_cookie.aln -- fuzz_proto_huff_cookie helper for fuzz_proto_huff_test.
+
+(module fuzz_proto_huff_cookie
+  (export cookie-fuzz-loop test-cookie-edges test-cookie-scan csrf-fuzz-loop test-csrf-mw)
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.mw :as mw)
+  (import fuzz_proto_huff_core :only (chk rnd gen-bytes rep-byte set-byte err-p ok-p mkreq env0))
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. AEAD cookie, cookie-header parsing, and CSRF token fuzzers
+  ;; ---------------------------------------------------------------------------
+
+  ;; 32-byte ChaCha20-Poly1305 cookie key used by the cookie fuzz cases.
+  (def- ck32 () -> str "0123456789abcdef0123456789abcdef")
+
+  ;; Production-like __Host- cookie config bound to app.example.com.
+  (def- ccfg () -> mw/CookieCfg
+    (mw/make-cookiecfg "sid" "k1" (put (map) "k1" (ck32)) "app.example.com" t 3600 "Lax"))
+
+  ;; Extract the sealed value between "name=" and the first ';' of a Set-Cookie string.
+  (def- set-cookie-val ((sc str)) -> str
+    (let* ((eqp (bytes-find-byte sc 0 61))
+           (sem (bytes-find-byte sc eqp 59)))
+      (sub sc (fx+ eqp 1) sem)))
+
+  ;; Seal and reopen PRNG payloads (all byte values incl. ';', '|', CR/LF, NUL) and reject one random tamper per case.
+  (def cookie-fuzz-loop ((i i64) (iters i64) (s i64)) -> bool
+    (if (fx>= i iters)
+      t
+      (let* ((s1 (rnd s))
+             (n (fxmod (fxshr s1 3) 200))
+             (g (gen-bytes s1 n 0 (strbuf-new n)))
+             (ng (gen-bytes (cdr g) 12 0 (strbuf-new 12)))
+             (s2 (rnd (cdr ng)))
+             (sealed (mw/cookie-seal (ccfg) (car ng) (car g) 1000)))
+        (match sealed
+          ((res/Err _) (chk "cookie-fuzz-seal" nil))
+          ((res/Ok sc)
+           (let* ((v (set-cookie-val sc))
+                  (pos (fxmod (fxshr s2 2) (len v)))
+                  (alpha "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.=")
+                  (m (set-byte v pos (byte alpha (fxmod (fxshr s2 9) (len alpha))))))
+             (and (chk "cookie-fuzz-roundtrip"
+                    (match (mw/cookie-open (ccfg) v 2000) ((res/Ok p) (equal p (car g))) ((res/Err _) nil)))
+                  (chk (cat "cookie-fuzz-tamper-rejected@" (str pos))
+                    (or (equal m v) (err-p (mw/cookie-open (ccfg) m 2000))))
+                  (cookie-fuzz-loop (fx+ i 1) iters s2))))))))
+
+  ;; AAD binding, key rotation, expiry boundaries, clock fail-closed, and config validation for sealed cookies.
+  (def test-cookie-edges () -> bool
+    (let* ((k2 "fedcba9876543210fedcba9876543210")
+           (sc (match (mw/cookie-seal (ccfg) "123456789012" "uid=alice" 1000) ((res/Ok x) x) ((res/Err _) "")))
+           (v (set-cookie-val sc))
+           (kr2 (put (put (map) "k1" (ck32)) "k2" k2))
+           (rot (mw/make-cookiecfg "sid" "k2" kr2 "app.example.com" t 3600 "Lax"))
+           (only2 (mw/make-cookiecfg "sid" "k2" (put (map) "k2" k2) "app.example.com" t 3600 "Lax"))
+           (host2 (mw/make-cookiecfg "sid" "k1" (put (map) "k1" (ck32)) "evil.example.com" t 3600 "Lax"))
+           (name2 (mw/make-cookiecfg "sid2" "k1" (put (map) "k1" (ck32)) "app.example.com" t 3600 "Lax"))
+           (notls (mw/make-cookiecfg "sid" "k1" (put (map) "k1" (ck32)) "app.example.com" nil 3600 "Lax"))
+           (dot-kid (mw/make-cookiecfg "sid" "k.1" (put (map) "k.1" (ck32)) "app.example.com" t 3600 "Lax"))
+           (semi-kid (mw/make-cookiecfg "sid" "k1; Domain=evil" (put (map) "k1; Domain=evil" (ck32)) "a" t 3600 "Lax"))
+           (semi-name (mw/make-cookiecfg "sid; Domain=evil" "k1" (put (map) "k1" (ck32)) "a" t 3600 "Lax"))
+           (none-notls (mw/make-cookiecfg "sid" "k1" (put (map) "k1" (ck32)) "a" nil 3600 "None"))
+           (bad-ss (mw/make-cookiecfg "sid" "k1" (put (map) "k1" (ck32)) "a" t 3600 "lax"))
+           (zero-ma (mw/make-cookiecfg "sid" "k1" (put (map) "k1" (ck32)) "a" t 0 "Lax")))
+      (and (chk "cookie-host-prefix-secure-attrs"
+             (and (string-eq-at sc 0 "__Host-sid=") (fx>= (string-find sc "; Path=/; HttpOnly; Secure; SameSite=Lax" 0) 0)))
+           (chk "cookie-rotation-old-kid-still-opens" (ok-p (mw/cookie-open rot v 2000)))
+           (chk "cookie-retired-kid-rejected" (err-p (mw/cookie-open only2 v 2000)))
+           (chk "cookie-host-aad-swap-rejected" (err-p (mw/cookie-open host2 v 2000)))
+           (chk "cookie-name-aad-swap-rejected" (err-p (mw/cookie-open name2 v 2000)))
+           (chk "cookie-tls-prefix-aad-swap-rejected" (err-p (mw/cookie-open notls v 2000)))
+           (chk "cookie-exp-boundary-ok" (ok-p (mw/cookie-open (ccfg) v 4599)))
+           (chk "cookie-exp-boundary-exact-rejected" (err-p (mw/cookie-open (ccfg) v 4600)))
+           (chk "cookie-exp-boundary-plus1-rejected" (err-p (mw/cookie-open (ccfg) v 4601)))
+           (chk "cookie-open-zero-clock" (err-p (mw/cookie-open (ccfg) v 0)))
+           (chk "cookie-open-neg-clock" (err-p (mw/cookie-open (ccfg) v -1)))
+           (chk "cookie-seal-zero-clock" (err-p (mw/cookie-seal (ccfg) "123456789012" "x" 0)))
+           (chk "cookie-no-dot" (err-p (mw/cookie-open (ccfg) "k1" 2000)))
+           (chk "cookie-leading-dot" (err-p (mw/cookie-open (ccfg) ".abc" 2000)))
+           (chk "cookie-trailing-dot" (err-p (mw/cookie-open (ccfg) "k1." 2000)))
+           (chk "cookie-truncated-frame" (err-p (mw/cookie-open (ccfg) "k1.AAAA" 2000)))
+           (chk "cookie-oversize" (err-p (mw/cookie-open (ccfg) (cat "k1." (rep-byte 65 5000 (strbuf-new 5000))) 2000)))
+           (chk "cookie-payload-cap" (err-p (mw/cookie-seal (ccfg) "123456789012" (rep-byte 66 2001 (strbuf-new 2001)) 1000)))
+           (chk "cookie-short-nonce" (err-p (mw/cookie-seal (ccfg) "12345678901" "x" 1000)))
+           (chk "cookie-dotted-kid-rejected-at-seal" (err-p (mw/cookie-seal dot-kid "123456789012" "x" 1000)))
+           (chk "cookie-attr-injecting-kid-rejected" (err-p (mw/cookie-seal semi-kid "123456789012" "x" 1000)))
+           (chk "cookie-attr-injecting-name-rejected" (err-p (mw/cookie-seal semi-name "123456789012" "x" 1000)))
+           (chk "cookie-samesite-none-needs-secure" (err-p (mw/cookie-seal none-notls "123456789012" "x" 1000)))
+           (chk "cookie-samesite-case-strict" (err-p (mw/cookie-seal bad-ss "123456789012" "x" 1000)))
+           (chk "cookie-zero-max-age" (err-p (mw/cookie-seal zero-ma "123456789012" "x" 1000))))))
+
+  ;; Cookie request-header scanning: exact names, first-wins duplicates, OWS trimming, split H2 cookie headers.
+  (def test-cookie-scan () -> bool
+    (let ((g (lambda ((hs (list (pair str str))) (nm str)) -> str
+               (let ((v (mw/req-cookie-get (mkreq "GET" hs) nm))) (if (null v) "<nil>" v)))))
+      (and (chk "cookie-scan-basic" (equal (funcall g (list (cons "cookie" "a=1; sid=x")) "sid") "x"))
+           (chk "cookie-scan-first-dup-wins" (equal (funcall g (list (cons "cookie" "sid=x; sid=y")) "sid") "x"))
+           (chk "cookie-scan-ows" (equal (funcall g (list (cons "cookie" "  sid =  x  ;b=2")) "sid") "x"))
+           (chk "cookie-scan-suffix-name-not-confused" (equal (funcall g (list (cons "cookie" "xsid=1; sid=2")) "sid") "2"))
+           (chk "cookie-scan-no-eq" (equal (funcall g (list (cons "cookie" "sid; a=1")) "sid") "<nil>"))
+           (chk "cookie-scan-host-prefix-case-exact"
+             (equal (funcall g (list (cons "cookie" "__host-sid=evil")) "__Host-sid") "<nil>"))
+           (chk "cookie-scan-split-h2-headers"
+             (equal (funcall g (list (cons "cookie" "a=1") (cons "Cookie" "sid=z")) "sid") "z"))
+           (chk "cookie-scan-empty-value" (equal (funcall g (list (cons "cookie" "sid=")) "sid") ""))
+           (chk "cookie-scan-missing" (equal (funcall g nil "sid") "<nil>")))))
+
+  ;; Generate/verify PRNG-masked CSRF tokens and reject wrong sessions and single-character tampering.
+  (def csrf-fuzz-loop ((i i64) (iters i64) (s i64)) -> bool
+    (if (fx>= i iters)
+      t
+      (let* ((g (gen-bytes s 32 0 (strbuf-new 32)))
+             (s1 (rnd (cdr g)))
+             (sec "super-secret-csrf-key-32-bytes!!")
+             (sid (cat "sess-" (str (fxmod s1 1000))))
+             (tok (match (mw/csrf-make-token sec sid (car g)) ((res/Ok t0) t0) ((res/Err _) "")))
+             (pos (fxmod (fxshr s1 4) (len tok)))
+             (alpha "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=")
+             (m (set-byte tok pos (byte alpha (fxmod (fxshr s1 11) (len alpha))))))
+        (and (chk "csrf-fuzz-verify" (mw/csrf-verify-token sec sid tok))
+             (chk "csrf-fuzz-wrong-session" (not (mw/csrf-verify-token sec (cat sid "x") tok)))
+             (chk "csrf-fuzz-wrong-secret" (not (mw/csrf-verify-token (cat sec "!") sid tok)))
+             (chk (cat "csrf-fuzz-tamper@" (str pos)) (or (equal m tok) (not (mw/csrf-verify-token sec sid m))))
+             (csrf-fuzz-loop (fx+ i 1) iters s1)))))
+
+  ;; mw-csrf 3-check matrix: Sec-Fetch-Site, exact Origin, masked token, safe-method allowlist (case-sensitive).
+  (def test-csrf-mw () -> bool
+    (let* ((sec "super-secret-csrf-key-32-bytes!!")
+           (tok (match (mw/csrf-make-token sec "s1" (rep-byte 97 32 (strbuf-new 32))) ((res/Ok t0) t0) ((res/Err _) "")))
+           (base (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+           (h (funcall (mw/mw-csrf sec "https://app.example.com" (lambda ((r wt/WebReq)) -> (? str) "s1")) base))
+           (h-nosess (funcall (mw/mw-csrf sec "https://app.example.com" (lambda ((r wt/WebReq)) -> (? str) nil)) base))
+           (st (lambda ((m str) (hs (list (pair str str)))) -> i64 (wt/webresp-status (funcall h (mkreq m hs) (env0)))))
+           (o (cons "origin" "https://app.example.com"))
+           (so (cons "sec-fetch-site" "same-origin"))
+           (tk (cons "x-csrf-token" tok)))
+      (and (chk "csrf-get-passes" (fx= (funcall st "GET" nil) 200))
+           (chk "csrf-head-passes" (fx= (funcall st "HEAD" nil) 200))
+           (chk "csrf-lowercase-get-enforced" (fx= (funcall st "get" nil) 403))
+           (chk "csrf-post-all-3-ok" (fx= (funcall st "POST" (list so o tk)) 200))
+           (chk "csrf-post-origin-only-ok" (fx= (funcall st "POST" (list o tk)) 200))
+           (chk "csrf-post-sfs-only-ok" (fx= (funcall st "POST" (list so tk)) 200))
+           (chk "csrf-post-no-sfs-no-origin" (fx= (funcall st "POST" (list tk)) 403))
+           (chk "csrf-post-cross-site" (fx= (funcall st "POST" (list (cons "sec-fetch-site" "cross-site") o tk)) 403))
+           (chk "csrf-post-sfs-none" (fx= (funcall st "POST" (list (cons "sec-fetch-site" "none") o tk)) 403))
+           (chk "csrf-post-origin-null" (fx= (funcall st "POST" (list so (cons "origin" "null") tk)) 403))
+           (chk "csrf-post-origin-trailing-slash" (fx= (funcall st "POST" (list so (cons "origin" "https://app.example.com/") tk)) 403))
+           (chk "csrf-post-origin-case" (fx= (funcall st "POST" (list so (cons "origin" "https://APP.example.com") tk)) 403))
+           (chk "csrf-post-origin-suffix-spoof" (fx= (funcall st "POST" (list so (cons "origin" "https://app.example.com.evil.io") tk)) 403))
+           (chk "csrf-post-missing-token" (fx= (funcall st "POST" (list so o)) 403))
+           (chk "csrf-post-bad-token" (fx= (funcall st "POST" (list so o (cons "x-csrf-token" "AAAA"))) 403))
+           (chk "csrf-delete-enforced" (fx= (funcall st "DELETE" (list so o)) 403))
+           (chk "csrf-no-session-403" (fx= (wt/webresp-status (funcall h-nosess (mkreq "POST" (list so o tk)) (env0))) 403))
+           (chk "csrf-short-mask-rejected" (err-p (mw/csrf-make-token sec "s1" "short")))
+           (chk "csrf-verify-garbage" (not (mw/csrf-verify-token sec "s1" "!!!not-base64!!!"))))))
+)

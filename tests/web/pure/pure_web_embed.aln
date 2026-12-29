@@ -1,0 +1,62 @@
+;;; tests/web/pure/pure_web_embed.aln -- pure_web_embed helper for pure_web_test.
+
+(module pure_web_embed
+  (export test-html-dx-embed-stack test-html-fast-escape-urls)
+  (import web.html :as wh)
+  (import web.html_escape :as esc)
+  (import web_unit_helpers :only (chk))
+
+
+  ;; Build n DxFrame copies embedding d for O(1)-stack html-dx-render regression testing.
+  (def- make-dx-embed-frames ((n i64) (d wh/SafeHtml) (acc (list wh/DxFrame))) -> (list wh/DxFrame)
+    (if (fx<= n 0) acc
+      (make-dx-embed-frames (fx- n 1) d (cons (wh/html-dx-frame (vec) (vec (wh/DxDoc d))) acc))))
+
+  ;; Build n SafeHtml copies for O(1)-stack html-dx-render-flat regression testing.
+  (def- make-dx-embed-docs ((n i64) (d wh/SafeHtml) (acc (list wh/SafeHtml))) -> (list wh/SafeHtml)
+    (if (fx<= n 0) acc (make-dx-embed-docs (fx- n 1) d (cons d acc))))
+
+  ;; High-iteration dx-embed loops must stay strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def test-html-dx-embed-stack () -> bool
+    (let* ((leaf (wh/html-render-safe (wh/h-text "x")))
+           (prog (cat "[" (wh/html-prog-char 0) "m" (wh/html-prog-char 0) "]"))
+           (root (wh/html-dx-frame (vec) (vec (wh/DxRep (make-dx-embed-frames 3000 leaf nil)))))
+           (d1 (wh/html-dx-render prog root 1024))
+           (d2 (wh/html-dx-render-flat prog nil (list 3000) (make-dx-embed-docs 3000 leaf nil) 1024)))
+      (and (chk "html-dx-render-3000-embeds" (fx= (len (wh/safehtml-bytes d1)) 3000))
+           (chk "html-dx-render-flat-3000-embeds" (fx= (len (wh/safehtml-bytes d2)) 3000)))))
+
+  ;; Pin the SWAR short-span text escaper and strbuf-push-safe-url! SWAR + first-byte dispatch edge cases.
+  (def test-html-fast-escape-urls () -> bool
+    (let* ((esc-t (lambda ((s str)) -> str (strbuf-to-str (wh/strbuf-push-html-text! (strbuf-new 64) s))))
+           (esc-u (lambda ((s str)) -> str (strbuf-to-str (wh/strbuf-push-safe-url! (strbuf-new 64) s)))))
+      (and (chk "html-run-empty" (equal (funcall esc-t "") ""))
+           (chk "html-run-dense" (equal (funcall esc-t "User <1234> & \"quote\" 'x'")
+                                        "User &lt;1234&gt; &amp; &quot;quote&quot; &#x27;x&#x27;"))
+           (chk "html-run-adj" (equal (funcall esc-t "<>&\"'") "&lt;&gt;&amp;&quot;&#x27;"))
+           (chk "html-run-lead-trail" (equal (funcall esc-t "<a b>") "&lt;a b&gt;"))
+           (chk "url-https-clean" (equal (funcall esc-u "https://example.com/u/123456") "https://example.com/u/123456"))
+           (chk "url-http-clean" (equal (funcall esc-u "http://example.com/ok") "http://example.com/ok"))
+           (chk "url-upper-https" (equal (funcall esc-u "HTTPS://example.com/u/1") "HTTPS://example.com/u/1"))
+           (chk "url-mailto" (equal (funcall esc-u "MAILTO:a@b.example") "MAILTO:a@b.example"))
+           (chk "url-local-ok" (and (equal (funcall esc-u "/") "/") (equal (funcall esc-u "/a/b") "/a/b")))
+           (chk "url-rel-ok" (and (equal (funcall esc-u "./x") "./x") (equal (funcall esc-u "../x") "../x")
+                                  (equal (funcall esc-u "#top") "#top") (equal (funcall esc-u "?p=1") "?p=1")))
+           (chk "url-blocked-schemes" (and (equal (funcall esc-u "java\tscript:alert(1)") "#blocked-url")
+                                           (equal (funcall esc-u "javascript:alert(1)") "#blocked-url")
+                                           (equal (funcall esc-u "//evil.example/x") "#blocked-url")
+                                           (equal (funcall esc-u "/\\evil") "#blocked-url")))
+           (chk "url-bad-tail-bytes" (and (equal (funcall esc-u (cat "https://example.com/abcdef" (bytes-byte 1))) "#blocked-url")
+                                          (equal (funcall esc-u (cat "https://example.com/abcdef" (bytes-byte 127))) "#blocked-url")
+                                          (equal (funcall esc-u "https://example.com/abcdef\\z") "#blocked-url")))
+           (chk "url-html-escape-allowed"
+             (equal (funcall esc-u "https://example.com/?a=1&b=\"x\"&c='y'")
+                    "https://example.com/?a=1&amp;b=&quot;x&quot;&amp;c=&#x27;y&#x27;"))
+           (chk "url-utf8-allowed"
+             (let ((u (cat "https://example.com/caf" (bytes-byte 195) (bytes-byte 169))))
+               (equal (funcall esc-u u) u)))
+           (chk "json-script-bounds-clamped"
+             (and (equal (strbuf-to-str (esc/push-json-script-loop "a<b>c" -5 999 -5 (strbuf-new 16))) "a\\u003cb\\u003ec")
+                  (equal (strbuf-to-str (esc/push-json-script-loop "abc" 10 100 0 (strbuf-new 8))) "abc")
+                  (equal (strbuf-to-str (esc/push-json-script-loop "abc" 0 -1 0 (strbuf-new 8))) ""))))))
+)

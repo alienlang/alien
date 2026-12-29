@@ -1,0 +1,111 @@
+;;; tests/web/fuzz/fuzz_proto_huff_huff.aln -- fuzz_proto_huff_huff helper for fuzz_proto_huff_test.
+
+(module fuzz_proto_huff_huff
+  (export test-huffman)
+  (import result :as res)
+  (import acr_huff :as huff)
+  (import fuzz_proto_huff_core :only (chk rnd gen-bytes rep-byte flip-bit err-p))
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. RFC 7541 Huffman codec fuzzer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sum 2^(30-len) over all 257 code lengths (a complete canonical prefix code sums to exactly 2^30).
+  (def- kraft-sum ((lens (vec i64)) (i i64) (acc i64)) -> i64
+    (if (fx>= i 257) acc (kraft-sum lens (fx+ i 1) (fx+ acc (fxshl 1 (fx- 30 (at lens i)))))))
+
+  ;; Total Huffman bit length of s under table lens.
+  (def- huff-bits ((lens (vec i64)) (s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (huff-bits lens s (fx+ i 1) n (fx+ acc (at lens (byte s i))))))
+
+  ;; True iff decoding enc never yields exactly s (Err or a different string): mutated streams must not alias s.
+  (def- huff-not-s-p ((ht huff/HuffTable) (enc str) (limit i64) (s str)) -> bool
+    (match (huff/acr-huff-decode-range-with ht enc 0 (len enc) limit)
+      ((res/Ok v) (not (equal v s)))
+      ((res/Err _) t)))
+
+  ;; True iff decoding enc with an exact budget returns s.
+  (def- huff-dec-eq-p ((ht huff/HuffTable) (enc str) (limit i64) (s str)) -> bool
+    (match (huff/acr-huff-decode-range-with ht enc 0 (len enc) limit)
+      ((res/Ok v) (equal v s))
+      ((res/Err _) nil)))
+
+  ;; Check every Huffman property for one input s using PRNG draw r for mutation positions.
+  (def- huff-props ((ht huff/HuffTable) (s str) (r i64)) -> bool
+    (let* ((n (len s))
+           (enc (huff/acr-huff-encode-with ht s))
+           (en (len enc))
+           (bits (huff-bits (huff/hufftable-lens ht) s 0 n 0))
+           (pad (fxand (fx- 8 (fxand bits 7)) 7))
+           (pos (if (fx= en 0) 0 (fxmod (fxshr r 3) en)))
+           (wrapped (cat "XY" enc "Z")))
+      (and (chk "huff-encoded-length-ceil" (fx= en (fx/ (fx+ bits 7) 8)))
+           (chk "huff-roundtrip-exact-budget" (huff-dec-eq-p ht enc n s))
+           (chk "huff-budget-minus-one-reject"
+             (or (fx= n 0) (err-p (huff/acr-huff-decode-range-with ht enc 0 en (fx- n 1)))))
+           (chk "huff-extra-ff-padding-gt7-reject"
+             (err-p (huff/acr-huff-decode-range-with ht (cat enc (bytes-byte 255)) 0 (fx+ en 1) (fx+ n 8))))
+           (chk "huff-zero-bit-in-padding-never-aliases"
+             (or (fx= pad 0) (huff-not-s-p ht (flip-bit enc (fx- en 1) 0) (fx+ n 8) s)))
+           (chk "huff-random-bitflip-never-aliases"
+             (or (fx= en 0) (huff-not-s-p ht (flip-bit enc pos (fxand r 7)) (fx+ n 8) s)))
+           (chk "huff-truncation-never-aliases"
+             (or (fx= en 0) (huff-not-s-p ht (sub enc 0 (fx- en 1)) (fx+ n 8) s)))
+           (chk "huff-slice-range-decode"
+             (match (huff/acr-huff-decode-range-with ht wrapped 2 (fx+ 2 en) n)
+               ((res/Ok v) (equal v s))
+               ((res/Err _) nil))))))
+
+  ;; Run iters PRNG-generated Huffman cases (lengths 0..63 plus periodic 700-byte inputs) across all byte modes.
+  (def- huff-fuzz-loop ((ht huff/HuffTable) (i i64) (iters i64) (s i64)) -> bool
+    (if (fx>= i iters)
+      t
+      (let* ((s1 (rnd s))
+             (n (if (fx= (fxmod i 97) 0) 700 (fxmod (fxshr s1 4) 64)))
+             (g (gen-bytes s1 n (fxmod i 3) (strbuf-new n)))
+             (s2 (rnd (cdr g))))
+        (and (huff-props ht (car g) s2)
+             (huff-fuzz-loop ht (fx+ i 1) iters s2)))))
+
+  ;; Exhaustively round-trip every 1-byte input and every rare-byte pair (b, 255-b).
+  (def- huff-exhaustive-1b ((ht huff/HuffTable) (b i64)) -> bool
+    (if (fx>= b 256)
+      t
+      (let ((s1 (bytes-byte b))
+            (s2 (cat (bytes-byte b) (bytes-byte (fx- 255 b)))))
+        (and (huff-dec-eq-p ht (huff/acr-huff-encode-with ht s1) 1 s1)
+             (huff-dec-eq-p ht (huff/acr-huff-encode-with ht s2) 2 s2)
+             (huff-exhaustive-1b ht (fx+ b 1))))))
+
+  ;; Hand-built adversarial Huffman streams: embedded EOS, DoS budget bombs, exact 8/5 ceiling, bounds.
+  (def- test-huff-adversarial ((ht huff/HuffTable)) -> bool
+    (let* ((z5 (rep-byte 0 5 (strbuf-new 5)))
+           (ff4 (rep-byte 255 4 (strbuf-new 4)))
+           (eos-mid (cat z5 (rep-byte 255 3 (strbuf-new 3)) (bytes-byte 252) z5))
+           (z100k (rep-byte 0 100000 (strbuf-new 100000)))
+           (d100k (huff/acr-huff-decode z100k))
+           (lf (huff/acr-huff-encode (rep-byte 10 50 (strbuf-new 50)))))
+      (and (chk "huff-kraft-complete-code" (fx= (kraft-sum (huff/hufftable-lens ht) 0 0) (fxshl 1 30)))
+           (chk "huff-empty-ok" (huff-dec-eq-p ht "" 0 ""))
+           (chk "huff-5-zero-bytes-8-digits" (equal (huff/acr-huff-decode z5) "00000000"))
+           (chk "huff-3-zero-bytes-zero-padding-reject" (null (huff/acr-huff-decode (rep-byte 0 3 (strbuf-new 3)))))
+           (chk "huff-eos-after-valid-prefix-reject" (err-p (huff/acr-huff-decode-limit (cat z5 ff4) 100)))
+           (chk "huff-eos-embedded-mid-payload-reject" (err-p (huff/acr-huff-decode-limit eos-mid 100)))
+           (chk "huff-lone-ff-reject" (err-p (huff/acr-huff-decode-limit (bytes-byte 255) 10)))
+           (chk "huff-dos-bomb-budget-reject" (err-p (huff/acr-huff-decode-limit z100k 1000)))
+           (chk "huff-exact-8-5-ceiling" (and (not (null d100k)) (fx= (len d100k) 160000)))
+           (chk "huff-30bit-lf-run" (equal (huff/acr-huff-decode lf) (rep-byte 10 50 (strbuf-new 50))))
+           (chk "huff-neg-start-reject" (err-p (huff/acr-huff-decode-range-with ht z5 -1 3 10)))
+           (chk "huff-end-past-len-reject" (err-p (huff/acr-huff-decode-range-with ht z5 0 6 10)))
+           (chk "huff-end-before-start-reject" (err-p (huff/acr-huff-decode-range-with ht z5 3 2 10)))
+           (chk "huff-neg-limit-reject" (err-p (huff/acr-huff-decode-range-with ht z5 0 5 -1)))
+           (chk "huff-zero-limit-nonempty-reject" (err-p (huff/acr-huff-decode-range-with ht z5 0 5 0))))))
+
+  ;; Huffman entry point: 5,000 PRNG cases + exhaustive short inputs + adversarial streams.
+  (def test-huffman () -> bool
+    (let ((ht (huff/acr-huff-build-table)))
+      (and (huff-fuzz-loop ht 0 5000 2463534242)
+           (chk "huff-exhaustive-1b-and-pairs" (huff-exhaustive-1b ht 0))
+           (test-huff-adversarial ht))))
+)

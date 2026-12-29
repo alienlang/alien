@@ -1,0 +1,41 @@
+;;; tests/web/pure/pure_web_huff.aln -- pure_web_huff helper for pure_web_test.
+
+(module pure_web_huff
+  (export test-huffman)
+  (import result :as res)
+  (import acr_huff :as huff)
+  (import crypto :as crypto)
+  (import pure_web_fixture :only (make-all-bytes make-rep-byte))
+  (import web_unit_helpers :only (chk))
+
+
+  ;; 1. RFC 7541 Appendix B/C Huffman codec (including 30-bit codewords 0x0a x 20 & all 256 bytes!) + budget/EOS negative tests.
+  (def test-huffman () -> bool
+    (let* ((lf20 (make-rep-byte 10 20 (strbuf-new 20)))
+           (ff64 (make-rep-byte 255 64 (strbuf-new 64)))
+           (all256 (make-all-bytes 0 (strbuf-new 256)))
+           (vecs (list "www.example.com" "no-cache" "custom-key" "custom-value"
+                       "302" "private" "Mon, 21 Oct 2013 20:13:21 GMT" "https://www.example.com" ""
+                       lf20 ff64 all256))
+           (rt-ok (huff-rt-loop vecs))
+           ;; RFC 7541 Appendix C.4.1 "www.example.com" = f1e3 c2e5 f23a 6ba0 ab90 f4ff
+           (ex-enc (huff/acr-huff-encode "www.example.com"))
+           (ex-hex (crypto/hex-encode ex-enc))
+           ;; Budget exhaustion must reject cleanly
+           (b-rej (match (huff/acr-huff-decode-limit ex-enc 4) ((res/Err _) t) ((res/Ok _) nil)))
+           ;; Invalid non-1 padding (0x00 byte = 8 zero bits, not valid short symbol + 1s padding)
+           (p-rej (match (huff/acr-huff-decode-limit (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)) 16)
+                    ((res/Err _) t) ((res/Ok _) nil))))
+      (and (chk "huff-roundtrip-all-256-and-30bit-lf" rt-ok)
+           (chk "huff-rfc7541-c41-exact" (equal ex-hex "f1e3c2e5f23a6ba0ab90f4ff"))
+           (chk "huff-budget-reject" b-rej)
+           (chk "huff-eos-reject" p-rej))))
+
+  ;; Round-trip every test string through acr-huff-encode/decode.
+  (def- huff-rt-loop ((xs (list str))) -> bool
+    (if (null xs)
+      t
+      (let* ((s (car xs))
+             (d (huff/acr-huff-decode (huff/acr-huff-encode s))))
+        (and (equal d s) (huff-rt-loop (cdr xs))))))
+)

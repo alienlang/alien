@@ -1,0 +1,84 @@
+;;; tests/web/fuzz/fuzz_proto_huff_cors.aln -- fuzz_proto_huff_cors helper for fuzz_proto_huff_test.
+
+(module fuzz_proto_huff_cors
+  (export test-cors test-sec-headers)
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.mw :as mw)
+  (import fuzz_proto_huff_core :only (chk err-p find-hdr count-hdr-prefix mkreq env0))
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. CORS, security-header/CSP, and BREACH/gzip negotiation fuzzers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Downstream handler that tries to grant itself permissive CORS (must be stripped/overridden by mw-cors).
+  (def- cors-evil-handler () -> (fn (wt/WebReq wt/ReqEnv) wt/WebResp)
+    (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+      (wt/resp-add-header
+        (wt/resp-add-header (wt/resp-text 200 "x") "Access-Control-Allow-Origin" "*")
+        "ACCESS-CONTROL-ALLOW-CREDENTIALS" "true")))
+
+  ;; Run req through mw-cors(cfg) over the self-granting handler.
+  (def- cors-run ((cfg mw/CorsCfg) (req wt/WebReq)) -> wt/WebResp
+    (funcall (funcall (mw/mw-cors cfg) (cors-evil-handler)) req (env0)))
+
+  ;; True iff a spoofed origin receives zero Access-Control-Allow-* headers on simple and preflight requests.
+  (def- cors-denied-p ((cfg mw/CorsCfg) (origin str)) -> bool
+    (let* ((r1 (cors-run cfg (mkreq "GET" (list (cons "origin" origin)))))
+           (r2 (cors-run cfg (mkreq "OPTIONS" (list (cons "origin" origin) (cons "access-control-request-method" "PUT"))))))
+      (and (fx= (count-hdr-prefix (wt/webresp-headers r1) "access-control-allow-" 0) 0)
+           (fx= (wt/webresp-status r2) 403)
+           (fx= (count-hdr-prefix (wt/webresp-headers r2) "access-control-allow-" 0) 0))))
+
+  ;; Origin-spoofing corpus, downstream header stripping, credential/wildcard rules, and preflight shape.
+  (def test-cors () -> bool
+    (let* ((cfg (match (mw/cors-cfg-build (list "https://app.example.com") "GET, POST" "content-type" t 600)
+                  ((res/Ok c) c) ((res/Err _) (error "cors cfg"))))
+           (wild (match (mw/cors-cfg-build (list "*") "GET" "content-type" nil 60) ((res/Ok c) c) ((res/Err _) (error "wild"))))
+           (good (cors-run cfg (mkreq "GET" (list (cons "origin" "https://app.example.com")))))
+           (pre (cors-run cfg (mkreq "OPTIONS" (list (cons "origin" "https://app.example.com")
+                                                     (cons "access-control-request-method" "POST")))))
+           (w1 (cors-run wild (mkreq "GET" (list (cons "origin" "https://anything.example")))))
+           (no-orig (cors-run cfg (mkreq "GET" nil))))
+      (and (chk "cors-allowed-exact-origin" (equal (find-hdr (wt/webresp-headers good) "access-control-allow-origin") "https://app.example.com"))
+           (chk "cors-allowed-single-acao" (fx= (count-hdr-prefix (wt/webresp-headers good) "access-control-allow-origin" 0) 1))
+           (chk "cors-allowed-credentials" (equal (find-hdr (wt/webresp-headers good) "access-control-allow-credentials") "true"))
+           (chk "cors-preflight-204" (and (fx= (wt/webresp-status pre) 204)
+                                          (equal (find-hdr (wt/webresp-headers pre) "access-control-max-age") "600")))
+           (chk "cors-wildcard-star-no-cred" (and (equal (find-hdr (wt/webresp-headers w1) "access-control-allow-origin") "*")
+                                                  (null (find-hdr (wt/webresp-headers w1) "access-control-allow-credentials"))))
+           (chk "cors-no-origin-stripped" (fx= (count-hdr-prefix (wt/webresp-headers no-orig) "access-control-allow-" 0) 0))
+           (chk "cors-star-cred-build-rejected" (err-p (mw/cors-cfg-build (list "*") "GET" "x" t 60)))
+           (chk "cors-negative-max-age-rejected" (err-p (mw/cors-cfg-build (list "https://a") "GET" "x" nil -1)))
+           (chk "cors-spoof-evil" (cors-denied-p cfg "https://evil.com"))
+           (chk "cors-spoof-null" (cors-denied-p cfg "null"))
+           (chk "cors-spoof-trailing-slash" (cors-denied-p cfg "https://app.example.com/"))
+           (chk "cors-spoof-case" (cors-denied-p cfg "https://APP.EXAMPLE.COM"))
+           (chk "cors-spoof-suffix" (cors-denied-p cfg "https://app.example.com.evil.io"))
+           (chk "cors-spoof-prefix" (cors-denied-p cfg "https://evilapp.example.com"))
+           (chk "cors-spoof-scheme" (cors-denied-p cfg "http://app.example.com"))
+           (chk "cors-spoof-port" (cors-denied-p cfg "https://app.example.com:8443"))
+           (chk "cors-spoof-ows" (cors-denied-p cfg " https://app.example.com"))
+           (chk "cors-spoof-empty" (cors-denied-p cfg "")))))
+
+  ;; CSP nonce injection corpus and HSTS gating in mw-security-headers.
+  (def test-sec-headers () -> bool
+    (let* ((h (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                (wt/resp-with-header (wt/resp-text 200 "x") "X-Frame-Options" "ALLOWALL")))
+           (csp (lambda ((nonce str) (tls bool)) -> wt/WebResp
+                  (funcall (funcall (mw/mw-security-headers tls) h) (mkreq "GET" nil) (wt/make-reqenv 1 1 nonce nil "" ""))))
+           (good (funcall csp "AbCdEfGhIjKlMnOpQrStUvWx" t))
+           (inj (funcall csp "AbCdEfGhIjKlMnOp' 'unsafe-inline" nil))
+           (semi (funcall csp "AbCdEfGhIjKlMnOp;script-src *" nil))
+           (short (funcall csp "abc" nil))
+           (cspv (lambda ((r wt/WebResp)) -> str (let ((v (find-hdr (wt/webresp-headers r) "content-security-policy"))) (if (null v) "" v)))))
+      (and (chk "csp-valid-nonce" (fx>= (string-find (funcall cspv good) "'nonce-AbCdEfGhIjKlMnOpQrStUvWx'" 0) 0))
+           (chk "csp-hsts-on-tls" (not (null (find-hdr (wt/webresp-headers good) "strict-transport-security"))))
+           (chk "csp-no-hsts-plain" (null (find-hdr (wt/webresp-headers short) "strict-transport-security")))
+           (chk "csp-xfo-overrides-downstream" (equal (find-hdr (wt/webresp-headers good) "x-frame-options") "DENY"))
+           (chk "csp-quote-injection-neutralized" (and (fx< (string-find (funcall cspv inj) "unsafe-inline" 0) 0)
+                                                       (fx>= (string-find (funcall cspv inj) "script-src 'none'" 0) 0)))
+           (chk "csp-semicolon-injection-neutralized" (fx< (string-find (funcall cspv semi) "script-src *" 0) 0))
+           (chk "csp-short-nonce-none" (fx>= (string-find (funcall cspv short) "script-src 'none'" 0) 0)))))
+)
