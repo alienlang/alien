@@ -251,27 +251,66 @@
         (if (not ok) (print-err (cat "[FAIL] FP header canary: " (at c 0) " rc=" (str (at r 0)) "\n" (at r 2))))
         (and ok (header-cases-loop (cdr cases) dir bin tool)))))
 
-  ;; Every undefined symbol in bare AArch64 ampk_cpu.o must be an internal ampk_* kernel leaf (zero OS imports).
-  (def- all-ampk-p ((xs (list str))) -> bool
-    (or (null xs) (and (s/starts-with (car xs) "ampk_") (all-ampk-p (cdr xs)))))
+  ;; Bare AArch64 defines only the fallback entry point and the two C tier tables.
+  (def- bare-cpu-defs () -> (list str)
+    (list "ampk_cpu_detect" "ampk_tier_dotprod" "ampk_tier_neon"))
 
-  ;; Bare AArch64 retains the old zero-feature C entry point without importing any OS service.
+  ;; The two bare tier tables reference exactly these kernel leaves, with no OS imports.
+  (def- bare-cpu-imports () -> (list str)
+    (list "ampk_dot_f32_neon"
+          "ampk_dot_q4_0_a8_32_dotprod" "ampk_dot_q4_0_a8_32_neon"
+          "ampk_dot_q4_0_l1_a8_32_dotprod" "ampk_dot_q4_0_l1_a8_32_neon"
+          "ampk_dot_q4_0_l1_mt_a8_32_dotprod" "ampk_dot_q4_0_l1_mt_a8_32_neon"
+          "ampk_dot_q4_0_l2_a8_32_dotprod" "ampk_dot_q4_0_l2_a8_32_neon"
+          "ampk_dot_q4_k_4r_a8_256_dotprod"
+          "ampk_dot_q4_k_a8_256_dotprod" "ampk_dot_q4_k_a8_256_neon"
+          "ampk_dot_q4_k_l3_a8_256_dotprod" "ampk_dot_q4_k_l3_a8_256_neon"
+          "ampk_dot_q4_k_mt_a8_256_dotprod" "ampk_dot_q4_k_mt_a8_256_neon"
+          "ampk_dot_q6_k_4r_a8_256_dotprod"
+          "ampk_dot_q6_k_a8_256_dotprod" "ampk_dot_q6_k_a8_256_neon"
+          "ampk_dot_q6_k_l3_a8_256_dotprod" "ampk_dot_q6_k_l3_a8_256_neon"
+          "ampk_dot_q6_k_mt_a8_256_dotprod" "ampk_dot_q6_k_mt_a8_256_neon"
+          "ampk_dot_q8_0_4r_a8_32_dotprod"
+          "ampk_dot_q8_0_a8_32_dotprod" "ampk_dot_q8_0_a8_32_neon"
+          "ampk_dot_q8_0_l1_a8_32_dotprod" "ampk_dot_q8_0_l1_a8_32_neon"
+          "ampk_dot_q8_0_l1_mt_a8_32_dotprod" "ampk_dot_q8_0_l1_mt_a8_32_neon"
+          "ampk_dot_q8_0_l2_a8_32_dotprod" "ampk_dot_q8_0_l2_a8_32_neon"
+          "ampk_quant_a8_256_neon" "ampk_quant_a8_32_neon"))
+
+  ;; Both complete nm name sets must match; missing, extra and duplicate symbols return rc=1.
+  (def- bare-cpu-set-rc ((defs str) (imports str)) -> i64
+    (if (and (import-set-ok defs (bare-cpu-defs)) (import-set-ok imports (bare-cpu-imports))) 0 1))
+
+  ;; Exercise the same verdict as the real object audit, including ampk_-prefixed intruders.
+  (def- bare-cpu-symbol-canaries () -> i64 !io
+    (let* ((defs (string-join (bare-cpu-defs) "\n")) (imports (string-join (bare-cpu-imports) "\n")))
+      (if (and (fx= (bare-cpu-set-rc defs imports) 0)
+               (fx= (bare-cpu-set-rc (cat defs "\nampk_bogus_def") imports) 1)
+               (fx= (bare-cpu-set-rc defs (cat imports "\nampk_bogus_undef")) 1)
+               (fx= (bare-cpu-set-rc (string-join (cdr (bare-cpu-defs)) "\n") imports) 1)
+               (fx= (bare-cpu-set-rc defs (string-join (cdr (bare-cpu-imports)) "\n")) 1)
+               (fx= (bare-cpu-set-rc (cat defs "\nampk_cpu_detect") imports) 1)
+               (fx= (bare-cpu-set-rc defs (cat imports "\nampk_dot_f32_neon")) 1))
+        (progn (print "[PASS] bare AArch64 CPU symbol canaries: exact sets, 6 extra/missing/duplicate cases return rc=1") 0)
+        (progn (print-err "[FAIL] bare AArch64 CPU symbol canaries") 1))))
+
+  ;; Bare AArch64 retains exactly the fallback definitions and kernel imports, including local names.
   (def- bare-cpu-symbol ((dir str)) -> i64 (!io !fs-ro !exec)
     (let* ((cc (tc/find-clang)) (nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (obj (cat dir "/bare-cpu.o")))
       (if (or (null cc) (null nm))
         (progn (print "[SKIP] bare AArch64 CPU symbol: clang or llvm-nm not found") 0)
         (let* ((r (sh/exec-cmd (list cc "--target=aarch64-none-elf" "-ffreestanding" "-Iext/ml_mobile/include"
                                     "-c" "ext/ml_mobile/ampk_cpu.c" "-o" obj) ""))
-               (syms (if (fx= (at r 0) 0) (sh/exec-cmd (list nm "-gj" "--defined-only" obj) "") r))
-               (und (if (fx= (at syms 0) 0) (sh/exec-cmd (list nm "-uj" obj) "") syms))
-               (def-lines (if (fx= (at syms 0) 0) (s/split-lines (s/trim (at syms 1))) nil))
-               (und-lines (if (and (fx= (at und 0) 0) (not (equal (s/trim (at und 1)) "")))
-                            (s/split-lines (s/trim (at und 1))) nil))
-               (no-os-und (all-ampk-p und-lines)))
-          (if (and (fx= (at syms 0) 0) (member "ampk_cpu_detect" def-lines)
-                   (fx= (at und 0) 0) no-os-und)
-            (progn (print "[PASS] bare AArch64 CPU detect fallback: defined, no OS imports") 0)
-            (progn (print-err (cat "[FAIL] bare AArch64 CPU detect fallback\n" (at r 2) (at syms 2) (at und 2))) 1))))))
+               (gsyms (if (fx= (at r 0) 0) (sh/exec-cmd (list nm "-gj" "--defined-only" obj) "") r))
+               (syms (if (fx= (at gsyms 0) 0) (sh/exec-cmd (list nm "-j" "--defined-only" obj) "") gsyms))
+               (und (if (fx= (at syms 0) 0) (sh/exec-cmd (list nm "-uj" obj) "") syms)))
+          (if (and (fx= (at r 0) 0) (fx= (at gsyms 0) 0) (fx= (at syms 0) 0) (fx= (at und 0) 0)
+                   (fx= (bare-cpu-set-rc (at gsyms 1) (at und 1)) 0)
+                   (fx= (bare-cpu-set-rc (at syms 1) (at und 1)) 0))
+            (progn (print "[PASS] bare AArch64 CPU detect fallback: exact defined and undefined symbol sets, no OS imports") 0)
+            (progn (print-err (cat "[FAIL] bare AArch64 CPU detect fallback: symbol set mismatch\n"
+                                   "global defined:\n" (at gsyms 1) "all defined:\n" (at syms 1) "undefined:\n" (at und 1)
+                                   (at r 2) (at gsyms 2) (at syms 2) (at und 2))) 1))))))
 
   ;; Use one compiled driver and a deliberately architecture-blind nm/objdump test double.
   ;; Every fixture is regenerated under a private cleaned-up tree, independent of shipped objects.
@@ -339,7 +378,7 @@
 
   ;; The build suite exercises header and import refusals before doing any expensive kernel builds.
   (def header-canaries () -> i64 (!io !fs !fs-ro !exec !try)
-    (fx+ (fx+ (cpu-got-canaries) (cpu-import-canaries))
+    (fx+ (fx+ (fx+ (cpu-got-canaries) (cpu-import-canaries)) (bare-cpu-symbol-canaries))
          (sh/with-temp-dir "fp-header-canaries" (lambda ((dir str)) -> i64 (header-canaries-in dir)))))
 
   ;; Build and audit the full set of FP leaves for one non-Apple target (ELF x86-64, ELF AArch64, Wasm32).
