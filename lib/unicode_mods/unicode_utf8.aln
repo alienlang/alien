@@ -6,7 +6,8 @@
 
 (module unicode_utf8
   (export max-bytes limit-error dec bad-len cp-len push-cp push-cp3 flush-prefix valid-to count-cps sanitize scalar? cp2 cp3 ok3 quick?
-          prev-start ascii-step ascii-step7 ascii-skip ascii-start short-ascii-to valid-count w2? w3? w3x2? w4?)
+          prev-start ascii-step ascii-step7 ascii-skip ascii-start short-ascii-to valid-count w2? w3? w3x2? w4?
+          with-scalar)
   (import result :as res)
 
   ;; The runtime string size limit, 64 MiB.
@@ -87,44 +88,39 @@
   (def- cont? ((b i64)) -> bool
     (fx= (fxand b 192) 128))
 
-  ;; Decodes the two-byte sequence led by b at i.
-  (def- dec2 ((s str) (i i64) (n i64) (b i64)) -> i64
-    (if (fx< (fx+ i 1) n)
-      (let ((c1 (byte s (fx+ i 1))))
-        (if (cont? c1) (fxor (fxshl (fxor (fxshl (fxand b 31) 6) (fxand c1 63)) 3) 2) -1))
-      -1))
-
-  ;; Decodes the three-byte sequence led by b at i (E0 needs A0..BF next, ED needs 80..9F).
-  (def- dec3 ((s str) (i i64) (n i64) (b i64)) -> i64
-    (if (fx< (fx+ i 2) n)
-      (let ((c1 (byte s (fx+ i 1))) (c2 (byte s (fx+ i 2))))
-        (if (and (fx>= c1 (if (fx= b 224) 160 128)) (fx<= c1 (if (fx= b 237) 159 191)) (cont? c2))
-          (fxor (fxshl (fxor (fxor (fxshl (fxand b 15) 12) (fxshl (fxand c1 63) 6)) (fxand c2 63)) 3) 3)
-          -1))
-      -1))
-
-  ;; Decodes the four-byte sequence led by b at i (F0 needs 90..BF next, F4 needs 80..8F).
-  (def- dec4 ((s str) (i i64) (n i64) (b i64)) -> i64
-    (if (fx< (fx+ i 3) n)
-      (let ((c1 (byte s (fx+ i 1))) (c2 (byte s (fx+ i 2))) (c3 (byte s (fx+ i 3))))
-        (if (and (fx>= c1 (if (fx= b 240) 144 128)) (fx<= c1 (if (fx= b 244) 143 191)) (cont? c2) (cont? c3))
-          (fxor (fxshl (fxor (fxor (fxshl (fxand b 7) 18) (fxshl (fxand c1 63) 12))
-                             (fxor (fxshl (fxand c2 63) 6) (fxand c3 63)))
-                       3)
-                4)
-          -1))
-      -1))
-
   ;; Decodes the scalar at byte i < n of s: cp * 8 + byte length, or -1 when the bytes at i are ill-formed.
   (def dec ((s str) (i i64) (n i64)) -> i64
     (let ((b (byte s i)))
       (cond
         ((fx< b 128) (fxor (fxshl b 3) 1))
-        ((fx< b 194) -1)
-        ((fx< b 224) (dec2 s i n b))
-        ((fx< b 240) (dec3 s i n b))
-        ((fx< b 245) (dec4 s i n b))
+        ((or (fx< b 194) (fx>= (fx+ i 1) n)) -1)
+        ((fx< b 224) (let ((c (byte s (fx+ i 1)))) (if (cont? c) (fxor (fxshl (cp2 b c) 3) 2) -1)))
+        ((fx< b 240)
+         (if (fx< (fx+ i 2) n)
+           (let ((c1 (byte s (fx+ i 1))) (c2 (byte s (fx+ i 2))))
+             (if (and (ok3 b c1) (cont? c2)) (fxor (fxshl (cp3 b c1 c2) 3) 3) -1))
+           -1))
+        ((fx<= (fx+ i 4) n)
+         (let* ((w (bytes-u32-at s i))
+                (cp (fxor (fxor (fxshl (fxand w 7) 18) (fxshl (fxand (fxshr w 8) 63) 12))
+                          (fxor (fxshl (fxand (fxshr w 16) 63) 6) (fxand (fxshr w 24) 63)))))
+           ;; The mask is that of w4?. Leads F5..F7 give at least U+140000.
+           (if (and (fx= (fxand w 3233857784) 2155905264) (fx>= cp 65536) (fx<= cp 1114111)) (fxor (fxshl cp 3) 4) -1)))
         (t -1))))
+
+  ;; Runs body with cp bound to the scalar at byte i < n and j to its end, or bad when it is ill-formed. Each length has
+  ;; its own copy of body, so the next load does not wait for this one.
+  (defmacro with-scalar (s i n cp j body bad)
+    `(let ((b# (byte ,s ,i)))
+       (if (fx< b# 128)
+         (let ((,cp b#) (,j (fx+ ,i 1))) ,body)
+         (let ((w# (if (fx<= (fx+ ,i 4) ,n) (bytes-u32-at ,s ,i) 0)))
+           (cond
+             ((and (w2? w#) (fx> (fxand w# 30) 0)) (let ((,cp (cp2 w# (fxshr w# 8))) (,j (fx+ ,i 2))) ,body))
+             ((and (w3? w#) (not (let ((k# (fxand w# 8207))) (or (fx= k# 0) (fx= k# 8205)))))
+              (let ((,cp (cp3 w# (fxshr w# 8) (fxshr w# 16))) (,j (fx+ ,i 3))) ,body))
+             (t (let ((d# (dec ,s ,i ,n)))
+                  (if (fx< d# 0) ,bad (let ((,cp (fxshr d# 3)) (,j (fx+ ,i (fxand d# 7)))) ,body)))))))))
 
   ;; Finds the maximal ill-formed subpart. The first step classifies the lead.
   ;; Later steps accept the valid continuation prefix, up to the scalar width.
@@ -342,19 +338,20 @@
       ((fx>= i n) acc)
       (t (count-cps s (fx+ i 1) n (if (fx= (fxand (byte s i) 192) 128) acc (fx+ acc 1))))))
 
-  ;; Copies s[i..n) to out, replacing each maximal ill-formed subpart with U+FFFD (EF BF BD).
-  (def- repair ((s str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)
-    (let* ((j (valid-to s i n))
-           (done (fx>= j n))
+  ;; Copies s[i..n), well formed up to byte j, to out, replacing each maximal ill-formed subpart with U+FFFD
+  ;; (EF BF BD).
+  (def- repair ((s str) (i i64) (j i64) (n i64) (out !strbuf)) -> (res/Result str str)
+    (let* ((done (fx>= j n))
            (added (fx+ (fx- j i) (if done 0 3))))
       (cond
         ((fx> (fx+ (strbuf-len out) added) (max-bytes)) (res/Err (limit-error)))
         (done (res/Ok (strbuf-to-str (strbuf-push-slice! out s i n))))
-        (t (repair s (fx+ j (bad-len s j n)) n
-                   (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-slice! out s i j) 49135) 189))))))
+        (t (let ((k (fx+ j (bad-len s j n))))
+             (repair s k (valid-to s k n) n
+                   (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-slice! out s i j) 49135) 189)))))))
 
   ;; s with every maximal ill-formed subpart replaced by U+FFFD (s itself when it is well-formed); Err only when
   ;; the repaired string would exceed 64 MiB.
   (def sanitize ((s str)) -> (res/Result str str)
     (let* ((n (len s)) (j (valid-to s 0 n)))
-      (if (fx>= j n) (res/Ok s) (repair s 0 n (strbuf-new (fx+ n 16)))))))
+      (if (fx>= j n) (res/Ok s) (repair s 0 j n (strbuf-new (fx+ n 16)))))))

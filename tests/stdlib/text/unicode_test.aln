@@ -4,11 +4,14 @@
 ;;; 24 invariants per line, the quick checks, and the identity invariant for every assigned code point Part 1 does
 ;;; not list), GraphemeBreakTest.txt, WordBreakTest.txt and SentenceBreakTest.txt, CaseFolding.txt (statuses C, F,
 ;;; S and T, plus identity for every unlisted code point) and SpecialCasing.txt (unconditional, Final_Sigma and
-;;; tr/az entries). Prints one count line per file, then ALL_TESTS_PASSED or FAIL <section> check <n>.
+;;; tr/az entries). The segmenters also run against a rule-by-rule reference on random texts of every break class.
+;;; Prints one count line per file, then ALL_TESTS_PASSED or FAIL <section> check <n>.
 
 (import unicode :as uc)
 (import result :as res)
 (import unicode_utf8 :as u8)
+(import unicode_data_seg :as sd)
+(import unicode_data_prop :as pd)
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
@@ -894,6 +897,305 @@
          (okv (uc/nfkd (cat hangul (u (list 769 807)) "x")) (u (list 4352 4449 4520 807 769 120)))
          (equal (uc/nfkd (cat hangul hangul bad-byte)) (res/Err "unicode: invalid UTF-8 at byte 6")))))
 
+;; ---------------------------------------------------------------------------
+;; Rule-by-rule references for the table-driven segmenters
+;; ---------------------------------------------------------------------------
+
+;; Table columns of the scalars cps through the column map cm: the property values the UAX #29 rules name.
+(def- cols-of ((cps (list i64)) (cm str) (acc (list i64))) -> i64-vec
+  (if (null cps)
+    (i64-vec-from-list (reverse acc))
+    (cols-of (cdr cps) cm (cons (fx- (byte cm (fx- (sd/seg-code (car cps)) 35)) 35) acc))))
+
+;; Column k of v, or -1 outside it.
+(def- at ((v i64-vec) (k i64)) -> i64
+  (if (and (fx>= k 0) (fx< k (i64-vec-len v))) (i64-vec-ref v k) -1))
+
+;; True when x is one of xs.
+(def- one-of? ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= (car xs) x) t) (t (one-of? x (cdr xs)))))
+
+;; First position from k in direction d whose column is not in skip.
+(def- past ((v i64-vec) (k i64) (d i64) (skip (list i64))) -> i64
+  (if (one-of? (at v k) skip) (past v (fx+ k d) d skip) k))
+
+;; Number of columns equal to c that end just before position k, looking through skip.
+(def- run-before ((v i64-vec) (k i64) (c i64) (skip (list i64)) (n i64)) -> i64
+  (let ((p (past v (fx- k 1) -1 skip))) (if (fx= (at v p) c) (run-before v p c skip (fx+ n 1)) n)))
+
+;; GB3..GB999 at position k (1..n-1) of the grapheme columns v.
+(def- gb-break? ((v i64-vec) (k i64)) -> bool
+  (let* ((a (at v (fx- k 1))) (b (at v k)) (ext (list 4 16 17)))
+    (cond
+      ((and (fx= a 1) (fx= b 2)) nil)
+      ((or (one-of? a (list 1 2 3)) (one-of? b (list 1 2 3))) t)
+      ((and (fx= a 9) (one-of? b (list 9 10 12 13))) nil)
+      ((and (one-of? a (list 10 12)) (one-of? b (list 10 11))) nil)
+      ((and (one-of? a (list 11 13)) (fx= b 11)) nil)
+      ((or (one-of? b (list 4 5 8 16 17)) (fx= a 7)) nil)
+      ((and (fx= b 15) (one-of? a (list 5 16 17)) (fx= (at v (past v (fx- k 1) -1 (list 5 16 17))) 15)
+            (one-of? 17 (between v (past v (fx- k 1) -1 (list 5 16 17)) k nil))) nil)
+      ((and (fx= b 14) (fx= a 5) (fx= (at v (past v (fx- k 2) -1 ext)) 14)) nil)
+      ((and (fx= a 6) (fx= b 6)) (fx= (fxand (run-before v k 6 nil 0) 1) 0))
+      (t t))))
+
+;; The columns of v strictly between a and b.
+(def- between ((v i64-vec) (a i64) (b i64) (acc (list i64))) -> (list i64)
+  (if (fx<= (fx- b a) 1) acc (between v a (fx- b 1) (cons (at v (fx- b 1)) acc))))
+
+;; WB3..WB999 at position k of the word columns v; 19 and 20 are Extended_Pictographic, 20 also ALetter.
+(def- wb-break? ((v i64-vec) (k i64)) -> bool
+  (let* ((ign (list 4 5 7)) (ahl (list 9 10 20)) (ml (list 11 13 14)) (mn (list 11 13 15))
+         (x (at v (fx- k 1))) (c (at v k))
+         (pa (past v (fx- k 1) -1 ign)) (a (at v pa)) (a2 (at v (past v (fx- pa 1) -1 ign)))
+         (c2 (at v (past v (fx+ k 1) 1 ign))))
+    (cond
+      ((and (fx= x 1) (fx= c 2)) nil)
+      ((or (one-of? x (list 1 2 3)) (one-of? c (list 1 2 3))) t)
+      ((and (fx= x 5) (one-of? c (list 19 20))) nil)
+      ((and (fx= x 18) (fx= c 18)) nil)
+      ((one-of? c ign) nil)
+      ;; WB4 does not reach back over a line break or the start of the text.
+      ((one-of? a (list -1 1 2 3)) t)
+      ((and (one-of? a ahl) (one-of? c ahl)) nil)
+      ((and (one-of? a ahl) (one-of? c ml) (one-of? c2 ahl)) nil)
+      ((and (one-of? a2 ahl) (one-of? a ml) (one-of? c ahl)) nil)
+      ((and (fx= a 9) (fx= c 11)) nil)
+      ((and (fx= a 9) (fx= c 12) (fx= c2 9)) nil)
+      ((and (fx= a2 9) (fx= a 12) (fx= c 9)) nil)
+      ((and (or (fx= a 16) (one-of? a ahl)) (fx= c 16)) nil)
+      ((and (fx= a 16) (one-of? c ahl)) nil)
+      ((and (fx= a2 16) (one-of? a mn) (fx= c 16)) nil)
+      ((and (fx= a 16) (one-of? c mn) (fx= c2 16)) nil)
+      ((and (fx= a 8) (fx= c 8)) nil)
+      ((and (or (one-of? a (list 8 16 17)) (one-of? a ahl)) (fx= c 17)) nil)
+      ((and (fx= a 17) (or (one-of? c (list 8 16)) (one-of? c ahl))) nil)
+      ((and (fx= a 6) (fx= c 6)) (fx= (fxand (run-before v k 6 ign 0) 1) 0))
+      (t t))))
+
+;; SB3..SB998 at position k of the sentence columns v.
+(def- sb-break? ((v i64-vec) (k i64)) -> bool
+  (let* ((ign (list 3 5)) (para (list 1 2 4)) (x (at v (fx- k 1))) (c (at v k))
+         (p1 (past v (fx- k 1) -1 ign)) (p2 (past v p1 -1 (list 3 5 6))) (p3 (past v p2 -1 (list 3 5 14)))
+         (sep? (one-of? (at v p1) para))
+         (a (at v p1)) (before (at v (past v (fx- p1 1) -1 ign)))
+         (term (if sep? -1 (at v p3)))
+         (sp? (not (fx= p1 p2)))
+         (stop (at v (past v k 1 (list 0 3 5 6 10 12 14)))))
+    (cond
+      ((and (fx= x 1) (fx= c 2)) nil)
+      ((one-of? x para) t)
+      ((one-of? c ign) nil)
+      ((and (fx= a 11) (fx= c 10)) nil)
+      ((and (fx= a 11) (fx= c 8) (one-of? before (list 7 8))) nil)
+      ((not (one-of? term (list 11 13))) nil)
+      ((and (fx= term 11) (fx= stop 7)) nil)
+      ((one-of? c (list 11 12 13)) nil)
+      ((and (not sp?) (fx= c 14)) nil)
+      ((or (fx= c 6) (one-of? c para)) nil)
+      (t t))))
+
+;; Byte offsets of the boundaries of the scalars cps from the rule test (kind 0 graphemes, 1 words, 2 sentences).
+(def- rule-bounds ((cps (list i64)) (v i64-vec) (kind i64) (k i64) (off i64) (acc (list i64))) -> (list i64)
+  (if (null cps)
+    (reverse (cons off acc))
+    (rule-bounds (cdr cps) v kind (fx+ k 1) (fx+ off (u8/cp-len (car cps)))
+                 (if (or (fx= k 0) (case kind (0 (gb-break? v k)) (1 (wb-break? v k)) (else (sb-break? v k)))) (cons off acc) acc))))
+
+;; One scalar or more of every segmentation class, weighted towards the ones long rules look at.
+(def- class-samples () -> i64-vec
+  (i64-vec-from-list
+    (list 0 9 10 13 32 32 33 34 34 39 39 40 44 44 46 46 46 58 59 48 57 95 65 90 97 122 97 133 160 173 169 768 803 775 8205 8205 8204
+          1417 1488 1514 1523 1524 1536 1632 1643 1757 1807 1809 2307 2325 2381 2404 2509 3585 3635 3648 4352 4449 4520 6158 7296
+          8192 8216 8228 8232 8239 8252 8265 8288 9410 10084 12288 12293 12354 12441 12450 12540 19968 20013 44032 44033 65039
+          65281 65292 65294 65438 69837 70082 127462 127463 127995 128102 128105 128512 129307 194560 917505 917536 1040 1078 924 963 453 223 329 496)))
+
+;; One scalar per column of the word table.
+(def- word-samples () -> i64-vec
+  (i64-vec-from-list (list 33 13 10 133 768 8205 127462 173 12450 1488 97 39 34 46 58 44 48 95 32 10084 9410 122)))
+
+;; One scalar per column of the sentence table.
+(def- sentence-samples () -> i64-vec
+  (i64-vec-from-list (list 43 13 10 768 8232 173 32 98 65 19968 49 46 44 33 41 46)))
+
+;; One scalar per column of the grapheme table.
+(def- grapheme-samples () -> i64-vec
+  (i64-vec-from-list (list 97 13 10 0 8204 8205 127462 1536 2307 4352 4449 4520 44032 44033 128105 2325 768 2381)))
+
+;; Next state of a 40-bit xorshift generator.
+(def- rnd ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 1099511627775)) (b (fxxor a (fxshr a 7))))
+    (fxand (fxxor b (fxshl b 17)) 1099511627775)))
+
+;; k scalars drawn from v, each repeated with chance 1 in 4 so that runs reach the word-at-a-time paths.
+(def- draw ((v i64-vec) (r i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx= k 0)
+    acc
+    (let* ((r1 (rnd r)) (again (and (pairp acc) (fx= (fxand (fxshr r1 5) 3) 0))))
+      (draw v r1 (fx- k 1) (cons (if again (car acc) (i64-vec-ref v (fxmod (fxshr r1 9) (i64-vec-len v)))) acc)))))
+
+;; Checks the three segmenters and grapheme-next, grapheme-count and the string forms against the rules on n random
+;; texts; false at the first difference.
+(def- rules-ok? ((v i64-vec) (r i64) (n i64)) -> bool
+  (if (fx= n 0)
+    t
+    (let* ((r1 (rnd r)) (cps (draw v r1 (fxmod (fxshr r1 11) 26) nil)) (x (u cps))
+           (gb (rule-bounds cps (cols-of cps (sd/seg-gcol) nil) 0 0 0 nil)))
+      (and (equal (uc/grapheme-bounds x) (res/Ok gb))
+           (equal (uc/word-bounds x) (res/Ok (rule-bounds cps (cols-of cps (sd/seg-wcol) nil) 1 0 0 nil)))
+           (equal (uc/sentence-bounds x) (res/Ok (rule-bounds cps (cols-of cps (sd/seg-scol) nil) 2 0 0 nil)))
+           (walk-ok? x gb)
+           (equal (uc/grapheme-count x) (res/Ok (fx- (length gb) 1)))
+           (equal (joined (uc/graphemes x)) x) (equal (joined (uc/words x)) x) (equal (joined (uc/sentences x)) x)
+           (fx= (uc/display-width x) (widths (uc/graphemes x) nil 0)) (fx= (uc/display-width-cjk x) (widths (uc/graphemes x) t 0))
+           (equal (uc/to-title x) (res/Ok (title-words (uc/words x))))
+           (rules-ok? v r1 (fx- n 1))))))
+
+;; The concatenation of a list result ("" for an Err).
+(def- joined ((r (res/Result (list str) str))) -> str
+  (match r ((res/Ok xs) (string-join xs "")) (_ "")))
+
+;; Sum of the display widths of the clusters of a list result.
+(def- widths ((r (res/Result (list str) str)) (cjk bool) (acc i64)) -> i64
+  (match r
+    ((res/Ok xs) (if (null xs) acc (widths (res/Ok (cdr xs)) cjk (fx+ acc (if cjk (uc/display-width-cjk (car xs)) (uc/display-width (car xs)))))))
+    (_ -1)))
+
+;; Titlecase of every word: the first Cased scalar alone to titlecase, each later one alone to lowercase.
+(def- title-words ((r (res/Result (list str) str))) -> str
+  (match r ((res/Ok xs) (string-join (map-title xs nil) "")) (_ "<err>")))
+
+;; Applies title-word to every word.
+(def- map-title ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (map-title (cdr xs) (cons (match (uc/utf8-code-points (car xs)) ((res/Ok cps) (title-word cps nil "")) (_ "<err>")) acc))))
+
+;; Titlecase of one word from its scalars (seen: a Cased one came before).
+(def- title-word ((cps (list i64)) (seen bool) (acc str)) -> str
+  (if (null cps)
+    acc
+    (let* ((cp (car cps)) (x (u (list cp))))
+      (title-word (cdr cps) (or seen (uc/cased? cp))
+                  (cat acc (cond (seen (oks (uc/to-lower x))) ((uc/cased? cp) (oks (uc/to-title x))) (t x)))))))
+
+;; Little-endian word of the UTF-8 encoding of scalar cp, zero-padded.
+(def- word-of ((cp i64)) -> i64
+  (bytes-u32-at (cat (u (list cp)) (bytes-of (list 0 0 0))) 0))
+
+;; Every direct table reader agrees with the code point lookup for each scalar from cp on, and with misc-width.
+(def- readers-ok? ((cp i64)) -> bool
+  (cond
+    ((fx>= cp 1114112) t)
+    ((fx= cp 55296) (readers-ok? 57344))
+    ((let ((w (word-of cp)) (s (sd/seg-code cp)))
+       (cond
+         ((fx< cp 2048)
+          (and (fx= (sd/seg-w2 w) s)
+               (fx= (fxand (fxshr (fx- (byte (pd/width-two-byte) (fx- (fxshr cp 1) 64)) 35) (fxshl (fxand cp 1) 1)) 3)
+                    (pd/misc-width (pd/misc-of cp)))))
+         ((fx< cp 65536) (fx= (sd/seg-w3 w) s))
+         ((fx= (fxshr cp 12) 31) (fx= (sd/seg-w4 w) s))
+         (t (and (fx>= s 35) (fx< s (sd/seg-bad))))))
+     (readers-ok? (fx+ cp 1)))
+    (t nil)))
+
+;; Overlong forms and surrogates read as ill-formed.
+(def- ill-formed-codes-ok? () -> bool
+  (let ((bad (sd/seg-bad)) (over2 (bytes-of (list 193 191 0 0))) (over3 (bytes-of (list 224 159 191 0))) (surr (bytes-of (list 237 160 128 0))))
+    (and (fx= (sd/seg-w2 (bytes-u32-at over2 0)) bad) (fx= (sd/seg-w3 (bytes-u32-at over3 0)) bad) (fx= (sd/seg-w3 (bytes-u32-at surr 0)) bad))))
+
+;; Titlecase words that start after a digit, an underscore or a letter, simple folding of a sharp s inside a word, and
+;; cp-fold over a truncated sequence, after k bytes of text.
+(def- word-steps-ok? ((k i64)) -> bool
+  (if (fx= k 9)
+    t
+    (let ((p (rep "." k)) (cut (bytes-of (list 226 130))) (ss (u (list 223))))
+      (and (okv (uc/to-title (cat p "a1bcdefgh 1IJKLMNO b_cdefghij_K lm.NOPQRSTU")) (cat p "A1bcdefgh 1Ijklmno B_cdefghij_k Lm.nopqrstu"))
+           (okv (uc/case-fold-simple (cat p "STRA" ss "E Gro" ss "e " (u (list 201 223 201)))) (cat p "stra" ss "e gro" ss "e " (u (list 233 223 233))))
+           (fx= (uc/cp-fold (cat p cut "A" (u (list 233)) cut) 0 (lambda ((a i64) (c i64)) -> i64 (fx+ (fx* a 3) (if (fx= c 65533) 1 (if (fx= c 46) 0 2)))))
+                52)
+           (word-steps-ok? (fx+ k 1))))))
+
+;; Turkic lowercasing around the U+0307 that follows an I, with k bytes of text before it.
+(def- turkic-dot-ok? ((k i64)) -> bool
+  (if (fx= k 9)
+    t
+    (let* ((p (rep "b" k)) (dot (u (list 775))) (below (u (list 803))) (acute (u (list 769))) (none (u (list 305))))
+      (and (okv (uc/to-lower-turkic (cat p "I" dot "x I" below dot "I" acute dot "I" dot dot "abcdefg" dot))
+                (cat p "ix i" below none acute dot "i" dot "abcdefg" dot))
+           (okv (uc/to-upper-turkic (cat p "i" dot "abcdefgi")) (cat (rep "B" k) (u (list 304)) dot "ABCDEFG" (u (list 304))))
+           (okv (uc/case-fold-turkic (cat p "I" dot (u (list 304)) "Iabcdefgh")) (cat p none dot "i" none "abcdefgh"))
+           (turkic-dot-ok? (fx+ k 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Digests of the generated property tables
+;; ---------------------------------------------------------------------------
+
+;; Mixes x into a 40-bit digest.
+(def- mix ((h i64) (x i64)) -> i64
+  (fxand (fx+ (fx* (fxand h 34359738367) 16777619) (fx+ x 97)) 1099511627775))
+
+;; Mixes the bytes of s from i and its length into h.
+(def- mix-str ((h i64) (s str) (i i64)) -> i64
+  (if (fx>= i (len s)) (mix h (len s)) (mix-str (mix h (byte s i)) s (fx+ i 1))))
+
+;; Digest of f over every code point from cp on, surrogates included.
+(def- digest ((f (fn (i64 i64) i64)) (cp i64) (h i64)) -> i64
+  (if (fx> cp 1114111) h (digest f (fx+ cp 1) (funcall f h cp))))
+
+;; Every property of every code point against digests pinned from the tables generated before the direct segmentation
+;; tables. A table compared only with itself would hide a wrong entry. After a UCD update, pin the new digests.
+(def- property-digests () -> (list bool)
+  (list
+    (fx= (digest (lambda ((h i64) (cp i64)) -> i64 (mix-str h (uc/general-category cp) 0)) 0 7) 557496265137)
+    (fx= (digest (lambda ((h i64) (cp i64)) -> i64 (mix-str h (uc/script cp) 0)) 0 7) 856619031228)
+    (fx= (digest (lambda ((h i64) (cp i64)) -> i64 (mix-str h (uc/east-asian-width cp) 0)) 0 7) 284050983438)
+    (fx= (digest (lambda ((h i64) (cp i64)) -> i64
+                   (mix h (fx+ (uc/cp-width cp) (fx+ (if (uc/emoji? cp) 8 0) (if (uc/default-ignorable? cp) 16 0)))))
+                 0 7)
+         627307716663)
+    (fx= (digest (lambda ((h i64) (cp i64)) -> i64
+                   (let ((k (sd/seg-class cp)))
+                     (mix (mix h (fx+ (sd/seg-gcb k) (fx* 32 (sd/seg-wb k)))) (fx+ (sd/seg-sb k) (fx* 32 (sd/seg-x k))))))
+                 0 7)
+         44608847609)
+    (fx= (digest (lambda ((h i64) (cp i64)) -> i64 (mix h (fx+ (uc/display-width (u8-of cp)) (fx* 4 (uc/display-width-cjk (u8-of cp)))))) 0 7)
+         1001737752095)))
+
+;; UTF-8 of cp, or "" for a surrogate.
+(def- u8-of ((cp i64)) -> str
+  (match (uc/utf8-encode cp) ((res/Ok s) s) (_ "")))
+
+;; Widths at the edges of the control and printable ranges, alone and after k + 7 printable bytes that take the
+;; word-at-a-time path, with text after them too.
+(def- width-edges-ok? ((k i64)) -> bool
+  (if (fx= k 16)
+    t
+    (let ((p (rep "a" (fx+ k 7))))
+      (and (width-edge? p 0 0) (width-edge? p 9 0) (width-edge? p 31 0) (width-edge? p 32 1) (width-edge? p 126 1) (width-edge? p 127 0)
+           (width-edge? p 128 0) (width-edge? p 159 0) (width-edge? p 160 1) (width-edge? p 173 1)
+           (width-edges-ok? (fx+ k 1))))))
+
+;; True when cp has w columns as a code point, alone, after p, and between p and more text.
+(def- width-edge? ((p str) (cp i64) (w i64)) -> bool
+  (let ((x (u (list cp))) (n (len p)))
+    (and (fx= (uc/cp-width cp) w) (fx= (uc/display-width x) w) (fx= (uc/display-width-cjk x) w)
+         (fx= (uc/display-width (cat p x)) (fx+ n w))
+         (fx= (uc/display-width (cat x p)) (fx+ n w))
+         (fx= (uc/display-width (cat p x p x x p)) (fx+ (fx* 3 n) (fx* 3 w))))))
+
+;; Boundaries of long blank runs beside words: one held boundary at each end, however long the run is.
+(def- blank-runs-ok? ((k i64)) -> bool
+  (if (fx= k 40)
+    t
+    (let ((gap (rep " " (fx+ k 1))) (z (u (list 1078))))
+      (and (equal (uc/word-bounds (cat "a." gap "b")) (res/Ok (list 0 1 2 (fx+ k 3) (fx+ k 4))))
+           (equal (uc/word-bounds (cat "ab" gap "12" gap)) (res/Ok (list 0 2 (fx+ k 3) (fx+ k 5) (fx+ k (fx+ k 6)))))
+           (equal (uc/word-bounds (cat z gap z "9" gap (u (list 769)) "c")) (res/Ok (list 0 2 (fx+ k 3) (fx+ k 6) (fx+ k (fx+ k 9)) (fx+ k (fx+ k 10)))))
+           (equal (uc/word-bounds (cat gap "\t" gap)) (res/Ok (list 0 (fx+ k 1) (fx+ k 2) (fx+ k (fx+ k 3)))))
+           (blank-runs-ok? (fx+ k 1))))))
+
 ;; Runs the conformance files and the unit sections.
 (def main () -> str (!io !fs-ro)
   (let* ((nt (normalization-test))
@@ -917,5 +1219,14 @@
           ((not w7) "FAIL wave7 fast-path regressions")
           ((not (sentence-lanes-ok? 0)) "FAIL sentence SWAR boundaries")
           ((not (bulk-boundary-ok?)) "FAIL mixed-encoding bulk boundaries")
+          ((not (and (readers-ok? 128) (ill-formed-codes-ok?))) "FAIL class table readers")
+          ((not (turkic-dot-ok? 0)) "FAIL Turkic dots")
+          ((not (and (rules-ok? (class-samples) 88172645463325 8000) (rules-ok? (word-samples) 362436069 8000)
+                     (rules-ok? (sentence-samples) 521288629 8000) (rules-ok? (grapheme-samples) 5783321 8000)))
+           "FAIL segmenters against the UAX #29 rules")
+          ((not (width-edges-ok? 0)) "FAIL display widths at the control and printable edges")
+          ((fx>= (first-bad (property-digests) 0) 0) (cat "FAIL property digest " (str (first-bad (property-digests) 0))))
+          ((not (blank-runs-ok? 0)) "FAIL word boundaries of blank runs")
+          ((not (word-steps-ok? 0)) "FAIL word-at-a-time case and fold steps")
           ((fx> (len unit) 0) unit)
           (t "ALL_TESTS_PASSED"))))
