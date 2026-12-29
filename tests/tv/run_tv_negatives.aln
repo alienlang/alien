@@ -683,13 +683,28 @@
     "/-" "theorem tv_cert_main : AlienTV.RefinesModH2Mir certSrcMod certMirMod AlienTV.x64Abi := trivial" "-/"
     d2 "#print axioms tv_cert_main"))
 
+;; A goal line that `--check-cert-goal` accepts.
+(def- ok-wasm-goal () -> str
+  (cat "theorem tv_cert_main : AlienTV.WasmRefinesAirH certSrcMod certWasmBT certWasmLen certManifest certGlobalRoles :=\n"
+       "  source_to_wasm_sound certSrcMod certOptMod certWasmBT certWasmLen certManifest certGlobalRoles "
+       "certS1Wit certS3Wit tv_wasm_valid tv_stage1_ok tv_stage3_ok\n"))
+
+;; M24h: the accepted goal plus `set_option debug.<opt>`, which skips the kernel check or proves goals by `sorry`, must be
+;; refused with exactly the words `want` in the message, so that another reason to refuse cannot hide a missing word.
+(def- check-debug-opt ((alien-tv str) (td str) (opt str) (want str)) -> bool (!io !fs !exec !try)
+  (let* ((p (sh/path-join td (cat "m24h_" opt ".lean")))
+         (_w (write-file p (cat "set_option debug." opt " true\n" (ok-wasm-goal))))
+         (r (sh/exec-cmd (list alien-tv "--check-cert-goal" p) ""))
+         (msg (cat "REJECT: missing pinned tv_cert_main soundness goal: forbidden token(s) [" want "]")))
+    (if (and (fx= (at r 0) 1) (equal (s/trim (at r 2)) msg))
+      (progn (print (cat "[KILL M24h-" opt "] production --check-cert-goal rejected debug." opt ", words [" want "]")) t)
+      (error (cat "M24h debug." opt " escaped: rc=" (str (at r 0)) " " (at r 2) (at r 1))))))
+
 ;; Gate A cert-goal smuggling/shadowing table (R5-M2, M30a-pos, R6-H1, R7-C1).
 (def- run-gate-a-cert-goal-table ((alien-tv str) (td str)) -> bool (!io !fs !exec !try)
   (let ((hide "open AlienTV hiding RefinesModH2Mir\n")
         (tgoal "theorem tv_cert_main : RefinesModH2Mir certSrcMod certMirMod x64Abi := ")
-        (ok-goal (cat "theorem tv_cert_main : AlienTV.WasmRefinesAirH certSrcMod certWasmBT certWasmLen certManifest certGlobalRoles :=\n"
-                      "  source_to_wasm_sound certSrcMod certOptMod certWasmBT certWasmLen certManifest certGlobalRoles "
-                      "certS1Wit certS3Wit tv_wasm_valid tv_stage1_ok tv_stage3_ok\n")))
+        (ok-goal (ok-wasm-goal)))
     (table-calls! check-cert-goal (alien-tv td)
       ;; Round 5 Panel B R5-M2: comment smuggling AND implication smuggling MUST be rejected!
       ("TvCertCommentSmuggle.lean"
@@ -700,11 +715,6 @@
        1 "[KILL R5-M2-impl] production --check-cert-goal rejected implication smuggling exit 1" "R5-M2 implication smuggling escaped")
       ("TvCertOkGoal.lean" (cat "set_option maxRecDepth 131072\n" ok-goal)
        0 "[POS M30a-goal] production --check-cert-goal accepted valid AlienTV.WasmRefinesAirH goal exit 0" "M30a matched positive goal gate failed")
-      ;; The same accepted goal plus one `debug` option: Lean then skips the kernel check or proves every goal by `sorry`.
-      ("TvCertSkipKernel.lean" (cat "set_option debug.skipKernelTC true\n" ok-goal)
-       1 "[KILL M24h-skip-kernel] production --check-cert-goal rejected debug.skipKernelTC exit 1" "M24h debug.skipKernelTC escaped")
-      ("TvCertBySorry.lean" (cat "set_option debug.byAsSorry true\n" ok-goal)
-       1 "[KILL M24h-by-sorry] production --check-cert-goal rejected debug.byAsSorry exit 1" "M24h debug.byAsSorry escaped")
       ;; Panel B R6-H1: inductive/structure/multi-line-def/binder `[Bogus]` goal smuggling ALL rejected!
       ("r6_inductive.lean" (cat hide "inductive RefinesModH2Mir (_ : AirMod) (_ : MirMod) (_ : TargetAbi) : Prop where | mk\n" tgoal ".mk\n")
        1 "[KILL R6-H1-inductive] production --check-cert-goal rejected inductive shadowing exit 1" "R6-H1 inductive escaped")
@@ -734,6 +744,12 @@
       (expect-cmd-rc (list alien-tv "--check-cert-goal" m30a-wg) 1
         "[KILL M30a-wrong-goal] production --check-cert-goal rejected sorry-free wrong goal exit 1" "M30a production goal gate failed")
       (run-gate-a-cert-goal-table alien-tv td)
+      (check-debug-opt alien-tv td "skipKernelTC" "debug, skipKernelTC")
+      (check-debug-opt alien-tv td "byAsSorry" "debug, byAsSorry")
+      (check-debug-opt alien-tv td "proofAsSorry" "debug, proofAsSorry")
+      (check-debug-opt alien-tv td "terminalTacticsAsSorry" "debug, terminalTacticsAsSorry")
+      ;; A `debug` option that the word list does not name: `debug` alone must be enough.
+      (check-debug-opt alien-tv td "someOtherOption" "debug")
       ;; Confirm run_verify.aln's own TvCert.lean gate rejects the Char-literal bypass!
       (write-file r7-tvcert (read-file r7-c1a))
       (if (not (fx= (at (sh/exec-cmd (list alien-run "--lib-dir" lib-d rv "--audit-lean-file" r7-tvcert) "") 0) 0))
