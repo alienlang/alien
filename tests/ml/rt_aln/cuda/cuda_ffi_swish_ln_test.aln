@@ -427,6 +427,71 @@
 (def load-raw ((dt int) (w int) (raw int)) -> f64
   (num/load-value (rt/make-buffer 1 1 4096 1 w dt 1 0 -1 (rt/wire-int raw w)) 0))
 
+;; Scalar boundaries, from both sides. Far values such as 1e30 and infinity
+;; stay clamped even when a bound moves to the next wider type, so each
+;; clamp row takes the bound itself and values close to it on both sides. A
+;; bound that moves across one of these values and so stores another integer
+;; for it fails. The i64 and u64 rows use the neighbouring
+;; doubles, because no double sits between those values and 2^63 or 2^64.
+(def codec-boundary-tests () -> int !io
+  (+ (check! "i32 upper clamp sits at 2^31 - 1"
+       (and (store-raw? 2147483646.5 2 4 2147483646)
+            (store-raw? 2147483647.0 2 4 2147483647)
+            (store-raw? 2147483647.5 2 4 2147483647)
+            (store-raw? 2147483648.0 2 4 2147483647)
+            (store-raw? 2147483648.5 2 4 2147483647)))
+     (check! "i32 lower clamp sits at -2^31"
+       (and (store-raw? -2147483647.5 2 4 2147483649)
+            (store-raw? -2147483648.0 2 4 2147483648)
+            (store-raw? -2147483648.5 2 4 2147483648)
+            (store-raw? -2147483649.0 2 4 2147483648)
+            (store-raw? -2147483649.5 2 4 2147483648)))
+     (check! "u32 upper clamp sits at 2^32 - 1"
+       (and (store-raw? 4294967294.5 3 4 4294967294)
+            (store-raw? 4294967295.0 3 4 4294967295)
+            (store-raw? 4294967295.5 3 4 4294967295)
+            (store-raw? 4294967296.0 3 4 4294967295)
+            (store-raw? 4294967296.5 3 4 4294967295)))
+     (check! "u32 lower clamp sits at zero"
+       (and (store-raw? 1.5 3 4 1) (store-raw? 1.0 3 4 1) (store-raw? 0.0 3 4 0)
+            (store-raw? -0.5 3 4 0) (store-raw? -1.0 3 4 0) (store-raw? -1.5 3 4 0)))
+     (check! "i64 upper clamp sits at 2^63"
+       (and (store-raw? 9223372036854774784.0 4 8 9223372036854774784)
+            (store-raw? 9223372036854775808.0 4 8 9223372036854775807)
+            (store-raw? 9223372036854777856.0 4 8 9223372036854775807)))
+     (check! "i64 lower clamp sits at -2^63"
+       (and (store-raw? -9223372036854774784.0 4 8 9223372036854776832)
+            (store-raw? -9223372036854775808.0 4 8 9223372036854775808)
+            (store-raw? -9223372036854777856.0 4 8 9223372036854775808)))
+     (check! "u64 upper clamp sits at 2^64"
+       (and (store-raw? 18446744073709549568.0 5 8 18446744073709549568)
+            (store-raw? 18446744073709551616.0 5 8 18446744073709551615)
+            (store-raw? 18446744073709555712.0 5 8 18446744073709551615)))
+     (check! "u64 lower clamp sits at zero"
+       (and (store-raw? 1.5 5 8 1) (store-raw? 1.0 5 8 1) (store-raw? 0.0 5 8 0)
+            (store-raw? -0.5 5 8 0) (store-raw? -1.0 5 8 0) (store-raw? -1.5 5 8 0)))
+     ;; 0x47EFFFFFF0000000 is the first magnitude that rounds to binary32
+     ;; infinity, so the double just below it is still finite and the bound
+     ;; itself is not, whatever the sign.
+     (check! "finite? ends at the binary32 overflow boundary"
+       (and (num/finite? (bits->f64 5183643170835005439))
+            (not (num/finite? (bits->f64 5183643170835005440)))
+            (num/finite? (bits->f64 14407015207689781247))
+            (not (num/finite? (bits->f64 14407015207689781248)))))
+     ;; 65519.99999999999 reads as the double just below 65520.
+     (check! "half overflow to infinity starts at 65520"
+       (and (= (num/half-encode 65504.0) 31743) (= (num/half-encode 65519.99999999999) 31743)
+            (= (num/half-encode 65520.0) 31744) (= (num/half-encode -65519.99999999999) 64511)
+            (= (num/half-encode -65520.0) 64512)))
+     ;; Through the store, where an extra step over binary32 would round up to 65520 first.
+     (check! "a half store rounds once"
+       (and (store-raw? 65519.99999999999 7 2 31743) (store-raw? 65520.0 7 2 31744)
+            (store-raw? -65519.99999999999 7 2 64511) (store-raw? -65520.0 7 2 64512)))
+     (check! "int8 clamp sits at 127, not 128"
+       (and (= (num/round-i8 126.5) 126) (= (num/round-i8 127.0) 127)
+            (= (num/round-i8 127.5) 127) (= (num/round-i8 -126.5) -126)
+            (= (num/round-i8 -127.0) -127) (= (num/round-i8 -127.5) -127)))))
+
 ;; Dtype codes 0..5 and 7..9 against the C scalar codec (rt_set_f64 and rt_get_f64, with
 ;; code 9 carrying the signed int8 bytes the quant callers store). Expected raws and
 ;; decoded bits were computed from the C types, not from this module. Bool and unknown
@@ -474,7 +539,8 @@
      (check! "wide integer loads round to nearest even like a C double cast"
        (and (= (f64->bits (load-raw 4 8 9223372036854775807)) 4890909195324358656)
             (= (f64->bits (load-raw 5 8 18446744073709551615)) 4895412794951729152)
-            (= (f64->bits (load-raw 5 8 9007199254740993)) 4845873199050653696)))))
+            (= (f64->bits (load-raw 5 8 9007199254740993)) 4845873199050653696)))
+     (codec-boundary-tests)))
 
 ;; Build CPU reference input bytes directly, independently of dequantization implementation.
 (def float-bytes ((xs (list f64))) -> str
