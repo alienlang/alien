@@ -1025,8 +1025,9 @@
                                                         (dbm-host-target)
                                                         (sh/path-join wd "mlm_ampk_ffi_state_s.o")) nil nil 300)
                                              (mlm-pool-probe-job wd)
-                                             (mlm-fs-leaf-spec wd "ml_mobile CPU tiers build"
-                                               "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als" "xa-mlm-cpu-tiers-src" "mlm_cpu_tiers.o")
+                                             (vec "ml_mobile CPU tiers build"
+                                                  (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_cpu.aln"
+                                                        (dbm-host-target) (sh/path-join wd "mlm_cpu_tiers.o")) nil nil 300)
                                              (vec "ml_mobile native open API build"
                                                   (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/open/build_open_host.aln"
                                                         (dbm-host-target) (sh/path-join wd "mlm_ampk_open_api_s.o")

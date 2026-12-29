@@ -1,0 +1,33 @@
+#!/usr/bin/env alien-run
+;;; Build the verified CPU policy and its target-specific public ABI in one object: TARGET OUT.o [flags].
+
+(import sh :as sh)
+(import str :as s)
+
+;; The data-import adapter is outside the IR verifier's authority; always verify the policy independently first.
+(def- compile ((src str) (defs str) (target str) (out str) (flags (list str))) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-Os" "--target" target
+                                      "--file" src "--quoted-def" defs "--out-obj" out) flags) "")))
+    (if (not (fx= (at r 0) 0)) (print-err (cat (at r 1) (at r 2))))
+    (at r 0)))
+
+;; Bare native targets select the same object ABI as their hosted counterparts, without changing the caller's flags.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv))) (target (car args)) (out (cadr args)) (flags (cddr args))
+         (wasm (equal target "wasm32-none")) (a64 (s/starts-with target "aarch64-"))
+         (supported (member target (list "wasm32-none" "x86-64-none" "x86-64-linux" "x86-64-linux-android"
+                                        "aarch64-none" "aarch64-linux" "aarch64-linux-android" "aarch64-apple-none"
+                                        "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim")))
+         (policy "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als")
+         (defs (cat "xa-mlm-cpu-tiers-src," (if wasm "xa-mlm-cpu-wasm"
+                      (cat "xa-mlm-cpu-native," (if a64 "xa-mlm-cpu-a64" "xa-mlm-cpu-x64"))))))
+    (if (not supported) (error (cat "build_cpu: unsupported target " target)))
+    (sh/with-temp-dir "ampk-cpu"
+      (lambda ((dir str))
+        (let* ((src (sh/path-join dir "cpu.als"))
+               (rc (compile policy "xa-mlm-cpu-tiers-src" target (sh/path-join dir "policy.o")
+                            (cons "--verify-ir" flags))))
+          (if (not (fx= rc 0)) rc
+            (progn
+              (write-file src (cat (read-file policy) (read-file "ext/ml_mobile/runtime/ampk_cpu_s.als")))
+              (compile src defs target out (cons (if wasm "--verify-ir" "--allow-extern-c") flags)))))))))

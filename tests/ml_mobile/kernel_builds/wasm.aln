@@ -180,10 +180,11 @@
                (mut-text (tc/mutate-source (read-file "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als")
                                            "(return (- count 1))"
                                            "(return (if (= count 3) 1 (- count 1)))"))
-               (_mw (write-file mut-src (or mut-text (error "dispatch canary: the selector source drifted"))))
+               (_mw (write-file mut-src (cat (or mut-text (error "dispatch canary: the selector source drifted"))
+                                           (read-file "ext/ml_mobile/runtime/ampk_cpu_s.als"))))
                (cm (if (fx= (at l2 0) 0)
                      (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
-                                        "--verify-ir" "--file" mut-src "--quoted-def" "xa-mlm-cpu-tiers-src"
+                                        "--verify-ir" "--file" mut-src "--quoted-def" "xa-mlm-cpu-tiers-src,xa-mlm-cpu-wasm"
                                         "--out-obj" mut-obj) "") l2))
                (dw-m (cat dir "/dispatch-rel-mutant.wasm"))
                (l3 (if (fx= (at cm 0) 0)
@@ -277,7 +278,7 @@
   ;; The combined scalar object includes the vector f32 dot, so import its kernels in the isolated link.
   (def- audit-scalar-tier ((ld str) (dir str) (full str) (objs (list str)) (leaves (list str))) -> i64 (!io !fs-ro !exec)
     (let* ((scalar (cat dir "/ampk-scalar.wasm")) (r (tc/wasm-opcode-counts (read-file full)))
-           (plain (list (nth 1 leaves))) (vectors (wasm-object-simd leaves 0))
+           (plain (list (nth 1 leaves) (nth 5 leaves) (nth 8 leaves))) (vectors (wasm-object-simd leaves 0))
            (exports (scalar-isolation-exports (wasm-exports)))
            (link (tc/fp-link-wasm (list ld "--no-entry" "--import-undefined") exports scalar objs plain "full")))
       (cond
