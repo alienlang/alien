@@ -70,7 +70,8 @@
          "  public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64\n"
          "  public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8\n}\n"))
 
-  ;; Extract a Linux-compilable Swift Store shim (with Observation stub) from generated Swift UI source.
+  ;; Extract a Swift Store shim that needs no Apple framework (with Observation stub) from generated Swift UI source. The image
+  ;; loader is compiled out on a Mac too: the layout test beside it has geometry types of its own.
   (def extract-swift-store-shim ((sw-src str) (app-name str)) -> str
     (let* ((cut1 (str-find-idx sw-src "#if canImport(SwiftUI)" 0))
            (cut2 (str-find-idx sw-src (cat "@MainActor\npublic final class " app-name "Store") 0))
@@ -82,7 +83,7 @@
            "\n#if canImport(Foundation)\nimport Foundation\n#endif\n"
            (sw-obs-stub)
            (sw-receipt-stub app-name)
-           (sub sw-src cut2 cut3) "\n")))
+           (s/replace-all (sub sw-src cut2 cut3) "canImport(ImageIO)" "false") "\n")))
 
   ;; Extract a Linux-compilable Swift noop Store shim from generated Swift UI source.
   (def extract-swift-noop-shim ((sw-src str) (app str) (use-stub-obs bool)) -> str
