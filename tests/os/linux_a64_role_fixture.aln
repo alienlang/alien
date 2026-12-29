@@ -1,0 +1,126 @@
+;;; An ordinary GC-managed role for the static AArch64 Linux test.
+;;; It deliberately allocates far more than the old 32 MiB fixture pool, because only real kernel
+;;; mappings can make this program pass. The argument count selects the success path or one of
+;;; the failure paths that _start has to report without inventing a successful exit.
+
+(import str :as s)
+
+(extern-c linux-argc "alienos_linux_argc" () -> i64)
+(extern-c linux-argv "alienos_linux_argv" () -> i64)
+(extern-c linux-envp "alienos_linux_envp" () -> i64)
+(extern-c linux-getpid "linux_role_test_getpid" () -> i64)
+(extern-c linux-count-vec "linux_count_vec" ((vec i64) (injected-only i64)) -> i64)
+(extern-c linux-arm-alarm "linux_arm_alarm" ((period-us i64)) -> i64)
+(extern-c linux-alarm-count "linux_alarm_count" () -> i64)
+(extern-c linux-pal-probe "linux_pal_probe" () -> i64)
+
+;; Build enough distinct strings that keeping and dropping them drives real collection.
+(def- words ((n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0)
+    acc
+    (words (fx- n 1)
+      (cons (cat "  service-" (str n) " " (s/repeat "x" 48) "  ") acc))))
+
+;; Check one sorted batch through the ordinary string library, then return its total length.
+(def- batch-size ((xs (list str)) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (let ((parts (s/split-ws (s/trim (car xs)))))
+      (batch-size (cdr xs) (fx+ acc (fx+ (len (car parts)) (len (nth 1 parts))))))))
+
+;; Turn over many short-lived lists while the caller keeps a large buffer live.
+(def- churn ((n i64) (acc i64)) -> i64
+  (if (fx= n 0)
+    acc
+    (churn (fx- n 1) (fx+ acc (batch-size (s/sort-strings (words 96 nil)) 0)))))
+
+;; Write a recognizable byte into every page of the large buffer.
+(def- mark-pages ((buf !u8-vec) (off i64)) -> !u8-vec
+  (if (fx>= off (u8-vec-len buf))
+    buf
+    (mark-pages (u8-vec-set buf off (fxand (fx+ (fxshr off 12) 19) 255)) (fx+ off 4096))))
+
+;; Read every page mark back after collection, so a bad mapping can't hide behind lazy pages.
+(def- check-pages ((buf !u8-vec) (off i64) (acc i64)) -> i64
+  (if (fx>= off (u8-vec-len buf))
+    acc
+    (let ((want (fxand (fx+ (fxshr off 12) 19) 255)))
+      (if (fx= (u8-vec-ref buf off) want)
+        (check-pages buf (fx+ off 4096) (fx+ acc 1))
+        -1))))
+
+;; Recurse without a tail call, so Alien's own stack check has to stop this before the kernel does.
+(def- deep ((n i64)) -> i64
+  (if (fx= n 0) 0 (fx+ 1 (deep (fx- n 1)))))
+
+;; Build the 300001-byte EINTR payload: a 36-byte alphabet cycle, cut exact.
+(def- eintr-payload () -> str
+  (sub (s/repeat "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" 8340) 0 300001))
+
+;; Run the selected role path. Output stays deterministic even though the clocks aren't.
+;; Runtime init already had to draw its hash seed from getrandom before this code could run.
+(def role-main () -> i64 (!io !ffi !try)
+  (let ((argc (linux-argc)))
+    (cond
+      ((fx= argc 4) (error "deliberate Linux role fixture error"))
+      ((fx= argc 5) (progn (print "linux-a64-role wrap") 300))
+      ((fx= argc 6) (deep 10000000))
+      ;; EINTR probe: arm a 10 ms periodic SIGALRM (no SA_RESTART), then push
+      ;; 300001 bytes through one PAL write. The harness slows the reader so the
+      ;; write blocks across many alarms; only direct EINTR retry delivers all.
+      ((fx= argc 7)
+       (let ((arc (linux-arm-alarm 10000)))
+         (if (not (fx= arc 0))
+           (progn (print-err (cat "eintr: arm failed: " (str arc))) 1)
+           (progn
+             (print (eintr-payload))
+             (print-err (cat "alarms=" (str (linux-alarm-count))))
+             43))))
+      ;; PAL probe: vector accessors plus mprotect/munmap behavior in one shot.
+      ((fx= argc 8)
+       (let ((argv (linux-argv)) (envp (linux-envp)))
+         (if (or (fx<= argv 0) (fx<= envp 0))
+           (progn (print-err "pal-probe: null argv or envp") 1)
+           (let ((ac (linux-count-vec argv 0)) (ec (linux-count-vec envp 0)))
+             (if (or (not (fx= ac 8)) (fx< ec 1))
+               (progn (print-err (cat "pal-probe: vector mismatch: " (str ac) "/" (str ec))) 1)
+               (let ((pr (linux-pal-probe)))
+                 (if (not (fx= pr 0))
+                   (progn (print-err (cat "pal-probe failed at step " (str pr))) 1)
+                   (progn (print "pal-probe ok") 44))))))))
+      ;; Huge-vector probe: exact argc, a valid terminated envp, then deep
+      ;; recursion that Alien's stack guard must stop short of the kernel's.
+      ((fx> argc 8192)
+       (let ((envp (linux-envp)))
+         (if (fx<= envp 0)
+           (progn (print-err "huge: envp is zero") 1)
+           (let ((argv (linux-argv)))
+             (if (fx<= argv 0)
+               (progn (print-err "huge: argv is zero") 1)
+               (let ((ac (linux-count-vec argv 0))
+                     (ec (linux-count-vec envp 0))
+                     (injected (linux-count-vec envp 1)))
+                 (if (or (not (fx= ac argc)) (fx< ec 9000) (not (fx= injected 9000)))
+                   (progn (print-err (cat "huge: vector counts " (str ac) "/" (str ec) "/" (str injected))) 1)
+                   (progn (print (cat "huge argc=" (str argc) " injected=" (str injected))) (deep 10000000)))))))))
+      (t
+       (let* ((t0 (sys-time-ns))
+              ((buf !u8-vec) (mark-pages (u8-vec-make 50331648 7) 0))
+              (churned (churn 160 0))
+              (pages (check-pages buf 0 0))
+              (t1 (sys-time-ns))
+              (wall (sys-wall-seconds))
+              ;; words are service-1..96 plus 48 bytes. Nine one-digit names contribute 57 each,
+              ;; and 87 two-digit names contribute 58, so each of 160 batches totals 5559.
+              (ok (and (fx= argc 3) (fx> (linux-getpid) 0) (fx= pages 12288)
+                       (fx= churned 889440) (fx>= t1 t0) (fx> wall 1600000000))))
+         (if ok
+           (progn
+             (print "linux-a64-role ok argc=3 pages=12288 bytes=50331648 churn=889440")
+             37)
+           (progn
+             (print-err (cat "linux-a64-role failed argc=" (str argc) " pages=" (str pages)
+                          " churn=" (str churned) " wall=" (str wall)))
+             1)))))))
+
+(export-c "alien_role_main" role-main () -> i64 :on-error 1)

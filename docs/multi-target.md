@@ -80,6 +80,7 @@ Alien supports **16 canonical targets**: 12 hosted native/WebAssembly/AlienOS ta
   - **Object Format:** `ELF64`
   - **Symbol Prefix:** *(none)*
   - **Default Mode & Target Restrictions:** Hosted GC-managed `--lib --out-obj` (or `--check-only`) targeting the 13-function C-ABI AlienOS PAL ([design spec](designs/os/alien-os-target.md)); zero `svc`/`tpidr_el0`/`pthread_*`/`getenv`/`getauxval`; rejects `--out-elf`, `--acr`, `--safe-jit`, `!fs`, `!net`, `!exec`, `!jit`
+  - **Static Linux roles:** [`lib/os/linux_mods/`](../lib/os/linux_mods/README.md) pairs this object with a real-syscall Typed Alien-S PAL, a Pure Alien `_start` generator, and the shared Pure Alien static linker, so a GC-managed role needs no libc or system linker.
 - **`x86-64-none` *(freestanding bare-metal)*:**
   - **Accepted Aliases:** `x86_64-none`, `x86_64-unknown-none`, `x86-64-unknown-none`, `x86_64-none-elf`
   - **Object Format:** `ELF64` (`ET_REL` / `ET_EXEC`) or flat binary (`--out-bin`)
