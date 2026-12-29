@@ -256,7 +256,16 @@
     (near (elt b 0) 2.0 1e-14 "large norm is clipped")
     (set-elt! b 0 1e-300)
     (near (call reg st "GRAD_CLIP_NORM" (list "1e-301" (handle b))) 1e-300 1e-315 "finite norm when its square underflows")
-    (near (elt b 0) 1e-301 1e-315 "small norm is clipped")))
+    (near (elt b 0) 1e-301 1e-315 "small norm is clipped")
+    (let* ((d (fill! (tensor st (rt/DT-F64) (list 1)) 0 (list 1e300)))
+           (r (call reg st "GRAD_CLIP_NORM" (list "1e-20" (handle d)))))
+      (near r 1e300 1e285 "subnormal coefficient returns original norm")
+      (near (elt d 0) 1e-20 1e-26 "subnormal coefficient clipped to limit"))
+    (let* ((e (fill! (tensor st (rt/DT-F64) (list 2)) 0 (list 1e308 4e-17)))
+           (r (call reg st "GRAD_CLIP_NORM" (list "8" (handle e)))))
+      (near r 1e308 1e292 "large grad returns original norm")
+      (check (f64> (elt e 1) 0.0) "tiny coefficient keeps small element positive")
+      (near (elt e 1) 5e-324 1e-323 "tiny clip keeps subnormal element"))))
 
 ;; Probe the warmup/plateau/decay boundaries and the two distinct decay curves.
 (def- schedule-suite ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)

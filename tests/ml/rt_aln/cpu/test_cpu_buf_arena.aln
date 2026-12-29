@@ -190,6 +190,13 @@
     (check-eq "reuse after eviction" s (buffer a 4096))
     (check-eq "trim all" '(ok 4096) (outcome (ba/arena-trim! a 0)))
     (check-eq "live buffer kept" '(1 4096 0 0 53248 1 5 4) (counters a))
+    (let* ((b (arena 1048576 4096))
+           (p (buffer b 4096)))
+      (check-eq "exact-limit buffer is cached" '(ok 4096) (outcome (ba/arena-release b p)))
+      (check-eq "exact-limit cached once" '(0 0 1 4096 4096 0 1 0) (counters b))
+      (check-eq "exact-limit reuse hits" p (buffer b 4096))
+      (check-eq "exact-limit hit counted" '(1 4096 0 0 4096 1 1 0) (counters b))
+      (check-eq "exact-limit destroy" '(ok 1) (outcome (ba/arena-destroy! b))))
     (check-eq "destroy" '(ok 1) (outcome (ba/arena-destroy! a)))))
 
 ;; max-bytes counts live and cached memory; cached memory yields to a new request.
