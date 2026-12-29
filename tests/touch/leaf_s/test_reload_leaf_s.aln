@@ -360,17 +360,20 @@
 (def- opt-dir ((dir str) (opt str)) -> str !fs
   (subdir dir (if (equal opt "-O2") "o2" "os")))
 
-;; Link the real reload entries to the kernels they call, not a copied parser. The entries' object also calls the
-;; runtime, which no probe here reaches, so those symbols stay unresolved. A parent C source has its own handshake.
+;; Link the real reload entries to their kernels, not a copied parser. Runtime calls outside the probe are left
+;; unresolved. GNU ld can emit empty PLT relocations for those calls in PIE, so link the partial object probe as
+;; a non-PIE executable even on hosts that default to PIE. Leave the historical C probe's mode unchanged.
 (def- link-probe ((cc str) (flags (list str)) (src str) (reload str) (leaf (list str)) (bin str))
   -> str (!io !exec !fs-ro)
   (oa/need-absent (list bin))
-  (let ((out (checked (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
-                                    "-ffunction-sections" "-fdata-sections" "-Iext/touch/core"
-                                    (cat "-I" (sh/dirname src)) "-Wl,--gc-sections" "-Wl,--unresolved-symbols=ignore-all")
-                              flags (list src reload (cat (sh/dirname bin) "/am_codec_leaf_s.o"))
-                              (if (s/ends-with reload ".o") (list (cat (sh/dirname reload) "/am_reload_auth_s.o")) nil)
-                              leaf (list "-o" bin)))))
+  (let* ((partial (s/ends-with reload ".o"))
+         (out (checked (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
+                                     "-ffunction-sections" "-fdata-sections" "-Iext/touch/core"
+                                     (cat "-I" (sh/dirname src)) "-Wl,--gc-sections" "-Wl,--unresolved-symbols=ignore-all")
+                               flags (if partial (list "-no-pie") nil)
+                               (list src reload (cat (sh/dirname bin) "/am_codec_leaf_s.o"))
+                               (if partial (list (cat (sh/dirname reload) "/am_reload_auth_s.o")) nil)
+                               leaf (list "-o" bin)))))
     (need-written (list bin))
     out))
 
