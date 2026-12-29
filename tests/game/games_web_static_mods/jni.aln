@@ -72,7 +72,8 @@
              (clean (if (fx< p 0) ln (sub ln 0 p))))
         (strip-line-comments (cdr lines) mark (cat acc clean "\n")))))
 
-  ;; Return "" when the comment-stripped AGDL opcode size table and bounds match in both Alien and Java sources.
+  ;; Return "" when the comment-stripped AGDL opcode size table in ag_agdl_s.aln and the full Java step/bounds
+  ;; expressions in AlienGamesActivity.java match.
   (def- opcode-table-error ((agdl-src str) (java-src str)) -> str
     (let* ((agdl-code (strip-line-comments (s/split-lines agdl-src) ";" ""))
            (java-code (strip-line-comments (s/split-lines (strip-block-comments java-src)) "//" ""))
@@ -80,11 +81,9 @@
       (cond
         ((not (s/contains agdl-code (cat "(shr " tbl " (* op 4))")))
          "ag_agdl_s.aln live code is missing the pinned AGDL opcode size table")
-        ((not (and (s/contains java-code (cat "(" tbl "L >>> (op * 4))"))
-                   (s/contains java-code "* 4")
-                   (s/contains java-code "op > 12")
-                   (s/contains java-code "b > 128")
-                   (s/contains java-code "24 +")))
+        ((not (and (s/contains java-code (cat "(int)((" tbl "L >>> (op * 4)) & 15) * 4"))
+                   (s/contains java-code ": op > 12 ? 0 :")
+                   (s/contains java-code "(b > 128 ? 0 : 24 + ((b + 3) & ~3))")))
          "AlienGamesActivity.java live code opcode size table does not match ag_agdl_cmd_bytes")
         (t ""))))
 
@@ -108,6 +107,8 @@
            "the opcode table check must reject Java table drift even when the old expression stays in comments")
       (chk (not (equal (opcode-table-error agdl-drift java) ""))
            "the opcode table check must reject Alien table drift even when the old expression stays in comments")
+      (chk (not (equal (opcode-table-error agdl-src (s/replace-all java "& 15) * 4" "& 15) * 2")) ""))
+           "the opcode table check must reject Java step-scale drift from * 4 to * 2")
       (chk (s/contains (jni-parity-error (s/replace-all java decl "static native void nativeGlDispose(long handle);") exports)
                        "do not match")
            "the JNI parity check must report a renamed nativeGlDestroy")
