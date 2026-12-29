@@ -21,7 +21,7 @@
       files-log files-code gen-only fix-segs seg-ops reopen log-hdr enc-man dec-man edit-man seg-ent gen-ent full-man
       gen-fp resalt man-with-segs))
   (export check-no-adrg-sync-seeding-7d check-log-seq-ascending-7d check-search-full-deferred-7e
-          check-sync-deferred-and-fail-closed-7e)
+          check-sync-deferred-and-fail-closed-7e sdef-fields search-fix)
 
   ;; Drop SEG-KIND-REGISTERS entries from a manifest segment list.
   (def- drop-reg-segs ((segs (list sg/SegEntry))) -> (list sg/SegEntry)
@@ -97,10 +97,10 @@
       (if (and (ok-run-p s) (not (null hits)) (fx= (vec-len hits) n)) s (run-with-code s -1))))
 
   ;; Weighted title field of the docs search definition.
-  (def- sdef-fields () -> pr/Mv (mvl (mvl 1 (pr/MvReal 1.0))))
+  (def sdef-fields () -> pr/Mv (mvl (mvl 1 (pr/MvReal 1.0))))
 
   ;; Index two docs rows, flush and encode the index, then checkpoint (gen 2) and cut over to header-only log-2.adml.
-  (def- search-fix () -> Files
+  (def search-fix () -> Files
     (let* ((cr (create-db (mvl (docs-tbl)) (sg/DUR-MODE-FULL) 8388608 0 1 "SALT007E"))
            (enc (->> (commit-rows (list (put-doc 1 "quantum alpha engine" 50) (put-doc 2 "quantum beta mobile" 90)) 1 cr)
                      (script (list (maint-op (mvl 10 1 1 (sdef-fields) t 2 t)) (maint-op (mvl 11 1)) (maint-op (mvl 13 1))))))

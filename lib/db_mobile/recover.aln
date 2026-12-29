@@ -641,17 +641,23 @@
                     (res/Ok (make-openendplan (fx- 1 selected-slot) new-m mbytes new-name lhdr dropped
                                               fence)))))))))))))
 
-  ;; Keep genesis and non-row/non-register segments (ADMF/ADMD/vector); collect replaced row/reg segments (tail-rec).
-  (def split-replaced-segs ((segs (list sg/SegEntry)) (keep (list sg/SegEntry)) (obs (list str)) (obs-b i64))
+  ;; Split segs for a checkpoint of the rows into kept entries, files to delete, and the bytes of
+  ;; those files. moved = its cut differs from the previous one. A deletion segment (ADMD) has the
+  ;; deletes up to its own cut, so a moved cut takes the search segments out of the manifest: the
+  ;; next open reports the index as unavailable, and the next writable one deletes their files. This
+  ;; session may still read them, so it neither names nor counts them for deletion (tail-rec).
+  (def split-replaced-segs ((segs (list sg/SegEntry)) (moved bool) (keep (list sg/SegEntry))
+                            (obs (list str)) (obs-b i64))
       -> (values (list sg/SegEntry) (list str) i64)
     (if (null segs)
       (values (reverse keep) (reverse obs) obs-b)
       (let* ((se (car segs)) (k (sg/segentry-kind se)))
-        (if (or (fx= k (sg/SEG-KIND-GENESIS)) (fx= k (sg/SEG-KIND-SEARCH))
-                (fx= k (sg/SEG-KIND-SEARCH-DEL)) (fx= k (sg/SEG-KIND-VECTOR)))
-          (split-replaced-segs (cdr segs) (cons se keep) obs obs-b)
-          (split-replaced-segs (cdr segs) keep (cons (sg/segentry-name se) obs)
-                               (fx+ obs-b (sg/segentry-length se)))))))
+        (cond
+          ((or (fx< k (sg/SEG-KIND-ROWS)) (fx> k (if moved (sg/SEG-KIND-SEARCH-DEL) (sg/SEG-KIND-REGISTERS))))
+           (split-replaced-segs (cdr segs) moved (cons se keep) obs obs-b))
+          ((fx> k (sg/SEG-KIND-REGISTERS)) (split-replaced-segs (cdr segs) moved keep obs obs-b))
+          (t (split-replaced-segs (cdr segs) moved keep (cons (sg/segentry-name se) obs)
+                                  (fx+ obs-b (sg/segentry-length se))))))))
 
   ;; Append a SegEntry to tail of xs (100% tail-recursive).
   (def append-seg-end ((xs (list sg/SegEntry)) (e sg/SegEntry) (acc (list sg/SegEntry))) -> (list sg/SegEntry)
