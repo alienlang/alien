@@ -1,8 +1,13 @@
-;;; Pure certificate renderer checks: source rules, theorem names, rendering, paths, and statement contracts.
+;;; Pure certificate renderer checks: source rules, theorem names, rendering, paths, and statement contracts, then the
+;;; helper proof rules and the per-kernel section generator.
 
+(import result :as res)
 (import audio_rt.cert :as cert)
-(import audio_rt_test_helpers :only (first-fail))
-(import compiler.check_helpers :only (check-cases))
+(import audio_rt.cert_emit :as ce)
+(import audio_rt.ir :as ir)
+(import audio_rt.sched :as sc)
+(import audio_rt_test_helpers :only (first-fail any-has))
+(import compiler.check_helpers :only (check-cases bool-cases must-ok has-all bytes-of))
 
 ;; Construct a 2-byte UTF-8 string from numeric byte values (keeps source strictly ASCII).
 (def- utf8-2 ((b0 i64) (b1 i64)) -> str (cat (bytes-byte b0) (bytes-byte b1)))
@@ -246,7 +251,111 @@
                                (cat "theorem t_trunc " trunc "\n")))))
     (and ok-gl-code ok-gl-cmt ok-gr-code ok-gr-cmt ok-angle ok-brace ok-unm-a ok-unm-b ok-trunc)))
 
+;; Group 9: a quoted character is skipped only when it is one valid code point or escape. After a valid one, `a'sorry`
+;; is an ordinary name. After an invalid one, `'a'` is the character and `sorry` is code. Bounds follow RFC 3629.
+(def- t-char-literals () -> bool
+  (let* ((m (clean-model))
+         (count (lambda ((lit str) (rest str)) -> i64
+                  (len (cert/cert-source-violations
+                         (inside m (cat "theorem p : True := by\n  exact f '" lit "'" rest "\n"))))))
+         (skips (lambda ((xs (list i64))) -> bool (fx= (funcall count (bytes-of xs) "a'sorry") 0)))
+         (stops (lambda ((xs (list i64))) -> bool (fx= (funcall count (bytes-of xs) "a'sorry") 1)))
+         (escape (lambda ((lit str) (n i64)) -> bool (fx= (funcall count lit "sorry") n))))
+    (and (bool-cases skips ((list 194 128)) ((list 223 191)) ((list 224 160 128)) ((list 237 159 191)) ((list 238 128 128))
+                     ((list 240 144 128 128)) ((list 244 143 191 191)))
+         (bool-cases stops ((list 193 191)) ((list 224 159 191)) ((list 237 160 128)) ((list 240 143 191 191))
+                     ((list 244 144 128 128)) ((list 245 128 128 128)) ((list 224 160)) ((list 194 192)) ((list 226 137 192)))
+         ;; A valid escape ends at its quote and exposes `sorry`; an invalid one runs on into a single name.
+         (bool-cases escape ("\\x41" 1) ("\\u00e9" 1) ("\\n" 1) ("\\\\" 1) ("\\x4g" 0) ("\\u00e" 0) ("\\q" 0)))))
+
+;; The three required helper proofs, each with its axiom report.
+(def- helper-thms () -> str
+  (cat "theorem voice_alloc_unique : 1 = 1 := by\n  rfl\n\ntheorem voice_alloc_bounded (n : Nat) :\n    n = n := by\n  rfl\n\n"
+       "theorem voice_alloc_steals_oldest : 2 = 2 := by\n  rfl\n"))
+
+;; A helper proof file that follows every rule, around the extracted text `ext`.
+(def- helper-file ((ext str)) -> str
+  (cat "-- header\n\n" (cert/cert-helpers-begin-marker) ext (cert/cert-helpers-end-marker)
+       "\nnamespace AdspHelpers\n\nopen AlienPrelude\nsection ExtractedProofs\nvariable [AValModel]\n\n" (helper-thms)
+       "\nend ExtractedProofs\n\nend AdspHelpers\n\n#print axioms AdspHelpers.voice_alloc_unique\n"
+       "#print axioms AdspHelpers.voice_alloc_bounded\n#print axioms AdspHelpers.voice_alloc_steals_oldest\n"))
+
+;; Group 10: a clean helper proof file passes and yields its contract, and each broken rule is named.
+(def- t-helpers () -> bool
+  (let* ((ext "import AlienPrelude\ndef x : Nat := 1\n") (f (helper-file ext))
+         (bm (cert/cert-helpers-begin-marker)) (em (cert/cert-helpers-end-marker))
+         (thm "theorem voice_alloc_unique ") (bound "#print axioms AdspHelpers.voice_alloc_bounded\n")
+         (says (lambda ((old str) (new str) (msg str)) -> bool
+                 (let ((bad (s-replace f old new)))
+                   (and (not (equal bad f)) (any-has (cert/cert-helpers-violations bad ext) msg))))))
+    (and (null (cert/cert-helpers-violations f ext)) (null (cert/cert-helpers-missing-required f))
+         (equal (cert/cert-helpers-spec f)
+                (cat "theorem voice_alloc_unique : 1 = 1\ntheorem voice_alloc_bounded (n : Nat) : n = n\n"
+                     "theorem voice_alloc_steals_oldest : 2 = 2\n"))
+         (equal (cert/cert-helpers-spec "") "")
+         (any-has (cert/cert-helpers-violations f (cat ext "\n")) "region differs")
+         (bool-cases says
+           (bm "" "missing or duplicate") (em "" "missing or duplicate")
+           (em (cat em em) "missing or duplicate") (bm (cat bm bm) "missing or duplicate")
+           ("\nend AdspHelpers\n" (cat "\n" em "\nend AdspHelpers\n") "missing or duplicate")
+           ("-- header\n" "-- header\nimport Std\n" "non-comment code before BEGIN")
+           ("-- header\n" "/- header\n" "non-comment code before BEGIN")
+           ("def x " "def y " "region differs")
+           (thm (cat "variable (h : False)\n" thm) "variable")
+           ("variable [AValModel]\n" "variable [AValModel]\n  (h : False)\n" "indented continuation")
+           ("open AlienPrelude\n" "open AlienPrelude\nopen Classical\n" "unexpected top-level line")
+           ("  rfl\n" "  sorry\n" "forbidden word 'sorry'") ("  rfl\n" "  exact \"x\"\n" "forbidden character")
+           ("  rfl\n" "  rfl /- open\n" "unterminated block comment")
+           (bound "" "axiom audit tail") (bound (cat bound bound) "axiom audit tail")
+           ("theorem voice_alloc_bounded " "theorem voice_alloc_bound " "'voice_alloc_bounded'")
+           ("namespace AdspHelpers\n" "namespace Other\n" "proof body must be one")))))
+
+;; A program with one 64-byte aligned region, a counted loop with a negative factor and constant, a mask, and a clamp,
+;; and a control step of period 3.
+(def- edge-program ((fused bool)) -> sc/Program
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (i (ir/IVar "i"))
+         (ld (lambda ((ix ir/IExpr)) -> ir/Expr (ir/XLoad f32 "st" ix)))
+         (add (lambda ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) f32 a b)))
+         (sum (funcall add (funcall ld (ir/IAdd (ir/IMulc -1 i) (ir/IConst 7)))
+                       (funcall add (funcall ld (ir/IMask 3 i)) (funcall ld (ir/IClamp 0 7 (ir/IAdd i (ir/IConst -1)))))))
+         (frame (ir/make-step "n" (ir/SKFrame) 1 1
+                  (list (ir/SLet "s" f32 (ir/XIn 0))
+                        (ir/SFor "i" 4 (list (ir/SSet "s" (funcall add (ir/XVar "s") sum))))
+                        (ir/SOut 0 (ir/XVar "s")))))
+         (ctl (ir/make-step "c" (ir/SKControl 3) 0 0 (list (ir/SStore i32 "cn" (ir/IConst 0) (ir/XInt i32 1)))))
+         (k (ir/make-kernel "k_edge" 64 1 1 (list 48000) 4 4 2 fused 65536
+              (list (ir/make-region "st" (ir/EF32) 8 64 (ir/KState) "n") (ir/make-region "cn" (ir/EI32) 1 16 (ir/KState) "c"))
+              (list frame ctl))))
+    (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 0 0)) nil nil nil)))
+
+;; Group 11: one generated kernel section states the real alignment, loop range, index terms, step costs, and number of
+;; control periods, follows the source rules, and is renamed by profile.
+(def- t-emit () -> bool
+  (let* ((le (utf8-3 226 137 164)) (an (utf8-3 226 136 167)) (p (edge-program t))
+         (names (lambda ((r (res/Result str str)) (want (list str))) -> bool
+                  (must-ok r (lambda ((s str)) -> bool (equal (cert/cert-theorem-names s) want))))))
+    (and (must-ok (ce/cert-for-program p)
+           (lambda ((s str)) -> bool
+             (and (null (cert/cert-source-violations s))
+                  (has-all s (list (cat "    0 < 32 " an " 64 " le " 128 " an " 128 % 64 = 0 " an)
+                                   (cat "128 " le " 128 " an " 128 " le " 4096 " an " 128 = 2 ^ 7 " an)
+                                   (cat "0 " le " env 0 " an " env 0 < 4 ")
+                                   "(IExpr.add (IExpr.mulc (-1) (IExpr.var 0)) (IExpr.const 7))"
+                                   "(IExpr.clampS 0 7 (IExpr.add (IExpr.var 0) (IExpr.const (-1))))"
+                                   (cat ").toInt + 1 " le " 8 " an) (cat ").toInt + 1) * 4 " le " 134217728 " an)
+                                   "have hm0 := mask_range 3 (by omega) (wordEval env (IExpr.var 0))"
+                                   "have hc0 := clamp_range 0 7 (wordEval env (IExpr.add (IExpr.var 0) (IExpr.const (-1)))).toInt"
+                                   " + 36 * (4 + 1 + ((frames + 2) / 3 + 1)) + ((frames + 2) / 3 + 1) * staticBound k_edge_step_1_prog + "
+                                   (cat "(hf : frames " le " 64) :") (cat " " le " 65536 := by\n")
+                                   "staticBound k_edge_step_0_prog = 51 := by" "staticBound k_edge_step_1_prog = 1 := by"
+                                   "def k_edge_step_1_prog : Prog :=\n  Prog.prim\n" "  rw [hs0, hs1]\n")))))
+         (funcall names (ce/cert-for-program p) (list "k_edge_layout_ok" "k_edge_access_in_bounds" "k_edge_work_bound"))
+         (funcall names (ce/cert-for-program-profile p)
+                  (list "k_edge_fused_layout_ok" "k_edge_fused_access_in_bounds" "k_edge_fused_work_bound"))
+         (funcall names (ce/cert-for-program-profile (edge-program nil))
+                  (list "k_edge_unfused_layout_ok" "k_edge_unfused_access_in_bounds" "k_edge_unfused_work_bound")))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-names) (t-violations) (t-axioms) (t-render) (t-paths) (t-spec)
-                    (t-linear-code-scan) (t-utf8-bytes)) 1))
+                    (t-linear-code-scan) (t-utf8-bytes) (t-char-literals) (t-helpers) (t-emit)) 1))

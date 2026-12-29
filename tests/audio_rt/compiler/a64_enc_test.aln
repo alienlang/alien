@@ -1,13 +1,15 @@
 ;;; tests/audio_rt/compiler/a64_enc_test.aln -- pure tests of AArch64 NEON instruction encoder, forbidden-opcode scanner,
-;;; ELF64 relocatable/exec object writer, and Mach-O arm64 object writer
+;;; ELF64 relocatable/exec object writer, and Mach-O arm64 object writer, plus the matching word and object decoders
 ;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.5, 6.6, and 7.4). Pure (--caps none --strict-types); prints 0 on pass.
 
 (import result :as res)
 (import audio_rt.a64_enc :as enc)
+(import audio_rt.a64_dec :as ad)
+(import audio_rt.a64_obj_dec :as od)
 (import audio_rt.obj_elf :as oe)
 (import audio_rt.obj_macho :as om)
 (import audio_rt_test_helpers :only (first-fail u32-at))
-(import compiler.check_helpers :only (bool-cases fields= must-ok u16-at u64-at byte-str))
+(import compiler.check_helpers :only (bool-cases fields= must-ok u16-at u64-at bytes-of byte-str patch-bytes patch-u32-le))
 
 ;; Build 16 zero bytes.
 (def- z16 () -> str (byte-str 0 16))
@@ -227,6 +229,153 @@
            ((om/PLAT-IOSSIM) (om/MINOS-IOS-14)))
          bad-ok)))
 
+;; 5. Words at the edges of each field, taken from GNU as: signed offset limits, shift counts, lanes, scaled offsets,
+;;    and the FP immediate range. Each row has distinct registers so that a swapped or shifted field changes it.
+(def- t-enc-limits () -> bool
+  (let ((sp (enc/REG-SP)))
+    (and (fields= ((enc/enc-adrp 9 -1048576) 2424307721) ((enc/enc-adrp 9 1048575) 4034920425)
+                  ((enc/enc-adrp 9 2) 3489660937) ((enc/enc-adrp 9 1) 2952790025) ((enc/enc-adrp 9 4) 2415919145)
+                  ((enc/enc-b -33554432) 369098752) ((enc/enc-b 33554431) 369098751)
+                  ((enc/enc-bcond (enc/CC-LT) -262144) 1417674763)
+                  ((enc/enc-cbz 1 3 -262144) 3028287491) ((enc/enc-cbnz 0 4 262143) 897581028)
+                  ((enc/enc-cset 0 0 (enc/CC-EQ)) 446633952) ((enc/enc-cset 1 3 (enc/CC-LT)) 2594154467)
+                  ((enc/enc-lsl-imm 1 1 2 63) 3544252481) ((enc/enc-lsl-imm 0 1 2 1) 1394571329)
+                  ((enc/enc-lsr-imm 1 1 2 63) 3548380225) ((enc/enc-asr-imm 0 5 6 31) 320830661)
+                  ((enc/enc-sxtw 0 1) 2470476832) ((enc/enc-sxth 0 2 3) 318782562) ((enc/enc-uxth 4 5) 1392524452)
+                  ((enc/enc-and-imm-mask 1 0 1 1) 2453667872) ((enc/enc-and-imm-mask 0 0 1 31) 302020640)
+                  ((enc/enc-and-imm-mask 1 7 8 63) 2453731591))
+         (fields= ((enc/enc-vins-s-elem 0 1 1 2) 1846297632) ((enc/enc-vins-s-elem 0 3 1 0) 1847329824)
+                  ((enc/enc-vins-d-elem 2 1 3 1) 1847084130) ((enc/enc-vins-h-elem 4 7 5 5) 1847481508)
+                  ((enc/enc-vins-h-gpr 6 6 7) 1310334182) ((enc/enc-vins-d-gpr 6 1 7) 1310203110)
+                  ((enc/enc-vdup-4s-elem 0 1 3) 1310458912) ((enc/enc-vdup-8h-elem 0 1 7) 1310589984)
+                  ((enc/enc-vdup-2d-elem 0 1 1) 1310196768) ((enc/enc-vumov-d 0 1 1) 1310211104)
+                  ((enc/enc-vumov-s 0 1 2) 236207136) ((enc/enc-vsmov-h-w 0 1 7) 236858400)
+                  ((enc/enc-vumov-h 9 31 1) 235290601))
+         (fields= ((enc/enc-stp-pre 29 30 sp -16) 2847898621) ((enc/enc-ldp-post 29 30 sp 16) 2831252477)
+                  ((enc/enc-ldp-off 1 2 3 -512) 2841643105) ((enc/enc-stp-off 1 2 3 504) 2837416033)
+                  ((enc/enc-stp-d-off 8 9 sp -512) 1830823912) ((enc/enc-ldp-d-off 14 15 sp 504) 1834991598)
+                  ((enc/enc-ldr-imm 1 0 sp 32760) 4185915360) ((enc/enc-str-imm 0 1 2 16380) 3107978305)
+                  ((enc/enc-ldrsh-imm 1 2 8190) 2046819393) ((enc/enc-strh-imm 1 2 2) 2030044225)
+                  ((enc/enc-ldr-fp-imm 16 31 9 65520) 1040186687) ((enc/enc-str-fp-imm 8 3 4 8) 4244636803)
+                  ((enc/enc-ldr-fp-reg 4 5 6 7) 3160893637))
+         (fields= ((enc/enc-smull 0 1 2) 2602728480) ((enc/enc-umull 3 4 5) 2611313795)
+                  ((enc/enc-smulh 6 7 8) 2605219046) ((enc/enc-umulh 9 10 11) 2613804361)
+                  ((enc/enc-madd 1 0 1 2 3) 2600602656) ((enc/enc-msub 0 4 5 6 7) 453418148)
+                  ((enc/enc-sdiv 0 1 2 3) 448990273) ((enc/enc-udiv 1 4 5 6) 2596669604)
+                  ((enc/enc-scvtf-x-to-s 0 1) 2653028384) ((enc/enc-ucvtf-x-to-s 2 3) 2653093986)
+                  ((enc/enc-scvtf-w-to-d 4 5) 509739172) ((enc/enc-ucvtf-w-to-d 6 7) 509804774)
+                  ((enc/enc-fcvtzs-s-to-w 8 9) 506986792) ((enc/enc-fcvtzs-d-to-w 10 11) 511181162)
+                  ((enc/enc-fcvt-s-to-d 12 13) 505594284) ((enc/enc-fcvt-d-to-s 14 15) 509755886)
+                  ((enc/enc-frintm-s 1 2) 505757761) ((enc/enc-movz 1 0 65535 3) 3539992544)
+                  ((enc/enc-movk 0 1 4660 1) 1923237505) ((enc/enc-movn 1 2 0 0) 2457862146)
+                  ((enc/enc-subs-imm 1 (enc/REG-ZR) sp 4095 0) 4047503359) ((enc/enc-add-imm 1 1 sp 1 1) 2436892641)
+                  ((enc/enc-sub-lsl 1 3 4 5 63) 3406167171) ((enc/enc-csel 1 1 2 3 (enc/CC-LE)) 2592329793)
+                  ((enc/enc-fcsel-s 1 2 3 (enc/CC-GT)) 505662529) ((enc/enc-clz 1 1 2) 3670020161))
+         ;; 31.0 and 0.125 are the largest and smallest powers in range; 32.0, 0.0625, and a low mantissa bit are not.
+         (fields= ((enc/f32-to-imm8 1106771968) 63) ((enc/f32-to-imm8 1040187392) 64) ((enc/f32-to-imm8 1065353216) 112)
+                  ((enc/f32-to-imm8 3187671040) 192) ((enc/f32-to-imm8 1107296256) -1) ((enc/f32-to-imm8 1031798784) -1)
+                  ((enc/f32-to-imm8 1065353217) -1)
+                  ((enc/enc-fmov-s-imm 1 63) 505933825) ((enc/enc-fmov-s-imm 2 192) 506990594)
+                  ((enc/enc-vfmov-4s-imm 3 112) 1325659651)))))
+
+;; 6. The word decoder reads the same limits back, and both scanners judge x18 by the operand that names a GPR.
+(def- t-dec-limits () -> bool
+  (and (bool-cases (lambda ((w i64) (want ad/A64Insn)) -> bool (equal (ad/decode-a64-word w) want))
+         (369098752 (ad/AIB -33554432)) (369098751 (ad/AIB 33554431))
+         (1417674763 (ad/AIBCond (enc/CC-LT) -262144)) (3028287491 (ad/AICbz 1 nil 3 -262144))
+         (897581028 (ad/AICbz 0 t 4 262143)) (2424307721 (ad/AIAdrp 9 -1048576)) (3489660937 (ad/AIAdrp 9 2))
+         (446633952 (ad/AICset 0 0 (enc/CC-EQ))) (2594154467 (ad/AICset 1 3 (enc/CC-LT)))
+         (2453667872 (ad/AIAndImmMask 1 0 1 1)) (302020640 (ad/AIAndImmMask 0 0 1 31))
+         (2453731591 (ad/AIAndImmMask 1 7 8 63)) (3544252481 (ad/AIBitfield 1 nil 1 2 1 0))
+         (2847898621 (ad/AIPair nil nil 1 29 30 (enc/REG-SP) -16)) (2831252477 (ad/AIPair t nil 2 29 30 (enc/REG-SP) 16))
+         (2841643105 (ad/AIPair t nil 0 1 2 3 -512)) (1834991598 (ad/AIPair t t 0 14 15 (enc/REG-SP) 504))
+         (4185915360 (ad/AILdrStrImm t nil 8 0 (enc/REG-SP) 32760)) (2030044225 (ad/AILdrStrImm nil nil 2 1 2 2))
+         (1040186687 (ad/AILdrStrImm t t 16 31 9 65520)) (3160893637 (ad/AILdrStrReg t t 4 5 6 7))
+         (2436892641 (ad/AIAddSubImm 1 0 0 1 (enc/REG-SP) 1 1)) (3406167171 (ad/AIAddSubReg 1 1 0 3 4 5 63)))
+       ;; fmov d0, x18; fmov x18, d0; scvtf s0, w18 name x18; fmov x0, d18 and movz w0, #18 only hold the number 18.
+       (bool-cases (lambda ((w i64) (bad bool)) -> bool (equal (not (null (ad/a64-c11-word-forbidden-err w))) bad))
+         (2657550912 t) (2657484818 t) (505545280 t) (2657485376 nil) (1384120896 nil))))
+
+;; Overwrite one u16 field.
+(def- put-u16 ((bs str) (off i64) (v i64)) -> str (patch-bytes bs off (bytes-of (list (fxand v 255) (fxshr v 8)))))
+
+;; A linkable object: `start` holds adrp, add, and ret, and .Ltbl1 is 16 bytes into the constant tables.
+(def- link-obj () -> (res/Result str str)
+  (oe/emit-elf64-reloc (insns (list (enc/enc-adrp 9 0) (enc/enc-add-imm 1 9 9 0 0) (enc/enc-ret (enc/REG-LR))))
+                       (cat (z16) (z16)) 16
+                       (list (tsym "start" 0 12 t) (rsym ".Ltbl0" 0 16 nil) (rsym ".Ltbl1" 16 16 nil))
+                       (list (hi-rel 0 ".Ltbl1") (lo-rel 4 ".Ltbl1"))))
+
+;; Offset of a section header field of an ELF64 object.
+(def- sh-at ((bs str) (sec i64) (fld i64)) -> i64 (fx+ (u64-at bs 40) (fx+ (fx* sec 64) fld)))
+
+;; Write word `insn`, relocation type `rt`, symbol `sym`, and addend `add` over the second relocation of `bs`, link it,
+;; and return the word that came out, or -1 when the linker refuses. Code starts at file offset 4096, address 0x401000.
+(def- link-word ((bs str) (insn i64) (rt i64) (sym i64) (add i64)) -> i64
+  (let* ((rel (fx+ 24 (u64-at bs (sh-at bs 4 24))))
+         (o1 (patch-u32-le (patch-u32-le bs 68 insn) (fx+ rel 8) rt))
+         (o2 (patch-u32-le (patch-u32-le o1 (fx+ rel 12) sym) (fx+ rel 16) (fxand add 4294967295)))
+         (o3 (patch-u32-le o2 (fx+ rel 20) (if (fx< add 0) 4294967295 0))))
+    (match (oe/link-elf64-exec (list o3) "start") ((res/Ok img) (u32-at img 4100)) ((res/Err _) -1))))
+
+;; 7. ELF64 edges: the entry offset, the alignment ceiling, decoder refusals one past each table, addend limits, and
+;;    the linker's per-width low-12 scale, branch range, and duplicate symbol check.
+(def- t-elf-limits () -> bool
+  (let* ((code (insns (list (enc/enc-nop) (enc/enc-ret (enc/REG-LR)))))
+         (entry (lambda ((off i64)) -> (res/Result str str) (oe/emit-elf64-exec code off "" 16 nil nil 0 "" 0))))
+    (and (must-ok (funcall entry 4) (lambda ((bs str)) -> bool (fx= (u64-at bs 24) (fx+ 4194304 180))))
+         (bool-cases (lambda ((off i64)) -> bool (res/err-p (funcall entry off))) (8) (2) (-4))
+         (elf-rej code (z16) 8192 nil nil)
+         (must-ok (link-obj)
+           (lambda ((bs str)) -> bool
+             ;; Symbols: null, $x, $d, .Ltbl0, .Ltbl1, start; symbol 4 has st_shndx 6 bytes into its entry.
+             (let* ((shndx (fx+ (u64-at bs (sh-at bs 5 24)) 102)) (add (fx+ (u64-at bs (sh-at bs 4 24)) 16))
+                    (addend (lambda ((lo i64) (hi i64)) -> i64
+                              (match (od/decode-elf64-reloc (patch-u32-le (patch-u32-le bs add lo) (fx+ add 4) hi))
+                                ((res/Ok o) (od/decreloc-addend (car (od/decobj-rels o)))) ((res/Err _) -1)))))
+               (and (fx= (u16-at bs shndx) 2)
+                    (res/ok-p (od/decode-elf64-reloc (put-u16 bs shndx 7)))
+                    (res/err-p (od/decode-elf64-reloc (put-u16 bs shndx 8)))
+                    (fields= ((funcall addend 4294967292 4294967295) -4) ((funcall addend 2147483648 4294967295) -2147483648)
+                             ((funcall addend 2147483647 0) 2147483647) ((funcall addend 2147483648 0) -1)
+                             ((funcall addend 2147483647 4294967295) -1))
+                    ;; .Ltbl1 links at 0x401020. The rows are add, ldrh, ldr w, ldr x, and ldr q, then a misaligned ldr x.
+                    (fields= ((link-word bs 2432696617 277 4 0) (enc/enc-add-imm 1 9 9 32 0))
+                             ((link-word bs 2042626337 284 4 0) (enc/enc-ldrsh-imm 1 9 32))
+                             ((link-word bs 3107979553 285 4 0) (enc/enc-ldr-imm 0 1 9 32))
+                             ((link-word bs 4181721377 286 4 0) (enc/enc-ldr-imm 1 1 9 32))
+                             ((link-word bs 1035993377 299 4 0) (enc/enc-ldr-fp-imm 16 1 9 32))
+                             ((link-word bs 4181721377 286 4 4) -1)
+                             ;; bl back one word, then the farthest forward bl and one word past it.
+                             ((link-word bs 2483027968 283 5 0) 2550136831)
+                             ((link-word bs 2483027968 283 5 134217728) 2516582399)
+                             ((link-word bs 2483027968 283 5 134217732) -1))
+                    (res/err-p (oe/link-elf64-exec (list bs bs) "start"))
+                    (res/err-p (oe/link-elf64-exec (list bs) "missing")))))))))
+
+;; 8. Mach-O edges: the alignment ceiling, and decoder refusals of scattered relocations and section numbers past the
+;;    table, next to the same object read back with its dynamic symbol counts, offsets, and targets intact.
+(def- t-macho-limits () -> bool
+  (let* ((code (insns (list (enc/enc-adrp 9 0) (enc/enc-add-imm 1 9 9 0 0) (enc/enc-ret (enc/REG-LR)))))
+         (syms (list (tsym "adsp_a" 0 12 t) (rsym "Ltbl0" 0 16 nil) (rsym "Ltbl1" 16 16 nil)))
+         (rels (list (hi-rel 0 "Ltbl1") (lo-rel 4 "Ltbl1"))) (ro (cat (z16) (z16))))
+    (and (macho-rej (om/PLAT-MACOS) code ro 8192 syms rels)
+         (must-ok (om/emit-macho64-reloc (om/PLAT-MACOS) code ro 16 syms rels)
+           (lambda ((bs str)) -> bool
+             (let ((reloff (u32-at bs 160)) (sect (fx+ (u32-at bs 296) 5)))
+               (and (must-ok (od/decode-macho64-reloc bs)
+                      (lambda ((o od/DecObj)) -> bool
+                        (let ((r (car (od/decobj-rels o))) (s (nth 1 (od/decobj-syms o))))
+                          (and (od/decobj-dysym-ok o) (equal (od/decreloc-sym-name r) "_Ltbl1")
+                               (equal (od/decsym-name s) "_Ltbl1")
+                               (fields= ((od/decreloc-offset r) 4) ((od/decreloc-sym-idx r) 1) ((od/decsym-offset s) 16)
+                                        ((od/decsym-sec-idx s) 2))))))
+                    (fx= (byte bs sect) 2)
+                    (bool-cases (lambda ((x str)) -> bool (res/err-p (od/decode-macho64-reloc x)))
+                      ((patch-u32-le bs reloff 2147483652))
+                      ((patch-bytes bs sect (bytes-of (list 3)))) ((patch-bytes bs sect (bytes-of (list 0))))))))))))
+
 ;; Main entry point.
 (def main () -> i64
-  (first-fail (list (t-enc-core) (t-elf-reloc) (t-elf-exec) (t-macho-reloc)) 1))
+  (first-fail (list (t-enc-core) (t-elf-reloc) (t-elf-exec) (t-macho-reloc)
+                    (t-enc-limits) (t-dec-limits) (t-elf-limits) (t-macho-limits)) 1))
