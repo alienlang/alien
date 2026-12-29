@@ -145,11 +145,60 @@
                0.25000000000000006 -0.25000000000000006 0.5 -0.5 0.7853981633974482 -0.7853981633974482))))
     (small-angle-boundary-loop xs 0)))
 
+;; Checks both shared reductions against the scalar entrypoints, including the four-part fallback.
+(def- shared-sincos-bits? ((xs (list f64))) -> bool
+  (or (null xs)
+    (let* ((x (car xs)) (c (f64->bits (mp/cos x))) (s (f64->bits (mp/sin x))))
+      (and (mp/with-sincos-m rc rs x
+             (check (and (u64= (f64->bits rc) c) (u64= (f64->bits rs) s))
+               (cat "shared sincos bit parity at " (str x))))
+           (if (and (f64< -1048576.0 x) (f64< x 1048576.0))
+             (mp/with-sincos-mid-m rc rs x
+               (check (and (u64= (f64->bits rc) c) (u64= (f64->bits rs) s))
+                 (cat "bounded sincos bit parity at " (str x))))
+             t)
+           (shared-sincos-bits? (cdr xs))))))
+
+;; Caller bindings must survive every temporary introduced by the shared sincos template.
+(def- sincos-hygiene () -> bool
+  (let ((x# 7.0) (z0# 3.0) (x0# 11) (t# 12) (ks# 13) (kd# 14) (t0# 15) (w# 16) (y# 17) (tt# 18)
+        (dr# 19) (z# 20) (v# 21) (z2# 22) (p# 23) (sk# 24) (q# 25) (hz# 26) (cw# 27) (ck# 28)
+        (sb# 29) (cb# 30) (xd# 31) (q0u# 32) (q0# 33) (swap# 34) (s# 35) (c# 36))
+    (mp/with-sincos-m rc rs 0.7
+      (check (equal (list x# z0# x0# t# ks# kd# t0# w# y# tt# dr# z# v# z2# p# sk# q# hz# cw# ck#
+                          sb# cb# xd# q0u# q0# swap# s# c#)
+                    (list 7.0 3.0 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36))
+        "with-sincos-m caller hygiene"))))
+
+;; The fast macro must not capture caller names in its shared polynomial body.
+(def- sincos-fast-hygiene () -> bool
+  (let ((x# 7.0) (z0# 3.0) (x0# 11) (t# 12) (ks# 13) (kd# 14) (t0# 15) (w# 16) (y# 17) (tt# 18)
+        (dr# 19) (z# 20) (v# 21) (z2# 22) (p# 23) (sk# 24) (q# 25) (hz# 26) (cw# 27) (ck# 28)
+        (sb# 29) (cb# 30) (xd# 31) (q0u# 32) (q0# 33) (swap# 34) (s# 35) (c# 36))
+    (mp/with-sincos-fast-m rc rs 0.7
+      (check (equal (list x# z0# x0# t# ks# kd# t0# w# y# tt# dr# z# v# z2# p# sk# q# hz# cw# ck#
+                          sb# cb# xd# q0u# q0# swap# s# c#)
+                    (list 7.0 3.0 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36))
+        "with-sincos-fast-m caller hygiene")
+      (error "unexpected sincos hygiene fallback"))))
+
+;; The bounded chirp macro uses the same hygienic temporaries as the general macros.
+(def- sincos-mid-hygiene () -> bool
+  (let ((x# 7.0) (z0# 3.0) (x0# 11) (t# 12) (ks# 13) (kd# 14) (t0# 15) (w# 16) (y# 17) (tt# 18)
+        (dr# 19) (z# 20) (v# 21) (z2# 22) (p# 23) (sk# 24) (q# 25) (hz# 26) (cw# 27) (ck# 28)
+        (sb# 29) (cb# 30) (xd# 31) (q0u# 32) (q0# 33) (swap# 34) (s# 35) (c# 36))
+    (mp/with-sincos-mid-m rc rs 0.7
+      (check (equal (list x# z0# x0# t# ks# kd# t0# w# y# tt# dr# z# v# z2# p# sk# q# hz# cw# ck#
+                          sb# cb# xd# q0u# q0# swap# s# c#)
+                    (list 7.0 3.0 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36))
+        "with-sincos-mid-m caller hygiene"))))
+
 ;; Runs every section; returns the marker or raises on the first failed contract.
 (def main () -> str
   (let* ((xs (sweep)) (n (symmetric? xs 0))
          (d (hex (sha256 (strbuf-to-str (push-all xs (strbuf-new 98304)))) 0 (strbuf-new 64))))
-    (if (and (pinned-cases) (small-angle-boundary-cases)
+    (if (and (sincos-hygiene) (sincos-fast-hygiene) (sincos-mid-hygiene)
+             (pinned-cases) (small-angle-boundary-cases) (shared-sincos-bits? (append (angles) xs))
              (check (fx= n 5889) (cat "sweep size " (str n)))
              (check (equal d (expected-digest)) (cat "trig sweep digest " d)))
       "MATH_PURE_TRIG_QUADRANT_OK ALL_TESTS_PASSED"

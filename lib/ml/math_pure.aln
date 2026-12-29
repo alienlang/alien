@@ -16,6 +16,7 @@
 
 (module ml.math_pure
   (export exp2 exp log2 log sin cos twoopi-tab with-oct0-sincos-m with-sincos-fast-m with-sincos-m with-sincos-split-m
+          with-sincos-mid-m trig-mid
           tanh rsqrt pow erf sigmoid silu softmax-row-f32v softmax-inplace-f32v softmax-inplace-off-f32v
           exp-chunk-w log-chunk-w
           silu-f32v-into silu-f64v-into unary-f32v-into unary-f64v-into gelu-exact gelu-tanh
@@ -581,8 +582,8 @@
        (if (f64> (f64* (f64- y# tt#) (f64+ tt# y#)) 0.0)
          (quad-kern-m tab# qu# y# (f64- (f64- t0# y#) w#))
          (trig-mid4 t0# kd# (u64->fx qu#)))))
-  ;; sin (shift 0) or cos (shift 1) for |x| < 2^20: 2-part Cody-Waite pi/2 + inlined branchless quad-kern-m.
-  (def- trig-mid ((x f64) (shift i64)) -> f64
+  ;; Exported for with-sincos-mid-m, not for direct use: sin (shift 0) or cos (shift 1) for a nontrivial |x| < 2^20.
+  (def trig-mid ((x f64) (shift i64)) -> f64
     (trig-mid-m x shift))
   ;; The 4-part Cody-Waite tail of trig-mid for tiny reduced arguments: pi/2 in 33-bit pieces (exact products).
   (def- trig-mid4 ((u f64) (kd f64) (q i64)) -> f64
@@ -767,8 +768,8 @@
                                               (u64-shl (fxand q1# 2) 62)))))
                  (let ((,c c#) (,s s#)) ,body))
                ,slow-body))))))
-  ;; Inline bit-exact sincos fast path via one 2-part Cody-Waite reduction; runs cold-body on large/near-multiple angles so hot affine loops can exit via a cold tail call with zero PWF-killing calls in the hot loop body.
-  (defmacro with-sincos-fast-m (c s x fast-body cold-body)
+  ;; Builds shared sincos syntax in a macro so every template temporary is auto-gensymmed.
+  (defmacro sincos-form (c s x fast-body cold-body mid)
     (let ((tab (trig-tab)))
       `(let* ((x# ,x) (z0# (f64* x# x#)))
          (if (f64< z0# 5.551115123125783e-17)
@@ -780,7 +781,9 @@
                   (w# (f64* (bytes-f64-at t# 192) kd#))
                   (y# (f64- t0# w#))
                   (tt# (f64* (bytes-f64-at t# 200) kd#)))
-             (if (and (f64< z0# 1099511627776.0) (f64> (f64* (f64- y# tt#) (f64+ y# tt#)) 0.0))
+             (if ,(if mid
+                    `(f64> (f64* (f64- y# tt#) (f64+ y# tt#)) 0.0)
+                    `(and (f64< z0# 1099511627776.0) (f64> (f64* (f64- y# tt#) (f64+ y# tt#)) 0.0)))
                (let* ((dr# (f64- (f64- t0# y#) w#))
                       (z# (f64* y# y#)) (v# (f64* z# y#)) (z2# (f64* z# z#))
                       (p# (f64+ (f64+ (bytes-f64-at t# 64) (f64* z# (bytes-f64-at t# 72)))
@@ -799,13 +802,19 @@
                       (sb# (f64->bits sk#)) (cb# (f64->bits ck#)) (xd# (u64-xor sb# cb#))
                       (q0u# (u64-and (f64->bits ks#) 3))
                       (q0# (if (fixnump q0u#) q0u# 0))
-                      (q1# (fxand (fx+ q0# 1) 3))
-                      (s# (bits->f64 (u64-xor (u64-xor sb# (u64-and xd# (fx- 0 (fxand q0# 1))))
-                                              (u64-shl (fxand q0# 2) 62))))
-                      (c# (bits->f64 (u64-xor (u64-xor sb# (u64-and xd# (fx- 0 (fxand q1# 1))))
-                                              (u64-shl (fxand q1# 2) 62)))))
+                      (swap# (u64-and xd# (fx- 0 (fxand q0# 1))))
+                      (s# (bits->f64 (u64-xor (u64-xor sb# swap#) (u64-shl (fxand q0# 2) 62))))
+                      (c# (bits->f64 (u64-xor (u64-xor cb# swap#) (u64-shl (fxand (fx+ q0# 1) 2) 62)))))
                  (let ((,c c#) (,s s#)) ,fast-body))
-               ,cold-body))))))
+               ,(if mid
+                  `(let ((,c (trig-mid x# 1)) (,s (trig-mid x# 0))) ,fast-body)
+                  cold-body)))))))
+  ;; Inline bit-exact sincos via one Cody-Waite reduction, with a user-supplied fallback for large or hard angles.
+  (defmacro with-sincos-fast-m (c s x fast-body cold-body)
+    `(sincos-form ,c ,s ,x ,fast-body ,cold-body nil))
+  ;; Inline bit-exact sincos for |x| < 2^20. Near a nonzero multiple of pi/2, use the scalar four-part fallback.
+  (defmacro with-sincos-mid-m (c s x body)
+    `(sincos-form ,c ,s ,x ,body nil t))
   ;; Inline bit-exact sincos via one 2-part Cody-Waite reduction and one shared sin/cos kernel evaluation. Shares trig-tab at expansion time (offsets 64 + 8 * trig-c index); cold fallback calls ml.math_pure/cos and sin.
   (defmacro with-sincos-m (c s x body)
     `(let ((x0# ,x))

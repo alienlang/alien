@@ -1366,6 +1366,23 @@
                    "istft 4pt win=[9e-5,1,1,1] hop=1 uncentered & centered roundtrip exact"))
     t))
 
+;; Checks both chirp components against independent square-and-remainder phases and separate scalar trig calls.
+(def- chirp-bits? ((re &f64-vec) (im &f64-vec) (n i64) (k i64) (step f64)) -> bool
+  (if (fx>= k n) t
+    (let ((a (f64* (f64 (fxmod (fx* k k) (fx* 2 n))) step)))
+      (and (u64= (f64->bits (f64-vec-ref re k)) (f64->bits (mp/cos a)))
+           (u64= (f64->bits (f64-vec-ref im k)) (f64->bits (f64- 0.0 (mp/sin a))))
+           (chirp-bits? re im n (fx+ k 1) step)))))
+
+;; Covers zero, modulus wrap, quadrant fallbacks, prime and composite lengths, and rejected bounds.
+(def- test-chirp-bits ((ns (list i64))) -> bool
+  (if (null ns) t
+    (let* ((n (car ns)) (p (fp/build-chirp n)) (want (if (and (fx> n 0) (fx<= n (fp/fft-max-len))) n 0)))
+      (assert-true (and (fx= (f64-vec-len (car p)) want) (fx= (f64-vec-len (cdr p)) want)
+                        (or (fx= want 0) (chirp-bits? (car p) (cdr p) n 0 (f64/ 3.141592653589793 (f64 n)))))
+        (cat "build-chirp bit parity n=" (str n)))
+      (test-chirp-bits (cdr ns)))))
+
 ;; Checks that re[k..hi] and im[k..hi] match ml.math_pure/cos and ml.math_pure/sin bit-for-bit on angle k * step.
 (def- check-tw-bits ((re f64-vec) (im f64-vec) (k i64) (hi i64) (step f64) (neg-sin bool) (lbl str)) -> bool
   (if (fx> k hi)
@@ -1543,6 +1560,7 @@
 (def main () -> str
   (progn
     (test-twiddle-sincos-bit-exact (list 8 16 64 512 2048) (list 7 15 97 100))
+    (test-chirp-bits (list -1 0 1 2 3 4 5 8 9 16 17 64 97 360 1009 4096 65521 4194305))
     ;; Exact O(N^2) DFT + roundtrip + Parseval + RFFT/IRFFT on pow2, primes, and composites
     (check-lengths-list (list 1 2 4 8 16 64 3 5 7 13 97 6 12 100) 101 t)
     ;; Larger lengths including scalar Radix-4 (1024, 2048 for Wasm32 O(1) stack), Four-Step Stockham (4096..65536), and Bluestein
