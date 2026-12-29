@@ -160,6 +160,12 @@
     (net/acr-udp-close fd) (net/acr-udp-close (car tx))
     t))
 
+;; Repeat the shared-socket burst, since one round only sometimes catches a reader between
+;; its EAGAIN and its reactor link while a linked peer consumes the edge.
+(def- udp-two-readers-rounds ((udp bool) (rounds i64)) -> bool (!io !actors)
+  (if (fx<= rounds 0) t
+    (progn (udp-two-readers udp) (udp-two-readers-rounds udp (fx- rounds 1)))))
+
 ;; Deliver one datagram to a parked reader, leaving its shot live for the next arrival.
 (def- start-udp-shot ((rx (pair i64 i64)) (tx (pair i64 i64)) (enabled bool)) -> bool (!io !actors)
   (let* ((arms (stat 43)) (reader (spawn udp-batch-reader (list (car rx) (self)))))
@@ -666,7 +672,7 @@
     (udp-parked-burst udp 32)
     (udp-parked-burst udp 64)
     (if udp (udp-rss-bound) nil)
-    (udp-two-readers udp)
+    (udp-two-readers-rounds udp 16)
     (zc-correctness)
     (zc-cancellation zc)
     (udp-cancel-rounds 12)

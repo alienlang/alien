@@ -1,4 +1,4 @@
-;;; Linux regression for shared-listener epoll, growing actor heaps and compact recv parks.
+;;; Linux regression for shared-listener and shared-UDP epoll, growing actor heaps and compact recv parks.
 ;;; Run with ALIEN_ACR_IO_URING=0 and ALIEN_ACR_TC_CACHE=0 and the default 16 KiB nursery.
 (import acr_net :as net)
 
@@ -56,6 +56,47 @@
           (check (fx= (sum-replies 8 0) 2612) "accept payload sum")
           (net/acr-tcp-close lfd)
           (accept-rounds me (fx- rounds 1)))))))
+
+;; Take one datagram from a socket shared with peers, through one of the three receive routes.
+;; The ready reply goes out before the receive, so a reader can still be between its EAGAIN and
+;; its reactor link when the burst lands and a linked peer consumes the edge.
+(def- udp-reader ((parent (pid i64)) (fd i64) (kind i64)) -> bool (!actors !io)
+  (send parent 1)
+  (let ((r (cond ((fx= kind 0) (car (net/udp-recv-batch fd 64 1 5000)))
+                 ((fx= kind 1) (net/acr-udp-recv-from-opt fd 64 5000))
+                 (t (car (net/acr-udp-recv-gro fd 64 5000))))))
+    (send parent (if (and (pairp r) (equal (car r) "u")) 1 0)))
+  t)
+
+;; Start one shared-socket population, cycling the readers through the receive routes.
+(def- start-udp-readers ((me (pid i64)) (fd i64) (n i64)) -> bool (!actors !io)
+  (if (fx= n 0) t
+    (progn (spawn udp-reader (list me fd (fxmod n 3))) (start-udp-readers me fd (fx- n 1)))))
+
+;; Build one burst packet per reader, so every reader owes exactly one datagram.
+(def- udp-packets ((n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (udp-packets (fx- n 1) (cons "u" acc))))
+
+;; Bind one loopback UDP socket, failing before anything dereferences a missing socket.
+(def- udp-bind () -> (pair i64 i64) !io
+  (let ((bp (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (null bp) (error "shared UDP bind") bp)))
+
+;; Burst a fresh shared socket each round, covering fd reuse as well as the consumed edge. A
+;; reader that parks after a peer took the edge would time out with its datagram still queued,
+;; because the socket stays readable and raises no second edge.
+(def- udp-rounds ((me (pid i64)) (rounds i64)) -> bool (!actors !io)
+  (if (fx= rounds 0) t
+    (let* ((rx (udp-bind)) (tx (udp-bind)))
+      (start-udp-readers me (car rx) 12)
+      (check (fx= (sum-replies 12 0) 12) "shared UDP start barrier")
+      (check (fx= (net/udp-send-batch (car tx) "127.0.0.1" (cdr rx) (udp-packets 12 nil) 5000) 12)
+             "shared UDP burst sent")
+      (check (fx= (sum-replies 12 0) 12) "shared UDP reader lost a datagram")
+      (check (null (net/udp-recv-batch (car rx) 64 12 0)) "shared UDP burst consumed exactly once")
+      (net/acr-udp-close (car rx))
+      (net/acr-udp-close (car tx))
+      (udp-rounds me (fx- rounds 1)))))
 
 ;; Every concatenation allocates a transient string; the byte check keeps the result live.
 (def- churn ((text str) (n i64) (sum i64)) -> i64
@@ -200,6 +241,7 @@
          (text (payload "A")))
     (steady-parks me text)
     (accept-rounds me 5)
+    (udp-rounds me 48)
     (heap-rounds me text 4)
     (let ((base (rss)))
       (heap-rounds me text 32)
@@ -210,5 +252,5 @@
       (check (fx< (fx- (rss) base) 22528) "idle actors exceeded compact RSS budget")
       (release ps)
       (check (fx= (sum-replies 20000 0) 200010000) "idle wake checksum")))
-  (print "PASS t_w13d_linux_scale accept=160 heap=36 idle=20000")
+  (print "PASS t_w13d_linux_scale accept=160 udp=576 heap=36 idle=20000")
   0)
