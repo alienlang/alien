@@ -77,13 +77,13 @@
 ;;; Static relocations resolve through the label -> symbol-index map, never through the flat name map, so a leaf,
 ;;; trap, or const-table symbol can never capture a static's relocation.
 
-;; Leaf symbols from freestanding layout entries (`(raw mir emit start size abi isr priv local-p)`).
+;; Leaf symbols from freestanding layout entries (`(raw mir emit start size abi isr priv local-p visibility)`).
 (def- xa-fs-s3-leaf-syms (lay want-local hidden-p acc)
   (if (null lay)
     (reverse acc)
     (let* ((e (car lay)) (loc-p (not (null (nth 8 e)))))
       (xa-fs-s3-leaf-syms (cdr lay) want-local hidden-p
-        (if (eq loc-p want-local) (cons (vec (nth 2 e) 1 (nth 3 e) (nth 4 e) 'func (not loc-p) (and hidden-p (not loc-p)) nil) acc) acc)))))
+        (if (eq loc-p want-local) (cons (vec (nth 2 e) 1 (nth 3 e) (nth 4 e) 'func (not loc-p) (and (not loc-p) (xa-fs-leaf-hidden-p (nth 9 e) hidden-p)) nil) acc) acc)))))
 
 ;; Static symbols (local when `want-local`) from section plan `secs` (section indices start at `base`); every
 ;; exported static is global and hidden (STV_HIDDEN / N_PEXT), so it is never preemptible.

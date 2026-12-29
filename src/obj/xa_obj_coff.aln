@@ -2257,6 +2257,9 @@
 ;; `(attrs avx512)` leaf names its contract the same way.
 (def xa-fs-leaf-def-sig (emit lf a64-p stbl)
   (xa-fs-leaf-sig-sym-stbl emit (nth 2 lf) (if (and a64-p (eq (nth 4 lf) 'fpu-xfer)) "a64-fpu-xfer" (xa-s3-v512-sig-ret (nth 6 lf) (xa-s3-v512-leaf-bits lf))) stbl))
+;; True when an exported leaf gets a hidden symbol: its own visibility `v` (nil, `default` or `hidden`) wins over the module-wide
+;; `--hidden` (`hidden-p`).
+(def xa-fs-leaf-hidden-p (v hidden-p) (if v (eq v 'hidden) hidden-p))
 ;; Build global definitions for public `def` leaves, plus optional zero-size hidden `xa_leafsig_<emit>_<h16>` ABI
 ;; companion symbols when `emit-sigs-p` is enabled: `.bss` offset 0 size 0 `STT_NOTYPE` `STV_HIDDEN` on ELF64, so they never
 ;; shadow `emit` in debuggers or `.dynsym` and link cleanly under GNU `ld.bfd` 2.35-2.41 `-fPIE -pie`/`-shared -z defs`, `gold`,
@@ -2269,7 +2272,7 @@
       (if (nth 8 e)
         (xa-fs-layout-to-gdefs-sig-stbl (cdr lay) (cdr leaves) hidden-p emit-sigs-p fmt stbl acc)
         (let* ((emit (nth 2 e)) (off (nth 3 e)) (sz (nth 4 e))
-               (g1 (if hidden-p (list emit 'text off sz 'func 'hidden)
+               (g1 (if (xa-fs-leaf-hidden-p (nth 9 e) hidden-p) (list emit 'text off sz 'func 'hidden)
                      (xa-obj-mk-sym emit 'text off sz 'func)))
                (acc1 (if (not emit-sigs-p)
                        (cons g1 acc)

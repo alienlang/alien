@@ -1728,6 +1728,7 @@
       (xrt-cmd-job "alien-s-s3-ergonomics-size" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_s3_ergonomics_size_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-xmod-call-leaf" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_xmod_call_leaf_test.aln" nil) env wd 180) (xrt-cmd-job "alien-s-extern-data" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_extern_data_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-s3-1b-interop" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_s3_1b_interop_test.aln" nil) env wd 180)
+      (xrt-cmd-job "alien-s-leaf-visibility" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_leaf_visibility_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-emit-header-slice" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_emit_header_slice_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wasm32-addr-guard" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_wasm32_addr_guard_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wasm32-obj" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_wasm32_obj_test.aln" nil) env wd 180)

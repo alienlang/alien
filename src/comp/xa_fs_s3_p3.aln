@@ -1748,19 +1748,19 @@
 ;;; ============================================================================
 
 ;; Parse `(attrs ...)` supporting `isr` and `(max-depth N)` (`1 <= N <= 64`, never combined with `isr`).
-;; Returns `(list isr-p max-depth body-stmts)` where `max-depth` is `nil` or integer `1..64`.
+;; Returns `(list isr-p max-depth body-stmts link-name visibility)` where `max-depth` is `nil` or integer `1..64`.
 (def xa-fs-p3-parse-def-attrs (tail)
   (if (and (pairp tail) (pairp (car tail)) (xa-air-proper-list-p (car tail)) (eq (car (car tail)) 'attrs))
     (let* ((as (cdr (car tail))) (body (cdr tail))
            (_b (if (pairp body) t (error "Alien-S: missing body statements after (attrs ...)")))
            (avx-p (xa-air-rt-in-list-p 'avx2-fma as))
-           (pr (xa-fs-p3-check-def-attrs (if avx-p (xa-fs-p3-drop-sym as 'avx2-fma nil) as) nil nil nil))
+           (pr (xa-fs-p3-check-def-attrs (if avx-p (xa-fs-p3-drop-sym as 'avx2-fma nil) as) nil nil nil nil))
            (_v (if (and (nth 0 pr) (fx> (xa-s3-v512-tail-bits tail) 0)) (error (cat "Alien-S: (attrs " (xa-v5-bits-nm (xa-s3-v512-tail-bits tail)) ") cannot be combined with an isr or fpu-state-transfer leaf")) t)))
       (cond
         ((and (nth 0 pr) (not (null (nth 1 pr)))) (error "Alien-S: (attrs isr) cannot be combined with (max-depth N)"))
         ((and avx-p (nth 0 pr)) (error "Alien-S: (attrs avx2-fma) cannot be combined with isr, hw-isr or fpu-state-transfer"))
-        (t (list (nth 0 pr) (nth 1 pr) (if avx-p (xa-s3-v256-attr-body body) body) (nth 2 pr)))))
-    (list nil nil tail nil)))
+        (t (list (nth 0 pr) (nth 1 pr) (if avx-p (xa-s3-v256-attr-body body) body) (nth 2 pr) (nth 3 pr)))))
+    (list nil nil tail nil nil)))
 
 ;; `xs` without its first occurrence of symbol `s` (`acc` holds the reversed prefix).
 (def- xa-fs-p3-drop-sym (xs s acc)
@@ -1771,10 +1771,22 @@
   (let ((r (xa-fs-p3-parse-def-attrs tail)))
     (cons (nth 0 r) (nth 2 r))))
 
-;; Validate leaf attribute list `as`, returning `(list isr-p max-depth link-name)`.
-(def- xa-fs-p3-check-def-attrs (as isr-p md lnm)
+;; Visibility symbol (`default` or `hidden`) of a `(visibility V)` attribute `a`; anything else in its place is an error.
+(def- xa-fs-p3-vis-attr (a)
+  (let ((v (if (and (xa-air-proper-list-p a) (fx= (xa-list-len a) 2)) (nth 1 a) nil)))
+    (if (or (eq v 'default) (eq v 'hidden)) v
+      (error (cat "Alien-S: unsupported leaf attribute " (cat (format-sexp a) " (expected (visibility default) or (visibility hidden))"))))))
+
+;; Check that a leaf `nm` with visibility `v` (nil when it names none) is exported: a `def-` has no symbol outside its object.
+(def xa-fs-p3-check-leaf-vis (nm v is-priv)
+  (if (and v is-priv)
+    (error (cat "Alien-S: (attrs (visibility " (cat (symbol-to-string v) (cat ")) is only valid on exported def (not def-) in " nm))))
+    v))
+
+;; Validate leaf attribute list `as`, returning `(list isr-p max-depth link-name visibility)`.
+(def- xa-fs-p3-check-def-attrs (as isr-p md lnm vis)
   (if (null as)
-    (list isr-p md lnm)
+    (list isr-p md lnm vis)
     (let ((a (car as)))
       (cond
         ((and (pairp a) (xa-air-proper-list-p a) (fx= (xa-list-len a) 2) (eq (car a) 'max-depth))
@@ -1783,15 +1795,35 @@
              ((not (null md)) (error "Alien-S: duplicate (max-depth N) attribute"))
              ((not (and (numberp n) (not (f64p n)) (>= n 1) (<= n 64)))
               (error "Alien-S: (max-depth N) requires compile-time integer 1 <= N <= 64"))
-             (t (xa-fs-p3-check-def-attrs (cdr as) isr-p n lnm)))))
+             (t (xa-fs-p3-check-def-attrs (cdr as) isr-p n lnm vis)))))
         ((and (pairp a) (xa-air-proper-list-p a) (fx= (xa-list-len a) 2) (eq (car a) 'link-name))
          (let ((s (nth 1 a)))
            (cond
              ((not (null lnm)) (error "Alien-S: duplicate (link-name ...) attribute"))
              ((not (stringp s)) (error "Alien-S: (link-name \"Sym\") expects a string literal"))
-             (t (xa-fs-p3-check-def-attrs (cdr as) isr-p md s)))))
-        ((fx> (xa-s3-v512-attr-bits a) 0) (xa-fs-p3-check-def-attrs (cdr as) isr-p md lnm))
-        (t (xa-fs-p3-check-def-attrs (cdr as) (xa-fs-s3-check-def-attrs (list a) isr-p) md lnm))))))
+             (t (xa-fs-p3-check-def-attrs (cdr as) isr-p md s vis)))))
+        ((and (pairp a) (eq (car a) 'visibility))
+         (let ((v (xa-fs-p3-vis-attr a)))
+           (if vis (error "Alien-S: duplicate (visibility ...) attribute") (xa-fs-p3-check-def-attrs (cdr as) isr-p md lnm v))))
+        ((fx> (xa-s3-v512-attr-bits a) 0) (xa-fs-p3-check-def-attrs (cdr as) isr-p md lnm vis))
+        (t (xa-fs-p3-check-def-attrs (cdr as) (xa-fs-s3-check-def-attrs (list a) isr-p) md lnm vis))))))
+
+;; True when an exported leaf of `leaves` names its own visibility.
+(def- xa-fs-p3-any-vis-p (leaves) (cond ((null leaves) nil) ((nth 8 (car leaves)) t) (t (xa-fs-p3-any-vis-p (cdr leaves)))))
+;; `(leaf-vis ...)` rows of the exported `leaves`: the MIR name, which starts with `pfx`, the visibility of its symbol, and the symbol
+;; itself when `(link-name ...)` chose it, so that it isn't the leaf name after `--sym-prefix` (`sym-pfx`).
+(def- xa-fs-p3-vis-rows (leaves pfx sym-pfx hidden-p acc)
+  (if (null leaves) (reverse acc)
+    (let* ((lf (car leaves)) (raw (nth 0 lf)) (emit (nth 1 lf)))
+      (xa-fs-p3-vis-rows (cdr leaves) pfx sym-pfx hidden-p
+        (if (nth 5 lf) acc
+          (cons (bytes-concat (list "\n (" (xa-ir-sexp-esc (cat pfx raw)) (if (xa-fs-leaf-hidden-p (nth 8 lf) hidden-p) " \"hidden\"" " \"default\"")
+                                (if (equal emit (cat sym-pfx raw)) ")" (cat " " (cat (xa-ir-sexp-esc emit) ")"))))) acc))))))
+;; Append `(leaf-vis ...)` to MIR dump `mir` when an exported leaf names its visibility, so that `alien-ir-verify` can hold the
+;; object to it. Other modules keep their dump.
+(def xa-fs-p3-vis-mir (mir leaves is-x64 sym-pfx hidden-p)
+  (if (not (xa-fs-p3-any-vis-p leaves)) mir
+    (xa-fs-s3-mir-append mir (cat "(leaf-vis" (cat (bytes-concat (xa-fs-p3-vis-rows leaves (if is-x64 "xfn:" "") sym-pfx hidden-p nil)) ")")))))
 
 ;; Pop nodes from Tarjan stack `tstk` up to and including `v`, returning `(list comp tstk' on-stk')`.
 (def- xa-fs-p3-tarjan-pop (v tstk on-stk acc)
@@ -2395,6 +2427,12 @@
       (t (list (cat name " ") (bytes-concat (list "typedef struct " name " {\n" (xa-ffi-cs-c99-fields fields nil) "} " name ";\n"))
                (put glob-m key tag))))))
 
+;; GNU visibility attribute of the C declaration of leaf `lf`, or "" when the leaf names none. It overrides both the header's
+;; `visibility push(hidden)` and the caller's `-fvisibility`. PE targets have no visibility, and GCC warns about it there.
+(def- xa-fs-p3-hdr-vis (lf)
+  (if (null (nth 8 lf)) ""
+    (cat "#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)\n__attribute__((visibility(\""
+      (cat (symbol-to-string (nth 8 lf)) "\")))\n#endif\n"))))
 ;; Emit C prototypes and the typedefs for public aggregate results.
 (def- xa-fs-p3-hdr-protos (leaves macro-m all-fn-m glob-m size-t-p a64-p lines-acc)
   (if (null leaves)
@@ -2422,9 +2460,9 @@
            (gm1 (if mr (nth 2 mr) gm0)))
       (xa-fs-p3-hdr-protos (cdr leaves) macro-m all-fn-m gm1 size-t-p a64-p
         (cons (if hw-p
-                (bytes-concat (list "extern const uint8_t " emit (if xf-p "[]; /* FPU state transfer (overwrites d8..d15; do not call from C) */\n"
+                (bytes-concat (list (xa-fs-p3-hdr-vis lf) "extern const uint8_t " emit (if xf-p "[]; /* FPU state transfer (overwrites d8..d15; do not call from C) */\n"
                                                                "[]; /* hardware ISR entry (iretq; do not call from C) */\n")))
-                (bytes-concat (list tdef (xa-s3-v512-hdr-note lf) rtype emit "(" pstr ");\n")))
+                (bytes-concat (list tdef (xa-s3-v512-hdr-note lf) (xa-fs-p3-hdr-vis lf) rtype emit "(" pstr ");\n")))
           lines-acc)))))
 
 ;; Reject `(const-ptr-table ... ((leaf-addr f) ...))` targeting any bounded-recursion cyclic SCC member.
