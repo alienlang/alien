@@ -4,6 +4,10 @@
 ;;; Quiesce hosted library calls before fork. A child starts with no live sessions.
 ;;; For unload, quiesce all callers, destroy sessions, then call alien_ml_bridge_dispose,
 ;;; alien_lib_thread_detach, and alien_lib_shutdown before dlclose.
+;;; Last error is a per-thread index into static text. Only an unknown backend name needs memory: a
+;;; 128-byte buffer per thread, which libc free releases at thread exit, even after disposal or dlclose.
+;;; Disposal therefore keeps that buffer's pthread key. A load that reports an unknown name uses up one
+;;; key for the life of the process, so reload loops must stay below PTHREAD_KEYS_MAX (1024 in glibc).
 (module bridge.libalien_ml_rt_exports
   (import str :as s)
 
@@ -22,13 +26,17 @@
   (extern-c c-key-delete "pthread_key_delete" ((key u32)) -> i32)
   (extern-c c-get-specific "pthread_getspecific" ((key u32)) -> c-ptr)
   (extern-c c-set-specific "pthread_setspecific" ((key u32) (value c-ptr)) -> i32)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-ptr)) -> c-ptr)
 
-  ;; Registry: lock/key/pid/pad, session id, tensor generation, singleton pointer, token salt,
-  ;; and 64 session pointers. Diagnostic strings live separately in the DSO's read-only storage.
-  (def- registry-size () -> i64 560)
+  ;; Registry: lock, index key, pid, buffer key, session id, tensor generation, singleton pointer,
+  ;; token salt, 64 session pointers, and at 560 a flag that is 1 once the buffer key exists.
+  ;; Fixed diagnostics live separately in the DSO's read-only storage.
+  (def- registry-size () -> i64 568)
 
-  ;; Allocates one TSD key per registry. Each thread stores only an index, not a heap allocation.
-  (def- new-registry ((pid i64)) -> int !ffi
+  ;; Creates the index key, which has no destructor because its values are not pointers. After a fork,
+  ;; old is the parent's registry: the child keeps using its buffer key, so the surviving thread's
+  ;; buffer is still found and still freed.
+  (def- new-registry ((pid i64) (old int)) -> int !ffi
     (let ((r (c-calloc 1 (registry-size))))
       (cond
         ((= r 0) 0)
@@ -40,6 +48,8 @@
            (ffi-write-i64 r 40 (fxand salt 137438953471))
            (ffi-write-i64 r 24 (fxand salt 1099511627775)))
          (ffi-write-i32 r 8 pid)
+         (if (or (= old 0) (fx= (ffi-read-u32 old 560) 0)) nil
+           (progn (ffi-write-i32 r 12 (ffi-read-u32 old 12)) (ffi-write-i32 r 560 1)))
          r))))
 
   ;; Publishes an empty registry for this PID without taking an inherited lock or walking its sessions.
@@ -49,7 +59,7 @@
         ((= old 1) 0)
         ((and (not (= old 0)) (fx= (ffi-read-i32 old 8) pid)) old)
         (t
-         (let ((r (new-registry pid)))
+         (let ((r (new-registry pid old)))
            (cond
              ((= r 0) 0)
              ((= (root-cas old r) old)
@@ -65,10 +75,46 @@
     (let ((pid (c-getpid)))
       (if (and (fx> pid 0) (fx< pid 4194304)) (registry-for pid) 0)))
 
-  ;; Records the calling thread's diagnostic and returns the ABI status.
+  ;; Records the index of the calling thread's diagnostic without allocating or copying.
+  (def- note ((r int) (idx i64)) -> nil !ffi
+    (c-set-specific (ffi-read-u32 r 4) idx)
+    nil)
+
+  ;; Records the diagnostic of an ABI status and returns that status.
   (def- status ((r int) (rc i64)) -> i64 !ffi
-    (c-set-specific (ffi-read-u32 r 4) (fx- 0 rc))
+    (note r (fx- 0 rc))
     rc)
+
+  ;; Creates the buffer key on first use, under the registry lock. The flag is stored last, so a child
+  ;; forked by another thread never inherits a half-made key. Message 16 is the symbol name "free".
+  (def- buffer-key? ((r int)) -> bool !ffi
+    (or (fx= (ffi-read-u32 r 560) 1)
+        (let ((free (c-dlsym 0 (c-message 16))))
+          (and (not (= free 0)) (fx= (c-key-create (ffi-ptr-add r 12) free) 0)
+               (progn (ffi-atomic-store-rel-u32! r 560 1) t)))))
+
+  ;; Returns the calling thread's own 128-byte buffer, or zero when a key or memory is unavailable.
+  (def- thread-buffer ((r int)) -> int !ffi
+    (if (not (buffer-key? r)) 0
+      (let* ((key (ffi-read-u32 r 12)) (old (c-get-specific key)))
+        (if (not (= old 0)) old
+          (let ((buf (c-calloc 1 128)))
+            (cond
+              ((= buf 0) 0)
+              ((fx= (c-set-specific key buf) 0) buf)
+              (t (c-free buf) 0)))))))
+
+  ;; Writes the 33-byte prefix and the rejected name, and returns the index to record: 15, or the fixed
+  ;; invalid-argument text when this thread has no buffer.
+  (def- compose-backend ((r int) (backend int)) -> i64 !ffi
+    (let ((buf (thread-buffer r)))
+      (if (= buf 0) 1
+        ;; Like C's %.64s, the cut counts bytes and may split a multi-byte UTF-8 character.
+        (let ((n (c-strnlen backend 64)))
+          (c-move buf (c-message 15) 33)
+          (c-move (ffi-ptr-add buf 33) backend n)
+          (ffi-write-u8 buf (fx+ 33 n) 0)
+          15))))
 
   ;; Serializes state changes and foreign copies, including destroy racing with an upload.
   (def- lock-registry ((r int)) -> nil !ffi
@@ -115,17 +161,17 @@
              (status ,r -3)
              (progn (status ,r 0) ,@body))))))
 
-  ;; Selects a backend without reading more than the longest valid NUL-terminated name.
-  ;; [A] Bridge policy: vulkan and auto-with-device report ERR_UNSUPPORTED here.
-  ;; C attempts Vulkan/CUDA init and may answer ERR_VULKAN, ERR_CUDA_INIT_FAIL,
-  ;; ERR_NO_VULKAN, ERR_NO_CUDA or ERR_INIT. Not a C parity claim.
-  (def- backend-status ((backend int) (device i64)) -> i64 !ffi
+  ;; Returns 0 for a CPU backend, or the index of the diagnostic. Reads at most 7 bytes, enough to tell
+  ;; every valid name from a longer one. No driver is probed, so the CUDA and Vulkan texts only say how
+  ;; this bridge was built, unlike C, which reports the driver's own failure.
+  (def- backend-message ((backend int) (device i64)) -> i64 !ffi
     (let ((name (if (= backend 0) "auto" (ffi-read-str backend (c-strnlen backend 7)))))
       (cond
         ((equal name "cpu") 0)
-        ((equal name "auto") (if (fx< device 0) 0 -9))
-        ((or (equal name "cuda") (equal name "vulkan")) -9)
-        (t -1))))
+        ((equal name "auto") (if (fx< device 0) 0 9))
+        ((equal name "vulkan") 13)
+        ((equal name "cuda") 14)
+        (t 15))))
 
   ;; Session header: token, closed flag, pool cap, tensor count/bytes, next slot, free slot, session id.
   ;; Tensor records are (full generation-tagged handle, data pointer, element count, dtype).
@@ -156,9 +202,9 @@
   ;; Shares create rules between the singleton API and the per-context entry point.
   (def- create ((backend int) (device i64) (singleton bool)) -> int !ffi
     (with-registry r 0
-      (let ((rc (backend-status backend device)))
-        (status r rc)
-        (if (fx= rc 0) (create-session r singleton) 0))))
+      (let ((idx (backend-message backend device)))
+        (note r (if (fx= idx 15) (compose-backend r backend) idx))
+        (if (fx= idx 0) (create-session r singleton) 0))))
 
   ;; Creates the singleton CPU session; this port does not start a CPU worker pool.
   (def- ffi-create ((backend int) (_threads i64)) -> int !ffi (create backend -1 t))
@@ -176,10 +222,14 @@
       (let ((st (lookup-session r token)))
         (if (= st 0) 0 (ffi-read-i64 st 56)))))
 
-  ;; Returns a borrowed static C string, even if the registry is disposed or cannot be allocated.
+  ;; Returns a borrowed C string without allocating. Fixed texts are static, even if the registry is
+  ;; disposed or cannot be allocated. An unknown backend's text lives until its thread reports another
+  ;; one or exits; a destructor that asks after the buffer is gone gets the fixed text.
   (def- ffi-last-error () -> int !ffi
     (let* ((r (registry)) (idx (if (= r 0) 12 (c-get-specific (ffi-read-u32 r 4)))))
-      (c-message (if (fixnump idx) idx 0))))
+      (if (= idx 15)
+        (let ((buf (c-get-specific (ffi-read-u32 r 12)))) (if (= buf 0) (c-message 1) buf))
+        (c-message (if (fixnump idx) idx 0)))))
 
   ;; Returns the byte offset of one tensor record, never using unvalidated caller indices.
   (def- tensor-offset ((i i64)) -> i64 (fx+ 64 (fx* i 32)))
@@ -201,6 +251,8 @@
 
   ;; Releases bridge-specific resources before the host detaches and shuts down Alien's native runtime.
   ;; The host must quiesce all threads first, and a live session prevents release. Disposal is terminal.
+  ;; The buffer key stays: deleting it would leak every other thread's buffer, and freeing the buffers
+  ;; here would invalidate text that callers still hold.
   (def- ffi-bridge-dispose () -> i64 !ffi
     (let ((r (root-load)))
       (cond
@@ -209,7 +261,7 @@
         ((and (registry-owned? r) (registry-live? r 48)) -2)
         (t
          ;; After fork, inherited sessions are not live in this PID. Retire only the local
-         ;; copy of the registry and its key; do not walk or destroy the parent's sessions.
+         ;; copy of the registry and its index key; do not walk or destroy the parent's sessions.
          (root-cas r 1)
          (c-key-delete (ffi-read-u32 r 4))
          (c-free r)
