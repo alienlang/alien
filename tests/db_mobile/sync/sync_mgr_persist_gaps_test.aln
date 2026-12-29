@@ -1,0 +1,210 @@
+;;; Exact controls for sync manager, durable envelopes and wire admission boundaries.
+;;; Every refusal is beside a valid call; main returns a nonzero group on failure.
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync_tree :as ft)
+(import db_mobile.sync :as sy)
+(import db_mobile.sync_codec :as sc)
+(import db_mobile.sync_persist :as sp)
+(import db_mobile.proto :as pr)
+(import sync_fixtures :as f)
+
+;; Stable result codes, with zero reserved for successful calls.
+(def- (sync-code a) ((r (res/Result a sy/SyncErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (sy/sync-err-code e))))
+;; Stable ADMC error codes make malformed controls distinguishable.
+(def- (wire-code a) ((r (res/Result a sc/AdmcErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (sc/admc-err-code e))))
+;; Stable ADMP error codes distinguish encoding and wire failures.
+(def- (proto-code a) ((r (res/Result a pr/ProtoErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (pr/proto-err-code e))))
+
+;; Empty schema isolates binding and manager behavior from row reconciliation.
+(def- fresh () -> sy/SyncReplica (f/must "fresh fixture" (sy/sync-replica-new 7 nil nil nil 0)))
+;; Confirm the new group before exercising requester state.
+(def- bound () -> sy/SyncReplica (f/must "confirmed fixture" (sy/sync-confirm-group (f/must "bound fixture" (sy/sync-create-group (fresh) 1)))))
+;; A fixed schema fingerprint keeps codec fixtures deterministic.
+(def- fp () -> str (f/copies 65 32))
+;; Minimal legal header shared by the direct codec controls.
+(def- hdr () -> sy/SyncMsgHdr (sy/make-syncmsghdr 1 1 (fp) 1 1))
+
+;; The minimum replica and group ids and maximum group and pass ids are inclusive.
+(def- g-identities () -> bool
+  (let ((top (dbt/DB-U60-MAX)) (r (fresh)))
+    (and (fx= (sync-code (sy/sync-replica-new 1 nil nil nil 0)) 0)
+         (fx= (sync-code (sy/sync-replica-new 0 nil nil nil 0)) 1)
+         (fx= (sync-code (sy/sync-join-group r 1)) 0)
+         (fx= (sync-code (sy/sync-join-group r 0)) 1)
+         (fx= (sync-code (sy/sync-join-group r top)) 0)
+         (fx= (sync-code (sy/sync-join-group r (fx+ top 1))) 1)
+         (fx= (sync-code (sy/sync-mgr-start-or-resume (sy/sync-mgr-empty) (bound) "peer" top 1)) 0)
+         (fx= (sync-code (sy/sync-mgr-start-or-resume (sy/sync-mgr-empty) (bound) "peer" (fx+ top 1) 1)) 1))))
+
+;; Little-endian words and exact replacements do not alter any other envelope field.
+(def- u32 ((n i64)) -> str (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) n)))
+;; Encode a complete clock word without changing other fields.
+(def- u64 ((n i64)) -> str (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) n)))
+;; Overwrite one field and preserve the exact suffix.
+(def- replace ((s str) (off i64) (v str)) -> str (cat (sub s 0 off) v (sub s (fx+ off (len v)) (len s))))
+;; Recompute the checksum after a deliberate wire mutation.
+(def- sealed ((body str)) -> str (cat body (u32 (bytes-crc32c body 0 (len body)))))
+;; Reseal a frame so its field validator sees the fault.
+(def- patch-wire ((s str) (off i64) (v str)) -> str (sealed (replace (sub s 0 (fx- (len s) 4)) off v)))
+
+;; ADGP's first group, both ADSM timestamp endpoints, and an unbound ADRG are valid.
+(def- g-envelopes () -> bool
+  (let* ((top (dbt/DB-U60-MAX)) (zero (sp/adsm-encode 0 "" nil (fp)))
+         (upper (sp/adsm-encode top "" nil (fp))) (ck (sp/adrg-encode (fresh))))
+    (and (res/ok-p (sp/adgp-encode 1)) (res/err-p (sp/adgp-encode 0))
+         (res/ok-p zero) (res/err-p (sp/adsm-encode -1 "" nil (fp)))
+         (res/ok-p upper) (res/err-p (sp/adsm-encode (fx+ top 1) "" nil (fp)))
+         (match zero
+           ((res/Ok w)
+            (and (match (sp/adsm-decode w) ((res/Ok v) (fx= (sp/syncmergeframe-pt-ms v) 0)) (_ nil))
+                 (res/err-p (sp/adsm-decode (replace w 8 (u64 -1))))))
+           (_ nil))
+         (match ck
+           ((res/Ok w)
+            (and (equal (sp/adrg-decode w) (res/Ok (sp/make-regckptpayload 0 0 0 nil)))
+                 (res/err-p (sp/adrg-decode (replace w 16 (u64 1))))))
+           (_ nil)))))
+
+;; An accepted request or response must survive decoding with every field intact.
+(def- req-both ((its (list sy/SyncReqItem))) -> bool
+  (let ((msg (sy/make-syncreq (hdr) its)))
+    (match (sc/admc-encode-req msg) ((res/Ok w) (equal (sc/admc-decode-req w) (res/Ok msg))) (_ nil))))
+;; A response must decode to the exact message that encoded it.
+(def- resp-both ((its (list sy/SyncRespItem))) -> bool
+  (let ((msg (sy/make-syncresp (hdr) (sy/RespOk) its)))
+    (match (sc/admc-encode-resp msg) ((res/Ok w) (equal (sc/admc-decode-resp w) (res/Ok msg))) (_ nil))))
+;; Require the specific request encoding refusal.
+(def- req-refused ((its (list sy/SyncReqItem)) (code i64)) -> bool
+  (fx= (wire-code (sc/admc-encode-req (sy/make-syncreq (hdr) its))) code))
+;; Require the specific response encoding refusal.
+(def- resp-refused ((its (list sy/SyncRespItem)) (code i64)) -> bool
+  (fx= (wire-code (sc/admc-encode-resp (sy/make-syncresp (hdr) (sy/RespOk) its))) code))
+
+;; Table id zero and the largest u32 survive the codec, while their outside neighbors fail.
+(def- g-table-ids () -> bool
+  (let ((root (ft/prefix-root)))
+    (and (req-both (list (sy/ReqKeys 0 root)))
+         (req-refused (list (sy/ReqKeys -1 root)) 6)
+         (req-both (list (sy/ReqKeys 4294967295 root)))
+         (req-refused (list (sy/ReqKeys 4294967296 root)) 6))))
+
+;; Each cursor half accepts its maximum in both codec directions and rejects one more.
+(def- cursor-edge ((hi i64) (lo i64) (off i64) (outside i64)) -> bool
+  (let* ((root (ft/prefix-root)) (good (sy/ReqRows 1 root t (rg/make-mixedkey hi lo)))
+         (bad (if (fx= off 81) (sy/ReqRows 1 root t (rg/make-mixedkey outside lo))
+                   (sy/ReqRows 1 root t (rg/make-mixedkey hi outside)))))
+    (and (req-both (list good)) (req-refused (list bad) 6)
+         (match (sc/admc-encode-req (sy/make-syncreq (hdr) (list good)))
+           ((res/Ok w) (and (fx= (wire-code (sc/admc-decode-req w)) 0)
+                            (fx= (wire-code (sc/admc-decode-req (patch-wire w off (u32 outside)))) 6)))
+           (_ nil)))))
+;; Check both independently bounded mixed-key halves.
+(def- g-cursors () -> bool
+  (and (cursor-edge 2147483647 0 81 2147483648) (cursor-edge 0 1073741823 85 1073741824)))
+
+;; The all-zero bottom version is legal on the wire; a version at the HLC ceiling is not.
+(def- g-bottom-version () -> bool
+  (let* ((dead (f/gran-dead 1 (rg/make-regver 0 0)))
+         (bad (f/gran-dead 1 (rg/make-regver (fxshl (rg/HLC-CEILING-MS) 16) 0))))
+    (and (req-both (list (sy/ReqPush 1 (list dead))))
+         (req-refused (list (sy/ReqPush 1 (list bad))) 6))))
+
+;; Build distinct erased registers; no value payload masks the exact column-count boundary.
+(def- regs ((n i64) (cols (map i64 rg/CellReg))) -> (map i64 rg/CellReg)
+  (if (fx= n 0) cols (regs (fx- n 1) (put cols n (rg/make-cellreg (rg/make-regver 1 1) (rg/CellValErased))))))
+;; Return the exact fixture or comparison used by the paired controls.
+(def- g-columns () -> bool
+  (let* ((v (rg/make-regver 1 1))
+         (cell (lambda ((n i64)) -> sy/SyncReqItem
+                 (sy/ReqPush 1 (list (f/cell-row 1 v (rg/LiveDeleted) (regs n (map)))))))
+         (gran (lambda ((n i64)) -> sy/SyncReqItem
+                 (sy/ReqPush 1 (list (f/gran-row 1 v (vec-make n (dbt/DbNull))))))))
+    (and (req-both (list (cell 256))) (req-refused (list (cell 257)) 7)
+         (req-both (list (gran 256))) (req-refused (list (gran 257)) 7))))
+
+;; Zero received rows is legal, and retry kinds include both endpoints 1 and 5.
+(def- retry-edge ((good i64) (bad i64)) -> bool
+  (let ((root (ft/prefix-root)))
+    (and (resp-both (list (sy/AnsRetry good 1 root))) (resp-refused (list (sy/AnsRetry bad 1 root)) 6)
+         (match (sc/admc-encode-resp (sy/make-syncresp (hdr) (sy/RespOk) (list (sy/AnsRetry good 1 root))))
+           ((res/Ok w) (and (fx= (wire-code (sc/admc-decode-resp w)) 0)
+                            (fx= (wire-code (sc/admc-decode-resp (patch-wire w 67 (bytes-byte bad)))) 6)))
+           (_ nil)))))
+;; Check a zero push acknowledgement and both retry tag endpoints.
+(def- g-retry-counts () -> bool
+  (and (resp-both (list (sy/AnsPushOk 1 0))) (resp-refused (list (sy/AnsPushOk 1 -1)) 7)
+       (retry-edge 1 0) (retry-edge 5 6)))
+
+;; Encoder scalar refusal has its own stable code, distinct from malformed wire tags.
+(def- g-proto-scalar () -> bool
+  (and (fx= (proto-code (pr/admq-encode 16 (pr/MvStr "a"))) 0)
+       (fx= (proto-code (pr/admq-encode 16 (pr/MvStr (bytes-byte 255)))) 16)
+       (fx= (pr/mv-encoded-size (pr/MvStr "a")) 6)
+       (fx= (pr/mv-encoded-size (pr/MvStr (bytes-byte 255))) -1)))
+
+;; Exact summary counts and exhausted fingerprint room remain inclusive.
+(def- g-summary-budgets () -> bool
+  (let* ((root (ft/prefix-root)) (empty (ft/fpsummary-empty))
+         (roots (lambda ((n i64)) -> sy/SyncRespItem
+                  (sy/AnsRoots (f/tabulate 1 n (lambda ((i i64)) -> (pair i64 ft/FpSummary) (cons i empty))))))
+         (children (lambda ((n i64)) -> sy/SyncRespItem
+                     (sy/AnsChildren 1 root (f/tabulate 1 n (lambda ((_i i64)) -> ft/FpSummary empty)))))
+         (absents (f/tabulate 1 64 (lambda ((i i64)) -> sy/SyncRowOrAbsent (sy/SyncGotAbsent i))))
+         (full (f/tabulate 1 64 (lambda ((_i i64)) -> sy/SyncRespItem (sy/AnsRowsFor 1 absents nil))))
+         (root-full (f/tabulate 1 16 (lambda ((_i i64)) -> sy/SyncRespItem (roots 256))))
+         (child-full (append (f/tabulate 1 63 (lambda ((_i i64)) -> sy/SyncRespItem (sy/AnsRowsFor 1 absents nil)))
+                            (list (sy/AnsRowsFor 1 (f/take 48 absents) nil) (children 16)))))
+    (and (resp-both (list (roots 256))) (resp-refused (list (roots 257)) 7)
+         (resp-both (list (children 16))) (resp-refused (list (children 17)) 7)
+         (resp-both full) (resp-refused (cons (sy/AnsRowsFor 1 (list (sy/SyncGotAbsent 1)) nil) full) 7)
+         (resp-both root-full) (resp-refused (cons (sy/AnsRowsFor 1 (list (sy/SyncGotAbsent 1)) nil) root-full) 7)
+         (resp-both child-full) (resp-refused (cons (sy/AnsRowsFor 1 (list (sy/SyncGotAbsent 1)) nil) child-full) 7))))
+
+;; A correlated error retires precisely its pass and preserves the replica.
+(def- manager-error ((status sy/SyncRespStatus) (code i64)) -> bool
+  (let* ((r (bound)) (started (sy/sync-mgr-start-or-resume (sy/sync-mgr-empty) r "peer" 19 3)))
+    (match started
+      ((res/Ok pair)
+       (match (cdr pair)
+         ((sy/PassSendReq _ q _ _)
+          (let* ((answer (lambda ((its (list sy/SyncRespItem))) -> (pair sy/SyncManager (? sy/PassStep))
+                           (sy/sync-mgr-on-resp (car pair) r "peer" (sy/make-syncresp (sy/syncreq-hdr q) status its) 0)))
+                 (good (answer nil)) (bad (answer (list (sy/AnsRoots nil)))))
+            (and (fx= (sy/sync-mgr-count (car good)) 0)
+                 (match (cdr good) ((sy/PassFailed _ e rep) (and (fx= (sy/sync-err-code e) code) (equal rep r))) (_ nil))
+                 (fx= (sy/sync-mgr-count (car bad)) 0)
+                 (match (cdr bad) ((sy/PassFailed _ e rep) (and (fx= (sy/sync-err-code e) 8) (equal rep r))) (_ nil)))))
+         (_ nil)))
+      (_ nil))))
+;; Keep each responder error distinct from a malformed error payload.
+(def- g-manager-errors () -> bool
+  (and (manager-error (sy/RespUnavailable) 11) (manager-error (sy/RespNotMember) 10)
+       (manager-error (sy/RespReadOnly) 5) (manager-error (sy/RespClockSkew) 7)))
+
+;; Busy without payload resends unchanged; Busy with payload fails and removes the pass.
+(def- g-manager-busy () -> bool
+  (let ((r (bound)))
+    (match (sy/sync-mgr-start-or-resume (sy/sync-mgr-empty) r "peer" 19 3)
+      ((res/Ok pair)
+       (match (cdr pair)
+         ((sy/PassSendReq p q _ _)
+          (let* ((answer (lambda ((its (list sy/SyncRespItem))) -> (pair sy/SyncManager (? sy/PassStep))
+                           (sy/sync-mgr-on-resp (car pair) r "peer" (sy/make-syncresp (sy/syncreq-hdr q) (sy/RespBusy) its) 0)))
+                 (good (answer nil)) (bad (answer (list (sy/AnsRoots nil)))))
+            (and (equal (car good) (car pair))
+                 (equal (cdr good) (sy/PassSendReq p q r nil))
+                 (fx= (sy/sync-mgr-count (car bad)) 0)
+                 (match (cdr bad) ((sy/PassFailed _ e rep) (and (fx= (sy/sync-err-code e) 8) (equal rep r))) (_ nil)))))
+         (_ nil)))
+      (_ nil))))
+
+;; Stop at the first failed group, without throwing or trapping on a refused control.
+(def main () -> i64
+  (cond ((not (g-identities)) 1) ((not (g-envelopes)) 2) ((not (g-table-ids)) 3) ((not (g-cursors)) 4)
+        ((not (g-bottom-version)) 5) ((not (g-columns)) 6) ((not (g-retry-counts)) 7)
+        ((not (g-proto-scalar)) 8) ((not (g-manager-errors)) 9) ((not (g-manager-busy)) 10) ((not (g-summary-budgets)) 11) (t 0)))
