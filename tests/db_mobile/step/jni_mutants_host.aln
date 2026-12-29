@@ -1,0 +1,219 @@
+;;; tests/db_mobile/step/jni_mutants_host.aln -- Mock-host faults: buffers, requests, calls, results and bounds.
+
+(module step.jni_mutants_host
+  (export buffer-mutants region-host-mutants request-mutants call-mutants result-mutants shell-rollback-mutants
+          string-bound-mutants)
+
+  ;; The plan must reach both allocators and the copy with the exact checked lengths, even on failed acquisitions.
+  (def buffer-mutants () -> (list (vec str))
+    (list (vec " plan (ffi-ptr-add c (F-SIZES)))" " plan 0)" "2")
+          (vec "(array-len env req)) plan" "(fxand (array-len env req) 16777215)) plan" "62")
+          (vec "(array-len env req)) plan" "(let ((n (array-len env req))) (if (fx= n -2) 0 n))) plan" "64")
+          (vec "(buf (c-malloc n))" "(buf (c-malloc (fx+ n 1)))" "65")
+          (vec "(c-malloc cap)" "(c-malloc (fx+ cap 1))" "104")
+          (vec "(copy-bytes env req n buf)" "(copy-bytes env req (fx- n 1) buf)" "71")
+          (vec "((= buf 0) (CAPACITY))" "((= buf 0) (BAD-ARG))" "65")
+          (vec "((= buf 0) (CAPACITY))" "((= buf 0) (if (= (ptr-at c (F-IS-SHELL)) 0) (CAPACITY) (IO-ERR)))" "70")
+          (vec "((= buf 0) (CAPACITY))"
+               "((= buf 0) (c-free (ptr-at c (F-RESP))) (ffi-write-ptr c (F-RESP) 0) (CAPACITY))"
+               "66")
+          (vec "(= (ptr-at c (F-RESP)) 0)) (CAPACITY))"
+               "(= (ptr-at c (F-RESP)) 0)) (copy-bytes env req n (ffi-ptr-add c (F-NAME))) (CAPACITY))"
+               "104")))
+  ;; Treat a negative length as an absent array, consume a loss too early, or leak a successful byte response.
+  (def region-host-mutants () -> (list (vec str))
+    (list (vec "(s-bytes-pre kind (array-len env out)"
+               "(s-bytes-pre kind (fxand (array-len env out) 2147483647)"
+               "105")
+          (vec "(s-open-pre opts 40 mode (array-len env out)"
+               "(s-open-pre opts 40 mode (fxand (array-len env out) 2147483647)"
+               "106")
+          (vec "(fx< (array-len env out) 2)" "(fx< (array-len env out) 1)" "109")
+          (vec "(t (when (not (= res 0)) (drop-ref env res)) 0)" "(t res)" "107")
+          (vec "(t (when (not (= res 0)) (drop-ref env res)) 0)" "(t 0)" "108")))
+  ;; The copy destination must be wiped and freed whether or not the core ran. Drop each obligation independently.
+  (def request-mutants () -> (list (vec str))
+    (list (vec "(if (pending? env) -2 n)" "(if (pending? env) -1 n)" "44")
+          (vec "(wipe-inputs c plan)\n        ;; This"
+               "(when (or ran (not (fx= kind (SYNC-SEAL)))) (wipe-inputs c plan))\n        ;; This"
+               "59")
+          (vec "(wipe-inputs c plan)\n        ;; This"
+               "(wipe-inputs c plan)\n        (when (not ran) (ffi-write-ptr c (F-REQ) 0))\n        ;; This"
+               "53")
+          (vec "(wipe-inputs c plan)\n        ;; This"
+               "(wipe-inputs c plan)\n        (when ran (ffi-write-ptr c (F-REQ) 0))\n        ;; This"
+               "49")
+          (vec "(wipe-inputs c plan)\n        ;; This"
+               "(wipe-inputs c plan)\n        (wipe-inputs c plan)\n        ;; This"
+               "61")
+          (vec "(with-mem buf 4096 0 (s-wipe buf 4096)" "(with-mem buf 4096 0 nil" "37")
+          (vec "(with-mem buf 4096 0 (s-wipe buf 4096)" "(with-mem buf 4096 0 (s-wipe buf n)" "37")
+          (vec "(with-mem buf 4096 0 (s-wipe buf 4096)"
+               "(with-mem buf 4096 0 (when (not (pending? env)) (s-wipe buf 4096))"
+               "80")
+          (vec "(s-wipe-aligned resp (plan-word c 0) resp)" "0" "74")
+          (vec "(s-wipe-aligned resp (plan-word c 0) resp)"
+               "(s-wipe-aligned resp (fxshr (plan-word c 0) 1) resp)"
+               "74")
+          (vec "(s-wipe-aligned resp (plan-word c 0) resp)"
+               "(when (not (= res 0)) (s-wipe-aligned resp (plan-word c 0) resp))"
+               "76")
+          (vec "          (wipe-inputs c plan)\n          (status! c (if"
+               "          (when (fx= rc 0) (wipe-inputs c plan))\n          (status! c (if"
+               "98")))
+  ;; Pin, wipe, plan and copy faults in the call frames of adm_jni.aln, and close or publish faults.
+  (def call-mutants () -> (list (vec str))
+    (list (vec "(when (not (= (ptr-at c (F-PTR)) 0)) (slot-op (UNPIN) 0 c))" "nil" "33")
+          (vec "(when (not (= (ptr-at c (F-PTR)) 0)) (slot-op (UNPIN) 0 c))" "(slot-op (UNPIN) 0 c)" "97")
+          (vec "(when (not (= (ptr-at c (F-PTR)) 0)) (slot-op (UNPIN) 0 c))"
+               "(when (and (not (= (ptr-at c (F-PTR)) 0)) (= (ptr-at c (F-IS-SHELL)) 0)) (slot-op (UNPIN) 0 c))"
+               "97")
+          (vec "(when (not (= (ptr-at c (F-PTR)) 0)) (slot-op (UNPIN) 0 c))"
+               "(when (and (not (= (ptr-at c (F-PTR)) 0)) (not (= (ptr-at c (F-IS-SHELL)) 0))) (slot-op (UNPIN) 0 c))"
+               "33")
+          (vec "(rc (s-publish-post h c (F-BYTES)))" "(rc (if (= h 0) (s-publish-post h c (F-BYTES)) 0))" "97")
+          (vec "          (end-call c)\n          (if (write-region env out (plan-word c 0)"
+               "          (if (write-region env out (plan-word c 0)"
+               "26")
+          (vec "          (end-call c)\n          (let ((ok" "          (let ((ok" "33")
+          (vec "        (end-call c)\n        (ffi-write-i64 c (F-DONE) 1)\n        (let ((n (s-call-post"
+               "        (ffi-write-i64 c (F-DONE) 1)\n        (let ((n (s-call-post"
+               "35")
+          (vec "(ffi-write-i64 c (F-DONE) 1) db)" "db)" "6")
+          (vec "(let ((h (ptr-at m 8232))) (ffi-write-i32 m 8244 1) h)" "(ptr-at m 8232)" "1")
+          (vec "(s-wipe-inputs plan (ptr-at c (F-REQ)) (word-at c (F-SIZES))"
+               "(s-wipe-inputs plan (ptr-at c (F-REQ)) 0"
+               "9")
+          (vec "(wipe-inputs c plan)\n        ;; This"
+               ";; This"
+               "9"
+               "          (s-wipe-aligned resp"
+               "          (wipe-inputs c plan)\n          (s-wipe-aligned resp")
+          (vec "          (wipe-inputs c plan)\n          (status! c (if"
+               "          (status! c (if"
+               "9"
+               "          (end-call c)\n          (if (write"
+               "          (wipe-inputs c plan)\n          (end-call c)\n          (if (write")
+          (vec "(wipe-inputs c plan)\n        ;; This"
+               "(when (not (= (ptr-at c (F-PTR)) 0)) (wipe-inputs c plan))\n        ;; This"
+               "84")
+          (vec "(ffi-ptr-add c (F-KEYS)) 96)" "(ffi-ptr-add c (F-KEYS)) 0)" "82")
+          (vec "(ffi-ptr-add c (F-KEYS)) 96)" "(ffi-ptr-add c (F-KEYS)) 32)" "82")
+          (vec "((and (not (fx= cap 0)) (= (ptr-at c (F-RESP)) 0)) (CAPACITY))" "((fx= cap -1) (CAPACITY))" "104")
+          (vec "(when (and (not (fx= cap 0)) (= (ptr-at c (F-RESP)) 0))" "(when (not (fx= cap 0))" "112")
+          (vec "(when (and (not (fx= cap 0)) (= (ptr-at c (F-RESP)) 0))"
+               "(when (and (= (ptr-at c (F-IS-SHELL)) 0) (not (fx= cap 0)) (= (ptr-at c (F-RESP)) 0))"
+               "5")
+          (vec "(slot-status op h c)" "(slot-status (if (fx= op 6) 5 6) h c)" "2")
+          (vec "(if (= req 0) 0 (array-len env req))"
+               "(if (or (= req 0) (fx= (fxand plan 1) 0)) 0 (array-len env req))"
+               "42")
+          (vec "(if (= req 0) 0 (array-len env req))"
+               "(if (or (= req 0) (fx= (fxand plan 1024) 0)) 0 (array-len env req))"
+               "5")
+          (vec "(not (fx= (fxand plan (PLAN-NAME)) 0))" "(fx= (fxand plan (PLAN-NAME)) 0)" "2")
+          (vec "(cond ((fx= (fxand plan (PLAN-SEAL)) 0) 0)"
+               "(cond ((or (null keys) (= (SealArgs-sync keys) 0)) 0)"
+               "83")
+          (vec "((copy-bytes env req n buf) 0) (t (BAD-ARG))" "((copy-bytes env req n buf) 0) (t 0)" "102")
+          (vec "(write-region env out -3 io)" "(progn (ffi-write-i64 io 0 1) (write-region env out -3 io))" "68")
+          (vec "(when (and (>= (s-slot st (TAB-BYTES) (DB-CLOSE-END) h 0 io) 0)"
+               "(when (and (< (s-slot st (TAB-BYTES) (DB-CLOSE-END) h 0 io) 0)"
+               "22")
+          (vec "(write-region env out -3 io)" "(write-region env out -2 io)" "22")
+          (vec "(write-region env out -2 (ffi-ptr-add io 8))" "(write-region env out -2 io)" "20")
+          (vec "(write-region env out -2 (ffi-ptr-add io 8))" "(write-region env out -1 (ffi-ptr-add io 8))" "20")
+          (vec "(and (fx> lost 0) (not (write-region" "(and (fx>= lost 0) (not (write-region" "21")
+          (vec "      (c-key-set key (ptr-at pub 8))\n" "" "8")
+          (vec "(c-key-get (ffi-read-u32 st (ST-KEY))) io)"
+               "(if (fx= op (DB-PUBLISH)) 0 (c-key-get (ffi-read-u32 st (ST-KEY)))) io)"
+               "27")
+          (vec "(slot-op (DB-PUBLISH) (ptr-at c 0) pub)" "(slot-op (DB-PUBLISH) (ptr-at c (F-IS-SHELL)) pub)" "6")
+          (vec "(loss-cb) (ptr-at c (F-HANDLE)))" "(loss-cb) (ptr-at c 0))" "20")
+          (vec "(s-record-loss st (TAB-BYTES) h from to)" "(s-record-loss st (TAB-BYTES) h to from)" "20")
+          (vec "(if (= io 0) (BAD-ARG) (close-in env h out io))" "(if (= io 0) (CAPACITY) (close-in env h out io))" "1")
+          (vec "(if (= io 0) (BAD-ARG) (destroy-in h io))" "(if (= io 0) (CAPACITY) (destroy-in h io))" "1")
+          (vec "(when (not (= (ptr-at c (F-HANDLE)) 0)) (close-in 0 (ptr-at c (F-HANDLE)) 0 (ffi-ptr-add c (F-IO))))" "nil" "60")
+          (vec "(ptr-at c (F-HANDLE))) (drop-db c))" "(ptr-at c (F-HANDLE))) 0)" "25")))
+  ;; Loss, argument and result faults of the open, byte and scalar operations.
+  (def result-mutants () -> (list (vec str))
+    (list (vec "(if (and (fx= rc 0) (= (ptr-at db 0) 0)) (IO-ERR) rc)" "rc" "72")
+          (vec "(ffi-ptr-add io 8)))) (IO-ERR) lost)" "(ffi-ptr-add io 8)))) 0 lost)" "123")
+          (vec "(ffi-ptr-add c (fx+ (F-KEYS) (fx* 32 i)))"
+               "(ffi-ptr-add c (fx+ (F-KEYS) (fx* 32 (fxxor i (fxshr i 1)))))"
+               "82")
+          (vec "(copy-bytes env (key-array k i) 32" "(copy-bytes env (key-array k (fxand i 1)) 32" "82")
+          (vec "            (plan-word c 1)\n            (plan-word c 2)"
+               "            (plan-word c 1)\n            (plan-word c 1)"
+               "89")
+          (vec "(fx> (s-jstr dst n mode) 0)" "(fx> (s-jstr dst n (STR-NAME)) 0)" "15")
+          (vec "(fx> (s-jstr dst n mode) 0)" "(fx>= (s-jstr dst n mode) 0)" "15")
+          (vec "        (ffi-write-ptr opts 16 (ptr-at c (F-REQ)))\n" "" "42")
+          (vec "        (ffi-write-ptr opts 24 (ptr-at c (F-SIZES)))\n" "" "42")
+          (vec "(if rw 1 0) mmap verify fmt io" "1 mmap verify fmt io" "47")
+          (vec "(if rw 1 0) mmap verify fmt io" "0 mmap verify fmt io" "6")
+          (vec "(open-db env h name rw 1 0 0 0 0 nil out)" "(open-db env h name rw 2 0 0 0 0 nil out)" "69")
+          (vec "(open-db env h name rw 2 mmap verify fmt defs nil out)"
+               "(open-db env h name rw 2 mmap fmt verify defs nil out)"
+               "63")
+          (vec "(ffi-read-i32 opts 8)" "(+ (ffi-read-i32 opts 12) 1)" "47")
+          (vec "(open-core c (not (fx= (fxand plan (PLAN-SEAL)) 0)))"
+               "(open-core c (fx= (fxand plan (PLAN-SEAL)) 0))"
+               "6")
+          (vec "(adm-db-sync-pass p name x y" "(adm-db-sync-pass p name y x" "58")
+          (vec "(adm-db-sync-pass p name x y resp cap len (status-at c 1) (status-at c 2))"
+               "(adm-db-sync-pass p name x y resp cap len (status-at c 2) (status-at c 1))"
+               "54")
+          (vec "(s-bytes-post rc (if ran 1 0)" "(s-bytes-post rc 1" "102")
+          (vec "(bytes-core kind c (plan-word c 4)" "(bytes-core 10 c (plan-word c 4)" "5")
+          (vec "(adm-db-manifest-gen p v)" "0" "92")
+          (vec "(adm-db-mapped p)" "0" "43")
+          (vec "(adm-db-mapped p)" "(if (fx> (adm-db-mapped p) 2147483647) -1 (adm-db-mapped p))" "43")
+          (vec "(adm-shell-class p (status-at c 0))" "(adm-shell-class p (status-at c 1))" "3")
+          (vec "(if (fx> n 0) (status-at c 0) io)" "(if (fx> n 0) (status-at c 1) io)" "3")
+          (vec "(bridge-id? env tag (STR-TAG))" "(bridge-id? env tag (STR-STORE-ID))" "29")
+          (vec "(when (and (fx= op (CANCEL)) (not (= r 0)))" "(when (and (fx= op (CANCEL)) (= r 0))" "45")
+          (vec "(= res 0)) (plan-word c 1) st)" "(= res 0)) (plan-word c 2) st)" "33")
+          (vec "(ok (write-region env out (plan-word c 3) (status-at c 0)))"
+               "(ok (write-region env out (if (fx= (plan-word c 3) 0) 0 1) (status-at c 0)))"
+               "54")
+          (vec "(if (write-region env out (plan-word c 0) (status-at c 0))"
+               "(if (write-region env out (if (fx= (plan-word c 0) 1) 0 (plan-word c 0)) (status-at c 0))"
+               "52")
+          (vec " plan (ffi-ptr-add c (F-SIZES)))"
+               " (if (= req 0) (fxand plan -2) plan) (ffi-ptr-add c (F-SIZES)))"
+               "8")
+          (vec "(if (fx= kind (DESTROY-DB)) 0 obj)" "obj" "13")
+          (vec "(if (fx= kind (DESTROY-DB)) 0 obj)" "0" "3")
+          (vec "(s-slot st (TAB-BYTES) op h (c-key-get (ffi-read-u32 st (ST-KEY))) io)"
+               "(s-slot st (TAB-BYTES) op (c-key-get (ffi-read-u32 st (ST-KEY))) h io)"
+               "1")
+          (vec "(rc (s-publish-post h c (F-BYTES)))"
+               "(rc (if (= h 0) (CAPACITY) (s-publish-post h c (F-BYTES))))"
+               "25")
+          (vec "(s-publish-post h c (F-BYTES))" "(s-publish-post 0 c (F-BYTES))" "6")
+          (vec "(s-publish-post h c (F-BYTES))" "(s-publish-post (ptr-at c 0) c (F-BYTES))" "25")
+          (vec "(s-publish-post h c (F-BYTES))" "(s-publish-post h c 32)" "6")
+          (vec "(adm-db-create p name arg x req n resp" "(adm-db-create p name arg x req 0 resp" "5")))
+  ;; A published handle after a failed status write, or a leaked core shell or table slot.
+  (def shell-rollback-mutants () -> (list (vec str))
+    (list (vec "(write-status env out (ffi-ptr-add m 8240)))\n"
+               "(progn (write-status env out (ffi-ptr-add m 8240)) t))\n"
+               "117")
+          (vec "((not (= h 0)) (destroy-in h m))" "((not (= h 0)) 0)" "118")
+          (vec "((not (= h 0)) (destroy-in h m))" "((not (= h 0)) (adm-shell-destroy sh))" "119")
+          (vec "((not (= h 0)) (destroy-in h m))" "((not (= h 0)) (slot-op (SH-DESTROY) h m) 0)" "118")
+          (vec "((not (= sh 0)) (adm-shell-destroy sh))" "((not (= sh 0)) 0)" "120")
+          (vec "(if (fx= rc 0) (slot-status (SH-INSTALL)" "(if (or (fx= rc 0) (fx= rc -5)) (slot-status (SH-INSTALL)" "116")))
+  ;; The O(n) UTF length walk moved above the chars bound, and that bound loosened by one.
+  (def string-bound-mutants () -> (list (vec str))
+    (list (vec "(if (or (pending? env) (not (fx= (s-check 9 chars chars cap) 0)))"
+               "(if (or (pending? env) (progn (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (slot env (GetStringUTFLength)) env s) nil) (not (fx= (s-check 9 chars chars cap) 0)))"
+               "100")
+          (vec "(s-check 9 chars chars cap)" "(s-check 9 chars chars (fx+ cap 1))" "100")
+          (vec "(s-check 9 chars n cap)" "(s-check 9 chars chars cap)" "111")
+          (vec "(s-check 9 chars n cap)" "(s-check 9 chars n (if (fx> n chars) (fx- cap 1) cap))" "110")
+          (vec "(if (fx> (array-len env out) 0) 1 0)" "(if (fx>= (array-len env out) 0) 1 0)" "113")
+          (vec "(if (fx> (array-len env out) 0) 1 0)"
+               "(if (and (not (= out 0)) (fx>= (array-len env out) 0)) 1 0)"
+               "114"))))

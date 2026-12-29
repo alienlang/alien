@@ -1,0 +1,99 @@
+;;; tests/db_mobile/step/jni_mutants_bridge.aln -- Hosted-bridge faults: slots, references, misuse and scratch.
+
+(module step.jni_mutants_bridge
+  (export hosted-mutants ref-mutants misuse-mutants scratch-mutants)
+
+  ;; Faults that only a hosted bridge can have: JNI slot numbers, 64-bit handles, the shared block and its thread key.
+  (def hosted-mutants () -> (list (vec str))
+    (list (vec "(def- ExceptionCheck () -> i64 228)" "(def- ExceptionCheck () -> i64 227)" "1")
+          (vec "(def- GetByteArrayRegion () -> i64 200)" "(def- GetByteArrayRegion () -> i64 208)" "8")
+          (vec "(extern-c adm-db-close \"adm_db_close\" ((db c-ptr)) -> i32)"
+               "(extern-c adm-db-close \"adm_db_close\" ((db i64)) -> i32)"
+               "11")
+          (vec "(def- ptr-at ((p int) (off i64)) -> int !ffi (ffi-read-ptr p off))"
+               "(def- ptr-at ((p int) (off i64)) -> int !ffi (u64-and (ffi-read-ptr p off) 72057594037927935))"
+               "94")
+          (vec "(if (< r 0) (+ r 18446744073709551616) r)" "r" "45")
+          (vec "nativeShellDestroy\" shell-destroy-j\n            ((env c-ptr) (cls c-ptr) (h u64))"
+               "nativeShellDestroy\" shell-destroy-j\n            ((env c-ptr) (cls c-ptr) (h i32))"
+               "1")
+          (vec "(u64-and (c-auxval 16) 128)" "(u64-and (c-auxval 16) 64)" "32")
+          (vec "(fx= (ffi-read-u8 name 0) 97)" "t" "32")
+          (vec "((not (fx= (c-key-create (ffi-ptr-add p (ST-KEY)) 0) 0))"
+               "((fx= (c-key-create (ffi-ptr-add p (ST-KEY)) 0) -1)"
+               "1")
+          (vec "((and (= (s-state) 0) (not (make-state))) (CAPACITY))"
+               "((and (= (s-state) 0) (not (make-state))) (IO-ERR))"
+               "1")
+          (vec "(t (c-key-delete (ffi-read-u32 p (ST-KEY))) (c-mutex-destroy mu) (c-free p) t)" "(t t)" "1")
+          (vec "(t (c-key-delete (ffi-read-u32 p (ST-KEY))) (c-mutex-destroy mu)" "(t (c-mutex-destroy mu)" "1")
+          (vec "(t (c-key-delete (ffi-read-u32 p (ST-KEY))) (c-mutex-destroy mu)"
+               "(t (c-key-delete (ffi-read-u32 p (ST-KEY)))"
+               "1")
+          (vec "(c-mutex-destroy mu) (c-free p) t)" "(c-mutex-destroy mu) t)" "1")
+          (vec "(c-mutex-destroy mu) (c-free p) nil)" "(c-free p) nil)" "1")
+          (vec "(c-mutex-destroy mu) (c-free p) nil)" "(c-mutex-destroy mu) nil)" "1")
+          (vec "((not (fx= (c-mutex-init mu 0) 0)) (c-free p) nil)" "((not (fx= (c-mutex-init mu 0) 0)) nil)" "1")
+          (vec "((not (fx= (c-mutex-init mu 0) 0)) (c-free p) nil)" "((fx= (c-mutex-init mu 0) -1) nil)" "1")
+          (vec "(progn ,cleanup (c-free ,p))" "(progn ,cleanup 0)" "122")
+          (vec "    (c-free (ptr-at c (F-REQ)))\n" "" "49")
+          (vec "(c-free (ptr-at c (F-RESP))) (ffi-write-u64 c (F-RESP) 0)" "(ffi-write-u64 c (F-RESP) 0)" "95")
+          (vec "          (c-free resp)\n" "" "122")
+          (vec "(n u64) (buf c-ptr)" "(n i64) (buf c-ptr)" "79")
+          (vec "(with-mem c (F-BYTES) (no-memory env out) (abandon env c out (plan-word c 1))"
+               "(with-mem c (F-BYTES) 0 (abandon env c out (plan-word c 1))"
+               "38")
+          (vec "(with-mem c (F-BYTES) (no-memory env out) (abandon env c out 0)"
+               "(with-mem c (F-BYTES) 0 (abandon env c out 0)"
+               "39")
+          (vec "(with-mem m 8248 (no-memory env out)" "(with-mem m 8248 0" "41")
+          (vec "(ffi-write-i32 p (ST-NO-MEMORY) (CAPACITY))" "nil" "38")
+          (vec "(if (and (= (c-key-get key) 0) (not (and (fx= (c-key-set key pub) 0) (fx= (c-key-set key 0) 0))))"
+               "(if (= key -1)"
+               "105")
+          (vec "(with-mem c (F-BYTES) (CAPACITY) (abandon" "(with-mem c (F-BYTES) (BAD-ARG) (abandon" "104")
+          (vec "(ffi-write-u64 cfg 16 budget)" "(ffi-write-u64 cfg 16 (u64-and budget 1152921504606846975))" "81")
+          (vec "(ffi-write-i32 cfg 24 slots)" "(ffi-write-i32 cfg 28 slots)" "1")))
+  ;; Mixed-up Java reference kinds on reached paths. The mock tags every reference with its element size and stops
+  ;; with 201 when a JNI function gets the wrong kind. The first three rows call the wrong JNI function: the int
+  ;; setter on a byte array, the byte setter on an int array, and the byte getter on a string. The last three are the
+  ;; mixups that only the C compiler refused in adm_jni.c, moved to a path the driver takes: a byte operation that
+  ;; returns its int status array (1, because a refused call must return null) or its name string (201), and an empty
+  ;; int write into the new byte array (201).
+  (def ref-mutants () -> (list (vec str))
+    (list (vec "(region env (SetByteArrayRegion) out n buf)" "(region env (SetIntArrayRegion) out n buf)" "201")
+          (vec "(region env (SetIntArrayRegion) arr n vals)" "(region env (SetByteArrayRegion) arr n vals)" "201")
+          (vec "(region env (GetStringUTFRegion) s chars dst)" "(region env (GetByteArrayRegion) s chars dst)" "201")
+          (vec "(cond (ok res)" "(cond (ok out)" "1")
+          (vec "(cond (ok res)" "(cond (ok name)" "201")
+          (vec "(if (pending? env) (progn (drop-ref env out) 0) out)"
+               "(if (pending? env) (progn (drop-ref env out) 0) (progn (region env (SetIntArrayRegion) out 0 0) out))"
+               "201")))
+  ;; Core calls on a closed DB through each kind of liveness check, a jboolean that is neither JNI_TRUE nor
+  ;; JNI_FALSE, and a reference of the wrong type. Codes 200 and 201 come from the mock host itself, because a
+  ;; closed block keeps its cleared alive word and an array reference carries its element size.
+  (def misuse-mutants () -> (list (vec str))
+    (let ((free-resp "          (c-free resp)\n") (mmap "(def- mmap-j ((env int) (cls int) (h int)) -> bool !ffi (fx= (scalar env (MMAP) h 0 0) 1))")
+          (exp "((env c-ptr) (cls c-ptr) (h u64)) -> bool :on-error nil)")
+          (wide "((env c-ptr) (cls c-ptr) (h u64)) -> i64)"))
+      (list (vec free-resp (cat "          (adm-db-mapped (ptr-at io 0))\n" free-resp) "200")
+            (vec free-resp (cat "          (adm-db-flush (ptr-at io 0) 0)\n" free-resp) "200")
+            (vec free-resp (cat "          (adm-db-sync-open (ptr-at io 0) 1 io 8 io 8 io)\n" free-resp) "200")
+            (vec free-resp (cat "          (adm-db-cancel (ptr-at io 0))\n" free-resp) "57")
+            (vec mmap "(def- mmap-j ((env int) (cls int) (h int)) -> i64 !ffi (fx* 2 (scalar env (MMAP) h 0 0)))" "38" exp wide)
+            (vec mmap "(def- mmap-j ((env int) (cls int) (h int)) -> i64 !ffi (fx- 0 (scalar env (MMAP) h 0 0)))" "38" exp wide)
+            (vec mmap "(def- mmap-j ((env int) (cls int) (h int)) -> i64 !ffi (fx- 3 (fx* 2 (scalar env (MMAP) h 0 0))))" "40" exp wide)
+            (vec "(if (fx> n 0) (region env (SetIntArrayRegion) arr n vals) (region env (SetLongArrayRegion) arr (fx- 0 n) vals))"
+                 "(region env (SetIntArrayRegion) arr (if (fx> n 0) n (fx* -2 n)) vals)"
+                 "201")
+            (vec "(slot env (GetStringLength)) env s" "(slot env (GetArrayLength)) env s" "201"))))
+  ;; The teardown scratch of a slot, read after the table lock drops instead of under it. The driver's unlock hook
+  ;; reuses the freed slot in that instant, so the first fault reports the next database's loss and the second
+  ;; destroys the next shell again while its own shell leaks.
+  (def scratch-mutants () -> (list (vec str))
+    (list (vec "      (locked st\n        (when (and (>= (s-slot st (TAB-BYTES) (DB-CLOSE-END) h 0 io) 0) (fx>= n 3)) (write-region env out -3 io))))"
+               "      (let ((ok (locked st (>= (s-slot st (TAB-BYTES) (DB-CLOSE-END) h 0 io) 0))))\n        (when (and ok (fx>= n 3)) (write-region env out -3 io))))"
+               "24")
+          (vec "(let ((p (locked st (let ((rc (s-slot st (TAB-BYTES) (SH-DESTROY) h 0 io))) (if (fx= rc 0) (ptr-at io 0) rc)))))"
+               "(let ((p (let ((rc (locked st (s-slot st (TAB-BYTES) (SH-DESTROY) h 0 io)))) (if (fx= rc 0) (ptr-at io 0) rc))))"
+               "200"))))
