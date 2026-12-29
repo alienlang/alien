@@ -993,6 +993,17 @@
          (cap (need (m/Session-capture (Run-state b)) "zero packed capture")))
     (+ (Run-checks b) (ck (cat name " one-record-no-workspace")
          (and (= (pvec-len (m/Graph-records cap)) 1) (null (m/Graph-workspaces cap)) (= (m/Graph-os-count cap) 0))))))
+;; 513 handles exceeds the 512-handle multi cap, so it is refused as invalid
+;; before any handle token is read, not as a parse failure.
+(def- multi-cap-row ((count str) (code str)) -> i64
+  (let* ((b (begin (add-slot (add-slot (base (bare) 0) 10 4096 0 0 t) 11 4096 0 0 t) (vec "0") "multi-cap-begin"))
+         (b (rpc b "DIST_ALLREDUCE_MULTI" (vec "0" "1" "sum" count "10") (cat "multi-cap-" count)
+              (list (cv 'capture-end (vec 101) 0)) code 0 0)))
+    (Run-checks b)))
+
+(def- multi-cap () -> i64
+  (fx+ (multi-cap-row "513" "ERR_INVALID_ARG") (fx+ (multi-cap-row "512" "ERR_PARSE") (multi-cap-row "0" "ERR_INVALID_ARG"))))
+
 ;; Failed stop recording is not an elapsed-time event, even after successful RUN.
 (def- stop-failure () -> i64
   (let* ((b (one-coll (base (m/make-Settings t t nil 0 nil 1 0 nil nil t t nil nil -1 211 212 nil) 0)))
@@ -1208,7 +1219,7 @@
 (def main () -> i64 !io
   (let ((count (+ (preflight-failure "ERR_DIST_TIMEOUT" 6) (preflight-failure "ERR_DIST_SCHEDULE_MISMATCH" 1)
                  (preflight-failure "ERR_DIST_NCCL" 3) (preflight-ends) (close-deadlines) (precheck-fault) (implicit-900) (attempted-only) (draining-debt)
-                 (empty-multi 0 0 1 "M4-null-empty-tensors") (empty-multi 4096 0 2 "M4-shared-empty-destinations")
+                 (empty-multi 0 0 1 "M4-null-empty-tensors") (empty-multi 4096 0 2 "M4-shared-empty-destinations") (multi-cap)
                  (empty-multi 4096 701 1 "M4-zero-pack-no-transport") (stop-failure) (slice-and-destinations) (fork-gaps) (subgroup-gaps)
                  (shot-watch) (span-watch 5 50 "M6-tightest-before-loosest") (span-watch 50 5 "M6-loosest-before-tightest")
                  (polling-faults) (zero-watch-limit) (async-grace) (drain-cap) (poll-bounds) (disposal-scaling) (happy) (validation) (pinned-containment) (multigroup) (capture-failure 3) (capture-failure 4) (partial)
