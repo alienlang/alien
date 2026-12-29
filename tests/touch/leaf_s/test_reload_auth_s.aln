@@ -44,6 +44,10 @@
     (vec 13 "rc vp vp_len patch measure))" "rc vp vp_len patch measure))\n      (call-leaf put-head h req (field-get RaHead seq h))")
     (vec 13 "rc vp vp_len patch measure))" "rc vp vp_len patch measure))\n      (field-put! RaHead seq h (call-leaf word req 16 8))")
     (vec 13 "(let ((rc i64 (call-leaf verify auth req n h))" "(if (not (ptr-null? host_mac)) (call-leaf clear host_mac 32))\n    (let ((rc i64 (call-leaf verify auth req n h))")
+    ;; A byte past the reply, and one past a cleared reply in the request, corrupt the bytes around them.
+    ;; The reply-only extra byte skips request MACs (reply is 0 there), so checks 1 to 13 still pass.
+    (vec 14 "(call-leaf publish d out)" "(if (= reply 0) (call-leaf publish d out) (progn (call-leaf publish d out) (ptr-put-u8! out 32 7)))")
+    (vec 15 "(if (not (ptr-null? host_mac)) (call-leaf clear host_mac 32))" "(if (not (ptr-null? host_mac)) (call-leaf clear host_mac 33))")
     ;; 139 is SIGSEGV: a header, and last a body, is read before its length is proved.
     (vec 139 "(or (ptr-null? req) (< n 60))" "(ptr-null? req)")
     (vec 9 "(u> (- body 80) 4194224)" "(u> (- body 79) 4194225)")

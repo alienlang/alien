@@ -219,6 +219,37 @@
          (fx= (c-same o 32 want 32) 1)
          (replies-into? s r want) (replies-into? s (fx+ r 28) want) (replies-into? s (fx+ r 60) want))))
 
+;; Check 14: a reply that straddles the end of the request is still the reply
+;; for the request as it came, and the bytes on both sides of it are unchanged.
+(def- straddles? ((s space)) -> bool !ffi
+  (let ((r (req s)) (buf (alloc 200)) (want (patch s)))
+    (renew s)
+    (ffi-write-u8 r 16 7)
+    (c-client-mac (key s) (nonce s) r -9223372036854775801 (fx+ r 60) 80 (fx+ r 28))
+    (c-fill buf 200 165)
+    (c-copy buf 140 r 140)
+    (c-host-mac (key s) (nonce s) buf -9223372036854775801 2 want)
+    (and (fx= (c-reload 4096 (auth s) buf 140 0 0 (out s) 16384 (fx+ buf 124)) 2)
+         (fx= (c-same (fx+ buf 124) 32 want 32) 1)
+         (fx= (c-same (fx+ buf 120) 4 (fx+ r 120) 4) 1)
+         (all? (fx+ buf 156) 4 165))))
+
+;; Check 15: a refused request whose reply slot lies in the request leaves
+;; exactly those 32 bytes zero and the sequence unchanged.
+(def- refuses-in-request? ((s space)) -> bool !ffi
+  (let ((r (req s)) (o (out s)))
+    (renew s)
+    (ffi-write-u8 r 16 8)
+    (c-client-mac (key s) (nonce s) r -9223372036854775800 (fx+ r 60) 80 (fx+ r 28))
+    (c-copy o 4 (fx+ r 96) 4)
+    (c-copy (fx+ o 4) 4 (fx+ r 132) 4)
+    (c-fill (fx+ r 100) 32 165)
+    (and (fx= (c-reload 4096 (auth s) r 140 0 0 (patch s) 16384 (fx+ r 100)) -28)
+         (all? (fx+ r 100) 32 0)
+         (fx= (c-same (fx+ r 96) 4 o 4) 1)
+         (fx= (c-same (fx+ r 132) 4 (fx+ o 4) 4) 1)
+         (all? (fx+ (auth s) 48) 8 0))))
+
 ;; The number of the first check that fails, or 0. No check may change the key or the host's nonce.
 (def- first-failure ((s space)) -> i64 !ffi
   (cond ((not (macs? s)) 1)
@@ -233,6 +264,8 @@
         ((not (sizes? s)) 10)
         ((not (overlaps? s)) 12)
         ((not (signs-original? s)) 13)
+        ((not (straddles? s)) 14)
+        ((not (refuses-in-request? s)) 15)
         ((not (and (fx= (c-same (key s) 32 (was s) 32) 1) (fx= (c-same (nonce s) 16 (fx+ (was s) 32) 16) 1))) 11)
         (t 0)))
 
