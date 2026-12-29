@@ -1,0 +1,1363 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/dist --lib-dir ext/ml/rt_aln/dist_shm_dma_xfer --lib-dir ext/ml/rt_aln/dist_shm_dma
+;;; Runner: alien-run
+;;; Tests of the Pure-Alien host-SHM DMA transport (ext/ml/rt_aln/dist_shm_dma_xfer). Needs no GPU and no peer process.
+;;; - Tapes: every driver call, result and worker action over a grid equals the compiled ext/ml/rt_dist_shm_dma.h.
+;;; - Machine: 2 to 8 ranks run on one simulated host, in random order, with real bytes and real waits.
+;;; Direct run: build/alien-run --lib-dir ext/ml/rt_aln/dist --lib-dir ext/ml/rt_aln/dist_shm_dma_xfer --lib-dir ext/ml/rt_aln/dist_shm_dma <this file>
+(import dist_shm_dma_xfer :as x)
+(import dist_shm_dma_xfer_types :as t)
+(import dist_shm_dma_xfer_ops :as o)
+(import dist_shm_dma_xfer_lane :as lane)
+(import dist_shm_dma_xfer_setup :as setup)
+(import dist_shm_dma_xfer_sim :as sim)
+(import dist_shm_dma_xfer_tape :as tape)
+
+(def- ok ((good any) (label str)) -> int (if good 1 (error (cat "[FAIL] dist_shm_dma_xfer: " label))))
+(def- same ((got any) (want any) (label str)) -> int
+  (if (equal got want) 1 (error (cat "[FAIL] dist_shm_dma_xfer: " label ": got " (format-sexp got) ", want "
+                                  (format-sexp want)))))
+
+;; ---- fixtures ----
+
+;; Handles have bit 63 set.
+(def- h ((i int)) -> int (+ 9223372036854775808 i))
+(def- hs ((i int)) -> str (str (h i)))
+(def- good-env () -> t/Env (t/make-Env nil nil t t))
+(def- event-map ((i int)) -> (map int int) (if (= i 0) (map) (put (event-map (- i 1)) i (h (+ 5000 i)))))
+;; Tensors are (slot bytes dtype) rows; the handle of a slot is h(slot).
+(def- tensor-map ((r int) (rows any)) -> (map int t/Tensor)
+  (if (null rows) (map)
+    (let ((q (car rows))) (put (tensor-map r (cdr rows)) (h (car q))
+                            (t/make-Tensor (sim/tensor-at r (car q)) (nth 1 q) (nth 2 q) t)))))
+(def- rank-rt ((r int) (w int) (timeout int) (env t/Env) (rows any)) -> t/Rt
+  (let ((s (t/make-Sess (+ r 1) t 0 (sim/compute-of r) env (tensor-map r rows) (event-map 63))))
+    (t/Out-rt (t/attach-group (t/new-rt nil s) 0 (sim/comm-of) r w timeout t))))
+(def- rts ((r int) (w int) (timeout int) (env t/Env) (rows any)) -> (map int t/Rt)
+  (if (= r w) (map) (put (rts (+ r 1) w timeout env rows) r (rank-rt r w timeout env rows))))
+;; One program per rank from a function of the rank.
+(def- progs ((r int) (w int) (f (fn (int) any !pure))) -> (map int any)
+  (if (= r w) (map) (put (progs (+ r 1) w f) r (funcall f r))))
+;; A run of w ranks with a 10 ms timeout and a clock that moves 1 ms at a time, and only when nothing else can move.
+(def- machine ((w int) (rows any) (seed int) (f (fn (int) any !pure))) -> sim/Run
+  (sim/start (sim/new-world w) (rts 0 w 10 (good-env) rows) (progs 0 w f) seed 1000000))
+(def- with-fault ((s sim/Run) (r int) (tag sym) (n int) (rc int)) -> sim/Run
+  (sim/Run-with-world s (sim/fault-at (sim/Run-world s) r tag n rc)))
+(def- all-ok? ((cs any)) -> bool (or (null cs) (and (equal (car cs) "") (all-ok? (cdr cs)))))
+(def- ranks-ok? ((s sim/Run) (r int)) -> bool
+  (or (= r (get (sim/Run-world s) 'w)) (and (all-ok? (sim/codes s r)) (ranks-ok? s (+ r 1)))))
+(def- nth-out ((s sim/Run) (r int) (i i64)) -> t/Out (cdr (nth i (sim/out-of s r))))
+(def- code-at ((s sim/Run) (r int) (i i64)) -> any (let ((q (nth-out s r i))) (list (t/Out-code q) (t/Out-status q))))
+(def- chan-at ((s sim/Run) (r int)) -> t/Chan (or (t/chan-of (get (sim/Run-rts s) r) 0) (t/new-chan 'none 0 0 0)))
+(def- poison-at ((s sim/Run) (r int)) -> int (t/Sess-poison (t/Rt-sess (get (sim/Run-rts s) r))))
+(def- clean? ((s sim/Run)) -> bool
+  (and (= (sim/live-count (sim/Run-world s)) 0) (= (sim/shm-names (sim/Run-world s)) 0) (stuck-none? s 0)))
+(def- stuck-none? ((s sim/Run) (r int)) -> bool
+  (or (= r (get (sim/Run-world s) 'w)) (and (null (t/Rt-stuck (get (sim/Run-rts s) r))) (stuck-none? s (+ r 1)))))
+;; A healthy run: every request worked, nothing needed the clock and nothing is left behind.
+(def- healthy ((s sim/Run) (label str)) -> int
+  (+ (ok (ranks-ok? s 0) (cat label ": every request succeeds"))
+    (same (sim/Run-jumps s) 0 (cat label ": no wait ends by the clock"))
+    (ok (clean? s) (cat label ": nothing is left behind"))))
+
+;; Element i of request `call` on rank r: a small integer, so every sum is exact in FP32.
+(def- val ((r int) (call int) (i i64)) -> i64 (mod (+ (* i 7) (+ (* r 31) (* call 13))) 61))
+(def- half-bits ((v f64)) -> i64 (let ((u (f64->f32-bits v))) (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16)))
+(def- push-val ((b !strbuf) (v f64) (half bool)) -> !strbuf
+  (if half (let ((u (half-bits v))) (strbuf-push-byte! (strbuf-push-byte! b (fxand u 255)) (fxshr u 8)))
+    (strbuf-push-u32! b (f64->f32-bits v))))
+(def- vals ((r int) (call int) (from i64) (n i64) (half bool) (i i64) (b !strbuf)) -> str
+  (if (= i n) (strbuf-to-str b) (vals r call from n half (fx+ i 1)
+                                  (push-val b (f64 (val r call (fx+ from i))) half))))
+(def- sum-of ((q int) (w int) (call int) (i i64)) -> i64
+  (if (= q w) 0 (fx+ (val q call i) (sum-of (+ q 1) w call i))))
+;; Expected reduction of elements from..from+n: the exact integer sum, scaled once in FP32 for a mean.
+(def- sums ((w int) (call int) (from i64) (n i64) (half bool) (scale f64) (i i64) (b !strbuf)) -> str
+  (if (= i n) (strbuf-to-str b)
+    (sums w call from n half scale (fx+ i 1)
+      (push-val b (f32-bits->f64 (f64->f32-bits (f64* (f64 (sum-of 0 w call (fx+ from i))) scale))) half))))
+(def- data ((r int) (call int) (n i64) (half bool)) -> str (vals r call 0 n half 0 (strbuf-new 64)))
+(def- reduced ((w int) (call int) (from i64) (n i64) (half bool) (mean bool)) -> str
+  (sums w call from n half (if mean (f32-bits->f64 (f64->f32-bits (f64/ 1.0 (f64 w)))) 1.0) 0 (strbuf-new 64)))
+(def- gathered ((w int) (call int) (n i64) (r int)) -> str
+  (if (= r w) "" (cat (data r call n nil) (gathered w call n (+ r 1)))))
+
+;; ---- C parity ----
+
+(def- hex-digit ((v i64)) -> str (sub "0123456789abcdef" v (fx+ v 1)))
+(def- hex ((s str) (i i64)) -> str
+  (if (= i (len s)) "" (cat (hex-digit (fxshr (byte s i) 4)) (hex-digit (fxand (byte s i) 15)) (hex s (fx+ i 1)))))
+(def- digest ((s str)) -> str (hex (sha256 s) 0))
+;; SHA-256 of the text that the compiled C prints for the same grid.
+(def- c-digests () -> any
+  '(("ag" "6b34d8beea023cec032561d3da87ebeb8cf052dbbec979755f7015e2a4d9cdc2")
+    ("rs" "e57e5ddd674ecc80d0bd5d522f44732af14b82299bb2eea076776935b2519d27")
+    ("shape" "656e460499d4772968613e1ca89aaef3931d65538e1d59b8719e44ce08ff3276")
+    ("fail" "80b68e1ace47773851b60199bb3a3869c0b4f45388496703769a7477600ae7bf")
+    ("cp" "c70f6a71989655c6b11c7805f2bc5cc43511f1824c8d35023008de2ecef96a0b")
+    ("work" "41a9a3329e6893523f0fea11fe8fb4e76e2869f873a12d2fccde8e47e692f6d3")
+    ("ranges" "4f0e1c937d020fdf23360f5a0bb390e9a6263f2a12cb6607a5e3c4fa0471a052")
+    ("parse" "60f60733ce93eb5296905e2f7966f7e980db38108aa0483b224b0eb07485eed8")))
+(def- first-line ((s str)) -> str
+  (let ((end (bytes-find-byte s 10 0))) (if (= end (len s)) s (sub s 0 end))))
+(def- first-bytes ((s str)) -> str (if (<= (len s) 200) s (sub s 0 200)))
+(def- tape-check ((name str) (want str)) -> int
+  (let* ((text (tape/suite name)) (got (digest text)))
+    (if (equal got want) 1
+      (error (cat "[FAIL] dist_shm_dma_xfer: C parity tape " name ": got " got ", want " want
+                  "; first line of actual: " (first-line text)
+                  "; head: " (first-bytes text))))))
+(def- digest-check ((text str) (want str) (label str)) -> int
+  (let ((got (digest text)))
+    (if (equal got want) 1
+      (error (cat "[FAIL] dist_shm_dma_xfer: " label ": got " got ", want " want
+                  "; first line of actual: " (first-line text)
+                  "; head: " (first-bytes text))))))
+(def- tapes ((xs any)) -> int
+  (if (null xs) 0 (+ (tape-check (car (car xs)) (nth 1 (car xs))) (tapes (cdr xs)))))
+
+(def- roll ((s str) (i i64) (acc i64)) -> i64
+  (if (= i (len s)) acc (roll s (fx+ i 1) (mod (fx+ (fx* acc 31) (byte s i)) 2147483647))))
+(def- row ((k str) (r int) (c int) (s str)) -> str (cat k " " (str r) " " (str c) " " (str (roll s 0 7)) "\n"))
+(def- counters ((w map) (i int)) -> str
+  (if (= i 136) "" (cat (str (sim/counter-at w 1 (* 8 i))) (if (= (mod i 8) 7) "\n" " ") (counters w (+ i 1)))))
+(def- synced ((s sim/Run) (r int) (w int) (at-req (fn (int) int !pure))) -> str
+  (if (= r w) "" (cat "Y " (str r) " " (if (equal (car (code-at s r (small (funcall at-req r)))) "") "1" "0") "\n"
+                   (synced s (+ r 1) w at-req))))
+(def- small ((n int)) -> i64 (if (fixnump n) n 0))
+(def- strs ((xs any)) -> any (if (null xs) nil
+                               (cons (if (stringp (car xs)) (car xs) (str (car xs))) (strs (cdr xs)))))
+(def- req ((verb str) (xs any)) -> any (cons verb (strs xs)))
+
+;; Twenty collectives: fourteen reductions, of which two are large all-reduces, then six allgathers.
+(def- live-kind ((c int)) -> sym
+  (cond ((>= c 14) 'ag) ((or (= c 10) (= c 11)) 'ar) ((= (mod c 2) 1) 'half) (t 'full)))
+(def- live-n ((c int)) -> i64 (case (live-kind c) (ar 65536) (half 8) (else 4)))
+(def- live-in ((c int) (w int)) -> i64 (case (live-kind c) ((ag ar) (live-n c)) (else (small (* w (live-n c))))))
+(def- live-rows ((c int) (w int)) -> any
+  (if (= c 20) nil
+    (let* ((half (eq (live-kind c) 'half)) (es (if half 2 4)) (dt (if half 8 0)) (n (live-n c)))
+      (cons (list (* 2 c) (* es (live-in c w)) dt)
+        (cons (list (+ 1 (* 2 c)) (* es (if (eq (live-kind c) 'ag) (* n w) n)) dt) (live-rows (+ c 1) w))))))
+(def- live-prog ((r int) (w int) (c int)) -> any
+  (if (= c 20) (list (req "SHM_DMA_SYNC" '(0)))
+    (cons (list "@fill" (h (* 2 c)) (data r c (live-in c w) (eq (live-kind c) 'half)) 1)
+      (cons (case (live-kind c) (ag (req "SHM_DMA_AG_ASYNC" (list 0 (h (* 2 c)) (h (+ 1 (* 2 c))) 1 0)))
+              (ar (req "SHM_DMA_AR_ASYNC" (list 0 (h (* 2 c)) (h (+ 1 (* 2 c))) (if (= c 10) "sum" "mean") 1 0)))
+              (else (req "SHM_DMA_RS_ASYNC" (list 0 (h (* 2 c)) (h (+ 1 (* 2 c))) 1 0))))
+        (live-prog r w (+ c 1))))))
+(def- live-outs ((s sim/Run) (w int) (r int) (c int)) -> str
+  (cond ((= r w) "") ((= c 20) (live-outs s w (+ r 1) 0))
+    (t (let* ((k (live-kind c)) (n (live-n c)) (bytes (case k (half 16) (ag (* 4 n w)) (else (* 4 n)))))
+         (cat (row "O" r c (sim/read-tensor (sim/Run-world s) r (+ 1 (* 2 c)) bytes)) (live-outs s w r (+ c 1)))))))
+(def- live-text ((w int)) -> str
+  (let ((s (sim/run-all (machine w (live-rows 0 w) (+ w 40) (lambda ((r int)) -> any (live-prog r w 0))))))
+    (cat (synced s 0 w (lambda ((r int)) -> int 20)) (counters (sim/Run-world s) 0) (live-outs s w 0 0))))
+
+;; Three rounds of KV puts, gets and dKV sums. Slots: KV of round g at 10 g, copies from rank s at 100 + 10 g + 2 s, dKV
+;; pairs of step k at 200 + 40 g + 4 k and sums at 400 + 4 g. Every tensor holds 16 FP32 values.
+(def- cp-slots ((i int)) -> any (if (= i 0) nil (cons (list i 64 0) (cp-slots (- i 1)))))
+(def- fills ((slot int) (s str) (n i64) (i i64)) -> any
+  (if (= i n) nil (cons (list "@fill" (h (+ slot i)) (sub s (* 64 i) (* 64 (fx+ i 1))) 1)
+                    (fills slot s n (fx+ i 1)))))
+(def- run-of ((slot int) (n int)) -> any (if (= n 0) nil (cons (h slot) (run-of (+ slot 1) (- n 1)))))
+(def- kv-gets ((r int) (w int) (g int) (s int)) -> any
+  (cond ((= s w) nil) ((= s r) (kv-gets r w g (+ s 1)))
+    (t (cons (req "SHM_CP_KV_GET" (append (list 0 s (mod g 2) 0 0 2) (run-of (+ 100 (* 10 g) (* 2 s)) 2)))
+         (kv-gets r w g (+ s 1))))))
+(def- dkv-puts ((r int) (w int) (g int) (k int)) -> any
+  (if (= k w) nil
+    (let* ((to (mod (+ (- r k) w) w)) (slot (+ 200 (* 40 g) (* 4 k))) (n (if (< r to) 4 2)))
+      (append (fills slot (data r (+ 100 (* 10 g) k) 64 nil) 4 0)
+        (cons (req "SHM_CP_DKV_PUT" (append (list 0 to k 1 0 n) (run-of slot n))) (dkv-puts r w g (+ k 1)))))))
+(def- cp-round ((r int) (w int) (g int)) -> any
+  (append (fills (* 10 (+ g 1)) (data r (+ 40 g) 32 nil) 2 0)
+    (append (list (req "SHM_CP_KV_PUT" (append (list 0 (mod g 2) 1 0 2) (run-of (* 10 (+ g 1)) 2))))
+      (append (kv-gets r w g 0)
+        (append (list (req "SHM_CP_KV_DONE" (list 0 (mod g 2))) (req "SHM_CP_DKV_START" (list 0 (- w 1) 16)))
+          (append (dkv-puts r w g 1)
+            (let ((n (if (= r 0) 2 4))) (list
+                                          (req "SHM_CP_DKV_GET" (append (list 0 0 0 n)
+                                                                  (run-of (+ 400 (* 4 g)) n)))))))))))
+(def- cp-prog ((r int) (w int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 4096 100))
+    (append (cp-round r w 0) (append (cp-round r w 1) (append (cp-round r w 2) (list (req "SHM_DMA_SYNC" '(0))))))))
+(def- cp-read ((s sim/Run) (r int) (slot int) (n int)) -> str
+  (if (= n 0) "" (cat (sim/read-tensor (sim/Run-world s) r slot 64) (cp-read s r (+ slot 1) (- n 1)))))
+(def- cp-copies ((s sim/Run) (w int) (r int) (g int) (q int)) -> str
+  (cond ((= q w) "") ((= q r) (cp-copies s w r g (+ q 1)))
+    (t (cat (row "V" r (+ (* 10 g) q) (cp-read s r (+ 100 (* 10 g) (* 2 q)) 2)) (cp-copies s w r g (+ q 1))))))
+(def- cp-outs ((s sim/Run) (w int) (r int) (g int)) -> str
+  (cond ((= r w) "") ((= g 3) (cp-outs s w (+ r 1) 0))
+    (t (cat (cp-copies s w r g 0) (row "A" r g (cp-read s r (+ 400 (* 4 g)) (if (= r 0) 2 4)))
+         (cp-outs s w r (+ g 1))))))
+(def- cp-run ((w int) (seed int)) -> sim/Run
+  (sim/run-all (machine w (cp-slots 420) seed (lambda ((r int)) -> any (cp-prog r w)))))
+;; Requests of rank r before its SYNC: PREPARE, then PUT, w - 1 GETs, DONE, START, w - 1 PUTs and a GET in each round.
+(def- cp-text ((w int)) -> str
+  (let ((s (cp-run w (+ w 60))))
+    (cat (synced s 0 w (lambda ((r int)) -> int (+ 1 (* 3 (+ 4 (* 2 (- w 1))))))) (counters (sim/Run-world s) 0)
+      (cp-outs s w 0 0))))
+;; Rank 1 prepares the channel and never submits. The worker of rank 0 gives up and opens its own gates.
+(def- timeout-text () -> str
+  (let* ((rows '((1 32 0) (2 16 0))) (rs (req "SHM_DMA_RS_ASYNC" (list 0 (h 1) (h 2) 0 0)))
+         (s (sim/run-all (machine 2 rows 3
+                           (lambda ((r int)) -> any (cons (req "SHM_CP_PREPARE" '(0 1 1))
+                                                      (if (= r 0) (list rs rs (req "SHM_DMA_SYNC" '(0)) rs) nil))))))
+         (last (nth-out s 0 4)))
+    (cat "= |\n= |\n" (synced s 0 1 (lambda ((r int)) -> int 3)) (counters (sim/Run-world s) 0) "F "
+      (if (t/Queue-fault (t/Chan-rs (chan-at s 0))) "1" "0")
+      "\n= " (t/Out-code last) "|" (t/Out-msg last) "\n")))
+
+;; Life of one channel as (tag op) records, in the words of the C program.
+(def- life ((xs any)) -> str
+  (if (null xs) ""
+    (cat (match (nth 1 (car xs))
+           ((t/DeviceAlloc n) (cat "alloc " (str n) "\n")) ((t/HostAlloc n) (cat "halloc " (str n) "\n"))
+           ((t/VotePost _ _ _ _ _ rec) (cat "vote " (str (byte rec 12)) " " (str (byte rec 8)) "\n"))
+           ((t/HostRegister _ n f) (cat "register " (str n) " " (str f) "\n")) ((t/HostAlias _) "alias\n")
+           ((t/StreamCreate f) (cat "stream " (str f) "\n"))
+           ((t/StreamDestroy _) "destroy\n") ((t/DeviceFree _) "free\n") ((t/HostUnregister _) "unregister\n")
+           ((t/HostFree _) "hfree\n") (_ ""))
+      (life (cdr xs)))))
+(def- drop ((n i64) (xs any)) -> any (if (= n 0) xs (drop (fx- n 1) (cdr xs))))
+(def- setup-tags () -> any '(device-alloc host-alloc host-register host-alias stream-create stream-create
+                             stream-create stream-create stream-create stream-create))
+(def- setup-rank ((s sim/Run) (z sim/Run) (k int) (r int)) -> str
+  (if (= r 3) ""
+    (let* ((log (sim/call-log (sim/Run-world s) r)) (out (nth-out s r 0))
+           (up (eq (t/Chan-state (chan-at s r)) 'ready)) (g (t/group-of (get (sim/Run-rts s) r) 0)))
+      (cat "# " (str k) " " (str r) "\n" (life log) "= " (t/Out-code out) "|" (t/Out-msg out) " " (if up "1" "0") " "
+        (if (and g (t/Group-aborted g)) "1" "0") "\n"
+        (if up (cat (life (drop (len log) (sim/call-log (sim/Run-world z) r))) "closed\n") "")
+        (setup-rank s z k (+ r 1))))))
+;; Eleven setups of three ranks, where CUDA call k of rank 1 fails. Ranks that were ready then close.
+(def- setup-text ((k int)) -> str
+  (if (= k 11) ""
+    (let* ((s0 (machine 3 '((1 16 0) (2 48 0)) (+ k 70)
+                 (lambda ((r int)) -> any (list (req "SHM_DMA_AG_ASYNC" (list 0 (h 1) (h 2) 0 0))))))
+           (s (sim/run-all (if (= k 0) s0
+                             (with-fault s0 1 (nth (small (- k 1)) (setup-tags)) (if (< k 6) 1 (- k 4)) 1))))
+           (z (sim/run-all (sim/start (sim/Run-world s) (sim/Run-rts s)
+                             (progs 0 3 (lambda ((r int)) -> any (list (list "@close" 0)))) 5 1000000))))
+      (cat (setup-rank s z k 0) (setup-text (+ k 1))))))
+
+(def- parity () -> int
+  (+ (tapes (c-digests))
+    (digest-check (cat (live-text 2) (live-text 3) (live-text 4) (cp-text 2) (cp-text 3) (cp-text 4) (timeout-text))
+      "1ffbb26f0626cfc8b11c8bc374f5a06df4fcf8cd0339e6e2fd0b8fe45474b882"
+      "C parity: results and final counters of real worker threads")
+    (digest-check (setup-text 0) "1d5fdcf8ba4fbcaac35e91e22a2b41c18cf89caaa778f598a381a8dccb16eb6b"
+      "C parity: setup, votes and teardown with every failing call")))
+
+;; ---- ordinary runs ----
+
+;; Collectives that reuse one input and one output. Each waits for the compute stream to write its input, and the
+;; compute stream reads the output and overwrites the input as soon as the done event fires.
+(def- reuse-rows ((w int)) -> any
+  (list (list 1 (* 262144 w) 0) (list 2 (* 262144 w) 0) (list 3 32 0) (list 4 (* 32 w) 0) (list 5 (* 16 w) 8)
+    (list 6 16 8) (list 7 (* 16 w) 0) (list 8 16 0) (list 9 262144 0) (list 10 262144 0)))
+(def- around ((r int) (c int) (n i64) (half bool) (in int) (out int) (bytes int) (verb str) (op any)) -> any
+  (list (list "@fill" (h in) (data r c n half) 1)
+    (req verb (append (list 0 (h in) (h out)) (append op '(1 2))))
+    (list "@keep" (cat (str r) "/" (str c)) (h out) bytes 2)))
+(def- reuse-prog ((r int) (w int) (big bool) (c int) (n int)) -> any
+  (if (= c n) (list (req "SHM_DMA_SYNC" '(0)) (list "@close" 0))
+    (append
+      (case (mod c 4)
+        (0 (around r c 8 nil 3 4 (* 32 w) "SHM_DMA_AG_ASYNC" nil))
+        (1 (around r c (small (* 8 w)) t 5 6 16 "SHM_DMA_RS_ASYNC" nil))
+        (2 (around r c (small (* 4 w)) nil 7 8 16 "SHM_DMA_RS_ASYNC" nil))
+        (else (if big (around r c 65536 nil 9 10 262144 "SHM_DMA_AR_ASYNC" (list (if (= (mod c 8) 3) "sum" "mean")))
+                (around r c 8 nil 3 4 (* 32 w) "SHM_DMA_AG_ASYNC" nil))))
+      (reuse-prog r w big (+ c 1) n))))
+(def- reuse-want ((r int) (w int) (big bool) (c int)) -> str
+  (case (mod c 4)
+    (1 (reduced w c (small (* 8 r)) 8 t t)) (2 (reduced w c (small (* 4 r)) 4 nil t))
+    (3 (if big (reduced w c 0 65536 nil (not (= (mod c 8) 3))) (gathered w c 8 0))) (else (gathered w c 8 0))))
+(def- reuse-good? ((s sim/Run) (r int) (w int) (big bool) (c int) (n int)) -> bool
+  (cond ((= r w) t) ((= c n) (reuse-good? s (+ r 1) w big 0 n))
+    ((equal (sim/kept s (cat (str r) "/" (str c))) (reuse-want r w big c)) (reuse-good? s r w big (+ c 1) n))
+    (t nil)))
+(def- reuse ((w int) (seed int) (big bool) (n int) (late any) (label str)) -> int
+  (let* ((m (machine w (reuse-rows w) seed (lambda ((r int)) -> any (reuse-prog r w big 0 n))))
+         (s (sim/run-all (sim/Run-with-late m late))))
+    (+ (ok (reuse-good? s 0 w big 0 n) (cat label ": every rank reads the exact result of every request"))
+      (healthy s label))))
+(def- worlds ((w int)) -> int (if (= w 9) 0
+                                (+ (reuse w (* 17 w) nil 24 nil (cat (str w) " ranks")) (worlds (+ w 1)))))
+(def- seeds ((k int)) -> int (if (= k 0) 0 (+ (reuse 3 (* 101 k) nil 24 nil "another schedule") (seeds (- k 1)))))
+;; Each rank in turn arrives after the others have run out of work, then all but one rank are late.
+(def- late-ranks ((r int)) -> int
+  (if (= r 4) (+ (reuse 4 9 nil 24 '(3 1 0) "three late ranks")
+                (reuse 2 9 t 8 '(1) "late peer of a large all-reduce"))
+    (+ (reuse 4 (+ r 5) nil 24 (list r) "one late rank") (late-ranks (+ r 1)))))
+(def- ordinary () -> int
+  (+ (worlds 2) (seeds 6) (late-ranks 0) (reuse 3 77 t 16 nil "mixed sizes")
+    (reuse 8 78 t 8 nil "eight ranks, large all-reduce")))
+
+;; ---- chunks ----
+
+(def- page ((r int) (i int) (b !strbuf) (k int)) -> str
+  (if (= k 0) (strbuf-to-str b) (page r i (strbuf-push-u32! b (small (+ (* 100000000 r) (* 1000 i) k))) (- k 1))))
+(def- pages ((r int) (i int) (n int) (b !strbuf)) -> str
+  (if (= i n) (strbuf-to-str b) (pages r (+ i 1) n (strbuf-push-str! b (page r i (strbuf-new 4096) 1024)))))
+(def- bulk ((r int) (n int)) -> str
+  (cat (pages r 0 n (strbuf-new 4096)) (sub (page r n (strbuf-new 4096) 1024) 0 16)))
+;; Six 4 MiB chunks pass a ring of four slots, so chunk 4 must wait until every peer has read chunk 0.
+(def- long-gather ((seed int) (late any)) -> int
+  (let* ((n (+ 16 (* 5 4194304))) (m (machine 2 (list (list 0 n 0) (list 100 (* 2 n) 0)) seed (lambda ((r int)) -> any
+             (list (list "@fill" (h 0) (bulk r 5120) 1) (req "SHM_DMA_AG_ASYNC" (list 0 (h 0) (h 100) 1 2))
+               (list "@keep" (cat "g" (str r)) (h 100) (* 2 n) 2) (req "SHM_DMA_SYNC" '(0)) (list "@close" 0)))))
+         (s (sim/run-all (sim/Run-with-late m late))) (want (cat (bulk 0 5120) (bulk 1 5120))))
+    (+ (ok (and (equal (sim/kept s "g0") want) (equal (sim/kept s "g1") want))
+         "an allgather longer than its ring keeps every byte in place") (healthy s "long allgather"))))
+;; Eleven 128 KiB chunks in three all-reduces and nine 1 MiB chunks in one reduce-scatter pass a ring of eight slots.
+(def- long-reduce () -> int
+  (let* ((n 98308) (bytes (* 4 n)) (m (machine 2 (list (list 0 bytes 0) (list 1 bytes 0)) 31 (lambda ((r int)) -> any
+             (append (around r 1 n nil 0 1 bytes "SHM_DMA_AR_ASYNC" '("sum"))
+               (append (around r 2 n nil 0 1 bytes "SHM_DMA_AR_ASYNC" '("mean"))
+               (append (around r 3 n nil 0 1 bytes "SHM_DMA_AR_ASYNC" '("sum"))
+                 (list (req "SHM_DMA_SYNC" '(0)) (list "@close" 0))))))))
+         (s (sim/run-all m)) (k 2097156) (rs (* 4 k))
+         (m2 (machine 2 (list (list 0 (* 2 rs) 0) (list 100 rs 0)) 32 (lambda ((r int)) -> any
+             (append (around r 4 (* 2 k) nil 0 100 rs "SHM_DMA_RS_ASYNC" nil)
+               (list (req "SHM_DMA_SYNC" '(0)) (list "@close" 0))))))
+         (s2 (sim/run-all m2)))
+    (+ (ok (and (equal (sim/kept s "0/1") (reduced 2 1 0 n nil nil))
+             (equal (sim/kept s "1/2") (reduced 2 2 0 n nil t)) (equal (sim/kept s "0/3") (reduced 2 3 0 n nil nil)))
+         "all-reduces of several chunks keep every element")
+      (healthy s "long all-reduce")
+      (ok (and (equal (sim/kept s2 "0/4") (reduced 2 4 0 k nil t))
+            (equal (sim/kept s2 "1/4") (reduced 2 4 k k nil t)))
+        "a reduce-scatter longer than its ring keeps every element")
+      (healthy s2 "long reduce-scatter"))))
+
+;; ---- context parallel ----
+
+(def- pair-sum ((q int) (r int) (w int) (g int) (from i64) (below bool) (i i64)) -> i64
+  (cond ((= q w) 0) ((or (= q r) (and below (> q r))) (pair-sum (+ q 1) r w g from below i))
+    (t (fx+ (val q (+ 100 (* 10 g) (mod (+ (- q r) w) w)) (fx+ from i)) (pair-sum (+ q 1) r w g from below i)))))
+(def- pair-text ((r int) (w int) (g int) (from i64) (below bool) (i i64) (b !strbuf)) -> str
+  (if (= i 32) (strbuf-to-str b)
+    (pair-text r w g from below (fx+ i 1) (push-val b (f64 (pair-sum 0 r w g from below i)) nil))))
+;; The first dK, dV pair of rank r sums all other ranks, the second one only the ranks below it.
+(def- cp-good? ((s sim/Run) (w int) (r int) (g int) (q int)) -> bool
+  (cond ((= r w) t) ((= g 3) (cp-good? s w (+ r 1) 0 0))
+    ((= q w) (and (equal (cp-read s r (+ 400 (* 4 g)) 2) (pair-text r w g 0 nil 0 (strbuf-new 128)))
+               (or (= r 0) (equal (cp-read s r (+ 402 (* 4 g)) 2) (pair-text r w g 32 t 0 (strbuf-new 128))))
+               (cp-good? s w r (+ g 1) 0)))
+    (t (and (or (= q r) (equal (cp-read s r (+ 100 (* 10 g) (* 2 q)) 2) (data q (+ 40 g) 32 nil)))
+         (cp-good? s w r g (+ q 1))))))
+(def- cp-worlds ((w int) (seed int)) -> int
+  (if (= w 6) 0
+    (let ((s (cp-run w seed))) (+ (ok (and (ranks-ok? s 0) (= (sim/Run-jumps s) 0) (cp-good? s w 0 0 0))
+                                    (cat "KV copies and dKV sums of " (str w) " ranks are exact"))
+                                 (cp-worlds (+ w 1) (+ seed 7))))))
+;; A larger request replaces the segment, keeps the put counts and frees the old one. A smaller one changes nothing.
+(def- resize () -> int
+  (let* ((s (sim/run-all (machine 2 (cp-slots 30) 8 (lambda ((r int)) -> any
+              (append (list (req "SHM_CP_PREPARE" '(0 100 100)))
+                (append (kv-swap r 1) (append (list (req "SHM_CP_PREPARE" '(0 4097 1)))
+                (append (kv-swap r 2) (append (list (req "SHM_CP_PREPARE" '(0 100 100)))
+                                        (append (kv-swap r 3) (list (req "SHM_CP_PREPARE" '(0 34359738368 1))
+                                                                (req "SHM_DMA_SYNC" '(0)) (list "@close" 0))))))))))))
+         (made (count-tag 'shm-map (sim/call-log (sim/Run-world s) 0))))
+    (+ (same (list (t/Out-value (nth-out s 0 0)) (t/Out-value (nth-out s 0 4)) (t/Out-value (nth-out s 0 8)))
+         '("1" "1" "1") "prepare reports a ready segment")
+      (same made 3 "only a larger request maps another segment")
+      (ok (and (equal (sim/kept s "0/1") (first-kv 1)) (equal (sim/kept s "0/2") (first-kv 2))
+            (equal (sim/kept s "0/3") (first-kv 3))) "KV puts continue across a new segment")
+      (same (t/Out-msg (nth-out s 0 12)) "SHM_CP_PREPARE: total SHM size overflow" "a segment over 64 GiB is refused")
+      (ok (clean? s) "both context-parallel segments are freed"))))
+(def- first-kv ((c int)) -> str (sub (data 1 c 32 nil) 0 64))
+;; One KV exchange of two ranks through slot 0.
+(def- kv-swap ((r int) (c int)) -> any
+  (append (fills 10 (data r c 32 nil) 2 0)
+    (list (req "SHM_CP_KV_PUT" (list 0 0 1 0 2 (h 10) (h 11)))
+      (req "SHM_CP_KV_GET" (list 0 (- 1 r) 0 0 2 2 (h 20) (h 21))) (req "SHM_CP_KV_DONE" '(0 0))
+      (list "@keep" (cat (str r) "/" (str c)) (h 20) 64 2))))
+(def- count-tag ((tag sym) (xs any)) -> int
+  (cond ((null xs) 0) ((eq (car (car xs)) tag) (+ 1 (count-tag tag (cdr xs)))) (t (count-tag tag (cdr xs)))))
+
+;; ---- timeouts ----
+
+(def- ag-rows () -> any '((1 16 0) (2 48 0) (3 32 0) (4 16 0) (5 32 0)))
+(def- ag-req ((out int)) -> any (req "SHM_DMA_AG_ASYNC" (list 0 (h 1) (h out) 0 0)))
+(def- sync-req () -> any (req "SHM_DMA_SYNC" '(0)))
+(def- msg-at ((s sim/Run) (r int) (i i64)) -> str (t/Out-msg (nth-out s r i)))
+;; The clock stands still until nothing can move, then goes in steps of 1 ms. A 10 ms wait must survive step 10,
+;; which reaches the deadline, and fail at step 11, which passes it.
+(def- timeouts () -> int
+  (let* ((s1 (sim/run-all (machine 3 (ag-rows) 4
+                            (lambda ((r int)) -> any (if (= r 2) nil
+                                                       (list (ag-req 2) (ag-req 2) (list "@close" 0)))))))
+         (s2 (sim/run-all (machine 2 (ag-rows) 5 (lambda ((r int)) -> any
+               (cons (req "SHM_CP_PREPARE" '(0 1 1))
+                 (if (= r 0) (list (req "SHM_DMA_RS_ASYNC" (list 0 (h 3) (h 4) 0 0)) (sync-req) (list "@close" 0))
+                   nil))))))
+         (s3 (sim/run-all (machine 2 (ag-rows) 6
+                            (lambda ((r int)) -> any (cons (req "SHM_CP_PREPARE" '(0 1 1))
+                                                       (if (= r 0) (list (ag-req 5) (sync-req) (list "@close" 0))
+                                                         nil))))))
+         (s4 (sim/run-all (machine 2 (cp-slots 8) 7 (lambda ((r int)) -> any
+               (cons (req "SHM_CP_PREPARE" '(0 64 64))
+                 (if (= r 0) (list (req "SHM_CP_DKV_START" '(0 1 4)) (sync-req) (req "SHM_CP_KV_DONE" '(0 0))
+                               (req "SHM_CP_KV_DONE" '(0 0))) nil)))))))
+    (+ (same (list (code-at s1 0 0) (code-at s1 1 0) (sim/Run-jumps s1))
+         '(("ERR_DIST_TIMEOUT" 0) ("ERR_DIST_NCCL" 6) 11)
+         "a setup vote waits for its whole timeout, and its abort then fails the other rank")
+      (same (msg-at s1 0 0) "SHM DMA setup timed out waiting for a rank" "a setup timeout names its cause")
+      (same (car (code-at s1 0 1)) "ERR_DIST_GROUP_ABORTED" "a group with a lost vote is aborted")
+      (ok (clean? s1) "a lost vote frees everything")
+      (same (list (code-at s2 0 2) (sim/Run-jumps s2)) '(("ERR_DIST_TIMEOUT" 0) 11)
+        "a worker waits for its whole timeout, then the lane faults")
+      (same (code-at s2 0 3) '("ERR_DIST_TIMEOUT" 0) "closing a faulted channel reports the fault")
+      (same (list (code-at s3 0 2) (poison-at s3 0) (sim/Run-jumps s3)) '(("ERR_SESSION_POISONED" 600) 600 11)
+        "a stream that never drains poisons the session at its deadline")
+      (same (code-at s3 0 3) '("ERR_SESSION_POISONED" 600) "a poisoned close says that memory was kept")
+      (same (list (code-at s4 0 2) (msg-at s4 0 3) (car (code-at s4 0 4)) (sim/Run-jumps s4))
+        '(("ERR_DIST_TIMEOUT" 0) "SHM_CP_KV_DONE: channel faulted on prior collective" "ERR_DIST_GROUP_ABORTED" 11)
+        "a dKV worker has the same deadline")
+      (same (sim/counter-at (sim/Run-world s4) 1 960) 9223372036854775807
+        "a lost dKV job opens the gate of its download")
+      (same (t/due-after 18446744073709551000 1) 18446744073709551615 "a deadline stops at the last 64-bit time")
+      (same (t/due-after 7 281474976710655) 18446744073709551615 "the longest timeout does not wrap")
+      (same (t/due-after 7 3) 3000007 "a deadline counts in nanoseconds"))))
+
+;; ---- faults ----
+
+;; True when one of the first three requests of rank r reported the lost group.
+(def- told? ((s sim/Run) (r int) (i i64)) -> bool
+  (and (< i 3) (or (equal (code-at s r i) '("ERR_DIST_GROUP_ABORTED" 6)) (equal (code-at s r i) '("ERR_DIST_NCCL" 6))
+                 (told? s r (fx+ i 1)))))
+;; Rank 1 fails while it uploads its reduction. The other ranks learn of it at once and not from a timeout.
+(def- upload-fault ((rc int)) -> sim/Run
+  (sim/run-all (with-fault (machine 3 '((1 16 0) (2 48 0) (3 48 0) (4 16 0)) (+ rc 3)
+                             (lambda ((r int)) -> any (three-ops r))) 1 'upload 2 rc)))
+(def- three-ops ((r int)) -> any
+  (list (ag-req 2) (list "@fill" (h 3) (data r 9 12 nil) 1) (req "SHM_DMA_RS_ASYNC" (list 0 (h 3) (h 4) 1 0))
+    (sync-req) (ag-req 2) (list "@close" 0)))
+(def- fatals ((xs any)) -> int
+  (if (null xs) 0
+    (let* ((rc (car xs)) (s (upload-fault rc)) (tag (cat " after CUDA error " (str rc))))
+      (+ (same (list (code-at s 1 1) (poison-at s 1)) (list (list "ERR_SESSION_POISONED" rc) rc)
+           (cat "the session is lost" tag))
+        (same (list (told? s 0 0) (told? s 2 0) (sim/Run-jumps s)) '(t t 0)
+          (cat "peers hear of the abort before any deadline" tag))
+        (same (list (poison-at s 0) (poison-at s 2)) '(0 0) (cat "peers keep their sessions" tag))
+        (same (code-at s 1 2) (list "ERR_SESSION_POISONED" rc) (cat "later requests are refused" tag))
+        (same (list (code-at s 1 4) (len (t/Rt-stuck (get (sim/Run-rts s) 1))) (sim/shm-names (sim/Run-world s)))
+          (list (list "ERR_SESSION_POISONED" rc) 10 0)
+          (cat "a lost context keeps its memory but not the segment name" tag))
+        (fatals (cdr xs))))))
+(def- harmless ((xs any)) -> int
+  (if (null xs) 0
+    (let* ((rc (car xs)) (s (upload-fault rc)) (tag (cat " after CUDA error " (str rc))))
+      (+ (same (list (code-at s 1 1) (poison-at s 1) (t/fatal? rc)) (list (list "ERR_CUDA" rc) 0 nil)
+           (cat "the session survives" tag))
+        (same (list (told? s 0 0) (car (code-at s 1 2)) (sim/Run-jumps s)) '(t "ERR_DIST_GROUP_ABORTED" 0)
+          (cat "the lane faults and the group ends" tag))
+        (ok (clean? s) (cat "everything is freed" tag)) (harmless (cdr xs))))))
+(def- setup-fault ((tag sym) (n int) (rc int)) -> sim/Run
+  (sim/run-all (with-fault (machine 2 '((1 16 0) (2 32 0)) rc
+                             (lambda ((r int)) -> any (list (ag-req 2) (list "@close" 0)))) 1 tag n rc)))
+;; The same numbers from the operating system or the transport say nothing about the CUDA context.
+(def- foreign-codes ((xs any)) -> int
+  (if (null xs) 0
+    (let* ((rc (car xs)) (a (setup-fault 'shm-open 1 rc)) (b (setup-fault 'vote-post 2 rc))
+           (c (setup-fault 'vote-poll 1 rc)))
+      (+ (same (list (poison-at a 1) (code-at a 1 0) (code-at a 0 0)) '(0 ("" 0) ("" 0))
+           (cat "errno " (str rc) " only sends the group to NCCL"))
+        (same (list (poison-at b 1) (code-at b 1 0) (car (code-at b 0 0)))
+          (list 0 (list "ERR_DIST_NCCL" rc) "ERR_DIST_NCCL")
+          (cat "transport status " (str rc) " ends the group, not the session"))
+        (same (list (poison-at c 1) (code-at c 1 0)) (list 0 (list "ERR_DIST_NCCL" rc))
+          (cat "transport status " (str rc) " of a poll ends the group, not the session"))
+        (ok (and (clean? a) (clean? b) (clean? c)) "a failed vote frees everything") (foreign-codes (cdr xs))))))
+(def- stuck-total ((s sim/Run) (r int)) -> int
+  (if (= r (get (sim/Run-world s) 'w)) 0 (+ (len (t/Rt-stuck (get (sim/Run-rts s) r))) (stuck-total s (+ r 1)))))
+
+;; Every request kind once, with results that can be checked.
+(def- sweep-prog ((r int)) -> any
+  (append (around r 0 4 nil 1 2 32 "SHM_DMA_AG_ASYNC" nil)
+    (append (around r 1 8 nil 3 4 16 "SHM_DMA_RS_ASYNC" nil)
+      (append (list (req "SHM_CP_PREPARE" '(0 128 128))) (append (kv-swap r 2)
+        (append (list (req "SHM_CP_DKV_START" '(0 1 16))
+                  (req "SHM_CP_DKV_PUT" (append (list 0 (- 1 r) 1 0 0 4) (run-of 10 4)))
+                  (req "SHM_CP_DKV_GET" (list 0 0 0 2 (h 24) (h 25)))) (list (sync-req) (list "@close-again" 0))))))))
+(def- sweep-rows () -> any (append '((1 16 0) (2 32 0) (3 32 0) (4 16 0)) (list-tail (cp-slots 30) 0)))
+(def- list-tail ((xs any) (n int)) -> any
+  (cond
+    ((null xs) nil)
+    ((<= (car (car xs)) 5) nil)
+    (t (cons (car xs) (list-tail (cdr xs) n)))))
+(def- sweep-run ((r int) (k int) (rc int)) -> sim/Run
+  (let ((m (machine 2 (sweep-rows) (+ k 11) (lambda ((r int)) -> any (sweep-prog r)))))
+    (sim/run-all (if (= k 0) m (with-fault m r 'any k rc)))))
+(def- sweep-data? ((s sim/Run) (r int)) -> bool
+  (or (not (all-ok? (sim/codes s r)))
+    (and (equal (sim/kept s (cat (str r) "/0")) (gathered 2 0 4 0))
+      (equal (sim/kept s (cat (str r) "/1")) (reduced 2 1 (small (* 4 r)) 4 nil t))
+      (equal (sim/kept s (cat (str r) "/2")) (sub (data (- 1 r) 2 32 nil) 0 64)))))
+;; Fail each CUDA, OS and transport call of rank r in turn. The machine itself refuses double frees, calls into a lost
+;; context and hangs. What is not freed is on the stuck list, and no rank that reports success has a wrong result.
+(def- sweep ((r int) (k int) (last int) (rc int)) -> int
+  (if (> k last) 0
+    (let* ((s (sweep-run r k rc)) (tag (cat " when call " (str k) " of rank " (str r) " fails with " (str rc)))
+           (w (sim/Run-world s)))
+      (+ (same (+ (sim/live-count w) (sim/shm-names w)) (stuck-total s 0)
+           (cat "every resource is freed or listed as stuck" tag))
+        (ok (and (sweep-data? s 0) (sweep-data? s 1)) (cat "success means a right result" tag))
+        (ok (and (null (t/chan-of (get (sim/Run-rts s) 0) 0)) (null (t/group-of (get (sim/Run-rts s) 1) 0)))
+          (cat "the group is gone" tag)) (sweep r (+ k 1) last rc)))))
+(def- sweeps () -> int
+  (let* ((s (sweep-run 0 0 0)) (n0 (len (sim/call-log (sim/Run-world s) 0)))
+         (n1 (len (sim/call-log (sim/Run-world s) 1))))
+    (+ (healthy s "every request kind")
+      (ok (and (sweep-data? s 0) (sweep-data? s 1)) "every request kind gives the right result")
+      (same (cp-read s 0 24 2) (pair-text-of 0) "one dKV step") (sweep 0 1 n0 1) (sweep 1 1 n1 1)
+      (sweep 1 1 n1 700))))
+(def- pair-text-of ((r int)) -> str (data (- 1 r) 2 32 nil))
+
+;; A success that hands back no handle, descriptor or mapping is a failure of that rank, and only zero is no handle.
+(def- nulls ((xs any)) -> int
+  (if (null xs) 0
+    (let* ((tag (nth 0 (car xs))) (s (setup-fault tag (nth 1 (car xs)) (nth 2 (car xs)))) (want (nth 3 (car xs))))
+      (+ (same (list (car (code-at s 1 0)) (car (code-at s 0 0))) want
+           (cat "an empty reply of " (str tag) " is a failure"))
+        (ok (and (clean? s) (= (poison-at s 1) 0)) (cat "an empty reply of " (str tag) " leaves nothing behind"))
+        (nulls (cdr xs))))))
+(def- empty-replies () -> int
+  (nulls '((device-alloc 1 -2 ("ERR_OOM" "ERR_DIST_NCCL")) (host-alloc 1 -2 ("ERR_OOM" "ERR_DIST_NCCL"))
+           (shm-open 1 -1 ("" "")) (shm-map 1 -2 ("" "")) (host-alias 1 -2 ("" "")) (stream-create 1 -2 ("" ""))
+           (stream-create 6 -2 ("" "")))))
+
+;; ---- faults inside a channel ----
+
+(def- rs-req () -> any (req "SHM_DMA_RS_ASYNC" (list 0 (h 3) (h 4) 0 0)))
+(def- only-prepare ((r int) (xs any)) -> any (cons (req "SHM_CP_PREPARE" '(0 1 1)) (if (= r 0) xs nil)))
+;; Rank 0 has two reductions in its queue that rank 1 never joins. Fault the lane and let the worker run.
+(def- worker-after-fault ((arrived bool)) -> int
+  (let* ((s (sim/run-all (machine 2 (ag-rows) 33
+                           (lambda ((r int)) -> any (only-prepare r (list (rs-req) (rs-req)))))))
+         (rt (get (sim/Run-rts s) 0)) (w (sim/Run-world s)) (c (chan-at s 0))
+         (rt1 (t/Rt-with-cookie (t/put-chan rt 0 (lane/mark-fault c 'rs))
+                (if arrived (sim/set-counter (sim/set-counter w 1 136 9) 1 200 9) w)))
+         (o (x/pump! (sim/make-Sim 0) rt1 0)) (z (t/Rt-cookie (t/Out-rt o))) (c1 (or (t/chan-of (t/Out-rt o) 0) c)))
+    (+ (same (list (sim/Run-jumps s) (t/queue-idle? (t/Chan-rs c)) (t/queue-idle? (t/Chan-rs c1))) '(0 nil t)
+         "a faulted lane drops its jobs without a timeout")
+      (same (list (sim/counter-at z 1 192) (sim/counter-at z 1 320) (sim/counter-at z 1 384))
+        (list (if arrived 1 0) 9223372036854775807 9223372036854775807)
+        (if arrived "the job in work may finish, the next one never starts" "dropped jobs open their gates")))))
+;; Rank 0 fails its allgather and closes, which opens its gates. The streams of rank 1 then run dry over stale bytes.
+(def- stale-gates () -> int
+  (let* ((s (sim/run-all (with-fault (machine 2 (ag-rows) 34 (lambda ((r int)) -> any
+              (cons (req "SHM_CP_PREPARE" '(0 1 1))
+                (if (= r 0) (list (list "@hold") (ag-req 5) (list "@close" 0))
+                  (list (ag-req 5) (list "@hold") (sync-req) (list "@close" 0)))))) 0 'upload 1 1))))
+    (+ (same (list (code-at s 0 1) (code-at s 1 1) (code-at s 1 2) (sim/Run-jumps s))
+         '(("ERR_CUDA" 1) ("" 0) ("ERR_DIST_GROUP_ABORTED" 6) 0)
+         "a sync does not trust streams that an aborted peer let go")
+      (ok (clean? s) "both sides of an aborted allgather are freed"))))
+;; Rank 0 cannot wait for its input event, so it never joins. That must reach rank 1 as an abort, not as a timeout.
+(def- lost-event ((q any) (label str)) -> int
+  (let* ((s (sim/run-all (with-fault (machine 2 (ag-rows) 35 (lambda ((r int)) -> any
+              (cons (req "SHM_CP_PREPARE" '(0 128 1))
+                (if (= r 0) (list (list "@hold") q (sync-req) (list "@close" 0))
+                  (list q (list "@hold") (sync-req) (list "@close" 0)))))) 0 'event-wait
+                           1 1))))
+    (+ (same (list (code-at s 0 1) (msg-at s 0 1) (sim/Run-jumps s)) '(("ERR_CUDA" 1) "cuStreamWaitEvent failed: 1" 0)
+         (cat label ": a failed event wait is reported without a timeout"))
+      (same (list (code-at s 1 1) (code-at s 1 2)) '(("" 0) ("ERR_DIST_GROUP_ABORTED" 6))
+        (cat label ": the peer learns of it")))))
+;; A fatal error in the second setup stops that vote and keeps the reason.
+(def- lost-prepare () -> int
+  (let ((s (sim/run-all (with-fault
+                          (machine 2 (ag-rows) 36 (lambda ((r int)) -> any
+                                                    (list (req "SHM_CP_PREPARE" '(0 1 1)) (list "@close" 0)))) 1
+                          'host-register 2 700))))
+    (+ (same (list (code-at s 1 0) (msg-at s 1 0))
+         '(("ERR_SESSION_POISONED" 700) "SHM CP setup stopped: the context is lost")
+         "a lost context ends a context-parallel setup")
+      (same (list (code-at s 0 0) (msg-at s 0 0) (sim/Run-jumps s))
+        '(("ERR_DIST_NCCL" 6) "SHM CP setup all-gather failed" 0) "its peer fails the same vote")
+      (same (sim/shm-names (sim/Run-world s)) 0 "no segment name survives"))))
+;; Rank 0 closes while rank 1 waits in a second allgather. Its part was never written, so rank 1 sync must
+;; fail with a group abort, never report success over stale bytes.
+(def- peer-close-abort () -> int
+  (let ((s (sim/run-all (machine 2 (ag-rows) 55 (lambda ((r int)) -> any
+              (cons (req "SHM_CP_PREPARE" '(0 1 1))
+                (if (= r 0) (list (ag-req 5) (list "@hold") (list "@close" 0))
+                  (list (ag-req 5) (ag-req 5) (sync-req) (list "@close" 0)))))))))
+    (+ (same (list (code-at s 0 1) (code-at s 1 1) (code-at s 1 2)) '(("" 0) ("" 0) ("" 0)) "both ranks finish their first allgather")
+      (same (code-at s 1 3) '("ERR_DIST_GROUP_ABORTED" 6) "a sync must not succeed when a peer closed before writing its part")
+      (ok (clean? s) "both sides of a peer-closed allgather are freed"))))
+;; Index of the first log entry with tag, or -1.
+(def- first-tag ((xs any) (tag sym) (i int)) -> int
+  (cond ((null xs) -1) ((eq (car (car xs)) tag) i) (t (first-tag (cdr xs) tag (+ i 1)))))
+;; A vote whose launch fails must drain its stream before either buffer is freed. The stream was remembered
+;; before the launch (as rt_dist_oneshot.h does), so the drain shows up as stream-query before the frees.
+(def- vote-drain-before-free () -> int
+  (let ((s (sim/run-all (with-fault
+                          (machine 2 '((1 16 0) (2 32 0)) 7
+                            (lambda ((r int)) -> any (list (ag-req 2) (list "@close" 0)))) 1 'vote-post 1 6))))
+    (+ (same (code-at s 1 0) '("ERR_DIST_NCCL" 6) "a failed vote launch ends the group")
+      (ok (and (< (first-tag (sim/call-log (sim/Run-world s) 1) 'vote-post 0)
+                   (first-tag (sim/call-log (sim/Run-world s) 1) 'stream-query 0))
+               (< (first-tag (sim/call-log (sim/Run-world s) 1) 'stream-query 0)
+                  (first-tag (sim/call-log (sim/Run-world s) 1) 'device-free 0))
+               (< (first-tag (sim/call-log (sim/Run-world s) 1) 'stream-query 0)
+                  (first-tag (sim/call-log (sim/Run-world s) 1) 'host-free 0)))
+        "the vote stream is drained (stream-query) before scratch and stage are freed")
+      (same (car (code-at s 0 0)) "ERR_DIST_NCCL" "its peer fails the same vote")
+      (ok (clean? s) "a failed vote frees everything after the drain"))))
+;; Advance the simulated clock by ns. The driver reads the world now.
+(def- bump-rt ((rt t/Rt) (ns int)) -> t/Rt
+  (let ((w (t/Rt-cookie rt))) (t/Rt-with-cookie rt (put w 'now (+ (get-or w 'now 0) ns)))))
+;; Due of the current work, or -1 when there is none.
+(def- due-of ((rt t/Rt) (pg int)) -> int
+  (let ((c (t/chan-of rt pg)))
+    (if (null c) -1
+      (let ((w (t/Queue-work (t/Chan-rs c)))) (if (null w) -1 (t/Work-due w))))))
+;; Fault of the current queue, or nil when there is none.
+(def- fault-of ((rt t/Rt) (pg int)) -> any
+  (let ((c (t/chan-of rt pg))) (if (null c) nil (t/Queue-fault (t/Chan-rs c)))))
+;; A worker that keeps making progress restarts its deadline, while a stalled worker still times out.
+;; Healthy: satisfy the first waits, then walk past the original 10 ms deadline in 6 ms steps.
+(def- healthy-extends () -> int
+  (let* ((s (sim/run-all (machine 2 (ag-rows) 33 (lambda ((r int)) -> any (only-prepare r (list (rs-req) (rs-req)))))))
+         (rt (get (sim/Run-rts s) 0)) (w (sim/Run-world s)) (c (chan-at s 0))
+         (d0 (due-of rt 0))
+         (rt1 (t/Rt-with-cookie rt (sim/set-counter (sim/set-counter w 1 136 9) 1 200 9)))
+         (rt2 (bump-rt rt1 6000000))
+         (o (lane/step! (sim/make-Sim 0) rt2 0 nil)) (rt3 (t/Out-rt o))
+         (d1 (due-of rt3 0))
+         (rt4 (bump-rt rt3 6000000))
+         (o2 (lane/step! (sim/make-Sim 0) rt4 0 nil)) (rt5 (t/Out-rt o2))
+         (d2 (due-of rt5 0)))
+    (ok (and (> d1 d0) (> d2 d1) (eq (t/Out-value o) 'moved) (eq (t/Out-value o2) 'moved)
+             (null (fault-of rt5 0))) "progress restarts the deadline")))
+(def- stalled-times-out () -> int
+  (let* ((s (sim/run-all (machine 2 (ag-rows) 33 (lambda ((r int)) -> any (only-prepare r (list (rs-req) (rs-req)))))))
+         (rt (get (sim/Run-rts s) 0)) (rt1 (bump-rt rt 6000000))
+         (o (lane/step! (sim/make-Sim 0) rt1 0 nil)) (rt2 (t/Out-rt o))
+         (rt3 (bump-rt rt2 6000000))
+         (o2 (lane/step! (sim/make-Sim 0) rt3 0 nil)) (rt4 (t/Out-rt o2)) (c4 (t/chan-of rt4 0)))
+    (ok (and (eq (t/Out-value o) 'blocked) (or (fault-of rt4 0)
+             (not (eq (t/Out-value o2) 'blocked)))) "a stalled worker still times out")))
+;; Four guards must stay loud when removed. (1) A private upload slot is not reused until its previous
+;; generation is done; 16 overlapping reductions on distinct tensors wrap the 8 slots while the download
+;; stream lags, so the worker must wait for the earlier download before it reuses a slot. (2) A
+;; phase-2 vote record is refused in phase 3. (3) A failed unmap keeps the mapping and poetry. (4) Teardown
+;; parks go-up with work pending, so dropping it leaves the drain stuck and the clock jumps.
+(def- cp-dkv-prog ((r int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 1 1))
+    (if (= r 0)
+      (list (req "SHM_CP_DKV_START" (list 0 1 1)) (req "SHM_CP_DKV_PUT" (list 0 1 1 0 0 2 (h 1) (h 2)))
+        (req "SHM_CP_DKV_GET" (list 0 0 0 2 (h 1) (h 2))) (list "@close" 0))
+      (list (req "SHM_CP_DKV_START" (list 0 1 1)) (req "SHM_CP_DKV_PUT" (list 0 0 1 0 0 2 (h 1) (h 2)))
+        (req "SHM_CP_DKV_GET" (list 0 1 0 2 (h 1) (h 2))) (list "@close" 0)))))
+(def- priv-rows-c ((w int) (c int)) -> any
+  (if (= c 16) nil
+    (cons (list (+ 10 (* 2 c)) (* 16 w) 0)
+      (cons (list (+ 11 (* 2 c)) 16 0) (priv-rows-c w (+ c 1))))))
+(def- priv-rows ((w int)) -> any (priv-rows-c w 0))
+(def- priv-one ((r int) (w int) (c int)) -> any
+  (list (list "@fill" (h (+ 10 (* 2 c))) (data r c (small (* 4 w)) nil) 1)
+    (req "SHM_DMA_RS_ASYNC" (list 0 (h (+ 10 (* 2 c))) (h (+ 11 (* 2 c))) 1 0))))
+(def- priv-prog ((r int) (w int) (c int)) -> any
+  (if (= c 16) (list (req "SHM_DMA_SYNC" '(0)) (list "@close" 0))
+    (append (priv-one r w c) (priv-prog r w (+ c 1)))))
+(def- priv-good? ((s sim/Run) (r int) (w int) (c int)) -> bool
+  (cond ((= r w) t) ((= c 16) (priv-good? s (+ r 1) w 0))
+    ((equal (sim/read-tensor (sim/Run-world s) r (+ 11 (* 2 c)) 16) (reduced w c (small (* 4 r)) 4 nil t))
+      (priv-good? s r w (+ c 1))) (t nil)))
+(def- priv-seeds ((k int)) -> int
+  (if (= k 20) 0
+    (let* ((m (machine 3 (priv-rows 3) (+ 61 k) (lambda ((r int)) -> any (priv-prog r 3 0))))
+           (s (sim/run-all (sim/Run-with-world (sim/Run-with-late m '(2))
+                                (sim/with-throttle (sim/Run-world m) t)))))
+      (+ (ok (priv-good? s 0 3 0) (cat "private slots hold over 16 overlapping reductions seed " (str (+ 61 k))))
+        (healthy s (cat "16 overlapping private reductions seed " (str (+ 61 k)))) (priv-seeds (+ k 1))))))
+(def- mutant-private () -> int (priv-seeds 0))
+(def- mutant-phase () -> int
+  (let* ((a (setup/record 'main 0 t 2 0 0 "/alien-dma-1")) (b (setup/record 'main 1 t 2 0 0 "")))
+    (ok (not (setup/votes-ok? (cat a b) 2 'main 3 a)) "a phase-2 record in phase 3 is refused")))
+(def- mutant-unmap () -> int
+  (let ((c (sim/run-all (with-fault (machine 2 (ag-rows) 34 (lambda ((r int)) -> any
+                (cons (req "SHM_CP_PREPARE" '(0 1 1)) (list (ag-req 5) (list "@close" 0))))) 0 'shm-unmap 1 1))))
+    (ok (and (> (sim/live-count (sim/Run-world c)) 0) (= (stuck-total c 0) (+ (sim/live-count (sim/Run-world c)) (sim/shm-names (sim/Run-world c))))) "a failed unmap keeps its mapping")))
+(def- ten-rs ((n int)) -> any (if (= n 0) nil (cons (rs-req) (ten-rs (- n 1)))))
+(def- gates-prog ((r int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 1 1))
+    (if (= r 0) (append (ten-rs 10) (list (list "@close" 0))) (list (list "@close" 0)))))
+(def- mutant-gates () -> int
+  (let ((s (sim/run-all (machine 2 (ag-rows) 8 (lambda ((r int)) -> any (gates-prog r))))))
+    (+ (same (car (code-at s 0 11)) "" "close with generations waiting on go-up succeeds at once")
+      (ok (and (= (sim/Run-jumps s) 0) (clean? s)) "teardown parks go-up with work pending"))))
+(def- store-off ((e any)) -> int
+  (if (equal (car e) 'host-store) (let ((v (nth 1 e))) (if (integerp v) v -1)) -1))
+(def- first-store ((xs any) (off int) (i int)) -> int
+  (cond ((null xs) -1) ((= (store-off (car xs)) off) i) (t (first-store (cdr xs) off (+ i 1)))))
+(def- firsts-ok? ((xs any) (offs any) (cl int)) -> bool
+  (or (null offs)
+    (let ((i (first-store xs (car offs) 0))) (and (>= i 0) (< i cl) (firsts-ok? xs (cdr offs) cl)))))
+;; Sequences must be stored before closed, so a concurrent SYNC cannot see closed=1 with stale sequences. (M1)
+(def- close-order () -> int
+  (let* ((s (sim/run-all (machine 2 (ag-rows) 55 (lambda ((r int)) -> any
+              (cons (req "SHM_CP_PREPARE" '(0 1 1))
+                (if (= r 0) (list (ag-req 5) (list "@hold") (list "@close" 0))
+                  (list (ag-req 5) (ag-req 5) (sync-req) (list "@close" 0))))))))
+         (log0 (sim/call-log (sim/Run-world s) 0)) (cl (first-store log0 (o/ctl 'closed 0) 0))
+         (offs (list (o/close-seq 'ag 0) (o/close-seq 'rs 0) (o/close-seq 'cp-seq 0)
+           (o/close-seq 'puts0 0) (o/close-seq 'puts1 0))))
+    (ok (and (>= cl 0) (firsts-ok? log0 offs cl)) "sequences are stored before closed")))
+;; A failed unlink leaves the segment name orphaned; cleanup-shm removes it by name. (M2)
+(def- cleanup () -> int
+  (let* ((s (sim/run-all (with-fault (machine 2 (ag-rows) 34 (lambda ((r int)) -> any
+              (cons (req "SHM_CP_PREPARE" '(0 1 1)) (list (ag-req 5) (list "@close" 0))))) 0 'shm-unlink 1 1)))
+         (w (sim/Run-world s)) (rt (get (sim/Run-rts s) 0))
+         (name (car (map-keys (get w 'segs))))
+         (bad (setup/cleanup-shm! (sim/make-Sim 0) rt "/alien-dma-evil/x" 'main))
+         (good (setup/cleanup-shm! (sim/make-Sim 0) rt name 'main)))
+    (+ (same (sim/shm-names w) 1 "a failed unlink leaves the segment name behind")
+      (same (t/Out-code bad) "ERR_INVALID_ARG" "cleanup-shm refuses a name outside the prefix")
+      (same (t/Out-code good) "" "cleanup-shm removes the orphaned segment")
+      (same (sim/shm-names (t/Rt-cookie (t/Out-rt good))) 0 "no segment name survives cleanup"))))
+;; Three ranks, rank 0 closes behind the other two and rank 1 closes after rank 2 would sync.
+;; Rank 2 holds after PREPARE, so rank 1 closes before rank 2 syncs and rank 2 must still abort.
+;; Rank 0 never uploads, so every sync of the other two must abort. Over 210 random stream
+;; orders, rank 2 must still abort; a shared close record would hide rank 0. (H1)
+(def- h1a-prog ((r int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 1 1))
+    (cond ((= r 0) (list (list "@close" 0)))
+      ((= r 1) (list (ag-req 5) (sync-req) (list "@close" 0)))
+      (t (cons (list "@hold") (list (ag-req 5) (sync-req) (list "@close" 0)))))))
+(def- h1a-one ((seed int)) -> int
+  (let ((s (sim/run-all (machine 3 '((1 16 0) (5 48 0)) seed (lambda ((r int)) -> any (h1a-prog r))))))
+    (+ (same (code-at s 1 2) '("ERR_DIST_GROUP_ABORTED" 6)
+        (cat "rank 1 sync aborts after rank 0 closed seed " (str seed)))
+      (same (code-at s 2 2) '("ERR_DIST_GROUP_ABORTED" 6) (cat "rank 2 aborts after rank 1 seed " (str seed)))
+      (ok (clean? s) (cat "all closed ranks free everything seed " (str seed))))))
+(def- h1a-trials ((k int)) -> int (if (= k 210) 0 (+ (h1a-one k) (h1a-trials (+ k 1)))))
+(def- peer-close-3rank () -> int (h1a-trials 0))
+;; Three ranks, rank 0 closes with its upload in flight. Over 210 random orders, ranks 1 and 2 never report
+;; success over stale bytes: an abort is fine, a success must hold the exact gathered bytes. (H1)
+(def- h1b-rows () -> any '((1 16 0) (5 48 0)))
+(def- h1b-prog ((r int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 1 1))
+    (append (around r 0 4 nil 1 5 48 "SHM_DMA_AG_ASYNC" nil)
+      (if (= r 0) (list (list "@close" 0)) (list (sync-req) (list "@close" 0))))))
+(def- gathered3 () -> str (cat (data 0 0 4 nil) (cat (data 1 0 4 nil) (data 2 0 4 nil))))
+(def- h1b-good? ((s sim/Run) (r int)) -> bool
+  (let ((code (car (code-at s r 2))))
+    (or (equal code "ERR_DIST_GROUP_ABORTED")
+      (and (equal code "") (equal (sim/kept s (cat (str r) "/0")) (gathered3))))))
+(def- h1b-one ((seed int)) -> int
+  (let ((s (sim/run-all (machine 3 (h1b-rows) seed (lambda ((r int)) -> any (h1b-prog r))))))
+    (+ (ok (h1b-good? s 1) (cat "rank 1 never accepts stale bytes when rank 0 closes early seed " (str seed)))
+      (ok (h1b-good? s 2) (cat "rank 2 never accepts stale bytes when rank 0 closes early seed " (str seed)))
+      (ok (clean? s) (cat "all closed ranks free everything seed " (str seed))))))
+(def- h1b-trials ((k int)) -> int (if (= k 210) 0 (+ (h1b-one k) (h1b-trials (+ k 1)))))
+(def- undrained-upload () -> int (h1b-trials 0))
+;; Three ranks. Rank 0 closes with its session poisoned by a 719 stream query (the context is lost and its
+;; streams stop). Rank 1 prepares then never uploads. Rank 2 does one allgather then syncs. Over 200 random
+;; orders rank 2 sync must abort, never succeed over bytes that never arrived. (H1)
+(def- h1c-prog ((r int)) -> any
+  (cond ((= r 0) (cons (req "SHM_CP_PREPARE" '(0 1 1))
+                     (append (around r 0 4 nil 1 5 48 "SHM_DMA_AG_ASYNC" nil) (list (list "@close" 0)))))
+    ((= r 1) (list (req "SHM_CP_PREPARE" '(0 1 1)) (list "@hold")))
+    (t (cons (req "SHM_CP_PREPARE" '(0 1 1))
+         (append (around r 0 4 nil 1 5 48 "SHM_DMA_AG_ASYNC" nil)
+           (list (list "@hold") (sync-req) (list "@close" 0)))))))
+(def- h1c-one ((seed int)) -> int
+  (let* ((s (sim/run-all (with-fault (machine 3 (h1b-rows) seed (lambda ((r int)) -> any (h1c-prog r))) 0 'stream-query 7
+                               719)))
+         (log0 (sim/call-log (sim/Run-world s) 0)) (abort-at (first-tag log0 'abort 0))
+         (closed-at (first-store log0 (o/ctl 'closed 0) 0)))
+    (+ (same (poison-at s 0) 719 (cat "rank 0 is poisoned at close seed " (str seed)))
+      (same (code-at s 2 2) '("ERR_DIST_GROUP_ABORTED" 6)
+        (cat "rank 2 sync aborts after poisoned close seed " (str seed)))
+      (same (car (code-at s 0 2)) "ERR_SESSION_POISONED"
+        (cat "poisoned close reports the lost context seed " (str seed)))
+      ;; The abort call precedes the close record, so the peer gates that open after it cannot win. (L1 H1)
+      (ok (and (>= abort-at 0) (>= closed-at 0) (< abort-at closed-at))
+        (cat "abort precedes mark-closed seed " (str seed))))))
+(def- h1c-trials ((k int)) -> int (if (= k 200) 0 (+ (h1c-one k) (h1c-trials (+ k 1)))))
+(def- poisoned-close () -> int (h1c-trials 0))
+;; Three ranks. Rank 0 closes with its upload stuck past the deadline, so the drain times out. Rank 1 prepares
+;; then never uploads. Rank 2 does one allgather then syncs. Over 100 random orders rank 2 sync must abort,
+;; never succeed over bytes that never arrived. (H1)
+(def- h1d-prog ((r int)) -> any
+  (cond ((= r 0) (cons (req "SHM_CP_PREPARE" '(0 1 1))
+                     (append (around r 0 4 nil 1 5 48 "SHM_DMA_AG_ASYNC" nil) (list (list "@close" 0)))))
+    ((= r 1) (list (req "SHM_CP_PREPARE" '(0 1 1)) (list "@hold")))
+    (t (cons (req "SHM_CP_PREPARE" '(0 1 1))
+         (append (around r 0 4 nil 1 5 48 "SHM_DMA_AG_ASYNC" nil)
+           (list (list "@hold") (sync-req) (list "@close" 0)))))))
+(def- h1d-one ((seed int)) -> int
+  (let* ((rts-hold (put (put (put (map) 0 (rank-rt 0 3 10 (good-env) (h1b-rows)))
+                               1 (rank-rt 1 3 10 (good-env) (h1b-rows)))
+                             2 (rank-rt 2 3 25 (good-env) (h1b-rows))))
+         (s (sim/run-all (sim/start (sim/new-world 3) rts-hold
+                           (progs 0 3 (lambda ((r int)) -> any (h1d-prog r))) seed 1000000))))
+    (+ (same (code-at s 0 2) '("ERR_SESSION_POISONED" 600) (cat "drain timeout poisons the closer seed " (str seed)))
+      (same (code-at s 2 2) '("ERR_DIST_GROUP_ABORTED" 6)
+        (cat "rank 2 sync aborts after timed out close seed " (str seed))))))
+(def- h1d-trials ((k int)) -> int (if (= k 100) 0 (+ (h1d-one k) (h1d-trials (+ k 1)))))
+(def- timedout-close () -> int (h1d-trials 0))
+;; Every abort call fails on a poisoned close (719) and on a timed out drain (600): closed=2 must
+;; still abort rank 2 with zero stale successes, even though the communicator never goes dead. (H1)
+(def- aborted-call? ((s sim/Run)) -> bool
+  (and (>= (first-tag (sim/call-log (sim/Run-world s) 0) 'abort 0) 0)
+       (null (get (sim/Run-world s) 'dead))))
+(def- with-dead-aborts ((s sim/Run)) -> sim/Run
+  (with-fault (with-fault (with-fault (with-fault (with-fault (with-fault s 0 'abort 1 1) 0 'abort 2 1) 0 'abort 3 1)
+                                                     2 'abort 1 1) 2 'abort 2 1) 2 'abort 3 1))
+(def- h1c-abortfail () -> int
+  (let ((s (sim/run-all (with-dead-aborts (with-fault
+                          (machine 3 (h1b-rows) 0 (lambda ((r int)) -> any (h1c-prog r))) 0 'stream-query 7 719)))))
+    (+ (same (poison-at s 0) 719 "rank 0 is poisoned at close with a failed abort")
+      (ok (aborted-call? s) "the abort call was made and it failed")
+      (same (code-at s 2 2) '("ERR_DIST_GROUP_ABORTED" 6)
+        "rank 2 sync aborts on closed=2 after a failed abort")
+      (same (sim/shm-names (sim/Run-world s)) 0 "segment names are freed with a failed abort"))))
+(def- h1d-abortfail () -> int
+  (let* ((rts-hold (put (put (put (map) 0 (rank-rt 0 3 10 (good-env) (h1b-rows)))
+                             1 (rank-rt 1 3 10 (good-env) (h1b-rows)))
+                           2 (rank-rt 2 3 25 (good-env) (h1b-rows))))
+         (s (sim/run-all (with-dead-aborts (sim/start (sim/new-world 3) rts-hold
+                                 (progs 0 3 (lambda ((r int)) -> any (h1d-prog r))) 0 1000000)))))
+    (+ (same (code-at s 0 2) '("ERR_SESSION_POISONED" 600) "drain timeout poisons the closer with a failed abort")
+      (ok (aborted-call? s) "the abort call was made and it failed")
+      (same (code-at s 2 2) '("ERR_DIST_GROUP_ABORTED" 6)
+        "rank 2 sync aborts on closed=2 after a failed abort")
+      (same (sim/shm-names (sim/Run-world s)) 0 "segment names are freed with a failed abort"))))
+;; Rank 1 sends one dKV, syncs and closes; rank 0 receives after seeing the close. Over 20 seeds the receive and
+;; both syncs succeed with the exact bytes. (M1)
+(def- oneway-fill () -> str (data 1 0 16 nil))
+(def- oneway-prog ((r int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 128 128))
+    (if (= r 1)
+      (list (list "@fill" (h 10) (oneway-fill) 1) (list "@fill" (h 11) (oneway-fill) 1)
+            (req "SHM_CP_DKV_PUT" (list 0 0 1 1 0 2 (h 10) (h 11))) (sync-req) (list "@close" 0))
+      (list (req "SHM_CP_DKV_START" '(0 1 16)) (req "SHM_CP_DKV_GET" (list 0 0 0 2 (h 12) (h 13)))
+            (list "@hold") (sync-req) (list "@close" 0)))))
+(def- oneway-data? ((s sim/Run)) -> bool
+  (and (equal (sim/read-tensor (sim/Run-world s) 0 12 64) (oneway-fill))
+       (equal (sim/read-tensor (sim/Run-world s) 0 13 64) (oneway-fill))))
+(def- oneway-one ((k int)) -> int
+  (let ((s (sim/run-all (machine 2 (cp-slots 20) (+ 700 k) (lambda ((r int)) -> any (oneway-prog r))))))
+    (+ (same (code-at s 0 3) '("" 0) (cat "one-way receive sync succeeds seed " (str (+ 700 k))))
+      (same (code-at s 1 2) '("" 0) (cat "one-way sender sync succeeds seed " (str (+ 700 k))))
+      (ok (oneway-data? s) (cat "one-way receive holds the sent bytes seed " (str (+ 700 k))))
+      (same (sim/Run-jumps s) 0 (cat "one-way receive needs no clock jump seed " (str (+ 700 k))))
+      (ok (clean? s) (cat "one-way receive frees everything seed " (str (+ 700 k)))))))
+(def- oneway-trials ((k int)) -> int (if (= k 20) 0 (+ (oneway-one k) (oneway-trials (+ k 1)))))
+(def- oneway-receive () -> int (oneway-trials 0))
+;; The close record scan must cover every rank and every sequence. The closer is the last rank (rank 1 of 2)
+;; and the waiter syncs ahead of it in one sequence only. Dropping the last rank or one sequence comparison
+;; must turn the abort into a timeout or a stale success. The receive need replaces the generation check, so an
+;; unsent receive aborts at once with no clock jump. (L1 M1)
+(def- l1-ag-prog ((r int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 1 1))
+    (if (= r 0) (list (ag-req 5) (ag-req 5) (list "@hold") (sync-req) (list "@close" 0))
+      (list (ag-req 5) (list "@close" 0)))))
+(def- l1-ag-one ((seed int)) -> int
+  (let ((s (sim/run-all (machine 2 (ag-rows) seed (lambda ((r int)) -> any (l1-ag-prog r))))))
+    (same (code-at s 0 3) '("ERR_DIST_GROUP_ABORTED" 6)
+      (cat "sync aborts behind last rank close seed " (str seed)))))
+(def- l1-ag-trials ((k int)) -> int (if (= k 20) 0 (+ (l1-ag-one k) (l1-ag-trials (+ k 1)))))
+(def- closed-last-rank () -> int (l1-ag-trials 0))
+(def- l1-rs-prog ((r int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 1 1))
+    (if (= r 0) (list (rs-req) (list "@hold") (sync-req) (list "@close" 0))
+      (list (list "@close" 0)))))
+(def- l1-rs-one ((seed int)) -> int
+  (let ((s (sim/run-all (machine 2 (ag-rows) seed (lambda ((r int)) -> any (l1-rs-prog r))))))
+    (same (code-at s 0 2) '("ERR_DIST_GROUP_ABORTED" 6) (cat "sync aborts behind rs close seed " (str seed)))))
+(def- l1-rs-trials ((k int)) -> int (if (= k 20) 0 (+ (l1-rs-one k) (l1-rs-trials (+ k 1)))))
+(def- closed-rs () -> int (l1-rs-trials 0))
+(def- l1-cpseq-prog ((r int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 128 128))
+    (if (= r 0) (list (req "SHM_CP_DKV_PUT" (list 0 1 1 0 0 4 (h 10) (h 11) (h 12) (h 13)))
+                     (list "@hold") (sync-req) (list "@close" 0))
+      (list (list "@close" 0)))))
+(def- l1-cpseq-one ((seed int)) -> int
+  (let ((s (sim/run-all (machine 2 (cp-slots 20) seed (lambda ((r int)) -> any (l1-cpseq-prog r))))))
+    (same (code-at s 0 2) '("" 0) (cat "sync succeeds behind cp-seq close seed " (str seed)))))
+(def- l1-cpseq-trials ((k int)) -> int (if (= k 20) 0 (+ (l1-cpseq-one k) (l1-cpseq-trials (+ k 1)))))
+(def- closed-cpseq () -> int (l1-cpseq-trials 0))
+(def- l1-need-prog ((r int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 128 128))
+    (if (= r 0) (list (req "SHM_CP_DKV_START" '(0 1 16)) (list "@hold") (sync-req) (list "@close" 0))
+      (list (list "@close" 0)))))
+(def- l1-need-one ((seed int)) -> int
+  (let ((s (sim/run-all (machine 2 (cp-slots 20) seed (lambda ((r int)) -> any (l1-need-prog r))))))
+    (+ (same (code-at s 0 2) '("ERR_DIST_GROUP_ABORTED" 6) (cat "sync aborts behind need close seed " (str seed)))
+      (same (sim/Run-jumps s) 0 (cat "unsent receive aborts at once seed " (str seed)))
+      (ok (clean? s) (cat "unsent receive frees everything seed " (str seed))))))
+(def- l1-need-trials ((k int)) -> int (if (= k 20) 0 (+ (l1-need-one k) (l1-need-trials (+ k 1)))))
+(def- closed-need () -> int (l1-need-trials 0))
+(def- l1-puts-prog ((r int) (slot int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 128 128))
+    (if (= r 0) (list (req "SHM_CP_KV_PUT" (list 0 slot 1 0 2 (h 10) (h 11)))
+                     (list "@hold") (sync-req) (list "@close" 0))
+      (list (list "@close" 0)))))
+(def- l1-puts-one ((seed int) (slot int)) -> int
+  (let ((s (sim/run-all (machine 2 (cp-slots 20) seed (lambda ((r int)) -> any (l1-puts-prog r slot))))))
+    (same (code-at s 0 2) '("ERR_DIST_GROUP_ABORTED" 6)
+      (cat "sync aborts behind puts close slot " (str slot) " seed " (str seed)))))
+(def- l1-puts-trials ((k int) (slot int)) -> int (if (= k 20) 0 (+ (l1-puts-one k slot) (l1-puts-trials (+ k 1) slot))))
+(def- closed-puts () -> int (+ (l1-puts-trials 0 0) (l1-puts-trials 0 1)))
+(def- closed-scan-guard () -> int
+  (+ (closed-last-rank) (closed-rs) (closed-cpseq) (closed-need) (closed-puts)))
+;; Three ranks. Rank 1 sends one dKV to rank 0 and both sync, while rank 2 idle closes first. Both syncs
+;; succeed with the exact bytes over 20 seeds. (M1)
+(def- idle3-prog ((r int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 128 128))
+    (cond ((= r 0) (list (req "SHM_CP_DKV_START" '(0 1 16)) (req "SHM_CP_DKV_GET" (list 0 0 0 2 (h 12) (h 13)))
+                         (list "@hold") (sync-req) (list "@close" 0)))
+      ((= r 1) (list (list "@fill" (h 10) (oneway-fill) 1) (list "@fill" (h 11) (oneway-fill) 1)
+                     (req "SHM_CP_DKV_PUT" (list 0 0 1 1 0 2 (h 10) (h 11))) (list "@hold") (sync-req)
+                     (list "@close" 0)))
+      (t (list (list "@close" 0))))))
+(def- idle3-one ((k int)) -> int
+  (let ((s (sim/run-all (machine 3 (cp-slots 20) (+ 800 k) (lambda ((r int)) -> any (idle3-prog r))))))
+    (+ (same (code-at s 0 3) '("" 0) (cat "idle closer: receiver sync succeeds seed " (str (+ 800 k))))
+      (same (code-at s 1 2) '("" 0) (cat "idle closer: sender sync succeeds seed " (str (+ 800 k))))
+      (ok (oneway-data? s) (cat "idle closer: receive holds the sent bytes seed " (str (+ 800 k))))
+      (same (sim/Run-jumps s) 0 (cat "idle closer: no clock jump seed " (str (+ 800 k))))
+      (ok (clean? s) (cat "idle closer: frees everything seed " (str (+ 800 k)))))))
+(def- idle3-trials ((k int)) -> int (if (= k 20) 0 (+ (idle3-one k) (idle3-trials (+ k 1)))))
+(def- idle-closer () -> int (idle3-trials 0))
+;; Three ranks. The receiver asks for two steps but only step 1 comes. Every other rank has closed below the
+;; need, so the sync aborts at once with no clock jump over 20 seeds. (M1)
+(def- short2-prog ((r int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 128 128))
+    (cond ((= r 0) (list (req "SHM_CP_DKV_START" '(0 2 16)) (list "@hold") (sync-req) (list "@close" 0)))
+      ((= r 1) (list (list "@fill" (h 10) (oneway-fill) 1) (list "@fill" (h 11) (oneway-fill) 1)
+                     (req "SHM_CP_DKV_PUT" (list 0 0 1 1 0 2 (h 10) (h 11))) (list "@close" 0)))
+      (t (list (list "@close" 0))))))
+(def- short2-one ((k int)) -> int
+  (let ((s (sim/run-all (machine 3 (cp-slots 20) (+ 820 k) (lambda ((r int)) -> any (short2-prog r))))))
+    (+ (same (code-at s 0 2) '("ERR_DIST_GROUP_ABORTED" 6)
+        (cat "two steps, one arrives: sync aborts at once seed " (str (+ 820 k))))
+      (same (sim/Run-jumps s) 0 (cat "two steps, one arrives: no clock jump seed " (str (+ 820 k))))
+      (ok (clean? s) (cat "two steps, one arrives: frees everything seed " (str (+ 820 k)))))))
+(def- short2-trials ((k int)) -> int (if (= k 20) 0 (+ (short2-one k) (short2-trials (+ k 1)))))
+(def- short-step2 () -> int (short2-trials 0))
+;; Three ranks. The receiver starts two steps then one step, so the need stays at two. Only step 1 comes, so
+;; the sync aborts at once with no clock jump over 20 seeds. (M1)
+(def- needmax-prog ((r int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 128 128))
+    (cond ((= r 0) (list (req "SHM_CP_DKV_START" '(0 2 16)) (req "SHM_CP_DKV_START" '(0 1 16))
+                         (list "@hold") (sync-req) (list "@close" 0)))
+      ((= r 1) (list (list "@fill" (h 10) (oneway-fill) 1) (list "@fill" (h 11) (oneway-fill) 1)
+                     (req "SHM_CP_DKV_PUT" (list 0 0 1 1 0 2 (h 10) (h 11))) (list "@close" 0)))
+      (t (list (list "@close" 0))))))
+(def- needmax-one ((k int)) -> int
+  (let ((s (sim/run-all (machine 3 (cp-slots 20) (+ 840 k) (lambda ((r int)) -> any (needmax-prog r))))))
+    (+ (same (code-at s 0 3) '("ERR_DIST_GROUP_ABORTED" 6)
+        (cat "starts of 2 then 1: sync aborts at once seed " (str (+ 840 k))))
+      (same (sim/Run-jumps s) 0 (cat "starts of 2 then 1: no clock jump seed " (str (+ 840 k))))
+      (ok (clean? s) (cat "starts of 2 then 1: frees everything seed " (str (+ 840 k)))))))
+(def- needmax-trials ((k int)) -> int (if (= k 20) 0 (+ (needmax-one k) (needmax-trials (+ k 1)))))
+(def- need-max () -> int (needmax-trials 0))
+;; Three ranks. Rank 1 brings step 1 and closes, while rank 2 brings step 2 later. Both syncs succeed over
+;; 20 seeds: one rank closed below the need never aborts while another rank meets it. The two steps carry
+;; different values, so taking step 1 twice gives a wrong sum. (M1)
+(def- split2-prog ((r int)) -> any
+  (cons (req "SHM_CP_PREPARE" '(0 128 128))
+    (cond ((= r 0) (list (req "SHM_CP_DKV_START" '(0 2 16)) (req "SHM_CP_DKV_GET" (list 0 0 0 2 (h 12) (h 13)))
+                         (list "@hold") (sync-req) (list "@close" 0)))
+      ((= r 1) (list (list "@fill" (h 10) (data 0 5 16 nil) 1) (list "@fill" (h 11) (data 0 6 16 nil) 1)
+                     (req "SHM_CP_DKV_PUT" (list 0 0 1 1 0 2 (h 10) (h 11))) (list "@close" 0)))
+      (t (list (list "@fill" (h 10) (data 1 5 16 nil) 1) (list "@fill" (h 11) (data 1 6 16 nil) 1)
+               (req "SHM_CP_DKV_PUT" (list 0 1 1 1 0 2 (h 10) (h 11))) (list "@hold")
+               (req "SHM_CP_DKV_PUT" (list 0 0 2 1 0 2 (h 10) (h 11))) (sync-req) (list "@close" 0))))))
+(def- split2-data? ((s sim/Run)) -> bool
+  (and (equal (sim/read-tensor (sim/Run-world s) 0 12 64) (reduced 2 5 0 16 nil nil))
+       (equal (sim/read-tensor (sim/Run-world s) 0 13 64) (reduced 2 6 0 16 nil nil))))
+(def- split2-one ((k int)) -> int
+  (let ((s (sim/run-all (machine 3 (cp-slots 20) (+ 860 k) (lambda ((r int)) -> any (split2-prog r))))))
+    (+ (same (code-at s 0 3) '("" 0) (cat "split steps: receiver sync succeeds seed " (str (+ 860 k))))
+      (same (code-at s 2 3) '("" 0) (cat "split steps: later sender sync succeeds seed " (str (+ 860 k))))
+      (ok (split2-data? s) (cat "split steps: receive holds the sum of both steps seed " (str (+ 860 k))))
+      (same (sim/Run-jumps s) 0 (cat "split steps: no clock jump seed " (str (+ 860 k))))
+      (ok (clean? s) (cat "split steps: frees everything seed " (str (+ 860 k)))))))
+(def- split2-trials ((k int)) -> int (if (= k 20) 0 (+ (split2-one k) (split2-trials (+ k 1)))))
+(def- split-step2 () -> int (split2-trials 0))
+;; Three ranks. Rank 1 brought the step, rank 2 was idle, and both closed before rank 0 syncs: the best count
+;; decides, not the last one read. (L1)
+(def- best-prog ((r int)) -> any
+  (cond ((= r 0) (oneway-prog 0))
+    ((= r 1) (list (req "SHM_CP_PREPARE" '(0 128 128)) (list "@fill" (h 10) (oneway-fill) 1)
+                   (list "@fill" (h 11) (oneway-fill) 1)
+                   (req "SHM_CP_DKV_PUT" (list 0 0 1 1 0 2 (h 10) (h 11))) (list "@close" 0)))
+    (t (list (req "SHM_CP_PREPARE" '(0 128 128)) (list "@close" 0)))))
+(def- best-one ((k int)) -> int
+  (let ((s (sim/run-all (machine 3 (cp-slots 20) (+ 900 k) (lambda ((r int)) -> any (best-prog r))))))
+    (+ (same (code-at s 0 3) '("" 0) (cat "both closed: receiver sync succeeds seed " (str (+ 900 k))))
+      (ok (oneway-data? s) (cat "both closed: receive holds the sent bytes seed " (str (+ 900 k)))))))
+(def- best-trials ((k int)) -> int (if (= k 20) 0 (+ (best-one k) (best-trials (+ k 1)))))
+(def- best-count () -> int (best-trials 0))
+;; Three ranks. An upload error that does not lose the context stops rank 2's lane, and every abort call fails.
+;; The drain is clean, but the close still marks closed=2, so rank 0 aborts. (M1)
+(def- lane-prog ((r int)) -> any
+  (if (< r 2) (best-prog r)
+    (list (req "SHM_CP_PREPARE" '(0 128 128)) (req "SHM_CP_DKV_PUT" (list 0 1 1 1 0 2 (h 10) (h 11)))
+          (list "@close" 0))))
+;; True when rank r's last abort call comes after its last stream query, so the close made it after the drain.
+(def- abort-last? ((s sim/Run) (r int)) -> bool
+  (let* ((xs (reverse (sim/call-log (sim/Run-world s) r))) (a (first-tag xs 'abort 0)))
+    (and (>= a 0) (< a (first-tag xs 'stream-query 0)))))
+(def- lane-one ((k int)) -> int
+  (let* ((s (sim/run-all (with-fault (with-fault (with-fault (with-fault
+                           (machine 3 (cp-slots 20) (+ 920 k) (lambda ((r int)) -> any (lane-prog r)))
+                           2 'upload 1 1) 2 'abort 1 1) 2 'abort 2 1) 2 'abort 3 1)))
+         (closed (sim/counter-at (sim/Run-world s) 1 (o/ctl 'closed 2))))
+    (+ (same (poison-at s 2) 0 (cat "lane fault: the context is alive seed " (str (+ 920 k))))
+      (ok (abort-last? s 2) (cat "lane fault: the close aborts again after its drain seed " (str (+ 920 k))))
+      (same closed 2 (cat "lane fault: close marks closed=2 seed " (str (+ 920 k))))
+      (same (code-at s 0 3) '("ERR_DIST_GROUP_ABORTED" 6) (cat "lane fault: rank 0 sync aborts seed " (str (+ 920 k)))))))
+(def- lane-trials ((k int)) -> int (if (= k 20) 0 (+ (lane-one k) (lane-trials (+ k 1)))))
+(def- lane-close () -> int (lane-trials 0))
+;; Three ranks. Rank 0 is poisoned by a 719 before its close, and every abort call fails. The close still
+;; marks closed=2 with the real sequences, so rank 2 aborts with zero stale successes over 20 seeds. (H1)
+(def- early719-prog ((r int)) -> any
+  (cond ((= r 0) (cons (req "SHM_CP_PREPARE" '(0 1 1)) (list (ag-req 5) (ag-req 5) (list "@close" 0))))
+    ((= r 1) (list (req "SHM_CP_PREPARE" '(0 1 1)) (list "@hold")))
+    (t (cons (req "SHM_CP_PREPARE" '(0 1 1)) (list (ag-req 5) (list "@hold") (sync-req) (list "@close" 0))))))
+(def- early719-one ((k int)) -> int
+  (let* ((s (sim/run-all (with-dead-aborts (with-fault
+                          (machine 3 (h1b-rows) (+ 880 k) (lambda ((r int)) -> any (early719-prog r))) 0
+                          'upload 2 719))))
+         (closed (sim/counter-at (sim/Run-world s) 1 1088)))
+    (+ (same (poison-at s 0) 719 (cat "early 719 poisons rank 0 before close seed " (str (+ 880 k))))
+      (same (code-at s 2 2) '("ERR_DIST_GROUP_ABORTED" 6)
+        (cat "early 719: rank 2 sync aborts on closed=2 seed " (str (+ 880 k))))
+      (same closed 2 (cat "early 719: close marks closed=2 seed " (str (+ 880 k))))
+      (ok (aborted-call? s) (cat "early 719: the abort call was made and it failed seed " (str (+ 880 k))))
+      (same (sim/shm-names (sim/Run-world s)) 0
+        (cat "early 719: segment names are freed seed " (str (+ 880 k)))))))
+(def- early719-trials ((k int)) -> int (if (= k 20) 0 (+ (early719-one k) (early719-trials (+ k 1)))))
+(def- early-poison () -> int (early719-trials 0))
+(def- lane-faults () -> int
+  (+ (worker-after-fault nil) (worker-after-fault t) (stale-gates)
+    (lost-event (req "SHM_DMA_AG_ASYNC" (list 0 (h 1) (h 5) 1 0)) "allgather")
+    (lost-event (req "SHM_DMA_RS_ASYNC" (list 0 (h 3) (h 4) 1 0)) "reduce-scatter")
+    (lost-event (req "SHM_CP_KV_PUT" (list 0 0 1 0 1 (h 1))) "KV put") (lost-prepare)))
+
+;; ---- capture ----
+
+(def- each-verb () -> any
+  (list (ag-req 2) (req "SHM_DMA_RS_ASYNC" (list 0 (h 3) (h 4) 0 0))
+    (req "SHM_DMA_AR_ASYNC" (list 0 (h 1) (h 1) "sum" 0 0)) (sync-req) (req "SHM_CP_PREPARE" '(0 1 1))
+    (req "SHM_CP_KV_PUT" (list 0 0 0 0 1 (h 1))) (req "SHM_CP_KV_GET" (list 0 1 0 0 0 1 (h 1)))
+    (req "SHM_CP_KV_DONE" '(0 0)) (req "SHM_CP_DKV_START" '(0 1 1))
+    (req "SHM_CP_DKV_PUT" (list 0 1 1 0 0 2 (h 1) (h 2))) (req "SHM_CP_DKV_GET" (list 0 0 0 2 (h 1) (h 2)))))
+(def- only-codes ((s sim/Run) (r int) (i i64) (n i64) (want any)) -> bool
+  (or (= i n) (and (equal (code-at s r i) want) (only-codes s r (fx+ i 1) n want))))
+(def- only-queries ((xs any) (n i64)) -> bool
+  (or (= n 0) (and (eq (car (car xs)) 'capture-state) (only-queries (cdr xs) (fx- n 1)))))
+;; The driver is asked on every request. A captured stream refuses all verbs and the close before any other call, and
+;; the same requests work once the capture has ended.
+(def- captures () -> int
+  (let* ((rows '((1 16 0) (2 32 0) (3 32 0) (4 16 0))) (tail (list (ag-req 2) (sync-req) (list "@close" 0)))
+         (s (sim/run-all (machine 2 rows 21 (lambda ((r int)) -> any
+              (if (= r 1) tail (append (list (list "@capture" 1))
+                                 (append (each-verb) (append (list (list "@close" 0) (list "@capture" 0)) tail))))))))
+         (late (sim/run-all (machine 2 rows 22
+                              (lambda ((r int)) -> any (if (= r 1) tail
+                                                         (append (list (ag-req 2) (list "@capture" 1))
+                                                           (append (each-verb) (cons (list "@capture" 0)
+                                                                                 (cdr tail)))))))))
+         (odd (sim/run-all (with-fault (with-fault
+                                         (machine 2 rows 23 (lambda ((r int)) -> any
+                                                              (cons (sync-req) (cons (sync-req) tail)))) 0
+                                         'capture-state 1 900) 0 'capture-state 2 1))))
+    (+ (ok (only-codes s 0 0 12 '("ERR_CAPTURE" 900))
+         "a live capture refuses all eleven verbs and the close with 900")
+      (same (msg-at s 0 0) "SHM_DMA_AG_ASYNC cannot run during CUDA Graph capture" "a capture refusal names the verb (text is the same as rt_dist_shm_dma.h)")
+      (ok (only-queries (sim/call-log (sim/Run-world s) 0) 12)
+        "a refused request makes no call but the capture query")
+      (ok (and (only-codes s 0 12 15 '("" 0)) (clean? s) (= (poison-at s 0) 0) (= (sim/Run-jumps s) 0))
+        "the session works after the capture")
+      (ok (and (only-codes late 0 1 12 '("ERR_CAPTURE" 900)) (only-codes late 0 12 14 '("" 0)) (clean? late))
+        "a capture on a ready channel changes nothing")
+      (same (list (code-at odd 0 0) (code-at odd 0 1) (poison-at odd 0)) '(("ERR_CAPTURE" 900) ("ERR_CUDA" 1) 0)
+        "status 900 of the query is a capture, another error is not")
+      (ok (and (only-codes odd 0 2 5 '("" 0)) (clean? odd)) "a failed capture query changes nothing"))))
+
+;; ---- guards ----
+
+;; A driver that must never be called.
+(struct Never (why str))
+(impl (t/XferDriver Never !pure)
+  (def cuda-op ((d Never) (c any) (op t/CudaOp)) -> t/Reply
+    (error (cat "[FAIL] dist_shm_dma_xfer: CUDA call " (Never-why d))))
+  (def os-op ((d Never) (c any) (op t/OsOp)) -> t/Reply
+    (error (cat "[FAIL] dist_shm_dma_xfer: OS call " (Never-why d))))
+  (def net-op ((d Never) (c any) (op t/NetOp)) -> t/Reply
+    (error (cat "[FAIL] dist_shm_dma_xfer: transport call " (Never-why d))))
+  (def host-op ((d Never) (c any) (op t/HostOp)) -> t/Reply
+    (error (cat "[FAIL] dist_shm_dma_xfer: host call " (Never-why d)))))
+(def- refuse-all ((rt t/Rt) (xs any) (why str) (want any)) -> int
+  (if (null xs) 0
+    (let ((r (x/dispatch! (make-Never why) rt (car (car xs)) (cdr (car xs)))))
+      (+ (same (list (t/Out-code r) (t/Out-status r)) want (cat (car (car xs)) " is refused " why))
+        (refuse-all rt (cdr xs) why want)))))
+;; One request against a machine of one rank that is asked only for its capture state.
+(def- ask ((rt t/Rt) (q any)) -> t/Out
+  (x/dispatch! (sim/make-Sim 0) (t/Rt-with-cookie rt (sim/new-world 1)) (car q) (cdr q)))
+(def- asked ((rt t/Rt) (q any) (want any) (label str)) -> int
+  (let ((r (ask rt q))) (+ (same (list (t/Out-code r) (t/Out-msg r)) want label)
+                          (ok (null (cdr (sim/call-log (t/Rt-cookie (t/Out-rt r)) 0)))
+                            (cat label ", before any call")))))
+(def- with-tensor ((rt t/Rt) (i int) (x t/Tensor)) -> t/Rt
+  (let ((s (t/Rt-sess rt))) (t/Rt-with-sess rt
+                              (t/make-Sess (t/Sess-id s) t 0 (t/Sess-stream s) (t/Sess-env s)
+                                (put (t/Sess-tensors s) i x) (t/Sess-events s)))))
+(def- sess-like ((id int) (cuda bool) (env t/Env)) -> t/Sess
+  (t/make-Sess id cuda 0 (sim/compute-of 0) env (map) (event-map 63)))
+(def- with-event ((rt t/Rt) (id int)) -> t/Rt
+  (let ((s (t/Rt-sess rt))) (t/Rt-with-sess rt
+                              (t/make-Sess (t/Sess-id s) t 0 (t/Sess-stream s) (t/Sess-env s) (t/Sess-tensors s)
+                                (put (t/Sess-events s) id 77)))))
+(def- guards () -> int
+  (let* ((rt (rank-rt 0 2 10 (good-env) (ag-rows))) (ag (ag-req 2)) (last 18446744073709551600))
+    (+ (refuse-all (t/poison! rt 719) (each-verb) "on a poisoned session" '("ERR_SESSION_POISONED" 719))
+      (refuse-all (t/Rt-with-sess rt (sess-like 1 nil (good-env))) (list ag (req "SHM_CP_PREPARE" '(0 1 1)))
+        "without CUDA" '("ERR_NO_CUDA" 0))
+      (same (t/Out-code (x/dispatch! (make-Never "for a sync without CUDA")
+                          (t/Rt-with-sess rt (sess-like 1 nil (good-env))) "SHM_DMA_SYNC" '("0"))) ""
+        "a sync without CUDA has nothing to wait for")
+      (same (t/Sess-poison (t/Rt-sess (t/poison! (t/poison! rt 700) 719))) 700 "the first fatal error is kept")
+      (asked (t/Rt-with-sess rt (sess-like 1 t (t/make-Env nil nil t nil))) ag
+        '("ERR_INVALID_ARG" "SHM_DMA_AG_ASYNC: requires sm_80 or newer") "an old GPU is refused")
+      (asked (t/Rt-with-sess rt (sess-like 2 t (good-env))) ag
+        '("ERR_INVALID_ARG" "SHM_DMA_AG_ASYNC: pg_id 0 belongs to another session")
+        "another session's group is refused")
+      (asked rt (req "SHM_DMA_AG_ASYNC" (list 1 (h 1) (h 2) 0 0)) '("ERR_INVALID_ARG" "invalid or inactive pg_id 1")
+        "an unknown group is refused")
+      (asked (with-event rt 64) (req "SHM_DMA_AG_ASYNC" (list 0 (h 1) (h 5) 64 0))
+        '("ERR_INVALID_ARG" "invalid wait event id: 64") "event ids end at 63")
+      (asked rt (req "SHM_DMA_AG_ASYNC" (list 0 0 (h 2) 0 0))
+        '("ERR_STALE_HANDLE" "SHM_DMA_AG_ASYNC: stale or non-CUDA handle") "handle zero is no tensor")
+      (asked (with-tensor rt 0 (t/make-Tensor 4096 16 0 t)) (req "SHM_DMA_AG_ASYNC" (list 0 0 (h 2) 0 0))
+        '("ERR_STALE_HANDLE" "SHM_DMA_AG_ASYNC: stale or non-CUDA handle")
+        "handle zero is no tensor even if the table has one")
+      (asked (with-tensor rt (h 1) (t/make-Tensor 0 16 0 t)) ag
+        '("ERR_INVALID_ARG" "SHM_DMA_AG_ASYNC: tensor address out of range") "a null device address is refused")
+      (asked (with-tensor rt (h 1) (t/make-Tensor (+ last 1) 16 0 t)) ag
+        '("ERR_INVALID_ARG" "SHM_DMA_AG_ASYNC: tensor address out of range") "a tensor may not wrap around")
+      (asked (with-tensor (with-tensor rt (h 1) (t/make-Tensor last 16 0 t)) (h 2)
+               (t/make-Tensor (- last 16) 32 0 nil)) ag
+        '("ERR_STALE_HANDLE" "SHM_DMA_AG_ASYNC: stale or non-CUDA handle") "a host tensor is refused")
+      (let* ((s (x/dispatch! (make-Never "for a close") rt "SHM_DMA_SYNC" nil)))
+        (same (t/Out-code s) "ERR_PARSE" "a request that does not parse makes no call"))
+      (same (t/Out-msg (x/close-group! (make-Never "for a foreign close")
+                         (t/Rt-with-sess rt (sess-like 2 t (good-env))) 0))
+        "close: pg_id 0 belongs to another session" "a session cannot close another session's group")
+      (same (t/Out-code (x/close-group! (make-Never "for an unknown close") rt 7)) "ERR_INVALID_ARG"
+        "an unknown group cannot be closed")
+      (same (t/Out-code (x/close-group! (make-Never "for a poisoned close") (t/poison! rt 700) 0)) ""
+        "a poisoned group without a channel closes without any call"))))
+
+;; Channel generations stop below 2^63, as the C counters do.
+(def- used-up () -> int
+  (let* ((s (sim/run-all (machine 2 (ag-rows) 14 (lambda ((r int)) -> any (list (ag-req 5) (sync-req))))))
+         (rt (get (sim/Run-rts s) 0)) (c (chan-at s 0)) (end 9223372036854775807)
+         (at (lambda ((c2 t/Chan) (q any)) -> str
+               (t/Out-msg (x/dispatch! (sim/make-Sim 0) (t/Rt-with-cookie (t/put-chan rt 0 c2) (sim/Run-world s))
+                            (car q) (cdr q)))))
+         (rs (req "SHM_DMA_RS_ASYNC" (list 0 (h 3) (h 4) 0 0))))
+    (+ (same (funcall at (t/Chan-with-ag-seq c end) (ag-req 5)) "SHM_DMA_AG_ASYNC: channel generations are used up"
+         "an allgather stops at generation 2^63 - 1")
+      (same (funcall at (t/Chan-with-ag-seq c (- end 1)) (ag-req 5)) "" "generation 2^63 - 1 is the last allgather")
+      (same (funcall at (t/Chan-with-rs-seq c end) rs) "SHM_DMA_RS_ASYNC: channel generations are used up"
+        "a reduction stops at generation 2^63 - 1")
+      (same (funcall at (t/Chan-with-rs-seq c (- end 1)) rs) "" "generation 2^63 - 1 is the last reduction"))))
+
+(def- attach ((pg int) (comm any) (r int) (w int) (ms int)) -> any
+  (let ((o (t/attach-group (t/new-rt nil (sess-like 1 t (good-env))) pg comm r w ms t)))
+    (if (equal (t/Out-code o) "") (t/Group-timeout (t/Out-value o)) (t/Out-code o))))
+(def- bounds () -> int
+  (let* ((bad "ERR_INVALID_ARG") (rt (rank-rt 0 2 10 (good-env) nil)))
+    (+ (same (attach 0 9 0 2 281474976710655) 281474976710655 "a timeout may use all 48 bits")
+      (same (attach 0 9 0 2 281474976710656) bad "a timeout of 49 bits is refused")
+      (same (list (attach 0 9 0 2 0) (attach 0 9 0 2 -5) (attach 0 9 0 2 1)) '(60000 60000 1)
+        "a timeout of zero or less means 60 s")
+      (same (list (attach 15 9 0 2 1) (attach 16 9 0 2 1) (attach -1 9 0 2 1)) (list 1 bad bad)
+        "group numbers are 0 to 15")
+      (same (list (attach 0 9 255 256 1) (attach 0 9 0 257 1) (attach 0 9 2 2 1) (attach 0 9 -1 2 1)
+              (attach 0 9 0 0 1)) (list 1 bad bad bad bad) "ranks are below a world of at most 256")
+      (same (list (attach 0 (h 0) 0 2 1) (attach 0 -1 0 2 1) (attach 0 0 0 2 1) (attach 0 18446744073709551616 0 2 1))
+        (list 1 1 bad bad) "a communicator is any nonzero 64-bit word")
+      (same (t/Out-code (t/attach-group rt 0 9 0 2 10 t)) bad "a live group number is taken")
+      (same (list (t/word64 -1) (t/word64 (h 0)) (t/word64 -9223372036854775808) (t/word64 18446744073709551615)
+              (t/word64 0)) (list 18446744073709551615 (h 0) (h 0) 18446744073709551615 0)
+        "both spellings of a word are one word")
+      (same (list (t/word64 -9223372036854775809) (t/word64 18446744073709551616) (t/word64 "1") (t/word64 nil))
+        '(nil nil nil nil) "wider values are no words")
+      (same (list (t/null? 0) (t/null? (h 0)) (t/null? 1)) '(t nil nil) "only zero is null")
+      (same (list (t/span? 1 18446744073709551615) (t/span? 2 18446744073709551615) (t/span? 0 1) (t/span? (h 0) 0)
+              (t/span? 5 -1)) '(t nil nil t nil) "a span may end at 2^64")
+      (same (list (t/fd? 0) (t/fd? 2147483647) (t/fd? 2147483648) (t/fd? -1)) '(t t nil nil)
+        "descriptor 0 is valid and -1 is not")
+      (same (list (t/int64? 0) (t/int64? 9223372036854775807) (t/int64? 9223372036854775808) (t/int64? -1))
+        '(t t nil nil) "a count fits a signed 64-bit integer")
+      (used-up))))
+;; Element counts whose bytes reach 2^63 are refused, and one 16-byte vector less is planned.
+(def- plan-limits () -> int
+  (let ((big 2305843009213693952) (kind (lambda ((p any)) -> any (if (integerp p) p (o/Plan-chunks p)))))
+    (+ (same (list (funcall kind (o/reduce-plan 1 0 4 big big nil nil))
+               (funcall kind (o/reduce-plan 2 1 4 big big nil nil))
+               (funcall kind (o/reduce-plan 2 1 2 (* 2 big) (* 2 big) nil nil))) '(-3 -3 -3)
+         "2^63 bytes are too many")
+      (same (funcall kind (o/reduce-plan 2 1 4 (- big 262145) (- big 262145) nil nil)) 8796093022207
+        "the longest reduction leaves room for one chunk")
+      (same (funcall kind (o/reduce-plan 2 1 4 (- big 262144) (- big 262144) nil nil)) -3
+        "one element more is refused")
+      (same (list (funcall kind (o/reduce-plan 2 2 4 9223372036854775807 9223372036854775807
+                                  (cons 9223372036854775803 4) nil))
+              (funcall kind (o/reduce-plan 2 2 4 9223372036854775807 9223372036854775807 (cons 9223372036854775804 4)
+                              nil))) '(-3 -2) "a slice is checked before it is scaled")
+      (same (list (o/ag-dma? 2 4611686018427387888) (o/ag-dma? 2 4611686018427387904) (o/ag-dma? 8 0) (o/ag-dma? 9 16)
+              (o/ag-dma? 1 16) (o/ag-dma? 2 24)) '(t nil nil nil nil nil)
+        "an allgather needs 2 to 8 ranks, whole vectors and an output below 2^63 bytes")
+      (same (list (o/cp-strides 2 17179856896 8192) (o/cp-strides 2 17179856897 8192) (o/cp-strides 2 0 1)
+              (o/cp-strides 8 18446744073709551615 1) (o/cp-strides 9 1 1) (o/cp-strides 1 1 1))
+        '((17179856896 . 8192) nil (4096 . 4096) nil nil nil) "a context-parallel segment holds at most 64 GiB"))))
+
+;; ---- routes, queues and names ----
+
+(def- nccl-calls ((s sim/Run)) -> any (rank0-calls (reverse (get (sim/Run-world s) 'collectives))))
+(def- rank0-calls ((xs any)) -> any
+  (cond ((null xs) nil) ((not (= (car (car xs)) 0)) (rank0-calls (cdr xs)))
+    (t (cons (match (cdr (car xs))
+               ((t/Collective c kind a b n dt mode wait done)
+                (list kind (= c (sim/comm-of)) (- a (sim/tensor-at 0 0)) (- b (sim/tensor-at 0 0)) n dt mode
+                  (- wait (h 0)) (- done (h 0)))) (_ nil)) (rank0-calls (cdr xs))))))
+(def- route-run ((w int) (env t/Env)) -> sim/Run
+  (sim/run-all (sim/start (sim/new-world w)
+                 (rts 0 w 10 env (list (list 1 (* 262144 w) 0) (list 2 (* 262144 w w) 0) (list 100 262144 0)
+                                   (list 101 262272 0)))
+    (progs 0 w (lambda ((r int)) -> any
+                 (list (req "SHM_DMA_AG_ASYNC" (list 0 (h 1) (h 2) 1 2))
+                   (req "SHM_DMA_RS_ASYNC" (list 0 (h 1) (h 100) 3 4))
+                   (req "SHM_DMA_AR_ASYNC" (list 0 (h 100) (h 100) "sum" 5 6))
+      (req "SHM_DMA_AR_ASYNC" (list 0 (h 101) (h 101) "mean" 7 8 16 65536)) (req "SHM_CP_PREPARE" '(0 1 1)) (sync-req)
+                   (list "@close" 0)))) 3 1000000)))
+;; Without a usable segment each request becomes one NCCL call with the same tensors, slice, operator and events.
+(def- routed ((w int) (env t/Env) (label str)) -> int
+  (let* ((s (route-run w env)) (m 1048576) (n (* 65536 w)))
+    (+ (same (nccl-calls s) (list (list 'gather t m (* 2 m) n 0 0 5001 5002)
+                              (list 'scatter t m (* 100 m) 65536 0 0 5003 5004)
+                              (list 'reduce t (* 100 m) (* 100 m) 65536 0 1 5005 5006)
+                              (list 'reduce-slice t (+ (* 101 m) 64) (+ (* 101 m) 64) 65536 0 2 5007 5008))
+         (cat label ": NCCL carries the same requests"))
+      (same (t/Out-value (nth-out s 0 4)) "0" (cat label ": there is no context-parallel segment"))
+      (healthy s label))))
+(def- routes () -> int
+  (+ (routed 9 (good-env) "nine ranks") (routed 1 (good-env) "one rank")
+    (routed 2 (t/make-Env t nil t t) "one hardware queue") (routed 2 (t/make-Env nil t t t) "NVLink peers")
+    (routed 2 (t/make-Env nil nil nil t) "missing driver entry points")
+    (same (nccl-calls (route-run 2 (good-env))) nil "a usable segment needs no NCCL collective")))
+
+(def- fill-queue ((q t/Queue) (n int)) -> int
+  (let ((next (lane/push-job q (t/CpJob n 1 1 0 1)))) (if (null next) n (fill-queue next (+ n 1)))))
+(def- many ((n int)) -> any (if (= n 0) nil (cons (req "SHM_DMA_RS_ASYNC" (list 0 (h 3) (h 4) 0 0)) (many (- n 1)))))
+;; The late rank arrives when 512 jobs wait and one is in work, so the early rank has to wait for a slot.
+(def- queues () -> int
+  (let* ((c (t/new-chan 'ready 1 0 2))
+         (q (t/Chan-rs c))
+         (used (t/Queue-with-tail (t/Queue-with-head q 700) 700))
+         (m (machine 2 (ag-rows) 51 (lambda ((r int)) -> any
+               (cons (req "SHM_CP_PREPARE" '(0 1 1))
+                 (append (if (= r 1) (list (list "@hold")) nil)
+                   (append (list (list "@fill" (h 3) (data r 6 8 nil) 0) (sync-req))
+                     (append (many 530) (list (sync-req) (list "@close" 0)))))))))
+         (s (sim/run-all m)))
+    (+ (same (list (fill-queue q 0) (fill-queue used 0) (fill-queue (t/Cp-queue (t/Chan-cp c)) 0)) '(512 512 32)
+         "queues hold 512 reductions and 32 dKV jobs, wherever the ring starts")
+      (ok (t/queue-idle? used) "a ring with equal ends is idle")
+      (same (sim/read-tensor (sim/Run-world s) 0 4 16) (reduced 2 6 0 4 nil t) "a full queue loses no reduction")
+      (healthy s "530 queued reductions"))))
+
+(def- names-in ((xs any)) -> any (if (null xs) nil (cons (car (car xs)) (names-in (cdr xs)))))
+(def- no-twins? ((xs any)) -> bool (or (null xs) (and (null (member (car xs) (cdr xs))) (no-twins? (cdr xs)))))
+(def- registry () -> int !try
+  (let* ((names (names-in (x/verb-tags))) (table (x/register-verbs (map "SHM_BIN_UPLOAD" 'other)))
+         (twice (xa-try (lambda () -> any (x/register-verbs table)))))
+    (+ (same (len names) 11 "eleven verbs") (ok (no-twins? names) "verb names are distinct")
+      (same (len table) 12 "registration keeps the other verbs")
+      (same (list (get table "SHM_DMA_SYNC") (get table "SHM_CP_DKV_GET") (get table "SHM_BIN_UPLOAD"))
+        '(sync dkv-get other) "the table holds static tags")
+      (ok (and (eq (at twice 0) 'err)) "a verb cannot be registered twice")
+      (same (t/Out-code (x/dispatch! (make-Never "for an unknown verb") (t/new-rt nil (sess-like 1 t (good-env)))
+                          "SHM_BIN_UPLOAD" nil)) "UNKNOWN" "other verbs belong to other modules"))))
+
+(def- records () -> int
+  (let* ((good "/alien-dma-1_Z-9") (a (setup/record 'main 0 t 1 0 0 good)) (b (setup/record 'main 1 t 1 0 0 ""))
+         (tail (lambda ((s str)) -> bool (setup/shm-name? s 'main)))
+         (x63 (cat "/alien-dma-" "0123456789012345678901234567890123456789012345678901")))
+    (+ (same (list (setup/record-name (cat a b) 'main) (setup/record-name (cat b a) 'main)
+               (setup/record-name (cat a b) 'cp)) (list good nil nil)
+         "only rank 0 names the segment, with the prefix of its kind")
+      (same (list (funcall tail "/alien-dma-") (funcall tail "/alien-dma-a/b") (funcall tail "/alien-dma-..")
+              (funcall tail "alien-dma-a") (funcall tail x63) (funcall tail (cat x63 "a"))) '(nil nil nil nil t nil)
+        "a segment name is a prefix and a plain tail of at most 63 bytes")
+      (same (list (setup/votes-ok? (cat a b) 2 'main 1 a) (setup/votes-ok? (cat b a) 2 'main 1 a)
+              (setup/votes-ok? a 2 'main 1 a) (setup/votes-ok? (cat a b) 2 'main 2 a)
+              (setup/votes-ok? (cat a b) 2 'cp 1 a)) '(t nil nil nil nil)
+        "votes need every rank in order, one phase and one kind")
+      (same (list (setup/votes-ok? (cat (setup/record 'cp 0 t 1 8192 4096 "") (setup/record 'cp 1 t 1 8192 4096 "")) 2
+                    'cp 1 (setup/record 'cp 0 t 1 8192 4096 ""))
+              (setup/votes-ok? (cat (setup/record 'cp 0 t 1 8192 4096 "") (setup/record 'cp 1 t 1 8192 8192 "")) 2 'cp
+                1 (setup/record 'cp 0 t 1 8192 4096 ""))
+                (setup/votes-ok? (cat a (setup/record 'main 1 nil 1 0 0 "")) 2 'main 1 a)) '(t nil nil)
+        "ranks must agree on the strides, and one no is a no"))))
+
+;; ---- signed words and real time ----
+
+;; An adapter that spells every word with bit 63 as a negative number changes nothing.
+(def- signed () -> int
+  (let* ((m (machine 3 (reuse-rows 3) 61 (lambda ((r int)) -> any (reuse-prog r 3 nil 0 12))))
+         (s (sim/run-all (sim/Run-with-world m (sim/with-signed (sim/Run-world m))))))
+    (+ (ok (reuse-good? s 0 3 nil 0 12) "negative words are the same handles") (healthy s "negative words"))))
+
+;; The same runtime over a driver with effects: the simulated machine on the wall clock.
+(struct Wall (rank int))
+(impl (t/XferDriver Wall !io)
+  (def cuda-op ((d Wall) (c any) (op t/CudaOp)) -> t/Reply !io (t/cuda-op (sim/make-Sim (Wall-rank d)) c op))
+  (def os-op ((d Wall) (c any) (op t/OsOp)) -> t/Reply !io (t/os-op (sim/make-Sim (Wall-rank d)) c op))
+  (def net-op ((d Wall) (c any) (op t/NetOp)) -> t/Reply !io (t/net-op (sim/make-Sim (Wall-rank d)) c op))
+  (def host-op ((d Wall) (c any) (op t/HostOp)) -> t/Reply !io
+    (match op ((t/Clock) (t/make-Reply 0 (sys-time-ns) "" c))
+      ((t/Pause) (t/make-Reply 0 0 "" (sim/stream-step c 0 (sim/compute-of 0))))
+      (_ (t/host-op (sim/make-Sim (Wall-rank d)) c op)))))
+(def- wall () -> int !io
+  (let* ((rt (t/Rt-with-cookie (rank-rt 0 2 25 (good-env) (ag-rows)) (sim/new-world 2))) (q (ag-req 5))
+         (t0 (sys-time-ns)) (r (x/run! (make-Wall 0) rt (car q) (cdr q))) (dt (- (sys-time-ns) t0)))
+    (+ (same (t/Out-code r) "ERR_DIST_TIMEOUT" "an absent rank ends the request in real time")
+      (ok (and (> dt 25000000) (< dt 20000000000)) "the request lasts for its timeout")
+      (same (list (sim/live-count (t/Rt-cookie (t/Out-rt r))) (sim/shm-names (t/Rt-cookie (t/Out-rt r)))) '(0 0)
+        "a request that timed out leaves nothing behind"))))
+
+(def- run-tests () -> int (!io !try)
+  (+ (parity) (ordinary) (long-gather 1 nil) (long-gather 2 '(1)) (long-reduce) (cp-worlds 2 1) (resize) (timeouts)
+    (fatals '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999))
+    (harmless '(1 2 304 600 704 713 720 900 998)) (foreign-codes '(3 4 46 700 719 999))
+    (sweeps) (empty-replies) (lane-faults) (healthy-extends) (stalled-times-out) (mutant-private) (mutant-phase)
+    (mutant-unmap) (mutant-gates) (peer-close-abort) (close-order) (cleanup) (peer-close-3rank) (undrained-upload)
+    (poisoned-close) (timedout-close) (h1c-abortfail) (h1d-abortfail) (oneway-receive) (closed-scan-guard)
+    (idle-closer) (short-step2) (need-max) (split-step2) (best-count) (lane-close) (early-poison)
+    (vote-drain-before-free) (captures) (guards) (bounds)
+    (plan-limits) (routes) (queues) (registry)
+    (records)
+    (signed) (wall)))
+(def xa-cli-main () -> int (!io !try)
+  (let ((n (run-tests))) (progn (print (cat "[PASS] dist_shm_dma_xfer: " (str n) " checks, 0 failed")) 0)))
+(def main () -> int (!io !try) (xa-cli-main))

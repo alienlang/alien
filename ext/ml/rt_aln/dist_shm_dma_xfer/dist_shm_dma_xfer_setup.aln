@@ -1,0 +1,339 @@
+;;; Channel lifecycle of the host-SHM DMA transport: three-phase setup votes, segment mapping and registration, and
+;;; bounded teardown. Every rank reaches the same verdict in each phase, or the group is aborted. A resource leaves
+;;; the channel record before the call that frees it, so a failure or a retry can never free it twice.
+;;; Rank-0 death in phase 1 leaves a segment whose name only rank 0 holds: survivors cannot unlink what they cannot
+;;; name, and phase-2+ survivors know the name but leave it for rank 0, so a survivor unlink could race a live
+;;; rank 0. The orphan is reclaimed by cleanup-shm! with the name from ls /dev/shm, as C leaves it. (M2)
+(module dist_shm_dma_xfer_setup
+  (import dist_hostred_codec :only (index))
+  (import dist_shm_dma_codec :as codec)
+  (import dist_shm_dma_xfer_types :as t)
+  (import dist_shm_dma_xfer_ops :as o)
+  (import dist_shm_dma_xfer_lane :as lane)
+  (export ensure! open-cp! retire! drain! cleanup-shm! idle! streams-of record votes-ok? record-name shm-name?)
+
+  ;; ---- setup records ----
+  ;; Every record and vote comes from dist_shm_dma_codec (single source of truth on live-main).
+
+  (def- prefix-of ((kind sym)) -> str (if (eq kind 'main) (codec/prefix-dma) (codec/prefix-cp)))
+  (def- magic-of ((kind sym)) -> int (if (eq kind 'main) (codec/magic-dma) (codec/magic-cp)))
+  ;; RtDmaRec, 256 bytes: magic, rank, vote, phase, two strides, then the segment name in 64 bytes, zero filled.
+  (def record ((kind sym) (rank int) (yes bool) (phase int) (a int) (b int) (name str)) -> str
+    (codec/setup-record (magic-of kind) rank phase yes a b name))
+  ;; The same record with another phase and vote. A malformed record stays as it was (callers only pass 256 bytes).
+  (def- revote ((rec str) (phase int) (yes bool)) -> str
+    (or (codec/record-vote rec phase yes) rec))
+  (def- stride-ok? ((all str) (w int) (mine str) (r int)) -> bool
+    (or (= r w)
+      (and (equal (sub all (index (+ (* 256 r) 16)) (index (+ (* 256 r) 32))) (sub mine 16 32))
+           (stride-ok? all w mine (+ r 1)))))
+  ;; True when record r of every rank r is in place, votes yes in this phase and, in phase 1, agrees on both strides.
+  (def votes-ok? ((all str) (w int) (kind sym) (phase int) (mine str)) -> bool
+    (and (= (len all) (* 256 w)) (codec/records-ok? all w (magic-of kind) phase)
+         (or (not (= phase 1)) (stride-ok? all w mine 0))))
+  ;; Prefix, then a nonempty tail of letters, digits, dash and underscore, in at most 63 bytes. No path can hide in it.
+  (def shm-name? ((s str) (kind sym)) -> bool (codec/shm-name-ok? s (prefix-of kind)))
+  ;; Segment name that rank 0 put in its record, or nil.
+  (def record-name ((all str) (kind sym)) -> (? str)
+    (if (< (len all) 256) nil
+      (let ((s (codec/record-name (sub all 0 256) 32)))
+        (if (and s (shm-name? s kind)) s nil))))
+
+  ;; ---- teardown ----
+
+  ;; Free one resource that the channel no longer lists. What cannot be freed safely is kept in Rt-stuck.
+  (def- (free! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (h int) (op t/CudaOp)) -> t/Rt !e
+    (if (t/null? h) rt
+      (let ((r (t/cuda! d rt op))) (if (equal (t/Out-code r) "") (t/Out-rt r) (t/keep-stuck (t/Out-rt r) op)))))
+  (def- (free-streams! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (c t/Chan) (ks (list sym))) -> t/Rt !e
+    (if (null ks) rt (let ((s (t/stream-of c (car ks))))
+                       (free-streams! d (free! d rt s (t/StreamDestroy s)) c (cdr ks)))))
+  (def- (os-free! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (op t/OsOp)) -> t/Rt !e
+    (let ((r (t/os! d rt op))) (if (equal (t/Out-code r) "") (t/Out-rt r) (t/keep-stuck (t/Out-rt r) op))))
+  ;; Unregister, unmap, unlink. A segment that is still registered stays mapped, because the device could reach it.
+  ;; The name is always removed.
+  (def- (free-seg! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (s t/Seg)) -> t/Rt !e
+    (let* ((p (t/Seg-map s)) (rt1 (if (t/Seg-reg s) (free! d rt p (t/HostUnregister p)) rt))
+           (kept (not (= (len (t/Rt-stuck rt1)) (len (t/Rt-stuck rt))))) (unmap (t/ShmUnmap p (t/Seg-bytes s)))
+           (rt2 (cond ((t/null? p) rt1) (kept (t/keep-stuck rt1 unmap)) (t (os-free! d rt1 unmap)))))
+      (if (t/Seg-linked s) (os-free! d rt2 (t/ShmUnlink (t/Seg-name s))) rt2)))
+  (def- (free-chan! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (c t/Chan)) -> t/Rt !e
+    (let* ((rt1 (free-streams! d rt c (t/stream-keys))) (p (t/Chan-scratch c)) (h (t/Chan-stage c)))
+      (free! d (free-seg! d (free-seg! d (free! d rt1 p (t/DeviceFree p)) (t/Cp-seg (t/Chan-cp c))) (t/Chan-seg c)) h
+        (t/HostFree h))))
+
+  ;; Open every parked gate of a list. Reopening one is harmless, so a WAIT resume may open again.
+  (def- (open-gates! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (base int) (offs (list int))) -> t/Rt !e
+    (if (or (null offs) (t/null? base)) rt
+      (open-gates! d (t/Out-rt (t/host! d rt (t/Store64 (+ base (car offs)) (t/parked)))) base (cdr offs))))
+  ;; Gates the own streams wait on (worker rounds and slot reuse): opened before the drain, so uploads can
+  ;; land. dkv-dn gates the sender's own slot reuse, so it is here and not below. (H1 M3)
+  (def- own-gates ((r int)) -> (list int)
+    (list (o/ctl 'go-up r) (o/ctl 'go-dn r) (o/ctl 'dkv-ready r) (o/dkv-dn 0 r) (o/dkv-dn 1 r)))
+  ;; Gates peers wait on for data: opened only after the own streams drain, so a peer is never released over
+  ;; an upload that has not landed. (H1) KV gates (kv-up and kv-dn) stay closed on peer close: C
+  ;; rt_dma_release_waits releases only cp_dkv and ag plus rs_go gates, never KV, so a peer KV wait that misses
+  ;; the put still times out as in C. Opening them here would release a healthy-close peer over stale KV
+  ;; without an abort, so C parity is kept and no extra gate is opened. (L3)
+  (def- peer-gates ((r int)) -> (list int)
+    (list (o/ctl 'ag-up r) (o/ctl 'ag-dn r)))
+  ;; Peer-visible abort record of this rank in the pad past plan's 1088 bytes: the last published
+  ;; generations, then closed=1, or closed=2 when the close failed. Sequences come before closed, so a peer
+  ;; that sees a closed flag also sees them, and the record is per-rank, so rank 1 closing never overwrites
+  ;; rank 0's sequences. Written after the own streams drain and before the peer gates open, so a waiting
+  ;; peer sees the abort before its streams are released. Host failures here are best effort; the gap would
+  ;; still be caught by the communicator. (H1 M1)
+  ;; A failed close still stores the five real sequences, then closed=2: any peer that sees 2 aborts at once,
+  ;; so no peer returns success over stale bytes even if the abort call itself failed. (H1)
+  (def- (mark-closed! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (c t/Chan) (closed int)) -> t/Rt !e
+    (let* ((base (t/Seg-map (t/Chan-seg c))) (r (t/Chan-rank c)) (cp (t/Chan-cp c)))
+      (if (t/null? base) rt
+        (let* ((rt1 (t/Out-rt (t/host! d rt (t/Store64 (+ base (o/close-seq 'ag r)) (t/Chan-ag-seq c)))))
+               (rt2 (t/Out-rt (t/host! d rt1 (t/Store64 (+ base (o/close-seq 'rs r)) (t/Chan-rs-seq c)))))
+               (rt3 (t/Out-rt (t/host! d rt2 (t/Store64 (+ base (o/close-seq 'cp-seq r)) (t/Cp-seq cp)))))
+               (rt4 (t/Out-rt (t/host! d rt3 (t/Store64 (+ base (o/close-seq 'puts0 r))
+                                                         (get-or (t/Cp-puts cp) 0 0)))))
+               (rt5 (t/Out-rt (t/host! d rt4 (t/Store64 (+ base (o/close-seq 'puts1 r))
+                                                         (get-or (t/Cp-puts cp) 1 0)))))
+               (rt6 (t/Out-rt (t/host! d rt5 (t/Store64 (+ base (o/ctl 'closed r)) closed)))))
+          rt6))))
+
+  ;; Value t once all listed streams are empty. WAIT until the deadline, which is an error because work may still
+  ;; touch the memory. due 0 starts the clock.
+  (def (idle! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (g t/Group) (ss (list int))) -> t/Out !e
+    (cond
+      ((null ss) (let ((c (t/chan-of rt (t/Group-pg g))))
+                   (t/ok (if c (t/put-chan rt (t/Group-pg g) (t/Chan-with-due c 0)) rt) t)))
+      ((t/null? (car ss)) (idle! d rt g (cdr ss)))
+      (t (let ((r (t/cuda! d rt (t/StreamQuery (car ss)))))
+           (cond ((equal (t/Out-code r) "") (idle! d (t/Out-rt r) g (cdr ss)))
+             ((not (= (t/Out-status r) 600))
+              (t/fail (t/poison! (t/Out-rt r) (t/Out-status r)) "ERR_SESSION_POISONED" (t/Out-status r)
+                "stream drain failed"))
+             (t (late! d (t/Out-rt r) g)))))))
+  (def- (late! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (g t/Group)) -> t/Out !e
+    (t/then (rt1 now) (lane/now! d rt)
+      (let* ((pg (t/Group-pg g)) (c (t/chan-of rt1 pg)) (due (if c (t/Chan-due c) 0)))
+        (cond ((null c) (t/hold rt1))
+          ((= due 0) (t/hold (t/put-chan rt1 pg (t/Chan-with-due c (t/due-after now (t/Group-timeout g))))))
+          ((> now due) (t/fail (t/poison! rt1 600) "ERR_SESSION_POISONED" 600 "stream drain timed out"))
+          (t (t/hold rt1))))))
+  ;; Handles of the named streams; zero for one that does not exist.
+  (def streams-of ((c t/Chan) (ks (list sym))) -> (list int)
+    (if (null ks) nil (cons (t/stream-of c (car ks)) (streams-of c (cdr ks)))))
+
+  ;; Abort the group now if the closed channel took it down.
+  (def- ended ((rt t/Rt) (pg int) (fin t/Fin)) -> t/Rt
+    (let ((g (t/group-of rt pg))) (if (and g (t/Fin-ends fin)) (t/put-group rt (t/Group-with-aborted g t)) rt)))
+  ;; Start to close a channel: stop its workers and wait for its streams. `fin` is reported when the channel is
+  ;; gone. drain! continues after a WAIT. An abandoned vote may still copy through the compute stream, so that
+  ;; stream counts too. The own streams drain before the gates open, so a peer is never released over an upload
+  ;; that has not landed: pending work either lands or the drain times out here, before any peer can read it. (H1)
+  ;; When the session is poisoned, a lane has a fault or the drain failed, drain! calls abort! before
+  ;; mark-closed! so peers never return success over bytes that never arrived (C rt_dist_close_group_rc parity). The close record then
+  ;; carries closed=2 with the real sequences, so a failed abort still leaves no stale success. (H1)
+  (def (retire! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (g t/Group) (fin t/Fin)) -> t/Out !e
+    (let* ((pg (t/Group-pg g)) (c (t/chan-of rt pg)))
+      (if (null c) (t/ok rt nil)
+        (let* ((c1 (t/Chan-with-fin (t/Chan-with-vote
+                                      (t/Chan-with-due (t/Chan-with-state (lane/stop-queues c) 'drain) 0) nil) fin))
+               (rt0 (open-gates! d (t/put-chan rt pg c1) (t/Seg-map (t/Chan-seg c1))
+                                 (own-gates (t/Chan-rank c1)))))
+          (drain! d rt0 g)))))
+  (def (drain! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (g t/Group)) -> t/Out !e
+    (let* ((pg (t/Group-pg g)) (c (t/chan-of rt pg)))
+      (if (null c) (t/ok rt nil)
+        (let ((r (if (t/poisoned? rt) (t/ok rt nil) (idle! d rt g (streams-of c (cons 'vote (t/stream-keys)))))))
+          (if (t/held? r) r
+            (let* ((bad (or (t/poisoned? rt) (t/faulted? c) (not (equal (t/Out-code r) ""))))
+                   (rt0 (if bad (t/abort! d (t/Out-rt r) g) (t/Out-rt r)))
+                   (rt1 (mark-closed! d rt0 c (if bad 2 1)))
+                   (rt2 (open-gates! d rt1 (t/Seg-map (t/Chan-seg c)) (peer-gates (t/Chan-rank c))))
+                   (fin (or (t/Chan-fin c) (t/make-Fin "" 0 "" nil nil)))
+                   (stub (if (t/Fin-keep fin) (t/new-chan 'failed (t/Chan-owner c) (t/Chan-rank c) (t/Chan-world c))
+                           nil))
+                   (rt3 (ended (free-chan! d (t/put-chan rt2 pg stub) c) pg fin)))
+              (cond ((and (t/poisoned? rt3) (not (equal (t/Fin-code fin) "ERR_SESSION_POISONED")))
+                     (t/fail rt3 "ERR_SESSION_POISONED" (t/Sess-poison (t/Rt-sess rt3))
+                       "channel memory was kept: the context is lost"))
+                ((equal (t/Fin-code fin) "") (t/ok rt3 nil))
+                (t (t/fail rt3 (t/Fin-code fin) (t/Fin-status fin) (t/Fin-msg fin))))))))))
+
+  ;; ---- votes ----
+
+  (def- vote-words ((kind sym)) -> str (if (eq kind 'main) "SHM DMA setup" "SHM CP setup"))
+  ;; A failed exchange ends the group: ranks can no longer know what the others decided.
+  (def- (vote-lost! d !e :where (t/XferDriver d !e)) ((d d) (r t/Out) (g t/Group) (kind sym) (code str) (what str)) ->
+    t/Out !e
+    (let* ((rt (t/abort! d (t/Out-rt r) g)) (sick (t/poisoned? rt))
+           (fin (t/make-Fin (if sick "ERR_SESSION_POISONED" code) (t/Out-status r) (cat (vote-words kind) " " what) t
+                  t)))
+      (give-up! d rt g kind fin)))
+  ;; A failed main setup retires the channel. A failed context-parallel setup releases only its own segment.
+  (def- (give-up! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (g t/Group) (kind sym) (fin t/Fin)) -> t/Out !e
+    (if (eq kind 'main) (retire! d rt g fin)
+      (let* ((pg (t/Group-pg g)) (c (t/chan-of rt pg)))
+        (if (null c) (t/ok rt nil)
+          (let* ((cp (t/Chan-cp c)) (seg (t/Cp-seg cp))
+                 (off (t/Cp-with-seg (t/Cp-with-dkv (t/Cp-with-kv (t/Cp-with-state cp 'failed) 0) 0) (t/no-seg)))
+                 (rt1 (ended (free-seg! d (t/put-chan rt pg (t/Chan-with-vote (t/Chan-with-cp c off) nil)) seg) pg
+                        fin)))
+            (if (equal (t/Fin-code fin) "") (t/ok rt1 nil)
+              (t/fail rt1 (t/Fin-code fin) (t/Fin-status fin) (t/Fin-msg fin))))))))
+  ;; Remember the stream that carries a vote, or forget it with zero.
+  (def- with-lane ((c t/Chan) (s int)) -> t/Chan (t/Chan-with-streams c (put (t/Chan-streams c) 'vote s)))
+  (def- (post-vote! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (g t/Group) (kind sym) (phase int) (rec str)) ->
+    t/Out !e
+    (let* ((pg (t/Group-pg g)) (seq (+ 1 (t/Group-seq g))) (c (t/chan-of rt pg)))
+      (cond
+        ((null c) (t/fail rt "ERR_INTERNAL" 0 "setup lost its channel"))
+        ((t/poisoned? rt) (vote-lost! d (t/fail rt "ERR_SESSION_POISONED" (t/Sess-poison (t/Rt-sess rt)) "") g kind ""
+                            "stopped: the context is lost"))
+        ;; Remember the vote stream before the launch: the launch may have queued the stage copy, so a
+        ;; failed launch must drain that stream (as rt_dist_oneshot.h does) before the buffers are freed.
+        ;; retire! drains it through idle! and keeps the buffers when the drain is fatal.
+        (t (let* ((g1 (t/Group-with-seq g seq)) (c1 (with-lane c (t/Sess-stream (t/Rt-sess rt))))
+                  (rt0 (t/put-chan (t/put-group rt g1) pg c1))
+                  (r (t/then (rt1 now) (lane/now! d rt0)
+                       (t/then (rt2 _) (t/net! d rt1 (t/VotePost (t/Group-comm g) (t/Sess-stream (t/Rt-sess rt))
+                                                       (t/Chan-scratch c) (t/Chan-stage c) seq rec))
+                         (t/ok (t/put-chan rt2 pg (t/Chan-with-vote c1
+                                                     (t/make-Vote kind phase (t/due-after now (t/Group-timeout g))
+                                                       rec))) nil)))))
+             (if (equal (t/Out-code r) "") (t/hold (t/Out-rt r))
+               (vote-lost! d r g1 kind "ERR_DIST_NCCL" "all-gather failed")))))))
+
+  ;; ---- segment ----
+
+  (def- (clear-ranges! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (base int) (xs (list (pair int int)))) ->
+    t/Out !e
+    (if (null xs) (t/ok rt nil)
+      (t/then (rt1 _) (t/host! d rt (t/Clear (+ base (car (car xs))) (cdr (car xs))))
+        (clear-ranges! d rt1 base (cdr xs)))))
+  (def- set-seg ((c t/Chan) (kind sym) (s t/Seg)) -> t/Chan
+    (if (eq kind 'main) (t/Chan-with-seg c s) (t/Chan-with-cp c (t/Cp-with-seg (t/Chan-cp c) s))))
+  (def- seg-of ((c t/Chan) (kind sym)) -> t/Seg (if (eq kind 'main) (t/Chan-seg c) (t/Cp-seg (t/Chan-cp c))))
+  ;; Allocate this rank's pages before the mapping exists, so that a full /dev/shm is a vote and not a bus error.
+  (def- (map-fd! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (pg int) (c t/Chan) (kind sym) (fd int)) -> t/Out
+    !e
+    (let* ((w (t/Chan-world c)) (r (t/Chan-rank c)) (cp (t/Chan-cp c)) (s (seg-of c kind)) (n (t/Seg-bytes s))
+           (ranges (if (eq kind 'main) (o/main-ranges w r) (o/cp-ranges w r (t/Cp-kv cp) (t/Cp-dkv cp)))))
+      (t/then (rt1 _) (t/os! d rt (t/ShmReserve fd ranges))
+        (t/then (rt2 m) (t/os! d rt1 (t/ShmMap fd n))
+          (let ((p (or (t/word64 (t/Reply-word m)) 0)))
+            (if (not (t/span? p n)) (t/fail rt2 "ERR_OS" 0 "mapping is not addressable")
+              (clear-ranges! d (t/put-chan rt2 pg (set-seg c kind (t/Seg-with-map s p))) p
+                (if (and (eq kind 'main) (= r 0)) (cons (cons 0 8192) ranges) ranges))))))))
+  ;; Map the segment that rank 0 named. The value tells whether it worked; every failure here is only a no vote.
+  (def- (map-segment! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (pg int) (c t/Chan) (kind sym) (name (? str)))
+    -> t/Out !e
+    (if (null name) (t/ok rt nil)
+      (let* ((r (t/os! d rt (t/ShmOpen name (t/Seg-bytes (seg-of c kind))))) (rep (t/Out-value r))
+             (fd (if (equal (t/Out-code r) "") (t/Reply-word rep) -1)))
+        (if (not (t/fd? fd)) (t/ok (t/Out-rt r) nil)
+          (let* ((m (map-fd! d (t/Out-rt r) pg c kind fd)) (z (t/os! d (t/Out-rt m) (t/FdClose fd))))
+            (t/ok (t/Out-rt z) (equal (t/Out-code m) "")))))))
+  (def- (open-streams! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (pg int) (ks (list sym))) -> t/Out !e
+    (let ((c (t/chan-of rt pg)))
+      (if (or (null ks) (null c)) (t/ok rt nil)
+        (t/then (rt1 s) (t/handle! d rt (t/StreamCreate 1) 0)
+          (open-streams! d (t/put-chan rt1 pg (t/Chan-with-streams c (put (t/Chan-streams c) (car ks) s))) pg
+            (cdr ks))))))
+  ;; Pin the segment for the device and, for the main one, create the copy streams. Flags: 1 portable, 2 device map.
+  (def- (attach! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (pg int) (c t/Chan) (kind sym)) -> t/Out !e
+    (let* ((s (seg-of c kind)) (p (t/Seg-map s)) (n (t/Seg-bytes s)) (main (eq kind 'main)) (s1 (t/Seg-with-reg s t)))
+      (t/then (rt1 _) (t/cuda! d rt (t/HostRegister p n (if main 3 1)))
+        (let ((rt2 (t/put-chan rt1 pg (set-seg c kind s1))))
+          (if (not main) (t/ok rt2 nil)
+            (t/then (rt3 dev) (t/handle! d rt2 (t/HostAlias p) n)
+              (open-streams! d (t/put-chan rt3 pg (set-seg c kind (t/Seg-with-dev s1 dev))) pg (t/stream-keys))))))))
+
+  ;; ---- setup ----
+
+  (def- fresh-queue ((cap int)) -> t/Queue (t/make-Queue cap 0 0 (map) nil nil t))
+  (def- (unlink! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (pg int) (kind sym)) -> t/Rt !e
+    (let* ((c (t/chan-of rt pg)) (s (if c (seg-of c kind) (t/no-seg))))
+      (if (or (null c) (not (t/Seg-linked s))) rt
+        (os-free! d (t/put-chan rt pg (set-seg c kind (t/Seg-with-linked s nil))) (t/ShmUnlink (t/Seg-name s))))))
+  ;; Remove one segment by name, for an operator after every rank has exited (M2 limit above). The name must carry
+  ;; the kind prefix, as in a vote record; anything else is refused before any call. (M2)
+  (def (cleanup-shm! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (name (? str)) (kind sym)) -> t/Out !e
+    (if (or (null name) (not (shm-name? name kind))) (t/fail rt "ERR_INVALID_ARG" 0 "cleanup-shm: bad segment name")
+      (t/os! d rt (t/ShmUnlink name))))
+  ;; All ranks are ready. The first eight upload gates open now, so the first job never stalls its own uploads.
+  (def- (finish! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (pg int) (c t/Chan) (kind sym)) -> t/Out !e
+    (let ((c1 (t/Chan-with-vote c nil)) (cp (t/Chan-cp c)))
+      (if (eq kind 'main)
+        (t/then (rt1 _) (t/host! d rt (t/Store64 (+ (t/Seg-map (t/Chan-seg c)) (o/ctl 'go-up (t/Chan-rank c))) 8))
+          (t/ok (t/put-chan rt1 pg (t/Chan-with-rs (t/Chan-with-state c1 'ready) (fresh-queue 512))) 'ready))
+        (t/ok (t/put-chan rt pg (t/Chan-with-cp c1 (t/Cp-with-queue (t/Cp-with-state cp 'ready) (fresh-queue 32))))
+          'ready))))
+  ;; Phase 1: rank 0 creates the segment, and all ranks exchange its name.
+  (def- (name-segment! d !e :where (t/XferDriver d !e))
+    ((d d) (rt t/Rt) (g t/Group) (c t/Chan) (kind sym) (bytes int)) -> t/Out !e
+    (let* ((pg (t/Group-pg g)) (cp (t/Chan-cp c)) (main (eq kind 'main)) (r (t/Chan-rank c))
+           (s (t/make-Seg "" nil 0 bytes nil 0))
+           (o (if (= r 0) (t/os! d rt (t/ShmCreate (prefix-of kind) pg (t/Group-epoch g) bytes (if main 8192 0)))
+                (t/ok rt nil)))
+           (rep (t/Out-value o)) (made (and rep (equal (t/Out-code o) ""))) (name (if made (t/Reply-bytes rep) ""))
+           (good (shm-name? name kind)) (yes (or (not (= r 0)) good))
+           (s1 (if good (t/make-Seg name t 0 bytes nil 0) s)))
+      (post-vote! d (t/put-chan (t/Out-rt o) pg (set-seg c kind s1)) g kind 1
+        (record kind r yes 1 (if main 0 (t/Cp-kv cp)) (if main 0 (t/Cp-dkv cp)) (if good name "")))))
+  ;; Read the vote in flight and take the next step. The value is ready, or nil when the ranks agreed not to use SHM.
+  (def- (advance! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (g t/Group) (c t/Chan) (v t/Vote)) -> t/Out !e
+    (let* ((pg (t/Group-pg g)) (kind (t/Vote-kind v)) (r (t/net! d rt (t/VotePoll (t/Group-comm g) (t/Group-seq g))))
+           (rep (t/Out-value r)))
+      (cond
+        ((not (equal (t/Out-code r) "")) (vote-lost! d r g kind "ERR_DIST_NCCL" "all-gather failed"))
+        ((= (t/Reply-word rep) 0)
+         (t/then (rt1 now) (lane/now! d (t/Out-rt r))
+           (if (> now (t/Vote-due v)) (vote-lost! d (t/ok rt1 nil) g kind "ERR_DIST_TIMEOUT"
+                                        "timed out waiting for a rank") (t/hold rt1))))
+        (t (let* ((all (t/Reply-bytes rep)) (phase (t/Vote-phase v))
+                  (yes (votes-ok? all (t/Chan-world c) kind phase (t/Vote-record v)))
+                  (c (with-lane c 0)) (rt1 (t/put-chan (t/Out-rt r) pg c)))
+             (case phase
+               (1 (let ((m (map-segment! d rt1 pg c kind (if yes (record-name all kind) nil))))
+                    (post-vote! d (t/Out-rt m) g kind 2 (revote (t/Vote-record v) 2 (t/Out-value m)))))
+               (2 (let ((a (if yes (attach! d rt1 pg c kind) (t/fail rt1 "" 0 ""))))
+                    (post-vote! d (t/Out-rt a) g kind 3
+                      (revote (t/Vote-record v) 3 (and yes (equal (t/Out-code a) ""))))))
+               (else (let* ((rt2 (unlink! d rt1 pg kind)) (c2 (or (t/chan-of rt2 pg) c)))
+                       (if yes (finish! d rt2 pg c2 kind) (give-up! d rt2 g kind (t/make-Fin "" 0 "" t nil)))))))))))
+  ;; A rank that cannot use SHM DMA leaves a failed channel and takes the NCCL path without a vote, as in C. All
+  ;; ranks must therefore see the same environment.
+  (def- refused? ((rt t/Rt) (g t/Group)) -> bool
+    (let ((e (t/Sess-env (t/Rt-sess rt))) (w (t/Group-world g)))
+      (or (t/Env-single-queue e) (t/Env-direct e) (not (t/Env-symbols e)) (< w 2) (> w 8))))
+  (def- (begin! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (g t/Group)) -> t/Out !e
+    (let* ((pg (t/Group-pg g)) (w (t/Group-world g)) (n (* 256 (+ w 1)))
+           (c (t/new-chan 'setup (t/Group-owner g) (t/Group-rank g) w))
+           (rt0 (t/put-chan rt pg c)) (a (t/handle! d rt0 (t/DeviceAlloc n) n))
+           (c1 (if (equal (t/Out-code a) "") (t/Chan-with-scratch c (t/Out-value a)) c))
+           (b (if (equal (t/Out-code a) "")
+                (t/handle! d (t/put-chan (t/Out-rt a) pg c1) (t/HostAlloc (* 2 n)) (* 2 n)) a)))
+      (if (equal (t/Out-code b) "") (name-segment! d (t/Out-rt b) g (t/Chan-with-stage c1 (t/Out-value b)) 'main
+                                      (o/segment-bytes w))
+        (vote-lost! d b g 'main "ERR_OOM" "staging alloc failed"))))
+  ;; Channel of group g. The value is the ready channel, or nil when this group uses NCCL.
+  (def (ensure! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (g t/Group)) -> t/Out !e
+    (let* ((pg (t/Group-pg g)) (c (t/chan-of rt pg)) (v (if c (t/Chan-vote c) nil)))
+      (cond
+        ((null c) (if (refused? rt g) (t/ok
+                                        (t/put-chan rt pg (t/new-chan 'failed (t/Group-owner g) (t/Group-rank g)
+                                                            (t/Group-world g))) nil) (begin! d rt g)))
+        ((eq (t/Chan-state c) 'ready) (t/ok rt c))
+        ((eq (t/Chan-state c) 'drain) (drain! d rt g))
+        ((and (eq (t/Chan-state c) 'setup) v)
+         (t/then (rt1 r) (advance! d rt g c v) (t/ok rt1 (if r (t/chan-of rt1 pg) nil))))
+        (t (t/ok rt nil)))))
+  ;; Context-parallel segment with at least these strides, on a ready channel whose streams are empty. The value is
+  ;; ready, or nil when the ranks agreed not to use it.
+  (def (open-cp! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (g t/Group) (c t/Chan) (kv int) (dkv int)) -> t/Out
+    !e
+    (let* ((pg (t/Group-pg g)) (cp (t/Chan-cp c)) (v (t/Chan-vote c)) (seg (t/Cp-seg cp)))
+      (if v (advance! d rt g c v)
+        (let* ((cp1 (t/Cp-with-dkv (t/Cp-with-kv (t/Cp-with-seg (t/Cp-with-state cp 'setup) (t/no-seg)) kv) dkv))
+               (c1 (t/Chan-with-cp c cp1)))
+          (name-segment! d (free-seg! d (t/put-chan rt pg c1) seg) g c1 'cp (o/cp-bytes (t/Chan-world c) kv dkv)))))))

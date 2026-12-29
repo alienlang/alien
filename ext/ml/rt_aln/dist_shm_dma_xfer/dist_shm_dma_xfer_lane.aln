@@ -1,0 +1,163 @@
+;;; Execution of host-SHM DMA programs: ordered stream calls, and the two background workers of a channel as
+;;; resumable steps. A worker step loads counters, reduces one chunk or publishes one counter, and never spins.
+;;; The owner of the state calls pump! whenever it is idle. The C runtime uses two threads for the same work.
+(module dist_shm_dma_xfer_lane
+  (import dist_shm_dma_codec :as codec)
+  (import dist_shm_dma_xfer_types :as t)
+  (import dist_shm_dma_xfer_ops :as o)
+  (export run-calls! lane-fault! mark-fault event-wait! event-record! now! push-job step! pump! busy? stop-queues)
+
+  ;; Issue calls in order. The first failure is returned with the words that name its call.
+  (def (run-calls! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (xs (list o/Call))) -> t/Out !e
+    (if (null xs) (t/ok rt nil)
+      (let ((r (t/cuda! d rt (o/Call-op (car xs)))))
+        (if (equal (t/Out-code r) "") (run-calls! d (t/Out-rt r) (cdr xs))
+          (t/fail (t/Out-rt r) (t/Out-code r) (t/Out-status r) (o/Call-what (car xs)))))))
+
+  ;; Set the fault of one lane: ag, rs or cp. It stays until the channel is closed.
+  (def mark-fault ((c t/Chan) (lane sym)) -> t/Chan
+    (case lane
+      (ag (t/Chan-with-ag-fault c t))
+      (rs (t/Chan-with-rs c (t/Queue-with-fault (t/Chan-rs c) t)))
+      (else (let ((cp (t/Chan-cp c)))
+              (t/Chan-with-cp c (t/Cp-with-queue cp (t/Queue-with-fault (t/Cp-queue cp) t)))))))
+  ;; Give up a half-submitted request. Peers wait for the rest of it, so they are told at once through the
+  ;; communicator, and this lane refuses further work.
+  (def (lane-fault! d !e :where (t/XferDriver d !e)) ((d d) (r t/Out) (g t/Group) (lane sym) (verb str)) -> t/Out !e
+    (let* ((pg (t/Group-pg g)) (rt (t/Out-rt r)) (c (t/chan-of rt pg))
+           (rt1 (if c (t/put-chan rt pg (mark-fault c lane)) rt)))
+      (t/fail (t/abort! d rt1 g) (t/Out-code r) (t/Out-status r) (cat verb ": " (t/Out-msg r) " failed"))))
+
+  ;; Event zero means that the caller asked for no dependency.
+  (def (event-wait! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (stream int) (ev int)) -> t/Out !e
+    (if (t/null? ev) (t/ok rt nil)
+      (let ((r (t/cuda! d rt (t/EventWait stream ev))))
+        (if (equal (t/Out-code r) "") r (t/fail (t/Out-rt r) (t/Out-code r) (t/Out-status r) "cuStreamWaitEvent")))))
+  (def (event-record! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (stream int) (ev int)) -> t/Out !e
+    (if (t/null? ev) (t/ok rt nil)
+      (let ((r (t/cuda! d rt (t/EventRecord ev stream))))
+        (if (equal (t/Out-code r) "") r (t/fail (t/Out-rt r) (t/Out-code r) (t/Out-status r) "cuEventRecord")))))
+  ;; Monotonic time in nanoseconds, as an unsigned word.
+  (def (now! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt)) -> t/Out !e
+    (t/then (rt1 r) (t/host! d rt (t/Clock))
+      (t/ok rt1 (or (t/word64 (t/Reply-word r)) 0))))
+
+  ;; ---- worker queues ----
+
+  ;; Hand a job to the ring slot that the worker will read. Nil while every slot is taken.
+  (def push-job ((q t/Queue) (j t/Job)) -> (? t/Queue)
+    (let ((n (t/Queue-tail q)))
+      (if (>= (- n (t/Queue-head q)) (t/Queue-cap q)) nil
+        (t/Queue-with-tail (t/Queue-with-slots q (put (t/Queue-slots q) (mod n (t/Queue-cap q)) j)) (+ n 1)))))
+  (def- queue-of ((c t/Chan) (cp bool)) -> t/Queue (if cp (t/Cp-queue (t/Chan-cp c)) (t/Chan-rs c)))
+  (def- with-queue ((c t/Chan) (cp bool) (q t/Queue)) -> t/Chan
+    (if cp (t/Chan-with-cp c (t/Cp-with-queue (t/Chan-cp c) q)) (t/Chan-with-rs c q)))
+  (def busy? ((c t/Chan)) -> bool (not (and (t/queue-idle? (queue-of c nil)) (t/queue-idle? (queue-of c t)))))
+  ;; Stop both workers and drop their jobs. Faults stay, so that the close can report them.
+  (def stop-queues ((c t/Chan)) -> t/Chan
+    (let ((stop (lambda ((q t/Queue)) -> t/Queue
+                  (t/make-Queue (t/Queue-cap q) (t/Queue-tail q) (t/Queue-tail q) (map) nil (t/Queue-fault q) nil))))
+      (with-queue (with-queue c nil (funcall stop (queue-of c nil))) t (funcall stop (queue-of c t)))))
+  (def- put-work ((rt t/Rt) (pg int) (c t/Chan) (cp bool) (w (? t/Work))) -> t/Rt
+    (t/put-chan rt pg (with-queue c cp (t/Queue-with-work (queue-of c cp) w))))
+
+  ;; True once every counter of the mask has reached `want`.
+  (def- (reached! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (addr int) (mask int) (want int)) -> t/Out !e
+    (cond
+      ((= mask 0) (t/ok rt t))
+      ((= (mod mask 2) 0) (reached! d rt (+ addr 8) (/ mask 2) want))
+      (t
+       (t/then (rt1 r) (t/host! d rt (t/Load64 addr))
+         (if (>= (or (t/word64 (t/Reply-word r)) 0) want) (reached! d rt1 (+ addr 8) (/ mask 2) want)
+           (t/ok rt1 nil))))))
+  ;; Read n bytes at every source, then the pure rank-order reduction in FP32 with one final rounding.
+  ;; The codec hoists element size and mean scale out of the per-element loop and reads/writes whole
+  ;; 16/32-bit words, so no per-byte recursion or repeated reciprocal runs here.
+  (def- (read-all! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (base int) (xs (list int)) (n int) (acc vec)) ->
+    t/Out !e
+    (if (null xs) (t/ok rt acc)
+      (t/then (rt1 r) (t/host! d rt (t/ReadBytes (+ base (car xs)) n))
+        (read-all! d rt1 base (cdr xs) n (vec-push acc (t/Reply-bytes r))))))
+  (def- (fold! d !e :where (t/XferDriver d !e))
+    ((d d) (rt t/Rt) (base int) (xs (list int)) (dst int) (n int) (dt int) (op int)) -> t/Out !e
+    (t/then (rt1 rows) (read-all! d rt base xs n (vec))
+      (let ((sum (codec/reduce-bytes rows dt op n)))
+        (if (null sum) (t/fail rt1 "ERR_INTERNAL" 0 "short read from shared memory")
+          (t/host! d rt1 (t/WriteBytes (+ base dst) sum))))))
+  ;; One action. The value is the list of actions left, or the symbol blocked for a wait that is not over.
+  (def- (act! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (c t/Chan) (base int) (a t/Act) (rest (list t/Act)))
+    -> t/Out !e
+    (let ((ctl (t/Seg-map (t/Chan-seg c))))
+      (match a
+        ((t/Await off mask want)
+         (t/then (rt1 yes) (reached! d rt (+ ctl off) mask want) (t/ok rt1 (if yes rest 'blocked))))
+        ((t/Publish off v) (t/then (rt1 _) (t/host! d rt (t/Store64 (+ ctl off) v)) (t/ok rt1 rest)))
+        ((t/Fold xs dst n half mean)
+         (t/then (rt1 _) (fold! d rt base xs dst n (if half 8 0) (if mean 1 0)) (t/ok rt1 rest)))
+        ;; Large dKV sums move one MiB per step, so that a stop or a peer fault is noticed in between.
+        ((t/Add dst src n fresh)
+         (let ((m (if (< n 1048576) n 1048576)))
+           (t/then (rt1 _) (fold! d rt base (if fresh (list src) (list dst src)) dst m 0 0)
+             (t/ok rt1 (if (= m n) rest (cons (t/Add (+ dst m) (+ src m) (- n m) fresh) rest))))))
+        ((t/Wipe off n) (t/then (rt1 _) (t/host! d rt (t/Clear (+ base off) n)) (t/ok rt1 rest))))))
+
+  ;; Drop the current job after a fault and open the gates that this rank's streams wait on.
+  (def- (lose! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (pg int) (cp bool) (w t/Work)) -> t/Out !e
+    (let* ((c0 (t/chan-of rt pg)) (c (if c0 (mark-fault c0 (if cp 'cp 'rs)) nil)))
+      (if (null c) (t/ok rt 'idle)
+        (t/then (rt1 _) (release! d (put-work rt pg c cp nil) (t/Seg-map (t/Chan-seg c))
+                          (o/lost-acts c (t/Work-job w)))
+          (t/ok rt1 'moved)))))
+  (def- (release! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (ctl int) (xs (list t/Act))) -> t/Out !e
+    (match xs
+      ((cons (t/Publish off v) rest)
+       (t/then (rt1 _) (t/host! d rt (t/Store64 (+ ctl off) v)) (release! d rt1 ctl rest)))
+      (_ (t/ok rt nil))))
+  (def- timeout-of ((j t/Job)) -> int (match j ((t/RsJob _ _ _ _ _ _ ms) ms) ((t/CpJob _ _ _ _ ms) ms)))
+
+  ;; Take the next job. Its deadline starts now, not when it was submitted.
+  (def- (take! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (pg int) (c t/Chan) (cp bool)) -> t/Out !e
+    (let* ((q (queue-of c cp)) (slot (mod (t/Queue-head q) (t/Queue-cap q))) (j (get-or (t/Queue-slots q) slot nil)))
+      (if (or (= (t/Queue-head q) (t/Queue-tail q)) (null j)) (t/ok rt 'idle)
+        (t/then (rt1 now) (now! d rt)
+          (let* ((w (t/make-Work j 0 nil (t/due-after now (timeout-of j))))
+                 (q1 (t/Queue-with-head (t/Queue-with-slots q (del (t/Queue-slots q) slot)) (+ (t/Queue-head q) 1)))
+                 (c1 (with-queue c cp (t/Queue-with-work q1 w))) (rt2 (t/put-chan rt1 pg c1)))
+            (if (t/Queue-fault q) (lose! d rt2 pg cp w) (t/ok rt2 'moved)))))))
+  ;; Plan the next chunk of the current job, or finish the job. Starting a new chunk is progress, so its
+  ;; deadline starts now: a healthy 1 GiB reduction (1024 chunks) never times out, a stalled one still does.
+  (def- (plan-step! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (pg int) (c t/Chan) (cp bool) (w t/Work)) ->
+    t/Out !e
+    (let* ((k (t/Work-step w)) (p (if cp (cons (o/cp-acts c (t/Work-job w) k) (t/Chan-rs-last c))
+                                    (o/rs-acts c (t/Work-job w) k)))
+           (c1 (t/Chan-with-rs-last c (cdr p))))
+      (if (null (car p)) (t/ok (put-work rt pg c1 cp nil) 'moved)
+        (t/then (rt1 now) (now! d rt)
+          (t/ok (put-work rt1 pg c1 cp (t/make-Work (t/Work-job w) (+ k 1) (car p)
+                         (t/due-after now (timeout-of (t/Work-job w))))) 'moved)))))
+  ;; Advance one worker of group pg: rs by default, cp for the dKV sums. The value is moved, blocked or idle. A wait
+  ;; fails when its deadline has passed or another call already marked the lane faulty. Every moved step is progress
+  ;; (one action ran or a new chunk started), so it restarts the deadline; only a wait that stays blocked runs out.
+  (def (step! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (pg int) (cp bool)) -> t/Out !e
+    (let ((c (t/chan-of rt pg)))
+      (if (null c) (t/ok rt 'idle)
+        (let* ((q (queue-of c cp)) (w (t/Queue-work q)))
+          (cond
+            ((null w) (take! d rt pg c cp))
+            ((null (t/Work-todo w)) (plan-step! d rt pg c cp w))
+            (t (let* ((todo (t/Work-todo w)) (seg (if cp (t/Cp-seg (t/Chan-cp c)) (t/Chan-seg c)))
+                      (r (act! d rt c (t/Seg-map seg) (car todo) (cdr todo))) (v (t/Out-value r)))
+                 (cond
+                   ((not (equal (t/Out-code r) "")) (lose! d (t/Out-rt r) pg cp w))
+                   ((not (eq v 'blocked))
+                    (t/then (rt1 now) (now! d (t/Out-rt r))
+                      (t/ok (put-work rt1 pg c cp (t/make-Work (t/Work-job w) (t/Work-step w) v
+                                   (t/due-after now (timeout-of (t/Work-job w))))) 'moved)))
+                   ((t/Queue-fault q) (lose! d (t/Out-rt r) pg cp w))
+                   (t (t/then (rt1 now) (now! d (t/Out-rt r))
+                        (if (> now (t/Work-due w)) (lose! d rt1 pg cp w) (t/ok rt1 'blocked))))))))))))
+  (def- (pump-one! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (pg int) (cp bool)) -> t/Out !e
+    (t/then (rt1 v) (step! d rt pg cp) (if (eq v 'moved) (pump-one! d rt1 pg cp) (t/ok rt1 v))))
+  ;; Run both workers until each one is idle or waits for a peer.
+  (def (pump! d !e :where (t/XferDriver d !e)) ((d d) (rt t/Rt) (pg int)) -> t/Out !e
+    (t/then (rt1 _) (pump-one! d rt pg nil) (pump-one! d rt1 pg t))))

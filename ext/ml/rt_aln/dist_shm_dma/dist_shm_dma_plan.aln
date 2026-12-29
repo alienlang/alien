@@ -3,7 +3,7 @@
 ;;;
 ;;; Scope: this module only computes numbers. It opens no segment, makes no driver call and runs no
 ;;; collective. The AG, RS, AR, CP and capture executors, their driver-call programs, the verb parser and the
-;;; capture setup probes stay in the C header until follow-up changes port them. Nothing imports this yet.
+;;; capture setup probes stay in the C header until follow-up changes port them. dist_shm_dma_xfer imports this.
 ;;;
 ;;; Integers are exact. A value C keeps in a 64-bit register may arrive signed or unsigned, and `u64` gives
 ;;; the unsigned reading wherever the C code compares unsigned. A value from 2^63 up is negative to C where it takes

@@ -1,0 +1,241 @@
+;;; State, driver contract and error rules of the Pure-Alien host-SHM DMA transport (ext/ml/rt_dist_shm_dma.h).
+;;; The runtime is a set of resumable steps. A step never blocks: when a peer or a stream is not ready it returns
+;;; the code WAIT, and the caller repeats the same request. State is threaded by value and holds no closure.
+;;;
+;;; Driver contract, relied on by every module of this directory:
+;;; - Four families keep their status numbers apart. cuda-op returns a CUresult, os-op an errno, net-op a transport
+;;;   (NCCL) result and host-op zero. Only a CUresult can poison a session.
+;;; - Addresses, streams, events and communicators are opaque 64-bit words. Only zero is null, so bit 63 may be set,
+;;;   and a word may arrive in signed or unsigned form. A file descriptor is valid from zero up.
+;;; - ShmCreate (rank 0): O_CREAT|O_EXCL|O_NOFOLLOW, mode 0600, size `bytes`, first `prealloc` bytes allocated. It
+;;;   returns the name in Reply-bytes, and removes the object itself if any later step fails. ShmOpen checks file
+;;;   type, owner, mode and exact size, and returns the descriptor in Reply-word.
+;;; - Copies, Write64 and Wait64 only enqueue. Wait64 passes once the counter is at least the value. StreamQuery is 0
+;;;   when the stream is empty and 600 while it still has work.
+;;; - Load64 has acquire order and Store64 release order. HostOps stay legal on a poisoned session.
+;;; - VotePost starts one all-gather of a 256-byte record and VotePoll reports it: word 0 while a rank is missing,
+;;;   word 1 with all records in rank order. A complete vote stays
+;;;   readable, but after any rank aborts the communicator, CommError and every other vote report a nonzero status.
+;;; - Abort is idempotent: a second abort after a WAIT resume or a failed abort leaves the communicator aborted.
+;;; - Rank 0 alone holds Seg-linked and the segment name. If rank 0 dies in phase 1 before posting the name, or in
+;;;   phase 2+ after survivors mapped it, survivors leave the name linked for rank 0 (as C does): no survivor can
+;;;   safely unlink a name it cannot reconstruct from pid and counter, and a survivor unlink could race a live
+;;;   rank 0. The orphan is reclaimed by cleanup-shm! with the name from ls /dev/shm. (M2)
+(module dist_shm_dma_xfer_types
+  (export CudaOp CaptureState DeviceAlloc DeviceFree HostAlloc HostFree HostRegister HostUnregister HostAlias
+    StreamCreate StreamDestroy StreamQuery EventWait EventRecord Upload Download CopyLocal Write64 Wait64
+    OsOp ShmCreate ShmOpen ShmReserve ShmMap FdClose ShmUnmap ShmUnlink
+    NetOp VotePost VotePoll CommError Abort Collective HostOp Clock Pause Load64 Store64 ReadBytes WriteBytes Clear
+    Reply make-Reply Reply-status Reply-word Reply-bytes Reply-cookie XferDriver cuda-op os-op net-op host-op
+    Env make-Env Env-single-queue Env-direct Env-symbols Env-arch
+    Tensor make-Tensor Tensor-ptr Tensor-bytes Tensor-dtype Tensor-cuda
+    Sess make-Sess Sess-id Sess-cuda Sess-poison Sess-stream Sess-env Sess-tensors Sess-events Sess-with-poison
+    Group make-Group Group-pg Group-epoch Group-owner Group-comm Group-rank Group-world Group-timeout Group-nccl
+    Group-aborted Group-seq Group-with-aborted Group-with-seq
+    Seg make-Seg Seg-name Seg-linked Seg-map Seg-bytes Seg-reg Seg-dev Seg-with-linked Seg-with-map Seg-with-reg
+    Seg-with-dev no-seg Vote make-Vote Vote-kind Vote-phase Vote-due Vote-record
+    Job RsJob CpJob Act Await Publish Fold Add Wipe Work make-Work Work-job Work-step Work-todo Work-due
+    Queue make-Queue Queue-cap Queue-head Queue-tail Queue-slots Queue-work Queue-fault Queue-on Queue-with-head
+    Queue-with-tail Queue-with-slots Queue-with-work Queue-with-fault new-queue queue-idle?
+    Cp make-Cp Cp-state Cp-seg Cp-kv Cp-dkv Cp-puts Cp-seq Cp-gen Cp-need Cp-queue Cp-with-state Cp-with-seg Cp-with-kv
+    Cp-with-dkv Cp-with-puts Cp-with-seq Cp-with-gen Cp-with-need Cp-with-queue
+    Fin make-Fin Fin-code Fin-status Fin-msg Fin-keep Fin-ends
+    Chan make-Chan Chan-state Chan-owner Chan-rank Chan-world Chan-seg Chan-scratch Chan-stage Chan-streams
+    Chan-ag-seq Chan-ag-fault Chan-rs-seq Chan-rs-last Chan-rs Chan-cp Chan-vote Chan-due Chan-fin
+    Chan-with-state Chan-with-seg Chan-with-scratch Chan-with-stage Chan-with-streams Chan-with-ag-seq
+    Chan-with-ag-fault Chan-with-rs-seq Chan-with-rs-last Chan-with-rs Chan-with-cp Chan-with-vote Chan-with-due
+    Chan-with-fin new-chan faulted? stream-keys stream-of
+    Rt make-Rt Rt-cookie Rt-sess Rt-groups Rt-chans Rt-epochs Rt-stuck Rt-with-cookie Rt-with-sess Rt-with-epochs
+    new-rt chan-of group-of put-chan put-group drop-group keep-stuck
+    Out make-Out Out-rt Out-code Out-status Out-msg Out-value ok fail hold held? then
+    word64 null? span? fd? int64? i64-end u64-end timeout-end parked due-after fatal? poisoned?
+    cuda! os! net! host! handle! poison! abort! attach-group)
+
+  ;; ---- operations ----
+
+  ;; Upload is cuMemcpyDtoHAsync into the segment, Download cuMemcpyHtoDAsync out of it. Streams order both.
+  (data CudaOp
+    (CaptureState (stream int)) (DeviceAlloc (bytes int)) (DeviceFree (ptr int)) (HostAlloc (bytes int))
+    (HostFree (ptr int))
+    (HostRegister (ptr int) (bytes int) (flags int)) (HostUnregister (ptr int)) (HostAlias (ptr int))
+    (StreamCreate (flags int)) (StreamDestroy (stream int)) (StreamQuery (stream int))
+    (EventWait (stream int) (event int)) (EventRecord (event int) (stream int))
+    (Upload (host int) (dev int) (bytes int) (stream int)) (Download (dev int) (host int) (bytes int) (stream int))
+    (CopyLocal (dst int) (src int) (bytes int) (stream int))
+    (Write64 (stream int) (addr int) (value int)) (Wait64 (stream int) (addr int) (value int)))
+  (data OsOp
+    (ShmCreate (prefix str) (pg int) (epoch int) (bytes int) (prealloc int)) (ShmOpen (name str) (bytes int))
+    (ShmReserve (fd int) (ranges (list (pair int int)))) (ShmMap (fd int) (bytes int)) (FdClose (fd int))
+    (ShmUnmap (ptr int) (bytes int)) (ShmUnlink (name str)))
+  ;; Collective is the NCCL path of a request that cannot use the segment. Kinds: gather, scatter, reduce for a
+  ;; whole tensor and reduce-slice. Mode is 0 for the scatter mean, 1 for sum and 2 for mean. Events may be zero, and
+  ;; a zero count only passes the events on.
+  (data NetOp
+    (VotePost (comm int) (stream int) (scratch int) (stage int) (seq int) (record str))
+    (VotePoll (comm int) (seq int))
+    (CommError (comm int)) (Abort (comm int))
+    (Collective (comm int) (kind sym) (src int) (dst int) (count int) (dtype int) (mode int) (wait int) (done int)))
+  (data HostOp
+    (Clock) (Pause) (Load64 (addr int)) (Store64 (addr int) (value int)) (ReadBytes (addr int) (bytes int))
+    (WriteBytes (addr int) (data str)) (Clear (addr int) (bytes int)))
+
+  ;; word carries an address, handle, descriptor, counter or time. The cookie is adapter data and is never read here.
+  (struct Reply (status int) (word int) (bytes str) (cookie any))
+  (trait (XferDriver d !e)
+    (cuda-op ((driver d) (cookie any) (op CudaOp)) -> Reply !e)
+    (os-op ((driver d) (cookie any) (op OsOp)) -> Reply !e)
+    (net-op ((driver d) (cookie any) (op NetOp)) -> Reply !e)
+    (host-op ((driver d) (cookie any) (op HostOp)) -> Reply !e))
+
+  ;; ---- 64-bit bounds ----
+
+  (def u64-end () -> int 18446744073709551616)
+  (def i64-end () -> int 9223372036854775808)
+  ;; C packs a timeout into the upper 48 bits of one word.
+  (def timeout-end () -> int 281474976710656)
+  ;; UINT64_MAX / 2: a counter at this value releases every wait on it.
+  (def parked () -> int 9223372036854775807)
+  ;; One 64-bit word in unsigned form, from either spelling. Nil outside 64 bits.
+  (def word64 ((x any)) -> (? int)
+    (if (and (integerp x) (>= x (- 0 (i64-end))) (< x (u64-end))) (if (< x 0) (+ x (u64-end)) x) nil))
+  (def null? ((h int)) -> bool (= h 0))
+  (def span? ((p int) (n int)) -> bool (and (not (null? p)) (>= n 0) (<= (+ p n) (u64-end))))
+  (def fd? ((x int)) -> bool (and (>= x 0) (< x 2147483648)))
+  ;; A size or generation that C holds in a nonnegative int64_t.
+  (def int64? ((x int)) -> bool (and (>= x 0) (< x (i64-end))))
+  ;; Nanosecond deadline of a millisecond timeout. It stops at the last 64-bit time instead of wrapping.
+  (def due-after ((now int) (ms int)) -> int
+    (let ((d (+ now (* ms 1000000)))) (if (< d (u64-end)) d (- (u64-end) 1))))
+
+  ;; CUresults after which the context cannot be used again. Transport and errno values never enter here.
+  (def fatal? ((rc int)) -> bool
+    (or (and (>= rc 714) (<= rc 719))
+        (case rc ((3 4 46 201 214 700 702 709 710 803 810 911 999) t) (else nil))))
+
+  ;; ---- state ----
+
+  ;; Facts of the device and environment. single-queue: CUDA_DEVICE_MAX_CONNECTIONS is at most 1. direct: the GPUs
+  ;; share NVLink and SHM DMA is not forced. symbols: every driver entry point resolved. arch: sm_80 or newer.
+  (struct Env (single-queue bool) (direct bool) (symbols bool) (arch bool))
+  (struct Tensor (ptr int) (bytes int) (dtype int) (cuda bool))
+  ;; poison is the first fatal CUresult, or zero. stream is the compute stream, never the null default stream.
+  (struct Sess (id int) (cuda bool) (poison int) (stream int) (env Env) (tensors (map int Tensor))
+    (events (map int int)))
+  ;; seq numbers the votes of a group, which every rank posts in the same order.
+  (struct Group (pg int) (epoch int) (owner int) (comm int) (rank int) (world int) (timeout int) (nccl bool)
+    (aborted bool)
+          (seq int))
+  ;; One POSIX segment. linked: this rank must still remove the name. dev is the device alias of map.
+  (struct Seg (name str) (linked bool) (map int) (bytes int) (reg bool) (dev int))
+  (def no-seg () -> Seg (make-Seg "" nil 0 0 nil 0))
+  ;; A setup vote in flight. Kind is main or cp, due its deadline.
+  (struct Vote (kind sym) (phase int) (due int) (record str))
+
+  ;; Worker jobs. mode is 0 for reduce-scatter, 1 for a sum and 2 for a mean.
+  (data Job
+    (RsJob (first int) (chunks int) (bytes int) (chunk int) (mode int) (half bool) (timeout int))
+    (CpJob (gen int) (steps int) (unit int) (base int) (timeout int)))
+  ;; Host actions of a worker. Await and Publish take control-page offsets, the rest offsets in the job's segment.
+  ;; Await wants every counter off + 8 q for the ranks q of a bit mask. Fold reduces one span of every source.
+  (data Act
+    (Await (off int) (mask int) (want int)) (Publish (off int) (value int))
+    (Fold (srcs (list int)) (dst int) (bytes int) (half bool) (mean bool))
+    (Add (dst int) (src int) (bytes int) (fresh bool)) (Wipe (off int) (bytes int)))
+  (struct Work (job Job) (step int) (todo (list Act)) (due int))
+  ;; Job ring. head and tail only grow; a job lives in slot tail mod cap until the worker takes it.
+  (struct Queue (cap int) (head int) (tail int) (slots (map int Job)) (work (? Work)) (fault bool) (on bool))
+  (def new-queue ((cap int)) -> Queue (make-Queue cap 0 0 (map) nil nil nil))
+  (def queue-idle? ((q Queue)) -> bool (and (= (Queue-head q) (Queue-tail q)) (null (Queue-work q))))
+
+  ;; Context-parallel state: byte strides of KV and dKV slots, put counts per KV slot, dKV step and job counts,
+  ;; plus need, the dKV receive need of this rank (seq plus steps at the last start).
+  (struct Cp (state sym) (seg Seg) (kv int) (dkv int) (puts (map int int)) (seq int) (gen int) (need int) (queue Queue))
+  ;; Result to report once a retiring channel is empty. keep: leave a failed channel, so later calls use NCCL.
+  ;; ends: the group is aborted with the channel, but only then, so that the request which failed can still finish.
+  (struct Fin (code str) (status int) (msg str) (keep bool) (ends bool))
+  ;; States: setup, ready, failed and drain. rs-last maps a ring slot to its last (generation . shared result).
+  (struct Chan (state sym) (owner int) (rank int) (world int) (seg Seg) (scratch int) (stage int)
+    (streams (map sym int))
+          (ag-seq int) (ag-fault bool) (rs-seq int) (rs-last (map int (pair int bool))) (rs Queue) (cp Cp)
+          (vote (? Vote)) (due int) (fin (? Fin)))
+  (def new-chan ((state sym) (owner int) (rank int) (world int)) -> Chan
+    (make-Chan state owner rank world (no-seg) 0 0 (map) 0 nil 0 (map) (new-queue 512)
+      (make-Cp 'none (no-seg) 0 0 (map) 0 0 0 (new-queue 32)) nil 0 nil))
+  (def faulted? ((c Chan)) -> bool
+    (or (Chan-ag-fault c) (Queue-fault (Chan-rs c)) (Queue-fault (Cp-queue (Chan-cp c)))))
+  ;; The six copy streams, in creation order.
+  (def stream-keys () -> (list sym) '(ag-up ag-dn rs-up rs-dn cp-up cp-dn))
+  (def stream-of ((c Chan) (k sym)) -> int (get-or (Chan-streams c) k 0))
+
+  ;; Process state. sess is the calling session; groups and channels belong to the session named by their owner.
+  ;; stuck lists the operations that would free what an unsafe teardown had to keep.
+  (struct Rt (cookie any) (sess Sess) (groups (map int Group)) (chans (map int Chan)) (epochs (map int int))
+    (stuck (list any)))
+  (def new-rt ((cookie any) (sess Sess)) -> Rt (make-Rt cookie sess (map) (map) (map) nil))
+  (def group-of ((rt Rt) (pg int)) -> (? Group) (get-or (Rt-groups rt) pg nil))
+  (def chan-of ((rt Rt) (pg int)) -> (? Chan) (get-or (Rt-chans rt) pg nil))
+  (def put-group ((rt Rt) (g Group)) -> Rt (Rt-with-groups rt (put (Rt-groups rt) (Group-pg g) g)))
+  (def put-chan ((rt Rt) (pg int) (c (? Chan))) -> Rt
+    (Rt-with-chans rt (if c (put (Rt-chans rt) pg c) (del (Rt-chans rt) pg))))
+  (def drop-group ((rt Rt) (pg int)) -> Rt (Rt-with-groups rt (del (Rt-groups rt) pg)))
+  (def keep-stuck ((rt Rt) (op any)) -> Rt (Rt-with-stuck rt (cons op (Rt-stuck rt))))
+  (def poisoned? ((rt Rt)) -> bool (not (= (Sess-poison (Rt-sess rt)) 0)))
+
+  ;; ---- outcomes ----
+
+  ;; code is "" on success, WAIT while blocked, else a wire error. status is the raw driver number behind an error.
+  (struct Out (rt Rt) (code str) (status int) (msg str) (value any))
+  (def ok ((rt Rt) (v any)) -> Out (make-Out rt "" 0 "" v))
+  (def fail ((rt Rt) (code str) (status int) (msg str)) -> Out (make-Out rt code status msg nil))
+  (def hold ((rt Rt)) -> Out (make-Out rt "WAIT" 0 "" nil))
+  (def held? ((o Out)) -> bool (equal (Out-code o) "WAIT"))
+  ;; Bind the state and value of a successful outcome; pass any other outcome through.
+  (defmacro then (binds call body)
+    `(let ((o# ,call))
+       (if (equal (Out-code o#) "")
+         (let ((,(car binds) (Out-rt o#)) (,(cadr binds) (Out-value o#))) ,body)
+         o#)))
+
+  ;; ---- driver calls ----
+
+  (def poison! ((rt Rt) (rc int)) -> Rt
+    (if (poisoned? rt) rt (Rt-with-sess rt (Sess-with-poison (Rt-sess rt) rc))))
+  (def- with-reply ((rt Rt) (r Reply)) -> Rt (Rt-with-cookie rt (Reply-cookie r)))
+  ;; The one way into CUDA. A poisoned session never enters it, and a fatal result poisons the session.
+  (def (cuda! d !e :where (XferDriver d !e)) ((d d) (rt Rt) (op CudaOp)) -> Out !e
+    (if (poisoned? rt)
+      (fail rt "ERR_SESSION_POISONED" (Sess-poison (Rt-sess rt)) "session is poisoned")
+      (let* ((r (cuda-op d (Rt-cookie rt) op)) (rc (Reply-status r)) (next (with-reply rt r)))
+        (cond
+          ((= rc 0) (ok next (Reply-word r)))
+          ((fatal? rc) (fail (poison! next rc) "ERR_SESSION_POISONED" rc "CUDA context is lost"))
+          (t (fail next "ERR_CUDA" rc "CUDA call failed"))))))
+  ;; A CUDA call that creates something. A null or impossible word is a failure, not a handle.
+  (def (handle! d !e :where (XferDriver d !e)) ((d d) (rt Rt) (op CudaOp) (bytes int)) -> Out !e
+    (then (rt1 v) (cuda! d rt op)
+      (let ((h (word64 v)))
+        (if (and h (span? h bytes)) (ok rt1 h) (fail rt1 "ERR_CUDA" 0 "driver returned a null handle")))))
+  (def (os! d !e :where (XferDriver d !e)) ((d d) (rt Rt) (op OsOp)) -> Out !e
+    (let* ((r (os-op d (Rt-cookie rt) op)) (rc (Reply-status r)) (next (with-reply rt r)))
+      (if (= rc 0) (ok next r) (fail next "ERR_OS" rc "shared memory call failed"))))
+  (def (net! d !e :where (XferDriver d !e)) ((d d) (rt Rt) (op NetOp)) -> Out !e
+    (let* ((r (net-op d (Rt-cookie rt) op)) (rc (Reply-status r)) (next (with-reply rt r)))
+      (if (= rc 0) (ok next r) (fail next "ERR_DIST_NCCL" rc "transport call failed"))))
+  (def (host! d !e :where (XferDriver d !e)) ((d d) (rt Rt) (op HostOp)) -> Out !e
+    (let* ((r (host-op d (Rt-cookie rt) op)) (rc (Reply-status r)) (next (with-reply rt r)))
+      (if (= rc 0) (ok next r) (fail next "ERR_INTERNAL" rc "host memory call failed"))))
+  ;; Abort the communicator so that every peer learns of the failure. It is not a CUDA call, so poison allows it. The
+  ;; net call may be repeated, for example on every close resume; the communicator stays aborted.
+  (def (abort! d !e :where (XferDriver d !e)) ((d d) (rt Rt) (g Group)) -> Rt !e
+    (Out-rt (net! d rt (Abort (Group-comm g)))))
+
+  ;; Register one process group of the calling session. A reused pg gets a new epoch, which names its segments.
+  (def attach-group ((rt Rt) (pg int) (comm any) (rank int) (world int) (timeout int) (nccl bool)) -> Out
+    (let ((h (word64 comm)))
+      (if (and (>= pg 0) (< pg 16) h (not (null? h)) (>= world 1) (<= world 256) (>= rank 0) (< rank world)
+               (< timeout (timeout-end)) (null (group-of rt pg)))
+        (let* ((epoch (+ 1 (get-or (Rt-epochs rt) pg 0)))
+               (g (make-Group pg epoch (Sess-id (Rt-sess rt)) h rank world (if (<= timeout 0) 60000 timeout) nccl nil
+                    0)))
+          (ok (Rt-with-epochs (put-group rt g) (put (Rt-epochs rt) pg epoch)) g))
+        (fail rt "ERR_INVALID_ARG" 0 "invalid process group")))))
