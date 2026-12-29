@@ -26,14 +26,6 @@
 (static-i64 fault-num 0 :atomic)
 
 
-;; The decimal number at `p`, up to its NUL.
-(def- number ((p (ptr u8)) (i i64)) -> i64
-  (let ((n i64 0))
-    (while (!= (ptr-load-u8 p i) 0)
-      (set! n (+ (* n 10) (- (ptr-load-u8 p i) 48)))
-      (set! i (+ i 1)))
-    (return n)))
-
 ;; Report that the selected fault happened.
 (def- hit () -> i64
   (static-atomic-store! hit-flag 1)
@@ -68,23 +60,20 @@
     (return (if (= (- kind c) 0) 1 0))))
 
 ;; The live counts stay in the statics; the script reads them through standin.
-(def- report-live () -> i64 (return 0))
 
-;; Change one of the live counts by `n` and publish it.
+;; Change one of the live counts by `n`.
 (def- count-apps ((n i64)) -> i64
   (static-atomic-xadd! apps n)
-  (return (call-leaf report-live)))
+  (return 0))
 (def- count-blocks ((n i64)) -> i64
   (static-atomic-xadd! blocks n)
-  (return (call-leaf report-live)))
+  (return 0))
 (def- count-keys ((n i64)) -> i64 (return (static-atomic-xadd! keys n)))
 (def- count-made () -> i64 (return (static-atomic-xadd! made 1)))
 (def- none-made () -> i64 (return (if (= (static-atomic-load made) 0) 1 0)))
-(def- keys-now () -> i64 (return (static-atomic-load keys)))
-(def- report-keys () -> i64 (return 0))
 (def- count-hosts ((n i64)) -> i64
   (static-atomic-xadd! hosts n)
-  (return (call-leaf report-live)))
+  (return 0))
 
 ;; Count the host or mock `h` that a call made, unless it is NULL, and tag it.
 (def- new-host ((h u64)) -> u64
@@ -194,7 +183,7 @@
   (if (= (call-leaf failing) 1) (return 9))
   (return (call-leaf tag-slot o (real-external (call-leaf untag env) p finalize hint o))))
 
-;; A handle's external gives NULL when NAPI_FAULT is n.
+;; A "n" fault makes a handle's external NULL.
 (extern-c real-handle ((env u64) (v u64) (o (ptr u64 mut))) -> i32 "napi_get_value_external")
 (def fault_napi_get_value_external ((env u64) (v u64) (o (ptr u64 mut))) -> i32
   (if (= (call-leaf failing) 1) (return 9))
@@ -316,7 +305,6 @@
   (if (= (call-leaf selected 119) 1) (sleep 100))
   (let ((rc i64 (real-key key)))
     (call-leaf count-made)
-    (call-leaf report-keys)
     (return rc)))
 (extern-c sleep ((ms u32)) -> void "uv_sleep")
 (extern-c real-key-set ((key (ptr u8 mut)) (value u64)) -> void "uv_key_set")
@@ -331,8 +319,8 @@
 (extern-c read ((fd i32) (buf (ptr u8 mut)) (n u64)) -> i64 "read")
 (extern-c close ((fd i32)) -> i32 "close")
 
-;; A copy or a worker shares no statics with the script, so the script leaves the fault it wants in a file and registration
-;; reads it once, before choosing.
+;; A copy of the addon, and a worker in another process, share no statics with the script, so the script leaves the
+;; fault it wants in a file and registration reads it once, before choosing.
 (def- sync-sel () -> i64
   (local-buf name 16)
   (local-buf text 16)
@@ -343,7 +331,8 @@
     (if (< fd 0) (return 0))
     (let ((got i64 (read fd text 16)))
       (close fd)
-      (if (= got 0) (return 0))
+      ;; No bytes or a failed read leaves no selection.
+      (if (<= got 0) (return 0))
       (static-atomic-store! fault-kind (at text 0))
       (let ((n i64 0) (i i64 1))
         (if (and (>= (at text 0) 48) (<= (at text 0) 57)) (set! i 0))
